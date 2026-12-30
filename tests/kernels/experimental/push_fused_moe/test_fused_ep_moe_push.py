@@ -961,7 +961,7 @@ def test_served_dims_split_exchange_is_bit_exact(shape):
 # (g_local, rows per shard, split_exchange): a mixed step of the 48-slot target
 # layer, and a decode step of the 25-slot one, which takes the decode exchange
 # and the staged shared expert.
-WIDE_PAIR_SHAPES = {"mixed": (48, 1024, True), "decode": (25, 128, False)}
+WIDE_PAIR_SHAPES = {"mixed": (48, 1024, True), "decode": (25, 126, False)}
 
 
 @pytest.mark.parametrize("shape", sorted(WIDE_PAIR_SHAPES))

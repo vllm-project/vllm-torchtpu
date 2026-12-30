@@ -1336,13 +1336,13 @@ def fused_ep_moe_push(
                 wide_pairs
                 and form.quantized_activations
                 and shared_l is not None
+                and x_l.shape[0] == t_local
                 and shared_expert_staged(x_l, *shared_l)
             ):
                 exchange, q_sorted, pre_tables, pre_pairs, slab, staged = (
                     decode_exchange(
                         packed,
                         rank_l[0, 0],
-                        q_l,
                         tok,
                         seg_start,
                         ep=ep,

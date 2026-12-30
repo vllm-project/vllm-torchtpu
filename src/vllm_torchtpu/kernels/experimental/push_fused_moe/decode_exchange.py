@@ -18,8 +18,8 @@ order, dispatch, shard and pair tables), and the SparseCore pre-push's, done
 the way a step of few rows allows:
 
 * the payloads land in the peers' VMEM and the tables are built from there;
-* the vector unit puts the rows in expert order in VMEM, and one DMA writes
-  them out, instead of one DMA per row;
+* the vector unit quantizes the rows and puts them in expert order in VMEM, and
+  one DMA writes them out, instead of one DMA per row;
 * the rows of every destination's first visits are pushed from VMEM. They need
   no barrier: this shard holds every peer's payload, so every peer is inside
   the call, and none leaves it before its own rows have landed;
@@ -39,10 +39,12 @@ from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.experimental.push_fused_moe import plan_kernel as plan
 from vllm_torchtpu.kernels.experimental.push_fused_moe import tc_exchange as tx
+from vllm_torchtpu.kernels.fused_moe.v2.kernel import rowquant_fp8
 from vllm_torchtpu.kernels.quantized_matmul.shared_expert import quantize_rows
 
 LANES = 128
 _WEIGHT_ROW_CHUNKS = 4  # DMAs a weight half moves as
+_QUANT_ROWS = 8  # rows quantized at once: one register height of bf16
 
 
 def _weight_copies(weight, halves, sem):
@@ -142,18 +144,16 @@ def _build(
     n_table = plan._align(3 * n_pre + 1, 8)
 
     def kernel(
-        rank_sm, map_sm, payload, src, seg3, shared_in, shipped_hbm, slab, pos_o,
-        mirror_o, shared_o, shipped_vm, src_vm, r3_vm, table_vm, table_sm, sems,
+        rank_sm, map_sm, payload, seg3, shared_in, shipped_hbm, slab, pos_o,
+        mirror_o, shared_o, shipped_vm, rows_vm, r3_vm, table_vm, table_sm, sems,
     ):  # fmt: skip
-        send, recv, local, src_sem, table_sem, push_send, push_recv, tail = sems
-        pay_vm, rows_vm, slab_vm, bits_vm, zero_vm, *tables_vm = shipped_vm
+        send, recv, local, table_sem, push_send, push_recv, tail = sems
+        pay_vm, sorted_vm, slab_vm, bits_vm, zero_vm, *tables_vm = shipped_vm
         ship_pay, ship_rows, ship_slab, ship_bits, ship_zero, *ship_tables = (
             pltpu.make_async_copy(vm, hbm, tail)
             for vm, hbm in zip(shipped_vm, shipped_hbm)
         )
         me = rank_sm[0]
-        src_copy = pltpu.make_async_copy(src, src_vm, src_sem)
-        src_copy.start()
         x, w13 = shared_in
         q, scale, *halves = shared_o
         weights = _weight_copies(w13, halves, tail)
@@ -161,8 +161,11 @@ def _build(
             c.start(priority=1)  # no row or payload queues behind them
 
         def in_flight():
-            src_copy.wait()
-            _gather_rows(src_vm, rows_vm, map_sm)
+            for r in range(0, t_local, _QUANT_ROWS):
+                block = pl.ds(r, min(_QUANT_ROWS, t_local - r))
+                rows, _ = rowquant_fp8(x[block, :])
+                rows_vm[block] = rows.reshape(-1, *row_shape)
+            _gather_rows(rows_vm, sorted_vm, map_sm)
             ship_rows.start()
             zero_vm[...] = jnp.zeros(zero_vm.shape, i32)
             ship_zero.start()
@@ -191,7 +194,7 @@ def _build(
         table_copy.start()
         table_copy.wait()
         _push_first_visits(
-            me, table_sm, rows_vm, slab, push_send, push_recv, ep=ep, n_pre=n_pre
+            me, table_sm, sorted_vm, slab, push_send, push_recv, ep=ep, n_pre=n_pre
         )
 
         recv_base, mirror_base = (jnp.concatenate(b, 1) for b in t["plan"][:2])
@@ -206,7 +209,7 @@ def _build(
 
         landing = [table_sm[3 * n_pre, i] for i in range(4)]
         _wait_rows(slab, push_recv, landing[0] + landing[1])
-        _wait_rows(rows_vm, push_send, landing[2] + landing[3])
+        _wait_rows(sorted_vm, push_send, landing[2] + landing[3])
         for c in (
             ship_pay, ship_rows, ship_slab, ship_bits, ship_zero, *ship_tables, *weights
         ):  # fmt: skip
@@ -231,7 +234,7 @@ def _build(
         pltpu.VMEM((ep, ep, LANES), i32),
         pltpu.VMEM((n_table, LANES), i32),
         pltpu.SMEM((n_table, LANES), i32),
-        (dma,) * 8,
+        (dma,) * 7,
     )
     # An FP8 row of 40 lane blocks takes 64 in VMEM: whole registers.
     row_bytes = plan._align(row_shape[0], 32) * LANES
@@ -242,7 +245,7 @@ def _build(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=2,
-            in_specs=[hbm, hbm, vmem, (vmem, hbm)],
+            in_specs=[hbm, vmem, (vmem, hbm)],
             out_specs=(
                 (hbm,) * len(shipped),
                 hbm,
@@ -267,17 +270,18 @@ def _build(
 
 
 def decode_exchange(
-    packed, rank, rows, row_map, seg_start, *, ep, e_total, topk, scale_at, count_at,
+    packed, rank, row_map, seg_start, *, ep, e_total, topk, scale_at, count_at,
     n_pre, tile_m, light_prepush, single_barrier, slab_rows, shared,
 ):  # fmt: skip
     """This shard's side of the exchange. `packed` is its routing payload,
-    `rows` [t, blocks, 128] its quantized rows, `row_map` and `seg_start`
-    build_local_ranks', `shared` the shared expert's (x, w13). Returns
+    `row_map` and `seg_start` build_local_ranks', `shared` its rows x [t, k] and
+    the shared expert's w13. Returns
     (payloads [ep * width], rows in expert order, build_push_tables' dispatch
     and shard tables, build_pair_rows' tuple with the scatter's zeros last, the
     expert slab holding the first `n_pre` visits' rows, (quantized x, its row
     scales, w13's halves) in VMEM)."""
-    t_local, width, g = rows.shape[0], packed.size, e_total // ep
+    x, w13 = shared
+    (t_local, k), width, g = x.shape, packed.size, e_total // ep
     slab_end = plan.scale_scatter_end(slab_rows)
     r, payload = tx._payload(packed, rank, width)
     shipped, slab, pos, mirror, shared_out = _build(
@@ -294,16 +298,15 @@ def decode_exchange(
         single_barrier=single_barrier,
         slab_rows=slab_rows,
         slab_end=slab_end,
-        row_shape=rows.shape[1:],
-        row_dtype=rows.dtype,
-        inter=shared[1].shape[1] // 2,
+        row_shape=(k // LANES, LANES),
+        row_dtype=w13.dtype,
+        inter=w13.shape[1] // 2,
     )(
         r,
         row_map.astype(jnp.int32).reshape(-1),
         payload,
-        rows,
         plan._seg3(seg_start, ep, g),
-        (shared[0], pltpu.with_memory_space_constraint(shared[1], pltpu.HBM)),
+        (x, pltpu.with_memory_space_constraint(w13, pltpu.HBM)),
     )
     payloads, sorted_rows, slab_row, bits, zeros, *tables = shipped
     pairs = plan._unpack_pair_rows((pos, mirror, slab_row, bits), t_local, topk)
