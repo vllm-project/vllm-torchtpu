@@ -1,0 +1,492 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Indexer side caches of sparse QSA (query-selected sparse attention) layers.
+
+A sparse QSA layer keeps its indexer cache outside the KV block pool in two
+side tensors that the runner allocates and binds:
+
+* ``index_pool``: compressed keys allocated next to the layer's KV pool with
+  one index page per KV page, so the layer's block tables address both and a KV
+  block copy can copy the matching index pages.
+* ``raw_ring``: recent raw keys of each request's still-open block. A request
+  owns one 0-based ring slot for as long as it holds KV.
+
+Each layer declares its own tensor shapes, dtypes, per-block index bytes, and
+prefix-cache alignment divisor through the structural ``QsaSideCacheOwner``
+protocol, so the runner needs no model import or layout knowledge.
+``QsaSideCaches`` owns the allocated tensors, the request-to-slot table, and
+the runner/drafter helpers. ``reserve_qsa_side_cache_hbm`` takes their bytes
+out of the KV cache budget.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Container, Iterable, Mapping, Sequence
+from typing import Any, Protocol, runtime_checkable
+
+import torch
+from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
+from vllm.v1.core.kv_cache_planning import _pool_bytes_per_block_from_builder
+
+from vllm_torchtpu.kv_cache_materializer import LayerKVCache
+from vllm_torchtpu.layers.adapter.custom_ops.mamba_state_copy_op import (
+    copy_pool_blocks,
+)
+from vllm_torchtpu.layers.core.attention_metadata import (
+    stage_h2d_upload,
+    zeros_h2d_source,
+)
+from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.runner.request_slot_table import RequestSlotAllocator
+from vllm_torchtpu.utils import synchronize_tensors
+
+logger = init_logger(__name__)
+
+# Ring slot of a batch row without a request. The QSA op drops ring writes to
+# a negative slot, so such a row can never alias a live request's slot.
+NO_RING_SLOT = -1
+
+
+@runtime_checkable
+class QsaSideCacheOwner(Protocol):
+    """A sparse QSA layer whose indexer side caches the runner allocates and binds."""
+
+    # Layer name of the attention module whose KV pool the layer indexes.
+    main_attn_layer_name: str
+    # Prefix-cache hits must end on a multiple of this many tokens so a resumed
+    # request never starts inside an open compressed block.
+    cache_hit_alignment_divisor: int
+
+    def index_pool_spec(
+        self, main_pool_shape: tuple[int, ...]
+    ) -> tuple[tuple[int, ...], torch.dtype]:
+        """Return ``(shape, dtype)`` of the index pool matching ``main_pool_shape``."""
+        ...
+
+    def index_bytes_per_block(self, block_size: int) -> int:
+        """Index-pool bytes required per scheduler block of ``block_size`` tokens."""
+        ...
+
+    def raw_ring_spec(
+        self, num_slots: int, num_speculative_tokens: int
+    ) -> tuple[tuple[int, ...], torch.dtype]:
+        """Return ``(shape, dtype)`` of the raw-key ring for ``num_slots`` requests."""
+        ...
+
+    def bind_side_caches(
+        self,
+        *,
+        index_pool: torch.Tensor | None = None,
+        raw_ring: torch.Tensor | None = None,
+    ) -> None:
+        """Binds the given cache tensors; ``None`` keeps the current one."""
+        ...
+
+
+def qsa_side_caches(runner: Any) -> QsaSideCaches | None:
+    """`runner._qsa_side_caches`: None for a model without sparse QSA layers,
+    and for a runner built without `load_model` (tests)."""
+    side_caches = getattr(runner, "__dict__", {}).get("_qsa_side_caches")
+    return side_caches if isinstance(side_caches, QsaSideCaches) else None
+
+
+def kv_pool_budget(
+    available: int,
+    *,
+    raw_ring_bytes: int,
+    main_block_bytes: int,
+    index_block_bytes: int,
+) -> int:
+    """The share of ``available`` bytes the KV block pool may take.
+
+    vLLM allocates ``num_blocks = budget // main_block_bytes`` scheduler
+    blocks from the returned budget. The index pools then take ``num_blocks *
+    index_block_bytes`` and the raw-key rings ``raw_ring_bytes``. The budget
+
+        (available - raw_ring_bytes) * main_block_bytes
+            // (main_block_bytes + index_block_bytes)
+
+    gives the largest ``num_blocks`` for which
+
+        num_blocks * (main_block_bytes + index_block_bytes) + raw_ring_bytes
+            <= available
+    """
+    if available <= raw_ring_bytes:
+        raise ValueError(
+            f"The QSA raw-key rings take {raw_ring_bytes} bytes, which leaves "
+            f"nothing of the {available} bytes available for the KV cache. "
+            "Lower --max-num-seqs or raise --gpu-memory-utilization."
+        )
+    return (
+        (available - raw_ring_bytes)
+        * main_block_bytes
+        // (main_block_bytes + index_block_bytes)
+    )
+
+
+def reserve_qsa_side_cache_hbm(
+    runner: Any,
+    available: int,
+    *,
+    kv_cache_spec: Mapping[str, Any] | None = None,
+) -> int:
+    """Takes the QSA side caches out of the ``available`` KV cache bytes.
+
+    Returns the bytes left for the KV block pool, which the worker hands to
+    vLLM to size the pool (see `kv_pool_budget`). ``available`` is returned
+    unchanged for a model without sparse QSA layers, and when
+    ``num_gpu_blocks_override`` pins the block count: vLLM then ignores the
+    budget, so the side caches come on top of the pinned pool.
+    """
+    side_caches = qsa_side_caches(runner)
+    if side_caches is None:
+        return available
+    pinned_blocks = runner.cache_config.num_gpu_blocks_override
+    main_block_bytes, block_sizes = _scheduler_block_plan(
+        runner,
+        kv_cache_spec=kv_cache_spec,
+        need_main_block_bytes=pinned_blocks is None,
+    )
+    raw_ring_bytes = side_caches.raw_ring_bytes()
+    index_block_bytes = side_caches.index_block_bytes(block_sizes)
+    if pinned_blocks is not None:
+        logger.warning(
+            "num_gpu_blocks_override=%d pins the KV block pool, so the QSA "
+            "side caches are allocated on top of it and are not taken from "
+            "the KV cache budget: %d bytes of index pools and %d bytes of "
+            "raw-key rings.",
+            pinned_blocks,
+            pinned_blocks * index_block_bytes,
+            raw_ring_bytes,
+        )
+        return available
+    budget = kv_pool_budget(
+        available,
+        raw_ring_bytes=raw_ring_bytes,
+        main_block_bytes=main_block_bytes,
+        index_block_bytes=index_block_bytes,
+    )
+    logger.info(
+        "QSA side caches: %d of the %d KV cache bytes are left for the block "
+        "pool (%d bytes per block); the index pools take %d bytes per block "
+        "and the raw-key rings %d bytes.",
+        budget,
+        available,
+        main_block_bytes,
+        index_block_bytes,
+        raw_ring_bytes,
+    )
+    return budget
+
+
+def _scheduler_block_plan(
+    runner: Any,
+    *,
+    kv_cache_spec: Mapping[str, Any] | None = None,
+    need_main_block_bytes: bool = True,
+) -> tuple[int, dict[str, int]]:
+    """How vLLM's KV cache planner sizes one scheduler block on this worker.
+
+    Uses ``kv_cache_spec`` (or the snapshot cached on ``runner.kv_cache_manager``)
+    so ``determine_available_memory`` never re-runs ``runner.get_kv_cache_spec()``.
+
+    Returns:
+        ``(main_block_bytes, block_sizes)``: the bytes one scheduler block
+        takes in the KV block pool (0 when ``need_main_block_bytes`` is False),
+        and the tokens of one scheduler block by layer name.
+    """
+    vllm_config = runner.vllm_config
+    if kv_cache_spec is None:
+        manager = getattr(runner, "kv_cache_manager", None)
+        cached = (
+            getattr(manager, "_last_kv_cache_spec", None)
+            if manager is not None
+            else None
+        )
+        kv_cache_spec = (
+            cached if isinstance(cached, Mapping) else runner.get_kv_cache_spec()
+        )
+    builder = get_kv_cache_config_builder(vllm_config)
+    groups = builder.get_kv_cache_groups(vllm_config, dict(kv_cache_spec))
+    block_sizes = {
+        layer_name: group.kv_cache_spec.block_size
+        for group in groups
+        for layer_name in group.layer_names
+    }
+    main_block_bytes = (
+        _pool_bytes_per_block_from_builder(builder, vllm_config, groups)
+        if need_main_block_bytes
+        else 0
+    )
+    return main_block_bytes, block_sizes
+
+
+def _main_pool(
+    kv_caches: Mapping[str, LayerKVCache], owner: QsaSideCacheOwner
+) -> torch.Tensor:
+    """The KV pool of the attention layer that ``owner`` indexes."""
+    main_pool = kv_caches[owner.main_attn_layer_name]
+    assert isinstance(main_pool, torch.Tensor), (
+        f"{owner.main_attn_layer_name} must have a single-tensor KV pool"
+    )
+    return main_pool
+
+
+class QsaSideCaches:
+    """The indexer caches of a model's sparse QSA layers and their ring slots."""
+
+    def __init__(
+        self,
+        owners: Sequence[QsaSideCacheOwner],
+        *,
+        max_num_reqs: int,
+        num_speculative_tokens: int,
+    ) -> None:
+        self.owners = list(owners)
+        self._num_speculative_tokens = num_speculative_tokens
+        # RequestSlotAllocator leases 1..max_num_reqs (0 is its null slot).
+        # Rings are indexed 0..max_num_reqs - 1 (`lease - 1`), while unslotted
+        # rows carry NO_RING_SLOT (-1), so no dead slot 0 is allocated.
+        self._slots = RequestSlotAllocator(max_num_reqs)
+        # One ring per owner, in owner order; empty until `allocate_raw_rings`.
+        self.raw_rings: list[torch.Tensor] = []
+        # One index pool per owner, in owner order; empty until
+        # `allocate_index_pools`.
+        self.index_pools: list[torch.Tensor] = []
+
+    @classmethod
+    def for_runner(
+        cls, runner: Any, draft: torch.nn.Module | None = None
+    ) -> QsaSideCaches | None:
+        """Find each sparse layer once, including layers owned by the draft."""
+        owners: list[QsaSideCacheOwner] = []
+        seen: set[int] = set()
+        for model in (runner.model, draft):
+            if model is None:
+                continue
+            for module in model.modules():
+                if id(module) not in seen and isinstance(module, QsaSideCacheOwner):
+                    owners.append(module)
+                    seen.add(id(module))
+        if not owners:
+            return None
+        speculative_config = runner.speculative_config
+        return cls(
+            owners,
+            max_num_reqs=runner.max_num_reqs,
+            num_speculative_tokens=(
+                0
+                if speculative_config is None
+                else speculative_config.num_speculative_tokens
+            ),
+        )
+
+    @property
+    def main_attn_layer_names(self) -> frozenset[str]:
+        """Attention layer names whose KV pools are indexed by sparse QSA."""
+        return frozenset(owner.main_attn_layer_name for owner in self.owners)
+
+    def owns_any_layer(self, layer_names: Iterable[str]) -> bool:
+        """Whether any layer in ``layer_names`` has a sparse QSA indexer."""
+        owned = self.main_attn_layer_names
+        return any(name in owned for name in layer_names)
+
+    def raw_ring_spec(
+        self, owner: QsaSideCacheOwner
+    ) -> tuple[tuple[int, ...], torch.dtype]:
+        """``(shape, dtype)`` of ``owner``'s raw-key ring."""
+        return owner.raw_ring_spec(
+            self._slots.max_num_reqs, self._num_speculative_tokens
+        )
+
+    def allocate_raw_rings(self, device: torch.device, *, sync: bool = True) -> None:
+        """Allocates a zeroed raw-key ring per layer and binds it.
+
+        Must run before the first compiled forward that sees a bound KV pool.
+        """
+        self.raw_rings = []
+        for owner in self.owners:
+            shape, dtype = self.raw_ring_spec(owner)
+            raw_ring = torch.zeros(shape, dtype=dtype, device=device)
+            self.raw_rings.append(raw_ring)
+            owner.bind_side_caches(raw_ring=raw_ring)
+        if sync and self.raw_rings:
+            # Flush the zero-fill: PJRT only donates quiescent buffers, and a
+            # pending write would make the QSA op copy the ring instead.
+            synchronize_tensors(self.raw_rings)
+        if self.raw_rings:
+            logger.info(
+                "QSA raw-key rings: %d layers, shape %s, %d bytes in total",
+                len(self.raw_rings),
+                tuple(self.raw_rings[0].shape),
+                sum(ring.nbytes for ring in self.raw_rings),
+            )
+
+    def raw_ring_bytes(self) -> int:
+        """Bytes of all raw-key rings. They do not grow with the KV pool."""
+        total = 0
+        for owner in self.owners:
+            shape, dtype = self.raw_ring_spec(owner)
+            total += math.prod(shape) * dtype.itemsize
+        return total
+
+    def index_block_bytes(self, block_sizes: Mapping[str, int]) -> int:
+        """Index-pool bytes one scheduler block takes, summed over the layers."""
+        return sum(
+            owner.index_bytes_per_block(block_sizes[owner.main_attn_layer_name])
+            for owner in self.owners
+        )
+
+    def allocate_index_pools(
+        self,
+        kv_caches: Mapping[str, LayerKVCache],
+        device: torch.device,
+        *,
+        sync: bool = True,
+    ) -> None:
+        """Allocates a zeroed index pool next to each layer's KV pool and binds it.
+
+        ``kv_caches`` maps a layer name to the KV pool about to be bound to it.
+        Must run before the first compiled forward that sees a bound KV pool.
+        """
+        self.index_pools = []
+        for owner in self.owners:
+            main_pool = _main_pool(kv_caches, owner)
+            shape, dtype = owner.index_pool_spec(tuple(main_pool.shape))
+            index_pool = torch.zeros(shape, dtype=dtype, device=device)
+            self.index_pools.append(index_pool)
+            owner.bind_side_caches(index_pool=index_pool)
+        if sync and self.index_pools:
+            # Flush the zero-fill, as for the raw-key rings.
+            synchronize_tensors(self.index_pools)
+        if self.index_pools:
+            logger.info(
+                "QSA index pools: %d layers, shape %s, %d bytes in total",
+                len(self.index_pools),
+                tuple(self.index_pools[0].shape),
+                sum(pool.nbytes for pool in self.index_pools),
+            )
+
+    def allocate_and_bind(
+        self, kv_caches: Mapping[str, LayerKVCache], device: torch.device
+    ) -> None:
+        """Allocates, binds, and flushes index pools and raw-key rings in one sync."""
+        self.allocate_index_pools(kv_caches, device, sync=False)
+        self.allocate_raw_rings(device, sync=False)
+        allocated = [*self.index_pools, *self.raw_rings]
+        if allocated:
+            synchronize_tensors(allocated)
+
+    def check_cache_hit_alignment(self, cache_hit_alignment_tokens: int | None) -> None:
+        """Requires prefix-cache hits to end on a compressed-block boundary.
+
+        ``cache_hit_alignment_tokens`` is the token multiple a hit ends on
+        (None when the engine has not resolved one). A request that resumes
+        from a hit starts with a ring slot that still holds another request's
+        raw keys. If its first token continued a block the cached prefix left
+        open, that block would pool those stale keys.
+        """
+        if cache_hit_alignment_tokens is None:
+            return
+        for owner in self.owners:
+            divisor = owner.cache_hit_alignment_divisor
+            if cache_hit_alignment_tokens % divisor:
+                raise ValueError(
+                    "Sparse QSA needs prefix-cache hits to end on a compressed "
+                    f"block: the cache-hit alignment ({cache_hit_alignment_tokens} "
+                    "tokens) must be a multiple of "
+                    f"{divisor}. Adjust --prefix-match-unit or --block-size."
+                )
+
+    def copy_index_pages(self, src_t: torch.Tensor, dst_t: torch.Tensor) -> None:
+        """Copies ``src_t -> dst_t`` index pages across all allocated index pools."""
+        if self.index_pools:
+            copy_pool_blocks(self.index_pools, src_t, dst_t)
+
+    def release(self, req_ids: Iterable[str]) -> None:
+        """Frees the ring slots of requests that finished or were preempted."""
+        self._slots.release(req_ids)
+
+    def release_stale(self, live_req_ids: Container[str]) -> None:
+        """Frees the ring slots of requests that are not in ``live_req_ids``.
+
+        A request the scheduler skips for a step stays live and keeps its slot.
+        """
+        self._slots.release(
+            [
+                req_id
+                for req_id in self._slots.allocated_req_ids()
+                if req_id not in live_req_ids
+            ]
+        )
+
+    def fill_ring_slots(
+        self,
+        out: torch.Tensor,
+        batch_req_ids: Sequence[str | None],
+        start_index: int,
+        num_reqs: int,
+    ) -> None:
+        """Writes the 0-based ring slot of each row of a chunk into ``out``.
+
+        ``out`` is a host int32 ``[target_num_reqs]`` buffer. Row ``i`` gets the
+        0-based slot of ``batch_req_ids[start_index + i]`` for the first
+        ``num_reqs`` rows the batch holds, leasing one on a request's first
+        step. All other rows (padding, and the rows an idle DP rank replays
+        for a peer) get ``NO_RING_SLOT``.
+        """
+        out.fill_(NO_RING_SLOT)
+        num_live = max(0, min(num_reqs, len(batch_req_ids) - start_index))
+        for row in range(num_live):
+            req_id = batch_req_ids[start_index + row]
+            assert req_id is not None
+            out[row] = self._slots.lease(req_id) - 1
+
+    def build_chunk_ring_indices(
+        self,
+        runner: Any,
+        start_index: int,
+        num_reqs: int,
+        target_num_reqs: int,
+    ) -> torch.Tensor:
+        """Stage device ``qsa_raw_ring_indices`` for the current batch chunk."""
+        # Preempted and finished requests release their slots in
+        # _update_states; this also covers requests dropped any other way.
+        self.release_stale(runner.requests.keys())
+        # Per-call buffer: a later chunk must not refill it while its upload
+        # is in flight.
+        indices = zeros_h2d_source(runner, target_num_reqs)
+        self.fill_ring_slots(indices, runner.input_batch.req_ids, start_index, num_reqs)
+        return stage_h2d_upload(runner, indices)
+
+    def build_dummy_ring_indices(self, runner: Any, num_reqs: int) -> torch.Tensor:
+        """Stage device ``qsa_raw_ring_indices`` filled with ``NO_RING_SLOT``.
+
+        Warmup and idle-DP dummy runs pass this so they compile the same QSA
+        op signature as serving while never touching a live request's ring.
+        """
+        return stage_h2d_upload(
+            runner, torch.full((num_reqs,), NO_RING_SLOT, dtype=torch.int32)
+        )
+
+    def draft_ring_indices(self, chunk_ctx: Any, kernel_num_reqs: int) -> torch.Tensor:
+        """Validate and return the target chunk's ring slots for a draft step."""
+        ring_slots = chunk_ctx.qsa_raw_ring_indices
+        if ring_slots is None or ring_slots.shape != (kernel_num_reqs,):
+            raise ValueError(
+                "Sparse QSA draft needs one ring slot per padded row "
+                f"({kernel_num_reqs} rows)."
+            )
+        return ring_slots
