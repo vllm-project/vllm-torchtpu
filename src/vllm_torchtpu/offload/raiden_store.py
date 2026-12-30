@@ -190,6 +190,7 @@ def _store_server_ip(store_server_ip: str) -> str:
 
 
 _IP_LOCAL_PORT_RANGE_PATH = "/proc/sys/net/ipv4/ip_local_port_range"
+_IP_LOCAL_RESERVED_PORTS_PATH = "/proc/sys/net/ipv4/ip_local_reserved_ports"
 _DEFAULT_EPHEMERAL_PORT_RANGE = (32768, 60999)
 
 
@@ -206,6 +207,61 @@ def _get_ephemeral_port_range(
     except (OSError, ValueError):
         pass
     return _DEFAULT_EPHEMERAL_PORT_RANGE
+
+
+def _get_reserved_port_ranges(
+    path: str = _IP_LOCAL_RESERVED_PORTS_PATH,
+) -> tuple[tuple[int, int], ...]:
+    """Read kernel-reserved local ports from ``ip_local_reserved_ports``.
+
+    The procfs file contains a comma-separated list of single ports and
+    inclusive ``low-high`` ranges (or is empty when none are reserved).
+    """
+    try:
+        with open(path, encoding="utf-8") as f:
+            raw = f.read().strip()
+    except OSError:
+        return ()
+    if not raw:
+        return ()
+    ranges: list[tuple[int, int]] = []
+    for token in raw.split(","):
+        token = token.strip()
+        if not token:
+            continue
+        try:
+            if "-" in token:
+                lo_str, hi_str = token.split("-", 1)
+                lo, hi = int(lo_str), int(hi_str)
+            else:
+                lo = hi = int(token)
+        except ValueError:
+            continue
+        if 0 <= lo <= hi <= 65535:
+            ranges.append((lo, hi))
+    return tuple(ranges)
+
+
+def refuse_ephemeral_ports(ports: Sequence[int]) -> None:
+    """Fail startup when a controller port lies in the ephemeral range and is
+    not excluded via ``ip_local_reserved_ports``, where a listener bound to
+    port 0 can hold it and take its workers' registrations."""
+    lo, hi = _get_ephemeral_port_range()
+    reserved = _get_reserved_port_ranges()
+    inside = [
+        port
+        for port in ports
+        if lo <= port <= hi and not any(r_lo <= port <= r_hi for r_lo, r_hi in reserved)
+    ]
+    if inside:
+        raise ValueError(
+            f"TPURaidenOffloadingConnector: controller ports {inside} fall in the "
+            f"ephemeral range {lo}-{hi} and are not listed in "
+            f"{_IP_LOCAL_RESERVED_PORTS_PATH}, where a listener bound to port 0 "
+            "can hold one and take its workers' registrations; reserve them via "
+            "net.ipv4.ip_local_reserved_ports or set raiden_controller_port "
+            f"outside {lo}-{hi}"
+        )
 
 
 # Host bytes behind one offloaded block, summed over every worker rank, as
@@ -296,6 +352,36 @@ def _require_all_ranks_leaf_kv_cache_specs() -> tuple[Any, ...]:
     return leaves
 
 
+def is_draft_kv_leaf(leaf: Any) -> bool:
+    """A speculative drafter's sliding-window K/V leaf, which `skip_draft_kv`
+    keeps off host: a non-MLA `FullAttentionSpec` with `is_draft` (the runner
+    sets it on each drafter layer in `KVCacheManager.get_kv_cache_spec`) and
+    a `sliding_window`, as the KV cache config holds a drafter's
+    sliding-window layer with the hybrid manager off (which `skip_draft_kv`
+    requires). A `SlidingWindowSpec` leaf is not one: the workers register
+    only `FullAttentionSpec` K/V leaves (`_iter_named_kv_leaves`), so the
+    spec's bytes and the workers' skipped layers come from the same leaves."""
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+    return (
+        isinstance(leaf, FullAttentionSpec)
+        and not isinstance(leaf, MLAAttentionSpec)
+        and leaf.is_draft
+        and leaf.sliding_window is not None
+    )
+
+
+def all_ranks_draft_kv_bytes_per_block() -> int:
+    """The drafter's share of `all_ranks_kv_bytes_per_block`: the page bytes
+    of every `is_draft_kv_leaf` leaf in the specs recorded by
+    `record_all_ranks_leaf_kv_cache_specs` (RuntimeError if none were)."""
+    return sum(
+        leaf.page_size_bytes
+        for leaf in _require_all_ranks_leaf_kv_cache_specs()
+        if is_draft_kv_leaf(leaf)
+    )
+
+
 def iter_leaf_kv_cache_specs(kv_cache_spec):
     """Yield the leaf `KVCacheSpec`s behind a KV cache spec."""
     yield from iter_leaf_specs(kv_cache_spec)
@@ -351,6 +437,10 @@ def has_multi_shapes_kv_caches() -> bool:
         _attention_geometry_key(leaf) for leaf in leaves if _is_mla_family_leaf(leaf)
     }
     return len(geometries) > 1
+
+
+def _ignore_evictions(evicted_hashes: list[bytes]) -> None:
+    """Eviction callback left registered after the manager shuts down."""
 
 
 class RaidenLoadStoreSpec(LoadStoreSpec):
@@ -1143,9 +1233,12 @@ class RaidenOffloadingManager(OffloadingManager):
 
     def shutdown(self) -> None:
         # Unregister first: the callback runs on a Raiden-owned thread and
-        # must not fire into a half-torn-down manager while jobs drain.
+        # must not fire into a half-torn-down manager while jobs drain. The
+        # binding takes a callable only (`set_eviction_callback(self,
+        # callback: object)` rejects None with a TypeError, which aborted the
+        # connector's shutdown before the drain), so swap in a no-op.
         if self._supports_eviction_callback:
-            self._store.set_eviction_callback(None)
+            self._store.set_eviction_callback(_ignore_evictions)
         if self._admissions:
             self.drain_jobs(set(self._admissions.keys()))
 
@@ -1693,6 +1786,7 @@ def derive_offload_namespace(
     offloaded_group_ids: tuple[int, ...] | None = None,
     kv_leaf_counts: tuple[tuple[tuple[int, ...], int], ...] = (),
     drafter_model: tuple[str | None, str | None] | None = None,
+    skip_draft_kv: bool = False,
 ) -> bytes:
     """Derive a deterministic compatibility namespace prefixed to every store and
     registry key.
@@ -1775,6 +1869,9 @@ def derive_offload_namespace(
         # In-graph cos/sin are not bit-identical to the table, so K rotated in
         # one mode must not be loaded by an engine running the other.
         material_fields += ("tpu-raiden-offload-ns6-rope-in-graph",)
+    if skip_draft_kv:
+        # Host blocks without the drafter's arrays are a different layout.
+        material_fields += ("tpu-raiden-offload-ns4-skip-draft-kv",)
     material = repr(material_fields)
     return hashlib.sha256(material.encode()).digest()[:16]
 
@@ -2121,6 +2218,17 @@ def _iter_named_kv_leaves(
                 leaf, MLAAttentionSpec
             ):
                 yield name, leaf
+
+
+def draft_kv_layer_names(kv_cache_config: KVCacheConfig) -> set[str]:
+    """The K/V layers of `kv_cache_config` that `skip_draft_kv` leaves out
+    of the host store: the drafter's sliding-window layers
+    (`is_draft_kv_leaf`)."""
+    return {
+        name
+        for name, leaf in _iter_named_kv_leaves(kv_cache_config)
+        if is_draft_kv_leaf(leaf)
+    }
 
 
 def check_kv_leaves_registered(
@@ -2948,6 +3056,46 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             bytes_per_block_all_ranks = (
                 config.worker_kv_bytes_per_block * self.world_size
             )
+        # skip_draft_kv: keep the speculative drafter's K/V out of the host
+        # store. Its layers are sliding-window, so after a host hit only its
+        # last window is missing and the cost is draft acceptance on that
+        # request; the target output is unaffected. Workers skip registering
+        # those arrays (TPURaidenOffloadingConnector.register_kv_caches), so
+        # the host bytes per block shrink by the same amount on every rank.
+        self.skip_draft_kv = _parse_storage_flag(
+            self.extra_config.get("skip_draft_kv"),
+            default=False,
+            what="kv_connector_extra_config.skip_draft_kv",
+        )
+        if self.skip_draft_kv:
+            if vllm_config.speculative_config is None:
+                raise ValueError(
+                    "TPURaidenOffloadingConnector: skip_draft_kv needs a "
+                    "speculative drafter (--speculative-config)"
+                )
+            # The planned bytes per block cover one group's allocation, while
+            # the drafter's pages are summed over every group; the two agree
+            # only with a single group.
+            if len(kv_cache_config.kv_cache_groups) != 1:
+                raise ValueError(
+                    "TPURaidenOffloadingConnector: skip_draft_kv needs a single "
+                    "KV cache group (--disable-hybrid-kv-cache-manager), got "
+                    f"{len(kv_cache_config.kv_cache_groups)}"
+                )
+            if all_ranks_kv_bytes_per_block() is None:
+                raise ValueError(
+                    "TPURaidenOffloadingConnector: skip_draft_kv needs the "
+                    "per-worker KV bytes per block recorded before the spec "
+                    "is built"
+                )
+            draft_bytes = all_ranks_draft_kv_bytes_per_block()
+            if not draft_bytes:
+                raise ValueError(
+                    "TPURaidenOffloadingConnector: skip_draft_kv found no "
+                    "sliding-window drafter K/V layers (KVCacheSpec.is_draft) "
+                    "in the recorded KV cache specs"
+                )
+            bytes_per_block_all_ranks -= draft_bytes
         assert bytes_per_block_all_ranks > 0
         self.offload_logical_blocks_capacity = int(
             int(cpu_bytes_to_use) // bytes_per_block_all_ranks
@@ -3000,6 +3148,7 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                 else (speculative_config.model, speculative_config.revision)
             ),
             rope_in_graph=rope_in_graph_flag.in_graph_enabled(vllm_config),
+            skip_draft_kv=self.skip_draft_kv,
         )
 
         # Shared-memory host pools (RAIDEN_SHM_KEY) are currently unsupported.
@@ -3029,29 +3178,13 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         if dp_rank_local is None:
             dp_rank_local = dp_rank
         self.dp_rank = vllm_config.parallel_config.data_parallel_index
-        base_controller_port = int(
+        self._dp_rank_local = dp_rank_local
+        self._controller_port_base = int(
             self.extra_config.get("raiden_controller_port", _DEFAULT_CONTROLLER_PORT)
         )
-        self.raiden_controller_port = dp_rank_local + base_controller_port
+        self.raiden_controller_port = dp_rank_local + self._controller_port_base
         if isinstance(self.raiden_controller_port, int):
-            ephemeral_low, ephemeral_high = _get_ephemeral_port_range()
-            if ephemeral_low <= self.raiden_controller_port <= ephemeral_high:
-                logger.warning(
-                    "TPURaidenOffloadingConnector: raiden_controller_port %d "
-                    "(base=%d + dp_rank_local=%d) falls inside the host "
-                    "ephemeral port range %d..%d (%s); a client socket on this "
-                    "host may claim the port before KVCacheStore binds it. Set "
-                    "'raiden_controller_port' in kv_connector_extra_config "
-                    "outside ip_local_port_range (for example, < %d such as %d).",
-                    self.raiden_controller_port,
-                    base_controller_port,
-                    dp_rank_local,
-                    ephemeral_low,
-                    ephemeral_high,
-                    _IP_LOCAL_PORT_RANGE_PATH,
-                    ephemeral_low,
-                    _DEFAULT_CONTROLLER_PORT,
-                )
+            refuse_ephemeral_ports([self.raiden_controller_port])
         self.raiden_job_name = str(
             self.extra_config.get("raiden_job_name", f"vllm-offload-{config.engine_id}")
         )
