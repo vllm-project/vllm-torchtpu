@@ -132,3 +132,45 @@ def test_dense_matmuls_estimate_their_flops_and_bytes():
     assert (
         got["bytes_accessed"] == 600 * 3072 * 2 + 2 * 2048 * 3072 * 2 + 600 * 2048 * 4
     )
+
+
+V6E, V7X = 128 * 2**20, 64 * 2**20  # VMEM bytes per TensorCore
+
+
+@pytest.mark.parametrize("vmem", [V6E, V7X])
+def test_hy4_flash_shapes_keep_the_default_blocks(vmem):
+    # The router logits, the latent down and up (with the shared expert's
+    # addend) projections at a 8,192-token step, and the lm_head shard.
+    assert dense_matmul.dense_block(8192, 3072, 512, 4, False, 256, vmem) == 256
+    assert dense_matmul.dense_block(8192, 3072, 1536, 2, False, 256, vmem) == 256
+    assert dense_matmul.dense_block(8192, 1536, 3072, 2, True, 256, vmem) == 256
+    assert dense_matmul.streamed_blocks(512, 3072, 15104, 2, 512, 1024, vmem) == (
+        512,
+        1024,
+    )
+
+
+def test_dense_block_shrinks_to_fit_vmem():
+    # A 32 MiB weight passes the quarter-of-VMEM gate on a v6e; 256 tokens of
+    # f32 output would take 60.8 MB of the 48 MiB limit, 128 take 47.2 MB.
+    assert dense_matmul.dense_block(512, 2048, 8192, 4, False, 256, V6E) == 128
+    assert dense_matmul.dense_block(512, 2048, 8192, 2, True, 256, V6E) == 128
+    with pytest.raises(NotImplementedError, match="above its 0 MiB limit"):
+        dense_matmul.dense_block(512, 2048, 8192, 4, False, 256, 2**20)
+
+
+def test_streamed_blocks_shrink_the_weight_rows_first():
+    # [1024, 6144] tokens and a [15104, 6144] weight on a v7x: 41.9 MB at
+    # (512, 1024) is above the 32 MiB limit; 512 weight rows fit.
+    assert dense_matmul.streamed_blocks(1024, 6144, 15104, 2, 512, 1024, V7X) == (
+        512,
+        512,
+    )
+    # A 4 MiB limit: the rows stop at 128 (3 MiB of weight blocks), then 32
+    # tokens fit.
+    assert dense_matmul.streamed_blocks(1024, 6144, 15104, 2, 512, 1024, 8 * 2**20) == (
+        32,
+        128,
+    )
+    with pytest.raises(NotImplementedError, match="above its 0 MiB limit"):
+        dense_matmul.streamed_blocks(1024, 6144, 15104, 2, 512, 1024, 2**20)
