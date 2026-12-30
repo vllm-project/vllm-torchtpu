@@ -372,6 +372,11 @@ def test_only_the_batched_kernel_reports_a_schedule_bound(vllm_config_context):
             {"_kernel_entry": _pallas_rpa_kernel_local},
             False,
         ),
+        (
+            PallasBatchedRPAAttentionBackendImpl,
+            {"_batched_rpa_module": "a_model.kernels.batched_rpa"},
+            False,
+        ),
         (PallasAttentionBackendImpl, {}, False),
     ],
     ids=[
@@ -384,6 +389,7 @@ def test_only_the_batched_kernel_reports_a_schedule_bound(vllm_config_context):
         "sliding-window",
         "non-causal-sliding-window",
         "local-draft",
+        "model-kernel-package",
         "default",
     ],
 )
