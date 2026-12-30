@@ -313,26 +313,36 @@ def test_uint32_owners_go_to_the_kernel_in_place(monkeypatch):
     np.testing.assert_array_equal(np.asarray(new_aux), np.asarray(aux + 1))
 
 
-def test_uint32_owners_are_gathered_when_tokens_exceed_requests(monkeypatch):
+def test_uint32_owners_go_to_the_kernel_in_place_in_mixed_steps(monkeypatch):
+    """With more tokens than requests (a prefill chunk beside decodes) the
+    uint32 owners still go to the fused kernel in place, with the requests'
+    own block ids: no gather, no scatter."""
     heads, dim = 2, ROW_WORDS
     seen = {}
 
     def fake_core(lower_bound, eps, num_spec_tokens=0, **paged):
         seen.update(paged)
-        return _fake_fused_core(lower_bound, eps, num_spec_tokens, **paged)
 
-    def gather(*args, **kwargs):
-        seen["gathered"] = True
-        return _gather_region(*args, **kwargs)
+        def core(mixed_qkv, raw_gate, beta, output_gate, conv, rec, *rest):
+            seen["conv"], seen["rec"], seen["state_indices"] = conv, rec, rest[5]
+            out = jnp.zeros((mixed_qkv.shape[0], heads, dim), mixed_qkv.dtype)
+            return out, conv + 1, rec + 2
+
+        return core
+
+    def no_gather(*args, **kwargs):
+        raise AssertionError("uint32 owners must not be gathered")
 
     monkeypatch.setattr(kda, "_build_fused_core", fake_core)
-    monkeypatch.setattr(kda.pool_adapters, "gather_region", gather)
-    monkeypatch.setattr(kda.pool_adapters, "scatter_region", _scatter_region)
+    monkeypatch.setattr(kda.pool_adapters, "gather_region", no_gather)
+    monkeypatch.setattr(kda.pool_adapters, "scatter_region", no_gather)
     lens, blocks = [1, 4], [5, 2]
     main = jnp.zeros((6, heads * dim, ROW_WORDS), jnp.uint32)
     aux = jnp.zeros((6, (TAPS - 1) * 3 * heads * dim // ROW_WORDS, ROW_WORDS))
+    aux = aux.astype(jnp.uint32)
     tokens = sum(lens)
-    kda._pooled_kda_core(
+    state = jnp.asarray(blocks, jnp.int32)
+    out, new_main, new_aux = kda._pooled_kda_core(
         jnp.zeros((tokens, 3 * heads * dim), jnp.bfloat16),
         jnp.zeros((tokens, heads * dim), jnp.bfloat16),
         jnp.zeros((tokens, heads), jnp.bfloat16),
@@ -343,13 +353,18 @@ def test_uint32_owners_are_gathered_when_tokens_exceed_requests(monkeypatch):
         jnp.zeros((heads * dim,), jnp.float32),
         jnp.zeros((dim,), jnp.float32),
         jnp.asarray(np.concatenate([[0], np.cumsum(lens)]), jnp.int32),
-        jnp.asarray(blocks, jnp.int32),
+        state,
         jnp.asarray(lens, jnp.int32),
         jnp.asarray([1, 1, 2], jnp.int32),
         lower_bound=None,
         eps=1e-6,
         pool_block_tokens=main.shape[1],
-        conv_pool=aux.astype(jnp.uint32),
+        conv_pool=aux,
     )
-    assert seen.get("gathered") and "paged_state_shape" not in seen
+    assert seen["paged_state_shape"] == (heads, dim, dim)
     assert seen["transposed_state"] is True
+    assert seen["conv"] is aux and seen["rec"] is main
+    assert seen["state_indices"] is state
+    assert out.shape == (tokens, heads, dim)
+    np.testing.assert_array_equal(np.asarray(new_main), np.asarray(main + 2))
+    np.testing.assert_array_equal(np.asarray(new_aux), np.asarray(aux + 1))

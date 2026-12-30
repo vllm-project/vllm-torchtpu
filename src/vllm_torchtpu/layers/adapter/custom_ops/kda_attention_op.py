@@ -556,14 +556,10 @@ def _pooled_kda_core(
     # kernel's own layout, so the fused kernel addresses the pages in place:
     # no gather, staging copy or scatter per step. Verify windows and
     # rank-sharded conv rows go through the gather below (`split` is always 1
-    # with a conv pool; the check guards the page addressing). Programs with
-    # more tokens than requests (prefill/mixed) also keep the gather: with the
-    # in-place path in the 8192-token GLM-5.3 step, the DSA indexer's dense
-    # logits kernel ran 1.9x slower (same kernel, same inputs; cause not found).
+    # with a conv pool; the check guards the page addressing).
     if (
         conv_pool is not None
         and not num_spec_tokens
-        and mixed_qkv.shape[0] <= num_reqs
         and split == 1
         and conv_shard_heads in (None, num_heads)
         and pool.dtype == conv_pool.dtype == jnp.uint32
