@@ -211,10 +211,11 @@ def test_one_gate_block_matches_the_wide_form_bitwise():
 
 
 @pytest.mark.skipif("jax.default_backend() != 'tpu'", reason="TPU7x mHC kernel")
-@pytest.mark.parametrize("tokens", [256, 384])
+@pytest.mark.parametrize("tokens", [256, 384, 1024])
 def test_multi_tile_rows_match_single_tiles(tokens):
     # Rows are independent: each 128-token tile of a multi-tile call (even
-    # and odd tile counts) must equal that 128-row block run as its own call.
+    # and odd tile counts, and more tiles than input buffers) must equal that
+    # 128-row block run as its own call.
     x, flat, post, comb, pre, weight, scale, base, norm = _inputs(tokens)
     layout = {
         "unpadded_gates": True,

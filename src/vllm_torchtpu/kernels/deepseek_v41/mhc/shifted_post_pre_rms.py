@@ -52,6 +52,11 @@ def is_supported_shape(t: int, m: int, d: int) -> bool:
     return t > 0 and t % 16 == 0 and m == 4 and d == 5120
 
 
+# From this many tokens every tile starts its output writes before its
+# projection, also when the call has more tiles than input buffers (the
+# multi-tile prefill sizes); smaller calls keep the decode schedule.
+_EARLY_OUTPUT_MIN_TOKENS = 256
+
 # Up to this many tokens the seam's mix work ends well before its weight has
 # landed, so the weight is read in chunks and projected chunk by chunk.
 _CHUNKED_WEIGHT_MAX_TOKENS = 16
@@ -148,8 +153,10 @@ def shifted_post_pre_rms(
     num_tiles = t // token_tile
     input_buffers = min(3, num_tiles)
     output_buffers = min(2, num_tiles)
-    # Early stores shorten the drain for batches that fit in the input buffers.
-    early_output = num_tiles <= input_buffers
+    # Early stores (each tile's, before its projection) shorten the drain for
+    # batches that fit in the input buffers, and keep the output DMAs busy
+    # during the projections at prefill sizes.
+    early_output = num_tiles <= input_buffers or t >= _EARLY_OUTPUT_MIN_TOKENS
     m = pre.shape[-1]
     width = m * d
     parts = 3
