@@ -491,7 +491,7 @@ def test_default_eval_must_name_the_goldens_that_config_finds(tmp_path, golden_r
 
 
 def test_default_eval_rejects_model_local_golden_shadowing_legacy_baseline(tmp_path):
-    """Default eval cannot point at a model-local golden while legacy baseline exists."""
+    """Default eval cannot shadow an existing legacy baseline with a local golden."""
     repo = _make_mini_repo(tmp_path)
     local_rel = (
         "src/vllm_torchtpu/models/demo_model/validation/baselines/"
