@@ -280,7 +280,12 @@ def worst_case_schedule_chunks(cfgs: "RpaConfigs") -> int:
     under a causal sliding window, which bounds the blocks of every q block.
     A non-causal window bounds only the first of them: a non-causal q block
     visits every KV block from its window's start to the sequence's end
-    (schedule.py's get_end_k_idx), so it counts the whole block table."""
+    (schedule.py's get_end_k_idx), so it counts the whole block table.
+    Under speculative decoding (decode_query_size > 1) a sequence can run
+    past its block table by up to decode_query_size tokens: a drafter's
+    rows attend to the tokens they draft past the scheduled ones (the
+    runner's _draft_attention_calls; Eagle3's later steps reach K - 1 past,
+    a DFlash block K + 1), so the full table counts that many more."""
     # A sequence without new tokens has no q block (schedule.py's seq_loop),
     # so a call of total_q_tokens tokens has at most that many sequences
     # with one, whatever num_seqs its bucket pads to.
@@ -319,6 +324,8 @@ def worst_case_schedule_chunks(cfgs: "RpaConfigs") -> int:
         pairs += sum(visits(j) for j in range(1, extra_q_blocks + 1))
     else:
         kv_tokens = cfgs.serve.pages_per_seq * cfgs.serve.page_size
+        if cfgs.serve.decode_query_size > 1:
+            kv_tokens += cfgs.serve.decode_query_size
         q_blocks = active_seqs + extra_q_blocks
         pairs = q_blocks * capped(pl.cdiv(kv_tokens, cfgs.bkv_sz))
     steps = pl.cdiv(pairs, cfgs.batch_size)
