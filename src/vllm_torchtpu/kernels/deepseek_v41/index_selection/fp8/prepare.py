@@ -35,12 +35,12 @@ def supports_sorted_fp8(
         # page one owner row wide; the write is bitwise the native writer's.
         (page_size in (128, 256), f"index page size {page_size}, kernel 128/256"),
         (
-            len(banks) == 2
+            len(banks) in (1, 2)
             and all(
                 bank.ndim == 2 and bank.shape[1] == 128 and bank.dtype == jnp.int32
                 for bank in banks
             ),
-            "index cache is not two int32[*,128] banks",
+            "index cache is not one or two int32[*,128] banks",
         ),
     )
     return admit("indexer_fp8", problem, tokens=keys.shape[0], buckets=INDEXER_TOKENS)

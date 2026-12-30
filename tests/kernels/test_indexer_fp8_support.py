@@ -9,21 +9,22 @@ import pytest
 from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8 import prepare
 
 
-def descriptors(tokens=288, width=128, key_dtype=jnp.bfloat16):
-    banks = (jax.ShapeDtypeStruct((512, 128), jnp.int32),) * 2
+def descriptors(tokens=288, width=128, key_dtype=jnp.bfloat16, num_banks=2):
+    banks = (jax.ShapeDtypeStruct((512, 128), jnp.int32),) * num_banks
     records = jax.ShapeDtypeStruct((tokens,), jnp.int32)
     keys = jax.ShapeDtypeStruct((tokens, width), key_dtype)
     return banks, records, keys
 
 
+@pytest.mark.parametrize("num_banks", [1, 2])
 @pytest.mark.parametrize("page", [128, 256])
-@pytest.mark.parametrize("tokens", [128, 256, 288, 384, 512])
-def test_verified_shapes_supported(monkeypatch, tokens, page):
+@pytest.mark.parametrize("tokens", [16, 32, 64, 128, 256, 288, 384, 512])
+def test_verified_shapes_supported(monkeypatch, tokens, page, num_banks):
     monkeypatch.setattr(jax, "default_backend", lambda: "tpu")
-    assert prepare.supports_sorted_fp8(*descriptors(tokens), page)
+    assert prepare.supports_sorted_fp8(*descriptors(tokens, num_banks=num_banks), page)
 
 
-@pytest.mark.parametrize("tokens", [0, 1, 127, 129, 255, 287, 289, 513, 1024])
+@pytest.mark.parametrize("tokens", [0, 1, 15, 48, 127, 129, 255, 287, 289, 513, 1024])
 def test_unverified_shapes_fallback(monkeypatch, tokens):
     monkeypatch.setattr(jax, "default_backend", lambda: "tpu")
     assert not prepare.supports_sorted_fp8(*descriptors(tokens), 256)
@@ -51,15 +52,20 @@ def test_layout_contract_fallback(monkeypatch, change):
     elif change == "page":
         page = 64
     elif change == "banks":
-        banks = banks[:1]
+        banks = banks + banks[:1]
     elif change == "bank_dtype":
         banks = (jax.ShapeDtypeStruct((512, 128), jnp.float32),) * 2
     assert not prepare.supports_sorted_fp8(banks, records, keys, page)
 
 
+@pytest.mark.parametrize("num_banks", [1, 2])
 @pytest.mark.parametrize("page_size", [128, 256])
-@pytest.mark.parametrize(("tokens", "invalid"), [(128, False), (288, True)])
-def test_sorted_write_matches_native(monkeypatch, page_size, tokens, invalid):
+@pytest.mark.parametrize(
+    ("tokens", "invalid"), [(16, True), (64, True), (128, False), (288, True)]
+)
+def test_sorted_write_matches_native(
+    monkeypatch, page_size, tokens, invalid, num_banks
+):
     """The fused writer (interpreted) is bitwise the native writer."""
     import functools
 
@@ -82,9 +88,10 @@ def test_sorted_write_matches_native(monkeypatch, page_size, tokens, invalid):
     rows = (33 * page_size + 127) // 128
     pages, stride, offset = 8, rows + 1, 3
     split = offset + 4 * stride
+    sizes = (split, offset + pages * stride + 5 - split)
     banks = tuple(
         jnp.asarray(rng.integers(-(2**31), 2**31, (n, 128)).astype(np.int32))
-        for n in (split, offset + pages * stride + 5 - split)
+        for n in (sizes if num_banks == 2 else (sum(sizes),))
     )
     layout = cache.PackedFP8Layout(pages, stride, offset, page_size)
     records = rng.choice(pages * page_size, tokens, replace=False)

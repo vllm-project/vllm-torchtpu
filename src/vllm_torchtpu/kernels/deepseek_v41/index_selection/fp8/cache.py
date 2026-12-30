@@ -161,9 +161,13 @@ def write_fp8_records(
     total_rows = sum(bank.shape[0] for bank in banks)
     valid = (bases >= 0) & (bases + layout.page_rows <= first_rows)
     valid |= (bases >= first_rows) & (bases + layout.page_rows <= total_rows)
-    bases, order = jax.lax.sort_key_val(
-        jnp.where(valid, bases, total_rows), jnp.arange(count, dtype=jnp.int32)
-    )
+    bases = jnp.where(valid, bases, total_rows)
+    order = jnp.arange(count, dtype=jnp.int32)
+    if count <= rank_sort.RANK_SORT_MAX:
+        hit = rank_sort.rank_hits(rank_sort.stable_rank(bases))
+        bases, order = (rank_sort.take_ranked(hit, x) for x in (bases, order))
+    else:
+        bases, order = jax.lax.sort_key_val(bases, order)
     _, scales, _ = quantize_index_rows(keys)
     columns, values = prepare_sorted_fp8(keys, columns, order, scales)
     batch = min(count, PACKED_FP8_WRITE_BATCH)
