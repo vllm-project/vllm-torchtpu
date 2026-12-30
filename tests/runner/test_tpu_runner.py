@@ -5357,6 +5357,103 @@ def test_precompile_substitute_placeholder_token_matches_2d_sampled_tokens(monke
     assert int(out[5].item()) == 202
 
 
+@pytest.mark.parametrize("num_reqs", [2, 4], ids=["padded", "full_chunk"])
+@pytest.mark.parametrize("step", ["verify", "prefill_bootstrap"])
+@pytest.mark.parametrize(
+    "method, draft_dtype",
+    [("mtp", torch.int32), ("dflash", torch.int64)],
+    ids=["mtp_int32", "dflash_int64"],
+)
+def test_precompile_substitute_placeholder_token_matches_parked_spec_source(
+    monkeypatch, method, draft_dtype, step, num_reqs
+):
+    """Both async-spec assemblers build the stride-(1+K) source in the
+    drafter's token dtype, whatever the step: int32 from Eagle3 and MTP, int64
+    from the DFlash family. `_park_async_spec_source` parks it as a plain
+    int32 tensor, the one span variant the precompile warms, so the next
+    step's substitution compiles nothing."""
+    from torch._dynamo.testing import CompileCounter
+
+    # Every parametrization compiles the same code object: start each from an
+    # empty cache, below the recompile limit.
+    torch._dynamo.reset()
+    counter = CompileCounter()
+    orig_fn = tpu_runner._substitute_placeholder_token._torchdynamo_orig_callable
+    compiled_sub = torch.compile(
+        orig_fn, backend=counter, fullgraph=True, dynamic=False
+    )
+    monkeypatch.setattr(tpu_runner, "_substitute_placeholder_token", compiled_sub)
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda _out: None)
+
+    K, rows = 3, 4
+    req_ids = [f"req{i}" for i in range(num_reqs)]
+    runner = object.__new__(TPUModelRunner)
+    runner.scheduler_config = SimpleNamespace(async_scheduling=True)
+    runner.speculative_config = SimpleNamespace(
+        num_speculative_tokens=K, method=method, use_eagle=lambda: method == "mtp"
+    )
+    runner._pp_is_last = True
+    runner._async_spec_source_rows = lambda: rows
+    runner.num_reqs_paddings = [rows]
+    runner.num_tokens_paddings = [rows * (1 + K)]
+    runner.device = torch.device("cpu")
+    runner._adaptive_verification = None
+    runner.pcp_manager = None
+    runner.input_batch = SimpleNamespace(req_ids=req_ids)
+    runner._fast_token_substitution = False
+    runner._update_num_xla_graphs = lambda _name: None
+    runner._registered_h2d_sources = set()
+    runner._unfenced_h2d_sources = []
+    runner._precompile_substitute_placeholder_token()
+    warmed = counter.frame_count
+
+    bonus = 100_000 + torch.arange(num_reqs, dtype=torch.int32)
+    drafts = (200_000 + torch.arange(num_reqs * K).view(num_reqs, K)).to(draft_dtype)
+    if step == "verify":
+        # The rejection sampler's int32 output: one accepted draft, the bonus.
+        verified = torch.full((num_reqs, 1 + K), INVALID_TOKEN_ID, dtype=torch.int32)
+        verified[:, 0] = 7
+        verified[:, 1] = bonus
+        md = SimpleNamespace(
+            draft_lengths=torch.full((num_reqs,), K, dtype=torch.int32),
+            draft_lengths_cpu=np.full(num_reqs, K, dtype=np.int32),
+        )
+        state = SimpleNamespace(
+            num_reqs_list=[num_reqs], spec_decode_metadata_list=[md]
+        )
+        assembled = runner._assemble_async_spec_substitution(drafts, [verified], state)
+    else:
+        # The sampler's int64 argmax.
+        sampled = bonus.to(torch.int64).unsqueeze(1)
+        assembled = runner._assemble_async_prefill_bootstrap(
+            drafts, [sampled], [num_reqs]
+        )
+    chunks, next_token_indices, num_rejected, num_draft_per_req = assembled
+    parked, parked_rejected = runner._park_async_spec_source(chunks[0], num_rejected)
+    assert parked.dtype == torch.int32
+    assert parked._base is None
+
+    runner._pre_async_results = AsyncPreResults(
+        req_ids=req_ids,
+        next_tokens_tpu=parked,
+        request_seq_lens=[],
+        discard_sampled_tokens_req_indices=[],
+        req_id_to_index_copy={r: next_token_indices[i] for i, r in enumerate(req_ids)},
+        spec_decode_num_rejected_tokens=parked_rejected,
+        num_draft_per_req=num_draft_per_req,
+    )
+    dst, src = runner._prepare_async_token_substitution_indices(
+        0, num_reqs, np.full(num_reqs, 1 + K, dtype=np.int32)
+    )
+    input_ids = torch.full((rows * (1 + K),), -1, dtype=torch.int32)
+    with torch.no_grad():
+        out = runner._apply_async_token_substitution(input_ids, dst, src)
+
+    assert counter.frame_count == warmed
+    expected = torch.cat([bonus.unsqueeze(1), drafts.to(torch.int32)], dim=1)
+    assert torch.equal(out[: num_reqs * (1 + K)], expected.flatten())
+
+
 def test_load_model_eagerly_initializes_sampling_generator_before_transfers(
     monkeypatch,
 ):
