@@ -141,7 +141,8 @@ def installed_model_all_reduce() -> str | None:
 
 def model_all_reduce_impl() -> ModelAllReduce | None:
     """The `ModelAllReduce` in use (`install_model_all_reduce`), if any: a
-    model may run an all-reduce of that group inside a kernel of its own."""
+    model may run an all-reduce of that group inside a kernel of its own.
+    The ranks stay with the implementation, which `setup()` gave them."""
     return None if _model_all_reduce is None else _model_all_reduce.impl
 
 
