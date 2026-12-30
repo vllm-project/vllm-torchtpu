@@ -828,8 +828,14 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             return cached[2]
         # Set at load (runner.utils.relayout_rope_tables) for 64-wide tables.
         pairs = getattr(self, "_tpu_rope_pairs", None)
-        if pairs is not None:
+        if pairs is not None and getattr(self, "non_causal_multi_token_decode", False):
+            # DSpark draft stages overlap the SparseCore fetch with main_proj.
             rows = preprocess_ops.rope_paired_rows_sc()(pairs, positions)
+        elif pairs is not None:
+            # Target stages consume the rows first thing: a SparseCore fetch
+            # (~42 us on v7x at 16 tokens) waits where the TensorCore takes
+            # 2.7 us (14.0 vs 25.9 us at 1024 tokens).
+            rows = preprocess_ops.rope_paired_rows()(pairs, positions)
         else:
             rows = preprocess_ops.rope_rows()(table, positions)
         if stage_cache is not None:
@@ -2078,6 +2084,7 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             # Register before TorchDynamo captures the first model forward.
             eps = self.kv_norm.variance_epsilon
             preprocess_ops.rope_rows()
+            preprocess_ops.rope_paired_rows()
             preprocess_ops.rope_paired_rows_sc()
             preprocess_ops.qa_rope(True, eps)
             preprocess_ops.qa_rope(False, eps)  # DSpark context KV
