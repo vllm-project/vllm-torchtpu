@@ -93,6 +93,7 @@ def _make_stub_down_proj(
     *,
     prefix: str = "model.layers.0.mlp.down_proj",
     flipped: bool = True,
+    input_is_parallel: bool = True,
     weight_dtype: torch.dtype = torch.float8_e4m3fn,
     scale_dtype: torch.dtype = torch.float32,
     rejection_reason: str | None = None,
@@ -112,7 +113,7 @@ def _make_stub_down_proj(
     torch.nn.Module.__init__(layer)
     layer.prefix = prefix
     layer.quant_method = qm
-    layer.input_is_parallel = True
+    layer.input_is_parallel = input_is_parallel
     layer.return_bias = True
     layer.skip_bias_add = False
     layer.tp_size = 1
@@ -276,6 +277,7 @@ def test_arm_mlp_guards_and_fp8_apply_dispatch_cpu(monkeypatch):
     # Drafter, unflipped, non-floating scale, and canonical rejections return False.
     for down in (
         _make_stub_down_proj(prefix="draft_model.layers.0.mlp.down_proj"),
+        _make_stub_down_proj(input_is_parallel=False),
         _make_stub_down_proj(flipped=False),
         _make_stub_down_proj(scale_dtype=torch.int32),
         _make_stub_down_proj(rejection_reason="block-scaled"),

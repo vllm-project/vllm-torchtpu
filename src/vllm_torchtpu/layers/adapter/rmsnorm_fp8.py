@@ -189,6 +189,7 @@ def arm_norm_and_proj(
         return _reject(quant_err)
 
     weight = proj.weight
+    assert isinstance(weight, torch.Tensor)
 
     if (
         norm.weight.ndim != 1

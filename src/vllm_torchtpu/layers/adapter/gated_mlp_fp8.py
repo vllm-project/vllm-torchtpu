@@ -141,6 +141,8 @@ def arm_mlp(
         )
     if down_proj.prefix.startswith(_DRAFTER_PREFIXES):
         return _reject(f"drafter prefix {down_proj.prefix!r}")
+    if not down_proj.input_is_parallel:
+        return _reject("input_is_parallel=False")
 
     quant_method = down_proj.quant_method
     if not isinstance(quant_method, VllmFp8LinearMethodTPU):
@@ -151,6 +153,7 @@ def arm_mlp(
         return _reject(quant_err)
 
     weight = down_proj.weight
+    assert isinstance(weight, torch.Tensor)
 
     if select_block_m(FP8_MIN_TOKENS, weight.shape[0], vmem_capacity_bytes) is None:
         return _reject(
