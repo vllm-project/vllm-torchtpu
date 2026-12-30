@@ -749,6 +749,8 @@ def prebuild_routing_moe(layer, activation: str) -> Any | None:
     split_reason = _split_refusal(layer, ep, split)
     if split_reason is not None:
         raise _refusal(split_reason)
+    if sp_local_expert_counts and use_sp and remote_scatter:
+        _tk_packed_gather()
 
     layer.register_buffer(
         ROUTING_MOE_EP_SHARD_IDX_ATTR,
