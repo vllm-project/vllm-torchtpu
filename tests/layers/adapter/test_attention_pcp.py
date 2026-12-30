@@ -359,7 +359,7 @@ def test_only_the_batched_kernel_reports_a_schedule_bound(vllm_config_context):
             {"kv_replicated_over_dcp": True, "use_causal_mask": False},
             False,
         ),
-        (PallasBatchedRPAAttentionBackendImpl, {"rpa_kernel_bundled": object()}, False),
+        (PallasBatchedRPAAttentionBackendImpl, {"sharded_draft_dcp": object()}, False),
         (PallasBatchedRPAAttentionBackendImpl, {"head_size": 64}, False),
         (PallasBatchedRPAAttentionBackendImpl, {"sliding_window": 4096}, False),
         (
@@ -379,7 +379,7 @@ def test_only_the_batched_kernel_reports_a_schedule_bound(vllm_config_context):
         "pcp",
         "dcp",
         "dcp-replicated-draft",
-        "bundled",
+        "sharded-draft-dcp",
         "head-dim-64",
         "sliding-window",
         "non-causal-sliding-window",
@@ -388,8 +388,8 @@ def test_only_the_batched_kernel_reports_a_schedule_bound(vllm_config_context):
     ],
 )
 def test_only_a_one_pass_batched_layer_reports_its_schedule(impl_cls, state, runs):
-    """Read on the attributes that initialize_kernel, setup_bundled and the
-    runner's draft relocation set, without building a kernel. A layer with a
+    """Read on the attributes that initialize_kernel, enable_sharded_draft_dcp
+    and the runner's draft relocation set, without building a kernel. A layer with a
     sliding window, causal or not, runs the batched kernel in one pass but is
     not checked: the window bounds what the kernel schedules, not the
     runner's count."""
@@ -398,7 +398,7 @@ def test_only_a_one_pass_batched_layer_reports_its_schedule(impl_cls, state, run
         _pcp_streaming=False,
         dcp_world_size=1,
         kv_replicated_over_dcp=False,
-        rpa_kernel_bundled=None,
+        sharded_draft_dcp=None,
         head_size=256,
         sliding_window=None,
         use_causal_mask=True,
@@ -406,6 +406,46 @@ def test_only_a_one_pass_batched_layer_reports_its_schedule(impl_cls, state, run
     for name, value in {**defaults, **state}.items():
         setattr(impl, name, value)
     assert impl.runs_batched_rpa_schedule() is runs
+
+
+@pytest.mark.parametrize(
+    ("impl_cls", "state"),
+    [
+        (PallasAttentionBackendImpl, {}),
+        (
+            PallasBatchedRPAAttentionBackendImpl,
+            {"_kernel_entry": _pallas_rpa_kernel_local},
+        ),
+    ],
+    ids=["default", "local-draft"],
+)
+def test_a_layer_on_another_kernel_entry_reads_no_batched_layer_state(impl_cls, state):
+    """The runner asks every attention layer whether it runs the batched
+    kernel's schedule. A layer on another kernel entry answers from its
+    entry alone, so it needs none of the attributes the batched kernel's
+    answer reads (here none of them is set)."""
+    impl = object.__new__(impl_cls)
+    for name, value in state.items():
+        setattr(impl, name, value)
+    assert impl.runs_batched_rpa_schedule() is False
+
+
+def test_a_sharded_draft_dcp_layer_reports_no_schedule(cpu_vllm_config_context):
+    """A drafter layer whose KV is DCP-sharded like the target's
+    (enable_sharded_draft_dcp, which the DFlash drafter calls under DCP)
+    attends through the drafter's own implementation: initialize_kernel
+    builds no kernel for it and leaves its DCP world size at 1. It runs no
+    batched kernel, so it reports no schedule for the runner to check."""
+    impl = _batched_impl()
+    impl.kv_replicated_over_dcp = True
+    layer = torch.nn.Module()
+    layer.register_buffer("_k_scale", torch.ones(()))
+    impl.enable_sharded_draft_dcp(
+        layer, impl=MagicMock(), dcp=2, dcp_rank=1, kv_head_replicas=1
+    )
+    impl.initialize_kernel(layer)
+    assert impl.dcp_world_size == 1 and impl.rpa_kernel is None
+    assert not impl.runs_batched_rpa_schedule()
 
 
 def test_streaming_rpa_partition_specs_cover_pcp_and_tp_axes():

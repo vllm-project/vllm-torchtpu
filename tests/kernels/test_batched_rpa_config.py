@@ -21,10 +21,8 @@ import jax.numpy as jnp
 import pytest
 
 from tests.kernels.experimental.batched_rpa.batched_rpa_test_utils import (
-    trace_ragged_paged_attention,
-)
-from tests.kernels.experimental.batched_rpa.rpa_test_utils import (
     rpa_kernels_of_a_16_token_bucket,
+    trace_ragged_paged_attention,
 )
 from vllm_torchtpu.kernels.experimental.batched_rpa import configs, kernel, wrapper
 
