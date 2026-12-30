@@ -1648,6 +1648,7 @@ def fused_ep_moe_v2(
         gather_positions,
         logical_intermediate_size,
         dispatch_chunks,
+        bool(tail_barrier),
     )
     body, out_specs = {
         "fused": (local_fn, (P(ax), P()) if has_expert_load else P(ax)),
