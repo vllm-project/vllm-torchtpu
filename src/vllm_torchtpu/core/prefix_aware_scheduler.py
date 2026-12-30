@@ -21,7 +21,8 @@ docs/user_guide/disaggregated_serving.md. Enable with
 not on a pipeline-parallel (PP > 1) leg, where it turns pipeline chunk sizing
 off. The promotion takes the place of vLLM's cache-aware reorder, so
 ``--cache-aware-admission-window`` and ``--cache-aware-admission-threshold``
-have no effect with this scheduler.
+have no effect with this scheduler, which logs a warning when the window is
+set.
 
 Cached means resident in HBM or, with ``--additional-config
 '{"paw_connector_warmth": true}'`` and a KV connector that implements
@@ -106,6 +107,20 @@ class PrefixAwareScheduler(AsyncScheduler):
             else None
         )
         self._paw_external_cache = {}
+        # vLLM set cache_aware_window from --cache-aware-admission-window (0
+        # unless it is set with the FCFS policy and prefix caching). The
+        # promotion replaces that reorder, so the window and its threshold
+        # have no effect; say so.
+        if self.cache_aware_window:
+            logger.warning_once(
+                "PrefixAwareScheduler replaces vLLM's cache-aware reorder, so "
+                "--cache-aware-admission-window %d and "
+                "--cache-aware-admission-threshold %s have no effect (its "
+                "warmest-first promotion uses a window of %d).",
+                self.cache_aware_window,
+                self.cache_aware_threshold,
+                self.WINDOW,
+            )
         # vLLM calls _reorder_waiting_by_cached_prefix, which runs the
         # promotion here, only while cache_aware_window is set.
         self.cache_aware_window = self.WINDOW
