@@ -24,6 +24,7 @@ holding it breaks every later test that starts a worker or an engine core. Same
 reason, and same shape, as tests/distributed/tpu_test_utils.py.
 """
 
+import contextlib
 import dataclasses
 import gc
 import importlib
@@ -213,6 +214,24 @@ class SmallCombineModel(nn.Module):
         return y.float()[:, :HIDDEN]
 
 
+@support_torch_compile(dynamic_arg_dims={"x": 0, "y": 0})
+class ReplicaModel(nn.Module):
+    """Large buckets also read a second weight, as a sequence-parallel variant
+    reads its weight replica, and split ``y`` rather than adding it to ``x``,
+    so their trace keeps a size of its own for ``y``."""
+
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(HIDDEN), requires_grad=False)
+        self.replica = nn.Parameter(torch.ones(3, HIDDEN), requires_grad=False)
+
+    def forward(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        if x.shape[0] >= 2048:
+            y_half = y.unflatten(0, (2, -1))[0].sum()
+            return WAVE(x * self.replica.sum(0) * self.weight + y_half)
+        return WAVE(x * self.weight + y)
+
+
 # The stand-in row threshold of sequence-parallel MoE: a step of at least this
 # many rows is sliced over TP, a smaller one runs replicated.
 SP_ROWS = 4096
@@ -253,6 +272,12 @@ class FakeExecutable:
         ARG_ORDER.append(
             (self.rows, self.waves, _tensor_shapes(args) == self.arg_shapes)
         )
+        ARGS.append(
+            [
+                (tuple(a.shape), a.flatten()[0].item()) if torch.is_tensor(a) else a
+                for a in args
+            ]
+        )
         return (torch.zeros(self.rows, HIDDEN),)
 
     def serialize(self):
@@ -275,6 +300,9 @@ def _tensor_shapes(values) -> tuple:
     return tuple(
         tuple(int(d) for d in v.shape) for v in values if isinstance(v, torch.Tensor)
     )
+
+
+ARGS: list[list] = []  # inputs per call; a tensor as (shape, first element)
 
 
 class FakeTpuBackend:
@@ -390,6 +418,7 @@ def prepare(cache_root: str, splitting_ops=None, aot=True):
     tpu_compiler._deserialize_entry = lambda entry: entry
     CALLS.clear()
     ARG_ORDER.clear()
+    ARGS.clear()
     return make_config(splitting_ops), backend
 
 
@@ -445,14 +474,23 @@ def run(model: nn.Module, config: VllmConfig, num_tokens: int):
         return model(torch.zeros(num_tokens, HIDDEN))
 
 
-def warm(model, config, buckets=BUCKETS) -> int:
+def run_xy(model: nn.Module, config: VllmConfig, num_tokens: int):
+    with set_forward_context({}, config):
+        return model(torch.ones(num_tokens, HIDDEN), 2 * torch.ones(num_tokens, HIDDEN))
+
+
+def warm(model, config, buckets=BUCKETS, step=run, trace_first=False) -> int:
     """What TPUModelRunner._precompile_backbone does, minus the runner.
 
     Returns the number of extra traces the ladder needed.
     """
     with set_current_vllm_config(config):
         session = shape_variants.warmup_pass(
-            model, config, buckets, partial(run, model, config)
+            model,
+            config,
+            buckets,
+            partial(step, model, config),
+            trace_first=trace_first,
         )
     return session.traces
 
@@ -550,6 +588,113 @@ def test_three_tiers_each_keep_their_own_structure(tmp_path):
     in_child(partial(_three_tiers_keep_their_structure, str(tmp_path)))
 
 
+def _superset_trace_serves_handed_buckets(cache_root, start):
+    if start == "trace_first":
+        os.environ.update(
+            TPU_PARALLEL_PRECOMPILE="1", TPU_PRECOMPILE_PEER_REPLAY="0", LOCAL_RANK="0"
+        )
+    config, backend = prepare(cache_root)
+    if start == "trace_first":
+        vllm_torchtpu._patch_vllm_compile_all_ranges()
+    starts = count_starts()
+    model = build(ReplicaModel, config)
+    assert warm(model, config, step=run_xy, trace_first=start == "trace_first") == 1
+    assert sorted(backend.compiled) == [(16, 1), (2048, 1), (4096, 1)]
+    if start == "warm":
+        # Both graphs come back from their artifacts, which must still name
+        # each input for the hand-over to match them.
+        torch._dynamo.reset()
+        model = build(ReplicaModel, config)
+        starts.traced = starts.loaded = 0
+        assert warm(model, config, step=run_xy) == 1
+        assert (starts.traced, starts.loaded) == (0, 2)
+
+    # The live graph takes y, a size for y and the replica first; the bucket
+    # handed to it from the first trace still gets that trace's inputs, in its
+    # order. x is ones and y twos, so a pick that swaps them shows.
+    ARGS.clear()
+    for num_tokens in BUCKETS:
+        assert run_xy(model, config, num_tokens).shape[0] == num_tokens
+    weight, replica = ((HIDDEN,), 1.0), ((3, HIDDEN), 1.0)
+    x, y = [[((n, HIDDEN), value) for n in BUCKETS] for value in (1.0, 2.0)]
+    assert [
+        [x[0], 16, weight, y[0]],
+        [y[1], 2048, replica, x[1], 2048, weight],
+        [y[2], 4096, replica, x[2], 4096, weight],
+    ] == ARGS, ARGS
+
+
+@pytest.mark.parametrize("start", ["cold", "warm", "trace_first"])
+def test_trace_with_more_weights_serves_handed_buckets(tmp_path, start):
+    in_child(partial(_superset_trace_serves_handed_buckets, str(tmp_path), start))
+
+
+def _subset_trace_cannot_serve_handed_buckets(cache_root):
+    config, _ = prepare(cache_root)
+    # Biggest first: the small-bucket trace, which lacks the replica, ends live.
+    with pytest.raises(Exception, match="but not fewer"):
+        warm(build(ReplicaModel, config), config, BUCKETS[::-1], step=run_xy)
+
+
+def test_trace_with_fewer_weights_cannot_serve_handed_buckets(tmp_path):
+    in_child(partial(_subset_trace_cannot_serve_handed_buckets, str(tmp_path)))
+
+
+_W = (("tensor", "l_self_parameters_weight_"), ("torch.float32", (8,)))
+_X = (("tensor", "l_x_"), ("torch.float32", ("?", 8)))
+_SIZE = (("size", frozenset({"L['x'].size()[0]"}), "root"), "SymInt")
+
+
+@pytest.mark.parametrize(
+    ("live_weight", "error"),
+    [
+        (_W, None),
+        # The handed graph's weight, under the same name, with another shape.
+        ((_W[0], ("torch.float32", (16,))), "inputs differ"),
+    ],
+)
+def test_one_input_handed_graph_gets_its_input_from_a_wider_live_graph(
+    monkeypatch, live_weight, error
+):
+    """A handed graph with one input is called with that input alone, not
+    with the input unpacked."""
+    graphs = {"handed": (_W,), "live": (_X, _SIZE, live_weight)}
+    monkeypatch.setattr(shape_variants, "_inputs", graphs.__getitem__)
+    # The exact, permuted and bound checks miss: the live graph is wider.
+    signatures = {g: tuple(sig for _, sig in v) for g, v in graphs.items()}
+    nones = {g: (None,) * len(v) for g, v in graphs.items()}
+    monkeypatch.setattr(shape_variants, "_signature", signatures.__getitem__)
+    monkeypatch.setattr(shape_variants, "_symint_sources", nones.__getitem__)
+    monkeypatch.setattr(shape_variants, "_symint_exprs", nones.__getitem__)
+    session = shape_variants.BucketExecutables()
+    session.put(None, "key", "handed", lambda *args: args)
+    if error is not None:
+        with pytest.raises(shape_variants.ShapeSpecializationError, match=error):
+            session.get(None, "key", "live")
+        return
+    weight = torch.zeros(2, 8)
+    (got,) = session.get(None, "key", "live")(torch.ones(4, 8), 4, weight)
+    assert got is weight
+
+
+_HALF = (("size", _SIZE[0][1], "(root//2)"), "SymInt")
+
+
+@pytest.mark.parametrize(
+    ("handed_size", "live", "picks"),
+    [
+        # The same expression in a root of the same source.
+        (_HALF, (_X, _HALF), (0, 1)),
+        # Same root, another expression: n // 4 is not n // 2.
+        ((("size", _SIZE[0][1], "(root//4)"), "SymInt"), (_X, _HALF), None),
+        # Unbacked or in two symbols: no identity, and no position either.
+        ((None, "SymInt"), (_X, _HALF, (None, "SymInt")), None),
+    ],
+)
+def test_a_size_matches_only_its_own_expression_by_source(handed_size, live, picks):
+    assert shape_variants._pick_inputs((_X, handed_size), live) == picks
+
+
 def _split_graph_is_refused(cache_root):
     config, _ = prepare(cache_root, splitting_ops=["tpu_shape_variants_test::wave"])
     model = build(WaveModel, config)
@@ -574,7 +719,7 @@ def _real_split_inputs_reorder_by_name(cache_root, aot=True):
     remember = shape_variants.remember
 
     def recording(cache_dir, key, graph, runnable):
-        remembered.append((key, shape_variants._inputs(graph)))
+        remembered.append((key, shape_variants._input_records(graph)))
         remember(cache_dir, key, graph, runnable)
 
     shape_variants.remember = recording
@@ -583,7 +728,8 @@ def _real_split_inputs_reorder_by_name(cache_root, aot=True):
 
     def described(inputs):
         return [
-            (i.name, shape_variants._meta_entry(i.value), i.graph_input) for i in inputs
+            (i.name, shape_variants._input_signature(i.value), i.graph_input)
+            for i in inputs
         ]
 
     tokens = ("torch.float32", ("?", HIDDEN))
@@ -594,7 +740,7 @@ def _real_split_inputs_reorder_by_name(cache_root, aot=True):
     # intermediate, and lifts the weight and the buffer: only the lifted
     # inputs are recognised as Dynamo's graph inputs on the real subgraph.
     def lifts_the_weight(inputs):
-        return any(shape_variants._meta_entry(i.value) == weight for i in inputs)
+        return any(shape_variants._input_signature(i.value) == weight for i in inputs)
 
     def check_inputs():
         after_split = [
@@ -603,7 +749,7 @@ def _real_split_inputs_reorder_by_name(cache_root, aot=True):
         assert after_split, [described(inputs) for _, inputs in remembered]
         orders = set()
         for key, inputs in after_split:
-            by_meta = {shape_variants._meta_entry(i.value): i for i in inputs}
+            by_meta = {shape_variants._input_signature(i.value): i for i in inputs}
             assert not by_meta[tokens].graph_input, (key, described(inputs))
             assert by_meta[weight].graph_input and "scale" in by_meta[weight].name, key
             assert by_meta[buffer].graph_input and "shift" in by_meta[buffer].name, key
@@ -615,9 +761,9 @@ def _real_split_inputs_reorder_by_name(cache_root, aot=True):
             assert size_inputs and all(i.graph_input for i in size_inputs), key
             orders.add(
                 tuple(
-                    shape_variants._meta_entry(i.value)
+                    shape_variants._input_signature(i.value)
                     for i in inputs
-                    if shape_variants._meta_entry(i.value) in (weight, buffer)
+                    if shape_variants._input_signature(i.value) in (weight, buffer)
                 )
             )
         # The two traces really lift the two in opposite orders.
@@ -628,7 +774,7 @@ def _real_split_inputs_reorder_by_name(cache_root, aot=True):
             if lifts_the_weight(inputs):
                 continue
             model_input = [
-                i for i in inputs if shape_variants._meta_entry(i.value) == tokens
+                i for i in inputs if shape_variants._input_signature(i.value) == tokens
             ]
             assert model_input and all(i.graph_input for i in model_input), (
                 key,
@@ -700,7 +846,7 @@ def _real_split_input_moves_past_an_intermediate(cache_root):
     remember = shape_variants.remember
 
     def recording(cache_dir, key, graph, runnable):
-        remembered.append(shape_variants._inputs(graph))
+        remembered.append(shape_variants._input_records(graph))
         remember(cache_dir, key, graph, runnable)
 
     shape_variants.remember = recording
@@ -713,7 +859,7 @@ def _real_split_input_moves_past_an_intermediate(cache_root):
     # after the split; the two traces put it on opposite sides.
     weight_first = set()
     for inputs in remembered:
-        entries = [shape_variants._meta_entry(i.value) for i in inputs]
+        entries = [shape_variants._input_signature(i.value) for i in inputs]
         if weight in entries:
             assert inputs[entries.index(weight)].graph_input
             assert not inputs[entries.index(tokens)].graph_input
@@ -1153,8 +1299,8 @@ def test_handover_reorders_a_three_cycle_of_inputs():
     current = ["dp_metadata", "hidden_states", "gate_weight"]
     # Where each stored input sits in this trace's call.
     perm = shape_variants._input_permutation(
-        shape_variants._inputs(_stub_graph(STORED_ORDER)),
-        shape_variants._inputs(_stub_graph(current)),
+        shape_variants._input_records(_stub_graph(STORED_ORDER)),
+        shape_variants._input_records(_stub_graph(current)),
     )
     assert perm == [1, 2, 0]
 
@@ -1559,12 +1705,112 @@ def test_handover_reorders_graph_inputs_that_carry_no_grapharg():
     session = shape_variants.BucketExecutables()
     received = []
     stored = _stub_graph([symbol, "l_self_weight_", "l_self_bias_"], metas, lifted)
-    assert all(i.graph_input for i in shape_variants._inputs(stored))
+    assert all(i.graph_input for i in shape_variants._input_records(stored))
     session.put("dir", "key", stored, lambda *a: received.append(a))
     current = _stub_graph([symbol, "l_self_bias_", "l_self_weight_"], metas, lifted)
     runnable = session.get("dir", "key", current)
     runnable(4, "bias", "weight")
     assert received == [(4, "weight", "bias")]
+
+
+# Two named weights of one dtype and shape, which only their names tell apart.
+SWAPPABLE = dict.fromkeys(["l_self_a_", "l_self_b_"], GRAPHARG)
+
+
+def _sized_trace(order, size):
+    """A stub graph taking the two swappable weights and ``size``: as the
+    placeholder ``n``, an intermediate, or under its symbol's own name, a
+    graph input."""
+    metas = {
+        "l_self_a_": torch.empty(HIDDEN, 2, dtype=torch.bfloat16),
+        "l_self_b_": torch.empty(HIDDEN, 2, dtype=torch.bfloat16),
+        "n": size,
+        str(size.node.expr): size,
+    }
+    return _stub_graph(order, metas, SWAPPABLE)
+
+
+def _handed_over(stored, current, size=None):
+    session = shape_variants.BucketExecutables()
+    received = []
+    session.put("dir", "key", stored, lambda *a: received.append(a))
+    return session.get("dir", "key", current, size=size), received
+
+
+def test_handover_refuses_a_sourced_size_against_an_unsourced_one():
+    """A size read from a source is not paired with one that has none (an
+    unbacked size, or one with no single sourced root), wherever it sits:
+    main refuses that pair, and the two can differ at run time."""
+    order = ["l_self_a_", "n", "l_self_b_"]
+    sourced = _token_symint(ShapeEnv(), POSITIONS_SIZE)
+    unbacked = ShapeEnv().create_unbacked_symint()
+    for stored, current in ((sourced, unbacked), (unbacked, sourced)):
+        for size in (None, 4):
+            with pytest.raises(
+                shape_variants.ShapeSpecializationError, match="inputs differ"
+            ):
+                _handed_over(
+                    _sized_trace(order, stored), _sized_trace(order, current), size
+                )
+    # Two sizes without a source agree, as on main.
+    compiled = lambda *args: args  # noqa: E731
+    session = shape_variants.BucketExecutables()
+    session.put("dir", "key", _sized_trace(order, unbacked), compiled)
+    other = ShapeEnv().create_unbacked_symint()
+    assert session.get("dir", "key", _sized_trace(order, other)) is compiled
+
+
+def test_handover_refuses_a_dropped_size_while_named_inputs_swap():
+    """Binding a dropped size to the bucket matches the other inputs by
+    position, so it does not apply once two named inputs of one dtype and
+    shape swapped."""
+    size = _token_symint(ShapeEnv(), POSITIONS_SIZE)
+    stored = _sized_trace(["n", "l_self_a_", "l_self_b_"], size)
+    pinned = _sized_trace(["l_self_b_", "l_self_a_"], size)
+    with pytest.raises(shape_variants.ShapeSpecializationError, match="inputs differ"):
+        _handed_over(stored, pinned, size=4)
+    # With the two in their order, the dropped size is bound to the bucket.
+    runnable, received = _handed_over(
+        stored, _sized_trace(["l_self_a_", "l_self_b_"], size), size=4
+    )
+    runnable("a", "b")
+    assert received == [(4, "a", "b")]
+
+
+def test_handover_refuses_a_moved_size_while_named_inputs_swap():
+    """Permuting SymInts by their source also matches the other inputs by
+    position. Here the size is a graph input in one trace and an
+    intermediate in the other, so the match by name does not apply, and the
+    two named inputs swapped."""
+    size = _token_symint(ShapeEnv(), POSITIONS_SIZE)
+    stored = _sized_trace([str(size.node.expr), "l_self_a_", "l_self_b_"], size)
+    with pytest.raises(shape_variants.ShapeSpecializationError, match="inputs differ"):
+        _handed_over(stored, _sized_trace(["l_self_b_", "l_self_a_", "n"], size))
+    # With the two in their order, the size is permuted by its source.
+    runnable, received = _handed_over(
+        stored, _sized_trace(["l_self_a_", "l_self_b_", "n"], size)
+    )
+    runnable("a", "b", 4)
+    assert received == [(4, "a", "b")]
+
+
+def test_handover_by_name_checks_the_source_of_a_moved_size():
+    """Named inputs reordered around a size that moved: the size is paired
+    in its order among the intermediates, and the pair must read one
+    source in both traces."""
+    stored = _sized_trace(
+        ["n", "l_self_a_", "l_self_b_"], _token_symint(ShapeEnv(), POSITIONS_SIZE)
+    )
+    order = ["l_self_b_", "l_self_a_", "n"]
+    runnable, received = _handed_over(
+        stored, _sized_trace(order, _token_symint(ShapeEnv(), POSITIONS_SIZE))
+    )
+    runnable("b", "a", 4)
+    assert received == [(4, "a", "b")]
+    with pytest.raises(shape_variants.ShapeSpecializationError, match="inputs differ"):
+        _handed_over(
+            stored, _sized_trace(order, _token_symint(ShapeEnv(), HIDDEN_SIZE))
+        )
 
 
 def test_a_stored_bucket_does_not_keep_its_graph_alive():
@@ -1601,6 +1847,74 @@ def test_signature_delta_ignores_order():
     assert shape_variants._signature_delta(a, a[::-1]) == (
         "2 inputs vs 2. Only in the earlier trace: nothing. Only in this one: nothing"
     )
+
+
+def test_graph_signature_keeps_a_none_placeholder():
+    """One entry per placeholder, a None value included, so the signature
+    lines up with the arguments and an AOT artifact's stored signature reads
+    the same as main's."""
+    graph = fx.Graph()
+    unused = graph.placeholder("unused")
+    unused.meta["example_value"] = None
+    x = graph.placeholder("x")
+    x.meta["example_value"] = torch.empty(4, 8)
+    graph.output(x)
+    module = fx.GraphModule(nn.Module(), graph)
+    assert shape_variants.graph_signature(module) == (
+        "NoneType",
+        ("torch.float32", (4, 8)),
+    )
+
+
+def _wider_live_graph(order):
+    """Two named weights of one dtype and shape that carry only a GraphArg,
+    as when vLLM compiles without AOT compile, plus a third weight Dynamo
+    marked ``tensor_dict``, which only the wider live graph lifts."""
+    metas = {
+        name: torch.empty(HIDDEN, 2, dtype=torch.bfloat16)
+        for name in ("l_a_", "l_b_", "l_replica_")
+    }
+    marks = {name: GRAPHARG for name in order} | {"l_replica_": TENSOR_DICT}
+    return _stub_graph(order, metas, marks)
+
+
+def test_a_wider_live_graph_serves_named_inputs_that_kept_their_order():
+    session = shape_variants.BucketExecutables()
+    received = []
+    session.put(
+        "dir", "key", _wider_live_graph(["l_a_", "l_b_"]), lambda *a: received.append(a)
+    )
+    runnable = session.get(
+        "dir", "key", _wider_live_graph(["l_a_", "l_b_", "l_replica_"])
+    )
+    runnable("a", "b", "replica")
+    assert received == [("a", "b")]
+
+
+def test_a_wider_live_graph_does_not_pick_a_named_input_by_position():
+    """Main's pick takes a tensor without ``tensor_dict`` by position, so for
+    the swapped weights it would hand each the other's argument; the handover
+    refuses instead, as its positional fallback does once a named input moved."""
+    session = shape_variants.BucketExecutables()
+    session.put("dir", "key", _wider_live_graph(["l_a_", "l_b_"]), lambda *a: a)
+    with pytest.raises(shape_variants.ShapeSpecializationError, match="but not fewer"):
+        session.get("dir", "key", _wider_live_graph(["l_b_", "l_a_", "l_replica_"]))
+
+
+def test_a_wider_live_graph_does_not_hand_an_intermediate_a_named_input():
+    """Main's pick takes a tensor without ``tensor_dict`` by position, so it
+    would give the handed graph's intermediate (no mark) the live graph's
+    named input of the same dtype and shape (only a GraphArg); the handover
+    refuses that pick, since the inputs are of different kinds."""
+    metas = {
+        name: torch.empty(HIDDEN, 2, dtype=torch.bfloat16)
+        for name in ("getitem_3", "l_n_", "l_replica_")
+    }
+    marks = {"l_n_": GRAPHARG, "l_replica_": TENSOR_DICT}
+    session = shape_variants.BucketExecutables()
+    session.put("dir", "key", _stub_graph(["getitem_3"], metas, marks), lambda *a: a)
+    with pytest.raises(shape_variants.ShapeSpecializationError, match="but not fewer"):
+        session.get("dir", "key", _stub_graph(["l_n_", "l_replica_"], metas, marks))
 
 
 def _token_symint(shape_env, source, hint=4):
@@ -1697,7 +2011,9 @@ def test_input_delta_names_the_earlier_trace_for_an_input_only_this_one_takes():
     metas = _trace_int_metas(False)
     sources = {"s_pos": POSITIONS_SIZE, "s_hid": HIDDEN_SIZE}
     stored = _stub_graph(["s_pos", "hidden", "weight"], metas, sources)
-    current = _stub_graph(["s_pos", "s_hid", "hidden", "weight"], metas, sources)
+    # Without the weight: a trace that only adds an input is served (see
+    # test_a_live_trace_with_one_more_size_is_served_the_handed_inputs).
+    current = _stub_graph(["s_pos", "s_hid", "hidden"], metas, sources)
     session = shape_variants.BucketExecutables()
     session.put("dir", "key", stored, lambda *a: a)
 
@@ -1709,6 +2025,22 @@ def test_input_delta_names_the_earlier_trace_for_an_input_only_this_one_takes():
     # What the earlier trace's ShapeEnv knows of the symbol s_hid reads.
     assert "in the earlier trace" in named
     assert "in this trace" not in named
+
+
+def test_a_live_trace_with_one_more_size_is_served_the_handed_inputs():
+    """Main's pick (#3677) serves a live trace that takes a size the handed
+    graph does not: the handed graph gets its own inputs, in its order."""
+    metas = _trace_int_metas(False)
+    sources = {"s_pos": POSITIONS_SIZE, "s_hid": HIDDEN_SIZE}
+    stored = _stub_graph(["s_pos", "hidden", "weight"], metas, sources)
+    current = _stub_graph(["s_pos", "s_hid", "hidden", "weight"], metas, sources)
+    session = shape_variants.BucketExecutables()
+    received = []
+    session.put("dir", "key", stored, lambda *a: received.append(a))
+
+    session.get("dir", "key", current)(4, 8, "hidden", "weight")
+
+    assert received == [(4, "hidden", "weight")]
 
 
 def test_input_delta_names_the_int_input_one_trace_dropped():
@@ -1778,6 +2110,51 @@ def test_small_collective_row_fork_hands_buckets_over(tmp_path, model_name, reta
     )
 
 
+@pytest.mark.parametrize(("enabled", "tag"), [(True, "trace0"), (False, None)])
+def test_profile_run_is_in_a_warmup_only_for_sequence_parallel_prefill(
+    monkeypatch, enabled, tag
+):
+    """That feature's profile compile takes the token-count branch its bucket
+    serves with; without it (the default hooks, as for every other model) the
+    compile stays outside a warmup."""
+    from vllm.compilation import wrapper
+
+    from vllm_torchtpu import additional_config_flags
+    from vllm_torchtpu.layers.adapter import linear_common
+    from vllm_torchtpu.models.qwen3_vl import hooks
+    from vllm_torchtpu.runner import tpu_runner
+
+    monkeypatch.setattr(wrapper, "reset_compile_wrapper", lambda model: None)
+    monkeypatch.setattr(tpu_runner, "synchronize_device", lambda: None)
+    monkeypatch.setattr(linear_common, "_get_quantized_matmul_op", lambda: None)
+    monkeypatch.setattr(linear_common, "_get_quantized_matmul_fp4_op", lambda: None)
+    runner = tpu_runner.TPUModelRunner.__new__(tpu_runner.TPUModelRunner)
+    runner.vllm_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(
+            cache_dir="", local_cache_dir="", compile_sizes=[16, 32]
+        ),
+        additional_config={
+            additional_config_flags.SEQUENCE_PARALLEL_PREFILL_KEY: enabled
+        },
+    )
+    runner.model_hooks = hooks.make(runner)
+    runner.model = None
+    runner.enforce_eager = True  # No sampling or pooler precompile after it.
+    runner.num_reqs_max_model_len = runner.max_num_blocks_per_req = 1
+    runner._initialize_attention_kernels = lambda: None
+    runner._backbone_token_paddings = lambda: [16, 32]
+    runner._profile_isolated_cache = contextlib.nullcontext
+    seen = []
+    runner._dummy_run = lambda num_tokens, *_: seen.append(
+        (num_tokens, shape_variants.aot_cache_tag())
+    )
+
+    runner.profile_run(64)
+
+    assert seen == [(32, tag)]
+    assert not shape_variants.in_warmup()
+
+
 def _run_step_form(model, config, num_tokens):
     """``run``, after recording the step's form as the runner does before each
     step (``sequence_parallel.set_active``)."""
@@ -1816,32 +2193,28 @@ def _row_gated_padding_hands_buckets_over(cache_root, retain):
     remember = shape_variants.remember
 
     def recording(cache_dir, key, graph, runnable):
-        remembered.append(shape_variants._inputs(graph))
+        remembered.append(shape_variants._input_records(graph))
         remember(cache_dir, key, graph, runnable)
 
     shape_variants.remember = recording
     model = build(RowGatedPaddingModel, config)
     step = partial(_run_step_form, model, config)
     with set_current_vllm_config(config):
-        if not retain:
-            # Positive control: the replicated trace lifts no rank, so the
-            # buckets it compiled cannot be handed to the sliced trace.
-            with pytest.raises(
-                shape_variants.ShapeSpecializationError,
-                match="sequence_parallel_rank",
-            ):
-                shape_variants.warmup_pass(model, config, BUCKETS, step)
-            return
         session = shape_variants.warmup_pass(model, config, BUCKETS, step)
     assert session.traces == 1
     # 16 and 2048 rows ran replicated (one wave op), 4096 sliced (two).
     assert backend.compiled == [(16, 1), (2048, 1), (4096, 2)]
-    # Every compiled graph takes the rank as a named graph input.
     assert remembered
-    for inputs in remembered:
-        assert any(
-            i.graph_input and "sequence_parallel_rank" in i.name for i in inputs
-        ), [i.name for i in inputs]
+    takes_rank = [
+        any(i.graph_input and "sequence_parallel_rank" in i.name for i in inputs)
+        for inputs in remembered
+    ]
+    if retain:
+        # Every compiled graph takes the rank as a named graph input.
+        assert all(takes_rank), [[i.name for i in inputs] for inputs in remembered]
+    else:
+        # Control: without the read the replicated graphs lift no rank.
+        assert not all(takes_rank), takes_rank
     CALLS.clear()
     ARG_ORDER.clear()
     for num_tokens in BUCKETS:
@@ -1855,5 +2228,7 @@ def test_row_gated_padding_mask_hands_buckets_over(tmp_path, retain):
     """Sequence-parallel MoE with a row threshold: the replicated and sliced
     step forms are two traces. With retain, the replicated side reads the TP
     rank too, both lift the same buffers, and the warmup hands the replicated
-    buckets to the sliced trace; without it, the hand-over is refused."""
+    buckets to the sliced trace. Without it the replicated graphs lift no
+    rank, and the hand-over still succeeds: the sliced trace's live graph
+    takes more inputs and is picked from by name."""
     in_child(partial(_row_gated_padding_hands_buckets_over, str(tmp_path), retain))

@@ -18,14 +18,24 @@ import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import jax.numpy as jnp
 import pytest
 import torch
 import vllm.config.cache as vllm_cache
 from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
+from vllm.model_executor.layers.attention import Attention
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 
+from tests.kernels.experimental.batched_rpa.batched_rpa_test_utils import (
+    trace_ragged_paged_attention,
+)
 from vllm_torchtpu import dtype_utils, kv_cache_dtypes
+from vllm_torchtpu.kernels.experimental.batched_rpa.configs import KVLayout
 from vllm_torchtpu.layers.adapter import attention
+from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
+from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
+    set_vllm_model_wrapper_context,
+)
 from vllm_torchtpu.platforms import tpu_block_size_utils
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 
@@ -169,6 +179,141 @@ def test_layer_with_registered_name_quantizes_kv():
             kv_cache_dtype="int4_x",
         )
     assert layer.kv_cache_quantized_dtype is torch.float8_e4m3fn
+
+
+def _cpu_vllm_config():
+    config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+    resolve_kv_cache_layout(config, [["LBNHC", "LBHNC"]])
+    config.cache_config.kv_cache_layout = "LBNHC"
+    return config
+
+
+def _kernel_dtypes(impl, layer, cache_name):
+    """Runs a batched RPA layer's forward on bf16 K/V (a bf16 model) with a
+    cache in ``--kv-cache-dtype cache_name``'s dtype, and returns the jax
+    dtypes of the keys, values and cache its kernel receives."""
+    tokens, head_size = 4, 128
+    seen = []
+
+    def fake_kernel(kv_cache, query, key, value, *_args):
+        seen.extend((key.dtype, value.dtype, kv_cache.dtype))
+        return torch.zeros_like(query)
+
+    kv_cache = torch.zeros(
+        attention.PallasBatchedRPAAttentionBackend.get_kv_cache_shape(
+            2, 128, 1, head_size, cache_name
+        ),
+        dtype=attention._resolve_kv_cache_dtype(cache_name),
+    )
+    metadata = AttentionMetadata(
+        input_positions=torch.arange(tokens, dtype=torch.int32),
+        block_tables=torch.zeros(2, dtype=torch.int32),
+        seq_lens=torch.tensor([tokens], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, tokens], dtype=torch.int32),
+        request_distribution=torch.tensor([0, 0, 1], dtype=torch.int32),
+    )
+    kv = torch.ones(tokens, head_size, dtype=torch.bfloat16)
+    with (
+        patch.object(impl, "_build_rpa_kernel", return_value=fake_kernel),
+        patch.object(attention, "synchronize_tensors", lambda *a, **k: None),
+        set_vllm_model_wrapper_context(mesh=SimpleNamespace()),
+    ):
+        impl.forward(
+            layer=layer,
+            query=torch.ones(tokens, 4 * head_size, dtype=torch.bfloat16),
+            key=kv,
+            value=kv.clone(),
+            kv_cache=kv_cache,
+            attn_metadata=metadata,
+        )
+    to_jax = attention.pallas_impl.TORCH_TO_JAX_DTYPE_MAP
+    return tuple(jnp.dtype(to_jax[dtype]) for dtype in seen)
+
+
+def _batched_kernel_dtypes(name):
+    """`_kernel_dtypes` for a layer and a cache of ``--kv-cache-dtype name``."""
+    with set_current_vllm_config(_cpu_vllm_config()):
+        impl = attention.PallasBatchedRPAAttentionBackendImpl(
+            num_heads=4,
+            head_size=128,
+            scale=1.0,
+            num_kv_heads=1,
+            alibi_slopes=None,
+            sliding_window=None,
+            kv_cache_dtype=name,
+        )
+        layer = SimpleNamespace(_k_scale_float=1.0, _v_scale_float=1.0)
+        return _kernel_dtypes(impl, layer, name)
+
+
+@pytest.mark.parametrize(
+    "name", ["bfloat16", "fp8", "fp8_e4m3", "fp8_e5m2", "registered_fp8"]
+)
+def test_batched_kernel_accepts_the_kv_the_layer_writes(name):
+    """The layer quantizes K/V to an fp8 cache's dtype, a registered fp8
+    storage dtype included, and writes bf16 K/V to a bf16 cache: the
+    kernel's K/V dtype check accepts each."""
+    register("registered_fp8", "float8_e5m2", "ArchA")
+    k_dtype, v_dtype, cache_dtype = _batched_kernel_dtypes(name)
+    assert k_dtype == v_dtype == cache_dtype
+    trace_ragged_paged_attention(
+        k_dtype, v_dtype, cache_dtype, KVLayout.HEAD_ALONG_SUBLANE
+    )
+
+
+def test_batched_kernel_refuses_unquantized_kv_for_a_registered_dtype():
+    """The layer quantizes only to an fp8 storage dtype, so with another one
+    that is not the model dtype its K/V reach the kernel unconverted. The
+    kernel refuses them when traced, naming both dtypes, instead of failing
+    in the TPU compiler."""
+    register("int8_x", "int8", "ArchA")
+    dtypes = _batched_kernel_dtypes("int8_x")
+    assert [dtype.name for dtype in dtypes] == ["bfloat16", "bfloat16", "int8"]
+    with pytest.raises(
+        ValueError,
+        match=r"keys \(bfloat16\) and values \(bfloat16\) must have the KV "
+        r"cache's dtype \(int8\)",
+    ):
+        trace_ragged_paged_attention(*dtypes, KVLayout.HEAD_ALONG_SUBLANE)
+
+
+def test_batched_kernel_refuses_unquantized_kv_of_a_skipped_layer():
+    """vLLM gives a layer in --kv-cache-dtype-skip-layers the dtype auto, so
+    the layer leaves its K/V in bf16, while the TPU runner allocates every
+    attention layer's cache in the --kv-cache-dtype dtype. With fp8 the
+    kernel refuses the skipped layer's K/V when traced, naming both dtypes."""
+    config = _cpu_vllm_config()
+    config.cache_config.cache_dtype = "fp8"
+    config.cache_config.kv_cache_dtype_skip_layers = ["0"]
+    with set_current_vllm_config(config):
+        skipped, kept = [
+            Attention(
+                4,
+                128,
+                1.0,
+                num_kv_heads=1,
+                cache_config=config.cache_config,
+                prefix=f"model.layers.{index}.self_attn.attn",
+                attn_backend=attention.PallasBatchedRPAAttentionBackend,
+            )
+            for index in (0, 1)
+        ]
+        assert (skipped.kv_cache_dtype, kept.kv_cache_dtype) == ("auto", "fp8")
+        skipped_dtypes = _kernel_dtypes(skipped.impl, skipped, "fp8")
+        kept_dtypes = _kernel_dtypes(kept.impl, kept, "fp8")
+    assert [dtype.name for dtype in kept_dtypes] == ["float8_e4m3fn"] * 3
+    trace_ragged_paged_attention(*kept_dtypes, KVLayout.HEAD_ALONG_SUBLANE)
+    assert [dtype.name for dtype in skipped_dtypes] == [
+        "bfloat16",
+        "bfloat16",
+        "float8_e4m3fn",
+    ]
+    with pytest.raises(
+        ValueError,
+        match=r"keys \(bfloat16\) and values \(bfloat16\) must have the KV "
+        r"cache's dtype \(float8_e4m3fn\)",
+    ):
+        trace_ragged_paged_attention(*skipped_dtypes, KVLayout.HEAD_ALONG_SUBLANE)
 
 
 def test_block_sizing_resolves_registered_name():

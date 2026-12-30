@@ -330,6 +330,9 @@ def test_precompile_mamba_state_seed_copies_covers_all_groups_and_raw_tensors(
     fake._copy_mamba_state_blocks = TPUModelRunner._copy_mamba_state_blocks.__get__(
         fake
     )
+    fake._mamba_seed_copy_bucket_limit = (
+        TPUModelRunner._mamba_seed_copy_bucket_limit.__get__(fake)
+    )
     compiled_raws = []
     compiled_lens = []
 

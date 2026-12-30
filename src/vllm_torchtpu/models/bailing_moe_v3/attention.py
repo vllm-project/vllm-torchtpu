@@ -18,17 +18,16 @@ from typing import cast
 import torch
 from transformers import PretrainedConfig
 from vllm.config import CacheConfig, ModelConfig, get_current_vllm_config
-from vllm.forward_context import get_forward_context
-from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.models.bailing_moe_v3 import BailingMoeV3KimiDeltaAttention
 
 from vllm_torchtpu.layers.adapter.custom_ops.kda_attention_op import (
-    build_kimi_dispatched_kda_op,
-    build_kimi_pooled_kda_op,
+    build_kda_ops,
+    fold_kda_conv_weights,
+    get_kda_metadata,
+    kda_state_shape,
+    run_kda_attention,
 )
-from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
-from vllm_torchtpu.utils import fresh_buffer
 
 
 @BailingMoeV3KimiDeltaAttention.register_oot
@@ -62,18 +61,10 @@ class TpuBailingKimiDeltaAttention(BailingMoeV3KimiDeltaAttention):
             torch.empty(0, dtype=torch.float32),
             persistent=False,
         )
-        self._tpu_kda_op = build_kimi_dispatched_kda_op(
+        self._tpu_kda_op, self._tpu_pooled_kda_op = build_kda_ops(
             self.prefix,
             lower_bound=self.lower_bound if self.safe_gate else None,
             eps=config.rms_norm_eps,
-            state_dim_first=is_conv_state_dim_first(),
-            num_spec_tokens=self.num_speculative_tokens,
-        )
-        self._tpu_pooled_kda_op = build_kimi_pooled_kda_op(
-            self.prefix,
-            lower_bound=self.lower_bound if self.safe_gate else None,
-            eps=config.rms_norm_eps,
-            # The op reads the final manager block size after cache setup.
             vllm_config=get_current_vllm_config(),
             num_spec_tokens=self.num_speculative_tokens,
         )
@@ -81,9 +72,11 @@ class TpuBailingKimiDeltaAttention(BailingMoeV3KimiDeltaAttention):
     # The TPU kernel uses a rank-three conv slot; upstream annotates its CUDA layout.
     # pyrefly: ignore[bad-override]
     def get_state_shape(self) -> tuple[tuple[int, ...], tuple[int, ...]]:
-        return (
-            (self.conv_size - 1, 1, 3 * self.projection_size_per_partition),
-            (self.local_num_heads, self.head_dim, self.head_dim),
+        return kda_state_shape(
+            num_heads=self.local_num_heads,
+            head_k_dim=self.head_dim,
+            head_v_dim=self.head_dim,
+            conv_kernel_size=self.conv_size,
         )
 
     def get_state_dtype(self) -> tuple[torch.dtype, torch.dtype]:
@@ -91,27 +84,14 @@ class TpuBailingKimiDeltaAttention(BailingMoeV3KimiDeltaAttention):
         return torch.float32, super().get_state_dtype()[1]
 
     def process_weights_after_loading(self) -> None:
-        """Materialize checkpoint conv columns once in [taps, qkv, heads, dim]."""
-        fused = torch.stack(
-            [
-                cast(torch.Tensor, w)[:, 0]
-                .t()
-                .reshape(self.conv_size, self.local_num_heads, self.head_dim)
-                for w in (
-                    self.q_conv1d.weight,
-                    self.k_conv1d.weight,
-                    self.v_conv1d.weight,
-                )
-            ],
-            dim=1,
+        self.tpu_conv_weight_fused = fold_kda_conv_weights(
+            (
+                cast(torch.Tensor, self.q_conv1d.weight),
+                cast(torch.Tensor, self.k_conv1d.weight),
+                cast(torch.Tensor, self.v_conv1d.weight),
+            ),
+            (self.conv_size, 3, self.local_num_heads, self.head_dim),
         )
-        self.tpu_conv_weight_fused = fresh_buffer(fused)
-
-    def _metadata(self) -> AttentionMetadata | None:
-        metadata = get_forward_context().attn_metadata
-        if metadata is None:
-            return None
-        return cast(dict[str, AttentionMetadata], metadata)[self.prefix]
 
     def forward(
         self, hidden_states: torch.Tensor, positions: torch.Tensor, output: torch.Tensor
@@ -129,79 +109,18 @@ class TpuBailingKimiDeltaAttention(BailingMoeV3KimiDeltaAttention):
             )
         raw_gate = self.f_proj(hidden_states)[0]
         output_gate = self.g_proj(hidden_states)[0]
-        metadata = self._metadata()
-        if metadata is None or not self.kv_cache or self.kv_cache[0].numel() == 0:
-            core = hidden_states.new_zeros(
-                (hidden_states.shape[0], self.local_num_heads, self.head_dim)
-            )
-        elif len(self.kv_cache) == 1:
-            core = self._core_attention_pooled(
-                mixed_qkv, raw_gate, beta, output_gate, self.kv_cache[0], metadata
-            )
-        else:
-            window_distribution = metadata.mamba_request_distribution
-            if window_distribution is None:
-                window_distribution = metadata.request_distribution
-            slot_read_offsets = metadata.mamba_slot_read_offsets
-            if slot_read_offsets is None:
-                # Unused by the non-speculative kernel; retain its tensor-only ABI.
-                slot_read_offsets = metadata.mamba_state_indices
-            sconv_cache, recurrent_cache = self.kv_cache
-            core = self._tpu_kda_op(
-                mixed_qkv,
-                raw_gate,
-                beta,
-                output_gate,
-                sconv_cache,
-                recurrent_cache,
-                self.tpu_conv_weight_fused,
-                self.A_log.reshape(-1),
-                self.dt_bias,
-                self.o_norm.weight,
-                cast(torch.Tensor, metadata.query_start_loc),
-                cast(torch.Tensor, metadata.mamba_state_indices),
-                cast(torch.Tensor, metadata.seq_lens),
-                cast(torch.Tensor, metadata.request_distribution),
-                cast(torch.Tensor, window_distribution),
-                cast(torch.Tensor, slot_read_offsets),
-            )
-        output[:] = self.o_proj(core.reshape(hidden_states.shape[0], -1))[0]
-
-    def _core_attention_pooled(
-        self,
-        mixed_qkv: torch.Tensor,
-        raw_gate: torch.Tensor,
-        beta: torch.Tensor,
-        output_gate: torch.Tensor,
-        pool: torch.Tensor,
-        metadata: AttentionMetadata,
-    ) -> torch.Tensor:
-        """Read and write conv/recurrent state in the shared attention pool."""
-        if metadata.use_pcp_streaming:
-            raise NotImplementedError(
-                "Bailing KDA does not support PCP streaming prefill "
-                "with the unified KV pool"
-            )
-        state_indices = metadata.mamba_state_indices
-        if state_indices is None:
-            raise RuntimeError(
-                "Pooled Bailing KDA requires mamba_state_indices in attention metadata"
-            )
-        return self._tpu_pooled_kda_op(
+        core = run_kda_attention(
             mixed_qkv,
             raw_gate,
             beta,
             output_gate,
-            pool,
-            self.tpu_conv_weight_fused,
-            self.A_log.reshape(-1),
-            self.dt_bias,
-            self.o_norm.weight,
-            cast(torch.Tensor, metadata.query_start_loc),
-            cast(torch.Tensor, state_indices),
-            cast(torch.Tensor, metadata.seq_lens),
-            cast(torch.Tensor, metadata.request_distribution),
-            cast(torch.Tensor | None, metadata.mamba_request_distribution),
-            cast(torch.Tensor | None, metadata.mamba_slot_read_offsets),
-            cast(torch.Tensor | None, metadata.mamba_ckpt_indices),
+            self.kv_cache,
+            get_kda_metadata(self.prefix),
+            dispatched_op=self._tpu_kda_op,
+            pooled_op=self._tpu_pooled_kda_op,
+            conv_weight=self.tpu_conv_weight_fused,
+            a_log=self.A_log.reshape(-1),
+            dt_bias=self.dt_bias,
+            norm_weight=self.o_norm.weight,
         )
+        output[:] = self.o_proj(core)[0]
