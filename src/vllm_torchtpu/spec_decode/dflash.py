@@ -40,7 +40,6 @@ from vllm_torchtpu.layers.adapter.draft_dcp_attention import (
     DraftDcpAttention,
     DraftDcpAttentionProvider,
 )
-from vllm_torchtpu.layers.adapter.sample.top_k_top_p import SAMPLING_EPS
 from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadata,
     AttentionMetadataBuilderContext,
@@ -1427,17 +1426,16 @@ class DFlashProposer:
         chunk: DraftChunkInputs | None,
         noise_shape: tuple[int, ...],
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Per-row temperatures ``[rows]`` (0 on padding rows and rows at or
-        below ``SAMPLING_EPS``) and uniform draws ``noise_shape`` (zeros on
-        warmup so the sampling generator does not advance)."""
+        """Per-row temperatures ``[rows]`` (0 on padding rows) and uniform
+        draws ``noise_shape`` (zeros on warmup so the sampling generator does
+        not advance)."""
         runner = self.runner
         temps_cpu = torch.zeros(rows, dtype=torch.float32)
         if chunk is not None:
             start, n = chunk.start_index, chunk.num_reqs
-            live = runner.input_batch.temperature_cpu_tensor[start : start + n].to(
-                torch.float32
-            )
-            temps_cpu[:n] = torch.where(live > SAMPLING_EPS, live, 0.0)
+            temps_cpu[:n] = runner.input_batch.temperature_cpu_tensor[
+                start : start + n
+            ].to(torch.float32)
         temperatures = stage_h2d_upload(runner, temps_cpu)
         if chunk is None:
             uniform = torch.zeros(

@@ -31,7 +31,6 @@ from vllm.config import (
 )
 from vllm.model_executor.models.registry import ModelRegistry
 
-from vllm_torchtpu.layers.adapter.sample.top_k_top_p import SAMPLING_EPS
 from vllm_torchtpu.spec_decode import dflash as dflash_module
 from vllm_torchtpu.spec_decode import dflash2 as dflash2_module
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
@@ -602,7 +601,7 @@ def _probabilistic_setup(
 @pytest.mark.usefixtures("tensor_parallel_group")
 def test_probabilistic_draft_forward_temperatures(monkeypatch):
     proposer, gen, input_ids, positions = _probabilistic_setup(
-        monkeypatch, temps=[0.9, 0.0, SAMPLING_EPS / 2, 0.7, 1.3], num_reqs=5
+        monkeypatch, temps=[0.9, 0.0, 1e-6, 0.7, 1.3], num_reqs=5
     )
     chunk = SimpleNamespace(start_index=1, num_reqs=3)
     events: list[str] = []
@@ -624,11 +623,11 @@ def test_probabilistic_draft_forward_temperatures(monkeypatch):
     assert q.dtype == torch.float32 and q.shape == (5, 3, TOP_K)
     assert draft_ids.shape == (5, 3)
 
-    # Chunk starts at index 1 ([0.0, SAMPLING_EPS/2, 0.7]) with 2 padding rows.
-    # Rows <= SAMPLING_EPS and padding rows must be exact 0.0.
+    # Chunk starts at index 1 ([0.0, 1e-6, 0.7]) with 2 padding rows.
+    # Live temperatures are copied through without clamping; padding rows are 0.0.
     staged_temps, _ = proposer.runner._unfenced_h2d_sources[-1]
     assert torch.equal(
-        staged_temps, torch.tensor([0.0, 0.0, 0.7, 0.0, 0.0], dtype=torch.float32)
+        staged_temps, torch.tensor([0.0, 1e-6, 0.7, 0.0, 0.0], dtype=torch.float32)
     )
 
 
