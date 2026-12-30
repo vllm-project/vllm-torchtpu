@@ -17,8 +17,8 @@
 
 # Evaluation CI: performance pipeline, golden baseline freeze, uBench trigger
 /.buildkite/pipeline_perf.yml @QiliangCui @theminghuang @yiw-wang @yunyao-gg @Nanfang-Li @joeywan-google
-/.github/workflows/baseline-freeze.yml @joeywan-google @Nanfang-Li @theminghuang
-/.github/workflows/ubench-eval.yml @joeywan-google @Nanfang-Li @theminghuang
+/.github/workflows/baseline-freeze.yml @QiliangCui @theminghuang @yiw-wang @yunyao-gg @Nanfang-Li @joeywan-google
+/.github/workflows/ubench-eval.yml @QiliangCui @theminghuang @yiw-wang @yunyao-gg @Nanfang-Li @joeywan-google
 
 # CODEOWNERS Governance
 /.github/CODEOWNERS @QiliangCui @qizzzh @Nanfang-Li @kyuyeunk @caojx-google
@@ -264,37 +264,23 @@
 /src/vllm_torchtpu/tools/ @theminghuang @yunyao-gg @yiw-wang @maxwillzq @QiliangCui @Nanfang-Li
 /tools/ @theminghuang @yunyao-gg @yiw-wang @maxwillzq @QiliangCui @Nanfang-Li
 /scripts/ @theminghuang @yunyao-gg @yiw-wang @maxwillzq @QiliangCui @Nanfang-Li
-# Tier-1 Eval Framework & Benchmarking (schemas, validator, comparator, loads, harness).
-# Tier-2 model-owned validation/ under /src/vllm_torchtpu/models/<model>/validation/
-# inherits per-model CODEOWNERS automatically with no global override here.
-/.eval-contract.yaml @joeywan-google @Nanfang-Li @theminghuang
-/scripts/vllm/benchmarking/ @joeywan-google @Nanfang-Li @theminghuang
+/scripts/vllm/benchmarking/ @theminghuang @yunyao-gg @yiw-wang @maxwillzq @QiliangCui @Nanfang-Li @joeywan-google
 /scripts/vllm/benchmarking/agentic_benchmark/ @wenxindongwork @pv97 @sierraisland @theminghuang @yunyao-gg @yiw-wang @maxwillzq @QiliangCui @Nanfang-Li
-# Tier-2 fallback for upstream-only models (for example llama-3, glm-5.2) that do
-# not have a folder under /src/vllm_torchtpu/models/.
-/scripts/vllm/benchmarking/upstream/ @kyuyeunk @qizzzh @Nanfang-Li
-# Tier-2 temporary bridge for legacy Qwen3.5 configs and baselines until they
-# migrate under /src/vllm_torchtpu/models/qwen3_5/validation/.
-/scripts/vllm/benchmarking/configs/qwen3.5-*.sh @mshrihari3 @benliangw @caojx-google @kyuyeunk @xuefgu @lxhfirenking @Caslyn @Lumosis @patemotter @hmhsu
-/scripts/vllm/benchmarking/baselines/eval/qwen3.5-*.baseline.json @mshrihari3 @benliangw @caojx-google @kyuyeunk @xuefgu @lxhfirenking @Caslyn @Lumosis @patemotter @hmhsu
-/scripts/vllm/benchmarking/baselines/perf/*/qwen3.5-*.baseline.json @mshrihari3 @benliangw @caojx-google @kyuyeunk @xuefgu @lxhfirenking @Caslyn @Lumosis @patemotter @hmhsu
 /tests/tools/ @theminghuang @yunyao-gg @yiw-wang @maxwillzq @QiliangCui @Nanfang-Li
 /tests/scripts/ @theminghuang @yunyao-gg @yiw-wang @maxwillzq @QiliangCui @Nanfang-Li
-# Per-file rules for Tier-1 benchmarking and eval framework tests under /tests/scripts/
+# Per-file rules for benchmarking and uBench eval tests under /tests/scripts/
 # (keeps release-tooling tests in /tests/scripts/ under existing owners).
-/tests/scripts/data/ @joeywan-google @Nanfang-Li @theminghuang
-/tests/scripts/test_agentx_points.py @joeywan-google @Nanfang-Li @theminghuang
-/tests/scripts/test_benchmark_dataset.py @joeywan-google @Nanfang-Li @theminghuang
-/tests/scripts/test_check_baseline_updates.py @joeywan-google @Nanfang-Li @theminghuang
-/tests/scripts/test_check_regression.py @joeywan-google @Nanfang-Li @theminghuang
-/tests/scripts/test_engine_config.py @joeywan-google @Nanfang-Li @theminghuang
-/tests/scripts/test_eval_json_schema.py @joeywan-google @Nanfang-Li @theminghuang
-/tests/scripts/test_publish_perf_dashboard.py @joeywan-google @Nanfang-Li @theminghuang
-/tests/scripts/test_run_eval_flow_cli.py @joeywan-google @Nanfang-Li @theminghuang
-/tests/scripts/test_structured_decoding_configs.py @joeywan-google @Nanfang-Li @theminghuang
-/tests/scripts/test_ubench_eval_workflow.py @joeywan-google @Nanfang-Li @theminghuang
-/tests/scripts/test_upload_results.py @joeywan-google @Nanfang-Li @theminghuang
-/tests/scripts/test_validate_evals.py @joeywan-google @Nanfang-Li @theminghuang
+/tests/scripts/data/ @theminghuang @yunyao-gg @yiw-wang @maxwillzq @QiliangCui @Nanfang-Li @joeywan-google
+/tests/scripts/test_agentx_points.py @theminghuang @yunyao-gg @yiw-wang @maxwillzq @QiliangCui @Nanfang-Li @joeywan-google
+/tests/scripts/test_benchmark_dataset.py @theminghuang @yunyao-gg @yiw-wang @maxwillzq @QiliangCui @Nanfang-Li @joeywan-google
+/tests/scripts/test_check_baseline_updates.py @theminghuang @yunyao-gg @yiw-wang @maxwillzq @QiliangCui @Nanfang-Li @joeywan-google
+/tests/scripts/test_check_regression.py @theminghuang @yunyao-gg @yiw-wang @maxwillzq @QiliangCui @Nanfang-Li @joeywan-google
+/tests/scripts/test_eval_json_schema.py @theminghuang @yunyao-gg @yiw-wang @maxwillzq @QiliangCui @Nanfang-Li @joeywan-google
+/tests/scripts/test_publish_perf_dashboard.py @theminghuang @yunyao-gg @yiw-wang @maxwillzq @QiliangCui @Nanfang-Li @joeywan-google
+/tests/scripts/test_run_eval_flow_cli.py @theminghuang @yunyao-gg @yiw-wang @maxwillzq @QiliangCui @Nanfang-Li @joeywan-google
+/tests/scripts/test_structured_decoding_configs.py @theminghuang @yunyao-gg @yiw-wang @maxwillzq @QiliangCui @Nanfang-Li @joeywan-google
+/tests/scripts/test_ubench_eval_workflow.py @theminghuang @yunyao-gg @yiw-wang @maxwillzq @QiliangCui @Nanfang-Li @joeywan-google
+/tests/scripts/test_upload_results.py @theminghuang @yunyao-gg @yiw-wang @maxwillzq @QiliangCui @Nanfang-Li @joeywan-google
 /.pre-commit-config.yaml @theminghuang @yunyao-gg @yiw-wang @maxwillzq @QiliangCui @Nanfang-Li
 /.pyrefly-baseline*.json @theminghuang @yunyao-gg @yiw-wang @maxwillzq @QiliangCui @Nanfang-Li
 
