@@ -107,6 +107,9 @@ def make_runner(
     # and forward.
     r.model_adapter = None
     r._megakernel = None
+    # __init__'s value without speculative decoding: two-slot GDN
+    # checkpoints need at least two drafts.
+    r._two_slot_ckpts = False
     r._stage_timing = MagicMock()
     r._stage_timing.take_samples.return_value = ([], [])
     r.model_config = SimpleNamespace(
