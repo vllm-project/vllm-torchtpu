@@ -40,6 +40,7 @@ from tokamax._src.ops.experimental.routing_moe.gmm import spec as tk_gmm_spec
 from tokamax._src.ops.experimental.routing_moe.layer import plan as tk_plan
 
 import vllm_torchtpu.envs as envs
+from vllm_torchtpu.kernels import routing_moe as routing_moe_kernels
 from vllm_torchtpu.layers.adapter import routing_moe as bridge
 from vllm_torchtpu.layers.adapter import token_padding
 
@@ -505,15 +506,26 @@ def test_op_body_matches_a_reference(
         sort_unstable_calls += self._hits["sort_key_val"] - before
         return out_sort
 
+    orig_make_sparse = bridge._make_sparse_output_reduce_kernel
+    sparse_kernel_calls = 0
+
+    def _spy_make_sparse(tk_or):
+        kernel = orig_make_sparse(tk_or)
+
+        def _wrapped_sparse_kernel(*args, **kwargs):
+            nonlocal sparse_kernel_calls
+            sparse_kernel_calls += 1
+            return kernel(*args, **kwargs)
+
+        return _wrapped_sparse_kernel
+
     with (
         patch.object(envs, "TPU_MOE_FAST_METADATA", fast_metadata),
         patch.object(envs, "TPU_MOE_OUTPUT_REDUCE_SPARSE", sparse_output_reduce),
         patch.object(bridge._FastMetaLaxProxy, "sort_key_val", _spy_sort),
         patch.object(
-            bridge,
-            "_make_sparse_output_reduce_kernel",
-            wraps=bridge._make_sparse_output_reduce_kernel,
-        ) as sparse_spy,
+            bridge, "_make_sparse_output_reduce_kernel", side_effect=_spy_make_sparse
+        ),
     ):
         moe = bridge._moe_fn(
             mesh,
@@ -538,9 +550,9 @@ def test_op_body_matches_a_reference(
     else:
         assert sort_unstable_calls == 0
     if sparse_output_reduce:
-        assert sparse_spy.call_count >= 1
+        assert sparse_kernel_calls >= 1
     else:
-        assert sparse_spy.call_count == 0
+        assert sparse_kernel_calls == 0
 
     w1_deq = w1_q.astype(np.float32) * w1_scale[:, 0]
     w2_deq = w2_q.astype(np.float32) * w2_scale[:, 0]
@@ -550,6 +562,115 @@ def test_op_body_matches_a_reference(
     # The kernel may also quantize the activations to FP8, so the bound per
     # element is loose and the relative L2 error is the tight check (the bounds
     # of tests/models/qwen4_exp/test_qwen4_exp_moe.py).
+    assert np.linalg.norm(got - want) / np.linalg.norm(want) < 5e-2
+    np.testing.assert_allclose(got, want, rtol=1e-1, atol=1e-1)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize(
+    ("batch_size", "dim_size"),
+    [
+        pytest.param(5, 256, id="batch_lt_tile_rows"),
+        pytest.param(13, 256, id="non_mult_tile_or_8"),
+        pytest.param(37, 512, id="multi_tile_non_mult_8_multi_block"),
+    ],
+)
+def test_dequant_input_pack_matches_tokamax_input_pack(
+    two_devices, batch_size, dim_size
+):
+    """Pallas dequant_input_pack matches tokamax input_pack on bf16 input.
+
+    Tokamax's InputPackConfig rejects odd multiples of 128 for bfloat16 output
+    (dim_size must be divisible by packing * num_lanes = 256), so hidden sizes
+    tested here are multiples of 256.
+    """
+    dev = two_devices[0]
+    rng = np.random.default_rng(2)
+    x_raw = rng.standard_normal((batch_size, dim_size)).astype(np.float32) * 0.5
+    amax = np.maximum(np.abs(x_raw).max(axis=1, keepdims=True), 1e-12)
+    scale_np = (amax / float(jnp.finfo(jnp.float8_e4m3fn).max)).astype(np.float32)
+    x_f8_np = np.asarray(x_raw / scale_np, jnp.float8_e4m3fn)
+    x_q = jax.device_put(
+        jax.lax.bitcast_convert_type(jnp.asarray(x_f8_np), jnp.uint8), dev
+    )
+    x_scale = jax.device_put(jnp.asarray(scale_np), dev)
+    x_bf16_ref = jax.device_put(
+        jnp.asarray(x_f8_np.astype(np.float32) * scale_np, jnp.bfloat16), dev
+    )
+    out_format = tk_out_format.ActivationFormat(dtype=jnp.bfloat16, quant=None)
+    want = bridge.tk_modular.pack.input_pack(x_bf16_ref, out_format)
+    got = routing_moe_kernels.dequant_input_pack(
+        x_q, x_scale, out_format, dim_size=dim_size
+    )
+    assert got.spec == want.spec
+    assert got.data.shape == want.data.shape
+    np.testing.assert_allclose(
+        np.asarray(got.data, np.float32),
+        np.asarray(want.data, np.float32),
+        rtol=1e-2,
+        atol=1e-3,
+    )
+
+
+@pytest.mark.tpu_test
+def test_moe_dq_fn_matches_reference(two_devices):
+    """_moe_dq_fn runs _routing_moe_local with fused dequant_input_pack."""
+    ep, local, hidden, inter, topk = 2, 4, 256, 256, 2
+    rows = 13  # Not a multiple of tile_rows or 8.
+    rng = np.random.default_rng(3)
+    w1 = rng.standard_normal((ep * local, hidden, 2 * inter)).astype(np.float32) * 0.1
+    w2 = rng.standard_normal((ep * local, inter, hidden)).astype(np.float32) * 0.1
+    w1_q, w1_scale = _quantize_fp8(w1)
+    w2_q, w2_scale = _quantize_fp8(w2)
+
+    x_raw = rng.standard_normal((rows, hidden)).astype(np.float32) * 0.5
+    amax = np.maximum(np.abs(x_raw).max(axis=1, keepdims=True), 1e-12)
+    x_scale_np = (amax / float(jnp.finfo(jnp.float8_e4m3fn).max)).astype(np.float32)
+    x_f8_np = np.asarray(x_raw / x_scale_np, jnp.float8_e4m3fn)
+    x_q_np = np.asarray(jax.lax.bitcast_convert_type(jnp.asarray(x_f8_np), jnp.uint8))
+    x_deq = x_f8_np.astype(np.float32) * x_scale_np
+
+    gating = rng.standard_normal((rows, ep * local)).astype(np.float32)
+    weights, ids = _topk(gating, topk)
+    pad = np.arange(rows) < 4
+    weights[pad] = 0.0
+
+    mesh = Mesh(np.asarray(two_devices), (bridge.EP_AXIS_NAME,))
+    spec = bridge._moe_spec(mesh, "silu", False, reduce_output=False)
+
+    def put(a, pspec):
+        return jax.device_put(jnp.asarray(a), NamedSharding(mesh, pspec))
+
+    orig_dq_kernel = routing_moe_kernels.dequant_input_pack_kernel
+    dq_kernel_calls = 0
+
+    def _spy_dq_kernel(*args, **kwargs):
+        nonlocal dq_kernel_calls
+        dq_kernel_calls += 1
+        return orig_dq_kernel(*args, **kwargs)
+
+    moe_dq = bridge._moe_dq_fn(mesh, spec, None, None, hidden_size=hidden)
+    with patch.object(
+        routing_moe_kernels, "dequant_input_pack_kernel", side_effect=_spy_dq_kernel
+    ):
+        out = jax.jit(moe_dq)(
+            put(x_q_np, spec.act_pspec),
+            put(x_scale_np, spec.act_pspec),
+            put(weights, spec.act_pspec),
+            put(ids.astype(np.int32), spec.act_pspec),
+            put(w1_q, spec.w1_pspec),
+            put(w2_q, spec.w2_pspec),
+            put(w1_scale, spec.w1_scale_pspec),
+            put(w2_scale, spec.w2_scale_pspec),
+            put(np.arange(ep, dtype=np.int32), spec.ep_shard_idx_pspec),
+        )
+    assert dq_kernel_calls >= 1
+
+    w1_deq = w1_q.astype(np.float32) * w1_scale[:, 0]
+    w2_deq = w2_q.astype(np.float32) * w2_scale[:, 0]
+    want = _reference_moe(x_deq, weights, ids, w1_deq, w2_deq)
+    got = np.asarray(out, np.float32).reshape(ep, rows, hidden).sum(axis=0)
+    np.testing.assert_array_equal(got[pad], 0.0)
     assert np.linalg.norm(got - want) / np.linalg.norm(want) < 5e-2
     np.testing.assert_allclose(got, want, rtol=1e-1, atol=1e-1)
 
@@ -587,12 +708,23 @@ def test_sparse_output_reduce_kernel_matches_tokamax_original(two_devices):
         tk_combine.output_reduce_unpack(rows_packed, weights, topk_indices, 0, topk),
         np.float32,
     )
+    orig_make_sparse = bridge._make_sparse_output_reduce_kernel
+    sparse_kernel_calls = 0
+
+    def _spy_make_sparse(tk_or):
+        kernel = orig_make_sparse(tk_or)
+
+        def _wrapped_sparse_kernel(*args, **kwargs):
+            nonlocal sparse_kernel_calls
+            sparse_kernel_calls += 1
+            return kernel(*args, **kwargs)
+
+        return _wrapped_sparse_kernel
+
     with (
         patch.object(
-            bridge,
-            "_make_sparse_output_reduce_kernel",
-            wraps=bridge._make_sparse_output_reduce_kernel,
-        ) as sparse_spy,
+            bridge, "_make_sparse_output_reduce_kernel", side_effect=_spy_make_sparse
+        ),
         bridge._tokamax_output_reduce_sparse_ctx(),
     ):
         sparse_out = np.asarray(
@@ -601,7 +733,7 @@ def test_sparse_output_reduce_kernel_matches_tokamax_original(two_devices):
             ),
             np.float32,
         )
-    assert sparse_spy.call_count == 1
+    assert sparse_kernel_calls >= 1
     np.testing.assert_allclose(sparse_out, orig_out, rtol=1e-5, atol=1e-5)
     np.testing.assert_array_equal(sparse_out[0], 0.0)
 
@@ -637,9 +769,27 @@ def test_sparse_output_reduce_ctx_arms_and_restores_combine_kernel():
     tk_combine = getattr(bridge.tk_modular, "combine", None)
     assert tk_combine is not None
     orig_kernel = tk_combine._kernel
-    with bridge._tokamax_output_reduce_sparse_ctx():
-        assert tk_combine._kernel is not orig_kernel
-    assert tk_combine._kernel is orig_kernel
+    with patch.object(
+        tk_combine.output_reduce_unpack, "clear_cache"
+    ) as clear_cache_mock:
+        with bridge._tokamax_output_reduce_sparse_ctx():
+            assert tk_combine._kernel is not orig_kernel
+            assert clear_cache_mock.call_count == 1
+        assert tk_combine._kernel is orig_kernel
+        assert clear_cache_mock.call_count == 2
+
+    with patch.object(
+        tk_combine.output_reduce_unpack,
+        "clear_cache",
+        side_effect=[RuntimeError("boom"), None],
+    ) as clear_cache_mock:
+        with (
+            pytest.raises(RuntimeError, match="boom"),
+            bridge._tokamax_output_reduce_sparse_ctx(),
+        ):
+            pass
+        assert tk_combine._kernel is orig_kernel
+        assert clear_cache_mock.call_count == 2
 
     with (
         patch.object(tk_combine, "_kernel", None),
@@ -760,10 +910,18 @@ def test_dequant_input_pack_fallback_avoids_recursion(case):
 
     with (
         patch.object(bridge.tk_modular, "pack", fake_orig_pack),
+        patch.object(routing_moe_kernels.logger, "warning_once") as warn_mock,
+        patch.object(routing_moe_kernels.logger, "info_once") as info_mock,
         bridge._tokamax_dequant_to_compact_ctx(x_q, x_scale, dim_size=8),
     ):
         res = bridge.tk_modular.pack.input_pack(x_q, out_format, plan="p")
 
+    warn_mock.assert_called_once()
+    warn_msg = warn_mock.call_args.args[0] % warn_mock.call_args.args[1:]
+    assert "TPU_MOE_DEQUANT_TO_COMPACT=1" in warn_msg
+    assert str(x_q.shape) in warn_msg
+    assert "resolved_format=" in warn_msg
+    info_mock.assert_not_called()
     assert len(calls) == 1
     passed_x, passed_fmt, passed_plan = calls[0]
     assert res == ("fallback", passed_x)

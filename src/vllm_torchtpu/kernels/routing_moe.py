@@ -32,6 +32,10 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from tokamax._src.ops.experimental.routing_moe.layer import modular as tk_modular
 
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
+
 
 def _sparse_reduce_token(
     input_rows: Any,
@@ -441,6 +445,12 @@ def dequant_input_pack(
         or resolved_format.dtype != jnp.bfloat16
         or x_q_u8.ndim != 2
     ):
+        logger.warning_once(
+            "[MoE]: TPU_MOE_DEQUANT_TO_COMPACT=1 falling back to eager "
+            "FP8->BF16 dequant + input_pack (resolved_format=%s, shape=%s).",
+            resolved_format,
+            x_q_u8.shape,
+        )
         needs_slice = (
             x_q_u8.ndim == 2
             and resolved_dim is not None
@@ -527,6 +537,9 @@ def dequant_input_pack(
             ),
             name=f"dequant_{cfg.kernel_name}",
         ),
+    )
+    logger.info_once(
+        "[MoE]: TPU_MOE_DEQUANT_TO_COMPACT=1 fused FP8 dequant into tokamax input_pack."
     )
     out = kernel_fn(x_q_in, x_s_2d)
     return tk_modular.arg.ActivationWrapper(

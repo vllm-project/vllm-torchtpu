@@ -210,12 +210,12 @@ def _tokamax_output_reduce_sparse_ctx():
         )
         yield
         return
-    tk_or._kernel = _make_sparse_output_reduce_kernel(tk_or)
     unpack_fn = getattr(tk_or, "output_reduce_unpack", None)
     clear_cache = getattr(unpack_fn, "clear_cache", None)
-    if callable(clear_cache):
-        clear_cache()
     try:
+        tk_or._kernel = _make_sparse_output_reduce_kernel(tk_or)
+        if callable(clear_cache):
+            clear_cache()
         logger.info_once(
             "[MoE]: TPU_MOE_OUTPUT_REDUCE_SPARSE=1 armed sparse output_reduce "
             "(span>0 DMA guard + [k_lo, k_lo+span) nonzero skip)."
@@ -223,6 +223,8 @@ def _tokamax_output_reduce_sparse_ctx():
         yield
     finally:
         tk_or._kernel = orig_kernel
+        if callable(clear_cache):
+            clear_cache()
 
 
 class _DequantPackProxy:
@@ -256,10 +258,6 @@ def _tokamax_dequant_to_compact_ctx(
         Any, _DequantPackProxy(orig_pack, x_q, x_scale, dim_size=dim_size)
     )
     try:
-        logger.info_once(
-            "[MoE]: TPU_MOE_DEQUANT_TO_COMPACT=1 fused FP8 dequant into "
-            "tokamax input_pack."
-        )
         yield
     finally:
         tk_modular.pack = orig_pack
