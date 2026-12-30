@@ -36,18 +36,12 @@ def _sample_prom(
     running: float,
     waiting: float,
     kv_perc: float,
-    prefix_hits: float,
-    prefix_queries: float,
-    preemptions: float,
 ) -> str:
     return "\n".join(
         [
             f'vllm:num_requests_running{{engine="0"}} {running}',
             f'vllm:num_requests_waiting{{engine="0"}} {waiting}',
             f'vllm:kv_cache_usage_perc{{engine="0"}} {kv_perc}',
-            f'vllm:prefix_cache_hits_total{{engine="0"}} {prefix_hits}',
-            f'vllm:prefix_cache_queries_total{{engine="0"}} {prefix_queries}',
-            f'vllm:num_preemptions_total{{engine="0"}} {preemptions}',
             "",
         ]
     )
@@ -65,9 +59,9 @@ def test_parse_prom_scalars_means_kv_and_filters_non_finite() -> None:
             'vllm:num_requests_running{engine="1"} 5',
             "vllm:num_requests_running 2",
             'vllm:num_requests_running{engine="2"} +Inf',
-            'vllm:num_requests_waiting{engine="0"} -Inf',
-            'vllm:num_preemptions_total{engine="0"} 1e308',
-            'vllm:num_preemptions_total{engine="1"} 1e308',
+            'vllm:num_requests_running{engine="3"} -Inf',
+            'vllm:num_requests_waiting{engine="0"} 1e308',
+            'vllm:num_requests_waiting{engine="1"} 1e308',
             'vllm:num_requests_running{unclosed="1" 99',
             "vllm:num_requests_running value_not_a_float",
         ]
@@ -76,7 +70,6 @@ def test_parse_prom_scalars_means_kv_and_filters_non_finite() -> None:
     assert row["vllm:kv_cache_usage_perc"] == pytest.approx(0.5)
     assert row["vllm:num_requests_running"] == pytest.approx(10.0)
     assert "vllm:num_requests_waiting" not in row
-    assert "vllm:num_preemptions_total" not in row
 
 
 def test_finite_metric_sanitizes_and_clamps() -> None:
@@ -103,9 +96,6 @@ def test_scrape_pool_metrics_preserves_indices_and_reuses_client(
         running=2,
         waiting=0,
         kv_perc=0.5,
-        prefix_hits=10,
-        prefix_queries=20,
-        preemptions=0,
     )
 
     class _FakeSyncClient:
@@ -141,7 +131,8 @@ def test_scrape_pool_metrics_preserves_indices_and_reuses_client(
     assert len(rows) == 1
     idx, metrics = rows[0]
     assert idx == 1
-    assert metrics["hit_rate_pct"] == pytest.approx(50.0)
+    assert metrics["vllm:kv_cache_usage_perc"] == pytest.approx(0.5)
+    assert "hit_rate_pct" not in metrics
     assert any("HTTP 503" in rec.message for rec in caplog.records)
     assert any("scrape failed" in rec.message for rec in caplog.records)
 
@@ -314,9 +305,6 @@ def test_start_load_poller_updates_state_and_gates_by_consumer_need(
         running=1,
         waiting=0,
         kv_perc=0.25,
-        prefix_hits=0,
-        prefix_queries=0,
-        preemptions=0,
     )
 
     class _FakePollerClient:
@@ -591,6 +579,8 @@ def test_sticky_key_streaming_hash_and_surrogates() -> None:
     assert c1 == hashlib.sha256(b"completion prompt").hexdigest()
     assert c2 is not None and c2 != c1
     assert pd_routing.hash_sticky_key({"prompt": [1, 2, 3]}) is None
+    assert pd_routing.hash_sticky_key({"prompt": "---"}) is None
+    assert pd_routing.hash_sticky_key({"prompt": "\n\n"}) is None
     assert (
         pd_routing.hash_sticky_key({"messages": [{"role": "user", "content": "---"}]})
         is None

@@ -395,12 +395,34 @@ def test_proxy_sticky_prefill_kv_decode_and_error_release(
                 r2 = await client.post("/v1/chat/completions", json=turn2)
                 assert r2.status_code == 200
 
-                # Both turns went to P1 (sticky) and D1 (lowest KV bucket),
-                # with min_tokens stripped only on prefill.
-                assert [p_idx for p_idx, _ in prefill_calls] == [1, 1]
+                # Token-ID /v1/completions yields sticky_key=None, falling back
+                # to prefill_iterator without touching prefill_router state.
+                r_tok = await client.post(
+                    "/v1/completions",
+                    json={"model": "m", "prompt": [1, 2, 3], "max_tokens": 8},
+                )
+                assert r_tok.status_code == 200
+                r_tok2 = await client.post(
+                    "/v1/completions",
+                    json={"model": "m", "prompt": [1, 2, 3], "max_tokens": 8},
+                )
+                assert r_tok2.status_code == 200
+                hc_after_tok = (await client.get("/healthcheck")).json()
+                assert hc_after_tok["prefill_active_sessions"] == [0, 1]
+                assert hc_after_tok["prefill_inflight"] == [0, 0]
+
+                # Both chat turns went to P1 (sticky), token-ID completions
+                # alternated via prefill_iterator [0, 1], and all decoded on D1
+                # (lowest KV bucket), with min_tokens stripped only on prefill.
+                assert [p_idx for p_idx, _ in prefill_calls] == [1, 1, 0, 1]
                 assert all("min_tokens" not in body for _, body in prefill_calls)
-                assert [d_idx for d_idx, _ in decode_calls] == [1, 1]
-                assert all(body["min_tokens"] == 8 for _, body in decode_calls)
+                assert [d_idx for d_idx, _ in decode_calls] == [1, 1, 1, 1]
+                assert all(
+                    body["min_tokens"] == 8
+                    for _, body in decode_calls
+                    if "min_tokens" in body
+                )
+                assert len([b for _, b in decode_calls if "min_tokens" in b]) == 2
 
                 # Prefill failure releases prefill_router inflight slot.
                 with pytest.raises(httpx.HTTPStatusError):
@@ -523,6 +545,14 @@ def test_lifespan_starts_and_stops_poller_when_needed(
                 assert router._load_state is _toy_proxy_server.app.state.load_state
             else:
                 assert _toy_proxy_server.app.state.prefill_router is None
+                assert isinstance(
+                    _toy_proxy_server.app.state.decode_router._kv_router,
+                    pd_routing.KvAwareDecodeRouter,
+                )
+                assert (
+                    _toy_proxy_server.app.state.decode_router._kv_router._load_state
+                    is _toy_proxy_server.app.state.load_state
+                )
 
     with (
         mock.patch.object(_toy_proxy_server, "global_args", args, create=True),

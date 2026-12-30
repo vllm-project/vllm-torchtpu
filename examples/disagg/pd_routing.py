@@ -47,9 +47,6 @@ _SUM_METRIC_TARGETS: frozenset[str] = frozenset(
     {
         "vllm:num_requests_running",
         "vllm:num_requests_waiting",
-        "vllm:prefix_cache_hits_total",
-        "vllm:prefix_cache_queries_total",
-        "vllm:num_preemptions_total",
     }
 )
 _MEAN_METRIC_TARGETS: frozenset[str] = frozenset({"vllm:kv_cache_usage_perc"})
@@ -152,9 +149,6 @@ def _scrape_one_endpoint(
         logger.warning("%s[%d] /metrics HTTP %d", label, idx, resp.status_code)
         return None
     row = parse_prom_scalars(resp.text)
-    hits = row.get("vllm:prefix_cache_hits_total", 0.0)
-    queries = row.get("vllm:prefix_cache_queries_total", 0.0)
-    row["hit_rate_pct"] = (100.0 * hits / queries) if queries > 0 else 0.0
     return idx, row
 
 
@@ -296,7 +290,7 @@ def hash_sticky_key(payload: Mapping[str, Any]) -> str | None:
                 _update_hasher_text(hasher, first_user_content)
             return hasher.hexdigest()
     prompt = payload.get("prompt")
-    if prompt is not None and _has_non_empty_text(prompt):
+    if prompt is not None and _has_non_delim_text(prompt):
         hasher = hashlib.sha256()
         _update_hasher_text(hasher, prompt)
         return hasher.hexdigest()
