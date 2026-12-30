@@ -591,6 +591,12 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
     def _check_two_slot_ckpts_fit(self) -> None:
         """Refuse two-slot checkpoints without a `gdn_kernel_module` that
         defines `two_slot_ckpts_fit`, or for heads it says it cannot run."""
+        if envs.VLLM_TPU_USE_TOKAMAX_GDN:
+            raise NotImplementedError(
+                "VLLM_TPU_USE_TOKAMAX_GDN=1 does not support two-slot GDN "
+                "checkpoints (gdn_two_slot_ckpts). Unset "
+                "VLLM_TPU_USE_TOKAMAX_GDN."
+            )
         kernel_module = model_features.current().gdn_kernel_module
         fit = getattr(gdn_kernel_wrapper(kernel_module), "two_slot_ckpts_fit", None)
         if fit is None:

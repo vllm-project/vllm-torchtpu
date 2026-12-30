@@ -1005,6 +1005,12 @@ def run_jax_gdn_attention_pooled_local(
     pool = _as_logical_block_pool(recurrent_state, pool_block_tokens)
 
     tokamax_enabled = _use_tokamax_gdn(use_tokamax)
+    if tokamax_enabled and dict(kernel_options).get("two_slot_ckpts"):
+        raise NotImplementedError(
+            "VLLM_TPU_USE_TOKAMAX_GDN=1 does not support two-slot GDN "
+            "checkpoints (two_slot_ckpts=True). Unset "
+            "VLLM_TPU_USE_TOKAMAX_GDN."
+        )
     wrapper_mod = _get_gdn_wrapper(kernel_module, use_tokamax=tokamax_enabled)
     ckpt_kwargs: dict[str, Any] = {}
     if not tokamax_enabled:

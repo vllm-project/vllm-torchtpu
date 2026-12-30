@@ -571,3 +571,64 @@ def test_tokamax_override_warns_only_for_non_default_kernel_module(monkeypatch):
         gdn_attention._get_gdn_wrapper(GDN_KERNEL_COPY, use_tokamax=True)
         assert mock_warn.call_count == 1
         assert GDN_KERNEL_COPY in str(mock_warn.call_args.args)
+
+
+def test_tokamax_override_rejects_two_slot_ckpts(monkeypatch):
+    """VLLM_TPU_USE_TOKAMAX_GDN=1 must raise instead of dropping two_slot_ckpts."""
+    seen_calls = []
+
+    def fake_tokamax_fused(*args, **kwargs):
+        seen_calls.append((args, kwargs))
+        raise AssertionError("Tokamax must not be called for two_slot_ckpts=True")
+
+    tokamax_name = "tokamax._src.ops.causal_conv1d_gated_delta_rule.wrapper"
+    for pkg in (
+        "tokamax",
+        "tokamax._src",
+        "tokamax._src.ops",
+        "tokamax._src.ops.causal_conv1d_gated_delta_rule",
+    ):
+        if pkg not in sys.modules:
+            monkeypatch.setitem(sys.modules, pkg, SimpleNamespace())
+    monkeypatch.setitem(
+        sys.modules, tokamax_name, SimpleNamespace(fused_conv1d_gdn=fake_tokamax_fused)
+    )
+
+    with pytest.raises(NotImplementedError, match="two-slot GDN checkpoints"):
+        _run_pooled_local(
+            None,
+            kernel_options=(("two_slot_ckpts", True),),
+            use_tokamax=True,
+        )
+    assert seen_calls == []
+
+
+def test_tokamax_override_allows_two_slot_ckpts_false(monkeypatch):
+    """two_slot_ckpts=False is not rejected under VLLM_TPU_USE_TOKAMAX_GDN=1."""
+    seen_kwargs: list[dict] = []
+
+    def fake_tokamax_fused(qkv, b, a, states, *args, n_v, d_v, **kwargs):
+        seen_kwargs.append(kwargs)
+        return states, jnp.zeros((qkv.shape[0], n_v * d_v), qkv.dtype)
+
+    tokamax_name = "tokamax._src.ops.causal_conv1d_gated_delta_rule.wrapper"
+    for pkg in (
+        "tokamax",
+        "tokamax._src",
+        "tokamax._src.ops",
+        "tokamax._src.ops.causal_conv1d_gated_delta_rule",
+    ):
+        if pkg not in sys.modules:
+            monkeypatch.setitem(sys.modules, pkg, SimpleNamespace())
+    monkeypatch.setitem(
+        sys.modules, tokamax_name, SimpleNamespace(fused_conv1d_gdn=fake_tokamax_fused)
+    )
+
+    _, out = _run_pooled_local(
+        None,
+        kernel_options=(("two_slot_ckpts", False),),
+        use_tokamax=True,
+    )
+    assert np.asarray(out).shape == (NUM_TOKENS, N_V * D_V)
+    assert len(seen_kwargs) == 1
+    assert "two_slot_ckpts" not in seen_kwargs[0]

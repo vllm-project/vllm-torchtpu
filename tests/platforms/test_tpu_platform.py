@@ -3394,3 +3394,70 @@ def test_tokamax_gdn_validation_and_env_forwarding(monkeypatch):
     monkeypatch.setenv("VLLM_TPU_TOKAMAX_GDN_DECODE_TILE_SIZE", "bad")
     with pytest.raises(ValueError, match="VLLM_TPU_TOKAMAX_GDN_DECODE_TILE_SIZE"):
         tpu_platform._validate_tokamax_gdn_config(cfg)
+
+
+def test_tokamax_gdn_rejects_two_slot_ckpts_at_startup(monkeypatch):
+    """Startup rejects VLLM_TPU_USE_TOKAMAX_GDN=1 with gdn_two_slot_ckpts=True
+    and num_speculative_tokens >= 2, after model_features.configure."""
+    from tests.model_features_test_utils import turn_on
+
+    monkeypatch.setenv("VLLM_TPU_USE_TOKAMAX_GDN", "1")
+    monkeypatch.delenv("VLLM_TPU_TOKAMAX_GDN_DECODE_TILE_SIZE", raising=False)
+    monkeypatch.delenv("TPU_GDN_PREFILL_CHECKPOINT", raising=False)
+    monkeypatch.setattr(tpu_platform, "unified_kv_layout_enabled", lambda _cfg: True)
+
+    def _cfg(num_spec: int | None):
+        spec = (
+            None
+            if num_spec is None
+            else SimpleNamespace(num_speculative_tokens=num_spec)
+        )
+        return SimpleNamespace(
+            model_config=SimpleNamespace(
+                architecture="Qwen3_5MoeForConditionalGeneration"
+            ),
+            parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
+            cache_config=SimpleNamespace(),
+            speculative_config=spec,
+        )
+
+    turn_on(monkeypatch, gdn_two_slot_ckpts=True)
+    with pytest.raises(NotImplementedError, match="two-slot GDN checkpoints"):
+        tpu_platform._validate_tokamax_gdn_config(_cfg(2))
+    with pytest.raises(NotImplementedError, match="two-slot GDN checkpoints"):
+        tpu_platform._validate_tokamax_gdn_config(_cfg(3))
+    # Fewer than 2 draft tokens does not enable two-slot checkpoints.
+    tpu_platform._validate_tokamax_gdn_config(_cfg(1))
+    tpu_platform._validate_tokamax_gdn_config(_cfg(None))
+
+    turn_on(monkeypatch, gdn_two_slot_ckpts=False)
+    tpu_platform._validate_tokamax_gdn_config(_cfg(3))
+
+
+@patch("vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env")
+def test_check_and_update_config_validates_tokamax_after_model_features(
+    mock_prepare_env, monkeypatch
+):
+    """model_features.configure must run before _validate_tokamax_gdn_config
+    so gdn_two_slot_ckpts set by the model directory is seen at startup."""
+    calls = []
+    monkeypatch.setenv("VLLM_TPU_USE_TOKAMAX_GDN", "1")
+    monkeypatch.delenv("VLLM_TPU_TOKAMAX_GDN_DECODE_TILE_SIZE", raising=False)
+    monkeypatch.delenv("TPU_GDN_PREFILL_CHECKPOINT", raising=False)
+    monkeypatch.setattr(
+        tpu_platform.model_features,
+        "configure",
+        lambda _cfg: calls.append("configure"),
+    )
+    monkeypatch.setattr(
+        tpu_platform,
+        "_validate_tokamax_gdn_config",
+        lambda _cfg: calls.append("validate_tokamax"),
+    )
+    monkeypatch.setattr(patch_registry, "apply", lambda *_a, **_kw: None)
+
+    with _device_left_unset():
+        vllm_config = VllmConfig()
+    calls.clear()
+    TpuPlatform.check_and_update_config(vllm_config)
+    assert calls.index("configure") < calls.index("validate_tokamax")

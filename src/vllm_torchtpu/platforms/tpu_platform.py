@@ -49,7 +49,7 @@ from vllm_torchtpu.distributed.kv_transfer.connector_names import (
 from vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation import (
     validate_raiden_pd_config,
 )
-from vllm_torchtpu.gdn_pool_layout import QWEN_GDN_ARCHITECTURES
+from vllm_torchtpu.gdn_pool_layout import QWEN_GDN_ARCHITECTURES, gdn_two_slot_ckpts
 from vllm_torchtpu.gqa_head_padding import pads_query_heads
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.model_loader_patches import (
@@ -1268,7 +1268,6 @@ class TpuPlatform(Platform):
                 "TPU_USE_ROUTING_MOE is exclusive with USE_MOE_FUSED_EP_KERNEL "
                 "and MOE_FUSED_EP_KERNEL_IMPL. Set only one of them."
             )
-        _validate_tokamax_gdn_config(vllm_config)
         _validate_routing_moe_gmm_vmem_fraction(vllm_config)
         # Rejects non-bool MoE reference-parity values before any worker starts.
         get_moe_reference_parity(vllm_config)
@@ -1305,6 +1304,7 @@ class TpuPlatform(Platform):
         from vllm_torchtpu import tpu_info
 
         model_features.configure(vllm_config)
+        _validate_tokamax_gdn_config(vllm_config)
         tpu_info.configure_num_chips(vllm_config)
         patch_registry.apply(
             "platform_activation",
@@ -2263,6 +2263,15 @@ def _validate_tokamax_gdn_config(vllm_config: VllmConfig) -> None:
             "TPU_GDN_PREFILL_CHECKPOINT=1 because tokamax's fused_conv1d_gdn "
             "kernel does not support internal prefill checkpoints yet. Unset "
             "TPU_GDN_PREFILL_CHECKPOINT or set it to 0."
+        )
+    speculative_config = getattr(vllm_config, "speculative_config", None)
+    num_spec = getattr(speculative_config, "num_speculative_tokens", 0) or 0
+    if gdn_two_slot_ckpts(num_spec):
+        raise NotImplementedError(
+            "VLLM_TPU_USE_TOKAMAX_GDN=1 does not support two-slot GDN "
+            "checkpoints (gdn_two_slot_ckpts=True with "
+            f"num_speculative_tokens={num_spec}). Unset "
+            "VLLM_TPU_USE_TOKAMAX_GDN."
         )
     pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
     if pcp_size > 1 and unified_kv_layout_enabled(vllm_config):

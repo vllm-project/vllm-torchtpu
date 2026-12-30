@@ -836,6 +836,26 @@ class TestVllmGatedDeltaNetAttention:
         expected = [] if kernel_module is None else [(2, 16, 128, 64)]
         assert module.fit_calls == expected
 
+    def test_two_slot_ckpts_rejected_with_tokamax_gdn(self, monkeypatch):
+        """VLLM_TPU_USE_TOKAMAX_GDN=1 refuses two-slot checkpoints even if the
+        model directory's gdn_kernel_module supports them."""
+        module = _options_module(monkeypatch, fits=True)
+        monkeypatch.setenv("VLLM_TPU_USE_TOKAMAX_GDN", "1")
+        turn_on(
+            monkeypatch,
+            gdn_kernel_module=_OPTIONS_MODULE,
+            gdn_two_slot_ckpts=True,
+        )
+        attn = _qwen38_gdn_attn("language_model.model.layers.0.linear_attn", tp_size=2)
+        attn.num_spec = 3
+        attn.get_state_dtype = lambda: (torch.float32, torch.float32)
+        vllm_config = _vllm_config(tp_size=2)
+        vllm_config.num_speculative_tokens = 3
+
+        with pytest.raises(NotImplementedError, match="two-slot GDN checkpoints"):
+            attn.get_kv_cache_spec(vllm_config)
+        assert module.fit_calls == []
+
     @patch(
         "vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op.get_pcp_world_size",
         return_value=8,
