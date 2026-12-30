@@ -694,7 +694,9 @@ def test_op_body_int4_carrier_matches_a_reference(
     the same INT4 weights, on a 2-device EP mesh. With groups of 128 inputs
     the kernel dequantizes the weights; with groups of 512 it quantizes the
     activations to FP8 instead, so the bound is wider. Half of the rows are
-    padded and accumulation is float32, as the quant method asks for."""
+    padded and accumulation is float32, as the quant method asks for.
+    remote_scatter=False leaves the plan's field unset, as serving does, and
+    tokamax resolves an unset field to local scatter."""
     ep, local, hidden, inter, topk, rows = 2, 4, 1024, 512, 2, 16
     rng = np.random.default_rng(0)
     w1 = rng.standard_normal((ep * local, hidden, 2 * inter)).astype(np.float32) * 0.1
@@ -746,4 +748,9 @@ def test_op_body_int4_carrier_matches_a_reference(
     got = np.asarray(out, np.float32)
     np.testing.assert_array_equal(got[pad], 0.0)
     rel_l2 = np.linalg.norm(got - want) / np.linalg.norm(want)
-    assert rel_l2 < (3e-2 if group == 128 else 8e-2)
+    # Measured on TPU v8i with tokamax 0.0.20.dev20261218, the same on two runs:
+    # groups of 128, 0.5% with local scatter and 2.1% with remote scatter, whose
+    # rows travel as FP8; groups of 512, 4.0% to 5.1%. Each bound is about
+    # twice the worst case it covers. Reading the carrier as FP4 gives over 900%.
+    bound = {128: 5e-2 if remote_scatter else 1.5e-2, 512: 1e-1}[group]
+    assert rel_l2 < bound

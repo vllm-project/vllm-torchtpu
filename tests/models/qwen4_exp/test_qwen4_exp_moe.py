@@ -1150,8 +1150,12 @@ def _quantize_4d_int4(
     return q, scale.to(torch.float32)
 
 
-def _int4_checkpoint_words(q: torch.Tensor) -> torch.Tensor:
-    """Packs [E, K, N] INT4 into the [E, N, K / 8] int32 words the loader repacks."""
+def _pack_signed_int4_words(q: torch.Tensor) -> torch.Tensor:
+    """Packs [E, K, N] INT4 into [E, N, K / 8] int32 words of signed nibbles.
+
+    That is the checkpoint's layout after the loader's offset-8 XOR, which is
+    what the loader hands to _repack_int4_to_fp4_carrier.
+    """
     nibbles = q.transpose(1, 2).to(torch.int32) & 0xF
     e, n, k = nibbles.shape
     nibbles = nibbles.reshape(e, n, k // 8, 8)
@@ -1172,10 +1176,12 @@ def test_build_moe_tpu_int4_carrier_matches_reference(
 ) -> None:
     """INT4 experts in the float4 carrier match a float32 reference.
 
-    The compressed-tensors loader repacks the checkpoint words on the TPU, and
-    build_moe takes its dtypes from the quant method. With groups of 128
-    inputs tokamax dequantizes the weights; with one scale per output channel
-    it quantizes the activations to FP8 instead, hence the FP8 modes' bounds.
+    The compressed-tensors loader's repack runs on the TPU, and build_moe
+    takes its dtypes from the quant method. The test starts from signed
+    nibbles and builds the 4D scales itself, so the loader's offset-8 XOR and
+    its scale reshape stay with the CPU tests. With groups of 128 inputs
+    tokamax dequantizes the weights; with one scale per output channel it
+    quantizes the activations to FP8 instead.
     """
     torch.default_generator.manual_seed(0)
     num_tokens, hidden, intermediate = 17, 256, 256
@@ -1196,10 +1202,13 @@ def test_build_moe_tpu_int4_carrier_matches_reference(
     expected = _reference_moe(
         x_cpu, topk_w_cpu, topk_ids_cpu, w1_q, w2_q, w1_scale_cpu, w2_scale_cpu
     )
+    # Measured on TPU v8i with tokamax 0.0.20.dev20261218, the same on two runs:
+    # relative L2 of 0.53% for groups of 128 and 3.7% per channel, and a worst
+    # element at 0.40 and 0.52 of its tolerance. Each bound is about twice that.
     if strategy == "group":
         rtol, atol, max_rel_l2 = 2e-2, 2e-2, 1e-2
     else:
-        rtol, atol, max_rel_l2 = 1e-1, 1e-1, 5e-2
+        rtol, atol, max_rel_l2 = 1e-1, 1e-1, 8e-2
 
     method = VllmCompressedTensorsW4A16MoEMethod(
         SimpleNamespace(
@@ -1215,8 +1224,8 @@ def test_build_moe_tpu_int4_carrier_matches_reference(
     method.enable_routing_moe_weight_carrier()
 
     device = torch.device("tpu")
-    w1 = _repack_int4_to_fp4_carrier(_int4_checkpoint_words(w1_q), device)
-    w2 = _repack_int4_to_fp4_carrier(_int4_checkpoint_words(w2_q), device)
+    w1 = _repack_int4_to_fp4_carrier(_pack_signed_int4_words(w1_q), device)
+    w2 = _repack_int4_to_fp4_carrier(_pack_signed_int4_words(w2_q), device)
     assert w1.dtype == torch.float4_e2m1fn_x2
     assert w1.shape == (num_experts, hidden, intermediate)
 
