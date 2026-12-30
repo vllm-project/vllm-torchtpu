@@ -1,14 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 """TpuMultiprocExecutor: MultiprocExecutor with per-shape KV offload prewarm.
 
+New requests' prompts travel to the workers as int32 arrays
+(``compact_prompts.py``).
+
 Splits H2D Pallas kernel prewarm into one collective_rpc call per power-of-2
 shape so each shape gets its own 60-second shm_broadcast window (~4s per shape)
 instead of all 14 shapes sharing a single window and timing out.
 """
 
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.executor.multiproc_executor import MultiprocExecutor
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 
+from vllm_torchtpu.executors.compact_prompts import compact_new_request_prompts
 from vllm_torchtpu.executors.kv_block_override import reconcile_num_gpu_blocks_override
 
 
@@ -19,6 +24,13 @@ class TpuMultiprocExecutor(MultiprocExecutor):
 
         _patch_multiproc_worker_global_rank_env()
         super()._init_executor()
+
+    def execute_model(  # type: ignore[override]
+        self, scheduler_output: SchedulerOutput, non_block: bool = False
+    ):
+        return super().execute_model(
+            compact_new_request_prompts(scheduler_output), non_block=non_block
+        )
 
     def get_kv_cache_specs(self) -> list[dict[str, KVCacheSpec]]:
         specs = super().get_kv_cache_specs()
