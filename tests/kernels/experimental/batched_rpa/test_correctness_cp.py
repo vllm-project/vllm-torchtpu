@@ -729,6 +729,80 @@ class RaggedPagedAttentionDecodeContextParallelismTest(jtu.JaxTestCase):
             np.asarray(lse_padded, np.float32),
         )
 
+    @parameterized.parameters(1, 2)
+    def test_compact_lse_decode_nonzero_offset_and_block(self, num_kv_heads):
+        """DECODE (bq_sz == 1) compact _stage_lse handles off0 > 0 and blk0 > 0."""
+        if not jtu.is_device_tpu_at_least(version=4):
+            self.skipTest("Expect TPUv4+")
+
+        rng = np.random.default_rng(13)
+        # 132 single-token decode requests: indices 0..127 exercise off0 > 0 in
+        # block 0, and indices 128..131 exercise blk0 = 1 (with off0 = 0..3).
+        num_seqs = 132
+        q_lens = (1,) * num_seqs
+        starts = np.arange(num_seqs + 1, dtype=np.int32)
+        q_heads_per_kv, head_dim = 3, 128
+        num_q_heads = num_kv_heads * q_heads_per_kv
+        num_tokens = num_seqs
+
+        query = jnp.asarray(
+            rng.normal(0, 0.5, (num_tokens, num_q_heads, head_dim)), jnp.bfloat16
+        )
+        key = jnp.asarray(
+            rng.normal(0, 0.5, (num_tokens, num_kv_heads, head_dim)), jnp.float8_e4m3fn
+        )
+        value = jnp.asarray(
+            rng.normal(0, 0.5, (num_tokens, num_kv_heads, head_dim)), jnp.float8_e4m3fn
+        )
+        # Reserve two pages per request for the default 256-token KV block.
+        num_pages = 2 * num_seqs
+        shape = wrapper.get_kv_cache_shape(
+            num_pages,
+            128,
+            num_kv_heads,
+            head_dim,
+            key.dtype,
+            kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+        )
+
+        def run(compact_lse):
+            return wrapper.ragged_paged_attention(
+                query,
+                key,
+                value,
+                jnp.zeros(shape, key.dtype),
+                jnp.asarray(q_lens, jnp.int32),
+                jnp.arange(num_pages, dtype=jnp.int32),
+                jnp.asarray(starts),
+                jnp.array([num_seqs, num_seqs, num_seqs], jnp.int32),
+                sm_scale=head_dim**-0.5,
+                kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+                return_lse=True,
+                compact_lse=compact_lse,
+            )
+
+        out_compact, _, lse_compact = run(True)
+        out_padded, _, lse_padded = run(False)
+        np.testing.assert_array_equal(
+            np.asarray(out_compact, np.float32),
+            np.asarray(out_padded, np.float32),
+        )
+        np.testing.assert_array_equal(
+            np.asarray(lse_compact, np.float32),
+            np.asarray(lse_padded, np.float32),
+        )
+
+        queries = np.asarray(query, np.float32)
+        keys = np.repeat(np.asarray(key, np.float32), q_heads_per_kv, axis=1)
+        expected_lse = np.einsum("thd,thd->th", queries, keys) * head_dim**-0.5
+        self.assertEqual(lse_compact.shape, (num_tokens, num_q_heads))
+        np.testing.assert_allclose(
+            np.asarray(lse_compact, np.float32),
+            expected_lse,
+            atol=4e-2,
+            rtol=1e-2,
+        )
+
 
 if __name__ == "__main__":
     absltest.main(testLoader=jtu.JaxTestLoader())
