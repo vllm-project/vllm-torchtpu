@@ -23,16 +23,18 @@ than XLA's all-reduce. This kernel runs a recursive-halving reduce-scatter
 and a recursive-doubling all-gather over the three binary dimensions of the
 slice (core on chip, chip x, chip y):
 
-1. d2d: core c keeps column half c and sends the other half (4 chunks) to its
-   sibling, which adds it to its own.
+1. d2d: each core keeps one column half (core c half c, or with
+   `layout_table`'s cross half c ^ the chip's parity) and sends the other
+   half (4 chunks) to its sibling, which adds it to its own.
 2. ICI, first dimension: of its 4 chunks the core keeps 2, sends 2 to the
-   same-index core on the neighbouring chip along the first dimension.
+   core reducing the same half on the neighbouring chip along the first
+   dimension.
 3. ICI, second dimension: keeps 1 chunk (the one it owns), sends 1.
 4-6. The owned chunk (summed over all 8 cores) goes back the same way:
    second-dimension neighbour, first-dimension neighbour (own + the one just
    received), sibling (all 4 of the half).
 
-Core 0 takes chip x first and core 1 chip y first, so each chip's x and y
+Half 0 takes chip x first and half 1 chip y first, so each chip's x and y
 links carry the same bytes: B / 4 + B / 8 per link and direction in the
 all-gather, and in the reduce-scatter the same in mode bf16 (twice that in
 mode f32), against ~B per leg for the flat kernel. Every column chunk is reduced once,
@@ -126,46 +128,60 @@ _TAB_ROWS = SIBORDER + 4
 # `_call_q`'s qkv epilogue lands the all-gather's other seven chunks in this
 # order, as (table row, offset): the sibling's own, p3's own, p2's two, the
 # sibling's other three. The sibling's own chunk comes first: it crosses the
-# die-to-die link only, so it is there while p3's is still crossing ICI (on
-# core 0 for longer: its chip-to-chip transfers take ~1.2 us more than core
-# 1's). The int8 chunks (rows P3OWN, ORDER) go on to the sibling as they land.
+# die-to-die link only, so it is there while p3's is still crossing ICI,
+# which is slower on whichever end is core 0 (`layout_table`). The int8
+# chunks (rows P3OWN, ORDER) go on to the sibling as they land.
 _QKV_LANDINGS = ((SIBORDER, 3), (P3OWN, 0), (ORDER, 0), (ORDER, 1),
                  (SIBORDER, 2), (SIBORDER, 0), (SIBORDER, 1))
 
 
-def _bits(core: int, pos: int, balanced: bool) -> tuple[int, int, int, int]:
+def _bits(half: int, pos: int, balanced: bool) -> tuple[int, int, int, int]:
     """(first-dimension mask, second-dimension mask, b1, b2) of chip position
-    pos (bit 1 = x, bit 0 = y in sorted (x, y) order) for core index core."""
-    d2 = 2 if (core == 0 or not balanced) else 1
+    pos (bit 1 = x, bit 0 = y in sorted (x, y) order) for column half half."""
+    d2 = 2 if (half == 0 or not balanced) else 1
     d3 = 3 - d2
     return d2, d3, int(bool(pos & d2)), int(bool(pos & d3))
 
 
-def _order(core: int, b1: int, b2: int) -> list[int]:
-    base = core * 4
+def _order(half: int, b1: int, b2: int) -> list[int]:
+    base = half * 4
     return [base + (1 - b1) * 2 + (1 - b2), base + (1 - b1) * 2 + b2,
             base + b1 * 2 + (1 - b2), base + b1 * 2 + b2]
 
 
-def layout_table(devices, balanced: bool = True) -> np.ndarray:
+def layout_table(devices, balanced: bool = True, cross: bool = False) -> np.ndarray:
     """int32 [_TAB_ROWS, 8] over the mesh order (devices with `.coords` and
     `.core_on_chip`): sibling, stage-2 and stage-3 partners, owned chunk, the
-    stage-3 partner's owned chunk, and the consumption orders."""
+    stage-3 partner's owned chunk, and the consumption orders.
+
+    cross: the column half a core reduces alternates with its chip's parity
+    (x ^ y), so every chip-to-chip partner is the neighbouring chip's other
+    core. The tree, and so every sum's bits, is the one of cross=False: only
+    which core of each chip runs a half changes. On tpu7x a core-0 transfer
+    to another chip takes ~1.2 us longer than a core-1 one, which on the same
+    core indices puts every chip-to-chip hop of core 0's half on the slow
+    side; across cores the hops of each half alternate."""
     h = hier.layout_table(devices)  # validates 4 chips x 2 cores
     tab = np.zeros((_TAB_ROWS, _N), np.int32)
     for i in range(_N):
         core, pos = int(h[hier.CORE, i]), int(h[hier.POS, i])
-        d2, d3, b1, b2 = _bits(core, pos, balanced)
+        half = core ^ (((pos >> 1) ^ pos) & 1) if cross else core
+        d2, d3, b1, b2 = _bits(half, pos, balanced)
+
+        def partner(q):  # the core reducing this half on chip q
+            j = h[hier.AT + q, i]
+            return h[hier.SIB, j] if cross else j
+
         tab[SIB, i] = h[hier.SIB, i]
-        tab[P2, i] = h[hier.AT + (pos ^ d2), i]
-        tab[P3, i] = h[hier.AT + (pos ^ d3), i]
-        tab[OWN, i] = core * 4 + b1 * 2 + b2
-        tab[P3OWN, i] = core * 4 + b1 * 2 + (1 - b2)
-        tab[ORDER:ORDER + 4, i] = _order(core, b1, b2)
+        tab[P2, i] = partner(pos ^ d2)
+        tab[P3, i] = partner(pos ^ d3)
+        tab[OWN, i] = half * 4 + b1 * 2 + b2
+        tab[P3OWN, i] = half * 4 + b1 * 2 + (1 - b2)
+        tab[ORDER:ORDER + 4, i] = _order(half, b1, b2)
         # `_call_q`'s early landing parks the sums of these two (stash_sums).
         assert tab[ORDER + 2, i] == tab[P3OWN, i] and tab[ORDER + 3, i] == tab[OWN, i]
-        _, _, sb1, sb2 = _bits(1 - core, pos, balanced)
-        tab[SIBORDER:SIBORDER + 4, i] = _order(1 - core, sb1, sb2)
+        _, _, sb1, sb2 = _bits(1 - half, pos, balanced)
+        tab[SIBORDER:SIBORDER + 4, i] = _order(1 - half, sb1, sb2)
     return tab
 
 
@@ -1354,7 +1370,8 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
 
         def send_row(e):
             """The ag_send row of int8 landing e's bf16 forward to the sibling:
-            7 for p3's own chunk, 8 and 9 for p2's two."""
+            7 for p3's own chunk, 8 and 9 for p2's two (no meaning for the
+            sibling's chunks, which are not forwarded)."""
             return jnp.int32(7 if e[0] == P3OWN else 8 + e[1])
 
         def branch(pred, fn):

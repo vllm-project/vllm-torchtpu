@@ -53,18 +53,20 @@ def _devices(order):
 ORDERS = [tuple(range(N)), (3, 6, 0, 5, 1, 7, 2, 4)]
 
 
+@pytest.mark.parametrize("cross", [False, True])
 @pytest.mark.parametrize("balanced", [True, False])
 @pytest.mark.parametrize("order", ORDERS)
-def test_layout_table(order, balanced):
+def test_layout_table(order, balanced, cross):
     devs = _devices(order)
-    tab = rh.layout_table(devs, balanced)
+    tab = rh.layout_table(devs, balanced, cross)
     owned = sorted(int(tab[rh.OWN, i]) for i in range(N))
     assert owned == list(range(N))
     for i, d in enumerate(devs):
         sib, p2, p3 = (int(tab[r, i]) for r in (rh.SIB, rh.P2, rh.P3))
         assert devs[sib].coords == d.coords and devs[sib].core_on_chip != d.core_on_chip
         for p in (p2, p3):
-            assert devs[p].core_on_chip == d.core_on_chip and devs[p].coords != d.coords
+            assert devs[p].coords != d.coords
+            assert (devs[p].core_on_chip != d.core_on_chip) == cross
         # Partners are symmetric and p3 owns P3OWN.
         assert tab[rh.SIB, sib] == i and tab[rh.P2, p2] == i and tab[rh.P3, p3] == i
         assert tab[rh.OWN, p3] == tab[rh.P3OWN, i]
@@ -75,10 +77,12 @@ def test_layout_table(order, balanced):
         assert list(tab[rh.ORDER + 2:rh.ORDER + 4, p2]) == order_i[:2]
         assert list(tab[rh.SIBORDER:rh.SIBORDER + 4, i]) == list(
             tab[rh.ORDER:rh.ORDER + 4, sib])
-    if balanced:  # core 0 crosses x first, core 1 y first
+    if balanced:  # half 0 crosses x first, half 1 y first: per chip, one core each
         for i, d in enumerate(devs):
             dx = devs[int(tab[rh.P2, i])].coords[0] != d.coords[0]
-            assert dx == (d.core_on_chip == 0)
+            assert dx == (int(tab[rh.OWN, i]) < N // 2)
+            assert dx != (devs[int(tab[rh.P2, int(tab[rh.SIB, i])])].coords[0]
+                          != d.coords[0])
 
 
 @pytest.mark.parametrize("order", ORDERS)
@@ -122,8 +126,8 @@ def _ranks():
 
 
 def _run_rh(parts, order, mode, nparts=1, balanced=True, q_group_min_rows=None,
-            xchg=False):
-    tab = rh.layout_table(_devices(order), balanced)
+            xchg=False, cross=False):
+    tab = rh.layout_table(_devices(order), balanced, cross)
     rows = parts.shape[1]
     f = _shard(lambda x, r: rh.all_reduce(x, r, tab, mode, nparts,
                                           q_group_min_rows=q_group_min_rows,
@@ -303,6 +307,19 @@ def test_rh_int8_bits_follow_the_tree(interpret, mode, order, rows, nparts):
     want = _q_tree_ref(parts, order, mode)
     for i in range(N):
         np.testing.assert_array_equal(got[i], want)
+
+
+@pytest.mark.parametrize("mode,rows,xchg", [("f32", 32, False), ("bf16", 96, True),
+                                            ("i8", 128, False), ("e4m3", 64, False)])
+@pytest.mark.parametrize("order", ORDERS)
+def test_rh_cross_partners_same_bits(interpret, mode, rows, xchg, order):
+    """`layout_table`'s cross moves each half to the other core on half the
+    chips; the tree, and so every output bit, stays."""
+    parts = np.array(_random_parts(rows, H, seed=rows + 9))
+    qmin = rh.QSCALE_GROUP_ROWS * 4
+    want = _run_rh(parts, order, mode, 2, q_group_min_rows=qmin, xchg=xchg)
+    got = _run_rh(parts, order, mode, 2, q_group_min_rows=qmin, xchg=xchg, cross=True)
+    np.testing.assert_array_equal(got, want)
 
 
 def test_rh_int8_quantize_mutation_is_caught(interpret):

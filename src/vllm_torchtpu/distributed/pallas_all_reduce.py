@@ -510,7 +510,8 @@ def _rh_table(mesh, n: int) -> np.ndarray | None:
         logger.warning("tp_all_reduce_rh: not armed: %d ranks", n)
         return None
     try:
-        return rh_ar.layout_table(_qar_devices(mesh))
+        # Chip-to-chip partners on the other core: core 0's hops are slower.
+        return rh_ar.layout_table(_qar_devices(mesh), cross=True)
     except ValueError as e:
         logger.warning("tp_all_reduce_rh: not armed: %s", e)
         return None
