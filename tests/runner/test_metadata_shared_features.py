@@ -109,9 +109,38 @@ def test_steady_decode_lookup_rejects_noisy_steps(monkeypatch):
     args = (so, 0, 2, np.array([1, 1], dtype=np.int32), True, 0, 2)
     entry, key, _ = steady_md.lookup(runner, *args)
     assert entry is None and key is None
-    runner.uses_mrope = True
-    entry, key, _ = steady_md.lookup(runner, _quiet([1, 1]), *args[1:])
-    assert key is None
+    for attr, value in (
+        ("uses_mrope", True),
+        ("lora_config", object()),
+        ("_pcp_enabled", True),
+    ):
+        gated = _decode_runner(2, [3, 4])
+        setattr(gated, attr, value)
+        entry, key, _ = steady_md.lookup(gated, _quiet([1, 1]), *args[1:])
+        assert entry is None and key is None, attr
+
+
+def test_steady_decode_miss_clears_entry_and_rebuilds_qsl(monkeypatch):
+    """An intervening noisy step must clear the cached entry so a later step
+    with the same steady key misses and rebuilds query_start_loc_np."""
+    _features(monkeypatch, steady_decode_metadata=True)
+    runner = _decode_runner(3, [5, 9, 13])
+    first = _step(runner, 3)
+    assert first["steady_hit"] is False
+    assert runner._steady_decode_cache.entry is not None
+    expected_qsl = first["qsl_np"].copy()
+
+    # Intervening noisy step clears the cache entry and overwrites qsl_np.
+    noisy = _quiet([1, 1, 1])
+    noisy.finished_req_ids = {"gone"}
+    TPUModelRunner._prepare_inputs(runner, noisy, 0, 3)
+    assert runner._steady_decode_cache.entry is None
+    runner.query_start_loc_np[:] = -99
+
+    # Same steady key returns: must miss and rebuild query_start_loc_np.
+    after = _step(runner, 3)
+    assert after["steady_hit"] is False
+    assert np.array_equal(after["qsl_np"], expected_qsl)
 
 
 def _spec_runner(num_reqs: int, computed: list[int]):
@@ -174,14 +203,17 @@ def test_steady_decode_metadata_async_spec_matches_full_rebuild(monkeypatch):
     off = _spec_runner(3, computed)
     on = _spec_runner(3, computed)
     steps = [
-        ({"req0": 0, "req1": 1, "req2": 2}, [0, 1, 0]),
-        ({"req0": 0, "req1": 1, "req2": 2}, [1, 0, 0]),
-        ({"req0": 2, "req1": 0, "req2": 1}, [1, 1, 0]),
-        ({"req0": 2, "req1": 0, "req2": 1}, [0, 0, 1]),
-        ({"req0": 1, "req1": 2, "req2": 0}, [0, 1, 1]),
+        ({"req0": 0, "req1": 1, "req2": 2}, [0, 1, 0], None),
+        ({"req0": 0, "req1": 1, "req2": 2}, [1, 0, 0], None),
+        ({"req0": 0, "req1": 1, "req2": 2}, [0, 1, 0], 16),
+        ({"req0": 2, "req1": 0, "req2": 1}, [1, 1, 0], None),
+        ({"req0": 2, "req1": 0, "req2": 1}, [0, 0, 1], 16),
+        ({"req0": 1, "req1": 2, "req2": 0}, [0, 1, 1], None),
     ]
     hits = []
-    for step, (index_of, rejected) in enumerate(steps):
+    for step, (index_of, rejected, dp_bucket) in enumerate(steps):
+        for runner in (off, on):
+            runner._dp_target_bucket = dp_bucket
         _features(monkeypatch)
         full = _spec_step(off, 3, index_of, rejected)
         _features(monkeypatch, steady_decode_metadata=True)
@@ -191,8 +223,8 @@ def test_steady_decode_metadata_async_spec_matches_full_rebuild(monkeypatch):
         hits.append(inc["steady_hit"])
         for runner in (off, on):
             runner.input_batch.num_computed_tokens_cpu += 2
-    assert hits == [False] + [True] * 4
-    assert on._steady_decode_cache.hits == 4
+    assert hits == [False] + [True] * 5
+    assert on._steady_decode_cache.hits == 5
 
 
 def test_key_rejects_non_steady_chunks():
@@ -225,14 +257,27 @@ def test_key_rejects_non_steady_chunks():
         steady_md.steady_decode_key(ids, four, drafts, **{**kw, "batch_num_reqs": 3})
         is None
     )
-    # Reorder, different counts and different buckets change the key.
+    # Empty batch.
+    empty = np.array([], dtype=np.int32)
+    assert (
+        steady_md.steady_decode_key((), empty, empty, **{**kw, "batch_num_reqs": 0})
+        is None
+    )
+    # Reorder, different counts and different buckets/shape params change the key.
     assert steady_md.steady_decode_key(("b", "a"), four, drafts, **kw) != base
     fewer = np.array([2, 2], dtype=np.int32)
     assert steady_md.steady_decode_key(ids, fewer + 1, fewer, **kw) != base
-    assert (
-        steady_md.steady_decode_key(ids, four, drafts, **{**kw, "padded_num_reqs": 16})
-        != base
-    )
+    for field, value in (
+        ("use_max_model_len", False),
+        ("target_num_reqs", 16),
+        ("padded_num_reqs", 16),
+        ("rpa_num_decode_reqs", 1),
+        ("num_windowed_reqs", 1),
+    ):
+        assert (
+            steady_md.steady_decode_key(ids, four, drafts, **{**kw, field: value})
+            != base
+        ), field
     # Plain decode without speculative decoding.
     ones = np.ones(2, dtype=np.int32)
     assert steady_md.steady_decode_key(ids, ones, None, **kw) is not None
