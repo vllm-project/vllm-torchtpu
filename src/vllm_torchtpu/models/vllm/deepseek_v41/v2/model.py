@@ -826,6 +826,9 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
         if step_hashes is not None:
             for layer in islice(self.layers, start_layer, end_layer):
                 engram = getattr(layer, "engram", None)
+                if isinstance(engram, Engram) and engram.uses_hbm_lookup:
+                    # Its rows are looked up inside the compiled stage.
+                    continue
                 if engram is not None:
                     gathered_hashes = step_hashes.for_layer(engram)
                     if (

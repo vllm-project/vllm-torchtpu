@@ -394,7 +394,7 @@ def test_dp_shared_hbm_layer_is_not_staged_on_host():
     model.layers = [SimpleNamespace(engram=engram(True))]
     step = _StepHashes(torch.zeros((4, 1, COLS)), lambda h: h, eager=False)
     model._stage_engram_layers(0, 1, step)
-    assert calls == ["prepare"]  # Engram.prepare_embeddings returns for HBM layers
+    assert calls == []  # the compiled stage looks HBM rows up itself
     calls.clear()
     model.layers = [SimpleNamespace(engram=engram(False))]
     model._stage_engram_layers(0, 1, step)
