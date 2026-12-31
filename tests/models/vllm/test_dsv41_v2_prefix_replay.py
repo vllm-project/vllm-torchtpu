@@ -199,6 +199,46 @@ def test_lookback_reads_committed_tokens_on_a_replayed_admission():
     assert ids[2].tolist() == [511, 510]
 
 
+class _CountingBuffer(_Buffer):
+    def __init__(self, rows, depth):
+        super().__init__(rows, depth)
+        self.uploads = 0
+
+    def copy_to_gpu(self):
+        self.uploads += 1
+        return super().copy_to_gpu()
+
+
+def test_lookback_upload_is_reused_while_its_rows_do_not_change():
+    runner = _runner()
+    runner.lookback_token_ids = _CountingBuffer(rows=3, depth=2)
+    tokens = np.arange(1000, dtype=np.int64)[None, :].repeat(3, axis=0)
+    runner.input_batch = SimpleNamespace(
+        req_ids=["a", "b"],
+        num_computed_tokens_cpu=np.array([600, 700]),
+        num_prompt_tokens=np.array([256, 256]),
+        num_tokens_no_spec=np.array([600, 700]),
+        token_ids_cpu=tokens,
+    )
+    first = runner._prepare_lookback_token_ids(2)
+    assert first.tolist() == [[-1, -1]] * 3
+    # Decode past the prompts: the rows stay -1, so the upload is reused.
+    runner.input_batch.num_computed_tokens_cpu = np.array([604, 704])
+    assert runner._prepare_lookback_token_ids(2) is first
+    assert runner._prepare_lookback_token_ids(1) is first
+    assert runner.lookback_token_ids.uploads == 1
+    # A prompt request reads committed ids: new rows, a new upload.
+    runner.input_batch.num_computed_tokens_cpu = np.array([200, 704])
+    ids = runner._prepare_lookback_token_ids(2)
+    assert runner.lookback_token_ids.uploads == 2
+    assert ids[0].tolist() == [199, 198]
+    assert ids[1].tolist() == [-1, -1]
+    # Back to all -1: the rows differ from the last upload, so it uploads.
+    runner.input_batch.num_computed_tokens_cpu = np.array([604, 704])
+    assert runner._prepare_lookback_token_ids(2).tolist() == [[-1, -1]] * 3
+    assert runner.lookback_token_ids.uploads == 3
+
+
 def test_replay_plan_tensors_upload_once_per_plan():
     from vllm_torchtpu.models.vllm.deepseek_v41.v2 import model as v2_model
     from vllm_torchtpu.models.vllm.deepseek_v41.v2.ced import DecoderReplayPlan

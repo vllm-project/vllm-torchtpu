@@ -622,6 +622,8 @@ class TPUModelRunner(GPUModelRunner):
     # The language model whose vocab-parallel heads compute the target's
     # logits, set after load (`_init_vocab_parallel_logits`).
     _vocab_parallel_model: torch.nn.Module | None = None
+    # The device copy of the last lookback rows uploaded (`_upload_lookback_rows`).
+    _lookback_upload: torch.Tensor | None = None
 
     @property
     def _async_drafter(self) -> DFlashProposer | Eagle3Proposer:
@@ -2584,10 +2586,13 @@ class TPUModelRunner(GPUModelRunner):
         placeholders. A request resumed at its SWA bounded replay start past
         its prompt has all of its tokens committed on that step, and the SWA
         group holding the older history is not prefix-cached.
+
+        A decode batch past its prompts reads all -1 on every step, so rows
+        equal to the last upload reuse its device copy.
         """
         buf = self.lookback_token_ids
         assert buf is not None
-        buf.np.fill(-1)
+        rows = np.full_like(buf.np, -1)
         if num_reqs > 0:
             depth = buf.np.shape[1]
             starts = self.input_batch.num_computed_tokens_cpu[:num_reqs, None]
@@ -2597,10 +2602,20 @@ class TPUModelRunner(GPUModelRunner):
                 if self._replay_starts.get(req_id) == starts[row, 0]:
                     limit[row, 0] = self.input_batch.num_tokens_no_spec[row]
             valid = (pos >= 0) & (pos < limit)
-            rows = np.arange(num_reqs)[:, None]
-            ids = self.input_batch.token_ids_cpu[rows, np.clip(pos, 0, None)]
-            buf.np[:num_reqs] = np.where(valid, ids, -1)
-        return buf.copy_to_gpu()
+            index = np.arange(num_reqs)[:, None]
+            ids = self.input_batch.token_ids_cpu[index, np.clip(pos, 0, None)]
+            rows[:num_reqs] = np.where(valid, ids, -1)
+        if self._lookback_upload is not None and np.array_equal(rows, buf.np):
+            return self._lookback_upload
+        return self._upload_lookback_rows(rows)
+
+    def _upload_lookback_rows(self, rows: np.ndarray) -> torch.Tensor:
+        """Refill the lookback host buffer with ``rows`` and upload it."""
+        buf = self.lookback_token_ids
+        assert buf is not None
+        buf.np[:] = rows
+        self._lookback_upload = buf.copy_to_gpu()
+        return self._lookback_upload
 
     def _update_states(self, scheduler_output: "SchedulerOutput") -> Any:
         invalidated_req_ids = (
@@ -5367,6 +5382,7 @@ class TPUModelRunner(GPUModelRunner):
                 if depth
                 else None
             )
+            self._lookback_upload = None
         if self.parallel_config.pipeline_parallel_size > 1:
             # A sparse model's layers share one top-k index table, and under a
             # pipeline the layer that writes it and the layers that reuse it
