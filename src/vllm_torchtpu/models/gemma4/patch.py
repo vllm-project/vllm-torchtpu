@@ -206,3 +206,88 @@ def arm_gemma4_rmsnorm_fp8(
             armed,
         )
     return armed
+
+
+# Minimum token count for replicating Gemma 4 26B's small shared MLP
+# (H=2816, F=2112) on TPU v7x: replicating eliminates the TP8 all-reduce
+# (1.28x on prefill 8K, -6.58 ms/step), while v7x decode (B=64) regresses
+# 0.895x because 8x larger weight reads outweigh fast v7x ICI psum. On TPU
+# v6e-8, replication wins on both decode (1.10x) and prefill (1.19x).
+REPLICATED_SHARED_MLP_MIN_TOKENS_V7X = 256
+_MAX_REPLICATED_SHARED_MLP_INTERMEDIATE = 4096
+
+
+def should_replicate_gemma4_shared_mlp(
+    num_tokens: int,
+    chip_version: object,
+    *,
+    intermediate_size: int = 2112,
+    tp_size: int = 8,
+) -> bool:
+    """Whether to replicate Gemma 4 26B's small shared MLP instead of TP-sharding.
+
+    Targets small lane-misaligned shared MLPs (``intermediate_size <= 4096`` and
+    ``intermediate_size % (tp_size * 128) != 0``, e.g. Gemma 4 26B ``F=2112``
+    under ``TP=8`` where ``F_local=264``). Enabled for all token counts on TPU
+    v6e and for ``num_tokens >= 256`` (prefill) on TPU v7x; gated off on v7x
+    decode where replicated weight reads regress latency.
+    """
+    if (
+        num_tokens <= 0
+        or tp_size <= 1
+        or intermediate_size <= 0
+        or intermediate_size > _MAX_REPLICATED_SHARED_MLP_INTERMEDIATE
+        or intermediate_size % (tp_size * 128) == 0
+    ):
+        return False
+    import jax.experimental.pallas.tpu as pltpu
+
+    if chip_version == pltpu.ChipVersion.TPU_V6E:
+        return True
+    if chip_version == pltpu.ChipVersion.TPU_7X:
+        return num_tokens >= REPLICATED_SHARED_MLP_MIN_TOKENS_V7X
+    return False
+
+
+def gather_replicated_shared_mlp_weights(
+    gate_up_shards: list[object],
+    down_shards: list[object],
+) -> tuple[object, object]:
+    """Reassemble TP-sharded Gemma 4 shared MLP weights into replicated form.
+
+    Each rank's ``gate_up_shard`` has shape ``[2 * F_local, H]`` with packed
+    ``[gate_local; up_local]`` halves, and ``down_shard`` has shape
+    ``[H, F_local]``. Returns ``(gate_up_full [2 * F, H], down_full [H, F])``.
+    """
+    import torch
+
+    gates, ups = [], []
+    for shard in gate_up_shards:
+        t = shard
+        assert isinstance(t, torch.Tensor)
+        g, u = t.chunk(2, dim=0)
+        gates.append(g)
+        ups.append(u)
+    gate_up_full = torch.cat([torch.cat(gates, dim=0), torch.cat(ups, dim=0)], dim=0)
+    down_full = torch.cat(
+        [t for t in down_shards if isinstance(t, torch.Tensor)], dim=1
+    )
+    return gate_up_full.contiguous(), down_full.contiguous()
+
+
+def replicated_gemma4_shared_mlp_forward(
+    x: object,
+    gate_up_weight: object,
+    down_weight: object,
+) -> object:
+    """Zero-all-reduce GeGLU forward for a replicated Gemma 4 shared MLP."""
+    import torch
+    import torch.nn.functional as F
+
+    assert isinstance(x, torch.Tensor)
+    assert isinstance(gate_up_weight, torch.Tensor)
+    assert isinstance(down_weight, torch.Tensor)
+    gate_up = F.linear(x, gate_up_weight)
+    gate, up = gate_up.chunk(2, dim=-1)
+    act = F.gelu(gate, approximate="tanh") * up
+    return F.linear(act, down_weight)
