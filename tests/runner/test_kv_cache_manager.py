@@ -19,8 +19,11 @@ they cover; see vllm-project/vllm-torchtpu#713.
 
 import contextlib
 import dataclasses
+import itertools
 import math
 import re
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import MagicMock, PropertyMock, patch
 
@@ -71,7 +74,7 @@ from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_compressor 
 from vllm_torchtpu.layers.adapter.owned_kv_cache import TpuOwnedKVCache
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadataBuilder
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
-from vllm_torchtpu.runner import mm_encoder_rows
+from vllm_torchtpu.runner import kv_cache_manager, mm_encoder_rows
 from vllm_torchtpu.runner.kv_cache_dsv4 import DsV4KVCacheAllocator
 from vllm_torchtpu.runner.kv_cache_manager import (
     KVCacheManager,
@@ -4480,8 +4483,15 @@ def test_nixl_rejects_caches_it_cannot_view_head_major(cache, layers, match):
 
 @pytest.mark.parametrize("enforce_eager", [False, True])
 @pytest.mark.parametrize("kv_connector", ["NixlConnector", "TPURaidenConnector"])
+@pytest.mark.parametrize(
+    "chip",
+    [
+        kv_cache_manager.pltpu.ChipVersion.TPU_7X,
+        kv_cache_manager.pltpu.ChipVersion.TPU_V6E,
+    ],
+)
 def test_register_kv_connector_gives_only_nixl_head_major_views(
-    monkeypatch, kv_connector, enforce_eager
+    monkeypatch, kv_connector, enforce_eager, chip
 ):
     # (blocks, tokens, heads_x2 // packing, packing, head_dim), K and V adjacent.
     cache = torch.randn(3, 4, 2, 2, 8)
@@ -4498,6 +4508,7 @@ def test_register_kv_connector_gives_only_nixl_head_major_views(
         f"{module}._precompile_nixl_block_copies",
         lambda *args: precompiled.append(args),
     )
+    monkeypatch.setattr(f"{module}.get_chip_version", lambda: chip)
     manager = KVCacheManager.__new__(KVCacheManager)
     manager.runner = SimpleNamespace(
         vllm_config=SimpleNamespace(
@@ -4519,8 +4530,16 @@ def test_register_kv_connector_gives_only_nixl_head_major_views(
         view[1].fill_(5.0)
         assert (cache[1] == 5.0).all()
         # Like the runner's other precompiles, skipped under --enforce-eager.
-        assert precompiled == ([] if enforce_eager else [(registered, 64, 2)])
-        assert copy_op is _bucketed_copy_kv_blocks
+        # The precompile runs the copy op NIXL gets.
+        assert precompiled == ([] if enforce_eager else [(registered, 64, 2, copy_op)])
+        assert copy_op.func is _bucketed_copy_kv_blocks
+        # Threaded only on the chip it was measured on.
+        pool = copy_op.keywords["pool"]
+        if chip == kv_cache_manager.pltpu.ChipVersion.TPU_7X:
+            assert isinstance(pool, ThreadPoolExecutor)
+            pool.shutdown()
+        else:
+            assert pool is None
     else:
         assert registered["l0"] is cache
         assert precompiled == []
@@ -4537,17 +4556,28 @@ def test_nixl_block_count_buckets_pad_by_less_than_a_quarter():
     assert len(buckets) == 7 + 4 * 7 + 1
 
 
-def test_bucketed_copy_pads_both_lists_with_the_last_pair(monkeypatch):
+@pytest.mark.parametrize("threaded", [False, True])
+def test_bucketed_copy_pads_both_lists_with_the_last_pair(monkeypatch, threaded):
     calls = []
-    monkeypatch.setattr(
-        "vllm_torchtpu.runner.kv_cache_manager.copy_kv_blocks",
-        lambda src, dst, src_ids, dst_ids, direction: calls.append(
-            (src_ids, dst_ids, direction)
-        ),
-    )
-    _bucketed_copy_kv_blocks({}, {}, list(range(10, 19)), list(range(9)), "d2h")
-    _bucketed_copy_kv_blocks({}, {}, [4, 5], [6, 7], "h2d")
-    _bucketed_copy_kv_blocks({}, {}, [], [], "h2d")
+
+    def record(src, dst, src_ids, dst_ids, direction):
+        calls.append((src_ids, dst_ids, direction))
+
+    if threaded:
+        monkeypatch.setattr(
+            kv_cache_manager,
+            "_copy_kv_blocks_on_threads",
+            lambda pool, *args: record(*args),
+        )
+    else:
+        monkeypatch.setattr(kv_cache_manager, "copy_kv_blocks", record)
+    with ThreadPoolExecutor(1) as executor:
+        pool = executor if threaded else None
+        _bucketed_copy_kv_blocks(
+            {}, {}, list(range(10, 19)), list(range(9)), "d2h", pool=pool
+        )
+        _bucketed_copy_kv_blocks({}, {}, [4, 5], [6, 7], "h2d", pool=pool)
+        _bucketed_copy_kv_blocks({}, {}, [], [], "h2d", pool=pool)
 
     assert calls == [
         ([*range(10, 19), 18], [*range(9), 8], "d2h"),
@@ -4556,42 +4586,177 @@ def test_bucketed_copy_pads_both_lists_with_the_last_pair(monkeypatch):
     ]
 
 
-def test_precompile_nixl_block_copies_runs_every_bucket_and_keeps_the_cache(
-    monkeypatch,
+def _rpa_cache_and_nixl_view(num_blocks, generator=None, dtype=torch.bfloat16):
+    # 4 tokens per block, and the view _nixl_kv_views gives NIXL. The copies move
+    # whole blocks, so the packing dim needn't match the dtype.
+    cache = torch.randn(num_blocks, 4, 2, 2, 8, generator=generator).to(dtype)
+    return cache, cache.view(num_blocks, 4, 2, 16).permute(0, 2, 1, 3)
+
+
+def _nixl_layers(dtype=torch.bfloat16):
+    # Ten layers' device views and host buffers.
+    generator = torch.Generator().manual_seed(0)
+    views = {
+        f"l{i}": _rpa_cache_and_nixl_view(12, generator, dtype)[1] for i in range(10)
+    }
+    hosts = {
+        n: torch.randn(v.shape, generator=generator).to(dtype) for n, v in views.items()
+    }
+    return views, hosts
+
+
+def _bits(tensor):
+    return tensor.view({1: torch.uint8, 2: torch.int16}[tensor.element_size()])
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("direction", ["d2h", "h2d"])
+def test_threaded_block_copy_moves_the_requested_blocks(direction, dtype):
+    # Nine pairs, which the bucket pads to ten.
+    device_ids, host_ids = [5, 0, 3, 11, 7, 1, 9, 2, 4], [1, 6, 2, 0, 8, 3, 10, 4, 5]
+    views, hosts = _nixl_layers(dtype)
+    # In the views' logical order, a copy is plain indexing.
+    expected_views = {n: _bits(v).clone() for n, v in views.items()}
+    expected_hosts = {n: _bits(h).clone() for n, h in hosts.items()}
+    for name in views:
+        if direction == "d2h":
+            expected_hosts[name][host_ids] = _bits(views[name])[device_ids]
+        else:
+            expected_views[name][device_ids] = _bits(hosts[name])[host_ids]
+    if direction == "d2h":
+        args = (views, hosts, device_ids, host_ids)
+    else:
+        args = (hosts, views, host_ids, device_ids)
+    # More layers than are in flight at once, and than there are threads.
+    with ThreadPoolExecutor(3) as pool:
+        _bucketed_copy_kv_blocks(*args, direction, pool=pool)
+
+    for name in views:
+        assert torch.equal(_bits(views[name]), expected_views[name]), name
+        assert torch.equal(_bits(hosts[name]), expected_hosts[name]), name
+
+
+@pytest.mark.parametrize("direction", ["d2h", "h2d"])
+def test_threaded_block_copy_transfers_only_between_device_programs(
+    monkeypatch, direction
 ):
-    def cache_and_view(num_blocks):  # 4 tokens per block
-        cache = torch.randn(num_blocks, 4, 2, 2, 8)
-        return cache, cache.view(num_blocks, 4, 2, 16).permute(0, 2, 1, 3)
+    events, main = [], threading.current_thread()
+    synchronize = kv_cache_manager.synchronize_tensors
 
+    def logged(fn):
+        def run(*args, **kwargs):
+            result = fn(*args, **kwargs)
+            events.append("main" if threading.current_thread() is main else "pool")
+            return result
+
+        return run
+
+    def logged_synchronize(tensors, wait):
+        if wait:
+            events.append("wait")
+        synchronize(tensors, wait=wait)
+
+    for fn in (
+        "gather_blocks_on_device",
+        "write_blocks_on_device",
+        "put_blocks_on_host",
+        "gather_blocks_on_host",
+    ):
+        monkeypatch.setattr(kv_cache_manager, fn, logged(getattr(kv_cache_manager, fn)))
+    monkeypatch.setattr(kv_cache_manager, "synchronize_tensors", logged_synchronize)
+    monkeypatch.setattr(kv_cache_manager, "_NIXL_COPY_THREADS", 4)
+    views, hosts = _nixl_layers()
+    src, dst = (views, hosts) if direction == "d2h" else (hosts, views)
+    with ThreadPoolExecutor(4) as pool:
+        _bucketed_copy_kv_blocks(src, dst, [1, 2], [3, 4], direction, pool=pool)
+
+    # Ten layers in chunks of 4, 4 and 2: each chunk's device programs on this
+    # thread, apart from its transfers on the pool, and a chunk's H2Ds landed
+    # before the next chunk starts.
+    runs = [(event, len(list(g))) for event, g in itertools.groupby(events)]
+    if direction == "d2h":
+        assert runs == [(t, n) for n in (4, 4, 2) for t in ("main", "pool")]
+    else:
+        assert runs == [
+            run for n in (4, 4, 2) for run in (("pool", n), ("main", n), ("wait", 1))
+        ]
+
+
+def test_threaded_block_copy_raises_once_no_layer_is_in_flight(monkeypatch):
+    release, finished = threading.Event(), []
+
+    def put(blocks, view, host_view, host_indices):
+        if view is views["l0"]:
+            raise RuntimeError("D2H failed")
+        release.wait()
+        finished.append(host_view)
+
+    monkeypatch.setattr(kv_cache_manager, "put_blocks_on_host", put)
+    monkeypatch.setattr(kv_cache_manager, "_NIXL_COPY_THREADS", 3)
+    views, hosts = _nixl_layers()
+    # l0 fails while l1 and l2 still copy; they finish only once released.
+    threading.Timer(0.2, release.set).start()
+    with ThreadPoolExecutor(3) as pool, pytest.raises(RuntimeError, match="D2H failed"):
+        _bucketed_copy_kv_blocks(views, hosts, [1], [2], "d2h", pool=pool)
+    assert len(finished) == 2
+
+
+def test_threaded_block_copy_waits_for_issued_h2ds_when_one_raises(monkeypatch):
+    issued, synced = [], []
+
+    def write(cache, indices, blocks, non_blocking=False):
+        if issued:
+            raise RuntimeError("H2D failed")
+        issued.append(cache)
+
+    monkeypatch.setattr(kv_cache_manager, "write_blocks_on_device", write)
+    monkeypatch.setattr(
+        kv_cache_manager,
+        "synchronize_tensors",
+        lambda t, wait: synced.append((t, wait)),
+    )
+    views, hosts = _nixl_layers()
+    with ThreadPoolExecutor(2) as pool, pytest.raises(RuntimeError, match="H2D failed"):
+        _bucketed_copy_kv_blocks(hosts, views, [1], [2], "h2d", pool=pool)
+    # l0's H2D may still read its host blocks, so the copy waits before raising.
+    [(caches, wait)] = synced
+    assert wait and any(cache is issued[0] for cache in caches)
+
+
+def test_precompile_nixl_block_copies_runs_every_bucket_and_keeps_the_cache():
     calls = []
-    for hook in ("swap_out_blocks_to_host", "insert_blocks_to_device"):
-        real = getattr(TpuPlatform, hook)
+    with ThreadPoolExecutor(2) as pool:
 
-        def spy(src, dst, src_ids, dst_ids, hook=hook, real=real):
-            calls.append((hook, src_ids.tolist(), dst_ids.tolist()))
-            real(src, dst, src_ids, dst_ids)
+        def copy_op(src, dst, src_ids, dst_ids, direction):
+            calls.append((direction, src_ids, dst_ids))
+            _bucketed_copy_kv_blocks(src, dst, src_ids, dst_ids, direction, pool=pool)
 
-        monkeypatch.setattr(TpuPlatform, hook, spy)
-    cache, view = cache_and_view(12)
-    other_cache, other_view = cache_and_view(12)
-    original, other_original = cache.clone(), other_cache.clone()
-    # 20 tokens span 5 blocks, and a save of both groups 10. Two layers with
-    # one shape compile once.
-    _precompile_nixl_block_copies(
-        {"l0": view, "l1": other_view}, max_model_len=20, num_groups=2
-    )
+        cache, view = _rpa_cache_and_nixl_view(12)
+        other_cache, other_view = _rpa_cache_and_nixl_view(12)
+        original, other_original = cache.clone(), other_cache.clone()
+        # 20 tokens span 5 blocks, and a save of both groups 10. Two layers with
+        # one shape compile once.
+        _precompile_nixl_block_copies(
+            {"l0": view, "l1": other_view},
+            max_model_len=20,
+            num_groups=2,
+            copy_op=copy_op,
+        )
 
-    counts = [1, 2, 3, 4, 5, 6, 7, 8, 10]
-    assert calls == [
-        (hook, [0] * n, [0] * n)
-        for n in counts
-        for hook in ("swap_out_blocks_to_host", "insert_blocks_to_device")
-    ]
-    assert torch.equal(cache, original)
-    assert torch.equal(other_cache, other_original)
-    # A 4-block cache caps the buckets at 4.
-    calls.clear()
-    _precompile_nixl_block_copies(
-        {"l0": cache_and_view(4)[1]}, max_model_len=20, num_groups=2
-    )
-    assert [len(ids) for _, ids, _ in calls[::2]] == [1, 2, 3, 4]
+        counts = [1, 2, 3, 4, 5, 6, 7, 8, 10]
+        assert calls == [
+            (direction, [0] * n, [0] * n)
+            for n in counts
+            for direction in ("d2h", "h2d")
+        ]
+        assert torch.equal(cache, original)
+        assert torch.equal(other_cache, other_original)
+        # A 4-block cache caps the buckets at 4.
+        calls.clear()
+        _precompile_nixl_block_copies(
+            {"l0": _rpa_cache_and_nixl_view(4)[1]},
+            max_model_len=20,
+            num_groups=2,
+            copy_op=copy_op,
+        )
+        assert [len(ids) for _, ids, _ in calls[::2]] == [1, 2, 3, 4]

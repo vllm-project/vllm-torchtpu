@@ -23,9 +23,11 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable, Iterable, Mapping
+from concurrent.futures import ThreadPoolExecutor, wait
 from typing import TYPE_CHECKING, Literal, Protocol, cast
 
 import torch
+from jax.experimental.pallas import tpu as pltpu
 from vllm.config import get_layers_from_vllm_config, set_current_vllm_config
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 from vllm.distributed.kv_transfer.kv_connector.utils import copy_kv_blocks
@@ -115,9 +117,17 @@ from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
-from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+from vllm_torchtpu.multimodal import host_parallel
+from vllm_torchtpu.platforms.tpu_platform import (
+    TpuPlatform,
+    gather_blocks_on_device,
+    gather_blocks_on_host,
+    put_blocks_on_host,
+    write_blocks_on_device,
+)
 from vllm_torchtpu.runner.kv_cache_dsv4 import DsV4KVCacheAllocator
 from vllm_torchtpu.runner.model_adapters import ModelAdapter
+from vllm_torchtpu.tpu_info import get_chip_version
 from vllm_torchtpu.utils import synchronize_tensors
 
 if TYPE_CHECKING:
@@ -163,33 +173,133 @@ def _nixl_block_count_bucket(num_blocks: int) -> int:
     return -(-num_blocks >> shift) << shift
 
 
-def _bucketed_copy_kv_blocks(
+# Measured on v7x: one torch_tpu host transfer runs at 5-6 GB/s, 8 concurrent
+# ones at 20-24 GB/s, and 16 take only another 10% off a request's copy.
+_NIXL_COPY_THREADS = 8
+
+
+def _nixl_copy_pool() -> ThreadPoolExecutor | None:
+    """The NIXL copy's thread pool, or None to copy one layer at a time."""
+    # The threaded copy has only been measured on TPU_7X.
+    if get_chip_version() != pltpu.ChipVersion.TPU_7X:
+        return None
+    # Not host_parallel's pool: the copy blocks the engine loop, so it must not
+    # wait behind other host work.
+    return ThreadPoolExecutor(
+        host_parallel.threads(_NIXL_COPY_THREADS), thread_name_prefix="nixl-copy"
+    )
+
+
+def _block_indices(
+    block_ids: list[int], caches: dict[str, torch.Tensor]
+) -> torch.Tensor:
+    device = next(iter(caches.values())).device
+    return torch.tensor(block_ids, dtype=torch.int64).to(device)
+
+
+def _on_pool[T](
+    pool: ThreadPoolExecutor, fn: Callable[..., T], calls: list[tuple]
+) -> list[T]:
+    """fn(*args) for each args on the pool, returned once every call is done."""
+    futures = [pool.submit(fn, *args) for args in calls]
+    # Raise only once none still runs, so none writes NIXL's buffers after.
+    wait(futures)
+    return [future.result() for future in futures]
+
+
+def _copy_kv_blocks_on_threads(
+    pool: ThreadPoolExecutor,
     src_kv_caches: dict[str, torch.Tensor],
     dst_kv_caches: dict[str, torch.Tensor],
     src_block_ids: list[int],
     dst_block_ids: list[int],
     direction: Literal["h2d", "d2h"],
 ) -> None:
-    """vLLM's copy_kv_blocks with both block lists padded to a bucket.
+    """vLLM's copy_kv_blocks, with every layer's host half on the pool.
 
-    The staging hooks' device programs are shaped by the block count, and each
-    new count compiles for about 0.2 s on the engine loop. The pad repeats the
-    last pair, copying the same block to the same place again.
+    This thread runs every device program and creates every device tensor, and
+    the pool works only while it traces nothing: under DEFER_AND_FUSE, a pool
+    thread's H2D, or its D2H while this thread traces, compiles programs the
+    precompile did not build. Layers go in chunks of _NIXL_COPY_THREADS, so a
+    copy holds that many layers' blocks on device, not every layer's.
+    """
+    if (
+        not src_kv_caches
+        or not dst_kv_caches
+        or not src_block_ids
+        or len(src_block_ids) != len(dst_block_ids)
+    ):
+        return
+    src_indices = _block_indices(src_block_ids, src_kv_caches)
+    dst_indices = _block_indices(dst_block_ids, dst_kv_caches)
+    names = list(src_kv_caches)
+    for start in range(0, len(names), _NIXL_COPY_THREADS):
+        chunk = names[start : start + _NIXL_COPY_THREADS]
+        if direction == "d2h":
+            calls = []
+            for name in chunk:
+                src, dst = src_kv_caches[name], dst_kv_caches[name]
+                blocks = gather_blocks_on_device(src, src_indices)
+                # One gather program per layer, as the serial hook's .cpu() runs.
+                synchronize_tensors(blocks, wait=False)
+                calls.append((blocks, src, dst, dst_indices))
+            _on_pool(pool, put_blocks_on_host, calls)
+        else:
+            calls = [(src_kv_caches[n], dst_kv_caches[n], src_indices) for n in chunk]
+            _upload_chunk(_on_pool(pool, gather_blocks_on_host, calls), dst_indices)
+
+
+def _upload_chunk(
+    gathered: list[tuple[torch.Tensor, torch.Tensor]], indices: torch.Tensor
+) -> None:
+    """Write each (cache, host blocks) pair, returning once every H2D landed."""
+    try:
+        for cache, blocks in gathered:
+            # Non-blocking, so the chunk's H2Ds overlap.
+            write_blocks_on_device(cache, indices, blocks, non_blocking=True)
+    finally:
+        # An H2D reads its host blocks until it lands, also when a later one raises.
+        synchronize_tensors([cache for cache, _ in gathered], wait=True)
+
+
+def _bucketed_copy_kv_blocks(
+    src_kv_caches: dict[str, torch.Tensor],
+    dst_kv_caches: dict[str, torch.Tensor],
+    src_block_ids: list[int],
+    dst_block_ids: list[int],
+    direction: Literal["h2d", "d2h"],
+    *,
+    pool: ThreadPoolExecutor | None,
+) -> None:
+    """A NIXL block copy with both block lists padded to a bucket.
+
+    The copy's device programs are shaped by the block count, and each new
+    count compiles for about 0.2 s on the engine loop. The pad repeats the last
+    pair, copying the same block to the same place again. With a pool, this is
+    _copy_kv_blocks_on_threads; without one, vLLM's copy_kv_blocks.
     """
     num_blocks = len(src_block_ids)
     pad = _nixl_block_count_bucket(num_blocks) - num_blocks if num_blocks else 0
     if pad and num_blocks == len(dst_block_ids):
         src_block_ids = [*src_block_ids, *[src_block_ids[-1]] * pad]
         dst_block_ids = [*dst_block_ids, *[dst_block_ids[-1]] * pad]
-    copy_kv_blocks(
-        src_kv_caches, dst_kv_caches, src_block_ids, dst_block_ids, direction
-    )
+    if pool is None:
+        copy_kv_blocks(
+            src_kv_caches, dst_kv_caches, src_block_ids, dst_block_ids, direction
+        )
+    else:
+        _copy_kv_blocks_on_threads(
+            pool, src_kv_caches, dst_kv_caches, src_block_ids, dst_block_ids, direction
+        )
 
 
 def _precompile_nixl_block_copies(
-    views: Mapping[str, torch.Tensor], max_model_len: int, num_groups: int
+    views: Mapping[str, torch.Tensor],
+    max_model_len: int,
+    num_groups: int,
+    copy_op: Callable[..., None],
 ) -> None:
-    """Compile the staging hooks for every block-count bucket a transfer can hit.
+    """Compile copy_op's programs for every block-count bucket a transfer can hit.
 
     Upstream copies one request per call: a save takes every KV cache group's
     blocks at once, a load one group's. So a call moves at most num_groups
@@ -197,16 +307,18 @@ def _precompile_nixl_block_copies(
     block 0 out and back unchanged, so it must run before any request.
     """
     for view in {(v.shape, v.dtype): v for v in views.values()}.values():
-        host = torch.empty((1, *view.shape[1:]), dtype=view.dtype)
+        device, host = (
+            {"": view},
+            {"": torch.empty((1, *view.shape[1:]), dtype=view.dtype)},
+        )
         # view is (blocks, heads, tokens, 2 * head_dim).
         most = num_groups * cdiv(max_model_len, view.shape[2])
         last = _nixl_block_count_bucket(min(most, view.shape[0]))
         num_blocks = 1
         while num_blocks <= last:
-            device_ids = torch.zeros(num_blocks, dtype=torch.int64).to(view.device)
-            host_ids = torch.zeros(num_blocks, dtype=torch.int64)
-            TpuPlatform.swap_out_blocks_to_host(view, host, device_ids, host_ids)
-            TpuPlatform.insert_blocks_to_device(host, view, host_ids, device_ids)
+            zeros = [0] * num_blocks
+            copy_op(device, host, zeros, zeros, "d2h")
+            copy_op(host, device, zeros, zeros, "h2d")
             num_blocks = _nixl_block_count_bucket(num_blocks + 1)
 
 
@@ -2174,13 +2286,16 @@ class KVCacheManager:
         # NixlPushConnector, and importing either loads the native NIXL agent.
         vllm_config = self.runner.vllm_config
         kv_transfer_config = vllm_config.kv_transfer_config
-        copy_op = copy_kv_blocks
+        copy_op: Callable[..., None] = copy_kv_blocks
         if kv_transfer_config and kv_transfer_config.kv_connector == "NixlConnector":
             kv_caches = _nixl_kv_views(
                 kv_caches, get_layers_from_vllm_config(vllm_config, Attention)
             )
             kv_cache_config = self.runner.kv_cache_config
             assert kv_cache_config is not None
+            copy_op = functools.partial(
+                _bucketed_copy_kv_blocks, pool=_nixl_copy_pool()
+            )
             if not self.runner.enforce_eager:
                 with self.runner._precompile_timed("NixlConnector block copies"):
                     _precompile_nixl_block_copies(
@@ -2188,8 +2303,8 @@ class KVCacheManager:
                         cast(dict[str, torch.Tensor], kv_caches),
                         vllm_config.model_config.max_model_len,
                         len(kv_cache_config.kv_cache_groups),
+                        copy_op,
                     )
-            copy_op = _bucketed_copy_kv_blocks
         kv_connector.register_kv_caches(kv_caches)
         # TPURaidenConnector takes the named caches from register_kv_caches
         # and admits its Raiden pools in register_runner; it has no
