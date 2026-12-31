@@ -496,3 +496,19 @@ def test_patched_init_skips_the_dp_check_with_the_flag_off(monkeypatch):
         layer = VocabParallelEmbedding(VOCAB, HIDDEN, params_dtype=torch.float32)
     group_for.assert_not_called()
     assert not getattr(layer, dp_vocab_parallel.DP_VOCAB_ATTR, False)
+
+
+def test_patched_init_registers_int32_shard_bounds(monkeypatch):
+    """The shard bounds are int32 buffers holding the shard's indices, so a
+    compiled program carries no 64-bit scalar for them."""
+    monkeypatch.delenv("TPU_DP_VOCAB_PARALLEL", raising=False)
+    vpe = "vllm.model_executor.layers.vocab_parallel_embedding"
+    with (
+        patch(f"{vpe}.get_tensor_model_parallel_rank", return_value=1),
+        patch(f"{vpe}.get_tensor_model_parallel_world_size", return_value=2),
+    ):
+        layer = VocabParallelEmbedding(VOCAB, HIDDEN, params_dtype=torch.float32)
+    for name in dp_vocab_parallel._SHARD_BOUND_BUFFERS:
+        bound = getattr(layer, name)
+        assert bound.dtype == torch.int32, name
+        assert int(bound) == getattr(layer.shard_indices, name), name
