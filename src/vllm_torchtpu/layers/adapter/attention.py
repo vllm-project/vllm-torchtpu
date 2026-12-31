@@ -4377,6 +4377,247 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
 
         return impl_fn
 
+    @staticmethod
+    def _can_use_fused_dual_bank_decode(
+        kv_cache: tuple[torch.Tensor, ...] | list[torch.Tensor],
+        ql_nope: torch.Tensor,
+        q_pe: torch.Tensor,
+        seq_lens: torch.Tensor,
+        window_size: int,
+    ) -> bool:
+        """Static trace-time eligibility check for fused Dual-Bank Decode."""
+        if (
+            not envs.TPU_GLM_LOOP_FUSED_DECODE_DUAL_BANK
+            or len(kv_cache) != 1
+            or window_size <= 0
+            or window_size % 64 != 0
+            or seq_lens.ndim != 1
+            or seq_lens.shape[0] <= 0
+            or seq_lens.shape[0] > 16
+        ):
+            return False
+        unified = kv_cache[0]
+        if unified.ndim != 3 or unified.shape[2] != 128 or unified.shape[1] % 9 != 0:
+            return False
+        page_size = unified.shape[1] * 8 // 9
+        if page_size < window_size or page_size % 64 != 0:
+            return False
+        return (
+            ql_nope.ndim == 3
+            and q_pe.ndim == 3
+            and ql_nope.shape[0] <= 64
+            and ql_nope.shape[1] % 8 == 0
+            and ql_nope.shape[2] == 512
+            and q_pe.shape[:2] == ql_nope.shape[:2]
+            and q_pe.shape[2] == 64
+            and ql_nope.dtype == q_pe.dtype
+        )
+
+    def _build_sparse_mla_dual_bank_decode_op(self, layer: Any, window_size: int):
+        """Fused single-kernel single-softmax Cycle-1 Decode Dual-Bank op
+        (direct gathered-KV buffers, used under DCP > 1)."""
+        from vllm_torchtpu.layers.core.attention_interface import (
+            sparse_mla_dual_bank_decode_from_gathered_kv,
+        )
+
+        vllm_context = get_vllm_model_wrapper_context()
+        dcp_size = self.dcp_size
+        k_scale = None
+        if layer.kv_cache_quantized_dtype is not None:
+            _, k_scale, _ = self._get_kv_scales(layer)
+
+        def core_u(
+            kv_cache_u: jax.Array,
+            ql_nope: jax.Array,
+            q_pe: jax.Array,
+            kv_c_normed: jax.Array,
+            k_pe: jax.Array,
+            g_nope: jax.Array,
+            g_rope: jax.Array,
+            raw_kv_lens: jax.Array,
+            seq_lens: jax.Array,
+            block_tables: jax.Array,
+            query_start_loc: jax.Array,
+            request_distribution: jax.Array,
+            include_window: jax.Array,
+        ) -> tuple[jax.Array, jax.Array, jax.Array]:
+            (unified_spec,) = layer.mla_kv_spec
+            return sparse_mla_dual_bank_decode_from_gathered_kv(
+                kv_cache_u,
+                ql_nope,
+                q_pe,
+                kv_c_normed,
+                k_pe,
+                g_nope,
+                g_rope,
+                raw_kv_lens,
+                seq_lens,
+                block_tables,
+                query_start_loc,
+                request_distribution,
+                include_window,
+                vllm_context.mesh,
+                unified_spec,
+                sm_scale=layer.scale,
+                k_scale=k_scale,
+                window_size=window_size,
+                dcp_size=dcp_size,
+            )
+
+        layer_id = layer.layer_name.replace(".", "_")
+        u_op = pallas.jax_op(
+            f"pallas::sparse_mla_dual_bank_decode_u_{layer_id}",
+            core_u,
+            donate_argnums=(0,),
+        )
+
+        def _fake_u(kv_cache_u, ql_nope, *rest, **kwargs):
+            del rest, kwargs
+            return (
+                torch.empty_like(kv_cache_u),
+                torch.empty_like(ql_nope),
+                ql_nope.new_empty(ql_nope.shape[:2], dtype=torch.float32),
+            )
+
+        u_op.register_fake(_fake_u)
+
+        def impl_fn(
+            unified_cache: torch.Tensor,
+            ql_nope: torch.Tensor,
+            q_pe: torch.Tensor,
+            kv_c_normed: torch.Tensor,
+            k_pe: torch.Tensor,
+            g_nope: torch.Tensor,
+            g_rope: torch.Tensor,
+            raw_kv_lens: torch.Tensor,
+            seq_lens: torch.Tensor,
+            block_tables: torch.Tensor,
+            query_start_loc: torch.Tensor,
+            request_distribution: torch.Tensor,
+            include_window: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            new_u, out, lse = u_op(
+                unified_cache,
+                ql_nope,
+                q_pe,
+                kv_c_normed,
+                k_pe,
+                g_nope,
+                g_rope,
+                raw_kv_lens,
+                seq_lens,
+                block_tables,
+                query_start_loc,
+                request_distribution,
+                include_window,
+            )
+            unified_cache.copy_(new_u)
+            return out, lse
+
+        return impl_fn
+
+    def _build_sparse_mla_dual_bank_decode_slots_op(self, layer: Any, window_size: int):
+        """Fused single-kernel single-softmax Cycle-1 Decode Dual-Bank op
+        (8-slot packed gathered-KV buffers, used under DCP == 1)."""
+        from vllm_torchtpu.layers.core.attention_interface import (
+            sparse_mla_dual_bank_decode_from_gathered_kv,
+        )
+
+        vllm_context = get_vllm_model_wrapper_context()
+        k_scale = None
+        if layer.kv_cache_quantized_dtype is not None:
+            _, k_scale, _ = self._get_kv_scales(layer)
+
+        def core_u(
+            kv_cache_u: jax.Array,
+            ql_nope: jax.Array,
+            q_pe: jax.Array,
+            kv_c_normed: jax.Array,
+            k_pe: jax.Array,
+            gn0: jax.Array,
+            gn1: jax.Array,
+            gn2: jax.Array,
+            gn3: jax.Array,
+            gn4: jax.Array,
+            gn5: jax.Array,
+            gn6: jax.Array,
+            gn7: jax.Array,
+            gr0: jax.Array,
+            gr1: jax.Array,
+            gr2: jax.Array,
+            gr3: jax.Array,
+            gr4: jax.Array,
+            gr5: jax.Array,
+            gr6: jax.Array,
+            gr7: jax.Array,
+            raw_kv_lens: jax.Array,
+            seq_lens: jax.Array,
+            block_tables: jax.Array,
+            query_start_loc: jax.Array,
+            request_distribution: jax.Array,
+            include_window: jax.Array,
+        ) -> tuple[jax.Array, jax.Array, jax.Array]:
+            (unified_spec,) = layer.mla_kv_spec
+            return sparse_mla_dual_bank_decode_from_gathered_kv(
+                kv_cache_u,
+                ql_nope,
+                q_pe,
+                kv_c_normed,
+                k_pe,
+                (gn0, gn1, gn2, gn3, gn4, gn5, gn6, gn7),
+                (gr0, gr1, gr2, gr3, gr4, gr5, gr6, gr7),
+                raw_kv_lens,
+                seq_lens,
+                block_tables,
+                query_start_loc,
+                request_distribution,
+                include_window,
+                vllm_context.mesh,
+                unified_spec,
+                sm_scale=layer.scale,
+                k_scale=k_scale,
+                window_size=window_size,
+                dcp_size=1,
+            )
+
+        layer_id = layer.layer_name.replace(".", "_")
+        u_op = pallas.jax_op(
+            f"pallas::sparse_mla_dual_bank_decode_slots_u_{layer_id}",
+            core_u,
+            donate_argnums=(0,),
+        )
+
+        def _fake_u(kv_cache_u, ql_nope, *rest, **kwargs):
+            del rest, kwargs
+            return (
+                torch.empty_like(kv_cache_u),
+                torch.empty_like(ql_nope),
+                ql_nope.new_empty(ql_nope.shape[:2], dtype=torch.float32),
+            )
+
+        u_op.register_fake(_fake_u)
+
+        def impl_fn(
+            unified_cache: torch.Tensor,
+            ql_nope: torch.Tensor,
+            q_pe: torch.Tensor,
+            kv_c_normed: torch.Tensor,
+            k_pe: torch.Tensor,
+            *rest: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            new_u, out, lse = u_op(
+                unified_cache,
+                ql_nope,
+                q_pe,
+                kv_c_normed,
+                k_pe,
+                *rest,
+            )
+            unified_cache.copy_(new_u)
+            return out, lse
+
+        return impl_fn
+
     def _build_pcp_write_split_op(self, layer: Any):
         """Write the split prefill rows; see `sparse_mla_pcp_write_split`."""
         from vllm_torchtpu.layers.core.attention_interface import (
@@ -4946,127 +5187,45 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                     else:
                         ql_nope_win, q_pe_win = ql_nope_dcp, q_pe_dcp
 
-                    if cached_gathered_kv is not None:
-                        assert (
-                            getattr(
-                                layer, "sparse_mla_dcp_gathered_prefix_lse_op", None
-                            )
-                            is not None
-                        ), (
-                            "DCP dual-bank gathered prefix op was never built; "
-                            "`process_weights_after_loading` must run first."
-                        )
-                        g_nope, g_rope, g_kv_lens = cached_gathered_kv
-                        window_out, window_lse = layer.sparse_mla_window_lse_op(
+                    if (
+                        cached_gathered_kv is not None
+                        and not local_head_swa
+                        and getattr(layer, "sparse_mla_dual_bank_decode_op", None)
+                        is not None
+                        and self._can_use_fused_dual_bank_decode(
                             kv_cache,
-                            ql_nope_win,
-                            q_pe_win,
-                            kv_c_normed_flat,
-                            k_pe_flat,
+                            ql_nope_dcp,
+                            q_pe_dcp,
                             attn_metadata.seq_lens,
-                            attn_metadata.block_tables,
-                            attn_metadata.query_start_loc,
-                            attn_metadata.request_distribution,
+                            int(layer.loop_swa_window or 128),
                         )
-                        prefix_out, prefix_lse = (
-                            layer.sparse_mla_dcp_gathered_prefix_lse_op(
+                    ):
+                        g_nope, g_rope, g_kv_lens = cached_gathered_kv
+                        include_window = (
+                            dcp_is_rank0
+                            if isinstance(dcp_is_rank0, torch.Tensor)
+                            else torch.tensor(
+                                int(dcp_is_rank0) == 0,
+                                dtype=torch.bool,
+                                device=ql_nope_dcp.device,
+                            )
+                        )
+                        merged_partial, merged_lse = (
+                            layer.sparse_mla_dual_bank_decode_op(
+                                kv_cache[0],
                                 ql_nope_dcp,
                                 q_pe_dcp,
+                                kv_c_normed_flat,
+                                k_pe_flat,
                                 g_nope,
                                 g_rope,
                                 g_kv_lens,
-                                source_metadata.query_start_loc,
-                                source_metadata.request_distribution,
-                            )
-                        )
-                    else:
-                        assert (
-                            getattr(layer, "sparse_mla_dcp_prefix_read_lse_op", None)
-                            is not None
-                        ), (
-                            "DCP dual-bank prefix op was never built; "
-                            "`process_weights_after_loading` must run first."
-                        )
-                        # When Bank B (SWA) overlays Bank A's physical backing
-                        # tensor under HMA, update Bank B first so its donated
-                        # write runs before the read-only Bank A gather over
-                        # disjoint block IDs (avoiding XLA CopyInsertion of the
-                        # entire KV pool).
-                        shared_bank = (
-                            len(kv_cache) == len(source_kv_cache)
-                            and kv_cache[0] is source_kv_cache[0]
-                        )
-                        if shared_bank:
-                            window_out, window_lse = layer.sparse_mla_window_lse_op(
-                                kv_cache,
-                                ql_nope_win,
-                                q_pe_win,
-                                kv_c_normed_flat,
-                                k_pe_flat,
                                 attn_metadata.seq_lens,
                                 attn_metadata.block_tables,
                                 attn_metadata.query_start_loc,
                                 attn_metadata.request_distribution,
+                                include_window,
                             )
-                            prefix_out, prefix_lse = (
-                                layer.sparse_mla_dcp_prefix_read_lse_op(
-                                    source_kv_cache,
-                                    ql_nope_dcp,
-                                    q_pe_dcp,
-                                    topk_indices,
-                                    source_metadata.block_tables,
-                                    source_metadata.query_start_loc,
-                                    source_metadata.request_distribution,
-                                )
-                            )
-                        else:
-                            prefix_out, prefix_lse = (
-                                layer.sparse_mla_dcp_prefix_read_lse_op(
-                                    source_kv_cache,
-                                    ql_nope_dcp,
-                                    q_pe_dcp,
-                                    topk_indices,
-                                    source_metadata.block_tables,
-                                    source_metadata.query_start_loc,
-                                    source_metadata.request_distribution,
-                                )
-                            )
-                            window_out, window_lse = layer.sparse_mla_window_lse_op(
-                                kv_cache,
-                                ql_nope_win,
-                                q_pe_win,
-                                kv_c_normed_flat,
-                                k_pe_flat,
-                                attn_metadata.seq_lens,
-                                attn_metadata.block_tables,
-                                attn_metadata.query_start_loc,
-                                attn_metadata.request_distribution,
-                            )
-                    if local_head_swa:
-                        prefix_merged, prefix_merged_lse = (
-                            merge_lse_partials_scatter_heads(
-                                prefix_out,
-                                prefix_lse,
-                                is_backbone=vllm_compilation_backends.model_tag
-                                == "backbone",
-                                spans_pcp=False,
-                                return_lse=True,
-                                dcp_is_rank0=dcp_is_rank0,
-                            )
-                        )
-                        outputs, _ = merge_attn_lse_pair(
-                            prefix_merged,
-                            prefix_merged_lse,
-                            window_out,
-                            window_lse,
-                        )
-                    else:
-                        merged_partial, merged_lse = merge_rank0_window_lse(
-                            dcp_is_rank0,
-                            prefix_out,
-                            prefix_lse,
-                            window_out,
-                            window_lse,
                         )
                         outputs = merge_lse_partials_scatter_heads(
                             merged_partial,
@@ -5075,6 +5234,138 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                             == "backbone",
                             spans_pcp=self.pcp_kv_gather,
                         )
+                    else:
+                        if cached_gathered_kv is not None:
+                            assert (
+                                getattr(
+                                    layer, "sparse_mla_dcp_gathered_prefix_lse_op", None
+                                )
+                                is not None
+                            ), (
+                                "DCP dual-bank gathered prefix op was never built; "
+                                "`process_weights_after_loading` must run first."
+                            )
+                            g_nope, g_rope, g_kv_lens = cached_gathered_kv
+                            window_out, window_lse = layer.sparse_mla_window_lse_op(
+                                kv_cache,
+                                ql_nope_win,
+                                q_pe_win,
+                                kv_c_normed_flat,
+                                k_pe_flat,
+                                attn_metadata.seq_lens,
+                                attn_metadata.block_tables,
+                                attn_metadata.query_start_loc,
+                                attn_metadata.request_distribution,
+                            )
+                            prefix_out, prefix_lse = (
+                                layer.sparse_mla_dcp_gathered_prefix_lse_op(
+                                    ql_nope_dcp,
+                                    q_pe_dcp,
+                                    g_nope,
+                                    g_rope,
+                                    g_kv_lens,
+                                    source_metadata.query_start_loc,
+                                    source_metadata.request_distribution,
+                                )
+                            )
+                        else:
+                            assert (
+                                getattr(
+                                    layer, "sparse_mla_dcp_prefix_read_lse_op", None
+                                )
+                                is not None
+                            ), (
+                                "DCP dual-bank prefix op was never built; "
+                                "`process_weights_after_loading` must run first."
+                            )
+                            # When Bank B (SWA) overlays Bank A's physical backing
+                            # tensor under HMA, update Bank B first so its donated
+                            # write runs before the read-only Bank A gather over
+                            # disjoint block IDs (avoiding XLA CopyInsertion of the
+                            # entire KV pool).
+                            shared_bank = (
+                                len(kv_cache) == len(source_kv_cache)
+                                and kv_cache[0] is source_kv_cache[0]
+                            )
+                            if shared_bank:
+                                window_out, window_lse = layer.sparse_mla_window_lse_op(
+                                    kv_cache,
+                                    ql_nope_win,
+                                    q_pe_win,
+                                    kv_c_normed_flat,
+                                    k_pe_flat,
+                                    attn_metadata.seq_lens,
+                                    attn_metadata.block_tables,
+                                    attn_metadata.query_start_loc,
+                                    attn_metadata.request_distribution,
+                                )
+                                prefix_out, prefix_lse = (
+                                    layer.sparse_mla_dcp_prefix_read_lse_op(
+                                        source_kv_cache,
+                                        ql_nope_dcp,
+                                        q_pe_dcp,
+                                        topk_indices,
+                                        source_metadata.block_tables,
+                                        source_metadata.query_start_loc,
+                                        source_metadata.request_distribution,
+                                    )
+                                )
+                            else:
+                                prefix_out, prefix_lse = (
+                                    layer.sparse_mla_dcp_prefix_read_lse_op(
+                                        source_kv_cache,
+                                        ql_nope_dcp,
+                                        q_pe_dcp,
+                                        topk_indices,
+                                        source_metadata.block_tables,
+                                        source_metadata.query_start_loc,
+                                        source_metadata.request_distribution,
+                                    )
+                                )
+                                window_out, window_lse = layer.sparse_mla_window_lse_op(
+                                    kv_cache,
+                                    ql_nope_win,
+                                    q_pe_win,
+                                    kv_c_normed_flat,
+                                    k_pe_flat,
+                                    attn_metadata.seq_lens,
+                                    attn_metadata.block_tables,
+                                    attn_metadata.query_start_loc,
+                                    attn_metadata.request_distribution,
+                                )
+                        if local_head_swa:
+                            prefix_merged, prefix_merged_lse = (
+                                merge_lse_partials_scatter_heads(
+                                    prefix_out,
+                                    prefix_lse,
+                                    is_backbone=vllm_compilation_backends.model_tag
+                                    == "backbone",
+                                    spans_pcp=False,
+                                    return_lse=True,
+                                    dcp_is_rank0=dcp_is_rank0,
+                                )
+                            )
+                            outputs, _ = merge_attn_lse_pair(
+                                prefix_merged,
+                                prefix_merged_lse,
+                                window_out,
+                                window_lse,
+                            )
+                        else:
+                            merged_partial, merged_lse = merge_rank0_window_lse(
+                                dcp_is_rank0,
+                                prefix_out,
+                                prefix_lse,
+                                window_out,
+                                window_lse,
+                            )
+                            outputs = merge_lse_partials_scatter_heads(
+                                merged_partial,
+                                merged_lse,
+                                is_backbone=vllm_compilation_backends.model_tag
+                                == "backbone",
+                                spans_pcp=self.pcp_kv_gather,
+                            )
                 else:
                     if getattr(layer, "sparse_mla_window_lse_op", None) is None:
                         layer.sparse_mla_window_lse_op = (
@@ -5141,6 +5432,36 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                             attn_metadata.query_start_loc,
                             attn_metadata.request_distribution,
                             prior=(prefix_out, prefix_lse),
+                        )
+                    elif (
+                        cached_gathered_kv is not None
+                        and getattr(layer, "sparse_mla_dual_bank_decode_slots_op", None)
+                        is not None
+                        and self._can_use_fused_dual_bank_decode(
+                            kv_cache,
+                            ql_nope_flat,
+                            q_pe_flat,
+                            attn_metadata.seq_lens,
+                            int(layer.loop_swa_window or 128),
+                        )
+                    ):
+                        include_window = getattr(layer, "_always_include_window", None)
+                        if include_window is None:
+                            include_window = torch.tensor(
+                                True, dtype=torch.bool, device=ql_nope_flat.device
+                            )
+                        outputs, _ = layer.sparse_mla_dual_bank_decode_slots_op(
+                            kv_cache[0],
+                            ql_nope_flat,
+                            q_pe_flat,
+                            kv_c_normed_flat,
+                            k_pe_flat,
+                            *cached_gathered_kv,
+                            attn_metadata.seq_lens,
+                            attn_metadata.block_tables,
+                            attn_metadata.query_start_loc,
+                            attn_metadata.request_distribution,
+                            include_window,
                         )
                     elif cached_gathered_kv is not None:
                         if (

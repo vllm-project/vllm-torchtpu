@@ -1487,7 +1487,19 @@ class VllmTPUMLAAttention(MLAAttention):
             self.sparse_mla_window_lse_op = impl._build_sparse_mla_window_lse_op(
                 self, int(self.loop_swa_window or 128)
             )
+            window_size = int(self.loop_swa_window or 128)
             dcp_size = getattr(impl, "dcp_size", 1)
+            self.sparse_mla_dual_bank_decode_op = (
+                impl._build_sparse_mla_dual_bank_decode_op(self, window_size)
+            )
+            self.sparse_mla_dual_bank_decode_slots_op = (
+                impl._build_sparse_mla_dual_bank_decode_slots_op(self, window_size)
+            )
+            self.register_buffer(
+                "_always_include_window",
+                torch.tensor(True, dtype=torch.bool, device=self.W_UK_T.device),
+                persistent=False,
+            )
             self.sparse_mla_dcp_prefix_read_lse_op = None
             self.sparse_mla_dcp_gathered_prefix_lse_op = None
             if dcp_size > 1:

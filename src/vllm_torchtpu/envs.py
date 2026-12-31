@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     TPU_DCP_RS_OUT_PRECISION: bool = True
     TPU_DCP_WEIGHT_IN_OUT_DTYPE: bool = False
     TPU_GLM_LOOP_LOCAL_HEAD_SWA: bool = False
+    TPU_GLM_LOOP_FUSED_DECODE_DUAL_BANK: bool = True
     TPU_MLA_SPARSE_SPLIT_Q: bool | None = None
     TPU_PCP_KV_WORKSPACE_TOKENS: int = 1048576
     TPU_PCP_KV_CHUNK_TOKENS: int = 65536
@@ -516,6 +517,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # before scatter.
     "TPU_GLM_LOOP_LOCAL_HEAD_SWA": env_bool(
         "TPU_GLM_LOOP_LOCAL_HEAD_SWA", default=False
+    ),
+    # GLM Loop Decode: fuse Cycle-1 Bank A (gathered prefix) and Bank B (causal
+    # SWA-128 window) into a single Pallas kernel with one unified softmax.
+    "TPU_GLM_LOOP_FUSED_DECODE_DUAL_BANK": env_bool(
+        "TPU_GLM_LOOP_FUSED_DECODE_DUAL_BANK", default=True
     ),
     # Sparse MLA split q (`sparse_ragged_paged_attention(q_pe=...)`): hand
     # q_nope and q_pe to the kernel as separate operands. The kernel joins
