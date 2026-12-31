@@ -15,6 +15,7 @@
 import contextlib
 import copy
 import inspect
+import math
 import weakref
 from collections import defaultdict
 from types import SimpleNamespace
@@ -76,7 +77,7 @@ from vllm_torchtpu.layers.core.attention_metadata import (
     zeros_h2d_source,
 )
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
-from vllm_torchtpu.runner import tpu_runner
+from vllm_torchtpu.runner import spec_verify_argmax, tpu_runner
 from vllm_torchtpu.runner import utils as runner_utils_module
 from vllm_torchtpu.runner.model_adapters import ModelHooks
 from vllm_torchtpu.runner.speculative_decoding_manager import (
@@ -4971,7 +4972,8 @@ def test_sample_tokens_deferred_logprobs_match_the_blocking_copy(
 
 def test_runner_sampling_paths_draw_float32_uniform_noise(monkeypatch):
     """All TPUModelRunner call sites into sample_from_logits_func must draw
-    uniform random noise `u` in float32 even when logits are bfloat16."""
+    uniform random noise `u` in float32 even when logits are bfloat16. The
+    precompiled graphs also take the served float32 temperatures."""
     monkeypatch.setattr(
         torch, "tpu", SimpleNamespace(Event=_FakeTpuEvent), raising=False
     )
@@ -4981,6 +4983,7 @@ def test_runner_sampling_paths_draw_float32_uniform_noise(monkeypatch):
     )
 
     seen_u_dtypes: list[torch.dtype] = []
+    seen_temperature_dtypes: list[torch.dtype] = []
 
     def record_u_dtype(u, _variant):
         seen_u_dtypes.append(u.dtype)
@@ -4989,22 +4992,34 @@ def test_runner_sampling_paths_draw_float32_uniform_noise(monkeypatch):
 
     bf16_logits = torch.zeros((2, 16), dtype=torch.bfloat16)
     sampling_params = (
-        torch.ones((2, 1), dtype=torch.bfloat16),
+        torch.ones((2, 1), dtype=torch.float32),
         torch.zeros((2, 1), dtype=torch.int32),
         torch.ones((2, 1), dtype=torch.float32),
     )
 
     # 1. _precompile_sample_from_logits: the full graph, the no-top-k/top-p
-    # graph and the greedy graph.
-    TPUModelRunner._precompile_sample_from_logits(_precompile_runner(record_u_dtype))
+    # graph and the greedy graph, each warmed with float32 temperatures.
+    precompile_runner = _precompile_runner(record_u_dtype)
+    sample_recording_u = precompile_runner.sample_from_logits_func
+
+    def sample_recording_temperatures(logits, temperatures, *args, **kwargs):
+        seen_temperature_dtypes.append(temperatures.dtype)
+        return sample_recording_u(logits, temperatures, *args, **kwargs)
+
+    precompile_runner.sample_from_logits_func = sample_recording_temperatures
+    TPUModelRunner._precompile_sample_from_logits(precompile_runner)
     assert seen_u_dtypes == [torch.float32] * 3
+    assert seen_temperature_dtypes == [torch.float32] * 3
     seen_u_dtypes.clear()
 
-    # 2. _sample_spec_verify_chunk (bonus_u and recover_u)
+    # 2. _sample_spec_verify_chunk (bonus_u and recover_u); the rejection
+    # sampler gets the staged temperatures in float32.
     seen_recover_dtypes: list[torch.dtype] = []
+    seen_verify_temperature_dtypes: list[torch.dtype] = []
 
     def fake_rejection_sampler(**kwargs):
         seen_recover_dtypes.append(kwargs["recover_u"].dtype)
+        seen_verify_temperature_dtypes.append(kwargs["temperatures"].dtype)
         return torch.zeros((2, 2), dtype=torch.int32)
 
     spec_runner = SimpleNamespace(
@@ -5045,6 +5060,7 @@ def test_runner_sampling_paths_draw_float32_uniform_noise(monkeypatch):
     )
     assert seen_u_dtypes == [torch.float32]
     assert seen_recover_dtypes == [torch.float32]
+    assert seen_verify_temperature_dtypes == [torch.float32]
     seen_u_dtypes.clear()
 
     # 3 & 4. sample_tokens (both non-speculative and speculative non-verify chunk)
@@ -6309,3 +6325,144 @@ def test_load_model_checks_the_draft_replays_dp_embedding_lookups(
         TPUModelRunner.load_model(runner)
         assert events == [*loaded, "load_model"]
         assert runner._dp_vocab_logits is (over_dp and not speculative)
+
+
+def test_build_padded_sampling_params_keeps_float32_temperature():
+    """Temperatures reach the sampler in float32 whatever the logits dtype:
+    bfloat16 would turn T=0.8 into 0.80078125."""
+    runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        vocab_size=16,
+        input_batch=SimpleNamespace(
+            temperature_cpu_tensor=torch.tensor([0.8, 0.7, 0.0], dtype=torch.float32),
+            top_k_cpu_tensor=torch.tensor([0, 5, 16], dtype=torch.int32),
+            top_p_cpu_tensor=torch.tensor([1.0, 0.9, 1.0], dtype=torch.float32),
+        ),
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
+    )
+    logits = torch.zeros((4, 16), dtype=torch.bfloat16)
+
+    temperatures, top_k, top_p = TPUModelRunner._build_padded_sampling_params(
+        runner, 0, 3, logits
+    )
+
+    assert temperatures.dtype == torch.float32
+    assert torch.equal(
+        temperatures, torch.tensor([[0.8], [0.7], [0.0], [1.0]], dtype=torch.float32)
+    )
+    assert top_k.tolist() == [[0], [5], [0], [0]]
+    assert torch.equal(
+        top_p, torch.tensor([[1.0], [0.9], [1.0], [1.0]], dtype=torch.float32)
+    )
+
+
+def test_sampler_samples_at_float32_request_temperature():
+    """A request at T=0.8 over bfloat16 logits samples at float32 0.8.
+
+    The noise puts the Gumbel gap at 1.2592, between the scaled logit gaps at
+    float32 0.8 (1.25977) and at its bfloat16 rounding 0.80078125 (1.25854),
+    so only the float32 temperature keeps token 0.
+    """
+    runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        vocab_size=2,
+        input_batch=SimpleNamespace(
+            temperature_cpu_tensor=torch.tensor([0.8], dtype=torch.float32),
+            top_k_cpu_tensor=torch.tensor([0], dtype=torch.int32),
+            top_p_cpu_tensor=torch.tensor([1.0], dtype=torch.float32),
+        ),
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
+    )
+    runner._apply_temperature = TPUModelRunner._apply_temperature.__get__(runner)
+    logits = torch.tensor([[1.0078125, 0.0]], dtype=torch.bfloat16)
+    gumbel_gap = 1.2592
+    assert 1.0078125 / 0.80078125 < gumbel_gap < 1.0078125 / 0.8
+    u = torch.tensor(
+        [[math.exp(-math.exp(0.0)), math.exp(-math.exp(-gumbel_gap))]],
+        dtype=torch.float32,
+    )
+
+    temperatures, top_k, top_p = TPUModelRunner._build_padded_sampling_params(
+        runner, 0, 1, logits
+    )
+    sampled = TPUModelRunner.sample_from_logits.__wrapped__(
+        runner, logits, temperatures, u, top_k, top_p
+    )
+
+    assert sampled.tolist() == [[0]]
+
+
+def test_precompile_rejection_sampler_warms_float32_temperatures(monkeypatch):
+    """The non-greedy verify warmup passes its temperatures in the dtype
+    `_build_padded_sampling_params` serves them in (float32), so the first
+    sampled spec-decode step finds the warmed graph."""
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda *a, **k: None)
+    monkeypatch.setattr(
+        spec_verify_argmax,
+        "spec_bonus_and_target_argmax",
+        lambda logits, bonus_idx, target_idx: (
+            torch.zeros(bonus_idx.shape[0], dtype=torch.int64),
+            torch.zeros(target_idx.shape[0], dtype=torch.int64),
+        ),
+    )
+    monkeypatch.delenv("TPU_PARALLEL_PRECOMPILE", raising=False)
+    sampled_temperature_dtypes: list[torch.dtype] = []
+    greedy_calls = []
+
+    def fake_rejection_sampler(**kwargs):
+        if kwargs.get("do_sampling"):
+            sampled_temperature_dtypes.append(kwargs["temperatures"].dtype)
+        else:
+            greedy_calls.append(kwargs.get("temperatures"))
+        return torch.zeros((2, 2), dtype=torch.int32)
+
+    rejection_sampler = MagicMock(side_effect=fake_rejection_sampler)
+    rejection_sampler.synthetic_mode = False
+    runner = SimpleNamespace(
+        _is_async_drafter=True,
+        speculative_config=SimpleNamespace(num_speculative_tokens=1),
+        rejection_sampler=rejection_sampler,
+        vocab_size=16,
+        _hidden_states_dtype=torch.bfloat16,
+        device=torch.device("cpu"),
+        # One (padded_logits_length, padded_num_reqs) bucket, no greedy
+        # top-token head, and a drafter that does not sample its drafts, so
+        # each variant runs once.
+        _spec_verify_warm_pairs=lambda: [(16, 2)],
+        _greedy_head_owner=None,
+        drafter=None,
+        _precompile_timed=lambda _name: contextlib.nullcontext(),
+        spec_gather_bonus_and_target_logits=lambda logits, bonus_idx, target_idx: (
+            logits,
+            logits,
+        ),
+        _topk_candidate_blocks=lambda: 0,
+    )
+
+    TPUModelRunner._precompile_rejection_sampler(runner)
+
+    served_temperatures, _, _ = TPUModelRunner._build_padded_sampling_params(
+        SimpleNamespace(
+            device=torch.device("cpu"),
+            vocab_size=16,
+            input_batch=SimpleNamespace(
+                temperature_cpu_tensor=torch.tensor([0.8], dtype=torch.float32),
+                top_k_cpu_tensor=torch.tensor([0], dtype=torch.int32),
+                top_p_cpu_tensor=torch.tensor([1.0], dtype=torch.float32),
+            ),
+            _unfenced_h2d_sources=[],
+            _registered_h2d_sources=set(),
+        ),
+        0,
+        1,
+        torch.zeros((2, 16), dtype=torch.bfloat16),
+    )
+    assert served_temperatures.dtype == torch.float32
+    # Greedy verify takes no temperatures: the argmax-first path and its
+    # dense fallback each warm once.
+    assert greedy_calls == [None, None]
+    assert sampled_temperature_dtypes == [served_temperatures.dtype] * len(
+        random_sampler_variants(0)
+    )

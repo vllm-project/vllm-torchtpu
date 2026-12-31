@@ -8640,9 +8640,11 @@ class TPUModelRunner(GPUModelRunner):
                 self.num_reqs_paddings, "sample_from_logits"
             ):
                 dummy_logits = self._dummy_logits(num_reqs)
-                dummy_temperatures = torch.ones(
-                    (num_reqs, 1), dtype=self._hidden_states_dtype
-                ).to(self.device)
+                # dtypes mirror _build_padded_sampling_params so the graph is
+                # byte-identical.
+                dummy_temperatures = torch.ones((num_reqs, 1), dtype=torch.float32).to(
+                    self.device
+                )
                 dummy_u = torch.rand_like(dummy_logits, dtype=torch.float32)
                 dummy_top_k = torch.zeros((num_reqs, 1), dtype=torch.int32).to(
                     self.device
@@ -9084,10 +9086,10 @@ class TPUModelRunner(GPUModelRunner):
                         warm_accept_u,
                     )
                 )
-                warm_temps = torch.zeros(
-                    (num_tokens, 1),
-                    dtype=self._hidden_states_dtype,
-                ).to(self.device)
+                # float32, as _build_padded_sampling_params stages them for serving.
+                warm_temps = torch.zeros((num_tokens, 1), dtype=torch.float32).to(
+                    self.device
+                )
                 warm_top_k = torch.zeros((num_tokens, 1), dtype=torch.int32).to(
                     self.device
                 )
@@ -11077,13 +11079,14 @@ class TPUModelRunner(GPUModelRunner):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         # Stage [padded_num_reqs] on CPU with neutral padding, then use one
         # fixed-shape H2D copy per tensor to keep decode shape-stable.
-        # `logits` gives the dtype and device, and the row count unless
+        # `logits` gives the device, and the row count unless
         # `padded_num_reqs` is given (spec_verify_inputs.verify_inputs passes
         # a chunk's full logits).
         if padded_num_reqs is None:
             padded_num_reqs = logits.shape[0]
         num_active_reqs = cur_end_idx - cur_start_idx
-        temps_cpu = torch.ones(padded_num_reqs, dtype=temp_dtype or logits.dtype)
+        # float32, as vLLM keeps it: bf16 would round T=0.8 to 0.80078125.
+        temps_cpu = torch.ones(padded_num_reqs, dtype=temp_dtype or torch.float32)
         top_k_cpu = torch.zeros(padded_num_reqs, dtype=torch.int32)
         top_p_cpu = torch.ones(padded_num_reqs, dtype=torch.float32)
 
