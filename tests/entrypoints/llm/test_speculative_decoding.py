@@ -90,6 +90,11 @@ def _release_tpu_between_tests(request):
 # max_model_len * max_num_seqs (2560 at bs10, 1024 at bs4), which only adds
 # 512..2560 token buckets that every engine compiles and no step uses.
 MAX_NUM_BATCHED_TOKENS = 256
+# Default token paddings for max_num_batched_tokens=256 compile 5 buckets
+# ([16, 32, 64, 128, 256]) per engine. Two buckets ([16, 256]) keep both
+# small decode and full prefill/verify coverage (and satisfy sequence-parallel
+# MoE alignment for TP=1/2/4/8) while cutting XLA graph compiles by 60%.
+TEST_COMPILATION_CONFIG = {"compile_sizes": [16, MAX_NUM_BATCHED_TOKENS]}
 
 
 def _is_v7x():
@@ -459,6 +464,11 @@ def _engine(model_name: str, speculative_config: dict | None, kwargs: dict):
     constructor raises. Everything above the backend -- prompts, the
     reference/speculative sequencing, the assertions -- stays shared.
     """
+    if (
+        "compilation_config" not in kwargs
+        and kwargs.get("max_num_batched_tokens") == MAX_NUM_BATCHED_TOKENS
+    ):
+        kwargs = {**kwargs, "compilation_config": TEST_COMPILATION_CONFIG}
     if kwargs.get("data_parallel_size", 1) > 1:
         with _serve(model_name, speculative_config, kwargs) as served:
             yield served
@@ -1396,6 +1406,7 @@ def test_sd_supports_non_greedy(
             },
             max_model_len=256,
             max_num_batched_tokens=MAX_NUM_BATCHED_TOKENS,
+            compilation_config=TEST_COMPILATION_CONFIG,
             max_num_seqs=4,
             tensor_parallel_size=_get_tensor_parallel_size(),
             async_scheduling=False,
@@ -1437,6 +1448,7 @@ def test_sd_correctness_greedy_multi_chunk(
         kwargs = dict(
             max_model_len=256,
             max_num_batched_tokens=MAX_NUM_BATCHED_TOKENS,
+            compilation_config=TEST_COMPILATION_CONFIG,
             max_num_seqs=4,
             tensor_parallel_size=_get_tensor_parallel_size(),
             async_scheduling=False,
@@ -1573,6 +1585,7 @@ def test_structured_output_spec_decode_correctness_greedy(
         kwargs = dict(
             max_model_len=256,
             max_num_batched_tokens=MAX_NUM_BATCHED_TOKENS,
+            compilation_config=TEST_COMPILATION_CONFIG,
             max_num_seqs=4,
             tensor_parallel_size=_get_tensor_parallel_size(),
             async_scheduling=False,
@@ -1682,6 +1695,7 @@ def test_structured_output_spec_decode_non_greedy(
             speculative_config=_structured_spec_ngram_config(),
             max_model_len=256,
             max_num_batched_tokens=MAX_NUM_BATCHED_TOKENS,
+            compilation_config=TEST_COMPILATION_CONFIG,
             max_num_seqs=4,
             tensor_parallel_size=_get_tensor_parallel_size(),
             async_scheduling=False,
@@ -1742,6 +1756,7 @@ def test_structured_output_eagle3_greedy(
         kwargs = dict(
             max_model_len=256,
             max_num_batched_tokens=MAX_NUM_BATCHED_TOKENS,
+            compilation_config=TEST_COMPILATION_CONFIG,
             max_num_seqs=4,
             tensor_parallel_size=_get_tensor_parallel_size(),
             async_scheduling=async_scheduling,
@@ -1875,6 +1890,7 @@ def test_structured_output_eagle3_async_adversarial_choice(
             },
             max_model_len=256,
             max_num_batched_tokens=MAX_NUM_BATCHED_TOKENS,
+            compilation_config=TEST_COMPILATION_CONFIG,
             max_num_seqs=4,
             tensor_parallel_size=_get_tensor_parallel_size(),
             async_scheduling=True,
@@ -1968,6 +1984,7 @@ def test_eagle3_correctness_greedy_multi_chunk(
         kwargs = dict(
             max_model_len=256,
             max_num_batched_tokens=MAX_NUM_BATCHED_TOKENS,
+            compilation_config=TEST_COMPILATION_CONFIG,
             max_num_seqs=4,
             tensor_parallel_size=_get_tensor_parallel_size(),
             enable_prefix_caching=False,
@@ -2046,6 +2063,7 @@ def test_eagle3_sharded_draft(
         kwargs = dict(
             max_model_len=256,
             max_num_batched_tokens=MAX_NUM_BATCHED_TOKENS,
+            compilation_config=TEST_COMPILATION_CONFIG,
             max_num_seqs=4,
             tensor_parallel_size=tp,
             enable_prefix_caching=False,
@@ -2174,6 +2192,7 @@ _SERVE_TRANSLATED_KEYS = {
     "quantization",
     "gpu_memory_utilization",
     "trust_remote_code",
+    "compilation_config",
 }
 
 
@@ -2219,6 +2238,8 @@ def _serve_args(kwargs: dict) -> list[str]:
         args.append("--trust-remote-code")
     if kwargs.get("limit_mm_per_prompt") is not None:
         args += ["--limit-mm-per-prompt", json.dumps(kwargs["limit_mm_per_prompt"])]
+    if kwargs.get("compilation_config") is not None:
+        args += ["--compilation-config", json.dumps(kwargs["compilation_config"])]
     # Stats are on by default, which is what /metrics needs; only the
     # disabling direction has a flag.
     if kwargs.get("disable_log_stats"):
