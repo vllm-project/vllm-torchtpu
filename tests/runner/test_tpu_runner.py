@@ -1333,6 +1333,8 @@ def test_init_speculative_decoding_standalone_gaad_and_unsupported_custom_class(
 
 
 def test_capture_model_precompiles_verify_for_sync_spec_drafter(monkeypatch):
+    from vllm_torchtpu.runner import spec_verify_argmax
+
     monkeypatch.setattr(
         tpu_runner, "maybe_create_mm_encoder_manager", lambda *_args: None
     )
@@ -1354,9 +1356,15 @@ def test_capture_model_precompiles_verify_for_sync_spec_drafter(monkeypatch):
     # as long as rejection_sampler is present and _mtp_prefill_only is False.
     calls = []
     monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
+    monkeypatch.setattr(
+        spec_verify_argmax,
+        "spec_bonus_and_target_argmax",
+        spec_verify_argmax.spec_bonus_and_target_argmax.__wrapped__,
+    )
     sampler_runner = SimpleNamespace(
         _is_async_drafter=False,
         _mtp_prefill_only=False,
+        _greedy_head_owner=None,
         drafter=None,
         rejection_sampler=MagicMock(
             synthetic_mode=False,
@@ -1388,8 +1396,11 @@ def test_capture_model_precompiles_verify_for_sync_spec_drafter(monkeypatch):
     assert len(calls) > 0
 
 
-def test_prepare_inputs_and_verify_forward_gaad_draft_flags_across_cache_hit():
+def test_prepare_inputs_and_verify_forward_gaad_draft_flags_across_cache_hit(
+    monkeypatch,
+):
     """Runner -> manager -> verify wiring passes draft_flags on miss and cache hit."""
+    from vllm_torchtpu.runner import spec_verify_argmax
     from vllm_torchtpu.runner.speculative_decoding_manager import (
         SpeculativeDecodingManager,
     )
@@ -1424,9 +1435,10 @@ def test_prepare_inputs_and_verify_forward_gaad_draft_flags_across_cache_hit():
     runner.rejection_sampler = MagicMock(
         synthetic_mode=False, side_effect=fake_rejection_sampler
     )
-    runner.spec_bonus_and_target_logits = lambda logits, b_idx, _t_idx: (
-        logits[: b_idx.shape[0]],
-        None,
+    monkeypatch.setattr(
+        spec_verify_argmax,
+        "spec_bonus_and_target_argmax",
+        spec_verify_argmax.spec_bonus_and_target_argmax.__wrapped__,
     )
     runner._build_padded_sampling_params = lambda *_args: None
     runner._sample_chunk_logits = TPUModelRunner._sample_chunk_logits.__get__(runner)

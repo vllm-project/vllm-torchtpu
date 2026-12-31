@@ -551,6 +551,7 @@ def test_gaad_warmup_passes_int32_draft_flags_to_every_verify_path(
     monkeypatch, gaad_enabled
 ):
     monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
+    monkeypatch.setattr(spec_verify_argmax, "spec_bonus_and_target_argmax", _argmax_ids)
     monkeypatch.delenv(FLAG, raising=False)
     runner, _ = _runner(gaad_options={} if gaad_enabled else None)
     runner.rejection_sampler = sampler = _FlagsRecorder()
@@ -560,14 +561,17 @@ def test_gaad_warmup_passes_int32_draft_flags_to_every_verify_path(
     )
 
     TPUModelRunner._precompile_rejection_sampler(runner)  # type: ignore[arg-type]
-    TPUModelRunner._precompile_top_token_verify_sweep(runner)  # type: ignore[arg-type]
-
-    greedy = [r for r in sampler.flag_records if not r[0] and not r[1]]
+    argmax_calls = [r for r in sampler.flag_records if r[1]]
+    dense_greedy = [r for r in sampler.flag_records if not r[0] and not r[1]]
     non_greedy = [r for r in sampler.flag_records if r[0]]
-    top_tokens = [r for r in sampler.flag_records if r[1]]
-    assert len(greedy) == len(PAIRS)
+    before_top = len(sampler.flag_records)
+    TPUModelRunner._precompile_top_token_verify_sweep(runner)  # type: ignore[arg-type]
+    top_tokens = sampler.flag_records[before_top:]
+
+    assert len(argmax_calls) == len(PAIRS)
+    assert len(dense_greedy) == len(PAIRS)
     assert len(non_greedy) == len(PAIRS) * len(random_sampler_variants(0))
-    assert len(top_tokens) == len(PAIRS)
+    assert len(top_tokens) == len(PAIRS) and all(r[1] for r in top_tokens)
     for _, _, num_tokens, flags in sampler.flag_records:
         if not gaad_enabled:
             assert flags is None
