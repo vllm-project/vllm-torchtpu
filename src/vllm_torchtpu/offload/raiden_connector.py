@@ -242,6 +242,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     # Unstaged unless the connector config asks for staging
     # (class default also covers instances built without __init__).
     _staged: StagedTransferScheduler | None = None
+
     def __init__(
         self,
         spec: TPURaidenStoreOffloadingSpec,
@@ -837,7 +838,7 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         # Retain pool tensor references to dispatch their writes during save fences.
         self._pool_sync_tensors = [pool_tensor.tensor for pool_tensor in pool_tensors]
 
-        if self._staging_blocks:
+        if getattr(self, "_staging_blocks", 0):
             # Raiden sees only the staging rows: one array, one DMA per block.
             pool_tensors = [self._init_staging(list(pool_natives.values()), num_blocks)]
 
