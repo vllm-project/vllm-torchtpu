@@ -25,13 +25,8 @@ import weakref
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
-from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
-from vllm.v1.core.single_type_kv_cache_manager import (
-    MambaManager,
-    SingleTypeKVCacheManager,
-)
 from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 
@@ -39,6 +34,7 @@ from vllm_torchtpu.additional_config_flags import (
     PREFIX_DEMOTE_STALE_CHECKPOINT_KEY,
     additional_config_bool,
 )
+from vllm_torchtpu.core.mamba_release_hook import ReleaseHookMambaManager
 from vllm_torchtpu.logger import init_logger
 
 if TYPE_CHECKING:
@@ -137,18 +133,17 @@ class DemoteStaleCheckpointMambaSpec(MambaSpec):
     """Align-mode MambaSpec that demotes superseded hit-on checkpoints."""
 
 
-class DemoteStaleCheckpointMambaManager(MambaManager):
+class DemoteStaleCheckpointMambaManager(ReleaseHookMambaManager):
     """MambaManager subclass that frees superseded hit-on checkpoints evict-first."""
 
     def __init__(
         self, kv_cache_spec: MambaSpec, block_pool: BlockPool, **kwargs: Any
     ) -> None:
         super().__init__(kv_cache_spec, block_pool, **kwargs)
-        self._own_checkpoints: dict[str, dict[int, KVCacheBlock]] = {}
         self._live_from: dict[str, int | None] = {}
         self._shared_boundary: dict[str, int] = {}
 
-    def _release_with_demote(self, request_id: str, blocks: list[KVCacheBlock]) -> None:
+    def _release(self, request_id: str, blocks: list[KVCacheBlock]) -> None:
         keep, stale, live = split_stale(
             self._own_checkpoints.get(request_id),
             blocks,
@@ -191,71 +186,7 @@ class DemoteStaleCheckpointMambaManager(MambaManager):
             retention_interval,
             replay_boundaries=replay_boundaries,
         )
-        after = self.num_cached_block.get(request_id, 0)
-        blocks = self.req_to_blocks.get(request_id)
-        if not blocks:
-            return
-        own = self._own_checkpoints.setdefault(request_id, {})
-        for idx in range(before, min(after, len(blocks))):
-            block = blocks[idx]
-            if not block.is_null and block.block_hash is not None:
-                own[block.block_id] = block
-        checkpoint = self._checkpoints.get(request_id)
-        if checkpoint is not None and 0 <= checkpoint[1] < len(blocks):
-            block = blocks[checkpoint[1]]
-            if not block.is_null and block.block_hash is not None:
-                own.setdefault(block.block_id, block)
-
-    # Mirrors MambaManager._remove_blocks_in_range in
-    # vllm.v1.core.single_type_kv_cache_manager (vLLM v0.34.0). Cannot call
-    # super() because it calls self.block_pool.free_blocks(freed) inline.
-    def _remove_blocks_in_range(
-        self, request_id: str, first_block: int, last_block: int
-    ) -> None:
-        if self.mamba_cache_mode != "align":
-            return super()._remove_blocks_in_range(request_id, first_block, last_block)
-        blocks = self.req_to_blocks.get(request_id, [])
-        first_block = max(first_block, self._num_retired_blocks.get(request_id, 0))
-        last_block = min(last_block, len(blocks))
-        if first_block >= last_block:
-            return
-        removed: list[KVCacheBlock] = []
-        for i in range(last_block - 1, first_block - 1, -1):
-            if blocks[i].is_null:
-                continue
-            removed.append(blocks[i])
-            blocks[i] = self._null_block
-        if removed:
-            self._release_with_demote(request_id, removed)
-        self._num_retired_blocks[request_id] = last_block
-
-    # Mirrors MambaManager.remove_skipped_blocks in
-    # vllm.v1.core.single_type_kv_cache_manager (vLLM v0.34.0) for
-    # mamba_cache_mode == "align". Cannot call super() because it frees
-    # blocks[last_state_block_idx] inline.
-    def remove_skipped_blocks(
-        self,
-        request_id: str,
-        processed_computed_tokens: int,
-        num_prompt_tokens: int | None = None,
-    ) -> None:
-        if self.mamba_cache_mode != "align":
-            return super().remove_skipped_blocks(
-                request_id, processed_computed_tokens, num_prompt_tokens
-            )
-        SingleTypeKVCacheManager.remove_skipped_blocks(
-            self, request_id, processed_computed_tokens, num_prompt_tokens
-        )
-        last = self.last_state_block_idx.get(request_id)
-        if (
-            last is not None
-            and last < cdiv(processed_computed_tokens, self.block_size) - 1
-        ):
-            blocks = self.req_to_blocks[request_id]
-            if blocks[last] != self._null_block:
-                block = blocks[last]
-                blocks[last] = self._null_block
-                self._release_with_demote(request_id, [block])
+        self._record_own_checkpoints(request_id, before)
 
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
         self._live_from.pop(request_id, None)

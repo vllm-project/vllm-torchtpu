@@ -43,8 +43,10 @@ from tests.mamba_manager_test_utils import (
     make_kv_cache_manager,
     make_request,
 )
+from tests.model_features_test_utils import turn_on
 from vllm_torchtpu.additional_config_flags import PREFIX_DEMOTE_STALE_CHECKPOINT_KEY
 from vllm_torchtpu.core import prefix_cache_policy as policy
+from vllm_torchtpu.core.mamba_checkpoint_retention import RetainedCheckpointMambaSpec
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 from vllm_torchtpu.runner.kv_cache_manager import KVCacheManager as RunnerKVCacheManager
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
@@ -72,7 +74,7 @@ def test_upstream_sources_unchanged(name, fn):
     digest = hashlib.sha256(inspect.getsource(fn).encode("utf-8")).hexdigest()
     assert digest == PINNED_SOURCE_HASHES[name], (
         f"Upstream MambaManager.{name} has drifted; re-sync "
-        "src/vllm_torchtpu/core/prefix_cache_policy.py."
+        "src/vllm_torchtpu/core/mamba_release_hook.py."
     )
 
 
@@ -248,9 +250,8 @@ class TestPrefixCachePolicyHelpers:
         assert KVCacheSpecRegistry.get_uniform_type_base_spec(demote_spec) is MambaSpec
         assert KVCacheSpecRegistry.get_manager_class(stock_spec) is MambaManager
 
-    def test_runner_get_kv_cache_spec_wires_demote_spec_through_normalizer_and_groups(
-        self, demote_stale_registered
-    ):
+    @staticmethod
+    def _make_mamba_runner() -> tuple[MagicMock, MagicMock]:
         runner = MagicMock(spec=TPUModelRunner)
         runner.block_size = 16
         runner.kv_cache_dtype = torch.bfloat16
@@ -292,6 +293,12 @@ class TestPrefixCachePolicyHelpers:
             block_size=16,
             mamba_cache_mode="align",
         )
+        return runner, mamba_layer
+
+    def test_runner_get_kv_cache_spec_wires_demote_spec_through_normalizer_and_groups(
+        self, demote_stale_registered
+    ):
+        runner, mamba_layer = self._make_mamba_runner()
         with patch(
             "vllm_torchtpu.runner.kv_cache_manager.get_layers_from_vllm_config",
             return_value={"gdn_0": mamba_layer},
@@ -302,6 +309,24 @@ class TestPrefixCachePolicyHelpers:
         groups = kv_cache_planning.get_kv_cache_groups(runner.vllm_config, specs)
         assert len(groups) == 1
         assert type(groups[0].kv_cache_spec) is policy.DemoteStaleCheckpointMambaSpec
+
+    def test_runner_get_kv_cache_spec_keeps_retained_spec_over_demote_flag(
+        self, monkeypatch
+    ):
+        turn_on(monkeypatch, mamba_checkpoint_retention="own")
+        runner, mamba_layer = self._make_mamba_runner()
+        with (
+            patch(
+                "vllm_torchtpu.runner.kv_cache_manager.get_layers_from_vllm_config",
+                return_value={"gdn_0": mamba_layer},
+            ),
+            patch.object(policy.logger, "warning_once") as warn,
+        ):
+            specs = runner.kv_cache_manager.get_kv_cache_spec()
+
+        assert type(specs["gdn_0"]) is RetainedCheckpointMambaSpec
+        warn.assert_called_once()
+        assert warn.call_args.args[1] == "RetainedCheckpointMambaSpec"
 
 
 class TestDemoteStaleCheckpointMambaManager:
