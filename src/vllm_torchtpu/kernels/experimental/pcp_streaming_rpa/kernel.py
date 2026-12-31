@@ -51,6 +51,8 @@ PCP_STREAMING_RPA_LOCAL_COMPILE_TOKEN_MULTIPLE = 512
 TPU_HBM_ROW_TILE = 16
 ONLINE_STATE_PADDED_LANES = 128
 TPU_KV_DMA_ALIGNMENT = 128
+# Three-slot KV ring buffer; matches the slot indexing in _round_loop.
+KV_VMEM_BUFFER_SLOTS = 3
 KVLayout = batched_rpa_configs.KVLayout
 
 
@@ -2061,7 +2063,7 @@ def _pcp_streaming_attention_current_state_page_groups_multi_head_pallas_call(
     if kv_layout == KVLayout.SEQ_ALONG_LANE:
         packed_kv_groups = current_kv_local.shape[0]
         page_size = kv_cache_local.shape[-1]
-        kv_vmem_shape = (3, 1, *kv_cache_local.shape[2:])
+        kv_vmem_shape = (KV_VMEM_BUFFER_SLOTS, 1, *kv_cache_local.shape[2:])
         captured_kv_hbm_shape = (
             *current_kv_local.shape[:-1],
             local_tokens * pcp_size,
@@ -2070,7 +2072,14 @@ def _pcp_streaming_attention_current_state_page_groups_multi_head_pallas_call(
         packed_kv_groups = current_kv_local.shape[1]
         kv_packing = current_kv_local.shape[2]
         page_size = kv_cache_local.shape[2]
-        kv_vmem_shape = (3, 1, page_size, packed_kv_groups, kv_packing, head_dim)
+        kv_vmem_shape = (
+            KV_VMEM_BUFFER_SLOTS,
+            1,
+            page_size,
+            packed_kv_groups,
+            kv_packing,
+            head_dim,
+        )
         captured_kv_hbm_shape = (
             local_tokens * pcp_size,
             *current_kv_local.shape[1:],
@@ -2209,12 +2218,19 @@ def _pcp_streaming_attention_history_output_page_groups_multi_head_pallas_call(
     if kv_layout == KVLayout.SEQ_ALONG_LANE:
         page_size = kv_cache_local.shape[-1]
         packed_kv_groups = kv_cache_local.shape[2]
-        kv_vmem_shape = (3, 1, *kv_cache_local.shape[2:])
+        kv_vmem_shape = (KV_VMEM_BUFFER_SLOTS, 1, *kv_cache_local.shape[2:])
     else:
         page_size = kv_cache_local.shape[2]
         packed_kv_groups = kv_cache_local.shape[3]
         kv_packing = kv_cache_local.shape[4]
-        kv_vmem_shape = (3, 1, page_size, packed_kv_groups, kv_packing, head_dim)
+        kv_vmem_shape = (
+            KV_VMEM_BUFFER_SLOTS,
+            1,
+            page_size,
+            packed_kv_groups,
+            kv_packing,
+            head_dim,
+        )
     num_tiles = tile_plan.shape[0]
     max_page_groups = num_tiles * block_tables.shape[1]
     num_lanes = 1

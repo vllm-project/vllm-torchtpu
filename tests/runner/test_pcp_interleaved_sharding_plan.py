@@ -1305,7 +1305,10 @@ def test_pcp_streaming_hbm_reserve_bytes(monkeypatch):
 
     # (2 KQ, 16 V) over PCP=4 replicates KQ (local 1 KQ, 4 V -> 768 * 4 = 3072 > 2560)
     # and has a 512-wide V shard (< 8 * 128), so unified Z allocates 4 * 8 * 128 = 4096.
-    from vllm_torchtpu.kernels.experimental.gdn_pcp_fused import TPU_TILE_ROWS
+    from vllm_torchtpu.kernels.experimental.gdn_pcp_fused import (
+        TPU_TILE_COLUMNS,
+        TPU_TILE_ROWS,
+    )
 
     gdn = SimpleNamespace(
         tp_head_geometry=derive_gdn_head_geometry(4, 32, 2),
@@ -1337,4 +1340,29 @@ def test_pcp_streaming_hbm_reserve_bytes(monkeypatch):
                 mk_runner(streaming, [256, 512], n=256)
             )
             == expected_gdn
+        )
+
+    # Wide PCP-local V shards span multiple 8x128 Z tiles (1536 and 2048 -> 2 tiles).
+    for total_v_heads, expected_tiles in ((48, 2), (64, 2)):
+        gdn_layers["gdn"] = SimpleNamespace(
+            tp_head_geometry=derive_gdn_head_geometry(4, total_v_heads, 1),
+            head_k_dim=128,
+            head_v_dim=128,
+            conv_kernel_size=4,
+            get_state_dtype=lambda: (torch.float32, torch.bfloat16),
+        )
+        local_v = total_v_heads // 4
+        wide_conv_dim = 2 * 1 * 128 + local_v * 128
+        wide_tp_v_dim = total_v_heads * 128
+        wide_z_dim = 4 * expected_tiles * TPU_TILE_ROWS * TPU_TILE_COLUMNS
+        wide_state_per_seq = local_v * 128 * 128 * 2 + 3 * wide_conv_dim * 4
+        expected_wide = (
+            512 * (4 * wide_conv_dim + 2 * wide_tp_v_dim + wide_z_dim) * 2
+            + 2 * 256 * wide_state_per_seq
+        )
+        assert (
+            TPUModelRunner.pcp_streaming_hbm_reserve_bytes(
+                mk_runner(streaming, [256, 512], n=256)
+            )
+            == expected_wide
         )
