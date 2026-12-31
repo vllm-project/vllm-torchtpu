@@ -15,7 +15,7 @@
 #          rank, full output; scored on SYS_CHIPS (default 12: one P host, D v7x-16) (not gated)
 # D_ADDR_GLOB may list several D's globs (3 P hosts for 2 D). Each D then gets its own proxy, client and
 # equal share of the P ranks, and its phases run side by side in $OUT/d<i>: one proxy process fills
-# 80-90% of a core per D. SYS_USERS, SYS_SLOTS and SYS_CHIPS are per D.
+# 80-90% of a core per D. SYS_USERS, SYS_SLOTS and SYS_CHIPS are per D. SYS_USERS="A B" gives each D its own count.
 # Every exit writes $OUT/done, which ends D's hold (d_ep8.sh). The proxy runs here, next to P.
 set -uo pipefail
 W=/workspace/vllm-torchtpu
@@ -166,6 +166,7 @@ run_phases() {  # run_phases <i>: every phase on D <i>, through a proxy on port 
   local hosts n root=$OUT; read -ra hosts <<< "$P_HOSTS"
   read -r D_IP D_PORT D_DP <<< "${D_ADDRS[$1]}"; PORT=$(( 8000 + $1 ))
   if (( K_D > 1 )); then
+    local users; read -ra users <<< "${SYS_USERS:-570}"; SYS_USERS=${users[$1]:-${users[0]}}
     n=$(( ${#hosts[@]} * 8 / K_D )); P_RANKS="$(( $1 * n )) $n" OUT=$OUT/d$1; mkdir -p "$OUT"
   fi
   n=${P_RANKS:-0}; P1=${hosts[$(( ${n%% *} / 8 ))]}  # this D's first P host: its /metrics feeds the reports

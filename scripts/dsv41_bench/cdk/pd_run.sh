@@ -144,7 +144,7 @@ for i in "${!peers[@]}"; do
 done
 PP=$(ready "$P_JOB")
 submit "$PP/inbox" "$name-p" "P_TRACE_AT=${P_TRACE_AT:-} D_TRACE_AT=${D_TRACE_AT:-} API_SERVERS=${P_API_SERVERS:-8} API_TIMING=${API_TIMING:-0} AGENTX_SECONDS=$AGENTX_SECONDS P_USERS=$P_USERS PHASES='$PHASES' \
-P_SERVE=$(( 1 - CLIENT_POD )) D_LATE=${D_LATE:-1} D_AFFINITY=${D_AFFINITY:-1} BACKEND_KEEPALIVE=${BACKEND_KEEPALIVE:-0} SYS_USERS=$SYS_USERS SYS_SLOTS=$SYS_SLOTS SYS_CHIPS=${SYS_CHIPS:-$(( (4 * K_P + D_CHIPS * K_D) / K_D ))} P_RANKS='${P_RANKS:-}' P_PEER_GLOBS='$peer_globs' \
+P_SERVE=$(( 1 - CLIENT_POD )) D_LATE=${D_LATE:-1} D_AFFINITY=${D_AFFINITY:-1} BACKEND_KEEPALIVE=${BACKEND_KEEPALIVE:-0} SYS_USERS='$SYS_USERS' SYS_SLOTS=$SYS_SLOTS SYS_CHIPS=${SYS_CHIPS:-$(( (4 * K_P + D_CHIPS * K_D) / K_D ))} P_RANKS='${P_RANKS:-}' P_PEER_GLOBS='$peer_globs' \
 D_ADDR_GLOB='$d_globs' bash scripts/dsv41_bench/probes/p_task.sh"
 log "queued; P and D start within ~25 min, then $PHASES"
 for _ in $(seq 1800); do  # <= 5 h
