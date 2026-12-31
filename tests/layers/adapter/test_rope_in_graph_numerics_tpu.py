@@ -280,7 +280,9 @@ def test_in_graph_cos_sin_matches_cpu_reference_table_on_tpu(
     ):
         mismatch = float((ingraph_bf16 != ref_table.to(torch.bfloat16)).float().mean())
         max_abs = float((ingraph_bf16.float() - ref_table).abs().max())
-        assert mismatch < 1e-4, f"{name} ({label}): bf16 mismatch {mismatch:.6g} >= 1e-4"
+        assert mismatch < 1e-4, (
+            f"{name} ({label}): bf16 mismatch {mismatch:.6g} >= 1e-4"
+        )
         assert max_abs <= bound, (
             f"{name} ({label}): max abs diff {max_abs:.6g} > {bound:.6g}"
         )
