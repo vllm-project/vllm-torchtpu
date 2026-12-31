@@ -48,7 +48,7 @@ shared with a server without one.
 | `TPUModelRunner.capture_model`, before the stock precompile | `bind_and_warmup(runner)`: checks the bind-time `requires` keys, binds the program to the KV cache, compiles one step per bucket, agrees on the bucket set across the TP group, gives the program the drafter (`attach_draft`, if it has one and the runner has a drafter) and runs each bucket over the runner's shapes. A decline here (`detach_draft` is called) leaves a declined driver. |
 | `TPUWorker.compile_or_warm_up_model`, after `capture_model` | `on_warmup_done(runner)`: calls the program's optional `on_warmup_done()` once per bind and resets the step-mix stats. |
 | `TPUModelRunner.forward_model` | `try_forward(runner, ctx)`: the program's `decide` routes the step; a taken step returns what the stock model would, and both go through the same output handling. Steps with input embeddings, intermediate tensors or model-adapter kwargs take the stock forward. |
-| `TPUWorker.apply_converted_weights`, `TPUWorker.init_weight_transfer_engine` | `guard_weight_update(runner)`: raises `MegakernelUnsupported("weight_update")` while a megakernel serves, since its packed weights would go stale. |
+| `TPUWorker.apply_converted_weights`, `TPUWorker.init_weight_transfer_engine`, `TPUModelRunner.reload_weights` (`TPUWorker.reload_weights` delegates to it) | `guard_weight_update(runner)`: raises `MegakernelUnsupported("weight_update")` while a megakernel serves, since its packed weights would go stale. |
 
 A runner subclass that overrides `forward_model` never reaches `try_forward`,
 so `TPUModelRunner.megakernel_forward` is false for it and the megakernel
