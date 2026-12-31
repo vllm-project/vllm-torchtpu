@@ -149,7 +149,7 @@ def maybe_attach_block_hashes(
             "(registered=%r); falling back to EngineCore hashing",
             FRONTEND_BLOCK_HASH_KEY,
             engine,
-            sorted(hashers),
+            tuple(sorted(hashers)),
         )
         return request
     if request.block_hashes is not None or request.prompt_token_ids is None:

@@ -310,10 +310,16 @@ class TestFrontendBlockHash:
         self, engine: bytes | None, monkeypatch: pytest.MonkeyPatch
     ):
         warnings: list[tuple[object, ...]] = []
+
+        def _warning_once(*args: object) -> None:
+            # Mirror vLLM's lru_cache-backed warning_once requiring hashable args.
+            hash(args)
+            warnings.append(args)
+
         monkeypatch.setattr(
             frontend_block_hash,
             "logger",
-            SimpleNamespace(warning_once=lambda *args: warnings.append(args)),
+            SimpleNamespace(warning_once=_warning_once),
         )
         eng0 = (0).to_bytes(2, "little")
         eng1 = (1).to_bytes(2, "little")
@@ -331,4 +337,4 @@ class TestFrontendBlockHash:
         assert len(warnings) == 1
         assert FRONTEND_BLOCK_HASH_KEY in warnings[0]
         assert engine in warnings[0]
-        assert [eng0, eng1] in warnings[0]
+        assert (eng0, eng1) in warnings[0]
