@@ -9423,7 +9423,7 @@ class TPUModelRunner(GPUModelRunner):
                 # through the real two-phase spec-decode path.
                 self._warmup_spec_decode()
                 if self._adaptive_verification is not None:
-                    self._init_adaptive_verification()
+                    spec_warmup.init_adaptive_verification(self)
             if not model_precompiled:
                 with self._precompile_timed("model hooks"):
                     model_hooks(self).precompile(self)
@@ -9871,9 +9871,6 @@ class TPUModelRunner(GPUModelRunner):
 
     def _spec_warmup_bucket_grid(self, mixed: bool) -> list[int]:
         return spec_warmup.spec_warmup_bucket_grid(self, mixed)
-
-    def _init_adaptive_verification(self) -> None:
-        spec_warmup.init_adaptive_verification(self)
 
     def _adaptive_verification_profile_plan(
         self, max_num_reqs: int
