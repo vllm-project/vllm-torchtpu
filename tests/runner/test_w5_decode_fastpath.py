@@ -75,6 +75,7 @@ from vllm_torchtpu.runner.tpu_runner import (  # noqa: E402
     FusedPostHead,
     TPUModelRunner,
     _fused_post_over_cap,
+    _verify_bonus_rows,
     _verify_target_rows,
 )
 from vllm_torchtpu.runner.tpu_runner_async_output import (  # noqa: E402
@@ -1174,3 +1175,14 @@ def test_verify_target_rows_trims_only_bucket_padding(monkeypatch):
     assert _verify_target_rows(64, 10, 5, 8) == 56  # rounded up to TP blocks
     # 8 live rows: below the row split's minimum, the bucket stays whole.
     assert _verify_target_rows(64, 1, 7, 8) == 64
+
+
+def test_verify_bonus_rows_keep_the_requests_a_bucket_holds():
+    """Bonus rows: the requests the token bucket can hold (k + 1 tokens
+    each), whole TP blocks, never more than the padded requests."""
+    assert _verify_bonus_rows(32, 192, 7, 8) == 24  # <= 24 requests in 192 tokens
+    assert _verify_bonus_rows(56, 320, 7, 8) == 40
+    assert _verify_bonus_rows(56, 384, 7, 8) == 48
+    assert _verify_bonus_rows(56, 448, 7, 8) == 56
+    assert _verify_bonus_rows(32, 160, 7, 8) == 24  # 20 requests, rounded up
+    assert _verify_bonus_rows(56, 416, 7, 8) == 56  # 52 requests -> 56

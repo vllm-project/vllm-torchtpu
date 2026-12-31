@@ -891,6 +891,12 @@ def _random_rejection_sample_with_segment_impl(
             # Bonus tokens sampled on the row blocks (model_plan
             # spec_verify_bonus_rows, or the keyed verify's bonus_rows_split).
             bonus_token_ids = split_rows[4]
+            if bonus_token_ids.shape[0] < batch_size:
+                # Leading bonus blocks only (`_keyed_bonus_block`): the
+                # rest are padding requests', given token 0.
+                bonus_token_ids = torch.nn.functional.pad(
+                    bonus_token_ids, (0, batch_size - bonus_token_ids.shape[0])
+                )
     elif target_logits_split or bonus_rows is not None:
         raise ValueError("target_logits_split needs the verify rows split")
     elif bonus_block is not None:
@@ -2748,7 +2754,11 @@ def _keyed_bonus_block(
     row), so each row gets the uniforms, params and logits the unsplit
     `sample_bonus` gives it; every op of `sample_bonus` is per row. With
     ``logits_block`` ``bonus_logits`` already is the block ``[reqs / tp,
-    vocab]`` (model_plan spec_verify_row_scoped_logits)."""
+    vocab]`` (model_plan spec_verify_row_scoped_logits), or a block of
+    ``live < reqs / tp`` rows of the leading ``live * tp`` requests (the
+    others padding requests'): then the block is block ``rank`` of those
+    requests, sampled padded back to ``reqs / tp`` rows (the same program
+    shape) and its ``[live]`` tokens returned."""
     num_reqs = req_temperatures.shape[0]
     if rank is None or num_reqs % tp != 0:
         raise ValueError(
@@ -2756,6 +2766,19 @@ def _keyed_bonus_block(
             f"that divide over {tp} ranks"
         )
     per_rank = num_reqs // tp
+    if logits_block and bonus_logits.shape[0] < per_rank:
+        return _keyed_bonus_block_leading(
+            bonus_logits,
+            req_temperatures,
+            req_top_k,
+            req_top_p,
+            rng_counter,
+            rank,
+            tp,
+            topk_candidates,
+            apply_topk_topp,
+            apply_top_k,
+        )
     if logits_block:
         if bonus_logits.shape[0] != per_rank:
             raise ValueError("a bonus logits block must hold reqs / tp rows")
@@ -2781,6 +2804,53 @@ def _keyed_bonus_block(
             apply_top_k,
         )
     return tokens.view(-1).to(torch.int32)
+
+
+def _keyed_bonus_block_leading(
+    bonus_logits: torch.Tensor,
+    req_temperatures: torch.Tensor,
+    req_top_k: torch.Tensor,
+    req_top_p: torch.Tensor,
+    rng_counter: torch.Tensor,
+    rank: torch.Tensor,
+    tp: int,
+    topk_candidates: int,
+    apply_topk_topp: bool,
+    apply_top_k: bool,
+) -> torch.Tensor:
+    """`_keyed_bonus_block` of a ``[live, vocab]`` block: rank ``rank``'s
+    ``live`` requests of the leading ``live * tp``. Rows go in padded to
+    ``reqs / tp`` (logits 0, the block's first row's key and params), the
+    program shape of the full block; the ``[live]`` real tokens come out."""
+    live = bonus_logits.shape[0]
+    num_reqs = req_temperatures.shape[0]
+    per_rank = num_reqs // tp
+    lead = live * tp
+    if lead > num_reqs:
+        raise ValueError(f"{live} bonus rows a rank exceed {num_reqs} requests")
+
+    def block(x: torch.Tensor) -> torch.Tensor:
+        b = _rank_rows(x[:lead], rank, live)
+        return torch.cat([b, b[:1].expand(per_rank - live, *b.shape[1:])])
+
+    keys = block(stream_keys(rng_counter, num_reqs, STREAM_BONUS))
+    temperatures = block(req_temperatures)
+    top_p = block(req_top_p)
+    logits = torch.nn.functional.pad(bonus_logits, (0, 0, 0, per_rank - live))
+    if _bonus_vmem_applies(logits, temperatures, topk_candidates, apply_top_k):
+        tokens = sample_bonus_vmem(logits, temperatures, keys, top_p, apply_topk_topp)
+    else:
+        tokens = sample_bonus(
+            logits,
+            temperatures,
+            keyed_uniform(keys, bonus_logits.shape[-1]),
+            block(req_top_k),
+            top_p,
+            topk_candidates,
+            apply_topk_topp,
+            apply_top_k,
+        )
+    return tokens.view(-1)[:live].to(torch.int32)
 
 
 random_rejection_sample_keyed = helper_compile("random_rejection_sample_keyed")(

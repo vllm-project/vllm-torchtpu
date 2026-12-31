@@ -950,6 +950,18 @@ def _verify_target_rows(rows: int, num_reqs: int, k: int, tp: int) -> int:
     return live
 
 
+def _verify_bonus_rows(num_reqs: int, rows: int, k: int, tp: int) -> int:
+    """The leading bonus rows (one per padded request) of a split verify
+    whose ``rows`` target rows fill a token bucket: the requests it can
+    hold, rounded up to whole row-split blocks of ``tp``; ``num_reqs`` when
+    that is no fewer. The rest are padding requests'. Each request takes
+    ``k + 1`` of the bucket's tokens: the fused post program only takes
+    steps whose every request has ``k`` drafts (`_fused_post_reject`,
+    "draft_len"); with shorter drafts more requests would fit."""
+    live = -(-min(num_reqs, rows // (k + 1)) // tp) * tp
+    return min(live, num_reqs)
+
+
 def _fused_post_over_cap(num_reqs: int, k: int) -> bool:
     """Whether a decode step of `num_reqs` requests at `k` drafts is past
     TPU_SPEC_FUSED_POST_BACKBONE_MAX_TOKENS (0: no cap)."""
@@ -7307,21 +7319,33 @@ class TPUModelRunner(GPUModelRunner):
         if split_head != bool(row_split):
             raise ValueError("the split verify head needs the keyed row split")
         if split_head:
+            tp = int(row_split[1])
+            bucket_rows = target_logits_indices.shape[0]
             live = _verify_target_rows(
-                target_logits_indices.shape[0],
-                bonus_logits_indices.shape[0],
-                max_draft_tokens,
-                int(row_split[1]),
+                bucket_rows, bonus_logits_indices.shape[0], max_draft_tokens, tp
             )
             target_logits_indices = target_logits_indices[:live]
             draft_token_ids = draft_token_ids[:live]
             segment_ids = segment_ids[:live]
             group_indices = group_indices[:live]
+            head_bonus = bonus_logits_indices
+            if split_bonus and row_split[3]:
+                # Rows-scoped bonus blocks: send only the requests the
+                # bucket can hold; the keyed bonus sample pads each block
+                # back (`_keyed_bonus_block`).
+                head_bonus = bonus_logits_indices[
+                    : _verify_bonus_rows(
+                        bonus_logits_indices.shape[0],
+                        bucket_rows,
+                        max_draft_tokens,
+                        tp,
+                    )
+                ]
             bonus_logits, target_logits = self._fused_post_split_head(
                 self,
                 hidden_states,
                 logits_indices,
-                bonus_logits_indices,
+                head_bonus,
                 target_logits_indices,
                 split_bonus,
             )
