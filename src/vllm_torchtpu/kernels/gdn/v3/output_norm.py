@@ -34,24 +34,45 @@ _MAX_ROWS = 1024
 
 def _kernel(scalars_ref, o_ref, *refs, eps, rows, first_row):
     *below_ref, gate_ref, weight_ref, out_ref = refs
-    row = (
-        first_row
-        + pl.program_id(0) * rows
-        + jax.lax.broadcasted_iota(jnp.int32, o_ref.shape, 0)
-    )
-    x = o_ref[...]
-    if below_ref:
-        x = jnp.where(row < scalars_ref[1], below_ref[0][...], x)
-    x = x.astype(jnp.float32)
-    # Rows past the step's tokens hold whatever the buffer held.
-    valid = row < scalars_ref[0]
-    x = jnp.where(valid, x, 0.0)
-    x = x * jax.lax.rsqrt(jnp.mean(x * x, axis=-1, keepdims=True) + eps)
-    normed = (x * weight_ref[...]).astype(out_ref.dtype).astype(jnp.float32)
+    total = scalars_ref[0]
+    below_end = scalars_ref[1] if below_ref else 0
+    start = first_row + pl.program_id(0) * rows
+    num_heads, head_dim = o_ref.shape[1:]
+
+    def norm(x, gate):
+        x = x * jax.lax.rsqrt(jnp.mean(x * x, axis=-1, keepdims=True) + eps)
+        normed = (x * weight_ref[...]).astype(out_ref.dtype).astype(jnp.float32)
+        return (normed * jax.nn.sigmoid(gate)).astype(out_ref.dtype)
+
     # The gate comes in [rows, H * V] blocks, the layout its projection writes.
-    gate = gate_ref[...].reshape(x.shape).astype(jnp.float32)
-    gate = jnp.where(valid, gate, 0.0)
-    out_ref[...] = (normed * jax.nn.sigmoid(gate)).astype(out_ref.dtype)
+    def gate():
+        return gate_ref[...].reshape(rows, num_heads, head_dim).astype(jnp.float32)
+
+    @pl.when(jnp.logical_and(start + rows <= total, below_end <= start))
+    def _():
+        out_ref[...] = norm(o_ref[...].astype(jnp.float32), gate())
+
+    @pl.when(
+        jnp.logical_and(
+            start < total, jnp.logical_or(total < start + rows, start < below_end)
+        )
+    )
+    def _():
+        row = start + jax.lax.broadcasted_iota(jnp.int32, o_ref.shape, 0)
+        x = o_ref[...]
+        if below_ref:
+            x = jnp.where(row < below_end, below_ref[0][...], x)
+        x = x.astype(jnp.float32)
+        # Rows past the step's tokens hold whatever the buffer held.
+        valid = row < total
+        x = jnp.where(valid, x, 0.0)
+        out_ref[...] = norm(x, jnp.where(valid, gate(), 0.0))
+
+    @pl.when(total <= start)
+    def _():
+        # A block of rows past the tokens: what the masked math gives a zero row.
+        zeros = jnp.zeros((1, num_heads, head_dim), jnp.float32)
+        out_ref[...] = jnp.broadcast_to(norm(zeros, zeros), out_ref.shape)
 
 
 def gated_output_norm(

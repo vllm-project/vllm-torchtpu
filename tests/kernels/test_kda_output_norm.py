@@ -28,6 +28,8 @@ class KdaOutputNormTest(parameterized.TestCase):
     @parameterized.named_parameters(
         # GLM-5.3-Flash TP8, a full 8192-token step with a padded tail.
         dict(testcase_name="glm53_tp8", num_tokens=8192, heads=8, dim=128, total=8000),
+        # Whole blocks past the tokens.
+        dict(testcase_name="short_step", num_tokens=8192, heads=8, dim=128, total=4000),
         # Fewer heads than a sublane tile (Kimi-Linear at TP8).
         dict(testcase_name="four_heads", num_tokens=8192, heads=4, dim=128, total=8192),
         # Fewer rows than one block, and a wide value head (OLMo 3.5).
