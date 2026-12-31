@@ -265,3 +265,91 @@ def test_spec_kv_fence_runs_after_drafter_before_connector_save(is_async):
     assert output.sampled_token_ids == [[7]]
     expected = ["draft", "fence", "rearm"] if is_async else ["draft", "rearm"]
     assert events == expected + ["save", "poll", "clear"]
+
+
+def test_finish_forward_runs_once_after_d2h_before_modify_prev_and_poll():
+    """`sample_tokens` calls `KVConnectorBase_V1.finish_forward` once after
+    sampling/D2H dispatch and before `_modify_prev_results`, save, and poll."""
+    events: list[str] = []
+    runner = _fake_runner(None, True, False, lambda **_kw: None)
+    runner._modify_prev_results = lambda: events.append("modify_prev")
+    connector = _recording_connector(events)
+
+    def finish_forward():
+        assert connector.metadata_bound, "finish_forward after the metadata clear"
+        events.append("finish_forward")
+
+    connector.finish_forward.side_effect = finish_forward
+
+    def host_copy(chunks, lengths, **kwargs):
+        events.append("d2h")
+        return _host_copy_state(chunks, lengths, **kwargs)
+
+    with (
+        patch(
+            "vllm_torchtpu.runner.tpu_runner.has_kv_transfer_group",
+            return_value=True,
+        ),
+        patch(
+            "vllm_torchtpu.runner.tpu_runner.get_kv_transfer_group",
+            return_value=connector,
+        ),
+        patch.object(AsyncTPUCopyState, "from_device_chunks", side_effect=host_copy),
+    ):
+        output = TPUModelRunner.sample_tokens(runner, None)
+
+    output.get_output()
+    assert events == [
+        "d2h",
+        "finish_forward",
+        "modify_prev",
+        "save",
+        "poll",
+        "clear",
+    ]
+
+
+def test_finish_forward_runs_once_on_no_forward_and_pp_intermediate_steps():
+    """No-forward and PP intermediate-stage steps invoke `finish_forward` once
+    before polling results and clearing connector metadata."""
+    events: list[str] = []
+    runner = _fake_runner(None, True, False, lambda **_kw: None)
+    scheduler_output = runner.execute_model_state.scheduler_output
+    runner.maybe_setup_kv_connector = lambda *_args, **_kw: events.append("setup")
+    connector = _recording_connector(events)
+
+    def finish_forward():
+        assert connector.metadata_bound, "finish_forward after the metadata clear"
+        events.append("finish_forward")
+
+    connector.finish_forward.side_effect = finish_forward
+
+    with (
+        patch(
+            "vllm_torchtpu.runner.tpu_runner.has_kv_transfer_group",
+            return_value=True,
+        ),
+        patch(
+            "vllm_torchtpu.runner.tpu_runner.get_kv_transfer_group",
+            return_value=connector,
+        ),
+    ):
+        TPUModelRunner.kv_connector_no_forward(runner, scheduler_output, None)
+    assert events == ["setup", "finish_forward", "poll", "clear"]
+
+    events.clear()
+    connector.metadata_bound = True
+    runner._pp_pending_scheduler_output = scheduler_output
+    runner._pp_pending_kv_save_nan_check = None
+    with (
+        patch(
+            "vllm_torchtpu.runner.tpu_runner.has_kv_transfer_group",
+            return_value=True,
+        ),
+        patch(
+            "vllm_torchtpu.runner.tpu_runner.get_kv_transfer_group",
+            return_value=connector,
+        ),
+    ):
+        TPUModelRunner._sample_tokens_pp_intermediate_stage(runner)
+    assert events == ["finish_forward", "save", "poll", "clear"]

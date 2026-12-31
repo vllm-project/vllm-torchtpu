@@ -209,6 +209,9 @@ def test_runner_execute_model_and_sample_tokens_forward_step_nan_check(
         needs_kv_save_nan_check = True
         snapshot = None
 
+        def finish_forward(self):
+            pass
+
         def wait_for_save(self, nan_check=None):
             self.snapshot = nan_check
 

@@ -1681,6 +1681,8 @@ class TPUModelRunner(GPUModelRunner):
         self.maybe_setup_kv_connector(
             scheduler_output, wait_for_completion=dist_utils.get_raiden_inline_load()
         )
+        if has_kv_transfer_group():
+            get_kv_transfer_group().finish_forward()
         kv_connector_output = self._build_kv_connector_output(scheduler_output)
         if kv_connector_output is None:
             return EMPTY_MODEL_RUNNER_OUTPUT
@@ -6762,6 +6764,8 @@ class TPUModelRunner(GPUModelRunner):
                 self.input_batch.num_computed_tokens_cpu[: len(req_ids)],
             )
 
+        if has_kv_transfer_group():
+            get_kv_transfer_group().finish_forward()
         if self.scheduler_config.async_scheduling:
             self._modify_prev_results()
 
@@ -10328,6 +10332,8 @@ class TPUModelRunner(GPUModelRunner):
         self._pp_pending_kv_save_nan_check = None
         if scheduler_output is None:
             return EMPTY_MODEL_RUNNER_OUTPUT
+        if has_kv_transfer_group():
+            get_kv_transfer_group().finish_forward()
         self.maybe_wait_for_kv_save(nan_check)
         kv_connector_output = self._build_kv_connector_output(scheduler_output)
         if kv_connector_output is None:
