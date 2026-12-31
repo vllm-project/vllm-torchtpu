@@ -1844,6 +1844,7 @@ def sparse_mla_from_gathered_kv(
     *,
     sparsecore_gather_ring: bool = True,
     tune_glm52: bool = False,
+    preserve_q: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Cycle-1 Bank A sparse MLA consuming Cycle-0's HBM-cached gathered KV."""
     lkv_dim, rope_dim = ql_nope.shape[-1], q_pe.shape[-1]
@@ -1952,6 +1953,7 @@ def sparse_mla_from_gathered_kv(
                 k_scale=dequant_scale,
                 return_lse=True,
                 cache_layout=cache_layout,
+                preserve_q=preserve_q,
                 **chunk_kwargs,
                 **split_kwargs,
             ),
@@ -2243,6 +2245,7 @@ def sparse_mla_from_gathered_kv_slot(
     *,
     sparsecore_gather_ring: bool = True,
     tune_glm52: bool = False,
+    preserve_q: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Cycle-1 Bank A sparse MLA reading directly from a persistent HBM slot."""
     lkv_dim, rope_dim = ql_nope.shape[-1], q_pe.shape[-1]
@@ -2310,6 +2313,7 @@ def sparse_mla_from_gathered_kv_slot(
                 return_lse=True,
                 cache_layout=cache_layout,
                 kv_token_offset=kv_token_offset,
+                preserve_q=preserve_q,
                 **chunk_kwargs,
                 **split_kwargs,
             ),

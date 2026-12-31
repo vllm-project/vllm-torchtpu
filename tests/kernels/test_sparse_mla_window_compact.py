@@ -793,3 +793,77 @@ def test_fused_swa128_pallas_prior_tpu_parity_and_hlo() -> None:
     assert "compact_swa128_prior_pallas" in hlo_text
     out = compiled(cache, q, qr, x, xr, seq, table, prior_out, prior_lse)
     assert np.isfinite(np.asarray(out, dtype=np.float32)).all()
+
+
+@pytest.mark.tpu_test
+def test_sparse_attention_from_gathered_kv_preserve_q_tpu() -> None:
+    """Verify preserve_q=True matches preserve_q=False bit-for-bit without
+    inserting an HBM copy on q when q has a downstream consumer."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("requires TPU backend")
+    from vllm_torchtpu.kernels.mla.sparse import kernel as sparse_mla_kernel
+
+    rng = np.random.default_rng(8501)
+    tokens, topk, chunk = 256, 512, 128
+    q_nope = jnp.asarray(rng.standard_normal((tokens, H, D)), dtype=BF16)
+    q_pe = jnp.asarray(rng.standard_normal((tokens, H, R)), dtype=BF16)
+    # Use finite FP8 bytes (< 0x70) packed as uint32 so scores stay finite.
+    g_nope = tuple(
+        jnp.asarray(
+            rng.integers(0, 0x70, size=(chunk, topk, 512), dtype=np.uint8).view(
+                np.uint32
+            )
+        )
+        for _ in range(tokens // chunk)
+    )
+    g_rope = tuple(
+        jnp.asarray(
+            rng.integers(0, 0x70, size=(chunk, topk // 4, 512), dtype=np.uint8).view(
+                np.uint32
+            )
+        )
+        for _ in range(tokens // chunk)
+    )
+    kv_lens = jnp.full((tokens,), 256, dtype=jnp.int32)
+    cu_q_lens = jnp.array([0, tokens], dtype=jnp.int32)
+    dist = jnp.array([0, 0, 1], dtype=jnp.int32)
+
+    def _run(preserve_q: bool):
+        def _fn(qn, qr, gn, gr, lens, cu, d):
+            out, lse = sparse_mla_kernel.sparse_attention_from_gathered_kv(
+                qn,
+                gn,
+                gr,
+                lens,
+                cu,
+                d,
+                sm_scale=SCALE,
+                gather_and_attention_chunk_size=chunk,
+                attention_kernel_batch_size=8,
+                return_lse=True,
+                cache_layout=sparse_mla_kernel.SPARSECORE_UNIFIED_CACHE_LAYOUT,
+                q_pe=qr,
+                lse_lane_dense=True,
+                preserve_q=preserve_q,
+            )
+            return out, lse, jnp.sum(qn.astype(jnp.float32))
+
+        return jax.jit(_fn)
+
+    ref_out, ref_lse, ref_q_sum = _run(False)(
+        q_nope, q_pe, g_nope, g_rope, kv_lens, cu_q_lens, dist
+    )
+    fn_pq = _run(True)
+    compiled_pq = fn_pq.lower(
+        q_nope, q_pe, g_nope, g_rope, kv_lens, cu_q_lens, dist
+    ).compile()
+    got_out, got_lse, got_q_sum = compiled_pq(
+        q_nope, q_pe, g_nope, g_rope, kv_lens, cu_q_lens, dist
+    )
+    np.testing.assert_array_equal(np.asarray(got_out), np.asarray(ref_out))
+    np.testing.assert_array_equal(np.asarray(got_lse), np.asarray(ref_lse))
+    np.testing.assert_array_equal(np.asarray(got_q_sum), np.asarray(ref_q_sum))
+    hlo_text = compiled_pq.as_text()
+    assert "-pq0" in hlo_text and "-pq1" in hlo_text
+    assert f"bf16[{tokens},{H},{D}]" in hlo_text
+    assert f"bf16[{tokens},{H},{D}]" + "{2,1,0:T(8,128)(2,1)} copy(" not in hlo_text

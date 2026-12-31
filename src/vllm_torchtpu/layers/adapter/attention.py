@@ -3321,6 +3321,7 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                 k_scale=k_scale,
                 sparsecore_gather_ring=gather_ring,
                 tune_glm52=tune_glm52,
+                preserve_q=self.dcp_size == 1,
             )
 
         u_op = pallas.jax_op(
@@ -3615,6 +3616,7 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                 k_scale=k_scale,
                 sparsecore_gather_ring=gather_ring,
                 tune_glm52=tune_glm52,
+                preserve_q=self.dcp_size == 1,
             )
 
         if num_slot_chunks == 1:
