@@ -167,3 +167,34 @@ def test_project_rows_into_one_buffer_matches_whole(rows, chunks):
         rtol=0,
         atol=0,
     )
+
+
+@pytest.mark.parametrize("chunks", [2, 4, 8])
+def test_project_rows_into_one_buffer_overwrites_every_row(chunks):
+    import torch
+
+    x = torch.randn(64, 32, generator=torch.Generator().manual_seed(0))
+    weight = torch.randn(32, 16, generator=torch.Generator().manual_seed(1))
+
+    def project(part):
+        return part @ weight
+
+    def nan_rows(first, repeats):
+        return torch.full((repeats * first.shape[0], *first.shape[1:]), torch.nan)
+
+    torch.testing.assert_close(
+        rc.project_rows_into_one_buffer(project, x, chunks, nan_rows),
+        project(x),
+        rtol=0,
+        atol=0,
+    )
+
+
+def test_project_rows_into_one_buffer_needs_equal_chunks_for_new_rows():
+    import torch
+
+    def nan_rows(first, repeats):
+        return torch.full((repeats * first.shape[0], *first.shape[1:]), torch.nan)
+
+    with pytest.raises(ValueError, match="equal chunks"):
+        rc.project_rows_into_one_buffer(lambda p: p, torch.zeros(6, 4), 4, nan_rows)

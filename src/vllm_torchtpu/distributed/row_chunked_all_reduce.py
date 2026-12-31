@@ -97,19 +97,32 @@ def project_in_row_chunks(
 
 
 def project_rows_into_one_buffer(
-    project: Callable[[torch.Tensor], torch.Tensor], x: torch.Tensor, chunks: int
+    project: Callable[[torch.Tensor], torch.Tensor],
+    x: torch.Tensor,
+    chunks: int,
+    new_rows: Callable[[torch.Tensor, int], torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """`project(x)` for a row-wise `project` of an `x` that arrives in row
     chunks (a row-chunked reduce seam's layer input): each of `chunks` row
     chunks is projected and written into one output buffer in place, so its
     projection can start once its rows are final. Unlike concatenating the
     pieces (`project_in_row_chunks`), the writes fuse into the projections
-    and leave no copy of the whole output after them."""
+    and leave no copy of the whole output after them.
+
+    `new_rows(first, chunks)`, for `chunks` equal chunks, allocates the
+    buffer from the first chunk's projection instead of `first.new_empty`.
+    Every row is written before it is returned, so it may be uninitialized
+    (`uninitialized_rows`)."""
     if chunks == 1:
         return project(x)
     parts = x.chunk(chunks)
     first = project(parts[0])
-    out = first.new_empty((x.shape[0], *first.shape[1:]))
+    if new_rows is None:
+        out = first.new_empty((x.shape[0], *first.shape[1:]))
+    else:
+        if len(parts) != chunks or parts[-1].shape[0] != parts[0].shape[0]:
+            raise ValueError(f"{x.shape[0]} rows do not split in {chunks} equal chunks")
+        out = new_rows(first, chunks)
     out[: parts[0].shape[0]] = first
     start = parts[0].shape[0]
     for part in parts[1:]:

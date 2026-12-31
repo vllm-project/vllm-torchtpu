@@ -81,6 +81,10 @@ from vllm_torchtpu.layers.adapter.custom_ops.kda_attention_op import (
     build_kimi_pooled_kda_op,
     build_kimi_split_pooled_kda_op,
 )
+from vllm_torchtpu.layers.adapter.custom_ops.uninitialized_op import (
+    prebuild_uninitialized_rows_op,
+    uninitialized_rows,
+)
 from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
 from vllm_torchtpu.layers.core.sequence_layout import (
     is_pcp_streaming_attention_metadata,
@@ -288,6 +292,7 @@ class Glm53TpuKimiDeltaAttention(KimiGatedDeltaNetAttention):
         # Zero output columns `pad_in_proj_weight` appends to `in_proj_qkvgfab`.
         self.in_proj_lane_padding = 0
         prebuild_decode_matmul_op()
+        prebuild_uninitialized_rows_op()
 
     def get_state_shape(self) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
         return glm53_kda_state_shape(
@@ -594,8 +599,9 @@ class Glm53TpuKimiDeltaAttention(KimiGatedDeltaNetAttention):
         ``o_proj`` still run at the step's shapes, as in Kimi-K3.
         """
         del positions
+        new_rows = uninitialized_rows if hidden_states.device.type == "tpu" else None
         projected = project_rows_into_one_buffer(
-            self._project_in, hidden_states, in_row_chunks
+            self._project_in, hidden_states, in_row_chunks, new_rows
         )
         if self.use_full_rank_gate:
             split_sizes = [
@@ -622,6 +628,7 @@ class Glm53TpuKimiDeltaAttention(KimiGatedDeltaNetAttention):
                 lambda rows: self.g_b_proj(self.g_a_proj(rows)[0])[0],
                 hidden_states,
                 in_row_chunks,
+                new_rows,
             )
         raw_gate = self.f_b_proj(f_a)[0]
 
