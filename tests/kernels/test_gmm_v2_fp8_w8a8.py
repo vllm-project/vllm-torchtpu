@@ -409,6 +409,104 @@ def test_prefill_scale_pinned_to_hbm(monkeypatch, size_m, fuse_act, pinned):
     assert colors == (expected if pinned else [])
 
 
+# --- grid tiles of a group (fill_metadata) ----------------------------------
+
+
+def _tile_rows(cfgs, group_sizes):
+    """fill_metadata's grid in an interpret-mode kernel: (group, rows) per tile."""
+    from jax.experimental.pallas import tpu as pltpu
+
+    num_gm = G.metadata_scratch_shape(cfgs).gm_id_to_group_id.shape[0]
+
+    def kernel(gs_ref, off_ref, gid_out, moff_out, num_out, gid_ref, moff_ref):
+        meta = G.MetadataRef(gm_id_to_group_id=gid_ref, gm_id_to_m_offset=moff_ref)
+        num_out[0] = G.fill_metadata(gs_ref, off_ref, meta, cfgs=cfgs)
+        for i in range(num_gm):
+            gid_out[i] = gid_ref[i]
+        for i in range(num_gm + 1):
+            moff_out[i] = moff_ref[i]
+
+    smem = pl.BlockSpec(memory_space=pltpu.SMEM)
+    i32 = lambda n: jax.ShapeDtypeStruct((n,), jnp.int32)  # noqa: E731
+    gid, moff, num = pl.pallas_call(
+        kernel,
+        out_shape=(i32(num_gm), i32(num_gm + 1), i32(1)),
+        in_specs=[smem, smem],
+        out_specs=[smem, smem, smem],
+        scratch_shapes=[
+            pltpu.SMEM((num_gm,), jnp.int32),
+            pltpu.SMEM((num_gm + 1,), jnp.int32),
+        ],
+        interpret=True,
+    )(jnp.asarray(group_sizes, jnp.int32), jnp.zeros((1,), jnp.int32))
+    n = int(num[0])
+    rows = np.diff(np.asarray(moff)[: n + 1])
+    return list(zip(np.asarray(gid)[:n].tolist(), rows.tolist()))
+
+
+def _prefill_cfgs(size_m, num_groups):
+    dims = G.Dimensions(
+        size_m=size_m,
+        size_k=H,
+        size_n=2 * FE,
+        size_group=num_groups,
+        size_lhs_group=num_groups,
+        size_lhs_sublane=32,
+    )
+    lhs = G.InputConfigs(quant_dtype=None, quant_block_size=H, dtype=jnp.float8_e4m3fn)
+    rhs = G.InputConfigs(quant_dtype=F4, quant_block_size=128, dtype=F4, has_scale=True)
+    tiles = G.calculate_tiling(dims, lhs, rhs, VMEM, "swigluoai")
+    return G.GmmConfigs(
+        tiles=tiles,
+        dims=dims,
+        lhs_cfgs=lhs,
+        rhs_cfgs=rhs,
+        out_dtype=jnp.dtype(jnp.bfloat16),
+        acc_dtype=jnp.dtype(jnp.float32),
+        zero_init=False,
+        fuse_act="swigluoai",
+        lhs_row_scale=True,
+    )
+
+
+def test_short_tail_tiles(tpu7x):
+    """fp8 x fp8 ladders: a group that would end on a tile of at most
+    2 * 320 - 448 rows ends on a 320-row tile and the rest instead (same tile
+    count); every tile fits its bucket, offsets off the 32-row grid included."""
+    tpu7x.setenv(ENV, "1")
+    tpu7x.setenv(G._PREFILL_TILES_ENV, "448:128/192/256/320/448")
+    cfgs = _prefill_cfgs(4096, 8)
+    assert cfgs.tiles.bucket_sizes == (128, 192, 256, 320, 448)
+    assert G._short_tail_tile_m(cfgs) == 320
+    gs = [480, 0, 1000, 448, 13, 640, 576, 500]
+    # fmt: off
+    assert _tile_rows(cfgs, gs) == [
+        (0, 320), (0, 160),  # 448 + 32
+        (2, 448), (2, 320), (2, 232),  # 448 + 448 + 104
+        (3, 312), (3, 136),  # starts 8 rows into a 32-row block: 456 = 448 + 8
+        (4, 13),
+        (5, 427), (5, 213),  # 661 = 448 + 213: a long enough tail stays
+        (6, 299), (6, 277),
+        (7, 299), (7, 201),
+    ]
+    # fmt: on
+
+
+def test_short_tail_off_without_w8a8(tpu7x):
+    """Calls without fp8 x fp8 buckets keep full tiles."""
+    tpu7x.setenv(G._PREFILL_TILES_ENV, "448:128/192/256/320/448")
+    cfgs = dataclasses.replace(
+        _prefill_cfgs(4096, 8),
+        lhs_cfgs=G.InputConfigs(
+            quant_dtype=None, quant_block_size=H, dtype=jnp.bfloat16
+        ),
+        lhs_row_scale=False,
+    )
+    assert G._short_tail_tile_m(cfgs) is None
+    gs = [480, 1000, 0, 0, 0, 0, 0, 0]
+    assert _tile_rows(cfgs, gs) == [(0, 448), (0, 32), (1, 448), (1, 448), (1, 104)]
+
+
 # --- e4m3 lhs with row scales (gmm_v2's lhs_scale) ------------------------
 
 

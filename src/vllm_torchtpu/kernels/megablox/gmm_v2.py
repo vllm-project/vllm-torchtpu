@@ -1575,6 +1575,22 @@ def _k1_body_mode(cfgs: "GmmConfigs") -> str | None:
     return mode
 
 
+def _short_tail_tile_m(cfgs: "GmmConfigs") -> int | None:
+    """Rows of a group's next-to-last tile when its last tile would be short.
+
+    A fp8 x fp8 tile costs about as much at its smallest buckets as at a few
+    hundred rows (the whole rhs tile is requantized per grid step), so a group
+    that would end on a short tile ends instead on a tile of the
+    next-to-largest bucket and then the rest: 448 + 32 rows run as 320 + 160
+    under TPU_GMM_V2_PREFILL_TILES=448:128/192/256/320/448. Same tile count;
+    each row's result does not depend on its tile.
+    """
+    buckets = cfgs.tiles.bucket_sizes
+    if len(buckets) < 2 or not all(cfgs.uses_fp8_w8a8(b) for b in buckets):
+        return None
+    return buckets[-2]
+
+
 def fill_metadata(
     lhs_group_sizes_ref: jax.Array,  # int32[size_lhs_group]
     group_offset_ref: jax.Array,  # int32[1]
@@ -1603,13 +1619,15 @@ def fill_metadata(
     group_offset = group_offset_ref[0]
     max_num_group = group_offset + cfgs.dims.size_group
     metadata_ref.gm_id_to_m_offset[0] = 0
+    short_tail_tile_m = _short_tail_tile_m(cfgs)
 
     @jax.named_scope("inner_tm_loop")
-    def inner_tm_loop(tm_id, curr_m_offset, *, end_m_offset, group_id):
+    def inner_tm_loop(tm_id, curr_m_offset, *, end_m_offset, group_id, short_gm):
         local_offset = curr_m_offset % cfgs.dims.size_lhs_sublane
-        tm_size = jnp.minimum(
-            cfgs.tiles.tile_m - local_offset, end_m_offset - curr_m_offset
-        )
+        tile_m = cfgs.tiles.tile_m
+        if short_tail_tile_m is not None:
+            tile_m = jnp.where(tm_id == short_gm, short_tail_tile_m, tile_m)
+        tm_size = jnp.minimum(tile_m - local_offset, end_m_offset - curr_m_offset)
 
         metadata_ref.gm_id_to_group_id[tm_id] = group_id
 
@@ -1652,10 +1670,21 @@ def fill_metadata(
         curr_num_gm = jnp.where(should_process, curr_num_gm, 0)
         next_num_gm = num_gm + curr_num_gm
 
+        # The grid step that takes short_tail_tile_m rows, or -1 for none.
+        short_gm = -1
+        if short_tail_tile_m is not None:
+            tail = aligned_group_size - (curr_num_gm - 1) * cfgs.tiles.tile_m
+            short = jnp.logical_and(
+                curr_num_gm >= 2,
+                tail <= 2 * short_tail_tile_m - cfgs.tiles.tile_m,
+            )
+            short_gm = jnp.where(short, next_num_gm - 2, -1)
+
         tm_loop_fn = functools.partial(
             inner_tm_loop,
             end_m_offset=end_m_offset,
             group_id=group_id,
+            short_gm=short_gm,
         )
         lax.fori_loop(num_gm, next_num_gm, tm_loop_fn, start_m_offset)
 
@@ -1767,8 +1796,8 @@ def kernel_main(
     Uses the following notation:
     - g: rhs group dimension
     - m: Batch dimension
-    - gm: Batch tiling dimension. Aligned to size_lhs_sublane and has tile size
-        of tile_m. Skips over empty groups and accounts for revisited tiles.
+    - gm: Batch tiling dimension. Aligned to size_lhs_sublane, tiles of up to
+        tile_m rows. Skips over empty groups and accounts for revisited tiles.
     - k: in dimension
     - n: out dimension
 
