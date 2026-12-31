@@ -1734,6 +1734,11 @@ class TPUModelRunner(GPUModelRunner):
         # (verify_prefill_stage).
         self._static_verify_q_len: int | None = static_verify_q_len(self.vllm_config)
         self._num_static_verify_reqs = 0
+        # sampling_params_memo: the last padded sampling-parameter uploads per
+        # chunk slot (`_padded_sampling_params`) and the last top-k candidate
+        # count with its key (`_sampler_topk_candidates`).
+        self._sampling_params_memo: dict[tuple, tuple[tuple, tuple]] = {}
+        self._topk_candidates_memo: tuple[tuple[int, bytes], int] | None = None
         # Set by verify_prefill_stage.route: True while _static_verify_q_len
         # comes from the hd64 kernels' PREFILL stage rather than from the
         # model's ops; refused once a kernel lacked that stage, so forced
@@ -10453,17 +10458,92 @@ class TPUModelRunner(GPUModelRunner):
         padded_num_reqs: int | None = None,
         pad_temperature: float = 1.0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        # Stage [padded_num_reqs] on CPU with neutral padding, then use one
-        # fixed-shape H2D copy per tensor to keep decode shape-stable.
         # `logits` gives the dtype and device, and the row count unless
         # `padded_num_reqs` is given (spec_verify_inputs.verify_inputs passes
         # a chunk's full logits). Padding rows take temperature `pad_temperature`.
         if padded_num_reqs is None:
             padded_num_reqs = logits.shape[0]
-        num_active_reqs = cur_end_idx - cur_start_idx
-        temps_cpu = torch.full(
-            (padded_num_reqs,), pad_temperature, dtype=temp_dtype or logits.dtype
+        return self._padded_sampling_params(
+            cur_start_idx,
+            cur_end_idx,
+            padded_num_reqs,
+            temp_dtype or logits.dtype,
+            logits.device,
+            pad_temperature=pad_temperature,
         )
+
+    def _padded_sampling_params(
+        self,
+        cur_start_idx: int,
+        cur_end_idx: int,
+        padded_num_reqs: int,
+        dtype: torch.dtype,
+        device: torch.device,
+        pad_temperature: float = 1.0,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Build the padded `[padded_num_reqs, 1]` temperature, top_k and top_p
+        tensors for requests `[cur_start_idx:cur_end_idx]` on `device`.
+
+        Padding rows get temperature `pad_temperature`, top_k 0 (no cutoff)
+        and top_p 1.
+        """
+        if model_features.current().sampling_params_memo:
+            # The result is a function of these arguments and the requests'
+            # host sampling values only: while those bytes repeat (steady
+            # decode), hand back the previous step's device tensors without
+            # the ~10 CPU tensor ops and three uploads below.
+            ib = self.input_batch
+            s, e = cur_start_idx, cur_end_idx
+            slot = (s, e, padded_num_reqs, dtype, str(device), pad_temperature)
+            values = (
+                ib.temperature_cpu[s:e].tobytes(),
+                ib.top_k_cpu[s:e].tobytes(),
+                ib.top_p_cpu[s:e].tobytes(),
+            )
+            memo = self._sampling_params_memo
+            hit = memo.get(slot)
+            if hit is not None and hit[0] == values:
+                return hit[1]
+            # The memo keeps these tensors for later steps, so the uploads
+            # must not read the CPU temporaries after they are freed.
+            out = self._padded_sampling_params_uncached(
+                cur_start_idx,
+                cur_end_idx,
+                padded_num_reqs,
+                dtype,
+                device,
+                non_blocking=False,
+                pad_temperature=pad_temperature,
+            )
+            if len(memo) > 16:
+                memo.clear()
+            memo[slot] = (values, out)
+            return out
+        return self._padded_sampling_params_uncached(
+            cur_start_idx,
+            cur_end_idx,
+            padded_num_reqs,
+            dtype,
+            device,
+            pad_temperature=pad_temperature,
+        )
+
+    def _padded_sampling_params_uncached(
+        self,
+        cur_start_idx: int,
+        cur_end_idx: int,
+        padded_num_reqs: int,
+        dtype: torch.dtype,
+        device: torch.device,
+        non_blocking: bool = True,
+        pad_temperature: float = 1.0,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """`_padded_sampling_params` without the memo. `non_blocking=False`
+        uploads with blocking copies."""
+        # Stage [padded_num_reqs] on CPU with neutral padding, then use one
+        # fixed-shape H2D copy per tensor to keep decode shape-stable.
+        num_active_reqs = cur_end_idx - cur_start_idx
+        temps_cpu = torch.full((padded_num_reqs,), pad_temperature, dtype=dtype)
         top_k_cpu = torch.zeros(padded_num_reqs, dtype=torch.int32)
         top_p_cpu = torch.ones(padded_num_reqs, dtype=torch.float32)
 
@@ -10482,6 +10562,12 @@ class TPUModelRunner(GPUModelRunner):
             self.input_batch.top_p_cpu_tensor[cur_start_idx:cur_end_idx]
         )
 
+        if not non_blocking:
+            return (
+                temps_cpu.unsqueeze(1).to(device, non_blocking=False),
+                top_k_cpu.unsqueeze(1).to(device, non_blocking=False),
+                top_p_cpu.unsqueeze(1).to(device, non_blocking=False),
+            )
         # Host tensors built for this call. Sampling runs after the step's
         # input-staging fence is recorded, so staging keeps them alive until
         # the next recorded fence has been waited on.
@@ -10508,7 +10594,31 @@ class TPUModelRunner(GPUModelRunner):
         cur_end_idx: int,
         grammar_output: object | None,
     ) -> int:
-        """`select_topk_candidates` for this chunk's requests."""
+        """`select_topk_candidates` for this chunk's requests; with
+        `SharedFeatures.sampling_params_memo`, its result memoized on the
+        bytes of the requests' top-k."""
+        if model_features.current().sampling_params_memo and grammar_output is None:
+            num_blocks = self._topk_candidate_blocks()
+            if num_blocks == 0:
+                return 0
+            raw = self.input_batch.top_k_cpu[cur_start_idx:cur_end_idx]
+            key = (num_blocks, raw.tobytes())
+            hit = self._topk_candidates_memo
+            if hit is not None and hit[0] == key:
+                return hit[1]
+            result = select_topk_candidates(
+                self.input_batch.top_k_cpu_tensor[cur_start_idx:cur_end_idx],
+                num_blocks,
+                False,
+            )
+            self._topk_candidates_memo = (key, result)
+            if result:
+                logger.info_once(
+                    "Sampler top-k filters vocab to %d candidate blocks of %d logits.",
+                    num_blocks,
+                    CANDIDATE_BLOCK,
+                )
+            return result
         num_blocks = select_topk_candidates(
             self.input_batch.top_k_cpu_tensor[cur_start_idx:cur_end_idx],
             self._topk_candidate_blocks(),
