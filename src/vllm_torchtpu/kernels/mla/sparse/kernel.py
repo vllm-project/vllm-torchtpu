@@ -45,12 +45,17 @@ NOPE_RING_ATOM_ROWS = 2 * GATHER_ATOM_ROWS
 # (decode chunks run one grid step; larger ones also prefetch the next batch).
 NOPE_BKV_DMA_PIECES = 4
 # NoPE-only chunks of at most this many tokens (decode, as the mHC decode
-# seams) declare the VMEM they need and a cost estimate instead of the default
-# budget, which is more than the core has: XLA's memory-space assignment can
-# then keep the weights of the projections after the attention (W_UV, o_proj)
-# in VMEM across the call instead of reading them from HBM. See
-# `_decode_nope_vmem_and_cost`.
+# seams) declare less VMEM than the default budget, which is more than the
+# core has, and a cost estimate: XLA's memory-space assignment can then keep
+# the weights of the projections after the attention (W_UV, o_proj) in VMEM
+# across the call instead of reading them from HBM.
 SMALL_CHUNK_VMEM_TOKENS = 64
+# They declare the larger of their need (`_decode_nope_vmem_and_cost`) and the
+# core's VMEM less this reserve: room for the projection weights (10 MiB per
+# layer for GLM-5.3 at 8 heads, which this value is tuned for) but not for a
+# 16-row chunk's gathered keys (17 MiB at topk 2176), which XLA otherwise
+# copies into VMEM after the gather, an exposed DMA.
+SMALL_CHUNK_VMEM_RESERVE_BYTES = 16 * 1024 * 1024
 
 
 def _decode_nope_vmem_and_cost(
@@ -63,9 +68,9 @@ def _decode_nope_vmem_and_cost(
     kv_row_bytes: int,
     q_row_bytes: int,
 ) -> tuple[int, pl.CostEstimate]:
-    """(VMEM to declare, cost estimate) of a decode NoPE attention call.
+    """(VMEM needed, cost estimate) of a decode NoPE attention call.
 
-    The declared VMEM is the scratch plus what the kernel body keeps live per
+    The VMEM needed is the scratch plus what the kernel body keeps live per
     token: the unpacked gathered keys of the current and the previous token
     (``kv_row_bytes`` each) and their f32 ``[num_q_heads, topk]`` scores,
     probabilities and exponentials, plus 512 KiB. On tpu7x at 16-64 tokens the
@@ -1928,7 +1933,11 @@ def sparse_attention_chunk(
                 * cache_kv_nope.dtype.itemsize,
                 q_row_bytes=num_q_heads * q.shape[-1] * q.dtype.itemsize,
             )
-            declared_vmem = min(vmem_limit_bytes, need)
+            reserve_floor = (
+                pltpu.get_tpu_info().vmem_capacity_bytes
+                - SMALL_CHUNK_VMEM_RESERVE_BYTES
+            )
+            declared_vmem = min(vmem_limit_bytes, max(need, reserve_floor))
 
         bounds = [start_seq_idx, end_seq_idx]
         if preserve_suffix:

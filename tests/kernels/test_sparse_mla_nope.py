@@ -201,8 +201,9 @@ def test_nope_only_decode_chunks_declare_their_cost(chunk, decode):
 @pytest.mark.parametrize("heads", (8, 16, 32))  # per device at TP8, TP4, TP2
 @pytest.mark.parametrize("tokens,chunk", [(16, 16), (32, 16), (64, 64)])
 def test_nope_only_decode_vmem_compiles(heads, tokens, chunk):
-    # The declared VMEM of decode chunks must hold what Mosaic allocates:
-    # compile for tpu7x without a chip, as the warm-up would.
+    # The VMEM need of decode chunks must hold what Mosaic allocates: compile
+    # for tpu7x without a chip, as the warm-up would, with the declaration
+    # bare (no capacity floor) so the need rule itself is what compiles.
     topo = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x1")
     rep = NamedSharding(Mesh(topo.devices[:1], ("x",)), P())
     shapes = (
@@ -229,7 +230,10 @@ def test_nope_only_decode_vmem_compiles(heads, tokens, chunk):
             gather_and_attention_chunk_size=chunk,
         )
 
-    with jax.set_mesh(rep.mesh):
+    no_floor = mock.patch.object(
+        sparse_kernel, "SMALL_CHUNK_VMEM_RESERVE_BYTES", 1 << 40
+    )
+    with jax.set_mesh(rep.mesh), no_floor:
         hlo = jax.jit(attend).lower(*args).compile().as_text()
     assert "MLA-sparsecore-p_nope" in hlo
 
