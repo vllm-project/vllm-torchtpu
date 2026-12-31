@@ -373,3 +373,36 @@ def test_draft_target_hidden_size_uses_protocol():
         config=types.SimpleNamespace(hidden_size=128)
     )
     assert proposer._draft_target_hidden_size() == 128
+
+
+def test_build_dp_dummy_draft_uses_target_hidden_size():
+    """`_build_dp_dummy_draft` sizes `target_hidden_states` and `loop_hidden`
+    with `_draft_target_hidden_size()` while keeping `first_pass_carry` at
+    `_draft_hidden_size()`."""
+    proposer = eagle3.Eagle3Proposer.__new__(eagle3.Eagle3Proposer)
+    proposer._draft_replicated = False
+    proposer.speculative_config = types.SimpleNamespace(method="mtp")
+    proposer.runner = types.SimpleNamespace(
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
+        _dp_target_bucket=64,
+        _dp_step_max_reqs=16,
+        num_reqs_max_model_len=16,
+        max_num_reqs=16,
+        num_tokens_paddings=[16, 32, 64],
+        device=torch.device("cpu"),
+        _hidden_states_dtype=torch.float32,
+        uses_mrope=False,
+        pcp_manager=None,
+        _dp_lockstep_enabled=lambda: True,
+    )
+    proposer.draft_model = types.SimpleNamespace(
+        config=types.SimpleNamespace(hidden_size=8),
+        target_hidden_size=32,
+        model=types.SimpleNamespace(use_aux_hidden_state=False),
+    )
+
+    dummy = proposer._build_dp_dummy_draft()
+    assert dummy.target_hidden_states.shape == (64, 32)
+    assert dummy.loop_hidden.shape == (16, 32)
+    assert dummy.first_pass_carry.shape == (16, 8)
