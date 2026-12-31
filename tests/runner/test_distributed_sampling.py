@@ -23,13 +23,18 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 import torch
-from runner_output_test_utils import _host_copy_state
+from runner_output_test_utils import (
+    _host_copy_state,
+    _sample_tokens_runner,
+    run_sample_tokens,
+)
 from vllm import SamplingParams
 from vllm import logger as vllm_logger
 from vllm.lora.layers import LogitsProcessorWithLoRA
 from vllm.model_executor.layers import logits_processor as lp_module
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.sampling_params import StructuredOutputsParams
+from vllm.v1.outputs import LogprobsTensors
 
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.layers.adapter import dp_vocab_parallel
@@ -40,7 +45,12 @@ from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     MASKED_LOGIT_VALUE,
     apply_top_k_top_p,
 )
-from vllm_torchtpu.runner import distributed_sampling, tpu_runner, trace_replay
+from vllm_torchtpu.runner import (
+    distributed_sampling,
+    token_id_logprobs,
+    tpu_runner,
+    trace_replay,
+)
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.tpu_runner_async_output import AsyncTPUCopyState
 from vllm_torchtpu.runner.utils import VOCAB_PARALLEL_SAMPLING_KEY
@@ -750,29 +760,25 @@ def test_resolve_head_owner_ignores_ineligible_configs_with_warning():
     lora_owner.logits_processor.scale = 1.0
 
     ineligible_cases = [
-        (_Owner(shard, 16), False, True, "speculative decoding"),
-        (_Owner(tp1_shard, 8), False, False, "tp_size <= 1"),
-        (_Owner(shard, 16), True, False, "expert-parallel data parallelism"),
-        (_Owner(dp_shard, 16), True, False, "TPU_DP_VOCAB_PARALLEL"),
-        (_Owner(shard, 16, logits_as_input=True), False, False, "logits_as_input=True"),
-        (_Owner(shard, 16, soft_cap=0.0), False, False, "non-positive soft_cap"),
-        (_Owner(shard, 16, scale=0.0), False, False, "non-positive logit scale"),
-        (_Owner(added_shard, 16), False, False, "added vocabulary"),
+        (_Owner(tp1_shard, 8), False, "tp_size <= 1"),
+        (_Owner(shard, 16), True, "expert-parallel data parallelism"),
+        (_Owner(dp_shard, 16), True, "TPU_DP_VOCAB_PARALLEL"),
+        (_Owner(shard, 16, logits_as_input=True), False, "logits_as_input=True"),
+        (_Owner(shard, 16, soft_cap=0.0), False, "non-positive soft_cap"),
+        (_Owner(shard, 16, scale=0.0), False, "non-positive logit scale"),
+        (_Owner(added_shard, 16), False, "added vocabulary"),
         (
             _Owner(shard, 16, processor_cls=_CustomLogitsProcessor),
             False,
-            False,
             "_CustomLogitsProcessor",
         ),
-        (lora_owner, False, False, "LoRA-wrapped"),
-        (_Owner(no_buf_shard, 16), False, False, "not registered as buffers"),
+        (lora_owner, False, "LoRA-wrapped"),
+        (_Owner(no_buf_shard, 16), False, "not registered as buffers"),
     ]
-    for model, dp_lockstep, speculative, expected_substr in ineligible_cases:
+    for model, dp_lockstep, expected_substr in ineligible_cases:
         with _capture_vllm_logs(logging.WARNING) as records:
             assert (
-                distributed_sampling.resolve_head_owner(
-                    model, dp_lockstep=dp_lockstep, speculative=speculative
-                )
+                distributed_sampling.resolve_head_owner(model, dp_lockstep=dp_lockstep)
                 is None
             )
         assert any(expected_substr in r.getMessage() for r in records), (
@@ -907,6 +913,20 @@ def test_step_eligible_and_chunk_routing():
     assert not distributed_sampling.step_eligible(
         *_make_batch(SamplingParams(temperature=1.0), max_num_logprobs=1)
     )
+    # logprobs=0 asks for the sampled token alone, which the shards report
+    # only in raw_logprobs mode.
+    assert distributed_sampling.step_eligible(
+        *_make_batch(SamplingParams(temperature=1.0), max_num_logprobs=0)
+    )
+    for mode in ("raw_logits", "processed_logprobs", "processed_logits"):
+        assert not distributed_sampling.step_eligible(
+            *_make_batch(SamplingParams(temperature=1.0), max_num_logprobs=0),
+            logprobs_mode=mode,
+        )
+        assert distributed_sampling.step_eligible(
+            *_make_batch(SamplingParams(temperature=1.0), max_num_logprobs=None),
+            logprobs_mode=mode,
+        )
     assert not distributed_sampling.step_eligible(
         *_make_batch(SamplingParams(temperature=1.0), logprob_token_ids={"r0": [1, 2]})
     )
@@ -978,6 +998,7 @@ def test_runner_distributed_sampling_step_gating():
     runner = object.__new__(TPUModelRunner)
     runner._distributed_sampling_owner = object()
     runner.vocab_size = 100000
+    runner.model_config = SimpleNamespace(logprobs_mode="raw_logprobs")
     runner._min_tokens = SimpleNamespace(any_in=lambda _idx: False)
     runner._repetition_penalty = SimpleNamespace(active=lambda _ib: False)
     runner._thinking_budget = None
@@ -986,6 +1007,19 @@ def test_runner_distributed_sampling_step_gating():
     runner.input_batch = ib_ok
     runner.requests = reqs_ok
     assert runner._distributed_sampling_step_eligible()
+
+    # Non-raw_logprobs modes must disable sharded logprobs=0 through the runner.
+    ib_lp0, reqs_lp0 = _make_batch(
+        SamplingParams(temperature=1.0, top_k=32, top_p=0.95), max_num_logprobs=0
+    )
+    runner.input_batch = ib_lp0
+    runner.requests = reqs_lp0
+    assert runner._distributed_sampling_step_eligible()
+    runner.model_config.logprobs_mode = "processed_logprobs"
+    assert not runner._distributed_sampling_step_eligible()
+    runner.model_config.logprobs_mode = "raw_logprobs"
+    runner.input_batch = ib_ok
+    runner.requests = reqs_ok
 
     # Preempted thinking-budget request not in input_batch does not block step.
     runner._thinking_budget = SimpleNamespace(requests={"preempted_req": 100})
@@ -1153,6 +1187,7 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         _pp_pending_kv_save_nan_check=None,
         execute_model_state=None,
         _update_states=lambda _so: None,
+        model_config=SimpleNamespace(max_logprobs=5, logprobs_mode="raw_logprobs"),
         scheduler_config=SimpleNamespace(async_scheduling=False),
         _mtp_prefill_only=False,
         _reorder_batch_for_rpa=lambda _so: (0, 0),
@@ -1167,6 +1202,7 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         _is_async_drafter=False,
         _greedy_head_owner=None,
         _distributed_sampling_owner=owner,
+        _candidate_head=None,
         vocab_size=128,
         _min_tokens=SimpleNamespace(any_in=lambda _idx: False),
         _min_tokens_batch_state=lambda: {},
@@ -1236,6 +1272,7 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         "_readmit_trimmed_drafts",
         "_greedy_top_tokens_this_step",
         "_distributed_sampling_step_eligible",
+        "_candidate_sampling_step_width",
         "_finalize_hidden_states",
         "_maybe_select_logits_hidden_states",
         "_sample_plain_chunk",
@@ -1322,6 +1359,11 @@ def test_precompile_distributed_sampling_warms_all_subgraphs(monkeypatch):
     select_grad_modes: list[bool] = []
     seen_u: list[tuple[Mode, torch.Tensor]] = []
     seen_temp_dtypes: list[torch.dtype] = []
+    logprob_calls: list[tuple[torch.dtype, tuple[int, ...]]] = []
+
+    def _rec_logprobs(h: torch.Tensor, tokens: torch.Tensor) -> LogprobsTensors:
+        logprob_calls.append((h.dtype, tuple(tokens.shape)))
+        return LogprobsTensors(tokens, torch.zeros(tokens.shape), tokens[:, 0])
 
     def _rec_select(h: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
         select_grad_modes.append(torch.is_grad_enabled())
@@ -1342,7 +1384,9 @@ def test_precompile_distributed_sampling_warms_all_subgraphs(monkeypatch):
     runner = SimpleNamespace(
         _distributed_sampling_owner=owner,
         pcp_manager=None,
-        model_config=SimpleNamespace(get_hidden_size=lambda: 16),
+        model_config=SimpleNamespace(
+            get_hidden_size=lambda: 16, logprobs_mode="raw_logprobs"
+        ),
         device=torch.device("cpu"),
         _hidden_states_dtype=torch.bfloat16,
         num_tokens_paddings=[8, 16],
@@ -1357,6 +1401,7 @@ def test_precompile_distributed_sampling_warms_all_subgraphs(monkeypatch):
         sample_distributed_cutoff_search=lambda _h, t, k, _p, u: _rec_sample(
             Mode.SEARCH_TOPP if k is None else Mode.SEARCH_TOPK_TOPP, t, u
         ),
+        gather_distributed_sampled_logprobs=_rec_logprobs,
     )
     TPUModelRunner._precompile_distributed_sampling(runner)
     assert select_grad_modes and not any(select_grad_modes)
@@ -1374,6 +1419,13 @@ def test_precompile_distributed_sampling_warms_all_subgraphs(monkeypatch):
         assert u.shape[1] == distributed_sampling_ops.rng_width(
             mode_val, tp_size, v_loc
         )
+    assert logprob_calls == [(torch.bfloat16, (4, 1)), (torch.bfloat16, (8, 1))]
+
+    # Non-raw_logprobs modes never dispatch logprobs=0 to the shards, so skip warmup.
+    logprob_calls.clear()
+    runner.model_config.logprobs_mode = "processed_logprobs"
+    TPUModelRunner._precompile_distributed_sampling(runner)
+    assert logprob_calls == []
 
 
 _DTYPES = pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
@@ -1687,6 +1739,10 @@ def test_spmd_compile_graph_symmetry_across_tp_ranks(monkeypatch, tp_size):
             distributed_sampling_ops.sample_by_cutoff_search,
             (h, temps, top_k, top_p, u_temp),
         ),
+        (
+            distributed_sampling_ops.sampled_token_logprobs,
+            (h, torch.zeros((4, 1), dtype=torch.int64)),
+        ),
     ):
         codes: list[str] = []
         for r in range(tp_size):
@@ -1915,3 +1971,145 @@ def test_cutoff_search_and_payload_compiled_matches_cpu(monkeypatch, dtype, use_
     )
     assert torch.equal(tpu_keep.cpu(), cpu_keep)
     assert torch.equal(tpu_tok.cpu(), cpu_tok)
+
+
+@_DTYPES
+@pytest.mark.parametrize("tp_size", [2, 8])
+def test_sampled_token_logprobs_match_full_logits(monkeypatch, dtype, tp_size):
+    """Logprobs and ranks equal ``gather_logprobs`` on the gathered logits, for
+    tokens on every shard, the argmax, the least likely token and a tie."""
+    gen = torch.Generator().manual_seed(tp_size)
+    vocab, hidden, rows = 9205, 16, 64
+    weight = torch.randn(vocab, hidden, generator=gen).to(dtype)
+    weight[11] = weight[7000]
+    # Leaves vocab padding on the last shard(s); its weights give huge logits.
+    shards = _shards(weight, tp_size, min_shard_rows=1280)
+    owners = [
+        distributed_sampling.resolve_head_owner(
+            _Owner(shard, vocab, scale=0.8), dp_lockstep=False
+        )
+        for shard in shards
+    ]
+    hidden_states = torch.randn(rows, hidden, generator=gen).to(dtype)
+    full_logits = torch.cat(
+        [
+            distributed_sampling_ops._prepare_shard_logits(owner, hidden_states)[0]
+            for owner in owners
+        ],
+        dim=-1,
+    )
+    tokens = torch.randint(0, vocab, (rows, 1), generator=gen)
+    tokens[0] = full_logits[0].argmax()
+    tokens[1] = full_logits[1, :vocab].argmin()
+    tokens[2] = 11
+    tokens[3] = vocab - 1
+
+    outs = _run_across_ranks(
+        lambda rank: distributed_sampling_ops.sampled_token_logprobs(
+            owners[rank], hidden_states, tokens
+        ),
+        tp_size,
+        monkeypatch,
+    )
+
+    logprobs, ranks = outs[0]
+    for rank_logprobs, rank_ranks in outs:
+        assert torch.equal(rank_logprobs, logprobs)
+        assert torch.equal(rank_ranks, ranks)
+    expected = token_id_logprobs.gather_logprobs(full_logits, tokens)
+    assert logprobs.dtype == expected.logprobs.dtype
+    assert ranks.dtype == expected.selected_token_ranks.dtype
+    assert torch.equal(ranks, expected.selected_token_ranks)
+    assert ranks[0] == 1 and ranks[1] == vocab and ranks[2] >= 2
+    torch.testing.assert_close(logprobs, expected.logprobs, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@torch.inference_mode()
+def test_sampled_token_logprobs_compiled_matches_cpu(monkeypatch, dtype):
+    """Compiled `sampled_token_logprobs` on a padded TPU shard matches CPU."""
+    monkeypatch.setattr(
+        distributed_sampling_ops, "tensor_model_parallel_all_reduce", lambda x: x
+    )
+    monkeypatch.setattr(
+        distributed_sampling_ops,
+        "tensor_model_parallel_all_gather",
+        lambda x, dim=-1: x,
+    )
+    vocab, shard_vocab, rows = 1800, 2048, 8
+    gen = torch.Generator().manual_seed(0)
+    shard_logits = (torch.randn(rows, shard_vocab, generator=gen) * 3.0).to(dtype)
+    # Huge values in the 248 padded columns must be masked to -inf by
+    # _prepare_shard_logits; also include a tie and a scattered -inf entry.
+    shard_logits[:, vocab:] = 1e4
+    shard_logits[:, 11] = shard_logits[:, 100]
+    shard_logits[:, 500] = float("-inf")
+
+    dummy_w = torch.zeros(shard_vocab, 1, dtype=dtype)
+    cpu_shard = _HeadShard(dummy_w, start=0, tp_size=1, num_pad=shard_vocab - vocab)
+    cpu_owner = _Owner(cpu_shard, vocab, scale=1.0, logits_as_input=True)
+    tokens = torch.randint(0, vocab, (rows, 1), generator=gen, dtype=torch.int32)
+    tokens[0] = shard_logits[0, :vocab].argmax()
+    # Pick the minimum finite token in row 1 (excluding the -inf entry at 500).
+    finite_row1 = torch.where(
+        torch.isfinite(shard_logits[1, :vocab]),
+        shard_logits[1, :vocab],
+        torch.full((vocab,), float("inf"), dtype=dtype),
+    )
+    tokens[1] = finite_row1.argmin()
+    tokens[2] = 11
+    tokens[3] = vocab - 1
+
+    cpu_lp, cpu_ranks = distributed_sampling_ops.sampled_token_logprobs(
+        cpu_owner, shard_logits.clone(), tokens
+    )
+    assert cpu_ranks[0] == 1 and cpu_ranks[1] == vocab - 1 and cpu_ranks[2] >= 2
+
+    tpu_shard = _HeadShard(dummy_w, start=0, tp_size=1, num_pad=shard_vocab - vocab).to(
+        "tpu"
+    )
+    tpu_owner = _Owner(tpu_shard, vocab, scale=1.0, logits_as_input=True)
+    compiled = torch.compile(
+        lambda x, t: distributed_sampling_ops.sampled_token_logprobs(tpu_owner, x, t),
+        backend="tpu",
+        fullgraph=True,
+        dynamic=False,
+    )
+    tpu_lp, tpu_ranks = compiled(shard_logits.to("tpu"), tokens.to("tpu"))
+    assert torch.equal(tpu_ranks.cpu(), cpu_ranks)
+    torch.testing.assert_close(tpu_lp.cpu(), cpu_lp, rtol=1e-4, atol=1e-4)
+
+
+def test_sample_tokens_reports_logprobs_of_distributed_chunks():
+    """A ``logprobs=0`` step gathers each distributed chunk's logprobs from its
+    hidden states. The runner stub has no ``gather_sampled_token_logprobs`` or
+    ``gather_logprobs``, so reading them off full logits would raise."""
+    hidden = [torch.full((2, 8), 1.0), torch.full((4, 8), 2.0)]
+    runner = _sample_tokens_runner(
+        hidden,
+        [2, 3],
+        _sample_distributed=lambda h, _mode, start, _end, _gen: (
+            torch.arange(start, start + h.shape[0]).unsqueeze(-1)
+        ),
+        gather_distributed_sampled_logprobs=lambda h, tokens: LogprobsTensors(
+            logprob_token_ids=tokens.to(torch.int32),
+            logprobs=-h[:, :1] - tokens,
+            selected_token_ranks=tokens[:, 0].to(torch.int32) + 1,
+        ),
+    )
+    runner.execute_model_state.distributed_sampling_modes = [
+        Mode.TOPK_TOPP,
+        Mode.SEARCH_TOPP,
+    ]
+    batch = runner.input_batch
+    batch.all_greedy = False
+    batch.max_num_logprobs = 0
+    batch.num_logprobs = dict.fromkeys(batch.req_ids, 0)
+
+    out = run_sample_tokens(runner)
+
+    assert out.sampled_token_ids == [[0], [1], [2], [3], [4]]
+    assert out.logprobs.logprob_token_ids.tolist() == [[0], [1], [2], [3], [4]]
+    assert out.logprobs.logprobs.tolist() == [[-1.0], [-2.0], [-4.0], [-5.0], [-6.0]]
+    assert out.logprobs.sampled_token_ranks.tolist() == [1, 2, 3, 4, 5]
