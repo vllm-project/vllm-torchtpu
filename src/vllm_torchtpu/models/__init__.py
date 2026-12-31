@@ -23,7 +23,11 @@ import importlib
 # then `models/vllm.register_models()` registers the model), registers runner
 # hooks for it, or defines `shared_features()` (`vllm_torchtpu.model_features`)
 # before that, with a `register()` that does nothing yet (`qwen3_5`). Later
-# entries win when two register the same architecture.
+# entries win when two register the same architecture. An entry is a package
+# path relative to this package; a dotted entry is a tier inside a model
+# directory that registers itself (`qwen4_exp.experimental` adds its own
+# architecture beside the core Qwen4Exp entries that `register_models()`
+# registers).
 MODEL_DIRECTORIES: tuple[str, ...] = (
     "beam",
     "bailing_moe_v3",
@@ -31,6 +35,7 @@ MODEL_DIRECTORIES: tuple[str, ...] = (
     "muse_spark",
     "qwen3_5",
     "qwen3_vl",
+    "qwen4_exp.experimental",
 )
 
 
