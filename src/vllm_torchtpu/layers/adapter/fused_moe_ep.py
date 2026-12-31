@@ -1078,11 +1078,6 @@ def fused_moe_ep_unsupported_reason(
     supplies_hash_ids=False,
 ) -> str | None:
     """Validate prepared (or meta) weights and routing before installation."""
-    if (info := tpu_info_or_none()) is not None:
-        try:
-            check_u32_sublane_tile(info)
-        except ValueError as exc:
-            return str(exc)
     w1, w2, w1_scale, w2_scale = weights
     if w1.ndim != 3 or w2.ndim != 3 or w2.shape[0] != w1.shape[0]:
         return f"weight rank/expert mismatch {tuple(w1.shape)} {tuple(w2.shape)}"
@@ -1103,6 +1098,11 @@ def fused_moe_ep_unsupported_reason(
         if not isinstance(rhs_qb, int) or rhs_qb <= 0:
             return "NVFP4 fused EP requires a positive integer block size"
         # Match the packed-row geometry used by the kernel's FP4 readers.
+        if (info := tpu_info_or_none()) is not None:
+            try:
+                check_u32_sublane_tile(info)
+            except ValueError as exc:
+                return str(exc)
         packed_row_tile = U32_SUBLANE_TILE * PACK4
         if rhs_qb % packed_row_tile:
             return (

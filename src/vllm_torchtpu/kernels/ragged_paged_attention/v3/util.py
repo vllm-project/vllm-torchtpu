@@ -15,9 +15,7 @@
 
 from jax._src import dtypes
 
-from vllm_torchtpu.kernels.quantized_matmul.tuned_block_sizes import (  # noqa: F401
-    get_tpu_version,
-)
+from vllm_torchtpu.utils import get_tpu_version  # noqa: F401
 
 
 def cdiv(a, b):

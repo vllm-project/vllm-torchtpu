@@ -11,18 +11,22 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Unit tests for TPU generation parsing and Gen 8 RPA v3 default block sizes."""
+"""Unit tests for TPU generation parsing and Gen 8+ RPA v3 default block sizes."""
 
 from types import SimpleNamespace
 
 import jax.numpy as jnp
 import pytest
 
+from vllm_torchtpu import utils
 from vllm_torchtpu.kernels.collectives import (
     all_gather_matmul_tuned_block_sizes as agmm_blocks,
 )
 from vllm_torchtpu.kernels.quantized_matmul import tuned_block_sizes as qm_blocks
 from vllm_torchtpu.kernels.ragged_paged_attention.v3 import kernel as rpa_v3_kernel
+from vllm_torchtpu.kernels.ragged_paged_attention.v3 import (
+    tuned_block_sizes_hd64 as rpa_v3_hd64_blocks,
+)
 from vllm_torchtpu.kernels.ragged_paged_attention.v3 import util as rpa_v3_util
 
 
@@ -47,10 +51,11 @@ from vllm_torchtpu.kernels.ragged_paged_attention.v3 import util as rpa_v3_util
 )
 def test_get_tpu_version(monkeypatch, device_kind, expected_version):
     monkeypatch.setattr(
-        qm_blocks.jax,
-        "devices",
+        utils.jax,
+        "local_devices",
         lambda: [SimpleNamespace(device_kind=device_kind)],
     )
+    assert utils.get_tpu_version() == expected_version
     assert qm_blocks.get_tpu_version() == expected_version
     assert agmm_blocks.get_tpu_version() == expected_version
     assert rpa_v3_util.get_tpu_version() == expected_version
@@ -60,7 +65,10 @@ def test_get_tpu_version(monkeypatch, device_kind, expected_version):
     "rpa_case",
     [rpa_v3_kernel.RpaCase.DECODE, rpa_v3_kernel.RpaCase.MIXED],
 )
-def test_rpa_v3_default_block_sizes_supports_gen8(monkeypatch, rpa_case):
+@pytest.mark.parametrize("tpu_version", [8, 9])
+def test_rpa_v3_default_block_sizes_supports_gen8_plus(
+    monkeypatch, rpa_case, tpu_version
+):
     monkeypatch.setattr(rpa_v3_kernel, "get_tpu_version", lambda: 7)
     gen7_blocks = rpa_v3_kernel.get_default_block_sizes(
         q_dtype=jnp.bfloat16,
@@ -74,8 +82,8 @@ def test_rpa_v3_default_block_sizes_supports_gen8(monkeypatch, rpa_case):
         pages_per_seq=64,
         case=rpa_case,
     )
-    monkeypatch.setattr(rpa_v3_kernel, "get_tpu_version", lambda: 8)
-    gen8_blocks = rpa_v3_kernel.get_default_block_sizes(
+    monkeypatch.setattr(rpa_v3_kernel, "get_tpu_version", lambda: tpu_version)
+    gen_blocks = rpa_v3_kernel.get_default_block_sizes(
         q_dtype=jnp.bfloat16,
         kv_dtype=jnp.bfloat16,
         actual_num_q_heads=32,
@@ -87,4 +95,34 @@ def test_rpa_v3_default_block_sizes_supports_gen8(monkeypatch, rpa_case):
         pages_per_seq=64,
         case=rpa_case,
     )
-    assert gen8_blocks == gen7_blocks
+    assert gen_blocks == gen7_blocks
+
+
+@pytest.mark.parametrize("tpu_version", [8, 9])
+def test_rpa_v3_hd64_default_block_sizes_supports_gen8_plus(monkeypatch, tpu_version):
+    page_size = 16
+    monkeypatch.setattr(rpa_v3_hd64_blocks, "get_device_name", lambda: "TPU_UNKNOWN")
+    monkeypatch.setattr(rpa_v3_hd64_blocks, "get_tpu_version", lambda: 7)
+    gen7_blocks = rpa_v3_hd64_blocks.get_tuned_block_sizes(
+        q_dtype=jnp.bfloat16,
+        kv_dtype=jnp.bfloat16,
+        actual_num_q_heads=32,
+        actual_num_kv_heads=8,
+        head_dim=64,
+        page_size=page_size,
+        max_num_tokens=2048,
+        pages_per_seq=512,
+    )
+    monkeypatch.setattr(rpa_v3_hd64_blocks, "get_tpu_version", lambda: tpu_version)
+    gen_blocks = rpa_v3_hd64_blocks.get_tuned_block_sizes(
+        q_dtype=jnp.bfloat16,
+        kv_dtype=jnp.bfloat16,
+        actual_num_q_heads=32,
+        actual_num_kv_heads=8,
+        head_dim=64,
+        page_size=page_size,
+        max_num_tokens=2048,
+        pages_per_seq=512,
+    )
+    assert gen7_blocks == (4096 // page_size, 32)
+    assert gen_blocks == gen7_blocks

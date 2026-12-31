@@ -1583,24 +1583,28 @@ U32_SUBLANE_TILE = 8
 
 
 def check_u32_sublane_tile(info=None):
-    """Refuse a chip whose 32-bit sublane tiling is not ``U32_SUBLANE_TILE``.
+    """Refuse a chip whose 32-bit sublane tiling is not the one the packed
+    four-bit weight layout is written for.
 
-    Both the FP8/FP4 slab-run copy, replica wire/scale layouts, and the packed
-    four-bit weight layout assume 32-bit words tile to ``U32_SUBLANE_TILE``
-    sublanes, while VMEM accounting reads the device record. Calling this
-    upfront surfaces a mismatch directly instead of failing inside Mosaic with a
-    sublane slice error.
+    array_vmem_bytes sizes the packed w1_vm and w2_vm buffers off the device
+    record and the four-bit acceptance check decides whether the block size
+    that indexes them is addressable from the constant above. The two are
+    load-bearing for one layout, so on a generation where they disagree the
+    accounting adapts and the acceptance check does not, and the
+    disagreement surfaces as a Mosaic slice error inside the kernel body
+    with nothing naming the constant. This names it.
     """
     if info is None:
         info = pltpu.get_tpu_info()
     queried = info.get_sublane_tiling(jnp.uint32)
     if queried != U32_SUBLANE_TILE:
         raise ValueError(
-            f"fused EP MoE v2 assumes 32-bit words tile to {U32_SUBLANE_TILE} "
-            f"sublanes (for slab-run copies, replica layouts, and packed 4-bit "
-            f"weights), and this chip tiles them to {queried}; the kernel "
-            f"tiling constants are written for {U32_SUBLANE_TILE} while VMEM "
-            "buffers are sized from the device record"
+            f"the four-bit weight stream is packed as 32-bit words whose "
+            f"second-minor dimension tiles to {U32_SUBLANE_TILE} sublanes, "
+            f"and this chip tiles them to {queried}; the packed-weight row "
+            f"tile the block size is checked against is written for "
+            f"{U32_SUBLANE_TILE} and the buffers beside it are sized from "
+            "the device record, so the two no longer describe one layout"
         )
 
 

@@ -13,7 +13,7 @@
 # limitations under the License.
 """All-gather matmul kernel's tuned block sizes."""
 
-from vllm_torchtpu.kernels.quantized_matmul.tuned_block_sizes import get_tpu_version
+from vllm_torchtpu.utils import get_tpu_version  # noqa: F401
 
 # key:
 #    - tpu_version

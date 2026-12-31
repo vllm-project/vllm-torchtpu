@@ -43,6 +43,7 @@ _STUB_EP = 2
 _MESH_ORDER_ARG = 4
 _SHARDED_PLAN_ARG = 5
 _WEIGHT_FORMAT_ARG = 6
+_UNSET = object()
 
 
 def _layer(experts=4, hidden=8, inter=16, **overrides):
@@ -81,6 +82,7 @@ def _prebuild(
     smem_bytes=1024 * 1024,
     ep_order=None,
     replica_groups=((0,), (1,)),
+    tpu_info=_UNSET,
     build_op=None,
     **kwargs,
 ):
@@ -93,6 +95,11 @@ def _prebuild(
     """
     mesh = SimpleNamespace(shape={bridge.EP_AXIS_NAME: _STUB_EP}) if has_mesh else None
     build_op = build_op or (lambda *_args, **_kwargs: "op")
+    if tpu_info is _UNSET:
+        tpu_info = SimpleNamespace(
+            smem_capacity_bytes=smem_bytes,
+            get_sublane_tiling=lambda _dt: bridge.U32_SUBLANE_TILE,
+        )
     with (
         patch.object(bridge, "build_ep_mesh", return_value=mesh),
         patch.object(bridge, "ep_mesh_index", return_value=0),
@@ -100,6 +107,7 @@ def _prebuild(
         patch.object(bridge, "ep_token_replica_groups", return_value=replica_groups),
         patch.object(bridge, "_max_node_tokens", return_value=node_tokens),
         patch.object(bridge, "_smem_capacity_bytes", return_value=smem_bytes),
+        patch.object(bridge, "tpu_info_or_none", return_value=tpu_info),
         patch.object(bridge, "_build_op", side_effect=build_op),
     ):
         defaults = dict(topk=2, renormalize=True, activation="silu")
@@ -132,41 +140,52 @@ def test_arms_on_a_supported_layer():
 
 
 def test_refuses_chip_with_non_matching_sublanes():
-    layer = _layer()
+    fp8_layer = _layer()
+    fp4_layer = _fp4_layer()
     matching_info = SimpleNamespace(
         smem_capacity_bytes=1024 * 1024,
         get_sublane_tiling=lambda _dt: bridge.U32_SUBLANE_TILE,
     )
-    with patch.object(bridge, "tpu_info_or_none", return_value=matching_info):
-        assert _prebuild(layer) == "op"
-        assert (
-            bridge.fused_moe_ep_unsupported_reason(
-                layer,
-                (
-                    layer.w13_weight,
-                    layer.w2_weight,
-                    layer.w13_weight_scale_inv,
-                    layer.w2_weight_scale_inv,
-                ),
-                "silu",
-            )
-            is None
-        )
     mismatch_info = SimpleNamespace(
         smem_capacity_bytes=1024 * 1024,
         get_sublane_tiling=lambda _dt: 16,
     )
+
+    assert (
+        _prebuild(fp4_layer, weight_format="fp4", rhs_qb=512, tpu_info=matching_info)
+        == "op"
+    )
+    assert (
+        _prebuild(fp4_layer, weight_format="fp4", rhs_qb=512, tpu_info=mismatch_info)
+        is None
+    )
+    assert _prebuild(fp8_layer, tpu_info=mismatch_info) == "op"
+
     with patch.object(bridge, "tpu_info_or_none", return_value=mismatch_info):
-        assert _prebuild(layer) is None
         reason = bridge.fused_moe_ep_unsupported_reason(
-            layer,
+            fp4_layer,
             (
-                layer.w13_weight,
-                layer.w2_weight,
-                layer.w13_weight_scale_inv,
-                layer.w2_weight_scale_inv,
+                fp4_layer.w13_weight,
+                fp4_layer.w2_weight,
+                fp4_layer.w13_weight_scale,
+                fp4_layer.w2_weight_scale,
             ),
             "silu",
+            weight_format="fp4",
+            rhs_qb=512,
+        )
+        assert (
+            bridge.fused_moe_ep_unsupported_reason(
+                fp8_layer,
+                (
+                    fp8_layer.w13_weight,
+                    fp8_layer.w2_weight,
+                    fp8_layer.w13_weight_scale_inv,
+                    fp8_layer.w2_weight_scale_inv,
+                ),
+                "silu",
+            )
+            is None
         )
     assert reason is not None
     assert "tiles them to 16" in reason
