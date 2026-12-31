@@ -14,7 +14,7 @@
 """Token sampling from logits, as the TPU runner samples.
 
 The exporter lowers the TPU runner's sampler (`TPUModelRunner.sample_from_logits`
-and `_apply_temperature`) into every artifact, so that an artifact samples as
+and `sampler_math`) into every artifact, so that an artifact samples as
 vLLM does. This module is a copy of it, kept inside the experimental exporter;
 `tests/experimental/export/test_sampler_parity.py` checks that the two agree.
 
@@ -42,9 +42,14 @@ SAMPLING_EPS = 1e-5
 
 
 def apply_temperature(logits: torch.Tensor, temperatures: torch.Tensor) -> torch.Tensor:
-    """Divides logits by the temperature; a zero temperature divides by 1."""
+    """Divides logits by the temperature; a zero temperature divides by 1.
+
+    As in `sampler_math.apply_temperature`, the division runs in float32 and
+    the quotient is rounded once to the logits dtype.
+    """
     safe_temperatures = torch.where(temperatures == 0.0, 1.0, temperatures)
-    return logits / safe_temperatures
+    quotient = logits.to(torch.float32) / safe_temperatures.to(torch.float32)
+    return quotient.to(logits.dtype)
 
 
 def apply_top_k_top_p_candidates(
