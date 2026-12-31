@@ -760,29 +760,25 @@ def test_resolve_head_owner_ignores_ineligible_configs_with_warning():
     lora_owner.logits_processor.scale = 1.0
 
     ineligible_cases = [
-        (_Owner(shard, 16), False, True, "speculative decoding"),
-        (_Owner(tp1_shard, 8), False, False, "tp_size <= 1"),
-        (_Owner(shard, 16), True, False, "expert-parallel data parallelism"),
-        (_Owner(dp_shard, 16), True, False, "TPU_DP_VOCAB_PARALLEL"),
-        (_Owner(shard, 16, logits_as_input=True), False, False, "logits_as_input=True"),
-        (_Owner(shard, 16, soft_cap=0.0), False, False, "non-positive soft_cap"),
-        (_Owner(shard, 16, scale=0.0), False, False, "non-positive logit scale"),
-        (_Owner(added_shard, 16), False, False, "added vocabulary"),
+        (_Owner(tp1_shard, 8), False, "tp_size <= 1"),
+        (_Owner(shard, 16), True, "expert-parallel data parallelism"),
+        (_Owner(dp_shard, 16), True, "TPU_DP_VOCAB_PARALLEL"),
+        (_Owner(shard, 16, logits_as_input=True), False, "logits_as_input=True"),
+        (_Owner(shard, 16, soft_cap=0.0), False, "non-positive soft_cap"),
+        (_Owner(shard, 16, scale=0.0), False, "non-positive logit scale"),
+        (_Owner(added_shard, 16), False, "added vocabulary"),
         (
             _Owner(shard, 16, processor_cls=_CustomLogitsProcessor),
             False,
-            False,
             "_CustomLogitsProcessor",
         ),
-        (lora_owner, False, False, "LoRA-wrapped"),
-        (_Owner(no_buf_shard, 16), False, False, "not registered as buffers"),
+        (lora_owner, False, "LoRA-wrapped"),
+        (_Owner(no_buf_shard, 16), False, "not registered as buffers"),
     ]
-    for model, dp_lockstep, speculative, expected_substr in ineligible_cases:
+    for model, dp_lockstep, expected_substr in ineligible_cases:
         with _capture_vllm_logs(logging.WARNING) as records:
             assert (
-                distributed_sampling.resolve_head_owner(
-                    model, dp_lockstep=dp_lockstep, speculative=speculative
-                )
+                distributed_sampling.resolve_head_owner(model, dp_lockstep=dp_lockstep)
                 is None
             )
         assert any(expected_substr in r.getMessage() for r in records), (
@@ -1206,6 +1202,7 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         _is_async_drafter=False,
         _greedy_head_owner=None,
         _distributed_sampling_owner=owner,
+        _candidate_head=None,
         vocab_size=128,
         _min_tokens=SimpleNamespace(any_in=lambda _idx: False),
         _min_tokens_batch_state=lambda: {},
@@ -1277,6 +1274,7 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         "_readmit_trimmed_drafts",
         "_greedy_top_tokens_this_step",
         "_distributed_sampling_step_eligible",
+        "_candidate_sampling_step_width",
         "_finalize_hidden_states",
         "_maybe_select_logits_hidden_states",
         "_sample_plain_chunk",
