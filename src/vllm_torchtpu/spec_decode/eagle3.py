@@ -32,6 +32,10 @@ from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.compilation.owned_args import static_shape_args_owned
 from vllm_torchtpu.core.kv_cache_compat import is_full_attention_entry
 from vllm_torchtpu.layers.adapter import token_padding
+from vllm_torchtpu.layers.adapter.attention import (
+    PallasAttentionBackendImpl,
+    batched_rpa_kernel_module,
+)
 from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
     fixed_moe_collection_chunks,
 )
@@ -334,6 +338,20 @@ class Eagle3Proposer:
         for name in draft_attn_layer_names:
             all_attn_layers[name].is_draft_layer = True
         self._draft_attn_layer_names = draft_attn_layer_names
+        # A model directory's batched RPA kernel module decides which of the
+        # draft's attention layers get kernels of their own
+        # (`mark_draft_layers`): each layer goes to the module it was built
+        # with; layers of the shared kernel package keep theirs.
+        by_module: dict[str, set[str]] = {}
+        for name in draft_attn_layer_names:
+            # A DSA draft's indexer K cache (DeepseekV32IndexerCache) has no impl.
+            impl = getattr(all_attn_layers[name], "impl", None)
+            if isinstance(impl, PallasAttentionBackendImpl):
+                by_module.setdefault(impl._batched_rpa_module, set()).add(name)
+        for module_name, names in sorted(by_module.items()):
+            rpa_module = batched_rpa_kernel_module(module_name)
+            if rpa_module is not None:
+                rpa_module.mark_draft_layers(self.vllm_config, all_attn_layers, names)
 
         if self.runner._mtp_prefill_only:
             self._validate_prefill_only_draft_model(draft_attn_layer_names)

@@ -12,20 +12,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Entry points of the batched RPA kernel copy for the attention adapter
-(layers/adapter/attention.py), which calls them through the shared feature
-`batched_rpa_kernel_module`:
+(layers/adapter/attention.py) and the MTP proposer (spec_decode/eagle3.py),
+which call them through the shared feature `batched_rpa_kernel_module`:
 
 - `kernel_options(vllm_config)`: the flags of the batched RPA entry that the
   decode switches of `vllm_config` turn on, read when each attention layer is
   built;
 - `build_rpa_func(decode_query_size, kv_run_pages=..., **flags)`: the kernel
   call that the batched RPA entry (`_pallas_rpa_kernel_batched`) runs for a
-  layer's flags and KV page runs.
+  layer's flags and KV page runs;
+- `mark_draft_layers(vllm_config, layers, names)`: adds the kernel option
+  one_query_steps to the draft's verify-window attention layers (path
+  draft_one_query).
 """
 
 import functools
-from collections.abc import Callable
-from typing import TYPE_CHECKING
+from collections.abc import Callable, Mapping, Set
+from typing import TYPE_CHECKING, Any
 
 import jax
 import jax.numpy as jnp
@@ -150,3 +153,35 @@ def kernel_options(vllm_config: "VllmConfig") -> tuple[str, ...]:
         "static_full_block_copies": switches.path("full_block_copies"),
     }
     return tuple(name for name, on in flags.items() if on)
+
+
+def mark_draft_layers(
+    vllm_config: "VllmConfig", layers: Mapping[str, Any], names: Set[str]
+) -> None:
+    """Give the draft's verify-window attention layers among `layers` (all
+    attention layers, by name; `names` are the draft's) the one-query kernel
+    when `vllm_config` turns on the path draft_one_query."""
+    if decode_switches.get(vllm_config).path("draft_one_query"):
+        _mark_one_query_draft_layers(layers, names)
+
+
+def _mark_one_query_draft_layers(layers: Mapping[str, Any], names: Set[str]) -> None:
+    """Give the draft's verify-window attention layers the one-query kernel.
+
+    Draft steps after the first carry one query per request; these layers
+    then pick the one-query decode kernel on device (`_with_one_query_steps`)
+    through the kernel option one_query_steps (`add_batched_rpa_options`);
+    the attention adapter logs the option where a kernel takes it.
+    """
+    from vllm_torchtpu.layers.adapter.attention import (
+        PallasBatchedRPAAttentionBackendImpl,
+    )
+
+    for name in names:
+        # A DSA draft's indexer K cache (DeepseekV32IndexerCache) has no impl.
+        impl = getattr(layers[name], "impl", None)
+        if (
+            isinstance(impl, PallasBatchedRPAAttentionBackendImpl)
+            and impl.decode_query_size > 1
+        ):
+            impl.add_batched_rpa_options("one_query_steps")

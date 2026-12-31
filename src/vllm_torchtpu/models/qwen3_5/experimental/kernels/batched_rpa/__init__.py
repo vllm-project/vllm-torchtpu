@@ -24,13 +24,14 @@
 """Qwen3.8-2.4T copy of the batched RPA kernel (kernels/experimental/batched_rpa).
 
 Served through the shared feature `batched_rpa_kernel_module`: the batched
-RPA attention layers call its entry points `kernel_options` and
-`build_rpa_func` (`vllm_adapter`).
+RPA attention layers and the MTP proposer call its entry points
+`kernel_options`, `build_rpa_func` and `mark_draft_layers` (`vllm_adapter`).
 """
 
 from vllm_torchtpu.models.qwen3_5.experimental.kernels.batched_rpa.vllm_adapter import (
     build_rpa_func,
     kernel_options,
+    mark_draft_layers,
 )
 
-__all__ = ["build_rpa_func", "kernel_options"]
+__all__ = ["build_rpa_func", "kernel_options", "mark_draft_layers"]
