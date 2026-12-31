@@ -7,9 +7,11 @@ Unknown fields (including layouts and backend configs) round-trip unchanged.
 """
 
 import gc
+import hashlib
 import heapq
 import json
 import threading
+from pathlib import Path
 from typing import Any
 
 from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
@@ -568,3 +570,14 @@ def install_moe_schedule() -> None:
                 stage=xla.PipelineStage.PRE_SCHEDULER,
             )
             _installed = True
+
+
+def moe_schedule_suffix() -> str:
+    """Digest of this file for a MoE op's name; "" when the pass is not installed.
+
+    torch_tpu keys its executables by op names, kernel MLIR and flags. It cannot see a
+    module transformation, so an edited pass would load the executable of the old one.
+    """
+    if not _installed:
+        return ""
+    return "_" + hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:8]

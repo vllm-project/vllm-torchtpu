@@ -1361,6 +1361,29 @@ def test_placed_hash_layer_arms_with_hash_ids_slot_table_and_load():
     assert len(without.kwargs["input_partition_specs"]) == 9
 
 
+def test_op_name_changes_with_the_moe_schedule(monkeypatch):
+    """The executable caches key on the op's name and kernel, not on the schedule pass."""
+    from unittest.mock import Mock
+
+    from vllm_torchtpu.compilation import moe_schedule
+
+    names = []
+    monkeypatch.setattr(
+        bridge, "jax_op", lambda name, *a, **k: names.append(name) or Mock()
+    )
+    monkeypatch.setattr(moe_schedule.xla, "register_hlo_module_transformation", Mock())
+    monkeypatch.setattr(moe_schedule, "_installed", False)
+    for chunks, source in ((1, b"a"), (2, b"a"), (2, b"b"), (2, b"b")):
+        monkeypatch.setattr(bridge, "_OPS", {})
+        monkeypatch.setitem(vars(envs), "MOE_FUSED_EP_V2_DISPATCH_CHUNKS", chunks)
+        monkeypatch.setattr(
+            moe_schedule.Path, "read_bytes", lambda _, source=source: source
+        )
+        bridge._build_op(None, 2, True, "silu", None, False)
+    assert names[0] == bridge.FUSED_MOE_EP_OP_NAME
+    assert len(set(names)) == 3 and names[2] == names[3]
+
+
 @pytest.mark.parametrize("impl", ["push", "v2"])
 def test_build_op_picks_the_push_layer_and_passes_its_knobs(monkeypatch, impl):
     """MOE_FUSED_EP_KERNEL_IMPL=push builds the op around fused_ep_moe_push,

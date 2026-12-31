@@ -326,10 +326,13 @@ def _build_op(
         if envs.MOE_FUSED_EP_PUSH_SHARED_CHIP_SPLIT and shared_limit is not None:
             impl_kw["shared_chip_pairs"] = mesh_chip_groups(mesh)
 
+    from vllm_torchtpu.compilation.moe_schedule import (
+        install_moe_schedule,
+        moe_schedule_suffix,
+    )
+
     preprocess_topology = prepare_moe_preprocessing(mesh)
     if envs.MOE_FUSED_EP_V2_DISPATCH_CHUNKS > 1:
-        from vllm_torchtpu.compilation.moe_schedule import install_moe_schedule
-
         # Places the last dispatch chunk's join inside the slab scatters' wait.
         install_moe_schedule()
 
@@ -366,7 +369,9 @@ def _build_op(
     # Each distinct closure gets its own torch op name: two `CustomOpDef`s
     # registered under one qualname do not raise, they silently share a
     # dispatch entry, and the second closure would then serve the first.
-    name = FUSED_MOE_EP_OP_NAME if not _OPS else f"{FUSED_MOE_EP_OP_NAME}_{len(_OPS)}"
+    name = FUSED_MOE_EP_OP_NAME + moe_schedule_suffix()
+    if _OPS:
+        name = f"{name}_{len(_OPS)}"
 
     routing_kw = dict(
         scoring_fn=scoring_fn, routed_scaling_factor=routed_scaling_factor
