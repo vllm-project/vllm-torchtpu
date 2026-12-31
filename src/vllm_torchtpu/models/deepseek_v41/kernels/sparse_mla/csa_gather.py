@@ -13,6 +13,10 @@
 # limitations under the License.
 """SparseCore gather of paged FP8 NoPE rows and packed BF16 RoPE quarters."""
 
+# Forked from src/vllm_torchtpu/kernels/deepseek_v4/core_attention/csa_gather.py
+# at vllm-torchtpu main 78dbeaca09255aca47072870967ce08074b67db1 (adapted for
+# DeepSeek-V4.1 paged FP8 NoPE + BF16 RoPE SparseCore gather in #3590).
+
 from __future__ import annotations
 
 import functools
