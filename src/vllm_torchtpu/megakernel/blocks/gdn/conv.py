@@ -72,10 +72,12 @@ def gdn_in(ctx: Any, gp: GDNParams, o: Any, slot: Any) -> Any:
                         pltpu.make_async_copy(recb, out, sem.at[3]).wait()
 
             if not GPR:
-                pltpu.make_async_copy(ST["conv"].at[o], convb, sem.at[0]).start()
+                if not ST.get("conv_in_convb", False):
+                    pltpu.make_async_copy(ST["conv"].at[o], convb, sem.at[0]).start()
                 if GCH:
-                    for s_ in range(NRB):
-                        rec_chunk(ctx, gp, o, s_, s_, False).start()
+                    if not ST.get("rec_chunks_started", False):
+                        for s_ in range(NRB):
+                            rec_chunk(ctx, gp, o, s_, s_, False).start()
                 elif not rec_in_recb:
                     for d in rec_in(ctx, gp, o):
                         d.start()
@@ -122,7 +124,7 @@ def conv_step(ctx: Any, gp: GDNParams, o: Any, slot: Any, ybuf: Any) -> Any:
                         has_gpr_input(ctx, gp, o, s_), conv_row_iota < 3
                     )
                     convb[s_] = jnp.where(keep, raw_hr, 0.0)
-            else:
+            elif not ST.get("conv_in_convb", False):
                 pltpu.make_async_copy(ST["conv"].at[o], convb, sem.at[0]).wait()
         ow, _ = stream.sp.lay["conv"]
         taps = [scr["sm"][slot, :, ow + t * QKV : ow + (t + 1) * QKV] for t in range(4)]

@@ -22,6 +22,11 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+if not hasattr(pltpu, "BufferType"):
+    from jax._src.pallas.mosaic.pipeline import BufferType as _BufferType
+
+    pltpu.BufferType = _BufferType
+
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import metadata
 
 

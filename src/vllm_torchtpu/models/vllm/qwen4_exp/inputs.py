@@ -514,13 +514,41 @@ class Qwen4ExpAdapter:
         )
         return kwargs
 
-    def _block_tables(self, snapshot, rows):
+    def _table_owner_names(self) -> tuple[str, str]:
+        layout = getattr(self.cache, "layout", None) if self.pooled else None
+        cached = getattr(self, "_cached_table_owners", None)
+        if cached is not None and cached[0] is layout:
+            return cached[1]
         attention = f"{self.attention_prefix}.self_attn"
-        return [
-            # Metadata uses the genuine native group table, never state slots.
-            snapshot.attention_metadata[name].block_tables.reshape(rows, -1)
-            for name in (self._main_owner(attention), self._compressed_owner(attention))
-        ]
+        names = (self._main_owner(attention), self._compressed_owner(attention))
+        self._cached_table_owners = (layout, names)
+        return names
+
+    def _block_tables(self, snapshot, rows):
+        main_name, comp_name = self._table_owner_names()
+        bt_main = snapshot.attention_metadata[main_name].block_tables
+        bt_comp = snapshot.attention_metadata[comp_name].block_tables
+        memo = getattr(self, "_block_tables_memo", None)
+        if (
+            memo is not None
+            and memo[0] is bt_main
+            and memo[1] is bt_comp
+            and memo[2] == rows
+            and memo[3] == bt_main.shape
+            and memo[4] == bt_comp.shape
+        ):
+            return memo[5]
+        # Metadata uses the genuine native group table, never state slots.
+        tables = [bt_main.reshape(rows, -1), bt_comp.reshape(rows, -1)]
+        self._block_tables_memo = (
+            bt_main,
+            bt_comp,
+            rows,
+            bt_main.shape,
+            bt_comp.shape,
+            tables,
+        )
+        return tables
 
     def _host_upload(self, array):
         """Upload a small host array, owned by the runner until a staging
@@ -547,38 +575,76 @@ class Qwen4ExpAdapter:
         ctx = runner._attn_metadata_builder_ctx
         starts = ctx.query_start_loc
         rows = starts.shape[0] - 1
-        scalars = np.full(2 + (rows if self.spec_window else 0), -1, dtype=np.int32)
-        scalars[0] = snapshot.row_start
-        scalars[1] = snapshot.num_requests
-        if self.spec_window:
-            req_ids = runner.input_batch.req_ids
-            for i in range(snapshot.num_requests):
-                req_id = req_ids[snapshot.row_start + i]
-                scalars[2 + i] = self._previous_rows.get(req_id, -1)
-                self._current_rows[req_id] = snapshot.row_start + i
-            previous, current = self._recent_buffers(runner.device)
-        else:
-            previous = current = None
         window = envs.VLLM_TPU_QWEN4_NGRAM_WINDOW == "1"
-        if window:
-            store = self._steady_window(snapshot, ctx, rows, scalars)
-            if store is None:
-                width = max(self.spec_window - 1, 0) + self.config.ngram_size - 1
-                store = self._host_upload(
-                    ngram_window_from_host(
-                        runner.input_batch.token_ids_cpu_tensor.numpy(),
-                        runner.input_batch.num_computed_tokens_cpu,
-                        snapshot.row_start,
-                        snapshot.num_requests,
-                        rows,
-                        width,
-                        self.config.eos_token_id,
-                        dtype=np.int32,
-                    )
-                )
-            self._window_prev = store
+        n = snapshot.num_requests
+        steady_memo = getattr(self, "_steady_prep_memo", None)
+        if (
+            steady_memo is not None
+            and getattr(ctx, "steady_hit", False)
+            and self.spec_window
+            and window
+            and snapshot.row_start == 0
+            and n > 0
+            and steady_memo[0] == rows
+            and steady_memo[1] == n
+            and tuple(runner.input_batch.req_ids[:n]) == steady_memo[2]
+            and self._previous_rows == steady_memo[3]
+            and self._window_prev is not None
+            and self._window_prev.shape[0] == rows
+            and int(runner.query_start_loc_np[n]) == n * self.spec_window
+            and (np.diff(runner.query_start_loc_np[: n + 1]) == self.spec_window).all()
+        ):
+            self._current_rows = dict(steady_memo[3])
+            previous, current = self._recent_buffers(runner.device)
+            scalars_dev = steady_memo[4]
+            store = self._window_prev
         else:
-            store = snapshot.token_store
+            scalars = np.full(2 + (rows if self.spec_window else 0), -1, dtype=np.int32)
+            scalars[0] = snapshot.row_start
+            scalars[1] = n
+            if self.spec_window:
+                req_ids = runner.input_batch.req_ids
+                for i in range(n):
+                    req_id = req_ids[snapshot.row_start + i]
+                    scalars[2 + i] = self._previous_rows.get(req_id, -1)
+                    self._current_rows[req_id] = snapshot.row_start + i
+                previous, current = self._recent_buffers(runner.device)
+            else:
+                previous = current = None
+            if window:
+                store = self._steady_window(snapshot, ctx, rows, scalars)
+                if store is None:
+                    width = max(self.spec_window - 1, 0) + self.config.ngram_size - 1
+                    store = self._host_upload(
+                        ngram_window_from_host(
+                            runner.input_batch.token_ids_cpu_tensor.numpy(),
+                            runner.input_batch.num_computed_tokens_cpu,
+                            snapshot.row_start,
+                            n,
+                            rows,
+                            width,
+                            self.config.eos_token_id,
+                            dtype=np.int32,
+                        )
+                    )
+                self._window_prev = store
+            else:
+                store = snapshot.token_store
+            scalars_dev = self._scalars_upload(scalars)
+            if (
+                self.spec_window
+                and window
+                and snapshot.row_start == 0
+                and n > 0
+                and np.array_equal(scalars[2 : 2 + n], np.arange(n, dtype=np.int32))
+            ):
+                self._steady_prep_memo = (
+                    rows,
+                    n,
+                    tuple(runner.input_batch.req_ids[:n]),
+                    dict(self._current_rows),
+                    scalars_dev,
+                )
         state_indices = starts if self.pooled else ctx.mamba_state_indices
         check = envs.VLLM_TPU_QWEN4_FUSED_PREP_CHECK
         reference = None
@@ -594,7 +660,7 @@ class Qwen4ExpAdapter:
             seq_lens,
             state_indices,
             store,
-            self._scalars_upload(scalars),
+            scalars_dev,
             previous,
             current,
             snapshot.input_ids,

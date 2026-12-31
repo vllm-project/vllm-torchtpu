@@ -187,9 +187,18 @@ def attend_row(
         if interpret:
             for cp in copies(r, t, s):
                 cp.wait()
+        elif pool.shape[1] >= TILE:
+            # Anchor wait on HBM pool slice to avoid VMEM->VMEM DMA.
+            pltpu.make_async_copy(
+                pool.at[0, pl.ds(0, TILE)], ring.at[s], sems.at[s]
+            ).wait()
         else:
-            # One wait for the whole slot: the copies above add up to its bytes.
-            pltpu.make_async_copy(ring.at[s], ring.at[s], sems.at[s]).wait()
+            for j in range(TILE // MICRO):
+                pltpu.make_async_copy(
+                    pool.at[0, pl.ds(0, MICRO)],
+                    ring.at[s, pl.ds(j * MICRO, MICRO)],
+                    sems.at[s],
+                ).wait()
 
     def slot(t: Any) -> Any:
         return lax_rem(g0 + t, nslots)

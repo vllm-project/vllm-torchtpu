@@ -61,13 +61,15 @@ def ring_depths(B: int) -> tuple[int, int]:
     The expert ring must hold more than one expert or expert streaming and
     compute run serially (2.55 vs 1.49 us per expert measured at 48 rows); with
     the HC all-reduce on `hier=2` the deeper rings below fit VMEM up to 64 rows
-    (mk/kernel_work/mk-row-slope/report.md, cut C1).
+    (mk/kernel_work/mk-row-slope/report.md, cut C1); above 64 rows
+    `segment_tiles` enables the VMEM cuts so `(6, 3)` keeps `PIPE_EP` inside
+    63.94 MiB.
     """
     if B <= 16:
         return 12, 10
     if B <= 48:
         return 6, 10
-    return (6, 4) if B <= 64 else (2, 3)
+    return (6, 6) if B <= 64 else (6, 3)
 
 
 def segment_tiles(
@@ -81,9 +83,19 @@ def segment_tiles(
     """
     nbe, nbd = rings or DEFAULT_RINGS or ring_depths(B)
     h = DEFAULT_HIER if hier is None else hier
-    return Tiles(ebank=2 << 20, nbe=nbe, nbd=nbd, vmem_mib=62, hier=h).with_blocks(
+    t = Tiles(ebank=2 << 20, nbe=nbe, nbd=nbd, vmem_mib=62, hier=h).with_blocks(
         {"moe": {"pipe_ep": PIPE_EP, "moe_unroll": True}}
     )
+    if B > 64:
+        t = dataclasses.replace(
+            t,
+            vmem_mib=64,
+            hbm_io=True,
+            io_chunk=16,
+            acc_fit=True,
+            lean_scratch=True,
+        )
+    return t
 
 
 # Per GDN layer: state ids, slot read offsets, ckpt ids, query start loc, seq lens

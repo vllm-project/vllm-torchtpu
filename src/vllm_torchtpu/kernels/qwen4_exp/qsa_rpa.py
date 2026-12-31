@@ -816,6 +816,10 @@ def block_sparse_prefill(
         if envs.VLLM_TPU_QSA_DCP_PREFILL_QUERY_BLOCK:
             query_block = envs.VLLM_TPU_QSA_DCP_PREFILL_QUERY_BLOCK
             query_tile = envs.VLLM_TPU_QSA_DCP_PREFILL_QUERY_TILE or None
+            while query_block > 256 and len(query) <= 1024:
+                query_block //= 2
+            if query_tile:
+                query_tile = min(query_tile, query_block)
         tuned = shape_tuned.dcp_prefill_tiles(len(query))
         if tuned is not None:
             # VLLM_TPU_SHAPE_TUNED: measured tiles for this chunk-size bucket.

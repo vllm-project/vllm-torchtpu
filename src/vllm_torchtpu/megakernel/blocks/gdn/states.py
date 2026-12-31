@@ -223,6 +223,9 @@ def rec_chunk(ctx: Any, gp: GDNParams, o: Any, j: Any, s: Any, out: bool) -> Any
     r0 = j * gp.CBV if isinstance(j, int) else pl.multiple_of(j * gp.CBV, gp.CBV)
     buf = ctx.scr["recb"].at[s] if n == gp.CBV else ctx.scr["recb"].at[s, pl.ds(0, n)]
     if out:
+        rec_out_hook = ctx.ST.get("rec_chunk_out")
+        if rec_out_hook is not None:
+            return rec_out_hook(ctx, gp, o, j, s, n)
         return pltpu.make_async_copy(
             buf,
             ctx.O[rec_out_key].at[o, pl.ds(r0, n)],

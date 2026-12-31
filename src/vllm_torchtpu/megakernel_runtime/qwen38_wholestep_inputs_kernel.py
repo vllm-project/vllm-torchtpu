@@ -58,8 +58,11 @@ def fused_inputs_supported(
     widths = [size // n_req for size in sizes[0][1:]]
     ring_tokens, ring_rows = region_rows(pool, ring_elements, jnp.bfloat16)
     tag_tokens, _ = region_rows(pool, tag_elements, jnp.int32)
+    rows_avail = min(n_req, nreq)
+    ring_cols = sizes[0][0] // n_req
     return (
         all(size == sizes[0] for size in sizes)
+        and (rows_avail * ring_cols) % LANES == 0
         and all(w % LANES == 0 for w in widths + [pages_per_seq, n_ck])
         and LANES % lp == 0
         and trig.shape[0] % TRIG_TILE == 0

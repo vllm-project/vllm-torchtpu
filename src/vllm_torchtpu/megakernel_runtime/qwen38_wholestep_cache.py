@@ -147,7 +147,9 @@ def wholestep_qsa_writes(
         )
     if uniform_rows:
         if step_pages is None:
-            step_pages = writer_page_lookups(tables, context, nreq, pool.shape[1])
+            step_pages = writer_page_lookups(
+                tables, context, nreq, pool.shape[1], dcp=dcp, null_page=len(pool)
+            )
         step_pages = step_pages[:, :, :nreq]
     context, starts = context[:nreq], starts[: nreq + 1]
     if ring_ids is None:
@@ -157,18 +159,63 @@ def wholestep_qsa_writes(
         for o, (_, m, c) in enumerate(tables)
     ]
     if batched and not envs.VLLM_TPU_QSA_FUSED_KV_WRITE:
+        if _verify_ok(
+            pool, layers, compress_ratio, dcp, compressed_dcp, ring_tags, uniform_rows
+        ):
+            return _verify_writes(
+                pool,
+                rows,
+                norms,
+                tables,
+                layers,
+                positions,
+                trig,
+                starts,
+                context,
+                compress_ratio=compress_ratio,
+                norm_eps=norm_eps,
+                rotary_dim=rotary_dim,
+                ring_tags=ring_tags,
+                trig_rows=None if trig_rows is None else trig_rows[: len(positions)],
+                step_pages=step_pages,
+            )
         if _stacked_ok(pool, layers, len(positions)):
             return _stacked_writes(
-                pool, rows, norms, tables, layers, positions, trig, starts, context,
-                compress_ratio=compress_ratio, norm_eps=norm_eps, rotary_dim=rotary_dim,
-                dcp=dcp, compressed_dcp=compressed_dcp, ring_tags=ring_tags,
+                pool,
+                rows,
+                norms,
+                tables,
+                layers,
+                positions,
+                trig,
+                starts,
+                context,
+                compress_ratio=compress_ratio,
+                norm_eps=norm_eps,
+                rotary_dim=rotary_dim,
+                dcp=dcp,
+                compressed_dcp=compressed_dcp,
+                ring_tags=ring_tags,
                 trig_rows=None if trig_rows is None else trig_rows[: len(positions)],
-                uniform_rows=uniform_rows, step_pages=step_pages,
+                uniform_rows=uniform_rows,
+                step_pages=step_pages,
             )
         return _batched_writes(
-            pool, rows, norms, tables, layers, positions, trig, starts, context,
-            compress_ratio=compress_ratio, norm_eps=norm_eps, rotary_dim=rotary_dim, dcp=dcp,
-            compressed_dcp=compressed_dcp, ring_tags=ring_tags,
+            pool,
+            rows,
+            norms,
+            tables,
+            layers,
+            positions,
+            trig,
+            starts,
+            context,
+            compress_ratio=compress_ratio,
+            norm_eps=norm_eps,
+            rotary_dim=rotary_dim,
+            dcp=dcp,
+            compressed_dcp=compressed_dcp,
+            ring_tags=ring_tags,
         )
     for (key, value, index_k), (nk, nik), (ring, main, comp), lay in zip(
         rows, norms, tables, layers, strict=True
@@ -201,9 +248,24 @@ def wholestep_qsa_writes(
     return pool
 
 
-def _batched_writes(pool, rows, norms, tables, layers, positions, trig, starts, context, *,
-                    compress_ratio, norm_eps, rotary_dim, dcp=None, compressed_dcp=None,
-                    ring_tags=None):
+def _batched_writes(
+    pool,
+    rows,
+    norms,
+    tables,
+    layers,
+    positions,
+    trig,
+    starts,
+    context,
+    *,
+    compress_ratio,
+    norm_eps,
+    rotary_dim,
+    dcp=None,
+    compressed_dcp=None,
+    ring_tags=None,
+):
     """`qsa_cache_writes`' unfused sequence for all layers at once.
 
     Each layer's main K/V and compressed keys still go through their own writer (paired
@@ -227,7 +289,9 @@ def _batched_writes(pool, rows, norms, tables, layers, positions, trig, starts, 
         span = size * pool.shape[1]
         owner = (logical // pool.shape[1]) % size
         main_valid = valid & (owner == rank.reshape(()).astype(owner.dtype))
-    for (key, value, _), (nk, _), (_, main, _), lay in zip(rows, norms, tables, layers, strict=True):
+    for (key, value, _), (nk, _), (_, main, _), lay in zip(
+        rows, norms, tables, layers, strict=True
+    ):
         k, v = produce_kv(key, value, nk, positions, trig, norm_eps, rotary_dim)
         page = jnp.where(main_valid, main[req, logical // span], len(pool))
         packed = pack_rows(k, v, fp8=fp8, k_scale=lay.k_scale, v_scale=lay.v_scale)
@@ -236,8 +300,10 @@ def _batched_writes(pool, rows, norms, tables, layers, positions, trig, starts, 
     raw = jnp.stack([r[2] for r in rows])
     ring_rows = math.ceil(compress_ratio / 8) * 8
     ids = jnp.concatenate([t[0] for t in tables])
-    ring, tags = ring_tags if ring_tags is not None else read_ring_and_tags(
-        pool, ids, ring_rows * raw.shape[-1], ring_rows * 2
+    ring, tags = (
+        ring_tags
+        if ring_tags is not None
+        else read_ring_and_tags(pool, ids, ring_rows * raw.shape[-1], ring_rows * 2)
     )
     ring = ring.reshape(L, nreq, ring_rows, -1)
     tags = tags.reshape(L, nreq, ring_rows, 2)
@@ -263,9 +329,19 @@ def _batched_writes(pool, rows, norms, tables, layers, positions, trig, starts, 
         raw, ring, tags, jnp.stack([n[1] for n in norms])
     )
     for o, ((_, _, comp), lay) in enumerate(zip(tables, layers, strict=True)):
-        pool = write_compressed(pool, completed[o], complete[o], req, logical, starts, context,
-                                comp, compress_ratio, lay.compressed_slot,
-                                **({"dcp": compressed_dcp} if compressed_dcp is not None else {}))
+        pool = write_compressed(
+            pool,
+            completed[o],
+            complete[o],
+            req,
+            logical,
+            starts,
+            context,
+            comp,
+            compress_ratio,
+            lay.compressed_slot,
+            **({"dcp": compressed_dcp} if compressed_dcp is not None else {}),
+        )
     ids = jnp.where(jnp.tile(active, L), ids, 0)
     return write_ring_and_tags(
         pool, ring.reshape(L * nreq, -1), tags.reshape(L * nreq, -1), ids
@@ -292,8 +368,10 @@ def _main_groups(layers) -> dict[str, list[int]]:
 def _full_groups(pool, layers, groups) -> bool:
     """Every main group has one layer per head slot (served)."""
     half = pool.shape[-2] // 2
-    return all(sorted(layers[i].main_slot for i in m) == list(range(half))
-               for m in groups.values())
+    return all(
+        sorted(layers[i].main_slot for i in m) == list(range(half))
+        for m in groups.values()
+    )
 
 
 def _main_rows(pool, packed, layers, groups, page, offsets):
@@ -304,8 +382,10 @@ def _main_rows(pool, packed, layers, groups, page, offsets):
         return _merged_main_rows(pool, packed, layers, groups, page, offsets)
     half = pool.shape[-2] // 2
     head_slots = [[layers[i].main_slot for i in m] for m in groups.values()]
-    by_slot = [[m[s.index(j)] for m, s in zip(groups.values(), head_slots)]
-               for j in range(half)]
+    by_slot = [
+        [m[s.index(j)] for m, s in zip(groups.values(), head_slots)]
+        for j in range(half)
+    ]
     return jnp.concatenate(
         [_take_layers(packed, idx)[..., :2, :] for idx in by_slot], axis=-2
     )
@@ -316,8 +396,10 @@ def _merged_main_rows(pool, packed, layers, groups, page, offsets):
     packing = pool.shape[-2]
     # A group whose layers write every head slot of its rows needs no read of the
     # old rows.
-    full = [{layers[i].main_slot for i in m} == set(range(packing // 2))
-            for m in groups.values()]
+    full = [
+        {layers[i].main_slot for i in m} == set(range(packing // 2))
+        for m in groups.values()
+    ]
     if not all(full):
         old = pool[jnp.minimum(page, len(pool) - 1), offsets[None]]
     merged = []
@@ -339,7 +421,8 @@ def _row_writes(rows, page, offsets):
     mode="drop")` for `[groups, tokens]` pages: distinct groups own distinct pages and a
     group's valid tokens distinct rows."""
     return (
-        rows.reshape(-1, *rows.shape[2:]), page.reshape(-1),
+        rows.reshape(-1, *rows.shape[2:]),
+        page.reshape(-1),
         jnp.broadcast_to(offsets[None], page.shape).reshape(-1),
     )
 
@@ -348,21 +431,43 @@ def _stacked_ok(pool, layers, count: int) -> bool:
     """`_stacked_writes` gives the stock bytes for this step (else `_batched_writes`)."""
     if not envs.VLLM_TPU_MK_STACKED_QSA_WRITES or count % 128 == 0:
         return False  # 128-token tiles: the stock writers take their tiled kernels
-    if (envs.VLLM_TPU_QSA_COMPRESSED_RUN_WRITE
-            and count >= envs.VLLM_TPU_QSA_COMPRESSED_RUN_WRITE_MIN_TOKENS):
+    if (
+        envs.VLLM_TPU_QSA_COMPRESSED_RUN_WRITE
+        and count >= envs.VLLM_TPU_QSA_COMPRESSED_RUN_WRITE_MIN_TOKENS
+    ):
         return False
     paired = [lay.main_slot >= 0 for lay in layers]
     if any(paired):
         # Paired rows are merged per main group; every layer must name its group.
-        return all(paired) and all(lay.main_group for lay in layers) and (
-            pool.dtype == jnp.float8_e4m3fn and pool.shape[2] == 1
+        return (
+            all(paired)
+            and all(lay.main_group for lay in layers)
+            and (pool.dtype == jnp.float8_e4m3fn and pool.shape[2] == 1)
         )
     return True
 
 
-def _stacked_writes(pool, rows, norms, tables, layers, positions, trig, starts, context, *,
-                    compress_ratio, norm_eps, rotary_dim, dcp=None, compressed_dcp=None,
-                    ring_tags=None, trig_rows=None, uniform_rows=0, step_pages=None):
+def _stacked_writes(
+    pool,
+    rows,
+    norms,
+    tables,
+    layers,
+    positions,
+    trig,
+    starts,
+    context,
+    *,
+    compress_ratio,
+    norm_eps,
+    rotary_dim,
+    dcp=None,
+    compressed_dcp=None,
+    ring_tags=None,
+    trig_rows=None,
+    uniform_rows=0,
+    step_pages=None,
+):
     """`_batched_writes` with every per-layer writer stacked over the layer axis.
 
     For decode-sized steps (not a multiple of 128 tokens) the stock main K/V writer is
@@ -374,13 +479,6 @@ def _stacked_writes(pool, rows, norms, tables, layers, positions, trig, starts, 
     pairs in the same rows) are merged in layer order before the scatter, which is
     what the stock sequence leaves; distinct groups touch distinct pages.
     """
-    if _verify_ok(pool, layers, compress_ratio, dcp, compressed_dcp, ring_tags,
-                  uniform_rows):
-        return _verify_writes(
-            pool, rows, norms, tables, layers, positions, trig, starts, context,
-            compress_ratio=compress_ratio, norm_eps=norm_eps, rotary_dim=rotary_dim,
-            ring_tags=ring_tags, trig_rows=trig_rows, step_pages=step_pages,
-        )
     nreq, L = len(context), len(layers)
     active = starts[1:] > starts[:-1]
     slots = jnp.where(active, jnp.arange(nreq, dtype=jnp.int32), -1)
@@ -406,10 +504,12 @@ def _stacked_writes(pool, rows, norms, tables, layers, positions, trig, starts, 
         )
     )(keys, values, select_stack([n[0] for n in norms]))
     if fp8:
-        scales = jnp.asarray([[lay.k_scale, lay.v_scale] for lay in layers], jnp.float32)
-        packed = jax.vmap(lambda k, v, s: pack_rows(k, v, fp8=True, k_scale=s[0], v_scale=s[1]))(
-            k, v, scales
+        scales = jnp.asarray(
+            [[lay.k_scale, lay.v_scale] for lay in layers], jnp.float32
         )
+        packed = jax.vmap(
+            lambda k, v, s: pack_rows(k, v, fp8=True, k_scale=s[0], v_scale=s[1])
+        )(k, v, scales)
     else:
         packed = jax.vmap(lambda k, v: pack_rows(k, v, fp8=False))(k, v)
     if layers[0].main_slot >= 0:
@@ -433,16 +533,30 @@ def _stacked_writes(pool, rows, norms, tables, layers, positions, trig, starts, 
     raw = jnp.stack([r[2] for r in rows])
     ring_rows = math.ceil(compress_ratio / 8) * 8
     ids = jnp.concatenate([t[0] for t in tables])
-    ring, tags = ring_tags if ring_tags is not None else read_ring_and_tags(
-        pool, ids, ring_rows * raw.shape[-1], ring_rows * 2
+    ring, tags = (
+        ring_tags
+        if ring_tags is not None
+        else read_ring_and_tags(pool, ids, ring_rows * raw.shape[-1], ring_rows * 2)
     )
     ring = ring.reshape(L, nreq, ring_rows, -1)
     tags = tags.reshape(L, nreq, ring_rows, 2)
     # Ring row r is request r's (`slots` is r or -1), so the ring updates are selects.
     update = jax.vmap(
         lambda raw, ring, tags, nik: _indexer_updates(
-            raw, positions, ring, tags, nik, trig, starts, context, slots,
-            compress_ratio, norm_eps, rotary_dim, rows_are_slots=True, meta=meta,
+            raw,
+            positions,
+            ring,
+            tags,
+            nik,
+            trig,
+            starts,
+            context,
+            slots,
+            compress_ratio,
+            norm_eps,
+            rotary_dim,
+            rows_are_slots=True,
+            meta=meta,
         )
     )
     completed, complete, _, _, ring, tags = update(
@@ -451,8 +565,18 @@ def _stacked_writes(pool, rows, norms, tables, layers, positions, trig, starts, 
     dcp_kw = {"dcp": compressed_dcp} if compressed_dcp is not None else {}
     pair, write, mask, vals = jax.vmap(
         lambda keys, done, table: compressed_pairs(
-            pool, keys, done, req, logical, starts, context, table, compress_ratio, 0,
-            meta=meta, **dcp_kw,
+            pool,
+            keys,
+            done,
+            req,
+            logical,
+            starts,
+            context,
+            table,
+            compress_ratio,
+            0,
+            meta=meta,
+            **dcp_kw,
         )
     )(completed, complete, jnp.stack([t[2] for t in tables]))
     layer_pairs = pool.shape[1] // (2 * compress_ratio)
@@ -461,33 +585,128 @@ def _stacked_writes(pool, rows, norms, tables, layers, positions, trig, starts, 
         assert (lay.compressed_slot + 1) * layer_pairs <= pairs_per_page, (
             "packed compressed-key slot exceeds its pool page"
         )
-    shift = jnp.asarray([lay.compressed_slot * layer_pairs for lay in layers], pair.dtype)
+    shift = jnp.asarray(
+        [lay.compressed_slot * layer_pairs for lay in layers], pair.dtype
+    )
     pair = pair + shift[:, None]
-    pairs = (pair.reshape(-1), write.reshape(-1), mask.reshape(-1, *mask.shape[2:]),
-             vals.reshape(-1, *vals.shape[2:]))
+    pairs = (
+        pair.reshape(-1),
+        write.reshape(-1),
+        mask.reshape(-1, *mask.shape[2:]),
+        vals.reshape(-1, *vals.shape[2:]),
+    )
     ids = jnp.where(jnp.tile(active, L), ids, 0)
     rings = (ring.reshape(L * nreq, -1), tags.reshape(L * nreq, -1), ids)
     if one_call:
         return write_step_cache(pool, main_rows, pairs, rings)
-    writer = (write_compressed_pairs_unique if envs.VLLM_TPU_MK_COMPRESSED_UNIQUE_WRITE
-              else write_compressed_pairs)
+    writer = (
+        write_compressed_pairs_unique
+        if envs.VLLM_TPU_MK_COMPRESSED_UNIQUE_WRITE
+        else write_compressed_pairs
+    )
     return write_ring_and_tags(writer(pool, *pairs), *rings)
+
+
+def _verify_groups(layers) -> dict[str, list[int]]:
+    """Main groups for `_verify_writes`; ungrouped layers get singleton groups."""
+    if all(lay.main_group for lay in layers):
+        return _main_groups(layers)
+    groups: dict[str, list[int]] = {}
+    for i, lay in enumerate(layers):
+        groups.setdefault(lay.main_group or f"__solo_{i}", []).append(i)
+    return groups
 
 
 def _verify_ok(
     pool, layers, ratio, dcp, compressed_dcp, ring_tags, uniform_rows
 ) -> bool:
     """`_verify_writes` applies: a uniform verify step of one compression group per
-    request, the ring rows read before the call, paired full main groups, no DCP."""
+    request, the ring rows read before the call, paired main slots, replicated
+    compressed keys (supporting both `dcp=None` and main-KV `dcp`)."""
+    del dcp
     return (
         envs.VLLM_TPU_MK_ONE_CALL_QSA_WRITE
         and ring_tags is not None
         and uniform_rows == ratio
-        and dcp is None
         and compressed_dcp is None
-        and layers[0].main_slot >= 0
-        and _full_groups(pool, layers, _main_groups(layers))
+        and all(lay.main_slot >= 0 for lay in layers)
+        and pool.dtype == jnp.float8_e4m3fn
+        and pool.shape[2] == 1
     )
+
+
+def _verify_main_rows_and_pages(
+    pool, k, v, layers, groups, step_pages, meta, live, ctx_rt, Rt, T, rem
+):
+    """Build per-group main rows `[G, Bq, 1, packing, D]` and pages `[2, G, R]`."""
+    block = pool.shape[1]
+    lead = [g[0] for g in groups.values()]
+    main_pages = _take_layers(step_pages[:2].swapaxes(0, 1), lead).swapaxes(0, 1)
+    main_pages = jnp.where(live[None, None], main_pages, len(pool))
+    scales = jnp.asarray([[lay.k_scale, lay.v_scale] for lay in layers], jnp.float32)
+    half = pool.shape[-2] // 2
+    if _full_groups(pool, layers, groups):
+        by_slot = [
+            [m[[layers[i].main_slot for i in m].index(j)] for m in groups.values()]
+            for j in range(half)
+        ]
+        halves = []
+        for idx in by_slot:
+            sc = _take_layers(scales, idx).reshape(len(idx), 1, 1, 1, 1, 2)
+            halves += [
+                quantize_kv(_take_layers(k, idx)[:, :, :, None], sc[..., 0]),
+                quantize_kv(_take_layers(v, idx)[:, :, :, None], sc[..., 1]),
+            ]
+        return jnp.concatenate(halves, axis=-2), main_pages
+
+    Bq = k.shape[1]
+    packing = pool.shape[-2]
+    packed = jax.vmap(
+        lambda x, y, s: pack_rows(x, y, fp8=True, k_scale=s[0], v_scale=s[1])
+    )(k, v, scales)
+    cross_tok = (rem(ctx_rt, block)[:, None] + jnp.arange(T)[None]) >= block
+    tok_rt = jnp.where(
+        cross_tok[None],
+        main_pages[1, :, :Rt][:, :, None],
+        main_pages[0, :, :Rt][:, :, None],
+    ).reshape(len(groups), Rt * T)
+    if Bq > Rt * T:
+        tok_rt = jnp.pad(tok_rt, ((0, 0), (0, Bq - Rt * T)), constant_values=len(pool))
+    tok_page = jnp.where(meta.valid[None], tok_rt, len(pool))
+    old = pool[jnp.minimum(tok_page, len(pool) - 1), (meta.logical % block)[None]]
+    full_grp = [
+        {layers[i].main_slot for i in m} == set(range(half)) for m in groups.values()
+    ]
+    rows_out = [
+        jnp.zeros((Bq, 1, packing, pool.shape[-1]), pool.dtype)
+        if full_grp[g]
+        else old[g]
+        for g in range(len(groups))
+    ]
+    group_of = {i: g for g, m in enumerate(groups.values()) for i in m}
+    slots = np.arange(packing) // 2
+    for i, lay in enumerate(layers):
+        g_i = group_of[i]
+        mine = (slots == lay.main_slot)[None, None, :, None]
+        vals = main_slot_rows(packed[i], lay.main_slot)
+        rows_out[g_i] = jnp.where(mine, vals, rows_out[g_i])
+        p_i = tok_page[g_i]
+        for g_j in range(g_i + 1, len(groups)):
+            if not full_grp[g_j]:
+                same = ((p_i < len(pool)) & (p_i == tok_page[g_j]))[:, None, None, None]
+                rows_out[g_j] = jnp.where(mine & same, vals, rows_out[g_j])
+
+    later_same = jnp.zeros(main_pages.shape, dtype=bool)
+    for g_i in range(len(groups) - 1):
+        dup = jnp.any(
+            main_pages[:, g_i + 1 :, :] == main_pages[:, g_i : g_i + 1, :],
+            axis=1,
+        )
+        later_same = later_same.at[:, g_i, :].set(dup)
+    main_pages = jnp.where(
+        (main_pages < len(pool)) & ~later_same, main_pages, len(pool)
+    )
+    return jnp.stack(rows_out), main_pages
 
 
 def _pick(index, table):
@@ -605,21 +824,7 @@ def _verify_writes(
     # Each group's rows: its layers' (K, V) side by side in head-slot order
     # (`_main_rows`), quantized as `pack_rows` does.
     assert k.shape[2] == 1, "paired rows hold one KV head per layer"
-    groups = _main_groups(layers)
-    by_slot = [
-        [m[[layers[i].main_slot for i in m].index(j)] for m in groups.values()]
-        for j in range(pool.shape[-2] // 2)
-    ]
-    scales = jnp.asarray([[lay.k_scale, lay.v_scale] for lay in layers], jnp.float32)
-    halves = []
-    for idx in by_slot:
-        sc = _take_layers(scales, idx).reshape(len(idx), 1, 1, 1, 1, 2)
-        halves += [
-            quantize_kv(_take_layers(k, idx)[:, :, :, None], sc[..., 0]),
-            quantize_kv(_take_layers(v, idx)[:, :, :, None], sc[..., 1]),
-        ]
-    main_rows = jnp.concatenate(halves, axis=-2)  # [G, Bq, 1, packing, D]
-
+    groups = _verify_groups(layers)
     ring_rows = math.ceil(ratio / 8) * 8
     assert ring_rows % ratio == 0, (ring_rows, ratio)
     raw = jnp.stack([r[2] for r in rows])
@@ -632,6 +837,9 @@ def _verify_writes(
     slots = jnp.where(live, jnp.arange(R, dtype=jnp.int32), -1)
     c = ctx[:Rt]
     s = rem(c, ratio)
+    main_rows, main_pages = _verify_main_rows_and_pages(
+        pool, k, v, layers, groups, step_pages, meta, live, c, Rt, T, rem
+    )
     # Each token's group-start RoPE row, gathered once per request and layer (the
     # integer first position, then the same gather), repeated over the request's
     # window: only the row completing the group is kept.
@@ -692,9 +900,7 @@ def _verify_writes(
     raw = raw[:, : Rt * T].reshape(L, Rt, T, -1)
     ring, tags = ring_r[:, :Rt], tags_r[:, :Rt]
 
-    lead = [g[0] for g in groups.values()]
     last = ctx - rem(ctx, ratio) + ratio - 1  # the completed group's last position
-    main_pages = _take_layers(step_pages[:2].swapaxes(0, 1), lead).swapaxes(0, 1)
     comp_pages = step_pages[2]
     # main_pages [2, G, R], comp_pages [L, R]
     layer_pairs = block // (2 * ratio)
@@ -706,9 +912,10 @@ def _verify_writes(
     pair = comp_pages * block + div(rem(last, block), 2 * ratio)[None] + shift
     ids = jnp.stack([t[0] for t in tables])
     cross = rem(ctx, block) + T > block
+    main_used = jnp.stack([live, live & cross])[:, None] & (main_pages < len(pool))
     conflicts = _conflicts(
         [main_pages, comp_pages, ids],
-        [jnp.stack([live, live & cross])[:, None], live[None], live[None] & (ids > 0)],
+        [main_used, live[None], live[None] & (ids > 0)],
         pair,
     )
 

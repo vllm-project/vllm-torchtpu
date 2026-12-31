@@ -176,14 +176,9 @@ def make_kv_ring(cx: GQAEmit) -> KVRing:
         def kv_wait(i):
             if "kv" not in skip:
                 s = i % KR
-                if interpret:
-                    for p in range(P_BLK):
-                        pltpu.make_async_copy(
-                            raw_refs[0].at[0], kv_dst(s, p), ksem.at[s]
-                        ).wait()
-                else:
-                    st_ = kv_stage(s)
-                    pltpu.make_async_copy(st_, st_, ksem.at[s]).wait()
+                src_ref = raw_refs[0].at[0] if interpret else kv_src(raw_refs[0], 0)
+                for p in range(P_BLK):
+                    pltpu.make_async_copy(src_ref, kv_dst(s, p), ksem.at[s]).wait()
 
         lax.fori_loop(0, KR, lambda i, _: (kv_start(i), 0)[1], 0)
     else:
