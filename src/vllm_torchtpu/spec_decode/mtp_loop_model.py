@@ -27,6 +27,8 @@ which ``support_torch_compile`` cannot read. The dims are spelled out below
 anyway, so nothing here depends on annotation style.
 """
 
+from typing import Any
+
 import torch
 from torch import nn
 from vllm.compilation.decorators import support_torch_compile
@@ -83,3 +85,91 @@ class MtpLoopStepModel(nn.Module):
             inputs_embeds,
             spec_step_idx,
         )
+
+
+DECODE_ROWS_MULTIPLE = 16
+
+
+def decode_rows_count(tokens, tokens_per_request):
+    """Row count for a ``tokens``-token bucket: ``ceil(tokens / tokens_per_request)``
+    rounded up to a multiple of ``DECODE_ROWS_MULTIPLE``."""
+    step = DECODE_ROWS_MULTIPLE * tokens_per_request
+    return (tokens + step - 1) // step * DECODE_ROWS_MULTIPLE
+
+
+class MtpStep0RowsModel(nn.Module):
+    """Separately compiled MTP step-0 program at selected rows.
+    Subclasses define distinct ``forward`` methods for AOT artifact keying."""
+
+    def __init__(
+        self,
+        *,
+        vllm_config: VllmConfig,
+        prefix: str = "",
+        mtp: nn.Module,
+        tokens_per_request: int = 0,
+    ) -> None:
+        super().__init__()
+        # Own compile-cache folder, as in MtpLoopStepModel.
+        self.prefix = prefix
+        self.mtp = mtp
+        self.tokens_per_request = tokens_per_request
+
+    def _step0(self, input_ids, positions, hidden_states, draft_rows):
+        return type(self.mtp).forward(
+            self.mtp,
+            input_ids,
+            positions,
+            hidden_states,
+            None,
+            None,
+            0,
+            draft_rows,
+        )
+
+
+class MtpStep0DecodeRows(MtpStep0RowsModel):
+    """Slices token-length ``draft_rows`` to ``decode_rows_count`` entries."""
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        draft_rows: torch.Tensor,
+    ) -> Any:
+        rows = draft_rows[
+            : decode_rows_count(draft_rows.shape[0], self.tokens_per_request)
+        ]
+        return self._step0(input_ids, positions, hidden_states, rows)
+
+
+def build_mtp_step0_rows_model(
+    *,
+    vllm_config: VllmConfig,
+    prefix: str,
+    mtp: nn.Module,
+    dynamic_arg_dims: dict,
+    tokens_per_request: int,
+) -> nn.Module:
+    """Compile ``MtpStep0DecodeRows`` with the draft's own dynamic dims plus
+    ``draft_rows`` dim 0."""
+    if tokens_per_request <= 0:
+        raise ValueError(
+            f"tokens_per_request must be positive, got {tokens_per_request}"
+        )
+    dims = {
+        k: v
+        for k, v in dict(dynamic_arg_dims).items()
+        if k in ("input_ids", "positions", "hidden_states")
+    }
+    dims["draft_rows"] = 0
+    cls = support_torch_compile(dynamic_arg_dims=dims)(
+        type(MtpStep0DecodeRows.__name__, (MtpStep0DecodeRows,), {})
+    )
+    return cls(
+        vllm_config=vllm_config,
+        prefix=prefix,
+        mtp=mtp,
+        tokens_per_request=tokens_per_request,
+    )

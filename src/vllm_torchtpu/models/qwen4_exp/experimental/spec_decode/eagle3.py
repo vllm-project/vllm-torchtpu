@@ -57,6 +57,7 @@ from vllm_torchtpu.spec_decode.utils import (
     _force_draft_tp1,
     disable_ep_weight_filter_for_replicated_draft,
     dp_lockstep_num_reqs,
+    fit_rows,
     iter_mtp_shared_heads,
     maybe_share_embeddings,
     maybe_share_lm_head,
@@ -582,15 +583,20 @@ class Eagle3Proposer(_SharedEagle3Proposer):
 
         self._validate_mtp_layer_count()
         self._init_mtp_index_sharing()
-        bind = getattr(self.draft_model, "bind_shared_selection", None)
-        if bind is not None and bind(
-            target_model, self.vllm_config.scheduler_config.max_num_batched_tokens
-        ):
-            logger.info("MTP draft attends the target's last QSA selection.")
         if self._share_mtp_indices:
             self._build_mtp_loop_model()
         self._build_mtp_fused_loop()
         self._draft_rows = self._resolve_draft_rows()
+        bind = getattr(self.draft_model, "bind_shared_selection", None)
+        if (
+            self._draft_rows
+            and bind is not None
+            and bind(
+                target_model,
+                self.vllm_config.scheduler_config.max_num_batched_tokens,
+            )
+        ):
+            logger.info("MTP draft attends the target's last QSA selection.")
 
         # IndexShare assumes the draft owns its KV cache and advances
         # positions once per step; cross-model KV sharing freezes them and
@@ -607,23 +613,6 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                 "freezes; the combination is unvalidated."
             )
 
-    def _draft_rows_len(self, chunk: DraftChunkInputs) -> int:
-        """Draft step 0's fixed `draft_rows` length: the chunk's request
-        capacity, the length of the seq_lens its attention metadata carries.
-
-        Qwen4ExpMTP keeps `draft_rows` static (not in its dynamic_arg_dims),
-        so every token bucket's compiled program takes it at this one length.
-        Matching the metadata's request rows keeps pooled_qsa_rows on its
-        row-wise decode path (len(rows) <= len(context)).
-        """
-        runner = self.runner
-        if chunk.attn_ctx.use_max_model_len:
-            capacity = runner.num_reqs_max_model_len
-        else:
-            capacity = runner.num_reqs_most_model_len
-        assert capacity is not None
-        return int(capacity)
-
     def _seed_extras_rows(self, chunk: DraftChunkInputs) -> int:
         """`num_rows` for the fused async seed: the chunk's draft-rows length
         when the seed program also returns step 0's draft rows and padded
@@ -636,31 +625,6 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         ):
             return self._draft_rows_len(chunk)
         return 0
-
-    def _padded_draft_rows(
-        self, last_token_indices: torch.Tensor, num_rows: int
-    ) -> torch.Tensor:
-        """Draft step 0's row selection at the fixed length `num_rows`.
-
-        The draft's compiled program is picked by the step's token bucket
-        alone, while the padded request count p varies within a bucket, so
-        `draft_rows` must not follow p (RuntimeProgramInputMismatch). The
-        first chunk.num_reqs <= num_rows entries are real; past them
-        last_token_indices holds filler, so truncate or pad with -1 (no row).
-        """
-        rows = last_token_indices[:num_rows]
-        pad = num_rows - rows.shape[0]
-        if pad > 0:
-            rows = torch.nn.functional.pad(rows, (0, pad), value=-1)
-        return rows
-
-    @staticmethod
-    def _fit_draft_rows_output(out: torch.Tensor, rows: int) -> torch.Tensor:
-        """The draft's [num_rows, ...] row output resized to the p carry rows
-        (rows past the chunk's real requests are padding either way)."""
-        if out.shape[0] >= rows:
-            return out[:rows]
-        return torch.nn.functional.pad(out, (0, 0, 0, rows - out.shape[0]))
 
     def _resolve_draft_rows(self) -> bool:
         """Whether draft step 0 runs at each request's last token only.
@@ -1145,9 +1109,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         draft_rows = (
             extras[0]
             if extras is not None
-            else self._padded_draft_rows(
-                last_token_indices, self._draft_rows_len(chunk)
-            )
+            else fit_rows(last_token_indices, self._draft_rows_len(chunk), value=-1)
         )
         num_tokens = input_ids.shape[0]
         with (
@@ -1175,7 +1137,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             )
         if self._loop_takes_width(draft_rows.shape[0], rows):
             return carry, token, pos
-        return self._fit_draft_rows_output(carry, rows), token[:rows], pos[..., :rows]
+        return fit_rows(carry, rows), token[:rows], pos[..., :rows]
 
     def _loop_takes_width(self, width: int, rows: int) -> bool:
         """Whether the loop can run at `width` (>= the p carry rows) on a warmed
@@ -1305,7 +1267,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         draft_rows = (
             extras[0]
             if extras is not None
-            else self._padded_draft_rows(last_token_indices, width)
+            else fit_rows(last_token_indices, width, value=-1)
         )
         K = self.speculative_config.num_speculative_tokens
         if self._mk_draft_step0_loop is None:
@@ -2150,8 +2112,8 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                 (
                     self._seed_extras[id(chunk)][0]
                     if id(chunk) in self._seed_extras
-                    else self._padded_draft_rows(
-                        last_token_indices, self._draft_rows_len(chunk)
+                    else fit_rows(
+                        last_token_indices, self._draft_rows_len(chunk), value=-1
                     )
                 )
                 if self._draft_rows
@@ -2176,8 +2138,8 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             if self._draft_rows:
                 # Back from the fixed draft_rows length to the p carry rows.
                 rows = last_token_indices.shape[0]
-                last_hidden = self._fit_draft_rows_output(last_hidden, rows)
-                hidden = self._fit_draft_rows_output(hidden, rows)
+                last_hidden = fit_rows(last_hidden, rows)
+                hidden = fit_rows(hidden, rows)
             # [p, h] / [p] carries + first-pass draft token, computed in compiled
             # regions (the three gathers, then lm-head+argmax) so torch-tpu's
             # eager DEFER_AND_FUSE path can't fuse them into per-context programs.
@@ -3258,12 +3220,6 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                 "the target forward returned none for this chunk."
             )
         return aux
-
-    def _draft_target_hidden_size(self) -> int:
-        """Width of draft step 0's target hidden input and of the loop carry."""
-        assert self.draft_model is not None
-        width = getattr(self.draft_model, "target_hidden_size", None)
-        return int(width) if width is not None else self._draft_hidden_size()
 
     def _draft_uses_aux_hidden_state(self) -> bool:
         """Whether this draft checkpoint feeds combine_hidden_states the

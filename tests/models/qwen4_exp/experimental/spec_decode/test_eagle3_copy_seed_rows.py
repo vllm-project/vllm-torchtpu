@@ -29,6 +29,7 @@ from vllm_torchtpu.models.qwen4_exp.experimental.spec_decode.eagle3 import (
     _async_seed_inputs_impl,
     _maybe_pad_dim0,
 )
+from vllm_torchtpu.spec_decode.utils import fit_rows
 
 
 @pytest.mark.parametrize("p,num_rows", [(4, 6), (8, 4)])
@@ -73,7 +74,7 @@ def test_async_seed_inputs_impl_extras_and_bootstrap_pad_parity(p: int, num_rows
     lti, nti, rej = _async_draft_seed_impl(next_tokens, num_draft, qsl, num_reqs)
     assert torch.equal(ids_e, proposer._draft_seed_input_ids(input_ids, lti, nti))
     assert torch.equal(gather_e, _maybe_pad_dim0(lti[:p], p))
-    assert torch.equal(rows_e, proposer._padded_draft_rows(gather_e, num_rows))
+    assert torch.equal(rows_e, fit_rows(gather_e, num_rows, value=-1))
     assert torch.equal(rej_pad_e, _maybe_pad_dim0(rej[:num_rows], num_rows))
 
     # Bootstrap pad parity: repeating the last real (index, token) pair up to p
