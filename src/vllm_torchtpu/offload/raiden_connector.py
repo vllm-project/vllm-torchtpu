@@ -238,7 +238,6 @@ class _ReqTrace:
 
     trace_headers: dict[str, str]
     role: str
-    recorded_mono_ns: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -353,14 +352,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         self._in_flight_load_traces: dict[int, _InFlightLoadTrace] = {}
 
     def _evict_stale_traces(self, now_ns: int | None = None) -> None:
+        """Leak guard for abandoned in-flight load jobs (req traces end on finish)."""
         now = time.perf_counter_ns() if now_ns is None else now_ns
-        stale_reqs = [
-            req_id
-            for req_id, entry in self._req_traces.items()
-            if now - entry.recorded_mono_ns > _TRACE_TTL_NS
-        ]
-        for req_id in stale_reqs:
-            del self._req_traces[req_id]
         stale_jobs = [
             job_id
             for job_id, entry in self._in_flight_load_traces.items()
@@ -373,12 +366,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         super().on_new_request(request)
         headers = request.trace_headers
         if headers and is_otel_sampled(headers):
-            now_ns = time.perf_counter_ns()
-            self._evict_stale_traces(now_ns)
             self._req_traces[request.request_id] = _ReqTrace(
                 trace_headers=dict(headers),
                 role=derive_vllm_role(request.kv_transfer_params),
-                recorded_mono_ns=now_ns,
             )
 
     def request_finished(self, request: Request) -> tuple[bool, dict[str, Any] | None]:
@@ -574,7 +564,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                         instrumentation_name=_TRACE_INSTRUMENTATION_NAME,
                     )
 
-        if self._req_traces or self._in_flight_load_traces:
+        if self._in_flight_load_traces:
             self._evict_stale_traces()
 
         # Return empty load_jobs/store_jobs: workers act as passive DMA endpoints.

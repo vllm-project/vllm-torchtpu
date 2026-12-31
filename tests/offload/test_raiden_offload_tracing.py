@@ -11,13 +11,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Unit tests for L1 ``kv_offload.load`` tracing in TPURaidenOffloadingScheduler."""
+"""Unit tests for ``kv_offload.load`` tracing in TPURaidenOffloadingScheduler."""
 
 from __future__ import annotations
 
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
@@ -35,6 +35,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
 from vllm.v1.kv_offload.base import GPULoadStoreSpec
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
+from tests.offload.test_raiden_store_offload import (
+    _make_hashed_request,
+    _make_real_scheduler,
+)
 from tests.tracing.otel_test_utils import (
     PARENT_SPAN_ID,
     SAMPLED_HEADERS,
@@ -44,6 +48,7 @@ from tests.tracing.otel_test_utils import (
 )
 from vllm_torchtpu.offload.raiden_connector import (
     _TRACE_TTL_NS,
+    TPURaidenOffloadingConnector,
     TPURaidenOffloadingScheduler,
     derive_vllm_role,
 )
@@ -100,7 +105,7 @@ def _make_scheduler() -> tuple[TPURaidenOffloadingScheduler, _FakeManager]:
 
     with patch.object(OffloadingConnectorScheduler, "__init__", _fake_super_init):
         sched = TPURaidenOffloadingScheduler(
-            spec=None,  # type: ignore[arg-type]
+            spec=SimpleNamespace(prefix_lookup_log=False, staging_blocks=0),  # type: ignore[arg-type]
             vllm_config=None,  # type: ignore[arg-type]
             kv_cache_config=None,  # type: ignore[arg-type]
         )
@@ -171,35 +176,88 @@ def test_derive_vllm_role(kv_params: dict[str, Any] | None, expected_role: str) 
 
 
 @pytest.mark.parametrize(
-    ("kv_params", "expected_role"),
+    ("kv_params", "expected_role", "keys", "blocks", "key_sources", "expected_tier"),
     [
-        ({"_p_side_truncated": True}, "unified"),
-        ({"do_remote_prefill": True, "req_id": "p1"}, "decode"),
+        (
+            {"_p_side_truncated": True},
+            "unified",
+            ["k1"],
+            [10],
+            {"k1": ((CacheHitSource.HOST, 1),)},
+            "host",
+        ),
+        (
+            {"do_remote_prefill": True, "req_id": "p1"},
+            "decode",
+            ["k1"],
+            [10],
+            {"k1": ((CacheHitSource.P2P, 1),)},
+            "peer",
+        ),
+        (
+            None,
+            "unified",
+            ["k1"],
+            [10],
+            {"k1": ((CacheHitSource.DISK, 2),)},
+            "storage",
+        ),
+        (
+            {"do_remote_prefill": True, "req_id": "p1"},
+            "decode",
+            ["k1", "k2"],
+            [10, 11],
+            {
+                "k1": ((CacheHitSource.HOST, 1),),
+                "k2": ((CacheHitSource.DISK, 1),),
+            },
+            "mixed",
+        ),
+        (
+            None,
+            "unified",
+            ["k1"],
+            [10],
+            {},
+            None,
+        ),
+        (
+            None,
+            "unified",
+            ["k1"],
+            [10],
+            {"k1": ((CacheHitSource.HOST, 0),)},
+            None,
+        ),
     ],
 )
-def test_offload_load_role_and_pinned_tiers(
+def test_offload_load_role_pinned_tiers_and_timestamps(
     otel_exporter: InMemorySpanExporter,  # noqa: F811
-    kv_params: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    kv_params: dict[str, Any] | None,
     expected_role: str,
+    keys: list[str],
+    blocks: list[int],
+    key_sources: dict[str, Any],
+    expected_tier: str | None,
 ) -> None:
+    wall_ns = [1_700_000_000_000_000_000]
+    mono_ns = [5_000_000_000]
+    monkeypatch.setattr(
+        "vllm_torchtpu.offload.raiden_connector.time.time_ns", lambda: wall_ns[0]
+    )
+    monkeypatch.setattr(
+        "vllm_torchtpu.offload.raiden_connector.time.perf_counter_ns",
+        lambda: mono_ns[0],
+    )
+
     sched, manager = _make_scheduler()
     with patch.object(OffloadingConnectorScheduler, "on_new_request"):
         sched.on_new_request(_make_req("r1", kv_transfer_params=kv_params))
 
-    _step(
-        sched,
-        _load_meta(
-            1,
-            "r1",
-            ["k1", "k2"],
-            [10, 11],
-            key_sources={
-                "k1": ((CacheHitSource.HOST, 1),),
-                "k2": ((CacheHitSource.DISK, 1),),
-            },
-        ),
-    )
+    _step(sched, _load_meta(1, "r1", keys, blocks, key_sources=key_sources))
     assert otel_exporter.get_finished_spans() == ()
+    mono_ns[0] += 4_250_000  # 4.25 ms elapsed
     manager._finished.append(
         FinishedJob(job_id=1, op=AdmissionOp.LOAD, success=True, req_id="r1")
     )
@@ -211,12 +269,16 @@ def test_offload_load_role_and_pinned_tiers(
     assert span.status.status_code == StatusCode.UNSET
     assert format(span.context.trace_id, "032x") == TRACE_ID
     assert format(span.parent.span_id, "016x") == PARENT_SPAN_ID
-    assert dict(span.attributes or {}) == {
+    assert span.start_time == 1_700_000_000_000_000_000
+    assert span.end_time == 1_700_000_000_004_250_000
+    expected_attrs: dict[str, Any] = {
         "vllm.request.id": "r1",
         "vllm.role": expected_role,
-        "tpu_raiden.offload.tier": "mixed",
-        "tpu_raiden.num_blocks": 2,
+        "tpu_raiden.num_blocks": len(blocks),
     }
+    if expected_tier is not None:
+        expected_attrs["tpu_raiden.offload.tier"] = expected_tier
+    assert dict(span.attributes or {}) == expected_attrs
 
 
 def test_offload_unpinned_sync_failure_omits_tier(
@@ -235,6 +297,26 @@ def test_offload_unpinned_sync_failure_omits_tier(
         "vllm.role": "unified",
         "tpu_raiden.num_blocks": 1,
     }
+
+
+def test_offload_real_connector_request_finished_clears_req_traces(
+    otel_exporter: InMemorySpanExporter,  # noqa: F811
+) -> None:
+    """Exercises unpatched TPURaidenOffloadingConnector.request_finished path."""
+    manager = MagicMock(spec=RaidenOffloadingManager)
+    sched = _make_real_scheduler(manager)
+    connector = object.__new__(TPURaidenOffloadingConnector)
+    connector.connector_scheduler = sched
+
+    req = _make_hashed_request("r-real-fin", prompt_tokens=32)
+    req.trace_headers = SAMPLED_HEADERS
+    sched.on_new_request(req)
+    assert "r-real-fin" in sched._req_traces
+
+    delay_free, params = connector.request_finished(req, [0, 1])
+    assert delay_free is False
+    assert params is None
+    assert "r-real-fin" not in sched._req_traces
 
 
 def test_offload_mid_load_abort_emits_after_request_finished(
@@ -270,11 +352,11 @@ def test_offload_mid_load_abort_emits_after_request_finished(
     assert 4 not in sched._in_flight_load_traces
 
 
-def test_offload_unsampled_and_ttl_eviction(
+def test_offload_long_lived_request_keeps_trace_and_inflight_job_ttl_evicts(
     otel_exporter: InMemorySpanExporter,  # noqa: F811
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    sched, _ = _make_scheduler()
+    sched, manager = _make_scheduler()
     with patch.object(OffloadingConnectorScheduler, "on_new_request"):
         sched.on_new_request(_make_req("r-u", trace_headers=UNSAMPLED_HEADERS))
         sched.on_new_request(_make_req("r-ts", trace_headers={"tracestate": "a=b"}))
@@ -285,7 +367,43 @@ def test_offload_unsampled_and_ttl_eviction(
         "vllm_torchtpu.offload.raiden_connector.time.perf_counter_ns", lambda: now_ns[0]
     )
     with patch.object(OffloadingConnectorScheduler, "on_new_request"):
-        sched.on_new_request(_make_req("r-old"))
-        now_ns[0] += _TRACE_TTL_NS + 1
-        sched.on_new_request(_make_req("r-new"))
-    assert set(sched._req_traces) == {"r-new"}
+        sched.on_new_request(_make_req("r-long"))
+
+    # A load triggered > _TRACE_TTL_NS after arrival (e.g. preemption reload)
+    # must still emit its kv_offload.load span.
+    now_ns[0] += _TRACE_TTL_NS + 5_000_000_000
+    _step(
+        sched,
+        _load_meta(
+            10, "r-long", ["k1"], [3], key_sources={"k1": ((CacheHitSource.HOST, 1),)}
+        ),
+    )
+    now_ns[0] += 1_000_000
+    manager._finished.append(
+        FinishedJob(job_id=10, op=AdmissionOp.LOAD, success=True, req_id="r-long")
+    )
+    _step(sched)
+    assert len(otel_exporter.get_finished_spans()) == 1
+    assert otel_exporter.get_finished_spans()[0].attributes["vllm.request.id"] == (
+        "r-long"
+    )
+    otel_exporter.clear()
+
+    # An abandoned in-flight load job is evicted past _TRACE_TTL_NS on _step().
+    _step(
+        sched,
+        _load_meta(
+            11, "r-long", ["k1"], [4], key_sources={"k1": ((CacheHitSource.HOST, 1),)}
+        ),
+    )
+    assert 11 in sched._in_flight_load_traces
+    now_ns[0] += _TRACE_TTL_NS + 1
+    _step(sched)
+    assert 11 not in sched._in_flight_load_traces
+
+    # Late FinishedJob after TTL eviction must not emit a span.
+    manager._finished.append(
+        FinishedJob(job_id=11, op=AdmissionOp.LOAD, success=True, req_id="r-long")
+    )
+    _step(sched)
+    assert otel_exporter.get_finished_spans() == ()
