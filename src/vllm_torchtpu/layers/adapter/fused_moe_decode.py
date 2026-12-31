@@ -84,7 +84,7 @@ from vllm_torchtpu.kernels.experimental.fused_moe_decode import (
     vmem_bytes,
 )
 from vllm_torchtpu.kernels.megablox.gmm_v2 import SILU_AND_MUL_CLAMP_LIMIT
-from vllm_torchtpu.layers.adapter import moe_routing
+from vllm_torchtpu.layers.adapter import moe_routing, token_padding
 from vllm_torchtpu.layers.adapter.linear_common import _quantized_matmul_jax
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
     fused_moe_func,
@@ -130,6 +130,10 @@ _REPLICA_BUFFERS = ("_fmd_rw1", "_fmd_rw2", "_fmd_rw1s", "_fmd_rw2s")
 # (a weight update after load would leave it stale, as the replica slots).
 _ROUTE_ATTR = "_fused_moe_decode_route"
 _ROUTE_BIAS_BUFFER = "_fmd_bias"
+# A target-model layer that routes in the kernel also reads the runner's
+# token-padding mask, which describes the target's rows (a drafter's forward
+# has its own).
+_PADDING_ATTR = "_fused_moe_decode_reads_padding"
 # Rows the in-kernel router takes (tokens on lanes); larger steps up to the
 # token cap route in XLA.
 _ROUTE_IN_KERNEL_MAX_ROWS = 128
@@ -299,6 +303,7 @@ def _layer(
     route=None,
     scores=None,
     score_bias=None,
+    padding=None,
     gmm_reduce=True,
 ):
     """Per-rank body of the op: the kernel up to `max_tokens`, GMM MoE above
@@ -308,7 +313,10 @@ def _layer(
     replica slots, which the kernel and the GMM MoE both balance over. route:
     (topk, renormalize, route_scale) when the kernel routes from `scores` and
     `score_bias` itself, up to _ROUTE_IN_KERNEL_MAX_ROWS rows; tw and ti then
-    serve the larger steps only."""
+    serve the larger steps only. padding: the token-padding mask (bool, True
+    on a padding row, at least as long as the step) with `route`: in the
+    kernel's steps a padding row routes nowhere, so the experts only padding
+    rows pick are neither streamed nor counted in the replica balance."""
     start = rank[0, 1] if expert_parallel else None
     if x.shape[0] > max_tokens:
         return _gmm_layer(
@@ -348,6 +356,14 @@ def _layer(
         route is not None
         and x.shape[0] + (-x.shape[0]) % 16 <= _ROUTE_IN_KERNEL_MAX_ROWS
     )
+    if padding is not None:
+        # A zero route weight is a route the kernel skips; a zero score is
+        # the routed kernel's zero weight.
+        live = jnp.logical_not(padding[: x.shape[0], None])
+        if routed:
+            scores = jnp.where(live, scores, jnp.zeros_like(scores))
+        else:
+            tw = jnp.where(live, tw, jnp.zeros_like(tw))
     logger.info(
         "Fused MoE decode kernel traced for %d tokens (%s, ring %d, routing in %s)",
         x.shape[0],
@@ -413,13 +429,15 @@ def _build_op(
     replicas: bool = False,
     route: tuple[int, bool, float] | None = None,
     gmm_reduce: bool = True,
+    padding: bool = False,
 ):
     """replicas: the op takes the layer's replica slots (w1, w2, w1 scale,
     w2 scale, each [R, ...]) as four more per-rank operands. route: (topk,
     renormalize, route_scale): the op also takes the router's scores [T, nE]
     f32 and correction bias [nE] f32, replicated, last, and decode steps
-    route in the kernel (see _layer). gmm_reduce=False: steps above the token
-    cap come out TP-partial (`defer_gmm_reduce`)."""
+    route in the kernel (see _layer); with `padding`, then the token-padding
+    mask, replicated. gmm_reduce=False: steps above the token cap come out
+    TP-partial (`defer_gmm_reduce`)."""
     key = (
         id(mesh),
         n_ranks,
@@ -432,6 +450,7 @@ def _build_op(
         replicas,
         route,
         gmm_reduce,
+        padding,
     )
     op = _OPS.get(key)
     if op is not None:
@@ -454,20 +473,22 @@ def _build_op(
         (spec,) * 9
         + (PartitionSpec(), spec, spec, spec)
         + (spec,) * (4 * replicas)
-        + (PartitionSpec(),) * (2 * (route is not None))
+        + (PartitionSpec(),) * ((2 + padding) * (route is not None))
     )
 
     def per_rank(*a):
-        # (13 operands, rank last) [+ 4 replica slot arrays] [+ scores, bias]
+        # (13 operands, rank last) [+ 4 replica slot arrays]
+        # [+ scores, bias, padding mask]
         rank = a[12]
         repl = tuple(a[13 : 13 + 4 * replicas]) or None
-        routing = a[13 + 4 * replicas :] or (None, None)
+        routing = (*a[13 + 4 * replicas :], None, None, None)
         return local(
             rank,
             *a[:12],
             replica_weights=repl,
             scores=routing[0],
             score_bias=routing[1],
+            padding=routing[2],
         )
 
     def run(*operands):
@@ -478,9 +499,58 @@ def _build_op(
         operands[11] = operands[11].astype(jnp.int32)
         return body(*operands)
 
-    if route is not None:
+    assert route is None or replicas, "in-kernel routing needs replica slots"
+    if route is not None and padding:
+        # Same operands as the replica op below, then the routing's two and
+        # the token-padding mask.
+
+        def fn(
+            x: jax.Array,
+            w1: jax.Array,
+            w2: jax.Array,
+            w1_scale: jax.Array,
+            w2_scale: jax.Array,
+            shared_w1: jax.Array,
+            shared_w1_scale: jax.Array,
+            shared_w2: jax.Array,
+            shared_w2_scale: jax.Array,
+            shared_gate_weight: jax.Array,
+            tw: jax.Array,
+            ti: jax.Array,
+            rank: jax.Array,
+            replica_w1: jax.Array,
+            replica_w2: jax.Array,
+            replica_w1_scale: jax.Array,
+            replica_w2_scale: jax.Array,
+            scores: jax.Array,
+            score_bias: jax.Array,
+            padding_mask: jax.Array,
+        ) -> jax.Array:
+            return run(
+                x,
+                w1,
+                w2,
+                w1_scale,
+                w2_scale,
+                shared_w1,
+                shared_w1_scale,
+                shared_w2,
+                shared_w2_scale,
+                shared_gate_weight,
+                tw,
+                ti,
+                rank,
+                replica_w1,
+                replica_w2,
+                replica_w1_scale,
+                replica_w2_scale,
+                scores,
+                score_bias,
+                padding_mask,
+            )
+
+    elif route is not None:
         # Same operands as the replica op below, then the routing's two.
-        assert replicas, "in-kernel routing is armed with replica slots only"
 
         def fn(
             x: jax.Array,
@@ -1016,8 +1086,9 @@ def _in_kernel_route(runner, n_ranks: int) -> tuple | None:
     gathered from the scores. A custom routing function, hash routing, grouped
     top-k, a capture hook, a routing-simulation strategy other than
     uniform_random (handed to the kernel as noise, see _route_operands), or
-    zeroed padding routes (TPU_MOE_SKIP_PADDED_TOKENS, whose mask the kernel
-    does not read) keep the XLA routing."""
+    zeroed padding routes (TPU_MOE_SKIP_PADDED_TOKENS, whose mask a drafter's
+    layer does not read) keep the XLA routing. Without it a target-model
+    layer still routes its padding rows nowhere (see _layer)."""
     from vllm_torchtpu.layers.adapter import moe_routing
 
     if not envs.FUSED_MOE_DECODE_ROUTE_IN_KERNEL or envs.TPU_MOE_SKIP_PADDED_TOKENS:
@@ -1064,6 +1135,25 @@ def _route_operands(layer, router_logits: torch.Tensor, scoring_func: str):
     if moe_routing.is_uniform_random_simulation():
         return moe_routing.uniform_random_logits(router_logits), torch.zeros_like(bias)
     return moe_routing._apply_scoring_fn(scoring_func, router_logits.float()), bias
+
+
+def reads_padding_mask(model: torch.nn.Module) -> bool:
+    """Whether a layer of `model` reads the runner's token-padding mask (a
+    target-model layer that routes in the kernel); the runner then keeps one."""
+    return any(
+        getattr(getattr(m, "_quant_method", None), _PADDING_ATTR, False)
+        for m in model.modules()
+    )
+
+
+def _padding_mask() -> torch.Tensor:
+    state = token_padding._padding_state
+    if state is None:
+        raise RuntimeError(
+            "fused MoE decode kernel: in-kernel routing needs the token-padding "
+            "mask, which the model runner keeps once reads_padding_mask() holds"
+        )
+    return state.local_padding_mask
 
 
 def arm_fused_moe_decode(
@@ -1185,6 +1275,9 @@ def arm_fused_moe_decode(
         route = (
             _in_kernel_route(runner, n_ranks) if replicas and not shared_gated else None
         )
+        # decode_steps_only marks the target model, whose rows the runner's
+        # padding mask describes.
+        padding = route is not None and decode_steps_only
         build_op = functools.partial(
             _build_op,
             mesh,
@@ -1197,6 +1290,7 @@ def arm_fused_moe_decode(
             swiglu_limit,
             bool(replicas),
             route[1:] if route is not None else None,
+            padding=padding,
         )
         gmm_reduce = not getattr(runner, _RUNNER_DEFER_GMM_REDUCE_ATTR, False)
         if not gmm_reduce:
@@ -1207,6 +1301,7 @@ def arm_fused_moe_decode(
             layer.register_buffer(name, tensor, persistent=False)
         if route is not None:
             setattr(runner._quant_method, _ROUTE_ATTR, route)
+            setattr(runner._quant_method, _PADDING_ATTR, padding)
             bias = getattr(layer, "e_score_correction_bias", None)
             layer.register_buffer(
                 _ROUTE_BIAS_BUFFER,
@@ -1297,7 +1392,11 @@ def fused_moe_decode(
         else []
     )
     route = getattr(quant_method, _ROUTE_ATTR, None)
-    routing = [] if route is None else _route_operands(layer, router_logits, route[0])
+    routing = (
+        [] if route is None else list(_route_operands(layer, router_logits, route[0]))
+    )
+    if getattr(quant_method, _PADDING_ATTR, False):
+        routing.append(_padding_mask())
     return op(
         x,
         layer.w13_weight,

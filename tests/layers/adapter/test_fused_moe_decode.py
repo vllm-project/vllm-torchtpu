@@ -29,6 +29,7 @@ from vllm.model_executor.layers.activation import SiluAndMul
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.distributed.ep_mesh import EP_AXIS_NAME
 from vllm_torchtpu.layers.adapter import fused_moe_decode as bridge
+from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8MoEMethodTPU
 
 H = 8
@@ -121,6 +122,55 @@ def test_routed_dispatch(monkeypatch, tokens):
         assert calls[0][3:] == (2, True, 1.0)
     else:
         assert calls[0] == (("kernel",) if tokens <= 256 else ("gmm",))
+
+
+@pytest.mark.parametrize("tokens", [16, 128, 256, 512])
+def test_padding_rows_route_nowhere(monkeypatch, tokens):
+    """With the token-padding mask: up to 128 rows the routed kernel sees zero
+    scores (zero route weights) on padding rows, up to the cap the kernel
+    sees zero route weights there; live rows keep theirs. The GMM MoE above
+    the cap is not masked."""
+    seen = {}
+
+    def routed(rank, x, *args, **kwargs):
+        seen["scores"] = np.asarray(args[8])
+        return x
+
+    def kernel(rank, x, *args, **kwargs):
+        seen["tw"] = np.asarray(args[9])
+        return x
+
+    def gmm(*args, **kwargs):
+        seen["tw"] = np.asarray(args[10])
+        return args[0]
+
+    monkeypatch.setattr(bridge, "fused_moe_decode_routed", routed)
+    monkeypatch.setattr(bridge, "_kernel_body", kernel)
+    monkeypatch.setattr(bridge, "_gmm_layer", gmm)
+    monkeypatch.setattr(bridge, "plan_weight_ring", lambda *a, **k: (None, 3))
+    live = tokens - 5
+    padding = np.arange(1024) >= live  # longer than the step, as the runner's
+    w = np.zeros((1, 1), np.float32)
+    bridge._layer(
+        np.array([[3, 192]], np.int32),
+        np.zeros((tokens, H), np.float32),
+        *([w] * 9),
+        np.full((tokens, 2), 0.5, np.float32),
+        np.zeros((tokens, 2), np.int32),
+        n_ranks=8,
+        topk=2,
+        expert_parallel=True,
+        max_tokens=256,
+        route=(2, True, 1.0),
+        scores=np.full((tokens, 16), 0.25, np.float32),
+        score_bias=np.zeros((16,), np.float32),
+        padding=padding,
+    )
+    if tokens > 256:
+        assert (seen["tw"] == 0.5).all()
+        return
+    masked = seen["scores"] if tokens <= 128 else seen["tw"]
+    assert (masked[:live] != 0).all() and (masked[live:] == 0).all()
 
 
 def _routing_runner(**overrides):
@@ -681,6 +731,8 @@ def test_decode_steps_arming_hands_larger_steps_to_the_runner(
         bridge, "_expert_block_ranks", lambda n, *_a: (tuple(range(n)),) * 2
     )
     monkeypatch.setattr(fp8, "fused_moe_gmm", fake_gmm)
+    padding = token_padding.TokenPaddingState.create(512, "cpu")
+    monkeypatch.setattr(token_padding, "_padding_state", padding)
 
     kit = fp8_moe_runner_kit
     moe_cfg = kit.moe_config(
@@ -719,15 +771,17 @@ def test_decode_steps_arming_hands_larger_steps_to_the_runner(
         )
         torch.testing.assert_close(out, torch.full_like(out, 99.0))
         # An ungated layer routes in the kernel: the router's scores and bias
-        # follow the slots.
-        routing = 0 if gated else 2
+        # follow the slots, then the runner's token-padding mask.
+        routing = 0 if gated else 3
         assert calls["decode"] == 1 and len(operands) == 16 + routing
         assert all(a is b for a, b in zip(operands[12:16], slots))
+        assert bridge.reads_padding_mask(model) == bool(routing)
         if routing:
-            scores, bias = operands[16:]
+            scores, bias, mask = operands[16:]
             assert scores.shape == (tokens, e * n_ranks)
             assert scores.dtype == bias.dtype == torch.float32
             assert bias.shape == (e * n_ranks,)
+            assert mask is padding.local_padding_mask
         return
     # apply_monolithic keeps the GMM path; the runner keeps what it owns.
     assert not bridge.fused_moe_decode_supported(qm)

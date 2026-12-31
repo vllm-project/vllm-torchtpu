@@ -6637,7 +6637,15 @@ class TPUModelRunner(GPUModelRunner):
             )
             for module in self.model.modules()
         )
-        if envs.TPU_MOE_SKIP_PADDED_TOKENS or uses_mxfp4_moe:
+        # A fused MoE decode layer that routes in its kernel reads the mask.
+        fused_moe_reads_mask = False
+        if envs.FUSED_MOE_DECODE_KERNEL:
+            from vllm_torchtpu.layers.adapter.fused_moe_decode import (
+                reads_padding_mask,
+            )
+
+            fused_moe_reads_mask = reads_padding_mask(self.model)
+        if envs.TPU_MOE_SKIP_PADDED_TOKENS or uses_mxfp4_moe or fused_moe_reads_mask:
             max_padded_tokens = self.max_num_tokens
             if isinstance(self.drafter, DFlashProposer):
                 # A DFlash draft forward can outgrow the largest target
