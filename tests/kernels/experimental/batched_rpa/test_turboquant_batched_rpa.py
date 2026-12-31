@@ -373,11 +373,14 @@ def test_pallas_rpa_kernel_batched_turboquant_wiring() -> None:
 
 def test_pallas_rpa_kernel_impl_4d_shared_pool_turboquant(monkeypatch) -> None:
     """4-D shared SEQ_ALONG_LANE pool (non-hybrid HMA) re-views cleanly for TQ."""
+    from jax.experimental.pallas import tpu as pltpu
     from jax.sharding import Mesh
 
     import vllm_torchtpu.layers.adapter.attention as attn_adapter
 
-    monkeypatch.setattr(attn_adapter, "get_chip_version", lambda: "7x")
+    monkeypatch.setattr(
+        attn_adapter, "get_chip_version", lambda: pltpu.ChipVersion.TPU_7X
+    )
     num_blocks, page_size, head_dim = 4, 128, 128
     # SWA Hkv=4 (98,304 B/page) and Full Hkv=2 (49,152 B/page) share a 4-D pool.
     pool_shape = (num_blocks, 192, 4, page_size)
