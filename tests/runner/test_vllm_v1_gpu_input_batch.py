@@ -27,7 +27,7 @@ from vllm.utils.torch_utils import TORCH_DTYPE_TO_NUMPY_DTYPE, make_ndarray_with
 from vllm.v1.pool.metadata import PoolingMetadata
 from vllm.v1.utils import CpuGpuBuffer
 
-from tests.aten_ops_test_utils import RecordAtenOps
+from tests.dispatch_test_utils import RecordOps
 from vllm_torchtpu.runner.vllm_v1.sample.logits_processor import LogitsProcessors
 from vllm_torchtpu.runner.vllm_v1.sample.metadata import SamplingMetadata
 from vllm_torchtpu.runner.vllm_v1.worker.block_table import (
@@ -746,7 +746,7 @@ def test_pooling_model_releases_prompt_embeds():
     assert req_index not in input_batch.req_prompt_embeds
 
 
-class _DeviceOps(RecordAtenOps):
+class _DeviceOps(RecordOps):
     """Records the aten ops that touch a tensor on `device`, except views,
     which compute nothing."""
 

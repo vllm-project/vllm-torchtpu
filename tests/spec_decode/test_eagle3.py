@@ -25,7 +25,7 @@ from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.models.deepseek_mtp import DeepSeekMultiTokenPredictor
 from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
 
-from tests.aten_ops_test_utils import RecordAtenOps
+from tests.dispatch_test_utils import RecordOps
 from vllm_torchtpu.compilation.owned_args import static_shape_args_owned
 from vllm_torchtpu.layers.adapter.sample import (
     distributed_sampling as distributed_sampling_ops,
@@ -829,7 +829,7 @@ def test_prepare_draft_inputs_device_seed_pads_to_loop_bucket(device, discard):
     assert draft_input_ids.cpu().tolist() == expected
 
 
-class _RecordOpShapes(RecordAtenOps):
+class _RecordOpShapes(RecordOps):
     """Records every aten op dispatched while active, with the shapes and
     dtypes of its tensor inputs and outputs."""
 

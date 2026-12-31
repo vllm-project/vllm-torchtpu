@@ -13,16 +13,37 @@
 # limitations under the License.
 """Test helper that records the aten ops a block of code dispatches."""
 
+from typing import Any
+
+import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
 
 class RecordOps(TorchDispatchMode):
-    """Records the name of every aten op dispatched while active."""
+    """Records the aten ops dispatched while active, in order, in `ops`.
 
-    def __init__(self):
+    By default an op is recorded by name (`str(func.overloadpacket)`, such as
+    `"aten.add"`). A subclass overrides `record` to record something else for
+    each op, or to skip ops.
+    """
+
+    def __init__(self) -> None:
         super().__init__()
-        self.ops = []
+        self.ops: list[Any] = []
+
+    def record(self, func, tensors: list[torch.Tensor]) -> Any:
+        """Returns what `ops` gets for `func`, whose tensor inputs and outputs
+        are `tensors`, or None to skip the op."""
+        return str(func.overloadpacket)
 
     def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-        self.ops.append(str(func.overloadpacket))
-        return func(*args, **(kwargs or {}))
+        out = func(*args, **(kwargs or {}))
+        tensors = [
+            t
+            for t in torch.utils._pytree.tree_leaves((args, kwargs, out))
+            if isinstance(t, torch.Tensor)
+        ]
+        entry = self.record(func, tensors)
+        if entry is not None:
+            self.ops.append(entry)
+        return out
