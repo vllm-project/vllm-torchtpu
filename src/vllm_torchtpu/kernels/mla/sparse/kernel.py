@@ -1516,9 +1516,10 @@ def sparse_ragged_paged_attention(
             # Whole chunks, with one attention batch to align dense rows to.
             and q.shape[0] % gather_and_attention_chunk_size == 0
         ):
+            dense_kv_lens = jnp.sum(topk_indices != -1, axis=-1)
             dense_plan = causal_dense.plan_dense_rows(
                 topk_indices,
-                jnp.sum(topk_indices != -1, axis=-1),
+                dense_kv_lens,
                 cu_q_lens,
                 token_end,
                 chunk_size=gather_and_attention_chunk_size,
@@ -1584,6 +1585,24 @@ def sparse_ragged_paged_attention(
         # run beside the dense attention. The chunks below write whole batches
         # before each chunk's first dense row, so neither overwrites the other.
         _, first_row, num_rows, first_bound = dense_plan
+        if dense_bitmap is not None:
+            # Rows that selected every key below their bound need no bitmap:
+            # attending them first keeps the TensorCore busy while the
+            # SparseCore builds it.
+            num_all_keys, *masked_plan = causal_dense.split_all_keys_rows(
+                topk_indices, dense_kv_lens, first_row, num_rows, first_bound
+            )
+            q = causal_dense.causal_dense_nope_attention(
+                q,
+                cache_kv_nope,
+                first_row,
+                num_all_keys,
+                first_bound,
+                page_indices,
+                sm_scale=sm_scale,
+                k_scale=k_scale,
+            )
+            first_row, num_rows, first_bound = masked_plan
         q = causal_dense.causal_dense_nope_attention(
             q,
             cache_kv_nope,

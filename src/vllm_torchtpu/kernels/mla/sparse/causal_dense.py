@@ -559,6 +559,44 @@ def plan_dense_rows(
     return sparse_end, first_row, num_rows, first_bound
 
 
+def split_all_keys_rows(
+    topk_indices: jax.Array,  # i32[num_tokens, topk], -1 padded
+    kv_lens: jax.Array,  # i32[num_tokens]: valid entries per row
+    first_row: jax.Array,  # i32[max_num_seqs]
+    num_rows: jax.Array,  # i32[max_num_seqs]
+    first_bound: jax.Array,  # i32[max_num_seqs]
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Splits each sequence's dense run of a masked `plan_dense_rows` plan
+    into its leading rows that selected every key below their bound and the
+    rest.
+
+    Returns `(num_all_keys, first_row, num_rows, first_bound)`: the leading
+    rows `[first_row[s], first_row[s] + num_all_keys[s])` attend every key
+    below the run's bound, so `causal_dense_nope_attention` without a bitmap
+    attends them; the plan of the remaining rows follows. Same keys per row
+    as the bitmap gives them.
+    """
+    num_tokens = topk_indices.shape[0]
+    rows = jnp.arange(num_tokens, dtype=jnp.int32)
+    run_end = first_row + num_rows
+    run = (rows[:, None] >= first_row[None, :]) & (rows[:, None] < run_end[None, :])
+    # A row selected every key below its bound when its `kv_len` distinct
+    # entries end at `kv_len - 1` and that bound is the run's.
+    all_keys = (kv_lens > 0) & (jnp.max(topk_indices, axis=1) == kv_lens - 1)
+    exact = (kv_lens - rows)[:, None] == (first_bound - first_row)[None, :]
+    first_masked = jnp.min(
+        jnp.where(run & ~(all_keys[:, None] & exact), rows[:, None], run_end[None, :]),
+        axis=0,
+    )
+    num_all_keys = jnp.where(num_rows > 0, first_masked - first_row, 0)
+    return (
+        num_all_keys,
+        first_row + num_all_keys,
+        num_rows - num_all_keys,
+        first_bound + num_all_keys,
+    )
+
+
 def sparse_rows_end(sparse_end: jax.Array, chunk_size: int) -> jax.Array:
     """One past the last row a sparse chunk of `plan_dense_rows` reads."""
     chunk_start = jnp.arange(sparse_end.shape[0], dtype=jnp.int32) * chunk_size
