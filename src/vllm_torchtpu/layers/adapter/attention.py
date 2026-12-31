@@ -335,22 +335,10 @@ def _batched_rpa_kernel_pages(
 
 
 def _block_size_not_rounded_to_the_page(vllm_config: VllmConfig) -> int | None:
-    """The KV cache block, in tokens, of an engine that keeps its block
-    whatever page ``tpu_kv_transfer`` pins, or None for an engine whose block
-    follows the page. The platform's ``update_block_size_for_backend`` raises
-    a kept block only to ``get_tpu_min_page_size``.
-
-    - A hybrid model on the unified KV pool: None. The platform rounds its
-      block up to a multiple of the page (``unified_kv_layout_enabled``,
-      which reads ``unified_kv_layout_enabled_for_architecture``).
-    - A hybrid model on per-layer KV caches keeps its block, with or without
-      ``--block-size``: the platform neither rounds it nor asks the backend
-      for a preferred block, so without ``--block-size`` it keeps vLLM's
-      default block (``CacheConfig.DEFAULT_BLOCK_SIZE``).
-    - Any other model keeps its ``--block-size``. Without ``--block-size``:
-      None, because the platform takes the backend's preferred block, which
-      is the page.
-    """
+    """The KV cache block, in tokens, that this engine keeps whatever page
+    ``tpu_kv_transfer`` pins, or None when the platform makes its block follow
+    the page. ``update_block_size_for_backend`` raises a kept block only to
+    ``get_tpu_min_page_size``."""
     model_config = vllm_config.model_config
     cache_config = vllm_config.cache_config
     # vLLM's CacheConfig sets a block when it is built (its default when
@@ -391,23 +379,10 @@ def check_kv_transfer_page(
 ) -> None:
     """Startup check of the ``tpu_kv_transfer`` section for an engine whose
     KV cache layout resolved to ``layout`` and whose attention backend is
-    ``backend`` (None: not checked). A malformed section raises ValueError,
-    and so does a page the engine applies but cannot run, so the engine stops
-    before its workers load the model: a page outside its batched-RPA kernel
-    page list, a page that does not divide the block of a model that is not
-    a hybrid model on the unified KV pool (its ``--block-size``, or vLLM's
-    default block for a hybrid model on per-layer KV caches run without
-    one; see ``_block_size_not_rounded_to_the_page``), any page on the
-    block-major seq-along-lane layout (BLHNC), and on an engine with
-    prefill context parallelism a
-    page that ``cp_kv_cache_interleave_size`` does not divide or, on an
-    engine whose Raiden P/D connector is a producer (``kv_producer`` or
-    ``kv_both``), a page other than that interleave size. A page the engine
-    will not apply is logged once. Only the batched-RPA backend
-    (``--attention-backend CUSTOM``) pages by the setting. An engine with
-    ``--kv-offloading-size`` counts as having KV transfer: vLLM builds its KV
-    transfer config only after this check, and the engine then applies the
-    page."""
+    ``backend`` (None: not checked). A malformed section, or a page the
+    engine applies but cannot run, raises ValueError before the workers load
+    the model; a page the engine will not apply is logged once. The rules
+    are in ``docs/user_guide/disaggregated_serving.md``."""
     page = kv_transfer_page_option(vllm_config)
     if page is None:
         return
