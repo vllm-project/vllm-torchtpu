@@ -15,9 +15,11 @@
 
 Owns the checkpoint indexer weights (``index_qk_proj``, ``q_layernorm``,
 ``k_layernorm``) and holds the indexer cache the runner binds (``index_pool``,
-``raw_ring``); all RoPE and sparse compute live in ``kernels/qsa.py`` behind
-``adapter/qsa.py``. Attached as ``self.indexer`` on ``Qwen4ExpAttention`` so
-checkpoint paths ``self_attn.indexer.*`` match HF.
+``raw_ring``). Two cores sit behind ``adapter/qsa.py``: the plain-XLA kernel
+in ``kernels/qsa.py`` (``forward``, ``CoreAttn.QSA``) and tokamax's fused
+``qsa_attention`` (``forward_tokamax``, opt-in ``CoreAttn.TOKAMAX_QSA``).
+Attached as ``self.indexer`` on ``Qwen4ExpAttention`` so checkpoint paths
+``self_attn.indexer.*`` match HF.
 """
 
 from __future__ import annotations
@@ -33,7 +35,9 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_torchtpu.models.qwen4_exp.adapter.qsa import (
     INDEX_POOL_PACKING,
+    load_tokamax_qsa_op,
     qsa_attention,
+    tokamax_qsa_attention,
 )
 from vllm_torchtpu.models.qwen4_exp.layers.attention.layout import (
     QKVLayout,
@@ -51,6 +55,10 @@ if TYPE_CHECKING:
     from vllm_torchtpu.models.qwen4_exp.layers.attention.metadata import (
         StepAttnMetadata,
     )
+
+# tokamax QSA's static query group for prefill and verify rows; at most 32.
+DEFAULT_PREFILL_GROUP_SIZE = 16
+_MAX_PREFILL_GROUP_SIZE = 32
 
 
 _SIDE_CACHE_DTYPE = torch.bfloat16
@@ -113,8 +121,17 @@ class Qwen4ExpQSA(nn.Module):
         main_attn_layer_name: str,
         quant_config: QuantizationConfig | None,
         prefix: str,
+        rope_dim: int = 0,
+        rope_theta: float = 0.0,
+        prefill_group_size: int = DEFAULT_PREFILL_GROUP_SIZE,
+        tokamax: bool = False,
     ) -> None:
         super().__init__()
+        if not 1 <= prefill_group_size <= _MAX_PREFILL_GROUP_SIZE:
+            raise ValueError(
+                f"prefill_group_size must be in [1, {_MAX_PREFILL_GROUP_SIZE}], "
+                f"got {prefill_group_size}."
+            )
         if config.indexer_kv_heads != 1:
             raise NotImplementedError(
                 f"QSA supports indexer_kv_heads=1, got {config.indexer_kv_heads}."
@@ -141,6 +158,14 @@ class Qwen4ExpQSA(nn.Module):
         self.compress_ratio: int = ratio
         self.topk_blocks: int = budget // ratio
         self.norm_eps: float = config.rms_norm_eps
+        # tokamax-only statics: main RoPE geometry (tokamax rotates indexer
+        # vectors itself) and the static, never shape-derived query group.
+        self.rope_dim = rope_dim
+        self.rope_theta = rope_theta
+        self.prefill_group_size = prefill_group_size
+        if tokamax:
+            # Register the tokamax custom op outside torch.compile tracing.
+            load_tokamax_qsa_op()
 
         self.index_qk_proj = ReplicatedLinear(
             config.hidden_size,
@@ -267,6 +292,76 @@ class Qwen4ExpQSA(nn.Module):
         if raw_ring:
             self.raw_ring = torch.empty(0, dtype=_SIDE_CACHE_DTYPE)
 
+    def _index_qk(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Indexer queries (q_layernorm applied, no RoPE) and raw keys."""
+        qk, _ = self.index_qk_proj(hidden_states)
+        index_q, raw_keys = qk.split(
+            [self.index_num_heads * self.index_head_dim, self.index_head_dim], -1
+        )
+        index_q = self.q_layernorm(
+            index_q.reshape(-1, self.index_num_heads, self.index_head_dim)
+        )
+        return index_q, raw_keys
+
+    def index_norm_weight(self) -> torch.Tensor:
+        """Multiplicative pooled-key norm weight: GemmaRMSNorm scales by 1 + w."""
+        return 1.0 + self.k_layernorm.weight.float()
+
+    def forward_tokamax(
+        self,
+        *,
+        q: torch.Tensor,
+        kv: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        hidden_states: torch.Tensor,
+        main_pool: torch.Tensor,
+        metadata: StepAttnMetadata,
+        raw_ring_indices: torch.Tensor,
+        k_scale: float | None,
+        v_scale: float | None,
+    ) -> torch.Tensor:
+        """Runs tokamax ``qsa_attention``: main KV write, indexer, attention.
+
+        Reads and updates the runner-bound ``index_pool`` and ``raw_ring``;
+        ``index_pool`` shares the main block tables. ``q``/``kv`` carry RoPE;
+        the indexer inputs do not (tokamax rotates them). tokamax reads
+        ``ring_size`` from ``raw_ring``, so the same code serves rings sized
+        for any number of speculative tokens.
+        """
+        if not isinstance(kv, tuple):
+            raise NotImplementedError(
+                f"tokamax QSA does not yet accept packed KV layout {self.qkv_layout}."
+            )
+        k, v = kv
+        index_q, index_k = self._index_qk(hidden_states)
+        return tokamax_qsa_attention(
+            q=q.reshape(-1, self.num_heads, self.head_dim),
+            k=k.reshape(-1, self.num_kv_heads, self.head_dim),
+            v=v.reshape(-1, self.num_kv_heads, self.head_dim),
+            index_q=index_q,
+            index_k=index_k,
+            main_pool=main_pool,
+            index_pool=self.index_pool,
+            raw_ring=self.raw_ring,
+            seq_lens=metadata.seq_lens,
+            query_start_loc=metadata.query_start_loc,
+            block_tables=metadata.block_tables,
+            distribution=metadata.request_distribution,
+            index_norm_weight=self.index_norm_weight(),
+            index_block_tables=None,
+            raw_ring_indices=raw_ring_indices,
+            compress_ratio=self.compress_ratio,
+            topk_blocks=self.topk_blocks,
+            rope_dim=self.rope_dim,
+            rope_theta=self.rope_theta,
+            scale=self.scaling,
+            norm_eps=self.norm_eps,
+            prefill_group_size=self.prefill_group_size,
+            k_scale=k_scale,
+            v_scale=v_scale,
+        )
+
     def forward(
         self,
         *,
@@ -305,13 +400,7 @@ class Qwen4ExpQSA(nn.Module):
         # A request's ring slot must outlive the step, so only the runner can
         # assign it; the op's row-index default would not survive reordering.
         assert metadata.qsa_raw_ring_indices is not None
-        qk, _ = self.index_qk_proj(hidden_states)
-        index_q, raw_keys = qk.split(
-            [self.index_num_heads * self.index_head_dim, self.index_head_dim], -1
-        )
-        index_q = self.q_layernorm(
-            index_q.reshape(-1, self.index_num_heads, self.index_head_dim)
-        )
+        index_q, raw_keys = self._index_qk(hidden_states)
         # The op takes per-token rows, not the table: with `tpu_rope_in_graph`
         # the cache is an `InGraphCosSinCache`, which cannot cross `jax_op`.
         index_cos_sin = cos_sin_cache[positions]
