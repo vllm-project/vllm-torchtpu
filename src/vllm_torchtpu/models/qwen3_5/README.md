@@ -184,7 +184,7 @@ shared code runs main's paths.
 | `moe_router_topk_module` | `experimental/ops/router_topk.py` (on `experimental/kernels/router_topk.py`) | The softmax top-k router kernel (decode path `router_softmax_topk`) |
 | `gdn_kernel_module` | `experimental/kernels/gdn/` | The GDN verify-window paths (`gdn_*` decode paths) |
 | `gdn_two_slot_ckpts` | `True` | Two GDN state blocks per request under speculative decoding |
-| `batched_rpa_kernel_module` | `experimental/kernels/batched_rpa/` | The batched RPA decode paths: one-pass verify windows (`verify_window`), interior blocks, full-block copies |
+| `batched_rpa_kernel_module` | `experimental/kernels/batched_rpa/` | The batched RPA decode paths: one-pass verify windows (`verify_window`), one-query drafts (`draft_one_query`), interior blocks, full-block copies |
 | `batched_rpa_kv_page_runs` | `True` | One DMA for each manager block's kernel pages in batched RPA decode steps |
 | `model_all_reduce` | `experimental/ops/tp4_all_reduce.py` (`Tp4AllReduceHooks`) | The hierarchical TP4 all-reduce as the TP all-reduce |
 

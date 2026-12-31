@@ -162,6 +162,7 @@ def test_layers_bind_the_module_flags(monkeypatch):
     def bound(
         impl_cls=adapter.PallasBatchedRPAAttentionBackendImpl,
         entry=None,
+        added=(),
     ):
         with set_current_vllm_config(config):
             impl = impl_cls(
@@ -178,6 +179,8 @@ def test_layers_bind_the_module_flags(monkeypatch):
             impl._kernel_entry = entry
             impl._kernel_op_prefix = "pallas::rpa_kernel_local"
         impl.decode_query_size = 4
+        if added:
+            impl.add_batched_rpa_options(*added)
         with set_vllm_model_wrapper_context(mesh=mesh, vllm_config=None):
             impl._build_rpa_kernel(None, None, None)
         return impl, captured[-1].keywords
@@ -188,6 +191,9 @@ def test_layers_bind_the_module_flags(monkeypatch):
     # Bound even when empty, so the custom op never sees the tuple parameter.
     assert keywords["kernel_options"] == ()
     assert keywords["rpa_kernel_module"] == default
+    # The shared kernel package takes no flags.
+    with pytest.raises(ValueError, match="model directory's batched RPA"):
+        impl.add_batched_rpa_options("flag_b")
     module, calls = _stub_module(monkeypatch)
     impl, keywords = bound()
     # The module and its flags resolve when the layer is built, from its config.
@@ -201,6 +207,17 @@ def test_layers_bind_the_module_flags(monkeypatch):
     _, keywords = bound()
     assert keywords["rpa_kernel_module"] == other.__name__
     assert len(captured) == 3
+    # A flag the module adds before the kernel is built (its
+    # `mark_draft_layers`) comes after the config's, is bound and keyed: the
+    # layer gets a kernel of its own. Adding it again changes nothing.
+    impl, keywords = bound(added=("flag_b", "flag_b"))
+    assert impl._batched_rpa_options == ("flag_a", "flag_b")
+    assert keywords["kernel_options"] == ("flag_a", "flag_b")
+    assert len(captured) == 4
+    # Once the kernel is built, the flags are fixed.
+    with pytest.raises(RuntimeError, match="before the layer's kernel is built"):
+        impl.add_batched_rpa_options("flag_c")
+    assert impl._batched_rpa_options == ("flag_a", "flag_b")
     # Entries without flags (RPA v3, and the local kernel of replicated
     # drafts) get none.
     for impl_cls, entry in (
@@ -210,6 +227,6 @@ def test_layers_bind_the_module_flags(monkeypatch):
             adapter._pallas_rpa_kernel_local,
         ),
     ):
-        _, keywords = bound(impl_cls, entry)
+        _, keywords = bound(impl_cls, entry, added=("flag_b",))
         assert "kernel_options" not in keywords
         assert "rpa_kernel_module" not in keywords

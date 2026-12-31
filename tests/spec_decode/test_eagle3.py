@@ -424,6 +424,92 @@ def test_fused_mtp_loop_registers_the_greedy_owner_once(monkeypatch):
     assert all(owner is draft for owner in owners)
 
 
+@pytest.mark.parametrize(
+    ("built_with_module", "feature_on", "has_hook"),
+    [
+        (False, False, True),
+        (True, False, True),
+        (False, True, True),
+        (True, False, False),
+    ],
+)
+def test_load_model_hands_draft_layers_to_their_batched_rpa_kernel_module(
+    monkeypatch, built_with_module, feature_on, has_hook
+):
+    """load_model hands the batched RPA kernel module (a stub here) the impls of
+    the draft's attention layers built with it, in layer-name order, with the
+    config: not the target's, nor those of the shared kernel package, whatever
+    the shared feature names when load_model runs. A module without
+    `mark_draft_layers`, one of its entry points, fails the load."""
+    from vllm_torchtpu.layers.adapter.attention import (
+        SHARED_BATCHED_RPA_PACKAGE,
+        PallasBatchedRPAAttentionBackendImpl,
+        PallasMLAttentionBackendImpl,
+    )
+
+    calls = []
+    module = types.ModuleType("_batched_rpa_draft_layers_stub")
+    if has_hook:
+        module.mark_draft_layers = lambda *args: calls.append(args)
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    if feature_on:
+        turn_on(monkeypatch, batched_rpa_kernel_module=module.__name__)
+    proposer = make_proposer(method="mtp")
+    draft, target = _make_vocab_models()
+
+    def load_draft_model(_target):
+        proposer.draft_model = draft
+
+    proposer._load_draft_model = load_draft_model
+    monkeypatch.setattr(
+        spec_decode_utils, "gather_sharded_weight", _fake_gather_sharded_weight
+    )
+
+    def verify_window_layer(module_name):
+        impl = object.__new__(PallasBatchedRPAAttentionBackendImpl)
+        impl.decode_query_size = 4
+        impl._batched_rpa_module = module_name
+        return SimpleNamespace(impl=impl)
+
+    built_with = module.__name__ if built_with_module else SHARED_BATCHED_RPA_PACKAGE
+    target_layers = {"model.layers.0.self_attn.attn": verify_window_layer(built_with)}
+    draft_layers = [verify_window_layer(built_with) for _ in range(2)]
+    all_layers = {
+        **target_layers,
+        # Registered out of name order; their impls arrive in name order.
+        "mtp.layers.3.self_attn.attn": draft_layers[1],
+        "mtp.layers.0.self_attn.attn": draft_layers[0],
+        # A draft layer built with the shared kernel package.
+        "mtp.layers.2.self_attn.attn": verify_window_layer(SHARED_BATCHED_RPA_PACKAGE),
+        # A DSA draft's indexer K cache: an attention layer without an impl.
+        "mtp.indexer.k_cache": SimpleNamespace(),
+        # An MLA draft layer: an impl that is not a PallasAttentionBackendImpl
+        # and has no batched RPA module.
+        "mtp.layers.1.self_attn.attn": SimpleNamespace(
+            impl=object.__new__(PallasMLAttentionBackendImpl)
+        ),
+    }
+    with mock.patch(
+        "vllm_torchtpu.spec_decode.eagle3.get_layers_from_vllm_config",
+        side_effect=[target_layers, all_layers],
+    ):
+        if built_with_module and not has_hook:
+            with pytest.raises(AttributeError, match="mark_draft_layers"):
+                proposer.load_model(target)
+            return
+        proposer.load_model(target)
+
+    expected = (
+        [(proposer.vllm_config, [layer.impl for layer in draft_layers])]
+        if built_with_module
+        else []
+    )
+    assert calls == expected
+    # load_model adds no kernel flags itself; the module decides.
+    for layer in draft_layers:
+        assert layer.impl._batched_rpa_options == ()
+
+
 @pytest.mark.parametrize("draft_tp", [2, 4])
 def test_draft_tp_invalid_raises(draft_tp):
     # Only replicated (1) or fully sharded (== target tp) are supported.
