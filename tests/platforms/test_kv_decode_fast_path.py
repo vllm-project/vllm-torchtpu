@@ -25,6 +25,7 @@ every ``allocate_slots`` result.
 """
 
 import inspect
+import sys
 
 import pytest
 import torch
@@ -90,10 +91,20 @@ def served_patches(request, monkeypatch):
             raising=False,
         )
     monkeypatch.setattr(internal_dcp_fine_prefix, "_installed", False)
+    engine_core = sys.modules.get("vllm.v1.engine.core")
+    if engine_core is not None and hasattr(
+        engine_core, "resolve_cache_hit_alignment_tokens"
+    ):
+        monkeypatch.setattr(
+            engine_core,
+            "resolve_cache_hit_alignment_tokens",
+            inspect.unwrap(engine_core.resolve_cache_hit_alignment_tokens),
+        )
     turn_on(
         monkeypatch,
         mamba_checkpoint_retention=retention_mode,
         internal_dcp_fine_prefix=partial_hits,
+        internal_dcp_fine_prefix_seq_tail=partial_hits,
     )
     KVCacheSpecRegistry.get_manager_class(
         FullAttentionSpec(
@@ -261,9 +272,26 @@ def test_patch_allows_qsa_seq_tail_free_wrapper_and_rejects_unknown(monkeypatch)
     fast_path.patch_kv_decode_fast_path()
     assert KVCacheManager.allocate_slots is orig_allocate
 
+    # An unknown wrapper hidden underneath an allowed wrapper must still fail closed.
+    @wraps(unknown_free)
+    def allowed_over_unknown(self, *args, **kwargs):
+        return unknown_free(self, *args, **kwargs)
+
+    allowed_over_unknown._tpu_internal_dcp_fine_prefix_patch = True
+    monkeypatch.setattr(KVCacheManager, "free", allowed_over_unknown)
+    fast_path.patch_kv_decode_fast_path()
+    assert KVCacheManager.allocate_slots is orig_allocate
+
+    # A two-level chain of allowed wrappers must be accepted.
     @wraps(orig_free)
-    def qsa_free(self, *args, **kwargs):
+    def fine_prefix_free(self, *args, **kwargs):
         return orig_free(self, *args, **kwargs)
+
+    fine_prefix_free._tpu_internal_dcp_fine_prefix_patch = True
+
+    @wraps(fine_prefix_free)
+    def qsa_free(self, *args, **kwargs):
+        return fine_prefix_free(self, *args, **kwargs)
 
     qsa_free._tpu_qsa_seq_tail_patch = True
     monkeypatch.setattr(KVCacheManager, "free", qsa_free)
@@ -426,19 +454,19 @@ def test_pop_blocks_for_free_and_remove_skipped_blocks_invalidate_plan(
 
 
 @pytest.mark.parametrize(
-    "case",
+    "case,expected_reason",
     [
-        "non_hybrid_coordinator",
-        "caching_disabled",
-        "use_eagle",
-        "mamba_mode_all",
-        "mamba_prefill_checkpoints",
-        "mamba_block_larger_than_hash",
-        "unsupported_manager_type",
+        ("non_hybrid_coordinator", "coordinator UnitaryKVCacheCoordinator"),
+        ("caching_disabled", "prefix caching off"),
+        ("use_eagle", "EAGLE block drop"),
+        ("mamba_mode_all", "mamba_cache_mode all"),
+        ("mamba_prefill_checkpoints", "Mamba prefill checkpoint blocks"),
+        ("mamba_block_larger_than_hash", "Mamba block larger than the hash block"),
+        ("unsupported_manager_type", "manager SlidingWindowManager"),
     ],
 )
 def test_build_state_rejects_unsupported_managers_and_delegates_to_upstream(
-    monkeypatch, case
+    monkeypatch, case, expected_reason
 ):
     """Every fail-closed gate in _build_state disables the fast path cleanly."""
     from vllm import SamplingParams
@@ -558,7 +586,14 @@ def test_build_state_rejects_unsupported_managers_and_delegates_to_upstream(
     elif case == "mamba_prefill_checkpoints":
         manager.coordinator.single_type_managers[1].has_prefill_checkpoint_blocks = True
 
+    reasons: list[str] = []
+    monkeypatch.setattr(
+        fast_path.logger,
+        "info_once",
+        lambda msg, *args: reasons.append(msg % args if args else msg),
+    )
     assert fast_path._state(manager) is None
+    assert reasons == [f"KV decode fast path off for this engine: {expected_reason}."]
     init_none_hash(sha256)
     req = Request(
         "r",

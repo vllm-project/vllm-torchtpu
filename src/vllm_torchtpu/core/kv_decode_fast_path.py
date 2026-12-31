@@ -71,7 +71,8 @@ _PATCH_FLAG = "_tpu_kv_decode_fast_path_patch"
 # path off for that manager.
 _STATE = "_tpu_kv_decode_fast_path"
 # KVCacheManager.free wrappers installed earlier in the engine-core stage
-# that do not alter block-allocation or caching invariants during decode.
+# that run only at free time (after the fast path drops the request's plan),
+# so they do not affect steady-state decode steps.
 _ALLOWED_FREE_WRAPPERS = (
     "_tpu_internal_dcp_fine_prefix_patch",
     "_tpu_qsa_seq_tail_patch",
@@ -240,10 +241,10 @@ def _build_state(kv_cache_manager):
 
     coordinator = kv_cache_manager.coordinator
     reason = None
-    if type(coordinator) is not HybridKVCacheCoordinator:
-        reason = f"coordinator {type(coordinator).__name__}"
-    elif not kv_cache_manager.enable_caching:
+    if not kv_cache_manager.enable_caching:
         reason = "prefix caching off"
+    elif type(coordinator) is not HybridKVCacheCoordinator:
+        reason = f"coordinator {type(coordinator).__name__}"
     groups = _Groups()
     groups.attention, groups.state, groups.rings = [], [], []
     for manager in coordinator.single_type_managers if reason is None else ():
