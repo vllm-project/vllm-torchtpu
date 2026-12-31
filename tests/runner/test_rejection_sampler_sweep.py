@@ -109,9 +109,10 @@ def _runner():
         device="cpu",
         spec_gather_bonus_and_target_logits=_logits,
         _precompile_timed=lambda name: contextlib.nullcontext(),
-        # The greedy top-token verify and top-k candidate warmups are off,
-        # and the drafter is greedy (no draft-probs variants).
+        # The greedy top-token verify, candidate verify and top-k candidate
+        # warmups are off, and the drafter is greedy (no draft-probs variants).
         _greedy_head_owner=None,
+        _candidate_head=None,
         _min_tokens_shared_stop_where=False,
         _topk_candidate_blocks=lambda: 0,
         drafter=None,

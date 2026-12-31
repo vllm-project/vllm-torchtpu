@@ -276,18 +276,18 @@ class TestTpuCompilerCache:
             "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
             return_value=[],
         ):
-            default_enabled = compute_tpu_compilation_hash(
+            default_off = compute_tpu_compilation_hash(
                 self._config(additional_config={})
             )
-            explicit_enabled = compute_tpu_compilation_hash(
-                self._config(additional_config={"tpu_rope_in_graph": True})
-            )
-            opted_out = compute_tpu_compilation_hash(
+            explicit_off = compute_tpu_compilation_hash(
                 self._config(additional_config={"tpu_rope_in_graph": False})
             )
+            opted_in = compute_tpu_compilation_hash(
+                self._config(additional_config={"tpu_rope_in_graph": True})
+            )
 
-        assert default_enabled == explicit_enabled
-        assert default_enabled != opted_out
+        assert default_off == explicit_off
+        assert default_off != opted_in
 
     def test_tpu_hash_covers_plugin_compile_env(self):
         from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
@@ -1758,8 +1758,8 @@ class TestTpuCompilerCache:
         self, tmp_path, monkeypatch, group_stand_ins
     ):
         """When subgroup "1" leaves a failed marker and subgroup "7"'s claimant
-        also cannot save, subgroup "7" waiters exit via `_owner_failed` instead
-        of waiting until the deadline."""
+        also cannot save, subgroup "7" waiters exit via
+        `peer_artifacts.owner_failed` instead of waiting until the deadline."""
         import threading
         import time
 
