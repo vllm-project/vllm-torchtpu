@@ -69,6 +69,8 @@ def _build_layer(layer_idx: int, quant_config):
         Gemma4MLP,
     )
 
+    from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8Config
+
     gen = torch.Generator().manual_seed(20261126 + layer_idx * 97)
 
     def rand_fp8(out_dim: int, in_dim: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -116,7 +118,7 @@ def _build_layer(layer_idx: int, quant_config):
         params_dtype=torch.bfloat16,
     )
 
-    if quant_config is not None:
+    if isinstance(quant_config, VllmFp8Config):
         for proj_id in ("q", "k", "v"):
             w_full, s_full = rand_fp8(HEADS * HEAD_DIM, HIDDEN)
             qkv_proj.weight_loader(qkv_proj.weight, w_full, proj_id)
@@ -210,6 +212,9 @@ def _check(rank: int) -> dict:
     from vllm_torchtpu.compilation import shape_variants
     from vllm_torchtpu.layers.adapter import dense_sequence_parallel
     from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8Config
+    from vllm_torchtpu.layers.adapter.quantization.unquantized import (
+        VllmUnquantizedConfig,
+    )
     from vllm_torchtpu.models.vllm import gemma4_patch
 
     with set_current_vllm_config(VllmConfig()):
@@ -440,8 +445,9 @@ def _check(rank: int) -> dict:
 
         # 5. Unquantized bf16 layers: streaming hier RS (`bf16` and `fp8` wire)
         #    on real TP ranks, eager and compiled, with oneshot disarmed.
+        bf16_quant_config = VllmUnquantizedConfig()
         bf16_layers = nn.ModuleList(
-            _build_layer(idx, None) for idx in range(NUM_LAYERS)
+            _build_layer(idx, bf16_quant_config) for idx in range(NUM_LAYERS)
         )
 
         def run_bf16_patched(

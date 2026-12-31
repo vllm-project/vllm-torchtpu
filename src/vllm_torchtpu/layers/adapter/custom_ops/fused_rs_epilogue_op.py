@@ -242,32 +242,65 @@ def _build_sublayer_collectives(
     is_bf16 = next_act_dtype == torch.bfloat16
     next_out_specs = _BF16_NEXT_OUT if is_bf16 else quantized_out_specs
 
-    def norm_add_next_norm(
-        partial: jax.Array,
-        residual: jax.Array,
-        post_norm_weight: jax.Array,
-        next_norm_weight: jax.Array,
-    ):
-        fn = (
-            (lambda p, r, w, n: local(p, r, w, None, n)[:2])
-            if is_bf16
-            else (lambda p, r, w, n: local(p, r, w, None, n))
-        )
-        return _shard_map_sublayer(mesh, fn, 2, next_out_specs)(
-            partial, residual, post_norm_weight, next_norm_weight
-        )
+    if is_bf16:
 
-    def norm_add_scale_next_norm(
-        partial: jax.Array,
-        residual: jax.Array,
-        post_norm_weight: jax.Array,
-        scale: jax.Array,
-        next_norm_weight: jax.Array,
-    ):
-        fn = (lambda p, r, w, s, n: local(p, r, w, s, n)[:2]) if is_bf16 else local
-        return _shard_map_sublayer(mesh, fn, 3, next_out_specs)(
-            partial, residual, post_norm_weight, scale, next_norm_weight
-        )
+        def norm_add_next_norm_bf16(
+            partial: jax.Array,
+            residual: jax.Array,
+            post_norm_weight: jax.Array,
+            next_norm_weight: jax.Array,
+        ) -> tuple[jax.Array, jax.Array]:
+            return _shard_map_sublayer(
+                mesh,
+                lambda p, r, w, n: local(p, r, w, None, n)[:2],
+                2,
+                next_out_specs,
+            )(partial, residual, post_norm_weight, next_norm_weight)
+
+        def norm_add_scale_next_norm_bf16(
+            partial: jax.Array,
+            residual: jax.Array,
+            post_norm_weight: jax.Array,
+            scale: jax.Array,
+            next_norm_weight: jax.Array,
+        ) -> tuple[jax.Array, jax.Array]:
+            return _shard_map_sublayer(
+                mesh,
+                lambda p, r, w, s, n: local(p, r, w, s, n)[:2],
+                3,
+                next_out_specs,
+            )(partial, residual, post_norm_weight, scale, next_norm_weight)
+
+        next_fn: Callable[..., Any] = norm_add_next_norm_bf16
+        scale_next_fn: Callable[..., Any] = norm_add_scale_next_norm_bf16
+    else:
+
+        def norm_add_next_norm_fp8(
+            partial: jax.Array,
+            residual: jax.Array,
+            post_norm_weight: jax.Array,
+            next_norm_weight: jax.Array,
+        ) -> tuple[jax.Array, jax.Array, jax.Array]:
+            return _shard_map_sublayer(
+                mesh,
+                lambda p, r, w, n: local(p, r, w, None, n),
+                2,
+                next_out_specs,
+            )(partial, residual, post_norm_weight, next_norm_weight)
+
+        def norm_add_scale_next_norm_fp8(
+            partial: jax.Array,
+            residual: jax.Array,
+            post_norm_weight: jax.Array,
+            scale: jax.Array,
+            next_norm_weight: jax.Array,
+        ) -> tuple[jax.Array, jax.Array, jax.Array]:
+            return _shard_map_sublayer(mesh, local, 3, next_out_specs)(
+                partial, residual, post_norm_weight, scale, next_norm_weight
+            )
+
+        next_fn = norm_add_next_norm_fp8
+        scale_next_fn = norm_add_scale_next_norm_fp8
 
     def norm_add_scale(
         partial: jax.Array,
@@ -303,14 +336,14 @@ def _build_sublayer_collectives(
         op_suffix,
         (
             (
-                norm_add_next_norm,
+                next_fn,
                 fake_next,
                 2,
                 next_out_specs,
                 "norm_add_next_norm",
             ),
             (
-                norm_add_scale_next_norm,
+                scale_next_fn,
                 fake_next,
                 3,
                 next_out_specs,

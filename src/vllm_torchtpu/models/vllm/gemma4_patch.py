@@ -120,23 +120,6 @@ def _configure_layer(
         layer.self_attn.qkv_proj
     )
     unquant_mlp = dense_sequence_parallel.is_unquantized_linear(layer.mlp.gate_up_proj)
-    if unquant_qkv != unquant_mlp:
-        raise NotImplementedError(
-            "tpu_dense_sequence_parallel requires qkv_proj and gate_up_proj to "
-            "use the same quantization"
-        )
-    next_act_dtype = torch.bfloat16 if unquant_qkv else torch.float8_e4m3fn
-    # Fused collectives carry each layer's un-reduced down_proj tail into the
-    # next layer, so every layer in a model must agree on quantization (and
-    # therefore on whether single-shot decode and streaming VMEM limits arm).
-    global _MODEL_NEXT_ACT_DTYPE
-    if layer.layer_idx == 0:
-        _MODEL_NEXT_ACT_DTYPE = next_act_dtype
-    elif _MODEL_NEXT_ACT_DTYPE is not None and next_act_dtype != _MODEL_NEXT_ACT_DTYPE:
-        raise NotImplementedError(
-            "tpu_dense_sequence_parallel requires all decoder layers to "
-            "use the same quantization"
-        )
     _validate_layer_norms(layer)
     fp8_linear_op.register_fp8_linear_ops()
     if layer.layer_idx == 0:
@@ -154,6 +137,26 @@ def _configure_layer(
     )
     streaming_collectives = oneshot_collectives = None
     if payload != "off":
+        if unquant_qkv != unquant_mlp:
+            raise NotImplementedError(
+                "tpu_dense_sp_hier_rs requires qkv_proj and gate_up_proj to "
+                "use the same quantization"
+            )
+        next_act_dtype = torch.bfloat16 if unquant_qkv else torch.float8_e4m3fn
+        # Fused collectives carry each layer's un-reduced down_proj tail into
+        # the next layer, so every layer in a model must agree on quantization
+        # (and therefore on single-shot decode and streaming VMEM limits).
+        global _MODEL_NEXT_ACT_DTYPE
+        if layer.layer_idx == 0:
+            _MODEL_NEXT_ACT_DTYPE = next_act_dtype
+        elif (
+            _MODEL_NEXT_ACT_DTYPE is not None
+            and next_act_dtype != _MODEL_NEXT_ACT_DTYPE
+        ):
+            raise NotImplementedError(
+                "tpu_dense_sp_hier_rs requires all decoder layers to "
+                "use the same quantization"
+            )
         hidden = layer.input_layernorm.weight.shape[0]
         eps = layer.input_layernorm.variance_epsilon
         if fused_rs_epilogue_op.supports_streaming_sublayer(

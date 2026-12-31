@@ -1411,8 +1411,10 @@ def test_hier_rs_tp4_arms_streaming_without_oneshot_or_warning(
 
 
 @pytest.mark.parametrize("unquant_attr", ["qkv_proj", "gate_up_proj"])
-def test_mixed_quantization_refused(unquant_attr: str) -> None:
-    """Mismatched qkv_proj vs gate_up_proj quantization raises NotImplementedError."""
+def test_mixed_quantization_refused(
+    monkeypatch: pytest.MonkeyPatch, unquant_attr: str
+) -> None:
+    """Mixed qkv_proj/gate_up_proj works with hier_rs=off and raises when armed."""
     layer = _make_layer(_make_weights(0), 0, tp=2)
     target = (
         layer.self_attn.qkv_proj
@@ -1420,6 +1422,16 @@ def test_mixed_quantization_refused(unquant_attr: str) -> None:
         else layer.mlp.gate_up_proj
     )
     target.quant_method = UnquantizedLinearMethod.__new__(UnquantizedLinearMethod)
+    # With tpu_dense_sp_hier_rs="off", all_gather_linear dispatches per linear.
+    gemma4_patch._configure_layer(layer)
+
+    cfg = SimpleNamespace(
+        additional_config={
+            "tpu_dense_sequence_parallel": True,
+            "tpu_dense_sp_hier_rs": "bf16",
+        }
+    )
+    monkeypatch.setattr(gemma4_patch, "get_current_vllm_config_or_none", lambda: cfg)
     with pytest.raises(NotImplementedError, match="same quantization"):
         gemma4_patch._configure_layer(layer)
 
@@ -1427,15 +1439,33 @@ def test_mixed_quantization_refused(unquant_attr: str) -> None:
 def test_cross_layer_mixed_quantization_refused(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Mixing FP8 and unquantized layers fails at init and guards carried tails."""
+    """Cross-layer mixed quantization works with hier_rs=off and fails when armed."""
     layer0 = _make_layer(_make_weights(0), 0, tp=8, num_layers=2)
     layer1 = _mark_unquantized(_make_layer(_make_weights(1), 1, tp=8, num_layers=2))
+    # With tpu_dense_sp_hier_rs="off", no tail is carried across layers.
+    gemma4_patch._configure_layer(layer0)
+    gemma4_patch._configure_layer(layer1)
+
+    cfg = SimpleNamespace(
+        additional_config={
+            "tpu_dense_sequence_parallel": True,
+            "tpu_dense_sp_hier_rs": "bf16",
+        }
+    )
+    monkeypatch.setattr(gemma4_patch, "get_current_vllm_config_or_none", lambda: cfg)
+    monkeypatch.setattr(
+        fused_rs_epilogue_op, "supports_streaming_sublayer", lambda *_a, **_kw: False
+    )
+    monkeypatch.setattr(
+        fused_rs_epilogue_op, "supports_oneshot_sublayer", lambda *_: False
+    )
     gemma4_patch._configure_layer(layer0)
     with pytest.raises(NotImplementedError, match="all decoder layers"):
         gemma4_patch._configure_layer(layer1)
 
     # Guard both non-fused fallback paths (all-reduce and XLA sequence-parallel)
     # against silently dropping a carried fused tail.
+    monkeypatch.setattr(gemma4_patch, "get_current_vllm_config_or_none", lambda: None)
     monkeypatch.setattr(gemma4_patch, "_MODEL_NEXT_ACT_DTYPE", None)
     unfused_layer = _mark_unquantized(
         _make_layer(_make_weights(1), 1, tp=8, num_layers=2)
