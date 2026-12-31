@@ -625,3 +625,36 @@ artifacts into a directory and run
 prefix included, to its outcome (`{"v7x_unit_tests_general_nightly":
 "passed"}`, not the PR step name a row is listed under); without it every
 step's outcome is unknown, so every row is thin.
+
+#### Publishing the map from a Nightly
+
+Once the recorded steps of a Nightly of main have ended, whatever their
+outcome, a `cpu` step builds the map: `scripts/diff_aware/publish_map.sh`
+downloads the recordings and runs `build_map.py`. `bootstrap.py` adds that
+step when it turns recording on (`diff_aware_map_step`) in a build with
+`NIGHTLY=1`, where every `build.env("NIGHTLY")` is substituted, and it waits
+on exactly the steps it set `CI_DIFF_AWARE_RECORD=1` on that will run: a step
+whose `if` is then plainly false (the `*_pr` unit-test steps) is left out, so
+the step never waits on one Buildkite drops. A retried uploader that skips
+lanes it already sent up reads their recording step keys back from meta-data,
+so the map still waits on all of them; if it cannot read them, it adds no map
+step. The step is `soft_fail`, so a problem shows on the build without failing
+it. It does add to the build's run time: in the nightly,
+`promote_nightly_images` waits for the whole functional build
+(`qualify_functional` in `pipeline_nightly_qualify.yml`), so the map step's
+run time, any wait for another build's map step in its `concurrency_group`,
+and a retry after a lost agent delay promotion whenever the functional build
+ends after the performance one. It starts only once the last recorded step
+has ended. `publish_map.sh` gets 25 minutes (`timeout`), so a hung run ends
+as an ordinary failure before the step's 30-minute timeout; a lost agent
+retries, a timed-out or cancelled job does not.
+
+The map goes up as the build artifact `diff_aware_map.json` and is copied to
+`gs://tpu-commons-ci/diff-aware/maps/<commit>.json`, then to `latest.json` in
+the same directory. `latest.json` only ever names a commit on main (a build
+made by hand with branch `main` and another commit publishes only
+`<commit>.json`). The step leaves `latest.json` alone when it already names
+a newer commit (a retried old Nightly), as `scripts/promote_nightly_images.sh`
+does for `lkg`: only a missing `latest.json` counts as none, any other failure
+to read it fails the step, and map steps run one at a time across builds (a
+`concurrency_group`, `eager`: whichever is ready first).

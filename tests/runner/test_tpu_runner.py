@@ -76,7 +76,7 @@ from vllm_torchtpu.layers.core.attention_metadata import (
     zeros_h2d_source,
 )
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
-from vllm_torchtpu.runner import tpu_runner
+from vllm_torchtpu.runner import spec_warmup, tpu_runner
 from vllm_torchtpu.runner import utils as runner_utils_module
 from vllm_torchtpu.runner.model_adapters import ModelHooks
 from vllm_torchtpu.runner.speculative_decoding_manager import (
@@ -257,7 +257,7 @@ def test_spec_warmup_request_gives_groups_disjoint_blocks():
 
 
 def test_spec_warmup_block_ids_lay_groups_back_to_back():
-    assert tpu_runner._spec_warmup_block_ids([2, 3, 1], 7) == (
+    assert spec_warmup.spec_warmup_block_ids([2, 3, 1], 7) == (
         [7, 8],
         [9, 10, 11],
         [12],
