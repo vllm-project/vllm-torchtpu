@@ -24,7 +24,8 @@ A listed layer is a PERMUTATION of its experts: one list per EP rank, each
 holding experts / shards of them (24 above), and every expert appears exactly
 once. A permutation only moves experts between ranks, so every rank keeps the
 checkpoint's expert count and memory. Layers that are not listed keep the
-checkpoint's contiguous blocks.
+checkpoint's contiguous blocks. vllm_torchtpu.tools.build_expert_placement
+builds a table from the routing counts that moe_routing_counts.py records.
 
 A placed layer is renumbered at load: expert `ranks[r][j]` becomes expert
 `r * (experts / shards) + j`, its SLOT.
@@ -425,6 +426,15 @@ def _unsupported_routing(runner) -> str | None:
     if layer.custom_routing_function is not None:
         return "routes with a custom routing function"
     return None
+
+
+def unplaceable_reason(runner) -> str | None:
+    """Why no table can name this MoE layer or keep its routing, or None: a
+    table names it by its layer index, and renumbering its experts must keep
+    its routing. `apply` checks the layer's expert map at load."""
+    if layer_index(runner.routed_experts.layer_name) is None:
+        return "has no layer index"
+    return _unsupported_routing(runner)
 
 
 def apply(runner) -> bool:

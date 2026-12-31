@@ -48,7 +48,6 @@ def op_fn(monkeypatch):
         pytest.skip("requires tpu")
     monkeypatch.setenv("TPU_MOE_ROUTER_TOPK", "rowmax")
     monkeypatch.setenv("TPU_MOE_SKIP_PADDED_TOKENS", "0")
-    monkeypatch.setenv("TPU_MOE_TOPK_WEIGHTS_FLOAT32", "0")
     monkeypatch.setattr(fused_moe_gmm, "_MOE_LOWTOK_MAX_TOKENS", 0)
     monkeypatch.setattr(
         fused_moe_gmm, "_GMM_FP8_MOE_SCHEDULE", fused_moe_gmm.GmmFp8MoeSchedule()

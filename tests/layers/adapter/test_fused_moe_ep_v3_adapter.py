@@ -69,6 +69,9 @@ def _mesh(ep=EP, platform="tpu", device_kind="TPU7x"):
 
 @pytest.fixture
 def groups(monkeypatch):
+    # An engine without a drafter: the row threshold follows the model alone.
+    monkeypatch.setattr(sequence_parallel, "_HAS_DRAFTER", False)
+
     def set_layout(dp, tp):
         monkeypatch.setattr(
             parallel_state, "model_parallel_is_initialized", lambda: True
@@ -231,6 +234,23 @@ def test_no_gap_where_v3_would_not_take_the_layer(
     assert v3.lowtok_cap_gap(layer, 448) is None
 
 
+@pytest.mark.parametrize("layout", [(1, 8), (4, 2)])
+def test_a_model_that_follows_the_step_form_meets_the_few_token_kernel(
+    groups, monkeypatch, layout
+):
+    """With the threshold at 0 (no model follows each step's form) the fused
+    kernel and the few-token kernel (448-row cap) leave rows to neither under
+    TP; once the Qwen3.5 model patch follows the form, the per-layout
+    thresholds (512 at TP8, 64 at DP4 x TP2) meet the step gates (33, 32)."""
+    groups(*layout)
+    dp, tp = layout
+    monkeypatch.setattr(sequence_parallel, "_FOLLOWS_STEP_FORM", False)
+    with pytest.raises(ValueError, match="leave steps between the two kernels"):
+        v3.check_kernel_threshold(ep=dp * tp, tp=tp, lowtok_cap=448)
+    sequence_parallel.follow_step_form()
+    v3.check_kernel_threshold(ep=dp * tp, tp=tp, lowtok_cap=448)
+
+
 def _layer(slots, primaries=None, hidden=128, inter=256):
     layer = SimpleNamespace(
         w13_weight=torch.zeros(slots, hidden, 2 * inter, dtype=torch.float8_e4m3fn),
@@ -287,10 +307,10 @@ def armed(monkeypatch):
     return built
 
 
-def _prebuild(layer, renormalize=True):
+def _prebuild(layer, renormalize=True, activation="silu"):
     with patch.object(v3, "ep_mesh_index", return_value=0):
         v3.prebuild_fused_moe_ep(
-            layer, topk=2, renormalize=renormalize, activation="silu"
+            layer, topk=2, renormalize=renormalize, activation=activation
         )
     return getattr(layer, "_tpu_fused_ep_eligible", False)
 
@@ -386,7 +406,7 @@ def test_the_batch_floor_counts_one_scheduler_batch_per_dp_rank(
     batches = []
     monkeypatch.setattr(v3, "_max_node_tokens", lambda n: batches.append(n) or 4096)
     monkeypatch.setattr(v3, "_tensor_parallel_size", lambda: tp)
-    monkeypatch.setattr(sequence_parallel, "enabled", lambda: True)
+    monkeypatch.setitem(vars(envs), "TPU_MOE_SEQUENCE_PARALLEL", True)
     monkeypatch.setattr(v3, "build_ep_mesh", lambda: _mesh(ep))
     layer = _layer(slots=4)
     layer.global_num_experts = 4 * ep
@@ -471,7 +491,7 @@ def test_the_measured_qwen3_5_layers_arm(armed, monkeypatch, dp, tp, slots):
     ep = dp * tp
     monkeypatch.setattr(v3, "build_ep_mesh", lambda: _mesh(ep))
     monkeypatch.setattr(v3, "_tensor_parallel_size", lambda: tp)
-    monkeypatch.setattr(sequence_parallel, "enabled", lambda: True)
+    monkeypatch.setitem(vars(envs), "TPU_MOE_SEQUENCE_PARALLEL", True)
     layer = _big_layer(slots, 4096, 1024, primaries=64 if slots > 64 else None)
     layer.global_num_experts = 512
     layer.moe_config.is_sequence_parallel = True
@@ -541,7 +561,7 @@ def test_weight_load_reads_the_chip_the_mesh_names(armed, monkeypatch, dp, tp, s
     assert info.vmem_capacity_bytes == 64 * 2**20
     monkeypatch.setattr(v3, "build_ep_mesh", lambda: mesh)
     monkeypatch.setattr(v3, "_tensor_parallel_size", lambda: tp)
-    monkeypatch.setattr(sequence_parallel, "enabled", lambda: True)
+    monkeypatch.setitem(vars(envs), "TPU_MOE_SEQUENCE_PARALLEL", True)
     layer = _big_layer(slots, 4096, 1024, primaries=64 if slots > 64 else None)
     layer.global_num_experts = 512
     layer.moe_config.is_sequence_parallel = True
@@ -598,6 +618,232 @@ def test_the_tp_width_outside_a_config_context_is_one(monkeypatch):
     with pytest.raises(AssertionError):
         get_current_vllm_config()
     assert v3._tensor_parallel_size() == 1
+
+
+def _config(dp, tp):
+    """A vLLM config in context, as the loader sets one around weight load."""
+    return SimpleNamespace(
+        parallel_config=SimpleNamespace(data_parallel_size=dp, tensor_parallel_size=tp)
+    )
+
+
+def _sp_layer(ep, tp):
+    """A layer the kernel takes at (ep, tp): sequence-parallel under TP."""
+    layer = _layer(slots=4)
+    layer.global_num_experts = 4 * ep
+    layer.moe_config.is_sequence_parallel = tp > 1
+    return layer
+
+
+def test_a_refused_layer_keeps_the_ops_widths(armed, monkeypatch):
+    """The first layer arms the op at TP2. A later layer the bridge refuses,
+    loaded outside a config context (where the TP width reads 1) and over a
+    wider mesh, leaves the widths the op's calls read as they were."""
+    monkeypatch.setitem(vars(envs), "TPU_MOE_SEQUENCE_PARALLEL", True)
+    monkeypatch.setattr(v3, "_tensor_parallel_size", lambda: 2)
+    assert _prebuild(_sp_layer(EP, 2))
+    assert (v3._TP_SIZE, v3._EP_SIZE) == (2, EP)
+
+    monkeypatch.setattr(v3, "_tensor_parallel_size", lambda: 1)
+    monkeypatch.setattr(v3, "build_ep_mesh", lambda: _mesh(4))
+    refused = _sp_layer(4, 1)
+    assert not _prebuild(refused, renormalize=False)
+    assert (v3._TP_SIZE, v3._EP_SIZE) == (2, EP)
+    assert v3.tensor_parallel_size() == 2
+
+
+def test_a_layer_at_other_parallel_widths_is_refused(armed, monkeypatch):
+    """A layer whose TP width differs from the op's is refused, not armed with
+    the op's TP slicing, and the rank buffer and expert order the first layer
+    set stay the same objects."""
+    monkeypatch.setitem(vars(envs), "TPU_MOE_SEQUENCE_PARALLEL", True)
+    monkeypatch.setattr(v3, "_tensor_parallel_size", lambda: 2)
+    assert _prebuild(_sp_layer(EP, 2))
+    rank, order = v3._RANK_BUFFER, v3._EXPERT_ORDER
+
+    monkeypatch.setattr(v3, "_tensor_parallel_size", lambda: 1)
+    assert not _prebuild(_sp_layer(EP, 1))
+    assert v3._TP_SIZE == 2
+    assert v3._RANK_BUFFER is rank and v3._EXPERT_ORDER is order
+
+
+@pytest.mark.parametrize(
+    ("flag", "layer_is_sp"),
+    [(False, True), (True, False)],
+    ids=["flag_off", "layer_not_sp"],
+)
+def test_a_tensor_parallel_layer_needs_sequence_parallelism(
+    armed, monkeypatch, flag, layer_is_sp
+):
+    """Under tensor parallelism the kernel arms only for a layer vLLM marks
+    sequence-parallel with TPU_MOE_SEQUENCE_PARALLEL on; otherwise each rank
+    holds the whole batch and the kernel would do tp times the expert work."""
+    monkeypatch.setattr(v3, "_tensor_parallel_size", lambda: 2)
+    monkeypatch.setitem(vars(envs), "TPU_MOE_SEQUENCE_PARALLEL", flag)
+    layer = _sp_layer(EP, 2)
+    layer.moe_config.is_sequence_parallel = layer_is_sp
+    assert not _prebuild(layer)
+    assert "local_experts" not in armed
+
+
+def test_prefill_context_parallelism_is_refused(armed):
+    """With prefill context parallelism vLLM keeps its own all-gather and
+    reduce-scatter around the layer, and this kernel already combines over
+    every expert, so arming it would multiply the MoE output by pcp_size."""
+    layer = _layer(slots=4)
+    layer.moe_config.moe_parallel_config.pcp_size = 2
+    assert not _prebuild(layer)
+    assert "local_experts" not in armed
+
+
+@pytest.mark.parametrize(
+    ("bias", "shape"), [("w13_bias", (4, 512)), ("w2_bias", (4, 128))]
+)
+def test_expert_biases_are_refused(armed, bias, shape):
+    """The bridge passes no expert biases, so a layer with either one is
+    refused rather than armed without it. Without a bias the same layer arms
+    (`test_an_unplaced_layer_is_unchanged`)."""
+    layer = _layer(slots=4)
+    setattr(layer, bias, torch.zeros(shape))
+    assert not _prebuild(layer)
+    assert "local_experts" not in armed
+
+
+@pytest.mark.parametrize(
+    ("attr", "shape", "dtype", "activation"),
+    [
+        ("w2_weight", (5, 256, 128), torch.float8_e4m3fn, "silu"),
+        ("w13_weight", (4, 128, 512), torch.bfloat16, "silu"),
+        ("w2_weight", (4, 256, 128), torch.bfloat16, "silu"),
+        ("w2_weight", (4, 128, 256), torch.float8_e4m3fn, "silu"),
+        (None, None, None, "gelu"),
+        ("w13_weight_scale_inv", (4, 2, 1, 512), torch.float32, "silu"),
+        ("w2_weight_scale_inv", (4, 2, 1, 128), torch.float32, "silu"),
+    ],
+    ids=[
+        "expert_counts",
+        "bf16_w13",
+        "bf16_w2",
+        "w2_shape",
+        "gelu",
+        "block_w1_scale",
+        "block_w2_scale",
+    ],
+)
+def test_weights_the_kernel_cannot_take_are_refused(
+    armed, attr, shape, dtype, activation
+):
+    """Each weight check of `_unsupported_reason` on its own, on a layer
+    that arms unchanged (hidden 128, inter 256, 4 experts per shard): w13
+    and w2 with different expert counts, bf16 in place of float8_e4m3fn
+    weights, a w2 that is not [E, inter, hidden], an activation other than
+    silu, and block-scaled (two-block) w1 and w2 scales."""
+    layer = _layer(slots=4)
+    if attr is not None:
+        setattr(layer, attr, torch.ones(shape).to(dtype))
+    assert not _prebuild(layer, activation=activation)
+    assert "local_experts" not in armed
+
+
+def test_a_second_armed_layer_keeps_the_rank_buffer(armed):
+    """The op's buffers are made once, with the op: a later layer that arms
+    allocates no new rank buffer."""
+    assert _prebuild(_layer(slots=4))
+    rank = v3._RANK_BUFFER
+    assert _prebuild(_layer(slots=4))
+    assert v3._RANK_BUFFER is rank
+
+
+def test_replicated_experts_are_refused_before_the_mesh(armed, monkeypatch):
+    """vLLM builds an EP group for every MoE model, and building the mesh
+    gathers device ids over it; a layer whose experts are replicated is
+    refused before that."""
+
+    def no_mesh():
+        raise AssertionError("build_ep_mesh called for replicated experts")
+
+    monkeypatch.setattr(v3, "build_ep_mesh", no_mesh)
+    layer = _layer(slots=4)
+    layer.moe_config.moe_parallel_config.use_ep = False
+    assert not _prebuild(layer)
+    assert "local_experts" not in armed
+
+
+def test_the_kernel_threshold_is_checked_for_armed_layers_only(armed, monkeypatch):
+    """A layer the bridge refuses keeps the grouped-matmul path, so the
+    few-token kernel's meeting point with this one is not checked for it
+    (with a cap set, a failed check would stop the load)."""
+    checked = []
+    monkeypatch.setattr(
+        v3,
+        "check_kernel_threshold",
+        lambda ep, tp, lowtok_cap=0: checked.append((ep, tp, lowtok_cap)),
+    )
+    # The few-token kernel armed at its EP8 cap before this layer loads.
+    monkeypatch.setattr(fused_moe_gmm, "_MOE_LOWTOK_MAX_TOKENS", 448)
+    monkeypatch.setattr(v3, "_max_node_tokens", lambda ep: 512)
+    assert not _prebuild(_layer(slots=4))  # refused by the batch floor
+    monkeypatch.setattr(v3, "_max_node_tokens", lambda ep: 4096)
+    assert not _prebuild(_layer(slots=4), renormalize=False)  # by routing
+    assert checked == []
+    assert _prebuild(_layer(slots=4))
+    assert checked == [(EP, 1, 448)]
+
+
+def test_a_draft_load_checks_the_threshold_for_the_configs_layout(groups, monkeypatch):
+    """A replicated draft loads with the TP group collapsed to width 1, while
+    the config in context keeps the deployment's TP8. The check reads the
+    gate and the sequence-parallel threshold for TP8 (33 per rank, 64 rows
+    per rank from a 512-row threshold), as the TP width it is given is.
+    The collapsed layout (1, 1) has no table entry, so its threshold is
+    STEP_FORM_MIN_ROWS, set to 0 here: read off the collapsed group, the
+    first sliced bucket is one row, below either gate (33, or (1, 1)'s 64),
+    and the check refuses the cap."""
+    monkeypatch.setattr(sequence_parallel, "_FOLLOWS_STEP_FORM", True)
+    monkeypatch.setattr(sequence_parallel, "STEP_FORM_MIN_ROWS", 0)
+    monkeypatch.setitem(sequence_parallel._MIN_ROWS_BY_LAYOUT, (1, 8), 512)
+    groups(1, 1)
+    monkeypatch.setattr("vllm.config.vllm._current_vllm_config", _config(1, 8))
+    v3.check_kernel_threshold(ep=8, tp=8, lowtok_cap=448)
+    # Without a config in context the groups decide, as before: the collapsed
+    # group refuses the cap and TP8's groups meet it.
+    monkeypatch.setattr("vllm.config.vllm._current_vllm_config", None)
+    with pytest.raises(ValueError, match="leave steps between the two kernels"):
+        v3.check_kernel_threshold(ep=8, tp=8, lowtok_cap=448)
+    groups(1, 8)
+    v3.check_kernel_threshold(ep=8, tp=8, lowtok_cap=448)
+
+
+def test_a_draft_load_checks_the_cap_against_the_configs_step_gate(groups, monkeypatch):
+    """The gate half of the same read. The config in context says DP4xTP2
+    (gate 32) while the draft's TP group is collapsed to (4, 1) (gate 64).
+    Both layouts get a 64-row threshold, so the first sliced bucket is 32 rows
+    per rank either way and only the gate differs: it meets the config's gate
+    and is below the collapsed group's."""
+    monkeypatch.setattr(sequence_parallel, "DEFAULT_MIN_ROWS", 64)
+    groups(4, 1)
+    monkeypatch.setattr("vllm.config.vllm._current_vllm_config", _config(4, 2))
+    v3.check_kernel_threshold(ep=8, tp=2, lowtok_cap=64)
+    # Without a config in context the groups decide, and their gate refuses.
+    monkeypatch.setattr("vllm.config.vllm._current_vllm_config", None)
+    with pytest.raises(ValueError, match="leave steps between the two kernels"):
+        v3.check_kernel_threshold(ep=8, tp=2, lowtok_cap=64)
+
+
+def test_a_draft_load_logs_the_configs_step_gate(armed, groups, monkeypatch):
+    """The weight-load line names the TP8 gate (33 rows per rank) under the
+    draft's collapsed TP group too."""
+    lines = []
+    monkeypatch.setattr(
+        v3.logger, "info_once", lambda msg, *a, **k: lines.append((msg, a))
+    )
+    monkeypatch.setitem(vars(envs), "TPU_MOE_SEQUENCE_PARALLEL", True)
+    monkeypatch.setattr(v3, "build_ep_mesh", lambda: _mesh(8))
+    monkeypatch.setattr("vllm.config.vllm._current_vllm_config", _config(1, 8))
+    groups(1, 1)
+    _prebuild(_sp_layer(8, 8))
+    gates = [a for msg, a in lines if "under tensor parallelism" in msg]
+    assert gates == [(8, 33)]
 
 
 @pytest.mark.parametrize("ep", [6, 64])
@@ -716,9 +962,10 @@ def test_router_logits_keep_their_order_without_a_permutation(monkeypatch):
 
 @pytest.fixture
 def padding(monkeypatch):
-    """The runner's padding state, real: 3 valid rows of 8."""
+    """The runner's padding state, real: 3 valid rows of 8, with the valid
+    count the kernel reads when it skips padding."""
     monkeypatch.setattr(token_padding, "_padding_state", None)
-    state = token_padding.TokenPaddingState.create(8, "cpu")
+    state = token_padding.TokenPaddingState.create(8, "cpu", track_valid_tokens=True)
     token_padding.set_padding_state(state)
     token_padding.mark_padding(3, 8)
     return state
@@ -799,12 +1046,49 @@ def test_fused_moe_ep_hands_the_kernel_its_operands(
     assert kwargs["drop_nan_rows"] is True
 
 
+@pytest.mark.parametrize(
+    "valid,tp_rank,rank_valid", [(10, 0, 10), (10, 1, 0), (80, 0, 64), (80, 1, 16)]
+)
+def test_a_sequence_parallel_rank_gets_its_own_valid_count(
+    built_op, monkeypatch, valid, tp_rank, rank_valid
+):
+    """TP2, 128 padded rows: TP rank r's 64 rows are the step's rows
+    [64 r, 64 (r + 1)), and the kernel counts its own rows from 0. With 10
+    real rows rank 1 has none; with 80, rank 0 has 64 and rank 1 has 16."""
+    monkeypatch.setattr(token_padding, "_padding_state", None)
+    state = token_padding.TokenPaddingState.create(
+        128,
+        "cpu",
+        track_valid_tokens=True,
+        sequence_parallel_rank=tp_rank,
+        sequence_parallel_size=2,
+    )
+    token_padding.set_padding_state(state)
+    token_padding.mark_padding(valid, 128)
+    monkeypatch.setattr(v3, "_TP_SIZE", 2)
+    calls = built_op(True)
+    v3.fused_moe_ep(*_layer_operands(tokens=64))
+    ((_, kwargs),) = calls
+    assert kwargs["valid_tokens"].tolist() == [rank_valid]
+
+
 def test_skipping_padding_without_the_runner_state_raises(built_op, monkeypatch):
     built_op(True)
     monkeypatch.setattr(token_padding, "_padding_state", None)
-    with pytest.raises(RuntimeError, match="did not install padding state"):
+    with pytest.raises(RuntimeError, match="no padding state that tracks valid"):
         v3.fused_moe_ep(*_layer_operands())
-    with pytest.raises(RuntimeError, match="did not install padding state"):
+    with pytest.raises(RuntimeError, match="no padding state that tracks valid"):
+        v3.retain_fused_ep_graph_inputs(torch.zeros(4, 8))
+
+
+def test_skipping_padding_with_an_untracked_valid_count_raises(built_op, monkeypatch):
+    """A padding state created without the valid count fails the same way."""
+    built_op(True)
+    monkeypatch.setattr(token_padding, "_padding_state", None)
+    token_padding.set_padding_state(token_padding.TokenPaddingState.create(8, "cpu"))
+    with pytest.raises(RuntimeError, match="no padding state that tracks valid"):
+        v3.fused_moe_ep(*_layer_operands())
+    with pytest.raises(RuntimeError, match="no padding state that tracks valid"):
         v3.retain_fused_ep_graph_inputs(torch.zeros(4, 8))
 
 
@@ -849,7 +1133,7 @@ def qwen3_5_397b_v3_sp(armed, groups, monkeypatch):
     layout and gives one MoE layer stand-in on an 8-wide EP mesh."""
     _setenv(monkeypatch, "MOE_FUSED_EP_KERNEL_IMPL", "v3")
     _setenv(monkeypatch, "TPU_MOE_SEQUENCE_PARALLEL", "1")
-    monkeypatch.setattr(hooks, "_chip_family", lambda: "7x")
+    monkeypatch.setattr(hooks.tpu_info, "get_tpu_type", lambda: "7x")
     monkeypatch.setattr(fused_moe_gmm, "_MOE_LOWTOK_MAX_TOKENS", 0)
     monkeypatch.setattr(moe_lowtok_scores, "_LAYERS", [])
     # The few-token kernel's own layer checks are not what this is about: the
@@ -865,6 +1149,7 @@ def qwen3_5_397b_v3_sp(armed, groups, monkeypatch):
     )
     monkeypatch.setattr(util, "RECIPROCAL_SCALE", False)
     model_config = SimpleNamespace(
+        architecture="Qwen3_5MoeForConditionalGeneration",
         architectures=["Qwen3_5MoeForConditionalGeneration"],
         hf_text_config=SimpleNamespace(**hooks._CALIBRATED_SHAPE),
     )

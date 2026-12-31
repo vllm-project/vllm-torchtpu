@@ -121,7 +121,7 @@ def layout_overrides(vllm_config: Any) -> dict[str, Any]:
     from vllm_torchtpu.layers.adapter import sequence_parallel
     from vllm_torchtpu.models.qwen3_5 import settings as qwen3_5_settings
 
-    if vllm_config is None or vllm_config.model_config is None:
+    if vllm_config is None or getattr(vllm_config, "model_config", None) is None:
         return {}
     if not qwen3_5_settings.is_qwen3_5(vllm_config.model_config):
         return {}
@@ -388,8 +388,8 @@ def _build_op(
     spec = PartitionSpec(EP_AXIS_NAME)
 
     def _fake(x, *_args, **_kwargs):
-        # Shaped like x without an export: the default fake exports at the
-        # operands' concrete shapes, which would pin the caller's token count.
+        # Shaped like x without an export: a fake that exported at the
+        # operands' concrete shapes would pin the caller's token count.
         return torch.empty_like(x)
 
     # Use shard-local output shapes: the stock bridge sizes outputs from
@@ -435,6 +435,12 @@ def _step_min_tokens() -> int:
     return step_min_tokens()
 
 
+_NO_VALID_COUNT = (
+    "fused EP padding skipping is enabled but the runner installed no padding "
+    "state that tracks valid tokens (TokenPaddingState track_valid_tokens)"
+)
+
+
 def fused_moe_ep(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -461,14 +467,25 @@ def fused_moe_ep(
     if _SKIP_PADDED_TOKENS:
         from vllm_torchtpu.layers.adapter import token_padding
 
-        valid_tokens = token_padding.get_local_valid_tokens()
+        # Under tensor parallelism the kernel takes only sequence-parallel
+        # steps (`prebuild_fused_moe_ep`), whose rows are this TP rank's shard
+        # of the step, so it gets that shard's count, not the step's.
+        valid_tokens = token_padding.valid_tokens_for(
+            hidden_states.shape[0], tensor_parallel_size() > 1
+        )
         if valid_tokens is None:
-            raise RuntimeError(
-                "fused EP padding skipping is enabled but the "
-                "runner did not install padding state"
-            )
+            raise RuntimeError(_NO_VALID_COUNT)
         return _OP(*args, valid_tokens, _RANK_BUFFER)
     return _OP(*args, _RANK_BUFFER)
+
+
+def reads_valid_count() -> bool:
+    """Whether the built op takes each rank's valid-row count: it was armed
+    with padded-row skipping (`TPU_MOE_SKIP_PADDED_TOKENS` on when its first
+    layer was armed). The runner's padding state then tracks the count
+    (`track_valid_tokens`), which the op's calls and
+    `retain_fused_ep_graph_inputs` read."""
+    return _OP is not None and _SKIP_PADDED_TOKENS
 
 
 def retain_fused_ep_graph_inputs(output: torch.Tensor) -> torch.Tensor:
@@ -477,12 +494,14 @@ def retain_fused_ep_graph_inputs(output: torch.Tensor) -> torch.Tensor:
     if _SKIP_PADDED_TOKENS:
         from vllm_torchtpu.layers.adapter import token_padding
 
-        valid_tokens = token_padding.get_local_valid_tokens()
+        # As fused_moe_ep reads it: under tensor parallelism, this rank's
+        # share of the step's count, which reads the rank's row offset too,
+        # so both sides of the step gate keep the same graph inputs.
+        valid_tokens = token_padding.valid_tokens_for(
+            output.shape[0], tensor_parallel_size() > 1
+        )
         if valid_tokens is None:
-            raise RuntimeError(
-                "fused EP padding skipping is enabled but the "
-                "runner did not install padding state"
-            )
+            raise RuntimeError(_NO_VALID_COUNT)
         graph_inputs.append(valid_tokens)
 
     marker = None
@@ -533,23 +552,26 @@ def _expert_block_permutation(ep: int, device) -> torch.Tensor | None:
     return torch.tensor(order, dtype=torch.int32, device=device)
 
 
-def sequence_parallel_rows_per_rank(tp: int) -> int:
+def sequence_parallel_rows_per_rank(tp: int, parallel_config: Any = None) -> int:
     """The fewest rows per rank a sequence-parallel step has under tensor
     parallelism: a step is sliced from the layout's row threshold
-    (``sequence_parallel.min_rows``) up, over ``tp`` ranks. The FP8 method's
-    step gate, the load-time warning below and ``check_kernel_threshold`` all
-    read it, so they agree on whether every sequence-parallel step reaches
-    the fused kernel's per-rank gate."""
+    (``sequence_parallel.min_rows``) up, over ``tp`` ranks. The layout is
+    ``parallel_config``'s, or this process's model-parallel groups' when it
+    is None. The FP8 method's step gate, the load-time warning below and
+    ``check_kernel_threshold`` all read it, so they agree on whether every
+    sequence-parallel step reaches the fused kernel's per-rank gate."""
     from vllm_torchtpu.layers.adapter import sequence_parallel as _sp
 
-    return _sp.min_rows() // tp
+    return _sp.min_rows(parallel_config) // tp
 
 
 def _kernel_threshold_rule(ep: int, tp: int, cap: int) -> tuple[bool, str]:
     """Whether the few-token kernel at ``cap`` rows meets this kernel's step
     gate, and the rule that names both ranges. Row counts are per MoE call
     across the node, the few-token cap's units."""
-    gate = _step_min_tokens()
+    # The layout `tp` was read from (see `_current_parallel_config`).
+    parallel_config = _current_parallel_config()
+    gate = step_min_tokens(parallel_config)
     if tp > 1:
         from vllm_torchtpu.layers.adapter import sequence_parallel as _sp
 
@@ -557,8 +579,8 @@ def _kernel_threshold_rule(ep: int, tp: int, cap: int) -> tuple[bool, str]:
         # steps (at least `start` rows, split over `tp` ranks); a smaller step
         # stays replicated and takes the few-token kernel up to `cap` rows and
         # the routed grouped-matmul path above it.
-        start = _sp.min_rows()
-        meets = gate <= sequence_parallel_rows_per_rank(tp)
+        start = _sp.min_rows(parallel_config)
+        meets = gate <= sequence_parallel_rows_per_rank(tp, parallel_config)
         if cap * 2 >= start:
             rule = (
                 f"the few-token kernel up to {cap} rows, sequence parallelism "
@@ -601,11 +623,14 @@ def check_kernel_threshold(ep: int, tp: int, lowtok_cap: int = 0) -> None:
 def lowtok_cap_gap(layer, cap: int) -> str | None:
     """The rule ``check_kernel_threshold`` would refuse for the few-token kernel
     at ``cap`` rows and this kernel on ``layer``, or None: when they meet, or
-    when this kernel would not take the layer's steps (the checks
-    ``prebuild_fused_moe_ep`` makes before it calls the check, except its
-    ``build_ep_mesh() is None`` return: that call is a collective, and it
-    returns None only without an EP group, at expert-parallel size 1, where
-    the Qwen3.5 rule sets no cap)."""
+    when this kernel would not take the layer's steps by the layout checks
+    ``prebuild_fused_moe_ep`` makes first (v3 requested, no prefill context
+    parallelism, sequence parallelism under tensor parallelism). Its later
+    checks (expert parallelism, the EP mesh, which is a collective, the
+    layer's weights and routing, the op's contract) are not repeated here: a
+    layer they refuse can still get a rule, which only keeps the few-token
+    kernel off that layer. Without expert parallelism the expert-parallel
+    size is 1, where the Qwen3.5 rule sets no cap, so this is not asked."""
     if not (envs.USE_MOE_FUSED_EP_KERNEL and envs.MOE_FUSED_EP_KERNEL_IMPL == "v3"):
         return None
     if _pcp_size(layer) > 1:
@@ -626,7 +651,8 @@ def prebuild_fused_moe_ep(layer, topk: int, renormalize: bool, activation: str) 
     is forbidden inside a compiled forward: mapping EP ranks to TPU device ids
     is an `all_gather_object`, and a `Mesh` cannot survive Dynamo's tracing.
     """
-    global _EP_SIZE, _OP_CONTRACT, _CONFIG_OVERRIDES
+    global _OP_CONTRACT, _TP_SIZE, _EP_SIZE, _RANK_BUFFER, _EXPERT_ORDER
+    global _CONFIG_OVERRIDES
     layer._tpu_fused_ep_eligible = False
     if not envs.USE_MOE_FUSED_EP_KERNEL:
         return
@@ -656,15 +682,16 @@ def prebuild_fused_moe_ep(layer, topk: int, renormalize: bool, activation: str) 
         )
         return
 
+    # Read here, under the loader's config context, and kept with the op for
+    # the traced forward (`_TP_SIZE`): the warm-up traces run outside any
+    # config context, where this lookup reads 1. The row gates below are read
+    # for the same layout, not off the TP group, which a draft's weight load
+    # collapses to width 1.
     tp = _tensor_parallel_size()
-    # Read here, under the loader's config context, and kept for the traced
-    # forward: the warm-up traces run outside any config context, where the
-    # lookup below silently reads 1.
-    global _TP_SIZE
-    _TP_SIZE = tp
-    from vllm_torchtpu.layers.adapter import sequence_parallel as _sp
-
-    if tp > 1 and not (_sp.enabled() and layer.moe_config.is_sequence_parallel):
+    parallel_config = _current_parallel_config()
+    if tp > 1 and not (
+        envs.TPU_MOE_SEQUENCE_PARALLEL and layer.moe_config.is_sequence_parallel
+    ):
         logger.warning_once(
             "Fused EP MoE not engaged on layer %s: under tensor parallelism "
             "(tp_size=%d) without sequence parallelism (layer_is_sp=%s) the "
@@ -679,7 +706,7 @@ def prebuild_fused_moe_ep(layer, topk: int, renormalize: bool, activation: str) 
         return
     if tp > 1:
         # With sequence parallelism each rank passes its own rows to the kernel.
-        gate = _step_min_tokens()
+        gate = step_min_tokens(parallel_config)
         logger.info_once(
             "Fused EP MoE under tensor parallelism (tp_size=%d) with sequence "
             "parallelism: each rank's own rows, steps of at least %d rows "
@@ -687,7 +714,9 @@ def prebuild_fused_moe_ep(layer, topk: int, renormalize: bool, activation: str) 
             tp,
             gate,
         )
-        rows_per_rank = sequence_parallel_rows_per_rank(tp)
+        from vllm_torchtpu.layers.adapter import sequence_parallel as _sp
+
+        rows_per_rank = sequence_parallel_rows_per_rank(tp, parallel_config)
         if rows_per_rank < gate:
             logger.warning_once(
                 "Fused EP MoE: the sequence-parallel row threshold of %d rows "
@@ -697,12 +726,22 @@ def prebuild_fused_moe_ep(layer, topk: int, renormalize: bool, activation: str) 
                 "steps take the kernel, and a compile size of exactly %d tokens "
                 "may fail to trace. Give this layout a row threshold of at least "
                 "%d rows in sequence_parallel's row table.",
-                _sp.min_rows(),
+                _sp.min_rows(parallel_config),
                 rows_per_rank,
                 gate,
                 gate * tp,
                 gate * tp,
             )
+
+    # The experts have to be expert-parallel, and this is checked before the
+    # mesh: vLLM builds an EP group for every MoE model whether or not expert
+    # parallelism is on, and `build_ep_mesh` gathers device ids over it.
+    if not layer.moe_config.moe_parallel_config.use_ep:
+        logger.warning_once(
+            "Fused EP MoE not engaged: the experts are replicated, not "
+            "expert-parallel; the kernel addresses experts by shard."
+        )
+        return
 
     mesh = build_ep_mesh()
     if mesh is None:
@@ -712,11 +751,6 @@ def prebuild_fused_moe_ep(layer, topk: int, renormalize: bool, activation: str) 
         )
         return
     ep = mesh.shape[EP_AXIS_NAME]
-    _EP_SIZE = ep
-    from vllm_torchtpu.layers.adapter.quantization import moe_lowtok_scores
-
-    # The FP8 method arms the few-token kernel before this, so its cap is known.
-    check_kernel_threshold(ep, tp, lowtok_cap=moe_lowtok_scores.armed_max_tokens())
 
     w1, w2 = layer.w13_weight, layer.w2_weight
     w1_scale = layer.w13_weight_scale_inv
@@ -777,7 +811,8 @@ def prebuild_fused_moe_ep(layer, topk: int, renormalize: bool, activation: str) 
         )
         return
 
-    global _RANK_BUFFER, _EXPERT_ORDER
+    # The parallel widths are part of the contract: the op and the state kept
+    # with it (`_TP_SIZE`, `_EP_SIZE`) are for one layout.
     contract = (
         topk,
         bool(renormalize),
@@ -786,7 +821,24 @@ def prebuild_fused_moe_ep(layer, topk: int, renormalize: bool, activation: str) 
         inter,
         local_experts,
         bool(envs.TPU_MOE_SKIP_PADDED_TOKENS),
+        ep,
+        tp,
     )
+    if _OP is not None and contract != _OP_CONTRACT:
+        logger.warning_once(
+            "Fused EP MoE not engaged for a layer whose shape, routing or "
+            "parallel widths %s differ from the operation's %s; that layer "
+            "takes the grouped-matmul path.",
+            contract,
+            _OP_CONTRACT,
+        )
+        return
+    # Only for a layer the kernel takes: a refused layer keeps the
+    # grouped-matmul path, whatever the few-token kernel's cap. The FP8
+    # method arms the few-token kernel before this, so its cap is known.
+    from vllm_torchtpu.layers.adapter.quantization import moe_lowtok_scores
+
+    check_kernel_threshold(ep, tp, lowtok_cap=moe_lowtok_scores.armed_max_tokens())
     if _OP is None:  # built once, from the first eligible layer
         _build_op(
             mesh,
@@ -798,23 +850,17 @@ def prebuild_fused_moe_ep(layer, topk: int, renormalize: bool, activation: str) 
             inter=inter,
             local_experts=local_experts,
         )
+        # The process-wide state the op's calls read is set with the op and
+        # never by a later layer, refused or admitted. The kernel's index is
+        # this rank's position in the mesh, which is ordered by device id,
+        # not its EP rank.
         _OP_CONTRACT = contract
-    elif contract != _OP_CONTRACT:
-        logger.warning_once(
-            "Fused EP MoE not engaged for a layer whose shape or routing %s "
-            "differs from the operation's %s; that layer takes the "
-            "grouped-matmul path.",
-            contract,
-            _OP_CONTRACT,
+        _TP_SIZE = tp
+        _EP_SIZE = ep
+        _RANK_BUFFER = torch.tensor(
+            [[idx]], dtype=torch.int32, device=layer.w13_weight.device
         )
-        return
-    # The kernel's index is this rank's position in the mesh, which is ordered
-    # by device id, not its EP rank. Populate only after contract admission so
-    # a rejected layer cannot clobber the active op's rank or expert buffers.
-    _RANK_BUFFER = torch.tensor(
-        [[idx]], dtype=torch.int32, device=layer.w13_weight.device
-    )
-    _EXPERT_ORDER = _expert_block_permutation(ep, layer.w13_weight.device)
+        _EXPERT_ORDER = _expert_block_permutation(ep, layer.w13_weight.device)
     layer._tpu_fused_ep_eligible = True
     logger.info_once(
         "Fused EP MoE armed | kernel=%s hidden=%d inter=%d local_experts=%d "
@@ -832,12 +878,8 @@ def prebuild_fused_moe_ep(layer, topk: int, renormalize: bool, activation: str) 
 
 def _unsupported_layer_reason(layer, local_experts: int, ep: int) -> str | None:
     """Why this layer's parallel layout or biases cannot go through the
-    kernel, or None."""
-    if not layer.moe_config.moe_parallel_config.use_ep:
-        return (
-            "the experts are replicated, not expert-parallel; the kernel "
-            "addresses experts by shard"
-        )
+    kernel, or None. Whether the experts are expert-parallel at all is
+    checked before the mesh is built (`prebuild_fused_moe_ep`)."""
     if layer.global_num_experts != local_experts * ep:
         return (
             f"{layer.global_num_experts} experts do not split evenly "
@@ -965,11 +1007,24 @@ def _tensor_parallel_size() -> int:
     Read off the config, not off `get_tp_group()`: the group coordinator is a
     mutable singleton that a draft model's weight load rewrites to width 1.
     """
+    parallel_config = _current_parallel_config()
+    if parallel_config is None:
+        return 1
+    return int(parallel_config.tensor_parallel_size)
+
+
+def _current_parallel_config() -> Any:
+    """The parallel config of the vLLM config in context, or None outside one.
+
+    Weight load reads the layout here rather than off the model-parallel
+    groups (`sequence_parallel.parallel_layout(None)`), for the reason
+    `_tensor_parallel_size` gives.
+    """
     from vllm.config import get_current_vllm_config
 
     try:
-        return int(get_current_vllm_config().parallel_config.tensor_parallel_size)
+        return get_current_vllm_config().parallel_config
     except AssertionError:
         # vLLM raises this when no config is set: outside a
         # set_current_vllm_config() context, as in the warm-up traces.
-        return 1
+        return None

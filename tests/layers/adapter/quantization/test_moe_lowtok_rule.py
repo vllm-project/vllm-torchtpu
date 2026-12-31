@@ -48,7 +48,7 @@ DEFAULT_MAX_TOKENS = fused_moe_gmm._MOE_LOWTOK_MAX_TOKENS
 def _unarmed(monkeypatch):
     """Every setting the rule changes, and the armed row cap the tests read,
     starts at main's default and is restored after each test."""
-    monkeypatch.setattr(hooks, "_chip_family", lambda: "7x")
+    monkeypatch.setattr(hooks.tpu_info, "get_tpu_type", lambda: "7x")
     monkeypatch.setattr(fused_moe_gmm, "_LOWTOK_ROW_CAPS", {})
     monkeypatch.setattr(fused_moe_gmm, "_MOE_LOWTOK_MAX_TOKENS", 0)
     monkeypatch.setattr(
@@ -59,7 +59,7 @@ def _unarmed(monkeypatch):
 
 def _model(arch=QWEN3_5, shape=None):
     text = SimpleNamespace(**(QWEN3_5_397B if shape is None else shape))
-    return SimpleNamespace(architectures=[arch], hf_text_config=text)
+    return SimpleNamespace(architecture=arch, architectures=[arch], hf_text_config=text)
 
 
 def _caps() -> dict[int, int]:
@@ -98,7 +98,7 @@ def test_the_rule_sets_no_cap_for_another_model(model):
 
 @pytest.mark.parametrize("chip", ["v6e", "v5p", None])
 def test_the_rule_sets_no_cap_on_another_device(monkeypatch, chip):
-    monkeypatch.setattr(hooks, "_chip_family", lambda: chip)
+    monkeypatch.setattr(hooks.tpu_info, "get_tpu_type", lambda: chip)
     assert hooks.apply_kernel_numerics(_model()) is False
     assert _caps() == NONE
 

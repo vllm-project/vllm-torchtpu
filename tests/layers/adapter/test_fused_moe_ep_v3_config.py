@@ -30,7 +30,7 @@ QWEN3_5 = "Qwen3_5MoeForConditionalGeneration"
 
 def _engine(arch, dp, tp):
     return SimpleNamespace(
-        model_config=SimpleNamespace(architectures=[arch]),
+        model_config=SimpleNamespace(architecture=arch, architectures=[arch]),
         parallel_config=SimpleNamespace(data_parallel_size=dp, tensor_parallel_size=tp),
     )
 

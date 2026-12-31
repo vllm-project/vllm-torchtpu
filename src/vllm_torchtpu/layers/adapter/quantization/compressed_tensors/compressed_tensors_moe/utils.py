@@ -19,6 +19,8 @@ from typing import TYPE_CHECKING, Any
 import torch
 from torch.nn import Parameter
 
+from vllm_torchtpu.layers.core.quantization import _safe_inverse_scale
+
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe import RoutedExperts
 
@@ -226,9 +228,7 @@ def requantize_int4_weights(
     abs_max = real_max_per_in_block.amax(dim=-1, keepdim=True)
 
     new_scale = abs_max / 7.0
-    safe_scale_inv = torch.where(
-        new_scale == 0, torch.zeros_like(new_scale), 1.0 / new_scale
-    )
+    safe_scale_inv = _safe_inverse_scale(new_scale)
 
     # 3. Multiplier per in_block and requantize
     mult = (scale_f_blocked * safe_scale_inv).unsqueeze(-1)
@@ -303,9 +303,7 @@ def requantize_int4_to_fp4_weights(
     # 3. Compute FP4 Scale per block (max magnitude / 6.0)
     abs_max = w_float.abs().amax(dim=-1, keepdim=True)
     fp4_scale = abs_max / 6.0
-    safe_scale_inv = torch.where(
-        fp4_scale == 0, torch.zeros_like(fp4_scale), 1.0 / fp4_scale
-    )
+    safe_scale_inv = _safe_inverse_scale(fp4_scale)
 
     # 4. Quantize to FP4 E2M1 nibbles (0..15)
     w_scaled = w_float * safe_scale_inv

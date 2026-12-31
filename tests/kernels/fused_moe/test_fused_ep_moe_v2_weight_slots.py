@@ -16,6 +16,8 @@ import pytest
 
 from vllm_torchtpu.kernels.fused_moe.v2 import host, kernel
 
+pytestmark = pytest.mark.nightly
+
 BIG = dict(g_local=8, capacity=128, hidden=7168, inter=2048)
 SMALL = dict(g_local=32, capacity=128, hidden=512, inter=256)
 SHAPES = [pytest.param(BIG, id="dsv4_pro"), pytest.param(SMALL, id="small")]
