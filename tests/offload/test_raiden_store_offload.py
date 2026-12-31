@@ -2593,11 +2593,9 @@ class TestStorageTierRemoteReads(unittest.TestCase):
         self.assertEqual(self.store.calls_named("release"), [])
         self.assertEqual(self.store.entries, {})
 
-    def test_two_peers_in_one_job_fail_launch_cleanly(self):
+    def test_two_peers_in_one_job_issue_one_read_per_peer(self):
         # The store takes one peer per read_remote call, so a job whose blocks
-        # live on two peers has its read refused at launch. The local load it
-        # already launched keeps the job open until that lands; then the job
-        # fails once, owing nothing, and the blocks recompute.
+        # live on two peers launches one read for each and ends after the last.
         local_key, key_a, key_b = _key(0), _key(1), _key(2)
         seed_host_entries(self.store, local_key)
         seed_global_entries(self.store, key_a)
@@ -2607,13 +2605,16 @@ class TestStorageTierRemoteReads(unittest.TestCase):
         keys = [local_key, key_a, key_b]
         self.manager.prepare_load(keys, _ctx())
         self.manager.submit_load_job(7, keys, [4, 5, 6], "req")
-        self.assertEqual(len(self.store.calls_named("read_remote")), 1)
-        self.assertEqual(self.store._remote_reading, [])
-        self.assertEqual(self.manager.poll_finished_jobs(), [])
+        self.assertEqual(
+            [rr.args[0] for rr in self.store.calls_named("read_remote")],
+            [sub_hashes(key_a), sub_hashes(key_b)],
+        )
         self.store.complete_load(sub_hashes(local_key))
+        self.store.complete_remote_read(sub_hashes(key_a))
+        self.assertEqual(self.manager.poll_finished_jobs(), [])
+        self.store.complete_remote_read(sub_hashes(key_b))
         (finished_job,) = self.manager.poll_finished_jobs()
-        self.assertFalse(finished_job.success)
-        self.assertEqual(finished_job.failed_device_block_ids, [4, 5, 6])
+        self.assertTrue(finished_job.success)
         self.assertEqual(self.store.pinned_hashes(), {})
 
 

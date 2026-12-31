@@ -13,6 +13,7 @@
 # limitations under the License.
 """Unit tests for worker CPU pinning and CPU exclusion lists."""
 
+import os
 from unittest.mock import patch
 
 import pytest
@@ -69,6 +70,47 @@ def _node_cores(node: int) -> list[tuple[int, ...]]:
     if node == 1:
         return [(c, c + 112) for c in range(56, 112)]
     raise ValueError(node)
+
+
+def test_engine_processes_identified_by_executable_and_safe_on_proc_errors(monkeypatch):
+    """vLLM retitles EngineCore, overwriting cmdline; exe identifies it while
+    /proc errors or exited external PIDs degrade cleanly instead of crashing."""
+    files = {
+        "/proc/10/cmdline": "VLLM::EngineCore",
+        "/proc/10/stat": "10 (VLLM::EngineCore) S 20 10",
+        "/proc/20/cmdline": "vllm serve",
+        "/proc/20/stat": "20 (vllm) S 1 20",
+    }
+    monkeypatch.setattr(os, "getppid", lambda: 10)
+    monkeypatch.setattr(os, "readlink", lambda _path: "/usr/bin/python3.12")
+    monkeypatch.setattr(cpu_pinning, "_read", files.__getitem__)
+    assert cpu_pinning._engine_processes() == [10, 20]
+
+    # PermissionError on exe falls back to cmdline (non-python title -> stops).
+    def _denied(path: str) -> str:
+        raise PermissionError(path)
+
+    monkeypatch.setattr(os, "readlink", _denied)
+    assert cpu_pinning._engine_processes() == []
+
+    # PermissionError on exe with readable python cmdline still succeeds.
+    files_py = {
+        **files,
+        "/proc/10/cmdline": "/usr/bin/python3\x00-m\x00vllm",
+        "/proc/20/cmdline": "/usr/bin/python3\x00-m\x00vllm",
+        "/proc/20/stat": "",
+    }
+    monkeypatch.setattr(cpu_pinning, "_read", files_py.__getitem__)
+    assert cpu_pinning._engine_processes() == [10]
+
+    # Exited external PID in _pin_threads returns 0 instead of raising.
+    def _missing_tasks(pid: int | str) -> list[int]:
+        raise FileNotFoundError(f"/proc/{pid}/task")
+
+    monkeypatch.setattr(cpu_pinning, "_thread_ids", _missing_tasks)
+    assert cpu_pinning._pin_threads(999999, {0, 1}) == 0
+    with pytest.raises(FileNotFoundError):
+        cpu_pinning._pin_threads("self", {0, 1})
 
 
 def test_apply_numa_excludes_cpus_for_node0_and_engine_processes():

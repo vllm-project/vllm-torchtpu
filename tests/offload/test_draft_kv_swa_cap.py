@@ -2157,6 +2157,7 @@ class TestDraftSwaHardeningAndCoverage:
         worker.tp_rank = 0
         worker.tp_size = 8
         worker.dp_rank = 0
+        worker._stage3_all_gather = MagicMock()
         worker._stage3_packed = None
         worker._stage3_raw_manifest = None
         worker._stage3_draft_sliding_window = None

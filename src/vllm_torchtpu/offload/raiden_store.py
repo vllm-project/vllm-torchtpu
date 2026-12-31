@@ -1627,20 +1627,27 @@ class RaidenOffloadingManager(OffloadingManager):
         skip = (self._block_status.REMOTE, self._block_status.SHARED_STORAGE)
         factor = max(self._device_block_size_factor, 1)
         out: list[tuple[bytes, Any]] = []
-        for i in range(0, len(sub_hashes), factor):
-            chunk = sub_hashes[i : i + factor]
-            matches = self._store.lookup(chunk) if pin_found else self._probe(chunk)
-            extra_pins: list[bytes] = []
-            for sub_hash, block in matches:
-                if block.status in host:
-                    out.append((sub_hash, block))
-                elif pin_found and block.status not in skip:
-                    extra_pins.append(sub_hash)
-            if extra_pins:
-                self._store.release(extra_pins)
+        try:
+            for i in range(0, len(sub_hashes), factor):
+                chunk = sub_hashes[i : i + factor]
+                matches = self._store.lookup(chunk) if pin_found else self._probe(chunk)
+                extra_pins: list[bytes] = []
+                for sub_hash, block in matches:
+                    if block.status in host:
+                        out.append((sub_hash, block))
+                    elif pin_found and block.status not in skip:
+                        extra_pins.append(sub_hash)
+                if extra_pins:
+                    self._store.release(extra_pins)
+        except Exception:
+            if pin_found and out:
+                self._store.release([h for h, _ in out])
+            raise
         return out
 
-    def _refresh_tail_first_keys(self, keys: Sequence[OffloadKey]) -> int:
+    def _refresh_tail_first_keys(
+        self, keys: Sequence[OffloadKey], *, count_entries: bool = False
+    ) -> int:
         """Pin locally resident sub-hashes of ``keys`` (across gaps, 0 RPCs)
         and release in reverse order so ``keys[0]`` lands newest MRU."""
         if not keys:
@@ -1667,7 +1674,7 @@ class RaidenOffloadingManager(OffloadingManager):
                     slru.record_lru_refresh(key)
         if self._stats is not None:
             self._stats["refreshed_entries"] += len(held)
-        return len(refreshed_keys)
+        return len(held) if count_entries else len(refreshed_keys)
 
     def touch_local_resident(self, keys: Sequence[OffloadKey]) -> int:
         """Zero-RPC arrival-time refresh of local host DRAM entries (skipping
@@ -2575,6 +2582,9 @@ class RaidenOffloadingManager(OffloadingManager):
         """
         if not keys:
             return 0
+        if self._dedup_remote_stores:
+            # A sibling may own any chunk, so a local gap is not the chain's end.
+            return self._refresh_tail_first_keys(keys, count_entries=True)
         host = (self._block_status.HOST, self._block_status.HOST_AND_HBM)
         held: list[bytes] = []
         stop = False

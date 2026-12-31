@@ -6191,13 +6191,10 @@ class TPURaidenConnectorWorker:
     def _stage3_packed_reclaim_delay_s(self) -> float:
         registry_ttl_s = float(dist_utils.get_raiden_registry_ttl_s())
         pull_timeout_s = float(dist_utils.get_p2p_wait_pull_timeout())
-        windowed = (
-            dist_utils.get_stage3_dst_window_blocks() > 0
-            if self.is_producer
-            else (
-                self._stage3_packed is not None
-                and self._stage3_packed.dst_window_blocks > 0
-            )
+        # Decode alone decides windowing, so a producer always assumes it.
+        windowed = self.is_producer or (
+            self._stage3_packed is not None
+            and self._stage3_packed.dst_window_blocks > 0
         )
         if windowed:
             registry_ttl_s = max(registry_ttl_s, _STAGE3_WINDOWED_CHAIN_MAX_DISPATCH_S)
@@ -9738,7 +9735,7 @@ class TPURaidenConnectorWorker:
         if self.is_producer and self._raiden_stage3_enabled():
             for req_id in wire_done_sending | wire_sender_failures:
                 self._stage3_terminal_cleanup[req_id] = True
-            if dist_utils.get_stage3_dst_window_blocks() > 0:
+            if self._stage3_packed is not None:
                 self._stage3_failed_send_quarantine.update(wire_sender_failures)
             for req_id in wire_cancelled_sends:
                 self._stage3_terminal_cleanup[req_id] = False

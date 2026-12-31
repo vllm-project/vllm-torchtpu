@@ -6086,27 +6086,30 @@ class TestStage3Wave5CDecodeWindowAndSrpt:
         assert packed.rows.num_free == 2
         assert packed.draft_rows.num_free == 3
 
-        # With TPU_RAIDEN_STAGE3_DST_WINDOW_BLOCKS=0 (default), sender failure
-        # releases rows immediately without 180s quarantine.
+        # Decode alone picks the window, so a Prefill that leaves its own knob
+        # unset must quarantine failed rows too.
         monkeypatch.setenv("TPU_RAIDEN_STAGE3_DST_WINDOW_BLOCKS", "0")
         worker._raiden_transfer_engine.poll_stats.return_value = ([], [], ["S_wait"])
         done_send, _ = worker.get_finished()
         assert done_send == {"S_wait"}
-        assert not packed.send_quarantined
-        assert packed.rows.num_free == 4
-        assert packed.draft_rows.num_free == 4
+        assert "S_wait" in packed.send_quarantined
+        assert "S_wait" in packed.draft_send_quarantined
+        assert packed.rows.num_free == 2
+        assert packed.draft_rows.num_free == 3
 
     def test_windowed_reclaim_delay_covers_raiden_chain_budget(self, monkeypatch):
-        """Windowed failure quarantine floors the pre-session hold to Raiden's
-        290s sub-plan chain dispatch bound while preserving default-off parity."""
+        """Failure quarantine floors the pre-session hold to Raiden's 290s
+        sub-plan chain dispatch bound: always on the producer, which cannot see
+        Decode's window, and only when windowing on the consumer."""
         monkeypatch.setenv("TPU_P2P_WAIT_PULL_TIMEOUT", "60")
-        # Default-off (0): registry_ttl(120) + pull_timeout(60) = 180s.
+        # Producer: max(120, 290) + 60 = 350s even with its own knob at 0.
         monkeypatch.setenv("TPU_RAIDEN_STAGE3_DST_WINDOW_BLOCKS", "0")
         prod = TPURaidenConnectorWorker.__new__(TPURaidenConnectorWorker)
         prod.is_producer = True
         prod._stage3_packed = None
-        assert prod._stage3_packed_reclaim_delay_s() == 180.0
+        assert prod._stage3_packed_reclaim_delay_s() == 350.0
 
+        # Unwindowed consumer: registry_ttl(120) + pull_timeout(60) = 180s.
         cons = TPURaidenConnectorWorker.__new__(TPURaidenConnectorWorker)
         cons.is_producer = False
         cons._stage3_packed = PackedStage3StagingController(

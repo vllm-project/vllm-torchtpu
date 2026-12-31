@@ -25,6 +25,7 @@ from tests.offload.test_raiden_store_offload import (
     FakeBlockStatus,
     FakeKVCacheStore,
     _ctx,
+    _Entry,
     _group_key,
     _key,
     make_manager,
@@ -430,6 +431,54 @@ def test_dedup_remote_stores_opt_in_skips_peer_resident_keys(monkeypatch):
         else:
             assert out.keys_to_store == [k_remote, k_new]
             assert mgr._stats["store_keys_remote_skipped"] == 0
+
+
+def test_refresh_resident_spans_sibling_owned_gaps_under_dedup(monkeypatch):
+    """Under dedup_remote_stores, a sibling-owned gap is not the chain's end:
+    refresh_resident returns the exact sub-entry count (even on partial chunks),
+    moves every local sub-entry tail-first with 0 RPCs, and releases prior pins
+    if a fallback lookup raises mid-scan."""
+    monkeypatch.setenv("PYTHONHASHSEED", "0")
+    store = FakeKVCacheStore()
+    mgr = make_manager(
+        store,
+        device_block_size_factor=2,
+        global_registry_address="10.0.0.1:28500",
+        store_server_ip="10.0.0.2",
+        allow_remote_reads=False,
+        dedup_remote_stores=True,
+    )
+    keys = [_key(i) for i in range(4)]
+    seed_global_entries(store, keys[0], device_block_size_factor=2)
+    seed_host_entries(store, keys[1], device_block_size_factor=2)
+    seed_host_entries(store, keys[2], device_block_size_factor=2)
+    # Seed only 1 of 2 sub-blocks for keys[3] (5 local sub-entries total).
+    partial_sub = sub_hashes(keys[3], 2)[0]
+    store.entries[partial_sub] = _Entry(status=FakeBlockStatus.HOST)
+
+    expected = sub_hashes(keys[1], 2) + sub_hashes(keys[2], 2) + [partial_sub]
+    assert mgr.refresh_resident(keys) == len(expected) == 5
+    assert [c.args[0] for c in store.calls_named("release")] == [expected[::-1]]
+    assert store.pinned_hashes() == {}
+    assert all(not c.args[1] for c in store.calls_named("lookup"))
+
+    # Exception mid-way through fallback _subset_host_lookup must release pins.
+    orig_lookup = store.lookup
+    call_idx = 0
+
+    def _flaky_lookup(*args, **kwargs):
+        nonlocal call_idx
+        call_idx += 1
+        if call_idx == 3:
+            raise RuntimeError("transient store error")
+        return orig_lookup(*args, **kwargs)
+
+    with (
+        patch.object(store, "lookup", side_effect=_flaky_lookup),
+        pytest.raises(RuntimeError, match="transient store error"),
+    ):
+        mgr.refresh_resident(keys)
+    assert store.pinned_hashes() == {}
 
 
 def test_store_chunk_index_range_partitions_write_back_and_short_requests():
@@ -1912,3 +1961,134 @@ def test_peek_external_prefix_lazy_generator_local_vs_remote_and_swa_cap(monkeyp
     # Chunk 5 (remote) is inside SWA window [5..6] and missing from sidecar ->
     # capped to 5 chunks: chunks 0,3,4 local (3072) + chunks 1,2 remote (2048).
     assert sched.peek_external_prefix_tokens_by_tier(req_7, 0) == (3 * 1024, 2 * 1024)
+
+
+def test_write_back_block_dedup_remote_stores_and_local_lazy_pool_isolation(
+    monkeypatch,
+):
+    """Write-back Prefill with dedup_remote_stores=True skips blocks already
+    cached on a sibling Prefill, leaves _wb_blocks/_wb_owners leak-free, and
+    keeps unrelated local _lazy_evict_pool entries intact."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+        OffloadingConnectorMetadata,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+        OffloadingConnectorScheduler,
+    )
+
+    from tests.offload.test_raiden_exclusive import _EvictableFakeStore
+
+    monkeypatch.setenv("PYTHONHASHSEED", "0")
+    store = _EvictableFakeStore()
+    mgr = make_manager(
+        store,
+        device_block_size_factor=1,
+        num_blocks=16,
+        global_registry_address="10.0.0.1:28500",
+        store_server_ip="10.0.0.2",
+        allow_remote_reads=True,
+        dedup_remote_stores=True,
+    )
+    assert mgr.enable_exclusive_restore("lazy_evict") == "lazy_evict"
+
+    k_local_lazy = _key(99)
+    seed_host_entries(store, k_local_lazy, 1)
+    mgr._apply_exclusive_now([k_local_lazy], mgr._expand_keys([k_local_lazy]))
+    assert k_local_lazy in mgr._lazy_evict_pool
+
+    s, _pool = _scheduler(window_blocks=2, num_blocks=16)
+    s._write_back = WriteBackPolicy(
+        window_blocks=2,
+        granularity="block",
+        hold_all_chunks=True,
+        store_ahead_factor=2,
+    )
+    s._store_chunk_min = 2
+    s._store_chunk_max = None
+    s._raiden_manager = mgr
+    s.manager = mgr
+
+    keys = [_key(i) for i in range(5)]
+    seed_global_entries(store, keys[2], 1)
+    seed_global_entries(store, keys[4], 1)
+
+    gs = SimpleNamespace(
+        next_stored_chunk_idx=0,
+        offload_keys=keys,
+        block_ids=[10, 11, 1, 2, 3],
+    )
+    ctx = _ctx("r-2p")
+    s._req_status["r-2p"] = SimpleNamespace(
+        req=SimpleNamespace(num_prompt_tokens=10_000, is_finished=lambda: True),
+        req_context=ctx,
+        group_states=[gs],
+        transfer_jobs=set(),
+    )
+    assert s._wb_register("r-2p") is True
+    assert s._wb_blocks["r-2p"] == {1, 2, 3}
+
+    out = SimpleNamespace(
+        finished_req_ids=set(),
+        num_scheduled_tokens={},
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=None,
+        preempted_req_ids=set(),
+    )
+    prepared: list[list[bytes]] = []
+
+    def _fake_base_build(self_sched, sched_out):
+        for rid in sched_out.num_scheduled_tokens:
+            st = self_sched._req_status[rid]
+            res = self_sched.manager.prepare_store(
+                st.group_states[0].offload_keys, st.req_context
+            )
+            if res is not None:
+                prepared.append(list(res.keys_to_store))
+        return OffloadingConnectorMetadata(load_jobs={}, store_jobs={})
+
+    with (
+        patch(
+            "vllm_torchtpu.offload.raiden_connector._allocated_block_ids",
+            return_value=set(),
+        ),
+        patch(
+            "vllm_torchtpu.offload.raiden_connector.dataclasses.replace",
+            side_effect=lambda o, **kw: SimpleNamespace(**{**vars(o), **kw}),
+        ),
+        patch.object(
+            OffloadingConnectorScheduler, "build_connector_meta", _fake_base_build
+        ),
+    ):
+        s.build_connector_meta(out)
+
+    assert prepared == [[keys[3]]]
+    assert mgr._stats["store_keys_remote_skipped"] == 1
+    assert mgr._stats["store_keys_new"] == 1
+    assert 3 in s._wb_ahead_resident
+    assert s._wb_blocks["r-2p"] == {3}
+    assert list(mgr._lazy_evict_pool) == [k_local_lazy]
+
+    out2 = SimpleNamespace(
+        finished_req_ids=set(),
+        num_scheduled_tokens={},
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=None,
+        preempted_req_ids=set(),
+    )
+    with (
+        patch(
+            "vllm_torchtpu.offload.raiden_connector._allocated_block_ids",
+            return_value={3},
+        ),
+        patch(
+            "vllm_torchtpu.offload.raiden_connector.dataclasses.replace",
+            side_effect=lambda o, **kw: SimpleNamespace(**{**vars(o), **kw}),
+        ),
+        patch.object(
+            OffloadingConnectorScheduler, "build_connector_meta", _fake_base_build
+        ),
+    ):
+        s.build_connector_meta(out2)
+    assert "r-2p" not in s._wb_blocks
+    assert s._wb_owners == {}
+    assert "r-2p" not in s._req_status

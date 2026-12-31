@@ -2847,9 +2847,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "TPU_RAIDEN_STAGE3_SLICE_PAGES", 0
     ),
     # Max destination blocks per Raiden sub-transfer window for packed Stage-3
-    # loads (0: off). On Decode, bounds single H2D landing bursts without
-    # shrinking Prefill's host staging arena; on Prefill, enables failure
-    # quarantine of send staging rows so late sibling sub-plans cannot UAF.
+    # loads (0: off). Decode only: bounds single H2D landing bursts without
+    # shrinking Prefill's host staging arena.
     "TPU_RAIDEN_STAGE3_DST_WINDOW_BLOCKS": env_nonnegative_int(
         "TPU_RAIDEN_STAGE3_DST_WINDOW_BLOCKS", 0
     ),

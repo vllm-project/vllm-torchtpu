@@ -479,6 +479,9 @@ def _ep_dp_worker(monkeypatch, dp_size, expert_parallel, local, peer):
     worker.vllm_config = SimpleNamespace(kv_transfer_config=None)
     worker.devices = []
     worker.model_runner = MagicMock(is_pooling_model=False)
+    worker.model_runner.kv_cache_manager.compact_draft_hbm_sizing_info.return_value = (
+        None
+    )
     # No KV connector, no LoRA and no ring hand-off, so nothing is reserved.
     worker.model_runner.post_profile_hbm_reserves.return_value = utils.HbmReserves(
         kv_connector=0, lora_slot_write=0, pp_handoff=0
@@ -648,6 +651,8 @@ def test_warmup_restores_runtime_threads_without_overriding_user_choice(
         model_runner=SimpleNamespace(capture_model=capture_model),
         compilation_config=SimpleNamespace(compilation_time=0.0),
         speculative_config=object() if speculative else None,
+        parallel_config=SimpleNamespace(numa_bind=False),
+        rank=0,
     )
     previous_threads = torch.get_num_threads()
     try:

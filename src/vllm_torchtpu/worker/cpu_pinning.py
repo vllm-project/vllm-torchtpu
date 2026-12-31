@@ -199,8 +199,14 @@ def _thread_ids(pid: int | str) -> list[int]:
 def _pin_threads(pid: int | str, cpus: set[int]) -> int:
     """Limit every thread of process ``pid`` to the CPUs of ``cpus`` its own
     mask allows; returns how many threads were pinned."""
+    try:
+        tids = _thread_ids(pid)
+    except (FileNotFoundError, ProcessLookupError):
+        if pid == "self":
+            raise
+        return 0
     pinned = 0
-    for tid in _thread_ids(pid):
+    for tid in tids:
         try:
             mask = cpus & os.sched_getaffinity(tid)
             if mask:
@@ -217,10 +223,24 @@ def _engine_processes() -> list[int]:
     out = []
     pid = os.getppid()
     for _ in range(2):
-        if pid <= 1 or "python" not in _read(f"/proc/{pid}/cmdline"):
+        if pid <= 1:
+            break
+        try:
+            # vLLM retitles EngineCore, which overwrites cmdline but not exe.
+            name = os.path.basename(os.readlink(f"/proc/{pid}/exe"))
+        except OSError:
+            try:
+                name = _read(f"/proc/{pid}/cmdline")
+            except OSError:
+                break
+        if "python" not in name.lower():
+            break
+        try:
+            parent = int(_read(f"/proc/{pid}/stat").rsplit(")", 1)[1].split()[1])
+        except (OSError, IndexError, ValueError):
             break
         out.append(pid)
-        pid = int(_read(f"/proc/{pid}/stat").rsplit(")", 1)[1].split()[1])
+        pid = parent
     return out
 
 
