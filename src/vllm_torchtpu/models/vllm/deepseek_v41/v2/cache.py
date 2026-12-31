@@ -18,14 +18,18 @@ SWA_PAGE_TOKENS = 64
 SWA_PAGE_BYTES = SWA_PAGE_TOKENS * 512 * 2
 
 
-def block_stride_alignment(block_size: int) -> int:
+def block_stride_alignment(block_size: int, vllm_config=None) -> int:
     """Block stride unit declared by every V4.1 cache spec.
 
-    CSA2 addresses SWA pages and ratio-1 FP8 main pages (one 512-byte record
-    per token) in whole pages, so the shared block stride is a multiple of
-    both. One value for every spec keeps the cache groups mergeable.
+    CSA2 addresses SWA pages and ratio-1 FP8/TQ4 main pages (one 512-byte FP8
+    or 256-byte TQ4 record per token) in whole pages, so the shared block
+    stride is a multiple of both. One value for every spec keeps the cache
+    groups mergeable.
     """
-    return math.lcm(SWA_PAGE_BYTES, block_size * ROW_BYTES)
+    from vllm_torchtpu.models.vllm.deepseek_v41.config import is_kv_tq4_enabled
+
+    record_bytes = ROW_BYTES // 2 if is_kv_tq4_enabled(vllm_config) else ROW_BYTES
+    return math.lcm(SWA_PAGE_BYTES, block_size * record_bytes)
 
 
 # TPU7x SparseCore hardware addressing limit: a single HBM tensor passed to
@@ -47,16 +51,20 @@ def uses_csa2_scale_companion(vllm_config) -> bool:
 
 def reserve_scale_companion(vllm_config, available: int, *, auto: bool = False) -> int:
     """Leave room for the CSA2 FP32 scale companion (one scale per 512-byte
-    pool row) and cap at SparseCore's 2-bank pool limit."""
+    FP8 pool row, or two scales per 512-byte TQ4 row) and cap at SparseCore's
+    2-bank pool limit."""
     if not uses_csa2_scale_companion(vllm_config):
         return available
+    from vllm_torchtpu.models.vllm.deepseek_v41.config import is_kv_tq4_enabled
+
     if auto and available > 0:
         # Keep five fractional budget bits: rounding loses less than 1/32
         # while small HBM measurement changes share the same compiled KV shape.
         # At 32--64 GiB this gives 1-GiB steps, before reserving scale bytes.
         quantum = 1 << max(0, available.bit_length() - 6)
         available = available // quantum * quantum
-    main_budget = available * (ROW_BYTES // 4) // (ROW_BYTES // 4 + 1)
+    scale_bytes_per_row = 8 if is_kv_tq4_enabled(vllm_config) else 4
+    main_budget = available * ROW_BYTES // (ROW_BYTES + scale_bytes_per_row)
     if main_budget < SPARSECORE_MAX_POOL_BYTES + SPARSECORE_MIN_SECOND_BANK_BYTES:
         return min(main_budget, SPARSECORE_MAX_POOL_BYTES)
     return min(
@@ -190,26 +198,37 @@ def materialize_upstream_kv_cache(
                 stride_bytes,
                 offset_bytes,
             )
-    # FP8 main KV layers (512-byte CSA2 records) keep one FP32 scale per pool
-    # row in a companion, budgeted by `reserve_scale_companion`. The indexer
-    # has its own 132-byte FP8 record (including scale), so it must not
-    # receive a scale companion.
+    # FP8 main KV layers (512-byte CSA2 records) and TQ4 main KV layers
+    # (256-byte CSA2 records) keep one FP32 scale per record in a companion,
+    # budgeted by `reserve_scale_companion`. The indexer has its own 132-byte
+    # FP8 record (including scale), so it must not receive a scale companion.
     fp8_layers = [
         name
         for name, view in views.items()
-        if view.dtype == torch.uint8 and view.shape[-1] == ROW_BYTES
+        if view.dtype == torch.uint8 and view.shape[-1] in (ROW_BYTES, ROW_BYTES // 2)
     ]
     scale_pools: dict[str, RawCachePool] = {}
     if fp8_layers:
         assert word_rows
+        main_row_bytes = views[fp8_layers[0]].shape[-1]
+        assert all(views[n].shape[-1] == main_row_bytes for n in fp8_layers)
+        records_per_row = ROW_BYTES // main_row_bytes
 
         def scale_owner(owner):
             if isinstance(owner, tuple):
                 return tuple(
-                    torch.zeros((bank.shape[0],), dtype=torch.float32, device=device)
+                    torch.zeros(
+                        (bank.shape[0] * records_per_row,),
+                        dtype=torch.float32,
+                        device=device,
+                    )
                     for bank in owner
                 )
-            return torch.zeros((owner.shape[0],), dtype=torch.float32, device=device)
+            return torch.zeros(
+                (owner.shape[0] * records_per_row,),
+                dtype=torch.float32,
+                device=device,
+            )
 
         scale_owners = [scale_owner(owner) for owner in pool_owners]
         scale_pools = {name: scale_owners[pool_indices[name]] for name in fp8_layers}
@@ -234,6 +253,7 @@ _write_tiles_op = None
 _write_values_op = None
 _write_values_after_op = None
 _encode_csa2_op = None
+_encode_csa2_tq4_op = None
 
 
 class _CacheBinding(Protocol):
@@ -254,9 +274,11 @@ class PagedCacheRows:
         layout,
         scale=None,
         swa_words=False,
+        swa_tq4=False,
     ):
         self.scale, self.scale_hi = scale if isinstance(scale, tuple) else (scale, None)
         self.swa_words = swa_words
+        self.swa_tq4 = swa_tq4
         if isinstance(raw, tuple):
             if len(raw) != 2:
                 raise ValueError("Split native cache requires exactly two banks")
@@ -299,14 +321,21 @@ class PagedCacheRows:
         self.bank_records = self.raw.nbytes // self.row_bytes
         self.page_stride = stride_bytes // self.row_bytes
         self.row_offset = offset_bytes // self.row_bytes
+        self.is_tq4 = self.dtype == torch.uint8 and self.row_bytes == ROW_BYTES // 2
         if self.scale is not None:
-            if self.dtype != torch.uint8 or self.row_bytes != ROW_BYTES:
-                raise ValueError("CSA2 scale companion requires 512-byte main records")
+            if self.dtype != torch.uint8 or self.row_bytes not in (
+                ROW_BYTES,
+                ROW_BYTES // 2,
+            ):
+                raise ValueError(
+                    "CSA2 scale companion requires 512-byte or 256-byte main records"
+                )
+            records_per_row = ROW_BYTES // self.row_bytes
             scale_banks = (
                 (self.scale,) if self.scale_hi is None else (self.scale, self.scale_hi)
             )
             if len(scale_banks) != len(banks) or any(
-                s.dtype != torch.float32 or s.shape != b.shape[:1]
+                s.dtype != torch.float32 or s.shape != (b.shape[0] * records_per_row,)
                 for b, s in zip(banks, scale_banks)
             ):
                 raise ValueError("CSA2 scales must match each physical main owner")
@@ -339,8 +368,11 @@ class PagedCacheRows:
             rows % 4
             or self.row_offset % rows
             or self.page_stride % rows
-            or self.raw.shape[0] % rows
-            or (self.raw_hi is not None and self.raw_hi.shape[0] % rows)
+            or self.bank_records % rows
+            or (
+                self.raw_hi is not None
+                and (self.raw_hi.nbytes // self.row_bytes) % rows
+            )
         ):
             return None
         return block_table * (self.page_stride // rows) + self.row_offset // rows
@@ -413,7 +445,12 @@ class PagedCacheRows:
                 )
             from .csa2_adapter import publish_swa
 
-            publish_swa(self, records, values.to(torch.bfloat16).reshape(-1, 512))
+            publish_swa(
+                self,
+                records,
+                values.to(torch.bfloat16).reshape(-1, 512),
+                tq4=self.swa_tq4,
+            )
             return
         if self.dtype == torch.uint8:
             self._write_fp8(records, values)
@@ -423,6 +460,13 @@ class PagedCacheRows:
         )
         if self.raw.device.type == "cpu":
             if self.swa_words:
+                if self.swa_tq4:
+                    from vllm_torchtpu.kernels.deepseek_v41.csa2.turboquant import (
+                        _h512_np,
+                    )
+
+                    h512 = torch.from_numpy(_h512_np())
+                    values = (values.float() @ h512).to(torch.bfloat16)
                 bits = values.view(torch.int16).to(torch.int32).bitwise_and(65535)
                 base = 0
                 for bank in (
@@ -491,6 +535,34 @@ class PagedCacheRows:
         if self.raw.device.type == "cpu":
             import numpy as np
 
+            if self.is_tq4:
+                from vllm_torchtpu.kernels.deepseek_v41.csa2.turboquant import (
+                    TQ4_RECORD_WORDS,
+                    encode_csa2_kv_tq4,
+                )
+
+                words, scales = (
+                    torch.from_numpy(np.array(array))
+                    for array in encode_csa2_kv_tq4(
+                        jax.numpy.asarray(latent.float().numpy(), jax.numpy.bfloat16)
+                    )
+                )
+                base = 0
+                for raw, scale in (
+                    ((self.raw, self.scale),)
+                    if self.raw_hi is None
+                    else ((self.raw, self.scale), (self.raw_hi, self.scale_hi))
+                ):
+                    assert scale is not None
+                    raw_recs = raw.view(-1, TQ4_RECORD_WORDS)
+                    cap = raw_recs.shape[0]
+                    valid = (records >= base) & (records < base + cap)
+                    rows = (records[valid] - base).long()
+                    raw_recs.index_copy_(0, rows, words[valid])
+                    scale.index_copy_(0, rows, scales[valid])
+                    base += cap
+                return
+
             from vllm_torchtpu.kernels.deepseek_v41.csa2.cache import encode_csa2_kv
 
             words, scales = (
@@ -512,8 +584,13 @@ class PagedCacheRows:
                 scale.index_copy_(0, rows, scales[valid])
                 base += raw.shape[0]
             return
-        from .csa2_adapter import publish_main
+        from .csa2_adapter import publish_main, publish_main_tq4
 
+        if self.is_tq4:
+            assert _encode_csa2_tq4_op is not None
+            words, scales = _encode_csa2_tq4_op(latent)
+            publish_main_tq4(self, records, words, scales)
+            return
         assert _encode_csa2_op is not None
         words, scales = _encode_csa2_op(latent)
         publish_main(self, records, words, scales)
@@ -533,6 +610,7 @@ class NativeCacheView:
                 self._tpu_cache_layout,
                 getattr(self, "_tpu_scale_pool", None),
                 getattr(self, "_tpu_swa_words", False),
+                getattr(self, "_tpu_swa_tq4", False),
             )
         return self._bound_cache
 
@@ -805,7 +883,7 @@ def initialize_cache_ops():
     initialize_csa2_ops()
     global _read_values_op, _read_values_2bank_op, _write_op, _write_values_op
     global _write_tiles_op
-    global _encode_csa2_op, _write_values_after_op
+    global _encode_csa2_op, _encode_csa2_tq4_op, _write_values_after_op
     if _write_op is not None:
         return
     from jax.sharding import PartitionSpec as P
@@ -937,6 +1015,24 @@ def initialize_cache_ops():
     _encode_csa2_op.register_fake(
         lambda latent: (
             latent.new_empty((latent.shape[0], ROW_WORDS), dtype=torch.int32),
+            latent.new_empty((latent.shape[0],), dtype=torch.float32),
+        )
+    )
+
+    from vllm_torchtpu.kernels.deepseek_v41.csa2.turboquant import (
+        TQ4_RECORD_WORDS,
+        encode_csa2_kv_tq4,
+    )
+
+    _encode_csa2_tq4_op = pallas.jax_op(
+        "pallas::dsv41v2_encode_csa2_kv_tq4",
+        encode_csa2_kv_tq4,
+        mesh=get_pallas_op_mesh(),
+        input_partition_specs=cast(tuple[tuple[str, ...], ...], (P(),)),
+    )
+    _encode_csa2_tq4_op.register_fake(
+        lambda latent: (
+            latent.new_empty((latent.shape[0], TQ4_RECORD_WORDS), dtype=torch.int32),
             latent.new_empty((latent.shape[0],), dtype=torch.float32),
         )
     )

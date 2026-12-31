@@ -239,7 +239,7 @@ class CompressorStateCache(NativeCacheView, compressor_upstream.CompressorStateC
         return dataclasses.replace(
             super().get_kv_cache_spec(vllm_config),
             block_stride_alignment=block_stride_alignment(
-                vllm_config.cache_config.block_size
+                vllm_config.cache_config.block_size, vllm_config
             ),
         )
 
@@ -480,7 +480,7 @@ class SWACache(NativeCacheView, DeepseekV4SWACache):
         return dataclasses.replace(
             super().get_kv_cache_spec(vllm_config),
             block_stride_alignment=block_stride_alignment(
-                vllm_config.cache_config.block_size
+                vllm_config.cache_config.block_size, vllm_config
             ),
         )
 
@@ -590,7 +590,15 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             )
         # FP8 main KV uses CSA2 records: the whole post-RoPE latent in e4m3,
         # with one FP32 scale per record in a companion (csa2.cache).
+        from vllm_torchtpu.models.vllm.deepseek_v41.config import is_kv_tq4_enabled
+
         self._fp8_kv = self.kv_cache_torch_dtype == torch.float8_e4m3fn
+        # Only enable TQ4 on CSA layers with a main KV cache (skip SWA-only layers).
+        self._tq4_kv = (
+            self._fp8_kv
+            and bool(self.compress_ratio)
+            and is_kv_tq4_enabled(vllm_config)
+        )
         speculative = vllm_config.speculative_config
         if speculative is not None and speculative.num_speculative_tokens is not None:
             self._swa_query_group_size = speculative.num_speculative_tokens + 1
@@ -615,10 +623,13 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             and self.n_local_heads == 64
         )
         self.swa_cache_layer._tpu_swa_words = self._csa2
+        self.swa_cache_layer._tpu_swa_tq4 = self._tq4_kv
         if self.compress_ratio:
             logger.info_once(
                 "DeepSeek-V4.1 attention backend: %s",
-                "csa2_paged" if self._csa2 else "native",
+                "csa2_paged_tq4"
+                if self._tq4_kv
+                else ("csa2_paged" if self._csa2 else "native"),
             )
 
         self.register_buffer(
@@ -651,11 +662,15 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         spec = dataclasses.replace(
             spec,
             block_stride_alignment=block_stride_alignment(
-                vllm_config.cache_config.block_size
+                vllm_config.cache_config.block_size, vllm_config
             ),
         )
         if not self._fp8_kv:
             return spec
+        if self._tq4_kv:
+            return dataclasses.replace(
+                spec, dtype=torch.uint8, head_size=256, page_size_padded=None
+            )
         return dataclasses.replace(spec, dtype=torch.uint8, page_size_padded=None)
 
     # Mirrors upstream vllm/models/deepseek_v41/attention.py:561-596
@@ -898,9 +913,11 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             index_capacity=index[0],
         )
         eps = self.compressor.rms_norm_eps
-        self._packed_compressor_op = preprocess_ops.compress_rope_packed(eps, layout)
+        self._packed_compressor_op = preprocess_ops.compress_rope_packed(
+            eps, layout, tq4=self._tq4_kv
+        )
         self._address_compressor_op = preprocess_ops.compress_rope_addresses(
-            eps, layout
+            eps, layout, tq4=self._tq4_kv
         )
         self._compressor_layout_fields = dataclasses.astuple(layout)
 
@@ -1037,7 +1054,7 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                     .int(),
                 ]
             op = preprocess_ops.compress_rope(
-                ratio, len(pools), compressor.rms_norm_eps
+                ratio, len(pools), compressor.rms_norm_eps, tq4=self._tq4_kv
             )
             latent, words, scales, *states = op(*args)
             for pool, state in zip(pools, states, strict=True):
@@ -1047,7 +1064,10 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             records = self.kv_cache.row_indices(compressed_slots.clamp(min=0))
             records = records.masked_fill(~valid | (compressed_slots < 0), -1)
         assert records is not None and index_slots is not None
-        csa2_adapter.publish_main(self.kv_cache, records, words, scales)
+        if self._tq4_kv:
+            csa2_adapter.publish_main_tq4(self.kv_cache, records, words, scales)
+        else:
+            csa2_adapter.publish_main(self.kv_cache, records, words, scales)
         self._produce_index_k(
             latent, group_positions, index_k.kv_cache, index_slots, valid
         )
@@ -1297,6 +1317,7 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                             minimum,
                             swa_cache,
                             kv.reshape(-1, 512),
+                            tq4=self._tq4_kv,
                         )
                     )
                     swa_published = True
@@ -1609,6 +1630,7 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                     kv.reshape(-1, 512),
                     publish_shift,
                     adjacent=True,
+                    tq4=self._tq4_kv,
                 )
         else:
             _insert(swa_cache, swa_slots, kv, swa_valid)
@@ -1782,6 +1804,7 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                     self.compress_ratio,
                     self.scale,
                     non_causal,
+                    tq4=self._tq4_kv,
                 )
                 output.copy_(result)
                 return None
@@ -2022,16 +2045,16 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                 ratio = self.compress_ratio
                 if ratio == 2:
                     self._packed_compressor_op = preprocess_ops.compress_rope_packed(
-                        self.compressor.rms_norm_eps
+                        self.compressor.rms_norm_eps, tq4=self._tq4_kv
                     )
                     self._address_compressor_op = (
                         preprocess_ops.compress_rope_addresses(
-                            self.compressor.rms_norm_eps
+                            self.compressor.rms_norm_eps, tq4=self._tq4_kv
                         )
                     )
                 for banks in (0,) if ratio == 1 else (1, 2):
                     preprocess_ops.compress_rope(
-                        ratio, banks, self.compressor.rms_norm_eps
+                        ratio, banks, self.compressor.rms_norm_eps, tq4=self._tq4_kv
                     )
         elif (
             tp_size == 1

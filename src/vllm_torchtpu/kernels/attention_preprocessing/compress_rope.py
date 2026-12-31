@@ -65,7 +65,7 @@ def _encode_csa2(values):
     return jax.lax.bitcast_convert_type(words, jnp.int32), scale
 
 
-def _compress_rope_kernel(*refs, eps, ratio, tb, chunk, banks):
+def _compress_rope_kernel(*refs, eps, ratio, tb, chunk, banks, tq4=False):
     refs = list(refs)
     # Ratio-2-only refs; ratio 1 never reads them.
     unused: Any = None
@@ -76,6 +76,7 @@ def _compress_rope_kernel(*refs, eps, ratio, tb, chunk, banks):
         del refs[:4]
     x_ref, weight_hbm, gamma_ref, has_prev_ref, valid_ref, rope_rows_ref = refs[:6]
     del refs[:6]
+    h512_ref = refs.pop(0) if tq4 else unused
     if ratio == 2:
         del refs[:banks]  # aliased state inputs, written through the outputs
     latent_out_ref, words_out_ref, scales_out_ref = refs[:3]
@@ -257,7 +258,14 @@ def _compress_rope_kernel(*refs, eps, ratio, tb, chunk, banks):
     rotated = jnp.concatenate((latent[:, :-_LANE], rotated_tail), axis=-1).astype(
         jnp.float32
     )
-    words, scales = _encode_csa2(rotated)
+    if tq4:
+        from vllm_torchtpu.kernels.deepseek_v41.csa2.turboquant import (
+            encode_csa2_tq4_core,
+        )
+
+        words, scales = encode_csa2_tq4_core(rotated, h512_ref[...])
+    else:
+        words, scales = _encode_csa2(rotated)
     words_out_ref[...] = words
     scales_out_ref[...] = scales
     if ratio == 2:
@@ -371,6 +379,7 @@ def fused_compress_rope(
     ratio: int = 2,
     config: CompressConfig | None = None,
     ring_tables: tuple[jax.Array, jax.Array, jax.Array, jax.Array] | None = None,
+    tq4: bool = False,
 ):
     """Return ``(latent BF16, CSA2 words INT32, scales FP32 [T,1], state)``.
 
@@ -465,7 +474,25 @@ def fused_compress_rope(
         ]
     else:
         scratch.append(pltpu.VMEM((tb, width), jnp.float32))
-    operands = [*prefetch, x, weight, gamma, has_prev, valid, rope_rows, *pools]
+    h512_operands = []
+    h512_in_specs = ()
+    if tq4:
+        from vllm_torchtpu.kernels.deepseek_v41.csa2.turboquant import _h512_np
+
+        h512_operands = [jnp.asarray(_h512_np(), dtype=jnp.bfloat16)]
+        h512_in_specs = (pl.BlockSpec((512, 512), lambda t, *_: (0, 0), once),)
+    words_cols = 64 if tq4 else _LANE
+    operands = [
+        *prefetch,
+        x,
+        weight,
+        gamma,
+        has_prev,
+        valid,
+        rope_rows,
+        *h512_operands,
+        *pools,
+    ]
     first_pool = len(operands) - len(pools)
     grid_spec = pltpu.PrefetchScalarGridSpec(
         num_scalar_prefetch=len(prefetch),
@@ -477,11 +504,12 @@ def fused_compress_rope(
             pl.BlockSpec((tb, 1), row),
             pl.BlockSpec((tb, 1), row),
             pl.BlockSpec((tb, rotary_dim), row),
+            *h512_in_specs,
             *(hbm for _ in pools),
         ),
         out_specs=(
             pl.BlockSpec((tb, _DIM), row),
-            pl.BlockSpec((tb, _LANE), row),
+            pl.BlockSpec((tb, words_cols), row),
             pl.BlockSpec((tb, 1), row),
             *(hbm for _ in pools),
         ),
@@ -495,11 +523,12 @@ def fused_compress_rope(
             tb=tb,
             chunk=config.weight_chunk,
             banks=banks,
+            tq4=tq4,
         ),
         grid_spec=grid_spec,
         out_shape=(
             jax.ShapeDtypeStruct((padded, _DIM), jnp.bfloat16),
-            jax.ShapeDtypeStruct((padded, _LANE), jnp.int32),
+            jax.ShapeDtypeStruct((padded, words_cols), jnp.int32),
             jax.ShapeDtypeStruct((padded, 1), jnp.float32),
             *(jax.ShapeDtypeStruct(pool.shape, pool.dtype) for pool in pools),
         ),
@@ -508,7 +537,10 @@ def fused_compress_rope(
             dimension_semantics=("arbitrary",),
             vmem_limit_bytes=config.vmem_limit_bytes,
         ),
-        name=f"compress_rope_ratio{ratio}_t{tb}_c{config.weight_chunk}",
+        name=(
+            f"compress_rope_{'tq4_' if tq4 else ''}"
+            f"ratio{ratio}_t{tb}_c{config.weight_chunk}"
+        ),
     )(*operands)
     latent, words, scales = (o[:tokens] for o in outputs[:3])
     new_state = outputs[3:]

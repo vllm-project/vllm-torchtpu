@@ -34,19 +34,25 @@ class DeepseekV41Config:
     # name, a path or a gs:// URI (vllm_torchtpu/expert_placement.py). None
     # keeps the checkpoint's contiguous expert blocks.
     expert_layout: str | None = None
+    # 4-bit TurboQuant (H_512 + affine-FP8 SWAR) for CSA2 main KV cache.
+    kv_tq4: bool = False
 
     @classmethod
     def parse(cls, value: dict) -> "DeepseekV41Config":
-        unknown = value.keys() - {"execution", "moe", "expert_layout"}
+        unknown = value.keys() - {"execution", "moe", "expert_layout", "kv_tq4"}
         if unknown:
             raise ValueError(f"Unknown deepseek_v41 config fields: {sorted(unknown)}")
         layout = value.get("expert_layout")
         if layout is not None and not isinstance(layout, str):
             raise TypeError("deepseek_v41.expert_layout must be a string or null")
+        kv_tq4 = value.get("kv_tq4", False)
+        if not isinstance(kv_tq4, bool):
+            raise TypeError("deepseek_v41.kv_tq4 must be a boolean")
         return cls(
             execution=ExecutionMode(value.get("execution", "full")),
             moe=MoEBackend(value.get("moe", "gmm")),
             expert_layout=layout or None,
+            kv_tq4=kv_tq4,
         )
 
     @classmethod
@@ -88,8 +94,22 @@ class DeepseekV41Config:
         if resolved["expert_layout"] is None:
             # Absent and null read the same; keep the published form minimal.
             del resolved["expert_layout"]
+        if not resolved["kv_tq4"]:
+            del resolved["kv_tq4"]
         config.additional_config["deepseek_v41"] = resolved
         logger.info("[DSV41] resolved serving policy: %s", resolved)
+
+
+def is_kv_tq4_enabled(vllm_config: "VllmConfig | None" = None) -> bool:
+    """Return True if CSA2 4-bit TurboQuant main KV compression is enabled."""
+    if vllm_config is None:
+        return False
+    additional = getattr(vllm_config, "additional_config", None)
+    if isinstance(additional, dict):
+        dsv41 = additional.get("deepseek_v41")
+        if isinstance(dsv41, dict) and dsv41.get("kv_tq4"):
+            return True
+    return False
 
 
 def validate_environment(policy: DeepseekV41Config) -> None:
@@ -230,6 +250,17 @@ def verify_and_update_config(config: "VllmConfig") -> None:
             and not config.cache_config.swa_bounded_replay
         ):
             raise ValueError("CED with prefix caching requires --swa-bounded-replay")
+    if policy.kv_tq4:
+        if not str(getattr(config.cache_config, "cache_dtype", "")).startswith("fp8"):
+            raise ValueError("deepseek_v41.kv_tq4 requires an fp8 cache_dtype")
+        if getattr(config, "kv_transfer_config", None) is not None:
+            raise ValueError(
+                "deepseek_v41.kv_tq4 cannot be combined with kv_transfer_config"
+            )
+        if (getattr(config.cache_config, "kv_offloading_size", None) or 0) > 0:
+            raise ValueError(
+                "deepseek_v41.kv_tq4 cannot be combined with KV offloading"
+            )
     _default_fp32_head(config)
     validate_environment(policy)
     policy.publish(config)

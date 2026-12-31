@@ -22,6 +22,10 @@ from vllm_torchtpu.kernels.deepseek_v41.csa2.pipeline import (
     csa2_gather_chunk_size,
     csa2_pipeline,
 )
+from vllm_torchtpu.kernels.deepseek_v41.csa2.turboquant import (
+    publish_csa2_kv_tq4,
+    rotate_h512,
+)
 from vllm_torchtpu.kernels.mla.paged_swa import swa_word_pages, write_swa_word_pool
 
 if TYPE_CHECKING:
@@ -55,6 +59,31 @@ def _publish_main_banked(
     return *banks, *scale
 
 
+def _publish_main_tq4(
+    raw: jax.Array,
+    scales: jax.Array,
+    records: jax.Array,
+    words: jax.Array,
+    word_scales: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    return publish_csa2_kv_tq4(raw, scales, records, words, word_scales)
+
+
+def _publish_main_tq4_banked(
+    raw: jax.Array,
+    high: jax.Array,
+    scales: jax.Array,
+    high_scales: jax.Array,
+    records: jax.Array,
+    words: jax.Array,
+    word_scales: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    banks, scale = publish_csa2_kv_tq4(
+        (raw, high), (scales, high_scales), records, words, word_scales
+    )
+    return *banks, *scale
+
+
 def _publish_swa(
     raw: jax.Array,
     records: jax.Array,
@@ -62,7 +91,10 @@ def _publish_swa(
     page_size: int,
     shift: int,
     adjacent: bool,
+    tq4: bool,
 ) -> jax.Array:
+    if tq4:
+        values = rotate_h512(values)
     return write_swa_word_pool(
         raw, records, values, page_size=page_size, shift=shift, adjacent=adjacent
     )
@@ -76,7 +108,10 @@ def _publish_swa_banked(
     page_size: int,
     shift: int,
     adjacent: bool,
+    tq4: bool,
 ) -> tuple[jax.Array, jax.Array]:
+    if tq4:
+        values = rotate_h512(values)
     return write_swa_word_pool(
         (raw, high),
         records,
@@ -123,6 +158,7 @@ def _attend(
     scale: float,
     non_causal: bool,
     bq: int,
+    tq4: bool,
 ) -> jax.Array:
     return csa2(
         q,
@@ -139,6 +175,7 @@ def _attend(
         compress_ratio=ratio,
         scale=scale,
         bq=bq,
+        tq4=tq4,
     )
 
 
@@ -197,6 +234,7 @@ def _gather_attend(
     scale: float,
     non_causal: bool,
     bq: int,
+    tq4: bool,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     records, counts = prepare_main_records(
         selected,
@@ -223,14 +261,17 @@ def _gather_attend(
         scale=scale,
         compress_ratio=ratio,
         deep_gather=envs.TPU_DEEPSEEK_V41_CSA2_DEEP_GATHER,
+        tq4=tq4,
     )
     return output, words, scales, counts
 
 
-def _fake_gather_attend(q, raw, high, scales, high_scales, *_):
+def _fake_gather_attend(q, raw, high, scales, high_scales, *args):
+    tq4 = bool(args[-1])
+    main_rows = 256 if tq4 else 512
     return (
         torch.empty_like(q),
-        raw.new_empty((q.shape[0], 512, 128)),
+        raw.new_empty((q.shape[0], main_rows, 128)),
         scales.new_empty((q.shape[0], 512)),
         raw.new_empty((q.shape[0],)),
     )
@@ -311,10 +352,13 @@ def _prepare_publish_swa(
     values: jax.Array,
     page_stride: int,
     row_offset: int,
+    tq4: bool,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     metadata, bounds, records = _metadata(
         table, starts, positions, minimum, 64, page_stride, row_offset, False
     )
+    if tq4:
+        values = rotate_h512(values)
     owner = write_swa_word_pool(raw, records, values, page_size=64, adjacent=True)
     return owner, metadata, bounds, records
 
@@ -329,10 +373,13 @@ def _prepare_publish_swa_banked(
     values: jax.Array,
     page_stride: int,
     row_offset: int,
+    tq4: bool,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     metadata, bounds, records = _metadata(
         table, starts, positions, minimum, 64, page_stride, row_offset, False
     )
+    if tq4:
+        values = rotate_h512(values)
     owner = write_swa_word_pool(
         (raw, high), records, values, page_size=64, adjacent=True
     )
@@ -419,13 +466,13 @@ def initialize_csa2_ops() -> None:
         (
             "prepare_publish_swa",
             _prepare_publish_swa,
-            (P(),) * 6 + (None,) * 2,
+            (P(),) * 6 + (None,) * 3,
             _fake_prepare_publish_swa,
         ),
         (
             "prepare_publish_swa_banked",
             _prepare_publish_swa_banked,
-            (P(),) * 7 + (None,) * 2,
+            (P(),) * 7 + (None,) * 3,
             _fake_prepare_publish_swa_banked,
         ),
         (
@@ -441,21 +488,33 @@ def initialize_csa2_ops() -> None:
             lambda r, h, s, hs, *_: tuple(torch.empty_like(x) for x in (r, h, s, hs)),
         ),
         (
+            "publish_main_tq4",
+            _publish_main_tq4,
+            (P(),) * 5,
+            lambda r, s, *_: (torch.empty_like(r), torch.empty_like(s)),
+        ),
+        (
+            "publish_main_tq4_banked",
+            _publish_main_tq4_banked,
+            (P(),) * 7,
+            lambda r, h, s, hs, *_: tuple(torch.empty_like(x) for x in (r, h, s, hs)),
+        ),
+        (
             "publish_swa",
             _publish_swa,
-            (P(),) * 3 + (None,) * 3,
+            (P(),) * 3 + (None,) * 4,
             lambda r, *_: torch.empty_like(r),
         ),
         (
             "publish_swa_banked",
             _publish_swa_banked,
-            (P(),) * 4 + (None,) * 3,
+            (P(),) * 4 + (None,) * 4,
             lambda r, h, *_: (torch.empty_like(r), torch.empty_like(h)),
         ),
         (
             "attend",
             _attend,
-            (P(),) * 12 + (None,) * 5,
+            (P(),) * 12 + (None,) * 6,
             lambda q, *_: torch.empty_like(q),
         ),
         (
@@ -467,7 +526,7 @@ def initialize_csa2_ops() -> None:
         (
             "gather_attend",
             _gather_attend,
-            (P(),) * 16 + (None,) * 6,
+            (P(),) * 16 + (None,) * 7,
             _fake_gather_attend,
         ),
         (
@@ -492,6 +551,8 @@ def initialize_csa2_ops() -> None:
         "metadata_tables": 3,
         "publish_main": 2,
         "publish_main_banked": 4,
+        "publish_main_tq4": 2,
+        "publish_main_tq4_banked": 4,
         "publish_swa_banked": 2,
         "gather_attend": 4,
     }
@@ -500,6 +561,8 @@ def initialize_csa2_ops() -> None:
         "prepare_publish_swa_banked": (0, 1),
         "publish_main": (0, 1),
         "publish_main_banked": (0, 1, 2, 3),
+        "publish_main_tq4": (0, 1),
+        "publish_main_tq4_banked": (0, 1, 2, 3),
         "publish_swa": (0,),
         "publish_swa_banked": (0, 1),
     }
@@ -546,18 +609,43 @@ def publish_main(
         cache.scale_hi.copy_(high_scale)
 
 
+def publish_main_tq4(
+    cache: "PagedCacheRows",
+    records: torch.Tensor,
+    words: torch.Tensor,
+    scales: torch.Tensor,
+) -> None:
+    """Publish 64-word TQ4 records/scales at physical ``records``."""
+    assert cache.scale is not None
+    args = (records.int(), words, scales.reshape(-1))
+    if cache.raw_hi is None:
+        raw, scale = _ops["publish_main_tq4"](cache.raw, cache.scale, *args)
+        cache.raw.copy_(raw)
+        cache.scale.copy_(scale)
+    else:
+        assert cache.scale_hi is not None
+        raw, high, scale, high_scale = _ops["publish_main_tq4_banked"](
+            cache.raw, cache.raw_hi, cache.scale, cache.scale_hi, *args
+        )
+        cache.raw.copy_(raw)
+        cache.raw_hi.copy_(high)
+        cache.scale.copy_(scale)
+        cache.scale_hi.copy_(high_scale)
+
+
 def publish_swa(
     cache: "PagedCacheRows",
     records: torch.Tensor,
     values: torch.Tensor,
     shift: int = 0,
     adjacent: bool = False,
+    tq4: bool = False,
 ) -> None:
     """Publish ``values`` at ``records + shift`` (see `write_swa_word_pool`)."""
     if cache.raw_hi is None:
         cache.raw.copy_(
             _ops["publish_swa"](
-                cache.raw, records.int(), values, cache.shape[1], shift, adjacent
+                cache.raw, records.int(), values, cache.shape[1], shift, adjacent, tq4
             )
         )
     else:
@@ -569,6 +657,7 @@ def publish_swa(
             cache.shape[1],
             shift,
             adjacent,
+            tq4,
         )
         cache.raw.copy_(low)
         cache.raw_hi.copy_(high)
@@ -590,6 +679,7 @@ def attention(
     ratio: int,
     scale: float,
     non_causal: bool,
+    tq4: bool = False,
 ) -> torch.Tensor:
     from . import attention_kernels
 
@@ -614,20 +704,22 @@ def attention(
         )
     if pages is None:
         # Already physical records: a single synthetic sequence preserves IDs.
-        page_size = (
-            math.gcd(main.raw.shape[0], main.raw_hi.shape[0])
-            if main.raw_hi is not None
-            else main.raw.shape[0]
+        records_per_row = 2 if tq4 else 1
+        lo_recs = main.raw.shape[0] * records_per_row
+        hi_recs = (
+            main.raw_hi.shape[0] * records_per_row if main.raw_hi is not None else 0
         )
+        page_size = math.gcd(lo_recs, hi_recs) if main.raw_hi is not None else lo_recs
+        total_recs = main.total_rows * records_per_row
         pages = torch.arange(
-            main.total_rows // page_size, dtype=torch.int32, device=records.device
+            total_recs // page_size, dtype=torch.int32, device=records.device
         )[None, :]
         main_starts = torch.stack((starts[0] * 0, starts[-1]))
     else:
         page_size = main.shape[1]
     assert main_starts is not None and main.scale is not None
     cache = attention_kernels._active_gathered_kv
-    layout = ("csa2", page_size)
+    layout = ("csa2_tq4" if tq4 else "csa2", page_size)
     gathered = cache.get(main, records, layout) if cache is not None else None
     if gathered is None:
         output, words, scales, counts = _ops["gather_attend"](
@@ -653,6 +745,7 @@ def attention(
             scale,
             non_causal,
             bq,
+            tq4,
         )
         if cache is not None:
             cache.put(main, records, layout, (words, scales), valid_counts=counts)
@@ -677,6 +770,7 @@ def attention(
         scale,
         non_causal,
         bq,
+        tq4,
     )
 
 
@@ -747,6 +841,7 @@ def prepare_publish_swa(
     minimum: torch.Tensor,
     cache: "PagedCacheRows",
     values: torch.Tensor,
+    tq4: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Publish into the shared word pool while creating the shared metadata."""
     args = (
@@ -757,6 +852,7 @@ def prepare_publish_swa(
         values,
         cache.page_stride,
         cache.row_offset,
+        tq4,
     )
     if cache.raw_hi is None:
         raw, metadata, bounds, records = _ops["prepare_publish_swa"](cache.raw, *args)
