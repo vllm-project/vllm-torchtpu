@@ -57,7 +57,6 @@ from vllm_torchtpu.kernels.fused_moe.v2.host import (
     slab_run_copy_runs,
     slab_scatter,
     slab_tables_on_tensorcore,
-    smem_budget,
     step_tile_rows,
     taller_tile_applies,
     token_gather_sort_fits,
@@ -72,7 +71,7 @@ from vllm_torchtpu.kernels.fused_moe.v2.kernel import (
     build_combine_kernel,
     build_fused_ep_moe_kernel,
     build_slab_run_copy,
-    combine_prefetch_bytes,
+    combine_misfit_reason,
     combine_step_tokens,
     combine_uses_kernel,
     rowquant_fp8,
@@ -125,7 +124,13 @@ def _row_routes(scores, gate_l):
 
 
 def _combine_arrivals(
-    arrivals, arrival_scales, pos, mirror_pos, topk_weights, out_dtype
+    arrivals,
+    arrival_scales,
+    pos,
+    mirror_pos,
+    topk_weights,
+    out_dtype,
+    log_prefix: str = "fused_ep_moe_v2",
 ):
     """Combine arrivals [rows, lane blocks, 128] into [t_local, hidden].
 
@@ -144,13 +149,15 @@ def _combine_arrivals(
     and the weighted sum are one Mosaic call: XLA answers `arrivals[rows]`
     with a SparseCore gather whose output is in HBM at any size, so the rows
     are written out and read straight back before the sum sees them.
-    Everywhere else -- below the minimum token threshold or when the
-    scalar-prefetched `pos` and `coef` tables exceed the SMEM budget -- the
-    fused XLA epilogue below stays.
+    Everywhere else -- below the minimum token threshold, or where the `pos`
+    and `coef` tables neither fit SMEM nor stream through SMEM windows, or
+    only stream and the rows are under COMBINE_WINDOW_MIN_ROW_BYTES --
+    the fused XLA epilogue below stays.
 
     Both paths fold the arrival row's scale and the router weight into one
     coefficient over K * t_local values, so each of the K * t_local * hidden
-    elements is multiplied once rather than twice.
+    elements is multiplied once rather than twice. `log_prefix` names the
+    calling layer in the XLA fallback's log.
     """
     t_local, topk = pos.shape
     recv_rows, lane_blocks, lanes = arrivals.shape
@@ -164,7 +171,8 @@ def _combine_arrivals(
     scl = jnp.minimum(mirror_pos, scale_rows * scale_lanes - 1)
     row_scales = arrival_scales[jnp.right_shift(scl, shift), scl & (scale_lanes - 1)]
     coef = row_scales * topk_weights.astype(jnp.float32)
-    if combine_uses_kernel(t_local, topk):
+    row_bytes = hidden * jnp.dtype(arrivals.dtype).itemsize
+    if combine_uses_kernel(t_local, topk, row_bytes):
         combine = build_combine_kernel(
             t_local=t_local,
             topk=topk,
@@ -174,17 +182,11 @@ def _combine_arrivals(
             out_dtype=out_dtype,
         )
         return combine(arrivals, coef, rows)
-    # TODO(#3893): Stream pos and coef in SMEM windows so large steps stay on
-    # the combine kernel.
     if combine_step_tokens(t_local):
         logger.info_once(
-            "fused_ep_moe_v2: combine kernel scalar prefetch (%d bytes for "
-            "t_local=%d, topk=%d) exceeds %d-byte SMEM budget; using XLA "
-            "combine epilogue",
-            combine_prefetch_bytes(t_local, topk),
-            t_local,
-            topk,
-            smem_budget(),
+            "%s: %s; using XLA combine epilogue",
+            log_prefix,
+            combine_misfit_reason(t_local, topk, row_bytes),
         )
     rows_fp8 = arrivals[pos.T.reshape(-1)]  # f8 [K*t, lane blocks, 128]
     coef_k = coef.T.reshape(-1)  # k-major [K*t_local]

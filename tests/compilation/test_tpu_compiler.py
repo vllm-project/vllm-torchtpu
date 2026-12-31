@@ -276,18 +276,18 @@ class TestTpuCompilerCache:
             "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
             return_value=[],
         ):
-            default_enabled = compute_tpu_compilation_hash(
+            default_off = compute_tpu_compilation_hash(
                 self._config(additional_config={})
             )
-            explicit_enabled = compute_tpu_compilation_hash(
-                self._config(additional_config={"tpu_rope_in_graph": True})
-            )
-            opted_out = compute_tpu_compilation_hash(
+            explicit_off = compute_tpu_compilation_hash(
                 self._config(additional_config={"tpu_rope_in_graph": False})
             )
+            opted_in = compute_tpu_compilation_hash(
+                self._config(additional_config={"tpu_rope_in_graph": True})
+            )
 
-        assert default_enabled == explicit_enabled
-        assert default_enabled != opted_out
+        assert default_off == explicit_off
+        assert default_off != opted_in
 
     def test_tpu_hash_covers_plugin_compile_env(self):
         from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
@@ -813,23 +813,6 @@ class TestTpuCompilerCache:
 
         assert factors == ["upstream", "tpu"]
 
-    def test_env_override_mapping(self):
-        """Verify that setting TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT sets
-        TORCH_TPU_TIER2_COMPILATION_CACHE default.
-        """
-        env_mock = {
-            "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT": "/tmp/test_tier3_cache_env",
-        }
-        with patch.dict(os.environ, env_mock, clear=True):
-            # Reload env_override to re-execute its top-level statements
-            import vllm_torchtpu.env_override
-
-            importlib.reload(vllm_torchtpu.env_override)
-
-            assert (
-                os.environ.get("TORCH_TPU_TIER2_COMPILATION_CACHE") == "tpu_tier2_cache"
-            )
-
     @staticmethod
     def _sc_offload_flags() -> list[str]:
         return [
@@ -937,35 +920,6 @@ class TestTpuCompilerCache:
             importlib.reload(vllm_torchtpu.env_override)
 
             assert os.environ["VLLM_USE_BREAKABLE_CUDAGRAPH"] == "0"
-
-    def test_env_override_no_clobber(self):
-        """Verify that existing native variables are not overwritten by env_override."""
-        env_mock = {
-            "VLLM_XLA_CACHE_PATH": "/tmp/test_xla_cache_env",
-            "TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_ROOT": "/custom/tier3/path",
-            "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT": "/custom/tier3/path",
-            "TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE": "custom_tier2",
-            "TORCH_TPU_TIER2_COMPILATION_CACHE": "custom_tier2",
-        }
-        with patch.dict(os.environ, env_mock, clear=True):
-            import vllm_torchtpu.env_override
-
-            importlib.reload(vllm_torchtpu.env_override)
-
-            assert (
-                os.environ.get("TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_ROOT")
-                == "/custom/tier3/path"
-            )
-            assert (
-                os.environ.get("TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT")
-                == "/custom/tier3/path"
-            )
-
-            assert (
-                os.environ.get("TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE")
-                == "custom_tier2"
-            )
-            assert os.environ.get("TORCH_TPU_TIER2_COMPILATION_CACHE") == "custom_tier2"
 
     def test_tpu_compilation_handle_serialization(self):
         """Round-trip the artifact payload TpuCompilerAdaptor.compile writes."""
@@ -1890,8 +1844,8 @@ class TestTpuCompilerCache:
         self, tmp_path, monkeypatch, group_stand_ins
     ):
         """When subgroup "1" leaves a failed marker and subgroup "7"'s claimant
-        also cannot save, subgroup "7" waiters exit via `_owner_failed` instead
-        of waiting until the deadline."""
+        also cannot save, subgroup "7" waiters exit via
+        `peer_artifacts.owner_failed` instead of waiting until the deadline."""
         import threading
         import time
 

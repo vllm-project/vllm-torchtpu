@@ -35,7 +35,7 @@ NEG = -3.0e38
 MAX_BLOCK_ROWS = 512
 
 
-def _select_kernel(x_ref, w_ref, i_ref, *, topk: int, n: int):
+def _select_kernel(*refs, topk: int, n: int):
     """One block of rows: top ``topk`` by repeated max-and-mask.
 
     Scores at or below ``NEG`` are clamped up to it first, so every row has a
@@ -46,7 +46,15 @@ def _select_kernel(x_ref, w_ref, i_ref, *, topk: int, n: int):
     spellings of the hazard -- NaN, ``-inf``, ``-FLT_MAX`` -- any of which a
     whole row can be made of. Without it such a row would stay tied with the
     ``finfo.min`` mask and every pass would return column 0.
+
+    An optional second input holds the weights to read at the chosen
+    columns, so a biased router skips a separate HBM gather.
     """
+    x_ref, *g_ref, w_ref, i_ref = refs
+    assert len(g_ref) <= 1
+    # Bitcast to int32 so the one-hot masked sum moves raw IEEE-754 bits
+    # (keeping -0.0, NaN, -inf, and subnormals with a single reduction).
+    g_bits = jax.lax.bitcast_convert_type(g_ref[0][...], jnp.int32) if g_ref else None
     x = jnp.where(x_ref[...] > NEG, x_ref[...], NEG)
     masked = jnp.finfo(x.dtype).min
     iota = jax.lax.broadcasted_iota(jnp.int32, x.shape, 1)
@@ -55,12 +63,69 @@ def _select_kernel(x_ref, w_ref, i_ref, *, topk: int, n: int):
         # Lowest column attaining the max; the rest fill with the last expert
         # so the min never selects a phantom.
         idx = jnp.min(jnp.where(x == m, iota, n - 1), axis=1)
-        w_ref[:, j] = m[:, 0]
+        hit = iota == idx[:, None]
+        if g_bits is not None:
+            bits = jnp.sum(jnp.where(hit, g_bits, jnp.int32(0)), axis=1)
+            w_ref[:, j] = jax.lax.bitcast_convert_type(bits, jnp.float32)
+        else:
+            w_ref[:, j] = m[:, 0]
         i_ref[:, j] = idx.astype(jnp.int32)
-        x = jnp.where(iota == idx[:, None], masked, x)
-    # No score above the sentinel means no real maximum: keep the row
-    # poisonous rather than letting renormalization make it plausible.
-    w_ref[...] = jnp.where(w_ref[:, :1] <= NEG, jnp.nan, w_ref[...])
+        x = jnp.where(hit, masked, x)
+    if g_bits is None:
+        # No score above the sentinel means no real maximum: keep the row
+        # poisonous rather than letting renormalization make it plausible.
+        w_ref[...] = jnp.where(w_ref[:, :1] <= NEG, jnp.nan, w_ref[...])
+
+
+def _call(
+    inputs: tuple[jax.Array, ...],
+    topk: int,
+    interpret: bool,
+    *,
+    block_rows: int | None = None,
+    mode: str = "rowmax",
+) -> tuple[jax.Array, jax.Array]:
+    rows, n = inputs[0].shape
+    if block_rows is not None and block_rows <= 0:
+        raise ValueError(f"block_rows must be positive, got {block_rows}")
+    max_block = MAX_BLOCK_ROWS if block_rows is None else block_rows
+    if len(inputs) > 1:
+        if mode != "rowmax":
+            raise ValueError(
+                f"select_with_weights only supports mode='rowmax', got {mode!r}"
+            )
+        kernel = functools.partial(_select_kernel, topk=topk, n=n)
+    elif mode == "rowmax":
+        kernel = functools.partial(_select_kernel, topk=topk, n=n)
+    elif mode == "rowmax_chunk128":
+        if _can_use_chunk128(n, topk):
+            kernel = functools.partial(_select_kernel_chunk128, topk=topk, n=n)
+        else:
+            kernel = functools.partial(
+                _select_kernel_argmax, topk=topk, n=n, row_tile=0
+            )
+    elif mode == "rowmax_argmax":
+        kernel = functools.partial(_select_kernel_argmax, topk=topk, n=n, row_tile=0)
+    elif mode == "rowmax_argmax_rt32":
+        kernel = functools.partial(_select_kernel_argmax, topk=topk, n=n, row_tile=32)
+    else:
+        raise ValueError(f"Unsupported router_topk mode: {mode!r}")
+    block = min(max_block, rows)
+    in_spec = pl.BlockSpec((block, n), lambda i: (i, 0))
+    return pl.pallas_call(
+        kernel,
+        grid=(pl.cdiv(rows, block),),
+        in_specs=[in_spec] * len(inputs),
+        out_specs=[
+            pl.BlockSpec((block, topk), lambda i: (i, 0)),
+            pl.BlockSpec((block, topk), lambda i: (i, 0)),
+        ],
+        out_shape=[
+            jax.ShapeDtypeStruct((rows, topk), jnp.float32),
+            jax.ShapeDtypeStruct((rows, topk), jnp.int32),
+        ],
+        interpret=interpret,
+    )(*inputs)
 
 
 def _select_argmax_tile(raw: jax.Array, topk: int) -> tuple[jax.Array, jax.Array]:
@@ -182,40 +247,17 @@ def select(
     reduction is along the expert axis, so surplus rows cannot perturb a real
     one.
     """
-    rows, n = scores.shape
-    if block_rows is not None and block_rows <= 0:
-        raise ValueError(f"block_rows must be positive, got {block_rows}")
-    max_block = MAX_BLOCK_ROWS if block_rows is None else block_rows
-    if mode == "rowmax":
-        kernel = functools.partial(_select_kernel, topk=topk, n=n)
-    elif mode == "rowmax_chunk128":
-        if _can_use_chunk128(n, topk):
-            kernel = functools.partial(_select_kernel_chunk128, topk=topk, n=n)
-        else:
-            kernel = functools.partial(
-                _select_kernel_argmax, topk=topk, n=n, row_tile=0
-            )
-    elif mode == "rowmax_argmax":
-        kernel = functools.partial(_select_kernel_argmax, topk=topk, n=n, row_tile=0)
-    elif mode == "rowmax_argmax_rt32":
-        kernel = functools.partial(_select_kernel_argmax, topk=topk, n=n, row_tile=32)
-    else:
-        raise ValueError(f"Unsupported router_topk mode: {mode!r}")
-    block = min(max_block, rows)
-    return pl.pallas_call(
-        kernel,
-        grid=(pl.cdiv(rows, block),),
-        in_specs=[pl.BlockSpec((block, n), lambda i: (i, 0))],
-        out_specs=[
-            pl.BlockSpec((block, topk), lambda i: (i, 0)),
-            pl.BlockSpec((block, topk), lambda i: (i, 0)),
-        ],
-        out_shape=[
-            jax.ShapeDtypeStruct((rows, topk), jnp.float32),
-            jax.ShapeDtypeStruct((rows, topk), jnp.int32),
-        ],
-        interpret=interpret,
-    )(scores)
+    return _call((scores,), topk, interpret, block_rows=block_rows, mode=mode)
+
+
+def select_with_weights(
+    choice: jax.Array, weights: jax.Array, topk: int, interpret: bool = False
+) -> tuple[jax.Array, jax.Array]:
+    """Top-k ids by ``choice`` with ``weights`` read at those ids.
+
+    Bit-identical to ``take_along_axis(weights, select(choice)[1], -1)``.
+    """
+    return _call((choice, weights), topk, interpret)
 
 
 def router_topk(
@@ -227,3 +269,10 @@ def router_topk(
 ) -> tuple[jax.Array, jax.Array]:
     """``select`` with a jax_op-compatible signature (arrays, then statics)."""
     return select(scores, topk, block_rows=block_rows, mode=mode)
+
+
+def router_topk_with_weights(
+    choice: jax.Array, weights: jax.Array, topk: int
+) -> tuple[jax.Array, jax.Array]:
+    """``select_with_weights`` with a jax_op-compatible signature."""
+    return select_with_weights(choice, weights, topk)
