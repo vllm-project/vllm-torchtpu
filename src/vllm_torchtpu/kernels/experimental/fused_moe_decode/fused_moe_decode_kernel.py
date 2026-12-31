@@ -337,7 +337,7 @@ def _scalar_bits(flags, lane, lo, count):
 
 def _routed_kernel(
     rank_hbm,
-    x_hbm,
+    x_ref,
     scores_hbm,
     bias_hbm,
     *refs,
@@ -359,15 +359,15 @@ def _routed_kernel(
     XLA top-k, weight gather, renormalization and the scalar-prefetch and
     route-weight operands built from them.
 
-    Inputs in HBM, each copied in by this kernel at entry: rank [2] int32
-    (mesh index, expert block); x [m, h] bf16; scores [m, n E] f32 (the
-    scoring function's output over all n E global experts); bias [1, n E] f32
-    (the noaux correction bias, zeros for none). Then _kernel's weights (with
-    replicas, the replica slots' after the experts'), output and scratch,
-    the replica scratch (active [E + R], moved [n R]; active [E] alone
-    without replicas), then x [m, h], coeff [m, slots padded to 128], shared
-    gate [m, 128] (an ungated shared expert: ones), scores, bias, rank and
-    their DMA semaphores [4].
+    Inputs: rank [2] int32 (mesh index, expert block), in HBM; x [m, h] bf16,
+    in VMEM; scores [m, n E] f32 (the scoring function's output over all n E
+    global experts) and bias [1, n E] f32 (the noaux correction bias, zeros
+    for none), in HBM. The HBM ones are copied in by this kernel at entry.
+    Then _kernel's weights (with replicas, the replica slots' after the
+    experts'), output and scratch, the replica scratch (active [E + R], moved
+    [n R]; active [E] alone without replicas), then coeff [m, slots padded to
+    128], shared gate [m, 128] (an ungated shared expert: ones), scores,
+    bias, rank and their DMA semaphores [3].
 
     Each route weight is moe_routing.select_experts' (the score at the pick,
     renormalized over the token's routes when asked, times route_scale)
@@ -377,10 +377,10 @@ def _routed_kernel(
     n_hbm = 12 if replicas else 8
     w_hbm, out_ref, scratch = refs[:n_hbm], refs[n_hbm], refs[n_hbm + 1 :]
     if replicas:
-        *body, active_ref, moved = scratch[:-7]
+        *body, active_ref, moved = scratch[:-6]
     else:
-        *body, active_ref = scratch[:-7]
-    x_ref, coeff_ref, gate_ref, scores_ref, bias_ref, rank_ref, io_sem = scratch[-7:]
+        *body, active_ref = scratch[:-6]
+    coeff_ref, gate_ref, scores_ref, bias_ref, rank_ref, io_sem = scratch[-6:]
     copies = [
         pltpu.make_async_copy(src, dst, io_sem.at[k])
         for k, (src, dst) in enumerate(
@@ -388,7 +388,6 @@ def _routed_kernel(
                 (rank_hbm, rank_ref),
                 (scores_hbm, scores_ref),
                 (bias_hbm, bias_ref),
-                (x_hbm, x_ref),
             ]
         )
     ]
@@ -480,7 +479,6 @@ def _routed_kernel(
             )
 
     def x_ready():
-        copies[3].wait()
         gate_ref[...] = jnp.ones(gate_ref.shape, f32)
 
     _kernel(
@@ -843,7 +841,7 @@ def _kernel(
     prologue, x_ready: called once the barrier is signalled and the shared
     expert's transfers are started, and once the routed ring is primed:
     prologue fills active_ref (and whatever else the ring and loop read),
-    x_ready makes x_ref and shared_gate_ref valid.
+    x_ready makes shared_gate_ref valid.
     """
     nblk = 1 if ib is None else i // ib
     if compact is not None:
@@ -1490,7 +1488,7 @@ def fused_moe_decode(
         _replica_kernel if replicas else _kernel,
         scalars,
         (hidden, coeff, shared_gate),
-        pltpu.VMEM,
+        (pltpu.VMEM,) * 3,
         (w1, w2, w1_scale, w2_scale),
         replica_weights,
         (shared_w1, shared_w1_scale, shared_w2, shared_w2_scale),
@@ -1567,13 +1565,12 @@ def fused_moe_decode_routed(
     block = jnp.asarray(expert_start) // experts
     rank = jnp.stack([rank.reshape(()), block]).astype(jnp.int32)
     fold_scratch = [
-        pltpu.VMEM((m, h), hidden.dtype),
         pltpu.VMEM((m, slots_total + (-slots_total) % 128), jnp.float32),
         pltpu.VMEM((m, 128), jnp.float32),
         pltpu.VMEM((m, n_global), jnp.float32),
         pltpu.VMEM((1, n_global), jnp.float32),
         pltpu.SMEM((2,), jnp.int32),
-        pltpu.SemaphoreType.DMA((4,)),
+        pltpu.SemaphoreType.DMA((3,)),
     ]
     if not replicas:
         fold_scratch.insert(0, pltpu.SMEM((experts,), jnp.int32))
@@ -1586,7 +1583,9 @@ def fused_moe_decode_routed(
             scores.astype(jnp.float32),
             score_bias.astype(jnp.float32).reshape(1, -1),
         ),
-        pltpu.HBM,
+        # x straight from VMEM, where the step leaves it; the small routing
+        # inputs are copied in at entry, beside the replica balance.
+        (pltpu.HBM, pltpu.VMEM, pltpu.HBM, pltpu.HBM),
         (w1, w2, w1_scale, w2_scale),
         replica_weights,
         (shared_w1, shared_w1_scale, shared_w2, shared_w2_scale),
@@ -1611,7 +1610,7 @@ def _launch(
     body,
     scalars,
     inputs,
-    input_space,
+    input_spaces,
     experts_hbm,
     replica_weights,
     shared_hbm,
@@ -1628,9 +1627,10 @@ def _launch(
 ):
     """The pallas_call of either entry point: `body` (_kernel,
     _replica_kernel or _routed_kernel) over scalar prefetch `scalars`, the
-    token-side `inputs` in `input_space`, the experts' (w1, w2, w1 scale, w2
-    scale) HBM refs, the replica slots' (or None) and the shared expert's,
-    with _kernel's scratch, the replica scratch and then `extra_scratch`."""
+    token-side `inputs` (each in its entry of `input_spaces`), the experts'
+    (w1, w2, w1 scale, w2 scale) HBM refs, the replica slots' (or None) and
+    the shared expert's, with _kernel's scratch, the replica scratch and then
+    `extra_scratch`."""
     w1 = experts_hbm[0]
     experts, i, h = experts_hbm[1].shape
     replicas = 0 if replica_weights is None else replica_weights[0].shape[0]
@@ -1726,7 +1726,8 @@ def _launch(
     # the next ops' operands in VMEM across it.
     out_shape = jax.ShapeDtypeStruct((out_rows, h), wire)
     vmem_buffers = [s for s in scratch if s.memory_space == pltpu.VMEM]
-    vmem_buffers += [out_shape] + list(inputs) * (input_space == pltpu.VMEM)
+    vmem_buffers += [out_shape]
+    vmem_buffers += [a for a, space in zip(inputs, input_spaces) if space == pltpu.VMEM]
     declared_vmem = min(
         pltpu.get_tpu_info().vmem_capacity_bytes,
         sum(math.prod(b.shape) * jnp.dtype(b.dtype).itemsize for b in vmem_buffers)
@@ -1738,7 +1739,7 @@ def _launch(
         out_shape=out_shape,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=len(scalars),
-            in_specs=[pl.BlockSpec(memory_space=input_space)] * len(inputs)
+            in_specs=[pl.BlockSpec(memory_space=space) for space in input_spaces]
             + [pl.BlockSpec(memory_space=pltpu.HBM)] * (8 + len(replica_operands)),
             out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
             scratch_shapes=scratch,
@@ -1760,7 +1761,10 @@ def _launch(
         f"{f'-compact_{compact}' if compact else ''}",
     )(
         *scalars,
-        *(_in_hbm(a) for a in inputs) if input_space == pltpu.HBM else inputs,
+        *(
+            _in_hbm(a) if space == pltpu.HBM else a
+            for a, space in zip(inputs, input_spaces)
+        ),
         *map(_in_hbm, (*experts_hbm, *replica_operands, *shared_hbm)),
     )
 
