@@ -77,6 +77,7 @@ def _fake_runner(method, is_async, verify, propose, fence=False):
         _dp_step_other_decode=False,
         num_prompt_logprobs={},
         _thinking_budget=None,
+        _device_decode=None,
         _trace_replay=None,
         model_config=SimpleNamespace(max_logprobs=5),
         execute_model_state=SimpleNamespace(

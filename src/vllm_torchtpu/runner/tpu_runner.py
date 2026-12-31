@@ -159,12 +159,10 @@ from vllm_torchtpu.layers.adapter.quantization.unquantized import VllmUnquantize
 from vllm_torchtpu.layers.adapter.sample import (
     distributed_sampling as distributed_sampling_ops,
 )
+from vllm_torchtpu.layers.adapter.sample import sampler_math
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import RejectionSampler
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     CANDIDATE_BLOCK,
-    SAMPLING_EPS,
-    apply_top_k_top_p,
-    gumbel_noise_from_uniform,
     random_sampler_variants,
     select_topk_candidates,
     should_apply_top_k_top_p,
@@ -214,6 +212,10 @@ from vllm_torchtpu.runner import (
 from vllm_torchtpu.runner import min_tokens as min_tokens_mask
 from vllm_torchtpu.runner import repetition_penalty as repetition_penalty_tracker
 from vllm_torchtpu.runner import utils as runner_utils
+from vllm_torchtpu.runner.device_decode.controller import (
+    DeviceDecodeController,
+    StockChunk,
+)
 from vllm_torchtpu.runner.kernel_block_table import install_kernel_block_tables
 from vllm_torchtpu.runner.kv_cache_manager import KVCacheManager
 from vllm_torchtpu.runner.mm_encoder_manager import (
@@ -892,7 +894,10 @@ class TPUModelRunner(GPUModelRunner):
     # pyrefly: ignore[bad-override-mutable-attribute]
     input_ids: torch.Tensor
     empty_slot_mappings: dict[int, torch.Tensor]
-    # Default for a runner built without __init__.
+    # The dtype of compute_selected_logits' output, the logits the samplers
+    # see: a model may compute float32 logits from bfloat16 hidden states.
+    # Recorded at warmup (_precompile_compute_selected_logits); None before.
+    _logits_dtype: torch.dtype | None = None
     _pp_handoff: PPBuffered | None = None
     _dp_step_other_decode: bool = False
     _bounded_replay: bounded_replay.BoundedReplayTracker | None = None
@@ -902,6 +907,7 @@ class TPUModelRunner(GPUModelRunner):
     _thinking_budget: thinking_budget_tracker.ThinkingBudgetTracker | None = None
     _trace_replay: trace_replay.TraceReplayTracker | None = None
     _routed_experts: routed_experts.RoutedExpertsCapture | None = None
+    _device_decode: DeviceDecodeController | None = None
     # 1.0 on TP rank 0, else 0.0; set when TP > 1. Kept apart from the draft
     # pin's mask, whose dtype follows the draft tokens.
     _tp_rank0_confidence_mask: torch.Tensor | None = None
@@ -1432,6 +1438,7 @@ class TPUModelRunner(GPUModelRunner):
 
         self._init_phased_profiling()
         self._stage_timing = RunnerStageTiming(profiler_rank)
+        self._device_decode = DeviceDecodeController.maybe_create(self)
 
     def _init_token_buckets_and_host_buffers(self, vllm_config: VllmConfig) -> None:
         """Resolves per-rank and global token buckets and pre-sizes CPU staging
@@ -4897,6 +4904,10 @@ class TPUModelRunner(GPUModelRunner):
             self._routed_experts.begin_step(
                 scheduler_output.aux_output_connector_metadata
             )
+        device_decode = self._device_decode
+        if device_decode is not None:
+            # Also on zero-token steps, which can free slots.
+            device_decode.on_states_updated(scheduler_output)
         if self.scheduler_config.async_scheduling:
             self._unmap_disjoint_async_results()
         if scheduler_output.total_num_scheduled_tokens == 0:
@@ -6004,11 +6015,13 @@ class TPUModelRunner(GPUModelRunner):
         all_greedy: bool,
         grammar_output: "GrammarOutput | None",
         sampling_generator: torch.Generator | None,
+        stock_chunk: StockChunk | None = None,
     ) -> tuple[torch.Tensor, _ChunkSamplingParams | None]:
         """Samples one token per row of a chunk's ``[rows, vocab]`` logits.
 
         Returns the ``[rows, 1]`` token IDs and, for a sampled (not all-greedy)
-        chunk, the padded sampling params that drew them.
+        chunk, the padded sampling params that drew them. With device decode,
+        ``stock_chunk`` keys the noise as a device step keys it.
         """
         if all_greedy:
             return self._greedy_sample(logits), None
@@ -6021,7 +6034,12 @@ class TPUModelRunner(GPUModelRunner):
             top_p,
             self._sampler_topk_candidates(cur_start_idx, cur_end_idx, grammar_output),
         )
-        u = torch.rand_like(logits, dtype=torch.float32, generator=sampling_generator)
+        if stock_chunk is None:
+            u = torch.rand_like(
+                logits, dtype=torch.float32, generator=sampling_generator
+            )
+        else:
+            u = stock_chunk.uniform(logits.shape[-1])
         token_ids = self.sample_from_logits_func(
             logits,
             temperatures,
@@ -6080,6 +6098,7 @@ class TPUModelRunner(GPUModelRunner):
         min_toks: min_tokens_mask.MinTokensState,
         rep_pen: bool = False,
         processors: Sequence[chunk_processors.PlainChunkProcessor] = (),
+        stock_chunk: StockChunk | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Mask and sample a plain chunk ``[cur_start_idx, cur_end_idx)``.
 
@@ -6167,6 +6186,7 @@ class TPUModelRunner(GPUModelRunner):
                     all_greedy=all_greedy,
                     grammar_output=grammar_output,
                     sampling_generator=sampling_generator,
+                    stock_chunk=stock_chunk,
                 )
             for proc in processors:
                 proc.on_sampled(selected)
@@ -6394,6 +6414,9 @@ class TPUModelRunner(GPUModelRunner):
         scheduler_output = state.scheduler_output
         self.execute_model_state = None
         rep_pen = self._repetition_penalty.begin_step(self.input_batch)
+        device_decode = self._device_decode
+        if device_decode is not None and device_decode.slots is None:
+            device_decode = None
         min_toks = self._min_tokens_batch_state()
 
         # Used to keep rand draws consistent across TP ranks.
@@ -6472,6 +6495,8 @@ class TPUModelRunner(GPUModelRunner):
         # Per-chunk device rejection outputs, kept for the async-spec
         # producer below.
         next_tokens_per_chunk: list[torch.Tensor] = []
+        # Device decode: each plain chunk's slot write-back and its tokens.
+        stock_chunks: list[tuple[StockChunk, torch.Tensor]] = []
         # Partial-prefill requests discard their sampled token. They are known
         # before sampling, for per-chunk processors; their generators are
         # rewound after sampling, below.
@@ -6691,6 +6716,13 @@ class TPUModelRunner(GPUModelRunner):
                 # Non-spec step (prefill / plain decode): reset the mamba
                 # read offsets so the next step resumes from the group base.
                 self._update_mamba_slot_read_offsets(mamba_indices, None, num_reqs)
+                stock_chunk = (
+                    device_decode.stock_chunk_plan(
+                        scheduler_output, cur_start_idx, cur_end_idx, logits.shape[0]
+                    )
+                    if device_decode is not None
+                    else None
+                )
                 selected_token_ids, logprob_logits = self._sample_plain_chunk(
                     logits,
                     cur_start_idx=cur_start_idx,
@@ -6711,7 +6743,10 @@ class TPUModelRunner(GPUModelRunner):
                         scheduler_output,
                         discard_sampled_tokens_req_ids,
                     ),
+                    stock_chunk=stock_chunk,
                 )
+                if stock_chunk is not None:
+                    stock_chunks.append((stock_chunk, selected_token_ids))
                 # NOTE (NickLucche) Use the original logits (before any penalties or
                 # temperature scaling) for the top-k logprobs. We can't enforce it
                 # due to recompilations outside torch.compiled code, so just make
@@ -6769,6 +6804,8 @@ class TPUModelRunner(GPUModelRunner):
             if generator is not None:
                 # This relies on cuda-specific torch-internal impl details
                 generator.set_offset(generator.get_offset() - 4)
+        if device_decode is not None and stock_chunks:
+            device_decode.after_stock_sampling(stock_chunks)
 
         next_tokens_tpu = None
         copy_state = None
@@ -8357,9 +8394,12 @@ class TPUModelRunner(GPUModelRunner):
         self._update_num_xla_graphs(name)
 
     def _dummy_logits(self, num_reqs: int) -> torch.Tensor:
+        """Zero logits in the dtype the samplers see: the one
+        _precompile_compute_selected_logits recorded, else the hidden
+        states' dtype."""
         return torch.zeros(
             (num_reqs, self.vocab_size),
-            dtype=self._hidden_states_dtype,
+            dtype=self._logits_dtype or self._hidden_states_dtype,
         ).to(self.device)
 
     def _precompile_compute_selected_logits(self) -> None:
@@ -8374,6 +8414,7 @@ class TPUModelRunner(GPUModelRunner):
                     indices = torch.zeros(num_reqs, dtype=torch.int32).to(self.device)
                     out = self.compute_selected_logits(dummy_hidden, indices)
                     synchronize_tensors(out)
+                    self._logits_dtype = out.dtype
                     logger.info(
                         "  -- num_tokens: %d, num_seqs: %d", num_tokens, num_reqs
                     )
@@ -8640,8 +8681,10 @@ class TPUModelRunner(GPUModelRunner):
                 self.num_reqs_paddings, "sample_from_logits"
             ):
                 dummy_logits = self._dummy_logits(num_reqs)
+                # In the logits' dtype, as _build_padded_sampling_params
+                # stages a step's temperatures.
                 dummy_temperatures = torch.ones(
-                    (num_reqs, 1), dtype=self._hidden_states_dtype
+                    (num_reqs, 1), dtype=dummy_logits.dtype
                 ).to(self.device)
                 dummy_u = torch.rand_like(dummy_logits, dtype=torch.float32)
                 dummy_top_k = torch.zeros((num_reqs, 1), dtype=torch.int32).to(
@@ -9017,8 +9060,9 @@ class TPUModelRunner(GPUModelRunner):
         )
         with self._precompile_timed("rejection_sampler"):
             # padded_logits_length-shaped inputs, rebuilt when the length
-            # changes; dtypes mirror get_spec_decode_metadata so the graph is
-            # byte-identical.
+            # changes; dtypes mirror a served verify step's so the graph is
+            # byte-identical: the logits in the dtype the samplers see
+            # (_dummy_logits), the rest as get_spec_decode_metadata has them.
             token_inputs: tuple[torch.Tensor, ...] = ()
             warm_q: torch.Tensor | None = None
             drafter = sampling_drafter(self.drafter)
@@ -9026,10 +9070,7 @@ class TPUModelRunner(GPUModelRunner):
                 if not token_inputs or token_inputs[0].shape[0] != num_tokens:
                     warm_q = None
                     token_inputs = (
-                        torch.zeros(
-                            (num_tokens, self.vocab_size),
-                            dtype=self._hidden_states_dtype,
-                        ).to(self.device),
+                        self._dummy_logits(num_tokens),
                         torch.zeros(num_tokens, dtype=torch.int32).to(self.device),
                         torch.zeros(num_tokens, dtype=torch.int32).to(self.device),
                         torch.zeros(num_tokens, dtype=torch.int64).to(self.device),
@@ -9084,9 +9125,11 @@ class TPUModelRunner(GPUModelRunner):
                         warm_accept_u,
                     )
                 )
+                # In the logits' dtype, as _build_padded_sampling_params
+                # stages a step's temperatures.
                 warm_temps = torch.zeros(
                     (num_tokens, 1),
-                    dtype=self._hidden_states_dtype,
+                    dtype=dummy_logits.dtype,
                 ).to(self.device)
                 warm_top_k = torch.zeros((num_tokens, 1), dtype=torch.int32).to(
                     self.device
@@ -9250,6 +9293,9 @@ class TPUModelRunner(GPUModelRunner):
         self._precompile_repetition_penalty()
         self._precompile_sample_from_logits()
         self._precompile_gather_logprobs()
+        device_decode = self._device_decode
+        if device_decode is not None:
+            device_decode.precompile_heads()
 
     def _resolve_static_pooler(self) -> None:
         """Pick the static compiled pooler for eligible embed poolers."""
@@ -9362,6 +9408,8 @@ class TPUModelRunner(GPUModelRunner):
         if self._megakernel is not None:
             self._megakernel.bind_and_warmup(self)
         if self.enforce_eager:
+            if self._device_decode is not None:
+                self._device_decode.initialize_and_precompile()
             model_hooks(self).after_warmup(self)
             return
         if self.lora_config is not None:
@@ -9454,6 +9502,8 @@ class TPUModelRunner(GPUModelRunner):
             if not model_precompiled:
                 with self._precompile_timed("model hooks"):
                     model_hooks(self).precompile(self)
+        if self._device_decode is not None:
+            self._device_decode.initialize_and_precompile()
         model_hooks(self).after_warmup(self)
 
     def _check_draft_buckets(self) -> None:
@@ -11410,12 +11460,6 @@ class TPUModelRunner(GPUModelRunner):
         target_logits = torch.index_select(logits, 0, target_logits_indices)
         return bonus_logits, target_logits
 
-    def _apply_temperature(
-        self, logits: torch.Tensor, temperatures: torch.Tensor
-    ) -> torch.Tensor:
-        safe_temperatures = torch.where(temperatures == 0.0, 1.0, temperatures)
-        return logits / safe_temperatures
-
     @helper_compile("sample_from_logits")
     def sample_from_logits(
         self,
@@ -11432,21 +11476,16 @@ class TPUModelRunner(GPUModelRunner):
         Sample with xla-friendly function. This function is to be traced
         separately from `forward` for lighter compilation overhead.
         """
-        if all_greedy:
-            return torch.argmax(logits, dim=-1, keepdim=True)
-        is_greedy = temperatures <= SAMPLING_EPS
-        scaled_logits = self._apply_temperature(logits, temperatures)
-        if apply_topk_topp:
-            masked_logits = apply_top_k_top_p(
-                scaled_logits, top_k, top_p, topk_candidates
-            )
-        else:
-            # No request sets top-k/top-p: skip the two vocabulary searches
-            # (separate graph, warmed in the precompile).
-            masked_logits = scaled_logits
-        noisy_logits = masked_logits + gumbel_noise_from_uniform(u)
-        final_logits = torch.where(is_greedy, logits, noisy_logits)
-        return torch.argmax(final_logits, dim=-1, keepdim=True)
+        return sampler_math.sample_from_logits_impl(
+            logits,
+            temperatures,
+            u,
+            top_k,
+            top_p,
+            all_greedy=all_greedy,
+            topk_candidates=topk_candidates,
+            apply_topk_topp=apply_topk_topp,
+        )
 
     @helper_compile("spec_logprob_row_tokens")
     def spec_logprob_row_tokens(
@@ -11469,7 +11508,7 @@ class TPUModelRunner(GPUModelRunner):
         of logprobs as an alternative to having multiple pre-compiled graphs.
         Select the number of logprobs actually demanded by each request on CPU.
         """
-        return token_id_logprobs.gather_logprobs(
+        return sampler_math.gather_logprobs_impl(
             logits,
             sampled_tokens,
             max_logprobs=self.model_config.max_logprobs,
@@ -11483,7 +11522,7 @@ class TPUModelRunner(GPUModelRunner):
         """Logprob and rank of the sampled token alone (width 1), for a step
         whose requests ask for no top logprobs (`logprobs=0`). It skips the
         full-vocabulary top-k that `gather_logprobs` runs."""
-        return token_id_logprobs.gather_logprobs(
+        return sampler_math.gather_logprobs_impl(
             logits, sampled_tokens, include_topk=False
         )
 
@@ -11496,7 +11535,7 @@ class TPUModelRunner(GPUModelRunner):
         valid_mask: torch.Tensor,
     ) -> LogprobsTensors:
         """Gather `[sampled_token, target_token_ids]` logprobs (width `1 + width`)."""
-        return token_id_logprobs.gather_logprobs(
+        return sampler_math.gather_logprobs_impl(
             logits,
             sampled_tokens,
             include_topk=False,
@@ -11514,7 +11553,7 @@ class TPUModelRunner(GPUModelRunner):
         use_custom: torch.Tensor,
     ) -> LogprobsTensors:
         """Gather mixed top-k and `logprob_token_ids` logprobs (width `1 + width`)."""
-        return token_id_logprobs.gather_logprobs(
+        return sampler_math.gather_logprobs_impl(
             logits,
             sampled_tokens,
             max_logprobs=self.model_config.max_logprobs,

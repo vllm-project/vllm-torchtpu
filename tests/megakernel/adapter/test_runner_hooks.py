@@ -184,6 +184,7 @@ def test_capture_model_binds_and_warms_up_the_megakernel(
         parallel_config=SimpleNamespace(pipeline_parallel_size=1),
         _pp_handoff=None,
         enforce_eager=True,
+        _device_decode=None,
     )
     runner._megakernel = (
         SimpleNamespace(bind_and_warmup=lambda r: events.append(("bind", r)))
