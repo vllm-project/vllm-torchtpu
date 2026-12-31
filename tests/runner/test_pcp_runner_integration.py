@@ -21,7 +21,7 @@ import numpy as np
 import pytest
 import torch
 from runner_input_test_utils import _fake_tpu_events, _make_runner, _scheduler_output
-from vllm.config import SpeculativeConfig
+from vllm.config import ParallelConfig, SpeculativeConfig
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.outputs import ModelRunnerOutput
@@ -32,6 +32,7 @@ from tests.scheduler_test_utils import (
     _local_model_config,
     _make_real_request,
 )
+from tests.test_prefill_only_mtp import _GLM4_MOE_MTP
 from vllm_torchtpu.runner.pcp.sharding_plan import PcpDraftLayout
 from vllm_torchtpu.runner.prefill_only_padding import strip_prefill_only_padding
 from vllm_torchtpu.runner.speculative_decoding_manager import SpeculativeDecodingManager
@@ -149,7 +150,7 @@ def test_execute_model_pcp_mtp_prefill_only_strips_placeholder_padding(
 
 @pytest.fixture(scope="module")
 def _scheduler_model_config(tmp_path_factory):
-    return _local_model_config(tmp_path_factory)
+    return _local_model_config(tmp_path_factory, config_dict=_GLM4_MOE_MTP)
 
 
 @pytest.mark.parametrize("async_scheduling", [False, True])
@@ -168,9 +169,11 @@ def test_strip_prefill_only_padding_real_scheduler_rollback(
         max_num_batched_tokens=64,
         async_scheduling=async_scheduling,
         speculative_config=SpeculativeConfig(
-            method="ngram",
+            method="mtp",
             num_speculative_tokens=num_spec_tokens,
-            prompt_lookup_max=4,
+            target_model_config=_scheduler_model_config,
+            target_parallel_config=ParallelConfig(),
+            disable_eagle_block_drop=True,
         ),
     )
     shared = list(range(500, 548))

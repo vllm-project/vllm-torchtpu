@@ -54,11 +54,13 @@ _TINY_OPT_CONFIG = {
 }
 
 
-def _local_model_config(tmp_path_factory: pytest.TempPathFactory) -> ModelConfig:
-    """A two-layer OPT model config from a ``config.json`` in a new temporary
-    directory."""
-    model_dir = tmp_path_factory.mktemp("opt_config")
-    (model_dir / "config.json").write_text(json.dumps(_TINY_OPT_CONFIG))
+def _local_model_config(
+    tmp_path_factory: pytest.TempPathFactory,
+    config_dict: dict | None = None,
+) -> ModelConfig:
+    """A tiny model config from a ``config.json`` in a new temporary directory."""
+    model_dir = tmp_path_factory.mktemp("tiny_model_config")
+    (model_dir / "config.json").write_text(json.dumps(config_dict or _TINY_OPT_CONFIG))
     return ModelConfig(
         model=str(model_dir),
         tokenizer=str(model_dir),
