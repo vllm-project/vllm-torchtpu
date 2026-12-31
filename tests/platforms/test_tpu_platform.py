@@ -2388,6 +2388,25 @@ def test_check_and_update_config_resolves_compressed_tensors_kv_cache_dtype(
     assert vllm_config.cache_config.cache_dtype == expected_dtype
 
 
+@pytest.mark.parametrize(
+    "kv_cache_scheme",
+    [
+        pytest.param({**_FP8_KV_SCHEME, "type": "int"}, id="int8"),
+        pytest.param({**_FP8_KV_SCHEME, "num_bits": 4}, id="fp4"),
+        pytest.param({**_FP8_KV_SCHEME, "symmetric": False}, id="asymmetric"),
+        pytest.param({}, id="empty"),
+    ],
+)
+def test_check_and_update_config_rejects_unsupported_compressed_tensors_kv_cache_scheme(
+    kv_cache_scheme,
+):
+    with _device_left_unset(), pytest.raises(NotImplementedError):
+        VllmConfig(
+            cache_config=CacheConfig(cache_dtype="auto"),
+            quant_config=_ct_quant_config(kv_cache_scheme),
+        )
+
+
 @patch("vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env")
 def test_check_and_update_config_configures_features_before_activation(
     mock_prepare_env, monkeypatch

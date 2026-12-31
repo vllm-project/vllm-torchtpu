@@ -581,12 +581,16 @@ def _resolve_compressed_tensors_kv_cache_dtype(vllm_config: "VllmConfig") -> Non
     # Avoid importing vllm.model_executor at platform-module import time.
     from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
         CompressedTensorsConfig,
+        CompressedTensorsKVCacheMethod,
     )
 
     if (
         isinstance(quant_config, CompressedTensorsConfig)
         and quant_config.kv_cache_scheme is not None
     ):
+        CompressedTensorsKVCacheMethod.validate_kv_cache_scheme(
+            quant_config.kv_cache_scheme
+        )
         cache_config.cache_dtype = "fp8"
 
 
