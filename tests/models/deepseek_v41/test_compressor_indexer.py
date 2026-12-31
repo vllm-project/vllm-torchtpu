@@ -48,7 +48,6 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from tests.models.deepseek_v41.dsv41_test_utils import (
-    GIB_BYTES,
     HIDDEN_SIZE,
     MAIN_HEAD_DIM,
     Q_LORA_RANK,
