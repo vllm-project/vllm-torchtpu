@@ -27,13 +27,16 @@ is nulls followed by at most one state block, so
 the first null, after a C-speed ``list.count`` check that everything before
 that null is null too. Any other list falls back to the full sum.
 
-``kv_coord_group_replay`` (``_install_group_replay``): for each set
-of two or more Mamba "align" groups that ``HybridKVCacheCoordinator`` already
-batches for lookup (same spec, manager class and block pool), the first group
-is the leader. In ``remove_skipped_blocks``, ``get_num_blocks_to_allocate``,
-``allocate_new_blocks`` and ``cache_blocks`` the coordinator still visits the
-groups in their order, but after the leader's call it skips the followers
-when all of these hold:
+``kv_coord_group_replay`` (``_install_group_replay``): shared four-hook
+coordinator dispatcher used both for same-spec Mamba "align" groups (gated on
+``model_features.kv_coord_group_replay``) and for identical
+``FullAttentionManager`` / ``SlidingWindowManager`` twin groups attached per
+coordinator via ``install_for_coordinator`` (``core/kv_twin_groups.py``).
+For each eligible set of two or more groups sharing spec, manager class, and
+block pool, the first group is the leader. In ``remove_skipped_blocks``,
+``get_num_blocks_to_allocate``, ``allocate_new_blocks`` and ``cache_blocks``
+the coordinator still visits the groups in their order, but after the leader's
+call it skips the followers when all of these hold:
 
 1. The leader's call changed none of the leader manager's state: every
    dict / set / list length and every scalar attribute is the same before
@@ -58,12 +61,16 @@ own state: the length and null pattern of its block table, its entries in
 ``num_cached_block``, ``last_state_block_idx``, ``_num_retired_blocks``,
 ``_checkpoints``, ``_partial_hit_reqs``, ``_allocated_block_reqs`` (and the
 TPU patches' per-request dicts), the call's inputs, and per-manager constants
-(block size, speculative blocks, checkpoint flags, caching flags, spec). Every
-path that reads anything else (a block's hash or refcount, the pool's hash
-map, free capacity) goes through the block pool, which condition 1 counts,
-except the hash of a pending prefill checkpoint block, which condition 3
-excludes. The sync check compares all of that request state, with blocks
-reduced to their null flag, and the constants, between the leader and each
+(block size, speculative blocks, sliding window, checkpoint flags, caching
+flags, spec). Every path that reads or mutates anything outside the manager
+(a block's hash or refcount, the pool's hash map, free capacity, full/partial
+tail caching via ``cache_full_blocks`` / ``cache_partial_block``, and
+sliding-window in-place block nulling, which always frees the nulled blocks
+via ``block_pool.free_blocks`` even when ``ref_cnt > 1``) goes through the
+block pool, which condition 1 counts, except the hash of a pending Mamba
+prefill checkpoint block, which condition 3 excludes. The sync check compares
+all of that request state, with blocks reduced to their null flag, and the
+constants, between the leader and each
 follower. So when the leader's call was a no-op, each follower's call would
 take the same branches and also be a no-op returning the same value; skipping
 it leaves every manager, the pool and the return value exactly as the
@@ -96,6 +103,7 @@ logger = init_logger(__name__)
 
 _PATCH_FLAG = "_tpu_kv_coord_patch"
 _PLAN_ATTR = "_tpu_kv_coord_plan"
+_EXTRA_GROUPS_ATTR = "_tpu_kv_coord_extra_groups"
 
 # sha256[:16] of the upstream sources this module re-implements (vLLM 0.33 and
 # 0.34; cache_blocks takes per-group cacheable token counts and replay
@@ -431,7 +439,7 @@ class _Plan:
                 calls0 = self.cells[g][0]
                 pool = manager.block_pool
                 if pool is not self.pools[g]:
-                    raise RuntimeError("Mamba leader block pool changed")
+                    raise RuntimeError("Replay leader block pool changed")
                 manager.block_pool = self.proxies[g]
                 try:
                     r = res[i] = call(i, manager)
@@ -506,10 +514,10 @@ class _CountingPool:
         setattr(self._tpu_pool, name, value)
 
 
-def _build_plan(coordinator):
+def _mamba_align_groups(coordinator) -> list[tuple[int, list[int]]]:
     from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 
-    groups = []
+    groups: list[tuple[int, list[int]]] = []
     managers = coordinator.single_type_managers
     for spec_group in coordinator.attention_groups:
         ids = list(spec_group.group_ids)
@@ -526,16 +534,53 @@ def _build_plan(coordinator):
             continue
         ids.sort()
         groups.append((ids[0], ids[1:]))
+    return groups
+
+
+def _build_plan(coordinator):
+    groups: list[tuple[int, list[int]]] = []
+    claimed: set[int] = set()
+    if model_features.current().kv_coord_group_replay:
+        for leader, followers in _mamba_align_groups(coordinator):
+            groups.append((leader, followers))
+            claimed.add(leader)
+            claimed.update(followers)
+    for leader, followers in coordinator.__dict__.get(_EXTRA_GROUPS_ATTR, ()):
+        if leader in claimed or any(f in claimed for f in followers):
+            continue
+        groups.append((leader, list(followers)))
+        claimed.add(leader)
+        claimed.update(followers)
     if not groups:
         return None
+    groups.sort(key=itemgetter(0))
     plan = _Plan(coordinator, groups)
     logger.info(
-        "KV coordinator group replay: %d Mamba align group set(s) of "
-        "sizes %s replay their leader.",
+        "KV coordinator group replay: %d group set(s) of sizes %s replay their leader.",
         len(groups),
         [1 + len(f) for _, f in groups],
     )
     return plan
+
+
+def install_for_coordinator(
+    coordinator: Any,
+    groups: list[tuple[int, list[int]]],
+) -> _Plan | None:
+    """Attach extra eligible replay groups (e.g. FullAttention/SlidingWindow
+    twins) to one ``HybridKVCacheCoordinator`` using the shared dispatcher."""
+    from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
+
+    if not groups or not isinstance(coordinator, HybridKVCacheCoordinator):
+        return None
+    _install_group_replay()
+    if not getattr(HybridKVCacheCoordinator.remove_skipped_blocks, _PATCH_FLAG, False):
+        return None
+    coordinator.__dict__[_EXTRA_GROUPS_ATTR] = tuple(
+        (leader, tuple(followers)) for leader, followers in groups
+    )
+    coordinator.__dict__.pop(_PLAN_ATTR, None)
+    return _plan(coordinator)
 
 
 def _plan(coordinator):
@@ -555,7 +600,10 @@ def _install_group_replay() -> None:
         HybridKVCacheCoordinator,
         replay_boundaries,
     )
-    from vllm.v1.core.single_type_kv_cache_manager import CrossAttentionManager
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        CrossAttentionManager,
+        MambaManager,
+    )
 
     cls = HybridKVCacheCoordinator
     if getattr(cls.remove_skipped_blocks, _PATCH_FLAG, False):
@@ -692,8 +740,10 @@ def _install_group_replay() -> None:
             return None
 
         def no_checkpoint(manager):
-            # A leader is an align-mode MambaManager, which has _checkpoints.
-            return request_id not in manager._checkpoints
+            return (
+                not isinstance(manager, MambaManager)
+                or request_id not in manager._checkpoints
+            )
 
         plan.drive(request_id, call, _FILL_NONE, None, no_checkpoint)
 
@@ -725,8 +775,8 @@ def _install_group_replay() -> None:
     cls.free = free
     cls.pop_blocks_for_free = pop_blocks_for_free
     logger.info(
-        "Applied TPU patch: hybrid KV coordinator replays one Mamba align "
-        "group per same-spec set (kv_coord_group_replay)."
+        "Applied TPU patch: hybrid KV coordinator shared leader-group replay "
+        "dispatcher."
     )
 
 

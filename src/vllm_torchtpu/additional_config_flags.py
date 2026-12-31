@@ -139,6 +139,11 @@ def additional_config_bool(
     return value
 
 
+# Opt-in KV twin-group fast path in KVCacheCoordinator (core/kv_twin_groups.py).
+# Host-only scheduling optimization; listed in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
+KV_TWIN_GROUPS_KEY = "tpu_kv_twin_groups"
+
+
 def routing_moe_gmm_vmem_fraction(vllm_config: "VllmConfig | None") -> float | None:
     """Returns `additional_config[ROUTING_MOE_GMM_VMEM_FRACTION_KEY]`, or None
     when unset; a value that isn't a number in (0, 1] raises."""

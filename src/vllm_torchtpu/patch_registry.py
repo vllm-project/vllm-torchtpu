@@ -206,6 +206,9 @@ PATCHES = (
     # TODO(https://github.com/vllm-project/vllm/issues/71726): Remove once the pinned
     # vLLM coordinator scans from the tail and runs same-spec Mamba groups once.
     Patch("vllm_torchtpu.core.kv_coord_replay:patch_kv_coord", _ENGINE),
+    # TODO(vllm-project/vllm#77248): Remove this patch once the pinned vLLM
+    # skips redundant twin-group coordinator work natively.
+    Patch("vllm_torchtpu.core.kv_twin_groups:patch_scheduler_for_twins", _ENGINE),
     Patch("vllm_torchtpu.layers.adapter.vision_attention", _ACTIVE),
     # Out-of-tree FP32 rotary embedding (CUDA numerics). Must be registered
     # before any RotaryEmbedding is constructed at model load.

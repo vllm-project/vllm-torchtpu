@@ -33,6 +33,7 @@ from vllm_torchtpu import (
 from vllm_torchtpu.additional_config_flags import (
     DEFER_KV_CONNECTOR_INIT_KEY,
     EMIT_PLACEMENT_KEY,
+    KV_TWIN_GROUPS_KEY,
     MOE_PACKED_DISPATCH_KEY,
     MOE_ROUTING_COUNTS_DIR_KEY,
     NEWREQ_BLKARR_KEY,
@@ -246,6 +247,7 @@ def test_ignored_keys_match_the_keys_the_runner_reads(patched_compile_factors):
         DEFER_KV_CONNECTOR_INIT_KEY,
         EMIT_PLACEMENT_KEY,
         NEWREQ_BLKARR_KEY,
+        KV_TWIN_GROUPS_KEY,
         PAW_CONNECTOR_WARMTH_KEY,
         STAGE3_PARK_SEND_REGISTRATION_KEY,
         cpu_pinning.KEY,
