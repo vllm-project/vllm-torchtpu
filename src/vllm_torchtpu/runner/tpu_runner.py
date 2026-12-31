@@ -884,6 +884,18 @@ def _chunk_mm_inputs(
 #      compiled before the first real request.
 
 
+def _kernel_head_width(layer: Any) -> int:
+    """The head width an attention layer's kernel runs at: its page's
+    (kv_page_head_size) once its KV cache is bound, else its head size."""
+    kv_cache = getattr(layer, "kv_cache", None)
+    if not isinstance(kv_cache, torch.Tensor):
+        return layer.impl.head_size
+    kv_cache = cast(torch.Tensor, kv_cache)
+    if kv_cache.numel() == 0:
+        return layer.impl.head_size
+    return layer.impl.kv_page_head_size(kv_cache)
+
+
 class TPUModelRunner(GPUModelRunner):
     # None until the speculative config loads one, and for a runner built
     # without __init__.
@@ -1416,8 +1428,8 @@ class TPUModelRunner(GPUModelRunner):
         # The DECODE query tile of those layers (their speculative verify
         # window), set with the flag above.
         self._attention_decode_query_size = 1
-        # The (q heads, KV heads, head size) of those layers, set with the
-        # flag above.
+        # The (q heads, KV heads, head width the kernel runs at) of those
+        # layers, set with the flag above.
         self._attention_layer_shapes: list[tuple[int, int, int]] = []
         # Whether all of those layers are causal, set with the flag above. A
         # non-causal one pairs every query block with every KV block.
@@ -8085,13 +8097,22 @@ class TPUModelRunner(GPUModelRunner):
                 if isinstance(impl, PallasAttentionBackendImpl)
                 and impl.runs_batched_rpa_schedule()
             ]
+            # forward runs a layer's kernel at its page's head width, wider
+            # than head_size on a page another spec defines (a draft layer in
+            # its target's pool); the kernel plans its tiles at that width.
+            batched_ids = {id(impl) for impl in batched}
+            head_width = {
+                id(layer.impl): _kernel_head_width(layer)
+                for layer in layers.values()
+                if id(getattr(layer, "impl", None)) in batched_ids
+            }
             self._attention_runs_batched_kernel = bool(batched)
             self._attention_decode_query_size = max(
                 (impl.decode_query_size for impl in batched), default=1
             )
             self._attention_layer_shapes = sorted(
                 {
-                    (impl.num_heads, impl.num_kv_heads, impl.head_size)
+                    (impl.num_heads, impl.num_kv_heads, head_width[id(impl)])
                     for impl in batched
                 }
             )
