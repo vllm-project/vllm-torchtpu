@@ -425,9 +425,7 @@ def _assert_served_torch_sampler(x, bonus, accepted, recovered):
     top_p_r = to_torch(x["top_p_b"])
     seg = to_torch(np.asarray(x["segment"], np.int64))
     bidx = to_torch(np.asarray(x["bonus_idx"]).astype(np.int64))
-    runner = types.SimpleNamespace(
-        _apply_temperature=functools.partial(TPUModelRunner._apply_temperature, None)
-    )
+    runner = types.SimpleNamespace()
     ref_bonus = TPUModelRunner.sample_from_logits(
         runner,
         logits[bidx],
