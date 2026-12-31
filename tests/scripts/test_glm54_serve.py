@@ -165,10 +165,15 @@ def test_dry_run(
         flags = [a.partition("=")[0] for a in argv if a.startswith("--")]
         assert len(flags) == len(set(flags))
         assert "--enforce-eager" not in argv
-        assert ("--additional-config" in flags) == (mode == "mtp5")
+        assert ("--additional-config" in flags) == (mode in ("mtp5", "decode"))
         if mode == "mtp5":
             assert json.loads(argv[argv.index("--additional-config") + 1]) == {
-                "helper_compile_cache": True
+                "tpu_rope_in_graph": True,
+                "helper_compile_cache": True,
+            }
+        elif mode == "decode":
+            assert json.loads(argv[argv.index("--additional-config") + 1]) == {
+                "tpu_rope_in_graph": True
             }
         assert {
             "--served-model-name=glm54",
@@ -238,6 +243,8 @@ def test_dry_run(
             assert env["USE_MOE_FUSED_EP_KERNEL"] == "1"
             assert env["MOE_FUSED_EP_KERNEL_MIN_TOKENS"] == "0"
             assert env["TPU_GLM52_SGL_MOE_DECODE"] == "1"
+            assert env["TPU_GLM_DENSE_INDEXER_DECODE_SELECTOR"] == "fused"
+            assert env["TPU_GLM_LOOP_LOCAL_HEAD_SWA"] == "0"
             for key in (
                 "TPU_PRECOMPILE_BIGGEST_FIRST",
                 "TPU_PARALLEL_PRECOMPILE",
@@ -247,6 +254,8 @@ def test_dry_run(
                 "TPU_DP_VOCAB_PARALLEL_LM_HEAD_ONLY",
                 "VLLM_TPU_FUSED_DRAFT_LOOP",
                 "TPU_MOE_SKIP_PADDED_TOKENS",
+                "TPU_DCP_WEIGHT_IN_OUT_DTYPE",
+                "TPU_DCP_LSE_MERGE_A2A",
             ):
                 assert env[key] == "1"
             assert env["TPU_PRECOMPILE_PEER_WAIT_S"] == ("3300" if full else "1800")
@@ -276,6 +285,10 @@ def test_dummy_text_model_exec(model: Path, monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setenv("TPU_PRECOMPILE_BIGGEST_FIRST", "0")
     monkeypatch.setenv("TPU_PRECOMPILE_PEER_WAIT_S", "120")
     monkeypatch.setenv("VLLM_ENGINE_READY_TIMEOUT_S", "9000")
+    monkeypatch.setenv("TPU_GLM_DENSE_INDEXER_DECODE_SELECTOR", "auto")
+    monkeypatch.setenv("TPU_DCP_WEIGHT_IN_OUT_DTYPE", "0")
+    monkeypatch.setenv("TPU_DCP_LSE_MERGE_A2A", "0")
+    monkeypatch.setenv("TPU_GLM_LOOP_LOCAL_HEAD_SWA", "1")
     args = _argv(model, "decode") + [
         "--load-format=dummy",
         "--gpu-memory-utilization=0.75",
@@ -293,6 +306,10 @@ def test_dummy_text_model_exec(model: Path, monkeypatch: pytest.MonkeyPatch) -> 
     assert env["TPU_PRECOMPILE_BIGGEST_FIRST"] == "0"
     assert env["TPU_PRECOMPILE_PEER_WAIT_S"] == "120"
     assert env["VLLM_ENGINE_READY_TIMEOUT_S"] == "9000"
+    assert env["TPU_GLM_DENSE_INDEXER_DECODE_SELECTOR"] == "auto"
+    assert env["TPU_DCP_WEIGHT_IN_OUT_DTYPE"] == "0"
+    assert env["TPU_DCP_LSE_MERGE_A2A"] == "0"
+    assert env["TPU_GLM_LOOP_LOCAL_HEAD_SWA"] == "1"
     root = Path(serve.__file__).resolve().parents[2]
     assert env["PYTHONPATH"].split(os.pathsep)[:2] == [str(root / "src"), str(root)]
 

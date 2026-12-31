@@ -2421,9 +2421,19 @@ def test_dual_bank_reuses_captured_gathered_kv_and_skips_prefix_gather(
         )
     )
     h_loc = dst_layer.num_heads
-    lse_local = torch.zeros((8, h_loc), dtype=torch.float32)
     lse_zeros = torch.zeros((8, h_loc * dcp_size), dtype=torch.float32)
     dcp_out = op_out.repeat(1, dcp_size, 1)
+    prefix_lse_dcp = (
+        torch.linspace(-1.0, 2.0, 8 * h_loc * dcp_size, dtype=torch.float32).reshape(
+            8, h_loc * dcp_size
+        )
+        if local_head_swa
+        else lse_zeros
+    )
+    win_out_local = op_out * 2.5 + 1.0
+    win_lse_local = torch.linspace(2.5, -0.5, 8 * h_loc, dtype=torch.float32).reshape(
+        8, h_loc
+    )
 
     merge_calls: list[dict] = []
     expected_win_q: tuple[torch.Tensor, torch.Tensor] | None = None
@@ -2505,12 +2515,14 @@ def test_dual_bank_reuses_captured_gathered_kv_and_skips_prefix_gather(
             return_value=(dcp_out, lse_zeros, g_tuple)
         )
         dst_layer.sparse_mla_dcp_gathered_prefix_lse_op = MagicMock(
-            return_value=(dcp_out, lse_zeros)
+            return_value=(dcp_out, prefix_lse_dcp)
         )
         dst_layer.sparse_mla_dcp_prefix_read_lse_op = MagicMock(
-            return_value=(dcp_out, lse_zeros)
+            return_value=(dcp_out, prefix_lse_dcp)
         )
-        win_ret = (op_out, lse_local) if local_head_swa else (dcp_out, lse_zeros)
+        win_ret = (
+            (win_out_local, win_lse_local) if local_head_swa else (dcp_out, lse_zeros)
+        )
         dst_layer.sparse_mla_window_lse_op = MagicMock(return_value=win_ret)
 
     monkeypatch.setattr(
@@ -2523,7 +2535,7 @@ def test_dual_bank_reuses_captured_gathered_kv_and_skips_prefix_gather(
     impl.forward(layer=src_layer, **inputs)
     assert src_layer.__dict__.get("_captured_loop_gathered_kv") is g_tuple
     merge_calls.clear()
-    impl.forward(layer=dst_layer, **dst_inputs)
+    out_captured = impl.forward(layer=dst_layer, **dst_inputs)
 
     if dcp_size == 1:
         src_layer.sparse_mla_export_gathered_op.assert_called_once()
@@ -2537,7 +2549,7 @@ def test_dual_bank_reuses_captured_gathered_kv_and_skips_prefix_gather(
     # 2. Uncaptured (e.g. PP=1 T=1024 bucket): Cycle 1 falls back to prefix read.
     src_layer.__dict__.pop("_capture_loop_gathered_kv", None)
     src_layer.__dict__.pop("_captured_loop_gathered_kv", None)
-    impl.forward(layer=dst_layer, **dst_inputs)
+    out_uncaptured = impl.forward(layer=dst_layer, **dst_inputs)
     if dcp_size == 1:
         dst_layer.sparse_mla_prefix_read_lse_op.assert_called_once()
     else:
@@ -2556,6 +2568,19 @@ def test_dual_bank_reuses_captured_gathered_kv_and_skips_prefix_gather(
             for kw in merge_calls:
                 assert kw.get("return_lse") is True
                 assert kw.get("dcp_is_rank0") is dst_layer._dcp_is_rank0
+            expected_merged, _ = cp_mla.merge_attn_lse_pair(
+                dcp_out[:, :h_loc, :],
+                prefix_lse_dcp[:, :h_loc],
+                win_out_local,
+                win_lse_local,
+            )
+            expected_out = torch.einsum(
+                "thk,hkd->thd", expected_merged, dst_layer.W_UV
+            ).reshape(-1, h_loc * dst_layer.v_head_dim)
+            torch.testing.assert_close(out_captured, expected_out, rtol=1e-5, atol=1e-5)
+            torch.testing.assert_close(
+                out_uncaptured, expected_out, rtol=1e-5, atol=1e-5
+            )
         else:
             for call in dst_layer.sparse_mla_window_lse_op.call_args_list:
                 assert call.args[1].shape[1] == h_loc * dcp_size

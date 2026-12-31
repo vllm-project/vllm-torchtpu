@@ -68,6 +68,10 @@ def launch_env(mode: str | None, *, multihost: bool = False) -> dict[str, str]:
             TPU_PRECOMPILE_BIGGEST_FIRST="1",
             TPU_PRECOMPILE_PEER_REPLAY="1",
             TPU_PRECOMPILE_PEER_WAIT_S="3300" if multihost else "1800",
+            TPU_GLM_DENSE_INDEXER_DECODE_SELECTOR="fused",
+            TPU_DCP_WEIGHT_IN_OUT_DTYPE="1",
+            TPU_DCP_LSE_MERGE_A2A="1",
+            TPU_GLM_LOOP_LOCAL_HEAD_SWA="0",
         )
     for key, default in env.items():
         env[key] = os.environ.get(key) or default
@@ -234,8 +238,15 @@ def serve_args(
     if prefill:
         args.extend(["--no-async-scheduling", "--enable-chunked-prefill"])
     else:
+        additional_config: dict[str, object] = {"tpu_rope_in_graph": True}
         if hosts == 1:
-            args.extend(["--additional-config", '{"helper_compile_cache":true}'])
+            additional_config["helper_compile_cache"] = True
+        args.extend(
+            [
+                "--additional-config",
+                json.dumps(additional_config, separators=(",", ":")),
+            ]
+        )
         scheduler = "RecordingScheduler" if record else "VerifyScheduler"
         args.extend(
             [

@@ -753,6 +753,17 @@ def test_weight_in_out_dtype_matches_reference_through_real_sum(spans_pcp, monke
     groups = threading.local()
     rs_dtypes = []
     rs_dtypes_lock = threading.Lock()
+    weight_out_dtypes = []
+    weight_out_dtypes_lock = threading.Lock()
+    orig_weight_by_lse = dcp_comm.weight_by_lse
+
+    def spy_weight_by_lse(*args, **kwargs):
+        with weight_out_dtypes_lock:
+            weight_out_dtypes.append(kwargs.get("out_dtype"))
+        return orig_weight_by_lse(*args, **kwargs)
+
+    monkeypatch.setattr(dcp_comm, "weight_by_lse", spy_weight_by_lse)
+    monkeypatch.setattr(cp_mla, "weight_by_lse", spy_weight_by_lse)
     monkeypatch.setattr(cp_mla, "get_dcp_group", lambda: groups.dcp)
     monkeypatch.setattr(cp_mla, "get_tp_group_or_none", lambda: groups.tp)
     monkeypatch.setattr(cp_mla, "get_pcp_group", lambda: groups.pcp)
@@ -781,6 +792,7 @@ def test_weight_in_out_dtype_matches_reference_through_real_sum(spans_pcp, monke
     with concurrent.futures.ThreadPoolExecutor(world) as pool:
         got = list(pool.map(run, range(world)))
 
+    assert weight_out_dtypes == [torch.bfloat16] * world
     assert rs_dtypes == [torch.bfloat16] * world
     reference = _reference_merge(outputs.float(), lses)
     for rank, block in enumerate(got):
