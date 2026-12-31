@@ -10913,3 +10913,102 @@ class TestStage3TransferGroupsAndRegisterAhead:
                 ValueError, match="Conflicting grouped Stage-3 load replay"
             ):
                 worker.process_send_load(meta_diff)
+
+    @pytest.mark.parametrize(
+        ("computed_tokens", "group_block_ids", "expected_log"),
+        [
+            (33, [[10, 11], [20]], "committed prefix"),
+            (32, None, "committed prefix"),
+            (32, [[10, 0], [20]], "complete valid pages"),
+            (32, [[10, 10], [20]], "complete valid pages"),
+            (32, [[10, 11], [True]], "complete valid pages"),
+            (32, [[10], [20]], "complete valid pages"),
+        ],
+    )
+    def test_request_state_producer_rejects_mismatched_prefix_and_invalid_pages(
+        self, computed_tokens, group_block_ids, expected_log
+    ):
+        producer = _make_raiden_scheduler(is_producer=True, block_size=16)
+        producer._stage3_transfer_groups = (
+            _Stage3TransferGroup(cache_group_index=0, page_tokens=16),
+            _Stage3TransferGroup(
+                cache_group_index=1, page_tokens=16, request_state=True
+            ),
+        )
+        req = SimpleNamespace(
+            request_id="req-state-bad",
+            status=RequestStatus.FINISHED_LENGTH_CAPPED,
+            prompt_token_ids=list(range(33)),
+            _all_token_ids=list(range(33)),
+            num_prompt_tokens=33,
+            num_computed_tokens=computed_tokens,
+            max_tokens=1,
+            resumable=False,
+            kv_transfer_params=None,
+        )
+        primary_blocks = group_block_ids[0] if group_block_ids else [10, 11]
+        with (
+            patch(
+                f"{_MOD}.tpu_envs.TPU_RAIDEN_CONTROLLER_ADDRESS",
+                "prefill-controller.test:27000",
+            ),
+            patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 1),
+            patch(f"{_MOD}.logger") as mock_logger,
+        ):
+            delay, params = producer.request_finished(
+                req, primary_blocks, group_block_ids=group_block_ids
+            )
+        assert delay is False
+        assert not params
+        assert "req-state-bad" not in producer.reqs_to_send
+        assert any(
+            expected_log in str(arg)
+            for call in mock_logger.error.call_args_list
+            for arg in call.args
+        )
+
+    @pytest.mark.parametrize(
+        "block_groups",
+        [
+            ([10, 0], [20]),
+            ([10, 10], [20]),
+            ([10, 11], [0]),
+            ([10, 11], [True]),
+        ],
+    )
+    def test_request_state_consumer_rejects_invalid_page_ids(self, block_groups):
+        consumer = _make_raiden_scheduler(is_producer=False, block_size=16)
+        consumer._stage3_transfer_groups = (
+            _Stage3TransferGroup(cache_group_index=0, page_tokens=16),
+            _Stage3TransferGroup(
+                cache_group_index=1, page_tokens=16, request_state=True
+            ),
+        )
+        req = MagicMock()
+        req.request_id = "dst-state-bad"
+        req.num_prompt_tokens = 32
+        req.num_computed_tokens = 0
+        req.prompt_token_ids = list(range(32))
+        req.kv_transfer_params = {
+            "req_id": "src-state-bad",
+            "uuid": 509,
+            "num_tokens": 32,
+            "src_controller_address": "prefill-controller.test:27000",
+            "src_job_name": "prefill",
+            "src_engine_id": "producer-engine",
+            "src_data_replica_idx": 0,
+            "src_parallelism": 1,
+            "dst_tp_size": 1,
+            "dst_dcp_size": 1,
+        }
+        blocks = MagicMock()
+        blocks.get_block_ids.return_value = block_groups
+        with patch(f"{_MOD}.logger") as mock_logger:
+            consumer.update_state_after_alloc(req, blocks, 32)
+        load = consumer.reqs_to_load["dst-state-bad"]
+        assert load.fail_only is True
+        assert any(
+            "invalid page IDs" in str(arg)
+            for call in mock_logger.error.call_args_list
+            for arg in call.args
+        )
