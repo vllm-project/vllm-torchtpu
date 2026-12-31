@@ -143,6 +143,7 @@ Both are off by default; set both (`--additional-config '{"tpu_moe_topk_weights_
 | `TPU_SPARSE_MLA_NOPE_LAYOUT` | `"sparsecore"` | Memory layout for Sparse MLA non-positional (`nope`) KV cache (`"sparsecore"` or `"tc"`). |
 | `TPU_SPARSE_MLA_ROPE_LAYOUT` | `"sparsecore"` | Memory layout for Sparse MLA RoPE KV cache (`"sparsecore"` or `"tc"`). |
 | `TPU_SPARSE_MLA_CHUNK_TOKENS` | `None` | Query-token chunk size for Sparse MLA attention (each chunk gathers its tokens' top-k KV rows into one buffer and attends over it; unset keeps the kernel default of `64`, except NoPE-only (GLM-5.3) steps: 16 for steps of 17-32 tokens, 256 for steps of at least 2048 tokens; see `sparse_mla_nope_chunk_kwargs`). |
+| `TPU_SPARSE_MLA_NOPE_ROW_SPLIT` | `True` | GLM-5.3 NoPE sparse MLA: splits 32..256-token decode buckets by rows over the TP group (each rank attends its share of the rows with all heads, so each row's top-k keys are gathered once per group) instead of by heads; same values either way (see `sparse_mla_nope_row_split_applies`). `0` keeps the head split. |
 | `USE_RPA_PIPELINED_DMA_STAGING` | `False` | Enables pipelined DMA staging in Ragged Paged Attention. |
 
 ### Sparse MLA SparseCore gather ring
