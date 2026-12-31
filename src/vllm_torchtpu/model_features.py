@@ -117,10 +117,10 @@ class SharedFeatures:
     batched_rpa_kv_page_runs: bool = False
 
     # The module of a model directory's ragged all-to-all MoE exchange ("":
-    # none; every MoE layer keeps its main path). The NVFP4 and unquantized
-    # MoE methods offer their layers to it at weight load and run the admitted
-    # ones with it, and the MoE runner hands it each layer whose owner combine
-    # it armed (its functions: "MoE exchange module" in
+    # none; every MoE layer keeps its main path). The NVFP4, FP8 and
+    # unquantized MoE methods offer their layers to it at weight load and run
+    # the admitted ones with it, and the MoE runner hands it each layer whose
+    # owner combine it armed (its functions: "MoE exchange module" in
     # docs/developers_guide/model_directories.md).
     # Off by default: the exchange is validated only on Qwen3.8-2.4T decode
     # under DP + EP. TODO(yinlin09): removed once a same-rig decode A/B of a

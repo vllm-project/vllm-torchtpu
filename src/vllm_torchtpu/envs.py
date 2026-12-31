@@ -1196,9 +1196,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_COLLECTION_CHUNK_SIZE": lambda: int(
         os.getenv("TPU_MOE_COLLECTION_CHUNK_SIZE") or "0"
     ),
-    # Grouped-matmul NVFP4 MoE layers under DP + EP: exchange tokens with a ragged
-    # all-to-all inside each DP group (each token once to each member hosting
-    # one of its experts) instead of an all-gather and a reduce-scatter.
+    # Grouped-matmul NVFP4 and FP8 MoE layers under DP + EP: exchange tokens with
+    # a ragged all-to-all inside each DP group (each token once to each member
+    # hosting one of its experts) instead of an all-gather and a reduce-scatter.
     # Unquantized (bf16) layers without expert biases, such as an MTP draft
     # layer, take the exchange too. The exchange's paths are on with it;
     # decode_switches.PATHS lists them and the tpu_decode_fast_paths section's

@@ -724,6 +724,7 @@ class TestMoEForwardPrecisionBranches:
         method = MagicMock(spec=VllmFp8MoEMethodTPU)
         # Exercise GMM dispatch; an unset mock attribute would be truthy.
         method._use_adaptive_fused_moe = False
+        method._moe_exchange_forward = None
         method._tpu_activation_str = "silu"
         x = torch.randn(4, 64, dtype=torch.bfloat16)
         router_logits = torch.randn(4, 8, dtype=torch.bfloat16)

@@ -1477,8 +1477,9 @@ class TestOnlineFp8Quantization:
         layer.custom_routing_function = mock_routing
 
         method = MagicMock(spec=VllmFp8MoEMethodTPU)
-        # MagicMock does not inherit the class attribute's False value.
+        # MagicMock does not inherit the class attributes' False / None values.
         method._use_adaptive_fused_moe = False
+        method._moe_exchange_forward = None
         method._tpu_activation_str = "silu"
         x = torch.randn(4, 64, dtype=torch.bfloat16)
         router_logits = torch.randn(4, 8, dtype=torch.bfloat16)
