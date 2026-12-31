@@ -7982,7 +7982,9 @@ class TPUModelRunner(GPUModelRunner):
                             read_offsets = self._update_mamba_slot_read_offsets(
                                 mamba_indices, next_tokens, num_reqs
                             )
-                        spec_boundary_state.copy_states(self, boundary_plan, read_offsets)
+                        spec_boundary_state.copy_states(
+                            self, boundary_plan, read_offsets
+                        )
                         if needs_logprobs:
                             # Raw verify logits, one row per draft slot and bonus
                             # slot; each row paired with the token its slot chose.
@@ -8061,7 +8063,9 @@ class TPUModelRunner(GPUModelRunner):
                             )
                         # Non-verify chunk in a spec step: reset the read offsets
                         # (the latest state checkpoint is at the group base).
-                        self._update_mamba_slot_read_offsets(mamba_indices, None, num_reqs)
+                        self._update_mamba_slot_read_offsets(
+                            mamba_indices, None, num_reqs
+                        )
                     self._update_num_xla_graphs("spec_step")
                     cur_start_idx = cur_end_idx
             else:
@@ -8119,9 +8123,10 @@ class TPUModelRunner(GPUModelRunner):
                     combined_selected_tokens.append(selected_token_ids)
                     combined_selected_tokens_real_lens.append(num_reqs)
                     if self.scheduler_config.async_scheduling:
-                        # Keep the [num_reqs, 1] base buffer; _substitute_placeholder_token
-                        # flattens inside the compiled graph so torch_tpu does not emit a
-                        # standalone as_strided view program at step 1.
+                        # Keep the [num_reqs, 1] base buffer;
+                        # _substitute_placeholder_token flattens inside the
+                        # compiled graph so torch_tpu does not emit a standalone
+                        # as_strided view program at step 1.
                         next_tokens_tpu_chunks.append(selected_token_ids)
                         for req_idx in range(cur_start_idx, cur_end_idx):
                             next_token_indices[req_idx] = (
