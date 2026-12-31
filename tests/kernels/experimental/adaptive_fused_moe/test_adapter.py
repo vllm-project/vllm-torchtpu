@@ -108,6 +108,7 @@ def test_dtype_selects_format_without_legacy_gates(
         ("hash", "hash routing"),
         ("scaling", "routed_scaling_factor"),
         ("simulation", "SIMULATION"),
+        ("combined", "skip_final_all_reduce"),
     ],
 )
 def test_former_fallbacks_raise(context, monkeypatch, case, match):
@@ -148,6 +149,8 @@ def test_former_fallbacks_raise(context, monkeypatch, case, match):
         value.hash_indices_table = object()
     elif case == "scaling":
         value.routed_scaling_factor = 2.0
+    elif case == "combined":
+        value.moe_config.skip_final_all_reduce = True
     elif case == "simulation":
         from vllm_torchtpu.layers.adapter import moe_routing
 

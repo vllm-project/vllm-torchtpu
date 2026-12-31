@@ -446,6 +446,15 @@ def test_refused_on_a_non_silu_activation(activation):
     assert _prebuild(_layer(), activation=activation) is None
 
 
+def test_refused_when_the_model_reduces_the_output_itself():
+    """The kernel returns rows reduced over the TP ranks; a model that
+    all-reduces the MoE output itself (`skip_final_all_reduce`) would sum
+    them twice."""
+    layer = _layer()
+    layer.moe_config.skip_final_all_reduce = True
+    assert _prebuild(layer) is None
+
+
 def test_refused_when_the_layer_carries_expert_biases():
     """The kernel takes biases; this bridge does not pass them. Dropping one
     is silent -- the output is wrong by the bias term on every routed token."""
