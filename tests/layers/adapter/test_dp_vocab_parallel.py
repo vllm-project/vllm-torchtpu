@@ -27,6 +27,7 @@ from unittest.mock import patch
 import pytest
 import torch
 from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
+from vllm.model_executor.layers import vocab_parallel_embedding as vpe_module
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -555,6 +556,73 @@ def test_patched_init_skips_the_dp_check_with_the_flag_off(monkeypatch):
         layer = VocabParallelEmbedding(VOCAB, HIDDEN, params_dtype=torch.float32)
     group_for.assert_not_called()
     assert not getattr(layer, dp_vocab_parallel.DP_VOCAB_ATTR, False)
+
+
+# Added (LoRA) ids after the VOCAB org ids. vLLM's TP layout (see
+# VocabParallelEmbedding's docstring) pads the org ids to 256 rows and the whole
+# vocab to 320: TP rank 1 of 2 holds org ids 128..249 in rows 0..121, 6 rows of
+# org padding, then added ids 282..289 in rows 128..135.
+ADDED = 40
+
+
+def _tp_rank1_embedding(monkeypatch, table):
+    """A stock embedding over VOCAB org and ADDED added ids, built through the
+    TPU vocab patch (flag off) as TP rank 1 of 2, holding its rows of `table`."""
+    monkeypatch.delenv("TPU_DP_VOCAB_PARALLEL", raising=False)
+    with (
+        patch.object(vpe_module, "get_tensor_model_parallel_rank", return_value=1),
+        patch.object(
+            vpe_module, "get_tensor_model_parallel_world_size", return_value=2
+        ),
+    ):
+        layer = VocabParallelEmbedding(
+            VOCAB + ADDED, HIDDEN, params_dtype=torch.float32, org_num_embeddings=VOCAB
+        )
+    layer.weight_loader(layer.weight, table[:VOCAB])
+    layer.weight.data[128:136] = table[282:]
+    return layer
+
+
+def test_patched_init_registers_int32_shard_bounds(monkeypatch):
+    """The TPU vocab patch registers the layer's own shard bounds as int32
+    buffers, the dtype of the token ids they mask."""
+    layer = _tp_rank1_embedding(monkeypatch, torch.zeros(VOCAB + ADDED, HIDDEN))
+    assert {name: (b.dtype, int(b)) for name, b in layer.named_buffers()} == {
+        "org_vocab_start_index": (torch.int32, 128),
+        "org_vocab_end_index": (torch.int32, VOCAB),
+        "num_org_vocab_padding": (torch.int32, 6),
+        "added_vocab_start_index": (torch.int32, 282),
+        "added_vocab_end_index": (torch.int32, VOCAB + ADDED),
+    }
+
+
+def test_tp_embedding_masks_int32_ids_in_int32(monkeypatch):
+    """TP rank 1's partial embedding of int32 ids (before the all-reduce) is the
+    unsharded table's row for an id in its org or added range, past its org
+    padding, and zero for any other id. The masked ids stay int32."""
+    torch.manual_seed(2)
+    table = torch.randn(VOCAB + ADDED, HIDDEN)
+    layer = _tp_rank1_embedding(monkeypatch, table)
+    # Rank 0's org and added ids on either side of rank 1's.
+    ids = torch.tensor([0, 127, 128, 200, 249, 250, 281, 282, 289], dtype=torch.int32)
+    masked_dtypes = []
+    get_masked_input_and_mask = vpe_module.get_masked_input_and_mask
+
+    def recording_mask(*args):
+        masked, mask = get_masked_input_and_mask(*args)
+        masked_dtypes.append(masked.dtype)
+        return masked, mask
+
+    with (
+        patch.object(vpe_module, "get_masked_input_and_mask", recording_mask),
+        patch("vllm.distributed.tensor_model_parallel_all_reduce", lambda x: x),
+    ):
+        got = layer(ids)
+
+    owned = ((ids >= 128) & (ids < VOCAB)) | (ids >= 282)
+    expected = torch.where(owned.unsqueeze(-1), table[ids.long()], 0)
+    torch.testing.assert_close(got, expected, rtol=0, atol=0)
+    assert masked_dtypes == [torch.int32]
 
 
 def test_shards_lm_head_only_without_speculative_decoding():
