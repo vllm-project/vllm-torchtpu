@@ -28,6 +28,7 @@ from typing import Any, Protocol, runtime_checkable
 import torch
 
 from vllm_torchtpu.megakernel.adapter.weight_source import (
+    KEEP_VLLM_LAYOUT_ATTR,
     WEIGHT_FLIPPED_ATTR,
     TorchArrayOps,
     VLLMWeightSource,
@@ -124,6 +125,63 @@ def extract_ecopy_layer(
     return None
 
 
+_GMM_LANE_ALIGN = 128
+
+
+def _validate_ep_to_tp_shapes(
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    tp_rank: int,
+    g: Any,
+    ex: ExecSpec,
+    *,
+    expected_e: int,
+    allow_extra_experts: bool = False,
+) -> int:
+    """Validate `tp_rank`, 128-lane gate/up alignment, and EP expert shapes.
+
+    Both FP8 (`layers/adapter/quantization/fp8.py`) and BF16
+    (`layers/adapter/quantization/unquantized.py`) pad each `w13` gate/up half
+    to 128 lanes when `I % 128 != 0`, and `kernels/megablox/gmm_v2.py` requires
+    `size_n = 2 * (I // R)` divisible by `2 * 128` for fused activations.
+    """
+    _need(
+        0 <= tp_rank < ex.R,
+        f"tp_rank={tp_rank} must be in [0, {ex.R})",
+    )
+    _need(
+        g.I > 0 and g.I % _GMM_LANE_ALIGN == 0,
+        f"intermediate size I={g.I} must be a positive multiple of "
+        f"{_GMM_LANE_ALIGN} (unaligned gate/up halves are padded in EP layout)",
+    )
+    _need(
+        g.I % ex.R == 0,
+        f"intermediate size I={g.I} must be divisible by R={ex.R}",
+    )
+    ir = g.I // ex.R
+    _need(
+        ir % _GMM_LANE_ALIGN == 0,
+        f"TP shard intermediate size I // R = {ir} (I={g.I}, R={ex.R}) must be "
+        f"a multiple of {_GMM_LANE_ALIGN} for fused-activation GMM",
+    )
+    for name, t, tail in (
+        ("w13", w13, (g.H, 2 * g.I)),
+        ("w2", w2, (g.I, g.H)),
+    ):
+        e_ok = t.ndim == 3 and (
+            t.shape[0] >= expected_e
+            if allow_extra_experts
+            else t.shape[0] == expected_e
+        )
+        e_desc = f">={expected_e}" if allow_extra_experts else f"{expected_e}"
+        _need(
+            e_ok and tuple(t.shape[1:]) == tail,
+            f"EP {name} has shape {tuple(t.shape)}, "
+            f"expected ({e_desc}, {tail[0]}, {tail[1]})",
+        )
+    return ir
+
+
 def reshard_experts_ep_to_tp_local(
     w13_all: torch.Tensor,
     w2_all: torch.Tensor,
@@ -135,27 +193,27 @@ def reshard_experts_ep_to_tp_local(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Slice global `E`-expert weights/scales into `tp_rank`'s TP-sharded tensors
     (scales `None` for bf16 experts)."""
-    _need(
-        g.I % ex.R == 0,
-        f"intermediate size I={g.I} must be divisible by R={ex.R}",
-    )
+    ir = _validate_ep_to_tp_shapes(w13_all, w2_all, tp_rank, g, ex, expected_e=g.E)
     _need(
         (s13_all is None) == (s2_all is None),
         "s13_all and s2_all must either both be provided or both be None",
     )
-    ir = g.I // ex.R
+    s13_flat: torch.Tensor | None = None
+    s2_flat: torch.Tensor | None = None
+    if s13_all is not None:
+        assert s2_all is not None
+        s13_flat = _expert_scale(s13_all, w13_all, "s13_all").float()
+        s2_flat = _expert_scale(s2_all, w2_all, "s2_all").float()
+
     g0 = tp_rank * ir
     u0 = g.I + tp_rank * ir
-
     w13_tp = _own(
         torch.cat([w13_all[:, :, g0 : g0 + ir], w13_all[:, :, u0 : u0 + ir]], dim=-1)
     )
     w2_tp = _own(w2_all[:, g0 : g0 + ir, :])
-    if s13_all is None or s2_all is None:
+    if s13_flat is None:
         return w13_tp, w2_tp, None, None
-
-    s13_flat = s13_all.float().reshape(g.E, 2 * g.I)
-    s2_flat = s2_all.float().reshape(g.E, g.H)
+    assert s2_flat is not None
     s13_tp = _own(
         torch.cat(
             [s13_flat[:, g0 : g0 + ir], s13_flat[:, u0 : u0 + ir]], dim=-1
@@ -178,20 +236,18 @@ def apply_tp_moe_flags(experts: Any, *, prebuild_moe_fn: Any = None) -> None:
             if p_cfg is not None:
                 # Write load-bearing FusedMoEParallelConfig fields directly so a
                 # schema change or frozen dataclass fails fast instead of leaving
-                # EP routing active on TP-resharded weights.
+                # EP routing active on TP-resharded weights. Keep `sp_size` /
+                # `is_sequence_parallel` intact: under TPU_MOE_SEQUENCE_PARALLEL=1
+                # each rank still passes a distinct N // tp_size token shard, so
+                # MoERunner must still all-gather before TP GMM and reduce-scatter.
                 p_cfg.use_ep = False
                 if p_cfg.ep_size > 1 and p_cfg.tp_size == 1:
                     p_cfg.tp_size = p_cfg.ep_size
                     p_cfg.tp_rank = p_cfg.ep_rank
                     p_cfg.ep_size = 1
                     p_cfg.ep_rank = 0
-                p_cfg.sp_size = 1
-                # Read-only @property on real vLLM FusedMoEParallelConfig
-                # (derived from sp_size > 1); plain attribute on lightweight stubs.
-                _try_set(p_cfg, "is_sequence_parallel", False)
             # Read-only @property on real vLLM FusedMoEConfig (delegates to p_cfg).
             _try_set(moe_cfg, "use_ep", False)
-            _try_set(moe_cfg, "is_sequence_parallel", False)
         for buf in ("_experts_start", "_expert_map", "expert_mask"):
             if buf in getattr(tgt, "_buffers", {}):
                 tgt.register_buffer(buf, None, persistent=False)
@@ -267,6 +323,15 @@ def reshard_layer_experts_ep_to_tp(
     """Reshard `mlp.experts` from EP (`[ER, H, 2*I]`) to TP (`[E, H, 2*IR]`)."""
     experts = get_routed_experts(mlp)
     er = g.ER(ex.R)
+    _validate_ep_to_tp_shapes(
+        experts.w13_weight.data,
+        experts.w2_weight.data,
+        tp_rank,
+        g,
+        ex,
+        expected_e=er,
+        allow_extra_experts=True,
+    )
     w13_ep = experts.w13_weight.data[:er].contiguous()
     w2_ep = experts.w2_weight.data[:er].contiguous()
 
@@ -341,6 +406,7 @@ def reshard_layer_experts_ep_to_tp(
 
 __all__ = [
     "ExpertCopyPlacement",
+    "KEEP_VLLM_LAYOUT_ATTR",
     "TorchArrayOps",
     "VLLMWeightSource",
     "WEIGHT_FLIPPED_ATTR",

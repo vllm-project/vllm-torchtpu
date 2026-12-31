@@ -46,6 +46,7 @@ _JAX_BRIDGE_EXPORTS = frozenset({"build_jax_step_op", "sharded_jax_callable"})
 
 _WEIGHT_SOURCE_EXPORTS = frozenset(
     {
+        "KEEP_VLLM_LAYOUT_ATTR",
         "TorchArrayOps",
         "VLLMWeightSource",
         "WEIGHT_FLIPPED_ATTR",
@@ -126,6 +127,7 @@ def __getattr__(name: str) -> Any:
 
 
 __all__ = [
+    "KEEP_VLLM_LAYOUT_ATTR",
     "MegakernelPluginError",
     "MegakernelUnsupported",
     "PooledStepExport",

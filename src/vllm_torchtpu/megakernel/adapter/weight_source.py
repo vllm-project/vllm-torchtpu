@@ -11,30 +11,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Generic vLLM weight source (`TorchArrayOps`, `VLLMWeightSource`,
-`load_vllm_weights`, the backbone lookup `find_backbone`).
+"""Generic vLLM weight source (`VLLMWeightSource`, `load_vllm_weights`).
 
-Walks live vLLM `torch.nn.Module` decoder backbones using the `HFParamDecl` and
-`VLLMAlias` declarations on each megakernel `Module` and packs per-rank weights
-via `vllm_torchtpu.megakernel.core.weights.load_weights`:
-- When `ex.stack_e` is `False` (default for serving), dynamic routed-expert
-  weights (`e13`, `e2`) are passed through as their original 3D
-  `torch.nn.Parameter` base buffers (`e13[l].data_ptr() == w13.data_ptr()`),
-  avoiding duplicate expert HBM allocations. Inside
-  `megakernel.core.kernel.unpack_local_weight` (called by
-  `cache_flat.run_local` / `cache_flat.make_flat_pooled_step`), the merged
-  3D -> 4D tile reshape (`[EW, nt * tk, N] -> [EW, nt, tk, N]`) keeps `tk`
-  aligned to a multiple of 128 (`planner.k_tile`, matching TPU HBM sublane
-  tile sizes) so XLA:TPU lowers it to a `bitcast` rather than a copy.
-- Non-expert layer weights are stacked across layers into contiguous base
-  buffers (`storage_offset() == 0`, `_is_view() is False`, storage size equal
-  to logical size) so `torch_tpu` does not emit per-step
-  `tt_jit_execute_as_strided` copies on compiled forwards.
-
-No `megakernel` library imports at module level: the library's weight
-packing (`megakernel.core.weights`) and the MoE expert-copy helper
-(`weight_collector.extract_ecopy_layer`) are imported when a weight load
-runs. The MoE / library-geometry helpers are in `weight_collector`.
+Walks live vLLM decoder backbones via `megakernel.core.weights.load_weights`:
+- Routed experts (`ex.stack_e=False`) pass through their 3D `Parameter` base
+  buffers zero-copy for `megakernel.core.kernel.make_step` (bitcastable unpack).
+- Non-expert weights stack into contiguous, exact-storage base buffers so
+  `torch_tpu` avoids per-step `tt_jit_execute_as_strided` copies.
 """
 
 from __future__ import annotations
@@ -55,10 +38,11 @@ if TYPE_CHECKING:
     from vllm_torchtpu.megakernel.core.weights import ArrayOps
 
 
-# Copy of `vllm_torchtpu.layers.adapter.linear_common.WEIGHT_FLIPPED_ATTR`
+# Copies of `vllm_torchtpu.layers.adapter.linear_common` layout markers
 # (cannot be imported here without crossing the adapter import boundary;
 # parity is pinned by `test_weight_source.py`).
 WEIGHT_FLIPPED_ATTR = "_tpu_weight_flipped"
+KEEP_VLLM_LAYOUT_ATTR = "_tpu_keep_vllm_weight_layout"
 
 # Float8 dtypes materialized through bfloat16 in `_fresh_buffer` (matching
 # `vllm_torchtpu.utils.fresh_buffer`; torch_tpu has no float8 `add` kernel).
@@ -222,7 +206,8 @@ def _orient_2d_kn(
     if r0 == r1 and r0 in valid_k and r1 in valid_n:
         raise ValueError(
             f"Ambiguous square weight shape {tuple(w.shape)} for {source_name!r} "
-            f"without explicit {WEIGHT_FLIPPED_ATTR!r} attribute"
+            f"without explicit {WEIGHT_FLIPPED_ATTR!r} or {KEEP_VLLM_LAYOUT_ATTR!r} "
+            "attribute"
         )
     if r0 in valid_k and r1 in valid_n:
         return w
@@ -232,6 +217,26 @@ def _orient_2d_kn(
         f"Unexpected weight shape {tuple(w.shape)} for {source_name!r}; "
         f"expected K in {sorted(valid_k)}, N in {sorted(valid_n)}"
     )
+
+
+def _explicit_flip_attr(
+    val: Any, parent: Any, alias: VLLMAlias, *, is_direct_tensor: bool
+) -> bool | None:
+    """Resolve explicit 2D weight orientation from layout markers on a projection.
+
+    `WEIGHT_FLIPPED_ATTR` takes precedence; if unset and `KEEP_VLLM_LAYOUT_ATTR`
+    is truthy (e.g. GDN `in_proj_qkvz`), the weight stays in vLLM `[N, K]`
+    layout (`explicit_flip=False`).
+    """
+    objs = (val, parent) if is_direct_tensor else (val,)
+    for obj in objs:
+        flipped = getattr(obj, WEIGHT_FLIPPED_ATTR, None)
+        if flipped is not None:
+            return bool(flipped)
+    for obj in objs:
+        if getattr(obj, KEEP_VLLM_LAYOUT_ATTR, False):
+            return False
+    return alias.flipped if is_direct_tensor else None
 
 
 def _unwrap_experts(experts: Any) -> Any:
@@ -471,32 +476,34 @@ class VLLMWeightSource:
                 sum(fw for fw, _ in n_widths),
                 sum(sw for _, sw in n_widths),
             }
-            if is_direct_tensor:
-                explicit_flip = getattr(
-                    val,
-                    WEIGHT_FLIPPED_ATTR,
-                    getattr(parent, WEIGHT_FLIPPED_ATTR, alias.flipped),
-                )
-            else:
-                explicit_flip = getattr(proj_obj, WEIGHT_FLIPPED_ATTR, None)
+            explicit_flip = _explicit_flip_attr(
+                val, parent, alias, is_direct_tensor=is_direct_tensor
+            )
             w_kn = _orient_2d_kn(w, explicit_flip, alias.source, valid_k, valid_n)
 
-            if w_kn.dtype == torch.float8_e4m3fn:
+            if w_kn.dtype in _FLOAT8_DTYPES or w_kn.dtype == torch.int8:
                 s_raw = self._read_scale(
                     layer, proj_obj, alias, is_direct_tensor=is_direct_tensor
                 )
                 _need(
                     s_raw is not None,
-                    f"FP8 projection {alias.source!r} is missing weight_scale",
+                    f"Quantized {w_kn.dtype} projection {alias.source!r} "
+                    "is missing weight_scale",
                 )
                 assert s_raw is not None
                 exp_n = w_kn.shape[1]
                 _need(
                     s_raw.numel() == exp_n,
-                    f"FP8 weight_scale for {alias.source!r} has shape "
+                    f"weight_scale for {alias.source!r} ({w_kn.dtype}) has shape "
                     f"{tuple(s_raw.shape)} ({s_raw.numel()} elems), expected {exp_n}",
                 )
-                s_buf = s_raw.float().reshape(exp_n).contiguous()
+                s_vec = s_raw.float().reshape(exp_n).contiguous()
+                if w_kn.dtype == torch.float8_e4m3fn:
+                    s_buf = s_vec
+                else:
+                    # Dequantize per-channel int8 / non-e4m3 float8 linears
+                    # before `slice_alias_targets` so their scale is not dropped.
+                    w_kn = w_kn.float() * s_vec.reshape(1, exp_n)
             w_buf = w_kn.contiguous()
         else:
             w_buf = w
@@ -514,10 +521,26 @@ class VLLMWeightSource:
         )
 
     def read_model_param(self, decl: HFParamDecl, *, R: int, tp_rank: int) -> Any:
+        from vllm_torchtpu.megakernel.core.decls import VLLMAlias
         from vllm_torchtpu.megakernel.core.weights import slice_alias_targets
 
-        candidates = [al.source for al in decl.vllm_aliases] + [decl.hf_name]
-        for cand in candidates:
+        candidates: list[tuple[str, VLLMAlias]] = [
+            (al.source, al) for al in decl.vllm_aliases
+        ]
+        candidates.append(
+            (
+                decl.hf_name,
+                VLLMAlias(
+                    source=decl.hf_name,
+                    targets=(decl.name,),
+                    shard_axis=decl.transform.shard_axis,
+                    already_sharded=False,
+                    already_fp8=False,
+                    flipped=False,
+                ),
+            )
+        )
+        for cand, matched_alias in candidates:
             paths = (
                 (cand, cand.removeprefix("model."))
                 if cand.startswith("model.")
@@ -538,10 +561,10 @@ class VLLMWeightSource:
                     if self._dev is None:
                         self._dev = t.device
                         self._ops._dev = t.device
-                    if decl.vllm_aliases and decl.transform.shard_axis is not None:
+                    if decl.transform.shard_axis is not None:
                         res_slice = slice_alias_targets(
                             self._ops,
-                            decl.vllm_aliases[0],
+                            matched_alias,
                             t,
                             None,
                             (decl,),
@@ -623,6 +646,7 @@ def load_vllm_weights(
 
 
 __all__ = [
+    "KEEP_VLLM_LAYOUT_ATTR",
     "WEIGHT_FLIPPED_ATTR",
     "TorchArrayOps",
     "VLLMWeightSource",

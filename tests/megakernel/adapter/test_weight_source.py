@@ -46,6 +46,7 @@ from vllm_torchtpu.megakernel.adapter.weight_collector import (
     reshard_layer_experts_ep_to_tp,
 )
 from vllm_torchtpu.megakernel.adapter.weight_source import (
+    KEEP_VLLM_LAYOUT_ATTR,
     WEIGHT_FLIPPED_ATTR,
     TorchArrayOps,
     VLLMWeightSource,
@@ -453,9 +454,10 @@ def test_buffer_helpers_match_utils_and_owned_args() -> None:
         if isinstance(ws_test, ast.BoolOp) and isinstance(ws_test.op, ast.Or)
         else [ws_test]
     )
-    assert ast.dump(_outer_device_test(utils_fresh_fn)) in [
-        ast.dump(term) for term in ws_terms
-    ]
+    assert {ast.dump(term) for term in ws_terms} == {
+        ast.dump(_outer_device_test(utils_fresh_fn)),
+        ast.dump(ast.Name(id="force_tpu_op", ctx=ast.Load())),
+    }
 
     # 4. `_is_owned_buffer` matches `owned_args.is_owned` behaviorally across
     # owned tensors, views, slices, and Parameters wrapping slices.
@@ -492,7 +494,8 @@ def test_buffer_helpers_match_utils_and_owned_args() -> None:
 
 
 def test_weight_flipped_attr_matches_linear_common() -> None:
-    """`WEIGHT_FLIPPED_ATTR` stays equal to its owner in `linear_common.py`."""
+    """`WEIGHT_FLIPPED_ATTR` and `KEEP_VLLM_LAYOUT_ATTR` stay equal to their
+    owners in `linear_common.py`."""
     linear_common_path = (
         Path(ws_mod.__file__).parents[2] / "layers" / "adapter" / "linear_common.py"
     )
@@ -500,19 +503,54 @@ def test_weight_flipped_attr_matches_linear_common() -> None:
         linear_common_path.read_text(encoding="utf-8"),
         filename=str(linear_common_path),
     )
-    owner_val: str | None = None
+    owner_vals: dict[str, str] = {}
     for node in tree.body:
         if isinstance(node, ast.Assign):
             for target in node.targets:
                 if (
                     isinstance(target, ast.Name)
-                    and target.id == "WEIGHT_FLIPPED_ATTR"
+                    and target.id in ("WEIGHT_FLIPPED_ATTR", "KEEP_VLLM_LAYOUT_ATTR")
                     and isinstance(node.value, ast.Constant)
                     and isinstance(node.value.value, str)
                 ):
-                    owner_val = node.value.value
-    assert owner_val is not None
-    assert owner_val == WEIGHT_FLIPPED_ATTR
+                    owner_vals[target.id] = node.value.value
+    assert owner_vals == {
+        "WEIGHT_FLIPPED_ATTR": WEIGHT_FLIPPED_ATTR,
+        "KEEP_VLLM_LAYOUT_ATTR": KEEP_VLLM_LAYOUT_ATTR,
+    }
+
+
+def test_adapter_package_lazy_exports_weight_source_and_collector() -> None:
+    """Every weight-source and weight-collector lazy export resolves through
+    `vllm_torchtpu.megakernel.adapter` and is listed in `__all__`."""
+    import vllm_torchtpu.megakernel.adapter as adapter_pkg
+
+    expected_ws = frozenset(
+        {
+            "KEEP_VLLM_LAYOUT_ATTR",
+            "TorchArrayOps",
+            "VLLMWeightSource",
+            "WEIGHT_FLIPPED_ATTR",
+            "get_routed_experts",
+            "load_vllm_weights",
+        }
+    )
+    expected_wc = frozenset(
+        {
+            "apply_tp_moe_flags",
+            "extract_ecopy_layer",
+            "reshard_experts_ep_to_tp_local",
+            "reshard_layer_experts_ep_to_tp",
+        }
+    )
+    assert expected_ws == adapter_pkg._WEIGHT_SOURCE_EXPORTS
+    assert expected_wc == adapter_pkg._COLLECTOR_EXPORTS
+    for name in sorted(expected_ws):
+        assert name in adapter_pkg.__all__
+        assert getattr(adapter_pkg, name) is getattr(ws_mod, name)
+    for name in sorted(expected_wc):
+        assert name in adapter_pkg.__all__
+        assert getattr(adapter_pkg, name) is getattr(wc_mod, name)
 
 
 def test_torch_array_ops_matches_jax_array_ops_bitwise() -> None:
@@ -650,6 +688,156 @@ def test_orient_2d_kn_square_orientation() -> None:
         _orient_2d_kn(w_rect, None, "rect", {8}, {8})
 
 
+def test_keep_vllm_layout_attr_disambiguates_square_gdn_projection() -> None:
+    """Square 2D projections with `KEEP_VLLM_LAYOUT_ATTR=True` (and unset
+    `WEIGHT_FLIPPED_ATTR`, as GDN `in_proj_qkvz` sets) transpose `[N, K] -> [K, N]`."""
+    d = 64
+    w_nk = (
+        torch.arange(d * d, dtype=torch.int32)
+        .remainder(120)
+        .add(1)
+        .to(torch.uint8)
+        .reshape(d, d)
+        .view(torch.float8_e4m3fn)
+    )
+    scale = torch.linspace(0.5, 2.0, d, dtype=torch.float32).reshape(d, 1)
+    assert not torch.equal(
+        w_nk.view(torch.uint8), w_nk.T.contiguous().view(torch.uint8)
+    )
+
+    w_decl = HFParamDecl("in_proj_qkvz", "in_proj_qkvz", (d, d), jnp.float8_e4m3fn)
+    s_decl = HFParamDecl(
+        "in_proj_qkvz_s",
+        "in_proj_qkvz_s",
+        (d,),
+        jnp.float32,
+        transform=ParamTransform(scale_for="in_proj_qkvz"),
+    )
+    mod_alias = VLLMAlias(
+        "linear_attn.in_proj_qkvz",
+        ("in_proj_qkvz",),
+        scale_targets=("in_proj_qkvz_s",),
+    )
+
+    # 1. Module alias with `KEEP_VLLM_LAYOUT_ATTR=True` and no `WEIGHT_FLIPPED_ATTR`.
+    proj = SimpleNamespace(weight=_param(w_nk.clone()), weight_scale=_param(scale))
+    setattr(proj, KEEP_VLLM_LAYOUT_ATTR, True)
+    src = VLLMWeightSource.from_layers(
+        [SimpleNamespace(linear_attn=SimpleNamespace(in_proj_qkvz=proj))]
+    )
+    got = src.resolve_alias(
+        0, 0, mod_alias, (w_decl,), {"in_proj_qkvz_s": s_decl}, R=1, tp_rank=0
+    )
+    assert torch.equal(
+        got["in_proj_qkvz"].view(torch.uint8),
+        w_nk.transpose(0, 1).contiguous().view(torch.uint8),
+    )
+    assert torch.equal(got["in_proj_qkvz_s"], scale.reshape(d))
+
+    # 2. Direct-tensor alias inherits `KEEP_VLLM_LAYOUT_ATTR=True` from parent.
+    direct_alias = VLLMAlias(
+        "linear_attn.in_proj_qkvz.weight",
+        ("in_proj_qkvz",),
+        scale_targets=("in_proj_qkvz_s",),
+        scale_source="linear_attn.in_proj_qkvz.weight_scale",
+        flipped=True,
+    )
+    got_direct = src.resolve_alias(
+        0, 0, direct_alias, (w_decl,), {"in_proj_qkvz_s": s_decl}, R=1, tp_rank=0
+    )
+    assert torch.equal(
+        got_direct["in_proj_qkvz"].view(torch.uint8),
+        w_nk.transpose(0, 1).contiguous().view(torch.uint8),
+    )
+
+    # 3. Explicit `WEIGHT_FLIPPED_ATTR=True` beats `KEEP_VLLM_LAYOUT_ATTR`.
+    setattr(proj, WEIGHT_FLIPPED_ATTR, True)
+    got_flipped = src.resolve_alias(
+        0, 0, mod_alias, (w_decl,), {"in_proj_qkvz_s": s_decl}, R=1, tp_rank=0
+    )
+    assert torch.equal(
+        got_flipped["in_proj_qkvz"].view(torch.uint8), w_nk.view(torch.uint8)
+    )
+
+    # 4. Neither marker set raises an ambiguity error on square weights.
+    plain_proj = SimpleNamespace(
+        weight=_param(w_nk.clone()), weight_scale=_param(scale)
+    )
+    plain_src = VLLMWeightSource.from_layers(
+        [SimpleNamespace(linear_attn=SimpleNamespace(in_proj_qkvz=plain_proj))]
+    )
+    with pytest.raises(ValueError, match="Ambiguous square weight shape"):
+        plain_src.resolve_alias(
+            0, 0, mod_alias, (w_decl,), {"in_proj_qkvz_s": s_decl}, R=1, tp_rank=0
+        )
+
+
+@pytest.mark.parametrize("q_dtype", [torch.int8, torch.float8_e5m2])
+def test_resolve_alias_dequantizes_scaled_non_e4m3_2d_linears(
+    q_dtype: torch.dtype,
+) -> None:
+    """Per-channel scaled `int8` / `float8_e5m2` 2D linears apply `weight_scale`
+    before `slice_alias_targets` instead of dropping it, and reject missing or
+    blockwise scales."""
+    k, n = 8, 12
+    raw_vals = torch.linspace(-12.0, 12.0, k * n, dtype=torch.float32).reshape(k, n)
+    w_q = raw_vals.to(q_dtype)
+    scale = torch.linspace(0.05, 0.35, n, dtype=torch.float32)
+    deq_f32 = w_q.float() * scale.reshape(1, n)
+
+    proj = SimpleNamespace(weight=_param(w_q), weight_scale=_param(scale.reshape(n, 1)))
+    setattr(proj, WEIGHT_FLIPPED_ATTR, True)
+    src = VLLMWeightSource.from_layers([SimpleNamespace(proj=proj)])
+
+    # 1. `bf16` target (e.g. `weight_dtypes={...: "bf16"}`): exact dequantized values.
+    decl_bf16 = HFParamDecl("p", "p", (k, n), jnp.bfloat16)
+    alias_fp8_flag = VLLMAlias("proj", ("p",), already_fp8=True)
+    got_bf16 = src.resolve_alias(0, 0, alias_fp8_flag, (decl_bf16,), {}, R=1, tp_rank=0)
+    want_bf16 = deq_f32.to(torch.bfloat16)
+    assert torch.equal(got_bf16["p"], want_bf16)
+    assert not torch.equal(got_bf16["p"], w_q.to(torch.bfloat16))
+
+    # 2. `already_fp8=False` with FP8 target (e.g. `in_proj_ba` requantized):
+    #    requantizes the dequantized float32 values rather than raw quantized codes.
+    decl_fp8 = HFParamDecl("p", "p", (k, n), jnp.float8_e4m3fn)
+    decl_s = HFParamDecl(
+        "p_s", "p_s", (n,), jnp.float32, transform=ParamTransform(scale_for="p")
+    )
+    alias_requant = VLLMAlias("proj", ("p",), scale_targets=("p_s",), already_fp8=False)
+    got_rq = src.resolve_alias(
+        0, 0, alias_requant, (decl_fp8,), {"p_s": decl_s}, R=1, tp_rank=0
+    )
+    want_wq, want_sq = TorchArrayOps().quantize_fp8(deq_f32)
+    assert torch.equal(got_rq["p"].view(torch.uint8), want_wq.view(torch.uint8))
+    assert torch.equal(got_rq["p_s"], want_sq)
+
+    # 3. `already_fp8=True` with FP8 target rejects non-e4m3 instead of dropping scale.
+    alias_e4m3 = VLLMAlias("proj", ("p",), scale_targets=("p_s",), already_fp8=True)
+    with pytest.raises(ValueError, match="declared already_fp8=True, got is_fp8=False"):
+        src.resolve_alias(
+            0, 0, alias_e4m3, (decl_fp8,), {"p_s": decl_s}, R=1, tp_rank=0
+        )
+
+    # 4. Missing scale raises.
+    proj_no_scale = SimpleNamespace(weight=_param(w_q))
+    setattr(proj_no_scale, WEIGHT_FLIPPED_ATTR, True)
+    src_no_scale = VLLMWeightSource.from_layers([SimpleNamespace(proj=proj_no_scale)])
+    with pytest.raises(ValueError, match="missing weight_scale"):
+        src_no_scale.resolve_alias(
+            0, 0, alias_fp8_flag, (decl_bf16,), {}, R=1, tp_rank=0
+        )
+
+    # 5. Blockwise (non-per-channel) scale raises.
+    proj_blk = SimpleNamespace(
+        weight=_param(w_q),
+        weight_scale=_param(torch.ones((1, 2, 1, n), dtype=torch.float32)),
+    )
+    setattr(proj_blk, WEIGHT_FLIPPED_ATTR, True)
+    src_blk = VLLMWeightSource.from_layers([SimpleNamespace(proj=proj_blk)])
+    with pytest.raises(ValueError, match=f"weight_scale for 'proj'.*expected {n}"):
+        src_blk.resolve_alias(0, 0, alias_fp8_flag, (decl_bf16,), {}, R=1, tp_rank=0)
+
+
 def test_find_backbone_wrappers() -> None:
     """Verify `find_backbone` locates `(layers, norm)` across nested vLLM wrappers."""
     inner = SimpleNamespace(layers=[1], norm=object())
@@ -756,11 +944,13 @@ def test_reshard_layer_experts_ep_to_tp() -> None:
         assert not mlp.experts.w13_weight.data._is_view()
         assert not mlp.experts.w2_weight.data._is_view()
         assert mlp.experts.moe_config.use_ep is False
+        assert mlp.experts.moe_config.is_sequence_parallel is True
         assert mlp.experts.moe_config.moe_parallel_config.tp_size == 2
         assert mlp.experts.moe_config.moe_parallel_config.tp_rank == tp_rank
         assert mlp.experts.moe_config.moe_parallel_config.ep_size == 1
         assert mlp.experts.moe_config.moe_parallel_config.ep_rank == 0
-        assert mlp.experts.moe_config.moe_parallel_config.sp_size == 1
+        assert mlp.experts.moe_config.moe_parallel_config.sp_size == 2
+        assert mlp.experts.moe_config.moe_parallel_config.is_sequence_parallel is True
 
     # R=1 needs no all_gather_fn.
     ex_r1 = ExecSpec(
@@ -840,12 +1030,12 @@ def test_apply_tp_moe_flags_clears_ep_ops_fails_fast_and_forwards_prebuild() -> 
     apply_tp_moe_flags(runner, prebuild_moe_fn=lambda **kw: calls.append(kw))
 
     assert runner.moe_config.use_ep is False
-    assert runner.moe_config.is_sequence_parallel is False
+    assert runner.moe_config.is_sequence_parallel is True
     assert runner.moe_config.moe_parallel_config.tp_size == 4
     assert runner.moe_config.moe_parallel_config.tp_rank == 2
     assert runner.moe_config.moe_parallel_config.ep_size == 1
     assert runner.moe_config.moe_parallel_config.ep_rank == 0
-    assert runner.moe_config.moe_parallel_config.sp_size == 1
+    assert runner.moe_config.moe_parallel_config.sp_size == 2
     assert runner._experts_start is None
     assert runner._expert_map is None
     assert runner.expert_mask is None
@@ -957,18 +1147,193 @@ def test_reshard_layer_experts_rejects_bad_dtypes_and_bf16_scales() -> None:
     with pytest.raises(ValueError, match="bfloat16 experts must not carry w13_weight"):
         reshard_layer_experts_ep_to_tp(mlp_bf16_scaled, **kw)
 
-    # `I % R != 0` raises in `reshard_experts_ep_to_tp_local`.
-    g_bad = replace(g_tp, I=129)
-    with pytest.raises(ValueError, match="must be divisible by R"):
+    # `I % 128 != 0`, `I % R != 0`, `(I // R) % 128 != 0`, `tp_rank`, EP shapes,
+    # and scale shapes raise before any mutation.
+    g_unaligned = replace(g_tp, I=192)
+    with pytest.raises(ValueError, match="positive multiple of 128"):
         wc_mod.reshard_experts_ep_to_tp_local(
-            _fp8(g.E, g.H, 2 * 129),
-            _fp8(g.E, 129, g.H),
+            _fp8(g.E, g.H, 2 * 192),
+            _fp8(g.E, 192, g.H),
             None,
             None,
             0,
-            g_bad,
+            g_unaligned,
             ex_ep,
         )
+
+    ex_r3 = ExecSpec(
+        R=3, B=4, T=1, ctx=256, stack_e=False, tiles=TINY_TILES, interpret=True
+    )
+    with pytest.raises(ValueError, match="must be divisible by R=3"):
+        wc_mod.reshard_experts_ep_to_tp_local(
+            _fp8(g.E, g.H, 2 * g.I),
+            _fp8(g.E, g.I, g.H),
+            None,
+            None,
+            0,
+            g_tp,
+            ex_r3,
+        )
+
+    # `I=1024, R=16` -> `I // R = 64` (fails gmm_v2 128-lane fused-act constraint).
+    g_1024 = replace(g_tp, I=1024)
+    ex_r16 = ExecSpec(
+        R=16, B=4, T=1, ctx=256, stack_e=False, tiles=TINY_TILES, interpret=True
+    )
+    with pytest.raises(ValueError, match="I // R = 64.*multiple of 128"):
+        wc_mod.reshard_experts_ep_to_tp_local(
+            _fp8(g.E, g.H, 2 * 1024),
+            _fp8(g.E, 1024, g.H),
+            None,
+            None,
+            0,
+            g_1024,
+            ex_r16,
+        )
+
+    for bad_rank in (-1, ex_ep.R):
+        with pytest.raises(ValueError, match=f"tp_rank={bad_rank} must be in"):
+            wc_mod.reshard_experts_ep_to_tp_local(
+                _fp8(g.E, g.H, 2 * g.I),
+                _fp8(g.E, g.I, g.H),
+                None,
+                None,
+                bad_rank,
+                g_tp,
+                ex_ep,
+            )
+
+    with pytest.raises(ValueError, match=r"EP w13 has shape"):
+        wc_mod.reshard_experts_ep_to_tp_local(
+            _fp8(g.E, g.H, 2 * g.I + 128),
+            _fp8(g.E, g.I, g.H),
+            None,
+            None,
+            0,
+            g_tp,
+            ex_ep,
+        )
+    with pytest.raises(ValueError, match=r"EP w2 has shape"):
+        wc_mod.reshard_experts_ep_to_tp_local(
+            _fp8(g.E, g.H, 2 * g.I),
+            _fp8(g.E, g.I + 128, g.H),
+            None,
+            None,
+            0,
+            g_tp,
+            ex_ep,
+        )
+    with pytest.raises(ValueError, match="Expert scale for 's13_all'"):
+        wc_mod.reshard_experts_ep_to_tp_local(
+            _fp8(g.E, g.H, 2 * g.I),
+            _fp8(g.E, g.I, g.H),
+            torch.ones((g.E, 1, 2 * g.I + 4), dtype=torch.float32),
+            torch.ones((g.E, 1, g.H), dtype=torch.float32),
+            0,
+            g_tp,
+            ex_ep,
+        )
+
+
+def test_reshard_layer_experts_validates_before_all_gather_or_mutation() -> None:
+    """`reshard_layer_experts_ep_to_tp` rejects bad `tp_rank`, unaligned `I` /
+    `I // R`, and padded/wrong EP shapes before calling `all_gather_fn` or
+    mutating `experts`."""
+    g_ep, ex_ep = _ep_geom(), _exec()
+    g_tp = replace(g_ep, moe_tp=True, e_slots=0)
+    er = g_ep.ER(ex_ep.R)
+    gather_called = False
+
+    def _forbid_gather(t: torch.Tensor) -> torch.Tensor:
+        nonlocal gather_called
+        gather_called = True
+        return torch.cat([t, t], dim=0)
+
+    def _make_mlp(
+        *,
+        w13_shape: tuple[int, ...] | None = None,
+        w2_shape: tuple[int, ...] | None = None,
+    ) -> Any:
+        mlp = _synth_backbone(g_ep, ex_ep).layers[0].mlp
+        mlp.experts.moe_config = SimpleNamespace(
+            use_ep=True,
+            moe_parallel_config=SimpleNamespace(
+                use_ep=True, ep_size=2, ep_rank=0, tp_size=1, tp_rank=0, sp_size=1
+            ),
+        )
+        if w13_shape is not None:
+            mlp.experts.w13_weight = _param(
+                torch.zeros(w13_shape, dtype=torch.bfloat16)
+            )
+            delattr(mlp.experts, "w13_weight_scale")
+        if w2_shape is not None:
+            mlp.experts.w2_weight = _param(torch.zeros(w2_shape, dtype=torch.bfloat16))
+            delattr(mlp.experts, "w2_weight_scale")
+        return mlp
+
+    cases: list[tuple[Any, int, Any, ExecSpec, str]] = [
+        (_make_mlp(), -1, g_tp, ex_ep, r"tp_rank=-1 must be in"),
+        (_make_mlp(), 2, g_tp, ex_ep, r"tp_rank=2 must be in"),
+        # Unaligned BF16 `I=192` with 128-lane padded `w13` (`2 * 256` width).
+        (
+            _make_mlp(w13_shape=(er, g_ep.H, 512), w2_shape=(er, 256, g_ep.H)),
+            0,
+            replace(g_tp, I=192),
+            ex_ep,
+            r"positive multiple of 128",
+        ),
+        # `I=1024, R=16` -> `I // R = 64` fails 128-lane fused-activation GMM.
+        (
+            _make_mlp(w13_shape=(8, g_ep.H, 2048), w2_shape=(8, 1024, g_ep.H)),
+            0,
+            replace(g_tp, I=1024),
+            ExecSpec(
+                R=16, B=4, T=1, ctx=256, stack_e=False, tiles=TINY_TILES, interpret=True
+            ),
+            r"I // R = 64.*multiple of 128",
+        ),
+        # Too few experts (`er - 1 < er`).
+        (
+            _make_mlp(
+                w13_shape=(er - 1, g_ep.H, 2 * g_ep.I), w2_shape=(er, g_ep.I, g_ep.H)
+            ),
+            0,
+            g_tp,
+            ex_ep,
+            rf"EP w13 has shape .* expected \(>={er},",
+        ),
+        # Wrong `w13` trailing dim (e.g. extra padding columns).
+        (
+            _make_mlp(
+                w13_shape=(er, g_ep.H, 2 * g_ep.I + 256), w2_shape=(er, g_ep.I, g_ep.H)
+            ),
+            0,
+            g_tp,
+            ex_ep,
+            r"EP w13 has shape",
+        ),
+        # Wrong `w2` shape.
+        (
+            _make_mlp(
+                w13_shape=(er, g_ep.H, 2 * g_ep.I), w2_shape=(er, g_ep.I, g_ep.H + 16)
+            ),
+            0,
+            g_tp,
+            ex_ep,
+            r"EP w2 has shape",
+        ),
+    ]
+    for mlp, rank, geom, ex, match in cases:
+        w13_before = mlp.experts.w13_weight
+        w2_before = mlp.experts.w2_weight
+        with pytest.raises(ValueError, match=match):
+            reshard_layer_experts_ep_to_tp(
+                mlp, tp_rank=rank, g=geom, ex=ex, all_gather_fn=_forbid_gather
+            )
+        assert not gather_called
+        assert mlp.experts.w13_weight is w13_before
+        assert mlp.experts.w2_weight is w2_before
+        assert mlp.experts.moe_config.use_ep is True
 
 
 def test_load_vllm_weights_does_not_touch_jax_devices(
@@ -1168,6 +1533,8 @@ def test_expert_alias_requires_per_channel_scale(shape: tuple[int, ...]) -> None
             "owned base buffer",
         ),
         (_param(_fp8(3, 3, 4)[:2]), "owned base buffer"),
+        (torch.ones((3, 3, 4), dtype=torch.bfloat16)[:2], "owned base buffer"),
+        (_param(torch.ones((3, 3, 4), dtype=torch.bfloat16)[:2]), "owned base buffer"),
         (_param(torch.ones(2, 3, 4)), "dtype"),
     ],
 )
@@ -1496,6 +1863,91 @@ def test_read_model_param_skips_non_tensor_candidate() -> None:
         src.read_model_param(missing_decl, R=1, tp_rank=0)
 
 
+def test_read_model_param_uses_matched_alias_and_hf_name_fallback() -> None:
+    """`read_model_param` passes the alias that actually matched (or an
+    unsharded `hf_name` alias) to `slice_alias_targets`."""
+    vocab, hidden, R = 64, 16, 2
+    full_emb = (
+        torch.arange(vocab * hidden, dtype=torch.int32)
+        .reshape(vocab, hidden)
+        .to(torch.bfloat16)
+    )
+    al_sharded = VLLMAlias(
+        "sharded_embed",
+        ("embed_tokens",),
+        shard_axis=0,
+        already_sharded=True,
+        already_fp8=False,
+    )
+    al_unsharded = VLLMAlias(
+        "unsharded_embed",
+        ("embed_tokens",),
+        shard_axis=0,
+        already_sharded=False,
+        already_fp8=False,
+    )
+
+    # 1. Alias 0 is `already_sharded=True` (absent); alias 1 is `already_sharded=False`
+    #    (present, full unsharded tensor) -> slices per `tp_rank`.
+    decl_sh_first = HFParamDecl(
+        "embed_tokens",
+        "model.embed_tokens.weight",
+        (vocab, hidden),
+        jnp.bfloat16,
+        transform=ParamTransform(shard_axis=0),
+        vllm_aliases=(al_sharded, al_unsharded),
+    )
+    bb_second = SimpleNamespace(
+        layers=[], unsharded_embed=SimpleNamespace(weight=_param(full_emb))
+    )
+    src_second = VLLMWeightSource(bb_second, None)
+    assert torch.equal(
+        src_second.read_model_param(decl_sh_first, R=R, tp_rank=0), full_emb[:32]
+    )
+    assert torch.equal(
+        src_second.read_model_param(decl_sh_first, R=R, tp_rank=1), full_emb[32:]
+    )
+
+    # 2. Alias 0 is `already_sharded=False` (absent); alias 1 is `already_sharded=True`
+    #    (present, already-sharded tensor) -> returns shard without double-slicing.
+    decl_unsh_first = HFParamDecl(
+        "embed_tokens",
+        "model.embed_tokens.weight",
+        (vocab, hidden),
+        jnp.bfloat16,
+        transform=ParamTransform(shard_axis=0),
+        vllm_aliases=(al_unsharded, al_sharded),
+    )
+    rank1_shard = full_emb[32:].clone()
+    bb_sh_second = SimpleNamespace(
+        layers=[], sharded_embed=SimpleNamespace(weight=_param(rank1_shard))
+    )
+    got_sh_second = VLLMWeightSource(bb_sh_second, None).read_model_param(
+        decl_unsh_first, R=R, tp_rank=1
+    )
+    assert torch.equal(got_sh_second, rank1_shard)
+
+    # 3. `decl.hf_name` fallback uses an unsharded alias even when alias 0 was
+    #    `already_sharded=True` (and also when `vllm_aliases` is empty).
+    bb_hf = SimpleNamespace(
+        layers=[], embed_tokens=SimpleNamespace(weight=_param(full_emb))
+    )
+    src_hf = VLLMWeightSource(bb_hf, None)
+    assert torch.equal(
+        src_hf.read_model_param(decl_sh_first, R=R, tp_rank=1), full_emb[32:]
+    )
+    decl_no_aliases = HFParamDecl(
+        "embed_tokens",
+        "model.embed_tokens.weight",
+        (vocab, hidden),
+        jnp.bfloat16,
+        transform=ParamTransform(shard_axis=0),
+    )
+    assert torch.equal(
+        src_hf.read_model_param(decl_no_aliases, R=R, tp_rank=1), full_emb[32:]
+    )
+
+
 def test_weight_source_and_collector_have_no_vllm_imports() -> None:
     """Verify `weight_collector` and `weight_source` are framework-portable.
 
@@ -1526,9 +1978,16 @@ def test_weight_source_and_collector_have_no_vllm_imports() -> None:
                             f"{path.name} has disallowed from-import {mod_name!r}"
                         )
                 elif node.level == 2:
-                    assert mod_name.split(".")[0] in ("core", "adapter"), (
-                        f"{path.name} has disallowed relative import ..{mod_name}"
-                    )
+                    if mod_name:
+                        assert mod_name.split(".")[0] in ("core", "adapter"), (
+                            f"{path.name} has disallowed relative import ..{mod_name}"
+                        )
+                    else:
+                        for alias in node.names:
+                            assert alias.name in ("core", "adapter"), (
+                                f"{path.name} has disallowed relative import "
+                                f"from .. import {alias.name}"
+                            )
                 elif node.level > 2:
                     raise AssertionError(
                         f"{path.name} has relative import escaping megakernel: "
