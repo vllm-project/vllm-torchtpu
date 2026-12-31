@@ -15,6 +15,7 @@
 `SharedFeatures.moe_gmm_module`) and the exchange's step-sized one-hot
 threshold (`ops/exchange_gmm.py`)."""
 
+import functools
 import types
 
 import jax
@@ -24,6 +25,7 @@ import pytest
 from jax.experimental.pallas import tpu as pltpu
 
 import vllm_torchtpu.envs as envs
+from vllm_torchtpu.layers.core import fused_moe_gmm
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
     fused_moe_func,
     quantize_to_native_fp4_kmajor,
@@ -110,6 +112,173 @@ def test_gmm_wrapper_passes_the_weight_lookahead(monkeypatch, lookahead):
     assert seen == [lookahead]
 
 
+@pytest.mark.parametrize(
+    "weight_dtype", [jnp.float4_e2m1fn, jnp.float8_e4m3fn, jnp.int8, jnp.bfloat16]
+)
+def test_gmm_wrapper_keeps_bf16_activations(monkeypatch, weight_dtype):
+    """Every expert gmm_v2 call takes bf16 activations, whatever the weights."""
+    seen = []
+    monkeypatch.setattr(
+        gmm, "gmm_v2", lambda **kwargs: seen.append(kwargs["maybe_quantize_lhs"])
+    )
+    gmm.gmm_wrapper(
+        jnp.zeros((8, 256), jnp.bfloat16),
+        jnp.zeros((2, 256, 256), weight_dtype),
+        jnp.ones((2, 1, 1, 256), jnp.float32),
+        None,
+        jnp.zeros((2,), jnp.int32),
+        jnp.zeros((1,), jnp.int32),
+    )
+    assert seen == [False]
+
+
+def test_exchange_expert_kernel_keeps_bf16_activations(monkeypatch):
+    """The exchange's fused expert kernel and its admission take bf16
+    activations for fp8 experts."""
+    seen = []
+    monkeypatch.setattr(
+        exchange_gmm,
+        "mlp_unsupported_reason",
+        lambda *args, **kwargs: seen.append(
+            ("admission", kwargs["maybe_quantize_lhs"])
+        ),
+    )
+    monkeypatch.setattr(
+        exchange_gmm,
+        "gmm_v2_mlp_scatter",
+        lambda *args, **kwargs: seen.append(("kernel", kwargs["maybe_quantize_lhs"])),
+    )
+    monkeypatch.setattr(fused_moe_gmm, "_DENSE_EXPERT_THRESHOLD", 0)
+    experts, hidden, inter, rows = 2, 4096, 512, 16
+    fp8 = jnp.float8_e4m3fn
+    w1 = jnp.zeros((experts, hidden, 2 * inter), fp8)
+    w2 = jnp.zeros((experts, inter, hidden), fp8)
+    s1 = jnp.ones((experts, hidden // 256, 1, 2 * inter), jnp.float32)
+    s2 = jnp.ones((experts, inter // 256, 1, hidden), jnp.float32)
+    x = jnp.zeros((rows, hidden), jnp.bfloat16)
+    assert exchange_gmm.scatter_moe_supported(
+        x,
+        w1,
+        w2,
+        s1,
+        s2,
+        num_routes=rows,
+        max_local_routes=rows,
+        activation="silu",
+        use_sparse_core=True,
+        onehot_moe_permute_threshold=rows,
+    )
+    ids = jnp.zeros((rows,), jnp.int32)
+    exchange_gmm.fused_moe_scatter_planned.__wrapped__(
+        x,
+        w1,
+        w2,
+        s1,
+        s2,
+        ids,
+        jnp.array([rows, 0], jnp.int32),
+        ids,
+        ids,
+        jnp.zeros((1,), jnp.int32),
+        jnp.zeros((1,), jnp.int32),
+        activation="silu",
+        num_recv_rows=rows,
+        axis="dp",
+        num_members=2,
+        collective_id=2,
+    )
+    assert seen == [("admission", False), ("kernel", False)]
+
+
+def _record_gmm_kernels(monkeypatch, *, fused_expert_mlp):
+    """Replaces the profile's expert kernels (gmm_v2, gmm_v2_mlp) and the
+    fused kernel's admission with stand-ins that record each call's kernel
+    and ``maybe_quantize_lhs``, with TPU_MOE_FUSED_EXPERT_MLP as
+    ``fused_expert_mlp``; the admission takes every step."""
+    calls = []
+    monkeypatch.setattr(gmm, "_FUSED_EXPERT_MLP", fused_expert_mlp)
+
+    def gmm_v2(*, lhs, rhs, fuse_act=None, preferred_element_type=None, **kwargs):
+        calls.append(("gmm_v2", kwargs["maybe_quantize_lhs"]))
+        cols = rhs.shape[-1] // 2 if fuse_act else rhs.shape[-1]
+        return jnp.zeros((lhs.shape[0], cols), preferred_element_type or lhs.dtype)
+
+    def gmm_v2_mlp(x, w1, w2, *args, **kwargs):
+        calls.append(("gmm_v2_mlp", kwargs["maybe_quantize_lhs"]))
+        return jnp.zeros((x.shape[0], w2.shape[-1]), x.dtype)
+
+    def mlp_unsupported_reason(*args, **kwargs):
+        calls.append(("admission", kwargs["maybe_quantize_lhs"]))
+
+    monkeypatch.setattr(gmm, "gmm_v2", gmm_v2)
+    monkeypatch.setattr(gmm, "gmm_v2_mlp", gmm_v2_mlp)
+    monkeypatch.setattr(gmm, "mlp_unsupported_reason", mlp_unsupported_reason)
+    monkeypatch.setattr(fused_moe_gmm, "_DENSE_EXPERT_THRESHOLD", 0)
+    return calls
+
+
+@pytest.mark.parametrize(
+    "path, num_tokens, fused_expert_mlp, kernels",
+    [
+        # A decode step: one fused kernel, or two gmm_v2 kernels without it.
+        ("grouped", 96, True, ["admission", "gmm_v2_mlp"]),
+        ("grouped", 96, False, ["gmm_v2", "gmm_v2"]),
+        # A prefill chunk past the fused kernel's row cap: two gmm_v2 kernels.
+        ("grouped", 1024, True, ["gmm_v2", "gmm_v2"]),
+        # The exchange's local MoE (one-hot permute over its local routes).
+        ("local_routes", 96, True, ["admission", "gmm_v2_mlp"]),
+        ("local_routes", 96, False, ["gmm_v2", "gmm_v2"]),
+    ],
+)
+def test_fp8_expert_gmms_keep_bf16_activations(
+    monkeypatch, path, num_tokens, fused_expert_mlp, kernels
+):
+    """FP8 experts with 256-row scale blocks take bf16 activations on every
+    expert GMM path of the profile: decode steps with and without the fused
+    kernel, prefill chunks past its row cap, and the exchange's local MoE."""
+    calls = _record_gmm_kernels(monkeypatch, fused_expert_mlp=fused_expert_mlp)
+    experts, hidden, inter, topk = 8, 512, 256, 8
+    fp8 = jnp.float8_e4m3fn
+    w1 = jax.ShapeDtypeStruct((experts, hidden, 2 * inter), fp8)
+    w2 = jax.ShapeDtypeStruct((experts, inter, hidden), fp8)
+    s1 = jax.ShapeDtypeStruct((experts, hidden // 256, 1, 2 * inter), jnp.float32)
+    s2 = jax.ShapeDtypeStruct((experts, inter // 256, 1, hidden), jnp.float32)
+    x = jax.ShapeDtypeStruct((num_tokens, hidden), jnp.bfloat16)
+    weights = jax.ShapeDtypeStruct((num_tokens, topk), jnp.bfloat16)
+    ids = jax.ShapeDtypeStruct((num_tokens, topk), jnp.int32)
+    if path == "grouped":
+        run = functools.partial(
+            fused_moe_func.__wrapped__,
+            topk=topk,
+            activation="silu",
+            use_ep=False,
+            use_sparse_core=False,
+            moe_gmm_module=gmm.__name__,
+        )
+        jax.eval_shape(
+            lambda *a: run(*a[:5], None, None, *a[5:]), x, w1, w2, s1, s2, weights, ids
+        )
+    else:
+        run = functools.partial(
+            exchange_gmm.onehot_moe_local_routes,
+            max_local_routes=num_tokens * topk,
+            padded_hidden_size=hidden,
+            activation="silu",
+        )
+        jax.eval_shape(
+            lambda *a: run(a[0], a[1], a[3], None, a[2], a[4], None, *a[5:]),
+            x,
+            w1,
+            w2,
+            s1,
+            s2,
+            weights,
+            ids,
+        )
+    assert [kernel for kernel, _ in calls] == kernels
+    assert all(quantize is False for _, quantize in calls)
+
+
 def _record_expert_mlp_kernels(
     monkeypatch, reason=None, enabled=True, real_admission=False
 ):
@@ -127,7 +296,7 @@ def _record_expert_mlp_kernels(
 
     def gmm_v2_mlp(x, w1, w2, group_sizes, w1_scale, w2_scale, offset, **kwargs):
         calls.append(("gmm_v2_mlp", x.shape, kwargs["fuse_act"], offset.shape))
-        assert kwargs["maybe_quantize_lhs"] is False  # fp4 weights
+        assert kwargs["maybe_quantize_lhs"] is False
         return jnp.zeros((x.shape[0], w2.shape[-1]), x.dtype)
 
     monkeypatch.setattr(gmm, "gmm_wrapper", gmm_wrapper)
@@ -267,10 +436,10 @@ def _fp8_capable_tpu_info(monkeypatch):
     "inputs, reason",
     [
         pytest.param({}, None, id="fp4"),
-        # The two calls quantize fp8 weights' activations to fp8 on this chip.
+        # bf16 activations: the fused kernel takes fp8 weights too.
         pytest.param(
             dict(w1_dtype=jnp.float8_e4m3fn, w2_dtype=jnp.float8_e4m3fn),
-            "gate/up activations quantize to float8_e4m3fn",
+            None,
             id="fp8",
         ),
         pytest.param(dict(with_w2_bias=True), "expert biases", id="w2_bias"),
@@ -288,9 +457,10 @@ def _fp8_capable_tpu_info(monkeypatch):
     ],
 )
 def test_expert_mlp_admission_on_an_fp8_chip(monkeypatch, inputs, reason):
-    """`expert_mlp` with the real `mlp_unsupported_reason`: it passes the
-    activation quantization of the two calls and the packed dtype, and refuses
-    a down-projection bias on its own."""
+    """`expert_mlp` with the real `mlp_unsupported_reason` on a chip whose
+    gmm_v2 would quantize fp8 weights' activations: it asks for bf16
+    activations and passes the packed dtype, and refuses a down-projection
+    bias on its own."""
     _fp8_capable_tpu_info(monkeypatch)
     calls, logs = _record_expert_mlp_kernels(monkeypatch, real_admission=True)
     assert _expert_mlp_call(64, **inputs).shape == (64, 256)

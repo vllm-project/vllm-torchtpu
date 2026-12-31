@@ -121,7 +121,7 @@ shared code runs main's paths.
 | Feature | Served by | What it turns on |
 | --- | --- | --- |
 | `moe_exchange_module` | `experimental/ops/exchange.py` | The ragged all-to-all MoE exchange under DP + EP (`TPU_MOE_RAGGED_A2A`) |
-| `moe_gmm_module` | `experimental/ops/gmm.py` (on `experimental/kernels/gmm_v2.py`) | The fused expert MLP and the expert weight lookahead (`TPU_MOE_FUSED_EXPERT_MLP`, `TPU_MOE_GMM_WEIGHT_LOOKAHEAD`) |
+| `moe_gmm_module` | `experimental/ops/gmm.py` (on `experimental/kernels/gmm_v2.py`) | bf16 activations for every expert weight dtype, the fused expert MLP and the expert weight lookahead (`TPU_MOE_FUSED_EXPERT_MLP`, `TPU_MOE_GMM_WEIGHT_LOOKAHEAD`) |
 | `moe_router_topk_module` | `experimental/ops/router_topk.py` (on `experimental/kernels/router_topk.py`) | The softmax top-k router kernel (`TPU_MOE_ROUTER_SOFTMAX_TOPK`) |
 | `gdn_kernel_module` | `experimental/kernels/gdn/` | The GDN verify-window paths (`gdn_*` decode paths) |
 | `gdn_two_slot_ckpts` | `True` | Two GDN state blocks per request under speculative decoding |
