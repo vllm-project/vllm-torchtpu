@@ -8,7 +8,10 @@ groups with identical `FullAttentionManager` or `SlidingWindowManager`
 configuration, `kv_cache_spec`, scalar settings, and `block_pool`. On most
 decode steps, `remove_skipped_blocks`, `get_num_blocks_to_allocate`,
 `allocate_new_blocks`, and `cache_blocks` are no-ops for a running request, yet
-each twin group repeats the same Python manager call.
+each twin group repeats the same Python manager call. Because the shared replay
+dispatcher takes a per-leader state snapshot on every call, host microbenchmarks
+on vLLM v0.34.0 (B=128) break even at about 32 twin groups per class and are
+slower below that threshold.
 
 ## Design
 

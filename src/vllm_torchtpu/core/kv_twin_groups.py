@@ -75,18 +75,13 @@ def _class_key(m: Any, allowed_types: tuple[type, ...]) -> Any:
     return (type(m), type(spec), spec_key, id(m.block_pool), attrs)
 
 
-def eligible_twin_groups(
-    coordinator: Any,
-    *,
-    allowed_types: tuple[type, ...] | None = None,
-) -> list[tuple[int, list[int]]]:
+def eligible_twin_groups(coordinator: Any) -> list[tuple[int, list[int]]]:
     """Return ``[(leader_idx, [follower_idx, ...]), ...]`` for eligible
     FullAttention / SlidingWindow twin classes in ``coordinator``."""
     managers = list(coordinator.single_type_managers)
     if len(managers) < 2:
         return []
-    if allowed_types is None:
-        allowed_types = _default_allowed_manager_types()
+    allowed_types = _default_allowed_manager_types()
     classes: dict[Any, list[int]] = {}
     for idx, m in enumerate(managers):
         classes.setdefault(_class_key(m, allowed_types), []).append(idx)
@@ -95,11 +90,7 @@ def eligible_twin_groups(
     return groups
 
 
-def install(
-    coordinator: Any,
-    *,
-    allowed_types: tuple[type, ...] | None = None,
-) -> kv_coord_replay._Plan | None:
+def install(coordinator: Any) -> kv_coord_replay._Plan | None:
     """Install twin-group replay on ``coordinator`` via ``kv_coord_replay``."""
     managers = list(coordinator.single_type_managers)
     if len(managers) < 2:
@@ -108,7 +99,7 @@ def install(
             len(managers),
         )
         return None
-    groups = eligible_twin_groups(coordinator, allowed_types=allowed_types)
+    groups = eligible_twin_groups(coordinator)
     if not groups:
         logger.info(
             "KV twin groups: skipped (%d groups; no twins)",

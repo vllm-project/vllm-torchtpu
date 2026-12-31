@@ -337,8 +337,10 @@ def test_kv_twin_groups_scheduler_transitions_disabled_and_enabled(monkeypatch):
 
     monkeypatch.setattr(Scheduler, "__init__", fake_scheduler_init)
     kv_twin_groups.patch_scheduler_for_twins()
+    wrapped = Scheduler.__init__
     # Second call is a no-op (idempotent).
     kv_twin_groups.patch_scheduler_for_twins()
+    assert Scheduler.__init__ is wrapped
     assert Scheduler.__dict__.get("_tpu_twin_patch") is True
 
     # Transition 1: disabled -> enabled
@@ -618,3 +620,49 @@ def test_kv_twin_groups_allowlist_and_scalar_eligibility():
         single_type_managers=[_stub(FullAttentionManager, 0, pool_a)]
     )
     assert kv_twin_groups.install(single_coord) is None
+
+
+def test_kv_twin_groups_install_bailouts(monkeypatch):
+    """install() returns None and leaves coordinator unmutated when prefix
+    caching is off (KVCacheCoordinatorNoPrefixCache) or when upstream source
+    hashes mismatch."""
+    init_none_hash(sha256)
+    block_size = 16
+    config = KVCacheConfig(
+        num_blocks=64,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                [f"full_{i}"],
+                FullAttentionSpec(
+                    block_size=block_size,
+                    num_kv_heads=2,
+                    head_size=64,
+                    dtype=torch.bfloat16,
+                ),
+            )
+            for i in range(2)
+        ],
+    )
+
+    # 1. Non-Hybrid coordinator (prefix caching disabled).
+    no_pc_mgr = KVCacheManager(
+        kv_cache_config=config,
+        max_model_len=256,
+        scheduler_block_size=block_size,
+        hash_block_size=block_size,
+        enable_caching=False,
+    )
+    assert not isinstance(no_pc_mgr.coordinator, HybridKVCacheCoordinator)
+    assert kv_twin_groups.install(no_pc_mgr.coordinator) is None
+    assert kv_coord_replay._EXTRA_GROUPS_ATTR not in no_pc_mgr.coordinator.__dict__
+    assert kv_coord_replay._PLAN_ATTR not in no_pc_mgr.coordinator.__dict__
+
+    # 2. Hybrid coordinator with mismatched upstream source hashes.
+    hybrid_mgr = _make_full_swa_manager(block_size=block_size)
+    monkeypatch.setitem(
+        kv_coord_replay._UPSTREAM_SOURCES, "remove_skipped_blocks", "0" * 16
+    )
+    assert kv_twin_groups.install(hybrid_mgr.coordinator) is None
+    assert kv_coord_replay._EXTRA_GROUPS_ATTR not in hybrid_mgr.coordinator.__dict__
+    assert kv_coord_replay._PLAN_ATTR not in hybrid_mgr.coordinator.__dict__
