@@ -1331,8 +1331,11 @@ def make_gmm_configs(
         # Input quantization involves reading all elements in a block to compute
         # scale value. Since this operation is very memory intensive, we use a
         # block size that is small enough to minimize memory overhead but large
-        # enough to minimize compute overhead of quantization.
-        quant_block_size=512,
+        # enough to minimize compute overhead of quantization. A block never
+        # spans two rhs scale blocks: each block's product takes one rhs scale.
+        quant_block_size=(
+            min(512, block_size) if rhs_cfgs.should_dequantize_after_matmul else 512
+        ),
         dtype=lhs.dtype,
     )
 

@@ -510,6 +510,47 @@ def test_gmm_weight_quantized_block_larger_than_tile_k():
 
 
 @pytest.mark.tpu_test
+@pytest.mark.parametrize("weight_dtype", [jnp.float4_e2m1fn, jnp.float8_e4m3fn])
+def test_gmm_quantized_lhs_with_weight_blocks_below_its_block(weight_dtype):
+    """Quantized activations with 256-wide weight scale blocks: every weight
+    block's scale applies to its own rows of K (blocks alternate x1 / x64)."""
+    _require_tpu()
+
+    batch_size = 128
+    in_size = 2048
+    out_size = 512
+    num_groups = 16
+    block_size = 256
+    key_l, key_r = jax.random.split(jax.random.key(0))
+
+    lhs = jax.random.normal(key_l, (batch_size, in_size), jnp.float32)
+    rhs = jax.random.normal(key_r, (num_groups, in_size, out_size), jnp.float32)
+    gain = jnp.where((jnp.arange(in_size) // block_size) % 2 == 0, 1.0, 64.0)
+    rhs = (rhs * gain[None, :, None]).astype(jnp.bfloat16)
+    rhs_q, rhs_scale = quantize_tensor(rhs, weight_dtype, axis=1, block_size=block_size)
+    rhs_scale = jnp.expand_dims(rhs_scale, axis=2)
+    group_sizes = get_group_sizes(batch_size, num_groups)
+    group_offset = jnp.array(0, dtype=jnp.int32)
+    lhs = lhs.astype(jnp.bfloat16)
+
+    expected = reference_gmm(
+        lhs, rhs_q, group_sizes, rhs_scale=rhs_scale, group_offset=group_offset
+    ).astype(jnp.float32)
+    actual = gmm_v2(
+        lhs,
+        rhs_q,
+        group_sizes,
+        rhs_scale=rhs_scale,
+        group_offset=group_offset,
+        maybe_quantize_lhs=True,
+    ).astype(jnp.float32)
+
+    # FP8 activations with a scale per row and 256 columns, bf16 accumulation.
+    rel = jnp.linalg.norm(actual - expected) / jnp.linalg.norm(expected)
+    assert float(rel) < 0.05, float(rel)
+
+
+@pytest.mark.tpu_test
 @pytest.mark.parametrize(
     "group_config",
     [
