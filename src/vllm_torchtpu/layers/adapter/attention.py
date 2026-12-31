@@ -199,9 +199,6 @@ def is_fp8_kv_cache_dtype(cache_dtype_str: str) -> bool:
     return is_8bit_float_dtype(dtype)
 
 
-_is_fp8_kv_cache_dtype = is_fp8_kv_cache_dtype
-
-
 def _resolve_kv_cache_dtype(cache_dtype: str | torch.dtype) -> torch.dtype:
     if isinstance(cache_dtype, torch.dtype):
         return cache_dtype

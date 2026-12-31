@@ -1400,12 +1400,16 @@ class TpuPlatform(Platform):
                 or parallel_config.decode_context_parallel_size > 1
                 or envs.VLLM_TPU_BLOCK_MAJOR_KV
                 or rope_in_graph_flag.in_graph_enabled(vllm_config)
+                or additional_config_flags.additional_config_bool(
+                    vllm_config, additional_config_flags.DENSE_SEQUENCE_PARALLEL_KEY
+                )
                 or vllm_config.speculative_config is not None
             ):
                 raise NotImplementedError(
                     "TPU_SUBSPACE_RPA=1 does not support context parallelism "
                     "(PCP/DCP), VLLM_TPU_BLOCK_MAJOR_KV=1, "
-                    "tpu_rope_in_graph=True, or speculative decoding."
+                    "tpu_rope_in_graph=True, tpu_dense_sequence_parallel=True, "
+                    "or speculative decoding."
                 )
         supported = [layout.name for layout in backend.supported_kv_cache_layouts()]
         if (

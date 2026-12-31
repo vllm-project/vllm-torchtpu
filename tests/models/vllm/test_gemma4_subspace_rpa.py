@@ -686,25 +686,31 @@ def test_platform_gate_accepts_eligible_config(monkeypatch) -> None:
         ("dcp", "context parallelism"),
         ("block_major", "VLLM_TPU_BLOCK_MAJOR_KV"),
         ("rope_in_graph", "tpu_rope_in_graph"),
+        ("dense_sp", "tpu_dense_sequence_parallel"),
         ("spec_decode", "speculative decoding"),
     ],
 )
 def test_platform_gate_rejects_unsupported_modes(monkeypatch, case: str, match: str):
     """TpuPlatform.check_and_update_config rejects unsupported Subspace-RPA modes."""
     monkeypatch.setattr(envs, "VLLM_TPU_BLOCK_MAJOR_KV", False)
+    additional_config: dict[str, object] = {}
+    if case == "rope_in_graph":
+        additional_config["tpu_rope_in_graph"] = True
+    elif case == "dense_sp":
+        additional_config["tpu_dense_sequence_parallel"] = True
     cfg = VllmConfig(
         device_config=DeviceConfig(device="cpu"),
         attention_config=AttentionConfig(backend=AttentionBackendEnum.CUSTOM),
         cache_config=CacheConfig(cache_dtype="fp8"),
-        additional_config={"tpu_rope_in_graph": True}
-        if case == "rope_in_graph"
-        else {},
+        additional_config=additional_config,
     )
     cfg.model_config = _make_gemma4_model_cfg()
     if case == "pcp":
         cfg.parallel_config.prefill_context_parallel_size = 2
     elif case == "dcp":
         cfg.parallel_config.decode_context_parallel_size = 2
+    elif case == "dense_sp":
+        cfg.parallel_config.tensor_parallel_size = 2
     elif case == "spec_decode":
         cfg.speculative_config = SimpleNamespace(method="mtp")
     if case == "block_major":

@@ -155,12 +155,12 @@ def test_non_normalized_name_is_rejected(name):
 def test_fp8_follows_the_storage_dtype():
     register("int4_x", "float8_e4m3fn", "ArchA")
     register("int8_x", "int8", "ArchA")
-    assert attention._is_fp8_kv_cache_dtype("int4_x")
-    assert not attention._is_fp8_kv_cache_dtype("int8_x")
+    assert attention.is_fp8_kv_cache_dtype("int4_x")
+    assert not attention.is_fp8_kv_cache_dtype("int8_x")
     for name in ("fp8", "fp8_e4m3", "fp8_e5m2"):
-        assert attention._is_fp8_kv_cache_dtype(name)
+        assert attention.is_fp8_kv_cache_dtype(name)
     for name in ("auto", "bfloat16", "fp8_ds_mla", "int8"):
-        assert not attention._is_fp8_kv_cache_dtype(name)
+        assert not attention.is_fp8_kv_cache_dtype(name)
 
 
 def test_layer_with_registered_name_quantizes_kv():
