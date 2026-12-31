@@ -38,6 +38,7 @@ from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.v1.outputs import LogprobsLists, ModelRunnerOutput
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.layers.adapter.sample.sampler_math import apply_temperature
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     SAMPLING_EPS,
@@ -162,9 +163,7 @@ def stock_uniform_impl(
 
 # The plan enters whole and is sliced inside the program, as the write-back
 # slices it: its columns passed in would be strided views.
-_stock_uniform_compiled = torch.compile(
-    stock_uniform_impl, backend="tpu", fullgraph=True, dynamic=False
-)
+_stock_uniform_compiled = tpu_compile(stock_uniform_impl)
 
 
 def stock_uniform(
