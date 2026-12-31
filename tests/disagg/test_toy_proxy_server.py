@@ -702,3 +702,99 @@ def test_e2e_proxy_bypasses_completions_endpoint_and_return_prompt_text(
     assert seen_decode[1][1]["messages"] == [
         {"role": "user", "content": "keep prompt text"}
     ]
+
+
+@pytest.mark.parametrize(
+    ("argv", "expect_reuse", "expect_compact"),
+    [
+        ([], False, False),
+        (["--reuse-prompt-token-ids"], True, False),
+        (["--reuse-prompt-token-ids", "--compact-decode-messages"], True, True),
+    ],
+)
+def test_lifespan_wires_parse_args_flags_end_to_end(
+    monkeypatch: pytest.MonkeyPatch,
+    argv: list[str],
+    expect_reuse: bool,
+    expect_compact: bool,
+) -> None:
+    seen_prefill: list[dict] = []
+    seen_decode: list[dict] = []
+    orig_messages = [{"role": "user", "content": "hello from lifespan test"}]
+
+    def prefill_handler(request: httpx.Request) -> httpx.Response:
+        seen_prefill.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-p",
+                "kv_transfer_params": {"uuid": 777},
+                "prompt_token_ids": [101, 202, 303],
+            },
+        )
+
+    def decode_handler(request: httpx.Request) -> httpx.Response:
+        seen_decode.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-d",
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": "ok"}}
+                ],
+            },
+        )
+
+    monkeypatch.setattr(
+        _toy_proxy_server, "global_args", _parse_args(argv), raising=False
+    )
+
+    async def _run() -> None:
+        app = _toy_proxy_server.app
+        async with _toy_proxy_server.lifespan(app):
+            # Replace only the HTTP client instances with MockTransport so
+            # lifespan's own app.state flag wiring stays untouched.
+            orig_prefill_client = app.state.prefill_clients[0]["client"]
+            orig_decode_client = app.state.decode_clients[0]["client"]
+            await orig_prefill_client.aclose()
+            await orig_decode_client.aclose()
+            app.state.prefill_clients[0]["client"] = httpx.AsyncClient(
+                transport=httpx.MockTransport(prefill_handler),
+                base_url="http://prefill",
+            )
+            app.state.decode_clients[0]["client"] = httpx.AsyncClient(
+                transport=httpx.MockTransport(decode_handler),
+                base_url="http://decode",
+            )
+
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://proxy"
+            ) as client:
+                resp = await client.post(
+                    "/v1/chat/completions",
+                    json={
+                        "model": "test-model",
+                        "messages": orig_messages,
+                        "max_tokens": 16,
+                    },
+                )
+                assert resp.status_code == 200
+
+    asyncio.run(_run())
+
+    assert len(seen_prefill) == 1
+    assert len(seen_decode) == 1
+    if expect_reuse:
+        assert seen_prefill[0]["return_token_ids"] is True
+        assert seen_decode[0]["kv_transfer_params"] == {
+            "uuid": 777,
+            "prompt_token_ids": [101, 202, 303],
+        }
+    else:
+        assert "return_token_ids" not in seen_prefill[0]
+        assert seen_decode[0]["kv_transfer_params"] == {"uuid": 777}
+
+    if expect_compact:
+        assert seen_decode[0]["messages"] == [{"role": "user", "content": ""}]
+    else:
+        assert seen_decode[0]["messages"] == orig_messages

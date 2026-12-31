@@ -727,12 +727,8 @@ async def _handle_completions(api: str, request: Request):
             f"PERF PROXY prefill_send req_id={request_id} ts={t_prefill_send:.6f}",
             flush=True,
         )
-        reuse_enabled = bool(
-            getattr(request.app.state, "reuse_prompt_token_ids", False)
-        )
-        compact_enabled = bool(
-            getattr(request.app.state, "compact_decode_messages", False)
-        )
+        reuse_enabled = request.app.state.reuse_prompt_token_ids
+        compact_enabled = request.app.state.compact_decode_messages
         reuse_token_ids = _should_reuse_chat_prompt_token_ids(
             api, req_data, enabled=reuse_enabled
         )
