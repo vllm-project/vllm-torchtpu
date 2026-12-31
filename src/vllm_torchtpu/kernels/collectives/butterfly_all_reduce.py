@@ -64,8 +64,10 @@ _MESH = pl.DeviceIdType.MESH
 # Measured on tpu7x (chained calls, us), the pair form against the butterfly:
 # 4 ranks over 2 chips 8.3-8.5 vs 9.4-10.5 at 256 KiB, 6.5-6.6 vs 6.9-7.1 at
 # 128 KiB (inside the run-to-run spread), behind at 64 KiB; 8 ranks over 4 chips
-# 8.6-10.3 vs 11.4-12.1 at 128 KiB, 12.4-12.5 vs 18.0-18.5 at 256 KiB.
-PAIR_MIN_BYTES = {4: 256 * 1024, 8: 128 * 1024}
+# 8.6-10.3 vs 11.4-12.1 at 128 KiB, 12.4-12.5 vs 18.0-18.5 at 256 KiB, and on
+# the live-row slabs of a 16-row call 7.0 vs 7.8 at 32 KiB and 7.9 vs 9.0 at
+# 64 KiB (medians of 4 rounds; round spread 0.7-1.9).
+PAIR_MIN_BYTES = {4: 256 * 1024, 8: 32 * 1024}
 # The pair form's cutoff against XLA's all-reduce (same runs): ahead at 256 KiB
 # on 4 and 8 ranks (8 ranks: 12.4-12.5 vs 15.4-16.5), and at 512 KiB on 8
 # (18.4-19.2 vs 20.7-20.9); the cutoff stays at the largest size measured on 4.
