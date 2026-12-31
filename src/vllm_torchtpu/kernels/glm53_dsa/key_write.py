@@ -178,19 +178,15 @@ def _key_write_kernel(
     sem_read, sem_write, sem_ring = sems.at[0], sems.at[1], sems.at[2]
 
     num_seqs = jnp.clip(nseq_ref[0], 0, num_seqs_cap)
-    # Keys and gates arrive in VMEM (k_hbm is None) or are copied there.
-    copies = [
-        pltpu.make_async_copy(src, dst, sems.at[3 + i])
-        for i, (src, dst) in enumerate(((k_hbm, k_ref), (gate_hbm, gate_ref)))
-        if src is not None
-    ]
-    for copy in copies:
-        copy.start()
+    k_copy = pltpu.make_async_copy(k_hbm, k_ref, sems.at[3])
+    gate_copy = pltpu.make_async_copy(gate_hbm, gate_ref, sems.at[4])
+    k_copy.start()
+    gate_copy.start()
 
     # 2. Keys and gates in f32: rows load at any offset from 32-bit scratch.
     def keys_to_f32():
-        for copy in copies:
-            copy.wait()
+        k_copy.wait()
+        gate_copy.wait()
 
         def widen(start, size):
             kf_ref[pl.ds(pad + start, size)] = k_ref[pl.ds(start, size)].astype(
@@ -793,17 +789,6 @@ def _key_write_kernel(
         general_step()
 
 
-def _with_keys_in_vmem(kernel):
-    """``kernel`` taking its k and gate operands as its k and gate buffers."""
-
-    def wrapped(pos, block, qsl, nseq, k, gate, ape, aux_in, aux, *scratch):
-        return kernel(
-            pos, block, qsl, nseq, None, None, ape, aux_in, aux, k, gate, *scratch
-        )
-
-    return wrapped
-
-
 def max_segments(tokens: int, num_seqs: int, layout: Glm53DsaPoolLayout) -> int:
     """Most (request, block) segments a step of ``tokens`` rows can hold."""
     return min(tokens, tokens // layout.block_size + 2 * num_seqs)
@@ -816,14 +801,8 @@ class _Plan(NamedTuple):
     rowwise: bool
     pad: int
     decode_tiles: int
-    keys_in_vmem: bool
     vmem: list[tuple[tuple[int, ...], jnp.dtype]]
     smem: list[tuple[int, ...]]
-
-    @property
-    def scratch(self) -> list[tuple[tuple[int, ...], jnp.dtype]]:
-        """VMEM scratch: every buffer but k and gate when they are operands."""
-        return self.vmem[2:] if self.keys_in_vmem else self.vmem
 
     @property
     def vmem_bytes(self) -> int:
@@ -863,13 +842,10 @@ def _plan(
     decode_slots = max(decode_tiles * _TILE, _SUBLANES)
     # Ring rows gathered per completing row (decode, ring deeper than a pool).
     raw_rows = kp * decode_slots if layout.ring_size > kp else _SUBLANES
-    # Steps no longer than the request cap (decode, short mixed steps) take k
-    # and gate in VMEM; longer ones copy them in behind the segment walk.
-    keys_in_vmem = tokens <= num_seqs
     f32, u32, i32 = jnp.float32, jnp.uint32, jnp.int32
     vmem = [
-        ((tokens, _LANES), jnp.bfloat16),  # k (the operand when keys_in_vmem)
-        ((tokens, _LANES), jnp.bfloat16),  # gate (likewise)
+        ((tokens, _LANES), jnp.bfloat16),  # k
+        ((tokens, _LANES), jnp.bfloat16),  # gate
         ((padded, _LANES), f32),  # k in f32
         ((padded, _LANES), f32),  # gate in f32
         ((segments, page_rows, _LANES), u32),  # pages
@@ -894,7 +870,7 @@ def _plan(
         (stage_slots + 1,),
         *[(decode_slots,)] * 4,  # decode lists: done; alone, its block and row
     ]
-    return _Plan(segments, rowwise, pad, decode_tiles, keys_in_vmem, vmem, smem)
+    return _Plan(segments, rowwise, pad, decode_tiles, vmem, smem)
 
 
 def supports(layout: Glm53DsaPoolLayout, tokens: int, num_seqs: int) -> bool:
@@ -962,9 +938,6 @@ def write_pool_keys(
         rowwise=plan.rowwise,
         decode_tiles=plan.decode_tiles,
     )
-    keys = pl.BlockSpec(memory_space=pltpu.VMEM if plan.keys_in_vmem else pl.ANY)
-    if plan.keys_in_vmem:
-        kernel = _with_keys_in_vmem(kernel)
     return pl.pallas_call(
         kernel,
         out_shape=jax.ShapeDtypeStruct(aux.shape, aux.dtype),
@@ -972,14 +945,14 @@ def write_pool_keys(
             num_scalar_prefetch=4,
             grid=(),
             in_specs=[
-                keys,
-                keys,
+                pl.BlockSpec(memory_space=pl.ANY),
+                pl.BlockSpec(memory_space=pl.ANY),
                 pl.BlockSpec(memory_space=pltpu.VMEM),
                 pl.BlockSpec(memory_space=pl.ANY),
             ],
             out_specs=pl.BlockSpec(memory_space=pl.ANY),
             scratch_shapes=[
-                *(pltpu.VMEM(shape, dt) for shape, dt in plan.scratch),
+                *(pltpu.VMEM(shape, dt) for shape, dt in plan.vmem),
                 *(pltpu.SMEM(shape, jnp.int32) for shape in plan.smem),
                 pltpu.SemaphoreType.DMA((5,)),
             ],

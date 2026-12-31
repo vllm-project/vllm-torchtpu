@@ -49,8 +49,8 @@ def _wide_decode_phase(s: int) -> int:
 # do not complete a pool (earlier tokens from the ring), verify windows,
 # prefill chunks that start mid-pool and cross blocks, padding, a request
 # whose block is past the pool (its rows write nothing), a decode step with as
-# many requests as rows (k and gate arrive in VMEM), and a decode step of three
-# record tiles whose middle one completes nothing.
+# many requests as rows, and a decode step of three record tiles whose middle
+# one completes nothing.
 CASES = {
     "one": (1, [(0, 4 * 777 + 3, 1)]),
     "decode": (16, [(s, 4 * (300 + 41 * s) + s % 4, 1) for s in range(SEQS)]),
