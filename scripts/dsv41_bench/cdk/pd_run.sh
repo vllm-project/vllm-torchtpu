@@ -21,7 +21,8 @@
 #                   and 1/K_D of the P ranks. SYS_USERS and SYS_SLOTS are
 #                   per D, and each D's point is scored on its share
 #   PHASES          p_task.sh phases; SYS_USERS, SYS_SLOTS set its    smoke 1a
-#                   system phase 2, scored on all P and D chips
+#                   system phase 2, scored on all P and D chips;
+#                   gsm8k measures accuracy, never with a timed phase
 #   P_JOB, D_JOB    reuse ready workbenches (P_JOB: the driving host;  ""
 #                   D_JOB: up to K_D of them); too old ones are replaced
 #   PEER_JOBS       reuse ready workbenches as the other P hosts      ""
@@ -132,20 +133,23 @@ done_glob=$(outbox "$P_JOB" "$name-p")/done
 # A reused workbench keeps an earlier run's outbox under the same task names: its rc, done and
 # d_addr would end this run before it starts.
 for j in "$P_JOB" "${ds[@]}" "${peers[@]}"; do gcloud storage rm -r -q "$(outbox "$j" "$name-*")" 2>/dev/null || true; done
-d_cmd="SYS_SLOTS=$SYS_SLOTS D_PRELOAD=$D_PRELOAD D_TAP=${D_TAP:-} D_TRACE_AT=${D_TRACE_AT:-} API_SERVERS=${D_API_SERVERS:-16} API_TIMING=${API_TIMING:-0} STREAM_INTERVAL=${D_STREAM_INTERVAL:-16} P_DONE_GLOB='$done_glob' bash scripts/dsv41_bench/probes/$D_TASK"
+# Synthetic acceptance keeps drafts the model would reject: right for timing, wrong for answers.
+spec=
+[[ " $PHASES " != *" gsm8k "* ]] || spec="SPECULATIVE_CONFIG='"'{"method":"dspark","num_speculative_tokens":5,"model":"gs://cloud-devkit/ckpt/hf/deepseek-ai/DeepSeek-V4.1-Flash","draft_sample_method":"probabilistic","enable_adaptive_verification":false}'"' "
+d_cmd="${spec}SYS_SLOTS=$SYS_SLOTS D_PRELOAD=$D_PRELOAD D_TAP=${D_TAP:-} D_TRACE_AT=${D_TRACE_AT:-} API_SERVERS=${D_API_SERVERS:-16} API_TIMING=${API_TIMING:-0} STREAM_INTERVAL=${D_STREAM_INTERVAL:-16} P_DONE_GLOB='$done_glob' bash scripts/dsv41_bench/probes/$D_TASK"
 d_inbox=() d_globs=
 for i in "${!ds[@]}"; do
   d_inbox[i]=$(inbox "${ds[$i]}"); submit "${d_inbox[i]}" "$name-d" "$d_cmd"
   d_globs+="$(outbox "${ds[$i]}" "$name-d")/pd/d_addr "
 done
 peer_globs= peer_inbox=()
-peer_cmd="API_SERVERS=${P_API_SERVERS:-8} API_TIMING=${API_TIMING:-0} PHASES=serve P_DONE_GLOB='$done_glob' bash scripts/dsv41_bench/probes/p_task.sh"
+peer_cmd="${spec}API_SERVERS=${P_API_SERVERS:-8} API_TIMING=${API_TIMING:-0} PHASES=serve P_DONE_GLOB='$done_glob' bash scripts/dsv41_bench/probes/p_task.sh"
 for i in "${!peers[@]}"; do
   peer_inbox[i]=$(inbox "${peers[$i]}"); submit "${peer_inbox[i]}" "$name-p$i" "$peer_cmd"
   peer_globs+="$(outbox "${peers[$i]}" "$name-p$i")/p_addr "
 done
 PP=$(ready "$P_JOB")
-submit "$PP/inbox" "$name-p" "P_TRACE_AT=${P_TRACE_AT:-} D_TRACE_AT=${D_TRACE_AT:-} API_SERVERS=${P_API_SERVERS:-8} API_TIMING=${API_TIMING:-0} AGENTX_SECONDS=$AGENTX_SECONDS P_USERS=$P_USERS PHASES='$PHASES' \
+submit "$PP/inbox" "$name-p" "${spec}P_TRACE_AT=${P_TRACE_AT:-} D_TRACE_AT=${D_TRACE_AT:-} API_SERVERS=${P_API_SERVERS:-8} API_TIMING=${API_TIMING:-0} AGENTX_SECONDS=$AGENTX_SECONDS P_USERS=$P_USERS PHASES='$PHASES' \
 P_SERVE=$(( 1 - CLIENT_POD )) D_PRELOAD=$D_PRELOAD D_LATE=${D_LATE:-1} D_AFFINITY=${D_AFFINITY:-1} BACKEND_KEEPALIVE=${BACKEND_KEEPALIVE:-0} SYS_USERS='$SYS_USERS' SYS_SLOTS=$SYS_SLOTS SYS_CHIPS=${SYS_CHIPS:-$(( (4 * K_P + D_CHIPS * K_D) / K_D ))} P_RANKS='${P_RANKS:-}' P_PEER_GLOBS='$peer_globs' \
 D_ADDR_GLOB='$d_globs' bash scripts/dsv41_bench/probes/p_task.sh"
 log "queued; P and D start within ~25 min, then $PHASES"
@@ -184,7 +188,7 @@ for j in "${created[@]}"; do
   [[ -n $i ]] || continue
   if queued_after "$j"; then log "kept $j: another run queued on it"; else echo | gcloud storage cp -q - "$i/release"; fi
 done
-cat "$out/verdict" "$out"/d[0-9]/verdict 2>/dev/null | grep -E 'smoke|window|MISS|PASS' || true
+cat "$out/verdict" "$out"/d[0-9]/verdict 2>/dev/null | grep -E 'smoke|window|MISS|PASS|GSM8K' || true
 [[ " $PHASES " == *" 1a "* ]] && python3 "$repo/scripts/dsv41_bench/probes/pd_score.py" "$out/1a"
 [[ " $PHASES " == *" 2 "* ]] && find "$out" -path '*/2/*' -name summary.tsv -exec cat {} +  # one per D, on its share of the chips
 log "results in $out"
