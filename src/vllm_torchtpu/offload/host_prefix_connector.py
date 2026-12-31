@@ -72,6 +72,9 @@ Ordering rules the worker follows:
   reported complete, so they are not reallocated meanwhile.
 - A load writes freshly allocated blocks of a request that is not scheduled
   until the load is reported complete, so no program reads them early.
+- A core runs its DMAs in order, and the step's input copy with them. One
+  thread per worker copies a transfer in slices and keeps two of them queued:
+  the queue never runs dry, and an input copy waits for at most two slices.
 - On preemption (`need_flush`), every in-flight transfer is awaited before the
   step runs, because a preempted request's blocks can be reused at once.
 
@@ -90,7 +93,9 @@ import contextlib
 import hashlib
 import os
 import time
+from collections import deque
 from collections.abc import Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -121,6 +126,10 @@ _CHECKSUM = os.environ.get("VLLM_TPU_HOST_KV_CHECKSUM", "0") == "1"
 # When set, checksum mode is on only while this file exists, so a test can
 # switch it off before a timed phase without restarting the server.
 _CHECKSUM_FILE = os.environ.get("VLLM_TPU_HOST_KV_CHECKSUM_FILE", "")
+
+# Blocks per slice: ~54 MB of DeepSeek-V4.1 KV, ~3 ms of DMA at 17 GB/s. Whole, a
+# 6,012-block load held a step's input copy, and every lockstep rank, for 90 ms.
+_SLICE_BLOCKS = 128
 
 
 def _checksum_on() -> bool:
@@ -490,6 +499,14 @@ def _future_ready(future: Any) -> bool:
     return bool(raw_transfer.is_ready(future))
 
 
+def _wait_all(futures: Sequence[Any]) -> None:
+    """Waits without holding the GIL, then surfaces a transfer error."""
+    while not all(_future_ready(f) for f in futures):
+        time.sleep(0.0005)
+    for future in futures:
+        _future_wait(future)
+
+
 def _future_wait(future: Any) -> None:
     for name in ("wait", "result", "block_until_ready"):
         fn = getattr(future, name, None)
@@ -512,8 +529,10 @@ class _Transfer:
     created: float = field(default_factory=time.monotonic)
     # Retires when every program queued before the event has finished.
     fence: Any = None
-    futures: list[Any] = field(default_factory=list)
+    # The copy, once it has been handed to the copy thread.
+    copy: Future[None] | None = None
     issued: float = 0.0
+    done: float = 0.0
     # DMA ranges issued, over all buffers.
     ranges: int = 0
 
@@ -539,6 +558,7 @@ class TPUHostPrefixWorker:
         self._managers: list[Any] = []
         self._metadata: SimpleCPUOffloadMetadata | None = None
         self._pending: list[_Transfer] = []
+        self._copier = ThreadPoolExecutor(1, thread_name_prefix="host-kv-copy")
         self._completed_store_events: dict[int, int] = {}
         self._finished_load_events: list[int] = []
         self._load_event_to_reqs: dict[int, list[str]] = {}
@@ -691,7 +711,7 @@ class TPUHostPrefixWorker:
             _record_fence_event,
         )
 
-        need_fence = [t for t in self._pending if t.fence is None and not t.futures]
+        need_fence = [t for t in self._pending if t.fence is None]
         if need_fence:
             _enqueue_pool_writes([s.tensor for s in self._storages])
             event = _record_fence_event()
@@ -699,12 +719,9 @@ class TPUHostPrefixWorker:
                 transfer.fence = event
         still: list[_Transfer] = []
         for transfer in self._pending:
-            if not transfer.futures:
-                if not _event_is_retired(transfer.fence):
-                    still.append(transfer)
-                    continue
-                self._issue(transfer)
-            if all(_future_ready(f) for f in transfer.futures):
+            if transfer.copy is None and _event_is_retired(transfer.fence):
+                transfer.copy = self._copier.submit(self._copy, transfer)
+            if transfer.copy is not None and transfer.copy.done():
                 self._complete(transfer)
             else:
                 still.append(transfer)
@@ -712,7 +729,7 @@ class TPUHostPrefixWorker:
 
     def _drain(self) -> None:
         for transfer in self._pending:
-            if not transfer.futures:
+            if transfer.copy is None:
                 if transfer.fence is None:
                     from vllm_torchtpu.offload.raiden_connector import (
                         _enqueue_pool_writes,
@@ -722,28 +739,37 @@ class TPUHostPrefixWorker:
                     _enqueue_pool_writes([s.tensor for s in self._storages])
                     transfer.fence = _record_fence_event()
                 transfer.fence.synchronize()
-                self._issue(transfer)
-            for future in transfer.futures:
-                _future_wait(future)
+                transfer.copy = self._copier.submit(self._copy, transfer)
             self._complete(transfer)
         self._pending = []
 
-    def _issue(self, transfer: _Transfer) -> None:
+    def _copy(self, transfer: _Transfer) -> None:
+        """Runs a transfer's DMA, on the copy thread."""
         transfer.issued = time.monotonic()
+        queued: deque[list[Any]] = deque()
+        for first in range(0, len(transfer.gpu_blocks), _SLICE_BLOCKS):
+            if len(queued) == 2:
+                _wait_all(queued.popleft())
+            queued.append(self._issue(transfer, slice(first, first + _SLICE_BLOCKS)))
+        for futures in queued:
+            _wait_all(futures)
+        transfer.done = time.monotonic()
+
+    def _issue(self, transfer: _Transfer, part: slice) -> list[Any]:
+        futures = []
         for storage, manager in zip(self._storages, self._managers, strict=True):
             device, host, sizes = storage.ranges(
-                transfer.gpu_blocks, transfer.cpu_blocks
+                transfer.gpu_blocks[part], transfer.cpu_blocks[part]
             )
             transfer.ranges += len(sizes)
             if transfer.is_store:
-                transfer.futures.append(manager.d2h(device, host, sizes))
+                futures.append(manager.d2h(device, host, sizes))
             else:
-                transfer.futures.append(manager.h2d(host, device, sizes))
+                futures.append(manager.h2d(host, device, sizes))
+        return futures
 
     def _complete(self, transfer: _Transfer) -> None:
-        for future in transfer.futures:
-            _future_wait(future)  # Surfaces a transfer error.
-        done = time.monotonic()
+        transfer.copy.result()  # Waits, and surfaces a transfer error.
         block_bytes = sum(s.host_block_bytes for s in self._storages)
         nbytes = len(transfer.gpu_blocks) * block_bytes
         self._stats.add(
@@ -751,8 +777,8 @@ class TPUHostPrefixWorker:
             len(transfer.gpu_blocks),
             transfer.ranges,
             nbytes,
-            done - transfer.issued,
-            done - transfer.created,
+            transfer.done - transfer.issued,
+            transfer.done - transfer.created,
         )
         if _checksum_on():
             self._checksum(transfer)

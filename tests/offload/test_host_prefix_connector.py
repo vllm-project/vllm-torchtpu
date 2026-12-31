@@ -25,7 +25,9 @@ request served from a host hit finds, in every block of its block table that
 the hit covers, the value a fresh computation would have written.
 """
 
+import time
 import types
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 import torch
@@ -450,26 +452,27 @@ def test_block_outer_storage_geometry():
 
 
 class _FakeFuture:
-    def __init__(self):
-        self.done = False
+    def __init__(self, done):
+        self.done = done
 
     def is_ready(self):
         return self.done
 
     def wait(self):
-        self.done = True
+        assert self.done
 
 
 class _FakeManager:
-    """Records d2h/h2d calls; futures complete when the test says so."""
+    """Records d2h/h2d calls; futures complete at once or when the test says so."""
 
-    def __init__(self):
+    def __init__(self, landed=False):
+        self.landed = landed
         self.calls = []
         self.futures = []
 
     def _call(self, kind, *args):
         self.calls.append((kind, *args))
-        future = _FakeFuture()
+        future = _FakeFuture(self.landed)
         self.futures.append(future)
         return future
 
@@ -505,6 +508,7 @@ def _worker(monkeypatch, retired, storages=None, managers=None):
     worker._managers = managers or [_FakeManager(), _FakeManager()]
     worker._metadata = None
     worker._pending = []
+    worker._copier = ThreadPoolExecutor(1)
     worker._completed_store_events = {}
     worker._finished_load_events = []
     worker._load_event_to_reqs = {}
@@ -512,6 +516,14 @@ def _worker(monkeypatch, retired, storages=None, managers=None):
     worker._digests = {}
     worker._checksum_index = {}
     return worker
+
+
+def _until(condition):
+    """Polls for the copy thread."""
+    deadline = time.monotonic() + 10
+    while not condition():
+        assert time.monotonic() < deadline
+        time.sleep(0.001)
 
 
 def test_worker_fences_stores_and_reports_completions(monkeypatch):
@@ -530,6 +542,7 @@ def test_worker_fences_stores_and_reports_completions(monkeypatch):
     retired[0] = True
     worker.get_finished(set())
     word, scale = worker._managers
+    _until(lambda: scale.calls)
     # Runs are coalesced and scaled to leading-dimension units.
     assert word.calls == [("d2h", [4096, 7168], [10240, 20480], [2048, 1024])]
     assert scale.calls == [("d2h", [4096, 7168], [10240, 20480], [2048, 1024])]
@@ -537,7 +550,7 @@ def test_worker_fences_stores_and_reports_completions(monkeypatch):
     for m in worker._managers:
         for f in m.futures:
             f.done = True
-    worker.get_finished(set())
+    _until(lambda: worker.get_finished(set()) and not worker._pending)
     meta = worker.build_connector_worker_meta()
     assert meta.completed_store_events == {3: 1}
 
@@ -556,19 +569,51 @@ def test_worker_loads_and_reports_the_request(monkeypatch):
         )
     )
     worker.start_load_kv()
+    _until(lambda: worker._managers[1].calls)
     assert worker._managers[0].calls == [("h2d", [9216], [2048], [1024])]
     assert worker.get_finished(set()) == (None, None)
     for m in worker._managers:
         for f in m.futures:
             f.done = True
-    assert worker.get_finished(set()) == (None, {"r1"})
+    _until(lambda: worker.get_finished(set()) == (None, {"r1"}))
+
+
+def test_a_long_load_keeps_two_slices_queued(monkeypatch):
+    """An input copy queues behind two slices, never behind the whole load."""
+    from vllm.v1.simple_kv_offload.metadata import SimpleCPUOffloadMetadata
+
+    from vllm_torchtpu.offload import host_prefix_connector as hp
+
+    monkeypatch.setattr(hp, "_SLICE_BLOCKS", 2)
+    worker = _worker(monkeypatch, [True])
+    worker.bind_connector_metadata(
+        SimpleCPUOffloadMetadata(
+            load_event=0,
+            load_gpu_blocks=[1, 2, 3, 4, 5, 6, 7],
+            load_cpu_blocks=[1, 2, 3, 4, 5, 6, 7],
+            load_event_to_reqs={0: ["r1"]},
+        )
+    )
+    worker.start_load_kv()
+    word, scale = worker._managers
+    for landed in range(4):
+        queued = min(landed + 2, 4)
+        _until(lambda n=queued: len(scale.calls) == n)
+        assert worker.get_finished(set()) == (None, None)
+        # No further slice while two are queued, and no step has to run for the next.
+        time.sleep(0.01)
+        assert len(word.calls) == len(scale.calls) == queued
+        word.futures[landed].done = scale.futures[landed].done = True
+    _until(lambda: worker.get_finished(set()) == (None, {"r1"}))
+    assert [c[1] for c in word.calls] == [[1024], [3072], [5120], [7168]]
 
 
 def test_worker_drains_on_preemption(monkeypatch):
     from vllm.v1.simple_kv_offload.metadata import SimpleCPUOffloadMetadata
 
     retired = [False]
-    worker = _worker(monkeypatch, retired)
+    managers = [_FakeManager(landed=True), _FakeManager(landed=True)]
+    worker = _worker(monkeypatch, retired, managers=managers)
     meta = SimpleCPUOffloadMetadata(
         store_event=1, store_gpu_blocks=[1], store_cpu_blocks=[1], need_flush=True
     )
@@ -646,9 +691,7 @@ class _ByteManager:
     def _copy(to, src, frm, dst, sizes):
         for s, d, n in zip(src, dst, sizes, strict=True):
             to[d : d + n] = frm[s : s + n]
-        future = _FakeFuture()
-        future.done = True
-        return future
+        return _FakeFuture(True)
 
     def d2h(self, src, dst, sizes):
         return self._copy(self.host, src, self.device, dst, sizes)
@@ -699,6 +742,7 @@ def test_host_block_round_trip_moves_exactly_the_span(monkeypatch, packed):
         )
     )
     worker.wait_for_save()
+    _until(lambda: worker.get_finished(set()) and not worker._pending)
     assert worker.build_connector_worker_meta().completed_store_events == {0: 1}
     assert worker._host_digest(1) == worker._device_digest(2)
     worker.bind_connector_metadata(
@@ -710,7 +754,7 @@ def test_host_block_round_trip_moves_exactly_the_span(monkeypatch, packed):
         )
     )
     worker.start_load_kv()
-    assert worker.get_finished(set()) == (None, {"r"})
+    _until(lambda: worker.get_finished(set()) == (None, {"r"}))
 
     for (stride, lo, hi), tensor, old in zip(spans.values(), raw, before, strict=True):
         if not packed:
