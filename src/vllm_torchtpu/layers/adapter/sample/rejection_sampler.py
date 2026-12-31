@@ -656,9 +656,6 @@ def _random_rejection_sample_with_segment(
     draft_probs_arg: torch.Tensor | SparseDraftProbs | None = (
         sparse_draft_probs if sparse_draft_probs is not None else draft_probs
     )
-
-    total_tokens = draft_token_ids.shape[0]
-    batch_size = num_draft_tokens.shape[0]
     device = draft_token_ids.device
     vocab_size = target_logits.shape[-1]
 
@@ -693,37 +690,11 @@ def _random_rejection_sample_with_segment(
             -1, safe_draft_token_ids.unsqueeze(-1)
         ).squeeze(-1)
 
-    # Accept test is the Leviathan ratio min(1, p(x) / q(x)).
-    # Greedy drafting (draft_probs None) has q one-hot at the drafted token
-    # x, so the ratio collapses to p(x). Accept iff u < p(x): torch.rand can
-    # return exactly 0.0, and u <= p(x) would then accept a token with
-    # p(x) == 0, e.g. one top-k masked out. With draft_probs the same test
-    # reads u * q(x) < p(x); q(x) == 0 (a draft q could not have produced)
-    # rejects rather than divide by zero, as upstream does.
-    if draft_probs_arg is not None:
-        draft_token_probs = _draft_token_probs(draft_probs_arg, safe_draft_token_ids)
-        random_accept = (draft_token_probs > 0) & (
-            accept_u * draft_token_probs < target_token_probs
-        )
-    else:
-        random_accept = accept_u < target_token_probs
-    if synthetic_mode:
-        if synthetic_conditional_rates is None:
-            raise ValueError(
-                "synthetic rejection sampling requires synthetic_conditional_rates"
-            )
-        conditional_rates = synthetic_conditional_rates[group_indices.to(torch.int64)]
-        accepted = accept_u < conditional_rates
-    else:
-        accepted = torch.where(
-            is_greedy,
-            draft_token_ids == target_logits_argmax,
-            random_accept,
-        )
-    if draft_flags is not None:
-        is_grammar = draft_flags.to(device) == DRAFT_FLAG_GRAMMAR
-        accepted = is_grammar | accepted
-    accepted = accepted & valid_draft_token_ids
+    draft_token_probs = (
+        _draft_token_probs(draft_probs_arg, safe_draft_token_ids)
+        if draft_probs_arg is not None
+        else None
+    )
 
     # On rejection, resample from the residual max(0, p - q). Placeholder
     # drafts have no q mass to subtract, so their recovery distribution
@@ -745,28 +716,147 @@ def _random_rejection_sample_with_segment(
             torch.tensor(0.0, dtype=target_probs.dtype, device=device),
             target_probs,
         )
+
+    accepted, recovered_token_ids = decide_and_recover_rejection(
+        draft_token_ids=draft_token_ids,
+        valid_draft_token_ids=valid_draft_token_ids,
+        is_greedy=is_greedy,
+        target_argmax=target_logits_argmax,
+        target_token_probs=target_token_probs,
+        recovered_dist=recovered_dist,
+        accept_u=accept_u,
+        recover_u=recover_u,
+        group_indices=group_indices,
+        synthetic_mode=synthetic_mode,
+        synthetic_conditional_rates=synthetic_conditional_rates,
+        draft_token_probs=draft_token_probs,
+        draft_flags=draft_flags,
+        fuse_mass_check=sparse_draft_probs is not None,
+    )
+
+    return assemble_rejection_output(
+        draft_token_ids,
+        accepted,
+        recovered_token_ids,
+        num_draft_tokens,
+        bonus_token_ids,
+        segment_ids,
+        group_indices,
+        max_draft_tokens,
+    )[0]
+
+
+def decide_and_recover_rejection(
+    draft_token_ids: torch.Tensor,
+    valid_draft_token_ids: torch.Tensor,
+    is_greedy: torch.Tensor,
+    target_argmax: torch.Tensor,
+    target_token_probs: torch.Tensor,
+    recovered_dist: torch.Tensor,
+    accept_u: torch.Tensor,
+    recover_u: torch.Tensor,
+    group_indices: torch.Tensor,
+    synthetic_mode: bool,
+    synthetic_conditional_rates: torch.Tensor | None,
+    draft_token_probs: torch.Tensor | None = None,
+    draft_flags: torch.Tensor | None = None,
+    candidate_ids: torch.Tensor | None = None,
+    fuse_mass_check: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-slot accept test, synthetic acceptance, and residual recovery draw.
+
+    Shared by full-vocabulary rejection sampling (``candidate_ids=None``) and
+    vocabulary-shard candidate verification (``candidate_ids`` maps each column
+    of ``recovered_dist`` to a global int64 token ID). Returns
+    ``(accepted, recovered_token_ids)`` with int32 ``recovered_token_ids``.
+    """
+    device = draft_token_ids.device
+
+    # Accept test is the Leviathan ratio min(1, p(x) / q(x)).
+    # Greedy drafting (draft_token_probs None) has q one-hot at the drafted
+    # token x, so the ratio collapses to p(x). Accept iff u < p(x): torch.rand
+    # can return exactly 0.0, and u <= p(x) would then accept a token with
+    # p(x) == 0, e.g. one top-k masked out. With draft_token_probs the same
+    # test reads u * q(x) < p(x); q(x) == 0 (a draft q could not have produced)
+    # rejects rather than divide by zero, as upstream does.
+    if draft_token_probs is not None:
+        random_accept = (draft_token_probs > 0) & (
+            accept_u * draft_token_probs < target_token_probs
+        )
+    else:
+        random_accept = accept_u < target_token_probs
+    if synthetic_mode:
+        if synthetic_conditional_rates is None:
+            raise ValueError(
+                "synthetic rejection sampling requires synthetic_conditional_rates"
+            )
+        conditional_rates = synthetic_conditional_rates[group_indices.to(torch.int64)]
+        accepted = accept_u < conditional_rates
+    else:
+        accepted = torch.where(
+            is_greedy,
+            draft_token_ids == target_argmax,
+            random_accept,
+        )
+    if draft_flags is not None:
+        is_grammar = draft_flags.to(device) == DRAFT_FLAG_GRAMMAR
+        accepted = is_grammar | accepted
+    accepted = accepted & valid_draft_token_ids
+
     recover_u = torch.clamp(
         recover_u,
-        min=torch.finfo(target_probs.dtype).tiny,
-        max=1.0 - torch.finfo(target_probs.dtype).eps,
+        min=torch.finfo(recovered_dist.dtype).tiny,
+        max=1.0 - torch.finfo(recovered_dist.dtype).eps,
     )
     exp_noise = -torch.log(recover_u)
-    scores = recovered_dist / (exp_noise + torch.finfo(target_probs.dtype).tiny)
-    if sparse_draft_probs is not None:
+    scores = recovered_dist / (exp_noise + torch.finfo(recovered_dist.dtype).tiny)
+    if fuse_mass_check:
         # Check mass via max score so XLA fuses it with argmax instead of
         # keeping recovered_dist live for a separate any(recovered_dist > 0).
         max_score, max_idx = torch.max(scores, dim=-1)
-        recovered_token_ids = max_idx.to(torch.int32)
         has_recovery_mass = max_score > 0
     else:
-        recovered_token_ids = torch.argmax(scores, dim=-1).to(torch.int32)
+        max_idx = torch.argmax(scores, dim=-1)
         has_recovery_mass = torch.any(recovered_dist > 0, dim=-1)
+    if candidate_ids is not None:
+        recovered_token_ids = (
+            torch.gather(candidate_ids, 1, max_idx.unsqueeze(-1))
+            .squeeze(-1)
+            .to(torch.int32)
+        )
+    else:
+        recovered_token_ids = max_idx.to(torch.int32)
+    # Greedy rows recover the target argmax. Synthetic rejection can also leave
+    # a random row with no residual mass: its target is one-hot at the draft,
+    # so the draft is that row's unique argmax, which it recovers as well.
     recovered_token_ids = torch.where(
         is_greedy | ~has_recovery_mass,
-        target_logits_argmax,
+        target_argmax,
         recovered_token_ids,
     )
+    return accepted, recovered_token_ids
 
+
+def assemble_rejection_output(
+    draft_token_ids: torch.Tensor,
+    accepted: torch.Tensor,
+    recovered_token_ids: torch.Tensor,
+    num_draft_tokens: torch.Tensor,
+    bonus_token_ids: torch.Tensor,
+    segment_ids: torch.Tensor,
+    group_indices: torch.Tensor,
+    max_draft_tokens: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Places each request's accepted drafts, the recovered token at its first
+    rejection or the bonus token after a full acceptance.
+
+    `draft_token_ids` is int64, `accepted` the per-slot accept decisions and
+    `recovered_token_ids` the int32 token to emit at a rejected slot. Returns
+    the [batch_size, max_draft_tokens + 1] selected tokens, padded with
+    PLACEHOLDER_TOKEN_ID, and the mask of declared draft slots."""
+    total_tokens = draft_token_ids.shape[0]
+    batch_size = num_draft_tokens.shape[0]
+    device = draft_token_ids.device
     batch_indices = torch.arange(batch_size, device=device).unsqueeze(1)
     match_mask = segment_ids.unsqueeze(0) == batch_indices
     # Only declared draft slots may participate in rejection sampling.
@@ -860,4 +950,4 @@ def _random_rejection_sample_with_segment(
     )
     selected_tokens[batch_range, accepted_count] = bonus_token_at_accepted_count
 
-    return selected_tokens[:batch_size]
+    return selected_tokens[:batch_size], valid_slot_mask

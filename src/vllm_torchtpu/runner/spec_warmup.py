@@ -22,6 +22,7 @@ import torch
 from vllm_torchtpu import envs
 from vllm_torchtpu.core.kv_cache_compat import group_max_num_blocks_per_req
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.runner import vocab_shard_verify
 from vllm_torchtpu.runner.model_adapters import model_hooks
 from vllm_torchtpu.spec_decode.adaptive_verification import StepCostTable
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
@@ -126,17 +127,17 @@ def warmup_spec_decode(runner: TPUModelRunner) -> None:
                 continue
             # Greedy and non-greedy (do_sampling=True) verify+sample are
             # DISTINCT fused programs, so sweep both at every prompt bucket.
-            for greedy in (True, False):
-                if not runner._warmup_one_spec_request(
-                    int(P), idx=i, quiet=True, greedy=greedy
-                ):
+            for kw in vocab_shard_verify.warmup_sampling_kwargs(
+                runner._shard_head_owner is not None
+            ):
+                if not runner._warmup_one_spec_request(int(P), idx=i, quiet=True, **kw):
                     # First attempt cold-compiles the draft forward; a
                     # SymInt from that cold compile can leak into the
                     # dynamic=False gather wrapper on the first bucket. Retry
                     # once now that the forward is compiled and returns
                     # concrete-shaped tensors (this attempt logs loudly if it
                     # also fails).
-                    runner._warmup_one_spec_request(int(P), idx=i, greedy=greedy)
+                    runner._warmup_one_spec_request(int(P), idx=i, **kw)
         # (2) Batched spec steps. A bucketed-draft proposer depends on no
         # exact request count, so one count per program-bucket combination
         # (`spec_warmup_bucket_grid`), each with a short decode run and a
@@ -153,12 +154,12 @@ def warmup_spec_decode(runner: TPUModelRunner) -> None:
                 sweep,
             )
             for R in sweep:
-                runner._warmup_spec_batch(
-                    int(R), P_small, greedy=True, short=True, mixed=True
-                )
-                runner._warmup_spec_batch(
-                    int(R), P_small, greedy=False, short=True, mixed=True
-                )
+                for kw in vocab_shard_verify.warmup_sampling_kwargs(
+                    runner._shard_head_owner is not None
+                ):
+                    runner._warmup_spec_batch(
+                        int(R), P_small, short=True, mixed=True, **kw
+                    )
         elif runner.scheduler_config.max_num_seqs > 1:
             max_reqs = int(runner.scheduler_config.max_num_seqs)
             prompt_buckets = [
@@ -174,13 +175,16 @@ def warmup_spec_decode(runner: TPUModelRunner) -> None:
                 if runner.scheduler_config.async_scheduling
                 else paddings
             )
+            variants = vocab_shard_verify.warmup_sampling_kwargs(
+                runner._shard_head_owner is not None
+            )
             for R in counts:
-                runner._warmup_spec_batch(R, prompt_buckets[0], greedy=True)
-                runner._warmup_spec_batch(R, prompt_buckets[0], greedy=False)
+                for kw in variants:
+                    runner._warmup_spec_batch(R, prompt_buckets[0], **kw)
             if prompt_buckets[-1] != prompt_buckets[0]:
                 for R in paddings:
-                    runner._warmup_spec_batch(R, prompt_buckets[-1], greedy=True)
-                    runner._warmup_spec_batch(R, prompt_buckets[-1], greedy=False)
+                    for kw in variants:
+                        runner._warmup_spec_batch(R, prompt_buckets[-1], **kw)
     logger.info("spec-decode warmup compiled %d graphs", runner.num_xla_graphs - n0)
 
 
@@ -441,8 +445,10 @@ def warmup_adaptive_verification(
         for R, budget in plan:
             manager.forced_budget = budget
             try:
-                for greedy in (True, False):
-                    runner._warmup_spec_batch(R, P, greedy=greedy, short=True)
+                for kw in vocab_shard_verify.warmup_sampling_kwargs(
+                    runner._shard_head_owner is not None
+                ):
+                    runner._warmup_spec_batch(R, P, short=True, **kw)
             finally:
                 manager.forced_budget = None
     logger.info(
@@ -459,13 +465,13 @@ def warmup_spec_batch(
     *,
     short: bool = False,
     mixed: bool = False,
+    candidates: bool = False,
 ) -> None:
     """Warm an nr=R decode batch: prefill R synthetic requests then decode
     them together so the multi-request fused programs are compiled.
 
     greedy=False routes the non-greedy (do_sampling=True) verify+sample
     fusion, which is a distinct set of programs from the greedy path."""
-    from vllm.sampling_params import SamplingParams
     from vllm.v1.core.sched.output import (
         CachedRequestData,
         NewRequestData,
@@ -496,8 +502,17 @@ def warmup_spec_batch(
     rids = [f"__spec_warmup_b{R}_{j}__" for j in range(R)]
     mix_rid = f"__spec_warmup_b{R}_mix"
     mix_ids: list[str] = []
-    sp = SamplingParams(temperature=0.0 if greedy else 1.0)
-    logger.info("spec-decode warmup batch: R=%d P=%d greedy=%s", R, P, greedy)
+    sp = vocab_shard_verify.warmup_sampling_params(
+        greedy,
+        vocab_shard_verify.max_eligible_top_k(runner._shard_topk) if candidates else 0,
+    )
+    logger.info(
+        "spec-decode warmup batch: R=%d P=%d greedy=%s candidates=%s",
+        R,
+        P,
+        greedy,
+        candidates,
+    )
     try:
         # Match the low-block working set that vLLM's LIFO reuse of freed
         # blocks keeps in service. High physical block ids can trigger the v7x SC2
@@ -635,6 +650,7 @@ def warmup_one_spec_request(
     idx: int,
     quiet: bool = False,
     greedy: bool = True,
+    candidates: bool = False,
 ) -> bool:
     """Run one synthetic spec-decode request (prefill P + decodes).
 
@@ -644,7 +660,6 @@ def warmup_one_spec_request(
     dynamic=False gather wrapper on the very first bucket; the retry runs with
     the forward already compiled (returning concrete-shaped tensors).
     """
-    from vllm.sampling_params import SamplingParams
     from vllm.v1.core.sched.output import (
         CachedRequestData,
         NewRequestData,
@@ -681,7 +696,10 @@ def warmup_one_spec_request(
         logger.warning("skip spec-decode warmup P=%d: not enough kv blocks", P)
         return False
     block_ids = spec_warmup_block_ids(group_nblks, 1)
-    sp = SamplingParams(temperature=0.0 if greedy else 1.0)
+    sp = vocab_shard_verify.warmup_sampling_params(
+        greedy,
+        vocab_shard_verify.max_eligible_top_k(runner._shard_topk) if candidates else 0,
+    )
     try:
         # ---- prefill ----
         new_req = NewRequestData(
