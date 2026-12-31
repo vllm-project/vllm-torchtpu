@@ -63,20 +63,28 @@ def _stub_module(
 
 def _entry(monkeypatch):
     """The batched RPA entry, and the kernel calls it hands the shared impl."""
-    seen = []
+    import jax
+    import jax.numpy as jnp
 
-    def impl(*args, rpa_func, **kwargs):
+    seen = []
+    seen_subspace_dims = []
+
+    def impl(*args, rpa_func, subspace_k_rot_dim=None, **kwargs):
         seen.append(rpa_func)
+        seen_subspace_dims.append(subspace_k_rot_dim)
 
     monkeypatch.setattr(adapter, "_pallas_rpa_kernel_impl", impl)
+    kv_stub = jax.ShapeDtypeStruct((4, 2, 128), jnp.bfloat16)
+    pos_args = [None, None, kv_stub, kv_stub, *([None] * 8)]
     run = functools.partial(
         adapter._pallas_rpa_kernel_batched,
-        *([None] * 12),
+        *pos_args,
         mesh=None,
         sliding_window=None,
         skip_kv_update=False,
         kv_layout=_LANE,
     )
+    run._seen_subspace_dims = seen_subspace_dims
     return run, seen
 
 
@@ -110,12 +118,14 @@ def test_the_default_entry_runs_the_shared_kernel(monkeypatch):
 def test_the_module_builds_the_entry_call(monkeypatch):
     module, calls = _stub_module(monkeypatch)
     run, seen = _entry(monkeypatch)
+    seen_subspace_dims = run._seen_subspace_dims
     # The entry runs the module it is bound to, not the feature at trace time.
     run = functools.partial(run, rpa_kernel_module=module.__name__)
     model_features.reset()
     run(decode_query_size=4, kernel_options=("flag_a",))
     run(kv_run_pages=17)
     assert seen == ["stub kernel call"] * 2
+    assert seen_subspace_dims == [None, None]
     assert calls == [
         ("build_rpa_func", 4, {"kv_run_pages": None, "flag_a": True}),
         ("build_rpa_func", 1, {"kv_run_pages": 17}),

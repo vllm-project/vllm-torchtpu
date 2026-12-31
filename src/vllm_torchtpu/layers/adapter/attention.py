@@ -665,8 +665,13 @@ def _pallas_rpa_kernel_batched(
     (the layer's `_batched_rpa_options`) and `kv_run_pages`, the number of
     kernel pages per manager block that decode steps copy with one DMA
     (`set_kv_run_pages`). Without one, both must be unset."""
+    subspace_k_rot_dim = rpa_batched_wrapper.infer_subspace_k_rot_dim(key, value)
     rpa_module = batched_rpa_kernel_module(rpa_kernel_module)
     if rpa_module is not None:
+        if subspace_k_rot_dim is not None:
+            raise NotImplementedError(
+                "Subspace-RPA is not supported with a custom batched_rpa_kernel_module"
+            )
         rpa_func = rpa_module.build_rpa_func(
             decode_query_size,
             kv_run_pages=kv_run_pages,
@@ -679,7 +684,6 @@ def _pallas_rpa_kernel_batched(
             "kernel module (shared feature batched_rpa_kernel_module)"
         )
     else:
-        subspace_k_rot_dim = rpa_batched_wrapper.infer_subspace_k_rot_dim(key, value)
         rpa_kwargs: dict[str, Any] = {}
         if decode_query_size > 1:
             rpa_kwargs["decode_query_size"] = decode_query_size

@@ -508,6 +508,7 @@ def _make_gemma4_model_cfg(
 
 def test_subspace_rpa_kv_cache_shape_unification_and_gates(monkeypatch) -> None:
     """Verify CUSTOM vs FLASH_ATTN backend shapes, model gates, and platform checks."""
+    monkeypatch.setattr(patch_registry, "apply", lambda *_args, **_kwargs: None)
     assert "TPU_SUBSPACE_RPA" in TpuPlatform.additional_env_vars
     gemma4_cfg = _make_gemma4_model_cfg()
     kv_shared_gemma4_cfg = _make_gemma4_model_cfg(num_kv_shared_layers=2)
@@ -673,6 +674,7 @@ def test_platform_gate_accepts_eligible_config(monkeypatch) -> None:
         device_config=DeviceConfig(device="cpu"),
         attention_config=AttentionConfig(backend=AttentionBackendEnum.CUSTOM),
         cache_config=CacheConfig(cache_dtype="fp8"),
+        additional_config={"tpu_rope_in_graph": False},
     )
     cfg.model_config = _make_gemma4_model_cfg()
     monkeypatch.setattr(envs, "TPU_SUBSPACE_RPA", True)
@@ -693,7 +695,8 @@ def test_platform_gate_accepts_eligible_config(monkeypatch) -> None:
 def test_platform_gate_rejects_unsupported_modes(monkeypatch, case: str, match: str):
     """TpuPlatform.check_and_update_config rejects unsupported Subspace-RPA modes."""
     monkeypatch.setattr(envs, "VLLM_TPU_BLOCK_MAJOR_KV", False)
-    additional_config: dict[str, object] = {}
+    monkeypatch.setattr(patch_registry, "apply", lambda *_args, **_kwargs: None)
+    additional_config: dict[str, object] = {"tpu_rope_in_graph": False}
     if case == "rope_in_graph":
         additional_config["tpu_rope_in_graph"] = True
     elif case == "dense_sp":

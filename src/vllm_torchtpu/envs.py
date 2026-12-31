@@ -1398,7 +1398,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Opt-in Subspace-RPA KV storage for Gemma 4 global attention layers
     # (attention_k_eq_v=True, head dim 512, num_kv_shared_layers=0) with
-    # --attention-backend CUSTOM and an FP8 KV cache.
+    # --attention-backend CUSTOM, an FP8 KV cache, and
+    # --additional-config '{"tpu_rope_in_graph": false}'.
     "TPU_SUBSPACE_RPA": env_bool("TPU_SUBSPACE_RPA", default=False),
 }
 

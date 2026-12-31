@@ -63,11 +63,15 @@ def test_one_query_steps_wrap_only_verify_window_kernels(monkeypatch):
         )  # fmt: skip
         return sorted(calls, key=sorted)
 
+    import jax
+
     monkeypatch.setattr(adapter, "_pallas_rpa_kernel_impl", impl)
     monkeypatch.setattr(vllm_adapter, "ragged_paged_attention_batched", rpa)
+    kv_stub = jax.ShapeDtypeStruct((4, 2, 128), jnp.bfloat16)
+    pos_args = [None, None, kv_stub, kv_stub, *([None] * 8)]
     run = functools.partial(
         adapter._pallas_rpa_kernel_batched,
-        *([None] * 12),
+        *pos_args,
         mesh=None,
         sliding_window=None,
         skip_kv_update=False,
