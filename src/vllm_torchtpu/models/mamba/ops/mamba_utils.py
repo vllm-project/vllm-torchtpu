@@ -147,27 +147,39 @@ def gather_active_mamba_states(
     *,
     num_active: jax.Array,
 ) -> jax.Array:
-    """Gather float32 state rows only for active sequences needing carry.
+    """Gather float32 state rows for active sequences needing carry.
 
-    Bounds the ``fori_loop`` to ``num_active`` (and ``0`` when ``should_read``
-    is all ``False``, e.g. fresh prefills) so 1 active request in a
-    ``max_reqs=128`` batch reads at most 1 state slot instead of all 128 rows.
+    Uses a single vectorized gather when ``bound >= max(2, k_cap // 8)`` to
+    avoid serial ``fori_loop`` HBM latency at moderate/high concurrency, while
+    keeping a bounded ``fori_loop`` for sparse batches (e.g. 1 active request
+    in a padded bucket or ``bound == 0`` fresh prefills).
     """
     k_cap = safe_slots.shape[0]
-    out_zeros = jnp.zeros((k_cap, *cache.shape[1:]), dtype=jnp.float32)
     bound = jnp.where(
         jnp.any(should_read), jnp.clip(num_active, 0, k_cap), jnp.int32(0)
     )
+    vec_threshold = max(2, k_cap // 8)
 
-    def _body(idx: jax.Array, buf: jax.Array) -> jax.Array:
-        return jax.lax.cond(
-            should_read[idx],
-            lambda b: b.at[idx].set(cache[safe_slots[idx]].astype(jnp.float32)),
-            lambda b: b,
-            buf,
-        )
+    def _vectorized(_: None) -> jax.Array:
+        active_mask = should_read & (jnp.arange(k_cap, dtype=jnp.int32) < bound)
+        gathered = cache[safe_slots].astype(jnp.float32)
+        mask_nd = active_mask.reshape((k_cap,) + (1,) * (cache.ndim - 1))
+        return jnp.where(mask_nd, gathered, jnp.zeros((), dtype=jnp.float32))
 
-    return jax.lax.fori_loop(jnp.int32(0), bound, _body, out_zeros)
+    def _loop(_: None) -> jax.Array:
+        out_zeros = jnp.zeros((k_cap, *cache.shape[1:]), dtype=jnp.float32)
+
+        def _body(idx: jax.Array, buf: jax.Array) -> jax.Array:
+            return jax.lax.cond(
+                should_read[idx],
+                lambda b: b.at[idx].set(cache[safe_slots[idx]].astype(jnp.float32)),
+                lambda b: b,
+                buf,
+            )
+
+        return jax.lax.fori_loop(jnp.int32(0), bound, _body, out_zeros)
+
+    return jax.lax.cond(bound >= vec_threshold, _vectorized, _loop, operand=None)
 
 
 def pack_active_chunk_initial_states(
@@ -214,9 +226,10 @@ def scatter_mamba_states(
 ) -> jax.Array:
     """Scatter per-request state updates into ``cache``, dropping invalid slots.
 
-    When ``num_active`` is provided, iterates only over ``[0, num_active)``
-    so 1 active request writes 1 state slot rather than scattering ``max_reqs``
-    slices into HBM.
+    Uses a single vectorized scatter when ``num_active`` is ``None`` or
+    ``bound >= max(2, k_cap // 8)`` to avoid serial ``fori_loop`` HBM stalls at
+    moderate/high concurrency, while keeping a bounded ``fori_loop`` for sparse
+    batches (e.g. 1 active request or ``bound == 0``).
     """
     num_slots = cache.shape[0]
     keep = valid_mask & (state_indices >= 0) & (state_indices < num_slots)
@@ -224,18 +237,28 @@ def scatter_mamba_states(
         scatter_slots = jnp.where(keep, state_indices, num_slots)
         return cache.at[scatter_slots].set(updates.astype(cache.dtype), mode="drop")
 
-    bound = jnp.clip(num_active, 0, updates.shape[0])
+    k_cap = updates.shape[0]
+    bound = jnp.clip(num_active, 0, k_cap)
+    vec_threshold = max(2, k_cap // 8)
     updates_cast = updates.astype(cache.dtype)
 
-    def _body(idx: jax.Array, cur_cache: jax.Array) -> jax.Array:
-        return jax.lax.cond(
-            keep[idx],
-            lambda c: c.at[state_indices[idx]].set(updates_cast[idx]),
-            lambda c: c,
-            cur_cache,
-        )
+    def _vectorized(cur_cache: jax.Array) -> jax.Array:
+        active_keep = keep & (jnp.arange(k_cap, dtype=jnp.int32) < bound)
+        scatter_slots = jnp.where(active_keep, state_indices, num_slots)
+        return cur_cache.at[scatter_slots].set(updates_cast, mode="drop")
 
-    return jax.lax.fori_loop(jnp.int32(0), bound, _body, cache)
+    def _loop(cur_cache: jax.Array) -> jax.Array:
+        def _body(idx: jax.Array, c_buf: jax.Array) -> jax.Array:
+            return jax.lax.cond(
+                keep[idx],
+                lambda c: c.at[state_indices[idx]].set(updates_cast[idx]),
+                lambda c: c,
+                c_buf,
+            )
+
+        return jax.lax.fori_loop(jnp.int32(0), bound, _body, cur_cache)
+
+    return jax.lax.cond(bound >= vec_threshold, _vectorized, _loop, operand=cache)
 
 
 def pack_ragged_ssm_chunks(
