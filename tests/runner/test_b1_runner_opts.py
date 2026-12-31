@@ -267,6 +267,8 @@ class TestStageTimingMode:
 class TestSerializeCopyWait:
     def test_concurrent_waits_synchronize_once(self):
         entered = threading.Event()
+        t2_contending = threading.Event()
+        t2_done = threading.Event()
         release = threading.Event()
         sync_calls = 0
 
@@ -277,22 +279,50 @@ class TestSerializeCopyWait:
                 entered.set()
                 release.wait(timeout=5.0)
 
+        class ContendingLock:
+            def __init__(self):
+                self._lock = threading.Lock()
+                self._count_lock = threading.Lock()
+                self._entries = 0
+
+            def __enter__(self):
+                with self._count_lock:
+                    self._entries += 1
+                    if self._entries == 2:
+                        t2_contending.set()
+                self._lock.acquire()
+                return self
+
+            def __exit__(self, *args):
+                self._lock.release()
+
         state = AsyncTPUCopyState(
             chunks_cpu=[torch.zeros((2, 1), dtype=torch.int32)],
             chunk_real_lens=[2],
             copy_ready_event=SlowEvent(),
             serialize_wait=True,
         )
+        state._wait_lock = ContendingLock()
+
+        def run_t2():
+            state.wait()
+            t2_done.set()
 
         t1 = threading.Thread(target=state.wait)
-        t2 = threading.Thread(target=state.wait)
+        t2 = threading.Thread(target=run_t2)
         t1.start()
         assert entered.wait(timeout=5.0)
         t2.start()
+        assert t2_contending.wait(timeout=5.0)
+        # t2 must stay blocked on _wait_lock until t1 finishes synchronize().
+        assert not t2_done.wait(timeout=0.05)
         release.set()
         t1.join(timeout=5.0)
         t2.join(timeout=5.0)
 
+        assert not t1.is_alive()
+        assert not t2.is_alive()
+        assert t2_done.is_set()
         assert sync_calls == 1
         assert state.completed is True
 
