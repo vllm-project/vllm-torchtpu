@@ -1012,6 +1012,13 @@ def fused_conv1d_gdn(
             ckpt_indices=ckpt_indices,
             end_seq=distribution[0],
         )
+        # PER_SEQ writes the prefill rows into the bucket-size buffer. Under
+        # the output norm the ring kernel writes its rows straight into it:
+        # the norm zeroes the rows past the step's tokens, every other row is
+        # written.
+        out_rows = None
+        if ring_rows < padded_batch_size and norm_pending:
+            out_rows = padded_batch_size
         out_act, out_states = decode.batched_decode(
             meta,
             *(x[:ring_rows] for x in ring_acts),
@@ -1020,9 +1027,12 @@ def fused_conv1d_gdn(
             cfg=ring_cfg,
             per_seq=per_seq,
             norm=norm,
+            out_rows=out_rows,
         )
-        if ring_rows < padded_batch_size:
-            # PER_SEQ writes the prefill rows into the full-size buffer.
+        if out_act.shape[0] < padded_batch_size:
+            # Only the unfused ring returns fewer rows: the fused PER_SEQ and
+            # norm need a decode-shaped bucket, where ring_rows is the bucket.
+            assert per_seq is None
             out_act = jnp.pad(
                 out_act, ((0, padded_batch_size - ring_rows), (0, 0), (0, 0))
             )

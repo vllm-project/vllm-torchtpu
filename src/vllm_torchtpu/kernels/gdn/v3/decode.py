@@ -424,6 +424,53 @@ def _kernel_from_rows(
     )
 
 
+def _kernel_into_rows(
+    meta_ref,
+    qkv_ref,
+    b_ref,
+    a_ref,
+    states_ref,
+    weights_ref: memory_ref.WeightRefs,
+    out_hbm_ref,  # [M, n_v, d_v], M > N: rows past N are left as they are
+    states_out_ref,
+    rec_slots,
+    conv_slots,
+    sems,
+    qkv_rows_ref,
+    b_rows_ref,
+    a_rows_ref,
+    out_vmem_ref,  # [N, n_v, d_v]
+    out_sem,
+    *,
+    cfg: config.GDNConfig,
+    num_groups: int,
+):
+    """`_kernel_from_rows` writing its N rows into the first N of a taller output."""
+    copy = pltpu.make_async_copy(
+        out_vmem_ref, out_hbm_ref.at[pl.ds(0, out_vmem_ref.shape[0])], out_sem
+    )
+    _kernel_from_rows(
+        meta_ref,
+        qkv_ref,
+        b_ref,
+        a_ref,
+        states_ref,
+        weights_ref,
+        out_vmem_ref,
+        states_out_ref,
+        rec_slots,
+        conv_slots,
+        sems,
+        qkv_rows_ref,
+        b_rows_ref,
+        a_rows_ref,
+        cfg=cfg,
+        num_groups=num_groups,
+        before_drain=copy.start,
+    )
+    copy.wait()
+
+
 def _kernel_with_per_seq(
     meta_ref,
     qkv_ref,
@@ -514,11 +561,14 @@ def batched_decode(
     cfg: config.GDNConfig,
     per_seq: PerSeqPhase | None = None,
     norm: OutputNorm | None = None,
+    out_rows: int | None = None,
 ):
     """Runs one decode token per sequence, then `per_seq` and `norm`.
 
     Returns (out, states): out is [N, n_v, d_v], or the normed [N, n_v * d_v]
-    with `per_seq` and `norm`, which go together.
+    with `per_seq` and `norm`, which go together. With `out_rows` (> N, no
+    `per_seq`), out is [out_rows, n_v, d_v] with rows past N left unwritten,
+    for a PER_SEQ call to write the rest of a larger bucket into.
     """
     assert cfg.window_size == 1 and cfg.is_kda
     if (per_seq is None) != (norm is None):
@@ -558,7 +608,19 @@ def batched_decode(
         pltpu.SemaphoreType.DMA((2, num_groups)),
     ] + [pltpu.VMEM((x.shape[0], 1, x.shape[1]), x.dtype) for x in (qkv, b, a)]
     out_shape = cfg.get_out_shape()
-    if per_seq is None:
+    out_spec = vmem
+    if out_rows is not None:
+        assert per_seq is None and out_rows > cfg.batch_size
+        kernel = functools.partial(_kernel_into_rows, cfg=cfg, num_groups=num_groups)
+        scratch_shapes += [
+            pltpu.VMEM(out_shape.shape, out_shape.dtype),
+            pltpu.SemaphoreType.DMA(()),
+        ]
+        out_shape = jax.ShapeDtypeStruct(
+            (out_rows, *out_shape.shape[1:]), out_shape.dtype
+        )
+        out_spec = hbm
+    elif per_seq is None:
         kernel = functools.partial(_kernel_from_rows, cfg=cfg, num_groups=num_groups)
     else:
         kernel = functools.partial(
@@ -582,7 +644,7 @@ def batched_decode(
         kernel,
         out_shape=(out_shape, states),
         in_specs=tuple(in_specs),
-        out_specs=(vmem, state_spec),
+        out_specs=(out_spec, state_spec),
         scratch_shapes=tuple(scratch_shapes),
         input_output_aliases={4 + i: 1 + i for i in range(num_states)},
         compiler_params=pltpu.CompilerParams(
