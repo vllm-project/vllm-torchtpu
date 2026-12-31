@@ -27,16 +27,20 @@ every ``allocate_slots`` result.
 import inspect
 
 import pytest
+import torch
+from model_features_test_utils import turn_on
 from vllm.distributed.aux_output_connector.connector import (
     AuxOutputSchedulerConnector,
 )
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_coordinator import KVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheManager
-from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.kv_cache_interface import FullAttentionSpec
+from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 
 from tests.platforms import kv_decode_replay as replay
 from vllm_torchtpu.core import kv_decode_fast_path as fast_path
+from vllm_torchtpu.core import mamba_checkpoint_retention as mcr
 
 # Class attributes the engine-core patches below replace; restored after
 # each test.
@@ -47,10 +51,6 @@ _PATCHED = (
     (BlockPool, "get_cached_block"),
     (KVCacheManager, "new_step_starts"),
     (AuxOutputSchedulerConnector, "_gpu_cached"),
-    (MambaManager, "cache_blocks"),
-    (MambaManager, "_remove_blocks_in_range"),
-    (MambaManager, "remove_skipped_blocks"),
-    (MambaManager, "pop_blocks_for_free"),
     (KVCacheCoordinator, "free"),
     (KVCacheCoordinator, "pop_blocks_for_free"),
     (KVCacheManager, "allocate_slots"),
@@ -63,17 +63,15 @@ _PATCHED = (
 
 @pytest.fixture(
     params=[
-        pytest.param((False, False), id="retention_off"),
-        pytest.param((True, False), id="retention_on"),
-        pytest.param((True, True), id="pin_hit"),
+        pytest.param(mcr.OFF, id="retention_off"),
+        pytest.param(mcr.OWN, id="retention_on"),
+        pytest.param(mcr.OWN_AND_HIT, id="pin_hit"),
     ]
 )
 def served_patches(request, monkeypatch):
     """The engine core's KV patches as served, plus the fast path."""
     import vllm_torchtpu
-    from vllm_torchtpu.core import mamba_checkpoint_retention
 
-    retention, pin_hit = request.param
     for owner, name in _PATCHED:
         cur = getattr(owner, name, False)
         monkeypatch.setattr(
@@ -82,12 +80,16 @@ def served_patches(request, monkeypatch):
             inspect.unwrap(cur) if callable(cur) else cur,
             raising=False,
         )
-    monkeypatch.setattr(mamba_checkpoint_retention, "_pin_hit_checkpoint", False)
-    monkeypatch.setenv("VLLM_TPU_MAMBA_CHECKPOINT_RETENTION", "1" if retention else "0")
-    monkeypatch.setenv("VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT", "1" if pin_hit else "0")
+    turn_on(monkeypatch, mamba_checkpoint_retention=request.param)
+    KVCacheSpecRegistry.get_manager_class(
+        FullAttentionSpec(
+            block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
+        )
+    )
+    mcr.register_retained_checkpoint_mamba_spec()
     monkeypatch.setenv("VLLM_TPU_KV_DECODE_FAST_PATH", "1")
     vllm_torchtpu._patch_vllm_same_step_prefix_hits()
-    mamba_checkpoint_retention.patch_mamba_checkpoint_retention()
+    mcr.patch_mamba_checkpoint_free_order()
     assert fast_path.check_fingerprints() == []
     fast_path.patch_kv_decode_fast_path()
     assert getattr(KVCacheManager.allocate_slots, fast_path._PATCH_FLAG, False)
@@ -159,7 +161,6 @@ def test_fast_path_replay_matches_upstream_every_step(
 
 def test_fingerprints_cover_every_function_the_thresholds_encode(monkeypatch):
     import vllm_torchtpu
-    from vllm_torchtpu.core import mamba_checkpoint_retention
 
     for owner, name in _PATCHED:
         cur = getattr(owner, name, False)
@@ -169,10 +170,8 @@ def test_fingerprints_cover_every_function_the_thresholds_encode(monkeypatch):
             inspect.unwrap(cur) if callable(cur) else cur,
             raising=False,
         )
-    monkeypatch.setattr(mamba_checkpoint_retention, "_pin_hit_checkpoint", False)
-    monkeypatch.setenv("VLLM_TPU_MAMBA_CHECKPOINT_RETENTION", "1")
     vllm_torchtpu._patch_vllm_same_step_prefix_hits()
-    mamba_checkpoint_retention.patch_mamba_checkpoint_retention()
+    mcr.patch_mamba_checkpoint_free_order()
     assert fast_path._FINGERPRINTS
     assert all(value for value in fast_path._FINGERPRINTS.values())
     assert set(fast_path._analysed_functions()) == set(fast_path._FINGERPRINTS)
@@ -180,7 +179,6 @@ def test_fingerprints_cover_every_function_the_thresholds_encode(monkeypatch):
 
 def test_fingerprints_match_installed_vllm(monkeypatch):
     import vllm_torchtpu
-    from vllm_torchtpu.core import mamba_checkpoint_retention
 
     for owner, name in _PATCHED:
         cur = getattr(owner, name, False)
@@ -190,9 +188,8 @@ def test_fingerprints_match_installed_vllm(monkeypatch):
             inspect.unwrap(cur) if callable(cur) else cur,
             raising=False,
         )
-    monkeypatch.setenv("VLLM_TPU_MAMBA_CHECKPOINT_RETENTION", "1")
     vllm_torchtpu._patch_vllm_same_step_prefix_hits()
-    mamba_checkpoint_retention.patch_mamba_checkpoint_retention()
+    mcr.patch_mamba_checkpoint_free_order()
     assert fast_path.check_fingerprints() == []
 
 

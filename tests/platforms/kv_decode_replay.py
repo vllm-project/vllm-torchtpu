@@ -58,14 +58,20 @@ def served_kv_cache_config(monkeypatch, num_blocks: int):
         MambaSpec,
     )
 
+    from vllm_torchtpu.core.mamba_checkpoint_retention import (
+        maybe_retained_checkpoint_mamba_spec,
+    )
+
     page_bytes = 2048 * 1 * 64 * 2
-    mamba_spec = MambaSpec(
-        block_size=512,
-        shapes=((1, 64),),
-        dtypes=(torch.float32,),
-        mamba_cache_mode="align",
-        page_size_padded=page_bytes,
-        num_speculative_blocks=1,
+    mamba_spec = maybe_retained_checkpoint_mamba_spec(
+        MambaSpec(
+            block_size=512,
+            shapes=((1, 64),),
+            dtypes=(torch.float32,),
+            mamba_cache_mode="align",
+            page_size_padded=page_bytes,
+            num_speculative_blocks=1,
+        )
     )
     main_attn_spec = FullAttentionSpec(
         block_size=2048,
@@ -529,14 +535,12 @@ def snapshot(world: World, full_pool: bool = True) -> dict:
                 this_step=set(manager.cached_blocks_this_step),
                 own={
                     rid: {bid: b.block_id for bid, b in own.items()}
-                    for rid, own in manager.__dict__.get(
-                        "_tpu_own_checkpoints", {}
-                    ).items()
+                    for rid, own in manager.__dict__.get("_own_checkpoints", {}).items()
                 },
                 pinned={
                     rid: [b.block_id for b in blocks]
                     for rid, blocks in manager.__dict__.get(
-                        "_tpu_pinned_checkpoints", {}
+                        "_pinned_checkpoints", {}
                     ).items()
                 },
             )

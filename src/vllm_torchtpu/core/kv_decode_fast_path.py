@@ -109,9 +109,9 @@ _FINGERPRINTS = {
     "BlockPool.cache_partial_block": "29cb822d94a29101",
     "BlockPool._insert_block_hash": "1d3aacce1842c19b",
     "KVCacheBlock.set_block_hash": "85068d5f29c0e30e",
-    "retention.cache_blocks": "f2b8e54d7bea8575",
-    "retention.remove_skipped_blocks": "ad815d82a0a5e146",
-    "retention._remove_blocks_in_range": "617327e7f0da7c33",
+    "RetainedCheckpointMambaManager.cache_blocks": "353b440298a4ee32",
+    "RetainedCheckpointMambaManager.remove_skipped_blocks": "f6fc06e0ffb2e7b8",
+    "RetainedCheckpointMambaManager._remove_blocks_in_range": "69f329d674a99fc5",
     "same_step._insert_block_hash": "4b6163fb4882879b",
 }
 
@@ -150,6 +150,10 @@ def _analysed_functions() -> dict:
         SingleTypeKVCacheManager,
     )
 
+    from vllm_torchtpu.core.mamba_checkpoint_retention import (
+        RetainedCheckpointMambaManager,
+    )
+
     owners = {
         "kv_cache_coordinator": kv_cache_coordinator,
         "KVCacheManager": KVCacheManager,
@@ -158,23 +162,20 @@ def _analysed_functions() -> dict:
         "SingleTypeKVCacheManager": SingleTypeKVCacheManager,
         "FullAttentionManager": FullAttentionManager,
         "MambaManager": MambaManager,
+        "RetainedCheckpointMambaManager": RetainedCheckpointMambaManager,
         "CircularBufferManager": CircularBufferManager,
         "BlockPool": BlockPool,
         "KVCacheBlock": KVCacheBlock,
     }
-    retention_flag = "_tpu_mamba_checkpoint_retention_patch"
     found = {}
     for name in _FINGERPRINTS:
         owner, _, attr = name.partition(".")
-        if owner in ("retention", "same_step"):
+        if owner == "same_step":
             continue
         fn = owners[owner].__dict__.get(attr)
         if fn is None:
             found[name] = None
             continue
-        if owner == "MambaManager" and getattr(fn, retention_flag, False):
-            found["retention." + attr] = fn
-            fn = fn.__wrapped__
         if owner == "BlockPool" and getattr(
             fn, "_tpu_same_step_prefix_hit_patch", False
         ):
@@ -229,6 +230,10 @@ def _build_state(kv_cache_manager):
         MambaManager,
     )
 
+    from vllm_torchtpu.core.mamba_checkpoint_retention import (
+        RetainedCheckpointMambaManager,
+    )
+
     coordinator = kv_cache_manager.coordinator
     reason = None
     if type(coordinator) is not HybridKVCacheCoordinator:
@@ -243,7 +248,7 @@ def _build_state(kv_cache_manager):
             reason = "EAGLE block drop"
         elif kind is FullAttentionManager:
             groups.attention.append(manager)
-        elif kind is MambaManager:
+        elif kind in (MambaManager, RetainedCheckpointMambaManager):
             if manager.mamba_cache_mode != "align":
                 reason = f"mamba_cache_mode {manager.mamba_cache_mode}"
             elif manager.has_prefill_checkpoint_blocks:
@@ -272,8 +277,8 @@ def _build_state(kv_cache_manager):
         groups.tail_mode = "none"
     else:
         groups.tail_mode = "call"
-    groups.retention = getattr(
-        MambaManager.cache_blocks, "_tpu_mamba_checkpoint_retention_patch", False
+    groups.retention = any(
+        type(m) is RetainedCheckpointMambaManager for m in groups.state
     )
     groups.plans = {}
     return groups
@@ -369,8 +374,13 @@ def _plan(groups: _Groups, request):
             )
         ):
             return None
-        if groups.retention and request_id not in manager.__dict__.get(
-            "_tpu_own_checkpoints", ()
+        if (
+            groups.retention
+            and hasattr(manager, "_own_checkpoints")
+            and (
+                not manager._pins_checkpoints
+                or request_id not in manager._own_checkpoints
+            )
         ):
             return None
         block_size = manager.block_size
