@@ -2346,7 +2346,8 @@ def test_calibrate_eval_missing_chip_error_omits_expected_chip_hint(tmp_path):
     _edit_json(run / "gate_result.json", lambda d: d.update(accelerator=None))
     with pytest.raises(ValueError, match="did not record an accelerator chip") as exc:
         _calibrate(repo, [run], load_id="mmlu_pro")
-    assert "not None" not in str(exc.value)
+    assert "expected" not in str(exc.value)
+    assert str(exc.value).endswith("did not record an accelerator chip")
 
 
 def test_supported_flow_suites_matches_shell_table():
