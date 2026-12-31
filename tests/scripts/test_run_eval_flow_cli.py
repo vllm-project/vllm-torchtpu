@@ -3872,3 +3872,28 @@ def test_config_on_yaml_engine_keeps_legacy_suites_and_uses_default_eval_load_pa
     assert seeds["mmlu_llama"] == "0,1234,None,1234"
     assert "num_concurrent=32" in model_args["mmlu_pro"]
     assert "num_concurrent=128" in model_args["mmlu_llama"]
+
+
+@pytest.mark.parametrize("bad_eval", ["", "   "])
+def test_run_benchmarks_rejects_empty_eval_arg(flow, bad_eval):
+    """run_benchmarks.sh fails closed on empty or whitespace-only --eval."""
+    proc = subprocess.run(
+        [
+            "bash",
+            str(flow._bench_dir / "run_benchmarks.sh"),
+            "--config",
+            _YAML_ENGINE,
+            "--eval",
+            bad_eval,
+            "--results-dir",
+            str(flow.results_dir),
+            *flow.host_args,
+        ],
+        cwd=str(flow._repo),
+        env=flow._base_env(),
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 1
+    assert "--eval cannot be empty" in (proc.stdout + proc.stderr)
+    assert not flow.argv("vllm")

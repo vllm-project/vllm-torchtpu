@@ -71,6 +71,7 @@ REPO_DIR="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 # =============================================================================
 CONFIG_NAME="qwen3-coder-480b-fp8-tp8-ep"
 EVAL_REF=""
+EVAL_REF_SET=0
 DRY_RUN=0
 RESULTS_DIR_OVERRIDE="${RESULTS_DIR:-}"
 KEEP_ALIVE=0
@@ -106,6 +107,7 @@ while [[ $# -gt 0 ]]; do
         --eval)
             require_arg "$@"
             EVAL_REF="$2"
+            EVAL_REF_SET=1
             shift 2
             ;;
         --results-dir)
@@ -205,6 +207,11 @@ fi
 # =============================================================================
 # CONFIG_SOURCE is the shell code that sets the config's variables: a source of
 # configs/<name>.sh, or the assignments rendered from a co-located YAML engine.
+if [ "$EVAL_REF_SET" = "1" ] && [ -z "${EVAL_REF//[[:space:]]/}" ]; then
+    echo "ERROR: --eval cannot be empty"
+    exit 1
+fi
+
 if [ "$SERVE_ONLY" = "1" ] && [ -n "$EVAL_REF" ]; then
     echo "ERROR: --serve-only cannot be combined with --eval"
     exit 1
