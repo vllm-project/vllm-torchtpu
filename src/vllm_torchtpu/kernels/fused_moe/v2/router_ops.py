@@ -31,6 +31,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.fused_moe.v2.plan_kernel import _exact_matmul
 from vllm_torchtpu.kernels.fused_moe.v2.tuned_block_sizes import (
     NORMALIZED_ROUTER_BLOCK_ROWS,
 )
@@ -326,3 +327,124 @@ def select_finalize_normalized_router(
         interpret=interpret,
     )(scores, weight_scores, gate)
     return result[0].T, result[1].T, result[2].T
+
+
+def _route_payload_kernel(
+    x_ref,
+    v_ref,
+    gate_ref,
+    bits_ref,
+    w_ref,
+    p_ref,
+    ids_ref,
+    *,
+    topk,
+    n,
+    invalid_id,
+    scale_at,
+    count_at,
+):
+    """Select, mask and pack one decode shard's routing payload.
+
+    The selection is _select_kernel's (by x, weights from v), masked like
+    _row_routes. The payload is layer._pack_routing_exchange's: the
+    selections token-major in lanes [0, scale_at), the row-scale bits from
+    scale_at, the per-expert pair counts from count_at, zeros elsewhere.
+    """
+    valid = (
+        jnp.any(jnp.isfinite(v_ref[...]), axis=1, keepdims=True)
+        & jnp.any(
+            jnp.isfinite(gate_ref[...].astype(jnp.float32)), axis=1, keepdims=True
+        )
+    ).T
+    _select_kernel(
+        x_ref,
+        w_ref,
+        ids_ref,
+        topk=topk,
+        n=n,
+        v_ref=v_ref,
+        finalize_valid=valid,
+        invalid_id=invalid_id,
+    )
+    rows = x_ref.shape[0]
+    # [topk, rows] -> [rows, 128]: each token's selections on its own sublane.
+    ids = jnp.zeros((128, rows), jnp.int32)
+    sub = jax.lax.broadcasted_iota(jnp.int32, (128, rows), 0)
+    for k in range(topk):
+        ids = jnp.where(sub == k, ids_ref[k : k + 1, :], ids)
+    ids = ids.T
+    lane = jax.lax.broadcasted_iota(jnp.int32, (rows, n), 1)
+    counts = jnp.zeros((rows, n), jnp.int32)
+    for k in range(topk):
+        counts = counts + (ids[:, k : k + 1] == lane).astype(jnp.int32)
+    # Pair p = token * topk + slot: pick each lane's slot, then its token.
+    pair = jax.lax.broadcasted_iota(jnp.int32, (1, scale_at), 1)
+    token = ((pair.astype(jnp.float32) + 0.5) * (1.0 / topk)).astype(jnp.int32)
+    by_slot = _exact_matmul(
+        ids,
+        (
+            jax.lax.broadcasted_iota(jnp.int32, (128, scale_at), 0)
+            == pair - token * topk
+        ).astype(jnp.float32),
+        invalid_id,
+    )  # [rows, scale_at]: token t's selection in each pair lane's slot
+    pairs = jnp.sum(
+        jnp.where(
+            jax.lax.broadcasted_iota(jnp.int32, (rows, scale_at), 0) == token,
+            by_slot,
+            0,
+        ),
+        axis=0,
+        keepdims=True,
+    )
+    p_ref[...] = jnp.zeros(p_ref.shape, jnp.int32)
+    p_ref[:, 0:scale_at] = pairs
+    p_ref[:, scale_at : scale_at + rows] = bits_ref[...]
+    p_ref[:, count_at : count_at + n] = jnp.sum(counts, axis=0, keepdims=True)
+
+
+def route_payload(
+    scores: jax.Array,
+    weight_scores: jax.Array,
+    gate: jax.Array,
+    scale_bits: jax.Array,
+    *,
+    topk: int,
+    invalid_id: int,
+    layout: tuple[int, int, int],
+    interpret: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+    """Top-k and the routing payload of a decode-sized shard in one call.
+
+    Selects by `scores`, weighs by `weight_scores` (pallas_select's
+    two-table rule) and masks rows _row_routes drops (by `weight_scores` and
+    `gate`) to `invalid_id`. Returns the raw selected weights [R, topk]
+    (normalization stays with the caller) and the [1, width] payload of
+    `layout` = (scale offset, count offset, width) with `scale_bits` [R]
+    int32 in it.
+    """
+    R, N = scores.shape
+    scale_at, count_at, width = layout
+    assert scores.dtype == weight_scores.dtype == jnp.float32
+    assert weight_scores.shape == gate.shape == scores.shape
+    assert scale_bits.shape == (R,) and R % 8 == 0
+    assert scale_at >= R * topk and count_at - scale_at >= R and width - count_at >= N
+    weights, payload = pl.pallas_call(
+        functools.partial(
+            _route_payload_kernel,
+            topk=topk,
+            n=N,
+            invalid_id=invalid_id,
+            scale_at=scale_at,
+            count_at=count_at,
+        ),
+        out_shape=(
+            jax.ShapeDtypeStruct((topk, R), jnp.float32),
+            jax.ShapeDtypeStruct((1, width), jnp.int32),
+        ),
+        scratch_shapes=[pltpu.VMEM((topk, R), jnp.int32)],
+        interpret=interpret,
+        name=f"moe_route_payload_t{R}_k{topk}",
+    )(scores, weight_scores, gate, scale_bits.reshape(1, R))
+    return weights.T, payload

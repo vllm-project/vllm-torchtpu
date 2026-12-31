@@ -685,3 +685,62 @@ def test_per_token_score_bias_selects_each_row_with_its_own_bias(monkeypatch):
         mixed = route(jnp.where(rows, image, text))
         want = np.where(rows, route(image), route(text))
     np.testing.assert_array_equal(mixed, want)
+
+
+@pytest.mark.parametrize("rows", [16, 32])
+@pytest.mark.parametrize("near_ties", [False, True])
+def test_route_payload_matches_the_unfused_route(rows, near_ties, interpret):
+    """The decode route kernel's weights and payload equal, bit for bit, the
+    selector plus the layer's mask, histogram and payload packing."""
+    from vllm_torchtpu.kernels.fused_moe.v2 import layer
+    from vllm_torchtpu.kernels.fused_moe.v2.host import pair_block_hist
+
+    experts, topk = 384, 6
+    rng = np.random.default_rng(rows + near_ties)
+    gate = rng.normal(size=(rows, experts)).astype(np.float32)
+    if near_ties:
+        ranks = rng.permutation(experts).astype(np.float32)
+        gate[:] = np.float32(0.25) + ranks * np.spacing(np.float32(0.25))
+    # A NaN row, a padding row (-inf logits score a finite zero), an inf row.
+    gate[1], gate[rows - 1], gate[5] = np.nan, -np.inf, np.inf
+    gate = jnp.asarray(gate)
+    scores = layer._apply_scoring_fn(gate, "sqrtsoftplus")
+    bias = jnp.asarray((rng.normal(size=(experts,)) * 0.1).astype(np.float32))
+    if near_ties:
+        bias = -scores[3] + jnp.asarray((np.arange(experts) % 7) * 2**-23, jnp.float32)
+    scale_bits = jnp.asarray(rng.integers(0, 2**31 - 1, size=(rows,), dtype=np.int32))
+    layout = layer._exchange_layout(rows, topk, experts, True)
+
+    weights, payload = jax.jit(
+        functools.partial(
+            router_ops.route_payload,
+            topk=topk,
+            invalid_id=experts,
+            layout=layout,
+            interpret=interpret,
+        )
+    )(scores + bias, scores, gate, scale_bits)
+
+    ref_w, ref_i = jax.jit(
+        functools.partial(
+            router_ops.pallas_select,
+            topk=topk,
+            block_rows=rows,
+            interpret=interpret,
+        )
+    )(scores + bias, weight_scores=scores)
+    routes = layer._row_routes(scores, gate)
+    ref_i = jnp.where(routes, ref_i, jnp.int32(experts))
+    ref_payload = layer._pack_routing_exchange(
+        ref_i.reshape(-1),
+        scale_bits,
+        pair_block_hist(ref_i.reshape(1, -1), experts).sum(axis=0),
+        layout,
+    )
+    np.testing.assert_array_equal(np.asarray(weights), np.asarray(ref_w))
+    assert payload.shape == (1, layout[-1])
+    np.testing.assert_array_equal(np.asarray(payload)[0], np.asarray(ref_payload))
+    # The masked rows route nowhere and count nowhere.
+    pairs = np.asarray(payload)[0, : rows * topk].reshape(rows, topk)
+    assert (pairs[[1, rows - 1]] == experts).all()
+    assert np.asarray(payload)[0, layout[1] :].sum() == (pairs < experts).sum()

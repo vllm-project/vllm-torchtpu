@@ -79,6 +79,7 @@ from vllm_torchtpu.kernels.fused_moe.v2.router_ops import (
     finalize_normalized_router,
     normalized_router_block_rows,
     pallas_select,
+    route_payload,
     select_finalize_normalized_router,
 )
 from vllm_torchtpu.kernels.fused_moe.v2.token_parallel import (
@@ -841,6 +842,15 @@ def fused_ep_moe_v2(
         q_l = q_l.reshape(t_local, hidden // HIDDEN_LANE_BLOCK, HIDDEN_LANE_BLOCK)
         return gate_l, hash_l, q_l, row_scale_l
 
+    def finish_weights(topk_weights, row_routes):
+        """Renormalize and scale the selected weights; zero rows routed nowhere."""
+        if renormalize:
+            denom = jnp.maximum(topk_weights.sum(axis=-1, keepdims=True), 1e-20)
+            topk_weights = topk_weights / jnp.where(row_routes, denom, 1.0)
+        if routed_scaling_factor != 1.0:
+            topk_weights = topk_weights * jnp.float32(routed_scaling_factor)
+        return jnp.where(row_routes, topk_weights, 0.0)
+
     def select_local(gate_l, hash_l, score_bias_l, row_scale_l, expert_slot_l, rank_l):
         """Top-k, router weights, and this shard's routing payload.
 
@@ -871,14 +881,46 @@ def fused_ep_moe_v2(
         # finalization (`_to_slots`), so it takes the unfused route: the
         # fused finalize writes the invalid-id sentinel, which `_to_slots`
         # would clip onto a real expert's slot.
-        fused_finalize = (
-            normalized_rows is not None
-            and expert_slot_l is None
-            and (
-                mesh_ep_ranks is None
-                or tuple(mesh_ep_ranks) == tuple(range(len(mesh_ep_ranks)))
-            )
+        identity_mesh = mesh_ep_ranks is None or tuple(mesh_ep_ranks) == tuple(
+            range(len(mesh_ep_ranks))
         )
+        fused_finalize = (
+            normalized_rows is not None and expert_slot_l is None and identity_mesh
+        )
+        # The plan kernel reads nothing of the selection but the payload, so a
+        # decode shard selects and packs it in one call. The weights are
+        # normalized below exactly as on the unfused route.
+        if (
+            use_plan_kernel
+            and stage == "fused"
+            and t_local % 8 == 0
+            and normalized_rows is None
+            and score_bias_l is not None
+            and not row_bias
+            and hash_l is None
+            and expert_slot_l is None
+            and row_scale_l is not None
+            and identity_mesh
+        ):
+            topk_weights, packed = route_payload(
+                scores + score_bias_l.astype(jnp.float32),
+                scores,
+                gate_l,
+                lax.bitcast_convert_type(
+                    row_scale_l[:, 0].astype(jnp.float32), jnp.int32
+                ),
+                topk=topk,
+                invalid_id=e_total,
+                layout=layout,
+            )
+            row_routes = _row_routes(scores, gate_l)
+            return (
+                finish_weights(topk_weights, row_routes),
+                packed,
+                None,
+                None,
+                row_routes,
+            )
         # Mask invalid IDs only after remapping: the sentinel is not an expert.
         if fused_finalize:
             assert score_bias_l is not None
@@ -940,12 +982,7 @@ def fused_ep_moe_v2(
                 )
             else:
                 row_routes = _row_routes(scores, gate_l)
-                if renormalize:
-                    denom = jnp.maximum(topk_weights.sum(axis=-1, keepdims=True), 1e-20)
-                    topk_weights = topk_weights / jnp.where(row_routes, denom, 1.0)
-                if routed_scaling_factor != 1.0:
-                    topk_weights = topk_weights * jnp.float32(routed_scaling_factor)
-                topk_weights = jnp.where(row_routes, topk_weights, 0.0)
+                topk_weights = finish_weights(topk_weights, row_routes)
                 topk_idx = jnp.where(row_routes, topk_idx, jnp.int32(e_total))
         # A count of the masked rows would be the other half of this: an
         # incident today is degraded output against a completely clean log.
