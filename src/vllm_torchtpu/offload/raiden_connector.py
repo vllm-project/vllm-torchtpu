@@ -128,6 +128,7 @@ from vllm_torchtpu.offload.raiden_store import (
     RaidenOffloadingManager,
     TPURaidenStoreOffloadingSpec,
     draft_kv_layer_names,
+    parse_store_chunk_index_range,
 )
 from vllm_torchtpu.utils import (
     event_is_retired as _event_is_retired,
@@ -577,50 +578,6 @@ def _prefix_hit_block_ids(scheduler_output: SchedulerOutput, config) -> set[int]
             n = req.num_computed_tokens // tokens_per_block.get(group_idx, 1 << 62)
             hits.update(bid for bid in group[:n] if bid != 0)
     return hits
-
-
-STORE_CHUNK_INDEX_RANGE_KEY = "store_chunk_index_range"
-
-
-def parse_store_chunk_index_range(
-    extra_config: Mapping[str, Any],
-) -> tuple[int, int | None]:
-    """``kv_connector_extra_config["store_chunk_index_range"]``: ``[min, max)``.
-
-    Restricts which 0-based prompt/sequence chunk indices this replica stores
-    into its host DRAM pool (for non-overlapping P/D peer DRAM partitioning).
-    Unset / None returns ``(0, None)`` (all chunks stored).
-    """
-    raw = extra_config.get(STORE_CHUNK_INDEX_RANGE_KEY)
-    if raw is None or raw == "":
-        return 0, None
-    if not isinstance(raw, (list, tuple)) or len(raw) != 2:
-        raise ValueError(
-            f"{STORE_CHUNK_INDEX_RANGE_KEY} must be a 2-element [min, max] "
-            f"sequence, got {raw!r}"
-        )
-    raw_min, raw_max = raw
-    if raw_min is None:
-        min_idx = 0
-    elif isinstance(raw_min, bool) or not isinstance(raw_min, int) or raw_min < 0:
-        raise ValueError(
-            f"{STORE_CHUNK_INDEX_RANGE_KEY} min must be a non-negative integer "
-            f"or null, got {raw_min!r}"
-        )
-    else:
-        min_idx = raw_min
-    if raw_max is None:
-        max_idx: int | None = None
-    elif (
-        isinstance(raw_max, bool) or not isinstance(raw_max, int) or raw_max <= min_idx
-    ):
-        raise ValueError(
-            f"{STORE_CHUNK_INDEX_RANGE_KEY} max must be an integer > min "
-            f"({min_idx}) or null, got {raw_max!r}"
-        )
-    else:
-        max_idx = raw_max
-    return min_idx, max_idx
 
 
 class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
@@ -2677,7 +2634,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             if self._store_chunk_max is not None:
                 remote_keys.extend(all_keys[self._store_chunk_max :])
             if remote_keys:
-                remote_sent = self._raiden_manager.send_remote_touch(remote_keys[:256])
+                remote_sent = self._raiden_manager.send_remote_touch(remote_keys)
         return local_touched, remote_sent
 
     def has_probeable_external_prefix(

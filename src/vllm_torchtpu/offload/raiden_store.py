@@ -134,6 +134,13 @@ from vllm_torchtpu.offload.raiden_staging import (
     parse_staging_blocks,
     validate_load_rows,
 )
+from vllm_torchtpu.offload.remote_touch import (
+    ROLE_UNKNOWN,
+    RemoteTouchTransport,
+    infer_touch_role,
+    parse_host_port,
+    parse_peer_list,
+)
 
 if TYPE_CHECKING:
     import torch
@@ -727,7 +734,7 @@ class RaidenOffloadingManager(OffloadingManager):
     _remote_ttl_cache: collections.OrderedDict[bytes, tuple[float, Any]] | None = None
     _REMOTE_TTL_CACHE_CAP: int = 65536
     _lookup_match_mode_subset: Any = None
-    _remote_touch: Any = None
+    _remote_touch: RemoteTouchTransport | None = None
     _remote_touch_max_drain: int = 4
 
     def __init__(
@@ -781,6 +788,7 @@ class RaidenOffloadingManager(OffloadingManager):
         # Non-blocking UDP cross-instance DRAM MRU touch hints (0: off).
         remote_touch_port: int = 0,
         remote_touch_peers: Sequence[tuple[str, int]] = (),
+        remote_touch_role: int = ROLE_UNKNOWN,
         remote_touch_max_drain_per_step: int = 4,
         # Test overrides: allow injecting mock store instance and type bindings.
         store: Any = None,
@@ -963,11 +971,6 @@ class RaidenOffloadingManager(OffloadingManager):
         self._remote_touch = None
         self._remote_touch_max_drain = max(int(remote_touch_max_drain_per_step), 1)
         if remote_touch_port > 0 and (self._enable_global or remote_touch_peers):
-            from vllm_torchtpu.offload.remote_touch import (
-                RemoteTouchTransport,
-                parse_host_port,
-            )
-
             parsed_reg = parse_host_port(global_registry_address)
             reg_host = parsed_reg[0] if parsed_reg is not None else ""
             bind_host = "::" if ":" in store_server_ip else "0.0.0.0"
@@ -979,6 +982,7 @@ class RaidenOffloadingManager(OffloadingManager):
                     registry_host=reg_host,
                     store_server_ip=store_server_ip,
                     static_peers=remote_touch_peers,
+                    role=remote_touch_role,
                 )
             except OSError as exc:
                 logger.warning(
@@ -5171,6 +5175,50 @@ def build_worker_storage_backend_config(
     return cfg
 
 
+STORE_CHUNK_INDEX_RANGE_KEY = "store_chunk_index_range"
+
+
+def parse_store_chunk_index_range(
+    extra_config: Mapping[str, Any],
+) -> tuple[int, int | None]:
+    """``kv_connector_extra_config["store_chunk_index_range"]``: ``[min, max)``.
+
+    Restricts which 0-based prompt/sequence chunk indices this replica stores
+    into its host DRAM pool (for non-overlapping P/D peer DRAM partitioning).
+    Unset / None returns ``(0, None)`` (all chunks stored).
+    """
+    raw = extra_config.get(STORE_CHUNK_INDEX_RANGE_KEY)
+    if raw is None or raw == "":
+        return 0, None
+    if not isinstance(raw, (list, tuple)) or len(raw) != 2:
+        raise ValueError(
+            f"{STORE_CHUNK_INDEX_RANGE_KEY} must be a 2-element [min, max] "
+            f"sequence, got {raw!r}"
+        )
+    raw_min, raw_max = raw
+    if raw_min is None:
+        min_idx = 0
+    elif isinstance(raw_min, bool) or not isinstance(raw_min, int) or raw_min < 0:
+        raise ValueError(
+            f"{STORE_CHUNK_INDEX_RANGE_KEY} min must be a non-negative integer "
+            f"or null, got {raw_min!r}"
+        )
+    else:
+        min_idx = raw_min
+    if raw_max is None:
+        max_idx: int | None = None
+    elif (
+        isinstance(raw_max, bool) or not isinstance(raw_max, int) or raw_max <= min_idx
+    ):
+        raise ValueError(
+            f"{STORE_CHUNK_INDEX_RANGE_KEY} max must be an integer > min "
+            f"({min_idx}) or null, got {raw_max!r}"
+        )
+    else:
+        max_idx = raw_max
+    return min_idx, max_idx
+
+
 def _engine_nnodes(parallel_config: Any) -> int:
     """Nodes one engine's workers span."""
     return max(int(parallel_config.nnodes_within_dp), 1)
@@ -5789,8 +5837,6 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                 if evict_policy == "slru"
                 else None
             )
-            from vllm_torchtpu.offload.remote_touch import parse_peer_list
-
             base_touch_port = envs.VLLM_TPU_OFFLOAD_REMOTE_TOUCH_PORT
             remote_touch_peers = parse_peer_list(
                 envs.VLLM_TPU_OFFLOAD_REMOTE_TOUCH_PEERS
@@ -5808,6 +5854,9 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                 )
             remote_touch_port = (
                 base_touch_port + self.dp_rank_local if base_touch_port > 0 else 0
+            )
+            remote_touch_role = infer_touch_role(
+                *parse_store_chunk_index_range(self.extra_config)
             )
             self._manager = RaidenOffloadingManager(
                 kernel_physical_blocks_capacity=self.kernel_physical_blocks_capacity,
@@ -5849,6 +5898,7 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                 remote_lookup_ttl_ms=self.remote_lookup_ttl_ms,
                 remote_touch_port=remote_touch_port,
                 remote_touch_peers=remote_touch_peers,
+                remote_touch_role=remote_touch_role,
             )
         return self._manager
 

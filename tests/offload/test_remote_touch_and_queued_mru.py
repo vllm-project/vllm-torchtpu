@@ -420,6 +420,7 @@ def test_spec_get_manager_forwards_remote_touch_env_and_guards_dp(monkeypatch):
         (48, None, 50, list(range(50, 60)), list(range(0, 48))),
         (0, 48, 10, list(range(10, 48)), list(range(48, 60))),
         (16, 48, 8, list(range(16, 48)), list(range(0, 16)) + list(range(48, 60))),
+        (300, None, 302, list(range(302, 310)), list(range(300))),
     ],
 )
 def test_connector_touch_queued_prefix_splits_all_chunk_ranges(
@@ -449,7 +450,7 @@ def test_connector_touch_queued_prefix_splits_all_chunk_ranges(
 
     req = SimpleNamespace(
         skip_reading_prefix_cache=False,
-        block_hashes=[f"h{i}".encode() for i in range(60 * 8)],
+        block_hashes=[f"h{i}".encode() for i in range(max(60, chunk_min + 10) * 8)],
     )
     _, all_keys = sched._prefix_offload_keys(req, 0)
     local_n, remote_n = sched.touch_queued_prefix(req, local_chunks * 1024)
@@ -706,3 +707,336 @@ def test_queued_mru_local_false_skips_local_touch_keeps_remote_and_compile_cache
             spec, SimpleNamespace(), SimpleNamespace()
         )
         assert inst_on._queued_mru_local is True
+
+
+def test_remote_touch_multi_prefill_2p2d_discovery_and_immediate_push():
+    """In 2P2D+, Prefill-1 discovers all Decode peers via target-bound Hub
+    PEER_LIST replies, Decode never targets Prefill, late-joining Decode-2
+    pushes immediately even when an expired peer must be pruned during fanout,
+    stray foreign HELLOs cannot pollute active spoke Prefill-1, and misaddressed
+    PEER_LISTs are rejected."""
+    from vllm_torchtpu.offload.remote_touch import (
+        _OP_HEARTBEAT,
+        _OP_PEER_LIST,
+        ROLE_DECODE,
+        ROLE_PREFILL,
+        ROLE_UNKNOWN,
+        _decode_control_packet,
+        _is_touch_target,
+        encode_heartbeat,
+        encode_peer_list,
+        infer_touch_role,
+    )
+
+    assert infer_touch_role(48, None) == ROLE_PREFILL
+    assert infer_touch_role(0, 48) == ROLE_DECODE
+    assert infer_touch_role(0, None) == ROLE_UNKNOWN
+    assert infer_touch_role(16, 48) == ROLE_UNKNOWN
+    assert _is_touch_target(ROLE_DECODE, ROLE_PREFILL) is False
+    assert _is_touch_target(ROLE_PREFILL, ROLE_PREFILL) is False
+    assert _is_touch_target(ROLE_PREFILL, ROLE_DECODE) is True
+    assert _is_touch_target(ROLE_PREFILL, ROLE_UNKNOWN) is True
+
+    # Wire validation for HEARTBEAT and target-bound PEER_LIST packets.
+    hb = encode_heartbeat(11, NS, role=ROLE_DECODE)
+    assert _decode_control_packet(hb, NS) == (_OP_HEARTBEAT, 11, (ROLE_DECODE,))
+    assert _decode_control_packet(hb[:-1], NS) is None
+    assert _decode_control_packet(hb, NS_OTHER) is None
+
+    pl = encode_peer_list(
+        [("127.0.0.1", 28507, ROLE_DECODE), ("::1", 28508, ROLE_PREFILL)],
+        instance_id=12,
+        target_instance_id=77,
+        key_namespace=NS,
+    )
+    decoded_pl = _decode_control_packet(pl, NS)
+    assert decoded_pl is not None
+    assert decoded_pl[0] == _OP_PEER_LIST and decoded_pl[1] == 12
+    target_id, decoded_peers = decoded_pl[2]  # type: ignore[misc]
+    assert target_id == 77 and len(decoded_peers) == 2
+    assert _decode_control_packet(pl[:-1], NS) is None
+    assert _decode_control_packet(pl + b"\x00", NS) is None
+
+    p0 = RemoteTouchTransport(
+        port=0,
+        key_namespace=NS,
+        bind_host="127.0.0.1",
+        registry_host="127.0.0.1",
+        store_server_ip="127.0.0.1",
+        role=ROLE_PREFILL,
+    )
+    # Long hello_interval_s on p1 proves late Decode-2 discovery relies on the
+    # Hub's immediate fanout push rather than waiting for p1's next beacon.
+    p1 = RemoteTouchTransport(
+        port=0,
+        key_namespace=NS,
+        bind_host="127.0.0.1",
+        registry_host="127.0.0.1",
+        hello_port=p0.bound_port,
+        store_server_ip="127.0.0.2",
+        role=ROLE_PREFILL,
+        hello_interval_s=60.0,
+    )
+    d0 = RemoteTouchTransport(
+        port=0,
+        key_namespace=NS,
+        bind_host="127.0.0.1",
+        registry_host="127.0.0.1",
+        hello_port=p0.bound_port,
+        store_server_ip="127.0.0.3",
+        role=ROLE_DECODE,
+        hello_interval_s=0.1,
+        peer_ttl_s=1.0,
+    )
+    # Unpartitioned Decode (ROLE_UNKNOWN) must remain touchable by Prefill.
+    d1_legacy = RemoteTouchTransport(
+        port=0,
+        key_namespace=NS,
+        bind_host="127.0.0.1",
+        registry_host="127.0.0.1",
+        hello_port=p0.bound_port,
+        store_server_ip="127.0.0.4",
+        role=ROLE_UNKNOWN,
+        hello_interval_s=0.1,
+        peer_ttl_s=1.0,
+    )
+    d2: RemoteTouchTransport | None = None
+    try:
+        expected_decodes = {
+            ("127.0.0.1", d0.bound_port),
+            ("127.0.0.1", d1_legacy.bound_port),
+        }
+        assert _wait_until(lambda: set(p0._active_peers()) == expected_decodes)
+        assert _wait_until(lambda: set(p1._active_peers()) == expected_decodes)
+        assert ("127.0.0.1", p1.bound_port) not in p0._active_peers()
+        assert ("127.0.0.1", p0.bound_port) not in p1._active_peers()
+        # Decode never targets Prefill (default-path parity).
+        assert d0._active_peers() == []
+        assert d0.send_keys([_group_key(99, 0)]) == 0
+
+        # Prefill-1 sends TOUCH hints and BOTH Decode peers receive them.
+        k_from_p1 = [_group_key(i, 0) for i in range(4)]
+        assert p1.send_keys(k_from_p1) == 4
+        assert _wait_until(lambda: d0.snapshot_stats()["recv_keys"] == 4)
+        assert _wait_until(lambda: d1_legacy.snapshot_stats()["recv_keys"] == 4)
+        assert d0.drain_inbox(4) == [k_from_p1]
+        assert d1_legacy.drain_inbox(4) == [k_from_p1]
+
+        # Prefill-0 sends TOUCH hints: Decode peers receive them, Prefill-1 gets 0.
+        k_from_p0 = [_group_key(10 + i, 0) for i in range(3)]
+        assert p0.send_keys(k_from_p0) == 3
+        assert _wait_until(lambda: d0.snapshot_stats()["recv_keys"] == 7)
+        assert _wait_until(lambda: d1_legacy.snapshot_stats()["recv_keys"] == 7)
+        time.sleep(0.05)
+        assert p1.snapshot_stats()["recv_keys"] == 0
+
+        # Stray foreign HELLO and misaddressed PEER_LIST cannot pollute active
+        # spoke Prefill-1 or flip it into hub mode.
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as raw:
+            raw.sendto(encode_hello(1234, NS), ("127.0.0.1", p1.bound_port))
+            forged = encode_peer_list(
+                [("10.9.9.9", 53, ROLE_DECODE)],
+                instance_id=9999,
+                target_instance_id=p1._instance_id ^ 1,
+                key_namespace=NS,
+            )
+            raw.sendto(forged, ("127.0.0.1", p1.bound_port))
+        assert _wait_until(lambda: p1.snapshot_stats()["invalid_packets"] >= 1)
+        assert not p1._is_hub
+        assert set(p1._active_peers()) == expected_decodes
+        assert ("10.9.9.9", 53) not in p1._active_peers()
+
+        # Seed an expired peer on Hub right before Decode-2 joins: Hub must
+        # prune before fanout without crashing its receive thread!
+        with p0._lock:
+            p0._discovered_peers[("127.0.0.99", 29999)] = time.monotonic() - 1e4
+            p0._peer_roles[("127.0.0.99", 29999)] = ROLE_DECODE
+            p0._peer_ids[("127.0.0.99", 29999)] = 555
+
+        p1_hellos_before = p1.snapshot_stats()["hello_sent"]
+        d2 = RemoteTouchTransport(
+            port=0,
+            key_namespace=NS,
+            bind_host="127.0.0.1",
+            registry_host="127.0.0.1",
+            hello_port=p0.bound_port,
+            store_server_ip="127.0.0.5",
+            role=ROLE_DECODE,
+            hello_interval_s=0.1,
+        )
+        d2_addr = ("127.0.0.1", d2.bound_port)
+        all_three = expected_decodes | {d2_addr}
+        assert _wait_until(lambda: set(p1._active_peers()) == all_three, 1.5)
+        assert p0._recv_thread.is_alive()
+        assert p1.snapshot_stats()["hello_sent"] == p1_hellos_before
+
+        # Once the Hub ages out closed Decode-2, p1's next beacon drops it.
+        d2.close()
+        d2 = None
+
+        def _aged_out_everywhere() -> bool:
+            with p0._lock:
+                if d2_addr in p0._discovered_peers:
+                    p0._discovered_peers[d2_addr] = time.monotonic() - 1e4
+            p1._recv_sock.sendto(
+                p1._build_beacon_packet(), ("127.0.0.1", p0.bound_port)
+            )
+            return set(p1._active_peers()) == expected_decodes
+
+        assert _wait_until(_aged_out_everywhere, 2.0)
+    finally:
+        if d2 is not None:
+            d2.close()
+        d1_legacy.close()
+        d0.close()
+        p1.close()
+        p0.close()
+
+
+def test_remote_touch_hostname_and_vip_hub_self_detection():
+    """Both DNS-hostname resolution and Service-VIP self-echo detect hub mode
+    with zero foreign peers present."""
+    from vllm_torchtpu.offload.remote_touch import ROLE_PREFILL
+
+    # Bound off its advertised IP: no self-echo, only the resolved name matches.
+    p_dns = _free_udp_port()
+    hub_dns = RemoteTouchTransport(
+        port=p_dns,
+        key_namespace=NS,
+        bind_host="127.0.0.2",
+        registry_host="localhost",
+        hello_port=p_dns,
+        store_server_ip="127.0.0.1",
+        role=ROLE_PREFILL,
+        hello_interval_s=0.1,
+    )
+    p_vip = _free_udp_port()
+    hub_vip = RemoteTouchTransport(
+        port=p_vip,
+        key_namespace=NS,
+        bind_host="0.0.0.0",
+        registry_host="127.0.0.9",
+        hello_port=p_vip,
+        store_server_ip="127.0.0.1",
+        role=ROLE_PREFILL,
+        hello_interval_s=0.1,
+    )
+    try:
+        assert _wait_until(lambda: hub_dns._is_hub)
+        assert _wait_until(lambda: hub_vip._is_hub)
+    finally:
+        hub_vip.close()
+        hub_dns.close()
+
+
+@pytest.mark.parametrize("hub_role", ["prefill", "decode"])
+def test_remote_touch_every_prefill_reaches_every_decode_from_any_hub(hub_role):
+    """Whichever role hosts the registry address, and even behind a non-hairpin
+    VIP that never echoes back to its owner, every Prefill targets every Decode."""
+    from vllm_torchtpu.offload.remote_touch import ROLE_DECODE, ROLE_PREFILL
+
+    port = _free_udp_port()
+
+    def _peer(role: int, ip: str, **kwargs) -> RemoteTouchTransport:
+        return RemoteTouchTransport(
+            key_namespace=NS,
+            bind_host="127.0.0.1",
+            hello_port=port,
+            store_server_ip=ip,
+            role=role,
+            hello_interval_s=0.1,
+            **kwargs,
+        )
+
+    # 127.0.0.9 does not loop back to 127.0.0.1: owner never sees self-echo.
+    owner_role = ROLE_PREFILL if hub_role == "prefill" else ROLE_DECODE
+    owner = _peer(owner_role, "127.0.0.1", port=port, registry_host="127.0.0.9")
+    others = [
+        _peer(role, f"127.0.0.{i + 2}", port=0, registry_host="127.0.0.1")
+        for i, role in enumerate((ROLE_PREFILL, ROLE_DECODE))
+    ]
+    peers = [owner, *others]
+    try:
+        decodes = {("127.0.0.1", p.bound_port) for p in peers if p._role == ROLE_DECODE}
+        for p in peers:
+            want = decodes if p._role == ROLE_PREFILL else set()
+            assert _wait_until(lambda p=p, want=want: set(p._active_peers()) == want)
+        assert not owner._is_hub
+    finally:
+        for p in peers:
+            p.close()
+
+
+def test_remote_touch_static_peers_override_and_initial_role():
+    """Explicit static peers disable auto-discovery, filter self, and never let
+    Decode send hints; TPURaidenStoreOffloadingSpec sets initial role at init."""
+    from vllm_torchtpu.offload.remote_touch import ROLE_DECODE, ROLE_PREFILL
+
+    p_port = _free_udp_port()
+    d_port = _free_udp_port()
+    static_p = RemoteTouchTransport(
+        port=p_port,
+        key_namespace=NS,
+        bind_host="127.0.0.1",
+        registry_host="127.0.0.1",
+        hello_port=p_port,
+        store_server_ip="127.0.0.1",
+        static_peers=[("127.0.0.1", p_port), ("127.0.0.1", d_port)],
+        role=ROLE_PREFILL,
+    )
+    static_d = RemoteTouchTransport(
+        port=d_port,
+        key_namespace=NS,
+        bind_host="127.0.0.1",
+        registry_host="127.0.0.1",
+        hello_port=p_port,
+        store_server_ip="127.0.0.2",
+        static_peers=[("127.0.0.1", p_port)],
+        role=ROLE_DECODE,
+    )
+    try:
+        assert not static_p._is_hub
+        assert not static_p._send_hello
+        assert static_p._active_peers() == [("127.0.0.1", d_port)]
+        assert static_d._active_peers() == []
+        # Inbound discovery HELLO is ignored in static-override mode.
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as raw:
+            raw.sendto(encode_hello(777, NS), ("127.0.0.1", p_port))
+        time.sleep(0.05)
+        assert static_p._active_peers() == [("127.0.0.1", d_port)]
+        assert static_p.snapshot_stats()["hello_recv"] == 0
+    finally:
+        static_d.close()
+        static_p.close()
+
+    # The spec derives the role and the manager's transport starts with it.
+    captured: dict[str, int] = {}
+
+    def _fake_mgr(**kwargs):
+        captured["role"] = kwargs["remote_touch_role"]
+        return SimpleNamespace()
+
+    for chunk_range, expected_role in (
+        ([48, None], ROLE_PREFILL),
+        ([0, 48], ROLE_DECODE),
+    ):
+        captured.clear()
+        spec = _build_spec({"store_chunk_index_range": chunk_range})
+        with patch(
+            "vllm_torchtpu.offload.raiden_store.RaidenOffloadingManager",
+            side_effect=_fake_mgr,
+        ):
+            spec.get_manager()
+        assert captured["role"] == expected_role
+        mgr = make_manager(
+            FakeKVCacheStore(),
+            device_block_size_factor=1,
+            key_namespace=NS,
+            remote_touch_port=_free_udp_port(),
+            remote_touch_peers=[("127.0.0.1", d_port)],
+            remote_touch_role=captured["role"],
+        )
+        try:
+            assert mgr._remote_touch._role == expected_role
+        finally:
+            mgr.shutdown()
