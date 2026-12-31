@@ -1596,6 +1596,9 @@ class TpuPlatform(Platform):
                     scheduler_config.scheduler_cls,
                 )
 
+        if envs.VLLM_TPU_FIRST_TOKEN_HOLD_TOKENS:
+            _configure_first_token_coalescing(scheduler_config)
+
         kv_transfer_config = vllm_config.kv_transfer_config
         if kv_transfer_config is not None:
             _TPU_SUPPORTED_KV_CONNECTORS = {
@@ -1857,6 +1860,26 @@ def _get_linear_token_paddings(max_token_size: int, longest_pass: int) -> list[i
             len(paddings),
         )
     return paddings
+
+
+def _configure_first_token_coalescing(scheduler_config) -> None:
+    """Select FirstTokenCoalescingScheduler for VLLM_TPU_FIRST_TOKEN_HOLD_TOKENS."""
+    cls = (
+        "vllm_torchtpu.core.experimental.first_token_coalescing."
+        "FirstTokenCoalescingScheduler"
+    )
+    if scheduler_config.scheduler_cls not in (None, cls):
+        raise ValueError(
+            "VLLM_TPU_FIRST_TOKEN_HOLD_TOKENS needs its own scheduler, but "
+            f"scheduler {scheduler_config.scheduler_cls} is configured."
+        )
+    if not scheduler_config.async_scheduling:
+        raise ValueError("VLLM_TPU_FIRST_TOKEN_HOLD_TOKENS needs async scheduling.")
+    scheduler_config.scheduler_cls = cls
+    logger.info(
+        "Enabled FirstTokenCoalescingScheduler (VLLM_TPU_FIRST_TOKEN_HOLD_TOKENS=%d).",
+        envs.VLLM_TPU_FIRST_TOKEN_HOLD_TOKENS,
+    )
 
 
 def _configure_pipeline_chunks(vllm_config: VllmConfig) -> None:

@@ -164,6 +164,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS",
     "VLLM_TPU_SRPT_ATTN_WORK_CAP",
     "VLLM_TPU_SRPT_ATTN_TILE_TOKENS",
+    "VLLM_TPU_FIRST_TOKEN_HOLD_TOKENS",
     # Rust native runtime launcher and binary path; intercepted at CLI startup
     # before runtime and compilation.
     "VLLM_TPU_EXPERIMENTAL_USE_RUST",

@@ -213,6 +213,7 @@ if TYPE_CHECKING:
     VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS: int = 8
     VLLM_TPU_SRPT_ATTN_WORK_CAP: int = 0
     VLLM_TPU_SRPT_ATTN_TILE_TOKENS: int = 32
+    VLLM_TPU_FIRST_TOKEN_HOLD_TOKENS: int = 0
     VLLM_TPU_MEGAKERNEL: str = ""
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
@@ -1387,6 +1388,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # tile).
     "VLLM_TPU_SRPT_ATTN_TILE_TOKENS": env_nonnegative_int(
         "VLLM_TPU_SRPT_ATTN_TILE_TOKENS", 32
+    ),
+    # FirstTokenCoalescingScheduler (core/experimental/first_token_coalescing.py): while
+    # nothing decodes, hold a prompt's last chunk until the other pending
+    # prefills are scheduled, if they are at most this many prompt tokens
+    # (0 disables; selects the scheduler when no other one is configured).
+    "VLLM_TPU_FIRST_TOKEN_HOLD_TOKENS": env_nonnegative_int(
+        "VLLM_TPU_FIRST_TOKEN_HOLD_TOKENS", 0
     ),
     # Enable and configure the fused Pallas megakernel ("1"/"true" for defaults,
     # "ep"/"tp" for mode, or "mode=tp,buckets=8:16:32,verify_buckets=4:8:16,ab=1").
