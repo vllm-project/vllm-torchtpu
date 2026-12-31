@@ -369,6 +369,28 @@ def _pin_sparse_core(node: Any, core_id: int) -> bool:
     return True
 
 
+def _pin_chunk_joins(comp: Any, by_id: dict[int, Any]) -> bool:
+    """Run each dispatch chunk join on the SparseCore its gathers do not use.
+
+    A SparseCore runs its offloads in order, and libtpu puts about half the
+    joins on the core of the activation gathers: such a join starts only after
+    the last chunk's gather, and the kernel waits its whole 71 us for it.
+    """
+    changed = False
+    for node in comp.instructions:
+        if (
+            node.opcode != "async-start"
+            or "moe_chunk_join" not in node.metadata.op_name
+        ):
+            continue
+        gather = _nearest(node, by_id, "all_gather", "async-start")
+        config = json.loads(gather.backend_config or "{}") if gather else {}
+        cores = config.get("sparse_core_config", {}).get("core_ids", [])
+        if cores in (["0"], ["1"]):
+            changed |= _pin_sparse_core(node, 1 - int(cores[0]))
+    return changed
+
+
 def rewrite_moe_schedule(blob: bytes) -> bytes | None:
     """Match by kernel operands, never frontend argument names or module order.
 
@@ -406,6 +428,7 @@ def rewrite_moe_schedule(blob: bytes) -> bytes | None:
                 multicore_done.append(node)
         priorities: dict[int, int] = {}
         comp_changed = False
+        changed |= _pin_chunk_joins(comp, by_id)
         kernels: list[Any] = []
         layers: list[tuple[Any, Any, Any]] = []
 

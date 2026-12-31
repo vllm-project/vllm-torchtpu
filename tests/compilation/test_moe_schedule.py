@@ -195,3 +195,40 @@ def test_metadata_independent_work_fills_the_metadata_wait():
     for n in instructions:
         for dependency in (*n.operand_ids, *n.control_predecessor_ids):
             assert positions[dependency] < positions[n.id]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "gather_cores, pinned",
+    [(("0",), ["1"]), (("1",), ["0"]), (("0", "1"), None)],
+)
+def test_chunk_join_leaves_the_sparse_core_of_its_gather(gather_cores, pinned):
+    module = Module(entry_computation_id=1)
+    comp = module.computations.add(id=1)
+
+    def node(id, opcode, operands, marker, cores=()):
+        instruction = comp.instructions.add(id=id, name=str(id), opcode=opcode)
+        instruction.operand_ids.extend(operands)
+        instruction.metadata.op_name = marker
+        if cores:
+            instruction.backend_config = json.dumps(
+                {"sparse_core_config": {"core_ids": list(cores)}}
+            ).encode()
+
+    node(1, "parameter", [], "")
+    node(2, "async-start", [1], "shard_map/all_gather", gather_cores)
+    node(3, "async-done", [2], "shard_map/all_gather")
+    node(4, "async-start", [3, 1], "shard_map/moe_chunk_join/mpmd_map", ("0",))
+    node(5, "async-done", [4], "")
+    comp.root_id = 5
+
+    rewritten = rewrite_moe_schedule(module.SerializeToString())
+    if pinned is None:
+        assert rewritten is None
+        return
+    by_id = {n.id: n for n in Module.FromString(rewritten).computations[0].instructions}
+    assert json.loads(by_id[4].backend_config)["sparse_core_config"] == {
+        "core_ids": pinned,
+        "core_id_mutability": False,
+    }
+    assert by_id[2].backend_config == comp.instructions[1].backend_config
