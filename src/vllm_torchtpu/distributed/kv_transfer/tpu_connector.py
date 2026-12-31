@@ -4109,11 +4109,6 @@ class TPURaidenConnectorWorker:
                     ]
                 )
                 self._stage3_raw_manifest = raw_manifest
-                # Keep all producer packed staging rows in one unified FIFO lane:
-                # 98% of AgentX sends are <=256 pages, so carving off a 512-row
-                # small lane halves effective capacity for normal traffic while
-                # leaving the 1,024-row large lane mostly idle.
-                small_lane_rows, small_lane_max_pages = (0, 0)
                 requested_window = (
                     0 if self.is_producer else dist_utils.get_stage3_dst_window_blocks()
                 )
@@ -4141,8 +4136,6 @@ class TPURaidenConnectorWorker:
                         if compact_draft_slots > 0
                         else None
                     ),
-                    small_lane_rows=small_lane_rows,
-                    small_lane_max_pages=small_lane_max_pages,
                     all_gather=self._stage3_all_gather,
                     dst_window_blocks=effective_window,
                     load_srpt_credit_pages=(
@@ -4228,8 +4221,6 @@ class TPURaidenConnectorWorker:
                     row_bytes=staging.row_bytes,
                 )
                 self._stage3_raw_manifest = raw_manifest
-                # Unified single-lane FIFO (see draft-coupled branch above).
-                small_lane_rows, small_lane_max_pages = (0, 0)
                 requested_window = (
                     0 if self.is_producer else dist_utils.get_stage3_dst_window_blocks()
                 )
@@ -4248,8 +4239,6 @@ class TPURaidenConnectorWorker:
                     staging=staging,
                     rows=StagingRows(packed_rows),
                     slice_pages=slice_pages,
-                    small_lane_rows=small_lane_rows,
-                    small_lane_max_pages=small_lane_max_pages,
                     all_gather=self._stage3_all_gather,
                     dst_window_blocks=effective_window,
                     load_srpt_credit_pages=(

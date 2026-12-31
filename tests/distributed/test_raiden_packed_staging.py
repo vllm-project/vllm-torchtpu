@@ -3812,7 +3812,7 @@ def _shm_gather_tp2_worker(rank: int, port: int, result_queue: Any) -> None:
 
 
 class TestStage3Wave3BFastPath:
-    """Unit tests for Wave 3B-1 Stage-3 Decode fast path & 2-lane producer."""
+    """Unit tests for the Stage-3 Decode fast path and producer staging rows."""
 
     def test_shm_all_gather_objects_same_node_tp2(self):
         """Same-node TP2 workers initialize POSIX SHM gather rings once and
@@ -4470,334 +4470,81 @@ class TestStage3Wave3BFastPath:
         assert worker._stage3_source_work_units(req_meta)[0][0] == "rpc2_inplace"
         assert worker._raiden_destination_work_units()[0][0] == "rpc2_inplace"
 
-    def test_producer_two_lane_bypass_draft_parity_cancel_and_multirank_skew(
+    def test_producer_draft_rows_return_when_registration_does_not_happen(
         self, monkeypatch
     ):
-        """Producer 2-lane static partition eliminates HoL blocking behind
-        giant sends, preserves draft SWA row-lane parity on all exit paths,
-        supports cancel/dedup, and stays deadlock-free under TP release skew."""
-        pack_batches: list[list[int]] = []
+        """Target and draft staging rows both come back when a packing send is
+        cancelled, or its registration is refused or fails."""
+        ctrl = PackedStage3StagingController(
+            tag=TAG_MM3_PACKED,
+            staging=MagicMock(pools=["p0"]),
+            rows=StagingRows(10),
+            draft_tag=TAG_MM3_DRAFT_PACKED,
+            draft_staging=MagicMock(pools=["d0"]),
+            draft_rows=StagingRows(10),
+            draft_sliding_window=2048,
+        )
+        ev = _FakePackEvent(retired=False)
+        ctrl.enqueue_staging_pack_fence = lambda: ev  # type: ignore[method-assign]
 
-        def _fake_pack(
-            staging: Any,
-            src_blocks: Any,
-            dst_rows: Any,
-            chunk_max: int = 128,
-        ) -> None:
-            del staging, src_blocks, chunk_max
-            pack_batches.append(list(dst_rows))
+        def _free() -> tuple[int, int]:
+            assert ctrl.draft_rows is not None
+            return ctrl.rows.num_free, ctrl.draft_rows.num_free
 
-        monkeypatch.setattr(ps, "pack_blocks_chunked", _fake_pack)
-
-        def _make_ctrl() -> PackedStage3StagingController:
-            ctrl = PackedStage3StagingController(
-                tag=TAG_MM3_PACKED,
-                staging=MagicMock(pools=["p0"]),
-                rows=StagingRows(10),
-                draft_tag=TAG_MM3_DRAFT_PACKED,
-                draft_staging=MagicMock(pools=["d0"]),
-                draft_rows=StagingRows(10),
-                draft_sliding_window=2048,
-                small_lane_rows=4,
-                small_lane_max_pages=2,
-            )
-            ctrl.sync_staging = lambda: None  # type: ignore[method-assign]
-            return ctrl
-
-        ctrl = _make_ctrl()
-        assert ctrl.max_transfer_rows == 6
-        assert ctrl._small_rows is not None
-        assert ctrl._small_draft_rows is not None
-
-        # Requests exceeding large-lane capacity (6) fail fast.
-        with pytest.raises(ValueError, match="exceeding capacity 6"):
+        def _enqueue_and_pack(**pages: int) -> None:
             ctrl.enqueue_sends(
                 reqs_to_send={
-                    "too_big": SendMeta(
-                        uuid=1,
-                        local_block_ids=list(range(7)),
-                        num_tokens=7 * 1024,
+                    req_id: SendMeta(
+                        uuid=100 + i,
+                        local_block_ids=list(range(20 * i, 20 * i + n)),
+                        num_tokens=n * 1024,
                         expiration_time=9e9,
                     )
+                    for i, (req_id, n) in enumerate(pages.items())
                 },
                 terminal_sends={},
                 registered_sends={},
                 page_tokens=128,
                 src_dcp_size=8,
             )
-
-        # Enqueue G1 (5 pages, fits large), G2 (4 pages, blocks large),
-        # S1 (2 pages, fits small), S2 (2 pages, fits small), S3 (1 page, waits
-        # in small).
-        ctrl.enqueue_sends(
-            reqs_to_send={
-                "G1": SendMeta(
-                    uuid=10,
-                    local_block_ids=[0, 1, 2, 3, 4],
-                    num_tokens=5 * 1024,
-                    expiration_time=9e9,
-                ),
-                "G2": SendMeta(
-                    uuid=11,
-                    local_block_ids=[10, 11, 12, 13],
-                    num_tokens=4 * 1024,
-                    expiration_time=9e9,
-                ),
-                "S1": SendMeta(
-                    uuid=12,
-                    local_block_ids=[20, 21],
-                    num_tokens=2 * 1024,
-                    expiration_time=9e9,
-                ),
-                "S2": SendMeta(
-                    uuid=13,
-                    local_block_ids=[30, 31],
-                    num_tokens=2 * 1024,
-                    expiration_time=9e9,
-                ),
-                "S3": SendMeta(
-                    uuid=14,
-                    local_block_ids=[40],
-                    num_tokens=1024,
-                    expiration_time=9e9,
-                ),
-            },
-            terminal_sends={},
-            registered_sends={},
-            page_tokens=128,
-            src_dcp_size=8,
-        )
-        assert ctrl.num_pending_sends == 5
-
-        registered: list[str] = []
-
-        def _reg(req_id, req_meta, scheduler_ids, src_rows, pool_spans):
-            del req_meta, scheduler_ids, src_rows, pool_spans
-            registered.append(req_id)
-            return True
-
-        def _drain(target: PackedStage3StagingController, reg_fn: Any) -> None:
-            target.drain_pending_sends(
+            ctrl.drain_pending_sends(
                 page_tokens=128,
                 src_dcp_size=8,
                 transfer_rank=0,
-                transfer_parallelism=2,
+                transfer_parallelism=1,
                 row_bytes=1024,
                 draft_row_bytes=256,
-                register_one=reg_fn,
+                register_one=lambda *_a: True,
+                asynchronous=True,
             )
 
-        _drain(ctrl, _reg)
-        # S1 and S2 bypassed blocked G2; G1 + S1 + S2 packed in ONE target call!
-        assert set(registered) == {"S1", "S2", "G1"}
-        # One target pack call + one draft pack call for the combined wave.
-        assert len(pack_batches) == 2
-        assert ctrl.num_pending_sends == 2
-        assert {rid for rid, _ in ctrl.iter_pending_sends()} == {"S3", "G2"}
+        with pytest.raises(ValueError, match="exceeding capacity 10"):
+            _enqueue_and_pack(too_big=11)
 
-        # Verify disjoint row ownership & draft lane parity.
-        assert set(ctrl.send_rows["S1"]) <= ctrl._small_row_ids
-        assert set(ctrl.send_rows["S2"]) <= ctrl._small_row_ids
-        assert set(ctrl.send_rows["G1"]).isdisjoint(ctrl._small_row_ids)
-        assert set(ctrl.draft_send_rows["S1"]) <= ctrl._small_draft_row_ids
-        assert set(ctrl.draft_send_rows["G1"]).isdisjoint(ctrl._small_draft_row_ids)
+        monkeypatch.setattr(ps, "pack_blocks_chunked", lambda *_a, **_kw: None)
+        _enqueue_and_pack(cancelled=2, refused=1, ok=1)
+        assert _free() == (6, 6)
+        ctrl.cancel_packing_send_slices({"cancelled"})
+        ev.retired = True
+        owned: dict[str, tuple[list[int], list[Any]]] = {}
 
-        # Dedup detects S3 in small pending queue; cancel drops S3 cleanly.
-        ctrl.enqueue_sends(
-            reqs_to_send={
-                "S3": SendMeta(
-                    uuid=14,
-                    local_block_ids=[40],
-                    num_tokens=1024,
-                    expiration_time=9e9,
-                )
-            },
-            terminal_sends={},
-            registered_sends={},
-            page_tokens=128,
-            src_dcp_size=8,
-        )
-        assert ctrl.num_pending_sends == 2
-        dropped = ctrl.cancel_pending_send_slices(["S3"])
-        assert [d.slice_req_id for d in dropped] == ["S3"]
-        assert ctrl.num_pending_sends == 1
+        def _register(req_id, _meta, _ids, src_rows, pool_spans) -> bool:
+            if req_id == "refused":
+                return False
+            owned[req_id] = (list(src_rows), list(pool_spans))
+            return True
 
-        # Releasing G1 unblocks G2 immediately even while small lane is full!
-        ctrl.release_send_rows("G1")
-        _drain(ctrl, _reg)
-        assert "G2" in ctrl.send_rows
-        assert not ctrl.has_pending_sends
+        ctrl.drain_packing_sends(register_one=_register)
+        assert list(owned) == list(ctrl.send_rows) == ["ok"]
+        assert _free() == (9, 9)
 
-        # Releasing remaining rows restores 100% of both target & draft pools.
-        for rid in ("S1", "S2", "G2"):
-            ctrl.release_send_rows(rid)
-        assert ctrl.rows.num_free == 6
-        assert ctrl._small_rows.num_free == 4
-        assert ctrl.draft_rows is not None and ctrl.draft_rows.num_free == 6
-        assert ctrl._small_draft_rows.num_free == 4
+        # A registration that fails hands its rows back through this call.
+        ctrl.return_unregistered_send_rows(*owned["ok"])
+        assert _free() == (10, 10)
 
-        # Exception rollback during pack returns both lanes cleanly.
-        ctrl.enqueue_sends(
-            reqs_to_send={
-                "RB_S": SendMeta(
-                    uuid=20,
-                    local_block_ids=[1, 2],
-                    num_tokens=2048,
-                    expiration_time=9e9,
-                ),
-                "RB_L": SendMeta(
-                    uuid=21,
-                    local_block_ids=[3, 4, 5],
-                    num_tokens=3072,
-                    expiration_time=9e9,
-                ),
-            },
-            terminal_sends={},
-            registered_sends={},
-            page_tokens=128,
-            src_dcp_size=8,
-        )
-
-        def _boom(*args: Any, **kwargs: Any) -> None:
-            raise RuntimeError("pack failed")
-
-        monkeypatch.setattr(ps, "pack_blocks_chunked", _boom)
-        with pytest.raises(RuntimeError, match="pack failed"):
-            _drain(ctrl, _reg)
-        assert ctrl.rows.num_free == 6
-        assert ctrl._small_rows.num_free == 4
-        assert ctrl.draft_rows.num_free == 6
-        assert ctrl._small_draft_rows.num_free == 4
-
-        # 2-rank staggered-release multi-rank skew: zero AB-BA deadlock.
-        monkeypatch.setattr(ps, "pack_blocks_chunked", _fake_pack)
-        rank0 = _make_ctrl()
-        rank1 = _make_ctrl()
-        stream = {
-            "G1": SendMeta(
-                uuid=101,
-                local_block_ids=[0, 1, 2, 3],
-                num_tokens=4096,
-                expiration_time=9e9,
-            ),
-            "G2": SendMeta(
-                uuid=102,
-                local_block_ids=[4, 5, 6, 7],
-                num_tokens=4096,
-                expiration_time=9e9,
-            ),
-            "S1": SendMeta(
-                uuid=103,
-                local_block_ids=[8, 9],
-                num_tokens=2048,
-                expiration_time=9e9,
-            ),
-            "S2": SendMeta(
-                uuid=104,
-                local_block_ids=[10, 11],
-                num_tokens=2048,
-                expiration_time=9e9,
-            ),
-            "S3": SendMeta(
-                uuid=105,
-                local_block_ids=[12, 13],
-                num_tokens=2048,
-                expiration_time=9e9,
-            ),
-            "G3": SendMeta(
-                uuid=106,
-                local_block_ids=[14, 15, 16, 17],
-                num_tokens=4096,
-                expiration_time=9e9,
-            ),
-        }
-        for rank_ctrl in (rank0, rank1):
-            rank_ctrl.enqueue_sends(
-                reqs_to_send=stream,
-                terminal_sends={},
-                registered_sends={},
-                page_tokens=128,
-                src_dcp_size=8,
-            )
-            _drain(rank_ctrl, lambda *a: True)
-
-        # Complete sends only when registered on BOTH ranks, with opposite
-        # staggered release order across rank 0 and rank 1.
-        completed: set[str] = set()
-        for _ in range(10):
-            both_reg = (set(rank0.send_rows) & set(rank1.send_rows)) - completed
-            if not both_reg:
-                break
-            ordered = sorted(both_reg)
-            # Staggered release: rank0 drops first item, rank1 drops last item.
-            r0_drop = ordered[0]
-            r1_drop = ordered[-1]
-            rank0.release_send_rows(r0_drop)
-            rank1.release_send_rows(r1_drop)
-            # Drain while skewed, then release counterparts.
-            _drain(rank0, lambda *a: True)
-            _drain(rank1, lambda *a: True)
-            if r1_drop != r0_drop:
-                rank0.release_send_rows(r1_drop)
-                rank1.release_send_rows(r0_drop)
-                _drain(rank0, lambda *a: True)
-                _drain(rank1, lambda *a: True)
-            completed.add(r0_drop)
-            completed.add(r1_drop)
-
-        assert completed == set(stream)
-        for rank_ctrl in (rank0, rank1):
-            assert not rank_ctrl.has_pending_sends
-            assert rank_ctrl.rows.num_free == 6
-            assert rank_ctrl._small_rows is not None
-            assert rank_ctrl._small_rows.num_free == 4
-            assert rank_ctrl.draft_rows is not None
-            assert rank_ctrl.draft_rows.num_free == 6
-            assert rank_ctrl._small_draft_rows is not None
-            assert rank_ctrl._small_draft_rows.num_free == 4
-
-    def test_producer_small_lane_controller_bounds_and_unified_admission(
-        self, monkeypatch
-    ):
-        """Optional 2-lane controller bounds remain enforced, while producer
-        Stage-3 admission keeps all packed_staging_rows in one unified FIFO
-        lane (no 512-row small-lane partition starving <=256-page sends)."""
-        # Controller rejects unreachable large lane (small_lane_max_pages >= large).
-        with pytest.raises(ValueError, match="small_lane_max_pages"):
-            PackedStage3StagingController(
-                tag=TAG_MM3_PACKED,
-                staging=MagicMock(pools=["p0"]),
-                rows=StagingRows(10),
-                small_lane_rows=6,
-                small_lane_max_pages=4,
-            )
-
-        # Consumer methods fail fast when 2-lane producer partitioning is active.
-        ctrl = PackedStage3StagingController(
-            tag=TAG_MM3_PACKED,
-            staging=MagicMock(pools=["p0"]),
-            rows=StagingRows(10),
-            small_lane_rows=4,
-            small_lane_max_pages=2,
-        )
-        with pytest.raises(ValueError, match="producer sends"):
-            ctrl.enqueue_load(
-                req_id="c1",
-                req_meta=SimpleNamespace(num_tokens=1024, has_draft=False),
-                local_blocks=[0],
-                synchronous=False,
-            )
-        with pytest.raises(ValueError, match="producer sends"):
-            ctrl.drain_pending_loads(
-                tp_group=None,
-                tp_rank=0,
-                aborted_req_ids=set(),
-                load_block_ids={},
-                reclaim_delay_s=1.0,
-                on_drop=lambda *a: None,
-                on_dispatch=lambda *a: None,
-            )
-
+    def test_producer_unified_single_lane_admission(self, monkeypatch):
+        """Producer Stage-3 admission keeps all packed_staging_rows in one
+        unified FIFO lane."""
         # Real producer admission with surplus packed_staging_rows (1536 vs
         # max_req_blocks=16) must leave all 1536 target+draft rows unified.
         import torch
@@ -4915,96 +4662,8 @@ class TestStage3Wave3BFastPath:
         assert admitted is not None
         assert admitted.rows.num_free == 1536
         assert admitted.max_transfer_rows == 1536
-        assert admitted._small_rows is None
         assert admitted.draft_rows is not None
         assert admitted.draft_rows.num_free == 1536
-        assert admitted._small_draft_rows is None
-
-    def test_producer_two_lane_async_pack_cancel_and_pre_register_rollback(
-        self, monkeypatch
-    ):
-        """Async 2-lane packing returns small-lane target+draft rows cleanly on
-        cancel, register_one False/exception, and return_unregistered_send_rows."""
-        monkeypatch.setattr(ps, "pack_blocks_chunked", lambda *a, **kw: None)
-        ctrl = PackedStage3StagingController(
-            tag=TAG_MM3_PACKED,
-            staging=MagicMock(pools=["p0"]),
-            rows=StagingRows(10),
-            draft_tag=TAG_MM3_DRAFT_PACKED,
-            draft_staging=MagicMock(pools=["d0"]),
-            draft_rows=StagingRows(10),
-            draft_sliding_window=2048,
-            small_lane_rows=4,
-            small_lane_max_pages=2,
-        )
-        ev = _FakePackEvent(retired=False)
-        ctrl.enqueue_staging_pack_fence = lambda: ev  # type: ignore[method-assign]
-        monkeypatch.setattr(ps, "event_is_retired", lambda e: e.retired)
-
-        ctrl.enqueue_sends(
-            reqs_to_send={
-                "S_cancel": SendMeta(
-                    uuid=201,
-                    local_block_ids=[0, 1],
-                    num_tokens=2048,
-                    expiration_time=9e9,
-                ),
-                "S_false": SendMeta(
-                    uuid=202,
-                    local_block_ids=[2],
-                    num_tokens=1024,
-                    expiration_time=9e9,
-                ),
-                "S_ok": SendMeta(
-                    uuid=203,
-                    local_block_ids=[3],
-                    num_tokens=1024,
-                    expiration_time=9e9,
-                ),
-            },
-            terminal_sends={},
-            registered_sends={},
-            page_tokens=128,
-            src_dcp_size=8,
-        )
-        ctrl.drain_pending_sends(
-            page_tokens=128,
-            src_dcp_size=8,
-            transfer_rank=0,
-            transfer_parallelism=1,
-            row_bytes=1024,
-            draft_row_bytes=256,
-            register_one=lambda *a: True,
-            asynchronous=True,
-        )
-        assert ctrl._small_rows is not None and ctrl._small_rows.num_free == 0
-        ctrl.cancel_packing_send_slices(["S_cancel"])
-        ev.retired = True
-
-        seen_spans: dict[str, tuple[list[int], list[Any]]] = {}
-
-        def _reg_mixed(req_id, req_meta, scheduler_ids, src_rows, pool_spans):
-            del req_meta, scheduler_ids
-            if req_id == "S_false":
-                return False
-            seen_spans[req_id] = (list(src_rows), list(pool_spans))
-            return True
-
-        ctrl.drain_packing_sends(register_one=_reg_mixed)
-        # S_cancel (2 rows) and S_false (1 row) returned to small lane; S_ok (1) live.
-        assert ctrl._small_rows.num_free == 3
-        assert ctrl._small_draft_rows is not None
-        assert ctrl._small_draft_rows.num_free == 3
-        assert list(ctrl.send_rows) == ["S_ok"]
-
-        # Simulate pre-register failure rollback via return_unregistered_send_rows.
-        s_ok_rows = ctrl.send_rows.pop("S_ok")
-        ctrl.draft_send_rows.pop("S_ok", None)
-        ctrl.return_unregistered_send_rows(s_ok_rows, seen_spans["S_ok"][1])
-        assert ctrl._small_rows.num_free == 4
-        assert ctrl._small_draft_rows.num_free == 4
-        assert ctrl.rows.num_free == 6
-        assert ctrl.draft_rows is not None and ctrl.draft_rows.num_free == 6
 
 
 class TestStage3Wave5CDecodeWindowAndSrpt:
@@ -6120,9 +5779,7 @@ class TestStage3Wave5CDecodeWindowAndSrpt:
         )
         assert cons._stage3_packed_reclaim_delay_s() == 180.0
 
-        # Windowing enabled: max(120, 290) + 60 = 350s on both sides.
-        monkeypatch.setenv("TPU_RAIDEN_STAGE3_DST_WINDOW_BLOCKS", "64")
-        assert prod._stage3_packed_reclaim_delay_s() == 350.0
+        # Windowed consumer: max(120, 290) + 60 = 350s.
         cons._stage3_packed = PackedStage3StagingController(
             tag=TAG_MM3_PACKED,
             staging=MagicMock(pools=["p0"]),
