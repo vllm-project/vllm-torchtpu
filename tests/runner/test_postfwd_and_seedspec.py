@@ -552,6 +552,7 @@ class TestL6SeedSpec:
             _mamba_offset_seeded={"r_cross", "r_stay"},
             mamba_slot_read_offsets=torch.zeros(32, dtype=torch.int32),
             _pool_block_split=1,
+            _two_slot_ckpts=False,
             requests={"r_cross": object(), "r_stay": object()},
             _mamba_column_stride=lambda: 16,
             input_batch=SimpleNamespace(
@@ -566,8 +567,9 @@ class TestL6SeedSpec:
             _pending_mamba_seed_copies=[],
             _pending_mamba_offset_copies=[],
             _pending_mamba_spec_dsts=[],
-            _spec_seed_sources=lambda _s, _c, _n: torch.zeros(
-                len(_s), dtype=torch.int32
+            _spec_seed_sources=lambda _s, _c, _n: (
+                torch.zeros(len(_s), dtype=torch.int32),
+                None,
             ),
             _expand_pool_split=lambda s, d: (s, d),
             _pad_to_bucket=lambda xs, pad=0: xs,
