@@ -33,6 +33,9 @@ from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadataBuilderContext,
     HostScheduleSnapshot,
     _gather_prefill_ckpt_ids,
+    _staged_walk_products,
+    block_table_walk_plan,
+    split_staged_walk_products,
     stage_block_table_uploads,
     stage_h2d_upload,
 )
@@ -746,6 +749,93 @@ class TestAttentionMetadataBuilderPlumbing:
         assert set(ctx.staged_block_tables) == {0}
         assert ctx.staged_mamba_products is None
         assert ctx.staged_block_tables[0].numel() == 4 * 4
+
+    @pytest.mark.parametrize(
+        "unified_kv_layout,compact_slot_ids,derives",
+        [(True, False, True), (True, True, False), (False, False, False)],
+    )
+    def test_walk_plan_takes_compact_slot_ids_from_its_caller(
+        self, unified_kv_layout, compact_slot_ids, derives
+    ):
+        """The plan batches a mamba group's index derivation exactly when
+        build() would derive the indices: on the unified layout without
+        compact slot ids. It takes compact_slot_ids from the caller and does
+        not read the runner's _has_mamba_state."""
+        runner = self._make_runner_mock(num_groups=2)
+        runner._unified_kv_layout = unified_kv_layout
+        runner._has_mamba_state = not compact_slot_ids
+        attn = self._make_builder(runner, kv_cache_group_id=0)
+        mamba = self._make_mamba_builder(runner, kv_cache_group_id=1)
+        self._make_attn_groups(runner, [attn, mamba])
+
+        plan = block_table_walk_plan(
+            runner, True, 1, 4, compact_slot_ids=compact_slot_ids
+        )
+
+        assert plan.gids == (0, 1)
+        derived = [plan.gids[entry] for entry, _, _, _ in plan.mamba_geom]
+        assert derived == ([1] if derives else [])
+
+    def test_staged_walk_leaves_compact_slot_ids_to_build(self):
+        """With compact slot ids in the context, the staged walk derives no
+        mamba indices, even on the unified layout, and build() hands out
+        the compact ids."""
+        runner = self._make_runner_mock(num_groups=2)
+        runner._unified_kv_layout = True
+        attn = self._make_builder(runner, kv_cache_group_id=0)
+        mamba = self._make_mamba_builder(runner, kv_cache_group_id=1)
+        self._make_attn_groups(runner, [attn, mamba])
+        slot_ids = torch.tensor([3, 1, 0, 0], dtype=torch.int32)
+        ctx = AttentionMetadataBuilderContext(
+            num_reqs=2,
+            start_index=0,
+            use_max_model_len=True,
+            seq_lens=torch.tensor([1, 17, 0, 0], dtype=torch.int32),
+            query_start_loc=torch.arange(5, dtype=torch.int32),
+            request_distribution=torch.tensor([2, 2, 2], dtype=torch.int32),
+            mamba_state_indices=slot_ids,
+        )
+        runner._attn_metadata_builder_ctx = ctx
+
+        stage_block_table_uploads(runner, ctx, 4)
+        meta = mamba.build(common_prefix_len=0, common_attn_metadata=self._make_cm(4))
+
+        assert set(ctx.staged_block_tables) == {0, 1}
+        assert ctx.staged_mamba_products is None
+        assert meta.mamba_state_indices is slot_ids
+
+    @pytest.mark.parametrize("prefill_ckpts", [False, True])
+    def test_split_reads_a_window_boundary_only_with_a_window(self, prefill_ckpts):
+        """_staged_walk_products emits the two-slot window boundary only with
+        a checkpoint window wider than 1, and split_staged_walk_products reads
+        it only then, so two_slot=True without a window splits like
+        two_slot=False."""
+        staged = torch.tensor([3, 4, 5, 6], dtype=torch.int32)
+        seq_lens = torch.tensor([20, 5], dtype=torch.int32)
+        table_geom = ((0, 2, 2),)
+        mamba_geom = ((0, 2, 16, 1 if prefill_ckpts else None),)
+        offsets = torch.ones(2, dtype=torch.int32) if prefill_ckpts else None
+        products = _staged_walk_products(
+            staged, seq_lens, table_geom, mamba_geom, 1, offsets, None, True
+        )
+
+        tables, mamba, window_boundary = split_staged_walk_products(
+            (0,), mamba_geom, 1, prefill_ckpts, products, two_slot=True
+        )
+        want_tables, want_mamba, _ = split_staged_walk_products(
+            (0,), mamba_geom, 1, prefill_ckpts, products
+        )
+
+        assert window_boundary is None
+        assert torch.equal(tables[0], want_tables[0])
+        state, ckpt, prefill_ckpt = mamba[0]
+        want_state, _, want_prefill_ckpt = want_mamba[0]
+        assert torch.equal(state, want_state)
+        assert ckpt is None
+        if prefill_ckpts:
+            assert torch.equal(prefill_ckpt, want_prefill_ckpt)
+        else:
+            assert prefill_ckpt is None
 
     @pytest.mark.parametrize("num_groups", [1, 3])
     def test_each_staged_walk_owns_its_host_buffer(self, num_groups):

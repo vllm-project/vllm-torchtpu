@@ -350,9 +350,7 @@ def test_smem_caps_match_metadata_and_schedule_geometry(
         0,
     )
     for use_max, pages in [(True, expected_pages), (False, most_pages)]:
-        _, metadata_pages = builder._block_table_geometry(
-            SimpleNamespace(use_max_model_len=use_max)
-        )
+        _, metadata_pages = builder._block_table_geometry(use_max, mamba_ckpt_window=1)
         assert metadata_pages == pages
         seqs, schedule_pages, page_size = TPUModelRunner._attention_kernel_shapes(
             runner, use_max
