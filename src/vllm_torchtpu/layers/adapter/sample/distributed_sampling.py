@@ -167,7 +167,7 @@ def _shard_bound_tensor(
     """Reads a shard-bound buffer if registered, else builds a scalar tensor."""
     buf: object = getattr(head, attr, None)
     if isinstance(buf, torch.Tensor):
-        return buf.to(dtype=torch.int32, device=device)
+        return cast(torch.Tensor, buf).to(dtype=torch.int32, device=device)
     return torch.tensor(
         getattr(head.shard_indices, attr), dtype=torch.int32, device=device
     )

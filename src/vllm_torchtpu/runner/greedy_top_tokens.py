@@ -165,13 +165,10 @@ def _verify_passthrough_compute_logits(
             orig_cache.update(orig_cache_copy)
         else:
             model._suppress_token_ids_cache = orig_cache  # type: ignore[assignment]
-    ok = (
-        probe.calls == 1
-        and probe.matched
-        and isinstance(out, torch.Tensor)
-        and out.shape == expected.shape
-        and torch.equal(out, expected)
-    )
+    if probe.calls != 1 or not probe.matched or not isinstance(out, torch.Tensor):
+        return False, ()
+    out_tensor = cast(torch.Tensor, out)
+    ok = out_tensor.shape == expected.shape and torch.equal(out_tensor, expected)
     return ok, suppress_ids if ok else ()
 
 
