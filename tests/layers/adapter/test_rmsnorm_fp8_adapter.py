@@ -1137,6 +1137,7 @@ def test_tpu_runner_load_model_arms_target_model_only(monkeypatch, enabled):
         parallel_config=SimpleNamespace(pipeline_parallel_size=1),
         is_pooling_model=True,
         _pp_is_last=True,
+        _two_slot_ckpts=False,
         _is_async_drafter=True,
         speculative_config=SimpleNamespace(use_eagle=lambda: False),
         drafter=None,
