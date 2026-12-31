@@ -163,3 +163,25 @@ def test_capture_helper_actually_captures():
     with captured_warnings() as messages:
         logging.getLogger("vllm.test").warning("x %s y", WARNING_PHRASE)
     assert any(WARNING_PHRASE in m for m in messages)
+
+
+def test_registered_name_pages_like_its_storage_dtype(monkeypatch):
+    """A --kv-cache-dtype a model directory registers is laid out in its
+    storage dtype."""
+    from vllm_torchtpu import dtype_utils, kv_cache_dtypes
+
+    monkeypatch.setattr(kv_cache_dtypes, "_REGISTERED", {})
+    dtypes = dtype_utils.TPU_STR_DTYPE_TO_TORCH_DTYPE
+    saved = dict(dtypes)
+    try:
+        # A name vLLM lists, so the merge leaves vLLM's registry alone.
+        kv_cache_dtypes.register_model_kv_cache_dtype(
+            "int4_per_token_head", "float8_e4m3fn", "ArchA"
+        )
+        for num_kv_heads, head_size in FP8_HALVES:
+            assert page_bytes(num_kv_heads, head_size, "int4_per_token_head") == (
+                page_bytes(num_kv_heads, head_size, FP8)
+            )
+    finally:
+        dtypes.clear()
+        dtypes.update(saved)

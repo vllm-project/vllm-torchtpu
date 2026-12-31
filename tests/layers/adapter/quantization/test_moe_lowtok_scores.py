@@ -109,6 +109,7 @@ def _statics(**kw):
         "use_sparse_core": False,
         "skip_padded_tokens": False,
         "onehot_moe_permute_threshold": 0,
+        "topk_weights_float32": False,
         "gmm_rhs_stream": False,
         "gmm_tuned_fp8_moe": False,
         **kw,
@@ -390,6 +391,7 @@ def test_fp8_all_gather_forward_gathers_before_the_grouped_kernel(enabled, monke
         _use_adaptive_fused_moe=False,
         _moe_lowtok_scores_op=op,
         _gmm_primary_experts=None,
+        _tpu_topk_weights_float32=False,
     )
     x = torch.empty(16, 512)
     out = fp8.VllmFp8MoEMethodTPU.apply_monolithic(
@@ -479,9 +481,8 @@ def test_the_kernel_gets_the_top_k_weight_dtype_fused_moe_func_uses(
     monkeypatch, float32, has_copies
 ):
     """Within the cap the kernel rounds its routing weights through bf16 only
-    when fused_moe_func would carry bf16 top-k weights: under
-    TPU_MOE_TOPK_WEIGHTS_FLOAT32 it keeps them in float32."""
-    monkeypatch.setenv("TPU_MOE_TOPK_WEIGHTS_FLOAT32", "1" if float32 else "0")
+    when fused_moe_func would carry bf16 top-k weights: with
+    topk_weights_float32 it keeps them in float32."""
     monkeypatch.setattr(scores, "moe_lowtok", Mock(return_value="lowtok"))
     x = jnp.zeros((4, 8), dtype=jnp.bfloat16)
     s = jnp.zeros((4, 512), dtype=jnp.float32)
@@ -511,7 +512,7 @@ def test_the_kernel_gets_the_top_k_weight_dtype_fused_moe_func_uses(
             *tables,
             topk=10,
             has_copies=has_copies,
-            **_statics(max_tokens=64),
+            **_statics(max_tokens=64, topk_weights_float32=float32),
         )
         == "lowtok"
     )
@@ -522,7 +523,7 @@ def test_the_kernel_gets_the_top_k_weight_dtype_fused_moe_func_uses(
 def test_grouped_fallback_leaves_the_weight_dtype_to_fused_moe_func(monkeypatch):
     """Above the cap the routing weights reach fused_moe_func in float32, as
     the softmax computes them, so fused_moe_func's own cast decides their dtype
-    (TPU_MOE_TOPK_WEIGHTS_FLOAT32, tested in tests/layers/core/
+    (by the topk_weights_float32 it is given, tested in tests/layers/core/
     test_fused_moe_gmm.py), as for the grouped path; a cast to the
     activations' bf16 in the op would discard the option."""
     monkeypatch.setattr(scores, "fused_moe_func", Mock(return_value="gmm"))
@@ -544,6 +545,40 @@ def test_grouped_fallback_leaves_the_weight_dtype_to_fused_moe_func(monkeypatch)
     top2 = jax.lax.top_k(logits, 2)[0]
     assert weights.dtype == jnp.float32
     np.testing.assert_array_equal(np.asarray(weights), jax.nn.softmax(top2, axis=-1))
+
+
+@pytest.mark.parametrize("float32", [False, True])
+def test_the_top_k_weight_dtype_setting_reaches_both_paths(monkeypatch, float32):
+    """op_statics reads additional_config["tpu_moe_topk_weights_float32"] when
+    the op is built, as the FP8 method does; the grouped fallback passes it to
+    fused_moe_func, which casts the routing weights by it."""
+    monkeypatch.setattr(
+        scores,
+        "get_current_vllm_config_or_none",
+        lambda: SimpleNamespace(
+            additional_config={"tpu_moe_topk_weights_float32": float32}
+        ),
+    )
+    assert scores.op_statics().topk_weights_float32 is float32
+    monkeypatch.setattr(scores, "fused_moe_func", Mock(return_value="gmm"))
+    x = jnp.zeros((3, 8), dtype=jnp.bfloat16)
+    logits = jnp.arange(12, dtype=jnp.float32).reshape(3, 4)
+    w13 = jnp.zeros((4, 8, 16), dtype=jnp.float8_e4m3fn)
+    w2 = jnp.zeros((4, 8, 8), dtype=jnp.float8_e4m3fn)
+    s13 = jnp.ones((4, 1, 1, 16), dtype=jnp.float32)
+    s2 = jnp.ones((4, 1, 1, 8), dtype=jnp.float32)
+    scores._moe_scores_fn(
+        x,
+        logits,
+        w13,
+        w2,
+        s13,
+        s2,
+        jnp.int32(0),
+        topk=2,
+        **_statics(topk_weights_float32=float32),
+    )
+    assert scores.fused_moe_func.call_args.kwargs["topk_weights_float32"] is float32
 
 
 def test_grouped_fallback_runs_the_gmm_schedule_it_is_given(monkeypatch):
@@ -879,6 +914,7 @@ def test_fp8_forward_takes_the_scores_entry_when_armed(monkeypatch, armed):
         _use_adaptive_fused_moe=False,
         _moe_lowtok_scores_op=Mock() if armed else None,
         _gmm_primary_experts=None,
+        _tpu_topk_weights_float32=False,
     )
     layer = make_layer()
     layer.w13_bias = layer.w2_bias = None
@@ -1054,8 +1090,6 @@ def test_copies_past_the_hot_table_keep_the_ids_entry(
 def test_in_op_row_cap_dispatches_copy_aware_lowtok_or_fused_moe_func(
     monkeypatch, rows, lowtok
 ):
-    # The kwargs below expect bf16 routing weights, whatever the shell sets.
-    monkeypatch.setenv("TPU_MOE_TOPK_WEIGHTS_FLOAT32", "0")
     monkeypatch.setattr(scores, "moe_lowtok", Mock(return_value="lowtok_copies"))
     monkeypatch.setattr(scores, "fused_moe_func", Mock(return_value="gmm_copies"))
     x = jnp.zeros((rows, 8), dtype=jnp.bfloat16)

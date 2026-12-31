@@ -36,6 +36,8 @@ def _cfgs(
     unpack=False,
     rhs_stream=True,
     groups=8,
+    global_scale=False,
+    compact_scale=False,
 ):
     """The fields use_rhs_stream reads: a GMM2 of 4096 x 1024 per expert."""
     return SimpleNamespace(
@@ -44,7 +46,12 @@ def _cfgs(
         out_size_n=1024,
         tiles=SimpleNamespace(tile_n=tile_n, tile_k=tile_k),
         dims=SimpleNamespace(size_k=4096, size_group=groups),
-        rhs_cfgs=SimpleNamespace(has_bias=has_bias, should_unpack=unpack),
+        rhs_cfgs=SimpleNamespace(
+            has_bias=has_bias,
+            should_unpack=unpack,
+            has_global_scale=global_scale,
+            has_compact_scale=compact_scale,
+        ),
     )
 
 
@@ -70,6 +77,10 @@ def test_off_whole_expert_tiles_keep_emit_pipeline():
         # fetch ahead.
         (_cfgs(groups=1), False),
         (_cfgs(groups=2), True),
+        # The slots hold FP32 scales, and the streamed run rebuilds the rhs
+        # buffers without a global scale.
+        (_cfgs(global_scale=True), False),
+        (_cfgs(compact_scale=True), False),
     ],
     ids=[
         "whole_expert",
@@ -80,6 +91,8 @@ def test_off_whole_expert_tiles_keep_emit_pipeline():
         "packed",
         "one_group",
         "two_groups",
+        "global_scale",
+        "compact_scale",
     ],
 )
 def test_on_only_whole_expert_tiles_stream(cfgs, streamed):

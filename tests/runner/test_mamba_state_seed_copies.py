@@ -34,9 +34,11 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from model_features_test_utils import turn_on
 
 import vllm_torchtpu.runner.tpu_runner as runner_mod
 from vllm_torchtpu.gdn_pool_layout import PrefillCheckpointUnits
+from vllm_torchtpu.runner import spec_seed_rows
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
 BLOCK_SIZE = 256
@@ -46,6 +48,15 @@ NUM_BLOCKS = 32
 _HAS_SPLIT = "_pool_block_split" in inspect.getsource(
     TPUModelRunner._collect_mamba_state_seed_copies
 )
+
+
+@pytest.fixture(autouse=True, params=[False, True], ids=["eager_seed", "fused_seed"])
+def spec_seed_rows_compiled(request, monkeypatch):
+    """Every selection test runs with SharedFeatures.spec_seed_rows_compiled
+    off (the default, eager per-group selection) and on (one program per
+    buffer set): both must stage the same pairs."""
+    turn_on(monkeypatch, spec_seed_rows_compiled=request.param)
+    return request.param
 
 
 def _table(block_rows, num_rows=16, num_cols=8):
@@ -67,6 +78,7 @@ def _make_self(
     ckpt_window=1,
     read_offsets=None,
     bm_layout=None,
+    two_slot=False,
 ):
     """Build a minimal fake runner ``self`` for the collector.
 
@@ -107,6 +119,8 @@ def _make_self(
         # 1 = no speculative checkpoint group; > 1 takes the sliding-group
         # path exercised at the bottom of this file.
         _mamba_ckpt_window=ckpt_window,
+        # Two-slot GDN checkpoints (read codes instead of offsets).
+        _two_slot_ckpts=two_slot,
         # The collector reads the manager block size from cache_config, not
         # the runner's init-time snapshot (the executor finalizes it after
         # the runner is constructed).
@@ -128,6 +142,7 @@ def _make_self(
         "_pad_dev_to_bucket",
         "_expand_pool_split",
         "_spec_seed_sources",
+        "_spec_seed_copies",
         "_copy_mamba_state_blocks",
         "_mamba_column_stride",
     ):
@@ -610,8 +625,11 @@ def test_non_spec_crossing_keeps_the_state_block_source():
 # --- copy-plan pool split derivation -----------------------------------------
 
 
-def _copy_plan_split(raw_shape, raw_dtype, manager_tokens, page_bytes):
-    """Run `_build_mamba_copy_plan` on a minimal config; return the split."""
+def _copy_plan_split(
+    raw_shape, raw_dtype, manager_tokens, page_bytes, num_speculative_blocks=0, **fields
+):
+    """Run `_build_mamba_copy_plan` on a minimal config (runner `fields`
+    override the fake's); return the split."""
     from vllm.v1.kv_cache_interface import KVCacheTensor, MambaSpec
 
     spec = MambaSpec(
@@ -619,6 +637,7 @@ def _copy_plan_split(raw_shape, raw_dtype, manager_tokens, page_bytes):
         dtypes=(torch.bfloat16, torch.float32),
         block_size=manager_tokens,
         page_size_padded=page_bytes,
+        num_speculative_blocks=num_speculative_blocks,
     )
     raw = torch.zeros(raw_shape, dtype=raw_dtype)
     kv_cache_config = SimpleNamespace(
@@ -641,11 +660,46 @@ def _copy_plan_split(raw_shape, raw_dtype, manager_tokens, page_bytes):
         _mamba_copy_plan=None,
         _mamba_state_block_size=None,
         _pool_block_split=1,
+        _two_slot_ckpts=False,
     )
+    for name, value in fields.items():
+        setattr(fake, name, value)
+    fake._mamba_column_stride = lambda: TPUModelRunner._mamba_column_stride(fake)
     TPUModelRunner._build_mamba_copy_plan(
         fake, kv_cache_config, {"model.layers.0.lin": raw}, None
     )
     return fake._pool_block_split
+
+
+@pytest.mark.parametrize("manager_tokens,allowed", [(256, True), (4, True), (3, False)])
+def test_two_slot_copy_plan_needs_mamba_blocks_of_one_verify_window(
+    manager_tokens, allowed
+):
+    # A verify window of 3 drafts must complete at most one mamba block.
+    kernel_block_bytes = 2 * 64 * 2 * 128 * 2
+    args = ((16, 2, 64, 2, 128), torch.bfloat16, manager_tokens, kernel_block_bytes)
+    fields = dict(
+        _two_slot_ckpts=True,
+        speculative_config=SimpleNamespace(num_speculative_tokens=3),
+    )
+    if allowed:
+        _copy_plan_split(*args, num_speculative_blocks=1, **fields)
+    else:
+        with pytest.raises(ValueError, match="one verify window"):
+            _copy_plan_split(*args, num_speculative_blocks=1, **fields)
+
+
+def test_two_slot_copy_plan_refuses_a_group_with_other_speculative_blocks():
+    # A mamba group whose layers keep one block per window position does not
+    # run the two-slot kernel.
+    kernel_block_bytes = 2 * 64 * 2 * 128 * 2
+    args = ((16, 2, 64, 2, 128), torch.bfloat16, 256, kernel_block_bytes)
+    fields = dict(
+        _two_slot_ckpts=True,
+        speculative_config=SimpleNamespace(num_speculative_tokens=3),
+    )
+    with pytest.raises(ValueError, match="declares 3 speculative blocks"):
+        _copy_plan_split(*args, num_speculative_blocks=3, **fields)
 
 
 def test_copy_plan_block_major_maps_every_region_to_the_merged_pool():
@@ -701,6 +755,7 @@ def test_copy_plan_block_major_maps_every_region_to_the_merged_pool():
         _mamba_copy_plan=None,
         _mamba_state_block_size=None,
         _pool_block_split=1,
+        _two_slot_ckpts=False,
     )
     TPUModelRunner._build_mamba_copy_plan(
         fake,
@@ -1051,3 +1106,439 @@ def test_prefill_checkpoint_block_is_never_a_seed_copy_operand(layout, window):
         if ckpt is not None:
             assert ckpt != 0
             assert all(ckpt not in pair for pair in pairs)
+
+
+@pytest.mark.parametrize("split", [1, 2, 3])
+@pytest.mark.parametrize("num_crossings", [1, 5, 9])
+def test_spec_seed_copies_split_lands_on_bucket_ladder(split, num_crossings):
+    offsets = torch.zeros(128, dtype=torch.int32)
+    offsets[10] = 2
+    fake, _ = _spec_self(0, window=3, split=split)
+    fake.mamba_slot_read_offsets = offsets
+    rows = []
+    expected_pairs = []
+    for i in range(num_crossings):
+        base = 10 + 4 * i
+        new_owner = int(i % 2 == 1)
+        dst = base + 3
+        ckpts = [base, base + 1, base + 2]
+        rows.append([base, new_owner, 1, dst, *ckpts])
+        picked = ckpts[0] if new_owner else ckpts[int(offsets[base])]
+        for j in range(split):
+            expected_pairs.append((picked * split + j, dst * split + j))
+
+    src_t, dst_t = fake._spec_seed_copies(rows, window=3)
+    expected_len = TPUModelRunner._bucket_len(num_crossings * split)
+    assert src_t.shape == (expected_len,)
+    assert dst_t.shape == (expected_len,)
+    actual_pairs = [(s, d) for s, d in zip(src_t.tolist(), dst_t.tolist()) if s or d]
+    assert actual_pairs == expected_pairs
+
+
+def _seed_rows_case(split, two_slot=False):
+    """Read offsets, packed rows and out_len of a live and a new owner (two
+    live owners and a new one under two-slot checkpoints)."""
+    offsets = torch.zeros(32, dtype=torch.int32)
+    offsets[5] = 2
+    offsets[10] = 1
+    rows = [
+        spec_seed_rows.spec_row(5, False, 8, [5, 6, 7]),  # offset 2 -> block 7
+        spec_seed_rows.spec_row(10, True, 13, [10, 11, 12]),  # new owner -> 10
+    ]
+    window = 3
+    if two_slot:
+        # Codes 1 + 2 * 3 (start block 1) and 2 * 2 (start block 0); the new
+        # owner's block keeps a stale 1 + 2 * 2 with two tokens pending.
+        offsets[5], offsets[10], offsets[20] = 1 + 2 * 3, 1 + 2 * 2, 2 * 2
+        rows = [
+            spec_seed_rows.spec_row(5, False, 8, [5, 6]),  # -> 6, code 2 * 3
+            spec_seed_rows.spec_row(10, True, 13, [10, 11]),  # -> 10, code 0
+            spec_seed_rows.spec_row(20, False, 22, [20, 21]),  # -> 20, code 2 * 2
+        ]
+        window = 2
+    out_len = TPUModelRunner._bucket_len(len(rows) * split)
+    packed = spec_seed_rows.pack_rows(rows, out_len, split, window=window)
+    assert tuple(packed.shape) == spec_seed_rows.packed_shape(out_len, split, window)
+    return offsets, packed, out_len
+
+
+@pytest.mark.parametrize("two_slot", [False, True])
+@pytest.mark.parametrize("split", [1, 2, 3])
+def test_spec_seed_rows_impl_fullgraph_compile(split, two_slot):
+    offsets, packed, out_len = _seed_rows_case(split, two_slot)
+    ref = spec_seed_rows.spec_seed_rows_impl(offsets, packed, split, out_len, two_slot)
+    compiled = torch.compile(
+        spec_seed_rows.spec_seed_rows_impl,
+        backend="eager",
+        fullgraph=True,
+        dynamic=False,
+    )
+    got = compiled(offsets, packed, split, out_len, two_slot)
+    assert len(got) == len(ref) == (4 if two_slot else 2)
+    for got_t, ref_t in zip(got, ref, strict=True):
+        assert torch.equal(got_t, ref_t)
+
+
+def test_spec_seed_rows_impl_seeds_two_slot_codes():
+    """Two-slot checkpoints: each row seeds from its start block, and its
+    destination takes the source code minus the start bit (0 for a new owner
+    and on padding rows, whose destination is the null block)."""
+    offsets, packed, out_len = _seed_rows_case(1, two_slot=True)
+    src, dst, code_dst, codes = spec_seed_rows.spec_seed_rows_impl(
+        offsets, packed, 1, out_len, True
+    )
+    assert src[:3].tolist() == [6, 10, 20]
+    assert dst[:3].tolist() == [8, 13, 22]
+    assert code_dst.tolist() == [8, 13, 22] + [0] * (out_len - 3)
+    assert codes.tolist() == [2 * 3, 0, 2 * 2] + [0] * (out_len - 3)
+    assert codes.dtype == offsets.dtype
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("two_slot", [False, True])
+@pytest.mark.parametrize("split", [1, 2])
+def test_spec_seed_rows_compiled_on_tpu_matches_reference(split, two_slot):
+    import torch_tpu  # noqa: F401
+
+    offsets, packed, out_len = _seed_rows_case(split, two_slot)
+    ref = spec_seed_rows.spec_seed_rows_impl(offsets, packed, split, out_len, two_slot)
+    device = torch.device("tpu")
+    got = runner_mod._spec_seed_rows_compiled(
+        offsets.to(device), packed.to(device), split, out_len, two_slot
+    )
+    assert len(got) == len(ref)
+    for got_t, ref_t in zip(got, ref, strict=True):
+        assert torch.equal(got_t.cpu(), ref_t)
+
+
+@pytest.mark.parametrize("two_slot", [False, True])
+@pytest.mark.parametrize("split", [1, 2, 3])
+def test_precompile_mamba_rollback_helpers_warms_spec_seed_ladder(
+    monkeypatch, split, two_slot, spec_seed_rows_compiled
+):
+    """The warm-up compiles every seed-row program a step can run: each
+    packed shape, split, row count and the runner's two-slot setting."""
+    from contextlib import nullcontext
+
+    from vllm_torchtpu.runner import gdn_two_slot, tpu_runner
+
+    warmed_spec_shapes: set[tuple[tuple[int, int], int, int, bool]] = set()
+
+    def warm_rows(offsets, packed, sp, out_len, two_slot_ckpts):
+        warmed_spec_shapes.add((tuple(packed.shape), sp, out_len, two_slot_ckpts))
+        return spec_seed_rows.spec_seed_rows_impl(
+            offsets, packed, sp, out_len, two_slot_ckpts
+        )
+
+    def seed_codes(offsets, dst):
+        assert two_slot, "wrote read codes without two-slot checkpoints"
+
+    monkeypatch.setattr(
+        tpu_runner,
+        "_rollback_offsets_seed_compiled",
+        lambda offsets, dst: None,
+    )
+    monkeypatch.setattr(
+        tpu_runner,
+        "_rollback_offsets_migrate_compiled",
+        lambda offsets, src, dst: None,
+    )
+    monkeypatch.setattr(tpu_runner, "_spec_seed_rows_compiled", warm_rows)
+    monkeypatch.setattr(gdn_two_slot, "precompile_seed_codes", seed_codes)
+
+    window = 3
+    max_num_reqs = 6
+    fake, _ = _spec_self(0, window=window, split=split)
+    fake._two_slot_ckpts = two_slot
+    fake.mamba_slot_read_offsets = torch.zeros(128, dtype=torch.int32)
+    fake.max_num_reqs = max_num_reqs
+    fake.kv_cache_config = None
+    fake._precompile_timed = lambda _label: nullcontext()
+    TPUModelRunner._precompile_mamba_rollback_helpers(fake)
+    if not spec_seed_rows_compiled:
+        # Off: the program is never built, so nothing is warmed for it.
+        assert warmed_spec_shapes == set()
+        return
+
+    num_groups = len(fake._mamba_copy_plan)
+    observed_shapes: set[tuple[tuple[int, int], int, int, bool]] = set()
+    monkeypatch.setattr(
+        spec_seed_rows,
+        "spec_seed_rows_impl",
+        lambda offsets, packed, sp, out_len, two_slot_ckpts: (
+            observed_shapes.add((tuple(packed.shape), sp, out_len, two_slot_ckpts))
+            or (
+                torch.zeros(out_len, dtype=torch.int32),
+                torch.zeros(out_len, dtype=torch.int32),
+            )
+        ),
+    )
+    for count in range(1, num_groups * max_num_reqs + 1):
+        rows = [[10, 0, 1, 13, 10, 11, 12] for _ in range(count)]
+        fake._spec_seed_copies(rows, window=window)
+
+    # The steps run the program of the runner's two-slot setting, which the
+    # warm-up must have compiled: the first crossing would compile it
+    # mid-serving otherwise.
+    assert {key[3] for key in observed_shapes} == {two_slot}
+    assert observed_shapes <= warmed_spec_shapes
+
+
+def test_precompile_mamba_rollback_helpers_skips_spec_seed_ladder_without_plan(
+    monkeypatch, spec_seed_rows_compiled
+):
+    """Outside align mode the copy plan is empty and the collector returns
+    before any selection, so the warm-up builds no seed-row program."""
+    from contextlib import nullcontext
+
+    from vllm_torchtpu.runner import tpu_runner
+
+    warmed = []
+    monkeypatch.setattr(tpu_runner, "_rollback_offsets_seed_compiled", lambda *a: None)
+    monkeypatch.setattr(
+        tpu_runner, "_rollback_offsets_migrate_compiled", lambda *a: None
+    )
+    monkeypatch.setattr(
+        tpu_runner, "_spec_seed_rows_compiled", lambda *a: warmed.append(a)
+    )
+    fake, _ = _spec_self(0, window=3)
+    fake._mamba_copy_plan = []
+    fake.mamba_slot_read_offsets = torch.zeros(128, dtype=torch.int32)
+    fake.max_num_reqs = 6
+    fake.kv_cache_config = None
+    fake._precompile_timed = lambda _label: nullcontext()
+    TPUModelRunner._precompile_mamba_rollback_helpers(fake)
+    assert warmed == []
+
+
+@pytest.mark.parametrize("split", [1, 2])
+def test_precompile_mamba_rollback_helpers_warms_two_slot_seed_codes(
+    monkeypatch, split, spec_seed_rows_compiled
+):
+    """Two-slot checkpoints: the warm-up compiles the read-code writes at every
+    bucket length up to the crossing limit (the eager seed path's) and, with
+    compiled seed rows, the two-slot seed-row program and the code write of
+    each of its row counts."""
+    from contextlib import nullcontext
+
+    from vllm_torchtpu.runner import gdn_two_slot, tpu_runner
+
+    seeded, warmed_rows = [], []
+
+    def warm_rows(offsets, packed, sp, out_len, two_slot):
+        warmed_rows.append((tuple(packed.shape), out_len, two_slot))
+        return spec_seed_rows.spec_seed_rows_impl(
+            offsets, packed, sp, out_len, two_slot
+        )
+
+    monkeypatch.setattr(tpu_runner, "_rollback_offsets_seed_compiled", lambda *a: None)
+    monkeypatch.setattr(
+        tpu_runner, "_rollback_offsets_migrate_compiled", lambda *a: None
+    )
+    monkeypatch.setattr(tpu_runner, "_spec_seed_rows_compiled", warm_rows)
+    monkeypatch.setattr(
+        gdn_two_slot,
+        "precompile_seed_codes",
+        lambda offsets, dst: seeded.append((dst.shape[0], dst.dtype)),
+    )
+    # The start block and the last-state block of one mamba group.
+    fake, _ = _spec_self(0, window=2, split=split)
+    fake._two_slot_ckpts = True
+    fake.mamba_slot_read_offsets = torch.zeros(128, dtype=torch.int32)
+    fake.max_num_reqs = 40
+    fake.kv_cache_config = None
+    fake._precompile_timed = lambda _label: nullcontext()
+    TPUModelRunner._precompile_mamba_rollback_helpers(fake)
+    # 40 crossings of one group pad to 128.
+    if not spec_seed_rows_compiled:
+        assert seeded == [(n, torch.long) for n in (8, 32, 128)]
+        assert warmed_rows == []
+        return
+    # 40 crossings of `split` pool blocks each: rows of 8, 32 and 128 copies.
+    rows = [8 // split, 32 // split, 128 // split]
+    assert warmed_rows == [((n, 4 + 2), n * split, True) for n in rows]
+    # The code writes index by int64 destination blocks, one per row.
+    assert seeded == [(n, torch.long) for n in (8, 32, 128, *rows)]
+
+
+@pytest.mark.parametrize("split", [1, 2, 3])
+def test_two_slot_compiled_seed_matches_eager(split, spec_seed_rows_compiled):
+    """Two-slot crossings of three requests (a new owner among them) in two
+    mamba groups on one buffer set and a third on another: compiled seed rows
+    stage the same copies and leave the same read codes as the eager
+    selection."""
+    if spec_seed_rows_compiled:
+        pytest.skip("runs both paths itself")
+    # Codes on the state blocks (a, b, new per group), and a stale code on the
+    # new owner's destination in the first group.
+    codes = {10: 1 + 2 * 3, 14: 2 * 2, 18: 1, 19: 5}
+    codes |= {30: 1 + 2 * 1, 34: 0, 38: 1 + 2 * 2, 50: 2 * 1, 54: 1, 58: 1}
+
+    def run(compiled, monkeypatch):
+        turn_on(monkeypatch, spec_seed_rows_compiled=compiled)
+        offsets = torch.zeros(64, dtype=torch.int32)
+        for block, code in codes.items():
+            offsets[block] = code
+        fake, raws = _make_self(
+            ["a", "b", "new"],
+            [BLOCK_SIZE] * 3,
+            [
+                [[10, 11, 12], [14, 15, 16], [18, 19, 20]],
+                [[30, 31, 32], [34, 35, 36], [38, 39, 40]],
+                [[50, 51, 52], [54, 55, 56], [58, 59, 60]],
+            ],
+            state_pos={"a": 0, "b": 0, "new": 0},
+            split=split,
+            ckpt_window=2,
+            read_offsets=offsets,
+            two_slot=True,
+        )
+        fake._mamba_offset_seeded.discard("new")
+
+        def other_selection(*_args):
+            raise AssertionError(f"compiled={compiled} ran the other selection")
+
+        # The compiled run selects in `_spec_seed_copies` only, the eager run
+        # in `_spec_seed_sources` only.
+        if compiled:
+            fake._spec_seed_sources = other_selection
+        else:
+            fake._spec_seed_copies = other_selection
+        # Groups 1 and 2 share a buffer set; group 3 has its own.
+        fake._mamba_copy_plan = [(1, [raws[0]]), (2, [raws[0]]), (3, [raws[2]])]
+        _collect(fake, _sched({"a": 1, "b": 1, "new": 1}))
+        index = {id(raw): i for i, raw in enumerate(raws)}
+        copies = [
+            ([index[id(raw)] for raw in staged_raws], src_t, dst_t)
+            for staged_raws, src_t, dst_t in fake._pending_mamba_state_copies
+        ]
+        return copies, offsets
+
+    with pytest.MonkeyPatch.context() as mp:
+        eager_copies, eager_offsets = run(False, mp)
+    with pytest.MonkeyPatch.context() as mp:
+        compiled_copies, compiled_offsets = run(True, mp)
+    assert [raws for raws, *_ in eager_copies] == [[0], [2]]
+    assert len(compiled_copies) == len(eager_copies)
+    for (c_raws, c_src, c_dst), (e_raws, e_src, e_dst) in zip(
+        compiled_copies, eager_copies, strict=True
+    ):
+        assert c_raws == e_raws
+        assert torch.equal(c_src, e_src)
+        assert torch.equal(c_dst, e_dst)
+    assert torch.equal(compiled_offsets, eager_offsets)
+    # `a` keeps its three pending tokens; the new owner starts at 0.
+    assert int(eager_offsets[11]) == 2 * 3
+    assert int(eager_offsets[19]) == 0
+
+
+def test_spec_seed_rows_join_groups_on_one_buffer_set(spec_seed_rows_compiled):
+    """Feature on: two mamba groups on the same raw buffers are selected by
+    one `_spec_seed_copies` call holding both groups' rows, and the eager
+    `_spec_seed_sources` never runs."""
+    if not spec_seed_rows_compiled:
+        pytest.skip("feature-on path")
+    read_offsets = torch.zeros(NUM_BLOCKS, dtype=torch.int32)
+    read_offsets[10] = 2
+    fake, raws = _make_self(
+        ["a"],
+        [BLOCK_SIZE],
+        [[[10, 11, 12, 13]], [[20, 21, 22, 23]]],
+        state_pos={"a": 0},
+        ckpt_window=3,
+        read_offsets=read_offsets,
+    )
+    shared = [raws[0]]
+    fake._mamba_copy_plan = [(1, shared), (2, shared)]
+    calls = []
+    real = fake._spec_seed_copies
+
+    def record(rows, window):
+        calls.append([list(r) for r in rows])
+        return real(rows, window)
+
+    def eager(*_args):
+        raise AssertionError("eager selection ran with the feature on")
+
+    fake._spec_seed_copies = record
+    fake._spec_seed_sources = eager
+    _collect(fake, _sched({"a": 1}))
+    assert calls == [
+        [
+            spec_seed_rows.spec_row(10, False, 11, [10, 11, 12]),
+            spec_seed_rows.spec_row(20, False, 21, [20, 21, 22]),
+        ]
+    ]
+    assert len(fake._pending_mamba_state_copies) == 1
+    staged_raws, *_ = fake._pending_mamba_state_copies[0]
+    assert staged_raws is shared
+    assert _real_pairs(fake._pending_mamba_state_copies[0]) == [(12, 11), (20, 21)]
+
+
+def test_spec_seed_source_read_before_destination_offset_reset():
+    """A crossing whose state block is another crossing's destination reads
+    its offset before `_rollback_offsets_seed` zeroes that destination, on
+    both paths (the eager path selects inside the group loop)."""
+    read_offsets = torch.zeros(NUM_BLOCKS, dtype=torch.int32)
+    read_offsets[11] = 2
+    fake, _ = _make_self(
+        ["a", "b"],
+        [BLOCK_SIZE, BLOCK_SIZE],
+        [[[10, 11, 12, 13], [11, 20, 21, 22]]],
+        state_pos={"a": 0, "b": 0},
+        ckpt_window=3,
+        read_offsets=read_offsets,
+    )
+    _collect(fake, _sched({"a": 1, "b": 1}))
+    # a: offset 0 on block 10 -> source 10; b: offset 2 on block 11 -> 21.
+    assert _real_pairs(fake._pending_mamba_state_copies[0]) == [(10, 11), (21, 20)]
+    assert int(fake.mamba_slot_read_offsets[11]) == 0
+
+
+@pytest.mark.parametrize(
+    "code,src,dst_code",
+    [
+        (0, 10, 0),  # start state in block 0 of the pair, nothing pending
+        (1, 11, 0),  # start state in block 1, which becomes block 0
+        (2 * 3, 10, 2 * 3),  # three accepted tokens still to recompute
+        (1 + 2 * 2, 11, 2 * 2),
+    ],
+)
+def test_two_slot_crossing_seeds_the_start_block_and_keeps_pending(code, src, dst_code):
+    # Two-slot pair = columns (prev, prev + 1) = blocks (10, 11). The start
+    # block (low bit of the read code) moves into the new state column's
+    # block 11, with the accepted-but-pending tokens (which ride in its conv
+    # tile) still pending; the destination is block 0 of the new pair.
+    offsets = torch.zeros(NUM_BLOCKS, dtype=torch.int32)
+    offsets[10] = offsets[20] = code
+    fake, _ = _make_self(
+        ["a"],
+        [BLOCK_SIZE],
+        [[[10, 11, 12]], [[20, 21, 22]]],
+        state_pos={"a": 0},
+        ckpt_window=2,
+        read_offsets=offsets,
+        two_slot=True,
+    )
+    _collect(fake, _sched({"a": 1}))
+    for staged, base in zip(fake._pending_mamba_state_copies, (0, 10), strict=True):
+        assert _real_pairs(staged) == [(src + base, 11 + base)]
+    assert int(offsets[11]) == int(offsets[21]) == dst_code
+    assert int(offsets[10]) == code  # The source keeps its code.
+
+
+def test_two_slot_new_owner_crossing_seeds_block_zero_with_nothing_pending():
+    offsets = torch.zeros(NUM_BLOCKS, dtype=torch.int32)
+    offsets[10] = 1 + 2 * 3  # Left by the block's previous owner.
+    fake, _ = _make_self(
+        ["new"],
+        [BLOCK_SIZE],
+        [[[10, 11, 12]]],
+        ckpt_window=2,
+        read_offsets=offsets,
+        two_slot=True,
+    )
+    fake._mamba_offset_seeded.clear()
+    _collect(fake, _sched({"new": 1}))
+    assert _real_pairs(fake._pending_mamba_state_copies[0]) == [(10, 11)]
+    assert int(offsets[11]) == 0

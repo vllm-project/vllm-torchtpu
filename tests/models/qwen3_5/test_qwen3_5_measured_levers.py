@@ -20,8 +20,10 @@ They were measured for Qwen3.5-397B-A17B on TPU7x, the kernel at EP8. Every
 other Qwen3.5 checkpoint, device and expert-parallel size (main's CI model,
 Qwen3.5-35B-A3B at EP4, among them) keeps main's arithmetic and code. The
 validation entries' legs take the kernel numerics; on their decode legs the
-few-token kernel arms only once the sequence-parallel row threshold is set
-(it is 0 in this tree), and no leg arms the fused MoE decode kernels."""
+few-token kernel arms only once the sequence-parallel row threshold reaches
+fused EP v3's gate, which in this tree takes a model that follows each step's
+form on an engine without a draft (the legs run an MTP draft, so it is 0
+there), and no leg arms the fused MoE decode kernels."""
 
 import pathlib
 from types import SimpleNamespace
@@ -58,7 +60,7 @@ def _mains_default(monkeypatch):
     monkeypatch.setattr(
         fused_moe_gmm, "_GMM_FP8_MOE_SCHEDULE", fused_moe_gmm.GmmFp8MoeSchedule()
     )
-    monkeypatch.setattr(hooks, "_chip_family", lambda: "7x")
+    monkeypatch.setattr(hooks.tpu_info, "get_tpu_type", lambda: "7x")
     # The few-token kernel's armed cap and the grouped path's routed-ids
     # switch it sets; both start unarmed and are restored after each test.
     monkeypatch.setattr(scores, "_LAYERS", [])
@@ -72,7 +74,9 @@ def _levers() -> tuple[bool, bool, bool]:
 
 def _model(shape: dict, arch: str = QWEN3_5_ARCHS[0]) -> SimpleNamespace:
     return SimpleNamespace(
-        architectures=[arch], hf_text_config=SimpleNamespace(**shape)
+        architecture=arch,
+        architectures=[arch],
+        hf_text_config=SimpleNamespace(**shape),
     )
 
 
@@ -125,7 +129,7 @@ def test_a_checkpoint_that_differs_in_one_dimension_keeps_mains_arithmetic(key):
 def test_the_measured_checkpoint_on_another_device_keeps_mains_arithmetic(
     monkeypatch, chip
 ):
-    monkeypatch.setattr(hooks, "_chip_family", lambda: chip)
+    monkeypatch.setattr(hooks.tpu_info, "get_tpu_type", lambda: chip)
     assert hooks.apply_kernel_numerics(_model(SHAPE_397B)) is False
     assert _levers() == MAINS
 
@@ -136,7 +140,7 @@ def test_mains_ci_checkpoint_never_reads_the_device(monkeypatch):
     def _fail():
         raise AssertionError("the chip was read for a checkpoint that is not measured")
 
-    monkeypatch.setattr(hooks, "_chip_family", _fail)
+    monkeypatch.setattr(hooks.tpu_info, "get_tpu_type", _fail)
     assert hooks.apply_kernel_numerics(_model(SHAPE_35B)) is False
     assert _levers() == MAINS
 
@@ -168,7 +172,7 @@ def test_mains_ci_checkpoint_never_reads_the_device(monkeypatch):
 def test_few_token_kernel_is_armed_only_where_it_was_measured(
     monkeypatch, shape, ep_size, chip, cap
 ):
-    monkeypatch.setattr(hooks, "_chip_family", lambda: chip)
+    monkeypatch.setattr(hooks.tpu_info, "get_tpu_type", lambda: chip)
     assert _arm(monkeypatch, _model(shape), ep_size) == cap
     # Unarmed, no layer is recorded either: main's MoE path, no summary line.
     assert len(scores._LAYERS) == (1 if cap else 0)
@@ -230,9 +234,11 @@ def test_validation_legs_take_the_levers_this_tree_gives_them(monkeypatch, path)
     _setenv(monkeypatch, "TPU_MOE_SEQUENCE_PARALLEL", env["TPU_MOE_SEQUENCE_PARALLEL"])
     monkeypatch.setattr(fused_moe_ep_v3, "_tensor_parallel_size", lambda: tp)
     assert tp > 1 and envs.MOE_FUSED_EP_KERNEL_IMPL == "v3"
-    # In this tree the sequence-parallel row threshold is 0 on every layout, so
-    # fused EP v3 takes the decode legs' sequence-parallel steps from one row,
-    # the two kernels cannot meet and the few-token kernel stays off
+    # The sequence-parallel row threshold is 0 here, as on these legs in this
+    # tree: they run an MTP draft, whose proposer does not record each draft
+    # forward's form (sequence_parallel.gates_rows). So fused EP v3 takes the
+    # decode legs' sequence-parallel steps from one row, the two kernels
+    # cannot meet and the few-token kernel stays off
     # (fused_moe_ep_v3.lowtok_cap_gap): the cap these legs get is 0.
     engine = _model(SHAPE_397B)
     assert _arm(monkeypatch, engine, decode_ep, sequence_parallel=True) == 0
@@ -250,6 +256,37 @@ def test_validation_legs_take_the_levers_this_tree_gives_them(monkeypatch, path)
     # The prefill leg is PP8 x TP1, one expert-parallel rank: no expert
     # parallelism, so the kernel does not serve it.
     assert _expert_parallel_size(legs["prefill"]["serve_args"]) == 1
+
+
+@pytest.mark.parametrize("drafter", [False, True], ids=["no_draft", "mtp_draft"])
+def test_the_dp4_tp2_leg_arms_the_kernel_once_the_model_follows_the_form(
+    monkeypatch, drafter
+):
+    """With the row threshold as sequence_parallel gives it, not patched:
+    once the model follows each step's form (the Qwen3.5 model patch calls
+    follow_step_form at load) on an engine without a draft, the DP4 x TP2
+    layout's threshold (64 rows, 32 per rank) meets fused EP v3's gate there
+    (32 rows per rank), and the decode leg arms the few-token kernel at 448
+    rows. With an MTP draft the threshold stays 0 until the draft records each
+    forward's form (sequence_parallel.DRAFT_RECORDS_STEP_FORM), and the
+    kernel stays off."""
+    (path,) = [p for p in POINTS if "-dp4tp2-" in p.stem]
+    decode = _legs(path)["decode"]
+    _set_moe_env(monkeypatch, decode["env"])
+    _setenv(
+        monkeypatch,
+        "TPU_MOE_SEQUENCE_PARALLEL",
+        decode["env"]["TPU_MOE_SEQUENCE_PARALLEL"],
+    )
+    monkeypatch.setattr(fused_moe_ep_v3, "_tensor_parallel_size", lambda: 2)
+    monkeypatch.setattr(sequence_parallel, "parallel_layout", lambda *args: (4, 2))
+    monkeypatch.setattr(sequence_parallel, "_FOLLOWS_STEP_FORM", False)
+    monkeypatch.setattr(sequence_parallel, "_HAS_DRAFTER", False)
+    sequence_parallel.follow_step_form()
+    sequence_parallel.set_has_drafter(drafter)
+    assert sequence_parallel.min_rows() == (0 if drafter else 64)
+    cap = _arm(monkeypatch, _model(SHAPE_397B), 8, sequence_parallel=True)
+    assert cap == (0 if drafter else 448)
 
 
 # Point entries whose decode leg is TP8 (their record runs took fused EP v3
