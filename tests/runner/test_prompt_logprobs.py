@@ -56,6 +56,8 @@ def _runner(max_logprobs=3, **overrides):
         ),
         max_num_reqs=8,
         device=torch.device("cpu"),
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
         requests={
             req_id: SimpleNamespace(
                 prompt_token_ids=prompt, in_progress_prompt_logprobs_cpu=None
@@ -207,14 +209,11 @@ def test_prompt_logprobs_are_skipped_where_unsupported(flag, fix):
 
 
 def test_prompt_logprobs_are_unsupported_with_the_pcp_manager():
-    """USE_TPU_PCP_MANAGER leaves no sequence layout planner; the reason comes
-    from the PCP manager, which selects the logits rows itself."""
+    """Prompt logprobs are unsupported when `PcpManager` selects logits rows."""
     runner = SimpleNamespace(
         pcp_manager=SimpleNamespace(uses_selected_logits_hidden_states=True),
-        sequence_layout_planner=None,
         lora_config=None,
     )
-    runner.get_pcp_planner = functools.partial(TPUModelRunner.get_pcp_planner, runner)
 
     reason = TPUModelRunner._prompt_logprobs_unsupported_reason(runner)
 
@@ -345,3 +344,15 @@ def test_last_logits_call_pads_to_its_own_bucket_outside_lockstep():
     runner.compute_selected_logits = compute_selected_logits
     _run_steps(runner, [[{"d": 19, "a": 7}]], 32)
     assert sizes == [16, 8]
+
+
+def test_score_prompt_logprobs_uploads_without_blocking(h2d_copies):
+    """Prompt-logprob row indices and targets stage via stage_h2d_upload so
+    scoring does not drain the TPU stream."""
+    runner = _runner(max_logprobs=3)
+    copies = h2d_copies("vllm_torchtpu/runner/tpu_runner.py")
+    _run_steps(runner, [[{"a": 7, "c": 4}]])
+    assert copies.blocking == []
+    assert copies.non_blocking == []
+    assert copies.staged == [(8,), (8, 1), (8,), (8, 1)]
+    assert len(runner._unfenced_h2d_sources) == len(copies.staged)

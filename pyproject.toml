@@ -35,7 +35,7 @@ dependencies = [
     # torch==2.13.0 above; a mismatched pair fails at operator-registration time,
     # not at install time.
     "torchvision==0.28.0",
-    "torch_tpu==0.2.0",
+    "torch_tpu==0.3.0",
     # High-bandwidth PJRT raw-transfer / KV-cache DMA engine backing the
     # raiden KV connector (disaggregated serving) and host KV offload; the
     # import name is `tpu_sync`. The wheel bundles one extension per
@@ -79,7 +79,7 @@ dependencies = [
     "ray[default]==2.60.1",
     "ray[data]==2.60.1",
     # Pinned latest tokamax version.
-    "tokamax==0.0.19.dev20261210",
+    "tokamax==0.0.20.dev20261218",
 ]
 
 [project.optional-dependencies]
@@ -189,9 +189,9 @@ ignore = [
     "UP032",  # .format() that could be an f-string
 ]
 
-# Banned in src/vllm_torchtpu/kernels/ and src/vllm_torchtpu/megakernel/core/
-# only (megakernel/adapter is the torch / vLLM side); see per-file-ignores
-# below.
+# Banned in src/vllm_torchtpu/kernels/, src/vllm_torchtpu/megakernel/core/, and
+# src/vllm_torchtpu/models/deepseek_v41/kernels/ only (megakernel/adapter is
+# the torch / vLLM side); see per-file-ignores below.
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
 "torch".msg = "kernels/ is JAX and Pallas only. Put torch code in a vllm_adapter.py."
 "torch_tpu".msg = "kernels/ is JAX and Pallas only. Use it in a vllm_adapter.py."
@@ -202,7 +202,7 @@ ignore = [
 # Kernels must not import torch, torch_tpu or vLLM directly. Adapter files
 # bridge a kernel to torch. The three files listed after them already import
 # torch or vLLM and have not been split yet.
-"!src/vllm_torchtpu/{kernels,megakernel/core}/**" = ["TID251"]
+"!src/vllm_torchtpu/{kernels,megakernel/core,models/deepseek_v41/kernels}/**" = ["TID251"]
 "src/vllm_torchtpu/kernels/**/vllm_adapter.py" = ["TID251"]
 "src/vllm_torchtpu/kernels/mla/kv_cache_utils.py" = ["TID251"]
 "src/vllm_torchtpu/kernels/partial_kv_update.py" = ["TID251"]
@@ -233,6 +233,7 @@ ignore = [
 # command-line tools print to the terminal on purpose.
 "!src/**" = ["T20"]
 "src/vllm_torchtpu/tools/merge_xplane.py" = ["T20"]
+"src/vllm_torchtpu/tools/build_expert_placement.py" = ["T20"]
 
 [tool.ruff.format]
 docstring-code-format = true
@@ -299,6 +300,7 @@ ignore-missing-imports = [
     "tokamax", "tokamax.*",
     "torch", "torch.*",
     "torch_tpu", "torch_tpu.*",
+    "torchvision", "torchvision.*",
     "runai_model_streamer", "runai_model_streamer.*",
     "tpu_sync", "tpu_sync.*",
     "tqdm", "tqdm.*",

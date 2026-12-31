@@ -23,10 +23,6 @@ import numpy as np
 import torch
 from vllm.v1.outputs import LogprobsLists, LogprobsTensors
 
-from vllm_torchtpu.layers.core.sequence_layout import (
-    DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
-    SequenceLayoutPlan,
-)
 from vllm_torchtpu.runner import min_tokens, repetition_penalty
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.tpu_runner_async_output import AsyncTPUCopyState
@@ -58,6 +54,7 @@ def _sample_tokens_runner(logits_list, num_reqs_list, **overrides):
             spec_decode_metadata_list=[None] * len(logits_list),
             mamba_state_indices_list=None,
             mamba_boundary_plans=None,
+            mamba_window_boundaries=None,
             pooler_output_list=[],
             top_tokens=False,
             distributed_sampling_modes=[],
@@ -113,6 +110,7 @@ def _sample_tokens_runner(logits_list, num_reqs_list, **overrides):
         _get_sampling_generator=lambda: None,
         _greedy_sample=lambda x: torch.argmax(x, dim=-1),
         _update_mamba_slot_read_offsets=lambda *_args: None,
+        _two_slot_ckpts=False,
         _update_num_xla_graphs=lambda *_args: None,
         _modify_prev_results=lambda: None,
         _sync_replicated_drafts_across_tp=lambda drafts: drafts,
@@ -227,7 +225,16 @@ def _assert_same_logprobs_lists(actual, expected):
         assert np.array_equal(a, e), field
 
 
-def step_runner(chunks, bucket, forward_model, **overrides):
+def step_runner(
+    chunks,
+    bucket,
+    forward_model,
+    *,
+    chunk_attn_metadata=None,
+    pad_reqs_extra=0,
+    chunk_input_ids=None,
+    **overrides,
+):
     """A runner stand-in that runs one step as `chunks` forwards through the
     real `execute_model` and `sample_tokens`, on the last PP stage by
     default.
@@ -237,29 +244,32 @@ def step_runner(chunks, bucket, forward_model, **overrides):
         bucket: the token bucket every forward pads to.
         forward_model: stands in for the backbone; returns (hidden states,
             None) for each forward.
+        chunk_attn_metadata: optional per-chunk attention metadata objects to
+            return from `_prepare_inputs`.
+        pad_reqs_extra: extra padding added to `padded_num_reqs` returned by
+            `_prepare_inputs` so tests can distinguish padded vs unpadded counts.
+        chunk_input_ids: optional per-chunk `input_ids` tensors written to
+            `runner.input_ids` during `_prepare_inputs`.
         overrides: runner attributes to set instead of the defaults.
     """
     req_ids = [req_id for chunk in chunks for req_id, _ in chunk]
     chunk_starts = list(np.cumsum([0, *map(len, chunks)]))
 
     def prepare_inputs(_so, start_index, _num_decode, _num_windowed):
-        chunk = chunks[chunk_starts.index(start_index)]
+        chunk_idx = chunk_starts.index(start_index)
+        chunk = chunks[chunk_idx]
         counts = [n for _, n in chunk]
         runner.query_start_loc_np[: len(chunk) + 1] = np.cumsum([0, *counts])
-        runner._last_sequence_layout_plan = SequenceLayoutPlan(
-            descriptor=DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
-            token_slice=slice(0, bucket),
-            global_num_tokens=sum(counts),
-            global_padded_num_tokens=bucket,
-            local_num_tokens=sum(counts),
-            local_padded_num_tokens=bucket,
-            _packed_to_request_major_token_indices=None,
-        )
+        if chunk_input_ids is not None:
+            runner.input_ids = chunk_input_ids[chunk_idx]
         empty = torch.empty(0, dtype=torch.int32)
         logits_indices = torch.tensor(np.cumsum(counts) - 1)
         end_index = start_index + len(chunk)
-        return (None, logits_indices, len(chunk), len(chunk), end_index, empty,
-                empty, None, None, None)  # fmt: skip
+        attn_meta = (
+            chunk_attn_metadata[chunk_idx] if chunk_attn_metadata is not None else None
+        )
+        return (attn_meta, logits_indices, len(chunk) + pad_reqs_extra, len(chunk),
+                end_index, empty, empty, None, None, None)  # fmt: skip
 
     num_reqs = len(req_ids)
     attributes = dict(
@@ -276,6 +286,7 @@ def step_runner(chunks, bucket, forward_model, **overrides):
         _mtp_prefill_only=False,
         _reorder_batch_for_rpa=lambda _so: (0, 0),
         _count_input_chunks=lambda _so: (len(chunks), max(map(len, chunks))),
+        _dp_lockstep_enabled=lambda: False,
         _dp_coordinated_step=lambda *_args, **_kwargs: (bucket, len(chunks)),
         _dp_local_prompt_logprob_rows=lambda _so: 0,
         _dp_step_prompt_logprob_rows=0,
@@ -318,7 +329,6 @@ def step_runner(chunks, bucket, forward_model, **overrides):
         _free_h2d_sources={},
         _registered_h2d_sources=set(),
         query_start_loc_np=np.zeros(num_reqs + 1, dtype=np.int32),
-        _last_sequence_layout_plan=None,
         position_ids=torch.zeros(bucket, dtype=torch.int32),
         _flush_mamba_state_seed_copies=lambda: None,
         _reset_read_offsets_for_new_requests=lambda *_args: None,
@@ -332,12 +342,13 @@ def step_runner(chunks, bucket, forward_model, **overrides):
         _stage_timing=MagicMock(),
         is_pooling_model=False,
         pcp_manager=None,
-        sequence_layout_planner=SimpleNamespace(
-            maybe_select_logits_hidden_states=lambda hs, _plan, idx: hs[idx]
-        ),
+        _logits_at_dp_vocab_rows=lambda hs, idx: torch.zeros(idx.shape[0], 8),
         compute_logits_from_hidden_states=lambda hs: torch.zeros(hs.shape[0], 8),
         _attn_metadata_builder_ctx=SimpleNamespace(
-            mamba_state_indices=None, unified_mamba_state_indices=None, seq_lens=None
+            mamba_state_indices=None,
+            unified_mamba_state_indices=None,
+            seq_lens=None,
+            mamba_window_boundary=None,
         ),
         mamba_slot_read_offsets=None,
         speculative_config=None,
@@ -347,6 +358,7 @@ def step_runner(chunks, bucket, forward_model, **overrides):
         _get_sampling_generator=lambda: None,
         _greedy_sample=lambda logits: torch.full((logits.shape[0],), 7),
         _update_mamba_slot_read_offsets=lambda *_args: None,
+        _two_slot_ckpts=False,
         _update_num_xla_graphs=lambda *_args: None,
         _prepare_inputs=prepare_inputs,
         forward_model=forward_model,
@@ -381,6 +393,7 @@ def step_runner(chunks, bucket, forward_model, **overrides):
         "_sample_tokens_pp_intermediate_stage",
         "sample_tokens",
         "execute_model",
+        "_finalize_hidden_states",
         "_maybe_select_logits_hidden_states",
     ):
         setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))

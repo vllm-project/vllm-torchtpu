@@ -481,20 +481,29 @@ def calculate_block_sizes(
     prefill_batch_size = 2
 
     # Decode visits about bkv_sz + W - 1 KV rows per sequence, so growing decode
-    # bkv_sz past W // 2 mostly adds masked MXU rows. Gated to the measured
-    # case: TPU v7x with W=1024 (Gemma 4).
+    # bkv_sz past W // 2 mostly adds masked MXU rows. Gated to measured TPU v7x
+    # window sizes; W=512 also caps prefill tiles to the window size.
     decode_max_bkv_sz: int | None = None
-    if tpu_info.generation == 7 and model_cfgs.sliding_window == 1024:
-        decode_bkv_stride = utils.align_to(mxu_column_size, serve_cfgs.page_size)
+    prefill_max_bkv_sz: int | None = None
+    if tpu_info.generation == 7 and model_cfgs.sliding_window in (512, 1024):
+        bkv_stride = utils.align_to(mxu_column_size, serve_cfgs.page_size)
         decode_max_bkv_sz = utils.align_to(
-            max(decode_bkv_stride, model_cfgs.sliding_window // 2),
-            decode_bkv_stride,
+            max(bkv_stride, model_cfgs.sliding_window // 2),
+            bkv_stride,
         )
+        # TODO(https://github.com/vllm-project/vllm-torchtpu/issues/5195):
+        # calculate_vmem_usage undercounts actual VMEM (~45.3 MiB estimated vs
+        # 67.87 MiB compiled for the Gemma 4 E4B (1792, 1792) prefill tile), so
+        # this cap only avoids that tile for sliding_window == 512.
+        if model_cfgs.sliding_window == 512:
+            prefill_max_bkv_sz = utils.align_to(model_cfgs.sliding_window, bkv_stride)
 
     decode_block_sizes = find_best_block_sizes(
         decode_batch_size, decode_query_size, max_bkv_sz=decode_max_bkv_sz
     )
-    prefill_block_sizes = find_best_block_sizes(prefill_batch_size)
+    prefill_block_sizes = find_best_block_sizes(
+        prefill_batch_size, max_bkv_sz=prefill_max_bkv_sz
+    )
 
     return decode_block_sizes, prefill_block_sizes
 
@@ -576,8 +585,10 @@ def ragged_paged_attention(
 
     Args:
         queries: [max_num_tokens, num_q_heads, head_dim]. Output of q projection.
-        keys: [max_num_tokens, num_kv_heads, head_dim]. Output of k projection.
-        values: [max_num_tokens, num_kv_heads, head_dim]. Output of v projection.
+        keys: [max_num_tokens, num_kv_heads, head_dim]. Output of k projection,
+            in kv_cache's dtype (quantized by the caller for a quantized cache).
+        values: [max_num_tokens, num_kv_heads, head_dim]. Output of v projection,
+            in kv_cache's dtype.
         kv_cache: [num_pages, page_size, cdiv(num_kv_heads * 2, kv_packing),
             kv_packing, head_dim]. Stores existing kv cache data where k & vs are
             concatenated along num kv heads dim.
@@ -666,6 +677,15 @@ def ragged_paged_attention(
         raise ValueError(
             "prepared_inputs already has the KV scales applied by prepare_inputs;"
             " dynamic_k_scale / dynamic_v_scale must be None."
+        )
+    # The kernel writes the new K/V into the cache without a cast; Mosaic would
+    # refuse a mismatch only when lowering for the TPU, with a DMA type error.
+    if not (keys.dtype == values.dtype == kv_cache.dtype):
+        raise ValueError(
+            f"Batched RPA kernel: keys ({keys.dtype}) and values ({values.dtype})"
+            f" must have the KV cache's dtype ({kv_cache.dtype}); the kernel"
+            " writes them to the cache without a cast, so quantize them to it"
+            " first."
         )
 
     # update_kv_cache (as passed by tpu-inference) overrides skip_kv_update when

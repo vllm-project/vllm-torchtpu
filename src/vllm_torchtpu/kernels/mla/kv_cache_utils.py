@@ -25,6 +25,11 @@ import jax.numpy as jnp
 import torch
 from torch_tpu._internal.pallas import pallas
 
+from vllm_torchtpu.kernels.mla.ragged_addressing import (
+    _row_positions,
+    token_seq_ids,  # noqa: F401
+)
+
 # Both layouts store a token as 32-bit words: the native SparseCore cache holds
 # them as uint32, the TensorCore-tiled cache as WORD_BYTES uint8 rows that
 # `ref.bitcast(jnp.int32)` folds into one word row inside the kernel.
@@ -148,18 +153,18 @@ class SparseMLAKVCacheSpec:
             assert head_dim % WORD_BYTES == 0, (
                 f"head_dim {head_dim} must be a multiple of {WORD_BYTES}"
             )
-            if cache_type is KVCacheType.ROPE:
-                row_bytes = WORD_BYTES * TILE_LANE_BYTES
-                if (
-                    head_dim > TILE_LANE_BYTES
-                    or row_bytes % head_dim
-                    or page_size % (row_bytes // head_dim)
-                ):
-                    raise ValueError(
-                        f"SparseCore ROPE head_dim {head_dim} must not exceed "
-                        f"{TILE_LANE_BYTES} or fail to divide {row_bytes}, and "
-                        f"page_size {page_size} must hold whole {row_bytes}-byte rows"
-                    )
+            row_bytes = WORD_BYTES * TILE_LANE_BYTES
+            max_dim = row_bytes if cache_type is KVCacheType.NOPE else TILE_LANE_BYTES
+            if (
+                head_dim > max_dim
+                or row_bytes % head_dim
+                or page_size % (row_bytes // head_dim)
+            ):
+                raise ValueError(
+                    f"SparseCore {cache_type.name} head_dim {head_dim} must not "
+                    f"exceed {max_dim}, must divide {row_bytes}, and page_size "
+                    f"{page_size} must hold whole {row_bytes}-byte rows"
+                )
         elif layout is KVCacheLayout.TENSORCORE:
             if cache_type is KVCacheType.NOPE:
                 assert head_dim == WORD_BYTES * TILE_LANE_BYTES, (
@@ -192,7 +197,7 @@ class SparseMLAKVCacheSpec:
 
     @property
     def tokens_per_row(self) -> int:
-        """Tokens sharing one `TILE_LANE_BYTES`-word row of a ROPE/SC cache."""
+        """Tokens sharing one `TILE_LANE_BYTES`-word row of a SparseCore cache."""
         return WORD_BYTES * TILE_LANE_BYTES // self.token_bytes
 
     @property
@@ -205,7 +210,14 @@ class SparseMLAKVCacheSpec:
                     self.head_dim // TILE_LANE_BYTES,
                     TILE_LANE_BYTES,
                 )
-            return (self.num_pages, self.page_size, self.head_dim // WORD_BYTES)
+            # Narrow tokens (e.g. TurboQuant's 256 B NoPE codes) share a
+            # 128-word row so HBM is not lane-padded; readers view it as
+            # `(-1, head_dim // WORD_BYTES)`.
+            return (
+                self.num_pages,
+                self.page_size // self.tokens_per_row,
+                TILE_LANE_BYTES,
+            )
         if self.cache_type is KVCacheType.ROPE:
             if self.layout is KVCacheLayout.TENSORCORE:
                 return (
@@ -251,42 +263,22 @@ def pack_tokens(values: jax.Array, token_bytes: int) -> jax.Array:
     return bands[:, 0] | (bands[:, 1] << 8) | (bands[:, 2] << 16) | (bands[:, 3] << 24)
 
 
-def _row_positions(
-    num_tokens: int,
-    seq_lens: jax.Array,
-    query_start_loc: jax.Array,
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-    """Per-row `(token, sequence, global KV position, valid)`.
-
-    `pos` counts back from `seq_lens`, which already includes this step's
-    tokens, so a chunked-prefill continuation resumes at the right offset
-    rather than at zero.
-
-    Padded tokens index past the last sequence; `seq_id` is clamped so the
-    gathers stay in bounds and `valid` is returned alongside so every caller
-    masks them out the same way. Shared by the sharded and unsharded writers so
-    they cannot drift into two different notions of where a row belongs.
-    """
-    num_seqs = seq_lens.shape[0]
-    tok = jnp.arange(num_tokens, dtype=jnp.int32)
-    seq_id = jnp.searchsorted(query_start_loc[1:], tok, side="right").astype(jnp.int32)
-    valid = tok < query_start_loc[-1]
-
-    seq_id = jnp.minimum(seq_id, num_seqs - 1)
-    q_len = query_start_loc[seq_id + 1] - query_start_loc[seq_id]
-    pos = seq_lens[seq_id] - q_len + (tok - query_start_loc[seq_id])
-    return tok, seq_id, pos, valid
-
-
 def get_page_and_slot(
     num_tokens: int,
     seq_lens: jax.Array,
     block_tables: jax.Array,
     query_start_loc: jax.Array,
     page_size: int,
+    num_seqs: jax.Array | int | None = None,
 ) -> tuple[jax.Array, jax.Array]:
-    """Computes target (page, slot) in the paged KV cache for each token."""
-    _, seq_id, pos, valid = _row_positions(num_tokens, seq_lens, query_start_loc)
+    """Computes target (page, slot) in the paged KV cache for each token.
+
+    `num_seqs`, when given, ignores `query_start_loc` slots `>= num_seqs`
+    (see `_row_positions`).
+    """
+    _, seq_id, pos, valid = _row_positions(
+        num_tokens, seq_lens, query_start_loc, num_seqs=num_seqs
+    )
 
     block_tables_2d = block_tables.reshape(seq_lens.shape[0], -1)
     max_pages_per_seq = block_tables_2d.shape[1]
@@ -351,8 +343,15 @@ def _check_inputs(
     rope_spec: SparseMLAKVCacheSpec,
 ) -> None:
     """Assert the caches were allocated from the specs they are written with."""
-    assert kv_c_normed.dtype == jnp.float8_e4m3fn, (
-        f"sparse MLA kernel requires --kv-cache-dtype fp8 (got {kv_c_normed.dtype})"
+    # fp8 latents, or TurboQuant's pre-packed uint8 codes (narrow NoPE token).
+    assert kv_c_normed.dtype == jnp.float8_e4m3fn or (
+        kv_c_normed.dtype == jnp.uint8
+        and kv_c_normed.shape[-1]
+        == nope_spec.token_bytes
+        < WORD_BYTES * TILE_LANE_BYTES
+    ), (
+        "sparse MLA kernel requires --kv-cache-dtype fp8 or turboquant "
+        f"(got {kv_c_normed.dtype}{list(kv_c_normed.shape)})"
     )
     assert kv_cache_nope.dtype == nope_spec.jax_dtype, (
         f"nope cache {kv_cache_nope.dtype} does not match its spec "
@@ -384,6 +383,7 @@ def update_sparse_mla_kv_cache(
     *,
     nope_spec: SparseMLAKVCacheSpec,
     rope_spec: SparseMLAKVCacheSpec,
+    num_seqs: jax.Array | int | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Scatter this step's new MLA latents into the split sparse-MLA cache.
 
@@ -414,6 +414,7 @@ def update_sparse_mla_kv_cache(
         block_tables,
         query_start_loc,
         nope_spec.page_size,
+        num_seqs=num_seqs,
     )
     return _scatter_caches(
         kv_cache_nope,
@@ -471,6 +472,7 @@ def update_sparse_mla_kv_cache_jax(
     *,
     nope_spec: SparseMLAKVCacheSpec,
     rope_spec: SparseMLAKVCacheSpec,
+    num_seqs: jax.Array | int | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Pure-XLA `update_sparse_mla_kv_cache`, for every layout.
 
@@ -485,6 +487,7 @@ def update_sparse_mla_kv_cache_jax(
         block_tables,
         query_start_loc,
         nope_spec.page_size,
+        num_seqs=num_seqs,
     )
     return (
         _scatter_rows(kv_cache_nope, nope_spec, kv_c_normed, page, slot),
@@ -506,6 +509,7 @@ def update_sparse_mla_kv_cache_dcp(
     rope_spec: SparseMLAKVCacheSpec,
     dcp_size: int,
     interleave_size: int,
+    num_seqs: jax.Array | int | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Scatter this step's MLA latents into a DCP position-sharded cache.
 
@@ -560,6 +564,7 @@ def update_sparse_mla_kv_cache_dcp(
         nope_spec=nope_spec,
         dcp_size=dcp_size,
         interleave_size=interleave_size,
+        num_seqs=num_seqs,
     )
     return _scatter_caches(
         kv_cache_nope,
@@ -587,6 +592,7 @@ def update_sparse_mla_kv_cache_dcp_jax(
     rope_spec: SparseMLAKVCacheSpec,
     dcp_size: int,
     interleave_size: int,
+    num_seqs: jax.Array | int | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Pure-XLA `update_sparse_mla_kv_cache_dcp`, for every layout.
 
@@ -604,6 +610,7 @@ def update_sparse_mla_kv_cache_dcp_jax(
         nope_spec=nope_spec,
         dcp_size=dcp_size,
         interleave_size=interleave_size,
+        num_seqs=num_seqs,
     )
     return (
         _scatter_rows(kv_cache_nope, nope_spec, kv_c_normed, page, slot),
@@ -621,6 +628,7 @@ def _get_dcp_page_and_slot(
     nope_spec: SparseMLAKVCacheSpec,
     dcp_size: int,
     interleave_size: int,
+    num_seqs: jax.Array | int | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """This rank's (page, slot) per token; `OOB_PAGE` for rows it does not own."""
     # `_check_inputs` asserts it equal to the rope page size, so one
@@ -641,7 +649,9 @@ def _get_dcp_page_and_slot(
             "here."
         )
 
-    _, seq_id, pos, in_batch = _row_positions(num_tokens, seq_lens, query_start_loc)
+    _, seq_id, pos, in_batch = _row_positions(
+        num_tokens, seq_lens, query_start_loc, num_seqs=num_seqs
+    )
 
     virtual_page_size = jnp.int32(page_size * dcp_size)
     cycle = jnp.int32(dcp_size * interleave_size)

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Copyright 2026 Google LLC
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -11,4 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""DeepSeek-V4.1 model package on TPU."""
+"""DeepSeek-V4.1 model directory for TPU.
+
+Kept stdlib-only and import-free per `docs/developers_guide/model_directories.md`
+so plugin load and runner startup do not eagerly import framework or model code.
+"""

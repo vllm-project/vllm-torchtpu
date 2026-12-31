@@ -35,6 +35,7 @@ import vllm_torchtpu.layers.adapter.kda_attention as kda_attention
 import vllm_torchtpu.models.olmo35.config as config_mod
 import vllm_torchtpu.models.olmo35.model as model_mod
 from vllm_torchtpu import _patch_vllm_compile_prefix_isolation
+from vllm_torchtpu.layers.adapter.custom_ops import kda_attention_op as kda_ops
 from vllm_torchtpu.models.olmo35.config import Olmo3MoeConfig, Olmo35Config
 from vllm_torchtpu.models.vllm import register_models
 
@@ -451,8 +452,8 @@ def _build_kda(monkeypatch):
     monkeypatch.setattr(
         kda_attention, "get_tensor_model_parallel_world_size", lambda: 1
     )
-    monkeypatch.setattr(kda_attention, "build_kimi_dispatched_kda_op", build_op)
-    monkeypatch.setattr(kda_attention, "build_kimi_pooled_kda_op", build_pooled_op)
+    monkeypatch.setattr(kda_ops, "build_kimi_dispatched_kda_op", build_op)
+    monkeypatch.setattr(kda_ops, "build_kimi_pooled_kda_op", build_pooled_op)
     config = _small_kda_config()
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(

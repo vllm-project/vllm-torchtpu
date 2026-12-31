@@ -18,11 +18,13 @@
 # TPU and serve from it. Both of those steps take the wheels from this build's
 # artifacts. Stage 0, beside the CI image build, which the last step waits for.
 # No step of another lane depends on these steps. On a build with a second
-# stage (PR, merge queue, /ci run) the TPU lanes go up only after every stage-0
-# step passes, these included; on a one-stage build a failure here fails the
-# build and holds back no TPU step. In the vllm-torchtpu-canary-vllm pipeline
-# the LKG promotion (pipeline_promote.yml) runs after a `wait`, so it needs
-# these steps to pass too.
+# stage (a PR push that runs TPU) the TPU lanes go up only after every stage-0
+# step passes, these included. On a one-stage build (post-merge, merge queue,
+# /ci run) a failure here fails the build and holds back no TPU step; a
+# merge-queue or /ci run build that fails fast (any but the nightly suite)
+# cancels the TPU steps already running. In the vllm-torchtpu-canary-vllm
+# pipeline the LKG promotion (pipeline_promote.yml) runs after a `wait`, so it
+# needs these steps to pass too.
 #
 # The last step, the smoke test, holds one TPU chip. It is in this lane on
 # purpose, so the wheel steps stay one chain, and it is the one TPU step of

@@ -14,12 +14,16 @@
 """Tests for batched RPA config and block size calculations across TPU generations."""
 
 import dataclasses
+import itertools
 from unittest.mock import MagicMock, patch
 
 import jax.numpy as jnp
 import pytest
 
-from vllm_torchtpu.kernels.experimental.batched_rpa import configs, wrapper
+from tests.kernels.experimental.batched_rpa.batched_rpa_test_utils import (
+    trace_ragged_paged_attention,
+)
+from vllm_torchtpu.kernels.experimental.batched_rpa import configs, kernel, wrapper
 
 
 def _create_mock_tpu_info(
@@ -166,6 +170,77 @@ def test_swa_decode_bkv_capped_at_half_window_prefill_uncapped():
     assert v6e_swa_dec == v6e_full_dec
 
 
+def test_swa_512_caps_decode_and_prefill_on_v7x_only():
+    """On TPU v7x, sliding_window=512 caps decode bkv_sz to 256 and prefill to 512."""
+    swa_cfg = configs.ModelConfigs(
+        num_q_heads=8,
+        num_kv_heads=1,
+        head_dim=128,
+        mask_value=-1e9,
+        sliding_window=512,
+    )
+    full_cfg = dataclasses.replace(swa_cfg, sliding_window=None)
+    serve_cfg = configs.ServingConfigs(
+        num_seqs=8,
+        page_size=256,
+        total_q_tokens=2048,
+        num_page_indices=64 * 8,
+        dtype_q=jnp.bfloat16,
+        dtype_kv=jnp.float8_e4m3fn,
+        dtype_out=jnp.bfloat16,
+        kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+    )
+    vmem_limit = 64 * 1024 * 1024
+    with patch(
+        "jax.experimental.pallas.tpu.get_tpu_info",
+        return_value=_create_mock_tpu_info(7, chip_version="v7x", mxu_column_size=256),
+    ):
+        swa_dec, swa_pre = wrapper.calculate_block_sizes(
+            swa_cfg, serve_cfg, vmem_limit, decode_query_size=9
+        )
+        full_dec, full_pre = wrapper.calculate_block_sizes(
+            full_cfg, serve_cfg, vmem_limit, decode_query_size=9
+        )
+        # When page_size exceeds the 512 cap, align_to rounds the cap up to bkv_stride.
+        # Use num_q_heads=2 so uncapped prefill also exceeds 1024 and the cap fires.
+        large_page_size = 1024
+        large_page_cfg = dataclasses.replace(serve_cfg, page_size=large_page_size)
+        large_swa_cfg = dataclasses.replace(swa_cfg, num_q_heads=2)
+        large_full_cfg = dataclasses.replace(full_cfg, num_q_heads=2)
+        swa_dec_large, swa_pre_large = wrapper.calculate_block_sizes(
+            large_swa_cfg, large_page_cfg, vmem_limit, decode_query_size=9
+        )
+        full_dec_large, full_pre_large = wrapper.calculate_block_sizes(
+            large_full_cfg, large_page_cfg, vmem_limit, decode_query_size=9
+        )
+        # Ensure sliding_window=1024 prefill remains uncapped when full prefill > 1024.
+        _, swa1024_pre_large = wrapper.calculate_block_sizes(
+            dataclasses.replace(large_swa_cfg, sliding_window=1024),
+            large_page_cfg,
+            vmem_limit,
+            decode_query_size=9,
+        )
+    assert full_dec.bkv_sz > 256 and full_pre.bkv_sz > 512
+    assert swa_dec.bkv_sz == 256 and swa_dec.bq_sz == 9
+    assert swa_pre.bkv_sz == 512 and swa_pre.bq_sz == 512
+    assert full_dec_large.bkv_sz > large_page_size
+    assert full_pre_large.bkv_sz > large_page_size
+    assert swa_dec_large.bkv_sz == large_page_size
+    assert swa_pre_large.bkv_sz == large_page_size
+    assert swa_pre_large.bq_sz == large_page_size
+    assert swa1024_pre_large == full_pre_large
+
+    with patch(
+        "jax.experimental.pallas.tpu.get_tpu_info",
+        return_value=_create_mock_tpu_info(6, chip_version="v6e", mxu_column_size=256),
+    ):
+        assert wrapper.calculate_block_sizes(
+            swa_cfg, serve_cfg, vmem_limit, decode_query_size=9
+        ) == wrapper.calculate_block_sizes(
+            full_cfg, serve_cfg, vmem_limit, decode_query_size=9
+        )
+
+
 def test_head_along_sublane_large_page_size_aligns_bkv_default():
     """When page_size > mxu_column_size, bkv_default aligns up to page_size."""
     model_cfg = configs.ModelConfigs(
@@ -246,3 +321,63 @@ def test_rpa_configs_rejects_unaligned_bkv_sz_both_layouts(kv_layout):
                 jnp.arange(5, dtype=jnp.int32),
                 jnp.array([4, 4, 4], dtype=jnp.int32),
             )
+
+
+# The caches the attention layer allocates for this kernel: bf16, and fp8 for
+# --kv-cache-dtype fp8 / fp8_e4m3 (e4m3) and fp8_e5m2.
+_CACHE_DTYPES = [jnp.bfloat16, jnp.float8_e4m3fn, jnp.float8_e5m2]
+
+
+def _dtype_id(dtype) -> str:
+    return jnp.dtype(dtype).name
+
+
+@pytest.fixture
+def kernel_calls():
+    """Counts the wrapper's kernel calls."""
+    with patch.object(kernel, "rpa_kernel", wraps=kernel.rpa_kernel) as calls:
+        yield calls
+
+
+@pytest.mark.parametrize("dtype", _CACHE_DTYPES, ids=_dtype_id)
+@pytest.mark.parametrize("kv_layout", list(configs.KVLayout))
+def test_kv_in_the_cache_dtype_traces(kv_layout, dtype, kernel_calls):
+    trace_ragged_paged_attention(dtype, dtype, dtype, kv_layout)
+    assert kernel_calls.call_count == 2  # The DECODE and the MIXED kernel.
+
+
+@pytest.mark.parametrize(
+    "kv_dtype,cache_dtype",
+    list(itertools.permutations(_CACHE_DTYPES, 2)),
+    ids=_dtype_id,
+)
+@pytest.mark.parametrize("kv_layout", list(configs.KVLayout))
+def test_kv_not_in_the_cache_dtype_is_refused_before_the_kernel(
+    kv_layout, kv_dtype, cache_dtype, kernel_calls
+):
+    """The kernel copies new K/V into the cache without a cast; Mosaic would
+    refuse the copy only when lowering for the TPU, with a DMA error."""
+    with pytest.raises(ValueError) as error:
+        trace_ragged_paged_attention(kv_dtype, kv_dtype, cache_dtype, kv_layout)
+    assert kernel_calls.call_count == 0
+    kv, cache = _dtype_id(kv_dtype), _dtype_id(cache_dtype)
+    message = str(error.value)
+    assert message.startswith("Batched RPA kernel:"), message
+    assert f"keys ({kv}) and values ({kv})" in message, message
+    assert f"the KV cache's dtype ({cache})" in message, message
+
+
+@pytest.mark.parametrize("other", [jnp.float8_e4m3fn, jnp.float32], ids=_dtype_id)
+@pytest.mark.parametrize("mismatched", ["keys", "values"])
+def test_keys_or_values_alone_not_in_the_cache_dtype_are_refused(
+    mismatched, other, kernel_calls
+):
+    # Checked before prepare_inputs concatenates them, where JAX would refuse
+    # fp8 next to bf16 with a type promotion error of its own.
+    bf16 = jnp.bfloat16
+    k_dtype, v_dtype = (other, bf16) if mismatched == "keys" else (bf16, other)
+    with pytest.raises(ValueError, match=rf"{mismatched} \({_dtype_id(other)}\)"):
+        trace_ragged_paged_attention(
+            k_dtype, v_dtype, bf16, configs.KVLayout.SEQ_ALONG_LANE
+        )
+    assert kernel_calls.call_count == 0

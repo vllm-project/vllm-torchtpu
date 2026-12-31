@@ -14,6 +14,7 @@
 import functools
 import math
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any, cast
 
 import jax
@@ -47,7 +48,12 @@ from vllm_torchtpu.kernels.mla.kv_cache_utils import (
     update_sparse_mla_kv_cache,
     update_sparse_mla_kv_cache_dcp,
 )
-from vllm_torchtpu.kernels.mla.v2.tuned_params import TuningKey, get_tuned_params
+from vllm_torchtpu.kernels.mla.v2.tuned_params import (
+    TuningKey,
+    get_decode_tuned_params,
+    get_tuned_params,
+)
+from vllm_torchtpu.layers.core import turboquant as tq
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.utils import get_megacore
@@ -439,12 +445,18 @@ def sharded_ragged_paged_attention(
     use_causal_mask: bool = True,
     kv_layout: batched_rpa_configs.KVLayout | None = None,
     chunk_prefill_size: int | None = None,
+    kv_update_only: bool = False,
 ):
     """Shards along KV heads.
 
-    `chunk_prefill_size` enables RPA v3's fixed-length PREFILL stage for the
-    requests in [distribution[0], distribution[1]); each must hold exactly that
-    many query tokens. RPA v3 skips those requests when it is None.
+    `chunk_prefill_size` enables the fixed-length PREFILL stage of RPA v3 (and
+    of the hd64 kernel for head_dim 64) for the requests in [distribution[0],
+    distribution[1]); each must hold exactly that many query tokens. When it
+    is None, RPA v3 skips those requests and the hd64 kernel runs them as
+    MIXED.
+
+    `kv_update_only` writes the new K/V into the cache and skips the attention;
+    the returned output is unspecified. Only RPA v3 has this mode.
     """
 
     qkv_spec = P(None, "model", None)
@@ -470,12 +482,6 @@ def sharded_ragged_paged_attention(
     out_specs = (qkv_spec, kv_cache_spec)
 
     if use_hd64:
-        if chunk_prefill_size is not None:
-            # TODO: ragged_paged_attention_hd64 has a PREFILL stage; pass
-            # chunk_prefill_size through to it.
-            raise NotImplementedError(
-                "chunk_prefill_size is not passed to the hd64 RPA kernel yet"
-            )
         # Batched RPA has no hd64 variant; head_dim==64 always uses default.
         func = functools.partial(
             ragged_paged_attention_hd64, strict_sliding_window=True
@@ -486,6 +492,12 @@ def sharded_ragged_paged_attention(
     if attention_sink is not None and not use_hd64:
         raise NotImplementedError(
             "Attention sink support is only available when head_dim==64"
+        )
+    if kv_update_only and (use_hd64 or rpa_func is not ragged_paged_attention):
+        # TODO: add kv_update_only to the hd64 and batched RPA kernels.
+        raise NotImplementedError(
+            "kv_update_only is only implemented in the RPA v3 kernel with "
+            "head_dim != 64; run a normal attention call to write the K/V."
         )
 
     if use_hd64 or rpa_func is ragged_paged_attention:
@@ -533,6 +545,8 @@ def sharded_ragged_paged_attention(
             block_kwargs["p_block_sizes"] = _capped(rpa_default.RpaCase.PREFILL)
     if chunk_prefill_size is not None:
         block_kwargs["chunk_prefill_size"] = chunk_prefill_size
+    if kv_update_only:
+        block_kwargs["kv_update_only"] = True
 
     def _ragged_paged_attention(*args):
         return func(
@@ -715,6 +729,7 @@ def attention(
     use_causal_mask: bool = True,
     kv_layout: batched_rpa_configs.KVLayout | None = None,
     chunk_prefill_size: int | None = None,
+    kv_update_only: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     # T: seq_len
     # N: num_heads
@@ -761,6 +776,7 @@ def attention(
         kv_block_cap=kv_block_cap,
         use_causal_mask=use_causal_mask,
         chunk_prefill_size=chunk_prefill_size,
+        kv_update_only=kv_update_only,
     )
 
     return kv_cache, output
@@ -861,7 +877,6 @@ def mla_attention(
             actual_r_dim=actual_r_dim,
             kv_dtype=kv_dtype_str,
         )
-        decode_tuned = get_tuned_params(decode_key)
 
         _, page_size_per_kv_packing, kv_packing, _ = cache.shape
         max_num_seqs = seq_lens.shape[0]
@@ -879,6 +894,9 @@ def mla_attention(
             pages_per_seq=block_tables.shape[0] // max_num_seqs,
         )
         mixed_tuned = get_tuned_params(mixed_key)
+        decode_tuned = get_decode_tuned_params(
+            replace(mixed_key, case="batched_decode"), decode_key
+        )
 
         # Pass explicit block ratio tuples for (decode, prefill, mixed) stages
         num_kv_pages_per_blocks = (
@@ -981,6 +999,7 @@ def sparse_mla_write_kv_shard(
     dcp_size: int = 1,
     interleave_size: int = 1,
     dcp_axis_name: str = streamindex_topk.DCP_AXIS_NAME,
+    num_seqs: jax.Array | int | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Write one step's latents into this shard's nope and rope caches.
 
@@ -1006,6 +1025,7 @@ def sparse_mla_write_kv_shard(
             rope_spec=rope_spec,
             dcp_size=dcp_size,
             interleave_size=interleave_size,
+            num_seqs=num_seqs,
         )
     return update_sparse_mla_kv_cache(
         kv_cache_nope,
@@ -1017,7 +1037,42 @@ def sparse_mla_write_kv_shard(
         query_start_loc,
         nope_spec=nope_spec,
         rope_spec=rope_spec,
+        num_seqs=num_seqs,
     )
+
+
+def _tq_rotate(x: jax.Array, tables: tq.TQTables) -> jax.Array:
+    """`x @ H` over the last (latent) dim, in `x`'s dtype (`H` is symmetric)."""
+    return tq.rotate(x, jnp.asarray(tables.hadamard)).astype(x.dtype)
+
+
+def _tq_pack_sparse_mla_latent(
+    kv_c_normed: jax.Array, k_pe: jax.Array, tables: tq.TQTables
+) -> tuple[jax.Array, jax.Array]:
+    """(`kv_c_normed`, fp8 `k_pe`) -> (`u8[T, 256]` codes, `u8[T, 66]` RoPE row).
+
+    The codes' 64-byte blocks 1 and 2 are swapped: `pack_tokens` bands a
+    256 B token into words as `[b, b+64, b+128, b+192]`, and the native gather's
+    16-bit delta swap plus the TensorCore uint8 bitcast read them back as
+    blocks `[0, 2, 1, 3]` -- so storing them pre-swapped yields natural order.
+    """
+    codes, norm_bytes = tq.quantize_mla_latent(kv_c_normed, tables)
+    block = tq.MLA_TQ_NOPE_BYTES // 4
+    codes = jnp.concatenate(
+        [
+            codes[:, :block],
+            codes[:, 2 * block : 3 * block],
+            codes[:, block : 2 * block],
+            codes[:, 3 * block :],
+        ],
+        axis=-1,
+    )
+    assert k_pe.dtype == jnp.float8_e4m3fn, k_pe.dtype
+    assert k_pe.shape[-1] == tq.MLA_TQ_NORM_BYTE_OFFSET, k_pe.shape
+    rope_row = jnp.concatenate(
+        [jax.lax.bitcast_convert_type(k_pe, jnp.uint8), norm_bytes], axis=-1
+    )
+    return codes, rope_row
 
 
 def sparse_mla_attention(
@@ -1040,6 +1095,8 @@ def sparse_mla_attention(
     *,
     allow_masked_dense: bool = False,
     sparsecore_gather_ring: bool = True,
+    tq_tables: tq.TQTables | None = None,
+    tq_prerotated: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Sharded wrapper for the GLM-5.2 sparse (DSA) MLA Pallas kernel.
 
@@ -1068,6 +1125,12 @@ def sparse_mla_attention(
         the layer compiles only the original sparse call.
       sparsecore_gather_ring: Whether the SparseCore KV gather uses its DMA
         ring; false serves it with the nested `emit_pipeline` gather.
+      tq_tables: TurboQuant latent tables (`tq.make_mla_latent_tables`). When
+        set, `kv_c_normed` arrives unquantized and is stored as 4-bit codes
+        (`nope_spec` 256 B/token, norm in the RoPE row's padding); `k_pe` is
+        still fp8. Masked-dense routing is not used.
+      tq_prerotated: Whether `ql_nope` has already been rotated by `W_UK_T @ H`
+        and the caller's `H @ W_UV` absorbs the output unrotation.
 
     Returns:
       A tuple containing:
@@ -1103,6 +1166,9 @@ def sparse_mla_attention(
         f"rope head dimension to be {lane_bytes // 2}, got {lkv_dim}+"
         f"{rope_dim}"
     )
+    use_tq = tq_tables is not None
+    if use_tq:
+        allow_masked_dense = False
 
     cache_spec = sparse_mla_cache_partition_spec()
     in_specs = (
@@ -1150,6 +1216,10 @@ def sparse_mla_attention(
         query_start_loc_,
         request_distribution_,
     ):
+        if tq_tables is not None:
+            kv_c_normed, k_pe = _tq_pack_sparse_mla_latent(kv_c_normed, k_pe, tq_tables)
+            if not tq_prerotated:
+                ql_nope = _tq_rotate(ql_nope, tq_tables)
         kv_cache_nope, kv_cache_rope = sparse_mla_write_kv_shard(
             kv_cache_nope,
             kv_cache_rope,
@@ -1160,6 +1230,7 @@ def sparse_mla_attention(
             query_start_loc_,
             nope_spec=nope_spec,
             rope_spec=rope_spec,
+            num_seqs=request_distribution_[2],
         )
 
         # Opt-in masked-dense routing builds Q inside each device branch.
@@ -1181,7 +1252,10 @@ def sparse_mla_attention(
             )
             return output, kv_cache_nope, kv_cache_rope
 
-        if split_q:
+        use_split_q = split_q or (
+            use_tq and sparse_mla_kernel.supports_split_q(ql_nope, q_pe)
+        )
+        if use_split_q:
             q, split_kwargs = ql_nope, {"q_pe": q_pe}
         else:
             q, split_kwargs = jnp.concatenate([ql_nope, q_pe], axis=-1), {}
@@ -1196,15 +1270,21 @@ def sparse_mla_attention(
             sm_scale=sm_scale or 1.0,
             k_scale=dequant_scale,
             cache_layout=cache_layout,
+            turboquant=use_tq,
             **chunk_kwargs,
             **split_kwargs,
         )
 
         lkv_dim = ql_nope.shape[-1]
-        # On the concat path, the kernel's output is lkv_dim + rope_dim wide
-        # (on the split-q path it is already lkv_dim wide); drop any rope tail
-        # before the W_UV projection.
-        return output[..., :lkv_dim], kv_cache_nope, kv_cache_rope
+        if not use_split_q:
+            # On the concat path, the kernel's output is lkv_dim + rope_dim wide
+            # (on the split-q path it is already lkv_dim wide); drop any rope tail
+            # before the W_UV projection.
+            output = output[..., :lkv_dim]
+        if tq_tables is not None and not tq_prerotated:
+            # Values were aggregated in the rotated basis: (P c H) H = P c.
+            output = _tq_rotate(output, tq_tables)
+        return output, kv_cache_nope, kv_cache_rope
 
     output, new_kv_cache_nope, new_kv_cache_rope = jax.jit(
         shard_map.shard_map(
@@ -1334,6 +1414,11 @@ def sparse_mla_attention_dcp(
         P(dcp_axis_name, None),  # partial lse
     )
     dequant_scale = float(k_scale) if k_scale is not None else 1.0
+    if (
+        nope_spec.token_bytes
+        != kv_cache_utils.WORD_BYTES * kv_cache_utils.TILE_LANE_BYTES
+    ):
+        raise NotImplementedError("TurboQuant sparse MLA does not support DCP yet.")
     # One cache_layout below governs both caches, so they must agree.
     if nope_spec.layout is not rope_spec.layout:
         raise ValueError(
@@ -1370,6 +1455,7 @@ def sparse_mla_attention_dcp(
             dcp_size=dcp_size,
             interleave_size=interleave_size,
             dcp_axis_name=dcp_axis_name,
+            num_seqs=request_distribution_[2],
         )
 
         # A rank owning none of a token's top-k still has to be handed one
