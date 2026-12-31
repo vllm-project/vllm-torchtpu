@@ -73,9 +73,14 @@ def tiny_model(tmp_path_factory: pytest.TempPathFactory) -> str:
 
 
 class _StubAsyncConnector:
+    supports_divergent_local_hybrid_hits = False
+
     def __init__(self, ext_tokens: int = 32) -> None:
         self.ext_tokens = ext_tokens
         self.updated: list[tuple[str, int]] = []
+
+    def on_new_request(self, req):
+        return None
 
     def get_num_new_matched_tokens(self, req, local_tokens):
         return self.ext_tokens, True
@@ -94,6 +99,12 @@ class _StubAsyncConnector:
 
     def get_finished_count(self):
         return None
+
+    def get_block_ids_with_load_errors(self):
+        return set()
+
+    def take_events(self):
+        return []
 
 
 def _create_real_kv_consumer_scheduler(model: str) -> Scheduler:
@@ -155,6 +166,14 @@ def _create_real_kv_consumer_scheduler(model: str) -> Scheduler:
     return sched
 
 
+def _init_test_none_hash(monkeypatch: pytest.MonkeyPatch) -> None:
+    if hasattr(kv_cache_utils, "NONE_HASH"):
+        monkeypatch.setattr(kv_cache_utils, "NONE_HASH", kv_cache_utils.NONE_HASH)
+    else:
+        monkeypatch.setattr(kv_cache_utils, "NONE_HASH", None, raising=False)
+    init_none_hash(sha256)
+
+
 def _make_remote_req(req_id: str, num_tokens: int = 32) -> Request:
     sampling_params = SamplingParams(ignore_eos=True, max_tokens=8)
     sampling_params.update_from_generation_config({}, EOS_TOKEN_ID)
@@ -163,7 +182,6 @@ def _make_remote_req(req_id: str, num_tokens: int = 32) -> Request:
         prompt_token_ids=[1] * num_tokens,
         sampling_params=sampling_params,
         pooling_params=None,
-        eos_token_id=EOS_TOKEN_ID,
     )
     req.kv_transfer_params = {"do_remote_prefill": True}
     return req
@@ -176,9 +194,7 @@ class TestAdmitOff:
     def test_real_scheduler_step_window_and_deferred_inputs_ordering(
         self, tiny_model: str, monkeypatch: pytest.MonkeyPatch
     ):
-        saved_none_hash = kv_cache_utils.NONE_HASH
-        monkeypatch.setattr(kv_cache_utils, "NONE_HASH", saved_none_hash)
-        init_none_hash(sha256)
+        _init_test_none_hash(monkeypatch)
 
         monkeypatch.setattr(admit_off, "PENDING", {})
         monkeypatch.setattr(admit_off, "HELD", [])
@@ -298,7 +314,11 @@ class TestAdmitOff:
             def record_prefix_cache_stats(self, _r, _n):
                 return None
 
-        req = SimpleNamespace(
+        class _Req:
+            def __init__(self, **kw):
+                self.__dict__.update(kw)
+
+        req = _Req(
             request_id="pt",
             num_tokens=64,
             num_prompt_tokens=64,
@@ -427,9 +447,7 @@ class TestAdmitOff:
     def test_engage_reason_and_attach_paths(
         self, tiny_model: str, monkeypatch: pytest.MonkeyPatch
     ):
-        saved_none_hash = kv_cache_utils.NONE_HASH
-        monkeypatch.setattr(kv_cache_utils, "NONE_HASH", saved_none_hash)
-        init_none_hash(sha256)
+        _init_test_none_hash(monkeypatch)
 
         eng_uni = SimpleNamespace(scheduler=None, model_executor=object())
         why = admit_off.engage_reason(eng_uni)
