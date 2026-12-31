@@ -169,6 +169,42 @@ def _mhc_pre_gated_jax(
     )
 
 
+def _mhc_start_gated_jax(
+    hidden_states: jax.Array,
+    fn_stack: jax.Array,
+    gate_table: jax.Array,
+    norm_weight: jax.Array,
+    *,
+    rms_eps: float,
+    hc_pre_eps: float,
+    hc_sinkhorn_eps: float,
+    hc_post_mult_value: float,
+    sinkhorn_repeat: int,
+    norm_eps: float,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """The chain start: the streams, hc_mult copies of `hidden_states` laid
+    out flat as the kernels read them (``pre_kernel.repeat_streams_2d``),
+    and their gated pre."""
+    tokens, hidden_size = hidden_states.shape
+    hc_mult = fn_stack.shape[1] // hidden_size
+    residual = pre_kernel.repeat_streams_2d(hidden_states, hc_mult).reshape(
+        tokens, hc_mult, hidden_size
+    )
+    post, comb, layer = pre_kernel.mhc_pre_gated(
+        residual,
+        fn_stack,
+        gate_table,
+        norm_weight,
+        rms_eps,
+        hc_pre_eps,
+        hc_sinkhorn_eps,
+        hc_post_mult_value,
+        sinkhorn_repeat,
+        norm_eps,
+    )
+    return residual, post, comb, layer
+
+
 def _mhc_fused_gated_jax(
     x: jax.Array,
     residual: jax.Array,
@@ -248,6 +284,15 @@ def _fake_mhc_fused_post_pre(
 def _fake_mhc_pre_gated(residual, *args, **kwargs):
     """Abstract implementation for PyTorch Dynamo graph tracing."""
     return _fake_pre_outputs(residual)
+
+
+def _fake_mhc_start_gated(hidden_states, fn_stack, *args, **kwargs):
+    """Abstract implementation for PyTorch Dynamo graph tracing."""
+    tokens, hidden_size = hidden_states.shape
+    residual = hidden_states.new_empty(
+        (tokens, fn_stack.shape[1] // hidden_size, hidden_size)
+    )
+    return (residual, *_fake_pre_outputs(residual)[:2], torch.empty_like(hidden_states))
 
 
 def _fake_mhc_fused_gated(x, residual, *args, **kwargs):
@@ -477,6 +522,24 @@ def _mhc_pre_gated_op(*consts: Any):
     return op
 
 
+def _mhc_start_gated_op(*consts: Any):
+    op_name = "pallas::deepseek_v4_mhc_start_gated_v1" + _gated_suffix(*consts)
+    op = _mhc_op_cache.get(op_name)
+    if op is None:
+        op = pallas.jax_op(
+            op_name,
+            functools.partial(_mhc_start_gated_jax, **_gated_kwargs(*consts)),
+            mesh=get_pallas_op_mesh(),
+            input_partition_specs=(
+                P(ATTN_DATA_AXIS, None),  # hidden_states
+                *_WEIGHT_SPECS,
+            ),
+        )
+        op.register_fake(_fake_mhc_start_gated)
+        _mhc_op_cache[op_name] = op
+    return op
+
+
 def _mhc_fused_gated_op(
     *consts: Any,
     operands_in_hbm: bool = False,
@@ -696,6 +759,10 @@ class MHCGatedOps(NamedTuple):
     ``pre(residual, fn_stack, gate_table, norm_weight)``
         ``MHCOps.pre``'s outputs, the layer input RMS-normalized by
         ``norm_weight`` (hidden_size,) f32.
+    ``start(hidden_states, fn_stack, gate_table, norm_weight)``, with
+        ``reduce_fused``: the chain start of a row-chunked step, the streams
+        (`hidden_states` in every slot) and ``pre``'s outputs on them; else
+        None.
     ``fused(x, residual, post_layer_mix, comb_res_mix, fn_stack, gate_table,
     norm_weight)``
         ``MHCOps.fused``'s outputs, the layer input normalized likewise.
@@ -712,6 +779,7 @@ class MHCGatedOps(NamedTuple):
     pre: Any
     fused: Any
     post: Any
+    start: Any = None
     reduce_fused: Any = None
     reduce_post_mean: Any = None
 
@@ -757,4 +825,5 @@ def get_mhc_gated_ops(
             else None
         ),
         reduce_post_mean=_mhc_reduce_post_mean_op() if reduce_fused else None,
+        start=_mhc_start_gated_op(*consts) if reduce_fused else None,
     )

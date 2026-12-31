@@ -367,6 +367,40 @@ def mhc_pre(
     )
 
 
+def repeat_streams_2d(
+    x: jax.Array,
+    hc_mult: int,
+    *,
+    token_block_size: int = 256,
+    vmem_limit_bytes: int = DEFAULT_VMEM_LIMIT_BYTES,
+) -> jax.Array:
+    """Flat (num_tokens, hc_mult * hidden_size) streams, each a copy of `x`
+    (num_tokens, hidden_size): the mHC chain start. Written by a kernel, so
+    the streams come out in the flat layout every mHC kernel reads; a
+    broadcast to (num_tokens, hc_mult, hidden_size) is laid out in a
+    (hc_mult, 128) tiling that each consumer converts."""
+    num_tokens, hidden_size = x.shape
+    tb, padded_tokens = utils.select_token_block(num_tokens, token_block_size)
+    (x,) = utils.pad_to(padded_tokens, x)
+
+    def kernel(x_ref, out_ref):
+        row = x_ref[...]
+        for m in range(hc_mult):
+            out_ref[:, m * hidden_size : (m + 1) * hidden_size] = row
+
+    out = pl.pallas_call(
+        kernel,
+        grid=(padded_tokens // tb,),
+        in_specs=[pl.BlockSpec((tb, hidden_size), lambda i: (i, 0))],
+        out_specs=pl.BlockSpec((tb, hc_mult * hidden_size), lambda i: (i, 0)),
+        out_shape=jax.ShapeDtypeStruct((padded_tokens, hc_mult * hidden_size), x.dtype),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("parallel",), vmem_limit_bytes=vmem_limit_bytes
+        ),
+    )(x)
+    return out[:num_tokens]
+
+
 @functools.partial(
     jax.jit,
     static_argnames=(

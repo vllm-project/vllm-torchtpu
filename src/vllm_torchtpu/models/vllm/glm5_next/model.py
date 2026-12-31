@@ -826,6 +826,14 @@ class Glm5NextHyperConnection(nn.Module):
         weights = self._prepared_weights()
         return self.mhc_ops.pre(residual, *weights)
 
+    def start(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """The chain start on the [T, hidden] embedding: `(residual, post,
+        comb, sublayer_input)` with `residual` the embedding in every
+        stream."""
+        return self.mhc_ops.start(hidden_states, *self._prepared_weights())
+
     def post_pre(
         self,
         sublayer_out: torch.Tensor,
@@ -954,8 +962,9 @@ class Glm5NextDecoderLayer(nn.Module):
     def forward(
         self,
         positions: torch.Tensor,
-        hidden_streams: torch.Tensor,
+        hidden_streams: torch.Tensor | None,
         deferred: MhcDeferredPost | None = None,
+        embedding: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, MhcDeferredPost]:
         """Runs the layer; returns `(hidden_streams, deferred_post)`.
 
@@ -963,12 +972,22 @@ class Glm5NextDecoderLayer(nn.Module):
         and fused into the next layer's attention pre (or settled by the
         caller after the last layer), so the returned `hidden_streams` is
         stale. With a `deferred` post from the previous layer, the input
-        `hidden_streams` is stale too and is not read.
+        `hidden_streams` is stale too and is not read. The backbone's first
+        layer takes the [T, hidden] `embedding` instead, and builds the
+        streams from it.
         """
         attn_hc, ffn_hc = self.attn_hc, self.ffn_hc
         in_row_chunks = attn_hc.layer_in_row_chunks(deferred)
-        if deferred is None:
+        if embedding is not None and attn_hc.reduce_row_chunks(embedding) > 1:
+            # A large step's chain start: the streams written flat by a
+            # kernel (`MHCGatedOps.start`).
+            residual, post, comb, norm_attn_in = attn_hc.start(embedding)
+        elif deferred is None:
             # Chain start: a standalone pre, nothing to fuse it with.
+            if embedding is not None:
+                # [T, D] -> [T, M, D]: the same stream in every slot.
+                hidden_streams = embedding.unsqueeze(-2).repeat(1, attn_hc.hc_mult, 1)
+            assert hidden_streams is not None
             residual = hidden_streams
             post, comb, norm_attn_in = attn_hc.pre(residual)
         else:
@@ -1087,10 +1106,12 @@ class Glm5NextTextModel(nn.Module):
             else:
                 assert input_ids is not None
                 hidden_states = self.embed_input_ids(input_ids)
-            # [T, D] -> [T, M, D]: the same stream in every slot.
-            hidden_streams = hidden_states.unsqueeze(-2).repeat(1, self.hc_mult, 1)
+            # The first layer builds the hc_mult streams from it.
+            embedding: torch.Tensor | None = hidden_states
+            hidden_streams: torch.Tensor | None = None
         else:
             assert intermediate_tensors is not None
+            embedding = None
             hidden_streams = cast(torch.Tensor, intermediate_tensors["hidden_streams"])
 
         deferred: MhcDeferredPost | None = None
@@ -1099,7 +1120,9 @@ class Glm5NextTextModel(nn.Module):
                 positions=positions,
                 hidden_streams=hidden_streams,
                 deferred=deferred,
+                embedding=embedding,
             )
+            embedding = None
         if deferred is not None:
             # Settle the post the last layer deferred.
             ffn_hc = cast(Glm5NextDecoderLayer, self.layers[self.end_layer - 1]).ffn_hc

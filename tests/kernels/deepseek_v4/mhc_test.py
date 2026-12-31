@@ -403,6 +403,26 @@ def _fused_args(rng, num_tokens, hidden_size, sinkhorn_repeat=20):
 
 
 @pytest.mark.tpu_test
+class MhcRepeatStreamsPallasTpuTest(parameterized.TestCase):
+    """Compiled chain-start streams kernel vs jnp.repeat. Needs TPU."""
+
+    def setUp(self):
+        super().setUp()
+        if jax.default_backend() != "tpu":
+            self.skipTest("Pallas TPU kernel needs TPU hardware")
+
+    @parameterized.product(num_tokens=[16, 17, 300, 2048], hc_mult=[4])
+    def test_every_stream_is_the_input(self, num_tokens, hc_mult):
+        from vllm_torchtpu.kernels.deepseek_v4.mhc import pre_kernel
+
+        rng = np.random.default_rng(9)
+        x = jnp.asarray(rng.standard_normal((num_tokens, 512)), jnp.bfloat16)
+        got = pre_kernel.repeat_streams_2d(x, hc_mult, token_block_size=64)
+        want = jnp.repeat(x[:, None, :], hc_mult, axis=1).reshape(num_tokens, -1)
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+
+@pytest.mark.tpu_test
 class MhcFusedPostPrePallasSmallShapeTest(parameterized.TestCase):
     """Fused seam kernel vs the sequential oracle at small shapes and
     ragged token counts; needs TPU hardware."""
