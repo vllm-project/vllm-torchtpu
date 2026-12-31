@@ -593,24 +593,6 @@ def _rotate_precompile_sweep(items: Collection[Any], sweep: str) -> list[Any]:
     return items[start:] + items[:start]
 
 
-def _smaller_mixed_prefills(
-    runner: Any, verify_tokens: int, shortest: int, longest: int
-) -> list[list[int]]:
-    """One-prefill variants of a warm-up mixed step whose `verify_tokens`
-    tokens of verify windows share it with a prefill of `shortest` to
-    `longest` tokens: one per target bucket below the full step's, each
-    filling its bucket. A bucketed drafter's input programs read the target
-    step's tokens next to the draft rows, so serving's mixed steps, whose
-    prompts fill any bucket, key one program per target and draft bucket."""
-    prefills = []
-    for bucket in runner.num_tokens_paddings:
-        prefill = bucket - verify_tokens
-        # Below `longest`, so never the full step's own bucket.
-        if shortest <= prefill < longest:
-            prefills.append([prefill])
-    return prefills
-
-
 def _spec_warmup_num_output_tokens(requests: Any, req_ids: list[str]) -> list[int]:
     """Report each synthetic request's current output length.
 
@@ -1770,7 +1752,7 @@ class TPUModelRunner(GPUModelRunner):
                 # A model directory may supply its own proposer for its draft
                 # architecture, as for EAGLE/MTP below.
                 self.drafter = build_dflash_proposer(
-                    self, self.vllm_config, lambda: _dflash_proposer_cls(archs)
+                    self, self.vllm_config, _dflash_proposer_cls(archs)
                 )
             elif self.speculative_config.method == "dspark":
                 self.drafter = DSparkProposer(self, self.vllm_config)
@@ -10304,36 +10286,7 @@ class TPUModelRunner(GPUModelRunner):
         max_seqs = int(self.scheduler_config.max_num_seqs)
         room = self.max_model_len - P
         n_decode = min(3 if short else max(5, K + 2), max(0, room // (1 + K) - 1))
-        # Mixed verify+prefill steps at the full step budget (see below), each
-        # one more verify step of the R decoders.
-        P_mix = int(self.max_num_tokens) - R * (1 + K)
-        variants: list[list[int]] = []
-        if mixed and max_seqs >= R + 1 and P_mix >= P:
-            P_mix = max(P, min(P_mix, self.max_model_len - (1 + K) - 1))
-            variants = [[P_mix]]
-            if max_seqs >= R + 2 and P_mix >= 2 * P:
-                variants.append([P_mix // 2, P_mix - P_mix // 2])
-            variants += _smaller_mixed_prefills(self, R * (1 + K), P, P_mix)
-            # A decoder's verify step at nct writes positions nct..nct+K.
-            fits = max(0, self.max_model_len - K - (P + n_decode))
-            if len(variants) > fits:
-                logger.warning(
-                    "spec-decode warmup R=%d: %d of %d mixed steps skipped: "
-                    "past max_model_len",
-                    R,
-                    len(variants) - fits,
-                    len(variants),
-                )
-                variants = variants[:fits]
-        # The decoders' blocks cover every step they verify in: the decode
-        # steps, then one per mixed variant. A verify step at nct writes
-        # positions nct..nct+K and nct moves on by one a step, so the last
-        # step needs K positions past its own; the decode steps' n_decode *
-        # (1 + K) holds them, and mixed steps alone need them added.
-        last_k = K if variants and n_decode == 0 else 0
-        max_pos = min(
-            self.max_model_len, P + n_decode * (1 + K) + len(variants) + last_k
-        )
+        max_pos = min(self.max_model_len, P + n_decode * (1 + K))
         # Per-group block counts in the group's own block-table units (see
         # _warmup_one_spec_request); a request's groups take back-to-back
         # ranges (_spec_warmup_block_ids), so ids stay disjoint across groups
@@ -10409,31 +10362,31 @@ class TPUModelRunner(GPUModelRunner):
                 self.sample_tokens(None)
                 self.take_draft_token_ids()
                 nct = [x + 1 for x in nct]
-            if variants:
+            if (
+                mixed
+                and max_seqs >= R + 1
+                and int(self.max_num_tokens) - R * (1 + K) >= P
+            ):
                 # Mixed verify+prefill steps at the full step budget: R verify
                 # windows plus one prefill chunk filling the budget, then two
-                # prefill requests sharing the step while the first finishes,
-                # then one prefill filling each smaller target bucket.
-                # Saturated serving runs these shapes; the decode-only steps
+                # prefill requests sharing the step while the first finishes.
+                # Saturated serving runs both shapes; the decode-only steps
                 # above never compile them.
+                P_mix = int(self.max_num_tokens) - R * (1 + K)
+                P_mix = max(P, min(P_mix, self.max_model_len - (1 + K) - 1))
                 mix_pos = min(P_mix + 1 + K, self.max_model_len)
                 mix_nblks = [
                     group_max_num_blocks_per_req(g, self.vllm_config, mix_pos)
                     for g in self.kv_cache_config.kv_cache_groups
                 ]
                 mix_nblk = sum(mix_nblks)
+                variants = [[P_mix]]
+                if max_seqs >= R + 2 and P_mix >= 2 * P:
+                    variants.append([P_mix // 2, P_mix - P_mix // 2])
                 prev_ids: list[str] = []
                 base_lo = 1 + R * nblk
                 for vi, plist in enumerate(variants):
-                    # Variant vi's prefills take block ranges 2 * vi onward.
-                    if top <= base_lo + (vi * 2 + len(plist)) * mix_nblk + 1:
-                        logger.warning(
-                            "spec-decode warmup R=%d: %d of %d mixed steps "
-                            "skipped: not enough kv blocks",
-                            R,
-                            len(variants) - vi,
-                            len(variants),
-                        )
+                    if top <= base_lo + (vi + 1) * len(plist) * mix_nblk + 1:
                         break
                     extras = []
                     for k_, Pk in enumerate(plist):

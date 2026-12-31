@@ -47,7 +47,7 @@ keep them with the same meaning (a `DFlashProposer` keeps the same names but
 
 The runner also reads `DFlashProposer.skipped_draft_token_id`: the token a
 DFlash replacement writes in place of a draft it doesn't want verified (None,
-the default, skips none).
+the default, skips none). It must be final when `load_model` returns.
 """
 
 from __future__ import annotations
@@ -141,11 +141,9 @@ def build_draft_proposer(
 def build_dflash_proposer(
     runner: TPUModelRunner,
     vllm_config: VllmConfig,
-    default: Callable[[], type[DFlashProposer]],
+    default: type[DFlashProposer],
 ) -> DFlashProposer:
-    """Build the DFlash proposer: the registered one, else the class
-    `default()` picks. The registry is asked first, so a factory registered
-    for a draft architecture that the default pick refuses still runs.
+    """Build the DFlash proposer: the registered one, else `default`.
 
     The runner sizes the token padding for the draft forward, replays the
     draft on idle data-parallel ranks and hands the draft context over to a
@@ -160,9 +158,9 @@ def build_dflash_proposer(
     # A DFlash config without a draft model config has no architecture that a
     # registered factory could match.
     if spec is None or spec.draft_model_config is None:
-        return default()(runner, vllm_config)
+        return default(runner, vllm_config)
     drafter = _build_registered(runner, vllm_config, DFlashProposer)
-    return default()(runner, vllm_config) if drafter is None else drafter
+    return default(runner, vllm_config) if drafter is None else drafter
 
 
 def _build_registered[P](

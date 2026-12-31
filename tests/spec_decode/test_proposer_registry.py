@@ -172,25 +172,6 @@ def test_runner_builds_the_registered_dflash_proposer(monkeypatch):
     assert runner.drafter.args == (runner, cfg)
 
 
-def test_a_registered_dflash_proposer_needs_no_default_class(monkeypatch):
-    """A factory for a draft architecture that the default classes refuse
-    builds the drafter: the runner picks a default class only when no
-    factory applies."""
-    from vllm_torchtpu.spec_decode.dflash2_architectures import (
-        CANDIDATE_HEAD_DRAFT_ARCHITECTURES,
-    )
-
-    arch = "LiLiCorrDraftModel"
-    assert arch in CANDIDATE_HEAD_DRAFT_ARCHITECTURES
-    with pytest.raises(NotImplementedError):
-        tpu_runner._dflash_proposer_cls([arch])
-    reg.register_draft_proposer([arch], _ModelOwnedDFlashProposer)
-    cfg = _dflash_config(arch)
-    runner = _init_speculative_decoding(monkeypatch, cfg)
-    assert isinstance(runner.drafter, _ModelOwnedDFlashProposer)
-    assert runner.drafter.args == (runner, cfg)
-
-
 def test_runner_builds_the_architectures_dflash_proposer_by_default(monkeypatch):
     built = []
 
