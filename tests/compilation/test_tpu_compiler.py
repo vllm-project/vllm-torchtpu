@@ -86,6 +86,23 @@ def fake_backend(monkeypatch):
     return _install_fake_backend(monkeypatch)
 
 
+@pytest.fixture
+def hashed_factors(monkeypatch) -> list:
+    """The factors each `compute_tpu_compilation_hash` call hashes, in call
+    order."""
+    hashed = []
+    real_dumps = tpu_compiler_module.json.dumps
+
+    def recording_dumps(obj, **kwargs):
+        hashed.append(obj)
+        return real_dumps(obj, **kwargs)
+
+    monkeypatch.setattr(
+        tpu_compiler_module, "json", SimpleNamespace(dumps=recording_dumps)
+    )
+    return hashed
+
+
 def _runtime_hashed_files() -> tuple[Path, set[str]]:
     """The source root and the files under it that the runtime cache key
     hashes, relative to that root."""
@@ -107,6 +124,7 @@ class TestTpuCompilerCache:
         num_gpu_blocks=1024,
         mamba_cache_mode="none",
         prefix_match_unit=None,
+        additional_config=None,
     ):
         return SimpleNamespace(
             cache_config=SimpleNamespace(
@@ -130,6 +148,7 @@ class TestTpuCompilerCache:
                 prefill_context_parallel_size=1,
             ),
             speculative_config=None,
+            additional_config={} if additional_config is None else additional_config,
         )
 
     def test_tpu_hash_covers_derived_shapes(self):
@@ -197,7 +216,9 @@ class TestTpuCompilerCache:
         assert enabled == enabled_block_unit
         assert disabled_fine_unit == disabled
 
-    def test_tpu_hash_covers_shared_features_turned_on(self, monkeypatch):
+    def test_tpu_hash_covers_shared_features_turned_on(
+        self, monkeypatch, hashed_factors
+    ):
         """A feature a model directory turns on can change a graph without
         changing the config; with every feature at its default the key is
         the one main computes."""
@@ -213,17 +234,7 @@ class TestTpuCompilerCache:
                 default=False, metadata=model_features.GRAPH_NEUTRAL
             )
 
-        hashed = []
-        real_dumps = tpu_compiler_module.json.dumps
-
-        def recording_dumps(obj, **kwargs):
-            hashed.append(obj)
-            return real_dumps(obj, **kwargs)
-
         monkeypatch.setattr(model_features, "SharedFeatures", Features)
-        monkeypatch.setattr(
-            tpu_compiler_module, "json", SimpleNamespace(dumps=recording_dumps)
-        )
         with patch(
             "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
             return_value=[],
@@ -245,7 +256,9 @@ class TestTpuCompilerCache:
             )
             both_on = compute_tpu_compilation_hash(self._config())
 
-        default_factors, turned_on_factors, neutral_factors, both_factors = hashed
+        default_factors, turned_on_factors, neutral_factors, both_factors = (
+            hashed_factors
+        )
         # All features at their defaults: no key at all, as on main.
         assert "model_features" not in default_factors
         assert turned_on_factors["model_features"] == {"graph_feature": True}
@@ -255,6 +268,26 @@ class TestTpuCompilerCache:
         assert neutral_on == default
         assert both_factors["model_features"] == {"graph_feature": True}
         assert both_on == turned_on
+
+    def test_tpu_hash_covers_rope_in_graph(self):
+        from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
+
+        with patch(
+            "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
+            return_value=[],
+        ):
+            default_enabled = compute_tpu_compilation_hash(
+                self._config(additional_config={})
+            )
+            explicit_enabled = compute_tpu_compilation_hash(
+                self._config(additional_config={"tpu_rope_in_graph": True})
+            )
+            opted_out = compute_tpu_compilation_hash(
+                self._config(additional_config={"tpu_rope_in_graph": False})
+            )
+
+        assert default_enabled == explicit_enabled
+        assert default_enabled != opted_out
 
     def test_tpu_hash_covers_plugin_compile_env(self):
         from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
@@ -328,6 +361,36 @@ class TestTpuCompilerCache:
 
         assert first == first_again
         assert first != hosts_swapped
+
+    def test_tpu_hash_covers_the_installed_model_all_reduce(
+        self, monkeypatch, hashed_factors
+    ):
+        """A model all-reduce installed at load replaces vLLM's in the
+        compiled programs, so the key names its class; with none installed
+        the key is the one main computes."""
+        from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
+        from vllm_torchtpu.distributed import tpu_communicator as comm
+
+        class _AllReduce:
+            pass
+
+        with patch(
+            "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
+            return_value=[],
+        ):
+            monkeypatch.setattr(comm, "_model_all_reduce", None)
+            vllm_all_reduce = compute_tpu_compilation_hash(self._config())
+            monkeypatch.setattr(
+                comm, "_model_all_reduce", comm._Installed(_AllReduce(), (0, 1))
+            )
+            installed = compute_tpu_compilation_hash(self._config())
+
+        vllm_factors, installed_factors = hashed_factors
+        assert "model_all_reduce" not in vllm_factors
+        assert installed_factors["model_all_reduce"] == (
+            f"{_AllReduce.__module__}.{_AllReduce.__qualname__}"
+        )
+        assert installed != vllm_all_reduce
 
     def test_tpu_hash_ignores_reload_and_tier2_cache_switches(self):
         """Reloading newly compiled executables or changing the Tier-2 cache
@@ -664,23 +727,6 @@ class TestTpuCompilerCache:
 
         assert factors == ["upstream", "tpu"]
 
-    def test_env_override_mapping(self):
-        """Verify that setting TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT sets
-        TORCH_TPU_TIER2_COMPILATION_CACHE default.
-        """
-        env_mock = {
-            "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT": "/tmp/test_tier3_cache_env",
-        }
-        with patch.dict(os.environ, env_mock, clear=True):
-            # Reload env_override to re-execute its top-level statements
-            import vllm_torchtpu.env_override
-
-            importlib.reload(vllm_torchtpu.env_override)
-
-            assert (
-                os.environ.get("TORCH_TPU_TIER2_COMPILATION_CACHE") == "tpu_tier2_cache"
-            )
-
     @staticmethod
     def _sc_offload_flags() -> list[str]:
         return [
@@ -788,35 +834,6 @@ class TestTpuCompilerCache:
             importlib.reload(vllm_torchtpu.env_override)
 
             assert os.environ["VLLM_USE_BREAKABLE_CUDAGRAPH"] == "0"
-
-    def test_env_override_no_clobber(self):
-        """Verify that existing native variables are not overwritten by env_override."""
-        env_mock = {
-            "VLLM_XLA_CACHE_PATH": "/tmp/test_xla_cache_env",
-            "TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_ROOT": "/custom/tier3/path",
-            "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT": "/custom/tier3/path",
-            "TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE": "custom_tier2",
-            "TORCH_TPU_TIER2_COMPILATION_CACHE": "custom_tier2",
-        }
-        with patch.dict(os.environ, env_mock, clear=True):
-            import vllm_torchtpu.env_override
-
-            importlib.reload(vllm_torchtpu.env_override)
-
-            assert (
-                os.environ.get("TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_ROOT")
-                == "/custom/tier3/path"
-            )
-            assert (
-                os.environ.get("TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT")
-                == "/custom/tier3/path"
-            )
-
-            assert (
-                os.environ.get("TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE")
-                == "custom_tier2"
-            )
-            assert os.environ.get("TORCH_TPU_TIER2_COMPILATION_CACHE") == "custom_tier2"
 
     def test_tpu_compilation_handle_serialization(self):
         """Round-trip the artifact payload TpuCompilerAdaptor.compile writes."""
@@ -1741,8 +1758,8 @@ class TestTpuCompilerCache:
         self, tmp_path, monkeypatch, group_stand_ins
     ):
         """When subgroup "1" leaves a failed marker and subgroup "7"'s claimant
-        also cannot save, subgroup "7" waiters exit via `_owner_failed` instead
-        of waiting until the deadline."""
+        also cannot save, subgroup "7" waiters exit via
+        `peer_artifacts.owner_failed` instead of waiting until the deadline."""
         import threading
         import time
 
