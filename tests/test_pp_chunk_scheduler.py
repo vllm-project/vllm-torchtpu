@@ -68,6 +68,8 @@ def _scheduler(
     scheduler._pp_size = 8
     scheduler.waiting = list(waiting)
     scheduler.kv_holding_waiting = list(kv_holding_waiting)
+    # An empty prefix cache.
+    scheduler.kv_cache_manager = SimpleNamespace(get_num_cached_tokens=lambda r: 0)
     scheduler.scheduler_config = SimpleNamespace(max_num_batched_tokens=16384)
     scheduler.vllm_config = SimpleNamespace(
         scheduler_config=scheduler.scheduler_config,
@@ -76,6 +78,9 @@ def _scheduler(
     scheduler._mamba_split = mamba_split
     scheduler.need_mamba_block_aligned_split = True
     scheduler.running = list(running)
+    # Room in the running batch for every request a test adds.
+    scheduler.max_num_active_reqs = 256
+    scheduler.num_waiting_for_streaming_input = 0
     scheduler._step_tokens = 0
     scheduler._step_pairs = 0.0
     scheduler._step_squares = 0.0
@@ -88,11 +93,14 @@ def _scheduler(
 
 
 def _request(computed: int, prompt: int, req_id="r", num_tokens=None):
+    num_tokens = prompt if num_tokens is None else num_tokens
     return SimpleNamespace(
         num_computed_tokens=computed,
         num_prompt_tokens=prompt,
-        num_tokens=prompt if num_tokens is None else num_tokens,
+        num_tokens=num_tokens,
         request_id=req_id,
+        # A prefix-cache hit leaves the last token to recompute.
+        get_max_cache_hit_length=lambda: num_tokens - 1,
     )
 
 
@@ -356,6 +364,52 @@ def test_kv_holding_queue_does_not_shrink_the_pending_work_budget():
     assert scheduler._pending_step_limit() is None
 
 
+def test_waiting_requests_past_a_full_pipeline_are_not_looked_up():
+    waiting = [_request(0, 65536, f"w{i}") for i in range(4)]
+    scheduler = _scheduler(cost=_model(granularity=2048), waiting=waiting)
+    looked_up = []
+
+    def no_hit(request):
+        looked_up.append(request.request_id)
+        return 0
+
+    scheduler.kv_cache_manager = SimpleNamespace(get_num_cached_tokens=no_hit)
+    # Two uncached 64K prompts fill 8 stages with 16K steps; the other two
+    # count whole.
+    assert scheduler._pending_step_limit() == 16384
+    assert looked_up == ["w0", "w1"]
+
+
+def test_waiting_requests_past_the_free_running_slots_are_not_looked_up():
+    waiting = [_request(0, 65536, f"w{i}") for i in range(4)]
+    scheduler = _scheduler(granularity=2048, waiting=waiting, equal_cost=False)
+    looked_up = []
+
+    def hit(request):
+        looked_up.append(request.request_id)
+        return 61440
+
+    scheduler.kv_cache_manager = SimpleNamespace(get_num_cached_tokens=hit)
+    # Four 4K tails over 8 stages: 2K steps.
+    assert scheduler._pending_step_limit() == 2048
+    # A step admits two of them at most; the other two count whole.
+    looked_up.clear()
+    scheduler.max_num_active_reqs = 2
+    assert scheduler._pending_step_limit() is None
+    assert looked_up == ["w0", "w1"]
+
+
+def test_a_prompt_scoring_request_counts_its_prompt_past_its_hit_limit():
+    # Prompt logprobs from token 32768 on: admission reads the prefix cache
+    # no further.
+    scoring = _request(0, 65536, "scoring")
+    scoring.get_max_cache_hit_length = lambda: 32768
+    scheduler = _scheduler(granularity=2048, waiting=[scoring], equal_cost=False)
+    scheduler.kv_cache_manager = SimpleNamespace(get_num_cached_tokens=lambda r: 61440)
+    # 32K over 8 stages: 4K steps.
+    assert scheduler._pending_step_limit() == 4096
+
+
 def test_the_step_limit_keeps_a_prompt_whole_when_halves_are_no_faster():
     # A 4K step costs more than an 8K one: a lone 8K prompt on 4 stages
     # leaves sooner as one step (4 steps of 109 ms) than as two (5 of 118).
@@ -599,3 +653,47 @@ def test_the_real_waiting_loop_schedules_a_last_prompt_token_without_padding(
     out = scheduler.schedule()
     assert out.num_scheduled_tokens == {"last": 1}
     assert "last" not in out.scheduled_spec_decode_tokens
+
+
+def test_waiting_requests_count_their_prompt_past_the_prefix_hit(model_config):
+    """vLLM's own prefix cache on a real scheduler: four waiting requests
+    share a cached 192-token prefix and have 16 tokens each past it. vLLM
+    gives a waiting request its prefix hit only when it admits it, so the
+    step limit, set before admission, counts the 64 tokens past the hits, not
+    the 832 of the whole prompts: a 4-stage pipeline runs one 16-token step
+    per request instead of one step holding all four."""
+    scheduler, hasher = _build_real_scheduler(
+        model_config,
+        scheduler_cls=TpuPipelineChunkScheduler,
+        num_blocks=64,
+        max_num_seqs=4,
+        max_num_batched_tokens=64,
+    )
+    shared = list(range(500, 692))
+    seed = _make_real_request("seed", 192, hasher, shared_prefix=shared)
+    scheduler.add_request(seed)
+    for _ in range(3):
+        scheduler.schedule()
+    assert seed.num_computed_tokens == 192
+    scheduler.finish_requests("seed", RequestStatus.FINISHED_ABORTED)
+    # Blocks cached in a step hit once the next step starts, and the step
+    # limit looks them up before its own step starts: start one first.
+    scheduler.schedule()
+    # Lone-prompt chunking on 4 stages, cutting chunks in 16-token granules.
+    scheduler._lone_prompt = True
+    scheduler.install_chunk_limits(16, None)
+    scheduler._pp_size = 4
+    waiting = [
+        _make_real_request(f"w{i}", 208, hasher, seed=i + 1, shared_prefix=shared)
+        for i in range(4)
+    ]
+    for request in waiting:
+        scheduler.add_request(request)
+    assert scheduler.kv_cache_manager.get_num_cached_tokens(waiting[0]) == 192
+    free_blocks = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
+    assert scheduler._pending_step_limit() == 16
+    # The lookups take no block references.
+    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == free_blocks
+    out = scheduler.schedule()
+    assert scheduler._step_limit == 16
+    assert out.num_scheduled_tokens == {"w0": 16}

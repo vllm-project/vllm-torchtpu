@@ -174,9 +174,26 @@ class TpuPipelineChunkScheduler(Scheduler):
         # separate queue. Count both queues before the base scheduler scans
         # them. deferred_waiting tracks a subset of these requests, so adding
         # it separately would double-count their remaining prompt work.
+        # A request without computed tokens gets its prefix-cache hit, at most
+        # as long as the request allows, when the base scheduler admits it, so
+        # only its prompt past the hit counts. A step admits at most one
+        # request per free slot in the running batch, and once the work fills
+        # every stage with a full step the limit no longer changes: the
+        # requests past either point count whole, without a lookup.
+        full_pipeline = self._pp_size * self.scheduler_config.max_num_batched_tokens
+        lookups = self.max_num_active_reqs - (
+            len(self.running) + self.num_waiting_for_streaming_input
+        )
         for queue in (self.waiting, self.kv_holding_waiting):
             for request in queue:
-                pending += max(_prefill_end(request) - request.num_computed_tokens, 0)
+                computed = request.num_computed_tokens
+                if computed == 0 and lookups > 0 and pending < full_pipeline:
+                    lookups -= 1
+                    computed = min(
+                        self.kv_cache_manager.get_num_cached_tokens(request),
+                        request.get_max_cache_hit_length(),
+                    )
+                pending += max(_prefill_end(request) - computed, 0)
         if self._cost is None:
             return step_limit(
                 pending,
