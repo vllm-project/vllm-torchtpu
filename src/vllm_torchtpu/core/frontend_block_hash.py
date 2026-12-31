@@ -99,6 +99,10 @@ def build_prompt_block_hasher(cfg: Any) -> Callable[[Any], list[Any]]:
     tail_hasher = get_request_block_hasher(block_size, hash_fn, num_lookahead)
 
     def _hash_request(view: Any) -> list[Any]:
+        # Mirrors the first-block logic of
+        # vllm.v1.core.kv_cache_utils.get_request_block_hasher (pinned vLLM
+        # v0.34.0), except block 0 uses cfg.none_hash instead of global
+        # kv_cache_utils.NONE_HASH; remaining blocks delegate to tail_hasher.
         num_tokens = view.num_tokens - num_lookahead
         if block_size > num_tokens:
             return []
@@ -139,11 +143,16 @@ def maybe_attach_block_hashes(
         hasher = next(iter(hashers.values()))
     else:
         hasher = None
-    if (
-        hasher is None
-        or request.block_hashes is not None
-        or request.prompt_token_ids is None
-    ):
+    if hasher is None:
+        logger.warning_once(
+            "%s: no frontend prompt block hasher for engine=%r "
+            "(registered=%r); falling back to EngineCore hashing",
+            FRONTEND_BLOCK_HASH_KEY,
+            engine,
+            sorted(hashers),
+        )
+        return request
+    if request.block_hashes is not None or request.prompt_token_ids is None:
         return request
     hashes = hasher(_FrontendHashView(request))
     msgspec = importlib.import_module("msgspec")

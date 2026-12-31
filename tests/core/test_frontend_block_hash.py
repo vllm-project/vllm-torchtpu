@@ -127,10 +127,12 @@ def _ready_payload(
 class TestFrontendBlockHash:
     @pytest.mark.parametrize("with_mm", [False, True])
     @pytest.mark.parametrize("with_mixed_embeds", [False, True])
+    @pytest.mark.parametrize("num_lookahead_tokens", [0, 1, 2])
     def test_frontend_hashes_use_cfg_none_hash_and_match_engine(
         self,
         with_mm: bool,
         with_mixed_embeds: bool,
+        num_lookahead_tokens: int,
         monkeypatch: pytest.MonkeyPatch,
     ):
         # Simulate a different process-local NONE_HASH than EngineCore's cfg,
@@ -143,7 +145,7 @@ class TestFrontendBlockHash:
             hash_algo="sha256",
             hash_block_size=64,
             none_hash=engine_root,
-            num_lookahead_tokens=0,
+            num_lookahead_tokens=num_lookahead_tokens,
         )
         hasher = frontend_block_hash.build_prompt_block_hasher(cfg)
         assert stale_root == kv_cache_utils.NONE_HASH
@@ -161,7 +163,7 @@ class TestFrontendBlockHash:
         validated = frontend_block_hashes(attached, cfg)
         monkeypatch.setattr(kv_cache_utils, "NONE_HASH", engine_root, raising=False)
         hash_fn = get_hash_fn_by_name("sha256")
-        engine_hasher = get_request_block_hasher(64, hash_fn, 0)
+        engine_hasher = get_request_block_hasher(64, hash_fn, num_lookahead_tokens)
         ref = Request.from_engine_core_request(req, engine_hasher, None)
         assert validated == ref.block_hashes
 
@@ -296,3 +298,37 @@ class TestFrontendBlockHash:
             frontend_block_hash.maybe_attach_block_hashes(client, req, engine=engine_id)
             is req
         )
+
+    @pytest.mark.parametrize(
+        "engine",
+        [
+            (99).to_bytes(2, "little"),
+            None,
+        ],
+    )
+    def test_warns_and_falls_back_on_missing_or_ambiguous_engine(
+        self, engine: bytes | None, monkeypatch: pytest.MonkeyPatch
+    ):
+        warnings: list[tuple[object, ...]] = []
+        monkeypatch.setattr(
+            frontend_block_hash,
+            "logger",
+            SimpleNamespace(warning_once=lambda *args: warnings.append(args)),
+        )
+        eng0 = (0).to_bytes(2, "little")
+        eng1 = (1).to_bytes(2, "little")
+        client = SimpleNamespace(
+            _tpu_prompt_block_hashers={
+                eng0: lambda _r: [b"h0"],
+                eng1: lambda _r: [b"h1"],
+            }
+        )
+        req = _sample_request()
+        assert (
+            frontend_block_hash.maybe_attach_block_hashes(client, req, engine=engine)
+            is req
+        )
+        assert len(warnings) == 1
+        assert FRONTEND_BLOCK_HASH_KEY in warnings[0]
+        assert engine in warnings[0]
+        assert [eng0, eng1] in warnings[0]
