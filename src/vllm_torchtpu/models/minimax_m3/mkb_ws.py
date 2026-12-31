@@ -194,7 +194,7 @@ class WsCfg:
     interpret: bool = False
     moe: str = "tp"           # "tp" (dual: v5 over the TP stacks) | "ep" (EP routed over the EP stacks)
     ep: tuple = ()            # moe ep: (num_experts, local, groups, refine, skip_padded, chunk, slots)
-    ka: tuple = ()            # KA segment (TPU_MINIMAX_M3_MK_WS_KA_LAYERS): (lo, hi exclusive, Kernel A copts); () off
+    ka: tuple = ()            # KA segment (TPU_MINIMAX_M3_MK_WS_KA_LAYERS): (lo, hi exclusive, Kernel A opts); () off
     # TPU_MINIMAX_M3_MK_WS_ATTN_C4: () = the c32 split attention (default, the flag-off config); else the c4
     # attention with these fused from_scores statics (sorted items) and c4_env (sorted (name, value) trace env items)
     c4: tuple = ()
@@ -358,7 +358,7 @@ def arm_ws(plan: Any, layers: list, armed: Any, n: int) -> int:
         else:
             offs += [_fit_rows(nm, ka_r, lo) for nm in ("tw", "ts")]
         mopts = {o.strip() for o in envs.TPU_MINIMAX_M3_MEGA_MOE_OPTS.replace(",", "+").split("+") if o.strip()}
-        ka_cfg = (lo, hi + 1, tuple(sorted(mopts & {"sdb", "dsc", "dbc"})))
+        ka_cfg = (lo, hi + 1, tuple(sorted(mopts & {"sdb", "dsc", "dbc", "rtt", "gcb"})))
         ka_buckets = mb.ws_ka_buckets()
         bad = [b for b in ka_buckets if b not in mb.ws_program_buckets()]
         if bad:
@@ -597,7 +597,9 @@ def ws_body(c: WsCfg):
             ka = ws_ka.ka_stage(n=c.n, t=t, h=h, e=int(gate.shape[1]), is2=int(w1s.shape[-1]), rows=int(tw.shape[-2]),
                                 srows=int(ts.shape[-2]), f2=int(tw.shape[-1]), lo=c.ka[0], hi=c.ka[1],
                                 rank_axis=c.axis, nq=int(qkv0.shape[1]), gate_dtype=gate.dtype, w_dtype=tw.dtype,
-                                sw_dtype=w1s.dtype, hier=form, copts=frozenset(c.ka[2]), interpret=c.interpret)
+                                sw_dtype=w1s.dtype, hier=form, copts=frozenset(c.ka[2]) & {"sdb", "dsc", "dbc"},
+                                router_t="t" if "rtt" in c.ka[2] else None, gcol_body="gcb" in c.ka[2],
+                                interpret=c.interpret)
             kseg = dict(ka=ka, ka_ops=dict(tw=tw, ts=ts))
         period = ws_period.Period(nl=4, n=c.layers // 4, rows0=c.rows0, base=c.first, sc_share=c.sc_share,
                                   offs=c.offs)

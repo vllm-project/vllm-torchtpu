@@ -2577,7 +2577,8 @@ def _ka_parts(*, n, t, h, gate_w, w1, tw, ts, nq, qkvn_eps, topk, routed_scale, 
                      float(routed_scale), True, "bf16", bd2, False, None, "swigluoai", jnp.dtype(gate_w.dtype),
                      jnp.dtype(tw.dtype), jnp.dtype(w1.dtype), bool(interpret), None, hier, 1, wdma, ar_shot,
                      bool("gate_pre" in opts), None, 1, axis if "norank" in opts else None, copts, False,
-                     wdma_at if wdma else "entry", int(nq), float(qkvn_eps), parts=True)
+                     wdma_at if wdma else "entry", int(nq), float(qkvn_eps), parts=True,
+                     router_t="t" if "rtt" in opts else None, gcol_body="gcb" in opts)
 
 
 # ------------------------------------------------------------------------------------------------ the forward

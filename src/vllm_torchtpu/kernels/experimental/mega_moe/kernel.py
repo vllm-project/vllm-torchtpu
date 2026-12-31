@@ -679,6 +679,86 @@ def _expert_tiles(x_of, w, s, nkb, r0, s0, mp, f2, xbd=None, npair=0):
     return acc
 
 
+def _topk_weights(vals, picks, routed_scale, mutate):
+    """Top-k weights: picked sigmoid scores renormalized, times routed_scale, rounded to bf16 (each `vals` entry is
+    broadcast against the matching `picks` entry); returns [(pick, weight)]."""
+    tot = vals[0]
+    for v in vals[1:]:
+        tot = tot + v
+    tot = jnp.maximum(tot, 1e-20)
+    scale = 1.0 if mutate == "no_scale" else routed_scale
+    return [(pick, (v / tot * scale).astype(BF16).astype(F32)) for pick, v in zip(picks, vals)]
+
+
+def _router_rows(logits, bias_ref, mask_ref, e, mp, topk, routed_scale, mutate):
+    """Router step 3 on logits [mp, e] (tokens on sublanes): sigmoid, + bias, top-k by k passes of row max (ties to
+    the lowest expert id). Returns the routing table g [mp, e] and the per-pick ids / weights columns [mp, 1]."""
+    scores = jax.nn.sigmoid(logits)
+    choice = scores + bias_ref[...]
+    lane = lax.broadcasted_iota(jnp.int32, (mp, e), 1)
+    cur = jnp.where(choice > _NEG, choice, _NEG)
+    masked = jnp.finfo(F32).min
+    picks, vals, idxs = [], [], []
+    for _ in range(topk):
+        m = jnp.max(cur, axis=1, keepdims=True)
+        if mutate == "tie_high":
+            idx = jnp.max(jnp.where(cur == m, lane, 0), axis=1, keepdims=True)
+        else:
+            idx = jnp.min(jnp.where(cur == m, lane, e - 1), axis=1, keepdims=True)
+        pick = lane == idx
+        idxs.append(idx)
+        vals.append(jnp.max(jnp.where(pick, scores, -jnp.inf), axis=1, keepdims=True))
+        picks.append(pick)
+        cur = jnp.where(pick, masked, cur)
+    rowmask = mask_ref[...] if mutate != "no_mask" else jnp.ones((mp, 1), F32)
+    g = jnp.zeros((mp, e), F32)
+    wks = []
+    for pick, w in _topk_weights(vals, picks, routed_scale, mutate):
+        w = w * rowmask
+        wks.append(w)
+        g = jnp.where(pick, w, g)
+    return g, idxs, wks
+
+
+def _router_t(xg, gate_ref, bias_ref, mask_ref, e, mp, topk, routed_scale, form, mutate):
+    """_router_rows' table from the transposed layout: experts on sublanes, tokens on lanes, so each top-k pass
+    reduces over sublanes (elementwise across vregs, then within one) instead of across lanes. The logits come
+    from two dots over the two halves of the experts, which the scheduler can place on the two MXUs; form "t"
+    contracts gate_half [e / 2, H] with xg [mp, H] (logits^T directly), form "n" xg with gate_half as the
+    original dot does (then one transpose). Each logit is the same H-contraction as in _router_rows, and max /
+    min / select are exact in any order, so g is bitwise the same wherever the MXU accumulates a logit alike.
+    gate_ref: [E, H] VMEM ref (bf16, or cast here)."""
+    eh = e // 2
+    dims = (((1,), (1,)), ((), ()))
+    halves = [gate_ref[pl.ds(i * eh, eh), :].astype(BF16) for i in range(2)]
+    if form == "t":
+        lg_t = jnp.concatenate([lax.dot_general(w, xg, dims, preferred_element_type=F32) for w in halves], axis=0)
+    else:
+        lg_t = jnp.concatenate([lax.dot_general(xg, w, dims, preferred_element_type=F32) for w in halves], axis=1).T
+    sc_t = jax.nn.sigmoid(lg_t)
+    ch_t = sc_t + bias_ref[...].T
+    sub = lax.broadcasted_iota(jnp.int32, (e, mp), 0)
+    cur = jnp.where(ch_t > _NEG, ch_t, _NEG)
+    masked = jnp.finfo(F32).min
+    picks, vals = [], []
+    for _ in range(topk):
+        m = jnp.max(cur, axis=0, keepdims=True)
+        if mutate == "tie_high":
+            idx = jnp.max(jnp.where(cur == m, sub, 0), axis=0, keepdims=True)
+        else:
+            idx = jnp.min(jnp.where(cur == m, sub, e - 1), axis=0, keepdims=True)
+        pick = sub == idx
+        vals.append(jnp.max(jnp.where(pick, sc_t, -jnp.inf), axis=0, keepdims=True))
+        picks.append(pick)
+        cur = jnp.where(pick, masked, cur)
+    g_t = jnp.zeros((e, mp), F32)
+    for pick, w in _topk_weights(vals, picks, routed_scale, mutate):
+        g_t = jnp.where(pick, w, g_t)
+    rowmask = mask_ref[...] if mutate != "no_mask" else jnp.ones((mp, 1), F32)
+    # rowmask is 0 / 1 and the weights positive: masking after the selects gives the same bits as before them
+    return g_t.T * rowmask
+
+
 class _Pair:
     """Two DMAs started / waited as one (gate_borrow's router weight halves)."""
 
@@ -700,8 +780,11 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
             n, e, topk, fs, k, nch, slots, eps, routed_scale, gate_ek, router_prec, bd2, debug, mutate,
             act, probe, hier, wsplit=1, wdma=False, ar_shot=0, gate_pre=False, ar2l=None, barrier=True,
             rank_axis=None, wdma_at="entry", qkvn=None, qkvn_eps=1e-6, routed=None, qkvn_late=False,
-            gate_borrow=False, ka_scope=frozenset(), qkvn_form="ka"):
+            gate_borrow=False, ka_scope=frozenset(), qkvn_form="ka", router_t=None, gcol_body=False):
     probe, nfix = parse_probe(probe)
+    assert router_t in (None, "t", "n") and (router_t is None or (routed is None and gate_ek and router_prec != "f32"
+                                                                  and not gate_borrow)), "router_t: KA, bf16 [E, H]"
+    assert not gcol_body or routed is None, "gcol_body: the TP-dense expert stream"
     # routed knob c (mkb ep_routed): the routed stream's down projections in 2 column passes, the sibling core's half
     # of the output first, whose share of the second all-reduce's d2d first stage then goes out under the second pass
     col_passes = getattr(routed, "col_passes", 1) if routed is not None else 1
@@ -1078,44 +1161,22 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
                 xg, wg, prec = xn.astype(F32), gate_v[...], lax.Precision.HIGHEST
             else:
                 # gate_pre: the bf16 router weight was cast under the first all-reduce's first round (same bits).
-                xg, wg, prec = xn, (None if gate_borrow else gbf[...] if gate_pre else gate_v[...].astype(BF16)), None
+                xg, prec = xn, None
+                wg = None if gate_borrow or router_t else gbf[...] if gate_pre else gate_v[...].astype(BF16)
             dims = (((1,), (1,)), ((), ())) if gate_ek else (((1,), (0,)), ((), ()))
-            if gate_borrow:  # the two row halves of the router weight (each logit: the same contraction)
+            if router_t is not None:
+                g = _router_t(xg, gbf if gate_pre else gate_v, bias_ref, mask_ref, e, mp, topk, routed_scale,
+                              router_t, mutate)
+                idxs, wks = [], []
+            elif gate_borrow:  # the two row halves of the router weight (each logit: the same contraction)
                 eh = e // 2
                 for i, gh in enumerate(gate_v):
                     g_v[:, i * eh:(i + 1) * eh] = lax.dot_general(xg, gh[...], dims, preferred_element_type=F32)
                 logits = g_v[...]
             else:
                 logits = lax.dot_general(xg, wg, dims, precision=prec, preferred_element_type=F32)
-            scores = jax.nn.sigmoid(logits)
-            choice = scores + bias_ref[...]
-            lane = lax.broadcasted_iota(jnp.int32, (mp, e), 1)
-            cur = jnp.where(choice > _NEG, choice, _NEG)
-            masked = jnp.finfo(F32).min
-            picks, vals, idxs = [], [], []
-            for _ in range(topk):
-                m = jnp.max(cur, axis=1, keepdims=True)
-                if mutate == "tie_high":
-                    idx = jnp.max(jnp.where(cur == m, lane, 0), axis=1, keepdims=True)
-                else:
-                    idx = jnp.min(jnp.where(cur == m, lane, e - 1), axis=1, keepdims=True)
-                pick = lane == idx
-                idxs.append(idx)
-                vals.append(jnp.max(jnp.where(pick, scores, -jnp.inf), axis=1, keepdims=True))
-                picks.append(pick)
-                cur = jnp.where(pick, masked, cur)
-            tot = vals[0]
-            for v in vals[1:]:
-                tot = tot + v
-            tot = jnp.maximum(tot, 1e-20)
-            scale = 1.0 if mutate == "no_scale" else routed_scale
-            rowmask = mask_ref[...] if mutate != "no_mask" else jnp.ones((mp, 1), F32)
-            g = jnp.zeros((mp, e), F32)
-            wks = []
-            for pick, v in zip(picks, vals):
-                w = (v / tot * scale).astype(BF16).astype(F32) * rowmask
-                wks.append(w)
-                g = jnp.where(pick, w, g)
+            if router_t is None:
+                g, idxs, wks = _router_rows(logits, bias_ref, mask_ref, e, mp, topk, routed_scale, mutate)
             g_v[...] = g
             if routed is None:
                 # Hit experts in ascending id order (moe_tp_dense.tp_dense_routed's stable argsort of the hit mask).
@@ -1209,6 +1270,8 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
         def issue(slot, ex):
             for c in copies(slot, ex):
                 c.start()
+            if gcol_body:  # the column is taken in the expert body (below)
+                return
             # The expert's routing-weight column, taken once here (slots - 1 experts ahead of its use, under its
             # weight DMA) instead of a lane select inside the expert body. Stored lane-broadcast.
             col = jnp.sum(jnp.where(elane == ex, g_v[...], 0.0), axis=1, keepdims=True)
@@ -1328,13 +1391,15 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
                 return nxt
             w = wv.at[slot]
             s = sv.at[slot]
+            if gcol_body:
+                # the routing-weight column in the body's own block, where its cross-lane sum runs beside the
+                # gate_up pushes; issue() under the loop's pl.when then only starts DMAs (same values)
+                gcol = jnp.sum(jnp.where(elane == hit_s[0, t], g_v[...], 0.0), axis=1, keepdims=True)
             gg = _expert_tiles(lambda kb: xn_v[:, kb * QB:(kb + 1) * QB], w, s, k // QB, 0, 0, mp, f2,
                                (lambda q: xbd[q]) if bd2 else None, k // QB // 2)
             hh = _act(gg, fs, act)
-            if mutate == "gcol_stale":
-                gcol = gcol_v[nxt][:, 0:1]
-            else:
-                gcol = gcol_v[slot][:, 0:1]
+            if not gcol_body:
+                gcol = gcol_v[nxt if mutate == "gcol_stale" else slot][:, 0:1]
             hh = (hh * gcol).astype(BF16)
             if bd2:
                 hbd[0:mp, 0:QB] = hh[:, 0:QB]
@@ -1598,7 +1663,8 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
            mutate, act, gate_dtype, w_dtype, sw_dtype, interpret, probe=None, hier=None, wsplit=1, wdma=False,
            ar_shot=0, gate_pre=False, ar2l=None, layers=1, rank_axis=None, copts=frozenset(), x2w=False,
            wdma_at="entry", nq=0, qkvn_eps=1e-6, parts=False, stacked=False, routed=None, shared_stacked=False,
-           shared_offset=0, qkvn_late=False, gate_borrow=False, ka_scope=frozenset(), qkvn_form="ka"):
+           shared_offset=0, qkvn_late=False, gate_borrow=False, ka_scope=frozenset(), qkvn_form="ka", router_t=None,
+           gcol_body=False):
     """The Kernel A pallas_call; parts=True returns its pieces instead (StageParts) so a parent kernel (the decode
     megakernel, kernels/experimental/mkb) can run the same body on the same scratch under pl.run_scoped.
     stacked: tw / ts are [L, ...] stacks and the call takes the layer as its LAST scalar-prefetch operand; the body
@@ -1642,7 +1708,8 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
         **({"x2w": x2w} if layers == 2 else {}), **({"qkvn_eps": qkvn_eps, "qkvn_late": bool(qkvn_late)} if qkvn else {}),
         **({"routed": routed} if routed is not None else {}), **({"gate_borrow": True} if gate_borrow else {}),
         **({"ka_scope": ka_scope} if ka_scope else {}),
-        **({"qkvn_form": qkvn_form} if qkvn_form != "ka" else {}))
+        **({"qkvn_form": qkvn_form} if qkvn_form != "ka" else {}),
+        **({"router_t": router_t} if router_t else {}), **({"gcol_body": True} if gcol_body else {}))
     assert qkvn_form in QKVN_FORMS and (qkvn_form == "ka" or qkvn), qkvn_form
     if qkvn:
         kern = functools.partial(_kernel_qkvn, **kern.keywords)
@@ -1769,7 +1836,7 @@ def mega_moe(x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2,
              act="swigluoai", debug=False, mutate=None, interpret=False, auto_bd2=True, probe=None, hier=None,
              wsplit=1, wdma=False, ar_shot=0, gate_pre=False, ar2l=None, second=None, rank_axis=None,
              copts=(), x2w=False, wdma_at="entry", qkv_next=None, layer=None, shared_stacked=False,
-             shared_offset=0, stacked_tw=True, rh=None):
+             shared_offset=0, stacked_tw=True, rh=None, router_t=None, gcol_body=False):
     """Per rank, under shard_map over the TP mesh (n ranks, rank = this device's mesh index).
 
     x_attn [T, H] bf16: this rank's o_proj partial. residual [T, H] bf16. norm_w [H] f32: the Gemma weight + 1.
@@ -1822,7 +1889,11 @@ def mega_moe(x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2,
     layer (the call's last scalar-prefetch operand); one layer only (no second), same bits. shared_stacked (needs
     layer and wdma): the shared expert's sh_w1 [L, H, 2 Is] / sh_w2 [L, Is, H] and its f32 scales sh_s1 [L, 2 Is] /
     sh_s2 [L, H] are stacks too, read at row layer + shared_offset; stacked_tw=False keeps tw / ts per-layer. Same
-    bits."""
+    bits.
+
+    router_t ("t" / "n", gate_ek bf16 router): the router's logits and top-k in the experts-on-sublanes layout
+    (_router_t), same routing table. gcol_body: each expert's routing-weight column is taken inside its expert body
+    instead of at its DMA issue. Both same bits; see _kernel."""
     t, h = x_attn.shape
     e = gate_w.shape[0] if gate_ek else gate_w.shape[1]
     mp = padded_rows(t)
@@ -1891,7 +1962,8 @@ def mega_moe(x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2,
                   rank_axis, frozenset(copts), bool(x2w and second is not None),
                   wdma_at if wdma else "entry", 0 if qkv_next is None else int(qkv_next[1].shape[1]),
                   1e-6 if qkv_next is None else float(qkv_next[3]), stacked=layer is not None and stacked_tw,
-                  shared_stacked=bool(shared_stacked), shared_offset=int(shared_offset))
+                  shared_stacked=bool(shared_stacked), shared_offset=int(shared_offset), router_t=router_t,
+                  gcol_body=bool(gcol_body))
     if wdma_at not in ("entry", "bar", "ar1"):
         raise ValueError(wdma_at)
     if set(copts) - {"sdb", "dsc", "dbc"}:

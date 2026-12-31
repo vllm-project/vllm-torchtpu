@@ -516,3 +516,28 @@ def test_shared_stacked_layer_is_bitwise(t, stacked_tw):
             assert np.array_equal(a, b), (li, name)
         firsts.append(want[0])
     assert not np.array_equal(firsts[0], firsts[1])
+
+
+@pytest.mark.parametrize("t,router_t,tie", [(8, "t", False), (8, "n", False), (16, "t", False), (40, "t", False),
+                                            (8, "t", True)])
+def test_router_t_gcol_body_is_bitwise(t, router_t, tie):
+    """router_t (top-k with experts on sublanes, logits as two expert-half dots) and gcol_body (each expert's
+    routing-weight column taken in its expert body) give the same bits at every stage, ties and padding included."""
+    mask = np.ones(t, np.float32)
+    mask[t - 3:] = 0
+    wts = _weights(seed=13, tie=tie)
+    base, _ = _run(t, wts, mask=mask, mk_kw=dict(wdma=True), ref_run=False)
+    got, _ = _run(t, wts, mask=mask, mk_kw=dict(wdma=True, router_t=router_t, gcol_body=True), ref_run=False)
+    for a, b, name in zip(got, base, STAGES):
+        assert np.array_equal(a, b), name
+
+
+@pytest.mark.parametrize("mutate", ["tie_high", "no_scale", "no_mask"])
+def test_router_t_mutation_is_caught(mutate):
+    """The router_t path honours the router mutations: each moves the routing table off the base kernel's."""
+    mask = np.ones(8, np.float32)
+    mask[6:] = 0
+    wts = _weights(seed=5, tie=mutate == "tie_high")
+    base, _ = _run(8, wts, mask=mask, mk_kw=dict(wdma=True), ref_run=False)
+    got, _ = _run(8, wts, mask=mask, mutate=mutate, mk_kw=dict(wdma=True, router_t="t"), ref_run=False)
+    assert not np.array_equal(got[3], base[3])

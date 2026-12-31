@@ -51,7 +51,10 @@ options (M1, same bits): norank takes the rank from the device id (no rank
 scalar-prefetch operand; the rank tensor stays in the op's operand list); sdb
 skips the default device barrier ahead of the call (the kernel's own barrier
 round still orders the ranks); dsc / dbc drop Mosaic's semaphore / bounds
-checks. qkvn (not the same bits, see kernel.mega_moe qkv_next): on a Kernel A layer
+checks. rtt runs the router's top-k with the experts on sublanes (its logits as two
+expert-half dots); gcb takes each expert's routing-weight column inside the expert
+body instead of at its DMA issue (kernel.mega_moe router_t / gcol_body; both the
+same bits). qkvn (not the same bits, see kernel.mega_moe qkv_next): on a Kernel A layer
 whose next decoder layer also runs Kernel A, the call also applies that layer's
 residual add + input RMSNorm and its qkv projection, chunk by chunk under the
 second all-reduce's all-gather, and returns (next qkv, residual stream); the
@@ -146,7 +149,8 @@ def _jax_body(n, statics, hier=None, axis=None, qkvn=None, stacked=False, shared
               gate_pre="gate_pre" in opts,
               ar_shot=(1 if "shot1" in opts else 0) | (2 if "shot2" in opts else 0),
               rank_axis=axis if "norank" in opts else None,
-              copts=tuple(o for o in ("sdb", "dsc", "dbc") if o in opts))
+              copts=tuple(o for o in ("sdb", "dsc", "dbc") if o in opts),
+              router_t="t" if "rtt" in opts else None, gcol_body="gcb" in opts)
     if shared_stacked:
         # XLA_STACKS=shared: gu_w / gu_s / dn_w / dn_s are the [L, ...] stacks, read at the layer row in-kernel.
         kw.update(shared_stacked=True)
@@ -285,7 +289,7 @@ def _build_qkvn_op(mesh, key, sharded, specs, spec):
 
 
 OPTIONS = ("gate_pre", "shot1", "shot2", "wdma", "wdma_bar", "wdma_ar1", "hier", "gate_bf16", "norank", "sdb", "dsc",
-           "dbc", "qkvn")
+           "dbc", "qkvn", "rtt", "gcb")
 
 
 def persist_bf16_router(moe: Any) -> None:

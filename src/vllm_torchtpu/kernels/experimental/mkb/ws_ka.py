@@ -46,7 +46,7 @@ class KaSeg:
 def ka_stage(*, n, t, h, e, is2, rows, srows, f2, lo, hi, rank_axis, topk=4, routed_scale=2.0, eps=1e-6, slots=3,
              act="swigluoai", nq=0, qkvn_eps=1e-6, gate_dtype=BF16, w_dtype=jnp.float4_e2m1fn,
              sw_dtype=jnp.float8_e4m3fn, hier=None, copts=frozenset(), interpret=False, router_prec="bf16",
-             qkvn_late=True):
+             qkvn_late=True, router_t=None, gcol_body=False):
     """Kernel A parts as the c16 MODE=full KA layers build them (mkb_backbone._ka_parts with gate_bf16 + norank + wdma
     + qkvn; copts e.g. {"dsc"}), with qkvn_late (the qkv weight in a scope after the routed experts: same bits, frees
     the persistent [H, Nq] e4m3 the attention persist of a ws program has no room for). rows / srows / f2: the tw / ts
@@ -62,7 +62,7 @@ def ka_stage(*, n, t, h, e, is2, rows, srows, f2, lo, hi, rank_axis, topk=4, rou
                       float(routed_scale), True, router_prec, bd2, False, None, act, jnp.dtype(gate_dtype),
                       jnp.dtype(w_dtype), jnp.dtype(sw_dtype), bool(interpret), None, hier, 1, True, 0, False, None, 1,
                       rank_axis, frozenset(copts), False, "entry", int(nq), float(qkvn_eps), parts=True,
-                      qkvn_late=bool(qkvn_late))
+                      qkvn_late=bool(qkvn_late), router_t=router_t, gcol_body=bool(gcol_body))
     return KaSeg(parts=parts, lo=int(lo), hi=int(hi), hier=hier)
 
 
@@ -82,7 +82,7 @@ def _parent(l0_s, *refs, ka, qkvn):
 
 def ka_moe(xa, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2, tw, ts, layer, *, n, rank_axis, topk=4,
            routed_scale=2.0, eps=1e-6, slots=3, qkv_next=None, qkvn_eps=1e-6, ar=None, ar_tab=None, copts=frozenset(),
-           interpret=False, qkvn_late=False, valid=None):
+           interpret=False, qkvn_late=False, valid=None, router_t=None, gcol_body=False):
     """One KA layer's MoE block per rank under shard_map over the 1-D TP mesh (the period program's per-layer
     reference). xa [T, H] bf16 (o_proj partial), residual [T, H] bf16; norm_w [H], gate_w [E, H] (bf16: the c16
     gate_bf16 router), bias [E]; shared expert sh_w1 [H, 2 Is] e4m3, sh_s1 [2 Is], sh_w2 [Is, H] e4m3, sh_s2 [H];
@@ -103,7 +103,7 @@ def ka_moe(xa, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2, tw, t
     ka = ka_stage(n=n, t=t, h=h, e=e, is2=sh_w1.shape[1], rows=tw.shape[2], srows=ts.shape[2], f2=tw.shape[3], lo=0,
                   hi=1, rank_axis=rank_axis, topk=topk, routed_scale=routed_scale, eps=eps, slots=slots, nq=nq,
                   qkvn_eps=qkvn_eps, gate_dtype=gate_w.dtype, w_dtype=tw.dtype, sw_dtype=sh_w1.dtype, hier=form,
-                  copts=copts, interpret=interpret, qkvn_late=qkvn_late)
+                  copts=copts, interpret=interpret, qkvn_late=qkvn_late, router_t=router_t, gcol_body=gcol_body)
     mask = jnp.ones((t, 1), F32) if valid is None else (jnp.arange(t)[:, None] < valid).astype(F32)
     ops = (xa, residual, norm_w.reshape(1, h).astype(F32), bias.reshape(1, e).astype(F32), mask,
            sh_s1.reshape(1, -1).astype(F32), sh_s2.reshape(1, h).astype(F32), gate_w, sh_w1, sh_w2, tw, ts,
