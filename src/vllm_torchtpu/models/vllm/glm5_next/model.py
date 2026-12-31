@@ -1102,11 +1102,20 @@ class Glm5NextTextModel(nn.Module):
             )
         if deferred is not None:
             # Settle the post the last layer deferred.
-            last_layer = cast(Glm5NextDecoderLayer, self.layers[self.end_layer - 1])
+            ffn_hc = cast(Glm5NextDecoderLayer, self.layers[self.end_layer - 1]).ffn_hc
             sublayer_out = deferred.sublayer_out
+            if (
+                deferred.partial
+                and get_pp_group().is_last_rank
+                and ffn_hc.reduce_row_chunks(sublayer_out) > 1
+            ):
+                # The all-reduce in row chunks, each chunk's post and stream
+                # mean beside the next chunk's reduction.
+                assert isinstance(self.norm, RMSNorm)
+                return self.norm(ffn_hc.mhc_ops.reduce_post_mean(*deferred[:4]))
             if deferred.partial:
                 sublayer_out = tensor_model_parallel_all_reduce(sublayer_out)
-            hidden_streams = last_layer.ffn_hc.mhc_ops.post(
+            hidden_streams = ffn_hc.mhc_ops.post(
                 sublayer_out, deferred.residual, deferred.post, deferred.comb
             )
 

@@ -529,6 +529,77 @@ def _gated_kwargs(
     )
 
 
+def _ep_mesh_for_tp_collectives() -> Any:
+    mesh = build_ep_mesh()  # collective: every rank builds the op or none does
+    if mesh is None or not ep_group_is_tp_group():
+        raise ValueError(
+            "The mHC seam reduces its sublayer's TP-partial output over the EP "
+            "mesh, so the EP group must be the TP group."
+        )
+    return mesh
+
+
+def _fake_mhc_reduce_post_mean(x, residual, *args, **kwargs):
+    """Abstract implementation for PyTorch Dynamo graph tracing."""
+    return residual.new_empty(x.shape)
+
+
+def _mhc_reduce_post_mean_op():
+    """``post`` on the TP all-reduce of `x`, then the mean over the streams:
+    the chain end (the backbone's output before its final norm). `x` is
+    reduced inside the op in row chunks, each chunk's post and mean beside
+    the next chunk's reduction (`distributed/row_chunked_all_reduce.py`), as
+    in ``_mhc_reduce_fused_gated_op``. Runs over the EP mesh, so the EP group
+    must be the TP group."""
+    mesh = _ep_mesh_for_tp_collectives()
+    op_name = "pallas::deepseek_v4_mhc_reduce_post_mean_v1"
+    op = _mhc_op_cache.get(op_name)
+    if op is not None:
+        return op
+    rows = P(EP_AXIS_NAME)
+
+    def per_rank(x, residual, post_layer_mix, comb_res_mix):
+        hc_mult, hidden_size = residual.shape[-2:]
+
+        def post_mean_chunk(k, n, xr, res, post, comb, carry):
+            streams = post_kernel.mhc_post_2d(
+                xr, res.reshape(-1, hc_mult * hidden_size), post, comb
+            )
+            return (post_kernel.stream_mean_2d(streams, hc_mult),), carry
+
+        (mean,), _ = all_reduce_rows_then(
+            x, EP_AXIS_NAME, post_mean_chunk, residual, post_layer_mix, comb_res_mix
+        )
+        return mean
+
+    # torch_tpu infers static arguments from annotations: every operand is a
+    # jax.Array.
+    def fn(
+        x: jax.Array,
+        residual: jax.Array,
+        post_layer_mix: jax.Array,
+        comb_res_mix: jax.Array,
+    ) -> jax.Array:
+        return jax.shard_map(
+            per_rank,
+            mesh=mesh,
+            in_specs=(rows,) * 4,
+            out_specs=rows,
+            check_vma=False,
+        )(x, residual, post_layer_mix, comb_res_mix)
+
+    op = pallas.jax_op(
+        op_name,
+        fn,
+        mesh=mesh,
+        input_partition_specs=(rows,) * 4,
+        output_partition_specs=rows,
+    )
+    op.register_fake(_fake_mhc_reduce_post_mean)
+    _mhc_op_cache[op_name] = op
+    return op
+
+
 def _mhc_reduce_fused_gated_op(*consts: Any, layer_in_chunks: bool = False):
     """``fused`` on the TP all-reduce of `x`, reduced inside the op in row
     chunks, each chunk's seam beside the next chunk's reduction
@@ -541,12 +612,7 @@ def _mhc_reduce_fused_gated_op(*consts: Any, layer_in_chunks: bool = False):
     `layer_in_chunks` it is their outputs concatenated instead, so a consumer
     that takes it in the same row chunks (`project_in_row_chunks`) reads each
     chunk as soon as its seam ends, beside the later chunks' reductions."""
-    mesh = build_ep_mesh()  # collective: every rank builds the op or none does
-    if mesh is None or not ep_group_is_tp_group():
-        raise ValueError(
-            "The mHC seam reduces its sublayer's TP-partial output over the EP "
-            "mesh, so the EP group must be the TP group."
-        )
+    mesh = _ep_mesh_for_tp_collectives()
     op_name = "pallas::deepseek_v4_mhc_reduce_fused_gated_v2" + _gated_suffix(*consts)
     if layer_in_chunks:
         op_name += "_chunks"
@@ -637,12 +703,17 @@ class MHCGatedOps(NamedTuple):
     ``reduce_fused``, when asked for: ``fused`` with `x` the sublayer's
         TP-partial output, all-reduced inside the op
         (``_mhc_reduce_fused_gated_op``); else None.
+    ``reduce_post_mean(x, residual, post_layer_mix, comb_res_mix)``, with
+        ``reduce_fused``: the chain end, ``post`` on the all-reduce of a
+        TP-partial `x`, then the streams' mean (``_mhc_reduce_post_mean_op``);
+        else None.
     """
 
     pre: Any
     fused: Any
     post: Any
     reduce_fused: Any = None
+    reduce_post_mean: Any = None
 
 
 def get_mhc_gated_ops(
@@ -685,4 +756,5 @@ def get_mhc_gated_ops(
             if reduce_fused
             else None
         ),
+        reduce_post_mean=_mhc_reduce_post_mean_op() if reduce_fused else None,
     )

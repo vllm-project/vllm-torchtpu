@@ -120,6 +120,18 @@ def mhc_post_2d(
     return out
 
 
+def stream_mean_2d(streams2d: jax.Array, hc_mult: int) -> jax.Array:
+    """The mean of flat (T, hc_mult * hidden) streams over the streams, in
+    their dtype: the lane-aligned column blocks summed in f32, so the
+    streams are read in the post kernel's layout rather than relaid out as
+    (T, hc_mult, hidden)."""
+    hidden = streams2d.shape[1] // hc_mult
+    total = streams2d[:, :hidden].astype(jnp.float32)
+    for m in range(1, hc_mult):
+        total = total + streams2d[:, m * hidden : (m + 1) * hidden].astype(jnp.float32)
+    return (total / hc_mult).astype(streams2d.dtype)
+
+
 def mhc_post(
     x: jax.Array,
     residual: jax.Array,
