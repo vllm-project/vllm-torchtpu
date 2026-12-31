@@ -135,7 +135,8 @@ MML_ARGS=(); [[ -n "${MAX_MODEL_LEN:-}" ]] && MML_ARGS=(--max-model-len "${MAX_M
 # InferenceX AgentX scores DSpark K5 at its golden acceptance length 3.51 with sampled drafts
 # (the GB200 job's config, recipe_c256_v7x8.env); real acceptance (4.29 tokens per step on the fixed bench) would
 # overstate x by ~22%. GSM8K needs real rejection: SPECULATIVE_CONFIG='{"method":"dspark",...}'.
-SPECULATIVE_CONFIG="${SPECULATIVE_CONFIG:-{\"method\":\"dspark\",\"num_speculative_tokens\":5,\"model\":\"${MODEL_URI}\",\"draft_sample_method\":\"probabilistic\",\"rejection_sample_method\":\"synthetic\",\"enable_adaptive_verification\":false,\"synthetic_acceptance_length\":3.51}}"
+# Not ${VAR:-{...}}: bash ends that at the first brace and appends the last one to a value that is set.
+[[ -n ${SPECULATIVE_CONFIG:-} ]] || SPECULATIVE_CONFIG="{\"method\":\"dspark\",\"num_speculative_tokens\":5,\"model\":\"${MODEL_URI}\",\"draft_sample_method\":\"probabilistic\",\"rejection_sample_method\":\"synthetic\",\"enable_adaptive_verification\":false,\"synthetic_acceptance_length\":3.51}"
 # BLOCK_SIZE: epic's dense FP8 indexer (#3903) needs pages of whole 128-key parts, so 16 no
 # longer starts; 256 is what epic's own serving harness uses.
 # NO_KV_TRANSFER=1：不挂 KV connector，作为独立服务启动（用来单独测 P 的 prefill，比如 TP8：
