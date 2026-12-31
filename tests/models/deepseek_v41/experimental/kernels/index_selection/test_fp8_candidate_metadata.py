@@ -261,6 +261,12 @@ def test_can_gather_candidate_keys_admission(monkeypatch):
     assert index_selection_fp8.can_gather_candidate_keys is (
         candidates.can_gather_candidate_keys
     )
+    assert index_selection.gathered_candidate_keys_bytes is (
+        candidates.gathered_candidate_keys_bytes
+    )
+    assert index_selection_fp8.gathered_candidate_keys_bytes is (
+        candidates.gathered_candidate_keys_bytes
+    )
     assert index_selection.gathered_mqa_vmem_bytes is (
         sparse_logits.gathered_mqa_vmem_bytes
     )
@@ -351,9 +357,56 @@ def test_can_gather_candidate_keys_admission(monkeypatch):
     )
     assert not candidates.can_gather_candidate_keys(8, 128, 32768, 256, (33,), 288)
 
-    # Metadata SparseCore VMEM overflow on large token batch at 1M width.
+    # Gathered K HBM output cap: 288 tokens @ count 2048, block 8 is ~1.16 GiB
+    # (admitted), while 8192 tokens @ count 2048, block 8 is 33 GiB (rejected).
+    decode_bytes = candidates.gathered_candidate_keys_bytes(8, 2048, 288)
+    assert decode_bytes == 288 * 256 * PAGE_ROWS * PAGE_RECORDS * 4
+    large_bytes = candidates.gathered_candidate_keys_bytes(8, 2048, 8192)
+    assert large_bytes == 8192 * 256 * PAGE_ROWS * PAGE_RECORDS * 4
+    assert large_bytes == 33 << 30
+    assert candidates.can_gather_candidate_keys(
+        8, 2048, 524288, 128, (4096 * 33, 4096 * 33), 288
+    )
     assert not candidates.can_gather_candidate_keys(
-        8, 2048, 1048576, 128, (4096 * 33,), 8192
+        8, 2048, 524288, 128, (4096 * 33, 4096 * 33), 8192
+    )
+    # Explicit max_output_bytes overrides the default cap at exact byte boundary;
+    # non-positive caps reject and None disables the HBM output cap.
+    assert candidates.can_gather_candidate_keys(
+        8, 2048, 524288, 128, (4096 * 33, 4096 * 33), 288, max_output_bytes=decode_bytes
+    )
+    assert not candidates.can_gather_candidate_keys(
+        8,
+        2048,
+        524288,
+        128,
+        (4096 * 33, 4096 * 33),
+        288,
+        max_output_bytes=decode_bytes - 1,
+    )
+    assert not candidates.can_gather_candidate_keys(
+        8, 2048, 524288, 128, (4096 * 33, 4096 * 33), 288, max_output_bytes=0
+    )
+    assert not candidates.can_gather_candidate_keys(
+        8, 2048, 524288, 128, (4096 * 33, 4096 * 33), 288, max_output_bytes=-1
+    )
+    assert candidates.can_gather_candidate_keys(
+        8,
+        2048,
+        524288,
+        128,
+        (4096 * 33, 4096 * 33),
+        8192,
+        max_output_bytes=large_bytes,
+    )
+    assert candidates.can_gather_candidate_keys(
+        8, 2048, 524288, 128, (4096 * 33, 4096 * 33), 8192, max_output_bytes=None
+    )
+
+    # Metadata SparseCore VMEM overflow on large token batch at 1M width
+    # (max_output_bytes=None isolates the SparseCore metadata VMEM check).
+    assert not candidates.can_gather_candidate_keys(
+        8, 2048, 1048576, 128, (4096 * 33,), 8192, max_output_bytes=None
     )
 
     # Gather SparseCore VMEM overflow (mirrors gather_candidate_keys tests).
@@ -431,10 +484,24 @@ def test_gathered_mqa_vmem_bytes_exact_and_near_boundary():
             sparse_core=v7x.sparse_core,
         )
         assert candidates.can_gather_candidate_keys(
-            block, count, width, page_size, (1024 * 66,), tokens, tpu_info=fit_info
+            block,
+            count,
+            width,
+            page_size,
+            (1024 * 66,),
+            tokens,
+            max_output_bytes=None,
+            tpu_info=fit_info,
         )
         assert not candidates.can_gather_candidate_keys(
-            block, count, width, page_size, (1024 * 66,), tokens, tpu_info=tight_info
+            block,
+            count,
+            width,
+            page_size,
+            (1024 * 66,),
+            tokens,
+            max_output_bytes=None,
+            tpu_info=tight_info,
         )
 
 

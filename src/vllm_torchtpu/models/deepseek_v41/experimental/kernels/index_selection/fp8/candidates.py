@@ -31,6 +31,25 @@ from .tuned import (
 )
 
 _CANDIDATE_GATHER_BLOCKS = (8, 16, 32, 64, 128)
+# Cap the gathered packed-K buffer in HBM so large prefill batches (e.g., 8192
+# tokens x 2048 candidates x block 8 ~= 33 GiB) fall back cleanly instead of
+# OOMing, while normal decode/short-prefill batches (e.g., 288 tokens ~= 1.16 GiB,
+# 512 tokens ~= 2.06 GiB) are admitted.
+_DEFAULT_MAX_GATHERED_KEYS_BYTES = 4 << 30
+
+
+def _cdiv(a: int, b: int) -> int:
+    return (a + b - 1) // b
+
+
+def gathered_candidate_keys_bytes(
+    block_size: int,
+    count: int,
+    tokens: int,
+) -> int:
+    """Return HBM bytes for the packed K buffer from ``prepare_candidate_keys``."""
+    key_pages = _cdiv(2 * count * block_size, PAGE_RECORDS)
+    return tokens * key_pages * PAGE_ROWS * PAGE_RECORDS * 4
 
 
 def _metadata_scratch_words(
@@ -47,10 +66,10 @@ def _metadata_scratch_words(
     """Words per SparseCore scratch buffer for ``canonical_candidate_blocks``."""
 
     def aligned(size: int) -> int:
-        return pl.cdiv(size, alignment) * alignment
+        return _cdiv(size, alignment) * alignment
 
-    blocks = pl.cdiv(width, block)
-    bitmap_words = aligned(pl.cdiv(blocks, 32))
+    blocks = _cdiv(width, block)
+    bitmap_words = aligned(_cdiv(blocks, 32))
     padded_table_columns = aligned(table_columns)
     offset_words = aligned(tokens + 1 if offset_size is None else offset_size)
     # Two-slot buffers hold two pairs in flight.
@@ -124,14 +143,15 @@ def can_gather_candidate_keys(
     heads: int = 32,
     dim: int = PAGE_RECORDS,
     q_itemsize: int = 1,
+    max_output_bytes: int | None = _DEFAULT_MAX_GATHERED_KEYS_BYTES,
     tpu_info: pltpu.TpuInfo | None = None,
 ) -> bool:
     """Kernel-owned admission check for candidate metadata, gather, and scoring.
 
     Validates SparseCore availability, block/page/count alignment, bank-row
-    int32 index bounds, SparseCore metadata/gather VMEM, and TensorCore VMEM
-    for ``fp8_gathered_mqa_logits`` before tracing so adapters can select the
-    dense fallback cleanly.
+    int32 index bounds, gathered K HBM output size, SparseCore metadata/gather
+    VMEM, and TensorCore VMEM for ``fp8_gathered_mqa_logits`` before tracing so
+    adapters can select the dense fallback cleanly.
     """
     if tpu_info is None:
         if jax.default_backend() != "tpu":
@@ -166,14 +186,19 @@ def can_gather_candidate_keys(
         return False
     if tokens <= 0 or (table_columns is not None and table_columns <= 0):
         return False
-    page_rows = pl.cdiv(PAGE_ROWS * page_size, PAGE_RECORDS)
+    if max_output_bytes is not None and (
+        max_output_bytes <= 0
+        or gathered_candidate_keys_bytes(block_size, count, tokens) > max_output_bytes
+    ):
+        return False
+    page_rows = _cdiv(PAGE_ROWS * page_size, PAGE_RECORDS)
     if len(bank_rows) not in (1, 2) or any(rows < page_rows for rows in bank_rows):
         return False
     per_page = PAGE_RECORDS // block_size
     if max(bank_rows) * per_page >= 1 << 31:
         return False
 
-    cols = pl.cdiv(width, page_size) if table_columns is None else table_columns
+    cols = _cdiv(width, page_size) if table_columns is None else table_columns
     meta_words = _metadata_scratch_words(
         count,
         width,
@@ -208,7 +233,7 @@ def can_gather_candidate_keys(
     ):
         return False
 
-    padded_blocks = pl.cdiv(2 * count, per_page) * per_page
+    padded_blocks = _cdiv(2 * count, per_page) * per_page
     union_capacity = padded_blocks * block_size
     output_width = count * block_size
     vmem_bytes = gathered_mqa_vmem_bytes(

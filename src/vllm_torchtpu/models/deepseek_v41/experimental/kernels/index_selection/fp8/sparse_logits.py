@@ -65,9 +65,9 @@ def gathered_mqa_vmem_bytes(
 ) -> int:
     """Return VMEM bytes required by ``fp8_gathered_mqa_logits``."""
     config = PACKED_FP8_PREPARED_MQA_CONFIG
-    tile = pl.cdiv(capacity, mxu_column_size) * mxu_column_size
+    tile = (capacity + mxu_column_size - 1) // mxu_column_size * mxu_column_size
     padded_rows = tile // PAGE_RECORDS * PAGE_ROWS
-    width = pl.cdiv(output_width, PAGE_RECORDS) * PAGE_RECORDS
+    width = (output_width + PAGE_RECORDS - 1) // PAGE_RECORDS * PAGE_RECORDS
     slots = 2 * PACKED_FP8_PREPARED_PAIRS
     q_tile = config.query_tile
     queries_bytes = slots * q_tile * heads * dim * q_itemsize

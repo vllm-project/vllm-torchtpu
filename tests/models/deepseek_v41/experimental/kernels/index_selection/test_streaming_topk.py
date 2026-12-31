@@ -186,6 +186,10 @@ def test_streaming_topk_contract(
     elif distribution == "masked":
         scores[:, ::3] = -np.inf
         scores[:4] = -np.inf
+        # Mask past bootstrap_width on a long row (length=8191) while leaving
+        # fewer than k=512 finite values in range so scan_chunk runs with
+        # have_threshold=False over eligible -inf entries.
+        scores[5, :8000] = -np.inf
     lengths = np.resize(
         np.array([0, 1, 511, 512, 513, 8191, 8193, 16383, 50176, width], np.int32), 32
     )
@@ -202,6 +206,7 @@ def test_streaming_topk_contract(
     )
     for row, length in enumerate(lengths):
         raw_ids = actual[row]
+        assert np.all(raw_ids[raw_ids < 0] == -1)
         valid_ids = raw_ids[raw_ids >= 0]
         if exclude_neg_inf:
             assert np.all(scores[row, valid_ids] > -np.inf)
@@ -210,13 +215,12 @@ def test_streaming_topk_contract(
             )
         else:
             eligible = np.flatnonzero(np.arange(width) < length)
-        ids = valid_ids
         bits = scores[row, eligible].view(np.uint32)
         keys = bits ^ np.where(bits >> 31, np.uint32(0xFFFFFFFF), np.uint32(0x80000000))
         order = np.lexsort((eligible, ~keys))[:512]
-        assert np.unique(ids).size == ids.size
-        assert np.all(ids < min(length, width))
-        got_bits = scores[row, ids].view(np.uint32)
+        assert np.unique(valid_ids).size == valid_ids.size
+        assert np.all(valid_ids < min(length, width))
+        got_bits = scores[row, valid_ids].view(np.uint32)
         got_keys = got_bits ^ np.where(
             got_bits >> 31, np.uint32(0xFFFFFFFF), np.uint32(0x80000000)
         )
