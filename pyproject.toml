@@ -44,20 +44,21 @@ dependencies = [
     # pre-releases, so it needs no registry source below. Currently published
     # for x86_64 only.
     "tpu-sync-torch==0.1.2.dev20261215081910; platform_machine == 'x86_64'",
-    # Imported directly by src/vllm_torchtpu/models/vllm/qwen3_vl_patch.py and
-    # qwen4_exp/, so declared here rather than leaned on as a vLLM transitive.
+    # Imported directly by qwen4_exp/, so declared here rather than leaned on
+    # as a vLLM transitive.
     #
-    # qwen4_exp/ takes Qwen4ExpTextConfig from transformers, which relabels the
-    # checkpoint's full_attention layers on load:
-    # * before v5.18: qwen_sparse_attention
-    # * from v5.18 on: indexed_attention
-    #   (https://github.com/huggingface/transformers/pull/48974)
-    # qwen4_exp/ accepts only indexed_attention, hence the floor. vLLM 0.35.0
-    # takes transformers>=5.16.1,<5.26.0. No upper bound in base dependencies,
-    # so upstream vLLM HEAD canary builds (vllm-torchtpu-canary-vllm) can
-    # resolve. Monitored for potential structured-output spec-decode divergence
-    # (#1093) on transformers>=5.17.
-    "transformers>=5.18.0",
+    # * >=5.18: qwen4_exp/ takes Qwen4ExpTextConfig from transformers, which
+    #   relabels full_attention layers to indexed_attention from v5.18 on
+    #   (https://github.com/huggingface/transformers/pull/48974).
+    # * >=5.25: upstream vLLM 0.35.0 only strips the outer
+    #   <|vision_start|>/<|vision_end|> wrapper on Qwen3-VL / Cosmos3-Omni video
+    #   prompts when transformers>=5.25.0.
+    #
+    # vLLM 0.35.0 takes transformers>=5.16.1,<5.26.0. No upper bound in base
+    # dependencies, so upstream vLLM HEAD canary builds
+    # (vllm-torchtpu-canary-vllm) can resolve. Monitored for potential
+    # structured-output spec-decode divergence (#1093) on transformers>=5.17.
+    "transformers>=5.25.0",
     # Required for N-gram speculative decoding
     # vLLM only lists it in its per-platform requirements/*.txt files (cuda.txt,
     # cpu.txt, ...) except tpu.txt, so it's missing

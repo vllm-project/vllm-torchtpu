@@ -334,6 +334,14 @@ def test_make_full_attention_entry_preserves_kernel_sliding_window():
     assert kcc.get_sliding_window(windowed) is None
     assert kcc.get_kernel_sliding_window(plain) is None
     assert kcc.get_kernel_sliding_window(windowed) == 128
+    assert windowed == plain
+    assert plain == windowed
+    assert hash(windowed) == hash(plain)
+    other = kcc.make_full_attention_entry(
+        block_size=16, num_kv_heads=2, head_size=128, dtype=torch.bfloat16
+    )
+    assert windowed != other
+    assert other != windowed
 
     draft = kcc.mark_entry_as_draft(windowed)
     replaced = kcc.replace_layer_spec(

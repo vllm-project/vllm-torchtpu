@@ -245,14 +245,14 @@ class DsV41KVCacheAllocator:
     ) -> dict[str, T]:
         mla_specs: list[tuple[str, MLAAttentionSpec]] = []
         idx_specs: list[tuple[str, MLAAttentionSpec]] = []
-        swa_specs: list[tuple[str, AttentionSpec]] = []
+        swa_specs: list[tuple[str, MLAAttentionSpec]] = []
         state_specs: list[tuple[str, AttentionSpec]] = []
 
         for name, entry in kv_cache_specs.items():
             spec = unwrap_layer_spec(entry)
             if is_circular_buffer_entry(entry) and isinstance(spec, AttentionSpec):
                 state_specs.append((name, spec))
-            elif is_sliding_window_entry(entry) and isinstance(spec, AttentionSpec):
+            elif is_sliding_window_entry(entry) and isinstance(spec, MLAAttentionSpec):
                 swa_specs.append((name, spec))
             elif isinstance(spec, MLAAttentionSpec):
                 if name.endswith(_INDEXER_SUFFIX):
@@ -376,16 +376,16 @@ class DsV41KVCacheAllocator:
     ) -> tuple[
         list[tuple[str, MLAAttentionSpec]],
         list[tuple[str, MLAAttentionSpec]],
-        list[list[tuple[str, AttentionSpec]]],
+        list[list[tuple[str, MLAAttentionSpec]]],
         list[list[tuple[str, AttentionSpec]]],
     ]:
         mla_layers: list[tuple[str, MLAAttentionSpec]] = []
         idx_layers: list[tuple[str, MLAAttentionSpec]] = []
-        swa_groups: list[list[tuple[str, AttentionSpec]]] = []
+        swa_groups: list[list[tuple[str, MLAAttentionSpec]]] = []
         state_groups: list[list[tuple[str, AttentionSpec]]] = []
 
         for group in kv_cache_config.kv_cache_groups:
-            swa_in_group: list[tuple[str, AttentionSpec]] = []
+            swa_in_group: list[tuple[str, MLAAttentionSpec]] = []
             state_in_group: list[tuple[str, AttentionSpec]] = []
             is_state_group = is_circular_buffer_entry(group)
             is_swa_group = is_sliding_window_entry(group)
@@ -395,7 +395,7 @@ class DsV41KVCacheAllocator:
                 spec = per_layer_spec(name)
                 if is_state_group and isinstance(spec, AttentionSpec):
                     state_in_group.append((name, spec))
-                elif is_swa_group and isinstance(spec, AttentionSpec):
+                elif is_swa_group and isinstance(spec, MLAAttentionSpec):
                     swa_in_group.append((name, spec))
                 elif isinstance(spec, MLAAttentionSpec):
                     if name.endswith(_INDEXER_SUFFIX):

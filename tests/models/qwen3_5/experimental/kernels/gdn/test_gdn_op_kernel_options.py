@@ -32,6 +32,7 @@ from tests.layers.adapter.test_gdn_attention_op import (
     _qwen35_397b_gdn_attn,
     _vllm_config,
 )
+from vllm_torchtpu.core.kv_cache_compat import get_mamba_num_speculative_blocks
 from vllm_torchtpu.models.qwen3_5.experimental import decode_switches
 from vllm_torchtpu.models.qwen3_5.experimental.kernels.gdn import wrapper
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
@@ -223,7 +224,7 @@ def test_two_slot_ckpts_refuse_heads_the_kernel_cannot_run(
     vllm_config.num_speculative_tokens = 3
 
     with pytest.raises(ValueError, match=match):
-        attn.get_kv_cache_spec(vllm_config)
+        attn.get_kv_cache_config(vllm_config)
 
 
 def test_two_slot_ckpts_run_at_the_served_heads(monkeypatch):
@@ -236,7 +237,7 @@ def test_two_slot_ckpts_run_at_the_served_heads(monkeypatch):
     vllm_config = _vllm_config()
     vllm_config.num_speculative_tokens = 3
 
-    assert attn.get_kv_cache_spec(vllm_config).num_speculative_blocks == 1
+    assert get_mamba_num_speculative_blocks(attn.get_kv_cache_config(vllm_config)) == 1
 
 
 @pytest.mark.parametrize("fast", [False, True])

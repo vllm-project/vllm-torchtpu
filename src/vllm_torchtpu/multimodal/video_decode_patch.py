@@ -152,32 +152,38 @@ def decode_opencv(
             source=source, target=target, **sampling_kwargs
         )
         if frame_idx and max(frame_idx) == total_frames_num - 1:
-            charged_frames = len(set(frame_idx))
-            charge_sampled_frames(charged_frames, width, height)
-            timed = _TimedCapture(cap)
-            frames, valid = loader_cls.read_frames(
-                timed, frame_idx, total_frames_num=total_frames_num
-            )
-            if (
-                valid == sorted(set(frame_idx))
-                and len(timed.msec) == total_frames_num
-                and _on_fps_grid(timed.msec, original_fps)
-            ):
-                return frames, source, frame_idx, valid
-            # Upstream samples and reads the same frames unless its check
-            # lowers the count. Dropping the capture closes it; `release()`
-            # segfaults on a capture of a temporary BytesIO (OpenCV 5.1).
-            del cap, timed
-            metadata = mixin.get_video_metadata(data)
-            if metadata.total_frames_num == total_frames_num:
-                return frames, source, frame_idx, valid
-            opencv.logger.info(
-                "Video header claims %d frames but fewer are presentable; "
-                "re-reading with upstream's frame count.",
-                total_frames_num,
-            )
-            # Upstream reads from the first frame.
-            cap = open_video_capture(data)
+            n_sampled = len(set(frame_idx))
+            try:
+                charge_sampled_frames(n_sampled, width, height)
+            except ValueError:
+                pass
+            else:
+                charged_frames = n_sampled
+                timed = _TimedCapture(cap)
+                frames, valid = loader_cls.read_frames(
+                    timed, frame_idx, total_frames_num=total_frames_num
+                )
+                if (
+                    valid == sorted(set(frame_idx))
+                    and len(timed.msec) == total_frames_num
+                    and _on_fps_grid(timed.msec, original_fps)
+                ):
+                    return frames, source, frame_idx, valid
+                # Upstream samples and reads the same frames unless its check
+                # lowers the count. Dropping the capture closes it; `release()`
+                # segfaults on a capture of a temporary BytesIO (OpenCV 5.1).
+                del cap, timed
+                metadata = mixin.get_video_metadata(data)
+                if metadata.total_frames_num == total_frames_num:
+                    return frames, source, frame_idx, valid
+                del frames, valid
+                opencv.logger.info(
+                    "Video header claims %d frames but fewer are presentable; "
+                    "re-reading with upstream's frame count.",
+                    total_frames_num,
+                )
+                # Upstream reads from the first frame.
+                cap = open_video_capture(data)
     source = loader_cls._prepare_source(
         metadata or mixin.get_video_metadata(data, cap=cap)
     )

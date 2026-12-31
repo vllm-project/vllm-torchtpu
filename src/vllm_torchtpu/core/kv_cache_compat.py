@@ -52,17 +52,30 @@ type KVCacheGroupEntry = KVCacheGroup
 type KVCachePolicySubject = KVCacheLayerEntry | KVCacheGroup | _GroupOffloadConfig
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, eq=False)
 class KernelSlidingWindowLayerConfig(KVCacheLayerConfig):
     """Full-attention layer config whose kernel applies a sliding window.
 
     DCP drafters use `FullAttentionManager` because vLLM's
     `SlidingWindowManager` rejects DCP, while preserving the kernel-enforced
     window so Raiden `skip_draft_kv` still recognizes the drafter. Excluded
-    from equality so it never affects grouping.
+    from equality and hashing so it compares equal to a plain
+    `KVCacheLayerConfig` with the same `manager_config` and `spec`.
     """
 
     kernel_sliding_window: int | None = field(default=None, kw_only=True, compare=False)
+
+    def __eq__(self, other: object) -> bool:
+        if type(other) is KVCacheLayerConfig or isinstance(
+            other, KernelSlidingWindowLayerConfig
+        ):
+            return (
+                self.manager_config == other.manager_config and self.spec == other.spec
+            )
+        return NotImplemented
+
+    def __hash__(self) -> int:
+        return hash((self.manager_config, self.spec))
 
 
 def _is_policy_carrier(obj: object) -> bool:

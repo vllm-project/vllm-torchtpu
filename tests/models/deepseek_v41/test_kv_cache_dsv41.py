@@ -1738,3 +1738,27 @@ def test_should_roundtrip_3d_shared_mla_pools_on_tpu7x() -> None:
         torch.arange(8, dtype=torch.int32, device=dev),
     ]
     assert torch.allclose(idx_got.cpu(), idx_keys.cpu())
+
+
+def test_classify_layers_rejects_non_mla_sliding_window_layer() -> None:
+    vcfg = _make_blhnc_vllm_config(block_size=16)
+    runner = _make_manager_runner(vcfg, {})
+    allocator = DsV41KVCacheAllocator(cast(TPUModelRunner, runner))
+    non_mla_swa = SlidingWindowManager.layer_config(
+        AttentionSpec(
+            block_size=16,
+            num_kv_heads=2,
+            head_size=128,
+            dtype=torch.bfloat16,
+        ),
+        sliding_window=128,
+    )
+    cfg = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroup.from_layers({"draft.layers.0.attn": non_mla_swa})
+        ],
+    )
+    with pytest.raises(ValueError, match="Unsupported DeepSeek-V4.1 KV cache layer"):
+        allocator._classify_layers(cfg, lambda _name: non_mla_swa.spec)

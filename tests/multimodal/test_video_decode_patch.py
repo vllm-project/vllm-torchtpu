@@ -306,3 +306,35 @@ def test_installed_decode_serves_vllm_loader(
     assert not metadata
     cap = video_decode_patch.open_video_capture(data)
     assert cap.get(cv2.CAP_PROP_N_THREADS) == threads
+
+
+def test_one_pass_decode_falls_back_when_overcount_exceeds_budget(
+    tmp_path, monkeypatch
+):
+    """A header over-count that exceeds the decode-byte budget on pass 1 falls
+    through to upstream metadata counting without falsely rejecting the clip."""
+    monkeypatch.setenv("VLLM_TPU_ONE_PASS_VIDEO_DECODE", "1")
+    data = _clip(tmp_path, "MJPG", "avi", keep=0.5)
+    target = VideoTargetMetadata(-1, 2, 300)
+    want_frames, want_source, want_idx, want_valid = (
+        video_decode_patch.UPSTREAM_DECODE_OPENCV(Qwen3VLVideoBackend, data, target, {})
+    )
+    want_count = len(set(want_idx))
+    charges: list[int] = []
+
+    def capped_charge(num_frames: int, width: int, height: int) -> None:
+        del width, height
+        if num_frames > want_count:
+            raise ValueError("decode budget exceeded")
+        charges.append(num_frames)
+
+    monkeypatch.setattr(video_decode_patch, "charge_sampled_frames", capped_charge)
+    read_frames = _count_calls(monkeypatch, Qwen3VLVideoBackend, "read_frames")
+
+    frames, source, idx, valid = video_decode_patch.decode_opencv(
+        Qwen3VLVideoBackend, data, target, {}
+    )
+    assert np.array_equal(frames, want_frames)
+    assert (source, idx, valid) == (want_source, want_idx, want_valid)
+    assert charges == [want_count]
+    assert len(read_frames) == 1
