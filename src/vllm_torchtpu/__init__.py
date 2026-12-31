@@ -1218,7 +1218,11 @@ def _patch_vllm_hybrid_pcp_block_sizes() -> None:
         scheduler_block_size = math.lcm(*group_block_sizes)
 
         connector_enabled = vllm_config.kv_transfer_config is not None
-        if not (cache_config.enable_prefix_caching or connector_enabled):
+        if not (cache_config.enable_prefix_caching or connector_enabled) or any(
+            kv_cache_utils.is_mamba_group(group)
+            and not kv_cache_utils.is_mamba_prefix_caching_group(group)
+            for group in groups
+        ):
             hash_block_size = scheduler_block_size
         elif cache_config.prefix_match_unit is None:
             hash_block_size = math.gcd(*group_block_sizes)

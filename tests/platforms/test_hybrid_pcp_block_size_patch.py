@@ -126,6 +126,35 @@ def test_hybrid_full_attention_mamba_pcp_resolves_effective_block_size():
     ) == (32768, 4096)
 
 
+def test_hybrid_pcp_non_caching_mamba_backs_off_hash_block_size_with_connector():
+    """Without Mamba prefix caching, a KV connector must still back off to
+    `(scheduler_block_size, scheduler_block_size)` matching upstream
+    `kv_cache_utils.resolve_kv_cache_block_sizes`, avoiding gcd shrinkage or
+    `prefix_match_unit` divisibility errors on `mamba_block_size = max_model_len`."""
+    _patch_vllm_hybrid_pcp_block_sizes()
+    from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
+
+    non_caching_mamba = MambaManager.layer_config(
+        MambaSpec(
+            block_size=66560,
+            shapes=((3, 8192),),
+            dtypes=(torch.bfloat16,),
+        ),
+        enable_prefix_caching=False,
+    )
+    kv_cache_config = _kv_cache_config(
+        {"attn": _full_layer(block_size=8192), "gdn": non_caching_mamba}
+    )
+    vllm_config = _config(pcp=8, enable_prefix_caching=False, connector_enabled=True)
+    vllm_config.cache_config.prefix_match_unit = 4096
+    # Effective block sizes: attn = 8192 * 8 = 65536, mamba = 66560 * 8 = 532480.
+    # lcm(65536, 532480) = 4259840.
+    assert resolve_kv_cache_block_sizes(kv_cache_config, vllm_config) == (
+        4259840,
+        4259840,
+    )
+
+
 def test_hybrid_pcp_projected_groups_use_distinct_specs():
     """Groups projected onto a pipeline stage can have empty `kv_cache_specs`
     while retaining `unprojected_specs` (`distinct_specs`)."""
