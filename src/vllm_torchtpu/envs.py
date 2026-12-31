@@ -461,10 +461,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Decoder SWA bounded replay is approximate. Keep full-forward as the
     # default/reference until matched model-quality and performance validation.
     "TPU_DEEPSEEK_V41_CED": env_bool("TPU_DEEPSEEK_V41_CED"),
-    # CED: when the decoder replays every row in place (steady decode), pass
-    # the encoder outputs straight to the decoder stage and return its output
-    # as is, instead of eager gathers and an index_copy scatter by the
-    # identity (v2/model.py). Outputs are unchanged.
+    # CED: when the decoder replays every scheduled row in place (steady
+    # decode, the bucket's tail padding), pass the encoder outputs straight to
+    # the decoder stage and return its output as is, instead of eager gathers
+    # and an index_copy scatter by the identity (v2/model.py). Scheduled rows'
+    # outputs are unchanged; padding rows are not zeroed.
     "TPU_DEEPSEEK_V41_CED_IDENTITY_REPLAY": env_bool(
         "TPU_DEEPSEEK_V41_CED_IDENTITY_REPLAY", default=True
     ),

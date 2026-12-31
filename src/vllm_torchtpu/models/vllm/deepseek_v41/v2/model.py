@@ -1126,10 +1126,15 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
             if (
                 envs.TPU_DEEPSEEK_V41_CED_IDENTITY_REPLAY
                 and plan.padded_num_tokens == num_tokens
-                and plan.indices == tuple(range(num_tokens))
+                and plan.indices == tuple(range(len(plan.indices)))
+                # pyrefly: ignore[unbound-name]
+                and len(plan.indices) == int(first.query_start_loc_cpu[-1])
             ):
-                # Every row replays in place (steady decode): gathering and
-                # scattering by the identity only copies rows.
+                # Every scheduled row replays in place (steady decode) and the
+                # rest of the bucket is padding: gathering and scattering only
+                # copies rows. Padding rows reach the decoder as the encoder's
+                # padding rows, masked by `decoder_padding` like any padding.
+                logger.info_once("CED decoder replays its rows in place")
                 indices = None
                 decoder_positions, decoder_ids = positions, input_ids
                 decoder_hidden, decoder_mix = hidden, pre_mix

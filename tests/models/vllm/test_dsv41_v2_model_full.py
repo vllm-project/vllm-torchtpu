@@ -68,6 +68,7 @@ class _FakeForwardCtx:
 class _FakeAttnMeta:
     input_positions: Any = None
     query_start_loc: Any = None
+    query_start_loc_cpu: Any = None
     seq_lens: Any = None
     block_tables: Any = None
 
@@ -1096,6 +1097,7 @@ class TestModelForward:
         meta_entry = _FakeAttnMeta(
             input_positions=None,
             query_start_loc=None,
+            query_start_loc_cpu=(0, 2, 4),
             seq_lens=torch.tensor([2, 2]),
         )
         mock_ctx = _FakeForwardCtx(attn_metadata={"layer_0": meta_entry})
@@ -1120,6 +1122,95 @@ class TestModelForward:
         torch.testing.assert_close(kwargs["inputs_embeds"], hidden, rtol=0, atol=0)
         torch.testing.assert_close(kwargs["encoder_pre_mix"], pre_mix, rtol=0, atol=0)
         assert (kwargs["inputs_embeds"] is hidden) == identity_switch
+
+    @pytest.mark.parametrize("identity_switch", [False, True])
+    def test_forward_ced_prefix_replay_keeps_scheduled_rows(
+        self, monkeypatch, identity_switch
+    ) -> None:
+        # Steady decode in a padded bucket: the scheduled rows are a prefix and
+        # the rest is padding. With the switch the stages exchange the tensors
+        # directly; the scheduled rows' outputs match the gather and scatter.
+        monkeypatch.setenv(
+            "TPU_DEEPSEEK_V41_CED_IDENTITY_REPLAY", "1" if identity_switch else "0"
+        )
+        model = self._create_model(ced_enabled=True, sp_enabled=False)
+        hidden = torch.arange(4 * 64, dtype=torch.float32).reshape(4, 64)
+        pre_mix = -hidden
+        model.encoder_stage = MagicMock(return_value=(hidden, pre_mix))
+        plan = DecoderReplayPlan(
+            indices=(0, 1, 2),
+            padded_num_tokens=4,
+            query_start_loc=(0, 3),
+            replay_starts=(0,),
+        )
+        model.decoder_stage = MagicMock(
+            side_effect=lambda ids, positions, inputs_embeds, encoder_pre_mix: (
+                inputs_embeds * 2 + encoder_pre_mix + positions[:, None]
+            )
+        )
+        meta_entry = _FakeAttnMeta(
+            input_positions=None,
+            query_start_loc=None,
+            query_start_loc_cpu=(0, 3),
+            seq_lens=torch.tensor([3]),
+        )
+        mock_ctx = _FakeForwardCtx(attn_metadata={"layer_0": meta_entry})
+        ids, positions = torch.tensor([1, 2, 3, 0]), torch.tensor([5, 6, 7, 0])
+        with (
+            patch(
+                "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.upstream.get_forward_context",
+                return_value=mock_ctx,
+            ),
+            patch(
+                "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.plan_decoder_replay",
+                return_value=plan,
+            ),
+        ):
+            res = model.forward(ids, positions)
+        expected = hidden * 2 + pre_mix + positions[:, None]
+        torch.testing.assert_close(res[:3], expected[:3], rtol=0, atol=0)
+        args, kwargs = model.decoder_stage.call_args
+        torch.testing.assert_close(args[0][:3], ids[:3], rtol=0, atol=0)
+        torch.testing.assert_close(args[1][:3], positions[:3], rtol=0, atol=0)
+        torch.testing.assert_close(
+            kwargs["inputs_embeds"][:3], hidden[:3], rtol=0, atol=0
+        )
+        assert (kwargs["inputs_embeds"] is hidden) == identity_switch
+
+    def test_forward_ced_prefix_replay_needs_every_scheduled_row(self) -> None:
+        # A trailing prefill chunk before its replay window drops out of the
+        # plan: the kept rows are still a prefix, but not every scheduled row,
+        # so the decoder takes the gathered rows and the dropped rows stay zero.
+        model = self._create_model(ced_enabled=True, sp_enabled=False)
+        hidden = torch.arange(4 * 64, dtype=torch.float32).reshape(4, 64) + 1
+        model.encoder_stage = MagicMock(return_value=(hidden, -hidden))
+        plan = DecoderReplayPlan(
+            indices=(0, 1), padded_num_tokens=4, query_start_loc=(0, 1, 2),
+            replay_starts=(0, 0),
+        )  # fmt: skip
+        model.decoder_stage = MagicMock(
+            side_effect=lambda ids, positions, inputs_embeds, encoder_pre_mix: (
+                inputs_embeds
+            )
+        )
+        meta_entry = _FakeAttnMeta(
+            query_start_loc_cpu=(0, 1, 3), seq_lens=torch.tensor([1, 2])
+        )
+        mock_ctx = _FakeForwardCtx(attn_metadata={"layer_0": meta_entry})
+        with (
+            patch(
+                "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.upstream.get_forward_context",
+                return_value=mock_ctx,
+            ),
+            patch(
+                "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.plan_decoder_replay",
+                return_value=plan,
+            ),
+        ):
+            res = model.forward(torch.tensor([1, 2, 3, 0]), torch.tensor([5, 6, 7, 0]))
+        assert model.decoder_stage.call_args.kwargs["inputs_embeds"] is not hidden
+        torch.testing.assert_close(res[:2], hidden[:2], rtol=0, atol=0)
+        assert torch.all(res[2:] == 0)
 
 
 # ==============================================================================
