@@ -931,17 +931,18 @@ class DeepseekV41Attention(DsV41CacheMixin, upstream.DeepseekV4Attention):
                 and comp_block_tables is not None
                 and comp_block_tables.numel() > 0
             )
+        clamped_sinks = self.attn_sink.float().clamp_min(_MIN_ATTN_SINK)
         if not use_sparse:
             # Pure SWA layers (e.g., L0..L1, DSpark L40..L42) or dummy/profile
-            # forwards with an uninitialized empty compressed cache: avoid
-            # allocating dummy sparse-KV placeholders and run standalone SWA.
+            # forwards with an uninitialized empty compressed cache: zero output
+            # when there is no SWA window, otherwise run standalone SWA.
             if swa_kv is None or eff_window <= 0:
                 output.zero_()
                 return
             attn_res = ops.attention_op.dsv41_swa_attention(
                 q.bfloat16(),
                 swa_kv,
-                self.attn_sink.float().clamp_min(_MIN_ATTN_SINK),
+                clamped_sinks,
                 seq_lens,
                 cu_q_lens,
                 self.scale,
@@ -974,7 +975,7 @@ class DeepseekV41Attention(DsV41CacheMixin, upstream.DeepseekV4Attention):
             gathered_nope,
             gathered_rope,
             topk_indices,
-            self.attn_sink.float().clamp_min(_MIN_ATTN_SINK),
+            clamped_sinks,
             seq_lens,
             cu_q_lens,
             self.scale,

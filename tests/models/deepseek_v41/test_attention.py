@@ -1818,6 +1818,8 @@ def test_should_pass_3d_pools_and_preserve_unaligned_sparse_gather_parity(
 
     layer20.kv_cache = cast(Any, None)
     calls_before_none = len(stub_dsv41_ops["gather_sparse_fp8_kv"])
+    swa_before_none = len(stub_dsv41_ops["swa_attention"])
+    mla_before_none = len(stub_dsv41_ops["sparse_mla_swa_attention"])
     with override_forward_context(
         _forward_ctx(
             {layer20.swa_cache_layer.prefix: swa_meta, layer20.prefix: meta_unit}
@@ -1825,6 +1827,8 @@ def test_should_pass_3d_pools_and_preserve_unaligned_sparse_gather_parity(
     ):
         layer20.forward_mqa(q, kv, pos, torch.empty_like(q))
     assert len(stub_dsv41_ops["gather_sparse_fp8_kv"]) == calls_before_none
+    assert len(stub_dsv41_ops["swa_attention"]) == swa_before_none + 1
+    assert len(stub_dsv41_ops["sparse_mla_swa_attention"]) == mla_before_none
     writes_before_none = len(stub_dsv41_ops["write_sub_rows"])
     with override_forward_context(_forward_ctx(None)):
         layer20.write_encoder_global_kv(
@@ -2381,6 +2385,73 @@ def test_should_handle_dspark_non_causal_splicing_and_multi_rank_tp_sp_sharding(
         sink_layer.forward_mqa(q_pad, kv_pad, pos_pad, out_pad)
     assert torch.equal(
         stub_dsv41_ops["swa_attention"][-1]["attention_sinks"], finite_sink
+    )
+
+    # Also verify -inf attn_sink clamping on the sparse MLA + SWA call site.
+    vcfg_sparse_sink = _make_dsv41_vllm_config(
+        block_size=8,
+        sliding_window=4,
+        index_topk=4,
+        max_model_len=32,
+        compress_ratios=[0, 0, 2],
+        kv_source_layer_ids=[2],
+        index_source_layer_ids=[2],
+    )
+    sparse_topk_buf = torch.full((4, 4), -1, dtype=torch.int32)
+    with set_current_vllm_config(vcfg_sparse_sink):
+        sparse_sink_layer = DeepseekV41Attention(
+            vcfg_sparse_sink, "model.layers.2.attn", sparse_topk_buf
+        )
+    assert torch.isneginf(sparse_sink_layer.attn_sink).all()
+    sparse_sink_layer.swa_cache_layer.bind_kv_cache(
+        swa_raw,
+        raw_cache=swa_raw,
+        layout=((4, 8, MAIN_HEAD_DIM), torch.bfloat16, 16 * ROW_BYTES, 0),
+    )
+    comp_raw_sink = torch.zeros((4, 4, ROW_WORDS), dtype=torch.int32)
+    comp_rope_sink = torch.zeros((4, 1, ROW_WORDS), dtype=torch.int32)
+    sparse_sink_layer.bind_kv_cache(
+        (comp_raw_sink, comp_rope_sink),
+        raw_cache=comp_raw_sink,
+        layout=((4, 4, MAIN_HEAD_DIM), torch.uint8, 4 * ROW_BYTES, 0),
+        rope_pool=comp_rope_sink,
+    )
+    out_sparse_pad = torch.empty_like(q_pad)
+    stub_dsv41_ops["swa_attention"].clear()
+    stub_dsv41_ops["sparse_mla_swa_attention"].clear()
+    with override_forward_context(
+        _forward_ctx(
+            {
+                sparse_sink_layer.swa_cache_layer.prefix: meta_pad,
+                sparse_sink_layer.prefix: meta_pad,
+            }
+        )
+    ):
+        sparse_sink_layer.forward_mqa(q_pad, kv_pad, pos_pad, out_sparse_pad)
+    assert not stub_dsv41_ops["swa_attention"]
+    seen_sparse_sinks = stub_dsv41_ops["sparse_mla_swa_attention"][-1][
+        "attention_sinks"
+    ]
+    assert torch.isfinite(seen_sparse_sinks).all()
+    assert bool((seen_sparse_sinks > -1e30).all())
+    assert torch.equal(
+        seen_sparse_sinks, torch.full((NUM_HEADS,), -1e20, dtype=torch.float32)
+    )
+    assert torch.isfinite(out_sparse_pad).all()
+
+    with torch.no_grad():
+        sparse_sink_layer.attn_sink.copy_(finite_sink)
+    with override_forward_context(
+        _forward_ctx(
+            {
+                sparse_sink_layer.swa_cache_layer.prefix: meta_pad,
+                sparse_sink_layer.prefix: meta_pad,
+            }
+        )
+    ):
+        sparse_sink_layer.forward_mqa(q_pad, kv_pad, pos_pad, out_sparse_pad)
+    assert torch.equal(
+        stub_dsv41_ops["sparse_mla_swa_attention"][-1]["attention_sinks"], finite_sink
     )
 
 
