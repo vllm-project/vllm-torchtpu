@@ -94,6 +94,18 @@ def test_padded_sampling_params_memo_hits_until_values_change(monkeypatch):
     changed = runner._padded_sampling_params(0, 2, 4, torch.float32, runner.device)
     assert changed is not first
     assert changed[0].squeeze(1).tolist() == pytest.approx([0.3, 1.0, 1.0, 1.0])
+    runner.input_batch.top_k_cpu_tensor[1] = 15
+    changed_top_k = runner._padded_sampling_params(
+        0, 2, 4, torch.float32, runner.device
+    )
+    assert changed_top_k is not changed
+    assert changed_top_k[1].squeeze(1).tolist() == [20, 15, 0, 0]
+    runner.input_batch.top_p_cpu_tensor[0] = 0.5
+    changed_top_p = runner._padded_sampling_params(
+        0, 2, 4, torch.float32, runner.device
+    )
+    assert changed_top_p is not changed_top_k
+    assert changed_top_p[2].squeeze(1).tolist() == pytest.approx([0.5, 1.0, 1.0, 1.0])
     # Another slot (padded rows) is its own entry.
     other = runner._padded_sampling_params(0, 2, 8, torch.float32, runner.device)
     assert other[0].shape == (8, 1)
@@ -136,3 +148,18 @@ def test_topk_candidates_memo_matches_shared_rule(monkeypatch, top_k, expected):
         assert runner._sampler_topk_candidates(0, 3, object()) == 0
         assert (runner._topk_candidates_memo is not None) == memo
     assert results == [expected] * 4
+
+
+def test_topk_candidates_memo_invalidates_on_top_k_change(monkeypatch):
+    _features(monkeypatch, sampling_params_memo=True)
+    runner = _sampling_runner()
+    runner._topk_candidate_blocks = lambda: 16
+    _bind(runner, "_sampler_topk_candidates")
+    runner.input_batch.top_k_cpu_tensor[:] = torch.tensor([3, 4, 1], dtype=torch.int32)
+    assert runner._sampler_topk_candidates(0, 3, None) == 16
+    # Qualifying -> non-qualifying in place.
+    runner.input_batch.top_k_cpu_tensor[1] = 9
+    assert runner._sampler_topk_candidates(0, 3, None) == 0
+    # Non-qualifying -> qualifying in place.
+    runner.input_batch.top_k_cpu_tensor[1] = 4
+    assert runner._sampler_topk_candidates(0, 3, None) == 16
