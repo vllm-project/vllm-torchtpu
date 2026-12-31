@@ -41,6 +41,7 @@ the blockwise Pallas kernel path instead.
 
 from __future__ import annotations
 
+import importlib
 from collections.abc import Callable
 from contextlib import nullcontext
 from math import gcd
@@ -83,7 +84,7 @@ from vllm.model_executor.parameter import (
 )
 from vllm.model_executor.utils import replace_parameter, set_weight_attrs
 
-from vllm_torchtpu import envs
+from vllm_torchtpu import envs, model_features
 from vllm_torchtpu.kernels.experimental.adaptive_fused_moe import (
     vllm_adapter as adaptive_moe,
 )
@@ -859,6 +860,10 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
 
     _use_adaptive_fused_moe: bool = False
     _adaptive_fused_moe_op: torch.library.CustomOpDef | None = None
+    # Set at weight load when a model directory's MoE exchange
+    # (`SharedFeatures.moe_exchange_module`) armed this layer: that module's
+    # `forward`, which owns the layer's EP exchange.
+    _moe_exchange_forward: Callable[..., torch.Tensor] | None = None
 
     def __init__(
         self,
@@ -895,7 +900,7 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
 
         vLLM brackets `apply_monolithic` with an all-gather and a
         reduce-scatter unless the method claims them
-        (`MoERunner.do_naive_dispatch_combine`). Three independent paths claim
+        (`MoERunner.do_naive_dispatch_combine`). Four independent paths claim
         them, and any one alone has to suppress vLLM's pair:
 
         - chunk pipelining stages the same two collectives itself so they
@@ -903,7 +908,9 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         - fp8 all-gather quantizes the activations before the gather, which
           is only ours to do if we are the one issuing it;
         - the fused EP kernel, or the routing MoE kernel, does the exchange
-          inside its own program.
+          inside its own program;
+        - a model directory's MoE exchange armed the layer at weight load and
+          exchanges this rank's tokens itself.
 
         The fused half asks `fused_moe_ep_supported` about this method, not
         `envs.USE_MOE_FUSED_EP_KERNEL`: the env var only says the operator
@@ -918,6 +925,7 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
 
         return (
             enable_pipelined_collective_and_compute()
+            or getattr(self, "_moe_exchange_forward", None) is not None
             or fused_moe_ep_supported(self)
             or adaptive_moe.adaptive_fused_moe_supported(self)
             or routing_moe_supported(self)
@@ -1109,6 +1117,26 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             if envs.USE_MOE_FUSED_EP_KERNEL:
                 fp4_moe_requant.refuse_fused_ep(fp4[0])
         activation_str = self._set_tpu_activation(layer)
+        # A model directory's MoE exchange (`SharedFeatures.moe_exchange_module`)
+        # admits the layer before its weights are installed; None: off it.
+        exchange_name = model_features.current().moe_exchange_module
+        exchange = importlib.import_module(exchange_name) if exchange_name else None
+        if exchange is not None and not exchange.offer_fp8(layer, self):
+            exchange = None
+        if exchange is not None and self._use_adaptive_fused_moe:
+            # The adaptive kernel's layers return before the exchange would
+            # arm them, so this refuses before any weight install.
+            raise NotImplementedError(
+                "A model directory's MoE exchange (SharedFeatures."
+                "moe_exchange_module) and MOE_FUSED_EP_KERNEL_IMPL=adaptive both "
+                "own the EP exchange of this layer; set one"
+            )
+        if exchange is not None and envs.TPU_MOE_FP8_ALL_GATHER:
+            raise NotImplementedError(
+                "A model directory's MoE exchange (SharedFeatures."
+                "moe_exchange_module) and TPU_MOE_FP8_ALL_GATHER both own the EP "
+                "exchange of this layer; set one"
+            )
 
         is_fp8_serialized = self.quant_config.is_checkpoint_fp8_serialized
         if is_fp8_serialized:
@@ -1190,6 +1218,9 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             activation=activation_str,
             use_ep=layer.moe_config.moe_parallel_config.use_ep,
         )
+        if exchange is not None:
+            exchange.prebuild(layer, self, activation=activation_str)
+            self._moe_exchange_forward = exchange.forward
         if is_fp4:
             fp4_moe_requant.log_fp4_gmm(requant_block_size)
             return
@@ -1210,6 +1241,12 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             renormalize=layer.renormalize,
             activation=activation_str,
         )
+        if exchange is not None and _ep_op is not None:
+            raise NotImplementedError(
+                "A model directory's MoE exchange (SharedFeatures."
+                "moe_exchange_module) and USE_MOE_FUSED_EP_KERNEL both own the EP "
+                "exchange of this layer; set one"
+            )
         setattr(self, FUSED_MOE_EP_OP_ATTR, _ep_op)
         if _ep_op is not None:
             # Stage the bias, exactly as the nvfp4 and mxfp4 methods do. This
@@ -1228,11 +1265,14 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             prebuild_routing_moe,
         )
 
-        setattr(
-            self,
-            ROUTING_MOE_OP_ATTR,
-            prebuild_routing_moe(layer, activation=activation_str),
-        )
+        routing_op = prebuild_routing_moe(layer, activation=activation_str)
+        if exchange is not None and routing_op is not None:
+            raise NotImplementedError(
+                "A model directory's MoE exchange (SharedFeatures."
+                "moe_exchange_module) and TPU_USE_ROUTING_MOE both own the EP "
+                "exchange of this layer; set one"
+            )
+        setattr(self, ROUTING_MOE_OP_ATTR, routing_op)
 
     def apply_monolithic(
         self,
@@ -1330,6 +1370,16 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             router_logits,
             topk_weights_float32=self._tpu_topk_weights_float32,
         )
+        if self._moe_exchange_forward is not None:
+            return self._moe_exchange_forward(
+                layer,
+                x,
+                topk_weights,
+                topk_ids,
+                activation=activation_str,
+                w1_scale=layer.w13_weight_scale_inv,
+                w2_scale=layer.w2_weight_scale_inv,
+            )
 
         # Either reason to take the collectives from vLLM leaves the routing
         # tensors local here, still holding this rank's own tokens. (The third

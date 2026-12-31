@@ -15,9 +15,9 @@
 sites (`SharedFeatures.moe_exchange_module`, which the decode profile names
 only with the config's ``tpu_moe_exchange`` section).
 
-- The NVFP4 and unquantized MoE methods offer their layers at weight load
-  (`offer_nvfp4`, `offer_unquantized`), arm the admitted ones
-  (`prebuild`) and run them with `forward`.
+- The NVFP4, FP8 and unquantized MoE methods offer their layers at weight
+  load (`offer_nvfp4`, `offer_fp8`, `offer_unquantized`), arm the admitted
+  ones (`prebuild`) and run them with `forward`.
 - The MoE runner binds its owner-combine facts when it is built
   (`bind_runner`), reads each layer's owner combine (`owner_combine_armed`)
   and runs an owner-combine layer's shared experts first
@@ -56,6 +56,7 @@ __all__ = [
     "bind_runner",
     "drop_padded_routes",
     "forward",
+    "offer_fp8",
     "offer_nvfp4",
     "offer_unquantized",
     "offers_unquantized",
@@ -107,6 +108,15 @@ def offer_nvfp4(layer, method) -> bool:
         )
     admit_ragged_a2a(layer, method)
     return True
+
+
+def offer_fp8(layer, method) -> bool:
+    """Whether the FP8 MoE `method` puts `layer` on the exchange: not yet; its
+    layers keep their current MoE path (logged once)."""
+    logger.info_once(
+        "Ragged A2A MoE: declines FP8 MoE layers; they keep their current MoE path"
+    )
+    return False
 
 
 def _wants_ragged_a2a(method) -> bool:

@@ -269,10 +269,12 @@ boundaries) reads a graph-neutral field, since that file builds a program.
 exchange of the MoE layers it takes. The shared MoE code and the model runner
 call these functions of it:
 
-- `offer_nvfp4(layer, method)` and `offer_unquantized(layer, method)`: whether
-  it takes the layer of the NVFP4 or the unquantized MoE method, asked before
-  the method installs the layer's weights. The NVFP4 method raises if it also
-  prebuilt a fused EP op for a layer the module takes.
+- `offer_nvfp4(layer, method)`, `offer_fp8(layer, method)` and
+  `offer_unquantized(layer, method)`: whether it takes the layer of the NVFP4,
+  FP8 or unquantized MoE method, asked before the method installs the layer's
+  weights. The NVFP4 and FP8 methods raise if a fused EP kernel (FP8: or the
+  routing MoE kernel or `TPU_MOE_FP8_ALL_GATHER`) would also serve a layer the
+  module takes.
 - `offers_unquantized(method)`: whether the unquantized method will offer its
   layer, asked when the method is built. Such a layer leaves its padded tokens
   unrouted in the module, so the method does not warn that
