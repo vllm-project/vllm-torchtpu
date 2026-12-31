@@ -4927,6 +4927,7 @@ class TPUModelRunner(GPUModelRunner):
             return self.kv_connector_no_forward(scheduler_output, self.vllm_config)
         # Routing counts: at most one device read a minute.
         moe_routing_counts.write()
+        expert_placement.write_counts()
         if self._mtp_prefill_only:
             # Validate the actual scheduled span before any forward/collective.
             # Ending exactly at the prompt boundary produces the first output;
@@ -7383,7 +7384,12 @@ class TPUModelRunner(GPUModelRunner):
         )
         # Routing counts leave padded rows out by the same mask.
         counts_dir = moe_routing_counts_dir(self.vllm_config)
-        if envs.TPU_MOE_SKIP_PADDED_TOKENS or uses_mxfp4_moe or counts_dir:
+        if (
+            envs.TPU_MOE_SKIP_PADDED_TOKENS
+            or uses_mxfp4_moe
+            or counts_dir
+            or expert_placement.counting_routes()
+        ):
             max_padded_tokens = self.max_num_tokens
             if isinstance(self.drafter, DFlashProposer):
                 # A DFlash draft forward can outgrow the largest target

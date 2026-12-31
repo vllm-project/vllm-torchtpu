@@ -582,6 +582,133 @@ class TestNvfp4MoEMethod:
             == FusedMoeWeightScaleSupported.TENSOR.value
         )
 
+    def test_moe_create_weights_calls_place_experts_npz_and_guard(
+        self, monkeypatch, tmp_path
+    ):
+        import numpy as np
+
+        from vllm_torchtpu.layers.core import expert_placement as core
+
+        expert_placement.clear_cache()
+        try:
+            path = str(tmp_path / "p.npz")
+            core.save(
+                path,
+                np.array([[1, 0, 3, 2]], dtype=np.int32),
+                ["model.layers.0.mlp.experts"],
+                ep_size=2,
+            )
+            monkeypatch.setenv("TPU_MOE_EXPERT_PLACEMENT", path)
+
+            layer = FakeRoutedExperts(num_experts=4, use_ep=True)
+            layer.layer_name = "model.layers.0.mlp.experts"
+            layer.moe_config.ep_size = 2
+            layer.moe_config.ep_rank = 1
+            layer.moe_config.has_bias = False
+            layer.moe_config.is_act_and_mul = True
+            layer.moe_config.moe_parallel_config.ep_size = 2
+            layer.moe_config.moe_parallel_config.ep_rank = 1
+            layer.moe_config.moe_parallel_config.enable_eplb = False
+
+            class _Mgr:
+                placement_strategy = "linear"
+                num_fused_shared_experts = 0
+                expert_mask = None
+                routing_tables = None
+                local_num_experts = 2
+                _expert_map = torch.arange(4, dtype=torch.int32)
+
+                @property
+                def expert_map(self):
+                    return self._expert_map
+
+            layer.expert_map_manager = _Mgr()
+
+            method = VllmNvfp4MoEMethod(MagicMock(group_size=16), layer.moe_config)
+
+            def mock_moe_create_weights(self, lyr, *args, **kwargs):
+                for attr in (
+                    "w13_weight_scale",
+                    "w2_weight_scale",
+                    "w13_weight_scale_2",
+                    "w2_weight_scale_2",
+                ):
+                    setattr(
+                        lyr,
+                        attr,
+                        torch.nn.Parameter(torch.empty(0), requires_grad=False),
+                    )
+
+            with patch(
+                "vllm.model_executor.layers.quantization.modelopt.ModelOptNvFp4FusedMoE.create_weights",
+                mock_moe_create_weights,
+            ):
+                method.create_weights(layer, 2, 128, 64, torch.bfloat16)
+
+            assert expert_placement.host_slots(layer) is not None
+
+            # Guard rejects fused EP / adaptive MoE when NPZ placement is active.
+            layer.w13_weight = torch.nn.Parameter(
+                torch.zeros(2, 32, 32, dtype=torch.uint8), requires_grad=False
+            )
+            layer.w2_weight = torch.nn.Parameter(
+                torch.zeros(2, 64, 8, dtype=torch.uint8), requires_grad=False
+            )
+            layer.w13_weight_scale = torch.nn.Parameter(
+                torch.ones(2, 32, 4, dtype=torch.float32), requires_grad=False
+            )
+            layer.w2_weight_scale = torch.nn.Parameter(
+                torch.ones(2, 64, 1, dtype=torch.float32), requires_grad=False
+            )
+            layer.w13_weight_scale_2 = torch.nn.Parameter(
+                torch.ones(2, 2, dtype=torch.float32), requires_grad=False
+            )
+            layer.w2_weight_scale_2 = torch.nn.Parameter(
+                torch.ones(2, dtype=torch.float32), requires_grad=False
+            )
+            layer.w13_input_scale = torch.nn.Parameter(
+                torch.tensor([1.0]), requires_grad=False
+            )
+            layer.w2_input_scale = torch.nn.Parameter(
+                torch.tensor([1.0]), requires_grad=False
+            )
+            method.allow_fused_ep = True
+            method._use_compact_u8_scales = False
+            monkeypatch.setenv("MOE_FUSED_EP_KERNEL_IMPL", "adaptive")
+            prepared = (
+                layer.w13_weight.data,
+                layer.w2_weight.data,
+                layer.w13_weight_scale.data,
+                layer.w2_weight_scale.data,
+            )
+            with (
+                patch(
+                    "vllm_torchtpu.layers.adapter.quantization.nvfp4._prepare_moe_weights",
+                    return_value=(prepared, "W4A8"),
+                ),
+                patch(
+                    "vllm_torchtpu.layers.adapter.quantization.nvfp4.adaptive_moe.prebuild_adaptive_nvfp4",
+                    return_value=(object(), 16),
+                ),
+                patch(
+                    "vllm_torchtpu.layers.adapter.quantization.nvfp4.adaptive_moe.fused_moe_ep_unsupported_reason",
+                    return_value=None,
+                ),
+                patch(
+                    "vllm_torchtpu.layers.adapter.quantization.nvfp4.moe_routing.validate_linear_ep_placement"
+                ),
+                patch(
+                    "vllm_torchtpu.layers.adapter.quantization.nvfp4.moe_routing.register_experts_start_buffer"
+                ),
+                pytest.raises(
+                    NotImplementedError,
+                    match="grouped-matmul and routing_moe paths only",
+                ),
+            ):
+                method.process_weights_after_loading(layer)
+        finally:
+            expert_placement.clear_cache()
+
     def test_process_weights_validation_guards(self):
         method = VllmNvfp4MoEMethod(
             MagicMock(group_size=16), MagicMock(has_bias=False, is_act_and_mul=True)

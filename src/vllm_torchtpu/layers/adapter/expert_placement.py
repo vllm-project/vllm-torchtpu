@@ -66,9 +66,14 @@ example).
 
 import functools
 import json
+import os
 import re
+import socket
 import subprocess
+import tempfile
+import time
 from dataclasses import dataclass, field
+from typing import Any
 
 import numpy as np
 import torch
@@ -78,6 +83,8 @@ from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.eplb_to_slots import (
     eplb_to_slots as _eplb_to_slots_jax,
 )
+from vllm_torchtpu.layers.adapter import token_padding
+from vllm_torchtpu.layers.core import expert_placement as core
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -305,12 +312,15 @@ def reset_model_state() -> None:
     _APPLIED_LAYERS.clear()
     _PERMUTED_LAYERS.clear()
     _REPLICA_LAYERS.clear()
+    _reset_npz_model_state()
 
 
 def clear_cache() -> None:
     """Forget every table read so far, for a caller that rewrites one, and
     every model's placement state."""
     _load.cache_clear()
+    _load_npz.cache_clear()
+    _probe_counts_dir.cache_clear()
     reset_model_state()
 
 
@@ -321,7 +331,22 @@ def current() -> Placement | None:
 
 
 def compile_key_factor() -> dict[str, object] | None:
-    """Compile-cache descriptor for replica placement (None if unplaced/perm)."""
+    """Compile-cache descriptor for placement ops/shapes (None if unplaced)."""
+    npz = _current_npz()
+    if npz is not None:
+        placement, _, replicas, total_slots = npz
+        if replicas is not None:
+            return {
+                "npz_num_slots": total_slots,
+                "npz_slot_tables": {
+                    name: list(tbl.shape) for name, (tbl, _) in sorted(replicas.items())
+                },
+            }
+        return {
+            "npz_slots": {
+                name: list(slots.shape) for name, slots in sorted(placement.items())
+            }
+        }
     placement = current()
     if placement is None or placement.extra_per_rank == 0:
         return None
@@ -355,7 +380,7 @@ def placed_ranks(name: str) -> tuple[tuple[int, ...], ...] | None:
 
 
 def has_applied_layers() -> bool:
-    return bool(_APPLIED_LAYERS)
+    return bool(_APPLIED_LAYERS or _NPZ_FILTER_IDS)
 
 
 def fetch_filter_ids(name: str) -> frozenset[int] | None:
@@ -363,12 +388,18 @@ def fetch_filter_ids(name: str) -> frozenset[int] | None:
 
     None defers to the default contiguous filter: either there is no
     placement for the layer, or it was not applied to it. Otherwise the
-    experts of the EP rank `apply` built the layer's expert map for, so the
-    fetch and the expert map cannot pick different ranks.
+    experts of the EP rank the layer's expert map was built for, so the
+    fetch and the expert map cannot pick different ranks (covers both
+    ``TPU_EXPERT_PLACEMENT`` and ``TPU_MOE_EXPERT_PLACEMENT``).
     """
     layer = layer_index(name)
+    if layer is None:
+        return None
+    npz_ids = _NPZ_FILTER_IDS.get(layer)
+    if npz_ids is not None:
+        return npz_ids
     placement = current()
-    if placement is None or layer is None or layer not in _APPLIED_LAYERS:
+    if placement is None or layer not in _APPLIED_LAYERS:
         return None
     ranks = placement.ranks(layer)
     if ranks is None:
@@ -404,6 +435,21 @@ def num_slots(layer) -> int | None:
 
 def local_num_experts_override(layer, default_local: int) -> int:
     """Return expanded local expert count before weight allocation for replicas."""
+    current_npz = _current_npz()
+    if current_npz is not None:
+        _, ep_size_file, replicas, total_slots = current_npz
+        if replicas is None or total_slots is None:
+            return default_local
+        name = str(getattr(layer, "layer_name", ""))
+        if name not in replicas:
+            return default_local
+        parallel = layer.moe_config.moe_parallel_config
+        if not parallel.use_ep or parallel.ep_size != ep_size_file:
+            raise ValueError(
+                f"{name}: replica placement is for EP {ep_size_file}, layer has "
+                f"use_ep={parallel.use_ep}, ep_size={parallel.ep_size}"
+            )
+        return total_slots // ep_size_file
     placement = current()
     if placement is None or placement.extra_per_rank == 0:
         return default_local
@@ -650,8 +696,362 @@ def check_routers_permuted() -> None:
         )
 
 
+# ---------------------------------------------------------------------------
+# Static count-balanced placement (.npz) and on-device route counting
+# (TPU_MOE_EXPERT_PLACEMENT / TPU_MOE_ROUTING_COUNTS_DIR).
+# Unlike TPU_EXPERT_PLACEMENT (which permutes routers), these remap routed
+# expert ids to physical slots in moe_routing.route after routing.
+# ---------------------------------------------------------------------------
+
+_HOST_SLOTS = "_tpu_expert_slots_host"
+_COUNTED = "_tpu_count_routes"
+_COUNTS = "_tpu_npz_routing_counts"
+_COUNTS_DP_RANK = "_tpu_npz_routing_counts_dp_rank"
+_WRITE_EVERY_S = 60
+
+_placed_npz_layers = 0
+_NPZ_FILTER_IDS: dict[int, frozenset[int]] = {}
+_counted_layers: dict[str, Any] = {}
+_num_counted_experts = 0
+_writer: "_CountsWriter | None" = None
+
+
+def _reset_npz_model_state() -> None:
+    global _placed_npz_layers, _num_counted_experts, _writer
+    _placed_npz_layers = 0
+    _NPZ_FILTER_IDS.clear()
+    _counted_layers.clear()
+    _num_counted_experts = 0
+    _writer = None
+
+
+@functools.cache
+def _load_npz(
+    path: str,
+) -> tuple[
+    dict[str, np.ndarray],
+    int,
+    dict[str, tuple[np.ndarray, np.ndarray]] | None,
+    int | None,
+]:
+    placement, ep_size, replicas, num_slots = core.load_full(path)
+    if replicas is not None:
+        logger.info(
+            "TPU_MOE_EXPERT_PLACEMENT=%s: static EPLB replica placement for %d "
+            "MoE layers, EP %d, num_slots=%d",
+            path,
+            len(placement),
+            ep_size,
+            num_slots,
+        )
+    else:
+        logger.info(
+            "TPU_MOE_EXPERT_PLACEMENT=%s: static expert placement for %d MoE "
+            "layers, balanced for EP %d",
+            path,
+            len(placement),
+            ep_size,
+        )
+    return placement, ep_size, replicas, num_slots
+
+
+def _current_npz() -> (
+    tuple[
+        dict[str, np.ndarray],
+        int,
+        dict[str, tuple[np.ndarray, np.ndarray]] | None,
+        int | None,
+    ]
+    | None
+):
+    path = envs.TPU_MOE_EXPERT_PLACEMENT
+    if not path:
+        return None
+    if envs.TPU_EXPERT_PLACEMENT:
+        raise ValueError(
+            "TPU_EXPERT_PLACEMENT and TPU_MOE_EXPERT_PLACEMENT are mutually "
+            "exclusive; set only one."
+        )
+    return _load_npz(path)
+
+
+def _file_slots(layer) -> np.ndarray | None:
+    current_npz = _current_npz()
+    if current_npz is None:
+        return None
+    placement, _, _, _ = current_npz
+    return placement.get(str(getattr(layer, "layer_name", "")))
+
+
+def host_slots(layer) -> np.ndarray | None:
+    """This layer's slots [E] when its experts were placed by the .npz file."""
+    return getattr(layer, _HOST_SLOTS, None)
+
+
+def place_experts_npz(layer) -> None:
+    """Point the layer's expert map at the .npz file's slots before weight load.
+
+    Call from the quant method's ``create_weights``; a no-op for layers the
+    file does not name. With TPU_MOE_ROUTING_COUNTS_DIR set, also marks the
+    layer for routing counts.
+    """
+    counts_dir = envs.TPU_MOE_ROUTING_COUNTS_DIR
+    if counts_dir:
+        _probe_counts_dir(counts_dir)
+        setattr(layer, _COUNTED, True)
+    current_npz = _current_npz()
+    if current_npz is None:
+        return
+    placement, ep_size_file, replicas, total_slots = current_npz
+    name = str(getattr(layer, "layer_name", ""))
+    slots = placement.get(name)
+    if slots is None:
+        logger.warning(
+            "%s keeps linear expert placement: not in %s",
+            name,
+            envs.TPU_MOE_EXPERT_PLACEMENT,
+        )
+        return
+    parallel = layer.moe_config.moe_parallel_config
+    manager = layer.expert_map_manager
+    if not parallel.use_ep or manager.expert_map is None:
+        raise NotImplementedError(f"{name}: expert placement needs EP")
+    if parallel.enable_eplb or manager.placement_strategy != "linear":
+        raise NotImplementedError(
+            f"{name}: expert placement replaces linear placement; got "
+            f"strategy {manager.placement_strategy!r}, EPLB {parallel.enable_eplb}"
+        )
+    if getattr(manager, "num_fused_shared_experts", 0):
+        raise NotImplementedError(f"{name}: fused shared experts are not placed")
+    ep_size, num_experts = parallel.ep_size, layer.global_num_experts
+    if ep_size != ep_size_file or slots.shape[0] != num_experts:
+        raise ValueError(
+            f"{name}: placement file is for {slots.shape[0]} experts over EP "
+            f"{ep_size_file}; the layer has {num_experts} over EP {ep_size}"
+        )
+    if replicas is not None and total_slots is not None:
+        slot_table, rep_counts = replicas[name]
+        local = total_slots // ep_size
+        expert_map = np.full((num_experts,), -1, dtype=np.int64)
+        rank = parallel.ep_rank
+        for e in range(num_experts):
+            for s in slot_table[e, : int(rep_counts[e])]:
+                if int(s) // local == rank:
+                    expert_map[e] = int(s) - rank * local
+                    break
+        setattr(layer, _HOST_SLOT_TABLE, slot_table)
+        setattr(layer, _HOST_REP_COUNTS, rep_counts)
+        setattr(layer, _HOST_NUM_SLOTS, total_slots)
+    else:
+        local = num_experts // ep_size
+        local_index = slots.astype(np.int64) - parallel.ep_rank * local
+        expert_map = np.where(
+            (local_index >= 0) & (local_index < local),
+            local_index,
+            -1,
+        )
+    old = manager.expert_map
+    manager._expert_map = torch.tensor(expert_map, dtype=old.dtype, device=old.device)
+    layer.update_expert_map_info()
+    # Keep model_loader_patches._should_skip aligned with the placed expert map
+    # so enable_ep_weight_filter fetches this rank's assigned experts instead
+    # of the default contiguous linear range.
+    layer_idx = layer_index(name)
+    if layer_idx is not None:
+        _NPZ_FILTER_IDS[layer_idx] = frozenset(
+            int(e) for e in np.flatnonzero(expert_map >= 0)
+        )
+    setattr(layer, _HOST_SLOTS, slots)
+
+
+@functools.cache
+def _probe_counts_dir(counts_dir: str) -> None:
+    """Fail at model construction, not after warm-up, when the routing
+    counts directory cannot be written."""
+    os.makedirs(counts_dir, exist_ok=True)
+    with tempfile.TemporaryFile(dir=counts_dir):
+        pass
+
+
+def _register_counts(layer, device: torch.device) -> None:
+    """Register the layer's routing counts [E] (int32) and, under DP, this
+    engine's DP rank as data so every rank compiles one program."""
+    global _num_counted_experts
+    name, num_experts = layer.layer_name, layer.global_num_experts
+    parallel = layer.moe_config.moe_parallel_config
+    if parallel.pcp_size > 1:
+        raise NotImplementedError(
+            f"{name}: TPU_MOE_ROUTING_COUNTS_DIR does not support PCP"
+        )
+    if _num_counted_experts not in (0, num_experts):
+        raise NotImplementedError(
+            f"{name}: {num_experts} experts, other counted MoE layers "
+            f"{_num_counted_experts}; a counts file holds one expert count"
+        )
+    _num_counted_experts = num_experts
+    counts = torch.zeros(num_experts, dtype=torch.int32, device=device)
+    layer.register_buffer(_COUNTS, counts, persistent=False)
+    if parallel.dp_size > 1:
+        dp_rank = torch.tensor(parallel.dp_rank, dtype=torch.int32, device=device)
+        layer.register_buffer(_COUNTS_DP_RANK, dp_rank, persistent=False)
+    _counted_layers[name] = layer
+
+
+def routing_counts(layer) -> torch.Tensor | None:
+    """The layer's device routing counts [E] (int32), or None if not counted."""
+    return getattr(layer, _COUNTS, None)
+
+
+def counting_routes() -> bool:
+    """Whether any MoE layer counts its routes (TPU_MOE_ROUTING_COUNTS_DIR)."""
+    return bool(_counted_layers)
+
+
+def count_routes(layer, topk_ids: torch.Tensor) -> None:
+    """Add the logical expert ids [N, K] of this engine's real tokens to the
+    layer's routing counts; a no-op for layers not counted."""
+    counts = routing_counts(layer)
+    if counts is None:
+        return
+    rows = topk_ids.shape[0]
+    moe_config = layer.moe_config
+    dp_size = moe_config.moe_parallel_config.dp_size
+    is_sp = bool(moe_config.is_sequence_parallel)
+    gathered = dp_size > 1 and not layer.quant_method.supports_internal_mk
+    padding = token_padding.get_padding_mask_for_tokens(
+        rows // dp_size if gathered else rows,
+        is_local_tensor=True,
+        is_sequence_parallel=False if gathered else is_sp,
+    )
+    assert padding is not None, "routing counts need the runner's padding mask"
+    real = ~padding
+    if gathered:
+        engines = torch.arange(dp_size, device=counts.device, dtype=torch.int32)
+        mine = engines == getattr(layer, _COUNTS_DP_RANK)
+        real = (mine[:, None] & real[None, :]).reshape(rows)
+    experts = torch.arange(counts.shape[0], device=counts.device, dtype=torch.int32)
+    hit = (topk_ids[..., None].to(torch.int32) == experts) & real[:, None, None]
+    counts.add_(hit.sum(dim=(0, 1), dtype=torch.int32))
+
+
+class _CountsWriter:
+    """Host totals of the counted layers' device counts, rewritten to one file."""
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self.names = list(_counted_layers)
+        self.layers = list(_counted_layers.values())
+        self.totals = np.zeros((len(self.layers), _num_counted_experts), np.int64)
+        self.last: np.ndarray | None = None
+        self.due = 0.0
+        core.save_counts(path, self.totals, self.names)
+        self.read()
+
+    def read(self) -> np.ndarray:
+        counts = torch.stack([getattr(layer, _COUNTS) for layer in self.layers])
+        return counts.cpu().numpy().astype(np.int32, copy=False).view(np.uint32)
+
+    def step(self, final: bool) -> None:
+        now = time.time()
+        due = (now // _WRITE_EVERY_S + 1) * _WRITE_EVERY_S
+        if self.last is None:
+            if not final:
+                self.last, self.due = self.read(), due
+            return
+        if now < self.due and not final:
+            return
+        self.due = due
+        counts = self.read()
+        self.totals += (counts - self.last).astype(np.int64)
+        self.last = counts
+        try:
+            core.save_counts(self.path, self.totals, self.names)
+        except OSError as e:
+            logger.warning("MoE routing counts not written to %s: %s", self.path, e)
+            return
+        if final:
+            logger.info("MoE routing counts written to %s at shutdown", self.path)
+
+
+def start_writing_counts() -> None:
+    """After warm-up, start the routing counts file for
+    TPU_MOE_ROUTING_COUNTS_DIR.
+
+    Under sequence-parallel MoE every TP rank writes its own shard file so
+    summing files recovers all tokens; otherwise only TP rank 0 writes.
+    """
+    global _writer
+    counts_dir = envs.TPU_MOE_ROUTING_COUNTS_DIR
+    if not counts_dir:
+        return
+    from vllm.distributed.parallel_state import (
+        get_dp_group,
+        get_pp_group,
+        get_tensor_model_parallel_rank,
+    )
+
+    tp_rank = get_tensor_model_parallel_rank()
+    has_sp = any(
+        bool(layer.moe_config.is_sequence_parallel)
+        for layer in _counted_layers.values()
+    )
+    if not has_sp and tp_rank != 0:
+        return
+    if not _counted_layers:
+        logger.warning(
+            "TPU_MOE_ROUTING_COUNTS_DIR: no MoE layer here can be placed "
+            "(NVFP4 grouped-matmul / routing_moe), so none is counted"
+        )
+        return
+    tp_part = f"-tp{tp_rank}" if has_sp else ""
+    name = (
+        f"{core.COUNTS_PREFIX}dp{get_dp_group().rank_in_group}"
+        f"-pp{get_pp_group().rank_in_group}{tp_part}-{socket.gethostname()}"
+        f"-{os.getpid()}-{time.strftime('%Y%m%dT%H%M%S', time.gmtime())}.npz"
+    )
+    _writer = _CountsWriter(os.path.join(counts_dir, name))
+    logger.info(
+        "MoE routing counts of %d layers -> %s, rewritten at most every %d s",
+        len(_counted_layers),
+        _writer.path,
+        _WRITE_EVERY_S,
+    )
+
+
+def write_counts(final: bool = False) -> None:
+    """Before each step, and with ``final`` at shutdown: add the device counts
+    to the totals and rewrite the file, at most once a minute unless ``final``."""
+    if _writer is None:
+        return
+    if not final:
+        _writer.step(final=False)
+        return
+    try:
+        _writer.step(final=True)
+    except Exception as e:
+        logger.warning(
+            "MoE routing counts since the last write to %s not saved: %s",
+            _writer.path,
+            e,
+        )
+
+
 def register_slots_buffer(layer, *, device: torch.device) -> None:
-    """Register EPLB replica LUT buffers (None when not replica-placed)."""
+    """Register ``layer._expert_slots`` / replica LUT buffers and the
+    routing counts buffer for layers marked by ``place_experts_npz``."""
+    global _placed_npz_layers
+    slots = host_slots(layer)
+    if slots is None and _file_slots(layer) is not None:
+        raise NotImplementedError(
+            f"{layer.layer_name}: TPU_MOE_EXPERT_PLACEMENT is implemented for "
+            "the NVFP4 grouped-matmul and routing_moe paths only"
+        )
+    buffer = (
+        None
+        if slots is None
+        else torch.from_numpy(slots.astype(np.int32, copy=True)).to(device)
+    )
+    layer.register_buffer("_expert_slots", buffer, persistent=False)
     slot_table = getattr(layer, _HOST_SLOT_TABLE, None)
     rep_counts = getattr(layer, _HOST_REP_COUNTS, None)
     tbl_buf = (
@@ -666,42 +1066,72 @@ def register_slots_buffer(layer, *, device: torch.device) -> None:
     )
     layer.register_buffer("_expert_slot_table", tbl_buf, persistent=False)
     layer.register_buffer("_expert_rep_counts", rep_buf, persistent=False)
+    current_npz = _current_npz()
+    if slots is not None and current_npz is not None:
+        placement, _, _, _ = current_npz
+        _placed_npz_layers += 1
+        if _placed_npz_layers == len(placement):
+            logger.info(
+                "Expert placement applied to all %d layers of %s",
+                _placed_npz_layers,
+                envs.TPU_MOE_EXPERT_PLACEMENT,
+            )
+    if getattr(layer, _COUNTED, False):
+        _register_counts(layer, device)
 
 
 def to_slots(layer, topk_ids: torch.Tensor) -> torch.Tensor:
     """Routed expert ids -> physical slots (negative ids stay as they are)."""
     table = getattr(layer, "_expert_slot_table", None)
     rep_counts = getattr(layer, "_expert_rep_counts", None)
-    if table is None or rep_counts is None:
+    if table is not None and rep_counts is not None:
+        if (
+            _eplb_to_slots_op is not None
+            and topk_ids.device.type == "tpu"
+            and topk_ids.ndim == 2
+            and table.shape[1] < 128
+        ):
+            return _eplb_to_slots_op(topk_ids.to(torch.int32), table, rep_counts).to(
+                topk_ids.dtype
+            )
+        safe = topk_ids.clamp(min=0, max=table.shape[0] - 1).to(torch.long)
+        reps = rep_counts[safe]
+        if topk_ids.ndim == 2:
+            t_idx = torch.arange(
+                topk_ids.shape[0], device=topk_ids.device, dtype=torch.int32
+            )[:, None]
+            k_idx = torch.arange(
+                topk_ids.shape[1], device=topk_ids.device, dtype=torch.int32
+            )[None, :]
+            pick = (t_idx + k_idx) % reps
+        else:
+            pick = (
+                torch.arange(
+                    topk_ids.numel(), device=topk_ids.device, dtype=torch.int32
+                ).reshape(topk_ids.shape)
+                % reps
+            )
+        placed = table[safe, pick.to(torch.long)]
+        valid = (topk_ids >= 0) & (topk_ids < table.shape[0])
+        return torch.where(valid, placed, torch.where(topk_ids >= 0, -1, topk_ids)).to(
+            topk_ids.dtype
+        )
+    slots = getattr(layer, "_expert_slots", None)
+    if slots is None:
         return topk_ids
     if (
         _eplb_to_slots_op is not None
         and topk_ids.device.type == "tpu"
         and topk_ids.ndim == 2
-        and table.shape[1] < 128
+        and slots.ndim == 1
     ):
-        return _eplb_to_slots_op(topk_ids.to(torch.int32), table, rep_counts).to(
-            topk_ids.dtype
-        )
-    safe = topk_ids.clamp(min=0, max=table.shape[0] - 1).to(torch.long)
-    reps = rep_counts[safe]
-    if topk_ids.ndim == 2:
-        t_idx = torch.arange(
-            topk_ids.shape[0], device=topk_ids.device, dtype=torch.int32
-        )[:, None]
-        k_idx = torch.arange(
-            topk_ids.shape[1], device=topk_ids.device, dtype=torch.int32
-        )[None, :]
-        pick = (t_idx + k_idx) % reps
-    else:
-        pick = (
-            torch.arange(
-                topk_ids.numel(), device=topk_ids.device, dtype=torch.int32
-            ).reshape(topk_ids.shape)
-            % reps
-        )
-    placed = table[safe, pick.to(torch.long)]
-    valid = (topk_ids >= 0) & (topk_ids < table.shape[0])
-    return torch.where(valid, placed, torch.where(topk_ids >= 0, -1, topk_ids)).to(
-        topk_ids.dtype
-    )
+        slots_i32 = slots.to(torch.int32)
+        return _eplb_to_slots_op(
+            topk_ids.to(torch.int32),
+            slots_i32.unsqueeze(1),
+            torch.ones_like(slots_i32),
+        ).to(topk_ids.dtype)
+    experts = torch.arange(slots.shape[0], device=topk_ids.device, dtype=torch.int32)
+    hit = topk_ids[..., None].to(torch.int32) == experts
+    placed = torch.where(hit, slots.to(torch.int32), -1).amax(dim=-1)
+    return torch.where(topk_ids >= 0, placed, topk_ids).to(topk_ids.dtype)

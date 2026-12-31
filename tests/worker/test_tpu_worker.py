@@ -1677,6 +1677,47 @@ def test_warmup_starts_the_routing_counts_file_after_capture_model(monkeypatch):
     assert events == ["capture", "start counts"]
 
 
+def test_warmup_and_shutdown_npz_routing_counts(monkeypatch, tmp_path):
+    """TPU_MOE_ROUTING_COUNTS_DIR starts after warmup and flushes at shutdown."""
+    from vllm.v1.worker.worker_base import WorkerBase
+
+    from vllm_torchtpu.layers.adapter import expert_placement
+
+    monkeypatch.setenv("TPU_MOE_ROUTING_COUNTS_DIR", str(tmp_path))
+    events: list[object] = []
+    monkeypatch.setattr(
+        expert_placement,
+        "start_writing_counts",
+        lambda: events.append("start_npz_counts"),
+    )
+    monkeypatch.setattr(
+        expert_placement,
+        "write_counts",
+        lambda final=False: events.append(("write_npz_counts", final)),
+    )
+    worker = _warmup_worker(capture_model=lambda: events.append("capture"))
+    with (
+        patch("vllm_torchtpu.worker.tpu_worker.freeze_gc_heap"),
+        patch("vllm_torchtpu.worker.tpu_worker._drop_traced_module_refs"),
+        patch("vllm_torchtpu.worker.tpu_worker.maybe_attach_gc_debug_callback"),
+    ):
+        TPUWorker.compile_or_warm_up_model(worker)
+
+    shutdown_worker = TPUWorker.__new__(TPUWorker)
+    shutdown_worker.weight_transfer_engine = None
+    shutdown_worker.model_runner = None
+    with patch.object(
+        WorkerBase, "shutdown", side_effect=lambda: events.append("base")
+    ):
+        shutdown_worker.shutdown()
+    assert events == [
+        "capture",
+        "start_npz_counts",
+        ("write_npz_counts", True),
+        "base",
+    ]
+
+
 def test_pipeline_chunk_profile_is_left_out_of_the_routing_counts(monkeypatch):
     """The engine core profiles pipeline chunks after warm-up, once the
     routing counts file has started; the routes of the profile's forwards are

@@ -423,6 +423,7 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
                 getattr(layer, name),
                 {"quant_method": FusedMoeWeightScaleSupported.TENSOR.value},
             )
+        expert_placement.place_experts_npz(layer)
 
     def _resolve_tpu_activation(self, layer) -> str:
         activation_str = super()._resolve_tpu_activation(layer)
@@ -645,6 +646,15 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         if layer.moe_config.moe_parallel_config.use_ep:
             moe_routing.validate_linear_ep_placement(layer)
         moe_routing.register_experts_start_buffer(layer, device=layer.w13_weight.device)
+        if (
+            expert_placement.host_slots(layer) is not None
+            or expert_placement.routing_counts(layer) is not None
+        ) and (op is not None or self._use_adaptive_fused_moe):
+            raise NotImplementedError(
+                "TPU_MOE_EXPERT_PLACEMENT and TPU_MOE_ROUTING_COUNTS_DIR serve "
+                "the grouped-matmul and routing_moe paths only (both act in "
+                "moe_routing.route)"
+            )
         if not self._use_adaptive_fused_moe:
             prebuild_fused_moe_kernel(
                 topk_weights_float32=self._tpu_topk_weights_float32,

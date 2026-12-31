@@ -1218,6 +1218,10 @@ class TPUWorker(WorkerBase):
                 cpu_pinning.apply(self.rank, self.local_rank, options=pin_opts)
         # After warm-up, whose routes the counts file leaves out.
         moe_routing_counts.start_writing()
+        if envs.TPU_MOE_ROUTING_COUNTS_DIR:
+            from vllm_torchtpu.layers.adapter import expert_placement
+
+            expert_placement.start_writing_counts()
         return CompilationTimes(language_model=compilation_time, encoder=0.0)
 
     def reload_kernels(self, modules: list[str] | None = None) -> dict:
@@ -1468,6 +1472,10 @@ class TPUWorker(WorkerBase):
         return {_get_kv_connector_handshake_metadata_key(metadata): metadata}
 
     def shutdown(self) -> None:
+        if envs.TPU_MOE_ROUTING_COUNTS_DIR:
+            from vllm_torchtpu.layers.adapter import expert_placement
+
+            expert_placement.write_counts(final=True)
         engine = self.weight_transfer_engine
         self.weight_transfer_engine = None
         try:

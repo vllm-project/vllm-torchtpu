@@ -245,6 +245,11 @@ _TPU_COMPILE_ENV_IGNORED = {
     # add slot-table operands and expand local expert shapes, so their layout
     # is hashed separately via expert_placement.compile_key_factor() below.
     "TPU_EXPERT_PLACEMENT",
+    # Static .npz expert placement remaps weights at load and expert ids via
+    # device slot buffers (hashed via compile_key_factor()); routing-counts
+    # collection is hashed separately when enabled.
+    "TPU_MOE_EXPERT_PLACEMENT",
+    "TPU_MOE_ROUTING_COUNTS_DIR",
     # Pooling: the static pooler is a separate backend="tpu" helper outside the
     # backbone graph, and the KV cap reaches the hash through num_gpu_blocks.
     "VLLM_TPU_STATIC_POOLER",
@@ -604,7 +609,7 @@ def compute_tpu_compilation_hash(
         factors["model_features"] = features
     # Counting routes adds buffers and ops to the forward; the directory does
     # not. Without counting the key is unchanged.
-    if moe_routing_counts_dir(vllm_config):
+    if moe_routing_counts_dir(vllm_config) or envs.TPU_MOE_ROUTING_COUNTS_DIR:
         factors["moe_routing_counts"] = True
     replica_placement = expert_placement.compile_key_factor()
     if replica_placement is not None:

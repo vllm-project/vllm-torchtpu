@@ -225,6 +225,7 @@ def route(
         layer.capture_fn(topk_ids)
     # Routing counts: a no-op for a layer that is not counted.
     moe_routing_counts.count(layer, topk_ids)
+    expert_placement.count_routes(layer, topk_ids)
     return topk_weights, expert_placement.to_slots(layer, topk_ids)
 
 
