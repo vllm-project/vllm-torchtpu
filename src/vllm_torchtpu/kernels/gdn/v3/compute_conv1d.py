@@ -12,8 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections.abc import Sequence
+
 import jax
 import jax.numpy as jnp
+from jax.experimental import pallas as pl
 
 from vllm_torchtpu.kernels.gdn.v3 import config
 
@@ -42,12 +45,37 @@ def _window_at(lhs: jax.Array, start: jax.Array, num_starts: int, size: int):
     return window
 
 
+def _window_from_rows(
+    prev: jax.Array, rows_ref: jax.Ref, starts: Sequence[jax.Array], size: int
+) -> jax.Array:
+    """lhs[s, starts[s] : starts[s] + size] for lhs = concat([prev, rows], 1).
+
+    Each row is one load at a dynamic offset of the untiled row axis, or one
+    of prev's rows for a window starting inside them.
+    """
+    num_prev = prev.shape[1]
+    windows = []
+    for s, start in enumerate(starts):
+        rows = []
+        for i in range(size):
+            idx = start + i
+            row = rows_ref[s, pl.ds(jnp.maximum(idx - num_prev, 0), 1)]
+            row = row.astype(prev.dtype)
+            for j in range(num_prev):
+                row = jnp.where(idx == j, prev[s, j : j + 1], row)
+            rows.append(row)
+        windows.append(jnp.concat(rows, axis=0))
+    return jnp.stack(windows)
+
+
 def causal_conv1d(
     real_sizes: jax.Array,  # [seq]
     lhs: jax.Array,  # [seq, chunk, q, dim_size]
     conv_weight: jax.Array,  # [prev_kernel_size, 1, dim_size]
     conv_bias: jax.Array | None,  # [dim_size]
     cfg: config.GDNConfig,
+    rows_ref: jax.Ref | None = None,
+    row_counts: Sequence[jax.Array] | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Perform causal Conv1D. Returns Conv1D output and convolution states.
 
@@ -55,6 +83,11 @@ def causal_conv1d(
     w holds the last prev_kernel_size inputs ending at token
     `chunk_size - window_size + w`, clamped to the last real token, i.e. the
     state a sequence resuming right after that token must start from.
+
+    With `rows_ref`, the VMEM rows lhs holds after its prev_kernel_size state
+    rows, and `row_counts`, `real_sizes` as one scalar per sequence, each
+    checkpoint is read from `rows_ref` at the sequence's row offset rather
+    than selected out of lhs.
     """
 
     assert lhs.ndim == 4
@@ -86,7 +119,18 @@ def causal_conv1d(
         # Checkpoint of sequences whose last real token is at or past this
         # window position; shorter ones start their window at real_sizes.
         new_conv_state = lhs[:, last_row : last_row + cfg.prev_kernel_size]
-        if last_row > 1:
+        if last_row > 1 and rows_ref is not None:
+            assert row_counts is not None
+            starts = [
+                jnp.where((n >= 1) & (n < last_row), n, last_row) for n in row_counts
+            ]
+            new_conv_state = _window_from_rows(
+                lhs[:, : cfg.prev_kernel_size],
+                rows_ref,
+                starts,
+                cfg.prev_kernel_size,
+            )
+        elif last_row > 1:
             shorter = (real_sizes >= 1) & (real_sizes < last_row)
             start = jnp.where(shorter, real_sizes, 0)
             window = _window_at(lhs, start, last_row, cfg.prev_kernel_size)

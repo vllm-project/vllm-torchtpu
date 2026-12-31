@@ -140,6 +140,10 @@ def inner_kernel(
         conv_weight=conv_weight,
         conv_bias=conv_bias,
         cfg=cfg,
+        rows_ref=qkv_slot_ref,
+        row_counts=[
+            metadata_ref.p_id_to_r_size[p_id, idx] for idx in range(cfg.seq_tile_size)
+        ],
     )
 
     conv_state_out_slot_ref[...] = new_conv_state.astype(conv_state_out_slot_ref.dtype)
