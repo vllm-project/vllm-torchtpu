@@ -630,8 +630,12 @@ def test_every_layout_the_platform_can_resolve_has_a_kernel_page_layout(
     else the Pallas backend; this tree registers no other) or forces BLHNC
     for DeepSeek-V4, and keeps a layout a model's config hook set first
     (BLHNC, Qwen4-exp's), so the fail-closed lookup raises on no engine the
-    platform starts."""
-    monkeypatch.setattr("vllm_torchtpu.envs.VLLM_TPU_BLOCK_MAJOR_KV", block_major)
+    platform starts. The flag is set in the environment, which
+    ``vllm_torchtpu.envs`` reads at each lookup, so the module keeps no value
+    after the test."""
+    monkeypatch.setenv("VLLM_TPU_BLOCK_MAJOR_KV", "1" if block_major else "0")
+    pallas = VllmKVCacheLayout.BLNHC if block_major else VllmKVCacheLayout.LBNHC
+    assert attention.PallasAttentionBackend.supported_kv_cache_layouts() == (pallas,)
     backends = [
         attention.PallasAttentionBackend,
         attention.PallasBatchedRPAAttentionBackend,
