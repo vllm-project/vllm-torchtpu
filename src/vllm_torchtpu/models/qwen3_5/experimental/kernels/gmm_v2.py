@@ -1705,6 +1705,10 @@ DEFAULT_MLP_TILE_ROWS = 64
 MLP_WEIGHT_DTYPES = tuple(
     jnp.dtype(d) for d in (jnp.float4_e2m1fn, jnp.float8_e4m3fn, jnp.int8)
 )
+# Most gate/up weight bytes per column part of an expert when the caller of
+# gmm_v2_mlp or gmm_v2_mlp_scatter passes no part count: a part's matmul starts
+# once its copy has landed, while the copies of the parts after it stream.
+MLP_PART_BYTES = 8 * 1024 * 1024
 # gmm_v2_mlp's and gmm_v2_mlp_scatter's VMEM limit when the caller passes none,
 # as a fraction of capacity. Above gmm_v2's default: the slots hold one
 # expert's whole gate/up and down weights next to the row tiles and the matmul
@@ -1818,6 +1822,28 @@ def mlp_vmem_bytes(cfgs: MlpConfigs, stage: ScatterStage | None = None) -> int:
     return weights + scales + rows + accumulators
 
 
+def default_mlp_parts(up: GmmConfigs) -> int:
+    """Gate/up column parts of the fused kernel when the caller passes none:
+    the fewest that keep each part's gate and up weights within
+    MLP_PART_BYTES among the counts whose parts hold whole lane tiles and
+    MXU-wide interleaved blocks, else the most such parts."""
+    tpu_info = pltpu.get_tpu_info()
+    size_inter = up.out_size_n
+    bits = jax.dtypes.itemsize_bits(up.rhs_cfgs.quant_dtype or up.rhs_cfgs.dtype)
+    weight_bytes = up.dims.size_k * up.dims.size_n * bits // 8
+    valid = [
+        p
+        for p in range(1, size_inter + 1)
+        if size_inter % p == 0
+        and (size_inter // p) % tpu_info.num_lanes == 0
+        and (2 * size_inter // p) % tpu_info.mxu_column_size == 0
+    ]
+    if not valid:
+        return 1
+    target = pl.cdiv(weight_bytes, MLP_PART_BYTES)
+    return next((p for p in valid if p >= target), valid[-1])
+
+
 def _mlp_argument_reason(
     w1_scale: jax.Array | None, w2_scale: jax.Array | None, fuse_act: str | None
 ) -> str | None:
@@ -1844,7 +1870,7 @@ def make_mlp_configs(
     group_offset: jax.Array,
     *,
     fuse_act: str | None,
-    num_parts: int,
+    num_parts: int | None,
     down_parts: int,
     buckets: tuple[int, ...] | None = None,
     tile_rows: int | None = None,
@@ -1856,7 +1882,8 @@ def make_mlp_configs(
     """Configs of the fused gate/up + down kernel, or why it does not apply.
 
     The two projections keep the tiles `gmm_v2` picks for them; the fused
-    kernel's row tile is at most either projection's. It requires a fused
+    kernel's row tile is at most either projection's. ``num_parts`` None
+    takes `default_mlp_parts`. It requires a fused
     activation, one k tile for each projection (so every column sums its k
     blocks in `gmm_v2`'s order; the kernel splits the columns into its own
     parts, whatever n tiles `gmm_v2` picks), FP32 scales of shape
@@ -1929,6 +1956,8 @@ def make_mlp_configs(
         buckets = DEFAULT_MLP_BUCKETS
     # Buckets of the row tile or larger collapse into the tile.
     buckets = tuple(sorted({b for b in buckets if b < tile_m})) + (tile_m,)
+    if num_parts is None:
+        num_parts = default_mlp_parts(up)
     cfgs = MlpConfigs(
         up=up,
         down=down,
@@ -3285,7 +3314,7 @@ def mlp_unsupported_reason(
     group_sizes: jax.Array,
     *,
     fuse_act: str | None,
-    num_parts: int = 2,
+    num_parts: int | None = None,
     down_parts: int = 1,
     buckets: tuple[int, ...] | None = None,
     tile_rows: int | None = None,
@@ -3396,7 +3425,7 @@ def gmm_v2_mlp(
     group_offset: jax.Array | None = None,  # int32[1]
     *,
     fuse_act: str,
-    num_parts: int = 2,
+    num_parts: int | None = None,
     down_parts: int = 1,
     buckets: tuple[int, ...] | None = None,
     tile_rows: int | None = None,
@@ -3407,7 +3436,9 @@ def gmm_v2_mlp(
     """`gmm_v2(gmm_v2(lhs, w1, fuse_act), w2)` in one kernel, same results.
 
     Rows past the routed rows are not written, as in `gmm_v2` without zero
-    initialization. Takes no bias and no global scale. Raises ValueError naming
+    initialization. ``num_parts``: the gate/up weights' column parts per
+    expert (None: `default_mlp_parts`). Takes no bias and no global scale.
+    Raises ValueError naming
     the input it does not support (see `make_mlp_configs`);
     `mlp_unsupported_reason` tells beforehand.
     """
@@ -3450,6 +3481,7 @@ def gmm_v2_mlp(
     up, down = cfgs.up, cfgs.down
     dims = up.dims
     sub = dims.size_lhs_sublane
+    num_parts = cfgs.num_parts
     part = cfgs.part_size
     down_part = cfgs.down_part_size
     size_n = down.dims.size_n
@@ -3825,7 +3857,7 @@ def gmm_v2_mlp_scatter(
     num_members: int | tuple[int, ...],
     collective_id: int,
     fuse_act: str,
-    num_parts: int = 2,
+    num_parts: int | None = None,
     buckets: tuple[int, ...] | None = None,
     tile_rows: int | None = None,
     vmem_limit_bytes: int | None = None,
@@ -3900,6 +3932,7 @@ def gmm_v2_mlp_scatter(
     `gm % stage_slots` (a tile of rows each); a tile first waits until the
     rows staged in its slot `stage_slots` tiles earlier have left. More
     slots let the sends fall further behind the compute (same result).
+    `num_parts`: as `gmm_v2_mlp`'s (the down weights stay one part).
     """
 
     reason = _mlp_argument_reason(w1_scale, w2_scale, fuse_act)
@@ -3991,6 +4024,7 @@ def gmm_v2_mlp_scatter(
     sub = dims.size_lhs_sublane
     if wave and (reason := _wave_lhs_reason(cfgs)) is not None:
         raise ValueError(reason)
+    num_parts = cfgs.num_parts
     part = cfgs.part_size
     size_n = down.dims.size_n
     row_sub = SCATTER_ROW_SUBLANES
