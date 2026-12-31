@@ -565,6 +565,48 @@ def test_schedule_capacity_follows_the_most_model_len_bucket(monkeypatch):
     assert sized[2:] == [("DECODE", 8, 2079, 128), ("MIXED", 8, 2079, 128)]
 
 
+@pytest.mark.parametrize("bound", [True, False], ids=["bound", "unbound"])
+def test_schedule_capacity_sizes_a_layer_at_its_page_head_width(monkeypatch, bound):
+    """A draft layer of head size 128 in a target pool of head size 256 runs
+    the kernel on q/k/v padded to 256 (forward), so the runner sizes its
+    schedule at 256 once the KV cache is bound. Before that it has no page
+    and is sized at its head size. The two sizings differ at this shape."""
+    from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
+    from vllm_torchtpu.runner import tpu_runner
+
+    fp8 = torch.float8_e4m3fn
+    _batched_layer(monkeypatch, shape=(32, 2, 128))
+    layers = tpu_runner.get_layers_from_vllm_config(None, None)
+    layer = layers["layer.0"]
+    layer.impl._pool_is_seq_along_lane = False
+    if bound:
+        layer.kv_cache = torch.zeros(
+            PallasAttentionBackend.get_kv_cache_shape(4, 128, 2, 256, fp8),
+            dtype=fp8,
+        )
+    else:
+        layer.kv_cache = torch.tensor([])
+    widths = []
+    real = rpa_batched.schedule_capacity
+
+    def schedule_capacity(**kwargs):
+        widths.append(kwargs["head_dim"])
+        return real(**kwargs)
+
+    monkeypatch.setattr(rpa_batched, "schedule_capacity", schedule_capacity)
+    runner = _capacity_runner()
+    capacity = TPUModelRunner._attention_schedule_capacity(runner)
+    width = 256 if bound else 128
+    assert set(widths) == {width}
+    assert [shape[:3] for shape in runner._attention_layer_shapes] == [(32, 2, width)]
+    other = 128 if bound else 256
+    widths.clear()
+    _batched_layer(monkeypatch, shape=(32, 2, other))
+    elsewhere = TPUModelRunner._attention_schedule_capacity(_capacity_runner())
+    assert set(widths) == {other}
+    assert elsewhere != capacity
+
+
 def test_schedule_capacity_is_unbounded_when_no_layer_runs_the_batched_kernel(
     monkeypatch,
 ):
