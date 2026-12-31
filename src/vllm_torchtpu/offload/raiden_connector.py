@@ -889,8 +889,13 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         # reserve would be uncounted HBM, so refuse them before allocating.
         layout = layout_from_tensors(pools, num_blocks, self._staging_blocks)
         assert self.connector_worker is not None
-        leaves = kv_cache_config_leaves(self.connector_worker.kv_cache_config)
-        reserved = staging_hbm_reserve_bytes(self._vllm_config, leaves)
+        kv_cache_config = self.connector_worker.kv_cache_config
+        leaves = kv_cache_config_leaves(kv_cache_config)
+        reserved = staging_hbm_reserve_bytes(
+            self._vllm_config,
+            leaves,
+            draft_layer_names=draft_kv_layer_names(kv_cache_config),
+        )
         allocated = layout.rows * layout.row_bytes
         if allocated > reserved:
             raise RuntimeError(

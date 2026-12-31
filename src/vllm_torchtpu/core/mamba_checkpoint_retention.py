@@ -257,7 +257,7 @@ def maybe_retained_checkpoint_mamba_spec[T: KVCacheLayerEntry](spec: T) -> T:
         or not isinstance(spec.manager_config.params, MambaManager.Params)
         or not spec.manager_config.params.enable_prefix_caching
     ):
-        return spec
+        return cast(T, spec)
     return cast(T, replace_layer_manager_cls(spec, RetainedCheckpointMambaManager))
 
 

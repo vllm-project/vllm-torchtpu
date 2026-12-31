@@ -94,6 +94,8 @@ from vllm.utils.network_utils import is_valid_ipv6_address, join_host_port
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
+    KVCacheGroup,
+    KVCacheLayerConfig,
     MLAAttentionSpec,
 )
 from vllm.v1.kv_offload.base import (
@@ -445,13 +447,16 @@ def all_ranks_draft_kv_bytes_per_block() -> int:
 def iter_named_kv_leaves(
     layer_names: Iterable[str], kv_cache_spec: Any
 ) -> Iterator[tuple[str, Any]]:
-    """Yield `(layer_name, leaf spec)` behind `kv_cache_spec`, the spec of
-    `layer_names`: a `UniformTypeKVCacheSpecs` names its own per-layer
-    leaves, any other spec is the leaf of every name."""
-    from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
-
-    if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
-        yield from kv_cache_spec.kv_cache_specs.items()
+    """Yield `(layer_name, leaf entry)` behind `kv_cache_spec`, the group or
+    layer entry of `layer_names`."""
+    if isinstance(kv_cache_spec, KVCacheGroup):
+        for name, leaf in kv_cache_spec.kv_cache_specs.items():
+            yield (
+                name,
+                KVCacheLayerConfig(
+                    manager_config=kv_cache_spec.manager_config, spec=leaf
+                ),
+            )
     else:
         for name in layer_names:
             yield name, kv_cache_spec
@@ -460,9 +465,9 @@ def iter_named_kv_leaves(
 def iter_kv_cache_config_leaves(
     kv_cache_config: KVCacheConfig,
 ) -> Iterator[tuple[str, Any]]:
-    """Yield `(layer_name, leaf spec)` over every group of `kv_cache_config`."""
+    """Yield `(layer_name, leaf entry)` over every group of `kv_cache_config`."""
     for group in kv_cache_config.kv_cache_groups:
-        yield from iter_named_kv_leaves(group.layer_names, group.kv_cache_spec)
+        yield from iter_named_kv_leaves(group.layer_names, group)
 
 
 def iter_leaf_kv_cache_specs(kv_cache_spec):
