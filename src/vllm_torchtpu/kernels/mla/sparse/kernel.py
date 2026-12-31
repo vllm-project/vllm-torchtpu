@@ -317,10 +317,14 @@ def prepare_capped_window_indices(
     if padded_pps != pages_per_seq:
         page_table = jnp.pad(page_table, ((0, 0), (0, padded_pps - pages_per_seq)))
 
-    # Associate each token with its sequence ID to look up its page table row.
-    tokens_per_seq = cu_q_lens[1:] - cu_q_lens[:-1]
-    seq_ids_segment = jnp.repeat(
-        jnp.arange(max_num_seqs), tokens_per_seq, total_repeat_length=num_tokens
+    # Associate each token with its sequence ID to look up its page table row:
+    # the sequence ends at or below the token, counted over [tokens, seqs]
+    # (`jnp.repeat` lowers to a slow gather on TPU). Padding rows take the
+    # last sequence, as `jnp.repeat` pads them.
+    rows = jnp.arange(num_tokens, dtype=jnp.int32)
+    seq_ids_segment = jnp.minimum(
+        jnp.sum(rows[:, None] >= cu_q_lens[None, 1:], axis=1, dtype=jnp.int32),
+        max_num_seqs - 1,
     )
     windows = page_table[seq_ids_segment]  # i32[num_tokens, padded_pps]
 
