@@ -683,10 +683,10 @@ def test_fused_mlp_forward_torch_compile_tpu_backend(monkeypatch, tmp_path):
         MergedColumnParallelLinear,
         RowParallelLinear,
     )
-    from vllm.model_executor.layers.quantization.fp8 import Fp8Config
     from vllm.model_executor.models import gemma4 as gemma4_mod
 
     from vllm_torchtpu.layers.adapter.linear_common import quantized_matmul
+    from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8Config
 
     d, n = 512, 256
     vmem = int(pltpu.get_tpu_info().vmem_capacity_bytes)
@@ -720,9 +720,10 @@ def test_fused_mlp_forward_torch_compile_tpu_backend(monkeypatch, tmp_path):
         gu_layer.forward = lambda x: (x, None)  # type: ignore[method-assign]
         mlp.gate_up_proj = gu_layer
 
-        fp8_cfg = Fp8Config(
+        fp8_cfg = VllmFp8Config(
             is_checkpoint_fp8_serialized=True, activation_scheme="dynamic"
         )
+        fp8_cfg.is_channel_quant = True
         vcfg = VllmConfig()
         vcfg.model_config = SimpleNamespace(dtype=torch.bfloat16, is_moe=False)  # type: ignore[assignment]
         with set_current_vllm_config(vcfg):
@@ -738,7 +739,6 @@ def test_fused_mlp_forward_torch_compile_tpu_backend(monkeypatch, tmp_path):
             if not model_parallel_is_initialized():
                 initialize_model_parallel(1, 1)
                 inited_mp = True
-            qm = VllmFp8LinearMethodTPU(fp8_cfg)
             act_fn = GeluAndMul(approximate="tanh")
             down_proj = RowParallelLinear(
                 d,
@@ -751,7 +751,7 @@ def test_fused_mlp_forward_torch_compile_tpu_backend(monkeypatch, tmp_path):
                 quant_config=fp8_cfg,
                 prefix="model.layers.0.mlp.down_proj",
             )
-        down_proj.quant_method = qm
+        assert isinstance(down_proj.quant_method, VllmFp8LinearMethodTPU)
         # Populate checkpoint-shaped [N, D] FP8 weights and run real post-load path.
         w_fp8 = (torch.randn((n, d), dtype=torch.float32) * 0.02).to(
             torch.float8_e4m3fn
@@ -761,7 +761,7 @@ def test_fused_mlp_forward_torch_compile_tpu_backend(monkeypatch, tmp_path):
         down_proj.weight_scale = torch.nn.Parameter(
             w_scale.to("tpu"), requires_grad=False
         )
-        qm.process_weights_after_loading(down_proj)
+        down_proj.quant_method.process_weights_after_loading(down_proj)
         mlp.act_fn = act_fn
         mlp.down_proj = down_proj
 
