@@ -14,9 +14,9 @@
 """Entry points of the ragged all-to-all MoE exchange for the shared MoE call
 sites (`SharedFeatures.moe_exchange_module`).
 
-- The NVFP4 and unquantized MoE methods offer their layers at weight load
-  (`offer_nvfp4`, `offer_unquantized`), arm the admitted ones
-  (`prebuild`) and run them with `forward`.
+- The NVFP4, FP8 and unquantized MoE methods offer their layers at weight
+  load (`offer_nvfp4`, `offer_fp8`, `offer_unquantized`), arm the admitted
+  ones (`prebuild`) and run them with `forward`.
 - The MoE runner binds its owner-combine facts when it is built
   (`bind_runner`), reads each layer's owner combine (`owner_combine_armed`)
   and runs an owner-combine layer's shared experts first
@@ -54,6 +54,7 @@ __all__ = [
     "bind_runner",
     "drop_padded_routes",
     "forward",
+    "offer_fp8",
     "offer_nvfp4",
     "offer_unquantized",
     "offers_unquantized",
@@ -85,6 +86,17 @@ def drop_padded_routes(
     return topk_ids, topk_weights
 
 
+def _admit_quantized(layer, method) -> None:
+    """Refuse the adaptive fused EP kernel, which also owns the EP exchange,
+    and a layer the exchange cannot serve (`admit_ragged_a2a`)."""
+    if method._use_adaptive_fused_moe:
+        raise NotImplementedError(
+            "TPU_MOE_RAGGED_A2A and MOE_FUSED_EP_KERNEL_IMPL=adaptive both "
+            "own the EP exchange; set one"
+        )
+    admit_ragged_a2a(layer, method)
+
+
 def offer_nvfp4(layer, method) -> bool:
     """Whether the NVFP4 MoE `method` puts `layer` on the exchange: with
     TPU_MOE_RAGGED_A2A, unless its model runs the experts itself
@@ -98,12 +110,18 @@ def offer_nvfp4(layer, method) -> bool:
             "experts itself keep the model's own exchange"
         )
     if ragged_a2a:
-        if method._use_adaptive_fused_moe:
-            raise NotImplementedError(
-                "TPU_MOE_RAGGED_A2A and MOE_FUSED_EP_KERNEL_IMPL=adaptive both "
-                "own the EP exchange; set one"
-            )
-        admit_ragged_a2a(layer, method)
+        _admit_quantized(layer, method)
+    return ragged_a2a
+
+
+def offer_fp8(layer, method) -> bool:
+    """Whether the FP8 MoE `method` puts `layer` on the exchange: with
+    TPU_MOE_RAGGED_A2A. Refuses the adaptive fused EP kernel and a layer the
+    exchange cannot serve (`admit_ragged_a2a`). Runs before the method
+    installs its weights."""
+    ragged_a2a = ragged_a2a_enabled()
+    if ragged_a2a:
+        _admit_quantized(layer, method)
     return ragged_a2a
 
 
@@ -162,8 +180,14 @@ def offer_unquantized(layer, method) -> bool:
 def prebuild(layer, method, *, activation: str, scaled: bool = True) -> None:
     """Arm ``layer`` (offered and admitted) for the exchange and build its ops
     at weight load (``prebuild_ragged_a2a_moe``); ``scaled=False``: unscaled
-    (bf16) experts."""
+    (bf16) experts. Logs once per method and expert dtype."""
     prebuild_ragged_a2a_moe(layer, activation=activation, scaled=scaled)
+    logger.info_once(
+        "Ragged A2A MoE takes %s layers: %s experts, %s",
+        type(method).__name__,
+        layer.w13_weight.dtype,
+        "scaled" if scaled else "unscaled",
+    )
 
 
 def forward(

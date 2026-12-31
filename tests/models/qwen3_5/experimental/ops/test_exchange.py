@@ -13,8 +13,10 @@
 # limitations under the License.
 """The exchange's entry points for the shared MoE call sites (`ops/exchange.py`,
 the module of `SharedFeatures.moe_exchange_module`): the NVFP4 method's
-admission and arming, the forward's padded routes and op arguments."""
+admission and arming, the FP8 method's admission, the arming log, the
+forward's padded routes and op arguments."""
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -167,6 +169,56 @@ def test_process_weights_ragged_a2a_wiring(monkeypatch, refusal):
     assert layer.w13_weight is not checkpoint_w13
     assert method._moe_exchange_forward is exchange.forward
     assert method.supports_internal_mk
+
+
+@pytest.mark.parametrize("case", ["on", "off", "adaptive"])
+def test_offer_fp8_admits_layers_with_ragged_a2a(monkeypatch, case):
+    """With TPU_MOE_RAGGED_A2A the FP8 method's layer is admitted
+    (`admit_ragged_a2a`) and taken; the adaptive fused EP kernel, which also
+    owns the EP exchange, refuses first; with TPU_MOE_RAGGED_A2A=0 no layer
+    is taken."""
+    monkeypatch.setenv("TPU_MOE_RAGGED_A2A", "0" if case == "off" else "1")
+    layer = object()
+    method = SimpleNamespace(_use_adaptive_fused_moe=case == "adaptive")
+    admitted = []
+    monkeypatch.setattr(
+        exchange, "admit_ragged_a2a", lambda *args: admitted.append(args)
+    )
+    if case == "adaptive":
+        with pytest.raises(
+            NotImplementedError, match="MOE_FUSED_EP_KERNEL_IMPL=adaptive"
+        ):
+            exchange.offer_fp8(layer, method)
+        assert admitted == []
+        return
+    assert exchange.offer_fp8(layer, method) is (case == "on")
+    assert admitted == ([(layer, method)] if case == "on" else [])
+
+
+@pytest.mark.parametrize("scaled", [True, False])
+def test_prebuild_logs_the_method_and_expert_dtype(monkeypatch, scaled):
+    """Arming a layer logs, once per method and expert dtype, which layers
+    the exchange takes."""
+    armed, logged = [], []
+    monkeypatch.setattr(
+        exchange,
+        "prebuild_ragged_a2a_moe",
+        lambda layer, **kwargs: armed.append(kwargs),
+    )
+    monkeypatch.setattr(
+        exchange.logger, "info_once", lambda msg, *args: logged.append(msg % args)
+    )
+
+    class VllmFp8MoEMethodTPU:
+        pass
+
+    layer = SimpleNamespace(w13_weight=torch.zeros(1, dtype=torch.float8_e4m3fn))
+    exchange.prebuild(layer, VllmFp8MoEMethodTPU(), activation="silu", scaled=scaled)
+    assert armed == [dict(activation="silu", scaled=scaled)]
+    assert logged == [
+        "Ragged A2A MoE takes VllmFp8MoEMethodTPU layers: torch.float8_e4m3fn "
+        f"experts, {'scaled' if scaled else 'unscaled'}"
+    ]
 
 
 @pytest.mark.parametrize("owner_combine", [False, True])
