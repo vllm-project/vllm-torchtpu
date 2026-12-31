@@ -65,7 +65,8 @@ _TILE = 128
 _FIELDS = kpool.RECORD_WORDS
 _FIELD_ROWS = 40  # _FIELDS rounded up to whole sublane tiles
 _WIDEN_ROWS = 256  # bf16 -> f32 rows per step
-# Decode rows per loop step: records merged, copies started.
+# Most decode rows per loop step (records merged, copies started); short steps
+# use fewer (one per 16 rows) to keep the kernel's code small.
 _MERGE_GROUP = 8
 _DECODE_UNROLL = 8
 # Segments with at least this many records are computed in dense tiles.
@@ -351,8 +352,9 @@ def _key_write_kernel(
             )
 
         def for_each(count, action):
-            """``action(c)`` for c < count, unrolled: short loop steps cost more
-            than their bodies."""
+            """``action(c)`` for c < count, unrolled by the step's width: short
+            loop steps cost more than their bodies, but code size bounds the
+            width of short steps."""
 
             def body(i, carry):
                 for u in range(unroll):
