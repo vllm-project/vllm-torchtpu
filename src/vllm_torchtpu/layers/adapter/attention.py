@@ -1853,13 +1853,9 @@ class PallasAttentionBackendImpl(AttentionImpl):
             )
 
     def runs_batched_rpa_schedule(self) -> bool:
-        """Whether forward runs the batched kernel in one pass, with no sliding
-        window and no KV kept whole over DCP, from the shared batched RPA
-        kernel package, so that the runner checks each step against the
-        kernel's schedule capacity, which it sizes with that package's
-        configs (a model directory's own package, batched_rpa_kernel_module,
-        is not checked). A layer on another kernel entry reads no other
-        attribute here."""
+        """Whether the runner checks this layer's steps against the schedule
+        capacity of the shared batched RPA package: one batched pass and no
+        sliding window. A layer on another kernel entry reads nothing else."""
         if self._kernel_entry is not _pallas_rpa_kernel_batched:
             return False
         other_kernel = (
