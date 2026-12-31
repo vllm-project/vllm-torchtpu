@@ -297,11 +297,11 @@ class DFlashProposer:
     bucketed_drafts = True
 
     # The token this proposer writes in place of a draft it doesn't want
-    # verified, which the runner verifies as no draft on the device and the
-    # host paths (`skipped_draft_token_id` in speculative_decoding_manager);
-    # None when it skips none. It must be final when `load_model` returns:
-    # the compiled draft extract takes it as a static argument, and the
-    # warm-up compiles only the value it reads then.
+    # verified, which the runner verifies as no draft
+    # (`drop_skipped_drafts` in speculative_decoding_manager); None when it
+    # skips none. It must be final when `load_model` returns: the compiled
+    # mapping takes it as a static argument, and the warm-up compiles only
+    # the value it reads then.
     skipped_draft_token_id: int | None = None
 
     # Whether load_model overwrites the draft's embed_tokens/lm_head with the

@@ -243,7 +243,7 @@ def test_try_forward_runs_first_and_can_take_the_forward():
 
 def test_sample_verify_chunk_can_own_the_chunk():
     owned = torch.zeros(2, 3)
-    runner = NS(model_hooks=_Recorder(owned=owned))
+    runner = NS(model_hooks=_Recorder(owned=owned), drafter=None)
     out = TPUModelRunner._sample_spec_verify_chunk(
         runner, torch.zeros(4, 8), NS(), None, NS(), 0, 2, False, None
     )

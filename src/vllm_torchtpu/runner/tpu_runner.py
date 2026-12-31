@@ -242,6 +242,8 @@ from vllm_torchtpu.runner.pcp.interleaved_sharding_plan import (
 from vllm_torchtpu.runner.speculative_decoding_manager import (
     SpecDecodeMetadata,
     SpeculativeDecodingManager,
+    compiled_skipped_drafts_to_invalid,
+    drop_skipped_drafts,
     skipped_draft_token_id,
 )
 from vllm_torchtpu.runner.stage_timing import RunnerStageTiming
@@ -5124,8 +5126,10 @@ class TPUModelRunner(GPUModelRunner):
                 and spec_decode_metadata is not None
                 and len(cur_input_indices) > 0
             ):
-                spec_decode_metadata.draft_token_ids = self._device_draft_token_ids(
-                    input_ids, spec_decode_metadata
+                spec_decode_metadata.draft_token_ids = compiled_extract_draft_token_ids(
+                    input_ids,
+                    spec_decode_metadata.final_logits_indices,
+                    spec_decode_metadata.target_logits_indices,
                 )
             elif (
                 spec_decode_metadata is not None
@@ -6183,6 +6187,7 @@ class TPUModelRunner(GPUModelRunner):
         may return (tokens, read_offsets).
         """
         mamba_indices, chunk_num_reqs, draft_chunk = chunk_context or (None, 0, None)
+        drop_skipped_drafts(self, md)
         owned = model_hooks(self).sample_verify_chunk(
             self,
             VerifyChunk(
@@ -8871,10 +8876,7 @@ class TPUModelRunner(GPUModelRunner):
                 extract, "async_spec_extract"
             ):
                 out = compiled_extract_draft_token_ids(
-                    zeros(num_tokens),
-                    zeros(logits_len),
-                    zeros(logits_len),
-                    skipped_draft_token_id(self),
+                    zeros(num_tokens), zeros(logits_len), zeros(logits_len)
                 )
                 synchronize_tensors(out)
             if (
@@ -9179,6 +9181,18 @@ class TPUModelRunner(GPUModelRunner):
             self._precompile_rejection_sampler()
         if self._greedy_head_owner is not None:
             self._precompile_top_token_verify_sweep()
+        self._precompile_skipped_drafts()
+
+    def _precompile_skipped_drafts(self) -> None:
+        """Warm `drop_skipped_drafts`' program at every verify logits length
+        when the drafter declares a skipped mark."""
+        skipped = skipped_draft_token_id(self)
+        if skipped is None:
+            return
+        with self._precompile_timed("skipped drafts"):
+            for length in self._verify_logits_paddings():
+                drafts = torch.zeros(length, dtype=torch.int32).to(self.device)
+                synchronize_tensors(compiled_skipped_drafts_to_invalid(drafts, skipped))
 
     def _precompile_top_token_verify_sweep(self) -> None:
         """The greedy verify path on greedy tokens (TPU_GREEDY_TOP_TOKENS) at
@@ -9923,19 +9937,6 @@ class TPUModelRunner(GPUModelRunner):
         self,
     ) -> tuple[list[tuple[int, int]], int]:
         return spec_warmup.adaptive_verification_warmup_plan(self)
-
-    def _device_draft_token_ids(
-        self, input_ids: torch.Tensor, spec_decode_metadata: SpecDecodeMetadata
-    ) -> torch.Tensor:
-        """The drafts the target verifies, read on the device from the
-        substituted `input_ids`. A draft that holds the drafter's skipped
-        mark (`skipped_draft_token_id`) reads as no draft."""
-        return compiled_extract_draft_token_ids(
-            input_ids,
-            spec_decode_metadata.final_logits_indices,
-            spec_decode_metadata.target_logits_indices,
-            skipped_draft_token_id(self),
-        )
 
     def _warmup_spec_batch(
         self,

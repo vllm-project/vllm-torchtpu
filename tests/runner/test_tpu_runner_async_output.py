@@ -25,6 +25,10 @@ from runner_output_test_utils import (
 from vllm.v1.outputs import LogprobsTensors, ModelRunnerOutput
 
 from vllm_torchtpu.runner.routed_experts import PendingRoutedExperts
+from vllm_torchtpu.runner.speculative_decoding_manager import (
+    compiled_skipped_drafts_to_invalid,
+    skipped_drafts_to_invalid,
+)
 from vllm_torchtpu.runner.tpu_runner import _spec_logprob_row_tokens
 from vllm_torchtpu.runner.tpu_runner_async_output import (
     INVALID_TOKEN_ID,
@@ -159,21 +163,14 @@ def test_extract_draft_token_ids(device, extract_draft_token_ids):
 
 @pytest.mark.tpu_test
 @pytest.mark.parametrize(
-    "extract_draft_token_ids",
-    [extract_draft_token_ids, compiled_extract_draft_token_ids],
+    "skipped_drafts_to_invalid",
+    [skipped_drafts_to_invalid, compiled_skipped_drafts_to_invalid],
     ids=["eager", "compiled"],
 )
-def test_extract_draft_token_ids_reads_skipped_drafts_as_none(
-    device, extract_draft_token_ids
-):
-    input_ids = torch.tensor([10, 7, 12, 7, 30, 31], dtype=torch.int32, device=device)
-    # Rows 5, 1, 2, 3, 0 of input_ids, so the gather goes through both indices.
-    logits_indices = torch.tensor([5, 1, 2, 3, 0], dtype=torch.int32, device=device)
-    target_logits_indices = torch.tensor([0, 1, 2, 3], dtype=torch.int32, device=device)
+def test_skipped_drafts_to_invalid(device, skipped_drafts_to_invalid):
+    drafts = torch.tensor([7, 12, 7, 10], dtype=torch.int32, device=device)
 
-    out = extract_draft_token_ids(
-        input_ids, logits_indices, target_logits_indices, skipped_id=7
-    )
+    out = skipped_drafts_to_invalid(drafts, 7)
 
     expected = torch.tensor([-1, 12, -1, 10], dtype=torch.int32)
     assert torch.equal(out.cpu(), expected)

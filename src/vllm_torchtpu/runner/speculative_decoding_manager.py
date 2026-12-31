@@ -20,6 +20,7 @@ import numpy as np
 import torch
 from vllm.v1.outputs import DraftTokenIds
 
+from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.layers.core.attention_metadata import stage_h2d_upload
 from vllm_torchtpu.runner.tpu_runner_async_output import INVALID_TOKEN_ID
 from vllm_torchtpu.runner.vllm_v1.spec_decode.ngram_proposer import NgramProposer
@@ -71,22 +72,45 @@ class SpecDecodeMetadata:
 
 def skipped_draft_token_id(runner: TPUModelRunner) -> int | None:
     """The token the runner's drafter writes in place of a draft it doesn't
-    want verified, or None. The runner verifies it as no draft (-1), on the
-    host path here and on the device path in `extract_draft_token_ids`. Only
-    a `DFlashProposer` declares one."""
+    want verified, or None. `drop_skipped_drafts` turns it into no draft
+    (-1). Only a `DFlashProposer` declares one."""
     drafter = runner.drafter
     if isinstance(drafter, DFlashProposer):
         return drafter.skipped_draft_token_id
     return None
 
 
-def _host_drafts(runner: TPUModelRunner, draft_token_ids: np.ndarray) -> np.ndarray:
-    """The drafts read from `input_ids_cpu`, with the drafter's skipped mark
-    as -1."""
+def skipped_drafts_to_invalid(drafts: torch.Tensor, skipped_id: int) -> torch.Tensor:
+    """``drafts`` with each ``skipped_id`` as -1, which the rejection samplers
+    read as no draft."""
+    return torch.where(drafts == skipped_id, INVALID_TOKEN_ID, drafts)
+
+
+# One program keyed on the drafts' length, warmed by
+# `TPUModelRunner._precompile_verify`.
+_skipped_drafts_to_invalid_tpu = tpu_compile(skipped_drafts_to_invalid)
+
+
+def compiled_skipped_drafts_to_invalid(
+    drafts: torch.Tensor, skipped_id: int
+) -> torch.Tensor:
+    """`skipped_drafts_to_invalid`, as one compiled program on TPU."""
+    fn = (
+        _skipped_drafts_to_invalid_tpu
+        if drafts.device.type == "tpu"
+        else skipped_drafts_to_invalid
+    )
+    return fn(drafts, skipped_id)
+
+
+def drop_skipped_drafts(runner: TPUModelRunner, md: SpecDecodeMetadata) -> None:
+    """Turn the drafter's skipped mark in ``md.draft_token_ids`` into -1.
+    The verify calls it once per chunk, before a model's verify hook, so
+    every draft source and every verify path see the same drafts."""
     skipped = skipped_draft_token_id(runner)
-    if skipped is None:
-        return draft_token_ids
-    return np.where(draft_token_ids == skipped, INVALID_TOKEN_ID, draft_token_ids)
+    if skipped is None or md.draft_token_ids is None:
+        return
+    md.draft_token_ids = compiled_skipped_drafts_to_invalid(md.draft_token_ids, skipped)
 
 
 class SpeculativeDecodingManager:
@@ -333,9 +357,7 @@ class SpeculativeDecodingManager:
             # draft_token_ids depends on this step's input_ids_cpu content —
             # always re-extracted and re-transferred.
             all_token_ids = self.runner.input_ids_cpu.numpy()
-            draft_token_ids = _host_drafts(
-                self.runner, all_token_ids[logits_indices[target_logits_indices + 1]]
-            )
+            draft_token_ids = all_token_ids[logits_indices[target_logits_indices + 1]]
             padded_draft_token_ids = np.zeros(padded_logits_length, dtype=np.int32)
             padded_draft_token_ids[: draft_token_ids.shape[0]] = draft_token_ids
             return SpecDecodeMetadata(
@@ -400,9 +422,7 @@ class SpeculativeDecodingManager:
 
         # Compute the draft token ids for validation.
         all_token_ids = self.runner.input_ids_cpu.numpy()
-        draft_token_ids = _host_drafts(
-            self.runner, all_token_ids[logits_indices[target_logits_indices + 1]]
-        )
+        draft_token_ids = all_token_ids[logits_indices[target_logits_indices + 1]]
 
         # Padding
         from vllm_torchtpu.runner.tpu_runner import _get_padded_token_len

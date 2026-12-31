@@ -45,9 +45,14 @@ keep them with the same meaning (a `DFlashProposer` keeps the same names but
 - `draft_chunks` (written by the runner): the per-chunk draft inputs of the
   step, set before the forward and cleared after the spec-decode warmup.
 
-The runner also reads `DFlashProposer.skipped_draft_token_id`: the token a
-DFlash replacement writes in place of a draft it doesn't want verified (None,
-the default, skips none). It must be final when `load_model` returns.
+The runner also reads two `DFlashProposer` attributes of a DFlash
+replacement:
+
+- `block_size`: the tokens of one draft block, which size the draft token
+  padding and the warm-up's draft-row buckets;
+- `skipped_draft_token_id`: the token it writes in place of a draft it
+  doesn't want verified (None, the default, skips none). It must be final
+  when `load_model` returns.
 """
 
 from __future__ import annotations
