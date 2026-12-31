@@ -8199,6 +8199,12 @@ class TPUModelRunner(GPUModelRunner):
         (``DirectCompiled``): a sampled step runs it every step, where Dynamo's
         per-call wrapper costs host time. The program reads no runner state.
         """
+        if torch.compiler.is_compiling():
+            # Inside another compiled program (the fused spec verify): trace
+            # the body into it rather than build the DirectCompiled in a trace.
+            return self._sample_from_logits(
+                logits, temperatures, u, top_k, top_p, all_greedy
+            )
         program = self.__dict__.get("_direct_sample_from_logits")
         if program is None:
             runner = self

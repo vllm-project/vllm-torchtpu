@@ -3229,7 +3229,9 @@ def test_build_padded_sampling_params_skips_unused_masks(
         ),
         top_p_cpu_tensor=torch.tensor([1.0, 1.0, 1.0 if no_top_p else 0.9]),
     )
-    runner = SimpleNamespace(input_batch=input_batch, vocab_size=vocab_size)
+    runner = SimpleNamespace(
+        input_batch=input_batch, vocab_size=vocab_size, _sampling_params_cache={}
+    )
     for name in ("_temperatures_all_one", "_ones_column", "_padded_sampling_params"):
         setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
     logits = torch.zeros((4, vocab_size), dtype=torch.bfloat16)
@@ -3259,9 +3261,12 @@ def test_build_padded_sampling_params_reuses_all_one_temperatures():
             no_top_p=True,
             temperature_cpu_tensor=temperatures,
             temperature_cpu=temperatures.numpy(),
+            top_k_cpu_tensor=torch.full((3,), 16, dtype=torch.int32),
+            top_p_cpu_tensor=torch.ones(3),
         ),
         vocab_size=16,
         _ones_columns={},
+        _sampling_params_cache={},
     )
     for name in ("_temperatures_all_one", "_ones_column", "_padded_sampling_params"):
         setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
@@ -3287,6 +3292,7 @@ def test_sample_bonus_and_reject_matches_separate_calls(masks, device):
     bonus token and running the rejection sampler as two programs."""
     runner = SimpleNamespace(rejection_sampler=RejectionSampler())
     runner._apply_temperature = TPUModelRunner._apply_temperature.__get__(runner)
+    runner._sample_from_logits = TPUModelRunner._sample_from_logits.__get__(runner)
     runner.sample_from_logits_func = TPUModelRunner.sample_from_logits.__get__(runner)
     gen = torch.Generator().manual_seed(3)
     num_reqs, num_tokens, vocab = 2, 6, 64
@@ -3338,6 +3344,7 @@ def test_gather_sample_and_reject_matches_gathered_rows(device):
     runner = SimpleNamespace(rejection_sampler=RejectionSampler())
     runner._apply_temperature = TPUModelRunner._apply_temperature.__get__(runner)
     for name in (
+        "_sample_from_logits",
         "sample_from_logits",
         "sample_bonus_and_reject",
         "spec_gather_bonus_and_target_logits",
@@ -3395,10 +3402,16 @@ def test_sample_spec_verify_random_gathered_rows_skip_the_gather_program():
     calls = []
     runner = SimpleNamespace(
         input_batch=SimpleNamespace(
-            temperature_cpu=np.ones(2, dtype=np.float32), no_top_k=True, no_top_p=True
+            temperature_cpu=np.ones(2, dtype=np.float32),
+            temperature_cpu_tensor=torch.ones(2),
+            top_k_cpu_tensor=torch.zeros(2, dtype=torch.int32),
+            top_p_cpu_tensor=torch.ones(2),
+            no_top_k=True,
+            no_top_p=True,
         ),
         vocab_size=16,
         _ones_columns={},
+        _sampling_params_cache={},
         speculative_config=SimpleNamespace(num_speculative_tokens=1),
         rejection_sampler=SimpleNamespace(),
         sample_bonus_and_reject=lambda *a, **kw: calls.append(("rows", a, kw)),
@@ -3592,11 +3605,17 @@ def test_padded_sampling_params_reuse_the_last_upload():
         vocab_size=100,
         input_batch=SimpleNamespace(
             temperature_cpu_tensor=temps,
+            temperature_cpu=temps.numpy(),
             top_k_cpu_tensor=torch.tensor([5, 100, 0], dtype=torch.int32),
             top_p_cpu_tensor=torch.tensor([0.9, 1.0, 1.0]),
+            no_top_k=False,
+            no_top_p=False,
         ),
         _sampling_params_cache={},
+        _ones_columns={},
     )
+    for name in ("_temperatures_all_one", "_ones_column", "_padded_sampling_params"):
+        setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
     logits = torch.zeros(4, 8)
     build = TPUModelRunner._build_padded_sampling_params
 
