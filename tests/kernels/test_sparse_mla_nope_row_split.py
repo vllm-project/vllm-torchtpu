@@ -256,6 +256,10 @@ def test_row_split_is_bitwise_the_head_split_on_tpu(tokens, live, rows_per_reque
         )
 
     split, heads = run(True), run(False)
+    # Rows past the live ones are padding either way: each split leaves the
+    # ones its attention grid does not reach holding the query, and the head
+    # split's 16-row batches reach a different set of them.
+    split, heads = split[:, :live], heads[:, :live]
     assert np.isfinite(heads.astype(np.float32)).all()
     np.testing.assert_array_equal(split.view(np.uint16), heads.view(np.uint16))
 
