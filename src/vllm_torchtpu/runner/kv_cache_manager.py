@@ -22,6 +22,7 @@ import copy
 import dataclasses
 import functools
 import math
+import sys
 from collections.abc import Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Protocol, cast
 
@@ -108,7 +109,6 @@ from vllm_torchtpu.layers.adapter.attention import (
     PallasMLAttentionBackend,
     VllmTPUDeepseekV32IndexerBackend,
 )
-from vllm_torchtpu.layers.adapter.dsv41_kv_cache import is_cache_for_ds_v41
 from vllm_torchtpu.layers.adapter.owned_kv_cache import TpuOwnedKVCache
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadataBuilder
 from vllm_torchtpu.logger import init_logger
@@ -130,6 +130,7 @@ from vllm_torchtpu.utils import synchronize_tensors
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
+    from vllm_torchtpu.models.deepseek_v41.kv_cache import DsV41KVCacheAllocator
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
     class _TpuKVCacheBackend(Protocol):
@@ -225,6 +226,21 @@ def is_cache_for_ds_v4(attn_module: AttentionLayerBase) -> bool:
             CompressorStateCache,
         ),
     )
+
+
+# TODO(#5335): Move is_cache_for_ds_v41 and KVCacheManager.ds_v41 behind
+# ModelHooks once model-owned KV-cache runner hooks (#4540) land on main.
+def is_cache_for_ds_v41(module: object) -> bool:
+    """Whether this module owns a DeepSeek-V4.1 word-pool KV cache.
+
+    Looks up the already-imported `models.deepseek_v41.kv_cache` module in
+    `sys.modules` so non-DSv4.1 models keep the model directory completely lazy
+    while preserving exact `isinstance` semantics.
+    """
+    kv_cache_mod = sys.modules.get("vllm_torchtpu.models.deepseek_v41.kv_cache")
+    if kv_cache_mod is None:
+        return False
+    return isinstance(module, kv_cache_mod.DsV41CacheLayer)
 
 
 def _mla_with_full_attention_only(layers: dict[str, AttentionLayerBase]) -> bool:
@@ -439,9 +455,9 @@ class KVCacheManager:
         self._pending_kv_caches: dict[str, LayerKVCache] | None = None
 
     @functools.cached_property
-    def ds_v41(self):
+    def ds_v41(self) -> DsV41KVCacheAllocator:
         # Lazy-import so non-DSv4.1 models do not eagerly load DSv4.1 Pallas kernels.
-        from vllm_torchtpu.runner.kv_cache_dsv41 import DsV41KVCacheAllocator
+        from vllm_torchtpu.models.deepseek_v41.kv_cache import DsV41KVCacheAllocator
 
         return DsV41KVCacheAllocator(self.runner)
 
