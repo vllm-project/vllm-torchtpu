@@ -19,7 +19,8 @@ context KV); the first token tile waits for and multiplies each chunk as it
 lands. A single tile of at most ``RESIDENT_WEIGHT_MAX_TOKENS`` rows with qr
 takes the whole weight as a VMEM input instead, which XLA stages ahead of the
 call, and multiplies the same chunks. Token tiles and outputs are
-double-buffered.
+double-buffered. ``QARopeConfig`` may also set a narrower first chunk
+(``first_chunk``) and Mosaic scheduling flags (``mosaic_flags``) per shape.
 No cache is written; the caller publishes the rotated SWA KV.
 """
 

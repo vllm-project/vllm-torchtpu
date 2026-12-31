@@ -217,7 +217,7 @@ def test_weight_chunks_do_not_change_values(tokens):
         )
 
 
-@pytest.mark.parametrize("tokens", [256, 512, 1024])
+@pytest.mark.parametrize("tokens", [256, 288, 512, 1024, 2048])
 def test_mosaic_flags_do_not_change_values(tokens):
     """The tuned entries' scheduling flags give the unflagged values."""
     _requires_tpu()

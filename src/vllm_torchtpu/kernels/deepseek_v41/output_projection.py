@@ -89,7 +89,8 @@ RINGS = Rings(GROUP_DEPTH, GROUP_DEPTH, WINDOW_DEPTH, B_ISSUE)
 # with 2-deep activations 133.4.
 LARGE_TILE = 512
 LARGE_RINGS = Rings(3, 2, 2, (6, 7))
-# Mosaic scheduling flags for large tiles: bit-identical output. v7, us per
+# Mosaic scheduling flags for every tile of more than MAX_TILE rows, a
+# remainder tile included: bit-identical output. v7, us per
 # call, without / with: T1024 103.27 / 102.65, T2048 204.23 / 202.35. At T16
 # they measured no faster (25.07 / 25.24). The names are the compiler's own
 # flags: re-measure after a libtpu upgrade.
