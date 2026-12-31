@@ -72,7 +72,11 @@ dependencies = [
     # per-config LIBTPU_INIT_ARGS additions under
     # scripts/vllm/benchmarking/configs/ were tuned against an earlier libtpu;
     # re-verify those runs when bumping.
-    "libtpu==0.0.50",
+    # A nightly (wheel URL in [tool.uv.sources]): with 0.0.50 the Qwen3.8
+    # decode profile's SparseCore MoE dispatch hangs in warmup at 16 EP members
+    # (DP16xTP4, 32 chips), as XLA puts sc_dispatch and its drain on different
+    # SparseCores; 0.0.56.dev20261229 keeps them on one.
+    "libtpu==0.0.56.dev20261229",
     # Ray 2.61.0 enables token authentication by default and triggeres failure
     # on pre-existing tests without token authentication. Pin the version while
     # proper fix is figured out.
@@ -324,7 +328,8 @@ include = ["vllm_torchtpu*"]
 # Default PyPI serves Linux x86_64 wheels of torch and torchvision built with
 # CUDA, which pulls gigabytes of unnecessary nvidia-* runtime dependencies onto
 # TPU hosts. Pin them to the official PyTorch CPU index while resolving all
-# other packages (including torch-tpu, libtpu, and tpu-sync-torch) from PyPI.
+# other packages (including torch-tpu and tpu-sync-torch) from PyPI. libtpu is
+# a nightly wheel, which PyPI does not host.
 [[tool.uv.index]]
 name = "pytorch-cpu"
 url = "https://download.pytorch.org/whl/cpu"
@@ -334,3 +339,4 @@ explicit = true
 torch = { index = "pytorch-cpu" }
 torchvision = { index = "pytorch-cpu" }
 torchaudio = { index = "pytorch-cpu" }
+libtpu = { url = "https://storage.googleapis.com/libtpu-nightly-releases/wheels/libtpu/libtpu-0.0.56.dev20261229-cp312-abi3-manylinux_2_31_x86_64.whl" }
