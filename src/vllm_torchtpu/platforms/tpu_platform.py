@@ -1278,6 +1278,7 @@ class TpuPlatform(Platform):
         for key in (
             additional_config_flags.DENSE_SEQUENCE_PARALLEL_KEY,
             additional_config_flags.FUSED_RMSNORM_FP8_KEY,
+            additional_config_flags.FUSED_GATED_MLP_FP8_KEY,
             additional_config_flags.SEQUENCE_PARALLEL_PREFILL_KEY,
             additional_config_flags.SEQUENCE_PARALLEL_VISION_KEY,
             additional_config_flags.MOE_REMOTE_SCATTER_KEY,
