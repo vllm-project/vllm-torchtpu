@@ -70,6 +70,12 @@ _PATCH_FLAG = "_tpu_kv_decode_fast_path_patch"
 # Per-KVCacheManager state, in the instance __dict__; None turns the fast
 # path off for that manager.
 _STATE = "_tpu_kv_decode_fast_path"
+# KVCacheManager.free wrappers installed earlier in the engine-core stage
+# that do not alter block-allocation or caching invariants during decode.
+_ALLOWED_FREE_WRAPPERS = (
+    "_tpu_internal_dcp_fine_prefix_patch",
+    "_tpu_qsa_seq_tail_patch",
+)
 
 # sha1 prefix of the dedented source of each function whose behaviour the
 # thresholds encode (vLLM v0.34.0 and this package's patches). A mismatch
@@ -206,18 +212,16 @@ class _Groups:
         "partial_hits",
         "pool",
         "tail_mode",
-        "retention",
         "plans",
     )
     attention: list[Any]
-    state: list[Any]
+    state: list[tuple[Any, bool]]
     rings: list[Any]
     hash_block_size: int
     scheduler_block_size: int
     partial_hits: bool
     pool: Any
     tail_mode: str
-    retention: bool
     plans: dict[str, Any]
 
 
@@ -255,7 +259,7 @@ def _build_state(kv_cache_manager):
                 reason = "Mamba prefill checkpoint blocks"
             elif manager.block_size != coordinator.hash_block_size:
                 reason = "Mamba block larger than the hash block"
-            groups.state.append(manager)
+            groups.state.append((manager, kind is RetainedCheckpointMambaManager))
         elif kind is CircularBufferManager:
             groups.rings.append(manager)
         else:
@@ -277,9 +281,6 @@ def _build_state(kv_cache_manager):
         groups.tail_mode = "none"
     else:
         groups.tail_mode = "call"
-    groups.retention = any(
-        type(m) is RetainedCheckpointMambaManager for m in groups.state
-    )
     groups.plans = {}
     return groups
 
@@ -361,7 +362,7 @@ def _plan(groups: _Groups, request):
                 request.block_hashes[num_hash_blocks - 1], manager.kv_cache_group_id
             )
             tails.append((key, block, block.block_id))
-    for manager in groups.state:
+    for manager, is_retained in groups.state:
         blocks = manager.req_to_blocks.get(request_id)
         if (
             not blocks
@@ -374,13 +375,8 @@ def _plan(groups: _Groups, request):
             )
         ):
             return None
-        if (
-            groups.retention
-            and hasattr(manager, "_own_checkpoints")
-            and (
-                not manager._pins_checkpoints
-                or request_id not in manager._own_checkpoints
-            )
+        if is_retained and (
+            not manager._pins_checkpoints or request_id not in manager._own_checkpoints
         ):
             return None
         block_size = manager.block_size
@@ -450,6 +446,17 @@ def _refresh(groups: _Groups, request) -> None:
         groups.plans[request.request_id] = plan
 
 
+def _has_unknown_wrapper(name: str, fn) -> bool:
+    cur = fn
+    while hasattr(cur, "__wrapped__"):
+        if name != "free" or not any(
+            getattr(cur, flag, False) for flag in _ALLOWED_FREE_WRAPPERS
+        ):
+            return True
+        cur = cur.__wrapped__
+    return False
+
+
 def patch_kv_decode_fast_path() -> None:
     if not envs.VLLM_TPU_KV_DECODE_FAST_PATH:
         return
@@ -460,9 +467,7 @@ def patch_kv_decode_fast_path() -> None:
         return
     for name in ("allocate_slots", "cache_blocks", "free", "pop_blocks_for_free"):
         fn = KVCacheManager.__dict__[name]
-        if hasattr(fn, "__wrapped__") and not (
-            name == "free" and getattr(fn, "_tpu_qsa_seq_tail_patch", False)
-        ):
+        if _has_unknown_wrapper(name, fn):
             logger.warning(
                 "KV decode fast path not installed: KVCacheManager.%s is wrapped.",
                 name,

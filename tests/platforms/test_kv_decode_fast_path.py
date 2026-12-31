@@ -32,13 +32,18 @@ from model_features_test_utils import turn_on
 from vllm.distributed.aux_output_connector.connector import (
     AuxOutputSchedulerConnector,
 )
+from vllm.v1.core import kv_cache_utils
 from vllm.v1.core.block_pool import BlockPool
-from vllm.v1.core.kv_cache_coordinator import KVCacheCoordinator
+from vllm.v1.core.kv_cache_coordinator import (
+    HybridKVCacheCoordinator,
+    KVCacheCoordinator,
+)
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.kv_cache_interface import FullAttentionSpec
 from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 
 from tests.platforms import kv_decode_replay as replay
+from vllm_torchtpu.core import internal_dcp_fine_prefix
 from vllm_torchtpu.core import kv_decode_fast_path as fast_path
 from vllm_torchtpu.core import mamba_checkpoint_retention as mcr
 
@@ -51,6 +56,8 @@ _PATCHED = (
     (BlockPool, "get_cached_block"),
     (KVCacheManager, "new_step_starts"),
     (AuxOutputSchedulerConnector, "_gpu_cached"),
+    (kv_cache_utils, "resolve_cache_hit_alignment_tokens"),
+    (HybridKVCacheCoordinator, "__init__"),
     (KVCacheCoordinator, "free"),
     (KVCacheCoordinator, "pop_blocks_for_free"),
     (KVCacheManager, "allocate_slots"),
@@ -63,15 +70,17 @@ _PATCHED = (
 
 @pytest.fixture(
     params=[
-        pytest.param(mcr.OFF, id="retention_off"),
-        pytest.param(mcr.OWN, id="retention_on"),
-        pytest.param(mcr.OWN_AND_HIT, id="pin_hit"),
+        pytest.param((mcr.OFF, False), id="retention_off"),
+        pytest.param((mcr.OWN, False), id="retention_on"),
+        pytest.param((mcr.OWN_AND_HIT, False), id="pin_hit"),
+        pytest.param((mcr.OWN, True), id="partial_hits"),
     ]
 )
 def served_patches(request, monkeypatch):
     """The engine core's KV patches as served, plus the fast path."""
     import vllm_torchtpu
 
+    retention_mode, partial_hits = request.param
     for owner, name in _PATCHED:
         cur = getattr(owner, name, False)
         monkeypatch.setattr(
@@ -80,7 +89,12 @@ def served_patches(request, monkeypatch):
             inspect.unwrap(cur) if callable(cur) else cur,
             raising=False,
         )
-    turn_on(monkeypatch, mamba_checkpoint_retention=request.param)
+    monkeypatch.setattr(internal_dcp_fine_prefix, "_installed", False)
+    turn_on(
+        monkeypatch,
+        mamba_checkpoint_retention=retention_mode,
+        internal_dcp_fine_prefix=partial_hits,
+    )
     KVCacheSpecRegistry.get_manager_class(
         FullAttentionSpec(
             block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
@@ -88,11 +102,13 @@ def served_patches(request, monkeypatch):
     )
     mcr.register_retained_checkpoint_mamba_spec()
     monkeypatch.setenv("VLLM_TPU_KV_DECODE_FAST_PATH", "1")
+    internal_dcp_fine_prefix.patch_internal_dcp_fine_prefix_hits()
     vllm_torchtpu._patch_vllm_same_step_prefix_hits()
     mcr.patch_mamba_checkpoint_free_order()
     assert fast_path.check_fingerprints() == []
     fast_path.patch_kv_decode_fast_path()
     assert getattr(KVCacheManager.allocate_slots, fast_path._PATCH_FLAG, False)
+    return partial_hits
 
 
 def _count_coordinator_calls(manager) -> dict:
@@ -123,7 +139,9 @@ def test_fast_path_replay_matches_upstream_every_step(
     served_patches, monkeypatch, seed, max_num_seqs, num_blocks, steps
 ):
     config, scheduler_block, hash_block = replay.served_kv_cache_config(
-        monkeypatch, num_blocks
+        monkeypatch,
+        num_blocks,
+        cache_hit_alignment_tokens=512 if served_patches else None,
     )
     worlds = []
     for enabled in (True, False):
@@ -139,7 +157,9 @@ def test_fast_path_replay_matches_upstream_every_step(
         )
         worlds.append((world, _count_coordinator_calls(manager)))
     (fast, fast_calls), (base, base_calls) = worlds
-    assert fast_path._state(fast.kv) is not None
+    state = fast_path._state(fast.kv)
+    assert state is not None
+    assert state.partial_hits is served_patches
     for step in range(steps):
         fast.step()
         base.step()
@@ -268,7 +288,9 @@ def test_fast_path_single_token_steps_match_at_every_boundary(
     from vllm.v1.request import Request, RequestStatus
 
     config, scheduler_block, hash_block = replay.served_kv_cache_config(
-        monkeypatch, 4_000
+        monkeypatch,
+        4_000,
+        cache_hit_alignment_tokens=512 if served_patches else None,
     )
     init_none_hash(sha256)
     hasher = get_request_block_hasher(hash_block, sha256)
@@ -287,6 +309,9 @@ def test_fast_path_single_token_steps_match_at_every_boundary(
                 block_hasher=hasher,
             )
         )
+    state = fast_path._state(managers[0])
+    assert state is not None
+    assert state.partial_hits is served_patches
     counts = _count_coordinator_calls(managers[0])
 
     def check(where):
@@ -398,3 +423,155 @@ def test_pop_blocks_for_free_and_remove_skipped_blocks_invalidate_plan(
     blocks_base = managers[1].pop_blocks_for_free(requests[1])
     assert "r" not in state.plans
     assert [b.block_id for b in blocks_fast] == [b.block_id for b in blocks_base]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "non_hybrid_coordinator",
+        "caching_disabled",
+        "use_eagle",
+        "mamba_mode_all",
+        "mamba_prefill_checkpoints",
+        "mamba_block_larger_than_hash",
+        "unsupported_manager_type",
+    ],
+)
+def test_build_state_rejects_unsupported_managers_and_delegates_to_upstream(
+    monkeypatch, case
+):
+    """Every fail-closed gate in _build_state disables the fast path cleanly."""
+    from vllm import SamplingParams
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+    from vllm.v1.kv_cache_interface import (
+        KVCacheConfig,
+        KVCacheGroupSpec,
+        MambaSpec,
+        SlidingWindowSpec,
+    )
+    from vllm.v1.request import Request, RequestStatus
+
+    for owner, name in _PATCHED:
+        cur = getattr(owner, name, False)
+        monkeypatch.setattr(
+            owner,
+            name,
+            inspect.unwrap(cur) if callable(cur) else cur,
+            raising=False,
+        )
+    monkeypatch.setenv("VLLM_TPU_KV_DECODE_FAST_PATH", "1")
+    fast_path.patch_kv_decode_fast_path()
+    assert getattr(KVCacheManager.allocate_slots, fast_path._PATCH_FLAG, False)
+
+    page_bytes = 64 * 1 * 64 * 2
+    attn_spec = FullAttentionSpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=64,
+        dtype=torch.float16,
+        page_size_padded=page_bytes,
+    )
+    mamba_align = MambaSpec(
+        block_size=16,
+        shapes=((1, 64),),
+        dtypes=(torch.float32,),
+        mamba_cache_mode="align",
+        page_size_padded=page_bytes,
+    )
+    scheduler_block = 16
+    hash_block = 16
+    enable_caching = True
+    use_eagle = False
+    if case == "non_hybrid_coordinator":
+        groups = [KVCacheGroupSpec(["attn"], attn_spec)]
+    elif case == "caching_disabled":
+        groups = [
+            KVCacheGroupSpec(["attn"], attn_spec),
+            KVCacheGroupSpec(["mamba"], mamba_align),
+        ]
+        enable_caching = False
+    elif case == "use_eagle":
+        groups = [
+            KVCacheGroupSpec(["attn"], attn_spec),
+            KVCacheGroupSpec(["mamba"], mamba_align),
+        ]
+        use_eagle = True
+    elif case in ("mamba_mode_all", "mamba_prefill_checkpoints"):
+        groups = [
+            KVCacheGroupSpec(["attn"], attn_spec),
+            KVCacheGroupSpec(["mamba"], mamba_align),
+        ]
+    elif case == "mamba_block_larger_than_hash":
+        attn_32 = FullAttentionSpec(
+            block_size=32,
+            num_kv_heads=1,
+            head_size=64,
+            dtype=torch.float16,
+            page_size_padded=page_bytes,
+        )
+        mamba_32 = MambaSpec(
+            block_size=32,
+            shapes=((1, 64),),
+            dtypes=(torch.float32,),
+            mamba_cache_mode="align",
+            page_size_padded=page_bytes,
+        )
+        groups = [
+            KVCacheGroupSpec(["attn"], attn_32),
+            KVCacheGroupSpec(["mamba"], mamba_32),
+        ]
+        scheduler_block = 32
+        hash_block = 16
+    elif case == "unsupported_manager_type":
+        swa_spec = SlidingWindowSpec(
+            block_size=16,
+            num_kv_heads=1,
+            head_size=64,
+            dtype=torch.float16,
+            sliding_window=32,
+            page_size_padded=page_bytes,
+        )
+        groups = [
+            KVCacheGroupSpec(["attn"], attn_spec),
+            KVCacheGroupSpec(["swa"], swa_spec),
+        ]
+    else:
+        raise AssertionError(case)
+
+    config = KVCacheConfig(
+        num_blocks=64,
+        kv_cache_tensors=[],
+        kv_cache_groups=groups,
+        prefix_cache_retention_interval=0,
+    )
+    manager = KVCacheManager(
+        kv_cache_config=config,
+        max_model_len=1024,
+        scheduler_block_size=scheduler_block,
+        hash_block_size=hash_block,
+        enable_caching=enable_caching,
+        use_eagle=use_eagle,
+    )
+    if case == "mamba_mode_all":
+        manager.coordinator.single_type_managers[1].mamba_cache_mode = "all"
+    elif case == "mamba_prefill_checkpoints":
+        manager.coordinator.single_type_managers[1].has_prefill_checkpoint_blocks = True
+
+    assert fast_path._state(manager) is None
+    init_none_hash(sha256)
+    req = Request(
+        "r",
+        list(range(20)),
+        SamplingParams(max_tokens=8),
+        None,
+        block_hasher=get_request_block_hasher(hash_block, sha256),
+    )
+    blocks = manager.allocate_slots(req, 20)
+    assert blocks is not None
+    req.num_computed_tokens = 20
+    req.status = RequestStatus.RUNNING
+    req.append_output_token_ids(100)
+    manager.cache_blocks(req, req.num_computed_tokens)
+    assert manager.allocate_slots(req, 1) is not None
+    manager.free(req)

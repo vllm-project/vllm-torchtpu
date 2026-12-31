@@ -28,6 +28,7 @@ logger = init_logger(__name__)
 # Coordinators whose partial hash hits this module turned on.
 _enabled_coordinators: "weakref.WeakSet" = weakref.WeakSet()
 _installed = False
+_FREE_PATCH_FLAG = "_tpu_internal_dcp_fine_prefix_patch"
 
 
 def _fine_prefix_applies(
@@ -179,6 +180,7 @@ def patch_internal_dcp_fine_prefix_hits() -> None:
             _register_sequence_tail_entries(coordinator, request, FullAttentionManager)
         return original_free(self, request)
 
+    setattr(free, _FREE_PATCH_FLAG, True)
     KVCacheManager.free = free
     _installed = True
     logger.info("Applied TPU patch: internal DCP hash-unit prefix hits.")

@@ -48,7 +48,11 @@ NUM_SPEC = 3
 ACCEPT_WEIGHTS = (0.25, 0.3, 0.3, 0.15)
 
 
-def served_kv_cache_config(monkeypatch, num_blocks: int):
+def served_kv_cache_config(
+    monkeypatch,
+    num_blocks: int,
+    cache_hit_alignment_tokens: int | None = None,
+):
     """Returns (scheduler KVCacheConfig, scheduler block, hash block)."""
     from vllm.v1.kv_cache_interface import (
         CircularBufferSpec,
@@ -101,11 +105,15 @@ def served_kv_cache_config(monkeypatch, num_blocks: int):
         + [KVCacheGroupSpec([f"ring_{i}"], ring_spec) for i in range(13)]
         + [KVCacheGroupSpec(["draft_main"], packed_attn_spec)]
     )
+    config_kwargs = {}
+    if cache_hit_alignment_tokens is not None:
+        config_kwargs["cache_hit_alignment_tokens"] = cache_hit_alignment_tokens
     config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[],
         kv_cache_groups=groups,
         prefix_cache_retention_interval=0,
+        **config_kwargs,
     )
     sizes = [g.kv_cache_spec.block_size for g in config.kv_cache_groups]
     assert sizes == SERVED_GROUP_SIZES, sizes
