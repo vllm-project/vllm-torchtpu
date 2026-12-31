@@ -82,10 +82,12 @@ def test_pairs_match_replicated(rows, staged):
     paired = functools.partial(csa2_adapter._project_out_pairs, pairs=pairs)
     if staged:
         got = run(paired, x, *weights, rank, heads)
-        # The head is read: the mate's columns in its place show.
+        # The head is read at these rows: the mate's columns in its place show.
         wrong = run(paired, x, *weights, rank, pair_heads(1 - ids[:, 1]))
-        if rows <= output_projection.PAIR_MAX_ROWS:  # the paired kernel ran
+        if rows <= output_projection.PAIR_HEAD_MAX_ROWS:
             assert np.any(np.asarray(wrong) != np.asarray(want))
+        else:  # the head is ignored: it streams the right columns itself
+            np.testing.assert_array_equal(np.asarray(wrong), np.asarray(want))
     else:
 
         def streamed(x, wa, sa, wb, sb, rank):

@@ -760,6 +760,11 @@ PAIR_COLLECTIVE_ID = 3
 # XLA copies in ahead of the call (during csa2, which leaves HBM idle), so
 # the call streams that much less.
 PAIR_HEAD_GROUPS = 2
+# Rows per core up to which a call reads ``wa_head``. In the 32-row decode and
+# 40-row DSpark draft programs XLA issues the head's copy right before the call
+# (3.5 us exposed per layer, served c32 profile), more than the head saves the
+# call; at 16 rows the copy runs during csa2.
+PAIR_HEAD_MAX_ROWS = 16
 
 
 def pair_head_columns(half: int, features: int = 8192, groups: int = 8):
@@ -1095,10 +1100,13 @@ def fused_output_projection_pair(
     indexes; ``pairs[r]`` is (mesh index r's chip-mate, r's half), and the two
     cores of a pair hold the same weights. ``wa_head``, if
     given, is this core's half's first wo_a groups, read from VMEM (XLA copies
-    it in ahead of the call) instead of streamed."""
+    it in ahead of the call) instead of streamed in calls of up to
+    PAIR_HEAD_MAX_ROWS rows; larger calls ignore it and stream them."""
     if not is_pair_supported(x, wa, sa, wb, sb):
         raise ValueError("Paired output projection requires qualified v7 inputs")
     tokens, heads, head_dim = x.shape
+    if tokens > PAIR_HEAD_MAX_ROWS:
+        wa_head = None
     reduction, features = wa.shape
     k, n = wb.shape
     groups = heads // HEADS_PER_GROUP // 2
