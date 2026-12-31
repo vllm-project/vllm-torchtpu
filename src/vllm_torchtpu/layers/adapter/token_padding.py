@@ -32,6 +32,9 @@ class TokenPaddingState:
     # step and TP rank r owns rows [r * n, (r + 1) * n) of it.
     sequence_parallel_rank: torch.Tensor | None = None
     sequence_parallel_size: int = 1
+    # The (valid, padded) rows the device tensors hold: a step with the same
+    # rows as the last one skips the host-to-device copies.
+    _rows: tuple[int, int] | None = None
 
     @classmethod
     def create(
@@ -67,6 +70,9 @@ class TokenPaddingState:
 
     def update(self, local_valid_tokens: int, local_padded_tokens: int) -> None:
         """Write this rank's token padding mask (and valid count if enabled)."""
+        if self._rows == (local_valid_tokens, local_padded_tokens):
+            return
+        self._rows = (local_valid_tokens, local_padded_tokens)
         host = torch.zeros(self.local_padding_mask.shape[0], dtype=torch.bool)
         host[local_valid_tokens:local_padded_tokens] = True
         # Synchronous copy since the host tensor is temporary.

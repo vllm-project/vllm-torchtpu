@@ -33,6 +33,29 @@ def test_local_suffix_update():
     assert mask.get_local_padding_mask(8).sum().item() == 0
 
 
+def test_update_with_unchanged_rows_skips_the_copy(monkeypatch):
+    state = TokenPaddingState(
+        local_padding_mask=torch.zeros(8, dtype=torch.bool),
+        local_valid_tokens=torch.zeros(1, dtype=torch.int32),
+    )
+    copies = []
+    real_copy = torch.Tensor.copy_
+
+    def counted(self, src, *args, **kwargs):
+        copies.append(self.shape)
+        return real_copy(self, src, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "copy_", counted)
+    state.update(3, 8)
+    assert len(copies) == 2  # mask and valid count
+    state.update(3, 8)
+    assert len(copies) == 2
+    state.update(4, 8)
+    assert len(copies) == 4
+    assert state.get_local_padding_mask(8).tolist() == [False] * 4 + [True] * 4
+    assert state.local_valid_tokens.tolist() == [4]
+
+
 def test_dummy_batch_is_all_padding():
     state = TokenPaddingState(local_padding_mask=torch.zeros(8, dtype=torch.bool))
     state.update(0, 6)
