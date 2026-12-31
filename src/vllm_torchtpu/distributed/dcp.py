@@ -286,7 +286,7 @@ def _patch_vllm_gqa_dcp_limit() -> None:
 
 
 class _KVReplicaCPGroup:
-    """Lightweight GroupCoordinator-compatible wrapper for a KV-head replica subgroup."""
+    """GroupCoordinator-compatible wrapper for a KV-head replica subgroup."""
 
     def __init__(self, device_group: Any, ranks: tuple[int, ...], rank_in_group: int):
         self.device_group = device_group
