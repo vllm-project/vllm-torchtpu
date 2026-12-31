@@ -338,6 +338,7 @@ def substitution_runner(device, k):
     runner._last_sequence_layout_plan = None
     runner.pcp_manager = None
     runner._fast_token_substitution = False
+    runner._h2d_reuse = {}
     return runner
 
 

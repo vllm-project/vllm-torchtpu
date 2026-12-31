@@ -4502,8 +4502,12 @@ def test_precompile_substitute_placeholder_token_matches_2d_sampled_tokens(monke
         device=torch.device("cpu"),
         _fast_token_substitution=False,
         _update_num_xla_graphs=lambda _name: None,
+        _h2d_reuse={},
     )
     runner._precompile_timed = TPUModelRunner._precompile_timed.__get__(runner)
+    runner._upload_unless_unchanged = TPUModelRunner._upload_unless_unchanged.__get__(
+        runner
+    )
 
     with torch.enable_grad():
         TPUModelRunner._precompile_substitute_placeholder_token(runner)

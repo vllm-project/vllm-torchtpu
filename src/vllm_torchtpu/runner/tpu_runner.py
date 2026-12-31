@@ -2925,12 +2925,15 @@ class TPUModelRunner(GPUModelRunner):
                 constant_values=-1,
             )
 
-            cur_input_indices = torch.from_numpy(
-                padded_token_in_tpu_cur_input_indices
-            ).to(self.device, non_blocking=True)
-            pre_next_tokens_indices = torch.from_numpy(
-                padded_token_in_tpu_pre_next_tokens_indices
-            ).to(self.device, non_blocking=True)
+            # Steady decode repeats these indices step after step.
+            cur_input_indices = self._upload_unless_unchanged(
+                "subst_cur_input_indices",
+                torch.from_numpy(padded_token_in_tpu_cur_input_indices),
+            )
+            pre_next_tokens_indices = self._upload_unless_unchanged(
+                "subst_pre_next_tokens_indices",
+                torch.from_numpy(padded_token_in_tpu_pre_next_tokens_indices),
+            )
 
         return _substitute_placeholder_token(
             input_ids,
