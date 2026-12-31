@@ -1447,10 +1447,9 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
             != 1
         ):
             return []
-        # The runner's specs: each layer's own `get_kv_cache_spec` (or
-        # `get_kv_cache_config` on newer vLLM), normalized to the TPU page
-        # geometry (`KVCacheManager.get_kv_cache_spec`), so the export groups
-        # the layers exactly as serving does.
+        # The runner's specs: each layer's own `get_kv_cache_config`, normalized
+        # to the TPU page geometry (`KVCacheManager.get_kv_cache_spec`), so the
+        # export groups the layers exactly as serving does.
         from vllm.config import set_current_vllm_config
 
         specs: dict[str, Any] = {}

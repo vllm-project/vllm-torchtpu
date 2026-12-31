@@ -44,8 +44,8 @@ dependencies = [
     # pre-releases, so it needs no registry source below. Currently published
     # for x86_64 only.
     "tpu-sync-torch==0.1.2.dev20261215081910; platform_machine == 'x86_64'",
-    # Imported directly by qwen4_exp/, so declared here rather than leaned on
-    # as a vLLM transitive.
+    # Imported directly by src/vllm_torchtpu/models/vllm/qwen3_vl_patch.py and
+    # qwen4_exp/, so declared here rather than leaned on as a vLLM transitive.
     #
     # * >=5.18: qwen4_exp/ takes Qwen4ExpTextConfig from transformers, which
     #   relabels full_attention layers to indexed_attention from v5.18 on

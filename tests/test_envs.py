@@ -35,6 +35,7 @@ _REMOVED_ENV_VARS = (
     "TPU_MOE_TOPK_WEIGHTS_FLOAT32",
     "TPU_MOE_PACKED_DISPATCH",
     "USE_TPU_PCP_MANAGER",
+    "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP",
 )
 
 
@@ -74,12 +75,8 @@ def test_startup_rejects_the_removed_knob(monkeypatch, vllm_config, value):
 @patch("vllm_torchtpu.patch_registry.apply")
 @patch("vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env")
 def test_startup_accepts_the_knob_unset(
-    mock_prepare_env, mock_apply_patches, monkeypatch, vllm_config
+    mock_prepare_env, mock_apply_patches, vllm_config
 ):
-    monkeypatch.delenv(REMOVED, raising=False)
-    monkeypatch.delenv("USE_TPU_PCP_MANAGER", raising=False)
-    monkeypatch.delenv("VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP", raising=False)
-
     TpuPlatform.check_and_update_config(vllm_config)
 
 
@@ -109,9 +106,6 @@ def test_startup_rejects_use_tpu_pcp_manager_env(monkeypatch, vllm_config, value
 @pytest.mark.parametrize("value", ["1", "0", ""])
 def test_startup_rejects_disable_eagle_block_drop_env(monkeypatch, vllm_config, value):
     """Lookahead block hashing replaced EAGLE block drop; naming the old knob fails."""
-    monkeypatch.delenv(REMOVED, raising=False)
-    monkeypatch.delenv("TPU_MOE_TOPK_WEIGHTS_FLOAT32", raising=False)
-    monkeypatch.delenv("USE_TPU_PCP_MANAGER", raising=False)
     monkeypatch.setenv("VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP", value)
 
     with pytest.raises(

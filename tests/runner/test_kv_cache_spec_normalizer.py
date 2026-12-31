@@ -251,7 +251,10 @@ def test_compresses_rows_distinguishes_sliding_window_and_full_attention_configs
     )
     assert isinstance(normalized["sw"], KVCacheLayerConfig)
     assert normalized["sw"].manager_config.manager_cls is SlidingWindowManager
-    assert normalized["sw"].spec.page_size_padded == 16384
+    expected_sw_page = PallasAttentionBackend.get_kv_cache_page_size_bytes(
+        16, 2, 128, torch.bfloat16
+    )
+    assert normalized["sw"].spec.page_size_padded == expected_sw_page
 
     compressed_fa_entry = FullAttentionManager.layer_config(
         AttentionSpec(

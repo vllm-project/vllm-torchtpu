@@ -408,9 +408,9 @@ class CompressStoreTest(jtu.JaxTestCase):
 
         if poisoned_state_tokens:
             # A prefix hit leaves the state of the tokens before it as
-            # whatever the reused pages hold (RunLocalStateSpec does not cache
-            # it). Fill those rows with NaN bytes: a kernel that reads them,
-            # even under a zero mask, changes the output.
+            # whatever the reused pages hold (run-local rebuilt-by-replay
+            # state is not cached). Fill those rows with NaN bytes: a kernel
+            # that reads them, even under a zero mask, changes the output.
             assert separate_state, "only the HCA state is not prefix-cached"
             rows = np.concatenate(
                 [

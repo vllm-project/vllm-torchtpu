@@ -82,21 +82,14 @@ class DsV4KVCacheAllocator:
         return base + ".k_cache" if base.endswith(".indexer") else base
 
     @staticmethod
-    def _is_ds_v4_swa_layer(
-        layer_name: str, spec: KVCacheSpec, group: KVCacheGroupEntry | None = None
-    ) -> bool:
+    def _is_ds_v4_swa_layer(layer_name: str, group: KVCacheGroupEntry) -> bool:
         """A DSv4 sliding-window cache (not a compressor state cache).
 
         On vLLM v0.35+, `group`'s manager policy identifies sliding-window
         caches while the `"swa_cache"` name separates them from compressor
         state caches.
         """
-        del spec
-        return (
-            "swa_cache" in layer_name
-            and group is not None
-            and is_sliding_window_entry(group)
-        )
+        return "swa_cache" in layer_name and is_sliding_window_entry(group)
 
     def _classify_ds_v4_layers(
         self,
@@ -123,7 +116,7 @@ class DsV4KVCacheAllocator:
                 spec = per_layer_spec(layer_name)
                 if layer_name.endswith(self._DS_V4_STATE_CACHE_SUFFIX):
                     state_layer_names.append(layer_name)
-                elif self._is_ds_v4_swa_layer(layer_name, spec, group):
+                elif self._is_ds_v4_swa_layer(layer_name, group):
                     swa_in_group.append(layer_name)
                 elif isinstance(spec, MLAAttentionSpec):
                     mla_layer_names.append(layer_name)

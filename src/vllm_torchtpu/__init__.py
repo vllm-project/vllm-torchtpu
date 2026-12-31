@@ -1002,7 +1002,7 @@ def _patch_vllm_offload_all_ranks_kv_bytes() -> None:
             kv_cache_configs = original_get_kv_cache_configs(
                 vllm_config, layer_configs, *args, **kwargs
             )
-            for cfg, worker_layers in zip(kv_cache_configs, raw_layers):
+            for cfg, worker_layers in zip(kv_cache_configs, raw_layers, strict=True):
                 attach_draft_kv_layer_names(cfg, worker_layers)
             return kv_cache_configs
 

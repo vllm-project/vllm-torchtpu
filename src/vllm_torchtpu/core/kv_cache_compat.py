@@ -63,11 +63,13 @@ class KernelSlidingWindowLayerConfig(KVCacheLayerConfig):
     `KVCacheLayerConfig` with the same `manager_config` and `spec`.
     """
 
-    kernel_sliding_window: int | None = field(default=None, kw_only=True, compare=False)
+    # Excluded from comparisons by the explicit `__eq__` and `__hash__` below.
+    kernel_sliding_window: int | None = field(default=None, kw_only=True)
 
     def __eq__(self, other: object) -> bool:
-        if type(other) is KVCacheLayerConfig or isinstance(
-            other, KernelSlidingWindowLayerConfig
+        if isinstance(other, KVCacheLayerConfig) and (
+            type(other) is KVCacheLayerConfig
+            or isinstance(other, KernelSlidingWindowLayerConfig)
         ):
             return (
                 self.manager_config == other.manager_config and self.spec == other.spec
