@@ -108,12 +108,11 @@ def _group_kinds(kv_cache_config, block_pool, managers):
 
     attn, state = [], []
     for gid, group in enumerate(kv_cache_config.kv_cache_groups):
-        spec = group.kv_cache_spec
-        if not spec.prefix_cacheable:
+        if not group.prefix_cacheable:
             continue
         if managers[gid].block_size != block_pool.hash_block_size:
             return None
-        (state if is_mamba_entry(spec) else attn).append(gid)
+        (state if is_mamba_entry(group) else attn).append(gid)
     return attn, state
 
 
@@ -154,7 +153,7 @@ def log_lookup(sched, request, local_tokens: int, tier_tokens: int | None) -> No
     attn_keys, state_keys = [], []
     for g, gs in zip(configs, req_status.group_states):
         keys = list(gs.offload_keys[:cap])
-        (state_keys if is_mamba_entry(g.kv_cache_spec) else attn_keys).append(keys)
+        (state_keys if is_mamba_entry(g) else attn_keys).append(keys)
     manager = sched._raiden_manager
     cache: dict[object, bool] = {}
 

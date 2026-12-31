@@ -15,12 +15,30 @@
 
 import json
 from types import SimpleNamespace as NS
+from typing import Any, cast
 
 import pytest
 
 from vllm_torchtpu.offload import lookup_log
 
 BS = 16
+
+
+def _group_offload_config(manager_config: Any, *, group_idx: int = 0) -> Any:
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
+        GroupOffloadConfig,
+    )
+
+    return GroupOffloadConfig(
+        group_idx=group_idx,
+        tokens_per_block=BS,
+        tokens_per_chunk=BS,
+        hashes_per_chunk=1,
+        kv_event_group_spec=cast(Any, None),
+        sliding_window_size_in_chunks=None,
+        block_size=BS,
+        manager_config=manager_config,
+    )
 
 
 def test_split_chain_shows_a_union_hit_that_neither_level_has_alone():
@@ -129,16 +147,20 @@ def test_hbm_presence_empty_attn_gids_returns_false():
 
 
 def test_log_lookup_writes_one_line_per_request(monkeypatch):
-    from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager,
+        MambaManager,
+    )
 
     lines = []
     monkeypatch.setattr(
         lookup_log, "logger", NS(info=lambda fmt, *a: lines.append(fmt % a))
     )
-    attn_spec, state_spec = object.__new__(FullAttentionSpec), object.__new__(MambaSpec)
     configs = [
-        NS(tokens_per_chunk=BS, kv_cache_spec=state_spec),
-        NS(tokens_per_chunk=BS, kv_cache_spec=attn_spec),
+        _group_offload_config(
+            MambaManager.config(enable_prefix_caching=True), group_idx=0
+        ),
+        _group_offload_config(FullAttentionManager.config(), group_idx=1),
     ]
     keys = {"s": [f"s{k}" for k in range(6)], "a": [f"a{k}" for k in range(6)]}
     in_tier = {"a4", "a5", "s5"}  # split chain: tail and newest checkpoint in the tier
@@ -466,7 +488,10 @@ def test_manager_is_key_resident_matches_lookup_status_rules():
 
 
 def test_per_key_probe_survives_gaps_and_zero_pins(monkeypatch):
-    from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager,
+        MambaManager,
+    )
 
     from tests.offload.test_raiden_store_offload import (
         FakeKVCacheStore,
@@ -485,10 +510,11 @@ def test_per_key_probe_survives_gaps_and_zero_pins(monkeypatch):
     monkeypatch.setattr(
         lookup_log, "logger", NS(info=lambda fmt, *a: lines.append(fmt % a))
     )
-    attn_spec, state_spec = object.__new__(FullAttentionSpec), object.__new__(MambaSpec)
     configs = [
-        NS(tokens_per_chunk=BS, kv_cache_spec=state_spec),
-        NS(tokens_per_chunk=BS, kv_cache_spec=attn_spec),
+        _group_offload_config(
+            MambaManager.config(enable_prefix_caching=True), group_idx=0
+        ),
+        _group_offload_config(FullAttentionManager.config(), group_idx=1),
     ]
     sched = NS(
         config=NS(kv_group_configs=configs),
@@ -607,10 +633,14 @@ def test_connector_records_hbm_via_bound_kv_cache_manager(monkeypatch):
     from vllm.utils.hashing import sha256
     from vllm.v1.core.kv_cache_manager import KVCacheManager
     from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager,
+        MambaManager,
+    )
     from vllm.v1.kv_cache_interface import (
-        FullAttentionSpec,
+        AttentionSpec,
         KVCacheConfig,
-        KVCacheGroupSpec,
+        KVCacheGroup,
         MambaSpec,
     )
     from vllm.v1.request import Request
@@ -623,25 +653,23 @@ def test_connector_records_hbm_via_bound_kv_cache_manager(monkeypatch):
     from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingConnector
 
     init_none_hash(sha256)
+    attn_cfg = FullAttentionManager.layer_config(
+        AttentionSpec(block_size=BS, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
+    )
+    mamba_cfg = MambaManager.layer_config(
+        MambaSpec(
+            block_size=BS,
+            shapes=((2, 8),),
+            dtypes=(torch.bfloat16,),
+        ),
+        enable_prefix_caching=True,
+    )
     kv_cache_config = KVCacheConfig(
         num_blocks=32,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(
-                ["attn"],
-                FullAttentionSpec(
-                    block_size=BS, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
-                ),
-            ),
-            KVCacheGroupSpec(
-                ["gdn"],
-                MambaSpec(
-                    block_size=BS,
-                    shapes=((2, 8),),
-                    dtypes=(torch.bfloat16,),
-                    mamba_cache_mode="align",
-                ),
-            ),
+            KVCacheGroup.from_layers({"attn": attn_cfg}),
+            KVCacheGroup.from_layers({"gdn": mamba_cfg}),
         ],
     )
     kv_mgr = KVCacheManager(
@@ -711,21 +739,24 @@ def test_connector_records_hbm_via_bound_kv_cache_manager(monkeypatch):
     assert getattr(r3, lookup_log._HBM_ATTR) == (None, None)
 
 
-@pytest.mark.parametrize("wrap_mamba", [False, True])
+@pytest.mark.parametrize("multi_layer", [False, True])
 def test_wrapped_mamba_spec_classified_as_state_in_record_hbm_and_log_lookup(
-    monkeypatch, wrap_mamba: bool
+    monkeypatch, multi_layer: bool
 ):
     import torch
     from vllm import SamplingParams
     from vllm.utils.hashing import sha256
     from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager,
+        MambaManager,
+    )
     from vllm.v1.kv_cache_interface import (
-        FullAttentionSpec,
+        AttentionSpec,
         KVCacheConfig,
-        KVCacheGroupSpec,
+        KVCacheGroup,
         MambaSpec,
-        UniformTypeKVCacheSpecs,
     )
     from vllm.v1.request import Request
 
@@ -733,27 +764,27 @@ def test_wrapped_mamba_spec_classified_as_state_in_record_hbm_and_log_lookup(
 
     pin_upstream_block_pool(monkeypatch)
     init_none_hash(sha256)
-    attn_spec = FullAttentionSpec(
-        block_size=BS, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
+    attn_cfg = FullAttentionManager.layer_config(
+        AttentionSpec(block_size=BS, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
     )
-    mamba_leaf = MambaSpec(
-        block_size=BS,
-        shapes=((2, 8),),
-        dtypes=(torch.bfloat16,),
-        mamba_cache_mode="align",
+    mamba_cfg = MambaManager.layer_config(
+        MambaSpec(
+            block_size=BS,
+            shapes=((2, 8),),
+            dtypes=(torch.bfloat16,),
+        ),
+        enable_prefix_caching=True,
     )
-    state_spec = (
-        UniformTypeKVCacheSpecs(block_size=BS, kv_cache_specs={"gdn": mamba_leaf})
-        if wrap_mamba
-        else mamba_leaf
+    mamba_layers = (
+        {"gdn.0": mamba_cfg, "gdn.1": mamba_cfg} if multi_layer else {"gdn": mamba_cfg}
     )
 
     kv_cache_config = KVCacheConfig(
         num_blocks=16,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(["attn"], attn_spec),
-            KVCacheGroupSpec(["gdn"], state_spec),
+            KVCacheGroup.from_layers({"attn": attn_cfg}),
+            KVCacheGroup.from_layers(mamba_layers),
         ],
     )
     pool = BlockPool(num_gpu_blocks=16, enable_caching=True, hash_block_size=BS)
@@ -788,8 +819,8 @@ def test_wrapped_mamba_spec_classified_as_state_in_record_hbm_and_log_lookup(
     sched = NS(
         config=NS(
             kv_group_configs=[
-                NS(tokens_per_chunk=BS, kv_cache_spec=attn_spec),
-                NS(tokens_per_chunk=BS, kv_cache_spec=state_spec),
+                _group_offload_config(attn_cfg.manager_config, group_idx=0),
+                _group_offload_config(mamba_cfg.manager_config, group_idx=1),
             ]
         ),
         _raiden_manager=NS(is_key_resident=lambda k: k in in_tier),
