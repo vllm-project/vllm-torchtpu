@@ -271,6 +271,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "maybe_patch_gemma4_mm_dp_encoder",
         "maybe_patch_bailing_moe_v3",
         "maybe_patch_gemma4_rmsnorm_fp8",
+        "maybe_patch_qwen3_next_deinterleave_qgate",
     ]
     gemma4_patch_entry = next(
         p
@@ -296,6 +297,13 @@ def test_manifest_preserves_lifecycle_dependencies():
     for name in ("sequence_parallel_prefill", "sequence_parallel_vision"):
         sp_entry = next(p for p in reg.PATCHES if p.target.endswith(name))
         assert sp_entry.model_config is True and sp_entry.vllm_config is True
+    qwen3_deinterleave_entry = next(
+        p
+        for p in reg.PATCHES
+        if p.target.endswith(":maybe_patch_qwen3_next_deinterleave_qgate")
+    )
+    assert qwen3_deinterleave_entry.model_config is True
+    assert qwen3_deinterleave_entry.vllm_config is True
     assert "patch_moe_expert_write_staging" in stages["worker_init"]
     assert "patch_runai_file_streamer_memory_limit" in stages["worker_init"]
     assert "patch_opencv_one_pass_decode" in stages["worker_init"]
