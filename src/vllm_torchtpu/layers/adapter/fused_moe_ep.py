@@ -42,7 +42,7 @@ even at decode. The 35B proxy predicts the opposite (TPOT +3.9%), which is the
 usual story for anything that scales with hidden size.
 """
 
-from typing import Any
+from typing import Any, cast
 
 import jax
 import jax.numpy as jnp
@@ -767,9 +767,10 @@ def _extract_gemma4_per_expert_scale(layer) -> torch.Tensor | None:
         return None
     if getattr(layer, "scoring_func", None) != "softmax":
         return None
-    scale = getattr(router, "per_expert_scale", None)
-    if not isinstance(scale, torch.Tensor):
+    raw_scale = getattr(router, "per_expert_scale", None)
+    if not isinstance(raw_scale, torch.Tensor):
         return None
+    scale = cast(torch.Tensor, raw_scale)
     if scale.ndim != 1 or scale.shape[0] != layer.global_num_experts:
         return None
     return scale
