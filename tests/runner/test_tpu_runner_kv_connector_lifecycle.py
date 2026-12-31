@@ -77,6 +77,7 @@ def _fake_runner(method, is_async, verify, propose, fence=False):
         _dp_step_other_decode=False,
         num_prompt_logprobs={},
         _thinking_budget=None,
+        _device_decode=None,
         _trace_replay=None,
         model_config=SimpleNamespace(max_logprobs=5),
         execute_model_state=SimpleNamespace(
@@ -149,6 +150,7 @@ def _fake_runner(method, is_async, verify, propose, fence=False):
         "maybe_wait_for_kv_save",
         "get_finished_kv_transfers",
         "_build_kv_connector_output",
+        "_finish_sampled_step",
     ):
         setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
     return runner
@@ -265,3 +267,99 @@ def test_spec_kv_fence_runs_after_drafter_before_connector_save(is_async):
     assert output.sampled_token_ids == [[7]]
     expected = ["draft", "fence", "rearm"] if is_async else ["draft", "rearm"]
     assert events == expected + ["save", "poll", "clear"]
+
+
+@pytest.mark.parametrize(
+    "method,verify",
+    [(None, False), ("mtp", False), ("mtp", True)],
+    ids=["no_drafter", "drafter", "drafter_verify"],
+)
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+def test_sample_tokens_finishes_the_step_in_order(method, is_async, verify):
+    """After sampling: the previous step's tokens are applied (async), the
+    drafter proposes, the KV connector saves, polls and clears, and then,
+    under async scheduling, the drafts are pinned across TP ranks, the
+    substitution source is built and the step's placeholders are parked
+    with it."""
+    events: list = []
+
+    def propose(**_kwargs):
+        events.append("draft")
+        return torch.tensor([[8]]) if is_async else None
+
+    def pin(drafts):
+        events.append("pin")
+        return drafts
+
+    # Both real assemblers return a rejected count (the bootstrap's is
+    # zeros), so `_park_async_spec_source` pads the source to
+    # `_async_spec_source_rows()` * (1 + K) tokens and the counts to
+    # `_async_spec_source_rows()`.
+    # The bootstrap's drafts belong to the next step, so like the real one
+    # it gives this step 0 drafts per request; the spec source gives 1.
+    rejected = torch.zeros(1, dtype=torch.int32)
+
+    def assembler(event, num_drafts):
+        def assemble(*_args):
+            events.append(event)
+            return [torch.tensor([7, 8])], {0: 0}, rejected, num_drafts
+
+        return assemble
+
+    def placeholders(discard, seq_lens, indices, num_drafts=None):
+        rows = [(row, req_id, seq_len) for row, _state, seq_len, req_id in seq_lens]
+        events.append(("placeholders", list(discard), rows, dict(indices), num_drafts))
+        return {"r0": 0}
+
+    runner = _fake_runner(method, is_async, verify, propose)
+    runner._modify_prev_results = lambda: events.append("apply")
+    runner._sync_replicated_drafts_across_tp = pin
+    runner.max_num_reqs = 2
+    # One chunk per step: the async-spec source holds max_num_reqs rows.
+    runner._async_spec_source_rows = lambda: runner.max_num_reqs
+    runner._park_async_spec_source = TPUModelRunner._park_async_spec_source.__get__(
+        runner
+    )
+    runner._assemble_async_spec_substitution = assembler("spec source", {0: 1})
+    runner._assemble_async_prefill_bootstrap = assembler("bootstrap source", {0: 0})
+    runner._update_placeholder = placeholders
+    connector = _recording_connector(events)
+    with (
+        patch(
+            "vllm_torchtpu.runner.tpu_runner.has_kv_transfer_group",
+            return_value=True,
+        ),
+        patch(
+            "vllm_torchtpu.runner.tpu_runner.get_kv_transfer_group",
+            return_value=connector,
+        ),
+        patch.object(
+            AsyncTPUCopyState, "from_device_chunks", side_effect=_host_copy_state
+        ),
+    ):
+        output = TPUModelRunner.sample_tokens(runner, None)
+
+    assert isinstance(output, AsyncTPUModelRunnerOutput) == is_async
+    drafter = ["draft"] if method else []
+    if not is_async:
+        assert events == [*drafter, "save", "poll", "clear"]
+        assert output.sampled_token_ids == [[7]]
+        assert runner.requests["r0"].output_token_ids == [7]
+        return
+    rows = [(0, "r0", 1)]
+    parked = runner._pre_async_results
+    expected = ["apply", *drafter, "save", "poll", "clear", "pin"]
+    num_drafts = None
+    if method:
+        source = "spec source" if verify else "bootstrap source"
+        num_drafts = {0: 1} if verify else {0: 0}
+        expected += [source, ("placeholders", [], rows, {0: 0}, num_drafts)]
+        assert parked.next_tokens_tpu.tolist() == [7, 8, 0, 0]
+        assert parked.spec_decode_num_rejected_tokens.tolist() == [0, 0]
+    else:
+        expected += [("placeholders", [], rows, {0: 0}, None)]
+    assert events == expected
+    assert parked.num_draft_per_req == num_drafts
+    assert parked.req_ids == ["r0"] and parked.req_id_to_index_copy == {"r0": 0}
+    assert parked.copy_state is output.copy_state
+    assert output.get_output().sampled_token_ids == [[7]]

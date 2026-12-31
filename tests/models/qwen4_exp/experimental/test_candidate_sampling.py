@@ -57,9 +57,7 @@ def _eager(fn):
 def _reference_bonus(logits, temps, u, top_k, top_p):
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
-    runner = types.SimpleNamespace(
-        _apply_temperature=functools.partial(TPUModelRunner._apply_temperature, None)
-    )
+    runner = types.SimpleNamespace()
     out = _eager(TPUModelRunner.sample_from_logits)(
         runner, logits, temps, u, top_k, top_p, all_greedy=False
     )
@@ -248,6 +246,63 @@ def test_rows_exact_needs_every_shard_boundary_below_cutoff():
     top_k = jnp.asarray([[20], [20], [0], [20]], jnp.int32)
     got = cs.rows_exact(scaled_boundary, is_greedy, top_k, cutoff)
     assert np.asarray(got).tolist() == [True, False, False, True]
+
+
+def _division_dtypes(jaxpr):
+    """The operand dtypes of each division in a jaxpr, nested ones too."""
+    seen = []
+    for eqn in jaxpr.eqns:
+        if eqn.primitive.name == "div":
+            seen.append(tuple(str(v.aval.dtype) for v in eqn.invars))
+        for param in eqn.params.values():
+            sub = getattr(param, "jaxpr", param)
+            if hasattr(sub, "eqns"):
+                seen += _division_dtypes(sub)
+    return seen
+
+
+@pytest.mark.cpu_test
+def test_bonus_scale_divides_in_float32_and_rounds_once():
+    """The bonus rows' tempered logits are the float32 quotient rounded once
+    to bf16, as in sampler_math.apply_temperature. Two logits one bf16 ulp
+    apart at temperature 1.3 (bf16 1.296875): 7.8125 / 1.296875 = 6.024...
+    rounds to 6.03125 and 7.78125 / 1.296875 is exactly 6.0, so top_k=1 keeps
+    only the first, with draws that would pick the second. On CPU a bf16
+    division gives the same values, so the test also checks the division's
+    operand dtypes: compiled TPU programs do not all round a bf16 division
+    the same way. The shard boundary check scales with the same function."""
+    vals = jnp.asarray([[7.8125, 7.78125]], jnp.bfloat16)
+    temps = jnp.asarray([[1.3]], jnp.bfloat16)
+    assert float(temps[0, 0]) == 1.296875
+    jaxpr = jax.make_jaxpr(cs._bonus_scale)(vals, temps).jaxpr
+    assert _division_dtypes(jaxpr) == [("float32", "float32")]
+    scaled = cs._bonus_scale(vals, temps)
+    quotient = vals.astype(jnp.float32) / temps.astype(jnp.float32)
+    assert scaled.dtype == jnp.bfloat16
+    assert np.asarray(scaled.astype(jnp.float32)).tolist() == [[6.03125, 6.0]]
+    np.testing.assert_array_equal(
+        np.asarray(scaled.astype(jnp.float32)),
+        np.asarray(quotient.astype(jnp.bfloat16).astype(jnp.float32)),
+    )
+    ids = jnp.asarray([[0, 1]], jnp.int32)
+    top_k = jnp.asarray([[1]], jnp.int32)
+    top_p = jnp.asarray([[1.0]], jnp.float32)
+    # Draws that would sample the second token if the cut kept it.
+    u = jnp.asarray([[0.01, 0.99]], jnp.bfloat16)
+    for pairwise in (False, True):
+        masked, cutoff, _ = cs.apply_top_k_top_p(scaled, top_k, top_p, pairwise)
+        assert float(cutoff[0]) == 6.03125
+        kept = np.asarray(masked.astype(jnp.float32)) > cs.MASKED_LOGIT_VALUE / 2
+        assert kept.tolist() == [[True, False]]
+        token, _, _ = cs.sample_bonus(
+            vals, ids, ids[:, 0], temps, top_k, top_p, u, pairwise
+        )
+        assert int(token[0]) == 0
+        # A shard whose smallest candidate is the second logit lies below
+        # the cut, so the row's candidates are exact.
+        boundary = cs._bonus_scale(vals[:, 1:], temps)
+        exact = cs.rows_exact(boundary, jnp.asarray([False]), top_k, cutoff)
+        assert np.asarray(exact).tolist() == [True]
 
 
 @pytest.mark.cpu_test
