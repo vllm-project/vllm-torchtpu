@@ -38,6 +38,7 @@ from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
 from vllm.v1.executor.multiproc_executor import MultiprocExecutor
+from vllm.v1.executor.ray_executor_v2 import RayExecutorV2
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
@@ -228,14 +229,19 @@ class TestDeferFin:
         # Allocating slots for a reused request_id (e.g. from a wait hook)
         # flushes the queued free for that request_id before allocating.
         alloc_calls: list[str] = []
-        wrapped_alloc = defer_fin.make_allocate_slots(
-            lambda _self, req: alloc_calls.append(req.request_id) or object()
-        )
+
+        def _orig_alloc(_self, req):
+            assert req.request_id in freed
+            alloc_calls.append(req.request_id)
+            return object()
+
+        wrapped_alloc = defer_fin.make_allocate_slots(_orig_alloc)
         sched.update_from_output(SimpleNamespace(request_id="reused-wait"))
         assert len(defer_fin.PENDING) == 3
         wrapped_alloc(None, SimpleNamespace(request_id="reused-wait"))
         assert freed == ["abort-1", "fenced-1", "reused-wait"]
         assert alloc_calls == ["reused-wait"]
+        assert "reused-wait" not in defer_fin._PENDING_COUNTS
         assert len(defer_fin.PENDING) == 2
 
         cond = SimpleNamespace()
@@ -265,6 +271,7 @@ class TestDeferFin:
         )
         defer_fin.note_wait(cond)
         assert freed == ["abort-1", "fenced-1", "reused-wait", "fin-1"]
+        assert "fin-1" not in defer_fin._PENDING_COUNTS
 
         # Re-added request id is flushed immediately on schedule() while an
         # unrelated queued entry stays in PENDING and is freed later.
@@ -274,6 +281,7 @@ class TestDeferFin:
         sched.schedule()
         assert freed == ["abort-1", "fenced-1", "reused-wait", "fin-1", "fin-2"]
         assert defer_fin.stats["readded"] == 2
+        assert "fin-2" not in defer_fin._PENDING_COUNTS
         assert len(defer_fin.PENDING) == 1
 
         sched.update_from_output(SimpleNamespace(request_id="fin-3"))
@@ -295,6 +303,7 @@ class TestDeferFin:
             "fin-keep",
             "fin-3",
         ]
+        assert defer_fin._PENDING_COUNTS == {}
 
         sched.update_from_output(SimpleNamespace(request_id="fin-stale"))
         for _ in range(defer_fin.MAX_LAG - 1):
@@ -303,6 +312,7 @@ class TestDeferFin:
         sched.schedule()
         assert freed[-1] == "fin-stale"
         assert defer_fin.stats["stale"] == 1
+        assert defer_fin._PENDING_COUNTS == {}
 
     def test_real_scheduler_pressure_flush_avoids_preemption_and_reset_flushes(
         self, tiny_model: str, monkeypatch: pytest.MonkeyPatch
@@ -373,10 +383,7 @@ class TestDeferFin:
             assert Scheduler._free_request_blocks is orig_free
 
         # 2. Non-MultiprocExecutor or Ray-backed MultiprocExecutor -> refused.
-        class _FakeRayExecutor(MultiprocExecutor):
-            uses_ray = True
-
-        for executor in (object(), object.__new__(_FakeRayExecutor)):
+        for executor in (object(), object.__new__(RayExecutorV2)):
             eng_refused = SimpleNamespace(
                 vllm_config=SimpleNamespace(additional_config={DEFER_FIN_KEY: True}),
                 model_executor=executor,
