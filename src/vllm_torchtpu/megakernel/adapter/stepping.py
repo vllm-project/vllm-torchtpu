@@ -285,8 +285,9 @@ class StepRouting:
         Always `(False, None)` inside `megakernel.adapter.suppressed(runner)`
         (dummy / precompile / profile runs), so those runs compile the stock
         graphs, and when `ctx.model_kwargs` is non-empty: the program doesn't
-        consume extra model inputs. The runner's stock forward passes none
-        today, so this only guards a runner that starts to.
+        consume extra model inputs. The runner passes them only on a model
+        adapter's path, which `check_runner_features` already declines at
+        startup (`model_adapter_unsupported`).
         """
         if is_suppressed(runner) or ctx.model_kwargs:
             self._pending = None

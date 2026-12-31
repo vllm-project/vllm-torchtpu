@@ -11,20 +11,18 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The two-sort routing metadata of the non-EP grouped-matmul MoE: the same
-metadata as the three sorts with one sort fewer, only on the non-EP path where
-neither the counting sort nor the single packed sort builds the metadata (above
-the single-sort cap here), and selected when the op is built."""
+"""The non-EP grouped-matmul MoE's routing metadata where neither the counting
+sort nor the single packed sort builds it (above the single-sort cap here):
+two sorts, the token ids by division of the forward permutation, and the same
+metadata as the three sorts gave. The expert-parallel path keeps its sorts."""
 
 import functools
-from unittest.mock import Mock
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from vllm_torchtpu.layers.adapter import fused_moe
 from vllm_torchtpu.layers.core import fused_moe_gmm
 
 pytestmark = pytest.mark.cpu_test
@@ -48,7 +46,7 @@ def _inputs(num_tokens, seed, padded_tokens=0):
     return jnp.asarray(hidden), jnp.asarray(ids), jnp.asarray(weights)
 
 
-def _prepare(permute, *args, use_ep=False, skip_padded_tokens=False):
+def _prepare(*args, use_ep=False, skip_padded_tokens=False):
     return fused_moe_gmm.prepare_routed_gmm_inputs(
         *args,
         local_num_experts=EXPERTS,
@@ -56,13 +54,33 @@ def _prepare(permute, *args, use_ep=False, skip_padded_tokens=False):
         use_ep=use_ep,
         use_sparse_core=False,
         skip_padded_tokens=skip_padded_tokens,
-        nonep_permute=permute,
     )
 
 
-def _sorts(permute, *args, **kwargs):
+def _reference(hidden, ids, weights, skip_padded_tokens=False):
+    """The metadata the three sorts built (a stable sort of the keys, its
+    inverse, and the token ids gathered in sorted order), in numpy."""
+    ids, weights = np.asarray(ids).reshape(-1), np.asarray(weights).reshape(-1)
+    valid = ids >= 0
+    if skip_padded_tokens:
+        valid &= weights != 0
+    keys = np.where(valid, ids, EXPERTS)
+    order = np.argsort(keys, kind="stable")
+    tokens = np.arange(np.asarray(hidden).shape[0], dtype=np.int32).repeat(TOPK)
+    token_ids = tokens[order]
+    return (
+        np.asarray(hidden)[token_ids],
+        np.bincount(keys[valid], minlength=EXPERTS)[:EXPERTS].astype(np.int32),
+        np.argsort(order, kind="stable").astype(np.int32),
+        weights,
+        valid,
+        token_ids,
+    )
+
+
+def _sorts(*args, **kwargs):
     """The number of sort ops prepare_routed_gmm_inputs traces."""
-    jaxpr = jax.make_jaxpr(functools.partial(_prepare, permute, **kwargs))(*args)
+    jaxpr = jax.make_jaxpr(functools.partial(_prepare, **kwargs))(*args)
 
     def subjaxprs(eqn):
         for value in eqn.params.values():
@@ -83,114 +101,38 @@ def _sorts(permute, *args, **kwargs):
 
 
 @pytest.mark.parametrize(
-    "num_tokens,padded,skip",
-    [(256, 0, False), (256, 37, True), (2048, 0, False)],
-    ids=["2560_rows", "2560_rows_padded", "20480_rows"],
+    "num_tokens,padded,skip,use_ep",
+    [
+        (256, 0, False, False),
+        (256, 37, True, False),
+        (2048, 0, False, False),
+        (256, 0, False, True),
+        (128, 0, False, False),
+    ],
+    ids=[
+        "2560_rows",
+        "2560_rows_padded",
+        "20480_rows",
+        "expert_parallel",
+        "within_the_single_sort_cap",
+    ],
 )
-def test_two_sorts_give_the_three_sorts_metadata(num_tokens, padded, skip):
+def test_the_metadata_is_the_three_sorts_metadata(num_tokens, padded, skip, use_ep):
     args = _inputs(num_tokens, seed=num_tokens + padded, padded_tokens=padded)
-    three = _prepare("sorts", *args, skip_padded_tokens=skip)
-    two = _prepare("two_sorts", *args, skip_padded_tokens=skip)
-    assert len(three) == len(two) == 6
-    for a, b in zip(three, two, strict=True):
-        np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+    got = _prepare(*args, use_ep=use_ep, skip_padded_tokens=skip)
+    want = _reference(*args, skip_padded_tokens=skip)
+    assert len(got) == len(want) == 6
+    for a, b in zip(got, want, strict=True):
+        np.testing.assert_array_equal(np.asarray(a), b)
 
 
-def test_two_sorts_drop_the_packed_sort():
-    args = _inputs(256, seed=1)
-    assert _sorts("sorts", *args) == 3
-    assert _sorts("two_sorts", *args) == 2
+def test_the_non_ep_path_above_the_cap_runs_two_sorts():
+    """The forward permutation and its inverse; no packed sort for the token
+    ids."""
+    assert _sorts(*_inputs(256, seed=1)) == 2
 
 
-@pytest.mark.parametrize(
-    "num_tokens,use_ep",
-    [(256, True), (128, False)],
-    ids=["expert_parallel", "within_the_single_sort_cap"],
-)
-def test_other_paths_are_unchanged(num_tokens, use_ep):
-    """Expert parallelism, and the rows main's counting sort or single sort
-    already serve (at most 2,048), trace the same program either way."""
-    args = _inputs(num_tokens, seed=2)
-    assert _sorts("two_sorts", *args, use_ep=use_ep) == _sorts(
-        "sorts", *args, use_ep=use_ep
-    )
-    three = _prepare("sorts", *args, use_ep=use_ep)
-    two = _prepare("two_sorts", *args, use_ep=use_ep)
-    for a, b in zip(three, two, strict=True):
-        np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
-
-
-def test_unknown_permute_is_refused():
-    with pytest.raises(ValueError, match="non-EP permute"):
-        _prepare("counting", *_inputs(4, seed=3))
-
-
-@pytest.fixture
-def mains_default(monkeypatch):
-    monkeypatch.setattr(fused_moe_gmm, "NONEP_PERMUTE", "sorts")
-
-
-def test_the_default_keeps_three_sorts():
-    assert fused_moe_gmm.NONEP_PERMUTE == "sorts"
-
-
-def test_set_nonep_permute(mains_default):
-    fused_moe_gmm.set_nonep_permute("two_sorts")
-    assert fused_moe_gmm.NONEP_PERMUTE == "two_sorts"
-    fused_moe_gmm.set_nonep_permute("sorts")
-    assert fused_moe_gmm.NONEP_PERMUTE == "sorts"
-    with pytest.raises(ValueError, match="non-EP permute"):
-        fused_moe_gmm.set_nonep_permute("counting")
-    assert fused_moe_gmm.NONEP_PERMUTE == "sorts"
-
-
-@pytest.fixture
-def built_ops(monkeypatch, mains_default):
-    """The grouped-matmul op builder with pallas.jax_op recorded, not built."""
-    monkeypatch.setattr(fused_moe, "_fused_moe_kernel_cache", {})
-    jax_op = Mock(name="jax_op", side_effect=lambda name, fn: Mock(name=name, fn=fn))
-    monkeypatch.setattr(fused_moe.pallas, "jax_op", jax_op)
-    return jax_op
-
-
-def _get_op():
-    return fused_moe._get_fused_moe_custom_op(
-        topk=TOPK, activation="silu", use_ep=False, skip_padded_tokens=False
-    )
-
-
-@pytest.mark.parametrize("permute", ["sorts", "two_sorts"])
-def test_the_op_is_built_with_the_selected_permute(built_ops, permute):
-    fused_moe_gmm.set_nonep_permute(permute)
-    op = _get_op()
-    assert op.fn.func is fused_moe_gmm.fused_moe_func
-    assert op.fn.keywords["nonep_permute"] == permute
-
-
-def test_the_builder_takes_the_permute_the_lookup_keyed_on(built_ops):
-    """The op's program and its cache key come from the one read the lookup
-    made: the builder takes the permute as an argument and does not read the
-    process-wide setting again."""
-    schedule = fused_moe_gmm.GmmFp8MoeSchedule()
-    op = fused_moe._build_fused_moe_custom_op(
-        topk=TOPK,
-        activation="silu",
-        use_ep=False,
-        skip_padded_tokens=False,
-        nonep_permute="two_sorts",
-        gmm_schedule=schedule,
-    )
-    assert fused_moe_gmm.NONEP_PERMUTE == "sorts"
-    assert op.fn.keywords["nonep_permute"] == "two_sorts"
-    assert fused_moe._fused_moe_kernel_cache == {
-        (TOPK, "silu", False, None, False, 0, None, "two_sorts", schedule): op
-    }
-
-
-def test_a_permute_change_builds_a_new_op(built_ops):
-    first = _get_op()
-    assert _get_op() is first
-    fused_moe_gmm.set_nonep_permute("two_sorts")
-    second = _get_op()
-    assert second is not first
-    assert second.fn.keywords["nonep_permute"] == "two_sorts"
+def test_the_expert_parallel_path_keeps_its_three_sorts():
+    """Expert parallelism without the SparseCore permute, above the cap: the
+    forward permutation, its inverse and the packed sort of the token ids."""
+    assert _sorts(*_inputs(256, seed=1), use_ep=True) == 3

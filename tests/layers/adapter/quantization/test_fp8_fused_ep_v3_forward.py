@@ -129,7 +129,7 @@ def v3(monkeypatch):
     monkeypatch.setattr(
         fp8.moe_routing,
         "route",
-        lambda layer, x, logits: (
+        lambda layer, x, logits, **kwargs: (
             torch.ones(x.shape[0], 2),
             torch.zeros(x.shape[0], 2, dtype=torch.int32),
         ),
@@ -261,7 +261,7 @@ def dp4_tp2_leg(monkeypatch):
     monkeypatch.setattr(parallel_state, "get_dp_group", lambda: dp)
     monkeypatch.setattr(pcp, "get_pcp_group", lambda: None)
 
-    def route(layer, x, logits):
+    def route(layer, x, logits, **kwargs):
         weights, ids = torch.topk(logits.float(), 2)
         return weights.softmax(-1), ids.to(torch.int32)
 
@@ -280,7 +280,15 @@ def dp4_tp2_leg(monkeypatch):
     method._moe_lowtok_scores_op = None
     method._gmm_primary_experts = None
     layer = _layer(True)
-    padding = token_padding.TokenPaddingState.create(512, "cpu")
+    # As the runner makes it with fused EP v3 skipping padded rows and
+    # sequence-parallel MoE (this rank is TP rank 0).
+    padding = token_padding.TokenPaddingState.create(
+        512,
+        "cpu",
+        track_valid_tokens=True,
+        sequence_parallel_rank=0,
+        sequence_parallel_size=2,
+    )
 
     def step(h, x, logits):
         h = tp.all_reduce(h)
@@ -499,6 +507,46 @@ def test_the_v3_forward_takes_one_path_per_step(
         assert v3.ep.calls == [("dispatch", rows, flag), ("combine", rows, flag)]
 
 
+class _GatherTwo:
+    """An EP group whose dispatch gathers two ranks' rows and whose combine
+    returns this rank's half, so the rows before and after the combine have
+    different counts."""
+
+    def dispatch_router_logits(self, x, logits, sequence_parallel_flag):
+        return torch.cat([x, x]), torch.cat([logits, logits])
+
+    def combine(self, out, sequence_parallel_flag):
+        return out[: out.shape[0] // 2]
+
+
+@pytest.mark.parametrize("scores_op", [False, True], ids=["grouped", "scores"])
+def test_a_step_below_the_gate_keeps_the_fused_ep_graph_inputs_once(
+    monkeypatch, v3, scores_op
+):
+    """Below the gate the step is dispatched, served on the gathered rows and
+    combined. The fused EP graph inputs are kept once, on the combined rows
+    (retain_fused_ep_graph_inputs after the combine), not also on the
+    gathered rows before it."""
+    import vllm.distributed.parallel_state as parallel_state
+
+    kept = []
+
+    def retain(out):
+        kept.append(out.shape[0])
+        return out
+
+    monkeypatch.setattr(fused_moe_ep_v3, "tensor_parallel_size", lambda: 1)
+    monkeypatch.setattr(fused_moe_ep_v3, "retain_fused_ep_graph_inputs", retain)
+    monkeypatch.setattr(parallel_state, "get_ep_group", _GatherTwo)
+    v3.method._moe_lowtok_scores_op = Mock(name="scores_op") if scores_op else None
+    rows = GATE - 1
+    x = torch.zeros(rows, 8, dtype=torch.bfloat16)
+    out = v3.method.apply_monolithic(_layer(False), x, torch.zeros(rows, 2))
+    assert out.shape == x.shape
+    assert (v3.scores if scores_op else v3.grouped) == [2 * rows]
+    assert kept == [rows]
+
+
 @pytest.mark.parametrize("skip_padded", ["0", "1"])
 def test_the_v3_side_below_the_gate_makes_the_grouped_call_apply_monolithic_makes(
     monkeypatch, skip_padded
@@ -514,11 +562,11 @@ def test_the_v3_side_below_the_gate_makes_the_grouped_call_apply_monolithic_make
         seen.append(kwargs)
         return kwargs["hidden_states"]
 
-    def zero(ids, weights, is_local_tensor=False):
+    def zero(ids, weights, is_local_tensor=False, is_sequence_parallel=False):
         zeroed.append(is_local_tensor)
         return ids, weights
 
-    def route(layer, x, logits):
+    def route(layer, x, logits, **kwargs):
         weights, ids = torch.topk(logits.float(), 2)
         return weights.softmax(-1), ids.to(torch.int32)
 

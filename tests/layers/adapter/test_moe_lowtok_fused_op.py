@@ -267,15 +267,16 @@ def recorded_build(monkeypatch):
 
 
 def test_float32_top_k_weights_get_their_own_op(monkeypatch, recorded_build):
-    """Under TPU_MOE_TOPK_WEIGHTS_FLOAT32 the program keeps its routing
-    weights in float32, which is another program: _build_op builds it with
-    float32 weights and registers it under its own name and its own key, so
-    the bf16 op is never reused for it nor it for the bf16 op; each is built
-    once."""
+    """With tpu_moe_topk_weights_float32 in the statics the op was armed with,
+    the program keeps its routing weights in float32, which is another
+    program: _build_op builds it with float32 weights and registers it under
+    its own name and its own key, so the bf16 op is never reused for it nor
+    it for the bf16 op; each is built once."""
     programs, names = recorded_build
-    _set_env(monkeypatch, "TPU_MOE_TOPK_WEIGHTS_FLOAT32", False)
+    bf16_statics = op._STATICS
+    f32_statics = bf16_statics._replace(topk_weights_float32=True)
     bf16 = op._build_op(TOPK)
-    _set_env(monkeypatch, "TPU_MOE_TOPK_WEIGHTS_FLOAT32", True)
+    monkeypatch.setattr(op, "_STATICS", f32_statics)
     f32 = op._build_op(TOPK)
     assert f32 is not bf16
     assert names == [
@@ -287,11 +288,12 @@ def test_float32_top_k_weights_get_their_own_op(monkeypatch, recorded_build):
         (TOPK, 448, "float32", False, False),
     ]
     assert op._build_op(TOPK) is f32
-    _set_env(monkeypatch, "TPU_MOE_TOPK_WEIGHTS_FLOAT32", False)
+    monkeypatch.setattr(op, "_STATICS", bf16_statics)
     assert op._build_op(TOPK) is bf16
     assert len(names) == 2
-    statics = op._STATICS
-    assert {(TOPK, False, statics): bf16, (TOPK, True, statics): f32} == op._OPS
+    assert {(TOPK, False, bf16_statics): bf16, (TOPK, True, f32_statics): f32} == (
+        op._OPS
+    )
 
 
 def test_the_op_registers_under_a_free_name(monkeypatch, recorded_build):
@@ -301,7 +303,6 @@ def test_the_op_registers_under_a_free_name(monkeypatch, recorded_build):
     name."""
     _, names = recorded_build
     monkeypatch.setattr(op.moe_lowtok_scores, "free_op_name", lambda name: name + "_1")
-    _set_env(monkeypatch, "TPU_MOE_TOPK_WEIGHTS_FLOAT32", False)
     op._build_op(TOPK)
     assert names == [f"pallas::moe_lowtok_fused_k{TOPK}_1"]
 
@@ -313,7 +314,6 @@ def test_the_gmm_schedule_gets_its_own_op(monkeypatch, recorded_build, stream, t
     another schedule build another op, under its own name and key, with that
     schedule."""
     programs, names = recorded_build
-    _set_env(monkeypatch, "TPU_MOE_TOPK_WEIGHTS_FLOAT32", False)
     default = op._build_op(TOPK)
     fused_moe_gmm.set_gmm_fp8_moe_schedule(rhs_stream=stream, tuned_fp8_moe=tuned)
     # Not until the op reads its statics again: the schedule is set before

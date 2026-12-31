@@ -35,6 +35,7 @@ import jax.numpy as jnp
 import numpy as np
 import torch
 from torch_tpu._internal.pallas import jax_op
+from vllm.config import get_current_vllm_config_or_none
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.experimental.moe_lowtok import (
@@ -54,7 +55,6 @@ from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
 )
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
     GmmFp8MoeSchedule,
-    _get_topk_weights_dtype,
     armed_lowtok_max_tokens,
     fused_moe_func,
     gmm_fp8_moe_schedule,
@@ -63,6 +63,7 @@ from vllm_torchtpu.layers.core.fused_moe_gmm import (
     set_lowtok_max_tokens,
 )
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.moe_reference_parity import get_moe_reference_parity
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe import RoutedExperts
@@ -99,14 +100,17 @@ def armed_max_tokens() -> int:
 class OpStatics(NamedTuple):
     """What a scores op's body runs by, read when the op is built and bound
     into it: the armed row cap, the grouped fallback's router
-    (TPU_MOE_ROUTER_TOPK), its SparseCore, padded-token and one-hot options
-    (fused_moe_func's) and its grouped matmul schedule."""
+    (TPU_MOE_ROUTER_TOPK), its SparseCore, padded-token, one-hot and top-k
+    weight dtype options (fused_moe_func's; the dtype from
+    additional_config["tpu_moe_topk_weights_float32"]) and its grouped matmul
+    schedule."""
 
     max_tokens: int
     router: str
     use_sparse_core: bool
     skip_padded_tokens: bool
     onehot_moe_permute_threshold: int
+    topk_weights_float32: bool
     gmm_rhs_stream: bool
     gmm_tuned_fp8_moe: bool
 
@@ -120,6 +124,9 @@ def op_statics() -> OpStatics:
         use_sparse_core=envs.USE_MOE_SPARSE_CORE,
         skip_padded_tokens=envs.TPU_MOE_SKIP_PADDED_TOKENS,
         onehot_moe_permute_threshold=resolve_onehot_permute_threshold(),
+        topk_weights_float32=get_moe_reference_parity(
+            get_current_vllm_config_or_none()
+        ).topk_weights_float32,
         gmm_rhs_stream=gmm.rhs_stream,
         gmm_tuned_fp8_moe=gmm.tuned_fp8_moe,
     )
@@ -285,6 +292,7 @@ def moe_scores_fn(
     use_sparse_core: bool,
     skip_padded_tokens: bool,
     onehot_moe_permute_threshold: int,
+    topk_weights_float32: bool,
     gmm_rhs_stream: bool,
     gmm_tuned_fp8_moe: bool,
 ) -> jax.Array:
@@ -292,10 +300,10 @@ def moe_scores_fn(
     OpStatics. Above the row cap the grouped fallback bounds the layer's local
     slots at ``owned`` for the copy-aware op, else at ``num_primary_experts``
     (``expert_placement.primary_experts``). The kernel's routing weights take
-    fused_moe_gmm's top-k weight dtype, the rule fused_moe_func applies to its
-    own."""
+    the top-k weight dtype fused_moe_func gives its own: float32 with
+    ``topk_weights_float32``, else the activations' dtype."""
     if x.shape[0] <= max_tokens:
-        topk_weights_dtype = _get_topk_weights_dtype(x.dtype)
+        topk_weights_dtype = jnp.float32 if topk_weights_float32 else x.dtype
         if has_copies:
             return moe_lowtok(
                 x,
@@ -353,6 +361,7 @@ def moe_scores_fn(
         onehot_moe_permute_threshold=onehot_moe_permute_threshold,
         rhs_quant_dtype=None,
         skip_padded_tokens=skip_padded_tokens,
+        topk_weights_float32=topk_weights_float32,
         num_primary_experts=owned if has_copies else num_primary_experts,
         gmm_rhs_stream=gmm_rhs_stream,
         gmm_tuned_fp8_moe=gmm_tuned_fp8_moe,

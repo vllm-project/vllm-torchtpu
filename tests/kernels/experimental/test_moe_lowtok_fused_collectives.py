@@ -28,7 +28,7 @@ DMA pipeline. The multichip checks run the compiled kernel and program on the
 at the Qwen3.5-397B decode shapes the torch op serves, where the path above
 the cap is the grouped matmul.
 
-Under TPU_MOE_TOPK_WEIGHTS_FLOAT32 the kernel keeps its routing weights in
+Under tpu_moe_topk_weights_float32 the kernel keeps its routing weights in
 float32, as the paths it stands in for do. To see the weights' low bits in a
 bf16 output, those checks pair experts 2j and 2j + 1 (one core's two): the
 same gate and up weights, negated down weights, and each row routed to one
@@ -92,7 +92,7 @@ Q35_OP_CASES = {
 }
 # The row of each engine's block whose logits are all -inf.
 PADDED_ROW = 3
-# Float32 top-k weights (TPU_MOE_TOPK_WEIGHTS_FLOAT32): rows per engine and FP8
+# Float32 top-k weights (tpu_moe_topk_weights_float32): rows per engine and FP8
 # dispatch, the served form and a padded bf16 one.
 F32_CASES = {
     "served_32": (32, True),
@@ -142,7 +142,7 @@ def _above_cap_weights(logits, topk, round_to_bf16=False):
     """Routing weights [rows, experts] as the op's path above its cap computes
     them (moe_scores_fn: a softmax over each row's top-k float32 logits, zero
     for a row with no finite logit), which fused_moe_func keeps in float32
-    under TPU_MOE_TOPK_WEIGHTS_FLOAT32; ``round_to_bf16`` rounds them through
+    under tpu_moe_topk_weights_float32; ``round_to_bf16`` rounds them through
     bf16, as it does by default. Written independently of the kernel."""
     import jax
     import jax.numpy as jnp
@@ -166,20 +166,6 @@ def _apart(got, ref):
         rel_l2=float(np.linalg.norm(got - ref) / np.linalg.norm(ref)),
         differ=float(np.mean(got != ref)),
     )
-
-
-@contextlib.contextmanager
-def _topk_weights_float32(on):
-    """TPU_MOE_TOPK_WEIGHTS_FLOAT32 for the block, set in envs' module dict
-    (it shadows the environment) and removed after; the interpret checks run
-    in their own subprocess."""
-    from vllm_torchtpu import envs
-
-    vars(envs)["TPU_MOE_TOPK_WEIGHTS_FLOAT32"] = on
-    try:
-        yield
-    finally:
-        del vars(envs)["TPU_MOE_TOPK_WEIGHTS_FLOAT32"]
 
 
 def _setup(mesh, geometry=(E, H, INTER, TOPK), paired=False):
@@ -432,7 +418,8 @@ def _op_runner(
     indices = jnp.arange(DP * TP, dtype=jnp.int32).reshape(DP * TP, 1)
     # The scores op's statics as the process reads them, at the scores cap.
     statics = moe_lowtok_scores.op_statics()._replace(
-        max_tokens=cap if scores_cap is None else scores_cap
+        max_tokens=cap if scores_cap is None else scores_cap,
+        topk_weights_float32=weights_f32,
     )
     topk = geometry[3]
     fn = moe_lowtok_fused_op.program(
@@ -494,7 +481,7 @@ def _engines(cores):
 def _weights_summary(mesh, rows, fp8):
     """The kernel with float32 top-k weights and with its default bf16 ones,
     on paired experts, each against the paths it stands in for under
-    TPU_MOE_TOPK_WEIGHTS_FLOAT32 on and off: the unfused few-token path
+    tpu_moe_topk_weights_float32 on and off: the unfused few-token path
     (moe_scores_fn on one device that holds every expert) and the reference
     with the weights the path above the op's cap computes, kept in float32 or
     rounded through bf16."""
@@ -520,7 +507,7 @@ def _weights_summary(mesh, rows, fp8):
     fused["bf16"] = _engines(run(rows, fp8, with_reference=False)[0])
     unfused, ref = {}, {}
     for name, on in (("f32", True), ("bf16", False)):
-        with _topk_weights_float32(on), contextlib.redirect_stdout(io.StringIO()):
+        with contextlib.redirect_stdout(io.StringIO()):
             out = moe_lowtok_scores.moe_scores_fn(
                 x,
                 logits,
@@ -530,7 +517,7 @@ def _weights_summary(mesh, rows, fp8):
                 s2,
                 jnp.int32(0),
                 topk=TOPK,
-                **statics._asdict(),
+                **statics._replace(topk_weights_float32=on)._asdict(),
             )
         unfused[name] = np.asarray(out).astype(np.float64)
         table = _above_cap_weights(logits, TOPK, round_to_bf16=not on)
@@ -552,21 +539,20 @@ def _weights_summary(mesh, rows, fp8):
 
 def _op_weights_summary(mesh, rows):
     """The op's program as ``_build_op`` builds it under
-    TPU_MOE_TOPK_WEIGHTS_FLOAT32 (float32 top-k weights) and traced with the
+    tpu_moe_topk_weights_float32 (float32 top-k weights) and traced with the
     flag on (the path above the cap reads it), on paired experts: its usual
     checks, and its rows against the reference with the weights the path
     above the cap computes, kept in float32 or rounded through bf16."""
     from vllm_torchtpu.kernels.experimental.moe_lowtok import kernel
 
-    with _topk_weights_float32(True):
-        run = _op_runner(
-            mesh,
-            OP_CAP,
-            scores_cap=kernel.MOE_LOWTOK_MAX_TOKENS,
-            paired=True,
-            weights_f32=True,
-        )
-        got, want, want_served, forms = run(rows)
+    run = _op_runner(
+        mesh,
+        OP_CAP,
+        scores_cap=kernel.MOE_LOWTOK_MAX_TOKENS,
+        paired=True,
+        weights_f32=True,
+    )
+    got, want, want_served, forms = run(rows)
     _, _, _, inputs, reference = _setup(mesh, paired=True)
     x, logits = inputs(rows, padded_row=PADDED_ROW)
     summary = _op_summary(got, want, want_served, forms, rows)
@@ -741,8 +727,16 @@ def _race_control():
     found = {}
     for name, read_early in (("racy", True), ("clean", False)):
         pltpu.reset_tpu_interpret_mode_state()
-        with contextlib.redirect_stdout(io.StringIO()):
-            jax.block_until_ready(make(read_early)(jnp.ones((8, 128), jnp.float32)))
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                jax.block_until_ready(make(read_early)(jnp.ones((8, 128), jnp.float32)))
+        except RuntimeError as e:
+            # The interpreter raises on a race it detects, where older JAX
+            # releases only recorded it.
+            if "RACE DETECTED" not in str(e):
+                raise
+            found[name] = True
+            continue
         found[name] = bool(interpret_pallas_call.races.races_found)
     return found
 
@@ -844,9 +838,6 @@ def on_8_devices():
         DP * TP,
         # As the DP4 x TP2 decode leg runs the path above the op's cap.
         TPU_MOE_SKIP_PADDED_TOKENS="1",
-        # Off, whatever the shell sets: the float32 cases turn it on in the
-        # worker, where envs' module dict shadows the environment.
-        TPU_MOE_TOPK_WEIGHTS_FLOAT32="0",
     )
 
 
@@ -920,7 +911,7 @@ def test_build_op_registers_the_program_on_the_mesh_view_with_the_armed_cap(
 @pytest.mark.parametrize("name", sorted(F32_CASES))
 def test_float32_top_k_weights_reach_the_fused_kernel(on_8_devices, name):
     """With float32 top-k weights (the op's choice under
-    TPU_MOE_TOPK_WEIGHTS_FLOAT32) the kernel's rows match, on paired experts,
+    tpu_moe_topk_weights_float32) the kernel's rows match, on paired experts,
     the unfused few-token path with the flag on and the reference with the
     float32 weights the path above the cap computes, and most elements differ
     from both with bf16-rounded weights. With its default bf16 weights the
@@ -939,7 +930,7 @@ def test_float32_top_k_weights_reach_the_fused_kernel(on_8_devices, name):
 @pytest.mark.parametrize("name", sorted(OP_F32_CASES))
 def test_op_program_built_with_float32_top_k_weights(on_8_devices, name):
     """The op's program built with float32 top-k weights and traced under
-    TPU_MOE_TOPK_WEIGHTS_FLOAT32, on paired experts, at and below its cap
+    tpu_moe_topk_weights_float32, on paired experts, at and below its cap
     (FP8 and bf16 rows) and above it: the usual checks, and its rows match
     the reference with float32 weights, while most elements differ from the
     reference with bf16-rounded ones."""
@@ -952,7 +943,7 @@ def test_op_program_built_with_float32_top_k_weights(on_8_devices, name):
 
 @pytest.mark.cpu_test
 def test_op_program_without_the_flag_runs_the_kernel_as_before(on_8_devices):
-    """With TPU_MOE_TOPK_WEIGHTS_FLOAT32 off, the program's fused step (the
+    """With tpu_moe_topk_weights_float32 off, the program's fused step (the
     rows' bf16 as the weight dtype) gives, bit for bit, the kernel called
     without a weight dtype, as the op called it before."""
     assert on_8_devices["flag_off_op_bits_as_before"]

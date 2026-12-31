@@ -829,7 +829,7 @@ def moe_lowtok(
       from_logits: `route` holds raw router logits (needs `topk`).
       topk_weights_dtype: with `topk`, the routing weights' dtype: bf16 (the
         default) rounds them through bf16, f32 keeps them, as fused_moe_func
-        keeps its top-k weights in f32 under TPU_MOE_TOPK_WEIGHTS_FLOAT32.
+        keeps its top-k weights in f32 under tpu_moe_topk_weights_float32.
     """
     tokens, hidden = x.shape
     if tokens > MOE_LOWTOK_MAX_TOKENS:

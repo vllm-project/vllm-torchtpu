@@ -1,0 +1,38 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# Benchmark point 5: the TP8 + DCP4 legs of point 8, with this point's
+# replica counts and decode --max-num-seqs. See README.md in this directory
+# for how to read and use it.
+name: p05-tp8-3p5d-cap16-c368
+point: 5
+record:
+  mtok_per_dollar: 159.52
+  p90_interactivity: 218.99
+  # The record run's decode megakernel mode; this tree has no decode megakernel.
+  decode_megakernel: "on (mode ep)"
+decode_layout: "TP8 + DCP4"
+concurrency: 368
+chips: 32
+# The legs of base_point (env, additional_config and not_yet_supported
+# included), with the replica counts and serve arguments below.
+base_point: 8
+legs:
+  prefill:
+    replicas: 3
+    from: "the prefill leg of base_point"
+  decode:
+    replicas: 5
+    from: "the decode leg of base_point"
+    serve_args_override:
+      "--max-num-seqs": "16"

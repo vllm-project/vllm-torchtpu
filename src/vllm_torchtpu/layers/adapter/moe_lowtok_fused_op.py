@@ -51,10 +51,7 @@ from vllm_torchtpu.layers.adapter import (
     token_padding,
 )
 from vllm_torchtpu.layers.adapter.quantization import moe_lowtok_scores
-from vllm_torchtpu.layers.core.fused_moe_gmm import (
-    GmmFp8MoeSchedule,
-    _get_topk_weights_dtype,
-)
+from vllm_torchtpu.layers.core.fused_moe_gmm import GmmFp8MoeSchedule
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -250,17 +247,18 @@ def program(
 
 
 def _build_op(topk: int) -> torch.library.CustomOpDef:
-    # The routing weights' dtype for the op's bf16 rows, by fused_moe_gmm's
-    # rule, chosen once: it picks the op's key, its name and the program's
-    # dtype, so they cannot disagree. bf16 and float32 are two programs.
-    topk_weights_dtype = jnp.dtype(_get_topk_weights_dtype(jnp.bfloat16))
-    weights_f32 = topk_weights_dtype == jnp.float32
     # The scores op's statics read when the op was armed (its cap, router
-    # and options, and the grouped matmul schedule) run above the cap, so
-    # they are part of the key, and the schedule of the name, as in the
-    # scores ops.
+    # and options, the top-k weight dtype and the grouped matmul schedule)
+    # run above the cap, so they are part of the key, and the schedule of the
+    # name, as in the scores ops.
     statics = _STATICS
     assert statics is not None  # prebuild armed the op
+    # The routing weights' dtype for the op's bf16 rows, fused_moe_func's
+    # rule for the statics' topk_weights_float32: it picks the op's key, its
+    # name and the program's dtype, so they cannot disagree. bf16 and float32
+    # are two programs.
+    weights_f32 = statics.topk_weights_float32
+    topk_weights_dtype = jnp.dtype(jnp.float32 if weights_f32 else jnp.bfloat16)
     gmm = GmmFp8MoeSchedule(statics.gmm_rhs_stream, statics.gmm_tuned_fp8_moe)
     key = (topk, weights_f32, statics)
     op = _OPS.get(key)
