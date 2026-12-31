@@ -449,6 +449,14 @@ def test_unified_kv_layout_skips_packing():
     assert all(cast(AttentionSpec, s).block_size == 256 for s in specs.values())
 
 
+def test_disabled_hybrid_kv_cache_manager_skips_packing():
+    mgr = _make_manager()
+    mgr.runner.scheduler_config.disable_hybrid_kv_cache_manager = True
+    specs = _kv_cache_spec(mgr, _layers())
+    assert mgr.runner._subpage_kernel_block_size is None
+    assert all(cast(AttentionSpec, s).block_size == 256 for s in specs.values())
+
+
 def test_shared_cache_materializer_rejects_non_multiple_block_sizes():
     page_bytes = BACKEND.get_kv_cache_page_size_bytes(384, 2, 512, torch.bfloat16)
     bad_specs: list[AttentionSpec] = [
