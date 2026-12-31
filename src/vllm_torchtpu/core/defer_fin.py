@@ -36,7 +36,7 @@ from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
 
-# TODO(https://github.com/vllm-project/vllm/pull/77240): Remove this module
+# TODO(https://github.com/vllm-project/vllm/issues/79386): Remove this module
 # once vLLM supports wait-overlapped deferred block frees natively.
 
 OPEN_AFTER_NS = 2_000_000
@@ -48,6 +48,7 @@ _WAIT_START = "_tpu_defer_fin_wait_start_ns"
 _MAIN = threading.main_thread()
 # (scheduler, request, schedule count when queued)
 PENDING: collections.deque[tuple[Any, Any, int]] = collections.deque()
+_PENDING_COUNTS: dict[str, int] = {}
 _ORIG: dict[str, Any] = {}
 _state: dict[str, int] = {"in_update": 0, "seq": 0}
 stats: dict[str, int] = {
@@ -65,8 +66,17 @@ def enabled(vllm_config: Any) -> bool:
     return additional_config_bool(vllm_config, DEFER_FIN_KEY)
 
 
+def _pop_pending_count(req_id: str) -> None:
+    count = _PENDING_COUNTS.get(req_id, 0)
+    if count <= 1:
+        _PENDING_COUNTS.pop(req_id, None)
+    else:
+        _PENDING_COUNTS[req_id] = count - 1
+
+
 def _work_off(cause: str) -> None:
     sched, request, _ = PENDING.popleft()
+    _pop_pending_count(request.request_id)
     _ORIG["free"](sched, request)
     stats[cause] += 1
     del sched, request  # Request deallocates here when this was its last reference.
@@ -75,6 +85,20 @@ def _work_off(cause: str) -> None:
 def flush_all(cause: str = "idle") -> None:
     while PENDING:
         _work_off(cause)
+
+
+def _flush_req_id(req_id: str) -> None:
+    """Flush queued entries for ``req_id`` before a reused request allocates."""
+    keep: collections.deque[tuple[Any, Any, int]] = collections.deque()
+    while PENDING:
+        item = PENDING.popleft()
+        if item[1].request_id == req_id:
+            _pop_pending_count(req_id)
+            _ORIG["free"](item[0], item[1])
+            stats["readded"] += 1
+        else:
+            keep.append(item)
+    PENDING.extend(keep)
 
 
 def flush_due(sched: Any) -> None:
@@ -86,6 +110,7 @@ def flush_due(sched: Any) -> None:
         while PENDING:
             item = PENDING.popleft()
             if item[1].request_id in sched.requests:
+                _pop_pending_count(item[1].request_id)
                 _ORIG["free"](item[0], item[1])
                 stats["readded"] += 1
             else:
@@ -117,8 +142,15 @@ def _on_idle(_engine: Any) -> None:
 
 def make_free_request_blocks(orig: Any) -> Any:
     def _free_request_blocks(self: Any, request: Any) -> Any:
-        if _state["in_update"] and threading.current_thread() is _MAIN:
+        if (
+            _state["in_update"]
+            and threading.current_thread() is _MAIN
+            and self._request_blocks_can_be_freed(request)
+        ):
             PENDING.append((self, request, _state["seq"]))
+            _PENDING_COUNTS[request.request_id] = (
+                _PENDING_COUNTS.get(request.request_id, 0) + 1
+            )
             stats["deferred"] += 1
             if stats["deferred"] % LOG_EVERY == 0:
                 logger.info(
@@ -179,6 +211,10 @@ def make_reset_prefix_cache(orig: Any) -> Any:
 
 def make_allocate_slots(orig: Any) -> Any:
     def allocate_slots(self: Any, *args: Any, **kwargs: Any) -> Any:
+        if _PENDING_COUNTS and threading.current_thread() is _MAIN:
+            req = args[0] if args else kwargs.get("request")
+            if req is not None and req.request_id in _PENDING_COUNTS:
+                _flush_req_id(req.request_id)
         blocks = orig(self, *args, **kwargs)
         if blocks is None and PENDING and threading.current_thread() is _MAIN:
             flush_all("pressure")
@@ -235,13 +271,26 @@ def _install_scheduler_hooks(sched: Any) -> None:
             setattr(inst_reset, _PATCH_FLAG, True)
             inst_reset.__dict__["__wrapped__"] = bound_reset
             sched.reset_prefix_cache = inst_reset
+    if "schedule" in sched.__dict__:
+        bound_sched = sched.__dict__["schedule"]
+        if not getattr(bound_sched, _PATCH_FLAG, False):
+
+            def inst_schedule(*args: Any, **kwargs: Any) -> Any:
+                _state["seq"] += 1
+                if PENDING:
+                    flush_due(sched)
+                return bound_sched(*args, **kwargs)
+
+            setattr(inst_schedule, _PATCH_FLAG, True)
+            inst_schedule.__dict__["__wrapped__"] = bound_sched
+            sched.schedule = inst_schedule
 
 
 def attach(engine: Any) -> None:
     """Engage deferred block frees for ``engine`` when configured and eligible."""
     if not enabled(engine.vllm_config):
         return
-    if not spin_wait.is_multiproc_engine(engine):
+    if not spin_wait.is_multiproc_engine(engine) or engine.model_executor.uses_ray:
         logger.warning(
             "tpu_defer_fin not engaged: model_executor %s does not use "
             "SpinCondition; finished requests are freed as before",

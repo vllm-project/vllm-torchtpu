@@ -34,7 +34,7 @@ from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core import kv_cache_utils
 from vllm.v1.core.kv_cache_manager import KVCacheManager
-from vllm.v1.core.kv_cache_utils import init_none_hash
+from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
 from vllm.v1.executor.multiproc_executor import MultiprocExecutor
@@ -127,20 +127,23 @@ def _create_real_scheduler(model: str, *, num_blocks: int) -> Scheduler:
     )
 
 
-def _make_req(req_id: str, num_tokens: int, max_tokens: int = 1) -> Request:
+def _make_req(
+    req_id: str, num_tokens: int, *, token_id: int = 1, max_tokens: int = 1
+) -> Request:
     sampling_params = SamplingParams(ignore_eos=False, max_tokens=max_tokens)
     sampling_params.update_from_generation_config({}, EOS_TOKEN_ID)
     return Request(
         request_id=req_id,
-        prompt_token_ids=[1] * num_tokens,
+        prompt_token_ids=[token_id] * num_tokens,
         sampling_params=sampling_params,
         pooling_params=None,
-        eos_token_id=EOS_TOKEN_ID,
+        block_hasher=get_request_block_hasher(BLOCK_SIZE, sha256),
     )
 
 
 def _install_scoped(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(defer_fin, "PENDING", defer_fin.collections.deque())
+    monkeypatch.setattr(defer_fin, "_PENDING_COUNTS", {})
     monkeypatch.setattr(defer_fin, "_ORIG", {"free": Scheduler._free_request_blocks})
     monkeypatch.setattr(defer_fin, "_state", {"in_update": 0, "seq": 0})
     monkeypatch.setattr(defer_fin, "stats", dict.fromkeys(defer_fin.stats, 0))
@@ -174,6 +177,7 @@ def _install_scoped(monkeypatch: pytest.MonkeyPatch) -> None:
 class TestDeferFin:
     def test_defer_in_update_and_drain_in_wait_idle_and_stale(self, monkeypatch):
         monkeypatch.setattr(defer_fin, "PENDING", defer_fin.collections.deque())
+        monkeypatch.setattr(defer_fin, "_PENDING_COUNTS", {})
         monkeypatch.setattr(defer_fin, "_state", {"in_update": 0, "seq": 0})
         monkeypatch.setattr(defer_fin, "stats", dict.fromkeys(defer_fin.stats, 0))
         freed: list[str] = []
@@ -181,6 +185,10 @@ class TestDeferFin:
         class _FakeSched:
             def __init__(self):
                 self.requests = {}
+                self.can_free = True
+
+            def _request_blocks_can_be_freed(self, _req):
+                return self.can_free
 
             def _free_request_blocks(self, req):
                 freed.append(req.request_id)
@@ -204,16 +212,37 @@ class TestDeferFin:
         sched._free_request_blocks(SimpleNamespace(request_id="abort-1"))
         assert freed == ["abort-1"]
 
+        # Fenced frees (e.g. async KV consumer defer_block_free) must run
+        # immediately so upstream records the current sched_step_seq fence.
+        sched.can_free = False
+        sched.update_from_output(SimpleNamespace(request_id="fenced-1"))
+        assert freed == ["abort-1", "fenced-1"]
+        assert len(defer_fin.PENDING) == 0
+        sched.can_free = True
+
         sched.update_from_output(SimpleNamespace(request_id="fin-1"))
         sched.update_from_output(SimpleNamespace(request_id="fin-2"))
-        assert freed == ["abort-1"]
+        assert freed == ["abort-1", "fenced-1"]
+        assert len(defer_fin.PENDING) == 2
+
+        # Allocating slots for a reused request_id (e.g. from a wait hook)
+        # flushes the queued free for that request_id before allocating.
+        alloc_calls: list[str] = []
+        wrapped_alloc = defer_fin.make_allocate_slots(
+            lambda _self, req: alloc_calls.append(req.request_id) or object()
+        )
+        sched.update_from_output(SimpleNamespace(request_id="reused-wait"))
+        assert len(defer_fin.PENDING) == 3
+        wrapped_alloc(None, SimpleNamespace(request_id="reused-wait"))
+        assert freed == ["abort-1", "fenced-1", "reused-wait"]
+        assert alloc_calls == ["reused-wait"]
         assert len(defer_fin.PENDING) == 2
 
         cond = SimpleNamespace()
         # Before OPEN_AFTER_NS elapses, note_wait does not drain.
         defer_fin.note_wait(cond)
         defer_fin.note_wait(cond)
-        assert freed == ["abort-1"]
+        assert freed == ["abort-1", "fenced-1", "reused-wait"]
         assert len(defer_fin.PENDING) == 2
 
         # note_read resets _WAIT_START so a subsequent note_wait starts fresh.
@@ -225,7 +254,7 @@ class TestDeferFin:
         defer_fin.note_read(cond)
         assert getattr(cond, defer_fin._WAIT_START) == 0
         defer_fin.note_wait(cond)
-        assert freed == ["abort-1"]
+        assert freed == ["abort-1", "fenced-1", "reused-wait"]
         assert len(defer_fin.PENDING) == 2
 
         # Once _WAIT_START exceeds OPEN_AFTER_NS, note_wait drains one entry.
@@ -235,7 +264,7 @@ class TestDeferFin:
             time.monotonic_ns() - defer_fin.OPEN_AFTER_NS - 10_000,
         )
         defer_fin.note_wait(cond)
-        assert freed == ["abort-1", "fin-1"]
+        assert freed == ["abort-1", "fenced-1", "reused-wait", "fin-1"]
 
         # Re-added request id is flushed immediately on schedule() while an
         # unrelated queued entry stays in PENDING and is freed later.
@@ -243,8 +272,8 @@ class TestDeferFin:
         assert len(defer_fin.PENDING) == 2
         sched.requests["fin-2"] = object()
         sched.schedule()
-        assert freed == ["abort-1", "fin-1", "fin-2"]
-        assert defer_fin.stats["readded"] == 1
+        assert freed == ["abort-1", "fenced-1", "reused-wait", "fin-1", "fin-2"]
+        assert defer_fin.stats["readded"] == 2
         assert len(defer_fin.PENDING) == 1
 
         sched.update_from_output(SimpleNamespace(request_id="fin-3"))
@@ -257,7 +286,15 @@ class TestDeferFin:
                 q.get(block=True, timeout=0.001)
         finally:
             spin_wait.unregister_wait_hooks(on_idle=defer_fin._on_idle)
-        assert freed == ["abort-1", "fin-1", "fin-2", "fin-keep", "fin-3"]
+        assert freed == [
+            "abort-1",
+            "fenced-1",
+            "reused-wait",
+            "fin-1",
+            "fin-2",
+            "fin-keep",
+            "fin-3",
+        ]
 
         sched.update_from_output(SimpleNamespace(request_id="fin-stale"))
         for _ in range(defer_fin.MAX_LAG - 1):
@@ -270,21 +307,19 @@ class TestDeferFin:
     def test_real_scheduler_pressure_flush_avoids_preemption_and_reset_flushes(
         self, tiny_model: str, monkeypatch: pytest.MonkeyPatch
     ):
-        saved_none_hash = kv_cache_utils.NONE_HASH
-        monkeypatch.setattr(kv_cache_utils, "NONE_HASH", saved_none_hash)
+        monkeypatch.setattr(kv_cache_utils, "NONE_HASH", None, raising=False)
         init_none_hash(sha256)
         _install_scoped(monkeypatch)
 
         # 3 total blocks (1 null + 2 usable): r1 uses 2 blocks and finishes,
         # leaving 0 free blocks until deferred free is flushed on pressure.
         sched = _create_real_scheduler(tiny_model, num_blocks=3)
-        r1 = _make_req("r1", num_tokens=32, max_tokens=1)
+        r1 = _make_req("r1", num_tokens=32, token_id=1, max_tokens=1)
         sched.add_request(r1)
         out1 = sched.schedule()
         assert out1.total_num_scheduled_tokens == 32
         mro = ModelRunnerOutput(
             req_ids=["r1"],
-            req_id_to_index={"r1": 0},
             sampled_token_ids=[[EOS_TOKEN_ID]],
             logprobs=None,
             prompt_logprobs_dict={},
@@ -295,7 +330,7 @@ class TestDeferFin:
 
         # Next request needs 2 blocks: allocate_slots returns None, flushes
         # PENDING ("pressure"), and retries cleanly without preemption.
-        r2 = _make_req("r2", num_tokens=32, max_tokens=1)
+        r2 = _make_req("r2", num_tokens=32, token_id=2, max_tokens=1)
         sched.add_request(r2)
         out2 = sched.schedule()
         assert out2.total_num_scheduled_tokens == 32
@@ -306,7 +341,6 @@ class TestDeferFin:
         # (as pause_generation(mode="wait") does) must flush and succeed.
         mro2 = ModelRunnerOutput(
             req_ids=["r2"],
-            req_id_to_index={"r2": 0},
             sampled_token_ids=[[EOS_TOKEN_ID]],
             logprobs=None,
             prompt_logprobs_dict={},
@@ -338,15 +372,19 @@ class TestDeferFin:
             assert spin_wait._WAIT_HOOKS == []
             assert Scheduler._free_request_blocks is orig_free
 
-        # 2. Non-MultiprocExecutor -> refused.
-        eng_uni = SimpleNamespace(
-            vllm_config=SimpleNamespace(additional_config={DEFER_FIN_KEY: True}),
-            model_executor=object(),
-            scheduler=SimpleNamespace(),
-        )
-        defer_fin.attach(eng_uni)
-        assert spin_wait._WAIT_HOOKS == []
-        assert Scheduler._free_request_blocks is orig_free
+        # 2. Non-MultiprocExecutor or Ray-backed MultiprocExecutor -> refused.
+        class _FakeRayExecutor(MultiprocExecutor):
+            uses_ray = True
+
+        for executor in (object(), object.__new__(_FakeRayExecutor)):
+            eng_refused = SimpleNamespace(
+                vllm_config=SimpleNamespace(additional_config={DEFER_FIN_KEY: True}),
+                model_executor=executor,
+                scheduler=SimpleNamespace(),
+            )
+            defer_fin.attach(eng_refused)
+            assert spin_wait._WAIT_HOOKS == []
+            assert Scheduler._free_request_blocks is orig_free
 
         # 3. Unsupported prefill schedulers (and subclasses) that check free
         # blocks before super().schedule().
@@ -384,6 +422,7 @@ class TestDeferFin:
         self, monkeypatch: pytest.MonkeyPatch
     ):
         monkeypatch.setattr(defer_fin, "PENDING", defer_fin.collections.deque())
+        monkeypatch.setattr(defer_fin, "_PENDING_COUNTS", {})
         monkeypatch.setattr(defer_fin, "_ORIG", {})
         monkeypatch.setattr(defer_fin, "_state", {"in_update": 0, "seq": 0})
         monkeypatch.setattr(defer_fin, "stats", dict.fromkeys(defer_fin.stats, 0))
@@ -404,15 +443,18 @@ class TestDeferFin:
         monkeypatch.setattr(Scheduler, "reset_prefix_cache", orig_reset)
         monkeypatch.setattr(KVCacheManager, "allocate_slots", orig_alloc)
 
-        # Simulate abort_on_preemption capturing instance-bound methods on
-        # scheduler before defer_fin.attach() runs.
+        # Simulate abort_on_preemption / pd_prompt_tail capturing instance-bound
+        # methods on scheduler before defer_fin.attach() runs.
         events: list[str] = []
-        sched = SimpleNamespace()
+        sched = SimpleNamespace(requests={})
         sched.update_from_output = lambda: events.append(
             f"in_update={defer_fin._state['in_update']}"
         )
         sched.reset_prefix_cache = lambda: events.append(
             f"pending={len(defer_fin.PENDING)}"
+        )
+        sched.schedule = lambda: events.append(
+            f"seq={defer_fin._state['seq']},pending={len(defer_fin.PENDING)}"
         )
 
         eng = SimpleNamespace(
@@ -445,6 +487,7 @@ class TestDeferFin:
         # Second attach is idempotent (no stacked class or instance wrappers).
         wrapped_update = sched.update_from_output
         wrapped_reset = sched.reset_prefix_cache
+        wrapped_sched = sched.schedule
         defer_fin.attach(eng)
         assert defer_fin._ORIG["free"] is orig_free
         assert Scheduler._free_request_blocks is patched_free
@@ -454,12 +497,19 @@ class TestDeferFin:
         assert KVCacheManager.allocate_slots is patched_alloc
         assert sched.update_from_output is wrapped_update
         assert sched.reset_prefix_cache is wrapped_reset
+        assert sched.schedule is wrapped_sched
 
-        # Instance-bound wrappers track and restore in_update and flush on reset.
+        # Instance-bound wrappers track in_update, flush on reset, and advance
+        # seq / flush_due on schedule.
         sched.update_from_output()
         assert defer_fin._state["in_update"] == 0
         defer_fin.PENDING.append((sched, SimpleNamespace(request_id="r"), 0))
         monkeypatch.setitem(defer_fin._ORIG, "free", lambda _s, _r: None)
         sched.reset_prefix_cache()
         assert defer_fin.stats["reset"] == 1
-        assert events == ["in_update=1", "pending=0"]
+        defer_fin.PENDING.append((sched, SimpleNamespace(request_id="r-re"), 0))
+        sched.requests["r-re"] = object()
+        sched.schedule()
+        assert defer_fin._state["seq"] == 1
+        assert defer_fin.stats["readded"] == 1
+        assert events == ["in_update=1", "pending=0", "seq=1,pending=0"]

@@ -140,14 +140,16 @@ PATCHES = (
         _ENGINE,
         vllm_config=True,
     ),
-    # TODO(https://github.com/vllm-project/vllm/pull/77240): Remove once vLLM
-    # provides native wait-overlapped deferred block frees, SpinCondition
-    # wait/read hooks, spin_until_readable integration, and EngineCoreProc
-    # init/idle hooks (replacing EngineCoreProc.__init__ and input_queue.get).
+    # TODO(https://github.com/vllm-project/vllm/issues/79386): Remove once vLLM
+    # provides native wait-overlapped deferred block frees.
     Patch(
         "vllm_torchtpu.core.defer_fin:patch_defer_fin",
         ("engine_core",),
     ),
+    # TODO(https://github.com/vllm-project/vllm/pull/77240): Remove once vLLM
+    # provides native SpinCondition wait/read hooks, spin_until_readable
+    # integration, and EngineCoreProc init/idle hooks (replacing the
+    # EngineCoreProc.__init__ and input_queue.get wrappers in spin_wait.py).
     Patch(
         "vllm_torchtpu.core.spin_wait:patch_spin_until_readable",
         ("engine_core",),
