@@ -906,7 +906,7 @@ class TPUModelRunner(GPUModelRunner):
     _trace_replay: trace_replay.TraceReplayTracker | None = None
     _routed_experts: routed_experts.RoutedExpertsCapture | None = None
     # The per-layer specs the last get_kv_cache_spec() returned.
-    _kv_cache_spec: dict[str, KVCacheSpec] | None = None
+    _kv_cache_spec: dict[str, KVCacheLayerEntry] | None = None
     # Set at load when tpu_vocab_parallel_sampling="all" arms candidate verify
     # sampling under speculative decoding.
     _candidate_head: candidate_sampling.CandidateHead | None = None
@@ -2252,8 +2252,9 @@ class TPUModelRunner(GPUModelRunner):
             )
         self._refresh_smem_request_caps()
         with set_current_vllm_config(self.vllm_config):
-            self._kv_cache_spec = self.kv_cache_manager.get_kv_cache_spec()
-        return self._kv_cache_spec
+            specs = self.kv_cache_manager.get_kv_cache_spec()
+            self._kv_cache_spec = specs
+        return specs
 
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
         self._init_prefill_checkpoint_units(kv_cache_config)
