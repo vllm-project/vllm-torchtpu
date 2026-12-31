@@ -391,12 +391,13 @@ def arm_ws(plan: Any, layers: list, armed: Any, n: int) -> int:
     aux = tuple(a - 1 for a in plan.aux if first <= a - 1 < first + nl)
     ar_map = _ar_forms()
     ep_rtt = moe_kind == "ep" and "rtt" in _mega_moe_opts()
-    if ep_rtt:
-        from vllm_torchtpu.kernels.experimental.mkb import ep_routed
-        bad = [t for t in mb.ws_program_buckets() if "k" in ep_routed.scope_knobs(None, t)]
+    if ep_rtt and not standin:  # the stand-in EP tail is never traced
+        from vllm_torchtpu.kernels.experimental.mkb import ep_layer
+        g = mkb_layout._STACKS["ep_gate"]
+        gdt = jnp.bfloat16 if g.dtype == torch.bfloat16 else jnp.float32
+        bad = ep_layer.router_t_refusals(mb.ws_program_buckets(), int(g.shape[1]), gdt)
         if bad:
-            raise RuntimeError(f"MODE=ws TPU_MINIMAX_M3_MEGA_MOE_OPTS rtt with MKB_EP_SCOPE k at T{bad}: Kernel A's "
-                               "router_t needs the router weight in its own scratch (no gate_borrow)")
+            raise RuntimeError("MODE=ws TPU_MINIMAX_M3_MEGA_MOE_OPTS rtt: " + "; ".join(bad))
     for t in mb.ws_program_buckets():  # TPU_MINIMAX_M3_MK_WS_PAD srcs run their dst's program (build_pad_ops)
         c = WsCfg(t=t, axis=plan.axis, n=n, dcp=st["dcp"], hq=st["q_heads"], d=int(a0.head_dim), topk=st["topk"],
                   decode_rows=st["decode_rows"], eps=float(a0.q_norm.variance_epsilon), first=first, layers=nl,

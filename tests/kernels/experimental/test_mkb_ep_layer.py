@@ -257,3 +257,11 @@ def test_ep_moe_qkvn_ar_forms(t, ar):
         want = np.asarray(split_e4m3_matmul(xn, wq[k], sq[k]).astype(F32))
         rel = float(np.linalg.norm(q[k] - want) / np.linalg.norm(want))
         assert rel < 1e-2, (k, rel)
+
+
+def test_router_t_refusals_follow_gate_borrow():
+    """router_t is refused exactly where scope k's gate_borrow takes the router weight: k set, bf16 gate, E <= 2 T."""
+    bf16, f32 = jnp.bfloat16, jnp.float32
+    assert epl.router_t_refusals([16, 32, 64, 96], 128, bf16, scope="x+a") == []
+    assert [r.split(":")[0] for r in epl.router_t_refusals([16, 32, 64, 96], 128, bf16, scope="x+k")] == ["T64", "T96"]
+    assert epl.router_t_refusals([64, 96], 128, f32, scope="k") == []

@@ -81,6 +81,19 @@ def ka_scope_knobs(spec=None, t=None):
     return knobs
 
 
+def gate_borrow_on(sk, t, e, gate_dtype, router_prec="bf16"):
+    """Scope k's gate_borrow (mega_moe): the bf16 [E, H] router weight in Kernel A's part + output rows, E <= 2 T."""
+    return ("k" in sk and router_prec == "bf16" and jnp.dtype(gate_dtype) == jnp.dtype(BF16) and e % 2 == 0
+            and e // 2 <= mk.padded_rows(t))
+
+
+def router_t_refusals(buckets, e, gate_dtype, scope=None):
+    """Buckets whose EP block cannot take Kernel A's router_t: scope k's gate_borrow holds the router weight in
+    buffers router_t does not read (MKB_EP_SCOPE when scope is None)."""
+    return [f"T{t}: MKB_EP_SCOPE k borrows the router weight's VMEM (gate_borrow), router_t needs its own"
+            for t in buckets if gate_borrow_on(epr.scope_knobs(scope, t), t, e, gate_dtype)]
+
+
 def ep_stage(*, n, t, h, f, e, is2, num_experts, local, groups, num_moves, rank_axis, topk=4, routed_scale=2.0,
              eps=1e-6, act="swigluoai", chunk=1536, slots=3, nq=0, qkvn_eps=1e-6, gate_dtype=F32,
              sw_dtype=jnp.float8_e4m3fn, moe_offset=0, scale_pairs=False, refine=0, skip_padded=False,
@@ -126,8 +139,7 @@ def ep_stage(*, n, t, h, f, e, is2, num_experts, local, groups, num_moves, rank_
     sparts = epr.stream_parts(geom, interpret)
     # scope k: the router weight in Kernel A's part + output rows (mega_moe gate_borrow); needs the bf16 gate copy
     # (router_prec bf16 reads bf16(gate) either way: same bits) and E <= 2 T; otherwise k is a no-op
-    gate_borrow = ("k" in sk and router_prec == "bf16" and jnp.dtype(gate_dtype) == jnp.dtype(BF16)
-                   and e % 2 == 0 and e // 2 <= mp)
+    gate_borrow = gate_borrow_on(sk, t, e, gate_dtype, router_prec)
     # MKB_KA_PROBE: localization only, Kernel A's timing probes (mega_moe.kernel.PROBES, e.g. ar_local / shared_off_t)
     # rows / srows / f2 / slots describe the (unused) TP-dense records: any consistent values.
     fs = h // 2
