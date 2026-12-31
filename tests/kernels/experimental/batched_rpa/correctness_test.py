@@ -577,8 +577,10 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
     )
     def test_ragged_paged_attention_seq_along_lane_page_size(self, page_size, bq_sz):
         # page_size > 128 only matters for SEQ_ALONG_LANE, where tokens are packed
-        # along the lane dim. bq_sz=1 takes the decode stitch path, bq_sz=64 the
-        # prefill roll path. kv_lens are deliberately not multiples of 128.
+        # along the lane dim. Without a distribution every sequence is MIXED, so
+        # both bq_sz values take the prefill roll path (`_stitch_prefill_lane`):
+        # bq_sz=1 with one new token per sequence, bq_sz=64 with five. kv_lens
+        # are deliberately not multiples of 128.
         q_len = 1 if bq_sz == 1 else 5
         seq_lens = [(q_len, n) for n in (18, 129, 597, 1107, 31, 1328)]
         self._test_ragged_paged_attention(
