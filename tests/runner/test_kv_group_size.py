@@ -195,6 +195,18 @@ def test_tpu_builder_excludes_windowed_draft_bucket_from_gcd_group_size(monkeypa
     )
     assert sorted(len(g.layer_names) for g in target_groups) == [2, 2, 2, 2, 2]
 
+    # Full-attention draft bucket stays in sizing: gcd(4, 2) = 2 -> 3 groups.
+    full_draft = replace(attn, is_draft=True)
+    full_draft_groups = builder.get_kv_cache_groups(
+        vllm_config,
+        {
+            **{f"mamba.{i}": mamba for i in range(4)},
+            "draft.0": full_draft,
+            "draft.1": full_draft,
+        },
+    )
+    assert sorted(len(g.layer_names) for g in full_draft_groups) == [2, 2, 2]
+
 
 def test_tpu_builder_aligns_hidden_state_spec_alongside_gcd_groups(monkeypatch):
     """HiddenStateCacheSpec layers stay in their own page-aligned group."""
