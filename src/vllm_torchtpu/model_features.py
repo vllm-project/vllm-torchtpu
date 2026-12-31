@@ -165,6 +165,15 @@ class SharedFeatures:
         default="off", metadata=GRAPH_NEUTRAL
     )
 
+    # API server (core/reasoning_count_patch.py). Off by default: it replaces a
+    # vLLM method; per-field A/B pending.
+    # TODO(https://github.com/vllm-project/vllm/pull/69636):
+    # remove at the vLLM v0.35.0 pin bump.
+    # Graph-neutral: only the API server's output processing reads it.
+    reasoning_count_skip_tools: bool = dataclasses.field(
+        default=False, metadata=GRAPH_NEUTRAL
+    )
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
