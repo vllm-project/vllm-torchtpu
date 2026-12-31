@@ -821,6 +821,11 @@ class _Plan(NamedTuple):
     smem: list[tuple[int, ...]]
 
     @property
+    def scratch(self) -> list[tuple[tuple[int, ...], jnp.dtype]]:
+        """VMEM scratch: every buffer but k and gate when they are operands."""
+        return self.vmem[2:] if self.keys_in_vmem else self.vmem
+
+    @property
     def vmem_bytes(self) -> int:
         return sum(math.prod(shape) * jnp.dtype(dt).itemsize for shape, dt in self.vmem)
 
@@ -862,9 +867,9 @@ def _plan(
     # and gate in VMEM; longer ones copy them in behind the segment walk.
     keys_in_vmem = tokens <= num_seqs
     f32, u32, i32 = jnp.float32, jnp.uint32, jnp.int32
-    keys = [] if keys_in_vmem else [((tokens, _LANES), jnp.bfloat16)] * 2  # k, gate
     vmem = [
-        *keys,
+        ((tokens, _LANES), jnp.bfloat16),  # k (the operand when keys_in_vmem)
+        ((tokens, _LANES), jnp.bfloat16),  # gate (likewise)
         ((padded, _LANES), f32),  # k in f32
         ((padded, _LANES), f32),  # gate in f32
         ((segments, page_rows, _LANES), u32),  # pages
@@ -974,7 +979,7 @@ def write_pool_keys(
             ],
             out_specs=pl.BlockSpec(memory_space=pl.ANY),
             scratch_shapes=[
-                *(pltpu.VMEM(shape, dt) for shape, dt in plan.vmem),
+                *(pltpu.VMEM(shape, dt) for shape, dt in plan.scratch),
                 *(pltpu.SMEM(shape, jnp.int32) for shape in plan.smem),
                 pltpu.SemaphoreType.DMA((5,)),
             ],
