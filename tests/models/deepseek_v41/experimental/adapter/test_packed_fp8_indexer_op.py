@@ -30,6 +30,9 @@ from vllm_torchtpu.models.deepseek_v41.experimental.adapter import (
     indexer_select,
     packed_fp8_indexer_op,
 )
+from vllm_torchtpu.models.deepseek_v41.experimental.kernels.index_selection.fp8 import (
+    candidates as fp8_candidates,
+)
 from vllm_torchtpu.models.deepseek_v41.experimental.kernels.index_selection.fp8.cache import (  # noqa: E501
     PAGE_RECORDS,
     PAGE_ROWS,
@@ -434,7 +437,13 @@ def test_select_indices_and_blocks_unaligned_sparse_logits_fallback(monkeypatch)
         layout.page_size,
     )
     assert not index_candidates.can_gather_candidate_keys(
-        block_size, count, width, layout.page_size, alignment=128
+        block_size,
+        count,
+        width,
+        layout.page_size,
+        (layout.pages * layout.page_stride,),
+        tokens,
+        tpu_info=pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1),
     )
 
     captured: list[dict] = []
@@ -558,6 +567,98 @@ def test_select_indices_and_blocks_unaligned_sparse_logits_fallback(monkeypatch)
     monkeypatch.setattr(jax, "default_backend", lambda: "tpu")
     monkeypatch.setattr(pltpu, "get_tpu_info", lambda: v7x_info)
     _invoke_and_verify()
+
+    # 3. TPU v7x backend where aligned geometry exceeds the gathered K HBM cap
+    #    (8192 tokens x 2048 candidates x block 8 = 33 GiB) -> dense fallback.
+    def _forbid_prepare(*_args, **_kwargs):
+        raise AssertionError("prepare_candidate_keys must not run past HBM cap")
+
+    def _spy_select_shape_only(
+        q,
+        banks,
+        page_table,
+        weights,
+        lengths,
+        requests,
+        batch_max,
+        query_start_loc,
+        layout_arg,
+        topk_arg,
+        unordered_arg,
+        score_width_arg,
+        *,
+        from_scores,
+        blocks=None,
+        narrow_prefill=True,
+    ):
+        del (
+            q,
+            banks,
+            page_table,
+            weights,
+            requests,
+            batch_max,
+            query_start_loc,
+            layout_arg,
+        )
+        captured.append(
+            {
+                "topk": topk_arg,
+                "unordered": unordered_arg,
+                "score_width": score_width_arg,
+                "from_scores": from_scores,
+                "blocks": blocks,
+                "narrow_prefill": narrow_prefill,
+            }
+        )
+        return jnp.zeros((lengths.shape[0], min(topk_arg, score_width_arg)), jnp.int32)
+
+    monkeypatch.setattr(index_candidates, "prepare_candidate_keys", _forbid_prepare)
+    monkeypatch.setattr(index_candidates, "select_topk_indices", _spy_select_shape_only)
+    captured.clear()
+    wide_layout = PackedFP8Layout(pages=4096, page_size=128)
+    wide_layout_args = (
+        wide_layout.pages,
+        wide_layout.page_stride,
+        wide_layout.page_offset,
+        wide_layout.page_size,
+    )
+    large_out, large_cands_out = jax.eval_shape(
+        lambda q_, b0_, b1_, pt_, w_, n_, c_, r_, bm_, qsl_: (
+            index_candidates.select_indices_and_blocks(
+                q_,
+                (b0_, b1_),
+                pt_,
+                w_,
+                n_,
+                c_,
+                r_,
+                bm_,
+                qsl_,
+                wide_layout_args,
+                topk=512,
+                block_size=8,
+                candidate_write=False,
+                sparse_logits=True,
+                unordered=True,
+                score_width=524288,
+            )
+        ),
+        jax.ShapeDtypeStruct((8192, 32, 128), jnp.float8_e4m3fn),
+        jax.ShapeDtypeStruct((4096 * PAGE_ROWS, 128), jnp.int32),
+        jax.ShapeDtypeStruct((4096 * PAGE_ROWS, 128), jnp.int32),
+        jax.ShapeDtypeStruct((2, 4096), jnp.int32),
+        jax.ShapeDtypeStruct((8192, 32), jnp.float32),
+        jax.ShapeDtypeStruct((8192,), jnp.int32),
+        jax.ShapeDtypeStruct((8192, 2048), jnp.int32),
+        jax.ShapeDtypeStruct((8192,), jnp.int32),
+        jax.ShapeDtypeStruct((1,), jnp.int32),
+        jax.ShapeDtypeStruct((3,), jnp.int32),
+    )
+    assert len(captured) == 1
+    assert captured[0]["from_scores"].keywords["sparse_logits"] is True
+    assert large_out.shape == (8192, 512)
+    assert large_cands_out.shape == (8192, 2048)
 
 
 def test_select_from_prepared_candidates_unifies_skip_and_candidate_token_branches(
@@ -837,6 +938,42 @@ def test_sparse_mqa_indexer_caches_prepared_candidates_and_invalidates(monkeypat
     computed_qsl = calls[-1][1][7]
     assert computed_qsl.tolist() == [0, 2, 3, 5]
 
+    # Large-token HBM overflow (8192 tokens x 2048 candidates x block 8 = 33 GiB)
+    # falls back cleanly to `select` even on TPU v7x with valid geometry.
+    wide_layout = PackedFP8Layout(pages=4096, page_size=128)
+    wide_cache = packed_fp8_indexer_op.PackedFP8IndexCacheRows(
+        banks=(
+            torch.empty((4096 * PAGE_ROWS, 128), dtype=torch.int32, device="meta"),
+            torch.empty((4096 * PAGE_ROWS, 128), dtype=torch.int32, device="meta"),
+        ),
+        layout=wide_layout,
+    )
+    large_cands = torch.empty((8192, 2048), dtype=torch.int32, device="meta")
+    consumer_large = packed_fp8_indexer_op.SparseMQAIndexer(
+        k_cache_a,
+        topk_tokens=8,
+        candidate_blocks=large_cands,
+        candidate_block_size=8,
+        candidate_source_layer=0,
+        candidate_write=False,
+    )
+    sel_large, _ = consumer_large(
+        torch.empty((8192, 32, 128), dtype=torch.float8_e4m3fn, device="meta"),
+        torch.empty((8192, 32), dtype=torch.float32, device="meta"),
+        wide_cache,
+        torch.empty((2, 4096), dtype=torch.int32, device="meta"),
+        torch.empty((8192,), dtype=torch.int32, device="meta"),
+        torch.empty((8192,), dtype=torch.int32, device="meta"),
+        candidates=large_cands,
+        batch_max=batch_max,
+        unordered=True,
+        score_width=524288,
+        stage_cache=stage_cache,
+        query_start_loc=torch.empty((3,), dtype=torch.int32, device="meta"),
+    )
+    assert sel_large.eq(7).all()
+    assert calls[-1][0] == "select"
+
     # Dense source layer dispatches to `select` and forwards explicit query_start_loc.
     explicit_qsl = torch.tensor([0, 2, 3, 3], dtype=torch.int32)
     source = packed_fp8_indexer_op.SparseMQAIndexer(
@@ -867,37 +1004,77 @@ def test_sparse_mqa_indexer_caches_prepared_candidates_and_invalidates(monkeypat
 
 
 def test_can_gather_candidate_keys_guards(monkeypatch):
-    # On CPU, always False when alignment is resolved from backend.
-    assert not index_candidates.can_gather_candidate_keys(8, 128, 32768, 128)
-    # Explicit alignment bypasses backend lookup.
-    assert index_candidates.can_gather_candidate_keys(8, 128, 32768, 128, alignment=128)
-    assert not index_candidates.can_gather_candidate_keys(
-        8, 4, 32768, 128, alignment=128
+    """Adapter reuses kernel-owned can_gather_candidate_keys and SparseCore probe."""
+    assert (
+        index_candidates.can_gather_candidate_keys
+        is fp8_candidates.can_gather_candidate_keys
     )
 
-    # On TPU without SparseCore (e.g. v6e), always False.
+    # On CPU, backend lookup returns None / False.
+    monkeypatch.setattr(jax, "default_backend", lambda: "cpu")
+    assert index_candidates.sparsecore_gather_tpu_info() is None
+    assert not index_candidates.can_gather_candidate_keys(
+        8, 128, 32768, 128, (33,), 288
+    )
+
+    # Explicit v7x tpu_info bypasses backend lookup (used inside SparseMQAIndexer).
+    v7x_info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    assert index_candidates.can_gather_candidate_keys(
+        8, 128, 32768, 128, (33,), 288, tpu_info=v7x_info
+    )
+    assert not index_candidates.can_gather_candidate_keys(
+        8, 4, 32768, 128, (33,), 288, tpu_info=v7x_info
+    )
+
+    # On TPU without SparseCore (e.g. v6e), always None / False.
     v6e_info = types.SimpleNamespace(sparse_core=None, num_lanes=128)
     monkeypatch.setattr(jax, "default_backend", lambda: "tpu")
     monkeypatch.setattr(pltpu, "get_tpu_info", lambda: v6e_info)
-    assert not index_candidates.can_gather_candidate_keys(8, 128, 32768, 128)
+    assert index_candidates.sparsecore_gather_tpu_info() is None
+    assert not index_candidates.can_gather_candidate_keys(
+        8, 128, 32768, 128, (33,), 288
+    )
 
     # On TPU v7x (128 lanes, SparseCore present):
-    v7x_info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
     monkeypatch.setattr(pltpu, "get_tpu_info", lambda: v7x_info)
-    assert index_candidates.can_gather_candidate_keys(8, 2048, 32768, 128)
-    assert index_candidates.can_gather_candidate_keys(8, 128, 32768, 256)
-    assert index_candidates.can_gather_candidate_keys(16, 0, 1024, 128)
-    # Non-128-aligned candidate count.
-    assert not index_candidates.can_gather_candidate_keys(8, 4, 256, 128)
-    assert not index_candidates.can_gather_candidate_keys(8, 130, 32768, 128)
-    # count * block_size >= width.
-    assert not index_candidates.can_gather_candidate_keys(8, 2048, 16384, 128)
-    # Unsupported block_size.
-    assert not index_candidates.can_gather_candidate_keys(4, 128, 32768, 128)
-    # page_size < block_size or not divisible or non-power-of-two ratio.
-    assert not index_candidates.can_gather_candidate_keys(128, 128, 32768, 64)
-    assert not index_candidates.can_gather_candidate_keys(8, 128, 32768, 24)
-    assert not index_candidates.can_gather_candidate_keys(8, 128, 32768, 20)
+    assert index_candidates.sparsecore_gather_tpu_info() is v7x_info
+    assert index_candidates.can_gather_candidate_keys(
+        8, 2048, 32768, 128, (4096 * 33,), 288
+    )
+    assert index_candidates.can_gather_candidate_keys(
+        8, 128, 32768, 256, (1024 * 66,), 288
+    )
+    # HBM output cap rejects 8192 tokens @ 2048 candidates x block 8 (33 GiB),
+    # while explicit max_output_bytes overrides it.
+    assert not index_candidates.can_gather_candidate_keys(
+        8, 2048, 524288, 128, (4096 * 33, 4096 * 33), 8192
+    )
+    assert index_candidates.can_gather_candidate_keys(
+        8,
+        2048,
+        524288,
+        128,
+        (4096 * 33, 4096 * 33),
+        8192,
+        max_output_bytes=33 << 30,
+    )
+    # Empty count, non-128-aligned count, width, block/page geometry guards.
+    assert not index_candidates.can_gather_candidate_keys(16, 0, 1024, 128, (33,), 288)
+    assert not index_candidates.can_gather_candidate_keys(8, 4, 256, 128, (33,), 288)
+    assert not index_candidates.can_gather_candidate_keys(
+        8, 130, 32768, 128, (33,), 288
+    )
+    assert not index_candidates.can_gather_candidate_keys(
+        8, 2048, 16384, 128, (33,), 288
+    )
+    assert not index_candidates.can_gather_candidate_keys(
+        4, 128, 32768, 128, (33,), 288
+    )
+    assert not index_candidates.can_gather_candidate_keys(
+        128, 128, 32768, 64, (33,), 288
+    )
+    assert not index_candidates.can_gather_candidate_keys(8, 128, 32768, 24, (33,), 288)
+    assert not index_candidates.can_gather_candidate_keys(8, 128, 32768, 20, (33,), 288)
 
 
 @pytest.mark.parametrize(
@@ -1331,13 +1508,16 @@ def test_tpu_packed_fp8_cache_write_read_after_barrier_and_quantize_query():
             candidate_source_layer=0,
             candidate_write=False,
         )
-        assert consumer_mod._gather_alignment == pltpu.get_tpu_info().num_lanes
+        assert consumer_mod._gather_tpu_info == pltpu.get_tpu_info()
         assert index_candidates.can_gather_candidate_keys(
             block,
             count,
             width,
             idx_layout.page_size,
-            alignment=consumer_mod._gather_alignment,
+            (idx_bank.shape[0],),
+            rows,
+            table_columns=width // 256,
+            tpu_info=consumer_mod._gather_tpu_info,
         )
 
         def _compiled_step(q_in, w_in, pt, lens, reqs, cands_in, bmax):

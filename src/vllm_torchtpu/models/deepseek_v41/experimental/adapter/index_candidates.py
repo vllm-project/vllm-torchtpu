@@ -40,46 +40,20 @@ from .indexer_select import (
 )
 
 PreparedCandidates = _fp8_candidates.PreparedCandidates
+can_gather_candidate_keys = _fp8_candidates.can_gather_candidate_keys
 prepare_candidate_keys = _fp8_candidates.prepare_candidate_keys
 candidate_windows = _fp8_sparse_logits.candidate_windows
 fp8_gathered_mqa_logits = _fp8_sparse_logits.fp8_gathered_mqa_logits
 
 
-def sparsecore_gather_alignment() -> int | None:
-    """Return TPU lane alignment for SparseCore gather, or None if unavailable."""
+def sparsecore_gather_tpu_info() -> pltpu.TpuInfo | None:
+    """Return TPU info when SparseCore is available, or None otherwise."""
     if jax.default_backend() != "tpu":
         return None
     info = pltpu.get_tpu_info()
     if info.sparse_core is None:
         return None
-    return info.num_lanes
-
-
-def can_gather_candidate_keys(
-    block_size: int,
-    count: int,
-    width: int,
-    page_size: int,
-    *,
-    alignment: int | None = None,
-) -> bool:
-    """Return True when candidate keys satisfy SparseCore metadata/gather guards."""
-    if (
-        block_size not in (8, 16, 32, 64, 128)
-        or count < 0
-        or count * block_size >= width
-        or page_size < block_size
-        or page_size % block_size != 0
-    ):
-        return False
-    per_page = page_size // block_size
-    if per_page & (per_page - 1):
-        return False
-    if alignment is None:
-        alignment = sparsecore_gather_alignment()
-    if alignment is None:
-        return False
-    return count % alignment == 0
+    return info
 
 
 def should_skip_candidates(
@@ -250,7 +224,18 @@ def select_indices_and_blocks(
     gather = (
         sparse_logits
         and q.shape[0] > 0
-        and can_gather_candidate_keys(block_size, count, score_width, layout.page_size)
+        and can_gather_candidate_keys(
+            block_size,
+            count,
+            score_width,
+            layout.page_size,
+            tuple(bank.shape[0] for bank in banks),
+            q.shape[0],
+            table_columns=page_table.shape[1],
+            heads=q.shape[1],
+            dim=q.shape[2],
+            q_itemsize=q.dtype.itemsize,
+        )
     )
     filter_candidates = sparse_logits and not gather
     blocks = None
@@ -292,10 +277,6 @@ def select_indices_and_blocks(
         return dense()
 
     def from_candidates():
-        if not count:
-            return jnp.full(
-                (q.shape[0], min(topk, score_width)), -1, jnp.int32
-            ), candidates
         prepared = prepare_candidate_keys(
             banks,
             page_table,

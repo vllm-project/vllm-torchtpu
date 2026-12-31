@@ -34,7 +34,7 @@ from .index_candidates import (
     select_from_prepared_candidates,
     select_indices_and_blocks,
     should_skip_candidates,
-    sparsecore_gather_alignment,
+    sparsecore_gather_tpu_info,
 )
 
 _ops: dict[str, Any] = {}
@@ -107,7 +107,7 @@ class SparseMQAIndexer(torch.nn.Module):
         self.candidate_write = candidate_write
         # Resolve hardware SparseCore availability once at module init so
         # forward() stays free of JAX backend probes under fullgraph compile.
-        self._gather_alignment = sparsecore_gather_alignment()
+        self._gather_tpu_info = sparsecore_gather_tpu_info()
 
     def forward(
         self,
@@ -134,13 +134,19 @@ class SparseMQAIndexer(torch.nn.Module):
             and stage_cache is not None
             and q.shape[0] > 0
             and candidates.shape[1] > 0
-            and self._gather_alignment is not None
+            and self._gather_tpu_info is not None
             and can_gather_candidate_keys(
                 block_size,
                 candidates.shape[1],
                 score_width,
                 cache.layout.page_size,
-                alignment=self._gather_alignment,
+                tuple(bank.shape[0] for bank in cache.banks),
+                q.shape[0],
+                table_columns=page_table.shape[1],
+                heads=q.shape[1],
+                dim=q.shape[2],
+                q_itemsize=q.element_size(),
+                tpu_info=self._gather_tpu_info,
             )
         ):
             assert self.candidate_source_layer is not None

@@ -12,11 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from .candidates import can_gather_candidate_keys
+from .candidates import can_gather_candidate_keys, gathered_candidate_keys_bytes
 from .sparse_logits import gathered_mqa_vmem_bytes, gathered_mqa_vmem_limit_bytes
 
 __all__ = [
     "can_gather_candidate_keys",
+    "gathered_candidate_keys_bytes",
     "gathered_mqa_vmem_bytes",
     "gathered_mqa_vmem_limit_bytes",
 ]
