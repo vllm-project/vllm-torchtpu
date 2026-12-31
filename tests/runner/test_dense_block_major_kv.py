@@ -1097,37 +1097,57 @@ def test_seq_along_lane_helpers_recognize_blhnc_and_lbhnc(monkeypatch):
     unset_cfg = cast(
         Any, SimpleNamespace(cache_config=SimpleNamespace(kv_cache_layout=None))
     )
-    for val, expected in [
-        ("HND", True),
-        ("LBHNC", True),
-        ("BLHNC", True),
-        ("NHD", False),
-        ("LBNHC", False),
-        ("BLNHC", False),
-        (None, False),
-    ]:
-        monkeypatch.setattr(vllm_envs, "VLLM_KV_CACHE_LAYOUT", val)
-        assert attn_adapter.is_seq_along_lane_vllm_config(None) is expected
-        assert tpu_connector._raiden_seq_on_lane_layout(unset_cfg) is expected
-        assert raiden_pd_validation._raiden_seq_on_lane_layout(unset_cfg) is expected
+    # setenv, not setattr: vllm.envs resolves its attributes lazily, and
+    # setattr would leave the value pinned for later files.
+    was_cached = vllm_envs._is_envs_cache_enabled()
+    vllm_envs.disable_envs_cache()
+    try:
+        for val, expected in [
+            ("HND", True),
+            ("LBHNC", True),
+            ("BLHNC", True),
+            ("NHD", False),
+            ("LBNHC", False),
+            ("BLNHC", False),
+            (None, False),
+        ]:
+            if val is None:
+                monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
+            else:
+                monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", val)
+            assert attn_adapter.is_seq_along_lane_vllm_config(None) is expected
+            assert tpu_connector._raiden_seq_on_lane_layout(unset_cfg) is expected
+            assert (
+                raiden_pd_validation._raiden_seq_on_lane_layout(unset_cfg) is expected
+            )
 
-    monkeypatch.setattr(vllm_envs, "VLLM_KV_CACHE_LAYOUT", "BOGUS")
-    with pytest.raises(ValueError, match="Unknown VLLM_KV_CACHE_LAYOUT"):
-        attn_adapter.is_seq_along_lane_vllm_config(None)
+        # vLLM rejects an unknown value when it reads the variable, so this one
+        # patches the attribute. patch.object deletes it on exit.
+        with (
+            patch.object(vllm_envs, "VLLM_KV_CACHE_LAYOUT", "BOGUS"),
+            pytest.raises(ValueError, match="Unknown VLLM_KV_CACHE_LAYOUT"),
+        ):
+            attn_adapter.is_seq_along_lane_vllm_config(None)
 
-    # Resolved cache_config.kv_cache_layout must win even when VLLM_KV_CACHE_LAYOUT
-    # is unset (the direct CacheConfig route tested above).
-    monkeypatch.setattr(vllm_envs, "VLLM_KV_CACHE_LAYOUT", None)
-    for layout_name, expected in [
-        ("BLHNC", True),
-        ("LBHNC", True),
-        ("BLNHC", False),
-        ("LBNHC", False),
-    ]:
-        cfg = _make_vllm_config(backend=AttentionBackendEnum.CUSTOM, layout=layout_name)
-        assert attn_adapter.is_seq_along_lane_vllm_config(cfg) is expected
-        assert tpu_connector._raiden_seq_on_lane_layout(cfg) is expected
-        assert raiden_pd_validation._raiden_seq_on_lane_layout(cfg) is expected
+        # Resolved cache_config.kv_cache_layout must win even when
+        # VLLM_KV_CACHE_LAYOUT is unset (the direct CacheConfig route tested
+        # above).
+        monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
+        for layout_name, expected in [
+            ("BLHNC", True),
+            ("LBHNC", True),
+            ("BLNHC", False),
+            ("LBNHC", False),
+        ]:
+            cfg = _make_vllm_config(
+                backend=AttentionBackendEnum.CUSTOM, layout=layout_name
+            )
+            assert attn_adapter.is_seq_along_lane_vllm_config(cfg) is expected
+            assert tpu_connector._raiden_seq_on_lane_layout(cfg) is expected
+            assert raiden_pd_validation._raiden_seq_on_lane_layout(cfg) is expected
+    finally:
+        if was_cached:
+            vllm_envs.enable_envs_cache()
 
     # Passing seq_along_lane=True reshapes an HND/BLHNC pool with kernel_block_size
     # on axis -1 even when VLLM_KV_CACHE_LAYOUT is unset.
@@ -1199,7 +1219,7 @@ def test_dense_bundle_initialize_kernel_builds_block_major_op_and_distinct_layou
     assert built_calls[0]["op_name"] != built_calls[1]["op_name"]
 
 
-def test_materialize_dense_bundle_rejects_compresses_rows_and_oversized_custom_block():
+def test_materialize_dense_bundle_rejects_compressed_rows_and_oversized_custom_block():
     from vllm_torchtpu.kv_cache_materializer import materialize_dense_block_major_bundle
 
     # 1. CUSTOM with block_size=512 (exceeds supported [128, 256]) fails closed
@@ -1324,7 +1344,8 @@ def test_bind_dense_bundle_fails_closed_on_missing_layers_without_mutating_runne
             {},
             "KV-sharing layers",
         ),
-        ({}, {"is_ds_v4": True}, "DSv4"),
+        ({}, {"is_ds_v4": True}, "DSv4 packed"),
+        ({}, {"is_ds_v41": True}, "DSv4.1 word-pool"),
     ],
 )
 def test_dense_block_major_rejects_unsupported_features(

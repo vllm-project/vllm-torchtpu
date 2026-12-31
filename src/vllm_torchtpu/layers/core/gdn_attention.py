@@ -990,6 +990,9 @@ def run_jax_gdn_attention_pooled(
           checkpoint query offsets (0 for none).
         prefill_ckpt_indices: Optional (max_reqs,) int32 destination block IDs
           for prefill checkpoints (-1 for none).
+        seq_along_lane: Whether `recurrent_state` is a SEQ_ALONG_LANE (HND)
+          pool, with each kernel block's tokens on the last axis. The caller
+          reads it from the resolved KV cache layout.
         kernel_module: The GDN v3 wrapper module to run, by name
           (`gdn_kernel_wrapper`); None runs `kernels/gdn/v3`.
         kernel_options: More keyword arguments of the module's
