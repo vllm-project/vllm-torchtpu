@@ -23,7 +23,7 @@ import torch
 from vllm import SamplingParams
 from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
 
-from vllm_torchtpu.runner import tpu_runner
+from vllm_torchtpu.runner import spec_verify_argmax, tpu_runner
 from vllm_torchtpu.runner.device_decode import slots as slots_mod
 from vllm_torchtpu.runner.device_decode.slots import (
     MIRROR_MISMATCH,
@@ -441,7 +441,8 @@ class Bfloat16LogitsModel(Float32LogitsModel):
 
 class DtypeRecordingVerifier:
     """A rejection sampler that records the dtype of the target logits it
-    verifies on and of its temperatures (None on the greedy path)."""
+    verifies on (None when it verifies from the argmax) and of its
+    temperatures (None on the greedy path)."""
 
     synthetic_mode = False
 
@@ -449,7 +450,12 @@ class DtypeRecordingVerifier:
         self.seen = set()
 
     def __call__(self, *, draft_token_ids, target_logits, temperatures=None, **_):
-        self.seen.add((target_logits.dtype, getattr(temperatures, "dtype", None)))
+        self.seen.add(
+            (
+                getattr(target_logits, "dtype", None),
+                getattr(temperatures, "dtype", None),
+            )
+        )
         return draft_token_ids
 
 
@@ -541,26 +547,31 @@ def test_sampling_warmups_compile_for_the_logits_dtype_the_warmup_records(
     assert warmed == {served}
     assert gathered == {logits.dtype}
 
-    # A spec-decode verify step gathers its bonus and target rows from the
-    # step's logits, then verifies on the target rows; a sampled step also
-    # passes the temperatures `_build_padded_sampling_params` stages.
+    # A spec-decode verify step reads its bonus and target tokens from the
+    # step's logits: a greedy step from their argmax, its dense fallback and a
+    # sampled step from the gathered rows, which they verify on. A sampled
+    # step also passes the temperatures `_build_padded_sampling_params` stages.
     monkeypatch.setattr(TPUModelRunner, "_is_async_drafter", True)
     runner.speculative_config = SimpleNamespace(num_speculative_tokens=1)
     runner._greedy_head_owner = None
     gathered.clear()
 
+    def argmax_ids(dummy_logits, bonus_logits_indices, target_logits_indices):
+        gathered.add(dummy_logits.dtype)
+        return bonus_logits_indices.long(), target_logits_indices.long()
+
     def bonus_and_target(dummy_logits, bonus_logits_indices, target_logits_indices):
         gathered.add(dummy_logits.dtype)
         return bonus_logits_indices.long(), dummy_logits[target_logits_indices]
 
-    runner.spec_bonus_and_target_logits = bonus_and_target
+    monkeypatch.setattr(spec_verify_argmax, "spec_bonus_and_target_argmax", argmax_ids)
     runner.spec_gather_bonus_and_target_logits = bonus_and_target
     runner.rejection_sampler = verifier = DtypeRecordingVerifier()
     # A greedy drafter: the random path warms without draft probabilities.
     runner.drafter = None
     runner._precompile_rejection_sampler()
     assert gathered == {logits.dtype}
-    assert verifier.seen == {(logits.dtype, None), served}
+    assert verifier.seen == {(None, None), (logits.dtype, None), served}
 
 
 def test_a_new_slot_needs_the_recorded_logits_dtype(monkeypatch):
