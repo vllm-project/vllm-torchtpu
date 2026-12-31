@@ -482,12 +482,12 @@ def fused_post_pre_gated(
             (aliased), or unwritten without it.
         operands_in_hbm: keep every operand in HBM for the kernel's own
             pipeline to read. A seam right after a kernel that declares all
-            of VMEM (the fused MoE) otherwise has XLA stage its small
-            operands into VMEM one copy after another once that kernel ends.
+            of VMEM otherwise has XLA stage its small operands into VMEM one
+            copy after another once that kernel ends.
         streams_in_hbm: write ``new_res2d``, ``post_mix`` and ``comb_mix`` to
             HBM. They are read only by the next seam, so before a sublayer
-            that takes most of VMEM (the fused MoE, the DSA attention) XLA
-            would otherwise copy them out of VMEM after this call, exposed.
+            that takes most of VMEM (the DSA attention) XLA would otherwise
+            copy them out of VMEM after this call, exposed.
 
     Returns:
         new_res2d: (num_tokens, hc_mult * hidden_size), bfloat16.

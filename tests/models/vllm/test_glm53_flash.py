@@ -325,33 +325,22 @@ def test_hyper_connection_keeps_the_checkpoint_parameters():
 
 
 @pytest.mark.parametrize(
-    "follows_moe, precedes_moe, precedes_mla, precedes_kda",
-    [
-        (False, False, False, True),
-        (True, False, True, False),
-        (False, True, False, False),
-    ],
+    "precedes_mla, precedes_kda", [(False, True), (True, False), (False, False)]
 )
 def test_hyper_connection_runs_gated_dsv4_ops_with_glm_constants(
-    monkeypatch, follows_moe, precedes_moe, precedes_mla, precedes_kda
+    monkeypatch, precedes_mla, precedes_kda
 ):
     """The gated DeepSeek-V4 ops are built once per site with GLM's constants
     (one eps for the pre gates and Sinkhorn, post multiplier 2, the sublayer
     RMSNorm eps) and take the weights prepared at load plus the sublayer
-    norm weight; their layer input is already normalized. A site right after
-    a MoE layer keeps its seam's operands in HBM; one right before the MoE or
-    the MLA attention writes its streams there; one right before the KDA
+    norm weight; their layer input is already normalized. A site right before
+    the MLA attention writes its streams to HBM; one right before the KDA
     attention asks for the reduce seam's layer input per row chunk."""
     from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4 import (
         deepseek_v4_mhc_op,
     )
 
-    hc = _hc_site(
-        follows_moe=follows_moe,
-        precedes_moe=precedes_moe,
-        precedes_mla=precedes_mla,
-        precedes_kda=precedes_kda,
-    )
+    hc = _hc_site(precedes_mla=precedes_mla, precedes_kda=precedes_kda)
     hc.process_weights_after_loading()
     built, calls = [], []
 
@@ -383,8 +372,7 @@ def test_hyper_connection_runs_gated_dsv4_ops_with_glm_constants(
             (1e-5, 1e-6, 1e-6, 2.0, 20, 1e-5),
             {
                 "reduce_fused": False,
-                "operands_in_hbm": follows_moe,
-                "streams_in_hbm": precedes_moe or precedes_mla,
+                "streams_in_hbm": precedes_mla,
                 "layer_in_chunks": precedes_kda,
             },
         )

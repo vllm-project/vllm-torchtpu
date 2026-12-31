@@ -707,26 +707,16 @@ class Glm5NextHyperConnection(nn.Module):
         hc_sinkhorn_iters: int,
         hc_eps: float,
         rms_norm_eps: float,
-        follows_moe: bool = False,
-        precedes_moe: bool = False,
         precedes_mla: bool = False,
         precedes_kda: bool = False,
     ) -> None:
         super().__init__()
         self.hidden_size = hidden_size
         self.hc_mult = hc_mult
-        # Set when the previous layer's FFN is the MoE (in decode, the fused
-        # MoE kernel, which declares all of VMEM): the seam's operands then
-        # stay in HBM (`operands_in_hbm`). Pinning is bit-exact, so the flag
-        # is harmless where that call does not run (prefill, a PP stage's
-        # first layer).
-        self.follows_moe = follows_moe
-        # Set when the sublayer after this site is the MoE or the MLA (DSA)
-        # attention, whose decode kernels take most of VMEM: the seam writes
-        # the streams (read only by the next seam) to HBM itself, instead of
-        # XLA copying them out of VMEM after it (`streams_in_hbm`). Also
-        # bit-exact.
-        self.precedes_moe = precedes_moe
+        # Set when the sublayer after this site is the MLA (DSA) attention,
+        # whose decode kernels take most of VMEM: the seam writes the streams
+        # (read only by the next seam) to HBM itself, instead of XLA copying
+        # them out of VMEM after it (`streams_in_hbm`). Bit-exact.
         self.precedes_mla = precedes_mla
         # Set before the KDA attention, which projects its input per row
         # chunk (`layer_in_row_chunks`): the row-chunked reduce seam then
@@ -806,8 +796,7 @@ class Glm5NextHyperConnection(nn.Module):
                 self.rms_norm_eps,
                 # Its all-reduce runs over the EP mesh.
                 reduce_fused=ep_group_is_tp_group(),
-                operands_in_hbm=self.follows_moe,
-                streams_in_hbm=self.precedes_moe or self.precedes_mla,
+                streams_in_hbm=self.precedes_mla,
                 layer_in_chunks=self.precedes_kda,
             )
             object.__setattr__(self, "_mhc_ops_instance", ops)
@@ -901,15 +890,10 @@ class Glm5NextDecoderLayer(nn.Module):
         # The layer's first seam fuses the previous layer's FFN post.
         self.attn_hc = Glm5NextHyperConnection(
             **hc_kwargs,
-            follows_moe=layer_idx > 0
-            and config.mlp_layer_types[layer_idx - 1] == "sparse",
             precedes_mla=not is_kda_layer(config, layer_idx),
             precedes_kda=is_kda_layer(config, layer_idx),
         )
-        self.ffn_hc = Glm5NextHyperConnection(
-            **hc_kwargs,
-            precedes_moe=config.mlp_layer_types[layer_idx] == "sparse",
-        )
+        self.ffn_hc = Glm5NextHyperConnection(**hc_kwargs)
 
         if is_kda_layer(config, layer_idx):
             self.self_attn: (
