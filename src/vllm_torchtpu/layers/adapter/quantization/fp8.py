@@ -1201,6 +1201,7 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         from vllm_torchtpu.layers.adapter.fused_moe_ep import (
             FUSED_MOE_EP_OP_ATTR,
             prebuild_fused_moe_ep,
+            register_folded_w2_scale_buffer,
             register_score_bias_buffer,
         )
 
@@ -1223,6 +1224,7 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             # 'score_bias'`. Passing the operand at the call site is not
             # sufficient on its own; it has to exist.
             register_score_bias_buffer(layer)
+            register_folded_w2_scale_buffer(layer)
         from vllm_torchtpu.layers.adapter.routing_moe import (
             ROUTING_MOE_OP_ATTR,
             prebuild_routing_moe,
@@ -1278,19 +1280,21 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         # `noaux_tc` router carries the bias and does not. The nvfp4 and mxfp4
         # methods already pass it.
         from vllm_torchtpu.layers.adapter.fused_moe_ep import (
+            folded_w2_scale_operand,
             fused_moe_ep,
             fused_moe_ep_supported,
             score_bias_operand,
+            should_use_fused_moe_ep,
         )
 
-        if fused_moe_ep_supported(self):
+        if should_use_fused_moe_ep(self, layer, x.shape[0]):
             return fused_moe_ep(
                 self,
                 x,
                 layer.w13_weight,
                 layer.w2_weight,
                 layer.w13_weight_scale_inv,
-                layer.w2_weight_scale_inv,
+                folded_w2_scale_operand(layer, layer.w2_weight_scale_inv),
                 router_logits,
                 score_bias_operand(layer),
                 is_sequence_parallel=layer.moe_config.is_sequence_parallel,
@@ -1332,9 +1336,11 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         )
 
         # Either reason to take the collectives from vLLM leaves the routing
-        # tensors local here, still holding this rank's own tokens. (The third
-        # reason, the fused EP kernel, returned above.)
-        owns_collectives = moe_owns_collectives()
+        # tensors local here, still holding this rank's own tokens. If
+        # fused_moe_ep is armed (so supports_internal_mk stripped vLLM's
+        # collectives) but gated off for this token bucket, the fallback path
+        # still owns the collectives.
+        owns_collectives = moe_owns_collectives() or fused_moe_ep_supported(self)
 
         if envs.TPU_MOE_SKIP_PADDED_TOKENS:
             topk_ids, topk_weights = token_padding.zero_routing_weights_for_padding(

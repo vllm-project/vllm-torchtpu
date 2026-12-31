@@ -1442,3 +1442,107 @@ def test_the_built_op_lets_the_kernel_pick_the_tile(monkeypatch):
     rank = jnp.zeros((1, 1), dtype=jnp.int32)
     closures[0](x, None, None, None, None, jnp.zeros((8, 4)), rank)
     assert kernel.call_args.kwargs["capacity"] is None
+
+
+class _FakeGemma4Router:
+    """Minimal stand-in matching ``Gemma4Router.routing_function`` contract."""
+
+    def __init__(self, per_expert_scale: torch.Tensor) -> None:
+        self.per_expert_scale = per_expert_scale
+
+    def routing_function(self, hidden_states, gating_output, topk, renormalize):
+        raise AssertionError("fused EP should not invoke custom_routing_function")
+
+
+_FakeGemma4Router.__name__ = "Gemma4Router"
+
+
+def test_gelu_tanh_activation_in_kernel_and_bridge():
+    import jax
+
+    from vllm_torchtpu.kernels.fused_moe.v2.kernel import ACT_FNS, _apply_act
+
+    assert "gelu_tanh" in ACT_FNS
+    gate = jnp.linspace(-3.0, 3.0, 16, dtype=jnp.float32)
+    up = jnp.linspace(-1.5, 2.5, 16, dtype=jnp.float32)
+    got = _apply_act(gate, up, "gelu_tanh")
+    expected = jax.nn.gelu(gate, approximate=True) * up
+    np.testing.assert_allclose(np.asarray(got), np.asarray(expected), atol=1e-6)
+
+    layer = _layer()
+    assert _prebuild(layer, activation="gelu_tanh") == "op"
+
+
+def test_gemma4_router_admitted_and_per_expert_scale_folded_per_ep_rank():
+    global_experts, local_experts, hidden, inter = 8, 4, 8, 16
+    per_expert_scale = torch.linspace(0.5, 1.9, global_experts, dtype=torch.float32)
+    router = _FakeGemma4Router(per_expert_scale)
+
+    layer = torch.nn.Module()
+    base = _layer(
+        experts=local_experts,
+        hidden=hidden,
+        inter=inter,
+        global_num_experts=global_experts,
+        custom_routing_function=router.routing_function,
+        renormalize=True,
+    )
+    for k, v in vars(base).items():
+        setattr(layer, k, v)
+    layer.w2_weight_scale_inv = torch.rand(local_experts, 1, 1, hidden) + 0.1
+    orig_scale = layer.w2_weight_scale_inv.clone()
+
+    assert _prebuild(layer, activation="gelu_tanh") == "op"
+
+    for ep_rank in (0, 1):
+        folded = bridge.register_folded_w2_scale_buffer(layer, ep_rank=ep_rank)
+        assert folded is not None
+        # Original scale must remain unmodified for small-batch fallback paths.
+        assert torch.equal(layer.w2_weight_scale_inv, orig_scale)
+        expected_slice = per_expert_scale[
+            ep_rank * local_experts : (ep_rank + 1) * local_experts
+        ].reshape(local_experts, 1, 1, 1)
+        torch.testing.assert_close(
+            bridge.folded_w2_scale_operand(layer, layer.w2_weight_scale_inv),
+            orig_scale * expected_slice,
+            rtol=1e-6,
+            atol=1e-6,
+        )
+
+
+def test_gemma4_router_refuses_bad_config_and_arbitrary_custom_router():
+    per_expert_scale = torch.ones(8, dtype=torch.float32)
+    # Wrong renormalize=False -> refused.
+    bad_renorm = _layer(
+        custom_routing_function=_FakeGemma4Router(per_expert_scale).routing_function,
+        renormalize=False,
+    )
+    assert _prebuild(bad_renorm, renormalize=False) is None
+
+    # Wrong per_expert_scale length -> refused.
+    bad_len = _layer(
+        custom_routing_function=_FakeGemma4Router(torch.ones(5)).routing_function,
+        renormalize=True,
+    )
+    assert _prebuild(bad_len) is None
+
+    # Arbitrary non-Gemma4 custom router -> still refused.
+    arbitrary = _layer(
+        custom_routing_function=lambda *args, **kwargs: None,
+        renormalize=True,
+    )
+    assert _prebuild(arbitrary) is None
+
+
+def test_should_use_fused_moe_ep_gates_folded_layers_at_256_tokens():
+    owner = SimpleNamespace(**{bridge.FUSED_MOE_EP_OP_ATTR: "op"})
+    plain_layer = SimpleNamespace()
+    folded_layer = SimpleNamespace(
+        **{bridge.FUSED_MOE_EP_FOLDED_W2_SCALE_ATTR: torch.ones(4, 1, 1, 8)}
+    )
+    for n in (16, 64, 128, 255):
+        assert bridge.should_use_fused_moe_ep(owner, plain_layer, n) is True
+        assert bridge.should_use_fused_moe_ep(owner, folded_layer, n) is False
+    for n in (256, 512, 4096):
+        assert bridge.should_use_fused_moe_ep(owner, plain_layer, n) is True
+        assert bridge.should_use_fused_moe_ep(owner, folded_layer, n) is True

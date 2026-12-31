@@ -737,6 +737,111 @@ def _check_staged_scale_layouts(tables) -> None:
 # The buffer `register_score_bias_buffer` stages the bias operand under, and
 # the name callers read back to hand to `fused_moe_ep`.
 FUSED_MOE_EP_SCORE_BIAS_ATTR = "_tpu_fused_score_bias"
+# The buffer `register_folded_w2_scale_buffer` stages the per-expert-scaled
+# `w2_weight_scale_inv` under for layers whose router folds a static
+# `per_expert_scale` into routing weights (e.g. Gemma 4 26B MoE). Keeping the
+# folded copy separate leaves `layer.w2_weight_scale_inv` untouched for
+# small-batch fallback paths that still execute `custom_routing_function`.
+FUSED_MOE_EP_FOLDED_W2_SCALE_ATTR = "_tpu_fused_folded_w2_scale"
+# Minimum token count for fused EP on per-expert-scaled layers: below 256
+# tokens, the fixed fused-EP kernel setup overhead outweighs wire savings,
+# while T >= 256 wins clearly on both TPU v6e and TPU v7x.
+FUSED_MOE_EP_PER_EXPERT_SCALE_MIN_TOKENS = 256
+
+
+def _extract_gemma4_per_expert_scale(layer) -> torch.Tensor | None:
+    """Returns Gemma 4's static ``[global_num_experts]`` ``per_expert_scale``
+    when ``layer.custom_routing_function`` is ``Gemma4Router.routing_function``
+    and the layer otherwise matches standard softmax+renormalize routing.
+
+    Returns ``None`` for all other custom routing functions so unsupported
+    routers still fail closed.
+    """
+    fn = getattr(layer, "custom_routing_function", None)
+    if fn is None or getattr(fn, "__name__", None) != "routing_function":
+        return None
+    router = getattr(fn, "__self__", None)
+    if router is None or type(router).__name__ != "Gemma4Router":
+        return None
+    if not getattr(layer, "renormalize", False):
+        return None
+    if getattr(layer, "scoring_func", None) != "softmax":
+        return None
+    scale = getattr(router, "per_expert_scale", None)
+    if not isinstance(scale, torch.Tensor) or scale.ndim != 1:
+        return None
+    if scale.shape[0] != layer.global_num_experts:
+        return None
+    return scale
+
+
+def _layer_ep_rank(layer, ep_rank: int | None = None) -> int:
+    if ep_rank is not None:
+        return int(ep_rank)
+    moe_cfg = getattr(layer, "moe_config", None)
+    rank = getattr(moe_cfg, "ep_rank", None)
+    if rank is not None:
+        return int(rank)
+    return 0
+
+
+def register_folded_w2_scale_buffer(
+    layer, *, ep_rank: int | None = None
+) -> torch.Tensor | None:
+    """Pre-fold Gemma 4's ``router.per_expert_scale`` into a staged copy of
+    ``layer.w2_weight_scale_inv`` for this rank's local experts.
+
+    Because ``w2`` is linear in its output channels, multiplying ``w2_scale[e]``
+    by ``per_expert_scale[e]`` at weight-load time is algebraically equivalent
+    to multiplying the top-k routing weight by ``per_expert_scale[e]`` at every
+    step, while leaving ``layer.w2_weight_scale_inv`` intact for fallback paths.
+    """
+    per_expert_scale = _extract_gemma4_per_expert_scale(layer)
+    if per_expert_scale is None:
+        return None
+    w2_scale = layer.w2_weight_scale_inv
+    local_experts = w2_scale.shape[0]
+    rank = _layer_ep_rank(layer, ep_rank)
+    start = rank * local_experts
+    end = start + local_experts
+    local_scale = per_expert_scale.detach()[start:end].to(
+        device=w2_scale.device, dtype=torch.float32
+    )
+    broadcast_shape = (local_experts, *([1] * (w2_scale.ndim - 1)))
+    folded = (
+        w2_scale.detach().to(torch.float32) * local_scale.reshape(broadcast_shape)
+    ).to(w2_scale.dtype)
+    layer.register_buffer(
+        FUSED_MOE_EP_FOLDED_W2_SCALE_ATTR, folded.contiguous(), persistent=False
+    )
+    return folded
+
+
+def folded_w2_scale_operand(layer, w2_scale: torch.Tensor) -> torch.Tensor:
+    """Returns the pre-folded ``w2_scale`` buffer if staged, else ``w2_scale``."""
+    staged = getattr(layer, FUSED_MOE_EP_FOLDED_W2_SCALE_ATTR, None)
+    return w2_scale if staged is None else staged
+
+
+def should_use_fused_moe_ep(
+    owner: Any, layer: Any, num_tokens: int | torch.SymInt
+) -> bool:
+    """Whether this forward call should dispatch to ``fused_moe_ep``.
+
+    Layers with a folded ``per_expert_scale`` buffer gate fused EP to
+    ``num_tokens >= FUSED_MOE_EP_PER_EXPERT_SCALE_MIN_TOKENS`` (``256``),
+    keeping small-batch decode on the lower-overhead fallback path.
+    """
+    if not fused_moe_ep_supported(owner):
+        return False
+    if getattr(layer, FUSED_MOE_EP_FOLDED_W2_SCALE_ATTR, None) is not None:
+        from vllm_torchtpu.compilation import shape_variants
+
+        return (
+            shape_variants.can_branch_on_token_count()
+            and num_tokens >= FUSED_MOE_EP_PER_EXPERT_SCALE_MIN_TOKENS
+        )
+    return True
 
 
 def register_score_bias_buffer(layer) -> torch.Tensor | None:
@@ -1175,7 +1280,10 @@ def _unsupported_routing_reason(layer, *, supplies_hash_ids=False) -> str | None
     from vllm_torchtpu.kernels.fused_moe.v2.layer import SCORING_FNS
     from vllm_torchtpu.layers.adapter import moe_routing
 
-    if layer.custom_routing_function is not None:
+    if (
+        layer.custom_routing_function is not None
+        and _extract_gemma4_per_expert_scale(layer) is None
+    ):
         return (
             "the layer supplies a custom_routing_function; the kernel "
             "routes with its own top-k"

@@ -140,9 +140,10 @@ N_SCALE_TABLES = 2  # a weight scale table per matmul, where the format has
 #                     them
 
 # The FFN activations this kernel can fuse. "silu" is the default and the
-# only one the kernel carried before the selector existed; "swigluoai" is
-# the clamped GPT-OSS form and "silu_and_mul_with_clamp" from DeepSeek-V4
-ACT_FNS = ("silu", "swigluoai", "silu_and_mul_with_clamp")
+# only one the kernel carried before the selector existed; "gelu_tanh" is the
+# GeGLU form used by Gemma 4; "swigluoai" is the clamped GPT-OSS form and
+# "silu_and_mul_with_clamp" is from DeepSeek-V4.
+ACT_FNS = ("silu", "gelu_tanh", "swigluoai", "silu_and_mul_with_clamp")
 
 
 def _apply_act(gate, up, act_fn):
@@ -154,6 +155,8 @@ def _apply_act(gate, up, act_fn):
     """
     if act_fn == "silu":
         return jax.nn.silu(gate) * up
+    if act_fn == "gelu_tanh":
+        return jax.nn.gelu(gate, approximate=True) * up
     if act_fn == "swigluoai":
         return swigluoai(gate, up)
     if act_fn == "silu_and_mul_with_clamp":
