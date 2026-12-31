@@ -500,50 +500,58 @@ def plan_dense_rows(
     rows = jnp.arange(num_tokens, dtype=jnp.int32)
     real = rows < token_end
     q_lens = cu_q_lens[1:] - cu_q_lens[:-1]
-    seq_of_row = jnp.repeat(
-        jnp.arange(max_num_seqs, dtype=jnp.int32),
-        q_lens,
-        total_repeat_length=num_tokens,
+    # [tokens, seqs] membership: per-row and per-sequence values come from
+    # masked reductions over it, where gathers by sequence and segment ops
+    # lower to slow gathers, sorts and SparseCore scatters on TPU.
+    member = (rows[:, None] >= cu_q_lens[None, :-1]) & (
+        rows[:, None] < cu_q_lens[None, 1:]
     )
     row_max = jnp.max(topk_indices, axis=1)
     if max_keys:
         qualifies = (row_max >= 0) & (row_max < max_keys)
     else:
         qualifies = (kv_lens > 0) & (row_max == kv_lens - 1)
-    qualifies &= q_lens[seq_of_row] >= DENSE_MIN_SEQ_ROWS
-    chunk_of_row = rows // chunk_size
+    long_seq = jnp.any(member & (q_lens >= DENSE_MIN_SEQ_ROWS)[None, :], axis=1)
+    qualifies &= long_seq
     chunk_start = jnp.arange(num_chunks, dtype=jnp.int32) * chunk_size
     chunk_end = jnp.minimum(chunk_start + chunk_size, num_tokens)
-    last_sparse = jax.ops.segment_max(
-        jnp.where(qualifies | ~real, -1, rows), chunk_of_row, num_chunks
+    pad = num_chunks * chunk_size - num_tokens
+    last_sparse = jnp.max(
+        jnp.pad(jnp.where(qualifies | ~real, -1, rows), (0, pad), constant_values=-1)
+        .reshape(num_chunks, chunk_size),
+        axis=1,
     )
     sparse_rows = jnp.maximum(last_sparse + 1 - chunk_start, 0)
     sparse_end = jnp.minimum(
         chunk_start + (sparse_rows + row_align - 1) // row_align * row_align,
         chunk_end,
     )
-    dense = (rows >= sparse_end[chunk_of_row]) & real
+    row_sparse_end = jnp.broadcast_to(
+        sparse_end[:, None], (num_chunks, chunk_size)
+    ).reshape(-1)[:num_tokens]
+    dense = (rows >= row_sparse_end) & real
+    dense_member = member & dense[:, None]
 
     def per_seq(op, values, fill):
-        return op(jnp.where(dense, values, fill), seq_of_row, max_num_seqs)
+        return op(jnp.where(dense_member, values[:, None], fill), axis=0)
 
     big = jnp.iinfo(jnp.int32).max
-    num_rows = jax.ops.segment_sum(dense.astype(jnp.int32), seq_of_row, max_num_seqs)
-    first_row = per_seq(jax.ops.segment_min, rows, big)
-    last_row = per_seq(jax.ops.segment_max, rows, -1)
+    num_rows = jnp.sum(dense_member, axis=0, dtype=jnp.int32)
+    first_row = per_seq(jnp.min, rows, big)
+    last_row = per_seq(jnp.max, rows, -1)
     if max_keys:
         # A bound at least one past every selected key, advancing one key per
         # row as consecutive rows advance one position; the bitmap masks.
-        first_bound = per_seq(jax.ops.segment_max, row_max - rows, -big) + 1
+        first_bound = per_seq(jnp.max, row_max - rows, -big) + 1
         consistent = jnp.all((num_rows == 0) | (last_row - first_row + 1 == num_rows))
     else:
         offset = kv_lens - rows
-        first_bound = per_seq(jax.ops.segment_min, offset, big)
+        first_bound = per_seq(jnp.min, offset, big)
         consistent = jnp.all(
             (num_rows == 0)
             | (
                 (last_row - first_row + 1 == num_rows)
-                & (first_bound == per_seq(jax.ops.segment_max, offset, -big))
+                & (first_bound == per_seq(jnp.max, offset, -big))
             )
         )
     sparse_end = jnp.where(consistent, sparse_end, chunk_end)
