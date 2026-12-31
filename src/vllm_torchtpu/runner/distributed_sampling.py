@@ -224,21 +224,23 @@ def select_chunk_mode(
     """
     if end <= start:
         return None
-    non_greedy = input_batch.temperature_cpu_tensor[start:end] > SAMPLING_EPS
-    if not bool(non_greedy.any()):
+    # The numpy views of the CPU tensors: this runs every sampled step, and a
+    # torch op on a small CPU tensor costs several times a numpy one.
+    non_greedy = input_batch.temperature_cpu[start:end] > SAMPLING_EPS
+    if not non_greedy.any():
         return DistributedSamplingMode.TOPK_TOPP
-    top_k = input_batch.top_k_cpu_tensor[start:end][non_greedy]
-    top_p = input_batch.top_p_cpu_tensor[start:end][non_greedy]
+    top_k = input_batch.top_k_cpu[start:end][non_greedy]
+    top_p = input_batch.top_p_cpu[start:end][non_greedy]
     has_top_k = (top_k >= 1) & (top_k < vocab_size)
     is_topk_topp = has_top_k & (top_k <= MAX_DISTRIBUTED_TOPK)
     is_pure_temp = ~has_top_k & (top_p >= 1.0)
-    if bool(is_topk_topp.all()):
+    if is_topk_topp.all():
         return DistributedSamplingMode.TOPK_TOPP
-    if bool(is_pure_temp.all()):
+    if is_pure_temp.all():
         return DistributedSamplingMode.PURE_TEMP
-    if not bool(has_top_k.any()):
+    if not has_top_k.any():
         return DistributedSamplingMode.TOP_P
-    if bool((is_topk_topp | is_pure_temp).all()):
+    if (is_topk_topp | is_pure_temp).all():
         return DistributedSamplingMode.MIXED
     logger.info_once(
         "%s: slices with top_k > %d, or with top_k beside top_p-only rows, "

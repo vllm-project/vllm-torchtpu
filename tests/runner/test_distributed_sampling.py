@@ -193,17 +193,22 @@ def _make_batch(*params: SamplingParams, max_num_logprobs=None, vocab_size=10000
         f"r{i}": SimpleNamespace(sampling_params=p) for i, p in enumerate(params)
     }
     top_k_vals = [p.top_k if p.top_k > 0 else vocab_size for p in params]
+    temperature = torch.tensor([p.temperature for p in params], dtype=torch.float32)
+    top_k = torch.tensor(top_k_vals, dtype=torch.int32)
+    top_p = torch.tensor([p.top_p for p in params], dtype=torch.float32)
     input_batch = SimpleNamespace(
         num_reqs=len(params),
         all_greedy=all(p.temperature == 0 for p in params),
         max_num_logprobs=max_num_logprobs,
         req_ids=[*requests, None],
         req_id_to_index={r: i for i, r in enumerate(requests)},
-        temperature_cpu_tensor=torch.tensor(
-            [p.temperature for p in params], dtype=torch.float32
-        ),
-        top_k_cpu_tensor=torch.tensor(top_k_vals, dtype=torch.int32),
-        top_p_cpu_tensor=torch.tensor([p.top_p for p in params], dtype=torch.float32),
+        # InputBatch keeps numpy views of its sampling-parameter CPU tensors.
+        temperature_cpu_tensor=temperature,
+        temperature_cpu=temperature.numpy(),
+        top_k_cpu_tensor=top_k,
+        top_k_cpu=top_k.numpy(),
+        top_p_cpu_tensor=top_p,
+        top_p_cpu=top_p.numpy(),
         no_top_k=all(p.top_k <= 0 for p in params),
         no_top_p=all(p.top_p >= 1.0 for p in params),
     )
