@@ -166,6 +166,41 @@ def _forward_query_width(head_size: int, pool_heads: int, pool_head_size: int):
     return seen["width"]
 
 
+@pytest.mark.parametrize(
+    "head_size,pool_heads,pool_head_size,expected",
+    [
+        (128, 4, 128, 128),  # its own page
+        (128, 4, 256, 256),  # a narrower draft in a wider target pool
+        (64, 4, 64, 64),  # the packed head_dim=64 page, 128 wide
+        (64, 4, 128, 128),  # a head_dim=64 draft in a head_dim=128 pool
+    ],
+)
+def test_kv_page_head_size_is_the_width_forward_runs_the_kernel_at(
+    cpu_vllm_config, head_size, pool_heads, pool_head_size, expected
+):
+    """The runner sizes a batched layer's schedule with kv_page_head_size,
+    so it must be the width of the query forward hands the kernel."""
+    impl = PallasAttentionBackendImpl(
+        num_heads=4,
+        head_size=head_size,
+        scale=1.0,
+        num_kv_heads=4,
+        alibi_slopes=None,
+        sliding_window=None,
+        kv_cache_dtype="bf16",
+        kv_cache_quantized_dtype=None,
+    )
+    kv_cache = torch.zeros(
+        PallasAttentionBackend.get_kv_cache_shape(
+            2, 16, pool_heads, pool_head_size, BF16
+        ),
+        dtype=BF16,
+    )
+
+    assert impl.kv_page_head_size(kv_cache) == expected
+    assert _forward_query_width(head_size, pool_heads, pool_head_size) == expected
+
+
 def test_forward_keeps_hd64_query_on_its_own_page(cpu_vllm_config):
     # Padding to 128 here would pick the v3 kernel for a head_dim=64 layer.
     assert _forward_query_width(64, pool_heads=4, pool_head_size=64) == 64
