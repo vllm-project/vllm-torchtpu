@@ -1697,6 +1697,7 @@ class TestTpuPlatform:
         from vllm_torchtpu.layers.adapter.attention import (
             PallasAttentionBackend,
             PallasBatchedRPAAttentionBackend,
+            SeqAlongLaneReason,
         )
 
         monkeypatch.setattr("vllm_torchtpu.tpu_info.get_tpu_type", lambda: tpu_type)
@@ -1704,8 +1705,8 @@ class TestTpuPlatform:
         # FP8 pages with one KV head per rank pad unless a row overrides them.
         fields = {"cache_dtype": "fp8", "kv_heads_per_rank": 1, **overrides}
         config = self._spec_layout_config(**fields)
-        expected = "verify" if prefers else None
-        assert PallasBatchedRPAAttentionBackend.seq_along_lane_reason(config) == (
+        expected = SeqAlongLaneReason.VERIFY if prefers else None
+        assert PallasBatchedRPAAttentionBackend.seq_along_lane_reason(config) is (
             expected
         )
         # FLASH_ATTN allocates only HEAD_ALONG_SUBLANE pages.
@@ -1776,14 +1777,15 @@ class TestTpuPlatform:
     ):
         from vllm_torchtpu.layers.adapter.attention import (
             PallasBatchedRPAAttentionBackend,
+            SeqAlongLaneReason,
         )
 
         monkeypatch.setattr("vllm_torchtpu.tpu_info.get_tpu_type", lambda: tpu_type)
         monkeypatch.delenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", raising=False)
         fields = {"cache_dtype": "fp8", "kv_heads_per_rank": 1, **overrides}
         config = self._spec_layout_config(no_spec=True, **fields)
-        assert PallasBatchedRPAAttentionBackend.seq_along_lane_reason(config) == (
-            expected
+        assert PallasBatchedRPAAttentionBackend.seq_along_lane_reason(config) is (
+            None if expected is None else SeqAlongLaneReason(expected)
         )
 
     @pytest.mark.parametrize("no_spec", [False, True], ids=["verify", "unpadded"])
@@ -1795,6 +1797,7 @@ class TestTpuPlatform:
         from vllm_torchtpu.layers.adapter.attention import (
             PallasAttentionBackend,
             PallasBatchedRPAAttentionBackend,
+            SeqAlongLaneReason,
         )
 
         monkeypatch.setattr("vllm_torchtpu.tpu_info.get_tpu_type", lambda: "tpu7x-8")
@@ -1803,8 +1806,8 @@ class TestTpuPlatform:
         config = self._spec_layout_config(
             no_spec=no_spec, cache_dtype="fp8", kv_heads_per_rank=1
         )
-        expected = "unpadded" if no_spec else "verify"
-        assert PallasBatchedRPAAttentionBackend.seq_along_lane_reason(config) == (
+        expected = SeqAlongLaneReason.UNPADDED if no_spec else SeqAlongLaneReason.VERIFY
+        assert PallasBatchedRPAAttentionBackend.seq_along_lane_reason(config) is (
             expected
         )
         monkeypatch.setenv("VLLM_TPU_BLOCK_MAJOR_KV", "1")
@@ -2007,6 +2010,7 @@ class TestTpuPlatform:
         from vllm_torchtpu.layers.adapter import attention
         from vllm_torchtpu.layers.adapter.attention import (
             PallasBatchedRPAAttentionBackend,
+            SeqAlongLaneReason,
         )
 
         monkeypatch.setattr("vllm_torchtpu.tpu_info.get_tpu_type", lambda: "tpu7x-8")
@@ -2032,8 +2036,8 @@ class TestTpuPlatform:
         )
         kept = subpage_packing and packing_wins and gate == "open"
         assert attention._subpage_packing_beats_seq_along_lane(config) is kept
-        expected = "unpadded" if shrinks and not kept else None
-        assert PallasBatchedRPAAttentionBackend.seq_along_lane_reason(config) == (
+        expected = SeqAlongLaneReason.UNPADDED if shrinks and not kept else None
+        assert PallasBatchedRPAAttentionBackend.seq_along_lane_reason(config) is (
             expected
         )
         # What the padded-pages log says when CUSTOM keeps those pages.

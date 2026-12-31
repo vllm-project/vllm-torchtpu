@@ -971,11 +971,7 @@ class PallasAttentionBackend(AttentionBackend):
         num_kv_heads: int,
         head_size: int,
         cache_dtype_str: str | torch.dtype = "auto",
-        layout: VllmKVCacheLayout | None = None,
     ) -> tuple[int, ...]:
-        """`layout` stands in for the resolved KV cache layout."""
-        # Every layout this backend offers has the same HEAD_ALONG_SUBLANE page.
-        del layout
         padded_head_size = (
             cdiv(head_size, TPU_HEAD_SIZE_ALIGNMENT) * TPU_HEAD_SIZE_ALIGNMENT
         )
