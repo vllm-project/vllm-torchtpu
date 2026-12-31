@@ -71,3 +71,51 @@ def test_prefill_tile_rows_and_in_kernel_visit_order():
         ids = np.sort(from_operand[row][from_operand[row] >= 0])
         expected = np.argsort(-scores[row, :length], kind="stable")[: min(k, length)]
         np.testing.assert_array_equal(ids, np.sort(expected))
+
+
+@pytest.mark.parametrize("rows, split", [(16, 2), (16, 4), (32, 2), (32, 4), (32, 8)])
+def test_row_split_selects_the_exact_top_k(rows, split):
+    """Parts of a row on several subcores, merged in shared memory. Live rows
+    lead the bucket as in decode, so subcores also run consecutive parts that
+    start from the previous part's prefetch; short rows leave parts empty."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("Streaming top-k runs on SparseCore")
+    k, width = 512, 262144
+    block = min(8192, width // split)
+    rng = np.random.default_rng(3)
+    scores = np.stack([rng.permutation(width) for _ in range(rows)]).astype(np.float32)
+    lengths = np.zeros(rows, np.int32)
+    live = 3 * rows // 4
+    lengths[:live] = rng.integers(k + 1, width + 1, live)
+    lengths[1], lengths[2], lengths[3] = width, rng.integers(k + 1, block), k // 2
+    selected = np.asarray(
+        streaming_topk.streaming_topk(
+            jnp.asarray(scores),
+            valid_lengths=jnp.asarray(lengths),
+            k=k,
+            block_size=block,
+            exclude_neg_inf=True,
+            unordered=True,
+            reconstruct_threshold=4 * k,
+            row_split=split,
+        )
+    )
+    for row, length in enumerate(lengths):
+        expected = np.argsort(-scores[row, :length], kind="stable")[: min(k, length)]
+        ids = np.sort(selected[row][selected[row] >= 0])
+        np.testing.assert_array_equal(ids, np.sort(expected))
+
+
+def test_row_split_refuses_a_logical_block_mapping():
+    if jax.default_backend() != "tpu":
+        pytest.skip("Streaming top-k runs on SparseCore")
+    rows, width, records = 16, 16384, 8
+    with pytest.raises(ValueError, match="row_split"):
+        streaming_topk.streaming_topk(
+            jnp.zeros((rows, width), jnp.float32),
+            valid_lengths=jnp.full((rows, 1), width, jnp.int32),
+            logical_blocks=jnp.zeros((rows, width // records), jnp.int32),
+            k=512,
+            unordered=True,
+            row_split=2,
+        )

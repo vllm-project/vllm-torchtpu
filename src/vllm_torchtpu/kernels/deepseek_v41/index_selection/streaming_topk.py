@@ -24,6 +24,7 @@ from jax.experimental.pallas import tpu_sc as plsc
 
 from vllm_torchtpu.kernels.deepseek_v41.index_selection.tuned_block_sizes import (
     STREAMING_TOPK_CONFIG,
+    STREAMING_TOPK_ROW_SPLIT,
     StreamingTopKConfig,
 )
 
@@ -139,6 +140,7 @@ def is_supported(
         "unordered",
         "scheduling_group_id",
         "order_in_kernel",
+        "row_split",
     ),
 )
 def streaming_topk(
@@ -154,6 +156,7 @@ def streaming_topk(
     start_request: jax.Array | None = None,
     scheduling_group_id: int | None = None,
     order_in_kernel: bool = False,
+    row_split: int | None = None,
 ) -> jax.Array:
     """Return exact Top-K token IDs for each score row.
 
@@ -177,6 +180,14 @@ def streaming_topk(
             TensorCore before every call. Its unrolled writes lengthen the
             kernel, so only prefill tiles, whose calls sit at the head of the
             SparseCore chain, take it.
+        row_split: Subcores that share each row (unordered only). Each scans
+            every row_split-th block and leaves its Top-K in shared memory;
+            one subcore merges them. Rows then cost about 1/row_split of a
+            whole-row scan plus the merge, so decode buckets whose few live
+            rows would leave most subcores idle finish sooner. None takes the
+            measured choice for the shape, else 1. Shared memory holds
+            rows * row_split * k winners: meant for decode buckets. Not
+            supported with logical_blocks.
 
     Returns:
         Int32 [rows, k] token IDs, padded with -1. IDs are score-column indices
@@ -245,17 +256,37 @@ def streaming_topk(
     )
     lengths = jnp.pad(lengths, (0, -batch_size % hbm_alignment))
     num_blocks = pl.cdiv(width, block_size)
+    split = row_split
+    if split is None:
+        split = (
+            STREAMING_TOPK_ROW_SPLIT.get(
+                (pltpu.get_tpu_info().generation, batch_size, valid_width, k), 1
+            )
+            if unordered and not mapped
+            else 1
+        )
+    if split < 1 or (
+        split > 1
+        and (not unordered or mapped or info.num_subcores % split or split > num_blocks)
+    ):
+        raise ValueError(
+            "row_split must divide the subcores, not exceed the scan blocks, "
+            "and needs unordered=True without logical_blocks"
+        )
+    # Part p of a row visits blocks p, p + split, ...: the visit order indexes
+    # those, so with split=1 it is the row's own block order.
+    part_blocks = pl.cdiv(num_blocks, split)
     # One or two blocks have fixed order; no visit table or DMA is needed.
     order_width = (
-        pl.cdiv(num_blocks, hbm_alignment) * hbm_alignment if num_blocks > 2 else 0
+        pl.cdiv(part_blocks, hbm_alignment) * hbm_alignment if part_blocks > 2 else 0
     )
     order = []
     block_order = ()
     if order_width:
-        order = list(range(1, num_blocks))
+        order = list(range(1, part_blocks))
         random.Random(0).shuffle(order)
         order.insert(0, 0)
-        order.extend([0] * (order_width - num_blocks))
+        order.extend([0] * (order_width - part_blocks))
         if not order_in_kernel:
             block_order = (jnp.asarray(order, jnp.int32),)
     sizes = _buffer_sizes(
@@ -294,13 +325,26 @@ def streaming_topk(
         if resident_bytes + 2 * score_bytes * block_size <= info.vmem_capacity_bytes
         else 1
     )
+    items = batch_size * split
     mesh = plsc.VectorSubcoreMesh(
         core_axis_name="core",
         subcore_axis_name="subcore",
-        num_cores=min(info.num_cores, pl.cdiv(batch_size, info.num_subcores))
+        num_cores=min(info.num_cores, pl.cdiv(items, info.num_subcores))
         if batch_size
         else 1,
     )
+    # A row's parts are consecutive items, so they run on one SparseCore and
+    # meet in its shared memory: one slot of k winners per item of that core.
+    waves = pl.cdiv(items, mesh.num_cores * mesh.num_subcores)
+    shared_slots = waves * mesh.num_subcores if split > 1 else 0
+    all_lengths_width = pl.cdiv(batch_size, lanes) * lanes
+    if split > 1 and (
+        candidate_buffers != 2
+        or split * k > capacity
+        or resident_bytes + buffers * score_bytes * block_size + 4 * all_lengths_width
+        > info.vmem_capacity_bytes
+    ):
+        raise ValueError("row_split's merge does not fit this shape's VMEM")
     out_type = jax.ShapeDtypeStruct((batch_size, output_width), jnp.int32)
 
     @pl.kernel(
@@ -320,6 +364,15 @@ def streaming_topk(
             pltpu.SemaphoreType.DMA,
             pltpu.SemaphoreType.DMA,
             pltpu.SemaphoreType.DMA((2,)),
+            (
+                (
+                    pltpu.VMEM_SHARED((shared_slots * k,), jnp.float32),
+                    pltpu.VMEM_SHARED((shared_slots * k,), jnp.int32),
+                    pltpu.VMEM((all_lengths_width,), jnp.int32),
+                )
+                if split > 1
+                else ()
+            ),
         ),
         compiler_params=pltpu.CompilerParams(needs_layout_passes=False),
         name="streaming_topk",
@@ -347,7 +400,10 @@ def streaming_topk(
             sem,
             mapping_sem,
             length_sems,
+            split_scratch,
         ) = scratch
+        shared_banks = split_scratch[:2]
+        all_lengths = split_scratch[2] if split > 1 else None
         candidates = candidate_banks.at[pl.ds(0, capacity)]
         candidate_ids = id_banks.at[pl.ds(0, id_capacity)]
         lane_ids = jnp.arange(lanes, dtype=jnp.int32)
@@ -645,23 +701,28 @@ def streaming_topk(
                 boundary_ties,
             )
 
-        def lookup(position):
-            indices = jnp.full((lanes,), jnp.minimum(position, num_blocks - 1))
-            return plsc.load_gather(visit_order, [indices])[0]
+        def part_block(part, index):
+            return index if split == 1 else part + split * index
 
-        def next_valid(position, length):
+        def lookup(position, part):
+            indices = jnp.full((lanes,), jnp.minimum(position, part_blocks - 1))
+            return part_block(part, plsc.load_gather(visit_order, [indices])[0])
+
+        def next_valid(position, length, part):
             if not order_width:
-                return position, jnp.minimum(position, num_blocks - 1)
+                return position, part_block(
+                    part, jnp.minimum(position, part_blocks - 1)
+                )
 
             def cond(state):
                 step, block_id = state
-                return (step < num_blocks) & (block_id * block_size >= length)
+                return (step < part_blocks) & (block_id * block_size >= length)
 
             def advance(state):
                 step = state[0] + 1
-                return (step, lookup(step))
+                return (step, lookup(step, part))
 
-            return jax.lax.while_loop(cond, advance, (position, lookup(position)))
+            return jax.lax.while_loop(cond, advance, (position, lookup(position, part)))
 
         def transfer(row, block_id, slot, *, wait):
             def move(source, destination):
@@ -693,6 +754,29 @@ def streaming_topk(
             else:
                 full()
 
+        def finish_row(row, mapping_copy):
+            """Map, order and write the row's winners from candidate_ids[:k]."""
+            if mapped:
+                if not unordered:
+                    sort_selected()
+                mapping_copy.wait()
+                mapping = mapping_scratch[0]
+
+                @plsc.parallel_loop(0, k, lanes, unroll=loop_unroll)
+                def map_winners(i):
+                    slots = candidate_ids[pl.ds(i, lanes)]
+                    blocks = plsc.load_gather(
+                        mapping,
+                        [jnp.clip(slots, 0, valid_width - 1) // records_per_block],
+                    )
+                    logical = blocks * records_per_block + slots % records_per_block
+                    candidate_ids[pl.ds(i, lanes)] = jnp.where(slots >= 0, logical, -1)
+            elif not unordered:
+                sort_selected()
+            pltpu.async_copy(
+                candidate_ids.at[:output_width], out_indices_ref.at[row], sem
+            ).wait()
+
         subcore = jax.lax.axis_index("subcore")
         core = jax.lax.axis_index("core")
         first_row = core * mesh.num_subcores + subcore
@@ -710,23 +794,51 @@ def streaming_topk(
                 length_sems.at[slot],
             )
 
-        def start_row(row, slot):
-            transfer(row, jnp.int32(0), slot, wait=False)
-            length_copy(row, slot).start()
+        def row_and_part(item):
+            if split == 1:
+                return item, jnp.int32(0)
+            return item // split, item % split
+
+        def start_row(item, slot):
+            row, part = row_and_part(item)
+            # Each part's visit order starts at its first block, `part`.
+            transfer(row, part, slot, wait=False)
+            if split == 1:
+                length_copy(row, slot).start()
+
+        if split > 1:
+            # Every subcore reads all row lengths once: parts and merges of
+            # empty rows then skip their DMAs.
+            pltpu.async_copy(
+                lengths_ref.at[pl.ds(0, all_lengths_width)], all_lengths, sem
+            ).wait()
+
+        def row_length_of(row):
+            return plsc.load_gather(all_lengths, [jnp.full((lanes,), row)])[0]
+
+        def part_blocks_of(length, part):
+            # A part's blocks: part, part + split, ... below the length.
+            return pl.cdiv(jnp.maximum(pl.cdiv(length, block_size) - part, 0), split)
+
+        def item_blocks(item):
+            row, part = row_and_part(item)
+            return part_blocks_of(row_length_of(jnp.minimum(row, batch_size - 1)), part)
 
         @pl.loop(
             first_row,
-            batch_size,
+            items,
             step=row_stride,
             init_carry=(jnp.int32(0), jnp.bool_(False)),
         )
-        def process_row(row, carry):
-            # `base`: the buffer of the row's first block; `started`: whether
-            # the previous row already loads it and the length.
+        def process_row(item, carry):
+            # `base`: the buffer of the item's first block; `started`: whether
+            # the previous item already loads it and the length.
             base, started = carry
-            # The row's mapping and first block (block 0 leads every visit
-            # order) load while its length is read; nothing waits on them yet.
-            if mapped:
+            row, part = row_and_part(item)
+            # Unsplit, the row's mapping and first block (block 0 leads every
+            # visit order) load while its length is read; nothing waits on
+            # them yet. Split, the merge loads the mapping.
+            if mapped and split == 1:
                 mapping = mapping_scratch[0]
                 mapping_copy = pltpu.make_async_copy(
                     logical_blocks_ref.at[request_start + row // queries],
@@ -734,24 +846,31 @@ def streaming_topk(
                     mapping_sem,
                 )
                 mapping_copy.start()
-            position, block_id = jnp.int32(0), jnp.int32(0)
-            pl.when(~started)(functools.partial(start_row, row, base))
-            length_copy(row, base).wait()
-            length = plsc.load_gather(
-                row_length, [jnp.full((lanes,), base * lanes + row % lanes)]
-            )[0]
-            row_blocks = pl.cdiv(length, block_size)
-            jax.lax.cond(
-                row_blocks > 0,
-                lambda: None,
-                lambda: transfer(row, block_id, base, wait=True),
-            )
-            following = row + row_stride
+            position, block_id = jnp.int32(0), part
+            following = item + row_stride
+            if split == 1:
+                pl.when(~started)(functools.partial(start_row, item, base))
+                length_copy(row, base).wait()
+                length = plsc.load_gather(
+                    row_length, [jnp.full((lanes,), base * lanes + row % lanes)]
+                )[0]
+                row_blocks = pl.cdiv(length, block_size)
+                jax.lax.cond(
+                    row_blocks > 0,
+                    lambda: None,
+                    lambda: transfer(row, block_id, base, wait=True),
+                )
+                next_live = following < items
+            else:
+                length = row_length_of(row)
+                row_blocks = part_blocks_of(length, part)
+                pl.when(~started & (row_blocks > 0))(
+                    functools.partial(start_row, item, base)
+                )
+                next_live = (following < items) & (item_blocks(following) > 0)
             # The scan's last iteration starts the following row.
             starts_next = (
-                (row_blocks > 0) & (following < batch_size)
-                if prefetch_rows
-                else jnp.bool_(False)
+                (row_blocks > 0) & next_live if prefetch_rows else jnp.bool_(False)
             )
 
             @plsc.parallel_loop(0, output_width, lanes, unroll=loop_unroll)
@@ -765,7 +884,7 @@ def streaming_topk(
                 free = (base + iteration + 1) % buffers
 
                 def prefetch():
-                    next_position, next_id = next_valid(position + 1, length)
+                    next_position, next_id = next_valid(position + 1, length, part)
                     transfer(row, next_id, free, wait=False)
                     return (next_position, next_id)
 
@@ -1007,26 +1126,100 @@ def streaming_topk(
             )
             if bootstrap_width < valid_width:
                 jax.lax.fori_loop(0, row_blocks, scan_block, (seed, position, block_id))
-            if mapped:
-                if not unordered:
-                    sort_selected()
-                mapping_copy.wait()
+            if split > 1:
+                # Leave this part's winners for the row's merge, which reads
+                # only the parts that have blocks.
+                slot = (item // row_stride * mesh.num_subcores + subcore) * k
+                shared_keys, shared_ids = shared_banks
 
-                @plsc.parallel_loop(0, k, lanes, unroll=loop_unroll)
-                def map_winners(i):
-                    slots = candidate_ids[pl.ds(i, lanes)]
-                    blocks = plsc.load_gather(
-                        mapping,
-                        [jnp.clip(slots, 0, valid_width - 1) // records_per_block],
-                    )
-                    logical = blocks * records_per_block + slots % records_per_block
-                    candidate_ids[pl.ds(i, lanes)] = jnp.where(slots >= 0, logical, -1)
-            elif not unordered:
-                sort_selected()
-            pltpu.async_copy(
-                candidate_ids.at[:output_width], out_indices_ref.at[row], sem
-            ).wait()
+                @pl.when(row_blocks > 0)
+                def publish():
+                    pltpu.async_copy(
+                        candidates.at[pl.ds(0, k)], shared_keys.at[pl.ds(slot, k)], sem
+                    ).wait()
+                    pltpu.async_copy(
+                        candidate_ids.at[pl.ds(0, k)],
+                        shared_ids.at[pl.ds(slot, k)],
+                        sem,
+                    ).wait()
+            else:
+                finish_row(row, mapping_copy if mapped else None)
             return jnp.where(starts_next, (base + row_blocks) % buffers, 0), starts_next
+
+        if split > 1:
+            plsc.subcore_barrier()
+            shared_keys, shared_ids = shared_banks
+            staged_keys = candidate_banks.at[pl.ds(capacity, split * k)]
+            staged_ids = id_banks.at[pl.ds(id_capacity, split * k)]
+            # Rows of one wave on this core, merged one per subcore.
+            wave_rows = mesh.num_subcores // split
+
+            @pl.loop(subcore, waves * wave_rows, step=mesh.num_subcores)
+            def merge_row(local):
+                wave, group = local // wave_rows, local % wave_rows
+                first_item = (
+                    wave * row_stride + core * mesh.num_subcores + group * split
+                )
+                first_slot = (wave * mesh.num_subcores + group * split) * k
+
+                @pl.when(first_item < items)
+                def merge():
+                    row = first_item // split
+                    mapping_copy = None
+                    if mapped:
+                        mapping_copy = pltpu.make_async_copy(
+                            logical_blocks_ref.at[request_start + row // queries],
+                            mapping_scratch[0],
+                            mapping_sem,
+                        )
+                        mapping_copy.start()
+                    # Parts past the row's last block published nothing.
+                    parts = jnp.minimum(pl.cdiv(row_length_of(row), block_size), split)
+                    copies = [
+                        pltpu.make_async_copy(
+                            source.at[pl.ds(first_slot + p * k, k)],
+                            destination.at[pl.ds(p * k, k)],
+                            sem,
+                        )
+                        for p in range(split)
+                        for source, destination in (
+                            (shared_keys, staged_keys),
+                            (shared_ids, staged_ids),
+                        )
+                    ]
+                    for index, copy in enumerate(copies):
+                        pl.when(index // 2 < parts)(copy.start)
+                    for index, copy in enumerate(copies):
+                        pl.when(index // 2 < parts)(copy.wait)
+
+                    @plsc.parallel_loop(0, output_width, lanes, unroll=loop_unroll)
+                    def clear_outputs(i):
+                        candidates[pl.ds(i, lanes)] = jnp.full(
+                            lanes, -jnp.inf, jnp.float32
+                        )
+                        candidate_ids[pl.ds(i, lanes)] = jnp.full(lanes, -1, jnp.int32)
+
+                    @plsc.parallel_loop(
+                        0,
+                        parts * k,
+                        lanes,
+                        carry=jnp.asarray(0, jnp.int32),
+                        unroll=loop_unroll,
+                    )
+                    def gather_parts(i, count):
+                        ids = staged_ids[pl.ds(i, lanes)]
+                        valid = ids >= 0
+                        store_candidates(
+                            count, staged_keys[pl.ds(i, lanes)], ids, valid
+                        )
+                        return count + plsc.all_reduce_population_count(valid)[0]
+
+                    jax.lax.cond(
+                        gather_parts > k,
+                        lambda: compact(gather_parts).count,
+                        lambda: gather_parts,
+                    )
+                    finish_row(row, mapping_copy)
 
     start = (
         (jnp.broadcast_to(jnp.asarray(start_request, jnp.int32), (lanes,)),)
