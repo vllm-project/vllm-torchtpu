@@ -18,6 +18,7 @@ clamp and the tie rule are gated without a TPU. It does not gate Mosaic
 lowering.
 """
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -29,6 +30,11 @@ from vllm_torchtpu.layers.core.rowmax_topk import rowmax_topk
 
 EXPERTS = 512
 TOPK = 10
+
+
+def _interpret() -> bool:
+    """The Pallas interpreter off a TPU (called in tests, not at import)."""
+    return jax.default_backend() != "tpu"
 
 
 def _both(scores_np):
@@ -147,6 +153,50 @@ def test_kernel_ties_and_nan_match_the_reference():
     assert np.isnan(kw[2]).all() and np.isnan(rw[2]).all()
     keep = [0, 1, 3]
     np.testing.assert_array_equal(kw[keep], rw[keep])
+
+
+@pytest.mark.parametrize("rows", [8, 250, 1040])
+def test_values_are_read_at_the_selected_experts(rows):
+    """Bias-corrected routing: choose on biased scores, weight by unbiased."""
+    rng = np.random.default_rng(rows)
+    values = rng.random((rows, EXPERTS), dtype=np.float32)
+    values[0, :5] = -0.0  # bit-exact, not a sum
+    bias = rng.standard_normal(EXPERTS).astype(np.float32) / 4
+    bias[:5] = 10.0  # row 0 selects its -0.0 values
+    scores = values + bias
+    kw, ki = select(
+        jnp.asarray(scores), TOPK, jnp.asarray(values), interpret=_interpret()
+    )
+    rw, ri = rowmax_topk(
+        torch.from_numpy(scores), TOPK, values=torch.from_numpy(values)
+    )
+    _, ref_i = rowmax_topk(torch.from_numpy(scores), TOPK)
+    ki = np.asarray(ki)
+    np.testing.assert_array_equal(ki, ref_i.numpy())
+    np.testing.assert_array_equal(ri.numpy(), ref_i.numpy())
+    want = np.take_along_axis(values, ki, axis=1)
+    np.testing.assert_array_equal(np.asarray(kw), want)
+    np.testing.assert_array_equal(rw.numpy(), want)
+    assert np.signbit(want[0]).sum() == 5
+    assert np.signbit(np.asarray(kw)).tolist() == np.signbit(want).tolist()
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("rows", [8, 1040])
+def test_values_are_read_at_the_selected_experts_on_tpu(rows):
+    """The two-input kernel, compiled."""
+    test_values_are_read_at_the_selected_experts(rows)
+
+
+def test_values_keep_the_poisoned_rows_nan():
+    scores = np.random.default_rng(0).random((3, EXPERTS), dtype=np.float32)
+    values = scores.copy()
+    scores[1] = np.nan
+    kw, _ = select(jnp.asarray(scores), TOPK, jnp.asarray(values), interpret=True)
+    rw, _ = rowmax_topk(torch.from_numpy(scores), TOPK, values=torch.from_numpy(values))
+    for w in (np.asarray(kw), rw.numpy()):
+        assert np.isnan(w[1]).all()
+        assert np.isfinite(w[[0, 2]]).all()
 
 
 @pytest.mark.parametrize(
