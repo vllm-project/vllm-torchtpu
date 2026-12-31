@@ -245,6 +245,14 @@ def _make_runner(
     runner._bounded_replay = bounded_replay.BoundedReplayTracker()
     runner._needs_host_schedule = False
     runner._token_lookback = None
+    runner.warmup_done = False
+    runner._postfwd_fused = False
+    runner._postfwd_warm_keys = set()
+    runner._postfwd_stats = [0, 0]
+    runner._postfwd_subst_cache = None
+    runner._postfwd_fused_out = None
+    runner._l6_seed_spec = False
+    runner._seedspec_pending = {}
     runner._prepare_async_token_substitution_indices = lambda *_args, **_kwargs: (
         np.array([], dtype=np.int32),
         np.array([], dtype=np.int32),

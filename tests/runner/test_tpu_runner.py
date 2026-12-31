@@ -3378,6 +3378,8 @@ class TestUnifiedReadOffsetMigration:
         runner.device = torch.device("cpu")
         runner.mamba_slot_read_offsets = torch.zeros(16, dtype=torch.int32)
         runner._mamba_state_pos = {}
+        runner._l6_seed_spec = False
+        runner._seedspec_pending = {}
         runner.scheduler_config = SimpleNamespace(async_scheduling=False)
         runner.speculative_config = None
         runner._pre_async_results = None
@@ -6090,6 +6092,7 @@ def _glue_runner(
         device=torch.device("cpu"),
         _precompile_timed=lambda name: contextlib.nullcontext(),
         _mtp_prefill_only=False,
+        _postfwd_fused=False,
         _token_lookback=None,
     )
     # StructuredDecodingManager's verify target rows: max_num_reqs * (1 + K)
