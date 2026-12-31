@@ -1248,6 +1248,11 @@ class TpuCompilerAdaptor(CompilerInterface):
             )
             return None
 
+    def _artifact_path(self, key: str) -> str:
+        """Where `compile` saves the artifact for `key` and `load` reads it."""
+        assert self.cache_dir is not None
+        return os.path.join(self.cache_dir, key)
+
     @staticmethod
     def parse_cache_dir(cache_dir: str | None) -> tuple[str, str, str] | None:
         """Return `(cache_hash_dir, rank_dir, prefix)` for a `rank_<r>_<dp>` dir."""
@@ -1275,7 +1280,7 @@ class TpuCompilerAdaptor(CompilerInterface):
             return []
         cache_hash_dir, _, prefix = parsed
         assert self.cache_dir is not None
-        mine = os.path.join(os.path.normpath(self.cache_dir), key)
+        mine = os.path.normpath(self._artifact_path(key))
         if allowed_dirs is not None:
             return sorted(
                 p
@@ -1580,7 +1585,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         )
 
         save_path = (
-            os.path.join(self.cache_dir, key)
+            self._artifact_path(key)
             if key is not None
             and self.cache_dir is not None
             and not self._disable_cache
@@ -1773,6 +1778,10 @@ class TpuCompilerAdaptor(CompilerInterface):
         """
         assert isinstance(handle, tuple) and len(handle) == 3
         key, path, _saved_was_wrapped = handle
+        # The recorded path is absolute and goes stale when the cache root is
+        # moved or mounted elsewhere.
+        if self.cache_dir is not None:
+            path = self._artifact_path(key)
         size = _single_size(compile_range)
         # Screened on the load path too, and for a second reason beyond
         # "unsupported bucket": vLLM's key is (subgraph, bucket) with no graph
