@@ -13,7 +13,7 @@
 # limitations under the License.
 """The TPU runner's sampler and logprobs math as plain functions.
 
-`TPUModelRunner.sample_from_logits` and its three logprobs gathers
+`TPUModelRunner.sample_from_logits` and its logprobs gathers
 delegate here, so another compiled program can trace the same math
 without a runner.
 """
@@ -82,7 +82,8 @@ def gather_logprobs_impl(
     """Gather exact FP32 logprobs for sampled tokens plus top-k and/or custom IDs.
 
     Shared implementation behind `TPUModelRunner.gather_logprobs`,
-    `gather_logprobs_for_token_ids`, and `gather_logprobs_with_token_ids`.
+    `gather_logprobs_for_token_ids`, `gather_logprobs_with_token_ids`, and
+    `gather_sampled_token_logprobs`.
     `include_topk`, `max_logprobs`, and the presence of `target_token_ids` are
     static compile-time switches inside each `@torch.compile(fullgraph=True)`
     wrapper. Accepts flat 1D (`stage_chunk_inputs`) or 2D custom-ID inputs and
