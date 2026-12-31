@@ -35,6 +35,7 @@ from vllm_torchtpu.kernels.experimental.batched_rpa import (
 from vllm_torchtpu.kernels.experimental.batched_rpa import (
     wrapper as _batched_rpa_wrapper,
 )
+from vllm_torchtpu.layers.core.cp_global_kv import online_softmax_merge_partials
 from vllm_torchtpu.utils import synchronize_tensors
 
 # ---------------------------------------------------------------------------
@@ -50,26 +51,19 @@ def merge_attn_results(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Numerically stable LSE-weighted combination of two partial attentions.
 
+    Computes the merge in ``float32`` via ``online_softmax_merge_partials`` so
+    ``bfloat16`` LSEs never lose ``ln(2)`` and large finite outputs do not
+    overflow before normalization, then casts the merged output back to
+    ``out_a.dtype``.
+
     Args:
         out_a / out_b: [T, H, D]
         lse_a / lse_b: [T, H]  (log-sum-exp in natural-log base)
     Returns:
-        (combined_out [T, H, D], combined_lse [T, H])
+        (combined_out [T, H, D] in ``out_a.dtype``, combined_lse [T, H] in ``float32``)
     """
-    m = torch.maximum(lse_a, lse_b)
-    m_finite = torch.isfinite(m)
-    m_safe = torch.where(m_finite, m, torch.zeros_like(m))
-    ea = torch.exp(lse_a - m_safe)
-    eb = torch.exp(lse_b - m_safe)
-    norm = ea + eb
-    out_a = torch.nan_to_num(out_a, nan=0.0, posinf=0.0, neginf=0.0)
-    out_b = torch.nan_to_num(out_b, nan=0.0, posinf=0.0, neginf=0.0)
-    norm_safe = torch.where(norm > 0, norm, torch.ones_like(norm))
-    out = (ea.unsqueeze(-1) * out_a + eb.unsqueeze(-1) * out_b) / norm_safe.unsqueeze(
-        -1
-    )
-    lse_out = torch.where(m_finite, m + torch.log(norm_safe), m)
-    return out, lse_out
+    out_f32, lse_out = online_softmax_merge_partials((out_a, out_b), (lse_a, lse_b))
+    return out_f32.to(out_a.dtype), lse_out
 
 
 # ---------------------------------------------------------------------------
@@ -285,6 +279,7 @@ def forward_with_dcp(
     kv_cache_quantized_dtype,
     dcp_world_size: int,
     dcp_rank: int,
+    dcp_group=None,
     kv_layout: _batched_rpa_configs.KVLayout = (
         _batched_rpa_configs.KVLayout.HEAD_ALONG_SUBLANE
     ),
@@ -298,7 +293,8 @@ def forward_with_dcp(
             directly; no gather/combine needed.
 
     """
-    dcp_group = get_dcp_group()
+    if dcp_group is None:
+        dcp_group = get_dcp_group()
     if dcp_group is None:
         raise RuntimeError("DCP group not initialized; cannot run DCP attention.")
 

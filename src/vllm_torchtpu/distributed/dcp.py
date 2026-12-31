@@ -44,6 +44,7 @@ DCP_LANE_AXIS_NAME = "dcp_lane"
 # it keeps its own cache for the same reason pcp.py does: the key is the mesh
 # shape and the group, not a device list.
 _MESH_CACHE: dict[tuple, Any] = {}
+_KV_REPLICA_CP_GROUP_CACHE: dict[int, Any] = {}
 
 
 def get_dcp_group() -> Any | None:
@@ -282,3 +283,93 @@ def _patch_vllm_gqa_dcp_limit() -> None:
     verify_with_parallel_config._tpu_gqa_dcp_limit_patch = True  # type: ignore[attr-defined]
     ModelConfig.verify_with_parallel_config = verify_with_parallel_config
     logger.info("Applied TPU patch: GQA DCP up to the TP size for registered models.")
+
+
+class _KVReplicaCPGroup:
+    """GroupCoordinator-compatible wrapper for a KV-head replica subgroup."""
+
+    def __init__(self, device_group: Any, ranks: tuple[int, ...], rank_in_group: int):
+        self.device_group = device_group
+        self.ranks = list(ranks)
+        self.world_size = len(ranks)
+        self.rank_in_group = rank_in_group
+
+    def all_gather(self, tensor: Any, dim: int = -1) -> Any:
+        import torch
+        import torch.distributed as dist
+
+        dim = dim % tensor.ndim
+        chunks = [torch.empty_like(tensor) for _ in range(self.world_size)]
+        dist.all_gather(chunks, tensor.contiguous(), group=self.device_group)
+        return torch.cat(chunks, dim=dim)
+
+    def reduce_scatter(self, tensor: Any, dim: int = -1) -> Any:
+        import torch
+        import torch.distributed as dist
+
+        dim = dim % tensor.ndim
+        input_list = [c.contiguous() for c in tensor.chunk(self.world_size, dim=dim)]
+        output = torch.empty_like(input_list[self.rank_in_group])
+        dist.reduce_scatter(output, input_list, group=self.device_group)
+        return output
+
+
+def get_or_create_kv_replica_cp_group(replica_factor: int) -> Any | None:
+    """Return the ``replica_factor``-rank CP subgroup sharing one KV head.
+
+    Reuses vLLM's DCP group when it already matches ``replica_factor``;
+    otherwise creates and caches contiguous ``replica_factor``-rank subgroups
+    within the active TP group. Returns ``None`` if ``replica_factor <= 1`` or
+    ``torch.distributed`` is not initialized.
+    """
+    if replica_factor <= 1:
+        return None
+    dcp_group = get_dcp_group()
+    if dcp_group is not None and int(dcp_group.world_size) == replica_factor:
+        return dcp_group
+
+    cached = _KV_REPLICA_CP_GROUP_CACHE.get(replica_factor)
+    if cached is not None:
+        return cached
+
+    import torch.distributed as dist
+
+    if not dist.is_initialized():
+        return None
+
+    tp_group = get_tp_group_or_none()
+    if tp_group is not None:
+        tp_ranks = [int(r) for r in tp_group.ranks]
+        tp_rank = int(tp_group.rank_in_group)
+    else:
+        world = int(dist.get_world_size())
+        tp_ranks = list(range(world))
+        tp_rank = int(dist.get_rank())
+
+    tp_size = len(tp_ranks)
+    if tp_size % replica_factor != 0:
+        raise ValueError(
+            f"KV replica factor {replica_factor} must divide TP size {tp_size}."
+        )
+
+    my_lane, cp_rank = divmod(tp_rank, replica_factor)
+    my_pg = None
+    my_ranks: tuple[int, ...] = ()
+    for lane in range(tp_size // replica_factor):
+        group_ranks = tuple(
+            tp_ranks[lane * replica_factor : (lane + 1) * replica_factor]
+        )
+        pg = dist.new_group(list(group_ranks))
+        if lane == my_lane:
+            my_pg = pg
+            my_ranks = group_ranks
+
+    group = _KVReplicaCPGroup(my_pg, my_ranks, cp_rank)
+    _KV_REPLICA_CP_GROUP_CACHE[replica_factor] = group
+    logger.info(
+        "CP global-KV subgroup | replica_factor=%d rank_in_group=%d ranks=%s",
+        replica_factor,
+        cp_rank,
+        my_ranks,
+    )
+    return group
