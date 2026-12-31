@@ -31,6 +31,9 @@ from typing import TYPE_CHECKING, cast
 import torch
 from vllm.lora.layers import LogitsProcessorWithLoRA
 
+from vllm_torchtpu.layers.adapter.sample import (
+    distributed_sampling as distributed_sampling_ops,
+)
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner import token_id_logprobs
 
@@ -48,14 +51,19 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+_MISSING = object()
+
+
 class _LogitsProbe(torch.nn.Module):
     """Sentinel logits_processor used to verify passthrough ``compute_logits``."""
 
-    def __init__(self, expected_head: torch.nn.Module) -> None:
+    def __init__(
+        self, expected_head: torch.nn.Module, sentinel_out: object = _MISSING
+    ) -> None:
         super().__init__()
         self.expected_head = expected_head
         self.sentinel_in = object()
-        self.sentinel_out = object()
+        self.sentinel_out = object() if sentinel_out is _MISSING else sentinel_out
         self.calls = 0
         self.matched = False
 
@@ -75,26 +83,96 @@ class _LogitsProbe(torch.nn.Module):
         return self.sentinel_out
 
 
-def _verify_passthrough_compute_logits(
-    model: torch.nn.Module, owner: torch.nn.Module
-) -> bool:
-    """True when ``model.compute_logits`` is absent or passes straight through
-    ``owner.logits_processor(owner.lm_head, hidden_states, lm_head.bias)``."""
-    compute_logits = getattr(model, "compute_logits", None)
-    if not callable(compute_logits):
-        return True
-    probe = _LogitsProbe(cast(torch.nn.Module, owner.lm_head))
+def _extract_suppress_token_ids(
+    model: torch.nn.Module, org_vocab_size: int
+) -> tuple[int, ...] | None:
+    """Returns deduplicated static ``_suppress_token_ids`` from ``model``.
+
+    Returns ``()`` when absent/empty, or ``None`` if malformed or out of range.
+    """
+    raw = getattr(model, "_suppress_token_ids", None)
+    if not raw:
+        return ()
+    if not isinstance(raw, Sequence) or isinstance(raw, str | bytes):
+        return None
+    cleaned: list[int] = []
+    for tid in raw:
+        if isinstance(tid, bool) or not isinstance(tid, int):
+            return None
+        if tid < 0 or tid >= org_vocab_size:
+            return None
+        cleaned.append(tid)
+    return tuple(dict.fromkeys(cleaned))
+
+
+def _run_logits_probe(
+    compute_logits: object,
+    owner: torch.nn.Module,
+    sentinel_out: object = _MISSING,
+) -> tuple[_LogitsProbe, object]:
+    probe = _LogitsProbe(cast(torch.nn.Module, owner.lm_head), sentinel_out)
     orig_processor = owner.logits_processor
     owner.logits_processor = probe
     try:
-        out = compute_logits(probe.sentinel_in)
+        out = cast(object, compute_logits(probe.sentinel_in))  # type: ignore[operator]
     except Exception:
         # Non-passthrough compute_logits inspect tensor attrs/ops on the
         # object() sentinels and raise; fail closed to NotImplementedError.
         out = None
     finally:
         owner.logits_processor = orig_processor
-    return probe.calls == 1 and probe.matched and out is probe.sentinel_out
+    return probe, out
+
+
+def _verify_passthrough_compute_logits(
+    model: torch.nn.Module,
+    owner: torch.nn.Module,
+    suppress_ids: tuple[int, ...] = (),
+) -> tuple[bool, tuple[int, ...]]:
+    """Checks whether ``model.compute_logits`` is absent, passes straight
+    through ``owner.logits_processor(owner.lm_head, hidden_states, lm_head.bias)``,
+    or only fills static ``suppress_ids`` to ``-inf`` afterwards.
+
+    Returns ``(ok, verified_suppress_ids)``.
+    """
+    compute_logits = getattr(model, "compute_logits", None)
+    if not callable(compute_logits):
+        return True, ()
+    # Snapshot any device-index cache before probing: even the failing sentinel
+    # probe can initialize ``_suppress_token_ids_cache = {}`` before raising on
+    # ``sentinel_out.device``.
+    orig_cache = getattr(model, "_suppress_token_ids_cache", _MISSING)
+    orig_cache_copy = dict(orig_cache) if isinstance(orig_cache, dict) else None
+    try:
+        probe, out = _run_logits_probe(compute_logits, owner)
+        if probe.calls == 1 and probe.matched and out is probe.sentinel_out:
+            return True, ()
+        if not suppress_ids:
+            return False, ()
+
+        # Verify compute_logits does nothing besides masking suppress_ids to -inf.
+        width = max(suppress_ids) + 2
+        probe_logits = torch.arange(width, dtype=torch.float32).unsqueeze(0)
+        expected = probe_logits.clone()
+        expected[:, list(suppress_ids)] = float("-inf")
+        probe, out = _run_logits_probe(compute_logits, owner, sentinel_out=probe_logits)
+    finally:
+        if orig_cache is _MISSING:
+            if hasattr(model, "_suppress_token_ids_cache"):
+                delattr(model, "_suppress_token_ids_cache")
+        elif orig_cache_copy is not None and isinstance(orig_cache, dict):
+            orig_cache.clear()
+            orig_cache.update(orig_cache_copy)
+        else:
+            model._suppress_token_ids_cache = orig_cache  # type: ignore[assignment]
+    ok = (
+        probe.calls == 1
+        and probe.matched
+        and isinstance(out, torch.Tensor)
+        and out.shape == expected.shape
+        and torch.equal(out, expected)
+    )
+    return ok, suppress_ids if ok else ()
 
 
 def find_passthrough_head_owner(
@@ -131,12 +209,33 @@ def find_passthrough_head_owner(
     assert processor is not None and head is not None
     if processor.scale <= 0.0:
         return None, f"non-positive logit scale {processor.scale}"
-    if not _verify_passthrough_compute_logits(model, module):
+    soft_cap = getattr(processor, "soft_cap", None)
+    if soft_cap is not None and soft_cap <= 0.0:
+        return None, f"non-positive soft_cap={soft_cap}"
+    org_vocab_size = int(getattr(processor, "org_vocab_size", 0))
+    suppress_ids = _extract_suppress_token_ids(model, org_vocab_size)
+    if suppress_ids is None:
+        return None, (
+            f"{type(model).__name__}._suppress_token_ids contains invalid or "
+            f"out-of-range token ids for vocab size {org_vocab_size}"
+        )
+    ok, verified_suppress = _verify_passthrough_compute_logits(
+        model, module, suppress_ids
+    )
+    if not ok:
         return None, (
             f"{type(model).__name__}.compute_logits performs custom pre- or "
             "post-processing beyond "
             "logits_processor(lm_head, hidden_states, lm_head.bias)"
         )
+    if verified_suppress:
+        setattr(
+            module,
+            distributed_sampling_ops.SUPPRESS_TOKEN_IDS_ATTR,
+            verified_suppress,
+        )
+    elif hasattr(module, distributed_sampling_ops.SUPPRESS_TOKEN_IDS_ATTR):
+        delattr(module, distributed_sampling_ops.SUPPRESS_TOKEN_IDS_ATTR)
     return module, None
 
 
@@ -172,11 +271,18 @@ def top_tokens(owner: torch.nn.Module, hidden_states: torch.Tensor) -> torch.Ten
     )
     head = cast("VocabParallelEmbedding", owner.lm_head)
     bias = getattr(head, "bias", None)
+    suppress_ids = distributed_sampling_ops.get_suppress_token_ids(owner)
     if isinstance(processor, LogitsProcessorWithLoRA):
         # The LoRA wrapper has no get_top_tokens, so the call would reach the
         # base layer and drop the lm_head LoRA delta. Take the argmax of the
         # wrapper's logits, which include the delta.
-        return torch.argmax(processor(head, hidden_states, bias), dim=-1, keepdim=True)
+        logits = processor(head, hidden_states, bias)
+        if suppress_ids:
+            idx = torch.tensor(suppress_ids, dtype=torch.long, device=logits.device)
+            logits = logits.index_fill(-1, idx, float("-inf"))
+        return torch.argmax(logits, dim=-1, keepdim=True)
+    if suppress_ids:
+        return distributed_sampling_ops.greedy_tokens(owner, hidden_states)
     tokens = processor.get_top_tokens(head, hidden_states, bias)
     return tokens.to(torch.int64).view(-1, 1)
 

@@ -41,6 +41,7 @@ the same per-mode supports.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from enum import StrEnum
 from typing import TYPE_CHECKING, NamedTuple, cast
 
@@ -96,31 +97,88 @@ def rng_width(mode: DistributedSamplingMode, tp_size: int, shard_vocab: int) -> 
     return tp_size + cdiv(shard_vocab, CANDIDATE_BLOCK) + CANDIDATE_BLOCK
 
 
-def _mask_shard_padding(
-    logits: torch.Tensor, num_padding: torch.Tensor
+# Attribute set on the resolved LM-head owner by ``find_passthrough_head_owner``
+# when the outer model's ``compute_logits`` masks static suppressed token IDs
+# (e.g. ``Gemma4ForConditionalGeneration._suppress_token_ids``).
+SUPPRESS_TOKEN_IDS_ATTR = "_tpu_vp_suppress_token_ids"
+
+
+def get_suppress_token_ids(owner: torch.nn.Module) -> tuple[int, ...]:
+    """Returns static suppressed token IDs attached to ``owner``, or ``()``."""
+    raw = getattr(owner, SUPPRESS_TOKEN_IDS_ATTR, ())
+    return tuple(raw) if raw else ()
+
+
+def _mask_shard_logits(
+    logits: torch.Tensor,
+    vocab_start: torch.Tensor,
+    num_padding: torch.Tensor,
+    org_vocab_size: int,
+    suppress_token_ids: Sequence[int] = (),
 ) -> torch.Tensor:
-    """Sets trailing ``num_padding`` padding columns of ``logits`` to ``-inf``."""
+    """Sets padding, out-of-vocab, and suppressed token columns to ``-inf``.
+
+    Uses branchless tensor ops against ``vocab_start`` and ``num_padding`` so
+    every TP rank traces the same FX graph for SPMD compilation and peer replay.
+    """
     shard_vocab = logits.shape[-1]
     cols = torch.arange(shard_vocab, dtype=torch.int32, device=logits.device)
+    keep = (cols < shard_vocab - num_padding) & (cols + vocab_start < org_vocab_size)
+    if suppress_token_ids:
+        sup_ids = torch.tensor(
+            suppress_token_ids, dtype=torch.int32, device=logits.device
+        )
+        local_ids = sup_ids - vocab_start
+        in_shard = (local_ids >= 0) & (local_ids < shard_vocab)
+        # Route out-of-shard IDs to a sentinel slot at index ``shard_vocab``
+        # so duplicate out-of-shard IDs never collide with valid local indices.
+        target_ids = torch.where(
+            in_shard, local_ids, torch.full_like(local_ids, shard_vocab)
+        )
+        suppressed = torch.zeros(
+            shard_vocab + 1, dtype=torch.bool, device=logits.device
+        ).index_fill(0, target_ids.to(torch.long), True)[:shard_vocab]
+        keep = keep & ~suppressed
     return torch.where(
-        cols.unsqueeze(0) < shard_vocab - num_padding,
+        keep.unsqueeze(0),
         logits,
         torch.full_like(logits, float("-inf")),
+    )
+
+
+def _shard_bound_tensor(
+    head: VocabParallelEmbedding,
+    attr: str,
+    device: torch.device,
+) -> torch.Tensor:
+    """Reads a shard-bound buffer if registered, else builds a scalar tensor."""
+    buf = getattr(head, attr, None)
+    if isinstance(buf, torch.Tensor):
+        return buf.to(dtype=torch.int32, device=device)
+    return torch.tensor(
+        getattr(head.shard_indices, attr), dtype=torch.int32, device=device
     )
 
 
 def _prepare_shard_logits(
     owner: torch.nn.Module, hidden_states: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
-    """Projects shard logits, masks vocab padding, and packs the greedy pair."""
+    """Projects shard logits, masks vocab padding and suppressed IDs, and packs
+    the greedy pair."""
     processor = cast("LogitsProcessor", owner.logits_processor)
     head = cast("VocabParallelEmbedding", owner.lm_head)
     bias = getattr(head, "bias", None)
     logits = processor(head, hidden_states, bias, skip_gather=True)
     assert logits is not None
-    vocab_start = cast(torch.Tensor, head.org_vocab_start_index).to(torch.int32)
-    num_padding = cast(torch.Tensor, head.num_org_vocab_padding).to(torch.int32)
-    logits = _mask_shard_padding(logits, num_padding)
+    vocab_start = _shard_bound_tensor(head, "org_vocab_start_index", logits.device)
+    num_padding = _shard_bound_tensor(head, "num_org_vocab_padding", logits.device)
+    logits = _mask_shard_logits(
+        logits,
+        vocab_start,
+        num_padding,
+        processor.org_vocab_size,
+        get_suppress_token_ids(owner),
+    )
     shard_max, shard_argmax = torch.max(logits, dim=-1, keepdim=True)
     greedy_pair = torch.cat(
         [
@@ -226,6 +284,8 @@ def greedy_tokens(owner: torch.nn.Module, hidden_states: torch.Tensor) -> torch.
     max keeps the first index of the shard and the cross-rank argmax the first
     rank, which owns the lower ids."""
     _, _, greedy_pair, tp_size = _prepare_shard_logits(owner, hidden_states)
+    if tp_size == 1:
+        return greedy_pair[:, 1:2].to(torch.int64)
     rows = greedy_pair.shape[0]
     gathered = tensor_model_parallel_all_gather(greedy_pair, dim=-1).reshape(
         rows, tp_size, 2

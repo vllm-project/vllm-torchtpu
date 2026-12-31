@@ -34,6 +34,9 @@ from vllm.model_executor.layers import logits_processor as lp_module
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.sampling_params import StructuredOutputsParams
 
+from vllm_torchtpu.layers.adapter.sample import (
+    distributed_sampling as distributed_sampling_ops,
+)
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import RejectionSampler
 from vllm_torchtpu.lora.torch_punica_tpu import PunicaWrapperTPU
 from vllm_torchtpu.runner import greedy_top_tokens, min_tokens
@@ -625,3 +628,181 @@ def test_log_step_path_logs_each_path_once():
         "TPU_GREEDY_TOP_TOKENS: a speculative verify step took the top tokens",
         "TPU_GREEDY_TOP_TOKENS: a non-speculative step took the top tokens",
     ]
+
+
+class _SuppressTokensWrapper(torch.nn.Module):
+    """Mirrors ``Gemma4ForConditionalGeneration.compute_logits``."""
+
+    def __init__(
+        self,
+        language_model: torch.nn.Module,
+        suppress_token_ids: list[int] | None,
+        *,
+        extra_shift: float = 0.0,
+    ) -> None:
+        super().__init__()
+        self.language_model = language_model
+        self._suppress_token_ids = suppress_token_ids
+        self._extra_shift = extra_shift
+
+    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        logits = self.language_model.logits_processor(
+            self.language_model.lm_head,
+            hidden_states,
+            getattr(self.language_model.lm_head, "bias", None),
+        )
+        if logits is not None and self._suppress_token_ids:
+            cache = getattr(self, "_suppress_token_ids_cache", None)
+            if cache is None:
+                cache = {}
+                self._suppress_token_ids_cache = cache
+            idx = cache.get(logits.device)
+            if idx is None:
+                idx = torch.tensor(
+                    self._suppress_token_ids, dtype=torch.long, device=logits.device
+                )
+                cache[logits.device] = idx
+            logits.index_fill_(1, idx, -float("inf"))
+        if logits is not None and self._extra_shift != 0.0:
+            logits = logits + self._extra_shift
+        return logits
+
+
+def test_find_passthrough_admits_suppress_tokens_without_leaking_cache():
+    owner = _Owner(_shards(torch.zeros(64, 4), 2)[0], vocab_size=64)
+    model = _SuppressTokensWrapper(owner, [0, 31, 32, 31, 63])
+
+    resolved, reason = greedy_top_tokens.find_passthrough_head_owner(model)
+
+    assert resolved is owner and reason is None
+    assert distributed_sampling_ops.get_suppress_token_ids(owner) == (0, 31, 32, 63)
+    assert not hasattr(model, "_suppress_token_ids_cache")
+
+
+@pytest.mark.parametrize(
+    "bad_suppress",
+    [
+        [-1],
+        [64],
+        [True],
+        ["5"],
+    ],
+)
+def test_find_passthrough_rejects_invalid_suppress_token_ids(bad_suppress):
+    owner = _Owner(_shards(torch.zeros(64, 4), 2)[0], vocab_size=64)
+    model = _SuppressTokensWrapper(owner, bad_suppress)
+
+    resolved, reason = greedy_top_tokens.find_passthrough_head_owner(model)
+
+    assert resolved is None and reason is not None
+    assert "invalid or out-of-range" in reason
+
+
+def test_find_passthrough_rejects_suppress_tokens_with_extra_logit_mutation():
+    owner = _Owner(_shards(torch.zeros(64, 4), 2)[0], vocab_size=64)
+    model = _SuppressTokensWrapper(owner, [0, 5], extra_shift=1.0)
+
+    resolved, reason = greedy_top_tokens.find_passthrough_head_owner(model)
+
+    assert resolved is None and reason is not None
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("tp_size", [1, 2, 4])
+def test_top_tokens_with_suppress_tokens_and_soft_cap_matches_full_logits(
+    monkeypatch, dtype, tp_size
+):
+    vocab, hidden, rows = 65, 8, 6
+    gen = torch.Generator().manual_seed(100 + tp_size)
+    weight = torch.randn(vocab, hidden, generator=gen).to(dtype)
+    hidden_states = torch.randn(rows, hidden, generator=gen).to(dtype)
+    # Suppress token 0 (tests sentinel-slot non-collision with out-of-shard IDs),
+    # shard boundary tokens, and the highest-scoring token of row 0.
+    full_raw = hidden_states @ weight.T
+    soft_cap = 30.0
+    full_capped = torch.tanh(full_raw / soft_cap) * soft_cap
+    row0_best = int(torch.argmax(full_capped[0]).item())
+    suppress_ids = sorted({0, row0_best, 16, 17, vocab - 1})
+    expected_logits = full_capped.clone()
+    expected_logits[:, suppress_ids] = float("-inf")
+    expected = torch.argmax(expected_logits, dim=-1, keepdim=True)
+
+    shards = _shards(weight, tp_size)
+    owners = []
+    for shard in shards:
+        o = _Owner(shard, vocab)
+        o.logits_processor.soft_cap = soft_cap
+        setattr(
+            o, distributed_sampling_ops.SUPPRESS_TOKEN_IDS_ATTR, tuple(suppress_ids)
+        )
+        owners.append(o)
+
+    if tp_size == 1:
+        got = greedy_top_tokens.top_tokens(owners[0], hidden_states)
+    else:
+        pairs = []
+
+        def record(pair, dim=-1):
+            pairs.append(pair)
+            return pair.repeat(1, tp_size)
+
+        monkeypatch.setattr(
+            distributed_sampling_ops, "tensor_model_parallel_all_gather", record
+        )
+        for o in owners:
+            greedy_top_tokens.top_tokens(o, hidden_states)
+        monkeypatch.setattr(
+            distributed_sampling_ops,
+            "tensor_model_parallel_all_gather",
+            lambda pair, dim=-1: torch.cat(pairs, dim=-1),
+        )
+        got = greedy_top_tokens.top_tokens(owners[0], hidden_states)
+
+    assert got.dtype == torch.int64 and got.shape == (rows, 1)
+    assert torch.equal(got, expected)
+    assert int(got[0].item()) not in suppress_ids
+
+
+def test_top_tokens_bf16_soft_cap_saturation_tie_breaks_to_lowest_unsuppressed_id(
+    monkeypatch,
+):
+    """In bf16, large distinct logits saturate to ``soft_cap`` after tanh;
+    tie-breaking must match full-logits argmax (lowest unsuppressed token id)."""
+    vocab, hidden, tp_size = 32, 2, 4
+    weight = torch.zeros(vocab, hidden, dtype=torch.bfloat16)
+    # Token 2 (rank 0) is suppressed; token 10 (rank 1) has raw logit 120,
+    # token 25 (rank 3) has raw logit 200 — both saturate to 30.0 in bf16.
+    weight[2, 0] = 300.0
+    weight[10, 0] = 120.0
+    weight[25, 0] = 200.0
+    hidden_states = torch.tensor([[1.0, 0.0]], dtype=torch.bfloat16)
+    suppress_ids = (2, 28)
+
+    shards = _shards(weight, tp_size)
+    owners = []
+    for shard in shards:
+        o = _Owner(shard, vocab)
+        o.logits_processor.soft_cap = 30.0
+        setattr(o, distributed_sampling_ops.SUPPRESS_TOKEN_IDS_ATTR, suppress_ids)
+        owners.append(o)
+
+    pairs = []
+    monkeypatch.setattr(
+        distributed_sampling_ops,
+        "tensor_model_parallel_all_gather",
+        lambda pair, dim=-1: (pairs.append(pair), pair.repeat(1, tp_size))[1],
+    )
+    for o in owners:
+        greedy_top_tokens.top_tokens(o, hidden_states)
+    monkeypatch.setattr(
+        distributed_sampling_ops,
+        "tensor_model_parallel_all_gather",
+        lambda pair, dim=-1: torch.cat(pairs, dim=-1),
+    )
+    got = greedy_top_tokens.top_tokens(owners[0], hidden_states)
+
+    full = torch.tanh((hidden_states @ weight.T) / 30.0) * 30.0
+    full[:, list(suppress_ids)] = float("-inf")
+    expected = torch.argmax(full, dim=-1, keepdim=True)
+    assert got.item() == 10
+    assert torch.equal(got, expected)
