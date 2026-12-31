@@ -39,10 +39,17 @@ SEQS = 8
 PAGES = 16
 BLOCKS = 40
 
+
+def _wide_decode_phase(s: int) -> int:
+    """Pool phase of request s: tile 1 (rows 128-255) completes no pool."""
+    return s % 3 if 128 <= s < 256 else s % 4
+
+
 # name -> (tokens, [(request, first position, rows)]): decode rows that do and
 # do not complete a pool (earlier tokens from the ring), verify windows,
-# prefill chunks that start mid-pool and cross blocks, padding, and a request
-# whose block is past the pool (its rows write nothing).
+# prefill chunks that start mid-pool and cross blocks, padding, a request
+# whose block is past the pool (its rows write nothing), and a decode step of
+# three record tiles whose middle one completes nothing.
 CASES = {
     "one": (1, [(0, 4 * 777 + 3, 1)]),
     "decode": (16, [(s, 4 * (300 + 41 * s) + s % 4, 1) for s in range(SEQS)]),
@@ -52,6 +59,10 @@ CASES = {
         [(0, 1022, 1100), (1, 5, 600), (2, 3, 2), (3, 4093, 1), (4, 2047, 9)],
     ),
     "mixed": (2048, [(s, 3000 + 7 * s, 1) for s in range(SEQS - 1)] + [(7, 0, 1990)]),
+    "decode_wide": (
+        384,
+        [(s, 4 * (300 + 7 * s) + _wide_decode_phase(s), 1) for s in range(300)],
+    ),
 }
 
 
@@ -72,30 +83,32 @@ def _spec(layout):
 def _inputs(name: str, layout):
     tokens, reqs = CASES[name]
     rng = np.random.default_rng(len(name))
-    table = np.full((SEQS, PAGES), -1, np.int32)
+    seqs = max(SEQS, len(reqs))
+    table = np.full((seqs, PAGES), -1, np.int32)
     need = sorted(
         {(s, p) for s, st, c in reqs for p in range(st // 1024, (st + c) // 1024 + 1)}
     )
-    for (s, p), b in zip(need, rng.permutation(BLOCKS)):
+    blocks = max(BLOCKS, len(need) + 8)
+    for (s, p), b in zip(need, rng.permutation(blocks)):
         table[s, p] = b
     if len(reqs) > 1:
         s, st, c = reqs[1]
-        table[s, (st + c - 1) // 1024] = BLOCKS + 3
+        table[s, (st + c - 1) // 1024] = blocks + 3
     pos = np.zeros(tokens, np.int32)
     qsl = [0]
-    seq_lens = np.zeros(SEQS, np.int32)
-    tables = np.full((SEQS, PAGES), -1, np.int32)
+    seq_lens = np.zeros(seqs, np.int32)
+    tables = np.full((seqs, PAGES), -1, np.int32)
     for i, (s, st, c) in enumerate(reqs):
         pos[qsl[-1] : qsl[-1] + c] = np.arange(st, st + c)
         qsl.append(qsl[-1] + c)
         seq_lens[i] = st + c
         tables[i] = table[s]
-    qsl += [qsl[-1]] * (SEQS + 1 - len(qsl))
-    aux = rng.integers(0, 2**32, (BLOCKS, layout.aux_rows, D), dtype=np.uint64)
+    qsl += [qsl[-1]] * (seqs + 1 - len(qsl))
+    aux = rng.integers(0, 2**32, (blocks, layout.aux_rows, D), dtype=np.uint64)
     aux = aux.astype(np.uint32)
-    ring = rng.standard_normal((BLOCKS, layout.ring_size, 2 * D))
+    ring = rng.standard_normal((blocks, layout.ring_size, 2 * D))
     ring = ring.astype(ml_dtypes.bfloat16).view(np.uint16)
-    ring = ring.reshape(BLOCKS, layout.ring_size, D, 2).view(np.uint32)[..., 0]
+    ring = ring.reshape(blocks, layout.ring_size, D, 2).view(np.uint32)[..., 0]
     aux[:, layout.ring_row0 : layout.ring_row0 + layout.ring_size] = ring
     k = rng.standard_normal((tokens, D))
     gate = rng.standard_normal((tokens, D)) * 2
@@ -134,6 +147,9 @@ def test_key_write_interpret_bit_exact(name, num_speculative_tokens, monkeypatch
 
 def test_key_write_supports_whole_row_pages_that_fit_vmem():
     assert key_write.supports(_layout(), 8192, 32)
+    # Steps whose decode scratch does not fit run without the decode path.
+    assert key_write.supports(_layout(), 16384, 256)
+    assert key_write.supports(_layout(), 2048, 512)
     small = glm53_dsa_pool_layout(
         block_size=64, kda_local_heads=1, kda_head_dim=16, kda_conv_kernel_size=4
     )

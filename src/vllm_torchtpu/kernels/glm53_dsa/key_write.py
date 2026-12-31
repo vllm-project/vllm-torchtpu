@@ -33,6 +33,11 @@ shifts of the batch, as the XLA op does (decode, verify windows). Longer steps
 put 128 consecutive records of a segment in a tile (strided row loads) and
 gather the records of short segments row by row.
 
+A decode step, one row per request, skips the segment walk: each row that
+completes a pool reads its block's page, the others write their ring entry
+directly, and records are computed in tiles of 128 batch rows (any number of
+tiles) whose earlier pool tokens come from the pages read.
+
 Numerics are those of the XLA program on TPU, bit for bit, in its operation
 order. XLA's default ``xla_allow_excess_precision`` elides both
 ``f32 -> bf16 -> f32`` round trips of :func:`kpool.pool_compress` (after the
@@ -60,6 +65,9 @@ _TILE = 128
 _FIELDS = kpool.RECORD_WORDS
 _FIELD_ROWS = 40  # _FIELDS rounded up to whole sublane tiles
 _WIDEN_ROWS = 256  # bf16 -> f32 rows per step
+# Decode rows per loop step: records merged, copies started.
+_MERGE_GROUP = 8
+_DECODE_UNROLL = 8
 # Segments with at least this many records are computed in dense tiles.
 _DENSE_RECORDS = 16
 _VMEM_LIMIT = 64 * 1024 * 1024
@@ -145,6 +153,9 @@ def _key_write_kernel(
     stage_ref,
     ring_ref,
     done_ref,
+    alone_ref,
+    alone_block_ref,
+    alone_entry_ref,
     sems,
     *,
     layout: Glm53DsaPoolLayout,
@@ -163,18 +174,23 @@ def _key_write_kernel(
     rows = ring0 + rs  # page rows moved per segment with records: records and ring
     records = layout.index_k_records
     halves = records // _LANES  # page rows per record field
+    decode_rows = min(tokens, num_seqs_cap)  # rows of a one-row-per-request step
     sem_read, sem_write, sem_ring = sems.at[0], sems.at[1], sems.at[2]
 
     num_seqs = jnp.clip(nseq_ref[0], 0, num_seqs_cap)
-    k_copy = pltpu.make_async_copy(k_hbm, k_ref, sems.at[3])
-    gate_copy = pltpu.make_async_copy(gate_hbm, gate_ref, sems.at[4])
-    k_copy.start()
-    gate_copy.start()
+    # Keys and gates arrive in VMEM (k_hbm is None) or are copied there.
+    copies = [
+        pltpu.make_async_copy(src, dst, sems.at[3 + i])
+        for i, (src, dst) in enumerate(((k_hbm, k_ref), (gate_hbm, gate_ref)))
+        if src is not None
+    ]
+    for copy in copies:
+        copy.start()
 
     # 2. Keys and gates in f32: rows load at any offset from 32-bit scratch.
     def keys_to_f32():
-        k_copy.wait()
-        gate_copy.wait()
+        for copy in copies:
+            copy.wait()
 
         def widen(start, size):
             kf_ref[pl.ds(pad + start, size)] = k_ref[pl.ds(start, size)].astype(
@@ -263,72 +279,99 @@ def _key_write_kernel(
     # Decode: every request holds one row, request i in row i (a single-row
     # segment). Rows are read and written by row: no segment walk or staging,
     # and tile row t is batch row t, its other pool tokens from the ring.
-    def one_row_requests():
-        def body(i, ok):
-            return ok & (qsl_ref[i] == i)
+    def decode_lists():
+        """Whether this is a decode step; rows that complete a pool (done_ref)
+        and rows that only write their ring entry (alone_ref, with its block
+        and page row), in row order; per tile i, the completions of tiles <= i."""
 
-        return jax.lax.fori_loop(0, num_seqs + 1, body, num_seqs <= tokens)
+        def chunk(i, carry):
+            ok, n_done, n_alone = carry
+            for u in range(_SUBLANES):
+                t = i * _SUBLANES + u
+                live = t < num_seqs
+                row = jnp.minimum(t, decode_rows - 1)  # the chunk's tail is not live
+                p = pos_ref[row]
+                keep = live & (block_ref[row] >= 0) & (p >= 0)
+                done = jax.lax.rem(p, kp) == kp - 1
+                # Unconditional stores: a slot not counted is overwritten.
+                done_ref[n_done] = t
+                alone_ref[n_alone] = t
+                alone_block_ref[n_alone] = block_ref[row]
+                alone_entry_ref[n_alone] = ring0 + jax.lax.rem(p, rs)
+                ok &= (qsl_ref[row] == t) | jnp.logical_not(live)
+                n_done += (keep & done).astype(jnp.int32)
+                n_alone += (keep & jnp.logical_not(done)).astype(jnp.int32)
+            return ok, n_done, n_alone
 
-    def decode_step():
-        def row_page_copy(c, t, *, write: bool):
-            hbm = aux_ref.at[block_ref[t], pl.ds(0, rows)]
+        def walk():
+            carry = (jnp.bool_(True), jnp.int32(0), jnp.int32(0))
+            ends = []
+            for i in range(decode_tiles):
+                stop = jnp.minimum(num_seqs, (i + 1) * _TILE)
+                per_tile = _TILE // _SUBLANES
+                carry = jax.lax.fori_loop(
+                    i * per_tile, pl.cdiv(stop, _SUBLANES), chunk, carry
+                )
+                ends.append(carry[1])
+            return carry[0], *ends, carry[2]
+
+        # A decode step has as many rows as requests; other steps skip the walk.
+        rows_are_requests = (num_seqs <= tokens) & (qsl_ref[num_seqs] == num_seqs)
+        decode, *ends, num_alone = jax.lax.cond(
+            rows_are_requests,
+            walk,
+            lambda: (jnp.bool_(False), *[jnp.int32(0)] * (decode_tiles + 1)),
+        )
+        return decode, ends, num_alone
+
+    def wait_all(count, buffer, sem, most):
+        """Waits for ``count`` copies the size of ``buffer(1)``: semaphores count
+        bytes, so one wait per set bit of ``count`` (``count <= most``)."""
+        for bit in reversed(range(most.bit_length())):
+            size = 1 << bit
+            pl.when((count & size) != 0)(
+                lambda: pltpu.make_async_copy(buffer(size), buffer(size), sem).wait()
+            )
+
+    def decode_step(ends, num_alone):
+        num_done = ends[-1]
+
+        def row_page_copy(c, *, write: bool):
+            hbm = aux_ref.at[block_ref[done_ref[c]], pl.ds(0, rows)]
             vmem = pages_ref.at[c, pl.ds(0, rows)]
             src, dst = (vmem, hbm) if write else (hbm, vmem)
             return pltpu.make_async_copy(src, dst, sem_write if write else sem_read)
 
-        def completes(t):
-            p = pos_ref[t]
-            return (block_ref[t] >= 0) & (p >= 0), jax.lax.rem(p, kp) == kp - 1
-
-        # Rows that complete a pool read their block rows [0, rows) now; done_ref
-        # lists them in row order, ends[i] counts those of tiles <= i.
-        def read_page(t, n):
-            keep, done = completes(t)
-
-            @pl.when(keep & done)
-            def _():
-                done_ref[n] = t
-                row_page_copy(n, t, write=False).start()
-
-            return n + (keep & done).astype(jnp.int32)
-
-        ends = []
-        for i in range(decode_tiles):
-            stop = jnp.minimum((i + 1) * _TILE, num_seqs)
-            ends.append(
-                jax.lax.fori_loop(i * _TILE, stop, read_page, ends[-1] if ends else 0)
-            )
-        num_done = ends[-1]
-
-        keys_to_f32()
-        for i in range(pl.cdiv(min(tokens, num_seqs_cap), _SUBLANES)):
-            to_ring(kf_ref, gf_ref, pad + _SUBLANES * i, _SUBLANES * i)
-
-        def ring_copy(t):
-            entry = ring0 + jax.lax.rem(pos_ref[t], rs)
+        def ring_copy(c):
             return pltpu.make_async_copy(
-                stage_w_ref.at[pl.ds(t, 1)],
-                aux_ref.at[block_ref[t], pl.ds(entry, 1)],
+                stage_w_ref.at[pl.ds(alone_ref[c], 1)],
+                aux_ref.at[alone_block_ref[c], pl.ds(alone_entry_ref[c], 1)],
                 sem_ring,
             )
 
-        # Rows without a completion write their ring row now.
-        def write_ring(t, n):
-            keep, done = completes(t)
-            alone = keep & jnp.logical_not(done)
-            pl.when(alone)(lambda: ring_copy(t).start())
-            return n + alone.astype(jnp.int32)
+        def for_each(count, action):
+            """``action(c)`` for c < count, unrolled: short loop steps cost more
+            than their bodies."""
 
-        num_alone = jax.lax.fori_loop(0, num_seqs, write_ring, 0)
-
-        def for_done(lo, hi, action):
-            def body(c, carry):
-                action(c)
+            def body(i, carry):
+                for u in range(_DECODE_UNROLL):
+                    c = i * _DECODE_UNROLL + u
+                    pl.when(c < count)(lambda: action(c))
                 return carry
 
-            jax.lax.fori_loop(lo, hi, body, 0)
+            jax.lax.fori_loop(0, pl.cdiv(count, _DECODE_UNROLL), body, 0)
 
-        for_done(0, num_done, lambda c: row_page_copy(c, 0, write=False).wait())
+        # Rows that complete a pool read their block rows [0, rows) now.
+        for_each(num_done, lambda c: row_page_copy(c, write=False).start())
+        keys_to_f32()
+        for i in range(pl.cdiv(decode_rows, _SUBLANES)):
+            to_ring(kf_ref, gf_ref, pad + _SUBLANES * i, _SUBLANES * i)
+        for_each(num_alone, lambda c: ring_copy(c).start())
+
+        def page(size):
+            return pages_ref.at[pl.ds(0, size), pl.ds(0, rows)]
+
+        wait_all(num_done, page, sem_read, decode_rows)
 
         def ring_rows(c):
             """Row t's earlier pool tokens, to rows ``kp * t + j``."""
@@ -336,19 +379,36 @@ def _key_write_kernel(
             first = ring0 + jax.lax.rem(pos_ref[t] - (kp - 1), rs)
             row_raw_ref[pl.ds(kp * t, kp - 1)] = pages_ref[c, pl.ds(first, kp - 1)]
 
-        for_done(0, num_done, ring_rows)
+        for_each(num_done, ring_rows)
 
-        def merge_row(c, base):
-            t = done_ref[c]
-            p = pos_ref[t]
-            r = jax.lax.rem(p // kp, records)
-            target = r % _LANES
-            moved = pltpu.roll(words_ref[...], (target - t + base) % _LANES, 1)
-            merge(c, r // _LANES, moved[:_FIELDS], lane == target)
-            pages_ref[c, pl.ds(ring0 + jax.lax.rem(p, rs), 1)] = stage_w_ref[
-                pl.ds(t, 1)
-            ]
-            row_page_copy(c, t, write=True).start()
+        def merge_rows(lo, hi, base):
+            """Records of completions [lo, hi) of the tile at row ``base``, a
+            group at a time so that their lane moves overlap. A group's tail
+            repeats completion hi - 1 (an idempotent merge); every page goes out
+            once, after its group's merges."""
+            words = words_ref[...]
+
+            def group(g, carry):
+                first = lo + g * _MERGE_GROUP
+                done = [jnp.minimum(first + u, hi - 1) for u in range(_MERGE_GROUP)]
+                ts = [done_ref[c] for c in done]
+                ps = [pos_ref[t] for t in ts]
+                recs = [jax.lax.rem(p // kp, records) for p in ps]
+                moved = [
+                    pltpu.roll(words, (r % _LANES - t + base) % _LANES, 1)
+                    for r, t in zip(recs, ts)
+                ]
+                for c, t, p, r, m in zip(done, ts, ps, recs, moved):
+                    merge(c, r // _LANES, m[:_FIELDS], lane == r % _LANES)
+                    entry = ring0 + jax.lax.rem(p, rs)
+                    pages_ref[c, pl.ds(entry, 1)] = stage_w_ref[pl.ds(t, 1)]
+                for u, c in enumerate(done):
+                    pl.when(first + u < hi)(
+                        lambda: row_page_copy(c, write=True).start()
+                    )
+                return carry
+
+            jax.lax.fori_loop(0, pl.cdiv(hi - lo, _MERGE_GROUP), group, 0)
 
         for i in range(decode_tiles):
             lo = ends[i - 1] if i else 0
@@ -365,10 +425,15 @@ def _key_write_kernel(
                     slot_k_ref[j] = ring_k
                     slot_g_ref[j] = ring_g
                 compute_words()
-                for_done(lo, ends[i], lambda c: merge_row(c, i * _TILE))
+                merge_rows(lo, ends[i], i * _TILE)
 
-        for_done(0, num_done, lambda c: row_page_copy(c, 0, write=True).wait())
-        for_done(0, num_alone, lambda c: ring_copy(0).wait())
+        wait_all(num_done, page, sem_write, decode_rows)
+        wait_all(
+            num_alone,
+            lambda size: stage_w_ref.at[pl.ds(0, size)],
+            sem_ring,
+            decode_rows,
+        )
 
     def general_step():
         # 1. Segments: the rows of one request inside one block. Per segment s:
@@ -708,9 +773,23 @@ def _key_write_kernel(
         for_record_segments(lambda s: page_copy(s, write=True).wait())
         for_ring_only_rows(lambda i: ring_copy(i).wait())
 
-    decode = one_row_requests()
-    pl.when(decode)(decode_step)
-    pl.when(jnp.logical_not(decode))(general_step)
+    if decode_tiles:
+        decode, ends, num_alone = decode_lists()
+        pl.when(decode)(lambda: decode_step(ends, num_alone))
+        pl.when(jnp.logical_not(decode))(general_step)
+    else:
+        general_step()
+
+
+def _with_keys_in_vmem(kernel):
+    """``kernel`` taking its k and gate operands as its k and gate buffers."""
+
+    def wrapped(pos, block, qsl, nseq, k, gate, ape, aux_in, aux, *scratch):
+        return kernel(
+            pos, block, qsl, nseq, None, None, ape, aux_in, aux, k, gate, *scratch
+        )
+
+    return wrapped
 
 
 def max_segments(tokens: int, num_seqs: int, layout: Glm53DsaPoolLayout) -> int:
@@ -725,6 +804,7 @@ class _Plan(NamedTuple):
     rowwise: bool
     pad: int
     decode_tiles: int
+    keys_in_vmem: bool
     vmem: list[tuple[tuple[int, ...], jnp.dtype]]
     smem: list[tuple[int, ...]]
 
@@ -736,8 +816,16 @@ class _Plan(NamedTuple):
         # int32 scalars: pos and block per row, query_start_loc, num_seqs, scratch.
         return 4 * (2 * tokens + num_seqs + 2 + sum(math.prod(s) for s in self.smem))
 
+    def fits(self, tokens: int, num_seqs: int) -> bool:
+        return (
+            self.vmem_bytes <= _VMEM_BUDGET
+            and self.smem_bytes(tokens, num_seqs) <= _SMEM_BUDGET
+        )
 
-def _plan(layout: Glm53DsaPoolLayout, tokens: int, num_seqs: int) -> _Plan:
+
+def _plan(
+    layout: Glm53DsaPoolLayout, tokens: int, num_seqs: int, decode: bool
+) -> _Plan:
     segments = max_segments(tokens, num_seqs, layout)
     kp = layout.kpool
     # Up to 128 rows are one tile, rows on sublanes; longer steps go by segment.
@@ -754,11 +842,15 @@ def _plan(layout: Glm53DsaPoolLayout, tokens: int, num_seqs: int) -> _Plan:
     page_rows = -(-(layout.ring_row0 + layout.ring_size) // _SUBLANES) * _SUBLANES
     flags = padded if rowwise else _SUBLANES
     # A decode step (one row per request) has at most num_seqs rows.
-    decode_tiles = -(-min(tokens, num_seqs) // _TILE)
+    decode_tiles = -(-min(tokens, num_seqs) // _TILE) if decode else 0
+    decode_rows = max(decode_tiles * _TILE, _SUBLANES)
+    # Steps no longer than the request cap (decode, short mixed steps) take k
+    # and gate in VMEM; longer ones copy them in behind the segment walk.
+    keys_in_vmem = tokens <= num_seqs
     f32, u32, i32 = jnp.float32, jnp.uint32, jnp.int32
+    keys = [] if keys_in_vmem else [((tokens, _LANES), jnp.bfloat16)] * 2  # k, gate
     vmem = [
-        ((tokens, _LANES), jnp.bfloat16),  # k
-        ((tokens, _LANES), jnp.bfloat16),  # gate
+        *keys,
         ((padded, _LANES), f32),  # k in f32
         ((padded, _LANES), f32),  # gate in f32
         ((segments, page_rows, _LANES), u32),  # pages
@@ -773,7 +865,7 @@ def _plan(layout: Glm53DsaPoolLayout, tokens: int, num_seqs: int) -> _Plan:
         ((staged, _LANES), f32),  # staged k
         ((staged, _LANES), f32),  # staged gate
         ((staged, _LANES), u32),  # ring words
-        ((kp * decode_tiles * _TILE, _LANES), u32),  # decode ring rows
+        ((kp * decode_rows, _LANES), u32),  # decode ring rows
     ]
     smem = [
         (7, segments),
@@ -781,26 +873,33 @@ def _plan(layout: Glm53DsaPoolLayout, tokens: int, num_seqs: int) -> _Plan:
         (3, _TILE),
         (3, stage_slots),
         (stage_slots + 1,),
-        (decode_tiles * _TILE,),
+        *[(decode_rows,)] * 4,  # decode lists: done; alone, its block and row
     ]
-    return _Plan(segments, rowwise, pad, decode_tiles, vmem, smem)
+    return _Plan(segments, rowwise, pad, decode_tiles, keys_in_vmem, vmem, smem)
 
 
 def supports(layout: Glm53DsaPoolLayout, tokens: int, num_seqs: int) -> bool:
     """Steps the kernel takes: whole 128-record page rows per field, and a
     ``tokens``-row step of ``num_seqs`` requests whose scratch fits VMEM and SMEM."""
+    return _fitting_plan(layout, tokens, num_seqs) is not None
+
+
+def _fitting_plan(
+    layout: Glm53DsaPoolLayout, tokens: int, num_seqs: int
+) -> _Plan | None:
+    """The plan with the decode path when its scratch fits, else without."""
     if not (
         layout.index_k_records % _LANES == 0
         and layout.index_k_records * layout.kpool == layout.block_size
         and layout.kpool == kpool.INDEX_KPOOL
         and layout.ring_size % layout.kpool == 0  # a pool's ring rows are contiguous
     ):
-        return False
-    plan = _plan(layout, tokens, num_seqs)
-    return (
-        plan.vmem_bytes <= _VMEM_BUDGET
-        and plan.smem_bytes(tokens, num_seqs) <= _SMEM_BUDGET
-    )
+        return None
+    for decode in (True, False):
+        plan = _plan(layout, tokens, num_seqs, decode)
+        if plan.fits(tokens, num_seqs):
+            return plan
+    return None
 
 
 def write_pool_keys(
@@ -833,9 +932,9 @@ def write_pool_keys(
     """
     tokens = k.shape[0]
     num_seqs_cap = query_start_loc.shape[0] - 1
-    if not supports(layout, tokens, num_seqs_cap):
+    plan = _fitting_plan(layout, tokens, num_seqs_cap)
+    if plan is None:
         raise ValueError(f"unsupported step: {tokens} rows, {layout}")
-    plan = _plan(layout, tokens, num_seqs_cap)
     kernel = functools.partial(
         _key_write_kernel,
         layout=layout,
@@ -844,6 +943,9 @@ def write_pool_keys(
         rowwise=plan.rowwise,
         decode_tiles=plan.decode_tiles,
     )
+    keys = pl.BlockSpec(memory_space=pltpu.VMEM if plan.keys_in_vmem else pl.ANY)
+    if plan.keys_in_vmem:
+        kernel = _with_keys_in_vmem(kernel)
     return pl.pallas_call(
         kernel,
         out_shape=jax.ShapeDtypeStruct(aux.shape, aux.dtype),
@@ -851,8 +953,8 @@ def write_pool_keys(
             num_scalar_prefetch=4,
             grid=(),
             in_specs=[
-                pl.BlockSpec(memory_space=pl.ANY),
-                pl.BlockSpec(memory_space=pl.ANY),
+                keys,
+                keys,
                 pl.BlockSpec(memory_space=pltpu.VMEM),
                 pl.BlockSpec(memory_space=pl.ANY),
             ],
