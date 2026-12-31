@@ -25,4 +25,3 @@ Under async speculative decoding, each chunk normally dispatches three separate 
 ## Speculative Block-Edge GDN Seed Staging (`tpu_l6_seed_spec`)
 
 Under async speculative decoding with Mamba/GDN state alignment, a request whose optimistic end position crosses a single block edge (`low -> low + 1`) normally stalls `_collect_mamba_state_seed_copies` on `previous.wait_for_copy()`. Setting `tpu_l6_seed_spec: true` stages the seed copy to `block(low + 1)` speculatively and resolves the true column on a subsequent step once the D2H copy has landed.
-

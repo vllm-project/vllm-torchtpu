@@ -5187,6 +5187,7 @@ class TPUModelRunner(GPUModelRunner):
                 self, start_index, spec_decode_metadata
             )
             if postfwd_out is not None:
+                assert spec_decode_metadata is not None
                 input_ids, spec_decode_metadata.draft_token_ids = postfwd_out
             else:
                 input_ids = self._apply_async_token_substitution(
