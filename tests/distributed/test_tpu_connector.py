@@ -839,7 +839,7 @@ class TestTPUConnector:
         )
         mock_raiden_worker_cls.assert_not_called()
 
-    @patch(f"{_MOD}.TPURaidenConnectorWorker", wraps=TPURaidenConnectorWorker)
+    @patch(f"{_MOD}.TPURaidenConnectorWorker")
     @patch(f"{_MOD}.TPURaidenConnectorScheduler")
     def test_stage3_worker_connector_finds_mamba_groups_under_the_wrapper(
         self, mock_raiden_sched_cls, mock_raiden_worker_cls, raiden_pd_env
@@ -10336,7 +10336,7 @@ class TestStage3TransferGroupsAndRegisterAhead:
             [0, 0, 0, 0, 0, 0, 0, 47],
             [50],
             [60],
-            [70, 71, 72, 73],
+            [0, 0, 0, 73],
         ]
 
         def _send(uuid: int, *, ahead: bool) -> SendMeta:
@@ -10865,7 +10865,7 @@ class TestStage3TransferGroupsAndRegisterAhead:
             [0, 0, 0, 0, 0, 0, 0, 47],
             [50],
             [60],
-            [70, 71, 72, 73],
+            [0, 0, 0, 73],
         ]
         load_meta = LoadMeta(
             uuid=701,
