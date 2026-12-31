@@ -138,7 +138,7 @@ class IndexerCache(NativeCacheView, upstream.DeepseekV4IndexerCache):
             super().get_kv_cache_spec(vllm_config),
             alignment=INDEX_PAGE_ALIGNMENT,
             block_stride_alignment=block_stride_alignment(
-                vllm_config.cache_config.block_size
+                vllm_config.cache_config.block_size, vllm_config
             ),
         )
 

@@ -186,22 +186,33 @@ def qb_rope() -> Any:
     return _get("qb_rope", lambda: (_qb, _qb_fake))
 
 
-def _compress(ratio, eps, x, weight, gamma, rows, has_prev, valid, *state_and_ring):
+def _compress(
+    ratio, eps, x, weight, gamma, rows, has_prev, valid, *state_and_ring, tq4=False
+):
     if not x.shape[0]:
         state = state_and_ring[0] if state_and_ring else None
         return (
             jnp.zeros((0, 512), jnp.bfloat16),
-            jnp.zeros((0, 128), jnp.int32),
+            jnp.zeros((0, 64 if tq4 else 128), jnp.int32),
             jnp.zeros((0, 1), jnp.float32),
             state,
         )
     return compress_kernel.fused_compress_rope(
-        x, weight, gamma, rows, has_prev, valid, *state_and_ring, ratio=ratio, eps=eps
+        x,
+        weight,
+        gamma,
+        rows,
+        has_prev,
+        valid,
+        *state_and_ring,
+        ratio=ratio,
+        eps=eps,
+        tq4=tq4,
     )
 
 
-def _compress_bridge(ratio: int, banks: int, eps: float):
-    run = functools.partial(_compress, ratio, eps)
+def _compress_bridge(ratio: int, banks: int, eps: float, tq4: bool = False):
+    run = functools.partial(_compress, ratio, eps, tq4=tq4)
     if ratio == 1:
 
         def compress_rope_ratio1(
@@ -273,10 +284,12 @@ def _compress_bridge(ratio: int, banks: int, eps: float):
     return compress_rope_ratio2_banked
 
 
-def _compress_fake(banks):
+def _compress_fake(banks, tq4: bool = False):
+    words_cols = 64 if tq4 else 128
+
     def fake(x, weight, gamma, rope_rows, has_prev, valid, *state_and_ring):
         latent = x.new_empty((x.shape[0], 512), dtype=torch.bfloat16)
-        words = x.new_empty((x.shape[0], 128), dtype=torch.int32)
+        words = x.new_empty((x.shape[0], words_cols), dtype=torch.int32)
         scales = x.new_empty((x.shape[0], 1), dtype=torch.float32)
         states = tuple(torch.empty_like(s) for s in state_and_ring[:banks])
         return latent, words, scales, *states
@@ -284,7 +297,7 @@ def _compress_fake(banks):
     return fake
 
 
-def compress_rope(ratio: int, banks: int, eps: float) -> Any:
+def compress_rope(ratio: int, banks: int, eps: float, *, tq4: bool = False) -> Any:
     """``(x, w, gamma, rope_rows, has_prev, valid[, *state, write, read])``.
 
     Returns ``(latent, CSA2 words, scales, *updated state banks)``; ratio 2
@@ -292,9 +305,13 @@ def compress_rope(ratio: int, banks: int, eps: float) -> Any:
     """
     if (ratio, banks) not in ((1, 0), (2, 1), (2, 2)):
         raise ValueError("Use ratio 1 without state, or ratio 2 with one/two banks")
+    suffix = "_tq4" if tq4 else ""
     return _get(
-        f"compress_rope_r{ratio}_b{banks}_e{_tag(eps)}",
-        lambda: (_compress_bridge(ratio, banks, eps), _compress_fake(banks)),
+        f"compress_rope{suffix}_r{ratio}_b{banks}_e{_tag(eps)}",
+        lambda: (
+            _compress_bridge(ratio, banks, eps, tq4=tq4),
+            _compress_fake(banks, tq4=tq4),
+        ),
         donate=tuple(range(6, 6 + banks)),
     )
 
@@ -324,6 +341,8 @@ def compress_rope_packed(
     layout: decode_preparation.CompressorLayout = (
         decode_preparation.DEFAULT_COMPRESSOR_LAYOUT
     ),
+    *,
+    tq4: bool = False,
 ) -> Any:
     """Registered decode metadata + ratio-2 compressor, with two donated banks."""
     from vllm_torchtpu.kernels.quantized_matmul.tuned_block_sizes import (
@@ -333,6 +352,7 @@ def compress_rope_packed(
     # Buckets were measured on v7 only.
     if jax.default_backend() != "tpu" or get_tpu_version() != 7:
         return None
+    words_cols = 64 if tq4 else 128
 
     def build():
         def run(
@@ -357,7 +377,7 @@ def compress_rope_packed(
                 inputs,
             ):
                 return _compress_native_metadata(
-                    *inputs, x, weight, gamma, rows, low, high, eps, layout
+                    *inputs, x, weight, gamma, rows, low, high, eps, layout, tq4=tq4
                 )
             prev, valid, wp, wo, rp, ro = decode_preparation.compressor_state_packed(
                 *inputs, total_records=_state_records(low, high), layout=layout
@@ -372,6 +392,7 @@ def compress_rope_packed(
                 (low, high),
                 eps=eps,
                 ring_tables=(wp, wo, rp, ro),
+                tq4=tq4,
             )
             assert isinstance(state, tuple)
             return latent, words, scales, *state, valid[:, 0] != 0
@@ -391,7 +412,7 @@ def compress_rope_packed(
         ):
             return (
                 x.new_empty((x.shape[0], 512), dtype=torch.bfloat16),
-                x.new_empty((x.shape[0], 128), dtype=torch.int32),
+                x.new_empty((x.shape[0], words_cols), dtype=torch.int32),
                 x.new_empty((x.shape[0], 1), dtype=torch.float32),
                 torch.empty_like(low),
                 torch.empty_like(high),
@@ -400,8 +421,9 @@ def compress_rope_packed(
 
         return run, fake
 
+    suffix = "_tq4" if tq4 else ""
     return _get(
-        f"compress_rope_packed_{layout.tag}_e{_tag(eps)}", build, donate=(9, 10)
+        f"compress_rope_packed{suffix}_{layout.tag}_e{_tag(eps)}", build, donate=(9, 10)
     )
 
 
@@ -410,6 +432,8 @@ def compress_rope_addresses(
     layout: decode_preparation.CompressorLayout = (
         decode_preparation.DEFAULT_COMPRESSOR_LAYOUT
     ),
+    *,
+    tq4: bool = False,
 ) -> Any:
     """Registered decode state/main/index addresses and ratio-2 compressor.
 
@@ -423,6 +447,7 @@ def compress_rope_addresses(
     # Buckets were measured on v7 only.
     if jax.default_backend() != "tpu" or get_tpu_version() != 7:
         return None
+    words_cols = 64 if tq4 else 128
 
     def build():
         def run(
@@ -460,7 +485,7 @@ def compress_rope_addresses(
                 index,
             ):
                 result = _compress_native_metadata(
-                    *inputs, x, weight, gamma, rows, low, high, eps, layout
+                    *inputs, x, weight, gamma, rows, low, high, eps, layout, tq4=tq4
                 )
                 return (
                     *result,
@@ -487,6 +512,7 @@ def compress_rope_addresses(
                 (low, high),
                 eps=eps,
                 ring_tables=(wp, wo, rp, ro),
+                tq4=tq4,
             )
             assert isinstance(state, tuple)
             return (
@@ -516,7 +542,7 @@ def compress_rope_addresses(
         ):
             return (
                 x.new_empty((x.shape[0], 512), dtype=torch.bfloat16),
-                x.new_empty((x.shape[0], 128), dtype=torch.int32),
+                x.new_empty((x.shape[0], words_cols), dtype=torch.int32),
                 x.new_empty((x.shape[0], 1), dtype=torch.float32),
                 torch.empty_like(low),
                 torch.empty_like(high),
@@ -527,8 +553,11 @@ def compress_rope_addresses(
 
         return run, fake
 
+    suffix = "_tq4" if tq4 else ""
     return _get(
-        f"compress_rope_addresses_{layout.tag}_e{_tag(eps)}", build, donate=(9, 10)
+        f"compress_rope_addresses{suffix}_{layout.tag}_e{_tag(eps)}",
+        build,
+        donate=(9, 10),
     )
 
 
@@ -566,6 +595,8 @@ def _compress_native_metadata(
     high,
     eps,
     layout,
+    *,
+    tq4=False,
 ):
     """Keep arbitrary token counts behind the dynamic Torch bridge signature."""
     prev, valid, write, read = decode_preparation._compressor_state_addresses(
@@ -583,6 +614,7 @@ def _compress_native_metadata(
         (low, high),
         write,
         read,
+        tq4=tq4,
     )
     assert isinstance(state, tuple)
     return latent, words, scales, *state, valid != 0

@@ -71,6 +71,7 @@ enum has no TPU fused-EP entry. Leave `--moe-backend=auto` for this model.
 | `deepseek_v41.execution` | `full`, `ced` | `full` |
 | `deepseek_v41.moe` | `gmm`, `fused_ep_w4a8` | `gmm` |
 | `deepseek_v41.expert_layout` | a shipped layout name, a path or a `gs://` URI | unset (the checkpoint's contiguous expert blocks) |
+| `deepseek_v41.kv_tq4` | `false`, `true` | `false` |
 | `engram_config.cpu_offload` | `false`, `true` | `false` (legacy TPU default) |
 
 `fused_ep_w4a8` explicitly selects FP4 weights with FP8 activations; selecting
@@ -107,6 +108,13 @@ rows, publishes global KV, and evaluates the decoder prompt tail. Prefix caching
 requires upstream SWA bounded replay; PCP must be one. Full forward remains the
 quality reference. Existing target compilation buckets are unchanged: a 24-row
 bucket is not padded to 48 to obtain a preferred kernel shape.
+
+`kv_tq4` enables 4-bit TurboQuant compression (Sylvester Walsh-Hadamard `H_512`
+rotation plus affine-FP8 SWAR codebook) on CSA2 main KV caches, halving each
+main KV record from 512 bytes (FP8) to 256 bytes (2 records per 128-word TPU
+row) with an FP32 norm-corrected scale companion. SWA-only layers
+(`compress_ratio == 0`) are untouched. It requires an `fp8` `--kv-cache-dtype`
+and cannot be combined with `kv_transfer_config` or KV offloading.
 
 Sequence parallelism follows upstream's topology policy. Local-Q follows the
 actual attention path and its weight/layout contracts. Encoder splitting derives

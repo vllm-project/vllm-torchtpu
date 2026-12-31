@@ -8,6 +8,7 @@ import jax.numpy as jnp
 
 from .cache import gather_csa2_kv_sc
 from .csa2 import csa2
+from .turboquant import gather_csa2_kv_sc_tq4
 
 # DSv4.1 v7x TP1: pipeline the 48 x 6 verify bucket in three chunks.
 # For the 2K bucket, one gather returns the reusable KV directly.
@@ -27,6 +28,7 @@ def csa2_gather_chunk_size(num_tokens: int) -> int:
         "scale",
         "compress_ratio",
         "deep_gather",
+        "tq4",
     ),
 )
 def csa2_pipeline(
@@ -48,6 +50,7 @@ def csa2_pipeline(
     scale: float,
     compress_ratio: int,
     deep_gather: bool = False,
+    tq4: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Return attention and contiguous gathered KV for subsequent layer reuse.
 
@@ -70,15 +73,17 @@ def csa2_pipeline(
         raise ValueError("CSA2 pipeline requires nonempty queries and positive chunks")
     if records.shape != (q.shape[0], 512) or counts.shape != q.shape[:1]:
         raise ValueError("CSA2 pipeline requires [T,512] records and [T] counts")
+    gather_fn = gather_csa2_kv_sc_tq4 if tq4 else gather_csa2_kv_sc
     kwargs = dict(
         swa_metadata=metadata,
         swa_bounds=bounds,
         scale=scale,
         compress_ratio=compress_ratio,
         bq=bq,
+        tq4=tq4,
     )
     if q.shape[0] <= chunk_size:
-        gathered_words, gathered_scales = gather_csa2_kv_sc(
+        gathered_words, gathered_scales = gather_fn(
             words, scales, records, deep=deep_gather
         )
         output = csa2(
@@ -102,7 +107,7 @@ def csa2_pipeline(
     # the two in-place writers stay disjoint.
     owners = None
     previous = None
-    current = gather_csa2_kv_sc(words, scales, records[:chunk_size], deep=deep_gather)
+    current = gather_fn(words, scales, records[:chunk_size], deep=deep_gather)
     for offset in range(0, q.shape[0], chunk_size):
         end = min(offset + chunk_size, q.shape[0])
         next_ids = records[end : end + chunk_size]
@@ -119,7 +124,7 @@ def csa2_pipeline(
             # earlier, it competes with the Q projection for HBM bandwidth.
             current, next_ids, q = jax.lax.optimization_barrier((current, next_ids, q))
         following = (
-            gather_csa2_kv_sc(words, scales, next_ids, deep=deep_gather)
+            gather_fn(words, scales, next_ids, deep=deep_gather)
             if end < q.shape[0]
             else None
         )

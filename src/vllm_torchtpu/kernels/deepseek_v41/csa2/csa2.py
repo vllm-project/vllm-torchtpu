@@ -135,6 +135,7 @@ def _csa2_kernel_impl(
     swa_hbm,
     sink_ref,
     rope_hbm,
+    h512_ref,
     # Aliased owners (owners == "aliased"), outputs, then scratch
     *refs,
     scale: float,
@@ -143,6 +144,7 @@ def _csa2_kernel_impl(
     owners: str,
     uniform_tiles: bool,
     accumulators,
+    tq4: bool = False,
 ) -> None:
     """Persistent attention with one steady tile body and rotating buffers.
 
@@ -353,9 +355,38 @@ def _csa2_kernel_impl(
                 ],
                 axis=1,
             )
+        if tq4:
+            # Unrotate all bq outputs by H_512 in VMEM using freed PV accumulators.
+            h512 = cast(jax.Ref, h512_ref)
+            scaled_bf16 = [
+                (pv_raw[i] * inverses[bank, i]).astype(jnp.bfloat16) for i in range(bq)
+            ]
+            for block in range(2):
+                ks = pl.ds(block * 256, 256)
+                for mxu in range(2):
+                    ns = pl.ds(mxu * 256, 256)
+                    pltpu.matmul_push_rhs(h512[ks, ns], 0, mxu, transpose=False)
+                for i in range(bq):
+                    lhs = jnp.pad(
+                        scaled_bf16[i][:, ks], ((0, mxu_heads - heads), (0, 0))
+                    )
+                    for mxu in range(2):
+                        pltpu.matmul_acc_lhs(
+                            accumulators[mxu][bq + i],
+                            lhs,
+                            load_staged_rhs=0 if i == 0 else None,
+                        )
+            for i in range(bq):
+                pv_raw[i] = jnp.concatenate(
+                    [
+                        pltpu.matmul_pop(accumulators[mxu][bq + i])[:heads]
+                        for mxu in range(2)
+                    ],
+                    axis=1,
+                )
         for i in range(bq):
             output = pv_raw[i]
-            if has_main:
+            if has_main and not tq4:
                 # PV accumulated unnormalized weights.
                 output = output * inverses[bank, i]
             tail = output[:, 384:]
@@ -481,6 +512,23 @@ def _csa2_kernel_impl(
                 )
 
         def main_unpack(indices):
+            if tq4:
+                from .turboquant import unpack_mla_fp8_nibbles_u32
+
+                for i in indices:
+                    for row in range(0, 256, 32):
+                        subwords = cast(jax.Ref, main_cache_ref)[
+                            i, pl.ds(row, 32), :
+                        ].astype(jnp.uint32)
+                        fp8_lo, fp8_hi = unpack_mla_fp8_nibbles_u32(subwords)
+                        dst_rows = pl.ds(2 * row, 64)
+                        main_kv_ref[i, dst_rows, pl.ds(0, 256)] = pltpu.bitcast(
+                            fp8_lo, jnp.float8_e4m3fn
+                        ).reshape(64, 256)
+                        main_kv_ref[i, dst_rows, pl.ds(256, 256)] = pltpu.bitcast(
+                            fp8_hi, jnp.float8_e4m3fn
+                        ).reshape(64, 256)
+                return
             # Split each 64-row read into 32-row FP8 tiles shared by QK and PV.
             unpack_rows = 64
             for i in indices:
@@ -630,6 +678,30 @@ def _csa2_kernel_impl(
             return
         if not first_tile:
             finish(tile - 1, 1 - bank)
+        if tq4:
+            # Rotate all bq queries by H_512 in VMEM using low-level MXU ops.
+            h512 = cast(jax.Ref, h512_ref)
+            for block in range(2):
+                ks = pl.ds(block * 256, 256)
+                for mxu in range(2):
+                    ns = pl.ds(mxu * 256, 256)
+                    pltpu.matmul_push_rhs(h512[ks, ns], 0, mxu, transpose=False)
+                for r, i in enumerate(indices):
+                    lhs = jnp.pad(q_ref[i, :, ks], ((0, mxu_heads - heads), (0, 0)))
+                    for mxu in range(2):
+                        pltpu.matmul_acc_lhs(
+                            accumulators[mxu][r],
+                            lhs,
+                            load_staged_rhs=0 if r == 0 else None,
+                        )
+            for r, i in enumerate(indices):
+                q_ref[i] = jnp.concatenate(
+                    [
+                        pltpu.matmul_pop(accumulators[mxu][r])[:heads]
+                        for mxu in range(2)
+                    ],
+                    axis=1,
+                ).astype(jnp.bfloat16)
         swa_qk_compute(0, bq)
         prepare_next()
         main_unpack(indices)
@@ -762,11 +834,13 @@ def _csa2_kernel(
     swa_hbm,
     sink_ref,
     rope_hbm,
+    h512_ref,
     *refs,
     scale: float,
     non_causal: bool,
     query_offset: int,
     owners: str,
+    tq4: bool = False,
 ) -> None:
     """Use the uniform tile pipeline only after checking every request boundary."""
     q_buf = refs[4 if owners == "aliased" else 2 if owners == "new" else 1]
@@ -797,6 +871,7 @@ def _csa2_kernel(
             swa_hbm,
             sink_ref,
             rope_hbm,
+            h512_ref,
             *refs,
             scale=scale,
             non_causal=non_causal,
@@ -804,6 +879,7 @@ def _csa2_kernel(
             owners=owners,
             uniform_tiles=uniform,
             accumulators=accumulators,
+            tq4=tq4,
         )
 
     if tokens != batch * bq:
@@ -821,7 +897,14 @@ def _csa2_kernel(
 
 @functools.partial(
     jax.jit,
-    static_argnames=("scale", "compress_ratio", "bq", "query_offset", "new_owners"),
+    static_argnames=(
+        "scale",
+        "compress_ratio",
+        "bq",
+        "query_offset",
+        "new_owners",
+        "tq4",
+    ),
 )
 def csa2(
     q: jax.Array,
@@ -843,6 +926,7 @@ def csa2(
     out: jax.Array | None = None,
     kv_out: jax.Array | None = None,
     new_owners: bool = False,
+    tq4: bool = False,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Ragged CSA2 attention with FP32 scales and independent SWA visibility.
 
@@ -867,6 +951,8 @@ def csa2(
     kernel moves and computes no main KV.
     """
     has_main = main_kv is not None
+    if tq4 and not has_main:
+        raise ValueError("CSA2 TQ4 requires main_kv")
     if has_main != (main_kv_scale is not None):
         raise ValueError("CSA2 main KV and its scales are given together")
     non_causal = swa_bounds is not None
@@ -885,13 +971,16 @@ def csa2(
         raise ValueError("CSA2 query rows must lie within q")
     if owners == "none" and q.shape[0] != tokens:
         raise ValueError("CSA2 query offsets require out and kv_out or new owners")
+    main_rows = 256 if tq4 else 512
     if destinations and (
         out.shape != q.shape
         or out.dtype != q.dtype
-        or kv_out.shape != (q.shape[0], 512, 128)
+        or kv_out.shape != (q.shape[0], main_rows, 128)
         or kv_out.dtype != jnp.int32
     ):
-        raise ValueError("CSA2 out must match q and kv_out must be INT32 [T',512,128]")
+        raise ValueError(
+            f"CSA2 out must match q and kv_out must be INT32 [T',{main_rows},128]"
+        )
     if heads < 8 or heads > 128 or heads % 8:
         raise ValueError("CSA2 requires H divisible by 8, in [8,128]")
     if type(bq) is not int or not 1 <= bq <= 16:
@@ -935,7 +1024,7 @@ def csa2(
         main_lengths = jnp.minimum((positions + 1) // compress_ratio, 512)
     main_specs = (
         (
-            (main_kv, (tokens, 512, 128), jnp.int32),
+            (main_kv, (tokens, main_rows, 128), jnp.int32),
             (main_kv_scale, (tokens, 512), jnp.float32),
         )
         if has_main
@@ -961,7 +1050,7 @@ def csa2(
         raise ValueError("SWA bounds must be INT32 [B,2]")
     if not tokens:
         if new_owners:
-            return jnp.zeros_like(q), jnp.zeros((q.shape[0], 512, 128), jnp.int32)
+            return jnp.zeros_like(q), jnp.zeros((q.shape[0], main_rows, 128), jnp.int32)
         return (out, kv_out) if destinations else jnp.zeros_like(q)
     bq = min(bq, tokens, 128 // (pl.cdiv(heads, 16) * 4))
     fixed_tiles = batch == 1 and tokens % bq == 0
@@ -983,6 +1072,11 @@ def csa2(
     page_size = min(cache_page_size, 64)
     num_pages = 256 // page_size
 
+    h512 = None
+    if tq4:
+        from .turboquant import _h512_np
+
+        h512 = jnp.asarray(_h512_np(), dtype=jnp.bfloat16)
     metadata_space = pltpu.VMEM if resident_metadata else pltpu.HBM
     spaces = (
         pltpu.HBM,
@@ -991,6 +1085,7 @@ def csa2(
         tuple(pltpu.HBM for _ in banks),
         pltpu.VMEM,
         metadata_space,
+        pltpu.VMEM if tq4 else None,
     )
     inputs = (
         q,
@@ -999,6 +1094,7 @@ def csa2(
         banks,
         sink[:, None],
         rope_cache,
+        h512,
     )
     # Pin the attention output to HBM. As a plain ShapeDtypeStruct XLA may
     # place it in VMEM, and the output projection, which takes its input in
@@ -1009,7 +1105,7 @@ def csa2(
     if owners != "none":
         out_shape = (
             out_shape,
-            jax.ShapeDtypeStruct((q.shape[0], 512, 128), jnp.int32),
+            jax.ShapeDtypeStruct((q.shape[0], main_rows, 128), jnp.int32),
         )
         out_specs = (out_specs, out_specs)
     if destinations:
@@ -1028,6 +1124,7 @@ def csa2(
             non_causal=non_causal,
             query_offset=query_offset,
             owners=owners,
+            tq4=tq4,
         ),
         out_shape=out_shape,
         input_output_aliases=aliases,
@@ -1040,7 +1137,7 @@ def csa2(
             out_specs=out_specs,
             scratch_shapes=(
                 pltpu.VMEM((4, bq, heads, 512), jnp.bfloat16),
-                pltpu.VMEM((4, bq, 512, 128), jnp.int32) if has_main else None,
+                pltpu.VMEM((4, bq, main_rows, 128), jnp.int32) if has_main else None,
                 None
                 if resident_metadata or not has_main
                 else pltpu.VMEM((4, bq, 1, 512), jnp.float32),
