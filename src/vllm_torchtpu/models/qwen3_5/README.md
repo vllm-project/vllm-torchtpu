@@ -157,6 +157,45 @@ the model hooks of `model_all_reduce` and a runner setup
 before the model loads and adds the whole `experimental/` folder, and the
 layers an expert placement places under the exchange, to the compile cache key.
 
+### Decode baseline
+
+Throughput of this branch on libtpu 0.0.56.dev20261229 (the `pyproject.toml`
+pin), from cdk jobs on Exos: TP4 engines, 26 requests per engine, MTP with 3
+draft tokens, sampling at temperature 0.7, top-p 0.8, top-k 20.
+
+| Checkpoint | Chips, layout | Requests | Step (ms) | tok/s/chip, 1 token/step | TPOT (ms), 3.28 tokens/step | tok/s/chip, 3.28 tokens/step | cdk job (arm) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| NVFP4, dummy weights | 16, DP8xTP4 (EP32) | 208 | 56.83 | 228.77 | 17.32 | 750.8 | `j-1b9f633c-5d58-4890-915d` (R208lt) |
+| NVFP4, dummy weights | 32, DP16xTP4 (EP64) | 416 | 56.59 | 229.74 | 17.24 | 754.0 | `j-d84f01fa-27cd-442b-8d91` (N26c) |
+| FP8, dummy weights | 32, DP16xTP4 (EP64) | 416 | 59.27 | 219.33 | 18.06 | 719.9 | `j-d84f01fa-27cd-442b-8d91` (F26c) |
+| FP8, real weights | 32, DP16xTP4 (EP64) | 416 | 69.0 | 188.4 | 21.02 | 618.32 | `j-d84f01fa-27cd-442b-8d91` (R26sc) |
+
+All values cover the benchmark's steady window (every request decoding), as
+seen by the client; no device step time was recorded.
+
+- Step: the time between a request's successive outputs, one decode step
+  (verify plus 3 drafts) for every request. tok/s/chip, 1 token/step:
+  requests / step / chips, one token per request per step.
+- 3.28 tokens/step: the mean tokens a real-weight step commits in the window
+  (drafts accepted at 0.892 / 0.754 / 0.637 by position). TPOT is the step
+  divided by it, amortized over requests (the harness RESULT line's `tpot_ms`
+  is the per-request mean, 21.52 ms for the real-weight run).
+- Dummy weights: 131,072-token contexts in synthetic KV and 1,024 output
+  tokens. Drafts are essentially never accepted (at most 2 of 213K to 426K),
+  so their 3.28 tokens/step columns are projections.
+- Real weights (Qwen3.8-2.4T-A95B-FP8): 129,025-token MMLU prompts (each
+  engine's 26 share a 122,880-token prefix), warmed into the prefix cache
+  before the timed pass, and 4,096 output tokens. Step and tokens/step are
+  measured from the streamed outputs (785 steps per request in 54.2 s).
+  Acceptance grows with output position: 2.96 tokens/step over the first
+  1,024 output tokens.
+- The 16-chip row runs the owned-row embedding lookup
+  (`tpu_dp_vocab_embed_rows`); the 32-chip rows do not.
+- FP8 runs on 32 chips: by capacity arithmetic, on 16 its experts take 69 GiB
+  per core, which leaves KV room for 5 requests per engine.
+- On libtpu 0.0.50, NVFP4 on 16 chips ran a 58.84 ms step, 220.94 tok/s/chip
+  at 1 token/step (`j-98629884-6c18-467a-baa8`, R208).
+
 ## Production Configs
 
 | Config | Layout | Current entry |
