@@ -232,6 +232,45 @@ def _executor_and_parent(kind, engine_override, worker_overrides):
     return _make_ray_executor(engine_override, worker_overrides), RayExecutorV2
 
 
+@pytest.fixture(params=["multiproc", "ray_v2"])
+def profile_executor(request):
+    executor, _ = _executor_and_parent(request.param, None, [None, None])
+    executor.vllm_config.parallel_config.worker_cls = (
+        "vllm_torchtpu.worker.tpu_worker.TPUWorker"
+    )
+    return executor
+
+
+@pytest.mark.parametrize("option", ["delay_iterations", "max_iterations"])
+def test_phased_profile_rejects_overrides_before_dispatch(
+    monkeypatch, profile_executor, option
+):
+    monkeypatch.setenv("USE_PHASED_PROFILER", "true")
+
+    with pytest.raises(NotImplementedError, match="--profiler-config"):
+        profile_executor.profile(**{option: 0})
+
+    profile_executor.profile(profile_prefix="decode")
+    profile_executor.collective_rpc.assert_called_once_with(
+        "profile", args=(True, "decode"), kwargs=None
+    )
+
+
+def test_standard_profile_forwards_iteration_overrides(monkeypatch, profile_executor):
+    monkeypatch.delenv("USE_PHASED_PROFILER", raising=False)
+    options = {"host_tracer_level": 3}
+
+    profile_executor.profile(
+        delay_iterations=0, max_iterations=1, profiler_kwargs=options
+    )
+
+    profile_executor.collective_rpc.assert_called_once_with(
+        "profile",
+        args=(True, None),
+        kwargs={"delay_iterations": 0, "max_iterations": 1, "profiler_kwargs": options},
+    )
+
+
 @pytest.mark.parametrize("kind", ["multiproc", "ray_v2"])
 def test_adopts_the_count_workers_set_after_the_profile_run(kind):
     """Compact-mamba sizing sets the workers' count in determine_available_memory,

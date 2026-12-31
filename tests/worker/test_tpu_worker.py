@@ -531,6 +531,8 @@ def _make_vllm_config(profiler_torch_dir=None):
     cfg.speculative_config = None
     cfg.compilation_config.compile_ranges_endpoints = []
     cfg.profiler_config.torch_profiler_dir = profiler_torch_dir
+    cfg.profiler_config.delay_iterations = 0
+    cfg.profiler_config.max_iterations = 0
     cfg.additional_config = {}
     cfg.weight_transfer_config = None
     return cfg
@@ -606,7 +608,7 @@ class TestProfileDispatchesToPhasedProfiler:
             None, profiler_kwargs=None
         )
         worker.model_runner.stop_phased_profiling.assert_not_called()
-        assert worker.profile_context is None
+        assert worker.profiler is None
 
     def test_start_forwards_the_profile_prefix(self, monkeypatch):
         """The prefix must not be dropped just because this is a phased run."""
@@ -635,6 +637,16 @@ class TestProfileDispatchesToPhasedProfiler:
             "decode", profiler_kwargs=kwargs
         )
 
+    @pytest.mark.parametrize("option", ["delay_iterations", "max_iterations"])
+    def test_rejects_iteration_overrides(self, monkeypatch, option):
+        monkeypatch.setenv("USE_PHASED_PROFILER", "true")
+        worker = _build_worker(_make_vllm_config(profiler_torch_dir="/config/profiler"))
+        worker.model_runner = MagicMock()
+
+        with pytest.raises(NotImplementedError, match="--profiler-config"):
+            worker.profile(**{option: 0})
+        worker.model_runner.start_phased_profiling.assert_not_called()
+
     def test_stop_disarms_the_model_runners_phased_profiler(self, monkeypatch):
         monkeypatch.setenv("USE_PHASED_PROFILER", "true")
         cfg = _make_vllm_config(profiler_torch_dir="/config/profiler/dir")
@@ -654,6 +666,7 @@ class TestProfileCaptureAndMerge:
     def _make_worker(profile_dir, rank, world_size):
         cfg = _make_vllm_config(profiler_torch_dir=str(profile_dir))
         worker = _build_worker(cfg, rank=rank)
+        worker.model_runner = MagicMock()
         # init_device() normally derives these from the TPU rank binding.
         worker.profile_rank = rank
         worker.profile_world_size = world_size
@@ -662,7 +675,7 @@ class TestProfileCaptureAndMerge:
     @staticmethod
     def _stage_capture(worker, filename, content):
         """Stand in for the xprof trace handler writing on profiler exit."""
-        ts_dir = Path(worker.profile_capture_dir) / "plugins" / "profile" / "pt_ts"
+        ts_dir = Path(worker.profiler.capture_dir) / "plugins" / "profile" / "pt_ts"
         ts_dir.mkdir(parents=True)
         (ts_dir / filename).write_text(content)
 
@@ -671,20 +684,177 @@ class TestProfileCaptureAndMerge:
         with patch("vllm_torchtpu.worker.tpu_worker.torch.profiler"):
             for worker in workers:
                 worker.profile(is_start=True)
-            canonical_ts = [w.profile_canonical_ts for w in workers]
+            canonical_ts = [w.profiler.canonical_ts for w in workers]
             for worker in workers:
                 self._stage_capture(worker, filename, f"rank_{worker.profile_rank}")
             for worker in workers:
                 worker.profile(is_start=False)
         return canonical_ts
 
+    @pytest.mark.parametrize(
+        ("delay_iterations", "max_iterations", "expected_steps"),
+        [(10, 20, range(10, 30)), (0, 1, range(1, 2))],
+    )
+    def test_profile_iterations(
+        self, tmp_path, delay_iterations, max_iterations, expected_steps
+    ):
+        worker = self._make_worker(tmp_path, rank=0, world_size=1)
+        profiler_config = worker.vllm_config.profiler_config
+        profiler_config.delay_iterations = delay_iterations
+        profiler_config.max_iterations = max_iterations
+
+        recorded = []
+
+        @contextmanager
+        def profile(**kwargs):
+            worker.model_runner.execute_model.side_effect = recorded.append
+            try:
+                yield
+            finally:
+                worker.model_runner.execute_model.side_effect = None
+                self._stage_capture(worker, "trace.xplane.pb", "trace")
+
+        with patch("vllm_torchtpu.worker.tpu_worker.torch.profiler.profile", profile):
+            worker.profile()
+            # Run one step past the capture to trigger the automatic stop.
+            for step in range(1, expected_steps.stop + 1):
+                worker.execute_model(step)
+            assert recorded == list(expected_steps)
+            assert not worker.profiler.is_running
+            assert list(tmp_path.glob("plugins/profile/*/trace.xplane.pb"))
+            worker.profile(is_start=False)
+
+    def test_zero_max_iterations_disables_configured_limit(self, tmp_path):
+        worker = self._make_worker(tmp_path, rank=0, world_size=1)
+        profiler_config = worker.vllm_config.profiler_config
+        profiler_config.delay_iterations = 1
+        profiler_config.max_iterations = 1
+
+        with patch("vllm_torchtpu.worker.tpu_worker.torch.profiler") as profiler:
+            profile_context = profiler.profile.return_value
+            worker.profile(max_iterations=0)
+            profile_context.__enter__.assert_not_called()
+            worker.execute_model(1)
+            profile_context.__enter__.assert_called_once()
+            worker.execute_model(2)
+            profile_context.__exit__.assert_not_called()
+            worker.profile(is_start=False)
+            profile_context.__exit__.assert_called_once()
+
+    def test_invalid_override_does_not_block_next_capture(self, tmp_path):
+        worker = self._make_worker(tmp_path, rank=0, world_size=1)
+
+        with patch("vllm_torchtpu.worker.tpu_worker.torch.profiler") as profiler:
+            with pytest.raises(ValueError, match="max_iterations"):
+                worker.profile(max_iterations=-1)
+            assert not list(tmp_path.glob(".canonical_ts_*"))
+
+            worker.profile()
+            profiler.profile.return_value.__enter__.assert_called_once()
+            worker.profile(is_start=False)
+
+    @pytest.mark.parametrize("fail_start", [True, False])
+    def test_profile_failure_does_not_interrupt_inference(self, tmp_path, fail_start):
+        worker = self._make_worker(tmp_path, rank=0, world_size=1)
+        with patch("vllm_torchtpu.worker.tpu_worker.torch.profiler") as profiler:
+            context = profiler.profile.return_value
+            callback = context.__enter__ if fail_start else context.__exit__
+            callback.side_effect = RuntimeError("profiler failed")
+            worker.profile(delay_iterations=1, max_iterations=1)
+            worker.execute_model(1)
+            worker.execute_model(2)
+            callback.assert_called_once()
+            assert worker.model_runner.execute_model.call_args_list == [
+                call(1),
+                call(2),
+            ]
+            worker.profile(is_start=False)
+            assert not list(tmp_path.glob(".canonical_ts_*"))
+
+    def test_duplicate_start_after_one_rank_stops(self, tmp_path):
+        workers = [
+            self._make_worker(tmp_path, rank=rank, world_size=2) for rank in range(2)
+        ]
+        with patch("vllm_torchtpu.worker.tpu_worker.torch.profiler") as profiler:
+            for worker in workers:
+                worker.profile(max_iterations=1)
+            workers[0].execute_model(1)
+            workers[0].execute_model(2)
+            assert not workers[0].profiler.is_running
+            assert workers[1].profiler.is_running
+            for worker in workers:
+                worker.profile()
+            assert profiler.profile.call_count == 2
+            for worker in workers:
+                worker.profile(is_start=False)
+
+        assert len(set(self._run_profile_cycle(workers))) == 1
+
+    def test_late_rank_joins_run_after_rank_zero_auto_stops(self, tmp_path):
+        first = self._make_worker(tmp_path, rank=0, world_size=2)
+        late = self._make_worker(tmp_path, rank=1, world_size=2)
+
+        with patch("vllm_torchtpu.worker.tpu_worker.torch.profiler"):
+            first.profile(max_iterations=1)
+            first.execute_model(1)
+            self._stage_capture(first, "trace.xplane.pb", "first")
+            first.execute_model(2)
+            assert not first.profiler.is_running
+            assert list(tmp_path.glob(".canonical_ts_*"))
+
+            late.profile(max_iterations=1)
+            late.execute_model(1)
+            self._stage_capture(late, "trace.xplane.pb", "late")
+            first.profile(is_start=False)
+            late.profile(is_start=False)
+
+        (run,) = (tmp_path / "plugins" / "profile").iterdir()
+        assert (run / "rank0_trace.xplane.pb").read_text() == "first"
+        assert (run / "rank1_trace.xplane.pb").read_text() == "late"
+        assert not list(tmp_path.glob(".canonical_ts_*"))
+
+    def test_stop_during_delay(self, tmp_path):
+        worker = self._make_worker(tmp_path, rank=0, world_size=1)
+
+        with patch("vllm_torchtpu.worker.tpu_worker.torch.profiler") as profiler:
+            profile_context = profiler.profile.return_value
+            worker.profile(delay_iterations=2)
+            worker.execute_model(None)
+            worker.profile(is_start=False)
+            worker.execute_model(None)
+            profile_context.__enter__.assert_not_called()
+            profile_context.__exit__.assert_not_called()
+            assert not list(tmp_path.glob(".canonical_ts_*"))
+
+    def test_restart_after_auto_stop_uses_configured_delay(self, tmp_path):
+        worker = self._make_worker(tmp_path, rank=0, world_size=1)
+        worker.vllm_config.profiler_config.delay_iterations = 2
+
+        with patch("vllm_torchtpu.worker.tpu_worker.torch.profiler") as profiler:
+            profile_context = profiler.profile.return_value
+            worker.profile(delay_iterations=0, max_iterations=1)
+            profile_context.__enter__.assert_called_once()
+            worker.execute_model(None)
+            worker.execute_model(None)
+            profile_context.__exit__.assert_called_once()
+            worker.profile(is_start=False)
+
+            worker.profile()
+            worker.execute_model(None)
+            profile_context.__enter__.assert_called_once()
+            worker.profile()  # A duplicate start must not reset the delay.
+            worker.execute_model(None)
+            assert profile_context.__enter__.call_count == 2
+            worker.profile(is_start=False)
+            assert profile_context.__exit__.call_count == 2
+
     def test_single_rank_capture_is_merged_into_run_dir(self, tmp_path):
         worker = self._make_worker(tmp_path, rank=0, world_size=1)
 
         with patch("vllm_torchtpu.worker.tpu_worker.torch.profiler"):
             worker.profile(is_start=True)
-            capture_dir = Path(worker.profile_capture_dir)
-            canonical_ts = worker.profile_canonical_ts
+            capture_dir = Path(worker.profiler.capture_dir)
+            canonical_ts = worker.profiler.canonical_ts
             assert capture_dir == tmp_path / "rank_0"
             self._stage_capture(worker, "t1v-n-host-w-0.xplane.pb", "trace")
             worker.profile(is_start=False)
@@ -736,8 +906,8 @@ class TestProfileCaptureAndMerge:
 
         with patch("vllm_torchtpu.worker.tpu_worker.torch.profiler"):
             worker.profile(is_start=True, profile_prefix="decode")
-            canonical_ts = worker.profile_canonical_ts
-            assert Path(worker.profile_capture_dir) == (tmp_path / "decode" / "rank_0")
+            canonical_ts = worker.profiler.canonical_ts
+            assert Path(worker.profiler.capture_dir) == (tmp_path / "decode" / "rank_0")
             self._stage_capture(worker, "t1v-n-host-w-0.xplane.pb", "trace")
             # The merge follows the run the capture was started under, so a
             # stop that forgets the prefix still lands in the right place.

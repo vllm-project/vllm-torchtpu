@@ -47,20 +47,23 @@ or firmware event flags like:
 
 dynamically at `/start_profile` time without restarting `vllm serve`:
 
-- **Online serving (`POST /start_profile`)** — pass a JSON payload (or query
-  parameters). `profile_prefix` names the output subdirectory under
-  `torch_profiler_dir`, and all other keys are forwarded via `profiler_kwargs`:
+- **Online serving (`POST /start_profile`)** — send a JSON body. Use
+  `profile_prefix` for the output subdirectory and `profiler_kwargs` for TPU
+  tracing options. For standard profiling, `delay_iterations` and
+  `max_iterations` override the server defaults for one capture.
 
 ```bash
 curl -X POST http://localhost:8000/start_profile \
   -H "Content-Type: application/json" \
   -d '{
     "profile_prefix": "fw_events_run",
-    "host_tracer_level": 3,
-    "tpu_trace_mode": "TRACE_COMPUTE_AND_SYNC",
-    "e2e_enable_fw_throttle_event": true,
-    "e2e_enable_fw_power_level_event": true,
-    "e2e_enable_fw_thermal_event": true
+    "profiler_kwargs": {
+      "host_tracer_level": 3,
+      "tpu_trace_mode": "TRACE_COMPUTE_AND_SYNC",
+      "e2e_enable_fw_throttle_event": true,
+      "e2e_enable_fw_power_level_event": true,
+      "e2e_enable_fw_thermal_event": true
+    }
   }'
 ```
 
@@ -100,10 +103,26 @@ run finishes having written nothing.
 profiler; only the TPU XPlane trace is of interest here, and the CPU trace is
 pure overhead.
 
-Note that the standard TPU capture always spans the whole window between
-`/start_profile` and `/stop_profile`: the `--profiler-config.delay_iterations`
-and `--profiler-config.max_iterations` limits are honored only by the
-[phased profiler](phased.md), not by this mode.
+By default, the standard server-side profiler records from `/start_profile` to
+`/stop_profile`. To limit the capture to 20 worker iterations, add these flags
+to `vllm serve`:
+
+```bash
+--profiler-config.delay_iterations 10 \
+--profiler-config.max_iterations 20
+```
+
+Each worker starts recording on the 10th call to `execute_model` after
+`/start_profile` and stops before the 30th. Workers count calls independently.
+Dummy batches on idle data-parallel workers do not count.
+
+Call `/stop_profile` before starting another capture, even after recording
+stops automatically. If a trace is missing, check the worker logs. vLLM logs
+recording failures as warnings, so a successful response does not guarantee
+that a trace was saved.
+
+For [phased profiling](phased.md), set iteration limits in the server
+configuration. Per-capture overrides are unsupported.
 
 > [!WARNING]
 > Profiling is not free. In benchmark runs, `--profile` costs roughly +11%

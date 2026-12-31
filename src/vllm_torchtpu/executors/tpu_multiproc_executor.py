@@ -23,13 +23,39 @@ from typing import Any
 from vllm.v1.executor.multiproc_executor import MultiprocExecutor
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.executors.kv_block_override import (
     adopt_worker_num_gpu_blocks_override,
 )
+from vllm_torchtpu.tracing.options import validate_phased_profile_overrides
 from vllm_torchtpu.worker import cpu_pinning
 
 
-class TpuMultiprocExecutor(MultiprocExecutor):
+class TpuProfilingExecutor(MultiprocExecutor):
+    """Validate profiling requests shared by the multiprocess and Ray executors."""
+
+    def profile(
+        self,
+        is_start: bool = True,
+        profile_prefix: str | None = None,
+        *,
+        delay_iterations: int | None = None,
+        max_iterations: int | None = None,
+        profiler_kwargs: dict[str, Any] | None = None,
+    ) -> None:
+        # A failed collective_rpc can leave replies queued for the next call.
+        if is_start and envs.USE_PHASED_PROFILER:
+            validate_phased_profile_overrides(delay_iterations, max_iterations)
+        super().profile(
+            is_start,
+            profile_prefix,
+            delay_iterations=delay_iterations,
+            max_iterations=max_iterations,
+            profiler_kwargs=profiler_kwargs,
+        )
+
+
+class TpuMultiprocExecutor(TpuProfilingExecutor):
     def _init_executor(self) -> None:
         # EngineCore does not run platform patch setup before spawning workers.
         from vllm_torchtpu import _patch_multiproc_worker_global_rank_env

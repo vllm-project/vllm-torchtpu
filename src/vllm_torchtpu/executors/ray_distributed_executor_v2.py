@@ -61,6 +61,7 @@ from vllm_torchtpu.executors import ray_rendezvous
 from vllm_torchtpu.executors.kv_block_override import (
     adopt_worker_num_gpu_blocks_override,
 )
+from vllm_torchtpu.executors.tpu_multiproc_executor import TpuProfilingExecutor
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.platforms.tpu_platform import (
     TPU_2D_TORUS_MULTIHOST_TOPOLOGY_MAP,
@@ -284,7 +285,8 @@ def _validate_driver_ray_tpu_device_count(device_str: str) -> None:
         return
 
 
-class RayDistributedExecutorV2(RayExecutorV2):
+# Validate phased profiling overrides before Ray dispatches to workers.
+class RayDistributedExecutorV2(TpuProfilingExecutor, RayExecutorV2):
     """Ray-based distributed executor V2 for TPU.
 
     Inherits from vLLM V1's RayExecutorV2, leveraging the high-performance

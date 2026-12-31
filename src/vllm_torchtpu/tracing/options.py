@@ -98,6 +98,18 @@ def get_default_advanced_opts() -> dict[str, Any]:
     }
 
 
+def validate_phased_profile_overrides(
+    delay_iterations: int | None, max_iterations: int | None
+) -> None:
+    """Phased captures use the iteration limits from the server configuration."""
+    if delay_iterations is not None or max_iterations is not None:
+        # TODO: Support per-capture iteration limits in phased profiling.
+        raise NotImplementedError(
+            "Phased profiling requires delay_iterations and "
+            "max_iterations to be set in --profiler-config."
+        )
+
+
 def resolve_profile_dir_and_opts(
     base_dir: str,
     profile_prefix: str | None = None,

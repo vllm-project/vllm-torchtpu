@@ -31,7 +31,8 @@ import vllm.envs as vllm_envs
 from torch._dynamo.utils import counters as dynamo_counters
 from torch.compiler._cache import CacheArtifactManager
 from torch_tpu._internal.profiler import TpuProfilerConfig
-from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.config import ProfilerConfig, VllmConfig, set_current_vllm_config
+from vllm.config.profiler import validate_profile_iteration_bounds
 from vllm.distributed.kv_transfer import (
     ensure_kv_transfer_initialized,
     get_kv_transfer_group,
@@ -49,6 +50,7 @@ from vllm.distributed.parallel_state import (
     model_parallel_is_initialized,
 )
 from vllm.lora.request import LoRARequest
+from vllm.profiler.wrapper import WorkerProfiler
 from vllm.utils.gc_utils import freeze_gc_heap, maybe_attach_gc_debug_callback
 from vllm.utils.torch_utils import set_torch_threads_for_runtime
 from vllm.v1 import utils as vllm_utils
@@ -66,6 +68,10 @@ from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner.tpu_pooling import compute_pooling_kv_cache_cap_bytes
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.tpu_info import pci_ordered_device
+from vllm_torchtpu.tracing.options import (
+    resolve_profile_dir_and_opts,
+    validate_phased_profile_overrides,
+)
 from vllm_torchtpu.worker import cpu_pinning
 from vllm_torchtpu.worker.runai_repull import ensure_runai_aux_files
 from vllm_torchtpu.worker.tpu_rank_binding import get_tpu_worker_binding
@@ -246,6 +252,92 @@ def _resolve_sharding_coords(worker: "TPUWorker") -> "ShardingCoords":
     )
 
 
+class _TPUProfilerWrapper(WorkerProfiler):
+    """Capture a TPU worker's trace and merge it into the shared run."""
+
+    def __init__(
+        self,
+        profiler_config: ProfilerConfig,
+        *,
+        worker_rank: int,
+        world_size: int,
+        session_key: str,
+        profile_prefix: str | None,
+        profiler_kwargs: dict[str, Any] | None,
+    ) -> None:
+        super().__init__(profiler_config)
+        self.worker_rank = worker_rank
+        self.world_size = world_size
+        self.session_key = session_key
+        self.profile_dir, standard_opts, advanced_opts = resolve_profile_dir_and_opts(
+            profiler_config.torch_profiler_dir,
+            profile_prefix,
+            profiler_kwargs=profiler_kwargs,
+        )
+        self.capture_dir = profiler_trace.rank_capture_dir(
+            self.profile_dir, worker_rank
+        )
+        os.makedirs(self.capture_dir, exist_ok=True)
+
+        handler = torch.profiler.tensorboard_trace_handler(
+            dir_name=self.capture_dir, use_gzip=True
+        )
+        config = TpuProfilerConfig(
+            run_dir=self.capture_dir,
+            host_tracer_level=standard_opts["host_tracer_level"],
+            device_tracer_level=standard_opts["device_tracer_level"],
+            python_tracer_level=standard_opts["python_tracer_level"],
+            experimental_options=advanced_opts,
+        )
+        self.profile_context: torch.profiler.profile | None = torch.profiler.profile(
+            activities=[
+                torch.profiler.ProfilerActivity.CPU,
+                torch.profiler.ProfilerActivity.PrivateUse1,
+            ],
+            on_trace_ready=handler,
+            experimental_config=config,
+        )
+        # Agree on the run directory during the start RPC, before any delay.
+        self.canonical_ts = profiler_trace.resolve_canonical_dst_ts(
+            self.profile_dir, worker_rank, session_key=session_key
+        )
+
+    def _start(self) -> None:
+        assert self.profile_context is not None
+        logger.info("Starting TorchTPU profiler trace at %s...", self.capture_dir)
+        self.profile_context.__enter__()
+
+    def _stop(self) -> None:
+        assert self.profile_context is not None
+        logger.info("Stopping TorchTPU profiler trace...")
+        self.profile_context.__exit__(None, None, None)
+        profiler_trace.merge_rank_capture(
+            self.capture_dir,
+            self.profile_dir,
+            self.canonical_ts,
+            self.worker_rank,
+            world_size=self.world_size,
+        )
+        logger.info("Profiler trace saved to %s", self.profile_dir)
+
+    def stop(self) -> None:
+        if self.profile_context is None:
+            return
+        was_running = self.is_running
+        super().stop()
+        self.profile_context = None
+        if was_running:
+            # Cycles can retain several GiB of capture results until the next GC.
+            gc.collect()
+
+    def finish(self) -> None:
+        """Close the session on an explicit stop, even if recording already ended."""
+        self.stop()
+        # Other ranks may still need the timestamp after rank 0 stops recording.
+        if self.worker_rank == 0:
+            profiler_trace.clear_canonical_ts_marker(self.profile_dir, self.session_key)
+
+
 class TPUWorker(WorkerBase):
     # Runner class to build in init_device(); Omni workers override it with a
     # runner that adds the stage-specific hooks.
@@ -324,11 +416,7 @@ class TPUWorker(WorkerBase):
         # (see profiler_trace). A worker can only trace its own chips, so
         # capturing on rank 0 alone would miss the rest of the slice.
         self.profile_dir: str | None = None
-        self.profile_context = None
-        self.profile_run_dir: str | None = None
-        self.profile_capture_dir: str | None = None
-        self.profile_canonical_ts: str | None = None
-        self.profile_session_key: str | None = None
+        self.profiler: _TPUProfilerWrapper | None = None
         self.profile_session_index = 0
         # Rank/world used to label and merge traces. init_device() upgrades
         # these to the slice-global TPU rank, which — unlike parallel_config's
@@ -967,6 +1055,8 @@ class TPUWorker(WorkerBase):
         )
 
     def execute_model(self, scheduler_output):
+        if self.profiler is not None:
+            self.profiler.step()
         return self.model_runner.execute_model(scheduler_output)
 
     def sample_tokens(self, grammar_output):
@@ -1021,13 +1111,17 @@ class TPUWorker(WorkerBase):
         is_start: bool = True,
         profile_prefix: str | None = None,
         profiler_kwargs: dict[str, Any] | None = None,
-    ):
+        *,
+        delay_iterations: int | None = None,
+        max_iterations: int | None = None,
+    ) -> None:
         if envs.USE_PHASED_PROFILER:
             # A phased run captures one trace per inference phase rather than
             # a single continuous one, driven from TPUModelRunner since phase
             # detection needs per-step batch composition. profile() still owns
             # arming/disarming it, so both profilers share one trigger.
             if is_start:
+                validate_phased_profile_overrides(delay_iterations, max_iterations)
                 self.model_runner.start_phased_profiling(
                     profile_prefix, profiler_kwargs=profiler_kwargs
                 )
@@ -1040,91 +1134,27 @@ class TPUWorker(WorkerBase):
             return
 
         if is_start:
-            if self.profile_context is not None:
-                logger.warning("Profiler is already running. Ignoring start request.")
+            # Ranks can finish at different steps. Only an explicit stop
+            # closes the session on all ranks and permits a new start.
+            if self.profiler is not None:
+                logger.warning("Call stop_profile before starting another capture.")
                 return
-            from vllm_torchtpu.tracing.options import resolve_profile_dir_and_opts
-
-            profile_dir, standard_opts, advanced_opts = resolve_profile_dir_and_opts(
-                self.profile_dir, profile_prefix, profiler_kwargs=profiler_kwargs
+            # Reject invalid overrides before publishing the shared timestamp.
+            validate_profile_iteration_bounds(delay_iterations, max_iterations)
+            self.profiler = _TPUProfilerWrapper(
+                self.vllm_config.profiler_config,
+                worker_rank=self.profile_rank,
+                world_size=self.profile_world_size,
+                session_key=self._next_profile_session_key(),
+                profile_prefix=profile_prefix,
+                profiler_kwargs=profiler_kwargs,
             )
-            os.makedirs(profile_dir, exist_ok=True)
-            # All ranks capture concurrently, so each writes into its own
-            # sandbox under a run directory they agree on; stop merges them.
-            self.profile_run_dir = profile_dir
-            self.profile_session_key = self._next_profile_session_key()
-            self.profile_canonical_ts = profiler_trace.resolve_canonical_dst_ts(
-                profile_dir, self.profile_rank, session_key=self.profile_session_key
+            self.profiler.start(
+                delay_iterations=delay_iterations, max_iterations=max_iterations
             )
-            self.profile_capture_dir = profiler_trace.rank_capture_dir(
-                profile_dir, self.profile_rank
-            )
-            os.makedirs(self.profile_capture_dir, exist_ok=True)
-
-            logger.info(
-                "Starting TorchTPU profiler trace at %s...", self.profile_capture_dir
-            )
-            handler = torch.profiler.tensorboard_trace_handler(
-                dir_name=self.profile_capture_dir, use_gzip=True
-            )
-            config = TpuProfilerConfig(
-                run_dir=self.profile_capture_dir,
-                host_tracer_level=standard_opts["host_tracer_level"],
-                device_tracer_level=standard_opts["device_tracer_level"],
-                python_tracer_level=standard_opts["python_tracer_level"],
-                experimental_options=advanced_opts,
-            )
-            self.profile_context = torch.profiler.profile(
-                activities=[
-                    torch.profiler.ProfilerActivity.CPU,
-                    torch.profiler.ProfilerActivity.PrivateUse1,
-                ],
-                on_trace_ready=handler,
-                experimental_config=config,
-            )
-            try:
-                self.profile_context.__enter__()
-            except Exception:
-                self.profile_context = None
-                raise
-        else:
-            if self.profile_context is None:
-                logger.warning("Profiler context is not set. Cannot stop profiler.")
-                return
-            logger.info("Stopping TorchTPU profiler trace...")
-            try:
-                # The trace is written by the on_trace_ready handler during
-                # __exit__, so it is on disk once this returns.
-                self.profile_context.__exit__(None, None, None)
-            finally:
-                self.profile_context = None
-            # Merge into the run directory this capture was started under,
-            # which is what the sandbox path is relative to, rather than
-            # re-deriving it from the stop call's prefix.
-            profile_dir = self.profile_run_dir
-            if self.profile_capture_dir and self.profile_canonical_ts:
-                assert profile_dir is not None
-                profiler_trace.merge_rank_capture(
-                    self.profile_capture_dir,
-                    profile_dir,
-                    self.profile_canonical_ts,
-                    self.profile_rank,
-                    world_size=self.profile_world_size,
-                )
-                if self.profile_rank == 0:
-                    profiler_trace.clear_canonical_ts_marker(
-                        profile_dir, self.profile_session_key
-                    )
-            logger.info("Profiler trace saved to %s", profile_dir)
-            self.profile_run_dir = None
-            self.profile_capture_dir = None
-            self.profile_canonical_ts = None
-            self.profile_session_key = None
-            # Some of the capture's results are left in reference cycles, which
-            # only the cyclic collector frees, and on a serving worker its next
-            # full pass can be far off. Collect now so the capture does not
-            # keep several GiB of host memory on a rank until then.
-            gc.collect()
+        elif self.profiler is not None:
+            self.profiler.finish()
+            self.profiler = None
 
     def _next_profile_session_key(self) -> str:
         """Marker key for the start/stop cycle that is beginning.
