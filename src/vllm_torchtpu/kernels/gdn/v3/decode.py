@@ -105,6 +105,45 @@ class PerSeqPhase:
     scratch: dict[str, Any]
 
 
+@dataclasses.dataclass(frozen=True)
+class _PackedLeaf:
+    """One int32 or bool array of a pytree packed by `_pack_smem`, read in
+    place from the packed SMEM ref like the array's own ref."""
+
+    ref: Any
+    offset: int
+    is_bool: bool
+    is_scalar: bool
+
+    def __getitem__(self, idx):
+        if idx is Ellipsis:
+            assert self.is_scalar, "[...] reads a 0-d leaf"
+            idx = 0
+        value = self.ref[self.offset + idx]
+        return value != 0 if self.is_bool else value
+
+
+def _pack_smem(tree: Any) -> tuple[jax.Array, Any]:
+    """`tree`'s int32 and bool arrays as one flat int32 array, and the packing.
+
+    Each SMEM operand of a pallas_call costs launch time: the PER_SEQ
+    metadata's arrays go in as one operand.
+    """
+    leaves, treedef = jax.tree.flatten(tree)
+    layout, offset = [], 0
+    for leaf in leaves:
+        assert leaf.dtype in (jnp.int32, jnp.bool_), leaf.dtype
+        layout.append((offset, leaf.dtype == jnp.bool_, leaf.ndim == 0))
+        offset += leaf.size
+    flat = jnp.concat([leaf.reshape(-1).astype(jnp.int32) for leaf in leaves])
+    return flat, (treedef, tuple(layout))
+
+
+def _unpack_smem(ref: Any, packing: Any) -> Any:
+    treedef, layout = packing
+    return jax.tree.unflatten(treedef, [_PackedLeaf(ref, *leaf) for leaf in layout])
+
+
 def fits_in_vmem(cfg: config.GDNConfig) -> bool:
     """Whether the batch's activations, kept whole in VMEM, fit beside the ring.
 
@@ -478,7 +517,7 @@ def _kernel_with_per_seq(
     a_ref,
     states_ref,
     weights_ref: memory_ref.WeightRefs,
-    per_seq_meta: memory_ref.MetadataRef,
+    per_seq_meta_ref,  # `_pack_smem` of the PER_SEQ MetadataRef
     gate_ref,  # [N, n_v * d_v]
     norm_weight_ref,  # [d_v]
     out_ref,  # [N, n_v * d_v]
@@ -496,8 +535,10 @@ def _kernel_with_per_seq(
     cfg: config.GDNConfig,
     num_groups: int,
     per_seq_kernel: Callable[..., None],
+    per_seq_packing: Any,
     norm_eps: float,
 ):
+    per_seq_meta = _unpack_smem(per_seq_meta_ref, per_seq_packing)
     has_per_seq = per_seq_meta.num_tiles[...] > 0
 
     def norm():
@@ -623,15 +664,17 @@ def batched_decode(
     elif per_seq is None:
         kernel = functools.partial(_kernel_from_rows, cfg=cfg, num_groups=num_groups)
     else:
+        per_seq_meta, per_seq_packing = _pack_smem(per_seq.metadata)
         kernel = functools.partial(
             _kernel_with_per_seq,
             cfg=cfg,
             num_groups=num_groups,
             per_seq_kernel=per_seq.kernel,
+            per_seq_packing=per_seq_packing,
             norm_eps=norm.eps,
         )
-        in_specs += [jax.tree.map(lambda _: smem, per_seq.metadata), vmem, vmem]
-        args += [per_seq.metadata, norm.gate, norm.weight]
+        in_specs += [smem, vmem, vmem]
+        args += [per_seq_meta, norm.gate, norm.weight]
         scratch_shapes += [
             pltpu.VMEM(out_shape.shape, jnp.float32),
             per_seq.scratch["carry_conv_scratch_ref"],
