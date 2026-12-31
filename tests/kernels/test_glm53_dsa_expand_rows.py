@@ -67,3 +67,16 @@ def test_expand_rows_rejects_partial_row_blocks():
             width=WIDTH,
             interpret=True,
         )
+
+
+def test_packed_pools_u16_round_trip():
+    """Ids up to 0xFFFE and the none sentinel survive the 16-bit gather form."""
+    packed = jnp.asarray(
+        [[0, 1, 0xFFFE, kpool.PACKED_POOL_NONE], [5, kpool.PACKED_POOL_NONE] * 2],
+        jnp.int32,
+    )
+    small = kpool.packed_pools_to_u16(packed)
+    assert small.dtype == jnp.uint16
+    np.testing.assert_array_equal(
+        np.asarray(kpool.packed_pools_from_u16(small)), np.asarray(packed)
+    )

@@ -473,6 +473,22 @@ def pack_pools(
     return jnp.sort(packed, axis=1)
 
 
+# :func:`pack_pools` ids in 16 bits (ids below it; the none sentinel as it).
+PACKED_POOL_NONE_U16 = 0xFFFF
+
+
+def packed_pools_to_u16(packed: jax.Array) -> jax.Array:
+    """:func:`pack_pools` output as uint16, for ids below ``PACKED_POOL_NONE_U16``."""
+    none = packed == PACKED_POOL_NONE
+    return jnp.where(none, PACKED_POOL_NONE_U16, packed).astype(jnp.uint16)
+
+
+def packed_pools_from_u16(packed: jax.Array) -> jax.Array:
+    """Inverse of :func:`packed_pools_to_u16`."""
+    none = packed == PACKED_POOL_NONE_U16
+    return jnp.where(none, PACKED_POOL_NONE, packed.astype(jnp.int32))
+
+
 def causal_packed_pools(
     positions: jax.Array, selected: int, *, kpool: int = INDEX_KPOOL
 ) -> jax.Array:
