@@ -569,8 +569,6 @@ def patch_load_model_deps(
         model_loader_patches, "evict_loaded_weights_page_cache", lambda: None
     )
     for flag in (
-        "TPU_ROPE_CACHE_TRUNCATE",
-        "TPU_ROPE_CACHE_ROW_MAJOR",
         "TPU_MOE_HASH_TABLE_ROW_MAJOR",
         "FUSED_MOE_DECODE_KERNEL",
         "USE_MOE_TP_DECODE_KERNEL",
