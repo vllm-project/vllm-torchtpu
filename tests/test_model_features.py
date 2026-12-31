@@ -281,6 +281,19 @@ def test_internal_dcp_fine_prefix_stays_out_of_the_compile_cache_key(monkeypatch
     assert model_features.compile_key_features() == {}
 
 
+def test_sparse_mla_kv_arrays_multi_shape_stays_out_of_the_compile_cache_key(
+    monkeypatch,
+):
+    # Only the host KV offload's registration reads it, so turning it on
+    # keeps the TPU compile cache key.
+    from model_features_test_utils import turn_on
+
+    monkeypatch.setattr(model_features, "SharedFeatures", _REAL_FEATURES)
+    turn_on(monkeypatch, sparse_mla_kv_arrays_multi_shape=True)
+    assert model_features.non_default() == {"sparse_mla_kv_arrays_multi_shape": True}
+    assert model_features.compile_key_features() == {}
+
+
 def test_turn_on_goes_through_a_listed_directory(monkeypatch):
     from model_features_test_utils import TEST_ARCHITECTURE, turn_on
 
