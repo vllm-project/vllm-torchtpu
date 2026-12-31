@@ -280,6 +280,8 @@ class HbmReserves(NamedTuple):
       lora_slot_write: what an adapter swap holds while it runs.
       pp_handoff:      what the buffered pipeline hand-off's buffers take.
       routed_experts:  what the routed-experts capture tables take.
+      device_decode:   what the device-decode path (VLLM_TPU_DEVICE_DECODE)
+                       allocates and compiles at the end of capture_model.
       megakernel:      what the megakernel's compiled steps and bind buffers
                        take (allocated at capture_model).
       draft_step:      the transients of a DFlash2 draft step, whose warmup
@@ -299,6 +301,7 @@ class HbmReserves(NamedTuple):
     lora_slot_write: int
     pp_handoff: int
     routed_experts: int
+    device_decode: int = 0
     megakernel: int = 0
     draft_step: int = 0
     draft_probs: int = 0

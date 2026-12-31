@@ -810,10 +810,11 @@ class TPUWorker(WorkerBase):
         # an offload spec with a host<->device transfer staging buffer, or a
         # P/D disagg connector with NCCL receive buffers. An adapter swap
         # holds HBM only while it runs, and the buffered pipeline hand-off,
-        # the megakernel, DFlash2 draft-step transients, encoder outputs held
-        # as row handles, and interleaved PCP streaming scratch allocate HBM
-        # after profile_run too. vLLM's normal accounting misses those bytes,
-        # so subtract them from the KV-cache budget.
+        # the device-decode path, the megakernel, DFlash2 draft-step
+        # transients, encoder outputs held as row handles, and interleaved
+        # PCP streaming scratch allocate HBM after profile_run too. vLLM's
+        # normal accounting misses those bytes, so subtract them from the
+        # KV-cache budget.
         reserves = self.model_runner.post_profile_hbm_reserves()
         local_available = budget.available - sum(reserves)
         # A model adapter that owns its cache can report the bytes that cache
@@ -838,6 +839,7 @@ class TPUWorker(WorkerBase):
         lora_slot_write_hbm_gb = round(reserves.lora_slot_write / utils.GBYTES, 2)
         pp_handoff_hbm_reserve_gb = round(reserves.pp_handoff / utils.GBYTES, 2)
         routed_experts_hbm_reserve_gb = round(reserves.routed_experts / utils.GBYTES, 2)
+        device_decode_hbm_reserve_gb = round(reserves.device_decode / utils.GBYTES, 2)
         megakernel_hbm_reserve_gb = round(reserves.megakernel / utils.GBYTES, 2)
         draft_step_hbm_reserve_gb = round(reserves.draft_step / utils.GBYTES, 2)
         draft_probs_hbm_reserve_gb = round(reserves.draft_probs / utils.GBYTES, 2)
@@ -853,6 +855,7 @@ class TPUWorker(WorkerBase):
             "lora_slot_write_hbm_gb=%rGiB | "
             "pp_handoff_hbm_reserve_gb=%rGiB | "
             "routed_experts_hbm_reserve_gb=%rGiB | "
+            "device_decode_hbm_reserve_gb=%rGiB | "
             "megakernel_hbm_reserve_gb=%rGiB | "
             "draft_step_hbm_reserve_gb=%rGiB | "
             "draft_probs_hbm_reserve_gb=%rGiB | "
@@ -867,6 +870,7 @@ class TPUWorker(WorkerBase):
             lora_slot_write_hbm_gb,
             pp_handoff_hbm_reserve_gb,
             routed_experts_hbm_reserve_gb,
+            device_decode_hbm_reserve_gb,
             megakernel_hbm_reserve_gb,
             draft_step_hbm_reserve_gb,
             draft_probs_hbm_reserve_gb,
@@ -888,6 +892,8 @@ class TPUWorker(WorkerBase):
                     ", or lowering --max-num-batched-tokens or --max-num-seqs, "
                     "or dropping compile_sizes above --max-num-batched-tokens"
                 )
+            if reserves.device_decode > 0:
+                fix += ", or unsetting VLLM_TPU_DEVICE_DECODE"
             if reserves.megakernel > 0:
                 fix += ", or turning the megakernel off"
             if reserves.draft_step > 0:
@@ -910,6 +916,7 @@ class TPUWorker(WorkerBase):
                 f"{lora_slot_write_hbm_gb=}GiB, "
                 f"{pp_handoff_hbm_reserve_gb=}GiB, "
                 f"{routed_experts_hbm_reserve_gb=}GiB, "
+                f"{device_decode_hbm_reserve_gb=}GiB, "
                 f"{megakernel_hbm_reserve_gb=}GiB, "
                 f"{draft_step_hbm_reserve_gb=}GiB, "
                 f"{draft_probs_hbm_reserve_gb=}GiB, "

@@ -338,6 +338,8 @@ def _build_mock_cpu_runner(
     runner.pcp_manager = None
     runner.lora_slot_write_hbm_bytes.return_value = 0
     runner.pp_handoff_hbm_reserve_bytes.return_value = 0
+    # No device decode, so nothing is reserved for it.
+    runner.device_decode_hbm_reserve_bytes.return_value = 0
     runner.megakernel_hbm_reserve_bytes.return_value = 0
     runner._pp_is_first = True
     runner._encoder_outside_budget_graphs.return_value = "no encoder"
