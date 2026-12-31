@@ -29,6 +29,7 @@ import numpy as np
 import pytest
 import torch
 from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
 from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.activation import SwigluStepAndMul
 
@@ -619,6 +620,55 @@ def test_gmm_fused_silu_bf16_matches_unfused_silu_and_mul(
     assert bf16_equal > 0.99, (bf16_equal, fp32_equal)
     # Reverting to float32 intermediates must fail the check above.
     assert fp32_equal < 0.9, (bf16_equal, fp32_equal)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("block_size", [256, 512])
+def test_gmm_fp8_activations_take_each_weight_block_scale(block_size):
+    """fp8 activations (scaled per row and K block) on fp8 weights whose
+    block scales alternate 1x and 8x along K: each activation block's product
+    takes its own weight block's scale, so against a float32 reference on the
+    dequantized weights the error stays at fp8 rounding. An activation block
+    spanning two weight blocks gives the second its neighbour's scale."""
+    _require_tpu()
+    if not pltpu.get_tpu_info().fp8_ops_per_second:
+        pytest.skip("needs fp8 matmuls")
+
+    batch_size, in_size, out_size, num_groups = 128, 2048, 512, 4
+    k1, k2 = jax.random.split(jax.random.key(9))
+    lhs = jax.random.uniform(k1, (batch_size, in_size), jnp.bfloat16, -1, 1)
+    rhs = jax.random.uniform(k2, (num_groups, in_size, out_size), jnp.float32, -1, 1)
+    rhs_q, rhs_scale = quantize_tensor(
+        rhs, jnp.float8_e4m3fn, axis=1, block_size=block_size
+    )
+    factor = jnp.where(jnp.arange(in_size // block_size) % 2 == 1, 8.0, 1.0)
+    rhs_scale = jnp.expand_dims(rhs_scale * factor[None, :, None], axis=2)
+    group_sizes = get_group_sizes(batch_size, num_groups)
+    expected = reference_gmm(
+        lhs.astype(jnp.float32), rhs_q, group_sizes, rhs_scale=rhs_scale
+    )
+    actual = gmm_v2(
+        lhs, rhs_q, group_sizes, rhs_scale=rhs_scale, maybe_quantize_lhs=True
+    )
+    expected = np.asarray(expected, np.float32)
+    error = np.linalg.norm(np.asarray(actual, np.float32) - expected)
+    assert error / np.linalg.norm(expected) < 0.1
+    configs = make_gmm_configs(
+        lhs,
+        rhs_q,
+        rhs_scale,
+        None,
+        group_sizes,
+        jnp.zeros((1,), jnp.int32),
+        tile_info=calculate_tiling,
+        vmem_limit_bytes=48 * 1024 * 1024,
+        out_dtype=None,
+        acc_dtype=None,
+        maybe_quantize_lhs=True,
+        zero_initialize=True,
+    )
+    assert configs.lhs_cfgs.quant_dtype == jnp.float8_e4m3fn
+    assert configs.lhs_cfgs.quant_block_size == min(512, block_size)
 
 
 @pytest.mark.tpu_test
