@@ -103,6 +103,7 @@ class TestGcWorker:
             gc_worker.step_wait()
             assert gc_worker._W.steps == 3
             assert gc_worker._W.scheduled == 1
+            assert gc_worker._W.sched[2] == 1
         finally:
             gc_worker._reset_for_tests()
             gc.set_threshold(*saved_thresh)
@@ -138,6 +139,7 @@ class TestGcWorker:
 
             assert gc_worker._W.steps == period
             assert gc_worker._W.scheduled == 1
+            assert gc_worker._W.sched[2] == 1
             other_branch = (
                 "_run_dp_idle_pairing"
                 if expected_branch == "_dummy_run"
