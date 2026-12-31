@@ -1748,9 +1748,7 @@ def test_in_graph_tensors_avoid_scalar_fx_blowup_and_survive_apply() -> None:
         ops: list[str] = []
 
         def _capture(gm: torch.fx.GraphModule, _inputs: Any) -> Any:
-            ops.extend(
-                str(n.target) for n in gm.graph.nodes if n.op == "call_function"
-            )
+            ops.extend(str(n.target) for n in gm.graph.nodes if n.op == "call_function")
             return gm.forward
 
         torch._dynamo.reset()
