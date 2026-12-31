@@ -229,7 +229,7 @@ def test_kv_twin_groups_composes_with_mamba_align_replay(monkeypatch):
     )
 
     def _run(enable_both: bool):
-        features = model_features.ModelFeatures(kv_coord_group_replay=enable_both)
+        features = model_features.SharedFeatures(kv_coord_group_replay=enable_both)
         monkeypatch.setattr(model_features, "current", lambda: features)
         if enable_both:
             kv_coord_replay.patch_kv_coord()
@@ -290,7 +290,7 @@ def test_kv_twin_groups_does_not_enable_mamba_replay_when_feature_off(monkeypatc
     False must include only FullAttention/SlidingWindow twins, not Mamba align."""
     init_none_hash(sha256)
     block_size = 16
-    features = model_features.ModelFeatures(kv_coord_group_replay=False)
+    features = model_features.SharedFeatures(kv_coord_group_replay=False)
     monkeypatch.setattr(model_features, "current", lambda: features)
     attn_spec = FullAttentionSpec(
         block_size=block_size,
