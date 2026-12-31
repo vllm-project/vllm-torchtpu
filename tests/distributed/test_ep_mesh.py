@@ -159,6 +159,29 @@ def test_rank_order_rejects_duplicate_device_ids(monkeypatch, group):
         ep.ep_rank_order()
 
 
+@pytest.mark.parametrize(
+    "orders, reason",
+    [
+        pytest.param((), None, id="no_ep_mesh"),
+        pytest.param(((0, 1, 4, 5),), None, id="same_order"),
+        pytest.param(
+            ((0, 1, 4, 5), (0, 1, 5, 4)),
+            "an EP mesh orders the devices (0, 1, 5, 4), not (0, 1, 4, 5)",
+            id="one_of_two_differs",
+        ),
+    ],
+)
+def test_ep_mesh_order_reason(monkeypatch, orders, reason):
+    """None when every built EP mesh orders the devices as given, else the
+    first mesh that does not; the EP placement is recorded either way."""
+    recorded = []
+    monkeypatch.setattr(ep, "ep_device_ids", lambda: recorded.append(1))
+    mesh_cache = {(f"axis{i}", order): object() for i, order in enumerate(orders)}
+    monkeypatch.setattr(ep, "_MESH_CACHE", mesh_cache)
+    assert ep.ep_mesh_order_reason([0, 1, 4, 5]) == reason
+    assert recorded == [1]
+
+
 def _pallas_devices(rank_device_ids):
     return [
         SimpleNamespace(id=device_id, process_index=rank)
