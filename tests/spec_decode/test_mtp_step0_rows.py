@@ -173,7 +173,7 @@ def _step0(proposer, tokens, num_reqs):
     chunk = types.SimpleNamespace(
         num_reqs=num_reqs,
         pcp_draft_layout=None,
-        query_start_loc_np=np.array([0, num_reqs], dtype=np.int32),
+        query_start_loc_np=np.array([0, num_reqs * 4], dtype=np.int32),
     )
     lti = torch.arange(num_reqs, dtype=torch.int64)
     return proposer._forward_draft_step0(
@@ -231,15 +231,17 @@ def test_draft_padding_mask(monkeypatch):
         return "last", "hidden"
 
     proposer._run_draft_model = fake_run_draft_model
-    _step0(proposer, 128, 24)  # capacity warm call, then the decode program twice
+    # tokens (64) < capacity (128): exercises draft_rows.shape[0] != input_ids.shape[0]
+    # on the capacity warm call, then decode_rows_count(64, 4) == 16 twice.
+    _step0(proposer, 64, 12)
     assert len(seen) == 3
-    for mask, rows in zip(seen, (128, 32, 32)):
-        assert not mask[:24].any(), "real rows keep their router weight"
-        assert mask[24:rows].all(), "padded draft rows get none"
+    for mask, rows in zip(seen, (128, 16, 16)):
+        assert not mask[:12].any(), "real rows keep their router weight"
+        assert mask[12:rows].all(), "padded draft rows get none"
         assert not mask[rows:].any()
     chunk = types.SimpleNamespace(pcp_draft_layout=None)
-    proposer._mark_draft_padding(chunk, 32, 24)  # the loop at p = 32
-    assert state.local_padding_mask.nonzero().flatten().tolist() == list(range(24, 32))
+    proposer._mark_draft_padding(chunk, 32, 12)  # the loop at p = 32
+    assert state.local_padding_mask.nonzero().flatten().tolist() == list(range(12, 32))
 
 
 def test_resolve_draft_rows_requires_fused_loop_when_k_gt_1(monkeypatch):
