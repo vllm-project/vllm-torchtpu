@@ -729,6 +729,29 @@ def test_a_shard_of_minus_inf_logits_keeps_its_ids_on_its_columns(kc, width):
     np.testing.assert_array_equal(np.asarray(vals.astype(jnp.float32)), floor)
 
 
+@pytest.mark.parametrize("kind", ["uniform", "ties", "extremes"])
+def test_select_top_picks_the_k_largest_keys_in_position_order(kind):
+    """The search finds the k-th largest key, and the one-hot holds the k
+    largest keys (ties to the lowest positions) in position order."""
+    rng = np.random.default_rng(3)
+    for n in (7, 243, 1024):
+        if kind == "uniform":
+            keys = rng.integers(-(1 << 15), 1 << 15, (4, n))
+        elif kind == "ties":
+            keys = rng.integers(-3, 3, (4, n))
+        else:
+            keys = rng.choice([-(1 << 15), (1 << 15) - 1, 0, -1], (4, n))
+        for k in sorted({1, *(min(kc, n) for kc in KCS), n}):
+            got = np.asarray(cs._kth_largest_key(jnp.asarray(keys, jnp.int32), k))
+            np.testing.assert_array_equal(got, -np.sort(-keys, axis=1)[:, k - 1])
+            onehot = np.asarray(cs._select_top(jnp.asarray(keys, jnp.int32), k))
+            for r in range(keys.shape[0]):
+                chosen = np.sort(np.argsort(-keys[r], kind="stable")[:k])
+                want = np.zeros((k, n), bool)
+                want[np.arange(k), chosen] = True
+                np.testing.assert_array_equal(onehot[r], want)
+
+
 def _greedy_rows_program(logits, tp, shard, vocab, gathered, kc):
     """Every row of ``logits`` [n, vocab] as a greedy bonus row and a
     verified row whose draft is token 0, on the emulated ranks' shards or on

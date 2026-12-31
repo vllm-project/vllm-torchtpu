@@ -138,10 +138,11 @@ def _candidate_verify_tokens(
 
 
 @functools.cache
-def _candidate_verify_fn(vocab_size: int, synthetic: bool):
-    """A non-greedy verify chunk sampled from per-shard candidates: the draw
-    split, the operand gathers, the candidate op and the rejection output."""
-    op = candidate_verify_op(vocab_size, synthetic)
+def _candidate_verify_fn(vocab_size: int, width: int, synthetic: bool):
+    """A non-greedy verify chunk sampled from ``width`` candidates per shard,
+    merged to ``width``: the draw split, the operand gathers, the candidate op
+    and the rejection output."""
+    op = candidate_verify_op(vocab_size, width, synthetic)
 
     def candidate_verify(
         local_logits: torch.Tensor,
@@ -157,7 +158,6 @@ def _candidate_verify_fn(vocab_size: int, synthetic: bool):
         group_indices: torch.Tensor,
         synthetic_conditional_rates: torch.Tensor | None,
         u: torch.Tensor,
-        width: int,
         max_draft_tokens: int,
     ) -> torch.Tensor:
         outs = op(
@@ -190,9 +190,11 @@ def _candidate_verify_fn(vocab_size: int, synthetic: bool):
 
 
 @functools.cache
-def _candidate_verify_program(vocab_size: int, synthetic: bool):
+def _candidate_verify_program(vocab_size: int, width: int, synthetic: bool):
     """`_candidate_verify_fn` as one program."""
-    return static_shape_args(_tpu_compile(_candidate_verify_fn(vocab_size, synthetic)))
+    return static_shape_args(
+        _tpu_compile(_candidate_verify_fn(vocab_size, width, synthetic))
+    )
 
 
 def _update_read_offsets_impl(
@@ -228,7 +230,7 @@ def _update_read_offsets_impl(
 
 
 @functools.cache
-def _candidate_verify_fused_program(vocab_size: int, synthetic: bool):
+def _candidate_verify_fused_program(vocab_size: int, width: int, synthetic: bool):
     """`_candidate_verify_fn` with its neighbours in one program (same ops):
     with `head` (VLLM_TPU_CANDIDATE_VERIFY_LOGITS) the LM head projection of
     `hidden[indices]` that `compute_selected_local_logits` runs, in place of
@@ -243,7 +245,7 @@ def _candidate_verify_fused_program(vocab_size: int, synthetic: bool):
         _async_seed_inputs_impl,
     )
 
-    verify = _candidate_verify_fn(vocab_size, synthetic)
+    verify = _candidate_verify_fn(vocab_size, width, synthetic)
 
     def candidate_verify_fused(
         read_offsets,
@@ -271,7 +273,6 @@ def _candidate_verify_fused_program(vocab_size: int, synthetic: bool):
         group_indices: torch.Tensor,
         synthetic_conditional_rates: torch.Tensor | None,
         u: torch.Tensor,
-        width: int,
         max_draft_tokens: int,
     ):
         # Explicit parameters (not `*args`): `tpu_compile`'s direct dispatch
@@ -293,7 +294,6 @@ def _candidate_verify_fused_program(vocab_size: int, synthetic: bool):
             group_indices,
             synthetic_conditional_rates,
             u,
-            width,
             max_draft_tokens,
         )
         outs: tuple = (out,)

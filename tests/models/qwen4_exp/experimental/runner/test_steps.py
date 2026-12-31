@@ -41,6 +41,10 @@ from vllm_torchtpu.models.qwen4_exp.experimental.spec_decode.eagle3 import (
     Eagle3Proposer as FolderEagle3Proposer,
 )
 from vllm_torchtpu.runner import model_adapters
+from vllm_torchtpu.runner.candidate_sampling import (
+    CANDIDATE_WIDTHS,
+    NARROW_CANDIDATES,
+)
 from vllm_torchtpu.runner.model_adapters import ForwardInputs, VerifyChunk
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
@@ -222,14 +226,18 @@ def test_verify_chunk_hands_back_the_offsets_its_program_scattered():
     out = s.sample_verify_chunk(
         s.runner,
         _chunk(
-            VocabShardLogits("L"), mamba_indices=groups, num_reqs=2, draft_chunk="d"
+            VocabShardLogits("L", NARROW_CANDIDATES),
+            mamba_indices=groups,
+            num_reqs=2,
+            draft_chunk="d",
         ),
     )
     assert out == ("tokens", "offsets")
     assert seen == [((groups, 2), "d")]
     assert s._verify_seed_chunk is None
     # Outside sample_tokens (no slot groups) only the tokens come back.
-    assert s.sample_verify_chunk(s.runner, _chunk(VocabShardLogits("L"))) == "tokens"
+    chunk = _chunk(VocabShardLogits("L", NARROW_CANDIDATES))
+    assert s.sample_verify_chunk(s.runner, chunk) == "tokens"
 
 
 def test_candidate_seed_args_read_the_chunk_sample_verify_chunk_set(monkeypatch):
@@ -255,7 +263,9 @@ def test_candidate_seed_args_read_the_chunk_sample_verify_chunk_set(monkeypatch)
 
     s._sample_spec_verify_candidate_chunk = candidate
     assert (
-        s.sample_verify_chunk(s.runner, _chunk(VocabShardLogits("L"), draft_chunk="d"))
+        s.sample_verify_chunk(
+            s.runner, _chunk(VocabShardLogits("L", NARROW_CANDIDATES), draft_chunk="d")
+        )
         == "tokens"
     )
     assert seen == [("seed", "d")]
@@ -576,14 +586,15 @@ def test_fused_verify_warmup_runs_each_candidate_variant(
 def test_verify_logits_decides_once_per_step(monkeypatch):
     s = _steps()
     decided = []
-    s._samples_candidates = lambda so: decided.append(so) or True
+    s._step_width = lambda so: decided.append(so) or NARROW_CANDIDATES
     s._verify_projects_logits = lambda h, i: True
     so = object()
     for _ in range(3):
         out = s.verify_logits(s.runner, so, "hidden", "indices")
         assert isinstance(out, VocabShardLogits) and out.local is None
+        assert out.width == NARROW_CANDIDATES
     assert decided == [so]
-    s._samples_candidates = lambda so: False
+    s._step_width = lambda so: None
     assert s.verify_logits(s.runner, object(), "hidden", "indices") is None
 
 
@@ -598,7 +609,7 @@ def test_verify_logits_takes_the_shared_hook_call():
     own = inspect.signature(RunnerSteps.verify_logits).parameters
     assert list(own) == list(base)
     s = _steps()
-    s._samples_candidates = lambda so: False
+    s._step_width = lambda so: None
     assert (
         s.verify_logits(
             s.runner,
@@ -631,11 +642,12 @@ def test_verify_logits_selects_the_local_logits_without_the_folded_projection(
     s.compute_selected_local_logits = getattr(
         fn, "_torchdynamo_orig_callable", fn
     ).__get__(s)
-    s._samples_candidates = lambda so: True
+    s._step_width = lambda so: NARROW_CANDIDATES
     hidden = torch.arange(20, dtype=torch.float32).reshape(5, 4)
     indices = torch.tensor([4, 1], dtype=torch.int32)
     out = s.verify_logits(s.runner, object(), hidden, indices)
     assert isinstance(out, VocabShardLogits) and out.hidden is None
+    assert out.width == NARROW_CANDIDATES
     assert torch.equal(out.local, hidden[[4, 1]] @ weight.T)
 
 
@@ -722,10 +734,10 @@ class _TpuOffsets:
 
 @pytest.mark.parametrize("folds", [False, True])
 def test_candidate_verify_warmup_covers_each_program_variant(monkeypatch, folds):
-    """`_precompile_candidate_verify` at one bucket: the plain program, and
-    with the folds on the folded projection (hidden rows) at every read-offset
-    slot-group set and every async seed key, plus the plain program with the
-    folded scatter."""
+    """`_precompile_candidate_verify` at one bucket, at every candidate width:
+    the plain program, and with the folds on the folded projection (hidden
+    rows) at every read-offset slot-group set and every async seed key, plus
+    the plain program with the folded scatter."""
     from vllm_torchtpu.models.qwen4_exp.experimental.runner import main_features
 
     set_features(
@@ -756,9 +768,10 @@ def test_candidate_verify_warmup_covers_each_program_variant(monkeypatch, folds)
     s._ro_slot_group_shapes = lambda: {((6,), (6,))}
     calls = []
 
-    def sample(local, md, start, end, gen, ro, hidden_rows, seed):
+    def sample(local, width, md, start, end, gen, ro, hidden_rows, seed):
         calls.append(
             (
+                width,
                 None if local is None else tuple(local.shape),
                 None if ro is None else (ro[0], [tuple(g.shape) for g in ro[1]]),
                 None if hidden_rows is None else tuple(hidden_rows[0].shape),
@@ -776,16 +789,15 @@ def test_candidate_verify_warmup_covers_each_program_variant(monkeypatch, folds)
         16, 4, z, torch.zeros(4, dtype=torch.int32), z, torch.zeros(4), z, z
     )
     ro = ("scratch", [(6,), (6,)])
-    if not folds:
-        assert calls == [((16, 32), None, None, None)]
-        return
-    assert calls == [
-        ((16, 32), None, None, None),
-        ((16, 32), ro, None, None),
-        (None, ro, (16, 8), None),
-        (None, ro, (16, 8), ("a",)),
-        (None, ro, (16, 8), ("b",)),
-    ]
+    variants = [((16, 32), None, None, None)]
+    if folds:
+        variants += [
+            ((16, 32), ro, None, None),
+            (None, ro, (16, 8), None),
+            (None, ro, (16, 8), ("a",)),
+            (None, ro, (16, 8), ("b",)),
+        ]
+    assert calls == [(kc, *v) for kc, _ in CANDIDATE_WIDTHS for v in variants]
 
 
 def test_partial_request_indices_marks_short_rows_once_per_step():

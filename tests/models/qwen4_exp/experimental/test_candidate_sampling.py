@@ -27,14 +27,17 @@
 """Candidate verify sampling against the full-vocabulary torch sampler.
 
 Both paths get the same uniform per (row, token): the candidate path reads the
-full-vocabulary draws at its candidate ids. The vocab-parallel ranks are
-emulated with ``jax.vmap`` over a named axis, so the gather and the in-program
-fallback run as on the TP group. Bonus tokens and the rejection sampler's
-output must match bitwise.
+full-vocabulary draws at its candidate ids, and the in-program fallback gets
+them in place of the shared ``full_vocab_uniforms``. The vocab-parallel ranks
+are emulated with ``jax.vmap`` over a named axis, so the gather and the
+in-program fallback run as on the TP group. Bonus tokens and the rejection
+sampler's output must match bitwise.
 """
 
+import contextlib
 import functools
 import types
+from unittest.mock import patch
 
 import jax
 import jax.numpy as jnp
@@ -43,11 +46,25 @@ import pytest
 import torch
 from vllm import SamplingParams
 
+from vllm_torchtpu.layers.adapter.sample.distributed_sampling import (
+    CANDIDATES_PER_SHARD,
+    MAX_DISTRIBUTED_TOPK,
+)
+from vllm_torchtpu.layers.core import candidate_sampling as core_cs
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels import candidate_sampling as cs
 from vllm_torchtpu.models.qwen4_exp.experimental.sample import rejection_sampler as rs
+from vllm_torchtpu.runner.candidate_sampling import (
+    CANDIDATE_WIDTHS,
+    NARROW_CANDIDATES,
+    NARROW_MAX_TOPK,
+)
 from vllm_torchtpu.runner.min_tokens import MinTokensTracker
 
 K = 3
+# The widest candidate width: the narrowest vocab shard the path admits is KC
+# chunks of 16 columns, which every width's selection takes.
+KC = CANDIDATES_PER_SHARD
+MIN_SHARD = 16 * KC
 
 
 def _eager(fn):
@@ -76,7 +93,7 @@ def _case(
     seed,
     *,
     tp=4,
-    shard=512,
+    shard=MIN_SHARD,
     num_reqs=6,
     temp=0.7,
     top_k=20,
@@ -85,6 +102,7 @@ def _case(
     ties=0,
     synthetic=False,
     force_full=False,
+    kc=KC,
 ):
     rng = np.random.default_rng(seed)
     vocab = tp * shard
@@ -143,57 +161,65 @@ def _case(
         synthetic,
     )
 
-    kc = 64
-    width = kc * tp
-
     def shards(rows):
         return _to_jax(rows).reshape(rows.shape[0], tp, shard).transpose(1, 0, 2)
 
     bounds = jnp.asarray([[r * shard, (r + 1) * shard] for r in range(tp)], jnp.int32)
     local = functools.partial(
-        cs.verify_local,
-        axis="tp",
-        kc=kc,
-        vocab_size=vocab,
-        synthetic=synthetic,
-        force_full=force_full,
-        full_uniforms=(_to_jax(u_b), _to_jax(u_r)),
+        cs.verify_local, axis="tp", kc=kc, vocab_size=vocab, synthetic=synthetic
     )
     run = jax.jit(jax.vmap(local, axis_name="tp"))
+    select = jax.jit(jax.vmap(lambda x, b: core_cs.shard_candidates(x, b, kc)[1:3]))
 
-    def call(bonus_u, recover_u):
-        replicated = [
-            draft,
-            temps,
-            top_k_r,
-            top_p_r,
-            temps[seg],
-            top_k_r[seg],
-            top_p_r[seg],
-            bonus_u,
-            accept_u,
-            recover_u,
-            rates_t,
-            torch.zeros(2, dtype=torch.int32),
-        ]
+    def candidate_ids(rows):
+        """The program's candidate ids [rows, kc]: each rank's
+        ``shard_candidates``, rank-major, merged."""
+        vals, ids = (
+            a.transpose(1, 0, 2).reshape(rows.shape[0], -1)
+            for a in select(shards(rows), bounds)
+        )
+        ids = np.asarray(core_cs.merge_candidates(vals, ids, kc)[1])
+        return torch.from_numpy(ids.astype(np.int64))
 
-        def rep(t):
-            return jnp.broadcast_to(_to_jax(t)[None], (tp, *t.shape))
+    # Every candidate gets the uniform the full-vocabulary path draws for its
+    # token.
+    replicated = [
+        draft,
+        temps,
+        top_k_r,
+        top_p_r,
+        temps[seg],
+        top_k_r[seg],
+        top_p_r[seg],
+        torch.gather(u_b, 1, candidate_ids(logits[bonus_idx])),
+        accept_u,
+        torch.gather(u_r, 1, candidate_ids(logits[target_idx])),
+        rates_t,
+        torch.zeros(2, dtype=torch.int32),
+    ]
 
-        operands = [shards(logits), rep(bonus_idx), rep(target_idx), bounds]
-        operands += [rep(t) for t in replicated]
-        return run(*operands)
+    def rep(t):
+        return jnp.broadcast_to(_to_jax(t)[None], (tp, *t.shape))
 
-    # The candidate ids come first; then every candidate gets the uniform the
-    # full-vocabulary path draws for its token.
-    *_, ids_b, ids_t = call(
-        torch.zeros((num_reqs, width), dtype=torch.bfloat16), torch.zeros((rows, width))
-    )
-    ids_b = torch.from_numpy(np.asarray(ids_b[0]).astype(np.int64))
-    ids_t = torch.from_numpy(np.asarray(ids_t[0]).astype(np.int64))
-    bonus, accepted, recovered, exact, _, _ = call(
-        torch.gather(u_b, 1, ids_b), torch.gather(u_r, 1, ids_t)
-    )
+    operands = [shards(logits), rep(bonus_idx), rep(target_idx), bounds]
+    operands += [rep(t) for t in replicated]
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(
+            patch.object(
+                core_cs,
+                "full_vocab_uniforms",
+                lambda *_args: (_to_jax(u_b), _to_jax(u_r)),
+            )
+        )
+        if force_full:
+            stack.enter_context(
+                patch.object(
+                    core_cs,
+                    "rows_exact",
+                    lambda _b, is_greedy, *_: jnp.zeros_like(is_greedy),
+                )
+            )
+        bonus, accepted, recovered, exact = run(*operands)
     for r in range(1, tp):  # every rank decides the same
         assert np.array_equal(np.asarray(bonus[r]), np.asarray(bonus[0]))
         assert np.array_equal(np.asarray(recovered[r]), np.asarray(recovered[0]))
@@ -211,109 +237,41 @@ def _case(
     return ref_bonus, ref_out, bonus, out, int(exact[0])
 
 
-@pytest.mark.cpu_test
-@pytest.mark.parametrize("seed", [0, 1, 2])
-@pytest.mark.parametrize(
-    "kwargs,exact",
-    [
+def _parity_cases(kc, cap):
+    """(kwargs, exact) at ``kc`` candidates per shard, which serves top_k <=
+    ``cap``."""
+    return [
         (dict(), 1),  # temperature 0.7, top_p 0.8, top_k 20
         (dict(temp=0.6, top_p=0.95), 1),
         (dict(top_p=1.0), 1),
         (dict(top_k=1), 1),
-        (dict(top_k=48), 1),
+        (dict(top_k=cap), 1),
         (dict(temp=0.05, top_p=0.5, top_k=5), 1),
         (dict(greedy_frac=0.5), 1),  # mixed greedy / sampled requests
         (dict(synthetic=True), 1),
         (dict(ties=30), 1),  # ties at the cutoff that fit the candidates
-        (dict(ties=70), 0),  # ties that fill shard 0's candidates
+        (dict(ties=kc + 2), 0),  # ties that fill the merged candidates
         (dict(top_k=0), 0),  # no top-k: the full-vocabulary path
         (dict(force_full=True, temp=0.6, top_p=0.95), 0),
         (dict(force_full=True, temp=1.0, top_p=1.0, top_k=0), 0),
+    ]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("seed", [0, 1, 2])
+@pytest.mark.parametrize(
+    "kc,kwargs,exact",
+    [
+        (kc, kwargs, exact)
+        for kc, cap in CANDIDATE_WIDTHS
+        for kwargs, exact in _parity_cases(kc, cap)
     ],
 )
-def test_candidates_match_full_vocabulary_sampler(seed, kwargs, exact):
-    ref_bonus, ref_out, bonus, out, got_exact = _case(seed, **kwargs)
+def test_candidates_match_full_vocabulary_sampler(seed, kc, kwargs, exact):
+    ref_bonus, ref_out, bonus, out, got_exact = _case(seed, kc=kc, **kwargs)
     assert got_exact == exact
     torch.testing.assert_close(bonus.long(), ref_bonus.long(), rtol=0, atol=0)
     torch.testing.assert_close(out, ref_out, rtol=0, atol=0)
-
-
-@pytest.mark.cpu_test
-def test_rows_exact_needs_every_shard_boundary_below_cutoff():
-    cutoff = jnp.asarray([1.0, 1.0, 1.0, 1.0])
-    scaled_boundary = jnp.asarray(
-        [[0.5, 0.9], [1.0, 0.5], [0.5, 0.5], [2.0, 2.0]], jnp.float32
-    )
-    is_greedy = jnp.asarray([False, False, False, True])
-    top_k = jnp.asarray([[20], [20], [0], [20]], jnp.int32)
-    got = cs.rows_exact(scaled_boundary, is_greedy, top_k, cutoff)
-    assert np.asarray(got).tolist() == [True, False, False, True]
-
-
-@pytest.mark.cpu_test
-@pytest.mark.parametrize("width", [128 * 40, 128 * 40 - 64])
-@pytest.mark.parametrize("kind", ["normal", "integers", "flat", "masked"])
-def test_shard_candidates_are_the_shard_top_kc(kind, width):
-    """The candidates are kc of the shard's largest logits (as a multiset),
-    no logit left out exceeds the smallest one, and ids point at them; a
-    shard width that is not a multiple of 128 is padded inside. -inf logits
-    are never candidates and stay -inf in the shard the full-vocabulary
-    fallback reads."""
-    rng = np.random.default_rng(7)
-    rows, kc, start = 6, 64, 1000
-    if kind == "normal":
-        x = rng.normal(size=(rows, width)) * 3
-    elif kind == "integers":  # heavy ties everywhere
-        x = rng.integers(-20, 20, size=(rows, width)).astype(np.float64)
-    elif kind == "masked":  # a few -inf logits, each row's maximum among them
-        x = rng.normal(size=(rows, width)) * 3
-        x[:, rng.choice(width - 5, 40, replace=False)] = -np.inf
-        x[np.arange(rows), np.argmax(x[:, : width - 5], axis=-1)] = -np.inf
-    else:  # one value
-        x = np.zeros((rows, width))
-    logits = jnp.asarray(x, jnp.float32).astype(jnp.bfloat16)
-    bounds = jnp.asarray([start, start + width - 5], jnp.int32)  # 5 padding columns
-    masked, vals, ids, boundary, top, first = jax.jit(
-        functools.partial(cs.shard_candidates, kc=kc)
-    )(logits, bounds)
-    assert masked.shape == (rows, width)
-    xs = np.asarray(logits.astype(jnp.float32))[:, : width - 5]
-    if kind == "masked":
-        shard = np.asarray(masked.astype(jnp.float32))[:, : width - 5]
-        np.testing.assert_array_equal(np.isneginf(shard), np.isneginf(xs))
-    vals = np.asarray(vals.astype(jnp.float32))
-    ids = np.asarray(ids)
-    for r in range(rows):
-        want = np.sort(xs[r])[::-1][:kc]
-        np.testing.assert_array_equal(np.sort(vals[r])[::-1], want)
-        assert len(set(ids[r].tolist())) == kc
-        np.testing.assert_array_equal(xs[r, ids[r] - start], vals[r])
-        rest = np.delete(xs[r], ids[r] - start)
-        assert rest.max() <= vals[r].min() == float(boundary[r])
-        assert int(first[r]) - start == int(np.argmax(xs[r]))
-        assert float(top[r]) == xs[r].max()
-
-
-@pytest.mark.cpu_test
-@pytest.mark.parametrize("width", [128 * 72, 128 * 72 - 64])
-def test_a_shard_of_minus_inf_logits_keeps_its_ids_on_its_columns(width):
-    """A row whose logits are -inf across the shard: its maximum is -inf at
-    the shard's first column, not a padding column past the shard's end, and
-    its candidates are shard columns at the floor (finite after the one-hot
-    gathers)."""
-    rows, kc, start = 3, 64, 1000
-    end = start + width - 5  # 5 padding columns
-    logits = jnp.full((rows, width), -jnp.inf, jnp.bfloat16)
-    _, vals, ids, boundary, top, first = jax.jit(
-        functools.partial(cs.shard_candidates, kc=kc)
-    )(logits, jnp.asarray([start, end], jnp.int32))
-    assert np.isneginf(np.asarray(top.astype(jnp.float32))).all()
-    assert np.asarray(first).tolist() == [start] * rows
-    ids = np.asarray(ids)
-    assert ((ids >= start) & (ids < end)).all()
-    floor = float(jnp.finfo(jnp.bfloat16).min)
-    np.testing.assert_array_equal(np.asarray(vals.astype(jnp.float32)), floor)
-    np.testing.assert_array_equal(np.asarray(boundary.astype(jnp.float32)), floor)
 
 
 @pytest.mark.cpu_test
@@ -321,7 +279,7 @@ def test_rows_of_minus_inf_logits_take_ids_in_the_vocabulary():
     """Greedy rows whose logits are -inf across the padded last shard take
     their argmax over the vocabulary, token 0 when every logit is -inf (as
     torch.argmax does), never a padding column past the vocabulary end."""
-    tp, shard, pad, kc = 2, 64 * 128, 5, 64
+    tp, shard, pad = 2, 64 * 128, 5
     vocab = tp * shard - pad
     rng = np.random.default_rng(0)
     x = rng.normal(size=(3, vocab)).astype(np.float32)
@@ -336,7 +294,7 @@ def test_rows_of_minus_inf_logits_take_ids_in_the_vocabulary():
     temps = jnp.zeros((n, 1), jnp.bfloat16)  # greedy
     top_k = jnp.full((n, 1), 20, jnp.int32)
     top_p = jnp.ones((n, 1), jnp.float32)
-    u = jnp.full((n, kc * tp), 0.5, jnp.float32)
+    u = jnp.full((n, KC), 0.5, jnp.float32)
     half = jnp.full((n,), 0.5, jnp.float32)
     seed = jnp.zeros((2,), jnp.int32)
     replicated = [draft, temps, top_k, top_p, temps, top_k, top_p]
@@ -348,7 +306,7 @@ def test_rows_of_minus_inf_logits_take_ids_in_the_vocabulary():
     run = jax.jit(
         jax.vmap(
             functools.partial(
-                cs.verify_local, axis="tp", kc=kc, vocab_size=vocab, synthetic=False
+                cs.verify_local, axis="tp", kc=KC, vocab_size=vocab, synthetic=False
             ),
             axis_name="tp",
         )
@@ -360,72 +318,10 @@ def test_rows_of_minus_inf_logits_take_ids_in_the_vocabulary():
     # Every logits row is a bonus row and a verified row.
     operands = [shards, rep(idx), rep(idx), bounds]
     operands += [rep(a) for a in replicated]
-    bonus, accepted, recovered, exact, _, _ = (np.asarray(o)[0] for o in run(*operands))
+    bonus, accepted, recovered, exact = (np.asarray(o)[0] for o in run(*operands))
     assert int(exact) == 1
     assert bonus.tolist() == recovered.tolist() == want.tolist()
     assert accepted.tolist() == (want == 0).astype(np.int32).tolist()
-
-
-@pytest.mark.cpu_test
-@pytest.mark.parametrize("kind", ["uniform", "ties", "extremes"])
-def test_select_top_picks_the_k_largest_keys_in_position_order(kind):
-    """The digit search finds the k-th largest key, and the one-hot holds the
-    k largest keys (ties to the lowest positions) in position order."""
-    rng = np.random.default_rng(3)
-    for n in (7, 243, 1024):
-        if kind == "uniform":
-            keys = rng.integers(-(1 << 15), 1 << 15, (4, n))
-        elif kind == "ties":
-            keys = rng.integers(-3, 3, (4, n))
-        else:
-            keys = rng.choice([-(1 << 15), (1 << 15) - 1, 0, -1], (4, n))
-        for k in sorted({1, min(64, n), n}):
-            got = np.asarray(cs._kth_largest_key(jnp.asarray(keys, jnp.int32), k))
-            np.testing.assert_array_equal(got, -np.sort(-keys, axis=1)[:, k - 1])
-            onehot = np.asarray(cs._select_top(jnp.asarray(keys, jnp.int32), k))
-            for r in range(keys.shape[0]):
-                chosen = np.sort(np.argsort(-keys[r], kind="stable")[:k])
-                want = np.zeros((k, n), bool)
-                want[np.arange(k), chosen] = True
-                np.testing.assert_array_equal(onehot[r], want)
-
-
-@pytest.mark.cpu_test
-def test_gather_candidates_matches_one_gather_per_array():
-    tp, rows, kc = 4, 5, 8
-    rng = np.random.default_rng(5)
-    vals = jnp.asarray(rng.normal(size=(tp, rows, kc)), jnp.bfloat16)
-    vals = vals.at[0, 0, 0].set(-0.0)  # a bit pattern a float compare would miss
-    ids = jnp.asarray(rng.integers(0, 1 << 20, (tp, rows, kc)), jnp.int32)
-    boundary = jnp.asarray(rng.normal(size=(tp, rows)), jnp.bfloat16)
-    top = jnp.asarray(rng.normal(size=(tp, rows)), jnp.bfloat16)
-    first = jnp.asarray(rng.integers(0, 1 << 20, (tp, rows)), jnp.int32)
-    # Each picked logits row, some twice and one not at all.
-    row_index = jnp.asarray([4, 0, 0, 2, 1, 4], jnp.int32)
-
-    def separate(v, i, b, t, f):
-        def gather(a):
-            return jax.lax.all_gather(a, "tp", axis=1, tiled=True)[row_index]
-
-        return (
-            gather(v),
-            gather(i),
-            gather(b[:, None]),
-            gather(t[:, None]),
-            gather(f[:, None]),
-        )
-
-    def packed(v, i, b, t, f):
-        return cs._gather_candidates(v, i, b, t, f, "tp", row_index)
-
-    args = (vals, ids, boundary, top, first)
-    want = jax.vmap(separate, axis_name="tp")(*args)
-    got = jax.vmap(packed, axis_name="tp")(*args)
-    for g, w in zip(got, want):
-        assert g.dtype == w.dtype and g.shape == w.shape
-        if g.dtype == jnp.bfloat16:
-            g, w = (jax.lax.bitcast_convert_type(a, jnp.int16) for a in (g, w))
-        np.testing.assert_array_equal(np.asarray(g), np.asarray(w))
 
 
 @pytest.mark.cpu_test
@@ -477,7 +373,7 @@ def test_candidate_sampling_arms_on_the_qwen4_exp_lm_head(monkeypatch):
     )
     from vllm_torchtpu.runner import greedy_top_tokens
 
-    vocab, tp_size, tp_rank = 1024, 8, 3
+    vocab, tp_size, tp_rank = 8 * MIN_SHARD, 8, 3
     width = vocab // tp_size
 
     class _Head(torch.nn.Module):
@@ -530,39 +426,45 @@ def test_candidate_sampling_arms_on_the_qwen4_exp_lm_head(monkeypatch):
 @pytest.mark.parametrize(
     "change,expected",
     [
-        (None, True),  # every request keeps top_k 20
-        ("mixed_greedy", True),  # greedy requests need no top_k
-        ("top_k_max", True),
-        ("no_bounds", False),  # switched off or no vocab-parallel head
-        ("all_greedy", False),
-        ("no_top_k", False),
-        ("top_k_above_max", False),
-        ("logprobs", False),
-        ("token_id_logprobs", False),  # logprob_token_ids without logprobs
-        ("min_tokens", False),  # the candidate path applies no min_tokens mask
-        ("min_tokens_elsewhere", True),  # a min_tokens request outside the batch
-        ("thinking_budget", False),  # nor the thinking-budget processor
-        ("structured", False),
+        (None, NARROW_CANDIDATES),  # every request keeps top_k 20
+        ("mixed_greedy", NARROW_CANDIDATES),  # greedy requests need no top_k
+        ("greedy_wide_top_k", NARROW_CANDIDATES),  # a greedy row's top_k is unread
+        ("top_k_narrow_max", NARROW_CANDIDATES),
+        ("top_k_above_narrow", KC),
+        ("top_k_max", KC),
+        ("no_bounds", None),  # switched off or no vocab-parallel head
+        ("all_greedy", None),
+        ("no_top_k", None),
+        ("top_k_above_max", None),
+        ("logprobs", None),
+        ("token_id_logprobs", None),  # logprob_token_ids without logprobs
+        ("min_tokens", None),  # the candidate path applies no min_tokens mask
+        ("min_tokens_elsewhere", NARROW_CANDIDATES),  # min_tokens outside the batch
+        ("thinking_budget", None),  # nor the thinking-budget processor
+        ("structured", None),
     ],
 )
-def test_candidates_only_when_every_request_keeps_few_tokens(change, expected):
+def test_step_width_is_the_narrowest_that_holds_every_top_k(change, expected):
     from vllm_torchtpu.models.qwen4_exp.experimental.runner.steps import (
         RunnerSteps as TPUModelRunner,
-    )
-    from vllm_torchtpu.models.qwen4_exp.experimental.sample.candidate_sampling import (
-        MAX_TOP_K,
     )
 
     temps = torch.tensor([0.7, 0.7, 0.7, 0.0])  # the last slot is unused
     top_k = torch.tensor([20, 20, 20, 0], dtype=torch.int32)
     if change == "mixed_greedy":
         temps[1], top_k[1] = 0.0, 0
+    elif change == "greedy_wide_top_k":
+        temps[1], top_k[1] = 0.0, MAX_DISTRIBUTED_TOPK + 1
+    elif change == "top_k_narrow_max":
+        top_k[2] = NARROW_MAX_TOPK
+    elif change == "top_k_above_narrow":
+        top_k[2] = NARROW_MAX_TOPK + 1
     elif change == "top_k_max":
-        top_k[2] = MAX_TOP_K
+        top_k[2] = MAX_DISTRIBUTED_TOPK
     elif change == "no_top_k":  # the batch stores the vocabulary size
         top_k[2] = 151936
     elif change == "top_k_above_max":
-        top_k[2] = MAX_TOP_K + 1
+        top_k[2] = MAX_DISTRIBUTED_TOPK + 1
     req_id_to_index = {"a": 0, "b": 1, "c": 2}
     min_toks = MinTokensTracker()
     if change in ("min_tokens", "min_tokens_elsewhere"):
@@ -593,10 +495,7 @@ def test_candidates_only_when_every_request_keeps_few_tokens(change, expected):
     scheduler_output = types.SimpleNamespace(
         has_structured_output_requests=change == "structured"
     )
-    assert (
-        _steps_call(TPUModelRunner._samples_candidates, runner, scheduler_output)
-        is expected
-    )
+    assert _steps_call(TPUModelRunner._step_width, runner, scheduler_output) == expected
 
 
 @pytest.mark.parametrize("pad", [0, 2])
@@ -741,8 +640,8 @@ def test_candidate_verify_fused_program_folds_neighbours(monkeypatch):
         got = torch.full((8,), 9, dtype=torch.int32)
         want = got.clone()
         num_reqs = torch.tensor(2)
-        args = (None,) * 13 + (2, 3)
-        program = tr._candidate_verify_fused_program(100, False)
+        args = (None,) * 13 + (3,)
+        program = tr._candidate_verify_fused_program(100, 2, False)
         no_seed = (None,) * 6
         out, offsets = program(
             got, groups, num_reqs, head, hidden, indices, *no_seed, *args
@@ -822,7 +721,7 @@ def test_candidate_verify_fused_program_has_a_plain_signature(monkeypatch):
     tr._candidate_verify_fn.cache_clear()
     tr._candidate_verify_fused_program.cache_clear()
     try:
-        program = tr._candidate_verify_fused_program(100, False)
+        program = tr._candidate_verify_fused_program(100, 2, False)
         fn = compiled[-1]
         flags = fn.__code__.co_flags
         assert not flags & (inspect.CO_VARARGS | inspect.CO_VARKEYWORDS)
@@ -830,12 +729,12 @@ def test_candidate_verify_fused_program_has_a_plain_signature(monkeypatch):
             types.SimpleNamespace(_isolate_recompiles_id=0), fn
         )._fast_dispatch_state
         assert state["disabled"] is False
-        verify = tr._candidate_verify_fn(100, False)
+        verify = tr._candidate_verify_fn(100, 2, False)
         verify_params = list(inspect.signature(verify).parameters)
         assert list(inspect.signature(fn).parameters)[12:] == verify_params
 
         # One distinct object per verify argument.
-        args = tuple(torch.tensor([i]) for i in range(13)) + (2, 3)
+        args = tuple(torch.tensor([i]) for i in range(13)) + (3,)
         none3 = (None,) * 3
         no_seed = (None,) * 6
         assert program(*none3, *none3, *no_seed, *args) is next_tokens
@@ -989,11 +888,11 @@ def test_candidate_chunk_folds_read_offsets_only_when_switched_on(monkeypatch):
         )
         # With the fold the program also returns the per-row offsets.
         runner._sample_spec_verify_candidates = lambda *a: (
-            passed.append(a[5]) or ("tokens" if a[5] is None else ("tokens", "offsets"))
+            passed.append(a[6]) or ("tokens" if a[6] is None else ("tokens", "offsets"))
         )
         _bind_candidate_chunk(runner, TPUModelRunner)
         out = _verify_chunk(
-            runner, VocabShardLogits(local="L"), md, None, None, 0, 2, False, None
+            runner, VocabShardLogits("L", KC), md, None, None, 0, 2, False, None
         )
         assert out == "tokens"
         assert passed[-1] == expected
@@ -1006,7 +905,8 @@ def test_candidate_chunk_folds_read_offsets_only_when_switched_on(monkeypatch):
 
 def test_candidate_chunk_hands_hidden_rows_when_logits_deferred():
     """A VocabShardLogits without `local` reaches the verify as
-    (hidden, indices) for the in-program projection."""
+    (hidden, indices) for the in-program projection; either reaches it with
+    the step's candidate width."""
     from vllm_torchtpu.models.qwen4_exp.experimental.runner.steps import (
         RunnerSteps as TPUModelRunner,
     )
@@ -1022,11 +922,12 @@ def test_candidate_chunk_hands_hidden_rows_when_logits_deferred():
     _bind_candidate_chunk(runner, TPUModelRunner)
     md = types.SimpleNamespace(draft_token_ids=object())
     hidden, indices = object(), object()
-    deferred = VocabShardLogits(None, hidden, indices)
+    deferred = VocabShardLogits(None, NARROW_CANDIDATES, hidden, indices)
     _verify_chunk(runner, deferred, md, None, None, 0, 2, False, None)
-    assert passed[-1][0] is None and passed[-1][6] == (hidden, indices)
-    _verify_chunk(runner, VocabShardLogits("L"), md, None, None, 0, 2, False, None)
-    assert passed[-1][0] == "L" and passed[-1][6] is None
+    assert passed[-1][0] is None and passed[-1][7] == (hidden, indices)
+    assert passed[-1][1] == NARROW_CANDIDATES
+    _verify_chunk(runner, VocabShardLogits("L", KC), md, None, None, 0, 2, False, None)
+    assert passed[-1][0] == "L" and passed[-1][7] is None and passed[-1][1] == KC
 
 
 @pytest.mark.parametrize(
@@ -1064,13 +965,10 @@ def test_tpu_projection_in_verify_program_is_bitwise(rows):
     import torch_tpu  # noqa: F401
 
     from vllm_torchtpu.models.qwen4_exp.experimental.runner import candidate as tr
-    from vllm_torchtpu.models.qwen4_exp.experimental.sample.candidate_sampling import (
-        candidate_width,
-    )
 
     dev = torch.device("tpu")
     g = torch.Generator().manual_seed(rows)
-    k, width = 3, candidate_width(8)
+    k, width = 3, KC
     num_reqs = rows // (k + 1)
     hidden = (torch.randn(rows, 2560, generator=g) * 0.5).to(torch.bfloat16).to(dev)
     weight = (torch.randn(31040, 2560, generator=g) * 0.02).to(torch.bfloat16).to(dev)
@@ -1153,7 +1051,7 @@ def test_candidate_chunk_stashes_the_folded_seed_for_the_drafter(
     md = types.SimpleNamespace(draft_token_ids=object())
     out = _verify_chunk(
         runner,
-        VocabShardLogits(None, "H", "I"),
+        VocabShardLogits(None, KC, "H", "I"),
         md,
         None,
         None,
@@ -1348,29 +1246,28 @@ def test_candidate_sampling_params_pad_top_k_one(monkeypatch):
         assert len(runner._unfenced_h2d_sources) == (3 if memo else 6)
 
 
+@pytest.mark.parametrize("width", [kc for kc, _ in CANDIDATE_WIDTHS])
 @pytest.mark.parametrize("synthetic", [False, True])
 @pytest.mark.parametrize("fold", [None, "read_offsets", "hidden_rows", "seed"])
 def test_sample_spec_verify_candidates_assembles_the_program_call(
-    monkeypatch, fold, synthetic
+    monkeypatch, fold, synthetic, width
 ):
-    """`RunnerSteps._sample_spec_verify_candidates` hands the candidate
-    program the verify operands in its parameter order, one flat uniform
-    draw of `_candidate_uniforms_count` values, and, on the fused program,
-    the read-offset, LM head and drafter-seed arguments in their slots."""
+    """`RunnerSteps._sample_spec_verify_candidates` runs the program of its
+    candidate width and hands it the verify operands in its parameter order,
+    one flat uniform draw of `_candidate_uniforms_count` values, and, on the
+    fused program, the read-offset, LM head and drafter-seed arguments in
+    their slots."""
     from vllm_torchtpu.models.qwen4_exp.experimental.runner import candidate as tr
     from vllm_torchtpu.models.qwen4_exp.experimental.runner.steps import (
         RunnerSteps,
-    )
-    from vllm_torchtpu.models.qwen4_exp.experimental.sample.candidate_sampling import (
-        candidate_width,
     )
 
     calls = []
 
     def program(kind):
-        def build(vocab_size, synth):
+        def build(vocab_size, kc, synth):
             def run(*args):
-                calls.append((kind, vocab_size, synth, args))
+                calls.append((kind, vocab_size, kc, synth, args))
                 return "tokens"
 
             return run
@@ -1415,17 +1312,24 @@ def test_sample_spec_verify_candidates_assembles_the_program_call(
     }[fold]
     logits = None if fold == "hidden_rows" else local
     out = RunnerSteps._sample_spec_verify_candidates(
-        steps, logits, md, 0, num_reqs, torch.Generator().manual_seed(0), **kwargs
+        steps,
+        logits,
+        width,
+        md,
+        0,
+        num_reqs,
+        torch.Generator().manual_seed(0),
+        **kwargs,
     )
     assert out == "tokens"
-    ((kind, vocab, synth, args),) = calls
-    assert (kind, vocab, synth) == (
+    ((kind, vocab, kc, synth, args),) = calls
+    assert (kind, vocab, kc, synth) == (
         "plain" if fold is None else "fused",
         100,
+        width,
         synthetic,
     )
-    width = candidate_width(tp)
-    verify_args = args[-15:]
+    verify_args = args[-14:]
     assert verify_args[0] is logits
     for got, want in zip(
         verify_args[1:12],
@@ -1446,9 +1350,9 @@ def test_sample_spec_verify_candidates_assembles_the_program_call(
     assert u.dtype == torch.float32 and u.shape == (
         tr._candidate_uniforms_count(num_reqs, num_reqs * k, num_reqs * k, width),
     )
-    assert verify_args[13:] == (width, k)
+    assert verify_args[13:] == (k,)
     if fold is None:
-        assert len(args) == 15
+        assert len(args) == 14
         return
     ro, logits_args, seed_args = args[:3], args[3:6], args[6:12]
     if fold == "read_offsets":
