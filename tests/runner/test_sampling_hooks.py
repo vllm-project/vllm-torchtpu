@@ -99,6 +99,7 @@ def test_capture_model_warms_verify_through_the_hook(monkeypatch):
     runner.model_adapter = None
     runner._mtp_prefill_only = False
     runner._is_async_drafter = True
+    runner._adaptive_verification = None
     runner._megakernel = None
     runner.num_tokens_paddings = [16, 32]
     TPUModelRunner.capture_model(runner)

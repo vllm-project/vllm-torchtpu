@@ -76,7 +76,7 @@ from vllm_torchtpu.layers.core.attention_metadata import (
     zeros_h2d_source,
 )
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
-from vllm_torchtpu.runner import tpu_runner
+from vllm_torchtpu.runner import spec_warmup, tpu_runner
 from vllm_torchtpu.runner import utils as runner_utils_module
 from vllm_torchtpu.runner.model_adapters import ModelHooks
 from vllm_torchtpu.runner.speculative_decoding_manager import (
@@ -259,7 +259,7 @@ def test_spec_warmup_request_gives_groups_disjoint_blocks():
 
 
 def test_spec_warmup_block_ids_lay_groups_back_to_back():
-    assert tpu_runner._spec_warmup_block_ids([2, 3, 1], 7) == (
+    assert spec_warmup.spec_warmup_block_ids([2, 3, 1], 7) == (
         [7, 8],
         [9, 10, 11],
         [12],
@@ -352,9 +352,7 @@ def test_smem_caps_match_metadata_and_schedule_geometry(
         0,
     )
     for use_max, pages in [(True, expected_pages), (False, most_pages)]:
-        _, metadata_pages = builder._block_table_geometry(
-            SimpleNamespace(use_max_model_len=use_max)
-        )
+        _, metadata_pages = builder._block_table_geometry(use_max, mamba_ckpt_window=1)
         assert metadata_pages == pages
         seqs, schedule_pages, page_size = TPUModelRunner._attention_kernel_shapes(
             runner, use_max
@@ -1120,6 +1118,7 @@ def test_post_profile_hbm_reserves_counts_each_draft_reserve_for_its_proposer(
             max_num_reqs=4,
             num_reqs_max_model_len=1,
             lora_slot_write_hbm_bytes=lambda: 0,
+            _raiden_staging_hbm_reserve_bytes=lambda: 0,
             pp_handoff_hbm_reserve_bytes=lambda: 0,
             megakernel_hbm_reserve_bytes=lambda: 0,
             pcp_streaming_hbm_reserve_bytes=lambda: pcp_streaming,
