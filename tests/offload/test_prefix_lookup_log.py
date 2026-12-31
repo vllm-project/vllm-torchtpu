@@ -751,6 +751,7 @@ def test_mamba_group_classified_as_state_in_record_hbm_and_log_lookup(
     from vllm.v1.core.single_type_kv_cache_manager import (
         FullAttentionManager,
         MambaManager,
+        SlidingWindowManager,
     )
     from vllm.v1.kv_cache_interface import (
         AttentionSpec,
@@ -778,13 +779,12 @@ def test_mamba_group_classified_as_state_in_record_hbm_and_log_lookup(
     mamba_layers = (
         {"gdn.0": mamba_cfg, "gdn.1": mamba_cfg} if multi_layer else {"gdn": mamba_cfg}
     )
-    non_caching_mamba = MambaManager.layer_config(
-        MambaSpec(
-            block_size=BS * 2,
-            shapes=((2, 8),),
-            dtypes=(torch.bfloat16,),
+    run_local_swa = SlidingWindowManager.layer_config(
+        AttentionSpec(
+            block_size=BS * 2, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
         ),
-        enable_prefix_caching=False,
+        sliding_window=64,
+        rebuilt_by_replay=True,
     )
 
     kv_cache_config = KVCacheConfig(
@@ -793,7 +793,7 @@ def test_mamba_group_classified_as_state_in_record_hbm_and_log_lookup(
         kv_cache_groups=[
             KVCacheGroup.from_layers({"attn": attn_cfg}),
             KVCacheGroup.from_layers(mamba_layers),
-            KVCacheGroup.from_layers({"gdn_nocache": non_caching_mamba}),
+            KVCacheGroup.from_layers({"run_local_swa": run_local_swa}),
         ],
     )
     pool = BlockPool(num_gpu_blocks=16, enable_caching=True, hash_block_size=BS)
