@@ -262,6 +262,32 @@ Two tests guard the marker. A test turns the real field on and checks that
 the key (`_iter_runtime_cache_key_files()`: kernels, ops, custom-op
 boundaries) reads a graph-neutral field, since that file builds a program.
 
+### MoE exchange module
+
+`SharedFeatures.moe_exchange_module` names a module that owns the EP token
+exchange of the MoE layers it takes. The shared MoE code calls these functions
+of it:
+
+- `offer_nvfp4(layer, method)` and `offer_unquantized(layer, method)`: whether
+  it takes the layer of the NVFP4 or the unquantized MoE method, asked before
+  the method installs the layer's weights. The NVFP4 method raises if it also
+  prebuilt a fused EP op for a layer the module takes.
+- `offers_unquantized(method)`: whether the unquantized method will offer its
+  layer, asked when the method is built. Such a layer leaves its padded tokens
+  unrouted in the module, so the method does not warn that
+  `TPU_MOE_SKIP_PADDED_TOKENS` falls back to the stock path.
+- `prebuild(layer, method, *, activation, scaled=True)`: arms a layer it took,
+  at weight load (`scaled=False`: unscaled experts).
+- `forward(layer, x, topk_weights, topk_ids, *, activation, w1_scale,
+  w2_scale)`: the MoE output of an armed layer (`None` scales for unscaled
+  experts).
+- `bind_runner(runner)`: called when a MoE runner is built.
+- `owner_combine_armed(routed_experts)`: whether the layer's op returns its
+  tokens summed over TP, shared expert included, so the runner skips its TP
+  all-reduce.
+- `apply_owner_combine(runner, *args, **kwargs)`: runs such a layer in place
+  of `MoERunner._apply_quant_method`, with that method's arguments.
+
 ## Two-slot GDN checkpoints
 
 With the shared feature `gdn_two_slot_ckpts` and at least two draft tokens, a
