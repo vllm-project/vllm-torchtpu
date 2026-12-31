@@ -27,7 +27,6 @@ from vllm.v1.core.sched.output import (
     NewRequestData,
     SchedulerOutput,
 )
-from vllm_torchtpu.runner.vllm_v1.sample.logits_processor import LogitsProcessors
 
 from vllm_torchtpu.additional_config_flags import (
     PD_PROMPT_TAIL_KEY,
@@ -46,6 +45,7 @@ from vllm_torchtpu.runner.prompt_tail import (
 )
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.utils import HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
+from vllm_torchtpu.runner.vllm_v1.sample.logits_processor import LogitsProcessors
 from vllm_torchtpu.runner.vllm_v1.worker import gpu_model_runner
 from vllm_torchtpu.runner.vllm_v1.worker.gpu_input_batch import InputBatch
 
@@ -403,6 +403,7 @@ class TestWorkerPreparationAndStaging:
         runner._free_mamba_slots, runner._mamba_offset_seeded = [], set()
         runner._install_spec_token_room_guard = lambda: None
         runner._min_tokens = min_tokens.MinTokensTracker()
+
         class _RecordingLogitsProc:
             def __init__(self):
                 self.added = []

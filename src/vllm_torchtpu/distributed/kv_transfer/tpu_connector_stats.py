@@ -115,6 +115,9 @@ class TpuKVConnectorStats(KVConnectorStats):
     def reduce(self) -> dict[str, int | float]:
         prefill_queue_length = np.asarray(self.data.get("prefill_queue_length", []))
         decode_queue_length = np.asarray(self.data.get("decode_queue_length", []))
+        prompt_tail_requests = np.asarray(
+            self.data.get("prompt_tail_requests", []), dtype=np.int64
+        )
         return {
             "Prefill queue length": int(prefill_queue_length.max())
             if prefill_queue_length.size > 0
@@ -122,9 +125,7 @@ class TpuKVConnectorStats(KVConnectorStats):
             "Decode queue length": int(decode_queue_length.max())
             if decode_queue_length.size > 0
             else 0,
-            "Prompt tail requests": int(
-                sum(self.data.get("prompt_tail_requests", []))
-            ),
+            "Prompt tail requests": int(prompt_tail_requests.sum()),
         }
 
     def is_empty(self) -> bool:
