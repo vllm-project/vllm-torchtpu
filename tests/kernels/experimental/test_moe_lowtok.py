@@ -444,7 +444,7 @@ def test_select_topk_ties_go_to_the_lowest_id(rows, from_logits, interpreted):
 def test_select_topk_rounds_the_weights_only_when_they_are_bf16(from_logits, dtype):
     """The in-kernel router rounds its weights through bf16 for bf16 top-k
     weights and keeps the renormalized float32 values for float32
-    (TPU_MOE_TOPK_WEIGHTS_FLOAT32), as fused_moe_func does with routed ids."""
+    (tpu_moe_topk_weights_float32), as fused_moe_func does with routed ids."""
     _needs("cpu")
     x = _tied_router_input(8, from_logits, seed=77 + from_logits)
     _, want = _lowest_id_table(x, from_logits, round_bf16=dtype == jnp.bfloat16)
@@ -681,18 +681,22 @@ def test_unsupported_layouts_are_refused(unsupported):
 
 
 @pytest.mark.parametrize(
-    "m, enabled, use_ep, selected",
+    "m, enabled, use_ep, extra, selected",
     [
-        (1, True, True, True),
-        (128, True, True, True),
-        (129, True, True, False),
-        (128, False, True, False),
-        (128, True, False, False),
+        (1, True, True, None, True),
+        (128, True, True, None, True),
+        (129, True, True, None, False),
+        (128, False, True, None, False),
+        (128, True, False, None, False),
+        # The kernel returns the weighted sum and reads no row mask.
+        (16, True, True, "row_info", False),
+        (16, True, True, "return_rows", False),
     ],
 )
-def test_token_cap_dispatch(m, enabled, use_ep, selected, monkeypatch):
+def test_token_cap_dispatch(m, enabled, use_ep, extra, selected, monkeypatch):
     """An EP call takes the kernel when its rows are within the cap that
-    fused_moe_func is given; other calls keep the grouped path."""
+    fused_moe_func is given; other calls keep the grouped path, and so does
+    a call with a row mask or one that asks for each expert's rows."""
 
     class LowtokSelected(RuntimeError):
         pass
@@ -717,6 +721,9 @@ def test_token_cap_dispatch(m, enabled, use_ep, selected, monkeypatch):
         jax.ShapeDtypeStruct((m, 4), jnp.int32),
         jax.ShapeDtypeStruct((), jnp.int32),
     )
+    if extra == "row_info":
+        args += (jax.ShapeDtypeStruct((m,), jnp.bool_),)
+    kwargs = {"return_rows": True} if extra == "return_rows" else {}
     try:
         with pytest.raises(LowtokSelected if selected else StandardSelected):
             jax.eval_shape(
@@ -725,6 +732,7 @@ def test_token_cap_dispatch(m, enabled, use_ep, selected, monkeypatch):
                     topk=4,
                     use_ep=use_ep,
                     lowtok_max_tokens=128 if enabled else 0,
+                    **kwargs,
                 ),
                 *args,
             )
