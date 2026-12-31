@@ -56,6 +56,9 @@ SMALL_CHUNK_VMEM_TOKENS = 64
 # 16-row chunk's gathered keys (17 MiB at topk 2176), which XLA otherwise
 # copies into VMEM after the gather, an exposed DMA.
 SMALL_CHUNK_VMEM_RESERVE_BYTES = 16 * 1024 * 1024
+# A masked-dense step's SparseCore selection bitmap is built in this many row
+# parts, each attended as soon as it is built.
+MASKED_DENSE_BITMAP_PARTS = 2
 
 
 def _decode_nope_vmem_and_cost(
@@ -1558,16 +1561,26 @@ def sparse_ragged_paged_attention(
             num_live_tokens=num_live_tokens,
         )
 
-    if dense_plan is not None:
-        dense_bitmap = (
+    if dense_plan is not None and masked_dense_max_keys:
+        # The SparseCore builds the bitmap in row parts, so the masked rows of
+        # one part are attended while it builds the next. A part's bitmap
+        # starts a tile before its rows and ends a tile past them: a run is
+        # cut between parts at one of its own tile boundaries.
+        tq = causal_dense.query_tile(num_q_heads)
+        part = q.shape[0] // MASKED_DENSE_BITMAP_PARTS
+        if part % gather_and_attention_chunk_size:
+            part = q.shape[0]
+        part_starts = list(range(0, q.shape[0], part))
+        bitmap_starts = [max(start - tq, 0) for start in part_starts]
+        dense_bitmaps = [
             causal_dense.selection_bitmap(
                 topk_indices,
                 masked_dense_max_keys,
-                q.shape[0] + causal_dense.query_tile(num_q_heads),
+                start + part + tq - bitmap_start,
+                row_start=bitmap_start,
             )
-            if masked_dense_max_keys
-            else None
-        )
+            for start, bitmap_start in zip(part_starts, bitmap_starts)
+        ]
 
     # Rows the grid never reaches (padding past `batch_end`) keep this
     # sentinel, so a downstream merge weights them at exp(min - max) == 0
@@ -1591,35 +1604,58 @@ def sparse_ragged_paged_attention(
         # write whole batches before each chunk's first dense row, so neither
         # overwrites the other.
         _, first_row, num_rows, first_bound = dense_plan
-        if dense_bitmap is not None:
-            # Rows that selected every key below their bound need no bitmap:
-            # attending them first keeps the TensorCore busy while the
-            # SparseCore builds it.
-            num_all_keys, *masked_plan = causal_dense.split_all_keys_rows(
-                topk_indices, dense_kv_lens, first_row, num_rows, first_bound
-            )
+        if not masked_dense_max_keys:
             q = causal_dense.causal_dense_nope_attention(
                 q,
                 cache_kv_nope,
                 first_row,
-                num_all_keys,
+                num_rows,
                 first_bound,
                 page_indices,
                 sm_scale=sm_scale,
                 k_scale=k_scale,
             )
-            first_row, num_rows, first_bound = masked_plan
-        q = causal_dense.causal_dense_nope_attention(
-            q,
-            cache_kv_nope,
-            first_row,
-            num_rows,
-            first_bound,
-            page_indices,
-            dense_bitmap,
-            sm_scale=sm_scale,
-            k_scale=k_scale,
-        )
+        else:
+            # Rows that selected every key below their bound need no bitmap:
+            # attending them first keeps the TensorCore busy while the
+            # SparseCore builds it.
+            num_all_keys, first_row, num_rows, first_bound = (
+                causal_dense.split_all_keys_rows(
+                    topk_indices, dense_kv_lens, first_row, num_rows, first_bound
+                )
+            )
+            q = causal_dense.causal_dense_nope_attention(
+                q,
+                cache_kv_nope,
+                dense_plan[1],
+                num_all_keys,
+                dense_plan[3],
+                page_indices,
+                sm_scale=sm_scale,
+                k_scale=k_scale,
+            )
+            run_end = first_row + num_rows
+            cuts = [first_row]
+            cuts += [
+                causal_dense.run_tile_cut(first_row, run_end, start, tq)
+                for start in part_starts[1:]
+            ]
+            cuts.append(run_end)
+            for i, (bitmap_start, bitmap) in enumerate(
+                zip(bitmap_starts, dense_bitmaps)
+            ):
+                q = causal_dense.causal_dense_nope_attention(
+                    q,
+                    cache_kv_nope,
+                    cuts[i],
+                    cuts[i + 1] - cuts[i],
+                    first_bound + cuts[i] - first_row,
+                    page_indices,
+                    bitmap,
+                    bitmap_row0=bitmap_start,
+                    sm_scale=sm_scale,
+                    k_scale=k_scale,
+                )
 
     def attend_chunks(q, lse, chunks):
         for i in chunks:

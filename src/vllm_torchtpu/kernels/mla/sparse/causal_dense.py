@@ -84,6 +84,7 @@ def _causal_dense_kernel(
     page_size: int,
     pages_per_seq: int,
     masked: bool,
+    bitmap_row0: int,
 ):
     if masked:
         bitmap_hbm_ref, o_hbm_ref, *scratch = refs
@@ -138,7 +139,7 @@ def _causal_dense_kernel(
 
     def bits_copy(t):
         # The tile's whole bitmap rows, once per tile.
-        row0 = aligned_first + t * tq
+        row0 = aligned_first + t * tq - bitmap_row0
         return pltpu.make_async_copy(
             bitmap_hbm_ref.at[pl.ds(pl.multiple_of(row0, _ROW_ALIGN), tq)],
             bits_vmem.at[t % 2],
@@ -285,7 +286,8 @@ def _causal_dense_kernel(
 
 
 @functools.partial(
-    jax.jit, static_argnames=("sm_scale", "k_scale", "tq", "vmem_limit_bytes")
+    jax.jit,
+    static_argnames=("sm_scale", "k_scale", "tq", "vmem_limit_bytes", "bitmap_row0"),
 )
 def causal_dense_nope_attention(
     out: jax.Array,  # [num_tokens, num_heads, 512]: queries of the dense rows
@@ -294,8 +296,9 @@ def causal_dense_nope_attention(
     num_rows: jax.Array,  # i32[max_num_seqs]
     first_bound: jax.Array,  # i32[max_num_seqs]
     page_indices: jax.Array,  # i32[max_num_seqs * pages_per_seq]
-    bitmap: jax.Array | None = None,  # i32[num_tokens, words] (`selection_bitmap`)
+    bitmap: jax.Array | None = None,  # i32[rows, words] (`selection_bitmap`)
     *,
+    bitmap_row0: int = 0,
     sm_scale: float,
     k_scale: float = 1.0,
     tq: int | None = None,
@@ -309,6 +312,10 @@ def causal_dense_nope_attention(
     below the bound). Rows outside those ranges keep their values in `out`,
     so the caller may fill them by other means before or after. `tq` query
     rows per tile default to `query_tile(num_heads)`.
+
+    Bitmap row `i` is the selection of row `bitmap_row0 + i`; the tiles of
+    every run must lie in them: each run within `[bitmap_row0,
+    bitmap_row0 + bitmap rows - tq)`.
     """
     num_tokens, num_heads, head_dim = out.shape
     if tq is None:
@@ -324,10 +331,13 @@ def causal_dense_nope_attention(
     pages_per_seq = page_indices.shape[0] // max_num_seqs
     masked = bitmap is not None
     width = 0 if bitmap is None else bitmap.shape[1] * BITMAP_WORD_BITS
-    if masked and (bitmap.shape[0] < num_tokens + tq or width % _LANE_ROW_KEYS):
+    if masked and (
+        bitmap.shape[0] < tq or bitmap_row0 % _ROW_ALIGN or width % _LANE_ROW_KEYS
+    ):
         raise ValueError(
-            f"bitmap {bitmap.shape} must have >= {num_tokens + tq} rows (a tile "
-            f"past the last token) of whole {_LANE_ROW_KEYS}-key lane rows"
+            f"bitmap {bitmap.shape} from row {bitmap_row0} must have whole "
+            f"{_LANE_ROW_KEYS}-key lane rows, start {_ROW_ALIGN}-row aligned and "
+            f"hold a tile past its runs"
         )
     if tq % _ROW_ALIGN:
         raise ValueError(f"tq ({tq}) must be a multiple of {_ROW_ALIGN}")
@@ -339,6 +349,7 @@ def causal_dense_nope_attention(
         page_size=page_size,
         pages_per_seq=pages_per_seq,
         masked=masked,
+        bitmap_row0=bitmap_row0,
     )
     scores_rows = tq * num_heads
     scratch = [
@@ -374,6 +385,18 @@ def causal_dense_nope_attention(
     )(first_row, num_rows, first_bound, page_indices, *operands)
 
 
+def run_tile_cut(
+    first_row: jax.Array, run_end: jax.Array, row: int, tq: int
+) -> jax.Array:
+    """Per run `[first_row, run_end)`, its first tile boundary at or below
+    `row`, clipped to the run: `causal_dense_nope_attention` tiles a run in
+    `tq` rows from `first_row` rounded down to `_ROW_ALIGN`, so a run cut there
+    keeps its tiles."""
+    tile0 = first_row // _ROW_ALIGN * _ROW_ALIGN
+    cut = tile0 + jnp.maximum(row - tile0, 0) // tq * tq
+    return jnp.clip(cut, first_row, run_end)
+
+
 def _selection_bitmap_kernel(
     topk_hbm_ref,  # i32[num_tokens, topk]
     out_hbm_ref,  # i32[padded_tokens, words]
@@ -381,12 +404,15 @@ def _selection_bitmap_kernel(
     core_axis_name: str,
     subcore_axis_name: str,
     lanes: int,
+    row_start: int,
+    num_rows: int,
 ):
-    """One bitmap row per pipeline step, rows striped across subcores; rows
-    past the top-k (both counts multiples of the subcores) are zero-filled."""
+    """One bitmap row per pipeline step, rows striped across subcores: output
+    row `i < num_rows` from top-k row `row_start + i`; the output rows past
+    them are zero-filled (every count a multiple of the subcores)."""
     owner = lax.axis_index((core_axis_name, subcore_axis_name))
     num_owners = lax.psum(1, (core_axis_name, subcore_axis_name))
-    num_rows, topk = topk_hbm_ref.shape
+    topk = topk_hbm_ref.shape[1]
     words = out_hbm_ref.shape[1]
 
     def zero_row(out_ref):
@@ -435,7 +461,9 @@ def _selection_bitmap_kernel(
     pltpu.emit_pipeline(
         body,
         grid=(num_rows // num_owners,),
-        in_specs=pl.BlockSpec((1, topk), lambda r: (r * num_owners + owner, 0)),
+        in_specs=pl.BlockSpec(
+            (1, topk), lambda r: (row_start + r * num_owners + owner, 0)
+        ),
         out_specs=pl.BlockSpec((1, words), lambda r: (r * num_owners + owner, 0)),
     )(topk_hbm_ref, out_hbm_ref)
 
@@ -451,14 +479,17 @@ def _selection_bitmap_kernel(
         )(out_hbm_ref)
 
 
-@functools.partial(jax.jit, static_argnames=("width", "num_rows"))
-def selection_bitmap(topk_indices: jax.Array, width: int, num_rows: int) -> jax.Array:
+@functools.partial(jax.jit, static_argnames=("width", "num_rows", "row_start"))
+def selection_bitmap(
+    topk_indices: jax.Array, width: int, num_rows: int, row_start: int = 0
+) -> jax.Array:
     """`i32[>= num_rows, width // BITMAP_WORD_BITS]`: bit `k % BITMAP_WORD_BITS`
-    of word `k // BITMAP_WORD_BITS` of row `t` is set iff row `t` of
-    `topk_indices` holds key `k` (rows past its end: 0).
+    of word `k // BITMAP_WORD_BITS` of row `t` is set iff row `row_start + t`
+    of `topk_indices` holds key `k` (rows past its end: 0).
 
     Built on the SparseCore. Entries outside `[0, width)` (the `-1` padding)
-    are dropped; the entries of a row must be distinct.
+    are dropped; the entries of a row must be distinct. `row_start` is a
+    multiple of the SparseCore subcores.
     """
     num_tokens, topk = topk_indices.shape
     sc_info = pltpu.get_tpu_info().sparse_core
@@ -472,7 +503,13 @@ def selection_bitmap(topk_indices: jax.Array, width: int, num_rows: int) -> jax.
             f"multiples of {lanes}"
         )
     num_owners = sc_info.num_cores * sc_info.num_subcores
-    padded = -(-max(num_rows, num_tokens) // num_owners) * num_owners
+    if row_start % num_owners or not 0 <= row_start < num_tokens:
+        raise ValueError(
+            f"row_start ({row_start}) must be a multiple of {num_owners} "
+            f"below the {num_tokens} top-k rows"
+        )
+    rows_in = -(-min(num_rows, num_tokens - row_start) // num_owners) * num_owners
+    padded = -(-max(num_rows, rows_in) // num_owners) * num_owners
     if num_tokens % num_owners:
         # The kernel stripes whole rows over the subcores.
         aligned = -(-num_tokens // num_owners) * num_owners
@@ -491,6 +528,8 @@ def selection_bitmap(topk_indices: jax.Array, width: int, num_rows: int) -> jax.
             core_axis_name=mesh.core_axis_name,
             subcore_axis_name=mesh.subcore_axis_name,
             lanes=lanes,
+            row_start=row_start,
+            num_rows=rows_in,
         ),
         out_type=jax.ShapeDtypeStruct((padded, words), jnp.int32),
         compiler_params=pltpu.CompilerParams(

@@ -188,3 +188,21 @@ def test_row_positions_match_searchsorted(num_tokens, max_num_seqs, q_lens):
         pos, seq_lens[want_seq] - q_len + np.arange(num_tokens) - cu[want_seq]
     )
     np.testing.assert_array_equal(valid, np.arange(num_tokens) < cu[-1])
+
+
+@pytest.mark.parametrize("row", [0, 100, 512, 1000, 2048])
+def test_run_tile_cut_keeps_tiles(row):
+    """Cutting runs at `run_tile_cut` splits them on their own tile grid."""
+    tq = 128
+    first = jnp.asarray([0, 3, 509, 1000, 700, 9], jnp.int32)
+    end = jnp.asarray([0, 900, 1600, 1001, 2000, 9], jnp.int32)
+    cut = np.asarray(causal_dense.run_tile_cut(first, end, row, tq))
+    first, end = np.asarray(first), np.asarray(end)
+    assert ((cut >= first) & (cut <= end)).all()
+    assert ((cut <= row) | (cut == first)).all()
+    tile0 = first // 8 * 8
+    on_grid = (cut - tile0) % tq == 0
+    np.testing.assert_array_equal(on_grid | (cut == first) | (cut == end), True)
+    # The cut is the last grid point at or below the row (within the run).
+    want = np.clip(tile0 + np.maximum(row - tile0, 0) // tq * tq, first, end)
+    np.testing.assert_array_equal(cut, want)
