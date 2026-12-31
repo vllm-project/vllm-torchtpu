@@ -13,6 +13,10 @@
 # limitations under the License.
 """TPU7x SparseCore single-stage exact unsorted top-k selection over fp32 score rows."""
 
+# Forked from src/vllm_torchtpu/kernels/deepseek_v4/sparsecore_topk.py at
+# vllm-torchtpu main b94bc6d4f26b4d02913be229dea0b447d6dee547 (adapted for
+# DeepSeek-V4.1 paged indexer SparseCore top-k in #3537).
+
 import functools
 from collections.abc import Callable
 from typing import Any, cast

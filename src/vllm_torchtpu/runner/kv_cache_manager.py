@@ -221,6 +221,8 @@ def is_cache_for_ds_v4(attn_module: AttentionLayerBase) -> bool:
     )
 
 
+# TODO(#5335): Move is_cache_for_ds_v41 and KVCacheManager.ds_v41 behind
+# ModelHooks once model-owned KV-cache runner hooks (#4540) land on main.
 def is_cache_for_ds_v41(module: object) -> bool:
     """Whether this module owns a DeepSeek-V4.1 word-pool KV cache.
 

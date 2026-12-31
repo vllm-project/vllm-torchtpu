@@ -13,6 +13,10 @@
 # limitations under the License.
 """DeepSeek-V4.1 Pallas mHC post-mix residual recombination kernel."""
 
+# Forked from src/vllm_torchtpu/kernels/deepseek_v4/mhc/post_kernel.py at
+# vllm-torchtpu main d261321e45bb815a59f09e4f1f6bff3858133e81 (adapted for
+# DeepSeek-V4.1 single-pass mHC post-mix in #3597).
+
 import functools
 from collections.abc import Callable
 

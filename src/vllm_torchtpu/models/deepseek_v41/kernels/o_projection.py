@@ -13,6 +13,10 @@
 # limitations under the License.
 """DeepSeek-V4.1 Pallas fused reverse-RoPE and wo_a projection kernels."""
 
+# Forked from src/vllm_torchtpu/kernels/deepseek_v4/o_projection.py at
+# vllm-torchtpu main 8942ae2d985004594808d01772a4b1894b876db5 (adapted for
+# DeepSeek-V4.1 single-chiplet fused reverse-RoPE + wo_a projection in #3597).
+
 import functools
 
 import jax

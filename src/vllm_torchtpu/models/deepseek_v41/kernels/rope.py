@@ -13,6 +13,10 @@
 # limitations under the License.
 """DeepSeek-V4.1 Pallas in-place trailing-channel GPT-J RoPE kernel."""
 
+# Forked from src/vllm_torchtpu/kernels/deepseek_v4/rope.py at vllm-torchtpu
+# main 8942ae2d985004594808d01772a4b1894b876db5 (adapted for DeepSeek-V4.1
+# trailing-channel RoPE in #3597).
+
 import functools
 
 import jax
