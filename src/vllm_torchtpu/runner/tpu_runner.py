@@ -104,6 +104,7 @@ from vllm_torchtpu.core.kv_cache_compat import (
     is_mamba_entry,
 )
 from vllm_torchtpu.core.prefill_only_mtp import prefill_only_mtp
+from vllm_torchtpu.distributed import sequence_parallel
 from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.distributed.kv_transfer.connector_names import (
     RAIDEN_PD_CONNECTOR_NAMES,
@@ -7316,8 +7317,6 @@ class TPUModelRunner(GPUModelRunner):
         leave the megakernel's packed weights and the linears' load-time
         replicas of the other ranks' shards stale."""
         from vllm.model_executor.model_loader.reload import inplace
-
-        from vllm_torchtpu.distributed import sequence_parallel
 
         megakernel_adapter.guard_weight_update(self)
         sequence_parallel.guard_weight_update(self.get_model())
