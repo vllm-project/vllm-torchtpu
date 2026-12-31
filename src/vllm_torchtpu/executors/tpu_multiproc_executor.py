@@ -20,6 +20,7 @@ instead of all 14 shapes sharing a single window and timing out.
 
 from typing import Any
 
+from vllm.v1.engine.core import EngineCoreProc
 from vllm.v1.executor.multiproc_executor import MultiprocExecutor
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 
@@ -27,7 +28,10 @@ from vllm_torchtpu.core import fanin_late, spin_wait
 from vllm_torchtpu.executors.kv_block_override import (
     adopt_worker_num_gpu_blocks_override,
 )
+from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.worker import cpu_pinning
+
+logger = init_logger(__name__)
 
 
 class TpuMultiprocExecutor(MultiprocExecutor):
@@ -41,12 +45,18 @@ class TpuMultiprocExecutor(MultiprocExecutor):
         super()._init_executor()
         self._fanin_late_active = False
         if fanin_late.enabled(self.vllm_config):
-            # Aggregators are created after _init_executor() in Executor.__init__
-            # and populated in EngineCore.__init__, so defer engagement until
-            # EngineCoreProc.__init__ finishes (before spin_wait checks _IDLE_HOOKS).
-            spin_wait.register_wait_hooks(
-                on_engine_init=fanin_late.engage_on_engine_init
-            )
+            if not getattr(EngineCoreProc.__init__, spin_wait._PATCH_FLAG, False):
+                logger.warning(
+                    "tpu_fanin_late not engaged: requires an engine-core process "
+                    "(VLLM_ENABLE_V1_MULTIPROCESSING=1); replies are read as before"
+                )
+            else:
+                # Aggregators are created after _init_executor() in Executor.__init__
+                # and populated in EngineCore.__init__, so defer engagement until
+                # EngineCoreProc.__init__ finishes (before _IDLE_HOOKS is checked).
+                spin_wait.register_wait_hooks(
+                    on_engine_init=fanin_late.engage_on_engine_init
+                )
 
     def collective_rpc(  # type: ignore[override]
         self,
@@ -59,7 +69,7 @@ class TpuMultiprocExecutor(MultiprocExecutor):
         kv_output_aggregator: Any = None,
         ec_output_aggregator: Any = None,
     ) -> Any:
-        if getattr(self, "_fanin_late_active", False):
+        if self._fanin_late_active:
             return fanin_late.collective_rpc_late(
                 self,
                 method,

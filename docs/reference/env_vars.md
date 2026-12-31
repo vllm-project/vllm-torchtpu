@@ -59,7 +59,7 @@ At startup, `vllm-torchtpu` reports set environment variables that neither vLLM 
 
 ### Late non-output-rank RPC fan-in (`additional_config`)
 
-- `tpu_fanin_late` (`bool`, default `False`, excluded from compile cache via `HASH_IGNORED_ADDITIONAL_CONFIG_KEYS`): In `TpuMultiprocExecutor.collective_rpc`, reads non-output ranks' `execute_model`/`sample_tokens` replies one RPC late and drains before idle. Refused (falls back to `super().collective_rpc` with a warning) when `len(response_mqs) <= 1`, `kv_output_aggregator` is None, `ec_output_aggregator` is active, `pipeline_parallel_size != 1`, or `MultiprocExecutor.collective_rpc` source SHA256 mismatches; forces a full read on steps with `has_sync_kv_loads`. Becomes default once multi-rank KV-connector decode benchmarks confirm lower inter-step latency with zero regressions.
+- `tpu_fanin_late` (`bool`, default `False`, excluded from compile cache via `HASH_IGNORED_ADDITIONAL_CONFIG_KEYS`): In `TpuMultiprocExecutor.collective_rpc`, reads non-output ranks' `execute_model`/`sample_tokens` replies one RPC late and drains before idle. Refused (falls back to `super().collective_rpc` with a warning) when running in-process (`VLLM_ENABLE_V1_MULTIPROCESSING=0`), `len(response_mqs) <= 1`, `kv_output_aggregator` is None, `ec_output_aggregator` is active, `pipeline_parallel_size != 1`, or `MultiprocExecutor.collective_rpc` source SHA256 mismatches; forces a full read on steps with `has_sync_kv_loads`. Becomes default once multi-rank KV-connector decode benchmarks confirm lower inter-step latency with zero regressions.
 
 ---
 

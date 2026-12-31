@@ -21,6 +21,7 @@ from types import SimpleNamespace
 
 import pytest
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
+from vllm.v1.engine.core import EngineCoreProc
 from vllm.v1.executor.multiproc_executor import MultiprocExecutor, WorkerProc
 from vllm.v1.outputs import KVConnectorOutput
 
@@ -348,6 +349,33 @@ class TestFaninLate:
 
         monkeypatch.setattr(MultiprocExecutor, "_init_executor", fake_super_init)
 
+        # In-process engine (EngineCoreProc.__init__ not wrapped by spin_wait)
+        # warns and does not register an init hook.
+        def fake_engine_init(self, *args, **kwargs):
+            pass
+
+        monkeypatch.setattr(EngineCoreProc, "__init__", fake_engine_init)
+        worker_counts.append(2)
+        ex_inproc = TpuMultiprocExecutor(
+            SimpleNamespace(
+                model_config=None,
+                cache_config=None,
+                lora_config=None,
+                load_config=None,
+                parallel_config=SimpleNamespace(pipeline_parallel_size=1, world_size=2),
+                scheduler_config=None,
+                device_config=None,
+                speculative_config=None,
+                observability_config=None,
+                additional_config={FANIN_LATE_KEY: True},
+            )  # type: ignore[arg-type]
+        )
+        assert ex_inproc._fanin_late_active is False
+        assert spin_wait._INIT_HOOKS == []
+
+        # Mark EngineCoreProc.__init__ as patched (as in a real engine-core proc).
+        setattr(fake_engine_init, spin_wait._PATCH_FLAG, True)
+
         def make_vllm_config(world_size: int) -> SimpleNamespace:
             return SimpleNamespace(
                 model_config=None,
@@ -598,9 +626,9 @@ class TestFaninLate:
         )
         fanin_late.drain_on_idle(SimpleNamespace(model_executor=ex))
         assert mq1.timeouts[-1] is not None
-        assert 0.0 <= mq1.timeouts[-1] <= 30.0
+        assert 20.0 < mq1.timeouts[-1] <= 30.0
 
-        # 2. Tighter caller deadline caps the stored pending deadline.
+        # 2. Tighter caller deadline caps a looser pending deadline.
         ex2, (_, mq1_b) = _make_ex([[(ok, "r0")], [(ok, "r1")]], kv_agg=agg)
         fanin_late.collective_rpc_late(
             ex2,
@@ -612,7 +640,21 @@ class TestFaninLate:
         )
         fanin_late.drain_pending(ex2, method="next", deadline=time.monotonic() + 2.0)
         assert mq1_b.timeouts[-1] is not None
-        assert 0.0 <= mq1_b.timeouts[-1] <= 2.5
+        assert 0.5 < mq1_b.timeouts[-1] <= 2.5
+
+        # 3. Tighter pending deadline caps a looser non-None caller deadline.
+        ex3, (_, mq1_c) = _make_ex([[(ok, "r0")], [(ok, "r1")]], kv_agg=agg)
+        fanin_late.collective_rpc_late(
+            ex3,
+            "execute_model",
+            timeout=2.0,
+            args=(sched_out,),
+            unique_reply_rank=0,
+            kv_output_aggregator=agg,
+        )
+        fanin_late.drain_pending(ex3, method="next", deadline=time.monotonic() + 60.0)
+        assert mq1_c.timeouts[-1] is not None
+        assert 0.5 < mq1_c.timeouts[-1] <= 2.5
 
     def test_broadcast_before_drain_error_tracks_or_drains_current_replies(
         self, monkeypatch
@@ -661,7 +703,8 @@ class TestFaninLate:
         assert mq0.reads == 3 and mq1.reads == 1
 
         # 2. TimeoutError during drain_pending tracks the just-broadcast RPC on
-        # st["pending"] behind the timed-out entry; retry drains both in FIFO order.
+        # st["pending"] behind the timed-out entry with a fresh deadline (not the
+        # expired caller deadline); retry drains both in FIFO order.
         agg_to = _FakeAgg()
         ex_to, (t0, t1) = _make_ex(
             [
@@ -673,17 +716,20 @@ class TestFaninLate:
         fanin_late.collective_rpc_late(
             ex_to,
             "execute_model",
+            timeout=30.0,
             args=(sched_out,),
             unique_reply_rank=0,
             kv_output_aggregator=agg_to,
         )
         with pytest.raises(TimeoutError, match="timed out"):
             fanin_late.collective_rpc_late(
-                ex_to, "take_draft_token_ids", unique_reply_rank=0
+                ex_to, "take_draft_token_ids", timeout=1.0, unique_reply_rank=0
             )
         assert [list(r) for r, _, _ in fanin_late._st(ex_to)["pending"]] == [[1], [0]]
         fanin_late.drain_on_idle(SimpleNamespace(model_executor=ex_to))
         assert not fanin_late._st(ex_to)["pending"]
+        # Entry 0 kept its own 30s budget rather than being poisoned by entry 1's 1s.
+        assert t1.timeouts[-1] is not None and t1.timeouts[-1] > 20.0
         assert (
             fanin_late.collective_rpc_late(
                 ex_to, "take_draft_token_ids", unique_reply_rank=0
@@ -691,3 +737,39 @@ class TestFaninLate:
             == "fresh-reply"
         )
         assert t0.reads == 3 and t1.reads == 2
+
+        # 3. Aggregated call (output_rank is None) hitting FT drain failure drains
+        # all ranks 0..W-1; if a rank times out during salvage, RuntimeError still
+        # propagates, already-collected KV outputs are deferred, and the timed-out
+        # rank stays tracked in st["pending"].
+        agg_all = _FakeAgg()
+        kv_late2 = KVConnectorOutput()
+        kv_r0 = KVConnectorOutput()
+        ex_all, (a0, a1) = _make_ex(
+            [
+                [(ok, "r0-step1"), (ok, SimpleNamespace(kv_connector_output=kv_r0))],
+                [(fail_kv, kv_late2), TimeoutError("slow-salvage"), (ok, "r1-step2")],
+            ],
+            ft=True,
+            kv_agg=agg_all,
+        )
+        fanin_late.collective_rpc_late(
+            ex_all,
+            "execute_model",
+            args=(sched_out,),
+            unique_reply_rank=0,
+            kv_output_aggregator=agg_all,
+        )
+        with pytest.raises(RuntimeError, match="One or more workers failed"):
+            fanin_late.collective_rpc_late(
+                ex_all,
+                "execute_model",
+                args=(sched_out,),
+                unique_reply_rank=0,
+                kv_output_aggregator=agg_all,
+            )
+        assert agg_all.ft_deferred == [[kv_late2], [kv_r0]]
+        assert [list(r) for r, _, _ in fanin_late._st(ex_all)["pending"]] == [[1]]
+        fanin_late.drain_on_idle(SimpleNamespace(model_executor=ex_all))
+        assert not fanin_late._st(ex_all)["pending"]
+        assert a0.reads == 2 and a1.reads == 3

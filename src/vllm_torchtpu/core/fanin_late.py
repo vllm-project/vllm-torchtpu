@@ -186,12 +186,7 @@ def _salvage_after_drain_failure(
     salvage: list[Any] = []
     while st["pending"]:
         ranks, _, partial = st["pending"][0]
-        pending_deadlines = [
-            p["deadline"] for _, _, p in st["pending"] if p.get("deadline") is not None
-        ]
-        eff_deadline = _min_deadline(
-            deadline, min(pending_deadlines) if pending_deadlines else None
-        )
+        eff_deadline = _min_deadline(deadline, partial.get("deadline"))
         while ranks:
             r = ranks[0]
             try:
@@ -231,12 +226,7 @@ def drain_pending(
     t0 = time.perf_counter_ns()
     while st["pending"]:
         ranks, keep, partial = st["pending"][0]
-        pending_deadlines = [
-            p["deadline"] for _, _, p in st["pending"] if p.get("deadline") is not None
-        ]
-        eff_deadline = _min_deadline(
-            deadline, min(pending_deadlines) if pending_deadlines else None
-        )
+        eff_deadline = _min_deadline(deadline, partial.get("deadline"))
         drained_resps: list[Any] = partial["resps"]
         entry_carry: list[Any] = partial["carry"]
         while ranks:
@@ -328,8 +318,11 @@ def collective_rpc_late(
             try:
                 drain_pending(executor, method=method, deadline=deadline)
             except TimeoutError:
+                discard_deadline = (
+                    None if timeout is None else time.monotonic() + timeout
+                )
                 st["pending"].append(
-                    _make_pending_entry(expected_ranks, False, deadline)
+                    _make_pending_entry(expected_ranks, False, discard_deadline)
                 )
                 raise
             except RuntimeError:
@@ -487,10 +480,10 @@ def engaged(executor: Any) -> str:
 
 def engage_on_engine_init(engine: Any) -> None:
     """Engage late fan-in once ``EngineCoreProc.__init__`` populates aggregators."""
-    ex = getattr(engine, "model_executor", None)
-    if ex is None or not hasattr(ex, "_fanin_late_active"):
-        return
-    if not enabled(ex.vllm_config):
+    from vllm_torchtpu.executors.tpu_multiproc_executor import TpuMultiprocExecutor
+
+    ex = engine.model_executor
+    if not isinstance(ex, TpuMultiprocExecutor) or not enabled(ex.vllm_config):
         return
     why = engaged(ex)
     if why:
