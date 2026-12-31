@@ -16,7 +16,7 @@ import contextlib
 import copy
 import inspect
 import weakref
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -1562,6 +1562,7 @@ class TestAttentionMetadataBuilder:
         runner._unfenced_h2d_sources = []
         runner._free_h2d_sources = {}
         runner._registered_h2d_sources = set()
+        runner._staged_walks = OrderedDict()
 
         block_tables = []
         for gid in range(num_groups):
@@ -1796,6 +1797,7 @@ class TestCompactMambaSlotPool:
         runner._unfenced_h2d_sources = []
         runner._free_h2d_sources = {}
         runner._registered_h2d_sources = set()
+        runner._staged_walks = OrderedDict()
         runner.input_batch = MagicMock()
         # Bind the real methods.
         runner._init_mamba_slot_pool = TPUModelRunner._init_mamba_slot_pool.__get__(
@@ -2598,6 +2600,7 @@ class TestUnifiedReadOffsetMigration:
         runner._pending_mamba_state_copies = []
         runner._unfenced_h2d_sources = []
         runner._registered_h2d_sources = set()
+        runner._staged_walks = OrderedDict()
         raw = torch.zeros(16, 2)
         runner._mamba_copy_plan = [(0, [raw])]
         runner.input_batch = MagicMock()
@@ -2946,6 +2949,7 @@ def _dummy_run_stand_in(monkeypatch, forward_model):
         _fenced_h2d_sources=[],
         _free_h2d_sources={},
         _registered_h2d_sources=set(),
+        _staged_walks=OrderedDict(),
         _token_padding_state=None,
         pcp_manager=None,
         sequence_layout_planner=SimpleNamespace(
@@ -3008,6 +3012,7 @@ class TestInputStagingFence:
             _fenced_h2d_sources=[],
             _free_h2d_sources={},
             _registered_h2d_sources=set(),
+            _staged_walks=OrderedDict(),
         )
         TPUModelRunner._record_input_staging_fence(runner)
         fence = runner._input_staging_fence
@@ -3043,6 +3048,7 @@ class TestInputStagingFence:
             _fenced_h2d_sources=[],
             _free_h2d_sources={},
             _registered_h2d_sources=set(),
+            _staged_walks=OrderedDict(),
         )
         target_buf = zeros_h2d_source(runner, 4).fill_(1)
         assert id(target_buf) in runner._registered_h2d_sources
@@ -3123,6 +3129,7 @@ class TestInputStagingFence:
             _fenced_h2d_sources=[],
             _free_h2d_sources={},
             _registered_h2d_sources=set(),
+            _staged_walks=OrderedDict(),
         )
         # Step 1: allocate and recycle 2 buffers (reaching max_buffers=2).
         b1 = zeros_h2d_source(runner, 4, max_buffers=2)
