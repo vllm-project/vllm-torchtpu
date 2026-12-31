@@ -646,6 +646,17 @@ def expert_ffn_int8(
     return acc2, None
 
 
+def _signal_all(sem, ep):
+    """One signal on `sem` to every shard, this one included."""
+    for i in range(ep):
+        pl.semaphore_signal(
+            sem,
+            inc=1,
+            device_id=(jnp.int32(i),),
+            device_id_type=pl.DeviceIdType.MESH,
+        )
+
+
 def _all_pairs_barrier(ep):
     """Barrier over every shard: transport peers are not only neighbours.
 
@@ -655,25 +666,44 @@ def _all_pairs_barrier(ep):
     first-phase wait of call N.
     """
     barrier_sem = pltpu.get_barrier_semaphore()
-    for i in range(ep):
-        pl.semaphore_signal(
-            barrier_sem,
-            inc=1,
-            device_id=(jnp.int32(i),),
-            device_id_type=pl.DeviceIdType.MESH,
-        )
+    _signal_all(barrier_sem, ep)
     pl.semaphore_wait(barrier_sem, ep)
 
     @functools.partial(pl.run_scoped, second=pltpu.SemaphoreType.REGULAR)
     def _(second):
-        for i in range(ep):
-            pl.semaphore_signal(
-                second,
-                inc=1,
-                device_id=(jnp.int32(i),),
-                device_id_type=pl.DeviceIdType.MESH,
-            )
+        _signal_all(second, ep)
         pl.semaphore_wait(second, ep)
+
+
+class _EntryBarrier:
+    """`_all_pairs_barrier`'s two phases, split around the work they guard.
+
+    A shard may write into a peer only once every shard has entered the
+    call, which is what the first phase's wait says. The second phase keeps
+    this shard from entering the NEXT call -- and signalling a slower
+    shard's first phase -- before every shard has finished its own first
+    wait, so it is owed only before the kernel returns. So the signals go
+    out at entry, the first wait sits after the call's head (index windows,
+    first input rows) and before the first remote copy, and the second wait
+    at the very end: the barrier's round trips overlap the call's local work
+    instead of preceding it.
+    """
+
+    def __init__(self, ep, second):
+        self.ep = ep
+        self.first = pltpu.get_barrier_semaphore()
+        self.second = second
+
+    def arrive(self):
+        _signal_all(self.first, self.ep)
+
+    def open_remote(self):
+        """Wait until every shard has entered; release the second phase."""
+        pl.semaphore_wait(self.first, self.ep)
+        _signal_all(self.second, self.ep)
+
+    def leave(self):
+        pl.semaphore_wait(self.second, self.ep)
 
 
 def _slot_copy(src, vm, sems, slot):
@@ -1227,6 +1257,7 @@ def _build_fused_ep_moe_kernel(
             # Never cp_sem: its start+wait users must not consume these.
             mehop_sem = next(it)
             mehop_scl_sem = next(it)
+        barrier = _EntryBarrier(ep, next(it))
 
         me = rank_sm[0, 0]
 
@@ -1315,8 +1346,9 @@ def _build_fused_ep_moe_kernel(
                 def _(b=b):
                     weight_starts(visit_sm[b], b)
 
+        # No remote copy or remote signal may issue before barrier.open_remote().
+        barrier.arrive()
         prologue()
-        _all_pairs_barrier(ep)
 
         def _start_next_gate_up(visit_i, slot, last_tile):
             """`() -> ()`: start the NEXT expert's gate/up slab, called from
@@ -2337,6 +2369,11 @@ def _build_fused_ep_moe_kernel(
                     jnp.int32(0),
                 )
 
+        # Before the visit loop's first remote copy, and early enough that the
+        # second phase does not hold an idle shard until a busy one has
+        # computed its first tile.
+        barrier.open_remote()
+
         def push_expert(e):
             """Push expert e's remote regions and hop its own-dest region."""
             # Remote pushes go per (expert, dest) at true length; run starts
@@ -2456,6 +2493,7 @@ def _build_fused_ep_moe_kernel(
                     lax.rem(carry_end[0], jnp.int32(2)),
                 )
 
+        barrier.leave()
         if tail_barrier:
             _all_pairs_barrier(ep)
 
@@ -2528,6 +2566,7 @@ def _build_fused_ep_moe_kernel(
                 pltpu.SemaphoreType.DMA,  # mehop_scl_sem
             ]
         )
+        + [pltpu.SemaphoreType.REGULAR]  # the entry barrier's second phase
     )
     # The staging buffer and the two weight slabs are always operands; the
     # activation row scale, the two weight scale tables and the two bias
