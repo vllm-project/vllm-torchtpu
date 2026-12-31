@@ -20,8 +20,8 @@ import types
 from functools import wraps
 
 from vllm.utils.math_utils import cdiv
-from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
 
+from vllm_torchtpu.core.kv_cache_compat import is_full_attention_entry, is_mamba_entry
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -47,10 +47,9 @@ def token_groups(kv_cache_config, draft: types.ModuleType | None) -> list[int] |
     draft_ids = set(draft.draft_group_ids(kv_cache_config)) if draft else set()
     groups = []
     for gid, group in enumerate(kv_cache_config.kv_cache_groups):
-        spec = group.kv_cache_spec
-        if not spec.prefix_cacheable or isinstance(spec, MambaSpec):
+        if not group.prefix_cacheable or is_mamba_entry(group):
             continue
-        if not isinstance(spec, FullAttentionSpec):
+        if not is_full_attention_entry(group):
             return None
         if gid not in draft_ids:
             groups.append(gid)
@@ -94,7 +93,7 @@ def divergent_local_hit(
     if max_length <= 0:
         return manager.empty_kv_cache_blocks, 0, 0, False
     computed, per_group = coordinator.find_longest_cache_hit_per_group(
-        request.block_hashes, max_length
+        request.block_hashes, max_length, request.num_tokens
     )
     hit = min(per_group[gid] for gid in groups)
     if hit <= 0:
@@ -102,17 +101,15 @@ def divergent_local_hit(
     diverged = any(
         per_group[gid] != hit
         for gid, group in enumerate(config.kv_cache_groups)
-        if group.kv_cache_spec.prefix_cacheable
-        and isinstance(group.kv_cache_spec, MambaSpec)
+        if group.prefix_cacheable and is_mamba_entry(group)
     )
     blocks = []
     managers = coordinator.single_type_managers
     for gid, group in enumerate(config.kv_cache_groups):
         group_blocks = list(computed[gid])
-        spec = group.kv_cache_spec
-        if not spec.prefix_cacheable:
+        if not group.prefix_cacheable:
             group_blocks = []
-        elif isinstance(spec, MambaSpec):
+        elif is_mamba_entry(group):
             if diverged:
                 # Every state group, or none: the connector load supplies them.
                 group_blocks = []

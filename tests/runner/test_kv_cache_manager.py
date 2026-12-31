@@ -1397,11 +1397,11 @@ class TestKVCacheManager:
             assert entry.spec.page_size_padded == 203776
 
     @pytest.mark.parametrize(
-        "retention_mode, expected_spec_cls",
+        "retention_mode, expected_manager_cls",
         [
-            (OFF, MambaSpec),
-            (OWN, RetainedCheckpointMambaSpec),
-            (OWN_AND_HIT, RetainedCheckpointMambaSpec),
+            (OFF, MambaManager),
+            (OWN, RetainedCheckpointMambaManager),
+            (OWN_AND_HIT, RetainedCheckpointMambaManager),
         ],
         ids=["retention_off", "retention_own", "retention_own_and_hit"],
     )
@@ -1421,18 +1421,19 @@ class TestKVCacheManager:
         mock_get_layers,
         monkeypatch,
         retention_mode,
-        expected_spec_cls,
+        expected_manager_cls,
     ):
-        """Align-mode MambaBase layers reach vLLM as RetainedCheckpointMambaSpec
-        when mamba_checkpoint_retention is turned on, and stay MambaSpec when off."""
+        """Prefix-caching MambaBase layers reach vLLM with
+        RetainedCheckpointMambaManager when mamba_checkpoint_retention is
+        turned on, and stay MambaManager when off."""
         turn_on(monkeypatch, mamba_checkpoint_retention=retention_mode)
-        self.runner.cache_config.mamba_cache_mode = "align"
+        self.runner.cache_config.enable_prefix_caching = True
 
         class _DummyAlignGdn(DummyGdn):
-            def get_kv_cache_spec(self, vllm_config):
-                return dataclasses.replace(
-                    super().get_kv_cache_spec(vllm_config),
-                    mamba_cache_mode="align",
+            def get_kv_cache_config(self, vllm_config):
+                return MambaManager.layer_config(
+                    self._state_spec(vllm_config),
+                    enable_prefix_caching=True,
                 )
 
         mock_attn = _attention_layer_mock()
@@ -1445,13 +1446,14 @@ class TestKVCacheManager:
         layers.update({f"mamba_{i}": _DummyAlignGdn() for i in range(3)})
         mock_get_layers.return_value = layers
 
-        kv_cache_specs = self.runner.get_kv_cache_spec()
+        entries = self.runner.get_kv_cache_spec()
 
-        assert type(kv_cache_specs["attn_0"]) is FullAttentionSpec
+        assert _is_full_attention(entries["attn_0"])
         for i in range(3):
-            spec = kv_cache_specs[f"mamba_{i}"]
-            assert type(spec) is expected_spec_cls
-            assert spec.page_size_padded == 203776
+            entry = entries[f"mamba_{i}"]
+            assert entry.manager_cls is expected_manager_cls
+            assert type(entry.spec) is MambaSpec
+            assert entry.spec.page_size_padded == 203776
 
     @patch.object(
         ModelConfig, "is_attention_free", new_callable=PropertyMock, return_value=True

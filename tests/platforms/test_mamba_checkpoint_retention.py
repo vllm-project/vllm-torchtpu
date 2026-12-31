@@ -20,44 +20,42 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
-import vllm.platforms
 from mamba_manager_test_utils import Geometry, make_kv_cache_manager, make_request
 from model_features_test_utils import turn_on
 from vllm.utils.hashing import sha256
-from vllm.v1 import kv_cache_spec_registry
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_coordinator import KVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import init_none_hash
-from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    MambaManager,
+    create_single_type_manager,
+    get_kv_cache_kind,
+)
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
+    KVCacheGroup,
+    KVCacheSpecKind,
     MambaSpec,
 )
-from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 from vllm.v1.request import Request
 
 from vllm_torchtpu import model_features, patch_registry
 from vllm_torchtpu.core import mamba_checkpoint_retention as mcr
-from vllm_torchtpu.core.runner_slot_mamba import RunnerSlotMambaSpec
-from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+from vllm_torchtpu.core.runner_slot_mamba import RunnerSlotMambaManager
 
 B = 16
 ATTN, STATE = 0, 1  # Group ids in make_kv_cache_manager.
 PROMPT = list(range(40))
 # Replay boundary of a 40-token prompt: (40 - 1) // 16 * 16 = 32.
 BOUNDARY = 32
-PLAIN = Geometry(
-    block=B, hash_block=B, spec_blocks=0, eagle=False, budget=512, retention=0
-)
+PLAIN = Geometry(block=B, hash_block=B, spec_blocks=0, budget=512, retention=0)
 GEOMETRIES = [
     PLAIN,
-    Geometry(
-        block=B, hash_block=B, spec_blocks=2, eagle=False, budget=512, retention=0
-    ),
-    Geometry(block=B, hash_block=B, spec_blocks=1, eagle=True, budget=512, retention=0),
+    Geometry(block=B, hash_block=B, spec_blocks=2, budget=512, retention=0),
+    Geometry(block=B, hash_block=B, spec_blocks=1, budget=512, retention=0),
 ]
 _PATCHED = ((KVCacheCoordinator, "free"), (KVCacheCoordinator, "pop_blocks_for_free"))
 
@@ -76,14 +74,6 @@ def _unpatch(monkeypatch):
 def _enable(monkeypatch, mode: str) -> None:
     _unpatch(monkeypatch)
     turn_on(monkeypatch, mamba_checkpoint_retention=mode)
-    # Prime vLLM's built-in spec registry before registering our custom spec so
-    # a fresh process / xdist worker does not leave built-in specs unregistered.
-    KVCacheSpecRegistry.get_manager_class(
-        FullAttentionSpec(
-            block_size=B, num_kv_heads=1, head_size=1, dtype=torch.float32
-        )
-    )
-    mcr.register_retained_checkpoint_mamba_spec()
     mcr.patch_mamba_checkpoint_free_order()
 
 
@@ -99,7 +89,7 @@ def own_and_hit(monkeypatch):
 
 def _manager(geometry: Geometry = PLAIN) -> KVCacheManager:
     manager = make_kv_cache_manager(
-        geometry, num_blocks=96, mamba_spec_cls=mcr.RetainedCheckpointMambaSpec
+        geometry, num_blocks=96, mamba_manager_cls=mcr.RetainedCheckpointMambaManager
     )
     assert isinstance(_state(manager), mcr.RetainedCheckpointMambaManager)
     return manager
@@ -210,7 +200,6 @@ def test_nonzero_retention_interval_pins_nothing(monkeypatch, mode, retention):
         block=B,
         hash_block=B,
         spec_blocks=0,
-        eagle=False,
         budget=512,
         retention=retention,
     )
@@ -226,10 +215,13 @@ def test_nonzero_retention_interval_pins_nothing(monkeypatch, mode, retention):
 
 def test_pop_for_free_matches_free_order(own):
     freed, popped = _manager(), _manager()
-    for manager in (freed, popped):
-        _run(manager, _request("r", PROMPT), num_decode=5)
-    freed.free(_request("r", PROMPT))
-    popped.block_pool.free_blocks(reversed(popped.coordinator.pop_blocks_for_free("r")))
+    freed_req, popped_req = _request("r", PROMPT), _request("r", PROMPT)
+    _run(freed, freed_req, num_decode=5)
+    _run(popped, popped_req, num_decode=5)
+    freed.free(freed_req)
+    popped.block_pool.free_blocks(
+        reversed(popped.coordinator.pop_blocks_for_free(popped_req))
+    )
     assert _free_queue_ids(freed) == _free_queue_ids(popped)
 
 
@@ -247,25 +239,25 @@ def test_groups_with_different_block_sizes_free_by_block_end(own):
     """Attention groups with 16- and 32-token blocks interleave by the token
     each block ends at, so the common hit shrinks evenly from the tail."""
     init_none_hash(sha256)
-    small = FullAttentionSpec(
-        block_size=B, num_kv_heads=1, head_size=1, dtype=torch.float32
+    small = FullAttentionManager.layer_config(
+        AttentionSpec(block_size=B, num_kv_heads=1, head_size=1, dtype=torch.float32)
     )
-    large = FullAttentionSpec(
-        block_size=2 * B, num_kv_heads=1, head_size=2, dtype=torch.float32
+    large = FullAttentionManager.layer_config(
+        AttentionSpec(
+            block_size=2 * B, num_kv_heads=1, head_size=2, dtype=torch.float32
+        )
     )
-    state = mcr.RetainedCheckpointMambaSpec(
-        block_size=2 * B,
-        shapes=((1,),),
-        dtypes=(torch.float32,),
-        mamba_cache_mode="align",
+    state = mcr.RetainedCheckpointMambaManager.layer_config(
+        MambaSpec(block_size=2 * B, shapes=((1,),), dtypes=(torch.float32,)),
+        enable_prefix_caching=True,
     )
     config = KVCacheConfig(
         num_blocks=96,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(["state"], state),
-            KVCacheGroupSpec(["small"], small),
-            KVCacheGroupSpec(["large"], large),
+            KVCacheGroup.from_layers({"state": state}),
+            KVCacheGroup.from_layers({"small": small}),
+            KVCacheGroup.from_layers({"large": large}),
         ],
         prefix_cache_retention_interval=0,
     )
@@ -322,45 +314,56 @@ def test_unpinned_hashed_state_blocks_leave_after_attention(own):
 
 
 def test_spec_swap_follows_the_feature(monkeypatch):
-    align = MambaSpec(
-        block_size=B, shapes=((1,),), dtypes=(torch.float32,), mamba_cache_mode="align"
-    )
-    none = MambaSpec(block_size=B, shapes=((1,),), dtypes=(torch.float32,))
-    runner_slot = RunnerSlotMambaSpec(
-        block_size=B, shapes=((1,),), dtypes=(torch.float32,)
-    )
+    base = MambaSpec(block_size=B, shapes=((1,),), dtypes=(torch.float32,))
+    align = MambaManager.layer_config(base, enable_prefix_caching=True)
+    none = MambaManager.layer_config(base, enable_prefix_caching=False)
+    runner_slot = RunnerSlotMambaManager.layer_config(base)
     assert mcr.maybe_retained_checkpoint_mamba_spec(align) is align
 
     turn_on(monkeypatch, mamba_checkpoint_retention=mcr.OWN)
     swapped = mcr.maybe_retained_checkpoint_mamba_spec(align)
-    assert type(swapped) is mcr.RetainedCheckpointMambaSpec
-    assert swapped.page_size_bytes == align.page_size_bytes
+    assert swapped.manager_cls is mcr.RetainedCheckpointMambaManager
+    assert swapped.spec.page_size_bytes == align.spec.page_size_bytes
     assert mcr.maybe_retained_checkpoint_mamba_spec(none) is none
     assert mcr.maybe_retained_checkpoint_mamba_spec(runner_slot) is runner_slot
 
 
-def test_platform_hook_registers_retained_checkpoint_spec(monkeypatch):
-    """First manager lookup invokes TpuPlatform.register_custom_kv_cache_specs
-    and maps RetainedCheckpointMambaSpec to RetainedCheckpointMambaManager."""
-    monkeypatch.setattr(kv_cache_spec_registry, "_REGISTRY_KVCACHESPEC_LIST", {})
-    monkeypatch.setattr(kv_cache_spec_registry, "_REGISTRY_ROLE_MANAGERS", {})
-    monkeypatch.setattr(vllm.platforms, "_current_platform", TpuPlatform)
-    hook = MagicMock(wraps=TpuPlatform.register_custom_kv_cache_specs)
-    monkeypatch.setattr(TpuPlatform, "register_custom_kv_cache_specs", hook)
-
-    align = MambaSpec(
-        block_size=B, shapes=((1,),), dtypes=(torch.float32,), mamba_cache_mode="align"
-    )
-    retained = mcr.RetainedCheckpointMambaSpec(
-        block_size=B, shapes=((1,),), dtypes=(torch.float32,), mamba_cache_mode="align"
-    )
+def test_layer_config_creates_retained_checkpoint_manager(monkeypatch):
+    """A swapped layer config builds RetainedCheckpointMambaManager and keeps
+    KVCacheSpecKind.MAMBA, while unswapped layers stay MambaManager."""
+    turn_on(monkeypatch, mamba_checkpoint_retention=mcr.OWN)
+    base = MambaSpec(block_size=B, shapes=((1,),), dtypes=(torch.float32,))
+    align = MambaManager.layer_config(base, enable_prefix_caching=True)
+    retained = mcr.maybe_retained_checkpoint_mamba_spec(align)
+    align_group = KVCacheGroup.from_layers({"m": align})
+    retained_group = KVCacheGroup.from_layers({"m": retained})
     assert (
-        KVCacheSpecRegistry.get_manager_class(retained)
-        is mcr.RetainedCheckpointMambaManager
+        get_kv_cache_kind(retained_group.manager_config, retained_group.distinct_specs)
+        is KVCacheSpecKind.MAMBA
     )
-    hook.assert_called_once()
-    assert KVCacheSpecRegistry.get_uniform_type_base_spec(retained) is MambaSpec
-    assert KVCacheSpecRegistry.get_manager_class(align) is MambaManager
+    pool = BlockPool(num_gpu_blocks=16, enable_caching=True, hash_block_size=B)
+    retained_mgr = create_single_type_manager(
+        retained_group,
+        max_in_flight_tokens=64,
+        max_model_len=256,
+        block_pool=pool,
+        kv_cache_group_id=0,
+        scheduler_block_size=B,
+        dcp_world_size=1,
+        enable_caching=True,
+    )
+    align_mgr = create_single_type_manager(
+        align_group,
+        max_in_flight_tokens=64,
+        max_model_len=256,
+        block_pool=pool,
+        kv_cache_group_id=0,
+        scheduler_block_size=B,
+        dcp_world_size=1,
+        enable_caching=True,
+    )
+    assert type(retained_mgr) is mcr.RetainedCheckpointMambaManager
+    assert type(align_mgr) is MambaManager
 
 
 def test_free_order_patch_is_inert_when_off(monkeypatch):
@@ -381,7 +384,7 @@ def test_free_order_patch_is_inert_when_off(monkeypatch):
     assert manager.block_pool.get_num_free_blocks() == free_before
     r2 = _request("r2", PROMPT + [99])
     _run(manager, r2, num_decode=1)
-    blocks = manager.coordinator.pop_blocks_for_free("r2")
+    blocks = manager.coordinator.pop_blocks_for_free(r2)
     assert blocks
     manager.block_pool.free_blocks(reversed(blocks))
     assert manager.block_pool.get_num_free_blocks() == free_before
@@ -591,7 +594,7 @@ def test_pinned_checkpoints_leave_older_boundary_first(monkeypatch, mode, use_po
         assert {b.block_id for b in pinned} == {resumed.block_id, own.block_id}
         pinned.sort(key=lambda b: -b.block_hash_num_tokens)
     if use_pop:
-        blocks = manager.coordinator.pop_blocks_for_free("turn2")
+        blocks = manager.coordinator.pop_blocks_for_free(turn)
         manager.block_pool.free_blocks(reversed(blocks))
     else:
         manager.free(turn)
