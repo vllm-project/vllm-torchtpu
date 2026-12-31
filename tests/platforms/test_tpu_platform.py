@@ -1168,8 +1168,18 @@ class TestTpuPlatform:
         )
         TpuPlatform.check_and_update_config(vllm_config)
 
-        # Reject the extra connector for an architecture it was not registered for.
+        # Reject the extra connector for an architecture it was not registered
+        # for before resolve_kv_cache_layout() imports its module.
+        unimportable_name = "_TestUnimportableModelOwnedKVConnector"
+        connector_names.register_supported_tpu_kv_connector(
+            unimportable_name,
+            "TestSupportedArch",
+            module_path="nonexistent.module.must_not_be_imported",
+        )
         vllm_config.model_config.architectures = ["OtherArch"]
+        vllm_config.kv_transfer_config = KVTransferConfig(
+            kv_connector=unimportable_name, kv_role="kv_both"
+        )
         with pytest.raises(ValueError, match="not supported for architectures"):
             TpuPlatform.check_and_update_config(vllm_config)
 
@@ -1178,7 +1188,9 @@ class TestTpuPlatform:
             kv_connector="TPUMultiConnector",
             kv_role="kv_both",
             kv_connector_extra_config={
-                "connectors": [{"kv_connector": custom_name, "kv_role": "kv_both"}]
+                "connectors": [
+                    {"kv_connector": unimportable_name, "kv_role": "kv_both"}
+                ]
             },
         )
         with pytest.raises(ValueError, match="not supported for architectures"):
