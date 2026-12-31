@@ -289,6 +289,25 @@ KNOBS: dict[str, Knob] = {
                 "256:xla_tpu_preferred_prefetch_overrides=overrides{hlo_operand_filter{size_lte:3145728}"
                 "override_options{prefetch_eagerness:0.5}}"
             ),
+            # ... with conditionals flattened at 256-448 tokens too.
+            (
+                "32:xla_tpu_flatten_conditional_in_emitter=true;"
+                "48:xla_tpu_flatten_conditional_in_emitter=true+"
+                "xla_tpu_preferred_prefetch_overrides=overrides{hlo_operand_filter{size_lte:3145728}"
+                "override_options{prefetch_eagerness:0.5}};"
+                "64:xla_tpu_flatten_conditional_in_emitter=true+"
+                "xla_tpu_preferred_prefetch_overrides=overrides{hlo_operand_filter{size_lte:3145728}"
+                "override_options{prefetch_eagerness:0.5}};"
+                "96:xla_tpu_preferred_prefetch_overrides=overrides{hlo_operand_filter{size_lte:262144}"
+                "override_options{prefetch_eagerness:0.5}};"
+                "128:xla_tpu_flatten_conditional_in_emitter=true;"
+                "160:xla_tpu_flatten_conditional_in_emitter=true;"
+                "192:xla_tpu_flatten_conditional_in_emitter=true;"
+                "256:xla_tpu_flatten_conditional_in_emitter=true+"
+                "xla_tpu_preferred_prefetch_overrides=overrides{hlo_operand_filter{size_lte:3145728}"
+                "override_options{prefetch_eagerness:0.5}};"
+                "288-448:xla_tpu_flatten_conditional_in_emitter=true"
+            ),
         ),
     ),
     # gmm_decode_stream_fold compact levels per bucket

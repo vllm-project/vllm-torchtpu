@@ -2301,6 +2301,8 @@ PROFILES["agentx-disagg-decode-s18c2-v12-w3"] = _derive(
 #     1280 rows (320 tokens: nopicks1280);
 #   - per-layer kernels of up to 8192 bundles inlined at 192-224 and 288-448
 #     tokens (xla_dedup_min_bundles; code placement only, same bits).
+#   - conditionals flattened into the emitted code at 256-448 tokens
+#     (xla_bucket_options; code placement only, same bits).
 PROFILES["agentx-disagg-decode-s18c2-v12-w8"] = _derive(
     "agentx-disagg-decode-s18c2-v12-w3",
     {
@@ -2321,6 +2323,15 @@ PROFILES["agentx-disagg-decode-s18c2-v12-w8"] = _derive(
         # scores): code placement only, same bits.
         "xla_dedup_min_bundles": (
             D_DECODE_V12["xla_dedup_min_bundles"] + ";192-224:8192;288-448:8192"
+        ),
+        # Conditionals flattened into the emitted code at 256-448 tokens too
+        # (128-192 already are): the token-rows lax.cond's taken branch no
+        # longer waits for its own code to load; code placement only, same bits.
+        "xla_bucket_options": (
+            D_DECODE_V12["xla_bucket_options"].replace(
+                "256:", "256:xla_tpu_flatten_conditional_in_emitter=true+"
+            )
+            + ";288-448:xla_tpu_flatten_conditional_in_emitter=true"
         ),
     },
 )
