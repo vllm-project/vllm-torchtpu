@@ -328,7 +328,7 @@ class WriteBackScheduler:
         if self._compares_hashes and self.block_pool is not None:
             pool_blocks = self.block_pool.blocks
             for bid in blocks:
-                self.registered_hashes[bid] = pool_blocks[bid].block_hash
+                self.registered_hashes.setdefault(bid, pool_blocks[bid].block_hash)
         return True
 
     @property

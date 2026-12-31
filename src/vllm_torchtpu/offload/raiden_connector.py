@@ -872,6 +872,7 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         reads its free queue)."""
         if self.connector_scheduler is not None:
             self.connector_scheduler.bind_gpu_block_pool(gpu_block_pool)
+
     # -- worker-side hooks -------------------------------------------------
     def register_kv_caches(
         self, kv_caches: Mapping[str, torch.Tensor | list[torch.Tensor]]
