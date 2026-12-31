@@ -383,10 +383,10 @@ def v7x_env(monkeypatch) -> None:
             _model_config(),
             _vllm_cfg(),
             False,
-            "TPU_V6E",
+            "TPU_V5P",
             None,
             "on chip",
-            id="not-v7x",
+            id="unsupported-chip",
         ),
     ],
 )
@@ -419,6 +419,49 @@ def test_maybe_patch_is_gated(
     register_op.assert_not_called()
     assert len(patch_warnings) == (1 if warning else 0)
     assert warning is None or warning in patch_warnings[0]
+
+
+def test_maybe_patch_and_arm_support_v6e(monkeypatch, patch_warnings):
+    """TPU v6e is admitted and armed with v6e's VMEM capacity."""
+    monkeypatch.setattr(vllm_envs, "VLLM_BATCH_INVARIANT", False)
+    monkeypatch.setattr(
+        tpu_info, "get_chip_version", lambda: pltpu.ChipVersion.TPU_V6E
+    )
+    register_oot = mock.Mock()
+    register_op = mock.Mock()
+    monkeypatch.setattr(adapter, "register_rms_norm_oot", register_oot)
+    monkeypatch.setattr(adapter, "register_op", register_op)
+
+    assert (
+        gemma4_rmsnorm_patch.maybe_patch_gemma4_rmsnorm_fp8(
+            _model_config(), _vllm_cfg()
+        )
+        is None
+    )
+    register_oot.assert_called_once()
+    register_op.assert_called_once()
+    assert patch_warnings == []
+
+    captured_vmem: list[int] = []
+
+    def fake_arm(norm, proj, vmem_bytes):
+        captured_vmem.append(vmem_bytes)
+        return True
+
+    monkeypatch.setattr(adapter, "arm_norm_and_proj", fake_arm)
+    layer = Gemma4DecoderLayer.__new__(Gemma4DecoderLayer)
+    nn.Module.__init__(layer)
+    layer.pre_feedforward_layernorm = nn.Identity()  # type: ignore[assignment]
+    layer.mlp = SimpleNamespace(gate_up_proj=nn.Identity())  # type: ignore[assignment]
+    wrapper = nn.Module()
+    wrapper.layer = layer
+
+    armed = gemma4_rmsnorm_patch.arm_gemma4_rmsnorm_fp8(wrapper, _vllm_cfg())
+    expected_vmem = int(
+        pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_V6E, 1).vmem_capacity_bytes
+    )
+    assert armed == 1
+    assert captured_vmem == [expected_vmem]
 
 
 def test_arm_skips_replaced_forward(monkeypatch, patch_warnings, v7x_env):

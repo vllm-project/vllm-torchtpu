@@ -36,7 +36,36 @@ from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
 # at 64–128+ rows/rank (`512` tokens -13.2%, `1024` tokens -24.0%). 128 rows/rank
 # (`1024` at TP=8) matches the 128-row TPU tile / streaming-RS block size while
 # keeping smaller decode/chunk steps on all-reduce (or single-shot VMEM RS+AG).
-MIN_TOKENS_PER_RANK = 128
+_DEFAULT_MIN_TOKENS_PER_RANK = 128
+MIN_TOKENS_PER_RANK = _DEFAULT_MIN_TOKENS_PER_RANK
+# Measured on TPU v6e-8 (2D 4x2 torus, TP=8) with Gemma 4 31B:
+# XLA sequence parallelism regresses -3.7% to -9.4% E2E at T <= 2048 (extra
+# collective launches outweigh wire savings) and flips to +5.47% E2E at T=4096
+# (512 tokens/rank).
+MIN_TOKENS_PER_RANK_V6E = 512
+
+
+def _chip_version():
+    """Returns the current TPU ChipVersion, or None outside a TPU host."""
+    try:
+        from vllm_torchtpu import tpu_info
+
+        return tpu_info.get_chip_version()
+    except Exception:  # noqa: BLE001 - CPU-only test environments have no TPU
+        return None
+
+
+def min_tokens_per_rank() -> int:
+    """Chip-calibrated minimum tokens per TP rank for XLA sequence parallelism."""
+    if MIN_TOKENS_PER_RANK != _DEFAULT_MIN_TOKENS_PER_RANK:
+        return MIN_TOKENS_PER_RANK
+    chip = _chip_version()
+    if chip is not None:
+        import jax.experimental.pallas.tpu as pltpu
+
+        if chip == pltpu.ChipVersion.TPU_V6E:
+            return MIN_TOKENS_PER_RANK_V6E
+    return MIN_TOKENS_PER_RANK
 
 
 def validate_fp8_linear_for_sp(linear: LinearBase) -> VllmFp8LinearMethodTPU:
@@ -56,7 +85,7 @@ def use_sequence_parallel(num_tokens: int | torch.SymInt, tp_size: int) -> bool:
     return (
         shape_variants.can_branch_on_token_count()
         and num_tokens % tp_size == 0
-        and num_tokens // tp_size >= MIN_TOKENS_PER_RANK
+        and num_tokens // tp_size >= min_tokens_per_rank()
     )
 
 

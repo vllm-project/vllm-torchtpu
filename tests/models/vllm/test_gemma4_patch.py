@@ -1324,3 +1324,42 @@ def test_hier_rs_tp4_arms_streaming_without_oneshot_or_warning(
     assert state.streaming_collectives is not None
     assert state.oneshot_collectives is None
     warn.assert_not_called()
+
+
+def test_dense_sp_min_tokens_per_rank_calibrated_by_chip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """v6e gates XLA SP to 512 tokens/rank (T >= 4096 at TP=8); v7x keeps 128."""
+    monkeypatch.setattr(
+        dense_sequence_parallel.shape_variants,
+        "can_branch_on_token_count",
+        lambda: True,
+    )
+    monkeypatch.setattr(
+        dense_sequence_parallel,
+        "_chip_version",
+        lambda: pltpu.ChipVersion.TPU_V6E,
+    )
+    assert dense_sequence_parallel.min_tokens_per_rank() == 512
+    assert not dense_sequence_parallel.use_sequence_parallel(1024, 8)
+    assert not dense_sequence_parallel.use_sequence_parallel(2048, 8)
+    assert dense_sequence_parallel.use_sequence_parallel(4096, 8)
+
+    monkeypatch.setattr(
+        dense_sequence_parallel,
+        "_chip_version",
+        lambda: pltpu.ChipVersion.TPU_7X,
+    )
+    assert dense_sequence_parallel.min_tokens_per_rank() == 128
+    assert not dense_sequence_parallel.use_sequence_parallel(512, 8)
+    assert dense_sequence_parallel.use_sequence_parallel(1024, 8)
+
+    # Explicit monkeypatch override of MIN_TOKENS_PER_RANK still takes precedence.
+    monkeypatch.setattr(
+        dense_sequence_parallel,
+        "_chip_version",
+        lambda: pltpu.ChipVersion.TPU_V6E,
+    )
+    monkeypatch.setattr(dense_sequence_parallel, "MIN_TOKENS_PER_RANK", 8)
+    assert dense_sequence_parallel.min_tokens_per_rank() == 8
+    assert dense_sequence_parallel.use_sequence_parallel(64, 8)
