@@ -1564,3 +1564,122 @@ def test_in_graph_spec_get_cos_sin_device_routing_and_compile(
     )()
     assert torch.equal(c_cos, ref_cos)
     assert torch.equal(c_sin, ref_sin)
+
+
+def test_in_graph_buffers_avoid_scalar_fx_blowup_and_survive_apply() -> None:
+    """Compiled in-graph RoPE reads pre-materialized buffers (no full/stack/or)."""
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.layers.rotary_embedding import (
+        MRotaryEmbedding,
+        RotaryEmbedding,
+    )
+
+    cfg = _vllm_config(2048, in_graph=False)
+    with set_current_vllm_config(cfg):
+        ref_rope = RotaryEmbedding(
+            head_size=128,
+            rotary_dim=128,
+            max_position_embeddings=2048,
+            base=10000.0,
+            is_neox_style=True,
+            dtype=torch.bfloat16,
+        )
+        ref_mrope = MRotaryEmbedding(
+            head_size=128,
+            rotary_dim=128,
+            max_position_embeddings=2048,
+            base=10000.0,
+            is_neox_style=True,
+            dtype=torch.bfloat16,
+            mrope_section=[16, 24, 24],
+        )
+        cfg.additional_config[rope_in_graph_flag.KEY] = True
+        uut_rope = RotaryEmbedding(
+            head_size=128,
+            rotary_dim=128,
+            max_position_embeddings=2048,
+            base=10000.0,
+            is_neox_style=True,
+            dtype=torch.bfloat16,
+        )
+        uut_mrope = MRotaryEmbedding(
+            head_size=128,
+            rotary_dim=128,
+            max_position_embeddings=2048,
+            base=10000.0,
+            is_neox_style=True,
+            dtype=torch.bfloat16,
+            mrope_section=[16, 24, 24],
+        )
+
+    # .to(bfloat16) must keep inv_freq in fp32 and M-RoPE masks in bool, and
+    # .to("meta").to_empty(device="cpu") must re-materialize exact values.
+    uut_rope = uut_rope.to(dtype=torch.bfloat16)
+    inv_buf = getattr(uut_rope, f"{rope_in_graph._INV_FREQ_BUF_PREFIX}0")
+    assert inv_buf.dtype == torch.float32
+    expected_inv = inv_buf.clone()
+    uut_rope = uut_rope.to("meta").to_empty(device="cpu")
+    restored_inv = getattr(uut_rope, f"{rope_in_graph._INV_FREQ_BUF_PREFIX}0")
+    assert restored_inv.dtype == torch.float32
+    assert torch.equal(restored_inv, expected_inv)
+
+    uut_mrope = uut_mrope.to(dtype=torch.bfloat16).to("meta").to_empty(device="cpu")
+    h_mask = getattr(uut_mrope, rope_in_graph._MROPE_H_MASK_BUF)
+    w_mask = getattr(uut_mrope, rope_in_graph._MROPE_W_MASK_BUF)
+    assert h_mask.dtype == torch.bool and w_mask.dtype == torch.bool
+    assert int(h_mask.sum()) == 24 and int(w_mask.sum()) == 24
+
+    # Compiling a multi-layer RoPE forward emits zero `full` / `stack` nodes.
+    class _MultiLayerRope(nn.Module):
+        def __init__(self, rope: nn.Module, num_layers: int = 8) -> None:
+            super().__init__()
+            self.rope = rope
+            self.num_layers = num_layers
+
+        def forward(
+            self, positions: torch.Tensor, q: torch.Tensor, k: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            for _ in range(self.num_layers):
+                q, k = self.rope(positions, q, k)
+            return q, k
+
+    captured: list[str] = []
+
+    def _capture(gm: torch.fx.GraphModule, _inputs: Any) -> Any:
+        captured.extend(
+            str(n.target) for n in gm.graph.nodes if n.op == "call_function"
+        )
+        return gm.forward
+
+    pos = torch.arange(8, dtype=torch.int64)
+    q = torch.randn(8, 2 * 128, dtype=torch.bfloat16)
+    k = torch.randn(8, 2 * 128, dtype=torch.bfloat16)
+    ref_q, ref_k = _MultiLayerRope(ref_rope)(pos, q.clone(), k.clone())
+    torch._dynamo.reset()
+    out_q, out_k = torch.compile(
+        _MultiLayerRope(uut_rope), backend=_capture, fullgraph=True
+    )(pos, q.clone(), k.clone())
+    torch.testing.assert_close(out_q, ref_q, rtol=0, atol=1.6e-2)
+    torch.testing.assert_close(out_k, ref_k, rtol=0, atol=1.6e-2)
+    assert not any("full" in t or "stack" in t for t in captured), captured
+
+    # Compiled M-RoPE emits zero `full`, `stack`, or `or_` mask-loop nodes.
+    mrope_captured: list[str] = []
+
+    def _capture_mrope(gm: torch.fx.GraphModule, _inputs: Any) -> Any:
+        mrope_captured.extend(
+            str(n.target) for n in gm.graph.nodes if n.op == "call_function"
+        )
+        return gm.forward
+
+    mpos = torch.stack([pos, pos + 1, pos + 2], dim=0)
+    ref_mq, ref_mk = ref_mrope(mpos, q.clone(), k.clone())
+    torch._dynamo.reset()
+    out_mq, out_mk = torch.compile(
+        uut_mrope, backend=_capture_mrope, fullgraph=True
+    )(mpos, q.clone(), k.clone())
+    torch.testing.assert_close(out_mq, ref_mq, rtol=0, atol=1.6e-2)
+    torch.testing.assert_close(out_mk, ref_mk, rtol=0, atol=1.6e-2)
+    assert not any(
+        "full" in t or "stack" in t or "or_" in t for t in mrope_captured
+    ), mrope_captured

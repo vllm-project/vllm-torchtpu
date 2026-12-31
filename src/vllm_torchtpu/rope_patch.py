@@ -162,6 +162,7 @@ def patch_in_graph_rotary_embedding(
 
         rope._in_graph_spec = spec
         rope._in_graph_rope_device = cache_device
+        rope_in_graph.install_in_graph_buffers(module, spec, cache_device)
         bound = types.MethodType(rope_in_graph.in_graph_spec_forward, rope)
         rope.forward_native = bound
         rope.forward_oot = bound

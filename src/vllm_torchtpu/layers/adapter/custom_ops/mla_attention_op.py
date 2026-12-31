@@ -1631,7 +1631,10 @@ class VllmDeepseekScalingRotaryEmbedding(
         spec = self._in_graph_spec
         if spec is not None:
             cos_sin = rope_in_graph.eval_spec_cos_sin(
-                spec, pos, self.cos_sin_cache.dtype
+                spec,
+                pos,
+                self.cos_sin_cache.dtype,
+                inv_freq_tensors=rope_in_graph.module_inv_freq_tensors(self, spec),
             )
         else:
             cos_sin = self.cos_sin_cache.index_select(0, pos)
