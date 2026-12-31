@@ -21,10 +21,11 @@ from typing import Protocol, runtime_checkable
 
 import numpy as np
 import torch
-from torch_tpu._internal.stream.streams import TpuEvent
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
 from vllm.sequence import IntermediateTensors
+
+from vllm_torchtpu.utils import record_fence_event
 
 
 @dataclass
@@ -33,7 +34,7 @@ class _Chunk:
     request_indices: np.ndarray
     flags_cpu: torch.Tensor
     flags_device: torch.Tensor
-    ready_event: TpuEvent
+    ready_event: torch.Event
 
 
 def _token_nan_flags(
@@ -80,8 +81,7 @@ class KVSaveNanCheck:
     ) -> None:
         flags, hidden_shape = _token_nan_flags(hidden_states)
         flags_cpu = flags.to("cpu", non_blocking=True)
-        ready_event = TpuEvent()
-        ready_event.record()
+        ready_event = record_fence_event()
 
         if local_to_request_major_token_indices is None:
             # Identity mapping always matches hidden_shape[0].
