@@ -96,6 +96,28 @@ def project_in_row_chunks(
     return torch.cat([project(c) for c in x.chunk(chunks)], dim=0)
 
 
+def project_rows_into_one_buffer(
+    project: Callable[[torch.Tensor], torch.Tensor], x: torch.Tensor, chunks: int
+) -> torch.Tensor:
+    """`project(x)` for a row-wise `project` of an `x` that arrives in row
+    chunks (a row-chunked reduce seam's layer input): each of `chunks` row
+    chunks is projected and written into one output buffer in place, so its
+    projection can start once its rows are final. Unlike concatenating the
+    pieces (`project_in_row_chunks`), the writes fuse into the projections
+    and leave no copy of the whole output after them."""
+    if chunks == 1:
+        return project(x)
+    parts = x.chunk(chunks)
+    first = project(parts[0])
+    out = first.new_empty((x.shape[0], *first.shape[1:]))
+    out[: parts[0].shape[0]] = first
+    start = parts[0].shape[0]
+    for part in parts[1:]:
+        out[start : start + part.shape[0]] = project(part)
+        start += part.shape[0]
+    return out
+
+
 def all_reduce_rows_then(
     partial: jax.Array,
     axis_name: Any,

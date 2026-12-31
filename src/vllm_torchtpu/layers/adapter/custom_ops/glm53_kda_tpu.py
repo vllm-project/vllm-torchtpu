@@ -57,7 +57,10 @@ from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.model_executor.utils import replace_parameter
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 
-from vllm_torchtpu.distributed.row_chunked_all_reduce import project_in_row_chunks
+from vllm_torchtpu.distributed.row_chunked_all_reduce import (
+    project_in_row_chunks,
+    project_rows_into_one_buffer,
+)
 from vllm_torchtpu.gdn_pool_layout import (
     DEFAULT_POOLED_GDN_CONV_STATE_DTYPE,
     DEFAULT_POOLED_GDN_SSM_STATE_DTYPE,
@@ -558,7 +561,7 @@ class Glm53TpuKimiDeltaAttention(KimiGatedDeltaNetAttention):
         ``o_proj`` still run at the step's shapes, as in Kimi-K3.
         """
         del positions
-        projected = project_in_row_chunks(
+        projected = project_rows_into_one_buffer(
             self._project_in, hidden_states, in_row_chunks
         )
         if self.use_full_rank_gate:
@@ -582,7 +585,7 @@ class Glm53TpuKimiDeltaAttention(KimiGatedDeltaNetAttention):
             mixed_qkv, output_gate, f_a, beta = projected.split(split_sizes, dim=-1)[:4]
         else:
             mixed_qkv, beta, f_a = projected.split(split_sizes, dim=-1)[:3]
-            output_gate = project_in_row_chunks(
+            output_gate = project_rows_into_one_buffer(
                 lambda rows: self.g_b_proj(self.g_a_proj(rows)[0])[0],
                 hidden_states,
                 in_row_chunks,

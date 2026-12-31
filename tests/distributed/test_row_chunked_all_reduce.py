@@ -149,3 +149,21 @@ def test_project_in_row_chunks_matches_whole(chunks):
     torch.testing.assert_close(
         rc.project_in_row_chunks(project, x, chunks), project(x), rtol=0, atol=0
     )
+
+
+@pytest.mark.parametrize("rows, chunks", [(64, 1), (64, 2), (64, 8), (6, 4)])
+def test_project_rows_into_one_buffer_matches_whole(rows, chunks):
+    import torch
+
+    x = torch.randn(rows, 32, generator=torch.Generator().manual_seed(0))
+    weight = torch.randn(32, 16, generator=torch.Generator().manual_seed(1))
+
+    def project(part):
+        return part @ weight
+
+    torch.testing.assert_close(
+        rc.project_rows_into_one_buffer(project, x, chunks),
+        project(x),
+        rtol=0,
+        atol=0,
+    )
