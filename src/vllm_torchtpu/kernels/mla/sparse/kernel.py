@@ -448,8 +448,9 @@ def _attention_kernel(
     split_q: bool = False,
     lse_lane_dense: bool = False,
     turboquant: bool = False,
+    tq_rope_4bit: bool = False,
 ):
-    rope_scale = k_scale
+    rope_scale = 1.0 if tq_rope_4bit else k_scale
     _, nope_tokens_per_row = _nope_words_and_packing(
         turboquant=turboquant, sparsecore_layout=sparsecore_layout
     )
@@ -767,6 +768,7 @@ def _attention_kernel(
                 bkv_sz=bkv_sz,
                 rope_scale=rope_scale,
                 head_dim=head_dim,
+                rope_4bit=tq_rope_4bit,
             )
         bkv_nope = bkv_nope_ref[...]
         if sparsecore_layout:
@@ -980,6 +982,7 @@ def _attention_kernel(
                 sm_scale=sm_scale,
                 q_dtype=q_dtype,
                 o_dim=o_dim,
+                rope_4bit=tq_rope_4bit,
             )
         else:
             for batch_idx in range(batch_size):
@@ -1273,10 +1276,12 @@ def sparse_ragged_paged_attention(
                 "NOPE and ROPE caches must have matching page counts and page geometry"
             )
         rope_tokens_per_row = logical_page_size // rope_rows
-        if turboquant and rope_tokens_per_row != 4:
+        if turboquant and rope_tokens_per_row not in (4, 8):
             raise ValueError(
-                "TurboQuant sparse MLA requires 4 tokens per ROPE row (128 B/token)"
+                "TurboQuant sparse MLA requires 4 (128 B/token) or "
+                "8 (64 B/token, 4-bit RoPE) tokens per ROPE row"
             )
+        tq_rope_4bit = turboquant and rope_tokens_per_row == 8
         rope_words = (
             128 // rope_tokens_per_row if 128 % rope_tokens_per_row == 0 else -1
         )
@@ -1291,6 +1296,7 @@ def sparse_ragged_paged_attention(
             )
     else:
         rope_tokens_per_row = 4
+        tq_rope_4bit = False
         if (
             cache_kv_nope.dtype != jnp.uint8
             or cache_kv_nope.ndim != 4
@@ -1355,6 +1361,11 @@ def sparse_ragged_paged_attention(
         raise ValueError(
             f"topk ({topk}) must be a multiple of "
             f"{native_sc_gather.ROPE_PACKING} for sparsecore ROPE packing"
+        )
+    if tq_rope_4bit and topk % GATHER_ATOM_ROWS != 0:
+        raise ValueError(
+            f"topk ({topk}) must be a multiple of {GATHER_ATOM_ROWS} "
+            "for TurboQuant 4-bit RoPE packed8 gather"
         )
     if not sparsecore_layout or (topk_cap is not None and topk_cap >= topk):
         topk_cap = None
@@ -1471,6 +1482,7 @@ def sparse_ragged_paged_attention(
             q_pe=q_pe,
             lse_lane_dense=lse_lane_dense,
             turboquant=turboquant,
+            tq_rope_4bit=tq_rope_4bit,
         )
         if return_lse:
             q, lse = result
@@ -1572,6 +1584,7 @@ def sparse_attention_chunk(
     q_pe: jax.Array | None = None,
     lse_lane_dense: bool = False,
     turboquant: bool = False,
+    tq_rope_4bit: bool = False,
 ):
     """Gathers and attends query rows `[start_pos, min(end_pos, token_end))`.
 
@@ -1726,6 +1739,7 @@ def sparse_attention_chunk(
             split_q=split_q,
             lse_lane_dense=lse_lane_dense,
             turboquant=turboquant,
+            tq_rope_4bit=tq_rope_4bit,
         )
 
         scope_name = (
@@ -1735,7 +1749,7 @@ def sparse_attention_chunk(
         if capped_windows is not None:
             scope_name += f"-capw_{capped_windows}"
         if turboquant:
-            scope_name += "-tq"
+            scope_name += "-tq-rope4" if tq_rope_4bit else "-tq"
         num_prefetch = len(scalar_prefetches)
         kernel = jax.named_scope(scope_name)(
             pl.pallas_call(
@@ -1811,6 +1825,11 @@ def sparse_attention_chunk(
     # based on their lengths. For the sequences-segment below certain length,
     # we use a different kernel (dense attention and mask), for the rest of
     # sequences, we use this gather-and-attention kernel.
+    rope_out_packing = (
+        native_sc_gather.ROPE_PACKING_8
+        if tq_rope_4bit
+        else native_sc_gather.ROPE_PACKING
+    )
     if topk_cap is not None:
         # Window-major: window w of the chunk's top-k is rows [w*C, (w+1)*C)
         # of a [W*C, topk_cap] index array; window 0 is the plain `topk_cap`
@@ -1851,13 +1870,14 @@ def sparse_attention_chunk(
                 num_live_indices=num_live_capped,
                 live_multiple=kernel_batch_size * topk_cap,
                 nope_words=nope_words,
+                pack_rope_out=tq_rope_4bit,
             )
         )
         gathered_nope_buffer = gathered_nope_buffer.reshape(
             capped_windows * chunk_size, topk_cap // nope_tokens_per_row, 128
         )
         gathered_rope_buffer = gathered_rope_buffer.reshape(
-            capped_windows * chunk_size, topk_cap // native_sc_gather.ROPE_PACKING, 128
+            capped_windows * chunk_size, topk_cap // rope_out_packing, 128
         )
     elif sparsecore_layout:
         live_kwargs = {}
@@ -1884,6 +1904,7 @@ def sparse_attention_chunk(
                 serve_pipelined=sparsecore_gather_pipelined,
                 ring_slots=sparsecore_gather_ring_slots,
                 nope_words=nope_words,
+                pack_rope_out=tq_rope_4bit,
                 **live_kwargs,
             )
         )
@@ -1891,7 +1912,7 @@ def sparse_attention_chunk(
             chunk_size, topk // nope_tokens_per_row, 128
         )
         gathered_rope_buffer = gathered_rope_buffer.reshape(
-            chunk_size, topk // native_sc_gather.ROPE_PACKING, 128
+            chunk_size, topk // rope_out_packing, 128
         )
     else:
         assert indices is not None

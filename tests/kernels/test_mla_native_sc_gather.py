@@ -94,28 +94,40 @@ class NativeScGatherTest(absltest.TestCase):
         expected_rope = native_sc_cache_layout.pack_selected_rope_for_tc(
             flat_rope_u8[flat_indices]
         )
+        packed4_atoms = expected_rope.reshape(-1, 2, 8, 128)
+        expected_rope_packed8 = np.concatenate(
+            [packed4_atoms[:, 0, :, :64], packed4_atoms[:, 1, :, :64]], axis=-1
+        ).reshape(-1, 128)
 
-        for atoms, live_kwargs in (
-            (16, {}),
-            (1, dict(num_live_indices=jnp.int32(5 * topk), live_multiple=topk)),
-        ):
-            with self.subTest(atoms=atoms, live=bool(live_kwargs)):
-                _, gathered_rope = jax.block_until_ready(
-                    native_sc_gather.dsa_gather_native_sc(
-                        nope_i32,
-                        packed_rope_i32,
-                        jnp.asarray(flat_indices.reshape(query_tokens, topk)),
-                        out_size=count,
-                        atoms_per_batch=atoms,
-                        **live_kwargs,
+        for pack_rope_out in (False, True):
+            packing = (
+                native_sc_gather.ROPE_PACKING_8
+                if pack_rope_out
+                else native_sc_gather.ROPE_PACKING
+            )
+            ref_rope = expected_rope_packed8 if pack_rope_out else expected_rope
+            for atoms, live_kwargs in (
+                (16, {}),
+                (1, dict(num_live_indices=jnp.int32(5 * topk), live_multiple=topk)),
+            ):
+                with self.subTest(
+                    pack_rope_out=pack_rope_out, atoms=atoms, live=bool(live_kwargs)
+                ):
+                    _, gathered_rope = jax.block_until_ready(
+                        native_sc_gather.dsa_gather_native_sc(
+                            nope_i32,
+                            packed_rope_i32,
+                            jnp.asarray(flat_indices.reshape(query_tokens, topk)),
+                            out_size=count,
+                            atoms_per_batch=atoms,
+                            pack_rope_out=pack_rope_out,
+                            **live_kwargs,
+                        )
                     )
-                )
-                groups = (
-                    count if not live_kwargs else 5 * topk
-                ) // native_sc_gather.ROPE_PACKING
-                np.testing.assert_array_equal(
-                    np.asarray(gathered_rope)[:groups], expected_rope[:groups]
-                )
+                    groups = (count if not live_kwargs else 5 * topk) // packing
+                    np.testing.assert_array_equal(
+                        np.asarray(gathered_rope)[:groups], ref_rope[:groups]
+                    )
 
     def test_live_bounded_gather_is_byte_exact_on_live_rows(self):
         """The decode bucket (16 tokens x topk 2048) with a traced live count.
@@ -434,6 +446,37 @@ class NativeScGatherCpuTest(absltest.TestCase):
                 else:
                     self.assertIn("_overlap_rope_pipe", mlir_str)
                     self.assertNotIn("_ring4", mlir_str)
+
+        # Packed-8 RoPE output lowers cleanly on emit_pipeline with no AllocateBuffer.
+        def fn_pr8(n, r, i, live_idx):
+            return native_sc_gather.dsa_gather_native_sc(
+                n,
+                r,
+                i,
+                out_size=256 * 2048,
+                atoms_per_batch=16,
+                num_live_indices=live_idx,
+                live_multiple=16 * 512,
+                ring_slots=4,
+                pack_rope_out=True,
+            )
+
+        rope_64b = jax.ShapeDtypeStruct((128, 128), jnp.uint32)
+        with (
+            mock.patch.object(src_tpu_info, "get_tpu_info", return_value=info),
+            mock.patch.object(src_tpu_info, "is_tpu_device", return_value=True),
+            mock.patch.object(tpu_info, "get_tpu_info", return_value=info),
+            mock.patch.object(tpu_info, "is_tpu_device", return_value=True),
+            mock.patch.object(pltpu, "get_tpu_info", return_value=info),
+            pl.pallas_export_experimental(dynamic_shapes=False),
+        ):
+            exported = jax.export.export(jax.jit(fn_pr8), platforms=["tpu"])(
+                nope, rope_64b, idx, live
+            )
+            mlir_pr8 = str(exported.mlir_module())
+        self.assertNotIn("AllocateBuffer", mlir_pr8)
+        self.assertIn("_pr8", mlir_pr8)
+        self.assertIn("_overlap_rope_pipe", mlir_pr8)
 
     def test_ring_fallback_warns_and_rejects_non_16_lane_sc(self):
         """Verify 16-lane check and warning_once when ring falls back."""

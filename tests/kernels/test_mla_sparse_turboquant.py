@@ -56,16 +56,35 @@ def _rel_l2(a, b):
     return float(np.linalg.norm(af - bf) / (np.linalg.norm(bf) + 1e-12))
 
 
-def _build(rng, *, query_tokens, topk, cache_tokens=8192, k_scale=1.0):
+def _build(
+    rng,
+    *,
+    query_tokens,
+    topk,
+    cache_tokens=8192,
+    k_scale=1.0,
+    rope_4bit=False,
+    rope_outlier_mult=1.0,
+):
     pages = cache_tokens // PAGE_SIZE
     tables = tq.make_mla_latent_tables()
+    rope_tables = tq.make_mla_rope_tables() if rope_4bit else None
     outliers = 1 + 3 * (rng.random(NOPE_DIM) < 0.02)
     latent = jnp.asarray(
         rng.standard_normal((cache_tokens, NOPE_DIM)) * outliers, jnp.bfloat16
     )
-    k_pe = jnp.asarray(
-        rng.standard_normal((cache_tokens, ROPE_DIM)) / k_scale, jnp.float32
-    ).astype(jnp.float8_e4m3fn)
+    if rope_4bit:
+        rope_out = np.ones(ROPE_DIM, dtype=np.float32)
+        rope_out[:6] = rope_outlier_mult
+        k_pe = jnp.asarray(
+            rng.standard_normal((cache_tokens, ROPE_DIM)) * rope_out, jnp.bfloat16
+        )
+        rope_row_bytes = tq.MLA_TQ_ROPE4_ROW_BYTES
+    else:
+        k_pe = jnp.asarray(
+            rng.standard_normal((cache_tokens, ROPE_DIM)) / k_scale, jnp.float32
+        ).astype(jnp.float8_e4m3fn)
+        rope_row_bytes = ROPE_DIM + 2
     nope_spec = SparseMLAKVCacheSpec.create(
         KVCacheType.NOPE,
         KVCacheLayout.SPARSECORE,
@@ -74,11 +93,19 @@ def _build(rng, *, query_tokens, topk, cache_tokens=8192, k_scale=1.0):
         tq.MLA_TQ_NOPE_BYTES,
     )
     rope_spec = SparseMLAKVCacheSpec.create(
-        KVCacheType.ROPE, KVCacheLayout.SPARSECORE, pages, PAGE_SIZE, ROPE_DIM + 2
+        KVCacheType.ROPE,
+        KVCacheLayout.SPARSECORE,
+        pages,
+        PAGE_SIZE,
+        rope_row_bytes,
     )
     page_table = jnp.asarray(rng.permutation(pages).astype(np.int32))
     codes_swapped, rope_row = attention_interface._tq_pack_sparse_mla_latent(
-        latent, k_pe, tables
+        latent,
+        k_pe,
+        tables,
+        rope_tables=rope_tables,
+        rope_4bit=rope_4bit,
     )
     args = (
         jnp.zeros(nope_spec.shape, nope_spec.jax_dtype),
@@ -103,6 +130,7 @@ def _build(rng, *, query_tokens, topk, cache_tokens=8192, k_scale=1.0):
     )
     return dict(
         tables=tables,
+        rope_tables=rope_tables,
         latent=latent,
         k_pe=k_pe,
         rope_row=rope_row,
@@ -357,6 +385,7 @@ def test_check_turboquant_sparse_mla_config_and_specs(monkeypatch) -> None:
                 hf_text_config=SimpleNamespace(
                     index_topk=ov.get("index_topk", 2048),
                     kv_lora_rank=ov.get("kv_lora_rank", 512),
+                    qk_rope_head_dim=ov.get("qk_rope_head_dim", 64),
                 ),
             ),
             parallel_config=SimpleNamespace(
@@ -393,6 +422,7 @@ def test_check_turboquant_sparse_mla_config_and_specs(monkeypatch) -> None:
         (dict(cache_dtype="turboquant_k8v4"), "supports"),
         (dict(index_topk=None), "index_topk"),
         (dict(kv_lora_rank=256), "kv_lora_rank"),
+        (dict(qk_rope_head_dim=32), "qk_rope_head_dim"),
         (dict(pcp=2), "PCP"),
         (dict(skip_layers=["layers.0", "layers.5"]), "skip_layers"),
         (
@@ -419,20 +449,56 @@ def test_check_turboquant_sparse_mla_config_and_specs(monkeypatch) -> None:
     ]:
         with pytest.raises(NotImplementedError, match=match):
             check_turboquant_sparse_mla_config(_cfg(**bad_kw))
+
+    # Default TQ384 (TPU_TURBOQUANT_MLA_ROPE4=0): fp8 k_pe (128 B/tok), block_size % 32.
+    assert tpu_envs.TPU_TURBOQUANT_MLA_ROPE4 is False
+    check_turboquant_sparse_mla_config(_cfg(user_bs=True, block_size=96))
     with pytest.raises(ValueError, match="multiple of 32"):
         check_turboquant_sparse_mla_config(_cfg(user_bs=True, block_size=48))
-
-    nope_spec, rope_spec = PallasMLAttentionBackend.get_sparse_kv_cache_specs(
+    nope_spec_384, rope_spec_384 = PallasMLAttentionBackend.get_sparse_kv_cache_specs(
         3, 256, 576, "turboquant_4bit_nc"
     )
-    assert nope_spec.shape == (3, 128, 128)
-    assert rope_spec.shape == (3, 64, 128)
+    assert nope_spec_384.shape == (3, 128, 128)
+    assert rope_spec_384.shape == (3, 64, 128)
+    assert rope_spec_384.tokens_per_row == 4
     assert (
         PallasMLAttentionBackend.get_kv_cache_page_size_bytes(
             256, 1, 576, "turboquant_4bit_nc"
         )
         == (256 + 128) * 256
     )
+
+    # Opt-in TQ320 (TPU_TURBOQUANT_MLA_ROPE4=1): block_size must be 32 or % 64 == 0,
+    # index_topk must be a positive multiple of 64, and DCP > 1 is not supported yet.
+    monkeypatch.setattr(tpu_envs, "TPU_TURBOQUANT_MLA_ROPE4", True)
+    for ok_bs in (32, 64, 128, 256):
+        check_turboquant_sparse_mla_config(_cfg(user_bs=True, block_size=ok_bs))
+    for bad_bs in (16, 48, 96, 160):
+        with pytest.raises(ValueError, match="32 or a multiple of 64"):
+            check_turboquant_sparse_mla_config(_cfg(user_bs=True, block_size=bad_bs))
+    for bad_topk in (0, 32, 96):
+        with pytest.raises(ValueError, match="positive multiple of 64"):
+            check_turboquant_sparse_mla_config(_cfg(index_topk=bad_topk))
+    with pytest.raises(NotImplementedError, match="DCP"):
+        check_turboquant_sparse_mla_config(_cfg(dcp=2))
+    with pytest.raises(ValueError, match="8 tokens per ROPE row"):
+        PallasMLAttentionBackend.get_sparse_kv_cache_specs(
+            3, 96, 576, "turboquant_4bit_nc"
+        )
+
+    nope_spec, rope_spec = PallasMLAttentionBackend.get_sparse_kv_cache_specs(
+        3, 256, 576, "turboquant_4bit_nc"
+    )
+    assert nope_spec.shape == (3, 128, 128)
+    assert rope_spec.shape == (3, 32, 128)
+    assert rope_spec.tokens_per_row == 8
+    assert (
+        PallasMLAttentionBackend.get_kv_cache_page_size_bytes(
+            256, 1, 576, "turboquant_4bit_nc"
+        )
+        == (256 + 64) * 256
+    )
+    monkeypatch.setattr(tpu_envs, "TPU_TURBOQUANT_MLA_ROPE4", False)
     monkeypatch.setattr(tpu_envs, "TPU_SPARSE_MLA_NOPE_LAYOUT", "tensorcore")
     with pytest.raises(NotImplementedError, match="sparsecore"):
         PallasMLAttentionBackend.get_sparse_kv_cache_specs(
@@ -806,3 +872,339 @@ def test_sparse_mla_turboquant_dcp_matches_unsharded() -> None:
         np.testing.assert_allclose(
             merged, np.asarray(ref_out, np.float32), atol=2e-2, rtol=2e-2
         )
+
+
+def test_quantize_mla_rope_roundtrip_and_outliers() -> None:
+    """Verify TurboQuant 4-bit H_64 RoPE quantizer and 64 B/tok spec geometry."""
+    rng = np.random.default_rng(11)
+    rope_out = np.ones(ROPE_DIM, dtype=np.float32)
+    rope_out[:6] = 8.0
+    k_pe = jnp.asarray(rng.standard_normal((128, ROPE_DIM)) * rope_out, jnp.float32)
+    rope_tables = tq.make_mla_rope_tables()
+
+    packed, scale_bytes = tq.quantize_mla_rope(k_pe, rope_tables)
+    assert packed.shape == (128, tq.MLA_TQ_ROPE4_BYTES)
+    assert scale_bytes.shape == (128, 2)
+
+    dq = tq.dequant_mla_rope_ref(packed, scale_bytes, rope_tables)
+    cos = float(_cos(dq, k_pe).mean())
+    assert cos > 0.994, f"H_64 4-bit k_pe cosine too low: {cos}"
+    rel_l2 = _rel_l2(dq, k_pe)
+    assert rel_l2 < 0.15, f"H_64 4-bit k_pe rel-L2 too high: {rel_l2}"
+
+    # Verify decoded per-token bf16 scale matches NumPy norm-corrected norm
+    # (cosine alone is scale-invariant and would miss a wrong scale factor).
+    scale_np = np.asarray(scale_bytes, np.uint8)
+    decoded_scale = (
+        (scale_np[:, 0].astype(np.uint32) | (scale_np[:, 1].astype(np.uint32) << 8))
+        << 16
+    ).view(np.float32)
+    packed_np = np.asarray(packed, np.uint8)
+    pos_levels = tq._MLA_FP8_POS_LEVELS
+    c_sq = np.sum(
+        pos_levels[packed_np & 0x7] ** 2 + pos_levels[(packed_np >> 4) & 0x7] ** 2,
+        axis=-1,
+    )
+    k_norm = np.linalg.norm(np.asarray(k_pe, np.float32), axis=-1)
+    expected_scale = k_norm / np.sqrt(c_sq + tq._CENTROID_NORM_EPS)
+    np.testing.assert_allclose(decoded_scale, expected_scale, rtol=1e-2)
+
+    rope_spec = SparseMLAKVCacheSpec.create(
+        KVCacheType.ROPE,
+        KVCacheLayout.SPARSECORE,
+        4,
+        PAGE_SIZE,
+        tq.MLA_TQ_ROPE4_ROW_BYTES,
+    )
+    assert rope_spec.token_bytes == 64
+    assert rope_spec.tokens_per_row == 8
+    assert rope_spec.shape == (4, PAGE_SIZE // 8, 128)
+
+
+def test_tq_rope4_adapter_wiring_and_topk_gate(monkeypatch) -> None:
+    """CPU tests for _build_sparse_mla_op, _quantized_kv_latents, and topk."""
+    from types import SimpleNamespace
+
+    import torch
+
+    from vllm_torchtpu import envs as tpu_envs
+    from vllm_torchtpu.layers.adapter import attention as attn_mod
+    from vllm_torchtpu.layers.adapter.attention import (
+        PallasMLAttentionBackend,
+        PallasMLAttentionBackendImpl,
+    )
+
+    monkeypatch.setattr(tpu_envs, "TPU_TURBOQUANT_MLA_ROPE4", True)
+    specs_rope4 = PallasMLAttentionBackend.get_sparse_kv_cache_specs(
+        2, 256, 576, "turboquant_4bit_nc"
+    )
+    monkeypatch.setattr(tpu_envs, "TPU_TURBOQUANT_MLA_ROPE4", False)
+    specs_fp8 = PallasMLAttentionBackend.get_sparse_kv_cache_specs(
+        2, 256, 576, "turboquant_4bit_nc"
+    )
+    assert specs_rope4[1].tokens_per_row == 8
+    assert specs_fp8[1].tokens_per_row == 4
+
+    impl = object.__new__(PallasMLAttentionBackendImpl)
+    layer = SimpleNamespace(
+        kv_cache_dtype="turboquant_4bit_nc",
+        kv_cache_quantized_dtype=torch.uint8,
+        _q_scale_float=None,
+        _k_scale_float=0.8,
+        _v_scale_float=None,
+        layer_name="model.layers.0.self_attn.mla_attn",
+        kv_lora_rank=NOPE_DIM,
+        qk_rope_head_dim=ROPE_DIM,
+        scale=SM_SCALE,
+        mla_kv_spec=specs_rope4,
+    )
+
+    # 1. _quantized_kv_latents follows mla_kv_spec (single source of truth), even
+    #    when the env var is flipped to the opposite value after spec allocation.
+    kv_c = torch.randn(4, NOPE_DIM, dtype=torch.bfloat16)
+    k_pe = torch.randn(4, ROPE_DIM, dtype=torch.bfloat16)
+    monkeypatch.setattr(tpu_envs, "TPU_TURBOQUANT_MLA_ROPE4", False)
+    layer.mla_kv_spec = specs_rope4
+    out_c, out_pe = impl._quantized_kv_latents(layer, kv_c, k_pe)
+    assert out_c.dtype == torch.bfloat16
+    assert out_pe.dtype == torch.bfloat16
+    torch.testing.assert_close(out_pe, k_pe)
+
+    monkeypatch.setattr(tpu_envs, "TPU_TURBOQUANT_MLA_ROPE4", True)
+    layer.mla_kv_spec = specs_fp8
+    out_c_384, out_pe_384 = impl._quantized_kv_latents(layer, kv_c, k_pe)
+    assert out_c_384.dtype == torch.bfloat16
+    assert out_pe_384.dtype == torch.float8_e4m3fn
+
+    # 2. _build_sparse_mla_op: even with kv_cache_quantized_dtype=torch.uint8 and
+    #    _k_scale_float=0.8, 4-bit RoPE passes k_scale=None; FP8 RoPE passes 0.8.
+    captured_calls: list[dict] = []
+    captured_core: list = []
+
+    def _fake_sparse_mla_attention(*args, **kwargs):
+        captured_calls.append(kwargs)
+        return args[4], args[5], args[0]
+
+    def _fake_jax_op(_name, fn, donate_argnums=()):
+        del donate_argnums
+        captured_core.append(fn)
+        return SimpleNamespace(register_fake=lambda _f: None)
+
+    monkeypatch.setattr(
+        attn_mod,
+        "get_vllm_model_wrapper_context",
+        lambda: SimpleNamespace(vllm_config=None, mesh=None),
+    )
+    monkeypatch.setattr(attn_mod.pallas, "jax_op", _fake_jax_op)
+    monkeypatch.setattr(
+        attention_interface, "sparse_mla_attention", _fake_sparse_mla_attention
+    )
+
+    dummy_args = (None,) * 11
+    for specs, env_flag, expected_k_scale in [
+        (specs_rope4, False, None),
+        (specs_fp8, True, 0.8),
+    ]:
+        monkeypatch.setattr(tpu_envs, "TPU_TURBOQUANT_MLA_ROPE4", env_flag)
+        layer.mla_kv_spec = specs
+        captured_calls.clear()
+        captured_core.clear()
+        impl._build_sparse_mla_op(layer)
+        assert len(captured_core) == 1
+        captured_core[0](*dummy_args)
+        assert len(captured_calls) == 1
+        assert captured_calls[0]["k_scale"] == expected_k_scale
+        assert captured_calls[0]["tq_tables"] is not None
+
+    # 3. sparse_mla_attention itself clamps dequant_scale to 1.0 under 4-bit RoPE
+    #    even when a caller passes k_scale=0.8.
+    monkeypatch.undo()
+    kernel_calls: list[dict] = []
+
+    def _fake_write_kv(kv_n, kv_r, *args, **kwargs):
+        return kv_n, kv_r
+
+    def _fake_rpa(q, *args, **kwargs):
+        kernel_calls.append(kwargs)
+        return q
+
+    monkeypatch.setattr(
+        attention_interface, "sparse_mla_write_kv_shard", _fake_write_kv
+    )
+    monkeypatch.setattr(
+        attention_interface, "sparse_mla_ragged_paged_attention", _fake_rpa
+    )
+    mesh = Mesh(np.asarray(jax.devices()[:1]), ("model",))
+    nope_spec_4, rope_spec_4 = specs_rope4
+    attention_interface.sparse_mla_attention(
+        jnp.zeros((4, 8, NOPE_DIM), jnp.bfloat16),
+        jnp.zeros((4, 8, ROPE_DIM), jnp.bfloat16),
+        jnp.zeros((4, NOPE_DIM), jnp.bfloat16),
+        jnp.zeros((4, ROPE_DIM), jnp.bfloat16),
+        jnp.zeros(nope_spec_4.shape, nope_spec_4.jax_dtype),
+        jnp.zeros(rope_spec_4.shape, rope_spec_4.jax_dtype),
+        jnp.zeros((4, 64), jnp.int32),
+        jnp.array([4], jnp.int32),
+        jnp.zeros((2,), jnp.int32),
+        jnp.array([0, 4], jnp.int32),
+        jnp.array([0, 1, 1], jnp.int32),
+        mesh,
+        nope_spec_4,
+        rope_spec_4,
+        sm_scale=SM_SCALE,
+        k_scale=0.8,
+        tq_tables=tq.make_mla_latent_tables(),
+    )
+    assert len(kernel_calls) == 1
+    assert kernel_calls[0]["k_scale"] == 1.0
+
+    # 4. Kernel gate: tq_rope_4bit requires topk % 64 == 0 (rejects topk=32).
+    nope_cache = jnp.zeros((2, 128, 128), jnp.uint32)
+    rope_cache = jnp.zeros((2, 32, 128), jnp.uint32)
+    q = jnp.zeros((4, 8, NOPE_DIM + ROPE_DIM), jnp.bfloat16)
+    bad_topk = jnp.zeros((4, 32), jnp.int32)
+    with pytest.raises(ValueError, match="multiple of 64"):
+        sparse_mla.sparse_ragged_paged_attention(
+            q,
+            nope_cache,
+            rope_cache,
+            bad_topk,
+            jnp.zeros((2,), jnp.int32),
+            jnp.array([0, 4], jnp.int32),
+            jnp.array([0, 1, 1], jnp.int32),
+            sm_scale=SM_SCALE,
+            k_scale=0.8,
+            cache_layout=sparse_mla.SPARSECORE_CACHE_LAYOUT,
+            turboquant=True,
+        )
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize(
+    ("query_tokens", "topk", "valid_k", "kw"),
+    [
+        pytest.param(16, 2048, None, dict(split_q=True), id="h64_decode_split_q"),
+        pytest.param(64, 256, 200, {}, id="h64_non_split_padded"),
+        pytest.param(
+            64,
+            2048,
+            None,
+            dict(split_q=True, topk_cap=512),
+            id="h64_capped_split_q",
+        ),
+    ],
+)
+def test_quantmla_rope4_matches_dequantized_reference(query_tokens, topk, valid_k, kw):
+    _skip_if_not_tpu()
+    p = _build(
+        np.random.default_rng(13),
+        query_tokens=query_tokens,
+        topk=topk,
+        rope_4bit=True,
+        rope_outlier_mult=8.0,
+    )
+    assert p["nope_spec"].token_bytes == 256
+    assert p["rope_spec"].token_bytes == 64
+    assert p["rope_spec"].tokens_per_row == 8
+    hadamard = jnp.asarray(p["tables"].hadamard)
+    q_nope = tq.rotate(p["q"][..., :NOPE_DIM], hadamard).astype(jnp.bfloat16)
+    q_pe = tq.rotate(
+        p["q"][..., NOPE_DIM:], jnp.asarray(p["rope_tables"].hadamard)
+    ).astype(jnp.bfloat16)
+    split_q = kw.get("split_q", False)
+    call_kw = {k: v for k, v in kw.items() if k != "split_q"}
+    if split_q:
+        q, call_kw["q_pe"] = q_nope, q_pe
+    else:
+        q = jnp.concatenate([q_nope, q_pe], -1)
+    topk_in = p["topk"].at[:, valid_k:].set(-1) if valid_k else p["topk"]
+    out = jax.block_until_ready(
+        sparse_mla.sparse_ragged_paged_attention(
+            q,
+            p["nope"],
+            p["rope"],
+            topk_in,
+            p["page_table"],
+            p["cu_q_lens"],
+            p["distribution"],
+            sm_scale=SM_SCALE,
+            k_scale=0.8,
+            cache_layout=sparse_mla.SPARSECORE_CACHE_LAYOUT,
+            turboquant=True,
+            gather_and_attention_chunk_size=min(64, query_tokens),
+            attention_kernel_batch_size=16,
+            **call_kw,
+        )
+    )
+    assert not bool(jnp.isnan(out).any())
+    out = tq.rotate(out[..., :NOPE_DIM], hadamard)
+
+    codes, _ = tq.quantize_mla_latent(p["latent"], p["tables"])
+    norm_off = tq.MLA_TQ_ROPE4_NORM_BYTE_OFFSET
+    scale_off = tq.MLA_TQ_ROPE4_SCALE_BYTE_OFFSET
+    dequant_nope = tq.dequant_mla_latent_ref(
+        codes, p["rope_row"][:, norm_off : norm_off + 2], p["tables"]
+    )
+    dequant_rope = tq.dequant_mla_rope_ref(
+        p["rope_row"][:, : tq.MLA_TQ_ROPE4_BYTES],
+        p["rope_row"][:, scale_off : scale_off + 2],
+        p["rope_tables"],
+    )
+    k_dq = jnp.concatenate([dequant_nope, dequant_rope], -1)[p["topk"]]
+    s_dq = jnp.einsum("thd,tkd->thk", p["q"].astype(jnp.float32), k_dq) * SM_SCALE
+    if valid_k is not None:
+        s_dq = jnp.where(jnp.arange(s_dq.shape[-1]) < valid_k, s_dq, -jnp.inf)
+    ref_dq = jnp.einsum("thk,tkd->thd", jax.nn.softmax(s_dq, -1), k_dq)[..., :NOPE_DIM]
+    assert _cos(out, ref_dq).min() > 0.999
+    assert _rel_l2(out, ref_dq) < 0.03
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("tq_prerotated", [False, True])
+def test_quantmla_rope4_attention_interface(tq_prerotated: bool):
+    _skip_if_not_tpu()
+    p = _build(
+        np.random.default_rng(17),
+        query_tokens=64,
+        topk=256,
+        cache_tokens=512,
+        rope_4bit=True,
+        rope_outlier_mult=8.0,
+    )
+    # Zero slots 448..511 before calling sparse_mla_attention so the test proves
+    # the fused KV write path populates the last 64 tokens.
+    last_page = int(p["page_table"][1])
+    nope_cache = p["nope"].at[last_page, (PAGE_SIZE - 64) // 2 :].set(0)
+    rope_cache = p["rope"].at[last_page, (PAGE_SIZE - 64) // 8 :].set(0)
+
+    mesh = Mesh(np.asarray(jax.devices()[:1]), ("model",))
+    hadamard = jnp.asarray(p["tables"].hadamard)
+    ql_nope, q_pe = p["q"][..., :NOPE_DIM], p["q"][..., NOPE_DIM:]
+    if tq_prerotated:
+        ql_nope = tq.rotate(ql_nope, hadamard).astype(jnp.bfloat16)
+    out = attention_interface.sparse_mla_attention(
+        ql_nope,
+        q_pe,
+        p["latent"][-64:],
+        p["k_pe"][-64:],
+        nope_cache,
+        rope_cache,
+        p["topk"],
+        jnp.array([512], jnp.int32),
+        p["page_table"],
+        jnp.array([0, 64], jnp.int32),
+        jnp.array([0, 1, 1], jnp.int32),
+        mesh,
+        p["nope_spec"],
+        p["rope_spec"],
+        sm_scale=SM_SCALE,
+        k_scale=0.8,
+        tq_tables=p["tables"],
+        tq_prerotated=tq_prerotated,
+    )[2]
+    assert not bool(jnp.isnan(out).any())
+    if tq_prerotated:
+        out = tq.rotate(out, hadamard)
+    ref_bf16 = _reference(p, p["latent"], 1.0)
+    cos_bf16 = float(_cos(out, ref_bf16).mean())
+    assert cos_bf16 > 0.985

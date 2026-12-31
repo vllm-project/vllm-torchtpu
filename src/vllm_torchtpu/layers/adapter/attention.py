@@ -2378,27 +2378,39 @@ class PallasMLAttentionBackend(AttentionBackend):
                 "and TPU_SPARSE_MLA_ROPE_LAYOUT=sparsecore, got "
                 f"{nope_layout.value} and {rope_layout.value}."
             )
-        # 4-bit codes: 256 B NoPE + 2 B bf16 norm in the 128 B-aligned RoPE row.
+        # 4-bit codes: 256 B NoPE + 4-bit H_64 RoPE (36 B -> 64 B SC row, 320 B/tok)
+        # when TPU_TURBOQUANT_MLA_ROPE4 is on, else 66 B -> 128 B SC row (384 B/tok).
+        use_tq_rope4 = bool(is_tq and envs.TPU_TURBOQUANT_MLA_ROPE4)
         nope_bytes = turboquant.MLA_TQ_NOPE_BYTES if is_tq else head_size - rope_dim
-        rope_bytes = rope_dim + 2 if is_tq else rope_dim
-        return (
-            SparseMLAKVCacheSpec.create(
-                KVCacheType.NOPE,
-                nope_layout,
-                num_blocks,
-                block_size,
-                nope_bytes,
-                kv_packing,
-            ),
-            SparseMLAKVCacheSpec.create(
-                KVCacheType.ROPE,
-                rope_layout,
-                num_blocks,
-                block_size,
-                rope_bytes,
-                kv_packing,
-            ),
+        if use_tq_rope4:
+            rope_bytes = turboquant.MLA_TQ_ROPE4_ROW_BYTES
+        elif is_tq:
+            rope_bytes = rope_dim + 2
+        else:
+            rope_bytes = rope_dim
+        nope_spec = SparseMLAKVCacheSpec.create(
+            KVCacheType.NOPE,
+            nope_layout,
+            num_blocks,
+            block_size,
+            nope_bytes,
+            kv_packing,
         )
+        rope_spec = SparseMLAKVCacheSpec.create(
+            KVCacheType.ROPE,
+            rope_layout,
+            num_blocks,
+            block_size,
+            rope_bytes,
+            kv_packing,
+        )
+        if use_tq_rope4 and rope_spec.tokens_per_row != 8:
+            raise ValueError(
+                "TurboQuant sparse MLA with 4-bit RoPE requires 8 tokens per "
+                f"ROPE row (64 B/token), got {rope_spec.tokens_per_row} for "
+                f"block_size={block_size}. Use block_size == 32 or a multiple of 64."
+            )
+        return nope_spec, rope_spec
 
     @staticmethod
     def get_sparse_kv_cache_page_size_bytes(
@@ -2644,6 +2656,15 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
     def _is_turboquant(layer: Any) -> bool:
         return is_turboquant_kv_cache_dtype(getattr(layer, "kv_cache_dtype", None))
 
+    @classmethod
+    def _is_tq_rope4(cls, layer: Any) -> bool:
+        if not cls._is_turboquant(layer):
+            return False
+        specs = getattr(layer, "mla_kv_spec", None)
+        if specs is not None:
+            return specs[1].tokens_per_row == 8
+        return bool(envs.TPU_TURBOQUANT_MLA_ROPE4)
+
     def _get_kv_scales(
         self, layer: Any
     ) -> tuple[float | None, float | None, float | None]:
@@ -2807,6 +2828,7 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
             # Recorded when the KV cache is allocated, which precedes tracing.
             allow_masked_dense = getattr(layer, "allow_masked_dense", False) is True
             tq_prerotated = getattr(layer, "_tq_weights_rotated", False) is True
+            use_tq_rope4 = tq_tables is not None and rope_spec.tokens_per_row == 8
             return sparse_mla_attention(
                 ql_nope,
                 q_pe,
@@ -2823,7 +2845,7 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                 nope_spec,
                 rope_spec,
                 sm_scale=layer.scale,
-                k_scale=k_scale,
+                k_scale=None if use_tq_rope4 else k_scale,
                 allow_masked_dense=allow_masked_dense,
                 sparsecore_gather_ring=gather_ring,
                 tq_tables=tq_tables,
@@ -3264,20 +3286,25 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
         input dtype), flattened to `[num_tokens, kv_lora_rank]` and
         `[num_tokens, qk_rope_head_dim]`.
 
-        Under TurboQuant only `k_pe` is quantized here (`kv_c_normed` stays in
-        its input dtype); packing the latent into 4-bit codes happens in
-        `_tq_pack_sparse_mla_latent` inside `sparse_mla_attention`.
+        Under TurboQuant, `kv_c_normed` stays in its input dtype and is packed
+        into 4-bit codes by `_tq_pack_sparse_mla_latent` inside
+        `sparse_mla_attention`. With `TPU_TURBOQUANT_MLA_ROPE4=1` (opt-in,
+        default `0`, 320 B/tok), `k_pe` also stays unquantized here and is
+        compressed to 4-bit `H_64`-rotated codes inside
+        `_tq_pack_sparse_mla_latent`; otherwise (384 B/tok), `k_pe` is
+        quantized to fp8 here.
 
         A writer that must store the same bytes as `forward` should call this too.
         """
         if self._is_turboquant(layer):
-            # The latent is quantized to 4-bit codes inside the sparse op;
-            # only the RoPE key keeps the fp8 cache format.
-            _, k_scale, _ = self._get_kv_scales(layer)
-            assert k_scale is not None
-            k_pe, _ = quantize_kv(
-                torch.float8_e4m3fn, k_pe, value=None, k_scale=k_scale
-            )
+            if not self._is_tq_rope4(layer):
+                # The latent is quantized to 4-bit codes inside the sparse op;
+                # only the RoPE key keeps the fp8 cache format.
+                _, k_scale, _ = self._get_kv_scales(layer)
+                assert k_scale is not None
+                k_pe, _ = quantize_kv(
+                    torch.float8_e4m3fn, k_pe, value=None, k_scale=k_scale
+                )
         elif layer.kv_cache_quantized_dtype is not None:
             _, k_scale, _ = self._get_kv_scales(layer)
             assert k_scale is not None

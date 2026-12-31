@@ -153,7 +153,8 @@ def check_turboquant_sparse_mla_config(vllm_config: VllmConfig) -> None:
             f"(the latent is shared between K and V), got {preset!r}."
         )
     hf_text = getattr(model_config, "hf_text_config", None)
-    if getattr(hf_text, "index_topk", None) is None:
+    index_topk = getattr(hf_text, "index_topk", None)
+    if index_topk is None:
         raise NotImplementedError(
             "TurboQuant KV cache on MLA models requires sparse (DSA) MLA "
             "(hf_text_config.index_topk set, e.g. GLM-5.2); dense MLA is not "
@@ -165,6 +166,12 @@ def check_turboquant_sparse_mla_config(vllm_config: VllmConfig) -> None:
             f"TurboQuant sparse MLA requires kv_lora_rank={tq.MLA_TQ_LATENT_DIM}, "
             f"got {kv_lora_rank}."
         )
+    qk_rope_head_dim = getattr(hf_text, "qk_rope_head_dim", None)
+    if qk_rope_head_dim != tq.MLA_TQ_ROPE_DIM:
+        raise NotImplementedError(
+            f"TurboQuant sparse MLA requires qk_rope_head_dim={tq.MLA_TQ_ROPE_DIM}, "
+            f"got {qk_rope_head_dim}."
+        )
     if (
         tpu_envs.TPU_SPARSE_MLA_NOPE_LAYOUT != "sparsecore"
         or tpu_envs.TPU_SPARSE_MLA_ROPE_LAYOUT != "sparsecore"
@@ -173,16 +180,39 @@ def check_turboquant_sparse_mla_config(vllm_config: VllmConfig) -> None:
             "TurboQuant sparse MLA requires TPU_SPARSE_MLA_NOPE_LAYOUT=sparsecore "
             "and TPU_SPARSE_MLA_ROPE_LAYOUT=sparsecore."
         )
-    if cache_config.user_specified_block_size and (
-        cache_config.block_size < 32 or cache_config.block_size % 32 != 0
-    ):
-        raise ValueError(
-            "TurboQuant sparse MLA requires block_size to be a multiple of 32, "
-            f"got block_size={cache_config.block_size}."
+    use_rope4 = tpu_envs.TPU_TURBOQUANT_MLA_ROPE4
+    if use_rope4:
+        from vllm_torchtpu.kernels.mla.sparse.native_sc_gather import (
+            OCCURRENCES_PER_ATOM,
         )
+
+        if index_topk <= 0 or index_topk % OCCURRENCES_PER_ATOM != 0:
+            raise ValueError(
+                "TurboQuant sparse MLA with 4-bit RoPE requires index_topk "
+                f"to be a positive multiple of {OCCURRENCES_PER_ATOM}, "
+                f"got index_topk={index_topk}."
+            )
+    if cache_config.user_specified_block_size:
+        bs = cache_config.block_size
+        if use_rope4:
+            if bs != 32 and (bs < 64 or bs % 64 != 0):
+                raise ValueError(
+                    "TurboQuant sparse MLA with 4-bit RoPE requires block_size "
+                    f"to be 32 or a multiple of 64, got block_size={bs}."
+                )
+        elif bs < 32 or bs % 32 != 0:
+            raise ValueError(
+                "TurboQuant sparse MLA requires block_size to be a multiple of 32, "
+                f"got block_size={bs}."
+            )
     parallel = vllm_config.parallel_config
     if parallel.prefill_context_parallel_size > 1:
         raise NotImplementedError("TurboQuant KV cache does not support PCP.")
+    if use_rope4 and parallel.decode_context_parallel_size > 1:
+        raise NotImplementedError(
+            "TurboQuant sparse MLA with 4-bit RoPE (TPU_TURBOQUANT_MLA_ROPE4=1) "
+            "does not support DCP yet."
+        )
     _clear_boundary_skip_layers(cache_config, model_config)
     if cache_config.kv_cache_dtype_skip_layers:
         raise NotImplementedError(
