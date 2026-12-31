@@ -11,11 +11,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Write a text-only, full-width GLM Loop config for offline dummy loading.
+"""Write a text-only GLM Loop config for offline dummy loading.
 
 This synthetic fixture follows GlmLoopTextConfig and the public GLM Loop
 layout test. It contains no weights, tokenizer or checkpoint metadata.
 Use --load-format dummy --skip-tokenizer-init and integer token IDs.
+Pass --mode pp4 or --mode mtp5 to scale routed experts proportionally to
+the 4-chip EP size so per-device expert load matches multihost serving.
 """
 
 import argparse
@@ -26,6 +28,27 @@ from typing import Any
 _CYCLES = 2
 _DENSE = 3
 _MTP_ORIGINAL = 78
+_FULL_EXPERTS = 256
+# Pair each 4-chip topology's EP size with the full multihost EP size so
+# E / EP (experts per logical device) and tokens per expert stay invariant:
+# pp4 (EP2 vs EP4 -> 128 experts, 64/device),
+# mtp5 (EP8 vs EP32 -> 64 experts, 8/device).
+_MODE_EP = {
+    "pp4": (2, 4),
+    "mtp5": (8, 32),
+}
+
+
+def _routed_experts(mode: str | None) -> int:
+    if mode is None:
+        return _FULL_EXPERTS
+    if mode not in _MODE_EP:
+        raise ValueError(
+            f"Unsupported 4-chip calibration mode {mode!r}; "
+            f"expected one of {sorted(_MODE_EP)}"
+        )
+    strip_ep, full_ep = _MODE_EP[mode]
+    return _FULL_EXPERTS * strip_ep // full_ep
 
 
 def _regions(full: bool) -> tuple[range, range, range]:
@@ -47,8 +70,10 @@ def build_layer_map(*, full: bool = False) -> dict[str, Any]:
     }
 
 
-def build_config(*, full: bool = False) -> dict[str, Any]:
+def build_config(*, full: bool = False, mode: str | None = None) -> dict[str, Any]:
     """Return physical layers only. Route A expands aliases and FP8 exclusions."""
+    if full and mode is not None:
+        raise ValueError("--full cannot be combined with 4-chip calibration --mode")
     prelude, loop, coda = _regions(full)
     original = (*prelude, *loop, *coda)
     layers = len(original)
@@ -82,7 +107,7 @@ def build_config(*, full: bool = False) -> dict[str, Any]:
         "qk_rope_head_dim": 64,
         "v_head_dim": 256,
         "n_shared_experts": 1,
-        "n_routed_experts": 256,
+        "n_routed_experts": _routed_experts(mode),
         "num_experts_per_tok": 8,
         "first_k_dense_replace": _DENSE,
         "mlp_layer_types": ["dense"] * _DENSE + ["sparse"] * (layers - _DENSE),
@@ -113,8 +138,17 @@ def build_config(*, full: bool = False) -> dict[str, Any]:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument(
+    target = parser.add_mutually_exclusive_group()
+    target.add_argument(
         "--full", action="store_true", help="Generate all 78 physical layers"
+    )
+    target.add_argument(
+        "--mode",
+        choices=tuple(_MODE_EP),
+        help=(
+            "Calibrate routed expert count for a 4-chip topology "
+            "(pp4: 128 experts for EP2; mtp5: 64 experts for EP8)"
+        ),
     )
     args = parser.parse_args()
     output = args.output
@@ -123,7 +157,7 @@ def main() -> None:
         parser.error(f"expected an empty output directory: {output}")
     for name, data in (
         ("layer_map", build_layer_map(full=args.full)),
-        ("config", build_config(full=args.full)),
+        ("config", build_config(full=args.full, mode=args.mode)),
     ):
         with (output / f"{name}.json").open("x", encoding="utf-8") as stream:
             json.dump(data, stream, indent=2)
