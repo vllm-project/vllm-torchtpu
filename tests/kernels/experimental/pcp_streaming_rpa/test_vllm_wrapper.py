@@ -741,7 +741,19 @@ def test_sharded_wrapper_generates_slot_ids_when_metadata_omits_them(monkeypatch
     assert new_cache.shape == (local_kv_cache_num_blocks, page_size, 2, 1, 128)
 
 
-def test_sharded_wrapper_masks_output_with_query_validity(monkeypatch):
+@pytest.mark.parametrize(
+    "q_heads,kv_heads,head_dim,capacity_mib,expected_tile",
+    [
+        (64, 8, 128, 64, 256),
+        (32, 32, 256, 64, 128),  # One Q per KV pads to two.
+        (32, 8, 256, 64, 256),
+        (16, 4, 256, 64, 512),
+        (64, 8, 128, 128, 512),
+    ],
+)
+def test_sharded_wrapper_masks_output_with_query_validity(
+    monkeypatch, q_heads, kv_heads, head_dim, capacity_mib, expected_tile
+):
     query_rows = pcp_wrapper._PCPQueryRowMapping(
         absolute_positions=jnp.array([0, -1, 2, -1], dtype=jnp.int32),
         request_indices=jnp.array([0, -1, 0, -1], dtype=jnp.int32),
@@ -801,12 +813,10 @@ def test_sharded_wrapper_masks_output_with_query_validity(monkeypatch):
     )
     monkeypatch.setattr(pcp_wrapper.jax, "shard_map", fake_shard_map)
 
-    # One Q per KV pads to two, verifying wrapper-level sizing uses padded heads.
-    q_heads, kv_heads, head_dim = 32, 32, 256
     monkeypatch.setattr(
         pcp_wrapper.pltpu,
         "get_tpu_info",
-        lambda: SimpleNamespace(vmem_capacity_bytes=64 * 1024**2),
+        lambda: SimpleNamespace(vmem_capacity_bytes=capacity_mib * 1024**2),
     )
     num_tokens = 4
     page_size = 4
@@ -832,8 +842,8 @@ def test_sharded_wrapper_masks_output_with_query_validity(monkeypatch):
     )
 
     assert captured["writeback_called"]
-    assert captured["q_block_size"] == 256
-    assert captured["padded_heads"] == 64
+    assert captured["q_block_size"] == expected_tile
+    assert captured["padded_heads"] == (64 if q_heads == kv_heads else q_heads)
     expected_output = np.zeros((num_tokens, q_heads, head_dim), dtype=np.float32)
     expected_output[[0, 2]] = 5
     np.testing.assert_array_equal(np.asarray(output), expected_output)
@@ -846,48 +856,6 @@ def test_reshape_packed_kv_cache_for_attention_rejects_ambiguous_layout():
 
     with pytest.raises(ValueError, match="packing does not match"):
         pcp_wrapper._reshape_packed_kv_cache_for_attention(kv_cache)
-
-
-@pytest.mark.parametrize(
-    "q_heads,kv_heads,head_dim,page_size,kv_dtype,capacity_mib,expected_tile",
-    [
-        (64, 8, 128, 4, jnp.bfloat16, 64, 256),
-        (32, 32, 256, 4, jnp.bfloat16, 64, 256),  # One Q per KV pads to two.
-        (32, 32, 256, 256, jnp.bfloat16, 64, 128),  # 3 KV slots take 24 MiB.
-        (32, 8, 256, 4, jnp.bfloat16, 64, 512),
-        (32, 2, 256, 256, jnp.float8_e4m3fn, 64, 512),  # Qwen3.5-397B PCP8 TP1.
-        (32, 2, 256, 256, jnp.bfloat16, 64, 512),
-        (64, 4, 256, 256, jnp.bfloat16, 64, 256),
-        (16, 4, 256, 4, jnp.bfloat16, 64, 512),
-        (64, 8, 128, 4, jnp.bfloat16, 128, 512),
-    ],
-)
-def test_default_q_block_size_sizes_geometries(
-    monkeypatch,
-    q_heads,
-    kv_heads,
-    head_dim,
-    page_size,
-    kv_dtype,
-    capacity_mib,
-    expected_tile,
-):
-    monkeypatch.setattr(
-        pcp_wrapper.pltpu,
-        "get_tpu_info",
-        lambda: SimpleNamespace(vmem_capacity_bytes=capacity_mib * 1024**2),
-    )
-    q_dtype = jnp.dtype(jnp.bfloat16)
-    kv_dtype = jnp.dtype(kv_dtype)
-    q_packing = 4 // q_dtype.itemsize
-    q_per_kv = ((q_heads // kv_heads + q_packing - 1) // q_packing) * q_packing
-    kv_packing = 4 // kv_dtype.itemsize
-    kv_groups = (2 * kv_heads + kv_packing - 1) // kv_packing
-    q = SimpleNamespace(shape=(512, kv_heads, q_per_kv, head_dim), dtype=q_dtype)
-    cache = SimpleNamespace(
-        shape=(1, page_size, kv_groups, kv_packing, head_dim), dtype=kv_dtype
-    )
-    assert pcp_wrapper._default_q_block_size(q, cache, page_size) == expected_tile
 
 
 @pytest.mark.parametrize("interleave_size", [256, 512])
@@ -903,20 +871,6 @@ def test_default_q_tile_rejects_interleave_floor(monkeypatch, interleave_size):
         pcp_wrapper._default_q_block_size(q, cache, interleave_size)
 
 
-@pytest.mark.parametrize("interleave_size", [1, 8])
-def test_default_q_tile_rejects_below_row_tile_floor(monkeypatch, interleave_size):
-    # 3 MiB gives a 1.875 MiB Q budget: 8 rows (1.25 MiB) fit, 16 rows (2.5 MiB) do not.
-    monkeypatch.setattr(
-        pcp_wrapper.pltpu,
-        "get_tpu_info",
-        lambda: SimpleNamespace(vmem_capacity_bytes=3 * 1024**2),
-    )
-    q = SimpleNamespace(shape=(512, 32, 2, 256), dtype=jnp.dtype(jnp.bfloat16))
-    cache = SimpleNamespace(shape=(1, 4, 32, 2, 256), dtype=q.dtype)
-    with pytest.raises(ValueError, match="TPU_HBM_ROW_TILE"):
-        pcp_wrapper._default_q_block_size(q, cache, interleave_size)
-
-
 def test_default_q_tile_reserves_large_kv_pages(monkeypatch):
     monkeypatch.setattr(
         pcp_wrapper.pltpu,
@@ -924,10 +878,6 @@ def test_default_q_tile_reserves_large_kv_pages(monkeypatch):
         lambda: SimpleNamespace(vmem_capacity_bytes=64 * 1024**2),
     )
     q = SimpleNamespace(shape=(512, 8, 4, 128), dtype=jnp.dtype(jnp.bfloat16))
-    # Three 16 MiB KV pages leave 9.6 MiB usable, fitting 128 rows (7 MiB).
-    cache_16m = SimpleNamespace(shape=(1, 4096, 8, 2, 128), dtype=q.dtype)
-    assert pcp_wrapper._default_q_block_size(q, cache_16m, 128) == 128
-    # Three 24 MiB KV pages (72 MiB) exceed 64 MiB VMEM.
-    cache_24m = SimpleNamespace(shape=(1, 6144, 8, 2, 128), dtype=q.dtype)
-    with pytest.raises(ValueError, match="interleave floor"):
-        pcp_wrapper._default_q_block_size(q, cache_24m, 128)
+    # Two 24 MiB KV pages leave less than 10 MiB for Q scratch.
+    cache = SimpleNamespace(shape=(1, 6144, 8, 2, 128), dtype=q.dtype)
+    assert pcp_wrapper._default_q_block_size(q, cache, 128) == 128

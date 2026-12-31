@@ -1342,8 +1342,8 @@ def test_pcp_streaming_hbm_reserve_bytes(monkeypatch):
             == expected_gdn
         )
 
-    # Wide PCP-local V shards span multiple 8x128 Z tiles (1536 and 2048 -> 2 tiles).
-    for total_v_heads, expected_tiles in ((48, 2), (64, 2)):
+    # Check the 8x128 Z-tile rounding boundary (1024 -> 1 tile; 1536, 2048 -> 2 tiles).
+    for total_v_heads, expected_tiles in ((32, 1), (48, 2), (64, 2)):
         gdn_layers["gdn"] = SimpleNamespace(
             tp_head_geometry=derive_gdn_head_geometry(4, total_v_heads, 1),
             head_k_dim=128,

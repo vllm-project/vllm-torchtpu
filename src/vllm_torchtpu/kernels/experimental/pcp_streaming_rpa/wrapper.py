@@ -30,10 +30,8 @@ from vllm_torchtpu.kernels.experimental.batched_rpa import (
 )
 from vllm_torchtpu.kernels.experimental.batched_rpa.utils import get_dtype_packing
 from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.kernel import (
-    KV_VMEM_BUFFER_SLOTS,
     ONLINE_STATE_PADDED_LANES,
     PCP_STREAMING_RPA_LOCAL_COMPILE_TOKEN_MULTIPLE,
-    TPU_HBM_ROW_TILE,
     pcp_streaming_attention_page_groups_packed_local_from_metadata,
 )
 from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.schedule import (
@@ -45,7 +43,7 @@ TP_AXIS_NAME = "tp"
 
 KVLayout = batched_rpa_configs.KVLayout
 
-_Q_TILE_VMEM_FRACTION = 0.625
+_Q_TILE_VMEM_FRACTION = 0.5
 _VMEM_USABLE_FRACTION = 0.9
 
 
@@ -642,26 +640,21 @@ def _default_q_block_size(
         + 2 * ONLINE_STATE_PADDED_LANES * jnp.dtype(jnp.float32).itemsize
     )
     capacity = pltpu.get_tpu_info().vmem_capacity_bytes
-    # Keep 5/8 of VMEM for Q scratch (40 MiB on 64 MiB cores, preserving the
-    # 512-row tile for 32x256 BF16), reserving the rest for metadata and
-    # scoped temporaries, plus room for all KV ring slots and 10% headroom.
-    kv_buffer_bytes = (
-        KV_VMEM_BUFFER_SLOTS * math.prod(kv_cache.shape[1:]) * kv_cache.dtype.itemsize
-    )
+    # Reserve half for metadata and scoped compute temporaries, and always
+    # leave room for the two KV page buffers plus 10% compiler headroom.
+    kv_buffer_bytes = 2 * math.prod(kv_cache.shape[1:]) * kv_cache.dtype.itemsize
     q_budget = min(
         int(_Q_TILE_VMEM_FRACTION * capacity),
         int(_VMEM_USABLE_FRACTION * capacity) - kv_buffer_bytes,
     )
-    min_block = max(interleave_size, TPU_HBM_ROW_TILE)
     block_size = PCP_STREAMING_RPA_LOCAL_COMPILE_TOKEN_MULTIPLE
-    while block_size * bytes_per_row > q_budget and block_size // 2 >= min_block:
+    while block_size * bytes_per_row > q_budget and block_size // 2 >= interleave_size:
         block_size //= 2
-    if block_size < min_block or block_size * bytes_per_row > q_budget:
+    if block_size < interleave_size or block_size * bytes_per_row > q_budget:
         raise ValueError(
-            "PCP attention Q tile does not fit VMEM at the interleave floor "
-            f"({min_block}, max of {interleave_size=} and {TPU_HBM_ROW_TILE=}); "
+            "PCP attention Q tile does not fit VMEM at the interleave floor; "
             "reduce cp_kv_cache_interleave_size or increase tensor parallelism: "
-            f"{bytes_per_row=} {q_budget=}."
+            f"{interleave_size=} {bytes_per_row=} {q_budget=}."
         )
     return block_size
 
