@@ -80,10 +80,14 @@ def test_class_fields_accept_their_types():
     assert config_section.parse(_Classes, "s", {}) == _Classes()
 
 
-def test_a_float_field_takes_an_int_but_not_a_bool():
-    assert config_section.parse(_Classes, "s", {"ratio": 2}).ratio == 2
-    with pytest.raises(ValueError, match="must be a float"):
-        config_section.parse(_Classes, "s", {"ratio": True})
+@pytest.mark.parametrize("value", [2, True])
+def test_a_float_field_refuses_an_int_and_a_bool(value):
+    """A float field takes only a float, as main's sections expect (the
+    capacities of ``tpu_moe_exchange`` are written as floats)."""
+    with pytest.raises(
+        ValueError, match=rf"^additional_config\.s\.ratio must be a float, got {value}$"
+    ):
+        config_section.parse(_Classes, "s", {"ratio": value})
 
 
 def test_a_read_only_mapping_is_a_section():

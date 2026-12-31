@@ -84,7 +84,7 @@ def test_valid_values_are_accepted(schema):
     parsed = settings.parse(
         {
             "a_bool": True,
-            "a_float": 2,
+            "a_float": 2.0,
             "a_int": 3,
             "a_mode": "pvs",
             "a_str": "x",
@@ -94,7 +94,7 @@ def test_valid_values_are_accepted(schema):
     )
     assert parsed == _Schema(
         a_bool=True,
-        a_float=2,
+        a_float=2.0,
         a_int=3,
         a_mode="pvs",
         a_str="x",
@@ -116,6 +116,7 @@ def test_valid_values_are_accepted(schema):
         ("a_int", 1.5),
         ("a_int", "3"),
         ("a_float", False),
+        ("a_float", 2),
         ("a_float", "1.0"),
         ("a_str", 3),
         ("a_mode", "qk"),

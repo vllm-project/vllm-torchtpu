@@ -36,9 +36,9 @@ def _is_choice(value: Any, literal: Any) -> bool:
 
 
 def _is_instance(value: Any, want: type) -> bool:
-    """Whether ``value`` has exactly the type ``want``: ``1`` is not a bool and
-    ``True`` is not an int. A float field also takes an int."""
-    return type(value) is want or (want is float and type(value) is int)
+    """Whether ``value`` has exactly the type ``want``: ``1`` is not a bool,
+    ``True`` is not an int and ``2`` is not a float."""
+    return type(value) is want
 
 
 def _type_name(alt: Any) -> str:
