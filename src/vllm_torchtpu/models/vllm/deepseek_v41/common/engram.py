@@ -1046,14 +1046,16 @@ class ParallelEngramEmbedding(upstream.ParallelEngramEmbedding):
         return group.world_size if group is not None else 1
 
     def release_host_table(self) -> None:
-        """Free this rank's own host table once HBM holds it (12.7 GB per layer and
-        rank on V4.1 Flash). A DP-shared table stays: other ranks map it."""
-        if self.tpu_dp_shared_memory:
-            return
+        """Free this rank's host table once HBM holds its head shard (12.7 GB per
+        layer and rank on V4.1 Flash). A DP-shared table is only unmapped here:
+        its memory is freed when the last rank of the node has let go."""
         self.weight.data = self.weight.data.new_empty((0, self.dim))
         self.weight_scale_inv.data = self.weight_scale_inv.data.new_empty(
             (0, self.dim // self.block_size)
         )
+        if self._shared_memory is not None:
+            self._shared_memory.weight = self.weight.data
+            self._shared_memory.weight_scale_inv = self.weight_scale_inv.data
 
     def node_head_shard(self) -> HeadShard:
         """This rank's head shard over the node-local Engram DP group.

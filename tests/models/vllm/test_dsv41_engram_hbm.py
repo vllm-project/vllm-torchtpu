@@ -9,6 +9,7 @@ subprocess on 8 forced CPU devices, so it also runs on the CPU lane.
 import os
 import subprocess
 import sys
+import weakref
 from types import SimpleNamespace
 
 import jax
@@ -340,16 +341,25 @@ def test_dp_shared_table_shards_heads_like_a_head_sharded_one(monkeypatch):
 
 
 @pytest.mark.parametrize("dp_shared", [False, True])
-def test_release_host_table_frees_only_a_private_table(dp_shared):
+def test_release_host_table_frees_the_memory(dp_shared):
     emb = _embedding(dp_shared, [5, 7])
     torch.nn.Module.__init__(emb)
     emb.dim, emb.block_size = 8, 4
-    emb.weight = torch.nn.Parameter(torch.zeros(12, 8), requires_grad=False)
-    emb.weight_scale_inv = torch.nn.Parameter(torch.zeros(12, 2), requires_grad=False)
+    # A shared table is a view of a mapping; the mapping must go with the last tensor.
+    mapping = np.zeros(12 * 10, dtype=np.uint8)
+    freed = weakref.ref(mapping)
+    table = torch.from_numpy(mapping)
+    weight, scales = table[:96].view(12, 8), table[96:].view(12, 2)
+    del mapping, table
+    emb.weight = torch.nn.Parameter(weight, requires_grad=False)
+    emb.weight_scale_inv = torch.nn.Parameter(scales, requires_grad=False)
+    if dp_shared:
+        emb._shared_memory = SimpleNamespace(weight=weight, weight_scale_inv=scales)
+    del weight, scales
     emb.release_host_table()
-    rows = 12 if dp_shared else 0
-    assert emb.weight.shape == (rows, 8)
-    assert emb.weight_scale_inv.shape == (rows, 2)
+    assert emb.weight.shape == (0, 8)
+    assert emb.weight_scale_inv.shape == (0, 2)
+    assert freed() is None
 
 
 def test_head_sharded_table_is_its_own_shard():
