@@ -67,9 +67,10 @@ def direct_ici_allreduce_epilogue_reference(
     if tp_axis_name is not None:
         acc = lax.psum(acc, tp_axis_name)
     inv_rms1 = lax.rsqrt(jnp.mean(acc * acc, axis=-1, keepdims=True) + eps)
-    new_res = residual.astype(jnp.float32) + acc * inv_rms1 * post_weight.astype(
-        jnp.float32
-    )[None, :]
+    new_res = (
+        residual.astype(jnp.float32)
+        + acc * inv_rms1 * post_weight.astype(jnp.float32)[None, :]
+    )
     inv_rms2 = lax.rsqrt(jnp.mean(new_res * new_res, axis=-1, keepdims=True) + eps)
     normed2 = new_res * inv_rms2 * next_weight.astype(jnp.float32)[None, :]
     amax = jnp.max(jnp.abs(normed2), axis=-1, keepdims=True)
