@@ -549,11 +549,15 @@ def moe_gmm(
     rhs_quant_dtype: jnp.dtype | None = None,
     replica_weights: tuple[jax.Array, jax.Array, jax.Array | None, jax.Array | None]
     | None = None,
-) -> jax.Array:
+    row_splits: int = 1,
+) -> jax.Array | tuple[jax.Array, ...]:
     """Run grouped GEMM for routed tokens and reduce back to tokens.
 
     With ``replica_weights`` (w1, w2, w1 scale, w2 scale of R replica slots),
-    groups [E, E + R) of ``group_sizes`` run on them.
+    groups [E, E + R) of ``group_sizes`` run on them. With ``row_splits`` > 1
+    the SparseCore EP reduction (``ragged_gather_reduce_v2``) returns its
+    tokens in that many row blocks, each post-processed where it is consumed;
+    every other path returns one array.
 
     The valid-mask gating below is a no-op for non-EP runs without
     padded-token skipping (mask is all True); with skipping it also zeroes
@@ -690,6 +694,16 @@ def moe_gmm(
                 axis=1
             )
             return (combine @ gmm2_res).astype(x.dtype)
+        if row_splits > 1 and ragged_gather_reduce is ragged_gather_reduce_v2:
+            blocks = ragged_gather_reduce_v2(
+                gmm2_res,
+                argsort_revert_indices,
+                topk_weights_flat,
+                valid_mask_flat,
+                reduce_group_size=topk,
+                row_splits=row_splits,
+            )
+            return tuple(b.astype(x.dtype) for b in blocks)
         return ragged_gather_reduce(
             gmm2_res,
             argsort_revert_indices,
@@ -856,6 +870,7 @@ def fused_moe_func(
         "use_sparse_core",
         "onehot_moe_permute_threshold",
         "skip_padded_tokens",
+        "row_splits",
     ),
 )
 def fused_moe_func_with_replicas(
@@ -875,13 +890,16 @@ def fused_moe_func_with_replicas(
     use_sparse_core: bool = True,
     onehot_moe_permute_threshold: int = 0,
     skip_padded_tokens: bool = False,
-) -> jax.Array:
+    row_splits: int = 1,
+) -> jax.Array | tuple[jax.Array, ...]:
     """``fused_moe_func`` under EP with linear placement over
     ``replica_blocks`` expert blocks, with this rank's R replica slots
     ``replica_weights`` = (w1, w2, w1 scale, w2 scale), slot j holding local
     expert j of the block ``fused_moe_decode_kernel.replica_source_block``
     names. Each step's routes are balanced over every replicated expert's two
-    holders (``gmm_replica_routing``)."""
+    holders (``gmm_replica_routing``). With ``row_splits`` > 1 the output
+    comes as that many equal row blocks, so each block's consumer can start
+    on its own rows (``moe_gmm``)."""
     return _fused_moe(
         hidden_states,
         w1,
@@ -905,6 +923,7 @@ def fused_moe_func_with_replicas(
         return_rows=False,
         replica_weights=replica_weights,
         replica_blocks=replica_blocks,
+        row_splits=row_splits,
     )
 
 
@@ -932,8 +951,10 @@ def _fused_moe(
     return_rows: bool,
     replica_weights: tuple | None,
     replica_blocks: int,
-) -> jax.Array:
-    """The body of fused_moe_func and fused_moe_func_with_replicas."""
+    row_splits: int = 1,
+) -> jax.Array | tuple[jax.Array, ...]:
+    """The body of fused_moe_func and fused_moe_func_with_replicas;
+    `row_splits` only with replica slots (fused_moe_func_with_replicas')."""
 
     # Convert 3D scale [experts, blocks, N] to 4D [experts, blocks, 1, N]
     # expected by gmm_v2.
@@ -1089,5 +1110,9 @@ def _fused_moe(
         onehot_moe_permute_threshold=onehot_moe_permute_threshold,
         rhs_quant_dtype=rhs_quant_dtype,
         replica_weights=replica_weights,
+        row_splits=row_splits,
     )
-    return x[:num_tokens, :hidden_size]
+    if isinstance(x, tuple):
+        return tuple(block[:, :hidden_size] for block in x)
+    x = x[:num_tokens, :hidden_size]
+    return x if row_splits == 1 else tuple(jnp.split(x, row_splits))

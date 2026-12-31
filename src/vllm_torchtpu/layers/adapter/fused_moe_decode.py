@@ -214,6 +214,11 @@ def _gmm_layer(
     over n_ranks expert blocks), the routed GMM MoE balances each step's
     routes over every replicated expert's two holders."""
     activation = "silu" if swiglu_limit is None else "silu_and_mul_with_clamp"
+    # A TP-partial output is all-reduced by the caller in the row chunks of
+    # `row_chunked_all_reduce.row_chunks` on an output of x's width and dtype
+    # (the routed blocks and the shared + routed sums come per chunk).
+    tokens = x.shape[0]
+    chunks = 1 if reduce else row_chunks(tokens, x.shape[1] * x.dtype.itemsize)
     common = dict(
         topk=topk,
         activation=activation,
@@ -233,6 +238,7 @@ def _gmm_layer(
             start,
             tuple(replica_weights),
             replica_blocks=n_ranks,
+            row_splits=chunks,
             **common,
         )
     else:
@@ -251,8 +257,9 @@ def _gmm_layer(
             rhs_quant_dtype=None,
             **common,
         )
-    if routed_scale != 1.0:
-        routed = routed * routed_scale
+    # The routed output's rows of each chunk.
+    routed = routed if isinstance(routed, tuple) else tuple(jnp.split(routed, chunks))
+
     # Qwen2MoeMLP.forward: FP8 gate_up / down linears, SiluAndMul, and the
     # sigmoid of the replicated expert_gate linear (DeepseekV2MLP: no gate).
     i_s = shared_w2.shape[0]
@@ -267,7 +274,10 @@ def _gmm_layer(
         up = jnp.clip(up, -swiglu_limit, swiglu_limit)
         act = jax.nn.silu(gate.astype(jnp.float32)).astype(gate.dtype) * up
 
-    def shared_plus_routed(rows: slice) -> jax.Array:
+    def shared_plus_routed(rows: slice, routed: jax.Array) -> jax.Array:
+        """Shared + routed output of `rows`, given the routed output there."""
+        if routed_scale != 1.0:
+            routed = routed * routed_scale
         shared = _quantized_matmul_jax(
             act[rows], shared_w2, shared_w2_scale.reshape(-1)
         )
@@ -276,23 +286,23 @@ def _gmm_layer(
                 x[rows], shared_gate_weight.reshape(-1, 1).astype(x.dtype)
             )
             shared = jax.nn.sigmoid(gate_logit) * shared
-        return shared + routed[rows]
+        return shared + routed
 
-    if reduce:
-        return jax.lax.psum(shared_plus_routed(slice(None)), EP_AXIS_NAME)
-    tokens = x.shape[0]
-    chunks = row_chunks(tokens, x.shape[1] * x.dtype.itemsize)
     if chunks == 1:
-        return shared_plus_routed(slice(None))
-    # The caller all-reduces the output in the row chunks of
-    # `row_chunked_all_reduce.row_chunks`. Each chunk's down projection and
-    # sum is its own op, so that chunk's reduction starts once it is done and
-    # the later chunks' run beside it; the split of the concatenation into
-    # those chunks is then no copy. The quantization is per row, so the
-    # values are the same.
+        out = shared_plus_routed(slice(None), routed[0])
+        return jax.lax.psum(out, EP_AXIS_NAME) if reduce else out
+    # Each chunk's routed rows (post-processed by their own op, see
+    # `ragged_gather_reduce_v2`), down projection and sum are its own ops, so
+    # that chunk's reduction starts once they are done and the later chunks'
+    # run beside it; the caller's split of the concatenation into those
+    # chunks is then no copy. The quantization is per row, so the values are
+    # the same.
     step = tokens // chunks
     return jnp.concatenate(
-        [shared_plus_routed(slice(k * step, (k + 1) * step)) for k in range(chunks)]
+        [
+            shared_plus_routed(slice(k * step, (k + 1) * step), part)
+            for k, part in enumerate(routed)
+        ]
     )
 
 

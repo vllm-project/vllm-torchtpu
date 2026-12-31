@@ -131,14 +131,15 @@ def main_kernel(
     )
 
 
-@jax.jit(static_argnames=("reduce_group_size",))
+@jax.jit(static_argnames=("reduce_group_size", "row_splits"))
 def ragged_gather_reduce_v2(
     x: jax.Array,
     indices: jax.Array,
     topk_weights: jax.Array,
     valid_rows_mask: jax.Array,
     reduce_group_size: int,
-) -> jax.Array:
+    row_splits: int = 1,
+) -> jax.Array | tuple[jax.Array, ...]:
     """Gathers ``x`` by ``indices``, weights and masks, then reduces by group.
 
     Args:
@@ -147,9 +148,11 @@ def ragged_gather_reduce_v2(
       topk_weights: 1-D per-row weights, ``(input_size,)``.
       valid_rows_mask: 1-D bool mask of valid gathered rows, ``(input_size,)``.
       reduce_group_size: number of consecutive rows summed into one output row.
+      row_splits: return the output as this many equal row blocks.
 
     Returns:
-      Reduced output, ``(input_size // reduce_group_size, hidden_size)``.
+      Reduced output, ``(input_size // reduce_group_size, hidden_size)``, or
+      its ``row_splits`` row blocks.
     """
     # Step 1: Create config object.
     cfg = config.Config(
@@ -164,10 +167,13 @@ def ragged_gather_reduce_v2(
     )
 
     # Step 2: Fallback to compiler version if needed.
+    if cfg.output_size % row_splits:
+        raise ValueError(f"{cfg.output_size} rows do not split in {row_splits} blocks")
     if cfg.should_fallback:
-        return _fallback_implementation(
+        out = _fallback_implementation(
             x, indices, topk_weights, valid_rows_mask, reduce_group_size
         )
+        return out if row_splits == 1 else tuple(jnp.split(out, row_splits))
 
     # Step 3: Pre-process inputs (weights, padding, sort by validity).
     # Simplify topk gather by using fp32 and ensure data is always word aligned.
@@ -212,7 +218,20 @@ def ragged_gather_reduce_v2(
     )(scalar, x, topk_weights_f32)
 
     # Step 5: Post-process the output (drop padding, zero empty groups, cast).
-    out = out[: cfg.output_size, : cfg.hidden_size]
-    # TODO(kyuyeunk): Use zero initialization instead of masking.
-    out = jnp.where(mask[: cfg.output_size, None], out, jnp.zeros_like(out))
-    return out.astype(x.dtype)
+    def finish(raw: jax.Array, rows: slice) -> jax.Array:
+        out = raw[rows, : cfg.hidden_size]
+        # TODO(kyuyeunk): Use zero initialization instead of masking.
+        out = jnp.where(mask[rows, None], out, jnp.zeros_like(out))
+        return out.astype(x.dtype)
+
+    if row_splits == 1:
+        return finish(out, slice(0, cfg.output_size))
+    # One handle of the kernel's output per row block, so that each block's
+    # post-processing fuses into that block's consumer: XLA would otherwise
+    # sink the blocks' slices and post-process every row in one op ahead of
+    # all of them.
+    step = cfg.output_size // row_splits
+    handles = jax.lax.optimization_barrier((out,) * row_splits)
+    return tuple(
+        finish(raw, slice(k * step, (k + 1) * step)) for k, raw in enumerate(handles)
+    )
