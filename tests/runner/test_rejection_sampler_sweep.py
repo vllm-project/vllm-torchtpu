@@ -106,6 +106,7 @@ def _runner():
         max_num_reqs=192,
         vocab_size=4,
         _hidden_states_dtype=torch.float32,
+        _logits_dtype=None,
         device="cpu",
         spec_gather_bonus_and_target_logits=_logits,
         _precompile_timed=lambda name: contextlib.nullcontext(),
@@ -118,6 +119,7 @@ def _runner():
     runner._spec_verify_bucket_reachable = functools.partial(
         TPUModelRunner._spec_verify_bucket_reachable, runner
     )
+    runner._dummy_logits = functools.partial(TPUModelRunner._dummy_logits, runner)
     runner._max_spec_verify_len = functools.partial(
         TPUModelRunner._max_spec_verify_len, runner
     )
@@ -437,9 +439,11 @@ def test_rotated_sweep_holds_no_collective(
         _greedy_head_owner=object() if optional_paths else None,
         drafter=_drafter(probabilistic, vocab_size),
         _hidden_states_dtype=torch.float32,
+        _logits_dtype=None,
         device="cpu",
         _precompile_timed=lambda name: contextlib.nullcontext(),
     )
+    runner._dummy_logits = functools.partial(TPUModelRunner._dummy_logits, runner)
     monkeypatch.setattr(
         spec_verify_argmax,
         "spec_bonus_and_target_argmax",

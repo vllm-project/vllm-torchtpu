@@ -26,6 +26,7 @@ from tests.runner.runner_output_test_utils import (
     _sample_tokens_runner,
     run_sample_tokens,
 )
+from vllm_torchtpu.layers.adapter.sample import sampler_math
 from vllm_torchtpu.runner import token_id_logprobs, tpu_runner
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner, _get_padded_token_len
 
@@ -74,7 +75,7 @@ def test_gather_logprobs_for_token_ids_matches_exact_log_softmax():
     assert not use_custom[2:].any()
 
     # Pass flat 1D buffers matching runtime `stage_chunk_inputs` output.
-    out = token_id_logprobs.gather_logprobs(
+    out = sampler_math.gather_logprobs_impl(
         logits,
         sampled,
         include_topk=False,
@@ -129,7 +130,7 @@ def test_gather_logprobs_mixed_batch_topk_and_custom():
         max_logprobs=max_logprobs,
         include_topk=True,
     )
-    out = token_id_logprobs.gather_logprobs(
+    out = sampler_math.gather_logprobs_impl(
         logits,
         sampled,
         max_logprobs=max_logprobs,
@@ -446,7 +447,7 @@ def test_step_without_top_logprobs_gathers_the_sampled_token_alone():
     sampled token's logprob and rank equal the top-k graph's."""
     logits = torch.randn(4, 64, generator=torch.Generator().manual_seed(0))
     tokens = torch.tensor([[3], [10], [63], [0]])
-    top_k = token_id_logprobs.gather_logprobs(
+    top_k = sampler_math.gather_logprobs_impl(
         logits, tokens, max_logprobs=5, include_topk=True
     )
     calls: list[str] = []
