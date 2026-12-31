@@ -1285,6 +1285,7 @@ def build_glm_mla_pool_manifest(
     raw_tensors: Sequence[Any],
     block_size_tokens: int,
     per_layer_tags: bool = False,
+    expected_nope_tokens_per_row: int = 1,
 ) -> PoolManifest:
     """Builds the Pool Manifest for GLM MLA models.
 
@@ -1297,9 +1298,18 @@ def build_glm_mla_pool_manifest(
     ``per_layer_tags`` appends the layer index to every tag (``mla.nope.l3``)
     so a pipeline stage, which holds only some layers, sends each layer's
     cache to the same layer on the destination.
+
+    ``expected_nope_tokens_per_row`` defaults to ``1`` (exact FP8/BF16 check:
+    ``rows == block_size_tokens``); set to ``2`` under 4-bit TurboQuant to
+    admit 3-D ``uint32`` SparseCore NoPE caches with ``rows == block_size // 2``.
     """
     if block_size_tokens <= 0:
         raise ManifestError("block_size_tokens must be positive")
+    if expected_nope_tokens_per_row not in (1, 2):
+        raise ManifestError(
+            "expected_nope_tokens_per_row must be 1 or 2, "
+            f"got {expected_nope_tokens_per_row}"
+        )
     flat: list[tuple[str, str, str, Any]] = []
     for layer_name in sorted(named_kv_caches):
         cache = named_kv_caches[layer_name]
@@ -1367,17 +1377,17 @@ def build_glm_mla_pool_manifest(
             )
         live_stride = nbytes // num_blocks
         if class_tag(tag) == TAG_MLA_NOPE:
-            # One packed row per token in the nope layout, or 2 tokens per
-            # 128-word SparseCore row for 4-bit TurboQuant (`rows == block_size // 2`).
-            if not (
-                rows == block_size_tokens
-                or (
+            # One packed row per token by default, or 2 tokens per 128-word
+            # SparseCore row under 4-bit TurboQuant (`expected_nope_tokens_per_row=2`).
+            if expected_nope_tokens_per_row == 1:
+                valid_nope_rows = rows == block_size_tokens
+            else:
+                valid_nope_rows = (
                     len(shape) == 3
                     and itemsize == 4
-                    and rows * tokens_per_row == block_size_tokens
-                    and tokens_per_row == 2
+                    and rows * expected_nope_tokens_per_row == block_size_tokens
                 )
-            ):
+            if not valid_nope_rows:
                 raise ManifestError(
                     f"cache {layer_name} nope rows {rows} do not match the "
                     f"KV block size {block_size_tokens}"

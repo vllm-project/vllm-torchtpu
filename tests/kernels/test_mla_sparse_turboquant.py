@@ -559,8 +559,12 @@ def test_check_turboquant_sparse_mla_config_and_specs(monkeypatch) -> None:
         )
 
 
-def test_engine_args_create_engine_config_turboquant_sparse_mla(monkeypatch, tmp_path):
-    """Real EngineArgs.create_engine_config strips bare-index boundary skip layers."""
+def test_engine_args_create_engine_config_turboquant_sparse_mla(
+    monkeypatch, tmp_path, raiden_pd_env
+):
+    """Real EngineArgs.create_engine_config strips bare-index boundary skip layers
+    and admits DCP + Raiden P/D through TpuPlatform.check_and_update_config."""
+    from vllm.config.kv_transfer import KVTransferConfig
     from vllm.engine.arg_utils import EngineArgs
     from vllm.model_executor.layers.quantization.turboquant.config import (
         TurboQuantConfig,
@@ -633,6 +637,37 @@ def test_engine_args_create_engine_config_turboquant_sparse_mla(monkeypatch, tmp
     )
     with pytest.raises(NotImplementedError, match="skip_layers"):
         bad_args.create_engine_config()
+
+    raiden_pd_env()
+    dcp_raiden_args = EngineArgs(
+        model=model_dir,
+        dtype="bfloat16",
+        max_model_len=8192,
+        skip_tokenizer_init=True,
+        kv_cache_dtype="turboquant_4bit_nc",
+        tensor_parallel_size=2,
+        decode_context_parallel_size=2,
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="TPURaidenConnector", kv_role="kv_consumer"
+        ),
+    )
+    dcp_cfg = dcp_raiden_args.create_engine_config()
+    assert dcp_cfg.parallel_config.decode_context_parallel_size == 2
+    assert dcp_cfg.kv_transfer_config.kv_connector == "TPURaidenConnector"
+    assert dcp_cfg.cache_config.kv_cache_dtype_skip_layers == []
+
+    bad_offload_args = EngineArgs(
+        model=model_dir,
+        dtype="bfloat16",
+        max_model_len=8192,
+        skip_tokenizer_init=True,
+        kv_cache_dtype="turboquant_4bit_nc",
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="TPURaidenOffloadingConnector", kv_role="kv_both"
+        ),
+    )
+    with pytest.raises(NotImplementedError, match="Raiden P/D"):
+        bad_offload_args.create_engine_config()
 
 
 @pytest.mark.tpu_test
