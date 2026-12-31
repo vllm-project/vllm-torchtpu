@@ -1059,6 +1059,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
     # from one read, so the kernel never reads the feature while tracing.
     _batched_rpa_module: str = SHARED_BATCHED_RPA_PACKAGE
     _batched_rpa_options: tuple[str, ...] = ()
+    _turboquant_preset: str | None = None
     # Kernel pages per manager block that decode steps copy with one DMA;
     # set by `set_kv_run_pages()` (shared feature batched_rpa_kv_page_runs).
     kv_run_pages: int | None = None
