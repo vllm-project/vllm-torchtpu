@@ -466,18 +466,23 @@ def _tile(
     # Group 1 runs straight-line ahead of the loop, which removes a 0.8 us
     # gap after it on v7 T288. The loop then takes two steps per iteration
     # so every quantized-input slot is static; the rest run straight-line.
-    step(1, 1, 1, 1)
-    pairs = (groups - 3) // 2
+    # Tiles of more than MAX_TILE rows keep group 1 (and wo_b's window 0) in
+    # their loops instead: each copy of a matmul is ~10k bundles at 512 rows.
+    compact = tokens > MAX_TILE
+    loop_from = 1 if compact else 2
+    if not compact:
+        step(1, 1, 1, 1)
+    pairs = (groups - 1 - loop_from) // 2
 
     # The loop carries one slot when both rings have the same depth.
     def pair(p, cur):
-        g = 2 * p + 2
-        cur = step(g + 1, 1, *step(g, 0, *((cur, cur) if shared else cur)))
+        g, slot = 2 * p + loop_from, loop_from % 2
+        cur = step(g + 1, 1 - slot, *step(g, slot, *((cur, cur) if shared else cur)))
         return cur[0] if shared else cur
 
-    slots = (jnp.int32(2 % x_depth), jnp.int32(2 % w_depth))
+    slots = (jnp.int32(loop_from % x_depth), jnp.int32(loop_from % w_depth))
     jax.lax.fori_loop(0, pairs, pair, slots[0] if shared else slots)
-    for g in range(2 + 2 * pairs, groups - 1):
+    for g in range(loop_from + 2 * pairs, groups - 1):
         step(g, g % 2, g % x_depth, g % w_depth)
 
     with jax.named_scope("op_a_last"):
@@ -513,10 +518,12 @@ def _tile(
     # land during wo_a, so its matmul only waits for the quantize. Running it
     # on all rows at once beats splitting it into two row chunks that each
     # start as soon as they are quantized (v7 T288: 36.0 us vs 36.7 us).
+    first_window = 0 if compact else 1
     with jax.named_scope("op_b_quant"):
         s = ya[...] * jnp.float32(1.0 / 448.0)
         xs[...] = jnp.where(s == 0, 1.0, s)
-        wb_copy(0, 0).wait()
+        if not compact:
+            wb_copy(0, 0).wait()
         sb_copy.wait()
         for r in range(0, rows_p, QUANT_ROWS):
             rows = pl.ds(r, QUANT_ROWS)
@@ -525,8 +532,10 @@ def _tile(
                 cols = pl.ds(c, width)
                 a = y[rows, cols].astype(jnp.float32)
                 qb[rows, cols] = jnp.clip(a / scale, -448.0, 448.0).astype(qb.dtype)
-        project_b(0, 0)
-    refill_and_store(0, 0)
+        if not compact:
+            project_b(0, 0)
+    if not compact:
+        refill_and_store(0, 0)
 
     # Same operations as buffered._kernel's window loop. slot is window i's
     # ring slot, which window i + window_depth refills; returns i + 1's slot.
@@ -543,7 +552,7 @@ def _tile(
         refill_and_store(i, slot)
         return succ(slot, window_depth)
 
-    jax.lax.fori_loop(1, windows, window, jnp.int32(1))
+    jax.lax.fori_loop(first_window, windows, window, jnp.int32(first_window))
 
     with jax.named_scope("op_drain"):
         out_copy(windows - 2).wait()
