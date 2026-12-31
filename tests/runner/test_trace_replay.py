@@ -201,7 +201,6 @@ def _sampling_runner(all_greedy: bool) -> SimpleNamespace:
         TPUModelRunner._sample_chunk_logits,
         TPUModelRunner._sample_plain_chunk,
         TPUModelRunner._plain_chunk_processors,
-        TPUModelRunner._apply_temperature,
         TPUModelRunner._sampler_applies_topk_topp,
     ):
         setattr(runner, fn.__name__, fn.__get__(runner))
