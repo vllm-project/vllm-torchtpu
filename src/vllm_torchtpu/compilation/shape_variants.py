@@ -610,14 +610,37 @@ def aot_cache_tag() -> str | None:
     return f"trace{_session.traces}" if _session is not None else None
 
 
+# Set under `static_token_count`.
+_static_token_count = False
+
+
+@contextlib.contextmanager
+def static_token_count() -> Iterator[None]:
+    """Mark the compiled calls under it as traced for their own token count,
+    one trace per bucket (`tpu_compile`, which compiles with
+    `dynamic=False`): their forwards may branch on it."""
+    global _static_token_count
+    previous = _static_token_count
+    _static_token_count = True
+    try:
+        yield
+    finally:
+        _static_token_count = previous
+
+
 def can_branch_on_token_count() -> bool:
     """Whether a forward pass may branch on the dynamic token count.
 
-    True eagerly or inside backbone `warmup()`, where each side of a token-count
-    branch gets its own trace; False for auxiliary compiles outside warmup (such
-    as an MTP drafter), which must trace a single path.
+    True eagerly, inside backbone `warmup()` or under `static_token_count`,
+    where each side of a token-count branch gets its own trace; False for
+    other auxiliary compiles outside warmup (such as an MTP drafter traced
+    once for every bucket), which must trace a single path.
     """
-    return not torch.compiler.is_compiling() or aot_cache_tag() is not None
+    return (
+        not torch.compiler.is_compiling()
+        or aot_cache_tag() is not None
+        or _static_token_count
+    )
 
 
 def retrace(

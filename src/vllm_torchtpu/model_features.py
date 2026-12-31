@@ -152,6 +152,32 @@ class SharedFeatures:
     # softmax-scored MoE model shows no slower step with it.
     moe_router_topk_module: str = ""
 
+    # KV offload (`raiden_store.has_multi_shapes_kv_caches`): a KV cache
+    # whose MLA-family layers share one geometry is registered array by array
+    # all the same, because the runner splits each sparse-MLA layer's cache
+    # into (nope, rope) arrays of different shapes (a model that keeps its
+    # indexer state outside the KV cache spec shows one geometry in its specs).
+    # Off by default: the recorded specs of a dense MLA model with one
+    # geometry (DeepSeek-V3) look the same, and that model tiles one common
+    # row. TODO(OswaldHe): remove once the recorded leaf specs say which
+    # layers keep split (nope, rope) arrays, so the store decides from them
+    # for every model.
+    # Graph-neutral: only the host KV offload's registration reads it; no
+    # traced program does.
+    sparse_mla_kv_arrays_multi_shape: bool = dataclasses.field(
+        default=False, metadata=GRAPH_NEUTRAL
+    )
+
+    # Spec decode (`deepseek_v4_indexer.static_verify_q_len`): the runner
+    # leads the verify segment with the full windows of 1 + K queries and
+    # writes their count into `request_distribution[1]`, for a model whose
+    # attention ops score that segment as verify windows in a static
+    # query-length pass. Off by default: every other attention backend reads
+    # that segment as the prefill-only bucket. TODO(OswaldHe): remove once
+    # the attention layers the runner built declare the pass, so the runner
+    # decides from them for every model.
+    static_verify_windows: bool = False
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
