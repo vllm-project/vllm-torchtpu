@@ -1,8 +1,12 @@
 # GLM-Loop (`glm_loop`)
 
-Self-contained TPU model directory for GLM-Loop
-(`GlmLoopForCausalLM` / `GlmLoopForConditionalGeneration` / `GlmLoopMTPModel`,
-`model_type: glm_loop`, upstream vLLM PR #77220).
+Self-contained TPU model directory for GLM-5.4 / GLM-Loop
+([`zai-org/GLM-5.4`](https://huggingface.co/zai-org/GLM-5.4),
+[`zai-org/GLM-5.4-FP8`](https://huggingface.co/zai-org/GLM-5.4-FP8),
+[`zai-org/GLM-5.4-BF16`](https://huggingface.co/zai-org/GLM-5.4-BF16);
+`GlmLoopForCausalLM` / `GlmLoopForConditionalGeneration` / `GlmLoopMTPModel`,
+`model_type: glm_loop`, upstream
+[vllm-project/vllm#77220](https://github.com/vllm-project/vllm/pull/77220)).
 
 - **Support tier**: `Experimental`
 - **DRI**: `@CarmenDong`
@@ -12,18 +16,22 @@ Self-contained TPU model directory for GLM-Loop
 
 ## Directory Layout
 
-- `__init__.py`, `config.py`, `kv_config.py`, `layout.py`, `patch.py`:
-  framework-free plugin registration (`MODEL_DIRECTORIES`), HF config and
-  `VerifyAndUpdateConfig` hook, loop layer/weight layout, and control-plane
-  patches.
+- `__init__.py`, `entry.py`, `config.py`, `kv_config.py`, `layout.py`:
+  framework-free plugin registration (`MODEL_DIRECTORIES`), import-clean
+  `VerifyAndUpdateConfig` hook (`entry.py`), HF config and control-plane hooks
+  (`config.py`), runtime SWA KV-cache options (`kv_config.py`), and loop
+  layer/weight layout expansion (`layout.py`).
 - `model.py`, `mtp.py`: Loop Transformer decoder and MTP drafter wiring on TPU.
-- `layers/`: pure PyTorch/vLLM layer modules (no direct JAX/Pallas imports).
-- `ops/`: pure stateless PyTorch ops.
-- `adapter/`: model-owned dual-bank MLA and runner hook bridges.
-- `kernels/`: model-owned specialized JAX/Pallas kernels (each copied file
-  records its source path and commit hash in its header per R-3.2).
-- `experimental/`: opt-in performance experiments isolated from the core model
-  layers.
+- `ops/`: model-scoped JAX/Pallas op implementations and custom-op bridges
+  (e.g. `ops/dual_bank_mla.py`), hashed by `compilation/tpu_compiler.py`
+  alongside `kernels/` and `adapter/`.
+- `adapter/`: model-owned dual-bank MLA attention adapter and runner bridges
+  (e.g. `adapter/dual_bank_mla.py`).
+- `kernels/` *(planned)*: model-owned specialized JAX/Pallas kernels for
+  post-bring-up optimizations (each copied file records its source path and
+  commit hash in its header per R-3.2).
+- `experimental/` *(optional / planned)*: opt-in performance experiments
+  isolated from the core model layers.
 
 The compile cache key covers `_RUNTIME_CACHE_KEY_PATHS` plus every `kernels/`,
 `ops/`, and `adapter/` directory under `vllm_torchtpu/models/`. Any additional
