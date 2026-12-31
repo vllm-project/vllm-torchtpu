@@ -106,6 +106,14 @@ DCP_GQA_RS_BF16_KEY = "tpu_dcp_gqa_rs_bf16"
 # default GQA DCP decode merge path or superseded by a unified collective path.
 DCP_COMM_PACKED_A2A_KEY = "tpu_dcp_comm_packed_a2a"
 
+# Opt-in fused Pallas gated-MLP activation + dynamic FP8 quantization ahead of
+# per-channel or per-tensor FP8 down_proj on TPU v7x (Gemma 4). Off by default:
+# the fused kernel is not bit-identical to the unfused path.
+# TODO(#5221): flip the default on TPU v7x once throughput, HBM, and eval
+# parity are validated across supported Gemma 4 TP configs and nightly CI is
+# clean, or remove this key once FP8 MLP fusion paths are consolidated.
+FUSED_GATED_MLP_FP8_KEY = "tpu_fused_gated_mlp_fp8"
+
 # PrefixAwareScheduler also counts the prompt tokens an `ExternalPrefixProbe`
 # KV connector (host offload) could load as warm. Off by default because host
 # tokens still need new HBM blocks at admission; it becomes the default (and
