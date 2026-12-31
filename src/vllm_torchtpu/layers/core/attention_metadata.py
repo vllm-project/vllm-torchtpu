@@ -934,9 +934,11 @@ def split_staged_walk_products(
 
     Returns ({gid: table}, {gid: (state, ckpt | None, prefill_ckpt | None)},
     window_boundary), the second None without mamba entries and the third
-    None unless `two_slot`. `with_prefill_ckpts` and `two_slot` say whether
-    the products were computed with prefill checkpoint offsets and with
-    two-slot checkpoint rows.
+    None unless `two_slot` and `mamba_ckpt_window > 1`, the only case in
+    which `_staged_walk_products` emits a window boundary.
+    `with_prefill_ckpts` and `two_slot` say whether the products were
+    computed with prefill checkpoint offsets and with two-slot checkpoint
+    rows.
     """
     n_tables = len(gids)
     n_mamba = len(mamba_geom)
@@ -945,15 +947,15 @@ def split_staged_walk_products(
         return tables, None, None
     states = products[n_tables : n_tables + n_mamba]
     rest = products[n_tables + n_mamba :]
+    window_boundary = None
     if mamba_ckpt_window > 1:
         ckpts = rest[:n_mamba]
         rest = rest[n_mamba:]
+        if two_slot:
+            window_boundary = rest[0]
+            rest = rest[1:]
     else:
         ckpts = (None,) * n_mamba
-    window_boundary = None
-    if two_slot:
-        window_boundary = rest[0]
-        rest = rest[1:]
     # Prefill checkpoint ids follow, one per group that declares them.
     prefill_ckpts = iter(rest)
     mamba_products: dict[int, tuple] = {}

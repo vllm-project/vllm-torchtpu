@@ -33,7 +33,9 @@ from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadataBuilderContext,
     HostScheduleSnapshot,
     _gather_prefill_ckpt_ids,
+    _staged_walk_products,
     block_table_walk_plan,
+    split_staged_walk_products,
     stage_block_table_uploads,
     stage_h2d_upload,
 )
@@ -801,6 +803,39 @@ class TestAttentionMetadataBuilderPlumbing:
         assert set(ctx.staged_block_tables) == {0, 1}
         assert ctx.staged_mamba_products is None
         assert meta.mamba_state_indices is slot_ids
+
+    @pytest.mark.parametrize("prefill_ckpts", [False, True])
+    def test_split_reads_a_window_boundary_only_with_a_window(self, prefill_ckpts):
+        """_staged_walk_products emits the two-slot window boundary only with
+        a checkpoint window wider than 1, and split_staged_walk_products reads
+        it only then, so two_slot=True without a window splits like
+        two_slot=False."""
+        staged = torch.tensor([3, 4, 5, 6], dtype=torch.int32)
+        seq_lens = torch.tensor([20, 5], dtype=torch.int32)
+        table_geom = ((0, 2, 2),)
+        mamba_geom = ((0, 2, 16, 1 if prefill_ckpts else None),)
+        offsets = torch.ones(2, dtype=torch.int32) if prefill_ckpts else None
+        products = _staged_walk_products(
+            staged, seq_lens, table_geom, mamba_geom, 1, offsets, None, True
+        )
+
+        tables, mamba, window_boundary = split_staged_walk_products(
+            (0,), mamba_geom, 1, prefill_ckpts, products, two_slot=True
+        )
+        want_tables, want_mamba, _ = split_staged_walk_products(
+            (0,), mamba_geom, 1, prefill_ckpts, products
+        )
+
+        assert window_boundary is None
+        assert torch.equal(tables[0], want_tables[0])
+        state, ckpt, prefill_ckpt = mamba[0]
+        want_state, _, want_prefill_ckpt = want_mamba[0]
+        assert torch.equal(state, want_state)
+        assert ckpt is None
+        if prefill_ckpts:
+            assert torch.equal(prefill_ckpt, want_prefill_ckpt)
+        else:
+            assert prefill_ckpt is None
 
     @pytest.mark.parametrize("num_groups", [1, 3])
     def test_each_staged_walk_owns_its_host_buffer(self, num_groups):
