@@ -23,7 +23,7 @@ fewest round trips, at more bytes, which is the right trade while a step's
 latency outweighs its transfer. Mesh indices 2i and 2i + 1 should be the two
 TensorCores of one chip, so the first exchange takes the die-to-die link.
 
-Three variants take less time, with the same adds in the same order:
+Four variants take less time, with the same adds in the same order:
 - Live rows: only the rows up to the call's live-row count go on the wire when
   it fits a bucket of m / 4 or m / 2 rows (`fold_rows`); they are refolded
   lane-dense to [m, h * b / m] first, and rows from the bucket on come out 0,
@@ -33,21 +33,28 @@ Three variants take less time, with the same adds in the same order:
   same core on every other chip at once, and the pair exchanges the reduced
   halves back: one cross-chip round of half the bytes per peer, for one more
   die-to-die step.
+- Pair scatter-gather (n = 8, from `SCATTER_MIN_BYTES`): as the pair form,
+  but the cross-chip round is a direct reduce-scatter of the core's half over
+  the same core of every chip (each keeps a quarter of it) and a direct
+  all-gather of the summed quarters: a quarter of the half per peer, where
+  the pair form's cross-chip round sends the whole half to every peer and
+  starts to be bandwidth bound.
 - Direct (n = 4 only, up to `DIRECT_MAX_BYTES`): one exchange with every
   peer at once, for one round of latency at three times the bytes, which wins
   when the partial is small (the live rows of a decode step).
 
 The barrier semaphore gets one signal from each rank the call writes to (its
 butterfly partners; for the pair form the pair and the same core on every other
-chip; every rank for the direct form) and from this rank at entry, and is
-waited for all of them before the first remote copy, so every peer's receive
-buffers are live. Every rank takes the same form, so it signals the ranks that
-wait for it. A rank can only signal its next call's entry after it received
-this rank's data of the current one, which this rank sends after its own wait,
-so signals never cross calls. The same holds against the other kernels on
-collective id 0 in one program (the barrier semaphore is the id's): the result
-depends on every rank, so once a rank has it, every rank has passed this call's
-barrier. Every copy is waited before exit, so every semaphore ends at 0."""
+chip, also for the pair scatter-gather form; every rank for the direct form)
+and from this rank at entry, and is waited for all of them before the first
+remote copy, so every peer's receive buffers are live. Every rank takes the
+same form, so it signals the ranks that wait for it. A rank can only signal its
+next call's entry after it received this rank's data of the current one, which
+this rank sends after its own wait, so signals never cross calls. The same
+holds against the other kernels on collective id 0 in one program (the barrier
+semaphore is the id's): the result depends on every rank, so once a rank has
+it, every rank has passed this call's barrier. Every copy is waited before
+exit, so every semaphore ends at 0."""
 
 import functools
 
@@ -72,6 +79,14 @@ PAIR_MIN_BYTES = {4: 256 * 1024, 8: 32 * 1024}
 # on 4 and 8 ranks (8 ranks: 12.4-12.5 vs 15.4-16.5), and at 512 KiB on 8
 # (18.4-19.2 vs 20.7-20.9); the cutoff stays at the largest size measured on 4.
 PAIR_MAX_BYTES = 256 * 1024
+# Measured likewise (4 chips x 2 cores, chained calls, medians of 4 rounds),
+# pair scatter-gather against the pair form and XLA's all-reduce (with the
+# SparseCore all-reduce flags of a GLM-5.3-Flash deployment): 11.3 vs 12.3 vs
+# 16.2 at 256 KiB, 14.1 vs 18.7 vs 20.4 at 512 KiB, 21.1 vs 31.2 vs 25.5 at
+# 1 MiB, 33.8 vs 55.8 vs 34.0 at 2 MiB, so it serves from 256 KiB up to the
+# 1 MiB cutoff.
+SCATTER_MIN_BYTES = {8: 256 * 1024}
+SCATTER_MAX_BYTES = 1024 * 1024
 # Measured likewise (2 chips x 2 cores): the direct form 3.8 vs the butterfly's
 # 4.9 at 16 KiB, and 5.9-6.1 vs 5.5-5.7 at 64 KiB; 32 KiB is unmeasured.
 DIRECT_MAX_BYTES = 16 * 1024
@@ -113,6 +128,17 @@ def pairs_fit(n: int, w: int, lanes: int) -> bool:
     return n in PAIR_MIN_BYTES and (w // 2) % lanes == 0
 
 
+def scatter_fits(n: int, w: int, lanes: int) -> bool:
+    """Whether the pair scatter-gather form can take a partial of width w
+    over n ranks (rank counts it was measured at, lane-aligned quarters of a
+    core's half)."""
+    return n in SCATTER_MIN_BYTES and (w // n) % lanes == 0
+
+
+def _scatter(n: int, m: int, w: int, lanes: int) -> bool:
+    return scatter_fits(n, w, lanes) and m * w * 2 >= SCATTER_MIN_BYTES[n]
+
+
 def _pairs(n: int, m: int, w: int, lanes: int) -> bool:
     return pairs_fit(n, w, lanes) and m * w * 2 >= PAIR_MIN_BYTES[n]
 
@@ -148,6 +174,74 @@ def _butterfly(src, res, w, recv, part, send_sem, recv_sem, partners):
             src = part.at[s, :, cols]
         else:
             res[...] = total.astype(res.dtype)
+    for copy in sends:
+        copy.wait_send()
+
+
+def _tree_sum(parts: list):
+    """Pairwise sum in index order, each level rounded to bf16: the
+    butterfly's adds when parts[i] is rank i's partial."""
+    while len(parts) > 1:
+        parts = [
+            (parts[i].astype(F32) + parts[i + 1].astype(F32)).astype(BF16)
+            for i in range(0, len(parts), 2)
+        ]
+    return parts[0]
+
+
+def _scatter_gather(src, res, w, recv, part, send_sem, recv_sem, me, n):
+    """src [m, w] -> res, n = 8: the pair form with the cross-chip round as a
+    reduce-scatter and an all-gather over the same core of every chip. Core c
+    of a chip owns half c; rank (chip j, core c) owns quarter j of half c.
+    The chip sums go through the butterfly's adds, so the result is
+    bit-identical to it."""
+    chips = n // 2
+    hw = w // 2
+    q = hw // chips
+    pair = lax.bitwise_xor(me, 1)
+    core = lax.bitwise_and(me, 1)
+    chip = lax.shift_right_logical(me, 1)
+    same_core = [2 * j + core for j in range(chips)]
+    mine = pl.ds(pl.multiple_of(core * hw, hw), hw)
+    other = pl.ds(pl.multiple_of((1 - core) * hw, hw), hw)
+    # The pair's half, then this core's half of the chip sum.
+    got_pair = recv.at[0, :, pl.ds(0, hw)]
+    sends = [_remote(src.at[:, other], got_pair, send_sem.at[0], recv_sem.at[0], pair)]
+    _wait_recv(got_pair, recv_sem.at[0])
+    acc = part.at[0, :, pl.ds(0, hw)]
+    acc[...] = (src[:, mine].astype(F32) + got_pair[...].astype(F32)).astype(BF16)
+    # Slot j of recv[1] holds chip j's sum of the quarter this rank owns.
+    slots = recv.at[1, :, pl.ds(0, hw)]
+    mine_q = pl.ds(pl.multiple_of(chip * q, q), q)
+    for j, peer in enumerate(same_core):
+        sends.append(
+            _remote(
+                acc.at[:, pl.ds(j * q, q)],
+                slots.at[:, mine_q],
+                send_sem.at[1 + j],
+                recv_sem.at[1],
+                peer,
+            )
+        )
+    _wait_recv(slots, recv_sem.at[1])
+    red = part.at[1, :, pl.ds(0, q)]
+    red[...] = _tree_sum([slots[:, j * q : (j + 1) * q] for j in range(chips)])
+    col = pl.ds(pl.multiple_of(core * hw + chip * q, q), q)
+    for j, peer in enumerate(same_core):
+        sends.append(
+            _remote(
+                red, res.at[:, col], send_sem.at[1 + chips + j], recv_sem.at[2], peer
+            )
+        )
+    _wait_recv(res.at[:, mine], recv_sem.at[2])
+    # The pair owns the other half: write ours straight into its res.
+    last = 1 + 2 * chips
+    sends.append(
+        _remote(
+            res.at[:, mine], res.at[:, mine], send_sem.at[last], recv_sem.at[3], pair
+        )
+    )
+    _wait_recv(res.at[:, other], recv_sem.at[3])
     for copy in sends:
         copy.wait_send()
 
@@ -258,7 +352,7 @@ def _kernel(
         """Signal the ranks a call of width w writes to; returns its count."""
         if direct and _direct(n, m, w):
             peers = [jnp.int32(d) for d in range(n)]
-        elif _pairs(n, m, w, lanes):
+        elif _scatter(n, m, w, lanes) or _pairs(n, m, w, lanes):
             peers = [me, lax.bitwise_xor(me, 1), *_pair_cross_peers(me, n)]
         else:
             peers = [me, *partners]
@@ -270,6 +364,8 @@ def _kernel(
         pl.semaphore_wait(barrier, signals)
         if direct and _direct(n, m, w):
             _direct_exchange(src, res, w, slots, send_sem, recv_sem, me, n)
+        elif _scatter(n, m, w, lanes):
+            _scatter_gather(src, res, w, recv, part, send_sem, recv_sem, me, n)
         elif _pairs(n, m, w, lanes):
             _pair_exchange(src, res, w, recv, part, send_sem, recv_sem, me, n)
         else:
@@ -317,8 +413,9 @@ def all_reduce_call(
     scratch = [
         pltpu.VMEM((steps, m, h), BF16),
         pltpu.VMEM((max(steps - 1, 1), m, h), BF16),
-        # the butterfly's steps, or the pair form's (n = 8: pair, 3 peers, pair)
-        pltpu.SemaphoreType.DMA((steps + 2,)),
+        # the butterfly's steps, the pair form's (n = 8: pair, 3 peers, pair),
+        # or the pair scatter-gather's sends (pair, 2 per chip, pair)
+        pltpu.SemaphoreType.DMA((max(steps + 2, n + 2),)),
         pltpu.SemaphoreType.DMA((steps + 2,)),
     ]
     folds = fold_rows(m, h, lanes) if live_rows else ()

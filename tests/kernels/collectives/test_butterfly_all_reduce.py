@@ -61,6 +61,11 @@ CASES = [
     # the pair form on the live-row slabs of a 16-row call: 32 and 64 KiB
     (8, 16, 4096, 4),
     (8, 16, 4096, 8),
+    (8, 16, 4096, 1),
+    # the pair scatter-gather form: every row at 512 KiB and 1 MiB, a 256 KiB slab
+    (8, 64, 4096, 64),
+    (8, 128, 4096, 128),
+    (8, 64, 4096, 20),
     (8, 32, 4096, 16),
     (8, 32, 4096, 9),
     (8, 32, 4096, 5),
@@ -182,6 +187,7 @@ def test_all_reduce_on_cpu_devices(on_cpu_devices, n, m, h, live):
         # a 4-row bucket of [16, 256] refolds to 64 lanes; none of [16, 128] fits
         (16, 256, 4, 8),
         (16, 128, 4, 16),
+        (16, 4096, 1, 4),
     ],
 )
 def test_live_row_buckets(m, h, live, rows):

@@ -19,8 +19,9 @@ payloads (tens of KiB) are all latency. The butterfly all-reduce of
 `LowLatencyAllReduce` runs a model's compiled bf16 [tokens, hidden] TP
 all-reduces on it from the smallest compiled bucket the kernel fits up to
 `MAX_KERNEL_STEP_BYTES` / log2(n) bytes per rank (at least
-`butterfly.PAIR_MAX_BYTES` where the pair form fits), and leaves the others
-to vLLM's all-reduce.
+`butterfly.PAIR_MAX_BYTES` where the pair form fits, and
+`butterfly.SCATTER_MAX_BYTES` where the pair scatter-gather form does), and leaves
+the others to vLLM's all-reduce.
 The choice is a guard on the token count, which the backbone warmup traces
 each side of (compilation/shape_variants.py); the kernel reads its rank from
 the mesh, so the traces have the same inputs. When the runner keeps a
@@ -74,7 +75,8 @@ SELFTEST_TIMEOUT_S = 300
 # 8 ranks over 4 chips between 128 KiB (kernel ahead) and 256 KiB (XLA ahead);
 # 2 ranks still favour the kernel 1.8x at 512 KiB. Where the kernel's pair
 # form fits (4 and 8 ranks) it cuts the cross-chip bytes per peer and serves
-# up to `butterfly.PAIR_MAX_BYTES`.
+# up to `butterfly.PAIR_MAX_BYTES`; where the pair scatter-gather form fits (8
+# ranks), up to `butterfly.SCATTER_MAX_BYTES`.
 MAX_KERNEL_STEP_BYTES = 512 * 1024
 
 # One jax_op per (mesh, takes the padding mask, kernel token counts): torch_tpu
@@ -110,6 +112,8 @@ def _kernel_rows(vllm_config: VllmConfig, n: int, hidden: int) -> list[int] | st
     cap = MAX_KERNEL_STEP_BYTES // (n.bit_length() - 1)
     if butterfly.pairs_fit(n, hidden, info.num_lanes):
         cap = max(cap, butterfly.PAIR_MAX_BYTES)
+    if butterfly.scatter_fits(n, hidden, info.num_lanes):
+        cap = max(cap, butterfly.SCATTER_MAX_BYTES)
     sizes = vllm_config.compilation_config.compile_sizes or []
     rows = sorted(int(m) for m in sizes if int(m) * hidden * 2 <= cap)
     fits = [m for m in rows if butterfly.supported(n, m, hidden, info)]

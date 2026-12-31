@@ -106,7 +106,9 @@ def test_unsupported_layouts(groups, kwargs, why):
     [
         (4, [16, 32, 64, 128], 2048, [16, 32, 64]),
         (4, [16, 32, 64, 128], 4096, [16, 32]),
-        (8, [16, 32, 64, 128], 2048, [16, 32, 64]),
+        # 8 ranks: the pair scatter-gather form serves up to 1 MiB
+        (8, [16, 32, 64, 128, 256], 2048, [16, 32, 64, 128, 256]),
+        (8, [16, 32, 64, 128, 256], 4096, [16, 32, 64, 128]),
         (8, [16, 32, 8192], 4096, [16, 32]),
         # 1600-lane halves are not lane-aligned: no pair form, the butterfly's cap
         (8, [16, 32], 3200, [16]),
