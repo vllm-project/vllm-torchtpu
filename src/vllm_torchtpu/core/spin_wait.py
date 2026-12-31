@@ -50,6 +50,7 @@ _WAIT_HOOKS: list[Callable[[Any], None]] = []
 _READ_HOOKS: list[Callable[[Any], None]] = []
 _INIT_HOOKS: list[Callable[[Any], None]] = []
 _IDLE_HOOKS: list[Callable[[Any], None]] = []
+_idle_hook_depth = 0
 
 
 def source_sha256(fn: Any) -> str:
@@ -117,9 +118,14 @@ def wrap_input_queue(engine: Any) -> None:
     orig_get = q.get
 
     def get(block: bool = True, timeout: float | None = None) -> Any:
+        global _idle_hook_depth
         if block and threading.current_thread() is _MAIN and _IDLE_HOOKS and q.empty():
-            for hook in list(_IDLE_HOOKS):
-                hook(engine)
+            _idle_hook_depth += 1
+            try:
+                for hook in list(_IDLE_HOOKS):
+                    hook(engine)
+            finally:
+                _idle_hook_depth -= 1
         return orig_get(block, timeout)
 
     setattr(get, _PATCH_FLAG, True)
@@ -169,8 +175,9 @@ def ensure_spin_wait_installed() -> bool:
         orig_record_read = cond_cls.record_read
 
         def wait(self: Any, timeout_ms: Any = None) -> Any:
-            for hook in _WAIT_HOOKS:
-                hook(self)
+            if _idle_hook_depth == 0:
+                for hook in _WAIT_HOOKS:
+                    hook(self)
             return orig_wait(self, timeout_ms)
 
         def record_read(self: Any) -> Any:

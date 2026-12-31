@@ -16,9 +16,11 @@
 from __future__ import annotations
 
 import collections
+import time
 from types import SimpleNamespace
 
 import pytest
+from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
 from vllm.v1.executor.multiproc_executor import MultiprocExecutor, WorkerProc
 from vllm.v1.outputs import KVConnectorOutput
 
@@ -32,9 +34,11 @@ class _FakeMQ:
         self.items = collections.deque(items)
         self.reads = 0
         self.spin_calls = []
+        self.timeouts = []
 
     def dequeue(self, timeout=None):
         self.reads += 1
+        self.timeouts.append(timeout)
         item = self.items.popleft()
         if isinstance(item, BaseException):
             raise item
@@ -331,38 +335,74 @@ class TestFaninLate:
     def test_tpu_multiproc_executor_init_and_collective_rpc_forwarding(
         self, monkeypatch
     ):
+        monkeypatch.setattr(spin_wait, "_INIT_HOOKS", [])
         monkeypatch.setattr(spin_wait, "_IDLE_HOOKS", [])
-        monkeypatch.setattr(MultiprocExecutor, "_init_executor", lambda self: None)
         monkeypatch.setattr(
             "vllm_torchtpu._patch_multiproc_worker_global_rank_env", lambda: None
         )
-        agg = _FakeAgg()
+        worker_counts: list[int] = []
 
-        # Engaged path registers drain_on_idle and sets _fanin_late_active=True.
-        ex_on = object.__new__(TpuMultiprocExecutor)
-        ex_on.vllm_config = SimpleNamespace(
-            additional_config={FANIN_LATE_KEY: True},
-            parallel_config=SimpleNamespace(pipeline_parallel_size=1),
-        )
-        ex_on.response_mqs = [object(), object()]
-        ex_on.kv_output_aggregator = agg
-        ex_on.ec_output_aggregator = None
-        ex_on.output_rank = 0
-        ex_on._init_executor()
+        def fake_super_init(self):
+            self.response_mqs = [object() for _ in range(worker_counts.pop(0))]
+            self.output_rank = 0
+
+        monkeypatch.setattr(MultiprocExecutor, "_init_executor", fake_super_init)
+
+        def make_vllm_config(world_size: int) -> SimpleNamespace:
+            return SimpleNamespace(
+                model_config=None,
+                cache_config=None,
+                lora_config=None,
+                load_config=None,
+                parallel_config=SimpleNamespace(
+                    pipeline_parallel_size=1,
+                    world_size=world_size,
+                ),
+                scheduler_config=None,
+                device_config=None,
+                speculative_config=None,
+                observability_config=None,
+                additional_config={FANIN_LATE_KEY: True},
+            )
+
+        fake_conn = SimpleNamespace(get_finished_count=lambda: None)
+
+        # Build through real Executor.__init__ (kv/ec aggregators do NOT exist
+        # during _init_executor), then populate aggregators as EngineCore.__init__
+        # does, then run spin_wait._INIT_HOOKS as EngineCoreProc.__init__ does.
+        # 1. Refused path (TP=1) leaves _fanin_late_active=False and _IDLE_HOOKS empty.
+        worker_counts.append(1)
+        ex_refused = TpuMultiprocExecutor(make_vllm_config(1))  # type: ignore[arg-type]
+        assert ex_refused._fanin_late_active is False
+        assert fanin_late.engage_on_engine_init in spin_wait._INIT_HOOKS
+        ex_refused.init_kv_output_aggregator(fake_conn)  # type: ignore[arg-type]
+        for hook in list(spin_wait._INIT_HOOKS):
+            hook(SimpleNamespace(model_executor=ex_refused))
+        assert ex_refused._fanin_late_active is False
+        assert spin_wait._IDLE_HOOKS == []
+
+        # 2. Refused when EC output aggregator is active even with TP=2.
+        worker_counts.append(2)
+        ex_ec = TpuMultiprocExecutor(make_vllm_config(2))  # type: ignore[arg-type]
+        ex_ec.init_kv_output_aggregator(fake_conn)  # type: ignore[arg-type]
+        ex_ec.init_ec_output_aggregator()
+        for hook in list(spin_wait._INIT_HOOKS):
+            hook(SimpleNamespace(model_executor=ex_ec))
+        assert ex_ec._fanin_late_active is False
+        assert spin_wait._IDLE_HOOKS == []
+
+        # 3. Engaged path (TP=2 + KV aggregator only) activates and registers on_idle.
+        worker_counts.append(2)
+        ex_on = TpuMultiprocExecutor(make_vllm_config(2))  # type: ignore[arg-type]
+        assert ex_on._fanin_late_active is False
+        ex_on.init_kv_output_aggregator(fake_conn)  # type: ignore[arg-type]
+        for hook in list(spin_wait._INIT_HOOKS):
+            hook(SimpleNamespace(model_executor=ex_on))
         assert ex_on._fanin_late_active is True
         assert fanin_late.drain_on_idle in spin_wait._IDLE_HOOKS
 
-        # Refused path (TP=1) leaves _fanin_late_active=False.
-        ex_refused = object.__new__(TpuMultiprocExecutor)
-        ex_refused.vllm_config = ex_on.vllm_config
-        ex_refused.response_mqs = [object()]
-        ex_refused.kv_output_aggregator = agg
-        ex_refused.ec_output_aggregator = None
-        ex_refused.output_rank = 0
-        ex_refused._init_executor()
-        assert ex_refused._fanin_late_active is False
-
         # Verify all collective_rpc parameters forward to super() / late path.
+        agg = ex_on.kv_output_aggregator
         calls: list[tuple[str, dict]] = []
 
         def _rec(tag):
@@ -502,3 +542,152 @@ class TestFaninLate:
                     ex_noft, "take_draft_token_ids", unique_reply_rank=0
                 )
             assert agg_noft.ft_deferred == []
+
+    def test_real_kv_output_aggregator_counts_across_late_carry(self, monkeypatch):
+        monkeypatch.setattr(fanin_late, "stats", dict.fromkeys(fanin_late.stats, 0))
+        ok = WorkerProc.ResponseStatus.SUCCESS
+        real_agg = KVOutputAggregator(expected_finished_count=2)
+        sched_out = SimpleNamespace(has_sync_kv_loads=False)
+
+        r0_step1 = SimpleNamespace(
+            kv_connector_output=KVConnectorOutput(finished_sending={"req-1"})
+        )
+        r1_step1 = SimpleNamespace(
+            kv_connector_output=KVConnectorOutput(finished_sending={"req-1"})
+        )
+        r0_step2 = SimpleNamespace(kv_connector_output=KVConnectorOutput())
+        r1_step2 = SimpleNamespace(kv_connector_output=KVConnectorOutput())
+
+        ex, _ = _make_ex(
+            [[(ok, r0_step1), (ok, r0_step2)], [(ok, r1_step1), (ok, r1_step2)]],
+            kv_agg=real_agg,
+        )
+        out1 = fanin_late.collective_rpc_late(
+            ex,
+            "execute_model",
+            args=(sched_out,),
+            unique_reply_rank=0,
+            kv_output_aggregator=real_agg,
+        )
+        assert out1.kv_connector_output.finished_sending is None
+
+        out2 = fanin_late.collective_rpc_late(
+            ex,
+            "execute_model",
+            args=(sched_out,),
+            unique_reply_rank=0,
+            kv_output_aggregator=real_agg,
+        )
+        assert out2.kv_connector_output.finished_sending == {"req-1"}
+
+    def test_pending_deadline_bounds_idle_drain_and_caps_by_caller(self, monkeypatch):
+        monkeypatch.setattr(fanin_late, "stats", dict.fromkeys(fanin_late.stats, 0))
+        ok = WorkerProc.ResponseStatus.SUCCESS
+        agg = _FakeAgg()
+        sched_out = SimpleNamespace(has_sync_kv_loads=False)
+
+        # 1. Step timeout is preserved on pending entry and bounds drain_on_idle.
+        ex, (_, mq1) = _make_ex([[(ok, "r0")], [(ok, "r1")]], kv_agg=agg)
+        fanin_late.collective_rpc_late(
+            ex,
+            "execute_model",
+            timeout=30.0,
+            args=(sched_out,),
+            unique_reply_rank=0,
+            kv_output_aggregator=agg,
+        )
+        fanin_late.drain_on_idle(SimpleNamespace(model_executor=ex))
+        assert mq1.timeouts[-1] is not None
+        assert 0.0 <= mq1.timeouts[-1] <= 30.0
+
+        # 2. Tighter caller deadline caps the stored pending deadline.
+        ex2, (_, mq1_b) = _make_ex([[(ok, "r0")], [(ok, "r1")]], kv_agg=agg)
+        fanin_late.collective_rpc_late(
+            ex2,
+            "execute_model",
+            timeout=60.0,
+            args=(sched_out,),
+            unique_reply_rank=0,
+            kv_output_aggregator=agg,
+        )
+        fanin_late.drain_pending(ex2, method="next", deadline=time.monotonic() + 2.0)
+        assert mq1_b.timeouts[-1] is not None
+        assert 0.0 <= mq1_b.timeouts[-1] <= 2.5
+
+    def test_broadcast_before_drain_error_tracks_or_drains_current_replies(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr(fanin_late, "stats", dict.fromkeys(fanin_late.stats, 0))
+        ok = WorkerProc.ResponseStatus.SUCCESS
+        fail_kv = WorkerProc.ResponseStatus.FAILURE_WITH_KV_OUTPUT
+        sched_out = SimpleNamespace(has_sync_kv_loads=False)
+
+        # 1. FT failure during drain_pending drains and salvages the just-broadcast
+        # RPC's reply so a subsequent handle_ft_command reads fresh replies.
+        agg_ft = _FakeAgg()
+        kv_late = KVConnectorOutput()
+        kv_cur = KVConnectorOutput()
+        ex_ft, (mq0, mq1) = _make_ex(
+            [
+                [
+                    (ok, "r0-step1"),
+                    (ok, SimpleNamespace(kv_connector_output=kv_cur)),
+                    (ok, "ft-mask"),
+                ],
+                [(fail_kv, kv_late)],
+            ],
+            ft=True,
+            kv_agg=agg_ft,
+        )
+        fanin_late.collective_rpc_late(
+            ex_ft,
+            "execute_model",
+            args=(sched_out,),
+            unique_reply_rank=0,
+            kv_output_aggregator=agg_ft,
+        )
+        with pytest.raises(RuntimeError, match="One or more workers failed"):
+            fanin_late.collective_rpc_late(
+                ex_ft, "take_draft_token_ids", unique_reply_rank=0
+            )
+        assert agg_ft.ft_deferred == [[kv_late], [kv_cur]]
+        assert not fanin_late._st(ex_ft)["pending"]
+        assert (
+            fanin_late.collective_rpc_late(
+                ex_ft, "handle_ft_command", unique_reply_rank=0
+            )
+            == "ft-mask"
+        )
+        assert mq0.reads == 3 and mq1.reads == 1
+
+        # 2. TimeoutError during drain_pending tracks the just-broadcast RPC on
+        # st["pending"] behind the timed-out entry; retry drains both in FIFO order.
+        agg_to = _FakeAgg()
+        ex_to, (t0, t1) = _make_ex(
+            [
+                [(ok, "r0-step1"), (ok, "stale-draft"), (ok, "fresh-reply")],
+                [TimeoutError("slow"), (ok, "r1-step1")],
+            ],
+            kv_agg=agg_to,
+        )
+        fanin_late.collective_rpc_late(
+            ex_to,
+            "execute_model",
+            args=(sched_out,),
+            unique_reply_rank=0,
+            kv_output_aggregator=agg_to,
+        )
+        with pytest.raises(TimeoutError, match="timed out"):
+            fanin_late.collective_rpc_late(
+                ex_to, "take_draft_token_ids", unique_reply_rank=0
+            )
+        assert [list(r) for r, _, _ in fanin_late._st(ex_to)["pending"]] == [[1], [0]]
+        fanin_late.drain_on_idle(SimpleNamespace(model_executor=ex_to))
+        assert not fanin_late._st(ex_to)["pending"]
+        assert (
+            fanin_late.collective_rpc_late(
+                ex_to, "take_draft_token_ids", unique_reply_rank=0
+            )
+            == "fresh-reply"
+        )
+        assert t0.reads == 3 and t1.reads == 2

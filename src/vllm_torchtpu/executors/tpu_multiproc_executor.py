@@ -27,13 +27,12 @@ from vllm_torchtpu.core import fanin_late, spin_wait
 from vllm_torchtpu.executors.kv_block_override import (
     adopt_worker_num_gpu_blocks_override,
 )
-from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.worker import cpu_pinning
-
-logger = init_logger(__name__)
 
 
 class TpuMultiprocExecutor(MultiprocExecutor):
+    _fanin_late_active: bool = False
+
     def _init_executor(self) -> None:
         # EngineCore does not run platform patch setup before spawning workers.
         from vllm_torchtpu import _patch_multiproc_worker_global_rank_env
@@ -42,21 +41,12 @@ class TpuMultiprocExecutor(MultiprocExecutor):
         super()._init_executor()
         self._fanin_late_active = False
         if fanin_late.enabled(self.vllm_config):
-            why = fanin_late.engaged(self)
-            if why:
-                logger.warning(
-                    "tpu_fanin_late not engaged: %s; replies are read as before",
-                    why,
-                )
-            else:
-                self._fanin_late_active = True
-                spin_wait.register_wait_hooks(on_idle=fanin_late.drain_on_idle)
-                logger.info(
-                    "tpu_fanin_late engaged: non-output ranks' step replies read "
-                    "one call late (%d workers, output rank %s)",
-                    len(self.response_mqs),
-                    self.output_rank,
-                )
+            # Aggregators are created after _init_executor() in Executor.__init__
+            # and populated in EngineCore.__init__, so defer engagement until
+            # EngineCoreProc.__init__ finishes (before spin_wait checks _IDLE_HOOKS).
+            spin_wait.register_wait_hooks(
+                on_engine_init=fanin_late.engage_on_engine_init
+            )
 
     def collective_rpc(  # type: ignore[override]
         self,
