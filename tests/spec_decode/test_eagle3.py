@@ -3954,14 +3954,15 @@ def test_resolve_draft_rows(monkeypatch, enabled, supported, runner, expected):
     assert proposer._resolve_draft_rows() is expected
 
 
-def test_propose_with_draft_rows_raises_if_fused_loop_falls_back():
+@pytest.mark.parametrize("draft_rows", [True, False])
+def test_propose_with_draft_rows_raises_if_fused_loop_falls_back(draft_rows):
     """With `_draft_rows` active and K > 1, falling back from the fused loop
-    must raise rather than calling `draft_model` without `draft_rows`."""
+    must raise; without `_draft_rows`, it falls back to `run_draft_step`."""
     device = torch.device("cpu")
     hidden_size, vocab = 8, 32
     proposer = make_proposer(draft_tp=1, method="mtp")
     proposer.speculative_config.num_speculative_tokens = 2
-    proposer._draft_rows = True
+    proposer._draft_rows = draft_rows
     proposer._mtp_fused_loop = object()
     proposer.runner = SimpleNamespace(
         input_batch=SimpleNamespace(num_reqs=2),
@@ -3993,6 +3994,11 @@ def test_propose_with_draft_rows_raises_if_fused_loop_falls_back():
         ).float()
     )
     proposer._draft_gather_positions = lambda pos, idx: pos.index_select(0, idx)
+    proposer._draft_gather_rows = lambda h, pos, lh, idx: (
+        h.index_select(0, idx),
+        pos.index_select(0, idx),
+        lh.index_select(0, idx),
+    )
     proposer._draft_propose_token = lambda hidden: (
         proposer.draft_model.compute_logits(hidden).argmax(-1).to(torch.int32)
     )
@@ -4002,19 +4008,36 @@ def test_propose_with_draft_rows_raises_if_fused_loop_falls_back():
         torch.tensor([2, 6, 6, 6], device=device),
         np.zeros(2, dtype=np.int32),
     )
-    proposer._forward_draft = lambda **kw: (
-        torch.zeros((16, hidden_size), device=device),
-        torch.zeros((16, hidden_size), device=device),
-    )
+    seen_steps: list[int] = []
+
+    def _forward_draft(*, input_ids, step_idx, **_kw):
+        seen_steps.append(step_idx)
+        n = input_ids.shape[0]
+        return (
+            torch.zeros((n, hidden_size), device=device),
+            torch.zeros((n, hidden_size), device=device),
+        )
+
+    proposer._forward_draft = _forward_draft
     proposer._run_mtp_fused_loop = lambda **_kw: None
 
-    with pytest.raises(RuntimeError, match="fused MTP draft loop"):
-        proposer.propose(
+    if draft_rows:
+        with pytest.raises(RuntimeError, match="fused MTP draft loop"):
+            proposer.propose(
+                sampled_token_ids=[[0], [0]],
+                discard_sampled_tokens_req_indices=[],
+                num_rejected_tokens_np=None,
+                scheduler_output=SimpleNamespace(num_scheduled_tokens={}),
+            )
+    else:
+        drafts = proposer.propose(
             sampled_token_ids=[[0], [0]],
             discard_sampled_tokens_req_indices=[],
             num_rejected_tokens_np=None,
             scheduler_output=SimpleNamespace(num_scheduled_tokens={}),
         )
+        assert len(drafts) == 2 and all(len(d) == 2 for d in drafts)
+        assert seen_steps == [0, 1]
 
 
 def test_propose_with_draft_rows_uses_row_outputs_as_carries():
