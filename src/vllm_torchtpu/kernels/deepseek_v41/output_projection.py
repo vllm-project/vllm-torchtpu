@@ -354,10 +354,11 @@ def _tile(
             cols = aligned(g * width + (2 * mx + p) * MXU_TILE, MXU_TILE)
             v = ((r * (1.0 / ia[slot, rows])) * sav[:, cols]).astype(y.dtype)
             y[rows, cols] = v
-            # wo_b's row amax, exact: max is order independent.
+            # wo_b's row amax, exact: max is order independent, and abs and
+            # max of BF16 values widen to the same F32 result.
             ya[rows] = jnp.maximum(
                 ya[rows],
-                jnp.max(jnp.abs(v.astype(jnp.float32)), axis=1, keepdims=True),
+                jnp.max(jnp.abs(v), axis=1, keepdims=True).astype(ya.dtype),
             )
 
         mxu_matmul(
