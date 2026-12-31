@@ -207,7 +207,7 @@ def test_strip_prefill_only_padding_real_scheduler_rollback(
     )
     assert req.num_computed_tokens == 49
     assert req.num_output_placeholders == 0
-    assert req.output_token_ids == [99]
+    assert list(req.output_token_ids) == [99]
 
 
 @pytest.mark.parametrize("bucket", [1, 4])
