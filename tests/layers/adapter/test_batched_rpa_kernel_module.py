@@ -132,6 +132,25 @@ def test_the_module_builds_the_entry_call(monkeypatch):
     ]
 
 
+def test_the_module_rejects_subspace_rpa_kv_shapes(monkeypatch):
+    import jax
+    import jax.numpy as jnp
+
+    module, _ = _stub_module(monkeypatch)
+    k_stub = jax.ShapeDtypeStruct((4, 2, 128), jnp.bfloat16)
+    v_stub = jax.ShapeDtypeStruct((4, 2, 512), jnp.bfloat16)
+    pos_args = [None, None, k_stub, v_stub, *([None] * 8)]
+    with pytest.raises(NotImplementedError, match="custom batched_rpa_kernel_module"):
+        adapter._pallas_rpa_kernel_batched(
+            *pos_args,
+            mesh=None,
+            sliding_window=None,
+            skip_kv_update=False,
+            kv_layout=_LANE,
+            rpa_kernel_module=module.__name__,
+        )
+
+
 def test_layers_bind_the_module_flags(monkeypatch):
     from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
     from vllm.config.attention import AttentionConfig
