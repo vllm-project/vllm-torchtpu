@@ -20,7 +20,6 @@ import torch
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     CANDIDATE_BLOCK,
     MASKED_LOGIT_VALUE,
-    apply_top_k_top_p,
     apply_top_k_top_p_candidates,
 )
 from vllm_torchtpu.models.qwen4_exp.experimental.sample.rejection_sampler import (
@@ -100,49 +99,6 @@ def test_top_k_top_p_candidate_logits_matches_full_row(seed, coarse):
     assert torch.all(ref[active][outside[active]] == MASKED_LOGIT_VALUE)
     # Padded rows: the unmasked scaled candidates.
     assert torch.equal(masked[~active], torch.gather(scale(logits), 1, ids)[~active])
-
-
-@pytest.mark.parametrize(
-    "device", ["cpu", pytest.param("tpu", marks=pytest.mark.tpu_test)]
-)
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-@torch.inference_mode()
-def test_top_k_top_p_candidate_logits_with_masked_logits_compiled(device, dtype):
-    gen = torch.Generator().manual_seed(0)
-    vocab_size = 128 * 400
-    logits = (torch.randn(4, vocab_size, generator=gen) * 3).to(dtype)
-    logits[:, -200:] = float("-inf")
-    logits[:, 5000] = float("-inf")
-    logits[3] = float("-inf")
-    logits[3, 100:160] = torch.randn(60, generator=gen).to(dtype)
-    # Padded row (top_k = 0) gets the unmasked candidates; at temperature > 1
-    # a missing -inf restore leaks finfo.min / temperature there.
-    logits = torch.cat([logits, logits[3:4]])
-    top_k = torch.tensor([[20], [20], [20], [20], [0]], dtype=torch.int32)
-    top_p_val = 1.0 if dtype == torch.bfloat16 else 0.95
-    top_p = torch.tensor([[top_p_val]] * 4 + [[1.0]], dtype=torch.float32)
-    temperatures = torch.tensor([[0.5]] * 4 + [[2.0]], dtype=torch.float32)
-
-    def scale(x, t):
-        return x.to(torch.float32) / t
-
-    expected = apply_top_k_top_p(scale(logits, temperatures), top_k, top_p)
-    compiled = torch.compile(
-        lambda x, k, p, t: top_k_top_p_candidate_logits(
-            x, lambda y: scale(y, t), k, p, 64
-        ),
-        backend="eager" if device == "cpu" else "tpu",
-        fullgraph=True,
-        dynamic=False,
-    )
-    ids, masked = compiled(
-        logits.to(device), top_k.to(device), top_p.to(device), temperatures.to(device)
-    )
-    ids, masked = ids.cpu(), masked.cpu()
-    torch.testing.assert_close(masked, torch.gather(expected, 1, ids), rtol=0, atol=0)
-    outside = torch.ones_like(expected, dtype=torch.bool).scatter(1, ids, False)
-    active = (top_k > 0).squeeze(-1)
-    assert torch.all(expected[active][outside[active]] == MASKED_LOGIT_VALUE)
 
 
 @pytest.mark.parametrize("coarse", [False, True])

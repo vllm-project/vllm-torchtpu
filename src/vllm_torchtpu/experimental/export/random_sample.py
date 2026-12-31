@@ -33,9 +33,9 @@ cover, while an artifact must stay compilable by later PJRT plugins.
 import torch
 
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
-    CANDIDATE_BLOCK,
     MASKED_LOGIT_VALUE,
     apply_top_k_top_p,
+    gather_candidate_blocks,
 )
 
 SAMPLING_EPS = 1e-5
@@ -67,21 +67,11 @@ def apply_top_k_top_p_candidates(
       top_p: [batch, 1].
       num_blocks: candidate blocks, at most vocab_size // CANDIDATE_BLOCK.
     """
-    rows, vocab_size = logits.shape
-    # TODO(https://github.com/google-pytorch/torch_tpu/issues/7812): remove the
-    # clamp and -inf restore once compiled TPU topk+gather handles -inf blocks.
-    floor = torch.finfo(logits.dtype).min
-    blocks = logits.reshape(
-        rows, vocab_size // CANDIDATE_BLOCK, CANDIDATE_BLOCK
-    ).clamp_min(floor)
-    block_max = blocks.amax(dim=-1)
-    order = torch.sort(block_max, dim=-1, descending=True, stable=True).indices
-    block_ids = order[:, :num_blocks]
-    candidates = torch.gather(
-        blocks, 1, block_ids.unsqueeze(-1).expand(-1, -1, CANDIDATE_BLOCK)
-    ).reshape(rows, num_blocks * CANDIDATE_BLOCK)
-    candidates = torch.where(
-        candidates != floor, candidates, torch.full_like(candidates, float("-inf"))
+    candidates = gather_candidate_blocks(
+        logits,
+        lambda block_max: torch.sort(
+            block_max, dim=-1, descending=True, stable=True
+        ).indices[:, :num_blocks],
     )
     kept = apply_top_k_top_p(candidates, top_k, top_p) > MASKED_LOGIT_VALUE
     inf = torch.full_like(candidates, float("inf"))
