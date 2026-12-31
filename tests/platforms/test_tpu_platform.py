@@ -2356,6 +2356,10 @@ def test_check_and_update_config_rejects_invalid_raiden_sync_config():
 
 class _TestModelOwnedKVConnector:
     @classmethod
+    def get_required_kvcache_layout(cls, vllm_config):
+        return None
+
+    @classmethod
     def build_kv_connector_stats(cls, data: dict | None = None):
         from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
             KVConnectorStats,

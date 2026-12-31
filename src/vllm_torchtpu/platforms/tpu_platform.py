@@ -767,6 +767,29 @@ def _validate_model_kv_connector(
         )
 
 
+def _validate_supported_kv_connectors(vllm_config: "VllmConfig") -> None:
+    """Reject unsupported or wrong-architecture KV connectors before layout
+    resolution imports their classes."""
+    kv_transfer_config = vllm_config.kv_transfer_config
+    if kv_transfer_config is None:
+        return
+    model_config = vllm_config.model_config
+    model_architectures = None if model_config is None else model_config.architectures
+    if kv_transfer_config.kv_connector is not None:
+        _validate_model_kv_connector(kv_transfer_config.kv_connector, model_config)
+    supported_kv_connectors = (
+        BUILTIN_SUPPORTED_TPU_KV_CONNECTORS
+        | extra_supported_tpu_kv_connectors(model_architectures or ())
+    )
+    assert kv_transfer_config.kv_connector in supported_kv_connectors, (
+        f"TPU only supports the following KV connectors: "
+        f"{supported_kv_connectors}, but got "
+        f"'{kv_transfer_config.kv_connector}'."
+    )
+    for child_name in kv_connector_names(kv_transfer_config, ("TPUMultiConnector",)):
+        _validate_model_kv_connector(child_name, model_config)
+
+
 def _register_tpu_kv_connectors() -> None:
     """Register TPU-specific KV connectors lazily in vLLM's factory registry.
 
@@ -1329,6 +1352,7 @@ class TpuPlatform(Platform):
             vllm_config=vllm_config,
         )
         _register_tpu_kv_connectors()
+        _validate_supported_kv_connectors(vllm_config)
         _register_tpu_weight_transfer_engines()
         # Apply before VllmConfig is pickled so EngineCore and all workers see
         # the same setting.
@@ -1834,29 +1858,11 @@ class TpuPlatform(Platform):
 
         kv_transfer_config = vllm_config.kv_transfer_config
         if kv_transfer_config is not None:
-            model_architectures = (
-                None if model_config is None else model_config.architectures
-            )
-            if kv_transfer_config.kv_connector is not None:
-                _validate_model_kv_connector(
-                    kv_transfer_config.kv_connector, model_config
-                )
-            supported_kv_connectors = (
-                BUILTIN_SUPPORTED_TPU_KV_CONNECTORS
-                | extra_supported_tpu_kv_connectors(model_architectures)
-            )
-            assert kv_transfer_config.kv_connector in supported_kv_connectors, (
-                f"TPU only supports the following KV connectors: "
-                f"{supported_kv_connectors}, but got "
-                f"'{kv_transfer_config.kv_connector}'."
-            )
-            configured_connector_names = kv_connector_names(
-                kv_transfer_config, ("TPUMultiConnector",)
-            )
-            for child_name in configured_connector_names:
-                _validate_model_kv_connector(child_name, model_config)
             if any(
-                name in RAIDEN_PD_CONNECTOR_NAMES for name in configured_connector_names
+                name in RAIDEN_PD_CONNECTOR_NAMES
+                for name in kv_connector_names(
+                    kv_transfer_config, ("TPUMultiConnector",)
+                )
             ):
                 validate_raiden_pd_config(vllm_config)
             is_hybrid_offloading = (
