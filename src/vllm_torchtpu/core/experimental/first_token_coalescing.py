@@ -99,7 +99,7 @@ class FirstTokenCoalescingScheduler(AsyncScheduler):
         # (vLLM v0.34.0): the adaptive long-prefill threshold is not modelled.
         # A misclassified chunk only changes a hold decision, bounded by
         # max_hold_steps.
-        remaining = request.num_prompt_tokens - request.num_computed_tokens
+        remaining = request.num_tokens - request.num_computed_tokens
         if remaining > self.max_num_scheduled_tokens:
             return False
         lptt = self.scheduler_config.long_prefill_token_threshold
@@ -122,7 +122,7 @@ class FirstTokenCoalescingScheduler(AsyncScheduler):
             if last:
                 final.append(r)
             if not last or r.num_in_flight_tokens > 0:
-                pending[r.request_id] = r.num_prompt_tokens - r.num_computed_tokens
+                pending[r.request_id] = r.num_tokens - r.num_computed_tokens
         if not final:
             return []
         total = sum(pending.values())
@@ -130,9 +130,7 @@ class FirstTokenCoalescingScheduler(AsyncScheduler):
         # a hold should not wait for. Admission as Scheduler.schedule() checks it.
         num_active = len(self.running) + self.num_waiting_for_streaming_input
         if num_active < self.max_num_active_reqs:
-            total += sum(
-                r.num_prompt_tokens - r.num_computed_tokens for r in self.waiting
-            )
+            total += sum(r.num_tokens - r.num_computed_tokens for r in self.waiting)
         held = []
         for r in final:
             others = total - pending.get(r.request_id, 0)

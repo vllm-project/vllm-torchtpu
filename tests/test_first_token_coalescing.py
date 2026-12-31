@@ -255,24 +255,33 @@ def test_env_var_is_read_and_skips_the_compile_cache(shared_model_config, monkey
 
 
 @pytest.mark.parametrize(
-    ("scheduler_cls", "async_scheduling", "error"),
+    ("scheduler_cls", "async_scheduling", "lora", "error"),
     [
-        (None, True, None),
-        (SCHEDULER_CLS, True, None),
-        ("vllm_torchtpu.core.tpu_scheduler.TpuDpScheduler", True, "own scheduler"),
-        (None, False, "async scheduling"),
+        (None, True, False, None),
+        (SCHEDULER_CLS, True, False, None),
+        (
+            "vllm_torchtpu.core.tpu_scheduler.TpuDpScheduler",
+            True,
+            False,
+            "own scheduler",
+        ),
+        (None, False, False, "async scheduling"),
+        (None, True, True, "LoRA"),
     ],
 )
 def test_platform_selects_the_scheduler(
-    monkeypatch, scheduler_cls, async_scheduling, error
+    monkeypatch, scheduler_cls, async_scheduling, lora, error
 ):
     monkeypatch.setenv("VLLM_TPU_FIRST_TOKEN_HOLD_TOKENS", "40960")
     config = SimpleNamespace(
-        scheduler_cls=scheduler_cls, async_scheduling=async_scheduling
+        scheduler_config=SimpleNamespace(
+            scheduler_cls=scheduler_cls, async_scheduling=async_scheduling
+        ),
+        lora_config=object() if lora else None,
     )
     if error:
         with pytest.raises(ValueError, match=error):
             tpu_platform._configure_first_token_coalescing(config)
     else:
         tpu_platform._configure_first_token_coalescing(config)
-        assert config.scheduler_cls == SCHEDULER_CLS
+        assert config.scheduler_config.scheduler_cls == SCHEDULER_CLS

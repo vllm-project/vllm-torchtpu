@@ -1597,7 +1597,7 @@ class TpuPlatform(Platform):
                 )
 
         if envs.VLLM_TPU_FIRST_TOKEN_HOLD_TOKENS:
-            _configure_first_token_coalescing(scheduler_config)
+            _configure_first_token_coalescing(vllm_config)
 
         kv_transfer_config = vllm_config.kv_transfer_config
         if kv_transfer_config is not None:
@@ -1862,8 +1862,9 @@ def _get_linear_token_paddings(max_token_size: int, longest_pass: int) -> list[i
     return paddings
 
 
-def _configure_first_token_coalescing(scheduler_config) -> None:
+def _configure_first_token_coalescing(vllm_config: VllmConfig) -> None:
     """Select FirstTokenCoalescingScheduler for VLLM_TPU_FIRST_TOKEN_HOLD_TOKENS."""
+    scheduler_config = vllm_config.scheduler_config
     cls = (
         "vllm_torchtpu.core.experimental.first_token_coalescing."
         "FirstTokenCoalescingScheduler"
@@ -1875,6 +1876,10 @@ def _configure_first_token_coalescing(scheduler_config) -> None:
         )
     if not scheduler_config.async_scheduling:
         raise ValueError("VLLM_TPU_FIRST_TOKEN_HOLD_TOKENS needs async scheduling.")
+    if vllm_config.lora_config is not None:
+        # A held request is out of `running` while the scheduler counts the
+        # step's LoRAs, so admission could exceed max_loras.
+        raise ValueError("VLLM_TPU_FIRST_TOKEN_HOLD_TOKENS does not support LoRA.")
     scheduler_config.scheduler_cls = cls
     logger.info(
         "Enabled FirstTokenCoalescingScheduler (VLLM_TPU_FIRST_TOKEN_HOLD_TOKENS=%d).",
