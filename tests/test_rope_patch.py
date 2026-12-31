@@ -1566,8 +1566,8 @@ def test_in_graph_spec_get_cos_sin_device_routing_and_compile(
     assert torch.equal(c_sin, ref_sin)
 
 
-def test_in_graph_buffers_avoid_scalar_fx_blowup_and_survive_apply() -> None:
-    """Compiled in-graph RoPE reads pre-materialized buffers (no full/stack/or)."""
+def test_in_graph_tensors_avoid_scalar_fx_blowup_and_survive_apply() -> None:
+    """Compiled in-graph RoPE reads pre-materialized tensors with zero buffers."""
     from vllm.config import set_current_vllm_config
     from vllm.model_executor.layers.rotary_embedding import (
         MRotaryEmbedding,
@@ -1612,22 +1612,26 @@ def test_in_graph_buffers_avoid_scalar_fx_blowup_and_survive_apply() -> None:
             mrope_section=[16, 24, 24],
         )
 
+    assert sum(b.numel() for b in uut_rope.buffers()) == 0
+    assert sum(b.numel() for b in uut_mrope.buffers()) == 0
+
     # .to(bfloat16) must keep inv_freq in fp32 and M-RoPE masks in bool, and
     # .to("meta").to_empty(device="cpu") must re-materialize exact values.
     uut_rope = uut_rope.to(dtype=torch.bfloat16)
-    inv_buf = getattr(uut_rope, f"{rope_in_graph._INV_FREQ_BUF_PREFIX}0")
-    assert inv_buf.dtype == torch.float32
-    expected_inv = inv_buf.clone()
+    inv_tensors = getattr(uut_rope, rope_in_graph._INV_FREQ_TENSORS_ATTR)
+    assert inv_tensors[0].dtype == torch.float32
+    expected_inv = inv_tensors[0].clone()
     uut_rope = uut_rope.to("meta").to_empty(device="cpu")
-    restored_inv = getattr(uut_rope, f"{rope_in_graph._INV_FREQ_BUF_PREFIX}0")
+    restored_inv = getattr(uut_rope, rope_in_graph._INV_FREQ_TENSORS_ATTR)[0]
     assert restored_inv.dtype == torch.float32
     assert torch.equal(restored_inv, expected_inv)
+    assert sum(b.numel() for b in uut_rope.buffers()) == 0
 
     uut_mrope = uut_mrope.to(dtype=torch.bfloat16).to("meta").to_empty(device="cpu")
-    h_mask = getattr(uut_mrope, rope_in_graph._MROPE_H_MASK_BUF)
-    w_mask = getattr(uut_mrope, rope_in_graph._MROPE_W_MASK_BUF)
+    h_mask, w_mask = getattr(uut_mrope, rope_in_graph._MROPE_MASKS_ATTR)
     assert h_mask.dtype == torch.bool and w_mask.dtype == torch.bool
     assert int(h_mask.sum()) == 24 and int(w_mask.sum()) == 24
+    assert sum(b.numel() for b in uut_mrope.buffers()) == 0
 
     # Compiling a multi-layer RoPE forward emits zero `full` / `stack` nodes.
     class _MultiLayerRope(nn.Module):
