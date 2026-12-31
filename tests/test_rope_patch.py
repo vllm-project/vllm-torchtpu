@@ -1675,11 +1675,11 @@ def test_in_graph_buffers_avoid_scalar_fx_blowup_and_survive_apply() -> None:
     mpos = torch.stack([pos, pos + 1, pos + 2], dim=0)
     ref_mq, ref_mk = ref_mrope(mpos, q.clone(), k.clone())
     torch._dynamo.reset()
-    out_mq, out_mk = torch.compile(
-        uut_mrope, backend=_capture_mrope, fullgraph=True
-    )(mpos, q.clone(), k.clone())
+    out_mq, out_mk = torch.compile(uut_mrope, backend=_capture_mrope, fullgraph=True)(
+        mpos, q.clone(), k.clone()
+    )
     torch.testing.assert_close(out_mq, ref_mq, rtol=0, atol=1.6e-2)
     torch.testing.assert_close(out_mk, ref_mk, rtol=0, atol=1.6e-2)
-    assert not any(
-        "full" in t or "stack" in t or "or_" in t for t in mrope_captured
-    ), mrope_captured
+    assert not any("full" in t or "stack" in t or "or_" in t for t in mrope_captured), (
+        mrope_captured
+    )
