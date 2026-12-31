@@ -206,3 +206,130 @@ def arm_gemma4_rmsnorm_fp8(
             armed,
         )
     return armed
+
+
+_GATED_MLP_ORIG_FORWARD_ATTR = "_tpu_fused_gated_mlp_orig_forward"
+
+
+def _check_gated_mlp_eligible(
+    model_config: ModelConfig | None,
+    vllm_config: VllmConfig | None,
+) -> bool | None:
+    """Checks flag, model type, chip, and incompatible settings for gated MLP."""
+    if vllm_config is None:
+        return False
+    if not additional_config_flags.additional_config_bool(
+        vllm_config, additional_config_flags.FUSED_GATED_MLP_FP8_KEY
+    ):
+        return False
+    if model_config is None:
+        return False
+    model_type = model_config.hf_text_config.model_type
+    if model_type != "gemma4_text":
+        logger.warning_once(
+            "tpu_fused_gated_mlp_fp8 is ignored for model type %r: only Gemma 4 "
+            "is supported, so the unfused path is kept",
+            model_type,
+        )
+        return False
+    if vllm_config.lora_config is not None:
+        logger.warning_once(
+            "tpu_fused_gated_mlp_fp8 is ignored because LoRA is enabled: LoRA "
+            "wraps down_proj, so the unfused gated MLP path is kept"
+        )
+        return False
+
+    from vllm import envs as vllm_envs
+
+    if vllm_envs.VLLM_BATCH_INVARIANT:
+        logger.warning_once(
+            "tpu_fused_gated_mlp_fp8 is ignored because VLLM_BATCH_INVARIANT=1: "
+            "the fused kernel is not bit-identical to unfused gated MLP + FP8 "
+            "quantization, so the unfused path is kept"
+        )
+        return None
+
+    import jax.experimental.pallas.tpu as pltpu
+
+    from vllm_torchtpu import tpu_info
+
+    chip_version = tpu_info.get_chip_version()
+    if chip_version != pltpu.ChipVersion.TPU_7X:
+        logger.warning_once(
+            "tpu_fused_gated_mlp_fp8 is ignored on chip %s: the fused "
+            "gated-MLP FP8 kernel only supports TPU v7x, so the unfused path is kept",
+            chip_version,
+        )
+        return None
+
+    return True
+
+
+def maybe_patch_gemma4_gated_mlp_fp8(
+    model_config: ModelConfig | None = None,
+    vllm_config: VllmConfig | None = None,
+) -> bool | None:
+    """Wraps `Gemma4MLP.forward` for armed instances when opted in on v7x."""
+    if vllm_config is None:
+        from vllm.config import get_current_vllm_config_or_none
+
+        vllm_config = get_current_vllm_config_or_none()
+
+    eligible = _check_gated_mlp_eligible(model_config, vllm_config)
+    if eligible is not True:
+        return eligible
+
+    from vllm.model_executor.models.gemma4 import Gemma4MLP
+
+    from vllm_torchtpu.layers.adapter import gated_mlp_fp8
+
+    if not hasattr(Gemma4MLP, _GATED_MLP_ORIG_FORWARD_ATTR):
+        orig_forward = Gemma4MLP.forward
+        armed_attr = gated_mlp_fp8.FUSED_GATED_MLP_ARMED_ATTR
+
+        def _fused_gemma4_mlp_forward(self, x):
+            if not getattr(self, armed_attr, False):
+                return orig_forward(self, x)
+            gate_up, _ = self.gate_up_proj(x)
+            out, _ = self.down_proj(gate_up)
+            return out
+
+        setattr(Gemma4MLP, _GATED_MLP_ORIG_FORWARD_ATTR, orig_forward)
+        Gemma4MLP.forward = _fused_gemma4_mlp_forward  # type: ignore[method-assign]
+        logger.info("Applied TPU patch: Gemma 4 fused gated-MLP FP8 forward.")
+    return None
+
+
+def arm_gemma4_gated_mlp_fp8(
+    model: nn.Module,
+    vllm_config: VllmConfig,
+) -> int:
+    """Arms eligible `Gemma4MLP` modules on the loaded target model."""
+    eligible = _check_gated_mlp_eligible(vllm_config.model_config, vllm_config)
+    if eligible is not True:
+        return 0
+
+    import jax.experimental.pallas.tpu as pltpu
+    from vllm.model_executor.models.gemma4 import Gemma4MLP
+
+    from vllm_torchtpu.layers.adapter import gated_mlp_fp8
+
+    if not hasattr(Gemma4MLP, _GATED_MLP_ORIG_FORWARD_ATTR):
+        maybe_patch_gemma4_gated_mlp_fp8(vllm_config.model_config, vllm_config)
+
+    vmem_capacity_bytes = int(
+        pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1).vmem_capacity_bytes
+    )
+
+    armed = 0
+    for module in model.modules():
+        if isinstance(module, Gemma4MLP) and gated_mlp_fp8.arm_mlp(
+            module, module.down_proj, vmem_capacity_bytes
+        ):
+            armed += 1
+    if armed:
+        logger.info(
+            "Armed Gemma 4 fused gated-MLP FP8 on %d MLP layers.",
+            armed,
+        )
+    return armed

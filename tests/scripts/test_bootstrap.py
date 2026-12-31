@@ -210,13 +210,13 @@ class _RunRecorder:
     def stderr(self) -> str:
         return self.stderr_buf.getvalue()
 
-    def upload_with_priority(self, yaml_file: str, **kwargs: Any) -> None:
+    def upload_with_priority(self, yaml_file: str, **kwargs: Any) -> list[str]:
         lane = pathlib.Path(yaml_file).stem.removeprefix("pipeline_")
         # A file that goes up once per TPU generation is told apart by it.
         generation = kwargs.get("tpu_generation")
         self._current_lane = f"{lane}:{generation.name}" if generation else lane
         try:
-            self._real_upload(yaml_file, **kwargs)
+            return self._real_upload(yaml_file, **kwargs)
         finally:
             self._current_lane = None
 
@@ -2484,6 +2484,9 @@ class TestBootstrapUnits(unittest.TestCase):
             self.assertTrue(
                 fx.annotations[0][2].startswith("CI suite: full [NIGHTLY=1]: ")
             )
+            # Of these four, only the scheduled Nightly of main records, so only
+            # it gets the diff-aware map step, uploaded after the lanes.
+            map_step = ["upload_stages"] if fx is nightly else []
             self.assertEqual(
                 [u[0] for u in fx.uploads],
                 [
@@ -2494,10 +2497,32 @@ class TestBootstrapUnits(unittest.TestCase):
                     "build_wheels",
                     "cpu",
                     "build",
+                    *map_step,
                 ],
             )
             for _, content, _ in fx.uploads:
                 self.assertNotIn('build.env("NIGHTLY")', content)
+        (map_upload,) = [
+            json.loads(content)
+            for tag, content, _ in nightly.uploads
+            if tag == "upload_stages"
+        ]
+        (step,) = map_upload["steps"]
+        self.assertEqual(step["key"], "diff_aware_map")
+        # It waits on the real lanes' recorded steps, and on no other lane's.
+        self.assertIn("v7x_unit_tests_general_nightly", step["depends_on"])
+        self.assertIn("v7x_integration_qwen35_apc_correctness", step["depends_on"])
+        self.assertTrue(
+            all(
+                k.startswith(("v7x_unit_tests_", "v7x_integration_", "v7x_vllm_"))
+                for k in step["depends_on"]
+            ),
+            step["depends_on"],
+        )
+        # Not the (PR) unit-test steps, which a Nightly drops by their `if`.
+        self.assertFalse(
+            [k for k in step["depends_on"] if k.endswith("_pr")], step["depends_on"]
+        )
 
         # Wheel canaries publish normalized TORCHTPU_NIGHTLY_LEG ('torch-tpu' or
         # 'tpu-sync') across slug profiles, legacy TORCHTPU_NIGHTLY=1, explicit
@@ -3062,6 +3087,20 @@ class TestBootstrapUnits(unittest.TestCase):
             for lane, (on, total) in got.items():
                 self.assertGreater(total, 0, msg=lane)
                 self.assertEqual(on, total, msg=lane)
+
+        # The functional build of main is the one the nightly qualifies, so it
+        # publishes the map too: it gets the map step, waiting on no (PR) step.
+        (map_upload,) = [
+            json.loads(content)
+            for tag, content, _ in functional.uploads
+            if tag == "upload_stages"
+        ]
+        (step,) = map_upload["steps"]
+        self.assertEqual(step["key"], "diff_aware_map")
+        self.assertIn("v7x_unit_tests_general_nightly", step["depends_on"])
+        self.assertFalse(
+            [k for k in step["depends_on"] if k.endswith("_pr")], step["depends_on"]
+        )
 
         # A perf-only Nightly of main uploads neither recorded lane, so it
         # neither sets the switch nor logs that recording is on.

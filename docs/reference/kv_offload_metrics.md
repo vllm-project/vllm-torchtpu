@@ -29,3 +29,56 @@ When `additional_config.raiden_telemetry_backends` is unset (defaulting to `["bu
 - **One drain per process.** The C++ sample buffer is process-wide and each read empties it. Under `TPUMultiConnector`, `TPURaidenConnector` reads the worker-process buffer (reporting `KVCacheManager` samples via `TpuKVConnectorStats`) and `TPURaidenOffloadingConnector` reads the scheduler-process buffer, so each sample reaches `/metrics` once.
 - **Standalone Prometheus SHM mode.** Setting `additional_config={"raiden_telemetry_backends": ["prometheus"]}` disables buffered `/metrics` collector registration so metrics are served only from Raiden's standalone shared-memory exporter without duplicate scraping. Setting `additional_config={"raiden_telemetry_backends": []}` disables Raiden telemetry completely.
 - **Cloud Logging.** `cloud_logging` and `buffered` share one C++ buffer, and a Cloud Logging flush empties it. When `cloud_logging` is in `raiden_telemetry_backends`, vLLM does not read the buffer, so `tpu_raiden_*` metrics go to Cloud Logging and not to `/metrics`.
+
+## Prefix Lookup Diagnostic Logs (`prefix_lookup_log`)
+
+Setting `"prefix_lookup_log": true` in `kv_connector_extra_config` enables per-request structured JSON diagnostic logs in the `EngineCore` scheduler process (disabled by default, host-only):
+
+```json
+{
+  "kv_connector": "TPURaidenOffloadingConnector",
+  "kv_connector_module_path": "vllm_torchtpu.offload.raiden_connector",
+  "kv_role": "kv_both",
+  "kv_connector_extra_config": {
+    "cpu_bytes_to_use": ...,
+    "prefix_lookup_log": true
+  }
+}
+```
+
+### `prefix-lookup`
+
+Emitted once per request at its first offload connector lookup (`INFO` log line prefixed with `prefix-lookup`). Unless named `*_tokens`, block counts and boundaries are in scheduler blocks of `block` tokens. Tier keys are probed individually without pinning so eviction gaps do not truncate visibility and LRU order is unchanged.
+
+| Field | Description |
+| :--- | :--- |
+| `req_id` | Request identifier. |
+| `num_tokens` | Total prompt length in tokens. |
+| `block` | Tokens per scheduler block (`tokens_per_chunk`). |
+| `cap` | Maximum lookup length in blocks: `(num_tokens - 1) // block`. |
+| `local_tokens` | HBM prefix-cache hit length passed into the connector lookup. |
+| `tier_tokens` | Offload tier hit length returned by the connector (`null` if deferred). |
+| `junction_tokens` | Shared-prefix boundary recorded on the request (`0` if unset). |
+| `hbm_attn` | Contiguous HBM attention blocks cached from block `0` (`null` if HBM presence was unavailable or block sizes differ). |
+| `hbm_ckpts` | Up to the last 8 ascending boundaries (`<= cap`) where every recurrent-state group is cached in HBM (`null` if unavailable). |
+| `tier_attn` | End of the contiguous tier attention run starting at `local_tokens // block`. |
+| `tier_attn_any` | Total prompt blocks (`< cap`) whose attention groups are resident anywhere in the tier. |
+| `tier_ckpts` | Up to the last 8 ascending boundaries (`<= cap`) where every recurrent-state group is resident in the tier. |
+| `union_attn` | Contiguous attention blocks from block `0` present in either HBM or the tier (`null` if HBM presence is unavailable). |
+| `union_ckpt` | Rightmost boundary within `union_attn` with a checkpoint in either HBM or the tier (`0` if none, `null` if HBM presence is unavailable). |
+
+### `tier-restore`
+
+Emitted once per host-tier load job when the job completes (`INFO` log line prefixed with `tier-restore`). Timestamps are `time.time()` seconds rounded to 4 decimal places.
+
+| Field | Description |
+| :--- | :--- |
+| `req_id` | Request identifier. |
+| `job` | Connector transfer job ID. |
+| `keys` | Number of offload keys loaded across all groups. |
+| `bytes` | Total offloaded bytes (`keys * bytes_per_block_all_ranks`). |
+| `submit` | Time when the scheduler prepared the load (`update_state_after_alloc`). |
+| `start` | Time when the store launched the transfer (`submit_load_job`). |
+| `end_lo` | Lower bound of completion time: `max(last_poll, start)`. |
+| `end` | Time when `poll_finished_jobs` or `drain_jobs` observed job completion. |
+| `ok` | Whether the load job succeeded for all keys. |
