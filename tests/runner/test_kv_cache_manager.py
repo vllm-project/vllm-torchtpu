@@ -4556,6 +4556,79 @@ def test_nixl_block_count_buckets_pad_by_less_than_a_quarter():
     assert len(buckets) == 7 + 4 * 7 + 1
 
 
+def _full_attn_spec(block_size, num_kv_heads, head_size):
+    return FullAttentionSpec(
+        block_size=block_size,
+        num_kv_heads=num_kv_heads,
+        head_size=head_size,
+        dtype=torch.bfloat16,
+    )
+
+
+def _nixl_reserve_manager(monkeypatch, kv_connector, specs, mamba_layers=()):
+    monkeypatch.setattr(
+        kv_cache_manager,
+        "get_layers_from_vllm_config",
+        lambda vllm_config, layer_type: dict.fromkeys(mamba_layers),
+    )
+    manager = KVCacheManager.__new__(KVCacheManager)
+
+    def spec():
+        # Attention page sizes read the current config.
+        assert get_current_vllm_config_or_none() is manager.runner.vllm_config
+        return specs
+
+    manager.get_kv_cache_spec = spec
+    manager.runner = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            kv_transfer_config=kv_connector
+            and SimpleNamespace(kv_connector=kv_connector),
+            model_config=SimpleNamespace(max_model_len=300),
+        )
+    )
+    return manager
+
+
+@pytest.mark.parametrize(
+    "kv_connector, mamba_layers",
+    [(None, ()), ("TPURaidenConnector", ()), ("NixlConnector", ("m0",))],
+)
+def test_nixl_staging_reserve_is_zero_without_nixl_or_with_mamba(
+    monkeypatch, kv_connector, mamba_layers
+):
+    def spec():
+        # It sizes a hybrid model's Mamba layout through the reserve.
+        raise AssertionError("get_kv_cache_spec called")
+
+    manager = _nixl_reserve_manager(monkeypatch, kv_connector, {}, mamba_layers)
+    manager.get_kv_cache_spec = spec
+    assert manager.nixl_staging_hbm_reserve_bytes() == 0
+
+
+@pytest.mark.parametrize(
+    "chip, layers",
+    [
+        (kv_cache_manager.pltpu.ChipVersion.TPU_7X, 8),
+        (kv_cache_manager.pltpu.ChipVersion.TPU_V6E, 1),
+    ],
+)
+def test_nixl_staging_reserve_holds_the_layers_in_flight(monkeypatch, chip, layers):
+    monkeypatch.setattr(kv_cache_manager, "get_chip_version", lambda: chip)
+    groups = [None]
+    monkeypatch.setattr(
+        kv_cache_manager, "get_kv_cache_groups", lambda vllm_config, specs: groups
+    )
+    # One group: cdiv(300, 128) = 3 blocks per call, 128 * 2 * 2 * 64 * 2 bytes each.
+    specs = {f"l{i}": _full_attn_spec(128, 2, 64) for i in range(3)}
+    manager = _nixl_reserve_manager(monkeypatch, "NixlConnector", specs)
+    assert manager.nixl_staging_hbm_reserve_bytes() == layers * 3 * 65536
+    # Three groups move 9 blocks, padded to 10. The largest page and the
+    # smallest block size set the size.
+    groups *= 3
+    specs.update(l1=_full_attn_spec(256, 1, 128), l2=_full_attn_spec(128, 1, 64))
+    assert manager.nixl_staging_hbm_reserve_bytes() == layers * 10 * 131072
+
+
 @pytest.mark.parametrize("threaded", [False, True])
 def test_bucketed_copy_pads_both_lists_with_the_last_pair(monkeypatch, threaded):
     calls = []

@@ -276,7 +276,7 @@ class HbmReserves(NamedTuple):
 
     All fields are bytes:
       kv_connector:    what the KV connector allocates, such as the offload
-                       H2D staging pool.
+                       H2D staging pool or NixlConnector's block-copy staging.
       lora_slot_write: what an adapter swap holds while it runs.
       pp_handoff:      what the buffered pipeline hand-off's buffers take.
       routed_experts:  what the routed-experts capture tables take.
