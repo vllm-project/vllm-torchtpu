@@ -103,6 +103,9 @@ from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import (
     _TOPK_ROWS_UPDATE_OP,
     VllmTPUMLAAttention,
 )
+from vllm_torchtpu.layers.adapter.custom_ops.uninitialized_op import (
+    prebuild_uninitialized_rows_op,
+)
 from vllm_torchtpu.layers.core.attention_interface import (
     sparse_mla_nope_row_split_applies,
 )
@@ -113,7 +116,7 @@ from .config import (
     glm53_mla_impl,
     glm53_mla_rope_dim,
 )
-from .dsa_indexer import Glm53DsaIndexer, dsa_row_mesh
+from .dsa_indexer import Glm53DsaIndexer, dsa_row_mesh, project_rows
 
 if TYPE_CHECKING:
     from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_mhc_op import (  # noqa: E501
@@ -587,6 +590,8 @@ class Glm5NextMLAAttention(nn.Module):
                     dtype=torch.int32,
                 )
         self.mla_rope_dim = glm53_mla_rope_dim(self.mla_impl)
+        # Built now: the compiled forward finds it cached (`project_rows`).
+        prebuild_uninitialized_rows_op()
         self.mla_attn = VllmTPUMLAAttention(
             num_heads=self.num_local_heads,
             scale=self.scaling,
@@ -609,6 +614,7 @@ class Glm5NextMLAAttention(nn.Module):
         hidden_states: torch.Tensor,
         q_lora: torch.Tensor,
         positions: torch.Tensor,
+        in_row_chunks: int = 1,
     ) -> torch.Tensor | None:
         """The dsa indexer's `[T, topk_width]` token rows for this step.
 
@@ -637,6 +643,7 @@ class Glm5NextMLAAttention(nn.Module):
             positions,
             aux,
             attn_metadata,
+            in_row_chunks,
         )
         if buffer is not None:
             # Avoid slicing symbolic `rows[:buffer.shape[0]]` while tracing:
@@ -655,14 +662,29 @@ class Glm5NextMLAAttention(nn.Module):
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
         out_row_chunks: int = 1,
+        in_row_chunks: int = 1,
     ) -> torch.Tensor:
         """Attention output `[T, hidden]` (TP-partial with
         reduce_results=False), ``o_proj`` per row chunk for a row-chunked
-        all-reduce of it (`project_in_row_chunks`)."""
-        q_lora, _ = self.q_a_proj(hidden_states)
-        q_lora = self.q_a_layernorm(q_lora)
-        kv_a, _ = self.kv_a_proj_with_mqa(hidden_states)
-        kv_latent = self.kv_a_layernorm(kv_a[..., : self.kv_lora_rank])
+        all-reduce of it (`project_in_row_chunks`), and the projections of
+        the input per row chunk of an input that arrives in `in_row_chunks`
+        chunks (a row-chunked reduce seam's), each beside the later chunks'
+        reductions. The FP8 q_a / kv_a linears quantize the activation per
+        row and accumulate in float32, so their chunks' values are the whole
+        input's; the indexer's bf16 / float32 dots may round differently per
+        chunk shape (`Glm53DsaIndexer.project`)."""
+        q_lora = project_rows(
+            lambda rows: self.q_a_layernorm(self.q_a_proj(rows)[0]),
+            hidden_states,
+            in_row_chunks,
+        )
+        kv_latent = project_rows(
+            lambda rows: self.kv_a_layernorm(
+                self.kv_a_proj_with_mqa(rows)[0][..., : self.kv_lora_rank]
+            ),
+            hidden_states,
+            in_row_chunks,
+        )
         q, _ = self.q_b_proj(q_lora)  # [T, H_local * qk_head_dim]
 
         q_nope = q.view(-1, self.num_local_heads, self.qk_nope_head_dim)
@@ -676,7 +698,9 @@ class Glm5NextMLAAttention(nn.Module):
             )
         topk_rows = None
         if self.indexer is not None:
-            topk_rows = self._select_tokens(hidden_states, q_lora, positions)
+            topk_rows = self._select_tokens(
+                hidden_states, q_lora, positions, in_row_chunks
+            )
         attn_out = self.mla_attn(
             (q_nope, q_pe), kv_latent, k_pe, topk_indices=topk_rows
         )
@@ -735,11 +759,11 @@ class Glm5NextHyperConnection(nn.Module):
         # (read only by the next seam) to HBM itself, instead of XLA copying
         # them out of VMEM after it (`streams_in_hbm`). Bit-exact.
         self.precedes_mla = precedes_mla
-        # Set before the KDA attention, which projects its input per row
-        # chunk (`layer_in_row_chunks`): the row-chunked reduce seam then
-        # returns the chunks' layer inputs concatenated, not written into
-        # one buffer, so each chunk's projection runs beside the later
-        # chunks' reductions.
+        # Set before the KDA attention. The KDA and the MLA attention both
+        # project their input per row chunk (`layer_in_row_chunks`): the
+        # row-chunked reduce seam then returns the chunks' layer inputs
+        # concatenated, not written into one buffer, so each chunk's
+        # projection runs beside the later chunks' reductions.
         self.precedes_kda = precedes_kda
         self.hc_sinkhorn_iters = hc_sinkhorn_iters
         self.hc_eps = hc_eps
@@ -814,7 +838,7 @@ class Glm5NextHyperConnection(nn.Module):
                 # Its all-reduce runs over the EP mesh.
                 reduce_fused=ep_group_is_tp_group(),
                 streams_in_hbm=self.precedes_mla,
-                layer_in_chunks=self.precedes_kda,
+                layer_in_chunks=self.precedes_kda or self.precedes_mla,
             )
             object.__setattr__(self, "_mhc_ops_instance", ops)
         return ops
@@ -871,7 +895,9 @@ class Glm5NextHyperConnection(nn.Module):
         """How many row chunks `settle(deferred)` returns the layer input
         as, concatenated, for the sublayer to project per chunk; 1 when it
         is one buffer."""
-        if deferred is None or not deferred.partial or not self.precedes_kda:
+        if deferred is None or not deferred.partial:
+            return 1
+        if not (self.precedes_kda or self.precedes_mla):
             return 1
         return self.reduce_row_chunks(deferred[0])
 
@@ -1019,7 +1045,9 @@ class Glm5NextDecoderLayer(nn.Module):
         in_row_chunks: int = 1,
     ) -> torch.Tensor:
         if isinstance(self.self_attn, Glm5NextMLAAttention):
-            return self.self_attn(hidden_states, positions, out_row_chunks)
+            return self.self_attn(
+                hidden_states, positions, out_row_chunks, in_row_chunks
+            )
         out = self.self_attn.forward_direct(
             hidden_states, positions, out_row_chunks, in_row_chunks
         )

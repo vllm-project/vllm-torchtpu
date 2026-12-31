@@ -334,8 +334,8 @@ def test_hyper_connection_runs_gated_dsv4_ops_with_glm_constants(
     (one eps for the pre gates and Sinkhorn, post multiplier 2, the sublayer
     RMSNorm eps) and take the weights prepared at load plus the sublayer
     norm weight; their layer input is already normalized. A site right before
-    the MLA attention writes its streams to HBM; one right before the KDA
-    attention asks for the reduce seam's layer input per row chunk."""
+    the MLA attention writes its streams to HBM; one right before the KDA or
+    the MLA attention asks for the reduce seam's layer input per row chunk."""
     from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4 import (
         deepseek_v4_mhc_op,
     )
@@ -373,7 +373,7 @@ def test_hyper_connection_runs_gated_dsv4_ops_with_glm_constants(
             {
                 "reduce_fused": False,
                 "streams_in_hbm": precedes_mla,
-                "layer_in_chunks": precedes_kda,
+                "layer_in_chunks": precedes_kda or precedes_mla,
             },
         )
     ]
@@ -383,18 +383,21 @@ def test_hyper_connection_runs_gated_dsv4_ops_with_glm_constants(
         assert all(got is w for got, w in zip(weights, want))
 
 
-@pytest.mark.parametrize("precedes_kda", [False, True])
+@pytest.mark.parametrize(
+    "precedes_mla,precedes_kda", [(False, False), (True, False), (False, True)]
+)
 @pytest.mark.parametrize("partial", [False, True])
-def test_layer_input_comes_in_the_reduce_seams_row_chunks_only_before_kda(
-    monkeypatch, precedes_kda, partial
+def test_layer_input_comes_in_the_reduce_seams_row_chunks_before_attention(
+    monkeypatch, precedes_mla, precedes_kda, partial
 ):
-    """A KDA site's layer input arrives in the row chunks its reduce seam
-    splits a TP-partial sublayer output in; any other input is one block."""
-    hc = _hc_site(precedes_kda=precedes_kda)
+    """A KDA or MLA site's layer input arrives in the row chunks its reduce
+    seam splits a TP-partial sublayer output in; any other input is one
+    block."""
+    hc = _hc_site(precedes_mla=precedes_mla, precedes_kda=precedes_kda)
     monkeypatch.setattr(type(hc), "reduce_row_chunks", lambda self, x: 4)
     x = torch.zeros(8192, 8)
     deferred = glm5_next_model.MhcDeferredPost(x, None, None, None, partial)
-    want = 4 if precedes_kda and partial else 1
+    want = 4 if (precedes_kda or precedes_mla) and partial else 1
     assert hc.layer_in_row_chunks(deferred) == want
     assert hc.layer_in_row_chunks(None) == 1
 

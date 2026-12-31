@@ -38,15 +38,34 @@ from vllm.distributed import get_tp_group
 from vllm.model_executor.layers.linear import ReplicatedLinear
 
 from vllm_torchtpu.distributed.ep_mesh import _ep_mesh_order
+from vllm_torchtpu.distributed.row_chunked_all_reduce import (
+    project_rows_into_one_buffer,
+)
 from vllm_torchtpu.glm53_dsa_pool_layout import Glm53DsaPoolLayout
 from vllm_torchtpu.layers.adapter.custom_ops.glm53_dsa_indexer_op import (
     Glm53DsaIndexerSpec,
     build_glm53_dsa_indexer_op,
 )
+from vllm_torchtpu.layers.adapter.custom_ops.uninitialized_op import (
+    prebuild_uninitialized_rows_op,
+    uninitialized_rows,
+)
 from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
+
+
+def project_rows(
+    project: Callable[[torch.Tensor], torch.Tensor], x: torch.Tensor, chunks: int
+) -> torch.Tensor:
+    """`project(x)` for a row-wise `project`, per row chunk of an `x` that
+    arrives in `chunks` chunks (a row-chunked reduce seam's layer input),
+    written into one buffer, uninitialized on TPU
+    (`project_rows_into_one_buffer`)."""
+    new_rows = uninitialized_rows if x.device.type == "tpu" else None
+    return project_rows_into_one_buffer(project, x, chunks, new_rows)
+
 
 INDEXER_LN_EPS = 1e-6
 _ROW_AXIS = "glm53_dsa_rows"
@@ -211,6 +230,8 @@ class Glm53DsaIndexer(nn.Module):
             persistent=False,
         )
         self._wp_fp32: torch.Tensor | None = None
+        # Built now: the compiled forward finds it cached (`project`).
+        prebuild_uninitialized_rows_op()
         logger.info_once(
             "GLM-5.3 dsa sparse indexer built: top-%d pools of %d tokens, "
             "%d-wide token rows, query size %d.",
@@ -236,21 +257,35 @@ class Glm53DsaIndexer(nn.Module):
         self._wp_fp32 = self._head_gate_weight().contiguous()
 
     def project(
-        self, hidden_states: torch.Tensor
+        self, hidden_states: torch.Tensor, in_row_chunks: int = 1
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Per-token key, gate and fp32 head weights from the attention input."""
-        k_raw, _ = self.wk(hidden_states)
-        gate = F.linear(hidden_states, self.index_kpool_compress_gate)
+        """Per-token key, gate and fp32 head weights from the attention input,
+        per row chunk of an input that arrives in `in_row_chunks` chunks
+        (`project_rows_into_one_buffer`). Split by rows, XLA may tile these
+        bf16 / float32 dots differently, so a few values can round
+        differently from the whole input's (about 1e-4 of the keys by an ulp
+        at 8192 rows on tpu7x)."""
         wp = self._wp_fp32 if self._wp_fp32 is not None else self._head_gate_weight()
-        weights = torch.mm(hidden_states.float(), wp)
-        k = F.layer_norm(
-            k_raw.float(),
-            (self.head_dim,),
-            self.k_norm.weight,
-            self.k_norm.bias,
-            self.k_norm.eps,
-        ).to(torch.bfloat16)
-        return k, gate.to(torch.bfloat16), weights
+
+        def key(rows: torch.Tensor) -> torch.Tensor:
+            k_raw, _ = self.wk(rows)
+            return F.layer_norm(
+                k_raw.float(),
+                (self.head_dim,),
+                self.k_norm.weight,
+                self.k_norm.bias,
+                self.k_norm.eps,
+            ).to(torch.bfloat16)
+
+        def gate(rows: torch.Tensor) -> torch.Tensor:
+            return F.linear(rows, self.index_kpool_compress_gate).to(torch.bfloat16)
+
+        def weights(rows: torch.Tensor) -> torch.Tensor:
+            return torch.mm(rows.float(), wp)
+
+        return tuple(  # type: ignore[return-value]
+            project_rows(f, hidden_states, in_row_chunks) for f in (key, gate, weights)
+        )
 
     def forward(
         self,
@@ -259,9 +294,11 @@ class Glm53DsaIndexer(nn.Module):
         positions: torch.Tensor,
         aux: torch.Tensor,
         attn_metadata: Any,
+        in_row_chunks: int = 1,
     ) -> torch.Tensor:
-        """Token rows ``[T, topk_width]`` for this step; updates ``aux``."""
-        k, gate, weights = self.project(hidden_states)
+        """Token rows ``[T, topk_width]`` for this step; updates ``aux``.
+        `in_row_chunks`: as `project`'s."""
+        k, gate, weights = self.project(hidden_states, in_row_chunks)
         q, _ = self.wq_b(q_lora)
         q = q.view(-1, self.n_heads, self.head_dim)
         if not torch.compiler.is_compiling():
