@@ -350,7 +350,9 @@ def test_config_allows_hc_sp_through_upstream_model_config_verify() -> None:
     )
     vllm_config = SimpleNamespace(
         model_config=model_config,
-        cache_config=SimpleNamespace(mamba_ssm_cache_dtype="auto"),
+        cache_config=SimpleNamespace(
+            mamba_ssm_cache_dtype="auto", kv_cache_layout=None
+        ),
         parallel_config=parallel_config,
         speculative_config=None,
         additional_config={},
