@@ -299,6 +299,28 @@ def get_kv_cache_shape(
     )
 
 
+def _select_span_int_dtype(
+    q_dtype: jnp.dtype,
+    max_kv_len: int,
+    sliding_window: int | None,
+    tpu_version: int,
+) -> jnp.dtype:
+    """Select int16 or int32 for q/k/v span index arithmetic.
+
+    When ``sliding_window`` is set, the mask evaluates ``k_span + sliding_window``,
+    which can reach ``max_kv_len - 1 + sliding_window``. Guard the sum against
+    signed ``int16`` overflow (e.g. ``max_kv_len=32500, sliding_window=512``).
+    """
+    max_span_val = max_kv_len + (sliding_window or 0)
+    if (
+        get_dtype_packing(q_dtype) != 1
+        and tpu_version >= 6
+        and max_span_val <= jnp.iinfo(jnp.int16).max
+    ):
+        return jnp.int16
+    return jnp.int32
+
+
 def _ragged_paged_attention_kernel(*args, **kwargs):
     distribution_ref = args[3]
     start_seq_idx, end_seq_idx = kwargs["case"].get_range(distribution_ref)
@@ -506,13 +528,9 @@ def _ragged_paged_attention_kernel_loop(
             s = soft_cap * jnp.tanh(s / soft_cap)
 
         max_kv_len = pages_per_seq * page_size
-        int_ty = jnp.int32
-        if (
-            get_dtype_packing(q_dtype) != 1
-            and get_tpu_version() >= 6
-            and max_kv_len <= jnp.iinfo(jnp.int16).max
-        ):
-            int_ty = jnp.int16
+        int_ty = _select_span_int_dtype(
+            q_dtype, max_kv_len, sliding_window, get_tpu_version()
+        )
         processed_q_len_int = processed_q_len.astype(int_ty)
         processed_kv_len_int = processed_kv_len.astype(int_ty)
         effective_kv_len_int = effective_kv_len.astype(int_ty)
