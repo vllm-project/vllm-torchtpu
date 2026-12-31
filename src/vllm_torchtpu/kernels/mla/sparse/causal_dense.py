@@ -90,10 +90,13 @@ def _causal_dense_kernel(
         q_vmem, o_vmem, kv_vmem, sems, m_ref, l_ref, acc_ref, bits_vmem = scratch
     else:
         o_hbm_ref, q_vmem, o_vmem, kv_vmem, sems, m_ref, l_ref, acc_ref = refs
-    # q_vmem, o_vmem: [tq, num_heads, head_dim]; kv_vmem: u32[2, BLOCK_KEYS, 128];
-    # sems: DMA[4, 2] (q, kv, o, bitmap; kv double-buffered);
+    # q_vmem: [2, tq, num_heads, head_dim]; o_vmem: [tq, num_heads, head_dim];
+    # kv_vmem: u32[2, BLOCK_KEYS, 128]; sems: DMA[4, 2] (q, kv, o, bitmap);
     # m_ref, l_ref: f32[tq * num_heads, 128];
-    # acc_ref: f32[tq * num_heads, head_dim]; bits_vmem: i32[tq, words].
+    # acc_ref: f32[tq * num_heads, head_dim]; bits_vmem: i32[2, tq, words].
+    # A tile's queries (and bitmap rows) load while the tile before it runs,
+    # the first key block of the next tile loads during a tile's last block,
+    # and a tile's output is stored while the next one runs.
     del q_hbm_ref  # aliased: read through o_hbm_ref, which holds the queries
     _, num_heads, head_dim = o_hbm_ref.shape
     nope_dim = kv_cache_utils.WORD_BYTES * kv_cache_utils.TILE_LANE_BYTES
@@ -119,18 +122,43 @@ def _causal_dense_kernel(
             sems.at[1, slot],
         )
 
-    def bits_copy(row0):
-        # The tile's whole bitmap rows, once per tile.
+    def tile_rows(t):
+        """(first row of tile t, its rows [lo, hi) in the sequence's run)."""
+        row0 = aligned_first + t * tq
+        return row0, jnp.maximum(row0, first), jnp.minimum(row0 + tq, first + num_rows)
+
+    def q_copy(t):
+        row0, lo, hi = tile_rows(t)
         return pltpu.make_async_copy(
-            bitmap_hbm_ref.at[pl.ds(pl.multiple_of(row0, _ROW_ALIGN), tq)],
-            bits_vmem,
-            sems.at[3, 0],
+            o_hbm_ref.at[pl.ds(lo, hi - lo)],
+            q_vmem.at[t % 2, pl.ds(lo - row0, hi - lo)],
+            sems.at[0, t % 2],
         )
 
-    def selected(block):
+    def bits_copy(t):
+        # The tile's whole bitmap rows, once per tile.
+        row0 = aligned_first + t * tq
+        return pltpu.make_async_copy(
+            bitmap_hbm_ref.at[pl.ds(pl.multiple_of(row0, _ROW_ALIGN), tq)],
+            bits_vmem.at[t % 2],
+            sems.at[3, t % 2],
+        )
+
+    def tile_copies(t):
+        return [q_copy(t), bits_copy(t)] if masked else [q_copy(t)]
+
+    def o_copy(t):
+        row0, lo, hi = tile_rows(t)
+        return pltpu.make_async_copy(
+            o_vmem.at[pl.ds(lo - row0, hi - lo)],
+            o_hbm_ref.at[pl.ds(lo, hi - lo)],
+            sems.at[2, 0],
+        )
+
+    def selected(bits_slot, block):
         """[tq, BLOCK_KEYS] bool: bitmap bits of the tile's rows over a block."""
         lane_row = block * BLOCK_KEYS // _LANE_ROW_KEYS
-        words = bits_vmem[:, pl.ds(pl.multiple_of(lane_row * 128, 128), 128)]
+        words = bits_vmem[bits_slot, :, pl.ds(pl.multiple_of(lane_row * 128, 128), 128)]
         first_word = block * BLOCK_KEYS % _LANE_ROW_KEYS // BITMAP_WORD_BITS
         lane = lax.broadcasted_iota(jnp.int32, words.shape, 1)
         pieces = []
@@ -143,10 +171,8 @@ def _causal_dense_kernel(
             pieces.append(lax.shift_right_logical(w, lane % BITMAP_WORD_BITS) & 1)
         return jnp.concatenate(pieces, axis=1) != 0
 
-    def tile(t, carry):
-        row0 = aligned_first + t * tq
-        lo = jnp.maximum(row0, first)
-        hi = jnp.minimum(row0 + tq, first + num_rows)
+    def tile(t, kv_slot0):
+        row0, lo, hi = tile_rows(t)
         # The key bound of this tile's last row bounds the blocks it reads
         # (and the bitmap's width: its rows select no key past it).
         last_bound = base_bound + hi - 1 - first
@@ -154,24 +180,22 @@ def _causal_dense_kernel(
             width = bitmap_hbm_ref.shape[1] * BITMAP_WORD_BITS
             last_bound = jnp.minimum(last_bound, width)
         num_blocks = (last_bound + BLOCK_KEYS - 1) // BLOCK_KEYS
-        q_copy = pltpu.make_async_copy(
-            o_hbm_ref.at[pl.ds(lo, hi - lo)],
-            q_vmem.at[pl.ds(lo - row0, hi - lo)],
-            sems.at[0, 0],
-        )
-        q_copy.start()
-        if masked:
-            bits_copy(row0).start()
-        kv_copy(0, 0).start()
         m_ref[...] = jnp.full_like(m_ref, _MASK_VALUE)
         l_ref[...] = jnp.zeros_like(l_ref)
         acc_ref[...] = jnp.zeros_like(acc_ref)
-        q_copy.wait()
-        if masked:
-            bits_copy(row0).wait()
+        for copy in tile_copies(t):
+            copy.wait()
+
+        @pl.when(t + 1 < num_tiles)
+        def _():
+            for copy in tile_copies(t + 1):
+                copy.start()
+
         # Head pairs packed in u32 words keep (rows, heads) one dense axis.
         q = pltpu.bitcast(
-            q_vmem.bitcast(jnp.uint32).reshape(rows_per_tile // packing, head_dim)[...],
+            q_vmem.bitcast(jnp.uint32).reshape(2, rows_per_tile // packing, head_dim)[
+                t % 2
+            ],
             q_vmem.dtype,
         )
         # Key bound of each row: rows advance one position each.
@@ -183,11 +207,15 @@ def _causal_dense_kernel(
         )
 
         def block_step(p, carry):
-            slot = p % 2
+            slot = (kv_slot0 + p) % 2
 
             @pl.when(p + 1 < num_blocks)
             def _():
                 kv_copy(p + 1, 1 - slot).start()
+
+            @pl.when((p + 1 == num_blocks) & (t + 1 < num_tiles))
+            def _():
+                kv_copy(0, 1 - slot).start()
 
             kv_copy(p, slot).wait()
             # Bytes past the sequence may decode to NaN, and 0 * NaN poisons PV.
@@ -200,7 +228,7 @@ def _causal_dense_kernel(
             if k_scale != 1.0:
                 s *= k_scale
             if masked:  # a row's bitmap holds only keys below its bound
-                keep = selected(p)[:, None, :]
+                keep = selected(t % 2, p)[:, None, :]
             else:
                 key_pos = p * BLOCK_KEYS + lax.broadcasted_iota(
                     jnp.int32, (tq, 1, BLOCK_KEYS), 2
@@ -228,21 +256,31 @@ def _causal_dense_kernel(
             out = lax.div(acc_ref[...], denom)
         else:
             out = acc_ref[...] * pl.reciprocal(denom, approx=True)
+
+        @pl.when(t > 0)
+        def _():
+            o_copy(t - 1).wait()
+
         o_vmem.bitcast(jnp.uint32).reshape(rows_per_tile // packing, head_dim)[...] = (
             pltpu.bitcast(out.astype(o_vmem.dtype), jnp.uint32)
         )
-        o_copy = pltpu.make_async_copy(
-            o_vmem.at[pl.ds(lo - row0, hi - lo)],
-            o_hbm_ref.at[pl.ds(lo, hi - lo)],
-            sems.at[2, 0],
-        )
-        o_copy.start()
-        o_copy.wait()
-        return carry
+        o_copy(t).start()
+        return (kv_slot0 + num_blocks) % 2
 
     span = first + num_rows - aligned_first
     num_tiles = jnp.where(num_rows > 0, (span + tq - 1) // tq, 0)
+
+    @pl.when(num_tiles > 0)
+    def _():
+        for copy in tile_copies(0):
+            copy.start()
+        kv_copy(0, 0).start()
+
     lax.fori_loop(0, num_tiles, tile, 0)
+
+    @pl.when(num_tiles > 0)
+    def _():
+        o_copy(num_tiles - 1).wait()
 
 
 @functools.partial(
@@ -303,7 +341,7 @@ def causal_dense_nope_attention(
     )
     scores_rows = tq * num_heads
     scratch = [
-        pltpu.VMEM((tq, num_heads, head_dim), out.dtype),
+        pltpu.VMEM((2, tq, num_heads, head_dim), out.dtype),
         pltpu.VMEM((tq, num_heads, head_dim), out.dtype),
         pltpu.VMEM((2, BLOCK_KEYS, 128), jnp.uint32),
         pltpu.SemaphoreType.DMA((4, 2)),
@@ -312,7 +350,7 @@ def causal_dense_nope_attention(
         pltpu.VMEM((scores_rows, head_dim), jnp.float32),
     ]
     if masked:
-        scratch.append(pltpu.VMEM((tq, bitmap.shape[1]), jnp.int32))
+        scratch.append(pltpu.VMEM((2, tq, bitmap.shape[1]), jnp.int32))
     operands = [out, cache_kv_nope.reshape(total_pages * page_size, 128)]
     if masked:
         operands.append(bitmap)
