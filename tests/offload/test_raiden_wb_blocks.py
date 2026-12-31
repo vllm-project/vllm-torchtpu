@@ -180,7 +180,16 @@ def test_release_happens_after_the_partial_store():
     _held(wb, "r", [1, 2])  # both in the window: stored, then nothing is left
     out = _step(wb)
     assert wb.to_release == {"r"}
-    wb.build(out, lambda o: "meta")
+    called = []
+
+    def base_build(o):
+        called.append(o)
+        assert "r" in wb._req_status
+        wb._manager.on_request_finished.assert_not_called()
+        return "meta"
+
+    wb.build(out, base_build)
+    assert len(called) == 1
     assert "r" not in wb._req_status
     assert "r" not in wb.blocks
     assert wb.counters["released_requests"] == 1
@@ -253,6 +262,21 @@ def test_late_store_counts_a_new_hash_set_in_the_same_step_as_reallocated():
     _step(wb, allocated={6})
     assert wb.allowed == {"r": {keys[1]}}
     assert wb.take_urgent() == {"r"}
+
+
+def test_late_store_shared_prefix_reallocation_preserves_existing_holder_hash():
+    # r1 holds shared block 6 at h_old. r2 also referenced block 6 and finishes
+    # in the same step that q reallocates block 6 and caches it with h_new.
+    # _register("r2") must not overwrite r1's pre-step hash, so r1 still gets
+    # a late store for block 6.
+    wb, pool = _late_wb(window_blocks=1)
+    r1_keys, _ = _held(wb, "r1", [5, 6])
+    _track(wb, "r2", [6, 7])
+    pool.blocks[6].reset_hash()
+    pool.blocks[6].block_hash = b"h_new"
+    _step(wb, allocated={6}, finished={"r2"})
+    assert wb.allowed == {"r1": {r1_keys[1]}}
+    assert wb.take_urgent() == {"r1"}
 
 
 def test_late_store_counts_a_block_held_without_hash_as_reallocated():
@@ -446,8 +470,23 @@ def test_late_store_under_staging_packs_before_forward():
 def test_late_store_under_staging_without_rows_is_cancelled():
     s, mgr, keys, res = _staged_late_step(num_rows=2, taken=2)
     assert res.staging_urgent_packs == {} and res.staging_packs == {}
+    assert not s._staged.has_pending_work()
     mgr.submit_store_job.assert_not_called()
     mgr.on_store_job_cancelled.assert_called_once_with([keys[1]])
+
+    # Partial-fit multi-part case: 2 free rows fit the first part (max_part_rows
+    # is 1 when num_rows=4), but not all 3 blocks (5, 6, 7); the whole urgent
+    # store must be rejected cleanly with no leaked parts.
+    s2, mgr2, keys2, res2 = _staged_late_step(
+        num_rows=4, taken=2, store_blocks=(5, 6, 7)
+    )
+    assert res2.staging_urgent_packs == {} and res2.staging_packs == {}
+    assert not s2._staged.has_pending_work()
+    mgr2.submit_store_job.assert_not_called()
+    cancelled = [
+        k for call in mgr2.on_store_job_cancelled.call_args_list for k in call.args[0]
+    ]
+    assert cancelled == keys2
 
 
 def test_worker_start_load_kv_packs_urgent_rows_first():

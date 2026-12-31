@@ -375,13 +375,116 @@ class TestWriteBackOnTheRealBase(unittest.TestCase):
         sched.bind_gpu_block_pool(_pool([1, 2, 3, 5, 6, 7]))
         sched.build_connector_meta(_finished_step({"a"}))
         manager.prepare_store.assert_not_called()
-        # Only block 5 is within the window: only its chunk is stored
-        # (RaidenOffloadingManager.prepare_store drops the other keys).
-        sched.bind_gpu_block_pool(_pool([1, 5, 2, 6, 7]))
+        # Step 1: only non-initial block 6 is within the window; block 5 and 7
+        # stay held, and req_status keeps the in-flight partial store job.
+        sched.bind_gpu_block_pool(_pool([1, 6, 2, 5, 7]))
         sched.build_connector_meta(_finished_step())
-        manager.prepare_store.assert_called_once()
+        self.assertEqual(manager.prepare_store.call_count, 1)
+        (parked1,) = sched._fence_pending.values()
+        self.assertEqual(parked1.keys, keys[1:2])
+        self.assertEqual(parked1.device_block_ids, [6])
+        self.assertEqual(sched._write_back.blocks["a"], {5, 7})
+        self.assertTrue(sched._req_status["a"].transfer_jobs)
+        # Step 2: remaining blocks 5 and 7 enter the window while the first
+        # partial store is still in flight. _finish releases the holder from
+        # write-back, but must keep _req_status["a"] until transfer_jobs drain.
+        sched.bind_gpu_block_pool(_pool([5, 7, 1, 2]))
+        sched.build_connector_meta(_finished_step())
+        self.assertEqual(manager.prepare_store.call_count, 2)
+        self.assertNotIn("a", sched._write_back.blocks)
+        self.assertEqual(sched._write_back.counters["released_requests"], 1)
+        self.assertIn("a", sched._req_status)
+        self.assertEqual(len(sched._req_status["a"].transfer_jobs), 2)
+        all_stored_keys = [k for p in sched._fence_pending.values() for k in p.keys]
+        all_stored_blocks = [
+            b for p in sched._fence_pending.values() for b in p.device_block_ids
+        ]
+        self.assertEqual(set(all_stored_keys), set(keys))
+        self.assertEqual(set(all_stored_blocks), {5, 6, 7})
+
+    def test_hold_all_chunks_on_the_real_base(self):
+        from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+        from vllm.v1.core.kv_cache_utils import KVCacheBlock
+        from vllm.v1.core.sched.output import SchedulerOutput
+        from vllm.v1.request import RequestStatus
+
+        from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
+
+        block = 16
+        store = FakeKVCacheStore()
+        manager = make_manager(store)
+        req = base._make_hashed_request("a", 3 * block + 1, block)
+        keys = [base.make_offload_key(req.block_hashes[i], 0) for i in range(3)]
+        # Pre-populate chunk 1 in host DRAM so chunk 0 is an HBM hit and
+        # chunk 1 is loaded from host, pushing next_stored_chunk_idx to 2.
+        prep = manager.prepare_store([keys[1]], SimpleNamespace(req_id="seed"))
+        self.assertEqual(list(prep.keys_to_store), [keys[1]])
+        manager.submit_store_job(99, [keys[1]], [10])
+        store.complete_save(list(store.entries))
+        manager.poll_finished_jobs()
+        manager.prepare_store = MagicMock(wraps=manager.prepare_store)
+        spec, vllm_config, kv_cache_config = base._make_scheduler_args(
+            manager, block_size=block
+        )
+        spec.extra_config = {
+            "store_policy": {
+                "mode": "write_back",
+                "window_blocks": 2,
+                "granularity": "block",
+                "hold_all_chunks": True,
+            }
+        }
+        sched = TPURaidenOffloadingScheduler(spec, vllm_config, kv_cache_config)
+        sched.on_new_request(req)
+        num_ext, is_async = sched.get_num_new_matched_tokens(req, block)
+        self.assertEqual(num_ext, block)
+        self.assertTrue(is_async)
+        blocks = [KVCacheBlock(b) for b in (5, 6, 7, 8)]
+        sched.update_state_after_alloc(req, KVCacheBlocks(blocks=(blocks,)), num_ext)
+        # Step 1: host load for chunk 1 completes and echoes back.
+        sched.build_connector_meta(SchedulerOutput.make_empty())
+        store.complete_load(list(store._loading))
+        load_meta = sched.build_connector_meta(SchedulerOutput.make_empty())
+        self.assertEqual(set(load_meta.finished_load_jobs.values()), {"a"})
+        from vllm.v1.outputs import KVConnectorOutput
+
+        from vllm_torchtpu.offload.raiden_connector import (
+            RaidenOffloadingWorkerMetadata,
+        )
+
+        sched.update_connector_output(
+            KVConnectorOutput(
+                finished_recving={"a"},
+                kv_connector_worker_meta=RaidenOffloadingWorkerMetadata(
+                    completed_jobs={
+                        jid: sched.config.num_workers
+                        for jid in load_meta.finished_load_jobs
+                    }
+                ),
+            )
+        )
+        self.assertFalse(sched._req_status["a"].transfer_jobs)
+        # Step 2: compute chunk 2 and finish the request.
+        out = SchedulerOutput.make_empty()
+        out.scheduled_new_reqs = [
+            SimpleNamespace(req_id="a", block_ids=([5, 6, 7, 8],))
+        ]
+        out.num_scheduled_tokens = {"a": block + 1}
+        sched.build_connector_meta(out)
+        req.num_computed_tokens = 3 * block + 1
+        req.status = RequestStatus.FINISHED_STOPPED
+        sched.request_finished(req)
+        group = sched._req_status["a"].group_states[0]
+        self.assertGreaterEqual(group.next_stored_chunk_idx, 2)
+        sched.bind_gpu_block_pool(_pool([1, 2, 3, 5, 6, 7]))
+        sched.build_connector_meta(_finished_step({"a"}))
+        self.assertIn(5, sched._write_back.blocks["a"])
+        # Chunk 0 (block 5, below next_stored_chunk_idx) reaches the window.
+        sched.bind_gpu_block_pool(_pool([5, 1, 2, 6, 7]))
+        sched.build_connector_meta(_finished_step())
+        self.assertEqual(manager.prepare_store.call_count, 1)
         (parked,) = sched._fence_pending.values()
-        self.assertEqual(parked.keys, keys[:1])
+        self.assertEqual(parked.keys, [keys[0]])
         self.assertEqual(parked.device_block_ids, [5])
 
     def _check_uncommitted_tail_is_not_held(self, aborted):
@@ -482,7 +585,7 @@ def test_urgent_packs_alone_free_their_index_uploads_after_the_fence():
     retired = []
     with (
         patch.object(rc, "_enqueue_pool_writes"),
-        patch.object(rc, "_record_fence_event", return_value="event"),
+        patch.object(rc, "record_fence_event", return_value="event"),
         patch.object(rc, "_event_is_retired", side_effect=lambda e: bool(retired)),
     ):
         c.get_transfer_results(set())
