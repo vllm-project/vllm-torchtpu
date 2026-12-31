@@ -123,12 +123,13 @@ SIB, P2, P3, OWN, P3OWN = 0, 1, 2, 3, 4
 ORDER = 5  # 4 rows: this core's half, chunks in the order it consumes them
 SIBORDER = ORDER + 4  # 4 rows: the sibling's half in the sibling's order
 _TAB_ROWS = SIBORDER + 4
-# `_call_q`'s qkv epilogue lands the all-gather's chunks in this order, as
-# (table row, offset): p3's own, the sibling's own, p2's two, the sibling's
-# other three (the order they arrive). Its landing loop takes entries 0, 2
-# and 3 as the int8 chunks it forwards (ag_send rows 7, 8, 9) and waits those
-# forwards at the end of the kernel by the same positions.
-_QKV_LANDINGS = ((P3OWN, 0), (SIBORDER, 3), (ORDER, 0), (ORDER, 1),
+# `_call_q`'s qkv epilogue lands the all-gather's other seven chunks in this
+# order, as (table row, offset): the sibling's own, p3's own, p2's two, the
+# sibling's other three. The sibling's own chunk comes first: it crosses the
+# die-to-die link only, so it is there while p3's is still crossing ICI (on
+# core 0 for longer: its chip-to-chip transfers take ~1.2 us more than core
+# 1's). The int8 chunks (rows P3OWN, ORDER) go on to the sibling as they land.
+_QKV_LANDINGS = ((SIBORDER, 3), (P3OWN, 0), (ORDER, 0), (ORDER, 1),
                  (SIBORDER, 2), (SIBORDER, 0), (SIBORDER, 1))
 
 
@@ -1340,14 +1341,21 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
             if q_cols:
                 project_chunk(k)
 
-        def landing_chunk(n):
-            """The chunk of `_QKV_LANDINGS` entry n (a traced loop index): a
+        def landing_entry(n, f):
+            """f(entry) of `_QKV_LANDINGS` entry n (a traced loop index): a
             select chain, as the table is code (`_CodeTable`)."""
-            rows = [base + i for base, i in _QKV_LANDINGS]
-            v = tab_ref[rows[-1], me]
-            for j in range(len(rows) - 2, -1, -1):
-                v = jnp.where(n == j, tab_ref[rows[j], me], v)
+            v = f(_QKV_LANDINGS[-1])
+            for j in range(len(_QKV_LANDINGS) - 2, -1, -1):
+                v = jnp.where(n == j, f(_QKV_LANDINGS[j]), v)
             return v
+
+        def landing_chunk(n):
+            return landing_entry(n, lambda e: tab_ref[e[0] + e[1], me])
+
+        def send_row(e):
+            """The ag_send row of int8 landing e's bf16 forward to the sibling:
+            7 for p3's own chunk, 8 and 9 for p2's two."""
+            return jnp.int32(7 if e[0] == P3OWN else 8 + e[1])
 
         def branch(pred, fn):
             """fn() when pred holds, as a real branch (a 0/1-trip loop; a
@@ -1480,12 +1488,13 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
             land(own, 1 if stash_sums else None)
         if q_ag and q_cols:
             # The other seven chunks land in one loop over one copy of the
-            # code (with the projection, the kernel's largest part), in the
-            # order they arrive: p3's own chunk, the sibling's own, p2's two,
-            # the sibling's other three.
+            # code (with the projection, the kernel's largest part), in
+            # `_QKV_LANDINGS` order.
             def landing(n, carry):
                 k = landing_chunk(n)
-                is_q = (n == 0) | (n == 2) | (n == 3)  # an int8 chunk from p3 / p2
+                send = landing_entry(n, send_row)
+                # An int8 chunk from p3 / p2 (the sibling's come in bf16).
+                is_q = landing_entry(n, lambda e: jnp.bool_(e[0] != SIBORDER))
                 slot = lax.rem(k, 4)
 
                 def take_q():
@@ -1499,9 +1508,8 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
                             for c in p3_forwards(p):
                                 c.start()
 
-                        branch(n == 0, forward_p3own)
-                        # ag_send rows 7 (p3's own), 8 and 9 (p2's two)
-                        sib_forward(jnp.where(n == 0, 7, n + 6), k, p).start()
+                        branch(send == 7, forward_p3own)
+                        sib_forward(send, k, p).start()
 
                 def take_sib():
                     for p in range(parts):
