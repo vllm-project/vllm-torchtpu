@@ -121,6 +121,15 @@ def test_dense_chunks_match_sparse(segments, max_keys, page, heads):
     assert np.abs(bad[row] - want[row]).max() > 2e-2 * np.abs(want).max()
 
 
+def _reference_bitmap(topk, width, num_rows):
+    bits = causal_dense.BITMAP_WORD_BITS
+    want = np.zeros((num_rows, width // bits), np.uint64)
+    for r in range(topk.shape[0]):
+        for k in topk[r][(topk[r] >= 0) & (topk[r] < width)]:
+            want[r, k // bits] |= np.uint64(1) << np.uint64(k % bits)
+    return want.astype(np.uint32).view(np.int32)
+
+
 @pytest.mark.parametrize("topk_width", [TOPK, TOPK + 16])
 def test_selection_bitmap_matches_reference(topk_width):
     """Every selected key's bit, and no other, incl. lanes sharing a word (and
@@ -138,11 +147,7 @@ def test_selection_bitmap_matches_reference(topk_width):
     bitmap = np.asarray(
         causal_dense.selection_bitmap(jnp.asarray(topk), width, rows + 28)
     )
-    want = np.zeros((bitmap.shape[0], width // 8), np.int64)
-    for r in range(rows):
-        for k in topk[r][(topk[r] >= 0) & (topk[r] < width)]:
-            want[r, k // 8] |= 1 << (k % 8)
-    np.testing.assert_array_equal(bitmap, want.astype(np.int32))
+    np.testing.assert_array_equal(bitmap, _reference_bitmap(topk, width, bitmap.shape[0]))
 
 
 @pytest.mark.parametrize("extra_rows", [28, 200])
@@ -164,8 +169,4 @@ def test_selection_bitmap_pooled_rows(extra_rows):
     bitmap = np.asarray(
         causal_dense.selection_bitmap(jnp.asarray(topk), width, rows + extra_rows)
     )
-    want = np.zeros((bitmap.shape[0], width // 8), np.int64)
-    for r in range(rows):
-        for k in topk[r][(topk[r] >= 0) & (topk[r] < width)]:
-            want[r, k // 8] |= 1 << (k % 8)
-    np.testing.assert_array_equal(bitmap, want.astype(np.int32))
+    np.testing.assert_array_equal(bitmap, _reference_bitmap(topk, width, bitmap.shape[0]))

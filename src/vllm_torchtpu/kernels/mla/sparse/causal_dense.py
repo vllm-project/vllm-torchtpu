@@ -45,9 +45,10 @@ from vllm_torchtpu.kernels.sparse_core import core_map_helper
 _TILE_SCORE_ROWS = 1024
 # Keys streamed per step: a page or a 1024-key slice of one.
 BLOCK_KEYS = 1024
-# Bit `k % 8` of word `k // 8` of a bitmap row marks key `k` selected: a
-# 1024-key page is then one 128-lane row of words.
-BITMAP_WORD_BITS = 8
+# Bit `k % 32` of word `k // 32` of a bitmap row marks key `k` selected: a
+# 128-lane row of words covers `_LANE_ROW_KEYS` keys.
+BITMAP_WORD_BITS = 32
+_LANE_ROW_KEYS = 128 * BITMAP_WORD_BITS
 # The bitmap kernel takes a row's top-k in groups of this many consecutive
 # entries, one lane each; the entries of a group in its first entry's word set
 # their bits in one scatter (a 4-token pool of the GLM-5.3 indexer is one).
@@ -91,7 +92,7 @@ def _causal_dense_kernel(
         o_hbm_ref, q_vmem, o_vmem, kv_vmem, sems, m_ref, l_ref, acc_ref = refs
     # q_vmem, o_vmem: [tq, num_heads, head_dim]; kv_vmem: u32[2, BLOCK_KEYS, 128];
     # sems: DMA[4, 2] (q, kv, o, bitmap); m_ref, l_ref: f32[tq * num_heads, 128];
-    # acc_ref: f32[tq * num_heads, head_dim]; bits_vmem: i32[2, tq, 128].
+    # acc_ref: f32[tq * num_heads, head_dim]; bits_vmem: i32[tq, words].
     del q_hbm_ref  # aliased: read through o_hbm_ref, which holds the queries
     _, num_heads, head_dim = o_hbm_ref.shape
     nope_dim = kv_cache_utils.WORD_BYTES * kv_cache_utils.TILE_LANE_BYTES
@@ -101,7 +102,6 @@ def _causal_dense_kernel(
     num_rows = num_rows_ref[seq]
     base_bound = first_bound_ref[seq]
     rows_per_tile = tq * num_heads
-    block_words = BLOCK_KEYS // BITMAP_WORD_BITS  # one 128-lane row
     # Tiles start 8-aligned at or before the sequence's first dense row; rows
     # of a tile outside [first, first + num_rows) are computed and dropped.
     aligned_first = first // _ROW_ALIGN * _ROW_ALIGN
@@ -118,30 +118,26 @@ def _causal_dense_kernel(
             sems.at[1, slot],
         )
 
-    def bits_copy(row0, block, slot):
+    def bits_copy(row0):
+        # The tile's whole bitmap rows, once per tile.
         return pltpu.make_async_copy(
-            bitmap_hbm_ref.at[
-                pl.ds(pl.multiple_of(row0, _ROW_ALIGN), tq),
-                pl.ds(pl.multiple_of(block * block_words, 128), block_words),
-            ],
-            bits_vmem.at[slot],
-            sems.at[3, slot],
+            bitmap_hbm_ref.at[pl.ds(pl.multiple_of(row0, _ROW_ALIGN), tq)],
+            bits_vmem,
+            sems.at[3, 0],
         )
 
-    def block_fetch(row0, block, slot):
-        copies = [kv_copy(block, slot)]
-        if masked:
-            copies.append(bits_copy(row0, block, slot))
-        return copies
-
-    def selected(slot):
+    def selected(block):
         """[tq, BLOCK_KEYS] bool: bitmap bits of the tile's rows over a block."""
-        words = bits_vmem[slot]  # i32[tq, 128]
+        lane_row = block * BLOCK_KEYS // _LANE_ROW_KEYS
+        words = bits_vmem[:, pl.ds(pl.multiple_of(lane_row * 128, 128), 128)]
+        first_word = block * BLOCK_KEYS % _LANE_ROW_KEYS // BITMAP_WORD_BITS
         lane = lax.broadcasted_iota(jnp.int32, words.shape, 1)
         pieces = []
         for v in range(BLOCK_KEYS // 128):
             w = jnp.take_along_axis(
-                words, v * (128 // BITMAP_WORD_BITS) + lane // BITMAP_WORD_BITS, axis=1
+                words,
+                first_word + v * (128 // BITMAP_WORD_BITS) + lane // BITMAP_WORD_BITS,
+                axis=1,
             )
             pieces.append(lax.shift_right_logical(w, lane % BITMAP_WORD_BITS) & 1)
         return jnp.concatenate(pieces, axis=1) != 0
@@ -163,12 +159,15 @@ def _causal_dense_kernel(
             sems.at[0, 0],
         )
         q_copy.start()
-        for copy in block_fetch(row0, 0, 0):
-            copy.start()
+        if masked:
+            bits_copy(row0).start()
+        kv_copy(0, 0).start()
         m_ref[...] = jnp.full_like(m_ref, _MASK_VALUE)
         l_ref[...] = jnp.zeros_like(l_ref)
         acc_ref[...] = jnp.zeros_like(acc_ref)
         q_copy.wait()
+        if masked:
+            bits_copy(row0).wait()
         # Head pairs packed in u32 words keep (rows, heads) one dense axis.
         q = pltpu.bitcast(
             q_vmem.bitcast(jnp.uint32).reshape(rows_per_tile // packing, head_dim)[...],
@@ -187,11 +186,9 @@ def _causal_dense_kernel(
 
             @pl.when(p + 1 < num_blocks)
             def _():
-                for copy in block_fetch(row0, p + 1, 1 - slot):
-                    copy.start()
+                kv_copy(p + 1, 1 - slot).start()
 
-            for copy in block_fetch(row0, p, slot):
-                copy.wait()
+            kv_copy(p, slot).wait()
             # Bytes past the sequence may decode to NaN, and 0 * NaN poisons PV.
             kv = kv_cache_utils.unpack_token_rows(
                 kv_vmem[slot], last_bound - p * BLOCK_KEYS
@@ -202,7 +199,7 @@ def _causal_dense_kernel(
             if k_scale != 1.0:
                 s *= k_scale
             if masked:  # a row's bitmap holds only keys below its bound
-                keep = selected(slot)[:, None, :]
+                keep = selected(p)[:, None, :]
             else:
                 key_pos = p * BLOCK_KEYS + lax.broadcasted_iota(
                     jnp.int32, (tq, 1, BLOCK_KEYS), 2
@@ -287,10 +284,10 @@ def causal_dense_nope_attention(
     pages_per_seq = page_indices.shape[0] // max_num_seqs
     masked = bitmap is not None
     width = 0 if bitmap is None else bitmap.shape[1] * BITMAP_WORD_BITS
-    if masked and (bitmap.shape[0] < num_tokens + tq or width % BLOCK_KEYS):
+    if masked and (bitmap.shape[0] < num_tokens + tq or width % _LANE_ROW_KEYS):
         raise ValueError(
             f"bitmap {bitmap.shape} must have >= {num_tokens + tq} rows (a tile "
-            f"past the last token) of whole {BLOCK_KEYS}-key blocks"
+            f"past the last token) of whole {_LANE_ROW_KEYS}-key lane rows"
         )
     if tq % _ROW_ALIGN:
         raise ValueError(f"tq ({tq}) must be a multiple of {_ROW_ALIGN}")
@@ -314,7 +311,7 @@ def causal_dense_nope_attention(
         pltpu.VMEM((scores_rows, head_dim), jnp.float32),
     ]
     if masked:
-        scratch.append(pltpu.VMEM((2, tq, BLOCK_KEYS // BITMAP_WORD_BITS), jnp.int32))
+        scratch.append(pltpu.VMEM((tq, bitmap.shape[1]), jnp.int32))
     operands = [out, cache_kv_nope.reshape(total_pages * page_size, 128)]
     if masked:
         operands.append(bitmap)
@@ -416,8 +413,9 @@ def _selection_bitmap_kernel(
 
 @functools.partial(jax.jit, static_argnames=("width", "num_rows"))
 def selection_bitmap(topk_indices: jax.Array, width: int, num_rows: int) -> jax.Array:
-    """`i32[>= num_rows, width // 8]`: bit `k % 8` of word `k // 8` of row `t`
-    is set iff row `t` of `topk_indices` holds key `k` (rows past its end: 0).
+    """`i32[>= num_rows, width // BITMAP_WORD_BITS]`: bit `k % BITMAP_WORD_BITS`
+    of word `k // BITMAP_WORD_BITS` of row `t` is set iff row `t` of
+    `topk_indices` holds key `k` (rows past its end: 0).
 
     Built on the SparseCore. Entries outside `[0, width)` (the `-1` padding)
     are dropped; the entries of a row must be distinct.
