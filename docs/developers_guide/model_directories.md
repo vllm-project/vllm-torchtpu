@@ -294,6 +294,16 @@ call these functions of it:
   runner then keeps its mask of padded token rows
   (`layers/adapter/token_padding`).
 
+### Runner sampling, spec-decode and warm-up features
+
+These `SharedFeatures` fields change host-side steps of `TPUModelRunner` and
+its `InputBatch`. Each is off by default; with a field off the runner takes the
+path it takes without the field.
+
+| Field | What it does | Limits |
+|---|---|---|
+| `spec_tail_compiled` | A one-chunk verified async spec-decode step builds its substitution source and rejected count in one compiled program (`spec_tail` in `runner/spec_step_glue.py`), warmed in `capture_model` for every live request count. | One-chunk steps on TPU without adaptive verification only; one warmed program per live request count on the drafting worker. |
+
 ## Two-slot GDN checkpoints
 
 With the shared feature `gdn_two_slot_ckpts` and at least two draft tokens, a
