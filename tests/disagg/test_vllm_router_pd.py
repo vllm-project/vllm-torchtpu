@@ -22,6 +22,7 @@ decode request carrying the kv_transfer_params the prefill answered with.
 Two stub engines record what the router sends them.
 """
 
+import contextlib
 import json
 import os
 import shutil
@@ -46,6 +47,11 @@ DECODE_CHUNKS = [
     {"choices": [{"index": 0, "delta": {"role": "assistant", "content": "4"}}]},
     {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
 ]
+_DEFAULT_METRICS = (
+    'vllm:kv_cache_usage_perc{engine="0"} 0.0\n'
+    'vllm:num_requests_running{engine="0"} 0\n'
+    'vllm:num_requests_waiting{engine="0"} 0\n'
+)
 
 
 def _router_binary() -> str | None:
@@ -63,12 +69,14 @@ def _free_port() -> int:
 
 
 class _StubEngine:
-    """One engine's HTTP surface: health, a model card, and a completions route
-    whose request bodies are kept for the assertions."""
+    """One engine's HTTP surface: health, a model card, metrics, server info,
+    and a completions route whose request bodies are kept for the assertions."""
 
-    def __init__(self, role: str):
+    def __init__(self, role: str, metrics_body: str | None = None):
         self.role = role
         self.requests: list[dict] = []
+        self.metrics_body = _DEFAULT_METRICS if metrics_body is None else metrics_body
+        self.metrics_scrapes = 0
         stub = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -89,11 +97,17 @@ class _StubEngine:
                         200,
                         {"object": "list", "data": [{"id": "m", "object": "model"}]},
                     )
+                elif self.path.startswith("/get_server_info"):
+                    self._json(
+                        200,
+                        {"model_id": "m", "data_parallel_size": 1},
+                    )
                 elif self.path.startswith("/metrics"):
+                    stub.metrics_scrapes += 1
                     self.send_response(200)
                     self.send_header("Content-Type", "text/plain")
                     self.end_headers()
-                    self.wfile.write(b"vllm:num_requests_running 0\n")
+                    self.wfile.write(stub.metrics_body.encode())
                 else:
                     self._json(200, {"status": "ok"})
 
@@ -154,8 +168,7 @@ class _StubEngine:
         self.server.server_close()
 
 
-@pytest.fixture
-def pd_router():
+def _require_router_binary() -> str:
     binary = _router_binary()
     if binary is None:
         if os.environ.get("BUILDKITE") == "true":
@@ -164,19 +177,26 @@ def pd_router():
                 "(docker/Dockerfile, stage router-build)"
             )
         pytest.skip("vllm-router not installed")
+    return binary
 
-    prefill, decode = _StubEngine("prefill"), _StubEngine("decode")
+
+@contextlib.contextmanager
+def _running_pd_router(
+    prefills: list[_StubEngine],
+    decodes: list[_StubEngine],
+    extra_args: list[str],
+):
+    binary = _require_router_binary()
     port = _free_port()
     cmd = [
         binary,
         "--host", "127.0.0.1", "--port", str(port),
         "--vllm-pd-disaggregation",
-        "--prefill", prefill.url,
-        "--decode", decode.url,
-        "--policy", "consistent_hash",
-        "--disable-retries",
+        *[arg for p in prefills for arg in ("--prefill", p.url)],
+        *[arg for d in decodes for arg in ("--decode", d.url)],
         "--worker-startup-timeout-secs", "60",
         "--prometheus-host", "127.0.0.1", "--prometheus-port", str(_free_port()),
+        *extra_args,
     ]  # fmt: skip
     log_path = os.path.join(tempfile.gettempdir(), f"vllm_router_{port}.log")
     with open(log_path, "w") as log:
@@ -198,15 +218,43 @@ def pd_router():
             if time.time() > deadline:
                 pytest.fail(f"vllm-router not healthy after 60s; log: {log_path}")
             time.sleep(0.5)
-        yield base, prefill, decode
+        yield base
     finally:
         router.terminate()
         try:
             router.wait(timeout=10)
         except subprocess.TimeoutExpired:
             router.kill()
-        prefill.close()
-        decode.close()
+        for engine in (*prefills, *decodes):
+            engine.close()
+
+
+def _post_chat_stream(base: str, payload: dict) -> list[str]:
+    req = urllib.request.Request(
+        f"{base}/v1/chat/completions",
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    lines: list[str] = []
+    with urllib.request.urlopen(req, timeout=30) as response:
+        assert response.status == 200
+        assert response.headers.get("Content-Type", "").startswith("text/event-stream")
+        for raw in response:
+            line = raw.decode().strip()
+            if line:
+                lines.append(line)
+    return lines
+
+
+@pytest.fixture
+def pd_router():
+    prefill, decode = _StubEngine("prefill"), _StubEngine("decode")
+    with _running_pd_router(
+        [prefill],
+        [decode],
+        ["--policy", "consistent_hash", "--disable-retries"],
+    ) as base:
+        yield base, prefill, decode
 
 
 def test_router_pd_two_hops_match_the_toy_proxy(pd_router):
@@ -219,19 +267,7 @@ def test_router_pd_two_hops_match_the_toy_proxy(pd_router):
         "stream": True,
         "stream_options": {"include_usage": True},
     }
-    req = urllib.request.Request(
-        f"{base}/v1/chat/completions",
-        data=json.dumps(request).encode(),
-        headers={"Content-Type": "application/json"},
-    )
-    lines: list[str] = []
-    with urllib.request.urlopen(req, timeout=30) as response:
-        assert response.status == 200
-        assert response.headers.get("Content-Type", "").startswith("text/event-stream")
-        for raw in response:
-            line = raw.decode().strip()
-            if line:
-                lines.append(line)
+    lines = _post_chat_stream(base, request)
 
     # Hop 1: prefill, one token, not streamed, told that decode happens elsewhere.
     assert len(prefill.requests) == 1, prefill.requests
@@ -262,3 +298,128 @@ def test_router_pd_two_hops_match_the_toy_proxy(pd_router):
     data = [line[len("data:") :].strip() for line in lines if line.startswith("data:")]
     assert data[-1] == "[DONE]", lines
     assert [json.loads(x) for x in data[:-1]] == DECODE_CHUNKS
+
+
+def test_router_2p2d_cache_aware_prefill_affinity_and_min_tokens_clamp():
+    prefills = [_StubEngine("prefill"), _StubEngine("prefill")]
+    decodes = [_StubEngine("decode"), _StubEngine("decode")]
+    with _running_pd_router(
+        prefills,
+        decodes,
+        [
+            "--prefill-policy",
+            "cache_aware",
+            "--decode-policy",
+            "least_load",
+            "--disable-retries",
+        ],  # fmt: skip
+    ) as base:
+        opener = [
+            {
+                "role": "system",
+                "content": "You are a concise assistant. " * 20,
+            },
+            {
+                "role": "user",
+                "content": "Summarize the key steps in a multi-turn P/D request. " * 10,
+            },
+        ]
+        turn1 = {
+            "model": "m",
+            "messages": opener,
+            "max_tokens": 32,
+            "min_tokens": 16,
+            "stream": True,
+        }
+        _post_chat_stream(base, turn1)
+
+        p_hits = [i for i, p in enumerate(prefills) if p.requests]
+        assert len(p_hits) == 1
+        first_prefill = p_hits[0]
+        assert prefills[first_prefill].requests[0]["body"].get("min_tokens", 0) <= 1
+        d_hits = [d for d in decodes if d.requests]
+        assert len(d_hits) == 1
+        assert d_hits[0].requests[0]["body"].get("min_tokens") == 16
+
+        turn2 = {
+            "model": "m",
+            "messages": [
+                *opener,
+                {"role": "assistant", "content": "Two hops: prefill then decode."},
+                {"role": "user", "content": "What transfers between them?"},
+            ],
+            "max_tokens": 32,
+            "stream": True,
+        }
+        _post_chat_stream(base, turn2)
+
+        assert len(prefills[first_prefill].requests) == 2
+        assert sum(len(p.requests) for p in prefills) == 2
+
+
+def test_router_2p2d_program_scheduling_scrapes_metrics_and_avoids_saturated_decode():
+    prefills = [_StubEngine("prefill"), _StubEngine("prefill")]
+    d_busy = _StubEngine(
+        "decode",
+        metrics_body=(
+            'vllm:kv_cache_usage_perc{engine="0"} 0.98\n'
+            'vllm:num_requests_running{engine="0"} 16\n'
+            'vllm:num_requests_waiting{engine="0"} 50\n'
+        ),
+    )
+    d_idle = _StubEngine(
+        "decode",
+        metrics_body=(
+            'vllm:kv_cache_usage_perc{engine="0"} 0.05\n'
+            'vllm:num_requests_running{engine="0"} 0\n'
+            'vllm:num_requests_waiting{engine="0"} 0\n'
+        ),
+    )
+    sched_cfg = json.dumps(
+        {
+            "token_count_mode": "estimated",
+            "metrics_interval_seconds": 0.05,
+            "token_capacity_per_dp_rank": 100000,
+            "enable_batch_gain_admission": False,
+        }
+    )
+    with _running_pd_router(
+        prefills,
+        [d_busy, d_idle],
+        [
+            "--prefill-policy",
+            "cache_aware",
+            "--decode-policy",
+            "least_load",
+            "--disable-retries",
+            "--enable-program-scheduling",
+            "--program-scheduling-config-json",
+            sched_cfg,
+        ],  # fmt: skip
+    ) as base:
+        deadline = time.time() + 5
+        while (d_busy.metrics_scrapes < 1 or d_idle.metrics_scrapes < 1) and (
+            time.time() < deadline
+        ):
+            time.sleep(0.05)
+        assert d_busy.metrics_scrapes >= 1
+        assert d_idle.metrics_scrapes >= 1
+
+        req = {
+            "model": "m",
+            "messages": [{"role": "user", "content": "Hello world"}],
+            "max_tokens": 32,
+            "stream": True,
+            "vllm_xargs": {
+                "agentic_context": {
+                    "program_id": "prog-1",
+                    "expected_resume": True,
+                    "kv_retention_ttl_seconds": 10.0,
+                }
+            },
+        }
+        _post_chat_stream(base, req)
+
+        assert sum(len(p.requests) for p in prefills) == 1
+        assert len(d_idle.requests) == 1
+        assert len(d_busy.requests) == 0
