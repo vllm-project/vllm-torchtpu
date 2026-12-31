@@ -21,7 +21,7 @@ rank.
 """
 
 from collections.abc import Sequence
-from typing import Protocol, runtime_checkable
+from typing import Protocol
 
 import torch
 from vllm.config import VllmConfig, get_current_vllm_config_or_none
@@ -58,9 +58,9 @@ def moe_collective_group(is_sequence_parallel: bool):
 class ModelAllReduce(Protocol):
     """A model's own all-reduce for the tensors of one process group.
 
-    Off by default: a model opts in through `SupportsModelAllReduce`. Every
-    other all-reduce, and every model that does not opt in, keeps vLLM's
-    all-reduce.
+    Off by default: a model's hooks give one
+    (`ModelHooks.get_model_all_reduce`). Every other all-reduce, and every
+    model whose hooks give none, keeps vLLM's all-reduce.
     """
 
     def setup(
@@ -90,16 +90,6 @@ class ModelAllReduce(Protocol):
         ...
 
 
-@runtime_checkable
-class SupportsModelAllReduce(Protocol):
-    """Capability of a top-level model class that supplies its own
-    all-reduce."""
-
-    def get_model_all_reduce(self) -> ModelAllReduce | None:
-        """The model's `ModelAllReduce`, or None for vLLM's all-reduce."""
-        ...
-
-
 class _Installed:
     def __init__(self, impl: ModelAllReduce, ranks: Sequence[int]) -> None:
         self.impl = impl
@@ -110,19 +100,17 @@ _model_all_reduce: _Installed | None = None
 
 
 def install_model_all_reduce(
-    model: torch.nn.Module, vllm_config: VllmConfig, device: torch.device
+    model: torch.nn.Module,
+    vllm_config: VllmConfig,
+    device: torch.device,
+    impl: ModelAllReduce | None,
 ) -> bool:
-    """Install the loaded model's `ModelAllReduce`, if it supplies one;
-    returns whether one is in use. Every rank loads the same model; the
-    ranks then agree, so every rank installs or none does."""
+    """Install `impl`, the `ModelAllReduce` the loaded model's hooks give
+    (`ModelHooks.get_model_all_reduce`), unless it is None; returns whether
+    one is in use. Every rank gives the same one; the ranks then agree, so
+    every rank installs or none does."""
     global _model_all_reduce
     _model_all_reduce = None
-    # nn.Module.__getattr__ makes the overlap check fire; the protocol
-    # only tests for get_model_all_reduce on the model class.
-    # pyrefly: ignore[unsafe-overlap]
-    if not isinstance(model, SupportsModelAllReduce):
-        return False
-    impl = model.get_model_all_reduce()
     if impl is None:
         return False
     ranks = impl.setup(model, vllm_config, device)
@@ -137,6 +125,18 @@ def install_model_all_reduce(
     assert ranks is not None
     _model_all_reduce = _Installed(impl, ranks)
     return True
+
+
+def installed_model_all_reduce() -> str | None:
+    """The class (module and qualified name) of the installed
+    `ModelAllReduce`, or None while vLLM's all-reduce serves every group. The
+    TPU compile cache key includes it: the compiled programs call it in place
+    of vLLM's all-reduce."""
+    installed = _model_all_reduce
+    if installed is None:
+        return None
+    cls = type(installed.impl)
+    return f"{cls.__module__}.{cls.__qualname__}"
 
 
 def _packed_dispatch_reason(
