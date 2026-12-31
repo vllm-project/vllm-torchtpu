@@ -1782,7 +1782,10 @@ def gmm_v2(
             f"the MXU column size {pltpu.get_tpu_info().mxu_column_size}"
         )
     if rhs_global_scale is not None:
-        global_shape = (dims.size_group, 1, dims.size_n)
+        # One per rhs slot, as validate_inputs sizes the scale and the bias:
+        # the rhs may hold more slots than group_sizes lists, and the kernel
+        # reads only the listed groups.
+        global_shape = (rhs.shape[0], 1, dims.size_n)
         if (
             rhs_global_scale.dtype != jnp.float32
             or rhs_global_scale.shape != global_shape

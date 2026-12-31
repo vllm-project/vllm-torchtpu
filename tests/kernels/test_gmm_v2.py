@@ -909,6 +909,40 @@ def test_gmm_v2_rejects_malformed_global_scale(monkeypatch):
         )
 
 
+def test_gmm_v2_takes_a_global_scale_per_rhs_slot(monkeypatch):
+    """An rhs with more weight slots than group_sizes lists (copy slots after
+    the primaries) takes a global scale per slot, as its scales are sized; a
+    global scale sized by the listed groups is refused."""
+    _validation_tpu_info(monkeypatch)
+    num_slots, num_groups, size_k, size_n = 3, 2, 512, 256
+    packed, scale = make_nvfp4_rhs(jax.random.key(17), num_slots, size_k, size_n)
+
+    def call(global_slots):
+        # Traced for TPU7x, as the lowering tests below are.
+        with use_abstract_mesh(_TPU7X):
+            return _eval_gmm(global_slots)
+
+    def _eval_gmm(global_slots):
+        return jax.eval_shape(
+            lambda: gmm_v2(
+                jnp.zeros((num_groups * 8, size_k), jnp.bfloat16),
+                packed,
+                jnp.full((num_groups,), 8, dtype=jnp.int32),
+                rhs_scale=jax.lax.bitcast_convert_type(scale, jnp.uint8),
+                rhs_global_scale=make_global_scale(
+                    jax.random.key(18), global_slots, size_n
+                ),
+                rhs_quant_dtype=jnp.float4_e2m1fn,
+                maybe_quantize_lhs=False,
+                tile_info=TileSizes(tile_m=16, tile_k=512, tile_n=256, bucket_base=16),
+            )
+        )
+
+    assert call(num_slots).shape == (num_groups * 8, size_n)
+    with pytest.raises(ValueError, match="rhs_global_scale must be FP32"):
+        call(num_groups)
+
+
 def test_gmm_v2_rejects_compact_scales_on_dequant_after_matmul(monkeypatch):
     _validation_tpu_info(monkeypatch, mxu_column_size=16)
     _, scale = make_nvfp4_rhs(jax.random.key(9), 2, 512, 256)
