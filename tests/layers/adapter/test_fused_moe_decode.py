@@ -864,11 +864,11 @@ def test_admission_declines_hash_routing(monkeypatch):
     assert bridge._admit(runner, 2) is None
 
 
-@pytest.mark.parametrize("kernel", ["adaptive", "fused_ep"])
-def test_admission_declines_adaptive_and_fused_ep(monkeypatch, kernel):
-    """fp8.py apply_monolithic serves adaptive / fused EP ahead of
-    fused_moe_decode; _admit must decline so runner-level decode dispatch does
-    not mix kernels across the token cap."""
+@pytest.mark.parametrize("kernel", ["adaptive", "fused_ep", "moe_exchange"])
+def test_admission_declines_adaptive_fused_ep_and_moe_exchange(monkeypatch, kernel):
+    """fp8.py apply_monolithic serves adaptive / fused EP / a model
+    directory's MoE exchange ahead of fused_moe_decode; _admit must decline so
+    runner-level decode dispatch does not mix kernels across the token cap."""
     import vllm.distributed
 
     from vllm_torchtpu.layers.adapter.fused_moe_ep import FUSED_MOE_EP_OP_ATTR
@@ -880,6 +880,8 @@ def test_admission_declines_adaptive_and_fused_ep(monkeypatch, kernel):
     assert bridge._admit(runner, 2) is not None
     if kernel == "adaptive":
         runner._quant_method._use_adaptive_fused_moe = True
+    elif kernel == "moe_exchange":
+        runner._quant_method._moe_exchange_forward = lambda *args, **kwargs: None
     else:
         setattr(runner._quant_method, FUSED_MOE_EP_OP_ATTR, object())
     assert bridge._admit(runner, 2) is None
