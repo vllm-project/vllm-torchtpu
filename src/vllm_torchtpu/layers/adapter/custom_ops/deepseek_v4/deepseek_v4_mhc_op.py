@@ -529,13 +529,18 @@ def _gated_kwargs(
     )
 
 
-def _mhc_reduce_fused_gated_op(*consts: Any):
+def _mhc_reduce_fused_gated_op(*consts: Any, layer_in_chunks: bool = False):
     """``fused`` on the TP all-reduce of `x`, reduced inside the op in row
     chunks, each chunk's seam beside the next chunk's reduction
     (`distributed/row_chunked_all_reduce.py`). Runs over the EP mesh, so the
     EP group must be the TP group. Takes no `operands_in_hbm`: it runs only
     on steps of at least two 256-row chunks, never on the decode seams that
-    flag is for."""
+    flag is for.
+
+    The chunks write the layer input into one buffer in place; with
+    `layer_in_chunks` it is their outputs concatenated instead, so a consumer
+    that takes it in the same row chunks (`project_in_row_chunks`) reads each
+    chunk as soon as its seam ends, beside the later chunks' reductions."""
     mesh = build_ep_mesh()  # collective: every rank builds the op or none does
     if mesh is None or not ep_group_is_tp_group():
         raise ValueError(
@@ -543,6 +548,8 @@ def _mhc_reduce_fused_gated_op(*consts: Any):
             "mesh, so the EP group must be the TP group."
         )
     op_name = "pallas::deepseek_v4_mhc_reduce_fused_gated_v2" + _gated_suffix(*consts)
+    if layer_in_chunks:
+        op_name += "_chunks"
     op = _mhc_op_cache.get(op_name)
     if op is not None:
         return op
@@ -555,6 +562,8 @@ def _mhc_reduce_fused_gated_op(*consts: Any):
         tokens = x.shape[0]
 
         def seam_chunk(k, n, xr, r, p, c, layer):
+            if layer_in_chunks:
+                return tuple(seam(xr, r, p, c, *weights)), None
             # Each chunk's layer input goes into one buffer, in place.
             *streams, layer = seam(
                 xr,
@@ -568,10 +577,12 @@ def _mhc_reduce_fused_gated_op(*consts: Any):
             )
             return tuple(streams), layer
 
-        (new_residual, post, comb), layer = all_reduce_rows_then(
+        outs, layer = all_reduce_rows_then(
             x, EP_AXIS_NAME, seam_chunk, residual, post_layer_mix, comb_res_mix
         )
-        return new_residual, post, comb, layer
+        if layer_in_chunks:
+            return outs
+        return (*outs, layer)
 
     # torch_tpu infers static arguments from annotations: every operand is a
     # jax.Array.
@@ -645,12 +656,14 @@ def get_mhc_gated_ops(
     *,
     operands_in_hbm: bool = False,
     streams_in_hbm: bool = False,
+    layer_in_chunks: bool = False,
 ) -> MHCGatedOps:
     """Build (or fetch) the gated mHC ops; same outside-the-trace
     requirement as ``get_mhc_ops``, and with `reduce_fused` every rank must
     build them (its mesh comes from a collective). ``operands_in_hbm`` and
     ``streams_in_hbm`` are the fused seam's flags of those names
-    (``fused_post_pre_kernel.fused_post_pre_gated``)."""
+    (``fused_post_pre_kernel.fused_post_pre_gated``), ``layer_in_chunks``
+    the reduce seam's (``_mhc_reduce_fused_gated_op``)."""
     consts = (
         rms_eps,
         hc_pre_eps,
@@ -667,5 +680,9 @@ def get_mhc_gated_ops(
             streams_in_hbm=streams_in_hbm,
         ),
         post=get_mhc_post_op(),
-        reduce_fused=_mhc_reduce_fused_gated_op(*consts) if reduce_fused else None,
+        reduce_fused=(
+            _mhc_reduce_fused_gated_op(*consts, layer_in_chunks=layer_in_chunks)
+            if reduce_fused
+            else None
+        ),
     )

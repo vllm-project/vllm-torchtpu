@@ -325,24 +325,32 @@ def test_hyper_connection_keeps_the_checkpoint_parameters():
 
 
 @pytest.mark.parametrize(
-    "follows_moe, precedes_moe, precedes_mla",
-    [(False, False, False), (True, False, True), (False, True, False)],
+    "follows_moe, precedes_moe, precedes_mla, precedes_kda",
+    [
+        (False, False, False, True),
+        (True, False, True, False),
+        (False, True, False, False),
+    ],
 )
 def test_hyper_connection_runs_gated_dsv4_ops_with_glm_constants(
-    monkeypatch, follows_moe, precedes_moe, precedes_mla
+    monkeypatch, follows_moe, precedes_moe, precedes_mla, precedes_kda
 ):
     """The gated DeepSeek-V4 ops are built once per site with GLM's constants
     (one eps for the pre gates and Sinkhorn, post multiplier 2, the sublayer
     RMSNorm eps) and take the weights prepared at load plus the sublayer
     norm weight; their layer input is already normalized. A site right after
     a MoE layer keeps its seam's operands in HBM; one right before the MoE or
-    the MLA attention writes its streams there."""
+    the MLA attention writes its streams there; one right before the KDA
+    attention asks for the reduce seam's layer input per row chunk."""
     from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4 import (
         deepseek_v4_mhc_op,
     )
 
     hc = _hc_site(
-        follows_moe=follows_moe, precedes_moe=precedes_moe, precedes_mla=precedes_mla
+        follows_moe=follows_moe,
+        precedes_moe=precedes_moe,
+        precedes_mla=precedes_mla,
+        precedes_kda=precedes_kda,
     )
     hc.process_weights_after_loading()
     built, calls = [], []
@@ -377,6 +385,7 @@ def test_hyper_connection_runs_gated_dsv4_ops_with_glm_constants(
                 "reduce_fused": False,
                 "operands_in_hbm": follows_moe,
                 "streams_in_hbm": precedes_moe or precedes_mla,
+                "layer_in_chunks": precedes_kda,
             },
         )
     ]
@@ -384,6 +393,22 @@ def test_hyper_connection_runs_gated_dsv4_ops_with_glm_constants(
     for weights in calls:
         assert len(weights) == len(want)
         assert all(got is w for got, w in zip(weights, want))
+
+
+@pytest.mark.parametrize("precedes_kda", [False, True])
+@pytest.mark.parametrize("partial", [False, True])
+def test_layer_input_comes_in_the_reduce_seams_row_chunks_only_before_kda(
+    monkeypatch, precedes_kda, partial
+):
+    """A KDA site's layer input arrives in the row chunks its reduce seam
+    splits a TP-partial sublayer output in; any other input is one block."""
+    hc = _hc_site(precedes_kda=precedes_kda)
+    monkeypatch.setattr(type(hc), "reduce_row_chunks", lambda self, x: 4)
+    x = torch.zeros(8192, 8)
+    deferred = glm5_next_model.MhcDeferredPost(x, None, None, None, partial)
+    want = 4 if precedes_kda and partial else 1
+    assert hc.layer_in_row_chunks(deferred) == want
+    assert hc.layer_in_row_chunks(None) == 1
 
 
 def test_hyper_connection_prepares_its_weights_once_at_load():

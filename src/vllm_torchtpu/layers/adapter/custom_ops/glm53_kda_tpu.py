@@ -545,17 +545,22 @@ class Glm53TpuKimiDeltaAttention(KimiGatedDeltaNetAttention):
         hidden_states: torch.Tensor,
         positions: torch.Tensor | None = None,
         out_row_chunks: int = 1,
+        in_row_chunks: int = 1,
     ) -> torch.Tensor:
         """Projections, KDA and ``o_proj``; returns the layer output
         (TP-partial with reduce_results=False), ``o_proj`` per row chunk for
-        a row-chunked all-reduce of it (`project_in_row_chunks`).
+        a row-chunked all-reduce of it (`project_in_row_chunks`), and the
+        input projections per row chunk of an input that arrives in
+        `in_row_chunks` chunks (a row-chunked reduce seam's).
 
         Before the state cache exists (profiling runs, including the compiled
         memory profile) the KDA output is zeros, so the projections and
         ``o_proj`` still run at the step's shapes, as in Kimi-K3.
         """
         del positions
-        projected = self._project_in(hidden_states)
+        projected = project_in_row_chunks(
+            self._project_in, hidden_states, in_row_chunks
+        )
         if self.use_full_rank_gate:
             split_sizes = [
                 3 * self.local_projection_size,
@@ -577,7 +582,11 @@ class Glm53TpuKimiDeltaAttention(KimiGatedDeltaNetAttention):
             mixed_qkv, output_gate, f_a, beta = projected.split(split_sizes, dim=-1)[:4]
         else:
             mixed_qkv, beta, f_a = projected.split(split_sizes, dim=-1)[:3]
-            output_gate = self.g_b_proj(self.g_a_proj(hidden_states)[0])[0]
+            output_gate = project_in_row_chunks(
+                lambda rows: self.g_b_proj(self.g_a_proj(rows)[0])[0],
+                hidden_states,
+                in_row_chunks,
+            )
         raw_gate = self.f_b_proj(f_a)[0]
 
         metadata = self._metadata()

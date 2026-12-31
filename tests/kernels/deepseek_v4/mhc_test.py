@@ -710,8 +710,8 @@ class MhcGatedPallasTest(parameterized.TestCase):
 
     @parameterized.parameters(2, 4)
     def test_fused_row_chunks_fill_one_layer_input(self, chunks):
-        """Row chunks writing one layer input in place (layer_out*) match one
-        call over every row, bit for bit."""
+        """Row chunks writing one layer input in place (layer_out*), or
+        concatenated, match one call over every row, bit for bit."""
         from vllm_torchtpu.kernels.deepseek_v4.mhc import fused_post_pre_kernel
 
         rng = np.random.default_rng(15)
@@ -747,6 +747,15 @@ class MhcGatedPallasTest(parameterized.TestCase):
             for g, w in zip(got[:3], want[:3]):
                 np.testing.assert_array_equal(_to_np(g), _to_np(w[part]))
         np.testing.assert_array_equal(_to_np(layer), _to_np(want[3]))
+        # The reduce seam's layer_in_chunks form: each chunk's own layer
+        # input, concatenated, is the same buffer.
+        pieces = [
+            seam(*(a[k * rows : (k + 1) * rows] for a in args[:4]))[3]
+            for k in range(chunks)
+        ]
+        np.testing.assert_array_equal(
+            _to_np(jnp.concatenate(pieces, axis=0)), _to_np(want[3])
+        )
 
     def test_padded_zero_rows_are_finite(self):
         """vLLM pads token buckets with all-zero rows; they must not NaN."""

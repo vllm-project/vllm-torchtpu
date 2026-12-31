@@ -710,6 +710,7 @@ class Glm5NextHyperConnection(nn.Module):
         follows_moe: bool = False,
         precedes_moe: bool = False,
         precedes_mla: bool = False,
+        precedes_kda: bool = False,
     ) -> None:
         super().__init__()
         self.hidden_size = hidden_size
@@ -727,6 +728,12 @@ class Glm5NextHyperConnection(nn.Module):
         # bit-exact.
         self.precedes_moe = precedes_moe
         self.precedes_mla = precedes_mla
+        # Set before the KDA attention, which projects its input per row
+        # chunk (`layer_in_row_chunks`): the row-chunked reduce seam then
+        # returns the chunks' layer inputs concatenated, not written into
+        # one buffer, so each chunk's projection runs beside the later
+        # chunks' reductions.
+        self.precedes_kda = precedes_kda
         self.hc_sinkhorn_iters = hc_sinkhorn_iters
         self.hc_eps = hc_eps
         self.rms_norm_eps = rms_norm_eps
@@ -801,6 +808,7 @@ class Glm5NextHyperConnection(nn.Module):
                 reduce_fused=ep_group_is_tp_group(),
                 operands_in_hbm=self.follows_moe,
                 streams_in_hbm=self.precedes_moe or self.precedes_mla,
+                layer_in_chunks=self.precedes_kda,
             )
             object.__setattr__(self, "_mhc_ops_instance", ops)
         return ops
@@ -845,6 +853,14 @@ class Glm5NextHyperConnection(nn.Module):
             )
         return self.post_pre(tensor_model_parallel_all_reduce(x), residual, post, comb)
 
+    def layer_in_row_chunks(self, deferred: MhcDeferredPost | None) -> int:
+        """How many row chunks `settle(deferred)` returns the layer input
+        as, concatenated, for the sublayer to project per chunk; 1 when it
+        is one buffer."""
+        if deferred is None or not deferred.partial or not self.precedes_kda:
+            return 1
+        return self.reduce_row_chunks(deferred[0])
+
     def reduce_row_chunks(self, sublayer_out: torch.Tensor) -> int:
         """How many row chunks `settle` all-reduces a TP-partial [T, hidden]
         sublayer output in, inside the seam op; 1 when it all-reduces it
@@ -888,6 +904,7 @@ class Glm5NextDecoderLayer(nn.Module):
             follows_moe=layer_idx > 0
             and config.mlp_layer_types[layer_idx - 1] == "sparse",
             precedes_mla=not is_kda_layer(config, layer_idx),
+            precedes_kda=is_kda_layer(config, layer_idx),
         )
         self.ffn_hc = Glm5NextHyperConnection(
             **hc_kwargs,
@@ -948,6 +965,7 @@ class Glm5NextDecoderLayer(nn.Module):
         `hidden_streams` is stale too and is not read.
         """
         attn_hc, ffn_hc = self.attn_hc, self.ffn_hc
+        in_row_chunks = attn_hc.layer_in_row_chunks(deferred)
         if deferred is None:
             # Chain start: a standalone pre, nothing to fuse it with.
             residual = hidden_streams
@@ -958,7 +976,9 @@ class Glm5NextDecoderLayer(nn.Module):
         # reduces in (the next layer's attn_hc splits the same rows the same
         # way).
         out_row_chunks = ffn_hc.reduce_row_chunks(norm_attn_in)
-        attn_out = self._run_attention(norm_attn_in, positions, out_row_chunks)
+        attn_out = self._run_attention(
+            norm_attn_in, positions, out_row_chunks, in_row_chunks
+        )
         residual, post, comb, norm_ffn_in = ffn_hc.settle(
             MhcDeferredPost(attn_out, residual, post, comb, partial=True)
         )
@@ -972,11 +992,17 @@ class Glm5NextDecoderLayer(nn.Module):
         return residual, MhcDeferredPost(ffn_out, residual, post, comb, partial)
 
     def _run_attention(
-        self, hidden_states: torch.Tensor, positions: torch.Tensor, out_row_chunks: int
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+        out_row_chunks: int,
+        in_row_chunks: int = 1,
     ) -> torch.Tensor:
         if isinstance(self.self_attn, Glm5NextMLAAttention):
             return self.self_attn(hidden_states, positions, out_row_chunks)
-        out = self.self_attn.forward_direct(hidden_states, positions, out_row_chunks)
+        out = self.self_attn.forward_direct(
+            hidden_states, positions, out_row_chunks, in_row_chunks
+        )
         if out is not None:
             return out
         # The KDA layer's direct path declines eager steps without a state
