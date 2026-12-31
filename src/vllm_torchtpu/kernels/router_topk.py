@@ -88,7 +88,8 @@ def topk_passes(
 def round_topk_weights(weights: jax.Array, topk_weights_dtype) -> jax.Array:
     """float32 routing weights as the caller's top-k weight dtype carries
     them: rounded through bfloat16 when that dtype is bfloat16, unchanged when
-    it is float32 (``TPU_MOE_TOPK_WEIGHTS_FLOAT32``). Static in the dtype."""
+    it is float32 (additional_config ``tpu_moe_topk_weights_float32``).
+    Static in the dtype."""
     dtype = jnp.dtype(topk_weights_dtype)
     if dtype == jnp.bfloat16:
         return weights.astype(jnp.bfloat16).astype(jnp.float32)
