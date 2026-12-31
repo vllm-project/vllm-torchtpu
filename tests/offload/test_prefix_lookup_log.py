@@ -740,7 +740,7 @@ def test_connector_records_hbm_via_bound_kv_cache_manager(monkeypatch):
 
 
 @pytest.mark.parametrize("multi_layer", [False, True])
-def test_wrapped_mamba_spec_classified_as_state_in_record_hbm_and_log_lookup(
+def test_mamba_group_classified_as_state_in_record_hbm_and_log_lookup(
     monkeypatch, multi_layer: bool
 ):
     import torch
@@ -778,6 +778,14 @@ def test_wrapped_mamba_spec_classified_as_state_in_record_hbm_and_log_lookup(
     mamba_layers = (
         {"gdn.0": mamba_cfg, "gdn.1": mamba_cfg} if multi_layer else {"gdn": mamba_cfg}
     )
+    non_caching_mamba = MambaManager.layer_config(
+        MambaSpec(
+            block_size=BS * 2,
+            shapes=((2, 8),),
+            dtypes=(torch.bfloat16,),
+        ),
+        enable_prefix_caching=False,
+    )
 
     kv_cache_config = KVCacheConfig(
         num_blocks=16,
@@ -785,6 +793,7 @@ def test_wrapped_mamba_spec_classified_as_state_in_record_hbm_and_log_lookup(
         kv_cache_groups=[
             KVCacheGroup.from_layers({"attn": attn_cfg}),
             KVCacheGroup.from_layers(mamba_layers),
+            KVCacheGroup.from_layers({"gdn_nocache": non_caching_mamba}),
         ],
     )
     pool = BlockPool(num_gpu_blocks=16, enable_caching=True, hash_block_size=BS)
@@ -804,8 +813,17 @@ def test_wrapped_mamba_spec_classified_as_state_in_record_hbm_and_log_lookup(
     kv_mgr = NS(
         kv_cache_config=kv_cache_config,
         block_pool=pool,
-        coordinator=NS(single_type_managers=[NS(block_size=BS), NS(block_size=BS)]),
+        coordinator=NS(
+            single_type_managers=[
+                NS(block_size=BS),
+                NS(block_size=BS),
+                NS(block_size=BS * 2),
+            ]
+        ),
     )
+    assert lookup_log._group_kinds(
+        kv_cache_config, pool, kv_mgr.coordinator.single_type_managers
+    ) == ([0], [1])
     lookup_log.record_hbm(kv_mgr, req)
     attn, ckpt = getattr(req, lookup_log._HBM_ATTR)
     assert attn == [True, True, False]
