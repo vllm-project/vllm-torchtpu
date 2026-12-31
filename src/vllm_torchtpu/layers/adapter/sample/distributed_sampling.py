@@ -109,6 +109,19 @@ def get_suppress_token_ids(owner: torch.nn.Module) -> tuple[int, ...]:
     return tuple(raw) if raw else ()
 
 
+def _mask_shard_padding(
+    logits: torch.Tensor, num_padding: torch.Tensor
+) -> torch.Tensor:
+    """Sets trailing ``num_padding`` padding columns of ``logits`` to ``-inf``."""
+    shard_vocab = logits.shape[-1]
+    cols = torch.arange(shard_vocab, dtype=torch.int32, device=logits.device)
+    return torch.where(
+        cols.unsqueeze(0) < shard_vocab - num_padding,
+        logits,
+        torch.full_like(logits, float("-inf")),
+    )
+
+
 def _mask_shard_logits(
     logits: torch.Tensor,
     vocab_start: torch.Tensor,
@@ -152,7 +165,7 @@ def _shard_bound_tensor(
     device: torch.device,
 ) -> torch.Tensor:
     """Reads a shard-bound buffer if registered, else builds a scalar tensor."""
-    buf = getattr(head, attr, None)
+    buf: object = getattr(head, attr, None)
     if isinstance(buf, torch.Tensor):
         return buf.to(dtype=torch.int32, device=device)
     return torch.tensor(
