@@ -230,13 +230,13 @@ Both are off by default; set both (`--additional-config '{"tpu_moe_topk_weights_
 
 ### In-graph RoPE
 
-`--additional-config '{"tpu_rope_in_graph": false}'` opts out of in-graph RoPE (default `true`, which computes rotary `cos`/`sin` in-graph from positions instead of indexing a precomputed `[max_position, rotary_dim]` HBM table). Earlier versions default to `false`. A non-bool value fails at startup.
+`--additional-config '{"tpu_rope_in_graph": true}'` (default `false`) computes rotary `cos`/`sin` in-graph from positions instead of indexing a precomputed `[max_position, rotary_dim]` HBM table. A non-bool value fails at startup.
 
-On the default path, `Phi3LongRoPEScaledRotaryEmbedding` builds a table at load time before the post-load Tier-2 sweep. Non-power-of-two `LinearScalingRotaryEmbedding`, unmapped `mrope_section` M-RoPE configs, and out-of-scope rotary classes (`FourierRotaryEmbedding`, `Llama4VisionRotaryEmbedding`, `DualChunkRotaryEmbedding`) fall back to the precomputed table.
+With it on, `Phi3LongRoPEScaledRotaryEmbedding` builds a table at load time before the post-load Tier-2 sweep. Non-power-of-two `LinearScalingRotaryEmbedding`, unmapped `mrope_section` M-RoPE configs, and out-of-scope rotary classes (`FourierRotaryEmbedding`, `Llama4VisionRotaryEmbedding`, `DualChunkRotaryEmbedding`) fall back to the precomputed table.
 
-TPU compile cache keys hash the resolved boolean (`rope_in_graph`) in `compute_tpu_compilation_hash`. Adding it invalidates every compile cache built before this change (including ones with an explicit `"tpu_rope_in_graph": true`); afterwards, an omitted key and an explicit `true` share one cache.
+TPU compile cache keys hash the resolved boolean (`rope_in_graph`) in `compute_tpu_compilation_hash`, so an omitted key and an explicit `false` share one cache.
 
-The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated before the KV cache stores it. Instances that exchange KV pages (disaggregated prefill/decode, KV transfer) must therefore use the same value, and the Raiden layout fingerprint includes the switch so prefill and decode peers must be upgraded together. The Raiden offload namespace is salted when in-graph RoPE is on, so instances that share a global registry or a storage tier never load pages stored in the other mode; offload caches written with the table are not reused after the default changes.
+The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated before the KV cache stores it. Instances that exchange KV pages (disaggregated prefill/decode, KV transfer) must therefore use the same value, and the Raiden layout fingerprint includes the switch so peers with different values fail closed at plan time. The Raiden offload namespace is salted when in-graph RoPE is on, so instances that share a global registry or a storage tier never load pages stored in the other mode. Versions that defaulted to `true` stored in-graph pages: set the key explicitly to keep peers and offload caches matching across an upgrade.
 
 ---
 
@@ -308,16 +308,43 @@ vocabulary-parallel LM-head sampling (off by default, `"off"`):
     scaling and probabilities are `float32` on this path, so on a `bfloat16`
     head the kept set can differ from full-logits sampling, which scales and
     normalizes in `bfloat16`.
+  - Speculative decoding verification (`runner/candidate_sampling.py`): with
+    speculative decoding, the non-greedy chunks `"all"` serves are the verify
+    chunks of steps whose requests are all greedy or keep `1 <= top_k <= 100`
+    (with or without `top_p`); other chunks sample the full logits. Each rank
+    takes the `k` largest logits of every row of its shard, `k = 64` when the
+    step's sampled requests all keep `top_k <= 48`, else `k = 128`, and the
+    `k` largest of all ranks' are sampled with one uniform per candidate;
+    warmup compiles both widths. With TP alone, or data parallelism without
+    EP (each engine its own world), the ranks all-gather those candidates
+    instead of the full logits; under EP-lockstep data parallelism they keep
+    the full logits' all-gather and each rank takes every shard's candidates
+    from it. A step with a row whose candidates may miss a
+    kept token (ties at the cutoff) samples the gathered vocabulary inside the
+    same program, so the distributions are full-logits sampling's; the random
+    draws differ. Steps with logprobs (`logprobs=0` included) or trace replay
+    also keep the full logits, and so do steps with `min_tokens` except under
+    EP-lockstep data parallelism (the gathered logits take its stop-token
+    mask). It stays off (one warning at load names the reason) with
+    pipeline, prefill or decode context parallelism, vocab shards narrower
+    than 128 chunks of 16 columns or an empty last shard, a logits processor
+    whose vocabulary differs from the head's, non-`bfloat16` logits,
+    `"draft_sample_method": "probabilistic"`, or model hooks that compute or
+    sample their verify chunks. Every 200 non-greedy speculative steps the
+    runner logs how many sampled 64 candidates, 128 candidates and the full
+    logits; at `DEBUG`, also how many verify chunks fell back to the
+    vocabulary inside the program.
 
-Non-greedy steps that request `logprobs=0` (the sampled token's logprob and
-rank) stay on this path: each rank reduces its shard to the token's logit, a
-`logsumexp`, and a rank count. All-greedy steps with `logprobs=0`, and steps
-with `logprobs > 0`, `logprob_token_ids`, structured outputs, `min_tokens`,
-`repetition_penalty`, or `thinking_token_budget`, fall back to full logits.
-Ineligible model/parallelism configs (`TP == 1`, speculative decoding, LoRA LM
-heads, `TPU_DP_VOCAB_PARALLEL`, EP lockstep, added vocab, an LM head vocabulary
-other than the logits', or custom `compute_logits`) log one warning at load and
-fall back to full logits.
+Without speculative decoding, non-greedy steps that request `logprobs=0` (the
+sampled token's logprob and rank) stay on this path: each rank reduces its
+shard to the token's logit, a `logsumexp`, and a rank count. All-greedy steps
+with `logprobs=0`, and steps with `logprobs > 0`, `logprob_token_ids`,
+structured outputs, `min_tokens`, `repetition_penalty`, or
+`thinking_token_budget`, fall back to full logits. Ineligible model/parallelism
+configs (`TP == 1`, LoRA LM heads, `TPU_DP_VOCAB_PARALLEL`, EP lockstep
+outside speculative verification, added vocab, an LM head vocabulary other
+than the logits', or custom `compute_logits`) log one warning at load and fall
+back to full logits.
 
 ---
 
