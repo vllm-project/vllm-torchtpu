@@ -450,11 +450,15 @@ def _refresh(groups: _Groups, request) -> None:
 def _has_unknown_wrapper(name: str, fn) -> bool:
     cur = fn
     while hasattr(cur, "__wrapped__"):
+        inner = cur.__wrapped__
+        # functools.wraps copies __dict__ from inner, so a flag only belongs
+        # to cur if inner does not already carry it.
         if name != "free" or not any(
-            getattr(cur, flag, False) for flag in _ALLOWED_FREE_WRAPPERS
+            getattr(cur, flag, False) and not getattr(inner, flag, False)
+            for flag in _ALLOWED_FREE_WRAPPERS
         ):
             return True
-        cur = cur.__wrapped__
+        cur = inner
     return False
 
 

@@ -282,13 +282,23 @@ def test_patch_allows_qsa_seq_tail_free_wrapper_and_rejects_unknown(monkeypatch)
     fast_path.patch_kv_decode_fast_path()
     assert KVCacheManager.allocate_slots is orig_allocate
 
-    # A two-level chain of allowed wrappers must be accepted.
+    # An unknown wrapper placed on top of an allowed wrapper inherits the
+    # inner flag via functools.wraps and must still fail closed.
     @wraps(orig_free)
     def fine_prefix_free(self, *args, **kwargs):
         return orig_free(self, *args, **kwargs)
 
     fine_prefix_free._tpu_internal_dcp_fine_prefix_patch = True
 
+    @wraps(fine_prefix_free)
+    def unknown_over_allowed(self, *args, **kwargs):
+        return fine_prefix_free(self, *args, **kwargs)
+
+    monkeypatch.setattr(KVCacheManager, "free", unknown_over_allowed)
+    fast_path.patch_kv_decode_fast_path()
+    assert KVCacheManager.allocate_slots is orig_allocate
+
+    # A two-level chain of allowed wrappers must be accepted.
     @wraps(fine_prefix_free)
     def qsa_free(self, *args, **kwargs):
         return fine_prefix_free(self, *args, **kwargs)
