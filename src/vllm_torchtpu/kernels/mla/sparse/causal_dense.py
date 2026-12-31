@@ -91,7 +91,8 @@ def _causal_dense_kernel(
     else:
         o_hbm_ref, q_vmem, o_vmem, kv_vmem, sems, m_ref, l_ref, acc_ref = refs
     # q_vmem, o_vmem: [tq, num_heads, head_dim]; kv_vmem: u32[2, BLOCK_KEYS, 128];
-    # sems: DMA[4, 2] (q, kv, o, bitmap); m_ref, l_ref: f32[tq * num_heads, 128];
+    # sems: DMA[4, 2] (q, kv, o, bitmap; kv double-buffered);
+    # m_ref, l_ref: f32[tq * num_heads, 128];
     # acc_ref: f32[tq * num_heads, head_dim]; bits_vmem: i32[tq, words].
     del q_hbm_ref  # aliased: read through o_hbm_ref, which holds the queries
     _, num_heads, head_dim = o_hbm_ref.shape

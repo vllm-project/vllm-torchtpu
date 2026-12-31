@@ -281,11 +281,12 @@ def _row_positions(
     out the same way. Shared by the sharded and unsharded writers so they
     cannot drift into two different notions of where a row belongs.
 
-    `seq_id` counts the sequence ends at or below each token (what
-    `searchsorted(query_start_loc[1:], tok, side="right")` returns) and the
-    per-sequence offset is selected by a one-hot match: `[tokens, seqs]`
-    vector ops, where `searchsorted` and per-token gathers lower to a while
-    loop of gathers on TPU (12 x ~50 us at 8192 tokens, 256 sequences).
+    `query_start_loc` holds `num_seqs + 1` entries. `seq_id` counts the
+    sequence ends at or below each token (what `searchsorted(
+    query_start_loc[1:], tok, side="right")` returns) and the per-sequence
+    offset is selected by a one-hot match: `[tokens, seqs]` vector ops, where
+    `searchsorted` and per-token gathers lower to a while loop of gathers on
+    TPU.
     """
     num_seqs = seq_lens.shape[0]
     tok = jnp.arange(num_tokens, dtype=jnp.int32)
