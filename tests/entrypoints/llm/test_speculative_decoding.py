@@ -1879,6 +1879,65 @@ def test_structured_output_spec_decode_correctness_greedy(
 
 
 @pytest.mark.timeout(1800)
+def test_structured_output_gaad_skip_rows_greedy(model_name: str):
+    """Compare GaaD structured outputs with GRAMMAR LM-head skip against GaaD off.
+
+    Schedules 8 requests with num_speculative_tokens=3 (32 verify rows, padded
+    to 32) under an EBNF with forced spans so skipping GRAMMAR rows shrinks the
+    LM-head batch to 16 on TPU.
+    """
+    ebnf = r'root ::= "RESULT=" ("10" | "20") ";DONE"'
+    prompts = ["Repeat exactly: RESULT=10;DONE\nAnswer: " for _ in range(8)]
+    params = SamplingParams(
+        temperature=0,
+        max_tokens=24,
+        structured_outputs=StructuredOutputsParams(grammar=ebnf),
+    )
+    common_kwargs = dict(
+        model=model_name,
+        speculative_config=_structured_spec_ngram_config(),
+        max_model_len=256,
+        max_num_batched_tokens=MAX_NUM_BATCHED_TOKENS,
+        max_num_seqs=8,
+        tensor_parallel_size=_get_tensor_parallel_size(),
+        async_scheduling=False,
+        disable_log_stats=False,
+    )
+
+    ref_llm = LLM(**common_kwargs)
+    try:
+        ref_outputs = ref_llm.generate(prompts, params)
+    finally:
+        ref_llm.llm_engine.engine_core.shutdown()
+        del ref_llm
+        cleanup_dist_env_and_memory()
+        wait_for_tpu_release()
+
+    gaad_llm = LLM(**common_kwargs, additional_config={"gaad": {}})
+    try:
+        gaad_outputs = gaad_llm.generate(prompts, params)
+        accepted = sum(
+            m.value
+            for m in gaad_llm.get_metrics()
+            if m.name == SPEC_ACCEPTED_METRIC and isinstance(m, Counter)
+        )
+        assert accepted > 0, "no draft tokens accepted under GaaD"
+    finally:
+        gaad_llm.llm_engine.engine_core.shutdown()
+        del gaad_llm
+        cleanup_dist_env_and_memory()
+        wait_for_tpu_release()
+
+    for out in gaad_outputs:
+        assert re.fullmatch(r"RESULT=(10|20);DONE", out.outputs[0].text), out.outputs[
+            0
+        ].text
+    ref_tokens = [str(list(o.outputs[0].token_ids)) for o in ref_outputs]
+    gaad_tokens = [str(list(o.outputs[0].token_ids)) for o in gaad_outputs]
+    _assert_no_spec_divergence(prompts, ref_tokens, gaad_tokens)
+
+
+@pytest.mark.timeout(1800)
 def test_structured_output_spec_decode_non_greedy(
     monkeypatch: pytest.MonkeyPatch,
     model_name: str,

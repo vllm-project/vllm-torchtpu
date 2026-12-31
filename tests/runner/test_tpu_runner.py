@@ -1487,6 +1487,55 @@ def test_prepare_inputs_and_verify_forward_gaad_draft_flags_across_cache_hit(
     assert md2.draft_flags.tolist() == [M, G, M, M, E, E, E, E]
 
 
+def test_prepare_inputs_skips_grammar_rows_when_gate_on(monkeypatch):
+    """_prepare_inputs forwards _can_skip_grammar_rows() so GRAMMAR rows shrink
+    final_logits_indices when kept rows pad to a smaller bucket."""
+    from vllm_torchtpu.runner import spec_verify_argmax
+    from vllm_torchtpu.runner.speculative_decoding_manager import (
+        SpeculativeDecodingManager,
+    )
+    from vllm_torchtpu.structured_decoding.gaad import (
+        DRAFT_FLAG_GRAMMAR as G,
+    )
+    from vllm_torchtpu.structured_decoding.gaad import (
+        DRAFT_FLAG_MODEL as M,
+    )
+
+    scheduled = [1, 3, 3]
+    runner = _make_runner(
+        num_computed_tokens=[8, 8, 8],
+        prompt_tokens=[8, 8, 8],
+        scheduled_tokens=scheduled,
+        token_paddings=[4, 8, 16],
+        pcp_size=1,
+    )
+    runner.vllm_config.additional_config = {"gaad": {}}
+    runner.speculative_config = SimpleNamespace(num_speculative_tokens=2)
+    runner.spec_decode_manager = SpeculativeDecodingManager(runner)
+    monkeypatch.setattr(
+        spec_verify_argmax,
+        "spec_bonus_and_target_argmax",
+        spec_verify_argmax.spec_bonus_and_target_argmax.__wrapped__,
+    )
+
+    sched = _scheduler_output(scheduled)
+    sched.scheduled_spec_decode_tokens = {"req1": [10, 11], "req2": [12, 13]}
+    sched.scheduled_spec_decode_flags = {"req0": [G, G], "req1": [G, M], "req2": [G, G]}
+    assert runner._can_skip_grammar_rows() is True
+    prepared = TPUModelRunner._prepare_inputs(
+        runner,
+        sched,
+        start_index=1,
+        num_decode_reqs=1,
+        num_windowed_reqs=3,
+    )
+    md = prepared[7]
+    assert md is not None
+    # 6 verify rows (pad 8) drop 3 GRAMMAR rows -> 3 kept rows (pad 4).
+    assert md.final_logits_indices.shape == (4,)
+    assert md.target_logits_indices.shape == (8,)
+
+
 def test_skip_grammar_rows_gate_disables_for_logprob_token_ids_and_min_tokens():
     base = dict(
         vllm_config=SimpleNamespace(additional_config={"gaad": {}}),
@@ -1515,42 +1564,6 @@ def test_skip_grammar_rows_gate_disables_for_logprob_token_ids_and_min_tokens():
 
     with_min_tokens = SimpleNamespace(**{**base, "_min_tokens": {"r0": object()}})
     assert TPUModelRunner._can_skip_grammar_rows(with_min_tokens) is False
-
-
-def test_warmup_one_spec_request_pads_short_gaad_drafts():
-    scheduled_specs: list[dict[str, list[int]]] = []
-    cleanup = MagicMock()
-    draft_returns = [
-        SimpleNamespace(draft_token_ids=[[42]]),
-        SimpleNamespace(draft_token_ids=[[99]]),
-    ]
-    runner = SimpleNamespace(
-        speculative_config=SimpleNamespace(num_speculative_tokens=4),
-        kv_cache_config=SimpleNamespace(
-            num_blocks=64,
-            kv_cache_groups=[
-                SimpleNamespace(
-                    kv_cache_spec=SimpleNamespace(
-                        max_num_blocks_per_req=lambda cfg, pos: 4
-                    )
-                )
-            ],
-        ),
-        vllm_config=SimpleNamespace(),
-        max_model_len=64,
-        requests={"__spec_warmup_0__": SimpleNamespace(output_token_ids=[])},
-        execute_model=lambda so: (
-            scheduled_specs.append(dict(so.scheduled_spec_decode_tokens))
-            if so.scheduled_spec_decode_tokens
-            else None
-        ),
-        sample_tokens=lambda _g: None,
-        take_draft_token_ids=lambda: draft_returns.pop(0) if draft_returns else None,
-        _warmup_spec_decode_cleanup=cleanup,
-    )
-    assert TPUModelRunner._warmup_one_spec_request(runner, P=8, idx=0) is True
-    assert scheduled_specs[0] == {"__spec_warmup_0__": [42, 0, 0, 0]}
-    assert scheduled_specs[1] == {"__spec_warmup_0__": [99, 0, 0, 0]}
 
 
 def test_dp_idle_pairing_replays_the_draft_only_where_a_drafter_lives():

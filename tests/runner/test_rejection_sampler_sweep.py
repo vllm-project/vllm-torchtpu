@@ -590,44 +590,24 @@ def test_gaad_skip_rows_precompile_bounds_and_small_buckets(monkeypatch):
        to prev_num_reqs + 1 (such as num_rows=6 when padded_num_reqs=8 and
        prev_num_reqs=4)."""
     monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
+    monkeypatch.setattr(spec_verify_argmax, "spec_bonus_and_target_argmax", _argmax_ids)
     monkeypatch.delenv(FLAG, raising=False)
 
     logits_shapes: list[tuple[int, int]] = []
     gather_shapes: list[tuple[int, int, int]] = []
 
-    runner = SimpleNamespace(
-        _is_async_drafter=True,
-        _mtp_prefill_only=False,
-        drafter=None,
-        vllm_config=SimpleNamespace(additional_config={"gaad": {}}),
-        speculative_config=SimpleNamespace(num_speculative_tokens=1),
-        model_config=SimpleNamespace(get_hidden_size=lambda: 4),
-        rejection_sampler=_Sampler(),
-        num_tokens_paddings=[4, 6, 8, 16, 32],
-        num_reqs_paddings=[4, 8, 16],
-        max_num_reqs=5,
-        vocab_size=4,
-        _hidden_states_dtype=torch.float32,
-        device="cpu",
-        _precompile_timed=lambda name: contextlib.nullcontext(),
-        _topk_candidate_blocks=lambda: 0,
-        compute_selected_logits=lambda hidden, indices: (
-            logits_shapes.append((hidden.shape[0], indices.shape[0])) or hidden
-        ),
-        spec_bonus_and_target_logits=lambda dummy, bonus, target: (bonus, dummy),
-        spec_gather_bonus_and_target_logits=lambda dummy, bonus, target: (
-            gather_shapes.append((dummy.shape[0], bonus.shape[0], target.shape[0]))
-            or (bonus, dummy)
-        ),
+    runner, _ = _runner(gaad_options={})
+    runner.num_tokens_paddings = [4, 6, 8, 16, 32]
+    runner.num_reqs_paddings = [4, 8, 16]
+    runner.max_num_reqs = 5
+    runner.speculative_config = SimpleNamespace(num_speculative_tokens=1)
+    runner.model_config = SimpleNamespace(get_hidden_size=lambda: 4)
+    runner.compute_selected_logits = lambda hidden, indices: (
+        logits_shapes.append((hidden.shape[0], indices.shape[0])) or hidden
     )
-    runner._spec_verify_bucket_reachable = functools.partial(
-        TPUModelRunner._spec_verify_bucket_reachable, runner
-    )
-    runner._max_spec_verify_len = functools.partial(
-        TPUModelRunner._max_spec_verify_len, runner
-    )
-    runner._spec_verify_warm_pairs = functools.partial(
-        TPUModelRunner._spec_verify_warm_pairs, runner
+    runner.spec_gather_bonus_and_target_logits = lambda dummy, bonus, target: (
+        gather_shapes.append((dummy.shape[0], bonus.shape[0], target.shape[0]))
+        or (bonus, dummy)
     )
 
     TPUModelRunner._precompile_compute_selected_logits(runner)  # type: ignore[arg-type]

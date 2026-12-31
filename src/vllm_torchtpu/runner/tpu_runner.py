@@ -3849,8 +3849,7 @@ class TPUModelRunner(GPUModelRunner):
         """
         return (
             gaad.is_enabled(self.vllm_config)
-            and self.input_batch.max_num_logprobs is None
-            and not token_id_logprobs.has_active(self.input_batch.logprob_token_ids)
+            and not token_id_logprobs.step_reports_logprobs(self.input_batch)
             and not self._min_tokens
         )
 

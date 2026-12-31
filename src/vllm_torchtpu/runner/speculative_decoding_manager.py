@@ -377,12 +377,21 @@ class SpeculativeDecodingManager:
             if gaad.is_enabled(self.runner.vllm_config)
             else None
         )
-        # The kept logits rows depend on the flags, so such a step bypasses
-        # the cache.
-        skip_rows = (
-            skip_grammar_rows
-            and flat_flags is not None
-            and bool((flat_flags == gaad.DRAFT_FLAG_GRAMMAR).any())
+        from vllm_torchtpu.runner.tpu_runner import _get_padded_token_len
+
+        # Skip GRAMMAR rows only when dropping them shrinks the padded LM-head
+        # bucket; otherwise keep _meta_cache active.
+        num_grammar = (
+            int((flat_flags == gaad.DRAFT_FLAG_GRAMMAR).sum())
+            if skip_grammar_rows and flat_flags is not None
+            else 0
+        )
+        full_rows = int(num_draft_tokens.sum()) + num_draft_tokens.shape[0]
+        skip_rows = num_grammar > 0 and (
+            _get_padded_token_len(
+                self.runner.num_tokens_paddings, full_rows - num_grammar
+            )
+            < _get_padded_token_len(self.runner.num_tokens_paddings, full_rows)
         )
         cache_key = (
             num_draft_tokens.tobytes(),
@@ -472,8 +481,6 @@ class SpeculativeDecodingManager:
         draft_token_ids = all_token_ids[logits_indices[target_logits_indices + 1]]
 
         # Padding
-        from vllm_torchtpu.runner.tpu_runner import _get_padded_token_len
-
         padded_logits_length = _get_padded_token_len(
             self.runner.num_tokens_paddings, logits_indices.shape[0]
         )

@@ -47,6 +47,21 @@ def has_active(logprob_token_ids: Mapping[str, Sequence[int]]) -> bool:
     return any(logprob_token_ids.values())
 
 
+def step_reports_logprobs(
+    input_batch: Any,
+    *,
+    allow_sampled_raw: bool = False,
+    logprobs_mode: str = "raw_logprobs",
+) -> bool:
+    """Return whether any request in the batch requests logprobs."""
+    if has_active(input_batch.logprob_token_ids):
+        return True
+    max_num = input_batch.max_num_logprobs
+    if max_num is None:
+        return False
+    return not (allow_sampled_raw and max_num == 0 and logprobs_mode == "raw_logprobs")
+
+
 def static_widths(max_logprobs: int) -> tuple[int, ...]:
     """Return the deduplicated static column widths compiled for `logprob_token_ids`.
 

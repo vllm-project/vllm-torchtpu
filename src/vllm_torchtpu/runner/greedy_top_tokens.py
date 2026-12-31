@@ -278,10 +278,8 @@ def step_eligible(
     """Whether the step's tokens are fully determined by the top tokens:
     every request greedy, no logprobs and no grammar, which needs the full
     logits to mask."""
-    if (
-        not input_batch.all_greedy
-        or input_batch.max_num_logprobs is not None
-        or token_id_logprobs.has_active(input_batch.logprob_token_ids)
+    if not input_batch.all_greedy or token_id_logprobs.step_reports_logprobs(
+        input_batch
     ):
         return False
     for req_id in input_batch.req_ids:

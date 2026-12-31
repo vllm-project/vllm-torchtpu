@@ -525,6 +525,49 @@ def test_skip_grammar_rows_metadata_shapes_and_cache_bypass():
     assert after_skip_full.final_logits_indices.shape == (8,)
 
 
+def test_skip_grammar_rows_stays_cached_when_bucket_does_not_shrink():
+    from vllm_torchtpu.runner.speculative_decoding_manager import (
+        SpeculativeDecodingManager,
+    )
+
+    manager = SpeculativeDecodingManager.__new__(SpeculativeDecodingManager)
+    manager._meta_cache_key = None
+    manager._meta_cache = None
+    manager._meta_cache_np = None
+    manager.runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        arange_np=np.arange(32, dtype=np.int32),
+        # Smallest bucket is 16, so dropping 3 of 6 rows stays in bucket 16.
+        num_tokens_paddings=[16, 32],
+        input_batch=SimpleNamespace(req_ids=["r0", "r1"]),
+        input_ids_cpu=torch.arange(100, 132, dtype=torch.int32),
+        vllm_config=_vllm_config(_DRAFTER, gaad={}),
+        _registered_h2d_sources=set(),
+        _unfenced_h2d_sources=[],
+    )
+    num_draft_tokens = np.array([3, 1], dtype=np.int32)
+    cu_num_scheduled = np.array([4, 6], dtype=np.int32)
+    flags = {"r0": [G, G, M], "r1": [G]}
+
+    md1 = manager.get_spec_decode_metadata(
+        num_draft_tokens,
+        cu_num_scheduled,
+        padded_num_reqs=4,
+        scheduled_spec_decode_flags=flags,
+        skip_grammar_rows=True,
+    )
+    assert md1.final_logits_indices.shape == (16,)
+    assert manager._meta_cache is md1
+    md2 = manager.get_spec_decode_metadata(
+        num_draft_tokens,
+        cu_num_scheduled,
+        padded_num_reqs=4,
+        scheduled_spec_decode_flags=flags,
+        skip_grammar_rows=True,
+    )
+    assert md2.final_logits_indices is md1.final_logits_indices
+
+
 def test_the_drafter_fills_only_its_share_of_the_row():
     assert gaad.draft_limit(_vllm_config(_DRAFTER, gaad={"draft_tokens": 1})) == 1
     # The drafter's x after the forced run is past its share; the grammar
