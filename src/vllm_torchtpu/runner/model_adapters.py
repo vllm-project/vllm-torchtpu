@@ -183,8 +183,9 @@ class ModelHooks:
         no KV cache layer uses; the runner registers them with the KV caches.
 
         Only `TPURaidenOffloadingConnector` moves them: with any other KV
-        connector (P/D included) a non-empty result raises. Its host store
-        allocates them for each host block on top of `cpu_bytes_to_use`.
+        connector (P/D included) a non-empty result raises. A model that
+        returns any registers `connector_side_bytes` with its adapter, so the
+        host store sizes each host block with them within `cpu_bytes_to_use`.
         """
         del runner
         return {}
@@ -367,24 +368,32 @@ class ModelAdapter(ModelHooks, abc.ABC):
 
 ModelAdapterFactory = Callable[[Any], ModelHooks | None]
 ModelSetup = Callable[[Any], None]
+ConnectorSideBytes = Callable[[Any, Any], int]
 
 _FACTORIES: dict[str, ModelAdapterFactory] = {}
 _SETUPS: dict[str, ModelSetup] = {}
+_SIDE_BYTES: dict[str, ConnectorSideBytes] = {}
 
 
 def register_model_adapter(
     architectures: Iterable[str],
     factory: ModelAdapterFactory,
     setup: ModelSetup | None = None,
+    *,
+    connector_side_bytes: ConnectorSideBytes | None = None,
 ) -> None:
     """Serve `architectures` with the hooks or adapter `factory(runner)`
     returns; `setup(vllm_config)`, if given, runs at the start of the
-    runner's ``__init__``.
+    runner's ``__init__``. `connector_side_bytes(vllm_config,
+    kv_cache_config)`, if given, gives the bytes per KV block of the side
+    buffers the hooks' `connector_kv_caches` returns
+    (`connector_side_bytes_per_block`).
 
     Called from a model directory's registration hook. A later registration
     for the same architecture replaces the earlier one. Raises `TypeError`
-    for a bare string, a non-string architecture or a non-callable `factory`
-    or `setup`, and `ValueError` for no architectures or an empty name.
+    for a bare string, a non-string architecture or a non-callable `factory`,
+    `setup` or `connector_side_bytes`, and `ValueError` for no architectures
+    or an empty name.
     """
     if isinstance(architectures, str):
         raise TypeError(
@@ -403,6 +412,10 @@ def register_model_adapter(
         raise TypeError(f"model adapter factory {factory!r} is not callable")
     if setup is not None and not callable(setup):
         raise TypeError(f"model setup {setup!r} is not callable")
+    if connector_side_bytes is not None and not callable(connector_side_bytes):
+        raise TypeError(
+            f"connector_side_bytes {connector_side_bytes!r} is not callable"
+        )
     for arch in architectures:
         previous = _FACTORIES.get(arch)
         if previous is not None and previous is not factory:
@@ -414,6 +427,10 @@ def register_model_adapter(
             _SETUPS.pop(arch, None)
         else:
             _SETUPS[arch] = setup
+        if connector_side_bytes is None:
+            _SIDE_BYTES.pop(arch, None)
+        else:
+            _SIDE_BYTES[arch] = connector_side_bytes
 
 
 def run_model_setup(vllm_config: Any) -> None:
@@ -422,6 +439,25 @@ def run_model_setup(vllm_config: Any) -> None:
     setup = _SETUPS.get(str(getattr(model_config, "architecture", "")))
     if setup is not None:
         setup(vllm_config)
+
+
+def connector_side_bytes_per_block(vllm_config: Any, kv_cache_config: Any) -> int:
+    """Bytes per KV block, on each rank, of the side buffers that the model's
+    `ModelHooks.connector_kv_caches` returns, from the `connector_side_bytes`
+    its registration gave; 0 without one.
+
+    The host KV store sizes its blocks from it in the scheduler and in every
+    worker, before the model allocates the buffers. The runner checks the
+    buffers it registers against it.
+    """
+    model_config = getattr(vllm_config, "model_config", None)
+    side_bytes = _SIDE_BYTES.get(str(getattr(model_config, "architecture", "")))
+    if side_bytes is None:
+        return 0
+    value = int(side_bytes(vllm_config, kv_cache_config))
+    if value < 0:
+        raise ValueError(f"connector_side_bytes gave {value} bytes per block")
+    return value
 
 
 def select_model_adapter(runner: Any) -> ModelHooks | None:

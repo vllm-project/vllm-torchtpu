@@ -566,3 +566,10 @@ def test_skip_draft_kv_salts_the_namespace():
     skipped = raiden_store.derive_offload_namespace(cfg, **kwargs, skip_draft_kv=True)
     assert base != skipped
     assert base == raiden_store.derive_offload_namespace(cfg, **kwargs)
+    side = raiden_store.derive_offload_namespace(
+        cfg, **kwargs, side_bytes_per_block=1024
+    )
+    assert side not in (base, skipped)
+    assert base == raiden_store.derive_offload_namespace(
+        cfg, **kwargs, side_bytes_per_block=0
+    )

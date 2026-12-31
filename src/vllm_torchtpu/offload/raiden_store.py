@@ -142,6 +142,7 @@ from vllm_torchtpu.offload.block_major_layout import (
     resolve_block_major_contract,
 )
 from vllm_torchtpu.offload.metrics import SubBlockSourceCounts
+from vllm_torchtpu.runner.model_adapters import connector_side_bytes_per_block
 
 if TYPE_CHECKING:
     import torch
@@ -1795,6 +1796,7 @@ def derive_offload_namespace(
     kv_leaf_counts: tuple[tuple[tuple[int, ...], int], ...] = (),
     drafter_model: tuple[str | None, str | None] | None = None,
     skip_draft_kv: bool = False,
+    side_bytes_per_block: int = 0,
 ) -> bytes:
     """Derive a deterministic compatibility namespace prefixed to every store and
     registry key.
@@ -1815,6 +1817,8 @@ def derive_offload_namespace(
       are stored with the target's.
     - Rotary mode: whether `tpu_rope_in_graph` is on, which changes the
       cos/sin values that rotate K before it is stored.
+    - Side buffers: the bytes per block of the model's per-block side buffers
+      (`connector_side_bytes_per_block`), when it has any.
 
     Returns:
         A 16-byte SHA-256 digest unique to this engine and layout configuration.
@@ -1880,6 +1884,8 @@ def derive_offload_namespace(
     if skip_draft_kv:
         # Host blocks without the drafter's arrays are a different layout.
         material_fields += ("tpu-raiden-offload-ns4-skip-draft-kv",)
+    if side_bytes_per_block:
+        material_fields += ("tpu-raiden-offload-ns7-side-buffers", side_bytes_per_block)
     material = repr(material_fields)
     return hashlib.sha256(material.encode()).digest()[:16]
 
@@ -3105,6 +3111,18 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                     "in the recorded KV cache specs"
                 )
             bytes_per_block_all_ranks -= draft_bytes
+        # The model's per-block side buffers (`ModelHooks.connector_kv_caches`)
+        # travel with their blocks, so each host block holds them too.
+        self.side_bytes_per_block = connector_side_bytes_per_block(
+            vllm_config, kv_cache_config
+        )
+        if self.side_bytes_per_block and parallel.pp_size > 1:
+            raise NotImplementedError(
+                "TPURaidenOffloadingConnector: the model's per-block side "
+                "buffers are sized for one pipeline stage; pipeline "
+                "parallelism isn't supported with them"
+            )
+        bytes_per_block_all_ranks += self.side_bytes_per_block * self.world_size
         assert bytes_per_block_all_ranks > 0
         self.offload_logical_blocks_capacity = int(
             int(cpu_bytes_to_use) // bytes_per_block_all_ranks
@@ -3158,6 +3176,7 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             ),
             rope_in_graph=rope_in_graph_flag.in_graph_enabled(vllm_config),
             skip_draft_kv=self.skip_draft_kv,
+            side_bytes_per_block=self.side_bytes_per_block,
         )
 
         # Shared-memory host pools (RAIDEN_SHM_KEY) are currently unsupported.

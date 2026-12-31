@@ -4915,10 +4915,14 @@ def test_register_kv_connector_adds_the_model_hooks_side_buffers():
             "vllm_torchtpu.runner.kv_cache_manager.get_kv_transfer_group",
             return_value=connector,
         ),
+        patch(
+            "vllm_torchtpu.runner.kv_cache_manager.connector_side_bytes_per_block",
+            return_value=8,
+        ),
     ):
         for hooks in (ModelHooks(), Hooks()):
             manager = KVCacheManager.__new__(KVCacheManager)
-            manager.runner = SimpleNamespace(model_hooks=hooks)
+            manager.runner = _side_buffer_runner(hooks)
             assert manager._register_kv_connector(caches) is True
 
     assert registered[0] is caches
@@ -4928,13 +4932,21 @@ def test_register_kv_connector_adds_the_model_hooks_side_buffers():
     assert list(caches) == ["attn.0"]
 
 
-def _register_side_buffers(connector, caches, side):
+def _side_buffer_runner(hooks, num_blocks=4):
+    return SimpleNamespace(
+        model_hooks=hooks,
+        vllm_config=SimpleNamespace(),
+        kv_cache_config=SimpleNamespace(num_blocks=num_blocks),
+    )
+
+
+def _register_side_buffers(connector, caches, side, planned=8):
     class Hooks(ModelHooks):
         def connector_kv_caches(self, runner):
             return side
 
     manager = KVCacheManager.__new__(KVCacheManager)
-    manager.runner = SimpleNamespace(model_hooks=Hooks())
+    manager.runner = _side_buffer_runner(Hooks())
     with (
         patch(
             "vllm_torchtpu.runner.kv_cache_manager.has_kv_transfer_group",
@@ -4943,6 +4955,10 @@ def _register_side_buffers(connector, caches, side):
         patch(
             "vllm_torchtpu.runner.kv_cache_manager.get_kv_transfer_group",
             return_value=connector,
+        ),
+        patch(
+            "vllm_torchtpu.runner.kv_cache_manager.connector_side_bytes_per_block",
+            return_value=planned,
         ),
     ):
         return manager._register_kv_connector(caches)
@@ -4965,6 +4981,24 @@ def test_side_buffers_may_not_reuse_a_kv_cache_layer_name():
         _register_side_buffers(
             connector, {"attn.0": torch.zeros(4, 16)}, {"attn.0": torch.zeros(4, 2)}
         )
+    connector.register_kv_caches.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("side", "planned", "match"),
+    [
+        ({"side.state": torch.zeros(4, 2)}, 4, "take 8 bytes per block"),
+        ({"side.state": torch.zeros(4, 2)}, 0, "gives 0"),
+        ({"side.state": torch.zeros(3, 2)}, 8, "one row per KV block"),
+    ],
+)
+def test_side_buffers_must_match_the_bytes_the_host_store_planned(side, planned, match):
+    """The host KV store sized its blocks from `connector_side_bytes_per_block`
+    before the buffers existed, so buffers of other bytes per block, or with
+    another row count than the KV cache, raise."""
+    connector = MagicMock(spec=TPURaidenOffloadingConnector)
+    with pytest.raises(ValueError, match=match):
+        _register_side_buffers(connector, {"attn.0": torch.zeros(4, 16)}, side, planned)
     connector.register_kv_caches.assert_not_called()
 
 

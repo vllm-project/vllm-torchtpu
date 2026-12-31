@@ -122,6 +122,7 @@ from vllm_torchtpu.runner.kv_page_runs import bind_kv_page_runs
 from vllm_torchtpu.runner.model_adapters import (
     ModelAdapter,
     SparseMLAKVLayout,
+    connector_side_bytes_per_block,
     model_hooks,
 )
 from vllm_torchtpu.utils import synchronize_tensors
@@ -2202,9 +2203,8 @@ class KVCacheManager:
         Only the host KV offload (`TPURaidenOffloadingConnector`) saves and
         loads them with their blocks; a P/D connector would hand the decode
         instance blocks without their side state, so it raises. The host store
-        allocates the side buffers for each host block on top of
-        `cpu_bytes_to_use`, which sizes the host blocks from the KV caches
-        alone.
+        sized its blocks with `connector_side_bytes_per_block` before the
+        buffers existed, so buffers of other bytes per block raise too.
         """
         if not isinstance(kv_connector, TPURaidenOffloadingConnector):
             raise NotImplementedError(
@@ -2215,14 +2215,29 @@ class KVCacheManager:
         clash = sorted(side.keys() & kv_caches.keys())
         if clash:
             raise ValueError(f"side buffers {clash} reuse KV cache layer names")
-        num_blocks = next(iter(side.values())).shape[0]
+        num_blocks = self.runner.kv_cache_config.num_blocks
+        rows = sorted({name: t.shape[0] for name, t in side.items()}.items())
+        if any(n != num_blocks for _, n in rows):
+            raise ValueError(
+                f"side buffers must have one row per KV block ({num_blocks}), "
+                f"got {rows}"
+            )
         side_bytes = sum(t.numel() * t.element_size() for t in side.values())
+        planned = connector_side_bytes_per_block(
+            self.runner.vllm_config, self.runner.kv_cache_config
+        )
+        if side_bytes != planned * num_blocks:
+            raise ValueError(
+                f"the model's side buffers {sorted(side)} take "
+                f"{side_bytes / num_blocks:g} bytes per block on this rank, but "
+                f"its connector_side_bytes gives {planned}, from which the host "
+                "KV store sized its blocks"
+            )
         logger.info(
             "KV connector: %d side buffers of the model, %.1f KiB per block "
-            "on this rank; the host KV store allocates them for each host "
-            "block on top of cpu_bytes_to_use",
+            "on this rank, within cpu_bytes_to_use",
             len(side),
-            side_bytes / num_blocks / 1024,
+            planned / 1024,
         )
         return {**kv_caches, **side}
 

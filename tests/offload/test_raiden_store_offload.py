@@ -4283,6 +4283,29 @@ class TestAllRanksKvBytesPerBlock(unittest.TestCase):
         spec = _build_spec({"cpu_bytes_to_use": 1 << 20})
         self.assertEqual(spec.offload_logical_blocks_capacity, (1 << 20) // (4096 * 4))
 
+    def test_capacity_counts_the_model_side_buffers(self):
+        """Each host block also holds the model's per-block side buffers
+        (`connector_side_bytes_per_block`) on every rank, so the blocks stay
+        within cpu_bytes_to_use."""
+        from vllm_torchtpu.offload import raiden_store as rs
+
+        with patch.object(rs, "connector_side_bytes_per_block", return_value=1024):
+            spec = _build_spec({"cpu_bytes_to_use": 1 << 20})
+        self.assertEqual(spec.side_bytes_per_block, 1024)
+        self.assertEqual(
+            spec.offload_logical_blocks_capacity, (1 << 20) // ((4096 + 1024) * 4)
+        )
+
+    def test_side_buffers_with_pipeline_parallelism_stop_construction(self):
+        from vllm_torchtpu.offload import raiden_store as rs
+
+        rs.record_all_ranks_kv_bytes_per_block([_worker_config(4096)] * 8)
+        with (
+            patch.object(rs, "connector_side_bytes_per_block", return_value=1024),
+            self.assertRaisesRegex(NotImplementedError, "pipeline"),
+        ):
+            _build_spec({"cpu_bytes_to_use": 1 << 20}, pp_size=2)
+
     def test_pipeline_parallel_without_a_record_stops_construction(self):
         from vllm_torchtpu.offload import raiden_store as rs
 

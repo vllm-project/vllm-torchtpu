@@ -40,6 +40,7 @@ ARCH = "ToyHooksForCausalLM"
 def _clean_registry(monkeypatch):
     monkeypatch.setattr(model_adapters, "_FACTORIES", {})
     monkeypatch.setattr(model_adapters, "_SETUPS", {})
+    monkeypatch.setattr(model_adapters, "_SIDE_BYTES", {})
 
 
 class _Recorder(ModelHooks):
@@ -109,6 +110,32 @@ def test_setup_runs_for_its_architecture_only():
     register_model_adapter([ARCH], lambda runner: None)
     run_model_setup(config)
     assert seen == [config]
+
+
+def test_connector_side_bytes_for_its_architecture_only():
+    """`connector_side_bytes_per_block` asks the function the architecture's
+    registration gave, and gives 0 without one."""
+    register_model_adapter(
+        [ARCH],
+        lambda runner: None,
+        connector_side_bytes=lambda vllm_config, kv_cache_config: (
+            4 * kv_cache_config.num_blocks
+        ),
+    )
+    config = NS(model_config=NS(architecture=ARCH))
+    other = NS(model_config=NS(architecture="OtherForCausalLM"))
+    assert model_adapters.connector_side_bytes_per_block(config, NS(num_blocks=3)) == 12
+    assert model_adapters.connector_side_bytes_per_block(other, None) == 0
+    # A later registration without it drops it.
+    register_model_adapter([ARCH], lambda runner: None)
+    assert model_adapters.connector_side_bytes_per_block(config, None) == 0
+    register_model_adapter(
+        [ARCH], lambda runner: None, connector_side_bytes=lambda *configs: -1
+    )
+    with pytest.raises(ValueError, match="-1 bytes per block"):
+        model_adapters.connector_side_bytes_per_block(config, None)
+    with pytest.raises(TypeError, match="connector_side_bytes"):
+        register_model_adapter([ARCH], lambda runner: None, connector_side_bytes=4)
 
 
 @pytest.mark.parametrize(
