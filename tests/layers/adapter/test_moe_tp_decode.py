@@ -408,3 +408,19 @@ def test_failed_selftest_raises_and_arms_nothing(harness):
         moe_tp_decode.arm(model)
     runner = model.layers[0]
     assert not _armed(runner) and runner.shared_experts is not None
+
+
+def test_forward_refuses_extra_padding():
+    """The kernel reads the mask as a valid prefix; extra padding rows
+    (`token_padding.extra_padding`) sit anywhere in the step."""
+    token_padding.set_padding_state(token_padding.TokenPaddingState.create(8, "cpu"))
+    try:
+        with (
+            token_padding.extra_padding(torch.zeros(8, dtype=torch.bool)),
+            pytest.raises(NotImplementedError, match="extra_padding"),
+        ):
+            moe_tp_decode.moe_tp_decode_forward(
+                None, None, torch.zeros(8, 4), torch.zeros(8, 2)
+            )
+    finally:
+        token_padding.set_padding_state(None)

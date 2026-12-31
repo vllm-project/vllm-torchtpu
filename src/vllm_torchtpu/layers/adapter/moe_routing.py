@@ -55,11 +55,20 @@ def _get_topk_weights_dtype(
     return torch.float32 if topk_weights_float32 else default_dtype
 
 
-def _topk(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """Top-k over the expert axis, by the configured implementation."""
+def _topk(
+    scores: torch.Tensor, k: int, values: torch.Tensor | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Top-k over the expert axis, by the configured implementation.
+
+    With ``values`` the weights are ``values`` at the chosen experts. The
+    rowmax kernel reads them while it selects. In xprof traces on a v6e, XLA
+    offloaded a gather of them to the SparseCores and the TensorCore waited
+    on it.
+    """
     if _ROUTER_TOPK == "rowmax":
-        return rowmax_select(scores, k)
-    return torch.topk(scores, k=k, dim=-1)
+        return rowmax_select(scores, k, values)
+    weights, ids = torch.topk(scores, k=k, dim=-1)
+    return (weights if values is None else values.gather(-1, ids)), ids
 
 
 # Resolve the routing-simulation strategy once, at import, outside the compiled
@@ -297,9 +306,7 @@ def _score_topk(
     if e_score_correction_bias is not None:
         bias_shape = [1] * (scores.dim() - 1) + [-1]
         bias = e_score_correction_bias.float().view(bias_shape)
-        scores_for_choice = scores + bias
-        _, topk_ids = _topk(scores_for_choice, topk)
-        topk_weights = scores.gather(-1, topk_ids.long())
+        topk_weights, topk_ids = _topk(scores + bias, topk, values=scores)
     else:
         topk_weights, topk_ids = _topk(scores, topk)
 

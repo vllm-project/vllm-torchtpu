@@ -93,6 +93,8 @@ def _make_runner(
     runner.model_adapter = None
     runner.lora_config = None
     runner.speculative_config = None
+    # `_init_speculative_decoding` sets it on every runner.
+    runner.drafter = None
     runner.reorder_batch_threshold = 1
     runner._pcp_enabled = pcp_size > 1
     runner._mtp_enabled = mtp_enabled
@@ -533,6 +535,7 @@ def _make_sample_runner(
         TPUModelRunner._num_output_tokens,
         TPUModelRunner._greedy_top_tokens_this_step,
         TPUModelRunner._distributed_sampling_step_eligible,
+        TPUModelRunner.vocab_shard_sampling_eligible,
         TPUModelRunner._apply_temperature,
         TPUModelRunner._sampler_applies_topk_topp,
         TPUModelRunner._modify_prev_results,
