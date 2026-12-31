@@ -25,7 +25,7 @@ import torch
 
 from tests.models.qwen4_exp.experimental.qwen38_test_utils import set_features
 from vllm_torchtpu.layers.adapter import token_padding
-from vllm_torchtpu.models.qwen4_exp.experimental import plan
+from vllm_torchtpu.models.qwen4_exp.experimental import oneshot_all_reduce, plan
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.errors import (
     MegakernelSetupError,
 )
@@ -76,6 +76,19 @@ def test_steps_override_only_hook_points():
         if not name.startswith("_"):
             assert name in hooks or name == "compute_selected_local_logits", name
         assert name in hooks or not hasattr(TPUModelRunner, name), name
+
+
+@pytest.mark.parametrize("max_rows", [0, 4])
+def test_the_model_all_reduce_is_the_one_shot_all_reduce(monkeypatch, max_rows):
+    """The TP all-reduce the steps give the runner to install: the one-shot
+    all-reduce under VLLM_TPU_TP_ONESHOT_AR_MAX_ROWS, else none (vLLM's)."""
+    set_features(monkeypatch, VLLM_TPU_TP_ONESHOT_AR_MAX_ROWS=max_rows)
+    impl = _steps().get_model_all_reduce(None)
+    if max_rows:
+        assert isinstance(impl, oneshot_all_reduce.OneShotTPAllReduce)
+        assert impl.max_rows == max_rows
+    else:
+        assert impl is None
 
 
 def test_init_sets_the_runner_state_the_tier_reads():
