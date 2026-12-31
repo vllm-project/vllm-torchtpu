@@ -1655,16 +1655,22 @@ def test_in_graph_tensors_avoid_scalar_fx_blowup_and_survive_apply() -> None:
         )
         return gm.forward
 
+    g = torch.Generator().manual_seed(0)
     pos = torch.arange(8, dtype=torch.int64)
-    q = torch.randn(8, 2 * 128, dtype=torch.bfloat16)
-    k = torch.randn(8, 2 * 128, dtype=torch.bfloat16)
-    ref_q, ref_k = _MultiLayerRope(ref_rope)(pos, q.clone(), k.clone())
+    q = torch.randn(8, 2 * 128, generator=g, dtype=torch.bfloat16)
+    k = torch.randn(8, 2 * 128, generator=g, dtype=torch.bfloat16)
+    ref_q1, ref_k1 = ref_rope(pos, q.clone(), k.clone())
+    uut_q1, uut_k1 = uut_rope(pos, q.clone(), k.clone())
+    torch.testing.assert_close(uut_q1, ref_q1, rtol=0, atol=1.6e-2)
+    torch.testing.assert_close(uut_k1, ref_k1, rtol=0, atol=1.6e-2)
+
+    eager_q, eager_k = _MultiLayerRope(uut_rope)(pos, q.clone(), k.clone())
     torch._dynamo.reset()
     out_q, out_k = torch.compile(
         _MultiLayerRope(uut_rope), backend=_capture, fullgraph=True
     )(pos, q.clone(), k.clone())
-    torch.testing.assert_close(out_q, ref_q, rtol=0, atol=1.6e-2)
-    torch.testing.assert_close(out_k, ref_k, rtol=0, atol=1.6e-2)
+    assert torch.equal(out_q, eager_q)
+    assert torch.equal(out_k, eager_k)
     assert not any("full" in t or "stack" in t for t in captured), captured
 
     # Compiled M-RoPE emits zero `full`, `stack`, or `or_` mask-loop nodes.
@@ -1678,12 +1684,15 @@ def test_in_graph_tensors_avoid_scalar_fx_blowup_and_survive_apply() -> None:
 
     mpos = torch.stack([pos, pos + 1, pos + 2], dim=0)
     ref_mq, ref_mk = ref_mrope(mpos, q.clone(), k.clone())
+    eager_mq, eager_mk = uut_mrope(mpos, q.clone(), k.clone())
+    torch.testing.assert_close(eager_mq, ref_mq, rtol=0, atol=1.6e-2)
+    torch.testing.assert_close(eager_mk, ref_mk, rtol=0, atol=1.6e-2)
     torch._dynamo.reset()
     out_mq, out_mk = torch.compile(uut_mrope, backend=_capture_mrope, fullgraph=True)(
         mpos, q.clone(), k.clone()
     )
-    torch.testing.assert_close(out_mq, ref_mq, rtol=0, atol=1.6e-2)
-    torch.testing.assert_close(out_mk, ref_mk, rtol=0, atol=1.6e-2)
+    assert torch.equal(out_mq, eager_mq)
+    assert torch.equal(out_mk, eager_mk)
     assert not any("full" in t or "stack" in t or "or_" in t for t in mrope_captured), (
         mrope_captured
     )

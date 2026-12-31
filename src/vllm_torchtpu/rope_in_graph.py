@@ -463,6 +463,26 @@ _INV_FREQ_TENSORS_ATTR = "_in_graph_inv_freq_tensors"
 _MROPE_MASKS_ATTR = "_in_graph_mrope_masks"
 
 
+def _can_materialize_on_device(device: torch.device) -> bool:
+    """Returns True if `device` can allocate a tensor right now."""
+    if device.type in ("cpu", "meta"):
+        return True
+    # Inside FakeTensorMode (e.g. CPU tests simulating an accelerator), a probe
+    # CPU tensor is a FakeTensor so `.to(device)` never touches a real driver.
+    from torch._subclasses.fake_tensor import FakeTensor
+
+    if isinstance(torch.empty(0, device="cpu"), FakeTensor):
+        return True
+    if not torch.accelerator.is_available():
+        return False
+    cur = torch.accelerator.current_accelerator()
+    if cur is None or cur.type != device.type:
+        return False
+    if device.index is not None:
+        return 0 <= device.index < torch.accelerator.device_count()
+    return True
+
+
 def _materialize_f32_vector(
     values: tuple[float, ...],
     device: torch.device,
@@ -505,7 +525,7 @@ def install_in_graph_tensors(
     device: torch.device,
     *,
     inv_freq_tensors: tuple[torch.Tensor, ...] | None = None,
-) -> tuple[torch.Tensor, ...]:
+) -> tuple[torch.Tensor, ...] | None:
     """Attaches small fp32 `inv_freq` (and bool M-RoPE mask) tensors to `module`.
 
     Stored as plain attributes in `module.__dict__` (not registered buffers) so
@@ -520,10 +540,13 @@ def install_in_graph_tensors(
         and all(t.device == dev and t.dtype == torch.float32 for t in inv_freq_tensors)
     ):
         tensors = inv_freq_tensors
-    else:
+    elif _can_materialize_on_device(dev):
         tensors = tuple(
             _materialize_f32_vector(seg.inv_freq, dev) for seg in spec.segments
         )
+    else:
+        clear_in_graph_tensors(module)
+        return None
     module.__dict__[_INV_FREQ_TENSORS_ATTR] = tensors
     if spec.dim_modalities is not None:
         module.__dict__[_MROPE_MASKS_ATTR] = _materialize_mrope_masks(
@@ -859,6 +882,7 @@ class InGraphCosSinCache:
             rotary_dim=width * (2 if half else 1),
             cache_dtype=self.cache_dtype,
         )
+        self._inv_freq_tensors: tuple[torch.Tensor, ...] | None
         if (
             inv_freq_tensors is not None
             and len(inv_freq_tensors) == len(self.segments)
@@ -868,11 +892,13 @@ class InGraphCosSinCache:
             )
         ):
             self._inv_freq_tensors = inv_freq_tensors
-        else:
+        elif _can_materialize_on_device(self.device):
             self._inv_freq_tensors = tuple(
                 _materialize_f32_vector(seg.inv_freq, self.device)
                 for seg in self.segments
             )
+        else:
+            self._inv_freq_tensors = None
 
     def size(self, dim: int | None = None) -> Any:
         return self.shape if dim is None else self.shape[dim]
