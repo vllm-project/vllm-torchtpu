@@ -724,10 +724,11 @@ def _router_t(xg, gate_ref, bias_ref, mask_ref, e, mp, topk, routed_scale, form,
     """_router_rows' table from the transposed layout: experts on sublanes, tokens on lanes, so each top-k pass
     reduces over sublanes (elementwise across vregs, then within one) instead of across lanes. The logits come
     from two dots over the two halves of the experts, which the scheduler can place on the two MXUs; form "t"
-    contracts gate_half [e / 2, H] with xg [mp, H] (logits^T directly), form "n" xg with gate_half as the
-    original dot does (then one transpose). Each logit is the same H-contraction as in _router_rows, and max /
-    min / select are exact in any order, so g is bitwise the same wherever the MXU accumulates a logit alike.
-    gate_ref: [E, H] VMEM ref (bf16, or cast here)."""
+    (served) contracts gate_half [e / 2, H] with xg [mp, H] (logits^T directly); form "n" (a reference for the
+    tests) contracts xg with gate_half as the original dot does, then one transpose. Each logit is the same
+    H-contraction as in _router_rows, and max / min / select are exact in any order, so g is bitwise the same
+    wherever the MXU accumulates a logit alike.
+    gate_ref: [E, H] VMEM ref (bf16, or cast here). Returns (g [mp, e], per-pick ids and weights as rows [1, mp])."""
     eh = e // 2
     dims = (((1,), (1,)), ((), ()))
     halves = [gate_ref[pl.ds(i * eh, eh), :].astype(BF16) for i in range(2)]
@@ -740,7 +741,7 @@ def _router_t(xg, gate_ref, bias_ref, mask_ref, e, mp, topk, routed_scale, form,
     sub = lax.broadcasted_iota(jnp.int32, (e, mp), 0)
     cur = jnp.where(ch_t > _NEG, ch_t, _NEG)
     masked = jnp.finfo(F32).min
-    picks, vals = [], []
+    picks, vals, idxs = [], [], []
     for _ in range(topk):
         m = jnp.max(cur, axis=0, keepdims=True)
         if mutate == "tie_high":
@@ -748,15 +749,18 @@ def _router_t(xg, gate_ref, bias_ref, mask_ref, e, mp, topk, routed_scale, form,
         else:
             idx = jnp.min(jnp.where(cur == m, sub, e - 1), axis=0, keepdims=True)
         pick = sub == idx
+        idxs.append(idx)
         vals.append(jnp.max(jnp.where(pick, sc_t, -jnp.inf), axis=0, keepdims=True))
         picks.append(pick)
         cur = jnp.where(pick, masked, cur)
     g_t = jnp.zeros((e, mp), F32)
-    for pick, w in _topk_weights(vals, picks, routed_scale, mutate):
+    wts = _topk_weights(vals, picks, routed_scale, mutate)
+    for pick, w in wts:
         g_t = jnp.where(pick, w, g_t)
     rowmask = mask_ref[...] if mutate != "no_mask" else jnp.ones((mp, 1), F32)
+    rowmask_t = rowmask.T
     # rowmask is 0 / 1 and the weights positive: masking after the selects gives the same bits as before them
-    return g_t.T * rowmask
+    return g_t.T * rowmask, idxs, [w * rowmask_t for _, w in wts]
 
 
 class _Pair:
@@ -782,9 +786,10 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
             rank_axis=None, wdma_at="entry", qkvn=None, qkvn_eps=1e-6, routed=None, qkvn_late=False,
             gate_borrow=False, ka_scope=frozenset(), qkvn_form="ka", router_t=None, gcol_body=False):
     probe, nfix = parse_probe(probe)
-    assert router_t in (None, "t", "n") and (router_t is None or (routed is None and gate_ek and router_prec != "f32"
-                                                                  and not gate_borrow)), "router_t: KA, bf16 [E, H]"
-    assert not gcol_body or routed is None, "gcol_body: the TP-dense expert stream"
+    assert router_t in (None, "t", "n"), router_t
+    assert router_t is None or (gate_ek and router_prec != "f32" and not gate_borrow), \
+        "router_t: bf16 [E, H] router, no gate_borrow"
+    assert not gcol_body or (routed is None and mutate != "gcol_stale"), "gcol_body: the TP-dense stream, no gcol_v"
     # routed knob c (mkb ep_routed): the routed stream's down projections in 2 column passes, the sibling core's half
     # of the output first, whose share of the second all-reduce's d2d first stage then goes out under the second pass
     col_passes = getattr(routed, "col_passes", 1) if routed is not None else 1
@@ -1165,9 +1170,8 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
                 wg = None if gate_borrow or router_t else gbf[...] if gate_pre else gate_v[...].astype(BF16)
             dims = (((1,), (1,)), ((), ())) if gate_ek else (((1,), (0,)), ((), ()))
             if router_t is not None:
-                g = _router_t(xg, gbf if gate_pre else gate_v, bias_ref, mask_ref, e, mp, topk, routed_scale,
-                              router_t, mutate)
-                idxs, wks = [], []
+                g, idxs, wks = _router_t(xg, gbf if gate_pre else gate_v, bias_ref, mask_ref, e, mp, topk,
+                                         routed_scale, router_t, mutate)
             elif gate_borrow:  # the two row halves of the router weight (each logit: the same contraction)
                 eh = e // 2
                 for i, gh in enumerate(gate_v):
@@ -1347,6 +1351,11 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
         tok = r_i // topk
         ids_col = jnp.zeros((rows, 1), F32)
         w_col = jnp.zeros((rows, 1), F32)
+        if router_t is not None:  # the picks come as rows [1, mp] (tokens on lanes): one transpose to columns
+            id_cols = jnp.concatenate(idxs, axis=0).T
+            w_cols = jnp.concatenate(wks, axis=0).T
+            idxs = [id_cols[:, j:j + 1] for j in range(topk)]
+            wks = [w_cols[:, j:j + 1] for j in range(topk)]
         for j in range(topk):
             sel = ((tok == t_i) & (r_i - tok * topk == j)).astype(BF16)
             ids_col = ids_col + jnp.dot(sel, idxs[j].astype(BF16), preferred_element_type=F32)

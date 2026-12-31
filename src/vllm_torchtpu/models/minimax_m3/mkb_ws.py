@@ -202,6 +202,14 @@ class WsCfg:
     # TPU_MOE_TP_DENSE_STACK_NATIVE all-KA program without the restacked EP experts: the EP tail operands are the
     # first program layer's own EP tensors as 1-row stand-ins ([None] in the op; ws_period ka_all never reads them)
     ep_standin: bool = False
+    # TPU_MINIMAX_M3_MEGA_MOE_OPTS rtt: the EP tail's Kernel A router in the experts-on-sublanes form (same bits)
+    ep_router_t: bool = False
+
+
+def _mega_moe_opts() -> set:
+    """TPU_MINIMAX_M3_MEGA_MOE_OPTS as a set (Kernel A options; "," or "+" separated)."""
+    from vllm_torchtpu import envs
+    return {o.strip() for o in envs.TPU_MINIMAX_M3_MEGA_MOE_OPTS.replace(",", "+").split("+") if o.strip()}
 
 
 def _fit_rows(name: str, rows: list, first: int, hi=None) -> tuple:
@@ -357,8 +365,7 @@ def arm_ws(plan: Any, layers: list, armed: Any, n: int) -> int:
             offs += [(nm, int(ka_r[0]) - lo, 1, None) for nm in ("tw", "ts")]
         else:
             offs += [_fit_rows(nm, ka_r, lo) for nm in ("tw", "ts")]
-        mopts = {o.strip() for o in envs.TPU_MINIMAX_M3_MEGA_MOE_OPTS.replace(",", "+").split("+") if o.strip()}
-        ka_cfg = (lo, hi + 1, tuple(sorted(mopts & {"sdb", "dsc", "dbc", "rtt", "gcb"})))
+        ka_cfg = (lo, hi + 1, tuple(sorted(_mega_moe_opts() & {"sdb", "dsc", "dbc", "rtt", "gcb"})))
         ka_buckets = mb.ws_ka_buckets()
         bad = [b for b in ka_buckets if b not in mb.ws_program_buckets()]
         if bad:
@@ -383,13 +390,21 @@ def arm_ws(plan: Any, layers: list, armed: Any, n: int) -> int:
     # ---- per-bucket ops
     aux = tuple(a - 1 for a in plan.aux if first <= a - 1 < first + nl)
     ar_map = _ar_forms()
+    ep_rtt = moe_kind == "ep" and "rtt" in _mega_moe_opts()
+    if ep_rtt:
+        from vllm_torchtpu.kernels.experimental.mkb import ep_routed
+        bad = [t for t in mb.ws_program_buckets() if "k" in ep_routed.scope_knobs(None, t)]
+        if bad:
+            raise RuntimeError(f"MODE=ws TPU_MINIMAX_M3_MEGA_MOE_OPTS rtt with MKB_EP_SCOPE k at T{bad}: Kernel A's "
+                               "router_t needs the router weight in its own scratch (no gate_borrow)")
     for t in mb.ws_program_buckets():  # TPU_MINIMAX_M3_MK_WS_PAD srcs run their dst's program (build_pad_ops)
         c = WsCfg(t=t, axis=plan.axis, n=n, dcp=st["dcp"], hq=st["q_heads"], d=int(a0.head_dim), topk=st["topk"],
                   decode_rows=st["decode_rows"], eps=float(a0.q_norm.variance_epsilon), first=first, layers=nl,
                   rows0=rows0, sc_share=share, offs=tuple(offs), aux_rows=aux, ar=ar_map.get(t), moe=moe_kind,
                   ep=ep_geo + ((EP_SLOTS.get(t, 3),) if ep_geo else ()),
                   ka=program_ka(t, ka_cfg, ka_buckets), **program_c4(t, c4_buckets, c4_from, c4_over),
-                  **({"ep_standin": True} if standin else {}))
+                  **({"ep_standin": True} if standin else {}),
+                  **({"ep_router_t": True} if ep_rtt else {}))
         plan.ws_ops[t] = build_ws_op(plan.mesh, c, f"pallas::minimax_m3_mkb_ws_t{t}")
     plan.ws_cfg = {"first": first, "layers": nl, "aux": aux, "moe": moe_kind,
                    "ka_programs": tuple(b for b in ka_buckets if b in plan.ws_ops) if ka_cfg else ()}
@@ -582,7 +597,8 @@ def ws_body(c: WsCfg):
                                    num_moves=int(o["moves"].shape[1]) // 2, rank_axis=c.axis, gate_dtype=gate.dtype,
                                    sw_dtype=w1s.dtype, nq=int(qkv0.shape[1]), scale_pairs=o["s13"].dtype == I32,
                                    refine=refine, skip_padded=skip_padded, slots=slots, chunk=chunk, hier=form,
-                                   interpret=c.interpret, qkvn_late=True, max_bucket=ws_period.STREAM_MAX_BUCKET)
+                                   interpret=c.interpret, qkvn_late=True, max_bucket=ws_period.STREAM_MAX_BUCKET,
+                                   router_t="t" if c.ep_router_t else None)
             ep_ops = dict(small, w13=o["w13"], s13=o["s13"], w2=o["w2"], s2e=o["s2e"], moves=o["moves"])
         else:
             tm = ws_tp_tail.tp_stage(n=c.n, t=t, h=h, e=int(gate.shape[1]), is2=int(w1s.shape[-1]),

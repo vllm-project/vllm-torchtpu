@@ -52,9 +52,10 @@ scalar-prefetch operand; the rank tensor stays in the op's operand list); sdb
 skips the default device barrier ahead of the call (the kernel's own barrier
 round still orders the ranks); dsc / dbc drop Mosaic's semaphore / bounds
 checks. rtt runs the router's top-k with the experts on sublanes (its logits as two
-expert-half dots); gcb takes each expert's routing-weight column inside the expert
-body instead of at its DMA issue (kernel.mega_moe router_t / gcol_body; both the
-same bits). qkvn (not the same bits, see kernel.mega_moe qkv_next): on a Kernel A layer
+expert-half dots; also in the MODE=ws programs' Kernel A, KA segment and EP tail); gcb
+takes each expert's routing-weight column inside the expert body instead of at its DMA
+issue (TP-dense experts; kernel.mega_moe router_t / gcol_body; both the same bits).
+qkvn (not the same bits, see kernel.mega_moe qkv_next): on a Kernel A layer
 whose next decoder layer also runs Kernel A, the call also applies that layer's
 residual add + input RMSNorm and its qkv projection, chunk by chunk under the
 second all-reduce's all-gather, and returns (next qkv, residual stream); the

@@ -514,3 +514,17 @@ def test_ka_valid_mask_zeroes_padding_routes(served_interp, src, dst):
     for a, b in ((out_s, out_p), (res_s, res_p)):
         a, b = np.asarray(a).reshape(N, src, h), np.asarray(b).reshape(N, dst, h)[:, :src]
         assert np.array_equal(_bits(a), _bits(b))
+
+
+def test_ws_period_kall_router_t_gcol_body_matches_layer_chain(served_interp, monkeypatch):
+    """The ws-c4 form with the KA segment's router_t + gcol_body Kernel A options (TPU_MINIMAX_M3_MEGA_MOE_OPTS rtt / gcb)
+    equals the per-layer chain on the plain Kernel A bitwise (same bits, the persistent scratch layout unchanged)."""
+    cfg = _small(monkeypatch)
+    mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
+    pool = harness.Pool(mesh, seed=0)
+    ref = _run(ws_mb.ws_seq_kall(8, cfg, nl=NL), mesh, pool)
+    monkeypatch.setattr(ws_ka, "ka_stage", functools.partial(ws_ka.ka_stage, router_t="t", gcol_body=True))
+    got = _run(ws_mb.ws_period_kall_opt(8, cfg, nl=NL), mesh, pool)
+    for k in ("qkv", "residual"):
+        assert np.isfinite(np.asarray(ref[k], np.float32)).all()
+        assert np.array_equal(_bits(ref[k]), _bits(got[k])), k

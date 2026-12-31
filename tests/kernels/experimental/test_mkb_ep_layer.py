@@ -77,7 +77,7 @@ def _rh_tab():
     return rh.layout_table([_Dev(i, ((i // 2) % 2, (i // 2) // 2, 0), i % 2) for i in range(N)])
 
 
-def _run(t, layer, seed=0, ref_layer=None, rh_mode=None, overlap=""):
+def _run(t, layer, seed=0, ref_layer=None, rh_mode=None, overlap="", ep_kw=None):
     """rh_mode (bf16 | i8): both all-reduces in the RH form (ep_moe ar="rh_<mode>"); the reference's Kernel A debug
     run uses the same form (mega_moe rh=) and its final sum is the served tp_all_reduce_rh kernel (interpret)."""
     ref_layer = layer if ref_layer is None else ref_layer
@@ -97,7 +97,8 @@ def _run(t, layer, seed=0, ref_layer=None, rh_mode=None, overlap=""):
         c = {k: (v if k in REP else v[0]) for k, v in zip(cn, cw)}
         o, r = epl.ep_moe(xa[0], res[0], c["norm_w"], c["gate_w"], c["bias"], c["sh_w1"], c["sh_s1"], c["sh_w2"],
                           c["sh_s2"], w13[0], s13[0], w2[0], s2[0], moves, jnp.int32(layer), n=N, rank_axis="x",
-                          num_experts=E, local=LOCAL, groups=G, chunk=256, interpret=True, overlap=overlap, **ar_kw)
+                          num_experts=E, local=LOCAL, groups=G, chunk=256, interpret=True, overlap=overlap, **ar_kw,
+                          **(ep_kw or {}))
         return o[None], r[None]
 
     def ka_body(xa, res, tw, ts, *cw):
@@ -157,6 +158,15 @@ def test_ep_moe_overlap_bitwise(overlap):
     """MKB_EP_OVERLAP schedules (shared expert under the routed weight stream, early weight DMAs, no mask pass):
     the same bits."""
     (out, resout), want, ka_res = _run(8, 1, seed=8, overlap=overlap)
+    for r in range(N):
+        assert np.array_equal(out[r].view(np.uint16), want.view(np.uint16)), r
+        assert np.array_equal(resout[r].view(np.uint16), ka_res[r].view(np.uint16)), r
+
+
+@pytest.mark.parametrize("t,overlap", [(8, ""), (16, "a,d,e,h")])
+def test_ep_moe_router_t_bitwise(t, overlap):
+    """Kernel A's router_t in the EP block (picks handed to the routed stream as rows): the same bits."""
+    (out, resout), want, ka_res = _run(t, 1, seed=t + 1, overlap=overlap, ep_kw=dict(router_t="t"))
     for r in range(N):
         assert np.array_equal(out[r].view(np.uint16), want.view(np.uint16)), r
         assert np.array_equal(resout[r].view(np.uint16), ka_res[r].view(np.uint16)), r

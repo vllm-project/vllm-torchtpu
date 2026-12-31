@@ -85,7 +85,7 @@ def ep_stage(*, n, t, h, f, e, is2, num_experts, local, groups, num_moves, rank_
              eps=1e-6, act="swigluoai", chunk=1536, slots=3, nq=0, qkvn_eps=1e-6, gate_dtype=F32,
              sw_dtype=jnp.float8_e4m3fn, moe_offset=0, scale_pairs=False, refine=0, skip_padded=False,
              hier=None, interpret=False, router_prec="bf16", qkvn_late=None, scope=None, row_chunk=None,
-             ka_scope=None, qkvn_form="ka", max_bucket=None, overlap=None):
+             ka_scope=None, qkvn_form="ka", max_bucket=None, overlap=None, router_t=None):
     """Build the EP MoE stage (nq > 0: with the next layer's add + norm + qkv in the second all-reduce, qkvn).
     router_prec "bf16" (default): the router dot on bf16 rows x bf16(gate) with f32 accumulation, the bits of the
     served EP router (GateLinear F.linear(x.float(), W_f32) at torch_tpu's default precision = one bf16 pass;
@@ -101,7 +101,8 @@ def ep_stage(*, n, t, h, f, e, is2, num_experts, local, groups, num_moves, rank_
     "split_bf16" / "widen" the served c48 / c56 decode forms (serving_qkvn_form gives the bucket's).
     num_moves 0: no redundant experts (no replica-moves table; the logical ids are the slots, groups == local).
     max_bucket: the routed stream's largest entry bucket (EpGeom.max_bucket). overlap: the routed hook's
-    ep_routed.overlap_knobs spec (None = MKB_EP_OVERLAP), for the stream knob c builds."""
+    ep_routed.overlap_knobs spec (None = MKB_EP_OVERLAP), for the stream knob c builds. router_t: Kernel A's
+    router_t (mega_moe._router_t, same bits; not with scope k's gate_borrow)."""
     assert router_prec in ("bf16", "f32"), router_prec
     assert hier is None or hier in ("full", "ag") or mk.rh_form(hier), hier  # the parent passes ar_tab
     mp = mk.padded_rows(t)
@@ -137,7 +138,7 @@ def ep_stage(*, n, t, h, f, e, is2, num_experts, local, groups, num_moves, rank_
                       qkvn_late=bool(nq) and (os.environ.get("MKB_QKVN_LATE", "") == "1" if qkvn_late is None
                                               else bool(qkvn_late)),
                       gate_borrow=gate_borrow, ka_scope=ka_scope_knobs(ka_scope, t),
-                      qkvn_form=qkvn_form if nq else "ka")
+                      qkvn_form=qkvn_form if nq else "ka", router_t=router_t)
     return EpMoe(ka_parts=parts, geom=geom, sparts=sparts, rank_axis=rank_axis, moe_offset=int(moe_offset),
                  hier=hier, nchunk=t // tc)
 
@@ -298,7 +299,7 @@ def ep_moe(xa, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2, w13, 
            n, rank_axis, num_experts, local, groups, topk=4, routed_scale=2.0, eps=1e-6, act="swigluoai",
            chunk=1536, slots=3, qkv_next=None, refine=0, skip_padded=False, valid=None, hier_tab=None,
            hier_mode="full", ar=None, ar_tab=None, interpret=False, overlap=None, vmem_mib=None, qkvn_eps=1e-6,
-           scope=None, qkvn_late=None, row_chunk=None, ka_scope=None, qkvn_form="ka"):
+           scope=None, qkvn_late=None, row_chunk=None, ka_scope=None, qkvn_form="ka", router_t=None):
     """Per rank under shard_map over the 1-D TP mesh. xa [T, H] bf16 (o_proj partial), residual [T, H] bf16;
     norm_w [H], gate_w [E, H] f32, bias [E] f32; shared expert TP slice sh_w1 [H, 2 Is] e4m3, sh_s1 [2 Is],
     sh_w2 [Is, H] e4m3, sh_s2 [H]; EP expert stacks w13 [L, G, H, 2F] fp4, s13 [L, G, H/128, 1, 2F] f32,
@@ -340,7 +341,7 @@ def ep_moe(xa, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2, w13, 
                   gate_dtype=gate_w.dtype, sw_dtype=sh_w1.dtype, nq=0 if qkv_next is None else qkv_next[1].shape[1], qkvn_eps=qkvn_eps,
                   scale_pairs=s13.dtype == I32, refine=refine, skip_padded=skip_padded,
                   hier=form, interpret=interpret, scope=scope, qkvn_late=qkvn_late, row_chunk=row_chunk,
-                  ka_scope=ka_scope, qkvn_form=qkvn_form, overlap=overlap)
+                  ka_scope=ka_scope, qkvn_form=qkvn_form, overlap=overlap, router_t=router_t)
     if moves.shape[1] == 0:
         moves = jnp.zeros((w13.shape[0], 2), I32)
     # valid: rows [valid, T) are padding (Kernel A zeroes their router weights; with skip_padded they take no slot)
