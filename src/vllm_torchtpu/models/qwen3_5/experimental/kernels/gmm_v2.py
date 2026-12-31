@@ -2739,11 +2739,16 @@ def _mlp_kernel(
         for c in copies:
             c.start()
 
-    def start_first_weights(group_id):
-        for p in range(cfgs.num_parts):
-            start(up_copies(p, group_id))
-        for q in range(cfgs.down_parts):
-            start(down_copies(q, group_id))
+    def start_first_weights(group_id, first_part=True, rest=True):
+        """Start the first tile's weight copies: its first gate/up part
+        (``first_part``), the other parts (``rest``)."""
+        if first_part:
+            start(up_copies(0, group_id))
+        if rest:
+            for p in range(1, cfgs.num_parts):
+                start(up_copies(p, group_id))
+            for q in range(cfgs.down_parts):
+                start(down_copies(q, group_id))
 
     def wait(copies):
         for c in copies:
@@ -2770,9 +2775,11 @@ def _mlp_kernel(
         wave.waited[0] = 0
         wave.waited[1] = -1
     else:
-        # The first tile's weights start copying before the metadata loop:
-        # the first local group with rows, which fill_metadata assigns to
-        # tile 0. With `wave`, they start in `wave_tiles`.
+        # The first tile's first gate/up part starts copying before the
+        # metadata loop: the first local group with rows, which fill_metadata
+        # assigns to tile 0. Its other parts start in that tile, behind the
+        # tile's rows, which the first matmul needs as well. With `wave`, the
+        # tile's rows and then all its weights start in `wave_tiles`.
         group_offset = group_offset_ref[0]
         max_num_group = group_offset + dims.size_group
 
@@ -2784,7 +2791,7 @@ def _mlp_kernel(
 
         @pl.when(first_lhs_group < max_num_group)
         def _():
-            start_first_weights(first_lhs_group - group_offset)
+            start_first_weights(first_lhs_group - group_offset, rest=False)
 
     if scatter is not None:
         # No row may land in a member's receive buffer before that member runs
@@ -3045,6 +3052,12 @@ def _mlp_kernel(
             jnp.minimum(gm_id + 1, num_gm - 1)
         ]
         fetch_next = jnp.logical_and(has_next, next_group_id != group_id)
+
+        if wave is None:
+            # Behind this tile's rows (see start_first_weights).
+            @pl.when(gm_id == 0)
+            def _():
+                start_first_weights(group_id, first_part=False)
 
         if wave is not None:
             # Before this tile issues any weight copy (see fetch_rows_if_landed).
