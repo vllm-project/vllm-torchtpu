@@ -1914,7 +1914,9 @@ class Eagle3Proposer:
                     last_token_indices_np[rows].astype(lti_dtype, copy=False)
                 ),
             )
-            last_token_indices = _device_int64_indices(lti_dev) if use_dev_idx else lti_dev
+            last_token_indices = (
+                _device_int64_indices(lti_dev) if use_dev_idx else lti_dev
+            )
             seed = device_seed.index_select(
                 0, stage_h2d_upload(runner, torch.from_numpy(start + rows))
             ).to(torch.int32)

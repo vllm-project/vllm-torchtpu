@@ -3935,7 +3935,9 @@ def test_draft_seed_fused_flag_triggers_compiled_seed(
         start_index=0,
         query_start_loc_np=np.array([0, 3, 6], dtype=np.int32),
         draft_lengths=(
-            None if draft_lengths_none else torch.tensor([2, 2, 0, 0], dtype=torch.int32)
+            None
+            if draft_lengths_none
+            else torch.tensor([2, 2, 0, 0], dtype=torch.int32)
         ),
         attn_ctx=SimpleNamespace(
             query_start_loc=torch.tensor([0, 3, 6], dtype=torch.int32)
@@ -3946,9 +3948,7 @@ def test_draft_seed_fused_flag_triggers_compiled_seed(
         position_ids=torch.arange(8, dtype=torch.int32),
         pcp_draft_layout=None,
     )
-    sched = SimpleNamespace(
-        scheduled_spec_decode_tokens={"r0": [1, 2], "r1": [3, 4]}
-    )
+    sched = SimpleNamespace(scheduled_spec_decode_tokens={"r0": [1, 2], "r1": [3, 4]})
 
     compiled_dtypes: list[torch.dtype] = []
 
@@ -4053,9 +4053,7 @@ def test_draft_seed_fused_localizes_pcp_draft_layout(monkeypatch):
         position_ids=torch.arange(3, dtype=torch.int32),
         pcp_draft_layout=_rank0_pcp_draft_layout(),
     )
-    sched = SimpleNamespace(
-        scheduled_spec_decode_tokens={"r0": [1, 2], "r1": [3, 4]}
-    )
+    sched = SimpleNamespace(scheduled_spec_decode_tokens={"r0": [1, 2], "r1": [3, 4]})
 
     compiled_calls = 0
 
@@ -4348,7 +4346,9 @@ def test_async_seed_inputs_and_device_indices_compiled_on_tpu(device):
     input_ids = torch.tensor(
         [100, 101, 102, 103, 104, 105, 106, 107], dtype=torch.int32
     )
-    want = e3._async_seed_inputs_impl(next_tokens, num_draft, qsl, num_reqs, input_ids, 6)
+    want = e3._async_seed_inputs_impl(
+        next_tokens, num_draft, qsl, num_reqs, input_ids, 6
+    )
     got = e3._async_seed_inputs_compiled(
         next_tokens.to(device),
         num_draft.to(device),
