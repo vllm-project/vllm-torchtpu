@@ -715,6 +715,7 @@ def _mock_config_verify_vllm_cfg(
                 prefill_context_parallel_size=1,
                 decode_context_parallel_size=1,
             ),
+            cache_config=SimpleNamespace(kv_cache_layout=None),
             speculative_config=None,
             additional_config=additional_config,
         ),
