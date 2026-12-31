@@ -19,8 +19,11 @@ from typing import Literal
 
 import torch
 
-TURBOQUANT_KV_CACHE_DTYPES: tuple[Literal["turboquant_4bit_nc"], ...] = (
+TURBOQUANT_KV_CACHE_DTYPES: tuple[
+    Literal["turboquant_4bit_nc", "turboquant_3bit_nc"], ...
+] = (
     "turboquant_4bit_nc",
+    "turboquant_3bit_nc",
 )
 
 

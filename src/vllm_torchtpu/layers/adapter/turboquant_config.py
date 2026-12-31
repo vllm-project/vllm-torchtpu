@@ -71,7 +71,7 @@ def _clear_boundary_skip_layers(cache_config: Any, model_config: Any) -> None:
 
 
 def check_turboquant_config(vllm_config: VllmConfig) -> None:
-    """Validate `--kv-cache-dtype turboquant_4bit_nc` for sparse MLA and GQA."""
+    """Validate `--kv-cache-dtype turboquant_{4,3}bit_nc` for sparse MLA and GQA."""
     cache_config = vllm_config.cache_config
     preset = cache_config.cache_dtype.lower().strip()
     model_config = vllm_config.model_config
@@ -147,9 +147,9 @@ def check_turboquant_sparse_mla_config(vllm_config: VllmConfig) -> None:
             "TurboQuant KV cache on TPU currently supports sparse (DSA) MLA "
             f"models only; got non-MLA model with {preset!r}."
         )
-    if preset not in tq.TURBOQUANT_KV_CACHE_DTYPES:
+    if preset != "turboquant_4bit_nc":
         raise NotImplementedError(
-            f"TurboQuant on sparse MLA models supports {tq.TURBOQUANT_KV_CACHE_DTYPES} "
+            "TurboQuant on sparse MLA models supports ('turboquant_4bit_nc',) "
             f"(the latent is shared between K and V), got {preset!r}."
         )
     hf_text = getattr(model_config, "hf_text_config", None)

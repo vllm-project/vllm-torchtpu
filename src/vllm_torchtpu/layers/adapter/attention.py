@@ -292,18 +292,23 @@ def _per_token_fp4_kv_cache_shape(
     num_kv_heads: int,
     head_size: int,
     scale_dtype: jax.typing.DTypeLike = jax.numpy.bfloat16,
+    *,
+    preset: str = "turboquant_4bit_nc",
 ) -> tuple[int, ...]:
-    """Packed `SEQ_ALONG_LANE` per-token FP4 (`uint8` + scale) page shape."""
+    """Unified packed `SEQ_ALONG_LANE` TurboQuant (`uint8` + scale) page shape."""
+    is_k4v3 = preset == "turboquant_3bit_nc"
     return rpa_batched_wrapper.get_kv_cache_shape(
         total_num_pages=num_blocks,
         page_size=block_size,
         actual_num_kv_heads=num_kv_heads,
-        actual_head_dim=head_size // 2,
+        actual_head_dim=head_size,
         kv_dtype=jax.numpy.uint8,
         kv_layout=batched_rpa_configs.KVLayout.SEQ_ALONG_LANE,
         chip_version=get_chip_version(),
         use_per_token_scale=True,
         scale_dtype=jax.numpy.dtype(scale_dtype),
+        packed_k4v3=is_k4v3,
+        packed_k4v4=not is_k4v3,
     )
 
 
@@ -347,7 +352,7 @@ def _pallas_rpa_kernel_impl(
     if kv_cache.ndim == 4:
         if turboquant_preset is not None:
             native_shape = _per_token_fp4_kv_cache_shape(
-                1, pool_shape[3], key.shape[1], query.shape[2]
+                1, pool_shape[3], key.shape[1], query.shape[2], preset=turboquant_preset
             )
         elif uses_seq_along_lane_kv_page(kv_layout, query.shape[2]):
             native_shape = rpa_batched_wrapper.get_kv_cache_shape(
@@ -996,8 +1001,13 @@ class PallasBatchedRPAAttentionBackend(PallasAttentionBackend):
             and vllm_cfg is not None
             and is_turboquant_kv_cache_dtype(vllm_cfg.cache_config.cache_dtype)
         ):
+            preset = (
+                cache_dtype_str.lower().strip()
+                if isinstance(cache_dtype_str, str)
+                else vllm_cfg.cache_config.cache_dtype.lower().strip()
+            )
             return _per_token_fp4_kv_cache_shape(
-                num_blocks, block_size, num_kv_heads, head_size
+                num_blocks, block_size, num_kv_heads, head_size, preset=preset
             )
         kv_layout = KV_LAYOUT_BY_VLLM_LAYOUT[
             get_current_vllm_config().cache_config.get_resolved_kv_cache_layout()

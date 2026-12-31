@@ -560,16 +560,25 @@ def sharded_ragged_paged_attention(
             q_in, k_in, v_in, kv_cache_in, *rest = args
             h_bf16 = jnp.asarray(tq.hadamard_matrix(q_in.shape[-1]), dtype=jnp.bfloat16)
             q_rot = tq.rotate(q_in.astype(jnp.bfloat16), h_bf16).astype(q_in.dtype)
-            h_kv = k_in.shape[1]
-            kv_u8, kv_sc = tq.quantize_fp4_hadamard_per_token(
-                jnp.concatenate([k_in, v_in], axis=1), h_bf16
-            )
-            args = (q_rot, kv_u8[:, :h_kv], kv_u8[:, h_kv:], kv_cache_in, *rest)
+            is_k4v3 = turboquant_preset == "turboquant_3bit_nc"
+            if is_k4v3:
+                k_u8, k_sc = tq.quantize_fp4_hadamard_per_token(k_in, h_bf16)
+                v_u8, v_sc = tq.quantize_v_3bit_hadamard_per_token(v_in, h_bf16)
+            else:
+                h_kv = k_in.shape[1]
+                kv_u8, kv_sc = tq.quantize_fp4_hadamard_per_token(
+                    jnp.concatenate([k_in, v_in], axis=1), h_bf16
+                )
+                k_u8, v_u8 = kv_u8[:, :h_kv], kv_u8[:, h_kv:]
+                k_sc, v_sc = kv_sc[:, :h_kv], kv_sc[:, h_kv:]
+            args = (q_rot, k_u8, v_u8, kv_cache_in, *rest)
             scale_kwargs = {
                 "use_per_token_scale": True,
                 "per_token_scale_dtype": jnp.dtype(jnp.bfloat16),
-                "dynamic_k_scale": kv_sc[:, :h_kv],
-                "dynamic_v_scale": kv_sc[:, h_kv:],
+                "packed_k4v3": is_k4v3,
+                "packed_k4v4": not is_k4v3,
+                "dynamic_k_scale": k_sc,
+                "dynamic_v_scale": v_sc,
             }
         out, new_kv_cache = func(
             *args,
