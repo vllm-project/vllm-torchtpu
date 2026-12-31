@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Unit tests for L1 ``kv_transfer.{send,receive}`` tracing."""
+"""Unit tests for ``kv_transfer.{send,receive}`` tracing."""
 
 from __future__ import annotations
 
@@ -31,6 +31,7 @@ from tests.tracing.otel_test_utils import (
     UNSAMPLED_HEADERS,
     otel_exporter,  # noqa: F401
 )
+from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.distributed.kv_transfer.connector_metadata import (
     LoadMeta,
     SendMeta,
@@ -41,10 +42,10 @@ from vllm_torchtpu.distributed.kv_transfer.raiden_pd_completion import (
     RaidenSendResults,
 )
 from vllm_torchtpu.tracing.kv_transfer_tracer import (
-    DEFAULT_TRACE_TTL_S,
     SchedulerKVTransferTracer,
     TPUConnectorTransferSummary,
     TPUConnectorWorkerMetadata,
+    TransferSummaryStatus,
     WorkerKVTransferTracer,
     poll_engine_stats,
 )
@@ -54,6 +55,20 @@ def _req(
     req_id: str, headers: dict[str, str] | None = SAMPLED_HEADERS
 ) -> SimpleNamespace:
     return SimpleNamespace(request_id=req_id, trace_headers=headers)
+
+
+def _detail(
+    req_id: str,
+    *,
+    elapsed_ns: int | None = None,
+    code: str | None = None,
+    reason: str | None = None,
+    phases: dict[str, tuple[int, int]] | None = None,
+) -> SimpleNamespace:
+    ns = SimpleNamespace(req_id=req_id, elapsed_ns=elapsed_ns, code=code, reason=reason)
+    if phases is not None:
+        ns.phases = phases
+    return ns
 
 
 def _load_meta(
@@ -125,7 +140,7 @@ def test_registration_gating_and_sampled_req_ids_once(
     assert "aborted" not in tracer._pending_recvs
 
 
-def test_poll_engine_stats_fallback_and_details() -> None:
+def test_poll_engine_stats_sampled_and_unsampled() -> None:
     calls: list[str] = []
 
     class _DetailedEngine:
@@ -136,15 +151,9 @@ def test_poll_engine_stats_fallback_and_details() -> None:
         def poll_stats_with_details(self):
             calls.append("poll_stats_with_details")
             return SimpleNamespace(
-                sent=[
-                    SimpleNamespace(
-                        req_id="s1", elapsed_ns=500, phases={"d2h": (0, 200)}
-                    )
-                ],
-                received=[SimpleNamespace(req_id="r1", elapsed_ns=700)],
-                failed=[
-                    SimpleNamespace(req_id="f1", code="UNAVAILABLE", reason="gone")
-                ],
+                sent=[_detail("s1", elapsed_ns=500, phases={"d2h": (0, 200)})],
+                received=[_detail("r1", elapsed_ns=700)],
+                failed=[_detail("f1", code="UNAVAILABLE", reason="gone")],
             )
 
     engine = _DetailedEngine()
@@ -155,26 +164,26 @@ def test_poll_engine_stats_fallback_and_details() -> None:
     assert details["f1"].code == "UNAVAILABLE"
     assert calls == ["poll_stats", "poll_stats_with_details"]
 
-    class _LegacyEngine:
-        def poll_stats(self):
-            return ["s2"], [], []
-
-    assert poll_engine_stats(_LegacyEngine(), include_details=True) == (
-        ["s2"],
-        [],
-        [],
-        {},
-    )
-
 
 def test_worker_metadata_aggregation_and_pickle_roundtrip() -> None:
     summary0 = TPUConnectorTransferSummary(
-        "r1", 1, True, 0, "sent", elapsed_ns=1_000_000, phases={"d2h": (0, 500_000)}
+        "r1",
+        1,
+        True,
+        0,
+        TransferSummaryStatus.SENT,
+        elapsed_ns=1_000_000,
+        phases={"d2h": (0, 500_000)},
     )
     summary1 = TPUConnectorTransferSummary(
-        "r1", 1, True, 1, "sent", elapsed_ns=2_000_000
+        "r1", 1, True, 1, TransferSummaryStatus.SENT, elapsed_ns=2_000_000
     )
-    base = RaidenSendResults(outcomes={"r1": RaidenSendOutcome.SUCCESS})
+    base = RaidenSendResults(
+        outcomes={
+            "r0": RaidenSendOutcome.UNCLAIMED_TIMEOUT,
+            "r1": RaidenSendOutcome.SEND_FAILURE,
+        }
+    )
     meta0 = TPUConnectorWorkerMetadata(
         outcomes={"r1": RaidenSendOutcome.UNCLAIMED_TIMEOUT},
         summaries={summary0.key: summary0},
@@ -185,7 +194,10 @@ def test_worker_metadata_aggregation_and_pickle_roundtrip() -> None:
 
     merged = base.aggregate(meta0)
     assert isinstance(merged, TPUConnectorWorkerMetadata)
-    assert merged.outcomes == {"r1": RaidenSendOutcome.UNCLAIMED_TIMEOUT}
+    assert merged.outcomes == {
+        "r0": RaidenSendOutcome.UNCLAIMED_TIMEOUT,
+        "r1": RaidenSendOutcome.SEND_FAILURE,
+    }
     merged = merged.aggregate(
         RaidenSendResults(outcomes={"r2": RaidenSendOutcome.SEND_FAILURE})
     )
@@ -206,28 +218,37 @@ def test_register_ahead_early_uuid_release_preserves_new_uuid(
     worker = WorkerKVTransferTracer()
 
     sched.register_send(_req("r1"), uuid=100, num_blocks=4)
+    sched.register_send(_req("mismatched"), uuid=500, num_blocks=2)
+    active1 = {
+        "r1": SendMeta(uuid=100, local_block_ids=[0], expiration_time=999.0),
+        "mismatched": SendMeta(uuid=999, local_block_ids=[0], expiration_time=999.0),
+    }
+    sampled1 = sched.take_sampled_req_ids(is_producer=True, active_metas=active1)
+    assert sampled1 == {"r1"}
     worker.record_metadata(
-        TPUConnectorMetadata(
-            reqs_to_send={
-                "r1": SendMeta(uuid=100, local_block_ids=[0], expiration_time=999.0)
-            },
-            sampled_req_ids=sched.take_sampled_req_ids(is_producer=True),
-        ),
+        TPUConnectorMetadata(reqs_to_send=active1, sampled_req_ids=sampled1),
         is_producer=True,
     )
 
+    # Even if uuid=100 already recorded a pending summary on the worker,
+    # releasing uuid=100 must purge it without touching the new uuid=200.
+    worker.record_send_outcome("r1", 100, "done", transfer_rank=0)
+    assert worker._pending_summaries
+
     sched.register_send(_req("r1"), uuid=200, num_blocks=3)
     sched.discard_send("r1", 100)
+    active2 = {"r1": SendMeta(uuid=200, local_block_ids=[0], expiration_time=999.0)}
     worker.record_metadata(
         TPUConnectorMetadata(
-            reqs_to_send={
-                "r1": SendMeta(uuid=200, local_block_ids=[0], expiration_time=999.0)
-            },
+            reqs_to_send=active2,
             reqs_to_release={"r1": 100},
-            sampled_req_ids=sched.take_sampled_req_ids(is_producer=True),
+            sampled_req_ids=sched.take_sampled_req_ids(
+                is_producer=True, active_metas=active2
+            ),
         ),
         is_producer=True,
     )
+    assert worker.drain_worker_meta(None) is None
 
     worker.record_send_outcome("r1", 100, "done", transfer_rank=0)
     assert worker.drain_worker_meta(None) is None
@@ -265,7 +286,8 @@ def test_stage3_phases_winner_selection_and_cancel_vs_expire(
     )
     worker.stash_send_details(
         {
-            "ok": SimpleNamespace(
+            "ok": _detail(
+                "ok",
                 elapsed_ns=5_000_000,
                 phases={
                     "staging": (0, 1_000_000),
@@ -274,7 +296,7 @@ def test_stage3_phases_winner_selection_and_cancel_vs_expire(
                     "await_pull": (0, 999_000),
                 },
             ),
-            "cc": SimpleNamespace(elapsed_ns=500_000, phases={"staging": (0, 500_000)}),
+            "cc": _detail("cc", elapsed_ns=500_000, phases={"staging": (0, 500_000)}),
         },
         {
             req_id: SimpleNamespace(uuid=uid)
@@ -289,15 +311,24 @@ def test_stage3_phases_winner_selection_and_cancel_vs_expire(
     ):
         worker.record_send_outcome(req_id, uid, outcome, transfer_rank=2)
 
-    # Faster rank 0 merges earlier; slower rank 2 merges in same step as finalize.
+    # Slower rank 2 merges in an earlier step; faster rank 0 merges later on
+    # finalize so elapsed_ns (not step recency) must pick rank 2.
+    sched.merge_worker_meta(worker.drain_worker_meta(None))
     fast0 = TPUConnectorTransferSummary(
-        "ok", 1, True, 0, "sent", elapsed_ns=1_000_000, phases={"d2h": (0, 100_000)}
+        "ok",
+        1,
+        True,
+        0,
+        TransferSummaryStatus.SENT,
+        elapsed_ns=1_000_000,
+        phases={"d2h": (0, 100_000)},
     )
-    sched.merge_worker_meta(TPUConnectorWorkerMetadata(summaries={fast0.key: fast0}))
     sched.finalize_from_output(
         KVConnectorOutput(
             finished_sending={"ok", "cc", "ex"},
-            kv_connector_worker_meta=worker.drain_worker_meta(None),
+            kv_connector_worker_meta=TPUConnectorWorkerMetadata(
+                summaries={fast0.key: fast0}
+            ),
         )
     )
     by_req = {
@@ -328,7 +359,7 @@ def test_stage3_phases_winner_selection_and_cancel_vs_expire(
         9,
         False,
         1,
-        "received",
+        TransferSummaryStatus.RECEIVED,
         elapsed_ns=4_000_000,
         phases={
             "receive": (0, 2_500_000),
@@ -355,7 +386,7 @@ def test_first_failing_rank_fail_only_reason_and_ttl(
     otel_exporter: InMemorySpanExporter,  # noqa: F811
 ) -> None:
     sched = SchedulerKVTransferTracer(ttl_s=1.0)
-    worker = WorkerKVTransferTracer(ttl_s=DEFAULT_TRACE_TTL_S)
+    worker = WorkerKVTransferTracer()
 
     # First failing rank wins; pending.fail_reason is preserved over worker reason.
     sched.register_load(
@@ -377,7 +408,13 @@ def test_first_failing_rank_fail_only_reason_and_ttl(
     worker.record_recv_failure("fo", transfer_rank=1)
     sched.merge_worker_meta(worker.drain_worker_meta(None))
     later = TPUConnectorTransferSummary(
-        "fo", 2, False, 0, "failed", code="INTERNAL", reason="late"
+        "fo",
+        2,
+        False,
+        0,
+        TransferSummaryStatus.FAILED,
+        code="INTERNAL",
+        reason="late",
     )
     sched.finalize_from_output(
         KVConnectorOutput(
@@ -399,7 +436,7 @@ def test_first_failing_rank_fail_only_reason_and_ttl(
     sched.register_send(_req("hang-ok"), uuid=1, num_blocks=1)
     sched.register_send(_req("hang-fail"), uuid=2, num_blocks=1)
     partial = TPUConnectorTransferSummary(
-        "hang-fail", 2, True, 0, "failed", reason="peer gone"
+        "hang-fail", 2, True, 0, TransferSummaryStatus.FAILED, reason="peer gone"
     )
     sched.merge_worker_meta(
         TPUConnectorWorkerMetadata(summaries={partial.key: partial})
@@ -418,9 +455,120 @@ def test_first_failing_rank_fail_only_reason_and_ttl(
         is_producer=False,
     )
     worker.evict_expired(
-        now_ns=time.perf_counter_ns() + int((DEFAULT_TRACE_TTL_S + 1.0) * 1e9)
+        now_ns=time.perf_counter_ns()
+        + int((dist_utils.get_raiden_registry_ttl_s() + 1.0) * 1e9)
     )
     assert worker.has_sampled() is False
+
+
+def test_default_ttl_outlives_pull_timeout_and_unsampled_step_evicts(
+    otel_exporter: InMemorySpanExporter,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now_ns = 1_000_000_000_000
+    monkeypatch.setattr(time, "perf_counter_ns", lambda: now_ns)
+    monkeypatch.setattr(dist_utils, "get_p2p_wait_pull_timeout", lambda: 120)
+
+    sched = SchedulerKVTransferTracer()
+    worker = WorkerKVTransferTracer()
+    sched.register_load(_req("timeout-req"), uuid=7, local_block_ids=[0])
+    worker.record_metadata(
+        TPUConnectorMetadata(
+            reqs_to_load={"timeout-req": _load_meta("timeout-req", 7, [0])},
+            sampled_req_ids=sched.take_sampled_req_ids(is_producer=False),
+        ),
+        is_producer=False,
+    )
+
+    # Just past the 120s pull timeout, an unsampled step must NOT evict yet.
+    now_ns += int(120.5 * 1e9)
+    worker.record_metadata(TPUConnectorMetadata(), is_producer=False)
+    sched.evict_expired(now_mono_ns=now_ns)
+    assert worker.is_recv_sampled("timeout-req") is True
+
+    worker.note_recv_failure_hint(
+        "timeout-req", code="DEADLINE_EXCEEDED", reason="receive timed out"
+    )
+    worker.record_recv_failure("timeout-req", transfer_rank=0)
+    sched.finalize_from_output(
+        KVConnectorOutput(
+            finished_recving={"timeout-req"},
+            failed_recving={"timeout-req"},
+            kv_connector_worker_meta=worker.drain_worker_meta(None),
+        )
+    )
+    spans = otel_exporter.get_finished_spans()
+    assert len(spans) == 1
+    assert spans[0].status.status_code == StatusCode.ERROR
+    assert spans[0].attributes["tpu_raiden.error.code"] == "DEADLINE_EXCEEDED"
+
+    # Once past registry TTL (180s), an unsampled step evicts leaked worker state.
+    worker.record_metadata(
+        TPUConnectorMetadata(
+            reqs_to_load={"leaked": _load_meta("leaked", 8, [0])},
+            sampled_req_ids={"leaked"},
+        ),
+        is_producer=False,
+    )
+    assert worker.has_sampled() is True
+    now_ns += int(181.0 * 1e9)
+    worker.record_metadata(TPUConnectorMetadata(), is_producer=False)
+    assert worker.has_sampled() is False
+
+
+def test_failure_detail_not_overwritten_by_late_done_poll() -> None:
+    worker = WorkerKVTransferTracer()
+    worker.record_metadata(
+        TPUConnectorMetadata(
+            reqs_to_send={
+                "s1": SendMeta(uuid=1, local_block_ids=[0], expiration_time=999.0)
+            },
+            sampled_req_ids={"s1"},
+        ),
+        is_producer=True,
+    )
+    reg = {"s1": SimpleNamespace(uuid=1)}
+    worker.stash_send_details(
+        {"s1": _detail("s1", elapsed_ns=3_000_000, code="UNAVAILABLE", reason="gone")},
+        reg,
+        failed_req_ids={"s1"},
+    )
+    worker.stash_send_details(
+        {"s1": _detail("s1", elapsed_ns=4_000_000)},
+        reg,
+    )
+    worker.record_send_outcome("s1", 1, "failed", transfer_rank=0)
+    wmeta = worker.drain_worker_meta(None)
+    assert isinstance(wmeta, TPUConnectorWorkerMetadata)
+    send_summary = next(iter(wmeta.summaries.values()))
+    assert (send_summary.status, send_summary.code, send_summary.reason) == (
+        TransferSummaryStatus.FAILED,
+        "UNAVAILABLE",
+        "gone",
+    )
+
+    worker.record_metadata(
+        TPUConnectorMetadata(
+            reqs_to_load={"r1": _load_meta("r1", 2, [0])},
+            sampled_req_ids={"r1"},
+        ),
+        is_producer=False,
+    )
+    worker.note_recv_detail(
+        "r1",
+        _detail("src-r1", elapsed_ns=2_000_000, code="ABORTED", reason="peer reset"),
+        is_failed=True,
+    )
+    worker.note_recv_detail("r1", _detail("src-r1", elapsed_ns=2_500_000))
+    worker.record_recv_failure("r1", transfer_rank=1)
+    rmeta = worker.drain_worker_meta(None)
+    assert isinstance(rmeta, TPUConnectorWorkerMetadata)
+    recv_summary = next(iter(rmeta.summaries.values()))
+    assert (recv_summary.status, recv_summary.code, recv_summary.reason) == (
+        TransferSummaryStatus.FAILED,
+        "ABORTED",
+        "peer reset",
+    )
 
 
 def test_worker_unreported_abort_and_empty_send_rank_skip() -> None:
@@ -452,7 +600,7 @@ def test_worker_unreported_abort_and_empty_send_rank_skip() -> None:
     assert isinstance(wmeta, TPUConnectorWorkerMetadata)
     summary = next(iter(wmeta.summaries.values()))
     assert (summary.status, summary.code, summary.transfer_rank) == (
-        "failed",
+        TransferSummaryStatus.FAILED,
         "CANCELLED",
         2,
     )

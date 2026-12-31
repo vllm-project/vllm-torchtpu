@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""L1 OpenTelemetry transfer tracer for TPURaidenConnector.
+"""OpenTelemetry transfer tracer for TPURaidenConnector.
 
 Keeps persistent worker-side ``sampled_req_ids`` tracking, typed worker-to-
 scheduler transfer summaries, and EngineCore cross-step accumulation +
@@ -21,12 +21,14 @@ scheduler transfer summaries, and EngineCore cross-step accumulation +
 from __future__ import annotations
 
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from enum import StrEnum
+from typing import Any, Protocol
 
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorWorkerMetadata
 
+from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.distributed.kv_transfer.connector_metadata import (
     TPUConnectorMetadata,
 )
@@ -35,13 +37,32 @@ from vllm_torchtpu.distributed.kv_transfer.raiden_pd_completion import (
 )
 from vllm_torchtpu.tracing.otel import emit_completed_span, is_otel_sampled
 
-DEFAULT_TRACE_TTL_S = 120.0
+
+class TransferSummaryStatus(StrEnum):
+    SENT = "sent"
+    RECEIVED = "received"
+    FAILED = "failed"
+    EXPIRED = "expired"
+    CONSUMER_CANCELLED = "consumer_cancelled"
+
+
 _SEND_PHASES = frozenset({"staging", "d2h", "push"})
 _RECV_PHASES = frozenset({"receive", "h2d"})
-_FAILED_STATUSES = frozenset({"failed", "expired"})
+_FAILED_STATUSES = frozenset(
+    {TransferSummaryStatus.FAILED, TransferSummaryStatus.EXPIRED}
+)
 _INSTRUMENTATION_NAME = "vllm_torchtpu.tracing.kv_transfer"
 
 SummaryKey = tuple[str, int, bool, int]
+
+
+class _HasStartMono(Protocol):
+    start_mono_ns: int
+
+
+def _resolve_ttl_ns(ttl_s: float | None) -> int:
+    effective_s = dist_utils.get_raiden_registry_ttl_s() if ttl_s is None else ttl_s
+    return int(effective_s * 1e9)
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,7 +73,7 @@ class TPUConnectorTransferSummary:
     uuid: int
     is_send: bool
     transfer_rank: int
-    status: str
+    status: TransferSummaryStatus
     elapsed_ns: int | None = None
     code: str | None = None
     reason: str | None = None
@@ -81,25 +102,19 @@ class TPUConnectorWorkerMetadata(RaidenSendResults):
 def poll_engine_stats(
     engine: Any, *, include_details: bool
 ) -> tuple[list[str], list[str], list[str], dict[str, Any]]:
-    """Polls ``poll_stats_with_details()`` when sampled and available.
-
-    Falls back to ``poll_stats()`` on unsampled steps (avoiding per-transfer
-    detail allocation) or when the engine lacks ``poll_stats_with_details``.
-    """
+    """Polls ``poll_stats_with_details()`` when sampled, else ``poll_stats()``."""
     if include_details:
-        poll_with_details = getattr(engine, "poll_stats_with_details", None)
-        if callable(poll_with_details):
-            result: Any = poll_with_details()
-            details: dict[str, Any] = {}
-            buckets: list[list[str]] = []
-            for group in (result.sent, result.received, result.failed):
-                req_ids: list[str] = []
-                for item in group:
-                    req_id = str(item.req_id)
-                    req_ids.append(req_id)
-                    details[req_id] = item
-                buckets.append(req_ids)
-            return buckets[0], buckets[1], buckets[2], details
+        result: Any = engine.poll_stats_with_details()
+        details: dict[str, Any] = {}
+        buckets: list[list[str]] = []
+        for group in (result.sent, result.received, result.failed):
+            req_ids: list[str] = []
+            for item in group:
+                req_id = str(item.req_id)
+                req_ids.append(req_id)
+                details[req_id] = item
+            buckets.append(req_ids)
+        return buckets[0], buckets[1], buckets[2], details
     done_sending, done_recving, failed_recving = engine.poll_stats()
     return list(done_sending), list(done_recving), list(failed_recving), {}
 
@@ -115,11 +130,11 @@ def _copy_phases(raw: Any) -> dict[str, tuple[int, int]] | None:
     return copied or None
 
 
-def _pop_expired[K, V](entries: dict[K, V], now_ns: int, ttl_ns: int) -> list[V]:
+def _pop_expired[K, V: _HasStartMono](
+    entries: dict[K, V], now_ns: int, ttl_ns: int
+) -> list[V]:
     stale = [
-        key
-        for key, entry in entries.items()
-        if now_ns - getattr(entry, "start_mono_ns") > ttl_ns  # noqa: B009
+        key for key, entry in entries.items() if now_ns - entry.start_mono_ns > ttl_ns
     ]
     return [entries.pop(key) for key in stale]
 
@@ -132,13 +147,14 @@ class _WorkerSampledEntry:
     is_consumer_cancelled: bool = False
     failure_hint: tuple[str | None, str | None] | None = None
     native_detail: Any | None = None
+    native_detail_is_failed: bool = False
 
 
 class WorkerKVTransferTracer:
     """Tracks sampled request IDs on a worker until settled or TTL-expired."""
 
-    def __init__(self, *, ttl_s: float = DEFAULT_TRACE_TTL_S) -> None:
-        self._ttl_ns = int(ttl_s * 1e9)
+    def __init__(self, *, ttl_s: float | None = None) -> None:
+        self._ttl_ns = _resolve_ttl_ns(ttl_s)
         self._sampled_sends: dict[tuple[str, int], _WorkerSampledEntry] = {}
         self._sampled_recvs: dict[str, _WorkerSampledEntry] = {}
         self._pending_summaries: dict[SummaryKey, TPUConnectorTransferSummary] = {}
@@ -155,6 +171,8 @@ class WorkerKVTransferTracer:
         for req_id, uuid in metadata.reqs_to_release.items():
             self.release_send(req_id, int(uuid))
         if not metadata.sampled_req_ids:
+            if self.has_sampled():
+                self.evict_expired()
             return
         now_ns = time.perf_counter_ns()
         self.evict_expired(now_ns)
@@ -195,22 +213,43 @@ class WorkerKVTransferTracer:
         if entry is not None:
             entry.is_consumer_cancelled = True
 
+    @staticmethod
+    def _set_native_detail(
+        entry: _WorkerSampledEntry, detail: Any, *, is_failed: bool
+    ) -> None:
+        detail_failed = (
+            is_failed or detail.code is not None or detail.reason is not None
+        )
+        if entry.native_detail_is_failed and not detail_failed:
+            return
+        entry.native_detail = detail
+        entry.native_detail_is_failed = detail_failed
+
     def stash_send_details(
-        self, details: Mapping[str, Any], registered_sends: Mapping[str, Any]
+        self,
+        details: Mapping[str, Any],
+        registered_sends: Mapping[str, Any],
+        *,
+        failed_req_ids: Collection[str] = (),
     ) -> None:
         if not self._sampled_sends:
             return
+        failed_set = set(failed_req_ids)
         for req_id, detail in details.items():
             reg = registered_sends.get(req_id)
             if reg is not None:
                 entry = self._sampled_sends.get((req_id, int(reg.uuid)))
                 if entry is not None:
-                    entry.native_detail = detail
+                    self._set_native_detail(
+                        entry, detail, is_failed=req_id in failed_set
+                    )
 
-    def note_recv_detail(self, dest_req_id: str, detail: Any) -> None:
+    def note_recv_detail(
+        self, dest_req_id: str, detail: Any, *, is_failed: bool = False
+    ) -> None:
         entry = self._sampled_recvs.get(dest_req_id)
         if entry is not None:
-            entry.native_detail = detail
+            self._set_native_detail(entry, detail, is_failed=is_failed)
 
     def note_recv_failure_hint(
         self,
@@ -230,14 +269,18 @@ class WorkerKVTransferTracer:
         entry: _WorkerSampledEntry,
         is_send: bool,
         transfer_rank: int,
-        status: str,
+        status: TransferSummaryStatus,
         code: str | None = None,
         reason: str | None = None,
     ) -> None:
         detail = entry.native_detail
-        elapsed_ns = getattr(detail, "elapsed_ns", None)
-        if elapsed_ns is None and status != "consumer_cancelled":
+        elapsed_ns = detail.elapsed_ns if detail is not None else None
+        if elapsed_ns is None and status != TransferSummaryStatus.CONSUMER_CANCELLED:
             elapsed_ns = max(0, time.perf_counter_ns() - entry.start_mono_ns)
+        detail_code = detail.code if detail is not None else None
+        detail_reason = detail.reason if detail is not None else None
+        # SettledTransfer.phases is added by a follow-up tpu-sync-torch wheel bump.
+        raw_phases = getattr(detail, "phases", None) if detail is not None else None
         summary = TPUConnectorTransferSummary(
             req_id=req_id,
             uuid=entry.uuid,
@@ -245,9 +288,9 @@ class WorkerKVTransferTracer:
             transfer_rank=transfer_rank,
             status=status,
             elapsed_ns=elapsed_ns,
-            code=getattr(detail, "code", None) or code,
-            reason=getattr(detail, "reason", None) or reason,
-            phases=_copy_phases(getattr(detail, "phases", None)),
+            code=detail_code or code,
+            reason=detail_reason or reason,
+            phases=_copy_phases(raw_phases),
         )
         self._pending_summaries[summary.key] = summary
 
@@ -261,15 +304,15 @@ class WorkerKVTransferTracer:
         reason: str | None = None
         if outcome == "cancelled":
             if entry.is_consumer_cancelled:
-                status = "consumer_cancelled"
+                status = TransferSummaryStatus.CONSUMER_CANCELLED
             else:
-                status = "expired"
+                status = TransferSummaryStatus.EXPIRED
                 code = "DEADLINE_EXCEEDED"
                 reason = "send lease expired"
         elif outcome == "failed":
-            status = "failed"
+            status = TransferSummaryStatus.FAILED
         else:
-            status = "sent"
+            status = TransferSummaryStatus.SENT
         self._record_summary(
             req_id=req_id,
             entry=entry,
@@ -288,7 +331,7 @@ class WorkerKVTransferTracer:
                 entry=entry,
                 is_send=False,
                 transfer_rank=transfer_rank,
-                status="received",
+                status=TransferSummaryStatus.RECEIVED,
             )
 
     def record_recv_failure(self, dest_req_id: str, *, transfer_rank: int) -> None:
@@ -301,7 +344,7 @@ class WorkerKVTransferTracer:
             entry=entry,
             is_send=False,
             transfer_rank=transfer_rank,
-            status="failed",
+            status=TransferSummaryStatus.FAILED,
             code=hint_code,
             reason=hint_reason,
         )
@@ -390,7 +433,8 @@ def _emit_pending(
             ),
         )[1]
         is_cancelled = pending.is_send and any(
-            summary.status == "consumer_cancelled" for _, summary in active
+            summary.status == TransferSummaryStatus.CONSUMER_CANCELLED
+            for _, summary in active
         )
 
     attrs: dict[str, Any] = {
@@ -432,8 +476,8 @@ def _emit_pending(
 class SchedulerKVTransferTracer:
     """EngineCore cross-step accumulator for ``kv_transfer.{send,receive}`` spans."""
 
-    def __init__(self, *, ttl_s: float = DEFAULT_TRACE_TTL_S) -> None:
-        self._ttl_ns = int(ttl_s * 1e9)
+    def __init__(self, *, ttl_s: float | None = None) -> None:
+        self._ttl_ns = _resolve_ttl_ns(ttl_s)
         self._pending_sends: dict[tuple[str, int], _PendingTransfer] = {}
         self._send_uuids_by_req: dict[str, list[int]] = {}
         self._pending_recvs: dict[str, _PendingTransfer] = {}

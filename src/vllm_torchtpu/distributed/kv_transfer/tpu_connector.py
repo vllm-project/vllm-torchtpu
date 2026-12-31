@@ -4234,6 +4234,7 @@ class TPURaidenConnectorWorker:
                     expiration_time=tombstone_deadline,
                 )
                 self._done_sending.add(req_id)
+                self._kv_tracer.release_send(req_id, uuid)
                 logger.warning(
                     "TPURaidenConnectorWorker rank%d --> Stage-3 %s "
                     "registration was already cancelled req_id=%s uuid=%d",
@@ -6379,7 +6380,9 @@ class TPURaidenConnectorWorker:
         if self.is_producer:
             if poll_details:
                 self._kv_tracer.stash_send_details(
-                    poll_details, self._stage3_registered_sends
+                    poll_details,
+                    self._stage3_registered_sends,
+                    failed_req_ids=set(failed_recving),
                 )
             # The native manager's third tuple is named failed_recving for
             # historical pull semantics, but ReshardPush sender failures are
@@ -6413,10 +6416,13 @@ class TPURaidenConnectorWorker:
                 is not None
             ]
             if poll_details:
+                failed_src_ids = set(native_failed_recving)
                 for src_id, detail in poll_details.items():
                     dest_id = self._stage3_destination_request_id(src_id)
                     if dest_id is not None:
-                        self._kv_tracer.note_recv_detail(dest_id, detail)
+                        self._kv_tracer.note_recv_detail(
+                            dest_id, detail, is_failed=src_id in failed_src_ids
+                        )
             unmapped_terminal_ids = (
                 set(native_done_recving) | set(native_failed_recving)
             ) - self._stage3_destination_req_ids.keys()
