@@ -69,6 +69,7 @@ logger = init_logger(__name__)
 _TWO_PI = float(2.0 * math.pi)
 _INV_TWO_PI = float(1.0 / (2.0 * math.pi))
 _PREFILL_TOK_ALIGN = 8
+_ANGLE_SCAN_BLOCK_SIZE = 128
 
 
 class Mamba3SsdBackend(StrEnum):
@@ -235,6 +236,108 @@ def _project_and_norm_qkv(
     return z_raw, v, q_pre, k_pre, dd_dt, dd_A, trap_raw, angle_raw
 
 
+def _segmented_angle_cumsum(
+    step_angles: jax.Array,
+    is_seq_start: jax.Array,
+) -> jax.Array:
+    """Compute segmented cumulative 2D RoPE angles modulo ``2 * pi``.
+
+    Converts step angles to centered turns in ``[-0.5, 0.5)`` so wrapping modulo
+    1.0 is exact and partial sums stay small, then runs a 2-level block-128
+    prefix sum: each block of up to ``_ANGLE_SCAN_BLOCK_SIZE`` tokens uses an
+    FP32 lower-triangular matmul followed by intra-block segment subtraction and
+    fractional wrap, avoiding the ``2 * log2(T)`` major-axis HBM ``pad`` passes
+    of a flat ``jax.lax.associative_scan`` on long prefill chunks. Only the
+    ``T // 128`` block summaries participate in the inter-block scan.
+    """
+    num_tokens, num_heads, num_angles = step_angles.shape
+    if num_tokens <= 1:
+        return step_angles
+
+    def _frac(x: jax.Array) -> jax.Array:
+        return x - jnp.floor(x)
+
+    def _seg_turn_combine(
+        left: tuple[jax.Array, jax.Array],
+        right: tuple[jax.Array, jax.Array],
+    ) -> tuple[jax.Array, jax.Array]:
+        u_l, r_l = left
+        u_r, r_r = right
+        combined_turn = jnp.where(r_r[:, None, None], u_r, _frac(u_l + u_r))
+        return combined_turn, r_l | r_r
+
+    turns_raw = step_angles * _INV_TWO_PI
+    turns = turns_raw - jnp.round(turns_raw)
+
+    if num_tokens <= _ANGLE_SCAN_BLOCK_SIZE:
+        pos = jnp.arange(num_tokens, dtype=jnp.int32)
+        reset_pos = jnp.where(is_seq_start, pos, jnp.int32(-1))
+        last_reset = jax.lax.cummax(reset_pos, axis=0)
+        tril = jnp.tril(jnp.ones((num_tokens, num_tokens), dtype=jnp.float32))
+        cs_raw = jnp.einsum(
+            "ij,jha->iha",
+            tril,
+            turns,
+            precision=jax.lax.Precision.HIGHEST,
+        )
+        has_prior = last_reset > 0
+        prior_idx = jnp.maximum(last_reset - 1, 0)
+        prior_val = cs_raw[prior_idx]
+        seg_turns = _frac(
+            jnp.where(has_prior[:, None, None], cs_raw - prior_val, cs_raw)
+        )
+        return _wrap_2pi(seg_turns * _TWO_PI)
+
+    block = _ANGLE_SCAN_BLOCK_SIZE
+    pad_len = (-num_tokens) % block
+    t_pad = num_tokens + pad_len
+    num_blocks = t_pad // block
+    if pad_len > 0:
+        padded_turns = jnp.pad(turns, ((0, pad_len), (0, 0), (0, 0)))
+        padded_reset = jnp.pad(is_seq_start, ((0, pad_len),), constant_values=False)
+    else:
+        padded_turns = turns
+        padded_reset = is_seq_start
+
+    blk_turns = padded_turns.reshape(num_blocks, block, num_heads, num_angles)
+    blk_reset = padded_reset.reshape(num_blocks, block)
+
+    pos = jnp.arange(block, dtype=jnp.int32)
+    reset_pos = jnp.where(blk_reset, pos[None, :], jnp.int32(-1))
+    last_reset = jax.lax.cummax(reset_pos, axis=1)
+    tril = jnp.tril(jnp.ones((block, block), dtype=jnp.float32))
+    cs_raw = jnp.einsum(
+        "ij,mjha->miha",
+        tril,
+        blk_turns,
+        precision=jax.lax.Precision.HIGHEST,
+    )
+    has_prior = last_reset > 0
+    prior_idx = jnp.maximum(last_reset - 1, 0)
+    prior_val = jnp.take_along_axis(cs_raw, prior_idx[:, :, None, None], axis=1)
+    local_seg = _frac(
+        jnp.where(has_prior[:, :, None, None], cs_raw - prior_val, cs_raw)
+    )
+
+    blk_end = local_seg[:, -1, :, :]
+    blk_has_reset = jnp.any(blk_reset, axis=1)
+    scanned_end, _ = jax.lax.associative_scan(
+        _seg_turn_combine, (blk_end, blk_has_reset), axis=0
+    )
+    carry_in = jnp.concatenate(
+        [jnp.zeros((1, num_heads, num_angles), dtype=jnp.float32), scanned_end[:-1]],
+        axis=0,
+    )
+    needs_carry = last_reset < 0
+    out_blk = jnp.where(
+        needs_carry[:, :, None, None],
+        _frac(local_seg + carry_in[:, None, :, :]),
+        local_seg,
+    )
+    out_turns = out_blk.reshape(t_pad, num_heads, num_angles)[:num_tokens]
+    return _wrap_2pi(out_turns * _TWO_PI)
+
+
 def _discretize_and_apply_rope(
     v: jax.Array,
     q_pre: jax.Array,
@@ -292,19 +395,7 @@ def _discretize_and_apply_rope(
     is_seq_start = token_indices == seq_start_for_token
 
     def _run_seg_scan(_: None) -> jax.Array:
-        def _seg_angle_combine(
-            left: tuple[jax.Array, jax.Array],
-            right: tuple[jax.Array, jax.Array],
-        ) -> tuple[jax.Array, jax.Array]:
-            a_l, r_l = left
-            a_r, r_r = right
-            combined_angle = jnp.where(r_r[:, None, None], a_r, _wrap_2pi(a_l + a_r))
-            return combined_angle, r_l | r_r
-
-        angles, _ = jax.lax.associative_scan(
-            _seg_angle_combine, (step_angles, is_seq_start), axis=0
-        )
-        return angles
+        return _segmented_angle_cumsum(step_angles, is_seq_start)
 
     if skip_angle_scan is None:
         angle_cumsum = _run_seg_scan(None)
@@ -748,8 +839,23 @@ def pack_ragged_ssd3_prefill(
     local_chunk = c_idx - chunk_start_loc[c_seq]
     is_active_c = c_idx < num_active_chunks
 
-    chunk_tok_start = jnp.where(
+    num_active_prefill_seqs = jnp.sum(active_prefill_seq.astype(jnp.int32))
+    is_single_prefill = num_active_prefill_seqs == 1
+    first_prefill_seq = jnp.argmax(active_prefill_seq)
+    single_start = jnp.where(
+        is_single_prefill, effective_qsl[first_prefill_seq], jnp.int32(0)
+    )
+    single_sub_shift = single_start % tok_align
+    single_aligned_start = single_start - single_sub_shift
+
+    chunk_tok_start_general = jnp.where(
         is_active_c, seq_pack_start[c_seq] + local_chunk * chunk_size, jnp.int32(0)
+    )
+    chunk_tok_start_single = jnp.where(
+        is_active_c, single_aligned_start + local_chunk * chunk_size, jnp.int32(0)
+    )
+    chunk_tok_start = jnp.where(
+        is_single_prefill, chunk_tok_start_single, chunk_tok_start_general
     )
     chunk_valid_len = jnp.where(
         is_active_c,
@@ -788,63 +894,167 @@ def pack_ragged_ssd3_prefill(
     tok_c = jnp.where(valid_prefill_tok, tok_c_raw, jnp.int32(max_chunks))
     tok_l = tok_in_seq % chunk_size
 
-    v_packed = (
-        jnp.zeros((H, t_pad, P), dtype=compute_dtype)
-        .at[:, pack_pos, :]
-        .set(jnp.swapaxes(v, 0, 1).astype(compute_dtype), mode="drop")
-    )
+    is_identity_pack = jnp.all(jnp.where(valid_prefill_tok, pack_pos == tok_idx, True))
+    use_contiguous_streams = is_single_prefill | is_identity_pack
+    stream_sub_shift = jnp.where(is_single_prefill, single_sub_shift, jnp.int32(0))
+    stream_pad_right = (t_pad - num_tokens) + (tok_align - 1)
 
     if is_mimo:
-        B_packed = (
-            jnp.zeros((H, t_pad, R, N), dtype=compute_dtype)
-            .at[:, pack_pos, :, :]
-            .set(jnp.swapaxes(k_rot, 0, 1).astype(compute_dtype), mode="drop")
-            .reshape(H, t_pad * R, N)
-        )
-        C_packed = (
-            jnp.zeros((H, t_pad, R, N), dtype=compute_dtype)
-            .at[:, pack_pos, :, :]
-            .set(jnp.swapaxes(q_rot, 0, 1).astype(compute_dtype), mode="drop")
-            .reshape(H, t_pad * R, N)
-        )
         assert z_raw is not None
         z_3d = z_raw.reshape(num_tokens, H, P)
-        z_packed: jax.Array | None = (
-            jnp.zeros((H, t_pad, P), dtype=compute_dtype)
-            .at[:, pack_pos, :]
-            .set(jnp.swapaxes(z_3d, 0, 1).astype(compute_dtype), mode="drop")
+
+        def _pack_mimo_contiguous(
+            _: None,
+        ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+            v_h = jnp.swapaxes(v, 0, 1).astype(compute_dtype)
+            v_ext = jnp.pad(v_h, ((0, 0), (0, stream_pad_right), (0, 0)))
+            v_p = jax.lax.dynamic_slice(v_ext, (0, stream_sub_shift, 0), (H, t_pad, P))
+
+            k_h = jnp.swapaxes(k_rot, 0, 1).astype(compute_dtype)
+            k_ext = jnp.pad(k_h, ((0, 0), (0, stream_pad_right), (0, 0), (0, 0)))
+            b_p = jax.lax.dynamic_slice(
+                k_ext, (0, stream_sub_shift, 0, 0), (H, t_pad, R, N)
+            ).reshape(H, t_pad * R, N)
+
+            q_h = jnp.swapaxes(q_rot, 0, 1).astype(compute_dtype)
+            q_ext = jnp.pad(q_h, ((0, 0), (0, stream_pad_right), (0, 0), (0, 0)))
+            c_p = jax.lax.dynamic_slice(
+                q_ext, (0, stream_sub_shift, 0, 0), (H, t_pad, R, N)
+            ).reshape(H, t_pad * R, N)
+
+            z_h = jnp.swapaxes(z_3d, 0, 1).astype(compute_dtype)
+            z_ext = jnp.pad(z_h, ((0, 0), (0, stream_pad_right), (0, 0)))
+            z_p = jax.lax.dynamic_slice(z_ext, (0, stream_sub_shift, 0), (H, t_pad, P))
+            return v_p, b_p, c_p, z_p
+
+        def _pack_mimo_scatter(
+            _: None,
+        ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+            v_p = (
+                jnp.zeros((H, t_pad, P), dtype=compute_dtype)
+                .at[:, pack_pos, :]
+                .set(jnp.swapaxes(v, 0, 1).astype(compute_dtype), mode="drop")
+            )
+            b_p = (
+                jnp.zeros((H, t_pad, R, N), dtype=compute_dtype)
+                .at[:, pack_pos, :, :]
+                .set(jnp.swapaxes(k_rot, 0, 1).astype(compute_dtype), mode="drop")
+                .reshape(H, t_pad * R, N)
+            )
+            c_p = (
+                jnp.zeros((H, t_pad, R, N), dtype=compute_dtype)
+                .at[:, pack_pos, :, :]
+                .set(jnp.swapaxes(q_rot, 0, 1).astype(compute_dtype), mode="drop")
+                .reshape(H, t_pad * R, N)
+            )
+            z_p = (
+                jnp.zeros((H, t_pad, P), dtype=compute_dtype)
+                .at[:, pack_pos, :]
+                .set(jnp.swapaxes(z_3d, 0, 1).astype(compute_dtype), mode="drop")
+            )
+            return v_p, b_p, c_p, z_p
+
+        v_packed, B_packed, C_packed, z_packed_arr = jax.lax.cond(
+            use_contiguous_streams,
+            _pack_mimo_contiguous,
+            _pack_mimo_scatter,
+            operand=None,
         )
+        z_packed: jax.Array | None = z_packed_arr
     else:
-        B_packed = (
-            jnp.zeros((H, t_pad, N), dtype=compute_dtype)
-            .at[:, pack_pos, :]
-            .set(jnp.swapaxes(k_rot, 0, 1).astype(compute_dtype), mode="drop")
-        )
-        C_packed = (
-            jnp.zeros((H, t_pad, N), dtype=compute_dtype)
-            .at[:, pack_pos, :]
-            .set(jnp.swapaxes(q_rot, 0, 1).astype(compute_dtype), mode="drop")
+
+        def _pack_siso_contiguous(
+            _: None,
+        ) -> tuple[jax.Array, jax.Array, jax.Array]:
+            v_h = jnp.swapaxes(v, 0, 1).astype(compute_dtype)
+            v_ext = jnp.pad(v_h, ((0, 0), (0, stream_pad_right), (0, 0)))
+            v_p = jax.lax.dynamic_slice(v_ext, (0, stream_sub_shift, 0), (H, t_pad, P))
+
+            k_h = jnp.swapaxes(k_rot, 0, 1).astype(compute_dtype)
+            k_ext = jnp.pad(k_h, ((0, 0), (0, stream_pad_right), (0, 0)))
+            b_p = jax.lax.dynamic_slice(k_ext, (0, stream_sub_shift, 0), (H, t_pad, N))
+
+            q_h = jnp.swapaxes(q_rot, 0, 1).astype(compute_dtype)
+            q_ext = jnp.pad(q_h, ((0, 0), (0, stream_pad_right), (0, 0)))
+            c_p = jax.lax.dynamic_slice(q_ext, (0, stream_sub_shift, 0), (H, t_pad, N))
+            return v_p, b_p, c_p
+
+        def _pack_siso_scatter(
+            _: None,
+        ) -> tuple[jax.Array, jax.Array, jax.Array]:
+            v_p = (
+                jnp.zeros((H, t_pad, P), dtype=compute_dtype)
+                .at[:, pack_pos, :]
+                .set(jnp.swapaxes(v, 0, 1).astype(compute_dtype), mode="drop")
+            )
+            b_p = (
+                jnp.zeros((H, t_pad, N), dtype=compute_dtype)
+                .at[:, pack_pos, :]
+                .set(jnp.swapaxes(k_rot, 0, 1).astype(compute_dtype), mode="drop")
+            )
+            c_p = (
+                jnp.zeros((H, t_pad, N), dtype=compute_dtype)
+                .at[:, pack_pos, :]
+                .set(jnp.swapaxes(q_rot, 0, 1).astype(compute_dtype), mode="drop")
+            )
+            return v_p, b_p, c_p
+
+        v_packed, B_packed, C_packed = jax.lax.cond(
+            use_contiguous_streams,
+            _pack_siso_contiguous,
+            _pack_siso_scatter,
+            operand=None,
         )
         z_packed = None
 
     # Pack per-chunk scalars with 0.0 on padded tail positions; the kernel also
     # zero-masks stream tensors beyond `chunk_valid_len` before contractions so
     # adjacent sequences in the same DMA window cannot poison valid rows.
-    adt_q = (
-        jnp.zeros((max_chunks, H, chunk_size), dtype=jnp.float32)
-        .at[tok_c, :, tok_l]
-        .set(adt.astype(jnp.float32), mode="drop")
-    )
-    w_q = (
-        jnp.zeros((max_chunks, H, chunk_size), dtype=jnp.float32)
-        .at[tok_c, :, tok_l]
-        .set(w.astype(jnp.float32), mode="drop")
-    )
-    gamma_q = (
-        jnp.zeros((max_chunks, H, chunk_size), dtype=jnp.float32)
-        .at[tok_c, :, tok_l]
-        .set(gamma.astype(jnp.float32), mode="drop")
-    )
+    def _pack_scalars_scatter(
+        _: None,
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        return (
+            jnp.zeros((max_chunks, H, chunk_size), dtype=jnp.float32)
+            .at[tok_c, :, tok_l]
+            .set(adt.astype(jnp.float32), mode="drop"),
+            jnp.zeros((max_chunks, H, chunk_size), dtype=jnp.float32)
+            .at[tok_c, :, tok_l]
+            .set(w.astype(jnp.float32), mode="drop"),
+            jnp.zeros((max_chunks, H, chunk_size), dtype=jnp.float32)
+            .at[tok_c, :, tok_l]
+            .set(gamma.astype(jnp.float32), mode="drop"),
+        )
+
+    if num_tokens >= chunk_size and num_tokens % chunk_size == 0:
+        n_tok_chunks = num_tokens // chunk_size
+        chunk_pad_tail = max_chunks - n_tok_chunks
+
+        def _pack_one_scalar_contiguous(arr: jax.Array) -> jax.Array:
+            masked = jnp.where(valid_prefill_tok[:, None], arr.astype(jnp.float32), 0.0)
+            ext = jnp.pad(masked, ((0, num_tokens), (0, 0)))
+            shifted = jax.lax.dynamic_slice(ext, (single_start, 0), (num_tokens, H))
+            chunked = shifted.reshape(n_tok_chunks, chunk_size, H).transpose(0, 2, 1)
+            if chunk_pad_tail > 0:
+                return jnp.pad(chunked, ((0, chunk_pad_tail), (0, 0), (0, 0)))
+            return chunked
+
+        def _pack_scalars_contiguous(
+            _: None,
+        ) -> tuple[jax.Array, jax.Array, jax.Array]:
+            return (
+                _pack_one_scalar_contiguous(adt),
+                _pack_one_scalar_contiguous(w),
+                _pack_one_scalar_contiguous(gamma),
+            )
+
+        adt_q, w_q, gamma_q = jax.lax.cond(
+            is_single_prefill,
+            _pack_scalars_contiguous,
+            _pack_scalars_scatter,
+            operand=None,
+        )
+    else:
+        adt_q, w_q, gamma_q = _pack_scalars_scatter(None)
 
     if is_mimo and R > 1:
         adt_z = jnp.zeros((max_chunks, H, chunk_size, R - 1), dtype=jnp.float32)
@@ -1142,13 +1352,54 @@ def _run_fused_ssd3_mixer3(
             interpret=interpret,
         )
 
-        safe_c = jnp.where(packed.valid_prefill_tok, packed.tok_c, jnp.int32(0))
-        safe_l = jnp.where(packed.valid_prefill_tok, packed.tok_l, jnp.int32(0))
-        Y_prefill = jnp.where(
-            packed.valid_prefill_tok[:, None, None],
-            Y_out_chunks[safe_c, :, safe_l, :].astype(output_dtype),
-            jnp.zeros((), dtype=output_dtype),
-        )
+        def _unpack_gather(y_chunks: jax.Array) -> jax.Array:
+            safe_c = jnp.where(packed.valid_prefill_tok, packed.tok_c, jnp.int32(0))
+            safe_l = jnp.where(packed.valid_prefill_tok, packed.tok_l, jnp.int32(0))
+            return jnp.where(
+                packed.valid_prefill_tok[:, None, None],
+                y_chunks[safe_c, :, safe_l, :].astype(output_dtype),
+                jnp.zeros((), dtype=output_dtype),
+            )
+
+        if num_tokens >= chunk_size and num_tokens % chunk_size == 0:
+            n_tok_chunks = num_tokens // chunk_size
+            is_single_prefill = (
+                jnp.sum(packed.active_prefill_seq.astype(jnp.int32)) == 1
+            )
+            first_prefill_seq = jnp.argmax(packed.active_prefill_seq)
+            single_start = jnp.where(
+                is_single_prefill,
+                meta.effective_query_start_loc[first_prefill_seq],
+                jnp.int32(0),
+            )
+
+            def _unpack_contiguous(y_chunks: jax.Array) -> jax.Array:
+                y_flat = (
+                    y_chunks[:n_tok_chunks]
+                    .transpose(0, 2, 1, 3)
+                    .reshape(num_tokens, num_heads, head_dim)
+                    .astype(output_dtype)
+                )
+                y_ext = jnp.pad(y_flat, ((num_tokens, 0), (0, 0), (0, 0)))
+                y_shifted = jax.lax.dynamic_slice(
+                    y_ext,
+                    (num_tokens - single_start, 0, 0),
+                    (num_tokens, num_heads, head_dim),
+                )
+                return jnp.where(
+                    packed.valid_prefill_tok[:, None, None],
+                    y_shifted,
+                    jnp.zeros((), dtype=output_dtype),
+                )
+
+            Y_prefill = jax.lax.cond(
+                is_single_prefill,
+                _unpack_contiguous,
+                _unpack_gather,
+                operand=Y_out_chunks,
+            )
+        else:
+            Y_prefill = _unpack_gather(Y_out_chunks)
         Y_merged = Y_prefill.at[decode_tok_indices].set(Y_1tok_final, mode="drop")
         return Y_merged.reshape(num_tokens, local_intermediate), rec_out
 
