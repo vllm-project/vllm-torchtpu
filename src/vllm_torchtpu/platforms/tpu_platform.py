@@ -180,7 +180,7 @@ TPU_8I_MULTIHOST_TOPOLOGY_MAP = {
 _TPU_2D_TORUS_GENERATIONS = ("v5e", "v6e")
 
 # 3D Torus generations that expose two devices per chip. The device name
-# surfaces as "TPU v7" from get_tpu_device_name() and as "TPU7x" from the
+# surfaces as "TPU v7" from torch.tpu.get_device_name() and as "TPU7x" from the
 # device-kind path, so both spellings have to match.
 _TPU_DUAL_DEVICE_GENERATIONS = ("v7", "tpu7x")
 
@@ -1049,6 +1049,9 @@ class TpuPlatform(Platform):
     @classmethod
     def _get_tpu_topology(cls, world_size: int) -> str:
         """Return the torch_tpu-reported topology for the requested world size."""
+        # TODO: Drop the private `hardware` import once a topology query public
+        # API is available or when `_prepare_singlehost_tpu_env()` switches to
+        # `torch.tpu.distributed.set_tpu_launch_env(nproc_per_node=...)`.
         topology = hardware.get_tpu_topology(world_size)
         if topology is None:
             raise ValueError("No TPU devices found.")
@@ -1102,7 +1105,9 @@ class TpuPlatform(Platform):
 
     @classmethod
     def get_device_name(cls, device_id: int = 0) -> str:
-        return hardware.get_tpu_device_name()
+        from torch.tpu import get_device_name
+
+        return get_device_name() or ""
 
     @classmethod
     def fp8_dtype(cls) -> torch.dtype:
@@ -1279,6 +1284,7 @@ class TpuPlatform(Platform):
         for key in (
             additional_config_sections.DENSE_SEQUENCE_PARALLEL_KEY,
             additional_config_sections.FUSED_RMSNORM_FP8_KEY,
+            additional_config_sections.FUSED_GATED_MLP_FP8_KEY,
             additional_config_sections.SEQUENCE_PARALLEL_PREFILL_KEY,
             additional_config_sections.SEQUENCE_PARALLEL_VISION_KEY,
             additional_config_sections.MOE_REMOTE_SCATTER_KEY,
@@ -1323,6 +1329,16 @@ class TpuPlatform(Platform):
                 "Pathways is not supported by vllm-torchtpu. "
                 "Unset VLLM_TPU_USING_PATHWAYS."
             )
+        cache_dtype = vllm_config.cache_config.cache_dtype
+        if isinstance(cache_dtype, str) and cache_dtype.lower().strip().startswith(
+            "turboquant_"
+        ):
+            from vllm_torchtpu.layers.adapter.turboquant_config import (
+                check_turboquant_sparse_mla_config,
+            )
+
+            check_turboquant_sparse_mla_config(vllm_config)
+
         parallel_config = vllm_config.parallel_config
         scheduler_config = vllm_config.scheduler_config
         # TPU's page geometry and block-size selection depend on layout while
@@ -2002,13 +2018,28 @@ class TpuPlatform(Platform):
 
     @classmethod
     def register_custom_kv_cache_specs(cls, vllm_config: VllmConfig) -> None:
-        # Unconditional: the manager is only used for the specs the runner
-        # emits where it owns the GDN/KDA state slots (core/runner_slot_mamba.py).
+        # Unconditional: the managers are only used for the specs the runner
+        # emits where it owns the GDN/KDA state slots (core/runner_slot_mamba.py)
+        # or retains Mamba checkpoints (core/mamba_checkpoint_retention.py).
+        from vllm_torchtpu.core.mamba_checkpoint_retention import (
+            register_retained_checkpoint_mamba_spec,
+        )
         from vllm_torchtpu.core.runner_slot_mamba import (
             register_runner_slot_mamba_spec,
         )
 
         register_runner_slot_mamba_spec()
+        register_retained_checkpoint_mamba_spec()
+
+    @classmethod
+    def get_kv_cache_config_builder_cls(cls, vllm_config: VllmConfig) -> str:
+        # TODO(https://github.com/vllm-project/vllm/issues/54106): Remove once
+        # upstream vLLM supports configurable GCD uniform-page group sizing.
+        from vllm_torchtpu import model_features
+
+        if model_features.current().kv_cache_group_size_rule == "gcd":
+            return "vllm_torchtpu.runner.kv_group_size.TpuKVCacheConfigBuilder"
+        return super().get_kv_cache_config_builder_cls(vllm_config)
 
 
 def _get_exponential_token_paddings(

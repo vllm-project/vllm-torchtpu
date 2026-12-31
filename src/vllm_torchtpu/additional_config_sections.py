@@ -67,6 +67,15 @@ DENSE_SP_HIER_RS_KEY = "tpu_dense_sp_hier_rs"
 # additional_config_flags.additional_config_bool by platforms/tpu_platform.py
 # and telemetry/placement_hook.py.
 EMIT_PLACEMENT_KEY = "tpu_emit_placement"
+# Opt-in fused Pallas gated-MLP activation + dynamic FP8 quantization ahead of
+# per-channel or per-tensor FP8 down_proj on TPU v7x (Gemma 4). Off by default:
+# the fused kernel is not bit-identical to the unfused path.
+# TODO(#5221): flip the default on TPU v7x once throughput, HBM, and eval
+# parity are validated across supported Gemma 4 TP configs and nightly CI is
+# clean, or remove this key once FP8 MLP fusion paths are consolidated.
+# Read with additional_config_flags.additional_config_bool by
+# platforms/tpu_platform.py, models/gemma4/patch.py and runner/tpu_runner.py.
+FUSED_GATED_MLP_FP8_KEY = "tpu_fused_gated_mlp_fp8"
 # Opt-in pre-MLP fused RMSNorm + dynamic FP8 quantization ahead of gate_up_proj
 # (wired for dense per-channel or per-tensor FP8 Gemma 4 on TPU v7x). Off by
 # default: the fused kernel is not bit-identical to the unfused path.
@@ -193,6 +202,7 @@ KNOWN_SECTIONS: frozenset[str] = frozenset(
         DENSE_SEQUENCE_PARALLEL_KEY,
         DENSE_SP_HIER_RS_KEY,
         EMIT_PLACEMENT_KEY,
+        FUSED_GATED_MLP_FP8_KEY,
         FUSED_RMSNORM_FP8_KEY,
         MOE_PACKED_DISPATCH_KEY,
         MOE_REMOTE_SCATTER_KEY,

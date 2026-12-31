@@ -13,7 +13,7 @@ At startup, `vllm-torchtpu` reports set environment variables that neither vLLM 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `VLLM_XLA_CACHE_PATH` | `~/.cache/vllm/xla_cache` | Directory path (or `gs://` URI) for persistent XLA/PJRT compilation cache artifacts. See [Compilation Cache](../user_guide/compilation_cache.md). |
-| `TORCH_TPU_TIER2_COMPILATION_CACHE` | `""` (`"default"` when `world_size > 1`; `"tpu_tier2_cache"` when Tier-3 is set) | Shared-memory (`/dev/shm`) PJRT executable cache name across ranks on a host, or `"disabled"` to turn off both Tier-2 and Tier-3. Disabled by default when `world_size == 1` and `TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT` is unset. See [Compilation Cache](../user_guide/compilation_cache.md). |
+| `TORCH_TPU_TIER2_COMPILATION_CACHE` | `""` (`"default"` when `world_size > 1` or when the Tier-3 root is set) | Shared-memory (`/dev/shm`) PJRT executable cache name across ranks on a host, or `"disabled"` to turn off both Tier-2 and Tier-3. Disabled by default when `world_size == 1` and `TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT` is unset. See [Compilation Cache](../user_guide/compilation_cache.md). |
 | `TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT` | `""` | Persistent on-disk directory for native C++ PJRT compiled executables (`.bin`), requiring Tier-2 to stay enabled. See [Compilation Cache](../user_guide/compilation_cache.md). |
 | `VLLM_XLA_CHECK_RECOMPILATION` | `False` | Logs or raises when an unexpected XLA graph recompilation occurs after warmup. |
 | `TPU_PARALLEL_PRECOMPILE` | `False` | Enables parallel compilation during model warmup. |
@@ -23,7 +23,7 @@ At startup, `vllm-torchtpu` reports set environment variables that neither vLLM 
 | `VLLM_TPU_RELOAD_COMPILED_EXECUTABLE` | `False` | Opt-in workaround releasing and reloading each newly compiled `TpuCompilerAdaptor` executable to free compile-only host DRAM (on 8-chip `tpu7x` `Qwen3.5-397B-A17B-FP8` `PCP=8` Prefill with Tier-2 off: `224.8 -> 210.8 GiB` steady-state `Pss_Anon`, `531 -> 540 s` cold compile; `DP=8` Decode with Tier-2 off: `276.6 -> 262.9 GiB`, `421 -> 425 s`; `TP=2, DP=4, EP=8, MTP=3` with Tier-2 on: `55.2 -> 53.2 GiB`, `627 -> 638 s`). Costs `>= 1 s` `EvictAll` wait plus one reload per new bucket; evicted eager programs reload on next use (possibly a serving step) or recompile if Tier-2/Tier-3 are off, and `VLLM_XLA_CHECK_RECOMPILATION` both resets its watermark and reports those reloads (`read_count=1`) as new graphs. See [Compilation Cache](../user_guide/compilation_cache.md). |
 | `TPU_MULTIHOST_BACKEND` | `""` (`mp` default, or `"ray"`) | Selects the multi-host execution backend (`"ray"` uses `RayDistributedExecutorV2`; unset uses native multiprocessing `mp`). See [Multi-Host Serving](../user_guide/multihost.md). |
 | `TORCH_TPU_BASE_PORT` | `8070` | Base TCP port for `torch_tpu` worker slice-builder communication. |
-| `TORCH_TPU_SLICEBUILDER_ADDRESSES` | `""` | Normally derived by `vllm-torchtpu` (from slice hosts and `TORCH_TPU_BASE_PORT` on multi-host Ray/`mp`, or picked `localhost:<port>` entries on single-host `mp`). When pre-set on the `RayDistributedExecutorV2` driver, takes precedence over derived slicebuilder addresses, skips IPv6 slicebuilder hostname resolution and DNS validation, and requires one non-empty comma-separated entry per TPU device in the slice. |
+| `TORCH_TPU_SLICEBUILDER_ADDRESSES` | `""` | Normally derived by `vllm-torchtpu` (from slice hosts and `TORCH_TPU_BASE_PORT` on multi-host Ray/`mp`, or picked `localhost:<port>` entries on single-host `mp`). When pre-set on the `RayDistributedExecutorV2` driver, takes precedence over derived slicebuilder addresses, skips IPv6 slicebuilder hostname resolution and DNS validation, and requires one non-empty comma-separated entry per TPU device in the slice. On single-slice multi-host `mp` (`prepare_mp_multihost_env`) and multi-host DP without Ray (`prepare_mp_multihost_dp_env`), a pre-set non-empty `TORCH_TPU_SLICEBUILDER_ADDRESSES` likewise skips IPv6 slicebuilder hostname resolution and DNS validation, is validated for one non-empty entry per TPU device, and is preserved instead of overwritten; every host must export the same value (compared at the `TCPStore` rendezvous, failing startup on any mismatch or if only a subset of hosts set it). |
 | `TORCH_TPU_MP_RENDEZVOUS_PORT` | `None` | Optional explicit TCP port for multi-host `mp` `TCPStore` rendezvous. |
 | `TPU_ACCELERATOR_TYPE` | `None` | Explicit accelerator type override (e.g., `"tpu7x"`, `"v6e-8"`) when running offline compilation or CPU tests. `run_eval_flow.sh` also reads the chip from it to pick the perf baselines (`baselines/perf/<chip>/`). |
 | `TPU_LIBRARY_PATH` | `None` | `libtpu.so` loaded by the TPU runtime. `import libtpu` sets it to the pip package's own library. A custom path (any other file) takes precedence over an installed `libtpu` package: a fingerprint of that file replaces the package version in the compile and Raiden layout cache keys, and the minimum libtpu version check is skipped. |
@@ -161,6 +161,10 @@ A model directory can turn `tpu_cpu_pinning` on by default for its architectures
 | `TPU_MOE_REQUANT_CHUNK_BYTES` | `1073741824` (1 GiB) | Float32 bytes one load-time MoE requantization chunk materializes on the device. Must be > 0. Lower it if requantization runs out of device memory after loading. |
 | `VLLM_TPU_MXFP4_DEVICE_DEQUANT` | `True` | Performs MXFP4 weight dequantization on TPU device during load rather than on CPU. |
 
+### Fused gated-MLP FP8 (`additional_config`)
+
+`--additional-config '{"tpu_fused_gated_mlp_fp8": true}'` (default `false`), Gemma 4 (`model_type="gemma4_text"`) on TPU v7x only, fuses gated-MLP activation (`GeluAndMul(approximate="tanh")` / `SiluAndMul`) with dynamic per-row FP8 activation quantization in one Pallas kernel ahead of per-channel or per-tensor FP8 `down_proj` for padded buckets of at least 128 rows (`> TPU_FP8_LINEAR_W8A16_MAX_ROWS`). A non-bool value fails at startup. Block-scaled FP8 weights, non-FP8 weights, unflipped weights, LoRA (`lora_config` or LoRA-wrapped `down_proj`), `VLLM_BATCH_INVARIANT=1`, non-Gemma 4 models, and non-v7x chips log a warning and stay unfused; speculative drafters stay unfused. With `tpu_dense_sequence_parallel`, `gemma4_patch._mlp_partial_sum` bypasses the patched forward on SP buckets while non-SP buckets still fuse. Output is close to, but not bit-identical with, the unfused path (including across the `M=128` threshold). Off by default pending full TP/DP evals and nightly CI validation (#5221).
+
 ### Dense sequence parallelism
 
 `--additional-config '{"tpu_dense_sequence_parallel": true}'` (default `false`) enables sequence parallelism for dense tensor-parallel decoder layers (the dense counterpart of `TPU_MOE_SEQUENCE_PARALLEL`), wired for dense Gemma 4 with per-channel or per-tensor FP8 linears. On padded buckets with `>= 128` tokens per TP rank (`>= 1024` at `TP=8`), row-parallel outputs are reduce-scattered along tokens, norms and dynamic FP8 row quantization run on each rank's token shard, and 1-byte FP8 rows plus `float32` row scales are all-gathered into the next linear. A non-bool value fails at startup; startup also rejects `TP=1`, pipeline parallelism, context parallelism (`PCP` / `DCP`), LoRA, and any speculative decoding method other than `ngram`. Non-Gemma 4 models log a warning and ignore the setting. Off by default until KV-shared, MoE, PLE, and unquantized Gemma 4 variants are supported.
@@ -228,13 +232,13 @@ Both are off by default; set both (`--additional-config '{"tpu_moe_topk_weights_
 
 ### In-graph RoPE
 
-`--additional-config '{"tpu_rope_in_graph": false}'` opts out of in-graph RoPE (default `true`, which computes rotary `cos`/`sin` in-graph from positions instead of indexing a precomputed `[max_position, rotary_dim]` HBM table). Earlier versions default to `false`. A non-bool value fails at startup.
+`--additional-config '{"tpu_rope_in_graph": true}'` (default `false`) computes rotary `cos`/`sin` in-graph from positions instead of indexing a precomputed `[max_position, rotary_dim]` HBM table. A non-bool value fails at startup.
 
-On the default path, `Phi3LongRoPEScaledRotaryEmbedding` builds a table at load time before the post-load Tier-2 sweep. Non-power-of-two `LinearScalingRotaryEmbedding`, unmapped `mrope_section` M-RoPE configs, and out-of-scope rotary classes (`FourierRotaryEmbedding`, `Llama4VisionRotaryEmbedding`, `DualChunkRotaryEmbedding`) fall back to the precomputed table.
+With it on, `Phi3LongRoPEScaledRotaryEmbedding` builds a table at load time before the post-load Tier-2 sweep. Non-power-of-two `LinearScalingRotaryEmbedding`, unmapped `mrope_section` M-RoPE configs, and out-of-scope rotary classes (`FourierRotaryEmbedding`, `Llama4VisionRotaryEmbedding`, `DualChunkRotaryEmbedding`) fall back to the precomputed table.
 
-TPU compile cache keys hash the resolved boolean (`rope_in_graph`) in `compute_tpu_compilation_hash`. Adding it invalidates every compile cache built before this change (including ones with an explicit `"tpu_rope_in_graph": true`); afterwards, an omitted key and an explicit `true` share one cache.
+TPU compile cache keys hash the resolved boolean (`rope_in_graph`) in `compute_tpu_compilation_hash`, so an omitted key and an explicit `false` share one cache.
 
-The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated before the KV cache stores it. Instances that exchange KV pages (disaggregated prefill/decode, KV transfer) must therefore use the same value, and the Raiden layout fingerprint includes the switch so prefill and decode peers must be upgraded together. The Raiden offload namespace is salted when in-graph RoPE is on, so instances that share a global registry or a storage tier never load pages stored in the other mode; offload caches written with the table are not reused after the default changes.
+The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated before the KV cache stores it. Instances that exchange KV pages (disaggregated prefill/decode, KV transfer) must therefore use the same value, and the Raiden layout fingerprint includes the switch so peers with different values fail closed at plan time. The Raiden offload namespace is salted when in-graph RoPE is on, so instances that share a global registry or a storage tier never load pages stored in the other mode. Versions that defaulted to `true` stored in-graph pages: set the key explicitly to keep peers and offload caches matching across an upgrade.
 
 ---
 
@@ -306,16 +310,43 @@ vocabulary-parallel LM-head sampling (off by default, `"off"`):
     scaling and probabilities are `float32` on this path, so on a `bfloat16`
     head the kept set can differ from full-logits sampling, which scales and
     normalizes in `bfloat16`.
+  - Speculative decoding verification (`runner/candidate_sampling.py`): with
+    speculative decoding, the non-greedy chunks `"all"` serves are the verify
+    chunks of steps whose requests are all greedy or keep `1 <= top_k <= 100`
+    (with or without `top_p`); other chunks sample the full logits. Each rank
+    takes the `k` largest logits of every row of its shard, `k = 64` when the
+    step's sampled requests all keep `top_k <= 48`, else `k = 128`, and the
+    `k` largest of all ranks' are sampled with one uniform per candidate;
+    warmup compiles both widths. With TP alone, or data parallelism without
+    EP (each engine its own world), the ranks all-gather those candidates
+    instead of the full logits; under EP-lockstep data parallelism they keep
+    the full logits' all-gather and each rank takes every shard's candidates
+    from it. A step with a row whose candidates may miss a
+    kept token (ties at the cutoff) samples the gathered vocabulary inside the
+    same program, so the distributions are full-logits sampling's; the random
+    draws differ. Steps with logprobs (`logprobs=0` included) or trace replay
+    also keep the full logits, and so do steps with `min_tokens` except under
+    EP-lockstep data parallelism (the gathered logits take its stop-token
+    mask). It stays off (one warning at load names the reason) with
+    pipeline, prefill or decode context parallelism, vocab shards narrower
+    than 128 chunks of 16 columns or an empty last shard, a logits processor
+    whose vocabulary differs from the head's, non-`bfloat16` logits,
+    `"draft_sample_method": "probabilistic"`, or model hooks that compute or
+    sample their verify chunks. Every 200 non-greedy speculative steps the
+    runner logs how many sampled 64 candidates, 128 candidates and the full
+    logits; at `DEBUG`, also how many verify chunks fell back to the
+    vocabulary inside the program.
 
-Non-greedy steps that request `logprobs=0` (the sampled token's logprob and
-rank) stay on this path: each rank reduces its shard to the token's logit, a
-`logsumexp`, and a rank count. All-greedy steps with `logprobs=0`, and steps
-with `logprobs > 0`, `logprob_token_ids`, structured outputs, `min_tokens`,
-`repetition_penalty`, or `thinking_token_budget`, fall back to full logits.
-Ineligible model/parallelism configs (`TP == 1`, speculative decoding, LoRA LM
-heads, `TPU_DP_VOCAB_PARALLEL`, EP lockstep, added vocab, an LM head vocabulary
-other than the logits', or custom `compute_logits`) log one warning at load and
-fall back to full logits.
+Without speculative decoding, non-greedy steps that request `logprobs=0` (the
+sampled token's logprob and rank) stay on this path: each rank reduces its
+shard to the token's logit, a `logsumexp`, and a rank count. All-greedy steps
+with `logprobs=0`, and steps with `logprobs > 0`, `logprob_token_ids`,
+structured outputs, `min_tokens`, `repetition_penalty`, or
+`thinking_token_budget`, fall back to full logits. Ineligible model/parallelism
+configs (`TP == 1`, LoRA LM heads, `TPU_DP_VOCAB_PARALLEL`, EP lockstep
+outside speculative verification, added vocab, an LM head vocabulary other
+than the logits', or custom `compute_logits`) log one warning at load and fall
+back to full logits.
 
 ---
 
