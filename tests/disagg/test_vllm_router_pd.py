@@ -234,12 +234,21 @@ def _running_pd_router(
     with open(log_path, "w") as log:
         router = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
     base = f"http://127.0.0.1:{port}"
+
+    def _log_tail() -> str:
+        try:
+            with open(log_path, errors="replace") as f:
+                return f.read()[-2000:]
+        except OSError as exc:
+            return f"<unreadable: {exc}>"
+
     try:
         deadline = time.time() + 60
         while True:
             if router.poll() is not None:
                 pytest.fail(
-                    f"vllm-router exited with {router.returncode}; log: {log_path}"
+                    f"vllm-router exited with {router.returncode}; "
+                    f"log: {log_path}\n{_log_tail()}"
                 )
             try:
                 with urllib.request.urlopen(f"{base}/health", timeout=5) as r:
@@ -248,7 +257,9 @@ def _running_pd_router(
             except (urllib.error.URLError, OSError):
                 pass
             if time.time() > deadline:
-                pytest.fail(f"vllm-router not healthy after 60s; log: {log_path}")
+                pytest.fail(
+                    f"vllm-router not healthy after 60s; log: {log_path}\n{_log_tail()}"
+                )
             time.sleep(0.5)
         yield base
     finally:
@@ -261,11 +272,16 @@ def _running_pd_router(
             engine.close()
 
 
-def _post_chat_stream(base: str, payload: dict) -> list[str]:
+def _post_chat_stream(
+    base: str, payload: dict, extra_headers: dict[str, str] | None = None
+) -> list[str]:
+    headers = {"Content-Type": "application/json"}
+    if extra_headers:
+        headers.update(extra_headers)
     req = urllib.request.Request(
         f"{base}/v1/chat/completions",
         data=json.dumps(payload).encode(),
-        headers={"Content-Type": "application/json"},
+        headers=headers,
     )
     lines: list[str] = []
     with urllib.request.urlopen(req, timeout=30) as response:
@@ -413,8 +429,7 @@ def test_router_2p2d_program_scheduling_scrapes_metrics_and_avoids_saturated_dec
             "metrics_interval_seconds": 0.05,
             "token_capacity_per_dp_rank": 100000,
             "enable_batch_gain_admission": False,
-            "capacity_first_binding": True,
-            "binding_strategy": "kv_aware",
+            "binding_strategy": "cache_aware",
         }
     )
     with _running_pd_router(
@@ -457,3 +472,52 @@ def test_router_2p2d_program_scheduling_scrapes_metrics_and_avoids_saturated_dec
         assert sum(len(p.requests) for p in prefills) == 1
         assert len(d_idle.requests) == 1
         assert len(d_busy.requests) == 0
+
+
+def test_router_2p2d_prefill_session_affinity_pins_without_render():
+    prefills = [_StubEngine("prefill"), _StubEngine("prefill")]
+    decodes = [_StubEngine("decode"), _StubEngine("decode")]
+    with _running_pd_router(
+        prefills,
+        decodes,
+        [
+            "--prefill-policy",
+            "least_load",
+            "--prefill-session-affinity",
+            "hard",
+            "--decode-policy",
+            "least_load",
+            "--decode-session-affinity",
+            "off",
+            "--disable-retries",
+        ],  # fmt: skip
+    ) as base:
+        opener = [{"role": "user", "content": "First turn in session."}]
+        _post_chat_stream(
+            base,
+            {"model": "m", "messages": opener, "max_tokens": 32, "stream": True},
+            extra_headers={"x-session-id": "sess-1"},
+        )
+        p_hits = [i for i, p in enumerate(prefills) if p.requests]
+        assert len(p_hits) == 1
+        first_prefill = p_hits[0]
+
+        _post_chat_stream(
+            base,
+            {
+                "model": "m",
+                "messages": [
+                    *opener,
+                    {"role": "assistant", "content": "Reply."},
+                    {"role": "user", "content": "Second turn in session."},
+                ],
+                "max_tokens": 32,
+                "stream": True,
+            },
+            extra_headers={"x-session-id": "sess-1"},
+        )
+
+        assert len(prefills[first_prefill].requests) == 2
+        assert sum(len(p.requests) for p in prefills) == 2
+        assert sum(len(d.requests) for d in decodes) == 2
+        assert sum(len(p.render_requests) for p in prefills) == 0
