@@ -24,6 +24,7 @@ from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.experimental.adaptive_fused_moe import host, layer
 from vllm_torchtpu.kernels.fused_moe.v2 import kernel as v2_kernel
+from vllm_torchtpu.kernels.fused_moe.v2 import layer as v2_layer
 
 
 @pytest.mark.parametrize(
@@ -121,7 +122,7 @@ def test_adaptive_combine_arrivals_dispatches_on_smem_budget(monkeypatch):
                 f"build_combine_kernel should not be called when over SMEM: {kwargs}"
             )
 
-        monkeypatch.setattr(layer, "build_combine_kernel", _fail_if_built)
+        monkeypatch.setattr(v2_layer, "build_combine_kernel", _fail_if_built)
         got = layer._combine_arrivals(*args)
         assert got.shape == (t_local, hidden)
         assert got.dtype == jnp.bfloat16
@@ -142,7 +143,7 @@ def test_adaptive_combine_arrivals_dispatches_on_smem_budget(monkeypatch):
             recorded["kwargs"] = kwargs
             return lambda arrivals, coef, rows: sentinel
 
-        monkeypatch.setattr(layer, "build_combine_kernel", _fake_builder)
+        monkeypatch.setattr(v2_layer, "build_combine_kernel", _fake_builder)
         assert layer._combine_arrivals(*args) is sentinel
         assert recorded["kwargs"] == {
             "t_local": t_local,
@@ -152,3 +153,66 @@ def test_adaptive_combine_arrivals_dispatches_on_smem_budget(monkeypatch):
             "wire_dtype": jnp.float32,
             "out_dtype": jnp.bfloat16,
         }
+
+
+def test_adaptive_combine_arrivals_passes_its_row_bytes_to_the_gate(monkeypatch):
+    """Over SMEM with windows that fit, adaptive_fused_moe._combine_arrivals
+    streams the tables only once its rows are COMBINE_WINDOW_MIN_ROW_BYTES
+    long."""
+    t_local, topk, lane_blocks, lanes, tile_m = 512, 10, 4, 128, 128
+    hidden = lane_blocks * lanes
+    # bf16 rows of 1024 bytes: unlike hidden and t_local (512), and unlike
+    # the 2048 bytes hidden would give at the f32 item size of `coef` or of
+    # the output.
+    row_bytes = hidden * 2
+    # 40960 bytes of tables against a 20480-byte budget, which the four
+    # windows of a step's 640 entries just fit.
+    assert v2_kernel.combine_prefetch_bytes(t_local, topk) == 40960
+    smem = types.SimpleNamespace(
+        smem_capacity_bytes=v2_kernel.host.SMEM_HEADROOM_BYTES + 20480
+    )
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda: smem)
+    assert not v2_kernel.combine_tables_fit(t_local, topk)
+    assert v2_kernel.combine_windows_fit(t_local, topk)
+
+    rng = np.random.default_rng(11)
+    recv_rows = 64
+    with jax.default_device(jax.devices("cpu")[0]):
+        args = (
+            jnp.asarray(
+                rng.uniform(-1.0, 1.0, (recv_rows, lane_blocks, lanes)),
+                jnp.bfloat16,
+            ),
+            jnp.asarray(rng.uniform(0.5, 1.5, (2, tile_m)), jnp.float32),
+            jnp.asarray(rng.integers(0, recv_rows, (t_local, topk)), jnp.int32),
+            jnp.asarray(rng.integers(0, 2 * tile_m, (t_local, topk)), jnp.int32),
+            jnp.asarray(rng.uniform(0.05, 0.25, (t_local, topk)), jnp.float32),
+            jnp.float32,
+        )
+        logged = []
+        monkeypatch.setattr(
+            v2_layer.logger, "info_once", lambda msg, *a: logged.append(msg % a)
+        )
+        built = []
+        sentinel = jnp.zeros((t_local, hidden), jnp.bfloat16)
+
+        def _fake_builder(**kwargs):
+            built.append(kwargs["hidden"])
+            return lambda arrivals, coef, rows: sentinel
+
+        monkeypatch.setattr(v2_layer, "build_combine_kernel", _fake_builder)
+        assert layer._combine_arrivals(*args).shape == (t_local, hidden)
+        assert built == []
+        assert logged[-1].startswith("adaptive_fused_moe: "), logged
+        assert logged[-1].endswith(
+            f"got {row_bytes}-byte rows; using XLA combine epilogue"
+        ), logged
+        # One byte above keeps XLA too, so a larger value passed in place of
+        # the row bytes would build the kernel here, and a smaller one (the
+        # hidden size or t_local) keeps XLA below.
+        monkeypatch.setattr(v2_kernel, "COMBINE_WINDOW_MIN_ROW_BYTES", row_bytes + 1)
+        layer._combine_arrivals(*args)
+        assert built == []
+        monkeypatch.setattr(v2_kernel, "COMBINE_WINDOW_MIN_ROW_BYTES", row_bytes)
+        assert layer._combine_arrivals(*args) is sentinel
+        assert built == [hidden]

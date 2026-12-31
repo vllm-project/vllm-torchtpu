@@ -16,6 +16,7 @@ The recipes below are extracted directly from the repository's active PR and nig
 | `Qwen/Qwen3.5-35B-A3B-FP8` | `v7x-8` (1 host, 8 devices) | `TP=8, DP=1` + EP | `fp8` weights, `fp8` KV | [`qwen3.5-35b-fp8-tp8-ep.sh`](https://github.com/vllm-project/vllm-torchtpu/blob/main/scripts/vllm/benchmarking/configs/qwen3.5-35b-fp8-tp8-ep.sh) |
 | `RedHatAI/gemma-4-31B-it-FP8-Dynamic` | `v7x-8` (1 host, 8 devices) | `TP=2, DP=4` | `compressed-tensors` FP8 | [`gemma-4-31b-fp8-dp4-tp2-multimodal.sh`](https://github.com/vllm-project/vllm-torchtpu/blob/main/scripts/vllm/benchmarking/configs/gemma-4-31b-fp8-dp4-tp2-multimodal.sh) |
 | `meta-models/Muse-Spark-1.2-816B-A42B-NVFP4-open` | `v7x-8` (1 host, 8 devices) | `TP=8, DP=1` | NVFP4 MoE experts, BF16 dense layers | None (validated end to end, see below) |
+| `nvidia/Cosmos3-Super` | `v7x-8` (1 host, 8 devices) | `TP=8, DP=1` | BF16 | None (validated end to end, see below) |
 | `deepseek-ai/DeepSeek-V4-Flash` | `v7x-8` (1 host, 8 devices) | `TP=1, DP=8` + EP | `deepseek_v4_fp8` (W4A8 MoE), `fp8_e4m3` KV | [`deepseek-v4-flash-dp8-ep.sh`](https://github.com/vllm-project/vllm-torchtpu/blob/main/scripts/vllm/benchmarking/configs/deepseek-v4-flash-dp8-ep.sh) |
 | `reflection/Beam-1.0-501B-A23B-FP8` | `v7x-8` (1 host, 8 devices) | `TP=8, DP=1` + EP | `fp8` weights, `fp8` KV (`VLLM_KV_CACHE_LAYOUT=HND`) | [`beam-1.0-501b-fp8-tp8-ep.sh`](https://github.com/vllm-project/vllm-torchtpu/blob/main/scripts/vllm/benchmarking/configs/beam-1.0-501b-fp8-tp8-ep.sh) |
 | `zai-org/GLM-5.2-FP8` | `v7x-16` (2 hosts, 16 devices) | `TP=1, DP=16` + EP | `fp8` weights, `fp8` KV | [`glm-5.2-fp8-dp16-ep.sh`](https://github.com/vllm-project/vllm-torchtpu/blob/main/scripts/vllm/benchmarking/configs/glm-5.2-fp8-dp16-ep.sh) |
@@ -122,6 +123,17 @@ vllm serve meta-models/Muse-Spark-1.2-816B-A42B-NVFP4-open \
 ```
 
 The vision and audio towers take about 8% of the KV cache at this layout. For text-only serving, replace `--limit-mm-per-prompt`, `--mm-encoder-tp-mode` and the encoder entries of `--compilation-config` with `--language-model-only`: the towers are then not built or loaded.
+
+### `nvidia/Cosmos3-Super` (`TP=8`)
+
+Text, image and video inputs; greedy answers checked against the reference implementation; not a CI benchmark config. The two sequence-parallel settings shorten the first token ([Sequence-parallel prefill](../reference/env_vars.md#sequence-parallel-prefill-qwen3-vl)); `--xla_tpu_dvfs_p_state=7` runs the TPU at its higher clock, which made the first token 7-11% faster on every request measured (64k-token document 2465 to 2201 ms) and slowed none:
+
+```bash
+export LIBTPU_INIT_ARGS="--xla_tpu_dvfs_p_state=7"
+vllm serve nvidia/Cosmos3-Super --tensor-parallel-size 8 \
+  --attention-backend CUSTOM --max-num-batched-tokens 8192 \
+  --additional-config '{"tpu_sequence_parallel_prefill": true, "tpu_sequence_parallel_vision": true}'
+```
 
 ### `deepseek-ai/DeepSeek-V4-Flash` (`TP=1, DP=8 + EP`)
 
