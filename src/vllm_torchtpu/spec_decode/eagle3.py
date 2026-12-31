@@ -829,10 +829,22 @@ class Eagle3Proposer:
             md.base_seq_lens,
             md.num_rejected,
         )
+        effective_keep = keep_padding_mask and not getattr(
+            envs, "TPU_MTP_SHARDED_COLLECTIVES", False
+        )
+        build_mask = getattr(token_padding, "build_device_padding_mask", None)
+        is_padding = (
+            build_mask(
+                md.attn_metadata,
+                num_tokens,
+                state=self.runner._token_padding_state,
+            )
+            if effective_keep and build_mask is not None
+            else None
+        )
         suspend_padding_ctx = (
             contextlib.nullcontext()
-            if keep_padding_mask
-            and not getattr(envs, "TPU_MTP_SHARDED_COLLECTIVES", False)
+            if effective_keep
             else getattr(
                 token_padding, "suspend_padding_mask", contextlib.nullcontext
             )()
@@ -844,6 +856,7 @@ class Eagle3Proposer:
                 self.draft_vllm_config,
                 num_tokens=num_tokens,
                 num_tokens_across_dp=self.runner._dp_num_tokens_across_dp(num_tokens),
+                is_padding=is_padding,
             ),
             set_vllm_model_wrapper_context(
                 mesh=self.runner.mesh, vllm_config=self._mtp_fused_loop_config

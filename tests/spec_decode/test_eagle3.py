@@ -4885,3 +4885,105 @@ def test_mtp_sharded_collectives_skips_precompile_and_suspends_padding_mask(
         ("forward", 0, False),
         ("forward", 1, False),
     ]
+
+
+def test_call_mtp_fused_loop_populates_forward_context_is_padding(monkeypatch):
+    """When TPU_MTP_SHARDED_COLLECTIVES=False and keep_padding_mask=True,
+    _call_mtp_fused_loop must build and pass ForwardContext.is_padding instead
+    of leaving it None under an active TokenPaddingState."""
+    from vllm.forward_context import get_forward_context
+
+    import vllm_torchtpu.envs as envs
+    import vllm_torchtpu.spec_decode.eagle3 as e3
+    from vllm_torchtpu.layers.adapter import token_padding
+
+    monkeypatch.setattr(envs, "TPU_MTP_SHARDED_COLLECTIVES", False, raising=False)
+    monkeypatch.setattr(e3, "set_model_tag", lambda _tag: contextlib.nullcontext())
+    monkeypatch.setattr(
+        e3, "set_vllm_model_wrapper_context", lambda **_kw: contextlib.nullcontext()
+    )
+
+    events: list[str] = []
+
+    @contextlib.contextmanager
+    def _suspend():
+        events.append("suspend")
+        yield
+
+    monkeypatch.setattr(token_padding, "suspend_padding_mask", _suspend, raising=False)
+
+    expected_mask = torch.tensor(
+        [False, False, True, True, True, True, True, True], dtype=torch.bool
+    )
+    state = object()
+    build_calls: list[tuple[object, int, object]] = []
+
+    def _build_mask(attn_metadata, num_tokens, *, state):
+        build_calls.append((attn_metadata, num_tokens, state))
+        return expected_mask
+
+    monkeypatch.setattr(
+        token_padding, "build_device_padding_mask", _build_mask, raising=False
+    )
+
+    proposer = make_proposer(draft_tp=1, method="mtp")
+    proposer.draft_vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(dtype=torch.float32),
+        parallel_config=SimpleNamespace(
+            data_parallel_size=1,
+            use_sequence_parallel_moe=False,
+            is_moe_model=False,
+        ),
+        compilation_config=SimpleNamespace(
+            fast_moe_cold_start=False,
+            static_forward_context={},
+        ),
+    )
+    proposer.runner = SimpleNamespace(
+        mesh=object(),
+        _dp_num_tokens_across_dp=lambda n: n,
+        _token_padding_state=state,
+    )
+    proposer._draft_moe_ctx = lambda: contextlib.nullcontext()
+    proposer._mtp_fused_loop_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(compile_sizes=[8])
+    )
+    proposer._mtp_fused_loop_warm = True
+
+    observed_masks: list[torch.Tensor | None] = []
+
+    def _fused_loop(*_args):
+        observed_masks.append(get_forward_context().is_padding)
+        return torch.zeros((8, 1), dtype=torch.int32)
+
+    proposer._mtp_fused_loop = _fused_loop
+    attn_md = {"layer0": SimpleNamespace()}
+    md = SimpleNamespace(
+        attn_metadata=attn_md,
+        seq_lens=torch.zeros(8, dtype=torch.int32),
+        base_seq_lens=torch.zeros(8, dtype=torch.int32),
+        num_rejected=torch.zeros(8, dtype=torch.int32),
+    )
+
+    proposer._call_mtp_fused_loop(
+        md,
+        torch.zeros((8, 2)),
+        torch.zeros(8, dtype=torch.int32),
+        torch.zeros((8, 2)),
+        keep_padding_mask=True,
+    )
+    assert build_calls == [(attn_md, 8, state)]
+    assert events == []
+    assert len(observed_masks) == 1
+    assert observed_masks[0] is expected_mask
+
+    proposer._call_mtp_fused_loop(
+        md,
+        torch.zeros((8, 2)),
+        torch.zeros(8, dtype=torch.int32),
+        torch.zeros((8, 2)),
+        keep_padding_mask=False,
+    )
+    assert build_calls == [(attn_md, 8, state)]
+    assert events == ["suspend"]
+    assert observed_masks[1] is None
