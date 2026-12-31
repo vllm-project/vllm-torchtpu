@@ -63,6 +63,7 @@ def _layer(experts=4, hidden=8, inter=16, **overrides):
         moe_config=SimpleNamespace(
             experts_per_token=2,
             is_sequence_parallel=False,
+            swiglu_limit=None,
             moe_parallel_config=SimpleNamespace(
                 use_ep=True, pcp_size=1, is_sequence_parallel=False
             ),
@@ -444,6 +445,15 @@ def test_refused_on_a_non_silu_activation(activation):
     # "silu_bf16" (additional_config tpu_moe_silu_bf16) needs bfloat16
     # roundings this kernel does not fuse, so such a layer must stay on gmm_v2.
     assert _prebuild(_layer(), activation=activation) is None
+
+
+def test_refused_when_the_model_reduces_the_output_itself():
+    """The kernel returns rows reduced over the TP ranks; a model that
+    all-reduces the MoE output itself (`skip_final_all_reduce`) would sum
+    them twice."""
+    layer = _layer()
+    layer.moe_config.skip_final_all_reduce = True
+    assert _prebuild(layer) is None
 
 
 def test_refused_when_the_layer_carries_expert_biases():
@@ -959,6 +969,7 @@ def _nvfp4_checkpoint_layer(hidden=512, inter=512, use_ep=True):
     layer.moe_config = SimpleNamespace(
         experts_per_token=2,
         is_sequence_parallel=False,
+        swiglu_limit=None,
         moe_parallel_config=SimpleNamespace(
             use_ep=use_ep, pcp_size=1, is_sequence_parallel=False
         ),

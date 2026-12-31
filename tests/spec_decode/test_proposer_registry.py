@@ -25,6 +25,7 @@ from vllm_torchtpu.runner import tpu_runner
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.spec_decode import eagle3
 from vllm_torchtpu.spec_decode import proposer_registry as reg
+from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
 
 
@@ -43,6 +44,19 @@ def _config(arch, architectures=None):
 class _ModelOwnedProposer(Eagle3Proposer):
     def __init__(self, runner, vllm_config):
         self.args = (runner, vllm_config)
+
+
+class _ModelOwnedDFlashProposer(DFlashProposer):
+    def __init__(self, runner, vllm_config):
+        self.args = (runner, vllm_config)
+
+
+def _dflash_config(arch):
+    spec = SimpleNamespace(
+        method="dflash",
+        draft_model_config=SimpleNamespace(architecture=arch, architectures=[arch]),
+    )
+    return SimpleNamespace(speculative_config=spec, model_config=None)
 
 
 @pytest.fixture(autouse=True)
@@ -148,6 +162,53 @@ def test_runner_rejects_a_factory_that_does_not_return_an_eagle3_proposer(
     reg.register_draft_proposer(["DraftA"], factory)
     with pytest.raises(TypeError, match="does not subclass Eagle3Proposer"):
         _init_speculative_decoding(monkeypatch, _config("DraftA"))
+
+
+def test_runner_builds_the_registered_dflash_proposer(monkeypatch):
+    reg.register_draft_proposer(["DFlashA"], _ModelOwnedDFlashProposer)
+    cfg = _dflash_config("DFlashA")
+    runner = _init_speculative_decoding(monkeypatch, cfg)
+    assert isinstance(runner.drafter, _ModelOwnedDFlashProposer)
+    assert runner.drafter.args == (runner, cfg)
+
+
+def test_runner_builds_the_architectures_dflash_proposer_by_default(monkeypatch):
+    built = []
+
+    class Default:
+        def __init__(self, runner, cfg):
+            built.append(runner)
+
+    monkeypatch.setattr(tpu_runner, "_dflash_proposer_cls", lambda archs: Default)
+    # A factory for another architecture does not apply.
+    reg.register_draft_proposer(["DFlashB"], _ModelOwnedDFlashProposer)
+    runner = _init_speculative_decoding(monkeypatch, _dflash_config("DFlashA"))
+    assert isinstance(runner.drafter, Default) and built == [runner]
+
+
+def test_dflash_without_a_draft_model_config_builds_the_default(monkeypatch):
+    built = []
+
+    class Default:
+        def __init__(self, runner, cfg):
+            built.append(runner)
+
+    monkeypatch.setattr(tpu_runner, "_dflash_proposer_cls", lambda archs: Default)
+    reg.register_draft_proposer(["DFlashA"], _ModelOwnedDFlashProposer)
+    cfg = SimpleNamespace(
+        speculative_config=SimpleNamespace(method="dflash", draft_model_config=None),
+        model_config=None,
+    )
+    runner = _init_speculative_decoding(monkeypatch, cfg)
+    assert isinstance(runner.drafter, Default) and built == [runner]
+
+
+def test_runner_rejects_a_dflash_factory_that_returns_an_eagle3_proposer(
+    monkeypatch,
+):
+    reg.register_draft_proposer(["DFlashA"], _ModelOwnedProposer)
+    with pytest.raises(TypeError, match="does not subclass DFlashProposer"):
+        _init_speculative_decoding(monkeypatch, _dflash_config("DFlashA"))
 
 
 def test_a_different_factory_for_the_same_architecture_warns(monkeypatch):

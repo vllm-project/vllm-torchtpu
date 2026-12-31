@@ -241,6 +241,7 @@ from vllm_torchtpu.runner.pcp.interleaved_sharding_plan import (
 from vllm_torchtpu.runner.speculative_decoding_manager import (
     SpecDecodeMetadata,
     SpeculativeDecodingManager,
+    skipped_draft_token_id,
 )
 from vllm_torchtpu.runner.stage_timing import RunnerStageTiming
 from vllm_torchtpu.runner.tpu_pooling import (
@@ -279,7 +280,10 @@ from vllm_torchtpu.spec_decode.dflash2_architectures import (
 )
 from vllm_torchtpu.spec_decode.dspark import DSparkProposer, sampling_drafter
 from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
-from vllm_torchtpu.spec_decode.proposer_registry import build_draft_proposer
+from vllm_torchtpu.spec_decode.proposer_registry import (
+    build_dflash_proposer,
+    build_draft_proposer,
+)
 from vllm_torchtpu.spec_decode.utils import (
     DraftChunkInputs,
     fit_rows,
@@ -590,6 +594,24 @@ def _rotate_precompile_sweep(items: Collection[Any], sweep: str) -> list[Any]:
     return items[start:] + items[:start]
 
 
+def _smaller_mixed_prefills(
+    runner: Any, verify_tokens: int, shortest: int, longest: int
+) -> list[list[int]]:
+    """One-prefill variants of a warm-up mixed step whose `verify_tokens`
+    tokens of verify windows share it with a prefill of `shortest` to
+    `longest` tokens: one per target bucket below the full step's, each
+    filling its bucket. A bucketed drafter's input programs read the target
+    step's tokens next to the draft rows, so serving's mixed steps, whose
+    prompts fill any bucket, key one program per target and draft bucket."""
+    prefills = []
+    for bucket in runner.num_tokens_paddings:
+        prefill = bucket - verify_tokens
+        # Below `longest`, so never the full step's own bucket.
+        if shortest <= prefill < longest:
+            prefills.append([prefill])
+    return prefills
+
+
 def _spec_warmup_num_output_tokens(requests: Any, req_ids: list[str]) -> list[int]:
     """Report each synthetic request's current output length.
 
@@ -898,6 +920,14 @@ class TPUModelRunner(GPUModelRunner):
     _bounded_replay: bounded_replay.BoundedReplayTracker | None = None
     _needs_host_schedule: bool = False
     _token_lookback: token_lookback.TokenLookbackBuffer | None = None
+    # Input-batch row of the current chunk's first request, set in
+    # `_prepare_inputs`, for model hooks that read the chunk's host inputs
+    # (`ModelHooks.try_forward`); None before the first chunk and in a dummy
+    # run, which has no chunk.
+    chunk_start_index: int | None = None
+    # The spec decode metadata of the chunk being run, for the same hooks;
+    # None as above, and for a chunk without spec decode.
+    chunk_spec_decode_metadata: SpecDecodeMetadata | None = None
     _adaptive_verification: AdaptiveVerificationManager | None = None
     _thinking_budget: thinking_budget_tracker.ThinkingBudgetTracker | None = None
     _trace_replay: trace_replay.TraceReplayTracker | None = None
@@ -1746,7 +1776,11 @@ class TPUModelRunner(GPUModelRunner):
             elif self.speculative_config.method == "dflash":
                 draft_cfg = self.speculative_config.draft_model_config
                 archs = draft_cfg.architectures if draft_cfg is not None else None
-                self.drafter = _dflash_proposer_cls(archs)(self, self.vllm_config)
+                # A model directory may supply its own proposer for its draft
+                # architecture, as for EAGLE/MTP below.
+                self.drafter = build_dflash_proposer(
+                    self, self.vllm_config, lambda: _dflash_proposer_cls(archs)
+                )
             elif self.speculative_config.method == "dspark":
                 self.drafter = DSparkProposer(self, self.vllm_config)
             elif self.speculative_config.use_eagle():
@@ -3833,6 +3867,7 @@ class TPUModelRunner(GPUModelRunner):
         assert num_reqs > 0
         assert start_index < num_reqs
         self._wait_input_staging_fence()
+        self.chunk_start_index = start_index
 
         # Get the number of scheduled tokens for each request.
         use_max_model_len = self.most_model_len is None
@@ -5144,6 +5179,7 @@ class TPUModelRunner(GPUModelRunner):
                     input_ids,
                     spec_decode_metadata.final_logits_indices,
                     spec_decode_metadata.target_logits_indices,
+                    skipped_draft_token_id(self),
                 )
             elif (
                 spec_decode_metadata is not None
@@ -5219,6 +5255,8 @@ class TPUModelRunner(GPUModelRunner):
                         src_key, "UNKNOWN" if src_key == "phase" else 0
                     )
 
+            # For a hook that owns the forward (`try_forward`).
+            self.chunk_spec_decode_metadata = spec_decode_metadata
             model_kwargs = None
             if self.model_adapter is not None:
                 assert step_token_store is not None
@@ -7713,6 +7751,10 @@ class TPUModelRunner(GPUModelRunner):
         # Same fence discipline as a serving chunk: release the previous
         # chunk's host sources, then fence this one's before its forward.
         self._wait_input_staging_fence()
+        # A dummy run has no chunk: a `try_forward` hook must not read the
+        # last serving chunk's inputs here (DP dummy chunks, idle pairing).
+        self.chunk_start_index = None
+        self.chunk_spec_decode_metadata = None
         if self.model_adapter is not None:
             # The adapter owns its dummy-run geometry, so num_blocks and
             # use_max_model_len (which only size the runner's block tables)
@@ -8859,7 +8901,10 @@ class TPUModelRunner(GPUModelRunner):
                 extract, "async_spec_extract"
             ):
                 out = compiled_extract_draft_token_ids(
-                    zeros(num_tokens), zeros(logits_len), zeros(logits_len)
+                    zeros(num_tokens),
+                    zeros(logits_len),
+                    zeros(logits_len),
+                    skipped_draft_token_id(self),
                 )
                 synchronize_tensors(out)
             if (
@@ -10285,7 +10330,30 @@ class TPUModelRunner(GPUModelRunner):
         max_seqs = int(self.scheduler_config.max_num_seqs)
         room = self.max_model_len - P
         n_decode = min(3 if short else max(5, K + 2), max(0, room // (1 + K) - 1))
-        max_pos = min(self.max_model_len, P + n_decode * (1 + K))
+        # Mixed verify+prefill steps at the full step budget (see below), each
+        # one more verify step of the R decoders.
+        P_mix = int(self.max_num_tokens) - R * (1 + K)
+        variants: list[list[int]] = []
+        if mixed and max_seqs >= R + 1 and P_mix >= P:
+            P_mix = max(P, min(P_mix, self.max_model_len - (1 + K) - 1))
+            variants = [[P_mix]]
+            if max_seqs >= R + 2 and P_mix >= 2 * P:
+                variants.append([P_mix // 2, P_mix - P_mix // 2])
+            variants += _smaller_mixed_prefills(self, R * (1 + K), P, P_mix)
+            # A decoder's verify step at nct writes positions nct..nct+K.
+            fits = max(0, self.max_model_len - K - (P + n_decode))
+            if len(variants) > fits:
+                logger.warning(
+                    "spec-decode warmup R=%d: %d of %d mixed steps skipped: "
+                    "past max_model_len",
+                    R,
+                    len(variants) - fits,
+                    len(variants),
+                )
+                variants = variants[:fits]
+        # The decoders' blocks cover every step they verify in: the decode
+        # steps, then one per mixed variant.
+        max_pos = min(self.max_model_len, P + n_decode * (1 + K) + len(variants))
         # Per-group block counts in the group's own block-table units (see
         # _warmup_one_spec_request); a request's groups take back-to-back
         # ranges (_spec_warmup_block_ids), so ids stay disjoint across groups
@@ -10361,31 +10429,31 @@ class TPUModelRunner(GPUModelRunner):
                 self.sample_tokens(None)
                 self.take_draft_token_ids()
                 nct = [x + 1 for x in nct]
-            if (
-                mixed
-                and max_seqs >= R + 1
-                and int(self.max_num_tokens) - R * (1 + K) >= P
-            ):
+            if variants:
                 # Mixed verify+prefill steps at the full step budget: R verify
                 # windows plus one prefill chunk filling the budget, then two
-                # prefill requests sharing the step while the first finishes.
-                # Saturated serving runs both shapes; the decode-only steps
+                # prefill requests sharing the step while the first finishes,
+                # then one prefill filling each smaller target bucket.
+                # Saturated serving runs these shapes; the decode-only steps
                 # above never compile them.
-                P_mix = int(self.max_num_tokens) - R * (1 + K)
-                P_mix = max(P, min(P_mix, self.max_model_len - (1 + K) - 1))
                 mix_pos = min(P_mix + 1 + K, self.max_model_len)
                 mix_nblks = [
                     group_max_num_blocks_per_req(g, self.vllm_config, mix_pos)
                     for g in self.kv_cache_config.kv_cache_groups
                 ]
                 mix_nblk = sum(mix_nblks)
-                variants = [[P_mix]]
-                if max_seqs >= R + 2 and P_mix >= 2 * P:
-                    variants.append([P_mix // 2, P_mix - P_mix // 2])
                 prev_ids: list[str] = []
                 base_lo = 1 + R * nblk
                 for vi, plist in enumerate(variants):
-                    if top <= base_lo + (vi + 1) * len(plist) * mix_nblk + 1:
+                    # Variant vi's prefills take block ranges 2 * vi onward.
+                    if top <= base_lo + (vi * 2 + len(plist)) * mix_nblk + 1:
+                        logger.warning(
+                            "spec-decode warmup R=%d: %d of %d mixed steps "
+                            "skipped: not enough kv blocks",
+                            R,
+                            len(variants) - vi,
+                            len(variants),
+                        )
                         break
                     extras = []
                     for k_, Pk in enumerate(plist):
@@ -10929,6 +10997,26 @@ class TPUModelRunner(GPUModelRunner):
         )
         if owned is not None:
             return owned
+        return TPUModelRunner._run_model(
+            self,
+            input_ids,
+            positions,
+            inputs_embeds,
+            intermediate_tensors,
+            model_kwargs,
+        )
+
+    def _run_model(
+        self,
+        input_ids,
+        positions,
+        inputs_embeds,
+        intermediate_tensors,
+        model_kwargs: dict[str, Any] | None,
+    ):
+        """The model's forward (or the megakernel's) on these inputs, as
+        `(hidden_states, aux_hidden_states)`: what `forward_model` returns
+        for a step no hook owns, and what a hook that owns one may call."""
         hit, out = False, None
         if self._megakernel is not None:
             # A megakernel step returns what the stock model would; both go
@@ -11194,7 +11282,18 @@ class TPUModelRunner(GPUModelRunner):
     def _distributed_sampling_step_eligible(self) -> bool:
         return (
             self._distributed_sampling_owner is not None
-            and distributed_sampling.step_eligible(
+            and self.vocab_shard_sampling_eligible()
+        )
+
+    def vocab_shard_sampling_eligible(self) -> bool:
+        """Whether this step's requests may sample from the lm_head's vocab
+        shards: no logprobs but the sampled token's (logprobs=0 in
+        raw_logprobs mode), no structured output, min_tokens, repetition
+        penalty, thinking budget or trace replay, and not all greedy. Also
+        read by a model that verifies speculative drafts from the shards
+        itself (`ModelHooks.verify_logits`)."""
+        return (
+            distributed_sampling.step_eligible(
                 self.input_batch,
                 self.requests,
                 logprobs_mode=self.model_config.logprobs_mode,

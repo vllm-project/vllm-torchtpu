@@ -27,6 +27,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from model_features_test_utils import turn_on
 from vllm.config import CacheConfig
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
 from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
@@ -418,6 +419,25 @@ def test_resolve_attention_geometry_rejects_heterogeneous_hybrid_attention_group
         pytest.raises(AssertionError, match="disagree on geometry"),
     ):
         raiden_store.resolve_attention_geometry(SimpleNamespace(), cfg)
+
+
+@pytest.mark.parametrize("declared", [False, True])
+def test_one_sparse_mla_geometry_is_multi_shape_where_declared(monkeypatch, declared):
+    # A sparse-MLA model whose layers share one geometry (Hy4-Flash keeps its
+    # indexer state outside the KV cache spec) still splits each layer's
+    # cache into (nope, rope) arrays of different shapes, which its model
+    # directory declares.
+    raiden_store.record_all_ranks_leaf_kv_cache_specs([_LAYOUTS["deepseek_v3"]] * 8)
+    assert raiden_store.has_multi_shapes_kv_caches() is False
+    turn_on(monkeypatch, sparse_mla_kv_arrays_multi_shape=declared)
+    assert raiden_store.has_multi_shapes_kv_caches() is declared
+
+
+def test_a_layout_without_mla_layers_ignores_the_declaration(monkeypatch):
+    # The declaration only covers one MLA geometry: a dense model has none.
+    raiden_store.record_all_ranks_leaf_kv_cache_specs([_LAYOUTS["llama"]] * 8)
+    turn_on(monkeypatch, sparse_mla_kv_arrays_multi_shape=True)
+    assert raiden_store.has_multi_shapes_kv_caches() is False
 
 
 @pytest.mark.parametrize("layout", _MULTI_SHAPES_LAYOUTS)
