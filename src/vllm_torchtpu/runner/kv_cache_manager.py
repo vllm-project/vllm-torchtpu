@@ -53,6 +53,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
+    SlidingWindowMLASpec,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 from vllm.v1.worker.utils import (
@@ -117,7 +118,11 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 from vllm_torchtpu.runner.kv_cache_dsv4 import DsV4KVCacheAllocator
 from vllm_torchtpu.runner.kv_page_runs import bind_kv_page_runs
-from vllm_torchtpu.runner.model_adapters import ModelAdapter
+from vllm_torchtpu.runner.model_adapters import (
+    ModelAdapter,
+    SparseMLAKVLayout,
+    model_hooks,
+)
 from vllm_torchtpu.utils import synchronize_tensors
 
 if TYPE_CHECKING:
@@ -252,6 +257,39 @@ def sparse_mla_page_size_bytes(
     return PallasMLAttentionBackend.get_sparse_kv_cache_page_size_bytes(
         block_size, attn_module.head_size, kv_cache_dtype
     )
+
+
+def sparse_page_tokens(attn_module: object, block_size: int) -> int:
+    """Tokens per page of a sparse MLA layer's cache on this rank: 1/n of a
+    block when the ranks split the caches by token (`kv_token_shards`), where
+    a page holds the layer's `kv_shard_page_tokens`."""
+    if not isinstance(attn_module, SparseMLAKVLayout):
+        return block_size
+    shards = attn_module.kv_token_shards
+    if not shards:
+        return block_size
+    page = attn_module.kv_shard_page_tokens
+    if page <= 0:
+        raise ValueError(
+            f"{type(attn_module).__name__} sets kv_token_shards={shards} but "
+            f"kv_shard_page_tokens={page}; kv_shard_page_tokens must be the "
+            "tokens of a rank's page"
+        )
+    if block_size != shards * page:
+        raise ValueError(
+            f"KV caches split over {shards} ranks need {shards * page}-token "
+            f"blocks ({page} tokens a page), not {block_size}"
+        )
+    return block_size // shards
+
+
+def sparse_block_tokens(attn_module: object, block_size: int) -> int:
+    """Tokens per block of a sparse MLA layer's KV group: one page for a
+    sliding-window layer whose caches the ranks split (so its group's pages
+    match the DSA layers'), else the cache's block size."""
+    if isinstance(attn_module, SparseMLAKVLayout) and attn_module.kv_sliding_window:
+        return sparse_page_tokens(attn_module, block_size)
+    return block_size
 
 
 def check_kv_caches_cover_block_ids(
@@ -700,25 +738,65 @@ class KVCacheManager:
             elif isinstance(attn_module, MLAAttention):
                 if layer_name in kv_cache_spec:
                     continue
+                declared = isinstance(attn_module, SparseMLAKVLayout) and bool(
+                    attn_module.kv_sliding_window or attn_module.kv_token_shards
+                )
+                if declared and self.runner._hybrid_uniform_page_size_bytes is not None:
+                    # One page size pinned for every attention layer: the
+                    # layer would take the dense branch below and lose its
+                    # window or token split without a word.
+                    raise NotImplementedError(
+                        f"{layer_name} declares a sparse MLA KV layout "
+                        "(kv_sliding_window or kv_token_shards), which the "
+                        "runner can't keep when it pins one page size for "
+                        "every attention layer"
+                    )
+                if (
+                    declared
+                    and attn_module.kv_sliding_window
+                    and self.runner.scheduler_config.disable_hybrid_kv_cache_manager
+                ):
+                    raise NotImplementedError(
+                        f"{layer_name} declares kv_sliding_window, which needs "
+                        "vLLM's hybrid KV cache manager; drop "
+                        "--disable-hybrid-kv-cache-manager"
+                    )
                 sparse_page_size = (
                     None
                     if self.runner._hybrid_uniform_page_size_bytes is not None
                     else sparse_mla_page_size_bytes(
-                        attn_module, block_size, self.runner.kv_cache_dtype
+                        attn_module,
+                        sparse_page_tokens(attn_module, block_size),
+                        self.runner.kv_cache_dtype,
                     )
                 )
                 if sparse_page_size is not None:
                     # Published as `customize_spec` would, but from the
-                    # (nope, rope) arrays actually allocated.
-                    kv_cache_spec[layer_name] = make_mla_entry(
-                        block_size=block_size,
+                    # (nope, rope) arrays actually allocated. A layer with a
+                    # `kv_sliding_window` keeps only that window: vLLM gives
+                    # it a sliding-window group of the same page size. A
+                    # layer whose pages hold fewer tokens than its blocks
+                    # (`kv_token_shards`: its cache split over the ranks by
+                    # token) publishes the page it allocates.
+                    window = (
+                        attn_module.kv_sliding_window
+                        if isinstance(attn_module, SparseMLAKVLayout)
+                        else None
+                    )
+                    make_sparse_entry = (
+                        SlidingWindowMLASpec if window else make_mla_entry
+                    )
+                    layer_block = sparse_block_tokens(attn_module, block_size)
+                    kv_cache_spec[layer_name] = make_sparse_entry(
+                        block_size=layer_block,
                         num_kv_heads=1,
                         head_size=attn_module.head_size,
                         dtype=self.runner.kv_cache_dtype,
                         cache_dtype_str=cache_dtype_str,
                         page_size_padded=sparse_page_size,
                         num_head_slots=1,
-                        state_content_bytes=sparse_page_size // block_size,
+                        state_content_bytes=sparse_page_size // layer_block,
+                        **({"sliding_window": window} if window else {}),
                     )
                     sparse_mla_layers.add(layer_name)
                     continue
@@ -858,6 +936,7 @@ class KVCacheManager:
                 kv_cache_spec,
                 cast("type[_TpuKVCacheBackend]", backend_cls),
                 owned_block_shapes,
+                sparse_mla_layers,
             )
         return kv_cache_spec
 
@@ -919,11 +998,15 @@ class KVCacheManager:
         kv_cache_specs: dict[str, KVCacheLayerEntry],
         backend_cls: type[_TpuKVCacheBackend],
         owned_block_shapes: dict[str, tuple[int, ...]] | None = None,
+        sparse_mla_layers: set[str] | None = None,
     ) -> dict[str, KVCacheLayerEntry]:
         """`owned_block_shapes`: per-block shapes of model-owned caches
         (`TpuOwnedKVCache.kv_cache_shape`), budgeted as allocated rather than
-        through the backend's shape for their spec."""
+        through the backend's shape for their spec. `sparse_mla_layers`: layers
+        whose spec publishes the page of the (nope, rope) arrays they allocate,
+        which can hold fewer tokens than the group's block."""
         owned_block_shapes = owned_block_shapes or {}
+        sparse_mla_layers = sparse_mla_layers or set()
         if can_share_attention_cache(
             [unwrap_layer_spec(s) for s in kv_cache_specs.values()], backend_cls
         ):
@@ -934,8 +1017,13 @@ class KVCacheManager:
         groups = get_kv_cache_groups(self.runner.vllm_config, kv_cache_specs.copy())
         if len(groups) <= 1:
             return kv_cache_specs
-        native_pages = {}
+        # (shape, dtype), or ("sparse_mla", page bytes): bytes per page.
+        native_pages: dict[tuple[object, object], int] = {}
         for group in groups:
+            if all(n in sparse_mla_layers for n in group.layer_names):
+                page = group.kv_cache_spec.page_size_bytes
+                native_pages["sparse_mla", page] = page
+                continue
             leaves = group_leaf_specs(group)
             assert leaves and all(isinstance(leaf, AttentionSpec) for leaf in leaves), (
                 "Pure-attention HMA groups must contain only attention specs",
@@ -1153,7 +1241,9 @@ class KVCacheManager:
             elif isinstance(m, MLAAttention):
                 pages.append(
                     sparse_mla_page_size_bytes(
-                        m, block_size, self.runner.kv_cache_dtype
+                        m,
+                        sparse_page_tokens(m, block_size),
+                        self.runner.kv_cache_dtype,
                     )
                     or PallasMLAttentionBackend.get_kv_cache_page_size_bytes(
                         block_size,
@@ -1426,9 +1516,10 @@ class KVCacheManager:
         `utils.compute_hbm_budget` result (which reserves the
         `gpu_memory_utilization` cap minus
         `TPUModelRunner.post_profile_hbm_reserves` (HBM allocated after
-        profile_run, such as the offload H2D staging pool). Sizing overrides
-        against this budget keeps them from filling these reserves back up
-        with KV blocks and defeating the worker-side subtraction.
+        profile_run, such as the offload H2D staging pool), then the model's
+        `kv_cache_budget` hook. Sizing overrides against this budget keeps
+        them from filling these reserves back up with KV blocks and defeating
+        the worker-side subtraction.
         """
         if kv_cache_memory_bytes := self.runner.cache_config.kv_cache_memory_bytes:
             return kv_cache_memory_bytes
@@ -1436,10 +1527,9 @@ class KVCacheManager:
             [self.runner.device],
             self.runner.cache_config.resolved_gpu_memory_utilization,
         )
-        return utils.min_across_ep_dp(
-            self.runner.vllm_config.parallel_config,
-            budget.available - sum(self.runner.post_profile_hbm_reserves()),
-        )
+        local = budget.available - sum(self.runner.post_profile_hbm_reserves())
+        local = model_hooks(self.runner).kv_cache_budget(self.runner, local)
+        return utils.min_across_ep_dp(self.runner.vllm_config.parallel_config, local)
 
     def _maybe_select_compact_mamba_layout(
         self,
@@ -2067,6 +2157,9 @@ class KVCacheManager:
         if not has_kv_transfer_group():
             return False
         kv_connector = get_kv_transfer_group()
+        side = model_hooks(self.runner).connector_kv_caches(self.runner)
+        if side:
+            kv_caches = self._with_side_buffers(kv_connector, kv_caches, side)
         kv_connector.register_kv_caches(kv_caches)
         # TPURaidenConnector takes the named caches from register_kv_caches
         # and admits its Raiden pools in register_runner; it has no
@@ -2077,6 +2170,46 @@ class KVCacheManager:
         if hasattr(kv_connector, "register_runner"):
             kv_connector.register_runner(self.runner)
         return True
+
+    def _with_side_buffers(
+        self,
+        kv_connector: object,
+        kv_caches: dict[str, LayerKVCache],
+        side: dict[str, torch.Tensor],
+    ) -> dict[str, LayerKVCache]:
+        """The KV caches plus the model's per-block side buffers
+        (`ModelHooks.connector_kv_caches`) for the connector to register.
+
+        Only the host KV offload (`TPURaidenOffloadingConnector`) saves and
+        loads them with their blocks; a P/D connector would hand the decode
+        instance blocks without their side state, so it raises. The host store
+        allocates the side buffers for each host block on top of
+        `cpu_bytes_to_use`, which sizes the host blocks from the KV caches
+        alone.
+        """
+        from vllm_torchtpu.offload.raiden_connector import (
+            TPURaidenOffloadingConnector,
+        )
+
+        if not isinstance(kv_connector, TPURaidenOffloadingConnector):
+            raise NotImplementedError(
+                f"{type(kv_connector).__name__} doesn't move the model's "
+                f"per-block side buffers {sorted(side)}; only "
+                "TPURaidenOffloadingConnector does"
+            )
+        clash = sorted(side.keys() & kv_caches.keys())
+        if clash:
+            raise ValueError(f"side buffers {clash} reuse KV cache layer names")
+        num_blocks = next(iter(side.values())).shape[0]
+        side_bytes = sum(t.numel() * t.element_size() for t in side.values())
+        logger.info(
+            "KV connector: %d side buffers of the model, %.1f KiB per block "
+            "on this rank; the host KV store allocates them for each host "
+            "block on top of cpu_bytes_to_use",
+            len(side),
+            side_bytes / num_blocks / 1024,
+        )
+        return {**kv_caches, **side}
 
     def _set_empty_slot_mappings(self, kv_cache_config: KVCacheConfig) -> None:
         """Dummy slot mapping, not used anywhere in the TPU code flow. But
@@ -2442,7 +2575,7 @@ class KVCacheManager:
                     (name, spec)
                     for name, spec in layer_specs
                     if isinstance(spec, AttentionSpec)
-                    and not isinstance(spec, MLAAttentionSpec)
+                    and not isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec))
                 ]
                 replicated = any(
                     dcp_replicated_page_tokens(
@@ -2518,22 +2651,34 @@ class KVCacheManager:
                         )
                     device_caches.extend(mamba_states)
                     kv_caches[layer_name] = tuple(mamba_states)
-                elif isinstance(kv_cache_spec, MLAAttentionSpec):
+                elif isinstance(
+                    kv_cache_spec, (MLAAttentionSpec, SlidingWindowMLASpec)
+                ):
                     attn_module = self.runner.vllm_config.compilation_config.static_forward_context.get(  # noqa: E501
                         layer_name
                     )
                     if getattr(attn_module, "use_sparse", False):
                         assert attn_module is not None
                         # Split (nope, rope) cache; each half's shape and dtype
-                        # come from its own layout spec.
+                        # come from its own layout spec. A declared layer's
+                        # page comes from the cache's block (its spec's block
+                        # is one page for a window group).
+                        page_tokens = (
+                            sparse_page_tokens(
+                                attn_module,
+                                self.runner.vllm_config.cache_config.block_size,
+                            )
+                            if isinstance(attn_module, SparseMLAKVLayout)
+                            else kv_cache_spec.block_size
+                        )
                         specs = PallasMLAttentionBackend.get_sparse_kv_cache_specs(
                             num_blocks,
-                            kv_cache_spec.block_size,
+                            page_tokens,
                             kv_cache_spec.head_size,
                             kv_cache_spec.dtype,
                         )
                         mla_dispatch.admit_layer(
-                            self.runner, attn_module, specs, kv_cache_spec.block_size
+                            self.runner, attn_module, specs, page_tokens
                         )
                         attn_module.mla_kv_spec = specs
                         kv_caches[layer_name] = allocate_attention_region(

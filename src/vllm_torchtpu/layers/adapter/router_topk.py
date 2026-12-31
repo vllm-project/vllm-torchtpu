@@ -21,7 +21,7 @@ elsewhere as the identical plain-torch algorithm in
 import torch
 from torch.tpu import pallas
 
-from vllm_torchtpu.kernels.router_topk import router_topk
+from vllm_torchtpu.kernels.router_topk import router_topk, router_topk_values
 from vllm_torchtpu.layers.core.rowmax_topk import rowmax_topk
 
 
@@ -37,14 +37,23 @@ def _fake_router_topk(scores: torch.Tensor, topk: int):
 # forward, and Dynamo cannot trace a lock-guarded registration there.
 _op = pallas.jax_op("pallas::moe_router_topk", router_topk)
 _op.register_fake(_fake_router_topk)
+_values_op = pallas.jax_op("pallas::moe_router_topk_values", router_topk_values)
+_values_op.register_fake(lambda scores, values, topk: _fake_router_topk(scores, topk))
 
 
-def rowmax_select(scores: torch.Tensor, topk: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """Sort-free ``topk`` over the expert axis of ``[rows, experts]`` scores."""
+def rowmax_select(
+    scores: torch.Tensor, topk: int, values: torch.Tensor | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Sort-free ``topk`` over the expert axis of ``[rows, experts]`` scores.
+
+    With ``values`` the weights are ``values`` at the selected experts.
+    """
     if scores.device.type != "tpu":
-        return rowmax_topk(scores, topk)
+        return rowmax_topk(scores, topk, values)
     if scores.dim() != 2:
         raise ValueError(
             f"router top-k kernel expects [rows, experts], got {scores.shape}"
         )
-    return _op(scores.float(), topk)
+    if values is None:
+        return _op(scores.float(), topk)
+    return _values_op(scores.float(), values.float(), topk)

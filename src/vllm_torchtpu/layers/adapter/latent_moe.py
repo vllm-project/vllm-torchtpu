@@ -25,8 +25,10 @@ from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory
 from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
 from vllm.model_executor.layers.layernorm import RMSNorm
+from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
 
+from vllm_torchtpu.layers.adapter import expert_placement
 from vllm_torchtpu.layers.adapter.latent_proj_intra_chip import make_latent_projection
 from vllm_torchtpu.layers.adapter.moe_hierarchical import (
     hierarchical_moe_parallel_config,
@@ -44,6 +46,15 @@ class RoutedOutputTransform(nn.Module):
         super().__init__()
         self.norm = norm
         self.up_proj = up_proj
+        # Without the norm, a replicated bias-free projection commutes with
+        # the TP sum, as `LatentMoE(caller_combines=True)` needs. Not named
+        # `reduce_commutative`: vLLM's MoE runner reads that name, and it
+        # would change the all-reduces of every latent MoE without a norm.
+        self.commutes_with_all_reduce = (
+            norm is None
+            and isinstance(up_proj, ReplicatedLinear)
+            and up_proj.bias is None
+        )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         if self.norm is not None:
@@ -65,10 +76,19 @@ class LatentMoE(nn.Module):
             ``min_intermediate_per_partition`` per MoE TP shard it is
             zero-padded up to that.
         shared_experts: Added to the routed output by the fused-MoE runner.
+        caller_combines: The fused-MoE runner returns the routed experts'
+            latent output unreduced, and ``forward`` returns it as is: the
+            caller runs ``shared_experts`` and ``routed_expert_up_proj`` and
+            all-reduces their sum, as the runner would. Needs an up
+            projection that commutes with the all-reduce (no latent norm).
         latent_norm_eps: Adds ``routed_expert_norm`` with this epsilon when
             ``latent_size`` is set.
         use_score_correction_bias: Adds the router's
             ``gate.e_score_correction_bias``.
+        swiglu_limit: Clamps the routed experts' SwiGLU inputs (gate to at
+            most, up to within, this limit) before the SiLU-and-mul, as
+            vLLM's ``swiglu_limit``. Only with ``hidden_act`` "silu", whose
+            TPU kernels clamp that way (`get_fused_moe_activation`).
     """
 
     def __init__(
@@ -94,8 +114,17 @@ class LatentMoE(nn.Module):
         situ_beta: float | None = None,
         situ_linear_beta: float | None = None,
         min_intermediate_per_partition: int = 128,
+        swiglu_limit: float | None = None,
+        caller_combines: bool = False,
     ) -> None:
         super().__init__()
+        if swiglu_limit is not None and hidden_act != "silu":
+            # "swiglustep" clamps silu(gate) after the SiLU, and other
+            # activations drop the limit.
+            raise NotImplementedError(
+                f"swiglu_limit with hidden_act {hidden_act!r}: only 'silu' "
+                "clamps the SwiGLU inputs on the TPU MoE kernels"
+            )
         self.prefix = prefix
         self.tp_size = get_tensor_model_parallel_world_size()
         vllm_config = get_current_vllm_config_or_none()
@@ -157,6 +186,16 @@ class LatentMoE(nn.Module):
             else None
         )
         self.shared_experts = shared_experts
+        self.caller_combines = caller_combines
+        if caller_combines and not (
+            routed_output_transform is not None
+            and routed_output_transform.commutes_with_all_reduce
+        ):
+            raise NotImplementedError(
+                "caller_combines needs a latent MoE whose up projection commutes "
+                "with the all-reduce: replicated (TPU_LATENT_PROJ_INTRA_CHIP_TP "
+                "unset), bias-free, without a latent norm"
+            )
 
         padded_intermediate_size = intermediate_size
         if self.use_ep:
@@ -171,12 +210,15 @@ class LatentMoE(nn.Module):
             padded_intermediate_size = min_intermediate_per_partition * moe_tp_size
 
         is_situ = hidden_act == "situ"
+        # The gate reads the hidden states, outside the runner (see
+        # `forward`): a static placement renumbers it from here.
+        expert_placement.register_outer_gate(f"{prefix}.experts", self.gate)
         # Under TPU_MOE_HIERARCHICAL_EP this builds the routed experts
         # with expert parallelism between chips and tensor parallelism
         # within one chip, instead of vLLM's flat all-experts-per-device EP.
         with hierarchical_moe_parallel_config():
             self.experts = FusedMoEFactory(
-                shared_experts=self.shared_experts,
+                shared_experts=None if caller_combines else self.shared_experts,
                 num_experts=num_experts,
                 top_k=top_k,
                 hidden_size=expert_hidden_size,
@@ -198,7 +240,16 @@ class LatentMoE(nn.Module):
                 ),
                 routed_scaling_factor=routed_scaling_factor,
                 routed_input_transform=self.routed_expert_down_proj,
-                routed_output_transform=routed_output_transform,
+                routed_output_transform=(
+                    None if caller_combines else routed_output_transform
+                ),
+                reduce_results=not caller_combines,
+                swiglu_limit=swiglu_limit,
+            )
+        if caller_combines and not self.experts.moe_config.skip_final_all_reduce:
+            raise NotImplementedError(
+                "caller_combines: the runner reduces its output itself with "
+                "all2all kernels, sequence-parallel MoE or zero experts"
             )
         if padded_intermediate_size != intermediate_size:
             routed_experts = self.experts.routed_experts
@@ -257,4 +308,5 @@ class LatentMoE(nn.Module):
         hidden_states = hidden_states.view(-1, hidden_size)
         router_logits, _ = self.gate(hidden_states)
         output = self.experts(hidden_states=hidden_states, router_logits=router_logits)
-        return output.view(num_tokens, hidden_size)
+        # The latent width under `caller_combines`.
+        return output.view(num_tokens, -1)

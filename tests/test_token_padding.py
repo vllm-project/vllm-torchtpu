@@ -674,3 +674,95 @@ def test_mark_padding_describes_a_draft_forward():
         )
     finally:
         token_padding.set_padding_state(None)
+
+
+def test_extra_padding_adds_rows_until_the_block_ends(monkeypatch):
+    class _SingleGroup:
+        world_size = 1
+
+    group = _SingleGroup()
+    monkeypatch.setattr("vllm.distributed.parallel_state.get_dp_group", lambda: group)
+    monkeypatch.setattr("vllm_torchtpu.distributed.pcp.get_pcp_group", lambda: group)
+    with _padding_state(max_tokens=8, valid=3, padded=6):
+        skipped = torch.tensor([False, True, False, False, True, False])
+        with token_padding.extra_padding(skipped):
+            mask = token_padding.get_padding_mask_for_tokens(6, is_local_tensor=True)
+            assert mask is not None
+            assert mask.tolist() == [False, True, False, True, True, True]
+            with (
+                pytest.raises(NotImplementedError, match="padding_of_rows"),
+                token_padding.padding_of_rows(lambda mask: mask[:2]),
+            ):
+                token_padding.get_padding_mask_for_tokens(2, is_local_tensor=True)
+        mask = token_padding.get_padding_mask_for_tokens(6, is_local_tensor=True)
+        assert mask is not None
+        assert mask.tolist() == [False, False, False, True, True, True]
+
+
+def test_extra_padding_reaches_the_gathered_mask_at_one_rank(monkeypatch):
+    """`is_local_tensor=False` with DP and PCP of one rank (as
+    `fused_moe_decode` asks): the step's mask with the extra rows."""
+
+    class _SingleGroup:
+        world_size = 1
+
+    group = _SingleGroup()
+    monkeypatch.setattr("vllm.distributed.parallel_state.get_dp_group", lambda: group)
+    monkeypatch.setattr("vllm_torchtpu.distributed.pcp.get_pcp_group", lambda: group)
+    with _padding_state(max_tokens=8, valid=3, padded=6):
+        skipped = torch.tensor([True, False, False, False, False, False])
+        with token_padding.extra_padding(skipped):
+            mask = token_padding.get_padding_mask_for_tokens(6)
+            assert mask is not None
+            assert mask.tolist() == [True, False, False, True, True, True]
+
+
+def test_extra_padding_refuses_dp_and_sequence_parallel_moe(monkeypatch):
+    class _Group:
+        def __init__(self, world_size):
+            self.world_size = world_size
+
+    monkeypatch.setattr(
+        "vllm.distributed.parallel_state.get_dp_group", lambda: _Group(2)
+    )
+    monkeypatch.setattr(
+        "vllm_torchtpu.distributed.pcp.get_pcp_group", lambda: _Group(1)
+    )
+    with (
+        _padding_state(max_tokens=8, valid=3, padded=6),
+        token_padding.extra_padding(torch.zeros(8, dtype=torch.bool)),
+    ):
+        with pytest.raises(NotImplementedError, match="DP or PCP"):
+            token_padding.get_padding_mask_for_tokens(8)
+        with pytest.raises(NotImplementedError, match="sequence-parallel"):
+            token_padding.get_padding_mask_for_tokens(
+                4, is_local_tensor=True, is_sequence_parallel=True
+            )
+
+
+def test_extra_padding_under_torch_compile_fullgraph():
+    """Entered inside a compiled forward, the rows are a traced input: a
+    second call with other rows masks those."""
+    state = token_padding.TokenPaddingState.create(8, "cpu")
+    token_padding.set_padding_state(state)
+
+    def forward(ids, weights, skipped):
+        with token_padding.extra_padding(skipped):
+            _, w = token_padding.zero_routing_weights_for_padding(
+                ids, weights, is_local_tensor=True
+            )
+        return w
+
+    try:
+        state.update(3, 4)
+        torch._dynamo.reset()
+        compiled = torch.compile(forward, backend="eager", fullgraph=True)
+        ids, weights = torch.zeros(4, 2, dtype=torch.int32), torch.ones(4, 2)
+        first = torch.tensor([True, False, False, False])
+        second = torch.tensor([False, True, False, False])
+        assert compiled(ids, weights, first).sum(dim=1).tolist() == [0, 2, 2, 0]
+        assert compiled(ids, weights, second).sum(dim=1).tolist() == [2, 0, 2, 0]
+        assert token_padding._extra_padding is None
+    finally:
+        torch._dynamo.reset()
+        token_padding.set_padding_state(None)

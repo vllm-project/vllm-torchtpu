@@ -1275,6 +1275,7 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         "_readmit_trimmed_drafts",
         "_greedy_top_tokens_this_step",
         "_distributed_sampling_step_eligible",
+        "vocab_shard_sampling_eligible",
         "_finalize_hidden_states",
         "_maybe_select_logits_hidden_states",
         "_sample_plain_chunk",
@@ -1745,6 +1746,16 @@ def test_spmd_compile_graph_symmetry_across_tp_ranks(monkeypatch, tp_size):
             distributed_sampling_ops.sampled_token_logprobs,
             (h, torch.zeros((4, 1), dtype=torch.int64)),
         ),
+        (
+            distributed_sampling_ops.verify_pure_temp,
+            (
+                h,
+                torch.tensor([3, -1, 5000, 7], dtype=torch.int32),
+                temps,
+                torch.full((4,), 0.5, dtype=torch.float32),
+                u_temp,
+            ),
+        ),
     ):
         codes: list[str] = []
         for r in range(tp_size):
@@ -2115,3 +2126,147 @@ def test_sample_tokens_reports_logprobs_of_distributed_chunks():
     assert out.logprobs.logprob_token_ids.tolist() == [[0], [1], [2], [3], [4]]
     assert out.logprobs.logprobs.tolist() == [[-1.0], [-2.0], [-4.0], [-5.0], [-6.0]]
     assert out.logprobs.sampled_token_ranks.tolist() == [1, 2, 3, 4, 5]
+
+
+def _verify_owners(weight: torch.Tensor, tp_size: int) -> tuple[list, int]:
+    vocab = weight.shape[0]
+    shards = _shards(weight, tp_size)
+    owners = [
+        distributed_sampling.verify_head_owner(_Owner(shards[r], vocab), False)
+        for r in range(tp_size)
+    ]
+    assert owners[0] is not None
+    _, shard_vocab = distributed_sampling.head_tp_and_shard_vocab(owners[0])
+    return owners, distributed_sampling_ops.rng_width(
+        Mode.PURE_TEMP, tp_size, shard_vocab
+    )
+
+
+@pytest.mark.parametrize("tp_size", [2, 4])
+def test_verify_pure_temp_accepts_iff_u_is_below_the_draft_probability(
+    monkeypatch, tp_size
+):
+    gen = torch.Generator().manual_seed(7 + tp_size)
+    # 3001 columns: the last shard ends in vocabulary padding.
+    vocab, hidden, rows = 3001, 16, 24
+    weight = torch.randn(vocab, hidden, generator=gen) * 0.6
+    owners, width = _verify_owners(weight, tp_size)
+    h = torch.randn(rows, hidden, generator=gen)
+    logits = (h @ weight.T).double()
+    index = torch.arange(rows)
+    temps = torch.tensor([0.0, 0.6, 1.0, 1.7])[index % 4].view(rows, 1)
+    argmax = logits.argmax(dim=-1)
+    # Drafts: the argmax, the runner-up, a random token, or none (-1).
+    candidates = torch.stack(
+        [
+            argmax,
+            logits.topk(2, dim=-1).indices[:, 1],
+            torch.randint(0, vocab, (rows,), generator=gen),
+        ]
+    )
+    drafts = candidates[index % 3, index]
+    drafts[index % 8 == 7] = -1
+    p = torch.softmax(logits / temps.double().clamp(min=1e-3), dim=-1)
+    p_draft = p.gather(1, drafts.clamp(min=0).view(rows, 1)).view(rows)
+    # 10% from p(draft) either way: f32 rounding cannot flip a decision.
+    accept_u = (p_draft * torch.where(index % 2 == 0, 0.9, 1.1)).clamp(max=0.999)
+    accept_u = accept_u.float()
+    u = torch.rand((rows, width), generator=gen)
+
+    outs = _run_across_ranks(
+        lambda r: distributed_sampling_ops.verify_pure_temp(
+            owners[r], h, drafts.to(torch.int32), temps, accept_u, u
+        ),
+        tp_size,
+        monkeypatch,
+    )
+    for accepted, tokens in outs[1:]:
+        assert torch.equal(accepted, outs[0][0])
+        assert torch.equal(tokens, outs[0][1])
+    accepted, tokens = outs[0]
+    greedy = temps.view(rows) == 0
+    expected = torch.where(greedy, drafts == argmax, accept_u.double() < p_draft)
+    assert torch.equal(accepted, expected & (drafts >= 0))
+    assert expected[~greedy & (drafts >= 0)].any()
+    assert not expected[~greedy & (drafts >= 0)].all()
+    assert torch.equal(tokens[greedy], argmax[greedy].to(torch.int32))
+    sampled = ~greedy & (drafts >= 0)
+    assert not (tokens[sampled] == drafts[sampled]).any()
+    assert bool(((tokens >= 0) & (tokens < vocab)).all())
+
+
+@pytest.mark.parametrize("draft", ["argmax", "none"])
+def test_verify_pure_temp_recovers_from_p_without_the_draft(monkeypatch, draft):
+    tp_size = 2
+    gen = torch.Generator().manual_seed(11)
+    vocab, hidden = 1024, 16
+    weight = torch.randn(vocab, hidden, generator=gen) * 0.5
+    owners, width = _verify_owners(weight, tp_size)
+    h = torch.randn(1, hidden, generator=gen)
+    logits = (h @ weight.T).double().view(vocab)
+    d = int(logits.argmax()) if draft == "argmax" else -1
+    target = torch.softmax(logits, dim=-1)
+    if d >= 0:
+        target[d] = 0.0
+        target /= target.sum()
+
+    batch, n_draws = 256, 32768
+    h_rep = h.expand(batch, hidden).contiguous()
+    temps = torch.ones((batch, 1))
+    drafts = torch.full((batch,), d, dtype=torch.int32)
+    # u = 1 rejects every draft, so every row recovers.
+    accept_u = torch.ones(batch)
+    counts = torch.zeros(vocab, dtype=torch.float64)
+    for _ in range(n_draws // batch):
+        u = torch.rand((batch, width), generator=gen)
+        outs = _run_across_ranks(
+            lambda r, u_step=u: distributed_sampling_ops.verify_pure_temp(
+                owners[r], h_rep, drafts, temps, accept_u, u_step
+            ),
+            tp_size,
+            monkeypatch,
+        )
+        accepted, tokens = outs[0]
+        assert not accepted.any()
+        counts.scatter_add_(0, tokens.long(), torch.ones(batch, dtype=torch.float64))
+    if d >= 0:
+        assert counts[d] == 0
+    tvd = float(0.5 * (counts / n_draws - target).abs().sum())
+    assert tvd < 0.06
+
+
+@pytest.mark.parametrize("case", ["one_hot_at_the_draft", "scaled_logits_overflow"])
+def test_verify_pure_temp_takes_the_argmax_without_finite_mass(monkeypatch, case):
+    """A row with no finite mass outside its draft on any shard takes the
+    raw-logit argmax: `p` one-hot at a non-zero draft (every other logit
+    -inf), or every shard's other scaled logits past float32 at a tiny
+    temperature, where no shard's sample is right."""
+    tp_size, vocab, hidden = 2, 3001, 16
+    weight = torch.zeros(vocab, hidden)
+    if case == "one_hot_at_the_draft":
+        # 16 * -1e38 rounds to -inf; the draft's logit is 16.
+        weight[:] = -1e38
+        draft, temp, want = 1234, 1.0, 1234
+        weight[draft] = 1.0
+    else:
+        # Logits 5e34 (shard 0) and 1e35 (shard 1); at T = 2e-5 both scale
+        # past float32 to +inf, and the draft's logit is 0.
+        weight[3] = 5e34 / hidden
+        weight[2000] = 1e35 / hidden
+        draft, temp, want = 0, 2e-5, 2000
+    owners, width = _verify_owners(weight, tp_size)
+    h = torch.ones(1, hidden)
+    temps = torch.tensor([[temp]])
+    drafts = torch.tensor([draft], dtype=torch.int32)
+    accept_u = torch.ones(1)  # never accepts a non-greedy draft
+    u = torch.full((1, width), 0.5)
+
+    outs = _run_across_ranks(
+        lambda r: distributed_sampling_ops.verify_pure_temp(
+            owners[r], h, drafts, temps, accept_u, u
+        ),
+        tp_size,
+        monkeypatch,
+    )
+    for _, tokens in outs:
+        assert tokens.tolist() == [want]

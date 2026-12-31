@@ -49,6 +49,7 @@ def _make_mock_moe_config():
         is_sequence_parallel=False,
         moe_parallel_config=SimpleNamespace(use_ep=False),
         group_size=32,
+        swiglu_limit=None,
     )
 
 
