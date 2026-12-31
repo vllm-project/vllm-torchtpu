@@ -73,6 +73,7 @@ from torch_tpu._internal.pallas import jax_op
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.distributed.ep_mesh import EP_AXIS_NAME, build_ep_mesh, ep_mesh_index
+from vllm_torchtpu.distributed.row_chunked_all_reduce import row_chunks
 from vllm_torchtpu.kernels.experimental.fused_moe_decode import (
     fused_moe_decode as _kernel_body,
 )
@@ -265,16 +266,34 @@ def _gmm_layer(
         gate = jnp.minimum(gate, swiglu_limit)
         up = jnp.clip(up, -swiglu_limit, swiglu_limit)
         act = jax.nn.silu(gate.astype(jnp.float32)).astype(gate.dtype) * up
-    shared = _quantized_matmul_jax(act, shared_w2, shared_w2_scale.reshape(-1))
-    if shared_gated:
-        shared = (
-            jax.nn.sigmoid(
-                jnp.dot(x, shared_gate_weight.reshape(-1, 1).astype(x.dtype))
-            )
-            * shared
+
+    def shared_plus_routed(rows: slice) -> jax.Array:
+        shared = _quantized_matmul_jax(
+            act[rows], shared_w2, shared_w2_scale.reshape(-1)
         )
-    out = shared + routed
-    return jax.lax.psum(out, EP_AXIS_NAME) if reduce else out
+        if shared_gated:
+            gate_logit = jnp.dot(
+                x[rows], shared_gate_weight.reshape(-1, 1).astype(x.dtype)
+            )
+            shared = jax.nn.sigmoid(gate_logit) * shared
+        return shared + routed[rows]
+
+    if reduce:
+        return jax.lax.psum(shared_plus_routed(slice(None)), EP_AXIS_NAME)
+    tokens = x.shape[0]
+    chunks = row_chunks(tokens, x.shape[1] * x.dtype.itemsize)
+    if chunks == 1:
+        return shared_plus_routed(slice(None))
+    # The caller all-reduces the output in the row chunks of
+    # `row_chunked_all_reduce.row_chunks`. Each chunk's down projection and
+    # sum is its own op, so that chunk's reduction starts once it is done and
+    # the later chunks' run beside it; the split of the concatenation into
+    # those chunks is then no copy. The quantization is per row, so the
+    # values are the same.
+    step = tokens // chunks
+    return jnp.concatenate(
+        [shared_plus_routed(slice(k * step, (k + 1) * step)) for k in range(chunks)]
+    )
 
 
 def _layer(
