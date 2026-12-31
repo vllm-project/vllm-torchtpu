@@ -1831,10 +1831,15 @@ def _check_engine_patches(stage: patch_registry.Stage):
     assert _PARENT_MARKER not in patch_registry._applied
     # Engine-core-only patches (e.g. opt-in wait-overlap hooks) do not run at
     # worker_init; require only engine_core patches registered for this stage.
+    # Patches that return False to re-evaluate per-VllmConfig toggles (e.g.
+    # patch_gc_at_waits) are intentionally not recorded in _applied.
+    re_evaluated = {"vllm_torchtpu.runner.gc_at_waits:patch_gc_at_waits"}
     expected = {
         p.target
         for p in patch_registry.PATCHES
-        if "engine_core" in p.stages and stage in p.stages
+        if "engine_core" in p.stages
+        and stage in p.stages
+        and p.target not in re_evaluated
     }
     assert expected <= patch_registry._applied
     assert (

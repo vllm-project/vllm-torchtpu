@@ -55,6 +55,7 @@ SEQUENCE_PARALLEL_VISION_ARCHITECTURES = (
 # config shows a p90 E2EL and TPS gain. See docs/reference/env_vars.md.
 PAW_CONNECTOR_WARMTH_KEY = "paw_connector_warmth"
 
+
 def _additional_config(vllm_config: "VllmConfig | None") -> dict[str, Any] | None:
     if vllm_config is None:
         return None

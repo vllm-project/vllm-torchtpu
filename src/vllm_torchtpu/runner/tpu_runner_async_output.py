@@ -174,8 +174,8 @@ class AsyncTPUCopyState:
     def wait(self) -> None:
         if self.completed:
             return
-        if gc_at_waits.ENABLED and gc_at_waits.event_pending(self.copy_ready_event):
-            gc_at_waits.collect_due()
+        if gc_at_waits.ENABLED:
+            gc_at_waits.collect_if_pending(self.copy_ready_event)
         self.copy_ready_event.synchronize()
         self.chunks_tpu = None
         self._logprobs_tpu = None

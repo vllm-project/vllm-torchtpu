@@ -39,15 +39,28 @@ _MAIN = threading.main_thread()
 counts = [0, 0, 0]
 
 
+def _due_generation() -> int | None:
+    """Returns the young generation due for collection on the main thread, or None."""
+    if not gc.isenabled() or threading.current_thread() is not _MAIN:
+        return None
+    c0, c1, c2 = gc.get_count()
+    t0, t1, t2 = gc.get_threshold()
+    if t0 == 0 or c0 < t0 // 2:
+        return None
+    if t1 > 0 and c1 + 1 >= t1:
+        # Yield when gen-2 is also due so CPython's next gen-0 overflow
+        # evaluates its native gen-2 heuristic instead of starving it.
+        if t2 > 0 and c2 + 1 >= t2:
+            return None
+        return 1
+    return 0
+
+
 def collect_due() -> None:
     """Runs the next due young-generation collection on the main thread."""
-    if not gc.isenabled():
+    generation = _due_generation()
+    if generation is None:
         return
-    c0, c1, _ = gc.get_count()
-    t0, t1, _ = gc.get_threshold()
-    if t0 == 0 or c0 < t0 // 2 or threading.current_thread() is not _MAIN:
-        return
-    generation = 1 if c1 + 1 >= t1 else 0
     gc.collect(generation)
     counts[generation] += 1
 
@@ -55,6 +68,14 @@ def collect_due() -> None:
 def event_pending(event) -> bool:
     """Whether a torch.tpu.Event has not completed."""
     return not event.query()
+
+
+def collect_if_pending(event) -> None:
+    """Runs a due young collection on the main thread if ``event`` is pending."""
+    if not ENABLED or _due_generation() is None:
+        return
+    if event_pending(event):
+        collect_due()
 
 
 def _wrap_method(cls: type, attr: str, wrapper_fn) -> bool:
@@ -69,22 +90,28 @@ def _wrap_method(cls: type, attr: str, wrapper_fn) -> bool:
 
 
 def _on_spin_wait(_cond: Any) -> None:
-    collect_due()
+    if ENABLED:
+        collect_due()
 
 
-def patch_gc_at_waits(vllm_config: "VllmConfig | None" = None) -> None:
-    """Installs wait-boundary young-GC hooks when ``tpu_gc_at_waits`` is enabled."""
+def patch_gc_at_waits(vllm_config: "VllmConfig | None" = None) -> bool:
+    """Installs wait-boundary young-GC hooks when ``tpu_gc_at_waits`` is enabled.
+
+    Returns ``False`` so ``patch_registry.apply`` re-evaluates the flag for
+    subsequent ``VllmConfig`` instances in the same or forked process.
+    """
     global ENABLED
-    if additional_config_flags.gc_at_waits_enabled(vllm_config):
-        ENABLED = True
+    if vllm_config is not None:
+        ENABLED = additional_config_flags.gc_at_waits_enabled(vllm_config)
     if not ENABLED:
-        return
+        return False
 
     from vllm.v1.executor.multiproc_executor import FutureWrapper
 
     def _make_wait_briefly(orig_wait_briefly):
         def wait_briefly(self, pending, deadline):
-            collect_due()
+            if ENABLED:
+                collect_due()
             return orig_wait_briefly(self, pending, deadline)
 
         return wait_briefly
@@ -98,3 +125,4 @@ def patch_gc_at_waits(vllm_config: "VllmConfig | None" = None) -> None:
             "tpu_gc_at_waits=True: due young-generation collections run at "
             "wait boundaries"
         )
+    return False

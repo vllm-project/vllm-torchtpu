@@ -62,6 +62,24 @@ def test_collects_when_half_the_threshold_is_reached(thresholds, monkeypatch):
     assert calls == [0, 1]
 
 
+def test_yields_to_cpython_when_gen2_is_due(thresholds, monkeypatch):
+    calls = []
+    monkeypatch.setattr(gc_at_waits.gc, "collect", lambda g: calls.append(g))
+    # With t2=10 and c2=9, c1+1 >= t1 and c2+1 >= t2 yields to CPython's
+    # automatic gen-2 heuristic instead of starving gen-2.
+    monkeypatch.setattr(gc_at_waits.gc, "get_count", lambda: (350, 9, 9))
+    gc_at_waits.collect_due()
+    assert calls == []
+    # When gen-2 is disabled (t2=0), gen-1 still runs at waits.
+    monkeypatch.setattr(gc_at_waits.gc, "get_threshold", lambda: (700, 10, 0))
+    gc_at_waits.collect_due()
+    assert calls == [1]
+    # When gen-1 is disabled (t1=0), collect_due runs gen-0 instead of gen-1.
+    monkeypatch.setattr(gc_at_waits.gc, "get_threshold", lambda: (700, 0, 10))
+    gc_at_waits.collect_due()
+    assert calls == [1, 0]
+
+
 def test_runs_real_collections_and_resets_the_count(thresholds):
     keep = _allocate(500)
     assert gc.get_count()[0] >= 350
@@ -209,11 +227,72 @@ def test_flag_off_installs_nothing(monkeypatch):
     before_future = FutureWrapper.wait_briefly
     monkeypatch.setattr(spin_wait, "_WAIT_HOOKS", [])
     monkeypatch.setattr(gc_at_waits, "ENABLED", False)
-    gc_at_waits.patch_gc_at_waits(vllm_config=SimpleNamespace(additional_config={}))
+    assert (
+        gc_at_waits.patch_gc_at_waits(vllm_config=SimpleNamespace(additional_config={}))
+        is False
+    )
     assert SpinCondition.wait is before_spin
     assert FutureWrapper.wait_briefly is before_future
     assert gc_at_waits._on_spin_wait not in spin_wait._WAIT_HOOKS
     assert gc_at_waits.ENABLED is False
+
+
+def test_sequential_configs_toggle_enabled_both_directions(monkeypatch):
+    from vllm_torchtpu import patch_registry
+
+    seen = []
+    monkeypatch.setattr(spin_wait, "_WAIT_HOOKS", [])
+    monkeypatch.setattr(spin_wait, "_READ_HOOKS", [])
+    monkeypatch.setattr(spin_wait, "_CONDITION_ONLY_HOOKS", set())
+    monkeypatch.setattr(spin_wait, "spinloop_ext_enabled", lambda: False)
+    monkeypatch.setattr(
+        SpinCondition,
+        "wait",
+        lambda self, timeout_ms=None: seen.append(("spin_wait", timeout_ms)),
+    )
+    monkeypatch.setattr(
+        SpinCondition,
+        "record_read",
+        lambda self: seen.append("record_read"),
+    )
+    monkeypatch.setattr(FutureWrapper, "wait_briefly", FutureWrapper.wait_briefly)
+    monkeypatch.setattr(gc_at_waits, "ENABLED", False)
+    monkeypatch.setattr(gc_at_waits, "collect_due", lambda: seen.append("collect"))
+    target = "vllm_torchtpu.runner.gc_at_waits:patch_gc_at_waits"
+    patch_entry = next(p for p in patch_registry.PATCHES if p.target == target)
+    monkeypatch.setattr(patch_registry, "PATCHES", (patch_entry,))
+    monkeypatch.setattr(patch_registry, "_applied", set())
+
+    off_cfg = SimpleNamespace(additional_config={})
+    on_cfg = SimpleNamespace(
+        additional_config={additional_config_flags.GC_AT_WAITS_KEY: True}
+    )
+
+    # Off -> On: second config installs and enables hooks.
+    patch_registry.apply("engine_core", vllm_config=off_cfg)
+    assert gc_at_waits.ENABLED is False
+    assert target not in patch_registry._applied
+
+    patch_registry.apply("engine_core", vllm_config=on_cfg)
+    assert gc_at_waits.ENABLED is True
+    assert target not in patch_registry._applied
+
+    future = FutureWrapper(
+        futures_queue=deque(),
+        get_response=lambda: None,
+        wait_for_response=lambda pending, deadline: seen.append("future_wait"),
+    )
+    SpinCondition.wait(object(), 1)
+    future.wait_briefly([1], 2.0)
+    assert seen == ["collect", ("spin_wait", 1), "collect", "future_wait"]
+
+    # On -> Off: third config clears ENABLED and suppresses both hooks.
+    seen.clear()
+    patch_registry.apply("engine_core", vllm_config=off_cfg)
+    assert gc_at_waits.ENABLED is False
+    SpinCondition.wait(object(), 1)
+    future.wait_briefly([1], 2.0)
+    assert seen == [("spin_wait", 1), "future_wait"]
 
 
 def test_wrap_method_raises_on_missing_attr():
@@ -268,19 +347,24 @@ def test_event_pending():
         gc_at_waits.event_pending(_Event(raises=True))
 
 
-def test_copy_wait_collects_only_while_pending(monkeypatch):
+def test_copy_wait_collects_only_while_pending(thresholds, monkeypatch):
     from vllm_torchtpu.runner.tpu_runner_async_output import AsyncTPUCopyState
 
     seen = []
 
     class _SyncEvent(_Event):
+        def query(self):
+            seen.append("query")
+            return super().query()
+
         def synchronize(self):
             seen.append("sync")
 
+    monkeypatch.setattr(gc_at_waits.gc, "get_count", lambda: (350, 0, 0))
     monkeypatch.setattr(gc_at_waits, "collect_due", lambda: seen.append("collect"))
     for enabled, done, expect in (
-        (True, False, ["collect", "sync"]),
-        (True, True, ["sync"]),
+        (True, False, ["query", "collect", "sync"]),
+        (True, True, ["query", "sync"]),
         (False, False, ["sync"]),
     ):
         seen.clear()
@@ -290,6 +374,25 @@ def test_copy_wait_collects_only_while_pending(monkeypatch):
         )
         state.wait()
         assert seen == expect and state.completed
+
+    # When not due or on a non-main thread, event.query() is skipped.
+    seen.clear()
+    monkeypatch.setattr(gc_at_waits, "ENABLED", True)
+    monkeypatch.setattr(gc_at_waits.gc, "get_count", lambda: (100, 0, 0))
+    AsyncTPUCopyState(
+        chunks_cpu=[], chunk_real_lens=[], copy_ready_event=_SyncEvent(done=False)
+    ).wait()
+    assert seen == ["sync"]
+
+    seen.clear()
+    monkeypatch.setattr(gc_at_waits.gc, "get_count", lambda: (350, 0, 0))
+    state = AsyncTPUCopyState(
+        chunks_cpu=[], chunk_real_lens=[], copy_ready_event=_SyncEvent(done=False)
+    )
+    t = threading.Thread(target=state.wait)
+    t.start()
+    t.join()
+    assert seen == ["sync"]
 
 
 def test_worker_init_forwards_vllm_config_to_patch_registry(monkeypatch):
