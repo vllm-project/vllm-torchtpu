@@ -976,7 +976,8 @@ def test_the_fp8_method_bounds_the_grouped_path_to_a_layers_primaries(
 ):
     """The FP8 method passes the grouped path the primaries `apply` recorded on
     a placed layer of a copies table, every slot of a layer the table does not
-    place, and nothing without copies; the op it prebuilds takes the same."""
+    place, and nothing without copies; the op it prebuilds takes the same, and
+    the method's top-k weight dtype, so it is the op the forward looks up."""
     from vllm_torchtpu.layers.adapter.quantization import fp8
 
     if table == "none":
@@ -995,11 +996,13 @@ def test_the_fp8_method_bounds_the_grouped_path_to_a_layers_primaries(
     # vLLM builds one quant method per MoE layer.
     methods = [object.__new__(fp8.VllmFp8MoEMethodTPU) for _ in range(2)]
     assert methods[0]._gmm_primary_experts is None  # before the weights load
+    methods[0]._tpu_topk_weights_float32 = True
     for method, runner in zip(methods, (placed, unplaced)):
         method._prebuild_grouped_path(runner.routed_experts, "silu")
     want = (4, 4) if table == "copies" else (None, None)
     assert tuple(m._gmm_primary_experts for m in methods) == want
     assert [kw["num_primary_experts"] for kw in prebuilt] == list(want)
+    assert [kw["topk_weights_float32"] for kw in prebuilt] == [True, False]
 
 
 @pytest.mark.parametrize("table", ["permutation", "copies"])
@@ -1041,6 +1044,13 @@ def test_the_grouped_op_needs_the_bound_under_copies_only_when_built(
             get()
     op = get(num_primary_experts=bound)
     assert len(built) == 1
+    assert built[0].keywords["num_primary_experts"] == bound
+    if table == "copies":
+        # Another bound is another program and another cache entry.
+        other = get(num_primary_experts=5)
+        assert other is not op
+        assert len(built) == 2
+        assert built[1].keywords["num_primary_experts"] == 5
 
     def no_table_read():
         raise AssertionError("the table was read on a cached lookup")
