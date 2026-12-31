@@ -129,6 +129,7 @@ from vllm_torchtpu.runner.kv_cache_dsv4 import DsV4KVCacheAllocator
 from vllm_torchtpu.runner.kv_group_size import (
     kv_cache_group_size,
     kv_cache_layer_buckets,
+    sizing_layer_buckets,
 )
 from vllm_torchtpu.runner.kv_page_runs import bind_kv_page_runs
 from vllm_torchtpu.runner.model_adapters import ModelAdapter
@@ -1401,10 +1402,13 @@ class KVCacheManager:
                 entry = replace_layer_spec(
                     entry, dataclasses.replace(leaf, page_size_padded=None)
                 )
+            if getattr(mod, "is_draft_layer", False) is True:
+                entry = mark_entry_as_draft(entry)
             bucket_specs[name] = entry
         if all_real_specs and bucket_specs:
             buckets = kv_cache_layer_buckets(bucket_specs)
-            group_size = kv_cache_group_size([len(b) for b in buckets], rule)
+            sizing_buckets = sizing_layer_buckets(bucket_specs, buckets)
+            group_size = kv_cache_group_size([len(b) for b in sizing_buckets], rule)
             num_attn_groups = sum(
                 (len(b) + group_size - 1) // group_size
                 for b in buckets

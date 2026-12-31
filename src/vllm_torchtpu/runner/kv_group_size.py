@@ -62,6 +62,27 @@ def kv_cache_layer_buckets(
     return [list(bucket) for bucket in kcp._bucket_layers(layer_configs)]
 
 
+def sizing_layer_buckets(
+    layer_configs: dict[str, KVCacheLayerConfig],
+    layer_buckets: list[list[str]],
+) -> list[list[str]]:
+    """Return the buckets that determine uniform-page group size.
+
+    Matches vLLM's `_get_kv_cache_groups_uniform_page_size`: draft-only
+    `SlidingWindowManager` buckets are excluded from sizing so they do not
+    shrink the target model's group size.
+    """
+
+    def _is_windowed_draft_bucket(layers: list[str]) -> bool:
+        return all(layer_configs[n].is_draft for n in layers) and issubclass(
+            layer_configs[layers[0]].manager_cls, SlidingWindowManager
+        )
+
+    return [
+        layers for layers in layer_buckets if not _is_windowed_draft_bucket(layers)
+    ] or layer_buckets
+
+
 def get_kv_cache_groups_uniform_page_size(
     layer_configs: dict[str, KVCacheLayerConfig], rule: str
 ) -> list[KVCacheGroup]:
@@ -73,15 +94,7 @@ def get_kv_cache_groups_uniform_page_size(
     configurable hook, so the group-sizing step cannot be wrapped cleanly.
     """
     layer_buckets = kv_cache_layer_buckets(layer_configs)
-
-    def _is_windowed_draft_bucket(layers: list[str]) -> bool:
-        return all(layer_configs[n].is_draft for n in layers) and issubclass(
-            layer_configs[layers[0]].manager_cls, SlidingWindowManager
-        )
-
-    sizing_buckets = [
-        layers for layers in layer_buckets if not _is_windowed_draft_bucket(layers)
-    ] or layer_buckets
+    sizing_buckets = sizing_layer_buckets(layer_configs, layer_buckets)
     group_size = kv_cache_group_size([len(b) for b in sizing_buckets], rule)
     grouped_layers = []
     for layers in layer_buckets:

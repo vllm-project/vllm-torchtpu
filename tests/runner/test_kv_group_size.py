@@ -263,10 +263,12 @@ class _FakeAttn(Attention):
         *,
         attn_type=AttentionType.DECODER,
         kv_sharing_target_layer_name=None,
+        is_draft_layer: bool = False,
     ):
         self._spec = spec
         self.attn_type = attn_type
         self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
+        self.is_draft_layer = is_draft_layer
 
     def get_kv_cache_config(self, vllm_config):
         return self._spec
@@ -638,4 +640,62 @@ def test_select_attention_free_compact_mamba_layout_uses_gcd_builder(monkeypatch
     assert recorded["mamba_slot_bytes"] == (
         8 * small_mamba.spec.real_page_size_bytes
         + 12 * large_mamba.spec.real_page_size_bytes
+    )
+
+
+@pytest.mark.parametrize("rule", ["min", "gcd"])
+def test_update_mamba_page_size_padded_excludes_windowed_draft_bucket(
+    monkeypatch, rule
+):
+    """Windowed draft-only buckets do not shrink hybrid uniform-page group_size."""
+    _set_rule(monkeypatch, rule)
+
+    base_attn = AttentionSpec(
+        block_size=16, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
+    )
+    full_spec = FullAttentionManager.layer_config(base_attn)
+    sw_spec = SlidingWindowManager.layer_config(base_attn, sliding_window=64)
+    sw_draft_spec = replace(sw_spec, is_draft=True)
+    mamba_spec = MambaManager.layer_config(
+        MambaSpec(block_size=16, shapes=((4, 64),), dtypes=(torch.bfloat16,)),
+        enable_prefix_caching=True,
+    )
+    # 4 full + 2 sliding-window draft + 4 mamba: excluding the windowed draft
+    # bucket keeps group_size=4 (2 attn groups + 1 mamba group), whereas
+    # sizing over all buckets would shrink group_size to 2 (3 attn + 2 mamba).
+    layers = {
+        **{f"full_{i}": _FakeAttn(full_spec) for i in range(4)},
+        **{f"draft_sw_{i}": _FakeAttn(sw_spec, is_draft_layer=True) for i in range(2)},
+        **{f"mamba_{i}": _FakeMamba(mamba_spec) for i in range(4)},
+    }
+    mgr, runner, recorded = _make_manager(monkeypatch, full_spec.spec.page_size_bytes)
+    mgr._update_mamba_page_size_padded(layers)
+
+    expected_uniform = (
+        2 * full_spec.spec.page_size_bytes + mamba_spec.spec.real_page_size_bytes
+    )
+    assert recorded["group_size"] == 4
+    assert recorded["num_attn_groups"] == 2
+    assert recorded["num_mamba_groups"] == 1
+    assert runner._hybrid_uniform_page_size_bytes == expected_uniform
+
+    padded_mamba = MambaManager.layer_config(
+        MambaSpec(
+            block_size=16,
+            shapes=((4, 64),),
+            dtypes=(torch.bfloat16,),
+            page_size_padded=expected_uniform,
+        ),
+        enable_prefix_caching=True,
+    )
+    planner_specs = {
+        **{f"full_{i}": full_spec for i in range(4)},
+        **{f"draft_sw_{i}": sw_draft_spec for i in range(2)},
+        **{f"mamba_{i}": padded_mamba for i in range(4)},
+    }
+    planner_groups = kv_group_size.get_kv_cache_groups_uniform_page_size(
+        planner_specs, rule
+    )
+    assert len(planner_groups) == (
+        recorded["num_attn_groups"] + recorded["num_mamba_groups"]
     )
