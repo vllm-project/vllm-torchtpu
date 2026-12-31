@@ -82,7 +82,10 @@ class FakeRoutedExperts(RoutedExperts):
         self.moe_config.ep_size = 1
         self.moe_config.ep_rank = 0
         self.moe_config.swiglu_alpha = 1.702
-        self.moe_config.swiglu_limit = 7.0
+        # Only swigluoai reads the limit; SiLU with a limit is the clamped form.
+        self.moe_config.swiglu_limit = (
+            7.0 if activation.startswith("swigluoai") else None
+        )
         self.moe_config.swiglu_beta = 1.0
         self.moe_config.moe_parallel_config = MagicMock()
         self.moe_config.moe_parallel_config.use_ep = use_ep

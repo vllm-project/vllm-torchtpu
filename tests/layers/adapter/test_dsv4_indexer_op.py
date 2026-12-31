@@ -109,6 +109,21 @@ def test_deepseek_v4_gets_a_full_window_length(k, expected):
     assert static_verify_q_len(_config("deepseek_v4", k)) == expected
 
 
+def test_a_model_directory_declares_the_static_verify_pass(monkeypatch):
+    """A model whose directory turns on `static_verify_windows` gets the
+    full window length; the knob and a config without speculation still
+    give none."""
+    from model_features_test_utils import turn_on
+
+    assert static_verify_q_len(_config("other", 5)) is None
+    turn_on(monkeypatch, static_verify_windows=True)
+    assert static_verify_q_len(_config("other", 5)) == 6
+    assert static_verify_q_len(_config("other", 6)) == 7
+    assert static_verify_q_len(_config("other", None)) is None
+    monkeypatch.setattr(envs, "TPU_SPEC_STATIC_VERIFY", False)
+    assert static_verify_q_len(_config("other", 5)) is None
+
+
 def test_no_speculative_config_means_no_static_length():
     assert static_verify_q_len(_config("deepseek_v4", None)) is None
     assert static_verify_q_len(None) is None

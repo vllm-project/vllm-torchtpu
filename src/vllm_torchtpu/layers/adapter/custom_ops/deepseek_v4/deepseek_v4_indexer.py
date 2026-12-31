@@ -27,7 +27,7 @@ from vllm.models.deepseek_v4 import attention as dsv4_attention
 from vllm.models.deepseek_v4.attention import DeepseekV4Indexer, DeepseekV4IndexerCache
 from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
 
-from vllm_torchtpu import envs
+from vllm_torchtpu import envs, model_features
 from vllm_torchtpu.kernels.deepseek_v4.compress_and_store import (
     config as compressor_config,
 )
@@ -71,10 +71,12 @@ def static_verify_q_len(vllm_config: VllmConfig | Any | None) -> int | None:
     attention backend reads the same segment as the prefill-only bucket,
     which the ragged-paged-attention kernels skip when no chunk prefill size
     is set, so this length exists only for models whose ops implement the
-    pass. (The runner gives head_dim 64 models the same segment when every
-    attention kernel has a PREFILL stage of 1 + K queries; see
-    ``runner/verify_prefill_stage.py``.) The runner and both ops call this
-    one function so the gate and the ``+ 1`` cannot drift apart.
+    pass: DeepSeek-V4, and a model whose directory turns on the shared
+    feature ``static_verify_windows``. (The runner gives head_dim 64 models
+    the same segment when every attention kernel has a PREFILL stage of
+    1 + K queries; see ``runner/verify_prefill_stage.py``.) The runner and
+    both ops call this one function so the gate and the ``+ 1`` cannot drift
+    apart.
     ``TPU_SPEC_STATIC_VERIFY=0`` turns the pass off (every window stays on
     the mixed pass); it cannot turn it on for a model whose ops do not
     implement it.
@@ -91,7 +93,10 @@ def static_verify_q_len(vllm_config: VllmConfig | Any | None) -> int | None:
         vllm_config, "model_config", None
     )
     hf_config = getattr(model_config, "hf_config", None)
-    if getattr(hf_config, "model_type", None) not in STATIC_VERIFY_MODEL_TYPES:
+    if (
+        getattr(hf_config, "model_type", None) not in STATIC_VERIFY_MODEL_TYPES
+        and not model_features.current().static_verify_windows
+    ):
         return None
     return verify_window_len(spec)
 
