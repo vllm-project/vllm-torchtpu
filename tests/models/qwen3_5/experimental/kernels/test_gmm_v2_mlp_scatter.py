@@ -257,6 +257,109 @@ def test_mlp_scatter_sends_its_groups_rows_past_a_group_offset():
             np.testing.assert_array_equal(recv[dest[m, j], slot[m, j]], ref[m, j])
 
 
+def _fp8_block_weights(w, block=256):
+    """w [g, k, n] as fp8 e4m3 with one f32 scale per `block` rows of each
+    column: (weights, scales [g, k / block, 1, n])."""
+    g, k, n = w.shape
+    blocks = w.reshape(g, k // block, block, n)
+    scale = jnp.max(jnp.abs(blocks), axis=2, keepdims=True) / 448.0
+    scale = jnp.where(scale > 0, scale, 1.0)
+    q = (blocks / scale).astype(jnp.float8_e4m3fn).reshape(g, k, n)
+    return q, scale.astype(jnp.float32)
+
+
+@pytest.mark.timeout(900, method="thread")
+@pytest.mark.multichip
+def test_mlp_scatter_fp8_experts_at_the_decode_shape():
+    """fp8 experts at the decode shape (H 8192, I 2048, block-256 scales),
+    which gmm_v2 splits into n tiles in v7's VMEM, with the served 4 row
+    stage slots: every routed row lands bitwise gmm_v2_mlp's at its
+    destination, with an expert without rows, odd row counts and an expert
+    spanning two 64-row tiles."""
+    devices = _require_eight_tpu_devices()
+    n, groups, hidden, inter = 8, 4, 8192, 2048
+    mesh = Mesh(np.asarray(devices).reshape(n, 1), (DP_AXIS, TP_AXIS))
+    sizes = np.asarray([5, 0, 17, 70], np.int32)
+    routed = int(sizes.sum())
+    size_m = -(-routed // 16) * 16
+    k1, k2, kx = jax.random.split(jax.random.key(17), 3)
+    w1, s1 = _fp8_block_weights(jax.random.normal(k1, (groups, hidden, 2 * inter)))
+    w2, s2 = _fp8_block_weights(jax.random.normal(k2, (groups, inter, hidden)))
+    lhs = (jax.random.normal(kx, (n, size_m, hidden)) / 4).astype(jnp.bfloat16)
+    rng = np.random.default_rng(17)
+    dest = rng.integers(0, n, size=(n, size_m)).astype(np.int32)
+    dest[:, routed:] = 0
+    slot = np.zeros((n, size_m), np.int32)
+    expected = np.zeros((n,), np.int32)
+    num_recv = n * size_m
+    for d in range(n):
+        senders = [(m, j) for m in range(n) for j in range(routed) if dest[m, j] == d]
+        perm = rng.permutation(num_recv)[: len(senders)]
+        for (m, j), r in zip(senders, perm):
+            slot[m, j] = r
+        expected[d] = sum(1 for m, _ in senders if m != d)
+
+    def body(lhs, dest, slot, me, expected):
+        recv = gmm_v2_mlp_scatter(
+            lhs[0, 0],
+            w1,
+            w2,
+            jnp.asarray(sizes),
+            s1,
+            s2,
+            jnp.zeros((1,), jnp.int32),
+            dest[0, 0],
+            slot[0, 0],
+            me[0, 0],
+            expected[0, 0],
+            num_recv_rows=num_recv,
+            axis=DP_AXIS,
+            num_members=n,
+            collective_id=0,
+            fuse_act="silu",
+            maybe_quantize_lhs=False,
+            stage_slots=4,
+        )
+        ref = gmm_v2_mlp(
+            lhs[0, 0],
+            w1,
+            w2,
+            jnp.asarray(sizes),
+            s1,
+            s2,
+            fuse_act="silu",
+            maybe_quantize_lhs=False,
+        )
+        return recv.reshape(num_recv, hidden)[None, None], ref[None, None]
+
+    spec = P(DP_AXIS, TP_AXIS)
+
+    def per_member(a):
+        return jnp.asarray(a).reshape(n, 1, *a.shape[1:])
+
+    recv, ref = jax.jit(
+        jax.shard_map(
+            body,
+            mesh=mesh,
+            in_specs=(spec,) * 5,
+            out_specs=(spec, spec),
+            check_vma=False,
+        )
+    )(
+        lhs.reshape(n, 1, size_m, hidden),
+        per_member(dest),
+        per_member(slot),
+        per_member(np.arange(n, dtype=np.int32)[:, None]),
+        per_member(expected[:, None]),
+    )
+    assert np.abs(np.asarray(ref[:, 0, :routed], np.float32)).max() > 0
+    recv = np.asarray(recv).view(np.uint16)[:, 0]
+    ref = np.asarray(ref).view(np.uint16)[:, 0]
+    for m in range(n):
+        for j in range(routed):
+            np.testing.assert_array_equal(recv[dest[m, j], slot[m, j]], ref[m, j])
+
+
 @pytest.mark.parametrize(
     "dtype, size_n, supported",
     [

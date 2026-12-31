@@ -1857,7 +1857,9 @@ def make_mlp_configs(
 
     The two projections keep the tiles `gmm_v2` picks for them; the fused
     kernel's row tile is at most either projection's. It requires a fused
-    activation, one k and one n tile for each projection, FP32 scales of shape
+    activation, one k tile for each projection (so every column sums its k
+    blocks in `gmm_v2`'s order; the kernel splits the columns into its own
+    parts, whatever n tiles `gmm_v2` picks), FP32 scales of shape
     [size_group, num_blocks, 1, n] applied after the matmul (blocks of at least
     the MXU column size), unquantized activations, unpacked weights of a dtype
     in MLP_WEIGHT_DTYPES, a w2 that takes every gate/up output column, and
@@ -1870,10 +1872,8 @@ def make_mlp_configs(
     if reason is not None:
         return reason
 
-    # Tiles as gmm_v2 picks them with its default VMEM limit. Its tile budget
-    # counts three buffers of each projection's weight tile, so with one weight
-    # tile per projection, the one copy of both projections' weights this
-    # kernel holds stays within two thirds of that limit.
+    # Tiles as gmm_v2 picks them with its default VMEM limit: the row tiles
+    # and the k tiling of the two-kernel path this kernel reproduces.
     tiling_limit_bytes = int(
         pltpu.get_tpu_info().vmem_capacity_bytes * DEFAULT_VMEM_LIMIT_FRACTION
     )
@@ -1955,8 +1955,6 @@ def make_mlp_configs(
             return f"{name} activations quantize to {c.lhs_cfgs.quant_dtype}"
         if c.tiles.tile_k != c.dims.size_k:
             return f"{name} tile_k={c.tiles.tile_k} splits size_k={c.dims.size_k}"
-        if c.tiles.tile_n * (2 if c.fuse_act else 1) != c.dims.size_n:
-            return f"{name} tile_n={c.tiles.tile_n} splits size_n={c.dims.size_n}"
     if up.out_size_n % num_parts:
         return f"intermediate size {up.out_size_n} splits unevenly in {num_parts}"
     if down.dims.size_n % down_parts:

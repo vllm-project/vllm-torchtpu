@@ -1412,6 +1412,109 @@ def test_gmm_v2_mlp_matches_two_calls_bitwise_served_shapes(
     )
 
 
+def _align_rows(rows: int) -> int:
+    return -(-rows // 16) * 16
+
+
+# The Qwen3.8 decode shape per TensorCore with fp8 experts: rows per local
+# expert around 16 (16 experts) and 32 (8 experts), with empty experts, odd
+# counts and an expert spanning three 64-row tiles.
+_FP8_DECODE_SIZES = [
+    [16, 0, 17, 15, 1, 31, 16, 0, 14, 18, 16, 33, 2, 16, 15, 16],
+    [32, 29, 0, 150, 35, 1, 32, 31],
+]
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("block_size", [256, None])
+@pytest.mark.parametrize(
+    "buckets, tile_rows", [(None, None), ((16,), None), (None, 32)]
+)
+@pytest.mark.parametrize("sizes", _FP8_DECODE_SIZES)
+def test_gmm_v2_mlp_fp8_experts_match_two_calls_bitwise_decode_shape(
+    sizes, buckets, tile_rows, block_size
+):
+    """fp8 experts at the decode shape, which gmm_v2 splits into n tiles in
+    v7's VMEM: bitwise the two gmm_v2 calls on bf16 activations."""
+    _require_tpu()
+
+    w1, s1, w2, s2 = _mlp_inputs(
+        len(sizes),
+        8192,
+        2048,
+        8192,
+        seed=len(sizes),
+        block_size=block_size,
+        weight_dtype=jnp.float8_e4m3fn,
+    )
+    size_m = _align_rows(sum(sizes) + 5)
+    lhs = jax.random.uniform(jax.random.key(7), (size_m, 8192), jnp.bfloat16, -4, 4)
+    _assert_mlp_bitwise(
+        lhs, w1, s1, w2, s2, sizes, 0, 2, buckets=buckets, tile_rows=tile_rows
+    )
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("block_size", [256, None])
+@pytest.mark.parametrize("group_offset", [0, 3])
+def test_gmm_v2_mlp_fp8_experts_match_dequantized_reference_decode_shape(
+    group_offset, block_size
+):
+    """fp8 experts at the decode shape against a float32 reference on the
+    dequantized weights (no gmm_v2 code): gate/up, the activation rounded to
+    bfloat16 as the kernel keeps it, then down."""
+    _require_tpu()
+
+    sizes = [5, 3, 0, 32, 17, 1, 0, 70, 9, 31, 2]
+    inter = 2048
+    w1, s1, w2, s2 = _mlp_inputs(
+        8,
+        8192,
+        inter,
+        8192,
+        seed=11,
+        block_size=block_size,
+        weight_dtype=jnp.float8_e4m3fn,
+    )
+    lhs = jax.random.uniform(
+        jax.random.key(8), (_align_rows(sum(sizes)), 8192), jnp.bfloat16, -1, 1
+    )
+    group_sizes = jnp.asarray(sizes, jnp.int32)
+    offset = jnp.asarray([group_offset], jnp.int32)
+    up = reference_gmm(
+        lhs.astype(jnp.float32), w1, group_sizes, rhs_scale=s1, group_offset=offset
+    )
+    inter_rows = jax.nn.silu(up[:, :inter]) * up[:, inter:]
+    inter_rows = inter_rows.astype(jnp.bfloat16).astype(jnp.float32)
+    expected = reference_gmm(
+        inter_rows, w2, group_sizes, rhs_scale=s2, group_offset=offset
+    )
+    actual = gmm_v2_mlp(
+        lhs,
+        w1,
+        w2,
+        group_sizes,
+        s1,
+        s2,
+        offset,
+        fuse_act="silu",
+        maybe_quantize_lhs=False,
+    )
+    start = sum(sizes[:group_offset])
+    stop = start + sum(sizes[group_offset : group_offset + 8])
+    expected = np.asarray(expected[start:stop])
+    peak = np.abs(expected).max()
+    assert peak > 0
+    # Near-zero outputs carry the bf16 roundings of the activation at the
+    # scale of the largest outputs, which grow with K.
+    np.testing.assert_allclose(
+        np.asarray(actual[start:stop], np.float32),
+        expected,
+        rtol=2**-6,
+        atol=2**-10 * peak,
+    )
+
+
 def _mlp_shapes(
     num_groups=8,
     size_k=1024,
@@ -1634,17 +1737,58 @@ def test_gmm_v2_mlp_refuses_w2_rows_other_than_the_activation_width(
     )
 
 
-def test_gmm_v2_mlp_refuses_weights_gmm_v2_splits(monkeypatch):
-    """Experts too large for one weight tile in gmm_v2's VMEM limit."""
+def test_gmm_v2_mlp_refuses_weights_gmm_v2_splits_along_k(monkeypatch):
+    """Experts whose K gmm_v2 splits into tiles, whose k sums the two calls
+    add in another order."""
     _validation_tpu_info(monkeypatch)
     # Long K with a narrow intermediate: K splits once N is at its floor.
     assert _mlp_reason(*_mlp_shapes(size_k=65536, size_inter=256)) == (
         "gate/up tile_k=32768 splits size_k=65536"
     )
-    # A wide intermediate: N splits first.
-    assert _mlp_reason(*_mlp_shapes(size_k=8192, size_inter=4096)) == (
-        "gate/up tile_n=2048 splits size_n=8192"
+
+
+def test_gmm_v2_mlp_takes_fp8_experts_at_the_decode_shape(monkeypatch):
+    """At the Qwen3.8 decode shape gmm_v2 splits fp8 gate/up weights into
+    1024-column tiles in 64 MiB of VMEM. The fused kernel takes the columns
+    in its own parts, so it admits them while one expert's weights fit next
+    to its row tiles, and its VMEM count refuses wider ones."""
+    _validation_tpu_info(monkeypatch)
+    fp8 = jnp.float8_e4m3fn
+    size_k, inter, size_n = 8192, 2048, 8192
+    shapes = _mlp_shapes(16, size_k, inter, size_n, weight_dtype=fp8)
+    lhs = jax.ShapeDtypeStruct((3840, size_k), jnp.bfloat16)
+    sizes = jax.ShapeDtypeStruct((16,), jnp.int32)
+    offset = jax.ShapeDtypeStruct((1,), jnp.int32)
+    cfgs = make_mlp_configs(
+        lhs, *shapes, sizes, offset, fuse_act="silu", num_parts=2, down_parts=1
     )
+    assert not isinstance(cfgs, str), cfgs
+    assert cfgs.up.tiles.tile_n == 1024 and cfgs.up.tiles.tile_k == size_k
+    assert cfgs.tile_m == 64 and cfgs.bucket_ms == (32, 64)
+    tile_m, sub, part = 64, 16, inter // 2
+    allocated = {
+        "w1 gate and up slots": size_k * 2 * inter,
+        "w1 scale slots": size_k // 256 * 2 * inter * 4,
+        "w2 slots": inter * size_n,
+        "w2 scale slots": inter // 256 * size_n * 4,
+        "lhs tiles": 2 * tile_m * size_k * 2,
+        "out tiles": 2 * tile_m * size_n * 2,
+        "inter": tile_m * inter * 2,
+        "partial_out": sub * size_n * 2,
+        "accumulators": tile_m * (2 * part + size_n) * 4,
+    }
+    assert mlp_vmem_bytes(cfgs) == sum(allocated.values()) == 58_458_112
+    # The served scatter form: 4 stage slots of fp8 combine rows with the
+    # owner tail (top-10, 4 shared rows per token) on landing rows.
+    served = ScatterStage(4, (10, 4), fp8_combine=True, wave=True)
+    assert mlp_vmem_bytes(cfgs, served) == 58_884_096
+    assert _mlp_reason(*shapes, stage=served) is None
+    assert _mlp_reason(*shapes, maybe_quantize_lhs=False) is None
+    # Twice the intermediate: 64 MiB of gate/up weights per expert.
+    wide = _mlp_shapes(16, size_k, 2 * inter, size_n, weight_dtype=fp8)
+    reason = _mlp_reason(*wide)
+    assert reason is not None and reason.startswith("the kernel holds ")
+    assert reason.endswith(f"over the limit of {int(0.96 * 64 * 1024 * 1024)}")
 
 
 def test_gmm_v2_mlp_refuses_packed_weights(monkeypatch):
