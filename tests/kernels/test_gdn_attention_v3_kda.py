@@ -1149,7 +1149,7 @@ class KdaAttentionV3Test(parameterized.TestCase):
 
     @parameterized.named_parameters(
         dict(testcase_name="one_tile", num_seqs=3, states="dense"),
-        # The ring holds DECODE_RING_GROUPS (4) tiles of 4 sequences: these
+        # The ring holds DECODE_RING_GROUPS (6) tiles of 4 sequences: these
         # wrap it.
         dict(testcase_name="ragged_wrap", num_seqs=37, states="dense"),
         dict(testcase_name="wrap_bf16", num_seqs=70, states="dense_bf16"),
