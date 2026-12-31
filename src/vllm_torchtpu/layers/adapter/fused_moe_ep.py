@@ -768,9 +768,9 @@ def _extract_gemma4_per_expert_scale(layer) -> torch.Tensor | None:
     if getattr(layer, "scoring_func", None) != "softmax":
         return None
     scale = getattr(router, "per_expert_scale", None)
-    if not isinstance(scale, torch.Tensor) or scale.ndim != 1:
+    if not isinstance(scale, torch.Tensor):
         return None
-    if scale.shape[0] != layer.global_num_experts:
+    if scale.ndim != 1 or scale.shape[0] != layer.global_num_experts:
         return None
     return scale
 
