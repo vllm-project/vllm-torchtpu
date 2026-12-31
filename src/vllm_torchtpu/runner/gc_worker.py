@@ -154,16 +154,15 @@ def _callback(phase: str, info: dict[str, Any]) -> None:
 
 
 def untrack_new(requests: dict[str, Any], scheduler_output: Any) -> None:
-    """Untrack pure-int token lists of newly admitted requests."""
+    """Untrack pure-int output token lists of newly admitted requests."""
     if not _W.policy:
         return
     for req in scheduler_output.scheduled_new_reqs:
         state = requests.get(req.req_id)
         if state is None:
             continue
-        for values in (state.output_token_ids, state.prompt_token_ids):
-            if untrack_int_list(values):
-                _W.untracked += 1
+        if untrack_int_list(state.output_token_ids):
+            _W.untracked += 1
 
 
 def step_wait() -> None:

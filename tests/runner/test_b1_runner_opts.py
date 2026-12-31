@@ -88,16 +88,13 @@ class TestGcWorker:
             assert gc_worker.is_policy_on()
             assert gc.get_threshold()[2] == gc_worker.DEFAULT_GEN2_THRESHOLD
 
-            req_state = SimpleNamespace(
-                output_token_ids=[10, 11], prompt_token_ids=[1, 2, 3]
-            )
+            req_state = SimpleNamespace(output_token_ids=[10, 11])
             sched_out = SimpleNamespace(
                 scheduled_new_reqs=[SimpleNamespace(req_id="r0")]
             )
             gc_worker.untrack_new({"r0": req_state}, sched_out)
-            assert gc_worker._W.untracked == 2
+            assert gc_worker._W.untracked == 1
             assert not gc.is_tracked(req_state.output_token_ids)
-            assert not gc.is_tracked(req_state.prompt_token_ids)
 
             gc_worker.step_wait()
             gc_worker.step_wait()
@@ -189,12 +186,8 @@ class TestGcWorker:
         try:
             assert gc_worker.start(self._worker(enabled=True)) is not None
 
-            req_state = SimpleNamespace(
-                output_token_ids=[10, 11],
-                prompt_token_ids=[1, 2, 3],
-            )
+            req_state = SimpleNamespace(output_token_ids=[10, 11])
             assert gc.is_tracked(req_state.output_token_ids)
-            assert gc.is_tracked(req_state.prompt_token_ids)
 
             runner = object.__new__(TPUModelRunner)
             runner._min_tokens = min_tokens.MinTokensTracker()
@@ -229,8 +222,7 @@ class TestGcWorker:
                 TPUModelRunner._update_states(runner, scheduler_output)
 
             assert not gc.is_tracked(req_state.output_token_ids)
-            assert not gc.is_tracked(req_state.prompt_token_ids)
-            assert gc_worker._W.untracked == 2
+            assert gc_worker._W.untracked == 1
         finally:
             gc_worker._reset_for_tests()
             gc.set_threshold(*saved_thresh)

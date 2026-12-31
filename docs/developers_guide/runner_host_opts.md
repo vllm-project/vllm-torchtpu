@@ -7,7 +7,7 @@ At high decode concurrency, host CPU overhead in `TPUModelRunner` and `TPUWorker
 Without coordination, each TP/EP worker triggers automatic CPython generation-2 garbage collection on independent steps, stalling peer ranks at the next collective. When `tpu_gc_worker: true` is set under `async_scheduling`:
 
 - At warmup end (immediately after `vllm.utils.gc_utils.freeze_gc_heap()`), the worker raises the generation-2 GC threshold to `1000` so unscheduled collections become rare.
-- Pure-int `output_token_ids` and `prompt_token_ids` lists of newly admitted requests are untracked via `vllm.utils.gc_utils.gc_untrack` so cyclic GC skips scanning large token buffers.
+- Pure-int `output_token_ids` lists of newly admitted requests are untracked via `vllm.utils.gc_utils.gc_untrack` so cyclic GC skips scanning large token buffers.
 - Every `2000` steps on the main thread (covering active `sample_tokens`, PP intermediate stages, and idle DP-EP `execute_dummy_batch` steps), all ranks invoke `gc.collect(2)` in lockstep so pauses overlap.
 
 ## Stage Timing Mode (`tpu_stage_timing_mode`)
