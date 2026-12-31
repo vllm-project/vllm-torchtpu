@@ -331,6 +331,7 @@ def causal_dense_nope_attention(
     pages_per_seq = page_indices.shape[0] // max_num_seqs
     masked = bitmap is not None
     width = 0 if bitmap is None else bitmap.shape[1] * BITMAP_WORD_BITS
+    # The runs are dynamic: the caller sizes the bitmap to hold their tiles.
     if masked and (
         bitmap.shape[0] < tq or bitmap_row0 % _ROW_ALIGN or width % _LANE_ROW_KEYS
     ):
@@ -477,6 +478,16 @@ def _selection_bitmap_kernel(
                 (1, words), lambda r: (num_rows + r * num_owners + owner, 0)
             ),
         )(out_hbm_ref)
+
+
+def bitmap_row_start(row: int) -> int:
+    """`row` rounded down to a `selection_bitmap` `row_start`: a multiple of
+    the SparseCore subcores, which stripe its rows."""
+    sc_info = pltpu.get_tpu_info().sparse_core
+    if sc_info is None:
+        raise ValueError("selection_bitmap requires a TPU with a SparseCore")
+    owners = sc_info.num_cores * sc_info.num_subcores
+    return row // owners * owners
 
 
 @functools.partial(jax.jit, static_argnames=("width", "num_rows", "row_start"))

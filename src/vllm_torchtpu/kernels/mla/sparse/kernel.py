@@ -1571,7 +1571,9 @@ def sparse_ragged_paged_attention(
         if part % gather_and_attention_chunk_size:
             part = q.shape[0]
         part_starts = list(range(0, q.shape[0], part))
-        bitmap_starts = [max(start - tq, 0) for start in part_starts]
+        bitmap_starts = [
+            causal_dense.bitmap_row_start(max(start - tq, 0)) for start in part_starts
+        ]
         dense_bitmaps = [
             causal_dense.selection_bitmap(
                 topk_indices,
