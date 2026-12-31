@@ -14,10 +14,11 @@
 """Pallas kernel for the indexer's token rows: :func:`kpool.expand_packed_pools`
 plus the padding-row fill, written in one pass.
 
-Output lane block ``j`` (columns ``[128 j, 128 j + 128)``) holds pools
-``[32 j, 32 j + 32)``, all in lane block ``j // 4`` of the packed ids, so each
-block is one in-vreg lane gather of the packed ids and a few vector ops: no
-``[T, P, kpool]`` intermediate and no relayout.
+Output lane block ``j`` (columns ``[128 j, 128 j + 128)``) holds the
+``128 / kpool`` pools from ``128 j / kpool`` on, all in one lane block of the
+packed ids (for kpool 4: pools ``[32 j, 32 j + 32)`` of lane block ``j // 4``),
+so each block is one in-vreg lane gather of the packed ids and a few vector
+ops: no ``[T, P, kpool]`` intermediate and no relayout.
 
 Integer ops of the same values: the output equals the XLA expansion.
 """

@@ -24,31 +24,35 @@ WIDTH = kpool.topk_buffer_width()
 SELECTED = kpool.INDEX_TOPK_POOLS
 
 
-def _reference(packed, positions, valid):
-    rows = kpool.expand_packed_pools(packed, positions, width=WIDTH)
-    first = jnp.arange(WIDTH)[None, :] == 0
+def _reference(packed, positions, valid, kp, width):
+    rows = kpool.expand_packed_pools(packed, positions, kpool=kp, width=width)
+    first = jnp.arange(width)[None, :] == 0
     return jnp.where(valid[:, None], rows, jnp.where(first, 0, -1))
 
 
+@pytest.mark.parametrize(
+    "kp,selected", [(kpool.INDEX_KPOOL, SELECTED), (2, 256), (8, 128)]
+)
 @pytest.mark.parametrize("seed", [0, 1])
-def test_expand_rows_matches_xla(seed):
+def test_expand_rows_matches_xla(kp, selected, seed):
     rng = np.random.default_rng(seed)
     num_rows = 512
+    width = kpool.topk_buffer_width(selected * kp, kp)
     positions = rng.integers(-3, 6000, num_rows).astype(np.int32)
-    # Rows with no, few and all-selected pools, and tails of 0..3 tokens.
+    # Rows with no, few and all-selected pools, and tails of 0..kp-1 tokens.
     positions[:8] = [0, 1, 2, 3, 4, 2046, 2047, 2050]
-    ids = rng.integers(-1, 1600, (num_rows, SELECTED)).astype(np.int32)
-    packed = kpool.pack_pools(jnp.asarray(ids), jnp.asarray(positions))
+    ids = rng.integers(-1, 1600, (num_rows, selected)).astype(np.int32)
+    packed = kpool.pack_pools(jnp.asarray(ids), jnp.asarray(positions), kpool=kp)
     valid = jnp.asarray(rng.random(num_rows) < 0.9)
     got = expand_rows.expand_rows(
         packed,
         jnp.asarray(positions),
         valid,
-        kpool_size=kpool.INDEX_KPOOL,
-        width=WIDTH,
+        kpool_size=kp,
+        width=width,
         interpret=True,
     )
-    want = _reference(packed, jnp.asarray(positions), valid)
+    want = _reference(packed, jnp.asarray(positions), valid, kp, width)
     np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
 
 
