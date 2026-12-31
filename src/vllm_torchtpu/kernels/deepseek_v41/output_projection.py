@@ -13,10 +13,9 @@ group row of 4096 to FP8 with a BF16 scale; wo_b quantizes each full row of
 
 One kernel step holds at most LARGE_TILE tokens in VMEM; a tile of more than
 MAX_TILE tokens makes room with shallower weight rings (LARGE_RINGS). Longer
-inputs (prefill) run equal token tiles, as grid steps of one kernel or, for
-large tiles, as one call each, then a shorter last tile as a static call, each
-writing its rows of one shared output. Every quantization is per row, so
-tiling does not change any bits.
+inputs (prefill) run equal token tiles as grid steps of one kernel, then a
+shorter last tile as a static call, each writing its rows of one shared
+output. Every quantization is per row, so tiling does not change any bits.
 """
 
 import functools
@@ -131,19 +130,27 @@ def _kernel(
     # the full tiles share one body for any token count. A static start > 0
     # is the shorter remainder tile, which takes the full tiles' output as
     # an input aliased to its own; their rows pass through.
+    first = last = True
     if start is None:
-        start = pl.multiple_of(pl.program_id(0) * tokens, QUANT_ROWS)
+        step = pl.program_id(0)
+        start = pl.multiple_of(step * tokens, QUANT_ROWS)
+        if tokens > MAX_TILE:
+            first, last = step == 0, step == pl.num_programs(0) - 1
     elif start:
         refs = refs[1:]
-    _tile(x, wa, sa, wb, sb, *refs, start=start, tokens=tokens, b_issue=b_issue)
-
-
-def _start_operand_kernel(start, x, wa, sa, wb, sb, out_in, *refs, tokens, b_issue):
-    # One tile at the row ``start`` (an SMEM operand), so every such call
-    # shares one kernel body; out_in is the output it aliases.
-    del out_in
-    first = pl.multiple_of(start[0], QUANT_ROWS)
-    _tile(x, wa, sa, wb, sb, *refs, start=first, tokens=tokens, b_issue=b_issue)
+    _tile(
+        x,
+        wa,
+        sa,
+        wb,
+        sb,
+        *refs,
+        start=start,
+        tokens=tokens,
+        b_issue=b_issue,
+        first=first,
+        last=last,
+    )
 
 
 def _aligned(start, size):
@@ -276,6 +283,12 @@ def _tile(
     start: int | jax.Array,
     tokens: int,
     b_issue: tuple[int, ...],
+    # Whether this is the first / last grid step of large tiles (True outside
+    # such a grid). Each step but the last loads the next step's first wo_a
+    # groups behind its own wo_b windows, so that step does not start on an
+    # empty pipeline.
+    first: bool | jax.Array = True,
+    last: bool | jax.Array = True,
 ):
     rows_p = y.shape[0]
     groups = x.shape[1] // HEADS_PER_GROUP
@@ -291,9 +304,17 @@ def _tile(
             return (slot + 1) % depth
         return jnp.where(slot == depth - 1, 0, slot + 1)
 
-    def x_copy(g, slot):
+    def when(cond, body):
+        if isinstance(cond, bool):
+            if cond:
+                body()
+        else:
+            pl.when(cond)(body)
+
+    def x_copy(g, slot, at=None):
+        at = start if at is None else at
         return pltpu.make_async_copy(
-            x.at[pl.ds(start, tokens), pl.ds(g * HEADS_PER_GROUP, HEADS_PER_GROUP)],
+            x.at[pl.ds(at, tokens), pl.ds(g * HEADS_PER_GROUP, HEADS_PER_GROUP)],
             xb.at[slot, pl.ds(0, tokens)],
             xsem.at[slot],
         )
@@ -382,15 +403,23 @@ def _tile(
 
     with jax.named_scope("op_start"):
         sa_copy.start()
+
         # Group 0's matmul needs both x0 and wa0; queue wa0 right behind x0
         # instead of behind every activation copy.
-        x_copy(0, 0).start()
-        wa_copy(0, 0).start()
-        for g in range(1, x_depth):
-            x_copy(g, g).start()
+        def start_groups():
+            x_copy(0, 0).start()
+            wa_copy(0, 0).start()
+            for g in range(1, x_depth):
+                x_copy(g, g).start()
+
+        when(first, start_groups)
         sb_copy.start()
-        for g in range(1, w_depth):
-            wa_copy(g, g).start(priority=WEIGHT_PRIORITY)
+
+        def start_weights():
+            for g in range(1, w_depth):
+                wa_copy(g, g).start(priority=WEIGHT_PRIORITY)
+
+        when(first, start_weights)
         ya[...] = jnp.zeros(ya.shape, ya.dtype)
         if rows_p > tokens:
             xb[:, tokens:] = jnp.zeros(
@@ -486,10 +515,10 @@ def _tile(
         step(g, g % 2, g % x_depth, g % w_depth)
 
     with jax.named_scope("op_a_last"):
-        last = groups - 1
-        issue_b(last)
-        wa_copy(last, last % w_depth).wait()
-        project_a(last, last % w_depth, last % 2)
+        g = groups - 1
+        issue_b(g)
+        wa_copy(g, g % w_depth).wait()
+        project_a(g, g % w_depth, g % 2)
 
     def project_b(i, slot):
         def epilogue(p, mx, m, z):
@@ -550,6 +579,17 @@ def _tile(
             project_b(i, slot)
 
         refill_and_store(i, slot)
+        if not isinstance(last, bool):
+            # The next step's group g into its ring slots, free once wo_a is
+            # done, behind window g + 1's weights.
+            for g in range(x_depth):
+
+                def prefetch(g=g):
+                    x_copy(g, g, start + tokens).start(priority=WEIGHT_PRIORITY)
+                    if g < w_depth:
+                        wa_copy(g, g).start(priority=WEIGHT_PRIORITY)
+
+                when(jnp.logical_and(i == g + 1, jnp.logical_not(last)), prefetch)
         return succ(slot, window_depth)
 
     jax.lax.fori_loop(first_window, windows, window, jnp.int32(first_window))
@@ -571,11 +611,9 @@ def _call(
     count: int,
     start: int | None,
     rings: Rings,
-    start_operand: int | None = None,
 ):
     """``count`` tiles of ``tokens`` rows as grid steps (start None), or one
-    tile at a static ``start``, written into ``out`` (fresh when None). With
-    ``start_operand``, one tile at that row, passed at run time, into ``out``."""
+    tile at a static ``start``, written into ``out`` (fresh when None)."""
     total, heads, head_dim = x.shape
     reduction, features = wa.shape
     width = features // (heads // HEADS_PER_GROUP)
@@ -588,6 +626,9 @@ def _call(
     assert len(b_issue) == window_depth
     assert all(0 <= at < heads // HEADS_PER_GROUP for at in b_issue)
     assert heads // HEADS_PER_GROUP > max(x_depth, w_depth)
+    # A large tile's grid step prefetches the next step's group g behind
+    # window g + 1.
+    assert tokens <= MAX_TILE or n // WINDOW > x_depth
     hbm = pltpu.HBM
     inputs = (x, wa, sa, wb, sb) + (() if out is None else (out,))
     inputs = tuple(pltpu.with_memory_space_constraint(a, hbm) for a in inputs)
@@ -618,22 +659,6 @@ def _call(
         else VMEM_LIMIT_BYTES,
     )
     out_shape = jax.ShapeDtypeStruct((padded, n), x.dtype)
-    if start_operand is not None:
-        assert out is not None and count == 1
-        return pl.pallas_call(
-            functools.partial(_start_operand_kernel, tokens=tokens, b_issue=b_issue),
-            out_shape=out_shape,
-            grid_spec=pltpu.PrefetchScalarGridSpec(
-                num_scalar_prefetch=1,
-                grid=(1,),
-                in_specs=[pl.BlockSpec(memory_space=hbm)] * len(inputs),
-                out_specs=pl.BlockSpec(memory_space=hbm),
-                scratch_shapes=scratch,
-            ),
-            input_output_aliases={len(inputs): 0},
-            compiler_params=params,
-            name="fused_output_projection",
-        )(jnp.full((1,), start_operand, jnp.int32), *inputs)
     return pl.pallas_call(
         functools.partial(_kernel, tokens=tokens, start=start, b_issue=b_issue),
         out_shape=out_shape,
@@ -668,28 +693,13 @@ def fused_output_projection(
         return LARGE_RINGS if rows > MAX_TILE else RINGS
 
     # The full tiles as grid steps of one kernel, then a shorter remainder
-    # tile as a static call. Large tiles run as one call each instead (the
-    # first at a static start, the rest sharing one body): as grid steps,
-    # every such call after the first in a program ran ~16 us slower. v7, 8
-    # chained calls, us each, first / the rest: T1024 grid 104 / 120, calls
-    # 2 x 53 / 2 x 53; T2048 grid 206 / 221, calls 4 x 53.
+    # tile as a static call. Large-tile grid steps prefetch each other's first
+    # groups. v7, 8 chained calls, us per T1024 projection: one call per
+    # 512-row tile 107.7, grid 107.6, grid with prefetch 106.1. (With group 1
+    # and window 0 unrolled, 1.5x the code, a grid call after the first ran
+    # ~16 us slower.)
     out = None
-    if count and tokens > MAX_TILE:
-        for i in range(count):
-            out = _call(
-                x,
-                wa,
-                sa,
-                wb,
-                sb,
-                out,
-                tokens=tokens,
-                count=1,
-                start=0 if i == 0 else None,
-                rings=LARGE_RINGS,
-                start_operand=i * tokens if i else None,
-            )
-    elif count:
+    if count:
         out = _call(
             x,
             wa,
