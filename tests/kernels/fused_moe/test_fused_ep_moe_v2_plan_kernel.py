@@ -186,7 +186,7 @@ def _exchange(ids, shape):
 @pytest.mark.parametrize("kind", ["uniform", "skewed", "nowhere"])
 @pytest.mark.parametrize(
     "t_local,topk,e_total",
-    [(8, 6, 384), (16, 6, 384), (32, 6, 384), (40, 6, 384), (16, 3, 128)],
+    [(8, 6, 384), (16, 6, 384), (32, 6, 384), (40, 6, 384), (16, 3, 128), (16, 6, 320)],
 )
 def test_plan_kernel_matches_the_sharded_xla_plan(kind, t_local, topk, e_total):
     shape = _plan_shape(t_local, topk, e_total)

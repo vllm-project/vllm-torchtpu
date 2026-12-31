@@ -180,7 +180,10 @@ def _strict_lower(n):
 
 
 def _pick_lane(x, lane):
-    """Column `lane` of x as [rows, 1]."""
+    """Column `lane` of x as [rows, 1]: a slice where the lane is static, a
+    masked lane sum where it is a traced value."""
+    if isinstance(lane, int):
+        return x[:, lane : lane + 1]
     return jnp.sum(jnp.where(_iota(x.shape, 1) == lane, x, 0), axis=1, keepdims=True)
 
 
@@ -370,16 +373,18 @@ def _plan_kernel(
     )  # [ep, PL]: shard s's pairs on row s
     valid = _iota((1, PL), 1) < P
 
-    # Rows per (expert, token shard): the gathered count table, transposed.
-    # A pair whose expert is e_total (a row that routes nowhere) is in no
-    # expert's count, as in the payload's own histogram.
-    expert_sub = _iota((E, PL), 0)
-    lane_ep = _iota((E, LANES), 1)
-    true_t = jnp.zeros((E, LANES), jnp.int32)
-    for src in range(ep):
-        hit = (pairs[src : src + 1, :] == expert_sub) & valid
-        count = jnp.sum(hit.astype(jnp.int32), axis=1, keepdims=True)
-        true_t = jnp.where(lane_ep == src, count, true_t)
+    # Rows per (expert, token shard): the payload's own per-expert counts
+    # (layer._pack_routing_exchange; a pair routed nowhere is in none), read
+    # like the pairs and transposed. E is a multiple of 8 (plan_kernel_fits),
+    # so dropping the lane padding is a sublane slice.
+    C = s.count_at // LANES
+    rows = jnp.concatenate(
+        [ex_ref[pl.ds(C + c, ep, stride=W), :] for c in range(pl.cdiv(E, LANES))],
+        axis=1,
+    )  # [ep, E rounded up to lanes]: shard s's counts on row s
+    true_t = jnp.concatenate(
+        [rows, jnp.zeros((LANES - ep, rows.shape[1]), jnp.int32)], axis=0
+    ).T[:E]
     t = _expert_tables(
         s,
         true_t,
@@ -398,7 +403,7 @@ def _plan_kernel(
     # This shard's own pairs: the arrival row and the mirror element each
     # selection comes back on.
     my_pairs = _pick_sublane(pairs, me)  # [1, PL]
-    hit = (my_pairs == expert_sub) & valid  # [E, PL]
+    hit = (my_pairs == _iota((E, PL), 0)) & valid  # [E, PL]
     hit_f = hit.astype(jnp.float32)
     earlier = jnp.dot(hit_f, upper, preferred_element_type=jnp.float32).astype(
         jnp.int32
