@@ -2856,3 +2856,111 @@ def test_dual_bank_prefill_inline_prior_skips_merge_attn_lse_pair(monkeypatch):
         impl.forward(layer=dst_layer, **dst_inputs)
         merge_mock.assert_called_once()
         assert "prior" not in dst_layer.sparse_mla_window_lse_op.call_args.kwargs
+
+
+@pytest.mark.parametrize("dcp_size", [1, 2])
+@pytest.mark.parametrize("dcp_rank0", [True, False])
+def test_dual_bank_fused_decode_dispatch_dcp1_and_dcp2(
+    monkeypatch, dcp_size: int, dcp_rank0: bool
+):
+    """Cycle-1 Decode with unified cache (page_size >= 128) and captured
+    gathered KV dispatches to the single fused dual-bank op and bypasses
+    separate Bank B window, Bank A prefix, and standalone LSE merge ops."""
+    if dcp_size == 1 and not dcp_rank0:
+        pytest.skip("DCP=1 always includes window")
+    monkeypatch.setattr(envs, "TPU_GLM_LOOP_FUSED_DECODE_DUAL_BANK", True)
+    monkeypatch.setattr(envs, "TPU_GLM_LOOP_LOCAL_HEAD_SWA", False)
+
+    impl, src_layer, inputs, op_out = _make_impl_and_layer(k_scale=1.0, num_tokens=16)
+    _, dst_layer, dst_inputs, _ = _make_impl_and_layer(k_scale=1.0, num_tokens=16)
+    impl.dcp_size = dcp_size
+    impl.pcp_kv_gather = False
+
+    src_layer.layer_name = "model.layers.4.self_attn.attn"
+    dst_layer.layer_name = "model.layers.10.self_attn.attn"
+    dst_layer.loop_source_layer_name = src_layer.layer_name
+    dst_layer.__dict__["loop_source_mla_attn"] = src_layer
+    dst_layer.loop_swa_window = 128
+
+    # page_size=256 -> 256 * 9 // 8 = 288 physical rows per page.
+    unified_cache = (torch.zeros((2, 288, 128), dtype=torch.int32),)
+    topk = torch.zeros((16, 64), dtype=torch.int32)
+    inputs["kv_cache"] = unified_cache
+    inputs["topk_indices"] = topk
+    dst_inputs["kv_cache"] = unified_cache
+    dst_inputs["topk_indices"] = topk
+    dst_inputs["attn_metadata"].seq_lens = torch.zeros((8,), dtype=torch.int32)
+
+    h_loc = dst_layer.num_heads
+    dcp_out = op_out.repeat(1, dcp_size, 1)
+    lse_zeros = torch.zeros((16, h_loc * dcp_size), dtype=torch.float32)
+
+    dst_layer.sparse_mla_window_lse_op = MagicMock(
+        side_effect=AssertionError("separate window op must not run")
+    )
+    dst_layer.sparse_mla_gathered_prefix_lse_op = MagicMock(
+        side_effect=AssertionError("separate prefix op must not run")
+    )
+    dst_layer.sparse_mla_dcp_gathered_prefix_lse_op = MagicMock(
+        side_effect=AssertionError("separate DCP prefix op must not run")
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.attention.attention.get_attention_context",
+        lambda _name: (inputs["attn_metadata"], None, unified_cache, None),
+    )
+
+    if dcp_size == 1:
+        g_tuple = (
+            *(torch.ones((16, 8, 128), dtype=torch.int32) for _ in range(8)),
+            *(torch.ones((16, 2, 128), dtype=torch.int32) for _ in range(8)),
+            torch.full((16,), 64, dtype=torch.int32),
+        )
+        src_layer.__dict__["_captured_loop_gathered_kv"] = g_tuple
+        fused_mock = MagicMock(return_value=(op_out, lse_zeros))
+        dst_layer.sparse_mla_dual_bank_decode_slots_op = fused_mock
+        dst_layer._always_include_window = torch.tensor(True, dtype=torch.bool)
+
+        impl.forward(layer=dst_layer, **dst_inputs)
+        fused_mock.assert_called_once()
+        assert bool(fused_mock.call_args.args[-1].item()) is True
+    else:
+        g_tuple = (
+            torch.ones((16, 64, 128), dtype=torch.int32),
+            torch.ones((16, 16, 128), dtype=torch.int32),
+            torch.full((16,), 32, dtype=torch.int32),
+        )
+        src_layer.__dict__["_captured_loop_gathered_kv"] = g_tuple
+        monkeypatch.setattr(
+            attention_adapter,
+            "all_gather_heads",
+            lambda x, **_kw: x.repeat(1, dcp_size, 1),
+        )
+        monkeypatch.setattr(
+            attention_adapter,
+            "all_gather_q_nope_pe_heads",
+            lambda qn, qp, *_a, **_kw: (
+                qn.repeat(1, dcp_size, 1),
+                qp.repeat(1, dcp_size, 1),
+            ),
+        )
+        monkeypatch.setattr(
+            attention_adapter,
+            "merge_rank0_window_lse",
+            MagicMock(
+                side_effect=AssertionError("standalone rank0 merge must not run")
+            ),
+        )
+        merge_scatter_mock = MagicMock(return_value=op_out)
+        monkeypatch.setattr(
+            attention_adapter,
+            "merge_lse_partials_scatter_heads",
+            merge_scatter_mock,
+        )
+        fused_mock = MagicMock(return_value=(dcp_out, lse_zeros))
+        dst_layer.sparse_mla_dual_bank_decode_op = fused_mock
+        dst_layer._dcp_is_rank0 = torch.tensor(dcp_rank0, dtype=torch.bool)
+
+        impl.forward(layer=dst_layer, **dst_inputs)
+        fused_mock.assert_called_once()
+        assert bool(fused_mock.call_args.args[-1].item()) is dcp_rank0
+        merge_scatter_mock.assert_called_once()
