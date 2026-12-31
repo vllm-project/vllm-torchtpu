@@ -1671,21 +1671,36 @@ def _stream_top_of_both(vals, cols, ov, oc) -> tuple[list, list]:
 
 
 def _stream_row_picks(vals, cols, *, rank, dcp) -> jax.Array:
-    """A block's 8 sublane lists (``topk`` levels of ``[8, rows]``) merged
-    across sublanes in 3 rounds, each against the lists `d` sublanes on, ->
-    ``[rows, rows]`` f32: each row's picks then their block ids (-1 for a
-    -inf pick), zeros after."""
+    """A block's 8 sublane lists (``topk`` levels of ``[8, rows]``, each
+    sorted by `_beats`) merged across sublanes -> ``[rows, rows]`` f32: each
+    row's picks then their block ids (-1 for a -inf pick), zeros after.
+
+    Each pick is the best of the 8 lists' heads (a butterfly over sublanes),
+    whose list then moves up a level: ~60 vector ops a pick, one chain that
+    overlaps a caller's other work, where three bitonic merge rounds against
+    the lists 4, 2 and 1 sublanes on took 144 compare-exchanges with all 64
+    list vregs live. Columns are unique in a row (sublane s only holds
+    columns s mod 8; an empty slot's `_NO_COLUMN` only behind -inf picks,
+    which write id -1): the same picks."""
     topk = len(vals)
-    d = _STREAMS // 2
-    while d:
-        # Rolled by 8 - d: sublane s holds sublane (s + d) % 8's list.
-        ov = [pltpu.roll(v, _STREAMS - d, 0) for v in vals]
-        oc = [pltpu.roll(c, _STREAMS - d, 0) for c in cols]
-        vals, cols = _stream_top_of_both(vals, cols, ov, oc)
-        d //= 2
-    # Sublane 0 holds the row's picks.
-    picked = jnp.concatenate([v[:1] for v in vals], axis=0)  # [topk, rows]
-    col = jnp.concatenate([c[:1] for c in cols], axis=0)
+    vals, cols = list(vals), list(cols)
+    picked, col = [], []
+    for _ in range(topk):
+        bv, bc = vals[0], cols[0]
+        for d in (4, 2, 1):
+            ov, oc = pltpu.roll(bv, d, 0), pltpu.roll(bc, d, 0)
+            win = _beats(bv, bc, ov, oc)
+            bv, bc = jnp.where(win, bv, ov), jnp.where(win, bc, oc)
+        picked.append(bv[:1])
+        col.append(bc[:1])
+        took = (cols[0] == bc) & (vals[0] == bv)
+        for i in range(topk - 1):
+            vals[i] = jnp.where(took, vals[i + 1], vals[i])
+            cols[i] = jnp.where(took, cols[i + 1], cols[i])
+        vals[-1] = jnp.where(took, _NEG_INF, vals[-1])
+        cols[-1] = jnp.where(took, _NO_COLUMN, cols[-1])
+    picked = jnp.concatenate(picked, axis=0)  # [topk, rows]
+    col = jnp.concatenate(col, axis=0)
     ids = jnp.where(picked > _NEG_INF, col * dcp + rank, -1)
     return jnp.concatenate(
         [
