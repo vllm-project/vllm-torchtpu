@@ -566,10 +566,29 @@ def test_skip_draft_kv_salts_the_namespace():
     skipped = raiden_store.derive_offload_namespace(cfg, **kwargs, skip_draft_kv=True)
     assert base != skipped
     assert base == raiden_store.derive_offload_namespace(cfg, **kwargs)
-    side = raiden_store.derive_offload_namespace(
-        cfg, **kwargs, side_bytes_per_block=1024
+
+
+def test_side_bytes_salt_the_namespace():
+    cfg = MagicMock()
+    cfg.model_config.model = "m"
+    cfg.model_config.revision = "r"
+    cfg.model_config.quantization = None
+    cfg.cache_config.prefix_caching_hash_algo = "sha256"
+    kwargs = dict(
+        kernel_block_size=128,
+        per_block_shape=(128, 1, 512),
+        kv_dtype="uint8",
+        device_block_size=128,
+        world_size=8,
+        num_kv_cache_groups=1,
+        num_kv_cache_tensors=8,
+        rope_in_graph=False,
     )
-    assert side not in (base, skipped)
-    assert base == raiden_store.derive_offload_namespace(
-        cfg, **kwargs, side_bytes_per_block=0
-    )
+
+    def namespace(side_bytes):
+        return raiden_store.derive_offload_namespace(
+            cfg, **kwargs, side_bytes_per_block=side_bytes
+        )
+
+    assert namespace(0) == raiden_store.derive_offload_namespace(cfg, **kwargs)
+    assert len({namespace(0), namespace(1024), namespace(2048)}) == 3

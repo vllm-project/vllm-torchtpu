@@ -3884,6 +3884,7 @@ class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
 
         self.assertEqual(namespace(0), namespace(0))
         self.assertNotEqual(namespace(0), namespace(1024))
+        self.assertNotEqual(namespace(1024), namespace(2048))
 
 
 class TestRaidenStoreWorkerStub(unittest.TestCase):

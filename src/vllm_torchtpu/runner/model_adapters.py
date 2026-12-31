@@ -450,8 +450,7 @@ def connector_side_bytes_per_block(vllm_config: Any, kv_cache_config: Any) -> in
     worker, before the model allocates the buffers. The runner checks the
     buffers it registers against it.
     """
-    model_config = getattr(vllm_config, "model_config", None)
-    side_bytes = _SIDE_BYTES.get(str(getattr(model_config, "architecture", "")))
+    side_bytes = _SIDE_BYTES.get(vllm_config.model_config.architecture)
     if side_bytes is None:
         return 0
     value = int(side_bytes(vllm_config, kv_cache_config))

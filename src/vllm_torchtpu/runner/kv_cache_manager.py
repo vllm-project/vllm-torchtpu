@@ -92,6 +92,7 @@ from vllm_torchtpu.core.runner_slot_mamba import (
     check_runner_slot_groups,
     maybe_runner_slot_mamba_spec,
 )
+from vllm_torchtpu.distributed.kv_transfer.kv_save_nan_check import leaf_connectors
 from vllm_torchtpu.kernels.mla import dispatch as mla_dispatch
 from vllm_torchtpu.kv_cache_materializer import (
     LayerKVCache,
@@ -1050,8 +1051,9 @@ class KVCacheManager:
         native_pages: dict[tuple[object, object], int] = {}
         for group in groups:
             if all(n in sparse_mla_layers for n in group.layer_names):
-                page = group.kv_cache_spec.page_size_bytes
-                native_pages["sparse_mla", page] = page
+                for spec in group_named_specs(group).values():
+                    page = spec.page_size_bytes
+                    native_pages["sparse_mla", page] = page
                 continue
             leaves = group_leaf_specs(group)
             assert leaves and all(isinstance(leaf, AttentionSpec) for leaf in leaves), (
@@ -2199,7 +2201,10 @@ class KVCacheManager:
             return False
         kv_connector = get_kv_transfer_group()
         side = model_hooks(self.runner).connector_kv_caches(self.runner)
-        if side or isinstance(kv_connector, TPURaidenOffloadingConnector):
+        if side or any(
+            isinstance(c, TPURaidenOffloadingConnector)
+            for c in leaf_connectors(kv_connector)
+        ):
             kv_caches = self._with_side_buffers(kv_connector, kv_caches, side)
         kv_connector.register_kv_caches(kv_caches)
         # TPURaidenConnector takes the named caches from register_kv_caches
@@ -2228,12 +2233,6 @@ class KVCacheManager:
         buffers existed, so buffers of other bytes per block raise too, and so
         does a model that returns none when that gives more than 0.
         """
-        if not isinstance(kv_connector, TPURaidenOffloadingConnector):
-            raise NotImplementedError(
-                f"{type(kv_connector).__name__} doesn't move the model's "
-                f"per-block side buffers {sorted(side)}; only "
-                "TPURaidenOffloadingConnector does"
-            )
         planned = connector_side_bytes_per_block(
             self.runner.vllm_config, self.runner.kv_cache_config
         )
@@ -2245,6 +2244,12 @@ class KVCacheManager:
                     "connector_kv_caches returned no buffers"
                 )
             return kv_caches
+        if not isinstance(kv_connector, TPURaidenOffloadingConnector):
+            raise NotImplementedError(
+                f"{type(kv_connector).__name__} doesn't move the model's "
+                f"per-block side buffers {sorted(side)}; only "
+                "TPURaidenOffloadingConnector does"
+            )
         clash = sorted(side.keys() & kv_caches.keys())
         if clash:
             raise ValueError(f"side buffers {clash} reuse KV cache layer names")
@@ -2255,7 +2260,7 @@ class KVCacheManager:
                 f"side buffers must have one row per KV block ({num_blocks}), "
                 f"got {rows}"
             )
-        side_bytes = sum(t.numel() * t.element_size() for t in side.values())
+        side_bytes = sum(t.untyped_storage().nbytes() for t in side.values())
         if side_bytes != planned * num_blocks:
             raise ValueError(
                 f"the model's side buffers {sorted(side)} take "

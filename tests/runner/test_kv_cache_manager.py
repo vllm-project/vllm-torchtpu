@@ -415,7 +415,7 @@ def test_get_kv_cache_spec_refuses_a_window_without_the_hybrid_manager(monkeypat
     monkeypatch.setenv("TPU_SPARSE_MLA_ROPE_LAYOUT", "tensorcore")
     runner = _sparse_mla_spec_runner(block_size=1024)
     runner.scheduler_config.disable_hybrid_kv_cache_manager = True
-    layers = {"mla_0": _declared_sparse_mla(kv_token_shards=8, kv_sliding_window=512)}
+    layers = {"mla_0": _declared_sparse_mla(kv_sliding_window=512)}
     with pytest.raises(NotImplementedError, match="disable-hybrid-kv-cache-manager"):
         _sparse_mla_specs(runner, layers)
 
@@ -4335,6 +4335,36 @@ def test_sparse_mla_layer_beside_a_drafter_in_one_group_budgets_its_page():
     }
 
 
+def test_an_all_sparse_uniform_group_budgets_each_layer_page():
+    """vLLM wraps a group of sparse MLA layers in `UniformTypeKVCacheSpecs`
+    when their specs differ; its region budgets each published page once,
+    not the sum over the group's layers."""
+    page = 128 * 640
+    dsa = MLAAttentionSpec(
+        block_size=1024,
+        num_kv_heads=1,
+        head_size=576,
+        dtype=torch.uint8,
+        page_size_padded=page,
+        num_head_slots=1,
+        state_content_bytes=page // 1024,
+    )
+    sparse = UniformTypeKVCacheSpecs(
+        block_size=1024,
+        kv_cache_specs={"layer.0.attn": dsa, "layer.1.attn": dsa},
+    )
+    dense = MLAAttentionSpec(
+        block_size=1024, num_kv_heads=1, head_size=576, dtype=torch.bfloat16
+    )
+    groups = [(["layer.0.attn", "layer.1.attn"], sparse), (["layer.2.attn"], dense)]
+    dense_page = PallasMLAttentionBackend.get_kv_cache_page_size_bytes(
+        1024, 1, 576, torch.bfloat16
+    )
+
+    out = _pad_owned_regions(groups, {}, {"layer.0.attn", "layer.1.attn"})
+    assert {spec.page_size_padded for spec in out.values()} == {page + dense_page}
+
+
 def test_owned_cache_shape_is_budgeted_as_allocated():
     """A model-owned cache's region is budgeted from its own shape, not from
     the MLA backend's shape for its spec (which pads a 64-wide uint8 row to
@@ -5064,6 +5094,23 @@ def test_side_buffers_must_match_the_bytes_the_host_store_planned(side, planned,
     connector = MagicMock(spec=TPURaidenOffloadingConnector)
     with pytest.raises(ValueError, match=match):
         _register_side_buffers(connector, {"attn.0": torch.zeros(4, 16)}, side, planned)
+    connector.register_kv_caches.assert_not_called()
+
+
+def test_side_bytes_without_buffers_raise_behind_a_multi_connector():
+    """A MultiConnector that wraps the host KV offload built its host store
+    with the planned side bytes too."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+        MultiConnector,
+    )
+
+    connector = MagicMock(spec=MultiConnector)
+    connector._connectors = [
+        MagicMock(),
+        MagicMock(spec=TPURaidenOffloadingConnector),
+    ]
+    with pytest.raises(ValueError, match="returned no buffers"):
+        _register_side_buffers(connector, {"attn.0": torch.zeros(4, 16)}, {}, 8)
     connector.register_kv_caches.assert_not_called()
 
 
