@@ -242,7 +242,7 @@ def test_pcp_streaming_entry_folds_the_merged_pool(block_major):
         q_scale=None,
         k_scale=None,
         v_scale=None,
-        mesh=None,
+        mesh=SimpleNamespace(shape={"pcp": 1, "tp": 1}),
         sliding_window=None,
         skip_kv_update=False,
         cp_kv_cache_interleave_size=BLOCK,
@@ -661,6 +661,7 @@ def test_register_kv_caches_canonicalizes_the_merged_pool(monkeypatch):
             _init_worker=lambda canonical: captured.setdefault("c", canonical),
         ),
         _vllm_config=None,  # single-shape layout: the K/V leaf check returns early
+        _staging_blocks=0,
     )
     TPURaidenOffloadingConnector.register_kv_caches(fake, out.kv_caches)
     canonical = captured["c"]
