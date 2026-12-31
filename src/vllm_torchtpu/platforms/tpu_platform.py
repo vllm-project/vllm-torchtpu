@@ -1420,6 +1420,7 @@ class TpuPlatform(Platform):
         from vllm_torchtpu.layers.adapter.attention import (
             PallasAttentionBackend,
             PallasBatchedRPAAttentionBackend,
+            SeqAlongLaneReason,
             _has_head_size_64_layer,
             _padded_kv_heads_costing_capacity,
         )
@@ -1468,7 +1469,10 @@ class TpuPlatform(Platform):
             if no_explicit_layout
             else None
         )
-        if layout is VllmKVCacheLayout.LBHNC and seq_along_lane_reason == "verify":
+        if (
+            layout is VllmKVCacheLayout.LBHNC
+            and seq_along_lane_reason is SeqAlongLaneReason.VERIFY
+        ):
             assert vllm_config.speculative_config is not None
             logger.info_once(
                 "Speculative decoding (%s) on %s: using SEQ_ALONG_LANE (LBHNC) "
@@ -1477,7 +1481,10 @@ class TpuPlatform(Platform):
                 vllm_config.speculative_config.method,
                 backend.__name__,
             )
-        elif layout is VllmKVCacheLayout.LBHNC and seq_along_lane_reason == "unpadded":
+        elif (
+            layout is VllmKVCacheLayout.LBHNC
+            and seq_along_lane_reason is SeqAlongLaneReason.UNPADDED
+        ):
             logger.info_once(
                 "KV cache pages (kv_cache_dtype=%s, %d KV heads per rank) would "
                 "be padded on HEAD_ALONG_SUBLANE pages; using SEQ_ALONG_LANE "
@@ -1487,7 +1494,9 @@ class TpuPlatform(Platform):
                 padded_heads,
             )
         elif (
-            layout is VllmKVCacheLayout.LBNHC
+            # FLASH_ATTN resolves BLNHC under VLLM_TPU_BLOCK_MAJOR_KV, which
+            # pads on heads as LBNHC does.
+            layout in (VllmKVCacheLayout.LBNHC, VllmKVCacheLayout.BLNHC)
             and no_explicit_layout
             and padded_heads is not None
         ):

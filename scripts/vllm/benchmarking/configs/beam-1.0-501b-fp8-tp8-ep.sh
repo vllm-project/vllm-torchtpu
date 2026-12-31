@@ -30,7 +30,9 @@ SERVER_READY_WAIT_MIN=120
 # FP8 KV cache, as in vLLM's Beam FP8 recipe.
 KV_CACHE_DTYPE="fp8"
 
-# Batched RPA (CUSTOM) at a 256-token block.
+# Batched RPA (CUSTOM) at a 256-token block. With one FP8 KV head per rank,
+# CUSTOM picks unpadded SEQ_ALONG_LANE (LBHNC) pages on its own, which this
+# config's full KV pool depends on; VLLM_KV_CACHE_LAYOUT stays unset.
 # --dtype bfloat16: what auto picks for Beam; pinned, as fp16/fp32 are rejected.
 # --enable-ep-weight-filter: each rank reads only its 32 of the 256 experts
 # (about 1/8 of the expert weights) instead of all of them.

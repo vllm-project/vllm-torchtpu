@@ -1208,11 +1208,49 @@ class TestTpuPlatform:
     @patch(
         "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
     )
+    def test_padded_pages_log_covers_flash_attn_block_major(
+        self, mock_prepare_env, mock_apply_patches, vllm_config, monkeypatch
+    ):
+        """FLASH_ATTN resolves BLNHC under VLLM_TPU_BLOCK_MAJOR_KV=1. Its pages
+        pad on heads as LBNHC pages do, so the padded-pages log still fires,
+        and it names block-major KV."""
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
+        monkeypatch.setenv("VLLM_TPU_BLOCK_MAJOR_KV", "1")
+        monkeypatch.setattr("vllm_torchtpu.tpu_info.get_tpu_type", lambda: "tpu7x-8")
+        logged = []
+        monkeypatch.setattr(
+            tpu_platform.logger,
+            "info_once",
+            lambda msg, *a, **k: logged.append(msg % a if a else msg),
+        )
+        vllm_config.attention_config.backend = AttentionBackendEnum.FLASH_ATTN
+        vllm_config.model_config.get_head_size = lambda: 128
+        vllm_config.model_config.use_mla = False
+        vllm_config.model_config.get_num_kv_heads = (
+            lambda parallel_config, arch_config=None: 1
+        )
+        vllm_config.cache_config.cache_dtype = "fp8"
+        vllm_config.parallel_config.tensor_parallel_size = 8
+
+        TpuPlatform.check_and_update_config(vllm_config)
+
+        assert vllm_config.cache_config.kv_cache_layout == "BLNHC"
+        assert any(
+            "padded on HEAD_ALONG_SUBLANE" in m and "VLLM_TPU_BLOCK_MAJOR_KV=1" in m
+            for m in logged
+        )
+
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
     def test_kv_layout_mtp_verify_reason_wins_over_padded_fp8(
         self, mock_prepare_env, mock_apply_patches, vllm_config, monkeypatch
     ):
-        """MTP's verify reason applies regardless of whether FP8 pages are
-        also padded, and logs the verify message, not the unpadded one."""
+        """When FP8 pages pad under MTP, both reasons hold, and the verify
+        message is the one logged, not the unpadded one."""
         from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
         monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)

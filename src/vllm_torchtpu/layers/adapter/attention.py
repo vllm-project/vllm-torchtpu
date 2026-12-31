@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import dataclasses
+import enum
 import functools
 import importlib
 import inspect
@@ -483,6 +484,16 @@ def _subpage_packing_beats_seq_along_lane(vllm_config: VllmConfig) -> bool:
 # TODO(#2953): add EAGLE and EAGLE3, also chain drafters on the target's
 # kernel, once measured on SEQ_ALONG_LANE pages.
 _SEQ_ALONG_LANE_SPEC_METHODS = frozenset({"mtp"})
+
+
+class SeqAlongLaneReason(enum.StrEnum):
+    """Why a backend prefers SEQ_ALONG_LANE pages when no layout is set.
+    Both need HEAD_ALONG_SUBLANE pages that pad."""
+
+    # A speculative method measured on SEQ_ALONG_LANE pages.
+    VERIFY = "verify"
+    # SEQ_ALONG_LANE pages grow the KV cache, with no speculation.
+    UNPADDED = "unpadded"
 
 
 def kv_page_head_padding(
@@ -1021,12 +1032,10 @@ class PallasAttentionBackend(AttentionBackend):
         num_kv_heads: int,
         head_size: int,
         cache_dtype_str: str | torch.dtype = "auto",
-        layout: VllmKVCacheLayout | None = None,
     ) -> int:
         """Return one Pallas KV-cache page size including layout padding.
 
         Sized through `cls` so a subclass reports what it actually allocates.
-        `layout` stands in for the resolved KV cache layout.
         """
         dtype = _resolve_kv_cache_dtype(cache_dtype_str)
         shape = cls.get_kv_cache_shape(
@@ -1035,7 +1044,6 @@ class PallasAttentionBackend(AttentionBackend):
             num_kv_heads,
             head_size,
             dtype,
-            layout,
         )
         num_elements = functools.reduce(lambda x, y: x * y, shape, 1)
         return num_elements * torch.empty((), dtype=dtype).element_size()
@@ -1073,7 +1081,9 @@ class PallasAttentionBackend(AttentionBackend):
         return False
 
     @classmethod
-    def seq_along_lane_reason(cls, vllm_config: VllmConfig) -> str | None:
+    def seq_along_lane_reason(
+        cls, vllm_config: VllmConfig
+    ) -> SeqAlongLaneReason | None:
         """Why to prefer SEQ_ALONG_LANE pages when no layout is set, or None.
 
         Always None for this backend, which allocates only HEAD_ALONG_SUBLANE
@@ -1167,10 +1177,10 @@ class PallasBatchedRPAAttentionBackend(PallasAttentionBackend):
         return get_chip_version() == pltpu.ChipVersion.TPU_7X
 
     @classmethod
-    def seq_along_lane_reason(cls, vllm_config: VllmConfig) -> str | None:
-        """Why to prefer SEQ_ALONG_LANE pages when no layout is set, or None:
-        "verify" for a measured speculative method, "unpadded" where they grow
-        the KV cache. Both need HEAD_ALONG_SUBLANE pages that pad."""
+    def seq_along_lane_reason(
+        cls, vllm_config: VllmConfig
+    ) -> SeqAlongLaneReason | None:
+        """Why to prefer SEQ_ALONG_LANE pages when no layout is set, or None."""
         model_config = vllm_config.model_config
         if model_config is None or model_config.use_mla:
             return None
@@ -1208,7 +1218,7 @@ class PallasBatchedRPAAttentionBackend(PallasAttentionBackend):
                 return None
             if _subpage_packing_beats_seq_along_lane(vllm_config):
                 return None
-            return "unpadded"
+            return SeqAlongLaneReason.UNPADDED
         if spec.method not in _SEQ_ALONG_LANE_SPEC_METHODS:
             return None
         # Speculation on SEQ_ALONG_LANE pages is unmeasured under a tp=1
@@ -1224,7 +1234,7 @@ class PallasBatchedRPAAttentionBackend(PallasAttentionBackend):
         # and only a smaller region adds capacity.
         if _padded_kv_heads_costing_capacity(vllm_config) is None:
             return None
-        return "verify"
+        return SeqAlongLaneReason.VERIFY
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[VllmKVCacheLayout, ...]:
