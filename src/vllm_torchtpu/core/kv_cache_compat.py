@@ -71,8 +71,10 @@ class KernelSlidingWindowLayerConfig(KVCacheLayerConfig):
             type(other) is KVCacheLayerConfig
             or isinstance(other, KernelSlidingWindowLayerConfig)
         ):
+            other_cfg = cast(KVCacheLayerConfig, other)
             return (
-                self.manager_config == other.manager_config and self.spec == other.spec
+                self.manager_config == other_cfg.manager_config
+                and self.spec == other_cfg.spec
             )
         return NotImplemented
 
