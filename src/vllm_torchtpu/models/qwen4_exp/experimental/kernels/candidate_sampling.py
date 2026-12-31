@@ -225,6 +225,9 @@ def _bonus_scale(x, temps):
     # round a bf16 division the same way. The result keeps the dtype that
     # x / safe has.
     quotient = x.astype(jnp.float32) / safe.astype(jnp.float32)
+    # For bf16 x: with bf16 temps the astype rounds the same way, so _rounded
+    # only matters if XLA keeps the value at float32 (see _rounded); with
+    # float32 temps the result stays float32 and _rounded is the only rounding.
     return _rounded(quotient, x.dtype).astype(jnp.result_type(x, safe))
 
 
