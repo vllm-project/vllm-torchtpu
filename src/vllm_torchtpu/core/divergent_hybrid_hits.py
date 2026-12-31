@@ -58,7 +58,7 @@ def token_groups(kv_cache_config, draft: types.ModuleType | None) -> list[int] |
 
 
 def _transfer_extent(request) -> int | None:
-    params = getattr(request, "kv_transfer_params", None)
+    params = request.kv_transfer_params
     if not isinstance(params, dict):
         return None
     extent = params.get("num_tokens")
