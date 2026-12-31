@@ -1244,7 +1244,11 @@ class TPUModelRunner(GPUModelRunner):
         self._distributed_sampling_owner: torch.nn.Module | None = None
 
         self._init_phased_profiling()
-        self._stage_timing = RunnerStageTiming(profiler_rank)
+        # Stage timings reach the scheduler only through a KV connector's stats:
+        # keep this in step with get_finished_kv_transfers' gate.
+        self._stage_timing = RunnerStageTiming(
+            profiler_rank, enabled=vllm_config.kv_transfer_config is not None
+        )
 
     def _init_token_buckets_and_host_buffers(self, vllm_config: VllmConfig) -> None:
         """Resolves per-rank and global token buckets and pre-sizes CPU staging
