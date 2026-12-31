@@ -347,9 +347,7 @@ def pooled_cache_specs(cfg):
                 # prompt's last block boundary from inside the step, so the
                 # scheduler need not split the tail off (mamba_tail_fold.py).
                 pooled[name] = with_prefill_checkpoint(pooled[name])
-            pooled[name] = maybe_demote_stale_checkpoint_mamba_spec(
-                pooled[name], cfg
-            )
+            pooled[name] = maybe_demote_stale_checkpoint_mamba_spec(pooled[name], cfg)
         else:
             assert isinstance(spec, AttentionSpec)
             if name.endswith(".compressed_k"):

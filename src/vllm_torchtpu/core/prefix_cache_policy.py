@@ -148,9 +148,7 @@ class DemoteStaleCheckpointMambaManager(MambaManager):
         self._live_from: dict[str, int | None] = {}
         self._shared_boundary: dict[str, int] = {}
 
-    def _release_with_demote(
-        self, request_id: str, blocks: list[KVCacheBlock]
-    ) -> None:
+    def _release_with_demote(self, request_id: str, blocks: list[KVCacheBlock]) -> None:
         keep, stale, live = split_stale(
             self._own_checkpoints.get(request_id),
             blocks,
@@ -267,7 +265,7 @@ class DemoteStaleCheckpointMambaManager(MambaManager):
 
 
 def maybe_demote_stale_checkpoint_mamba_spec(
-    spec: KVCacheSpec, vllm_config: "VllmConfig | None"
+    spec: KVCacheSpec, vllm_config: VllmConfig | None
 ) -> KVCacheSpec:
     """Wrap an align-mode ``MambaSpec`` when stale-checkpoint demotion is enabled."""
     if not additional_config_bool(vllm_config, PREFIX_DEMOTE_STALE_CHECKPOINT_KEY):
