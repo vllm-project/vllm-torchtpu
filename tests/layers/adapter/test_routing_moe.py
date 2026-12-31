@@ -136,6 +136,24 @@ def test_refuses_an_unsupported_layer(overrides, has_mesh, want):
 
 
 @pytest.mark.parametrize(
+    "min_tokens, want",
+    [
+        (0, r"Unset TPU_USE_ROUTING_MOE to use"),
+        (256, r"Unset TPU_USE_ROUTING_MOE and TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS"),
+    ],
+    ids=["knob-off", "knob-on"],
+)
+def test_refusal_names_every_variable_to_unset(min_tokens, want):
+    """Startup refuses MIN_TOKENS without routing MoE, so the refusal's fix
+    names it too."""
+    with (
+        patch.object(envs, "TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS", min_tokens),
+        pytest.raises(ValueError, match=want),
+    ):
+        _prebuild(_layer(), has_mesh=False)
+
+
+@pytest.mark.parametrize(
     "additional_config, remote",
     [({"tpu_moe_remote_scatter": True}, True), ({}, False)],
     ids=["set", "unset"],
@@ -288,6 +306,64 @@ def test_use_sp_follows_the_token_layout(dp_size, sequence_parallel, use_sp):
     assert seen[0][4] is use_sp
 
 
+@pytest.mark.parametrize("min_tokens", [0, 256], ids=["off", "on"])
+def test_sequence_parallel_builds_a_replicated_token_op(min_tokens):
+    """With TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS, an SP layer also gets an op
+    for replicated tokens (use_sp=False), keeping the scatter mode and the
+    routing_gmm VMEM fraction."""
+    seen = []
+    layer = _layer(moe_config=_moe_config(sequence_parallel=True))
+    with patch.object(envs, "TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS", min_tokens):
+        _prebuild(
+            layer,
+            build_op=lambda *args, **kw: seen.append(args) or f"op{len(seen)}",
+            additional_config={
+                "tpu_moe_remote_scatter": True,
+                "tpu_routing_moe_gmm_vmem_fraction": 0.6,
+            },
+        )
+    replicated = getattr(layer, bridge.ROUTING_MOE_REPLICATED_OP_ATTR)
+    if not min_tokens:
+        assert replicated is None and len(seen) == 1
+        return
+    assert replicated == "op1"
+    # (remote_scatter, use_sp, vmem_fraction) of the replicated op, then the
+    # SP op.
+    assert [args[3:] for args in seen] == [(True, False, 0.6), (True, True, 0.6)]
+
+
+def test_replicated_tokens_run_the_replicated_op():
+    """Inside replicated_tokens() the layer's replicated op runs, and padding
+    is read from the whole step's mask rather than this rank's shard."""
+    layer = _layer(moe_config=_moe_config(sequence_parallel=True))
+    layer.register_buffer(
+        bridge.ROUTING_MOE_EP_SHARD_IDX_ATTR, torch.tensor([0], dtype=torch.int32)
+    )
+    calls = []
+    owner = SimpleNamespace()
+    setattr(owner, bridge.ROUTING_MOE_OP_ATTR, lambda *args: calls.append("sp"))
+    setattr(
+        layer,
+        bridge.ROUTING_MOE_REPLICATED_OP_ATTR,
+        lambda *args: calls.append(args[1].tolist()),
+    )
+    state = token_padding.TokenPaddingState.create(
+        8, "cpu", sequence_parallel_rank=1, sequence_parallel_size=2
+    )
+    state.update(2, 4)
+    token_padding.set_padding_state(state)
+    try:
+        with (
+            patch.object(envs, "TPU_MOE_SKIP_PADDED_TOKENS", True),
+            bridge.replicated_tokens(),
+        ):
+            ids = torch.ones(4, 2, dtype=torch.int64)
+            bridge.routing_moe(owner, layer, torch.ones(4, 8), torch.ones(4, 2), ids)
+    finally:
+        token_padding.set_padding_state(None)
+    assert calls == [[[1.0, 1.0], [1.0, 1.0], [0.0, 0.0], [0.0, 0.0]]]
+
+
 def test_forward_passes_the_layer_and_the_router_output():
     """routing_moe hands the op the router's top-k (ids as int32), the layer's
     experts and scales, and the EP shard index prebuild put on the layer."""
@@ -381,6 +457,55 @@ def test_fp8_forward_hands_the_router_output_to_the_op(fp8_moe_runner_kit):
     qm.apply_monolithic(routed, x, torch.zeros(3, 8), input_ids=torch.tensor([2, 0, 1]))
     (args,) = calls
     assert args[2].tolist() == [[0, 3], [5, 1], [2, 7]]
+
+
+@pytest.mark.parametrize(
+    "min_tokens, sequence_parallel, has_op, refused",
+    [
+        (256, True, False, True),
+        (256, True, True, False),
+        (256, False, False, False),
+        (0, True, False, False),
+    ],
+    ids=["sp_without_op", "sp_with_op", "not_sp", "knob_off"],
+)
+def test_min_tokens_refuses_a_sequence_parallel_layer_without_the_op(
+    fp8_moe_runner_kit, min_tokens, sequence_parallel, has_op, refused
+):
+    """Once a layer's weights are processed, the TPU MoE runner refuses an MoE
+    SP layer without a routing MoE op (any non-FP8 layer) when
+    TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS would hand it replicated tokens."""
+    from vllm_torchtpu.layers.adapter.custom_ops.moe_runner import VllmMoERunner
+
+    kit = fp8_moe_runner_kit
+    moe_cfg = kit.moe_config(use_ep=True, n_ranks=2, topk=2, hidden=8)
+    moe_cfg.is_sequence_parallel = sequence_parallel
+    qm = kit.fp8_method(moe_cfg)
+    routed = kit.routed_experts(
+        moe_cfg,
+        qm,
+        local_experts=4,
+        global_experts=8,
+        hidden=8,
+        inter=16,
+        scoring_func="softmax",
+        use_grouped_topk=False,
+        random_weights=False,
+    )
+    routed.layer_name = "model.layers.3.mlp.experts"
+    runner = kit.runner(routed.layer_name, moe_cfg, routed)
+    assert isinstance(runner, VllmMoERunner)
+    setattr(qm, bridge.ROUTING_MOE_OP_ATTR, "op" if has_op else None)
+    with patch.object(envs, "TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS", min_tokens):
+        if not refused:
+            runner.process_weights_after_loading()
+            return
+        with pytest.raises(
+            ValueError,
+            match=r"model\.layers\.3\.mlp\.experts has no routing MoE op.*"
+            r"Unset TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS, or serve an FP8",
+        ):
+            runner.process_weights_after_loading()
 
 
 def test_identity_ep_order_needs_no_relabelling():
