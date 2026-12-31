@@ -255,9 +255,13 @@ def _division_dtypes(jaxpr):
         if eqn.primitive.name == "div":
             seen.append(tuple(str(v.aval.dtype) for v in eqn.invars))
         for param in eqn.params.values():
-            sub = getattr(param, "jaxpr", param)
-            if hasattr(sub, "eqns"):
-                seen += _division_dtypes(sub)
+            # A param holds a nested jaxpr as a jaxpr, a closed jaxpr or a
+            # tuple of them (lax.cond's branches).
+            subs = param if isinstance(param, (tuple, list)) else (param,)
+            for sub in subs:
+                sub = getattr(sub, "jaxpr", sub)
+                if hasattr(sub, "eqns"):
+                    seen += _division_dtypes(sub)
     return seen
 
 
