@@ -36,13 +36,16 @@ class QARopeConfig:
     turn. Like ``CompressConfig.weight_chunk`` it is the first tile's matmul
     N, so re-validate bitwise parity before changing the default.
     ``first_chunk`` (default ``weight_chunk``) is the first chunk's width,
-    so the first dot's N: the same parity caveat applies.
+    so the first dot's N: the same parity caveat applies. ``mosaic_flags``
+    are (name, value) Mosaic compiler flags for the call; they only change
+    the schedule, but re-check bitwise parity before adding them to an entry.
     """
 
     token_block: int
     weight_chunk: int = 256
     vmem_limit_bytes: int = 48 * 1024 * 1024
     first_chunk: int | None = None
+    mosaic_flags: tuple[tuple[str, bool | int], ...] = ()
 
 
 # (tpu_version, tokens, hidden, projected width) -> measured best config; width
@@ -55,13 +58,23 @@ class QARopeConfig:
 # 288; keep it paired with these tiles. With 512-row tiles, first-tile chunks
 # of 768 + 1024 columns (whole 256-column MXU tiles) instead of 2 x 896,
 # bitwise: T=1024 21.09 -> 20.39 us, T=512 11.36 -> 10.65, T=2048 34.96 -> 34.30.
-_QA_512 = QARopeConfig(token_block=512, weight_chunk=1024, first_chunk=768)
+# Mosaic's even distribution of critical nodes, bitwise: T=256 8.11 -> 7.71
+# us, T=288 7.97 -> 7.38, T=512 10.61 -> 9.67, T=1024 20.41 -> 19.39, T=2048
+# 34.13 -> 33.37; neutral at 16/32 tokens, so decode entries keep the default.
+_QA_FLAGS = (("XLA_TPU_EVENLY_DISTRIBUTE_CRITICAL_NODES", True),)
+_QA_512 = QARopeConfig(
+    token_block=512, weight_chunk=1024, first_chunk=768, mosaic_flags=_QA_FLAGS
+)
 QA_ROPE_TUNING = {
     (7, 2048, 5120, 1792): _QA_512,
     (7, 1024, 5120, 1792): _QA_512,
     (7, 512, 5120, 1792): _QA_512,
-    (7, 256, 5120, 1792): QARopeConfig(token_block=256, weight_chunk=1792),
-    (7, 288, 5120, 1792): QARopeConfig(token_block=288, weight_chunk=896),
+    (7, 256, 5120, 1792): QARopeConfig(
+        token_block=256, weight_chunk=1792, mosaic_flags=_QA_FLAGS
+    ),
+    (7, 288, 5120, 1792): QARopeConfig(
+        token_block=288, weight_chunk=896, mosaic_flags=_QA_FLAGS
+    ),
     (7, 288, 5120, 512): QARopeConfig(token_block=288),
     (7, 240, 5120, 1792): QARopeConfig(token_block=240, weight_chunk=1792),
 }

@@ -5,6 +5,7 @@ Config tests run anywhere; kernel tests need TPU (the manual weight DMA is not
 discharged by interpret mode).
 """
 
+import dataclasses
 import functools
 
 import jax
@@ -211,6 +212,27 @@ def test_weight_chunks_do_not_change_values(tokens):
         )
 
     for a, b in zip(run(weight_chunk=896), run(weight_chunk=1024, first_chunk=768)):
+        np.testing.assert_array_equal(
+            np.asarray(a, np.float32), np.asarray(b, np.float32)
+        )
+
+
+@pytest.mark.parametrize("tokens", [256, 512, 1024])
+def test_mosaic_flags_do_not_change_values(tokens):
+    """The tuned entries' scheduling flags give the unflagged values."""
+    _requires_tpu()
+    args = _inputs(tokens, _positions(tokens, "contiguous"))
+    tuned = qa_rope.select_config(tokens, HIDDEN, RANK + HEAD_DIM)
+    if not tuned.mosaic_flags:
+        pytest.skip("No flagged tuning entry on this TPU")
+
+    def run(config):
+        return jax.jit(functools.partial(qa_rope.fused_qa_kv_norm_rope, config=config))(
+            *args
+        )
+
+    plain = dataclasses.replace(tuned, mosaic_flags=())
+    for a, b in zip(run(tuned), run(plain)):
         np.testing.assert_array_equal(
             np.asarray(a, np.float32), np.asarray(b, np.float32)
         )

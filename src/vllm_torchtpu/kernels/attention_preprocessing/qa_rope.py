@@ -248,6 +248,7 @@ def fused_qa_kv_norm_rope(
     resident = emit_qr and tb == padded <= RESIDENT_WEIGHT_MAX_TOKENS
     weight_bytes = hidden * width * weight.dtype.itemsize
     vmem_limit = config.vmem_limit_bytes
+    extra_params = {"flags": dict(config.mosaic_flags)} if config.mosaic_flags else {}
     if resident:
         weight_spec = pl.BlockSpec((hidden, width), lambda t: (0, 0), once)
         weight_scratch = ()
@@ -306,6 +307,7 @@ def fused_qa_kv_norm_rope(
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             vmem_limit_bytes=vmem_limit,
+            **extra_params,
         ),
         name=f"qa_rope_t{tb}" + ("" if emit_qr else "_kv"),
     )(*operands)
