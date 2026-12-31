@@ -1045,6 +1045,59 @@ class TestStagedConnector(unittest.TestCase):
         b = RaidenOffloadingWorkerMetadata(unpacked_jobs={1: 1, 2: 1})
         self.assertEqual(a.aggregate(b).unpacked_jobs, {1: 2, 2: 1})
 
+    def test_staged_load_emits_tier_restore_and_drains_restore_log(self):
+        import json
+
+        from vllm_torchtpu.offload import lookup_log
+
+        store, manager, sched = self._make_staged_scheduler()
+        sched._restore_log = lookup_log.RestoreLog(1000)
+        key = _key(7)
+        seed_host_entries(store, key, 1)
+        manager.prepare_load([key], SimpleNamespace(req_id="r-staged"))
+
+        ticks = iter(range(1, 20))
+        lines: list[str] = []
+        with (
+            patch.object(lookup_log, "_clock", side_effect=lambda: float(next(ticks))),
+            patch.object(
+                lookup_log,
+                "logger",
+                SimpleNamespace(info=lambda fmt, *a: lines.append(fmt % a)),
+            ),
+        ):
+            sched._restore_log.record_submit("r-staged")
+            self._build_meta(
+                sched,
+                self._stock_meta(
+                    load_jobs={2: self._load_job([key], [50], "r-staged")}
+                ),
+            )
+            self.assertEqual(sched._restore_log.asked, {})
+            (load,) = store.calls_named("load")
+            store.complete_load(load.args[0])
+            meta = self._build_meta(sched, self._stock_meta())
+            self.assertEqual(meta.finished_load_jobs, {2: "r-staged"})
+
+        self.assertEqual(sched._restore_log.jobs, {})
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith("tier-restore "))
+        data = json.loads(lines[0].split(" ", 1)[1])
+        self.assertEqual(
+            data,
+            {
+                "req_id": "r-staged",
+                "job": 2,
+                "keys": 1,
+                "bytes": 1000,
+                "submit": 1.0,
+                "start": 2.0,
+                "end_lo": 3.0,
+                "end": 4.0,
+                "ok": True,
+            },
+        )
+
 
 class TestStagedWorkerConnector(unittest.TestCase):
     def _conn(self):

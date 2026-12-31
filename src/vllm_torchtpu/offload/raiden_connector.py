@@ -119,6 +119,7 @@ from vllm_torchtpu.offload.raiden_staging import (
 )
 from vllm_torchtpu.offload.raiden_store import (
     AdmissionOp,
+    FinishedJob,
     RaidenLoadStoreSpec,
     RaidenOffloadingManager,
     TPURaidenStoreOffloadingSpec,
@@ -522,6 +523,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             src_spec, dst_spec = job.src_spec, job.dst_spec
             assert isinstance(src_spec, RaidenLoadStoreSpec)
             assert isinstance(dst_spec, GPULoadStoreSpec)
+            if self._restore_log is not None:
+                self._restore_log.record_start(job_id, src_spec.keys, job.req_id)
             staged.add_load_job(
                 job_id,
                 src_spec.keys,
@@ -531,6 +534,19 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             )
         staged.flush(set(meta.jobs_to_flush or ()), out)
         staged.step(out)
+        if self._restore_log is not None:
+            self._restore_log.record_ended(
+                [
+                    FinishedJob(
+                        job_id=job_id,
+                        op=AdmissionOp.LOAD,
+                        success=req_id not in out.failed_load_req_ids,
+                        req_id=req_id,
+                    )
+                    for job_id, req_id in out.finished_load_jobs.items()
+                ],
+                poll=True,
+            )
         return RaidenOffloadingConnectorMetadata(
             load_jobs={},  # pyrefly: ignore[unexpected-keyword]
             store_jobs={},  # pyrefly: ignore[unexpected-keyword]
