@@ -732,7 +732,7 @@ KNOBS: dict[str, Knob] = {
             "+flatmin64+flat4max192+flat16min512",
             # ... with the candidates picked in the flat stream.
             "noclamp+defer+lanes+ds+spread+pages256+even+oneclass+vout+half+flat8"
-            "+flatmin64+flat4max192+flat16min512+picks1024",
+            "+flatmin64+flat4max192+flat16min512+picks1024+nopicks1280",
         ),
     ),
     # MSA indexer prefill (token-major-reduced kernel v3 tiles, e.g. the

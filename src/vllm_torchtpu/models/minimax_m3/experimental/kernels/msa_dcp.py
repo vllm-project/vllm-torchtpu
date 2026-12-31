@@ -4843,8 +4843,11 @@ def _tile_candidates(
     # Flat picks replace the stream kernel's call below (token rows need it):
     # its own code, so the same bits.
     flat_picks = None
-    picks_min = msa_indexer.decode_opt().picks_min_rows
-    if regroups and topk == _CHUNK_STREAM and 0 < picks_min <= num_heads * num_tokens:
+    dopt, q_rows_n = msa_indexer.decode_opt(), num_heads * num_tokens
+    in_stream = (
+        0 < dopt.picks_min_rows <= q_rows_n and q_rows_n not in dopt.picks_skip_rows
+    )
+    if regroups and topk == _CHUNK_STREAM and in_stream:
 
         def flat_rows(tile_seq, tile_row0, num_tiles, tile_q):
             assert tile_q == bq

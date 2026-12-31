@@ -242,8 +242,8 @@ _FLAT_DECODE_OPT = (
 def test_flat_picks_match_stream(monkeypatch, ctx, rank):
     """``indexer_decode_opt`` ``picks``: the candidates picked in the flat
     scoring kernel (`_kernel_v3_flat_picks`) equal the stream kernel's on
-    the same scores, bit for bit; ``picks<N>`` past the step's rows keeps
-    the separate call."""
+    the same scores, bit for bit; ``picks<N>`` past the step's rows, or
+    ``nopicks<N>`` at them, keeps the separate call."""
     model_plan.pin_value("dcp_candidates_slots", 6, monkeypatch)
     model_plan.pin_value("dcp_tile_picks", "1", monkeypatch)
     model_plan.pin_value("dcp_stream_candidates", "1", monkeypatch)
@@ -289,6 +289,7 @@ def test_flat_picks_match_stream(monkeypatch, ctx, rank):
         _FLAT_DECODE_OPT,
         _FLAT_DECODE_OPT + "+picks",
         _FLAT_DECODE_OPT + "+picks4096",
+        _FLAT_DECODE_OPT + f"+picks+nopicks{g * t}",
     ):
         model_plan.pin_value("indexer_decode_opt", opt, monkeypatch)
         out = msa_dcp.candidates_dcp(

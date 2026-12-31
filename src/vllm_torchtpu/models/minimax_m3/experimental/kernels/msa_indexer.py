@@ -399,6 +399,8 @@ class DecodeOpt(NamedTuple):
     # (`FlatPicks`), instead of a separate call reading the scores back
     # (0: off). Its per-step picks pay off over many blocks and steps.
     picks_min_rows: int = 0
+    # ``nopicks<N>``: not in steps of exactly N query rows (repeatable).
+    picks_skip_rows: tuple = ()
 
 
 _DECODE_OPT_LOGGED = False
@@ -570,6 +572,8 @@ def decode_opt() -> DecodeOpt:
             opt = opt._replace(flat4_max_rows=int(item[8:]))
         elif item.startswith("flat16min") and item[9:].isdigit():
             opt = opt._replace(flat16_min_rows=int(item[9:]))
+        elif item.startswith("nopicks") and item[7:].isdigit():
+            opt = opt._replace(picks_skip_rows=(*opt.picks_skip_rows, int(item[7:])))
         elif item.startswith("picks") and (item[5:].isdigit() or item == "picks"):
             opt = opt._replace(picks_min_rows=int(item[5:] or 1))
         elif item.startswith("pages") and item[5:] in ("128", "256", "512"):
@@ -595,7 +599,7 @@ def decode_opt() -> DecodeOpt:
             "issue=%s slots=%d quad=%s noclamp=%s full=%s tail=%d counts=%s tm=%d "
             "defer=%s lanes=%s ds=%s spread=%s pages=%d even=%s oneclass=%s vout=%s "
             "half=%s unpair=%s pmin=%d pp=%d nb=%d cs=%s pair=%s pairt=%d "
-            "flat=%d flatmin=%d flat4max=%d flat16min=%d picks=%d.",
+            "flat=%d flatmin=%d flat4max=%d flat16min=%d picks=%d nopicks=%s.",
             spec,
             opt.issue,
             opt.slots,
@@ -626,6 +630,7 @@ def decode_opt() -> DecodeOpt:
             opt.flat4_max_rows,
             opt.flat16_min_rows,
             opt.picks_min_rows,
+            opt.picks_skip_rows,
         )
     return opt
 
