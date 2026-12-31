@@ -2553,7 +2553,9 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
         replicated = P()
         # Per-rank tensors are sharded on their leading dim: the cache (each
         # rank's own buffer), `ql_nope` and the output (this rank's heads of
-        # every row) and the row index. The rest are alike on every rank.
+        # every row) and the row index. The rest are alike on every rank, but
+        # `topk_indices`, which on row-split steps holds only this rank's row
+        # block (the indexer's `local_rows`); this op reads only that block.
         input_specs = (P(axis), P(axis)) + (replicated,) * 6 + (P(axis),)
         output_specs = (P(axis), P(axis))
 

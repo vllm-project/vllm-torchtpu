@@ -18,11 +18,13 @@ Parameter names match the checkpoint's ``self_attn.indexer.*`` tensors:
 ``index_kpool_compress_gate`` and ``index_kpool_compress_ape``. The indexer
 weights and its Index-K pool writes are replicated across tensor parallelism;
 when the TP group is the whole world, each TP rank scores and selects a slice
-of the rows and the slices are all-gathered.
+of the rows and the slices are all-gathered, except on the steps the MLA row
+split serves, where each rank keeps its own rows (``local_rows``).
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from functools import cache
 from typing import Any, cast
 
@@ -132,7 +134,10 @@ class Glm53DsaIndexer(nn.Module):
         layout: Glm53DsaPoolLayout,
         max_model_len: int,
         prefix: str = "",
+        local_rows: Callable[[int], bool] | None = None,
     ) -> None:
+        """``local_rows``: the step sizes whose rows only this rank's MLA row
+        split reads (``build_glm53_dsa_indexer_op``)."""
         super().__init__()
         self.prefix = prefix
         self.hidden_size = int(config.hidden_size)
@@ -196,7 +201,7 @@ class Glm53DsaIndexer(nn.Module):
         row = dsa_row_mesh()
         row_mesh = None if row is None else row[0]
         self.indexer_op = build_glm53_dsa_indexer_op(
-            prefix, self.spec, row_mesh=row_mesh
+            prefix, self.spec, row_mesh=row_mesh, local_rows=local_rows
         )
         # This rank's mesh position as data, so every rank runs one program.
         self.row_index: torch.Tensor | None

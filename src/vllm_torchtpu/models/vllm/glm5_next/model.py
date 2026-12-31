@@ -103,6 +103,9 @@ from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import (
     _TOPK_ROWS_UPDATE_OP,
     VllmTPUMLAAttention,
 )
+from vllm_torchtpu.layers.core.attention_interface import (
+    sparse_mla_nope_row_split_applies,
+)
 from vllm_torchtpu.logger import init_logger
 
 from .config import (
@@ -555,15 +558,27 @@ class Glm5NextMLAAttention(nn.Module):
         # MTP IndexShare: draft steps 1+ reuse step 0's rows (set_skip_topk).
         self.skip_topk = False
         topk_buffer: torch.Tensor | None = None
+        row_split = None
         if self.mla_impl == MLA_IMPL_DSA:
             if vllm_config is None:
                 raise ValueError("The GLM-5.3 dsa MLA layer needs the vllm_config.")
+            if envs.TPU_SPARSE_MLA_NOPE_ROW_SPLIT:
+                row_split = dsa_row_mesh()
+            local_rows = None
+            if row_split is not None and topk_buffer_rows is None:
+                # The row split reads only this rank's rows of those steps;
+                # a shared top-k buffer (MTP) needs every row.
+                shards = row_split[0].size
+                local_rows = functools.partial(
+                    sparse_mla_nope_row_split_applies, row_shards=shards
+                )
             self.indexer = Glm53DsaIndexer(
                 config,
                 q_lora_rank=self.q_lora_rank,
                 layout=glm53_dsa_layout_for_config(vllm_config, config),
                 max_model_len=int(vllm_config.model_config.max_model_len),
                 prefix=f"{prefix}.indexer",
+                local_rows=local_rows,
             )
             if topk_buffer_rows is not None:
                 topk_buffer = torch.full(
@@ -572,9 +587,6 @@ class Glm5NextMLAAttention(nn.Module):
                     dtype=torch.int32,
                 )
         self.mla_rope_dim = glm53_mla_rope_dim(self.mla_impl)
-        row_split = None
-        if self.indexer is not None and envs.TPU_SPARSE_MLA_NOPE_ROW_SPLIT:
-            row_split = dsa_row_mesh()
         self.mla_attn = VllmTPUMLAAttention(
             num_heads=self.num_local_heads,
             scale=self.scaling,

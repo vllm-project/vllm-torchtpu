@@ -34,6 +34,7 @@ of the token that completes it.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import NamedTuple
 
@@ -297,6 +298,7 @@ def glm53_dsa_indexer_select(
     row_axis: str | None = None,
     row_shards: int = 1,
     row_index: jax.Array | None = None,
+    keep_local_rows: bool = False,
     use_kernels: bool | None = None,
     scorer_interpret: bool = False,
 ) -> jax.Array:
@@ -316,6 +318,10 @@ def glm53_dsa_indexer_select(
         row_index: ``[1]`` int32, this device's position on ``row_axis``. It
             comes in as data: ``lax.axis_index`` lowers to ``partition-id``,
             which torch_tpu's SPMD recompile of the module rejects.
+        keep_local_rows: With a row-sharded select, skip the all-gather:
+            only this device's rows are selected, the others hold the padding
+            row. For a consumer that reads this device's rows alone (the
+            row-split sparse MLA, ``sparse_mla_nope_row_split_attention``).
         use_kernels: Use the TPU query quantizer, scorer and SparseCore top-k
             (default: on TPU).
         scorer_interpret: Run the Pallas kernels in interpret mode (CPU tests).
@@ -477,6 +483,18 @@ def glm53_dsa_indexer_select(
     # selects all of them either way, and a conditional would wall the scorer
     # and the SparseCore top-k off from the attention work that can overlap them.
     packed = sparse_packed()
+    # Sparse MLA needs at least one key per row; padding rows read token 0.
+    first = jnp.arange(width, dtype=jnp.int32)[None, :] == 0
+    padding_row = jnp.where(first, 0, -1)
+    if sharded and keep_local_rows:
+        local_pos = rows_slice(pos, row_start, local)
+        mine = kpool.expand_packed_pools(packed, local_pos, kpool=kp, width=width)
+        mine = jnp.where(
+            rows_slice(valid, row_start, local)[:, None], mine, padding_row
+        )
+        return jax.lax.dynamic_update_slice_in_dim(
+            jnp.broadcast_to(padding_row, (tokens, width)), mine, row_start, axis=0
+        )
     small = small_all_gather.supported(row_shards, local, selected, packed.dtype)
     if sharded and use_kernels and not scorer_interpret and small:
         # Decode rows: one direct round instead of XLA's (n - 1)-step ring.
@@ -498,9 +516,7 @@ def glm53_dsa_indexer_select(
             packed, pos, valid, kpool_size=kp, width=width, interpret=scorer_interpret
         )
     rows = kpool.expand_packed_pools(packed, pos, kpool=kp, width=width)
-    # Sparse MLA needs at least one key per row; padding rows read token 0.
-    first = jnp.arange(width, dtype=jnp.int32)[None, :] == 0
-    return jnp.where(valid[:, None], rows, jnp.where(first, 0, -1))
+    return jnp.where(valid[:, None], rows, padding_row)
 
 
 def glm53_dsa_indexer_core(
@@ -549,15 +565,21 @@ def glm53_dsa_indexer_core(
 
 
 def build_glm53_dsa_indexer_op(
-    prefix: str, spec: Glm53DsaIndexerSpec, row_mesh: Mesh | None = None
+    prefix: str,
+    spec: Glm53DsaIndexerSpec,
+    row_mesh: Mesh | None = None,
+    local_rows: Callable[[int], bool] | None = None,
 ):
     """The torch-level indexer op of one layer; donates and updates ``aux``.
 
     Args:
         row_mesh: A one-axis mesh over devices that all run this layer on the
             same inputs (the TP group). Each device then scores and selects a
-            slice of the rows and the slices are all-gathered. None selects
-            every row on every device.
+            slice of the rows and the slices are all-gathered (except on
+            ``local_rows`` steps). None selects every row on every device.
+        local_rows: With ``row_mesh``, the step sizes (token counts) whose
+            consumer reads only this device's rows: their slices are not
+            all-gathered (``keep_local_rows``).
 
     Returns ``impl(aux, q, k, gate, weights, ape, positions, seq_lens,
     block_tables, query_start_loc, request_distribution, row_index=None) ->
@@ -631,12 +653,17 @@ def build_glm53_dsa_indexer_op(
                 row_axis=axis,
                 row_shards=row_mesh.size,
                 row_index=row_index,
+                keep_local_rows=local_rows is not None
+                and local_rows(inputs[1].shape[0]),
             )
 
         select_shards = jax.shard_map(
             shard_rows,
             mesh=row_mesh,
             in_specs=specs,
+            # On `local_rows` steps each rank's rows differ (its own block,
+            # padding elsewhere): only the row-split MLA, reading its own
+            # block on the same mesh, may consume them.
             out_specs=replicated,
             check_vma=False,
         )

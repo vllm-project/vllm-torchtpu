@@ -477,6 +477,30 @@ def test_row_sharded_select_matches_unsharded(shards):
     )(jnp.arange(shards, dtype=jnp.int32))
     for got in np.asarray(sharded):
         np.testing.assert_array_equal(got, np.asarray(expected))
+    if tokens % shards:
+        return
+    # keep_local_rows: no all-gather; a shard's own rows equal the unsharded
+    # rows and every other row is the padding row.
+    local = jax.vmap(
+        lambda index: glm53_dsa_indexer_select(
+            *args,
+            spec=spec,
+            row_axis="tp",
+            row_shards=shards,
+            row_index=index[None],
+            keep_local_rows=True,
+            use_kernels=False,
+        ),
+        axis_name="tp",
+    )(jnp.arange(shards, dtype=jnp.int32))
+    rows = tokens // shards
+    padding = np.full(spec.topk_width, -1, np.int32)
+    padding[0] = 0
+    for shard, got in enumerate(np.asarray(local)):
+        mine = slice(shard * rows, (shard + 1) * rows)
+        np.testing.assert_array_equal(got[mine], np.asarray(expected)[mine])
+        others = np.delete(got, np.arange(tokens)[mine], axis=0)
+        assert (others == padding).all()
 
 
 @pytest.mark.parametrize("shards", (16,))
