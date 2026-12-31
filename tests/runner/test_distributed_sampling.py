@@ -956,6 +956,8 @@ def test_runner_sample_distributed_routes_mode_and_preserves_fp32_temperature(mo
     runner._distributed_sampling_owner = owner
     runner.input_batch = ib
     runner.vocab_size = 512
+    runner.device = torch.device("cpu")
+    runner._h2d_reuse = {}
 
     seen: dict[Mode, tuple[torch.Tensor, tuple[int, ...]]] = {}
 
@@ -1335,3 +1337,44 @@ def test_spmd_compile_graph_symmetry_across_tp_ranks(monkeypatch, tp_size):
         assert len(codes) == tp_size
         for r in range(1, tp_size):
             assert codes[r] == codes[0]
+
+
+def test_padded_sampling_params_reuse_an_unchanged_upload(monkeypatch):
+    """Steady decode re-sends identical rows: the second step reuses the device
+    copies, and a changed row is uploaded again."""
+    ib, _ = _make_batch(
+        SamplingParams(temperature=0.7, top_k=-1, top_p=0.95),
+        SamplingParams(temperature=1.0, top_k=64, top_p=1.0),
+    )
+    runner = object.__new__(TPUModelRunner)
+    runner.input_batch = ib
+    runner.vocab_size = 100000
+    runner.device = torch.device("cpu")
+    runner._h2d_reuse = {}
+    uploads = []
+    real_to = torch.Tensor.to
+
+    def counting_to(self, *args, **kwargs):
+        uploads.append(self.shape)
+        return real_to(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", counting_to)
+    rows = torch.zeros((8, 4), dtype=torch.bfloat16)
+    first = runner._build_padded_sampling_params(0, 2, rows, temp_dtype=torch.float32)
+    assert len(uploads) == 3
+    second = runner._build_padded_sampling_params(0, 2, rows, temp_dtype=torch.float32)
+    assert len(uploads) == 3
+    assert all(a is b for a, b in zip(first, second))
+    assert first[0][:, 0].tolist()[:3] == pytest.approx([0.7, 1.0, 1.0])
+    assert first[1][:, 0].tolist()[:3] == [0, 64, 0]
+    assert first[2][:, 0].tolist()[:3] == pytest.approx([0.95, 1.0, 1.0])
+    ib.top_p_cpu_tensor[0] = 0.9
+    third = runner._build_padded_sampling_params(0, 2, rows, temp_dtype=torch.float32)
+    assert len(uploads) == 4
+    assert third[0] is first[0] and third[1] is first[1]
+    assert third[2][0, 0].item() == pytest.approx(0.9)
+    # The plain sampling path builds bf16 temperatures from bf16 logits.
+    plain = runner._build_padded_sampling_params(0, 2, rows)
+    assert plain[0].dtype == torch.bfloat16 and len(uploads) == 5
+    assert runner._build_padded_sampling_params(0, 2, rows)[0] is plain[0]
+    assert len(uploads) == 5

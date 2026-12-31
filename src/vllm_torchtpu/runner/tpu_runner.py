@@ -4175,11 +4175,15 @@ class TPUModelRunner(GPUModelRunner):
         in steady decode most of their small index tensors repeat step after
         step. One entry per slot keeps memory bounded however the values vary.
         The entry also holds `host`, so a temporary array stays alive while its
-        non-blocking upload may still be reading it. Code that runs after the
-        input-staging fence, such as `sample_tokens()`, passes
-        `non_blocking=False`.
+        non-blocking upload may still be reading it, until the slot's next
+        change. Code that runs after the input-staging fence may still upload
+        without blocking when, like `_build_padded_sampling_params`, its slot
+        changes at most once a step and its consumers only read the tensor;
+        otherwise it passes `non_blocking=False`.
         """
-        key = (host.dtype, tuple(host.shape), host.numpy().tobytes())
+        # The raw bytes: numpy has no bfloat16.
+        raw = host.contiguous().view(torch.uint8).numpy().tobytes()
+        key = (host.dtype, tuple(host.shape), raw)
         prev = self._h2d_reuse.get(slot)
         if prev is not None and prev[0] == key:
             return prev[1]
@@ -9826,10 +9830,21 @@ class TPUModelRunner(GPUModelRunner):
             self.input_batch.top_p_cpu_tensor[cur_start_idx:cur_end_idx]
         )
 
+        # Steady decode re-sends the same rows every step; the sampling ops
+        # only read these tensors. One slot per chunk, so the chunks of a step
+        # do not evict each other. A changed row is still copied without
+        # blocking, as before this reuse: a blocking copy could wait for the
+        # queued forward. The slot keeps the row alive until the chunk's next
+        # change, one step at least, where the per-call row died on return.
+        def upload(name: str, host: torch.Tensor) -> torch.Tensor:
+            return self._upload_unless_unchanged(
+                f"sampling_{name}_{cur_start_idx}", host.unsqueeze(1)
+            )
+
         return (
-            temps_cpu.unsqueeze(1).to(logits.device, non_blocking=True),
-            top_k_cpu.unsqueeze(1).to(logits.device, non_blocking=True),
-            top_p_cpu.unsqueeze(1).to(logits.device, non_blocking=True),
+            upload("temperatures", temps_cpu),
+            upload("top_k", top_k_cpu),
+            upload("top_p", top_p_cpu),
         )
 
     def _topk_candidate_blocks(self) -> int:
