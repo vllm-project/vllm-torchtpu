@@ -338,8 +338,8 @@ def _scalar_bits(flags, lane, lo, count):
 def _routed_kernel(
     rank_hbm,
     x_ref,
+    choice_hbm,
     scores_hbm,
-    bias_hbm,
     *refs,
     m,
     experts,
@@ -360,14 +360,14 @@ def _routed_kernel(
     route-weight operands built from them.
 
     Inputs: rank [2] int32 (mesh index, expert block), in HBM; x [m, h] bf16,
-    in VMEM; scores [m, n E] f32 (the scoring function's output over all n E
-    global experts) and bias [1, n E] f32 (the noaux correction bias, zeros
-    for none), in HBM. The HBM ones are copied in by this kernel at entry.
-    Then _kernel's weights (with replicas, the replica slots' after the
-    experts'), output and scratch, the replica scratch (active [E + R], moved
-    [n R]; active [E] alone without replicas), then coeff [m, slots padded to
-    128], shared gate [m, 128] (an ungated shared expert: ones), scores,
-    bias, rank and their DMA semaphores [3].
+    in VMEM; choice [m, n E] f32 (the routing choice, scores plus the noaux
+    correction bias) and scores [m, n E] f32 (the scoring function's output
+    over all n E global experts), in HBM. The HBM ones are copied in by this
+    kernel at entry. Then _kernel's weights (with replicas, the replica slots'
+    after the experts'), output and scratch, the replica scratch (active
+    [E + R], moved [n R]; active [E] alone without replicas), then coeff [m,
+    slots padded to 128], shared gate [m, 128] (an ungated shared expert:
+    ones), choice, scores, rank and their DMA semaphores [3].
 
     Each route weight is moe_routing.select_experts' (the score at the pick,
     renormalized over the token's routes when asked, times route_scale)
@@ -380,14 +380,14 @@ def _routed_kernel(
         *body, active_ref, moved = scratch[:-6]
     else:
         *body, active_ref = scratch[:-6]
-    coeff_ref, gate_ref, scores_ref, bias_ref, rank_ref, io_sem = scratch[-6:]
+    coeff_ref, gate_ref, choice_ref, scores_ref, rank_ref, io_sem = scratch[-6:]
     copies = [
         pltpu.make_async_copy(src, dst, io_sem.at[k])
         for k, (src, dst) in enumerate(
             [
                 (rank_hbm, rank_ref),
+                (choice_hbm, choice_ref),
                 (scores_hbm, scores_ref),
-                (bias_hbm, bias_ref),
             ]
         )
     ]
@@ -400,8 +400,7 @@ def _routed_kernel(
     def prologue():
         for copy in copies[:3]:
             copy.wait()
-        scores = scores_ref[...]
-        ids, weights = _top_k_routes(scores + bias_ref[...], scores, topk)
+        ids, weights = _top_k_routes(choice_ref[...], scores_ref[...], topk)
         if renormalize:
             total = weights[0]
             for w in weights[1:]:
@@ -1551,14 +1550,18 @@ def fused_moe_decode_routed(
     n_global = scores.shape[1]
     if n_global != n_ranks * experts:
         raise ValueError(f"scores cover {n_global} experts, not {n_ranks} x {experts}")
-    if score_bias is None:
-        score_bias = jnp.zeros((n_global,), jnp.float32)
+    scores = scores.astype(jnp.float32)
+    # The routing choice is formed here, where XLA fuses the add into the
+    # op producing the scores, so no reshaped copy of the bias precedes the
+    # call.
+    choice = scores if score_bias is None else scores + score_bias.astype(jnp.float32)
     pad = (-tokens) % 16
     m = tokens + pad
     if m > 128:
         raise ValueError(f"in-kernel routing takes at most 128 rows; got {m}")
     if pad:
         hidden = jnp.pad(hidden, ((0, pad), (0, 0)))
+        choice = jnp.pad(choice, ((0, pad), (0, 0)))
         scores = jnp.pad(scores, ((0, pad), (0, 0)))
     replicas = 0 if replica_weights is None else replica_weights[0].shape[0]
     slots_total = experts + replicas
@@ -1568,7 +1571,7 @@ def fused_moe_decode_routed(
         pltpu.VMEM((m, slots_total + (-slots_total) % 128), jnp.float32),
         pltpu.VMEM((m, 128), jnp.float32),
         pltpu.VMEM((m, n_global), jnp.float32),
-        pltpu.VMEM((1, n_global), jnp.float32),
+        pltpu.VMEM((m, n_global), jnp.float32),
         pltpu.SMEM((2,), jnp.int32),
         pltpu.SemaphoreType.DMA((3,)),
     ]
@@ -1577,12 +1580,7 @@ def fused_moe_decode_routed(
     out = _launch(
         _routed_kernel,
         (),
-        (
-            rank,
-            hidden,
-            scores.astype(jnp.float32),
-            score_bias.astype(jnp.float32).reshape(1, -1),
-        ),
+        (rank, hidden, choice, scores),
         # x straight from VMEM, where the step leaves it; the small routing
         # inputs are copied in at entry, beside the replica balance.
         (pltpu.HBM, pltpu.VMEM, pltpu.HBM, pltpu.HBM),
