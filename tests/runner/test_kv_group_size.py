@@ -14,6 +14,7 @@
 """KV cache group size rule (vllm_torchtpu.runner.kv_group_size)."""
 
 import logging
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -156,6 +157,43 @@ def test_tpu_builder_builds_gcd_strided_groups_and_warns_on_padding(
         padded_groups = builder.get_kv_cache_groups(vllm_config, {**spec, "lone": lone})
     assert sorted(len(g.layer_names) for g in padded_groups) == [1, 4, 4, 4, 4, 4]
     assert any("padding layers" in rec.message for rec in caplog.records)
+
+
+def test_tpu_builder_excludes_windowed_draft_bucket_from_gcd_group_size(monkeypatch):
+    """Windowed draft buckets do not shrink the GCD group size, matching vLLM."""
+    _set_rule(monkeypatch, "gcd")
+    builder = kv_group_size.TpuKVCacheConfigBuilder()
+    vllm_config = _make_builder_vllm_config()
+    attn = FullAttentionManager.layer_config(
+        AttentionSpec(block_size=16, num_kv_heads=2, head_size=64, dtype=torch.bfloat16)
+    )
+    mamba = MambaManager.layer_config(
+        MambaSpec(
+            block_size=16,
+            shapes=((4, 64),),
+            dtypes=(torch.bfloat16,),
+            page_size_padded=attn.spec.page_size_bytes,
+        ),
+        enable_prefix_caching=True,
+    )
+    sw_non_draft = SlidingWindowManager.layer_config(attn.spec, sliding_window=64)
+    sw_draft = replace(sw_non_draft, is_draft=True)
+    base = {
+        **{f"attn.{i}": attn for i in range(4)},
+        **{f"mamba.{i}": mamba for i in range(4)},
+    }
+
+    # Draft sliding-window bucket is excluded from sizing: group_size=4 -> 3 groups.
+    draft_groups = builder.get_kv_cache_groups(
+        vllm_config, {**base, "draft.0": sw_draft, "draft.1": sw_draft}
+    )
+    assert sorted(len(g.layer_names) for g in draft_groups) == [2, 4, 4]
+
+    # Non-draft sliding-window bucket participates: gcd(4, 4, 2) = 2 -> 5 groups.
+    target_groups = builder.get_kv_cache_groups(
+        vllm_config, {**base, "sw.0": sw_non_draft, "sw.1": sw_non_draft}
+    )
+    assert sorted(len(g.layer_names) for g in target_groups) == [2, 2, 2, 2, 2]
 
 
 def test_tpu_builder_aligns_hidden_state_spec_alongside_gcd_groups(monkeypatch):
