@@ -103,9 +103,7 @@ def kv_replica_group_ranks(
     return cp_rank, tuple(range(start, start + replica_factor))
 
 
-def cp_local_kv_len(
-    seq_len: int, block_size: int, cp_size: int, cp_rank: int
-) -> int:
+def cp_local_kv_len(seq_len: int, block_size: int, cp_size: int, cp_rank: int) -> int:
     """Number of tokens owned by ``cp_rank`` under page-interleaved sharding.
 
     Page ``p`` (covering tokens ``[p * block_size, (p + 1) * block_size)``) is
@@ -156,9 +154,13 @@ def online_softmax_merge_partials(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Exact online-softmax merge of ``R`` partial ``(output, lse)`` pairs.
 
-    Matches the math of ``dcp_comm.weight_by_lse`` + sum reduction, and safely
-    handles empty shards where ``lse == -inf`` (even if the corresponding
-    partial output contains ``NaN``).
+    Computes normalized weights directly in ``float32`` via
+    ``w_r = exp(lse_r - m) / sum_j exp(lse_j - m)`` so large finite LSEs
+    (``|lse| >= 2**24``) are immune to ``float32`` ULP absorption in
+    ``lse - logsumexp(lses)``. Safely handles empty shards (``lse == -inf``),
+    ``+inf`` LSEs (splitting weight equally among ``+inf`` shards without
+    ``inf / inf`` NaNs), and non-finite partial outputs on masked/subnormal
+    shards.
 
     Args:
         outputs: sequence of ``R`` tensors of shape ``[B, H, D]``.
@@ -170,17 +172,35 @@ def online_softmax_merge_partials(
     if not outputs or len(outputs) != len(lses):
         raise ValueError("outputs and lses must be non-empty and equal length.")
     stacked_lse = torch.stack([lse.to(torch.float32) for lse in lses], dim=0)
-    merged_lse = torch.logsumexp(stacked_lse, dim=0)
-    finite_merged = torch.isfinite(merged_lse)
-    safe_merged = torch.where(
-        finite_merged, merged_lse, torch.zeros_like(merged_lse)
+    max_lse = stacked_lse.amax(dim=0)
+    pos_inf_mask = torch.isposinf(stacked_lse)
+    any_pos_inf = pos_inf_mask.any(dim=0)
+    finite_max = torch.isfinite(max_lse)
+    safe_max = torch.where(finite_max, max_lse, torch.zeros_like(max_lse))
+
+    finite_weights = torch.where(
+        finite_max.unsqueeze(0),
+        torch.exp(stacked_lse - safe_max.unsqueeze(0)),
+        torch.zeros_like(stacked_lse),
     )
+    raw_weights = torch.where(
+        any_pos_inf.unsqueeze(0),
+        pos_inf_mask.to(torch.float32),
+        finite_weights,
+    )
+    denom = raw_weights.sum(dim=0)
+    safe_denom = torch.where(denom > 0, denom, torch.ones_like(denom))
+    norm_weights = raw_weights / safe_denom.unsqueeze(0)
+    merged_lse = torch.where(finite_max, max_lse + torch.log(safe_denom), max_lse)
 
     acc = torch.zeros_like(outputs[0], dtype=torch.float32)
-    for out, lse in zip(outputs, lses):
-        weight = torch.exp(lse.to(torch.float32) - safe_merged).unsqueeze(-1)
-        term = out.to(torch.float32) * weight
-        acc = acc + torch.where(weight > 0, term, torch.zeros_like(term))
+    for idx, out in enumerate(outputs):
+        out_f32 = out.to(torch.float32)
+        weight = norm_weights[idx].unsqueeze(-1)
+        safe_out = torch.where(
+            torch.isfinite(out_f32), out_f32, torch.zeros_like(out_f32)
+        )
+        acc = acc + torch.where(weight > 0, safe_out * weight, torch.zeros_like(acc))
     return acc, merged_lse
 
 

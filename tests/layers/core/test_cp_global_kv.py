@@ -158,8 +158,7 @@ def test_cp_local_kv_len_partition_invariant(block_size, cp_size):
         2 * cp_size * block_size + 17,
     ):
         parts = [
-            cp_local_kv_len(seq_len, block_size, cp_size, r)
-            for r in range(cp_size)
+            cp_local_kv_len(seq_len, block_size, cp_size, r) for r in range(cp_size)
         ]
         assert sum(parts) == seq_len
         if 0 < seq_len < block_size:
@@ -193,9 +192,7 @@ def test_online_softmax_merge_handles_empty_nan_shards():
         [3, 16, 25, 64, 99, 145],
     ],
 )
-def test_cp_global_kv_decode_exact_equivalence(
-    cp_size, h_local, dtype, seq_lens_list
-):
+def test_cp_global_kv_decode_exact_equivalence(cp_size, h_local, dtype, seq_lens_list):
     torch.manual_seed(2026)
     block_size = 16
     head_dim = 64
@@ -207,15 +204,12 @@ def test_cp_global_kv_decode_exact_equivalence(
 
     # Random non-contiguous physical block assignments.
     perm = torch.randperm(num_blocks, dtype=torch.int32)
-    block_tables = perm[: batch_size * max_blocks].reshape(
-        batch_size, max_blocks
-    )
+    block_tables = perm[: batch_size * max_blocks].reshape(batch_size, max_blocks)
 
     k_cache = torch.randn(num_blocks, block_size, 1, head_dim, dtype=dtype)
     v_cache = torch.randn(num_blocks, block_size, 1, head_dim, dtype=dtype)
     query_shards = [
-        torch.randn(batch_size, h_local, head_dim, dtype=dtype)
-        for _ in range(cp_size)
+        torch.randn(batch_size, h_local, head_dim, dtype=dtype) for _ in range(cp_size)
     ]
 
     ref_shards = _replicated_paged_decode_baseline(
@@ -231,9 +225,7 @@ def test_cp_global_kv_decode_exact_equivalence(
         cp_r = cp_shards[r]
         assert cp_r.shape == ref_r.shape
         assert cp_r.dtype == dtype
-        max_abs = float(
-            torch.max(torch.abs(cp_r.float() - ref_r.float())).item()
-        )
+        max_abs = float(torch.max(torch.abs(cp_r.float() - ref_r.float())).item())
         cos = _cosine_sim(cp_r, ref_r)
         if dtype == torch.float32:
             assert max_abs < 1e-5, f"rank={r} max_abs={max_abs}"
@@ -264,3 +256,81 @@ def test_env_knobs_defaults_and_overrides(monkeypatch):
     monkeypatch.setenv("TPU_CP_GLOBAL_KV_MIN_SEQ_LEN", "4096")
     assert envs.TPU_CP_GLOBAL_KV_DECODE is True
     assert envs.TPU_CP_GLOBAL_KV_MIN_SEQ_LEN == 4096
+
+
+def test_online_softmax_merge_immune_to_f32_ulp_absorption():
+    """Huge finite LSEs (|lse| >= 2**24) must normalize weights to 1/R, not 1.0."""
+    outs = [torch.full((1, 1, 4), 5.0, dtype=torch.float32) for _ in range(4)]
+    lses = [torch.full((1, 1), -3.0e38, dtype=torch.float32) for _ in range(4)]
+    merged_out, merged_lse = online_softmax_merge_partials(outs, lses)
+    assert torch.isfinite(merged_out).all()
+    torch.testing.assert_close(merged_out, torch.full((1, 1, 4), 5.0))
+    assert torch.isfinite(merged_lse).all()
+
+
+def test_online_softmax_merge_handles_pos_inf_lse_without_nan():
+    """A +inf LSE shard must dominate cleanly without producing inf/inf NaNs."""
+    outs = [
+        torch.full((1, 1, 4), 3.0, dtype=torch.float32),
+        torch.full((1, 1, 4), 7.0, dtype=torch.float32),
+        torch.full((1, 1, 4), 9.0, dtype=torch.float32),
+        torch.full((1, 1, 4), 11.0, dtype=torch.float32),
+    ]
+    lses = [
+        torch.full((1, 1), float("inf"), dtype=torch.float32),
+        torch.full((1, 1), 1.0, dtype=torch.float32),
+        torch.full((1, 1), -10.0, dtype=torch.float32),
+        torch.full((1, 1), float("-inf"), dtype=torch.float32),
+    ]
+    merged_out, merged_lse = online_softmax_merge_partials(outs, lses)
+    assert torch.isfinite(merged_out).all()
+    torch.testing.assert_close(merged_out, torch.full((1, 1, 4), 3.0))
+    assert torch.isposinf(merged_lse).all()
+
+
+def test_online_softmax_merge_masks_subnormal_nonfinite_bf16_shards():
+    """A shard with tiny subnormal weight and non-finite output must not leak NaN."""
+    outs = [
+        torch.full((1, 1, 4), 2.5, dtype=torch.bfloat16),
+        torch.full((1, 1, 4), float("inf"), dtype=torch.bfloat16),
+        torch.full((1, 1, 4), float("-inf"), dtype=torch.bfloat16),
+        torch.full((1, 1, 4), float("nan"), dtype=torch.bfloat16),
+    ]
+    lses = [
+        torch.full((1, 1), 0.0, dtype=torch.bfloat16),
+        torch.full((1, 1), -95.0, dtype=torch.bfloat16),
+        torch.full((1, 1), -95.0, dtype=torch.bfloat16),
+        torch.full((1, 1), float("-inf"), dtype=torch.bfloat16),
+    ]
+    merged_out, merged_lse = online_softmax_merge_partials(outs, lses)
+    assert torch.isfinite(merged_out).all()
+    torch.testing.assert_close(merged_out, torch.full((1, 1, 4), 2.5))
+    assert torch.isfinite(merged_lse).all()
+
+
+def test_merge_attn_results_bf16_precision_and_overflow_safety():
+    """merge_attn_results upcasts to float32 so bf16 LSE preserves ln(2) and
+    large finite outputs / +inf LSEs do not overflow or produce NaN."""
+    from vllm_torchtpu.layers.adapter.cp_attention import merge_attn_results
+
+    out_a = torch.full((1, 1, 4), 2.0e38, dtype=torch.bfloat16)
+    out_b = torch.full((1, 1, 4), 2.0e38, dtype=torch.bfloat16)
+    lse_a = torch.full((1, 1), 256.0, dtype=torch.bfloat16)
+    lse_b = torch.full((1, 1), 256.0, dtype=torch.bfloat16)
+    out, lse = merge_attn_results(out_a, lse_a, out_b, lse_b)
+    assert out.dtype == torch.bfloat16
+    assert lse.dtype == torch.float32
+    assert torch.isfinite(out).all()
+    torch.testing.assert_close(
+        lse, torch.full((1, 1), 256.0 + math.log(2.0), dtype=torch.float32)
+    )
+
+    out_inf, lse_inf = merge_attn_results(
+        torch.full((1, 1, 4), 4.0, dtype=torch.float32),
+        torch.full((1, 1), float("inf"), dtype=torch.float32),
+        torch.full((1, 1, 4), 8.0, dtype=torch.float32),
+        torch.full((1, 1), 1.0, dtype=torch.float32),
+    )
+    assert torch.isfinite(out_inf).all()
+    torch.testing.assert_close(out_inf, torch.full((1, 1, 4), 4.0))
+    assert torch.isposinf(lse_inf).all()
