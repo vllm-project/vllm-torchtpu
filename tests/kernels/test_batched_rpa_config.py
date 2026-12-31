@@ -241,6 +241,39 @@ def test_swa_512_caps_decode_and_prefill_on_v7x_only():
         )
 
 
+@pytest.mark.parametrize("sliding_window", [None, 1024])
+def test_vmem_accounting_avoids_gemma4_e4b_prefill_oom_tile(sliding_window):
+    """Regression test for #5195: avoid selecting the 1792x1792 prefill tile on v7x."""
+    model_cfg = configs.ModelConfigs(
+        num_q_heads=1,
+        num_kv_heads=1,
+        head_dim=256,
+        mask_value=-1e9,
+        sliding_window=sliding_window,
+    )
+    serve_cfg = configs.ServingConfigs(
+        num_seqs=8,
+        page_size=256,
+        total_q_tokens=2048,
+        num_page_indices=512,
+        dtype_q=jnp.bfloat16,
+        dtype_kv=jnp.bfloat16,
+        dtype_out=jnp.bfloat16,
+        kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+    )
+    vmem_limit = 64 * 1024 * 1024
+    with patch(
+        "jax.experimental.pallas.tpu.get_tpu_info",
+        return_value=_create_mock_tpu_info(7, chip_version="v7x", mxu_column_size=256),
+    ):
+        _, prefill_blocks = wrapper.calculate_block_sizes(
+            model_cfg, serve_cfg, vmem_limit
+        )
+    assert prefill_blocks.bq_sz < 1792
+    assert prefill_blocks.bkv_sz < 1792
+    assert prefill_blocks.bq_sz >= prefill_blocks.bq_c_sz >= 1
+
+
 def test_head_along_sublane_large_page_size_aligns_bkv_default():
     """When page_size > mxu_column_size, bkv_default aligns up to page_size."""
     model_cfg = configs.ModelConfigs(

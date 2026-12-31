@@ -269,6 +269,51 @@ def calculate_block_sizes(
     else:
         aligned_kv_head_dim_val = utils.align_to(model_cfgs.head_dim, num_lanes)
 
+    def calculate_compute_buffer_time(
+        batch_size: int, bq_c_sz: int, bkv_sz: int
+    ) -> int:
+        """Calculate computational complexity of a single compute block."""
+
+        num_k_rows = pl.cdiv(bkv_sz, mxu_column_size)
+        num_k_cols = pl.cdiv(model_cfgs.head_dim, mxu_column_size)
+        num_k = num_k_rows * num_k_cols
+        num_muls = bq_c_sz * num_k * model_cfgs.num_q_heads
+
+        return batch_size * num_muls
+
+    def calculate_bq_c_sz(batch_size: int, bq_sz: int, bkv_sz: int) -> int:
+        """Calculate compute query chunk size `bq_c_sz` for a tile."""
+
+        # Threshold value based on hardware generation and precision.
+        is_8bit = jnp.dtype(serve_cfgs.dtype_q).itemsize == 1
+
+        match tpu_info.generation:
+            case 8 if _is_tpu_8i(tpu_info):
+                threshold = 800
+            case 7:
+                threshold = 1500
+            case _:
+                threshold = 1500
+
+        if is_8bit:
+            flops_ratio = tpu_info.fp8_ops_per_second // tpu_info.bf16_ops_per_second
+            threshold *= flops_ratio
+
+        num_bq_c = 1
+        last_valid_bq_c_sz = bq_c_sz = bq_sz
+        bq_c_rem = 0
+
+        while (
+            calculate_compute_buffer_time(batch_size, bq_c_sz, bkv_sz) > threshold
+            or bq_c_rem != 0
+        ) and num_bq_c < bq_sz:
+            if bq_c_rem == 0:
+                last_valid_bq_c_sz = bq_c_sz
+            num_bq_c += 1
+            bq_c_sz, bq_c_rem = divmod(bq_sz, num_bq_c)
+
+        return last_valid_bq_c_sz
+
     def calculate_vmem_usage(batch_size: int, bq_sz: int, bkv_sz: int) -> int:
         """Given tile size, calculate VMEM usage of the kernel."""
 
@@ -307,18 +352,24 @@ def calculate_block_sizes(
 
         # Step 2: Calculate worst case memory usage during computation.
 
-        # Calculate the size of loaded bq and bkv size.
-        loaded_bq_size = bq_sz * model_cfgs.num_q_heads * aligned_head_dim
-        loaded_bkv_size = bkv_sz * model_cfgs.num_kv_heads * aligned_head_dim
+        # Calculate the size of loaded bq and bkv (both K and V).
+        loaded_bq_size = bq_sz * aligned_num_q_heads * aligned_head_dim
+        loaded_bkv_size = bkv_sz * aligned_num_kv_heads_x2 * aligned_kv_head_dim_val
 
-        # Calculate peak memory requirement of otuput - which is attention weight.
-        qk_size = bq_sz * bkv_sz * model_cfgs.num_q_heads
+        # `rpa_body` computes attention in query chunks of size `bq_c_sz`,
+        # accumulating `qk` in fp32 and keeping `prev_p` live across chunks
+        # for pipelined PV.
+        fp32_bytes = 4
+        bq_c_sz = calculate_bq_c_sz(batch_size, bq_sz, bkv_sz)
+        qk_size = bq_c_sz * bkv_sz * aligned_num_q_heads
 
         # Convert to bytes.
         loaded_bq_bytes = loaded_bq_size * q_bytes
         compute_kv_bytes = kv_bytes
         loaded_bkv_bytes = loaded_bkv_size * compute_kv_bytes
-        qk_bytes = qk_size * out_bytes
+        qk_bytes = qk_size * fp32_bytes
+        if bq_c_sz < bq_sz:
+            qk_bytes += qk_size * out_bytes
 
         # Calculate VMEM contribution of active unpacked scale arrays during
         # compute. Note: since flash_attention consumes quantized k/v directly
@@ -338,36 +389,26 @@ def calculate_block_sizes(
             loaded_bq_bytes + loaded_bkv_bytes + qk_bytes + loaded_scale_bytes
         )
 
-        # Step 3: Sum up all memory usage.
-        total_bytes = buffer_bytes + compute_bytes
-
-        # Account for batch size.
-        total_bytes *= batch_size
-
-        # Online-softmax scratch (m, l, and the output accumulator)
+        # Live batched online-softmax state (l_next, acc_next in fp32 carry) and spill headroom.
         lm_array_size = (
-            model_cfgs.num_kv_heads * bq_sz * aligned_num_q_heads_per_kv_head
+            model_cfgs.num_kv_heads
+            * bq_sz
+            * aligned_num_q_heads_per_kv_head
+            * num_lanes
         )
         acc_array_size = (
-            model_cfgs.num_kv_heads * bq_sz * aligned_num_q_heads_per_kv_head
+            model_cfgs.num_kv_heads
+            * bq_sz
+            * aligned_num_q_heads_per_kv_head
+            * aligned_head_dim
         )
         # m and l scratches share the same shape.
-        scratch_bytes = (2 * lm_array_size + acc_array_size) * out_bytes
-        total_bytes += scratch_bytes
+        scratch_bytes = (2 * lm_array_size + acc_array_size) * fp32_bytes
+
+        # Step 3: Sum up all memory usage and account for batch size.
+        total_bytes = (buffer_bytes + compute_bytes + scratch_bytes) * batch_size
 
         return total_bytes
-
-    def calculate_compute_buffer_time(
-        batch_size: int, bq_c_sz: int, bkv_sz: int
-    ) -> int:
-        """Calculate computational complexity of a single compute block."""
-
-        num_k_rows = pl.cdiv(bkv_sz, mxu_column_size)
-        num_k_cols = pl.cdiv(model_cfgs.head_dim, mxu_column_size)
-        num_k = num_k_rows * num_k_cols
-        num_muls = bq_c_sz * num_k * model_cfgs.num_q_heads
-
-        return batch_size * num_muls
 
     def find_best_block_sizes(
         max_batch_size: int,
@@ -441,37 +482,11 @@ def calculate_block_sizes(
             raise ValueError("Cannot find block sizes that fit within VMEM limit.")
 
         # Step 3: Given current tile size, calculate compute tile size.
-
-        # Threshold value based on hardware generation and precision.
-        is_8bit = jnp.dtype(serve_cfgs.dtype_q).itemsize == 1
-
-        match tpu_info.generation:
-            case 8 if _is_tpu_8i(tpu_info):
-                threshold = 800
-            case 7:
-                threshold = 1500
-            case _:
-                threshold = 1500
-
-        if is_8bit:
-            flops_ratio = tpu_info.fp8_ops_per_second // tpu_info.bf16_ops_per_second
-            threshold *= flops_ratio
-        num_bq_c = 1
-        last_valid_bq_c_sz = bq_c_sz = bq_sz
-        bq_c_rem = 0
-
-        while (
-            calculate_compute_buffer_time(batch_size, bq_c_sz, bkv_sz) > threshold
-            or bq_c_rem != 0
-        ) and num_bq_c < bq_sz:
-            if bq_c_rem == 0:
-                last_valid_bq_c_sz = bq_c_sz
-            num_bq_c += 1
-            bq_c_sz, bq_c_rem = divmod(bq_sz, num_bq_c)
+        bq_c_sz = calculate_bq_c_sz(batch_size, bq_sz, bkv_sz)
 
         return configs.BlockSizes(
             bq_sz=bq_sz,
-            bq_c_sz=last_valid_bq_c_sz,
+            bq_c_sz=bq_c_sz,
             bkv_sz=bkv_sz,
             batch_size=batch_size,
         )
@@ -491,10 +506,6 @@ def calculate_block_sizes(
             max(bkv_stride, model_cfgs.sliding_window // 2),
             bkv_stride,
         )
-        # TODO(https://github.com/vllm-project/vllm-torchtpu/issues/5195):
-        # calculate_vmem_usage undercounts actual VMEM (~45.3 MiB estimated vs
-        # 67.87 MiB compiled for the Gemma 4 E4B (1792, 1792) prefill tile), so
-        # this cap only avoids that tile for sliding_window == 512.
         if model_cfgs.sliding_window == 512:
             prefill_max_bkv_sz = utils.align_to(model_cfgs.sliding_window, bkv_stride)
 
