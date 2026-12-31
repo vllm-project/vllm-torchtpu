@@ -96,6 +96,11 @@ class Glm53DsaIndexerSpec:
         return min(pools, pages_per_seq * self.layout.index_k_records)
 
 
+# The packed pool-id sentinel as the indexer gathers ids across devices in
+# 16 bits (ids below it).
+_PACKED_U16_NONE = 0xFFFF
+
+
 def index_k_layout(layout: Glm53DsaPoolLayout, num_blocks: int) -> PackedFP8Layout:
     """Index-K pages inside ``aux``: one page of all the block's pools."""
     return PackedFP8Layout(
@@ -484,6 +489,14 @@ def glm53_dsa_indexer_select(
             row_axis, row_shards, local, selected, packed.dtype
         )
         packed = gather(packed).reshape(row_shards * local, selected)
+    elif sharded and spec.score_width(pages_per_seq) < _PACKED_U16_NONE:
+        # Pool ids below the score width fit 16 bits: half the gathered bytes.
+        none = packed == kpool.PACKED_POOL_NONE
+        small = jnp.where(none, _PACKED_U16_NONE, packed).astype(jnp.uint16)
+        small = jax.lax.all_gather(small, row_axis, axis=0, tiled=True)
+        packed = jnp.where(
+            small == _PACKED_U16_NONE, kpool.PACKED_POOL_NONE, small.astype(jnp.int32)
+        )
     elif sharded:
         packed = jax.lax.all_gather(packed, row_axis, axis=0, tiled=True)
     if use_kernels and expand_rows.supports(tokens, selected, width, kp):
