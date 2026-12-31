@@ -88,6 +88,7 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.sequence import IntermediateTensors
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.distributed.ep_mesh import ep_group_is_tp_group
 from vllm_torchtpu.distributed.row_chunked_all_reduce import (
@@ -109,7 +110,7 @@ from .config import (
     glm53_mla_impl,
     glm53_mla_rope_dim,
 )
-from .dsa_indexer import Glm53DsaIndexer
+from .dsa_indexer import Glm53DsaIndexer, dsa_row_mesh
 
 if TYPE_CHECKING:
     from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_mhc_op import (  # noqa: E501
@@ -571,6 +572,9 @@ class Glm5NextMLAAttention(nn.Module):
                     dtype=torch.int32,
                 )
         self.mla_rope_dim = glm53_mla_rope_dim(self.mla_impl)
+        row_split = None
+        if self.indexer is not None and envs.TPU_SPARSE_MLA_NOPE_ROW_SPLIT:
+            row_split = dsa_row_mesh()
         self.mla_attn = VllmTPUMLAAttention(
             num_heads=self.num_local_heads,
             scale=self.scaling,
@@ -585,6 +589,7 @@ class Glm5NextMLAAttention(nn.Module):
             prefix=f"{prefix}.attn",
             use_sparse=self.indexer is not None,
             topk_indices_buffer=topk_buffer,
+            sparse_row_split=row_split,
         )
 
     def _select_tokens(

@@ -19,6 +19,7 @@ from typing import Any, ClassVar, cast
 import jax
 import jax.numpy as jnp
 import torch
+from jax.sharding import Mesh
 from torch.nn import Parameter
 from torch_tpu._internal import pallas
 from vllm.config import CacheConfig, get_current_vllm_config_or_none
@@ -1085,6 +1086,7 @@ class VllmTPUMLAAttention(MLAAttention):
         use_sparse: bool = False,
         indexer: object | None = None,
         topk_indices_buffer: torch.Tensor | None = None,
+        sparse_row_split: tuple[Mesh, int] | None = None,
         **extra_impl_args,
     ):
         torch.nn.Module.__init__(self)
@@ -1135,6 +1137,17 @@ class VllmTPUMLAAttention(MLAAttention):
         # The shared top-k table. A layer that reuses an earlier layer's
         # indices has no indexer, so this is where its top-k width is stated.
         self.topk_indices_buffer = topk_indices_buffer
+        # NoPE sparse MLA split by rows over this mesh, with this rank's
+        # position on it as data (`_build_sparse_mla_nope_row_split_op`).
+        self.sparse_row_mesh = None if sparse_row_split is None else sparse_row_split[0]
+        self.sparse_row_index: torch.Tensor | None
+        self.register_buffer(
+            "sparse_row_index",
+            None
+            if sparse_row_split is None
+            else torch.tensor([sparse_row_split[1]], dtype=torch.int32),
+            persistent=False,
+        )
 
         # For compatibility reasons.
         self.prefix = prefix

@@ -152,6 +152,7 @@ if TYPE_CHECKING:
     VLLM_TPU_INDEXER_KV_CACHE_MODE: str = "sal"
     TPU_SPARSE_MLA_DCP_FUSED_Q_GATHER: bool = True
     TPU_SPARSE_MLA_CHUNK_TOKENS: int | None = None
+    TPU_SPARSE_MLA_NOPE_ROW_SPLIT: bool = True
     TPU_MOE_COLLECTION_CHUNK_SIZE: int = 0
     TPU_MOE_FP8_ALL_GATHER: bool = False
     TPU_PCP_TOPOLOGY_AWARE_MESH: bool = True
@@ -1128,6 +1129,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Unset keeps the kernel default (64).
     "TPU_SPARSE_MLA_CHUNK_TOKENS": env_positive_int_or_none(
         "TPU_SPARSE_MLA_CHUNK_TOKENS"
+    ),
+    # GLM-5.3 NoPE sparse MLA: split decode buckets by rows over the TP group
+    # (every rank attends its share of the rows with all heads) instead of by
+    # heads, so each row's top-k keys are gathered once per group, not once
+    # per rank (`sparse_mla_nope_row_split_applies`). Same values either way.
+    "TPU_SPARSE_MLA_NOPE_ROW_SPLIT": env_bool(
+        "TPU_SPARSE_MLA_NOPE_ROW_SPLIT", default=True
     ),
     # Post-gather MoE token chunk size for communication-computation pipelining.
     # When set to 0, chunking and communication pipelining are disabled.

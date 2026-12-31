@@ -1275,6 +1275,80 @@ def sparse_mla_attention(
     return new_kv_cache_nope, new_kv_cache_rope, output
 
 
+# Decode buckets whose NoPE sparse MLA is split by rows over the TP group
+# (`sparse_mla_nope_row_split_applies`). Each rank attends T/n rows with every
+# head instead of every row with its own heads, so each row's top-k keys are
+# gathered by one rank's SparseCores rather than by all n. One rank's gather +
+# attention on tpu7x (GLM-5.3, 2176 keys a row): 81 -> 42 us at 32 rows, 380 ->
+# 88 us at 256; the two exchanges move T x 8 KiB per rank each, small beside
+# the T x 1.1 MB of keys a rank no longer gathers. The 16-row bucket, mostly
+# 1-8 live rows, is left on the head split until measured.
+SPARSE_MLA_NOPE_ROW_SPLIT_MIN_TOKENS = 32
+# Larger steps are prefill-sized; they keep the head split.
+SPARSE_MLA_NOPE_ROW_SPLIT_MAX_TOKENS = 256
+
+
+def sparse_mla_nope_row_split_applies(num_tokens: int, row_shards: int) -> bool:
+    """Whether a NoPE sparse MLA step of `num_tokens` rows is split by rows."""
+    return (
+        row_shards > 1
+        and num_tokens % row_shards == 0
+        and SPARSE_MLA_NOPE_ROW_SPLIT_MIN_TOKENS
+        <= num_tokens
+        <= SPARSE_MLA_NOPE_ROW_SPLIT_MAX_TOKENS
+    )
+
+
+def _check_sparse_mla_nope_inputs(
+    kv_c_normed: jax.Array, nope_spec: SparseMLAKVCacheSpec
+) -> None:
+    """Raises for a call NoPE-only sparse MLA cannot serve."""
+    lkv_dim = kv_c_normed.shape[-1]
+    word_bytes = kv_cache_utils.WORD_BYTES
+    lane_bytes = kv_cache_utils.TILE_LANE_BYTES
+    assert lkv_dim == word_bytes * lane_bytes, (
+        f"NoPE-only sparse MLA needs a {word_bytes * lane_bytes}-wide fp8 "
+        f"latent, got {lkv_dim}"
+    )
+    if nope_spec.layout is not KVCacheLayout.SPARSECORE:
+        raise NotImplementedError(
+            "NoPE-only sparse MLA needs the sparsecore NoPE cache layout, got "
+            f"{nope_spec.layout.value}"
+        )
+
+
+def _sparse_mla_nope_attend(
+    ql_nope: jax.Array,
+    kv_cache_nope: jax.Array,
+    topk_indices: jax.Array,
+    block_tables: jax.Array,
+    query_start_loc: jax.Array,
+    request_distribution: jax.Array,
+    *,
+    nope_spec: SparseMLAKVCacheSpec,
+    sm_scale: float | None,
+    k_scale: float | None,
+    sparsecore_gather_ring: bool,
+) -> jax.Array:
+    """NoPE sparse MLA of `ql_nope`'s rows over an already written cache."""
+    output = sparse_mla_ragged_paged_attention(
+        ql_nope,
+        kv_cache_nope,
+        None,
+        topk_indices,
+        block_tables,
+        query_start_loc,
+        request_distribution,
+        sm_scale=sm_scale or 1.0,
+        k_scale=float(k_scale) if k_scale is not None else 1.0,
+        cache_layout=nope_spec.layout.value,
+        **sparse_mla_chunk_kwargs(),
+        **_sparse_mla_gather_kwargs(sparsecore_gather_ring),
+        **sparse_mla_nope_chunk_kwargs(ql_nope.shape[0]),
+    )
+    return output[..., : ql_nope.shape[-1]]
+
+
 def sparse_mla_nope_attention(
     ql_nope: jax.Array,
     kv_c_normed: jax.Array,
@@ -1301,23 +1375,7 @@ def sparse_mla_nope_attention(
       The updated `kv_cache_nope` and the attention output
       (`[num_tokens, num_heads, lkv_dim]`).
     """
-    lkv_dim = kv_c_normed.shape[-1]
-    word_bytes = kv_cache_utils.WORD_BYTES
-    lane_bytes = kv_cache_utils.TILE_LANE_BYTES
-    assert lkv_dim == word_bytes * lane_bytes, (
-        f"NoPE-only sparse MLA needs a {word_bytes * lane_bytes}-wide fp8 "
-        f"latent, got {lkv_dim}"
-    )
-    if nope_spec.layout is not KVCacheLayout.SPARSECORE:
-        raise NotImplementedError(
-            "NoPE-only sparse MLA needs the sparsecore NoPE cache layout, got "
-            f"{nope_spec.layout.value}"
-        )
-    dequant_scale = float(k_scale) if k_scale is not None else 1.0
-    chunk_kwargs = {
-        **sparse_mla_chunk_kwargs(),
-        **_sparse_mla_gather_kwargs(sparsecore_gather_ring),
-    }
+    _check_sparse_mla_nope_inputs(kv_c_normed, nope_spec)
 
     def _attend(
         ql_nope,
@@ -1337,21 +1395,19 @@ def sparse_mla_nope_attention(
             query_start_loc_,
             nope_spec=nope_spec,
         )
-        output = sparse_mla_ragged_paged_attention(
+        output = _sparse_mla_nope_attend(
             ql_nope,
             kv_cache_nope,
-            None,
             topk_idx,
             block_tables_,
             query_start_loc_,
             request_distribution_,
-            sm_scale=sm_scale or 1.0,
-            k_scale=dequant_scale,
-            cache_layout=nope_spec.layout.value,
-            **chunk_kwargs,
-            **sparse_mla_nope_chunk_kwargs(ql_nope.shape[0]),
+            nope_spec=nope_spec,
+            sm_scale=sm_scale,
+            k_scale=k_scale,
+            sparsecore_gather_ring=sparsecore_gather_ring,
         )
-        return output[..., :lkv_dim], kv_cache_nope
+        return output, kv_cache_nope
 
     output, new_kv_cache_nope = jax.jit(
         shard_map.shard_map(
@@ -1381,6 +1437,82 @@ def sparse_mla_nope_attention(
         request_distribution,
     )
     return new_kv_cache_nope, output
+
+
+def sparse_mla_nope_row_split_attention(
+    ql_nope: jax.Array,
+    kv_c_normed: jax.Array,
+    kv_cache_nope: jax.Array,
+    topk_indices: jax.Array,
+    seq_lens: jax.Array,
+    block_tables: jax.Array,
+    query_start_loc: jax.Array,
+    request_distribution: jax.Array,
+    row_index: jax.Array,
+    *,
+    row_axis: str,
+    row_shards: int,
+    nope_spec: SparseMLAKVCacheSpec,
+    sm_scale: float | None = None,
+    k_scale: float | None = None,
+    sparsecore_gather_ring: bool = True,
+) -> tuple[jax.Array, jax.Array]:
+    """`sparse_mla_nope_attention`'s body inside a `shard_map` over the TP group.
+
+    Every rank holds its own heads of every row (`ql_nope`, `[T, h, d]`), the
+    same cache and the same top-k rows. For a step that
+    `sparse_mla_nope_row_split_applies` to, the rows are exchanged for heads:
+    rank `r` (`row_index`, its position on `row_axis`, as data) attends rows
+    `[r * T/n, (r + 1) * T/n)` with all `n * h` heads, then the outputs are
+    exchanged back. Each (row, head) is the same computation either way.
+    Other steps attend every row on every rank. Returns the updated cache and
+    `[T, h, d]`, as `sparse_mla_nope_attention`.
+    """
+    _check_sparse_mla_nope_inputs(kv_c_normed, nope_spec)
+    kv_cache_nope = update_sparse_mla_nope_cache(
+        kv_cache_nope,
+        kv_c_normed,
+        seq_lens,
+        block_tables,
+        query_start_loc,
+        nope_spec=nope_spec,
+    )
+    attend = functools.partial(
+        _sparse_mla_nope_attend,
+        kv_cache_nope=kv_cache_nope,
+        block_tables=block_tables,
+        request_distribution=request_distribution,
+        nope_spec=nope_spec,
+        sm_scale=sm_scale,
+        k_scale=k_scale,
+        sparsecore_gather_ring=sparsecore_gather_ring,
+    )
+    num_tokens = ql_nope.shape[0]
+    if not sparse_mla_nope_row_split_applies(num_tokens, row_shards):
+        output = attend(
+            ql_nope, topk_indices=topk_indices, query_start_loc=query_start_loc
+        )
+        return output, kv_cache_nope
+
+    rows = num_tokens // row_shards
+    row_start = row_index[0].astype(jnp.int32) * rows
+    # [T, h, d] -> [T/n, n*h, d]: rank j's row block, every rank's heads.
+    q_rows = jax.lax.all_to_all(
+        ql_nope, row_axis, split_axis=0, concat_axis=1, tiled=True
+    )
+    output = attend(
+        q_rows,
+        topk_indices=jax.lax.dynamic_slice_in_dim(topk_indices, row_start, rows),
+        # Rows of the block keep their requests: `prepare_gather_indices`
+        # counts the query starts at or below a row, and those before the
+        # block count as 0.
+        query_start_loc=jnp.maximum(query_start_loc - row_start, 0),
+    )
+    # Back: [T/n, n*h, d] -> [T, h, d], each rank's heads of every row.
+    output = jax.lax.all_to_all(
+        output, row_axis, split_axis=1, concat_axis=0, tiled=True
+    )
+    return output, kv_cache_nope
 
 
 def sparse_mla_attention_dcp(

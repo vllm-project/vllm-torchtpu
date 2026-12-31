@@ -90,6 +90,12 @@ def tp_row_mesh(axis_name: str) -> tuple[Mesh, int] | None:
     return _tp_row_mesh(axis_name)
 
 
+def dsa_row_mesh() -> tuple[Mesh, int] | None:
+    """The mesh the indexer splits its rows over (``tp_row_mesh``), and this
+    rank's position on it; the MLA layer's row split uses the same one."""
+    return tp_row_mesh(_ROW_AXIS)
+
+
 @cache
 def _tp_row_mesh(axis_name: str) -> tuple[Mesh, int] | None:
     ranked = _tp_world_mesh(axis_name)
@@ -187,7 +193,7 @@ class Glm53DsaIndexer(nn.Module):
             max_model_len=max_model_len,
             query_size=layout.num_speculative_tokens + 1,
         )
-        row = tp_row_mesh(_ROW_AXIS)
+        row = dsa_row_mesh()
         row_mesh = None if row is None else row[0]
         self.indexer_op = build_glm53_dsa_indexer_op(
             prefix, self.spec, row_mesh=row_mesh

@@ -2456,6 +2456,10 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
         k_scale = None
         if layer.kv_cache_quantized_dtype is not None:
             _, k_scale, _ = self._get_kv_scales(layer)
+        if getattr(layer, "sparse_row_mesh", None) is not None:
+            return self._build_sparse_mla_nope_row_split_op(
+                layer, k_scale=k_scale, gather_ring=gather_ring
+            )
 
         def sparse_mla_nope_attention_core_tpu(
             kv_cache_nope: jax.Array,
@@ -2530,6 +2534,144 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
         sparse_mla_nope_impl.op_name = op_name  # type: ignore[attr-defined]
         sparse_mla_nope_impl.donate_argnums = (0,)  # type: ignore[attr-defined]
         return sparse_mla_nope_impl
+
+    def _build_sparse_mla_nope_row_split_op(
+        self, layer: Any, *, k_scale: float | None, gather_ring: bool
+    ) -> Callable[..., torch.Tensor]:
+        """`_build_sparse_mla_nope_op` over the TP group (`layer.sparse_row_mesh`).
+
+        Decode buckets attend each rank's share of the rows with every head
+        (`sparse_mla_nope_row_split_attention`); `layer.sparse_row_index` is
+        this rank's position on the mesh, as data.
+        """
+        from vllm_torchtpu.layers.core.attention_interface import (
+            sparse_mla_nope_row_split_attention,
+        )
+
+        mesh = layer.sparse_row_mesh
+        (axis,) = mesh.axis_names
+        replicated = P()
+        # Per-rank tensors are sharded on their leading dim: the cache (each
+        # rank's own buffer), `ql_nope` and the output (this rank's heads of
+        # every row) and the row index. The rest are alike on every rank.
+        input_specs = (P(axis), P(axis)) + (replicated,) * 6 + (P(axis),)
+        output_specs = (P(axis), P(axis))
+
+        def attend_rows(
+            kv_cache_nope: jax.Array,
+            ql_nope: jax.Array,
+            kv_c_normed: jax.Array,
+            topk_indices: jax.Array,
+            seq_lens: jax.Array,
+            block_tables: jax.Array,
+            query_start_loc: jax.Array,
+            request_distribution: jax.Array,
+            row_index: jax.Array,
+        ) -> tuple[jax.Array, jax.Array]:
+            (nope_spec,) = layer.mla_kv_spec
+            output, kv_cache_nope = sparse_mla_nope_row_split_attention(
+                ql_nope,
+                kv_c_normed,
+                kv_cache_nope,
+                topk_indices,
+                seq_lens,
+                block_tables,
+                query_start_loc,
+                request_distribution,
+                row_index,
+                row_axis=axis,
+                row_shards=mesh.size,
+                nope_spec=nope_spec,
+                sm_scale=layer.scale,
+                k_scale=k_scale,
+                sparsecore_gather_ring=gather_ring,
+            )
+            return kv_cache_nope, output
+
+        sharded = jax.shard_map(
+            attend_rows,
+            mesh=mesh,
+            in_specs=input_specs,
+            out_specs=output_specs,
+            check_vma=False,
+        )
+
+        def sparse_mla_nope_row_split_core_tpu(
+            kv_cache_nope: jax.Array,
+            ql_nope: jax.Array,
+            kv_c_normed: jax.Array,
+            topk_indices: jax.Array,
+            seq_lens: jax.Array,
+            block_tables: jax.Array,
+            query_start_loc: jax.Array,
+            request_distribution: jax.Array,
+            row_index: jax.Array,
+        ) -> tuple[jax.Array, jax.Array]:
+            return sharded(
+                kv_cache_nope,
+                ql_nope,
+                kv_c_normed,
+                topk_indices,
+                seq_lens,
+                block_tables,
+                query_start_loc,
+                request_distribution,
+                row_index,
+            )
+
+        op_name = (
+            "pallas::sparse_mla_nope_row_split_attention_"
+            f"{layer.layer_name.replace('.', '_')}"
+        )
+        jax_op = pallas.jax_op(
+            op_name,
+            sparse_mla_nope_row_split_core_tpu,
+            donate_argnums=(0,),
+            mesh=mesh,
+            input_partition_specs=input_specs,
+            output_partition_specs=output_specs,
+        )
+
+        def _fake(kv_cache_nope, ql_nope, *args, **kwargs):
+            out_shape = (ql_nope.size(0), layer.num_heads, layer.kv_lora_rank)
+            return (
+                torch.empty_like(kv_cache_nope),
+                torch.empty(out_shape, dtype=ql_nope.dtype, device=ql_nope.device),
+            )
+
+        jax_op.register_fake(_fake)
+
+        def sparse_mla_nope_row_split_impl(
+            kv_cache: tuple[torch.Tensor] | list[torch.Tensor],
+            ql_nope: torch.Tensor,
+            q_pe: None,
+            kv_c_normed: torch.Tensor,
+            k_pe: None,
+            topk_indices: torch.Tensor,
+            seq_lens: torch.Tensor,
+            block_tables: torch.Tensor,
+            query_start_loc: torch.Tensor,
+            request_distribution: torch.Tensor,
+        ) -> torch.Tensor:
+            assert q_pe is None and k_pe is None
+            (nope_cache,) = kv_cache
+            new_nope, outputs = jax_op(
+                nope_cache,
+                ql_nope,
+                kv_c_normed,
+                topk_indices,
+                seq_lens,
+                block_tables,
+                query_start_loc,
+                request_distribution,
+                layer.sparse_row_index,
+            )
+            nope_cache.copy_(new_nope)
+            return outputs
+
+        sparse_mla_nope_row_split_impl.op_name = op_name  # type: ignore[attr-defined]
+        sparse_mla_nope_row_split_impl.donate_argnums = (0,)  # type: ignore[attr-defined]
+        return sparse_mla_nope_row_split_impl
 
     def _build_sparse_mla_dcp_op(self, layer: Any, dcp_size: int, interleave_size: int):
         """DCP variant of `_build_sparse_mla_op`: shard the KV cache only.
