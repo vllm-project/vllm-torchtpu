@@ -123,6 +123,13 @@ SIB, P2, P3, OWN, P3OWN = 0, 1, 2, 3, 4
 ORDER = 5  # 4 rows: this core's half, chunks in the order it consumes them
 SIBORDER = ORDER + 4  # 4 rows: the sibling's half in the sibling's order
 _TAB_ROWS = SIBORDER + 4
+# `_call_q`'s qkv epilogue lands the all-gather's chunks in this order, as
+# (table row, offset): p3's own, the sibling's own, p2's two, the sibling's
+# other three (the order they arrive). Its landing loop takes entries 0, 2
+# and 3 as the int8 chunks it forwards (ag_send rows 7, 8, 9) and waits those
+# forwards at the end of the kernel by the same positions.
+_QKV_LANDINGS = ((P3OWN, 0), (SIBORDER, 3), (ORDER, 0), (ORDER, 1),
+                 (SIBORDER, 2), (SIBORDER, 0), (SIBORDER, 1))
 
 
 def _bits(core: int, pos: int, balanced: bool) -> tuple[int, int, int, int]:
@@ -1315,6 +1322,41 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
             if q_cols:
                 project_chunk(k)
 
+        def landing_chunk(n):
+            """The chunk of `_QKV_LANDINGS` entry n (a traced loop index): a
+            select chain, as the table is code (`_CodeTable`)."""
+            rows = [base + i for base, i in _QKV_LANDINGS]
+            v = tab_ref[rows[-1], me]
+            for j in range(len(rows) - 2, -1, -1):
+                v = jnp.where(n == j, tab_ref[rows[j], me], v)
+            return v
+
+        def branch(pred, fn):
+            """fn() when pred holds, as a real branch (a 0/1-trip loop; a
+            `pl.when` body in a loop is predicated, not skipped)."""
+            def body(_, carry):
+                fn()
+                return carry
+
+            lax.fori_loop(0, pred.astype(jnp.int32), body, 0)
+
+        def sib_forward(sem, k, p):
+            """The sibling's copy of column part p of chunk k (int8 chunks
+            this core received, forwarded in bf16), as started and as waited."""
+            got = col(y_ref, k, p)
+            return pltpu.make_async_remote_copy(got, got, ag_send.at[sem, p],
+                                                ag_recv.at[k, p], device_id=(sib,),
+                                                device_id_type=_MESH)
+
+        def p3_forwards(p):
+            """p3's own chunk (int8 + scales), column part p, on to p2."""
+            slot = lax.rem(p3own, 4)
+            return [pltpu.make_async_remote_copy(
+                        part(src.at[slot], p), part(src.at[slot], p),
+                        ag_send.at[5 + j, p], agq_recv.at[slot, j, p],
+                        device_id=(p2,), device_id_type=_MESH)
+                    for j, src in enumerate((agq, ags))]
+
         def add_stash():
             """acc += the parked sums of ORDER[2] (p3own), then ORDER[3] (own):
             the f32 summation order of the add after the whole half lands."""
@@ -1418,7 +1460,42 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
             if q_cols:
                 wq_copy.wait()
             land(own, 1 if stash_sums else None)
-        if q_ag:
+        if q_ag and q_cols:
+            # The other seven chunks land in one loop over one copy of the
+            # code (with the projection, the kernel's largest part), in the
+            # order they arrive: p3's own chunk, the sibling's own, p2's two,
+            # the sibling's other three.
+            def landing(n, carry):
+                k = landing_chunk(n)
+                is_q = (n == 0) | (n == 2) | (n == 3)  # an int8 chunk from p3 / p2
+                slot = lax.rem(k, 4)
+
+                def take_q():
+                    for p in range(parts):
+                        wait(part(agq.at[slot], p), agq_recv.at[slot, 0, p])
+                        wait(part(ags.at[slot], p), agq_recv.at[slot, 1, p])
+                        got = col(y_ref, k, p)
+                        got[...] = get_q(agq.at[slot], ags.at[slot], p).astype(BF16)
+
+                        def forward_p3own(p=p):  # p3's own chunk goes on to p2
+                            for c in p3_forwards(p):
+                                c.start()
+
+                        branch(n == 0, forward_p3own)
+                        # ag_send rows 7 (p3's own), 8 and 9 (p2's two)
+                        sib_forward(jnp.where(n == 0, 7, n + 6), k, p).start()
+
+                def take_sib():
+                    for p in range(parts):
+                        wait(col(y_ref, k, p), ag_recv.at[k, p])
+
+                branch(is_q, take_q)
+                branch(jnp.logical_not(is_q), take_sib)
+                land(k)
+                return carry
+
+            lax.fori_loop(0, len(_QKV_LANDINGS), landing, 0)
+        elif q_ag:
             # p3's chunk (int8): into y, on to p2 (int8) and the sibling (bf16).
             slot = lax.rem(p3own, 4)
             for p in range(parts):
@@ -1433,8 +1510,6 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
                 sends.append(remote(got, got, ag_send.at[7, p], ag_recv.at[p3own, p], sib))
             if land_early:
                 land(p3own, 0 if stash_sums else None)
-            if q_cols:  # the sibling's own chunk, sent before its p3own
-                land_sib(tab_ref[SIBORDER + 3, me])
             for i in range(2):  # p2's owned chunk and its p3's (int8)
                 k = tab_ref[ORDER + i, me]
                 slot = lax.rem(k, 4)
@@ -1471,12 +1546,14 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
                     fin(k, p)
                 if q_cols:
                     project_chunk(k)
-        # The sibling's half (bf16), with the projection in the order the
-        # sibling sends it (its own chunk, its p3own, then its p2's two), so
-        # each chunk's projection runs while the next is in flight; the
-        # other epilogues keep acc's SIBORDER summation order.
-        for i in (2, 0, 1) if q_cols and q_ag else (3, 2, 0, 1) if q_cols else range(4):
-            land_sib(tab_ref[SIBORDER + i, me])
+        # The sibling's half (bf16), with the projection (without q_ag) in
+        # the order the sibling sends it (its own chunk, its p3own, then its
+        # p2's two), so each chunk's projection runs while the next is in
+        # flight; the other epilogues keep acc's SIBORDER summation order.
+        # With q_ag the projection's landing loop above took these chunks.
+        if not (q_cols and q_ag):
+            for i in (3, 2, 0, 1) if q_cols else range(4):
+                land_sib(tab_ref[SIBORDER + i, me])
         if q_cols:
             for b in range(m // rb):
                 rows = pl.ds(b * rb, rb)
@@ -1507,6 +1584,13 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
                     r_copy(k, p).wait()
         for c in sends:
             c.wait_send()
+        if q_cols and q_ag:  # the forwards started in the landing loop
+            for p in range(parts):
+                for c in p3_forwards(p):
+                    c.wait_send()
+                sib_forward(7, p3own, p).wait_send()
+                for i in range(2):
+                    sib_forward(8 + i, tab_ref[ORDER + i, me], p).wait_send()
 
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
