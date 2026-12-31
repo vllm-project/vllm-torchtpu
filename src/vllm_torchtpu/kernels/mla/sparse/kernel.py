@@ -1328,7 +1328,8 @@ def sparse_ragged_paged_attention(
         accumulated online across pages.
       masked_dense_max_keys: With `causal_dense_rows`, rows that selected only
         keys below this many qualify too, masked by a SparseCore-built
-        selection bitmap. 0 disables it.
+        selection bitmap (a multiple of 4096 keys: whole 128-word bitmap
+        rows). 0 disables it.
 
     Returns:
       The output of attention, or `(output, lse)` when `return_lse` is set.
@@ -1580,10 +1581,11 @@ def sparse_ragged_paged_attention(
     )
 
     if dense_plan is not None:
-        # Dense rows first: they wait on the SparseCore-built bitmap, which is
-        # then issued to the SparseCore ahead of the chunks' gathers, and those
-        # run beside the dense attention. The chunks below write whole batches
-        # before each chunk's first dense row, so neither overwrites the other.
+        # Dense rows first: the masked ones wait on the SparseCore-built
+        # bitmap, which is then issued to the SparseCore ahead of the chunks'
+        # gathers, and those run beside the dense attention. The chunks below
+        # write whole batches before each chunk's first dense row, so neither
+        # overwrites the other.
         _, first_row, num_rows, first_bound = dense_plan
         if dense_bitmap is not None:
             # Rows that selected every key below their bound need no bitmap:
@@ -1615,55 +1617,74 @@ def sparse_ragged_paged_attention(
             k_scale=k_scale,
         )
 
-    for i in range(num_chunks):
-        start_pos = i * gather_and_attention_chunk_size
-        end_pos = min(start_pos + gather_and_attention_chunk_size, q.shape[0])
-        result = sparse_attention_chunk(
+    def attend_chunks(q, lse, chunks):
+        for i in chunks:
+            start_pos = i * gather_and_attention_chunk_size
+            end_pos = min(start_pos + gather_and_attention_chunk_size, q.shape[0])
+            result = sparse_attention_chunk(
+                q,
+                cache_kv_nope,
+                cache_kv_rope,
+                kv_lens,
+                physical_indices,
+                lse,
+                start_pos=start_pos,
+                end_pos=end_pos,
+                # Rows from the chunk's first dense row on are `causal_dense`'s.
+                token_end=(
+                    token_end
+                    if dense_plan is None
+                    else jnp.minimum(token_end, dense_plan[0][i])
+                ),
+                sm_scale=sm_scale,
+                k_scale=k_scale,
+                attention_kernel_batch_size=attention_kernel_batch_size,
+                vmem_limit_bytes=vmem_limit_bytes,
+                cache_layout=cache_layout,
+                sparsecore_atoms_per_batch=sparsecore_atoms_per_batch,
+                sparsecore_gather_wait_mode=sparsecore_gather_wait_mode,
+                sparsecore_gather_pipelined=sparsecore_gather_pipelined,
+                sparsecore_gather_ring_slots=sparsecore_gather_ring_slots,
+                small_chunk_tokens=small_chunk_tokens,
+                small_chunk_batch_size=small_chunk_batch_size,
+                small_chunk_live_gather=small_chunk_live_gather,
+                small_chunk_gather_atoms=small_chunk_gather_atoms,
+                live_gather_all_chunks=live_gather_all_chunks,
+                topk_cap=topk_cap,
+                topk_override=topk,
+                window_indices=(
+                    None
+                    if window_indices_all is None
+                    else window_indices_all[
+                        i * chunk_window_rows : (i + 1) * chunk_window_rows
+                    ]
+                ),
+                q_pe=q_pe,
+                lse_lane_dense=lse_lane_dense,
+                dead_atom_rows=dead_atom_rows,
+            )
+            if return_lse:
+                q, lse = result
+            else:
+                q = result
+
+        return q, lse
+
+    if dense_plan is not None and num_chunks > 1:
+        # A dense step's sparse rows are mostly its decodes, at its start: the
+        # chunks past the first then hold no sparse row and their gathers and
+        # attention calls would run empty, so they are skipped together.
+        q, lse = attend_chunks(q, lse, range(1))
+        q, lse = lax.cond(
+            causal_dense.sparse_rows_end(dense_plan[0], gather_and_attention_chunk_size)
+            > gather_and_attention_chunk_size,
+            lambda q, lse: attend_chunks(q, lse, range(1, num_chunks)),
+            lambda q, lse: (q, lse),
             q,
-            cache_kv_nope,
-            cache_kv_rope,
-            kv_lens,
-            physical_indices,
             lse,
-            start_pos=start_pos,
-            end_pos=end_pos,
-            # Rows from the chunk's first dense row on are `causal_dense`'s.
-            token_end=(
-                token_end
-                if dense_plan is None
-                else jnp.minimum(token_end, dense_plan[0][i])
-            ),
-            sm_scale=sm_scale,
-            k_scale=k_scale,
-            attention_kernel_batch_size=attention_kernel_batch_size,
-            vmem_limit_bytes=vmem_limit_bytes,
-            cache_layout=cache_layout,
-            sparsecore_atoms_per_batch=sparsecore_atoms_per_batch,
-            sparsecore_gather_wait_mode=sparsecore_gather_wait_mode,
-            sparsecore_gather_pipelined=sparsecore_gather_pipelined,
-            sparsecore_gather_ring_slots=sparsecore_gather_ring_slots,
-            small_chunk_tokens=small_chunk_tokens,
-            small_chunk_batch_size=small_chunk_batch_size,
-            small_chunk_live_gather=small_chunk_live_gather,
-            small_chunk_gather_atoms=small_chunk_gather_atoms,
-            live_gather_all_chunks=live_gather_all_chunks,
-            topk_cap=topk_cap,
-            topk_override=topk,
-            window_indices=(
-                None
-                if window_indices_all is None
-                else window_indices_all[
-                    i * chunk_window_rows : (i + 1) * chunk_window_rows
-                ]
-            ),
-            q_pe=q_pe,
-            lse_lane_dense=lse_lane_dense,
-            dead_atom_rows=dead_atom_rows,
         )
-        if return_lse:
-            q, lse = result
-        else:
-            q = result
+    else:
+        q, lse = attend_chunks(q, lse, range(num_chunks))
 
     # [max_num_tokens, actual_num_q_heads, actual_head_dim]
     out = prepare_outputs(q, actual_num_q_heads, actual_head_dim)
