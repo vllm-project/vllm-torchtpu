@@ -4,7 +4,9 @@ A model directory is a package directly under `src/vllm_torchtpu/models/`, such
 as `models/qwen4_exp/`. It holds one model family's code and registers that
 model with vLLM itself through a `register()` function in its `__init__.py`.
 `MODEL_DIRECTORIES` in `models/__init__.py` lists the directories whose
-`register()` runs, in order. The legacy package
+`register()` runs, in order. A tier inside a model directory can be a model
+directory of its own, listed by its dotted path (`qwen4_exp.experimental`); it
+follows the same contract. The legacy package
 `models/vllm/` is not a model directory: `register_models()` there registers its
 models centrally, and new code does not go under it. Its entries move into the
 directories' `register()` one model at a time (Muse Spark first); once it is empty
@@ -143,6 +145,33 @@ Once the plan is tracked and shared:
 2. Add the package name to `MODEL_DIRECTORIES` in `models/__init__.py`. This is
    the one line outside the model directory, and the `models/` code owners
    (`@kyuyeunk`, `@qizzzh`, or `@Nanfang-Li`) review it.
+   A tier of a model (for example `qwen4_exp.experimental`) is listed by its
+   dotted path, so the core package never imports the tier. The core package
+   need not be listed: `models/qwen4_exp/` has no `register()`, and
+   `register_models()` still registers the core Qwen4Exp model.
+
+### A tier under its own architecture name
+
+A tier only adds registry entries under names it owns; it never replaces the
+core model's entries. `qwen4_exp.experimental` registers
+`Qwen4ExpExperimentalForCausalLM` (model, config hook and model adapter) in
+`register()`, and a served config selects it for a Qwen4Exp checkpoint with
+vLLM's architecture override:
+
+```bash
+--hf-overrides '{"architectures": ["Qwen4ExpExperimentalForCausalLM"]}'
+--additional-config '{"model_plan": {"profile": "agentx-c32"}}'
+```
+
+- Do not swap the core entry from a config hook or the runner setup. The hook
+  runs only in the process that builds `VllmConfig` (below), and vLLM's loader
+  caches the model class per process, keyed on the checkpoint and its
+  architectures.
+- Shared tables keyed on the architecture name must list the tier's name too
+  (`QWEN_GDN_ARCHITECTURES` in `gdn_pool_layout.py`).
+- A setting the core model would ignore must fail at startup:
+  `shared_features()` runs for every served config, so the tier raises there
+  for a `model_plan` on the core architecture.
 
 A folder under `models/` that is not listed is never imported at plugin load,
 so a model directory can hold code before it registers anything.

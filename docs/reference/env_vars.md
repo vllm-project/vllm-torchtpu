@@ -57,6 +57,22 @@ At startup, `vllm-torchtpu` reports set environment variables that neither vLLM 
 
 `--additional-config '{"tpu_num_chips": <N>}'` (a positive `int`, unset by default; an explicit `null` also counts as unset; normal deployments use `/dev/accel*` and `/dev/vfio*` auto-detection) overrides the host-local TPU chip count used when device node visibility does not match the allocated slice. It sets `TpuPlatform.device_count()` (used by vLLM's same-host rank check and `device_id_to_physical_device_id()` device-index wrapping) and the local usable-device count checked by `RayDistributedExecutorV2` at driver startup. Non-integer, boolean, or non-positive values fail at startup in `TpuPlatform.check_and_update_config()`; the key does not change any compiled graph and is excluded from the compile cache key.
 
+### Qwen4Exp experimental tier: `model_plan` (`additional_config`)
+
+The experimental Qwen3.8-Flash tier (`models/qwen4_exp/experimental`) serves a Qwen4Exp checkpoint under its own architecture name. Select it with both flags:
+
+```bash
+--hf-overrides '{"architectures": ["Qwen4ExpExperimentalForCausalLM"]}'
+--additional-config '{"model_plan": {"profile": "agentx-c32"}}'
+```
+
+- `model_plan` is an object with one optional key, `profile`. `{}` selects the default profile, `agentx-c32`. Any other key, a non-object value or an unknown profile fails at startup. `"model_plan": null` counts as no plan.
+- Profiles: `agentx-c1`, `agentx-c4`, `agentx-c8`, `agentx-c16`, `agentx-c32` and `agentx-c48`. Each one fixes the feature values of one served agentx point (TP8, EP, MTP K=3, 256K context), except for two departures that `test_profile_equivalence.py` lists: c1-c32 leave the Mamba tail fold off, since it breaks prefix-cache hits on vLLM 0.34 without the served reference's scheduler patch, and c32 pins the sequence-parallel microbatch overlap off, which keeps the served behavior (the fold kept it off there). There is one profile per client concurrency, because the points differ in values that no config field tells apart.
+- Limits: the tier admits only the block128 FP8 checkpoint, BF16 activations and 128-token KV blocks. Startup also fails for pipeline or context parallelism, DBO, EPLB or elastic EP (`experimental/config.py`).
+- With the architecture override and no `model_plan`, startup fails. With a `model_plan` and no override, startup also fails: core qwen4_exp would serve the checkpoint and ignore the plan.
+- The plan is part of the compile cache key.
+- MTP (`--speculative-config '{"method": "mtp", ...}'`): vLLM names core's draft (`Qwen4ExpMTP`) for any Qwen4Exp checkpoint; the tier's config hook renames it to `Qwen4ExpExperimentalMTP`, which runs on the tier's own EAGLE/MTP proposer. Any other `mtp` draft (a separate draft model, a `Qwen4-MoE` draft, or the target's own model config) is rejected at startup.
+
 ---
 
 ## 2. Parallelism, Mesh & Scheduling
