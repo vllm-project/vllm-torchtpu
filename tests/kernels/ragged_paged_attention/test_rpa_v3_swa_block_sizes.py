@@ -90,9 +90,7 @@ def test_batched_rpa_routes_large_global_layers_to_rpa_v3_and_keeps_swa(monkeypa
     monkeypatch.setattr(
         attn_adapter, "get_current_vllm_config_or_none", lambda: dummy_cfg
     )
-    monkeypatch.setattr(
-        attn_adapter, "unified_block_major_enabled", lambda _cfg: False
-    )
+    monkeypatch.setattr(attn_adapter, "unified_block_major_enabled", lambda _cfg: False)
 
     swa_impl = attn_adapter.PallasBatchedRPAAttentionBackendImpl(
         num_heads=4,

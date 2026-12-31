@@ -1008,7 +1008,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
     _kernel_entry: ClassVar[Callable[..., tuple[jax.Array, jax.Array]]] = staticmethod(
         _pallas_rpa_kernel_default
     )
-    _kernel_op_prefix: ClassVar[str] = "pallas::rpa_kernel"
+    _kernel_op_prefix: str = "pallas::rpa_kernel"
     decode_query_size: int = 1
     # The batched RPA kernel module this layer's kernel is built with (shared
     # feature `batched_rpa_kernel_module`) and the flags of the batched RPA
