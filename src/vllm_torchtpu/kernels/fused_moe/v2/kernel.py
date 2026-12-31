@@ -301,9 +301,9 @@ def _rowquant_pass_kernel(x_ref, q_ref, s_ref, scale_vm):
         usable = jnp.isfinite(scale) & (scale > 0)
         scale = jnp.where(usable, scale, 0.0)
         sinv = jnp.where(usable, 1.0 / jnp.where(usable, scale, 1.0), 0.0)
-        # The product in bf16, as the served program's rowquant fusion runs
-        # it: the v7 VPU's bf16 multiply, not an f32 product rounded to bf16
-        # (the two differ on ~2.5% of rows' bytes; pinned by the test).
+        # The product is rounded to bf16 before the fp8 convert, as in the
+        # served program's rowquant fusion; converting the f32 product
+        # straight to fp8 differs on ~2.5% of bytes (pinned by the test).
         q = _quant_apply(x, sinv.astype(x.dtype), usable)
         q_ref[pl.ds(r0, sub)] = q.reshape(
             sub, width // HIDDEN_LANE_BLOCK, HIDDEN_LANE_BLOCK
