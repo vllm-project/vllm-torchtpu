@@ -37,7 +37,7 @@ the log-sum-exp weights still span the whole DCP group.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal, overload
 
 import torch
 
@@ -96,12 +96,39 @@ def all_gather_q_nope_pe_heads(
     )
 
 
+@overload
 def merge_lse_partials_scatter_heads(
     output: torch.Tensor,
     lse: torch.Tensor,
     is_backbone: bool = True,
     spans_pcp: bool = False,
-) -> torch.Tensor:
+    *,
+    return_lse: Literal[False] = False,
+    dcp_is_rank0: int | torch.Tensor | None = None,
+) -> torch.Tensor: ...
+
+
+@overload
+def merge_lse_partials_scatter_heads(
+    output: torch.Tensor,
+    lse: torch.Tensor,
+    is_backbone: bool = True,
+    spans_pcp: bool = False,
+    *,
+    return_lse: Literal[True],
+    dcp_is_rank0: int | torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]: ...
+
+
+def merge_lse_partials_scatter_heads(
+    output: torch.Tensor,
+    lse: torch.Tensor,
+    is_backbone: bool = True,
+    spans_pcp: bool = False,
+    *,
+    return_lse: bool = False,
+    dcp_is_rank0: int | torch.Tensor | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Combine this rank's partial attention output with its peers'.
 
     With per-rank normalized outputs `o_r` and `lse_r = m_r + log(l_r)`, the
@@ -140,7 +167,7 @@ def merge_lse_partials_scatter_heads(
     """
     group = get_dcp_group()
     if group is None or int(group.world_size) == 1:
-        return output
+        return (output, lse) if return_lse else output
 
     # This `if` runs while tracing, so its answer is baked into the graph.
     # Only the backbone is traced once per bucket group, so only it can pick
@@ -155,28 +182,51 @@ def merge_lse_partials_scatter_heads(
         and is_backbone
         and output.shape[0] <= envs.TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS
     ):
-        return merge_lse_partials_all_to_all(output, lse, group)
+        return merge_lse_partials_all_to_all(output, lse, group, return_lse=return_lse)
 
     rs_dtype = output.dtype if envs.TPU_DCP_RS_OUT_PRECISION and is_backbone else None
+    weight_in_out_dtype = bool(envs.TPU_DCP_WEIGHT_IN_OUT_DTYPE and is_backbone)
     if not spans_pcp:
-        return cp_lse_ag_out_rs(output, lse, group, rs_dtype=rs_dtype)
+        return cp_lse_ag_out_rs(
+            output,
+            lse,
+            group,
+            return_lse=return_lse,
+            rs_dtype=rs_dtype,
+            weight_in_out_dtype=weight_in_out_dtype,
+            dcp_is_rank0=dcp_is_rank0,
+        )
 
     else:
         # dcp = pcp x tp
-        weighted, _ = weight_by_lse(output, lse, group)
-        if rs_dtype is not None:
+        weighted, merged_lse = weight_by_lse(
+            output,
+            lse,
+            group,
+            out_dtype=rs_dtype if weight_in_out_dtype else None,
+        )
+        if rs_dtype is not None and not weight_in_out_dtype:
             weighted = weighted.to(rs_dtype)
         tp_group = get_tp_group_or_none()
         if tp_group is not None and int(tp_group.world_size) > 1:
             weighted = tp_group.reduce_scatter(weighted.contiguous(), dim=1)
         pcp_group = get_pcp_group()
         assert pcp_group is not None
-        return pcp_group.all_reduce(weighted.contiguous()).to(output.dtype)
+        merged = pcp_group.all_reduce(weighted.contiguous()).to(output.dtype)
+        if not return_lse:
+            return merged
+        heads = merged.shape[1]
+        start = int(tp_group.rank_in_group) * heads if tp_group is not None else 0
+        return merged, merged_lse[:, start : start + heads]
 
 
 def merge_lse_partials_all_to_all(
-    output: torch.Tensor, lse: torch.Tensor, group: Any
-) -> torch.Tensor:
+    output: torch.Tensor,
+    lse: torch.Tensor,
+    group: Any,
+    *,
+    return_lse: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Same result as the reduce-scatter merge, via all-to-all.
 
     Each rank sends head block `d` of its partial and lse to rank `d`, then
@@ -190,29 +240,38 @@ def merge_lse_partials_all_to_all(
     l_send = lse.to(torch.float32).reshape(num_tokens, world, local).transpose(0, 1)
     o_recv = all_to_all(o_send, group)
     l_recv = all_to_all(l_send, group)
-    return _merge_received(o_recv, l_recv).to(output.dtype)
+    merged, merged_lse = _merge_received_with_lse(o_recv, l_recv)
+    if return_lse:
+        return merged.to(output.dtype), merged_lse
+    return merged.to(output.dtype)
 
 
-def _merge_received(o_recv: torch.Tensor, l_recv: torch.Tensor) -> torch.Tensor:
-    """`[R, T, h, V]` partials and `[R, T, h]` lse -> the f32 `[T, h, V]` merge."""
+def _merge_received_with_lse(
+    o_recv: torch.Tensor, l_recv: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`[R, T, h, V]` partials and `[R, T, h]` lse -> `(merged_f32, merged_lse_f32)`."""
     finite = torch.isfinite(l_recv)
-    shift = torch.where(finite, l_recv, torch.full_like(l_recv, float("-inf"))).amax(
-        dim=0
-    )
-    shift = torch.where(torch.isfinite(shift), shift, torch.zeros_like(shift))
+    neg_inf = torch.full_like(l_recv, float("-inf"))
+    shift = torch.where(finite, l_recv, neg_inf).amax(dim=0)
+    valid = torch.isfinite(shift)
+    safe_shift = torch.where(valid, shift, torch.zeros_like(shift))
     weights = torch.where(
-        finite, torch.exp(l_recv - shift.unsqueeze(0)), torch.zeros_like(l_recv)
+        finite, torch.exp(l_recv - safe_shift.unsqueeze(0)), torch.zeros_like(l_recv)
     )
     denom = weights.sum(dim=0)
-    weights = weights / torch.where(denom > 0, denom, torch.ones_like(denom))
+    safe_denom = torch.where(denom > 0, denom, torch.ones_like(denom))
+    weights = weights / safe_denom
     # The compiler lowers multiply-then-sum to a dot that rounds f32 operands to
     # bf16. Splitting the weights into a bf16 part and a residual keeps it exact.
-    o_f32 = o_recv.to(torch.float32)
+    # An empty rank (l_recv == -inf) may hold NaNs; NaN * 0.0 = NaN.
+    o_f32 = torch.where(finite.unsqueeze(-1), o_recv, 0.0).to(torch.float32)
     w_hi = weights.to(torch.bfloat16).to(torch.float32)
     w_lo = weights - w_hi
-    return (o_f32 * w_hi.unsqueeze(-1)).sum(dim=0) + (o_f32 * w_lo.unsqueeze(-1)).sum(
+    merged = (o_f32 * w_hi.unsqueeze(-1)).sum(dim=0) + (o_f32 * w_lo.unsqueeze(-1)).sum(
         dim=0
     )
+    merged_lse = torch.where(denom > 0, safe_shift + torch.log(safe_denom), neg_inf[0])
+    return merged, merged_lse
 
 
 def merge_attn_lse_pair(
@@ -225,8 +284,9 @@ def merge_attn_lse_pair(
 
     Computes the exact combined output and log-sum-exp in float32, treating
     non-finite (``-inf``) LSE entries as zero weight (empty bank). Uses the
-    same bf16 hi/lo weight split as ``_merge_received`` to preserve precision
-    when XLA lowers products. Two empty banks yield a zero output and ``-inf`` LSE.
+    same bf16 hi/lo weight split as ``_merge_received_with_lse`` to preserve
+    precision when XLA lowers products. Two empty banks yield a zero output and
+    ``-inf`` LSE.
 
     Args:
       out_a, out_b: ``[T, H, V]`` normalized attention outputs.

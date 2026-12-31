@@ -78,6 +78,116 @@ def _merge_as_rank(outputs, lses, rank, monkeypatch):
     return cp_mla.merge_lse_partials_scatter_heads(outputs[rank], lses[rank])
 
 
+@pytest.mark.parametrize("use_a2a", [False, True])
+def test_local_head_swa_post_scatter_matches_pre_scatter_dual_bank(
+    use_a2a, monkeypatch
+):
+    """Post-scatter local-head SWA merge matches pre-scatter rank-0 SWA merge."""
+    torch.manual_seed(7)
+    t, h_local, vdim = 6, 4, 8
+    h_full = 2 * h_local
+    prefix_out = torch.randn(2, t, h_full, vdim, dtype=torch.bfloat16)
+    prefix_lse = torch.randn(2, t, h_full, dtype=torch.float32)
+    win_out = torch.randn(t, h_full, vdim, dtype=torch.bfloat16)
+    win_lse = torch.randn(t, h_full, dtype=torch.float32)
+
+    # Edge cases: empty prefix on rank 0, empty prefix on both ranks, empty window,
+    # and both empty (with NaNs in empty slots).
+    prefix_lse[0, 1] = float("-inf")
+    prefix_out[0, 1] = float("nan")
+    prefix_lse[:, 2] = float("-inf")
+    prefix_out[:, 2] = float("nan")
+    win_lse[3] = float("-inf")
+    win_out[3] = float("nan")
+    prefix_lse[:, 4] = float("-inf")
+    prefix_out[:, 4] = float("nan")
+    win_lse[4] = float("-inf")
+
+    # Pre-scatter baseline: rank-0 merges full 64-head window before DCP scatter.
+    monkeypatch.setattr(cp_mla.envs, "TPU_DCP_LSE_MERGE_A2A", False, raising=False)
+    pre_out_0, pre_lse_0 = cp_mla.merge_rank0_window_lse(
+        torch.tensor(True), prefix_out[0], prefix_lse[0], win_out, win_lse
+    )
+    pre_out_1, pre_lse_1 = cp_mla.merge_rank0_window_lse(
+        torch.tensor(False), prefix_out[1], prefix_lse[1], win_out, win_lse
+    )
+    refs = [
+        _merge_as_rank(
+            torch.stack([pre_out_0, pre_out_1], dim=0),
+            torch.stack([pre_lse_0, pre_lse_1], dim=0),
+            rank,
+            monkeypatch,
+        )
+        for rank in (0, 1)
+    ]
+
+    # Post-scatter local-head SWA: DCP scatter Bank A with return_lse=True,
+    # then merge local H/2 window bank.
+    monkeypatch.setattr(cp_mla.envs, "TPU_DCP_LSE_MERGE_A2A", use_a2a, raising=False)
+    monkeypatch.setattr(
+        cp_mla.envs, "TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS", 256, raising=False
+    )
+    if use_a2a:
+        monkeypatch.setattr(cp_mla, "all_to_all", lambda x, group: group.all_to_all(x))
+        hub = _ExchangeHub(2)
+        groups = threading.local()
+        monkeypatch.setattr(cp_mla, "get_dcp_group", lambda: groups.dcp)
+
+        def run_rank(rank):
+            groups.dcp = _A2AGroup(hub, rank)
+            is_r0 = torch.tensor(rank == 0, dtype=torch.bool)
+            return cp_mla.merge_lse_partials_scatter_heads(
+                prefix_out[rank],
+                prefix_lse[rank],
+                is_backbone=True,
+                return_lse=True,
+                dcp_is_rank0=is_r0,
+            )
+
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            scattered = list(pool.map(run_rank, (0, 1)))
+    else:
+        scattered = []
+        for rank in (0, 1):
+            is_r0 = torch.tensor(rank == 0, dtype=torch.bool)
+            group = _FakeGroup(prefix_out, prefix_lse, rank)
+            monkeypatch.setattr(cp_mla, "get_dcp_group", lambda g=group: g)
+            scattered.append(
+                cp_mla.merge_lse_partials_scatter_heads(
+                    prefix_out[rank],
+                    prefix_lse[rank],
+                    is_backbone=True,
+                    return_lse=True,
+                    dcp_is_rank0=is_r0,
+                )
+            )
+
+    for rank in (0, 1):
+        is_r0 = torch.tensor(rank == 0, dtype=torch.bool)
+        prefix_merged, prefix_merged_lse = scattered[rank]
+        assert torch.isfinite(prefix_merged).all()
+        win_local_out = torch.where(
+            is_r0, win_out[:, :h_local, :], win_out[:, h_local:, :]
+        )
+        win_local_lse = torch.where(is_r0, win_lse[:, :h_local], win_lse[:, h_local:])
+        got, _ = cp_mla.merge_attn_lse_pair(
+            prefix_merged, prefix_merged_lse, win_local_out, win_local_lse
+        )
+        assert torch.isfinite(got).all()
+        torch.testing.assert_close(got, refs[rank], rtol=2e-2, atol=2e-2)
+
+    # Also verify weight_in_out_dtype=True path handles NaN zero-weight rows
+    # and agrees with the f32 weighting path within bf16 tolerance.
+    group0 = _FakeGroup(prefix_out, prefix_lse, 0)
+    w_out, _ = dcp_comm.weight_by_lse(
+        prefix_out[0], prefix_lse[0], group0, out_dtype=torch.bfloat16
+    )
+    w_f32, _ = dcp_comm.weight_by_lse(prefix_out[0], prefix_lse[0], group0)
+    assert w_out.dtype == torch.bfloat16
+    assert torch.isfinite(w_out).all()
+    torch.testing.assert_close(w_out.float(), w_f32, rtol=2e-2, atol=2e-2)
+
+
 def _merge_whole(outputs, lses, monkeypatch):
     """The full merged tensor, reassembled from every rank's scatter block"""
     return torch.cat(
@@ -362,7 +472,9 @@ class _A2AGroup:
         return recv
 
 
-def _a2a_merge_whole(outputs, lses, monkeypatch, wrong_destination=False):
+def _a2a_merge_whole(
+    outputs, lses, monkeypatch, wrong_destination=False, return_lse=False
+):
     """Every rank's all-to-all merge, run in lockstep, reassembled over heads."""
     monkeypatch.setattr(cp_mla, "all_to_all", lambda x, group: group.all_to_all(x))
     world = outputs.shape[0]
@@ -370,12 +482,15 @@ def _a2a_merge_whole(outputs, lses, monkeypatch, wrong_destination=False):
 
     def run(rank):
         return cp_mla.merge_lse_partials_all_to_all(
-            outputs[rank], lses[rank], _A2AGroup(hub, rank)
+            outputs[rank], lses[rank], _A2AGroup(hub, rank), return_lse=return_lse
         )
 
     with concurrent.futures.ThreadPoolExecutor(world) as pool:
-        blocks = list(pool.map(run, range(world)))
-    return torch.cat(blocks, dim=1)
+        results = list(pool.map(run, range(world)))
+    if return_lse:
+        blocks, lse_blocks = zip(*results)
+        return torch.cat(blocks, dim=1), torch.cat(lse_blocks, dim=1)
+    return torch.cat(results, dim=1)
 
 
 def _hard_partials(rng, dcp_size, tokens=12, local_heads=4, vdim=64):
@@ -422,6 +537,26 @@ def test_all_to_all_merge_matches_the_f64_reference(dcp_size, monkeypatch):
     assert (got[3] == 0).all()
 
 
+@pytest.mark.parametrize("dcp_size", [2, 4, 8, 16])
+def test_all_to_all_merge_return_lse_matches_logsumexp(dcp_size, monkeypatch):
+    """All-to-all merge with return_lse=True returns per-rank LSE matching
+    torch.logsumexp(lses, 0), including -inf on all-empty tokens."""
+    outputs, lses = _hard_partials(np.random.default_rng(20261002), dcp_size)
+    got, got_lse = _a2a_merge_whole(outputs, lses, monkeypatch, return_lse=True)
+    assert got.dtype == torch.bfloat16
+    assert got_lse.dtype == torch.float32
+    assert got_lse.shape == lses.shape[1:]
+    assert _bf16_close(got, _reference_merge(outputs.float(), lses))
+    expected_lse = torch.logsumexp(lses, dim=0)
+    # Token 3 is owned by no rank (-inf everywhere): LSE must stay -inf.
+    assert torch.isneginf(got_lse[3]).all()
+    assert (torch.isneginf(got_lse) == torch.isneginf(expected_lse)).all()
+    finite = torch.isfinite(expected_lse)
+    torch.testing.assert_close(
+        got_lse[finite], expected_lse[finite], rtol=1e-5, atol=1e-5
+    )
+
+
 def test_all_to_all_merge_agrees_with_the_reduce_scatter_merge(monkeypatch):
     """Compare both paths to the reference."""
     outputs, lses = _hard_partials(np.random.default_rng(7), 8)
@@ -448,10 +583,11 @@ def test_positive_control_dropped_lse_shift_is_caught(monkeypatch):
         )
         denom = weights.sum(dim=0)
         weights = weights / torch.where(denom > 0, denom, torch.ones_like(denom))
-        return (o_recv.to(torch.float32) * weights.unsqueeze(-1)).sum(dim=0)
+        merged = (o_recv.to(torch.float32) * weights.unsqueeze(-1)).sum(dim=0)
+        return merged, torch.logsumexp(l_recv, dim=0)
 
     outputs, lses = _hard_partials(np.random.default_rng(17), 4)
-    monkeypatch.setattr(cp_mla, "_merge_received", unshifted)
+    monkeypatch.setattr(cp_mla, "_merge_received_with_lse", unshifted)
     got = _a2a_merge_whole(outputs, lses, monkeypatch)
     assert not _bf16_close(got, _reference_merge(outputs.float(), lses))
 
@@ -481,7 +617,8 @@ def test_merge_picks_the_all_to_all(
     monkeypatch.setattr(
         cp_mla,
         "merge_lse_partials_all_to_all",
-        lambda o, lse, g: calls.append(o.shape[0]) or o[:, :2],
+        lambda o, lse, g, **kw: calls.append((o.shape[0], kw.get("return_lse")))
+        or o[:, :2],
     )
     outputs, lses = _partials(np.random.default_rng(3), 2, tokens=tokens, vdim=4)
     group = _FakeGroup(outputs, lses, 0)
@@ -489,7 +626,7 @@ def test_merge_picks_the_all_to_all(
     cp_mla.merge_lse_partials_scatter_heads(
         outputs[0], lses[0], is_backbone=is_backbone
     )
-    assert calls == ([tokens] if expect_a2a else [])
+    assert calls == ([(tokens, False)] if expect_a2a else [])
 
 
 # ===================================================================== #
@@ -583,6 +720,91 @@ def test_merge_spanning_pcp_matches_the_reference(pcp_size, tp_size, a2a, monkey
             rtol=1e-5,
             atol=1e-5,
             err_msg=f"DCP rank {rank}",
+        )
+
+
+@pytest.mark.parametrize("spans_pcp", [False, True])
+def test_weight_in_out_dtype_matches_reference_through_real_sum(spans_pcp, monkeypatch):
+    """TPU_DCP_WEIGHT_IN_OUT_DTYPE=True produces the right weighted terms
+    through a real-summing group for both spans_pcp=False and spans_pcp=True."""
+    monkeypatch.setattr(cp_mla.envs, "TPU_DCP_LSE_MERGE_A2A", False, raising=False)
+    monkeypatch.setattr(cp_mla.envs, "TPU_DCP_RS_OUT_PRECISION", True, raising=False)
+    monkeypatch.setattr(cp_mla.envs, "TPU_DCP_WEIGHT_IN_OUT_DTYPE", True, raising=False)
+
+    pcp_size, tp_size = (2, 2) if spans_pcp else (1, 4)
+    world, local_heads = pcp_size * tp_size, 3
+    heads = tp_size * local_heads
+    rng = np.random.default_rng(77 if spans_pcp else 78)
+    outputs = torch.from_numpy(
+        rng.standard_normal((world, 8, heads, 16)).astype(np.float32)
+    ).to(torch.bfloat16)
+    lses = torch.from_numpy(
+        (rng.standard_normal((world, 8, heads)) * 4).astype(np.float32)
+    )
+    lses[1, 5] = float("-inf")
+    lses[:, 6] = float("-inf")
+    # Put NaNs in empty slots of the inputs fed to the real merge; keep the
+    # reference copy finite (its weights on -inf rows are 0).
+    outputs_with_nan = outputs.clone()
+    outputs_with_nan[1, 5] = float("nan")
+    outputs_with_nan[:, 6] = float("nan")
+
+    hub = _LockstepHub(world)
+    groups = threading.local()
+    rs_dtypes = []
+    rs_dtypes_lock = threading.Lock()
+    weight_out_dtypes = []
+    weight_out_dtypes_lock = threading.Lock()
+    orig_weight_by_lse = dcp_comm.weight_by_lse
+
+    def spy_weight_by_lse(*args, **kwargs):
+        with weight_out_dtypes_lock:
+            weight_out_dtypes.append(kwargs.get("out_dtype"))
+        return orig_weight_by_lse(*args, **kwargs)
+
+    monkeypatch.setattr(dcp_comm, "weight_by_lse", spy_weight_by_lse)
+    monkeypatch.setattr(cp_mla, "weight_by_lse", spy_weight_by_lse)
+    monkeypatch.setattr(cp_mla, "get_dcp_group", lambda: groups.dcp)
+    monkeypatch.setattr(cp_mla, "get_tp_group_or_none", lambda: groups.tp)
+    monkeypatch.setattr(cp_mla, "get_pcp_group", lambda: groups.pcp)
+
+    def _recording_subgroup(members, rank):
+        sg = _SubGroup(hub, members, rank)
+        orig_rs = sg.reduce_scatter
+
+        def spy_rs(tensor, dim=-1):
+            with rs_dtypes_lock:
+                rs_dtypes.append(tensor.dtype)
+            return orig_rs(tensor, dim=dim)
+
+        sg.reduce_scatter = spy_rs
+        return sg
+
+    def run(rank):
+        p, t = divmod(rank, tp_size)
+        groups.dcp = _recording_subgroup(list(range(world)), rank)
+        groups.tp = _recording_subgroup([p * tp_size + i for i in range(tp_size)], rank)
+        groups.pcp = _SubGroup(hub, [i * tp_size + t for i in range(pcp_size)], rank)
+        return cp_mla.merge_lse_partials_scatter_heads(
+            outputs_with_nan[rank], lses[rank], is_backbone=True, spans_pcp=spans_pcp
+        )
+
+    with concurrent.futures.ThreadPoolExecutor(world) as pool:
+        got = list(pool.map(run, range(world)))
+
+    assert weight_out_dtypes == [torch.bfloat16] * world
+    assert rs_dtypes == [torch.bfloat16] * world
+    reference = _reference_merge(outputs.float(), lses)
+    for rank, block in enumerate(got):
+        assert block.dtype == torch.bfloat16
+        assert torch.isfinite(block).all()
+        t = rank % tp_size
+        np.testing.assert_allclose(
+            block.float().numpy(),
+            reference[:, t * local_heads : (t + 1) * local_heads],
+            rtol=2e-2,
+            atol=2e-2,
+            err_msg=f"spans_pcp={spans_pcp} DCP rank {rank}",
         )
 
 
