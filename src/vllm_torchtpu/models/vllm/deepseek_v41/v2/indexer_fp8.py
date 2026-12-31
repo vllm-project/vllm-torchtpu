@@ -313,6 +313,10 @@ def _select_candidate_tokens(
             reconstruct_threshold=topk_reconstruction_threshold(k),
             scheduling_group_id=scheduling_group_id,
         )
+    if valid_lengths is not None:
+        # The scorer leaves rows past its last nonempty window unwritten; the
+        # streaming top-k reads no column of them, a full-row selection does.
+        scores = jnp.where(valid_lengths.reshape(-1, 1) > 0, scores, -jnp.inf)
     if unordered:
         values, slots = jax.lax.top_k(scores, k)
         logical = (
@@ -425,6 +429,7 @@ def _score_and_select_candidates(
             k=k,
             block_size=candidate_block_size,
             unordered=False,
+            valid_lengths=candidate_token_counts,
         )
     return jnp.pad(
         selected,

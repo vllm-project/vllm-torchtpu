@@ -71,9 +71,20 @@ def _kernel(
     pairs = PACKED_FP8_PREPARED_PAIRS
     begin, width = query_start[()], out.shape[1]
     group_rows = pool.shape[0] // (offsets.shape[0] - 1)
-    next_query = partial(
-        _next_query_tile, offsets=offsets, tile_size=q_tile, end=begin + out.shape[0]
+
+    def empty(row):
+        # The row's window span, and so the caller's valid length, is zero.
+        start, _, end1, end2 = (windows[row * 4 + i] for i in range(4))
+        return jnp.maximum(end1, end2) <= start
+
+    # Rows past the last one with a visible key (bucket padding) are neither
+    # scored nor written.
+    end = lax.while_loop(
+        lambda row: (row > begin) & empty(row - 1),
+        lambda row: row - 1,
+        begin + out.shape[0],
     )
+    next_query = partial(_next_query_tile, offsets=offsets, tile_size=q_tile, end=end)
     lanes = jnp.arange(PAGE_RECORDS)
     owners = _head_order(
         jnp.repeat(jnp.arange(q_tile), heads)[:, None], q_tile, sublanes
@@ -281,32 +292,40 @@ def _kernel(
 
         contexts = [context(p, query) for p, query in enumerate(group)]
 
-        def emit(count):
+        def emit(count, active):
             # The group's fragments share one issue window, so MXU fill and
             # drain latency are paid once per group instead of once per pair.
             depth, pending = config.issue_depth, {}
             for stage in range(count + depth):
                 if stage < count:
-                    for p, (qk, _) in enumerate(contexts):
+                    for p, (qk, _) in enumerate(contexts[:active]):
                         pending[p, stage] = qk(stage)
                 if stage == min(count, depth) - 1:
                     # The previous group's masks fill this group's MXU fill.
                     finish_previous()
                 if stage >= depth:
-                    for p, (_, store) in enumerate(contexts):
+                    for p, (_, store) in enumerate(contexts[:active]):
                         fragment = stage - depth
                         store(pending.pop((p, fragment)), fragment, stage, count)
 
         prefix = min(config.key_tile, PACKED_FP8_PREPARED_PREFIX_TOKENS) // mxu
         total = config.key_tile // mxu
-        branches = tuple(
-            partial(emit, min(end, total))
-            for end in range(prefix, total + prefix, prefix)
-        )
+
+        def score(active):
+            branches = tuple(
+                partial(emit, min(end, total), active)
+                for end in range(prefix, total + prefix, prefix)
+            )
+            lax.switch(pl.cdiv(span, prefix * mxu) - 1, branches)
+
         # Shorter pairs score stale K past their limit; their masks drop it.
         span = reduce(jnp.maximum, [limit(query) for query in group])
         live = span > 0
-        pl.when(live)(lambda: lax.switch(pl.cdiv(span, prefix * mxu) - 1, branches))
+        # Tiles past the last live row are empty, and only trail: a group
+        # scores its leading nonempty pairs (the last of an odd count alone).
+        active = sum((query.count > 0).astype(jnp.int32) for query in group)
+        for n in range(1, pairs + 1):
+            pl.when(live & (active == n))(partial(score, n))
         pl.when(~live)(finish_previous)
         following = list(tiles[pairs:])
         for _ in range(pairs):
@@ -326,7 +345,7 @@ def _kernel(
             load_keys(tiles[g * pairs + p], key_buffer(jnp.int32(g), p))
     placeholder = tuple(tiles[0]._replace(count=zero) for _ in range(pairs))
     _, steps, last = lax.while_loop(
-        lambda state: state[0][0].start < begin + out.shape[0],
+        lambda state: state[0][0].start < end,
         body,
         (tuple(tiles), zero, placeholder),
     )
@@ -355,6 +374,8 @@ def fp8_gathered_mqa_logits(
     end2]. Each query owns [start, end1) and [split, end2); all other scores
     are -inf. Output column zero corresponds to ``start``. K retains one
     equal-sized packed union region per group, independently of output width.
+    Rows after the last one whose span max(end1, end2) - start is nonzero are
+    left unwritten: readers must ignore rows whose span is zero.
     """
     rows = q.shape[0] if query_count is None else query_count
     if rows == 0 or output_width == 0:
