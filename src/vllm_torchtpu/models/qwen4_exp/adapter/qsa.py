@@ -11,9 +11,16 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""PyTorch-to-JAX bridge for Qwen4Exp QSA (query-selected sparse attention)."""
+"""PyTorch bridges for Qwen4Exp QSA (query-selected sparse attention).
+
+``qsa_attention`` runs the plain-XLA kernel in ``kernels/qsa.py``.
+``tokamax_qsa_attention`` runs tokamax's fused ``qsa_attention`` op, which also
+writes the main KV pool and keeps compact indexer caches.
+"""
 
 from __future__ import annotations
+
+from typing import TYPE_CHECKING, cast
 
 import jax
 import torch
@@ -21,6 +28,13 @@ from torch.tpu import pallas
 
 from vllm_torchtpu.models.qwen4_exp.adapter.cache_key import hashed_op_name
 from vllm_torchtpu.models.qwen4_exp.kernels import qsa as qsa_kernel
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    TokamaxQsaOp = Callable[
+        ..., tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+    ]
 
 # Positions of the buffers ``_qsa_op`` donates. ``main_pool`` sits right before
 # them and is only read, so it must never be donated.
@@ -89,6 +103,89 @@ def qsa_attention(
         token_batch,
     )
     # Donation plus copy_ is aliased in place by XLA.
+    index_pool.copy_(new_index_pool)
+    raw_ring.copy_(new_raw_ring)
+    return out
+
+
+def load_tokamax_qsa_op() -> TokamaxQsaOp:
+    """Lazily imports tokamax's PyTorch ``qsa_attention`` op singleton."""
+    # Lazy import avoids TPU custom-op registration at module import time on
+    # CPU; callers invoke it once at layer init so torch.compile never traces a
+    # cold import.
+    from tokamax.experimental.torch_tpu import ops as tokamax_ops  # noqa: PLC0415
+
+    return cast("TokamaxQsaOp", tokamax_ops.qsa_attention)
+
+
+def _as_int32(tensor: torch.Tensor | None) -> torch.Tensor | None:
+    return None if tensor is None else tensor.to(torch.int32)
+
+
+def tokamax_qsa_attention(
+    *,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    index_q: torch.Tensor,
+    index_k: torch.Tensor,
+    main_pool: torch.Tensor,
+    index_pool: torch.Tensor,
+    raw_ring: torch.Tensor,
+    seq_lens: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    block_tables: torch.Tensor,
+    distribution: torch.Tensor,
+    index_norm_weight: torch.Tensor,
+    index_block_tables: torch.Tensor | None,
+    raw_ring_indices: torch.Tensor,
+    compress_ratio: int,
+    topk_blocks: int,
+    rope_dim: int,
+    rope_theta: float,
+    scale: float,
+    norm_eps: float,
+    prefill_group_size: int,
+    k_scale: float | None,
+    v_scale: float | None,
+) -> torch.Tensor:
+    """Runs tokamax ``qsa_attention`` and updates the three pools in place.
+
+    ``q``/``k`` carry RoPE; ``index_q``/``index_k`` do not (tokamax applies
+    it). Returns the attention output before output gating. tokamax's
+    ``QsaConfig`` validates shapes, dtypes, page geometry and KV scales. The op
+    donates ``main_pool``, ``index_pool`` and ``raw_ring``; donation plus
+    ``copy_`` is aliased in place by XLA.
+    """
+    op = load_tokamax_qsa_op()
+    out, new_main_pool, new_index_pool, new_raw_ring = op(
+        q,
+        k,
+        v,
+        index_q,
+        index_k,
+        main_pool,
+        index_pool,
+        raw_ring,
+        seq_lens.to(torch.int32),
+        query_start_loc.to(torch.int32),
+        block_tables.to(torch.int32),
+        distribution.to(torch.int32),
+        None,  # index_weights: tokamax defaults to index_head_dim**-0.5.
+        index_norm_weight,
+        _as_int32(index_block_tables),
+        raw_ring_indices.to(torch.int32),
+        compress_ratio=compress_ratio,
+        topk_blocks=topk_blocks,
+        rope_dim=rope_dim,
+        rope_theta=rope_theta,
+        scale=scale,
+        norm_eps=norm_eps,
+        prefill_group_size=prefill_group_size,
+        k_scale=k_scale,
+        v_scale=v_scale,
+    )
+    main_pool.copy_(new_main_pool)
     index_pool.copy_(new_index_pool)
     raw_ring.copy_(new_raw_ring)
     return out

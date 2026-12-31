@@ -51,6 +51,8 @@ if TYPE_CHECKING:
     from vllm.config import CacheConfig, ModelConfig
 
 _BATCHED_RPA_KV_DTYPES = (torch.bfloat16, torch.float8_e4m3fn)
+# KV dtypes whose pools tokamax QSA reads: bf16 unfolded, fp8 lane-folded.
+_TOKAMAX_QSA_KV_DTYPES = (torch.bfloat16, torch.float8_e4m3fn)
 # 8-bit KV dtype whose wide heads fold into 128-lane rows; tokamax Batched RPA
 # reads it lane-folded, and it is the only 8-bit dtype that core accepts.
 _FOLDED_KV_DTYPE = torch.float8_e4m3fn
@@ -106,6 +108,33 @@ def _batched_rpa_supported(desc: AttentionDesc) -> bool:
     )
 
 
+def check_tokamax_qsa_supported(desc: AttentionDesc) -> None:
+    """Raises unless opt-in tokamax QSA can serve this layer.
+
+    Checks only what tokamax cannot see from its inputs; tokamax ``QsaConfig``
+    validates ratio, RoPE width, pool geometry and KV scales when called.
+    """
+    if not desc.sparse:
+        raise ValueError("CoreAttn.TOKAMAX_QSA serves sparse QSA layers only.")
+    if not desc.rope_1d_unscaled:
+        raise NotImplementedError(
+            "tokamax QSA rotates indexer vectors with unscaled 1D theta RoPE; "
+            "this model uses a scaled or multimodal RoPE variant."
+        )
+    if desc.kv_cache_dtype not in _TOKAMAX_QSA_KV_DTYPES:
+        raise NotImplementedError(
+            f"tokamax QSA supports {_TOKAMAX_QSA_KV_DTYPES} KV caches, got "
+            f"{desc.kv_cache_dtype}."
+        )
+    if desc.kv_cache_dtype.itemsize == 1 and desc.head_dim > _TPU_LANE_SIZE:
+        # The plan registers no folded page for sparse layers yet.
+        raise NotImplementedError(
+            "tokamax QSA reads 8-bit KV with head_dim > 128 lane-folded, but "
+            "sparse layers still register the unfolded page; sparse fp8 KV "
+            "folding is a follow-up (#5106)."
+        )
+
+
 @dataclass(frozen=True)
 class AttentionDesc:
     """Static facts resolved once from vLLM configs."""
@@ -118,6 +147,10 @@ class AttentionDesc:
     kv_layout: KVCacheLayout
     sparse: bool
     batched_rpa: bool = False
+    # Opt-in tokamax qsa_attention core for sparse layers (off: plain-XLA).
+    tokamax_qsa: bool = False
+    # Main RoPE is unscaled 1D theta RoPE, which tokamax QSA recomputes.
+    rope_1d_unscaled: bool = False
 
     @classmethod
     def from_configs(
@@ -130,6 +163,8 @@ class AttentionDesc:
         model_config: ModelConfig,
         cache_config: CacheConfig | None,
         batched_rpa: bool = False,
+        tokamax_qsa: bool = False,
+        rope_1d_unscaled: bool = False,
     ) -> AttentionDesc:
         dtype = model_config.dtype
         assert isinstance(dtype, torch.dtype)
@@ -153,6 +188,8 @@ class AttentionDesc:
             kv_layout=kv_layout,
             sparse=sparse,
             batched_rpa=batched_rpa,
+            tokamax_qsa=tokamax_qsa,
+            rope_1d_unscaled=rope_1d_unscaled,
         )
 
 
@@ -177,6 +214,8 @@ class CoreAttn(enum.StrEnum):
     RPA_V3 = "rpa_v3"
     BATCHED_RPA = "batched_rpa"
     QSA = "qsa"
+    # Opt-in fused tokamax qsa_attention; also writes the main KV pool.
+    TOKAMAX_QSA = "tokamax_qsa"
 
     def input_layouts(self, desc: AttentionDesc) -> tuple[QKVLayout, ...]:
         match self:
@@ -186,7 +225,7 @@ class CoreAttn(enum.StrEnum):
                 return (
                     (unfused_qkv(desc.dtype),) if _batched_rpa_supported(desc) else ()
                 )
-            case CoreAttn.QSA:
+            case CoreAttn.QSA | CoreAttn.TOKAMAX_QSA:
                 return (
                     qsa_input_layouts(desc.dtype, desc.kv_layout) if desc.sparse else ()
                 )
@@ -197,7 +236,7 @@ class CoreAttn(enum.StrEnum):
                 return () if desc.sparse else (unfused_o(desc.dtype),)
             case CoreAttn.BATCHED_RPA:
                 return (unfused_o(desc.dtype),) if _batched_rpa_supported(desc) else ()
-            case CoreAttn.QSA:
+            case CoreAttn.QSA | CoreAttn.TOKAMAX_QSA:
                 return (
                     qsa_output_layouts(desc.dtype, desc.kv_layout)
                     if desc.sparse
@@ -247,10 +286,13 @@ class AttentionPlan:
         cores: tuple[CoreAttn, ...] = (
             (core_attn,)
             if core_attn is not None
-            else (CoreAttn.QSA,)
+            else (CoreAttn.TOKAMAX_QSA if desc.tokamax_qsa else CoreAttn.QSA,)
             if desc.sparse
             else (CoreAttn.BATCHED_RPA, CoreAttn.RPA_V3)
         )
+        if CoreAttn.TOKAMAX_QSA in cores:
+            # Opted in: fail loudly instead of falling back to plain-XLA QSA.
+            check_tokamax_qsa_supported(desc)
         qkv_projs = (
             (qkv_proj,) if qkv_proj is not None else (QKVProj.FUSED, QKVProj.UNFUSED)
         )
