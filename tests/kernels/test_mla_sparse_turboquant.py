@@ -13,6 +13,7 @@
 # limitations under the License.
 """TurboQuant 4-bit latent cache through the GLM-5.2 sparse MLA kernel."""
 
+import json
 import os
 import subprocess
 import sys
@@ -435,43 +436,78 @@ def test_check_turboquant_sparse_mla_config_and_specs(monkeypatch) -> None:
     assert not _is_deepseek_v32_indexer_spec(tq_spec)
     assert _is_deepseek_v32_indexer_spec(ctrl_spec)
 
-    # Verify _fold_tq_hadamard preserves (q @ W_UK_T) @ H and (o @ H) @ W_UV,
-    # and _maybe_fold_tq_hadamard is idempotent on re-entry when W_UK_T is reused.
-    mla = VllmTPUMLAAttention.__new__(VllmTPUMLAAttention)
+    # Verify `process_weights_after_loading` folds H_512 on load and in-place
+    # reload (`replace_parameter` mutating `.data` on the same Parameter), is
+    # idempotent on direct `_maybe_fold_tq_hadamard` re-entry, and skips
+    # non-sparse or non-TurboQuant layers.
+    from vllm.model_executor.layers.attention.mla_attention import MLAAttention
+
+    import vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op as mla_op_mod
+
+    mla = object.__new__(VllmTPUMLAAttention)
     torch.nn.Module.__init__(mla)
     mla.use_sparse = True
     mla.indexer = None
     mla.topk_indices_buffer = None
     mla.kv_cache_dtype = "turboquant_4bit_nc"
+    mla.kv_b_proj = SimpleNamespace()
+    mla.dcp_q_replicate = False
+    mla.prefix = "model.layers.0.self_attn.mla_attn"
+    mla._gather_dcp_qrep_weights = lambda: None
     gen = torch.Generator().manual_seed(0)
     w_uk = torch.randn(2, 16, 512, generator=gen, dtype=torch.float32)
     w_uv = torch.randn(2, 512, 16, generator=gen, dtype=torch.float32)
-    mla.W_UK_T = Parameter(w_uk.clone(), requires_grad=False)
-    mla.W_UV = Parameter(w_uv.clone(), requires_grad=False)
-    mla._tq_weights_rotated = False
+    mla.W_UK_T = Parameter(torch.empty_like(w_uk), requires_grad=False)
+    mla.W_UV = Parameter(torch.empty_like(w_uv), requires_grad=False)
+    pending_weights = [w_uk, w_uv]
+
+    def _fake_super_load(self) -> None:
+        # Simulate vLLM `replace_parameter` mutating `.data` in place.
+        self.W_UK_T.data.copy_(pending_weights[0])
+        self.W_UV.data.copy_(pending_weights[1])
+
+    real_torch_device = torch.device
+    monkeypatch.setattr(MLAAttention, "process_weights_after_loading", _fake_super_load)
+    monkeypatch.setattr(mla_op_mod, "should_quantize_on_load", lambda _: False)
+    monkeypatch.setattr(mla_op_mod, "fresh_buffer", lambda x: x.clone())
+    monkeypatch.setattr(
+        torch,
+        "device",
+        lambda d: real_torch_device("cpu") if d == "tpu" else real_torch_device(d),
+    )
+
     h = torch.from_numpy(tq.make_mla_latent_tables().hadamard)
-    # 1. Fresh W_UK_T rotates once.
-    mla._maybe_fold_tq_hadamard(prev_w_uk=None)
+    # 1. Initial load folds H_512 once.
+    mla.process_weights_after_loading()
     assert mla._tq_weights_rotated is True
     torch.testing.assert_close(mla.W_UK_T.data, w_uk @ h, atol=1e-4, rtol=1e-4)
     torch.testing.assert_close(mla.W_UV.data, h @ w_uv, atol=1e-4, rtol=1e-4)
-    # 2. Re-entry with same W_UK_T leaves weights unchanged (no H @ H undo).
+    # 2. Direct re-entry leaves weights unchanged (no H @ H undo).
     rotated_uk = mla.W_UK_T.data.clone()
     rotated_uv = mla.W_UV.data.clone()
-    mla._maybe_fold_tq_hadamard(prev_w_uk=mla.W_UK_T)
+    mla._maybe_fold_tq_hadamard()
     assert mla._tq_weights_rotated is True
     torch.testing.assert_close(mla.W_UK_T.data, rotated_uk)
     torch.testing.assert_close(mla.W_UV.data, rotated_uv)
-    # 3. Freshly reassigned W_UK_T/W_UV gets rotated once.
-    prev_ref = mla.W_UK_T
+    # 3. In-place reload on the same Parameter refolds H_512 cleanly.
     w_uk2 = torch.randn(2, 16, 512, generator=gen, dtype=torch.float32)
     w_uv2 = torch.randn(2, 512, 16, generator=gen, dtype=torch.float32)
-    mla.W_UK_T = Parameter(w_uk2.clone(), requires_grad=False)
-    mla.W_UV = Parameter(w_uv2.clone(), requires_grad=False)
-    mla._maybe_fold_tq_hadamard(prev_w_uk=prev_ref)
+    pending_weights[:] = [w_uk2, w_uv2]
+    mla.process_weights_after_loading()
     assert mla._tq_weights_rotated is True
     torch.testing.assert_close(mla.W_UK_T.data, w_uk2 @ h, atol=1e-4, rtol=1e-4)
     torch.testing.assert_close(mla.W_UV.data, h @ w_uv2, atol=1e-4, rtol=1e-4)
+    # 4. Negative cases: non-sparse and non-TurboQuant layers do not fold.
+    for use_sparse, dtype in [(False, "turboquant_4bit_nc"), (True, "fp8")]:
+        mla.use_sparse = use_sparse
+        mla.kv_cache_dtype = dtype
+        w_uk_neg = torch.randn(2, 16, 512, generator=gen, dtype=torch.float32)
+        w_uv_neg = torch.randn(2, 512, 16, generator=gen, dtype=torch.float32)
+        pending_weights[:] = [w_uk_neg, w_uv_neg]
+        mla.process_weights_after_loading()
+        assert mla._tq_weights_rotated is False
+        torch.testing.assert_close(mla.W_UK_T.data, w_uk_neg)
+        torch.testing.assert_close(mla.W_UV.data, w_uv_neg)
 
     # Verify sparse_mla_attention_dcp rejects TQ nope_spec (token_bytes != 512).
     with pytest.raises(NotImplementedError, match="TurboQuant"):
@@ -497,8 +533,6 @@ def test_check_turboquant_sparse_mla_config_and_specs(monkeypatch) -> None:
 
 def test_engine_args_create_engine_config_turboquant_sparse_mla(monkeypatch, tmp_path):
     """Real EngineArgs.create_engine_config strips bare-index boundary skip layers."""
-    import json
-
     from vllm.engine.arg_utils import EngineArgs
     from vllm.model_executor.layers.quantization.turboquant.config import (
         TurboQuantConfig,

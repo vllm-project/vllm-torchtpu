@@ -1108,8 +1108,8 @@ class VllmTPUMLAAttention(MLAAttention):
         )
 
         if original_mla_get_backend is not None:
-            mla_attention.get_mla_prefill_backend = lambda config: (
-                TPUDummyMLAPrefillBackend
+            mla_attention.get_mla_prefill_backend = (
+                lambda config: TPUDummyMLAPrefillBackend
             )
         if original_selector_get_backend is not None:
             selector.get_mla_prefill_backend = lambda config: TPUDummyMLAPrefillBackend
@@ -1201,10 +1201,8 @@ class VllmTPUMLAAttention(MLAAttention):
         )
         self._tq_weights_rotated = True
 
-    def _maybe_fold_tq_hadamard(self, prev_w_uk: Parameter | None) -> None:
-        """Fold H_512 into freshly extracted W_UK_T/W_UV; idempotent on re-entry."""
-        if getattr(self, "W_UK_T", None) is not prev_w_uk:
-            self._tq_weights_rotated = False
+    def _maybe_fold_tq_hadamard(self) -> None:
+        """Fold H_512 into W_UK_T/W_UV once per load; idempotent on re-entry."""
         if (
             not getattr(self, "_tq_weights_rotated", False)
             and (
@@ -1233,7 +1231,6 @@ class VllmTPUMLAAttention(MLAAttention):
             )
         # Upstream would gather W_UK_T across DCP too; _gather_dcp_qrep_weights
         # does it once, on device.
-        prev_w_uk = getattr(self, "W_UK_T", None)
         dcp_q_replicate, self.dcp_q_replicate = self.dcp_q_replicate, False
         try:
             super().process_weights_after_loading()
@@ -1243,7 +1240,8 @@ class VllmTPUMLAAttention(MLAAttention):
                 assert kv_b_weight is not None
                 self.kv_b_proj.weight = kv_b_weight
 
-        self._maybe_fold_tq_hadamard(prev_w_uk)
+        self._tq_weights_rotated = False
+        self._maybe_fold_tq_hadamard()
 
         device = torch.device("tpu")
 
