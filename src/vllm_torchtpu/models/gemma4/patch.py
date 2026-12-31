@@ -28,6 +28,7 @@ from vllm_torchtpu import additional_config_flags
 from vllm_torchtpu.logger import init_logger
 
 if TYPE_CHECKING:
+    import torch
     import torch.nn as nn
     from vllm.config import ModelConfig, VllmConfig
 
@@ -250,9 +251,9 @@ def should_replicate_gemma4_shared_mlp(
 
 
 def gather_replicated_shared_mlp_weights(
-    gate_up_shards: list[object],
-    down_shards: list[object],
-) -> tuple[object, object]:
+    gate_up_shards: list[torch.Tensor],
+    down_shards: list[torch.Tensor],
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Reassemble TP-sharded Gemma 4 shared MLP weights into replicated form.
 
     Each rank's ``gate_up_shard`` has shape ``[2 * F_local, H]`` with packed
@@ -263,30 +264,22 @@ def gather_replicated_shared_mlp_weights(
 
     gates, ups = [], []
     for shard in gate_up_shards:
-        t = shard
-        assert isinstance(t, torch.Tensor)
-        g, u = t.chunk(2, dim=0)
+        g, u = shard.chunk(2, dim=0)
         gates.append(g)
         ups.append(u)
     gate_up_full = torch.cat([torch.cat(gates, dim=0), torch.cat(ups, dim=0)], dim=0)
-    down_full = torch.cat(
-        [t for t in down_shards if isinstance(t, torch.Tensor)], dim=1
-    )
+    down_full = torch.cat(down_shards, dim=1)
     return gate_up_full.contiguous(), down_full.contiguous()
 
 
 def replicated_gemma4_shared_mlp_forward(
-    x: object,
-    gate_up_weight: object,
-    down_weight: object,
-) -> object:
+    x: torch.Tensor,
+    gate_up_weight: torch.Tensor,
+    down_weight: torch.Tensor,
+) -> torch.Tensor:
     """Zero-all-reduce GeGLU forward for a replicated Gemma 4 shared MLP."""
-    import torch
     import torch.nn.functional as F
 
-    assert isinstance(x, torch.Tensor)
-    assert isinstance(gate_up_weight, torch.Tensor)
-    assert isinstance(down_weight, torch.Tensor)
     gate_up = F.linear(x, gate_up_weight)
     gate, up = gate_up.chunk(2, dim=-1)
     act = F.gelu(gate, approximate="tanh") * up
