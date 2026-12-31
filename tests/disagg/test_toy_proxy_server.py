@@ -20,6 +20,9 @@ from pathlib import Path
 
 import httpx
 import pytest
+from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+from vllm.parser.utils import count_history_tool_calls
+from vllm.renderers import chat_utils as vllm_chat_utils
 
 
 def _load_toy_proxy_server():
@@ -39,11 +42,10 @@ def _load_toy_proxy_server():
 
 _toy_proxy_server = _load_toy_proxy_server()
 _AsciiSafeStreamEncoder = _toy_proxy_server._AsciiSafeStreamEncoder
-_env_bool = _toy_proxy_server._env_bool
+_parse_args = _toy_proxy_server.parse_args
 _replace_prompt_with_rendered_token_ids = (
     _toy_proxy_server._replace_prompt_with_rendered_token_ids
 )
-_has_non_text_chat_content = _toy_proxy_server._has_non_text_chat_content
 _should_reuse_chat_prompt_token_ids = (
     _toy_proxy_server._should_reuse_chat_prompt_token_ids
 )
@@ -118,6 +120,120 @@ def test_replace_prompt_with_rendered_token_ids_rejects_bad_response() -> None:
         raise AssertionError("malformed render response should fail")
 
 
+def test_parse_args_token_reuse_flags_and_help(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    defaults = _parse_args([])
+    assert defaults.reuse_prompt_token_ids is False
+    assert defaults.compact_decode_messages is False
+
+    reuse_only = _parse_args(["--reuse-prompt-token-ids"])
+    assert reuse_only.reuse_prompt_token_ids is True
+    assert reuse_only.compact_decode_messages is False
+
+    both = _parse_args(["--reuse-prompt-token-ids", "--compact-decode-messages"])
+    assert both.reuse_prompt_token_ids is True
+    assert both.compact_decode_messages is True
+
+    with pytest.raises(SystemExit) as exc_info:
+        _parse_args(["--help"])
+    assert exc_info.value.code == 0
+    help_text = capsys.readouterr().out
+    assert "--reuse-prompt-token-ids" in help_text
+    assert "--compact-decode-messages" in help_text
+
+
+def test_should_reuse_chat_prompt_token_ids_gates() -> None:
+    plain_req = {
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "hello"}],
+    }
+    assert (
+        _should_reuse_chat_prompt_token_ids(
+            "/v1/chat/completions", plain_req, enabled=False
+        )
+        is False
+    )
+    assert (
+        _should_reuse_chat_prompt_token_ids(
+            "/v1/chat/completions", plain_req, enabled=True
+        )
+        is True
+    )
+    assert (
+        _should_reuse_chat_prompt_token_ids("/v1/completions", plain_req, enabled=True)
+        is False
+    )
+
+    # input_text is treated as text by vllm.renderers.chat_utils.has_non_text_content.
+    input_text_req = {
+        "model": "test-model",
+        "messages": [
+            {"role": "user", "content": [{"type": "input_text", "text": "hello"}]}
+        ],
+    }
+    assert (
+        _should_reuse_chat_prompt_token_ids(
+            "/v1/chat/completions", input_text_req, enabled=True
+        )
+        is True
+    )
+
+    # Non-text multimodal parts, prompt_embeds reasoning, echo, and
+    # return_prompt_text must all bypass token-ID reuse.
+    mm_req = {
+        "model": "test-model",
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "describe"},
+                    {"type": "image_url", "image_url": {"url": "http://x/a.png"}},
+                ],
+            }
+        ],
+    }
+    assert (
+        _should_reuse_chat_prompt_token_ids(
+            "/v1/chat/completions", mm_req, enabled=True
+        )
+        is False
+    )
+
+    prompt_embeds_reasoning_req = {
+        "model": "test-model",
+        "messages": [
+            {
+                "role": "assistant",
+                "content": "thinking",
+                "reasoning": {"type": "prompt_embeds", "data": "AA=="},
+            }
+        ],
+    }
+    assert (
+        _should_reuse_chat_prompt_token_ids(
+            "/v1/chat/completions", prompt_embeds_reasoning_req, enabled=True
+        )
+        is False
+    )
+
+    echo_req = {**plain_req, "echo": True}
+    assert (
+        _should_reuse_chat_prompt_token_ids(
+            "/v1/chat/completions", echo_req, enabled=True
+        )
+        is False
+    )
+
+    return_prompt_text_req = {**plain_req, "return_prompt_text": True}
+    assert (
+        _should_reuse_chat_prompt_token_ids(
+            "/v1/chat/completions", return_prompt_text_req, enabled=True
+        )
+        is False
+    )
+
+
 def test_prepare_decode_request_reuses_chat_prompt_token_ids_and_compacts() -> None:
     req_data = {
         "model": "test-model",
@@ -136,7 +252,6 @@ def test_prepare_decode_request_reuses_chat_prompt_token_ids_and_compacts() -> N
     }
 
     decode_req, reused = _prepare_decode_request(
-        "/v1/chat/completions",
         req_data,
         kv_params,
         prefill_resp,
@@ -152,20 +267,31 @@ def test_prepare_decode_request_reuses_chat_prompt_token_ids_and_compacts() -> N
     # Originals must not be mutated.
     assert "prompt_token_ids" not in kv_params
     assert len(req_data["messages"]) == 2
+    # Compacted payload must remain valid for pinned ChatCompletionRequest.
+    parsed = ChatCompletionRequest.model_validate(decode_req)
+    assert parsed.messages == [{"role": "user", "content": ""}]
 
 
-def test_prepare_decode_request_preserves_role_when_no_gen_prompt() -> None:
+@pytest.mark.parametrize(
+    "extra_fields",
+    [
+        {"add_generation_prompt": False},
+        {"continue_final_message": True},
+        {"add_generation_prompt": False, "continue_final_message": True},
+    ],
+)
+def test_prepare_decode_request_preserves_role_for_continuation_flags(
+    extra_fields: dict[str, bool],
+) -> None:
     req_data = {
         "model": "test-model",
         "messages": [
             {"role": "user", "content": "hi"},
             {"role": "assistant", "content": "partial"},
         ],
-        "add_generation_prompt": False,
-        "continue_final_message": True,
+        **extra_fields,
     }
     decode_req, reused = _prepare_decode_request(
-        "/v1/chat/completions",
         req_data,
         {"uuid": 7},
         {"prompt_token_ids": [5, 6]},
@@ -174,6 +300,8 @@ def test_prepare_decode_request_preserves_role_when_no_gen_prompt() -> None:
     )
     assert reused == 2
     assert decode_req["messages"] == [{"role": "assistant", "content": ""}]
+    parsed = ChatCompletionRequest.model_validate(decode_req)
+    assert parsed.messages == [{"role": "assistant", "content": ""}]
 
 
 def test_prepare_decode_request_skips_compaction_for_tool_role_without_gen_prompt() -> (
@@ -187,7 +315,6 @@ def test_prepare_decode_request_skips_compaction_for_tool_role_without_gen_promp
         "add_generation_prompt": False,
     }
     decode_req, reused = _prepare_decode_request(
-        "/v1/chat/completions",
         req_data,
         {"uuid": 7},
         {"prompt_token_ids": [5, 6]},
@@ -199,54 +326,103 @@ def test_prepare_decode_request_skips_compaction_for_tool_role_without_gen_promp
     assert decode_req["messages"] == req_data["messages"]
 
 
-def test_prepare_decode_request_bypasses_multimodal_and_echo() -> None:
-    mm_req = {
+def test_prepare_decode_request_skips_compaction_when_assistant_has_tool_calls() -> (
+    None
+):
+    req_data = {
         "model": "test-model",
         "messages": [
+            {"role": "user", "content": "What is the weather in NYC?"},
             {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "describe"},
-                    {"type": "image_url", "image_url": {"url": "http://x/a.png"}},
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "functions.get_weather:0",
+                        "type": "function",
+                        "function": {
+                            "name": "get_weather",
+                            "arguments": '{"city": "NYC"}',
+                        },
+                    }
                 ],
-            }
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "functions.get_weather:0",
+                "content": '{"temp_f": 72}',
+            },
+            {"role": "user", "content": "Check Boston too."},
         ],
     }
-    assert _has_non_text_chat_content(mm_req["messages"]) is True
-    assert (
-        _should_reuse_chat_prompt_token_ids(
-            "/v1/chat/completions", mm_req, enabled=True
-        )
-        is False
-    )
+    orig_parsed = ChatCompletionRequest.model_validate(req_data)
+    assert count_history_tool_calls(orig_parsed) == 1
 
-    decode_mm, reused_mm = _prepare_decode_request(
-        "/v1/chat/completions",
-        mm_req,
-        {"uuid": 9},
-        {"prompt_token_ids": [1, 2, 3]},
+    decode_req, reused = _prepare_decode_request(
+        req_data,
+        {"uuid": 8},
+        {"prompt_token_ids": [10, 20, 30]},
         reuse_prompt_token_ids=True,
         compact_messages=True,
     )
-    assert reused_mm is None
-    assert "prompt_token_ids" not in decode_mm["kv_transfer_params"]
-    assert decode_mm["messages"] == mm_req["messages"]
+    assert reused == 3
+    assert decode_req["kv_transfer_params"]["prompt_token_ids"] == [10, 20, 30]
+    assert decode_req["messages"] == req_data["messages"]
 
-    echo_req = {
+    decode_parsed = ChatCompletionRequest.model_validate(decode_req)
+    assert count_history_tool_calls(decode_parsed) == 1
+
+    # An assistant turn with empty tool_calls contributes 0 history tool calls
+    # and can still be compacted.
+    empty_tc_req = {
         "model": "test-model",
-        "messages": [{"role": "user", "content": "hello"}],
-        "echo": True,
+        "messages": [
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": "hi", "tool_calls": []},
+            {"role": "user", "content": "follow up"},
+        ],
     }
-    decode_echo, reused_echo = _prepare_decode_request(
-        "/v1/chat/completions",
-        echo_req,
-        {"uuid": 10},
+    assert (
+        count_history_tool_calls(ChatCompletionRequest.model_validate(empty_tc_req))
+        == 0
+    )
+    decode_empty_tc, reused_empty_tc = _prepare_decode_request(
+        empty_tc_req,
+        {"uuid": 9},
         {"prompt_token_ids": [1, 2]},
         reuse_prompt_token_ids=True,
         compact_messages=True,
     )
-    assert reused_echo is None
-    assert decode_echo["messages"] == echo_req["messages"]
+    assert reused_empty_tc == 2
+    assert decode_empty_tc["messages"] == [{"role": "user", "content": ""}]
+    assert (
+        count_history_tool_calls(ChatCompletionRequest.model_validate(decode_empty_tc))
+        == 0
+    )
+
+
+def test_prepare_decode_request_does_not_rescan_messages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _fail_if_called(messages):
+        raise AssertionError("has_non_text_content must not be called a second time")
+
+    monkeypatch.setattr(vllm_chat_utils, "has_non_text_content", _fail_if_called)
+
+    req_data = {
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "hello"}],
+    }
+    decode_req, reused = _prepare_decode_request(
+        req_data,
+        {"uuid": 10},
+        {"prompt_token_ids": [1, 2, 3]},
+        reuse_prompt_token_ids=True,
+        compact_messages=True,
+    )
+    assert reused == 3
+    assert decode_req["kv_transfer_params"]["prompt_token_ids"] == [1, 2, 3]
+    assert decode_req["messages"] == [{"role": "user", "content": ""}]
 
 
 def test_prepare_decode_request_handles_missing_or_malformed_token_ids(
@@ -267,7 +443,6 @@ def test_prepare_decode_request_handles_missing_or_malformed_token_ids(
             {"prompt_token_ids": [-1, 2]},
         ]:
             decode_req, reused = _prepare_decode_request(
-                "/v1/chat/completions",
                 req_data,
                 {"uuid": 11},
                 bad_resp,
@@ -278,9 +453,7 @@ def test_prepare_decode_request_handles_missing_or_malformed_token_ids(
             assert "prompt_token_ids" not in decode_req["kv_transfer_params"]
             assert decode_req["messages"] == req_data["messages"]
 
-    warnings = [
-        r for r in caplog.records if "PROXY_REUSE_PROMPT_TOKEN_IDS" in r.message
-    ]
+    warnings = [r for r in caplog.records if "--reuse-prompt-token-ids" in r.message]
     assert len(warnings) == 1
     assert "falling back" in warnings[0].message
 
@@ -292,7 +465,6 @@ def test_prepare_decode_request_skips_when_prefill_omits_kv_transfer_params() ->
     }
     for empty_kv in (None, {}):
         decode_req, reused = _prepare_decode_request(
-            "/v1/chat/completions",
             req_data,
             empty_kv,
             {"prompt_token_ids": [1, 2, 3]},
@@ -304,99 +476,6 @@ def test_prepare_decode_request_skips_when_prefill_omits_kv_transfer_params() ->
         assert decode_req["messages"] == req_data["messages"]
 
 
-@pytest.mark.parametrize(
-    ("raw", "default", "expected"),
-    [
-        (None, False, False),
-        (None, True, True),
-        ("", False, False),
-        ("   ", True, True),
-        ("0", True, False),
-        ("false", True, False),
-        ("NO", True, False),
-        ("off", True, False),
-        ("1", False, True),
-        ("true", False, True),
-        ("Yes", False, True),
-        ("ON", False, True),
-    ],
-)
-def test_env_bool_parses_explicit_literals_and_empty_default(
-    monkeypatch: pytest.MonkeyPatch,
-    raw: str | None,
-    default: bool,
-    expected: bool,
-) -> None:
-    name = "TEST_PROXY_BOOL_FLAG"
-    if raw is None:
-        monkeypatch.delenv(name, raising=False)
-    else:
-        monkeypatch.setenv(name, raw)
-    assert _env_bool(name, default) is expected
-
-
-def test_env_bool_rejects_unrecognized_value(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("TEST_PROXY_BOOL_FLAG", "flase")
-    with pytest.raises(ValueError, match="Invalid boolean value"):
-        _env_bool("TEST_PROXY_BOOL_FLAG", False)
-
-
-@pytest.mark.parametrize(
-    ("reuse_env", "compact_env", "expect_reused", "expect_compacted"),
-    [
-        (None, None, False, False),
-        ("", "", False, False),
-        ("0", "0", False, False),
-        ("false", "off", False, False),
-        ("1", "0", True, False),
-        ("true", "false", True, False),
-        ("1", "1", True, True),
-        ("on", "yes", True, True),
-    ],
-)
-def test_env_vars_control_prepare_decode_request_defaults(
-    monkeypatch: pytest.MonkeyPatch,
-    reuse_env: str | None,
-    compact_env: str | None,
-    expect_reused: bool,
-    expect_compacted: bool,
-) -> None:
-    if reuse_env is None:
-        monkeypatch.delenv("PROXY_REUSE_PROMPT_TOKEN_IDS", raising=False)
-    else:
-        monkeypatch.setenv("PROXY_REUSE_PROMPT_TOKEN_IDS", reuse_env)
-    if compact_env is None:
-        monkeypatch.delenv("PROXY_COMPACT_DECODE_MESSAGES", raising=False)
-    else:
-        monkeypatch.setenv("PROXY_COMPACT_DECODE_MESSAGES", compact_env)
-
-    reloaded = _load_toy_proxy_server()
-    req_data = {
-        "model": "test-model",
-        "messages": [{"role": "user", "content": "hello world"}],
-    }
-    decode_req, reused = reloaded._prepare_decode_request(
-        "/v1/chat/completions",
-        req_data,
-        {"uuid": 19},
-        {"prompt_token_ids": [10, 20, 30]},
-    )
-
-    if expect_reused:
-        assert reused == 3
-        assert decode_req["kv_transfer_params"]["prompt_token_ids"] == [10, 20, 30]
-    else:
-        assert reused is None
-        assert "prompt_token_ids" not in decode_req["kv_transfer_params"]
-
-    if expect_compacted:
-        assert decode_req["messages"] == [{"role": "user", "content": ""}]
-    else:
-        assert decode_req["messages"] == req_data["messages"]
-
-
 def test_prepare_decode_request_respects_disable_and_no_compact_flags() -> None:
     req_data = {
         "model": "test-model",
@@ -404,10 +483,8 @@ def test_prepare_decode_request_respects_disable_and_no_compact_flags() -> None:
             {"role": "user", "content": [{"type": "text", "text": "hello"}]},
         ],
     }
-    assert _has_non_text_chat_content(req_data["messages"]) is False
 
     decode_no_compact, reused = _prepare_decode_request(
-        "/v1/chat/completions",
         req_data,
         {"uuid": 12},
         {"prompt_token_ids": [10, 20]},
@@ -419,7 +496,6 @@ def test_prepare_decode_request_respects_disable_and_no_compact_flags() -> None:
     assert decode_no_compact["messages"] == req_data["messages"]
 
     decode_disabled, reused_off = _prepare_decode_request(
-        "/v1/chat/completions",
         req_data,
         {"uuid": 12},
         {"prompt_token_ids": [10, 20]},
@@ -431,41 +507,17 @@ def test_prepare_decode_request_respects_disable_and_no_compact_flags() -> None:
     assert decode_disabled["messages"] == req_data["messages"]
 
 
-def test_chat_completions_e2e_proxy_reuses_prefill_token_ids(
+def _run_proxy_requests(
     monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    seen_prefill: list[dict] = []
-    seen_decode: list[dict] = []
-
-    def prefill_handler(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content)
-        seen_prefill.append(body)
-        return httpx.Response(
-            200,
-            json={
-                "id": "chatcmpl-p",
-                "choices": [
-                    {"index": 0, "message": {"role": "assistant", "content": "x"}}
-                ],
-                "kv_transfer_params": {"uuid": 999},
-                "prompt_token_ids": [101, 202, 303],
-            },
-        )
-
-    def decode_handler(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content)
-        seen_decode.append(body)
-        return httpx.Response(
-            200,
-            content=(
-                b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n'
-            ),
-            headers={"content-type": "text/event-stream"},
-        )
-
+    prefill_handler,
+    decode_handler,
+    requests_to_send: list[tuple[str, dict]],
+    *,
+    reuse_prompt_token_ids: bool = True,
+    compact_decode_messages: bool = True,
+) -> tuple[list[httpx.Response], object]:
     router = _toy_proxy_server._DecodeRouter(1, "round_robin", 0.0)
-    monkeypatch.setattr(_toy_proxy_server, "_REUSE_PROMPT_TOKEN_IDS", True)
-    monkeypatch.setattr(_toy_proxy_server, "_COMPACT_DECODE_MESSAGES", True)
+    responses: list[httpx.Response] = []
 
     async def _run() -> None:
         app = _toy_proxy_server.app
@@ -491,27 +543,85 @@ def test_chat_completions_e2e_proxy_reuses_prefill_token_ids(
             app.state, "prefill_iterator", itertools.cycle([0]), raising=False
         )
         monkeypatch.setattr(app.state, "decode_router", router, raising=False)
+        monkeypatch.setattr(
+            app.state, "reuse_prompt_token_ids", reuse_prompt_token_ids, raising=False
+        )
+        monkeypatch.setattr(
+            app.state, "compact_decode_messages", compact_decode_messages, raising=False
+        )
         try:
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app), base_url="http://proxy"
             ) as client:
-                resp = await client.post(
-                    "/v1/chat/completions",
-                    json={
-                        "model": "test-model",
-                        "messages": [{"role": "user", "content": "long prompt"}],
-                        "stream": True,
-                        "max_tokens": 16,
-                    },
-                )
-                assert resp.status_code == 200
-                assert b'"content":"ok"' in resp.content
+                for path, payload in requests_to_send:
+                    responses.append(await client.post(path, json=payload))
         finally:
             await prefill_client.aclose()
             await decode_client.aclose()
 
     asyncio.run(_run())
+    return responses, router
 
+
+def test_chat_completions_e2e_proxy_reuses_prefill_token_ids_and_scans_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_prefill: list[dict] = []
+    seen_decode: list[dict] = []
+    scan_count = 0
+    orig_has_non_text = vllm_chat_utils.has_non_text_content
+
+    def _counting_has_non_text(messages):
+        nonlocal scan_count
+        scan_count += 1
+        return orig_has_non_text(messages)
+
+    monkeypatch.setattr(vllm_chat_utils, "has_non_text_content", _counting_has_non_text)
+
+    def prefill_handler(request: httpx.Request) -> httpx.Response:
+        seen_prefill.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-p",
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": "x"}}
+                ],
+                "kv_transfer_params": {"uuid": 999},
+                "prompt_token_ids": [101, 202, 303],
+            },
+        )
+
+    def decode_handler(request: httpx.Request) -> httpx.Response:
+        seen_decode.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            content=(
+                b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n'
+            ),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    responses, router = _run_proxy_requests(
+        monkeypatch,
+        prefill_handler,
+        decode_handler,
+        [
+            (
+                "/v1/chat/completions",
+                {
+                    "model": "test-model",
+                    "messages": [{"role": "user", "content": "long prompt"}],
+                    "stream": True,
+                    "max_tokens": 16,
+                },
+            )
+        ],
+    )
+
+    assert responses[0].status_code == 200
+    assert b'"content":"ok"' in responses[0].content
+    assert scan_count == 1
     assert len(seen_prefill) == 1
     assert seen_prefill[0]["return_token_ids"] is True
     assert seen_prefill[0]["messages"] == [{"role": "user", "content": "long prompt"}]
@@ -527,5 +637,68 @@ def test_chat_completions_e2e_proxy_reuses_prefill_token_ids(
     assert "return_token_ids" not in seen_decode[0]
     assert seen_decode[0]["stream"] is True
     assert seen_decode[0]["max_tokens"] == 16
+    ChatCompletionRequest.model_validate(seen_decode[0])
     assert router.inflight == [0]
     assert router.dispatched == [1]
+
+
+def test_e2e_proxy_bypasses_completions_endpoint_and_return_prompt_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_prefill: list[tuple[str, dict]] = []
+    seen_decode: list[tuple[str, dict]] = []
+
+    def prefill_handler(request: httpx.Request) -> httpx.Response:
+        seen_prefill.append((request.url.path, json.loads(request.content)))
+        return httpx.Response(
+            200,
+            json={
+                "id": "cmpl-p",
+                "kv_transfer_params": {"uuid": 555},
+                "prompt_token_ids": [11, 22, 33],
+            },
+        )
+
+    def decode_handler(request: httpx.Request) -> httpx.Response:
+        seen_decode.append((request.url.path, json.loads(request.content)))
+        return httpx.Response(200, json={"id": "cmpl-d", "choices": []})
+
+    responses, _ = _run_proxy_requests(
+        monkeypatch,
+        prefill_handler,
+        decode_handler,
+        [
+            (
+                "/v1/completions",
+                {"model": "test-model", "prompt": "hello", "max_tokens": 8},
+            ),
+            (
+                "/v1/chat/completions",
+                {
+                    "model": "test-model",
+                    "messages": [{"role": "user", "content": "keep prompt text"}],
+                    "return_prompt_text": True,
+                    "max_tokens": 8,
+                },
+            ),
+        ],
+    )
+
+    assert [r.status_code for r in responses] == [200, 200]
+    assert len(seen_prefill) == 2
+    assert len(seen_decode) == 2
+
+    # /v1/completions must bypass chat token-ID reuse completely.
+    assert seen_prefill[0][0] == "/v1/completions"
+    assert "return_token_ids" not in seen_prefill[0][1]
+    assert seen_decode[0][0] == "/v1/completions"
+    assert seen_decode[0][1]["kv_transfer_params"] == {"uuid": 555}
+
+    # return_prompt_text=True must bypass token-ID reuse and compaction.
+    assert seen_prefill[1][0] == "/v1/chat/completions"
+    assert "return_token_ids" not in seen_prefill[1][1]
+    assert seen_decode[1][0] == "/v1/chat/completions"
+    assert seen_decode[1][1]["kv_transfer_params"] == {"uuid": 555}
+    assert seen_decode[1][1]["messages"] == [
+        {"role": "user", "content": "keep prompt text"}
+    ]

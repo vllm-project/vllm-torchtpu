@@ -130,10 +130,10 @@ python examples/disagg/toy_proxy_server.py \
   --decoder-ports 9400
 ```
 
-For plain-text `/v1/chat/completions` workloads, two opt-in environment variables (both default `0`) can avoid repeating prompt tokenization on Decode:
+For plain-text `/v1/chat/completions` workloads on `toy_proxy_server.py`, two opt-in CLI flags (both default off) can avoid repeating prompt tokenization on Decode (for equivalent support in `vllm-router`, see [vllm-project/router#861](https://github.com/vllm-project/router/issues/861)):
 
-* `PROXY_REUSE_PROMPT_TOKEN_IDS=1`: Sets `return_token_ids=True` on the Prefill hop and forwards the returned `prompt_token_ids` in `kv_transfer_params["prompt_token_ids"]` when Prefill returns non-empty `kv_transfer_params`.
-* `PROXY_COMPACT_DECODE_MESSAGES=1`: When `prompt_token_ids` are forwarded, replaces Decode's `messages` payload with a minimal schema-valid placeholder (preserving the final role when `add_generation_prompt=False` or `continue_final_message=True`, and skipping compaction for non-standard final roles such as `tool`). Multimodal inputs and `echo=True` requests automatically bypass both optimizations.
+* `--reuse-prompt-token-ids`: Sets `return_token_ids=True` on the Prefill hop and forwards the returned `prompt_token_ids` in `kv_transfer_params["prompt_token_ids"]` when Prefill returns non-empty `kv_transfer_params`.
+* `--compact-decode-messages`: When `prompt_token_ids` are forwarded, replaces Decode's `messages` payload with a minimal schema-valid placeholder (preserving the final role when `add_generation_prompt=False` or `continue_final_message=True`, and skipping compaction when any assistant turn contains `tool_calls` or for non-standard final roles such as `tool`). Non-text/multimodal inputs, `echo=True`, and `return_prompt_text=True` requests automatically bypass both optimizations.
 
 ---
 
