@@ -58,7 +58,12 @@ def events(monkeypatch):
             assert self.ready, "The store consumer must wait for copy readiness"
             self.synchronized = True
 
-    monkeypatch.setattr(kv_save_nan_check, "TpuEvent", Event)
+    def _record_fence_event():
+        event = Event()
+        event.record()
+        return event
+
+    monkeypatch.setattr(kv_save_nan_check, "record_fence_event", _record_fence_event)
     return events
 
 

@@ -716,7 +716,7 @@ def test_a_device_transfer_lands_after_its_fence_and_reuses_landed_buffers():
 def _device_transfer_lands_after_its_fence():
     import torch_tpu  # noqa: F401
 
-    from vllm_torchtpu.distributed.pp_buffered import _fence
+    from vllm_torchtpu.utils import record_fence_event
 
     device = torch.device("tpu")
     pp_dcn_link.get_ip = lambda: "127.0.0.1"
@@ -741,7 +741,7 @@ def _device_transfer_lands_after_its_fence():
         for transfer in (1, 2):
             staged = sender.stage(forward(transfer))
             # The fence recorded after stage shows the copies to the host done.
-            _fence().synchronize()
+            record_fence_event().synchronize()
             assert all(
                 torch.equal(host, want)
                 for host, want in zip(staged, expected(transfer))
@@ -757,10 +757,10 @@ def _device_transfer_lands_after_its_fence():
             assert all(torch.equal(g, w) for g, w in zip(got, expected(transfer)))
         # The forward that read transfer 1 has completed: its buffers take
         # transfer 3.
-        _fence().synchronize()
+        record_fence_event().synchronize()
         receiver.landed(1)
         staged = sender.stage(forward(3))
-        _fence().synchronize()
+        record_fence_event().synchronize()
         thread, outcome = _in_thread(sender.send, 3, staged)
         third = receiver.receive(3, rows)
         _finished(thread, outcome)
