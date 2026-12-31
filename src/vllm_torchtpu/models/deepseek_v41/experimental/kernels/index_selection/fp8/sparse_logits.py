@@ -43,6 +43,41 @@ from .tuned import (
 # per-row q DMAs queue between the large K transfers.
 _RESIDENT_QUERY_BYTES = 4 << 20
 
+# Reserve TensorCore VMEM headroom for `finish` temporaries (`window`,
+# `rotated`, `visible` masks) and tile padding so admission matches Mosaic.
+_GATHERED_MQA_VMEM_HEADROOM_BYTES = 8 << 20
+
+
+def gathered_mqa_vmem_limit_bytes(vmem_capacity_bytes: int) -> int:
+    """Return usable TensorCore VMEM budget for ``fp8_gathered_mqa_logits``."""
+    return max(0, vmem_capacity_bytes - _GATHERED_MQA_VMEM_HEADROOM_BYTES)
+
+
+def gathered_mqa_vmem_bytes(
+    capacity: int,
+    output_width: int,
+    tokens: int,
+    *,
+    heads: int = 32,
+    dim: int = PAGE_RECORDS,
+    q_itemsize: int = 1,
+    mxu_column_size: int = 256,
+) -> int:
+    """Return VMEM bytes required by ``fp8_gathered_mqa_logits``."""
+    config = PACKED_FP8_PREPARED_MQA_CONFIG
+    tile = pl.cdiv(capacity, mxu_column_size) * mxu_column_size
+    padded_rows = tile // PAGE_RECORDS * PAGE_ROWS
+    width = pl.cdiv(output_width, PAGE_RECORDS) * PAGE_RECORDS
+    slots = 2 * PACKED_FP8_PREPARED_PAIRS
+    q_tile = config.query_tile
+    queries_bytes = slots * q_tile * heads * dim * q_itemsize
+    keys_bytes = config.key_buffers * padded_rows * dim * 4
+    scores_bytes = slots * q_tile * (tile + width + PAGE_RECORDS) * 4
+    q_bytes = tokens * heads * dim * q_itemsize
+    resident_q = q_bytes if q_bytes <= _RESIDENT_QUERY_BYTES else 0
+    weights_bytes = tokens * heads * 4
+    return queries_bytes + keys_bytes + scores_bytes + resident_q + weights_bytes
+
 
 def candidate_windows(
     candidate_block_ids: jax.Array,
@@ -396,6 +431,22 @@ def fp8_gathered_mqa_logits(
     slots = 2 * PACKED_FP8_PREPARED_PAIRS
     if config.key_buffers < slots:
         raise ValueError("Pair groups need two K buffers per pair")
+    vmem_bytes = gathered_mqa_vmem_bytes(
+        capacity,
+        output_width,
+        q.shape[0],
+        heads=heads,
+        dim=dim,
+        q_itemsize=q.dtype.itemsize,
+        mxu_column_size=info.mxu_column_size,
+    )
+    vmem_limit = gathered_mqa_vmem_limit_bytes(info.vmem_capacity_bytes)
+    if vmem_bytes > vmem_limit:
+        raise ValueError(
+            f"Gathered MQA logits require {vmem_bytes} bytes of VMEM, "
+            f"exceeding usable core budget {vmem_limit} "
+            f"(capacity={capacity}, output_width={output_width}, tokens={q.shape[0]})"
+        )
     resident = q.size * q.dtype.itemsize <= _RESIDENT_QUERY_BYTES
     scratch = (
         pltpu.VMEM((slots * q_tile, heads, dim), q.dtype),

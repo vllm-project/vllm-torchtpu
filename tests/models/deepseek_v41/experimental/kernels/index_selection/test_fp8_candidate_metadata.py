@@ -19,15 +19,23 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
 
+from vllm_torchtpu.models.deepseek_v41.experimental.kernels import index_selection
+from vllm_torchtpu.models.deepseek_v41.experimental.kernels.index_selection import (
+    fp8 as index_selection_fp8,
+)
 from vllm_torchtpu.models.deepseek_v41.experimental.kernels.index_selection import (
     publication,
 )
 from vllm_torchtpu.models.deepseek_v41.experimental.kernels.index_selection.fp8 import (
     candidates,
+    sparse_logits,
 )
 from vllm_torchtpu.models.deepseek_v41.experimental.kernels.index_selection.fp8.cache import (  # noqa: E501
+    PAGE_RECORDS,
+    PAGE_ROWS,
     PackedFP8Layout,
 )
 
@@ -242,6 +250,246 @@ def test_gather_rejects_insufficient_sparsecore_vmem(monkeypatch, vmem_bytes, ma
             jnp.array([0, 1], jnp.int32),
             block=128,
             layout=PackedFP8Layout(1, page_size=256),
+        )
+
+
+def test_can_gather_candidate_keys_admission(monkeypatch):
+    """Kernel-owned admission rejects VMEM/int32 overflows and admits valid shapes."""
+    assert index_selection.can_gather_candidate_keys is (
+        candidates.can_gather_candidate_keys
+    )
+    assert index_selection_fp8.can_gather_candidate_keys is (
+        candidates.can_gather_candidate_keys
+    )
+    assert index_selection.gathered_mqa_vmem_bytes is (
+        sparse_logits.gathered_mqa_vmem_bytes
+    )
+
+    # On CPU without explicit tpu_info, always False.
+    monkeypatch.setattr(jax, "default_backend", lambda: "cpu")
+    assert not candidates.can_gather_candidate_keys(
+        8, 2048, 98816, 256, (1024 * 66, 1024 * 66), 288
+    )
+
+    # On TPU without SparseCore (e.g. v6e), always False.
+    v6e = SimpleNamespace(
+        num_lanes=128,
+        num_sublanes=8,
+        mxu_column_size=256,
+        vmem_capacity_bytes=32 << 20,
+        sparse_core=None,
+    )
+    monkeypatch.setattr(jax, "default_backend", lambda: "tpu")
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda: v6e)
+    assert not candidates.can_gather_candidate_keys(
+        8, 2048, 98816, 256, (1024 * 66, 1024 * 66), 288
+    )
+
+    # On TPU v7x (64 MiB VMEM/core, SparseCore 512 KiB/subcore):
+    v7x = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda: v7x)
+
+    # Valid production candidate shapes across 96K/512K/1M contexts.
+    assert candidates.can_gather_candidate_keys(
+        8, 2048, 98816, 256, (1024 * 66, 1024 * 66), 288
+    )
+    assert candidates.can_gather_candidate_keys(
+        8, 2048, 524288, 128, (4096 * 33, 4096 * 33), 288
+    )
+    assert candidates.can_gather_candidate_keys(
+        8, 2048, 1048576, 256, (4096 * 66, 4096 * 66), 288
+    )
+    assert candidates.can_gather_candidate_keys(16, 1024, 32768, 128, (256 * 33,), 288)
+
+    # 2048 candidates, block 32, page 128, width 131072: 6 K buffers alone need
+    # 6 * (131072 // 128 * 33) * 128 * 4 = 99 MiB on a 64 MiB v7x core.
+    k_only_bytes = 6 * (131072 // PAGE_RECORDS * PAGE_ROWS) * PAGE_RECORDS * 4
+    assert k_only_bytes == 99 << 20
+    assert sparse_logits.gathered_mqa_vmem_bytes(
+        131072, 65536, 288
+    ) > sparse_logits.gathered_mqa_vmem_limit_bytes(v7x.vmem_capacity_bytes)
+    assert not candidates.can_gather_candidate_keys(
+        32, 2048, 131072, 128, (1024 * 33,), 288
+    )
+
+    # 2432 candidates, block 16, page 128, width 65536: logical buffers take
+    # 66.6 MB (only ~472 KiB below 64 MiB), rejected by the VMEM headroom limit.
+    assert (
+        sparse_logits.gathered_mqa_vmem_bytes(2 * 2432 * 16, 2432 * 16, 288)
+        < v7x.vmem_capacity_bytes
+    )
+    assert not candidates.can_gather_candidate_keys(
+        16, 2432, 65536, 128, (4096 * 33,), 288
+    )
+
+    # Bank-row int32 index limit: max_bank_rows * (128 // block) < 2**31.
+    assert not candidates.can_gather_candidate_keys(
+        8, 128, 32768, 128, (33, 1 << 27), 288
+    )
+    assert candidates.can_gather_candidate_keys(
+        8, 128, 32768, 128, (33, (1 << 27) - 1), 288
+    )
+    assert not candidates.can_gather_candidate_keys(
+        16, 128, 32768, 256, (66, 1 << 28), 288
+    )
+    assert candidates.can_gather_candidate_keys(
+        16, 128, 32768, 256, (66, (1 << 28) - 1), 288
+    )
+
+    # Geometry, alignment, empty count/tokens, and bank count/size guards.
+    assert not candidates.can_gather_candidate_keys(8, 0, 32768, 128, (33,), 288)
+    assert not candidates.can_gather_candidate_keys(8, 128, 32768, 128, (33,), 0)
+    assert not candidates.can_gather_candidate_keys(8, 130, 32768, 128, (33,), 288)
+    assert not candidates.can_gather_candidate_keys(8, 2048, 16384, 128, (33,), 288)
+    assert not candidates.can_gather_candidate_keys(4, 128, 32768, 128, (33,), 288)
+    assert not candidates.can_gather_candidate_keys(128, 128, 32768, 64, (33,), 288)
+    assert not candidates.can_gather_candidate_keys(8, 128, 32768, 24, (33,), 288)
+    assert not candidates.can_gather_candidate_keys(8, 128, 32768, 20, (33,), 288)
+    assert not candidates.can_gather_candidate_keys(8, 128, 32768, 128, (), 288)
+    assert not candidates.can_gather_candidate_keys(
+        8, 128, 32768, 128, (33, 33, 33), 288
+    )
+    assert not candidates.can_gather_candidate_keys(8, 128, 32768, 256, (33,), 288)
+
+    # Metadata SparseCore VMEM overflow on large token batch at 1M width.
+    assert not candidates.can_gather_candidate_keys(
+        8, 2048, 1048576, 128, (4096 * 33,), 8192
+    )
+
+    # Gather SparseCore VMEM overflow (mirrors gather_candidate_keys tests).
+    for sc_vmem in (200_000, 290_000):
+        tight_v7x = SimpleNamespace(
+            num_lanes=v7x.num_lanes,
+            num_sublanes=v7x.num_sublanes,
+            mxu_column_size=v7x.mxu_column_size,
+            vmem_capacity_bytes=v7x.vmem_capacity_bytes,
+            sparse_core=SimpleNamespace(
+                num_cores=v7x.sparse_core.num_cores,
+                num_subcores=v7x.sparse_core.num_subcores,
+                num_lanes=v7x.sparse_core.num_lanes,
+                vmem_capacity_bytes=sc_vmem,
+            ),
+        )
+        assert not candidates.can_gather_candidate_keys(
+            128, 128, 32768, 256, (66, 66), 288, tpu_info=tight_v7x
+        )
+
+
+def test_gathered_mqa_vmem_bytes_exact_and_near_boundary():
+    """Verify every VMEM term for resident (<=1024) and non-resident (>1024) batches."""
+    v7x = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    headroom = sparse_logits._GATHERED_MQA_VMEM_HEADROOM_BYTES
+    block, count, width, page_size = 8, 2048, 98816, 256
+    union_capacity = 2 * count * block
+    output_width = count * block
+    padded_rows = union_capacity // PAGE_RECORDS * PAGE_ROWS
+    queries_bytes = 4 * 2 * 32 * 128 * 1
+    keys_bytes = 6 * padded_rows * 128 * 4
+    scores_bytes = 4 * 2 * (union_capacity + output_width + PAGE_RECORDS) * 4
+
+    # Resident boundary: tokens=1024 -> q_bytes == 4 MiB (kept in VMEM).
+    res_tokens = 1024
+    res_q = res_tokens * 32 * 128 * 1
+    res_weights = res_tokens * 32 * 4
+    assert res_q == sparse_logits._RESIDENT_QUERY_BYTES
+    expected_res = queries_bytes + keys_bytes + scores_bytes + res_q + res_weights
+    assert (
+        sparse_logits.gathered_mqa_vmem_bytes(union_capacity, output_width, res_tokens)
+        == expected_res
+    )
+
+    # Non-resident: tokens=1025 -> q_bytes > 4 MiB (streams from HBM; weights stay).
+    nonres_tokens = 1025
+    nonres_weights = nonres_tokens * 32 * 4
+    expected_nonres = queries_bytes + keys_bytes + scores_bytes + nonres_weights
+    assert (
+        sparse_logits.gathered_mqa_vmem_bytes(
+            union_capacity, output_width, nonres_tokens
+        )
+        == expected_nonres
+    )
+    assert expected_nonres < expected_res
+
+    # Near-boundary admission: dropping queries, scores, resident_q, or weights
+    # makes the `exact + headroom - 1` assertion fail.
+    for tokens, exact in (
+        (res_tokens, expected_res),
+        (2048, queries_bytes + keys_bytes + scores_bytes + 2048 * 32 * 4),
+    ):
+        fit_info = SimpleNamespace(
+            num_lanes=v7x.num_lanes,
+            num_sublanes=v7x.num_sublanes,
+            mxu_column_size=v7x.mxu_column_size,
+            vmem_capacity_bytes=exact + headroom,
+            sparse_core=v7x.sparse_core,
+        )
+        tight_info = SimpleNamespace(
+            num_lanes=v7x.num_lanes,
+            num_sublanes=v7x.num_sublanes,
+            mxu_column_size=v7x.mxu_column_size,
+            vmem_capacity_bytes=exact + headroom - 1,
+            sparse_core=v7x.sparse_core,
+        )
+        assert candidates.can_gather_candidate_keys(
+            block, count, width, page_size, (1024 * 66,), tokens, tpu_info=fit_info
+        )
+        assert not candidates.can_gather_candidate_keys(
+            block, count, width, page_size, (1024 * 66,), tokens, tpu_info=tight_info
+        )
+
+
+def test_gathered_mqa_logits_rejects_vmem_overflow(monkeypatch):
+    """Direct fp8_gathered_mqa_logits calls fail fast on VMEM overflow."""
+    v7x = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda: v7x)
+    # 2048 candidates, block 32 -> union capacity 131072, output_width 65536 (99+ MiB).
+    q = jax.ShapeDtypeStruct((2, 32, 128), jnp.float8_e4m3fn)
+    keys = jax.ShapeDtypeStruct(
+        (2 * (131072 // PAGE_RECORDS * PAGE_ROWS), PAGE_RECORDS), jnp.int32
+    )
+    weights = jax.ShapeDtypeStruct((2, 32), jnp.float32)
+    windows = jax.ShapeDtypeStruct((2, 4), jnp.int32)
+    offsets = jax.ShapeDtypeStruct((3,), jnp.int32)
+    with pytest.raises(ValueError, match="exceeding usable core budget"):
+        jax.eval_shape(
+            lambda q_, k_, w_, win_, off_: sparse_logits.fp8_gathered_mqa_logits(
+                q_, k_, w_, win_, query_start_loc=off_, output_width=65536
+            ),
+            q,
+            keys,
+            weights,
+            windows,
+            offsets,
+        )
+
+    # Non-resident batch (tokens=2048) fails fast at exact usable budget - 1.
+    exact_nonres = sparse_logits.gathered_mqa_vmem_bytes(32768, 16384, 2048)
+    tight_v7x = SimpleNamespace(
+        num_lanes=v7x.num_lanes,
+        num_sublanes=v7x.num_sublanes,
+        mxu_column_size=v7x.mxu_column_size,
+        vmem_capacity_bytes=exact_nonres
+        + sparse_logits._GATHERED_MQA_VMEM_HEADROOM_BYTES
+        - 1,
+    )
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda: tight_v7x)
+    q_big = jax.ShapeDtypeStruct((2048, 32, 128), jnp.float8_e4m3fn)
+    k_big = jax.ShapeDtypeStruct(
+        (1024 * (32768 // PAGE_RECORDS * PAGE_ROWS), PAGE_RECORDS), jnp.int32
+    )
+    w_big = jax.ShapeDtypeStruct((2048, 32), jnp.float32)
+    win_big = jax.ShapeDtypeStruct((2048, 4), jnp.int32)
+    off_big = jax.ShapeDtypeStruct((1025,), jnp.int32)
+    with pytest.raises(ValueError, match="exceeding usable core budget"):
+        jax.eval_shape(
+            lambda q_, k_, w_, win_, off_: sparse_logits.fp8_gathered_mqa_logits(
+                q_, k_, w_, win_, query_start_loc=off_, output_width=16384
+            ),
+            q_big,
+            k_big,
+            w_big,
+            win_big,
+            off_big,
         )
 
 

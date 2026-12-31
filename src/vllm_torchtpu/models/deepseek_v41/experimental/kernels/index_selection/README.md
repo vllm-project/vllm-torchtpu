@@ -4,9 +4,9 @@
 entry point for the DeepSeek-V4.1 packed FP8 indexer. It coordinates
 `fp8/dense_logits_v2.py` (TPU v7 paged MQA scoring), `fused_score_topk.py`
 (persistent TensorCore + SparseCore MPMD scoring, block top-k, and candidate
-publication over a bounded 512 MiB HBM ring), `streaming_topk.py` (SparseCore
-DeepSelect-style top-k fallback), and `pipeline.py` (tiled score/select
-overlapping).
+publication over a bounded 512 MiB HBM ring), `streaming_topk.py` (unordered
+SparseCore DeepSelect-style top-k with optional fused `logical_blocks`
+remapping), and `pipeline.py` (tiled score/select overlapping).
 
 For sparse candidate-reusing layers, `fp8/candidates.py` deduplicates and
 gathers each query pair's union of published candidate blocks on SparseCore
@@ -46,14 +46,14 @@ records to BF16 via `fp8_wire.dequantize_to_bf16`.
 
 - `from_scores(scores, row_lengths, *, start) -> tuple[jax.Array, jax.Array | None]`
   - Called only on the serial fallback path (`not stream_select`).
-  - `scores`: `float32[tile_rows, width]` from `fp8_paged_mqa_logits(..., visible_only=True)` (visible tokens `[0, row_lengths[i])` scored, others `-inf`).
+  - `scores`: `float32[tile_rows, width]` from `fp8_paged_mqa_logits(..., visible_only=True)`. Only columns in `[0, row_lengths[i])` are written (invalid page holes inside that prefix are `-inf`); tail writes at or beyond `row_lengths[i]` are skipped and are **not** guaranteed to be `-inf`. `from_scores` must ignore all columns `>= row_lengths[i]`.
   - `row_lengths`: `int32[tile_rows]` clipped to `[0, width]` with invalid-request rows set to `0`.
   - `start`: starting query row index of the tile in the padded batch.
   - Returns `(indices, published)` where `indices` has shape `[tile_rows, min(topk, width)]` (`int32`, `-1` for padding) and `published` has shape `[tile_rows, blocks.count]` (`int32`, `-1` for padding) when `blocks is not None`, or `None` otherwise. `select_topk_indices` does not run `finalize` on this path, so `from_scores` owns short-row and invalid-row handling.
 
 - `blocks: TileBlocks(count, block_size, publish)` and `blocks.publish(scores, row_lengths, count, block_size, unordered, *, scheduling_group_id=None) -> jax.Array`
   - Called on both the pipelined and serial `streaming_topk` fallback paths (whenever `stream_select` is true outside `fused_score_topk`); the fused TC+SC path publishes candidate blocks inside SparseCore without invoking `blocks.publish`.
-  - `scores`: `float32[tile_rows, capacity]` (`visible_only=True`).
+  - `scores`: `float32[tile_rows, capacity]` from `fp8_paged_mqa_logits(..., visible_only=True)`. Tail writes past `row_lengths[i]` are skipped and are **not** guaranteed to be `-inf`; `blocks.publish` must ignore all columns `>= row_lengths[i]` (invalid page holes within `[0, row_lengths[i])` are `-inf`).
   - `row_lengths`: `int32[tile_rows]` clipped to `[0, width]`, `0` for invalid requests.
   - `count`, `block_size`, `unordered`: `blocks.count`, `blocks.block_size`, and the caller's `unordered` flag.
   - `scheduling_group_id`: optional group ID shared with the tile's `streaming_topk` call and the next tile's score call so XLA overlaps TC and SC.

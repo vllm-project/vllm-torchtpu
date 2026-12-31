@@ -64,7 +64,6 @@ BF16_HIGH_MASK = (UINT32_MAX << BF16_BITS) & UINT32_MAX
 class _Selection(NamedTuple):
     count: jax.Array
     threshold: jax.Array
-    threshold_id: jax.Array
     have_threshold: jax.Array
     boundary_ties: jax.Array
 
@@ -169,12 +168,12 @@ def streaming_topk(
     block_size: int = 8192,
     reconstruct_threshold: int = 8192,
     exclude_neg_inf: bool = False,
-    unordered: bool = False,
+    unordered: bool = True,
     logical_blocks: jax.Array | None = None,
     start_request: jax.Array | None = None,
     scheduling_group_id: int | None = None,
 ) -> jax.Array:
-    """Return exact Top-K token IDs for each score row.
+    """Return exact unordered Top-K token IDs for each score row.
 
     Args:
         scores: Float32 [rows, N], request-major; NaNs are unsupported.
@@ -184,11 +183,11 @@ def streaming_topk(
         block_size: Scores per streaming scan block, not candidate block size.
         reconstruct_threshold: Candidate count beyond k that triggers compaction.
         exclude_neg_inf: Exclude negative infinity from selection.
-        unordered: Allow arbitrary output order and equal-score winners.
-            Otherwise, IDs are ascending and ties prefer smaller logical IDs.
+        unordered: Must be True; outputs are returned in arbitrary order and
+            equal-score boundary ties may pick arbitrary winners.
         logical_blocks: Optional int32 [all_requests, blocks] mapping compact
-            blocks to logical blocks; blocks must divide N. IDs must increase
-            unless unordered=True; padded blocks must have ineligible scores.
+            blocks to logical blocks; blocks must divide N. Padded blocks must
+            have ineligible scores.
         start_request: Optional scalar request offset in logical_blocks; default 0.
         scheduling_group_id: Optional XLA scheduling-group ID.
 
@@ -196,6 +195,8 @@ def streaming_topk(
         Int32 [rows, k] token IDs, padded with -1. IDs are score-column indices
         unless logical_blocks supplies a logical token mapping.
     """
+    if not unordered:
+        raise NotImplementedError("streaming_topk only supports unordered=True")
     if scores.ndim != 2 or scores.dtype != jnp.float32:
         raise ValueError("scores must be a rank-2 float32 array")
     batch_size, width = scores.shape
@@ -288,11 +289,10 @@ def streaming_topk(
         _,
     ) = sizes
     histogram_size = RADIX_BUCKETS
-    id_digits = max(1, pl.cdiv((valid_width - 1).bit_length(), RADIX_BITS))
     score_bytes, id_bytes = scores.dtype.itemsize, jnp.dtype(jnp.int32).itemsize
     candidate_bytes = score_bytes * capacity + id_bytes * id_capacity
     # A second candidate bank removes compaction's read/write alias. Keep the
-    # ordered in-place path when the caller's capacity exhausts VMEM.
+    # sequential in-place path when the caller's capacity exhausts VMEM.
     candidate_buffers = (
         2
         if resident_bytes + candidate_bytes + score_bytes * block_size
@@ -375,96 +375,8 @@ def streaming_topk(
             def clear(i):
                 histogram[pl.ds(i, lanes)] = jnp.zeros(lanes, jnp.int32)
 
-        def sort_selected_radix():
-            # Reuse selection scratch. Stable byte passes keep padding behind
-            # valid IDs even when their low bytes coincide with the sentinel.
-
-            def sort_digit(digit):
-                clear_histogram()
-
-                @plsc.parallel_loop(0, k, lanes, unroll=loop_unroll)
-                def count_keys(i):
-                    bits = candidate_ids[pl.ds(i, lanes)].astype(jnp.uint32)
-                    digits = (
-                        bits >> digit * RADIX_BITS & jnp.uint32(RADIX_MASK)
-                    ).astype(jnp.int32)
-                    counts, last = plsc.scan_count(digits)
-                    plsc.addupdate_scatter(histogram, [digits], counts, mask=last)
-
-                @plsc.parallel_loop(
-                    0,
-                    histogram_size,
-                    lanes,
-                    carry=jnp.asarray(0, jnp.int32),
-                    unroll=loop_unroll,
-                )
-                def prefix(i, total):
-                    counts = histogram[pl.ds(i, lanes)]
-                    cumulative = jnp.cumsum(counts)
-                    histogram[pl.ds(i, lanes)] = total + cumulative - counts
-                    return total + cumulative[-1]
-
-                def scatter(vector, carry):
-                    i = vector * lanes
-                    ids = candidate_ids[pl.ds(i, lanes)]
-                    digits = (
-                        ids.astype(jnp.uint32) >> digit * RADIX_BITS
-                        & jnp.uint32(RADIX_MASK)
-                    ).astype(jnp.int32)
-                    counts, last = plsc.scan_count(digits)
-                    positions = plsc.load_gather(histogram, [digits]) + counts - 1
-                    plsc.store_scatter(selected_ids, [positions], ids)
-                    plsc.addupdate_scatter(histogram, [digits], counts, mask=last)
-                    return carry
-
-                jax.lax.fori_loop(0, k // lanes, scatter, ())
-
-                @plsc.parallel_loop(0, k, lanes, unroll=loop_unroll)
-                def copy_sorted(i):
-                    candidate_ids[pl.ds(i, lanes)] = selected_ids[pl.ds(i, lanes)]
-
-            for digit in range(id_digits):
-                sort_digit(digit)
-
-        def sort_selected():
-            if not config.bitonic_ids:
-                sort_selected_radix()
-                return
-            vectors = k // lanes
-            # Unsigned -1 sorts behind valid IDs. Alternate vector directions
-            # to form bitonic runs, then merge across vectors before sorting
-            # each vector with the native SparseCore instruction.
-            for stage in range(vectors.bit_length()):
-                span = 1 << stage
-                for bit in reversed(range(stage)):
-                    distance = 1 << bit
-                    for group in range(vectors):
-                        partner = group ^ distance
-                        if partner <= group:
-                            continue
-                        left = candidate_ids[pl.ds(group * lanes, lanes)].view(
-                            jnp.uint32
-                        )
-                        right = candidate_ids[pl.ds(partner * lanes, lanes)].view(
-                            jnp.uint32
-                        )
-                        low, high = jnp.minimum(left, right), jnp.maximum(left, right)
-                        descending = bool(group & span)
-                        candidate_ids[pl.ds(group * lanes, lanes)] = (
-                            high if descending else low
-                        ).view(jnp.int32)
-                        candidate_ids[pl.ds(partner * lanes, lanes)] = (
-                            low if descending else high
-                        ).view(jnp.int32)
-                for group in range(vectors):
-                    ids = candidate_ids[pl.ds(group * lanes, lanes)].view(jnp.uint32)
-                    ordered, _ = plsc.sort_key_val(
-                        ids, ids, descending=bool(group & span)
-                    )
-                    candidate_ids[pl.ds(group * lanes, lanes)] = ordered.view(jnp.int32)
-
         def compact(num_candidates):
-            """Select by exact score bits, optionally breaking ties by index."""
+            """Select by exact score bits."""
 
             @plsc.parallel_loop(0, k, lanes, unroll=loop_unroll)
             def clear_selected(i):
@@ -475,7 +387,7 @@ def streaming_topk(
                 digit, remaining, found, bank = state
                 return (digit >= 0) & (remaining > k - found)
 
-            def radix_pass(state, *, by_id):
+            def radix_pass(state):
                 digit, remaining, found, bank = state
                 limit = pl.cdiv(remaining, lanes) * lanes
 
@@ -498,11 +410,7 @@ def streaming_topk(
 
                 @plsc.parallel_loop(0, limit, lanes, unroll=loop_unroll)
                 def fill_histogram(i):
-                    bits = (
-                        ~source_ids[pl.ds(i, lanes)].astype(jnp.uint32)
-                        if by_id
-                        else _ordered_bits(source_keys[pl.ds(i, lanes)])
-                    )
+                    bits = _ordered_bits(source_keys[pl.ds(i, lanes)])
                     digits = digits_for(bits)
                     valid = i + lane_ids < remaining
                     counts, mask = plsc.scan_count(digits, mask=valid)
@@ -526,8 +434,7 @@ def streaming_topk(
                     survivors, outputs = carry
                     keys = source_keys[pl.ds(i, lanes)]
                     ids = source_ids[pl.ds(i, lanes)]
-                    bits = ~ids.astype(jnp.uint32) if by_id else _ordered_bits(keys)
-                    digits = digits_for(bits)
+                    digits = digits_for(_ordered_bits(keys))
                     valid = i + lane_ids < remaining
                     accept = valid & (digits > pivot)
                     survive = valid & (digits == pivot)
@@ -564,7 +471,7 @@ def streaming_topk(
 
             _, remaining, found, bank = jax.lax.while_loop(
                 cond,
-                functools.partial(radix_pass, by_id=False),
+                radix_pass,
                 (
                     jnp.int32(FP32_BITS // RADIX_BITS - 1),
                     num_candidates,
@@ -573,12 +480,6 @@ def streaming_topk(
                 ),
             )
             score_ties = remaining > k - found
-            if not unordered:
-                _, remaining, found, bank = jax.lax.while_loop(
-                    cond,
-                    functools.partial(radix_pass, by_id=True),
-                    (jnp.int32(id_digits - 1), remaining, found, bank),
-                )
             needed = jnp.minimum(remaining, k - found)
 
             @plsc.parallel_loop(
@@ -597,48 +498,23 @@ def streaming_topk(
                     mask=mask,
                 )
 
-            initial = (
-                jnp.full(lanes, jnp.uint32(UINT32_MAX)),
-                jnp.full(lanes, -1, jnp.int32),
-                jnp.zeros(lanes, jnp.int32),
-            )
+            initial = jnp.full(lanes, jnp.uint32(UINT32_MAX))
 
             @plsc.parallel_loop(0, k, lanes, carry=initial, unroll=loop_unroll)
-            def retain_topk(i, carry):
-                minimum, last_id, multiplicity = carry
+            def retain_topk(i, minimum):
                 keys = selected[pl.ds(i, lanes)]
                 ids = selected_ids[pl.ds(i, lanes)]
                 candidates[pl.ds(i, lanes)] = keys
                 candidate_ids[pl.ds(i, lanes)] = ids
                 bits = jnp.where(ids >= 0, _ordered_bits(keys), jnp.uint32(UINT32_MAX))
-                if not unordered:
-                    last_id = jnp.where(
-                        bits < minimum,
-                        ids,
-                        jnp.where(bits == minimum, jnp.maximum(last_id, ids), last_id),
-                    )
-                    multiplicity = jnp.where(
-                        bits < minimum,
-                        1,
-                        multiplicity + (bits == minimum).astype(jnp.int32),
-                    )
-                return (jnp.minimum(minimum, bits), last_id, multiplicity)
+                return jnp.minimum(minimum, bits)
 
-            minimum, last_id, multiplicity = retain_topk
-            threshold = jnp.min(minimum)
-            threshold_id = jnp.int32(-1)
-            boundary_ties = score_ties
-            if not unordered:
-                threshold_id = jnp.max(jnp.where(minimum == threshold, last_id, -1))
-                boundary_ties |= (
-                    jnp.sum(jnp.where(minimum == threshold, multiplicity, 0)) > 1
-                )
+            threshold = jnp.min(retain_topk)
             return _Selection(
                 jnp.minimum(num_candidates, k),
                 threshold,
-                threshold_id,
                 num_candidates >= k,
-                boundary_ties,
+                score_ties,
             )
 
         def lookup(position):
@@ -743,9 +619,7 @@ def streaming_topk(
 
                 def scan_chunk(visit, selection: _Selection):
                     chunk = block_size // chunk_size - 1 - visit
-                    count, threshold, threshold_id, have_threshold, boundary_ties = (
-                        selection
-                    )
+                    count, threshold, have_threshold, boundary_ties = selection
                     offset = block_id * block_size + chunk * chunk_size
                     cutoff_raw = jnp.where(
                         threshold >= jnp.uint32(FP32_SIGN_BIT),
@@ -846,17 +720,9 @@ def streaming_topk(
                                         lanes, cutoff_raw, jnp.uint32
                                     ).view(jnp.float32)
                                     accept = keys > cutoff
-                                    if not unordered:
-                                        accept |= (keys == cutoff) & (
-                                            ids < threshold_id
-                                        )
                                 else:
                                     bits = _ordered_bits(keys)
                                     accept = bits > threshold
-                                    if not unordered:
-                                        accept |= (bits == threshold) & (
-                                            ids < threshold_id
-                                        )
                                 if not full_block:
                                     accept = accept & (ids < length)
                                 store_candidates(count, keys, ids, accept)
@@ -954,7 +820,6 @@ def streaming_topk(
                 lambda: _Selection(
                     jnp.int32(0),
                     initial_threshold,
-                    jnp.int32(-1),
                     jnp.bool_(False),
                     jnp.bool_(False),
                 ),
@@ -967,8 +832,6 @@ def streaming_topk(
                     logical_blocks_ref.at[request_start + row // queries], mapping, sem
                 )
                 copy.start()
-                if not unordered:
-                    sort_selected()
                 copy.wait()
 
                 @plsc.parallel_loop(0, k, lanes, unroll=loop_unroll)
@@ -980,8 +843,7 @@ def streaming_topk(
                     )
                     logical = blocks * records_per_block + slots % records_per_block
                     candidate_ids[pl.ds(i, lanes)] = jnp.where(slots >= 0, logical, -1)
-            elif not unordered:
-                sort_selected()
+
             push = pltpu.make_async_copy(
                 candidate_ids.at[:output_width],
                 out_indices_ref.at[row],

@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Full-row prefill streaming top-k: stable ties and finite padding contract."""
+"""Full-row prefill unordered streaming top-k and finite padding contract."""
 
 import jax
 import jax.numpy as jnp
@@ -61,7 +61,7 @@ def test_streaming_topk_config_matches_v7_capacities_and_warns_on_miss(monkeypat
     monkeypatch.setattr(_streaming_topk_mod, "logger", _FakeLogger())
     assert _streaming_topk_mod._lookup_config(
         7, 50176, 512, warn=True
-    ) == StreamingTopKConfig(4, 8, True)
+    ) == StreamingTopKConfig(4, 8)
     assert warnings == []
 
     assert (
@@ -137,10 +137,20 @@ def test_streaming_topk_tags_kernel_before_slice(monkeypatch):
     assert tagged_shapes == [((4, 128), 42)]
 
 
+def test_streaming_topk_rejects_ordered_mode():
+    """Ordered mode has no production callers and fails fast."""
+    with pytest.raises(NotImplementedError, match="unordered=True"):
+        streaming_topk(
+            jnp.zeros((2, 128), jnp.float32),
+            k=16,
+            unordered=False,
+        )
+
+
 @pytest.mark.tpu_test
 @pytest.mark.parametrize("block,threshold", [(8192, 8192), (16384, 32768)])
 @pytest.mark.parametrize("width", [16384, 25600, 50176])
-@pytest.mark.parametrize("unordered,exclude_neg_inf", [(False, False), (True, True)])
+@pytest.mark.parametrize("exclude_neg_inf", [False, True])
 @pytest.mark.parametrize(
     "distribution",
     [
@@ -154,7 +164,7 @@ def test_streaming_topk_tags_kernel_before_slice(monkeypatch):
     ],
 )
 def test_streaming_topk_contract(
-    block, threshold, width, unordered, exclude_neg_inf, distribution
+    block, threshold, width, exclude_neg_inf, distribution
 ):
     if jax.default_backend() != "tpu":
         pytest.skip("SparseCore selection requires TPU")
@@ -187,7 +197,7 @@ def test_streaming_topk_contract(
             block_size=block,
             reconstruct_threshold=threshold,
             exclude_neg_inf=exclude_neg_inf,
-            unordered=unordered,
+            unordered=True,
         )
     )
     for row, length in enumerate(lengths):
@@ -195,31 +205,31 @@ def test_streaming_topk_contract(
         valid_ids = raw_ids[raw_ids >= 0]
         if exclude_neg_inf:
             assert np.all(scores[row, valid_ids] > -np.inf)
-        ids = valid_ids[scores[row, valid_ids] > -np.inf]
-        eligible = np.flatnonzero((np.arange(width) < length) & (scores[row] > -np.inf))
+            eligible = np.flatnonzero(
+                (np.arange(width) < length) & (scores[row] > -np.inf)
+            )
+        else:
+            eligible = np.flatnonzero(np.arange(width) < length)
+        ids = valid_ids
         bits = scores[row, eligible].view(np.uint32)
         keys = bits ^ np.where(bits >> 31, np.uint32(0xFFFFFFFF), np.uint32(0x80000000))
         order = np.lexsort((eligible, ~keys))[:512]
         assert np.unique(ids).size == ids.size
-        if unordered:
-            assert np.all(ids < min(length, width))
-            got_bits = scores[row, ids].view(np.uint32)
-            got_keys = got_bits ^ np.where(
-                got_bits >> 31, np.uint32(0xFFFFFFFF), np.uint32(0x80000000)
-            )
-            np.testing.assert_array_equal(np.sort(got_keys), np.sort(keys[order]))
-        else:
-            np.testing.assert_array_equal(ids, np.sort(eligible[order]))
+        assert np.all(ids < min(length, width))
+        got_bits = scores[row, ids].view(np.uint32)
+        got_keys = got_bits ^ np.where(
+            got_bits >> 31, np.uint32(0xFFFFFFFF), np.uint32(0x80000000)
+        )
+        np.testing.assert_array_equal(np.sort(got_keys), np.sort(keys[order]))
 
 
 @pytest.mark.tpu_test
-@pytest.mark.parametrize("unordered", [False, True])
-def test_streaming_topk_multi_row_per_subcore(unordered):
+def test_streaming_topk_multi_row_per_subcore():
     """96 rows (3 rows/subcore on v7x) at width 4096 exercise VMEM->HBM push wait."""
     if jax.default_backend() != "tpu":
         pytest.skip("SparseCore selection requires TPU")
     rows, width, k = 96, 4096, 512
-    rng = np.random.default_rng(29 + int(unordered))
+    rng = np.random.default_rng(30)
     scores = rng.normal(size=(rows, width)).astype(np.float32)
     lengths = np.resize(
         np.array([0, 1, 17, 511, 512, 513, 1024, 2049, 4095, width], np.int32), rows
@@ -230,7 +240,7 @@ def test_streaming_topk_multi_row_per_subcore(unordered):
             valid_lengths=jnp.asarray(lengths),
             k=k,
             exclude_neg_inf=True,
-            unordered=unordered,
+            unordered=True,
         )
     )
     for row, length in enumerate(lengths):
@@ -241,15 +251,12 @@ def test_streaming_topk_multi_row_per_subcore(unordered):
         keys = bits ^ np.where(bits >> 31, np.uint32(0xFFFFFFFF), np.uint32(0x80000000))
         order = np.lexsort((eligible, ~keys))[:k]
         assert np.unique(valid_ids).size == valid_ids.size
-        if unordered:
-            assert np.all(valid_ids < min(length, width))
-            got_bits = scores[row, valid_ids].view(np.uint32)
-            got_keys = got_bits ^ np.where(
-                got_bits >> 31, np.uint32(0xFFFFFFFF), np.uint32(0x80000000)
-            )
-            np.testing.assert_array_equal(np.sort(got_keys), np.sort(keys[order]))
-        else:
-            np.testing.assert_array_equal(valid_ids, np.sort(eligible[order]))
+        assert np.all(valid_ids < min(length, width))
+        got_bits = scores[row, valid_ids].view(np.uint32)
+        got_keys = got_bits ^ np.where(
+            got_bits >> 31, np.uint32(0xFFFFFFFF), np.uint32(0x80000000)
+        )
+        np.testing.assert_array_equal(np.sort(got_keys), np.sort(keys[order]))
 
 
 @pytest.mark.tpu_test
@@ -262,17 +269,18 @@ def test_streaming_logical_blocks_with_request_offset():
     scores = jnp.broadcast_to(
         jnp.arange(width, dtype=jnp.float32), (lengths.size, width)
     )
-    result = streaming_topk(
-        scores,
-        valid_lengths=jnp.asarray(lengths),
-        k=k,
-        logical_blocks=jnp.asarray(mapping),
-        start_request=jnp.int32(1),
+    actual = np.asarray(
+        streaming_topk(
+            scores,
+            valid_lengths=jnp.asarray(lengths),
+            k=k,
+            logical_blocks=jnp.asarray(mapping),
+            start_request=jnp.int32(1),
+        )
     )
-    expected = np.full((lengths.size, k), -1, np.int32)
     for row, count in enumerate(lengths.flat):
         slots = np.arange(max(0, count - k), count)
-        expected[row, : len(slots)] = (
-            mapping[1 + row // 2, slots // block] * block + slots % block
-        )
-    np.testing.assert_array_equal(result, expected)
+        expected = mapping[1 + row // 2, slots // block] * block + slots % block
+        valid = actual[row, actual[row] >= 0]
+        np.testing.assert_array_equal(np.sort(valid), np.sort(expected))
+        assert np.sum(actual[row] == -1) == k - len(expected)
