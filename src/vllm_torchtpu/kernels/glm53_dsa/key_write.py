@@ -336,9 +336,11 @@ def _key_write_kernel(
     def decode_step(ends, num_alone):
         num_done = ends[-1]
 
+        # Row t's page is pages_ref[t].
         def row_page_copy(c, *, write: bool):
-            hbm = aux_ref.at[block_ref[done_ref[c]], pl.ds(0, rows)]
-            vmem = pages_ref.at[c, pl.ds(0, rows)]
+            t = done_ref[c]
+            hbm = aux_ref.at[block_ref[t], pl.ds(0, rows)]
+            vmem = pages_ref.at[t, pl.ds(0, rows)]
             src, dst = (vmem, hbm) if write else (hbm, vmem)
             return pltpu.make_async_copy(src, dst, sem_write if write else sem_read)
 
@@ -373,13 +375,24 @@ def _key_write_kernel(
 
         wait_all(num_done, page, sem_read, decode_rows)
 
-        def ring_rows(c):
-            """Row t's earlier pool tokens, to rows ``kp * t + j``."""
-            t = done_ref[c]
-            first = ring0 + jax.lax.rem(pos_ref[t] - (kp - 1), rs)
-            row_raw_ref[pl.ds(kp * t, kp - 1)] = pages_ref[c, pl.ds(first, kp - 1)]
+        if rs == kp:
+            # A completing row's earlier pool tokens are its ring entries
+            # 0 .. kp - 2: slot j of a tile is one row of each row's page.
+            def ring_slot(i, j):
+                tile_rows = min(_TILE, decode_rows - i * _TILE)
+                return pages_ref[pl.ds(i * _TILE, tile_rows), ring0 + j, :]
+        else:
 
-        for_each(num_done, ring_rows)
+            def ring_rows(c):
+                """Row t's earlier pool tokens, to rows ``kp * t + j``."""
+                t = done_ref[c]
+                first = ring0 + jax.lax.rem(pos_ref[t] - (kp - 1), rs)
+                row_raw_ref[pl.ds(kp * t, kp - 1)] = pages_ref[t, pl.ds(first, kp - 1)]
+
+            for_each(num_done, ring_rows)
+
+            def ring_slot(i, j):
+                return row_raw_ref[pl.ds(kp * i * _TILE + j, _TILE, stride=kp)]
 
         def merge_rows(lo, hi, base):
             """Records of completions [lo, hi) of the tile at row ``base``, a
@@ -398,10 +411,10 @@ def _key_write_kernel(
                     pltpu.roll(words, (r % _LANES - t + base) % _LANES, 1)
                     for r, t in zip(recs, ts)
                 ]
-                for c, t, p, r, m in zip(done, ts, ps, recs, moved):
-                    merge(c, r // _LANES, m[:_FIELDS], lane == r % _LANES)
+                for t, p, r, m in zip(ts, ps, recs, moved):
+                    merge(t, r // _LANES, m[:_FIELDS], lane == r % _LANES)
                     entry = ring0 + jax.lax.rem(p, rs)
-                    pages_ref[c, pl.ds(entry, 1)] = stage_w_ref[pl.ds(t, 1)]
+                    pages_ref[t, pl.ds(entry, 1)] = stage_w_ref[pl.ds(t, 1)]
                 for u, c in enumerate(done):
                     pl.when(first + u < hi)(
                         lambda: row_page_copy(c, write=True).start()
@@ -419,11 +432,10 @@ def _key_write_kernel(
                 slot_k_ref[kp - 1] = kf_ref[here]
                 slot_g_ref[kp - 1] = gf_ref[here]
                 for j in range(kp - 1):
-                    ring_k, ring_g = _ring_to_rows(
-                        row_raw_ref[pl.ds(kp * i * _TILE + j, _TILE, stride=kp)]
-                    )
-                    slot_k_ref[j] = ring_k
-                    slot_g_ref[j] = ring_g
+                    raw = ring_slot(i, j)
+                    ring_k, ring_g = _ring_to_rows(raw)
+                    slot_k_ref[j, pl.ds(0, raw.shape[0])] = ring_k
+                    slot_g_ref[j, pl.ds(0, raw.shape[0])] = ring_g
                 compute_words()
                 merge_rows(lo, ends[i], i * _TILE)
 
@@ -843,7 +855,9 @@ def _plan(
     flags = padded if rowwise else _SUBLANES
     # A decode step (one row per request) has at most num_seqs rows.
     decode_tiles = -(-min(tokens, num_seqs) // _TILE) if decode else 0
-    decode_rows = max(decode_tiles * _TILE, _SUBLANES)
+    decode_slots = max(decode_tiles * _TILE, _SUBLANES)
+    # Ring rows gathered per completing row (decode, ring deeper than a pool).
+    raw_rows = kp * decode_slots if layout.ring_size > kp else _SUBLANES
     # Steps no longer than the request cap (decode, short mixed steps) take k
     # and gate in VMEM; longer ones copy them in behind the segment walk.
     keys_in_vmem = tokens <= num_seqs
@@ -865,7 +879,7 @@ def _plan(
         ((staged, _LANES), f32),  # staged k
         ((staged, _LANES), f32),  # staged gate
         ((staged, _LANES), u32),  # ring words
-        ((kp * decode_rows, _LANES), u32),  # decode ring rows
+        ((raw_rows, _LANES), u32),  # decode ring rows
     ]
     smem = [
         (7, segments),
@@ -873,7 +887,7 @@ def _plan(
         (3, _TILE),
         (3, stage_slots),
         (stage_slots + 1,),
-        *[(decode_rows,)] * 4,  # decode lists: done; alone, its block and row
+        *[(decode_slots,)] * 4,  # decode lists: done; alone, its block and row
     ]
     return _Plan(segments, rowwise, pad, decode_tiles, keys_in_vmem, vmem, smem)
 
