@@ -13,42 +13,19 @@
 # limitations under the License.
 """Dynamic claim-based peer replay scheduling."""
 
-import contextlib
 import itertools
 import os
-import shutil
-import time
 from collections.abc import Callable
 from typing import Any
 
 from vllm_torchtpu import envs
-from vllm_torchtpu.compilation import tpu_compiler
+from vllm_torchtpu.compilation import graph_fingerprint, peer_artifacts
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner.utils import get_peer_replay_run_id
 
 logger = init_logger(__name__)
 
 _claim_call_counter = itertools.count(1)
-_pruned_claims_roots: set[str] = set()
-_STALE_CLAIM_AGE_S = 86400.0
-
-
-def _prune_old_claims(claims_root: str) -> None:
-    """Best-effort removal of claim directories from runs older than a day."""
-    cutoff = time.time() - _STALE_CLAIM_AGE_S
-    with contextlib.suppress(OSError):
-        for entry in os.scandir(claims_root):
-            if entry.is_dir(follow_symlinks=False):
-                with contextlib.suppress(OSError):
-                    if entry.stat(follow_symlinks=False).st_mtime < cutoff:
-                        shutil.rmtree(entry.path, ignore_errors=True)
-
-
-def _prune_once(claims_root: str) -> None:
-    """Prune stale claim runs under `claims_root` at most once per process."""
-    if claims_root not in _pruned_claims_roots:
-        _pruned_claims_roots.add(claims_root)
-        _prune_old_claims(claims_root)
 
 
 def _build_claim_dirs(
@@ -74,8 +51,8 @@ def _build_claim_dirs(
         if bid in claim_dirs:
             continue
         compiler = backend.vllm_backend.compiler_manager.compiler
-        parsed = tpu_compiler.TpuCompilerAdaptor.parse_cache_dir(compiler.cache_dir)
-        fingerprint = tpu_compiler._graph_fingerprint(backend.graph)
+        parsed = peer_artifacts.parse_cache_dir(compiler.cache_dir)
+        fingerprint = graph_fingerprint._graph_fingerprint(backend.graph)
         if parsed is None or fingerprint is None:
             logger.warning_once(
                 "[peer_replay] Falling back to rotated precompile: "
@@ -85,7 +62,7 @@ def _build_claim_dirs(
         cache_hash_dir, rank_dir, prefix = parsed
         own_rank_dirs[bid] = rank_dir
         claims_root = os.path.join(cache_hash_dir, "peer_claims")
-        _prune_once(claims_root)
+        peer_artifacts._prune_once(claims_root)
         cdir = os.path.join(
             claims_root,
             run_id,
@@ -105,52 +82,6 @@ def _build_claim_dirs(
             return None
         claim_dirs[bid] = cdir
     return claim_dirs, own_rank_dirs
-
-
-def _try_claim(path: str, owner_dir: str) -> bool | None:
-    """Atomically claim `path` for `owner_dir` via O_EXCL.
-
-    Returns True if claimed, False if already claimed by a peer, or None if
-    writing the claim failed with OSError.
-    """
-    try:
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, mode=0o644)
-    except FileExistsError:
-        return False
-    except OSError as e:
-        logger.warning_once(
-            "[peer_replay] Falling back to rotated precompile: "
-            "cannot write claim %s: %s",
-            path,
-            e,
-        )
-        return None
-    try:
-        with os.fdopen(fd, "w") as f:
-            f.write(owner_dir)
-    except OSError as e:
-        logger.warning_once(
-            "[peer_replay] Falling back to rotated precompile: "
-            "cannot write claim %s: %s",
-            path,
-            e,
-        )
-        return None
-    return True
-
-
-def _read_claim_owner(path: str) -> str:
-    """Read the claiming rank dir name from `path`, polling briefly for the writer."""
-    for _ in range(50):
-        try:
-            with open(path) as f:
-                owner = f.read().strip()
-        except OSError:
-            owner = ""
-        if owner:
-            return owner
-        time.sleep(0.1)
-    return ""
 
 
 def compile_claimed(
@@ -189,7 +120,7 @@ def compile_claimed(
         if entry.compiled:
             continue
         owner_dir = own_rank_dirs[id(backend)]
-        claimed = _try_claim(claim_path(backend, entry), owner_dir)
+        claimed = peer_artifacts._try_claim(claim_path(backend, entry), owner_dir)
         if claimed is None:
             return False
         if claimed:
@@ -207,10 +138,10 @@ def compile_claimed(
     for backend, entry in wait_order:
         if entry.compiled:
             continue
-        owner = _read_claim_owner(claim_path(backend, entry))
+        owner = peer_artifacts._read_claim_owner(claim_path(backend, entry))
         allowed = {owner} if owner else None
         wait = wait_s if owner else 0.0
-        with tpu_compiler.wait_for_peer_artifact(wait, allowed_dirs=allowed):
+        with peer_artifacts.wait_for_peer_artifact(wait, allowed_dirs=allowed):
             compile_entry(backend, entry)
 
     logger.info(

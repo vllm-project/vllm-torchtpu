@@ -917,6 +917,70 @@ class TestTpuPlatform:
         else:
             TpuPlatform.check_and_update_config(vllm_config)
 
+    @pytest.mark.parametrize(
+        "custom,layout,refused",
+        [
+            (True, "HND", set()),
+            (True, "NHD", {"HND KV cache pages"}),
+            (False, "NHD", {"the batched RPA attention backend", "HND KV cache pages"}),
+        ],
+    )
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_kv_page_runs_check_the_resolved_backend_and_layout(
+        self,
+        mock_prepare_env,
+        mock_apply_patches,
+        vllm_config,
+        monkeypatch,
+        custom,
+        layout,
+        refused,
+    ):
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        # A stub provider: a model directory that turns the feature on.
+        features = tpu_platform.model_features.SharedFeatures(
+            batched_rpa_kv_page_runs=True
+        )
+        monkeypatch.setattr(tpu_platform.model_features, "current", lambda: features)
+        monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", layout)
+        monkeypatch.delenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", raising=False)
+        if custom:
+            vllm_config.attention_config.backend = AttentionBackendEnum.CUSTOM
+        vllm_config.model_config.get_head_size = lambda: 128
+        vllm_config.model_config.architecture = "LlamaForCausalLM"
+
+        with pytest.raises(NotImplementedError, match="kv_page_runs shared") as err:
+            TpuPlatform.check_and_update_config(vllm_config)
+        # An attention-only model keeps per-layer KV caches, so the unified
+        # layout is always among the refusals; the others follow the resolved
+        # backend and layout.
+        message = str(err.value)
+        assert "the unified KV layout" in message
+        for need in ("the batched RPA attention backend", "HND KV cache pages"):
+            assert (need in message) is (need in refused)
+
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_kv_page_runs_are_not_checked_without_the_feature(
+        self, mock_prepare_env, mock_apply_patches, vllm_config, monkeypatch
+    ):
+        """With the shared features at their defaults, a layout the page runs
+        refuse (NHD pages, the plain RPA backend, no unified pool) starts."""
+        features = tpu_platform.model_features.SharedFeatures()
+        monkeypatch.setattr(tpu_platform.model_features, "current", lambda: features)
+        monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", "NHD")
+        monkeypatch.delenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", raising=False)
+        vllm_config.model_config.get_head_size = lambda: 128
+        vllm_config.model_config.architecture = "LlamaForCausalLM"
+
+        TpuPlatform.check_and_update_config(vllm_config)
+
     @pytest.mark.parametrize("batched_rpa", [True, False])
     @patch("vllm_torchtpu.patch_registry.apply")
     @patch(
@@ -3276,3 +3340,39 @@ def test_default_runai_streamer_memory_limit_survives_dp_collapse_reentry(
     with _device_left_unset():
         TpuPlatform.check_and_update_config(vllm_config)
     assert vllm_config.additional_config == {TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY: 5 << 30}
+
+
+def test_get_device_name_returns_empty_string_when_torchtpu_returns_none(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """CPU-only runs may see torch.tpu.get_device_name() return None."""
+    import sys
+    import types
+
+    fake_tpu = types.ModuleType("torch.tpu")
+    fake_tpu.get_device_name = lambda: None  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "torch.tpu", fake_tpu)
+    monkeypatch.setattr(torch, "tpu", fake_tpu, raising=False)
+
+    assert TpuPlatform.get_device_name() == ""
+    assert TpuPlatform.fp8_dtype() == torch.float8_e4m3fn
+
+
+def _assert_hardware_queries_keep_runtime_uninitialized() -> None:
+    import torch
+    from torch.tpu import is_initialized
+
+    from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+
+    name = TpuPlatform.get_device_name()
+    assert isinstance(name, str) and name.lower().startswith("tpu"), name
+    assert torch.accelerator.device_count() > 0
+    assert is_initialized() is False
+
+
+@pytest.mark.tpu_test
+def test_hardware_queries_do_not_initialize_tpu_runtime():
+    """Unmocked hardware queries must return valid TPU info without starting PJRT."""
+    from tests.distributed.tpu_test_utils import run_in_isolated_process
+
+    run_in_isolated_process(_assert_hardware_queries_keep_runtime_uninitialized)

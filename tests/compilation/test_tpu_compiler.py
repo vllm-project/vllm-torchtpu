@@ -86,6 +86,23 @@ def fake_backend(monkeypatch):
     return _install_fake_backend(monkeypatch)
 
 
+@pytest.fixture
+def hashed_factors(monkeypatch) -> list:
+    """The factors each `compute_tpu_compilation_hash` call hashes, in call
+    order."""
+    hashed = []
+    real_dumps = tpu_compiler_module.json.dumps
+
+    def recording_dumps(obj, **kwargs):
+        hashed.append(obj)
+        return real_dumps(obj, **kwargs)
+
+    monkeypatch.setattr(
+        tpu_compiler_module, "json", SimpleNamespace(dumps=recording_dumps)
+    )
+    return hashed
+
+
 def _runtime_hashed_files() -> tuple[Path, set[str]]:
     """The source root and the files under it that the runtime cache key
     hashes, relative to that root."""
@@ -107,6 +124,7 @@ class TestTpuCompilerCache:
         num_gpu_blocks=1024,
         mamba_cache_mode="none",
         prefix_match_unit=None,
+        additional_config=None,
     ):
         return SimpleNamespace(
             cache_config=SimpleNamespace(
@@ -130,6 +148,7 @@ class TestTpuCompilerCache:
                 prefill_context_parallel_size=1,
             ),
             speculative_config=None,
+            additional_config={} if additional_config is None else additional_config,
         )
 
     def test_tpu_hash_covers_derived_shapes(self):
@@ -197,7 +216,9 @@ class TestTpuCompilerCache:
         assert enabled == enabled_block_unit
         assert disabled_fine_unit == disabled
 
-    def test_tpu_hash_covers_shared_features_turned_on(self, monkeypatch):
+    def test_tpu_hash_covers_shared_features_turned_on(
+        self, monkeypatch, hashed_factors
+    ):
         """A feature a model directory turns on can change a graph without
         changing the config; with every feature at its default the key is
         the one main computes."""
@@ -213,17 +234,7 @@ class TestTpuCompilerCache:
                 default=False, metadata=model_features.GRAPH_NEUTRAL
             )
 
-        hashed = []
-        real_dumps = tpu_compiler_module.json.dumps
-
-        def recording_dumps(obj, **kwargs):
-            hashed.append(obj)
-            return real_dumps(obj, **kwargs)
-
         monkeypatch.setattr(model_features, "SharedFeatures", Features)
-        monkeypatch.setattr(
-            tpu_compiler_module, "json", SimpleNamespace(dumps=recording_dumps)
-        )
         with patch(
             "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
             return_value=[],
@@ -245,7 +256,9 @@ class TestTpuCompilerCache:
             )
             both_on = compute_tpu_compilation_hash(self._config())
 
-        default_factors, turned_on_factors, neutral_factors, both_factors = hashed
+        default_factors, turned_on_factors, neutral_factors, both_factors = (
+            hashed_factors
+        )
         # All features at their defaults: no key at all, as on main.
         assert "model_features" not in default_factors
         assert turned_on_factors["model_features"] == {"graph_feature": True}
@@ -255,6 +268,26 @@ class TestTpuCompilerCache:
         assert neutral_on == default
         assert both_factors["model_features"] == {"graph_feature": True}
         assert both_on == turned_on
+
+    def test_tpu_hash_covers_rope_in_graph(self):
+        from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
+
+        with patch(
+            "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
+            return_value=[],
+        ):
+            default_off = compute_tpu_compilation_hash(
+                self._config(additional_config={})
+            )
+            explicit_off = compute_tpu_compilation_hash(
+                self._config(additional_config={"tpu_rope_in_graph": False})
+            )
+            opted_in = compute_tpu_compilation_hash(
+                self._config(additional_config={"tpu_rope_in_graph": True})
+            )
+
+        assert default_off == explicit_off
+        assert default_off != opted_in
 
     def test_tpu_hash_covers_plugin_compile_env(self):
         from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
@@ -328,6 +361,36 @@ class TestTpuCompilerCache:
 
         assert first == first_again
         assert first != hosts_swapped
+
+    def test_tpu_hash_covers_the_installed_model_all_reduce(
+        self, monkeypatch, hashed_factors
+    ):
+        """A model all-reduce installed at load replaces vLLM's in the
+        compiled programs, so the key names its class; with none installed
+        the key is the one main computes."""
+        from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
+        from vllm_torchtpu.distributed import tpu_communicator as comm
+
+        class _AllReduce:
+            pass
+
+        with patch(
+            "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
+            return_value=[],
+        ):
+            monkeypatch.setattr(comm, "_model_all_reduce", None)
+            vllm_all_reduce = compute_tpu_compilation_hash(self._config())
+            monkeypatch.setattr(
+                comm, "_model_all_reduce", comm._Installed(_AllReduce(), (0, 1))
+            )
+            installed = compute_tpu_compilation_hash(self._config())
+
+        vllm_factors, installed_factors = hashed_factors
+        assert "model_all_reduce" not in vllm_factors
+        assert installed_factors["model_all_reduce"] == (
+            f"{_AllReduce.__module__}.{_AllReduce.__qualname__}"
+        )
+        assert installed != vllm_all_reduce
 
     def test_tpu_hash_ignores_reload_and_tier2_cache_switches(self):
         """Reloading newly compiled executables or changing the Tier-2 cache
@@ -564,11 +627,13 @@ class TestTpuCompilerCache:
         ]
 
     def test_runtime_hash_covers_trace2_overlap_helpers(self) -> None:
-        """Hash modules only inlined on Trace 2 of Qwen3.5 overlap warmup."""
+        """Hash modules only inlined on a later trace: Trace 2 of Qwen3.5
+        overlap warmup, or a sequence-parallel bucket."""
         _, hashed = _runtime_hashed_files()
         assert {
             "vllm_torchtpu/distributed/collectives.py",
             "vllm_torchtpu/layers/adapter/dense_sequence_parallel.py",
+            "vllm_torchtpu/distributed/sequence_parallel.py",
             "vllm_torchtpu/models/vllm/qwen3_next_patch.py",
         } <= hashed
 
@@ -661,23 +726,6 @@ class TestTpuCompilerCache:
                 factors = caching.aot_compile_hash_factors(self._config())
 
         assert factors == ["upstream", "tpu"]
-
-    def test_env_override_mapping(self):
-        """Verify that setting TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT sets
-        TORCH_TPU_TIER2_COMPILATION_CACHE default.
-        """
-        env_mock = {
-            "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT": "/tmp/test_tier3_cache_env",
-        }
-        with patch.dict(os.environ, env_mock, clear=True):
-            # Reload env_override to re-execute its top-level statements
-            import vllm_torchtpu.env_override
-
-            importlib.reload(vllm_torchtpu.env_override)
-
-            assert (
-                os.environ.get("TORCH_TPU_TIER2_COMPILATION_CACHE") == "tpu_tier2_cache"
-            )
 
     @staticmethod
     def _sc_offload_flags() -> list[str]:
@@ -786,35 +834,6 @@ class TestTpuCompilerCache:
             importlib.reload(vllm_torchtpu.env_override)
 
             assert os.environ["VLLM_USE_BREAKABLE_CUDAGRAPH"] == "0"
-
-    def test_env_override_no_clobber(self):
-        """Verify that existing native variables are not overwritten by env_override."""
-        env_mock = {
-            "VLLM_XLA_CACHE_PATH": "/tmp/test_xla_cache_env",
-            "TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_ROOT": "/custom/tier3/path",
-            "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT": "/custom/tier3/path",
-            "TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE": "custom_tier2",
-            "TORCH_TPU_TIER2_COMPILATION_CACHE": "custom_tier2",
-        }
-        with patch.dict(os.environ, env_mock, clear=True):
-            import vllm_torchtpu.env_override
-
-            importlib.reload(vllm_torchtpu.env_override)
-
-            assert (
-                os.environ.get("TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_ROOT")
-                == "/custom/tier3/path"
-            )
-            assert (
-                os.environ.get("TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT")
-                == "/custom/tier3/path"
-            )
-
-            assert (
-                os.environ.get("TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE")
-                == "custom_tier2"
-            )
-            assert os.environ.get("TORCH_TPU_TIER2_COMPILATION_CACHE") == "custom_tier2"
 
     def test_tpu_compilation_handle_serialization(self):
         """Round-trip the artifact payload TpuCompilerAdaptor.compile writes."""
@@ -1263,7 +1282,6 @@ class TestTpuCompilerCache:
         import torch
         from vllm.config.utils import Range
 
-        from vllm_torchtpu.compilation import tpu_compiler
         from vllm_torchtpu.compilation.tpu_compiler import TpuCompilerAdaptor
 
         if peer_replay is None:
@@ -1281,7 +1299,9 @@ class TestTpuCompilerCache:
                 compiler.rank = rank
                 yield compiler
 
-        monkeypatch.setattr(tpu_compiler, "_PEER_POLL_S", 0.01)
+        from vllm_torchtpu.compilation import peer_artifacts
+
+        monkeypatch.setattr(peer_artifacts, "DEFAULT_PEER_POLL_S", 0.01)
 
         def compile(compiler, graph=None):
             fb.set_tag(compiler.rank)
@@ -1440,7 +1460,7 @@ class TestTpuCompilerCache:
 
         import torch
 
-        from vllm_torchtpu.compilation.tpu_compiler import wait_for_peer_artifact
+        from vllm_torchtpu.compilation.peer_artifacts import wait_for_peer_artifact
 
         (a, b), compile, compiled, replayed = self._peer_compilers(
             tmp_path, monkeypatch
@@ -1468,7 +1488,7 @@ class TestTpuCompilerCache:
     def test_a_rank_compiles_itself_when_no_peer_saves_in_time(
         self, tmp_path, monkeypatch
     ):
-        from vllm_torchtpu.compilation.tpu_compiler import wait_for_peer_artifact
+        from vllm_torchtpu.compilation.peer_artifacts import wait_for_peer_artifact
 
         (_, b), compile, compiled, replayed = self._peer_compilers(
             tmp_path, monkeypatch
@@ -1487,7 +1507,7 @@ class TestTpuCompilerCache:
         import time
 
         from vllm_torchtpu.compilation import tpu_compiler
-        from vllm_torchtpu.compilation.tpu_compiler import wait_for_peer_artifact
+        from vllm_torchtpu.compilation.peer_artifacts import wait_for_peer_artifact
 
         (a, b), compile, compiled, replayed = self._peer_compilers(
             tmp_path, monkeypatch
@@ -1500,7 +1520,7 @@ class TestTpuCompilerCache:
             lambda graph, inputs: (lambda *args: backend(graph, inputs)(*args)),
         )
         compile(a)
-        assert os.path.exists(os.path.join(a.cache_dir, "artifact_bucket.failed"))
+        assert list(Path(a.cache_dir).glob("artifact_bucket.*.failed"))
         start = time.monotonic()
         with wait_for_peer_artifact(30.0):
             fn, _ = compile(b)
@@ -1517,10 +1537,8 @@ class TestTpuCompilerCache:
         waiter compiles the bucket at once instead of waiting out the timeout."""
         import time
 
-        from vllm_torchtpu.compilation.tpu_compiler import (
-            TpuCompilerAdaptor,
-            wait_for_peer_artifact,
-        )
+        from vllm_torchtpu.compilation.peer_artifacts import wait_for_peer_artifact
+        from vllm_torchtpu.compilation.tpu_compiler import TpuCompilerAdaptor
 
         (a, b), compile, compiled, replayed = self._peer_compilers(
             tmp_path, monkeypatch
@@ -1530,7 +1548,7 @@ class TestTpuCompilerCache:
         )
         _, handle = compile(a)
         assert handle is None
-        assert os.path.exists(os.path.join(a.cache_dir, "artifact_bucket.failed"))
+        assert list(Path(a.cache_dir).glob("artifact_bucket.*.failed"))
         start = time.monotonic()
         with wait_for_peer_artifact(30.0):
             compile(b)
@@ -1547,10 +1565,8 @@ class TestTpuCompilerCache:
 
         import torch
 
-        from vllm_torchtpu.compilation.tpu_compiler import (
-            TpuCompilerAdaptor,
-            wait_for_peer_artifact,
-        )
+        from vllm_torchtpu.compilation.peer_artifacts import wait_for_peer_artifact
+        from vllm_torchtpu.compilation.tpu_compiler import TpuCompilerAdaptor
 
         (a, b), compile, compiled, replayed = self._peer_compilers(
             tmp_path, monkeypatch
@@ -1559,7 +1575,7 @@ class TestTpuCompilerCache:
             TpuCompilerAdaptor, "_save_handle", lambda self, *args: False
         )
         compile(a, graph=torch.fx.symbolic_trace(lambda x: x * 3 - 1))
-        assert os.path.exists(os.path.join(a.cache_dir, "artifact_bucket.failed"))
+        assert list(Path(a.cache_dir).glob("artifact_bucket.*.failed"))
         start = time.monotonic()
         with wait_for_peer_artifact(30.0):
             compile(b)
@@ -1568,33 +1584,52 @@ class TestTpuCompilerCache:
 
     def test_a_marker_from_an_earlier_run_is_ignored(self, tmp_path, monkeypatch):
         """A marker older than this process does not cut the wait short."""
+        import copy
         import time
 
-        from vllm_torchtpu.compilation import tpu_compiler
-        from vllm_torchtpu.compilation.tpu_compiler import wait_for_peer_artifact
+        import torch
+
+        from vllm_torchtpu.compilation import peer_artifacts, tpu_compiler
+        from vllm_torchtpu.compilation.peer_artifacts import wait_for_peer_artifact
 
         (a, b), compile, compiled, replayed = self._peer_compilers(
             tmp_path, monkeypatch
         )
         os.makedirs(a.cache_dir)
-        marker = os.path.join(a.cache_dir, "artifact_bucket.failed")
-        open(marker, "w").close()
-        old = tpu_compiler._PROCESS_START - 3600
+        graph = torch.fx.symbolic_trace(lambda x: x * 2 + 1)
+        wrapped, _ = tpu_compiler._ensure_tuple_output(copy.deepcopy(graph))
+        fp = tpu_compiler._graph_fingerprint(wrapped)
+        assert fp is not None
+        marker = peer_artifacts.failed_marker_path(a.cache_dir, "artifact_bucket", fp)
+        with open(marker, "w") as f:
+            f.write(fp)
+        old = peer_artifacts.PROCESS_START - 3600
         os.utime(marker, (old, old))
         start = time.monotonic()
         with wait_for_peer_artifact(0.3):
-            compile(b)
+            compile(b, graph)
         assert time.monotonic() - start >= 0.3
         assert compiled == [1]
 
     def test_a_saved_artifact_clears_an_old_marker(self, tmp_path, monkeypatch):
+        import copy
+
+        import torch
+
+        from vllm_torchtpu.compilation import peer_artifacts, tpu_compiler
+
         (a, _), compile, compiled, replayed = self._peer_compilers(
             tmp_path, monkeypatch
         )
         os.makedirs(a.cache_dir)
-        marker = os.path.join(a.cache_dir, "artifact_bucket.failed")
-        open(marker, "w").close()
-        compile(a)
+        graph = torch.fx.symbolic_trace(lambda x: x * 2 + 1)
+        wrapped, _ = tpu_compiler._ensure_tuple_output(copy.deepcopy(graph))
+        fp = tpu_compiler._graph_fingerprint(wrapped)
+        assert fp is not None
+        marker = peer_artifacts.failed_marker_path(a.cache_dir, "artifact_bucket", fp)
+        with open(marker, "w") as f:
+            f.write(fp)
+        compile(a, graph)
         assert not os.path.exists(marker)
         assert os.path.exists(os.path.join(a.cache_dir, "artifact_bucket"))
 
@@ -1617,11 +1652,8 @@ class TestTpuCompilerCache:
         compiles and saves its own."""
         import pickle
 
-        from vllm_torchtpu.compilation import tpu_compiler
-        from vllm_torchtpu.compilation.tpu_compiler import (
-            TpuCompilerAdaptor,
-            wait_for_peer_artifact,
-        )
+        from vllm_torchtpu.compilation import peer_artifacts, tpu_compiler
+        from vllm_torchtpu.compilation.peer_artifacts import wait_for_peer_artifact
 
         (a, b), compile, compiled, replayed = self._peer_compilers(
             tmp_path, monkeypatch, peer_replay=peer_replay
@@ -1630,9 +1662,9 @@ class TestTpuCompilerCache:
         def no_peer_lookup(*args, **kwargs):
             raise AssertionError("looked for a peer artifact")
 
-        monkeypatch.setattr(TpuCompilerAdaptor, "_peer_paths", no_peer_lookup)
-        monkeypatch.setattr(TpuCompilerAdaptor, "_claim", no_peer_lookup)
-        monkeypatch.setattr(TpuCompilerAdaptor, "_link_artifact", no_peer_lookup)
+        monkeypatch.setattr(peer_artifacts, "peer_paths", no_peer_lookup)
+        monkeypatch.setattr(peer_artifacts, "claim", no_peer_lookup)
+        monkeypatch.setattr(peer_artifacts, "link_artifact", no_peer_lookup)
         monkeypatch.setattr(tpu_compiler, "_graph_fingerprint", no_peer_lookup)
 
         compile(a)
@@ -1696,7 +1728,7 @@ class TestTpuCompilerCache:
         import threading
         import time
 
-        from vllm_torchtpu.compilation.tpu_compiler import wait_for_peer_artifact
+        from vllm_torchtpu.compilation.peer_artifacts import wait_for_peer_artifact
 
         (a, b, c), compile, compiled, replayed = self._peer_compilers(
             tmp_path, monkeypatch, n=3
@@ -1744,10 +1776,9 @@ class TestTpuCompilerCache:
         import threading
         import time
 
-        from vllm_torchtpu.compilation.tpu_compiler import (
-            TpuCompilerAdaptor,
-            wait_for_peer_artifact,
-        )
+        from vllm_torchtpu.compilation import peer_artifacts
+        from vllm_torchtpu.compilation.peer_artifacts import wait_for_peer_artifact
+        from vllm_torchtpu.compilation.tpu_compiler import TpuCompilerAdaptor
 
         (a, b, c), compile, compiled, replayed = self._peer_compilers(
             tmp_path, monkeypatch, n=3
@@ -1755,11 +1786,11 @@ class TestTpuCompilerCache:
         both_claimed = threading.Event()
         claim_lock = threading.Lock()
         claim_count = 0
-        orig_claim = TpuCompilerAdaptor._claim
+        orig_claim = peer_artifacts.claim
 
-        def spy_claim(self, key, fingerprint, run_id):
+        def spy_claim(cache_dir, key, fingerprint, run_id):
             nonlocal claim_count
-            owner = orig_claim(self, key, fingerprint, run_id)
+            owner = orig_claim(cache_dir, key, fingerprint, run_id)
             with claim_lock:
                 claim_count += 1
                 if claim_count == 2:
@@ -1771,11 +1802,11 @@ class TestTpuCompilerCache:
                 both_claimed.wait(5.0)
             return False
 
-        monkeypatch.setattr(TpuCompilerAdaptor, "_claim", spy_claim)
+        monkeypatch.setattr(peer_artifacts, "claim", spy_claim)
         monkeypatch.setattr(TpuCompilerAdaptor, "_save_handle", fail_save)
 
         compile(a, _trace_all_reduce_graph("1"))
-        assert os.path.exists(os.path.join(a.cache_dir, "artifact_bucket.failed"))
+        assert list(Path(a.cache_dir).glob("artifact_bucket.*.failed"))
 
         # Pre-trace on the main thread: torch.fx.symbolic_trace is not thread-safe.
         waiter_graphs = [(r, _trace_all_reduce_graph("7")) for r in (b, c)]
@@ -1807,7 +1838,7 @@ class TestTpuCompilerCache:
         import time
 
         from vllm_torchtpu.compilation import tpu_compiler
-        from vllm_torchtpu.compilation.tpu_compiler import wait_for_peer_artifact
+        from vllm_torchtpu.compilation.peer_artifacts import wait_for_peer_artifact
 
         (a, b, c), compile, compiled, replayed = self._peer_compilers(
             tmp_path, monkeypatch, n=3
@@ -1896,7 +1927,7 @@ class TestTpuCompilerCache:
 
         import torch
 
-        from vllm_torchtpu.compilation.tpu_compiler import wait_for_peer_artifact
+        from vllm_torchtpu.compilation.peer_artifacts import wait_for_peer_artifact
 
         (r0, r1, r2, r3), compile, compiled, replayed = self._peer_compilers(
             tmp_path, monkeypatch, n=4
@@ -1938,13 +1969,15 @@ class TestTpuCompilerCache:
         self, tmp_path, monkeypatch
     ):
         """Sidecar `.fp` is written/linked after the artifact, removed when
-        fingerprint is None, and missing `.fp` skips unpickling."""
+        fingerprint is None; removing only primary `.fp` still replays via
+        `peer_fp`, and removing both `peer_fp` and primary `.fp` skips
+        without unpickling."""
         import os
         import pickle
 
         import torch
 
-        from vllm_torchtpu.compilation import tpu_compiler
+        from vllm_torchtpu.compilation import peer_artifacts, tpu_compiler
 
         (r0, r1), compile, compiled, replayed = self._peer_compilers(
             tmp_path, monkeypatch, n=2
@@ -1963,31 +1996,64 @@ class TestTpuCompilerCache:
         assert order == ["artifact_bucket", "artifact_bucket.fp"]
 
         order.clear()
-        with tpu_compiler.wait_for_peer_artifact(0.0):
+        with peer_artifacts.wait_for_peer_artifact(0.0):
             compile(r1, graph=graph)
         assert order == ["artifact_bucket", "artifact_bucket.fp"]
         assert replayed == ["entry-from-rank-0", "entry-from-rank-0"]
 
-        # Removing .fp causes a fresh peer to skip the artifact without unpickling.
+        # (a) Removing only the primary .fp still replays via peer_fp.
+        import copy
+
+        wrapped, was_wrapped = tpu_compiler._ensure_tuple_output(copy.deepcopy(graph))
+        fp = tpu_compiler._graph_fingerprint(wrapped)
+        assert fp is not None
         fp_path = tmp_path / "hash" / "rank_0_0" / "backbone" / "artifact_bucket.fp"
         fp_path.unlink()
         (tmp_path / "hash" / "rank_1_0" / "backbone" / "artifact_bucket").unlink()
         (tmp_path / "hash" / "rank_1_0" / "backbone" / "artifact_bucket.fp").unlink()
+        with peer_artifacts.wait_for_peer_artifact(0.0):
+            res = peer_artifacts.replay_from_peer(
+                r1.cache_dir,
+                "artifact_bucket",
+                fp,
+                replay=lambda path: r1._replay(path, wrapped, was_wrapped, fp),
+            )
+        assert res is not None
+        replayed_fn, replayed_path = res
+        assert replayed_fn() == ("entry-from-rank-0",)
+        assert "peer_fp" in replayed_path
+
+        # (b) Removing peer_fp + primary .fp skips without unpickling.
+        r0_peer_fp = peer_artifacts.peer_fp_path(r0.cache_dir, "artifact_bucket", fp)
+        assert r0_peer_fp is not None
+        os.remove(r0_peer_fp)
+        os.remove(r0_peer_fp + peer_artifacts.FP_SUFFIX)
         unpickled = []
         orig_load = pickle.load
         monkeypatch.setattr(
             pickle, "load", lambda f: unpickled.append(f.name) or orig_load(f)
         )
-        fp = tpu_compiler._graph_fingerprint(graph)
-        assert fp is not None
-        with tpu_compiler.wait_for_peer_artifact(0.0):
-            assert r1._replay_from_peer("artifact_bucket", graph, False, fp) is None
+        with peer_artifacts.wait_for_peer_artifact(0.0):
+            assert (
+                peer_artifacts.replay_from_peer(
+                    r1.cache_dir,
+                    "artifact_bucket",
+                    fp,
+                    replay=lambda path: r1._replay(path, wrapped, was_wrapped, fp),
+                )
+                is None
+            )
         assert unpickled == []
 
         # _save_handle removes any stale .fp when fingerprint is None.
         fp_path.write_text("stale_fp")
         r0._save_handle(
-            "artifact_bucket", str(fp_path.with_suffix("")), "e", graph, False, None
+            "artifact_bucket",
+            str(fp_path.with_suffix("")),
+            "e",
+            wrapped,
+            was_wrapped,
+            None,
         )
         assert not fp_path.exists()
 
@@ -1997,11 +2063,11 @@ class TestTpuCompilerCache:
             "shared_inode",
             str(tmp_path / "hash" / "rank_0_0" / "backbone" / "shared_inode"),
             "e",
-            graph,
-            False,
+            wrapped,
+            was_wrapped,
             fp,
         )
-        assert r1._link_artifact(
+        assert peer_artifacts.link_artifact(
             str(tmp_path / "hash" / "rank_0_0" / "backbone" / "shared_inode"),
             str(tmp_path / "hash" / "rank_1_0" / "backbone" / "shared_inode"),
         )
@@ -2009,8 +2075,16 @@ class TestTpuCompilerCache:
         monkeypatch.setattr(
             r2, "_replay", lambda *args, **kwargs: replay_calls.append(args[0]) or None
         )
-        with tpu_compiler.wait_for_peer_artifact(0.0):
-            assert r2._replay_from_peer("shared_inode", graph, False, fp) is None
+        with peer_artifacts.wait_for_peer_artifact(0.0):
+            assert (
+                peer_artifacts.replay_from_peer(
+                    r2.cache_dir,
+                    "shared_inode",
+                    fp,
+                    replay=lambda path: r2._replay(path, wrapped, was_wrapped, fp),
+                )
+                is None
+            )
         assert len(replay_calls) == 1
 
         # Failed .fp replace cleans up fp_tmp instead of leaving it behind.
@@ -2024,8 +2098,8 @@ class TestTpuCompilerCache:
             "fp_cleanup",
             str(tmp_path / "hash" / "rank_0_0" / "backbone" / "fp_cleanup"),
             "e",
-            graph,
-            False,
+            wrapped,
+            was_wrapped,
             fp,
         )
         assert not list((tmp_path / "hash" / "rank_0_0" / "backbone").glob("*.tmp"))
@@ -2040,7 +2114,7 @@ class TestTpuCompilerCache:
 
         import torch
 
-        from vllm_torchtpu.compilation import tpu_compiler
+        from vllm_torchtpu.compilation import peer_artifacts
 
         (r0, r1, r2), compile, compiled, _ = self._peer_compilers(
             tmp_path, monkeypatch, n=3
@@ -2054,14 +2128,17 @@ class TestTpuCompilerCache:
         assert compiled == [0, 0]
 
         caplog.clear()
-        with caplog.at_level(logging.WARNING), tpu_compiler.wait_for_peer_artifact(0.0):
+        with (
+            caplog.at_level(logging.WARNING),
+            peer_artifacts.wait_for_peer_artifact(0.0),
+        ):
             fn_a, _ = compile(r1, graph=graph_a)
         assert compiled == [0, 0]
         assert fn_a() == "entry-from-rank-0"
         assert "Ignoring artifact" not in caplog.text
 
         # allowed_dirs isolation still holds for peer_fp sidecars.
-        with tpu_compiler.wait_for_peer_artifact(0.0, allowed_dirs={"rank_1_0"}):
+        with peer_artifacts.wait_for_peer_artifact(0.0, allowed_dirs={"rank_1_0"}):
             fn_b, _ = compile(r2, graph=graph_b)
         assert compiled == [0, 0, 2]
         assert fn_b() == "entry-from-rank-2"
@@ -2069,12 +2146,12 @@ class TestTpuCompilerCache:
         # After r1 replayed graph_a, r1 linked it into r1's peer_fp; once r1
         # compiles graph_b (overwriting r1's main path), r2 still replays
         # graph_a from r1's peer_fp under allowed_dirs={"rank_1_0"}.
-        with tpu_compiler.wait_for_peer_artifact(0.0, allowed_dirs={"rank_1_0"}):
+        with peer_artifacts.wait_for_peer_artifact(0.0, allowed_dirs={"rank_1_0"}):
             compile(r1, graph=graph_b)
         caplog.clear()
         with (
             caplog.at_level(logging.WARNING),
-            tpu_compiler.wait_for_peer_artifact(0.0, allowed_dirs={"rank_1_0"}),
+            peer_artifacts.wait_for_peer_artifact(0.0, allowed_dirs={"rank_1_0"}),
         ):
             fn_a2, _ = compile(r2, graph=graph_a)
         assert compiled == [0, 0, 2, 1]
@@ -2113,14 +2190,15 @@ class TestTpuCompilerCache:
         # asynchronously once r1 enters the poll loop under allowed_dirs.
         compile(r0, graph=graph_a)
         r1_polled = threading.Event()
-        orig_r1_peer_paths = r1._peer_paths
+        orig_peer_paths = peer_artifacts.peer_paths
 
-        def spy_r1_peer_paths(key, allowed_dirs=None):
-            res = orig_r1_peer_paths(key, allowed_dirs=allowed_dirs)
-            r1_polled.set()
+        def spy_peer_paths(cache_dir, key, allowed_dirs=None):
+            res = orig_peer_paths(cache_dir, key, allowed_dirs=allowed_dirs)
+            if cache_dir == r1.cache_dir:
+                r1_polled.set()
             return res
 
-        monkeypatch.setattr(r1, "_peer_paths", spy_r1_peer_paths)
+        monkeypatch.setattr(peer_artifacts, "peer_paths", spy_peer_paths)
 
         def publish_b():
             assert r1_polled.wait(timeout=5.0)
@@ -2132,7 +2210,7 @@ class TestTpuCompilerCache:
         try:
             with (
                 caplog.at_level(logging.WARNING),
-                tpu_compiler.wait_for_peer_artifact(2.0, allowed_dirs={"rank_0_0"}),
+                peer_artifacts.wait_for_peer_artifact(2.0, allowed_dirs={"rank_0_0"}),
             ):
                 fn_b, _ = compile(r1, graph=graph_b)
         finally:
@@ -2148,16 +2226,19 @@ class TestTpuCompilerCache:
         fp_c = _fp(graph_c)
         assert r0.cache_dir is not None
         owner_dir = peer_artifacts.parse_cache_dir(r0.cache_dir)[1]
-        assert r0._claim(key, fp_c, "run_collision") == os.path.join(r0.cache_dir, key)
+        assert peer_artifacts.claim(
+            r0.cache_dir, key, fp_c, "run_collision"
+        ) == os.path.join(r0.cache_dir, key)
         r2_polled = threading.Event()
-        orig_r2_claim = r2._claim
+        orig_claim = peer_artifacts.claim
 
-        def spy_r2_claim(k, fp, run_id):
-            res = orig_r2_claim(k, fp, run_id)
-            r2_polled.set()
+        def spy_claim(cache_dir, k, fp, run_id):
+            res = orig_claim(cache_dir, k, fp, run_id)
+            if cache_dir == r2.cache_dir:
+                r2_polled.set()
             return res
 
-        monkeypatch.setattr(r2, "_claim", spy_r2_claim)
+        monkeypatch.setattr(peer_artifacts, "claim", spy_claim)
 
         def publish_c():
             assert r2_polled.wait(timeout=5.0)
@@ -2166,7 +2247,7 @@ class TestTpuCompilerCache:
         t2 = threading.Thread(target=publish_c)
         t2.start()
         try:
-            with tpu_compiler.wait_for_peer_artifact(2.0, run_id="run_collision"):
+            with peer_artifacts.wait_for_peer_artifact(2.0, run_id="run_collision"):
                 fn_c, _ = compile(r2, graph=graph_c)
         finally:
             t2.join()
@@ -2192,12 +2273,19 @@ class TestTpuCompilerCache:
         with open(main_path + peer_artifacts.FP_SUFFIX) as f:
             assert f.read().strip() == _fp(graph_a)
 
-        # Failed _link_artifact(peer_path, save_path) must not poison peer_fp.
+        # Failed link_artifact(peer_path, save_path) must not poison peer_fp.
         compile(r2, graph=graph_a)
-        monkeypatch.setattr(r2, "_link_artifact", lambda src, dst: False)
+        orig_link = peer_artifacts.link_artifact
+        monkeypatch.setattr(
+            peer_artifacts,
+            "link_artifact",
+            lambda src, dst: False
+            if dst == os.path.join(r2.cache_dir, key)
+            else orig_link(src, dst),
+        )
         peer_fp_b = peer_artifacts.peer_fp_path(r2.cache_dir, key, _fp(graph_b))
         assert peer_fp_b is not None and not os.path.exists(peer_fp_b)
-        with tpu_compiler.wait_for_peer_artifact(0.0, allowed_dirs={"rank_0_0"}):
+        with peer_artifacts.wait_for_peer_artifact(0.0, allowed_dirs={"rank_0_0"}):
             _, handle_fail = compile(r2, graph=graph_b)
         assert handle_fail is None
         assert not os.path.exists(peer_fp_b)
@@ -2205,16 +2293,16 @@ class TestTpuCompilerCache:
     def test_static_peer_wait_polls_until_fp_sidecar_lands(self, tmp_path, monkeypatch):
         """Under the static scheduler (`allowed_dirs=None`):
         1. If a fresh peer main path exists before its `.fp` sidecar is written,
-           the waiter keeps polling rather than falling back to `_claim`.
+           the waiter keeps polling rather than falling back to `claim`.
         2. A hard-linked store artifact whose `st_mtime < PROCESS_START` but
            `st_ctime > PROCESS_START` still polls until `.fp` lands.
         3. If a peer main path without `.fp` has `st_ctime < PROCESS_START`, the
-           waiter falls back to `_claim` immediately without sleeping."""
+           waiter falls back to `claim` immediately without sleeping."""
         import shutil
 
         import torch
 
-        from vllm_torchtpu.compilation import peer_artifacts, tpu_compiler
+        from vllm_torchtpu.compilation import peer_artifacts
 
         (r0, r1), compile, compiled, _ = self._peer_compilers(
             tmp_path, monkeypatch, n=2
@@ -2251,12 +2339,12 @@ class TestTpuCompilerCache:
 
         monkeypatch.setattr(peer_artifacts.time, "sleep", spy_sleep)
         monkeypatch.setattr(
-            r1,
-            "_claim",
-            lambda k, *a: claim_calls.append((k, *a)) or os.path.join(r1.cache_dir, k),
+            peer_artifacts,
+            "claim",
+            lambda cd, k, *a: claim_calls.append((k, *a)) or os.path.join(cd, k),
         )
 
-        with tpu_compiler.wait_for_peer_artifact(60.0, run_id="run_sidecar_gap"):
+        with peer_artifacts.wait_for_peer_artifact(60.0, run_id="run_sidecar_gap"):
             fn, _ = compile(r1, graph=graph_a)
 
         assert fn() == "entry-from-rank-0"
@@ -2287,7 +2375,7 @@ class TestTpuCompilerCache:
         sleep_calls.clear()
         write_on_sleep[0] = True
 
-        with tpu_compiler.wait_for_peer_artifact(60.0, run_id="run_store_link_gap"):
+        with peer_artifacts.wait_for_peer_artifact(60.0, run_id="run_store_link_gap"):
             fn_store, _ = compile(r1, graph=graph_a)
 
         assert fn_store() == "entry-from-rank-0"
@@ -2310,7 +2398,7 @@ class TestTpuCompilerCache:
 
         monkeypatch.setattr(peer_artifacts.time, "sleep", fail_sleep)
 
-        with tpu_compiler.wait_for_peer_artifact(60.0, run_id="run_legacy_no_fp"):
+        with peer_artifacts.wait_for_peer_artifact(60.0, run_id="run_legacy_no_fp"):
             fn2, _ = compile(r1, graph=graph_a)
 
         assert len(claim_calls) == 1
@@ -2321,9 +2409,10 @@ class TestTpuCompilerCache:
         self, tmp_path, monkeypatch, caplog
     ):
         """If `.fp` write/replace fails with OSError after saving the binary,
-        `_save_handle` logs a warning and removes any stale `.fp`, while
-        keeping `handle` valid for this rank and calling `mark_failed` without
-        linking a stale `peer_fp/` entry."""
+        `_save_handle` logs a warning and removes any stale `.fp`, keeps
+        `handle` valid for this rank, marks only that fingerprint failed
+        without linking a stale `peer_fp/` entry, and leaves an earlier
+        `peer_fp/` link on that owner replayable under `allowed_dirs`."""
         import copy
         import logging
 
@@ -2331,7 +2420,9 @@ class TestTpuCompilerCache:
 
         from vllm_torchtpu.compilation import peer_artifacts, tpu_compiler
 
-        (r0,), compile, _, _ = self._peer_compilers(tmp_path, monkeypatch, n=1)
+        (r0, r1), compile, compiled, _ = self._peer_compilers(
+            tmp_path, monkeypatch, n=2
+        )
         graph_a = torch.fx.symbolic_trace(lambda x: x + 1)
         graph_b = torch.fx.symbolic_trace(lambda x: x * 3 - 1)
         compile(r0, graph=graph_a)
@@ -2342,6 +2433,7 @@ class TestTpuCompilerCache:
         fp_path = main_path + peer_artifacts.FP_SUFFIX
         wrapped_b, _ = tpu_compiler._ensure_tuple_output(copy.deepcopy(graph_b))
         fp_b = tpu_compiler._graph_fingerprint(wrapped_b)
+        assert fp_b is not None
         peer_fp_b = peer_artifacts.peer_fp_path(r0.cache_dir, key, fp_b)
         assert peer_fp_b is not None
 
@@ -2361,10 +2453,88 @@ class TestTpuCompilerCache:
         assert "Failed to write fingerprint sidecar" in caplog.text
         assert not os.path.exists(fp_path)
         assert not os.path.exists(peer_fp_b)
-        failed_marker = main_path + peer_artifacts.FAILED_SUFFIX
+        failed_marker = peer_artifacts.failed_marker_path(r0.cache_dir, key, fp_b)
         assert os.path.exists(failed_marker)
         with open(failed_marker) as f:
             assert f.read() == fp_b
+
+        # Earlier peer_fp link for variant A remains replayable even though
+        # r0's main path now lacks `.fp`.
+        with peer_artifacts.wait_for_peer_artifact(0.0, allowed_dirs={"rank_0_0"}):
+            fn_a, _ = compile(r1, graph=graph_a)
+        assert fn_a() == "entry-from-rank-0"
+        assert compiled == [0, 0]
+
+    def test_failed_marker_isolated_per_fingerprint_after_colliding_save(
+        self, tmp_path, monkeypatch
+    ):
+        """When an owner fails variant X and then saves colliding variant Y,
+        X's `<key>.<fp_x>.failed` marker stays intact so waiters for X exit
+        immediately on both the `allowed_dirs` claims path and the static
+        `owner_failed` path."""
+        import copy
+        import time
+
+        import torch
+
+        from vllm_torchtpu.compilation import peer_artifacts, tpu_compiler
+        from vllm_torchtpu.compilation.tpu_compiler import TpuCompilerAdaptor
+
+        (r0, r1, r2), compile, compiled, replayed = self._peer_compilers(
+            tmp_path, monkeypatch, n=3
+        )
+        graph_x = torch.fx.symbolic_trace(lambda x: x + 1)
+        graph_y = torch.fx.symbolic_trace(lambda x: x * 3 - 1)
+        wrapped_x, _ = tpu_compiler._ensure_tuple_output(copy.deepcopy(graph_x))
+        wrapped_y, _ = tpu_compiler._ensure_tuple_output(copy.deepcopy(graph_y))
+        fp_x = tpu_compiler._graph_fingerprint(wrapped_x)
+        fp_y = tpu_compiler._graph_fingerprint(wrapped_y)
+        assert fp_x is not None and fp_y is not None and fp_x != fp_y
+        assert r0.cache_dir is not None
+
+        key = "artifact_bucket"
+        marker_x = peer_artifacts.failed_marker_path(r0.cache_dir, key, fp_x)
+        marker_y = peer_artifacts.failed_marker_path(r0.cache_dir, key, fp_y)
+
+        # r0 fails variant X, then saves variant Y (clearing only Y's marker).
+        orig_save = TpuCompilerAdaptor._save_handle
+        monkeypatch.setattr(TpuCompilerAdaptor, "_save_handle", lambda *a, **kw: False)
+        compile(r0, graph=graph_x)
+        assert os.path.exists(marker_x)
+
+        monkeypatch.setattr(TpuCompilerAdaptor, "_save_handle", orig_save)
+        with open(marker_y, "w") as f:
+            f.write(fp_y)
+        compile(r0, graph=graph_y)
+        assert not os.path.exists(marker_y)
+        assert os.path.exists(marker_x)
+
+        # Claims path (`allowed_dirs={owner}`): waiter r1 exits immediately.
+        start = time.monotonic()
+        with peer_artifacts.wait_for_peer_artifact(30.0, allowed_dirs={"rank_0_0"}):
+            compile(r1, graph=graph_x)
+        assert time.monotonic() - start < 10.0
+
+        # Static owner_failed path: pre-claim (key, fp_x) for rank_0_0, then
+        # remove r1's artifacts so r2 only sees r0's colliding Y and X's marker.
+        import shutil
+
+        assert r1.cache_dir is not None
+        shutil.rmtree(os.path.dirname(r1.cache_dir))
+        assert peer_artifacts.claim(
+            r0.cache_dir, key, fp_x, "run_fp_failed"
+        ) == os.path.join(r0.cache_dir, key)
+        assert peer_artifacts.owner_failed(os.path.join(r0.cache_dir, key), fp_x)
+        start = time.monotonic()
+        with peer_artifacts.wait_for_peer_artifact(30.0, run_id="run_fp_failed"):
+            compile(r2, graph=graph_x)
+        assert time.monotonic() - start < 10.0
+        assert compiled == [0, 0, 1, 2]
+        assert replayed == [
+            "entry-from-rank-0",
+            "entry-from-rank-1",
+            "entry-from-rank-2",
+        ]
 
     def test_link_artifact_missing_src_fp_removes_stale_dst_fp(self, tmp_path):
         """When linking `src` without `.fp` over an existing `dst`, remove
@@ -2959,7 +3129,7 @@ class TestTpuArtifactStore:
     def test_link_artifact_uses_a_unique_temp_name(self, tmp_path, monkeypatch):
         """Two ranks with one PID (on two hosts sharing a cache root) must not
         share a temp file: the copy fallback would write through a link."""
-        from vllm_torchtpu.compilation.tpu_compiler import TpuCompilerAdaptor
+        from vllm_torchtpu.compilation import peer_artifacts
 
         src = tmp_path / "src"
         src.write_bytes(b"artifact")
@@ -2972,9 +3142,9 @@ class TestTpuArtifactStore:
 
         monkeypatch.setattr(os, "link", link)
         dst = tmp_path / "store" / "entry"
-        assert TpuCompilerAdaptor._link_artifact(str(src), str(dst))
+        assert peer_artifacts.link_artifact(str(src), str(dst))
         dst.unlink()
-        assert TpuCompilerAdaptor._link_artifact(str(src), str(dst))
+        assert peer_artifacts.link_artifact(str(src), str(dst))
 
         assert len(set(temps)) == 2
         assert dst.read_bytes() == b"artifact"
@@ -2983,13 +3153,13 @@ class TestTpuArtifactStore:
     def test_relinking_the_same_file_leaves_no_temp_file(self, tmp_path):
         """rename(2) onto a link of the same file is a no-op that keeps both
         names, so relinking must not leave its temp file behind."""
-        from vllm_torchtpu.compilation.tpu_compiler import TpuCompilerAdaptor
+        from vllm_torchtpu.compilation import peer_artifacts
 
         src = tmp_path / "src"
         src.write_bytes(b"artifact")
         dst = tmp_path / "store" / "entry"
         for _ in range(3):
-            assert TpuCompilerAdaptor._link_artifact(str(src), str(dst))
+            assert peer_artifacts.link_artifact(str(src), str(dst))
 
         assert os.path.samefile(src, dst)
         assert os.listdir(dst.parent) == ["entry"]

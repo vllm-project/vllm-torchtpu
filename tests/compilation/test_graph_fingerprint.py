@@ -623,10 +623,10 @@ def _run_worker(result_dir: Path) -> None:
     )
 
     from vllm_torchtpu.compilation import tpu_compiler
+    from vllm_torchtpu.compilation.peer_artifacts import wait_for_peer_artifact
     from vllm_torchtpu.compilation.tpu_compiler import (
         TpuCompilationHandle,
         TpuCompilerAdaptor,
-        wait_for_peer_artifact,
     )
 
     rank = int(os.environ["RANK"])

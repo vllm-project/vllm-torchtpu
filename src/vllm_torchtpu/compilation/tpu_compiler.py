@@ -44,7 +44,7 @@ from vllm.compilation.compiler_interface import CompilerInterface
 from vllm.config import VllmConfig
 from vllm.config.utils import CompileFactors, Range, hash_config
 
-from vllm_torchtpu import envs, model_features, utils
+from vllm_torchtpu import envs, model_features, rope_in_graph_flag, utils
 from vllm_torchtpu.additional_config_flags import moe_routing_counts_dir
 from vllm_torchtpu.compilation import executable_reload, peer_artifacts, shape_variants
 from vllm_torchtpu.compilation.graph_fingerprint import (
@@ -52,6 +52,7 @@ from vllm_torchtpu.compilation.graph_fingerprint import (
     graph_is_rank_dependent,
 )
 from vllm_torchtpu.distributed.ep_mesh import ep_device_placement_key
+from vllm_torchtpu.distributed.tpu_communicator import installed_model_all_reduce
 from vllm_torchtpu.gdn_pool_layout import prefill_checkpoint_enabled
 from vllm_torchtpu.logger import init_logger
 
@@ -88,18 +89,7 @@ class TpuCompilationHandle:
 
 
 _tpu_backend = TpuBackend()
-
-_PEER_POLL_S = peer_artifacts.DEFAULT_PEER_POLL_S
-# `_FP_SUFFIX` is read in this module; `wait_for_peer_artifact` is used by
-# `__init__.py` and `peer_replay.py`; `_PROCESS_START`, `_peer_wait`, and
-# `_PEER_POLL_S` are kept for existing test monkeypatches.
-_FP_SUFFIX = peer_artifacts.FP_SUFFIX
-_PROCESS_START = peer_artifacts.PROCESS_START
-
-_peer_wait = peer_artifacts._peer_wait
 _KEYED_RUNNABLES: dict[tuple[str | None, str], Callable[..., Any]] = {}
-
-wait_for_peer_artifact = peer_artifacts.wait_for_peer_artifact
 
 
 def _deserialize_entry(entry: Any) -> Callable[..., Any]:
@@ -283,6 +273,9 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # And the routing MoE op (`pallas::routing_moe`), whose body this module
     # builds with `jax_op` around tokamax's kernel.
     "vllm_torchtpu/layers/adapter/routing_moe.py",
+    # And the candidate verify ops (`pallas::candidate_verify_*`), whose
+    # bodies and the exchange's mesh this module builds with `jax_op`.
+    "vllm_torchtpu/layers/adapter/sample/candidate_sampling.py",
     # And the mesh they export with: `build_ep_mesh` and `build_tp_mesh` decide
     # the axis, shape, and device order (DeviceAssignment) the kernels run on.
     "vllm_torchtpu/distributed/ep_mesh.py",
@@ -296,6 +289,9 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # Inlined only in Trace 2 of Qwen3.5 overlap warmup while Trace 1 pins cache_dir.
     "vllm_torchtpu/distributed/collectives.py",
     "vllm_torchtpu/layers/adapter/dense_sequence_parallel.py",
+    # Likewise traced only by the sequence-parallel side of a token-count
+    # branch, after the TP side's trace pinned cache_dir.
+    "vllm_torchtpu/distributed/sequence_parallel.py",
     "vllm_torchtpu/models/vllm/qwen3_next_patch.py",
     # `prefill_checkpoint_enabled` decides whether the GDN op traces with
     # prefill checkpoint operands or with constant None inputs.
@@ -307,6 +303,7 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # `stage_len` decides whether the target RPA ops are built with a PREFILL
     # stage of 1 + K queries (a static `chunk_prefill_size`).
     "vllm_torchtpu/runner/verify_prefill_stage.py",
+    "vllm_torchtpu/layers/adapter/gated_mlp_fp8.py",
     "vllm_torchtpu/layers/adapter/linear_common.py",
     "vllm_torchtpu/layers/adapter/rmsnorm_fp8.py",
     "vllm_torchtpu/layers/adapter/router_topk.py",
@@ -562,6 +559,9 @@ def compute_tpu_compilation_hash(
         # are hashed only through the outcome, so changing one of them without
         # flipping the gate keeps the cache.
         "gdn_prefill_checkpoint": prefill_checkpoint_enabled(vllm_config),
+        # Resolved bool (raw key stripped in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS)
+        # so `{}` and `{"tpu_rope_in_graph": false}` share caches.
+        "rope_in_graph": rope_in_graph_flag.in_graph_enabled(vllm_config),
         "scheduler": {
             "max_model_len": vllm_config.model_config.max_model_len,
             "max_num_batched_tokens": scheduler_config.max_num_batched_tokens,
@@ -587,6 +587,11 @@ def compute_tpu_compilation_hash(
     # not. Without counting the key is unchanged.
     if moe_routing_counts_dir(vllm_config):
         factors["moe_routing_counts"] = True
+    # A model all-reduce installed at load (tpu_communicator) replaces vLLM's
+    # in the compiled programs; without one the key is unchanged.
+    model_all_reduce = installed_model_all_reduce()
+    if model_all_reduce is not None:
+        factors["model_all_reduce"] = model_all_reduce
     if include_kv:
         # TPU AOT graphs embed the KV tensor extent as a literal. Hash the
         # resolved block count, which every rank shares via kv_cache_config.
@@ -1108,25 +1113,25 @@ class TpuCompilerAdaptor(CompilerInterface):
                 pickle.dump(payload, f)
             os.replace(tmp_path, path)
             if fingerprint is not None:
-                fp_tmp = f"{path}{_FP_SUFFIX}.{uuid.uuid4().hex}.tmp"
+                fp_tmp = f"{path}{peer_artifacts.FP_SUFFIX}.{uuid.uuid4().hex}.tmp"
                 try:
                     with open(fp_tmp, "w") as f:
                         f.write(fingerprint)
-                    os.replace(fp_tmp, path + _FP_SUFFIX)
+                    os.replace(fp_tmp, path + peer_artifacts.FP_SUFFIX)
                 except OSError as e:
                     logger.warning(
                         "[TpuCompilerAdaptor] Failed to write fingerprint "
                         "sidecar %s: %s",
-                        path + _FP_SUFFIX,
+                        path + peer_artifacts.FP_SUFFIX,
                         e,
                     )
                     with contextlib.suppress(OSError):
                         os.remove(fp_tmp)
                     with contextlib.suppress(OSError):
-                        os.remove(path + _FP_SUFFIX)
+                        os.remove(path + peer_artifacts.FP_SUFFIX)
             else:
                 with contextlib.suppress(OSError):
-                    os.remove(path + _FP_SUFFIX)
+                    os.remove(path + peer_artifacts.FP_SUFFIX)
             logger.info("[TpuCompilerAdaptor] Saved compiled artifact to %s", path)
             return True
         except Exception as e:
@@ -1200,36 +1205,6 @@ class TpuCompilerAdaptor(CompilerInterface):
                 e,
             )
             return None
-
-    # Compatibility shims kept for peer_replay.py, existing test
-    # monkeypatches, and stacked peer-replay follow-ups (covers the 5 methods
-    # below).
-    @staticmethod
-    def parse_cache_dir(cache_dir: str | None) -> tuple[str, str, str] | None:
-        """Return `(cache_hash_dir, rank_dir, prefix)` for a `rank_<r>_<dp>` dir."""
-        return peer_artifacts.parse_cache_dir(cache_dir)
-
-    def _peer_paths(self, key: str, allowed_dirs: set[str] | None = None) -> list[str]:
-        return peer_artifacts.peer_paths(self.cache_dir, key, allowed_dirs=allowed_dirs)
-
-    def _claim(self, key: str, fingerprint: str, run_id: str | None) -> str:
-        assert self.cache_dir is not None
-        return peer_artifacts.claim(self.cache_dir, key, fingerprint, run_id)
-
-    def _replay_from_peer(
-        self,
-        key: str,
-        graph: fx.GraphModule,
-        was_wrapped: bool,
-        fingerprint: str,
-    ) -> tuple[Callable[..., Any], str] | None:
-        return peer_artifacts.replay_from_peer(
-            self, key, graph, was_wrapped, fingerprint, poll_s=_PEER_POLL_S
-        )
-
-    @staticmethod
-    def _link_artifact(src: str, dst: str) -> bool:
-        return peer_artifacts.link_artifact(src, dst)
 
     def compile(
         self,
@@ -1381,7 +1356,14 @@ class TpuCompilerAdaptor(CompilerInterface):
                 and not rank_dependent
                 and fingerprint is not None
             ):
-                peer = self._replay_from_peer(key, graph, was_wrapped, fingerprint)
+                peer = peer_artifacts.replay_from_peer(
+                    self.cache_dir,
+                    key,
+                    fingerprint,
+                    replay=lambda path: self._replay(
+                        path, graph, was_wrapped, fingerprint
+                    ),
+                )
             if peer is not None:
                 compiled_fn, peer_path = peer
                 logger.info(
@@ -1391,11 +1373,11 @@ class TpuCompilerAdaptor(CompilerInterface):
                 )
                 handle = (
                     (key, save_path, was_wrapped)
-                    if self._link_artifact(peer_path, save_path)
+                    if peer_artifacts.link_artifact(peer_path, save_path)
                     else None
                 )
                 if store_path is not None and peer_path != store_path:
-                    self._link_artifact(peer_path, store_path)
+                    peer_artifacts.link_artifact(peer_path, store_path)
                 if (
                     handle is not None
                     and peer_fp_path is not None
@@ -1438,7 +1420,7 @@ class TpuCompilerAdaptor(CompilerInterface):
             )
             if saved and store_path is not None:
                 assert save_path is not None
-                self._link_artifact(save_path, store_path)
+                peer_artifacts.link_artifact(save_path, store_path)
             fp_ready = (
                 saved
                 and save_path is not None
@@ -1460,7 +1442,7 @@ class TpuCompilerAdaptor(CompilerInterface):
                 if handle is None or not fp_ready:
                     peer_artifacts.mark_failed(self.cache_dir, key, fingerprint)
                 else:
-                    peer_artifacts.clear_failed(self.cache_dir, key)
+                    peer_artifacts.clear_failed(self.cache_dir, key, fingerprint)
 
         if was_wrapped:
             # Undo _ensure_tuple_output on the result side, so callers see the
@@ -1548,7 +1530,7 @@ class TpuCompilerAdaptor(CompilerInterface):
             # artifact on the next miss: point it at the new file.
             store_path = self._store_path(key, example_inputs, was_wrapped, fingerprint)
             if saved and store_path is not None:
-                self._link_artifact(path, store_path)
+                peer_artifacts.link_artifact(path, store_path)
 
         if was_wrapped:
             compiled_fn = self._unwrap_compiled_fn(compiled_fn)
