@@ -48,7 +48,9 @@ def _kernel(scalars_ref, o_ref, *refs, eps, rows, first_row):
     x = jnp.where(valid, x, 0.0)
     x = x * jax.lax.rsqrt(jnp.mean(x * x, axis=-1, keepdims=True) + eps)
     normed = (x * weight_ref[...]).astype(out_ref.dtype).astype(jnp.float32)
-    gate = jnp.where(valid, gate_ref[...].astype(jnp.float32), 0.0)
+    # The gate comes in [rows, H * V] blocks, the layout its projection writes.
+    gate = gate_ref[...].reshape(x.shape).astype(jnp.float32)
+    gate = jnp.where(valid, gate, 0.0)
     out_ref[...] = (normed * jax.nn.sigmoid(gate)).astype(out_ref.dtype)
 
 
@@ -72,13 +74,23 @@ def gated_output_norm(
     padded_heads = pl.cdiv(num_heads, 8) * 8
     row_bytes = padded_heads * head_dim * jnp.dtype(output.dtype).itemsize
     rows = min(hi - lo, _MAX_ROWS, max(8, _BLOCK_BYTES // row_bytes))
+    if rows < num_tokens:
+        # The [rows, H * V] gate block puts rows on sublanes: whole bf16 tiles.
+        rows = max(16, rows - rows % 16)
     if row_window is not None:
         # The window starts on a block: halve the block until it does.
         while lo % rows or (hi - lo) % rows:
+            if rows % 32:
+                raise ValueError(f"rows [{lo}, {hi}) split into no 16-row blocks")
             rows //= 2
     first_block = lo // rows
+    if output_gate.shape != (num_tokens, num_heads * head_dim):
+        raise ValueError(f"output_gate {output_gate.shape} is not [T, H * V]")
     block = (rows, num_heads, head_dim)
     in_block = pl.BlockSpec(block, lambda i, scalars: (first_block + i, 0, 0))
+    gate_block = pl.BlockSpec(
+        (rows, num_heads * head_dim), lambda i, scalars: (first_block + i, 0)
+    )
     scalars = [total_tokens]
     below_specs, below_args = [], []
     if below is not None:
@@ -106,7 +118,7 @@ def gated_output_norm(
             in_specs=[
                 in_block,
                 *below_specs,
-                in_block,
+                gate_block,
                 pl.BlockSpec((1, 1, head_dim), lambda i, scalars: (0, 0, 0)),
             ],
             out_specs=pl.BlockSpec(block, lambda i, scalars: (i, 0, 0)),
@@ -117,6 +129,6 @@ def gated_output_norm(
         jnp.stack([jnp.asarray(x) for x in scalars]).astype(jnp.int32),
         output,
         *below_args,
-        output_gate.reshape(output.shape),
+        output_gate,
         norm_weight.astype(jnp.float32).reshape(1, 1, head_dim),
     )

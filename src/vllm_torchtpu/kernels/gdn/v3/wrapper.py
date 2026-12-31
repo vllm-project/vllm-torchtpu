@@ -1127,7 +1127,6 @@ def fused_conv1d_gdn(
             # A bound moved to a tile edge would pass the next chunk's end.
             raise ValueError(f"{tile_rows}-row tiles exceed {part_rows}-row chunks")
         bounds = _row_part_bounds(query_start_loc, batch_size, out_row_parts, tile_rows)
-        gate = output_gate.reshape(batch_size, n_v, d_v)
         parts = []
         below = None
         for j in range(out_row_parts):
@@ -1147,7 +1146,7 @@ def fused_conv1d_gdn(
             parts.append(
                 output_norm.gated_output_norm(
                     part_out,
-                    gate,
+                    output_gate,
                     norm_weight,
                     norm_eps,
                     total_tokens,
