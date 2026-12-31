@@ -22,6 +22,7 @@ import time
 import uuid
 from typing import TYPE_CHECKING, Protocol, Union, cast
 
+import numpy as np
 import portpicker
 import torch
 import vllm.envs as vllm_envs
@@ -123,6 +124,73 @@ def _cache_and_physical_order(view: torch.Tensor) -> tuple[torch.Tensor, list[in
     order = sorted(range(view.dim()), key=lambda d: (-view.stride(d), d))
     assert order[0] == 0, f"blocks must be outermost, got strides {view.stride()}"
     return cache, order
+
+
+# NumPy has no bf16 or fp8, so the host halves copy integers of the same width.
+_INT_OF_WIDTH = {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
+
+
+def _host_bits(tensor: torch.Tensor) -> np.ndarray:
+    return tensor.view(_INT_OF_WIDTH[tensor.element_size()]).numpy()
+
+
+# The NIXL staging hooks in halves. A host half creates no device tensor, and runs
+# no device program once its gathered blocks are synced, so the host halves of many
+# layers can run on threads while the engine thread traces nothing. They copy with
+# NumPy, which starts no OpenMP team on a thread (see host_parallel).
+def gather_blocks_on_device(view: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
+    """The view's blocks, gathered on device in the cache's physical order."""
+    cache, _ = _cache_and_physical_order(view)
+    # Gather on device first so the D2H is one transfer, not one per block.
+    return cache[indices]
+
+
+def put_blocks_on_host(
+    blocks: torch.Tensor,
+    view: torch.Tensor,
+    host_view: torch.Tensor,
+    host_indices: torch.Tensor,
+) -> None:
+    """D2H of gathered blocks into the host view, back in the view's dim order."""
+    _, order = _cache_and_physical_order(view)
+    host = _host_bits(blocks.cpu())
+    physical_shape = [host.shape[0]] + [view.shape[d] for d in order[1:]]
+    inverse = sorted(range(len(order)), key=order.__getitem__)
+    _host_bits(host_view)[host_indices.numpy()] = host.reshape(
+        physical_shape
+    ).transpose(inverse)
+
+
+def gather_blocks_on_host(
+    host_view: torch.Tensor, view: torch.Tensor, host_indices: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The view's cache tensor, and the host blocks in that cache's shape."""
+    cache, order = _cache_and_physical_order(view)
+    # Gather straight into the cache's physical order on the host, so the H2D
+    # is one contiguous transfer whatever view the connector holds.
+    blocks = _host_bits(host_view).transpose(order)[host_indices.numpy()]
+    blocks = torch.from_numpy(np.ascontiguousarray(blocks)).view(host_view.dtype)
+    return cache, blocks.view(-1, *cache.shape[1:])
+
+
+def write_blocks_on_device(
+    cache: torch.Tensor,
+    indices: torch.Tensor,
+    blocks: torch.Tensor,
+    non_blocking: bool = False,
+) -> None:
+    """H2D of host blocks from gather_blocks_on_host, written into the cache.
+
+    With non_blocking, the caller keeps blocks alive until the write is done.
+    """
+    blocks = blocks.to(cache.device, non_blocking=non_blocking)
+    # Assigning through a view makes torch_tpu materialize a copy of the whole
+    # layer (an HBM OOM once the KV cache fills memory), so write to the cache
+    # tensor itself.
+    cache.index_put_((indices,), blocks)
+    # One program per layer write, shaped only by the block count: the one the
+    # runner precompiles, rather than a deferred fusion of every layer's write.
+    synchronize_tensors(cache, wait=False)
 
 
 # Every map below is keyed on the number of devices in the slice, which is
@@ -2023,18 +2091,8 @@ class TpuPlatform(Platform):
         src_block_indices: torch.Tensor,
         dst_block_indices: torch.Tensor,
     ) -> None:
-        cache, order = _cache_and_physical_order(dst_cache)
-        # Gather straight into the cache's physical order on the host, so the H2D
-        # is one contiguous transfer whatever view the connector holds.
-        blocks = src_cache.permute(order)[src_block_indices].contiguous()
-        blocks = blocks.view(-1, *cache.shape[1:]).to(cache.device)
-        # Assigning through a view makes torch_tpu materialize a copy of the whole
-        # layer (an HBM OOM once the KV cache fills memory), so write to the cache
-        # tensor itself.
-        cache.index_put_((dst_block_indices,), blocks)
-        # One program per layer write, shaped only by the block count: the one the
-        # runner precompiles, rather than a deferred fusion of every layer's write.
-        synchronize_tensors(cache, wait=False)
+        cache, blocks = gather_blocks_on_host(src_cache, dst_cache, src_block_indices)
+        write_blocks_on_device(cache, dst_block_indices, blocks)
 
     @classmethod
     def swap_out_blocks_to_host(
@@ -2044,12 +2102,8 @@ class TpuPlatform(Platform):
         src_block_indices: torch.Tensor,
         dst_block_indices: torch.Tensor,
     ) -> None:
-        cache, order = _cache_and_physical_order(src_cache)
-        # Gather on device first so the D2H is one transfer, not one per block.
-        blocks = cache[src_block_indices].cpu()
-        physical_shape = [blocks.shape[0]] + [src_cache.shape[d] for d in order[1:]]
-        inverse = sorted(range(len(order)), key=order.__getitem__)
-        dst_cache[dst_block_indices] = blocks.view(physical_shape).permute(inverse)
+        blocks = gather_blocks_on_device(src_cache, src_block_indices)
+        put_blocks_on_host(blocks, src_cache, dst_cache, dst_block_indices)
 
     @classmethod
     def validate_request(
