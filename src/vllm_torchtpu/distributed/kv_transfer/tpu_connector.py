@@ -1133,7 +1133,9 @@ class TPURaidenConnectorScheduler:
         self.reqs_to_release: dict[ReqId, int] = {}
         # Producer: req_id -> the prompt token dropped at the handoff prefix,
         # for requests _maybe_truncate_prompt_for_handoff shortened. It lives
-        # here, not in kv_transfer_params, which the client sends.
+        # here, not in kv_transfer_params, which the client sends, and stays
+        # as long as the request's _stage3_finished_sends record so that a
+        # duplicate finish computes the same transfer.
         self._p_side_next_prompt_token_ids: dict[ReqId, int] = {}
 
     def _stage3_handoff_prefix(self, request: "Request") -> int:
@@ -1770,7 +1772,8 @@ class TPURaidenConnectorScheduler:
             request, block_ids, mamba_block_ids, group_block_ids
         )
         self._stage3_early_sends.pop(req_id, None)
-        self._p_side_next_prompt_token_ids.pop(req_id, None)
+        if not delay_free_blocks:
+            self._p_side_next_prompt_token_ids.pop(req_id, None)
         if early_uuid is not None and (params or {}).get("uuid") != early_uuid:
             # The finish did not adopt the send published ahead of it: drop
             # that dedup record and have every stage release the uuid.
@@ -2114,6 +2117,7 @@ class TPURaidenConnectorScheduler:
     def update_connector_output(self, connector_output: Any) -> None:
         for req_id in connector_output.finished_sending or ():
             self._stage3_finished_sends.pop(req_id, None)
+            self._p_side_next_prompt_token_ids.pop(req_id, None)
 
     def get_finished_count(self) -> int:
         parallel_config = self.vllm_config.parallel_config

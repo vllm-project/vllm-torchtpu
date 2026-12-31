@@ -7969,11 +7969,38 @@ class TestContextParallelRegisterAhead:
         producer._p_side_next_prompt_token_ids["seed"] = 4242
         with _stage3_producer_env(777):
             meta = self._register_ahead(producer, req)
-            producer.request_finished(req, [100, 101])
         send = meta.reqs_to_send["seed"]
         assert send.next_prompt_token_id == 4242
         # The truncated request transfers every computed token.
         assert send.num_tokens == self.PROMPT
+
+    def test_stage3_duplicate_finish_of_a_truncated_request_matches(self):
+        """The dropped token outlives the first finish while its send is in
+        flight, so a duplicate finish publishes the same transfer and the
+        token goes when the send completes."""
+        producer = self._producer()
+        req = _stage3_request("dup", self.PROMPT)
+        producer._p_side_next_prompt_token_ids["dup"] = 4242
+        with _stage3_producer_env(777):
+            delay, params = producer.request_finished(req, [100, 101])
+            with patch(f"{_MOD}.logger.error") as log:
+                duplicate = producer.request_finished(req, [100, 101])
+
+        assert delay and params["num_tokens"] == self.PROMPT
+        assert duplicate == (True, params)
+        # A shorter recomputed transfer would log a conflicting duplicate.
+        log.assert_not_called()
+        assert producer._p_side_next_prompt_token_ids == {"dup": 4242}
+        producer.update_connector_output(SimpleNamespace(finished_sending={"dup"}))
+        assert producer._p_side_next_prompt_token_ids == {}
+        assert "dup" not in producer._stage3_finished_sends
+
+    def test_stage3_finish_without_a_send_drops_the_dropped_token(self):
+        producer = self._producer()
+        req = _stage3_request("aborted", self.PROMPT)
+        req.status = RequestStatus.FINISHED_ABORTED
+        producer._p_side_next_prompt_token_ids["aborted"] = 4242
+        assert producer.request_finished(req, [100, 101]) == (False, None)
         assert producer._p_side_next_prompt_token_ids == {}
 
     def test_stage3_send_ignores_a_client_sent_prompt_token(self):
