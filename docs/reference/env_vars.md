@@ -363,6 +363,23 @@ outside speculative verification, added vocab, an LM head vocabulary other
 than the logits', or custom `compute_logits`) log one warning at load and fall
 back to full logits.
 
+### Fused non-greedy speculative verification
+
+`--additional-config '{"tpu_verify_fused": true}'` (default `false`) runs
+non-greedy speculative verification as a single compiled helper program
+(`tpu_runner._verify_fused_impl`), fusing bonus/target logit gathers, bonus
+sampling, per-position sampling-parameter gathers, and rejection sampling. A
+non-bool value fails at startup. The setting only affects standalone verify
+helper subgraphs, so it is excluded from the compile cache key. Chunks with
+non-TPU logits, all-greedy or `top_tokens` verify, structured-output grammars,
+chunk processors (such as thinking budget), or probabilistic DSpark drafters
+(which log one warning and need `draft_probs`) fall back to the separate verify
+path; precompilation warms `_verify_fused_compiled` only for async drafters.
+Off by default until same-rig TPU A/B benchmarks confirm a latency win with
+parity and zero post-warmup recompilation under
+`VLLM_XLA_CHECK_RECOMPILATION=1`, at which point it becomes the default and the
+key is removed.
+
 ---
 
 ## 8. RL Weight Synchronization

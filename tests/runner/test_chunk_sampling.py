@@ -22,7 +22,7 @@ import torch
 from vllm import SamplingParams
 
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import RejectionSampler
-from vllm_torchtpu.runner import min_tokens, spec_verify_argmax
+from vllm_torchtpu.runner import min_tokens, spec_verify_argmax, tpu_runner
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.spec_decode.dspark import DSparkProposer
 
@@ -393,15 +393,15 @@ def test_spec_verify_chunk_skips_fused_verify_for_probabilistic_drafter(
     ``_sample_spec_verify_fused`` and uses the separate path that gathers
     ``draft_probs``; a non-probabilistic drafter still takes the fused path."""
     from vllm_torchtpu.additional_config_flags import VERIFY_FUSED_KEY
-    from vllm_torchtpu.runner import tpu_runner
 
     warn = MagicMock()
     monkeypatch.setattr(tpu_runner.logger, "warning_once", warn)
 
+    fake_tpu_device = SimpleNamespace(type="tpu")
     real_rand = torch.rand
 
     def _cpu_rand(*args, **kwargs):
-        if kwargs.get("device") == torch.device("tpu"):
+        if kwargs.get("device") is fake_tpu_device:
             kwargs = {**kwargs, "device": torch.device("cpu")}
         return real_rand(*args, **kwargs)
 
@@ -409,8 +409,8 @@ def test_spec_verify_chunk_skips_fused_verify_for_probabilistic_drafter(
 
     class _FakeTpuLogits(torch.Tensor):
         @property
-        def device(self) -> torch.device:  # type: ignore[override]
-            return torch.device("tpu")
+        def device(self) -> SimpleNamespace:  # type: ignore[override]
+            return fake_tpu_device
 
     def _make_runner(probabilistic: bool, *, fused: bool = True):
         runner = _runner(all_greedy=False, spec_k=1)
