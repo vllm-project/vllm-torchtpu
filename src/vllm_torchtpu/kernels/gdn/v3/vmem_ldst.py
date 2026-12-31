@@ -14,6 +14,7 @@
 
 import jax
 import jax.numpy as jnp
+from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.gdn.v3 import config, memory_ref
@@ -89,6 +90,46 @@ def load_compact_to_large(vmem_ref: jax.Ref) -> jax.Array:
         vreg = vmem_ref[..., col_start:col_end]
         vreg_list.append(vreg)
     return jnp.concat(vreg_list, axis=-1).reshape(new_shape)
+
+
+def rows_to_compact(
+    window_ref: jax.Ref,  # [1, groups, P, cols]
+    compact_ref: jax.Ref,  # [1, rows, 1, cols] f32 scratch
+    offset: jax.Array,
+    num_rows: int,
+) -> jax.Ref:
+    """Lay a row window out one row per vreg row; returns its `num_rows` rows.
+
+    Window row w lands at compact row P + w - offset, so the tile's first row
+    (window row `offset`) is compact row P. Each P-row block of a 128-lane
+    column lands with one sublane-strided store, as `decode._rows_to_compact`.
+    A block wholly before the tile's first row is skipped: it would land
+    before the scratch.
+
+    Returns:
+        [1, num_rows, 1, cols] view of compact_ref, rows P .. P + num_rows.
+    """
+    _, groups, rows_per_group, cols = window_ref.shape
+    lanes = pltpu.get_tpu_info().num_lanes
+    vregs_per_row = cols // lanes
+    flat = compact_ref.reshape(compact_ref.shape[1] * vregs_per_row, lanes)
+    src = window_ref.reshape(groups * rows_per_group, cols)
+    for group in range(groups):
+        first = rows_per_group + group * rows_per_group - offset
+
+        @pl.when(first > 0)
+        def _(group=group, first=first):
+            for j in range(vregs_per_row):
+                flat[
+                    pl.ds(
+                        first * vregs_per_row + j, rows_per_group, stride=vregs_per_row
+                    )
+                ] = src[
+                    pl.ds(group * rows_per_group, rows_per_group),
+                    pl.ds(j * lanes, lanes),
+                ].astype(compact_ref.dtype)
+
+    return compact_ref.at[:, pl.ds(rows_per_group, num_rows)]
 
 
 def load_and_select_states(

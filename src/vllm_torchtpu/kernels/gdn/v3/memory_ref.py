@@ -267,6 +267,58 @@ class InBufferedRef(BaseBufferedRef):
         ).wait()
 
 
+def row_window(
+    metadata_ref: MetadataRef, p_id: jax.Array, num_groups: int, cfg: config.GDNConfig
+) -> tuple[jax.Array, jax.Array]:
+    """First row group a PER_SEQ tile copies, and its first row's offset in it.
+
+    The window starts at the group holding the tile's first row, moved back
+    so it ends within the array.
+    """
+    rows_per_group = cfg.rows_per_group
+    window = cfg.row_window_groups(num_groups)
+    r_base = metadata_ref.p_id_to_r_base[p_id, 0]
+    first = jnp.minimum(r_base // rows_per_group, num_groups - window)
+    return first, r_base - first * rows_per_group
+
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class RowWindowRef(BaseBufferedRef):
+    """Input buffered ref copying a PER_SEQ tile's rows as whole row groups.
+
+    The source is [rows // P, P, cols] (`GDNConfig.rows_dtype`); a DMA can
+    only start on a whole (8, 128) tile, so the window holds the groups that
+    cover the tile's rows at any alignment, and `vmem_ldst.rows_to_compact`
+    picks the rows out.
+    """
+
+    def copy_in(self, src_ref: jax.Ref, grid_indices: tuple[int | jax.Array]):
+        assert self.sem_recvs is not None
+        assert self.window_ref is not None
+        assert self.cfg.seq_tile_size == 1
+        slot = self.current_copy_in_slot
+        vmem_ref = cast(jax.Ref, self.window_ref.at[slot])
+        first, _ = row_window(
+            self.metadata_ref, grid_indices[0], src_ref.shape[0], self.cfg
+        )
+        pltpu.make_async_copy(
+            src_ref.at[pl.ds(first, vmem_ref.shape[1])],
+            vmem_ref.at[0],
+            self.sem_recvs.at[slot],
+        ).start()
+
+    def wait_in(self, src_ref: jax.Ref, grid_indices: tuple[int | jax.Array]):
+        del src_ref, grid_indices
+        assert self.sem_recvs is not None
+        assert self.window_ref is not None
+        slot = self.current_wait_in_slot
+        vmem_ref = cast(jax.Ref, self.window_ref.at[slot])
+        pltpu.make_async_copy(
+            vmem_ref.at[0], vmem_ref.at[0], self.sem_recvs.at[slot]
+        ).wait()
+
+
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class OutBufferedRef(BaseBufferedRef):
@@ -553,9 +605,6 @@ def create_allocs(
         pipeline_mode=pipeline_mode,
     )
 
-    qkv_spec = block_spec_partial(block_shape=qkv_shape)
-    b_spec = block_spec_partial(block_shape=b_shape)
-    a_spec = block_spec_partial(block_shape=a_shape)
     in_buffered_partial = functools.partial(
         InBufferedRef.input,
         buffer_count=pipeline_mode.buffer_count,
@@ -563,9 +612,28 @@ def create_allocs(
         cfg=cfg,
         metadata_ref=metadata_ref,
     )
-    qkv_alloc = in_buffered_partial(spec=qkv_spec, dtype_or_type=qkv_ref)
+    rows_partial = in_buffered_partial
+    if cfg.rows_dtype is not None:
+        # [rows // P, P, cols] sources: whole row groups (`RowWindowRef`).
+        num_groups, rows_per_group = qkv_ref.shape[:2]
+        assert rows_per_group == cfg.rows_per_group
+        assert a_ref.shape[:2] == (num_groups, rows_per_group)
+        window = cfg.row_window_groups(num_groups)
+        qkv_shape = (1, window, rows_per_group, cfg.dim_size)
+        a_shape = (1, window, rows_per_group, cfg.aligned_gate_dim)
+        rows_partial = functools.partial(
+            RowWindowRef.input,
+            buffer_count=pipeline_mode.buffer_count,
+            use_lookahead=pipeline_mode.use_lookahead,
+            cfg=cfg,
+            metadata_ref=metadata_ref,
+        )
+    qkv_spec = block_spec_partial(block_shape=qkv_shape)
+    b_spec = block_spec_partial(block_shape=b_shape)
+    a_spec = block_spec_partial(block_shape=a_shape)
+    qkv_alloc = rows_partial(spec=qkv_spec, dtype_or_type=qkv_ref)
     b_alloc = in_buffered_partial(spec=b_spec, dtype_or_type=b_ref)
-    a_alloc = in_buffered_partial(spec=a_spec, dtype_or_type=a_ref)
+    a_alloc = rows_partial(spec=a_spec, dtype_or_type=a_ref)
 
     out_alloc = OutBufferedRef.output(
         spec=block_spec_partial(block_shape=out_shape),

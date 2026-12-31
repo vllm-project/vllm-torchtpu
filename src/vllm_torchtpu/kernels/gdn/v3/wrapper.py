@@ -54,9 +54,12 @@ def inner_kernel(
     weights_ref: memory_ref.WeightRefs,
     carry_conv_scratch_ref: jax.Ref | None,
     carry_recurrent_scratch_ref: jax.Ref | None,
+    qkv_rows_scratch_ref: jax.Ref | None = None,
+    a_rows_scratch_ref: jax.Ref | None = None,
     *,
     cfg: config.GDNConfig,
     p_id: jax.Array | None = None,
+    num_row_groups: int | None = None,
 ):
     """Orchestrates computation of Conv1D and GDN for a single tile.
 
@@ -80,14 +83,30 @@ def inner_kernel(
             convolution carry.
         carry_recurrent_scratch_ref: Optional VMEM scratch reference for inter-tile
             recurrent state carry.
+        qkv_rows_scratch_ref: With `cfg.rows_dtype`, the VMEM scratch qkv's row
+            window is laid out into; qkv_slot_ref then holds the window.
+        a_rows_scratch_ref: The same for a.
         cfg: GDN configuration object.
         p_id: Optional explicit tile index. Communication-fused outer kernels
             pass their global compute-tile index because their surrounding
             pipeline owns the Pallas program id.
+        num_row_groups: With `cfg.rows_dtype`, the row groups of the qkv and a
+            sources.
     """
 
     if p_id is None:
         p_id = pl.program_id(0)
+
+    if cfg.rows_dtype is not None:
+        assert qkv_rows_scratch_ref is not None and a_rows_scratch_ref is not None
+        assert num_row_groups is not None
+        _, offset = memory_ref.row_window(metadata_ref, p_id, num_row_groups, cfg)
+        qkv_slot_ref = vmem_ldst.rows_to_compact(
+            qkv_slot_ref, qkv_rows_scratch_ref, offset, cfg.chunk_size
+        )
+        a_slot_ref = vmem_ldst.rows_to_compact(
+            a_slot_ref, a_rows_scratch_ref, offset, cfg.chunk_size
+        )
 
     # Prepare states.
     real_sizes, prev_conv, prev_recurrent = vmem_ldst.load_and_select_states(
@@ -226,6 +245,8 @@ def outer_kernel(
     # Scratches.
     carry_conv_scratch_ref: jax.Array | None,
     carry_recurrent_scratch_ref: jax.Array | None,
+    qkv_rows_scratch_ref: jax.Array | None = None,
+    a_rows_scratch_ref: jax.Array | None = None,
     *,
     cfg: config.GDNConfig,
 ):
@@ -263,12 +284,18 @@ def outer_kernel(
         cfg=cfg,
     )
     num_tiles = metadata_ref.num_tiles[...]
-    body = functools.partial(inner_kernel, cfg=cfg)
+    body = functools.partial(
+        inner_kernel,
+        cfg=cfg,
+        num_row_groups=qkv_ref.shape[0] if cfg.rows_dtype is not None else None,
+    )
     scratches = (
         metadata_ref,
         weights_ref,
         carry_conv_scratch_ref,
         carry_recurrent_scratch_ref,
+        qkv_rows_scratch_ref,
+        a_rows_scratch_ref,
     )
     state_allocs = (conv_in_alloc, recurrent_in_alloc)
     out_allocs = (out_alloc, conv_out_alloc, recurrent_out_alloc)
@@ -523,6 +550,9 @@ def fused_conv1d_gdn(
             f"state; got conv={conv_dtype} recurrent={recurrent_dtype}."
         )
 
+    # The KDA PER_SEQ kernel reads qkv and a as the caller's rows (see
+    # `GDNConfig.rows_dtype`).
+    qkv_rows, a_rows = qkv, a
     qkv = qkv.astype(kernel_act_dtype)
     b = b.astype(kernel_act_dtype)
     a = a.astype(kernel_act_dtype)
@@ -717,8 +747,25 @@ def fused_conv1d_gdn(
     qkv = jnp.pad(qkv, ((0, batch_padding_size), (0, 0)))
     b = jnp.pad(b, ((0, batch_padding_size), (0, num_v_padding_size)))
     a = jnp.pad(a, ((0, batch_padding_size), (0, gate_padding_size)))
-    # The ring kernel reads rows; the pipelined kernels, [rows, 1, cols].
+    # The ring kernel reads rows; the pipelined kernels, [rows, 1, cols],
+    # except KDA's PER_SEQ one, which reads qkv and a as row groups.
     ring_acts = (qkv, b, a)
+    rows_dtype = None
+    if (
+        is_kda
+        and dim % num_lanes == 0
+        # Both are grouped by qkv's (8, 128) tile.
+        and qkv_rows.dtype == a_rows.dtype
+        # Dynamic tiling sizes the tile to VMEM for [rows, 1, cols] windows.
+        and not envs.TPU_ENABLE_GDN_DYNAMIC_TILING
+    ):
+        rows_dtype = qkv_rows.dtype
+        rows_per_group = 32 // jnp.dtype(rows_dtype).itemsize
+        num_rows = pl.cdiv(padded_batch_size, rows_per_group) * rows_per_group
+        qkv_rows = jnp.pad(qkv_rows, ((0, num_rows - batch_size), (0, 0)))
+        a_rows = jnp.pad(a_rows, ((0, num_rows - batch_size), (0, gate_padding_size)))
+        qkv_rows = qkv_rows.reshape(num_rows // rows_per_group, rows_per_group, -1)
+        a_rows = a_rows.reshape(num_rows // rows_per_group, rows_per_group, -1)
 
     qkv = qkv.reshape(padded_batch_size, 1, -1)
     b = b.reshape(padded_batch_size, 1, -1)
@@ -755,7 +802,9 @@ def fused_conv1d_gdn(
 
     def make_cfg(mode: config.GDNMode) -> config.GDNConfig:
         solve_chunk_size = None
+        mode_rows_dtype = None
         if mode == config.GDNMode.PER_SEQ:
+            mode_rows_dtype = rows_dtype
             tile_size = mixed_tile_size
             if (
                 is_kda
@@ -801,6 +850,7 @@ def fused_conv1d_gdn(
             is_shared=is_shared,
             transposed_state=transposed_recurrent_state,
             solve_chunk_size=solve_chunk_size,
+            rows_dtype=mode_rows_dtype,
         )
 
     def make_metadata(cfg: config.GDNConfig) -> memory_ref.MetadataRef:
@@ -867,6 +917,9 @@ def fused_conv1d_gdn(
             input_output_aliases[act_pos] = 0
 
         vmem_limit_bytes = config.GDNConfig.get_vmem_limit_bytes(window_size)
+        acts = (qkv, b, a)
+        if cfg.rows_dtype is not None:
+            acts = (qkv_rows, b, a_rows)
 
         return pl.pallas_call(
             functools.partial(outer_kernel, cfg=cfg),
@@ -891,9 +944,7 @@ def fused_conv1d_gdn(
             metadata=cfg.get_metadata(),
         )(
             metadata_obj,
-            qkv,
-            b,
-            a,
+            *acts,
             in_states,
             in_act,
             weights,
@@ -909,12 +960,18 @@ def fused_conv1d_gdn(
     run_per_seq = not batched_only
     total_tokens = jnp.minimum(query_start_loc[-1], batch_size)
     norm_pending = output_gate is not None
+    # One-token decodes come first, one row each, so they lie in the first
+    # num_seqs rows: a larger bucket hands the ring kernel only those.
+    ring_rows = padded_batch_size
+    if batched_cfg.window_size == 1:
+        ring_rows = min(ring_rows, pl.cdiv(num_seqs, num_sublanes) * num_sublanes)
+    ring_cfg = dataclasses.replace(batched_cfg, batch_size=ring_rows)
     if (
         not prefill_only
         and is_kda
         and batched_cfg.window_size == 1
         and zero_initialize_out
-        and decode.fits_in_vmem(batched_cfg)
+        and decode.fits_in_vmem(ring_cfg)
         # The ring kernel lays qkv out in whole lane columns.
         and dim % num_lanes == 0
     ):
@@ -928,9 +985,11 @@ def fused_conv1d_gdn(
             # One diagonal sub-block per chunk keeps the fused kernel's code
             # small; 16-token programs already run PER_SEQ at this chunk.
             per_seq_cfg = make_cfg(config.GDNMode.PER_SEQ)
+            # It reads the ring kernel's [rows, 1, cols] VMEM copies.
             per_seq_cfg = dataclasses.replace(
                 per_seq_cfg,
                 tile_size=min(per_seq_cfg.tile_size, per_seq_cfg.triangular_block_size),
+                rows_dtype=None,
             )
             per_seq = decode.PerSeqPhase(
                 kernel=functools.partial(outer_kernel, cfg=per_seq_cfg),
@@ -955,13 +1014,18 @@ def fused_conv1d_gdn(
         )
         out_act, out_states = decode.batched_decode(
             meta,
-            *ring_acts,
+            *(x[:ring_rows] for x in ring_acts),
             states,
             weights,
-            cfg=batched_cfg,
+            cfg=ring_cfg,
             per_seq=per_seq,
             norm=norm,
         )
+        if ring_rows < padded_batch_size:
+            # PER_SEQ writes the prefill rows into the full-size buffer.
+            out_act = jnp.pad(
+                out_act, ((0, padded_batch_size - ring_rows), (0, 0), (0, 0))
+            )
     elif not prefill_only:
         out_act, out_states = call_kernel(states, None, config.GDNMode.BATCHED)
     if run_per_seq:

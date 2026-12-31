@@ -92,6 +92,13 @@ class GDNConfig:
     # (`compute_kda.chunked_kda` runs the tile's solves back to back, passing
     # the state on). None solves the whole tile at once.
     solve_chunk_size: int | None = None
+    # PER_SEQ only. When set, qkv and a arrive as the caller's [rows, cols]
+    # activations in this dtype, grouped [rows // P, P, cols] by their
+    # (8, 128) tile (P = `rows_per_group`): each tile copies the aligned
+    # groups holding its rows and lays them out one row per vreg row itself
+    # (`vmem_ldst.rows_to_compact`), so no [rows, 1, cols] relayout copy runs
+    # before the kernel. None reads [rows, 1, cols] operands.
+    rows_dtype: jnp.dtype | None = None
 
     @property
     def conv_hbm_offset(self) -> int:
@@ -123,6 +130,16 @@ class GDNConfig:
         if self.solve_chunk_size is None:
             return self.chunk_size
         return min(self.solve_chunk_size, self.chunk_size)
+
+    @property
+    def rows_per_group(self) -> int:
+        """Rows of one (8, 128) tile of `rows_dtype`: 8 for 32-bit, 16 for 16-bit."""
+        assert self.rows_dtype is not None
+        return 32 // jnp.dtype(self.rows_dtype).itemsize
+
+    def row_window_groups(self, num_groups: int) -> int:
+        """Row groups a tile copies: its rows at any alignment, within the array."""
+        return min(pl.cdiv(self.chunk_size, self.rows_per_group) + 1, num_groups)
 
     @property
     def seq_tile_size(self) -> int:
@@ -320,8 +337,21 @@ class GDNConfig:
         if self.mode == GDNMode.PER_SEQ:
             carry_conv_scratch = pltpu.VMEM(conv_shape, jnp.float32)
             carry_recurrent_scratch = pltpu.VMEM(recurrent_shape, jnp.float32)
-
-        return dict(
+        scratch = dict(
             carry_conv_scratch_ref=carry_conv_scratch,
             carry_recurrent_scratch_ref=carry_recurrent_scratch,
         )
+        if self.rows_dtype is not None:
+            assert self.mode == GDNMode.PER_SEQ
+            # A row group of headroom before the tile's rows and two after,
+            # where the window's other rows land (`vmem_ldst.rows_to_compact`).
+            rows = self.chunk_size + 3 * self.rows_per_group
+            scratch.update(
+                qkv_rows_scratch_ref=pltpu.VMEM(
+                    (1, rows, 1, self.dim_size), jnp.float32
+                ),
+                a_rows_scratch_ref=pltpu.VMEM(
+                    (1, rows, 1, self.aligned_gate_dim), jnp.float32
+                ),
+            )
+        return scratch

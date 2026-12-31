@@ -408,6 +408,19 @@ _SHAPES = (
         beta_scale=2.0,
         initial_state=True,
     ),
+    # GLM-5.3-Flash at TP8 (eight heads per rank): two decode rows ahead of
+    # two resumed prefills, in a bucket larger than the request slots. The
+    # decode rows run on the ring kernel over the first rows only, and the
+    # 200-row prefill spans two two-solve PER_SEQ tiles, the second partly
+    # filled.
+    dict(
+        name="glm53_heads_mixed_bucket",
+        max_reqs=4,
+        q_loc=[0, 1, 2, 133, 333],
+        distribution=[2, 4, 4],
+        n_v=8,
+        initial_state=True,
+    ),
 )
 
 # Kimi-Linear-48B sets no bound; every K3 variant sets -5.0.

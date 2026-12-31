@@ -114,9 +114,10 @@ def fits_in_vmem(cfg: config.GDNConfig) -> bool:
     output block up to an eighth (here), which leaves 3/8 for the conv/KDA
     weights, one tile's compute intermediates, the one-row-per-vreg-row copy
     of qkv/b/a and, in a decode-shaped program, the output gate, the f32
-    output rows and the PER_SEQ phase's double-buffered windows. Larger buckets
-    (mixed prefill steps) keep the pipelined kernel, which streams rows from
-    HBM.
+    output rows and the PER_SEQ phase's double-buffered windows. A bucket with
+    more rows than request slots (a mixed prefill step) hands the ring only
+    its first num_seqs rows, where the one-token decodes are
+    (`wrapper.fused_conv1d_gdn`).
     """
     row_bytes = (
         jnp.dtype(cfg.dtypes.act_in).itemsize
