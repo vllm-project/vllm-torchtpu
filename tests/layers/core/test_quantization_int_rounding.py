@@ -23,7 +23,11 @@ stay untouched.
 import pytest
 import torch
 
-from vllm_torchtpu.layers.core.quantization import dequantize_tensor, quantize_tensor
+from vllm_torchtpu.layers.core.quantization import (
+    dequantize_tensor,
+    quantize_tensor,
+    static_per_tensor_quantize_tensor,
+)
 
 
 def _truncating_quantize(
@@ -116,3 +120,13 @@ def test_float_targets_keep_the_sub_unit_grid():
 
     assert scale.item() == 1.0
     torch.testing.assert_close(q.float(), tensor)
+
+
+def test_static_per_tensor_quantize_rounds_integers_and_rejects_nonpositive_scale():
+    tensor = torch.tensor([0.99, 1.99, -0.99, -1.99], dtype=torch.float32)
+    q = static_per_tensor_quantize_tensor(tensor, torch.int8, scale=1.0)
+    torch.testing.assert_close(q, torch.tensor([1, 2, -1, -2], dtype=torch.int8))
+
+    for bad_scale in (0.0, -1.0):
+        with pytest.raises(ValueError, match="positive"):
+            static_per_tensor_quantize_tensor(tensor, torch.int8, scale=bad_scale)

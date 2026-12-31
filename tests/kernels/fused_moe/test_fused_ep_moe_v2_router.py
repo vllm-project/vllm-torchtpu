@@ -138,3 +138,21 @@ def test_the_bias_moves_the_selection_and_not_the_weights():
         "the fixture's bias does not reorder the top-k, so this test cannot "
         "tell a kernel that applies it from one that ignores it"
     )
+
+
+def test_masked_neg_inf_experts_do_not_duplicate_expert_zero():
+    """With fewer than topk finite experts, already-picked experts must never
+    be selected again when remaining experts are -inf or NaN."""
+    scores = np.full((8, 16), -np.inf, dtype=np.float32)
+    weights = np.zeros((8, 16), dtype=np.float32)
+    scores[:, 0] = 0.8
+    scores[:, 1] = 0.2
+    weights[:, 0] = 0.8
+    weights[:, 1] = 0.2
+    # Also include a NaN column in row 1 to verify NaN + -inf mixing.
+    scores[1, 3] = np.nan
+
+    w, idx = _select(scores, weights, topk=4, block_rows=8)
+    for row in range(8):
+        assert len(set(idx[row].tolist())) == 4, f"duplicate expert in {idx[row]}"
+    np.testing.assert_allclose(w.sum(axis=1), np.ones(8, dtype=np.float32), atol=1e-6)
