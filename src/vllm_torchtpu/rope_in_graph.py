@@ -459,8 +459,7 @@ def spec_from_module(module: nn.Module) -> RopeInGraphSpec | None:
         return entry.build_spec(module)
 
 
-_INV_FREQ_TENSORS_ATTR = "_in_graph_inv_freq_tensors"
-_MROPE_MASKS_ATTR = "_in_graph_mrope_masks"
+_IN_GRAPH_TENSORS_ATTR = "_in_graph_tensors"
 
 
 def _can_materialize_on_device(device: torch.device) -> bool:
@@ -519,6 +518,52 @@ def _materialize_mrope_masks(
     return is_h, is_w
 
 
+class _InGraphTensorCache:
+    """Holds pre-materialized fp32 `inv_freq` and bool M-RoPE mask tensors.
+
+    Stored as a plain attribute (not an `nn.Module` buffer) so `module.buffers()`
+    stays empty. Custom `__deepcopy__` re-materializes from `spec` so copying a
+    CPU module inside `FakeTensorMode` never calls `torch.Tensor.__deepcopy__`.
+    """
+
+    def __init__(
+        self,
+        spec: RopeInGraphSpec,
+        device: torch.device,
+        *,
+        inv_freq_tensors: tuple[torch.Tensor, ...] | None = None,
+    ) -> None:
+        self.spec = spec
+        self.device = _normalize_device(device)
+        self.inv_freq_tensors: tuple[torch.Tensor, ...] | None
+        self.mrope_masks: tuple[torch.Tensor, torch.Tensor] | None = None
+        if (
+            inv_freq_tensors is not None
+            and len(inv_freq_tensors) == len(spec.segments)
+            and all(
+                t.device == self.device and t.dtype == torch.float32
+                for t in inv_freq_tensors
+            )
+        ):
+            self.inv_freq_tensors = inv_freq_tensors
+        elif _can_materialize_on_device(self.device):
+            self.inv_freq_tensors = tuple(
+                _materialize_f32_vector(seg.inv_freq, self.device)
+                for seg in spec.segments
+            )
+        else:
+            self.inv_freq_tensors = None
+        if self.inv_freq_tensors is not None and spec.dim_modalities is not None:
+            self.mrope_masks = _materialize_mrope_masks(
+                spec.dim_modalities, self.device
+            )
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> _InGraphTensorCache:
+        copied = _InGraphTensorCache(self.spec, self.device)
+        memo[id(self)] = copied
+        return copied
+
+
 def install_in_graph_tensors(
     module: nn.Module,
     spec: RopeInGraphSpec,
@@ -528,48 +573,35 @@ def install_in_graph_tensors(
 ) -> tuple[torch.Tensor, ...] | None:
     """Attaches small fp32 `inv_freq` (and bool M-RoPE mask) tensors to `module`.
 
-    Stored as plain attributes in `module.__dict__` (not registered buffers) so
+    Stored as a plain attribute in `module.__dict__` (not registered buffers) so
     `module.buffers()` stays empty while compiled traces read one pre-materialized
     1-D tensor per segment (~256 B for rotary_dim=128) instead of rebuilding
     `inv_freq` via `torch.stack([torch.full(...)])` in every layer.
     """
-    dev = _normalize_device(device)
-    if (
-        inv_freq_tensors is not None
-        and len(inv_freq_tensors) == len(spec.segments)
-        and all(t.device == dev and t.dtype == torch.float32 for t in inv_freq_tensors)
-    ):
-        tensors = inv_freq_tensors
-    elif _can_materialize_on_device(dev):
-        tensors = tuple(
-            _materialize_f32_vector(seg.inv_freq, dev) for seg in spec.segments
-        )
-    else:
+    cache = _InGraphTensorCache(spec, device, inv_freq_tensors=inv_freq_tensors)
+    if cache.inv_freq_tensors is None:
         clear_in_graph_tensors(module)
         return None
-    module.__dict__[_INV_FREQ_TENSORS_ATTR] = tensors
-    if spec.dim_modalities is not None:
-        module.__dict__[_MROPE_MASKS_ATTR] = _materialize_mrope_masks(
-            spec.dim_modalities, dev
-        )
-    else:
-        module.__dict__.pop(_MROPE_MASKS_ATTR, None)
-    return tensors
+    module.__dict__[_IN_GRAPH_TENSORS_ATTR] = cache
+    return cache.inv_freq_tensors
 
 
 def clear_in_graph_tensors(module: nn.Module) -> None:
     """Removes pre-materialized in-graph RoPE tensor attributes from `module`."""
-    module.__dict__.pop(_INV_FREQ_TENSORS_ATTR, None)
-    module.__dict__.pop(_MROPE_MASKS_ATTR, None)
+    module.__dict__.pop(_IN_GRAPH_TENSORS_ATTR, None)
 
 
 def module_inv_freq_tensors(
     module: nn.Module, spec: RopeInGraphSpec
 ) -> tuple[torch.Tensor, ...] | None:
     """Returns pre-materialized per-segment `inv_freq` tensors on `module`."""
-    tensors = getattr(module, _INV_FREQ_TENSORS_ATTR, None)
-    if isinstance(tensors, tuple) and len(tensors) == len(spec.segments):
-        return cast(tuple[torch.Tensor, ...], tensors)
+    cache = getattr(module, _IN_GRAPH_TENSORS_ATTR, None)
+    if (
+        isinstance(cache, _InGraphTensorCache)
+        and cache.inv_freq_tensors is not None
+        and len(cache.inv_freq_tensors) == len(spec.segments)
+    ):
+        return cache.inv_freq_tensors
     return None
 
 
@@ -577,14 +609,9 @@ def module_mrope_masks(
     module: nn.Module,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Returns pre-materialized `(is_h, is_w)` M-RoPE masks on `module`."""
-    masks = getattr(module, _MROPE_MASKS_ATTR, None)
-    if (
-        isinstance(masks, tuple)
-        and len(masks) == 2
-        and isinstance(masks[0], torch.Tensor)
-        and isinstance(masks[1], torch.Tensor)
-    ):
-        return masks[0], masks[1]
+    cache = getattr(module, _IN_GRAPH_TENSORS_ATTR, None)
+    if isinstance(cache, _InGraphTensorCache):
+        return cache.mrope_masks
     return None
 
 
@@ -903,6 +930,18 @@ class InGraphCosSinCache:
     def size(self, dim: int | None = None) -> Any:
         return self.shape if dim is None else self.shape[dim]
 
+    def __deepcopy__(self, memo: dict[int, Any]) -> InGraphCosSinCache:
+        copied = InGraphCosSinCache(
+            self.segments,
+            self.dtype,
+            *self.shape,
+            half=self._half,
+            device=self.device,
+            cache_dtype=self.cache_dtype,
+        )
+        memo[id(self)] = copied
+        return copied
+
     def to(self, *args: Any, **kwargs: Any) -> InGraphCosSinCache:
         device: torch.device | str | None = kwargs.get("device")
         dtype: torch.dtype | None = kwargs.get("dtype")
@@ -1137,13 +1176,11 @@ def apply_in_graph_cache_transform(module: nn.Module, fn: Any) -> None:
         new_device = _normalize_device(probe.device)
         module.__dict__["_in_graph_rope_device"] = new_device
     if isinstance(spec, RopeInGraphSpec) and new_device is not None:
+        cur_cache = module.__dict__.get(_IN_GRAPH_TENSORS_ATTR)
         needs_install = (
             new_device != prev_device
-            or _INV_FREQ_TENSORS_ATTR not in module.__dict__
-            or (
-                spec.dim_modalities is not None
-                and _MROPE_MASKS_ATTR not in module.__dict__
-            )
+            or not isinstance(cur_cache, _InGraphTensorCache)
+            or cur_cache.device != new_device
         )
         if needs_install:
             install_in_graph_tensors(

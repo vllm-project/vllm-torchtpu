@@ -1618,17 +1618,21 @@ def test_in_graph_tensors_avoid_scalar_fx_blowup_and_survive_apply() -> None:
     # .to(bfloat16) must keep inv_freq in fp32 and M-RoPE masks in bool, and
     # .to("meta").to_empty(device="cpu") must re-materialize exact values.
     uut_rope = uut_rope.to(dtype=torch.bfloat16)
-    inv_tensors = getattr(uut_rope, rope_in_graph._INV_FREQ_TENSORS_ATTR)
-    assert inv_tensors[0].dtype == torch.float32
+    rope_spec = uut_rope._in_graph_spec
+    assert rope_spec is not None
+    inv_tensors = rope_in_graph.module_inv_freq_tensors(uut_rope, rope_spec)
+    assert inv_tensors is not None and inv_tensors[0].dtype == torch.float32
     expected_inv = inv_tensors[0].clone()
     uut_rope = uut_rope.to("meta").to_empty(device="cpu")
-    restored_inv = getattr(uut_rope, rope_in_graph._INV_FREQ_TENSORS_ATTR)[0]
-    assert restored_inv.dtype == torch.float32
-    assert torch.equal(restored_inv, expected_inv)
+    restored = rope_in_graph.module_inv_freq_tensors(uut_rope, rope_spec)
+    assert restored is not None and restored[0].dtype == torch.float32
+    assert torch.equal(restored[0], expected_inv)
     assert sum(b.numel() for b in uut_rope.buffers()) == 0
 
     uut_mrope = uut_mrope.to(dtype=torch.bfloat16).to("meta").to_empty(device="cpu")
-    h_mask, w_mask = getattr(uut_mrope, rope_in_graph._MROPE_MASKS_ATTR)
+    masks = rope_in_graph.module_mrope_masks(uut_mrope)
+    assert masks is not None
+    h_mask, w_mask = masks
     assert h_mask.dtype == torch.bool and w_mask.dtype == torch.bool
     assert int(h_mask.sum()) == 24 and int(w_mask.sum()) == 24
     assert sum(b.numel() for b in uut_mrope.buffers()) == 0
