@@ -36,7 +36,7 @@ from vllm_torchtpu.additional_config_flags import (
     additional_config_bool,
 )
 from vllm_torchtpu.layers.adapter.sample import rejection_sampler as rs
-from vllm_torchtpu.runner import min_tokens, tpu_runner
+from vllm_torchtpu.runner import min_tokens, spec_verify_argmax, tpu_runner
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
 
@@ -161,11 +161,11 @@ def test_shared_stop_where_matches_scatter_and_stages_h2d(
         runner = _verify_runner(
             spec_k=3, synthetic=synthetic, min_tokens_shared_stop_where=enabled
         )
-        dense_spy = MagicMock(wraps=runner.spec_bonus_and_target_logits)
+        dense_spy = MagicMock(wraps=spec_verify_argmax.spec_bonus_and_target_argmax)
         masked_spy = MagicMock(wraps=min_tokens.spec_bonus_and_target_argmax_masked)
-        runner.spec_bonus_and_target_logits = dense_spy
         gen = torch.Generator(device="cpu").manual_seed(99)
         with (
+            patch.object(spec_verify_argmax, "spec_bonus_and_target_argmax", dense_spy),
             patch.object(min_tokens, "spec_bonus_and_target_argmax_masked", masked_spy),
             torch.compiler.set_stance("force_eager"),
         ):
@@ -327,13 +327,13 @@ def test_shared_stop_where_fallbacks(case: str) -> None:
     runner, min_toks, allow_shared, all_greedy, grammar_output, processors = build_case(
         True
     )
-    dense_spy = MagicMock(wraps=runner.spec_bonus_and_target_logits)
+    dense_spy = MagicMock(wraps=spec_verify_argmax.spec_bonus_and_target_argmax)
     gather_spy = MagicMock(wraps=runner.spec_gather_bonus_and_target_logits)
     masked_spy = MagicMock(wraps=min_tokens.spec_bonus_and_target_argmax_masked)
-    runner.spec_bonus_and_target_logits = dense_spy
     runner.spec_gather_bonus_and_target_logits = gather_spy
 
     with (
+        patch.object(spec_verify_argmax, "spec_bonus_and_target_argmax", dense_spy),
         patch.object(min_tokens, "spec_bonus_and_target_argmax_masked", masked_spy),
         torch.compiler.set_stance("force_eager"),
     ):
@@ -585,21 +585,19 @@ def test_precompile_warms_shared_stop_masked_helper(
         return orig_masked(*args, **kwargs)
 
     monkeypatch.setattr(min_tokens, "spec_bonus_and_target_argmax_masked", spy_masked)
-    runner.spec_bonus_and_target_logits = (
-        TPUModelRunner.spec_bonus_and_target_logits.__get__(runner)
-    )
     runner.spec_gather_bonus_and_target_logits = (
         TPUModelRunner.spec_gather_bonus_and_target_logits.__get__(runner)
-    )
-    runner._precompile_rejection_sampler_from_argmax = (
-        TPUModelRunner._precompile_rejection_sampler_from_argmax.__get__(runner)
     )
 
     with torch.compiler.set_stance("force_eager"):
         TPUModelRunner._precompile_rejection_sampler(runner)  # type: ignore[arg-type]
 
     argmax_calls = [kw for kw in rs_calls if kw.get("target_argmax") is not None]
-    assert len(argmax_calls) == len(masked_calls)
+    assert len(argmax_calls) == len(expected_pairs) == 2
+    for kw in argmax_calls:
+        assert kw["target_logits"] is None
+        assert kw["target_argmax"] is not None
+        assert (kw["accept_u"] is not None) is is_synthetic
     if enabled and not dp_lockstep:
         assert len(masked_calls) == len(expected_pairs) == 2
         assert sorted(active_rows.shape[0] for active_rows, _ in masked_calls) == [
@@ -610,10 +608,6 @@ def test_precompile_warms_shared_stop_masked_helper(
             assert active_rows.dtype == torch.bool and active_rows.ndim == 1
             assert shared_stop_ids.dtype == torch.int32
             assert shared_stop_ids.shape == (8,)
-        for kw in argmax_calls:
-            assert kw["target_logits"] is None
-            assert kw["target_argmax"] is not None
-            assert (kw["accept_u"] is not None) is is_synthetic
     else:
         assert len(masked_calls) == 0
 
@@ -646,10 +640,9 @@ def test_compiled_shared_stop_argmax_masked_on_tpu_matches_reference(
     ref_runner = _verify_runner(spec_k=3)
     with torch.compiler.set_stance("force_eager"):
         ref_logits = min_tokens.apply_stop_table(ref_runner, logits, *table)
-        ref_bonus, ref_target = ref_runner.spec_bonus_and_target_logits(
+        ref_bonus, ref_target_argmax = spec_verify_argmax.spec_bonus_and_target_argmax(
             ref_logits, md.bonus_logits_indices, md.target_logits_indices
         )
-        ref_target_argmax = torch.argmax(ref_target, dim=-1)
 
     tpu = torch.device("tpu")
     tpu_runner_stub = SimpleNamespace(

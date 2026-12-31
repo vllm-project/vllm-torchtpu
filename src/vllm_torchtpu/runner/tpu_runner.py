@@ -208,6 +208,7 @@ from vllm_torchtpu.runner import (
     routed_experts,
     spec_boundary_state,
     spec_seed_rows,
+    spec_verify_argmax,
     thinking_budget_tracker,
     token_id_logprobs,
     token_lookback,
@@ -6305,8 +6306,10 @@ class TPUModelRunner(GPUModelRunner):
                         )
                     )
                 else:
-                    bonus_token_ids, target_logits = self.spec_bonus_and_target_logits(
-                        logits, md.bonus_logits_indices, md.target_logits_indices
+                    bonus_token_ids, target_argmax = (
+                        spec_verify_argmax.spec_bonus_and_target_argmax(
+                            logits, md.bonus_logits_indices, md.target_logits_indices
+                        )
                     )
             else:
                 bonus_logits, target_logits = self.spec_gather_bonus_and_target_logits(
@@ -9037,14 +9040,21 @@ class TPUModelRunner(GPUModelRunner):
         produce so the real call is a cache hit. Shared sync + async.
 
         Both verify sub-branches are distinct ``dynamic=False`` graphs, so warm
-        each: greedy (``do_sampling=False`` ->
-        ``_greedy_rejection_sample_with_segment``, prelude
-        ``spec_bonus_and_target_logits``) and non-greedy (``do_sampling=True``
-        -> ``_random_rejection_sample_with_segment``, prelude
-        ``spec_gather_bonus_and_target_logits``). Which one runs is decided per
-        step by ``input_batch.all_greedy`` and ``grammar_output``, so both are
-        reachable and must be pre-compiled here; the greedy + structured-output
-        combination reuses graphs warmed by these two passes.
+        each: greedy (``do_sampling=False`` -> prelude
+        ``spec_verify_argmax.spec_bonus_and_target_argmax`` (or
+        ``min_tokens_mask.warmup_shared_stop_argmax_masked`` when
+        ``self._min_tokens_shared_stop_where`` is enabled) plus
+        ``_greedy_rejection_sample_from_argmax`` — the latter is skipped here
+        when ``self._greedy_head_owner is not None`` because
+        ``_precompile_top_token_verify_sweep`` warms it via
+        ``spec_verify_argmax.warmup_greedy_verify_from_argmax`` — plus the dense
+        greedy fallback ``_greedy_rejection_sample_with_segment`` used when
+        grammar or chunk processors require dense logits) and non-greedy
+        (``do_sampling=True`` -> ``_random_rejection_sample_with_segment``,
+        prelude ``spec_gather_bonus_and_target_logits``). Which one runs is
+        decided per step by ``input_batch.all_greedy``, ``grammar_output``, and
+        chunk ``processors``, so all reachable combinations must be pre-compiled
+        here.
         """
         if not (self._is_async_drafter):
             return
@@ -9090,24 +9100,25 @@ class TPUModelRunner(GPUModelRunner):
                     self.device
                 )
                 # --- greedy verify path (do_sampling=False) ---
-                bonus_token_ids, target_logits_warm = self.spec_bonus_and_target_logits(
-                    dummy_logits, bonus_logits_indices, target_logits_indices
+                bonus_token_ids, out = spec_verify_argmax.warmup_greedy_verify_argmax(
+                    self,
+                    dummy_logits,
+                    draft_token_ids,
+                    draft_lengths,
+                    bonus_logits_indices,
+                    target_logits_indices,
+                    segment_ids,
+                    group_indices,
+                    k,
+                    warm_accept_u,
                 )
-                out = self.rejection_sampler(
-                    draft_token_ids=draft_token_ids,
-                    num_draft_tokens=draft_lengths,
-                    target_logits=target_logits_warm,
-                    bonus_token_ids=bonus_token_ids,
-                    segment_ids=segment_ids,
-                    group_indices=group_indices,
-                    max_draft_tokens=k,
-                    accept_u=(
-                        warm_accept_u if self.rejection_sampler.synthetic_mode else None
-                    ),
-                )
-                synchronize_tensors(out)
+                synchronize_tensors(out if out is not None else bonus_token_ids)
                 if self._min_tokens_shared_stop_where:
-                    bonus_token_ids_m, target_argmax_m = (
+                    # Outputs match spec_bonus_and_target_argmax's shapes and
+                    # dtypes (int64, int64), so _greedy_rejection_sample_from_argmax
+                    # is already warmed by warmup_greedy_verify_argmax (or
+                    # _precompile_top_token_verify_sweep).
+                    synchronize_tensors(
                         min_tokens_mask.warmup_shared_stop_argmax_masked(
                             self,
                             dummy_logits,
@@ -9115,18 +9126,25 @@ class TPUModelRunner(GPUModelRunner):
                             target_logits_indices,
                         )
                     )
-                    self._precompile_rejection_sampler_from_argmax(
-                        draft_token_ids=draft_token_ids,
-                        draft_lengths=draft_lengths,
-                        bonus_token_ids=bonus_token_ids_m,
-                        target_argmax=target_argmax_m,
-                        segment_ids=segment_ids,
-                        group_indices=group_indices,
-                        warm_accept_u=warm_accept_u,
-                    )
-                # --- non-greedy verify path (do_sampling=True) ---
+                # --- non-greedy & dense greedy fallback prelude ---
                 _, target_logits_ng = self.spec_gather_bonus_and_target_logits(
                     dummy_logits, bonus_logits_indices, target_logits_indices
+                )
+                # Also warm the greedy fallback (target_logits without
+                # argmax-first) used when grammar or processors require dense
+                # logits.
+                synchronize_tensors(
+                    spec_verify_argmax.warmup_greedy_verify_dense_fallback(
+                        self,
+                        draft_token_ids,
+                        draft_lengths,
+                        target_logits_ng,
+                        bonus_token_ids,
+                        segment_ids,
+                        group_indices,
+                        k,
+                        warm_accept_u,
+                    )
                 )
                 warm_temps = torch.zeros(
                     (num_tokens, 1),
@@ -9238,34 +9256,6 @@ class TPUModelRunner(GPUModelRunner):
                     num_reqs,
                 )
 
-    def _precompile_rejection_sampler_from_argmax(
-        self,
-        *,
-        draft_token_ids: torch.Tensor,
-        draft_lengths: torch.Tensor,
-        bonus_token_ids: torch.Tensor,
-        target_argmax: torch.Tensor,
-        segment_ids: torch.Tensor,
-        group_indices: torch.Tensor,
-        warm_accept_u: torch.Tensor,
-    ) -> None:
-        """Warm the from-argmax rejection-sampler graph shared by top-tokens
-        and shared-stop masked verify."""
-        assert self.rejection_sampler is not None
-        assert self.speculative_config is not None
-        out = self.rejection_sampler(
-            draft_token_ids=draft_token_ids,
-            num_draft_tokens=draft_lengths,
-            target_logits=None,
-            bonus_token_ids=bonus_token_ids,
-            segment_ids=segment_ids,
-            group_indices=group_indices,
-            max_draft_tokens=self.speculative_config.num_speculative_tokens,
-            accept_u=warm_accept_u if self.rejection_sampler.synthetic_mode else None,
-            target_argmax=target_argmax,
-        )
-        synchronize_tensors(out)
-
     def _precompile_top_token_verify(
         self,
         num_tokens: int,
@@ -9278,19 +9268,23 @@ class TPUModelRunner(GPUModelRunner):
         warm_accept_u: torch.Tensor,
     ) -> None:
         """The greedy verify path on greedy tokens (TPU_GREEDY_TOP_TOKENS)."""
+        assert self.speculative_config is not None
         tokens = torch.zeros((num_tokens, 1), dtype=torch.int64).to(self.device)
         bonus_token_ids, target_argmax = self.spec_bonus_and_target_tokens(
             tokens, bonus_logits_indices, target_logits_indices
         )
-        self._precompile_rejection_sampler_from_argmax(
+        out = spec_verify_argmax.warmup_greedy_verify_from_argmax(
+            self,
             draft_token_ids=draft_token_ids,
             draft_lengths=draft_lengths,
             bonus_token_ids=bonus_token_ids,
             target_argmax=target_argmax,
             segment_ids=segment_ids,
             group_indices=group_indices,
+            max_draft_tokens=self.speculative_config.num_speculative_tokens,
             warm_accept_u=warm_accept_u,
         )
+        synchronize_tensors(out)
 
     def _precompile_sampling_subgraphs(self) -> None:
         """Compile sampling-path subgraphs so their bottom-HBM reservations
@@ -11445,26 +11439,6 @@ class TPUModelRunner(GPUModelRunner):
             raise RuntimeError("greedy top-token path requires a greedy head owner")
         return greedy_top_tokens.top_tokens(self._greedy_head_owner, hidden_states)
 
-    @helper_compile("spec_bonus_and_target_logits")
-    def spec_bonus_and_target_logits(
-        self,
-        logits: torch.Tensor,
-        bonus_logits_indices: torch.Tensor,
-        target_logits_indices: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        # Spec-decode verify prelude: gather the bonus-token logits + argmax, and
-        # gather the target_logits rows for the rejection sampler, in ONE compiled
-        # region keyed on [num_tokens, num_reqs] shapes. Run raw (the
-        # logits[indices] gathers + argmax at the verify site), these are eager
-        # ops torch-tpu's DEFER_AND_FUSE fuses with the live per-step dispatch
-        # into per-context programs (the cold target-side recompiles). index_select
-        # is value-identical to logits[indices]. Same pattern as the draft wraps.
-        bonus_token_ids = torch.argmax(
-            torch.index_select(logits, 0, bonus_logits_indices), dim=-1
-        )
-        target_logits = torch.index_select(logits, 0, target_logits_indices)
-        return bonus_token_ids, target_logits
-
     @helper_compile("spec_bonus_and_target_tokens")
     def spec_bonus_and_target_tokens(
         self,
@@ -11472,8 +11446,8 @@ class TPUModelRunner(GPUModelRunner):
         bonus_logits_indices: torch.Tensor,
         target_logits_indices: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        # spec_bonus_and_target_logits on the greedy tokens ([rows, 1]) of
-        # TPU_GREEDY_TOP_TOKENS: the same rows, already argmaxed.
+        # spec_verify_argmax.spec_bonus_and_target_argmax equivalent on the
+        # greedy tokens ([rows, 1]) of TPU_GREEDY_TOP_TOKENS: already argmaxed.
         bonus_token_ids = torch.index_select(tokens, 0, bonus_logits_indices)
         target_argmax = torch.index_select(tokens, 0, target_logits_indices)
         return bonus_token_ids.view(-1), target_argmax.view(-1)
@@ -11485,14 +11459,14 @@ class TPUModelRunner(GPUModelRunner):
         bonus_logits_indices: torch.Tensor,
         target_logits_indices: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        # Non-greedy verify prelude: gather the bonus-token logits and the
+        # Dense verify prelude: gather the bonus-token logits and the
         # target_logits rows in ONE compiled region keyed on [num_reqs,
-        # num_tokens] shapes. Unlike the greedy spec_bonus_and_target_logits,
-        # the bonus row is kept as FULL logits (not argmax'd) because the
-        # non-greedy path samples the bonus token from them. Run raw, the
-        # logits[indices] gathers are eager ops torch-tpu's DEFER_AND_FUSE fuses
-        # with the live per-step dispatch into per-context programs (cold
-        # recompiles).index_select is value-identical to logits[indices].
+        # num_tokens] shapes. Unlike spec_verify_argmax.spec_bonus_and_target_argmax,
+        # both bonus and target rows are kept as FULL logits so grammar masks,
+        # chunk processors, and non-greedy bonus sampling can inspect them. Run
+        # raw, the logits[indices] gathers are eager ops torch-tpu's DEFER_AND_FUSE
+        # fuses with the live per-step dispatch into per-context programs (cold
+        # recompiles). index_select is value-identical to logits[indices].
         bonus_logits = torch.index_select(logits, 0, bonus_logits_indices)
         target_logits = torch.index_select(logits, 0, target_logits_indices)
         return bonus_logits, target_logits

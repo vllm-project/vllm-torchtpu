@@ -3353,3 +3353,39 @@ def test_default_runai_streamer_memory_limit_survives_dp_collapse_reentry(
     with _device_left_unset():
         TpuPlatform.check_and_update_config(vllm_config)
     assert vllm_config.additional_config == {TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY: 5 << 30}
+
+
+def test_get_device_name_returns_empty_string_when_torchtpu_returns_none(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """CPU-only runs may see torch.tpu.get_device_name() return None."""
+    import sys
+    import types
+
+    fake_tpu = types.ModuleType("torch.tpu")
+    fake_tpu.get_device_name = lambda: None  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "torch.tpu", fake_tpu)
+    monkeypatch.setattr(torch, "tpu", fake_tpu, raising=False)
+
+    assert TpuPlatform.get_device_name() == ""
+    assert TpuPlatform.fp8_dtype() == torch.float8_e4m3fn
+
+
+def _assert_hardware_queries_keep_runtime_uninitialized() -> None:
+    import torch
+    from torch.tpu import is_initialized
+
+    from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+
+    name = TpuPlatform.get_device_name()
+    assert isinstance(name, str) and name.lower().startswith("tpu"), name
+    assert torch.accelerator.device_count() > 0
+    assert is_initialized() is False
+
+
+@pytest.mark.tpu_test
+def test_hardware_queries_do_not_initialize_tpu_runtime():
+    """Unmocked hardware queries must return valid TPU info without starting PJRT."""
+    from tests.distributed.tpu_test_utils import run_in_isolated_process
+
+    run_in_isolated_process(_assert_hardware_queries_keep_runtime_uninitialized)
