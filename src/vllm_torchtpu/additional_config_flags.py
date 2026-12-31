@@ -79,7 +79,10 @@ MOE_PACKED_DISPATCH_KEY = "tpu_moe_packed_dispatch"
 ROUTING_MOE_GMM_VMEM_FRACTION_KEY = "tpu_routing_moe_gmm_vmem_fraction"
 
 # Opt-in fused EP MoE v2 kernel for unquantized (bf16) experts, as the FP8 method
-# uses it. Needs USE_MOE_FUSED_EP_KERNEL=1. Off by default.
+# uses it. Needs USE_MOE_FUSED_EP_KERNEL=1. Off by default because only one model
+# (OLMo 3.5 Small) is measured, and there batch 1 was about 5% slower at EP8.
+# TODO: Drop this key and follow USE_MOE_FUSED_EP_KERNEL alone once A/Bs on more
+# bf16 models show no TPOT loss at EP8 and wider.
 MOE_FUSED_EP_BF16_KEY = "tpu_moe_fused_ep_bf16"
 
 # Opt-in tokamax Batched RPA for dense Qwen4Exp attention layers. Off by default.

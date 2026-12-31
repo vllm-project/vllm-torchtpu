@@ -1403,10 +1403,20 @@ def _bf16_flag(enabled=True):
     return patch.object(bridge, "get_current_vllm_config_or_none", lambda: config)
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-def test_bf16_requires_explicit_opt_in(enabled):
+@pytest.mark.parametrize(
+    "additional_config,enabled",
+    [
+        (None, False),
+        ({}, False),
+        ({"tpu_moe_fused_ep_bf16": False}, False),
+        ({"tpu_moe_fused_ep_bf16": True}, True),
+    ],
+    ids=["no_config", "unset", "off", "on"],
+)
+def test_bf16_requires_explicit_opt_in(additional_config, enabled):
     seen = []
-    with _bf16_flag(enabled):
+    config = SimpleNamespace(additional_config=additional_config)
+    with patch.object(bridge, "get_current_vllm_config_or_none", lambda: config):
         op = _prebuild_bf16(
             _bf16_layer(), build_op=lambda *args, **kw: seen.append(args) or "op"
         )
@@ -1459,15 +1469,21 @@ def test_bf16_forward_hands_the_op_one_shared_scale_placeholder(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "weight_format,inter,armed",
+    "weight_format,rhs_qb,inter,armed",
     [
-        ("bf16", 1024, True),
-        ("bf16", 2048, False),
-        ("fp8", 2048, True),
-        ("fp8", 4096, False),
+        ("bf16", None, 1024, True),
+        ("bf16", None, 2048, False),
+        ("fp8", None, 2048, True),
+        ("fp8", None, 4096, False),
+        # Same experts, so only the block size decides: sizing block-128 scales
+        # as the default block-512 would refuse the first one.
+        ("fp4", 128, 4096, True),
+        ("fp4", 512, 4096, False),
     ],
 )
-def test_refuses_experts_too_large_for_vmem(monkeypatch, weight_format, inter, armed):
+def test_refuses_experts_too_large_for_vmem(
+    monkeypatch, weight_format, rhs_qb, inter, armed
+):
     """One bf16 expert of 7168x2048 is 84 MiB of slabs, over the v7x budget:
     the kernel would raise at compile time, so prebuild refuses and says why."""
     from unittest.mock import Mock
@@ -1476,20 +1492,32 @@ def test_refuses_experts_too_large_for_vmem(monkeypatch, weight_format, inter, a
 
     info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
     warn = Mock()
+    monkeypatch.setattr(bridge, "_RANK_BUFFER", None)
+    monkeypatch.setattr(bridge, "_NO_SCALE_BUFFER", None)
     monkeypatch.setattr(bridge, "tpu_info_or_none", lambda: info)
     monkeypatch.setattr(bridge.logger, "warning_once", warn)
-    dtype = torch.bfloat16 if weight_format == "bf16" else torch.float8_e4m3fn
+    dtype = {
+        "bf16": torch.bfloat16,
+        "fp8": torch.float8_e4m3fn,
+        "fp4": torch.float4_e2m1fn_x2,
+    }[weight_format]
+    # A float4_e2m1fn_x2 element holds two weights.
+    packing = 2 if weight_format == "fp4" else 1
     # Meta tensors: admission reads only shapes and dtypes.
     layer = _layer(experts=2, hidden=7168, inter=8)
-    layer.w13_weight = torch.empty(2, 7168, 2 * inter, dtype=dtype, device="meta")
-    layer.w2_weight = torch.empty(2, inter, 7168, dtype=dtype, device="meta")
+    layer.w13_weight = torch.empty(
+        2, 7168, 2 * inter // packing, dtype=dtype, device="meta"
+    )
+    layer.w2_weight = torch.empty(2, inter, 7168 // packing, dtype=dtype, device="meta")
     scales = (None, None)
-    if weight_format == "fp8":
-        scales = (torch.ones(2, 1, 1, 2 * inter), torch.ones(2, 1, 1, 7168))
+    if weight_format != "bf16":
+        k13, k2 = (7168 // rhs_qb, inter // rhs_qb) if rhs_qb else (1, 1)
+        scales = (torch.ones(2, k13, 1, 2 * inter), torch.ones(2, k2, 1, 7168))
     with _bf16_flag():
         op = _prebuild(
             layer,
             weight_format=weight_format,
+            rhs_qb=rhs_qb,
             weights=(layer.w13_weight, layer.w2_weight, *scales),
         )
     assert op == ("op" if armed else None)

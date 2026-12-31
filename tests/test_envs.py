@@ -245,3 +245,6 @@ def test_moe_fused_ep_bf16_warns_without_the_fused_ep_kernel(
         SimpleNamespace(additional_config={"tpu_moe_fused_ep_bf16": enabled})
     )
     assert warn.called is warns
+    if warns:
+        message, *args = warn.call_args.args
+        assert "tpu_moe_fused_ep_bf16" in message % tuple(args)

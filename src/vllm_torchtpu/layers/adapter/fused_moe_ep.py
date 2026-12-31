@@ -69,6 +69,7 @@ from vllm_torchtpu.kernels.fused_moe.v2.host import (
     PACK4,
     TILE_M,
     U32_SUBLANE_TILE,
+    WeightFormat,
     fit_weight_slots,
     prefill_tile_rows,
     token_gather_smem_bytes,
@@ -200,7 +201,7 @@ def _build_op(
     `sorted_gather` is `ep_sorted_gather_group()`'s (group, positions), or
     None for the single fused program. With it the op is a `_SortedGatherOp`.
     """
-    from vllm_torchtpu.kernels.fused_moe.v2 import WeightFormat, fused_ep_moe_v2
+    from vllm_torchtpu.kernels.fused_moe.v2 import fused_ep_moe_v2
 
     key = (
         topk,
@@ -426,7 +427,6 @@ def _build_split_ops(
     sorted_gather,
 ):
     """`_SortedGatherOp` for the closure `call` was built for."""
-    from vllm_torchtpu.kernels.fused_moe.v2 import WeightFormat
     from vllm_torchtpu.kernels.fused_moe.v2.layer import _exchange_layout
     from vllm_torchtpu.kernels.fused_moe.v2.token_parallel import replica_wire_rows
 
@@ -1118,8 +1118,6 @@ def _vmem_refusal(
     even one slot is over budget. Checked at TILE_M, which every deployment
     builds; the taller tile is only taken where it fits.
     """
-    from vllm_torchtpu.kernels.fused_moe.v2 import WeightFormat
-
     info = tpu_info_or_none()
     if info is None:  # CPU host: nothing to size against.
         return None
