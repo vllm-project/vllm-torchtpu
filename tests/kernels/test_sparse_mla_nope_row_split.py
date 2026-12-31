@@ -261,4 +261,8 @@ def test_row_split_is_bitwise_the_head_split_on_tpu(tokens, live, rows_per_reque
 
 
 if __name__ == "__main__":
-    _worker()
+    from jax.experimental.pallas import tpu as pltpu
+
+    # The row exchange is a Pallas remote-copy kernel: interpret it on CPU.
+    with pltpu.force_tpu_interpret_mode(pltpu.InterpretParams()):
+        _worker()

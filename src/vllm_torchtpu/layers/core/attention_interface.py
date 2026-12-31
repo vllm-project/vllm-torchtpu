@@ -35,6 +35,7 @@ import vllm_torchtpu.kernels.mla.v2.kernel as mla_v2_kernel
 import vllm_torchtpu.kernels.ragged_paged_attention.v3.kernel as rpa_default
 import vllm_torchtpu.kernels.ragged_paged_attention.v3.kernel_hd64 as rpa_hd64
 from vllm_torchtpu import envs
+from vllm_torchtpu.kernels.collectives import small_all_to_all
 from vllm_torchtpu.kernels.deepseek_v4 import streamindex_topk
 from vllm_torchtpu.kernels.experimental.batched_rpa import (
     configs as batched_rpa_configs,
@@ -1496,9 +1497,8 @@ def sparse_mla_nope_row_split_attention(
 
     rows = num_tokens // row_shards
     row_start = row_index[0].astype(jnp.int32) * rows
-    # [T, h, d] -> [T/n, n*h, d]: rank j's row block, every rank's heads.
-    q_rows = jax.lax.all_to_all(
-        ql_nope, row_axis, split_axis=0, concat_axis=1, tiled=True
+    q_rows, rows_to_heads_back = _row_split_exchanges(
+        ql_nope, row_axis=row_axis, row_shards=row_shards
     )
     output = attend(
         q_rows,
@@ -1508,11 +1508,49 @@ def sparse_mla_nope_row_split_attention(
         # block count as 0.
         query_start_loc=jnp.maximum(query_start_loc - row_start, 0),
     )
-    # Back: [T/n, n*h, d] -> [T, h, d], each rank's heads of every row.
-    output = jax.lax.all_to_all(
-        output, row_axis, split_axis=1, concat_axis=0, tiled=True
+    return rows_to_heads_back(output), kv_cache_nope
+
+
+def _row_split_exchanges(
+    ql_nope: jax.Array, *, row_axis: str, row_shards: int
+) -> tuple[jax.Array, Callable[[jax.Array], jax.Array]]:
+    """`ql_nope` `[T, h, d]` as this rank's row block with every rank's heads
+    (`[T/n, n*h, d]`), and the inverse exchange for the attention output.
+
+    Blocks `small_all_to_all` takes go through it (one DMA round); others,
+    e.g. TP=4's 1 MiB blocks at 256 tokens, through `lax.all_to_all`.
+    """
+    num_tokens, heads, width = ql_nope.shape
+    rows = num_tokens // row_shards
+    block = rows * heads
+    if not small_all_to_all.supported(row_shards, block, width, ql_nope.dtype):
+        return (
+            jax.lax.all_to_all(
+                ql_nope, row_axis, split_axis=0, concat_axis=1, tiled=True
+            ),
+            lambda out: jax.lax.all_to_all(
+                out, row_axis, split_axis=1, concat_axis=0, tiled=True
+            ),
+        )
+    exchange = small_all_to_all.all_to_all_call(
+        row_axis, row_shards, block, width, ql_nope.dtype
     )
-    return output, kv_cache_nope
+    q_rows = exchange(ql_nope.reshape(row_shards, block, width))
+    q_rows = (
+        q_rows.reshape(row_shards, rows, heads, width)
+        .transpose(1, 0, 2, 3)
+        .reshape(rows, row_shards * heads, width)
+    )
+
+    def back(out: jax.Array) -> jax.Array:
+        out = exchange(
+            out.reshape(rows, row_shards, heads, width)
+            .transpose(1, 0, 2, 3)
+            .reshape(row_shards, block, width)
+        )
+        return out.reshape(num_tokens, heads, width)
+
+    return q_rows, back
 
 
 def sparse_mla_attention_dcp(
