@@ -145,6 +145,10 @@ def test_startup_rejects_non_bool_additional_config(monkeypatch, vllm_config, ke
             "tpu_newreq_blkarr",
             "vllm_torchtpu.core.newreq_blkarr:patch_newreq_blkarr",
         ),
+        (
+            "tpu_frontend_block_hash",
+            "vllm_torchtpu.core.frontend_block_hash:patch_frontend_block_hash",
+        ),
     ],
 )
 def test_startup_rejects_non_bool_emit_placement_after_its_patch_ran(

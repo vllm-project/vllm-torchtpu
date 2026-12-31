@@ -63,6 +63,12 @@ class _FrontendHashView:
         assert token_ids is not None
         if not isinstance(token_ids, list):
             token_ids = token_ids.tolist()
+        if request.prompt_is_token_ids is not None:
+            # Match Request.__init__: zero out positions backed by prompt_embeds.
+            token_ids = [
+                t if is_tok else 0
+                for t, is_tok in zip(token_ids, request.prompt_is_token_ids)
+            ]
         self.block_hashes: list[Any] = []
         self.num_tokens = len(token_ids)
         self.mm_features = request.mm_features or []
@@ -75,25 +81,64 @@ class _FrontendHashView:
 
 
 def build_prompt_block_hasher(cfg: Any) -> Callable[[Any], list[Any]]:
-    """Build vLLM's prompt block hasher matching ``PrefixHashConfig``."""
+    """Build a prompt block hasher matching ``PrefixHashConfig`` without
+    mutating process-global ``kv_cache_utils.NONE_HASH``."""
     from vllm.utils.hashing import get_hash_fn_by_name
-    from vllm.v1.core import kv_cache_utils
-    from vllm.v1.core.kv_cache_utils import get_request_block_hasher
-
-    hash_fn = get_hash_fn_by_name(cfg.hash_algo)
-    # Match EngineCore's root hash instead of calling init_none_hash(), which
-    # derives a process-local random seed when PYTHONHASHSEED is unset.
-    kv_cache_utils.NONE_HASH = cfg.none_hash
-    return get_request_block_hasher(
-        cfg.hash_block_size,
-        hash_fn,
-        cfg.num_lookahead_tokens,
+    from vllm.v1.core.kv_cache_utils import (
+        BlockHash,
+        generate_block_hash_extra_keys,
+        generate_lookahead_block_hash_extra_keys,
+        get_request_block_hasher,
+        hash_block_tokens,
     )
 
+    block_size = cfg.hash_block_size
+    num_lookahead = cfg.num_lookahead_tokens
+    hash_fn = get_hash_fn_by_name(cfg.hash_algo)
+    root_hash = BlockHash(cfg.none_hash)
+    tail_hasher = get_request_block_hasher(block_size, hash_fn, num_lookahead)
 
-def maybe_attach_block_hashes(client: Any, request: Any) -> Any:
+    def _hash_request(view: Any) -> list[Any]:
+        num_tokens = view.num_tokens - num_lookahead
+        if block_size > num_tokens:
+            return []
+        if num_lookahead:
+            hash_end = block_size + num_lookahead
+            extra_keys, _ = generate_lookahead_block_hash_extra_keys(
+                view, 0, block_size, hash_end, 0
+            )
+            if num_lookahead == 1:
+                extra_keys = (extra_keys, view.all_token_ids[block_size])
+            else:
+                extra_keys = (
+                    extra_keys,
+                    *view.all_token_ids[block_size:hash_end],
+                )
+        else:
+            extra_keys, _ = generate_block_hash_extra_keys(view, 0, block_size, 0)
+        block0 = hash_block_tokens(
+            hash_fn, root_hash, view._all_token_ids[:block_size], extra_keys
+        )
+        view.block_hashes = [block0]
+        tail = tail_hasher(view)
+        return [block0, *tail]
+
+    return _hash_request
+
+
+def maybe_attach_block_hashes(
+    client: Any, request: Any, engine: bytes | None = None
+) -> Any:
     """Populate ``request.block_hashes`` in the frontend when configured."""
-    hasher = client.__dict__.get("_tpu_prompt_block_hasher")
+    hashers = client.__dict__.get("_tpu_prompt_block_hashers")
+    if not hashers:
+        return request
+    if engine is not None:
+        hasher = hashers.get(engine)
+    elif len(hashers) == 1:
+        hasher = next(iter(hashers.values()))
+    else:
+        hasher = None
     if (
         hasher is None
         or request.block_hashes is not None
@@ -109,10 +154,9 @@ def patch_frontend_block_hash(vllm_config: Any = None) -> bool | None:
     """Install MPClient hooks when ``tpu_frontend_block_hash`` is enabled."""
     if not enabled(vllm_config):
         return False
-    from vllm.v1.engine import EngineCoreReadyResponse
+    from vllm.v1.engine import EngineCoreReadyResponse, EngineCoreRequestType
     from vllm.v1.engine.core_client import (
         AsyncMPClient,
-        DPAsyncMPClient,
         MPClient,
         SyncMPClient,
     )
@@ -131,10 +175,13 @@ def patch_frontend_block_hash(vllm_config: Any = None) -> bool | None:
         )
         cfg = response.prefix_hash_config
         if cfg is not None:
-            self.__dict__["_tpu_prompt_block_hasher"] = build_prompt_block_hasher(cfg)
+            engine_id = response.data_parallel_rank.to_bytes(2, "little")
+            hashers = self.__dict__.setdefault("_tpu_prompt_block_hashers", {})
+            hashers[engine_id] = build_prompt_block_hasher(cfg)
             logger.info(
                 "tpu_frontend_block_hash engaged: prompt block hashes computed "
-                "in frontend (block_size=%d, algo=%s)",
+                "in frontend (dp_rank=%d, block_size=%d, algo=%s)",
+                response.data_parallel_rank,
                 cfg.hash_block_size,
                 cfg.hash_algo,
             )
@@ -143,26 +190,35 @@ def patch_frontend_block_hash(vllm_config: Any = None) -> bool | None:
     _apply_ready.__dict__["__wrapped__"] = orig_apply
     MPClient._apply_ready_response = _apply_ready  # type: ignore[method-assign]
 
-    orig_sync_add = SyncMPClient.add_request
+    orig_sync_send = SyncMPClient._send_input
 
-    def sync_add_request(self: Any, request: Any) -> None:
-        orig_sync_add(self, maybe_attach_block_hashes(self, request))
+    def sync_send_input(self: Any, request_type: Any, request: Any) -> Any:
+        if request_type == EngineCoreRequestType.ADD:
+            request = maybe_attach_block_hashes(
+                self, request, engine=getattr(self, "core_engine", None)
+            )
+        return orig_sync_send(self, request_type, request)
 
-    setattr(sync_add_request, _PATCH_FLAG, True)
-    sync_add_request.__dict__["__wrapped__"] = orig_sync_add
-    SyncMPClient.add_request = sync_add_request  # type: ignore[method-assign]
+    setattr(sync_send_input, _PATCH_FLAG, True)
+    sync_send_input.__dict__["__wrapped__"] = orig_sync_send
+    SyncMPClient._send_input = sync_send_input  # type: ignore[method-assign]
 
-    for cls in (AsyncMPClient, DPAsyncMPClient):
-        orig_async_add = cls.add_request_async
+    orig_async_send = AsyncMPClient._send_input
 
-        def _make_async(orig: Any) -> Any:
-            async def async_add_request(self: Any, request: Any) -> None:
-                await orig(self, maybe_attach_block_hashes(self, request))
+    def async_send_input(
+        self: Any,
+        request_type: Any,
+        request: Any,
+        engine: bytes | None = None,
+    ) -> Any:
+        if request_type == EngineCoreRequestType.ADD:
+            target = (
+                engine if engine is not None else getattr(self, "core_engine", None)
+            )
+            request = maybe_attach_block_hashes(self, request, engine=target)
+        return orig_async_send(self, request_type, request, engine)
 
-            setattr(async_add_request, _PATCH_FLAG, True)
-            async_add_request.__dict__["__wrapped__"] = orig
-            return async_add_request
-
-        wrapped_async = _make_async(orig_async_add)
-        cls.add_request_async = wrapped_async  # type: ignore[method-assign]
+    setattr(async_send_input, _PATCH_FLAG, True)
+    async_send_input.__dict__["__wrapped__"] = orig_async_send
+    AsyncMPClient._send_input = async_send_input  # type: ignore[method-assign]
     return None

@@ -15,11 +15,11 @@
 
 from __future__ import annotations
 
-import asyncio
 from types import SimpleNamespace
 
 import msgspec.msgpack
 import pytest
+import torch
 from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import get_hash_fn_by_name
@@ -31,11 +31,11 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.engine import (
     EngineCoreReadyResponse,
     EngineCoreRequest,
+    EngineCoreRequestType,
     PrefixHashConfig,
 )
 from vllm.v1.engine.core_client import (
     AsyncMPClient,
-    DPAsyncMPClient,
     MPClient,
     SyncMPClient,
 )
@@ -45,8 +45,11 @@ from vllm_torchtpu.additional_config_flags import FRONTEND_BLOCK_HASH_KEY
 from vllm_torchtpu.core import frontend_block_hash
 
 
-def _sample_request(with_mm: bool = False) -> EngineCoreRequest:
-    prompt_ids = [i % 997 for i in range(64 * 5 + 19)]
+def _sample_request(
+    *, with_mm: bool = False, with_mixed_embeds: bool = False
+) -> EngineCoreRequest:
+    prompt_len = 64 * 5 + 19
+    prompt_ids = [i % 997 for i in range(prompt_len)]
     mm = (
         [
             MultiModalFeatureSpec(
@@ -65,30 +68,76 @@ def _sample_request(with_mm: bool = False) -> EngineCoreRequest:
         if with_mm
         else None
     )
+    prompt_embeds = None
+    prompt_is_token_ids = None
+    if with_mixed_embeds:
+        prompt_embeds = torch.arange(prompt_len * 4, dtype=torch.float32).reshape(
+            prompt_len, 4
+        )
+        # Mark every 5th position as backed by prompt_embeds with non-zero sentinel ids.
+        prompt_is_token_ids = [(i % 5) != 0 for i in range(prompt_len)]
+        for i, is_tok in enumerate(prompt_is_token_ids):
+            if not is_tok:
+                prompt_ids[i] = 999999
     return EngineCoreRequest(
         request_id="req-1",
         prompt_token_ids=prompt_ids,
         mm_features=mm,
         sampling_params=SamplingParams(),
         pooling_params=None,
-        eos_token_id=None,
         arrival_time=0.0,
         lora_request=None,
         cache_salt="salt-1",
         data_parallel_rank=None,
+        prompt_embeds=prompt_embeds,
+        prompt_is_token_ids=prompt_is_token_ids,
+    )
+
+
+def _ready_payload(
+    *,
+    prefix_hash_config: PrefixHashConfig | None,
+    dp_rank: int = 0,
+    dp_size: int = 1,
+) -> bytes:
+    return msgspec.msgpack.encode(
+        EngineCoreReadyResponse(
+            max_model_len=1024,
+            num_gpu_blocks=16,
+            block_size=64,
+            dp_stats_address=None,
+            dtype="bfloat16",
+            vllm_version="0.34.0",
+            world_size=1,
+            data_parallel_size=dp_size,
+            tensor_parallel_size=1,
+            pipeline_parallel_size=1,
+            decode_context_parallel_size=1,
+            data_parallel_rank=dp_rank,
+            max_num_seqs=16,
+            max_num_batched_tokens=1024,
+            instance_id=f"inst-{dp_rank}",
+            supports_lora=False,
+            max_loras=0,
+            prefix_hash_config=prefix_hash_config,
+        )
     )
 
 
 class TestFrontendBlockHash:
     @pytest.mark.parametrize("with_mm", [False, True])
+    @pytest.mark.parametrize("with_mixed_embeds", [False, True])
     def test_frontend_hashes_use_cfg_none_hash_and_match_engine(
-        self, with_mm: bool, monkeypatch: pytest.MonkeyPatch
+        self,
+        with_mm: bool,
+        with_mixed_embeds: bool,
+        monkeypatch: pytest.MonkeyPatch,
     ):
-        saved_none_hash = kv_cache_utils.NONE_HASH
-        monkeypatch.setattr(kv_cache_utils, "NONE_HASH", saved_none_hash)
+        # Simulate a different process-local NONE_HASH than EngineCore's cfg,
+        # and verify build_prompt_block_hasher does not mutate the global.
+        stale_root = b"frontend-stale-root-000000000000"
+        monkeypatch.setattr(kv_cache_utils, "NONE_HASH", stale_root, raising=False)
 
-        # Simulate a different process-local NONE_HASH than EngineCore's cfg.
-        kv_cache_utils.NONE_HASH = b"frontend-stale-root-000000000000"
         engine_root = b"engine-core-root-hash-1234567890"
         cfg = PrefixHashConfig(
             hash_algo="sha256",
@@ -97,15 +146,20 @@ class TestFrontendBlockHash:
             num_lookahead_tokens=0,
         )
         hasher = frontend_block_hash.build_prompt_block_hasher(cfg)
-        assert engine_root == kv_cache_utils.NONE_HASH
+        assert stale_root == kv_cache_utils.NONE_HASH
 
-        client = SimpleNamespace(_tpu_prompt_block_hasher=hasher)
-        req = _sample_request(with_mm=with_mm)
-        attached = frontend_block_hash.maybe_attach_block_hashes(client, req)
+        engine_id = (0).to_bytes(2, "little")
+        client = SimpleNamespace(_tpu_prompt_block_hashers={engine_id: hasher})
+        req = _sample_request(with_mm=with_mm, with_mixed_embeds=with_mixed_embeds)
+        attached = frontend_block_hash.maybe_attach_block_hashes(
+            client, req, engine=engine_id
+        )
         assert attached.block_hashes is not None
         assert len(attached.block_hashes) == 5
+        assert stale_root == kv_cache_utils.NONE_HASH
 
         validated = frontend_block_hashes(attached, cfg)
+        monkeypatch.setattr(kv_cache_utils, "NONE_HASH", engine_root, raising=False)
         hash_fn = get_hash_fn_by_name("sha256")
         engine_hasher = get_request_block_hasher(64, hash_fn, 0)
         ref = Request.from_engine_core_request(req, engine_hasher, None)
@@ -120,26 +174,23 @@ class TestFrontendBlockHash:
     def test_patch_frontend_block_hash_and_mp_client_wrappers(
         self, flag_on: bool, monkeypatch: pytest.MonkeyPatch
     ):
-        saved_none_hash = kv_cache_utils.NONE_HASH
-        monkeypatch.setattr(kv_cache_utils, "NONE_HASH", saved_none_hash)
+        stale_root = b"frontend-unchanged-root-00000000"
+        monkeypatch.setattr(kv_cache_utils, "NONE_HASH", stale_root, raising=False)
 
-        sync_seen: list[EngineCoreRequest] = []
-        async_seen: list[EngineCoreRequest] = []
-        dp_seen: list[EngineCoreRequest] = []
+        sync_seen: list[tuple[EngineCoreRequestType, object]] = []
+        async_seen: list[tuple[EngineCoreRequestType, object, bytes | None]] = []
 
         monkeypatch.setattr(MPClient, "_apply_ready_response", lambda self, p: None)
         monkeypatch.setattr(
-            SyncMPClient, "add_request", lambda self, r: sync_seen.append(r)
+            SyncMPClient,
+            "_send_input",
+            lambda self, rt, r: sync_seen.append((rt, r)),
         )
-
-        async def _rec_async(self, r):
-            async_seen.append(r)
-
-        async def _rec_dp(self, r):
-            dp_seen.append(r)
-
-        monkeypatch.setattr(AsyncMPClient, "add_request_async", _rec_async)
-        monkeypatch.setattr(DPAsyncMPClient, "add_request_async", _rec_dp)
+        monkeypatch.setattr(
+            AsyncMPClient,
+            "_send_input",
+            lambda self, rt, r, engine=None: async_seen.append((rt, r, engine)),
+        )
 
         # Disabled / None vllm_config returns False and leaves MPClient unpatched.
         assert frontend_block_hash.patch_frontend_block_hash(None) is False
@@ -155,38 +206,65 @@ class TestFrontendBlockHash:
         assert frontend_block_hash.patch_frontend_block_hash(cfg_on) is None
         assert MPClient._apply_ready_response is wrapped_apply
 
-        prefix_cfg = PrefixHashConfig(
+        root0 = b"engine-core-root-hash-rank-00000"
+        root1 = b"engine-core-root-hash-rank-11111"
+        cfg0 = PrefixHashConfig(
             hash_algo="sha256",
             hash_block_size=64,
-            none_hash=b"engine-core-root-hash-abcdefghij",
+            none_hash=root0,
             num_lookahead_tokens=0,
         )
-        payload = msgspec.msgpack.encode(
-            EngineCoreReadyResponse(
-                num_gpu_blocks=16,
-                block_size=64,
-                max_model_len=1024,
-                prefix_hash_config=prefix_cfg,
-            )
+        cfg1 = PrefixHashConfig(
+            hash_algo="sha256",
+            hash_block_size=64,
+            none_hash=root1,
+            num_lookahead_tokens=0,
         )
+        eng0 = (0).to_bytes(2, "little")
+        eng1 = (1).to_bytes(2, "little")
+
         client = object.__new__(SyncMPClient)
         client.vllm_config = SimpleNamespace(
             additional_config={FRONTEND_BLOCK_HASH_KEY: flag_on}
         )
-        MPClient._apply_ready_response(client, payload)
-        assert ("_tpu_prompt_block_hasher" in client.__dict__) is flag_on
+        client.core_engine = eng0
+        MPClient._apply_ready_response(
+            client, _ready_payload(prefix_hash_config=cfg0, dp_rank=0, dp_size=2)
+        )
+        MPClient._apply_ready_response(
+            client, _ready_payload(prefix_hash_config=cfg1, dp_rank=1, dp_size=2)
+        )
+        assert ("_tpu_prompt_block_hashers" in client.__dict__) is flag_on
+        assert stale_root == kv_cache_utils.NONE_HASH
 
         req = _sample_request()
-        SyncMPClient.add_request(client, req)
-        asyncio.run(AsyncMPClient.add_request_async(client, req))
-        asyncio.run(DPAsyncMPClient.add_request_async(client, req))
-        for seen in (sync_seen, async_seen, dp_seen):
-            assert len(seen) == 1
-            if flag_on:
-                assert seen[0].block_hashes is not None
-                assert len(seen[0].block_hashes) == 5
-            else:
-                assert seen[0].block_hashes is None
+        SyncMPClient._send_input(client, EngineCoreRequestType.ADD, req)
+        AsyncMPClient._send_input(client, EngineCoreRequestType.ADD, req, eng0)
+        AsyncMPClient._send_input(client, EngineCoreRequestType.ADD, req, eng1)
+        AsyncMPClient._send_input(client, EngineCoreRequestType.ABORT, ["req-1"], eng0)
+
+        assert len(sync_seen) == 1
+        assert len(async_seen) == 3
+        assert async_seen[2] == (EngineCoreRequestType.ABORT, ["req-1"], eng0)
+
+        sync_req = sync_seen[0][1]
+        async_req0 = async_seen[0][1]
+        async_req1 = async_seen[1][1]
+        assert isinstance(sync_req, EngineCoreRequest)
+        assert isinstance(async_req0, EngineCoreRequest)
+        assert isinstance(async_req1, EngineCoreRequest)
+        if flag_on:
+            assert sync_req.block_hashes is not None
+            assert len(sync_req.block_hashes) == 5
+            assert async_req0.block_hashes == sync_req.block_hashes
+            assert async_req1.block_hashes is not None
+            assert len(async_req1.block_hashes) == 5
+            # Rank 0 and rank 1 have distinct none_hash roots; neither clobbers.
+            assert async_req0.block_hashes != async_req1.block_hashes
+        else:
+            assert sync_req.block_hashes is None
+            assert async_req0.block_hashes is None
+            assert async_req1.block_hashes is None
 
     @pytest.mark.parametrize(
         ("prompt_token_ids", "block_hashes"),
@@ -204,12 +282,17 @@ class TestFrontendBlockHash:
             mm_features=None,
             sampling_params=SamplingParams(),
             pooling_params=None,
-            eos_token_id=None,
             arrival_time=0.0,
             lora_request=None,
             cache_salt=None,
             data_parallel_rank=None,
             block_hashes=block_hashes,
         )
-        client = SimpleNamespace(_tpu_prompt_block_hasher=lambda _r: [b"new"])
-        assert frontend_block_hash.maybe_attach_block_hashes(client, req) is req
+        engine_id = (0).to_bytes(2, "little")
+        client = SimpleNamespace(
+            _tpu_prompt_block_hashers={engine_id: lambda _r: [b"new"]}
+        )
+        assert (
+            frontend_block_hash.maybe_attach_block_hashes(client, req, engine=engine_id)
+            is req
+        )
