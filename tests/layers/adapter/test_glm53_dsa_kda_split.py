@@ -313,6 +313,56 @@ def test_uint32_owners_go_to_the_kernel_in_place(monkeypatch):
     np.testing.assert_array_equal(np.asarray(new_aux), np.asarray(aux + 1))
 
 
+def test_in_place_kernel_gets_only_the_request_rows_a_token_can_fill(monkeypatch):
+    """A decode bucket smaller than max_num_seqs: the request rows past the
+    token count are padding, so the kernel gets the first `tokens` rows of the
+    request metadata, unchanged."""
+    heads, dim = 2, ROW_WORDS
+    seen = {}
+
+    def fake_core(lower_bound, eps, num_spec_tokens=0, **paged):
+        def core(mixed_qkv, raw_gate, beta, output_gate, conv, rec, *rest):
+            seen["qsl"], seen["state_indices"], seen["seq_lens"] = rest[4:7]
+            seen["distribution"] = rest[7]
+            out = jnp.zeros((mixed_qkv.shape[0], heads, dim), mixed_qkv.dtype)
+            return out, conv, rec
+
+        return core
+
+    monkeypatch.setattr(kda, "_build_fused_core", fake_core)
+    # Two live decodes in a 4-token bucket, padded to 8 request rows.
+    tokens = 4
+    qsl = jnp.asarray([0, 1, 2, 2, 2, 2, 2, 2, 2], jnp.int32)
+    state = jnp.asarray([5, 2, 0, 0, 0, 0, 0, 0], jnp.int32)
+    seq_lens = jnp.asarray([7, 3, 0, 0, 0, 0, 0, 0], jnp.int32)
+    main = jnp.zeros((6, heads * dim, ROW_WORDS), jnp.uint32)
+    aux = jnp.zeros((6, (TAPS - 1) * 3 * heads * dim // ROW_WORDS, ROW_WORDS))
+    out, _, _ = kda._pooled_kda_core(
+        jnp.zeros((tokens, 3 * heads * dim), jnp.bfloat16),
+        jnp.zeros((tokens, heads * dim), jnp.bfloat16),
+        jnp.zeros((tokens, heads), jnp.bfloat16),
+        jnp.zeros((tokens, heads * dim), jnp.bfloat16),
+        main,
+        jnp.zeros((TAPS, 3, heads, dim), jnp.float32),
+        jnp.zeros((heads,), jnp.float32),
+        jnp.zeros((heads * dim,), jnp.float32),
+        jnp.zeros((dim,), jnp.float32),
+        qsl,
+        state,
+        seq_lens,
+        jnp.asarray([2, 2, 2], jnp.int32),
+        lower_bound=None,
+        eps=1e-6,
+        pool_block_tokens=main.shape[1],
+        conv_pool=aux.astype(jnp.uint32),
+    )
+    np.testing.assert_array_equal(seen["qsl"], qsl[: tokens + 1])
+    np.testing.assert_array_equal(seen["state_indices"], state[:tokens])
+    np.testing.assert_array_equal(seen["seq_lens"], seq_lens[:tokens])
+    np.testing.assert_array_equal(seen["distribution"], [2, 2, 2])
+    assert out.shape == (tokens, heads, dim)
+
+
 def test_uint32_owners_go_to_the_kernel_in_place_in_mixed_steps(monkeypatch):
     """With more tokens than requests (a prefill chunk beside decodes) the
     uint32 owners still go to the fused kernel in place, with the requests'

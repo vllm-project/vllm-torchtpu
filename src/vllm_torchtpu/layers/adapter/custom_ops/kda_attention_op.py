@@ -566,6 +566,16 @@ def _pooled_kda_core(
         and pool.ndim == conv_pool.ndim == 3
         and pool.shape[-1] == head_dim
     ):
+        # The runner gives every request of a step at least one token row
+        # (_compute_num_reqs_in_chunk; _dummy_run's min(num_tokens, num_reqs)),
+        # so in a bucket smaller than the padded request rows (max_num_seqs),
+        # decode-only or mixed, the rows past the token count are padding.
+        # Trimming them sizes the kernel's per-request metadata by the bucket.
+        num_tokens = mixed_qkv.shape[0]
+        if num_tokens < num_reqs:
+            query_start_loc = query_start_loc[: num_tokens + 1]
+            state_indices = state_indices[:num_tokens]
+            seq_lens = seq_lens[:num_tokens]
         ssm_dtype = jnp.dtype(DEFAULT_POOLED_GDN_SSM_STATE_DTYPE.removeprefix("torch."))
         fused_core = _build_fused_core(
             lower_bound,
