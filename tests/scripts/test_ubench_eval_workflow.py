@@ -216,7 +216,6 @@ def test_ubench_eval_workflow_run_name_wire_protocol() -> None:
     assert "\n" not in run_name
     assert run_name == _EXPECTED_RUN_NAME
 
-    dispatch_template = "uBench Eval | config={0} | ref_type={1} | target_ref={2}"
     for config_id, ref_type, target_ref in (
         (_ALLOWLISTED_EVAL_ID, "main", "61fafa7"),
         (_ALLOWLISTED_EVAL_ID, "main", _OTHER_SHA40),
@@ -224,7 +223,12 @@ def test_ubench_eval_workflow_run_name_wire_protocol() -> None:
         ("qwen3.5-35b-fp8-tp4-ep", "pr", f"5035@{_VALID_SHA40}"),
         (_ALLOWLISTED_EVAL_ID, "pr", f"5035@{_VALID_SHA40}"),
     ):
-        rendered = dispatch_template.format(config_id, ref_type, target_ref)
+        rendered = (
+            run_name.replace("${{ inputs.config_id }}", config_id)
+            .replace("${{ inputs.ref_type }}", ref_type)
+            .replace("${{ inputs.target_ref }}", target_ref)
+        )
+        assert "${{" not in rendered
         match = _DISPATCH_RUN_NAME_WIRE_PATTERN.match(rendered)
         assert match is not None
         assert match.groupdict() == {
