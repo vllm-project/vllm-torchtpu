@@ -207,6 +207,44 @@ class ScatterTest(jtu.JaxTestCase):
         actual = ragged_gather_reduce_v2(x, indices, topk_weights, valid_rows_mask, rgs)
         np.testing.assert_allclose(actual, desired, atol=1e-2, rtol=1e-2)
 
+    def test_sc_ragged_gather_reduce_v2_row_splits(self):
+        """`row_splits` returns the same output as equal row blocks, each
+        post-processed from its own handle: bit-identical to the whole
+        output, also at partial validity (empty groups are zeroed per
+        block)."""
+        out_size, hidden, rgs = 65536, 4096, 8
+        key = jax.random.key(0)
+        x = jax.random.normal(key, (out_size, hidden), jnp.float32)
+        x = x.astype(jnp.bfloat16)
+        indices = jax.random.permutation(key, out_size)
+        topk_weights = jax.random.normal(key, (out_size,), jnp.bfloat16)
+        # About 43% of the groups of 8 are left empty.
+        valid_rows_mask = indices < out_size // 10
+        # The SparseCore kernel, not the TensorCore fallback, has to serve this
+        # shape: only it post-processes each block from its own handle.
+        cfg = rgr_v2_config.Config(
+            input_size=indices.size,
+            hidden_size=hidden,
+            source_rows=out_size,
+            reduce_group_size=rgs,
+            in_dtype=x.dtype,
+            core_axis_name="core",
+            subcore_axis_name="subcore",
+            tpu_info=pltpu.get_tpu_info(),
+        )
+        if get_sparse_core_info(cfg.tpu_info) is None:
+            self.skipTest("no SparseCore on this TPU")
+        self.assertFalse(cfg.should_fallback)
+        whole = ragged_gather_reduce_v2(x, indices, topk_weights, valid_rows_mask, rgs)
+        for splits in (2, 4):
+            blocks = ragged_gather_reduce_v2(
+                x, indices, topk_weights, valid_rows_mask, rgs, row_splits=splits
+            )
+            self.assertLen(blocks, splits)
+            np.testing.assert_array_equal(
+                np.asarray(jnp.concatenate(blocks)), np.asarray(whole)
+            )
+
     def test_sc_ragged_gather_reduce_v2_multiwindow(self):
         """v2 is correct when the input spans multiple resident sort-permutation
         windows: the windowed DMA and window-relative indexing, and -- at
