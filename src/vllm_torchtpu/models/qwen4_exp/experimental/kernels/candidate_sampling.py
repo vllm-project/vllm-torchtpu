@@ -220,7 +220,15 @@ def argmax_lowest_id(x: jax.Array, ids: jax.Array) -> jax.Array:
 
 def _bonus_scale(x, temps):
     safe = jnp.where(temps == 0.0, jnp.ones_like(temps), temps)
-    return _rounded(x / safe, x.dtype)
+    # Divide in float32 and round once to x's dtype, as
+    # sampler_math.apply_temperature does: compiled TPU programs do not all
+    # round a bf16 division the same way. The result keeps the dtype that
+    # x / safe has.
+    quotient = x.astype(jnp.float32) / safe.astype(jnp.float32)
+    # For bf16 x: with bf16 temps the astype rounds the same way, so _rounded
+    # only matters if XLA keeps the value at float32 (see _rounded); with
+    # float32 temps the result stays float32 and _rounded is the only rounding.
+    return _rounded(quotient, x.dtype).astype(jnp.result_type(x, safe))
 
 
 def _target_scale(x, temps):
