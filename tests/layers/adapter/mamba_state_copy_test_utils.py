@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Helpers shared by the Mamba state-copy tests: the row copy's program for one
-geometry, and a NumPy copy that stands in for the Pallas copy kernel so the
+geometry, and a NumPy copy that stands in for the Pallas copy kernels so the
 copy programs run on the host.
 """
 
@@ -39,23 +39,34 @@ def row_copy_program(num_pools, split, step_rows):
     return captured["fn"]
 
 
-def numpy_copy_blocks(pool, src, dst, in_pool=None):
+def numpy_copy_blocks(pool, src, dst, in_pool=None, independent=None):
     """`pool[dst[i]] = pool[src[i]]` in NumPy, for indices inside the pool.
 
     One pair at a time, in order, each reading the pool as the pairs before
     it left it. A later padding pair therefore cannot restore a row that a
     pair the guard let through overwrote, as copying all pairs from the
-    original pool at once could. `in_pool` (the kernel's debug-check input)
-    is ignored."""
+    original pool at once could. `in_pool` and `independent` (the kernel's
+    debug-check inputs) are ignored."""
     out = np.array(pool)
     for s, d in zip(np.asarray(src).tolist(), np.asarray(dst).tolist()):
         out[d] = out[s]
     return jnp.asarray(out)
 
 
+def numpy_copy_live_blocks(pools, src, dst):
+    """`numpy_copy_blocks` on each pool, standing in for the kernel of
+    `pool_adapters.copy_blocks_multi`."""
+    return tuple(numpy_copy_blocks(pool, src, dst) for pool in pools)
+
+
 @contextlib.contextmanager
 def numpy_copy_kernel():
-    """Runs `pool_adapters.copy_blocks` on the host: its bounds guard runs as
-    written, and only the Pallas kernel behind it is `numpy_copy_blocks`."""
-    with patch.object(pool_adapters, "_copy_blocks_unchecked", numpy_copy_blocks):
+    """Runs `pool_adapters.copy_blocks` and `copy_blocks_multi` on the host:
+    their bounds guards run as written, and only the Pallas kernels behind
+    them are NumPy copies, the live-block kernel without debug checks and the
+    per-pair kernel with them."""
+    with (
+        patch.object(pool_adapters, "_copy_live_blocks", numpy_copy_live_blocks),
+        patch.object(pool_adapters, "_copy_blocks_unchecked", numpy_copy_blocks),
+    ):
         yield
