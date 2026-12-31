@@ -622,9 +622,21 @@ class TestTpuCompilerCache:
         """A model rule sets the MoE ops' grouped matmul schedule (the rhs
         stream, the tuned tiles and rhs-scale hoist) at load without
         changing the config, and each part changes the traced program, so
-        every setting has its own key."""
+        every setting has its own key. Off, the schedule is no factor, so a
+        model that leaves it off keeps the key it has without it."""
         from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
         from vllm_torchtpu.layers.core import fused_moe_gmm
+
+        hashed = []
+        real_dumps = tpu_compiler_module.json.dumps
+
+        def recording_dumps(obj, **kwargs):
+            hashed.append(obj)
+            return real_dumps(obj, **kwargs)
+
+        monkeypatch.setattr(
+            tpu_compiler_module, "json", SimpleNamespace(dumps=recording_dumps)
+        )
 
         def key(rhs_stream, tuned_fp8_moe):
             schedule = fused_moe_gmm.GmmFp8MoeSchedule(rhs_stream, tuned_fp8_moe)
@@ -638,6 +650,12 @@ class TestTpuCompilerCache:
             keys = {(s, t): key(s, t) for s in (False, True) for t in (False, True)}
             assert len(set(keys.values())) == 4
             assert key(True, False) == keys[(True, False)]
+        assert "moe_gmm_fp8_schedule" not in hashed[0]
+        assert [h["moe_gmm_fp8_schedule"] for h in hashed[1:4]] == [
+            {"rhs_stream": False, "tuned_fp8_moe": True},
+            {"rhs_stream": True, "tuned_fp8_moe": False},
+            {"rhs_stream": True, "tuned_fp8_moe": True},
+        ]
 
     def test_tpu_hash_covers_plugin_compile_env(self):
         from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
