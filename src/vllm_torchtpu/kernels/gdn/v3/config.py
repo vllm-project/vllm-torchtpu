@@ -88,6 +88,10 @@ class GDNConfig:
     # takes sublane broadcasts instead of lane broadcasts
     # (`compute_kda.recurrent_kda_decode`).
     transposed_state: bool = False
+    # KDA only. Rows of one intra-chunk solve when a PER_SEQ tile holds more
+    # (`compute_kda.chunked_kda` runs the tile's solves back to back, passing
+    # the state on). None solves the whole tile at once.
+    solve_chunk_size: int | None = None
 
     @property
     def conv_hbm_offset(self) -> int:
@@ -113,6 +117,12 @@ class GDNConfig:
         # One tile per sequence, holding its whole verify window. BATCHED is
         # the single-token case of that (window_size == 1).
         return self.window_size
+
+    @property
+    def kda_solve_chunk_size(self) -> int:
+        if self.solve_chunk_size is None:
+            return self.chunk_size
+        return min(self.solve_chunk_size, self.chunk_size)
 
     @property
     def seq_tile_size(self) -> int:
@@ -210,6 +220,8 @@ class GDNConfig:
             suffix += "_bounded"
         if self.is_kda and self.beta_scale != 1.0:
             suffix += "_beta_scaled"
+        if self.is_kda and self.kda_solve_chunk_size < self.chunk_size:
+            suffix += f"_s{self.kda_solve_chunk_size}"
         return (
             f"fused_conv1d_{self.attention_mode.value}_{self.mode.value}"
             f"_b{self.seq_tile_size}_c{self.chunk_size}{suffix}"
@@ -247,6 +259,12 @@ class GDNConfig:
     # Once n_v >= HEADS_PER_GROUP fills one sublane group, C = 64 saturates the
     # KDA intra-chunk pipeline while C = 128 doubles per-token off-diagonal work.
     MAX_KDA_FULL_GROUP_CHUNK: ClassVar[int] = 64
+    # Intra-chunk solves per KDA PER_SEQ tile at up to one head group. The
+    # solves of a tile run in one grid step, which halves the per-step work
+    # and lets the scheduler overlap one solve's state-free part with the
+    # other's: the GLM-5.3-Flash TP8 kernel ran 7% faster at 2 than at 1,
+    # and 4 added little (static bundles per solve 4821 -> 4401 -> 4243).
+    KDA_SOLVES_PER_TILE: ClassVar[int] = 2
     # Cap decode tiles at 16 sequences: larger tiles increase per-slot state DMA
     # descriptors and register spills without reducing per-slot compute.
     DECODE_TILE_SIZES: ClassVar[tuple[int, ...]] = (16, 8, 4, 2, 1)

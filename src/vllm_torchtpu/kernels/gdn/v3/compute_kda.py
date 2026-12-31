@@ -20,6 +20,7 @@ which is what drives the split intra-chunk solve in
 `chunked_kda_per_seq`.
 """
 
+import dataclasses
 from collections.abc import Callable
 
 import jax
@@ -423,19 +424,29 @@ def chunked_kda(
     gating_log = activate_gate(a_large, a_log_kda, dt_bias_kda, cfg)
     gating_log = jnp.where(mask, gating_log, 0)
 
+    # The tile's solves run back to back, each resuming from the state the
+    # one before it left. Rows past real_sizes are masked above, so a solve
+    # holding none leaves the state as it was.
+    solve = cfg.kda_solve_chunk_size
+    solve_cfg = dataclasses.replace(cfg, tile_size=solve, solve_chunk_size=None)
     out_list = []
     state_list = []
     for idx in range(cfg.seq_tile_size):
-        out, state = chunked_kda_per_seq(
-            q_large[idx],
-            k_large[idx],
-            v_large[idx],
-            gating_log[idx],
-            beta[idx],
-            state_prev[idx],
-            cfg,
-        )
-        out_list.append(out.swapaxes(0, 1))
+        state = state_prev[idx]
+        outs = []
+        for start in range(0, cfg.chunk_size, solve):
+            rows = slice(start, start + solve)
+            out, state = chunked_kda_per_seq(
+                q_large[idx][:, rows],
+                k_large[idx][:, rows],
+                v_large[idx][:, rows],
+                gating_log[idx][:, rows],
+                beta[idx][:, rows],
+                state,
+                solve_cfg,
+            )
+            outs.append(out)
+        out_list.append(jnp.concat(outs, axis=1).swapaxes(0, 1))
         state_list.append(state)
     out = jnp.stack(out_list, axis=0)
     # Chunked KDA is only selected for a one-checkpoint window; speculative

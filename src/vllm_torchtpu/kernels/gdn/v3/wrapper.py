@@ -754,8 +754,23 @@ def fused_conv1d_gdn(
     weights_spec = jax.tree.map(lambda _: vmem_spec, weights)
 
     def make_cfg(mode: config.GDNMode) -> config.GDNConfig:
+        solve_chunk_size = None
         if mode == config.GDNMode.PER_SEQ:
             tile_size = mixed_tile_size
+            if (
+                is_kda
+                and n_v <= config.GDNConfig.HEADS_PER_GROUP
+                and mixed_tile_size <= config.GDNConfig.MAX_KDA_FULL_GROUP_CHUNK
+                # Dynamic tiling sized mixed_tile_size to VMEM as one solve.
+                and not envs.TPU_ENABLE_GDN_DYNAMIC_TILING
+            ):
+                # Several mixed_tile_size solves per tile (where measured: up
+                # to one head group, 64-row solves); the solve chunk, and so
+                # the arithmetic, stays mixed_tile_size.
+                solve_chunk_size = mixed_tile_size
+                tile_size = tiling.clip_mixed_tile_size(
+                    mixed_tile_size * config.GDNConfig.KDA_SOLVES_PER_TILE, batch_size
+                )
             # Prefill / mixed sequences keep a single state checkpoint.
             window_size = 1
         else:
@@ -785,6 +800,7 @@ def fused_conv1d_gdn(
             ),
             is_shared=is_shared,
             transposed_state=transposed_recurrent_state,
+            solve_chunk_size=solve_chunk_size,
         )
 
     def make_metadata(cfg: config.GDNConfig) -> memory_ref.MetadataRef:
