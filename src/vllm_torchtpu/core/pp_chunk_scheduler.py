@@ -478,7 +478,9 @@ def install_chunk_limits_from_workers(scheduler: Any, executor: Any) -> None:
     """Hand the scheduler its chunk limits from every stage: the largest
     granule, the smallest attention schedule capacity and, with equal-cost
     chunking, a step cost model fit to each stage's timed forwards."""
-    if not isinstance(scheduler, TpuPipelineChunkScheduler):
+    if not isinstance(scheduler, TpuPipelineChunkScheduler) or not (
+        scheduler._lone_prompt or scheduler._equal_cost
+    ):
         return
     method = (
         "profile_pipeline_chunks" if scheduler._equal_cost else "pipeline_chunk_limits"

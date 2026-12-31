@@ -473,6 +473,15 @@ def test_install_chunk_limits_skips_other_schedulers(monkeypatch):
     assert executor.calls == []
 
 
+def test_install_chunk_limits_skips_warm_first_only_scheduler():
+    executor = _Executor([])
+    scheduler = _scheduler(lone_prompt=False, equal_cost=False)
+    install_chunk_limits_from_workers(scheduler, executor)
+    assert executor.calls == []
+    assert scheduler._granularity is None
+    assert scheduler._cost is None
+
+
 def test_engine_core_patch_installs_after_init_of_subclasses(monkeypatch):
     from vllm.v1.engine import core as engine_core
 
