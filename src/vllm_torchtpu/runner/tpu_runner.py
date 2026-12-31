@@ -8379,6 +8379,35 @@ class TPUModelRunner(GPUModelRunner):
                     )
                     if num_reqs >= min(num_tokens, self.max_num_reqs):
                         break
+            if (
+                self.speculative_config is not None
+                and not self._mtp_prefill_only
+                and model_features.current().warm_spec_logits_lengths
+            ):
+                self._precompile_spec_logits_lengths(hsize)
+
+    def _precompile_spec_logits_lengths(self, hsize: int) -> None:
+        """`SharedFeatures.warm_spec_logits_lengths`: a spec-decode verify
+        step samples final_logits_indices, whose length is padded with
+        num_tokens_paddings up to max_num_reqs * (K + 1), not with
+        num_reqs_paddings; with max_num_reqs below that bound those lengths
+        were never warmed and compiled on first use while serving (~1 s
+        each). The lengths are `_verify_logits_paddings()`."""
+        warmed = set(self.num_reqs_paddings)
+        for length in self._verify_logits_paddings():
+            if length in warmed:
+                continue
+            indices = torch.zeros(length, dtype=torch.int32).to(self.device)
+            for num_tokens in self.num_tokens_paddings:
+                if num_tokens < length:
+                    continue
+                dummy_hidden = torch.zeros(
+                    (num_tokens, hsize),
+                    dtype=self._hidden_states_dtype,
+                ).to(self.device)
+                out = self.compute_selected_logits(dummy_hidden, indices)
+                synchronize_tensors(out)
+                logger.info("  -- num_tokens: %d, logits rows: %d", num_tokens, length)
 
     def _precompile_compute_logits_from_hidden_states(self) -> None:
         hsize = self.model_config.get_hidden_size()
