@@ -89,6 +89,14 @@ RINGS = Rings(GROUP_DEPTH, GROUP_DEPTH, WINDOW_DEPTH, B_ISSUE)
 # with 2-deep activations 133.4.
 LARGE_TILE = 512
 LARGE_RINGS = Rings(3, 2, 2, (6, 7))
+# Mosaic scheduling flags for large tiles: bit-identical output. v7, us per
+# call, without / with: T1024 103.27 / 102.65, T2048 204.23 / 202.35. At T16
+# they measured no faster (25.07 / 25.24). The names are the compiler's own
+# flags: re-measure after a libtpu upgrade.
+LARGE_TILE_FLAGS = {
+    "XLA_TPU_EVENLY_DISTRIBUTE_CRITICAL_NODES": True,
+    "XLA_ENABLE_LRU_FREE_REG_ASSIGNMENT": False,
+}
 
 
 def is_supported(
@@ -653,6 +661,7 @@ def _call(
         pltpu.SemaphoreType.DMA((2,)),
     )
     params = pltpu.CompilerParams(
+        flags=LARGE_TILE_FLAGS if tokens > MAX_TILE else None,
         dimension_semantics=("arbitrary",),
         vmem_limit_bytes=DECODE_VMEM_LIMIT_BYTES
         if count == 1 and tokens <= DECODE_TILE
