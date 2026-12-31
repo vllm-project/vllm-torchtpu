@@ -20,6 +20,7 @@ from types import SimpleNamespace
 import msgspec.msgpack
 import pytest
 import torch
+from vllm.lora.request import LoRARequest
 from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import get_hash_fn_by_name
@@ -46,7 +47,10 @@ from vllm_torchtpu.core import frontend_block_hash
 
 
 def _sample_request(
-    *, with_mm: bool = False, with_mixed_embeds: bool = False
+    *,
+    with_mm: bool = False,
+    with_mixed_embeds: bool = False,
+    with_lora: bool = False,
 ) -> EngineCoreRequest:
     prompt_len = 64 * 5 + 19
     prompt_ids = [i % 997 for i in range(prompt_len)]
@@ -86,7 +90,9 @@ def _sample_request(
         sampling_params=SamplingParams(),
         pooling_params=None,
         arrival_time=0.0,
-        lora_request=None,
+        lora_request=(
+            LoRARequest("adapter-a", 1, "/tmp/lora-a") if with_lora else None
+        ),
         cache_salt="salt-1",
         data_parallel_rank=None,
         prompt_embeds=prompt_embeds,
@@ -127,11 +133,13 @@ def _ready_payload(
 class TestFrontendBlockHash:
     @pytest.mark.parametrize("with_mm", [False, True])
     @pytest.mark.parametrize("with_mixed_embeds", [False, True])
+    @pytest.mark.parametrize("with_lora", [False, True])
     @pytest.mark.parametrize("num_lookahead_tokens", [0, 1, 2])
     def test_frontend_hashes_use_cfg_none_hash_and_match_engine(
         self,
         with_mm: bool,
         with_mixed_embeds: bool,
+        with_lora: bool,
         num_lookahead_tokens: int,
         monkeypatch: pytest.MonkeyPatch,
     ):
@@ -152,7 +160,11 @@ class TestFrontendBlockHash:
 
         engine_id = (0).to_bytes(2, "little")
         client = SimpleNamespace(_tpu_prompt_block_hashers={engine_id: hasher})
-        req = _sample_request(with_mm=with_mm, with_mixed_embeds=with_mixed_embeds)
+        req = _sample_request(
+            with_mm=with_mm,
+            with_mixed_embeds=with_mixed_embeds,
+            with_lora=with_lora,
+        )
         attached = frontend_block_hash.maybe_attach_block_hashes(
             client, req, engine=engine_id
         )
