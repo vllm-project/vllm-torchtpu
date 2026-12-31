@@ -14,8 +14,7 @@
 #   2      system point: AgentX SYS_USERS users (default 570), n <= SYS_SLOTS (default 11) per D
 #          rank, full output; scored on SYS_CHIPS (default 12: one P host, D v7x-16) (not gated)
 # D_ADDR_GLOB may list several D's globs (3 P hosts for 2 D). Each D then gets its own proxy, client and
-# equal share of the P ranks, and its phases run side by side in $OUT/d<i>: one proxy process fills
-# 80-90% of a core per D. SYS_USERS, SYS_SLOTS and SYS_CHIPS are per D. SYS_USERS="A B" gives each D its own count.
+# equal share of the P ranks, and its phases run side by side in $OUT/d<i>. SYS_USERS, SYS_SLOTS and SYS_CHIPS are per D. SYS_USERS="A B" gives each D its own count.
 # Every exit writes $OUT/done, which ends D's hold (d_ep8.sh). The proxy runs here, next to P.
 set -uo pipefail
 W=/workspace/vllm-torchtpu

@@ -34,23 +34,29 @@ Use 21: its 126 rows fill the 128-row step. 22 slots need the 192-row step, 1.9 
 Our best point per dollar feeds two D slices from three P hosts (28 scored chips):
 
 ```bash
-CLUSTER=cloud-tpu-shared-capacity-cdk K_P=3 K_D=2 CLIENT_POD=1 D_TOPO=dp16 PHASES='smoke 2' SYS_USERS=1280 SYS_SLOTS=21 \
+CLUSTER=cloud-tpu-shared-capacity-cdk K_P=3 K_D=2 CLIENT_POD=1 D_TOPO=dp16 PHASES='smoke 2' SYS_USERS=1408 SYS_SLOTS=21 \
   bash scripts/dsv41_bench/cdk/pd_run.sh sys32
 ```
 
 Users and slots are per D. Each D has its own proxy, client and half of the P ranks, and prints its
-own summary row (`d0/`, `d1/`), scored on 14 chips. Expected (3600 s; a repeat agrees within 0.2%):
+own summary row (`d0/`, `d1/`), scored on 14 chips. Expected (3600 s; a repeat agrees within 0.2% in M tok/$
+and 1% in x):
 
-| Tree | M tok/$, 28 chips | x | `d0` | `d1` | errors |
-|---|---|---|---|---|---|
-| e9a9dc1c1e | 1,681 | 204.1 | 1,681 at 203.1 | 1,681 at 204.9 | 0.00% |
-| e9a9dc1c1e, repeat | 1,678 | 204.1 | 1,679 at 204.7 | 1,677 at 203.8 | 0.00% |
-| 8b2e0d4306 | 1,474 | 173.6 | 1,467 at 173.0 | 1,482 at 174.3 | 0.00% |
-| 0d80ae8260 | 1,482 | 177.2 | 1,484 at 177.5 | 1,481 at 177.0 | 0.27%, 0.30% |
+| Tree | Users | M tok/$, 28 chips | x | `d0` | `d1` | errors |
+|---|---|---|---|---|---|---|
+| f0b7a954c8 | 1,408 | 1,874 | 208.9 | 1,870 at 208.3 | 1,879 at 209.5 | 0.00% |
+| f0b7a954c8, repeat | 1,408 | 1,875 | 207.5 | 1,877 at 209.1 | 1,874 at 205.8 | 0.00% |
+| e9a9dc1c1e | 1,280 | 1,681 | 204.1 | 1,681 at 203.1 | 1,681 at 204.9 | 0.00% |
+| e9a9dc1c1e, repeat | 1,280 | 1,678 | 204.1 | 1,679 at 204.7 | 1,677 at 203.8 | 0.00% |
+| 8b2e0d4306 | 1,280 | 1,474 | 173.6 | 1,467 at 173.0 | 1,482 at 174.3 | 0.00% |
+| 0d80ae8260 | 1,280 | 1,482 | 177.2 | 1,484 at 177.5 | 1,481 at 177.0 | 0.27%, 0.30% |
+
+f0b7a954c8 relays the streams from eight proxy processes. One process was full at 1,408 users and added about
+0.7 s to each request. At x 209 it is 1.19x the GB300 NVL72 Dynamo vLLM curve of 2026-12-23 and 1.05x its
+Dynamo SGLang curve.
 
 0d80ae8260's errors are empty responses: a request read another request's pages, fixed in 8b2e0d4306.
-e9a9dc1c1e has the merged kernels, KV in 32 pieces and the staged expert weights; it is 1.05x the GB300 NVL72
-Dynamo vLLM curve of 2026-12-23 at the same x.
+e9a9dc1c1e has the merged kernels, KV in 32 pieces and the staged expert weights.
 
 For an A/B use one D slice and 12 P ranks (14 scored chips, 1500 s, ~1 h 10 min):
 
@@ -63,8 +69,8 @@ Expect 1,549 at x 202.6 on d96b889e3a, 1,529 at x 202.3 on dd9634ad1e (measured 
 1,533 at x 197.7 on 26027a2da9, and 1,433 at x 173.0 on 249d39c7d8, before the merged kernels. The first three had
 0.00% errors.
 A short run scores lower than an hour run because it includes more of the cache fill. Repeats of a short run differ
-by 0.1% to 1.2% in M tok/$ and 1% in x. Keep 1,280 users: they fill the prefill hosts' caches and D's slots
-(1,408 users gave 1,435 at x 188.1). A trace in the window (`D_TRACE_AT`) stops every stream for ~40 s: do not score
+by 0.1% to 1.2% in M tok/$ and 1% in x. These rows are with 1,280 users and
+the one-process proxy; compare only runs with the same number of users. A trace in the window (`D_TRACE_AT`) stops every stream for ~40 s: do not score
 such a run.
 
 The first P host runs the proxy over every P host's ranks and the client; the others only serve.
