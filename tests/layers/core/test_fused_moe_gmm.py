@@ -27,6 +27,7 @@ from vllm_torchtpu.kernels.megablox.gmm_v2 import apply_act_fn, interleave_lane
 from vllm_torchtpu.layers.core import fused_moe_gmm
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
     fused_moe_func,
+    fused_moe_func_with_replicas,
     moe_gmm,
     prepare_routed_gmm_inputs,
 )
@@ -1652,4 +1653,77 @@ def test_prepare_routed_counting_sort_env_gate_restores_sorts(
     num_sorts = _count_primitive(jaxpr.jaxpr, "sort")
     assert num_sorts == expected_sorts, (
         f"Expected {expected_sorts} comparison sort ops, got {num_sorts}"
+    )
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("skip_padded_tokens", [False, True])
+def test_fused_moe_replica_slots_match_owners_summed_over_ranks(skip_padded_tokens):
+    """With replica slots, every route runs on one rank, so the EP ranks' outputs
+    summed equal the sum without replicas, on routing skewed enough to move."""
+    from vllm_torchtpu.kernels.experimental.fused_moe_decode import (
+        replica_source_block,
+    )
+
+    _require_tpu()
+    n, e, r, topk, tokens, hidden, inter = 8, 36, 18, 8, 1024, 512, 256
+    keys = jax.random.split(jax.random.key(0), 5)
+    x = jax.random.normal(keys[0], (tokens, hidden), dtype=jnp.bfloat16)
+    w1 = jax.random.normal(keys[1], (n * e, hidden, 2 * inter), jnp.bfloat16) / 16
+    w2 = jax.random.normal(keys[2], (n * e, inter, hidden), jnp.bfloat16) / 16
+    # Gumbel top-k over log-normal expert popularity: some ranks run 2x others.
+    popularity = 1.5 * jax.random.normal(keys[3], (n * e,))
+    _, ids = jax.lax.top_k(
+        popularity + jax.random.gumbel(keys[4], (tokens, n * e)), topk
+    )
+    ids = ids.astype(jnp.int32)
+    weights = jnp.full((tokens, topk), 1.0 / topk, jnp.bfloat16)
+    weights = weights.at[-16:].set(0)  # padded rows
+
+    def rank_sum(replicas):
+        out = jnp.zeros((tokens, hidden), jnp.float32)
+        for b in range(n):
+            own = slice(b * e, (b + 1) * e)
+            slots = [replica_source_block(b, j, n) * e + j for j in range(r)]
+            start = jnp.array(b * e, jnp.int32)
+            common = dict(
+                topk=topk,
+                activation="silu",
+                onehot_moe_permute_threshold=511,
+                skip_padded_tokens=skip_padded_tokens,
+            )
+            if replicas:
+                y = fused_moe_func_with_replicas(
+                    x,
+                    w1[own],
+                    w2[own],
+                    None,
+                    None,
+                    weights,
+                    ids,
+                    start,
+                    (w1[slots], w2[slots], None, None),
+                    replica_blocks=n,
+                    **common,
+                )
+            else:
+                y = fused_moe_func(
+                    x,
+                    w1[own],
+                    w2[own],
+                    None,
+                    None,
+                    None,
+                    None,
+                    weights,
+                    ids,
+                    start,
+                    use_ep=True,
+                    **common,
+                )
+            out += y.astype(jnp.float32)
+        return out
+
+    np.testing.assert_allclose(
+        np.asarray(rank_sum(True)), np.asarray(rank_sum(False)), atol=2e-2, rtol=2e-2
     )

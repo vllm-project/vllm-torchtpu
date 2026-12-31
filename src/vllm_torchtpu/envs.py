@@ -802,7 +802,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # block, see fused_moe_decode_kernel.replica_holder_block), and each decode
     # step runs every touched one on whichever holder evens out the experts
     # each rank streams. Costs N experts' weights of HBM per rank and MoE layer
-    # (taken from the KV cache). The layers' op then serves every step.
+    # (taken from the KV cache). The layers' op then serves every step, and its
+    # GMM steps above the token cap balance their routed rows over the same
+    # replicas (gmm_replica_routing).
     "FUSED_MOE_DECODE_REPLICAS": env_nonnegative_int("FUSED_MOE_DECODE_REPLICAS", 0),
     # With FUSED_MOE_DECODE_KERNEL on an EP layer whose op serves every step
     # (FUSED_MOE_DECODE_REPLICAS > 0) and whose routing is a plain top-k over

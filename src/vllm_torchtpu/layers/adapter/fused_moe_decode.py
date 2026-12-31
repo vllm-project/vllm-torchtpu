@@ -88,6 +88,7 @@ from vllm_torchtpu.layers.adapter import moe_routing
 from vllm_torchtpu.layers.adapter.linear_common import _quantized_matmul_jax
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
     fused_moe_func,
+    fused_moe_func_with_replicas,
     resolve_onehot_permute_threshold,
 )
 from vllm_torchtpu.logger import init_logger
@@ -199,29 +200,52 @@ def _gmm_layer(
     routed_scale,
     swiglu_limit,
     reduce=True,
+    replica_weights=None,
+    n_ranks=0,
 ):
     """Above the cap: the layer as the runner computes it with the kernel off,
     shared expert + routed GMM MoE (scaled by routed_scale), all-reduced. Per
-    rank, inside shard_map."""
-    routed = fused_moe_func(
-        x,
-        w1,
-        w2,
-        w1_scale,
-        w2_scale,
-        None,
-        None,
-        tw,
-        ti,
-        jnp.zeros((), jnp.int32) if start is None else start,
+    rank, inside shard_map. With replica_weights (the kernel's replica slots
+    over n_ranks expert blocks), the routed GMM MoE balances each step's
+    routes over every replicated expert's two holders."""
+    activation = "silu" if swiglu_limit is None else "silu_and_mul_with_clamp"
+    common = dict(
         topk=topk,
-        activation="silu" if swiglu_limit is None else "silu_and_mul_with_clamp",
-        use_ep=start is not None,
+        activation=activation,
         use_sparse_core=envs.USE_MOE_SPARSE_CORE,
         onehot_moe_permute_threshold=resolve_onehot_permute_threshold(),
-        rhs_quant_dtype=None,
         skip_padded_tokens=envs.TPU_MOE_SKIP_PADDED_TOKENS,
     )
+    if replica_weights is not None and start is not None:
+        routed = fused_moe_func_with_replicas(
+            x,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            tw,
+            ti,
+            start,
+            tuple(replica_weights),
+            replica_blocks=n_ranks,
+            **common,
+        )
+    else:
+        routed = fused_moe_func(
+            x,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            None,
+            None,
+            tw,
+            ti,
+            jnp.zeros((), jnp.int32) if start is None else start,
+            use_ep=start is not None,
+            rhs_quant_dtype=None,
+            **common,
+        )
     if routed_scale != 1.0:
         routed = routed * routed_scale
     # Qwen2MoeMLP.forward: FP8 gate_up / down linears, SiluAndMul, and the
@@ -281,8 +305,8 @@ def _layer(
     (all-reduced unless not `gmm_reduce`).
     An ungated layer still passes its placeholder shared_gate_weight operand
     (fixed op arity); shared_gated=False ignores it. replica_weights: the
-    kernel's replica slots (the GMM MoE needs none). route: (topk,
-    renormalize, route_scale) when the kernel routes from `scores` and
+    replica slots, which the kernel and the GMM MoE both balance over. route:
+    (topk, renormalize, route_scale) when the kernel routes from `scores` and
     `score_bias` itself, up to _ROUTE_IN_KERNEL_MAX_ROWS rows; tw and ti then
     serve the larger steps only."""
     start = rank[0, 1] if expert_parallel else None
@@ -306,6 +330,8 @@ def _layer(
             routed_scale=routed_scale,
             swiglu_limit=swiglu_limit,
             reduce=gmm_reduce,
+            replica_weights=replica_weights,
+            n_ranks=n_ranks,
         )
     # Trace-time, once per token bucket: the evidence that the kernel serves
     # this shape, and in which mode (the kernel's name carries it too).

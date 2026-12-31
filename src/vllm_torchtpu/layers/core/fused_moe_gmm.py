@@ -19,6 +19,9 @@ from jax import numpy as jnp
 from jax.experimental.pallas import tpu as pltpu
 
 import vllm_torchtpu.envs as envs
+from vllm_torchtpu.kernels.experimental.fused_moe_decode.gmm_replica_routing import (
+    route_with_replicas,
+)
 from vllm_torchtpu.kernels.experimental.moe_dense_expert import (
     can_use_dense_expert,
     dense_expert_moe,
@@ -208,6 +211,7 @@ def gmm_wrapper(
     fuse_act=None,
     preferred_element_type=None,
     rhs_quant_dtype=None,
+    existing_out=None,
 ):
     # fp4 weights: keep bf16 activations. Quantizing activations to fp8 collapses
     # fp4 accuracy (error compounds across MoE layers) with no decode speedup
@@ -228,6 +232,29 @@ def gmm_wrapper(
         preferred_element_type=preferred_element_type,
         maybe_quantize_lhs=not is_fp4_weight,
         rhs_quant_dtype=rhs_quant_dtype,
+        existing_out=existing_out,
+    )
+
+
+def _gmm_with_replicas(
+    lhs, w, w_scale, w_bias, replica_w, replica_scale, group_sizes, **kwargs
+):
+    """gmm_wrapper over the rank's experts (groups [0, E)), then, with replica
+    slots, over those (groups [E, E + R)) into the same output."""
+    out = gmm_wrapper(
+        lhs, w, w_scale, w_bias, group_sizes, jnp.array([0], jnp.int32), **kwargs
+    )
+    if replica_w is None:
+        return out
+    return gmm_wrapper(
+        lhs,
+        replica_w,
+        replica_scale,
+        None,
+        group_sizes,
+        jnp.array([w.shape[0]], jnp.int32),
+        existing_out=out,
+        **kwargs,
     )
 
 
@@ -520,8 +547,13 @@ def moe_gmm(
     use_sparse_core: bool,
     onehot_moe_permute_threshold: int = 0,
     rhs_quant_dtype: jnp.dtype | None = None,
+    replica_weights: tuple[jax.Array, jax.Array, jax.Array | None, jax.Array | None]
+    | None = None,
 ) -> jax.Array:
     """Run grouped GEMM for routed tokens and reduce back to tokens.
+
+    With ``replica_weights`` (w1, w2, w1 scale, w2 scale of R replica slots),
+    groups [E, E + R) of ``group_sizes`` run on them.
 
     The valid-mask gating below is a no-op for non-EP runs without
     padded-token skipping (mask is all True); with skipping it also zeroes
@@ -529,15 +561,18 @@ def moe_gmm(
     path uniform for both EP and non-EP.
     EP uses SparseCore ragged_gather + ragged_gather_reduce for token movement.
     """
-    group_offset = jnp.array([0], dtype=jnp.int32)
+    rw1, rw2, rw1_scale, rw2_scale = replica_weights or (None,) * 4
+    if rw1 is not None and (w1_bias is not None or w2_bias is not None):
+        raise NotImplementedError("Replica slots carry no expert bias")
 
-    gmm1_res = gmm_wrapper(
+    gmm1_res = _gmm_with_replicas(
         x,
         w1,
         w1_scale,
         w1_bias,
+        rw1,
+        rw1_scale,
         group_sizes,
-        group_offset,
         zero_initialize=False,
         fuse_act=activation,
         rhs_quant_dtype=rhs_quant_dtype,
@@ -548,13 +583,14 @@ def moe_gmm(
     topk_weights = topk_weights_flat.reshape((num_tokens, topk))
     valid_mask = valid_mask_flat.reshape((num_tokens, topk))
 
-    gmm2_res = gmm_wrapper(
+    gmm2_res = _gmm_with_replicas(
         gmm1_res,
         w2,
         w2_scale,
         w2_bias,
+        rw2,
+        rw2_scale,
         group_sizes,
-        group_offset,
         zero_initialize=False,
         preferred_element_type=x.dtype,
         rhs_quant_dtype=rhs_quant_dtype,
@@ -785,13 +821,131 @@ def fused_moe_func(
     [num_tokens, topk, hidden] (see ``moe_gmm_rows``) instead of their
     weighted sum.
     """
+    return _fused_moe(
+        hidden_states,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        w1_bias,
+        w2_bias,
+        topk_weights,
+        topk_ids,
+        experts_start,
+        row_info,
+        topk=topk,
+        activation=activation,
+        use_ep=use_ep,
+        use_sparse_core=use_sparse_core,
+        onehot_moe_permute_threshold=onehot_moe_permute_threshold,
+        rhs_quant_dtype=rhs_quant_dtype,
+        skip_padded_tokens=skip_padded_tokens,
+        topk_weights_float32=topk_weights_float32,
+        return_rows=return_rows,
+        replica_weights=None,
+        replica_blocks=0,
+    )
+
+
+@functools.partial(
+    jax.jit,
+    static_argnames=(
+        "replica_blocks",
+        "topk",
+        "activation",
+        "use_sparse_core",
+        "onehot_moe_permute_threshold",
+        "skip_padded_tokens",
+    ),
+)
+def fused_moe_func_with_replicas(
+    hidden_states: jax.Array,
+    w1: jax.Array,
+    w2: jax.Array,
+    w1_scale: jax.Array | None,
+    w2_scale: jax.Array | None,
+    topk_weights: jax.Array,
+    topk_ids: jax.Array,
+    experts_start: jax.Array,
+    replica_weights: tuple[jax.Array, jax.Array, jax.Array | None, jax.Array | None],
+    *,
+    replica_blocks: int,
+    topk: int,
+    activation: str = "silu",
+    use_sparse_core: bool = True,
+    onehot_moe_permute_threshold: int = 0,
+    skip_padded_tokens: bool = False,
+) -> jax.Array:
+    """``fused_moe_func`` under EP with linear placement over
+    ``replica_blocks`` expert blocks, with this rank's R replica slots
+    ``replica_weights`` = (w1, w2, w1 scale, w2 scale), slot j holding local
+    expert j of the block ``fused_moe_decode_kernel.replica_source_block``
+    names. Each step's routes are balanced over every replicated expert's two
+    holders (``gmm_replica_routing``)."""
+    return _fused_moe(
+        hidden_states,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        None,
+        None,
+        topk_weights,
+        topk_ids,
+        experts_start,
+        None,
+        topk=topk,
+        activation=activation,
+        use_ep=True,
+        use_sparse_core=use_sparse_core,
+        onehot_moe_permute_threshold=onehot_moe_permute_threshold,
+        rhs_quant_dtype=None,
+        skip_padded_tokens=skip_padded_tokens,
+        topk_weights_float32=False,
+        return_rows=False,
+        replica_weights=replica_weights,
+        replica_blocks=replica_blocks,
+    )
+
+
+def _fused_moe(
+    hidden_states: jax.Array,
+    w1: jax.Array,
+    w2: jax.Array,
+    w1_scale: jax.Array | None,
+    w2_scale: jax.Array | None,
+    w1_bias: jax.Array | None,
+    w2_bias: jax.Array | None,
+    topk_weights: jax.Array,
+    topk_ids: jax.Array,
+    experts_start: jax.Array | None,
+    row_info: jax.Array | None,
+    *,
+    topk: int,
+    activation: str,
+    use_ep: bool,
+    use_sparse_core: bool,
+    onehot_moe_permute_threshold: int,
+    rhs_quant_dtype: jnp.dtype | None,
+    skip_padded_tokens: bool,
+    topk_weights_float32: bool,
+    return_rows: bool,
+    replica_weights: tuple | None,
+    replica_blocks: int,
+) -> jax.Array:
+    """The body of fused_moe_func and fused_moe_func_with_replicas."""
 
     # Convert 3D scale [experts, blocks, N] to 4D [experts, blocks, 1, N]
     # expected by gmm_v2.
-    if w1_scale is not None and w1_scale.ndim == 3:
-        w1_scale = jnp.expand_dims(w1_scale, 2)
-    if w2_scale is not None and w2_scale.ndim == 3:
-        w2_scale = jnp.expand_dims(w2_scale, 2)
+    def scale_4d(scale):
+        if scale is not None and scale.ndim == 3:
+            return jnp.expand_dims(scale, 2)
+        return scale
+
+    w1_scale, w2_scale = scale_4d(w1_scale), scale_4d(w2_scale)
+    if replica_weights is not None:
+        rw1, rw2, rw1_scale, rw2_scale = replica_weights
+        replica_weights = (rw1, rw2, scale_4d(rw1_scale), scale_4d(rw2_scale))
 
     num_tokens, hidden_size = hidden_states.shape
 
@@ -820,7 +974,28 @@ def fused_moe_func(
         hidden_states = jnp.where(jnp.isfinite(hidden_states), hidden_states, 0)
         topk_weights = jnp.where(jnp.isfinite(topk_weights), topk_weights, 0)
 
-    if use_ep and experts_start is not None:
+    num_groups = w1.shape[0]
+    if replica_weights is not None:
+        if not use_ep or experts_start is None or return_rows:
+            raise NotImplementedError(
+                "Replica slots need EP with linear placement and summed rows"
+            )
+        if replica_blocks < 2:
+            raise ValueError(f"Replica slots need 2+ expert blocks: {replica_blocks}")
+        num_groups += replica_weights[0].shape[0]
+        weights_flat = topk_weights.reshape(-1)
+        local_ids = route_with_replicas(
+            topk_ids.reshape(-1),
+            weights_flat != 0 if skip_padded_tokens else None,
+            experts_start // w1.shape[0],
+            n=replica_blocks,
+            e=w1.shape[0],
+            r=replica_weights[0].shape[0],
+        )
+        weights_flat = jnp.where(local_ids >= 0, weights_flat, 0)
+        topk_weights = weights_flat.reshape(num_tokens, topk)
+        topk_ids = local_ids.reshape(num_tokens, topk)
+    elif use_ep and experts_start is not None:
         local_ids = topk_ids - experts_start
         valid = (local_ids >= 0) & (local_ids < w1.shape[0])
         topk_weights = jnp.where(valid, topk_weights, jnp.zeros_like(topk_weights))
@@ -835,6 +1010,7 @@ def fused_moe_func(
     if (
         row_info is None
         and not return_rows
+        and replica_weights is None
         and 0 < num_tokens <= _DENSE_EXPERT_THRESHOLD
         and can_use_dense_expert(
             hidden_states,
@@ -865,7 +1041,7 @@ def fused_moe_func(
         hidden_states,
         topk_ids,
         topk_weights,
-        local_num_experts=w1.shape[0],
+        local_num_experts=num_groups,
         topk=topk,
         use_ep=use_ep,
         use_sparse_core=use_sparse_core,
@@ -912,5 +1088,6 @@ def fused_moe_func(
         use_sparse_core=use_sparse_core,
         onehot_moe_permute_threshold=onehot_moe_permute_threshold,
         rhs_quant_dtype=rhs_quant_dtype,
+        replica_weights=replica_weights,
     )
     return x[:num_tokens, :hidden_size]
