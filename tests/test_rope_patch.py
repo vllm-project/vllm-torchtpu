@@ -1639,7 +1639,7 @@ def test_in_graph_tensors_avoid_scalar_fx_blowup_and_survive_apply() -> None:
             rotary_dim=64,
             max_position_embeddings=2048,
             base=10000.0,
-            is_neox_style=False,
+            is_neox_style=True,
             scaling_factor=4.0,
             dtype=torch.bfloat16,
         )
