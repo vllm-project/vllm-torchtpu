@@ -456,3 +456,70 @@ def test_ragged_gather_cloned_into_a_stage_program_is_matched_by_its_kernel():
     assert cores(2) == ["1"] and cores(51) == ["1"] and cores(5) == ["0"]
     assert 5 in by_id[2].control_predecessor_ids
     assert {8, 32} <= set(by_id[3].control_predecessor_ids)
+
+
+@pytest.mark.cpu_test
+def test_ragged_layer_keeps_the_shared_down_for_the_post_kernel_gather():
+    """The gather of the kernel's arrival scales completes before the combine;
+    the shared expert's down projection (behind its barrier) runs in that wait
+    rather than in the payload's, where its gate/up stays."""
+    module = Module(entry_computation_id=1)
+    comp = module.computations.add(id=1)
+
+    def node(id, opcode, operands=(), marker="", cores=()):
+        instruction = comp.instructions.add(id=id, name=str(id), opcode=opcode)
+        instruction.operand_ids.extend(operands)
+        instruction.metadata.op_name = marker
+        if cores:
+            instruction.backend_config = json.dumps(
+                {"sparse_core_config": {"core_ids": list(cores)}}
+            ).encode()
+
+    node(1, "parameter")
+    node(20, "custom-call", [1] * 17, "fused_ep_moe_v2_fp4w_previous")
+    node(21, "fusion", [20], "hidden")
+    node(4, "fusion", [21], "gate")
+    node(50, "fusion", [4], "row_count")
+    node(40, "fusion", [21], "rowquant")
+    node(2, "async-start", [40, 50], "ragged_chain_ag/mpmd_map", ("1",))
+    node(3, "async-done", [2])
+    node(5, "async-start", [4], "all_gather", ("0",))
+    node(6, "async-done", [5], "all_gather")
+    node(60, "fusion", [3, 40], "own_rows")
+    node(32, "custom-call", [6], "moe_routing_plan_chunked/pallas_call")
+    node(7, "async-start", [32], "scatter-add", ("0",))
+    node(8, "async-done", [7])
+    node(30, "fusion", [21], "shared_gate_up")
+    node(31, "fusion", [30], "shared_down")
+    node(33, "opt-barrier", [31], "_isolate_jax/optimization_barrier")
+    # A metadata-independent kernel operand is filler work, never tail work.
+    node(41, "fusion", [21], "kernel_operand")
+    operands = [1] * 10
+    operands[0], operands[1], operands[3], operands[4] = 32, 41, 8, 60
+    node(9, "custom-call", operands, "fused_ep_moe_v2_fp4w_test")
+    node(10, "get-tuple-element", [9])
+    node(11, "async-start", [10, 32], "shard_map/gather", ("0",))
+    node(12, "async-done", [11])
+    node(13, "custom-call", [9, 12], "moe_v2_combine_t1024_k6_b64/pallas_call")
+    node(34, "fusion", [13, 33], "shared_routed_add")
+    node(14, "tuple", [34])
+    comp.root_id = 14
+
+    rewritten = rewrite_moe_schedule(module.SerializeToString())
+    assert rewritten is not None
+    instructions = Module.FromString(rewritten).computations[0].instructions
+    by_id = {n.id: n for n in instructions}
+    for filler in (30, 41):
+        assert 5 in by_id[filler].control_predecessor_ids
+        assert filler in by_id[6].control_predecessor_ids
+    assert 9 not in by_id[41].control_predecessor_ids
+    for tail in (31, 33):
+        assert 9 in by_id[tail].control_predecessor_ids
+        assert tail in by_id[12].control_predecessor_ids
+        assert tail not in by_id[6].control_predecessor_ids
+    positions = {n.id: i for i, n in enumerate(instructions)}
+    assert positions[5] < positions[30] < positions[6]
+    assert positions[9] < positions[31] < positions[33] < positions[12]
+    for n in instructions:
+        for dependency in (*n.operand_ids, *n.control_predecessor_ids):
+            assert positions[dependency] < positions[n.id]

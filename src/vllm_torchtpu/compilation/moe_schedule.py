@@ -188,9 +188,69 @@ def _reach(seeds: list[int], edges: dict[int, list[int]]) -> set[int]:
     return seen
 
 
+# Ops a filler chain may end in that do no work of their own.
+_PASS_THROUGH = {"opt-barrier", "bitcast", "reshape", "copy"}
+
+
+def _filler_tail(
+    fillers: list[int],
+    by_id: dict[int, Any],
+    inputs: dict[int, list[int]],
+    users: dict[int, list[int]],
+    after: set[int],
+    before: set[int],
+) -> set[int]:
+    """The last op of each filler chain read only after the kernel, with the
+    pass-through ops behind it (the shared expert's down projection behind
+    its barrier). The kernel's own inputs (``before``) are never in it."""
+    fset = set(fillers) - before
+    stack = [n for n in fset if users[n] and all(u in after for u in users[n])]
+    tail: set[int] = set()
+    while stack:
+        n = stack.pop()
+        if n in tail:
+            continue
+        tail.add(n)
+        if by_id[n].opcode in _PASS_THROUGH:
+            stack.extend(
+                p
+                for p in inputs[n]
+                if p in fset and all(u in after or u in tail for u in users[p])
+            )
+    return tail
+
+
+def _post_kernel_gather(kernel: Any, by_id: dict[int, Any], users) -> Any:
+    """The completion of an offloaded gather of the kernel's own output (the
+    combine's arrival-scale lookup at the prefill buckets), or None."""
+    stack, seen = [kernel.id], set()
+    while stack:
+        for u in users[stack.pop()]:
+            if u in seen:
+                continue
+            seen.add(u)
+            node = by_id[u]
+            if node.opcode == "get-tuple-element":
+                stack.append(u)
+            elif (
+                node.opcode == "async-start"
+                and node.metadata.op_name.rsplit("/", 1)[-1] == "gather"
+            ):
+                return next(
+                    (
+                        by_id[d]
+                        for d in users[u]
+                        if by_id[d].opcode == "async-done"
+                        and list(by_id[d].operand_ids) == [u]
+                    ),
+                    None,
+                )
+    return None
+
+
 def _fill_metadata_waits(
     by_id: dict[int, Any],
-    layers: list[tuple[Any, Any, Any, list[int]]],
+    layers: list[tuple[Any, Any, Any, list[int], Any]],
     kernels: list[Any],
     positions: dict[int, int],
 ) -> bool:
@@ -205,6 +265,10 @@ def _fill_metadata_waits(
     graph. Work after this kernel or after any completion, and inputs of
     submissions that do not depend on this layer, keep their place; a first
     layer without sources has no bound and is skipped.
+
+    A layer whose kernel output is gathered before the combine (``post_done``,
+    the gather's completion) keeps the tail of each filler chain for that
+    wait instead: run after the kernel and before the gather completes.
     """
     inputs = {
         n: [*node.operand_ids, *node.control_predecessor_ids]
@@ -215,7 +279,7 @@ def _fill_metadata_waits(
         for d in deps:
             users[d].append(n)
     changed = False
-    for kernel, metadata_start, metadata_done, sources in layers:
+    for kernel, metadata_start, metadata_done, sources, post_done in layers:
         # Recomputed per layer: earlier layers' edges are part of the graph.
         needed = _reach([metadata_start.id], inputs)
         earlier = [k for k in kernels if k.id in needed]
@@ -252,10 +316,23 @@ def _fill_metadata_waits(
             and by_id[n].opcode not in _NOT_FILLERS
             and not by_id[n].opcode.endswith(("-start", "-update", "-done"))
         ]
+        tail = (
+            set()
+            if post_done is None
+            else _filler_tail(
+                fillers, by_id, inputs, users, after, _reach([kernel.id], inputs)
+            )
+        )
         # A filler is neither needed by the submission nor reachable from the
-        # completion, so neither edge closes a cycle.
+        # completion, so neither edge closes a cycle; a tail op is not the
+        # kernel's ancestor and is read only after it, so neither are its.
         for n in fillers:
-            for before, after_id in ((metadata_start.id, n), (n, metadata_done.id)):
+            window = (
+                (kernel.id, post_done.id)
+                if n in tail
+                else (metadata_start.id, metadata_done.id)
+            )
+            for before, after_id in ((window[0], n), (n, window[1])):
                 node = by_id[after_id]
                 if before not in node.control_predecessor_ids:
                     node.control_predecessor_ids.append(before)
@@ -449,8 +526,13 @@ def rewrite_moe_schedule(blob: bytes) -> bytes | None:
         priorities: dict[int, int] = {}
         comp_changed = False
         kernels: list[Any] = []
-        # (kernel, metadata start, metadata done, filler seeds of the layer)
-        layers: list[tuple[Any, Any, Any, list[int]]] = []
+        # (kernel, metadata start, metadata done, filler seeds of the layer,
+        # completion of the gather between its kernel and combine)
+        layers: list[tuple[Any, Any, Any, list[int], Any]] = []
+        users: dict[int, list[int]] = {n: [] for n in by_id}
+        for node in comp.instructions:
+            for p in node.operand_ids:
+                users[p].append(node.id)
 
         def edge(before: Any, after: Any, by_id=by_id) -> bool:
             nonlocal comp_changed, changed
@@ -487,7 +569,7 @@ def rewrite_moe_schedule(blob: bytes) -> bytes | None:
                         and by_id[p].opcode not in ("parameter", "constant")
                     }
                 )
-                layers.append((kernel, metadata_start, native[2], moe_inputs))
+                layers.append((kernel, metadata_start, native[2], moe_inputs, None))
                 # The metadata gather is on the critical path to the plan;
                 # DeepSeek-V4.1's indexer runs its SparseCore top-k on SC0, so
                 # the metadata gather takes SC1 (symmetric for other models).
@@ -533,7 +615,15 @@ def rewrite_moe_schedule(blob: bytes) -> bytes | None:
             metadata_start = by_id[metadata_done.operand_ids[0]]
             if metadata_start.opcode not in ("async-start", "async-update"):
                 continue
-            layers.append((kernel, metadata_start, metadata_done, []))
+            layers.append(
+                (
+                    kernel,
+                    metadata_start,
+                    metadata_done,
+                    [],
+                    _post_kernel_gather(kernel, by_id, users) if ragged else None,
+                )
+            )
             scatter = _nearest(
                 by_id[kernel.operand_ids[tokens]],
                 by_id,
