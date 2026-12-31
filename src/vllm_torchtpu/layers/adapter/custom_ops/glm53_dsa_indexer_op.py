@@ -45,7 +45,13 @@ from torch_tpu._internal import pallas
 
 from vllm_torchtpu.glm53_dsa_pool_layout import Glm53DsaPoolLayout
 from vllm_torchtpu.kernels.collectives import small_all_gather
-from vllm_torchtpu.kernels.glm53_dsa import key_write, kpool, pool_sort, selection
+from vllm_torchtpu.kernels.glm53_dsa import (
+    expand_rows,
+    key_write,
+    kpool,
+    pool_sort,
+    selection,
+)
 from vllm_torchtpu.kernels.glm53_dsa.query_quant import quantize_query_weights
 from vllm_torchtpu.kernels.index_selection.fp8.cache import (
     PackedFP8Layout,
@@ -480,6 +486,11 @@ def glm53_dsa_indexer_select(
         packed = gather(packed).reshape(row_shards * local, selected)
     elif sharded:
         packed = jax.lax.all_gather(packed, row_axis, axis=0, tiled=True)
+    if use_kernels and expand_rows.supports(tokens, selected, width, kp):
+        # Prefill buckets: one pass instead of XLA's [T, P, kpool] relayout.
+        return expand_rows.expand_rows(
+            packed, pos, valid, kpool_size=kp, width=width, interpret=scorer_interpret
+        )
     rows = kpool.expand_packed_pools(packed, pos, kpool=kp, width=width)
     # Sparse MLA needs at least one key per row; padding rows read token 0.
     first = jnp.arange(width, dtype=jnp.int32)[None, :] == 0
