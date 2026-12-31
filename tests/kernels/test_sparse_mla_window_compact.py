@@ -465,3 +465,331 @@ def test_fused_swa128_pallas_tpu_empty_window_and_entry_guards() -> None:
     if jax.default_backend() != "tpu":
         pytest.skip("requires TPU backend")
     _run_empty_window_and_entry_guard_checks()
+
+
+def _make_prior_arrays(
+    seed: int = 9001, *, nan_poison_mask: np.ndarray | None = None
+) -> tuple[np.ndarray, np.ndarray]:
+    rng = np.random.default_rng(seed)
+    prior_out = (rng.standard_normal((PAGE, H, D), dtype=np.float32) * 0.5).astype(BF16)
+    prior_lse = (rng.standard_normal((PAGE, H), dtype=np.float32) * 1.5 + 3.0).astype(
+        np.float32
+    )
+    if nan_poison_mask is not None:
+        prior_out = prior_out.copy()
+        prior_lse = prior_lse.copy()
+        prior_out[nan_poison_mask] = np.nan
+        prior_lse[nan_poison_mask] = -np.inf
+    return prior_out, prior_lse
+
+
+@pytest.mark.parametrize("seq_len", [1024, 1031, 1151, 2048, 61440, 1048576])
+def test_compact_swa128_prior_merge_parity(seq_len: int) -> None:
+    """Inline prior merge matches Bank B + merge_attn_lse_pair_jax across alignments."""
+    cache, q, qr, x, xr, seq, table, cu, dist, _, _ = _make_single_req_case(
+        seq_len, seed=8100 + (seq_len % 97), pages=16
+    )
+    prior_out, prior_lse = _make_prior_arrays(seed=8200 + (seq_len % 97))
+
+    @jax.jit
+    def _run_separate(c, q_, qr_, x_, xr_, s_, bt_, cu_, d_, po_, pl_):
+        win_out, win_lse, new_c = window_compact.compact_swa128_with_fallback(
+            c,
+            q_,
+            qr_,
+            x_,
+            xr_,
+            s_,
+            bt_,
+            cu_,
+            d_,
+            write_fn=_cpu_write_unified,
+            fallback_fn=_sentinel_fallback,
+            sm_scale=SCALE,
+        )
+        merged_out, merged_lse = window_compact.merge_attn_lse_pair_jax(
+            po_, pl_, win_out, win_lse
+        )
+        return merged_out, merged_lse, new_c
+
+    @jax.jit
+    def _run_fused_lse(c, q_, qr_, x_, xr_, s_, bt_, cu_, d_, po_, pl_):
+        return window_compact.compact_swa128_with_fallback(
+            c,
+            q_,
+            qr_,
+            x_,
+            xr_,
+            s_,
+            bt_,
+            cu_,
+            d_,
+            write_fn=_cpu_write_unified,
+            fallback_fn=_sentinel_fallback,
+            sm_scale=SCALE,
+            prior=(po_, pl_),
+            return_lse=True,
+        )
+
+    @jax.jit
+    def _run_fused_nolse(c, q_, qr_, x_, xr_, s_, bt_, cu_, d_, po_, pl_):
+        return window_compact.compact_swa128_with_fallback(
+            c,
+            q_,
+            qr_,
+            x_,
+            xr_,
+            s_,
+            bt_,
+            cu_,
+            d_,
+            write_fn=_cpu_write_unified,
+            fallback_fn=_sentinel_fallback,
+            sm_scale=SCALE,
+            prior=(po_, pl_),
+            return_lse=False,
+        )
+
+    ref_out, ref_lse, ref_cache = _run_separate(
+        cache, q, qr, x, xr, seq, table, cu, dist, prior_out, prior_lse
+    )
+    got_out, got_lse, got_cache = _run_fused_lse(
+        cache, q, qr, x, xr, seq, table, cu, dist, prior_out, prior_lse
+    )
+    got_out_nolse, got_cache_nolse = _run_fused_nolse(
+        cache, q, qr, x, xr, seq, table, cu, dist, prior_out, prior_lse
+    )
+
+    assert np.array_equal(np.asarray(got_cache), np.asarray(ref_cache))
+    assert np.array_equal(np.asarray(got_cache_nolse), np.asarray(ref_cache))
+    np.testing.assert_array_equal(np.asarray(got_out), np.asarray(got_out_nolse))
+
+    ref_out_f32 = np.asarray(ref_out, dtype=np.float32)
+    got_out_f32 = np.asarray(got_out, dtype=np.float32)
+    ref_lse_f32 = np.asarray(ref_lse, dtype=np.float32)
+    got_lse_f32 = np.asarray(got_lse, dtype=np.float32)
+    assert np.isfinite(got_out_f32).all() and np.isfinite(got_lse_f32).all()
+    rel_l2 = np.linalg.norm(got_out_f32 - ref_out_f32) / max(
+        np.linalg.norm(ref_out_f32), 1e-9
+    )
+    lse_max = float(np.max(np.abs(got_lse_f32 - ref_lse_f32)))
+    assert rel_l2 < 5e-3, f"seq_len={seq_len}: rel_l2={rel_l2}"
+    assert lse_max < 1e-4, f"seq_len={seq_len}: lse_max={lse_max}"
+
+
+def _run_prior_edge_cases_check() -> None:
+    """Verify all 4 bank-validity combinations and NaN-poison safety."""
+    cache, q, qr, x, xr, seq, table, _, _, _, _ = _make_single_req_case(
+        61440, seed=8301, pages=8
+    )
+    # seq_len=512 -> prefix=-512: rows [0, 512) have empty Bank B, rows
+    # [512, 1024) have valid Bank B. Combine with Bank A across 4 quadrants:
+    #   [0..255]:    Bank A empty (NaN-poisoned, -inf/NaN/-1e35), B empty
+    #   [256..511]:  Bank A valid, B empty -> out=prior_out, lse=prior_lse
+    #   [512..767]:  Bank A empty (NaN-poisoned, -inf/NaN/-1e35), B valid
+    #   [768..1023]: Bank A valid, B valid -> exact merged
+    seq_half = np.zeros_like(seq)
+    seq_half[0] = 512
+
+    empty_a = np.zeros((PAGE, H), dtype=bool)
+    empty_a[:256, :] = True
+    empty_a[512:768, :] = True
+    prior_out, prior_lse = _make_prior_arrays(seed=8302, nan_poison_mask=empty_a)
+    # Mix -inf, NaN, and <= -1e30 sentinels across empty Bank A rows.
+    prior_lse[64:128, :] = np.nan
+    prior_lse[128:256, :] = np.float32(-1e35)
+    prior_lse[576:640, :] = np.nan
+    prior_lse[640:768, :] = np.float32(-1e35)
+
+    @jax.jit
+    def _stripe_only(c, q_, qr_, x_, xr_, s_, bt_):
+        return window_compact.compact_swa128_stripe(
+            c,
+            q_,
+            qr_,
+            x_,
+            xr_,
+            s_,
+            bt_,
+            sm_scale=SCALE,
+            query_tile=window_compact._PRIOR_QUERY_TILE,
+        )
+
+    @jax.jit
+    def _stripe_prior(c, q_, qr_, x_, xr_, s_, bt_, po_, pl_):
+        return window_compact.compact_swa128_stripe(
+            c, q_, qr_, x_, xr_, s_, bt_, sm_scale=SCALE, prior=(po_, pl_)
+        )
+
+    @jax.jit
+    def _stripe_prior_nolse(c, q_, qr_, x_, xr_, s_, bt_, po_, pl_):
+        return window_compact.compact_swa128_stripe(
+            c,
+            q_,
+            qr_,
+            x_,
+            xr_,
+            s_,
+            bt_,
+            sm_scale=SCALE,
+            prior=(po_, pl_),
+            return_lse=False,
+        )
+
+    win_out, win_lse = _stripe_only(cache, q, qr, x, xr, seq_half, table)
+    ref_out, ref_lse = jax.jit(window_compact.merge_attn_lse_pair_jax)(
+        prior_out, prior_lse, win_out, win_lse
+    )
+    got_out, got_lse = _stripe_prior(
+        cache, q, qr, x, xr, seq_half, table, prior_out, prior_lse
+    )
+    got_out_nolse = _stripe_prior_nolse(
+        cache, q, qr, x, xr, seq_half, table, prior_out, prior_lse
+    )
+
+    got_out_f32 = np.asarray(got_out, dtype=np.float32)
+    got_lse_f32 = np.asarray(got_lse, dtype=np.float32)
+    ref_out_f32 = np.asarray(ref_out, dtype=np.float32)
+    ref_lse_f32 = np.asarray(ref_lse, dtype=np.float32)
+    win_out_f32 = np.asarray(win_out, dtype=np.float32)
+    win_lse_f32 = np.asarray(win_lse, dtype=np.float32)
+    prior_out_f32 = np.asarray(prior_out, dtype=np.float32)
+
+    assert not np.isnan(got_out_f32).any(), "NaN leaked into merged output"
+    assert not np.isnan(got_lse_f32).any(), "NaN leaked into merged LSE"
+    np.testing.assert_array_equal(np.asarray(got_out), np.asarray(got_out_nolse))
+
+    # Quadrant 1: Both empty -> out=0, lse=-inf.
+    assert np.all(got_out_f32[:256] == 0.0)
+    assert np.isneginf(got_lse_f32[:256]).all()
+
+    # Quadrant 2: Only Bank A valid -> matches prior_out and prior_lse.
+    np.testing.assert_array_equal(got_out_f32[256:512], prior_out_f32[256:512])
+    np.testing.assert_allclose(
+        got_lse_f32[256:512], prior_lse[256:512], rtol=0, atol=1e-5
+    )
+
+    # Quadrant 3: Only Bank B valid (NaN-poisoned Bank A) -> matches Bank B.
+    np.testing.assert_array_equal(got_out_f32[512:768], win_out_f32[512:768])
+    np.testing.assert_allclose(
+        got_lse_f32[512:768], win_lse_f32[512:768], rtol=0, atol=1e-5
+    )
+
+    # Quadrant 4: Both valid -> matches merge_attn_lse_pair_jax within BF16 rounding.
+    rel_l2 = np.linalg.norm(got_out_f32[768:] - ref_out_f32[768:]) / max(
+        np.linalg.norm(ref_out_f32[768:]), 1e-9
+    )
+    lse_max = float(np.max(np.abs(got_lse_f32[768:] - ref_lse_f32[768:])))
+    assert rel_l2 < 5e-3, f"both-valid quadrant rel_l2={rel_l2}"
+    assert lse_max < 1e-4, f"both-valid quadrant lse_max={lse_max}"
+
+
+def test_compact_swa128_prior_edge_cases_and_fallback() -> None:
+    _run_prior_edge_cases_check()
+
+    cache, q, qr, x, xr, seq, table, cu, dist, _, _ = _make_single_req_case(61440)
+    prior_out, prior_lse = _make_prior_arrays(seed=8303)
+    base_kw = dict(
+        page_size=1024,
+        window_size=128,
+        skip_kv_update=False,
+        return_lse=False,
+        dequant_scale=1.0,
+        sm_scale=SCALE,
+    )
+    assert window_compact.can_use_compact_swa128(
+        q,
+        qr,
+        x,
+        xr,
+        cache,
+        seq,
+        table,
+        cu,
+        dist,
+        prior=(prior_out, prior_lse),
+        **base_kw,
+    )
+    assert not window_compact.can_use_compact_swa128(
+        q,
+        qr,
+        x,
+        xr,
+        cache,
+        seq,
+        table,
+        cu,
+        dist,
+        prior=(prior_out.astype(np.float32), prior_lse),
+        **base_kw,
+    )
+    assert not window_compact.can_use_compact_swa128(
+        q,
+        qr,
+        x,
+        xr,
+        cache,
+        seq,
+        table,
+        cu,
+        dist,
+        prior=(prior_out, prior_lse.astype(BF16)),
+        **base_kw,
+    )
+
+    # Multi-request ragged batch triggers fallback_fn and merges with prior.
+    cu_mixed = np.array([0, 128, 768, 896, 1024, 1024, 1024, 1024, 1024], np.int32)
+    dist_mixed = np.array([0, 0, 4], np.int32)
+    out_fb, new_cache = jax.jit(
+        lambda *a: window_compact.compact_swa128_with_fallback(
+            *a[:9],
+            write_fn=_cpu_write_unified,
+            fallback_fn=_sentinel_fallback,
+            sm_scale=SCALE,
+            prior=(a[9], a[10]),
+            return_lse=False,
+        )
+    )(cache, q, qr, x, xr, seq, table, cu_mixed, dist_mixed, prior_out, prior_lse)
+    # _sentinel_fallback returns (0, -inf), so merged output equals prior_out.
+    np.testing.assert_array_equal(
+        np.asarray(out_fb, dtype=np.float32), np.asarray(prior_out, dtype=np.float32)
+    )
+    assert np.array_equal(np.asarray(new_cache), cache)
+
+
+@pytest.mark.tpu_test
+def test_fused_swa128_pallas_prior_tpu_parity_and_hlo() -> None:
+    """Verify TPU _fused_swa128_pallas(prior=...) parity, edge cases, and zero
+    stablehlo.case in the compiled HLO graph."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("requires TPU backend")
+    _run_prior_edge_cases_check()
+
+    cache, q, qr, x, xr, seq, table, _, _, _, _ = _make_single_req_case(
+        61440, seed=8401, pages=8
+    )
+    prior_out, prior_lse = _make_prior_arrays(seed=8402)
+
+    @jax.jit
+    def _fused_prior(c, q_, qr_, x_, xr_, s_, bt_, po_, pl_):
+        return window_compact.compact_swa128_stripe(
+            c,
+            q_,
+            qr_,
+            x_,
+            xr_,
+            s_,
+            bt_,
+            sm_scale=SCALE,
+            prior=(po_, pl_),
+            return_lse=False,
+        )
+
+    lowered = _fused_prior.lower(cache, q, qr, x, xr, seq, table, prior_out, prior_lse)
+    stablehlo_text = lowered.as_text()
+    assert "stablehlo.case" not in stablehlo_text
+    compiled = lowered.compile()
+    hlo_text = compiled.as_text()
+    assert "compact_swa128_prior_pallas" in hlo_text
+    out = compiled(cache, q, qr, x, xr, seq, table, prior_out, prior_lse)
+    assert np.isfinite(np.asarray(out, dtype=np.float32)).all()

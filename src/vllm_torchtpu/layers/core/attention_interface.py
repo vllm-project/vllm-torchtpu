@@ -1134,20 +1134,31 @@ def sparse_mla_attention_unified(
     window_size: int | None = None,
     allow_compact_window: bool = False,
     return_gathered_kv: bool = False,
+    prior: tuple[jax.Array, jax.Array] | None = None,
 ) -> tuple[jax.Array, ...]:
     """Sharded wrapper for sparse MLA over a unified 576B SparseCore KV cache.
 
     Supports optional ``skip_kv_update=True`` (read-only Bank A), ``window_size``
     (causal sliding-window indices computed from ``_row_positions`` for Bank B),
     ``return_lse=True`` (returns per-(token, head) f32 LSE alongside output),
-    and ``return_gathered_kv=True`` (exports gathered NOPE/ROPE HBM buffers and
-    raw per-token valid Top-K counts for Cycle-1 prefix reuse).
+    ``return_gathered_kv=True`` (exports gathered NOPE/ROPE HBM buffers and
+    raw per-token valid Top-K counts for Cycle-1 prefix reuse), and
+    ``prior=(prior_out, prior_lse)`` (fuses Bank A + Bank B online-softmax merge
+    directly inside the compact SWA-128 Pallas kernel, or merges in JAX on the
+    fallback/non-compact path).
     """
     assert spec.cache_type is KVCacheType.UNIFIED
-    if return_gathered_kv and (skip_kv_update or return_lse or window_size is not None):
+    if return_gathered_kv and (
+        skip_kv_update or return_lse or window_size is not None or prior is not None
+    ):
         raise ValueError(
             "return_gathered_kv in sparse_mla_attention_unified is only "
             "supported for Cycle-0 full-prefix writes"
+        )
+    if prior is not None and (skip_kv_update or window_size is None):
+        raise ValueError(
+            "prior in sparse_mla_attention_unified requires window_size "
+            "and skip_kv_update=False"
         )
     lkv_dim, rope_dim = ql_nope.shape[-1], q_pe.shape[-1]
     word_bytes = kv_cache_utils.WORD_BYTES
@@ -1171,7 +1182,7 @@ def sparse_mla_attention_unified(
     topk_arg = (
         topk_indices if topk_indices is not None else jnp.zeros((1, 1), dtype=jnp.int32)
     )
-    in_specs = (
+    in_specs: tuple[Any, ...] = (
         P(None, None, None),  # ql_nope
         P(None, None, None),  # q_pe
         P(None, None),  # kv_c_normed
@@ -1183,6 +1194,8 @@ def sparse_mla_attention_unified(
         P(None),  # query_start_loc
         P(None),  # request_distribution
     )
+    if prior is not None:
+        in_specs = (*in_specs, P(None, None, None), P(None, None))
     if return_gathered_kv:
         out_specs: tuple[Any, ...] = (
             P(None, None, None),  # attn output
@@ -1248,7 +1261,10 @@ def sparse_mla_attention_unified(
         block_tables_,
         query_start_loc_,
         request_distribution_,
+        *prior_args,
     ):
+        local_prior = (prior_args[0], prior_args[1]) if prior is not None else None
+
         def _default_path(
             c,
             q_n,
@@ -1262,9 +1278,11 @@ def sparse_mla_attention_unified(
             *,
             do_kv_update: bool = not skip_kv_update,
             return_updated_cache: bool = not skip_kv_update,
+            apply_prior: bool = local_prior is not None,
         ):
             local_kv_cache = c
             local_topk_idx = topk_idx
+            need_lse = return_lse or local_prior is not None
             if do_kv_update:
                 local_kv_cache = sparse_mla_write_unified_kv_shard(
                     local_kv_cache,
@@ -1287,7 +1305,7 @@ def sparse_mla_attention_unified(
                 else None
             )
             owns = None
-            if return_lse:
+            if need_lse:
                 owns = jnp.any(local_topk_idx >= 0, axis=-1)
                 local_topk_idx = local_topk_idx.at[:, 0].set(
                     jnp.where(owns, local_topk_idx[:, 0], jnp.int32(0))
@@ -1295,7 +1313,7 @@ def sparse_mla_attention_unified(
             if split_q:
                 q, split_kwargs = (
                     q_n,
-                    {"q_pe": q_r, **({"lse_lane_dense": True} if return_lse else {})},
+                    {"q_pe": q_r, **({"lse_lane_dense": True} if need_lse else {})},
                 )
             else:
                 q, split_kwargs = jnp.concatenate([q_n, q_r], axis=-1), {}
@@ -1309,7 +1327,7 @@ def sparse_mla_attention_unified(
                 r_dist,
                 sm_scale=effective_sm_scale,
                 k_scale=dequant_scale,
-                return_lse=return_lse,
+                return_lse=need_lse,
                 cache_layout=cache_layout,
                 return_gathered_kv=return_gathered_kv,
                 **chunk_kwargs,
@@ -1336,15 +1354,26 @@ def sparse_mla_attention_unified(
                     *rope_slots,
                     raw_kv_lens,
                 )
-            if return_lse:
+            if need_lse:
                 output, lse = res
                 assert owns is not None
                 lse = jnp.where(owns[:, None], lse, -jnp.inf)
                 out_slice = output[..., :lkv_dim]
+                if apply_prior:
+                    assert local_prior is not None
+                    out_slice, lse = sparse_mla_window_compact.merge_attn_lse_pair_jax(
+                        local_prior[0], local_prior[1], out_slice, lse
+                    )
+                if return_lse or not apply_prior:
+                    return (
+                        (out_slice, lse, local_kv_cache)
+                        if return_updated_cache
+                        else (out_slice, lse)
+                    )
                 return (
-                    (out_slice, lse, local_kv_cache)
+                    (out_slice, local_kv_cache)
                     if return_updated_cache
-                    else (out_slice, lse)
+                    else (out_slice,)
                 )
             out_slice = res[..., :lkv_dim]
             return (out_slice, local_kv_cache) if return_updated_cache else (out_slice,)
@@ -1366,6 +1395,7 @@ def sparse_mla_attention_unified(
             dequant_scale=dequant_scale,
             sm_scale=effective_sm_scale,
             dcp_size=mesh.shape.get(streamindex_topk.DCP_AXIS_NAME, 1),
+            prior=local_prior,
         ):
             # Both branches execute the identical KV shard scatter. Hoisting it
             # outside jax.lax.cond donates kv_cache in place and avoids a full
@@ -1403,9 +1433,12 @@ def sparse_mla_attention_unified(
                         r_dist,
                         do_kv_update=False,
                         return_updated_cache=False,
+                        apply_prior=False,
                     )
                 ),
                 sm_scale=effective_sm_scale,
+                prior=local_prior,
+                return_lse=return_lse,
             )
         return _default_path(
             kv_cache,
@@ -1434,6 +1467,7 @@ def sparse_mla_attention_unified(
         block_tables,
         query_start_loc,
         request_distribution,
+        *(prior if prior is not None else ()),
     )
     if return_gathered_kv:
         output = results[0]
