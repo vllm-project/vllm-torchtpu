@@ -978,7 +978,7 @@ def test_spec_warmup_requests_sample_with_their_arm(greedy, top_k):
     """Every synthetic request of the one-request and batch warmups carries
     its arm's temperature and top_k, so the arms with top_k <= NARROW_MAX_TOPK
     and top_k <= MAX_DISTRIBUTED_TOPK reach both candidate widths."""
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
     )
     new_reqs: list = []
@@ -993,7 +993,7 @@ def test_spec_warmup_requests_sample_with_their_arm(greedy, top_k):
         scheduler_config=SimpleNamespace(max_num_seqs=4),
         speculative_config=SimpleNamespace(num_speculative_tokens=3),
         kv_cache_config=SimpleNamespace(
-            num_blocks=4096, kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]
+            num_blocks=4096, kv_cache_groups=[_kv_group(spec)]
         ),
         vllm_config=SimpleNamespace(
             parallel_config=SimpleNamespace(decode_context_parallel_size=1)
