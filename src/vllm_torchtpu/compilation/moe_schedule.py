@@ -293,6 +293,10 @@ _PACKED_TABLE, _PACKED_ACTIVATION = 0, 4
 # the per-table ABI, and the packed ABI the chunked routing plan feeds.
 _TABLES_DISPATCH = (10, 11, (15, 16))
 _PACKED_DISPATCH = (3, _PACKED_ACTIVATION, (8, 9))
+# A ragged activation gather (fused_moe/v2 topology_all_gather.py): its named
+# scope in a program compiled directly, the kernel's own name once the call is
+# cloned into a stage program (there the scope is dropped).
+_RAGGED_MARKERS = ("moe_ragged_activation_ag", "ragged_chain_ag")
 # Router work an early activation submission may not hold back: free, copies
 # whose start the scheduler places for prefetch, and other async pieces.
 _NOT_ROUTER = _NOT_FILLERS | {"copy-start", "copy-done"}
@@ -378,6 +382,30 @@ def _order_ragged_layer(kernel, gather, payload, payload_done, by_id, edge) -> N
     for operand in kernel.operand_ids:
         if operand in from_payload:
             edge(by_id[operand], gather_done)
+
+
+def _ragged_count_gathers(gather: Any, by_id: dict[int, Any]) -> list[Any]:
+    """The all-gathers of a ragged gather's row counts, its submission's inputs.
+
+    XLA lifts the count exchange out of the gather's SparseCore call into a
+    call of its own; left unpinned it queues behind the routing payload's
+    gather on one core, and the rows' submission waits for both.
+    """
+    found = []
+    stack = list(gather.operand_ids)
+    seen = set()
+    while stack:
+        node = by_id[stack.pop()]
+        if node.id in seen:
+            continue
+        seen.add(node.id)
+        if node.opcode == "async-done" and len(node.operand_ids) == 1:
+            start = by_id[node.operand_ids[0]]
+            if start.opcode == "async-start" and "all_gather" in start.metadata.op_name:
+                found.append(start)
+        elif node.opcode in ("bitcast", "reshape", "copy", "get-tuple-element"):
+            stack.extend(node.operand_ids)
+    return found
 
 
 def rewrite_moe_schedule(blob: bytes) -> bytes | None:
@@ -484,11 +512,7 @@ def rewrite_moe_schedule(blob: bytes) -> bytes | None:
             activation = _nearest(
                 by_id[kernel.operand_ids[rows]],
                 by_id,
-                (
-                    "moe_activation_ag",
-                    "moe_ragged_activation_ag",
-                    "topology_three_phase_ag",
-                ),
+                ("moe_activation_ag", *_RAGGED_MARKERS, "topology_three_phase_ag"),
                 "async-start",
                 stop_at_other_starts=True,
             )
@@ -500,7 +524,7 @@ def rewrite_moe_schedule(blob: bytes) -> bytes | None:
             )
             if activation is None or metadata_done is None:
                 continue
-            ragged = "moe_ragged_activation_ag" in activation.metadata.op_name
+            ragged = any(m in activation.metadata.op_name for m in _RAGGED_MARKERS)
             # The packed ABI is dispatched only by the ragged gather.
             if dispatch is _PACKED_DISPATCH:
                 if not ragged:
@@ -516,7 +540,9 @@ def rewrite_moe_schedule(blob: bytes) -> bytes | None:
                 "moe_preprocess_sc_scatter",
                 "async-start",
             )
-            for node, core_id in ((activation, 1), (metadata_start, 0), (scatter, 0)):
+            counts = _ragged_count_gathers(activation, by_id) if ragged else []
+            pins = ((activation, 1), *((c, 1) for c in counts))
+            for node, core_id in (*pins, (metadata_start, 0), (scatter, 0)):
                 if node is not None and _pin_sparse_core(node, core_id):
                     comp_changed = changed = True
             if ragged:

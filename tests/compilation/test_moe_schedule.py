@@ -406,3 +406,53 @@ def test_first_native_layer_fills_its_metadata_wait_from_its_input():
     assert 5 in by_id[30].control_predecessor_ids
     assert 30 in by_id[6].control_predecessor_ids
     assert 5 not in by_id[40].control_predecessor_ids
+
+
+@pytest.mark.cpu_test
+def test_ragged_gather_cloned_into_a_stage_program_is_matched_by_its_kernel():
+    """A stage program clones the gather's SparseCore call, which drops the
+    named scope: the call is matched by its kernel's name, and the count
+    exchange XLA lifted out of it is pinned to the gather's core."""
+    module = Module(entry_computation_id=1)
+    comp = module.computations.add(id=1)
+
+    def node(id, opcode, operands=(), marker="", cores=()):
+        instruction = comp.instructions.add(id=id, name=str(id), opcode=opcode)
+        instruction.operand_ids.extend(operands)
+        instruction.metadata.op_name = marker
+        if cores:
+            instruction.backend_config = json.dumps(
+                {"sparse_core_config": {"core_ids": list(cores)}}
+            ).encode()
+
+    node(1, "parameter")
+    node(4, "fusion", [1], "gate")
+    node(50, "fusion", [4], "row_count")
+    node(51, "async-start", [50], "all_gather", ("0",))
+    node(52, "async-done", [51], "all_gather")
+    node(53, "bitcast", [52])
+    node(40, "fusion", [1], "rowquant")
+    node(2, "async-start", [40, 53], "ragged_chain_ag/mpmd_map", ("0",))
+    node(3, "async-done", [2])
+    node(5, "async-start", [4], "all_gather", ("0",))
+    node(6, "async-done", [5], "all_gather")
+    node(60, "fusion", [3, 40], "own_rows")
+    node(32, "custom-call", [6], "moe_routing_plan_chunked/pallas_call")
+    node(7, "async-start", [32], "scatter-add", ("0",))
+    node(8, "async-done", [7])
+    operands = [1] * 10
+    operands[0], operands[3], operands[4] = 32, 8, 60
+    node(9, "custom-call", operands, "fused_ep_moe_v2_fp4w_test")
+    node(14, "tuple", [9])
+    comp.root_id = 14
+
+    rewritten = rewrite_moe_schedule(module.SerializeToString())
+    assert rewritten is not None
+    by_id = {n.id: n for n in Module.FromString(rewritten).computations[0].instructions}
+
+    def cores(id):
+        return json.loads(by_id[id].backend_config)["sparse_core_config"]["core_ids"]
+
+    assert cores(2) == ["1"] and cores(51) == ["1"] and cores(5) == ["0"]
+    assert 5 in by_id[2].control_predecessor_ids
+    assert {8, 32} <= set(by_id[3].control_predecessor_ids)
