@@ -6,12 +6,15 @@ checkpoint on every host. PP4 needs a torch-tpu build with stage-local
 Pallas meshes. The launcher selects the performance settings for each
 topology. No performance environment variables are required.
 
-| Server | Chips | PP / TP / DCP | DP global / local | EP | Compile sizes |
-| --- | ---: | --- | --- | ---: | --- |
-| Full prefill | 8 | 4 / 1 / 1 | 4 / 2 | 4 | 16, 1024 |
-| Full decode | 16 | 1 / 2 / 2 | 16 / 4 | 32 | 16, 32, 48, 1024 |
-| Dummy pp4 | 4 | 4 / 1 / 1 | 2 / 2 | 2 | 16, 1024 |
-| Dummy mtp5 | 4 | 1 / 2 / 2 | 4 / 4 | 8 | 16, 32, 48, 1024 |
+| Server | Chips | PP / TP / DCP | DP global / local | EP | Experts (per dev) | Compile sizes |
+| --- | ---: | --- | --- | ---: | --- | --- |
+| Full prefill | 8 | 4 / 1 / 1 | 4 / 2 | 4 | 256 (64) | 16, 1024 |
+| Full decode | 16 | 1 / 2 / 2 | 16 / 4 | 32 | 256 (8) | 16, 32, 48, 1024 |
+| Dummy pp4 | 4 | 4 / 1 / 1 | 2 / 2 | 2 | 128 (64)\* | 16, 1024 |
+| Dummy mtp5 | 4 | 1 / 2 / 2 | 4 / 4 | 8 | 64 (8)\* | 16, 32, 48, 1024 |
+
+\*Calibrated via `prepare.py --mode <pp4|mtp5>`. Omitting `--mode` retains all
+256 routed experts (128/device on `pp4`, 32/device on `mtp5`).
 
 ## E2E benchmark and profile
 
@@ -156,14 +159,24 @@ empty string), `correct` and `result` (`pass` on success).
 
 ## Four-chip dummy model
 
-Prepare the 12-layer FP8 configuration in an empty directory. Pick `pp4`
-for prefill or `mtp5` for decode. The launcher probes the host in a child
-process before starting vLLM. Use `--dry-run` to inspect the command on CPU.
+Prepare a 12-layer (18 effective slot) FP8 configuration in an empty directory
+and pass `--mode pp4` or `--mode mtp5` to calibrate the routed expert count to
+match the multihost per-device MoE load. The launcher probes the host in a
+child process before starting vLLM. Use `--dry-run` to inspect the command on
+CPU.
 
 ```bash
-python scripts/glm54_bench/prepare.py --output /tmp/glm-loop-12
-python scripts/glm54_bench/serve.py --model /tmp/glm-loop-12 --mode mtp5
+# Four-chip prefill proxy (EP2, 128 routed experts -> 64 experts/device)
+python scripts/glm54_bench/prepare.py --mode pp4 --output /tmp/glm-loop-pp4
+python scripts/glm54_bench/serve.py --model /tmp/glm-loop-pp4 --mode pp4
+
+# Four-chip decode proxy (EP8, 64 routed experts -> 8 experts/device)
+python scripts/glm54_bench/prepare.py --mode mtp5 --output /tmp/glm-loop-mtp5
+python scripts/glm54_bench/serve.py --model /tmp/glm-loop-mtp5 --mode mtp5
 ```
+
+Omit `--mode` if you specifically need an uncalibrated 256-expert fixture for
+a full-width functional check.
 
 In a second terminal, match the client to the running server. Dummy prefill
 uses C8 and C16. Dummy decode uses C32. Both use the same cache checks and
@@ -178,3 +191,35 @@ python scripts/glm54_bench/bench.py decode synthetic /tmp/dummy.json --dummy
 For a short decode batch use `smoke.py --decode-batch` with an output path.
 Leave KV sizing automatic unless replaying a previously measured
 `--num-gpu-blocks-override` for the same host and model.
+
+### Four-chip calibration and extrapolation limits
+
+Leaving `n_routed_experts=256` on a 4-chip proxy overloads every logical
+device in memory-bandwidth-bound MoE layers: `pp4` (`EP2`) holds 128
+experts/device (2x full 8-chip `EP4` weight HBM traffic and 0.5x tokens per
+expert), and `mtp5` (`EP8`) holds 32 experts/device (4x full 16-chip `EP32`
+weight HBM traffic and 0.25x tokens per expert). Passing `--mode` sets
+`n_routed_experts = 256 * EP_4chip / EP_full` while keeping
+`num_experts_per_tok=8`, sequences per DP (`8`), and per-device KV length
+identical to multihost serving. Because `EP` cancels in
+`(T_local * EP * topk) / (E_local * EP)`, per-device expert weight bytes,
+average tokens per expert (`128` prefill, `24` decode), and routed GMM rows
+per device (`8,192` prefill, `192` decode) all remain invariant.
+
+When extrapolating 4-chip measurements to 8-chip prefill or 16-chip decode,
+account for three structural boundaries that remain after expert calibration:
+
+- **PP4 stage imbalance**: 4-chip `pp4` partitions 18 effective slots as
+  `4,4,8,2` (`PP2` carries 8 slots, 1.78x stage average), whereas 8-chip
+  prefill uses `26,28,28,24` (1.06x stage average). Do not linearly scale
+  4-chip end-to-end `pp4` throughput by `18/106`; extrapolate per stage from
+  XProf (for example, scaling `PP2`'s Cycle-0 and Cycle-1 visits by `14/4`).
+- **Topology-gated kernels**: `glm52_moe.decode` requires 256 experts on
+  `EP32` (4-chip `mtp5` runs `fused_ep_moe_v2`), and `paired_ep_moe` /
+  `paired_reduce_scatter` require 256 experts on 8-chip `EP4` (4-chip `pp4`
+  runs generic `EP2` GMM and collectives).
+- **Fixed step overhead and cross-host collectives**: In decode, separate
+  fixed per-step work (MTP5 draft, target LM head, host gap) from the 18
+  scalable layers before rolling up to 106 effective layers, and verify
+  cross-host EP collective scaling and real-weight acceptance rates on full
+  8-chip / 16-chip runs.

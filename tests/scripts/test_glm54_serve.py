@@ -26,10 +26,12 @@ import pytest
 from scripts.glm54_bench import prepare, serve, smoke
 
 
-def _prepare(output: Path, *, full: bool = False) -> Path:
+def _prepare(output: Path, *, full: bool = False, mode: str | None = None) -> Path:
     command = [sys.executable, prepare.__file__, "--output", str(output)]
     if full:
         command.append("--full")
+    if mode is not None:
+        command.extend(["--mode", mode])
     subprocess.run(command, check=True)
     return output
 
@@ -107,9 +109,58 @@ def test_prepare_full_model(tmp_path: Path) -> None:
     config = json.loads((tmp_path / "config.json").read_text())
     mapping = json.loads((tmp_path / "layer_map.json").read_text())
     assert config["num_hidden_layers"] == mapping["mtp_physical"] == 78
+    assert config["n_routed_experts"] == 256
     assert mapping["effective_to_physical"] == [*range(54), *range(26, 78)]
     assert config["indexer_types"][38:42] == ["full", "shared", "shared", "shared"]
     assert "model.layers.78.mlp.gate" in config["quantization_config"]["ignored_layers"]
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_experts", "ep", "expected_per_device"),
+    [
+        (None, 256, None, None),
+        ("pp4", 128, 2, 64),
+        ("mtp5", 64, 8, 8),
+    ],
+)
+def test_prepare_mode_calibrates_routed_experts(
+    tmp_path: Path,
+    mode: str | None,
+    expected_experts: int,
+    ep: int | None,
+    expected_per_device: int | None,
+) -> None:
+    model_dir = _prepare(tmp_path, mode=mode)
+    config = json.loads((model_dir / "config.json").read_text())
+    assert config["num_hidden_layers"] == 12
+    assert config["n_routed_experts"] == expected_experts
+    assert config["num_experts_per_tok"] == 8
+    if mode is not None:
+        assert ep is not None and expected_per_device is not None
+        assert config["n_routed_experts"] // ep == expected_per_device
+        serve._check_model(model_dir, mode)
+
+
+def test_prepare_rejects_full_with_mode_and_invalid_mode(tmp_path: Path) -> None:
+    result = subprocess.run(
+        [
+            sys.executable,
+            prepare.__file__,
+            "--output",
+            str(tmp_path),
+            "--full",
+            "--mode",
+            "mtp5",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 2
+    assert "not allowed with argument" in result.stderr
+    with pytest.raises(ValueError, match="cannot be combined"):
+        prepare.build_config(full=True, mode="mtp5")
+    with pytest.raises(ValueError, match="Unsupported 4-chip calibration mode"):
+        prepare.build_config(mode="prefill")
 
 
 @pytest.fixture
