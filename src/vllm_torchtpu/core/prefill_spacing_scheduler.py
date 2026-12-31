@@ -467,7 +467,11 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
         """End the finished rescue; start the next one when the budget allows."""
         if self._rescue_id is not None:
             r = self.requests.get(self._rescue_id)
-            if r is None or r.num_computed_tokens >= r.num_prompt_tokens:
+            if (
+                r is None
+                or r.is_finished()
+                or r.num_computed_tokens >= r.num_prompt_tokens
+            ):
                 self._rescue_id = None
         if (
             self._rescue_id is not None
@@ -498,15 +502,12 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
             oldest_q.remove(oldest)
             oldest_q.prepend_request(oldest)
 
-    def _sort_queue_window(
+    def _score_and_sort_queue_window(
         self,
         queue: RequestQueue,
         live_ids: set[str],
-        load_budget: _InflightLoadBudget | None,
-    ) -> list[tuple[tuple[int, float, float], int, Request, bool]]:
-        """Sort ``queue``'s lookahead window in-place and return its admissible
-        ``(rank, warmth, request, is_async_ext_load)`` entries in admission
-        order."""
+    ) -> list[tuple[tuple[tuple[int, float, float], int], Request]]:
+        """Score and sort ``queue``'s lookahead window in-place."""
         window = list(islice(queue, self.WINDOW))
         live_ids.update(r.request_id for r in window)
         scored = sorted(
@@ -521,6 +522,14 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
             queue.remove_requests(window)
             # prepend_requests() reverses its argument.
             queue.prepend_requests(reversed(ordered))
+        return scored
+
+    def _filter_admissible_window(
+        self,
+        scored: list[tuple[tuple[tuple[int, float, float], int], Request]],
+        load_budget: _InflightLoadBudget | None,
+    ) -> list[tuple[tuple[int, float, float], int, Request, bool]]:
+        """Filter sorted window entries against held/in-flight-load gates."""
         # Requests held this step (unfinished async load, sibling hold, or
         # in-flight load cap) reserve no budget: cutting a running chunk for
         # them cannot admit them on this step. Requests starting an async
@@ -547,7 +556,15 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
                             if self._paw_max_inflight_load_blocks > 0
                             else 0
                         )
-                        if not load_budget.try_admit(r.request_id, cost_blocks):
+                        confirmed_ext = (
+                            self._paw_step_has_ext is None
+                            or r.request_id in self._paw_step_has_ext
+                        )
+                        if not load_budget.try_admit(
+                            r.request_id,
+                            cost_blocks,
+                            allow_head_latch=confirmed_ext,
+                        ):
                             continue
                     if async_loads:
                         is_async_ext = True
@@ -555,6 +572,18 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
                     load_budget.clear_if_head(r.request_id)
             admissible.append((rank, warmth, r, is_async_ext))
         return admissible
+
+    def _sort_queue_window(
+        self,
+        queue: RequestQueue,
+        live_ids: set[str],
+        load_budget: _InflightLoadBudget | None,
+    ) -> list[tuple[tuple[int, float, float], int, Request, bool]]:
+        """Sort ``queue``'s lookahead window in-place and return its admissible
+        ``(rank, warmth, request, is_async_ext_load)`` entries in admission
+        order."""
+        scored = self._score_and_sort_queue_window(queue, live_ids)
+        return self._filter_admissible_window(scored, load_budget)
 
     def _promote_all_waiting(self) -> None:
         """Sort the lookahead window of every non-empty waiting queue once per
@@ -570,17 +599,35 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
         self._step_reserve_key = {}
         queues = self._waiting_queues()
         if self.policy != SchedulingPolicy.FCFS or not queues:
+            if (
+                self._paw_max_inflight_load_blocks > 0
+                and self._paw_saturated_inflight_load_blocks > 0
+            ):
+                self._update_step_max_load_blocks(queues)
             return
-        self._paw_step += 1
+        if not self._paw_last_step_empty:
+            self._paw_step += 1
         if self.srpt and self._rescue_wait_s > 0:
             self._update_rescue(queues)
         live: set[str] = set()
-        load_budget = (
-            self._current_inflight_budget() if self._has_inflight_load_cap() else None
-        )
         admissible: list[tuple[tuple[int, float, float], int, Request, bool]] = []
-        for q in queues:
-            admissible.extend(self._sort_queue_window(q, live, load_budget))
+        if (
+            self._paw_max_inflight_load_blocks > 0
+            and self._paw_saturated_inflight_load_blocks > 0
+        ):
+            scored_queues = [self._score_and_sort_queue_window(q, live) for q in queues]
+            self._update_step_max_load_blocks(queues)
+            load_budget = self._current_inflight_budget()
+            for scored in scored_queues:
+                admissible.extend(self._filter_admissible_window(scored, load_budget))
+        else:
+            load_budget = (
+                self._current_inflight_budget()
+                if self._has_inflight_load_cap()
+                else None
+            )
+            for q in queues:
+                admissible.extend(self._sort_queue_window(q, live, load_budget))
         self._prune_external_cache(live)
         self._refresh_queued_prefix_mru(queues)
         # Async external loads consume 0 compute tokens on the load-launching

@@ -45,11 +45,14 @@ from tests.test_prefix_aware_scheduler import _make_request, _make_scheduler
 from vllm_torchtpu.core.prefill_spacing_scheduler import SyncPrefillSpacingScheduler
 from vllm_torchtpu.core.prefix_aware_scheduler import (
     DEFAULT_PAW_MAX_INFLIGHT_LOAD_BLOCKS,
+    DEFAULT_PAW_SATURATED_INFLIGHT_LOAD_BLOCKS,
     _max_inflight_load_blocks_from_config,
+    _saturated_inflight_load_blocks_from_config,
 )
 from vllm_torchtpu.runner.utils import (
     HASH_IGNORED_ADDITIONAL_CONFIG_KEYS,
     PAW_MAX_INFLIGHT_LOAD_BLOCKS_KEY,
+    PAW_SATURATED_INFLIGHT_LOAD_BLOCKS_KEY,
 )
 
 BS = 16
@@ -460,7 +463,11 @@ def test_distinct_block_ids_for_shared_prefixes_and_multi_group_kv(
     s.schedule()
     assert set(conn.started) == {"f0", "f1"}
     s._refresh_inflight_loads()
-    assert s._paw_inflight_load_blocks == 14
+    # 10 shared HBM prefix blocks are already resident; only 2 + 2 fresh
+    # external destination blocks count toward the transfer cap while all 14
+    # distinct HBM blocks are tracked in pinned-block telemetry.
+    assert s._paw_inflight_load_blocks == 4
+    assert s._paw_inflight_pinned_blocks == 14
 
     groups = [
         KVCacheGroupSpec(
@@ -557,15 +564,21 @@ def test_reservation_and_admission_parity_including_failed_loads(
 
 
 def test_stale_estimate_respects_current_hbm_hit_and_combined_caps():
-    """Stale cache never under-estimates below current HBM hit, and combined
-    count + block caps enforce whichever limit is tighter."""
+    """Stale cache estimates only external blocks past current HBM hit, and
+    combined count + block caps enforce whichever limit is tighter."""
     now = time.time()
     bs = 1024
     r_stale = _make_request("r_stale", num_tokens=60 * bs, arrival_time=now - 5)
     s = _make_scheduler([r_stale], {"r_stale": 50 * bs})
     s.block_size = bs
     s._paw_external_cache = {"r_stale": (0, len(r_stale.block_hashes), 5 * bs, -100)}
-    assert s._estimated_inflight_load_blocks(r_stale) == 50
+    # Current HBM hit (50 blocks) already covers stale (0 + 5), leaving minimal 1.
+    assert s._estimated_inflight_load_blocks(r_stale) == 1
+    s._paw_external_cache = {
+        "r_stale": (40 * bs, len(r_stale.block_hashes), 18 * bs, -100)
+    }
+    # HBM grew from 40 -> 50 blocks, shrinking remaining external transfer to 8.
+    assert s._estimated_inflight_load_blocks(r_stale) == 8
 
     reqs = [
         _make_request(f"r{i}", num_tokens=20 * bs + 10, arrival_time=now - (5 - i))
@@ -581,16 +594,345 @@ def test_stale_estimate_respects_current_hbm_hit_and_combined_caps():
     s2._paw_external_cache = {}
     s2._paw_step_has_ext = {}
     s2._paw_max_inflight_loads = 3
-    s2._paw_max_inflight_load_blocks = 35
+    s2._paw_max_inflight_load_blocks = 25
     with patch.object(
         AsyncScheduler, "_handle_blocked_waiting_request", return_value=True
     ):
         s2._refresh_inflight_loads()
         assert s2._handle_blocked_waiting_request(reqs[0]) is True
-        assert s2._paw_inflight_load_blocks == 20
+        assert s2._paw_inflight_load_blocks == 15
         assert s2._handle_blocked_waiting_request(reqs[1]) is False
         s2._paw_max_inflight_load_blocks = 100
         s2._paw_head_deferred = None
         assert s2._handle_blocked_waiting_request(reqs[1]) is True
         assert s2._handle_blocked_waiting_request(reqs[2]) is True
         assert s2._handle_blocked_waiting_request(reqs[3]) is False
+
+
+def test_saturated_inflight_load_blocks_config_and_validation(
+    sched_model_config, monkeypatch
+):
+    """`paw_saturated_inflight_load_blocks` is hash-ignored, validated, and
+    fails fast when larger than `paw_max_inflight_load_blocks`."""
+    assert PAW_SATURATED_INFLIGHT_LOAD_BLOCKS_KEY in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
+    assert (
+        _saturated_inflight_load_blocks_from_config(None)
+        == DEFAULT_PAW_SATURATED_INFLIGHT_LOAD_BLOCKS
+        == 0
+    )
+    assert (
+        _saturated_inflight_load_blocks_from_config(
+            SimpleNamespace(
+                additional_config={PAW_SATURATED_INFLIGHT_LOAD_BLOCKS_KEY: 64}
+            )
+        )
+        == 64
+    )
+    for bad in (-1, True, 1.5, "abc"):
+        with pytest.raises(ValueError, match="paw_saturated_inflight_load_blocks"):
+            _saturated_inflight_load_blocks_from_config(
+                SimpleNamespace(
+                    additional_config={PAW_SATURATED_INFLIGHT_LOAD_BLOCKS_KEY: bad}
+                )
+            )
+    with pytest.raises(ValueError, match="paw_saturated_inflight_load_blocks"):
+        _build_real_scheduler(
+            sched_model_config,
+            monkeypatch,
+            additional_config={
+                "paw_max_inflight_load_blocks": 12,
+                "paw_saturated_inflight_load_blocks": 16,
+            },
+        )
+    with pytest.raises(ValueError, match="paw_saturated_inflight_load_blocks"):
+        _build_real_scheduler(
+            sched_model_config,
+            monkeypatch,
+            additional_config={"paw_saturated_inflight_load_blocks": 8},
+        )
+
+
+def test_ext_blocks_excludes_hbm_prefix_and_reconciles_same_step(
+    sched_model_config, monkeypatch
+):
+    """High HBM prefix hit + small DRAM suffix charges only the external blocks
+    (allowing overlapped loads), and same-step settlement reconciles stale
+    overestimates against allocated unhashed blocks."""
+    s, h = _build_real_scheduler(
+        sched_model_config,
+        monkeypatch,
+        additional_config={"paw_max_inflight_load_blocks": 6},
+        max_num_batched_tokens=512,
+    )
+    prefix = [8_000_000 + i for i in range(10 * BS)]
+    s.add_request(_make_real_req("warm", 10 * BS + 1, h, 1, prefix=prefix))
+    s.schedule()
+    s.finish_requests(["warm"], RequestStatus.FINISHED_ABORTED)
+
+    # Each request has 10 HBM blocks + 2 ext blocks (total 12 > cap 6, ext=2).
+    # All three (6 ext blocks total) must admit concurrently in one step.
+    ext = {"a": 12 * BS, "b": 12 * BS, "c": 12 * BS}
+    conn = _FakeAsyncOffloadConnector(ext)
+    _attach_conn(s, conn)
+    for idx, rid in enumerate(("a", "b", "c"), start=2):
+        s.add_request(_make_real_req(rid, 12 * BS + 4, h, idx, prefix=prefix))
+    s.schedule()
+    assert set(conn.started) == {"a", "b", "c"}, (
+        f"started={conn.started} inflight={s._paw_inflight_load_blocks} "
+        f"head={s._paw_head_deferred} cache={s._paw_external_cache}"
+    )
+    # Post-step telemetry snapshot must already reflect both ext and pinned
+    # blocks without waiting for the next step's _refresh_inflight_loads().
+    assert s._paw_inflight_load_blocks == 6
+    assert s._paw_inflight_pinned_blocks == 16
+    s._refresh_inflight_loads()
+    assert s._paw_inflight_load_blocks == 6
+    assert s._paw_inflight_pinned_blocks == 16
+
+    # Same-step unwritten blocks from a request admitted earlier in the SAME
+    # step must still remain hidden from a second request in that same step.
+    s_same, h_same = _build_real_scheduler(
+        sched_model_config,
+        monkeypatch,
+        additional_config={"paw_max_inflight_load_blocks": 6},
+        max_num_batched_tokens=512,
+    )
+    shared = [9_000_000 + i for i in range(4 * BS)]
+    r1 = _make_real_req("same1", 4 * BS + 2, h_same, 20, prefix=shared)
+    r2 = _make_real_req("same2", 4 * BS + 2, h_same, 21, prefix=shared)
+    s_same.add_request(r1)
+    s_same.add_request(r2)
+    out_same = s_same.schedule()
+    assert out_same.num_scheduled_tokens["same1"] == 4 * BS + 2
+    assert out_same.num_scheduled_tokens["same2"] == 4 * BS + 2
+
+    # Same-step reconciliation: seed an inflated stale cache estimate for d
+    # (10 ext blocks), while actual external allocation is only 2 blocks.
+    s2, h2 = _build_real_scheduler(
+        sched_model_config,
+        monkeypatch,
+        additional_config={"paw_max_inflight_load_blocks": 5},
+        max_num_batched_tokens=512,
+    )
+    conn2 = _FakeAsyncOffloadConnector({"d": 2 * BS, "e": 2 * BS})
+    _attach_conn(s2, conn2)
+    rd = _make_real_req("d", 10 * BS + 4, h2, 10)
+    re_ = _make_real_req("e", 4 * BS + 4, h2, 11)
+    s2.add_request(rd)
+    s2.add_request(re_)
+    # Force d (cold=4) to sort ahead of e (cold=2*BS+4) with a stale
+    # overestimate of 10 ext blocks (> cap 5), while actual allocation is 2.
+    s2._paw_external_cache = {
+        "d": (0, len(rd.block_hashes), 10 * BS, 1),
+        "e": (0, len(re_.block_hashes), 2 * BS, 1),
+    }
+    s2._paw_external_probe_refresh_steps = 100
+    s2.schedule()
+    assert conn2.started == ["d", "e"]
+    assert s2._paw_inflight_load_blocks == 4
+
+
+def test_supply_aware_kanban_cap_interpolates_and_preserves_parity(
+    sched_model_config, monkeypatch
+):
+    """Effective external-load cap opens to max_blocks when underfed, tightens
+    to saturated_blocks when ready compute runway >= 3 * step_budget, caps a
+    single giant cold prompt at 1 step so it does not clamp hot DRAM turns, and
+    keeps reservation/admission parity."""
+    s, h = _build_real_scheduler(
+        sched_model_config,
+        monkeypatch,
+        additional_config={
+            "paw_max_inflight_load_blocks": 12,
+            "paw_saturated_inflight_load_blocks": 3,
+        },
+        max_num_batched_tokens=64,
+    )
+    conn = _FakeAsyncOffloadConnector({"e1": 6 * BS, "e2": 6 * BS})
+    _attach_conn(s, conn)
+
+    # Underfed (ready=0): effective cap opens to 12 -> both 6-block loads admit.
+    s.add_request(_make_real_req("e1", 6 * BS + 4, h, 1))
+    s.add_request(_make_real_req("e2", 6 * BS + 4, h, 2))
+    s.schedule()
+    assert s._paw_step_max_load_blocks == 12
+    assert conn.started == ["e1", "e2"]
+
+    # Saturated (running chunk with >= 3 * 64 = 192 remaining tokens):
+    # effective cap clamps to 3. With 2 blocks already in flight, l1 (2 blocks)
+    # would fit under max_blocks=12 (stealing 1 token -> 63) but is blocked
+    # under eff_cap=3 (2 + 2 > 3), so reservation parity gives big_run all 64
+    # tokens and empties _window_cold.
+    s2, h2 = _build_real_scheduler(
+        sched_model_config,
+        monkeypatch,
+        additional_config={
+            "paw_max_inflight_load_blocks": 12,
+            "paw_saturated_inflight_load_blocks": 3,
+        },
+        max_num_batched_tokens=64,
+    )
+    conn2 = _FakeAsyncOffloadConnector({"inf": 2 * BS, "l1": 2 * BS})
+    _attach_conn(s2, conn2)
+    s2.add_request(_make_real_req("inf", 2 * BS + 4, h2, 1))
+    s2.schedule()
+    assert conn2.started == ["inf"]
+    s2.add_request(_make_real_req("big_run", 300, h2, 2))
+    s2.schedule()
+    s2.add_request(_make_real_req("l1", 2 * BS + 4, h2, 3))
+    out = s2.schedule()
+    assert s2._paw_step_max_load_blocks == 3
+    assert conn2.started == ["inf"]
+    assert s2._window_cold == []
+    assert out.num_scheduled_tokens["big_run"] == 64
+
+    # Both waiting and kv_holding_waiting truly empty: (1) saturated running
+    # chunk still updates eff_cap=3, and (2) idle step (eff_cap=12 > 3) does
+    # not increment underfed because has_waiting is False.
+    s_empty, h_empty = _build_real_scheduler(
+        sched_model_config,
+        monkeypatch,
+        additional_config={
+            "paw_max_inflight_load_blocks": 12,
+            "paw_saturated_inflight_load_blocks": 3,
+        },
+        max_num_batched_tokens=64,
+    )
+    s_empty.add_request(_make_real_req("solo", 300, h_empty, 1))
+    s_empty.schedule()
+    assert not s_empty._waiting_queues()
+    s_empty.schedule()
+    assert s_empty._paw_step_max_load_blocks == 3
+    s_empty.finish_requests(["solo"], RequestStatus.FINISHED_ABORTED)
+    underfed_before = s_empty._paw_diag_underfed_steps
+    s_empty.schedule()
+    assert not s_empty._waiting_queues()
+    assert s_empty._paw_step_max_load_blocks == 12
+    assert s_empty._paw_diag_underfed_steps == underfed_before
+
+    # Single giant cold waiting prompt (600 tokens) contributes only 1 step
+    # (64/192) -> eff_cap = 3 + (9 * 128) // 192 = 9 (NOT clamped to 3).
+    # Also verify skip_reading_prefix_cache=True ignores HBM prefix in runway.
+    s3, h3 = _build_real_scheduler(
+        sched_model_config,
+        monkeypatch,
+        additional_config={
+            "paw_max_inflight_load_blocks": 12,
+            "paw_saturated_inflight_load_blocks": 3,
+        },
+        max_num_batched_tokens=64,
+    )
+    warm_pref = [6_000_000 + i for i in range(4 * BS)]
+    s3.add_request(_make_real_req("warm3", 4 * BS + 1, h3, 9, prefix=warm_pref))
+    s3.schedule()
+    s3.finish_requests(["warm3"], RequestStatus.FINISHED_ABORTED)
+    conn3 = _FakeAsyncOffloadConnector({"d1": 4 * BS, "d2": 4 * BS})
+    _attach_conn(s3, conn3)
+    s3.add_request(_make_real_req("cold_giant", 600, h3, 1))
+    s3.add_request(_make_real_req("d1", 4 * BS + 4, h3, 2))
+    s3.add_request(_make_real_req("d2", 4 * BS + 4, h3, 3))
+    s3.schedule()
+    assert s3._paw_step_max_load_blocks == 9
+    assert conn3.started == ["d1", "d2"]
+    s3.finish_requests(["cold_giant"], RequestStatus.FINISHED_ABORTED)
+    r_skip = _make_real_req("skip_hbm", 4 * BS + 1, h3, 4, prefix=warm_pref)
+    r_skip.skip_reading_prefix_cache = True
+    s3.add_request(r_skip)
+    # skip_hbm ignores its 4*BS HBM prefix -> contributes 64/192 -> eff_cap = 9
+    # (instead of 1/192 -> eff_cap = 11 if HBM prefix were subtracted).
+    assert s3._update_step_max_load_blocks(s3._waiting_queues()) == 9
+
+
+def test_unprobed_probe_cap_no_head_latch_and_head_refresh():
+    """Under probe cap, unprobed requests estimate only past aligned_local and
+    never latch head; refreshed head shrinks cost as HBM grows."""
+    now = time.time()
+    bs = 1024
+    r_unp = _make_request("r_unp", num_tokens=30 * bs, arrival_time=now - 4)
+    r_unp.status = RequestStatus.WAITING
+    s = _make_scheduler([r_unp], {"r_unp": 20 * bs})
+    s.block_size = bs
+    s._paw_probe = SimpleNamespace(peek_external_prefix_tokens=lambda req, local: 0)
+    s._paw_max_probes_per_step = 1
+    s._paw_step_probes = 1  # probe budget already exhausted
+    s._paw_max_inflight_load_blocks = 10
+    s._paw_inflight_loads = 1
+    s._paw_inflight_load_blocks = 8
+    s._paw_step_has_ext = {}
+    s._paw_step_local_hit = {}
+    s._paw_external_cache = {}
+
+    # Truly unprobed request estimates only past aligned_local (30-20 = 10, not 30)
+    # and never latches head on rejection.
+    assert s._would_start_external_load(r_unp) is True
+    assert s._estimated_inflight_load_blocks(r_unp) == 10
+    with patch.object(
+        AsyncScheduler, "_handle_blocked_waiting_request", return_value=True
+    ):
+        assert s._handle_blocked_waiting_request(r_unp) is False
+    assert s._paw_head_deferred is None
+    assert s._paw_diag_skip_unprobed == 1
+    assert s._paw_diag_skip_load_cap == 1
+
+    # Head refresh updates cost when HBM hit grows across steps.
+    s._paw_head_deferred = ("r_unp", 25)
+    s._paw_probe = SimpleNamespace(
+        peek_external_prefix_tokens=lambda req, local: 4 * bs
+    )
+    s._paw_external_cache = {}
+    s.requests = {"r_unp": r_unp}
+    s._refresh_inflight_loads()
+    assert s._paw_head_deferred == ("r_unp", 4)
+
+
+def test_empty_step_freezes_paw_step_and_rescue_clears_aborted(
+    sched_model_config, monkeypatch
+):
+    """Empty 0-token steps while waiting do not spin-advance _paw_step, gate
+    telemetry tracks empty_wait/skips, and _update_rescue clears finished
+    aborted requests."""
+    s, h = _build_real_scheduler(
+        sched_model_config,
+        monkeypatch,
+        additional_config={
+            "paw_max_inflight_load_blocks": 8,
+            "paw_rescue_wait_s": 5,
+            "paw_rescue_permille": 1000,
+        },
+        max_num_batched_tokens=64,
+    )
+    conn = _FakeAsyncOffloadConnector({"inf": 6 * BS, "wait2": 6 * BS})
+    _attach_conn(s, conn)
+    s.add_request(_make_real_req("inf", 6 * BS + 4, h, 1))
+    s.add_request(_make_real_req("wait2", 6 * BS + 4, h, 2))
+    out1 = s.schedule()
+    assert out1.total_num_scheduled_tokens == 0
+    step_after_1 = s._paw_step
+    assert s._paw_last_step_empty is True
+    assert s._paw_diag_empty_wait == 1
+    assert s._paw_diag_starts == 1
+    assert s._paw_diag_skip_load_cap == 1
+
+    # Second empty step while waiting must NOT advance _paw_step.
+    out2 = s.schedule()
+    assert out2.total_num_scheduled_tokens == 0
+    assert s._paw_step == step_after_1
+    assert s._paw_diag_empty_wait == 2
+    assert s._paw_diag_skip_remote >= 1
+
+    # Rewind _paw_diag_last_log past 60s to exercise paw-gate log formatting
+    # and verify all counters reset to 0.
+    s._paw_diag_last_log -= 65.0
+    s._record_paw_gate_diag(out2, stage3_paused=False)
+    assert s._paw_diag_steps == 0
+    assert s._paw_diag_empty_wait == 0
+    assert s._paw_diag_starts == 0
+    assert s._paw_diag_skip_load_cap == 0
+
+    # Aborted rescued request holding delayed-free blocks must clear _rescue_id.
+    ab = _make_real_req("ab_res", 10 * BS, h, 9)
+    ab.status = RequestStatus.FINISHED_ABORTED
+    s.requests["ab_res"] = ab
+    s._rescue_id = "ab_res"
+    s._update_rescue(())
+    assert s._rescue_id is None

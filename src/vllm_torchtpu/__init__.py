@@ -2094,6 +2094,18 @@ def _patch_vllm_raiden_pd_completion() -> None:
     patch_scheduler_init()
 
 
+_TPU_UNWRITTEN_BLOCK_IDS_ATTR = "_tpu_unwritten_block_ids"
+
+
+def clear_same_step_unwritten_blocks(block_pool: object) -> None:
+    """Clear blocks hidden by `_patch_vllm_same_step_prefix_hits` from the
+    previous step before a scheduler subclass probes prefix hits ahead of
+    `Scheduler.schedule()`."""
+    unwritten = block_pool.__dict__.get(_TPU_UNWRITTEN_BLOCK_IDS_ATTR)
+    if unwritten:
+        unwritten.clear()
+
+
 def _patch_vllm_same_step_prefix_hits() -> None:
     """Keep prefix-cache hits off blocks the current step has not written.
 
@@ -2126,7 +2138,7 @@ def _patch_vllm_same_step_prefix_hits() -> None:
     original_schedule = Scheduler.schedule
 
     def unwritten_block_ids(pool) -> set[int]:
-        return pool.__dict__.setdefault("_tpu_unwritten_block_ids", set())
+        return pool.__dict__.setdefault(_TPU_UNWRITTEN_BLOCK_IDS_ATTR, set())
 
     # Every path that makes a block hittable (full blocks, partial blocks,
     # re-pointed hashes) goes through here.
@@ -2138,7 +2150,7 @@ def _patch_vllm_same_step_prefix_hits() -> None:
     @functools.wraps(original_get_cached_block)
     def get_cached_block(self, block_hash, kv_cache_group_ids):
         blocks = original_get_cached_block(self, block_hash, kv_cache_group_ids)
-        unwritten = self.__dict__.get("_tpu_unwritten_block_ids")
+        unwritten = self.__dict__.get(_TPU_UNWRITTEN_BLOCK_IDS_ATTR)
         if (
             blocks
             and unwritten
@@ -2149,7 +2161,7 @@ def _patch_vllm_same_step_prefix_hits() -> None:
 
     @functools.wraps(original_schedule)
     def schedule(self, *args, **kwargs):
-        unwritten_block_ids(self.kv_cache_manager.block_pool).clear()
+        clear_same_step_unwritten_blocks(self.kv_cache_manager.block_pool)
         return original_schedule(self, *args, **kwargs)
 
     for wrapper in (_insert_block_hash, get_cached_block, schedule):
@@ -2257,9 +2269,12 @@ def _patch_vllm_vocab_parallel_embedding() -> None:
             # repeats one row runs several times slower than one over distinct
             # rows. Point each at its own position's row instead: the rows are
             # zeroed below either way.
-            spread = torch.arange(
-                input_.numel(), dtype=masked_input.dtype, device=input_.device
-            ).view_as(input_) % self.num_embeddings_per_partition
+            spread = (
+                torch.arange(
+                    input_.numel(), dtype=masked_input.dtype, device=input_.device
+                ).view_as(input_)
+                % self.num_embeddings_per_partition
+            )
             masked_input = torch.where(input_mask, spread, masked_input)
         else:
             masked_input = input_
