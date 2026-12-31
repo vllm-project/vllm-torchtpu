@@ -58,7 +58,7 @@ without widening KV to BF16 in VMEM.
 
 Tracked in RFC #4825. This directory lives under
 `models/deepseek_v41/experimental/kernels/csa2/` and coexists temporarily with
-the legacy `kernels/experimental/deepseek_v41/{sparse_mla,cache}` stack while
+the legacy `models/deepseek_v41/kernels/{sparse_mla,cache}` stack while
 the v2 kernel and adapter stack lands (#4467 CSA2 kernels, #4468 packed FP8
 indexer kernels, #4469/#4470 TorchTPU adapters). Once the model integration
 switch-over PR (#1459) replaces the `attention_op.py` and `cache_op.py` callers

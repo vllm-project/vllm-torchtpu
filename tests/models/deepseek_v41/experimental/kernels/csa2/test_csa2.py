@@ -404,6 +404,14 @@ def test_decode_traces_on_pinned_jax(bq):
         assert traced.out_avals[0].shape == args[0].shape
 
 
+def test_decode_default_main_lengths_traces():
+    args, kwargs = _decode_inputs(3, 8, 64)
+    kwargs["main_lengths"] = None
+    with jax.sharding.use_abstract_mesh(_tpu7x_abstract_mesh()):
+        traced = jax.make_jaxpr(lambda *x: csa2(*x, **kwargs))(*args)
+        assert traced.out_avals[0].shape == args[0].shape
+
+
 def test_long_decode_traces():
     host = _make_paged_decode_inputs(2, 128, 8, varied_counts=True)
     inputs = jax.tree.map(jnp.asarray, host)
@@ -589,6 +597,44 @@ def test_decode_matches_ragged_reference_with_authoritative_counts(
         scale=kwargs["scale"],
     )
     actual = csa2(*args, **kwargs)
+    np.testing.assert_allclose(
+        np.asarray(actual, np.float32),
+        np.asarray(expected, np.float32),
+        atol=3e-3,
+        rtol=2e-2,
+    )
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("compress_ratio", [2, 3])
+def test_decode_default_main_lengths_matches_reference(compress_ratio):
+    """Verify main_lengths=None derives min((positions + 1) // compress_ratio, 512)."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("Compiled decode accumulator operations require TPU")
+    args, kwargs = _decode_inputs(3, 8, 64)
+    first = jnp.array([0, 190, 512 * compress_ratio + 2], jnp.int32)
+    positions = (first[:, None] + jnp.arange(6)).reshape(-1)
+    base = jnp.maximum(0, first - 127) // 64 * 64
+    minimum = jnp.maximum(0, first - 80)
+    swa_metadata = kwargs["swa_metadata"].at[:, 0].set(base).at[:, 1].set(minimum)
+    args = (*args[:5], positions, *args[6:])
+    derived_lengths = jnp.minimum((positions + 1) // compress_ratio, 512)
+    expected = prefill_reference(
+        *args,
+        swa_metadata=swa_metadata,
+        main_lengths=derived_lengths,
+        swa_bounds=kwargs["swa_bounds"],
+        scale=kwargs["scale"],
+    )
+    actual = csa2(
+        *args,
+        swa_metadata=swa_metadata,
+        swa_bounds=kwargs["swa_bounds"],
+        main_lengths=None,
+        scale=kwargs["scale"],
+        compress_ratio=compress_ratio,
+        bq=kwargs["bq"],
+    )
     np.testing.assert_allclose(
         np.asarray(actual, np.float32),
         np.asarray(expected, np.float32),

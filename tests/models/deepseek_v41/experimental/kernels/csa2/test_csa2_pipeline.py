@@ -321,11 +321,28 @@ def test_publish_csa2_kv_matches_numpy_reference(sparsecore_device, banked):
     orig_words = rng.integers(-(1 << 31), 1 << 31, (total_rows, 128), dtype=np.int32)
     orig_scales = rng.uniform(0.1, 2.0, (total_rows,)).astype(np.float32)
 
-    # Non-multiple of lanes * cores with valid records across both banks and -1 skips.
+    # Non-multiple of lanes * cores with valid records across both banks,
+    # boundary IDs, and negative / out-of-range skips.
     n_records = 73
-    chosen = rng.choice(total_rows, size=50, replace=False).astype(np.int32)
+    boundary_valid = sorted(
+        {0, bank0_rows - 1, total_rows - 1, *([bank0_rows] if banked else [])}
+    )
+    remaining = np.setdiff1d(
+        np.arange(total_rows, dtype=np.int32),
+        np.asarray(boundary_valid, dtype=np.int32),
+    )
+    chosen = np.concatenate(
+        (
+            np.asarray(boundary_valid, dtype=np.int32),
+            rng.choice(remaining, size=50 - len(boundary_valid), replace=False).astype(
+                np.int32
+            ),
+        )
+    )
+    out_of_range = np.array([-5, total_rows, total_rows + 17], dtype=np.int32)
     records = np.full(n_records, -1, dtype=np.int32)
-    records[:50] = chosen
+    records[: len(chosen)] = chosen
+    records[len(chosen) : len(chosen) + len(out_of_range)] = out_of_range
     rng.shuffle(records)
 
     src_kv = jnp.asarray(rng.standard_normal((n_records, 512)) * 0.3, jnp.bfloat16)
@@ -336,7 +353,7 @@ def test_publish_csa2_kv_matches_numpy_reference(sparsecore_device, banked):
     expected_words = orig_words.copy()
     expected_scales = orig_scales.copy()
     for i, rec in enumerate(records):
-        if rec >= 0:
+        if 0 <= rec < total_rows:
             expected_words[rec] = enc_words_np[i]
             expected_scales[rec] = enc_scales_np[i]
 
