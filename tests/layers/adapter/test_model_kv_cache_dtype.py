@@ -36,7 +36,6 @@ from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
-from vllm_torchtpu.platforms import tpu_block_size_utils
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 
 register = kv_cache_dtypes.register_model_kv_cache_dtype
@@ -316,9 +315,9 @@ def test_batched_kernel_refuses_unquantized_kv_of_a_skipped_layer():
         trace_ragged_paged_attention(*skipped_dtypes, KVLayout.HEAD_ALONG_SUBLANE)
 
 
-def test_block_sizing_resolves_registered_name():
+def test_kv_cache_torch_dtype_resolves_registered_name():
     register("int4_x", "float8_e4m3fn", "ArchA")
-    resolved = tpu_block_size_utils._resolve_tpu_cache_dtype(_config("int4_x"))
+    resolved = dtype_utils.kv_cache_torch_dtype(_config("int4_x"))
     assert resolved is torch.float8_e4m3fn
 
 

@@ -26,6 +26,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 from transformers import Qwen4ExpTextConfig
+from vllm import envs as vllm_envs
 from vllm.config import (
     CacheConfig,
     CompilationMode,
@@ -211,7 +212,9 @@ def _vllm_config_for_checks(
             max_model_len=max_model_len,
             is_hybrid=True,
         ),
-        cache_config=SimpleNamespace(mamba_ssm_cache_dtype="auto"),
+        cache_config=SimpleNamespace(
+            mamba_ssm_cache_dtype="auto", kv_cache_layout=None
+        ),
         parallel_config=SimpleNamespace(
             enable_dbo=False,
             enable_eplb=False,
@@ -347,7 +350,9 @@ def test_config_allows_hc_sp_through_upstream_model_config_verify() -> None:
     )
     vllm_config = SimpleNamespace(
         model_config=model_config,
-        cache_config=SimpleNamespace(mamba_ssm_cache_dtype="auto"),
+        cache_config=SimpleNamespace(
+            mamba_ssm_cache_dtype="auto", kv_cache_layout=None
+        ),
         parallel_config=parallel_config,
         speculative_config=None,
         additional_config={},
@@ -577,9 +582,7 @@ def test_config_rejects_ple_or_hybrid_without_the_unified_pool(
     text_overrides: dict[str, object],
     speculative_config: object | None,
 ) -> None:
-    monkeypatch.setattr(
-        "vllm_torchtpu.envs.TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", False, raising=False
-    )
+    monkeypatch.setenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", "0")
     text_config = _text_config(**text_overrides)
     with pytest.raises(NotImplementedError, match="unified KV pool"):
         TPUQwen4ExpConfig.verify_and_update_config(
@@ -622,9 +625,7 @@ def test_config_rejects_block_major_pool(
     max_model_len: int,
     speculative_config: object | None,
 ) -> None:
-    monkeypatch.setattr(
-        "vllm_torchtpu.envs.VLLM_TPU_BLOCK_MAJOR_KV", True, raising=False
-    )
+    monkeypatch.setenv("VLLM_TPU_BLOCK_MAJOR_KV", "1")
     vllm_config = _vllm_config_for_checks(
         _text_config(**text_overrides),
         max_model_len=max_model_len,
@@ -632,6 +633,96 @@ def test_config_rejects_block_major_pool(
     )
     with pytest.raises(NotImplementedError, match="block-major"):
         TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
+
+
+@pytest.mark.parametrize(
+    (
+        "max_model_len",
+        "text_overrides",
+        "batched_rpa",
+        "env_layout",
+        "config_layout",
+        "block_major",
+        "expected",
+    ),
+    [
+        (4096, {}, False, None, None, False, "LBNHC"),
+        # Dense QSA runs on either layout.
+        (2048, {}, False, None, None, False, None),
+        # PLE refuses LBHNC pages whatever the QSA length.
+        (
+            2048,
+            {"ple_layer_ids": [1], "eos_token_id": 3},
+            False,
+            None,
+            None,
+            False,
+            "LBNHC",
+        ),
+        # Batched RPA reads only LBNHC pages.
+        (2048, {}, True, None, None, False, "LBNHC"),
+        # An explicit layout is the user's, and fails at load if it is LBHNC.
+        (4096, {}, False, "HND", None, False, None),
+        (4096, {}, False, None, "LBHNC", False, "LBHNC"),
+        # Block-major KV off the unified pool keeps FLASH_ATTN's BLNHC. Hybrid
+        # KV needs the unified pool, so only a QSA-only stack gets here.
+        (
+            4096,
+            {"layer_types": ["full_attention"] * len(LAYER_TYPES)},
+            False,
+            None,
+            None,
+            True,
+            None,
+        ),
+    ],
+    ids=[
+        "sparse_qsa",
+        "dense_qsa",
+        "ple",
+        "batched_rpa",
+        "env_layout",
+        "config_layout",
+        "block_major",
+    ],
+)
+def test_config_pins_lbnhc_for_layers_without_an_lbhnc_path(
+    monkeypatch: pytest.MonkeyPatch,
+    max_model_len: int,
+    text_overrides: dict[str, object],
+    batched_rpa: bool,
+    env_layout: str | None,
+    config_layout: str | None,
+    block_major: bool,
+    expected: str | None,
+) -> None:
+    """PLE, sparse QSA and Batched RPA have no LBHNC path, so an open layout
+    choice is closed before the platform can prefer LBHNC."""
+    if block_major:
+        monkeypatch.setenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", "0")
+        monkeypatch.setenv("VLLM_TPU_BLOCK_MAJOR_KV", "1")
+    else:
+        monkeypatch.delenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", raising=False)
+        monkeypatch.delenv("VLLM_TPU_BLOCK_MAJOR_KV", raising=False)
+    if env_layout is None:
+        monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", env_layout)
+    vllm_config = _vllm_config_for_checks(
+        _text_config(**{**_QSA, **text_overrides}), max_model_len=max_model_len
+    )
+    vllm_config.cache_config.kv_cache_layout = config_layout
+    if batched_rpa:
+        vllm_config.additional_config = {"tpu_attn_batched_rpa": True}
+    # An engine started earlier in this process caches vllm.envs reads.
+    was_cached = vllm_envs._is_envs_cache_enabled()
+    vllm_envs.disable_envs_cache()
+    try:
+        TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
+    finally:
+        if was_cached:
+            vllm_envs.enable_envs_cache()
+    assert vllm_config.cache_config.kv_cache_layout == expected
 
 
 def test_config_reports_the_method_before_the_block_major_pool(

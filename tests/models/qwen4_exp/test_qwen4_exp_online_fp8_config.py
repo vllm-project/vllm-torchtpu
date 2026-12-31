@@ -534,7 +534,9 @@ def test_verify_and_update_config_injects_for_fp8_only(
             ),
         ),
         additional_config={},
-        cache_config=SimpleNamespace(mamba_ssm_cache_dtype="auto"),
+        cache_config=SimpleNamespace(
+            mamba_ssm_cache_dtype="auto", kv_cache_layout=None
+        ),
         parallel_config=SimpleNamespace(
             enable_dbo=False,
             ubatch_size=1,

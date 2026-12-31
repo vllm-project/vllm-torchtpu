@@ -15,9 +15,12 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import torch
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
 
 TURBOQUANT_KV_CACHE_DTYPES: tuple[Literal["turboquant_4bit_nc"], ...] = (
     "turboquant_4bit_nc",
@@ -58,6 +61,15 @@ def to_torch_dtype(dtype: str | torch.dtype) -> torch.dtype:
     if resolved is None:
         raise ValueError(f"Unsupported TPU dtype string: {dtype!r}")
     return resolved
+
+
+def kv_cache_torch_dtype(vllm_config: VllmConfig) -> torch.dtype:
+    """The KV cache's ``torch.dtype``; ``--kv-cache-dtype auto`` means the
+    model's dtype."""
+    cache_dtype = vllm_config.cache_config.cache_dtype
+    if cache_dtype == "auto":
+        cache_dtype = vllm_config.model_config.dtype
+    return to_torch_dtype(cache_dtype)
 
 
 def _merge_storage_dtypes() -> dict[str, torch.dtype]:
