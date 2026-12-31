@@ -91,7 +91,10 @@ def test_runs_real_collections_and_resets_the_count(thresholds):
 def test_other_threads_never_collect(thresholds, monkeypatch):
     calls = []
     monkeypatch.setattr(gc_at_waits.gc, "collect", lambda g: calls.append(g))
-    monkeypatch.setattr(gc_at_waits.gc, "get_count", lambda: (10_000, 9, 9))
+    monkeypatch.setattr(gc_at_waits.gc, "get_count", lambda: (350, 0, 0))
+    gc_at_waits.collect_due()
+    assert calls == [0]
+    calls.clear()
     t = threading.Thread(target=gc_at_waits.collect_due)
     t.start()
     t.join()
