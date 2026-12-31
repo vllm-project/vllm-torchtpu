@@ -424,9 +424,7 @@ def test_maybe_patch_is_gated(
 def test_maybe_patch_and_arm_support_v6e(monkeypatch, patch_warnings):
     """TPU v6e is admitted and armed with v6e's VMEM capacity."""
     monkeypatch.setattr(vllm_envs, "VLLM_BATCH_INVARIANT", False)
-    monkeypatch.setattr(
-        tpu_info, "get_chip_version", lambda: pltpu.ChipVersion.TPU_V6E
-    )
+    monkeypatch.setattr(tpu_info, "get_chip_version", lambda: pltpu.ChipVersion.TPU_V6E)
     register_oot = mock.Mock()
     register_op = mock.Mock()
     monkeypatch.setattr(adapter, "register_rms_norm_oot", register_oot)
