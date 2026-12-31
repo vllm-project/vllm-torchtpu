@@ -1001,11 +1001,17 @@ class DFlashProposer:
                     continue
 
                 self._dummy_draft_forward(
-                    num_tokens=num_tokens, use_max_model_len=True, sync=True
+                    num_tokens=num_tokens,
+                    use_max_model_len=True,
+                    sync=True,
+                    warmup=True,
                 )
                 if runner.most_model_len is not None:
                     self._dummy_draft_forward(
-                        num_tokens=num_tokens, use_max_model_len=False, sync=True
+                        num_tokens=num_tokens,
+                        use_max_model_len=False,
+                        sync=True,
+                        warmup=True,
                     )
 
     def _dummy_sequential_token_positions(
@@ -1116,9 +1122,11 @@ class DFlashProposer:
         num_tokens: int,
         use_max_model_len: bool,
         sync: bool,
+        warmup: bool = False,
     ) -> None:
         """One draft forward on constant dummies; `sync` as in
-        `_dummy_precompute_and_update_kv_cache`."""
+        `_dummy_precompute_and_update_kv_cache`, and `warmup` marks the
+        precompile pass."""
         runner = self.runner
         block_size = self.block_size
 
@@ -1179,7 +1187,7 @@ class DFlashProposer:
             input_ids,
             positions,
             None,
-            warmup=sync,
+            warmup=warmup,
         )
         synchronize_tensors(draft_tokens_chunk, wait=sync)
 
@@ -1390,6 +1398,58 @@ class DFlashProposer:
 
         return hidden_states
 
+    def _fallback_to_greedy_if_replicated(self, drafter_name: str) -> bool:
+        """Fall back to greedy when TP > 1 runs a replicated drafter.
+
+        Each TP rank of a replicated drafter keeps its own q, while the runner
+        pins every rank's draft tokens to rank 0's, so the ranks would verify
+        with different q and diverge.
+        """
+        # TODO: lift this by pinning the verified next_tokens to rank 0
+        # (_tpu_pin_drafts_to_rank0), or by syncing draft_probs from rank 0.
+        if self._draft_replicated and not self._draft_tp_matches_target:
+            logger.warning(
+                "%s: probabilistic drafting needs a sharded drafter "
+                "(draft_tensor_parallel_size=%s < tensor_parallel_size=%s); "
+                "drafting greedily.",
+                drafter_name,
+                self.speculative_config.draft_tensor_parallel_size,
+                self.vllm_config.parallel_config.tensor_parallel_size,
+            )
+            self.probabilistic = False
+            return True
+        return False
+
+    def _make_draft_sampling_inputs(
+        self,
+        rows: int,
+        chunk: DraftChunkInputs | None,
+        noise_shape: tuple[int, ...],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Per-row temperatures ``[rows]`` (0 on padding rows) and uniform
+        draws ``noise_shape`` (zeros on warmup so the sampling generator does
+        not advance)."""
+        runner = self.runner
+        temps_cpu = torch.zeros(rows, dtype=torch.float32)
+        if chunk is not None:
+            start, n = chunk.start_index, chunk.num_reqs
+            temps_cpu[:n] = runner.input_batch.temperature_cpu_tensor[
+                start : start + n
+            ].to(torch.float32)
+        temperatures = stage_h2d_upload(runner, temps_cpu)
+        if chunk is None:
+            uniform = torch.zeros(
+                noise_shape, dtype=torch.float32, device=runner.device
+            )
+        else:
+            uniform = torch.rand(
+                noise_shape,
+                dtype=torch.float32,
+                device=runner.device,
+                generator=runner._get_sampling_generator(),
+            )
+        return temperatures, uniform
+
     @contextlib.contextmanager
     def _draft_forward_context(
         self, attn_metadata: Any, num_tokens: int
@@ -1417,10 +1477,11 @@ class DFlashProposer:
         positions: torch.Tensor,
         chunk: DraftChunkInputs | None,
         warmup: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, Any]:
         """One chunk's draft forward and sampling; returns the `[rows, K]`
-        draft tokens and `_dflash_forward_and_sample`'s second output (hidden
-        states, or confidence when `use_confidence_head`). The forward runs
+        draft tokens and the draft forward's second output (hidden states,
+        confidence when `use_confidence_head`, or a subclass's proposal
+        tuple). The forward runs
         inside `forward_context()`, which an override may enter late or leave
         early to work outside it. `chunk` is None for a padding forward, where
         `warmup` marks the precompile pass."""

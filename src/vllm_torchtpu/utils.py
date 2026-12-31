@@ -493,8 +493,9 @@ def record_fence_event() -> torch.Event:
     Callers enqueue the writes they need fenced (for example with
     `synchronize_tensors(..., wait=False)`) before recording.
     """
-    # pyrefly: ignore[missing-attribute]
-    event = torch.tpu.Event()
+    from torch.tpu import Event
+
+    event = Event()
     event.record()
     return event
 
