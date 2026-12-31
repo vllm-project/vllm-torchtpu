@@ -531,12 +531,16 @@ nothing, and `tests/` code that runs before that import (such as
 `conftest.py` module-level code) is not recorded; changes under `tests/` are
 routed by the rules above instead. Recordings land under
 `diff_aware_recordings/fnrec/<step key>/<parallel job>/` and are uploaded as
-build artifacts after the step; a failed upload only warns. `ARTIFACTS_DIR`
-is left alone. A pod without `buildkite-agent` (the prod image), or one where
-the recorder cannot be installed, runs the step unrecorded. For multi-pod
-JobSet steps launched through `kubernetes/run_multihost.sh`, the two-replica
-GPC, P/D disagg, and Ray manifests record in `kubernetes/single_host_engine.sh`
-and `kubernetes/multihost_entry.sh`: each pod writes under
+build artifacts after the step; a failed upload only warns. Just before each
+upload, `record_env.sh` lists the folder's recordings and other non-empty
+files in `manifest.<retry>.<host>.<pid>.<random>.txt` (`<retry>` is
+`BUILDKITE_RETRY_COUNT`), so the map builder can tell a complete upload from
+one that stopped part-way. `ARTIFACTS_DIR` is left alone. A pod without
+`buildkite-agent` (the prod image), or one where the recorder cannot be
+installed, runs the step unrecorded. For multi-pod JobSet steps launched
+through `kubernetes/run_multihost.sh`, the two-replica GPC, P/D disagg, and
+Ray manifests record in `kubernetes/single_host_engine.sh` and
+`kubernetes/multihost_entry.sh`: each pod writes under
 `diff_aware_recordings/fnrec/<step key>/<parallel job>/<pod>/` (its role
 name, else its short hostname, or `host-<index>` on a Ray slice) so peers do
 not collide on artifact paths, and traps `SIGTERM` so peer pods torn down once
@@ -563,7 +567,61 @@ The recorder only sees code Python actually runs. Code inside a
 the model forward runs under `torch.compile(backend="tpu", fullgraph=True)`
 (`compilation/decorators.py`), and the layer code an integration step runs
 compiled is missing from its recording, even when a unit test that runs the
-same code eagerly records it. The step → function map built from these
-recordings must therefore treat code that can run inside a compiled region
-as unseen, so a change to it never allows a skip, unless a later change also
+same code eagerly records it. Compile-only code goes unseen the same way when
+the compile cache is warm: a process that loads its graphs from the cache
+never runs the `compilation/` code that compiles and saves them. The step →
+code map (below) holds only what ran, so the selector that reads it must
+treat code that can run inside a compiled region, and compile-only code, as
+unseen: a change to it never allows a skip, unless a later change also
 records what Dynamo traces.
+
+### Building the step → code map
+
+`scripts/diff_aware/build_map.py` folds one build's recordings into one map
+(stdlib only). The map lists every step that recorded, under its TPU generation
+and by the PR step it stands for: a `*_nightly` step is its `*_pr` step when
+`pipeline_tests.yml` has one, and keeps its own key otherwise. For each it
+holds every `vllm_torchtpu` and `tests/` function any of its processes
+entered, by path in the repo, and the step's health. A step is `thin`, and may
+only ever say "run", when its outcome was not `passed` or is unknown, a
+parallel job (counted from the recordings' `BUILDKITE_PARALLEL_JOB_COUNT`) or
+a pod is missing, a pod that uploaded files recorded no function of this
+repo, it recorded no functions, none of its processes exited cleanly, the
+recorder did not start in a process (an `#error` file, or one with no
+`#start` header) or lost records (`errors=` above 0), a recorded function
+maps to no file in this repo (fnrec writes only package and `tests/`
+functions, so such a line means lost or misread data), a job or pod folder's
+upload is incomplete (it has no manifest, a file a manifest lists never
+arrived, or a retry whose recordings are there left no manifest; files no
+manifest lists are fine, since processes may still write during an upload),
+a pytest process that selected tests left no recording of its own (matched by
+pid within its folder), a pytest session was collected but never finished, or
+its pytest sessions passed no test. A pod counts only once one of its
+processes recorded a function of this repo, and a parallel job only once it
+did or its pytest session finished cleanly (no errors, exit status 0 or 5)
+having selected no test: every pod writes `pytest.installed` when the
+recorder is installed, so a directory alone proves nothing, and pods are
+known only from the folders they uploaded, so a missing pod shows only
+against the other pods or jobs. A recording without `#end` still counts:
+across a Nightly about a quarter of recording files lack it, and in some
+healthy steps most do, because those processes are killed rather than
+exiting. No build records a `*_nightly` step and its `*_pr` twin
+together (their `if`s are opposites); if one ever did, they would share one
+thin row: the union of their functions, with a `health` holding only each
+step's own health under `by_step` and the `thin` reasons.
+
+The map is one JSON object: `version` (`MAP_VERSION`, raised when the format
+changes), `commit`, `build` (the Buildkite pipeline slug, build number and
+URL), and `generations`, which maps a TPU generation (`""` for none) to PR
+step names, each with a row: `functions` (repo path to the sorted function
+names), `health` (the counts and `thin` reasons above), `healthy` and
+`recorded_as` (the recorded step keys).
+
+Nothing reads the map yet; Milestone 3's selector will. To build one from a
+build's recordings by hand, download its `diff_aware_recordings/**/*`
+artifacts into a directory and run
+`python3 .buildkite/scripts/diff_aware/build_map.py <dir> --commit <sha>
+--outcomes <file>`, where the file maps each recorded step key, generation
+prefix included, to its outcome (`{"v7x_unit_tests_general_nightly":
+"passed"}`, not the PR step name a row is listed under); without it every
+step's outcome is unknown, so every row is thin.

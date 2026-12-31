@@ -40,6 +40,7 @@ from vllm.config.aux_output import AuxOutputConfig
 from vllm.v1.outputs import LogprobsLists
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.gdn_pool_layout import PrefillCheckpointUnits
 from vllm_torchtpu.layers.adapter.sample.sampler_math import sample_from_logits_impl
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import CANDIDATE_BLOCK
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
@@ -356,8 +357,6 @@ def test_dry_steps_upload_the_stock_prefill_checkpoint_offsets(monkeypatch):
     offsets a stock decode step uploads: zeros over the step's `target_rows`,
     whatever an earlier step left in the host buffer, from one upload that
     every shape reuses."""
-    from vllm_torchtpu.gdn_pool_layout import PrefillCheckpointUnits
-
     engine = SimEngine(monkeypatch, async_scheduling=False, device=True, target_rows=12)
     runner, controller = engine.runner, engine.controller
     runner._prefill_ckpt_units = PrefillCheckpointUnits(
