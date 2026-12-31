@@ -186,7 +186,9 @@ def test_published_checkpoints_stay_pinned_and_leave_after_the_kv(own, geometry)
 
 
 @pytest.mark.parametrize("chunk", [0, B])
-def test_prompt_checkpoint_stays_pinned_through_decode(own, chunk):
+def test_prompt_checkpoint_stays_pinned_through_decode(own, monkeypatch, chunk):
+    warn = MagicMock(wraps=mcr.logger.warning)
+    monkeypatch.setattr(mcr.logger, "warning", warn)
     manager = _manager()
     request = _request("r", PROMPT)
     _run(manager, request, num_decode=5, chunk=chunk)
@@ -195,14 +197,15 @@ def test_prompt_checkpoint_stays_pinned_through_decode(own, chunk):
     # Upstream frees it at decode start (ref_cnt 0, evictable).
     assert checkpoint.ref_cnt == 1
     assert checkpoint.block_id not in _free_queue_ids(manager)
+    warn.assert_not_called()
 
 
 @pytest.mark.parametrize("mode", [mcr.OWN, mcr.OWN_AND_HIT])
 @pytest.mark.parametrize("retention", [None, 2 * B])
 def test_nonzero_retention_interval_pins_nothing(monkeypatch, mode, retention):
     _enable(monkeypatch, mode)
-    warn = MagicMock(wraps=mcr.logger.warning_once)
-    monkeypatch.setattr(mcr.logger, "warning_once", warn)
+    warn = MagicMock(wraps=mcr.logger.warning)
+    monkeypatch.setattr(mcr.logger, "warning", warn)
     geometry = Geometry(
         block=B,
         hash_block=B,
@@ -217,7 +220,7 @@ def test_nonzero_retention_interval_pins_nothing(monkeypatch, mode, retention):
     assert not _state(manager)._pinned_checkpoints
     checkpoint = _cached_state_block(manager, request, BOUNDARY)
     assert checkpoint is None or checkpoint.ref_cnt == 0
-    warn.assert_called()
+    warn.assert_called_once()
     assert warn.call_args.args[1:] == (mode, retention)
 
 

@@ -74,6 +74,7 @@ class RetainedCheckpointMambaManager(MambaManager):
         self._pin_hit = self._retention_mode == OWN_AND_HIT
         # Set from the coordinator's retention interval on the first cache.
         self._pins_checkpoints = False
+        self._warned_non_zero_retention = False
         # Request id -> {block id: block} it published itself.
         self._own_checkpoints: dict[str, dict[int, Any]] = {}
         # Request id -> checkpoints that left its table and are still held.
@@ -88,8 +89,9 @@ class RetainedCheckpointMambaManager(MambaManager):
         replay_boundaries: Sequence[int],
     ) -> None:
         self._pins_checkpoints = retention_interval == 0
-        if not self._pins_checkpoints:
-            logger.warning_once(
+        if not self._pins_checkpoints and not self._warned_non_zero_retention:
+            self._warned_non_zero_retention = True
+            logger.warning(
                 "mamba_checkpoint_retention=%r requires "
                 "prefix_cache_retention_interval=0; got %r, so checkpoint "
                 "pinning is disabled.",
