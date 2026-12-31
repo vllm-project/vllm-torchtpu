@@ -2194,7 +2194,7 @@ class KVCacheManager:
             return False
         kv_connector = get_kv_transfer_group()
         side = model_hooks(self.runner).connector_kv_caches(self.runner)
-        if side:
+        if side or isinstance(kv_connector, TPURaidenOffloadingConnector):
             kv_caches = self._with_side_buffers(kv_connector, kv_caches, side)
         kv_connector.register_kv_caches(kv_caches)
         # TPURaidenConnector takes the named caches from register_kv_caches
@@ -2220,7 +2220,8 @@ class KVCacheManager:
         loads them with their blocks; a P/D connector would hand the decode
         instance blocks without their side state, so it raises. The host store
         sized its blocks with `connector_side_bytes_per_block` before the
-        buffers existed, so buffers of other bytes per block raise too.
+        buffers existed, so buffers of other bytes per block raise too, and so
+        does a model that returns none when that gives more than 0.
         """
         if not isinstance(kv_connector, TPURaidenOffloadingConnector):
             raise NotImplementedError(
@@ -2228,6 +2229,17 @@ class KVCacheManager:
                 f"per-block side buffers {sorted(side)}; only "
                 "TPURaidenOffloadingConnector does"
             )
+        planned = connector_side_bytes_per_block(
+            self.runner.vllm_config, self.runner.kv_cache_config
+        )
+        if not side:
+            if planned:
+                raise ValueError(
+                    f"connector_side_bytes gives {planned} bytes per block, from "
+                    "which the host KV store sized its blocks, but the model's "
+                    "connector_kv_caches returned no buffers"
+                )
+            return kv_caches
         clash = sorted(side.keys() & kv_caches.keys())
         if clash:
             raise ValueError(f"side buffers {clash} reuse KV cache layer names")
@@ -2239,9 +2251,6 @@ class KVCacheManager:
                 f"got {rows}"
             )
         side_bytes = sum(t.numel() * t.element_size() for t in side.values())
-        planned = connector_side_bytes_per_block(
-            self.runner.vllm_config, self.runner.kv_cache_config
-        )
         if side_bytes != planned * num_blocks:
             raise ValueError(
                 f"the model's side buffers {sorted(side)} take "

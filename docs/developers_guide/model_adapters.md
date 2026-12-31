@@ -12,12 +12,12 @@ hooks for its opt-in features. The CPU tests in
 
 ## Registration
 
-A model directory calls
-`register_model_adapter(architectures, factory, setup=None,
-connector_side_bytes=None)` from its registration hook. `architectures` is a collection of architecture names (a
-bare string, an empty collection, an empty name or a non-callable `factory` or
-`setup` raises). If a different factory is registered for the same
-architecture, it replaces the earlier one with a warning.
+A model directory calls `register_model_adapter(architectures, factory,
+setup=None, *, connector_side_bytes=None)` from its registration hook.
+`architectures` is a collection of architecture names (a bare string, an empty
+collection, an empty name or a non-callable `factory`, `setup` or
+`connector_side_bytes` raises). If a different factory is registered for the
+same architecture, it replaces the earlier one with a warning.
 
 - `setup(vllm_config)`, if given, runs first thing in
   `TPUModelRunner.__init__` for that architecture, for what the model needs

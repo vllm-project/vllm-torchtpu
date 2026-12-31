@@ -4917,7 +4917,7 @@ def test_register_kv_connector_adds_the_model_hooks_side_buffers():
         ),
         patch(
             "vllm_torchtpu.runner.kv_cache_manager.connector_side_bytes_per_block",
-            return_value=8,
+            side_effect=[0, 8],
         ),
     ):
         for hooks in (ModelHooks(), Hooks()):
@@ -4990,12 +4990,13 @@ def test_side_buffers_may_not_reuse_a_kv_cache_layer_name():
         ({"side.state": torch.zeros(4, 2)}, 4, "take 8 bytes per block"),
         ({"side.state": torch.zeros(4, 2)}, 0, "gives 0"),
         ({"side.state": torch.zeros(3, 2)}, 8, "one row per KV block"),
+        ({}, 8, "returned no buffers"),
     ],
 )
 def test_side_buffers_must_match_the_bytes_the_host_store_planned(side, planned, match):
     """The host KV store sized its blocks from `connector_side_bytes_per_block`
-    before the buffers existed, so buffers of other bytes per block, or with
-    another row count than the KV cache, raise."""
+    before the buffers existed, so buffers of other bytes per block, with
+    another row count than the KV cache, or none when it planned some, raise."""
     connector = MagicMock(spec=TPURaidenOffloadingConnector)
     with pytest.raises(ValueError, match=match):
         _register_side_buffers(connector, {"attn.0": torch.zeros(4, 16)}, side, planned)

@@ -3817,6 +3817,25 @@ class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
         self.assertEqual(in_graph, namespace({"tpu_rope_in_graph": True}))
         self.assertNotEqual(in_graph, namespace({"tpu_rope_in_graph": False}))
 
+    def test_side_buffers_reach_the_namespace(self):
+        """Hosts whose blocks hold side buffers of other sizes don't share
+        registry keys: the spec salts its namespace with the side bytes."""
+        from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
+
+        from vllm_torchtpu.offload import raiden_store as rs
+
+        worker_config = self._worker_config()
+        scheduler_config = generate_scheduler_kv_cache_config([worker_config])
+
+        def namespace(side_bytes):
+            with patch.object(
+                rs, "connector_side_bytes_per_block", return_value=side_bytes
+            ):
+                return self._spec(scheduler_config, [worker_config] * 4).key_namespace
+
+        self.assertEqual(namespace(0), namespace(0))
+        self.assertNotEqual(namespace(0), namespace(1024))
+
 
 class TestRaidenStoreWorkerStub(unittest.TestCase):
     def test_submit_paths_fail_loudly(self):
