@@ -111,11 +111,13 @@ def _check_kda_abi(
     Mirrors the contract `ragged_kda` enforces, except that the value head
     size may differ from the key head size: it comes from the recurrent
     state's last axis (equal to the key head size for Kimi, twice as wide for
-    OLMo 3.5). `ragged_kda` still requires the two to match.
+    OLMo 3.5). `ragged_kda` still requires the two to match. `mixed_qkv` may
+    also be wider: q, k and v are then its first columns (a fused
+    projection's output, which the kernel reads in place).
     """
     num_tokens, mixed_dim = mixed_qkv.shape
     num_heads, head_dim, head_v_dim = recurrent_state.shape[1:]
-    if mixed_dim != num_heads * (2 * head_dim + head_v_dim):
+    if mixed_dim < num_heads * (2 * head_dim + head_v_dim):
         raise ValueError("Incompatible KDA activation and state shapes")
     if raw_gate.shape != (num_tokens, num_heads * head_dim):
         raise ValueError("Incompatible KDA gate shape")
@@ -185,7 +187,7 @@ def _build_fused_core(
     """
 
     def fused_core(
-        mixed_qkv: jax.Array,  # [T, H * (2 * D + V)], pre-convolution
+        mixed_qkv: jax.Array,  # [T, >= H * (2 * D + V)], pre-convolution
         raw_gate: jax.Array,  # [T, H * D]
         beta: jax.Array,  # [T, H]
         output_gate: jax.Array,  # [T, H * V]

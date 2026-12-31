@@ -290,7 +290,8 @@ class RowWindowRef(BaseBufferedRef):
     The source is [rows // P, P, cols] (`GDNConfig.rows_dtype`); a DMA can
     only start on a whole (8, 128) tile, so the window holds the groups that
     cover the tile's rows at any alignment, and `vmem_ldst.rows_to_compact`
-    picks the rows out.
+    picks the rows out. A source wider than the window gives its first
+    columns (`fused_conv1d_gdn`'s `qkv`).
     """
 
     def copy_in(self, src_ref: jax.Ref, grid_indices: tuple[int | jax.Array]):
@@ -303,7 +304,9 @@ class RowWindowRef(BaseBufferedRef):
             self.metadata_ref, grid_indices[0], src_ref.shape[0], self.cfg
         )
         pltpu.make_async_copy(
-            src_ref.at[pl.ds(first, vmem_ref.shape[1])],
+            src_ref.at[
+                pl.ds(first, vmem_ref.shape[1]), :, pl.ds(0, vmem_ref.shape[-1])
+            ],
             vmem_ref.at[0],
             self.sem_recvs.at[slot],
         ).start()

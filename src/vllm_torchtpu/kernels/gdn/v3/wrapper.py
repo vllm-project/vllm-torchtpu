@@ -409,7 +409,7 @@ FUSED_CONV1D_GDN_STATIC_ARGNAMES: tuple[str, ...] = (
     static_argnames=FUSED_CONV1D_GDN_STATIC_ARGNAMES,
 )
 def fused_conv1d_gdn(
-    qkv: jax.Array,  # [batch_size, n_kq * d_k * 2 + n_v * d_v = dim_size]
+    qkv: jax.Array,  # [batch_size, >= n_kq * d_k * 2 + n_v * d_v = dim_size]
     b: jax.Array,  # [batch_size, n_v]
     a: jax.Array,  # [batch_size, n_v]; [batch_size, n_v * d_k] for KDA
     states: jax.Array | tuple[jax.Array, jax.Array],
@@ -456,7 +456,10 @@ def fused_conv1d_gdn(
 
     Args:
         qkv: Mixed query, key, value input tensor of shape [batch_size, dim_size],
-            where `dim_size = n_kq * d_k * 2 + n_v * d_v`.
+            where `dim_size = n_kq * d_k * 2 + n_v * d_v`, or the first
+            dim_size columns of a wider tensor (a fused projection's output):
+            the KDA PER_SEQ kernel then copies those columns straight out of
+            it.
         b: b tensor (for beta) of shape [batch_size, n_v].
         a: a tensor (for g) of shape [batch_size, n_v].
         conv_state: Convolution state cache tensor of shape [num_seqs + 1,
@@ -603,7 +606,7 @@ def fused_conv1d_gdn(
     # The KDA PER_SEQ kernel reads qkv and a as the caller's rows (see
     # `GDNConfig.rows_dtype`).
     qkv_rows, a_rows = qkv, a
-    qkv = qkv.astype(kernel_act_dtype)
+    qkv = qkv[:, : 2 * n_kq * d_k + n_v * d_v].astype(kernel_act_dtype)
     b = b.astype(kernel_act_dtype)
     a = a.astype(kernel_act_dtype)
 

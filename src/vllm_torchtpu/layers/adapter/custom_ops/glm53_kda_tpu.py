@@ -391,7 +391,7 @@ class Glm53TpuKimiDeltaAttention(KimiGatedDeltaNetAttention):
     def _kda_core(
         self,
         metadata: Any,
-        mixed_qkv: torch.Tensor,  # [T, 3 * H * D], pre-convolution
+        mixed_qkv: torch.Tensor,  # [T, >= 3 * H * D], q, k, v first, pre-conv
         raw_gate: torch.Tensor,  # [T, H * D]
         beta: torch.Tensor,  # [T, H], raw
         output_gate: torch.Tensor,  # [T, H * D], raw
@@ -621,9 +621,9 @@ class Glm53TpuKimiDeltaAttention(KimiGatedDeltaNetAttention):
         if self.in_proj_lane_padding:
             split_sizes.append(self.in_proj_lane_padding)
         if self.use_full_rank_gate:
-            mixed_qkv, output_gate, f_a, beta = projected.split(split_sizes, dim=-1)[:4]
+            output_gate, f_a, beta = projected.split(split_sizes, dim=-1)[1:4]
         else:
-            mixed_qkv, beta, f_a = projected.split(split_sizes, dim=-1)[:3]
+            beta, f_a = projected.split(split_sizes, dim=-1)[1:3]
             output_gate = project_rows_into_one_buffer(
                 lambda rows: self.g_b_proj(self.g_a_proj(rows)[0])[0],
                 hidden_states,
@@ -636,9 +636,11 @@ class Glm53TpuKimiDeltaAttention(KimiGatedDeltaNetAttention):
         if metadata is None or not self._has_state():
             core = torch.zeros_like(output_gate)
         else:
+            # q, k, v are the first columns of `projected`, which the op
+            # reads in place: a column split would be copied out first.
             core = self._kda_core(
                 metadata,
-                mixed_qkv,
+                projected,
                 raw_gate,
                 beta,
                 output_gate,

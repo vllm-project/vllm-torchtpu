@@ -693,7 +693,10 @@ def test_forward_direct_matches_the_kernel_seam(
     want = mods.o_proj(core.reshape(T, PROJ))
     torch.testing.assert_close(got, want, rtol=0, atol=0)
     first, second, third = op.calls
-    for a, b in zip(first[:4], third[:4], strict=True):
+    # forward_direct hands the op the whole projection; q, k, v lead it.
+    assert first[0].shape == projected.shape
+    torch.testing.assert_close(first[0][:, :DIM], third[0], rtol=0, atol=0)
+    for a, b in zip(first[1:4], third[1:4], strict=True):
         torch.testing.assert_close(a, b, rtol=0, atol=0)
     for a, b in zip(first[4:], third[4:], strict=True):
         assert a is b
@@ -777,7 +780,12 @@ def test_forward_direct_splits_off_the_lane_padding(
         _set_context(monkeypatch, _metadata())
         layer.forward_direct(hidden, None)
         calls.append(op.calls[0])
-    for a, b in zip(calls[0][:4], calls[1][:4], strict=True):
+    unpadded, padded = calls
+    assert padded[0].shape[1] == unpadded[0].shape[1] + layer.in_proj_lane_padding
+    torch.testing.assert_close(
+        unpadded[0], padded[0][:, : unpadded[0].shape[1]], rtol=1e-5, atol=1e-5
+    )
+    for a, b in zip(unpadded[1:4], padded[1:4], strict=True):
         torch.testing.assert_close(a, b, rtol=1e-5, atol=1e-5)
 
 
