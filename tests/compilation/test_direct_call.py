@@ -55,6 +55,20 @@ def test_unkeyable_arguments_go_through_torch_compile():
     assert not fn._direct
 
 
+def test_warmed_program_traces_into_an_enclosing_compiled_program():
+    fn = DirectCompiled(_scaled_sum, backend="eager")
+    x, y = torch.arange(6.0), torch.ones(6)
+    fn(x, y, 3)  # warmed eagerly first, as the runner's precompile does
+
+    @torch.compile(backend="eager", fullgraph=True, dynamic=False)
+    def outer(a, b):
+        out, total = fn(a, b, 3)
+        return out + total
+
+    out, total = _scaled_sum(x, y, 3)
+    assert torch.equal(outer(x, y), out + total)
+
+
 _STATE = {"scale": 2}
 
 

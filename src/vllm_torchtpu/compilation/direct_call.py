@@ -93,6 +93,10 @@ class DirectCompiled:
         functools.update_wrapper(self, fn)
 
     def __call__(self, *args: Any) -> Any:
+        if torch.compiler.is_compiling():
+            # Inside another compiled program: trace the body into it. The
+            # captured bytecode calls a compiled function Dynamo will not inline.
+            return self._fn(*args)
         key = _call_key(args)
         direct = self._direct.get(key) if key is not None else None
         if direct is not None:

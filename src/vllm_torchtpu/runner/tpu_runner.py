@@ -7831,6 +7831,9 @@ class TPUModelRunner(GPUModelRunner):
         key = (padded_num_reqs, dtype)
         cached = self._sampling_params_cache.get(key)
         # A changed active row count changes the lengths, so it misses too.
+        # The batch-wide no-top-k/top-p switch is not part of the key: a hit
+        # may return None where neutral rows were due, or the reverse, which
+        # samples the same tokens (both variants are precompiled).
         if cached is not None and all(map(np.array_equal, cached[0], host)):
             return cached[1]
 
