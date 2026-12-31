@@ -2502,10 +2502,8 @@ def test_pooled_gdn_ops_read_seq_along_lane_from_cache_config_without_env(
     was_cached = vllm_envs._is_envs_cache_enabled()
     vllm_envs.disable_envs_cache()
     try:
-        from vllm_torchtpu import envs as tpu_envs
-
         monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
-        monkeypatch.setattr(tpu_envs, "VLLM_TPU_BLOCK_MAJOR_KV", False)
+        monkeypatch.setenv("VLLM_TPU_BLOCK_MAJOR_KV", "0")
         vllm_config = VllmConfig(device_config=DeviceConfig(device="cpu"))
         vllm_config.cache_config.kv_cache_layout = layout_name
         vllm_config.cache_config.block_size = 256
