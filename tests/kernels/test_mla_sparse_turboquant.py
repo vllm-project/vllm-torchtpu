@@ -450,7 +450,12 @@ def test_check_turboquant_sparse_mla_config_and_specs(monkeypatch) -> None:
     mla.indexer = None
     mla.topk_indices_buffer = None
     mla.kv_cache_dtype = "turboquant_4bit_nc"
-    mla.kv_b_proj = SimpleNamespace()
+    mla.kv_b_proj = torch.nn.Module()
+    mla.impl = SimpleNamespace(
+        _get_kv_scales=lambda _layer: (None, None, None),
+        _build_mla_op=lambda _layer, **kw: None,
+        _build_sparse_mla_op=lambda _layer: None,
+    )
     mla.dcp_q_replicate = False
     mla.prefix = "model.layers.0.self_attn.mla_attn"
     mla._gather_dcp_qrep_weights = lambda: None
