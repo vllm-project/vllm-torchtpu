@@ -68,6 +68,29 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
+def _render_token_ids(body: dict) -> list[int]:
+    """Deterministically convert messages or prompt text to byte-level token IDs."""
+    messages = body.get("messages")
+    if isinstance(messages, list):
+        raw = bytearray()
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            role = msg.get("role", "")
+            content = msg.get("content")
+            if content is None:
+                content_str = ""
+            elif isinstance(content, list):
+                content_str = json.dumps(content, sort_keys=True)
+            else:
+                content_str = str(content)
+            raw.extend(f"{role}:{content_str}".encode())
+    else:
+        prompt = body.get("prompt", "")
+        raw = bytearray(str(prompt if prompt is not None else "").encode("utf-8"))
+    return list(raw) if raw else [1]
+
+
 class _StubEngine:
     """One engine's HTTP surface: health, a model card, metrics, server info,
     and a completions route whose request bodies are kept for the assertions."""
@@ -75,6 +98,7 @@ class _StubEngine:
     def __init__(self, role: str, metrics_body: str | None = None):
         self.role = role
         self.requests: list[dict] = []
+        self.render_requests: list[dict] = []
         self.metrics_body = _DEFAULT_METRICS if metrics_body is None else metrics_body
         self.metrics_scrapes = 0
         stub = self
@@ -114,13 +138,21 @@ class _StubEngine:
             def do_POST(self):
                 length = int(self.headers.get("Content-Length", "0"))
                 body = json.loads(self.rfile.read(length) or b"{}")
-                stub.requests.append(
-                    {
-                        "path": self.path,
-                        "body": body,
-                        "headers": {k.lower(): v for k, v in self.headers.items()},
-                    }
-                )
+                record = {
+                    "path": self.path,
+                    "body": body,
+                    "headers": {k.lower(): v for k, v in self.headers.items()},
+                }
+                path = self.path.split("?", 1)[0]
+                if path.endswith("/render"):
+                    stub.render_requests.append(record)
+                    self._json(200, {"token_ids": _render_token_ids(body)})
+                    return
+                if path.startswith("/tokenize"):
+                    stub.render_requests.append(record)
+                    self._json(200, {"tokens": _render_token_ids(body)})
+                    return
+                stub.requests.append(record)
                 if stub.role == "prefill":
                     self._json(
                         200,
@@ -381,6 +413,8 @@ def test_router_2p2d_program_scheduling_scrapes_metrics_and_avoids_saturated_dec
             "metrics_interval_seconds": 0.05,
             "token_capacity_per_dp_rank": 100000,
             "enable_batch_gain_admission": False,
+            "capacity_first_binding": True,
+            "binding_strategy": "kv_aware",
         }
     )
     with _running_pd_router(
