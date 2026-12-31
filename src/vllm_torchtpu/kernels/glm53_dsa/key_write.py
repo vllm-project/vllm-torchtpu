@@ -331,6 +331,9 @@ def _key_write_kernel(
 
     def decode_step(ends, num_alone):
         num_done = ends[-1]
+        # Short steps keep the code small: one unrolled step per 16 rows.
+        unroll = min(_DECODE_UNROLL, max(1, decode_rows // 16))
+        group_size = min(_MERGE_GROUP, max(1, decode_rows // 16))
 
         # Row t's page is pages_ref[t].
         def row_page_copy(c, *, write: bool):
@@ -352,12 +355,12 @@ def _key_write_kernel(
             than their bodies."""
 
             def body(i, carry):
-                for u in range(_DECODE_UNROLL):
-                    c = i * _DECODE_UNROLL + u
+                for u in range(unroll):
+                    c = i * unroll + u
                     pl.when(c < count)(lambda: action(c))
                 return carry
 
-            jax.lax.fori_loop(0, pl.cdiv(count, _DECODE_UNROLL), body, 0)
+            jax.lax.fori_loop(0, pl.cdiv(count, unroll), body, 0)
 
         # Rows that complete a pool read their block rows [0, rows) now.
         for_each(num_done, lambda c: row_page_copy(c, write=False).start())
@@ -398,8 +401,8 @@ def _key_write_kernel(
             words = words_ref[...]
 
             def group(g, carry):
-                first = lo + g * _MERGE_GROUP
-                done = [jnp.minimum(first + u, hi - 1) for u in range(_MERGE_GROUP)]
+                first = lo + g * group_size
+                done = [jnp.minimum(first + u, hi - 1) for u in range(group_size)]
                 ts = [done_ref[c] for c in done]
                 ps = [pos_ref[t] for t in ts]
                 recs = [jax.lax.rem(p // kp, records) for p in ps]
@@ -417,7 +420,7 @@ def _key_write_kernel(
                     )
                 return carry
 
-            jax.lax.fori_loop(0, pl.cdiv(hi - lo, _MERGE_GROUP), group, 0)
+            jax.lax.fori_loop(0, pl.cdiv(hi - lo, group_size), group, 0)
 
         for i in range(decode_tiles):
             lo = ends[i - 1] if i else 0
