@@ -97,6 +97,10 @@ def test_default_config_tiles_every_token(tokens, block):
         (qa_rope.QARopeConfig(token_block=200), "token_block"),
         (qa_rope.QARopeConfig(token_block=256, weight_chunk=384), "weight_chunk"),
         (qa_rope.QARopeConfig(token_block=256, weight_chunk=100), "weight_chunk"),
+        (
+            qa_rope.QARopeConfig(token_block=256, weight_chunk=1024, first_chunk=640),
+            "first_chunk",
+        ),
     ],
 )
 def test_invalid_config_is_rejected(config, match):
@@ -189,6 +193,24 @@ def test_block_sizes_do_not_change_values(tokens, block):
         )
     )(*args)
     for a, b in zip(default, other):
+        np.testing.assert_array_equal(
+            np.asarray(a, np.float32), np.asarray(b, np.float32)
+        )
+
+
+@pytest.mark.parametrize("tokens", [512, 1024, 2048])
+def test_weight_chunks_do_not_change_values(tokens):
+    """First-tile chunks of 768 + 1024 columns give the 2 x 896 values."""
+    _requires_tpu()
+    args = _inputs(tokens, _positions(tokens, "contiguous"))
+
+    def run(**chunks):
+        config = qa_rope.QARopeConfig(token_block=512, **chunks)
+        return jax.jit(functools.partial(qa_rope.fused_qa_kv_norm_rope, config=config))(
+            *args
+        )
+
+    for a, b in zip(run(weight_chunk=896), run(weight_chunk=1024, first_chunk=768)):
         np.testing.assert_array_equal(
             np.asarray(a, np.float32), np.asarray(b, np.float32)
         )

@@ -35,11 +35,14 @@ class QARopeConfig:
     semaphore; the first token tile waits for and multiplies each chunk in
     turn. Like ``CompressConfig.weight_chunk`` it is the first tile's matmul
     N, so re-validate bitwise parity before changing the default.
+    ``first_chunk`` (default ``weight_chunk``) is the first chunk's width,
+    so the first dot's N: the same parity caveat applies.
     """
 
     token_block: int
     weight_chunk: int = 256
     vmem_limit_bytes: int = 48 * 1024 * 1024
+    first_chunk: int | None = None
 
 
 # (tpu_version, tokens, hidden, projected width) -> measured best config; width
@@ -49,11 +52,14 @@ class QARopeConfig:
 # kv-only T=288 5.20 -> 4.86, T=240 8.41 -> 7.96. Mixed-step sweep, bitwise
 # equal to the default: T=1024 21.81 -> 21.06 us, T=512 12.44 -> 11.34,
 # T=256 8.57 -> 8.08. weight_chunk=896 is NOT bitwise with token blocks below
-# 288; keep it paired with these tiles.
+# 288; keep it paired with these tiles. With 512-row tiles, first-tile chunks
+# of 768 + 1024 columns (whole 256-column MXU tiles) instead of 2 x 896,
+# bitwise: T=1024 21.09 -> 20.39 us, T=512 11.36 -> 10.65, T=2048 34.96 -> 34.30.
+_QA_512 = QARopeConfig(token_block=512, weight_chunk=1024, first_chunk=768)
 QA_ROPE_TUNING = {
-    (7, 2048, 5120, 1792): QARopeConfig(token_block=512, weight_chunk=896),
-    (7, 1024, 5120, 1792): QARopeConfig(token_block=512, weight_chunk=896),
-    (7, 512, 5120, 1792): QARopeConfig(token_block=512, weight_chunk=896),
+    (7, 2048, 5120, 1792): _QA_512,
+    (7, 1024, 5120, 1792): _QA_512,
+    (7, 512, 5120, 1792): _QA_512,
     (7, 256, 5120, 1792): QARopeConfig(token_block=256, weight_chunk=1792),
     (7, 288, 5120, 1792): QARopeConfig(token_block=288, weight_chunk=896),
     (7, 288, 5120, 512): QARopeConfig(token_block=288),

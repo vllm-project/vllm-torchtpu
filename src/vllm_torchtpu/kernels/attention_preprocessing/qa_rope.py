@@ -67,7 +67,7 @@ def _qa_rope_kernel(
     *refs,
     rank,
     column0,
-    chunk,
+    edges,
     eps,
     emit_qr,
     resident,
@@ -83,12 +83,13 @@ def _qa_rope_kernel(
         kv_out_ref, weight_ref, weight_sems, projected_ref = refs
     tile = pl.program_id(0)
     width = weight_ref.shape[1]
-    chunks = width // chunk
+    chunks = len(edges) - 1
 
     def weight_copy(c):
+        columns = pl.ds(edges[c], edges[c + 1] - edges[c])
         return pltpu.make_async_copy(
-            weight_in.at[:, pl.ds(column0 + c * chunk, chunk)],
-            weight_ref.at[:, pl.ds(c * chunk, chunk)],
+            weight_in.at[:, pl.ds(column0 + edges[c], edges[c + 1] - edges[c])],
+            weight_ref.at[:, columns],
             weight_sems.at[c],
         )
 
@@ -113,7 +114,7 @@ def _qa_rope_kernel(
     @pl.when(tile == 0)
     def _():
         for c in range(chunks):
-            columns = pl.ds(c * chunk, chunk)
+            columns = pl.ds(edges[c], edges[c + 1] - edges[c])
             if not resident:
                 weight_copy(c).wait()
             project(
@@ -167,14 +168,24 @@ def select_config(tokens: int, hidden: int, width: int) -> QARopeConfig:
     return tuned or default_config(tokens)
 
 
+def chunk_edges(config: QARopeConfig, width: int) -> tuple[int, ...]:
+    """Column edges of the weight chunks: ``first_chunk``, then
+    ``weight_chunk``-wide chunks."""
+    first = config.weight_chunk if config.first_chunk is None else config.first_chunk
+    return (0, *range(first, width + 1, config.weight_chunk))
+
+
 def check_config(config: QARopeConfig, tokens: int, width: int) -> None:
     tb, chunk = config.token_block, config.weight_chunk
+    first = chunk if config.first_chunk is None else config.first_chunk
     problems = []
     if tb <= 0 or tb % _ROW_ALIGN or tokens % tb:
         problems.append(f"token_block {tb} must be a multiple of 16 dividing {tokens}")
-    if chunk <= 0 or chunk % _LANE or width % chunk:
+    if chunk <= 0 or chunk % _LANE or first <= 0 or first % _LANE:
+        problems.append("weight_chunk and first_chunk must be lane multiples")
+    elif first > width or (width - first) % chunk:
         problems.append(
-            f"weight_chunk {chunk} must be a lane multiple dividing {width}"
+            f"first_chunk {first} plus weight_chunk {chunk} columns must tile {width}"
         )
     if problems:
         raise ValueError("Invalid QARopeConfig: " + "; ".join(problems))
@@ -251,7 +262,7 @@ def fused_qa_kv_norm_rope(
         weight_spec = pl.BlockSpec(memory_space=pltpu.HBM)
         weight_scratch = (
             pltpu.VMEM((hidden, width), weight.dtype),
-            pltpu.SemaphoreType.DMA((width // config.weight_chunk,)),
+            pltpu.SemaphoreType.DMA((len(chunk_edges(config, width)) - 1,)),
         )
     in_specs = [
         pl.BlockSpec((tb, hidden), rows),
@@ -285,7 +296,7 @@ def fused_qa_kv_norm_rope(
             _qa_rope_kernel,
             rank=rank,
             column0=column0,
-            chunk=config.weight_chunk,
+            edges=chunk_edges(config, width),
             eps=eps,
             emit_qr=emit_qr,
             resident=resident,
