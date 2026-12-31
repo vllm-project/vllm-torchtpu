@@ -904,17 +904,17 @@ def _select_from_prepared_candidates(
         )
         return jnp.where(ids < lengths[:, None], ids, -1)
 
-    return jax.lax.cond(
-        jnp.max(lengths) <= topk,
-        short,
-        lambda: _score_and_select_candidates(
-            q,
-            weights,
-            lengths,
-            gathered_candidates,
-            topk,
-            candidate_block_size,
-            unordered,
-            context_width,
-        ),
+    # A select rather than a cond: a conditional is opaque to the scheduler,
+    # so no TensorCore work outside it could run while the SparseCore top-k
+    # inside it is in flight.
+    selected = _score_and_select_candidates(
+        q,
+        weights,
+        lengths,
+        gathered_candidates,
+        topk,
+        candidate_block_size,
+        unordered,
+        context_width,
     )
+    return jnp.where(jnp.max(lengths) <= topk, short(), selected)
