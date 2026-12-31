@@ -262,6 +262,8 @@ def test_manifest_preserves_lifecycle_dependencies():
         "maybe_patch_qwen3_vl_video_prompt",
         "maybe_patch_qwen3_vl_hf_text",
         "maybe_patch_qwen3_vl_budget_inputs",
+        "maybe_patch_qwen3_vl_sequence_parallel_prefill",
+        "maybe_patch_qwen3_vl_sequence_parallel_vision",
         "maybe_patch_qwen3_next",
         "maybe_patch_qwen2",
         "maybe_patch_qwen3_5_attn_moe_overlap",
@@ -291,6 +293,9 @@ def test_manifest_preserves_lifecycle_dependencies():
     )
     assert gemma4_rmsnorm_entry.model_config is True
     assert gemma4_rmsnorm_entry.vllm_config is True
+    for name in ("sequence_parallel_prefill", "sequence_parallel_vision"):
+        sp_entry = next(p for p in reg.PATCHES if p.target.endswith(name))
+        assert sp_entry.model_config is True and sp_entry.vllm_config is True
     assert "patch_moe_expert_write_staging" in stages["worker_init"]
     assert "patch_runai_file_streamer_memory_limit" in stages["worker_init"]
     assert "patch_opencv_one_pass_decode" in stages["worker_init"]

@@ -22,6 +22,31 @@ from vllm_torchtpu.kernels.experimental.deepseek_v41.indexer import (
 )
 
 
+def _reshape_k_pool(k_pool: jax.Array, page_rows: int) -> jax.Array:
+    # Fold 2D or 3D root pools into [num_pages, page_rows, width] inside the
+    # JAX bridge instead of requiring callers to reshape before custom-op entry.
+    # Preserve k_pool.shape[-1] so malformed last dimensions fail kernel checks.
+    if page_rows < 0:
+        raise ValueError(f"page_rows must be >= 0, got {page_rows}.")
+    if page_rows == 0:
+        return k_pool
+    if k_pool.ndim == 3 and k_pool.shape[1] == page_rows:
+        return k_pool
+    if k_pool.ndim not in (2, 3):
+        raise ValueError(
+            f"k_pool must be 2D or 3D when page_rows > 0, got shape {k_pool.shape}."
+        )
+    total_rows = (
+        k_pool.shape[0] if k_pool.ndim == 2 else k_pool.shape[0] * k_pool.shape[1]
+    )
+    if total_rows % page_rows != 0:
+        raise ValueError(
+            f"k_pool total rows ({total_rows}) must be divisible by "
+            f"page_rows ({page_rows})."
+        )
+    return k_pool.reshape(total_rows // page_rows, page_rows, k_pool.shape[-1])
+
+
 def _paged_indexer_topk_jax(
     q: jax.Array,
     weights: jax.Array,
@@ -32,7 +57,9 @@ def _paged_indexer_topk_jax(
     topk: int,
     candidate_indices: jax.Array | None,
     compress_ratio: int,
+    page_rows: int = 0,
 ) -> jax.Array:
+    k_pool = _reshape_k_pool(k_pool, page_rows)
     return paged_indexer_topk(
         q,
         weights,
@@ -70,8 +97,10 @@ def _paged_indexer_topk_with_candidates_jax(
     candidate_block_size: int,
     candidate_topk_blocks: int,
     compress_ratio: int,
+    page_rows: int = 0,
 ) -> tuple[jax.Array, jax.Array]:
     _validate_candidate_block_args(candidate_block_size, candidate_topk_blocks)
+    k_pool = _reshape_k_pool(k_pool, page_rows)
     return paged_indexer_topk(
         q,
         weights,
@@ -103,9 +132,10 @@ def _fake_paged_indexer_topk(
     topk: int,
     candidate_indices: torch.Tensor | None,
     compress_ratio: int,
+    page_rows: int = 0,
 ) -> torch.Tensor:
     del weights, k_pool, block_tables, seq_lens, cu_q_lens
-    del candidate_indices, compress_ratio
+    del candidate_indices, compress_ratio, page_rows
     return q.new_empty((q.shape[0], topk), dtype=torch.int32)
 
 
@@ -127,9 +157,10 @@ def _fake_paged_indexer_topk_with_candidates(
     candidate_block_size: int,
     candidate_topk_blocks: int,
     compress_ratio: int,
+    page_rows: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     del weights, k_pool, block_tables, seq_lens, cu_q_lens
-    del candidate_block_size, compress_ratio
+    del candidate_block_size, compress_ratio, page_rows
     return (
         q.new_empty((q.shape[0], topk), dtype=torch.int32),
         q.new_empty((q.shape[0], candidate_topk_blocks), dtype=torch.int32),
@@ -146,12 +177,15 @@ def dsv41_paged_indexer_topk(
     topk: int,
     candidate_indices: torch.Tensor | None = None,
     compress_ratio: int = 1,
+    page_rows: int = 0,
 ) -> torch.Tensor:
     """Gather paged single-bank index rows and return ``int32[T, topk]`` top-k ids.
 
     Scores pre-permuted split ``[even, odd]`` ``q: bf16[T, H, 128]``
     (``[q0, q2, ..., q126 | q1, q3, ..., q127]``) and ``weights: f32[T, H, 1]``
-    against split-BF16 ``k_pool: int32[P, page_rows, 128]`` (``page_rows % 8 == 0``).
+    against split-BF16 ``k_pool: int32[P, page_rows, 128]`` (with
+    ``page_rows % 8 == 0``, or a 2D/3D root pool folded inside the JAX bridge
+    when ``page_rows > 0``).
     """
     return _paged_indexer_topk_op(
         q,
@@ -163,6 +197,7 @@ def dsv41_paged_indexer_topk(
         int(topk),
         candidate_indices,
         int(compress_ratio),
+        int(page_rows),
     )
 
 
@@ -177,12 +212,15 @@ def dsv41_paged_indexer_topk_with_candidates(
     candidate_block_size: int,
     candidate_topk_blocks: int,
     compress_ratio: int = 1,
+    page_rows: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return ``(int32[T, topk], int32[T, candidate_topk_blocks])`` top-k and block ids.
 
     Scores pre-permuted split ``[even, odd]`` ``q: bf16[T, H, 128]``
     (``[q0, q2, ..., q126 | q1, q3, ..., q127]``) and ``weights: f32[T, H, 1]``
-    against split-BF16 ``k_pool: int32[P, page_rows, 128]`` with
+    against split-BF16 ``k_pool: int32[P, page_rows, 128]`` (with
+    ``page_rows % 8 == 0``, or a 2D/3D root pool folded inside the JAX bridge
+    when ``page_rows > 0``) with
     ``candidate_block_size > 0`` and ``candidate_topk_blocks > 0``.
     """
     block_size = int(candidate_block_size)
@@ -199,6 +237,7 @@ def dsv41_paged_indexer_topk_with_candidates(
         block_size,
         topk_blocks,
         int(compress_ratio),
+        int(page_rows),
     )
 
 
