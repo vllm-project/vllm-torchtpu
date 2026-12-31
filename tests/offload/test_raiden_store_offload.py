@@ -5302,7 +5302,14 @@ def _replay_store_kwargs(manager_kwargs):
     return kwargs
 
 
-def _make_scheduler_args(manager, *, block_size: int = 16, hybrid: bool = False):
+def _make_scheduler_args(
+    manager,
+    *,
+    block_size: int = 16,
+    hybrid: bool = False,
+    bytes_per_block_all_ranks: int = 0,
+    prefix_lookup_log: bool = False,
+):
     """Arguments of TPURaidenOffloadingScheduler for a full-attention model,
     with a Mamba group as well if `hybrid`."""
     import torch
@@ -5353,6 +5360,8 @@ def _make_scheduler_args(manager, *, block_size: int = 16, hybrid: bool = False)
         tokens_per_hash=block_size,
         offload_prompt_only=False,
         extra_config={},
+        bytes_per_block_all_ranks=bytes_per_block_all_ranks,
+        prefix_lookup_log=prefix_lookup_log,
         kv_events_config=OffloadingKVEventsConfig(
             enable_kv_cache_events=False, self_describing_kv_events=False
         ),
@@ -5369,11 +5378,24 @@ def _make_scheduler_args(manager, *, block_size: int = 16, hybrid: bool = False)
     return spec, vllm_config, kv_cache_config
 
 
-def _make_real_scheduler(manager, *, block_size: int = 16, hybrid: bool = False):
+def _make_real_scheduler(
+    manager,
+    *,
+    block_size: int = 16,
+    hybrid: bool = False,
+    bytes_per_block_all_ranks: int = 0,
+    prefix_lookup_log: bool = False,
+):
     from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
 
     return TPURaidenOffloadingScheduler(
-        *_make_scheduler_args(manager, block_size=block_size, hybrid=hybrid)
+        *_make_scheduler_args(
+            manager,
+            block_size=block_size,
+            hybrid=hybrid,
+            bytes_per_block_all_ranks=bytes_per_block_all_ranks,
+            prefix_lookup_log=prefix_lookup_log,
+        )
     )
 
 
