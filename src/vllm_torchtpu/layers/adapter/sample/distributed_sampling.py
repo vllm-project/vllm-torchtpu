@@ -38,6 +38,7 @@ TP:
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from enum import StrEnum
 from typing import TYPE_CHECKING, cast
 
@@ -72,6 +73,21 @@ _STAGE1_BLOCK = 32
 # Cutoff candidates per TOP_P search round: a bf16 cutoff takes 4 rounds.
 _TOP_P_RADIX_BITS = 4
 _TOP_P_RADIX = 1 << _TOP_P_RADIX_BITS
+
+
+# ``[rows, width]`` -> ``[rows, tp, width]``, slot ``k`` holding TP rank ``k``'s
+# rows (`distributed/tp_small_all_gather.TpSmallAllGather`).
+RowGather = Callable[[torch.Tensor], torch.Tensor]
+
+
+def _all_gather_rows(
+    x: torch.Tensor, tp_size: int, gather: RowGather | None
+) -> torch.Tensor:
+    """``x`` of every TP rank as ``[rows, tp, width]``."""
+    if gather is not None:
+        return gather(x)
+    rows, width = x.shape
+    return tensor_model_parallel_all_gather(x, dim=-1).reshape(rows, tp_size, width)
 
 
 class DistributedSamplingMode(StrEnum):
@@ -178,14 +194,14 @@ def _select_column(table: torch.Tensor, col: torch.Tensor) -> torch.Tensor:
 
 
 def _gather_with_greedy(
-    payload: torch.Tensor, greedy_pair: torch.Tensor, tp_size: int
+    payload: torch.Tensor,
+    greedy_pair: torch.Tensor,
+    tp_size: int,
+    gather: RowGather | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """All-gathers ``[payload, greedy_pair]`` across TP and decodes greedy tokens."""
     packed = torch.cat([payload, greedy_pair], dim=-1)
-    rows, width = packed.shape
-    gathered = tensor_model_parallel_all_gather(packed, dim=-1).reshape(
-        rows, tp_size, width
-    )
+    gathered = _all_gather_rows(packed, tp_size, gather)
     shard_max = gathered[:, :, -2].view(torch.float32)
     shard_argmax = gathered[:, :, -1]
     greedy = _select_column(shard_argmax, torch.argmax(shard_max, dim=-1, keepdim=True))
@@ -204,6 +220,7 @@ def sample_topk_topp(
     top_k: torch.Tensor,
     top_p: torch.Tensor,
     u: torch.Tensor,
+    gather: RowGather | None = None,
 ) -> torch.Tensor:
     """``TOPK_TOPP`` mode: sample from merged exact per-shard top candidates."""
     rows = hidden_states.shape[0]
@@ -216,7 +233,7 @@ def sample_topk_topp(
     payload = torch.cat(
         [cand_logits.to(torch.float32).view(torch.int32), cand_ids], dim=-1
     )
-    gathered, greedy = _gather_with_greedy(payload, greedy_pair, tp_size)
+    gathered, greedy = _gather_with_greedy(payload, greedy_pair, tp_size, gather)
     all_logits = gathered[:, :, :num_cands].reshape(rows, -1).view(torch.float32)
     all_ids = gathered[:, :, num_cands : 2 * num_cands].reshape(rows, -1)
 
@@ -268,6 +285,7 @@ def sample_pure_temp(
     hidden_states: torch.Tensor,
     temperatures: torch.Tensor,
     u: torch.Tensor,
+    gather: RowGather | None = None,
 ) -> torch.Tensor:
     """``PURE_TEMP`` mode: exact sample from ``softmax(logits / T)``."""
     logits, vocab_start, greedy_pair, tp_size = _prepare_shard_logits(
@@ -278,7 +296,7 @@ def sample_pure_temp(
     shard_lse, token_id, u_cross = _sample_within_shard(blocks, vocab_start, tp_size, u)
 
     payload = torch.cat([shard_lse.view(torch.int32), token_id], dim=-1)
-    gathered, greedy = _gather_with_greedy(payload, greedy_pair, tp_size)
+    gathered, greedy = _gather_with_greedy(payload, greedy_pair, tp_size, gather)
     winner = torch.argmax(
         gathered[:, :, 0].view(torch.float32) + gumbel_noise_from_uniform(u_cross),
         dim=-1,
@@ -310,6 +328,7 @@ def _search_top_p_cutoff(
     top_p: torch.Tensor,
     greedy_pair: torch.Tensor,
     tp_size: int,
+    gather: RowGather | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """The largest key whose upper tail holds ``top_p`` of the global mass.
 
@@ -337,7 +356,9 @@ def _search_top_p_cutoff(
         masses = torch.where(above, weights.unsqueeze(1), 0.0).sum(dim=-1)
         if greedy is None:
             payload = torch.cat([shard_max, masses], dim=-1).view(torch.int32)
-            gathered, greedy = _gather_with_greedy(payload, greedy_pair, tp_size)
+            gathered, greedy = _gather_with_greedy(
+                payload, greedy_pair, tp_size, gather
+            )
             gathered = gathered.view(torch.float32)
             # A shard of vocab padding only has max -inf and weight 0.
             shard_maxes = gathered[:, :, 0]
@@ -347,9 +368,7 @@ def _search_top_p_cutoff(
             # top_p >= 1 keeps digit 0, i.e. every token, in every round.
             target = torch.where(top_p < 1.0, top_p * total, float("inf"))
         else:
-            masses = tensor_model_parallel_all_gather(masses, dim=-1).reshape(
-                rows, tp_size, _TOP_P_RADIX
-            )
+            masses = _all_gather_rows(masses, tp_size, gather)
         tail = (masses * scale.unsqueeze(-1)).sum(dim=1)
         # Digit 0 holds the target by the previous round; rounding must not
         # drop it.
@@ -367,6 +386,7 @@ def sample_top_p(
     temperatures: torch.Tensor,
     top_p: torch.Tensor,
     u: torch.Tensor,
+    gather: RowGather | None = None,
 ) -> torch.Tensor:
     """``TOP_P`` mode: exact sample from the nucleus of ``softmax(logits / T)``."""
     logits, vocab_start, greedy_pair, tp_size = _prepare_shard_logits(
@@ -377,16 +397,14 @@ def sample_top_p(
     shard_max = scaled.amax(dim=-1, keepdim=True)
     weights = torch.exp(scaled - shard_max.clamp_min(torch.finfo(torch.float32).min))
     cutoff, greedy = _search_top_p_cutoff(
-        keys, bits, weights, shard_max, top_p, greedy_pair, tp_size
+        keys, bits, weights, shard_max, top_p, greedy_pair, tp_size, gather
     )
     kept = torch.where(keys >= cutoff, scaled, float("-inf"))
     blocks = _pad_to_blocks(kept, CANDIDATE_BLOCK)
     shard_lse, token_id, u_cross = _sample_within_shard(blocks, vocab_start, tp_size, u)
 
     payload = torch.cat([shard_lse.view(torch.int32), token_id], dim=-1)
-    gathered = tensor_model_parallel_all_gather(payload, dim=-1).reshape(
-        payload.shape[0], tp_size, 2
-    )
+    gathered = _all_gather_rows(payload, tp_size, gather)
     winner = torch.argmax(
         gathered[:, :, 0].view(torch.float32) + gumbel_noise_from_uniform(u_cross),
         dim=-1,

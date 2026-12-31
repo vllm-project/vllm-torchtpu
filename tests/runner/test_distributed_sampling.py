@@ -32,6 +32,7 @@ from vllm.model_executor.layers import logits_processor as lp_module
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.sampling_params import StructuredOutputsParams
 
+from vllm_torchtpu.distributed import tp_small_all_gather
 from vllm_torchtpu.layers.adapter import dp_vocab_parallel
 from vllm_torchtpu.layers.adapter.sample import (
     distributed_sampling as distributed_sampling_ops,
@@ -491,6 +492,56 @@ def test_distributed_sampling_modes_lockstep_padding_and_ties(
         assert torch.equal(out, outs_temp[0])
         assert torch.equal(out[0, 0], expected_greedy)
         assert bool((out < vocab).all())
+
+
+@pytest.mark.parametrize("tp_size", [2, 8])
+def test_small_all_gather_samples_the_same_tokens(monkeypatch, tp_size):
+    """Every mode draws the same tokens through `TpSmallAllGather` (the
+    kernel stood in for by a lockstep stack of each rank's lane rows) as
+    through vLLM's all-gather."""
+    gen = torch.Generator().manual_seed(5 + tp_size)
+    vocab, hidden, rows = 9205, 16, 6
+    weight = (torch.randn(vocab, hidden, generator=gen) * 0.5).to(torch.bfloat16)
+    shards = _shards(weight, tp_size, min_shard_rows=1280)
+    owners = [
+        distributed_sampling.resolve_head_owner(_Owner(shards[r], vocab), False)
+        for r in range(tp_size)
+    ]
+    assert owners[0] is not None
+    _, shard_vocab = distributed_sampling.head_tp_and_shard_vocab(owners[0])
+    hidden_states = torch.randn(rows, hidden, generator=gen).to(torch.bfloat16)
+    temps = torch.tensor([[0.0], [1.0], [0.7], [1.2], [1.0], [0.4]])
+    top_k = torch.tensor([[0], [64], [16], [1], [0], [3]], dtype=torch.int32)
+    top_p = torch.tensor([[1.0], [0.95], [0.85], [1.0], [0.5], [0.9]])
+
+    gather = object.__new__(tp_small_all_gather.TpSmallAllGather)
+    gather._n = tp_size
+    gather._op = lambda flat: distributed_sampling_ops.tensor_model_parallel_all_gather(
+        flat.unsqueeze(0), dim=0
+    )
+
+    def draws(mode: Mode, g) -> list[torch.Tensor]:
+        u = torch.rand(
+            (rows, distributed_sampling_ops.rng_width(mode, tp_size, shard_vocab)),
+            generator=torch.Generator().manual_seed(11),
+        )
+        call = {
+            Mode.TOPK_TOPP: lambda r: distributed_sampling_ops.sample_topk_topp(
+                owners[r], hidden_states, temps, top_k, top_p, u, gather=g
+            ),
+            Mode.PURE_TEMP: lambda r: distributed_sampling_ops.sample_pure_temp(
+                owners[r], hidden_states, temps, u, gather=g
+            ),
+            Mode.TOP_P: lambda r: distributed_sampling_ops.sample_top_p(
+                owners[r], hidden_states, temps, top_p, u, gather=g
+            ),
+        }[mode]
+        return _run_across_ranks(call, tp_size, monkeypatch)
+
+    for mode in (Mode.TOPK_TOPP, Mode.PURE_TEMP, Mode.TOP_P):
+        base, small = draws(mode, None), draws(mode, gather)
+        for r in range(tp_size):
+            assert torch.equal(small[r], base[r]), (mode, r)
 
 
 @pytest.mark.parametrize(

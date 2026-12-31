@@ -315,6 +315,8 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/distributed/hier_reduce_scatter.py",
     # Builds the low-latency TP all-reduce op (`pallas::low_latency_all_reduce`).
     "vllm_torchtpu/distributed/low_latency_all_reduce.py",
+    # Builds the sampler's one-round TP all-gather (`pallas::tp_small_all_gather`).
+    "vllm_torchtpu/distributed/tp_small_all_gather.py",
     # Builds the chunked all-reduce inside the mHC seam op
     # (`pallas::deepseek_v4_mhc_reduce_fused_gated_v1`).
     "vllm_torchtpu/distributed/row_chunked_all_reduce.py",

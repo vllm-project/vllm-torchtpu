@@ -90,6 +90,7 @@ from vllm_torchtpu import envs, rope_in_graph_flag, rope_patch, utils
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.compilation.helper_cache import helper_compile
+from vllm_torchtpu.distributed import tp_small_all_gather
 from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.distributed.kv_transfer.connector_names import (
     RAIDEN_PD_CONNECTOR_NAMES,
@@ -1242,6 +1243,11 @@ class TPUModelRunner(GPUModelRunner):
         self._greedy_head_owner: torch.nn.Module | None = None
         # Set at load when additional_config["tpu_vocab_parallel_sampling"] == "all".
         self._distributed_sampling_owner: torch.nn.Module | None = None
+        # The sampler's TP all-gather, set with the owner when the TP group
+        # is the whole world.
+        self._distributed_sampling_gather: (
+            tp_small_all_gather.TpSmallAllGather | None
+        ) = None
 
         self._init_phased_profiling()
         # Stage timings reach the scheduler only through a KV connector's stats:
@@ -6567,6 +6573,10 @@ class TPUModelRunner(GPUModelRunner):
                         speculative=self.speculative_config is not None,
                     )
                 )
+                if self._distributed_sampling_owner is not None:
+                    self._distributed_sampling_gather = tp_small_all_gather.build(
+                        self.device
+                    )
 
         # If using eagle3/mtp or dflash speculative decoding, load the draft model and
         # share the target's embeddings / LM head (if the draft requires it).
@@ -9992,6 +10002,7 @@ class TPUModelRunner(GPUModelRunner):
             top_k,
             top_p,
             u,
+            gather=self._distributed_sampling_gather,
         )
 
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
@@ -10006,7 +10017,11 @@ class TPUModelRunner(GPUModelRunner):
                 "distributed sampling path requires a resolved head owner"
             )
         return distributed_sampling_ops.sample_pure_temp(
-            self._distributed_sampling_owner, hidden_states, temperatures, u
+            self._distributed_sampling_owner,
+            hidden_states,
+            temperatures,
+            u,
+            gather=self._distributed_sampling_gather,
         )
 
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
@@ -10022,7 +10037,12 @@ class TPUModelRunner(GPUModelRunner):
                 "distributed sampling path requires a resolved head owner"
             )
         return distributed_sampling_ops.sample_top_p(
-            self._distributed_sampling_owner, hidden_states, temperatures, top_p, u
+            self._distributed_sampling_owner,
+            hidden_states,
+            temperatures,
+            top_p,
+            u,
+            gather=self._distributed_sampling_gather,
         )
 
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
