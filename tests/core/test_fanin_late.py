@@ -27,6 +27,7 @@ from vllm.v1.outputs import KVConnectorOutput
 
 from vllm_torchtpu.additional_config_flags import FANIN_LATE_KEY
 from vllm_torchtpu.core import fanin_late, spin_wait
+from vllm_torchtpu.executors import tpu_multiproc_executor
 from vllm_torchtpu.executors.tpu_multiproc_executor import TpuMultiprocExecutor
 
 
@@ -354,6 +355,12 @@ class TestFaninLate:
         def fake_engine_init(self, *args, **kwargs):
             pass
 
+        warnings: list[str] = []
+        monkeypatch.setattr(
+            tpu_multiproc_executor.logger,
+            "warning",
+            lambda msg, *a: warnings.append(msg % a if a else str(msg)),
+        )
         monkeypatch.setattr(EngineCoreProc, "__init__", fake_engine_init)
         worker_counts.append(2)
         ex_inproc = TpuMultiprocExecutor(
@@ -372,6 +379,7 @@ class TestFaninLate:
         )
         assert ex_inproc._fanin_late_active is False
         assert spin_wait._INIT_HOOKS == []
+        assert any("requires an engine-core process" in w for w in warnings)
 
         # Mark EngineCoreProc.__init__ as patched (as in a real engine-core proc).
         setattr(fake_engine_init, spin_wait._PATCH_FLAG, True)
@@ -705,6 +713,8 @@ class TestFaninLate:
         # 2. TimeoutError during drain_pending tracks the just-broadcast RPC on
         # st["pending"] behind the timed-out entry with a fresh deadline (not the
         # expired caller deadline); retry drains both in FIFO order.
+        now = [100.0]
+        monkeypatch.setattr(fanin_late.time, "monotonic", lambda: now[0])
         agg_to = _FakeAgg()
         ex_to, (t0, t1) = _make_ex(
             [
@@ -713,6 +723,15 @@ class TestFaninLate:
             ],
             kv_agg=agg_to,
         )
+        orig_t1_dequeue = t1.dequeue
+
+        def _t1_dequeue_and_advance(timeout=None):
+            if t1.reads == 0:
+                # Advance past the 1.0s caller deadline when rank 1 times out.
+                now[0] += 2.0
+            return orig_t1_dequeue(timeout=timeout)
+
+        t1.dequeue = _t1_dequeue_and_advance
         fanin_late.collective_rpc_late(
             ex_to,
             "execute_model",
@@ -721,6 +740,7 @@ class TestFaninLate:
             unique_reply_rank=0,
             kv_output_aggregator=agg_to,
         )
+        now[0] += 1.0
         with pytest.raises(TimeoutError, match="timed out"):
             fanin_late.collective_rpc_late(
                 ex_to, "take_draft_token_ids", timeout=1.0, unique_reply_rank=0
@@ -728,8 +748,10 @@ class TestFaninLate:
         assert [list(r) for r, _, _ in fanin_late._st(ex_to)["pending"]] == [[1], [0]]
         fanin_late.drain_on_idle(SimpleNamespace(model_executor=ex_to))
         assert not fanin_late._st(ex_to)["pending"]
-        # Entry 0 kept its own 30s budget rather than being poisoned by entry 1's 1s.
-        assert t1.timeouts[-1] is not None and t1.timeouts[-1] > 20.0
+        # Entry 0 kept its remaining 30s budget (27s), and entry 1 got a fresh 1s
+        # budget (not 0.0s from the expired caller deadline).
+        assert t1.timeouts[-1] == pytest.approx(27.0)
+        assert t0.timeouts[-1] == pytest.approx(1.0)
         assert (
             fanin_late.collective_rpc_late(
                 ex_to, "take_draft_token_ids", unique_reply_rank=0
