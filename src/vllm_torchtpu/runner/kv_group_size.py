@@ -14,17 +14,17 @@
 """Uniform-page KV cache group sizing rule and TPU KVCacheConfigBuilder."""
 
 import math
-from collections import defaultdict
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import vllm.v1.core.kv_cache_planning as kcp
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
     HiddenStateCacheSpec,
-    KVCacheGroupSpec,
-    KVCacheSpec,
+    KVCacheGroup,
+    KVCacheLayerConfig,
 )
 
 from vllm_torchtpu import model_features
@@ -55,44 +55,34 @@ def kv_cache_group_size(bucket_sizes: list[int], rule: str = "gcd") -> int:
     return math.gcd(*(multi or bucket_sizes))
 
 
-def kv_cache_layer_buckets(kv_cache_spec: dict[str, Any]) -> list[list[str]]:
-    """Group layers into same-type buckets matching vLLM's uniform-page merger.
-
-    Layers with equal specs share a bucket, and compatible specs are merged via
-    their first spec's ``merge`` method.
-    """
-    same_type_layers: dict[Any, list[str]] = defaultdict(list)
-    for layer_name, layer_spec in kv_cache_spec.items():
-        same_type_layers[layer_spec].append(layer_name)
-    layer_buckets: list[list[str]] = []
-    spec_buckets: list[list[Any]] = []
-    for layer_spec, layer_names in same_type_layers.items():
-        for names, specs in zip(layer_buckets, spec_buckets):
-            try:
-                type(specs[0]).merge([*specs, layer_spec])
-            except (AssertionError, ValueError):
-                continue
-            names.extend(layer_names)
-            specs.append(layer_spec)
-            break
-        else:
-            layer_buckets.append(list(layer_names))
-            spec_buckets.append([layer_spec])
-    return layer_buckets
+def kv_cache_layer_buckets(
+    layer_configs: dict[str, KVCacheLayerConfig],
+) -> list[list[str]]:
+    """Group layers into same-type buckets matching vLLM's uniform-page merger."""
+    return [list(bucket) for bucket in kcp._bucket_layers(layer_configs)]
 
 
 def get_kv_cache_groups_uniform_page_size(
-    kv_cache_spec: dict[str, KVCacheSpec], rule: str
-) -> list[KVCacheGroupSpec]:
+    layer_configs: dict[str, KVCacheLayerConfig], rule: str
+) -> list[KVCacheGroup]:
     """Build uniform-page KV cache groups sized by ``kv_cache_group_size``.
 
     Copied from ``vllm/v1/core/kv_cache_planning.py``
-    (``_get_kv_cache_groups_uniform_page_size``, pinned ``vllm==v0.34.0``)
+    (``_get_kv_cache_groups_uniform_page_size``, pinned ``vllm==v0.35.0``)
     because upstream hardcodes the ``min`` group-size rule without a
     configurable hook, so the group-sizing step cannot be wrapped cleanly.
     """
-    layer_buckets = kv_cache_layer_buckets(kv_cache_spec)
-    group_size = kv_cache_group_size([len(b) for b in layer_buckets], rule)
+    layer_buckets = kv_cache_layer_buckets(layer_configs)
+
+    def _is_windowed_draft_bucket(layers: list[str]) -> bool:
+        return all(layer_configs[n].is_draft for n in layers) and issubclass(
+            layer_configs[layers[0]].manager_cls, SlidingWindowManager
+        )
+
+    sizing_buckets = [
+        layers for layers in layer_buckets if not _is_windowed_draft_bucket(layers)
+    ] or layer_buckets
+    group_size = kv_cache_group_size([len(b) for b in sizing_buckets], rule)
     grouped_layers = []
     for layers in layer_buckets:
         num_padding_layers = group_size - len(layers) % group_size
@@ -107,7 +97,10 @@ def get_kv_cache_groups_uniform_page_size(
         num_groups = kcp.cdiv(len(layers), group_size)
         for i in range(num_groups):
             grouped_layers.append(layers[i::num_groups])
-    return kcp.create_kv_cache_group_specs(kv_cache_spec, grouped_layers)
+    return [
+        KVCacheGroup.from_layers({name: layer_configs[name] for name in names})
+        for names in grouped_layers
+    ]
 
 
 class TpuKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
@@ -121,61 +114,65 @@ class TpuKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
     def get_kv_cache_groups(
         self,
         vllm_config: "VllmConfig",
-        kv_cache_spec: dict[str, KVCacheSpec],
-    ) -> list[KVCacheGroupSpec]:
-        # Adapted from `DefaultKVCacheConfigBuilder.get_kv_cache_groups` in
-        # `vllm/v1/core/kv_cache_planning.py` (pinned `vllm==v0.34.0`). Upstream
+        layer_configs: dict[str, KVCacheLayerConfig],
+    ) -> list[KVCacheGroup]:
+        # Adapted from `get_kv_cache_groups` in
+        # `vllm/v1/core/kv_cache_planning.py` (pinned `vllm==v0.35.0`). Upstream
         # does not expose a hook to swap only the uniform-page grouping step
         # before `HiddenStateCacheSpec` page alignment, so we copy this dispatch
         # path and call upstream's private helpers (`_get_packed_kv_cache_groups`,
         # `_ensure_min_page_size`, `_largest_divisor_at_most`) directly.
         rule = model_features.current().kv_cache_group_size_rule
         if vllm_config.model_config.supports_kv_cache_grouping or rule != "gcd":
-            return super().get_kv_cache_groups(vllm_config, kv_cache_spec)
+            return super().get_kv_cache_groups(vllm_config, layer_configs)
 
         if vllm_config.scheduler_config.disable_hybrid_kv_cache_manager:
-            kcp.unify_hybrid_kv_cache_specs(kv_cache_spec)
+            kcp.unify_hybrid_kv_cache_specs(layer_configs)
 
-        if kcp.is_kv_cache_type_attention_free(kv_cache_spec):
+        if not layer_configs:
             return []
 
         if hisparse_groups := kcp.get_hisparse_kv_cache_groups(
-            vllm_config, kv_cache_spec
+            vllm_config, layer_configs
         ):
             return hisparse_groups
 
-        if kcp.is_kv_cache_spec_uniform(
-            kv_cache_spec
-        ) or kcp.UniformTypeKVCacheSpecs.from_specs(kv_cache_spec):
-            return super().get_kv_cache_groups(vllm_config, kv_cache_spec)
+        if kcp.can_share_block_table(layer_configs):
+            return super().get_kv_cache_groups(vllm_config, layer_configs)
 
         hidden_specs = {
-            k: v
-            for k, v in kv_cache_spec.items()
-            if isinstance(v, HiddenStateCacheSpec)
+            k: v.spec
+            for k, v in layer_configs.items()
+            if isinstance(v.spec, HiddenStateCacheSpec)
         }
         filtered_spec = {
             k: v
-            for k, v in kv_cache_spec.items()
-            if not isinstance(v, HiddenStateCacheSpec)
+            for k, v in layer_configs.items()
+            if not isinstance(v.spec, HiddenStateCacheSpec)
         }
 
         if kcp._get_packed_kv_cache_groups(vllm_config, filtered_spec):
-            return super().get_kv_cache_groups(vllm_config, kv_cache_spec)
+            return super().get_kv_cache_groups(vllm_config, layer_configs)
 
         try:
             filtered_spec = kcp.unify_kv_cache_spec_page_size(filtered_spec)
         except NotImplementedError:
-            return super().get_kv_cache_groups(vllm_config, kv_cache_spec)
+            return super().get_kv_cache_groups(vllm_config, layer_configs)
 
         groups = get_kv_cache_groups_uniform_page_size(filtered_spec, rule)
 
         if hidden_specs:
-            common_page = kcp.get_uniform_page_size([g.kv_cache_spec for g in groups])
+            page_sizes = {
+                spec.page_size_bytes
+                for g in groups
+                for spec in g.kv_cache_specs.values()
+            }
+            assert len(page_sizes) == 1
+            common_page = page_sizes.pop()
             groups, common_page = kcp._ensure_min_page_size(
                 groups, common_page, hidden_specs
             )
-            group_block_size = math.gcd(*(g.kv_cache_spec.block_size for g in groups))
+            group_block_size = math.gcd(*(g.block_size for g in groups))
             for name, spec in hidden_specs.items():
                 per_token = (
                     spec.num_kv_heads * spec.head_size * get_dtype_size(spec.dtype)
@@ -192,6 +189,7 @@ class TpuKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                     wasted_bytes / common_page * 100,
                 )
                 aligned = replace(spec, block_size=new_bs, page_size_padded=common_page)
-                groups.append(KVCacheGroupSpec([name], aligned))
+                hidden = replace(layer_configs[name], spec=aligned)
+                groups.append(KVCacheGroup.from_layers({name: hidden}))
 
         return groups

@@ -53,6 +53,7 @@ from vllm.v1.core.kv_cache_planning import (
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
+    KVCacheLayerConfig,
     KVCacheSpec,
     KVCacheTensor,
     MambaSpec,
@@ -80,6 +81,8 @@ from vllm_torchtpu.core.kv_cache_compat import (
     group_representative_spec,
     group_spec_for_builder,
     is_full_attention_entry,
+    is_layer_config,
+    is_mamba_entry,
     iter_leaf_specs,
     make_full_attention_entry,
     make_mla_entry,
@@ -1384,39 +1387,40 @@ class KVCacheManager:
         # TpuKVCacheConfigBuilder so uniform page padding and compact-mamba
         # sizing match vLLM's planner groups.
         rule = model_features.current().kv_cache_group_size_rule
-        bucket_specs: dict[str, KVCacheSpec] = {}
+        bucket_specs: dict[str, KVCacheLayerConfig] = {}
         all_real_specs = True
         for name, mod in layers.items():
             if not (_is_kv_cache_attention_layer(mod) or isinstance(mod, MambaBase)):
                 continue
-            spec = mod.get_kv_cache_spec(self.runner.vllm_config)
-            if not isinstance(spec, KVCacheSpec):
+            entry = get_layer_kv_cache_entry(mod, self.runner.vllm_config)
+            if not is_layer_config(entry):
                 all_real_specs = False
                 break
-            if isinstance(spec, MambaSpec):
-                spec = dataclasses.replace(spec, page_size_padded=None)
-            bucket_specs[name] = spec
+            leaf = unwrap_layer_spec(entry)
+            if isinstance(leaf, MambaSpec):
+                entry = replace_layer_spec(
+                    entry, dataclasses.replace(leaf, page_size_padded=None)
+                )
+            bucket_specs[name] = entry
         if all_real_specs and bucket_specs:
             buckets = kv_cache_layer_buckets(bucket_specs)
             group_size = kv_cache_group_size([len(b) for b in buckets], rule)
             num_attn_groups = sum(
                 (len(b) + group_size - 1) // group_size
                 for b in buckets
-                if not isinstance(bucket_specs[b[0]], MambaSpec)
+                if not is_mamba_entry(bucket_specs[b[0]])
             )
-            mamba_buckets = [
-                b for b in buckets if isinstance(bucket_specs[b[0]], MambaSpec)
-            ]
+            mamba_buckets = [b for b in buckets if is_mamba_entry(bucket_specs[b[0]])]
             num_mamba_groups = sum(
                 (len(b) + group_size - 1) // group_size for b in mamba_buckets
             )
             mamba_uniform_bytes = sum(
                 ((len(b) + group_size - 1) // group_size)
-                * cast("MambaSpec", bucket_specs[b[0]]).real_page_size_bytes
+                * cast("MambaSpec", bucket_specs[b[0]].spec).real_page_size_bytes
                 for b in mamba_buckets
             )
             mamba_slot_bytes = sum(
-                len(b) * cast("MambaSpec", bucket_specs[b[0]]).real_page_size_bytes
+                len(b) * cast("MambaSpec", bucket_specs[b[0]].spec).real_page_size_bytes
                 for b in mamba_buckets
             )
         else:
