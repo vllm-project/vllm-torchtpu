@@ -112,6 +112,7 @@ nav:
     - 'Environment Variables': reference/env_vars.md
     - 'KV Cache Offloading Metrics': reference/kv_offload_metrics.md
     - 'KV Cache Offloading Configuration': reference/kv_offload_config.md
+    - 'Request-Level OpenTelemetry Tracing': reference/request_tracing.md
   - 'Roadmap': roadmap.md
 
 validation:

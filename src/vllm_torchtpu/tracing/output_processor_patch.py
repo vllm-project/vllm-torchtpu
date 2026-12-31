@@ -11,33 +11,88 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Minimal 3-method OpenTelemetry patch on vLLM's ``OutputProcessor``.
+"""Request-level OpenTelemetry patch on vLLM's ``OutputProcessor``.
 
-Wraps ``add_request``, ``abort_requests``, and ``do_tracing`` to emit L1
-``llm_request`` spans with OTel status, resolved finish reasons, cache token
-counts, preemption count, optional spec-decode and corruption fields,
-client-abort spans, ``--disable-log-stats`` tolerance, and zero/negative
-latency guards. Zero per-step hot-path (``process_outputs``) hooks.
+Wraps ``add_request``, ``abort_requests``, and ``do_tracing`` to enrich
+API-server ``llm_request`` spans with OTel status, resolved finish reasons,
+cache token counts, preemption count, optional spec-decode and corruption
+fields, client-abort spans, ``--disable-log-stats`` tolerance, and
+zero/negative latency guards. Zero per-step hot-path (``process_outputs``)
+hooks.
 
-Pinned to vLLM v0.34.0; remove once upstream vLLM supports these natively.
+On the normal scheduled path with valid non-negative timestamps, ``do_tracing``
+calls upstream ``OutputProcessor.do_tracing`` (``vllm/v1/engine/output_processor.py``
+at v0.34.0) while an idempotent ``SpanProcessor`` attaches the extra attributes
+and ``StatusCode.ERROR`` without clobbering sibling span processors (e.g.
+``vllm.kv`` / ``gen_ai.conversation.id``). It falls back to
+``vllm.tracing.instrument_manual`` only when ``req_state.stats`` or
+``iteration_stats`` is ``None`` (where stock ``do_tracing`` asserts) or when
+unscheduled / zero timestamps would cause stock ``do_tracing`` to emit negative
+latencies, preserving the ``vllm.tracing.otel`` instrumentation scope and the
+configured OTel sampler on every path.
 """
 
 from __future__ import annotations
 
+import contextvars
 import functools
 import time
 from collections.abc import Iterable
 from typing import Any
 
+from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
+from opentelemetry.trace import SpanKind, Status, StatusCode
+
 from vllm_torchtpu.tracing.otel import (
-    emit_completed_span,
     extract_trace_span_context,
     get_active_sdk_tracer_provider,
 )
 
-_PATCHED_ATTR = "_vllm_torchtpu_l1_tracing_patched"
-_INSTRUMENTATION_NAME = "vllm_torchtpu.tracing.output_processor"
+_PATCHED_ATTR = "_vllm_torchtpu_request_tracing_patched"
+_PROCESSOR_MARKER = "_vllm_torchtpu_request_span_processor_registered"
 _NS_PER_S = 1e9
+
+# (extra_attributes, is_error) staged around `orig_do_tracing` / `instrument_manual`.
+_PENDING_SPAN_ENRICHMENT: contextvars.ContextVar[tuple[dict[str, Any], bool] | None] = (
+    contextvars.ContextVar("_vllm_torchtpu_pending_span_enrichment", default=None)
+)
+
+
+class _RequestSpanEnrichmentProcessor(SpanProcessor):
+    """Applies staged request-level attributes and error status to ``llm_request``."""
+
+    def on_start(self, span: Any, parent_context: Any = None) -> None:
+        pending = _PENDING_SPAN_ENRICHMENT.get()
+        if pending is None or span.name != "llm_request":
+            return
+        attrs, is_error = pending
+        if attrs:
+            existing = getattr(span, "attributes", None) or {}
+            for key, value in attrs.items():
+                if key not in existing:
+                    span.set_attribute(key, value)
+        if is_error:
+            span.set_status(Status(StatusCode.ERROR))
+
+
+def _ensure_enrichment_processor(provider: TracerProvider) -> None:
+    if _PROCESSOR_MARKER not in vars(provider):
+        provider.add_span_processor(_RequestSpanEnrichmentProcessor())
+        vars(provider)[_PROCESSOR_MARKER] = True
+
+
+def _is_already_emitted(req_state: Any) -> bool:
+    if getattr(req_state, "_trace_emitted", False):
+        return True
+    tpu_facts = getattr(req_state, "_tpu_facts", None)
+    return bool(tpu_facts is not None and getattr(tpu_facts, "emitted", False))
+
+
+def _mark_emitted(req_state: Any) -> None:
+    req_state._trace_emitted = True
+    tpu_facts = getattr(req_state, "_tpu_facts", None)
+    if tpu_facts is not None:
+        tpu_facts.emitted = True
 
 
 def _collect_abort_candidates(
@@ -85,15 +140,61 @@ def _resolve_monotonic_window_ns(
     return arrival_wall_ns, max(arrival_wall_ns, now_wall_ns)
 
 
-def _is_unsampled_span_context(span_ctx: Any) -> bool:
+def _has_valid_upstream_latencies(
+    metrics: Any, iteration_stats: Any, completion_tokens: int
+) -> bool:
+    """True when stock ``OutputProcessor.do_tracing`` emits non-negative latencies."""
+    raw_e2e = iteration_stats.iteration_timestamp - metrics.arrival_time
+    queued_ts = metrics.queued_ts
+    scheduled_ts = metrics.scheduled_ts
+    first_token_ts = metrics.first_token_ts
+    last_token_ts = metrics.last_token_ts
     return bool(
-        span_ctx is not None and span_ctx.is_valid and not span_ctx.trace_flags.sampled
+        raw_e2e >= 0
+        and queued_ts > 0
+        and scheduled_ts >= queued_ts
+        and first_token_ts >= scheduled_ts
+        and last_token_ts >= first_token_ts
+        and completion_tokens > 0
+        and metrics.first_token_latency >= 0
     )
 
 
+def _build_extra_attributes(
+    req_state: Any, finish_reason: Any, metrics: Any | None
+) -> dict[str, Any]:
+    """Builds request-level enrichment attributes added beyond stock vLLM."""
+    attributes: dict[str, Any] = {
+        "vllm.request.id": req_state.request_id,
+        "gen_ai.response.finish_reasons": [str(finish_reason)],
+        "gen_ai.usage.cache_creation.input_tokens": (
+            req_state.num_cache_creation_tokens
+        ),
+    }
+    # When agentic telemetry (`_tpu_facts`) is active, defer cache_read so its
+    # known-vs-unknown omission contract stays authoritative; otherwise omit
+    # cache_read while still prefilling (before prompt cache counts settle).
+    if getattr(req_state, "_tpu_facts", None) is None and not req_state.is_prefilling:
+        attributes["gen_ai.usage.cache_read.input_tokens"] = req_state.num_cached_tokens
+
+    if metrics is not None:
+        attributes["vllm.request.num_preemptions"] = metrics.num_preemptions
+        if metrics.is_corrupted:
+            attributes["vllm.request.is_corrupted"] = True
+
+    spec_decode = req_state.spec_decode_metrics
+    if spec_decode is not None:
+        spec_dict = spec_decode.to_dict()
+        attributes["vllm.usage.draft_tokens"] = int(spec_dict["num_draft_tokens"])
+        attributes["vllm.usage.accepted_draft_tokens"] = int(
+            spec_dict["num_accepted_draft_tokens"]
+        )
+    return attributes
+
+
 def patch_output_processor_tracing() -> None:
-    """Installs the 3-method L1 tracing patch on ``OutputProcessor`` (idempotent)."""
-    from vllm.tracing import SpanAttributes, SpanKind
+    """Installs the request-level tracing patch on ``OutputProcessor`` (idempotent)."""
+    from vllm.tracing import SpanAttributes, instrument_manual
     from vllm.v1.engine import FinishReason
     from vllm.v1.engine.output_processor import OutputProcessor
 
@@ -105,9 +206,9 @@ def patch_output_processor_tracing() -> None:
     orig_abort_requests = OutputProcessor.abort_requests
     orig_do_tracing = OutputProcessor.do_tracing
 
-    def _emit_llm_request_span(
+    def _emit_fallback_llm_request_span(
         *,
-        provider: Any,
+        provider: TracerProvider,
         req_state: Any,
         finish_reason: Any,
         trace_context: Any,
@@ -115,6 +216,7 @@ def patch_output_processor_tracing() -> None:
         now_wall_ns: int,
         now_mono_ns: int,
     ) -> None:
+        _ensure_enrichment_processor(provider)
         metrics = req_state.stats
         if metrics is not None:
             completion_tokens = metrics.num_generation_tokens
@@ -125,14 +227,9 @@ def patch_output_processor_tracing() -> None:
 
         attributes: dict[str, Any] = {
             SpanAttributes.GEN_AI_REQUEST_ID: req_state.external_req_id,
-            "vllm.request.id": req_state.request_id,
-            "gen_ai.response.finish_reasons": [str(finish_reason)],
             SpanAttributes.GEN_AI_USAGE_PROMPT_TOKENS: req_state.prompt_len,
             SpanAttributes.GEN_AI_USAGE_COMPLETION_TOKENS: completion_tokens,
-            "gen_ai.usage.cache_read.input_tokens": req_state.num_cached_tokens,
-            "gen_ai.usage.cache_creation.input_tokens": (
-                req_state.num_cache_creation_tokens
-            ),
+            **_build_extra_attributes(req_state, finish_reason, metrics),
         }
 
         if metrics is not None and iteration_stats is not None:
@@ -152,10 +249,6 @@ def patch_output_processor_tracing() -> None:
             ) / _NS_PER_S
 
         if metrics is not None:
-            attributes["vllm.request.num_preemptions"] = metrics.num_preemptions
-            if metrics.is_corrupted:
-                attributes["vllm.request.is_corrupted"] = True
-
             queued_ts = metrics.queued_ts
             scheduled_ts = metrics.scheduled_ts
             first_token_ts = metrics.first_token_ts
@@ -174,7 +267,9 @@ def patch_output_processor_tracing() -> None:
                     first_token_ts - scheduled_ts
                 )
             if (
-                first_token_ts > 0
+                scheduled_ts > 0
+                and completion_tokens > 0
+                and first_token_ts > 0
                 and last_token_ts > 0
                 and last_token_ts >= first_token_ts
             ):
@@ -194,13 +289,6 @@ def patch_output_processor_tracing() -> None:
                     metrics.first_token_latency
                 )
 
-        spec_decode = req_state.spec_decode_metrics
-        if spec_decode is not None:
-            attributes["vllm.usage.draft_tokens"] = int(spec_decode.num_draft_tokens)
-            attributes["vllm.usage.accepted_draft_tokens"] = sum(
-                j * count for j, count in enumerate(spec_decode.histogram)
-            )
-
         for value, attr_name in (
             (req_state.top_p, SpanAttributes.GEN_AI_REQUEST_TOP_P),
             (req_state.max_tokens_param, SpanAttributes.GEN_AI_REQUEST_MAX_TOKENS),
@@ -210,17 +298,18 @@ def patch_output_processor_tracing() -> None:
             if value:
                 attributes[attr_name] = value
 
-        emit_completed_span(
-            "llm_request",
-            start_time_ns=arrival_wall_ns,
-            end_time_ns=end_time_ns,
-            attributes=attributes,
-            trace_context=trace_context,
-            provider=provider,
-            kind=SpanKind.SERVER,
-            is_error=finish_reason in error_reasons,
-            instrumentation_name=_INSTRUMENTATION_NAME,
-        )
+        token = _PENDING_SPAN_ENRICHMENT.set(({}, finish_reason in error_reasons))
+        try:
+            instrument_manual(
+                span_name="llm_request",
+                start_time=arrival_wall_ns,
+                end_time=max(end_time_ns, arrival_wall_ns),
+                attributes=attributes,
+                context=trace_context,
+                kind=SpanKind.SERVER,
+            )
+        finally:
+            _PENDING_SPAN_ENRICHMENT.reset(token)
 
     @functools.wraps(orig_add_request)
     def add_request(
@@ -267,15 +356,13 @@ def patch_output_processor_tracing() -> None:
         now_wall_ns = time.time_ns()
         for aborted_id in aborted_ids:
             req_state: Any = candidates.get(aborted_id)
-            if req_state is None or getattr(req_state, "_trace_emitted", False):
+            if req_state is None or _is_already_emitted(req_state):
                 continue
-            req_state._trace_emitted = True
-            trace_ctx, span_ctx = extract_trace_span_context(
+            _mark_emitted(req_state)
+            trace_ctx, _ = extract_trace_span_context(
                 getattr(req_state, "_trace_headers", None)
             )
-            if _is_unsampled_span_context(span_ctx):
-                continue
-            _emit_llm_request_span(
+            _emit_fallback_llm_request_span(
                 provider=provider,
                 req_state=req_state,
                 finish_reason=FinishReason.ABORT,
@@ -293,17 +380,10 @@ def patch_output_processor_tracing() -> None:
         req_state: Any,
         iteration_stats: Any,
     ) -> None:
-        if getattr(req_state, "_trace_emitted", False):
+        if _is_already_emitted(req_state):
             return
-        req_state._trace_emitted = True
         provider = get_active_sdk_tracer_provider()
         if provider is None:
-            return
-        trace_headers = engine_core_output.trace_headers or getattr(
-            req_state, "_trace_headers", None
-        )
-        trace_ctx, span_ctx = extract_trace_span_context(trace_headers)
-        if _is_unsampled_span_context(span_ctx):
             return
 
         finish_reason = None
@@ -318,7 +398,39 @@ def patch_output_processor_tracing() -> None:
             raw_reason = engine_core_output.finish_reason
             finish_reason = FinishReason.STOP if raw_reason is None else raw_reason
 
-        _emit_llm_request_span(
+        metrics = req_state.stats
+        if (
+            metrics is not None
+            and iteration_stats is not None
+            and _has_valid_upstream_latencies(
+                metrics, iteration_stats, metrics.num_generation_tokens
+            )
+        ):
+            _ensure_enrichment_processor(provider)
+            extra_attrs = _build_extra_attributes(req_state, finish_reason, metrics)
+            saved_headers = getattr(req_state, "_trace_headers", None)
+            patched_headers = False
+            if engine_core_output.trace_headers is None and saved_headers:
+                engine_core_output.trace_headers = saved_headers
+                patched_headers = True
+            token = _PENDING_SPAN_ENRICHMENT.set(
+                (extra_attrs, finish_reason in error_reasons)
+            )
+            try:
+                orig_do_tracing(self, engine_core_output, req_state, iteration_stats)
+            finally:
+                _PENDING_SPAN_ENRICHMENT.reset(token)
+                if patched_headers:
+                    engine_core_output.trace_headers = None
+            _mark_emitted(req_state)
+            return
+
+        _mark_emitted(req_state)
+        trace_headers = engine_core_output.trace_headers or getattr(
+            req_state, "_trace_headers", None
+        )
+        trace_ctx, _ = extract_trace_span_context(trace_headers)
+        _emit_fallback_llm_request_span(
             provider=provider,
             req_state=req_state,
             finish_reason=finish_reason,

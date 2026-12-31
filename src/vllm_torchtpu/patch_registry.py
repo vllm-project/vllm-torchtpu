@@ -250,8 +250,10 @@ PATCHES = (
         vllm_config=True,
     ),
     # Enriches API-server `llm_request` OTel spans with status, finish reasons,
-    # cache/preemption counts, abort spans, and zero-timestamp latency guards
-    # (pinned to vLLM v0.34.0; remove once upstream vLLM supports them natively).
+    # cache/preemption counts, abort spans, and zero-timestamp latency guards.
+    # TODO(https://github.com/vllm-project/vllm-torchtpu/issues/3344): Remove
+    # once upstream vLLM's OutputProcessor.do_tracing emits finish reasons,
+    # error status, client-abort spans, and zero-timestamp latency guards.
     Patch(
         "vllm_torchtpu.tracing.output_processor_patch:patch_output_processor_tracing",
         _ACTIVE,
