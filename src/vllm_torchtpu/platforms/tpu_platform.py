@@ -179,7 +179,7 @@ TPU_8I_MULTIHOST_TOPOLOGY_MAP = {
 _TPU_2D_TORUS_GENERATIONS = ("v5e", "v6e")
 
 # 3D Torus generations that expose two devices per chip. The device name
-# surfaces as "TPU v7" from get_tpu_device_name() and as "TPU7x" from the
+# surfaces as "TPU v7" from torch.tpu.get_device_name() and as "TPU7x" from the
 # device-kind path, so both spellings have to match.
 _TPU_DUAL_DEVICE_GENERATIONS = ("v7", "tpu7x")
 
@@ -1047,6 +1047,9 @@ class TpuPlatform(Platform):
     @classmethod
     def _get_tpu_topology(cls, world_size: int) -> str:
         """Return the torch_tpu-reported topology for the requested world size."""
+        # TODO: Drop the private `hardware` import once a topology query public
+        # API is available or when `_prepare_singlehost_tpu_env()` switches to
+        # `torch.tpu.distributed.set_tpu_launch_env(nproc_per_node=...)`.
         topology = hardware.get_tpu_topology(world_size)
         if topology is None:
             raise ValueError("No TPU devices found.")
@@ -1100,7 +1103,9 @@ class TpuPlatform(Platform):
 
     @classmethod
     def get_device_name(cls, device_id: int = 0) -> str:
-        return hardware.get_tpu_device_name()
+        from torch.tpu import get_device_name
+
+        return get_device_name() or ""
 
     @classmethod
     def fp8_dtype(cls) -> torch.dtype:
@@ -1248,12 +1253,12 @@ class TpuPlatform(Platform):
                 "nothing. Unset it; the fused expert-parallel MoE kernel is "
                 "USE_MOE_FUSED_EP_KERNEL=1."
             )
-        if "TPU_MOE_TOPK_WEIGHTS_FLOAT32" in os.environ:
-            raise ValueError(
-                "TPU_MOE_TOPK_WEIGHTS_FLOAT32 is no longer supported. Unset it "
-                "and pass --additional-config "
-                "'{\"tpu_moe_topk_weights_float32\": true}' instead."
-            )
+        for name in ("TPU_MOE_TOPK_WEIGHTS_FLOAT32", "TPU_MOE_PACKED_DISPATCH"):
+            if name in os.environ:
+                raise ValueError(
+                    f"{name} is no longer supported. Unset it. To enable it, "
+                    f"pass --additional-config '{{\"{name.lower()}\": true}}'."
+                )
         if "USE_TPU_PCP_MANAGER" in os.environ:
             raise ValueError(
                 "USE_TPU_PCP_MANAGER has been removed; PcpManager is now always "
@@ -1267,12 +1272,17 @@ class TpuPlatform(Platform):
         _validate_routing_moe_gmm_vmem_fraction(vllm_config)
         # Rejects non-bool MoE reference-parity values before any worker starts.
         get_moe_reference_parity(vllm_config)
-        # Likewise for non-bool in-graph RoPE, dense SP, or MoE scatter values.
+        # Likewise for non-bool in-graph RoPE, dense SP, SP prefill or MoE scatter
+        # values.
         rope_in_graph_flag.in_graph_enabled(vllm_config)
         for key in (
             additional_config_flags.DENSE_SEQUENCE_PARALLEL_KEY,
             additional_config_flags.FUSED_RMSNORM_FP8_KEY,
+            additional_config_flags.FUSED_GATED_MLP_FP8_KEY,
+            additional_config_flags.SEQUENCE_PARALLEL_PREFILL_KEY,
+            additional_config_flags.SEQUENCE_PARALLEL_VISION_KEY,
             additional_config_flags.MOE_REMOTE_SCATTER_KEY,
+            additional_config_flags.MOE_PACKED_DISPATCH_KEY,
             additional_config_flags.ATTN_BATCHED_RPA_KEY,
             additional_config_flags.EMIT_PLACEMENT_KEY,
             additional_config_flags.STAGE3_PARK_SEND_REGISTRATION_KEY,
@@ -1313,6 +1323,16 @@ class TpuPlatform(Platform):
                 "Pathways is not supported by vllm-torchtpu. "
                 "Unset VLLM_TPU_USING_PATHWAYS."
             )
+        cache_dtype = vllm_config.cache_config.cache_dtype
+        if isinstance(cache_dtype, str) and cache_dtype.lower().strip().startswith(
+            "turboquant_"
+        ):
+            from vllm_torchtpu.layers.adapter.turboquant_config import (
+                check_turboquant_sparse_mla_config,
+            )
+
+            check_turboquant_sparse_mla_config(vllm_config)
+
         parallel_config = vllm_config.parallel_config
         scheduler_config = vllm_config.scheduler_config
         # TPU's page geometry and block-size selection depend on layout while
@@ -1372,6 +1392,12 @@ class TpuPlatform(Platform):
                     "layout, which the head_dim==64 RPA kernel does not "
                     "implement. Use VLLM_KV_CACHE_LAYOUT=NHD for this model."
                 )
+        if model_features.current().batched_rpa_kv_page_runs:
+            _validate_kv_page_runs_config(
+                vllm_config,
+                batched_backend=issubclass(backend, PallasBatchedRPAAttentionBackend),
+                seq_along_lane=layout is VllmKVCacheLayout.LBHNC,
+            )
         kv_cache_layout = get_flashinfer_layout_string(layout)
         pcp_config = PcpStaticSupportValidator.validate_platform_config(
             vllm_config,
@@ -1498,6 +1524,8 @@ class TpuPlatform(Platform):
         if envs.TPU_MOE_SEQUENCE_PARALLEL:
             _configure_sequence_parallel_moe(vllm_config)
         _validate_dense_sequence_parallel(vllm_config)
+        _validate_sequence_parallel_prefill(vllm_config)
+        _validate_sequence_parallel_vision(vllm_config)
         _validate_moe_remote_scatter(vllm_config)
         _validate_attn_batched_rpa(vllm_config)
         # After the sequence-parallel filter, which can drop the largest size.
@@ -1984,13 +2012,28 @@ class TpuPlatform(Platform):
 
     @classmethod
     def register_custom_kv_cache_specs(cls, vllm_config: VllmConfig) -> None:
-        # Unconditional: the manager is only used for the specs the runner
-        # emits where it owns the GDN/KDA state slots (core/runner_slot_mamba.py).
+        # Unconditional: the managers are only used for the specs the runner
+        # emits where it owns the GDN/KDA state slots (core/runner_slot_mamba.py)
+        # or retains Mamba checkpoints (core/mamba_checkpoint_retention.py).
+        from vllm_torchtpu.core.mamba_checkpoint_retention import (
+            register_retained_checkpoint_mamba_spec,
+        )
         from vllm_torchtpu.core.runner_slot_mamba import (
             register_runner_slot_mamba_spec,
         )
 
         register_runner_slot_mamba_spec()
+        register_retained_checkpoint_mamba_spec()
+
+    @classmethod
+    def get_kv_cache_config_builder_cls(cls, vllm_config: VllmConfig) -> str:
+        # TODO(https://github.com/vllm-project/vllm/issues/54106): Remove once
+        # upstream vLLM supports configurable GCD uniform-page group sizing.
+        from vllm_torchtpu import model_features
+
+        if model_features.current().kv_cache_group_size_rule == "gcd":
+            return "vllm_torchtpu.runner.kv_group_size.TpuKVCacheConfigBuilder"
+        return super().get_kv_cache_config_builder_cls(vllm_config)
 
 
 def _get_exponential_token_paddings(
@@ -2190,9 +2233,8 @@ def _configure_sequence_parallel_moe(vllm_config: VllmConfig) -> None:
 
 def _validate_dense_sequence_parallel(vllm_config: VllmConfig) -> None:
     """Rejects server configs incompatible with `tpu_dense_sequence_parallel`."""
-    enabled = additional_config_flags.additional_config_bool(
-        vllm_config, additional_config_flags.DENSE_SEQUENCE_PARALLEL_KEY
-    )
+    key = additional_config_flags.DENSE_SEQUENCE_PARALLEL_KEY
+    enabled = additional_config_flags.additional_config_bool(vllm_config, key)
     additional_config_flags.dense_sp_hier_rs_mode(vllm_config)
     if not enabled:
         return
@@ -2206,15 +2248,74 @@ def _validate_dense_sequence_parallel(vllm_config: VllmConfig) -> None:
             model_type,
         )
         return
+    validate_tensor_sequence_parallel(vllm_config, key)
+
+
+def _validate_sequence_parallel_architecture(
+    vllm_config: VllmConfig, key: str, supported: tuple[str, ...]
+) -> bool:
+    """Whether `key` is on for a model, which must be one of `supported`; the
+    model's config hook (`models/qwen3_vl/config.py`) checks the rest."""
+    if not additional_config_flags.additional_config_bool(vllm_config, key):
+        return False
+    if vllm_config.model_config is None:
+        return False
+    architecture = vllm_config.model_config.architecture
+    if architecture not in supported:
+        raise NotImplementedError(
+            f"{key} supports the architectures {list(supported)}, got {architecture!r}."
+        )
+    return True
+
+
+def _validate_sequence_parallel_prefill(vllm_config: VllmConfig) -> None:
+    """Rejects `tpu_sequence_parallel_prefill` on other architectures and on
+    compile sizes it cannot serve."""
+    key = additional_config_flags.SEQUENCE_PARALLEL_PREFILL_KEY
+    if not _validate_sequence_parallel_architecture(
+        vllm_config,
+        key,
+        additional_config_flags.SEQUENCE_PARALLEL_PREFILL_ARCHITECTURES,
+    ):
+        return
+    from vllm_torchtpu.layers.adapter import dense_sequence_parallel
+
+    tp = vllm_config.parallel_config.tensor_parallel_size
+    sizes = [int(s) for s in vllm_config.compilation_config.compile_sizes or []]
+    served = [s for s in sizes if dense_sequence_parallel.use_sequence_parallel(s, tp)]
+    # The warmup ladder climbs the sizes and the last trace stays live, handed
+    # the other's buckets: that must be the sequence-parallel trace, which
+    # takes every input of the TP one.
+    if not served or any(s > min(served) for s in sizes if s not in served):
+        raise ValueError(
+            f"{key} needs every compile size from its smallest sequence-parallel "
+            f"one up to be a multiple of tensor_parallel_size={tp} with at least "
+            f"{dense_sequence_parallel.MIN_TOKENS_PER_RANK} tokens per rank; "
+            f"got {sizes}."
+        )
+
+
+def _validate_sequence_parallel_vision(vllm_config: VllmConfig) -> None:
+    """Rejects `tpu_sequence_parallel_vision` on other architectures."""
+    _validate_sequence_parallel_architecture(
+        vllm_config,
+        additional_config_flags.SEQUENCE_PARALLEL_VISION_KEY,
+        additional_config_flags.SEQUENCE_PARALLEL_VISION_ARCHITECTURES,
+    )
+
+
+def validate_tensor_sequence_parallel(vllm_config: VllmConfig, key: str) -> None:
+    """Rejects the parallel configs that sequence parallelism over the TP
+    group (`key`) does not support."""
     parallel_config = vllm_config.parallel_config
     if parallel_config.tensor_parallel_size <= 1:
         raise ValueError(
-            "tpu_dense_sequence_parallel requires tensor_parallel_size > 1, "
+            f"{key} requires tensor_parallel_size > 1, "
             f"got {parallel_config.tensor_parallel_size}."
         )
     if parallel_config.pipeline_parallel_size > 1:
         raise NotImplementedError(
-            "tpu_dense_sequence_parallel does not support pipeline "
+            f"{key} does not support pipeline "
             f"parallelism (pipeline_parallel_size="
             f"{parallel_config.pipeline_parallel_size})."
         )
@@ -2223,25 +2324,66 @@ def _validate_dense_sequence_parallel(vllm_config: VllmConfig) -> None:
         or parallel_config.decode_context_parallel_size > 1
     ):
         raise NotImplementedError(
-            "tpu_dense_sequence_parallel does not support context "
+            f"{key} does not support context "
             f"parallelism (prefill_context_parallel_size="
             f"{parallel_config.prefill_context_parallel_size}, "
             f"decode_context_parallel_size="
             f"{parallel_config.decode_context_parallel_size})."
         )
     if vllm_config.lora_config is not None:
-        raise NotImplementedError(
-            "tpu_dense_sequence_parallel does not support LoRA adapters."
-        )
+        raise NotImplementedError(f"{key} does not support LoRA adapters.")
     if (
         vllm_config.speculative_config is not None
         and vllm_config.speculative_config.method != "ngram"
     ):
         raise NotImplementedError(
-            "tpu_dense_sequence_parallel does not support speculative "
+            f"{key} does not support speculative "
             f"method {vllm_config.speculative_config.method!r} (only 'ngram', "
             "which uses no draft model or auxiliary hidden states, is "
             "compatible)."
+        )
+
+
+def _validate_kv_page_runs_config(
+    vllm_config: VllmConfig, *, batched_backend: bool, seq_along_lane: bool
+) -> None:
+    """Refuses the `batched_rpa_kv_page_runs` shared feature where the config
+    alone rules the page runs out. The KV cache manager probes each block
+    table and pool when it builds them, and each layer refuses what only it
+    knows (sliding window, KV sharing, head size).
+
+    `batched_backend`: the attention backend runs the batched RPA kernel;
+    `seq_along_lane`: the resolved KV cache layout is HND.
+    """
+    missing = []
+    if (
+        model_features.current().batched_rpa_kernel_module
+        == model_features.SharedFeatures.batched_rpa_kernel_module
+    ):
+        missing.append(
+            "a model directory's batched RPA kernel module whose kernel copies "
+            "the runs (shared feature batched_rpa_kernel_module)"
+        )
+    if not batched_backend:
+        missing.append("the batched RPA attention backend (--attention-backend CUSTOM)")
+    if not seq_along_lane:
+        missing.append("HND KV cache pages (VLLM_KV_CACHE_LAYOUT=HND)")
+    parallel_config = vllm_config.parallel_config
+    if (
+        parallel_config.prefill_context_parallel_size > 1
+        or parallel_config.decode_context_parallel_size > 1
+    ):
+        missing.append("no context parallelism, which gives each rank its own pages")
+    if vllm_config.model_config is not None and not unified_kv_layout_enabled(
+        vllm_config
+    ):
+        missing.append(
+            "the unified KV layout (TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=1), which "
+            "expands each manager block into consecutive kernel pages"
+        )
+    if missing:
+        raise NotImplementedError(
+            "The batched_rpa_kv_page_runs shared feature needs " + "; ".join(missing)
         )
 
 

@@ -6,7 +6,8 @@ the runner. The interface is in `src/vllm_torchtpu/runner/model_adapters.py`.
 It is off by default: with no registration, `select_model_adapter` returns
 `None` and every runner, KV cache and worker path is unchanged.
 
-No adapter is in this tree yet. The CPU tests in
+No adapter is in this tree yet; `models/qwen3_vl/hooks.py` registers bare
+hooks for its opt-in features. The CPU tests in
 `tests/runner/test_model_adapters.py` use stubs to run the runner branches.
 
 ## Registration
@@ -64,6 +65,7 @@ path unchanged. A model overrides only the hooks it needs, in its
 | Hook | Call site | Default | Limits |
 | --- | --- | --- | --- |
 | `on_load(runner)` | Last step of `load_model` (target, draft and samplers loaded). | No-op. | Runs on every rank. |
+| `profile_in_warmup(runner)` | `profile_run`, around the compile that sizes the KV cache. | `False`: the compile runs outside a `shape_variants.warmup()`, so a token-count branch takes its small-bucket side. | `True` for a model whose largest bucket serves on a branch that needs more HBM. |
 | `before_capture(runner)` | Start of `capture_model`, once the token buckets are final, before the stock precompile. | No-op. | Also runs with `enforce_eager`. |
 | `after_warmup(runner)` | End of `capture_model`; every later step serves real requests. | No-op. | Also runs with `enforce_eager`. |
 | `try_forward(runner, inputs)` | Start of `forward_model`, with its arguments as `ForwardInputs`. | `None`: the stock model forward. | A result `(hidden_states, aux_hidden_states)` replaces the forward, so it must have the stock shapes and layout. |
@@ -71,8 +73,9 @@ path unchanged. A model overrides only the hooks it needs, in its
 | `sample_verify_chunk(runner, chunk)` | Top of `_sample_spec_verify_chunk`, with its arguments as `VerifyChunk`. | `None`: the stock rejection sampler. | A result is the chunk's `[num_reqs, 1 + K]` selected tokens. When `chunk.mamba_indices` is set (the verify loop of `sample_tokens`), a result may instead be `(tokens, read_offsets)`, when the model's verify program also wrote the chunk's post-verify mamba read offsets: `sample_tokens` then uses these offsets and skips its own read-offset update (`_update_mamba_slot_read_offsets`). A model that samples a non-greedy chunk itself takes the runner's sampling parameters and random draws, in the runner's order, from `runner/spec_verify_inputs.py` (`verify_inputs`; `warm_verify_inputs` for its `precompile`), so its tokens match the stock verify for the same seed. |
 | `verify_logits(runner, scheduler_output, hidden_states, logits_indices, md=None, cur_start_idx=0, cur_end_idx=0)` | `execute_model`, for each spec-verify chunk, with the chunk's spec-decode metadata `md` and its input-batch rows `[cur_start_idx, cur_end_idx)`. | `None`: the stock logits. | Not called for top-tokens or distributed-sampling chunks, nor in a step where a request asks for logprobs (`gather_logprobs` reads the stock logits). A result that is not stock logits needs a `sample_verify_chunk` that reads it. Under data-parallel lockstep, an idle engine's `_dummy_run` issues `compute_selected_logits` for the step, so a result must come from the same TP collective as `compute_selected_logits`, or the busy and idle engines wait on different collectives. |
 | `precompile(runner)` | `capture_model`, after the stock spec-decode precompiles (after the stock passes without an async drafter), inside `_precompile_timed` (no_grad). | No-op. | Not called with `enforce_eager`. Runs after the KV cache is sized: programs warmed here keep HBM that the KV budget does not subtract, so measure HBM after `capture_model` when a model adds programs here. |
-| `warmup_failure_is_fatal(runner, exc, *, will_retry=False)` | The spec-decode real warmup (`_warmup_spec_decode`), when a synthetic step raises: one request (`_warmup_one_spec_request`) or a batched decode/mixed step (`_warmup_spec_batch`). | `False`: the failure is logged and that warmup is skipped. | `True` re-raises after the synthetic requests are torn down. `will_retry` is `True` on a one-request warmup's first attempt, which is retried once. Never called when the spec warmup does not run (`SPEC_WARMUP=0`, `enforce_eager`, no async drafter, a non-empty batch) or for a request size the KV cache has too few blocks for. |
+| `warmup_failure_is_fatal(runner, exc, *, will_retry=False)` | The spec-decode real warmup (`_warmup_spec_decode`), when a synthetic step raises: one request (`spec_warmup.warmup_one_spec_request`) or a batched decode/mixed step (`spec_warmup.warmup_spec_batch`). | `False`: the failure is logged and that warmup is skipped. | `True` re-raises after the synthetic requests are torn down. `will_retry` is `True` on a one-request warmup's first attempt, which is retried once. Never called when the spec warmup does not run (`SPEC_WARMUP=0`, `enforce_eager`, no async drafter, a non-empty batch) or for a request size the KV cache has too few blocks for. |
 | `skip_verify_precompile(runner)` | `capture_model` with an async drafter, before the stock rejection-sampler verify warm-up. | `False`: the stock verify warm-up runs. | A predicate only: `True` skips the stock verify warm-up, and the model warms the verify programs its steps run in `precompile`. The top-tokens verify warm-up runs whenever `_greedy_head_owner` is set, whatever the hook returns. |
+| `get_model_all_reduce(runner)` | `load_model`, once the model and its drafter are loaded (`_install_model_all_reduce`). | `None`: vLLM's all-reduce. | A result is a `tpu_communicator.ModelAllReduce`: every rank's `setup` must accept it, else no rank installs it. The hook must give the same answer on every rank. The TPU compile cache key includes the installed class. |
 
 ## Model-owned KV caches (`TpuOwnedKVCache`)
 
@@ -120,9 +123,11 @@ unless `supports_pipeline_parallel = True`.
   `tests/runner/test_model_hooks.py` covers the registration checks, `setup`,
   a bare `ModelHooks` result and each hook point at its call site (for
   `warmup_failure_is_fatal`, a registered override at
-  `_warmup_one_spec_request`). `tests/runner/test_tpu_runner.py` covers
+  `spec_warmup.warmup_one_spec_request`). `tests/distributed/test_tpu_communicator.py`
+  covers `get_model_all_reduce` at its call site and the install of its
+  result. `tests/runner/test_tpu_runner.py` covers
   `warmup_failure_is_fatal` at its other call sites: the batched step
-  (`_warmup_spec_batch`) and the retry in `_warmup_spec_decode`.
+  (`spec_warmup.warmup_spec_batch`) and the retry in `_warmup_spec_decode`.
   `tests/runner/test_kv_save_nan_check.py` runs `execute_model` through the
   adapter path over two chunks, and `tests/worker/test_tpu_worker.py` covers
   the adapter KV budget.

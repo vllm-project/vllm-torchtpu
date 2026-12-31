@@ -22,7 +22,7 @@ import pytest
 import torch
 from vllm.v1.kv_cache_interface import FullAttentionSpec
 
-from vllm_torchtpu.runner import model_adapters, tpu_runner
+from vllm_torchtpu.runner import model_adapters, spec_warmup, tpu_runner
 from vllm_torchtpu.runner.model_adapters import (
     NO_HOOKS,
     ModelHooks,
@@ -82,6 +82,7 @@ def test_defaults_are_no_ops():
     assert hooks.sample_verify_chunk(runner, MagicMock()) is None
     assert hooks.verify_logits(runner, None, torch.zeros(1), torch.zeros(1)) is None
     assert hooks.precompile(runner) is None
+    assert hooks.get_model_all_reduce(runner) is None
     exc = RuntimeError()
     assert hooks.warmup_failure_is_fatal(runner, exc) is False
     assert hooks.warmup_failure_is_fatal(runner, exc, will_retry=True) is False
@@ -186,7 +187,7 @@ def test_registered_warmup_failure_hook_runs_at_its_call_site(
     monkeypatch, error, fatal
 ):
     """An override registered through `register_model_adapter` and selected
-    by `load_model` decides whether `_warmup_one_spec_request` re-raises."""
+    by `load_model` decides whether `spec_warmup.warmup_one_spec_request` re-raises."""
     hooks = _select(_FatalWarmup, monkeypatch).model_hooks
     assert isinstance(hooks, _FatalWarmup)
     cleaned = []
@@ -211,9 +212,9 @@ def test_registered_warmup_failure_hook_runs_at_its_call_site(
     )
     if fatal:
         with pytest.raises(error):
-            TPUModelRunner._warmup_one_spec_request(runner, 256, idx=0)
+            spec_warmup.warmup_one_spec_request(runner, 256, idx=0)
     else:
-        assert not TPUModelRunner._warmup_one_spec_request(runner, 256, idx=0)
+        assert not spec_warmup.warmup_one_spec_request(runner, 256, idx=0)
     assert hooks.seen == [(error, False)]
     assert len(cleaned) == 1  # torn down either way
 
@@ -297,6 +298,7 @@ def test_capture_model_runs_precompile_under_no_grad(monkeypatch, async_drafter)
         _mtp_prefill_only=False,
         _is_async_drafter=async_drafter,
         _async_drafter=NS(precompile=step("drafter")),
+        _candidate_head=None,
         _adaptive_verification=None,
         _warmup_spec_decode=step("warmup_spec_decode"),
     )
@@ -634,6 +636,7 @@ def test_load_model_ends_with_on_load(monkeypatch, tmp_path, counting):
         drafter=None,
         _pp_is_last=True,
         _is_async_drafter=False,
+        _two_slot_ckpts=False,
         _resolve_bf16_moe_skip_policy=lambda: None,
         _prompt_logprobs_unsupported_reason=lambda: None,
         _resolve_static_pooler=lambda: events.append("pooler"),

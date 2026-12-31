@@ -34,6 +34,7 @@ from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import (
 )
 from vllm_torchtpu.models.qwen4_exp.experimental.runner.steps import RunnerSteps
 from vllm_torchtpu.models.qwen4_exp.experimental.spec_decode import eagle3
+from vllm_torchtpu.runner import spec_warmup
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
 
@@ -94,13 +95,16 @@ def test_warmup_reraises_mk_failure(fallback, exc):
     r = _runner(exc)
     for quiet in (True, False):
         with pytest.raises(type(exc)):
-            r._warmup_one_spec_request(8, 0, quiet=quiet)
+            spec_warmup.warmup_one_spec_request(r, 8, 0, quiet=quiet)
     assert len(r.cleaned) == 2  # the request is still torn down
 
 
 def test_warmup_mk_failure_continues_with_fallback(fallback):
     fallback(True)
-    assert _runner(MegakernelSetupError("mk"))._warmup_one_spec_request(8, 0) is False
+    assert (
+        spec_warmup.warmup_one_spec_request(_runner(MegakernelSetupError("mk")), 8, 0)
+        is False
+    )
 
 
 def test_fallback_is_decided_by_the_warmup_not_by_mk_program(fallback):
@@ -115,9 +119,12 @@ def test_fallback_is_decided_by_the_warmup_not_by_mk_program(fallback):
     assert info.value.__cause__ is err
     r = _runner(err)
     r.execute_model = wrapped
-    assert r._warmup_one_spec_request(8, 0) is False
+    assert spec_warmup.warmup_one_spec_request(r, 8, 0) is False
     assert len(r.cleaned) == 1
 
 
 def test_warmup_other_failures_still_continue(fallback):
-    assert _runner(RuntimeError("symint"))._warmup_one_spec_request(8, 0) is False
+    assert (
+        spec_warmup.warmup_one_spec_request(_runner(RuntimeError("symint")), 8, 0)
+        is False
+    )
