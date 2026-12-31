@@ -14,6 +14,7 @@
 """Async spec-decode shared feature spec_tail_compiled (default off == main)."""
 
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
@@ -60,11 +61,18 @@ def _bind(runner, *names):
     return runner
 
 
-def _assemble(monkeypatch, enabled: bool, bucketed: bool = False):
+def _assemble(
+    monkeypatch,
+    enabled: bool,
+    bucketed: bool = False,
+    *,
+    source_rows: int = 4,
+):
     _features(monkeypatch, spec_tail_compiled=enabled)
     runner = SimpleNamespace(
         drafter=_BucketedDrafter() if bucketed else _ExactDrafter(),
         max_num_reqs=4,
+        _async_spec_source_rows=lambda: source_rows,
         speculative_config=SimpleNamespace(num_speculative_tokens=K),
         _adaptive_verification=None,
         _drafts_per_chunk=TPUModelRunner._drafts_per_chunk,
@@ -110,21 +118,124 @@ def test_spec_tail_matches_per_chunk_assembly(monkeypatch, bucketed):
     assert drafts == t_drafts == {0: 2, 1: 2}
 
 
-@pytest.mark.parametrize("drafter, prefill_only", [(False, False), (True, True)])
-def test_precompile_spec_tail_skips_workers_that_do_not_verify(drafter, prefill_only):
+def test_spec_tail_pads_to_async_spec_source_rows(monkeypatch):
+    """When chunk padding makes _async_spec_source_rows() exceed max_num_reqs,
+    the compiled tail pads to _async_spec_source_rows() * (1 + K)."""
+    t_chunks, _, _, _ = _assemble(monkeypatch, True, source_rows=6)
+    assert t_chunks[0].shape[0] == 6 * (1 + K)
+
+
+@pytest.mark.parametrize("case", ["two_chunks", "adaptive_verification"])
+def test_spec_tail_falls_back_to_per_chunk_assembly(monkeypatch, case):
+    """Multi-chunk steps and adaptive-verification steps must fall back from
+    assemble_spec_tail to per-chunk assembly and match spec_tail_compiled=False."""
+
+    def run(enabled: bool):
+        _features(monkeypatch, spec_tail_compiled=enabled)
+        adaptive = (
+            SimpleNamespace(step_trimmed={"r0": 1})
+            if case == "adaptive_verification"
+            else None
+        )
+        runner = SimpleNamespace(
+            drafter=_ExactDrafter(),
+            max_num_reqs=4,
+            _async_spec_source_rows=lambda: 4,
+            speculative_config=SimpleNamespace(num_speculative_tokens=K),
+            _adaptive_verification=adaptive,
+            input_batch=SimpleNamespace(req_ids=["r0", "r1", "r2"]),
+            device=torch.device("cpu"),
+            _free_h2d_sources={},
+            _registered_h2d_sources=set(),
+            _unfenced_h2d_sources=[],
+            _drafts_per_chunk=TPUModelRunner._drafts_per_chunk,
+        )
+        _bind(runner, "_assemble_async_spec_substitution", "_scheduled_draft_counts")
+        nt0 = torch.tensor(
+            [
+                [5, 6, 7],
+                [8, 9, INVALID_TOKEN_ID],
+                [INVALID_TOKEN_ID] * 3,
+                [INVALID_TOKEN_ID] * 3,
+            ]
+        )
+        md0 = SimpleNamespace(
+            draft_lengths=torch.tensor([1, 2, 0, 0], dtype=torch.int32),
+            draft_lengths_cpu=np.array([1, 2], dtype=np.int32),
+        )
+        if case == "two_chunks":
+            nt1 = torch.tensor([[10], [INVALID_TOKEN_ID]], dtype=torch.int32)
+            drafts = torch.tensor([[11, 12], [13, 14], [15, 16]])
+            state = SimpleNamespace(
+                num_reqs_list=[2, 1], spec_decode_metadata_list=[md0, None]
+            )
+            next_tokens = [nt0, nt1]
+        else:
+            drafts = torch.tensor([[11, 12], [13, 14]])
+            state = SimpleNamespace(num_reqs_list=[2], spec_decode_metadata_list=[md0])
+            next_tokens = [nt0]
+        assert (
+            spec_step_glue.assemble_spec_tail(runner, drafts, next_tokens, state)
+            is None
+        )
+        return runner._assemble_async_spec_substitution(drafts, next_tokens, state)
+
+    off = run(False)
+    on = run(True)
+    assert len(on[0]) == len(off[0])
+    for a, b in zip(on[0], off[0]):
+        assert torch.equal(a, b)
+    assert on[1] == off[1]
+    assert torch.equal(on[2], off[2])
+    assert on[3] == off[3]
+
+
+@pytest.mark.parametrize(
+    "drafter, prefill_only, adaptive_verification",
+    [(False, False, None), (True, True, None), (True, False, object())],
+)
+def test_precompile_spec_tail_skips_workers_that_do_not_verify(
+    drafter, prefill_only, adaptive_verification
+):
     """A pipeline stage before the last keeps speculative_config but never
-    drafts (`_is_async_drafter` False), and a prefill-only MTP worker drafts
-    but never takes a decode or verify step: neither compiles a tail
-    program."""
+    drafts (`_is_async_drafter` False), a prefill-only MTP worker drafts but
+    never takes a decode or verify step, and an adaptive-verification worker
+    always falls back to per-chunk assembly: none compiles a tail program."""
     runner = SimpleNamespace(
         device=SimpleNamespace(type="tpu"),
         speculative_config=SimpleNamespace(num_speculative_tokens=K),
         scheduler_config=SimpleNamespace(async_scheduling=True),
         _is_async_drafter=drafter,
         _mtp_prefill_only=prefill_only,
+        _adaptive_verification=adaptive_verification,
     )
     # Would raise AttributeError (no max_num_reqs) past the gate.
     spec_step_glue.precompile_spec_tail(runner)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_capture_model_precompiles_spec_tail(monkeypatch, enabled):
+    """capture_model calls spec_step_glue.precompile_spec_tail iff
+    spec_tail_compiled is enabled."""
+    _features(monkeypatch, spec_tail_compiled=enabled)
+    monkeypatch.setattr(
+        tpu_runner, "maybe_create_mm_encoder_manager", lambda *_args: None
+    )
+    called = []
+    monkeypatch.setattr(
+        spec_step_glue, "precompile_spec_tail", lambda r: called.append(r)
+    )
+    runner = MagicMock(spec=TPUModelRunner)
+    runner.parallel_config = SimpleNamespace(pipeline_parallel_size=1)
+    runner.enforce_eager = False
+    runner.lora_config = None
+    runner.vllm_config = runner.device = runner.model = None
+    runner._mtp_prefill_only = False
+    runner._is_async_drafter = False
+    runner._megakernel = None
+    runner.model_adapter = None
+    TPUModelRunner.capture_model(runner)
+    assert called == ([runner] if enabled else [])
 
 
 def _dynamo_graphs() -> int:
@@ -150,6 +261,7 @@ def _warmup_runner(max_num_reqs: int = 4):
         # Exact-count drafts (Eagle3 / MTP): `[num_reqs, K]` int32.
         drafter=_ExactDrafter(),
         max_num_reqs=max_num_reqs,
+        _async_spec_source_rows=lambda: max_num_reqs,
         num_tokens_paddings=[4, 8, 16],
         check_recompilation=False,
         enforce_eager=False,

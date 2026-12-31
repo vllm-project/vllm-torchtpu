@@ -66,6 +66,14 @@ def _bucketed_drafter(runner: TPUModelRunner) -> DFlashProposer | None:
     return None
 
 
+def _spec_tail_bound(runner: TPUModelRunner) -> int:
+    """Async-spec source length `_park_async_spec_source` pads to."""
+    assert runner.speculative_config is not None
+    return runner._async_spec_source_rows() * (
+        1 + runner.speculative_config.num_speculative_tokens
+    )
+
+
 spec_tail_compiled = static_shape_args_owned(tpu_compile(spec_tail))
 
 
@@ -98,7 +106,7 @@ def assemble_spec_tail(
     nt_chunk = next_tokens_per_chunk[0]
     num_reqs = state.num_reqs_list[0]
     on_tpu = nt_chunk.device.type == "tpu"
-    bound = runner.max_num_reqs * (1 + runner.speculative_config.num_speculative_tokens)
+    bound = _spec_tail_bound(runner)
     spec_tail_fn = spec_tail_compiled if on_tpu else spec_tail
     # One chunk: pass the drafter's tensor itself, the base tensor that
     # `precompile_spec_tail` warms. An exact-count drafter returns exactly
@@ -137,10 +145,11 @@ def precompile_spec_tail(runner: TPUModelRunner) -> None:
         and runner.scheduler_config.async_scheduling
         and runner._is_async_drafter
         and not runner._mtp_prefill_only
+        and runner._adaptive_verification is None
     ):
         return
     k = runner.speculative_config.num_speculative_tokens
-    bound = runner.max_num_reqs * (1 + k)
+    bound = _spec_tail_bound(runner)
     drafter = _bucketed_drafter(runner)
     with runner._precompile_timed("async-spec substitution tail"):
         for num_reqs in range(1, runner.max_num_reqs + 1):
