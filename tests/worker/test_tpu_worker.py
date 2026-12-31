@@ -1831,12 +1831,18 @@ def _check_engine_patches(stage: patch_registry.Stage):
     assert _PARENT_MARKER not in patch_registry._applied
     # Engine-core-only patches (e.g. opt-in wait-overlap hooks) do not run at
     # worker_init; require only engine_core patches registered for this stage.
+    # Feature-gated patches that defer (return False) while off stay out of
+    # _applied until a model directory turns them on.
+    deferred_when_off = {
+        "vllm_torchtpu.core.compact_prompt_tokens:install_compact_prompt_tokens",
+    }
     expected = {
         p.target
         for p in patch_registry.PATCHES
         if "engine_core" in p.stages and stage in p.stages
-    }
+    } - deferred_when_off
     assert expected <= patch_registry._applied
+    assert deferred_when_off.isdisjoint(patch_registry._applied)
     assert (
         core.resolve_kv_cache_block_sizes is kv_cache_utils.resolve_kv_cache_block_sizes
     )
