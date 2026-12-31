@@ -5554,10 +5554,10 @@ class TPUModelRunner(GPUModelRunner):
                 target_ids = np.zeros((padded, 1), dtype=np.int64)
                 target_ids[:n, 0] = targets[lo : lo + n]
                 logits = self.compute_selected_logits(
-                    hidden_states, torch.from_numpy(indices).to(self.device)
+                    hidden_states, stage_h2d_upload(self, torch.from_numpy(indices))
                 )
                 tensors = self.gather_logprobs(
-                    logits, torch.from_numpy(target_ids).to(self.device)
+                    logits, stage_h2d_upload(self, torch.from_numpy(target_ids))
                 )
                 chunk.slices.append((tensors, n))
                 num_calls += 1
