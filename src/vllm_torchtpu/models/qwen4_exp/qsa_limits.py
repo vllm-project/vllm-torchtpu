@@ -34,4 +34,9 @@ def dense_max_model_len(config: Qwen4ExpTextConfig) -> int:
         raise ValueError(
             "Qwen4Exp config requires indexer_compress_ratio and indexer_budget."
         )
+    if ratio <= 0 or budget < 0:
+        raise ValueError(
+            "Qwen4Exp QSA requires indexer_compress_ratio > 0 and "
+            f"indexer_budget >= 0, got ratio={ratio}, budget={budget}."
+        )
     return (budget // ratio + 1) * ratio - 1

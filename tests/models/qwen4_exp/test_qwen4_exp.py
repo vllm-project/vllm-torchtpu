@@ -73,6 +73,7 @@ from vllm_torchtpu.gdn_pool_layout import QWEN_GDN_ARCHITECTURES
 from vllm_torchtpu.kv_cache_materializer import layer_to_pool_index
 from vllm_torchtpu.layers import register_layers
 from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8Config
+from vllm_torchtpu.models.qwen4_exp import config as qwen4_config
 from vllm_torchtpu.models.qwen4_exp import model as qwen4_model
 from vllm_torchtpu.models.qwen4_exp import mtp as qwen4_mtp
 from vllm_torchtpu.models.qwen4_exp.config import TPUQwen4ExpConfig
@@ -685,8 +686,45 @@ def test_config_accepts_sparse_qsa_attention_only_without_the_unified_pool(
         ({"kv_connector": "TPUConnector"}, _SPARSE_LEN, True),
         ({"kv_connector": "TPURaidenOffloadingConnector"}, _SPARSE_LEN, True),
         ({"kv_offloading_size": 1.0}, _SPARSE_LEN, True),
+        (
+            {
+                "kv_transfer_config": SimpleNamespace(
+                    kv_connector="TPUMultiConnector",
+                    kv_connector_extra_config={
+                        "connectors": [
+                            {"kv_connector": "DecodeBenchConnector"},
+                            {"kv_connector": "TPURaidenConnector"},
+                        ]
+                    },
+                )
+            },
+            _SPARSE_LEN,
+            True,
+        ),
+        # Empty connector name means no connector is active.
+        (
+            {
+                "kv_transfer_config": SimpleNamespace(
+                    kv_connector="", kv_connector_extra_config={}
+                )
+            },
+            _SPARSE_LEN,
+            False,
+        ),
         # DecodeBench serves synthetic KV, so its outputs are not meaningful.
         ({"kv_connector": "DecodeBenchConnector"}, _SPARSE_LEN, False),
+        (
+            {
+                "kv_transfer_config": SimpleNamespace(
+                    kv_connector="TPUMultiConnector",
+                    kv_connector_extra_config={
+                        "connectors": [{"kv_connector": "DecodeBenchConnector"}]
+                    },
+                )
+            },
+            _SPARSE_LEN,
+            False,
+        ),
         ({"kv_connector": "TPUConnector"}, _DENSE_LEN, False),
         ({"kv_offloading_size": 1.0}, _DENSE_LEN, False),
     ],
@@ -694,7 +732,10 @@ def test_config_accepts_sparse_qsa_attention_only_without_the_unified_pool(
         "sparse_transfer",
         "sparse_offload",
         "sparse_offloading_size",
+        "sparse_multi_mixed",
+        "sparse_empty_connector",
         "sparse_decode_bench",
+        "sparse_multi_decode_bench_only",
         "dense_transfer",
         "dense_offloading_size",
     ],
@@ -713,6 +754,35 @@ def test_config_rejects_kv_connectors_with_sparse_qsa(
         return
     with pytest.raises(NotImplementedError, match="KV transfer and offload"):
         TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
+
+
+def test_config_warns_for_decode_bench_only_when_accepted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DecodeBench warning logs when accepted, never before MTP rejects it."""
+    seen: list[str] = []
+    monkeypatch.setattr(qwen4_config.logger, "warning_once", seen.append)
+    # MTP rejects kv_transfer_config before the sparse-QSA warning runs.
+    mtp_cfg = _vllm_config_for_checks(
+        _text_config(**{**_QSA, **_MTP_HEAD}),
+        max_model_len=_SPARSE_LEN,
+        speculative_config=_mtp_spec_config(),
+        kv_connector="DecodeBenchConnector",
+    )
+    with pytest.raises(NotImplementedError, match="KV transfer"):
+        TPUQwen4ExpConfig.verify_and_update_config(mtp_cfg)
+    assert seen == []
+
+    # Without MTP, DecodeBench is accepted with a synthetic-output warning.
+    sparse_cfg = _vllm_config_for_checks(
+        _text_config(**_QSA),
+        max_model_len=_SPARSE_LEN,
+        kv_connector="DecodeBenchConnector",
+    )
+    TPUQwen4ExpConfig.verify_and_update_config(sparse_cfg)
+    assert len(seen) == 1
+    assert "DecodeBenchConnector" in seen[0]
+    assert "zeroed" in seen[0]
 
 
 # ---------------------------------------------------------------------------

@@ -32,10 +32,10 @@ DECODE_BENCH_CONNECTOR_NAME = "DecodeBenchConnector"
 
 def is_decode_bench_connector(kv_transfer_config: Any) -> bool:
     """Whether `kv_transfer_config` names only `DecodeBenchConnector`."""
-    return (
-        kv_transfer_config is not None
-        and kv_transfer_config.kv_connector == DECODE_BENCH_CONNECTOR_NAME
-    )
+    if kv_transfer_config is None:
+        return False
+    names = kv_connector_names(kv_transfer_config)
+    return bool(names) and all(name == DECODE_BENCH_CONNECTOR_NAME for name in names)
 
 
 def has_external_kv_connector(kv_transfer_config: Any) -> bool:
@@ -44,8 +44,11 @@ def has_external_kv_connector(kv_transfer_config: Any) -> bool:
     `DecodeBenchConnector` fills local KV buffers with synthetic data instead
     of transferring or offloading blocks, so it returns False.
     """
-    return kv_transfer_config is not None and not is_decode_bench_connector(
-        kv_transfer_config
+    if kv_transfer_config is None:
+        return False
+    return any(
+        name != DECODE_BENCH_CONNECTOR_NAME
+        for name in kv_connector_names(kv_transfer_config)
     )
 
 

@@ -94,6 +94,12 @@ class QsaSideCacheOwner(Protocol):
         """Binds the given cache tensors; ``None`` keeps the current one."""
         ...
 
+    def unbind_side_caches(
+        self, *, index_pool: bool = False, raw_ring: bool = False
+    ) -> None:
+        """Resets the requested side-cache tensor(s) to their unbound state."""
+        ...
+
 
 def qsa_side_caches(runner: Any) -> QsaSideCaches | None:
     """`runner._qsa_side_caches`: None for a model without sparse QSA layers,
@@ -123,6 +129,13 @@ def kv_pool_budget(
         num_blocks * (main_block_bytes + index_block_bytes) + raw_ring_bytes
             <= available
     """
+    if main_block_bytes <= 0:
+        raise ValueError(f"main_block_bytes must be positive, got {main_block_bytes}.")
+    if index_block_bytes < 0 or raw_ring_bytes < 0:
+        raise ValueError(
+            "QSA side-cache byte sizes must be non-negative, got "
+            f"index_block_bytes={index_block_bytes}, raw_ring_bytes={raw_ring_bytes}."
+        )
     if available <= raw_ring_bytes:
         raise ValueError(
             f"The QSA raw-key rings take {raw_ring_bytes} bytes, which leaves "
@@ -237,9 +250,14 @@ def _main_pool(
     kv_caches: Mapping[str, LayerKVCache], owner: QsaSideCacheOwner
 ) -> torch.Tensor:
     """The KV pool of the attention layer that ``owner`` indexes."""
-    main_pool = kv_caches[owner.main_attn_layer_name]
+    layer_name = owner.main_attn_layer_name
+    if layer_name not in kv_caches:
+        raise ValueError(
+            f"Sparse QSA layer {layer_name!r} has no bound KV pool in kv_caches."
+        )
+    main_pool = kv_caches[layer_name]
     assert isinstance(main_pool, torch.Tensor), (
-        f"{owner.main_attn_layer_name} must have a single-tensor KV pool"
+        f"{layer_name} must have a single-tensor KV pool"
     )
     return main_pool
 
@@ -311,28 +329,100 @@ class QsaSideCaches:
             self._slots.max_num_reqs, self._num_speculative_tokens
         )
 
+    def _prepare_raw_rings(self, device: torch.device) -> list[torch.Tensor]:
+        """Validate all raw-ring specs and allocate zeroed rings without mutating."""
+        specs = [self.raw_ring_spec(owner) for owner in self.owners]
+        return [
+            torch.zeros(shape, dtype=dtype, device=device) for shape, dtype in specs
+        ]
+
+    def _prepare_index_pools(
+        self, kv_caches: Mapping[str, LayerKVCache], device: torch.device
+    ) -> list[torch.Tensor]:
+        """Validate all index-pool specs and allocate zeroed pools without mutating."""
+        specs = [
+            owner.index_pool_spec(tuple(_main_pool(kv_caches, owner).shape))
+            for owner in self.owners
+        ]
+        return [
+            torch.zeros(shape, dtype=dtype, device=device) for shape, dtype in specs
+        ]
+
+    def _bind_owners(
+        self,
+        *,
+        index_pools: list[torch.Tensor] | None = None,
+        raw_rings: list[torch.Tensor] | None = None,
+    ) -> None:
+        """Bind all owners atomically, restoring prior state if any bind fails."""
+        prev_pools = (
+            self.index_pools if len(self.index_pools) == len(self.owners) else None
+        )
+        prev_rings = self.raw_rings if len(self.raw_rings) == len(self.owners) else None
+        bound = 0
+        try:
+            for idx, owner in enumerate(self.owners):
+                owner.bind_side_caches(
+                    index_pool=None if index_pools is None else index_pools[idx],
+                    raw_ring=None if raw_rings is None else raw_rings[idx],
+                )
+                bound += 1
+        except Exception:
+            for idx in range(bound):
+                owner = self.owners[idx]
+                restore_pool = (
+                    prev_pools[idx]
+                    if index_pools is not None and prev_pools is not None
+                    else None
+                )
+                restore_ring = (
+                    prev_rings[idx]
+                    if raw_rings is not None and prev_rings is not None
+                    else None
+                )
+                if restore_pool is not None or restore_ring is not None:
+                    owner.bind_side_caches(
+                        index_pool=restore_pool, raw_ring=restore_ring
+                    )
+                clear_pool = index_pools is not None and prev_pools is None
+                clear_ring = raw_rings is not None and prev_rings is None
+                if clear_pool or clear_ring:
+                    owner.unbind_side_caches(index_pool=clear_pool, raw_ring=clear_ring)
+            raise
+
+    @staticmethod
+    def _log_raw_rings(raw_rings: Sequence[torch.Tensor]) -> None:
+        if raw_rings:
+            logger.info(
+                "QSA raw-key rings: %d layers, shape %s, %d bytes in total",
+                len(raw_rings),
+                tuple(raw_rings[0].shape),
+                sum(ring.nbytes for ring in raw_rings),
+            )
+
+    @staticmethod
+    def _log_index_pools(index_pools: Sequence[torch.Tensor]) -> None:
+        if index_pools:
+            logger.info(
+                "QSA index pools: %d layers, shape %s, %d bytes in total",
+                len(index_pools),
+                tuple(index_pools[0].shape),
+                sum(pool.nbytes for pool in index_pools),
+            )
+
     def allocate_raw_rings(self, device: torch.device, *, sync: bool = True) -> None:
         """Allocates a zeroed raw-key ring per layer and binds it.
 
         Must run before the first compiled forward that sees a bound KV pool.
         """
-        self.raw_rings = []
-        for owner in self.owners:
-            shape, dtype = self.raw_ring_spec(owner)
-            raw_ring = torch.zeros(shape, dtype=dtype, device=device)
-            self.raw_rings.append(raw_ring)
-            owner.bind_side_caches(raw_ring=raw_ring)
-        if sync and self.raw_rings:
+        new_raw_rings = self._prepare_raw_rings(device)
+        if sync and new_raw_rings:
             # Flush the zero-fill: PJRT only donates quiescent buffers, and a
             # pending write would make the QSA op copy the ring instead.
-            synchronize_tensors(self.raw_rings)
-        if self.raw_rings:
-            logger.info(
-                "QSA raw-key rings: %d layers, shape %s, %d bytes in total",
-                len(self.raw_rings),
-                tuple(self.raw_rings[0].shape),
-                sum(ring.nbytes for ring in self.raw_rings),
-            )
+            synchronize_tensors(new_raw_rings)
+        self._bind_owners(raw_rings=new_raw_rings)
+        self.raw_rings = new_raw_rings
+        self._log_raw_rings(new_raw_rings)
 
     def raw_ring_bytes(self) -> int:
         """Bytes of all raw-key rings. They do not grow with the KV pool."""
@@ -344,10 +434,18 @@ class QsaSideCaches:
 
     def index_block_bytes(self, block_sizes: Mapping[str, int]) -> int:
         """Index-pool bytes one scheduler block takes, summed over the layers."""
-        return sum(
-            owner.index_bytes_per_block(block_sizes[owner.main_attn_layer_name])
-            for owner in self.owners
-        )
+        total = 0
+        for owner in self.owners:
+            layer_name = owner.main_attn_layer_name
+            block_size = block_sizes.get(layer_name)
+            if block_size is None:
+                raise ValueError(
+                    f"Sparse QSA layer {layer_name!r} is missing from the KV "
+                    "cache block plan (shared KV cache layers are not supported "
+                    "for sparse QSA)."
+                )
+            total += owner.index_bytes_per_block(block_size)
+        return total
 
     def allocate_index_pools(
         self,
@@ -361,33 +459,28 @@ class QsaSideCaches:
         ``kv_caches`` maps a layer name to the KV pool about to be bound to it.
         Must run before the first compiled forward that sees a bound KV pool.
         """
-        self.index_pools = []
-        for owner in self.owners:
-            main_pool = _main_pool(kv_caches, owner)
-            shape, dtype = owner.index_pool_spec(tuple(main_pool.shape))
-            index_pool = torch.zeros(shape, dtype=dtype, device=device)
-            self.index_pools.append(index_pool)
-            owner.bind_side_caches(index_pool=index_pool)
-        if sync and self.index_pools:
+        new_index_pools = self._prepare_index_pools(kv_caches, device)
+        if sync and new_index_pools:
             # Flush the zero-fill, as for the raw-key rings.
-            synchronize_tensors(self.index_pools)
-        if self.index_pools:
-            logger.info(
-                "QSA index pools: %d layers, shape %s, %d bytes in total",
-                len(self.index_pools),
-                tuple(self.index_pools[0].shape),
-                sum(pool.nbytes for pool in self.index_pools),
-            )
+            synchronize_tensors(new_index_pools)
+        self._bind_owners(index_pools=new_index_pools)
+        self.index_pools = new_index_pools
+        self._log_index_pools(new_index_pools)
 
     def allocate_and_bind(
         self, kv_caches: Mapping[str, LayerKVCache], device: torch.device
     ) -> None:
         """Allocates, binds, and flushes index pools and raw-key rings in one sync."""
-        self.allocate_index_pools(kv_caches, device, sync=False)
-        self.allocate_raw_rings(device, sync=False)
-        allocated = [*self.index_pools, *self.raw_rings]
+        new_index_pools = self._prepare_index_pools(kv_caches, device)
+        new_raw_rings = self._prepare_raw_rings(device)
+        allocated = [*new_index_pools, *new_raw_rings]
         if allocated:
             synchronize_tensors(allocated)
+        self._bind_owners(index_pools=new_index_pools, raw_rings=new_raw_rings)
+        self.index_pools = new_index_pools
+        self.raw_rings = new_raw_rings
+        self._log_index_pools(new_index_pools)
+        self._log_raw_rings(new_raw_rings)
 
     def check_cache_hit_alignment(self, cache_hit_alignment_tokens: int | None) -> None:
         """Requires prefix-cache hits to end on a compressed-block boundary.
@@ -447,12 +540,48 @@ class QsaSideCaches:
         step. All other rows (padding, and the rows an idle DP rank replays
         for a peer) get ``NO_RING_SLOT``.
         """
-        out.fill_(NO_RING_SLOT)
+        if out.ndim != 1 or out.dtype != torch.int32:
+            raise ValueError(
+                "fill_ring_slots expects a 1-D int32 output tensor, got "
+                f"{out.dtype}{list(out.shape)}."
+            )
+        if start_index < 0 or num_reqs < 0:
+            raise ValueError(
+                "fill_ring_slots requires non-negative start_index and "
+                f"num_reqs, got start_index={start_index}, num_reqs={num_reqs}."
+            )
         num_live = max(0, min(num_reqs, len(batch_req_ids) - start_index))
+        if num_live > out.shape[0]:
+            raise ValueError(
+                f"fill_ring_slots output buffer has {out.shape[0]} rows, "
+                f"which cannot hold {num_live} live requests."
+            )
+        live_req_ids: list[str] = []
         for row in range(num_live):
             req_id = batch_req_ids[start_index + row]
-            assert req_id is not None
-            out[row] = self._slots.lease(req_id) - 1
+            if req_id is None:
+                raise ValueError(
+                    f"Missing request ID at batch row {start_index + row}."
+                )
+            live_req_ids.append(req_id)
+        already_allocated = set(self._slots.allocated_req_ids())
+        newly_leased: list[str] = []
+        slots: list[int] = []
+        try:
+            for req_id in live_req_ids:
+                is_new = req_id not in already_allocated
+                slot = self._slots.lease(req_id) - 1
+                if is_new:
+                    already_allocated.add(req_id)
+                    newly_leased.append(req_id)
+                slots.append(slot)
+        except Exception:
+            if newly_leased:
+                self._slots.release(newly_leased)
+            raise
+        out.fill_(NO_RING_SLOT)
+        for row, slot in enumerate(slots):
+            out[row] = slot
 
     def build_chunk_ring_indices(
         self,
@@ -484,9 +613,13 @@ class QsaSideCaches:
     def draft_ring_indices(self, chunk_ctx: Any, kernel_num_reqs: int) -> torch.Tensor:
         """Validate and return the target chunk's ring slots for a draft step."""
         ring_slots = chunk_ctx.qsa_raw_ring_indices
-        if ring_slots is None or ring_slots.shape != (kernel_num_reqs,):
+        if (
+            ring_slots is None
+            or ring_slots.shape != (kernel_num_reqs,)
+            or ring_slots.dtype != torch.int32
+        ):
             raise ValueError(
-                "Sparse QSA draft needs one ring slot per padded row "
+                "Sparse QSA draft needs an int32 ring slot per padded row "
                 f"({kernel_num_reqs} rows)."
             )
         return ring_slots

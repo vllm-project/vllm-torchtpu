@@ -529,7 +529,7 @@ def _run_sparse_attention(
 ) -> jax.Array:
     """Chunked tiled sparse attention replacing dense_out where sparse is True."""
     total_blocks = updated_index.total_blocks
-    tile_size = min(max(block_tile, topk_blocks), total_blocks)
+    tile_size = max(topk_blocks, min(block_tile, total_blocks))
     num_tiles = math.ceil(total_blocks / tile_size)
     matmul_dtype = q.dtype
     chunk_size = min(num_tokens, token_batch)

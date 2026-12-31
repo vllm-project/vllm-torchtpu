@@ -456,8 +456,6 @@ class TPUQwen4ExpConfig(Qwen4ExpForCausalLMConfig):
                 "Qwen4Exp PLE/QSA does not support block-major unified KV pools; "
                 "unset VLLM_TPU_BLOCK_MAJOR_KV."
             )
-        if has_sparse_qsa:
-            _verify_sparse_qsa_index_pool(vllm_config)
         # transformers (>=5.18, see pyproject.toml) labels the checkpoint's
         # full_attention (QSA) layers indexed_attention.
         unsupported_layer_types = sorted(
@@ -475,4 +473,6 @@ class TPUQwen4ExpConfig(Qwen4ExpForCausalLMConfig):
         # Also checked at TpuPlatform startup; kept for direct model-config callers.
         additional_config_bool(vllm_config, ATTN_BATCHED_RPA_KEY)
         _verify_parallel_config(parallel_config)
+        if has_sparse_qsa:
+            _verify_sparse_qsa_index_pool(vllm_config)
         default_qsa_online_fp8(vllm_config)

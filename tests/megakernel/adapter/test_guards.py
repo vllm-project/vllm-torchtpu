@@ -147,6 +147,50 @@ def test_kv_connector_names_share_one_helper() -> None:
 
 
 @pytest.mark.parametrize(
+    ("kv", "is_decode_bench", "has_external"),
+    [
+        (None, False, False),
+        (
+            SimpleNamespace(kv_connector=None, kv_connector_extra_config={}),
+            False,
+            False,
+        ),
+        (SimpleNamespace(kv_connector="", kv_connector_extra_config={}), False, False),
+        (_kv("DecodeBenchConnector"), True, False),
+        (_kv("TPURaidenConnector"), False, True),
+        (_kv("TPUConnector"), False, True),
+        (_kv("TPURaidenOffloadingConnector"), False, True),
+        (_kv("TPUMultiConnector", ["DecodeBenchConnector"]), True, False),
+        (_kv("MultiConnector", ["DecodeBenchConnector"]), True, False),
+        (
+            _kv("TPUMultiConnector", ["DecodeBenchConnector", "TPURaidenConnector"]),
+            False,
+            True,
+        ),
+        (_kv("TPUMultiConnector", []), False, False),
+    ],
+    ids=[
+        "none",
+        "connector_none",
+        "connector_empty",
+        "decode_bench",
+        "raiden",
+        "tpu_connector",
+        "raiden_offload",
+        "tpu_multi_decode_bench_only",
+        "multi_decode_bench_only",
+        "tpu_multi_mixed",
+        "tpu_multi_empty",
+    ],
+)
+def test_decode_bench_and_external_kv_connector_helpers(
+    kv: Any, is_decode_bench: bool, has_external: bool
+) -> None:
+    assert connector_names.is_decode_bench_connector(kv) is is_decode_bench
+    assert connector_names.has_external_kv_connector(kv) is has_external
+
+
+@pytest.mark.parametrize(
     "kw, code, cap",
     [
         ({"speculative_tokens": 3}, "spec_decode_unsupported", "spec_decode"),

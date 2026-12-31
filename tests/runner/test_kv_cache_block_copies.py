@@ -184,7 +184,11 @@ def test_page_local_copy_expands_split_and_updates_every_pool(monkeypatch):
 
 def _qsa_side_caches(index_pools):
     """Sparse QSA side caches that hold just the given index pools."""
-    side_caches = QsaSideCaches([], max_num_reqs=1, num_speculative_tokens=0)
+    owners = [
+        SimpleNamespace(main_attn_layer_name=f"layers.{idx}.self_attn.attn")
+        for idx in range(len(index_pools))
+    ]
+    side_caches = QsaSideCaches(owners, max_num_reqs=1, num_speculative_tokens=0)
     side_caches.index_pools = index_pools
     return side_caches
 

@@ -1597,6 +1597,14 @@ class KVCacheManager:
 
         Returns the KV block pool budget (in bytes) that the worker hands to vLLM.
         """
+        if (
+            self._compact_mamba_sizing is not None
+            and qsa_side_caches(self.runner) is not None
+        ):
+            raise NotImplementedError(
+                "Sparse QSA side caches are not supported with the compact "
+                "Mamba KV layout; use the unified KV pool."
+            )
         available = reserve_qsa_side_cache_hbm(
             self.runner, available, kv_cache_spec=self._last_kv_cache_spec
         )

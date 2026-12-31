@@ -119,6 +119,14 @@ class _QsaLayer(torch.nn.Module):
         if raw_ring is not None:
             self.raw_ring = raw_ring
 
+    def unbind_side_caches(
+        self, *, index_pool: bool = False, raw_ring: bool = False
+    ) -> None:
+        if index_pool:
+            self.index_pool = None
+        if raw_ring:
+            self.raw_ring = None
+
 
 def _side_caches(
     num_layers: int = 2, max_num_reqs: int = MAX_NUM_REQS, num_spec: int = 0
@@ -335,6 +343,107 @@ def test_allocate_index_pools_binds_one_flushed_pool_per_layer():
         side_caches.allocate_index_pools(kv_caches, torch.device("cpu"))
 
 
+def test_allocate_index_pools_is_atomic_on_validation_failure():
+    """A bad spec or missing layer on owner 1 must leave owner 0 untouched."""
+    side_caches = _side_caches()
+    first, second = side_caches.owners
+    bad_shape_caches = {
+        first.main_attn_layer_name: torch.zeros(6, PAGE_SIZE, 2),
+        second.main_attn_layer_name: torch.zeros(6, PAGE_SIZE + 1, 2),
+    }
+    with (
+        patch.object(kv_cache_qsa, "synchronize_tensors") as sync,
+        pytest.raises(ValueError, match="positive multiple"),
+    ):
+        side_caches.allocate_index_pools(bad_shape_caches, torch.device("cpu"))
+    assert side_caches.index_pools == []
+    assert first.index_pool is None and second.index_pool is None
+    sync.assert_not_called()
+
+    missing_layer_caches = {first.main_attn_layer_name: torch.zeros(6, PAGE_SIZE, 2)}
+    with (
+        patch.object(kv_cache_qsa, "synchronize_tensors") as sync,
+        pytest.raises(ValueError, match="no bound KV pool"),
+    ):
+        side_caches.allocate_index_pools(missing_layer_caches, torch.device("cpu"))
+    assert side_caches.index_pools == []
+    assert first.index_pool is None and second.index_pool is None
+    sync.assert_not_called()
+
+
+def test_allocate_and_bind_is_atomic_on_ring_spec_and_sync_faults():
+    """A failure in raw_ring_spec or synchronize_tensors leaves zero dirty state."""
+    side_caches = _side_caches()
+    first, second = side_caches.owners
+    kv_caches = _main_pools(side_caches, num_blocks=2)
+
+    with (
+        patch.object(second, "raw_ring_spec", side_effect=RuntimeError("ring fail")),
+        patch.object(kv_cache_qsa, "synchronize_tensors") as sync,
+        pytest.raises(RuntimeError, match="ring fail"),
+    ):
+        side_caches.allocate_and_bind(kv_caches, torch.device("cpu"))
+    assert side_caches.index_pools == [] and side_caches.raw_rings == []
+    assert first.index_pool is None and first.raw_ring is None
+    assert second.index_pool is None and second.raw_ring is None
+    sync.assert_not_called()
+
+    with (
+        patch.object(
+            kv_cache_qsa, "synchronize_tensors", side_effect=RuntimeError("sync fail")
+        ),
+        pytest.raises(RuntimeError, match="sync fail"),
+    ):
+        side_caches.allocate_and_bind(kv_caches, torch.device("cpu"))
+    assert side_caches.index_pools == [] and side_caches.raw_rings == []
+    assert first.index_pool is None and first.raw_ring is None
+    assert second.index_pool is None and second.raw_ring is None
+
+
+def test_allocate_and_bind_rolls_back_earlier_owners_when_bind_fails():
+    """A bind failure on owner 1 rolls back owner 0 on both initial and re-bind."""
+    side_caches = _side_caches()
+    first, second = side_caches.owners
+    kv_caches = _main_pools(side_caches, num_blocks=2)
+
+    with (
+        patch.object(kv_cache_qsa, "synchronize_tensors"),
+        patch.object(second, "bind_side_caches", side_effect=RuntimeError("bind fail")),
+        pytest.raises(RuntimeError, match="bind fail"),
+    ):
+        side_caches.allocate_and_bind(kv_caches, torch.device("cpu"))
+    assert side_caches.index_pools == [] and side_caches.raw_rings == []
+    assert first.index_pool is None and first.raw_ring is None
+    assert second.index_pool is None and second.raw_ring is None
+
+    # After a successful bind, a failing re-bind restores the prior tensors.
+    with patch.object(kv_cache_qsa, "synchronize_tensors"):
+        side_caches.allocate_and_bind(kv_caches, torch.device("cpu"))
+    old_pools = list(side_caches.index_pools)
+    old_rings = list(side_caches.raw_rings)
+    with (
+        patch.object(kv_cache_qsa, "synchronize_tensors"),
+        patch.object(
+            second, "bind_side_caches", side_effect=RuntimeError("rebind fail")
+        ),
+        pytest.raises(RuntimeError, match="rebind fail"),
+    ):
+        side_caches.allocate_and_bind(
+            _main_pools(side_caches, num_blocks=3), torch.device("cpu")
+        )
+    assert side_caches.index_pools == old_pools
+    assert side_caches.raw_rings == old_rings
+    assert first.index_pool is old_pools[0] and first.raw_ring is old_rings[0]
+    assert second.index_pool is old_pools[1] and second.raw_ring is old_rings[1]
+
+
+def test_index_block_bytes_rejects_missing_layer_in_block_plan():
+    side_caches = _side_caches()
+    first = side_caches.owners[0]
+    with pytest.raises(ValueError, match="missing from the KV cache block plan"):
+        side_caches.index_block_bytes({first.main_attn_layer_name: BLOCK_SIZE})
+
+
 def test_side_cache_bytes_match_the_allocated_tensors():
     """The budget reserves exactly what the allocation takes."""
     side_caches = _side_caches(num_spec=3)
@@ -396,6 +505,31 @@ class TestKvPoolBudget:
                 main_block_bytes=4096,
                 index_block_bytes=64,
             )
+
+    @pytest.mark.parametrize(
+        ("kwargs", "match"),
+        [
+            (
+                {"raw_ring_bytes": 0, "main_block_bytes": 0, "index_block_bytes": 0},
+                "main_block_bytes must be positive",
+            ),
+            (
+                {"raw_ring_bytes": 0, "main_block_bytes": -1, "index_block_bytes": 0},
+                "main_block_bytes must be positive",
+            ),
+            (
+                {"raw_ring_bytes": 0, "main_block_bytes": 64, "index_block_bytes": -1},
+                "non-negative",
+            ),
+            (
+                {"raw_ring_bytes": -1, "main_block_bytes": 64, "index_block_bytes": 0},
+                "non-negative",
+            ),
+        ],
+    )
+    def test_invalid_block_or_ring_sizes_are_rejected(self, kwargs, match):
+        with pytest.raises(ValueError, match=match):
+            kv_pool_budget(1024, **kwargs)
 
 
 class TestReserveSideCacheHbm:
@@ -767,6 +901,59 @@ class TestRingSlots:
         assert slots[0] == 0
         assert slots[1:] == [NO_RING_SLOT] * (MAX_NUM_REQS - 1)
 
+    def test_fill_ring_slots_rejects_invalid_inputs_without_leaking_slots(self):
+        side_caches = _side_caches(max_num_reqs=2)
+        short_out = torch.full((1,), 7, dtype=torch.int32)
+        with pytest.raises(ValueError, match="cannot hold 2 live requests"):
+            side_caches.fill_ring_slots(short_out, ["a", "b"], 0, 2)
+        assert short_out.tolist() == [7]
+        assert not side_caches._slots.allocated_req_ids()
+
+        with pytest.raises(ValueError, match="1-D int32"):
+            side_caches.fill_ring_slots(torch.zeros(2, dtype=torch.int64), ["a"], 0, 1)
+        with pytest.raises(ValueError, match="non-negative"):
+            side_caches.fill_ring_slots(torch.zeros(2, dtype=torch.int32), ["a"], -1, 1)
+        with pytest.raises(ValueError, match="non-negative"):
+            side_caches.fill_ring_slots(torch.zeros(2, dtype=torch.int32), ["a"], 0, -1)
+        out = torch.full((2,), 9, dtype=torch.int32)
+        with pytest.raises(ValueError, match="Missing request ID"):
+            side_caches.fill_ring_slots(out, ["a", None], 0, 2)
+        assert out.tolist() == [9, 9]
+        assert not side_caches._slots.allocated_req_ids()
+
+    def test_fill_ring_slots_rolls_back_partial_leases_when_allocator_full(self):
+        side_caches = _side_caches(max_num_reqs=2)
+        (slot_a,) = _ring_slots(side_caches, ["a"], target_num_reqs=1)
+        out = torch.full((2,), 5, dtype=torch.int32)
+        with pytest.raises(RuntimeError, match="RequestSlotAllocator is full"):
+            side_caches.fill_ring_slots(out, ["b", "c"], 0, 2)
+        # "b" was rolled back so the remaining free slot is still available.
+        assert out.tolist() == [5, 5]
+        assert set(side_caches._slots.allocated_req_ids()) == {"a"}
+        assert _ring_slots(side_caches, ["a", "d"], target_num_reqs=2) == [
+            slot_a,
+            1 - slot_a,
+        ]
+
+    def test_draft_ring_indices_validates_presence_shape_and_dtype(self):
+        side_caches = _side_caches(max_num_reqs=4)
+        valid = torch.tensor([0, -1, -1, -1], dtype=torch.int32)
+        assert (
+            side_caches.draft_ring_indices(
+                SimpleNamespace(qsa_raw_ring_indices=valid), 4
+            )
+            is valid
+        )
+        for bad in (
+            None,
+            torch.tensor([0, -1], dtype=torch.int32),
+            torch.tensor([0, -1, -1, -1], dtype=torch.int64),
+        ):
+            with pytest.raises(ValueError, match="int32 ring slot per padded row"):
+                side_caches.draft_ring_indices(
+                    SimpleNamespace(qsa_raw_ring_indices=bad), 4
+                )
+
 
 class TestRunnerRingIndices:
     """`QsaSideCaches` and `TPUModelRunner` keep each request's ring slot live."""
@@ -911,3 +1098,12 @@ def test_kv_cache_manager_allocates_the_side_caches_with_the_kv_caches():
     # A model without sparse QSA layers allocates nothing.
     runner._qsa_side_caches = None
     manager._initialize_qsa_side_caches(kv_cache_config, kv_caches)
+
+
+def test_finalize_kv_cache_budget_rejects_compact_mamba_with_sparse_qsa():
+    runner = MagicMock(spec=TPUModelRunner)
+    runner._qsa_side_caches = _side_caches()
+    manager = KVCacheManager(runner)
+    manager._compact_mamba_sizing = object()
+    with pytest.raises(NotImplementedError, match="compact Mamba KV layout"):
+        manager.finalize_kv_cache_budget(64 * 1024 * 1024)

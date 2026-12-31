@@ -18,7 +18,7 @@ from __future__ import annotations
 import inspect
 import math
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import jax
 import jax.numpy as jnp
@@ -51,6 +51,7 @@ from vllm_torchtpu.models.qwen4_exp.kernels.qsa import (
 )
 from vllm_torchtpu.models.qwen4_exp.layers.attention import Qwen4ExpAttention
 from vllm_torchtpu.models.qwen4_exp.layers.attention.qsa import qsa_ring_size
+from vllm_torchtpu.models.qwen4_exp.qsa_limits import dense_max_model_len
 from vllm_torchtpu.runner.kv_cache_qsa import QsaSideCacheOwner
 
 if TYPE_CHECKING:
@@ -774,6 +775,149 @@ def test_nan_in_unwritten_tail_does_not_reach_output() -> None:
     assert np.isfinite(np.asarray(out, dtype=np.float32)).all()
 
 
+def test_short_block_table_smaller_than_topk_compiles_under_jit() -> None:
+    """Short most_model_len buckets with total_blocks < topk_blocks compile."""
+    topk_blocks = 4
+    num_pages = 2  # page 0 sentinel + 1 mapped page -> total_blocks == 2 < 4.
+    n = RATIO
+    jitted = jax.jit(
+        qsa_attention_kernel,
+        static_argnames=(
+            "num_kv_heads",
+            "compress_ratio",
+            "topk_blocks",
+            "scale",
+            "norm_eps",
+            "token_batch",
+            "block_tile",
+        ),
+    )
+    rows = jnp.zeros((n, ROTARY), dtype=jnp.float32)
+    dense_out = jnp.ones((n, H, D), dtype=jnp.bfloat16)
+    base = {
+        "q": jnp.ones((n, H, D), dtype=jnp.bfloat16),
+        "index_q": jnp.ones((n, IH, DI), dtype=jnp.bfloat16),
+        "raw_keys": jnp.ones((n, DI), dtype=jnp.bfloat16),
+        "dense_out": dense_out,
+        "query_start_loc": jnp.asarray([0, n], jnp.int32),
+        "seq_lens": jnp.asarray([n], jnp.int32),
+        "block_tables": jnp.asarray([1], jnp.int32),
+        "main_pool": jnp.ones((num_pages, *_MAIN_PAGE_SHAPE), dtype=jnp.bfloat16),
+        "index_pool": _index_pool(num_pages),
+        "raw_ring": _raw_ring(1),
+        "index_cos_sin": rows,
+        "pooled_cos_sin": rows,
+        "k_norm_weight": jnp.zeros(DI, dtype=jnp.bfloat16),
+        "kv_scales": jnp.ones(2, jnp.float32),
+        "raw_ring_indices": jnp.zeros((1,), jnp.int32),
+        "num_kv_heads": KVH,
+        "compress_ratio": RATIO,
+        "topk_blocks": topk_blocks,
+        "scale": SCALE,
+        "norm_eps": 1e-6,
+        "token_batch": 4,
+        "block_tile": 8,
+    }
+    # Dense positions trace the sparse branch under jax.lax.cond and return dense_out.
+    out_dense, _, _ = jitted(**base, positions=jnp.arange(n, dtype=jnp.int32))
+    np.testing.assert_array_equal(
+        np.asarray(out_dense, dtype=np.float32),
+        np.asarray(dense_out, dtype=np.float32),
+    )
+    # Even if a sparse position executes against a short block table, output is finite.
+    sparse_pos = jnp.arange(
+        (topk_blocks + 1) * RATIO, (topk_blocks + 2) * RATIO, dtype=jnp.int32
+    )
+    out_sparse, _, _ = jitted(**base, positions=sparse_pos)
+    assert np.isfinite(np.asarray(out_sparse, dtype=np.float32)).all()
+
+
+def test_compress_ratio_one_matches_reference() -> None:
+    """compress_ratio=1 skips raw_ring reads and matches dense/sparse reference."""
+    torch.manual_seed(7)
+    ratio = 1
+    topk = 4
+    page_tokens = 2  # Two 1-token compressed blocks per page.
+    pages_per_req = 6
+    n = 10
+    seq = {
+        "q": torch.randn(n, H, D),
+        "k": torch.randn(n, KVH, D),
+        "v": torch.randn(n, KVH, D),
+        "iq": torch.randn(n, IH, DI),
+        "raw": torch.randn(n, DI),
+    }
+    k_norm_weight = torch.randn(DI) * 0.1
+    cos_sin = _cos_sin(32)
+    num_pages = 1 + pages_per_req
+    tables = torch.arange(1, num_pages, dtype=torch.int32)
+    main_pool = torch.zeros(num_pages, page_tokens, 2 * KVH, 1, 128)
+    for pos in range(n):
+        page = int(tables[pos // page_tokens])
+        offset = pos % page_tokens
+        for kv_h in range(KVH):
+            main_pool[page, offset, 2 * kv_h, 0, :D] = seq["k"][pos, kv_h]
+            main_pool[page, offset, 2 * kv_h + 1, 0, :D] = seq["v"][pos, kv_h]
+
+    index_pool = jnp.zeros((num_pages, 1, 2, DI), jnp.bfloat16)
+    raw_ring = jnp.zeros((1, 1, DI), jnp.bfloat16)
+    dense_out = torch.zeros(n, H, D)
+    outputs: list[torch.Tensor] = []
+    # Run prefill [0..5) then 1-token decode steps [5..10).
+    steps = [range(5), *(range(p, p + 1) for p in range(5, n))]
+    for step in steps:
+        pos = torch.tensor(list(step), dtype=torch.int32)
+        cs = jnp.asarray(cos_sin[pos].numpy())
+        with jax.default_matmul_precision("highest"):
+            out, index_pool, raw_ring = qsa_attention_kernel(
+                q=jnp.asarray(seq["q"][pos].numpy()),
+                index_q=jnp.asarray(seq["iq"][pos].numpy()),
+                raw_keys=jnp.asarray(seq["raw"][pos].numpy()),
+                dense_out=jnp.asarray(dense_out[pos].numpy()),
+                positions=jnp.asarray(pos.numpy()),
+                query_start_loc=jnp.asarray([0, len(step)], jnp.int32),
+                seq_lens=jnp.asarray([step[-1] + 1], jnp.int32),
+                block_tables=jnp.asarray(tables.numpy()),
+                main_pool=jnp.asarray(main_pool.numpy()),
+                index_pool=index_pool,
+                raw_ring=raw_ring,
+                index_cos_sin=cs,
+                pooled_cos_sin=cs,
+                k_norm_weight=jnp.asarray(k_norm_weight.numpy()),
+                kv_scales=jnp.ones(2, jnp.float32),
+                raw_ring_indices=jnp.zeros((1,), jnp.int32),
+                num_kv_heads=KVH,
+                compress_ratio=ratio,
+                topk_blocks=topk,
+                scale=SCALE,
+                norm_eps=1e-6,
+                token_batch=4,
+            )
+        outputs.append(_to_torch(out))
+
+    out_all = torch.cat(outputs, dim=0)
+    # Pooled keys for compress_ratio=1 are norm(raw_k) + RoPE at each position.
+    expected_keys = _bf16(
+        _apply_partial_rope(
+            _gemma_norm(seq["raw"], k_norm_weight)[:, None, :], cos_sin[:n]
+        )[:, 0, :]
+    )
+    stored = _to_torch(index_pool)[tables.long()].reshape(-1, DI)[:n]
+    torch.testing.assert_close(stored, expected_keys, rtol=1e-2, atol=1e-3)
+    # Positions >= topk (i.e. (pos + 1) // 1 > topk -> pos >= topk) take sparse path.
+    iq_rot = _apply_partial_rope(seq["iq"], cos_sin[:n])
+    for p in range(topk, n):
+        visible = p + 1
+        dots = torch.einsum("hd,bd->hb", iq_rot[p], stored[:visible])
+        scores = dots.clamp_min(0.0).sum(dim=0) / math.sqrt(DI)
+        top = scores.topk(topk).indices
+        k = seq["k"][top].repeat_interleave(H // KVH, dim=1)
+        v = seq["v"][top].repeat_interleave(H // KVH, dim=1)
+        logits = torch.einsum("hd,shd->hs", seq["q"][p], k) * SCALE
+        expected = torch.einsum("hs,shd->hd", logits.softmax(-1), v)
+        torch.testing.assert_close(out_all[p], expected, rtol=1e-4, atol=1e-4)
+
+
 def _valid_kernel_inputs(n: int = RATIO) -> dict[str, object]:
     """Inputs ``qsa_attention_kernel`` accepts; tests override one at a time."""
     rows = jnp.zeros((n, ROTARY), dtype=jnp.float32)
@@ -1220,6 +1364,34 @@ def test_qwen4_exp_qsa_keeps_its_indexer_cache_out_of_the_checkpoint(
                 qsa.compress_ratio, qsa.index_head_dim, dtype=torch.bfloat16
             )
         )
+    # Binding both together is atomic: an invalid raw_ring must not bind index_pool.
+    qsa.unbind_side_caches(index_pool=True, raw_ring=True)
+    assert qsa.index_pool.numel() == 0
+    assert qsa.raw_ring.numel() == 0
+    with pytest.raises(ValueError, match="raw_ring must be bfloat16"):
+        qsa.bind_side_caches(index_pool=index_pool, raw_ring=raw_ring[..., 1:])
+    assert qsa.index_pool.numel() == 0
+    assert qsa.raw_ring.numel() == 0
+
+
+def test_dense_max_model_len_validation() -> None:
+    def _cfg(ratio: int | None, budget: int | None) -> Qwen4ExpTextConfig:
+        return cast(
+            "Qwen4ExpTextConfig",
+            SimpleNamespace(indexer_compress_ratio=ratio, indexer_budget=budget),
+        )
+
+    assert dense_max_model_len(_cfg(4, 0)) == 3
+    assert dense_max_model_len(_cfg(4, 2048)) == 2051
+    for ratio, budget, match in (
+        (None, 2048, "requires indexer_compress_ratio"),
+        (4, None, "requires indexer_compress_ratio"),
+        (0, 2048, "indexer_compress_ratio > 0"),
+        (-4, 2048, "indexer_compress_ratio > 0"),
+        (4, -1, "indexer_budget >= 0"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            dense_max_model_len(_cfg(ratio, budget))
 
 
 @pytest.mark.parametrize(

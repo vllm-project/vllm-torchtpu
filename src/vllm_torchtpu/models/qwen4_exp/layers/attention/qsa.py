@@ -226,37 +226,46 @@ class Qwen4ExpQSA(nn.Module):
         raw_ring: torch.Tensor | None = None,
     ) -> None:
         """Binds the runner-allocated indexer cache; ``None`` keeps a tensor."""
+        if index_pool is not None and (
+            index_pool.dtype != _SIDE_CACHE_DTYPE
+            or index_pool.ndim != _INDEX_POOL_NDIM
+            or index_pool.shape[0] <= 0
+            or index_pool.shape[1] <= 0
+            or index_pool.shape[2:] != (INDEX_POOL_PACKING, self.index_head_dim)
+        ):
+            raise ValueError(
+                "index_pool must be a non-empty bfloat16 "
+                f"[num_pages, blocks // {INDEX_POOL_PACKING}, "
+                f"{INDEX_POOL_PACKING}, {self.index_head_dim}], got "
+                f"{index_pool.dtype}{list(index_pool.shape)}."
+            )
+        if raw_ring is not None and (
+            raw_ring.dtype != _SIDE_CACHE_DTYPE
+            or raw_ring.ndim != _RAW_RING_NDIM
+            or raw_ring.shape[0] <= 0
+            or raw_ring.shape[1] <= 0
+            or raw_ring.shape[1] % self.compress_ratio != 0
+            or raw_ring.shape[2] != self.index_head_dim
+        ):
+            raise ValueError(
+                "raw_ring must be bfloat16 [num_slots, ring_size, "
+                f"{self.index_head_dim}] with ring_size a positive multiple "
+                f"of compress_ratio={self.compress_ratio}, got "
+                f"{raw_ring.dtype}{list(raw_ring.shape)}."
+            )
         if index_pool is not None:
-            if (
-                index_pool.dtype != _SIDE_CACHE_DTYPE
-                or index_pool.ndim != _INDEX_POOL_NDIM
-                or index_pool.shape[0] <= 0
-                or index_pool.shape[1] <= 0
-                or index_pool.shape[2:] != (INDEX_POOL_PACKING, self.index_head_dim)
-            ):
-                raise ValueError(
-                    "index_pool must be a non-empty bfloat16 "
-                    f"[num_pages, blocks // {INDEX_POOL_PACKING}, "
-                    f"{INDEX_POOL_PACKING}, {self.index_head_dim}], got "
-                    f"{index_pool.dtype}{list(index_pool.shape)}."
-                )
             self.index_pool = index_pool
         if raw_ring is not None:
-            if (
-                raw_ring.dtype != _SIDE_CACHE_DTYPE
-                or raw_ring.ndim != _RAW_RING_NDIM
-                or raw_ring.shape[0] <= 0
-                or raw_ring.shape[1] <= 0
-                or raw_ring.shape[1] % self.compress_ratio != 0
-                or raw_ring.shape[2] != self.index_head_dim
-            ):
-                raise ValueError(
-                    "raw_ring must be bfloat16 [num_slots, ring_size, "
-                    f"{self.index_head_dim}] with ring_size a positive multiple "
-                    f"of compress_ratio={self.compress_ratio}, got "
-                    f"{raw_ring.dtype}{list(raw_ring.shape)}."
-                )
             self.raw_ring = raw_ring
+
+    def unbind_side_caches(
+        self, *, index_pool: bool = False, raw_ring: bool = False
+    ) -> None:
+        """Resets the requested side-cache tensor(s) to their empty unbound state."""
+        if index_pool:
+            self.index_pool = torch.empty(0, dtype=_SIDE_CACHE_DTYPE)
+        if raw_ring:
+            self.raw_ring = torch.empty(0, dtype=_SIDE_CACHE_DTYPE)
 
     def forward(
         self,
