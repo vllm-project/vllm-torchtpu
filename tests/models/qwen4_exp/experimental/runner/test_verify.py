@@ -40,7 +40,6 @@ _BLOCKS = 8
 def _runner_sample(*args, **kwargs):
     """The runner's sampler, `TPUModelRunner.sample_from_logits`, unwrapped."""
     runner = SimpleNamespace()
-    runner._apply_temperature = TPUModelRunner._apply_temperature.__get__(runner)
     return TPUModelRunner.sample_from_logits.__wrapped__(runner, *args, **kwargs)
 
 

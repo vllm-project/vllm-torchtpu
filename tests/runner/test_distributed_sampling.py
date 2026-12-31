@@ -41,13 +41,13 @@ from vllm_torchtpu.layers.adapter import dp_vocab_parallel
 from vllm_torchtpu.layers.adapter.sample import (
     distributed_sampling as distributed_sampling_ops,
 )
+from vllm_torchtpu.layers.adapter.sample import sampler_math
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     MASKED_LOGIT_VALUE,
     apply_top_k_top_p,
 )
 from vllm_torchtpu.runner import (
     distributed_sampling,
-    token_id_logprobs,
     tpu_runner,
     trace_replay,
 )
@@ -2018,7 +2018,7 @@ def test_sampled_token_logprobs_match_full_logits(monkeypatch, dtype, tp_size):
     for rank_logprobs, rank_ranks in outs:
         assert torch.equal(rank_logprobs, logprobs)
         assert torch.equal(rank_ranks, ranks)
-    expected = token_id_logprobs.gather_logprobs(full_logits, tokens)
+    expected = sampler_math.gather_logprobs_impl(full_logits, tokens)
     assert logprobs.dtype == expected.logprobs.dtype
     assert ranks.dtype == expected.selected_token_ranks.dtype
     assert torch.equal(ranks, expected.selected_token_ranks)

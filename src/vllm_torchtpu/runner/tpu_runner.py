@@ -159,12 +159,10 @@ from vllm_torchtpu.layers.adapter.quantization.unquantized import VllmUnquantize
 from vllm_torchtpu.layers.adapter.sample import (
     distributed_sampling as distributed_sampling_ops,
 )
+from vllm_torchtpu.layers.adapter.sample import sampler_math
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import RejectionSampler
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     CANDIDATE_BLOCK,
-    SAMPLING_EPS,
-    apply_top_k_top_p,
-    gumbel_noise_from_uniform,
     random_sampler_variants,
     select_topk_candidates,
     should_apply_top_k_top_p,
@@ -892,7 +890,10 @@ class TPUModelRunner(GPUModelRunner):
     # pyrefly: ignore[bad-override-mutable-attribute]
     input_ids: torch.Tensor
     empty_slot_mappings: dict[int, torch.Tensor]
-    # Default for a runner built without __init__.
+    # The dtype of compute_selected_logits' output, the logits the samplers
+    # see: a model may compute float32 logits from bfloat16 hidden states.
+    # Recorded at warmup (_precompile_compute_selected_logits); None before.
+    _logits_dtype: torch.dtype | None = None
     _pp_handoff: PPBuffered | None = None
     _dp_step_other_decode: bool = False
     _bounded_replay: bounded_replay.BoundedReplayTracker | None = None
@@ -8357,9 +8358,12 @@ class TPUModelRunner(GPUModelRunner):
         self._update_num_xla_graphs(name)
 
     def _dummy_logits(self, num_reqs: int) -> torch.Tensor:
+        """Zero logits in the dtype the samplers see: the one
+        _precompile_compute_selected_logits recorded, else the hidden
+        states' dtype."""
         return torch.zeros(
             (num_reqs, self.vocab_size),
-            dtype=self._hidden_states_dtype,
+            dtype=self._logits_dtype or self._hidden_states_dtype,
         ).to(self.device)
 
     def _precompile_compute_selected_logits(self) -> None:
@@ -8374,6 +8378,7 @@ class TPUModelRunner(GPUModelRunner):
                     indices = torch.zeros(num_reqs, dtype=torch.int32).to(self.device)
                     out = self.compute_selected_logits(dummy_hidden, indices)
                     synchronize_tensors(out)
+                    self._logits_dtype = out.dtype
                     logger.info(
                         "  -- num_tokens: %d, num_seqs: %d", num_tokens, num_reqs
                     )
@@ -8640,8 +8645,10 @@ class TPUModelRunner(GPUModelRunner):
                 self.num_reqs_paddings, "sample_from_logits"
             ):
                 dummy_logits = self._dummy_logits(num_reqs)
+                # In the logits' dtype, as _build_padded_sampling_params
+                # stages a step's temperatures.
                 dummy_temperatures = torch.ones(
-                    (num_reqs, 1), dtype=self._hidden_states_dtype
+                    (num_reqs, 1), dtype=dummy_logits.dtype
                 ).to(self.device)
                 dummy_u = torch.rand_like(dummy_logits, dtype=torch.float32)
                 dummy_top_k = torch.zeros((num_reqs, 1), dtype=torch.int32).to(
@@ -9017,8 +9024,9 @@ class TPUModelRunner(GPUModelRunner):
         )
         with self._precompile_timed("rejection_sampler"):
             # padded_logits_length-shaped inputs, rebuilt when the length
-            # changes; dtypes mirror get_spec_decode_metadata so the graph is
-            # byte-identical.
+            # changes; dtypes mirror a served verify step's so the graph is
+            # byte-identical: the logits in the dtype the samplers see
+            # (_dummy_logits), the rest as get_spec_decode_metadata has them.
             token_inputs: tuple[torch.Tensor, ...] = ()
             warm_q: torch.Tensor | None = None
             drafter = sampling_drafter(self.drafter)
@@ -9026,10 +9034,7 @@ class TPUModelRunner(GPUModelRunner):
                 if not token_inputs or token_inputs[0].shape[0] != num_tokens:
                     warm_q = None
                     token_inputs = (
-                        torch.zeros(
-                            (num_tokens, self.vocab_size),
-                            dtype=self._hidden_states_dtype,
-                        ).to(self.device),
+                        self._dummy_logits(num_tokens),
                         torch.zeros(num_tokens, dtype=torch.int32).to(self.device),
                         torch.zeros(num_tokens, dtype=torch.int32).to(self.device),
                         torch.zeros(num_tokens, dtype=torch.int64).to(self.device),
@@ -9084,9 +9089,11 @@ class TPUModelRunner(GPUModelRunner):
                         warm_accept_u,
                     )
                 )
+                # In the logits' dtype, as _build_padded_sampling_params
+                # stages a step's temperatures.
                 warm_temps = torch.zeros(
                     (num_tokens, 1),
-                    dtype=self._hidden_states_dtype,
+                    dtype=dummy_logits.dtype,
                 ).to(self.device)
                 warm_top_k = torch.zeros((num_tokens, 1), dtype=torch.int32).to(
                     self.device
@@ -11410,12 +11417,6 @@ class TPUModelRunner(GPUModelRunner):
         target_logits = torch.index_select(logits, 0, target_logits_indices)
         return bonus_logits, target_logits
 
-    def _apply_temperature(
-        self, logits: torch.Tensor, temperatures: torch.Tensor
-    ) -> torch.Tensor:
-        safe_temperatures = torch.where(temperatures == 0.0, 1.0, temperatures)
-        return logits / safe_temperatures
-
     @helper_compile("sample_from_logits")
     def sample_from_logits(
         self,
@@ -11432,21 +11433,16 @@ class TPUModelRunner(GPUModelRunner):
         Sample with xla-friendly function. This function is to be traced
         separately from `forward` for lighter compilation overhead.
         """
-        if all_greedy:
-            return torch.argmax(logits, dim=-1, keepdim=True)
-        is_greedy = temperatures <= SAMPLING_EPS
-        scaled_logits = self._apply_temperature(logits, temperatures)
-        if apply_topk_topp:
-            masked_logits = apply_top_k_top_p(
-                scaled_logits, top_k, top_p, topk_candidates
-            )
-        else:
-            # No request sets top-k/top-p: skip the two vocabulary searches
-            # (separate graph, warmed in the precompile).
-            masked_logits = scaled_logits
-        noisy_logits = masked_logits + gumbel_noise_from_uniform(u)
-        final_logits = torch.where(is_greedy, logits, noisy_logits)
-        return torch.argmax(final_logits, dim=-1, keepdim=True)
+        return sampler_math.sample_from_logits_impl(
+            logits,
+            temperatures,
+            u,
+            top_k,
+            top_p,
+            all_greedy=all_greedy,
+            topk_candidates=topk_candidates,
+            apply_topk_topp=apply_topk_topp,
+        )
 
     @helper_compile("spec_logprob_row_tokens")
     def spec_logprob_row_tokens(
@@ -11469,7 +11465,7 @@ class TPUModelRunner(GPUModelRunner):
         of logprobs as an alternative to having multiple pre-compiled graphs.
         Select the number of logprobs actually demanded by each request on CPU.
         """
-        return token_id_logprobs.gather_logprobs(
+        return sampler_math.gather_logprobs_impl(
             logits,
             sampled_tokens,
             max_logprobs=self.model_config.max_logprobs,
@@ -11483,7 +11479,7 @@ class TPUModelRunner(GPUModelRunner):
         """Logprob and rank of the sampled token alone (width 1), for a step
         whose requests ask for no top logprobs (`logprobs=0`). It skips the
         full-vocabulary top-k that `gather_logprobs` runs."""
-        return token_id_logprobs.gather_logprobs(
+        return sampler_math.gather_logprobs_impl(
             logits, sampled_tokens, include_topk=False
         )
 
@@ -11496,7 +11492,7 @@ class TPUModelRunner(GPUModelRunner):
         valid_mask: torch.Tensor,
     ) -> LogprobsTensors:
         """Gather `[sampled_token, target_token_ids]` logprobs (width `1 + width`)."""
-        return token_id_logprobs.gather_logprobs(
+        return sampler_math.gather_logprobs_impl(
             logits,
             sampled_tokens,
             include_topk=False,
@@ -11514,7 +11510,7 @@ class TPUModelRunner(GPUModelRunner):
         use_custom: torch.Tensor,
     ) -> LogprobsTensors:
         """Gather mixed top-k and `logprob_token_ids` logprobs (width `1 + width`)."""
-        return token_id_logprobs.gather_logprobs(
+        return sampler_math.gather_logprobs_impl(
             logits,
             sampled_tokens,
             max_logprobs=self.model_config.max_logprobs,
