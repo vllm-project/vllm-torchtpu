@@ -3230,7 +3230,7 @@ def test_build_padded_sampling_params_skips_unused_masks(
         top_p_cpu_tensor=torch.tensor([1.0, 1.0, 1.0 if no_top_p else 0.9]),
     )
     runner = SimpleNamespace(input_batch=input_batch, vocab_size=vocab_size)
-    for name in ("_temperatures_all_one", "_ones_column"):
+    for name in ("_temperatures_all_one", "_ones_column", "_padded_sampling_params"):
         setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
     logits = torch.zeros((4, vocab_size), dtype=torch.bfloat16)
 
@@ -3263,7 +3263,7 @@ def test_build_padded_sampling_params_reuses_all_one_temperatures():
         vocab_size=16,
         _ones_columns={},
     )
-    for name in ("_temperatures_all_one", "_ones_column"):
+    for name in ("_temperatures_all_one", "_ones_column", "_padded_sampling_params"):
         setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
     logits = torch.zeros((4, 16), dtype=torch.bfloat16)
 
@@ -3332,6 +3332,104 @@ def test_sample_bonus_and_reject_matches_separate_calls(masks, device):
     assert torch.equal(fused.cpu(), separate.cpu()), (fused, separate, bonus_ids)
 
 
+def test_gather_sample_and_reject_matches_gathered_rows(device):
+    """Gathering the bonus and target rows inside the verify program selects
+    the same tokens as gathering them in a program of their own first."""
+    runner = SimpleNamespace(rejection_sampler=RejectionSampler())
+    runner._apply_temperature = TPUModelRunner._apply_temperature.__get__(runner)
+    for name in (
+        "sample_from_logits",
+        "sample_bonus_and_reject",
+        "spec_gather_bonus_and_target_logits",
+    ):
+        setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
+    runner.sample_from_logits_func = runner.sample_from_logits
+    gen = torch.Generator().manual_seed(4)
+    vocab = 64
+    logits = (3 * torch.randn((16, vocab), generator=gen)).to(torch.bfloat16)
+    bonus_idx = torch.tensor([3, 7], dtype=torch.int32)
+    target_idx = torch.tensor([0, 1, 2, 4, 5, 6], dtype=torch.int32)
+    bonus = (
+        torch.tensor([[1.0], [0.6]], dtype=torch.bfloat16),
+        torch.rand((2, vocab), generator=gen),
+        None,
+        None,
+    )
+    segment_ids = torch.tensor([0, 0, 0, 1, 1, 1])
+    rejection = dict(
+        draft_token_ids=torch.randint(0, vocab, (6,), generator=gen).to(torch.int32),
+        num_draft_tokens=torch.tensor([3, 3], dtype=torch.int32),
+        segment_ids=segment_ids,
+        group_indices=torch.tensor([0, 1, 2, 0, 1, 2]),
+        max_draft_tokens=3,
+        temperatures=bonus[0][segment_ids],
+        top_k=None,
+        top_p=None,
+        accept_u=torch.rand((6,), generator=gen),
+        recover_u=torch.rand((6, vocab), generator=gen),
+    )
+
+    def to(v):
+        return v.to(device) if isinstance(v, torch.Tensor) else v
+
+    logits, bonus_idx, target_idx = to(logits), to(bonus_idx), to(target_idx)
+    bonus = tuple(to(v) for v in bonus)
+    rejection = {k: to(v) for k, v in rejection.items()}
+
+    fused = TPUModelRunner.gather_sample_and_reject(
+        runner, logits, bonus_idx, target_idx, *bonus, **rejection
+    )
+    bonus_logits, target_logits = runner.spec_gather_bonus_and_target_logits(
+        logits, bonus_idx, target_idx
+    )
+    separate = runner.sample_bonus_and_reject(
+        bonus_logits, *bonus, target_logits=target_logits, **rejection
+    )
+
+    assert torch.equal(fused.cpu(), separate.cpu()), (fused, separate)
+
+
+def test_sample_spec_verify_random_gathered_rows_skip_the_gather_program():
+    """Rows gathered (and grammar-masked) by the caller go to
+    sample_bonus_and_reject; the draws take the vocab from the logits."""
+    calls = []
+    runner = SimpleNamespace(
+        input_batch=SimpleNamespace(
+            temperature_cpu=np.ones(2, dtype=np.float32), no_top_k=True, no_top_p=True
+        ),
+        vocab_size=16,
+        _ones_columns={},
+        speculative_config=SimpleNamespace(num_speculative_tokens=1),
+        rejection_sampler=SimpleNamespace(),
+        sample_bonus_and_reject=lambda *a, **kw: calls.append(("rows", a, kw)),
+        gather_sample_and_reject=lambda *a, **kw: calls.append(("gather", a, kw)),
+    )
+    for name in ("_temperatures_all_one", "_ones_column", "_padded_sampling_params"):
+        setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
+    logits = torch.zeros((4, 16), dtype=torch.bfloat16)
+    rows = (torch.zeros((2, 16)), torch.zeros((2, 16)))
+    md = SimpleNamespace(
+        bonus_logits_indices=torch.tensor([1, 3], dtype=torch.int32),
+        target_logits_indices=torch.tensor([0, 2], dtype=torch.int32),
+        draft_token_ids=torch.zeros((2,), dtype=torch.int32),
+        draft_lengths=torch.ones((2,), dtype=torch.int32),
+        segment_ids=torch.tensor([0, 1]),
+        group_indices=torch.tensor([0, 0]),
+    )
+
+    TPUModelRunner._sample_spec_verify_random(runner, logits, md, rows, 0, 2, None)
+    TPUModelRunner._sample_spec_verify_random(runner, logits, md, None, 0, 2, None)
+
+    (kind, args, kw), (kind2, args2, kw2) = calls
+    assert (kind, kind2) == ("rows", "gather")
+    assert args[0] is rows[0] and kw["target_logits"] is rows[1]
+    temps, bonus_u, top_k, top_p = args[1:]
+    assert temps.dtype == torch.float32 and top_k is None and top_p is None
+    assert bonus_u.shape == (2, 16) and kw["recover_u"].shape == (2, 16)
+    assert args2[0] is logits and args2[1] is md.bonus_logits_indices
+    assert args2[2] is md.target_logits_indices and args2[3].dtype == torch.bfloat16
+
+
 def test_runner_sampling_paths_draw_float32_uniform_noise(monkeypatch):
     """All TPUModelRunner call sites into sample_from_logits_func must draw
     uniform random noise `u` in float32 even when logits are bfloat16."""
@@ -3381,22 +3479,23 @@ def test_runner_sampling_paths_draw_float32_uniform_noise(monkeypatch):
     # 2. _sample_spec_verify_chunk (bonus_u and recover_u)
     seen_recover_dtypes: list[torch.dtype] = []
 
-    def fake_sample_bonus_and_reject(bonus_logits, temps, bonus_u, k, p, **kwargs):
+    def fake_gather_sample_and_reject(logits, b_idx, t_idx, temps, bonus_u, k, p, **kw):
         seen_u_dtypes.append(bonus_u.dtype)
-        seen_recover_dtypes.append(kwargs["recover_u"].dtype)
+        seen_recover_dtypes.append(kw["recover_u"].dtype)
         return torch.zeros((2, 2), dtype=torch.int32)
 
     spec_runner = SimpleNamespace(
-        spec_gather_bonus_and_target_logits=lambda logits, b_idx, t_idx: (
-            bf16_logits,
-            bf16_logits,
+        _padded_sampling_params=lambda start, end, rows, dtype, device, *_: (
+            sampling_params
         ),
-        _build_padded_sampling_params=lambda start, end, logits, *_: sampling_params,
         _temperatures_all_one=lambda start, end: False,
         _sampler_topk_candidates=lambda start, end, grammar: 0,
-        sample_bonus_and_reject=fake_sample_bonus_and_reject,
+        gather_sample_and_reject=fake_gather_sample_and_reject,
         speculative_config=SimpleNamespace(num_speculative_tokens=1),
         rejection_sampler=SimpleNamespace(synthetic_mode=False),
+    )
+    spec_runner._sample_spec_verify_random = (
+        TPUModelRunner._sample_spec_verify_random.__get__(spec_runner)
     )
     md = SimpleNamespace(
         bonus_logits_indices=torch.tensor([0, 1], dtype=torch.int32),
@@ -3496,7 +3595,7 @@ def test_padded_sampling_params_reuse_the_last_upload():
             top_k_cpu_tensor=torch.tensor([5, 100, 0], dtype=torch.int32),
             top_p_cpu_tensor=torch.tensor([0.9, 1.0, 1.0]),
         ),
-        _padded_sampling_params={},
+        _sampling_params_cache={},
     )
     logits = torch.zeros(4, 8)
     build = TPUModelRunner._build_padded_sampling_params
