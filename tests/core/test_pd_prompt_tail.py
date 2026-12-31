@@ -270,11 +270,13 @@ class TestSchedulerTrimming:
             window=16, kv_load_failure_policy="recompute"
         )
         assert nrd_refused.num_computed_tokens == 48
-        assert isinstance(nrd_refused.prompt_token_ids, list)
+        assert not isinstance(nrd_refused.prompt_token_ids, PromptTail)
+        assert list(nrd_refused.prompt_token_ids[:48]) == shared_prefix
 
         nrd_off = _schedule_with_prefix_hit(window=0)
         assert nrd_off.num_computed_tokens == 48
-        assert isinstance(nrd_off.prompt_token_ids, list)
+        assert not isinstance(nrd_off.prompt_token_ids, PromptTail)
+        assert list(nrd_off.prompt_token_ids[:48]) == shared_prefix
 
 
 class TestWorkerPreparationAndStaging:

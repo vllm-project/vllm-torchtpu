@@ -93,6 +93,7 @@ def _build_real_scheduler(
             watermark=0.0,
             async_scheduling=True,
             policy=policy,
+            disable_hybrid_kv_cache_manager=kv_transfer_config is not None,
         ),
         model_config=model_config,
         cache_config=CacheConfig(
