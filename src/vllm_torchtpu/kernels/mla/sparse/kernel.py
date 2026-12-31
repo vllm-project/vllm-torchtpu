@@ -1677,11 +1677,11 @@ def sparse_ragged_paged_attention(
     if dense_plan is not None and num_chunks > 1:
         # A dense step's sparse rows are mostly its decodes, at its start: the
         # chunks past the first then hold no sparse row and their gathers and
-        # attention calls would run empty, so they are skipped together.
+        # attention calls would run empty, so they are skipped together. An
+        # empty chunk writes no row of `q` (an empty grid), so this is exact.
         q, lse = attend_chunks(q, lse, range(1))
         q, lse = lax.cond(
-            causal_dense.sparse_rows_end(dense_plan[0], gather_and_attention_chunk_size)
-            > gather_and_attention_chunk_size,
+            num_live_tokens > gather_and_attention_chunk_size,
             lambda q, lse: attend_chunks(q, lse, range(1, num_chunks)),
             lambda q, lse: (q, lse),
             q,

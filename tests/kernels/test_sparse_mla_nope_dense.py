@@ -147,7 +147,9 @@ def test_selection_bitmap_matches_reference(topk_width):
     bitmap = np.asarray(
         causal_dense.selection_bitmap(jnp.asarray(topk), width, rows + 28)
     )
-    np.testing.assert_array_equal(bitmap, _reference_bitmap(topk, width, bitmap.shape[0]))
+    np.testing.assert_array_equal(
+        bitmap, _reference_bitmap(topk, width, bitmap.shape[0])
+    )
 
 
 @pytest.mark.parametrize("extra_rows", [28, 200])
@@ -169,4 +171,6 @@ def test_selection_bitmap_pooled_rows(extra_rows):
     bitmap = np.asarray(
         causal_dense.selection_bitmap(jnp.asarray(topk), width, rows + extra_rows)
     )
-    np.testing.assert_array_equal(bitmap, _reference_bitmap(topk, width, bitmap.shape[0]))
+    np.testing.assert_array_equal(
+        bitmap, _reference_bitmap(topk, width, bitmap.shape[0])
+    )

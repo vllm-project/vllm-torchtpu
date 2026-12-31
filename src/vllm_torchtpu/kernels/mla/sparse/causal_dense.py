@@ -494,7 +494,6 @@ def plan_dense_rows(
     nothing dense.
     """
     num_tokens = topk_indices.shape[0]
-    max_num_seqs = cu_q_lens.shape[0] - 1
     num_chunks = (num_tokens + chunk_size - 1) // chunk_size
     rows = jnp.arange(num_tokens, dtype=jnp.int32)
     real = rows < token_end
@@ -516,8 +515,9 @@ def plan_dense_rows(
     chunk_end = jnp.minimum(chunk_start + chunk_size, num_tokens)
     pad = num_chunks * chunk_size - num_tokens
     last_sparse = jnp.max(
-        jnp.pad(jnp.where(qualifies | ~real, -1, rows), (0, pad), constant_values=-1)
-        .reshape(num_chunks, chunk_size),
+        jnp.pad(
+            jnp.where(qualifies | ~real, -1, rows), (0, pad), constant_values=-1
+        ).reshape(num_chunks, chunk_size),
         axis=1,
     )
     sparse_rows = jnp.maximum(last_sparse + 1 - chunk_start, 0)

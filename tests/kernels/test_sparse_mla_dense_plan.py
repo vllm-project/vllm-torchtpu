@@ -105,7 +105,9 @@ CASES = [
 @pytest.mark.parametrize("num_tokens,max_num_seqs,q_lens", CASES)
 @pytest.mark.parametrize("max_keys", [0, 4 * TOPK])
 @pytest.mark.parametrize("seed", [0, 1])
-def test_plan_dense_rows_matches_reference(num_tokens, max_num_seqs, q_lens, max_keys, seed):
+def test_plan_dense_rows_matches_reference(
+    num_tokens, max_num_seqs, q_lens, max_keys, seed
+):
     rng = np.random.default_rng(seed)
     topk, cu, _ = _batch(rng, num_tokens, max_num_seqs, q_lens)
     kv_lens = (topk != -1).sum(axis=1).astype(np.int32)
