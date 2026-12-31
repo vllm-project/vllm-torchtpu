@@ -6645,7 +6645,21 @@ class TPUModelRunner(GPUModelRunner):
             )
 
             fused_moe_reads_mask = reads_padding_mask(self.model)
-        if envs.TPU_MOE_SKIP_PADDED_TOKENS or uses_mxfp4_moe or fused_moe_reads_mask:
+        from vllm_torchtpu.distributed import low_latency_all_reduce
+        from vllm_torchtpu.distributed.tpu_communicator import SupportsModelAllReduce
+
+        # The model's own all-reduce, installed below, reads the mask for its
+        # live rows.
+        all_reduce_reads_mask = (
+            isinstance(self.model, SupportsModelAllReduce)
+            and low_latency_all_reduce.wants_padding_mask()
+        )
+        if (
+            envs.TPU_MOE_SKIP_PADDED_TOKENS
+            or uses_mxfp4_moe
+            or fused_moe_reads_mask
+            or all_reduce_reads_mask
+        ):
             max_padded_tokens = self.max_num_tokens
             if isinstance(self.drafter, DFlashProposer):
                 # A DFlash draft forward can outgrow the largest target

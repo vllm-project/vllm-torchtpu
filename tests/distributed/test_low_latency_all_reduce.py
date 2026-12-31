@@ -64,6 +64,29 @@ def test_escape_hatch(groups, monkeypatch):
     assert "is off" in llar._unsupported_reason()
 
 
+def test_live_rows_knob(monkeypatch):
+    assert llar.wants_padding_mask()
+    monkeypatch.setenv("TPU_LOW_LATENCY_ALL_REDUCE_LIVE_ROWS", "0")
+    assert not llar.wants_padding_mask()
+    monkeypatch.delenv("TPU_LOW_LATENCY_ALL_REDUCE_LIVE_ROWS")
+    monkeypatch.setenv("TPU_LOW_LATENCY_ALL_REDUCE", "0")
+    assert not llar.wants_padding_mask()
+
+
+def test_the_runner_mask_alone_makes_the_op_take_it(monkeypatch):
+    # Without TPU_MOE_SKIP_PADDED_TOKENS nothing else reads the mask: the op
+    # itself lifts it at its first call in every trace.
+    monkeypatch.delenv("TPU_MOE_SKIP_PADDED_TOKENS", raising=False)
+    monkeypatch.setattr(llar.token_padding, "_padding_state", None)
+    assert not llar._reads_padding_mask(torch.nn.Module())
+    state = SimpleNamespace(local_padding_mask=torch.zeros(8192, dtype=torch.bool))
+    monkeypatch.setattr(llar.token_padding, "_padding_state", state)
+    assert llar._reads_padding_mask(torch.nn.Module())
+    # A mask kept for another reader (mxfp4 MoE): the knob off leaves the op unmasked.
+    monkeypatch.setenv("TPU_LOW_LATENCY_ALL_REDUCE_LIVE_ROWS", "0")
+    assert not llar._reads_padding_mask(torch.nn.Module())
+
+
 @pytest.mark.parametrize(
     "kwargs, why",
     [

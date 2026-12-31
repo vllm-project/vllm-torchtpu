@@ -23,16 +23,17 @@ all-reduces on it from the smallest compiled bucket the kernel fits up to
 to vLLM's all-reduce.
 The choice is a guard on the token count, which the backbone warmup traces
 each side of (compilation/shape_variants.py); the kernel reads its rank from
-the mesh, so the traces have the same inputs. With TPU_MOE_SKIP_PADDED_TOKENS
-the op also takes the token-padding mask, which the MoE layers read in every trace, and
-moves only the rows up to the step's live ones (the kernel's live-row
-buckets): padded rows past the bucket come out 0. The traces must also read
-the mask in the same order, so this op then takes every bucket, with no
-guard, and runs XLA's all-reduce inside it for the buckets the kernel does
-not serve: with the mask, the prefill all-reduces of the backbone also run
-in this op (psum) instead of vLLM's all-reduce. A model opts in through
-`SupportsModelAllReduce`; `TPU_LOW_LATENCY_ALL_REDUCE=0` keeps XLA's
-all-reduce for every call.
+the mesh, so the traces have the same inputs. When the runner keeps a
+token-padding mask (`TPU_LOW_LATENCY_ALL_REDUCE_LIVE_ROWS`, on by default, or
+TPU_MOE_SKIP_PADDED_TOKENS) the op also takes it and moves only the rows up to
+the step's live ones (the kernel's live-row buckets): padded rows past the
+bucket come out 0. A decode step of 4 requests in the 16-row bucket then moves
+a quarter of the bytes. The traces must also read the mask in the same order,
+so this op then takes every bucket, with no guard, and runs XLA's all-reduce
+inside it for the buckets the kernel does not serve: with the mask, the
+prefill all-reduces of the backbone also run in this op (psum) instead of
+vLLM's all-reduce. A model opts in through `SupportsModelAllReduce`;
+`TPU_LOW_LATENCY_ALL_REDUCE=0` keeps XLA's all-reduce for every call.
 
 Every rank holds the same bf16 result, but not the ring's: outputs are not
 bit-identical to XLA's all-reduce.
@@ -175,24 +176,31 @@ def _get_op(mesh: Any, masked: bool, rows: tuple[int, ...]) -> Any:
     return op
 
 
-def _moe_reads_padding_mask(model: torch.nn.Module) -> bool:
-    """Whether every trace of the model reads the token-padding mask anyway,
-    so an op that takes it at every all-reduce lifts it at the same point in
-    every trace (shape_variants refuses traces whose inputs differ).
+def wants_padding_mask() -> bool:
+    """Whether the runner should keep a token-padding mask for this op's live
+    rows. Read from the config alone, before the model's all-reduce is set up."""
+    return envs.TPU_LOW_LATENCY_ALL_REDUCE and envs.TPU_LOW_LATENCY_ALL_REDUCE_LIVE_ROWS
 
-    With TPU_MOE_SKIP_PADDED_TOKENS every path of the FP8 MoE method reads it
-    (the fused decode and EP kernels, moe_tp_decode, the GMM path) except
-    the adaptive fused EP kernel, chosen at weight load, before this runs.
-    (What keeps the traces aligned is the op reading the mask at its own
-    first call in every trace; this check keeps the mask an input of every
-    trace at all.)
+
+def _reads_padding_mask(model: torch.nn.Module) -> bool:
+    """Whether the op takes the token-padding mask at every all-reduce. It
+    then lifts it at the same point in every trace, its own first call
+    (shape_variants refuses traces whose inputs differ), so the traces stay
+    aligned whatever else reads it.
+
+    With TPU_MOE_SKIP_PADDED_TOKENS the MoE layers read it too: every path of
+    the FP8 MoE method (the fused decode and EP kernels, moe_tp_decode, the
+    GMM path) except the adaptive fused EP kernel, chosen at weight load,
+    before this runs, so the op keeps to the FP8 methods there.
     """
     from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 
     from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8MoEMethodTPU
 
-    if not envs.TPU_MOE_SKIP_PADDED_TOKENS or token_padding._padding_state is None:
+    if token_padding._padding_state is None:
         return False
+    if not envs.TPU_MOE_SKIP_PADDED_TOKENS:
+        return wants_padding_mask()
     methods = [m._quant_method for m in model.modules() if isinstance(m, MoERunner)]
     return bool(methods) and all(
         isinstance(qm, VllmFp8MoEMethodTPU)
@@ -244,7 +252,7 @@ class LowLatencyAllReduce:
         if indices != list(range(n)):
             # The kernel addresses its partners by mesh index.
             raise RuntimeError(f"low-latency all-reduce: mesh indices {indices}")
-        self._masked = _moe_reads_padding_mask(model)
+        self._masked = _reads_padding_mask(model)
         self._rows = tuple(rows)
         self._op = _get_op(mesh, self._masked, self._rows)
         sizes = vllm_config.compilation_config.compile_sizes or []
