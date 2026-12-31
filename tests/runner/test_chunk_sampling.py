@@ -708,6 +708,7 @@ def test_greedy_verify_argmax_first_matches_dense_reference(
         bonus_logits_indices=torch.tensor([3, 5], dtype=torch.int32),
         segment_ids=torch.tensor([0, 0, 0, 1], dtype=torch.int64),
         group_indices=torch.tensor([0, 1, 2, 0], dtype=torch.int32),
+        draft_flags=None,
     )
     min_toks = _below_min_tokens(1) if use_min_tokens else None
     runner = _runner(all_greedy=True, spec_k=3, synthetic=synthetic)

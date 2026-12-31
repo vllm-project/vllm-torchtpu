@@ -6421,7 +6421,7 @@ class TPUModelRunner(GPUModelRunner):
             target_argmax=target_argmax,
             apply_topk_topp=apply_topk_topp,
             draft_probs=draft_probs,
-            draft_flags=md.draft_flags,
+            draft_flags=getattr(md, "draft_flags", None),
         )
         for proc in processors:
             proc.finish(next_tokens)
