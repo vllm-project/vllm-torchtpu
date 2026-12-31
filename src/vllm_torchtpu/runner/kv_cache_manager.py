@@ -50,6 +50,7 @@ from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
+    KVCacheGroupSpec,
     KVCacheSpec,
     KVCacheTensor,
     MambaSpec,
@@ -124,6 +125,7 @@ from vllm_torchtpu.utils import synchronize_tensors
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
+    from vllm_torchtpu.kernels.mla.kv_cache_utils import SparseMLAKVCacheSpec
     from vllm_torchtpu.models.deepseek_v41.kv_cache import DsV41KVCacheAllocator
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
@@ -284,7 +286,7 @@ def check_kv_caches_cover_block_ids(
         for layer_name in kv_cache_tensor.layers:
             spec = spec_for_layer(layer_name)
             if not isinstance(spec, AttentionSpec) or isinstance(
-                spec, (MLAAttentionSpec, SlidingWindowMLASpec)
+                spec, MLAAttentionSpec
             ):
                 continue
             kv_cache = kv_caches.get(layer_name)
@@ -341,51 +343,130 @@ def _warn_if_kv_cache_is_padded(
     )
 
 
-def _attention_region_geometry_key(
+def _resolve_layer_native_kv_cache_geometry(
     layer_name: str,
     spec: KVCacheSpec,
+    num_blocks: int,
+    *,
     static_forward_context: Mapping[str, Any],
-    attn_subpage_layout: Mapping[str, tuple[int, int]],
-    block_stride: int,
-) -> tuple[Any, ...] | None:
-    """Bucket key grouping layers that allocate identical native KV arrays."""
-    if isinstance(spec, MambaSpec):
-        return None
-    module = static_forward_context.get(layer_name)
+    backend_cls: type[_TpuKVCacheBackend] | None,
+    attn_subpage_layout: Mapping[str, tuple[int, int]] = {},
+    vllm_config: Any = None,
+    owned_block_shapes: Mapping[str, tuple[int, ...]] | None = None,
+) -> tuple[
+    list[tuple[tuple[int, ...], torch.dtype]] | None,
+    tuple[SparseMLAKVCacheSpec, SparseMLAKVCacheSpec] | None,
+]:
+    """Return ``(geometry, sparse_specs)`` for one attention layer.
+
+    ``geometry`` is the exact ``[(shape, dtype), ...]`` list of native TPU
+    arrays allocated for ``layer_name`` at ``num_blocks`` (or ``None`` for
+    non-attention / Mamba specs). Used uniformly for HMA budget sizing,
+    dual-bank region bucketing, and device cache allocation so all three
+    agree on every layer's native array geometry.
+    """
+    if isinstance(spec, MambaSpec) or not isinstance(spec, AttentionSpec):
+        return None, None
+    attn_module = static_forward_context.get(layer_name)
     if isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec)):
-        if getattr(module, "use_sparse", False) is True:
-            return (
-                "sparse_mla",
-                block_stride,
+        if getattr(attn_module, "use_sparse", False) is True:
+            sparse_specs = PallasMLAttentionBackend.get_sparse_kv_cache_specs(
+                num_blocks,
                 spec.block_size,
                 spec.head_size,
                 spec.dtype,
             )
-        if isinstance(module, TpuOwnedKVCache):
-            one_block = module.kv_cache_shape(1)
-            if one_block is not None:
-                return ("owned_mla", block_stride, tuple(one_block), spec.dtype)
-        kind = "indexer" if isinstance(module, DeepseekV32IndexerCache) else "dense_mla"
-        return (
-            kind,
-            block_stride,
+            return (
+                [(tuple(s.shape), s.torch_dtype) for s in sparse_specs],
+                sparse_specs,
+            )
+        if owned_block_shapes and layer_name in owned_block_shapes:
+            one_block = owned_block_shapes[layer_name]
+            return [((num_blocks, *one_block[1:]), spec.dtype)], None
+        if isinstance(attn_module, TpuOwnedKVCache):
+            owned_shape = attn_module.kv_cache_shape(num_blocks)
+            if owned_shape is not None:
+                if num_blocks != 1:
+                    one_block = attn_module.kv_cache_shape(1)
+                    block_shape = None if one_block is None else tuple(one_block)
+                    if block_shape is None or tuple(owned_shape) != (
+                        num_blocks,
+                        *block_shape[1:],
+                    ):
+                        raise ValueError(
+                            f"{layer_name}: kv_cache_shape({num_blocks})="
+                            f"{tuple(owned_shape)}, expected leading dim "
+                            f"{num_blocks} and block shape {block_shape}"
+                        )
+                return [(tuple(owned_shape), spec.dtype)], None
+        is_indexer = (
+            isinstance(attn_module, DeepseekV32IndexerCache)
+            if attn_module is not None
+            else (
+                _is_deepseek_v32_indexer_spec(spec)
+                and (
+                    spec.page_size_padded is not None
+                    or spec.state_content_bytes is not None
+                )
+            )
+        )
+        mla_backend_cls = (
+            VllmTPUDeepseekV32IndexerBackend if is_indexer else PallasMLAttentionBackend
+        )
+        kv_cache_shape = mla_backend_cls.get_kv_cache_shape(
+            num_blocks,
             spec.block_size,
             spec.num_kv_heads,
             spec.head_size,
             spec.dtype,
         )
-    if isinstance(spec, AttentionSpec):
-        kbs, split = attn_subpage_layout.get(layer_name, (spec.block_size, 1))
-        return (
-            "attention",
-            block_stride,
-            kbs,
-            split,
-            spec.num_kv_heads,
-            spec.head_size,
-            spec.dtype,
-        )
-    return None
+        return [(tuple(kv_cache_shape), spec.dtype)], None
+
+    attn_backend = (
+        backend_cls
+        if backend_cls is not None
+        else cast("type[_TpuKVCacheBackend]", PallasAttentionBackend)
+    )
+    kbs, subpage_split = attn_subpage_layout.get(layer_name, (spec.block_size, 1))
+    page_tokens = (
+        dcp_replicated_page_tokens(attn_module, kbs, vllm_config)
+        if vllm_config is not None
+        and getattr(vllm_config, "parallel_config", None) is not None
+        else kbs
+    )
+    kv_cache_shape = attn_backend.get_kv_cache_shape(
+        num_blocks * subpage_split,
+        page_tokens,
+        spec.num_kv_heads,
+        spec.head_size,
+        spec.dtype,
+    )
+    return [(tuple(kv_cache_shape), spec.dtype)], None
+
+
+def _layer_native_kv_cache_geometry(
+    layer_name: str,
+    spec: KVCacheSpec,
+    num_blocks: int,
+    *,
+    static_forward_context: Mapping[str, Any],
+    backend_cls: type[_TpuKVCacheBackend] | None,
+    attn_subpage_layout: Mapping[str, tuple[int, int]] = {},
+    vllm_config: Any = None,
+    owned_block_shapes: Mapping[str, tuple[int, ...]] | None = None,
+) -> list[tuple[tuple[int, ...], torch.dtype]] | None:
+    """Return the native ``[(shape, dtype), ...]`` list for one layer."""
+    geometry, _ = _resolve_layer_native_kv_cache_geometry(
+        layer_name,
+        spec,
+        num_blocks,
+        static_forward_context=static_forward_context,
+        backend_cls=backend_cls,
+        attn_subpage_layout=attn_subpage_layout,
+        vllm_config=vllm_config,
+        owned_block_shapes=owned_block_shapes,
+    )
+    return geometry
 
 
 def _assign_non_colliding_regions(
@@ -436,6 +517,19 @@ def _assign_non_colliding_regions(
 
 
 @runtime_checkable
+class DcpShardedAttentionLayer(Protocol):
+    """Attention layer that explicitly declares whether its KV cache is
+    sharded across decode-context-parallel ranks.
+
+    Conforming layers expose ``dcp_sharded: bool``; non-conforming MLA layers
+    default to ``True`` (vLLM's standard MLA behavior).
+    """
+
+    @property
+    def dcp_sharded(self) -> bool: ...
+
+
+@runtime_checkable
 class LoopSourceAttentionLayer(Protocol):
     """Attention layer that reads a separate source layer's KV cache while
     writing its own KV cache in the same step (dual-bank loop attention).
@@ -454,6 +548,9 @@ def _resolve_attention_regions(
     static_forward_context: Mapping[str, Any],
     per_layer_spec: Callable[[str], KVCacheSpec],
     attn_subpage_layout: Mapping[str, tuple[int, int]],
+    kv_cache_groups: Sequence[KVCacheGroupSpec] = (),
+    backend_cls: type[_TpuKVCacheBackend] | None = None,
+    vllm_config: Any = None,
 ) -> dict[str, tuple[int, int]]:
     """Map each layer in ``kv_cache_tensors`` to its ``(offset, block_stride)`` region.
 
@@ -463,7 +560,8 @@ def _resolve_attention_regions(
     aliases the live read with the in-place write and forces full-pool buffer
     copies. Reassign colliding groups within the existing regions of the same
     native cache geometry so HBM usage, block budget, and intra-group
-    exclusivity are unchanged.
+    exclusivity (including sibling ``KVCacheTensor``s of the same
+    ``KVCacheGroupSpec``) are unchanged.
     """
     default_region: dict[str, tuple[int, int]] = {}
     layer_bucket: dict[str, tuple[Any, ...]] = {}
@@ -477,14 +575,17 @@ def _resolve_attention_regions(
                 tensor.block_stride,
             )
             default_region[layer_name] = region
-            bucket = _attention_region_geometry_key(
+            geom = _layer_native_kv_cache_geometry(
                 layer_name,
                 per_layer_spec(layer_name),
-                static_forward_context,
-                attn_subpage_layout,
-                tensor.block_stride,
+                1,
+                static_forward_context=static_forward_context,
+                backend_cls=backend_cls,
+                attn_subpage_layout=attn_subpage_layout,
+                vllm_config=vllm_config,
             )
-            if bucket is not None:
+            if geom is not None:
+                bucket: tuple[Any, ...] = (tensor.block_stride, tuple(geom))
                 layer_bucket[layer_name] = bucket
                 seen = bucket_region_sets.setdefault(bucket, set())
                 if region not in seen:
@@ -509,6 +610,12 @@ def _resolve_attention_regions(
     ):
         return default_region
 
+    group_siblings: dict[str, set[str]] = {}
+    for group in kv_cache_groups:
+        members = set(group.layer_names)
+        for layer_name in group.layer_names:
+            group_siblings.setdefault(layer_name, set()).update(members)
+
     assigned = dict(default_region)
     for regions in bucket_regions.values():
         regions.sort()
@@ -531,11 +638,19 @@ def _resolve_attention_regions(
                 tuple(sorted(buckets, key=repr)),
             )
             continue
-        bucket = next(iter(buckets))
-        assert bucket is not None
-        pool = bucket_regions[bucket]
+        tensor_bucket = next(iter(buckets))
+        assert tensor_bucket is not None
+        pool = bucket_regions[tensor_bucket]
+        tensor_layer_set = set(layers)
         forbidden = {
-            layer: {assigned[other] for other in conflicts_by_layer.get(layer, ())}
+            layer: (
+                {assigned[other] for other in conflicts_by_layer.get(layer, ())}
+                | {
+                    assigned[sib]
+                    for sib in group_siblings.get(layer, ())
+                    if sib not in tensor_layer_set and sib in assigned
+                }
+            )
             for layer in layers
         }
         cur = _assign_non_colliding_regions(layers, pool, assigned, forbidden)
@@ -552,7 +667,7 @@ def _resolve_attention_regions(
         assert len(cur) == len(layers), (
             "Reassigned KV cache regions within a group must remain distinct"
         )
-        assert set(cur.values()).issubset(bucket_region_sets[bucket]), (
+        assert set(cur.values()).issubset(bucket_region_sets[tensor_bucket]), (
             "Reassigned KV cache regions must stay within existing pool regions"
         )
         assigned.update(cur)
@@ -939,7 +1054,11 @@ class KVCacheManager:
                 if layer_name in kv_cache_spec:
                     continue
                 mla_sliding_window = attn_module.sliding_window
-                mla_dcp_sharded = getattr(attn_module, "dcp_sharded", True)
+                mla_dcp_sharded = (
+                    attn_module.dcp_sharded
+                    if isinstance(attn_module, DcpShardedAttentionLayer)
+                    else True
+                )
                 sparse_page_size = (
                     None
                     if self.runner._hybrid_uniform_page_size_bytes is not None
@@ -1107,18 +1226,21 @@ class KVCacheManager:
             pin_page_size=not subpage_packing,
         )
         # After normalization: vLLM groups layers by their normalized specs.
-        # Under layer-outer layouts, MLA + SlidingWindowMLA coexisting with
-        # smaller-page DSA indexer K-caches cannot keep mixed page sizes in
-        # separate groups, so pad non-DSv4 MLA-family specs up front. Under
-        # block-outermost layouts (e.g. BLNHC), mixed MLA + Indexer pages pack
-        # natively in one full-attention group without padding.
+        # When HMA is on under layer-outer layouts, MLA + SlidingWindowMLA
+        # coexisting with smaller-page DSA indexer K-caches cannot keep mixed
+        # page sizes in separate groups, so pad non-DSv4 MLA-family specs up
+        # front. When HMA is off, vLLM promotes window specs into one uniform-
+        # type group with per-layer pages, so indexer layers keep their native
+        # page size. Under block-outermost layouts (e.g. BLNHC), mixed MLA +
+        # Indexer pages pack natively without upfront padding.
         non_dsv4_specs = {
             name: unwrap_layer_spec(entry)
             for name, entry in kv_cache_spec.items()
             if name not in ds_v4_layers and name not in ds_v41_layers
         }
         if (
-            any(
+            hma_enabled
+            and any(
                 isinstance(spec, SlidingWindowMLASpec)
                 for spec in non_dsv4_specs.values()
             )
@@ -1242,21 +1364,66 @@ class KVCacheManager:
         # Layouts that cannot share a packed pool need separate native arrays;
         # identical geometries can still share an array across
         # groups because each block ID belongs to only one group at a time.
+        config = self.runner.vllm_config
+        groups = get_kv_cache_groups(config, kv_cache_specs.copy())
+        if len(groups) <= 1:
+            return kv_cache_specs
+        compilation_config = getattr(config, "compilation_config", None)
+        static_forward_context = (
+            compilation_config.static_forward_context
+            if compilation_config is not None
+            else {}
+        )
         if self._is_block_outermost_kv_layout() and all(
             isinstance(
                 unwrap_layer_spec(spec), (MLAAttentionSpec, SlidingWindowMLASpec)
             )
             for spec in kv_cache_specs.values()
         ):
-            # Under block-outermost layouts, MLA-family specs (e.g. MLA +
-            # SlidingWindowMLA + Indexer) pack mixed page sizes side-by-side
-            # per block rather than padding to a single uniform page.
-            return kv_cache_specs
-        config = self.runner.vllm_config
-        groups = get_kv_cache_groups(config, kv_cache_specs.copy())
-        if len(groups) <= 1:
-            return kv_cache_specs
-        native_pages = {}
+            # Under block-outermost layouts, MLA-family specs can pack mixed
+            # page sizes side-by-side without padding only when every distinct
+            # native (region_offset, geometry) array across groups fits within
+            # the scheduler's per-block row budget (`bytes_per_block`).
+            distinct_region_bytes: dict[
+                tuple[int, tuple[tuple[tuple[int, ...], torch.dtype], ...]], int
+            ] = {}
+            max_group_bytes = 0
+            block_alignment = 1
+            for group in groups:
+                named = group_named_specs(group)
+                layers_by_spec: dict[KVCacheSpec, list[str]] = {}
+                for layer_name in group.layer_names:
+                    spec = named[layer_name]
+                    layers_by_spec.setdefault(spec, []).append(layer_name)
+                byte_offset = 0
+                for spec, layer_names in layers_by_spec.items():
+                    block_alignment = math.lcm(
+                        block_alignment, spec.get_block_stride_alignment()
+                    )
+                    for index, layer_name in enumerate(layer_names):
+                        geom = _layer_native_kv_cache_geometry(
+                            layer_name,
+                            spec,
+                            1,
+                            static_forward_context=static_forward_context,
+                            backend_cls=backend_cls,
+                            vllm_config=config,
+                            owned_block_shapes=owned_block_shapes,
+                        )
+                        assert geom is not None
+                        distinct_region_bytes[
+                            (byte_offset + index * spec.page_size_bytes, tuple(geom))
+                        ] = sum(
+                            math.prod(shape) * dtype.itemsize for shape, dtype in geom
+                        )
+                    byte_offset += len(layer_names) * spec.page_size_bytes
+                max_group_bytes = max(max_group_bytes, byte_offset)
+            bytes_per_block = (
+                (max_group_bytes + block_alignment - 1) // block_alignment
+            ) * block_alignment
+            if sum(distinct_region_bytes.values()) <= bytes_per_block:
+                return kv_cache_specs
+        native_pages: dict[tuple[tuple[tuple[int, ...], torch.dtype], ...], int] = {}
         for group in groups:
             leaves = group_leaf_specs(group)
             assert leaves and all(isinstance(leaf, AttentionSpec) for leaf in leaves), (
@@ -1277,35 +1444,33 @@ class KVCacheManager:
                     f"must own the same shape; group {group.layer_names} has "
                     f"owned shapes {sorted(owned)}"
                 )
-            for leaf in leaves:
+            named = group_named_specs(group)
+            for layer_name in group.layer_names:
+                leaf = named[layer_name]
                 assert isinstance(leaf, AttentionSpec)
-                backend: type[_TpuKVCacheBackend]
-                if (
-                    _is_deepseek_v32_indexer_spec(leaf)
-                    and leaf.page_size_padded is not None
-                ):
-                    backend = cast(
-                        "type[_TpuKVCacheBackend]", VllmTPUDeepseekV32IndexerBackend
-                    )
-                elif isinstance(leaf, (MLAAttentionSpec, SlidingWindowMLASpec)):
-                    backend = PallasMLAttentionBackend
-                else:
-                    backend = backend_cls
-                shape = (
-                    next(iter(owned))
-                    if owned
-                    else tuple(
-                        backend.get_kv_cache_shape(
-                            1,
-                            leaf.block_size,
-                            leaf.num_kv_heads,
-                            leaf.head_size,
-                            leaf.dtype,
-                        )
-                    )
+                geom = _layer_native_kv_cache_geometry(
+                    layer_name,
+                    leaf,
+                    1,
+                    static_forward_context=static_forward_context,
+                    backend_cls=backend_cls,
+                    vllm_config=config,
+                    owned_block_shapes=owned_block_shapes,
                 )
-                native_pages[shape, leaf.dtype] = math.prod(shape) * leaf.dtype.itemsize
-        if len(native_pages) <= 1:
+                assert geom is not None
+                native_pages[tuple(geom)] = sum(
+                    math.prod(shape) * dtype.itemsize for shape, dtype in geom
+                )
+        if (
+            len(native_pages) <= 1
+            and len(
+                {
+                    unwrap_layer_spec(spec).page_size_bytes
+                    for spec in kv_cache_specs.values()
+                }
+            )
+            <= 1
+        ):
             return kv_cache_specs
         # Each layer position can contain at most one array of each native
         # geometry. Repeated groups with the same geometry add no HBM cost.
@@ -2710,6 +2875,11 @@ class KVCacheManager:
         # Caches allocated on the device below (shared attention regions, then
         # per-layer attention and mamba caches), flushed after the loop.
         device_caches: list[torch.Tensor] = []
+        total_budget = (
+            kv_cache_config.kv_cache_tensors[0].size
+            if kv_cache_config.kv_cache_tensors
+            else None
+        )
 
         def allocate_attention_region(
             region: tuple[int, int],
@@ -2735,6 +2905,14 @@ class KVCacheManager:
                     f"budget: region={region}, allocated={allocated_bytes}, "
                     f"required={required_bytes}, budget={budget}"
                 )
+                if total_budget is not None and not use_block_major:
+                    total_allocated_bytes = sum(cache.nbytes for cache in device_caches)
+                    assert total_allocated_bytes + required_bytes <= total_budget, (
+                        "Native TPU attention arrays exceed the total KV cache "
+                        f"budget: region={region}, "
+                        f"total_allocated={total_allocated_bytes}, "
+                        f"required={required_bytes}, total_budget={total_budget}"
+                    )
             # Allocate on the device: a host tensor staged through `.to()` costs
             # about twice the cache size in host RAM per worker.
             caches = tuple(
@@ -2762,6 +2940,9 @@ class KVCacheManager:
                 forward_context,
                 layer_name_to_spec.__getitem__,
                 attn_subpage_layout,
+                kv_cache_groups=kv_cache_config.kv_cache_groups,
+                backend_cls=backend_cls,
+                vllm_config=self.runner.vllm_config,
             )
             region_specs: dict[tuple[int, int], list[tuple[str, KVCacheSpec]]] = {}
             for tensor in kv_cache_config.kv_cache_tensors:
@@ -2813,6 +2994,13 @@ class KVCacheManager:
                     device=self.runner.device,
                 )
             device_caches.extend(shared_attention_caches.values())
+            if total_budget is not None:
+                total_shared_bytes = sum(cache.nbytes for cache in device_caches)
+                assert total_shared_bytes <= total_budget, (
+                    "Shared TPU attention arrays exceed the total KV cache "
+                    f"budget: allocated={total_shared_bytes}, "
+                    f"total_budget={total_budget}"
+                )
 
         for kv_cache_tensor in (
             [] if (_is_ds_v4 or _is_ds_v41) else kv_cache_config.kv_cache_tensors
@@ -2859,28 +3047,6 @@ class KVCacheManager:
                 elif isinstance(
                     kv_cache_spec, (MLAAttentionSpec, SlidingWindowMLASpec)
                 ):
-                    attn_module = self.runner.vllm_config.compilation_config.static_forward_context.get(  # noqa: E501
-                        layer_name
-                    )
-                    if getattr(attn_module, "use_sparse", False):
-                        assert attn_module is not None
-                        # Split (nope, rope) cache; each half's shape and dtype
-                        # come from its own layout spec.
-                        specs = PallasMLAttentionBackend.get_sparse_kv_cache_specs(
-                            num_blocks,
-                            kv_cache_spec.block_size,
-                            kv_cache_spec.head_size,
-                            kv_cache_spec.dtype,
-                        )
-                        mla_dispatch.admit_layer(
-                            self.runner, attn_module, specs, kv_cache_spec.block_size
-                        )
-                        attn_module.mla_kv_spec = specs
-                        kv_caches[layer_name] = allocate_attention_region(
-                            region,
-                            [(tuple(spec.shape), spec.torch_dtype) for spec in specs],
-                        )
-                        continue
                     # SPMD Cache Invariance Details for
                     # Multi-Head Latent Attention (MLA):
                     # Because MLA maps all attention heads onto a single joint
@@ -2890,44 +3056,33 @@ class KVCacheManager:
                     # Each device partition consistently retains a complete, unsliced
                     # replication of the compressed latent cache structure across
                     # multi-chip execution loops.
-                    mla_backend_cls = (
-                        VllmTPUDeepseekV32IndexerBackend
-                        if isinstance(attn_module, DeepseekV32IndexerCache)
-                        else PallasMLAttentionBackend
+                    geometry, sparse_specs = _resolve_layer_native_kv_cache_geometry(
+                        layer_name,
+                        kv_cache_spec,
+                        num_blocks,
+                        static_forward_context=forward_context,
+                        backend_cls=backend_cls,
+                        attn_subpage_layout=attn_subpage_layout,
+                        vllm_config=self.runner.vllm_config,
                     )
-                    owned_shape = (
-                        attn_module.kv_cache_shape(num_blocks)
-                        if isinstance(attn_module, TpuOwnedKVCache)
-                        else None
-                    )
-                    if owned_shape is not None:
-                        assert isinstance(attn_module, TpuOwnedKVCache)
-                        one_block = attn_module.kv_cache_shape(1)
-                        block_shape = None if one_block is None else tuple(one_block)
-                        if block_shape is None or tuple(owned_shape) != (
-                            num_blocks,
-                            *block_shape[1:],
-                        ):
-                            raise ValueError(
-                                f"{layer_name}: kv_cache_shape({num_blocks})="
-                                f"{tuple(owned_shape)}, expected leading dim "
-                                f"{num_blocks} and block shape {block_shape}"
-                            )
-                    kv_cache_shape = (
-                        owned_shape
-                        if owned_shape is not None
-                        else mla_backend_cls.get_kv_cache_shape(
-                            num_blocks,
+                    assert geometry is not None
+                    if sparse_specs is not None:
+                        attn_module = forward_context.get(layer_name)
+                        assert attn_module is not None
+                        mla_dispatch.admit_layer(
+                            self.runner,
+                            attn_module,
+                            sparse_specs,
                             kv_cache_spec.block_size,
-                            kv_cache_spec.num_kv_heads,
-                            kv_cache_spec.head_size,
-                            kv_cache_spec.dtype,
                         )
-                    )
-                    dtype = kv_cache_spec.dtype
-                    kv_caches[layer_name] = allocate_attention_region(
-                        region, [(tuple(kv_cache_shape), dtype)]
-                    )[0]
+                        attn_module.mla_kv_spec = sparse_specs
+                        kv_caches[layer_name] = allocate_attention_region(
+                            region, geometry
+                        )
+                        continue
+                    kv_caches[layer_name] = allocate_attention_region(region, geometry)[
+                        0
+                    ]
                 elif isinstance(kv_cache_spec, AttentionSpec):
                     if self.runner.use_spmd:
                         num_kv_heads = kv_cache_spec.num_kv_heads
@@ -2946,25 +3101,18 @@ class KVCacheManager:
                         kv_caches[layer_name] = bundle_view_by_name[layer_name]
                     else:
                         assert backend_cls is not None
-                        kbs, subpage_split = attn_subpage_layout.get(
-                            layer_name, (kv_cache_spec.block_size, 1)
+                        geometry, _ = _resolve_layer_native_kv_cache_geometry(
+                            layer_name,
+                            kv_cache_spec,
+                            num_blocks,
+                            static_forward_context=forward_context,
+                            backend_cls=backend_cls,
+                            attn_subpage_layout=attn_subpage_layout,
+                            vllm_config=self.runner.vllm_config,
                         )
-                        kv_cache_shape = backend_cls.get_kv_cache_shape(
-                            num_blocks * subpage_split,
-                            dcp_replicated_page_tokens(
-                                self.runner.vllm_config.compilation_config.static_forward_context.get(  # noqa: E501
-                                    layer_name
-                                ),
-                                kbs,
-                                self.runner.vllm_config,
-                            ),
-                            kv_cache_spec.num_kv_heads,
-                            kv_cache_spec.head_size,
-                            kv_cache_spec.dtype,
-                        )
-                        dtype = kv_cache_spec.dtype
+                        assert geometry is not None
                         kv_caches[layer_name] = allocate_attention_region(
-                            region, [(tuple(kv_cache_shape), dtype)]
+                            region, geometry
                         )[0]
                 else:
                     raise NotImplementedError

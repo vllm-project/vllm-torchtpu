@@ -809,7 +809,7 @@ class PallasAttentionBackend(AttentionBackend):
     def supported_kv_cache_layouts(cls) -> tuple[VllmKVCacheLayout, ...]:
         if envs.VLLM_TPU_BLOCK_MAJOR_KV:
             return (VllmKVCacheLayout.BLNHC,)
-        return (VllmKVCacheLayout.LBNHC, VllmKVCacheLayout.BLNHC)
+        return (VllmKVCacheLayout.LBNHC,)
 
     @classmethod
     def supports_subpage_packing(cls) -> bool:
