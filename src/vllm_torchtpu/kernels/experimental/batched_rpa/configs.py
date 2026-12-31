@@ -269,20 +269,7 @@ MAX_SCHEDULE_CHUNKS = 128
 
 def worst_case_schedule_chunks(cfgs: "RpaConfigs") -> int:
     """Chunks of `cfgs.max_steps_ub` steps the shape's worst case fills: each
-    q block of each sequence paired with every KV block it can visit. That is
-    every block of a full block table, except in the new-token pass
-    (NEW_TOKENS_ONLY), which visits only the blocks of the sequence's new
-    tokens (under context parallelism those are global positions, so they
-    can span more blocks than the rank-local block table holds), and except
-    under a causal sliding window, which bounds the blocks of every q block.
-    A non-causal window bounds only the first of them: a non-causal q block
-    visits every KV block from its window's start to the sequence's end
-    (schedule.py's get_end_k_idx), so it counts the whole block table.
-    Under speculative decoding (decode_query_size > 1) a sequence can run
-    past its block table by up to decode_query_size tokens: a drafter's
-    rows attend to the tokens they draft past the scheduled ones (the
-    runner's _draft_attention_calls; Eagle3's later steps reach K - 1 past,
-    a DFlash block K + 1), so the full table counts that many more."""
+    q block of each sequence paired with every KV block it can visit."""
     # A sequence without new tokens has no q block (schedule.py's seq_loop),
     # so a call of total_q_tokens tokens has at most that many sequences
     # with one, whatever num_seqs its bucket pads to.
@@ -297,6 +284,9 @@ def worst_case_schedule_chunks(cfgs: "RpaConfigs") -> int:
     # its first query's window start to its last query (schedule.py's
     # q_loop): a span of sliding_window + bq - 1 tokens, which touches at
     # most cdiv(sliding_window + bq - 2, bkv) + 1 blocks.
+    # A non-causal q block visits every KV block from its window's start to
+    # the sequence's end (schedule.py's get_end_k_idx), so a non-causal
+    # window bounds nothing here and the whole block table counts.
     window_kv_blocks = None
     if cfgs.model.causal and cfgs.model.sliding_window is not None:
         window_kv_blocks = (
@@ -313,7 +303,9 @@ def worst_case_schedule_chunks(cfgs: "RpaConfigs") -> int:
         # holding the sequence's first new token to the one holding the q
         # block's last token (schedule.py's q_loop), at most visits(j) of
         # them. visits grows with j, so the worst case puts every q block
-        # past the sequences' first ones in one sequence.
+        # past the sequences' first ones in one sequence. Under context
+        # parallelism these are global positions, so they can span more
+        # blocks than the rank-local block table holds.
         def visits(j: int) -> int:
             return capped(pl.cdiv((j + 1) * cfgs.bq_sz - 1, cfgs.bkv_sz) + 1)
 
@@ -321,6 +313,9 @@ def worst_case_schedule_chunks(cfgs: "RpaConfigs") -> int:
         pairs += sum(visits(j) for j in range(1, extra_q_blocks + 1))
     else:
         kv_tokens = cfgs.serve.pages_per_seq * cfgs.serve.page_size
+        # Under speculative decoding a drafter's rows attend to the tokens
+        # they draft past the scheduled ones, up to decode_query_size tokens
+        # past the block table.
         if cfgs.serve.decode_query_size > 1:
             kv_tokens += cfgs.serve.decode_query_size
         q_blocks = active_seqs + extra_q_blocks
