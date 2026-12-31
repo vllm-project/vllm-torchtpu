@@ -148,6 +148,7 @@ def test_tpu_builder_builds_gcd_strided_groups_and_warns_on_padding(
             shapes=((2, 64),),
             dtypes=(torch.bfloat16,),
             page_size_padded=attn.spec.page_size_bytes,
+            tp_replicated=True,
         ),
         enable_prefix_caching=True,
     )
@@ -407,7 +408,12 @@ def test_update_mamba_page_size_padded_charges_each_mamba_bucket_real_page(monke
         enable_prefix_caching=True,
     )
     large_mamba = MambaManager.layer_config(
-        MambaSpec(block_size=16, shapes=((16, 64),), dtypes=(torch.bfloat16,)),
+        MambaSpec(
+            block_size=16,
+            shapes=((16, 64),),
+            dtypes=(torch.bfloat16,),
+            tp_replicated=True,
+        ),
         enable_prefix_caching=True,
     )
     layers = {
@@ -552,7 +558,12 @@ def test_select_attention_free_compact_mamba_layout_uses_gcd_builder(monkeypatch
         enable_prefix_caching=True,
     )
     large_mamba = MambaManager.layer_config(
-        MambaSpec(block_size=16, shapes=((16, 64),), dtypes=(torch.bfloat16,)),
+        MambaSpec(
+            block_size=16,
+            shapes=((16, 64),),
+            dtypes=(torch.bfloat16,),
+            tp_replicated=True,
+        ),
         enable_prefix_caching=True,
     )
     layers = {
