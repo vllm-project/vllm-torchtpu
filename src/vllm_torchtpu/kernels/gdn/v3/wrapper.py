@@ -338,6 +338,46 @@ def outer_kernel(
     _run()
 
 
+def row_parts(num_tokens: int, num_seqs: int, out_row_parts: int) -> int:
+    """The `out_row_parts` `fused_conv1d_gdn` takes for this step's shape, 1
+    where it cannot split: decode-shaped programs (no separate PER_SEQ call),
+    and steps whose one-token decodes (up to `num_seqs`, written by the ring
+    kernel into the first call's buffer) may not fit in the first chunk."""
+    if (
+        out_row_parts > 1
+        and num_tokens > num_seqs
+        and num_tokens % out_row_parts == 0
+        and num_seqs <= num_tokens // out_row_parts
+    ):
+        return out_row_parts
+    return 1
+
+
+def _row_part_bounds(
+    query_start_loc: jax.Array, num_rows: int, parts: int, chunk: int
+) -> list[jax.Array]:
+    """Row bounds of `parts` PER_SEQ calls, each ending at or past its equal
+    row chunk's end: a bound inside a sequence moves up to that sequence's
+    next tile boundary (a multiple of `chunk` rows from its start), so the
+    sequence runs in the same tiles as in one call."""
+    bounds = [jnp.int32(0)]
+    num_seqs = query_start_loc.shape[0] - 1
+    for j in range(1, parts):
+        row = j * num_rows // parts
+        seq = jnp.clip(
+            jnp.searchsorted(query_start_loc, row, side="right", method="compare_all")
+            - 1,
+            0,
+            num_seqs - 1,
+        )
+        start, end = query_start_loc[seq], query_start_loc[seq + 1]
+        aligned = jnp.minimum(start + pl.cdiv(row - start, chunk) * chunk, end)
+        inside = jnp.logical_and(start < row, row < end)
+        bounds.append(jnp.where(inside, aligned, row).astype(jnp.int32))
+    bounds.append(jnp.int32(num_rows))
+    return bounds
+
+
 FUSED_CONV1D_GDN_STATIC_ARGNAMES: tuple[str, ...] = (
     "n_kq",
     "n_v",
@@ -360,6 +400,7 @@ FUSED_CONV1D_GDN_STATIC_ARGNAMES: tuple[str, ...] = (
     "kernel_act_dtype",
     "kernel_conv_weight_dtype",
     "norm_eps",
+    "out_row_parts",
 )
 
 
@@ -409,7 +450,8 @@ def fused_conv1d_gdn(
     decode_tile_size: int = 4,
     mixed_tile_size: int = 64,
     norm_eps: float = 0.0,
-) -> tuple[jax.Array | tuple[jax.Array, jax.Array], jax.Array]:
+    out_row_parts: int = 1,
+) -> tuple[jax.Array | tuple[jax.Array, jax.Array], jax.Array | tuple[jax.Array, ...]]:
     """Perform conv1d and gdn in a single fused kernel.
 
     Args:
@@ -507,11 +549,19 @@ def fused_conv1d_gdn(
         mixed_tile_size: Tile size along token/chunk dimension for prefill/mixed
             sequences. Ignored when TPU_ENABLE_GDN_DYNAMIC_TILING is set.
         norm_eps: The output norm's epsilon.
+        out_row_parts: With the output norm, run PER_SEQ and the norm in this
+            many calls, call j finishing every row of the j-th of
+            `out_row_parts` equal row chunks of the output, which then comes
+            back as that many [rows / out_row_parts, n_v, d_v] arrays. A
+            consumer that works per row chunk (a row-chunked all-reduce of the
+            output projection) can start on chunk j while later chunks are
+            computed. A sequence that crosses a chunk boundary is split on its
+            own tile grid, so the result is the same as in one call.
 
     Returns:
         new_states: The updated state cache, aliased in place, with the same
             structure as `states`.
-        out: Fused output tensor.
+        out: Fused output tensor; with `out_row_parts` > 1, its row chunks.
     """
     # TODO(kyuyeunk): Support bf16
     if jnp.dtype(kernel_act_dtype) != jnp.float32:
@@ -853,7 +903,11 @@ def fused_conv1d_gdn(
             rows_dtype=mode_rows_dtype,
         )
 
-    def make_metadata(cfg: config.GDNConfig) -> memory_ref.MetadataRef:
+    def make_metadata(
+        cfg: config.GDNConfig,
+        query_start_loc: jax.Array = query_start_loc,
+        seq_lens: jax.Array = seq_lens,
+    ) -> memory_ref.MetadataRef:
         # Step 6: Metadata preprocessing. Will be executed multiple times per-layer
         # but will be CSEed by compiler.
         if cfg.mode != config.GDNMode.PER_SEQ:
@@ -885,10 +939,11 @@ def fused_conv1d_gdn(
         in_states: jax.Array | tuple[jax.Array, jax.Array],
         in_act: jax.Array | None,
         mode: config.GDNMode,
+        **metadata_args: jax.Array,
     ) -> tuple[jax.Array, jax.Array | tuple[jax.Array, jax.Array]]:
         cfg = make_cfg(mode)
         window_size = cfg.window_size
-        metadata_obj = make_metadata(cfg)
+        metadata_obj = make_metadata(cfg, **metadata_args)
 
         metadata_spec = jax.tree.map(lambda _: smem_spec, metadata_obj)
         state_spec = jax.tree.map(lambda _: hbm_spec, in_states)
@@ -1038,6 +1093,65 @@ def fused_conv1d_gdn(
             )
     elif not prefill_only:
         out_act, out_states = call_kernel(states, None, config.GDNMode.BATCHED)
+
+    def restore_state_shapes(out_states):
+        # TODO(kyuyeunk): Ensure no reshape is needed and convert to assertion.
+        if conv_state_shape is not None:
+            out_states = (out_states[0].reshape(conv_state_shape), out_states[1])
+        if recurrent_state_shape is not None:
+            out_states = (out_states[0], out_states[1].reshape(recurrent_state_shape))
+        return out_states
+
+    if out_row_parts > 1:
+        if row_parts(batch_size, num_seqs, out_row_parts) != out_row_parts:
+            raise ValueError(
+                f"{batch_size} rows of {num_seqs} sequences do not split into "
+                f"{out_row_parts} parts (see row_parts)"
+            )
+        if not (run_per_seq and norm_pending) or padded_batch_size != batch_size:
+            raise ValueError("out_row_parts > 1 needs a PER_SEQ call and the norm")
+        if prefill_ckpt_offsets is not None:
+            raise NotImplementedError(
+                "out_row_parts > 1 does not take prefill checkpoints"
+            )
+        part_rows = batch_size // out_row_parts
+        tile_rows = make_cfg(config.GDNMode.PER_SEQ).chunk_size
+        if tile_rows > part_rows:
+            # A bound moved to a tile edge would pass the next chunk's end.
+            raise ValueError(f"{tile_rows}-row tiles exceed {part_rows}-row chunks")
+        bounds = _row_part_bounds(query_start_loc, batch_size, out_row_parts, tile_rows)
+        gate = output_gate.reshape(batch_size, n_v, d_v)
+        parts = []
+        below = None
+        for j in range(out_row_parts):
+            part_starts = jnp.clip(query_start_loc, bounds[j], bounds[j + 1])
+            # The rows each sequence has after this part do not count as its.
+            part_seq_lens = seq_lens - (query_start_loc[1:] - part_starts[1:])
+            # Each call writes a buffer of its own (the first, the ring's), so
+            # no call overwrites rows a norm still has to read.
+            part_out, out_states = call_kernel(
+                out_states,
+                out_act if j == 0 else None,
+                config.GDNMode.PER_SEQ,
+                query_start_loc=part_starts,
+                seq_lens=part_seq_lens,
+            )
+            part_out = part_out.reshape(batch_size, n_v, d_v)
+            parts.append(
+                output_norm.gated_output_norm(
+                    part_out,
+                    gate,
+                    norm_weight,
+                    norm_eps,
+                    total_tokens,
+                    row_window=(j * part_rows, (j + 1) * part_rows),
+                    below=below,
+                )
+            )
+            # This chunk's rows past bounds[j + 1] belong to the next call.
+            below = (part_out, bounds[j + 1])
+        return restore_state_shapes(out_states), tuple(parts)
+
     if run_per_seq:
         out_act, out_states = call_kernel(out_states, out_act, config.GDNMode.PER_SEQ)
 
@@ -1050,9 +1164,4 @@ def fused_conv1d_gdn(
             norm_eps,
             total_tokens,
         ).reshape(batch_size, -1)
-    # TODO(kyuyeunk): Ensure no reshape is needed and convert to assertion.
-    if conv_state_shape is not None:
-        out_states = (out_states[0].reshape(conv_state_shape), out_states[1])
-    if recurrent_state_shape is not None:
-        out_states = (out_states[0], out_states[1].reshape(recurrent_state_shape))
-    return out_states, out_act
+    return restore_state_shapes(out_states), out_act

@@ -1321,6 +1321,92 @@ class KdaAttentionV3Test(parameterized.TestCase):
         np.testing.assert_allclose(f32(ring_conv), f32(pipe_conv), rtol=1e-6)
         np.testing.assert_allclose(f32(ring_rec), f32(pipe_rec), rtol=2e-2, atol=1e-2)
 
+    @parameterized.named_parameters(
+        # 27 decodes + chunks of 862 (prefix 4096) x 2, 4096 and 2048 rows.
+        dict(
+            testcase_name="t8192_four_chunks",
+            num_tokens=8192,
+            parts=4,
+            prefills=((862, 4096), (862, 4096), (4096, 0), (2048, 0)),
+        ),
+        # Long resumed chunks cross every chunk boundary.
+        dict(
+            testcase_name="t8192_resumed",
+            num_tokens=8192,
+            parts=4,
+            prefills=((3000, 5000), (2900, 1024), (1000, 0)),
+        ),
+        dict(
+            testcase_name="t5120_two_chunks",
+            num_tokens=5120,
+            parts=2,
+            prefills=((862, 4096), (4096, 0)),
+        ),
+    )
+    def test_output_in_row_chunks_is_bit_exact(self, num_tokens, parts, prefills):
+        """out_row_parts computes the same output rows and states, bit for
+        bit, as one PER_SEQ call: sequences crossing a chunk boundary are
+        split on their own tile grid and resume from the state pages."""
+        n, d, kernel_size, num_decode, num_slots = 8, 128, 4, 27, 64
+        num_blocks = num_slots + 2
+        dim = 3 * n * d
+        rngs = iter(jax.random.split(jax.random.key(11), 10))
+        q_lens = [1] * num_decode + [q for q, _ in prefills]
+        seq_lens = [3000] * num_decode + [q + p for q, p in prefills]
+        num_seqs = len(q_lens)
+        q_loc = np.concatenate([[0], np.cumsum(q_lens)])
+        q_loc = np.concatenate([q_loc, np.full(num_slots - num_seqs, q_loc[-1])])
+        conv = jax.random.normal(next(rngs), (num_blocks, kernel_size - 1, dim))
+        rec = 0.1 * jax.random.normal(next(rngs), (num_blocks, n, d, d))
+        states = (
+            jax.lax.bitcast_convert_type(conv, jnp.uint32).reshape(num_blocks, -1, 128),
+            jax.lax.bitcast_convert_type(rec, jnp.uint32).reshape(num_blocks, -1, 128),
+        )
+        kwargs = dict(
+            qkv=jax.random.normal(next(rngs), (num_tokens, dim), dtype=jnp.bfloat16),
+            b=jax.random.normal(next(rngs), (num_tokens, n), dtype=jnp.bfloat16),
+            a=jax.random.normal(next(rngs), (num_tokens, n * d), dtype=jnp.bfloat16),
+            states=states,
+            conv_dtype=jnp.float32,
+            recurrent_dtype=jnp.float32,
+            conv_weight=jax.random.normal(next(rngs), (dim, 1, kernel_size)),
+            conv_bias=None,
+            a_log=jax.random.normal(next(rngs), (n,)),
+            dt_bias=jax.random.normal(next(rngs), (n, d)),
+            query_start_loc=jnp.asarray(q_loc, jnp.int32),
+            state_indices=jnp.asarray(
+                np.random.default_rng(2).permutation(num_slots) + 1, dtype=jnp.int32
+            ),
+            distribution=jnp.asarray([num_decode, num_seqs, num_seqs], jnp.int32),
+            seq_lens=jnp.asarray(seq_lens + [0] * (num_slots - num_seqs), jnp.int32),
+            n_kq=n,
+            n_v=n,
+            d_k=d,
+            d_v=d,
+            kernel_size=kernel_size,
+            attention_mode=config.AttentionMode.KDA,
+            gate_lower_bound=-5.0,
+            transposed_recurrent_state=True,
+            output_gate=jax.random.normal(
+                next(rngs), (num_tokens, n * d), dtype=jnp.bfloat16
+            ),
+            norm_weight=1.0 + 0.1 * jax.random.normal(next(rngs), (d,)),
+            norm_eps=1e-5,
+        )
+        (conv1, rec1), out1 = _fresh_jit_fused_conv1d_gdn()(**kwargs)
+        (conv_n, rec_n), chunks = _fresh_jit_fused_conv1d_gdn()(
+            **kwargs, out_row_parts=parts
+        )
+        self.assertLen(chunks, parts)
+        out_n = jnp.concatenate(chunks).reshape(out1.shape)
+
+        def bits(x):
+            return np.asarray(jax.lax.bitcast_convert_type(x, jnp.uint16))
+
+        np.testing.assert_array_equal(bits(out_n), bits(out1))
+        np.testing.assert_array_equal(np.asarray(conv_n), np.asarray(conv1))
+        np.testing.assert_array_equal(np.asarray(rec_n), np.asarray(rec1))
+
     def test_ring_output_norm_matches_the_xla_norm(self):
         """The ring kernel's gated output norm follows the op's XLA form
         (`kda_attention_op._gated_output_norm`) op for op; rows past the

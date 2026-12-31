@@ -264,7 +264,7 @@ def test_uint32_owners_go_to_the_kernel_in_place(monkeypatch):
     def fake_core(lower_bound, eps, num_spec_tokens=0, **paged):
         seen.update(paged)
 
-        def core(mixed_qkv, raw_gate, beta, output_gate, conv, rec, *rest):
+        def core(mixed_qkv, raw_gate, beta, output_gate, conv, rec, *rest, **_):
             seen["conv"], seen["rec"], seen["state_indices"] = conv, rec, rest[5]
             out = jnp.zeros((mixed_qkv.shape[0], heads, dim), mixed_qkv.dtype)
             return out, conv + 1, rec + 2
@@ -321,7 +321,7 @@ def test_in_place_kernel_gets_only_the_request_rows_a_token_can_fill(monkeypatch
     seen = {}
 
     def fake_core(lower_bound, eps, num_spec_tokens=0, **paged):
-        def core(mixed_qkv, raw_gate, beta, output_gate, conv, rec, *rest):
+        def core(mixed_qkv, raw_gate, beta, output_gate, conv, rec, *rest, **_):
             seen["qsl"], seen["state_indices"], seen["seq_lens"] = rest[4:7]
             seen["distribution"] = rest[7]
             out = jnp.zeros((mixed_qkv.shape[0], heads, dim), mixed_qkv.dtype)
@@ -373,7 +373,7 @@ def test_uint32_owners_go_to_the_kernel_in_place_in_mixed_steps(monkeypatch):
     def fake_core(lower_bound, eps, num_spec_tokens=0, **paged):
         seen.update(paged)
 
-        def core(mixed_qkv, raw_gate, beta, output_gate, conv, rec, *rest):
+        def core(mixed_qkv, raw_gate, beta, output_gate, conv, rec, *rest, **_):
             seen["conv"], seen["rec"], seen["state_indices"] = conv, rec, rest[5]
             out = jnp.zeros((mixed_qkv.shape[0], heads, dim), mixed_qkv.dtype)
             return out, conv + 1, rec + 2

@@ -201,6 +201,7 @@ def _build_fused_core(
         distribution: jax.Array,  # [3] int32: [decode_end, _, mixed_end]
         window_distribution: jax.Array | None = None,
         slot_read_offsets: jax.Array | None = None,
+        out_row_parts: int = 1,
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
         abi_state = recurrent_state
         state_dtypes = {}
@@ -283,6 +284,7 @@ def _build_fused_core(
                 output_gate=output_gate if norm else None,
                 norm_weight=norm_weight if norm else None,
                 norm_eps=eps,
+                out_row_parts=out_row_parts if norm else 1,
             )
 
         total_tokens = jnp.minimum(query_start_loc[-1], num_tokens)
@@ -309,6 +311,9 @@ def _build_fused_core(
             (new_conv_state, new_pool), out = run_kernel(
                 conv_state, recurrent_state, norm=True
             )
+            if isinstance(out, tuple):
+                # One [rows / out_row_parts, H, V] array per row chunk.
+                return out, new_conv_state, new_pool
             output = out.reshape(num_tokens, num_heads, head_v_dim)
             return output, new_conv_state, new_pool
 
@@ -442,6 +447,7 @@ def _pooled_kda_core(
     conv_shard_heads: int | None = None,
     num_spec_tokens: int = 0,
     conv_pool: jax.Array | None = None,
+    out_row_parts: int = 1,
 ) -> tuple[jax.Array, ...]:
     """Run the fused KDA kernel on state gathered from the unified pool.
 
@@ -455,6 +461,9 @@ def _pooled_kda_core(
     transposed, [H, V, D], the layout the single-token decode kernel updates
     fastest. Returns `(output, pool)`, or `(output, pool, conv_pool)` when
     `conv_pool` is given.
+
+    `out_row_parts` > 1 computes the output in that many equal row chunks
+    (`gdn_wrapper.fused_conv1d_gdn`), on the in-place split pool path.
     """
     num_reqs = state_indices.shape[0]
     window = num_spec_tokens + 1
@@ -600,9 +609,14 @@ def _pooled_kda_core(
             seq_lens,
             distribution,
             window_distribution,
+            out_row_parts=out_row_parts,
         )
         return output, new_pool, new_conv_pool
 
+    if out_row_parts > 1:
+        raise NotImplementedError(
+            "out_row_parts > 1 needs the in-place split pool path"
+        )
     # SSM region [0, ssm_tokens): f32 view with one head_dim-wide lane group
     # per typed row, so the leading H * D rows are exactly the state.
     ssm_gathered = pool_adapters.gather_region(
@@ -928,7 +942,8 @@ def build_kimi_split_pooled_kda_op(
         window_distribution: jax.Array | None = None,
         slot_read_offsets: jax.Array | None = None,
         ckpt_indices: jax.Array | None = None,
-    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        out_row_parts: int = 1,
+    ) -> tuple[jax.Array, ...]:
         output, new_pool, new_conv_pool = _pooled_kda_core(
             mixed_qkv,
             raw_gate,
@@ -951,8 +966,10 @@ def build_kimi_split_pooled_kda_op(
             pool_block_tokens=pool.shape[1],
             num_spec_tokens=num_spec_tokens,
             conv_pool=conv_pool,
+            out_row_parts=out_row_parts,
         )
-        return output, new_pool, new_conv_pool
+        outputs = output if isinstance(output, tuple) else (output,)
+        return new_pool, new_conv_pool, *outputs
 
     op_name = f"pallas::kimi_split_pooled_kda_fused_{prefix.replace('.', '_')}"
     op_name += f"_conv_{DEFAULT_POOLED_GDN_CONV_STATE_DTYPE.removeprefix('torch.')}"
@@ -971,15 +988,29 @@ def build_kimi_split_pooled_kda_op(
         a_log,
         _dt_bias,
         norm_weight,
-        *args,
-        **kwargs,
+        _query_start_loc,
+        _state_indices,
+        _seq_lens,
+        _distribution,
+        _window_distribution=None,
+        _slot_read_offsets=None,
+        _ckpt_indices=None,
+        out_row_parts=1,
     ):
-        output = torch.empty(
-            (mixed_qkv.size(0), a_log.shape[0], norm_weight.shape[0]),
-            dtype=mixed_qkv.dtype,
-            device=mixed_qkv.device,
-        )
-        return output, torch.empty_like(pool), torch.empty_like(conv_pool)
+        # No branch on the token count here: it would guard the graph on it.
+        outputs = [
+            torch.empty(
+                (
+                    mixed_qkv.size(0) // out_row_parts,
+                    a_log.shape[0],
+                    norm_weight.shape[0],
+                ),
+                dtype=mixed_qkv.dtype,
+                device=mixed_qkv.device,
+            )
+            for _ in range(out_row_parts)
+        ]
+        return torch.empty_like(pool), torch.empty_like(conv_pool), *outputs
 
     split_op.register_fake(_fake_split)
 
@@ -1001,8 +1032,10 @@ def build_kimi_split_pooled_kda_op(
         window_distribution: torch.Tensor | None = None,
         slot_read_offsets: torch.Tensor | None = None,
         ckpt_indices: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        output, new_pool, new_conv_pool = split_op(
+        out_row_parts: int = 1,
+    ) -> torch.Tensor | tuple[torch.Tensor, ...]:
+        """The output, or with ``out_row_parts`` > 1 one tensor per row chunk."""
+        new_pool, new_conv_pool, *outputs = split_op(
             mixed_qkv,
             raw_gate,
             beta,
@@ -1020,10 +1053,11 @@ def build_kimi_split_pooled_kda_op(
             window_distribution,
             slot_read_offsets,
             ckpt_indices,
+            out_row_parts,
         )
         pool.copy_(new_pool)
         conv_pool.copy_(new_conv_pool)
-        return output
+        return outputs[0] if len(outputs) == 1 else tuple(outputs)
 
     split_impl.jax_core = split_pooled_core  # type: ignore[attr-defined]
     split_impl.donate_argnums = (4, 5)  # type: ignore[attr-defined]

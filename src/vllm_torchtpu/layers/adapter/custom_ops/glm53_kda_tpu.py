@@ -60,6 +60,7 @@ from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm_torchtpu.distributed.row_chunked_all_reduce import (
     project_in_row_chunks,
     project_rows_into_one_buffer,
+    sc_all_reduce_offload_min_bytes,
 )
 from vllm_torchtpu.gdn_pool_layout import (
     DEFAULT_POOLED_GDN_CONV_STATE_DTYPE,
@@ -255,6 +256,10 @@ class Glm53TpuKimiDeltaAttention(KimiGatedDeltaNetAttention):
         # GLM-5.3 dsa: the unified pool binds [main, aux], SSM state in main
         # and conv state in aux (glm53_dsa_pool_layout).
         self.dsa_split_pool = glm53_dsa_enabled(vllm_config)
+        # Bounds the one-token decodes of a step (`_kda_row_chunks`).
+        self.max_num_seqs = (
+            vllm_config.scheduler_config.max_num_seqs if self.dsa_split_pool else 0
+        )
         self.split_pooled_kda_op = (
             build_kimi_split_pooled_kda_op(
                 prefix,
@@ -385,8 +390,14 @@ class Glm53TpuKimiDeltaAttention(KimiGatedDeltaNetAttention):
         raw_gate: torch.Tensor,  # [T, H * D]
         beta: torch.Tensor,  # [T, H], raw
         output_gate: torch.Tensor,  # [T, H * D], raw
-    ) -> torch.Tensor:
-        """Run the Kimi KDA op; return the gated, normed ``[T, H, D]`` output."""
+        out_row_chunks: int = 1,
+    ) -> torch.Tensor | tuple[torch.Tensor, ...]:
+        """Run the Kimi KDA op; return the gated, normed ``[T, H, D]`` output.
+
+        With ``out_row_chunks`` > 1 (GLM-5.3 dsa pool only) it comes back as
+        that many row chunks, each computed as soon as its rows are done, so
+        a consumer of one chunk need not wait for the next.
+        """
         if not self._conv_weight_folded:
             raise RuntimeError(
                 f"{self.prefix}: conv_weight_fused was never folded; "
@@ -443,6 +454,7 @@ class Glm53TpuKimiDeltaAttention(KimiGatedDeltaNetAttention):
                 window_distribution,
                 slot_read_offsets,
                 ckpt_indices,
+                out_row_chunks,
             )
 
         if len(kv_cache) == 1:
@@ -543,6 +555,27 @@ class Glm53TpuKimiDeltaAttention(KimiGatedDeltaNetAttention):
                 return decode_matmul(hidden_states, weight)
         return self.in_proj_qkvgfab(hidden_states)[0]
 
+    def _kda_row_chunks(self, out_row_chunks: int, row_bytes: int) -> int:
+        """How many row chunks the KDA op computes its output in for an
+        all-reduce of `out_row_chunks` chunks of `row_bytes`-byte rows.
+
+        Decided from static values only (a comparison with the token count
+        would guard the compiled graph on it). Each chunk holds at least
+        `threshold // row_bytes` rows (`row_chunks`), and a step's one-token
+        decodes, up to `max_num_seqs` rows, must all lie in the first
+        (`gdn_wrapper.row_parts`).
+        """
+        threshold = sc_all_reduce_offload_min_bytes()
+        if (
+            out_row_chunks == 1
+            or not self.dsa_split_pool
+            or self.num_spec
+            or not threshold
+            or self.max_num_seqs > threshold // row_bytes
+        ):
+            return 1
+        return out_row_chunks
+
     def forward_direct(
         self,
         hidden_states: torch.Tensor,
@@ -597,8 +630,26 @@ class Glm53TpuKimiDeltaAttention(KimiGatedDeltaNetAttention):
             core = torch.zeros_like(output_gate)
         else:
             core = self._kda_core(
-                metadata, mixed_qkv, raw_gate, beta, output_gate
-            ).view(-1, self.local_projection_size)
+                metadata,
+                mixed_qkv,
+                raw_gate,
+                beta,
+                output_gate,
+                self._kda_row_chunks(
+                    out_row_chunks,
+                    hidden_states.shape[1] * hidden_states.element_size(),
+                ),
+            )
+            if isinstance(core, tuple):
+                # One output per row chunk: each chunk's projection waits only
+                # for its own rows.
+                return torch.cat(
+                    [
+                        self.o_proj(rows.view(-1, self.local_projection_size))[0]
+                        for rows in core
+                    ]
+                )
+            core = core.view(-1, self.local_projection_size)
         return project_in_row_chunks(
             lambda rows: self.o_proj(rows)[0], core, out_row_chunks
         )

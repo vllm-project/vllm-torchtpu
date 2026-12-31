@@ -59,3 +59,41 @@ class KdaOutputNormTest(parameterized.TestCase):
         np.testing.assert_allclose(
             got, np.asarray(want, np.float32), rtol=2e-2, atol=1e-2
         )
+
+    @parameterized.named_parameters(
+        dict(testcase_name="four_chunks", num_tokens=8192, parts=4, total=7895),
+        dict(testcase_name="two_chunks", num_tokens=5120, parts=2, total=5120),
+    )
+    def test_row_windows_match_the_whole_norm(self, num_tokens, parts, total):
+        """Windowed calls, with the rows below each split read from a second
+        buffer, give the whole norm's rows bit for bit."""
+        heads, dim = 8, 128
+        rngs = iter(jax.random.split(jax.random.key(5), 4))
+        out = jax.random.normal(next(rngs), (num_tokens, heads, dim), jnp.bfloat16)
+        gate = jax.random.normal(next(rngs), (num_tokens, heads * dim), jnp.bfloat16)
+        weight = 1 + 0.1 * jax.random.normal(next(rngs), (dim,), jnp.bfloat16)
+        # Each window's rows below its split live only in the previous buffer.
+        noise = jax.random.normal(next(rngs), out.shape, jnp.bfloat16)
+        want = output_norm.gated_output_norm(out, gate, weight, 1e-5, jnp.int32(total))
+        rows = num_tokens // parts
+        prev = out
+        got = []
+        for j in range(parts):
+            split = j * rows + 37 * (j > 0)
+            row = jnp.arange(num_tokens)[:, None, None]
+            cur = jnp.where(row < split, noise, out)
+            got.append(
+                output_norm.gated_output_norm(
+                    cur,
+                    gate,
+                    weight,
+                    1e-5,
+                    jnp.int32(total),
+                    row_window=(j * rows, (j + 1) * rows),
+                    below=(prev, jnp.int32(split)),
+                )
+            )
+            prev = cur
+        np.testing.assert_array_equal(
+            np.asarray(jnp.concatenate(got), np.float32), np.asarray(want, np.float32)
+        )

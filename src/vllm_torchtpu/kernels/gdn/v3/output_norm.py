@@ -32,11 +32,19 @@ _BLOCK_BYTES = 2 * 1024 * 1024
 _MAX_ROWS = 1024
 
 
-def _kernel(total_ref, o_ref, gate_ref, weight_ref, out_ref, *, eps, rows):
-    x = o_ref[...].astype(jnp.float32)  # [rows, H, V]
-    row = pl.program_id(0) * rows + jax.lax.broadcasted_iota(jnp.int32, x.shape, 0)
+def _kernel(scalars_ref, o_ref, *refs, eps, rows, first_row):
+    *below_ref, gate_ref, weight_ref, out_ref = refs
+    row = (
+        first_row
+        + pl.program_id(0) * rows
+        + jax.lax.broadcasted_iota(jnp.int32, o_ref.shape, 0)
+    )
+    x = o_ref[...]
+    if below_ref:
+        x = jnp.where(row < scalars_ref[1], below_ref[0][...], x)
+    x = x.astype(jnp.float32)
     # Rows past the step's tokens hold whatever the buffer held.
-    valid = row < total_ref[0]
+    valid = row < scalars_ref[0]
     x = jnp.where(valid, x, 0.0)
     x = x * jax.lax.rsqrt(jnp.mean(x * x, axis=-1, keepdims=True) + eps)
     normed = (x * weight_ref[...]).astype(out_ref.dtype).astype(jnp.float32)
@@ -50,31 +58,65 @@ def gated_output_norm(
     norm_weight: jax.Array,  # [V]
     eps: float,
     total_tokens: jax.Array,  # int32 scalar; rows at or past it come out zero
+    row_window: tuple[int, int] | None = None,
+    below: tuple[jax.Array, jax.Array] | None = None,
 ) -> jax.Array:
-    """Per-head RMSNorm of `output`, scaled by `norm_weight`, times sigmoid(gate)."""
+    """Per-head RMSNorm of `output`, scaled by `norm_weight`, times sigmoid(gate).
+
+    With `row_window` (lo, hi), only rows [lo, hi) are read, and the result
+    holds those rows. With `below` (buffer, end), rows before `end` are read
+    from `buffer` (same shape as `output`) instead.
+    """
     num_tokens, num_heads, head_dim = output.shape
+    lo, hi = (0, num_tokens) if row_window is None else row_window
     padded_heads = pl.cdiv(num_heads, 8) * 8
     row_bytes = padded_heads * head_dim * jnp.dtype(output.dtype).itemsize
-    rows = min(num_tokens, _MAX_ROWS, max(8, _BLOCK_BYTES // row_bytes))
-    block = pl.BlockSpec((rows, num_heads, head_dim), lambda i, total: (i, 0, 0))
+    rows = min(hi - lo, _MAX_ROWS, max(8, _BLOCK_BYTES // row_bytes))
+    if row_window is not None:
+        # The window starts on a block: halve the block until it does.
+        while lo % rows or (hi - lo) % rows:
+            rows //= 2
+    first_block = lo // rows
+    block = (rows, num_heads, head_dim)
+    in_block = pl.BlockSpec(block, lambda i, scalars: (first_block + i, 0, 0))
+    scalars = [total_tokens]
+    below_specs, below_args = [], []
+    if below is not None:
+
+        def below_block(i, scalars):
+            # Past the last block holding a row below `end`, keep requesting
+            # that block, which the pipeline does not fetch again.
+            last = jnp.maximum(scalars[1] - 1, 0) // rows - first_block
+            return (first_block + jnp.clip(i, 0, jnp.maximum(last, 0)), 0, 0)
+
+        scalars.append(below[1])
+        below_specs = [pl.BlockSpec(block, below_block)]
+        below_args = [pltpu.with_memory_space_constraint(below[0], pltpu.HBM)]
+    if row_window is not None:
+        # Left free, XLA staged the whole input of each windowed call in VMEM
+        # (a 16 MiB copy per call at 8192 tokens), though the kernel reads only
+        # its window's blocks.
+        output = pltpu.with_memory_space_constraint(output, pltpu.HBM)
     return pl.pallas_call(
-        functools.partial(_kernel, eps=eps, rows=rows),
-        out_shape=jax.ShapeDtypeStruct(output.shape, output.dtype),
+        functools.partial(_kernel, eps=eps, rows=rows, first_row=lo),
+        out_shape=jax.ShapeDtypeStruct((hi - lo, num_heads, head_dim), output.dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
-            grid=(pl.cdiv(num_tokens, rows),),
+            grid=(pl.cdiv(hi - lo, rows),),
             in_specs=[
-                block,
-                block,
-                pl.BlockSpec((1, 1, head_dim), lambda i, total: (0, 0, 0)),
+                in_block,
+                *below_specs,
+                in_block,
+                pl.BlockSpec((1, 1, head_dim), lambda i, scalars: (0, 0, 0)),
             ],
-            out_specs=block,
+            out_specs=pl.BlockSpec(block, lambda i, scalars: (i, 0, 0)),
         ),
         compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
         name="kda_gated_output_norm",
     )(
-        jnp.reshape(total_tokens, (1,)).astype(jnp.int32),
+        jnp.stack([jnp.asarray(x) for x in scalars]).astype(jnp.int32),
         output,
+        *below_args,
         output_gate.reshape(output.shape),
         norm_weight.astype(jnp.float32).reshape(1, 1, head_dim),
     )
