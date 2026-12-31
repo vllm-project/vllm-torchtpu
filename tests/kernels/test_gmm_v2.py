@@ -455,6 +455,56 @@ def test_gmm_weight_quantized_block_larger_than_tile_k():
 
 
 @pytest.mark.tpu_test
+@pytest.mark.parametrize("fuse_act", [None, "silu"])
+@pytest.mark.parametrize("split", [5, 8])
+@pytest.mark.parametrize("batch_size", [256, 250])
+def test_gmm_existing_out_matches_one_call(fuse_act, split, batch_size):
+    """Two calls over groups [0, split) and [split, G), the second writing into
+    the first's output, give exactly the one call over all groups. Group sizes
+    leave the boundary inside a sublane, and empty groups surround it; 250 rows
+    hand the second call the first's sliced (unpadded) output."""
+    _require_tpu()
+    in_size, out_size, num_groups = 512, 512, 12
+    lhs_key, rhs_key = jax.random.split(jax.random.key(0))
+    lhs = jax.random.normal(lhs_key, (batch_size, in_size), dtype=jnp.bfloat16)
+    rhs = jax.random.normal(
+        rhs_key, (num_groups, in_size, out_size), dtype=jnp.bfloat16
+    )
+    group_sizes = jnp.array([7, 0, 33, 1, 19, 0, 0, 45, 3, 60, 0, 41], jnp.int32)
+    kwargs = dict(zero_initialize=False, fuse_act=fuse_act)
+
+    expected = gmm_v2(lhs, rhs, group_sizes, **kwargs)
+    first = gmm_v2(lhs, rhs[:split], group_sizes, **kwargs)
+    actual = gmm_v2(
+        lhs,
+        rhs[split:],
+        group_sizes,
+        group_offset=jnp.array([split], jnp.int32),
+        existing_out=first,
+        **kwargs,
+    )
+
+    rows = int(group_sizes.sum())
+    np.testing.assert_array_equal(
+        np.asarray(actual[:rows]), np.asarray(expected[:rows])
+    )
+
+
+@pytest.mark.tpu_test
+def test_gmm_existing_out_needs_no_zero_initialize():
+    _require_tpu()
+    lhs = jnp.zeros((16, 256), jnp.bfloat16)
+    rhs = jnp.zeros((2, 256, 256), jnp.bfloat16)
+    with pytest.raises(ValueError, match="zero_initialize"):
+        gmm_v2(
+            lhs,
+            rhs,
+            jnp.array([8, 8], jnp.int32),
+            existing_out=jnp.zeros((16, 256), jnp.bfloat16),
+        )
+
+
+@pytest.mark.tpu_test
 @pytest.mark.parametrize(
     "group_config",
     [

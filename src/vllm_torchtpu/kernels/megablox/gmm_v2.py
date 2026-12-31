@@ -339,6 +339,8 @@ class GmmConfigs:
     acc_dtype: jnp.dtype
     zero_init: bool
     fuse_act: str | None
+    # Rows outside this call's groups keep the aliased `existing_out` values.
+    keep_out: bool = False
 
     @property
     def num_quant_blocks_per_tile_k(self) -> int:
@@ -472,6 +474,9 @@ def inner_kernel(
     partial_out_ref: jax.Array,  # [size_lhs_sublane, tile_n]
     acc_ref: jax.Array,  # [tile_m, tile_n]
     metadata_ref: MetadataRef,
+    out_hbm_ref: jax.Array | None = None,  # [size_m // size_lhs_sublane, ...]
+    kept_rows_ref: jax.Array | None = None,  # [size_lhs_sublane, tile_n]
+    kept_rows_sem: jax.Array | None = None,  # [1]
     *,
     cfgs: GmmConfigs,
 ):
@@ -492,6 +497,10 @@ def inner_kernel(
             Will be initialized to zero if this is first tile for grid[n_id, :, :].
         acc_ref: Reference to the accumulator.
         metadata_ref: Reference to the metadata.
+        out_hbm_ref: With cfgs.keep_out, the output in HBM, read for the rows of
+            the first tile's leading sublane that precede this call's groups.
+        kept_rows_ref: With cfgs.keep_out, VMEM staging for those rows.
+        kept_rows_sem: With cfgs.keep_out, the DMA semaphore for that copy.
         cfgs: GmmConfigs.
     """
 
@@ -657,10 +666,37 @@ def inner_kernel(
             # grid[n_id-1, :, :] can be used and cause numeric issues.
             partial_out_zeros = jnp.zeros_like(partial_out_ref)
 
-            # Accumulate the partial output from the previous step.
-            tiled_out_ref[0] += jnp.where(
-                gm_id == 0, partial_out_zeros, partial_out_ref[...]
-            )
+            if cfgs.keep_out:
+                assert out_hbm_ref is not None
+                assert kept_rows_ref is not None and kept_rows_sem is not None
+
+                # The first tile's leading sublane may hold rows an earlier
+                # call wrote (groups before group_offset): start from them.
+                @pl.when(gm_id == 0)
+                def _():
+                    n_start = pl.program_id(0) * cfgs.tiles.tile_n
+                    copy = pltpu.make_async_copy(
+                        out_hbm_ref.at[
+                            m_offset // cfgs.dims.size_lhs_sublane,
+                            :,
+                            pl.ds(n_start, cfgs.tiles.tile_n),
+                        ],
+                        kept_rows_ref,
+                        kept_rows_sem.at[0],
+                    )
+                    copy.start()
+                    copy.wait()
+                    rows = lax.broadcasted_iota(jnp.int32, kept_rows_ref.shape, 0)
+                    partial_out_ref[...] = jnp.where(
+                        rows < m_start_local, kept_rows_ref[...], 0
+                    ).astype(partial_out_ref.dtype)
+
+                tiled_out_ref[0] += partial_out_ref[...]
+            else:
+                # Accumulate the partial output from the previous step.
+                tiled_out_ref[0] += jnp.where(
+                    gm_id == 0, partial_out_zeros, partial_out_ref[...]
+                )
 
             # Consider following case where size_lhs_sublane = 4, number denotes group
             # id and | denotes boundaries between sublanes:
@@ -904,6 +940,8 @@ def kernel_main(
     metadata_ref: MetadataRef,
     zero_ref: jax.Array | None,  # [tile_zero_m, num_lanes]
     semaphore_ref: jax.Array | None,  # [1]
+    kept_rows_ref: jax.Array | None = None,  # [size_lhs_sublane, tile_n]
+    kept_rows_sem: jax.Array | None = None,  # [1]
     *,
     cfgs: GmmConfigs,
 ):
@@ -931,6 +969,8 @@ def kernel_main(
         metadata_ref: Reference to the metadata.
         zero_ref: Scratch memory for storing zero values used in initialization.
         semaphore_ref: Semaphore for zero initialization DMAs.
+        kept_rows_ref: With cfgs.keep_out, VMEM staging for kept output rows.
+        kept_rows_sem: With cfgs.keep_out, the DMA semaphore for that copy.
         cfgs: GmmConfigs.
     """
 
@@ -987,6 +1027,8 @@ def kernel_main(
     lhs_in = lhs_ref.reshape(-1, cfgs.dims.size_lhs_sublane, lhs_ref.shape[-1])
     out_in = out_ref.reshape(-1, cfgs.dims.size_lhs_sublane, out_ref.shape[-1])
     scratches = [partial_out_ref, acc_ref, metadata_ref]
+    if cfgs.keep_out:
+        scratches += [out_in, kept_rows_ref, kept_rows_sem]
     pipeline_fn(lhs_in, rhs_ref, out_in, scratches=scratches)
 
     if cfgs.zero_init:
@@ -1268,6 +1310,7 @@ def make_gmm_configs(
     fuse_act: str | None = None,
     rhs_quant_dtype: jnp.dtype | None = None,
     rhs_global_scale: jax.Array | None = None,
+    keep_out: bool = False,
 ):
     """Fills the GMM config for the GMM kernel."""
 
@@ -1361,6 +1404,7 @@ def make_gmm_configs(
         acc_dtype=jnp.dtype(acc_dtype),
         zero_init=zero_initialize,
         fuse_act=fuse_act,
+        keep_out=keep_out,
     )
 
 
@@ -1406,6 +1450,7 @@ def gmm_v2(
     fuse_act: str | None = None,
     rhs_quant_dtype: jnp.dtype | None = None,
     rhs_global_scale: jax.Array | None = None,
+    existing_out: jax.Array | None = None,
 ) -> jax.Array:
     """GMM kernel implemented with emit_pipeline.
 
@@ -1437,6 +1482,13 @@ def gmm_v2(
         rhs_global_scale: Optional FP32 [size_group, 1, out_size]
             per-output-channel multiplier, applied to the FP32 accumulator once
             per output tile.
+        existing_out: Optional [size_m, size_n] output of an earlier call on
+            the same lhs and group sizes over the groups before group_offset
+            (another rhs). This call writes its own groups' rows into that
+            buffer, which it aliases, and keeps the rows before them; rows
+            after its groups that share its last sublane are zeroed, so groups
+            after group_offset + size_group must not have been written yet.
+            Needs zero_initialize=False.
 
     Returns:
         Output of shape [size_m, size_n].
@@ -1478,6 +1530,7 @@ def gmm_v2(
         fuse_act=fuse_act,
         rhs_quant_dtype=rhs_quant_dtype,
         rhs_global_scale=rhs_global_scale,
+        keep_out=existing_out is not None,
     )
     dims = cfgs.dims
     tiles = cfgs.tiles
@@ -1573,21 +1626,61 @@ def gmm_v2(
     rhs_weights = WeightsRef(
         weight=rhs, scale=rhs_scale, bias=rhs_bias, global_scale=rhs_global_scale
     )
+    rhs_in_specs = WeightsRef(
+        weight=pl.BlockSpec(memory_space=pltpu.HBM),
+        scale=rhs_scale_spec,
+        bias=rhs_bias_spec,
+        global_scale=rhs_global_scale_spec,
+    )
+    operands = [group_sizes, group_offset, lhs, rhs_weights]
+    in_specs = [pl.BlockSpec(memory_space=pltpu.HBM), rhs_in_specs]
+    input_output_aliases = {}
+    kernel: Callable[..., None] = functools.partial(kernel_main, cfgs=cfgs)
+    if existing_out is not None:
+        if zero_initialize:
+            raise ValueError("existing_out needs zero_initialize=False")
+        if existing_out.dtype != out_init.dtype or existing_out.shape not in (
+            out_init.shape,
+            (size_m, cfgs.out_size_n),
+        ):
+            raise ValueError(
+                f"existing_out must be {out_init.dtype}[{size_m}, {cfgs.out_size_n}]; "
+                f"got {existing_out.dtype}{list(existing_out.shape)}"
+            )
+        if cfgs.out_size_n % tiles.tile_n:
+            raise NotImplementedError(
+                f"existing_out needs tile_n={tiles.tile_n} to divide the output "
+                f"width {cfgs.out_size_n}"
+            )
+        if existing_out.shape != out_init.shape:
+            # An earlier call's sliced result: back to the padded output buffer.
+            existing_out = jnp.pad(
+                existing_out,
+                [
+                    (0, full - part)
+                    for full, part in zip(out_init.shape, existing_out.shape)
+                ],
+            )
+        scratch_shapes += [
+            pltpu.VMEM((dims.size_lhs_sublane, tiles.tile_n), cfgs.out_dtype),
+            pltpu.SemaphoreType.DMA((1,)),
+        ]
+        # The kernel writes into the aliased buffer through its output ref.
+        input_output_aliases = {len(jax.tree.leaves(operands)): 0}
+        operands.append(existing_out)
+        in_specs.append(pl.BlockSpec(memory_space=pltpu.HBM))
+
+        def aliased_kernel(gs, go, lhs_ref, rhs_ref, _existing_ref, out_ref, *scratch):
+            kernel_main(gs, go, lhs_ref, rhs_ref, out_ref, *scratch, cfgs=cfgs)
+
+        kernel = aliased_kernel
 
     return pl.pallas_call(
-        functools.partial(kernel_main, cfgs=cfgs),
+        kernel,
         out_shape=out_init,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=2,
-            in_specs=[
-                pl.BlockSpec(memory_space=pltpu.HBM),
-                WeightsRef(
-                    weight=pl.BlockSpec(memory_space=pltpu.HBM),
-                    scale=rhs_scale_spec,
-                    bias=rhs_bias_spec,
-                    global_scale=rhs_global_scale_spec,
-                ),
-            ],
+            in_specs=in_specs,
             out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
             scratch_shapes=scratch_shapes,
         ),
@@ -1595,7 +1688,8 @@ def gmm_v2(
             vmem_limit_bytes=vmem_limit_bytes,
             disable_bounds_checks=True,
         ),
+        input_output_aliases=input_output_aliases,
         name=get_scope_name(cfgs),
         cost_estimate=get_cost_estimate(cfgs),
         metadata=get_metadata(cfgs),
-    )(group_sizes, group_offset, lhs, rhs_weights)[:size_m, : cfgs.out_size_n]
+    )(*operands)[:size_m, : cfgs.out_size_n]
