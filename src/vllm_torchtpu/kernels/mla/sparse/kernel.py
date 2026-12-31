@@ -442,6 +442,7 @@ def _attention_kernel(
     split_q: bool = False,
     lse_lane_dense: bool = False,
     has_kv_offset: bool = False,
+    has_out_in: bool = False,
 ):
     # Split-q mode (`split_q`): `q_hbm_ref` holds q_nope only and the rope
     # part arrives as a separate input `q_pe_hbm_ref` (first of `refs`), with
@@ -474,6 +475,10 @@ def _attention_kernel(
         assert sparsecore_layout
         fix_refs = refs[-6:]
         refs = refs[:-6]
+    if has_out_in:
+        # Pre-allocated output buffer aliased with o_hbm_ref; never read so
+        # q_hbm_ref remains unmodified for downstream consumers.
+        refs = refs[1:]
     if return_lse:
         (
             _lse_in_hbm_ref,  # aliased with lse_hbm_ref; never read
@@ -2171,6 +2176,8 @@ def _attend_gathered_chunk(
     q_pe: jax.Array | None,
     lse_lane_dense: bool,
     kv_base_idx: jax.Array | None = None,
+    out_in: jax.Array | None = None,
+    preserve_q: bool = False,
 ):
     """Run TensorCore MLA over pre-gathered SparseCore NOPE/ROPE HBM buffers."""
     return_lse = lse is not None
@@ -2206,6 +2213,9 @@ def _attend_gathered_chunk(
         pl.BlockSpec(memory_space=pltpu.HBM),
     ]
     if split_q:
+        in_specs.append(pl.BlockSpec(memory_space=pltpu.HBM))
+    has_out_in = out_in is not None
+    if has_out_in:
         in_specs.append(pl.BlockSpec(memory_space=pltpu.HBM))
 
     out_specs: pl.BlockSpec | list[pl.BlockSpec] = pl.BlockSpec(memory_space=pltpu.HBM)
@@ -2261,6 +2271,7 @@ def _attend_gathered_chunk(
         split_q=split_q,
         lse_lane_dense=lse_lane_dense,
         has_kv_offset=has_kv_offset,
+        has_out_in=has_out_in,
     )
     scope_name = (
         f"MLA-{cache_layout}-p_{gathered_rope_buffer.shape[1]}-"
@@ -2268,7 +2279,16 @@ def _attend_gathered_chunk(
     )
     if fast_rows is not None:
         scope_name += f"-dual{fast_rows}-dma"
+    if preserve_q:
+        scope_name += "-pq1" if has_out_in else "-pq0"
     num_prefetch = len(scalar_prefetches)
+    aliases: dict[int, int] = {}
+    if not preserve_q:
+        aliases[num_prefetch] = 0
+    elif has_out_in:
+        aliases[num_prefetch + 3 + int(split_q)] = 0
+    if return_lse:
+        aliases[num_prefetch + 3 + int(split_q) + int(has_out_in)] = 1
     kernel = jax.named_scope(scope_name)(
         pl.pallas_call(
             kernel_body,
@@ -2295,14 +2315,7 @@ def _attend_gathered_chunk(
                 if return_lse
                 else jax.ShapeDtypeStruct(shape=q.shape, dtype=q.dtype)
             ),
-            input_output_aliases=(
-                {
-                    num_prefetch: 0,
-                    num_prefetch + 3 + int(split_q): 1,
-                }
-                if return_lse
-                else {num_prefetch: 0}
-            ),
+            input_output_aliases=aliases,
             name=scope_name,
         )
     )
@@ -2310,6 +2323,9 @@ def _attend_gathered_chunk(
     if split_q:
         assert q_pe is not None
         operands.append(q_pe)
+    if has_out_in:
+        assert out_in is not None
+        operands.append(out_in)
     if return_lse:
         operands.append(cast(jax.Array, lse))
     return kernel(*scalar_prefetches, *operands)
@@ -2333,6 +2349,7 @@ def _attend_gathered_chunk(
         "small_chunk_live_gather",
         "small_chunk_gather_atoms",
         "lse_lane_dense",
+        "preserve_q",
     ),
 )
 def sparse_attention_from_gathered_kv(
@@ -2360,6 +2377,7 @@ def sparse_attention_from_gathered_kv(
     q_pe: jax.Array | None = None,
     lse_lane_dense: bool = False,
     kv_token_offset: jax.Array | None = None,
+    preserve_q: bool = False,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Attend directly to pre-gathered SparseCore NOPE/ROPE HBM buffers.
 
@@ -2489,6 +2507,7 @@ def sparse_attention_from_gathered_kv(
     )
 
     token_end = cu_q_lens[distribution[2]]
+    out_acc: jax.Array | None = None
     for i in range(num_chunks):
         start_pos = i * gather_and_attention_chunk_size
         end_pos = min(start_pos + gather_and_attention_chunk_size, q.shape[0])
@@ -2532,13 +2551,21 @@ def sparse_attention_from_gathered_kv(
             q_pe=q_pe,
             lse_lane_dense=lse_lane_dense,
             kv_base_idx=kv_token_offset,
+            out_in=out_acc if preserve_q else None,
+            preserve_q=preserve_q,
         )
-        if return_lse:
+        if preserve_q:
+            if return_lse:
+                out_acc, lse = result
+            else:
+                out_acc = result
+        elif return_lse:
             q, lse = result
         else:
             q = result
 
-    out = prepare_outputs(q, actual_num_q_heads, actual_head_dim)
+    final_out = cast(jax.Array, out_acc) if preserve_q else q
+    out = prepare_outputs(final_out, actual_num_q_heads, actual_head_dim)
     if return_lse:
         if lse_lane_dense:
             return out, cast(jax.Array, lse)[:, :actual_num_q_heads]

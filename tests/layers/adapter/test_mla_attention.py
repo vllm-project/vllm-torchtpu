@@ -2717,3 +2717,142 @@ def test_dual_bank_persistent_slot_ctx_dispatches_in_place_ops(monkeypatch):
     impl.forward(layer=dst_layer, **dst_inputs)
     prefix_slot_mock.assert_called_once()
     dst_layer.sparse_mla_prefix_read_lse_op.assert_not_called()
+    # Prefill Cycle 1 fuses Bank A (prefix_out, prefix_lse) as prior into Bank B.
+    win_call = dst_layer.sparse_mla_window_lse_op.call_args
+    assert win_call is not None
+    assert "prior" in win_call.kwargs
+    prior_out, prior_lse = win_call.kwargs["prior"]
+    assert prior_out is op_out and prior_lse is lse_zeros
+
+
+def test_compact_window_prior_trace():
+    """DCP=1 _build_sparse_mla_window_lse_op registers the prior-merged unified
+    op, routes T=1024 through compact_swa128_with_fallback with prior, and
+    returns (cache, merged_out) with donate_argnums=(0,)."""
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+
+    from vllm_torchtpu.kernels.mla import kv_cache_utils as kv
+    from vllm_torchtpu.kernels.mla.sparse import window_compact
+    from vllm_torchtpu.layers.core import attention_interface as interface
+
+    impl, layer, _, _ = _make_impl_and_layer(k_scale=1.0)
+    impl.dcp_size = 1
+    layer.layer_name = "model.layers.54.self_attn.attn"
+    layer.loop_source_layer_name = "model.layers.26.self_attn.attn"
+    layer.scale = 1 / 16
+    text = SimpleNamespace(model_type="glm_loop_text", loop_cycles=2)
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=text),
+        parallel_config=SimpleNamespace(
+            decode_context_parallel_size=1, prefill_context_parallel_size=1
+        ),
+        additional_config={"loop_kv_cache_swa": False},
+    )
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("x",))
+    ctx = SimpleNamespace(mesh=mesh, vllm_config=config)
+    spec = kv.SparseMLAKVCacheSpec.create(
+        kv.KVCacheType.UNIFIED, kv.KVCacheLayout.SPARSECORE, 1025, 1024, 576, 4, 64
+    )
+
+    def gather(q, *args, **kwargs):
+        return jnp.zeros_like(q), jnp.zeros(q.shape[:2], jnp.float32)
+
+    with (
+        patch.object(
+            attention_adapter, "get_vllm_model_wrapper_context", return_value=ctx
+        ),
+        patch.object(attention_adapter.pallas, "jax_op") as register,
+        patch.object(envs, "TPU_MLA_SPARSE_SPLIT_Q", None),
+        patch.object(envs, "TPU_SPARSE_MLA_CHUNK_TOKENS", None),
+        patch.object(interface, "sparse_mla_ragged_paged_attention", gather),
+        patch.object(
+            interface,
+            "update_sparse_mla_unified_kv_cache",
+            kv.update_sparse_mla_unified_kv_cache_jax,
+        ),
+        patch.object(
+            window_compact,
+            "compact_swa128_with_fallback",
+            wraps=window_compact.compact_swa128_with_fallback,
+        ) as compact,
+    ):
+        impl._build_sparse_mla_window_lse_op(layer, 128)
+        layer.mla_kv_spec = (spec,)
+        assert len(register.call_args_list) == 3
+        prior_op = register.call_args_list[2]
+        assert "sparse_mla_window_prior_u_compact" in prior_op.args[0]
+        assert prior_op.kwargs["donate_argnums"] == (0,)
+        shape = jax.ShapeDtypeStruct
+        cache, out = jax.eval_shape(
+            prior_op.args[1],
+            shape(spec.shape, jnp.uint32),
+            shape((1024, 64, 512), jnp.bfloat16),
+            shape((1024, 64, 64), jnp.bfloat16),
+            shape((1024, 512), jnp.float8_e4m3fn),
+            shape((1024, 64), jnp.float8_e4m3fn),
+            shape((8,), jnp.int32),
+            shape((8192,), jnp.int32),
+            shape((9,), jnp.int32),
+            shape((3,), jnp.int32),
+            shape((1024, 64, 512), jnp.bfloat16),
+            shape((1024, 64), jnp.float32),
+        )
+    assert compact.called
+    assert compact.call_args.kwargs["return_lse"] is False
+    assert compact.call_args.kwargs["prior"] is not None
+    assert cache.shape == spec.shape and cache.dtype == jnp.uint32
+    assert out.shape == (1024, 64, 512) and out.dtype == jnp.bfloat16
+
+
+def test_dual_bank_prefill_inline_prior_skips_merge_attn_lse_pair(monkeypatch):
+    """DCP=1 Prefill Cycle 1 fuses Bank A as prior into Bank B on slot_gkv,
+    cached_gathered_kv, and disjoint-bank prefix_read, skipping standalone
+    merge_attn_lse_pair; shared-bank fallback keeps the separate merge."""
+    impl, src_layer, inputs, op_out = _make_impl_and_layer(k_scale=1.0, num_tokens=8)
+    _, dst_layer, dst_inputs, _ = _make_impl_and_layer(k_scale=1.0, num_tokens=8)
+    impl.dcp_size = 1
+    impl.pcp_kv_gather = False
+
+    src_layer.layer_name = "model.layers.4.self_attn.attn"
+    dst_layer.layer_name = "model.layers.10.self_attn.attn"
+    dst_layer.loop_source_layer_name = src_layer.layer_name
+    dst_layer.__dict__["loop_source_mla_attn"] = src_layer
+    dst_layer.loop_swa_window = 128
+
+    src_cache = (torch.zeros((2, 9, 128), dtype=torch.int32),)
+    dst_cache = (torch.zeros((2, 9, 128), dtype=torch.int32),)
+    topk = torch.zeros((8, 32), dtype=torch.int32)
+    lse_zeros = torch.zeros((8, src_layer.num_heads), dtype=torch.float32)
+
+    dst_inputs["kv_cache"] = dst_cache
+    dst_inputs["topk_indices"] = topk
+    dst_layer.sparse_mla_prefix_read_lse_op = MagicMock(
+        return_value=(op_out, lse_zeros)
+    )
+    dst_layer.sparse_mla_window_lse_op = MagicMock(return_value=(op_out, None))
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.attention.attention.get_attention_context",
+        lambda _name: (inputs["attn_metadata"], None, src_cache, None),
+    )
+
+    with patch.object(
+        attention_adapter,
+        "merge_attn_lse_pair",
+        wraps=attention_adapter.merge_attn_lse_pair,
+    ) as merge_mock:
+        # 1. Disjoint banks -> inline prior merge, no standalone merge_attn_lse_pair.
+        impl.forward(layer=dst_layer, **dst_inputs)
+        merge_mock.assert_not_called()
+        assert dst_layer.sparse_mla_window_lse_op.call_args.kwargs["prior"] == (
+            op_out,
+            lse_zeros,
+        )
+
+        # 2. Shared bank (no slot/cached GKV) -> keeps standalone merge_attn_lse_pair.
+        dst_inputs["kv_cache"] = src_cache
+        dst_layer.sparse_mla_window_lse_op = MagicMock(return_value=(op_out, lse_zeros))
+        impl.forward(layer=dst_layer, **dst_inputs)
+        merge_mock.assert_called_once()
+        assert "prior" not in dst_layer.sparse_mla_window_lse_op.call_args.kwargs

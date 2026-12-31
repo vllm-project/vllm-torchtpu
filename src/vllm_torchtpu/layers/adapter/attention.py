@@ -3321,6 +3321,7 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                 k_scale=k_scale,
                 sparsecore_gather_ring=gather_ring,
                 tune_glm52=tune_glm52,
+                preserve_q=self.dcp_size == 1,
             )
 
         u_op = pallas.jax_op(
@@ -3615,6 +3616,7 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                 k_scale=k_scale,
                 sparsecore_gather_ring=gather_ring,
                 tune_glm52=tune_glm52,
+                preserve_q=self.dcp_size == 1,
             )
 
         if num_slot_chunks == 1:
@@ -4250,6 +4252,63 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
 
         split_op.register_fake(_fake_split)
 
+        u_prior_op = None
+        if self.dcp_size == 1:
+
+            def core_u_prior(
+                kv_cache_u: jax.Array,
+                ql_nope: jax.Array,
+                q_pe: jax.Array,
+                kv_c_normed: jax.Array,
+                k_pe: jax.Array,
+                seq_lens: jax.Array,
+                block_tables: jax.Array,
+                query_start_loc: jax.Array,
+                request_distribution: jax.Array,
+                prior_out: jax.Array,
+                prior_lse: jax.Array,
+            ) -> tuple[jax.Array, jax.Array]:
+                (unified_spec,) = layer.mla_kv_spec
+                new_kv, out = sparse_mla_attention_unified(
+                    ql_nope,
+                    q_pe,
+                    kv_c_normed,
+                    k_pe,
+                    kv_cache_u,
+                    None,
+                    seq_lens,
+                    block_tables,
+                    query_start_loc,
+                    request_distribution,
+                    vllm_context.mesh,
+                    unified_spec,
+                    sm_scale=layer.scale,
+                    k_scale=k_scale,
+                    sparsecore_gather_ring=gather_ring,
+                    tune_glm52=False,
+                    skip_kv_update=False,
+                    return_lse=False,
+                    window_size=window_size,
+                    allow_compact_window=compact_window,
+                    prior=(prior_out, prior_lse),
+                )
+                return new_kv, out
+
+            u_prior_op = pallas.jax_op(
+                f"pallas::sparse_mla_window_prior_{variant}_{layer_id}",
+                core_u_prior,
+                donate_argnums=(0,),
+            )
+
+            def _fake_u_prior(kv_cache_u, ql_nope, *rest, **kwargs):
+                del rest, kwargs
+                return (
+                    torch.empty_like(kv_cache_u),
+                    torch.empty_like(ql_nope),
+                )
+
+            u_prior_op.register_fake(_fake_u_prior)
+
         def impl_fn(
             kv_cache: tuple[torch.Tensor, ...] | list[torch.Tensor],
             ql_nope: torch.Tensor,
@@ -4260,9 +4319,28 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
             block_tables: torch.Tensor,
             query_start_loc: torch.Tensor,
             request_distribution: torch.Tensor,
-        ) -> tuple[torch.Tensor, torch.Tensor]:
+            *,
+            prior: tuple[torch.Tensor, torch.Tensor] | None = None,
+        ) -> tuple[torch.Tensor, torch.Tensor | None]:
             if len(kv_cache) == 1:
                 (unified_cache,) = kv_cache
+                if prior is not None and u_prior_op is not None:
+                    prior_out, prior_lse = prior
+                    new_u, out = u_prior_op(
+                        unified_cache,
+                        ql_nope,
+                        q_pe,
+                        kv_c_normed,
+                        k_pe,
+                        seq_lens,
+                        block_tables,
+                        query_start_loc,
+                        request_distribution,
+                        prior_out,
+                        prior_lse,
+                    )
+                    unified_cache.copy_(new_u)
+                    return out, None
                 new_u, out, lse = u_op(
                     unified_cache,
                     ql_nope,
@@ -4275,6 +4353,8 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                     request_distribution,
                 )
                 unified_cache.copy_(new_u)
+                if prior is not None:
+                    return merge_attn_lse_pair(prior[0], prior[1], out, lse)
                 return out, lse
             nope_cache, rope_cache = kv_cache
             new_nope, new_rope, out, lse = split_op(
@@ -4291,6 +4371,8 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
             )
             nope_cache.copy_(new_nope)
             rope_cache.copy_(new_rope)
+            if prior is not None:
+                return merge_attn_lse_pair(prior[0], prior[1], out, lse)
             return out, lse
 
         return impl_fn
@@ -5039,17 +5121,6 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                                 layer.sparse_mla_gathered_slot_prefix_lse_op_8 = (
                                     prefix_slot_op
                                 )
-                        window_out, window_lse = layer.sparse_mla_window_lse_op(
-                            kv_cache,
-                            ql_nope_flat,
-                            q_pe_flat,
-                            kv_c_normed_flat,
-                            k_pe_flat,
-                            attn_metadata.seq_lens,
-                            attn_metadata.block_tables,
-                            attn_metadata.query_start_loc,
-                            attn_metadata.request_distribution,
-                        )
                         prefix_out, prefix_lse = prefix_slot_op(
                             ql_nope_flat,
                             q_pe_flat,
@@ -5059,15 +5130,7 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                             *slot_rope,
                             slot_lens,
                         )
-                    elif cached_gathered_kv is not None:
-                        if (
-                            getattr(layer, "sparse_mla_gathered_prefix_lse_op", None)
-                            is None
-                        ):
-                            layer.sparse_mla_gathered_prefix_lse_op = (
-                                self._build_sparse_mla_gathered_prefix_lse_op(layer)
-                            )
-                        window_out, window_lse = layer.sparse_mla_window_lse_op(
+                        outputs, _ = layer.sparse_mla_window_lse_op(
                             kv_cache,
                             ql_nope_flat,
                             q_pe_flat,
@@ -5077,7 +5140,16 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                             attn_metadata.block_tables,
                             attn_metadata.query_start_loc,
                             attn_metadata.request_distribution,
+                            prior=(prefix_out, prefix_lse),
                         )
+                    elif cached_gathered_kv is not None:
+                        if (
+                            getattr(layer, "sparse_mla_gathered_prefix_lse_op", None)
+                            is None
+                        ):
+                            layer.sparse_mla_gathered_prefix_lse_op = (
+                                self._build_sparse_mla_gathered_prefix_lse_op(layer)
+                            )
                         prefix_out, prefix_lse = (
                             layer.sparse_mla_gathered_prefix_lse_op(
                                 ql_nope_flat,
@@ -5086,6 +5158,18 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                                 source_metadata.request_distribution,
                                 *cached_gathered_kv,
                             )
+                        )
+                        outputs, _ = layer.sparse_mla_window_lse_op(
+                            kv_cache,
+                            ql_nope_flat,
+                            q_pe_flat,
+                            kv_c_normed_flat,
+                            k_pe_flat,
+                            attn_metadata.seq_lens,
+                            attn_metadata.block_tables,
+                            attn_metadata.query_start_loc,
+                            attn_metadata.request_distribution,
+                            prior=(prefix_out, prefix_lse),
                         )
                     else:
                         if (
@@ -5129,6 +5213,9 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                                     source_metadata.request_distribution,
                                 )
                             )
+                            outputs, _ = merge_attn_lse_pair(
+                                prefix_out, prefix_lse, window_out, window_lse
+                            )
                         else:
                             prefix_out, prefix_lse = (
                                 layer.sparse_mla_prefix_read_lse_op(
@@ -5142,7 +5229,7 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                                     source_metadata.request_distribution,
                                 )
                             )
-                            window_out, window_lse = layer.sparse_mla_window_lse_op(
+                            outputs, _ = layer.sparse_mla_window_lse_op(
                                 kv_cache,
                                 ql_nope_flat,
                                 q_pe_flat,
@@ -5152,10 +5239,8 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                                 attn_metadata.block_tables,
                                 attn_metadata.query_start_loc,
                                 attn_metadata.request_distribution,
+                                prior=(prefix_out, prefix_lse),
                             )
-                    outputs, _ = merge_attn_lse_pair(
-                        prefix_out, prefix_lse, window_out, window_lse
-                    )
             elif self.pcp_kv_gather and is_pcp_kv_gather_metadata(attn_metadata):
                 local_topk_indices = topk_indices[: ql_nope_flat.shape[0]]
                 outputs = self._forward_pcp_kv_gather(
