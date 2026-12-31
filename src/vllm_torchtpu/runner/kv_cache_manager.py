@@ -181,7 +181,7 @@ def dcp_replicated_page_tokens(
     Why the spec keeps the default ``dcp_sharded=True`` instead of
     ``dcp_sharded=False`` (which vLLM's Model Runner V2 sets on a draft that
     runs at DCP 1): a spec whose ``dcp_sharded`` differs from the target's is
-    not uniform with it (``UniformTypeKVCacheSpecs.is_uniform_type``), so vLLM
+    not compatible with it (`can_share_block_table`), so vLLM
     would give the draft its own KV cache group and block table. The TPU
     drafter reads its KV through the target's block table (one group, which
     also keeps the drafter usable with ``--disable-hybrid-kv-cache-manager``).
@@ -251,8 +251,9 @@ def _mla_with_full_attention_only(layers: dict[str, AttentionLayerBase]) -> bool
     """Whether `layers` are MLA layers plus full-attention `Attention` layers
     only (e.g. an MLA target with a plain-attention drafter).
 
-    vLLM groups their `MLAAttentionSpec` and `FullAttentionSpec` (one block
-    size) as one `UniformTypeKVCacheSpecs`, so the layers need no common page.
+    vLLM groups their `MLAAttentionSpec` and full-attention `AttentionSpec`
+    (`FullAttentionManager`, one block size) in one `KVCacheGroup`, so the
+    layers need no common page.
     """
     attention = [m for m in layers.values() if isinstance(m, Attention)]
     return (
@@ -449,7 +450,7 @@ class KVCacheManager:
 
     def get_kv_cache_spec(self) -> dict[str, KVCacheLayerEntry]:
         """
-        Generates the KVCacheSpec (or KVCacheLayerConfig on newer vLLM) by
+        Generates the KVCacheLayerConfig entries by
         parsing the kv cache format from each Attention module in the static
         forward context.
         Returns:
@@ -1238,9 +1239,9 @@ class KVCacheManager:
         `unify_kv_cache_spec_page_size` is a no-op.
 
         MLA layers with full-attention `Attention` layers (an MLA target with
-        a plain drafter) are not padded: vLLM puts them in one
-        `UniformTypeKVCacheSpecs` group, which takes per-layer pages and is
-        not passed to `unify_kv_cache_spec_page_size`.
+        a plain drafter) are not padded: vLLM puts them in one `KVCacheGroup`,
+        which takes per-layer pages and is not passed to
+        `unify_kv_cache_spec_page_size`.
 
         NOTE: When sub-page packing is off (i.e. whenever this helper is
         called), specs cannot leave `page_size_padded=None` without
@@ -1256,10 +1257,10 @@ class KVCacheManager:
         if not attn_page_sizes:
             return
         elif len(attn_page_sizes) > 1 and _mla_with_full_attention_only(layers):
-            # vLLM puts these specs (one block size) in one
-            # `UniformTypeKVCacheSpecs` group whose page is the sum of the
-            # layer pages, as for a DSA indexer beside its MLA cache. Each
-            # layer keeps its native page; padding them would only waste HBM.
+            # vLLM puts these layers (one block size) in one `KVCacheGroup`
+            # whose page is the sum of the layer pages, as for a DSA indexer
+            # beside its MLA cache. Each layer keeps its native page; padding
+            # them would only waste HBM.
             self.runner._hybrid_uniform_page_size_bytes = None
         elif len(attn_page_sizes) > 1:
             uniform_page_size_bytes = max(attn_page_sizes)

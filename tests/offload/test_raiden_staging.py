@@ -1755,6 +1755,57 @@ def test_init_log_reports_rows_bytes_reserve_and_arrays():
     assert alloc_mib == reserved_mib == 16 * row / (1 << 20)
 
 
+def test_init_staging_skip_draft_kv_checks_worker_reserve():
+    """`_init_staging` threads `draft_kv_layer_names(kv_cache_config)` into the
+    reserve check so worker and runner reserves agree under `skip_draft_kv`."""
+    from vllm_torchtpu.offload import raiden_store as store
+    from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingConnector
+
+    num_blocks = 6
+    specs = dict(_SPECS)
+    kv_cache_config = SimpleNamespace(kv_cache_groups=_spec_groups(specs))
+    store.attach_draft_kv_layer_names(kv_cache_config, specs)
+    vllm_config = _offload_config({"staging_blocks": 16, "skip_draft_kv": True})
+
+    # Including the drafter array exceeds the reserve computed without it.
+    all_pools = [
+        torch.zeros((num_blocks, s.spec.page_size_bytes), dtype=torch.int8)
+        for s in specs.values()
+    ]
+    conn = object.__new__(TPURaidenOffloadingConnector)
+    conn._staging_blocks = 16
+    conn.connector_worker = SimpleNamespace(kv_cache_config=kv_cache_config)
+    conn._vllm_config = vllm_config
+    with (
+        patch("vllm_torchtpu.offload.raiden_connector.StagingBuffer") as buf,
+        pytest.raises(RuntimeError, match="uncounted"),
+    ):
+        conn._init_staging(all_pools, num_blocks)
+    buf.assert_not_called()
+
+    # Target-only pools fit and log the exact runner reserve.
+    target_pools = [
+        torch.zeros((num_blocks, s.spec.page_size_bytes), dtype=torch.int8)
+        for name, s in specs.items()
+        if name != "draft.attn"
+    ]
+    real = rs.StagingBuffer
+
+    def cpu_buffer(*args, **kwargs):
+        return real(*args, programs=_torch_programs, **kwargs)
+
+    with (
+        patch("vllm_torchtpu.offload.raiden_connector.StagingBuffer", cpu_buffer),
+        patch("vllm_torchtpu.utils.synchronize_tensors"),
+        patch("vllm_torchtpu.offload.raiden_connector.logger") as log,
+    ):
+        conn._init_staging(target_pools, num_blocks)
+    (call,) = [c for c in log.info.call_args_list if "staged offload on" in c.args[0]]
+    reserved_mib = call.args[5]
+    expected_bytes = rs.runner_staging_hbm_reserve_bytes(vllm_config, specs)
+    assert reserved_mib == expected_bytes / (1 << 20)
+
+
 def test_periodic_stats_log():
     now = [0.0]
     store, manager, _ = _staged(rows=6)

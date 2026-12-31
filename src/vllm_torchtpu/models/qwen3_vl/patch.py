@@ -55,9 +55,11 @@ def maybe_patch_qwen3_vl_hf_text(
 
     - Images: the dummy prompt, one placeholder per item, is skipped, as the
       renderer has tokenized the real prompt. This takes the HF step of
-      Cosmos3-Super's 3-image request (5841 image tokens) from 30 to 19 ms. A
-      request with a video keeps it, as Qwen3-VL's processor reads `input_ids`
-      back from that call.
+      Cosmos3-Super's 3-image request (5841 image tokens) from 30 to 19 ms.
+      Calls to `_get_hf_mm_text` with `mm_counts["video"] > 0` keep the dummy
+      prompt (for `_get_hf_mm_inputs` and direct callers); vLLM's post-video
+      image call passes `video=0` and skips it too, while each per-video call
+      drops its text below.
     - Videos: each video's call drops its text
       ``<|vision_start|><|video_pad|><|vision_end|>``, as vLLM builds the
       video's tokens itself (`get_video_repl`). This takes the HF step of
