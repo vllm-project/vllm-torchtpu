@@ -157,6 +157,23 @@ def resolve_head_owner(
     return owner
 
 
+def verify_head_owner(
+    model: torch.nn.Module, dp_lockstep: bool
+) -> torch.nn.Module | None:
+    """The module holding ``lm_head`` and ``logits_processor`` for a model
+    that verifies speculative drafts from the vocab shards itself
+    (``ModelHooks.verify_logits``): ``resolve_head_owner``'s checks other
+    than the speculative one. ``None`` (with one ``warning_once``) when the
+    head is ineligible."""
+    owner, reason = _ineligible_reason(model, dp_lockstep, speculative=False)
+    if reason is not None:
+        logger.warning_once(
+            "Verifying drafts from the full logits, not the vocab shards: %s.",
+            reason,
+        )
+    return owner
+
+
 def resolve_greedy_head_owner(
     model: torch.nn.Module,
     dp_lockstep: bool,
