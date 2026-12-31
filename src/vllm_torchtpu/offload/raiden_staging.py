@@ -136,8 +136,7 @@ def staged_layer_page_bytes(
         name: int(unwrap_layer_spec(spec).page_size_bytes)
         for name, spec in kv_cache_specs.items()
         if not (
-            skip_draft_kv
-            and (name in draft_layer_names or _is_draft_window_leaf(spec))
+            skip_draft_kv and (name in draft_layer_names or _is_draft_window_leaf(spec))
         )
     }
 

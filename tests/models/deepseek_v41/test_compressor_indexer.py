@@ -891,8 +891,8 @@ def test_should_match_zeroed_ring_bit_exact_across_chunks_on_unzeroed_nan_paged_
 ) -> None:
     """Verify save_compress_norm never reads unwritten ring slots across chunks.
 
-    Even when a newly claimed CircularBufferSpec ring block is filled with FP32
-    NaN bit patterns (0x7FC07FC0) and never zeroed, chunk 0 (pos=[0, 1, 2])
+    Even when a newly claimed CircularBufferManager ring block is filled with
+    FP32 NaN bit patterns (0x7FC07FC0) and never zeroed, chunk 0 (pos=[0, 1, 2])
     followed by chunk 1 (pos=[3]) produces finite outputs bit-exact with a
     zero-initialized ring block on both eager and torch.compile paths.
     """

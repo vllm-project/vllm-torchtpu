@@ -55,7 +55,9 @@ PLAIN = Geometry(block=B, hash_block=B, spec_blocks=0, budget=512, retention=0)
 GEOMETRIES = [
     PLAIN,
     Geometry(block=B, hash_block=B, spec_blocks=2, budget=512, retention=0),
-    Geometry(block=B, hash_block=B, spec_blocks=1, budget=512, retention=0),
+    Geometry(
+        block=B, hash_block=B, spec_blocks=1, budget=512, retention=0, lookahead=1
+    ),
 ]
 _PATCHED = ((KVCacheCoordinator, "free"), (KVCacheCoordinator, "pop_blocks_for_free"))
 
@@ -95,8 +97,8 @@ def _manager(geometry: Geometry = PLAIN) -> KVCacheManager:
     return manager
 
 
-def _request(request_id: str, tokens: list[int]) -> Request:
-    return make_request(request_id, tokens, B)
+def _request(request_id: str, tokens: list[int], lookahead: int = 0) -> Request:
+    return make_request(request_id, tokens, B, lookahead=lookahead)
 
 
 def _run(
@@ -156,7 +158,7 @@ def _attention_ids(manager: KVCacheManager, request_id: str) -> list[int]:
 @pytest.mark.parametrize("geometry", GEOMETRIES)
 def test_published_checkpoints_stay_pinned_and_leave_after_the_kv(own, geometry):
     manager = _manager(geometry)
-    request = _request("r", PROMPT)
+    request = _request("r", PROMPT, lookahead=geometry.lookahead)
     _run(manager, request, num_decode=5)
     pinned = list(_state(manager)._pinned_checkpoints["r"])
     assert pinned
@@ -233,6 +235,25 @@ def test_retry_of_previous_prompt_still_hits_prompt_checkpoint(own):
 
     retry = _request("retry", PROMPT + [5])
     assert _run(manager, retry, num_decode=1) == BOUNDARY
+
+
+def test_decode_resume_boundary_held_until_free(own):
+    """Under sparse retention, remove_skipped_blocks retains the latest
+    decode-crossed boundary state until cache_blocks_on_free hashes it."""
+    manager = _manager()
+    request = _request("r", PROMPT)
+    _run(manager, request, num_decode=10)
+    state = _state(manager)
+    resume_idx = 48 // B - 1
+    held = state.req_to_blocks["r"][resume_idx]
+    assert not held.is_null and held.block_hash is None
+    manager.remove_skipped_blocks(
+        "r", request.num_computed_tokens, request.num_prompt_tokens
+    )
+    assert state.req_to_blocks["r"][resume_idx] is held
+    assert held.ref_cnt == 1
+    manager.free(request)
+    assert _cached_state_block(manager, request, 48) is held
 
 
 def test_groups_with_different_block_sizes_free_by_block_end(own):
