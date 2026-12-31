@@ -48,6 +48,7 @@ support and the remaining admission requirements hold.
 """
 
 import functools
+import math
 
 import jax
 import jax.numpy as jnp
@@ -1693,46 +1694,58 @@ def _launch(
             pltpu.SMEM((n_ranks * replicas,), jnp.int32),
         ]
         replica_operands = tuple(replica_weights)
+    scratch = [
+        pltpu.VMEM((nb, h, 2 * w), weight_dtype),
+        pltpu.VMEM((nb, w, h), weight_dtype),
+        pltpu.VMEM((nb, 1, 2 * w), jnp.float32),
+        pltpu.VMEM((nb, 1, h), jnp.float32),
+        pltpu.VMEM((h, 2 * i_s), weight_dtype),
+        pltpu.VMEM((1, 2 * i_s), jnp.float32),
+        pltpu.VMEM((i_s, h), weight_dtype),
+        pltpu.VMEM((1, h), jnp.float32),
+        pltpu.VMEM((m, h), weight_dtype),
+        pltpu.VMEM((h // _Q_BLOCK, m, 128), jnp.float32),
+        pltpu.VMEM((m, h) if compact is None else (h // 128, m, 128), jnp.float32),
+        pltpu.VMEM(acc_bf16_shape, wire),
+        pltpu.VMEM(recv_shape, wire),
+        pltpu.VMEM(red_shape, wire),
+        pltpu.SMEM((slots_total,), jnp.int32),
+        pltpu.SemaphoreType.DMA((nb, 4 if ib is None else 6)),
+        pltpu.SemaphoreType.DMA((4,)),
+        pltpu.SemaphoreType.DMA((n_ranks,)),
+        pltpu.SemaphoreType.DMA(()),
+        pltpu.SemaphoreType.DMA((n_ranks,)),
+        pltpu.SemaphoreType.DMA(()),
+        *compact_scratch,
+        *replica_scratch,
+        *extra_scratch,
+    ]
+    # The call declares what it allocates, the two first-matmul results the
+    # ring loop keeps live and Mosaic's internal scratch (as plan_weight_ring
+    # counts them), not all of VMEM, so XLA can keep this call's output and
+    # the next ops' operands in VMEM across it.
+    out_shape = jax.ShapeDtypeStruct((out_rows, h), wire)
+    vmem_buffers = [s for s in scratch if s.memory_space == pltpu.VMEM]
+    vmem_buffers += [out_shape] + list(inputs) * (input_space == pltpu.VMEM)
+    declared_vmem = min(
+        pltpu.get_tpu_info().vmem_capacity_bytes,
+        sum(math.prod(b.shape) * jnp.dtype(b.dtype).itemsize for b in vmem_buffers)
+        + 2 * m * 2 * w * 4
+        + _VMEM_RESERVE,
+    )
     return pl.pallas_call(
         body,
-        out_shape=jax.ShapeDtypeStruct((out_rows, h), wire),
+        out_shape=out_shape,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=len(scalars),
             in_specs=[pl.BlockSpec(memory_space=input_space)] * len(inputs)
             + [pl.BlockSpec(memory_space=pltpu.HBM)] * (8 + len(replica_operands)),
             out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
-            scratch_shapes=[
-                pltpu.VMEM((nb, h, 2 * w), weight_dtype),
-                pltpu.VMEM((nb, w, h), weight_dtype),
-                pltpu.VMEM((nb, 1, 2 * w), jnp.float32),
-                pltpu.VMEM((nb, 1, h), jnp.float32),
-                pltpu.VMEM((h, 2 * i_s), weight_dtype),
-                pltpu.VMEM((1, 2 * i_s), jnp.float32),
-                pltpu.VMEM((i_s, h), weight_dtype),
-                pltpu.VMEM((1, h), jnp.float32),
-                pltpu.VMEM((m, h), weight_dtype),
-                pltpu.VMEM((h // _Q_BLOCK, m, 128), jnp.float32),
-                pltpu.VMEM(
-                    (m, h) if compact is None else (h // 128, m, 128), jnp.float32
-                ),
-                pltpu.VMEM(acc_bf16_shape, wire),
-                pltpu.VMEM(recv_shape, wire),
-                pltpu.VMEM(red_shape, wire),
-                pltpu.SMEM((slots_total,), jnp.int32),
-                pltpu.SemaphoreType.DMA((nb, 4 if ib is None else 6)),
-                pltpu.SemaphoreType.DMA((4,)),
-                pltpu.SemaphoreType.DMA((n_ranks,)),
-                pltpu.SemaphoreType.DMA(()),
-                pltpu.SemaphoreType.DMA((n_ranks,)),
-                pltpu.SemaphoreType.DMA(()),
-                *compact_scratch,
-                *replica_scratch,
-                *extra_scratch,
-            ],
+            scratch_shapes=scratch,
         ),
         compiler_params=pltpu.CompilerParams(
             collective_id=0,
-            vmem_limit_bytes=pltpu.get_tpu_info().vmem_capacity_bytes,
+            vmem_limit_bytes=declared_vmem,
             # Every DMA index is bounded by construction (slot ids come from
             # the compaction over [0, experts), ring slots are taken mod nb,
             # peers from range(n_ranks)) and every semaphore is waited as
@@ -1747,8 +1760,12 @@ def _launch(
         f"{f'-compact_{compact}' if compact else ''}",
     )(
         *scalars,
-        *inputs,
-        *experts_hbm,
-        *replica_operands,
-        *shared_hbm,
+        *(_in_hbm(a) for a in inputs) if input_space == pltpu.HBM else inputs,
+        *map(_in_hbm, (*experts_hbm, *replica_operands, *shared_hbm)),
     )
+
+
+def _in_hbm(a):
+    """Pin an operand the call reads by its own DMAs to HBM: with VMEM left
+    over beside the call, XLA would otherwise stage it into VMEM first."""
+    return pltpu.with_memory_space_constraint(a, pltpu.HBM)
