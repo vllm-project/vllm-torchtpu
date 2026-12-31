@@ -42,6 +42,7 @@ from vllm_torchtpu.models.qwen3_5.experimental.kernels.gmm_v2 import (
     TileSizes,
     apply_act_fn,
     calculate_tiling,
+    default_mlp_parts,
     generate_block_specs,
     get_scope_name,
     gmm_v2,
@@ -1874,6 +1875,47 @@ def test_gmm_v2_mlp_refuses_fp4_weights_gmm_v2_splits_along_n(monkeypatch):
     assert _mlp_reason(*fp8, vmem_limit_bytes=1 << 30) is None
 
 
+def test_gmm_v2_mlp_default_parts_hold_8_mib_of_weights(monkeypatch):
+    """Without a part count the gate/up weights split into the fewest parts
+    of at most 8 MiB that hold whole 128-lane tiles: 2 for fp4 experts at
+    the decode shape, 4 for fp8 and int8, 1 for small experts; past every
+    such count, the most parts that hold whole tiles."""
+    _validation_tpu_info(monkeypatch)
+
+    def parts(**kwargs):
+        shapes = _mlp_shapes(**kwargs)
+        num_groups, size_k, _ = shapes[0].shape
+        cfgs = make_mlp_configs(
+            jax.ShapeDtypeStruct((128, size_k), jnp.bfloat16),
+            *shapes,
+            jax.ShapeDtypeStruct((num_groups,), jnp.int32),
+            jax.ShapeDtypeStruct((1,), jnp.int32),
+            fuse_act="silu",
+            num_parts=None,
+            down_parts=1,
+        )
+        assert not isinstance(cfgs, str), cfgs
+        return cfgs.num_parts
+
+    decode = dict(num_groups=16, size_k=8192, size_inter=2048, size_n=8192)
+    assert parts(**decode) == 2
+    assert parts(**decode, weight_dtype=jnp.float8_e4m3fn) == 4
+    assert parts(**decode, weight_dtype=jnp.int8) == 4
+    assert parts() == 1
+    # 12 MiB over 384 columns: 2 parts would hold half lane tiles.
+    assert parts(size_k=16384, size_inter=384, weight_dtype=jnp.float8_e4m3fn) == 3
+
+    def up(size_k, size_inter):
+        return SimpleNamespace(
+            out_size_n=size_inter,
+            dims=SimpleNamespace(size_k=size_k, size_n=2 * size_inter),
+            rhs_cfgs=SimpleNamespace(quant_dtype=None, dtype=jnp.float8_e4m3fn),
+        )
+
+    # 48 MiB over 384 columns: 6 parts of 8 MiB, but at most 3 whole tiles.
+    assert default_mlp_parts(up(65536, 384)) == 3
+
+
 def test_gmm_v2_mlp_takes_fp8_experts_at_the_decode_shape(monkeypatch):
     """At the Qwen3.8 decode shape gmm_v2 splits fp8 gate/up weights into
     1024-column tiles in 64 MiB of VMEM. The fused kernel takes the columns
@@ -1911,6 +1953,12 @@ def test_gmm_v2_mlp_takes_fp8_experts_at_the_decode_shape(monkeypatch):
     assert mlp_vmem_bytes(cfgs, served) == 58_884_096
     assert _mlp_reason(*shapes, stage=served) is None
     assert _mlp_reason(*shapes, maybe_quantize_lhs=False) is None
+    # The default 4 parts hold half the gate/up accumulator columns.
+    default = make_mlp_configs(
+        lhs, *shapes, sizes, offset, fuse_act="silu", num_parts=None, down_parts=1
+    )
+    assert not isinstance(default, str) and default.num_parts == 4
+    assert mlp_vmem_bytes(default) == 58_458_112 - tile_m * part * 4
     # Twice the intermediate: 64 MiB of gate/up weights per expert.
     wide = _mlp_shapes(16, size_k, 2 * inter, size_n, weight_dtype=fp8)
     reason = _mlp_reason(*wide)
