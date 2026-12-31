@@ -262,3 +262,27 @@ def test_fields_stay_out_of_the_compile_cache_key(monkeypatch):
         "compact_new_req_tokens_min": 8192,
     }
     assert model_features.compile_key_features() == {}
+
+
+def test_once_logs_use_hashable_constant_args(monkeypatch):
+    """warning_once avoids retaining Exception objects; info_once avoids
+    per-request lengths so dedup fires once."""
+    warnings = []
+    infos = []
+    monkeypatch.setattr(
+        cpt.logger, "warning_once", lambda msg, *args: warnings.append((msg, args))
+    )
+    monkeypatch.setattr(
+        cpt.logger, "info_once", lambda msg, *args: infos.append((msg, args))
+    )
+    assert cpt.to_compact([2**40] * 5000, 4096) is None
+    assert len(warnings) == 1
+    assert all(isinstance(arg, str) for arg in warnings[0][1])
+
+    ids = list(range(5000))
+    req = _request(ids)
+    cpt._ARRAYS[req] = cpt.to_compact(ids, 4096)
+    ids.pop()
+    assert cpt.compact_for(req, ids) is None
+    assert len(infos) == 1
+    assert infos[0][1] == ()

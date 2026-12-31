@@ -66,7 +66,7 @@ def to_compact(token_ids, min_tokens: int) -> np.ndarray | None:
             "Compact prompt tokens: a prompt's ids do not fit an int32 array "
             "(%s: %s); sending them as a list.",
             type(e).__name__,
-            e,
+            str(e),
         )
         return None
     if arr.ndim != 1:
@@ -90,8 +90,11 @@ def compact_for(request, prompt_token_ids):
     ):
         logger.info_once(
             "Compact prompt tokens: a request's prompt changed after its "
-            "int32 copy was made (%d ids now, %d in the copy; e.g. a KV "
-            "connector trimmed it); sending it as a list.",
+            "int32 copy was made (e.g. a KV connector trimmed it); "
+            "sending it as a list."
+        )
+        logger.debug(
+            "Compact prompt tokens: prompt length changed (%d ids now, %d in copy).",
             len(prompt_token_ids),
             len(arr),
         )
