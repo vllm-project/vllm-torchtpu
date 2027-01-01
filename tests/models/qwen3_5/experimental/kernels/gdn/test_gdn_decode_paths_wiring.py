@@ -86,7 +86,6 @@ def kernel_kwargs(monkeypatch) -> dict:
         seen.update(kwargs)
         return args[3], None
 
-    monkeypatch.setattr(gdn_attention, "_is_seq_along_lane_pool", lambda: False)
     monkeypatch.setattr(wrapper, "fused_conv1d_gdn", fused_conv1d_gdn)
     monkeypatch.setattr(jax, "shard_map", lambda fn, **_kwargs: fn)
     monkeypatch.setattr(gdn_attention, "get_mesh_shape_product", lambda *_args: 1)
@@ -107,6 +106,7 @@ def _pooled_call(kernel_options):
         kernel_size=KERNEL_SIZE,
         pool_block_tokens=BLOCK_ROWS,
         recurrent_state_dtype=jnp.dtype(jnp.float32),
+        seq_along_lane_pool=False,
         kernel_module=wrapper.__name__,
         kernel_options=kernel_options,
     )
