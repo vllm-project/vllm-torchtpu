@@ -1451,3 +1451,18 @@ def use_raiden_glm_admission() -> bool:
 def is_indexer_kv_cache_mode_explicit() -> bool:
     """True when VLLM_TPU_INDEXER_KV_CACHE_MODE was explicitly set."""
     return "VLLM_TPU_INDEXER_KV_CACHE_MODE" in os.environ
+
+
+def libtpu_flag_on(name: str) -> bool:
+    """True when LIBTPU_INIT_ARGS turns the boolean libtpu flag ``name``
+    (``--<flag>``) on: as ``name``, ``name=true`` or ``name=1``, the last
+    occurrence winning (``--no<flag>`` turns it off)."""
+    negated = f"--no{name.removeprefix('--')}"
+    on = False
+    for token in os.environ.get("LIBTPU_INIT_ARGS", "").split():
+        flag, sep, value = token.partition("=")
+        if flag == name:
+            on = not sep or value.lower() in ("true", "1")
+        elif flag == negated:
+            on = False
+    return on
