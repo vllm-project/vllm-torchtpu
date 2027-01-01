@@ -709,8 +709,8 @@ def _validate_routed_experts_config(vllm_config: "VllmConfig") -> None:
 
 def _route_misses_engine_tokens(parallel_config) -> dict[str, bool]:
     """Each setting under which neither routed-experts capture nor routing counts
-    sees all of this engine's tokens (`route()` gets only this rank's share, or
-    the adaptive kernel picks the experts), and whether it is on."""
+    sees all of this engine's tokens (each rank routes only its share of them,
+    or the adaptive kernel picks the experts), and whether it is on."""
     return {
         # Comes with fused EP v2, where SP pays off. With chunk pipelining or
         # FP8 all-gather, `route()` would also see only this rank's tokens.

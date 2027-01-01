@@ -448,7 +448,7 @@ def test_hash_routing_serves_the_ids_it_was_given():
     would agree.
 
     With return_expert_ids the layer returns the ids it was given, and its
-    output does not change.
+    output does not change. A row with NaN router logits returns expert 0.
     """
     mesh = _mesh()
     w1, w2, w1_scale, w2_scale = _make_weights(
@@ -514,6 +514,23 @@ def test_hash_routing_serves_the_ids_it_was_given():
     )
     np.testing.assert_array_equal(np.asarray(out_with_ids), np.asarray(out))
     np.testing.assert_array_equal(np.asarray(expert_ids), np.asarray(hash_ids))
+
+    nan_row = 3
+    want_ids = np.array(hash_ids)
+    assert want_ids[nan_row].any()
+    want_ids[nan_row] = 0
+    _, expert_ids = fused_ep_moe_v2(
+        x,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        gating.at[nan_row].set(jnp.nan),
+        hash_topk_ids=hash_ids,
+        return_expert_ids=True,
+        **common,
+    )
+    np.testing.assert_array_equal(np.asarray(expert_ids), want_ids)
 
 
 # Rows each shard's local experts receive, in visit order, and the token

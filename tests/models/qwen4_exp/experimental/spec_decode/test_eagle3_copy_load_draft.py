@@ -25,19 +25,9 @@ from tests.models.qwen4_exp.experimental.spec_decode.eagle3_copy_utils import (
 )
 
 
-@pytest.mark.parametrize(
-    "draft_tp, target_tp, draft_filter",
-    [(1, 8, False), (8, 8, True), (1, 1, True)],
-)
-def test_replicated_draft_load_disables_ep_weight_filter(
-    monkeypatch, draft_tp, target_tp, draft_filter
-):
-    """`_force_draft_tp1` collapses only the TP group, so a draft replicated
-    below target TP must load with `enable_ep_weight_filter` off on its own
-    config copy (else every rank keeps TP rank 0's experts). The target config
-    keeps the filter; sharded and target-TP1 drafts keep it too."""
-    proposer = make_proposer(draft_tp=draft_tp, target_tp=target_tp, method="mtp")
-    proposer.vllm_config.parallel_config.enable_ep_weight_filter = True
+def _load_draft(monkeypatch, proposer):
+    """Runs `_load_draft_model` with a stub loader. Returns the current vLLM
+    config during the load, and the config passed to the loader."""
     proposer.runner = SimpleNamespace(mesh=object())
     proposer.vllm_config.load_config = object()
     proposer.vllm_config.compilation_config = SimpleNamespace(
@@ -70,9 +60,27 @@ def test_replicated_draft_load_disables_ep_weight_filter(
     monkeypatch.setattr(e3, "_force_draft_tp1", lambda: contextlib.nullcontext())
 
     proposer._load_draft_model()
+    return observed["current"], observed["arg"]
 
-    assert observed["current"] is observed["arg"] is proposer.draft_vllm_config
-    assert observed["current"].parallel_config.enable_ep_weight_filter is draft_filter
+
+@pytest.mark.parametrize(
+    "draft_tp, target_tp, draft_filter",
+    [(1, 8, False), (8, 8, True), (1, 1, True)],
+)
+def test_replicated_draft_load_disables_ep_weight_filter(
+    monkeypatch, draft_tp, target_tp, draft_filter
+):
+    """`_force_draft_tp1` collapses only the TP group, so a draft replicated
+    below target TP must load with `enable_ep_weight_filter` off on its own
+    config copy (else every rank keeps TP rank 0's experts). The target config
+    keeps the filter; sharded and target-TP1 drafts keep it too."""
+    proposer = make_proposer(draft_tp=draft_tp, target_tp=target_tp, method="mtp")
+    proposer.vllm_config.parallel_config.enable_ep_weight_filter = True
+
+    current, arg = _load_draft(monkeypatch, proposer)
+
+    assert current is arg is proposer.draft_vllm_config
+    assert current.parallel_config.enable_ep_weight_filter is draft_filter
     assert proposer.vllm_config.parallel_config.enable_ep_weight_filter is True
 
 
@@ -83,38 +91,9 @@ def test_draft_loads_with_routed_experts_off(monkeypatch):
     proposer.vllm_config.aux_output_config = AuxOutputConfig(
         enable_return_routed_experts=True
     )
-    proposer.runner = SimpleNamespace(mesh=object())
-    proposer.vllm_config.load_config = object()
-    proposer.vllm_config.compilation_config = SimpleNamespace(
-        inductor_compile_config={}
-    )
-    proposer.speculative_config.draft_model_config = SimpleNamespace(runner_type=None)
-    active = [None]
-    observed = {}
 
-    @contextlib.contextmanager
-    def fake_set_current_vllm_config(cfg):
-        prev, active[0] = active[0], cfg
-        try:
-            yield
-        finally:
-            active[0] = prev
+    current, _ = _load_draft(monkeypatch, proposer)
 
-    class Loader:
-        def load_model(self, *, vllm_config, model_config):
-            # The fused EP op reads the flag from the current config here.
-            observed["enabled"] = active[0].aux_output_config.enabled
-            return object()
-
-    monkeypatch.setattr(e3, "get_model_loader", lambda _cfg: Loader())
-    monkeypatch.setattr(e3, "set_model_tag", lambda _tag: contextlib.nullcontext())
-    monkeypatch.setattr(e3, "set_current_vllm_config", fake_set_current_vllm_config)
-    monkeypatch.setattr(
-        e3, "set_vllm_model_wrapper_context", lambda **_kw: contextlib.nullcontext()
-    )
-    monkeypatch.setattr(e3, "_force_draft_tp1", lambda: contextlib.nullcontext())
-
-    proposer._load_draft_model()
-
-    assert observed["enabled"] is False
+    # The fused EP op reads the flag from the current config during the load.
+    assert current.aux_output_config.enabled is False
     assert proposer.vllm_config.aux_output_config.enabled
