@@ -2721,7 +2721,9 @@ def test_engine_core_stage_precedes_original_entrypoint(monkeypatch, config):
     monkeypatch.setattr(
         pp_chunk_scheduler, "patch_engine_core_for_pp_chunks", record("chunks")
     )
-    monkeypatch.setattr(patch_registry, "apply", lambda stage, **kwargs: events.append(stage))
+    monkeypatch.setattr(
+        patch_registry, "apply", lambda stage, **kwargs: events.append(stage)
+    )
     run = Mock(side_effect=lambda *args, **kwargs: events.append((args, kwargs)))
     monkeypatch.setattr(
         EngineCoreProc, "_tpu_original_run_engine_core", run, raising=False
