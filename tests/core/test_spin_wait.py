@@ -164,13 +164,14 @@ class TestSpinWait:
 
             monkeypatch.setattr(queue_cls, "spin_until_readable", modified_spin)
             assert spin_wait.ensure_spin_wait_installed() is True
+            assert spin_wait.ensure_spin_wait_installed(require_spin=True) is False
             assert queue_cls.spin_until_readable is modified_spin
             assert getattr(cond_cls.wait, spin_wait._PATCH_FLAG, False)
             assert getattr(cond_cls.record_read, spin_wait._PATCH_FLAG, False)
 
             # Restoring stock spin installs the spin wrapper too.
             monkeypatch.setattr(queue_cls, "spin_until_readable", stock_spin)
-            assert spin_wait.ensure_spin_wait_installed() is True
+            assert spin_wait.ensure_spin_wait_installed(require_spin=True) is True
             wrapped_wait = cond_cls.wait
             wrapped_read = cond_cls.record_read
             wrapped_spin = queue_cls.spin_until_readable

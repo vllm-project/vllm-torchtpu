@@ -212,10 +212,12 @@ def _dispatch_read_hooks(cond: Any) -> None:
         hook(cond)
 
 
-def ensure_spin_wait_installed() -> bool:
+def ensure_spin_wait_installed(*, require_spin: bool = False) -> bool:
     """Wrap ``SpinCondition`` and ``MessageQueue.spin_until_readable`` once.
 
-    Returns False if refused (e.g. ``SPINLOOP_EXT_ENABLED`` is on).
+    Returns False if refused (e.g. ``SPINLOOP_EXT_ENABLED`` is on, or
+    ``require_spin=True`` and ``MessageQueue.spin_until_readable`` did not match
+    ``SOURCE_SHA256``).
     """
     from vllm.distributed.device_communicators import shm_broadcast
 
@@ -251,9 +253,10 @@ def ensure_spin_wait_installed() -> bool:
         if source_sha256(orig_spin) != SOURCE_SHA256:
             logger.warning(
                 "In-wait hooks refused for the step-output spin: vLLM's "
-                "MessageQueue.spin_until_readable changed; they run only in "
-                "blocking reads"
+                "MessageQueue.spin_until_readable changed; spin-only hooks "
+                "are not engaged and other hooks run only in blocking reads"
             )
+            return not require_spin
         else:
             wrapped_spin = make_spin_until_readable(
                 orig_spin, shm_broadcast.memory_fence

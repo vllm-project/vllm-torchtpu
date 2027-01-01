@@ -134,14 +134,18 @@ def _next_candidate_queue(sched: Any) -> Any:
 
 def _has_offloading_connector(connector: Any) -> bool:
     """Return True if ``connector`` is or wraps an ``OffloadingConnector``."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+        MultiConnector,
+    )
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
         OffloadingConnector,
     )
 
     if isinstance(connector, OffloadingConnector):
         return True
-    subs = getattr(connector, "sub_connectors", None)
-    return bool(subs) and any(_has_offloading_connector(c) for c in subs)
+    if isinstance(connector, MultiConnector):
+        return any(_has_offloading_connector(c) for c in connector._connectors)
+    return False
 
 
 def _running_decode_headroom_blocks(sched: Any) -> int:
@@ -459,7 +463,11 @@ def attach(engine: Any) -> None:
             why,
         )
         return
-    if not spin_wait.ensure_spin_wait_installed():
+    if not spin_wait.ensure_spin_wait_installed(require_spin=True):
+        logger.warning(
+            "tpu_admit_in_wait not engaged: step-output spin wrapper unavailable; "
+            "admissions run in schedule() as before"
+        )
         return
     _install_scheduler_hooks()
     _state["engine"] = engine

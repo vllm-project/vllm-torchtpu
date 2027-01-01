@@ -31,6 +31,7 @@ from vllm.config import (
     SchedulerConfig,
     VllmConfig,
 )
+from vllm.distributed.device_communicators import shm_broadcast
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
@@ -54,6 +55,9 @@ from vllm.v1.structured_output import StructuredOutputManager
 
 from vllm_torchtpu.additional_config_flags import ADMIT_IN_WAIT_KEY
 from vllm_torchtpu.core import admit_in_wait, spin_wait
+from vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector import (
+    TPUMultiConnector,
+)
 
 BLOCK_SIZE = 16
 EOS_TOKEN_ID = 127
@@ -521,12 +525,14 @@ class TestAdmitInWait:
         assert why_inst is not None and "overrides Scheduler.schedule" in why_inst
         del sched.__dict__["schedule"]
 
-        # OffloadingConnector (direct and nested under MultiConnector) -> refused.
+        # OffloadingConnector (direct and nested under TPUMultiConnector) -> refused.
         orig_conn = sched.connector
         offload_conn = object.__new__(OffloadingConnector)
         sched.connector = offload_conn
         assert admit_in_wait.engage_reason(eng) == "OffloadingConnector enabled"
-        sched.connector = SimpleNamespace(sub_connectors=[orig_conn, offload_conn])
+        multi_conn = object.__new__(TPUMultiConnector)
+        multi_conn._connectors = [orig_conn, offload_conn]
+        sched.connector = multi_conn
         assert admit_in_wait.engage_reason(eng) == "OffloadingConnector enabled"
         sched.connector = orig_conn
 
@@ -572,13 +578,34 @@ class TestAdmitInWait:
         assert spin_wait._WAIT_HOOKS == []
         monkeypatch.setattr(admit_in_wait, "check_fingerprints", lambda: [])
 
+        # Spin SHA mismatch -> ensure_spin_wait_installed(require_spin=True)
+        # returns False and attach() leaves step_window out of _WAIT_HOOKS.
+        def modified_spin(self, pending, deadline):
+            return None
+
+        monkeypatch.setattr(
+            shm_broadcast.MessageQueue, "spin_until_readable", modified_spin
+        )
+        monkeypatch.setattr(
+            shm_broadcast.SpinCondition, "wait", shm_broadcast.SpinCondition.wait
+        )
+        monkeypatch.setattr(
+            shm_broadcast.SpinCondition,
+            "record_read",
+            shm_broadcast.SpinCondition.record_read,
+        )
+        admit_in_wait.attach(eng)
+        assert admit_in_wait.step_window not in spin_wait._WAIT_HOOKS
+
         # ensure_spin_wait_installed() False -> refused.
-        monkeypatch.setattr(spin_wait, "ensure_spin_wait_installed", lambda: False)
+        monkeypatch.setattr(
+            spin_wait, "ensure_spin_wait_installed", lambda **_kw: False
+        )
         admit_in_wait.attach(eng)
         assert spin_wait._WAIT_HOOKS == []
 
         # Engaged on real Scheduler with spin_only=True and min_wait_ns=OPEN_AFTER_NS.
-        monkeypatch.setattr(spin_wait, "ensure_spin_wait_installed", lambda: True)
+        monkeypatch.setattr(spin_wait, "ensure_spin_wait_installed", lambda **_kw: True)
         admit_in_wait.attach(eng)
         assert admit_in_wait.step_window in spin_wait._WAIT_HOOKS
         assert spin_wait._WAIT_HOOK_OPTS[admit_in_wait.step_window] == (
