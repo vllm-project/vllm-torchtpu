@@ -238,7 +238,10 @@ def find_passthrough_head_owner(
         )
     if verified_suppress and not isinstance(processor, LogitsProcessorWithLoRA):
         if processor.logits_as_input:
-            return None, "logits_as_input=True with suppress_tokens requires full logits"
+            return (
+                None,
+                "logits_as_input=True with suppress_tokens requires full logits",
+            )
         if getattr(head.shard_indices, "num_added_elements", 0) > 0:
             return None, "lm_head with added vocabulary elements and suppress_tokens"
         if getattr(head, "parallel_group", None) is not None:
