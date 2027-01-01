@@ -172,6 +172,28 @@ class TestWriteBackScheduling(unittest.TestCase):
         (job,) = sched._build_store_jobs(out).values()
         self.assertEqual(job.dst_spec.keys, keys)
 
+    def test_prefix_hit_on_a_block_an_earlier_holder_shares_keeps_both(self):
+        # "a" holds block 6 from an earlier step; "b" shares it and finishes
+        # in the step a new request takes block 6 as a prefix hit (hash
+        # kept). a's hash, recorded earlier, tells the hit: neither holder is
+        # dropped.
+        sched = self._sched()
+        keys_a = self._finished(sched, "a", [5, 6])
+        sched.bind_gpu_block_pool(_pool([1, 2, 5, 6, 7], hashed=[5, 6, 7]))
+        self._wb_output(sched, _output(finished={"a"}))
+        self._finished(sched, "bb", [6, 7])
+        self._wb_output(sched, _output(finished={"bb"}, new_blocks=[6]))
+        wb = sched._write_back
+        self.assertEqual(wb.counters["dropped_requests"], 0)
+        self.assertEqual(wb.owners[6], {"a", "bb"})
+        self.assertIn("a", sched._req_status)
+        self.assertIn("bb", sched._req_status)
+        wb.block_pool.free_block_queue = _pool([5]).free_block_queue
+        out = self._wb_output(sched, _output())
+        self.assertEqual(out.finished_req_ids, {"a"})
+        (job,) = sched._build_store_jobs(out).values()
+        self.assertEqual(job.dst_spec.keys, keys_a)
+
     def test_reallocated_held_block_with_a_hash_drops_the_request(self):
         # The pool hands block 6 out again (`get_new_blocks` resets its hash,
         # and `cache_blocks` may set a new one): the holder is dropped.
@@ -487,11 +509,13 @@ class TestWriteBackOnTheRealBase(unittest.TestCase):
         self.assertEqual(parked.keys, [keys[0]])
         self.assertEqual(parked.device_block_ids, [5])
 
-    def _check_uncommitted_tail_is_not_held(self, aborted):
+    def _check_uncommitted_tail_is_not_held(self, aborted, **policy):
         from vllm.v1.core.kv_cache_manager import KVCacheBlocks
         from vllm.v1.core.kv_cache_utils import KVCacheBlock
 
-        sched, manager, keys = _real_wb_tail({"window_blocks": 2}, aborted=aborted)
+        sched, manager, keys = _real_wb_tail(
+            {"window_blocks": 2, **policy}, aborted=aborted
+        )
         sched.bind_gpu_block_pool(_pool([1, 2, 3, 5, 6, 7]))
         sched.build_connector_meta(_finished_step({"a"}))
         # Block 7 has no committed hash: only the storable blocks are held.
@@ -504,7 +528,12 @@ class TestWriteBackOnTheRealBase(unittest.TestCase):
         sched.bind_gpu_block_pool(_pool([1, 2, 3, 5, 6]))
         sched.build_connector_meta(_finished_step())
         self.assertIn("a", sched._write_back.blocks)
-        self.assertEqual(sched._write_back.counters["dropped_requests"], 0)
+        counters = sched._write_back.counters
+        self.assertEqual(counters["dropped_requests"], 0)
+        # Block granularity: no late store or stored chunk is counted for the
+        # tail, which the base never stores.
+        self.assertEqual(counters["late_store_requests"], 0)
+        self.assertEqual(counters["stored_chunks"], 0)
         manager.prepare_store.assert_not_called()
         # Its storable blocks reach the window: both chunks are stored.
         sched.bind_gpu_block_pool(_pool([5, 6, 1]))
@@ -517,6 +546,22 @@ class TestWriteBackOnTheRealBase(unittest.TestCase):
 
     def test_request_granularity_abort_mid_prefill(self):
         self._check_uncommitted_tail_is_not_held(aborted=True)
+
+    _BLOCK_LATE_HOLD_ALL = {
+        "granularity": "block",
+        "late_store": True,
+        "hold_all_chunks": True,
+    }
+
+    def test_block_granularity_block_boundary_finish(self):
+        self._check_uncommitted_tail_is_not_held(
+            aborted=False, **self._BLOCK_LATE_HOLD_ALL
+        )
+
+    def test_block_granularity_abort_mid_prefill(self):
+        self._check_uncommitted_tail_is_not_held(
+            aborted=True, **self._BLOCK_LATE_HOLD_ALL
+        )
 
     def test_block_taken_by_a_request_waiting_for_its_load_drops_the_holder(self):
         # A request parked in WAITING_FOR_REMOTE_KVS is not in the scheduler

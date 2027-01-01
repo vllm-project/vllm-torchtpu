@@ -421,7 +421,7 @@ class StagedStepOutput:
     # part id -> (device blocks, rows) to pack before the part's save fence.
     packs: dict[int, tuple[list[int], list[int]]] = field(default_factory=dict)
     # part id -> (device blocks, rows) to pack before this step's forward
-    # (worker start_load_kv); fenced like `packs`.
+    # (worker handle_preemptions); fenced like `packs`.
     urgent_packs: dict[int, tuple[list[int], list[int]]] = field(default_factory=dict)
     # part id -> (rows, device blocks) to unpack; acked as `unpacked_jobs`.
     unpacks: dict[int, tuple[list[int], list[int]]] = field(default_factory=dict)

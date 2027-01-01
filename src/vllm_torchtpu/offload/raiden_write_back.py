@@ -75,7 +75,7 @@ class WriteBackPolicy:
     # (its contents were written steps ago), and drained before the step's
     # forward can overwrite it. Turns the host into a victim cache of HBM.
     late_store: bool = False
-    # Per-block only: hold every keyed chunk a finished request references,
+    # Per-block only: hold every storable chunk a finished request references,
     # not just those from `next_stored_chunk_idx`. vLLM's CHUNK_LEVEL policy
     # moves that index past all cached chunks whenever the request loaded
     # anything from the host, so the chunks it hit in HBM (whose previous
@@ -175,8 +175,8 @@ class WriteBackScheduler:
     `req_status` is the scheduler's own request map; a held request with
     nothing left to store is finished here, as the base finishes one.
     `storable_chunks(req_status)` gives, per KV group, the chunks the base
-    store of a finished request covers (request granularity holds only
-    those); without it every keyed chunk is held.
+    store of a finished request covers (only those are held); without it
+    every keyed chunk is held.
     """
 
     def __init__(
@@ -297,17 +297,14 @@ class WriteBackScheduler:
             return False
         bpc = self._blocks_per_chunk
         hold_all = self.policy.per_block and self.policy.hold_all_chunks
-        # Request granularity holds only the chunks the base store covers: a
-        # keyed tail block the prefix cache never committed (block-boundary
-        # finish, abort mid-prefill) is reused first and would drop or flush
-        # the holder at once. Block granularity still holds every keyed
-        # chunk (the base store skips such a chunk anyway).
-        # TODO(https://github.com/vllm-project/vllm-torchtpu/issues/4169):
-        # bound block granularity too (RFC item 3 of the #3180 / #3139
-        # follow-ups), with an A/B on the served config.
+        # Hold only the chunks the base store covers: a keyed tail block the
+        # prefix cache never committed (block-boundary finish, abort
+        # mid-prefill) is reused first, and holding it would drop or flush
+        # the holder at once (request granularity) or count a late store of
+        # a chunk the base never stores (block granularity).
         storable = (
             self._storable_chunks(req_status)
-            if self._storable_chunks is not None and not self.policy.per_block
+            if self._storable_chunks is not None
             else None
         )
         blocks: set[int] = set()
@@ -403,6 +400,7 @@ class WriteBackScheduler:
         c["steps"] += 1
         c["allocated_blocks"] += len(allocated)
         finished = set(scheduler_output.finished_req_ids or ())
+        hashed_before = set(self.registered_hashes)
         passed = {r for r in finished if not self._register(r)}
         # After registering: a request that finished last step may already
         # have a block reallocated by this step's allocation. Its base store
@@ -410,14 +408,18 @@ class WriteBackScheduler:
         # store. A prefix hit keeps the block's contents and hash: the holder
         # keeps the block, and its later store reads the same bytes. A block
         # that left the free queue counts as reallocated without a block
-        # pool, as a copy destination, without a recorded hash, or when its
-        # holder was registered this step (the hash was recorded after this
-        # step's allocation, so it cannot tell).
+        # pool, as a copy destination, without a recorded hash, or when it
+        # was first registered this step (the hash was recorded after this
+        # step's allocation, so it cannot tell). A block an earlier holder
+        # still holds keeps that holder's hash, which can tell.
         reused = allocated & self.owners.keys()
         if self.block_pool is None:
             reallocated = reused
         else:
-            registered_now = set().union(*(self.blocks[r] for r in finished - passed))
+            registered_now = (
+                set().union(*(self.blocks[r] for r in finished - passed))
+                - hashed_before
+            )
             reallocated = (
                 self._reallocated(reused)
                 | (reused - self.registered_hashes.keys())

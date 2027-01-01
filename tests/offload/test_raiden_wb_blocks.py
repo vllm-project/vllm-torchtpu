@@ -226,7 +226,12 @@ def _write_back_scheduler(**policy):
         make_manager(FakeKVCacheStore())
     )
     spec.extra_config = {"store_policy": {"mode": "write_back", **policy}}
-    return TPURaidenOffloadingScheduler(spec, vllm_config, kv_cache_config)
+    s = TPURaidenOffloadingScheduler(spec, vllm_config, kv_cache_config)
+    # The fake request states of `_track` have no token counts: every keyed
+    # chunk counts as storable (the storable bound is tested on real requests
+    # in test_write_back_store.py).
+    s._write_back._storable_chunks = None
+    return s
 
 
 def test_late_store_tells_pool_reallocation_from_prefix_hit_by_hash():
@@ -412,7 +417,7 @@ def test_late_store_job_skips_the_fence():
     assert order == [("drain", {7}), ("load", 8)]
 
 
-def _staged_late_step(num_rows, taken=0, store_blocks=(6,)):
+def _staged_late_step(num_rows, taken=0, store_blocks=(6,), jobs_to_flush=(7,)):
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
         OffloadingConnectorMetadata,
     )
@@ -441,7 +446,7 @@ def _staged_late_step(num_rows, taken=0, store_blocks=(6,)):
         dst_spec=RaidenLoadStoreSpec([keys[b - 5] for b in blocks]),
     )
     meta = OffloadingConnectorMetadata(
-        load_jobs={}, store_jobs={7: job}, jobs_to_flush={7}
+        load_jobs={}, store_jobs={7: job}, jobs_to_flush=set(jobs_to_flush)
     )
     s._current_batch_allocated_block_ids = {6}
     with patch.object(
@@ -489,48 +494,101 @@ def test_late_store_under_staging_without_rows_is_cancelled():
     assert cancelled == keys2
 
 
-def test_worker_start_load_kv_packs_urgent_rows_first():
+def test_late_store_without_rows_is_cancelled_when_the_base_does_not_flush_it():
+    # The held block was reallocated to a KV group the connector does not
+    # offload: write-back sees it, but the base flush scans only offloaded
+    # groups, so jobs_to_flush misses the job. Queued, it would pack the new
+    # request's bytes later; it must be cancelled in this step.
+    s, mgr, keys, res = _staged_late_step(num_rows=2, taken=2, jobs_to_flush=())
+    assert res.staging_urgent_packs == {} and res.staging_packs == {}
+    assert not s._staged.has_pending_work()
+    assert res.finished_store_job_ids == [7]
+    mgr.submit_store_job.assert_not_called()
+    mgr.on_store_job_cancelled.assert_called_once_with([keys[1]])
+
+
+def _urgent_worker_step(alone):
+    """One worker step as the runner drives it (handle_preemptions, bind,
+    start_load_kv): alone, or through vLLM's MultiConnector with a sibling
+    connector first, as the disaggregated decode stack composes
+    TPURaidenConnector and this connector. Returns the order of the
+    device-facing calls."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+        MultiConnector,
+        MultiKVConnectorMetadata,
+    )
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
         OffloadingConnector,
     )
 
-    from vllm_torchtpu.offload.raiden_connector import (
-        RaidenOffloadingConnectorMetadata,
-        TPURaidenOffloadingConnector,
-    )
+    from vllm_torchtpu.offload import raiden_connector as rc
 
-    c = TPURaidenOffloadingConnector.__new__(TPURaidenOffloadingConnector)
+    c = rc.TPURaidenOffloadingConnector.__new__(rc.TPURaidenOffloadingConnector)
     c._staging = MagicMock()
     order = []
     c._staging.pack.side_effect = lambda b, r: order.append(("pack", b, r))
-    c._connector_metadata = RaidenOffloadingConnectorMetadata(
+    sibling = MagicMock()
+    sibling.start_load_kv.side_effect = lambda fc, **kw: order.append(("sibling",))
+    multi = object.__new__(MultiConnector)
+    multi._connectors = [sibling, c]
+    multi._extra_async_saves = {}
+    own = rc.RaidenOffloadingConnectorMetadata(
         load_jobs={},
         store_jobs={},
         jobs_to_flush=set(),
         staging_urgent_packs={11: ([6, 9], [0, 1])},
     )
+    group, meta = c, own
+    if not alone:
+        group, meta = multi, MultiKVConnectorMetadata(metadata=(MagicMock(), own))
+    fence = MagicMock()
+    fence.synchronize.side_effect = lambda: order.append(("wait",))
     with (
+        patch.object(OffloadingConnector, "handle_preemptions", lambda self, m: None),
+        patch.object(OffloadingConnector, "start_load_kv", lambda self, fc, **kw: None),
         patch.object(
-            OffloadingConnector,
-            "start_load_kv",
-            lambda self, fc, **kw: order.append(("base",)),
-        ),
-        patch(
-            "vllm_torchtpu.offload.raiden_connector._enqueue_pool_writes",
+            rc,
+            "_enqueue_pool_writes",
             side_effect=lambda t: order.append(("enqueue",)),
         ),
+        patch.object(rc, "record_fence_event", return_value=fence),
+        patch.object(rc, "has_kv_transfer_group", return_value=True),
+        patch.object(rc, "get_kv_transfer_group", return_value=group),
     ):
-        c.start_load_kv(None)
-    assert order == [("base",), ("pack", [6, 9], [0, 1]), ("enqueue",)]
-    # Nothing urgent: no pack.
-    c._connector_metadata = RaidenOffloadingConnectorMetadata(
-        load_jobs={}, store_jobs={}, jobs_to_flush=set()
+        group.handle_preemptions(meta)
+        group.bind_connector_metadata(meta)
+        group.start_load_kv(None)
+    return order
+
+
+def test_worker_packs_urgent_rows_before_a_sibling_connector_loads():
+    # The sibling's Stage-3 pull may land in the reallocated block: the pack
+    # is enqueued and waited for before any child's start_load_kv.
+    order = _urgent_worker_step(alone=False)
+    assert order == [("pack", [6, 9], [0, 1]), ("enqueue",), ("wait",), ("sibling",)]
+
+
+def test_worker_alone_packs_urgent_rows_without_a_host_wait():
+    # Alone, every write to the blocks is on the in-order device queue behind
+    # the pack: no host wait.
+    order = _urgent_worker_step(alone=True)
+    assert order == [("pack", [6, 9], [0, 1]), ("enqueue",)]
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
+        OffloadingConnector,
     )
-    with patch.object(
-        OffloadingConnector, "start_load_kv", lambda self, fc, **kw: None
-    ):
-        c.start_load_kv(None)
-    assert len(order) == 3
+
+    from vllm_torchtpu.offload import raiden_connector as rc
+
+    # Nothing urgent: no pack.
+    c = rc.TPURaidenOffloadingConnector.__new__(rc.TPURaidenOffloadingConnector)
+    c._staging = MagicMock()
+    with patch.object(OffloadingConnector, "handle_preemptions", lambda self, m: None):
+        c.handle_preemptions(
+            rc.RaidenOffloadingConnectorMetadata(
+                load_jobs={}, store_jobs={}, jobs_to_flush=set()
+            )
+        )
+    c._staging.pack.assert_not_called()
 
 
 def test_hold_all_chunks_needs_block_granularity():
