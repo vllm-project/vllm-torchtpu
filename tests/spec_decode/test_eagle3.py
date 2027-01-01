@@ -958,10 +958,15 @@ def test_propose_delegates_carry_aggregation_after_gather():
         torch.zeros((3, 1), device=device),
     )
 
+    real_gather = type(proposer)._draft_gather_rows.__wrapped__.__wrapped__.__get__(
+        proposer
+    )
+
     def record_gather(hidden, positions, last_hidden, gather_indices):
         events.append("gather")
-        assert gather_indices.cpu().tolist() == [0, 2]
-        return (hidden[:2], positions[:2], last_hidden[gather_indices])
+        # _draft_gather_rows clamps PCP -1 sentinels internally.
+        assert gather_indices.cpu().tolist() == [-1, 2]
+        return real_gather(hidden, positions, last_hidden, gather_indices)
 
     proposer._draft_gather_rows = record_gather
 
