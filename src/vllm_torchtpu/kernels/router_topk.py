@@ -82,13 +82,9 @@ def _call(
     topk: int,
     interpret: bool,
     *,
-    block_rows: int | None = None,
     mode: str = "rowmax",
 ) -> tuple[jax.Array, jax.Array]:
     rows, n = inputs[0].shape
-    if block_rows is not None and block_rows <= 0:
-        raise ValueError(f"block_rows must be positive, got {block_rows}")
-    max_block = MAX_BLOCK_ROWS if block_rows is None else block_rows
     if len(inputs) > 1:
         if mode != "rowmax":
             raise ValueError(
@@ -110,7 +106,7 @@ def _call(
         kernel = functools.partial(_select_kernel_argmax, topk=topk, n=n, row_tile=32)
     else:
         raise ValueError(f"Unsupported router_topk mode: {mode!r}")
-    block = min(max_block, rows)
+    block = min(MAX_BLOCK_ROWS, rows)
     in_spec = pl.BlockSpec((block, n), lambda i: (i, 0))
     return pl.pallas_call(
         kernel,
@@ -233,7 +229,6 @@ def select(
     topk: int,
     interpret: bool = False,
     *,
-    block_rows: int | None = None,
     mode: str = "rowmax",
 ) -> tuple[jax.Array, jax.Array]:
     """Top-k over ``[rows, experts]`` f32 scores, values descending.
@@ -247,7 +242,7 @@ def select(
     reduction is along the expert axis, so surplus rows cannot perturb a real
     one.
     """
-    return _call((scores,), topk, interpret, block_rows=block_rows, mode=mode)
+    return _call((scores,), topk, interpret, mode=mode)
 
 
 def select_with_weights(
@@ -265,10 +260,9 @@ def router_topk(
     topk: int,
     *,
     mode: str = "rowmax",
-    block_rows: int | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """``select`` with a jax_op-compatible signature (arrays, then statics)."""
-    return select(scores, topk, block_rows=block_rows, mode=mode)
+    return select(scores, topk, mode=mode)
 
 
 def router_topk_with_weights(

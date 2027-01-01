@@ -48,24 +48,30 @@ def _page(heads, page, slab_bytes):
 
 
 @pytest.mark.parametrize(
-    "pcp,tp,dtp,dcp,heads",
+    "pcp,tp,dtp,dcp,src_dcp,heads",
     [
-        (16, 2, 32, 8, 4),  # Full model.
-        (4, 2, 8, 8, 1),  # Quarter model; producer KV is replicated.
-        (4, 2, 8, 2, 4),  # Distinct producer heads, multiple DCP groups.
-        (2, 2, 4, 4, 1),  # Two four-device engines on one host.
-        (8, 1, 2, 1, 2),  # Existing PCP -> TP2.
-        (1, 1, 1, 1, 4),
-        (4, 4, 8, 2, 2),  # Replicas also exist across destination DCP groups.
-        (4, 4, 2, 1, 8),  # Multiple producers contribute to a destination page.
-        (1, 8, 8, 1, 2),  # TP8 -> TP8 with 2 KV heads: 4 replicas per head.
+        (16, 2, 32, 8, 1, 4),  # Full model.
+        (4, 2, 8, 8, 1, 1),  # Quarter model; producer KV is replicated.
+        (4, 2, 8, 2, 1, 4),  # Distinct producer heads, multiple DCP groups.
+        (2, 2, 4, 4, 1, 1),  # Two four-device engines on one host.
+        (8, 1, 2, 1, 1, 2),  # Existing PCP -> TP2.
+        (1, 1, 1, 1, 1, 4),
+        (4, 4, 8, 2, 1, 2),  # Replicas also exist across destination DCP groups.
+        (4, 4, 2, 1, 1, 8),  # Multiple producers contribute to a destination page.
+        (1, 8, 8, 1, 1, 2),  # TP8 -> TP8 with 2 KV heads: 4 replicas per head.
+        (1, 8, 8, 2, 2, 4),  # 8ch P (DCP=2) -> 8ch D (DCP=2)
+        (1, 8, 8, 2, 2, 2),  # Head replicas + DCP=2
+        (1, 8, 8, 4, 4, 2),  # 4-way DCP + tail padding across 3 lanes
+        (1, 4, 4, 2, 2, 2),
     ],
 )
 @pytest.mark.parametrize(
-    "tokens", [1, 64, 127, 128, 129, 1023, 1024, 1025, 3072, 3073, 4225]
+    "tokens", [1, 64, 127, 128, 129, 640, 1023, 1024, 1025, 3072, 3073, 4225]
 )
-@pytest.mark.parametrize("manager_pages", [1, 3])
-def test_fa_pcp_tp_to_dcp_byte_copy(pcp, tp, dtp, dcp, heads, tokens, manager_pages):
+@pytest.mark.parametrize("manager_pages", [1, 3, 9])
+def test_fa_pcp_tp_to_dcp_byte_copy(
+    pcp, tp, dtp, dcp, src_dcp, heads, tokens, manager_pages
+):
     page_tokens = 128
     pages = math.ceil(tokens / page_tokens)
     local_heads = max(1, heads // tp)
@@ -90,8 +96,13 @@ def test_fa_pcp_tp_to_dcp_byte_copy(pcp, tp, dtp, dcp, heads, tokens, manager_pa
         expected.append(data)
 
     for p in range(pcp):
-        owned = list(range(p, pages, pcp))
         for t in range(tp):
+            src_dcp_rank = t % src_dcp
+            owned = (
+                list(range(src_dcp_rank, pages, src_dcp))
+                if src_dcp > 1
+                else list(range(p, pages, pcp))
+            )
             ids = [701 + i * 11 for i in range(math.ceil(len(owned) / manager_pages))]
             block_bytes = manager_pages * geometry.kernel_page_bytes
             source = {i: bytearray([254]) * block_bytes for i in ids}
@@ -109,6 +120,8 @@ def test_fa_pcp_tp_to_dcp_byte_copy(pcp, tp, dtp, dcp, heads, tokens, manager_pa
                 producer_tp_size=tp,
                 total_kv_heads=heads,
                 dst_dcp_size=dcp,
+                src_dcp_size=src_dcp,
+                src_dcp_rank=src_dcp_rank,
                 interleave_tokens=128,
                 page_tokens=manager_pages * 128,
                 geometry=geometry,
@@ -228,6 +241,46 @@ def test_gdn_state_routes_tp_major_heads_and_qk_replicas(pcp, tp, k, v, tag):
         ({"dst_dcp_size": 4}, "head"),
         ({"total_kv_heads": 3}, "head"),
         ({"total_kv_heads": 4}, "geometry"),
+        ({"src_dcp_size": 3}, "divide producer TP"),
+        (
+            {
+                "producer_tp_size": 2,
+                "total_kv_heads": 4,
+                "src_dcp_size": 2,
+                "src_dcp_rank": 2,
+            },
+            "src_dcp_rank",
+        ),
+        (
+            {
+                "producer_tp_size": 2,
+                "total_kv_heads": 4,
+                "src_dcp_size": 2,
+                "dst_dcp_size": 2,
+            },
+            "PCP=1",
+        ),
+        (
+            {
+                "parallelism": 1,
+                "producer_tp_size": 2,
+                "total_kv_heads": 4,
+                "src_dcp_size": 2,
+                "dst_dcp_size": 1,
+            },
+            "matching",
+        ),
+        (
+            {
+                "parallelism": 1,
+                "producer_tp_size": 2,
+                "total_kv_heads": 4,
+                "src_dcp_size": 2,
+                "dst_dcp_size": 2,
+                "geometry": sol.SolFaGeometry(2, 64, 128),
+            },
+            "identical KV heads",
+        ),
     ],
 )
 def test_fa_rejects_inconsistent_parallel_geometry(kwargs, match):

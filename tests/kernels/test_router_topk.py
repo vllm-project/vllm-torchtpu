@@ -175,25 +175,21 @@ def test_grid_rounds_up_over_the_tuned_block(rows, grid):
 
 
 V2_MODES = [
-    pytest.param("rowmax_chunk128", 512, id="chunk128_b512"),
-    pytest.param("rowmax_chunk128", 256, id="chunk128_b256"),
-    pytest.param("rowmax_argmax", 512, id="argmax_b512"),
-    pytest.param("rowmax_argmax", 256, id="argmax_b256"),
-    pytest.param("rowmax_argmax_rt32", 512, id="argmax_rt32_b512"),
-    pytest.param("rowmax_argmax_rt32", 256, id="argmax_rt32_b256"),
+    pytest.param("rowmax_chunk128", id="chunk128"),
+    pytest.param("rowmax_argmax", id="argmax"),
+    pytest.param("rowmax_argmax_rt32", id="argmax_rt32"),
 ]
 
 
-@pytest.mark.parametrize("mode,block", V2_MODES)
+@pytest.mark.parametrize("mode", V2_MODES)
 @pytest.mark.parametrize("rows", [17, 33, 250, 512, 1000, 1040])
-def test_v2_matches_torch_reference_and_partial_blocks(mode, block, rows):
-    rng = np.random.default_rng((rows, block))
+def test_v2_matches_torch_reference_and_partial_blocks(mode, rows):
+    rng = np.random.default_rng(rows)
     scores = rng.random((rows, EXPERTS), dtype=np.float32)
     kw, ki = select(
         jnp.asarray(scores),
         TOPK,
         interpret=True,
-        block_rows=block,
         mode=mode,
     )
     rw, ri = rowmax_topk(torch.from_numpy(scores), TOPK)
@@ -201,8 +197,8 @@ def test_v2_matches_torch_reference_and_partial_blocks(mode, block, rows):
     np.testing.assert_array_equal(np.asarray(ki), ri.numpy())
 
 
-@pytest.mark.parametrize("mode,block", V2_MODES)
-def test_v2_real_routing_distribution(mode, block):
+@pytest.mark.parametrize("mode", V2_MODES)
+def test_v2_real_routing_distribution(mode):
     rng = np.random.default_rng(99)
     logits = torch.from_numpy(
         rng.standard_normal((512, EXPERTS), dtype=np.float32) * 2.0
@@ -212,7 +208,6 @@ def test_v2_real_routing_distribution(mode, block):
         jnp.asarray(scores.numpy()),
         TOPK,
         interpret=True,
-        block_rows=block,
         mode=mode,
     )
     rw, ri = rowmax_topk(scores, TOPK)
@@ -220,7 +215,7 @@ def test_v2_real_routing_distribution(mode, block):
     np.testing.assert_array_equal(np.asarray(ki), ri.numpy())
 
 
-@pytest.mark.parametrize("mode,block", V2_MODES)
+@pytest.mark.parametrize("mode", V2_MODES)
 @pytest.mark.parametrize(
     "bad",
     [
@@ -230,13 +225,12 @@ def test_v2_real_routing_distribution(mode, block):
         pytest.param(-3.0e38, id="exact_neg"),
     ],
 )
-def test_v2_poisoned_rows_match_reference(mode, block, bad):
+def test_v2_poisoned_rows_match_reference(mode, bad):
     scores = np.full((3, EXPERTS), bad, dtype=np.float32)
     kw, ki = select(
         jnp.asarray(scores),
         TOPK,
         interpret=True,
-        block_rows=block,
         mode=mode,
     )
     tw, ti = rowmax_topk(torch.from_numpy(scores), TOPK)
@@ -247,8 +241,8 @@ def test_v2_poisoned_rows_match_reference(mode, block, bad):
         assert sorted(row.tolist()) == list(range(TOPK))
 
 
-@pytest.mark.parametrize("mode,block", V2_MODES)
-def test_v2_cross_chunk_ties_signed_zero_and_partial_nan(mode, block):
+@pytest.mark.parametrize("mode", V2_MODES)
+def test_v2_cross_chunk_ties_signed_zero_and_partial_nan(mode):
     scores = np.zeros((6, EXPERTS), dtype=np.float32)
     scores[0] = 1.0 / EXPERTS  # all tied
     # Cross-chunk ties (> TOPK tied experts spanning all 4 chunks)
@@ -271,7 +265,6 @@ def test_v2_cross_chunk_ties_signed_zero_and_partial_nan(mode, block):
         jnp.asarray(scores),
         TOPK,
         interpret=True,
-        block_rows=block,
         mode=mode,
     )
     rw, ri = rowmax_topk(torch.from_numpy(scores), TOPK)
@@ -417,7 +410,6 @@ def test_v2_tpu_matches_rowmax_topk(n, topk, mode):
             s,
             topk,
             interpret=False,
-            block_rows=512,
             mode=mode,
         )
     )

@@ -240,10 +240,12 @@ _TPU_COMPILE_ENV_IGNORED = {
     # Only changes LIBTPU_INIT_ARGS, which is hashed on its own.
     "SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES",
     # A static permutation placement permutes expert weights and router tables
-    # at load without changing tensor shapes or adding ops, so permutation
-    # paths keep the raw path env ignored. Replica tables (extra_per_rank > 0)
-    # add slot-table operands and expand local expert shapes, so their layout
-    # is hashed separately via expert_placement.compile_key_factor() below.
+    # at load (layers/adapter/expert_placement.py) without changing tensor
+    # shapes or adding ops, so permutation paths keep the raw path env
+    # ignored (a model directory with others adds its own compile key factor).
+    # Replica tables (extra_per_rank > 0) add slot-table operands and expand
+    # local expert shapes, so their layout is hashed separately via
+    # expert_placement.compile_key_factor() below.
     "TPU_EXPERT_PLACEMENT",
     # Pooling: the static pooler is a separate backend="tpu" helper outside the
     # backbone graph, and the KV cap reaches the hash through num_gpu_blocks.
