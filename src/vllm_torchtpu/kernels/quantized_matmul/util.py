@@ -17,6 +17,8 @@ from collections.abc import Callable
 from typing import Any
 
 import jax
+import jax.experimental.pallas as pl
+import jax.experimental.pallas.tpu as pltpu
 import jax.numpy as jnp
 from jax._src import dtypes
 
@@ -327,3 +329,92 @@ def quantize_block(data, axis, target_dtype):
     else:
         data_q = jnp.round(data / scale).astype(target_dtype)
     return data_q, scale
+
+
+FP8_SCALE_LANES = 128
+# Cap scoped Pallas VMEM at 7/8 of chip capacity (56 MiB on 64 MiB TPU_7X).
+_FP8_VMEM_LIMIT_NUMERATOR = 7
+_FP8_VMEM_LIMIT_DENOMINATOR = 8
+
+
+def fp8_vmem_limit_bytes(vmem_capacity_bytes: int) -> int:
+    """Scoped VMEM byte budget passed to ``pltpu.CompilerParams``."""
+    return (
+        vmem_capacity_bytes * _FP8_VMEM_LIMIT_NUMERATOR
+    ) // _FP8_VMEM_LIMIT_DENOMINATOR
+
+
+def validate_fp8_dtype(dtype: jnp.dtype, caller: str) -> jnp.dtype:
+    """Validate that ``dtype`` is a 1-byte floating FP8 dtype."""
+    resolved = jnp.dtype(dtype)
+    if not (jnp.issubdtype(resolved, jnp.floating) and resolved.itemsize == 1):
+        raise ValueError(
+            f"{caller} requires a 1-byte floating FP8 dtype, got {resolved}"
+        )
+    return resolved
+
+
+def validate_fp8_matmul_weights(
+    w_q: jax.Array, w_s: jax.Array, k: int, caller: str
+) -> int:
+    """Validate canonical ``(k, n)`` FP8 ``w_q`` and 1D ``w_s``; return ``n``."""
+    if w_q.ndim != 2 or w_q.shape[0] != k or w_q.shape[1] <= 0:
+        raise ValueError(f"Expected 2D w_q with shape ({k}, N>0), got {w_q.shape}")
+    validate_fp8_dtype(w_q.dtype, caller)
+    n = w_q.shape[1]
+    if (
+        w_s.ndim != 1
+        or w_s.shape[0] not in (1, n)
+        or not jnp.issubdtype(w_s.dtype, jnp.floating)
+    ):
+        raise ValueError(
+            f"Expected 1D floating per-channel ({n},) or per-tensor (1,) w_s, "
+            f"got w_s.shape={w_s.shape}, dtype={w_s.dtype} for w_q.shape={w_q.shape}"
+        )
+    return n
+
+
+def quantize_row_tile(
+    x_f32: jax.Array, target_dtype: jnp.dtype
+) -> tuple[jax.Array, jax.Array]:
+    """Quantize a ``[bm, k]`` float32 tile and lane-broadcast scales to 128 lanes."""
+    q, scale = quantize_block(x_f32, axis=1, target_dtype=target_dtype)
+    return q, jnp.broadcast_to(scale, (x_f32.shape[0], FP8_SCALE_LANES))
+
+
+def run_row_quant_pallas(
+    kernel: Callable[..., Any],
+    inputs: tuple[jax.Array, ...],
+    *,
+    m: int,
+    k: int,
+    bm: int,
+    quant_dtype: jnp.dtype,
+    in_specs: list[pl.BlockSpec],
+    vmem_capacity_bytes: int,
+    name: str,
+) -> tuple[jax.Array, jax.Array]:
+    """Run a row-quantizing Pallas kernel and return ``(x_q [m, k], x_s [m, 1])``."""
+    x_q, s_wide = pl.pallas_call(
+        kernel,
+        out_shape=[
+            jax.ShapeDtypeStruct((m, k), quant_dtype),
+            jax.ShapeDtypeStruct((m, FP8_SCALE_LANES), jnp.float32),
+        ],
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=0,
+            grid=(m // bm,),
+            in_specs=in_specs,
+            out_specs=[
+                pl.BlockSpec((bm, k), lambda i: (i, 0)),
+                pl.BlockSpec((bm, FP8_SCALE_LANES), lambda i: (i, 0)),
+            ],
+        ),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("parallel",),
+            disable_bounds_checks=True,
+            vmem_limit_bytes=fp8_vmem_limit_bytes(vmem_capacity_bytes),
+        ),
+        name=name,
+    )(*inputs)
+    return x_q, s_wide[:, :1]
