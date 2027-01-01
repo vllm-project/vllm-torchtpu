@@ -125,10 +125,12 @@ def sparse_mla_nope_chunk_kwargs(num_tokens: int) -> dict[str, int | bool | None
     A step of 17..32 tokens (the decode bucket at 32 running requests) is one
     chunk by default, so its SparseCore KV gather and its attention run back
     to back; as two 16-token chunks the second chunk's gather runs under the
-    first chunk's attention. Both keep the full 16-row attention batch (a
-    small chunk otherwise walks one token per grid step). Steps of at least
+    first chunk's attention. Both keep the full 16-row attention batch; other
+    small chunks (decode steps of at most 16 rows) walk
+    `SPARSE_MLA_NOPE_SMALL_CHUNK_BATCH` rows a grid step. Steps of at least
     `SPARSE_MLA_NOPE_LARGE_STEP_TOKENS` use `SPARSE_MLA_NOPE_LARGE_CHUNK_TOKENS`.
-    `TPU_SPARSE_MLA_CHUNK_TOKENS` wins over both. Those large steps also skip
+    `TPU_SPARSE_MLA_CHUNK_TOKENS` wins over all of these, the small-chunk batch
+    included (the kernel's one row a step). Those large steps also skip
     gathering the "-1" padding of short top-k rows, attend prefill chunks
     whose rows select only keys below `SPARSE_MLA_NOPE_DENSE_MAX_KEYS`
     densely, which decode-sized steps rarely hold, and attend the rest in

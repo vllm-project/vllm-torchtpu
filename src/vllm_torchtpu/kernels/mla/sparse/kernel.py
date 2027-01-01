@@ -560,7 +560,9 @@ def _attention_kernel(
     if preserve_suffix:
         prefix_end = start_end_seq_idx_ref[2]
     if skip_empty_tail:
-        assert not preserve_suffix
+        # Leaving out the last row needs one key DMA for the batch (no piece
+        # semaphore left unwaited) and a batch of two (only its last row dead).
+        assert not preserve_suffix and batch_size == 2 and bkv_pieces == 1
         live_end = start_end_seq_idx_ref[2]
 
     batch_start_seq_idx = start_seq_idx + pl.program_id(0) * batch_size
@@ -1318,6 +1320,9 @@ def sparse_ragged_paged_attention(
       small_chunk_live_gather: For small chunks on the SparseCore layout, bound
         the native SparseCore gather to the rows the attention grid reads,
         `[start_pos, batch_end) x topk`; the remaining rows stay unwritten.
+        NoPE-only ring gathers at two rows a grid step (no lse) bound it to the
+        live rows, `[start_pos, token_end) x topk`, and the kernel skips a
+        batch's last row past them, storing zeros for it.
       small_chunk_gather_atoms: `atoms_per_batch` for that bounded gather.
       live_gather_all_chunks: Also bound the native SparseCore gather of
         larger chunks to `[start_pos, batch_end) x topk`, keeping
