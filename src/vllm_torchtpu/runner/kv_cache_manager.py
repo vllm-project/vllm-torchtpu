@@ -3139,8 +3139,7 @@ class KVCacheManager:
                     )
                     assert geometry is not None
                     if sparse_specs is not None:
-                        attn_module = forward_context.get(layer_name)
-                        assert attn_module is not None
+                        attn_module = forward_context[layer_name]
                         mla_dispatch.admit_layer(
                             self.runner,
                             attn_module,

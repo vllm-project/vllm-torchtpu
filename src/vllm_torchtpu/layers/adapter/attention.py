@@ -2490,7 +2490,7 @@ class VllmTPUDeepseekV32IndexerBackend(DeepseekV32IndexerBackend):
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[VllmKVCacheLayout, ...]:
-        return (VllmKVCacheLayout.LBNHC, VllmKVCacheLayout.BLNHC)
+        return PallasMLAttentionBackend.supported_kv_cache_layouts()
 
     @staticmethod
     def get_name() -> str:

@@ -205,6 +205,9 @@ def test_backends_advertise_blnhc_with_lbnhc_default(
     assert PallasMLAttentionBackend.supported_kv_cache_layouts() == (
         KVCacheLayout.BLNHC,
     )
+    assert VllmTPUDeepseekV32IndexerBackend.supported_kv_cache_layouts() == (
+        KVCacheLayout.BLNHC,
+    )
 
 
 def test_pad_native_attention_regions_skips_block_outermost() -> None:
@@ -235,9 +238,12 @@ def test_pad_native_attention_regions_skips_block_outermost() -> None:
             "mla.0": SimpleNamespace(use_sparse=False),
             "mla.1": SimpleNamespace(use_sparse=False),
             "swa_mla.0": SimpleNamespace(use_sparse=False),
+            "swa_mla.1": SimpleNamespace(use_sparse=False),
+            "swa_mla.2": SimpleNamespace(use_sparse=False),
             "full.0": SimpleNamespace(),
             "swa.0": SimpleNamespace(),
             "index.0": MagicMock(spec=DeepseekV32IndexerCache),
+            "index.1": MagicMock(spec=DeepseekV32IndexerCache),
         }
     )
     manager = KVCacheManager(
@@ -277,6 +283,52 @@ def test_pad_native_attention_regions_skips_block_outermost() -> None:
             idx_first_specs, PallasMLAttentionBackend
         )
     assert {s.page_size_bytes for s in padded_idx_first.values()} == {
+        mla_native + idx_native
+    }
+
+    # Multi-layer per-spec non-colliding case: 2 MLA + 1 indexer in the full
+    # group (offsets 0, M, 2*M; budget 2*M + I) with 2 SWA MLA layers (offsets
+    # 0, M). Both SWA layers overlay MLA offsets, so distinct bytes == 2*M + I
+    # == bytes_per_block -> skips padding. (Catches dropping len(layer_names)*.)
+    assert idx_native < mla_native
+    multi_skip_specs = {
+        "mla.0": MLAAttentionSpec(**mla_kw),
+        "mla.1": MLAAttentionSpec(**mla_kw),
+        "index.0": idx_spec,
+        "swa_mla.0": SlidingWindowMLASpec(**mla_kw, sliding_window=128),
+        "swa_mla.1": SlidingWindowMLASpec(**mla_kw, sliding_window=128),
+    }
+    with patch(
+        "vllm.v1.core.kv_cache_planning.get_hisparse_kv_cache_groups",
+        return_value=None,
+    ):
+        assert (
+            manager._pad_native_attention_regions(
+                multi_skip_specs, PallasMLAttentionBackend
+            )
+            == multi_skip_specs
+        )
+
+    # Multi-layer per-spec colliding case: 2 indexers + 1 MLA in the full group
+    # (offsets 0, I, 2*I) with 3 SWA MLA layers (offsets 0, M, 2*M; budget 3*M).
+    # Distinct bytes == 2*I + 4*M > 3*M -> must pad. (Dropping index * page
+    # would collapse distinct bytes to I + 2*M < 3*M and falsely skip padding.)
+    multi_pad_specs = {
+        "index.0": idx_spec,
+        "index.1": idx_spec,
+        "mla.0": MLAAttentionSpec(**mla_kw),
+        "swa_mla.0": SlidingWindowMLASpec(**mla_kw, sliding_window=128),
+        "swa_mla.1": SlidingWindowMLASpec(**mla_kw, sliding_window=128),
+        "swa_mla.2": SlidingWindowMLASpec(**mla_kw, sliding_window=128),
+    }
+    with patch(
+        "vllm.v1.core.kv_cache_planning.get_hisparse_kv_cache_groups",
+        return_value=None,
+    ):
+        padded_multi = manager._pad_native_attention_regions(
+            multi_pad_specs, PallasMLAttentionBackend
+        )
+    assert {s.page_size_bytes for s in padded_multi.values()} == {
         mla_native + idx_native
     }
 
@@ -667,6 +719,192 @@ def test_initialize_kv_cache_binds_non_aliasing_sparse_mla_tensors() -> None:
     )
 
 
+def test_initialize_kv_cache_dealiases_blnhc_dual_bank_collisions() -> None:
+    """Under BLNHC with Full MLA before Indexer, dual-bank collisions arise
+    when prelude_layers == 0 (or on a PP stage without prelude) or when
+    cycles >= 3 aligns a later cycle onto cycle 0; de-aliasing resolves them
+    within existing Full MLA regions without extra HBM."""
+    from tests.runner.test_kv_cache_manager import _build_mock_cpu_runner
+
+    runner = _build_mock_cpu_runner(
+        block_size=16, kv_cache_dtype=torch.float8_e4m3fn, kv_cache_layout="BLNHC"
+    )
+    runner.scheduler_config.disable_hybrid_kv_cache_manager = False
+    num_blocks = 2
+    runner.vllm_config.cache_config.num_gpu_blocks_override = num_blocks
+    mla_page = PallasMLAttentionBackend.get_sparse_kv_cache_page_size_bytes(
+        16, 576, torch.float8_e4m3fn
+    )
+    idx_spec = VllmTPUDeepseekV32IndexerBackend.customize_spec(
+        MLAAttentionSpec(
+            block_size=16, num_kv_heads=1, head_size=129, dtype=torch.uint8
+        )
+    )
+    idx_page = idx_spec.page_size_bytes
+    full_spec = MLAAttentionSpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=576,
+        dtype=torch.float8_e4m3fn,
+        cache_dtype_str="fp8",
+        page_size_padded=mla_page,
+        num_head_slots=1,
+        state_content_bytes=mla_page // 16,
+    )
+    swa_spec = SlidingWindowMLASpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=576,
+        dtype=torch.float8_e4m3fn,
+        cache_dtype_str="fp8",
+        sliding_window=128,
+        dcp_sharded=False,
+        page_size_padded=mla_page,
+        num_head_slots=1,
+        state_content_bytes=mla_page // 16,
+    )
+
+    # Case 1: prelude=0, loop=4, coda=2 under BLNHC (native unpadded pages).
+    # Cycle-1 SWA layers land at 0..3*M, directly colliding with cycle-0 sources.
+    full_names = [f"full.{i}" for i in range(6)]
+    idx_names = ["idx.0", "idx.1"]
+    swa_names = [f"swa.{i}" for i in range(4)]
+    ctx: dict[str, object] = (
+        {n: _DualBankLayer(use_sparse=True) for n in full_names}
+        | {n: MagicMock(spec=DeepseekV32IndexerCache) for n in idx_names}
+        | {
+            f"swa.{i}": _DualBankLayer(
+                use_sparse=True, loop_source_layer_name=f"full.{i}"
+            )
+            for i in range(4)
+        }
+    )
+    block_stride = len(full_names) * mla_page + len(idx_names) * idx_page
+    total_size = num_blocks * block_stride
+    full_group = KVCacheGroupSpec(
+        layer_names=full_names + idx_names,
+        kv_cache_spec=UniformTypeKVCacheSpecs(
+            block_size=16,
+            kv_cache_specs={n: full_spec for n in full_names}
+            | {n: idx_spec for n in idx_names},
+        ),
+    )
+    swa_group = KVCacheGroupSpec(layer_names=swa_names, kv_cache_spec=swa_spec)
+    kv_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[
+            KVCacheTensor(total_size, full_names, mla_page, block_stride, 0),
+            KVCacheTensor(
+                total_size,
+                idx_names,
+                idx_page,
+                block_stride,
+                len(full_names) * mla_page,
+            ),
+            KVCacheTensor(total_size, swa_names, mla_page, block_stride, 0),
+        ],
+        kv_cache_groups=[full_group, swa_group],
+    )
+    runner.vllm_config.compilation_config.static_forward_context = ctx
+    runner.block_table_cpu = torch.zeros((1, num_blocks), dtype=torch.int32)
+    runner.input_batch = SimpleNamespace(
+        block_table=[
+            MagicMock(**{"get_cpu_tensor.return_value": runner.block_table_cpu})
+            for _ in kv_config.kv_cache_groups
+        ]
+    )
+
+    with (
+        patch("vllm_torchtpu.utils.tpu_bind_kv_cache") as mock_bind,
+        patch(
+            "vllm_torchtpu.runner.kv_cache_manager.has_kv_transfer_group",
+            return_value=False,
+        ),
+        patch("vllm_torchtpu.runner.kv_cache_manager.mla_dispatch.admit_layer"),
+        patch("vllm_torchtpu.runner.kv_cache_manager.synchronize_tensors"),
+    ):
+        runner.initialize_kv_cache(kv_config)
+
+    bound = mock_bind.call_args.args[0]
+    for i in range(4):
+        assert bound[f"swa.{i}"][0] is not bound[f"full.{i}"][0]
+    for group in kv_config.kv_cache_groups:
+        bound_ids = {
+            id(bound[n][0]) if isinstance(bound[n], tuple) else id(bound[n])
+            for n in group.layer_names
+        }
+        assert len(bound_ids) == len(group.layer_names)
+    assert len({id(bound[n][0]) for n in full_names + swa_names}) == len(full_names)
+
+    # Case 2: prelude=4, loop=4, cycles=3, coda=2 under BLNHC.
+    # Cycle-1 SWA overlays prelude (0..3*M, no collision), while cycle-2 SWA
+    # lands at 4..7*M and collides with cycle-0 sources (full.4..full.7).
+    full_c3 = [f"full.{i}" for i in range(10)]
+    swa_c1 = [f"c1.{i}" for i in range(4)]
+    swa_c2 = [f"c2.{i}" for i in range(4)]
+    swa_c3 = swa_c1 + swa_c2
+    ctx_c3: dict[str, object] = (
+        {n: _DualBankLayer(use_sparse=True) for n in full_c3}
+        | {n: MagicMock(spec=DeepseekV32IndexerCache) for n in idx_names}
+        | {
+            f"c1.{i}": _DualBankLayer(
+                use_sparse=True, loop_source_layer_name=f"full.{4 + i}"
+            )
+            for i in range(4)
+        }
+        | {
+            f"c2.{i}": _DualBankLayer(
+                use_sparse=True, loop_source_layer_name=f"full.{4 + i}"
+            )
+            for i in range(4)
+        }
+    )
+    specs_c3: dict[str, MLAAttentionSpec | SlidingWindowMLASpec] = (
+        {n: full_spec for n in full_c3}
+        | {n: idx_spec for n in idx_names}
+        | {n: swa_spec for n in swa_c3}
+    )
+    stride_c3 = len(full_c3) * mla_page + len(idx_names) * idx_page
+    size_c3 = num_blocks * stride_c3
+    tensors_c3 = [
+        KVCacheTensor(size_c3, full_c3, mla_page, stride_c3, 0),
+        KVCacheTensor(size_c3, idx_names, idx_page, stride_c3, len(full_c3) * mla_page),
+        KVCacheTensor(size_c3, swa_c3, mla_page, stride_c3, 0),
+    ]
+    groups_c3 = [
+        KVCacheGroupSpec(
+            layer_names=full_c3 + idx_names,
+            kv_cache_spec=UniformTypeKVCacheSpecs(
+                block_size=16,
+                kv_cache_specs={n: full_spec for n in full_c3}
+                | {n: idx_spec for n in idx_names},
+            ),
+        ),
+        KVCacheGroupSpec(layer_names=swa_c3, kv_cache_spec=swa_spec),
+    ]
+    defaults_c3 = {
+        name: (t.offset + i * t.layer_stride, t.block_stride)
+        for t in tensors_c3
+        for i, name in enumerate(t.layers)
+    }
+    assert all(defaults_c3[f"c1.{i}"] != defaults_c3[f"full.{4 + i}"] for i in range(4))
+    assert all(defaults_c3[f"c2.{i}"] == defaults_c3[f"full.{4 + i}"] for i in range(4))
+    resolved_c3 = _resolve_attention_regions(
+        tensors_c3,
+        ctx_c3,
+        specs_c3.__getitem__,
+        {},
+        vllm_config=_make_vllm_config(layout=KVCacheLayout.BLNHC),
+        kv_cache_groups=groups_c3,
+    )
+    for i in range(4):
+        assert resolved_c3[f"c1.{i}"] != resolved_c3[f"full.{4 + i}"]
+        assert resolved_c3[f"c2.{i}"] != resolved_c3[f"full.{4 + i}"]
+    assert len({resolved_c3[n] for n in swa_c3}) == len(swa_c3)
+    full_regions = {resolved_c3[n] for n in full_c3}
+    assert {resolved_c3[n] for n in swa_c3}.issubset(full_regions)
+
+
 def test_resolve_attention_regions_tight_cycle_and_impossible_single_region() -> None:
     """Augmenting path resolves tight cycles; 1-region pool degrades safely."""
     base_kw = dict(
@@ -704,14 +942,10 @@ def test_resolve_attention_regions_tight_cycle_and_impossible_single_region() ->
         KVCacheTensor(stride, ["full.0"], stride, 16 * 576, 0),
         KVCacheTensor(stride, ["swa.0"], stride, 16 * 576, 0),
     ]
-    assert (
-        _resolve_attention_regions(single, ctx, specs.__getitem__, {}, vllm_config=cfg)[
-            "swa.0"
-        ]
-        == _resolve_attention_regions(
-            single, ctx, specs.__getitem__, {}, vllm_config=cfg
-        )["full.0"]
+    single_resolved = _resolve_attention_regions(
+        single, ctx, specs.__getitem__, {}, vllm_config=cfg
     )
+    assert single_resolved["swa.0"] == single_resolved["full.0"]
     noop = _resolve_attention_regions(
         [tensors[0]], ctx, specs.__getitem__, {}, vllm_config=cfg
     )
