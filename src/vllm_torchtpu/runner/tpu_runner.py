@@ -433,18 +433,15 @@ def _rollback_offsets_migrate(
 def _pad_plain_chunk_selected_tokens(
     selected: torch.Tensor,
     num_speculative_tokens: int,
-    *,
-    force_int32: bool,
 ) -> torch.Tensor:
-    """Pad a plain chunk's ``[B]``/``[B, 1]`` selections to ``[B, K+1]``."""
-    padded_dtype = torch.int32 if force_int32 else selected.dtype
+    """Pad a plain chunk's ``[B]``/``[B, 1]`` selections to ``[B, K+1]`` int32."""
     padded = torch.full(
         (selected.shape[0], num_speculative_tokens + 1),
         INVALID_TOKEN_ID,
-        dtype=padded_dtype,
+        dtype=torch.int32,
         device=selected.device,
     )
-    padded[:, 0] = selected.view(-1).to(padded_dtype)
+    padded[:, 0] = selected.view(-1).to(torch.int32)
     return padded
 
 
@@ -2816,12 +2813,9 @@ class TPUModelRunner(GPUModelRunner):
         `split` consecutive pool blocks.
         """
         split = self._pool_block_split
-        if split <= 1:
-            return src, dst
-        j = torch.arange(split, dtype=src.dtype, device=src.device)
         return (
-            (src.unsqueeze(1) * split + j).reshape(-1),
-            (dst.unsqueeze(1) * split + j).reshape(-1),
+            spec_seed_rows.expand_pool_split(src, split),
+            spec_seed_rows.expand_pool_split(dst, split),
         )
 
     def _spec_seed_sources(
@@ -6702,17 +6696,13 @@ class TPUModelRunner(GPUModelRunner):
                         ),
                     )
                     assert self.speculative_config is not None
-                    # Match spec-verify rejection-sampler output (int32) for
-                    # Eagle3/MTP so plain (prefill) chunks in spec steps hit
-                    # the precompiled int32 `_async_seed_and_input_ids` and
-                    # async substitution graphs instead of recompiling for
-                    # int64.
+                    # Match RejectionSampler output (int32) for every drafter
+                    # so plain (prefill) chunks in mixed spec steps hit the
+                    # precompiled int32 seed/next-token graphs instead of
+                    # recompiling for int64.
                     padded = _pad_plain_chunk_selected_tokens(
                         selected,
                         self.speculative_config.num_speculative_tokens,
-                        force_int32=isinstance(
-                            getattr(self, "drafter", None), Eagle3Proposer
-                        ),
                     )
                     combined_selected_tokens.append(padded)
                     combined_selected_tokens_real_lens.append(num_reqs)

@@ -6431,19 +6431,12 @@ def test_load_model_checks_the_draft_replays_dp_embedding_lookups(
         assert runner._dp_vocab_logits is (over_dp and not speculative)
 
 
-def test_pad_plain_chunk_selected_tokens_matches_eagle3_int32():
+def test_pad_plain_chunk_selected_tokens_always_int32():
     from vllm_torchtpu.runner import tpu_runner as tr
 
     selected = torch.tensor([[42], [17], [99]], dtype=torch.int64)
-    padded_eagle = tr._pad_plain_chunk_selected_tokens(selected, 3, force_int32=True)
-    assert padded_eagle.dtype == torch.int32
-    assert padded_eagle.shape == (3, 4)
-    assert torch.equal(
-        padded_eagle[:, 0], torch.tensor([42, 17, 99], dtype=torch.int32)
-    )
-    assert torch.all(padded_eagle[:, 1:] == tr.INVALID_TOKEN_ID)
-
-    padded_keep = tr._pad_plain_chunk_selected_tokens(selected, 3, force_int32=False)
-    assert padded_keep.dtype == torch.int64
-    assert torch.equal(padded_keep[:, 0], torch.tensor([42, 17, 99], dtype=torch.int64))
-    assert torch.all(padded_keep[:, 1:] == tr.INVALID_TOKEN_ID)
+    padded = tr._pad_plain_chunk_selected_tokens(selected, 3)
+    assert padded.dtype == torch.int32
+    assert padded.shape == (3, 4)
+    assert torch.equal(padded[:, 0], torch.tensor([42, 17, 99], dtype=torch.int32))
+    assert torch.all(padded[:, 1:] == tr.INVALID_TOKEN_ID)

@@ -55,6 +55,7 @@ from vllm_torchtpu.spec_decode.utils import (
     _force_draft_tp1,
     disable_ep_weight_filter_for_replicated_draft,
     dp_lockstep_num_reqs,
+    fit_rows,
     iter_mtp_shared_heads,
     maybe_share_embeddings,
     maybe_share_lm_head,
@@ -122,22 +123,6 @@ def _narrow_target_md(
     return result
 
 
-def _step0_gather_indices(
-    last_token_indices: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """`(owner_mask, safe_gather_indices)` of step 0's per-request rows.
-
-    Clamped, not raw: a PCP-localized index is -1 for a row this rank does not
-    own, and -1 would wrap to the last row; the mask drops those rows later.
-    """
-    return last_token_indices.ge(0), last_token_indices.clamp_min(0)
-
-
-def _cut_or_pad(t: torch.Tensor, rows: int) -> torch.Tensor:
-    """`_maybe_pad_dim0(t[:rows], rows)` of a 1-D `t`."""
-    return _maybe_pad_dim0(t[:rows], rows)
-
-
 class _AsyncSeedRows(NamedTuple):
     """`_async_seed_rows`'s outputs: per row of the sampler's padded output,
     and the step-0 gather index cut or padded to the loop bucket `p`."""
@@ -191,7 +176,7 @@ def _async_seed_rows_impl(
         last_token_indices,
         next_token_ids,
         num_rejected,
-        _cut_or_pad(last_token_indices, gather_rows),
+        fit_rows(last_token_indices, gather_rows),
     )
 
 
@@ -1328,7 +1313,10 @@ class Eagle3Proposer:
         # (hidden, positions, last_hidden). Run raw (advanced
         # indexing), these three gathers are eager ops the DEFER_AND_FUSE path
         # fuses with the step's seq_lens/positions arithmetic into a per-context
-        # program. index_select is value-identical to x[indices].
+        # program. index_select is value-identical to x[indices]. Clamp -1
+        # sentinels produced by PCP localization so unowned rows cannot wrap
+        # to the last row before aggregate_request_aligned_tensor drops them.
+        indices = indices.clamp_min(0)
         pos_rows = (
             torch.index_select(positions, 1, indices)
             if positions.ndim == 2
@@ -1514,28 +1502,19 @@ class Eagle3Proposer:
             # [p, h] / [p] carries + first-pass draft token, computed in compiled
             # regions (the three gathers, then lm-head+argmax) so torch-tpu's
             # eager DEFER_AND_FUSE path can't fuse them into per-context programs.
-            # A chunk without a PCP draft layout keeps every row on this rank,
-            # so no index is -1 and no aggregation runs: gathering at the raw
-            # indices skips the eager mask/clamp program between step 0 and
-            # the gather.
-            if chunk.pcp_draft_layout is None:
-                owner_mask, safe_gather_indices = None, last_token_indices
-            else:
-                owner_mask, safe_gather_indices = _step0_gather_indices(
-                    last_token_indices
-                )
+            # _draft_gather_rows clamps PCP -1 sentinels inside its compiled
+            # body; the mask below drops unowned rows after aggregation.
             if self._share_mtp_indices:
                 saved_topk_per_chunk.append(
-                    self._mtp_compact_and_save(safe_gather_indices)
+                    self._mtp_compact_and_save(last_token_indices.clamp_min(0))
                 )
             hidden_carry, positions_carry, last_hidden_carry = self._draft_gather_rows(
-                hidden, positions, last_hidden, safe_gather_indices
+                hidden, positions, last_hidden, last_token_indices
             )
             if chunk.pcp_draft_layout is not None:
-                assert owner_mask is not None
                 last_hidden_carry = (
                     chunk.pcp_draft_layout.aggregate_request_aligned_tensor(
-                        last_hidden_carry, owner_mask
+                        last_hidden_carry, last_token_indices.ge(0)
                     )
                 )
             hidden_carry_per_chunk.append(hidden_carry)
@@ -2462,7 +2441,7 @@ class Eagle3Proposer:
                     out = self._draft_seed_input_ids(ids, lti, nti)
                     synchronize_tensors(out)
 
-    def _async_seed_warm_keys(self, width: int) -> list[tuple[int, int]]:
+    def _async_seed_rows_warm_keys(self, width: int) -> list[tuple[int, int]]:
         """`(loop bucket p, query-start width q)` pairs `_async_seed_rows` can
         visit at request padding `width`."""
         from vllm_torchtpu.runner.tpu_runner import _get_padded_token_len
@@ -2494,7 +2473,7 @@ class Eagle3Proposer:
         k = self.speculative_config.num_speculative_tokens
         with runner._precompile_timed("drafter async_seed_rows"):
             for width in sorted(runner.num_reqs_paddings):
-                keys = self._async_seed_warm_keys(width)
+                keys = self._async_seed_rows_warm_keys(width)
                 if not keys:
                     continue
                 nt = torch.zeros((width, k + 1), dtype=torch.int32).to(runner.device)
