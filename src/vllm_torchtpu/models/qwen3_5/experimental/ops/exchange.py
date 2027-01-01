@@ -111,12 +111,11 @@ def offer_nvfp4(layer, method) -> bool:
 
 
 def offer_fp8(layer, method) -> bool:
-    """Whether the FP8 MoE `method` puts `layer` on the exchange: not yet; its
-    layers keep their current MoE path (logged once)."""
-    logger.info_once(
-        "Ragged A2A MoE: declines FP8 MoE layers; they keep their current MoE path"
-    )
-    return False
+    """Whether the FP8 MoE `method` puts `layer` on the exchange: always.
+    Refuses a layer the exchange cannot serve (`admit_ragged_a2a`). Runs
+    before the method installs its weights."""
+    admit_ragged_a2a(layer, method)
+    return True
 
 
 def _wants_ragged_a2a(method) -> bool:
@@ -170,8 +169,14 @@ def offer_unquantized(layer, method) -> bool:
 def prebuild(layer, method, *, activation: str, scaled: bool = True) -> None:
     """Arm ``layer`` (offered and admitted) for the exchange and build its ops
     at weight load (``prebuild_ragged_a2a_moe``); ``scaled=False``: unscaled
-    (bf16) experts."""
+    (bf16) experts. Logs once per method and expert dtype."""
     prebuild_ragged_a2a_moe(layer, activation=activation, scaled=scaled)
+    logger.info_once(
+        "Ragged A2A MoE takes %s layers: %s experts, %s",
+        type(method).__name__,
+        layer.w13_weight.dtype,
+        "scaled" if scaled else "unscaled",
+    )
 
 
 def padding_mask_needed(*models) -> bool:
