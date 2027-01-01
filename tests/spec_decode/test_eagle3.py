@@ -3397,6 +3397,9 @@ def test_mtp_fused_loop_marks_its_requests_before_it_runs(monkeypatch):
     from vllm_torchtpu.layers.adapter import token_padding
 
     proposer, _ = _forward_draft_harness(monkeypatch)
+    proposer.runner._token_padding_state = token_padding.TokenPaddingState.create(
+        16, "cpu", use_device_qsl_mask=False
+    )
     seq_lens = torch.zeros(16, dtype=torch.int32)
     proposer._build_draft_attn_metadata = lambda **_kwargs: {
         "layer": SimpleNamespace(seq_lens=seq_lens)

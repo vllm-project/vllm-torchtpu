@@ -369,9 +369,14 @@ def test_device_qsl_unavailable_context_never_reads_stale_zeros(monkeypatch) -> 
 
 def test_device_qsl_all_padded_and_none_state_never_upload() -> None:
     state = _device_state(16)
+    off_state = token_padding.TokenPaddingState.create(
+        16, "cpu", use_device_qsl_mask=False
+    )
     meta = _attn_meta([0, 2, 5, 5])
     assert token_padding.build_device_padding_mask(meta, 8, state=None) is None
+    assert token_padding.build_device_padding_mask(meta, 8, state=off_state) is None
     assert token_padding.uses_device_qsl_mask(None) is False
+    assert token_padding.uses_device_qsl_mask(off_state) is False
     assert token_padding.uses_device_qsl_mask(state) is True
 
     dummy_mask = token_padding.build_device_padding_mask(

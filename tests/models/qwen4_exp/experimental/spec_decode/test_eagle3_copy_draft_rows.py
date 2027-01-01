@@ -380,22 +380,25 @@ def test_dp_dummy_draft_step_masks_all_rows_with_device_mask(monkeypatch) -> Non
 
 
 @pytest.mark.parametrize(
-    "device_mask, expected_draft_rows, expected_events",
+    "device_mask, lockstep, expected_draft_rows, expected_events",
     [
-        (True, False, ["resolve"]),
-        (False, True, ["resolve", "bind"]),
+        (True, False, False, ["resolve"]),
+        (False, True, False, ["resolve"]),
+        (False, False, True, ["resolve", "bind"]),
     ],
 )
 def test_load_model_resolves_draft_rows_before_bind_shared_selection(
-    monkeypatch, device_mask, expected_draft_rows, expected_events
+    monkeypatch, device_mask, lockstep, expected_draft_rows, expected_events
 ) -> None:
     """load_model must resolve _draft_rows before bind_shared_selection and
-    skip binding when tpu_moe_device_padding_mask disables draft_rows."""
+    skip binding whenever draft_rows is disabled (e.g. device mask or
+    EP-DP lockstep)."""
     from vllm_torchtpu.models.qwen4_exp.experimental.spec_decode import eagle3 as q4e3
 
     proposer = _draft_rows_proposer(
         monkeypatch,
         skip_padded=True,
+        lockstep=lockstep,
         additional_config={MOE_DEVICE_PADDING_MASK_KEY: device_mask},
     )
     proposer.vllm_config.scheduler_config = SimpleNamespace(max_num_batched_tokens=128)
