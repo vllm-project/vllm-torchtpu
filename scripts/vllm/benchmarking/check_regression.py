@@ -20,12 +20,15 @@ Usage:
     check_regression.py --mode perf --results-dir <dir> --roofline-targets <targets.json> --config-name <config> [--chips <N>] [--min-roofline-ratio 0.04]
     check_regression.py --mode perf --results-dir <dir> --agentx-gpu-reference <gpu.json> --chips <N> [--min-gpu-ratio 0.8]
     check_regression.py --mode <perf|eval> --calibrate --results-dir <dir> [<dir2> ...]
+    check_regression.py --calibrate --eval <manifest.yaml> [--load <load>]
+        [--gate-ttft-max-concurrency <N>] --results-dir <dir> [--results-dir <dir2> ...]
     check_regression.py --mode update [--baseline <new.json>] [--previous-baseline <old.json>]
 """  # noqa: E501
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import json
 import math
@@ -33,9 +36,9 @@ import os
 import statistics
 import sys
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
@@ -46,6 +49,9 @@ import agentx_points  # noqa: E402
 import baseline_policy  # noqa: E402
 import roofline_gate  # noqa: E402
 from baseline_policy import COMPLETION_FLOOR_RATIO, FLOAT_EPSILON  # noqa: E402
+
+if TYPE_CHECKING:
+    from validate_evals import ContractPaths, EvalCheckSpec, EvalManifest, LoadSpec
 
 RESULT_FILENAME_RE = agentx_points.SPEED_GRID_FILENAME_RE
 
@@ -352,13 +358,19 @@ def check_perf(
 
 
 def calibrate_perf(
-    results_dirs: list[Path], gate_ttft_max_concurrency: int | None = None
+    results_dirs: list[Path],
+    gate_ttft_max_concurrency: int | None = None,
+    *,
+    cells: Collection[str] | None = None,
 ) -> dict[str, dict]:
+    allowed_cells = set(cells) if cells is not None else None
     collected: dict[str, dict[str, list[float]]] = {}
     num_prompts_by_key: dict[str, int] = {}
     completed_by_key: dict[str, list[int]] = {}
     for d in results_dirs:
         for key, r in load_perf_results(d).items():
+            if allowed_cells is not None and key not in allowed_cells:
+                continue
             slot = collected.setdefault(key, {})
             for metric in GATED_METRICS:
                 if metric.result_field in r:
@@ -695,7 +707,18 @@ EVAL_MANIFEST_ARGS = frozenset(
         "error_message",
     }
 )
+CALIBRATE_EVAL_ARGS = frozenset(
+    {
+        "eval_manifest",
+        "calibrate",
+        "load",
+        "results_dir",
+        "repo_root",
+        "gate_ttft_max_concurrency",
+    }
+)
 _COMPLETED_ALLOWED_DROP = round(1.0 - COMPLETION_FLOOR_RATIO, 10)
+_DEFAULT_BENCH_NUM_PROMPTS = 320
 
 
 def _import_validate_evals():
@@ -756,7 +779,11 @@ def _extract_model_arg_int(model_args: Any, key: str) -> int | None:
 
 
 def _validate_lm_eval_params(
-    load_params: dict[str, Any], results_dir: Path, task: str
+    load_params: dict[str, Any],
+    results_dir: Path,
+    task: str,
+    *,
+    require_recorded: bool = False,
 ) -> list[str]:
     """Compare declared lm_eval params against results_*.json config, failing closed."""
     verifiable_keys = ("limit", "num_concurrent", "seed")
@@ -772,7 +799,7 @@ def _validate_lm_eval_params(
             cfg = doc.get("config")
             matched_cfg = cfg if isinstance(cfg, dict) else None
     if not matched_task:
-        return []
+        return [f"no recorded config for task {task!r}"] if require_recorded else []
     if matched_cfg is None:
         return ["missing config block in lm_eval results JSON"]
 
@@ -840,6 +867,14 @@ def _build_error_gate_result(
     return payload
 
 
+def _check_tolerance(check: EvalCheckSpec, load_spec: LoadSpec) -> float:
+    if check.tolerance is not None:
+        return check.tolerance
+    if load_spec.runner == "json_schema":
+        return 0.0
+    return 0.05 if load_spec.kind == "perf" else 0.015
+
+
 def evaluate_eval_manifest(
     manifest_ref: str,
     results_dir: Path,
@@ -873,17 +908,9 @@ def evaluate_eval_manifest(
         validate_evals.validate_check_tolerance(
             load_spec, check, label=str(manifest_path)
         )
-        if check.tolerance is not None:
-            tolerance = check.tolerance
-        elif load_spec.runner == "json_schema":
-            tolerance = 0.0
-        elif load_spec.kind == "perf":
-            tolerance = 0.05
-        else:
-            tolerance = 0.015
         if load_spec.kind == "perf" and check.gate != "off":
             has_active_perf_check = True
-        resolved_checks.append((check, load_spec, tolerance))
+        resolved_checks.append((check, load_spec, _check_tolerance(check, load_spec)))
 
     if has_active_perf_check and manifest.accelerator is None:
         return _build_error_gate_result(
@@ -1338,6 +1365,319 @@ def evaluate_eval_manifest(
     return payload
 
 
+def _check_calibration_runs(
+    contract: ContractPaths,
+    manifest: EvalManifest,
+    load_spec: LoadSpec,
+    results_dirs: list[Path],
+) -> str:
+    """Raise unless every run measured this engine, load, and chip; return the chip."""
+    validate_evals = _import_validate_evals()
+    chip = manifest.accelerator
+    for run_dir in results_dirs:
+        gate = baseline_policy.load_json_object(run_dir / "gate_result.json")
+        validate_evals.validate_gate_result(gate, schemas_dir=contract.schemas_dir)
+        if gate["verdict"] == "ERROR":
+            raise ValueError(f"{run_dir}: run ended in ERROR: {gate.get('message')}")
+        if gate.get("engine") != manifest.engine:
+            raise ValueError(
+                f"{run_dir}: run used engine {gate.get('engine')!r}, "
+                f"not {manifest.engine!r}"
+            )
+        run_chip = gate.get("accelerator")
+        if run_chip is None:
+            expected_hint = f" (expected {chip!r})" if chip is not None else ""
+            raise ValueError(
+                f"{run_dir}: run did not record an accelerator chip{expected_hint}"
+            )
+        if chip not in (None, run_chip):
+            raise ValueError(f"{run_dir}: run used chip {run_chip!r}, not {chip!r}")
+        chip = run_chip
+        matching_checks = [
+            check for check in gate["checks"] if check.get("load") == load_spec.load_id
+        ]
+        if not matching_checks:
+            raise ValueError(f"{run_dir}: run has no check {load_spec.load_id!r}")
+        if any(check.get("status") == "SKIP" for check in matching_checks):
+            raise ValueError(
+                f"{run_dir}: check {load_spec.load_id!r} was SKIP and did not "
+                "measure this load"
+            )
+        if load_spec.runner == "bench_serve":
+            mismatches = _validate_bench_serve_params(
+                load_spec.params,
+                baseline_policy.load_json_object(run_dir / "config.json"),
+            )
+        else:
+            mismatches = _validate_lm_eval_params(
+                load_spec.params, run_dir, load_spec.suite, require_recorded=True
+            )
+        if mismatches:
+            raise ValueError(
+                f"{run_dir}: recorded parameters differ from {load_spec.path}: "
+                + "; ".join(mismatches)
+            )
+    assert chip is not None
+    return chip
+
+
+def _effective_bench_num_prompts(load_spec: LoadSpec, run_dir: Path) -> int:
+    """Return expected `num_prompts` from load params, config.json, or default 320."""
+    if "num_prompts" in load_spec.params:
+        return int(load_spec.params["num_prompts"])
+    config_data = baseline_policy.load_json_object(run_dir / "config.json")
+    raw_prompts = config_data.get("num_prompts")
+    if raw_prompts is None:
+        return _DEFAULT_BENCH_NUM_PROMPTS
+    num = baseline_policy.positive_number(
+        raw_prompts, f"{run_dir}: config.json num_prompts"
+    )
+    if int(num) != num:
+        raise ValueError(
+            f"{run_dir}: config.json num_prompts must be an integer, "
+            f"got {raw_prompts!r}"
+        )
+    return int(num)
+
+
+def _calibrate_perf_load(
+    load_spec: LoadSpec,
+    results_dirs: list[Path],
+    old: dict[str, dict],
+    gate_ttft_max_concurrency: int | None,
+) -> dict[str, dict]:
+    """Return the median of every cell the load declares."""
+    params = load_spec.params
+    if not {"isl_osl", "concurrency"} <= set(params):
+        raise ValueError(f"{load_spec.path}: params must set isl_osl and concurrency")
+    cell_specs = [
+        ("isl{}_osl{}_c{}".format(*shape.split(":"), concurrency), int(concurrency))
+        for shape in params["isl_osl"]
+        for concurrency in params["concurrency"]
+    ]
+    cells = [cell for cell, _ in cell_specs]
+    new_cells = [cell for cell in cells if cell not in old]
+    if new_cells and gate_ttft_max_concurrency is None:
+        raise ValueError(
+            f"new cell(s) {', '.join(new_cells)} need --gate-ttft-max-concurrency "
+            "(0 leaves TTFT ungated)"
+        )
+    fields = [metric.result_field for metric in GATED_METRICS]
+    num_prompts: dict[str, float] = {}
+    for run_dir in results_dirs:
+        expected_num_prompts = _effective_bench_num_prompts(load_spec, run_dir)
+        run = load_perf_results(run_dir)
+        for cell, expected_conc in cell_specs:
+            if cell not in run:
+                raise ValueError(f"{run_dir}: no result for cell {cell}")
+            for field in fields:
+                baseline_policy.positive_number(
+                    run[cell].get(field), f"{run_dir}: {cell}.{field}"
+                )
+            actual_conc = baseline_policy.positive_number(
+                run[cell].get("max_concurrency"), f"{run_dir}: {cell}.max_concurrency"
+            )
+            if actual_conc != float(expected_conc):
+                raise ValueError(
+                    f"{run_dir}: {cell} has max_concurrency "
+                    f"{run[cell]['max_concurrency']!r}, expected {expected_conc!r}"
+                )
+            count = baseline_policy.positive_number(
+                run[cell].get("num_prompts"), f"{run_dir}: {cell}.num_prompts"
+            )
+            if count != float(expected_num_prompts):
+                raise ValueError(
+                    f"{run_dir}: {cell} has num_prompts "
+                    f"{run[cell]['num_prompts']!r}, expected {expected_num_prompts!r}"
+                )
+            completed = baseline_policy.positive_number(
+                run[cell].get("completed"), f"{run_dir}: {cell}.completed"
+            )
+            floor_err = baseline_policy.check_completion_floor(
+                completed, expected_num_prompts
+            )
+            if floor_err is not None:
+                raise ValueError(
+                    f"{run_dir}: {cell} failed completion floor: {floor_err}"
+                )
+            if num_prompts.setdefault(cell, count) != count:
+                raise ValueError(
+                    f"{run_dir}: {cell} has num_prompts {count}, "
+                    f"another run has {num_prompts[cell]}"
+                )
+
+    medians = calibrate_perf(results_dirs, cells=cells)
+    for cell, concurrency in cell_specs:
+        if cell in old:
+            for metric in GATED_METRICS:
+                if not get_baseline_metric(old[cell], metric):
+                    medians[cell].pop(metric.baseline_field, None)
+        elif (
+            gate_ttft_max_concurrency is not None
+            and concurrency > gate_ttft_max_concurrency
+        ):
+            medians[cell].pop("median_ttft_ms", None)
+    return {cell: medians[cell] for cell in cells}
+
+
+def _calibrate_accuracy_load(
+    load_spec: LoadSpec, results_dirs: list[Path], old: dict[str, dict]
+) -> dict[str, dict]:
+    """Return the median of the golden's rows, or of the suite's for a new golden."""
+    suite = load_spec.suite
+    selected_tasks = set(old) or {
+        suite,
+        *(t for t in DEFAULT_TASK_FILTER if t.startswith(f"{suite}_")),
+    }
+    for run_dir in results_dirs:
+        raw_run = _load_raw_eval_results(run_dir)
+        for task, metrics in raw_run.items():
+            if task not in selected_tasks or not isinstance(metrics, dict):
+                continue
+            for k in ACC_KEYS:
+                raw_val = metrics.get(k)
+                if isinstance(raw_val, float) and not math.isfinite(raw_val):
+                    raise ValueError(f"{run_dir}: {task} {k} is not finite")
+                err_k = stderr_key(k)
+                raw_err = metrics.get(err_k)
+                if isinstance(raw_err, float) and not math.isfinite(raw_err):
+                    raise ValueError(f"{run_dir}: {task} {err_k} is not finite")
+        loaded_run = load_eval_results(run_dir)
+        if not (set(loaded_run) & selected_tasks):
+            expected = ", ".join(sorted(selected_tasks))
+            found = ", ".join(sorted(loaded_run)) or "none"
+            raise ValueError(
+                f"{run_dir}: no usable accuracy result for {expected} "
+                f"(tasks found: {found})"
+            )
+    golden = calibrate_eval(results_dirs, selected_tasks)
+    missing = sorted((set(old) or {suite}) - set(golden))
+    if missing:
+        raise ValueError(f"no run has a result for: {', '.join(missing)}")
+    return golden
+
+
+def _calibrate_check(
+    contract: ContractPaths,
+    manifest: EvalManifest,
+    check: EvalCheckSpec,
+    load_spec: LoadSpec,
+    results_dirs: list[Path],
+    gate_ttft_max_concurrency: int | None,
+) -> dict[str, Any]:
+    """Build one check's candidate golden from `results_dirs` without writing files."""
+    validate_evals = _import_validate_evals()
+    if check.golden is None:
+        raise ValueError(f"{manifest.path}: check {check.load!r} names no golden")
+    golden_path = validate_evals.resolve_golden_path(
+        contract, manifest, load_spec, check.golden
+    )
+    chip = _check_calibration_runs(contract, manifest, load_spec, results_dirs)
+
+    old: dict[str, Any] = {}
+    if golden_path.is_file():
+        old = baseline_policy.load_json_object(golden_path, label="golden")
+    old_entries = baseline_policy.gated_entries(old)
+    if load_spec.kind == "perf":
+        entries = _calibrate_perf_load(
+            load_spec, results_dirs, old_entries, gate_ttft_max_concurrency
+        )
+    else:
+        entries = _calibrate_accuracy_load(load_spec, results_dirs, old_entries)
+
+    tolerance = _check_tolerance(check, load_spec)
+    for run_dir in results_dirs:
+        rows: Sequence[PerfRow | EvalRow]
+        with contextlib.redirect_stdout(sys.stderr):
+            if load_spec.kind == "perf":
+                perf_rows = evaluate_perf_rows(
+                    load_perf_results(run_dir),
+                    entries,
+                    tolerance,
+                    fail_on_missing_metric=True,
+                )
+                print_perf_table(perf_rows, tolerance)
+                rows = perf_rows
+            else:
+                rows = check_eval(load_eval_results(run_dir), entries, tolerance).rows
+        failed = [f"{row[0]} {row.metric}" for row in rows if row.status == "FAIL"]
+        if failed:
+            raise ValueError(
+                f"{run_dir}: run does not pass against the median of the runs: "
+                + ", ".join(failed)
+            )
+
+    golden: dict[str, Any] = {
+        **entries,
+        "_meta": {
+            "schema_version": 1,
+            "engine": manifest.engine,
+            "load": load_spec.load_id,
+            "accelerator": chip,
+            "params": load_spec.params,
+            "runs": len(results_dirs),
+        },
+    }
+    if baseline_policy.POLICY_KEY in old:
+        golden[baseline_policy.POLICY_KEY] = old[baseline_policy.POLICY_KEY]
+    return golden
+
+
+def calibrate_eval_manifest(
+    manifest_ref: str,
+    results_dirs: list[Path],
+    *,
+    load_id: str | None = None,
+    repo_root: Path | None = None,
+    gate_ttft_max_concurrency: int | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Build candidate goldens keyed by `load_id` without writing any files.
+
+    Raises ValueError when any run or golden breaks a rule.
+    """
+    validate_evals = _import_validate_evals()
+    if len({run_dir.resolve() for run_dir in results_dirs}) != len(results_dirs):
+        raise ValueError("--results-dir names the same directory more than once")
+    if len(results_dirs) < 2:
+        print(
+            "Warning: calibrating from a single --results-dir; the median equals "
+            "that run, so the run-to-run consistency check cannot detect noise. "
+            "Pass at least 3 --results-dir runs for a stable golden.",
+            file=sys.stderr,
+        )
+    contract = validate_evals.load_contract(repo_root)
+    manifest = validate_evals.load_eval_manifest(
+        validate_evals.resolve_eval_path(manifest_ref, contract),
+        schemas_dir=contract.schemas_dir,
+    )
+    calibrated: dict[str, dict[str, Any]] = {}
+    for check in manifest.checks:
+        if check.gate == "off" or load_id not in (None, check.load):
+            continue
+        load_spec = validate_evals.load_load_spec(
+            contract.loads_dir / f"{check.load}.yaml", schemas_dir=contract.schemas_dir
+        )
+        if load_spec.runner == "json_schema":
+            continue  # A fixed pass rule, not a measurement.
+        if load_spec.runner not in ("bench_serve", "lm_eval"):
+            raise ValueError(
+                f"{manifest.path}: results of runner {load_spec.runner!r} do not "
+                f"record their parameters, so check {check.load!r} cannot be "
+                "calibrated; pass --load to calibrate another check"
+            )
+        calibrated[check.load] = _calibrate_check(
+            contract,
+            manifest,
+            check,
+            load_spec,
+            results_dirs,
+            gate_ttft_max_concurrency,
+        )
+    if not calibrated:
+        raise ValueError(f"{manifest.path}: no check to calibrate")
+    return calibrated
+
+
 def _write_error_gate_json(args: argparse.Namespace) -> int:
     validate_evals = _import_validate_evals()
     try:
@@ -1368,14 +1708,34 @@ def _write_error_gate_json(args: argparse.Namespace) -> int:
 def _run_eval_manifest(
     parser: argparse.ArgumentParser, args: argparse.Namespace
 ) -> int:
+    allowed = CALIBRATE_EVAL_ARGS if args.calibrate else EVAL_MANIFEST_ARGS
     rejected = sorted(
         dest
         for dest, value in vars(args).items()
-        if dest not in EVAL_MANIFEST_ARGS and value != parser.get_default(dest)
+        if dest not in allowed and value != parser.get_default(dest)
     )
     if rejected:
         flags = ", ".join("--" + dest.replace("_", "-") for dest in rejected)
-        parser.error(f"{flags}: not valid with --eval")
+        selected = "--calibrate --eval" if args.calibrate else "--eval"
+        parser.error(f"{flags}: not valid with {selected}")
+    if args.calibrate:
+        if not args.results_dir:
+            parser.error("--results-dir is required with --calibrate --eval")
+        try:
+            with contextlib.redirect_stdout(sys.stderr):
+                calibrated = calibrate_eval_manifest(
+                    args.eval_manifest,
+                    args.results_dir,
+                    load_id=args.load,
+                    repo_root=args.repo_root,
+                    gate_ttft_max_concurrency=args.gate_ttft_max_concurrency,
+                )
+        except (OSError, ValueError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        json.dump(calibrated, sys.stdout, indent=2, sort_keys=True, allow_nan=False)
+        sys.stdout.write("\n")
+        return 0
     if args.write_error_json is not None:
         return _write_error_gate_json(args)
     if args.error_message is not None:
@@ -1670,7 +2030,13 @@ def main() -> int:
     parser.add_argument(
         "--calibrate",
         action="store_true",
-        help="Emit baseline JSON to stdout instead of checking.",
+        help="Emit baseline JSON to stdout instead of checking. With --eval: "
+        "emit a JSON object keyed by load ID to stdout without writing files.",
+    )
+    parser.add_argument(
+        "--load",
+        default=None,
+        help="With --calibrate --eval: calibrate only the check with this load.",
     )
     parser.add_argument(
         "--task-filter",
@@ -1681,7 +2047,8 @@ def main() -> int:
         "--gate-ttft-max-concurrency",
         type=int,
         default=None,
-        help="Calibrate (perf) only: omit median_ttft_ms from baseline "
+        help="Calibrate (perf) only, and with --eval only for cells the golden "
+        "does not have yet: omit median_ttft_ms from baseline "
         "entries whose concurrency exceeds this, so TTFT is ungated there. "
         "0 ungates TTFT for every cell.",
     )
@@ -1707,6 +2074,8 @@ def main() -> int:
             parser.error(f"{flags}: not valid with --mode update")
         return _run_update(parser, args)
 
+    if args.load is not None:
+        parser.error("--load requires --calibrate --eval")
     if args.output_json is not None:
         parser.error("--output-json requires --eval")
     if args.repo_root is not None:

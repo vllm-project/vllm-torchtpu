@@ -91,8 +91,21 @@ task_configs/ lm_eval_tasks/ structured_schemas/ datasets/          files a load
    done
    ```
 
-4. Write the golden with `check_regression.py --mode perf --calibrate`, one
-   `--results-dir` per run, and add its `_meta` block.
+4. Print the candidate golden JSON from the three runs, then copy the
+   `bench_serve_8k1k_c16` value (for example via `| jq .bench_serve_8k1k_c16`)
+   into the golden file in your PR. `0` leaves TTFT out of the gate (see
+   [Goldens of an eval](#goldens-of-an-eval---calibrate---eval)):
+
+   ```bash
+   python3 scripts/vllm/benchmarking/check_regression.py \
+     --calibrate --eval qwen3.5-35b-fp8-tp4-ep.speed-8k1k \
+     --gate-ttft-max-concurrency 0 \
+     --results-dir /tmp/speed-8k1k/1 \
+     --results-dir /tmp/speed-8k1k/2 \
+     --results-dir /tmp/speed-8k1k/3 \
+     | jq .bench_serve_8k1k_c16
+   ```
+
 5. Check the files:
 
    ```bash
@@ -403,6 +416,34 @@ needs the flag.
 selected task or lacks an accuracy metric that another run has. A run may lack
 a standard error. The baseline then takes the median of the standard errors
 that the other runs reported.
+
+### Goldens of an eval (`--calibrate --eval`)
+
+`check_regression.py --calibrate --eval <eval>` prints a single JSON object
+keyed by `load_id` to stdout (with tables and diagnostics on stderr) as the
+median of the runs, without writing any files on disk. `--load <load>` selects
+one check. Pass one `--results-dir` per run of `run_eval_flow.sh --eval`. It
+exits `2` and prints nothing to stdout when any rule is broken:
+
+- Every run has a `gate_result.json` for the same engine, chip and load without
+  an `ERROR` verdict or `SKIP` check status, and its recorded parameters equal
+  the load file. A run without a golden (`MISSING_GOLDEN`) counts.
+- Every run has every cell or task, with finite values, `max_concurrency`
+  matching the load, the same `num_prompts`, at least 95% completed requests,
+  and passes the gate against the candidate golden.
+- A cell that the existing golden already has keeps its set of gated metrics. A
+  new cell needs `--gate-ttft-max-concurrency`, which says up to which
+  concurrency TTFT is gated. An accuracy golden keeps its rows.
+- `evalscope` checks cannot be calibrated this way yet, because their results
+  do not record their parameters. `json_schema` checks and checks with
+  `gate: off` are skipped.
+
+Each emitted entry carries `_meta`, preserves any existing `_policy` from disk,
+and drops every other `_` key (such as `_source`). Contributors review and copy
+each `<load_id>` value from the printed JSON into its golden file in their PR,
+then run `validate_evals.py` to check `_meta` and verify that no other eval
+shares the same golden for a different engine, load, or chip.
+`baseline-freeze.yml` enforces the freeze policy on any edited frozen baseline.
 
 ### Baseline freeze policy (`--mode update`)
 
