@@ -42,9 +42,11 @@ FP8_MAX = float(jnp.finfo(jnp.float8_e4m3fn).max)
 GROUP = 4
 CHUNK_TILES = 8
 # `rope_stage` rows before the step's first token: a run that starts
-# mid-tile reads its window from up to GROUP - 1 rows earlier. The
-# `5 * CHUNK_TILES` rows after the last token are the margin for the last
-# chunk's window, which reads whole chunks of tiles past a run's end.
+# mid-tile reads its window from up to GROUP - 1 rows earlier. 8 rather than
+# GROUP - 1 starts the step's rows on a whole u32 tile of 8 sublanes, so
+# their one store stays aligned. The `5 * CHUNK_TILES` rows after the last
+# token are the margin for the last chunk's window, which reads whole chunks
+# of tiles past a run's end.
 _FRONT = 8
 # Segment metadata rows (SMEM).
 _PAGE, _SLOT, _COUNT, _TOKEN, _TILE = range(5)
@@ -212,14 +214,98 @@ def _kernel(
     each(lambda i: rope_copy(i).wait())
 
 
-def kv_write_vmem_bytes(tokens: int, max_segments: int, max_tiles: int) -> int:
-    """VMEM the kernel takes: the step's latents, their f32 copies while
-    they are quantized, the nope and rope staging, the runs' first tiles and
-    the rebuilt rope tiles."""
-    latents = tokens * (512 + 64) * (2 + 4)
-    stages = tokens * 512 + (tokens + _FRONT + 5 * CHUNK_TILES) * 128 * 4
+def _stage_rows(tokens: int) -> int:
+    """`rope_stage` rows: the step's tokens and the margins around them."""
+    return tokens + _FRONT + 5 * CHUNK_TILES
+
+
+def _run_bounds(tokens: int, num_slots: int, page_size: int) -> tuple[int, int]:
+    """The most (request, page) runs a step can hold, and the most rope
+    tiles their rebuilt windows take."""
+    max_segments = 2 * num_slots + tokens // page_size + 2
+    max_tiles = tokens // GROUP + max_segments * (CHUNK_TILES + 1)
+    return max_segments, max_tiles
+
+
+def kv_write_vmem_bytes(tokens: int, num_slots: int, page_size: int) -> int:
+    """VMEM the kernel takes for a step: the latents and their f32 copies
+    while they are quantized, the quantized nope rows and u32 rope rows, the
+    nope and rope staging, the runs' first tiles and the rebuilt rope tiles.
+    The 64-wide RoPE keys count at the 128 lanes a VMEM row holds."""
+    max_segments, max_tiles = _run_bounds(tokens, num_slots, page_size)
+    latents = tokens * (512 + 128) * (2 + 4)
+    values = tokens * (512 + 128 * 4)
+    stages = tokens * 512 + _stage_rows(tokens) * 128 * 4
     tiles = (max_segments + max_tiles) * GROUP * 128
-    return latents + stages + tiles
+    return latents + values + stages + tiles
+
+
+def _check_inputs(
+    cache_nope: jax.Array,
+    cache_rope: jax.Array,
+    kv_c: jax.Array,
+    k_pe: jax.Array,
+    seq_lens: jax.Array,
+    block_tables: jax.Array,
+    query_start_loc: jax.Array,
+    k_scale: float,
+) -> None:
+    """Raise `ValueError`, naming the value, for inputs the kernel can't
+    write: it takes the TensorCore cache layout, bf16 latents and int32
+    metadata."""
+
+    def check(ok: bool, what: str, value: object) -> None:
+        if not ok:
+            raise ValueError(f"write_kv: {what}, got {value}")
+
+    def desc(x: jax.Array) -> str:
+        return f"{x.dtype}{list(x.shape)}"
+
+    u8 = jnp.uint8
+    check(
+        cache_nope.ndim == 4
+        and tuple(cache_nope.shape[2:]) == (4, 128)
+        and cache_nope.dtype == u8,
+        "cache_nope must be uint8[pages, page_size, 4, 128]",
+        desc(cache_nope),
+    )
+    pages, page_size = cache_nope.shape[:2]
+    check(page_size % GROUP == 0, f"page_size must be a multiple of {GROUP}", page_size)
+    check(
+        tuple(cache_rope.shape) == (pages, page_size // GROUP, 4, 128)
+        and cache_rope.dtype == u8,
+        f"cache_rope must be uint8[{pages}, {page_size // GROUP}, 4, 128]",
+        desc(cache_rope),
+    )
+    tokens = kv_c.shape[0] if kv_c.ndim else 0
+    check(
+        tuple(kv_c.shape) == (tokens, 512) and kv_c.dtype == jnp.bfloat16,
+        "kv_c must be bfloat16[tokens, 512]",
+        desc(kv_c),
+    )
+    check(
+        tuple(k_pe.shape) == (tokens, 64) and k_pe.dtype == jnp.bfloat16,
+        f"k_pe must be bfloat16[{tokens}, 64]",
+        desc(k_pe),
+    )
+    for name, x in (
+        ("seq_lens", seq_lens),
+        ("block_tables", block_tables),
+        ("query_start_loc", query_start_loc),
+    ):
+        check(x.ndim == 1 and x.dtype == jnp.int32, f"{name} must be int32[n]", desc(x))
+    num_slots = seq_lens.shape[0]
+    check(
+        num_slots > 0 and block_tables.shape[0] % num_slots == 0,
+        f"block_tables must hold whole rows for {num_slots} requests",
+        desc(block_tables),
+    )
+    check(
+        query_start_loc.shape[0] == num_slots + 1,
+        f"query_start_loc must be int32[{num_slots + 1}]",
+        desc(query_start_loc),
+    )
+    check(k_scale > 0, "k_scale must be positive", k_scale)
 
 
 def write_kv_parts(
@@ -235,12 +321,21 @@ def write_kv_parts(
 ):
     """`write_kv`'s kernel with its static arguments, its scratch and its
     cost estimate, for a call that runs it with other kernels."""
+    _check_inputs(
+        cache_nope,
+        cache_rope,
+        kv_c,
+        k_pe,
+        seq_lens,
+        block_tables,
+        query_start_loc,
+        k_scale,
+    )
     tokens = kv_c.shape[0]
     page_size = cache_nope.shape[1]
     num_slots = seq_lens.shape[0]
-    max_segments = 2 * num_slots + tokens // page_size + 2
-    max_tiles = tokens // GROUP + max_segments * (CHUNK_TILES + 1)
-    need = kv_write_vmem_bytes(tokens, max_segments, max_tiles)
+    max_segments, max_tiles = _run_bounds(tokens, num_slots, page_size)
+    need = kv_write_vmem_bytes(tokens, num_slots, page_size)
     limit = _vmem_limit()
     if need > limit:
         raise NotImplementedError(
@@ -261,7 +356,7 @@ def write_kv_parts(
     )
     scratch = [
         pltpu.VMEM((tokens, 4, 128), jnp.uint8),
-        pltpu.VMEM((tokens + _FRONT + 5 * CHUNK_TILES, 128), jnp.uint32),
+        pltpu.VMEM((_stage_rows(tokens), 128), jnp.uint32),
         pltpu.VMEM((max_segments, GROUP, 128), jnp.uint8),
         pltpu.VMEM((max_tiles, GROUP, 128), jnp.uint8),
         pltpu.SMEM((5, max_segments), jnp.int32),

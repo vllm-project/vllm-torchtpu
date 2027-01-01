@@ -11,10 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""TPU test of the TensorCore writer for the sparse-MLA FP8 caches.
+"""Tests of the TensorCore writer for the sparse-MLA FP8 caches.
 
 After `write_kv` the caches must hold a direct quantize-and-store of this
-step's latents at every cached position, with every other page untouched.
+step's latents at every cached position, with every other page untouched
+(a TPU test). The estimate, VMEM-limit and input checks trace for a v6e on
+any host.
 """
 
 import functools
@@ -131,14 +133,12 @@ def test_write_kv_estimates_each_tokens_rows():
     assert got["bytes_accessed"] == meta + latents + writes
 
 
-def test_write_kv_fits_hy4_flashs_steps_and_refuses_larger():
-    """Hy4-Flash's 2,048-token step on 8 slots fits half of a v7x's 64 MiB;
-    a 16,384-token step on 64 slots needs about 73 MiB and raises, traced for a
+def test_write_kv_fits_a_2048_token_step_and_refuses_larger():
+    """A 2,048-token step on 8 slots fits half of a v7x's 64 MiB; a
+    16,384-token step on 64 slots needs about 95 MiB and raises, traced for a
     v6e (a 64 MiB limit) on any host."""
-    tokens, slots = 2048, 8
-    segments = 2 * slots + tokens // PAGE + 2
-    tiles = tokens // 4 + segments * 9
-    assert tensorcore_kv_write.kv_write_vmem_bytes(tokens, segments, tiles) < 32 * 2**20
+    assert tensorcore_kv_write.kv_write_vmem_bytes(2048, 8, PAGE) < 32 * 2**20
+    assert tensorcore_kv_write.kv_write_vmem_bytes(16384, 64, PAGE) > 64 * 2**20
     shapes = [
         jax.ShapeDtypeStruct((PAGES, PAGE, 4, 128), jnp.uint8),
         jax.ShapeDtypeStruct((PAGES, PAGE // 4, 4, 128), jnp.uint8),
@@ -154,3 +154,61 @@ def test_write_kv_fits_hy4_flashs_steps_and_refuses_larger():
         pytest.raises(NotImplementedError, match="keeps a step's latents in VMEM"),
     ):
         jax.eval_shape(tensorcore_kv_write.write_kv, *shapes)
+
+
+def _inputs(**changes):
+    """`write_kv_parts`' array arguments as shapes, with `changes` applied."""
+    i32 = jnp.int32
+    args = dict(
+        cache_nope=jax.ShapeDtypeStruct((PAGES, PAGE, 4, 128), jnp.uint8),
+        cache_rope=jax.ShapeDtypeStruct((PAGES, PAGE // 4, 4, 128), jnp.uint8),
+        kv_c=jax.ShapeDtypeStruct((NUM_TOKENS, 512), jnp.bfloat16),
+        k_pe=jax.ShapeDtypeStruct((NUM_TOKENS, 64), jnp.bfloat16),
+        seq_lens=jax.ShapeDtypeStruct((SLOTS,), i32),
+        block_tables=jax.ShapeDtypeStruct((SLOTS * PAGES_PER_SEQ,), i32),
+        query_start_loc=jax.ShapeDtypeStruct((SLOTS + 1,), i32),
+    )
+    for name, (shape, dtype) in changes.items():
+        args[name] = jax.ShapeDtypeStruct(shape, dtype)
+    return args
+
+
+@pytest.mark.parametrize(
+    "changes, match",
+    [
+        ({"cache_nope": ((PAGES, PAGE, 512), jnp.uint8)}, "cache_nope must be"),
+        ({"cache_nope": ((PAGES, 254, 4, 128), jnp.uint8)}, "page_size must be"),
+        ({"cache_rope": ((PAGES, PAGE, 4, 128), jnp.uint8)}, "cache_rope must be"),
+        ({"kv_c": ((NUM_TOKENS, 512), jnp.float32)}, "kv_c must be"),
+        ({"k_pe": ((NUM_TOKENS, 128), jnp.bfloat16)}, "k_pe must be"),
+        ({"seq_lens": ((SLOTS,), jnp.int16)}, "seq_lens must be"),
+        ({"block_tables": ((SLOTS * PAGES_PER_SEQ + 1,), jnp.int32)}, "whole rows"),
+        ({"query_start_loc": ((SLOTS,), jnp.int32)}, "query_start_loc must be"),
+    ],
+)
+def test_write_kv_refuses_inputs_it_cant_write(changes, match):
+    # The checks run before any chip query, so no mesh is needed.
+    with pytest.raises(ValueError, match=match):
+        tensorcore_kv_write.write_kv_parts(**_inputs(**changes))
+
+
+def test_write_kv_refuses_a_scale_that_isnt_positive():
+    with pytest.raises(ValueError, match="k_scale must be positive"):
+        tensorcore_kv_write.write_kv_parts(**_inputs(), k_scale=0.0)
+
+
+@pytest.mark.tpu_test
+def test_write_kv_compiles_at_the_largest_step_it_admits():
+    """The largest step (in 256-token units, 8 slots) that the VMEM estimate
+    admits compiles on this chip, so the estimate leaves the compiler room."""
+    limit = tensorcore_kv_write._vmem_limit()
+    tokens = 256
+    while tensorcore_kv_write.kv_write_vmem_bytes(tokens + 256, SLOTS, PAGE) <= limit:
+        tokens += 256
+    args = _inputs(
+        kv_c=((tokens, 512), jnp.bfloat16), k_pe=((tokens, 64), jnp.bfloat16)
+    )
+    distribution = jax.ShapeDtypeStruct((3,), jnp.int32)
+    jax.jit(tensorcore_kv_write.write_kv, donate_argnums=(0, 1)).lower(
+        *args.values(), distribution
+    ).compile()

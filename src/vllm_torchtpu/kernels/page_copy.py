@@ -21,8 +21,7 @@ in about 48 us (1.2 TB/s), where a direct HBM-to-HBM DMA of the same pages
 took 450 us.
 A pair whose source is its destination copies nothing, so a fixed number of
 pairs can carry fewer copies, or none. The caller jits the call and donates
-the pools (Hy4-Flash's `ops/page_copy.py`), so each output reuses its pool's
-HBM.
+the pools, so each output reuses its pool's HBM.
 """
 
 from __future__ import annotations
