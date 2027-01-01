@@ -554,3 +554,70 @@ def test_arm_qkv_rows_respects_plan_gaps(monkeypatch):
     root2 = _FakeModel()
     assert ar_norm.arm(root2, 64, 512) == 1
     assert root2.layers[0]._ar_norm_qkv_op == "qkv_op"
+
+
+def test_ar_norm_q_group_96_f8_xchg_and_qkv_overlap(monkeypatch):
+    """With RH_Q_GROUP_MIN_ROWS=96, RH_F8_XCHG_MIN_ROWS=64, and
+    AR_NORM_QKV_OVERLAP=1, ar_norm admits M=96 into stats/norm/norm_o/stats_qkv
+    with xchg=True and forwards qkv_overlap=True on e4m3 (False on e4m3rs)."""
+    from vllm_torchtpu.distributed import pallas_all_reduce as par
+    from vllm_torchtpu.kernels.collectives import tp_all_reduce_rh as rh
+    from vllm_torchtpu.models.minimax_m3 import ar_norm
+
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_MODE", "bf16")
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_WIRE", "e4m3")
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS", "64")
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS", "512")
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_BF16_ROWS", "512")
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS", "2")
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS", "48")
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS", "32")
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_Q_GROUP_MIN_ROWS", "96")
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_F8_XCHG_MIN_ROWS", "64")
+    monkeypatch.setenv("TPU_MINIMAX_M3_AR_NORM_QKV_OVERLAP", "1")
+    monkeypatch.delenv("TPU_TP_PALLAS_ALL_REDUCE_RH_PLAN", raising=False)
+
+    mesh = _mesh()
+    rh_tab = np.zeros((16, N), dtype=np.int32)
+    hier_tab = np.zeros((4, N), dtype=np.int32)
+    armed = par._Armed(
+        ranks=tuple(range(N)),
+        op=None,
+        rank=torch.zeros((1, 1), dtype=torch.int32, device="meta"),
+        rank_ordered=True,
+        mesh=mesh,
+        max_bytes=786432,
+        op_args=(mesh, 786432, 16, 0, 0, hier_tab, rh_tab),
+    )
+    hidden = 6144
+    for rows in (64, 96, 128):
+        for op in ("norm", "stats"):
+            a = ar_norm.kernel_args(armed, rows, hidden, 64, 512, op)
+            assert a is not None
+            assert a["q_group_min_rows"] == 96
+            assert a["xchg"] is True
+        p = ar_norm.proj_kernel_args(armed, rows, hidden, 1024, 64, 512)
+        assert p is not None and p["xchg"] is True
+        q = ar_norm.stats_qkv_kernel_args(armed, rows, hidden, 2688, 64, 512)
+        assert q is not None and q["xchg"] is True
+
+    # Verify body_stats_qkv forwards qkv_overlap=True on e4m3, False on e4m3rs.
+    seen = []
+    monkeypatch.setattr(
+        rh,
+        "all_reduce_add_norm_proj",
+        lambda x, res, g, w, s, rank, **kw: seen.append(kw) or (x[:, :2688], res),
+    )
+    _, _, _, body_qkv = ar_norm._op_bodies(
+        armed, hidden, 1e-6, 64, 512, qkv_plan="64-448", qkv_rows=(64, 448)
+    )
+    dummy_x = np.zeros((96, hidden), dtype=np.float32)
+    dummy_w = np.zeros((hidden, 2688), dtype=np.float32)
+    body_qkv(dummy_x, dummy_x, None, None, dummy_w, None)
+    assert len(seen) == 1
+    assert seen[0]["xchg"] is True and seen[0]["qkv_overlap"] is True
+
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_WIRE", "e4m3rs")
+    body_qkv(dummy_x, dummy_x, None, None, dummy_w, None)
+    assert len(seen) == 2
+    assert seen[1]["xchg"] is True and seen[1]["qkv_overlap"] is False

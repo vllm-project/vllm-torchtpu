@@ -91,7 +91,10 @@ def rh_epilogue_args(
         rows, hidden, k_in, args["mode"], args["q_group_min_rows"]
     ):
         return None
-    vmem = rh.q_vmem_bytes(rows, hidden, args["mode"] == "e4m3", "stats", k_in)
+    xchg = bool(args.get("xchg", False))
+    vmem = rh.q_vmem_bytes(
+        rows, hidden, args["mode"] == "e4m3", "stats", k_in, xchg=xchg
+    )
     cap = _PROJ_VMEM_LIMIT if k_in else pallas_all_reduce.RH_EXT_VMEM_BYTES
     if vmem + (4 << 20) > cap:
         return None

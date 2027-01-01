@@ -165,10 +165,11 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
                                rh_mode, rows, hidden)
             # Its own range (up to the kernel's VMEM cap), independent of the
             # flat kernel's byte cap.
+            q_min = _rh_q_group_min_rows()
             xchg, parts = rh_transport(rows, hidden, rh_parts, rh_mode)
             out = rh_ar.all_reduce(x, rank, rh_tab, rh_mode, parts,
                                    estimate or rh_estimate,
-                                   RH_Q_GROUP_MIN_ROWS, xchg)
+                                   q_min, xchg)
         elif 0 < kernel.view_bytes(rows, hidden, n) <= max_bytes:
             if hier:
                 out = hier_ar.all_reduce(x, rank, hier_tab, direct_rows, hier_mode)
@@ -212,13 +213,20 @@ def rh_plan(hidden: int) -> tuple[tuple[int, int, bool, int], ...]:
 
 def rh_transport(rows: int, hidden: int, parts: int,
                  mode: str = "bf16") -> tuple[bool, int]:
-    """(xchg, parts) of the RH kernel's call of [rows, hidden] in ``mode``: the
-    plan's (`rh_plan`) for a bf16 / f32 call (and payload-mode rows that fall
-    back to bf16 because `q_supported` is false); rows outside it, and
-    payload-mode rows that take the quantized kernel, run the default transport
-    with ``parts`` (TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS)."""
-    if (mode in rh_ar.PAYLOAD_MODES
-            and rh_ar.q_supported(rows, RH_Q_GROUP_MIN_ROWS)):
+    """(xchg, parts) of the RH kernel's call of [rows, hidden] in ``mode``:
+    - bf16 / f32 (and payload-mode rows that fall back to bf16 because
+      `q_supported` is false): `rh_plan(hidden)` (or default transport with
+      ``parts``).
+    - float8_e4m3fn modes (`e4m3` / `e4m3rs`) on `q_supported` rows:
+      bidirectional third-level `xchg=True` (0-bit rank-symmetric `sym_deq_add`)
+      for `rows >= TPU_TP_PALLAS_ALL_REDUCE_RH_F8_XCHG_MIN_ROWS` (0 disables).
+    - int8 modes (`i8` / `i8rs`) on `q_supported` rows: default transport
+      (`False, parts`)."""
+    q_min = _rh_q_group_min_rows()
+    if mode in rh_ar.PAYLOAD_MODES and rh_ar.q_supported(rows, q_min):
+        if mode in rh_ar.F8_MODES:
+            f8_min = envs.TPU_TP_PALLAS_ALL_REDUCE_RH_F8_XCHG_MIN_ROWS
+            return (0 < f8_min <= rows), parts
         return False, parts
     return rh_ar.planned(rows, rh_plan(hidden)) or (False, parts)
 
@@ -283,30 +291,39 @@ def rh_selftest_bound(rh_mode: str) -> float:
     if rh_mode in rh_ar.F8_MODES:
         return 0.05
     return 0.03 if rh_mode in rh_ar.Q_MODES else 0.01
-# The int8 modes also take the decode buckets that are multiples of 32 but not
-# 64 rows from this many rows (288, 352, 480: 32-row scale groups), which ran
-# mode bf16 or qar_all_reduce; smaller ones (96) keep mode bf16.
+# Default minimum row count for 32-row scale groups (multiples of 32 that are
+# not multiples of 64); overridable via
+# TPU_TP_PALLAS_ALL_REDUCE_RH_Q_GROUP_MIN_ROWS (floored at 32).
 RH_Q_GROUP_MIN_ROWS = 128
+
+
+def _rh_q_group_min_rows() -> int:
+    """Effective 32-row scale group minimum:
+    TPU_TP_PALLAS_ALL_REDUCE_RH_Q_GROUP_MIN_ROWS (default `RH_Q_GROUP_MIN_ROWS`),
+    floored at 32."""
+    return max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_Q_GROUP_MIN_ROWS, 32)
 
 
 def rh_extended(rows: int, hidden: int, n: int, rh_min_rows: int, rh_max_rows: int,
                 rh_mode: str) -> bool:
     """Whether [rows, hidden] is within TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS:
-    modes i8 / i8rs (rows a multiple of 64, or of 32 from RH_Q_GROUP_MIN_ROWS)
+    payload modes (rows a multiple of 64, or of 32 from `_rh_q_group_min_rows()`)
     and bf16 (at most `_rh_bf16_cap` rows), VMEM within RH_EXT_VMEM_BYTES;
     it may be above the byte cap. Such buckets take the RH kernel before qar
     (TPU_TP_QAR_MIN_TOKENS). The e4m3 modes run mode bf16 on rows they do
     not tile (`rh_ar.all_reduce`), so those rows take bf16's range."""
     if not (0 < rh_min_rows <= rows and n == 8 and rh_ar.supported(rows, hidden)):
         return False
-    if rh_mode in rh_ar.F8_MODES and not rh_ar.q_supported(rows, RH_Q_GROUP_MIN_ROWS):
+    q_min = _rh_q_group_min_rows()
+    if rh_mode in rh_ar.F8_MODES and not rh_ar.q_supported(rows, q_min):
         rh_mode = "bf16"
     if rh_mode in rh_ar.PAYLOAD_MODES:
         q_ag = rh_mode in ("i8", "e4m3")
-        ok = rh_ar.q_supported(rows, RH_Q_GROUP_MIN_ROWS)
-        vmem = rh_ar.q_vmem_bytes(rows, hidden, q_ag)
+        ok = rh_ar.q_supported(rows, q_min)
+        xchg, _ = rh_transport(rows, hidden, 1, rh_mode)
+        vmem = rh_ar.q_vmem_bytes(rows, hidden, q_ag, xchg=xchg)
         total_ok = (
-            rh_ar.q_vmem_total_bytes(rows, hidden, 1, q_ag)
+            rh_ar.q_vmem_total_bytes(rows, hidden, 1, q_ag, xchg=xchg)
             <= rh_ar.Q_VMEM_TOTAL_BYTES
         )
     elif rh_mode == "bf16":
@@ -830,6 +847,92 @@ def _selftest(
     return failures
 
 
+def _rh_selftest_rows(
+    rh_first: int,
+    rh_min: int,
+    rh_mode: str,
+    hidden: int,
+    n: int,
+    max_bytes: int,
+    direct_rows: int,
+    hier_tab: np.ndarray | None,
+    hier_rows: int,
+    hier_min_rows: int,
+) -> tuple[int, int | None, int | None]:
+    """Select `(base_rows, q32_rows, xchg_rows)` for the RH arming self-test.
+
+    `rh_first` is the first row count `_body` gives to the RH kernel (past
+    `hier_takes`).
+    - `base_rows`: `rh_first` rounded up to a 64-row payload multiple when
+      quantized (falling back to `rh_first` if that exceeds `rh_applies`).
+    - `q32_rows`: smallest 32-row-group row count (odd multiple of 32)
+      `>= max(_rh_q_group_min_rows(), rh_first)` admitted by `rh_applies` and
+      not taken by `hier_takes`, or `None`.
+    - `xchg_rows`: for `F8_MODES` with `0 < RH_F8_XCHG_MIN_ROWS`, if neither
+      `base_rows`, `q32_rows`, nor the extended cap (`ext`) already exercises
+      `xchg=True`, the smallest `q_supported` row count that does, else `None`.
+    """
+    quantized = rh_mode in rh_ar.PAYLOAD_MODES
+    rh_max = _rh_max_rows(rh_mode)
+    base_rows = rh_first
+    if quantized:
+        step = 8 * rh_ar.QSCALE_ROWS
+        cand = -(-rh_first // step) * step
+        while hier_takes(
+            cand, hidden, n, max_bytes, direct_rows, hier_tab,
+            hier_rows, hier_min_rows,
+        ):
+            cand += step
+        if rh_applies(cand, hidden, n, rh_min, rh_max, rh_mode):
+            base_rows = cand
+    q_min = _rh_q_group_min_rows()
+    q32_rows: int | None = None
+    if quantized:
+        q32 = (max(q_min, rh_first) + 31) // 64 * 64 + 32
+        while hier_takes(
+            q32, hidden, n, max_bytes, direct_rows, hier_tab,
+            hier_rows, hier_min_rows,
+        ):
+            q32 += 64
+        if rh_applies(q32, hidden, n, rh_min, rh_max, rh_mode):
+            q32_rows = q32
+    xchg_rows: int | None = None
+    if rh_mode in rh_ar.F8_MODES:
+        f8_min = envs.TPU_TP_PALLAS_ALL_REDUCE_RH_F8_XCHG_MIN_ROWS
+        if f8_min > 0:
+            covered = [r for r in (base_rows, q32_rows) if r is not None]
+            ext = rh_max // 64 * 64
+            if (
+                ext > 0
+                and rh_extended(ext, hidden, n, rh_min, ext, rh_mode)
+                and not hier_takes(
+                    ext, hidden, n, max_bytes, direct_rows, hier_tab,
+                    hier_rows, hier_min_rows,
+                )
+            ):
+                covered.append(ext)
+            if not any(
+                rh_ar.q_supported(r, q_min)
+                and rh_transport(r, hidden, 1, rh_mode)[0]
+                for r in covered
+            ):
+                start = -(-max(f8_min, rh_first) // 32) * 32
+                cap = max(rh_max, kernel.MAX_VIEW_BYTES // max(hidden * 2, 1))
+                for cand in range(start, cap + 1, 32):
+                    if (
+                        rh_ar.q_supported(cand, q_min)
+                        and not hier_takes(
+                            cand, hidden, n, max_bytes, direct_rows, hier_tab,
+                            hier_rows, hier_min_rows,
+                        )
+                        and rh_applies(cand, hidden, n, rh_min, rh_max, rh_mode)
+                        and rh_transport(cand, hidden, 1, rh_mode)[0]
+                    ):
+                        xchg_rows = cand
+                        break
+    return base_rows, q32_rows, xchg_rows
+
+
 def _qar_selftest(op, rank, n: int, hidden: int, device, rows: int) -> dict:
     """One qar all-reduce of known partials: rel L2 against the exact sum and a
     digest of the bits (the caller requires every rank's digest to agree)."""
@@ -986,21 +1089,33 @@ def arm(hidden: int, device: torch.device) -> bool:
                 if not all(r["exact"] for r in seen):
                     raise RuntimeError(
                         f"tp_all_reduce_rh: self-test failed (exact): {seen}")
-            if quantized:  # a row count the int8 path takes
-                rh_rows = -(-rh_rows // (8 * rh_ar.QSCALE_ROWS)) * 8 * rh_ar.QSCALE_ROWS
+            rh_first = rh_rows
+            rh_rows, q32, xchg_rows = _rh_selftest_rows(
+                rh_first, rh_min, rh_mode, hidden, n, max_bytes, direct_rows,
+                hier_tab, hier_rows, envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS,
+            )
             seen = _gather(_qar_selftest(op, rank, n, hidden, device, rh_rows))
             bound = rh_selftest_bound(rh_mode)
             if len({r["digest"] for r in seen}) != 1 or max(r["rel"] for r in seen) >= bound:
                 raise RuntimeError(f"tp_all_reduce_rh: self-test failed: {seen}")
-            # The smallest 32-row-group row count the int8 gate admits (160 rows,
-            # not a served bucket): its own scale layout (rh_ar.qscale_rows).
-            q32 = (max(RH_Q_GROUP_MIN_ROWS, rh_rows) + 31) // 64 * 64 + 32
-            if quantized and rh_applies(q32, hidden, n, rh_rows):
-                seen = _gather(_qar_selftest(op, rank, n, hidden, device, q32))
-                if (len({r["digest"] for r in seen}) != 1
-                        or max(r["rel"] for r in seen) >= bound):
+            # The smallest 32-row-group row count the payload gate admits (e.g.
+            # 96 with RH_Q_GROUP_MIN_ROWS=96, or 160 with default 128): its own
+            # scale layout (rh_ar.qscale_rows).
+            q_min = _rh_q_group_min_rows()
+            if q32 is not None:
+                q32_seen = _gather(_qar_selftest(op, rank, n, hidden, device, q32))
+                if (len({r["digest"] for r in q32_seen}) != 1
+                        or max(r["rel"] for r in q32_seen) >= bound):
                     raise RuntimeError(
-                        f"tp_all_reduce_rh: 32-row-group self-test failed: {seen}")
+                        f"tp_all_reduce_rh: 32-row-group self-test failed: {q32_seen}")
+            if xchg_rows is not None:
+                xchg_seen = _gather(
+                    _qar_selftest(op, rank, n, hidden, device, xchg_rows)
+                )
+                if (len({r["digest"] for r in xchg_seen}) != 1
+                        or max(r["rel"] for r in xchg_seen) >= bound):
+                    raise RuntimeError(
+                        f"tp_all_reduce_rh: f8 xchg self-test failed: {xchg_seen}")
             logger.info(
                 "tp_all_reduce: recursive-halving kernel (mode %s, %d parts, plan %s)"
                 " on Pallas all-reduces of >= %d rows"
@@ -1016,15 +1131,23 @@ def arm(hidden: int, device: torch.device) -> bool:
                 ext = min(ext, _rh_bf16_cap()) // 8 * 8
             else:
                 ext = ext // 64 * 64
-            if ext > 0 and not rh_extended(ext, hidden, n, rh_rows, ext,
-                                           rh_mode):
+            hier_min = envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS
+            ext_ok = (
+                ext > 0
+                and rh_extended(ext, hidden, n, rh_min, ext, rh_mode)
+                and not hier_takes(
+                    ext, hidden, n, max_bytes, direct_rows, hier_tab,
+                    hier_rows, hier_min,
+                )
+            )
+            if ext > 0 and not ext_ok:
                 logger.warning(
                     "tp_all_reduce_rh: TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS=%d unused (needs"
                     " mode i8/i8rs/e4m3 on multiples of 64 (of 32 from %d) or bf16 up to %d"
                     " rows, VMEM <= %d B)",
-                    envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS, RH_Q_GROUP_MIN_ROWS,
+                    envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS, q_min,
                     _rh_bf16_cap(), RH_EXT_VMEM_BYTES)
-            elif ext > 0:
+            elif ext_ok:
                 seen = _gather(_qar_selftest(op, rank, n, hidden, device, ext))
                 ext_bound = rh_selftest_bound(rh_mode)
                 if (len({r["digest"] for r in seen}) != 1
@@ -1036,15 +1159,26 @@ def arm(hidden: int, device: torch.device) -> bool:
                     " at %d rows passed: rel %s", rh_mode, ext,
                     ext, [round(r["rel"], 5) for r in seen])
                 # The top 32-row-group bucket the dispatcher admits (e.g. 480).
-                q32 = (_rh_max_rows(rh_mode) - 32) // 64 * 64 + 32
-                if quantized and q32 >= RH_Q_GROUP_MIN_ROWS and rh_extended(
-                        q32, hidden, n, rh_rows, _rh_max_rows(rh_mode),
-                        rh_mode):
-                    seen = _gather(_qar_selftest(op, rank, n, hidden, device, q32))
-                    if (len({r["digest"] for r in seen}) != 1
-                            or max(r["rel"] for r in seen) >= ext_bound):
+                top_q32 = (_rh_max_rows(rh_mode) - 32) // 64 * 64 + 32
+                if (
+                    quantized
+                    and top_q32 >= q_min
+                    and rh_extended(
+                        top_q32, hidden, n, rh_min, _rh_max_rows(rh_mode),
+                        rh_mode,
+                    )
+                    and not hier_takes(
+                        top_q32, hidden, n, max_bytes, direct_rows, hier_tab,
+                        hier_rows, hier_min,
+                    )
+                ):
+                    top_seen = _gather(
+                        _qar_selftest(op, rank, n, hidden, device, top_q32)
+                    )
+                    if (len({r["digest"] for r in top_seen}) != 1
+                            or max(r["rel"] for r in top_seen) >= ext_bound):
                         raise RuntimeError(
-                            f"tp_all_reduce_rh: 32-row-group self-test failed: {seen}")
+                            f"tp_all_reduce_rh: 32-row-group self-test failed: {top_seen}")
     qar_min_rows = envs.TPU_TP_QAR_MIN_TOKENS
     if qar_min_rows > 0:
         op_args = (mesh, max_bytes, direct_rows, _qdq_min_rows(), qar_min_rows,
@@ -1535,11 +1669,12 @@ def draft_reduce_body(armed: _Armed):
 
 
 def rh_args(armed: _Armed, rows: int, hidden: int) -> dict | None:
-    """The RH kernel's arguments (tab, mode, parts, q_group_min_rows) when the
-    armed op's body reduces [rows, hidden] with it (`_body`'s routing: not
-    qar, not qdq), else None: for kernels that run that same all-reduce with
-    an epilogue (models/minimax_m3/ar_norm.py). The int8 modes take only
-    `rh_ar.q_supported` rows; other rows run mode bf16 (`rh_ar.all_reduce`)."""
+    """The RH kernel's arguments (`tab`, `mode`, `parts`, `q_group_min_rows`,
+    and optional `xchg=True`) when the armed op's body reduces [rows, hidden]
+    with it (`_body`'s routing: not qar, not qdq), else None: for kernels that
+    run that same all-reduce with an epilogue (models/minimax_m3/ar_norm.py).
+    The payload modes take only `rh_ar.q_supported` rows; other rows run mode
+    bf16 (`rh_ar.all_reduce`)."""
     mesh, max_bytes, direct, qdq_min_rows, qar_min_rows, hier_tab, rh_tab = armed.op_args
     mode = target_rh_mode()
     if rh_tab is None or 0 < qdq_min_rows <= rows:
@@ -1555,9 +1690,18 @@ def rh_args(armed: _Armed, rows: int, hidden: int) -> dict | None:
         return None
     if not rh_applies(rows, hidden, n, rh_min, rh_max, mode):
         return None
-    return {"tab": rh_tab, "mode": mode,
-            "parts": max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS, 1),
-            "q_group_min_rows": RH_Q_GROUP_MIN_ROWS}
+    q_min = _rh_q_group_min_rows()
+    base_parts = max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS, 1)
+    xchg, parts = rh_transport(rows, hidden, base_parts, mode)
+    out = {
+        "tab": rh_tab,
+        "mode": mode,
+        "parts": parts,
+        "q_group_min_rows": q_min,
+    }
+    if xchg:
+        out["xchg"] = True
+    return out
 
 
 def armed_for(ranks) -> _Armed | None:

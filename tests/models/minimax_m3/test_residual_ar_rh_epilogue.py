@@ -245,6 +245,35 @@ def test_epilogue_rows_all2(monkeypatch):
     assert not any(takes(r) for r in (64, 256))
 
 
+def test_epilogue_q_group_96_and_f8_xchg(monkeypatch):
+    """RH_Q_GROUP_MIN_ROWS=96 + RH_F8_XCHG_MIN_ROWS=64 admits M=96 with xchg=True
+    and accounts for xchg scratch in VMEM checks."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.models.minimax_m3 import residual_ar
+
+    _all2_env(monkeypatch)
+    monkeypatch.setattr(envs, "TPU_TP_PALLAS_ALL_REDUCE_RH_Q_GROUP_MIN_ROWS", 96)
+    monkeypatch.setattr(envs, "TPU_TP_PALLAS_ALL_REDUCE_RH_F8_XCHG_MIN_ROWS", 64)
+    armed = _armed(_tab())
+    h, k_in = 6144, 384
+    args_96 = residual_ar.rh_epilogue_args(armed, 96, h, 64, 512, k_in)
+    assert args_96 is not None
+    assert args_96["mode"] == "e4m3"
+    assert args_96["q_group_min_rows"] == 96
+    assert args_96.get("xchg") is True
+
+    # VMEM boundary check: xchg=True uses less VMEM than xchg=False on e4m3
+    # (2 ag slots vs 4); tightening _PROJ_VMEM_LIMIT between the two must admit
+    # xchg=True and reject xchg=False.
+    v_x = rh.q_vmem_bytes(96, h, True, "stats", k_in, xchg=True) + (4 << 20)
+    v_no = rh.q_vmem_bytes(96, h, True, "stats", k_in, xchg=False) + (4 << 20)
+    assert v_x < v_no
+    monkeypatch.setattr(residual_ar, "_PROJ_VMEM_LIMIT", v_x)
+    assert residual_ar.rh_epilogue_args(armed, 96, h, 64, 512, k_in) is not None
+    monkeypatch.setattr(envs, "TPU_TP_PALLAS_ALL_REDUCE_RH_F8_XCHG_MIN_ROWS", 0)
+    assert residual_ar.rh_epilogue_args(armed, 96, h, 64, 512, k_in) is None
+
+
 def test_ops_construct_with_epilogue(monkeypatch):
     """jax_op smoke: the op pairs with the epilogue (and prologue) build."""
     from vllm_torchtpu import envs

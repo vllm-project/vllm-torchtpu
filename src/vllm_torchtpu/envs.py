@@ -108,6 +108,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_AR_NORM_QKV: bool = True
     TPU_MINIMAX_M3_AR_NORM_QKV_MIN_ROWS: int = 256
     TPU_MINIMAX_M3_AR_NORM_QKV_MAX_ROWS: int = 320
+    TPU_MINIMAX_M3_AR_NORM_QKV_OVERLAP: bool = False
     TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM: bool = False
     TPU_MINIMAX_M3_FP8_SPLIT_VMEM_LINEARS: str = ""
     TPU_MINIMAX_M3_FP8_SPLIT_SKIP_LINEARS: str = ""
@@ -200,6 +201,8 @@ if TYPE_CHECKING:
     TPU_TP_PALLAS_ALL_REDUCE_RH_PLAN: str = ""
     TPU_TP_PALLAS_ALL_REDUCE_RH_BF16_ROWS: int = 0
     TPU_TP_PALLAS_ALL_REDUCE_RH_WIRE: str = "bf16"
+    TPU_TP_PALLAS_ALL_REDUCE_RH_Q_GROUP_MIN_ROWS: int = 128
+    TPU_TP_PALLAS_ALL_REDUCE_RH_F8_XCHG_MIN_ROWS: int = 0
     TPU_MOE_TC_COMBINE: bool = False
     TPU_MOE_PAIR_COMBINE: bool = False
     TPU_MOE_DUAL_LAYOUT_MAX_TOKENS: int = 0
@@ -1302,6 +1305,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MINIMAX_M3_AR_NORM_QKV_MAX_ROWS": env_int(
         "TPU_MINIMAX_M3_AR_NORM_QKV_MAX_ROWS", 320
     ),
+    # Overlap each chunk's QKV projection with the next chunk's all-gather
+    # remote DMA inside `tp_all_reduce_rh._call_q`'s stats_qkv epilogue
+    # (requires full-payload all-gather mode such as e4m3). Default off.
+    "TPU_MINIMAX_M3_AR_NORM_QKV_OVERLAP": env_bool(
+        "TPU_MINIMAX_M3_AR_NORM_QKV_OVERLAP", default=False
+    ),
     # The split-e4m3 qkv projection's dot as a Pallas kernel that reads the
     # weight from VMEM (models/minimax_m3/kernels/e4m3_dot.py) when operands
     # and weight fit a 32 MiB VMEM limit (the TP8 weight is 9 MiB). XLA then
@@ -1999,6 +2008,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # AR + norm kernels keep the unfused math. "bf16" (default): off.
     "TPU_TP_PALLAS_ALL_REDUCE_RH_WIRE": env_with_choices(
         "TPU_TP_PALLAS_ALL_REDUCE_RH_WIRE", "bf16", ["bf16", "e4m3", "e4m3rs"]
+    ),
+    # Minimum row count from which payload-mode RH all-reduces accept multiples
+    # of 32 that are not multiples of 64 (32-row scale groups, e.g. 96 when set
+    # to 96; default 128 keeps 96 on mode bf16). Floored at 32.
+    "TPU_TP_PALLAS_ALL_REDUCE_RH_Q_GROUP_MIN_ROWS": env_nonnegative_int(
+        "TPU_TP_PALLAS_ALL_REDUCE_RH_Q_GROUP_MIN_ROWS", 128
+    ),
+    # Minimum row count from which float8_e4m3fn RH modes (e4m3 / e4m3rs) use
+    # bidirectional third-level exchange (`xchg=True`, rank-symmetric
+    # `sym_deq_add`). 0 (default): off; strictly unused by int8 modes.
+    "TPU_TP_PALLAS_ALL_REDUCE_RH_F8_XCHG_MIN_ROWS": env_nonnegative_int(
+        "TPU_TP_PALLAS_ALL_REDUCE_RH_F8_XCHG_MIN_ROWS", 0
     ),
     # Expert-parallel MoE combine of large batches on the TensorCore
     # (kernels/megablox/tc_combine.py) instead of the SparseCore

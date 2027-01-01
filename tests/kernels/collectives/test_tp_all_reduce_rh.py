@@ -805,7 +805,10 @@ def test_rh_int8_add_stats_refuses_other_rows():
 @pytest.mark.parametrize("kind,rows", [("flat", 96), ("f32", 16), ("bf16", 16), ("i8", 64),
                                        ("i8rs", 64), ("i8_norm", 64), ("i8_stats", 64),
                                        ("i8_proj", 64), ("i8_stats_proj", 64),
-                                       ("e4m3_norm", 64), ("e4m3_stats_proj", 64)])
+                                       ("e4m3_norm", 64), ("e4m3_stats_proj", 64),
+                                       ("e4m3_xchg", 96), ("e4m3rs_xchg", 96),
+                                       ("e4m3_norm_xchg", 96),
+                                       ("e4m3_stats_proj_ol_xchg", 96)])
 def test_no_races(monkeypatch, kind, rows):
     """Interpret-mode race detection over the 8 cores' DMAs and buffers."""
     if len(jax.devices()) < N:
@@ -825,26 +828,34 @@ def test_no_races(monkeypatch, kind, rows):
         parts = _random_parts(rows, H, seed=2)
         if kind == "flat":
             out = _run_flat(parts, 0)
-        elif kind in ("i8_stats_proj", "e4m3_stats_proj"):
+        elif kind in ("i8_stats_proj", "e4m3_stats_proj", "e4m3_stats_proj_ol_xchg"):
             tab = rh.layout_table(_devices(ORDERS[1]))
             res = jnp.ones((rows, H), jnp.bfloat16)
             g = jnp.ones((H,), jnp.float32)
-            n_out = 384 if kind == "e4m3_stats_proj" else 256
-            mode = "e4m3" if kind == "e4m3_stats_proj" else "i8"
+            n_out = 384 if kind != "i8_stats_proj" else 256
+            mode = "i8" if kind == "i8_stats_proj" else "e4m3"
+            use_ol_x = kind == "e4m3_stats_proj_ol_xchg"
             wq = jnp.ones((H, n_out), jnp.float8_e4m3fn)
             sq = jnp.ones((n_out,), jnp.bfloat16)
             fn = _shard(lambda x, r: rh.all_reduce_add_norm_proj(
-                x, res, g, wq, sq, r, tab, 1e-6, mode, 2)[0], 2)
+                x, res, g, wq, sq, r, tab, 1e-6, mode, 2,
+                q_group_min_rows=96 if use_ol_x else None,
+                xchg=use_ol_x, qkv_overlap=use_ol_x)[0], 2)
             out = np.asarray(fn(jnp.asarray(parts.reshape(N * rows, -1), jnp.bfloat16),
                                 _ranks()).astype(jnp.float32))
-        elif kind == "e4m3_norm":
+        elif kind in ("e4m3_norm", "e4m3_norm_xchg"):
             tab = rh.layout_table(_devices(ORDERS[1]))
             res = jnp.ones((rows, H), jnp.bfloat16)
             w = jnp.ones((H,), jnp.float32)
+            use_x = kind == "e4m3_norm_xchg"
             fn = _shard(lambda x, r: rh.all_reduce_add_norm(
-                x, res, w, r, tab, 1e-6, "e4m3", 2)[1], 2)
+                x, res, w, r, tab, 1e-6, "e4m3", 2,
+                q_group_min_rows=96 if use_x else None, xchg=use_x)[1], 2)
             out = np.asarray(fn(jnp.asarray(parts.reshape(N * rows, -1), jnp.bfloat16),
                                 _ranks()).astype(jnp.float32))
+        elif kind in ("e4m3_xchg", "e4m3rs_xchg"):
+            mode = "e4m3" if kind == "e4m3_xchg" else "e4m3rs"
+            out = _run_rh(parts, ORDERS[1], mode, 2, q_group_min_rows=96, xchg=True)
         elif kind == "i8_proj":
             tab = rh.layout_table(_devices(ORDERS[1]))
             a, wo, so = _proj_operands(rows, 256, 3)
@@ -1366,3 +1377,309 @@ def test_rh_wire_routing(monkeypatch, rows, want, want_xc, want_parts):
                      rh_mode="e4m3", rh_parts=2, rh_max_rows=par._rh_max_rows("e4m3"))
     body(np.zeros((rows, H), np.float32), None)
     assert calls == [(want, "e4m3" if want == "rh" else None, want_xc, want_parts)]
+
+
+@pytest.mark.parametrize("mode", rh.F8_MODES)
+@pytest.mark.parametrize("order", ORDERS)
+@pytest.mark.parametrize("rows", [64, 96, 128])
+def test_rh_e4m3_xchg_rank_identical_and_accurate(interpret, mode, order, rows):
+    """e4m3 / e4m3rs with bidirectional third-level xchg=True produces 0-bit
+    identical outputs across all 8 ranks (sym_deq_add) and stays well within
+    the arming precision bound, including M=96 with q_group_min_rows=96."""
+    par = pytest.importorskip("vllm_torchtpu.distributed.pallas_all_reduce")
+    parts = np.array(_random_parts(rows, H, seed=rows + 41))
+    parts[:, :32, :128] *= 16.0
+    got = _run_rh(parts, order, mode, 2, q_group_min_rows=96, xchg=True)
+    assert np.isfinite(got).all()
+    for i in range(1, N):
+        np.testing.assert_array_equal(got[i], got[0])
+    exact = parts.astype(np.float64).sum(0)
+    rel = np.linalg.norm(got[0] - exact) / np.linalg.norm(exact)
+    assert rel < par.rh_selftest_bound(mode), (mode, rows, rel)
+
+
+def test_rh_e4m3_xchg_epilogues(interpret):
+    """e4m3 xchg=True works across all epilogues at M=96 (q_group_min_rows=96),
+    including balanced=False, and matches unfused all_reduce(..., xchg=True)
+    bits for residual r and independent mathematical references for
+    inv/norm/o_proj."""
+    rows, k_in, eps = 96, 256, 1e-6
+    order = ORDERS[1]
+    tab = rh.layout_table(_devices(order))
+    parts = _random_parts(rows, H, seed=96)
+    rng = np.random.default_rng(77)
+    res_np = rng.standard_normal((rows, H)).astype(np.float32)
+    w_np = (1.0 + 0.1 * rng.standard_normal((H,))).astype(np.float32)
+    res = jnp.asarray(res_np, jnp.bfloat16)
+    w = jnp.asarray(w_np, jnp.float32)
+    x_all = jnp.asarray(parts.reshape(N * rows, H), jnp.bfloat16)
+
+    # Also verify balanced=False layout with e4m3 xchg=True at M=96.
+    y_unbal = _run_rh(
+        parts, order, "e4m3", 2, balanced=False, q_group_min_rows=96, xchg=True
+    )
+    assert np.isfinite(y_unbal).all()
+    for i in range(1, N):
+        np.testing.assert_array_equal(y_unbal[i], y_unbal[0])
+    exact = parts.astype(np.float64).sum(0)
+    assert np.linalg.norm(y_unbal[0] - exact) / np.linalg.norm(exact) < 0.05
+
+    y_x = _run_rh(parts, order, "e4m3", 2, q_group_min_rows=96, xchg=True)
+    y_x_bf16 = jnp.asarray(y_x[0], jnp.bfloat16)
+    rn_ref_j, rr_ref_j = _add_norm_ref(y_x_bf16, res, w, eps)
+    want_r = np.asarray(rr_ref_j.astype(jnp.float32))
+    want_n = np.asarray(rn_ref_j.astype(jnp.float32))
+    want_inv = np.asarray(
+        lax.rsqrt(jnp.mean(rr_ref_j.astype(jnp.float32) ** 2, -1) + eps)
+    )
+
+    fn_stats = _shard(
+        lambda x, r: rh.all_reduce_add_stats(
+            x, res, r, tab, eps, "e4m3", 2, q_group_min_rows=96, xchg=True
+        ),
+        2,
+    )
+    st_r, st_inv = fn_stats(x_all, _ranks())
+    st_r = np.asarray(st_r.astype(jnp.float32)).reshape(N, rows, H)
+    st_inv = np.asarray(st_inv.astype(jnp.float32)).reshape(N, rows)
+    for i in range(N):
+        np.testing.assert_array_equal(st_r[i], want_r)
+        np.testing.assert_allclose(st_inv[i], want_inv, rtol=1e-5)
+
+    fn_norm = _shard(
+        lambda x, r: rh.all_reduce_add_norm(
+            x, res, w, r, tab, eps, "e4m3", 2, q_group_min_rows=96, xchg=True
+        ),
+        2,
+    )
+    n_out_arr, n_r = fn_norm(x_all, _ranks())
+    n_r = np.asarray(n_r.astype(jnp.float32)).reshape(N, rows, H)
+    n_out_arr = np.asarray(n_out_arr.astype(jnp.float32)).reshape(N, rows, H)
+    ulp_n = np.maximum(np.abs(want_n), 2.0**-100) * 2.0**-7
+    for i in range(N):
+        np.testing.assert_array_equal(n_r[i], want_r)
+        assert np.all(np.abs(n_out_arr[i] - want_n) <= ulp_n)
+
+    # o_proj prologue (norm + stats) with xchg=True matches unfused _widen_ref
+    # fed into all_reduce_add_norm / all_reduce_add_stats bit-for-bit per rank,
+    # and residuals are 0-bit identical across all ranks.
+    a, wo, so = _proj_operands(rows, k_in, seed=19)
+    fn_po = _shard(
+        lambda a_, wo_, so_, r: (
+            *rh.all_reduce_proj_add_norm(
+                a_, wo_, so_, res, w, r, tab, eps, "e4m3", 2,
+                q_group_min_rows=96, xchg=True,
+            ),
+            *rh.all_reduce_add_norm(
+                _widen_ref(a_, wo_, so_), res, w, r, tab, eps, "e4m3", 2,
+                q_group_min_rows=96, xchg=True,
+            ),
+        ),
+        4,
+    )
+    po_n, po_r, po_n_ref, po_r_ref = (
+        np.asarray(v.astype(jnp.float32)).reshape(N, rows, H)
+        for v in fn_po(a, wo, so, _ranks())
+    )
+    np.testing.assert_array_equal(po_r, po_r_ref)
+    np.testing.assert_array_equal(po_n, po_n_ref)
+    for i in range(1, N):
+        np.testing.assert_array_equal(po_r[i], po_r[0])
+
+    fn_ps = _shard(
+        lambda a_, wo_, so_, r: (
+            *rh.all_reduce_proj_add_stats(
+                a_, wo_, so_, res, r, tab, eps, "e4m3", 2,
+                q_group_min_rows=96, xchg=True,
+            ),
+            *rh.all_reduce_add_stats(
+                _widen_ref(a_, wo_, so_), res, r, tab, eps, "e4m3", 2,
+                q_group_min_rows=96, xchg=True,
+            ),
+        ),
+        4,
+    )
+    ps_r, ps_inv, ps_r_ref, ps_inv_ref = (
+        np.asarray(v.astype(jnp.float32)) for v in fn_ps(a, wo, so, _ranks())
+    )
+    np.testing.assert_array_equal(ps_r, ps_r_ref)
+    np.testing.assert_array_equal(ps_inv, ps_inv_ref)
+    ps_r = ps_r.reshape(N, rows, H)
+    for i in range(N):
+        np.testing.assert_array_equal(ps_r[i], po_r[0])
+
+    # stats_qkv with qkv_overlap=True (both xchg=True and xchg=False) is tested
+    # in `test_rh_e4m3_qkv_overlap` below.
+
+
+def test_rh_e4m3_qkv_overlap(interpret):
+    """stats_qkv with qkv_overlap=True (both xchg=True and xchg=False) at M=96
+    matches non-overlapped stats_qkv and the independent projection formula."""
+    rows, n_out, eps = 96, 384, 1e-6
+    order = ORDERS[1]
+    tab = rh.layout_table(_devices(order))
+    parts = _random_parts(rows, H, seed=96)
+    rng = np.random.default_rng(77)
+    res = jnp.asarray(rng.standard_normal((rows, H)).astype(np.float32), jnp.bfloat16)
+    w = jnp.asarray((1.0 + 0.1 * rng.standard_normal((H,))).astype(np.float32), jnp.float32)
+    x_all = jnp.asarray(parts.reshape(N * rows, H), jnp.bfloat16)
+    wq = jnp.asarray(rng.standard_normal((H, n_out)) * 0.25, jnp.float8_e4m3fn)
+    sq = jnp.asarray(2.0 ** rng.integers(-2, 2, size=(n_out,)), jnp.bfloat16)
+
+    y_x = _run_rh(parts, order, "e4m3", 2, q_group_min_rows=96, xchg=True)
+    _, rr_ref_j = _add_norm_ref(jnp.asarray(y_x[0], jnp.bfloat16), res, w, eps)
+    want_r = np.asarray(rr_ref_j.astype(jnp.float32))
+    want_inv = lax.rsqrt(jnp.mean(rr_ref_j.astype(jnp.float32) ** 2, -1) + eps)
+    w16 = wq.astype(jnp.bfloat16)
+    xg = (rr_ref_j.astype(jnp.float32) * w).astype(jnp.bfloat16)
+    own_q_x = np.asarray(
+        (
+            (
+                jnp.dot(xg, w16, preferred_element_type=jnp.float32)
+                * want_inv[:, None]
+            ).astype(jnp.bfloat16)
+            * sq
+        ).astype(jnp.float32)
+    )
+    for xc in (True, False):
+        fn_q_base = _shard(
+            lambda x, r, _xc=xc: rh.all_reduce_add_norm_proj(
+                x, res, w, wq, sq, r, tab, eps, "e4m3", 2,
+                q_group_min_rows=96, xchg=_xc, qkv_overlap=False,
+            ),
+            2,
+        )
+        fn_q_ol = _shard(
+            lambda x, r, _xc=xc: rh.all_reduce_add_norm_proj(
+                x, res, w, wq, sq, r, tab, eps, "e4m3", 2,
+                q_group_min_rows=96, xchg=_xc, qkv_overlap=True,
+            ),
+            2,
+        )
+        qb, rb_out = fn_q_base(x_all, _ranks())
+        qo, ro_out = fn_q_ol(x_all, _ranks())
+        qb = np.asarray(qb.astype(jnp.float32)).reshape(N, rows, n_out)
+        qo = np.asarray(qo.astype(jnp.float32)).reshape(N, rows, n_out)
+        rb_out = np.asarray(rb_out.astype(jnp.float32)).reshape(N, rows, H)
+        ro_out = np.asarray(ro_out.astype(jnp.float32)).reshape(N, rows, H)
+        scale = float(np.max(np.abs(qb[0]))) or 1.0
+        for i in range(N):
+            np.testing.assert_array_equal(rb_out[i], rb_out[0])
+            np.testing.assert_array_equal(ro_out[i], rb_out[0])
+            assert float(np.max(np.abs(qo[i] - qb[i]))) <= 2**-6 * scale
+            if xc:
+                np.testing.assert_array_equal(rb_out[i], want_r)
+                assert float(np.max(np.abs(qb[i] - own_q_x))) <= 2**-5 * scale
+                assert float(np.max(np.abs(qo[i] - own_q_x))) <= 2**-5 * scale
+
+
+def test_rh_e4m3_xchg_and_qkv_overlap_guards():
+    """Fail-fast validation guards on payload xchg and qkv_overlap."""
+    with pytest.raises(ValueError, match="wire='e4m3'"):
+        rh._call_q(64, H, 1, True, wire="i8", xchg=True)
+    with pytest.raises(ValueError, match="qkv_overlap"):
+        rh._call_q(
+            64, H, 1, False, "stats", 1e-6, q_cols=256, wire="e4m3", qkv_overlap=True
+        )
+    with pytest.raises(ValueError, match="qkv_overlap"):
+        rh._call_q(64, H, 1, True, "stats", 1e-6, wire="e4m3", qkv_overlap=True)
+
+
+def test_rh_q_group_and_f8_xchg_env_knobs(monkeypatch):
+    """TPU_TP_PALLAS_ALL_REDUCE_RH_Q_GROUP_MIN_ROWS and
+    TPU_TP_PALLAS_ALL_REDUCE_RH_F8_XCHG_MIN_ROWS route e4m3/e4m3rs cleanly,
+    account for e4m3/e4m3rs xchg VMEM, reject negative values, keep int8 modes
+    strictly non-xchg, and drive `_rh_selftest_rows` to cover M=96 and xchg."""
+    import math
+
+    par = pytest.importorskip("vllm_torchtpu.distributed.pallas_all_reduce")
+    monkeypatch.delenv("TPU_TP_PALLAS_ALL_REDUCE_RH_PLAN", raising=False)
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_Q_GROUP_MIN_ROWS", "96")
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_F8_XCHG_MIN_ROWS", "64")
+    assert par._rh_q_group_min_rows() == 96
+    # e4m3 / e4m3rs: M=64, 96, 128 all take q_supported + xchg=True.
+    for mode in rh.F8_MODES:
+        assert par.rh_transport(64, H, 2, mode) == (True, 2)
+        assert par.rh_transport(96, H, 2, mode) == (True, 2)
+        assert par.rh_transport(128, H, 2, mode) == (True, 2)
+        # VMEM accounting matches actual _q_scratch bytes for both e4m3 and e4m3rs.
+        q_ag = mode == "e4m3"
+        for rows in (64, 96, 512):
+            parts = rh.parts_for(H // 8, 2)
+            shapes = rh._q_scratch(
+                rows, H, parts, q_ag, None, 0, 0, "e4m3", xchg=True
+            )
+            padded_scratch = sum(
+                math.prod(s.shape[:-2])
+                * (-(-s.shape[-2] // 8) * 8)
+                * s.shape[-1]
+                * jnp.dtype(s.dtype).itemsize
+                for s in shapes
+                if s.memory_space == pltpu.VMEM
+            )
+            vmem = rh.q_vmem_bytes(rows, H, q_ag, parts=2, xchg=True)
+            assert vmem == padded_scratch + 2 * rows * H * 2
+            assert par.rh_extended(rows, H, N, 64, 512, mode)
+    # Threshold enforcement: raising F8_XCHG_MIN_ROWS to 128 disables xchg on 64 & 96.
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_F8_XCHG_MIN_ROWS", "128")
+    assert par.rh_transport(64, H, 2, "e4m3") == (False, 2)
+    assert par.rh_transport(96, H, 2, "e4m3") == (False, 2)
+    assert par.rh_transport(128, H, 2, "e4m3") == (True, 2)
+    # int8 modes strictly never use xchg on q_supported rows.
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_F8_XCHG_MIN_ROWS", "64")
+    for mode in rh.Q_MODES:
+        assert par.rh_transport(64, H, 2, mode) == (False, 2)
+        assert par.rh_transport(96, H, 2, mode) == (False, 2)
+        assert par.rh_transport(128, H, 2, mode) == (False, 2)
+    # Floor at 32 and reject negative values.
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_Q_GROUP_MIN_ROWS", "8")
+    assert par._rh_q_group_min_rows() == 32
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_Q_GROUP_MIN_ROWS", "-1")
+    with pytest.raises(ValueError):
+        par.envs.TPU_TP_PALLAS_ALL_REDUCE_RH_Q_GROUP_MIN_ROWS  # noqa: B018
+
+    # _rh_selftest_rows covers M=96 when HIER_ROWS=64 + Q_GROUP_MIN_ROWS=96,
+    # M=32 when RH_MIN=32 + Q_GROUP_MIN_ROWS=32, and xchg fallback when
+    # base_rows/q32_rows/ext do not exercise xchg=True.
+    hier_tab = hier.layout_table(_devices(range(N)))
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_Q_GROUP_MIN_ROWS", "96")
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_F8_XCHG_MIN_ROWS", "64")
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS", "512")
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_BF16_ROWS", "512")
+    assert par._rh_selftest_rows(
+        72, 64, "e4m3", H, N, 786432, 16, hier_tab, 64, 32
+    ) == (128, 96, None)
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_Q_GROUP_MIN_ROWS", "32")
+    assert par._rh_selftest_rows(
+        32, 32, "e4m3", H, N, 786432, 16, None, 0, 0
+    ) == (64, 32, None)
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_Q_GROUP_MIN_ROWS", "128")
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_F8_XCHG_MIN_ROWS", "192")
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS", "0")
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_BF16_ROWS", "0")
+    assert par._rh_selftest_rows(
+        72, 64, "e4m3", H, N, 786432, 16, hier_tab, 64, 32
+    ) == (128, 160, 192)
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_F8_XCHG_MIN_ROWS", "256")
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS", "512")
+    assert par._rh_selftest_rows(
+        72, 64, "e4m3", H, N, 786432, 16, hier_tab, 64, 32
+    ) == (128, 160, None)
+    # When hier_min_rows > rh_min: base_rows advances past hier_takes, and ext
+    # captured by hier_takes does not suppress xchg_rows fallback.
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_Q_GROUP_MIN_ROWS", "512")
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_F8_XCHG_MIN_ROWS", "0")
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS", "0")
+    assert par._rh_selftest_rows(
+        32, 32, "e4m3", H, N, 4 << 20, 16, hier_tab, 64, 64
+    ) == (128, None, None)
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_Q_GROUP_MIN_ROWS", "128")
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_F8_XCHG_MIN_ROWS", "128")
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS", "256")
+    assert par._rh_selftest_rows(
+        64, 64, "e4m3", 8192, N, 4 << 20, 16, hier_tab, 256, 160
+    ) == (64, None, 128)
+    # VMEM accounting: xchg=True drops s3_keep and shrinks ag slots from 4 to 2.
+    assert rh.q_vmem_bytes(128, H, True, "norm", xchg=True) < rh.q_vmem_bytes(
+        128, H, True, "norm", xchg=False
+    )

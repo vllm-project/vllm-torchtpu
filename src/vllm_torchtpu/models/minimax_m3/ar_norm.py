@@ -102,8 +102,9 @@ def kernel_args(
     if args is None or args["mode"] not in rh.PAYLOAD_MODES:
         return None
     mode = args["mode"]
+    xchg = bool(args.get("xchg", False))
     if rh.q_supported(rows, args["q_group_min_rows"]):
-        vmem = rh.q_vmem_bytes(rows, hidden, rh._q_ag(mode), op)
+        vmem = rh.q_vmem_bytes(rows, hidden, rh._q_ag(mode), op, xchg=xchg)
     elif op == "stats":
         return None
     else:
@@ -128,7 +129,10 @@ def proj_kernel_args(
         rows, hidden, k_in, args["mode"], args["q_group_min_rows"]
     ):
         return None
-    vmem = rh.q_vmem_bytes(rows, hidden, rh._q_ag(args["mode"]), "norm", k_in)
+    xchg = bool(args.get("xchg", False))
+    vmem = rh.q_vmem_bytes(
+        rows, hidden, rh._q_ag(args["mode"]), "norm", k_in, xchg=xchg
+    )
     if vmem + (4 << 20) > pallas_all_reduce.RH_EXT_VMEM_BYTES:
         return None
     return args
@@ -146,11 +150,13 @@ def stats_qkv_kernel_args(
         rows, hidden, n, args["mode"], args["q_group_min_rows"]
     ):
         return None
+    xchg = bool(args.get("xchg", False))
     q_args = (rows, hidden, args["parts"], rh._q_ag(args["mode"]), "stats", 0, n)
     wire = rh._wire(args["mode"])
     if (
-        rh.q_limit_bytes(*q_args, wire) > pallas_all_reduce.RH_EXT_VMEM_BYTES
-        or rh.q_vmem_total_bytes(*q_args, wire) > rh.Q_VMEM_TOTAL_BYTES
+        rh.q_limit_bytes(*q_args, wire, xchg=xchg)
+        > pallas_all_reduce.RH_EXT_VMEM_BYTES
+        or rh.q_vmem_total_bytes(*q_args, wire, xchg=xchg) > rh.Q_VMEM_TOTAL_BYTES
     ):
         return None
     return args
@@ -226,8 +232,21 @@ def _op_bodies(
         ):
             args = stats_qkv_kernel_args(armed, rows, hidden, w.shape[1], lo, hi)
         if args is not None:
+            qkv_overlap = bool(
+                envs.TPU_MINIMAX_M3_AR_NORM_QKV_OVERLAP
+                and rh._q_ag(args["mode"])
+            )
             return rh.all_reduce_add_norm_proj(
-                x, residual, weight, w, s, rank, eps=eps, estimate=estimate, **args
+                x,
+                residual,
+                weight,
+                w,
+                s,
+                rank,
+                eps=eps,
+                estimate=estimate,
+                qkv_overlap=qkv_overlap,
+                **args,
             )
         epilogues = all(
             kernel_args(armed, rows, hidden, lo, hi, op) is not None
@@ -503,9 +522,10 @@ def arm(model: torch.nn.Module, lo: int, hi: int) -> int:
         r for r in rows_list if kernel_args(armed, r, hidden, lo, hi, "stats")
     ]
     bf16_rows = [r for r in rows_list if r not in stats_rows]
+    stats_q32 = [r for r in stats_rows if r % 64 != 0]
     test_rows = sorted(
         {rows_list[0], rows_list[-1], max(8, lo - 32)}
-        | set(stats_rows[:1] + bf16_rows[:1])
+        | set(stats_rows[:1] + stats_q32[:1] + bf16_rows[:1])
     )
     o_proj = layers[0].self_attn.o_proj
     o_plan = quant.widen_plan(o_proj)
@@ -538,8 +558,9 @@ def arm(model: torch.nn.Module, lo: int, hi: int) -> int:
     ]
     # Each kind of call norm_o makes: the kernel's rows at both ends, and one
     # row count it leaves to the widening op's own math.
+    proj_q32 = [r for r in proj_kernel if r % 64 != 0]
     proj_test = sorted(
-        set(proj_kernel[:1] + proj_kernel[-1:])
+        set(proj_kernel[:1] + proj_q32[:1] + proj_kernel[-1:])
         | set([r for r in proj_rows if r not in proj_kernel][:1])
     )
     qkv_proj = layers[0].self_attn.qkv_proj
@@ -573,8 +594,9 @@ def arm(model: torch.nn.Module, lo: int, hi: int) -> int:
     qkv_kernel = [
         r for r in qkv_rows if stats_qkv_kernel_args(armed, r, hidden, qkv_n, lo, hi)
     ]
+    qkv_q32 = [r for r in qkv_kernel if r % 64 != 0]
     qkv_test = sorted(
-        set(qkv_kernel[:1] + qkv_kernel[-1:])
+        set(qkv_kernel[:1] + qkv_q32[:1] + qkv_kernel[-1:])
         | set([r for r in qkv_rows if r not in qkv_kernel][:1])
     )
     ops = _make_ops(

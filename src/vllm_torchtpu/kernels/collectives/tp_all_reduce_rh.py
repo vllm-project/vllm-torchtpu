@@ -954,7 +954,8 @@ def dequantize(q: jax.Array, s: jax.Array) -> jax.Array:
 
 
 def q_vmem_bytes(m: int, h: int, q_ag: bool, epi: str | None = None,
-                 k_in: int = 0, q_cols: int = 0, parts: int | None = None) -> int:
+                 k_in: int = 0, q_cols: int = 0, parts: int | None = None,
+                 xchg: bool = False) -> int:
     """``parts``: `_call_q`'s column parts (None: the most a chunk takes)."""
     w = h // _N
     total = 2 * m * h * 2  # x, y
@@ -964,10 +965,13 @@ def q_vmem_bytes(m: int, h: int, q_ag: bool, epi: str | None = None,
     if k_in:  # heads, e4m3 weight, column scales, one block's widened weight + dot
         total += m * k_in * 2 + k_in * h + 16 * h * 2
         total += 2 * (k_in * PROJ_COLS * 2 + m * PROJ_COLS * 4)
-    qb = m * w + -(-qscale_rows(m) // 8) * 8 * w * 4  # int8 chunk + scale tiles
+    qb = m * w + -(-qscale_rows(m) // 8) * 8 * w * 4  # int8/fp8 chunk + scale tiles
     total += 4 * qb + 2 * m * w * 4  # s2 src/in, s2 keep (f32)
-    total += 2 * qb + m * w * 4  # s3 src/in, s3 keep
-    total += (5 * qb) if q_ag else m * w * 2  # red (+ 4 all-gather slots)
+    total += 2 * qb + (0 if xchg else m * w * 4)  # s3 src/in [, s3 keep]
+    if xchg:
+        total += (3 * qb) if q_ag else (2 * qb + m * w * 2)  # red2, s3_src2, s3_in2
+    ag_q_mult = 3 if xchg else 5  # red (+ 2 or 4 all-gather slots)
+    total += (ag_q_mult * qb) if q_ag else m * w * 2
     if epi is not None:  # r (res lands in it from HBM), row sums, inverse RMS
         total += m * h * 2 + 2 * m * _LANES * 4
         if epi == "norm":
@@ -1017,36 +1021,74 @@ def _q_estimate(m: int, h: int, k_in: int, q_cols: int = 0) -> pl.CostEstimate:
 
 
 def _q_scratch(m: int, h: int, parts: int, q_ag: bool, epi: str | None, k_in: int,
-               q_cols: int, wire: str) -> list:
+               q_cols: int, wire: str, xchg: bool = False) -> list:
     """`_call_q`'s scratch shapes, in its kernel's ref order (``parts``: its
     column parts after `parts_for`)."""
     w = h // _N
     S = qscale_rows(m)
     I8 = FP8 if wire == "e4m3" else jnp.int8  # the payload dtype
+    ag_slots = 2 if xchg else 4
     scratch = [
         pltpu.VMEM((2, m, w), I8), pltpu.VMEM((2, S, w), F32),  # s2_src
         pltpu.VMEM((2, m, w), F32),  # s2_keep
         pltpu.VMEM((2, m, w), I8), pltpu.VMEM((2, S, w), F32),  # s2_in
         pltpu.VMEM((m, w), I8), pltpu.VMEM((S, w), F32),  # s3_src
-        pltpu.VMEM((m, w), F32),  # s3_keep
+    ]
+    if not xchg:
+        scratch.append(pltpu.VMEM((m, w), F32))  # s3_keep (unused when xchg=True)
+    scratch += [
         pltpu.VMEM((m, w), I8), pltpu.VMEM((S, w), F32),  # s3_in
     ]
-    if q_ag:
-        scratch += [pltpu.VMEM((m, w), I8), pltpu.VMEM((S, w), F32),  # red
-                    pltpu.VMEM((4, m, w), I8), pltpu.VMEM((4, S, w), F32)]  # ag slots
+    if xchg:
+        if q_ag:
+            scratch += [
+                pltpu.VMEM((m, w), I8), pltpu.VMEM((S, w), F32),  # red
+                pltpu.VMEM((m, w), I8), pltpu.VMEM((S, w), F32),  # red2
+                pltpu.VMEM((m, w), I8), pltpu.VMEM((S, w), F32),  # s3_src2
+                pltpu.VMEM((m, w), I8), pltpu.VMEM((S, w), F32),  # s3_in2
+                pltpu.VMEM((ag_slots, m, w), I8),
+                pltpu.VMEM((ag_slots, S, w), F32),  # ag slots
+            ]
+        else:
+            scratch += [
+                pltpu.VMEM((m, w), BF16),  # red
+                pltpu.VMEM((m, w), BF16),  # red2
+                pltpu.VMEM((m, w), I8), pltpu.VMEM((S, w), F32),  # s3_src2
+                pltpu.VMEM((m, w), I8), pltpu.VMEM((S, w), F32),  # s3_in2
+            ]
+        scratch += [
+            pltpu.SemaphoreType.DMA((4, parts)),  # s1_send
+            pltpu.SemaphoreType.DMA((4, parts)),  # s1_recv
+            pltpu.SemaphoreType.DMA((2, 2, parts)),  # s2_send
+            pltpu.SemaphoreType.DMA((2, 2, parts)),  # s2_recv
+            pltpu.SemaphoreType.DMA((2, parts)),  # s3_send
+            pltpu.SemaphoreType.DMA((2, parts)),  # s3_recv
+            pltpu.SemaphoreType.DMA((2, parts)),  # x_send
+            pltpu.SemaphoreType.DMA((2, parts)),  # x_recv
+            pltpu.SemaphoreType.DMA((10, parts)),  # ag_send
+            pltpu.SemaphoreType.DMA((_N, parts)),  # ag_recv (bf16 into y)
+            pltpu.SemaphoreType.DMA((ag_slots, 2, parts)),  # agq_recv
+        ]
     else:
-        scratch += [pltpu.VMEM((m, w), BF16)]  # red
-    scratch += [
-        pltpu.SemaphoreType.DMA((4, parts)),  # s1_send
-        pltpu.SemaphoreType.DMA((4, parts)),  # s1_recv
-        pltpu.SemaphoreType.DMA((2, 2, parts)),  # s2_send
-        pltpu.SemaphoreType.DMA((2, 2, parts)),  # s2_recv
-        pltpu.SemaphoreType.DMA((2, parts)),  # s3_send
-        pltpu.SemaphoreType.DMA((2, parts)),  # s3_recv
-        pltpu.SemaphoreType.DMA((10, parts)),  # ag_send
-        pltpu.SemaphoreType.DMA((_N, parts)),  # ag_recv (bf16 into y)
-        pltpu.SemaphoreType.DMA((4, 2, parts)),  # agq_recv (int8 slots)
-    ]
+        if q_ag:
+            scratch += [
+                pltpu.VMEM((m, w), I8), pltpu.VMEM((S, w), F32),  # red
+                pltpu.VMEM((ag_slots, m, w), I8),
+                pltpu.VMEM((ag_slots, S, w), F32),  # ag slots
+            ]
+        else:
+            scratch += [pltpu.VMEM((m, w), BF16)]  # red
+        scratch += [
+            pltpu.SemaphoreType.DMA((4, parts)),  # s1_send
+            pltpu.SemaphoreType.DMA((4, parts)),  # s1_recv
+            pltpu.SemaphoreType.DMA((2, 2, parts)),  # s2_send
+            pltpu.SemaphoreType.DMA((2, 2, parts)),  # s2_recv
+            pltpu.SemaphoreType.DMA((2, parts)),  # s3_send
+            pltpu.SemaphoreType.DMA((2, parts)),  # s3_recv
+            pltpu.SemaphoreType.DMA((10, parts)),  # ag_send
+            pltpu.SemaphoreType.DMA((_N, parts)),  # ag_recv (bf16 into y)
+            pltpu.SemaphoreType.DMA((ag_slots, 2, parts)),  # agq_recv
+        ]
     if epi is not None:  # y, acc
         scratch = [pltpu.VMEM((m, h), BF16), pltpu.VMEM((m, _LANES), F32)] + scratch
     if k_in:
@@ -1067,13 +1109,16 @@ def _q_scratch(m: int, h: int, parts: int, q_ag: bool, epi: str | None, k_in: in
 
 
 def q_limit_bytes(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
-                  k_in: int = 0, q_cols: int = 0, wire: str = "e4m3") -> int:
+                  k_in: int = 0, q_cols: int = 0, wire: str = "e4m3",
+                  xchg: bool = False) -> int:
     """`_call_q`'s vmem_limit_bytes for these arguments (`q_scoped_bytes`)."""
     if epi is None:
-        return q_vmem_bytes(m, h, q_ag) + (4 << 20)
+        return q_vmem_bytes(m, h, q_ag, parts=parts, xchg=xchg) + (4 << 20)
     parts = parts_for(h // _N, parts)
-    return q_scoped_bytes(_q_scratch(m, h, parts, q_ag, epi, k_in, q_cols, wire),
-                          m, h, k_in, q_cols)
+    return q_scoped_bytes(
+        _q_scratch(m, h, parts, q_ag, epi, k_in, q_cols, wire, xchg=xchg),
+        m, h, k_in, q_cols,
+    )
 
 
 # `q_vmem_total_bytes` that compiles: the stats epilogue with the TP8 qkv
@@ -1083,19 +1128,21 @@ Q_VMEM_TOTAL_BYTES = 54 << 20
 
 
 def q_vmem_total_bytes(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
-                       k_in: int = 0, q_cols: int = 0, wire: str = "e4m3") -> int:
+                       k_in: int = 0, q_cols: int = 0, wire: str = "e4m3",
+                       xchg: bool = False) -> int:
     """`q_limit_bytes` plus what XLA places in VMEM beside the call: the
     input outside the limit (x, or the heads with ``k_in``) and the outputs
     (y, r or normed [m, h], the projection's [m, q_cols])."""
     inputs = m * k_in * 2 if k_in else m * h * 2
-    return (q_limit_bytes(m, h, parts, q_ag, epi, k_in, q_cols, wire)
+    return (q_limit_bytes(m, h, parts, q_ag, epi, k_in, q_cols, wire, xchg=xchg)
             + inputs + m * h * 2 + m * q_cols * 2)
 
 
 @functools.cache
 def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
             eps: float = 0.0, estimate: bool = False, k_in: int = 0, q_cols: int = 0,
-            wire: str = "i8", table: tuple[int, ...] = ()):
+            wire: str = "i8", table: tuple[int, ...] = (), xchg: bool = False,
+            qkv_overlap: bool = False):
     """Modes i8 (q_ag) and i8rs: the same tree and DMA pattern as `_call`,
     with the two chip-to-chip reduce-scatter stages (and with q_ag the
     chip-to-chip all-gather) carrying int8 + f32 scales per (m / qscale_rows(m)
@@ -1138,20 +1185,27 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
     (the kernel takes rank and no table operand)."""
     if wire not in ("i8", "e4m3"):
         raise ValueError(f"tp_all_reduce_rh: wire {wire!r} not in i8, e4m3")
+    if xchg and wire != "e4m3":
+        raise ValueError("tp_all_reduce_rh: payload xchg requires wire='e4m3'")
     if k_in and epi not in EPILOGUES:
         raise ValueError("tp_all_reduce_rh: the projection prologue needs an epilogue")
     if q_cols and epi != "stats":
         raise ValueError("tp_all_reduce_rh: the projection epilogue needs epi='stats'")
     if k_in and q_cols:
         raise ValueError("tp_all_reduce_rh: one projection per call (k_in or q_cols)")
+    if qkv_overlap and not (q_ag and q_cols):
+        raise ValueError(
+            "tp_all_reduce_rh: qkv_overlap requires q_ag and q_cols"
+        )
     w = h // _N
     parts = parts_for(w, parts)
     wp = w // parts
-    rb = 32 if m % 32 == 0 else 16  # epilogue row block
+    rb = 64 if m % 64 == 0 else (32 if m % 32 == 0 else 16)  # epilogue row block
     # Epilogues without the projection keep acc's summation order (ORDER,
     # then SIBORDER) while this core's half lands early (`land`).
     stash_sums = q_ag and epi is not None and not q_cols
-    nb = 16  # norm pass row block (full rows)
+    nb = 32 if m % 32 == 0 else 16  # norm pass row block (full rows)
+    ag_slots = 2 if xchg else 4
 
     def kernel(rank_ref, x_ref, *refs):
         tab_ref = _CodeTable(table)
@@ -1178,14 +1232,26 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
             res_ref, w_ref, n_out, r_out, y_ref, acc, *refs = refs
         else:
             y_ref, *refs = refs
-        (s2_src_q, s2_src_s, s2_keep, s2_in_q, s2_in_s, s3_src_q, s3_src_s,
-         s3_keep, s3_in_q, s3_in_s, *rest) = refs
-        if q_ag:
-            red_q, red_s, agq, ags, *sems = rest
+        s3_keep = None
+        if xchg:
+            (s2_src_q, s2_src_s, s2_keep, s2_in_q, s2_in_s, s3_src_q, s3_src_s,
+             s3_in_q, s3_in_s, *rest) = refs
+            if q_ag:
+                (red_q, red_s, red2_q, red2_s, s3_src2_q, s3_src2_s, s3_in2_q,
+                 s3_in2_s, agq, ags, *sems) = rest
+            else:
+                (red, red2, s3_src2_q, s3_src2_s, s3_in2_q, s3_in2_s, *sems) = rest
+            (s1_send, s1_recv, s2_send, s2_recv, s3_send, s3_recv, x_send, x_recv,
+             ag_send, ag_recv, agq_recv) = sems
         else:
-            red, *sems = rest
-        (s1_send, s1_recv, s2_send, s2_recv, s3_send, s3_recv, ag_send, ag_recv,
-         agq_recv) = sems
+            (s2_src_q, s2_src_s, s2_keep, s2_in_q, s2_in_s, s3_src_q, s3_src_s,
+             s3_keep, s3_in_q, s3_in_s, *rest) = refs
+            if q_ag:
+                red_q, red_s, agq, ags, *sems = rest
+            else:
+                red, *sems = rest
+            (s1_send, s1_recv, s2_send, s2_recv, s3_send, s3_recv, ag_send, ag_recv,
+             agq_recv) = sems
         me = rank_ref[0]
         sib = tab_ref[SIB, me]
         p2 = tab_ref[P2, me]
@@ -1236,9 +1302,23 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
             q, s = quantize(v, wire)
             part(qref, p)[...] = q
             part(sref, p)[...] = s
+            return q, s
 
         def get_q(qref, sref, p):
             return dequantize(part(qref, p)[...], part(sref, p)[...])
+
+        def sym_deq_add(ql, sl, qp, sp, p):
+            """Order quantized `(q, s)` pairs by rank (`min(me, p3)` first)
+            before `dequantize` so both `me` and `p3` pass identical operand
+            positions into any FMA contraction (0-bit rank divergence)."""
+            first_l = me < p3
+            ql_p, sl_p = part(ql, p)[...], part(sl, p)[...]
+            qp_p, sp_p = part(qp, p)[...], part(sp, p)[...]
+            qa = jnp.where(first_l, ql_p, qp_p)
+            sa = jnp.where(first_l, sl_p, sp_p)
+            qb = jnp.where(first_l, qp_p, ql_p)
+            sb = jnp.where(first_l, sp_p, sl_p)
+            return dequantize(qa, sa) + dequantize(qb, sb)
 
         # r's VMEM buffer: norm's r is res's HBM buffer (aliased), written
         # back per column part once final; stats' r is its VMEM output.
@@ -1297,14 +1377,18 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
 
         land_early = q_ag and epi is not None
 
-        def land(k, slot=None):
+        def land(k, slot=None, previous=None, *, last=False):
             """With land_early: chunk k of this core's half is final here, so
             its add (and projection) run before the next chunk's wait. With
             stash_sums, `slot` parks the row sums of a chunk that lands ahead
-            of its turn in acc's ORDER-order summation (`add_stash`)."""
+            of its turn in acc's ORDER-order summation (`add_stash`). With
+            `qkv_overlap`, lag each local projection by one chunk so the next
+            all-gather remote DMA starts before the MXU dot."""
+            if qkv_overlap and previous is not None:
+                project_chunk(previous)
             for p in range(parts):
                 fin(k, p, None if slot is None else stash.at[slot, p])
-            if q_cols:
+            if q_cols and (not qkv_overlap or last):
                 project_chunk(k)
 
         def land_sib(k):
@@ -1392,17 +1476,27 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
                                         s3_send.at[0, p], s3_recv.at[0, p], p3))
                     sends.append(remote(part(s3_src_s, p), part(s3_in_s, p),
                                         s3_send.at[1, p], s3_recv.at[1, p], p3))
+                elif xchg:
+                    put_q(v, s3_src2_q, s3_src2_s, p)
+                    sends.append(remote(part(s3_src2_q, p), part(s3_in2_q, p),
+                                        x_send.at[0, p], x_recv.at[0, p], p3))
+                    sends.append(remote(part(s3_src2_s, p), part(s3_in2_s, p),
+                                        x_send.at[1, p], x_recv.at[1, p], p3))
                 else:
                     part(s3_keep, p)[...] = v
         for p in range(parts):
             wait(part(s3_in_q, p), s3_recv.at[0, p])
             wait(part(s3_in_s, p), s3_recv.at[1, p])
-            v = s3_keep[:, pl.ds(p * wp, wp)] + get_q(s3_in_q, s3_in_s, p)
+            if xchg:
+                v = sym_deq_add(s3_src2_q, s3_src2_s, s3_in_q, s3_in_s, p)
+            else:
+                v = s3_keep[:, pl.ds(p * wp, wp)] + get_q(s3_in_q, s3_in_s, p)
             if q_ag:
-                put_q(v, red_q, red_s, p)
-                col(y_ref, own, p)[...] = get_q(red_q, red_s, p).astype(BF16)
-                slot = lax.rem(own, 4)
-                for a, dev in enumerate((p3, p2)):
+                q_red, s_red = put_q(v, red_q, red_s, p)
+                col(y_ref, own, p)[...] = dequantize(q_red, s_red).astype(BF16)
+                slot = lax.rem(own, ag_slots)
+                ag_devs = ((1, p2),) if xchg else ((0, p3), (1, p2))
+                for a, dev in ag_devs:
                     sends.append(remote(part(red_q, p), part(agq.at[slot], p),
                                         ag_send.at[2 * a, p], agq_recv.at[slot, 0, p], dev))
                     sends.append(remote(part(red_s, p), part(ags.at[slot], p),
@@ -1412,33 +1506,57 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
             else:
                 part(red, p)[...] = v.astype(BF16)
                 col(y_ref, own, p)[...] = v.astype(BF16)
-                for a, dev in enumerate((p3, p2, sib)):
+                ag_devs = ((1, p2), (2, sib)) if xchg else ((0, p3), (1, p2), (2, sib))
+                for a, dev in ag_devs:
                     sends.append(remote(part(red, p), col(y_ref, own, p), ag_send.at[a, p],
                                         ag_recv.at[own, p], dev))
         if land_early:
-            if q_cols:
+            if q_cols and not qkv_overlap:
                 wq_copy.wait()
             land(own, 1 if stash_sums else None)
         if q_ag:
-            # p3's chunk (int8): into y, on to p2 (int8) and the sibling (bf16).
-            slot = lax.rem(p3own, 4)
-            for p in range(parts):
-                wait(part(agq.at[slot], p), agq_recv.at[slot, 0, p])
-                wait(part(ags.at[slot], p), agq_recv.at[slot, 1, p])
-                got = col(y_ref, p3own, p)
-                got[...] = get_q(agq.at[slot], ags.at[slot], p).astype(BF16)
-                sends.append(remote(part(agq.at[slot], p), part(agq.at[slot], p),
-                                    ag_send.at[5, p], agq_recv.at[slot, 0, p], p2))
-                sends.append(remote(part(ags.at[slot], p), part(ags.at[slot], p),
-                                    ag_send.at[6, p], agq_recv.at[slot, 1, p], p2))
-                sends.append(remote(got, got, ag_send.at[7, p], ag_recv.at[p3own, p], sib))
-            if land_early:
-                land(p3own, 0 if stash_sums else None)
-            if q_cols:  # the sibling's own chunk, sent before its p3own
+            if q_cols and qkv_overlap:
+                # Sibling's own chunk crosses D2D only: land and project it
+                # while p3's chunk is still crossing ICI.
+                wq_copy.wait()
                 land_sib(tab_ref[SIBORDER + 3, me])
-            for i in range(2):  # p2's owned chunk and its p3's (int8)
+            # p3's chunk (payload): with xchg, sum locally (rank-symmetric f32
+            # add matching p3) and send straight to p2 and sib without waiting
+            # for p3's all-gather hop.
+            slot = lax.rem(p3own, ag_slots)
+            for p in range(parts):
+                got = col(y_ref, p3own, p)
+                if xchg:
+                    wait(part(s3_in2_q, p), x_recv.at[0, p])
+                    wait(part(s3_in2_s, p), x_recv.at[1, p])
+                    v2 = sym_deq_add(s3_src_q, s3_src_s, s3_in2_q, s3_in2_s, p)
+                    q_red2, s_red2 = put_q(v2, red2_q, red2_s, p)
+                    got[...] = dequantize(q_red2, s_red2).astype(BF16)
+                    sends.append(remote(part(red2_q, p), part(agq.at[slot], p),
+                                        ag_send.at[5, p], agq_recv.at[slot, 0, p], p2))
+                    sends.append(remote(part(red2_s, p), part(ags.at[slot], p),
+                                        ag_send.at[6, p], agq_recv.at[slot, 1, p], p2))
+                    sends.append(remote(got, got, ag_send.at[7, p],
+                                        ag_recv.at[p3own, p], sib))
+                else:
+                    wait(part(agq.at[slot], p), agq_recv.at[slot, 0, p])
+                    wait(part(ags.at[slot], p), agq_recv.at[slot, 1, p])
+                    got[...] = get_q(agq.at[slot], ags.at[slot], p).astype(BF16)
+                    sends.append(remote(part(agq.at[slot], p), part(agq.at[slot], p),
+                                        ag_send.at[5, p], agq_recv.at[slot, 0, p], p2))
+                    sends.append(remote(part(ags.at[slot], p), part(ags.at[slot], p),
+                                        ag_send.at[6, p], agq_recv.at[slot, 1, p], p2))
+                    sends.append(remote(got, got, ag_send.at[7, p],
+                                        ag_recv.at[p3own, p], sib))
+            if land_early:
+                land(p3own, 0 if stash_sums else None, own)
+            if q_cols and not qkv_overlap:
+                # Sibling's own chunk, sent before its p3own.
+                land_sib(tab_ref[SIBORDER + 3, me])
+            previous = p3own
+            for i in range(2):  # p2's owned chunk and its p3's (int8/fp8)
                 k = tab_ref[ORDER + i, me]
-                slot = lax.rem(k, 4)
+                slot = lax.rem(k, ag_slots)
                 for p in range(parts):
                     wait(part(agq.at[slot], p), agq_recv.at[slot, 0, p])
                     wait(part(ags.at[slot], p), agq_recv.at[slot, 1, p])
@@ -1446,15 +1564,31 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
                     got[...] = get_q(agq.at[slot], ags.at[slot], p).astype(BF16)
                     sends.append(remote(got, got, ag_send.at[8 + i, p], ag_recv.at[k, p], sib))
                 if land_early:
-                    land(k)
+                    land(k, None, previous, last=(i == 1))
+                    previous = k
             if stash_sums:
                 add_stash()
         else:
             for p in range(parts):
                 got = col(y_ref, p3own, p)
-                wait(got, ag_recv.at[p3own, p])
-                sends.append(remote(got, got, ag_send.at[3, p], ag_recv.at[p3own, p], p2))
-                sends.append(remote(got, got, ag_send.at[4, p], ag_recv.at[p3own, p], sib))
+                if xchg:
+                    wait(part(s3_in2_q, p), x_recv.at[0, p])
+                    wait(part(s3_in2_s, p), x_recv.at[1, p])
+                    v2 = sym_deq_add(
+                        s3_src_q, s3_src_s, s3_in2_q, s3_in2_s, p
+                    ).astype(BF16)
+                    part(red2, p)[...] = v2
+                    got[...] = v2
+                    sends.append(remote(part(red2, p), got, ag_send.at[3, p],
+                                        ag_recv.at[p3own, p], p2))
+                    sends.append(remote(part(red2, p), got, ag_send.at[4, p],
+                                        ag_recv.at[p3own, p], sib))
+                else:
+                    wait(got, ag_recv.at[p3own, p])
+                    sends.append(remote(got, got, ag_send.at[3, p],
+                                        ag_recv.at[p3own, p], p2))
+                    sends.append(remote(got, got, ag_send.at[4, p],
+                                        ag_recv.at[p3own, p], sib))
             for i in range(2):
                 k = tab_ref[ORDER + i, me]
                 for p in range(parts):
@@ -1511,7 +1645,7 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
 
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
-    scratch = _q_scratch(m, h, parts, q_ag, epi, k_in, q_cols, wire)
+    scratch = _q_scratch(m, h, parts, q_ag, epi, k_in, q_cols, wire, xchg=xchg)
     out = jax.ShapeDtypeStruct((m, h), BF16)
     if epi == "stats":
         in_specs, out_specs = [vmem, hbm], (vmem, vmem)
@@ -1543,7 +1677,7 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
             collective_id=COLLECTIVE_ID,
             vmem_limit_bytes=(
                 q_scoped_bytes(scratch, m, h, k_in, q_cols) if epi is not None
-                else q_vmem_bytes(m, h, q_ag, parts=parts) + (4 << 20)),
+                else q_vmem_bytes(m, h, q_ag, parts=parts, xchg=xchg) + (4 << 20)),
             # As `_call` with its table compiled in: every DMA offset comes
             # from the validated table and every DMA is waited.
             disable_bounds_checks=True,
@@ -1554,7 +1688,9 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
         ),
         name=(f"tp_all_reduce_rh_{wire}{'' if q_ag else 'rs'}"
               f"{'_proj' if k_in or q_cols else ''}"
-              f"{'_' + epi if epi else ''}-m_{m}-h_{h}-p_{parts}"),
+              f"{'_ol' if qkv_overlap else ''}"
+              f"{'_' + epi if epi else ''}{'_x' if xchg else ''}"
+              f"-m_{m}-h_{h}-p_{parts}"),
     )
 
 
@@ -1607,9 +1743,10 @@ def all_reduce(x: jax.Array, rank: jax.Array, tab: np.ndarray, mode: str = "f32"
     The payload modes (i8 / i8rs / e4m3 / e4m3rs) need
     q_supported(rows, q_group_min_rows) too; other rows run mode bf16.
     estimate: give the call `tp_all_reduce.cost_estimate` (scheduling
-    metadata only; the payload modes too). xchg: the bf16 / f32 call
-    exchanges both partials at the third level (`_rh_stages`); the payload
-    modes' call ignores it."""
+    metadata only; the payload modes too). xchg: the bf16 / f32 call and the
+    float8_e4m3fn payload modes (e4m3 / e4m3rs) exchange both partials at the
+    third level (`_rh_stages` / `sym_deq_add`); the int8 payload modes ignore
+    it."""
     if mode not in MODES:
         raise ValueError(f"tp_all_reduce_rh mode {mode!r} not in {MODES}")
     rows, hidden = x.shape
@@ -1618,8 +1755,11 @@ def all_reduce(x: jax.Array, rank: jax.Array, tab: np.ndarray, mode: str = "f32"
     r = rank.reshape(1).astype(jnp.int32)
     if mode in PAYLOAD_MODES:
         if q_supported(rows, q_group_min_rows):
-            return _call_q(rows, hidden, parts, _q_ag(mode), estimate=estimate,
-                           wire=_wire(mode), table=_flat(tab))(r, x)
+            return _call_q(
+                rows, hidden, parts, _q_ag(mode), estimate=estimate,
+                wire=_wire(mode), table=_flat(tab),
+                xchg=(xchg and mode in F8_MODES),
+            )(r, x)
         mode = "bf16"
     return _call(
         rows, hidden, mode, parts, False, 0.0, estimate, xchg, _flat(tab)
@@ -1635,8 +1775,8 @@ def all_reduce_add_norm(x: jax.Array, res: jax.Array, w: jax.Array, rank: jax.Ar
     (f32 math, rounded to bf16), in one Pallas call. The payload modes run
     `_call_q`'s "norm" epilogue where q_supported (else mode bf16, as
     `all_reduce` does), whose call states its duration with ``estimate``.
-    xchg: the bf16 / f32 call exchanges both partials at the third level
-    (`_rh_stages`); payload-mode calls ignore it."""
+    xchg: third-level bidirectional exchange (`_rh_stages` for bf16/f32 and
+    `sym_deq_add` for e4m3/e4m3rs; int8 modes ignore it)."""
     if mode not in MODES:
         raise ValueError(f"tp_all_reduce_rh add_norm mode {mode!r} not in {MODES}")
     rows, hidden = x.shape
@@ -1647,6 +1787,7 @@ def all_reduce_add_norm(x: jax.Array, res: jax.Array, w: jax.Array, rank: jax.Ar
             return _call_q(
                 rows, hidden, parts, _q_ag(mode), "norm", float(eps), estimate,
                 wire=_wire(mode), table=_flat(tab),
+                xchg=(xchg and mode in F8_MODES),
             )(
                 rank.reshape(1).astype(jnp.int32), x, _res_hbm(res),
                 w.reshape(1, hidden).astype(F32))
@@ -1672,7 +1813,8 @@ def all_reduce_proj_add_norm(a: jax.Array, wo: jax.Array, so: jax.Array, res: ja
                              w: jax.Array, rank: jax.Array, tab: np.ndarray, eps: float,
                              mode: str = "i8", parts: int = 1,
                              q_group_min_rows: int | None = None,
-                             estimate: bool = False) -> tuple[jax.Array, jax.Array]:
+                             estimate: bool = False,
+                             xchg: bool = False) -> tuple[jax.Array, jax.Array]:
     """`all_reduce_add_norm` of x = bf16(a @ bf16(wo)) * so (a [rows, k_in]
     bf16, wo e4m3 [k_in, hidden], so [hidden] power-of-two column scales:
     `widen_matmul`'s product, bit for bit), with the projection in the same
@@ -1684,7 +1826,8 @@ def all_reduce_proj_add_norm(a: jax.Array, wo: jax.Array, so: jax.Array, res: ja
         raise ValueError(f"tp_all_reduce_rh proj_add_norm: mode {mode!r}, "
                          f"rows {rows}, k_in {k_in}, hidden {hidden}")
     call = _call_q(rows, hidden, parts, _q_ag(mode), "norm", float(eps), estimate,
-                   k_in, wire=_wire(mode), table=_flat(tab))
+                   k_in, wire=_wire(mode), table=_flat(tab),
+                   xchg=(xchg and mode in F8_MODES))
     return call(
         rank.reshape(1).astype(jnp.int32), a.astype(BF16), wo,
         so.reshape(1, hidden).astype(BF16), _res_hbm(res),
@@ -1695,7 +1838,8 @@ def all_reduce_proj_add_stats(a: jax.Array, wo: jax.Array, so: jax.Array, res: j
                               rank: jax.Array, tab: np.ndarray, eps: float,
                               mode: str = "e4m3", parts: int = 1,
                               q_group_min_rows: int | None = None,
-                              estimate: bool = False) -> tuple[jax.Array, jax.Array]:
+                              estimate: bool = False,
+                              xchg: bool = False) -> tuple[jax.Array, jax.Array]:
     """`all_reduce_add_stats` of x = bf16(a @ bf16(wo)) * so (the projection
     of `all_reduce_proj_add_norm`, in the same Pallas call under the entry
     barrier's round trip): (r, inv_rms [rows]). Needs proj_supported."""
@@ -1705,7 +1849,8 @@ def all_reduce_proj_add_stats(a: jax.Array, wo: jax.Array, so: jax.Array, res: j
         raise ValueError(f"tp_all_reduce_rh proj_add_stats: mode {mode!r}, "
                          f"rows {rows}, k_in {k_in}, hidden {hidden}")
     call = _call_q(rows, hidden, parts, _q_ag(mode), "stats", float(eps), estimate,
-                   k_in, wire=_wire(mode), table=_flat(tab))
+                   k_in, wire=_wire(mode), table=_flat(tab),
+                   xchg=(xchg and mode in F8_MODES))
     r, inv = call(rank.reshape(1).astype(jnp.int32), a.astype(BF16), wo,
                   so.reshape(1, hidden).astype(BF16), _res_hbm(res))
     return r, inv.reshape(rows)
@@ -1725,7 +1870,8 @@ def all_reduce_add_norm_proj(x: jax.Array, res: jax.Array, g: jax.Array,
                              tab: np.ndarray, eps: float,
                              mode: str = "i8", parts: int = 1,
                              q_group_min_rows: int | None = None,
-                             estimate: bool = False) -> tuple[jax.Array, jax.Array]:
+                             estimate: bool = False, xchg: bool = False,
+                             qkv_overlap: bool = False) -> tuple[jax.Array, jax.Array]:
     """(q, r): r = bf16(res + all_reduce(x)) and the projection of its
     RMS-normalized rows (norm weight g [hidden], f32): q =
     bf16((bf16(f32(r) * g) @ bf16(wq)) * inv_rms) * sq for an e4m3 wq [hidden,
@@ -1738,7 +1884,8 @@ def all_reduce_add_norm_proj(x: jax.Array, res: jax.Array, g: jax.Array,
         raise ValueError(f"tp_all_reduce_rh add_norm_proj: mode {mode!r}, "
                          f"rows {rows}, hidden {hidden}, n {n_out}")
     call = _call_q(rows, hidden, parts, _q_ag(mode), "stats", float(eps), estimate,
-                   q_cols=n_out, wire=_wire(mode), table=_flat(tab))
+                   q_cols=n_out, wire=_wire(mode), table=_flat(tab),
+                   xchg=(xchg and mode in F8_MODES), qkv_overlap=qkv_overlap)
     r, q = call(rank.reshape(1).astype(jnp.int32), x,
                 _res_hbm(res), g.reshape(1, hidden).astype(F32), _wq_hbm(wq),
                 sq.reshape(1, n_out).astype(BF16))
@@ -1748,7 +1895,8 @@ def all_reduce_add_norm_proj(x: jax.Array, res: jax.Array, g: jax.Array,
 def all_reduce_add_stats(x: jax.Array, res: jax.Array, rank: jax.Array, tab: np.ndarray,
                          eps: float, mode: str = "i8", parts: int = 1,
                          q_group_min_rows: int | None = None,
-                         estimate: bool = False) -> tuple[jax.Array, jax.Array]:
+                         estimate: bool = False,
+                         xchg: bool = False) -> tuple[jax.Array, jax.Array]:
     """(r, inv_rms): r = bf16(res + all_reduce(x)) and its rows' inverse RMS
     rsqrt(mean(f32(r)^2) + eps) [rows] (f32), in one Pallas call: what a
     consumer that normalizes in its own kernel takes. The payload modes on
@@ -1758,7 +1906,8 @@ def all_reduce_add_stats(x: jax.Array, res: jax.Array, rank: jax.Array, tab: np.
             rows, q_group_min_rows):
         raise ValueError(f"tp_all_reduce_rh add_stats: mode {mode!r}, shape {x.shape}")
     r, inv = _call_q(rows, hidden, parts, _q_ag(mode), "stats", float(eps), estimate,
-                     wire=_wire(mode), table=_flat(tab))(
+                     wire=_wire(mode), table=_flat(tab),
+                     xchg=(xchg and mode in F8_MODES))(
         rank.reshape(1).astype(jnp.int32), x, _res_hbm(res))
     return r, inv.reshape(rows)
 
