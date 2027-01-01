@@ -159,20 +159,6 @@ def _mask_shard_logits(
     )
 
 
-def _shard_bound_tensor(
-    head: VocabParallelEmbedding,
-    attr: str,
-    device: torch.device,
-) -> torch.Tensor:
-    """Reads a shard-bound buffer if registered, else builds a scalar tensor."""
-    buf: object = getattr(head, attr, None)
-    if isinstance(buf, torch.Tensor):
-        return cast(torch.Tensor, buf).to(dtype=torch.int32, device=device)
-    return torch.tensor(
-        getattr(head.shard_indices, attr), dtype=torch.int32, device=device
-    )
-
-
 def _prepare_shard_logits(
     owner: torch.nn.Module, hidden_states: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
@@ -183,8 +169,12 @@ def _prepare_shard_logits(
     bias = getattr(head, "bias", None)
     logits = processor(head, hidden_states, bias, skip_gather=True)
     assert logits is not None
-    vocab_start = _shard_bound_tensor(head, "org_vocab_start_index", logits.device)
-    num_padding = _shard_bound_tensor(head, "num_org_vocab_padding", logits.device)
+    vocab_start = cast(torch.Tensor, head.org_vocab_start_index).to(
+        dtype=torch.int32, device=logits.device
+    )
+    num_padding = cast(torch.Tensor, head.num_org_vocab_padding).to(
+        dtype=torch.int32, device=logits.device
+    )
     logits = _mask_shard_logits(
         logits,
         vocab_start,

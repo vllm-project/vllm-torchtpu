@@ -118,8 +118,6 @@ def vocab_shard_head_owner(
     processor = cast(LogitsProcessor, processor)
     if processor.logits_as_input:
         return None, "logits_as_input=True requires full logits"
-    if processor.soft_cap is not None and processor.soft_cap <= 0.0:
-        return None, f"non-positive soft_cap={processor.soft_cap}"
     # The shard pairs mask only the padding that ends a shard, not head rows
     # the full logits cut. Global sizes, so every rank gives the same answer.
     vocab = processor.org_vocab_size

@@ -1689,7 +1689,10 @@ def test_cutoff_search_samples_greedy_small_top_k_and_pure_temp_chunk(
 
 
 @pytest.mark.parametrize("tp_size", [2, 8])
-def test_spmd_compile_graph_symmetry_across_tp_ranks(monkeypatch, tp_size):
+@pytest.mark.parametrize("with_suppress", [False, True])
+def test_spmd_compile_graph_symmetry_across_tp_ranks(
+    monkeypatch, tp_size, with_suppress
+):
     """Compiled graphs must be rank-symmetric across TP=2 and TP=8 (no rank ints)."""
     monkeypatch.setattr(
         distributed_sampling_ops,
@@ -1713,9 +1716,16 @@ def test_spmd_compile_graph_symmetry_across_tp_ranks(monkeypatch, tp_size):
         )
         for r in range(tp_size)
     ]
+    suppress_ids = (0, 127, 128, vocab - 1) if with_suppress else ()
 
     for r in range(tp_size):
         assert owners[r] is not None
+        if suppress_ids:
+            setattr(
+                owners[r],
+                distributed_sampling_ops.SUPPRESS_TOKEN_IDS_ATTR,
+                suppress_ids,
+            )
         assert isinstance(owners[r].lm_head.org_vocab_start_index, torch.Tensor)
         assert isinstance(owners[r].lm_head.num_org_vocab_padding, torch.Tensor)
         assert not hasattr(owners[r].lm_head, "_tpu_tp_rank")
@@ -2629,7 +2639,8 @@ def test_distributed_sampling_respects_suppress_tokens_and_soft_cap(monkeypatch,
     hidden_states = torch.randn(rows, hidden, generator=gen, dtype=torch.bfloat16)
     # Give suppressed tokens huge positive logits so any missing mask picks them.
     suppress_ids = (0, 79, 80, 160, 319)
-    weight[list(suppress_ids)] = 50.0
+    weight[list(suppress_ids)] = 0.0
+    weight[list(suppress_ids), 0] = 50.0
     hidden_states[:, 0] = 1.0
 
     shards = _shards(weight, tp_size, min_shard_rows=80)
@@ -2648,54 +2659,7 @@ def test_distributed_sampling_respects_suppress_tokens_and_soft_cap(monkeypatch,
     ).clamp(1e-5, 1.0 - 1e-5)
 
     def _run_sharded(fn):
-        # Run TP ranks in lockstep threads so multi-round collectives replay
-        # identically to distributed execution.
-        barrier = threading.Barrier(tp_size)
-        shared_ag: list[torch.Tensor | None] = [None] * tp_size
-        shared_ar: list[torch.Tensor | None] = [None] * tp_size
-        results: list[object] = [None] * tp_size
-        errors: list[BaseException] = []
-        local_rank = threading.local()
-
-        def _lockstep_ag(t, dim=-1):
-            r = local_rank.rank
-            shared_ag[r] = t
-            barrier.wait()
-            out = torch.cat([cast_t for cast_t in shared_ag if cast_t is not None], dim)
-            barrier.wait()
-            return out
-
-        def _lockstep_ar(t):
-            r = local_rank.rank
-            shared_ar[r] = t
-            barrier.wait()
-            out = torch.stack(
-                [cast_t for cast_t in shared_ar if cast_t is not None], dim=0
-            ).sum(dim=0)
-            barrier.wait()
-            return out
-
-        monkeypatch.setattr(
-            distributed_sampling_ops, "tensor_model_parallel_all_gather", _lockstep_ag
-        )
-        monkeypatch.setattr(
-            distributed_sampling_ops, "tensor_model_parallel_all_reduce", _lockstep_ar
-        )
-
-        def _worker(r: int) -> None:
-            local_rank.rank = r
-            try:
-                results[r] = fn(owners[r])
-            except BaseException as exc:  # pragma: no cover
-                errors.append(exc)
-
-        threads = [threading.Thread(target=_worker, args=(r,)) for r in range(tp_size)]
-        for th in threads:
-            th.start()
-        for th in threads:
-            th.join()
-        assert not errors, errors
-        return results[0]
+        return _run_across_ranks(lambda r: fn(owners[r]), tp_size, monkeypatch)[0]
 
     if mode is Mode.TOPK_TOPP:
         tokens = _run_sharded(

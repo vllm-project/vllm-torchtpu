@@ -52,7 +52,15 @@ class _HeadShard(torch.nn.Module):
         self.bias = bias
         self.tp_size = tp_size
         self.shard_indices = SimpleNamespace(
-            org_vocab_start_index=start, num_org_vocab_padding=num_pad
+            org_vocab_start_index=start,
+            num_org_vocab_padding=num_pad,
+            num_added_elements=0,
+        )
+        self.register_buffer(
+            "org_vocab_start_index", torch.tensor(start, dtype=torch.int32)
+        )
+        self.register_buffer(
+            "num_org_vocab_padding", torch.tensor(num_pad, dtype=torch.int32)
         )
         self.quant_method = SimpleNamespace(
             apply=lambda layer, x, bias=None: (
@@ -207,6 +215,18 @@ def test_top_tokens_include_the_lm_head_lora_delta(monkeypatch):
 
     assert tokens.dtype == torch.int64
     assert tokens.tolist() == [[7], [42]]
+
+
+def test_top_tokens_lora_respects_suppress_token_ids(monkeypatch):
+    """Suppressing LoRA's winning token 7 on row 0 falls back to token 42."""
+    owner = _lora_owner(monkeypatch)
+    setattr(owner, distributed_sampling_ops.SUPPRESS_TOKEN_IDS_ATTR, (7,))
+    hidden_states = torch.tensor([[1.0, 0, 0, 0]] * 2)
+
+    tokens = greedy_top_tokens.top_tokens(owner, hidden_states)
+
+    assert tokens.dtype == torch.int64
+    assert tokens.tolist() == [[42], [42]]
 
 
 def test_top_tokens_include_lm_head_lora_delta_and_bias(monkeypatch):
@@ -636,14 +656,16 @@ class _SuppressTokensWrapper(torch.nn.Module):
     def __init__(
         self,
         language_model: torch.nn.Module,
-        suppress_token_ids: list[int] | None,
+        suppress_token_ids: object,
         *,
         extra_shift: float = 0.0,
+        mask_tail_from: int | None = None,
     ) -> None:
         super().__init__()
         self.language_model = language_model
         self._suppress_token_ids = suppress_token_ids
         self._extra_shift = extra_shift
+        self._mask_tail_from = mask_tail_from
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         logits = self.language_model.logits_processor(
@@ -665,6 +687,8 @@ class _SuppressTokensWrapper(torch.nn.Module):
             logits.index_fill_(1, idx, -float("inf"))
         if logits is not None and self._extra_shift != 0.0:
             logits = logits + self._extra_shift
+        if logits is not None and self._mask_tail_from is not None:
+            logits[:, self._mask_tail_from :] = float("-inf")
         return logits
 
 
@@ -686,6 +710,7 @@ def test_find_passthrough_admits_suppress_tokens_without_leaking_cache():
         [64],
         [True],
         ["5"],
+        torch.tensor([1, 2]),
     ],
 )
 def test_find_passthrough_rejects_invalid_suppress_token_ids(bad_suppress):
@@ -698,13 +723,22 @@ def test_find_passthrough_rejects_invalid_suppress_token_ids(bad_suppress):
     assert "invalid or out-of-range" in reason
 
 
-def test_find_passthrough_rejects_suppress_tokens_with_extra_logit_mutation():
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"extra_shift": 1.0},
+        {"mask_tail_from": 40},
+    ],
+)
+def test_find_passthrough_rejects_suppress_tokens_with_extra_logit_mutation(kwargs):
     owner = _Owner(_shards(torch.zeros(64, 4), 2)[0], vocab_size=64)
-    model = _SuppressTokensWrapper(owner, [0, 5], extra_shift=1.0)
+    model = _SuppressTokensWrapper(owner, [0, 5], **kwargs)
 
     resolved, reason = greedy_top_tokens.find_passthrough_head_owner(model)
 
     assert resolved is None and reason is not None
+    assert "compute_logits performs custom" in reason
+    assert not hasattr(model, "_suppress_token_ids_cache")
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
@@ -716,8 +750,8 @@ def test_top_tokens_with_suppress_tokens_and_soft_cap_matches_full_logits(
     gen = torch.Generator().manual_seed(100 + tp_size)
     weight = torch.randn(vocab, hidden, generator=gen).to(dtype)
     hidden_states = torch.randn(rows, hidden, generator=gen).to(dtype)
-    # Suppress token 0 (tests sentinel-slot non-collision with out-of-shard IDs),
-    # shard boundary tokens, and the highest-scoring token of row 0.
+    # Suppress token 0, shard boundary tokens, and the highest-scoring token
+    # of row 0 so the mask changes the argmax across shards.
     full_raw = hidden_states @ weight.T
     soft_cap = 30.0
     full_capped = torch.tanh(full_raw / soft_cap) * soft_cap
