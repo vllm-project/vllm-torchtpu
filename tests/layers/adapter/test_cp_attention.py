@@ -570,12 +570,45 @@ def test_dcp_packed_a2a_and_gqa_rs_bf16_combined_decode_and_prefill(monkeypatch)
         assert out_dec.dtype == torch.bfloat16
         torch.testing.assert_close(out_dec, torch.full_like(q_dec, 2.0))
 
-        # 2. Prefill bucket (T=1024 > 512): falls back to cp_lse_ag_out_rs
-        #    while preserving rs_dtype=bfloat16 and weight_in_out_dtype=True.
+        # 2. Prefill bucket (T=1024 > 512) with gqa_rs_bf16=False: falls back to
+        #    cp_lse_ag_out_rs with default rs_dtype=None, weight_in_out_dtype=False,
+        #    and float32 reduce_scatter.
         stub_calls.clear()
         q_pre = torch.ones(1024, 4, 16, dtype=torch.bfloat16)
         k_pre = torch.ones(1024, 1, 16, dtype=torch.bfloat16)
-        out_pre = cp_attention.forward_with_dcp(
+        out_pre_f32 = cp_attention.forward_with_dcp(
+            layer=layer,
+            query=q_pre,
+            key=k_pre,
+            value=k_pre,
+            kv_cache=torch.empty(1, dtype=torch.bfloat16),
+            attn_metadata=meta,
+            sliding_window=None,
+            sm_scale=0.25,
+            logits_soft_cap=None,
+            kv_cache_quantized_dtype=None,
+            dcp_world_size=2,
+            dcp_rank=0,
+            gqa_rs_bf16=False,
+            dcp_comm_packed_a2a=True,
+            packed_a2a_op=_packed_stub,
+        )
+        assert stub_calls == []
+        assert ag_out_rs_calls == [(1024, False, None)]
+        assert weight_calls == [(1024, None)]
+        assert rs_dtypes == [torch.float32]
+        assert out_pre_f32.dtype == torch.bfloat16
+        torch.testing.assert_close(
+            out_pre_f32, torch.full_like(q_pre, 11.0 / 6.0), atol=1e-2, rtol=1e-2
+        )
+
+        # 3. Prefill bucket (T=1024 > 512) with gqa_rs_bf16=True: falls back to
+        #    cp_lse_ag_out_rs while preserving rs_dtype=bfloat16 and
+        #    weight_in_out_dtype=True.
+        ag_out_rs_calls.clear()
+        weight_calls.clear()
+        rs_dtypes.clear()
+        out_pre_bf16 = cp_attention.forward_with_dcp(
             layer=layer,
             query=q_pre,
             key=k_pre,
@@ -596,7 +629,7 @@ def test_dcp_packed_a2a_and_gqa_rs_bf16_combined_decode_and_prefill(monkeypatch)
         assert ag_out_rs_calls == [(1024, True, torch.bfloat16)]
         assert weight_calls == [(1024, torch.bfloat16)]
         assert rs_dtypes == [torch.bfloat16]
-        assert out_pre.dtype == torch.bfloat16
+        assert out_pre_bf16.dtype == torch.bfloat16
         torch.testing.assert_close(
-            out_pre, torch.full_like(q_pre, 11.0 / 6.0), atol=1e-2, rtol=1e-2
+            out_pre_bf16, torch.full_like(q_pre, 11.0 / 6.0), atol=1e-2, rtol=1e-2
         )
