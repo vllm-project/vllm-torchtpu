@@ -30,7 +30,7 @@ vllm serve ... --kv-transfer-config '{
 | `window_blocks` | int | `1024` | How many blocks from the head of the free queue count as "near eviction". |
 | `max_requests_per_step` | int | `8` | Request granularity: at most this many held requests are stored per step. |
 | `granularity` | str | `"request"` | `"request"` stores a held request's whole chain at once. `"block"` stores only the held chunks whose blocks are in the window and keeps the request for the rest, so the host acts as a victim cache of HBM. |
-| `hold_all_chunks` | bool | `false` | Block granularity only: hold every keyed chunk of the request, not only those past `next_stored_chunk_idx` (vLLM moves that index past the chunks a request hit in HBM when it loaded anything from the host). |
+| `hold_all_chunks` | bool | `false` | Block granularity only: hold every storable chunk of the request, not only those past `next_stored_chunk_idx` (vLLM moves that index past the chunks a request hit in HBM when it loaded anything from the host). |
 | `late_store` | bool | `false` | Block granularity only: a held chunk whose block is reallocated before the window reaches it is stored in that same step, before the step's forward or a load overwrites the block. |
 
 The values must have the listed types (`"false"` is rejected, not read as false); the server raises at startup otherwise.
@@ -40,7 +40,7 @@ Every 30 seconds the scheduler logs a `KV write-back` line with the steps, the b
 ### Limits
 
 - Write-back raises at startup when an offloaded KV cache group is sliding-window or Mamba.
-- Request granularity counts a held block as reallocated, and finishes its holder without a store, when the block also leaves the free queue in the step its holder is held (the hash is recorded after that step's allocation), when it is a KV block copy destination, or when it was held without a hash (a chunk the prefix cache never committed).
+- Request granularity counts a held block as reallocated, and finishes its holder without a store, when the block also leaves the free queue in the step it is first held (the hash is recorded after that step's allocation; a block an earlier holder still holds keeps that holder's hash), when it is a KV block copy destination, or when it was held without a hash (a chunk the prefix cache never committed).
 - `late_store` tells a reallocated held block from a prefix hit by the block's hash, recorded when the request is held: vLLM resets the hash when it hands the block out again and keeps it on a prefix hit. A block held without a hash (a chunk the prefix cache never committed) cannot be a prefix hit, so it counts as reallocated when it leaves the free queue. Three cases skip or cancel the late store instead of saving the chunk:
   - A held block that is a KV block copy destination (its bytes are overwritten by the copy before a late store would read them; the chunk is forgotten).
   - A holder registered in the same step (its last forward may not have been fenced yet; if it is the only holder, the block is forgotten).
