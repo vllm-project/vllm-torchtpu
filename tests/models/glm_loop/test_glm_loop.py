@@ -27,7 +27,7 @@ import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from vllm.model_executor.models.interfaces import SupportsKVCacheGrouping, SupportsPP
+from vllm.model_executor.models.interfaces import SupportsKVCacheGrouping, supports_pp
 from vllm.v1.kv_cache_interface import (
     KVCacheTensor,
     MLAAttentionSpec,
@@ -58,6 +58,7 @@ from vllm_torchtpu.models.glm_loop.layout import (
 )
 from vllm_torchtpu.platforms.tpu_platform import _override_supported_kv_cache_layouts
 from vllm_torchtpu.runner.kv_cache_manager import (
+    DcpShardedAttentionLayer,
     LoopSourceAttentionLayer,
     _resolve_attention_regions,
 )
@@ -706,6 +707,7 @@ def test_dual_bank_mla_satisfies_loop_source_protocol_and_validates_regions(
     bound = later.mla_attn.mla_attn
     assert isinstance(bound, GlmLoopDualBankMLAAttention)
     assert isinstance(bound, LoopSourceAttentionLayer)
+    assert isinstance(bound, DcpShardedAttentionLayer)
     assert not isinstance(src_core, LoopSourceAttentionLayer)
     assert bound.loop_source_layer_name == "model.layers.4.self_attn.mla_attn"
     assert bound.source_mla is src_core
@@ -986,7 +988,7 @@ def test_glm_loop_backbone_selection_seam(monkeypatch: pytest.MonkeyPatch) -> No
     """GlmLoopForCausalLM implements SupportsKVCacheGrouping/SupportsPP and
     instantiates its backbone via resolve_glm_loop_backbone_cls."""
     assert issubclass(glm_model.GlmLoopForCausalLM, SupportsKVCacheGrouping)
-    assert issubclass(glm_model.GlmLoopForCausalLM, SupportsPP)
+    assert supports_pp(glm_model.GlmLoopForCausalLM)
     assert (
         glm_model.resolve_glm_loop_backbone_cls(sentinel.vllm_config)
         is glm_generic.GlmLoopModel
