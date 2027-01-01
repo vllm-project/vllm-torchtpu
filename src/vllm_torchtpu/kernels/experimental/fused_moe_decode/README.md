@@ -75,6 +75,11 @@ fit in 1, 2, 4 or 8, the kernel all-reduces only those rows' partials, in one
 hop; the rows past them (padding rows, which route nowhere) come back 0
 instead of the shared expert's output.
 
+Up to 64 padded rows (the dense loop) the replica balance may split a
+replicated expert's blocks in two halves, one on each holder, so that
+expert's sum runs on two ranks: its output can differ in the last bits from
+a whole-expert balance.
+
 ### Serving
 
 `layers/adapter/fused_moe_decode.py` arms eligible layers once after load. That

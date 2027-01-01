@@ -530,6 +530,40 @@ def test_replica_placement():
         assert held == {(b, j) for b in range(n) for j in range(REPLICAS)}
 
 
+def test_replica_halves_balance():
+    """Half-expert replica balance: every touched replicated expert's two
+    halves each run on exactly one of its holders, untouched ones stay home,
+    and on a hot block the busiest rank streams fewer halves than twice the
+    whole-expert balance's busiest (3 vs 4 here: 3 touched experts at block
+    0, two of them replicated to block 1)."""
+    rng = np.random.default_rng(5)
+    for n, r in ((2, 2), (8, REPLICAS), (8, 18)):
+        for _ in range(20):
+            touched_np = rng.random((n, r)) < 0.4
+            own = touched_np.sum(1) + rng.integers(0, 4, n)
+            touched = [[jnp.asarray(t) for t in row] for row in touched_np]
+            loads = [jnp.int32(v) for v in own]
+            halves = kernel_module._balance_replica_halves(touched, loads, n=n, r=r)
+            got = np.asarray([[int(v) for v in row] for row in halves])
+            assert ((got >= 0) & (got <= 2)).all()
+            assert (got[~touched_np] == 0).all()
+            per_rank = 2 * own
+            for b in range(n):
+                for j in range(r):
+                    per_rank[b] -= got[b, j]
+                    per_rank[replica_holder_block(b, j, n)] += got[b, j]
+            assert per_rank.sum() == 2 * own.sum() and (per_rank >= 0).all()
+    touched = [[jnp.asarray(True)] * 2, [jnp.asarray(False)] * 2]
+    loads = [jnp.int32(3), jnp.int32(0)]
+    halves = kernel_module._balance_replica_halves(touched, loads, n=2, r=2)
+    flags = kernel_module._balance_replicas(touched, loads, n=2, r=2)
+    half_loads = [6 - int(halves[0][0]) - int(halves[0][1])]
+    half_loads.append(int(halves[0][0]) + int(halves[0][1]))
+    whole_loads = [3 - int(flags[0][0]) - int(flags[0][1])]
+    whole_loads.append(int(flags[0][0]) + int(flags[0][1]))
+    assert max(half_loads) == 3 and 2 * max(whole_loads) == 4
+
+
 def _xla_routes(scores, bias, renormalize=True):
     """moe_routing.select_experts' noaux top-k in XLA: the routes the GMM path
     hands the kernel (bf16 weights, global ids)."""
