@@ -14,7 +14,7 @@
 """Generic runner hook points (`ModelHooks`): no-op defaults leave the
 runner's path unchanged; each registered hook runs at its call site."""
 
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from types import SimpleNamespace as NS
 from unittest.mock import MagicMock
 
@@ -724,6 +724,7 @@ def _sv_runner(hooks=None, *, no_top_k=True):
     runner.rejection_sampler = RejectionSampler(spec_config, torch.device("cpu"))
     runner.sample_from_logits_func = runner.sample_from_logits
     runner._sampler_topk_candidates = lambda *_args: 0
+    runner._sampling_param_uploads = OrderedDict()
     runner.device = torch.device("cpu")
     runner._unfenced_h2d_sources = []
     runner._registered_h2d_sources = set()

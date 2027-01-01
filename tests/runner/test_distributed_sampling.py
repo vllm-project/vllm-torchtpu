@@ -19,6 +19,7 @@ import inspect
 import logging
 import math
 import threading
+from collections import OrderedDict
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -1081,6 +1082,7 @@ def test_runner_sample_distributed_routes_mode_and_preserves_fp32_temperature(mo
     runner._distributed_sampling_owner = owner
     runner.input_batch = ib
     runner.vocab_size = 512
+    runner._sampling_param_uploads = OrderedDict()
     runner.device = torch.device("cpu")
     runner._unfenced_h2d_sources = []
     runner._registered_h2d_sources = set()
@@ -1667,6 +1669,7 @@ def test_cutoff_search_samples_greedy_small_top_k_and_pure_temp_chunk(
     runner = object.__new__(TPUModelRunner)
     runner.input_batch = ib
     runner.vocab_size = _SEARCH_VOCAB
+    runner._sampling_param_uploads = OrderedDict()
     runner.device = torch.device("cpu")
     runner._unfenced_h2d_sources = []
     runner._registered_h2d_sources = set()
