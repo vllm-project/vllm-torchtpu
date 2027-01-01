@@ -1292,7 +1292,13 @@ def test_fused_norm_quantize_rows_matches_norm_then_quantize(with_residual):
 def test_fused_norm_gate_and_se_matches_norm_then_gate_and_se():
     """The fused post-attention op is the GemmaRMSNorm of the residual sum
     followed by the FP8 router and shared-expert math, checked against the
-    host path's torch implementation of that math."""
+    host path's torch implementation of that math.
+
+    Row 0 is all zeros, as a padded row is: its normed row and its
+    shared-expert intermediate are zero, so both zero-amax guards of the
+    per-row FP8 scales run (without them the reciprocal scale is inf and
+    the row's outputs NaN). Every per-channel weight scale differs, so a
+    scale vector read at the wrong channel moves the outputs."""
     import jax.numpy as jnp
 
     torch.manual_seed(0)
@@ -1300,14 +1306,18 @@ def test_fused_norm_gate_and_se_matches_norm_then_gate_and_se():
     hidden, n_gate, n_inter, rows = 256, 64, 32, 8
     x = torch.randn(rows, hidden, dtype=torch.bfloat16)
     residual = torch.randn(rows, hidden, dtype=torch.bfloat16)
+    x[0] = 0
+    residual[0] = 0
     weight = torch.randn(hidden) * 0.1
     w_gate_gu = jnp.asarray(
         (torch.randn(hidden, n_gate + 2 * n_inter) * 8).numpy(), jnp.float8_e4m3fn
     )
-    s_gate_gu = jnp.full((n_gate + 2 * n_inter,), 0.01, jnp.float32)
+    s_gate_gu = jnp.asarray(
+        (0.005 + 0.01 * torch.rand(n_gate + 2 * n_inter)).numpy(), jnp.float32
+    )
     w_se_gate = _bf16_jnp(torch.randn(hidden) * 0.02)
     w_down = jnp.asarray((torch.randn(n_inter, hidden) * 8).numpy(), jnp.float8_e4m3fn)
-    s_down = jnp.full((hidden,), 0.01, jnp.float32)
+    s_down = jnp.asarray((0.005 + 0.01 * torch.rand(hidden)).numpy(), jnp.float32)
     w_plus_one = jnp.asarray((1.0 + weight.float()).numpy())
 
     logits, se_out, h_bf16, res_out = patch_mod._norm_fp8_gate_and_se_jax(
@@ -1356,6 +1366,10 @@ def test_fused_norm_gate_and_se_matches_norm_then_gate_and_se():
     np.testing.assert_allclose(
         np.asarray(se_out, np.float32), ref_se.float().numpy(), rtol=2**-7, atol=1e-3
     )
+    # The zero row: both outputs finite and zero, as on the host path.
+    assert not np.asarray(h_bf16, np.float32)[0].any()
+    np.testing.assert_array_equal(np.asarray(logits, np.float32)[0], 0.0)
+    np.testing.assert_array_equal(np.asarray(se_out, np.float32)[0], 0.0)
 
 
 def _tpu_rows(dtype=torch.bfloat16) -> SimpleNamespace:
