@@ -1470,6 +1470,7 @@ def fused_ep_moe_v2(
         elif ragged_dispatch:
             from vllm_torchtpu.kernels.fused_moe.v2.topology_all_gather import (
                 ragged_all_gather,
+                write_own_rows,
             )
 
             topk_weights, packed, local_blocks, block_hist, row_routes = select_local(
@@ -1482,11 +1483,11 @@ def fused_ep_moe_v2(
             # ahead of it on the links, they would hold up the payload the
             # routing plan waits for (compilation/moe_schedule.py).
             count = jnp.maximum(_live_rows(row_routes), RAGGED_DISPATCH_MIN_ROWS)
-            q_g = lax.dynamic_update_slice_in_dim(
+            q_g = write_own_rows(
                 ragged_all_gather(q_l, count, ax, gather_topology.masks),
                 q_l,
-                rank_l[0, 0] * t_local,
-                axis=0,
+                count,
+                rank_l[0, 0],
             )
         else:
             q_g = lax.all_gather(q_l, ax, axis=0, tiled=True)

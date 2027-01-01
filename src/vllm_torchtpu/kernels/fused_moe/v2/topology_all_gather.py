@@ -184,6 +184,39 @@ _COUNT_WORDS = 128
 _RAGGED_STREAMS = (("A", 1), ("A", 2), ("A", 3), ("B", 1), ("B", 2), ("B", 3))
 
 
+# Row counts the calling shard's own rows are written in, smaller than its
+# block (which is always the last): a lockstep prefill step's shards without
+# the chunk hold a decode batch's rows, tens to a few hundred.
+_OWN_ROWS_SIZES = (64, 256)
+
+
+def write_own_rows(
+    gathered: jax.Array, x: jax.Array, count: jax.Array, block: jax.Array
+) -> jax.Array:
+    """`gathered` with the first `count` rows of x written into its block
+    `block` (i32 [1] each): the calling shard's part of a ragged_all_gather,
+    which leaves its own block unwritten.
+
+    Only the smallest of _OWN_ROWS_SIZES rows that covers the count is
+    written; no row past the count is in any expert's slab. At the prefill
+    buckets of a lockstep step most shards hold only a few live rows, so a
+    copy of the whole block (5 MB at 1024 rows) is mostly padding, and it runs
+    after the gather, on the path to the expert kernel of the shard the rows
+    reach last. (A DMA of the rows straight from HBM to HBM is no way around
+    it: it moves about 35 GB/s, 160 us for the 1024 rows of a chunk.)
+    """
+    t = x.shape[0]
+    sizes = sorted({min(s, t) for s in _OWN_ROWS_SIZES} | {t})
+    index = jnp.sum(jnp.asarray(sizes[:-1], jnp.int32) < count.reshape(-1)[0])
+
+    def put(rows):
+        return lambda g: lax.dynamic_update_slice_in_dim(
+            g, x[:rows], block.reshape(-1)[0] * t, axis=0
+        )
+
+    return lax.switch(index, [put(rows) for rows in sizes], gathered)
+
+
 def _align_rows(n):
     return (n + _RAGGED_ROW_ALIGN - 1) // _RAGGED_ROW_ALIGN * _RAGGED_ROW_ALIGN
 
