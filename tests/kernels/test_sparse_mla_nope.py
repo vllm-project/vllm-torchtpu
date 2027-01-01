@@ -176,6 +176,29 @@ def test_nope_only_sparse_attention_lowers_for_every_bucket(
     assert "MLA-sparsecore-p_nope" in mlir
 
 
+@pytest.mark.parametrize("chunk", (4, 16))
+@pytest.mark.parametrize("batch", (1, 2))
+def test_nope_only_decode_chunks_lower_at_each_batch(chunk, batch):
+    # Decode chunks attend `batch` rows a grid step; at two rows the kernel
+    # also takes the live end (a batch's last row past it is skipped).
+    def attend(q, nope, topk, pages, cu_q_lens, distribution):
+        return sparse_kernel.sparse_ragged_paged_attention(
+            q,
+            nope,
+            None,
+            topk,
+            pages,
+            cu_q_lens,
+            distribution,
+            sm_scale=0.0625,
+            cache_layout=sparse_kernel.SPARSECORE_CACHE_LAYOUT,
+            small_chunk_batch_size=batch,
+        )
+
+    mlir = _export(attend, *_seq_inputs(chunk))
+    assert f"MLA-sparsecore-p_nope-bz_{batch}-gcz_{chunk}" in mlir
+
+
 @pytest.mark.parametrize("chunk,decode", [(16, True), (64, True), (256, False)])
 def test_nope_only_decode_chunks_declare_their_cost(chunk, decode):
     # Decode chunks carry a cost estimate (and right-sized VMEM) so XLA can
