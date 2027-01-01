@@ -1331,6 +1331,48 @@ class TestSchedulerFenceFlow(unittest.TestCase):
         self.assertIn(7, meta.finished_store_job_ids)
         self.assertFalse(manager.is_job_launched(7))
 
+    def test_flush_drains_store_before_load_reuses_its_block(self):
+        store = FakeKVCacheStore()
+        manager = make_manager(store)
+        manager.prepare_store([_key(0)], _ctx())
+        sched = _make_real_scheduler(manager, prefix_lookup_log=True)
+        restore_log = sched._restore_log
+        assert restore_log is not None
+        self._build_meta(
+            sched, self._stock_meta(store_jobs={7: self._store_job([_key(0)], [5])})
+        )
+        self._ack(sched, [7], count=2)
+        self.assertTrue(manager.is_job_launched(7))
+
+        seed_host_entries(store, _key(1))
+        manager.prepare_load([_key(1)], _ctx("r2"))
+        step = self._stock_meta(
+            jobs_to_flush={7},
+            load_jobs={8: self._load_job([_key(1)], [5], req_id="r2")},
+        )
+
+        # Block 5 is still the source of the save until the first poll.
+        poll_save = store.poll_save_status
+
+        def finish_save_on_poll():
+            self.assertEqual(store.calls_named("load"), [])
+            self.assertNotIn(8, restore_log.jobs)
+            store.complete_save(sub_hashes(_key(0)))
+            return poll_save()
+
+        with patch.object(store, "poll_save_status", side_effect=finish_save_on_poll):
+            meta = self._build_meta(sched, step)
+        self.assertEqual(meta.finished_store_job_ids, [7])
+        self.assertTrue(manager.is_job_launched(8))
+        self.assertIn(8, restore_log.jobs)
+
+        store.complete_load(sub_hashes(_key(1)))
+        meta = self._build_meta(sched, self._stock_meta())
+        self.assertEqual(meta.finished_load_jobs, {8: "r2"})
+        self.assertNotIn(8, restore_log.jobs)
+        self.assertEqual(meta.failed_load_req_ids, set())
+        self.assertEqual(meta.finished_store_job_ids, [])
+
 
 class _FakeFinishedRequest:
     """Request stand-in for the finished-request store path."""

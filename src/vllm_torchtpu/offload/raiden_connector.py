@@ -383,27 +383,6 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             )
             new_fence_ids.add(job_id)
 
-        # Submit load jobs immediately: destination HBM blocks are freshly
-        # allocated and safe to write into.
-        for job_id, job in meta.load_jobs.items():
-            src_spec, dst_spec = job.src_spec, job.dst_spec
-            assert isinstance(src_spec, RaidenLoadStoreSpec)
-            assert isinstance(dst_spec, GPULoadStoreSpec)
-            device_block_ids = dst_spec.block_ids.tolist()
-            assert len(device_block_ids) == len(src_spec.keys), (
-                len(device_block_ids),
-                len(src_spec.keys),
-            )
-            if self._restore_log is not None:
-                self._restore_log.record_start(job_id, src_spec.keys, job.req_id)
-            manager.submit_load_job(
-                job_id,
-                src_spec.keys,
-                device_block_ids,
-                job.req_id,
-                pinned=src_spec.pinned,
-            )
-
         # Handle jobs_to_flush (source blocks are about to be recycled):
         # - Cancel fence-pending stores before they start.
         # - Synchronously drain launched stores so DMA finishes before blocks
@@ -430,6 +409,28 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         drained = manager.drain_jobs(launched_flush_ids) if launched_flush_ids else []
         if self._restore_log is not None and drained:
             self._restore_log.record_ended(drained, poll=False)
+
+        # A load can reuse a block read by a store in jobs_to_flush. Drain
+        # that store before submitting the load, even within the same step.
+        for job_id, job in meta.load_jobs.items():
+            src_spec, dst_spec = job.src_spec, job.dst_spec
+            assert isinstance(src_spec, RaidenLoadStoreSpec)
+            assert isinstance(dst_spec, GPULoadStoreSpec)
+            device_block_ids = dst_spec.block_ids.tolist()
+            assert len(device_block_ids) == len(src_spec.keys), (
+                len(device_block_ids),
+                len(src_spec.keys),
+            )
+            if self._restore_log is not None:
+                self._restore_log.record_start(job_id, src_spec.keys, job.req_id)
+            manager.submit_load_job(
+                job_id,
+                src_spec.keys,
+                device_block_ids,
+                job.req_id,
+                pinned=src_spec.pinned,
+            )
+
         polled = manager.poll_finished_jobs()
         if self._restore_log is not None:
             self._restore_log.record_ended(polled, poll=True)
