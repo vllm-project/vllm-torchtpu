@@ -190,5 +190,5 @@ for j in "${created[@]}"; do
 done
 cat "$out/verdict" "$out"/d[0-9]/verdict 2>/dev/null | grep -E 'smoke|window|MISS|PASS|GSM8K' || true
 [[ " $PHASES " == *" 1a "* ]] && python3 "$repo/scripts/dsv41_bench/probes/pd_score.py" "$out/1a"
-[[ " $PHASES " == *" 2 "* ]] && find "$out" -path '*/2/*' -name summary.tsv -exec cat {} +  # one per D, on its share of the chips
 log "results in $out"
+[[ " $PHASES " != *" 2 "* || $D_TOPO != dp16 ]] || python3 "$repo/scripts/dsv41_bench/cdk/pd_check.py" "$out"  # the exit status
