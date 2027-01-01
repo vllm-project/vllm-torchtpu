@@ -350,6 +350,13 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_LOCAL_RANK_OFFSET",
     "TPU_SHARDED_LOAD_SYNC_EVERY",
     "TPU_HOST_HEAP_REPORT",
+    # Host-only dispatch cuts (runner/aot_fast_path.py, fwd_direct.py,
+    # dynamo_direct.py): never enter traced graphs or alter compiled HLO.
+    "TPU_HOST_AOT_LEAN_EPILOGUE",
+    "TPU_HOST_SPLIT_DIRECT_CALL",
+    "TPU_HOST_FWD_DIRECT",
+    "TPU_HOST_FWD_DIRECT_RECHECK",
+    "TPU_HOST_DYNAMO_DIRECT",
     "VLLM_TPU_CPU_PIN",
     "VLLM_TPU_CPU_PIN_EXCLUDE_CPUS",
     "VLLM_TPU_TOKEN_COPY_HANDOFF",

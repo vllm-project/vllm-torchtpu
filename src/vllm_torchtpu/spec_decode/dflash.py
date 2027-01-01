@@ -898,9 +898,16 @@ class DFlashProposer:
         with set_vllm_model_wrapper_context(
             mesh=self.runner.mesh, vllm_config=self.vllm_config
         ):
-            self._tpu_precompute_and_update_kv_cache(
-                target_hidden, positions, draft_md_tuple
-            )
+            if envs.TPU_HOST_DYNAMO_DIRECT:
+                from vllm_torchtpu.runner.dynamo_direct import direct_method
+
+                direct_method(self, "_tpu_precompute_and_update_kv_cache")(
+                    self, target_hidden, positions, draft_md_tuple
+                )
+            else:
+                self._tpu_precompute_and_update_kv_cache(
+                    target_hidden, positions, draft_md_tuple
+                )
 
     def _chunk_has_active_draft_slots(self, chunk: DraftChunkInputs) -> bool:
         """Whether any token in ``chunk`` writes to a non-null compact draft
@@ -1984,6 +1991,22 @@ class DFlashProposer:
             ),
             _without_layerwise_kv_connector(),
         ):
+            if envs.TPU_HOST_DYNAMO_DIRECT:
+                from vllm_torchtpu.runner.dynamo_direct import direct_method
+
+                return direct_method(self, "_dflash_folded_forward_and_sample")(
+                    self,
+                    next_tokens_device,
+                    ctx.query_start_loc,
+                    ctx.seq_lens,
+                    draft_lengths,
+                    ctx.request_distribution,
+                    seq_lens_buffer,
+                    block_size,
+                    padded_len,
+                    self.mask_token_id,
+                    INVALID_TOKEN_ID,
+                )
             return self._dflash_folded_forward_and_sample(
                 next_tokens_device,
                 ctx.query_start_loc,

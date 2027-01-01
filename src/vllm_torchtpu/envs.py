@@ -321,6 +321,11 @@ if TYPE_CHECKING:
     TPU_HOST_SAMPLING_PARAMS_REUSE: bool = False
     TPU_HOST_SKIP_GUARD_EVAL_AFTER_STEPS: int = 0
     TPU_HOST_KEEP_INPUT_MUTATIONS: int = 0
+    TPU_HOST_AOT_LEAN_EPILOGUE: int = 0
+    TPU_HOST_SPLIT_DIRECT_CALL: bool = False
+    TPU_HOST_FWD_DIRECT: int = 0
+    TPU_HOST_FWD_DIRECT_RECHECK: int = 32
+    TPU_HOST_DYNAMO_DIRECT: bool = False
     TPU_ASYNC_DRAFT_BEFORE_CONNECTOR_DRAIN: bool = False
     TPU_HOST_DEFER_PREV_RESULTS: bool = False
     TPU_HOST_ASYNC_PARSE_ONCE: bool = False
@@ -2788,6 +2793,28 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_HOST_KEEP_INPUT_MUTATIONS": env_nonnegative_int(
         "TPU_HOST_KEEP_INPUT_MUTATIONS", 0
     ),
+    # Replace AOTAutograd's per-input mutated-buffer copy_ epilogue with one
+    # torch._foreach_copy_ (1) or a tight copy_ loop (2) for plain data
+    # mutations (runner/aot_fast_path.py). Bitwise identical; 0 = off.
+    "TPU_HOST_AOT_LEAN_EPILOGUE": env_nonnegative_int("TPU_HOST_AOT_LEAN_EPILOGUE", 0),
+    # Bypass torch_tpu's _SplitCompiledExecutable FX forward when the split
+    # graph is a single partition without recompile_fn (runner/aot_fast_path.py).
+    "TPU_HOST_SPLIT_DIRECT_CALL": env_bool("TPU_HOST_SPLIT_DIRECT_CALL", default=False),
+    # Call warm compiled backbone executables directly with key verification
+    # and periodic full-capture rechecks (runner/fwd_direct.py). 0 = off,
+    # 1 = 1 predicted capture, 2 = 9 predicted captures.
+    "TPU_HOST_FWD_DIRECT": env_nonnegative_int("TPU_HOST_FWD_DIRECT", 0),
+    # Initial recheck interval N for TPU_HOST_FWD_DIRECT: re-runs a full torch
+    # capture after N direct forwards (doubling after 4 clean rechecks up to
+    # max(N, 2048)) and disables the key on any discrepancy. 0 disables
+    # periodic rechecks.
+    "TPU_HOST_FWD_DIRECT_RECHECK": env_nonnegative_int(
+        "TPU_HOST_FWD_DIRECT_RECHECK", 32
+    ),
+    # Call cached Dynamo bytecode directly for compiled runner helpers,
+    # evaluating the selected entry's full guard manager on every call
+    # (runner/dynamo_direct.py). Bitwise identical; False = off.
+    "TPU_HOST_DYNAMO_DIRECT": env_bool("TPU_HOST_DYNAMO_DIRECT", default=False),
     # Pin each worker's host threads near its chip after warmup: "numa" (the
     # CPUs of the chip's NUMA node) or "core" (the step thread alone on one
     # physical core of that node). See worker/cpu_pinning.py.

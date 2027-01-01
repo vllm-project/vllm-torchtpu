@@ -181,7 +181,7 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
 from vllm_torchtpu.platforms import prefill_only_buckets
 from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
 from vllm_torchtpu.platforms.tpu_block_size_utils import unified_kv_layout_enabled
-from vllm_torchtpu.runner import greedy_top_tokens, row_sharded_hidden
+from vllm_torchtpu.runner import fwd_direct, greedy_top_tokens, row_sharded_hidden
 from vllm_torchtpu.runner import min_tokens as min_tokens_mask
 from vllm_torchtpu.runner import utils as runner_utils
 from vllm_torchtpu.runner.bucket_stats import BucketStats
@@ -3152,7 +3152,12 @@ class TPUModelRunner(GPUModelRunner):
                 padded_token_in_tpu_pre_next_tokens_indices
             ).to(self.device, non_blocking=True)
 
-        return _substitute_placeholder_token(
+        sub_fn = _substitute_placeholder_token
+        if envs.TPU_HOST_DYNAMO_DIRECT:
+            from vllm_torchtpu.runner.dynamo_direct import direct_function
+
+            sub_fn = direct_function(_substitute_placeholder_token)
+        return sub_fn(
             input_ids,
             cur_input_indices,
             pre_next_tokens_indices,
@@ -3640,7 +3645,12 @@ class TPUModelRunner(GPUModelRunner):
         src_len = self.max_num_reqs * (
             1 + self.speculative_config.num_speculative_tokens
         )
-        src, spec_num_rejected = spec_substitution_glue(
+        glue = spec_substitution_glue
+        if envs.TPU_HOST_DYNAMO_DIRECT:
+            from vllm_torchtpu.runner.dynamo_direct import direct_function
+
+            glue = direct_function(spec_substitution_glue)
+        src, spec_num_rejected = glue(
             nt_chunk,
             drafts_chunk,
             md.draft_lengths,
@@ -3980,6 +3990,10 @@ class TPUModelRunner(GPUModelRunner):
             if envs.TPU_SPEC_GLUE_FUSION:
                 self._log_spec_glue_once("TPU_SPEC_GLUE_FUSION")
                 subtract = subtract_num_rejected_tokens_compiled
+                if envs.TPU_HOST_DYNAMO_DIRECT:
+                    from vllm_torchtpu.runner.dynamo_direct import direct_function
+
+                    subtract = direct_function(subtract_num_rejected_tokens_compiled)
 
             seq_idx_np = np.full(target_num_reqs, -1, dtype=np.int32)
             pos_idx_np = np.full(padded_total_num_scheduled_tokens, -1, dtype=np.int32)
@@ -4817,14 +4831,17 @@ class TPUModelRunner(GPUModelRunner):
                 assert spec_decode_metadata is not None
                 self._log_spec_glue_once("TPU_SPEC_SUBST_EXTRACT_FUSION")
                 src, prefix_len = fused_src
-                input_ids, spec_decode_metadata.draft_token_ids = (
-                    substitute_and_extract_drafts(
-                        src,
-                        self.input_ids,
-                        prefix_len,
-                        spec_decode_metadata.final_logits_indices,
-                        spec_decode_metadata.target_logits_indices,
-                    )
+                subst_extract_fn = substitute_and_extract_drafts
+                if envs.TPU_HOST_DYNAMO_DIRECT:
+                    from vllm_torchtpu.runner.dynamo_direct import direct_function
+
+                    subst_extract_fn = direct_function(substitute_and_extract_drafts)
+                input_ids, spec_decode_metadata.draft_token_ids = subst_extract_fn(
+                    src,
+                    self.input_ids,
+                    prefix_len,
+                    spec_decode_metadata.final_logits_indices,
+                    spec_decode_metadata.target_logits_indices,
                 )
             else:
                 input_ids = self._apply_async_token_substitution(
@@ -4975,6 +4992,7 @@ class TPUModelRunner(GPUModelRunner):
                     positions=self.position_ids,
                     inputs_embeds=inputs_embeds,
                     intermediate_tensors=intermediate_tensors,
+                    direct=fwd_direct.ACTIVE,
                 )
             row_shards = (
                 row_sharded_hidden.row_shards_of(hidden_states, num_tokens_padded)
@@ -6136,9 +6154,16 @@ class TPUModelRunner(GPUModelRunner):
                 logits, md.bonus_logits_indices, md.target_logits_indices
             )
         else:
-            bonus_logits, target_logits = self.spec_gather_bonus_and_target_logits(
-                logits, md.bonus_logits_indices, md.target_logits_indices
-            )
+            if envs.TPU_HOST_DYNAMO_DIRECT:
+                from vllm_torchtpu.runner.dynamo_direct import direct_method
+
+                bonus_logits, target_logits = direct_method(
+                    self, "spec_gather_bonus_and_target_logits"
+                )(self, logits, md.bonus_logits_indices, md.target_logits_indices)
+            else:
+                bonus_logits, target_logits = self.spec_gather_bonus_and_target_logits(
+                    logits, md.bonus_logits_indices, md.target_logits_indices
+                )
             if grammar_output is not None:
                 target_logits, bonus_logits = (
                     self.structured_decoding_manager.mask_spec_logits(
@@ -6359,6 +6384,39 @@ class TPUModelRunner(GPUModelRunner):
             split_tp=split_tp,
             scheduled_spec_decode_tokens=scheduled_spec_decode_tokens,
         )
+        if envs.TPU_HOST_DYNAMO_DIRECT:
+            from vllm_torchtpu.runner.dynamo_direct import direct_function
+
+            row_split_rank = split_args[0] if len(split_args) >= 1 else None
+            row_split_tp = split_args[1] if len(split_args) >= 2 else 1
+            rows_scoped = split_args[2] if len(split_args) >= 3 else False
+            out, self._synthetic_rng_counter = direct_function(
+                random_rejection_sample_keyed
+            )(
+                md.draft_token_ids,
+                target_logits,
+                bonus_logits,
+                md.draft_lengths,
+                md.segment_ids,
+                md.group_indices,
+                self.speculative_config.num_speculative_tokens,
+                req_temperatures,
+                req_top_k,
+                req_top_p,
+                self._get_synthetic_rng_counter(),
+                self.rejection_sampler.synthetic_conditional_rates,
+                self.rejection_sampler.synthetic_mode,
+                topk_candidates,
+                apply_topk_topp,
+                apply_top_k,
+                row_split_rank,
+                row_split_tp,
+                rows_scoped,
+                draft_probs,
+                bool(draft_probs_split),
+                bool(self.rejection_sampler.block_mode),
+            )
+            return out
         extra_kw: dict[str, object] = {}
         if draft_probs is not None:
             extra_kw["draft_probs"] = draft_probs
@@ -10856,19 +10914,35 @@ class TPUModelRunner(GPUModelRunner):
         padding_state.update(num_valid_tokens, num_tokens_padded)
 
     def forward_model(
-        self, input_ids, positions, inputs_embeds=None, intermediate_tensors=None
+        self,
+        input_ids,
+        positions,
+        inputs_embeds=None,
+        intermediate_tensors=None,
+        direct=None,
     ):
         # @support_torch_compile annotations will be put on the vLLM model if it
         # supports torch.compile
         kwargs = {}
         if intermediate_tensors is not None:
             kwargs["intermediate_tensors"] = intermediate_tensors
-        out = self.model(
-            input_ids=input_ids,
-            positions=positions,
-            inputs_embeds=inputs_embeds,
-            **kwargs,
-        )
+        # direct: TPU_HOST_FWD_DIRECT's switch (runner/fwd_direct.py), passed
+        # only by execute_model's real forwards, never by dummy/precompile runs.
+        if direct is not None:
+            out = direct(
+                self.model,
+                input_ids=input_ids,
+                positions=positions,
+                inputs_embeds=inputs_embeds,
+                **kwargs,
+            )
+        else:
+            out = self.model(
+                input_ids=input_ids,
+                positions=positions,
+                inputs_embeds=inputs_embeds,
+                **kwargs,
+            )
         # A stage before the last returns the tensors the next stage
         # consumes rather than hidden states to sample from.
         if isinstance(out, IntermediateTensors):
