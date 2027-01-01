@@ -65,6 +65,12 @@ SEQUENCE_PARALLEL_VISION_ARCHITECTURES = (
 # an override.
 MOE_REMOTE_SCATTER_KEY = "tpu_moe_remote_scatter"
 
+# Opt-in packed MoE dispatch: gather hidden states and router logits in one
+# all-gather when both are 2-D with the same dtype. Off by default.
+# TODO: Drop this switch once HLO and a prefill/decode A/B justify packing by
+# default.
+MOE_PACKED_DISPATCH_KEY = "tpu_moe_packed_dispatch"
+
 # Fraction of the VMEM limit, in (0, 1], that the routing_gmm tile plan of
 # `TPU_USE_ROUTING_MOE=1` layers may use (tokamax
 # `RoutingGmmPlan.vmem_usage_fraction`). Unset keeps tokamax's default (0.9).
@@ -74,6 +80,14 @@ ROUTING_MOE_GMM_VMEM_FRACTION_KEY = "tpu_routing_moe_gmm_vmem_fraction"
 
 # Opt-in tokamax Batched RPA for dense Qwen4Exp attention layers. Off by default.
 ATTN_BATCHED_RPA_KEY = "tpu_attn_batched_rpa"
+
+# Opt-in fused Pallas gated-MLP activation + dynamic FP8 quantization ahead of
+# per-channel or per-tensor FP8 down_proj on TPU v7x (Gemma 4). Off by default:
+# the fused kernel is not bit-identical to the unfused path.
+# TODO(#5221): flip the default on TPU v7x once throughput, HBM, and eval
+# parity are validated across supported Gemma 4 TP configs and nightly CI is
+# clean, or remove this key once FP8 MLP fusion paths are consolidated.
+FUSED_GATED_MLP_FP8_KEY = "tpu_fused_gated_mlp_fp8"
 
 # PrefixAwareScheduler also counts the prompt tokens an `ExternalPrefixProbe`
 # KV connector (host offload) could load as warm. Off by default because host
@@ -96,19 +110,9 @@ DEFER_KV_CONNECTOR_INIT_KEY = "tpu_defer_kv_connector_init"
 # HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
 EMIT_PLACEMENT_KEY = "tpu_emit_placement"
 
-# Opt-in shared-stop-set min_tokens mask fused into
-# spec_bonus_and_target_argmax_masked via a 1D [vocab] boolean mask built from
-# STOP_IDS_WIDTH scalar comparisons instead of scattering into a flattened
-# [rows * vocab] copy. Off by default so servers that do not use min_tokens skip
-# compiling extra helper graphs per verify bucket during
-# _precompile_rejection_sampler; falls back to apply_stop_table for
-# heterogeneous, wide (> 8), or structured-output restore stop tables, and under
-# EP-DP lockstep the runner logs a warning and disables the setting so helper
-# graphs are not warmed. Listed in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS because
-# spec_bonus_and_target_argmax_masked is an isolated @helper_compile subgraph
-# (its helper cache dir is keyed by helper name, with graph fingerprint and
-# input metadata keying each entry inside that directory) and changes no
-# backbone, drafter, or existing helper graph.
+# Shared-stop min_tokens in greedy verify instead of 2D
+# logits.scatter(1, index, values). Off by default to skip extra helper graphs;
+# hash-ignored (@helper_compile). Exit: default on/drop after spec-decode A/B.
 MIN_TOKENS_SHARED_STOP_WHERE_KEY = "tpu_min_tokens_shared_stop_where"
 
 # Opt-in event-gated Stage-3 send registration on pipeline KV producers

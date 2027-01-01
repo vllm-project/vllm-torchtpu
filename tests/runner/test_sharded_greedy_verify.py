@@ -112,11 +112,11 @@ def test_resolve_rejects_ineligible_configs_and_accepts_valid(
     fake_proc = SimpleNamespace(org_vocab_size=200)
     owner = SimpleNamespace(lm_head=fake_head, logits_processor=fake_proc)
     with patch.object(
-        sgv.distributed_sampling, "_ineligible_reason", return_value=(owner, None)
-    ) as mock_ineligible:
+        sgv.distributed_sampling, "vocab_shard_head_owner", return_value=(owner, None)
+    ) as mock_owner:
         resolved = sgv.resolve(_make_runner(tp=2))
         assert resolved is not None
-        assert mock_ineligible.call_args.kwargs["dp_lockstep"] is False
+        assert mock_owner.call_args.kwargs["dp_lockstep"] is False
         assert resolved.vocab_size == 200
         assert resolved.tp_size == 2
         assert resolved.shard_width == 128
@@ -209,32 +209,32 @@ def test_masked_shard_argmax_matches_full_vocab_reference(
             ref_full[r, 9] = float("-inf")
     want = torch.argmax(ref_full, dim=-1, keepdim=True)
 
-    # Simulate rank 0 + all-gather across all ranks.
-    def _fake_ag(pair: torch.Tensor, dim: int = -1) -> torch.Tensor:
-        pairs = [pair]
-        for r in range(1, tp_size):
-            v_start = r * shard_width
-            local_r = full[:, v_start : v_start + shard_width]
-            col_ids = torch.arange(shard_width, dtype=torch.int32) + v_start
-            valid = col_ids < vocab_size
-            is_stop = (col_ids.unsqueeze(1) == stop_ids.unsqueeze(0)).any(dim=1)
-            masked = (~valid.unsqueeze(0)) | (
-                active_rows.unsqueeze(1) & is_stop.unsqueeze(0)
-            )
-            ml = torch.where(masked, torch.tensor(float("-inf"), dtype=dtype), local_r)
-            lmax, lidx = torch.max(ml, dim=-1)
-            pairs.append(
-                torch.stack(
-                    (
-                        lmax.to(torch.float32).contiguous().view(torch.int32),
-                        lidx.to(torch.int32) + v_start,
-                    ),
-                    dim=-1,
-                )
-            )
-        return torch.cat(pairs, dim=dim)
+    # Build every rank's pair with masked_shard_argmax_tokens itself (no copy
+    # of the mask logic in the test fake), then feed the concatenated real
+    # pairs into the final call.
+    captured_pairs: list[torch.Tensor] = []
 
-    with patch.object(sgv, "tensor_model_parallel_all_gather", side_effect=_fake_ag):
+    def _capture_ag(pair: torch.Tensor, dim: int = -1) -> torch.Tensor:
+        captured_pairs.append(pair.clone())
+        return pair.repeat(1, tp_size)
+
+    with patch.object(sgv, "tensor_model_parallel_all_gather", side_effect=_capture_ag):
+        for r in range(tp_size):
+            v_start = r * shard_width
+            sgv.masked_shard_argmax_tokens(
+                full[:, v_start : v_start + shard_width],
+                torch.tensor(v_start, dtype=torch.int32),
+                active_rows,
+                stop_ids,
+                vocab_size=vocab_size,
+                tp_size=tp_size,
+                shard_width=shard_width,
+            )
+
+    def _real_ag(_pair: torch.Tensor, dim: int = -1) -> torch.Tensor:
+        return torch.cat(captured_pairs, dim=dim)
+
+    with patch.object(sgv, "tensor_model_parallel_all_gather", side_effect=_real_ag):
         got = sgv.masked_shard_argmax_tokens(
             full[:, :shard_width],
             torch.tensor(0, dtype=torch.int32),
@@ -381,8 +381,10 @@ def test_sample_chunk_fast_and_late_fallback():
         )
         assert len(selected_calls) == 1 and len(full_calls) == 1
 
-        # Fast path with shared width-8 min_tokens stop set uploads stop tensors.
-        shared_stop = {0: (10, 0, (10, 11), False), 1: (10, 0, (10, 11), False)}
+        # Fast path with shared width-8 min_tokens stop set uploads the exact
+        # row mask and padded stop IDs. Request 1 is at num_output=9 so only
+        # its first verify row (row 2) is active; rows 0, 1 are active for req 0.
+        shared_stop = {0: (10, 0, (10, 11), False), 1: (10, 9, (10, 11), False)}
         toks, dense, tbl = sgv.sample_chunk_or_fallback(
             runner,
             sgv.GreedyVocabShardInputs(hs, lidx),
@@ -397,6 +399,31 @@ def test_sample_chunk_fast_and_late_fallback():
         )
         assert toks is not None and dense is None and tbl is None
         assert len(upload_calls) == 2
+        assert torch.equal(
+            upload_calls[0], torch.tensor([True, True, True, False], dtype=torch.bool)
+        )
+        assert torch.equal(
+            upload_calls[1],
+            torch.tensor([10, 11, 10, 10, 10, 10, 10, 10], dtype=torch.int32),
+        )
+
+        # restore_eos/restore_stop forces fallback with precomputed stop table.
+        restore_stop = {0: (10, 0, (10, 11), True)}
+        toks, dense, tbl = sgv.sample_chunk_or_fallback(
+            runner,
+            sgv.GreedyVocabShardInputs(hs, lidx),
+            md,
+            cur_start_idx=0,
+            cur_end_idx=2,
+            all_greedy=True,
+            grammar_output=None,
+            processors=(),
+            min_toks=restore_stop,
+            sampling_generator=None,
+        )
+        assert toks is None and dense is not None and tbl is not None
+        assert tbl[1].any()
+        assert len(selected_calls) == 2
 
         # Heterogeneous stop sets fall back to dense logits with precomputed table.
         het_stop = {0: (10, 0, (10, 11), False), 1: (10, 0, (12, 13), False)}
@@ -413,7 +440,7 @@ def test_sample_chunk_fast_and_late_fallback():
             sampling_generator=None,
         )
         assert toks is None and dense is not None and tbl is not None
-        assert len(selected_calls) == 2
+        assert len(selected_calls) == 3
 
 
 @pytest.mark.parametrize("synthetic_mode", [False, True])
@@ -550,6 +577,7 @@ def test_precompile_verify_warms_fused_decode_and_preselected(
         shard_width=16,
         vocab_start=torch.tensor(0, dtype=torch.int32),
         processor=SimpleNamespace(head_dtype=torch.bfloat16),
+        _zero_stop_cache={},
     )
 
     def _fused(_hs, lidx, *_rest):
@@ -570,11 +598,269 @@ def test_precompile_verify_warms_fused_decode_and_preselected(
         sharded_greedy_verify_fused=_fused,
     )
     sgv.precompile_verify(runner)  # type: ignore[arg-type]
-    assert len(sync_calls) == 4
-    assert idx_seen == [True, True, False, False]
+    assert len(sync_calls) == 2
+    assert idx_seen == [True, False]
+    assert ("cpu", 8) in sgv_head._zero_stop_cache
     for tensors, wait in sync_calls:
         assert isinstance(tensors, torch.Tensor)
         assert wait is False
+
+
+@pytest.mark.parametrize("preselected", [False, True])
+def test_sharded_greedy_verify_fused_torch_compile_fullgraph(
+    monkeypatch: pytest.MonkeyPatch, preselected: bool
+) -> None:
+    vocab, tp_size, shard_width = 32, 2, 16
+    rows, hidden, max_draft = 6, 8, 2
+    gen = torch.Generator().manual_seed(19)
+    full_w = torch.randn((vocab, hidden), generator=gen, dtype=torch.float32)
+    hs = torch.randn((rows, hidden), generator=gen, dtype=torch.float32)
+    logits_idx = torch.tensor([3, 0, 5, 2, 4, 1], dtype=torch.int32)
+    bonus_idx = torch.tensor([2, 5], dtype=torch.int32)
+    target_idx = torch.tensor([0, 1, 3, 4], dtype=torch.int32)
+    draft_ids = torch.tensor([1, 2, 5, 3], dtype=torch.int32)
+    draft_lens = torch.tensor([2, 2], dtype=torch.int32)
+    seg_ids = torch.tensor([0, 0, 1, 1], dtype=torch.int64)
+    group_idx = torch.tensor([0, 1, 0, 1], dtype=torch.int32)
+    stop_ids = torch.tensor([0, 1, -1, -1, -1, -1, -1, -1], dtype=torch.int32)
+    active = torch.tensor([True, False, True, False, False, False], dtype=torch.bool)
+
+    def _fake_proc(lm_head, sel, _bias, skip_gather=True):
+        assert skip_gather is True
+        return sel @ lm_head.weight.T
+
+    head = sgv.ShardedGreedyVerifyHead(
+        owner=SimpleNamespace(
+            lm_head=SimpleNamespace(weight=full_w[:shard_width], bias=None),
+            logits_processor=_fake_proc,
+        ),
+        vocab_start=torch.tensor(0, dtype=torch.int32),
+        vocab_size=vocab,
+        tp_size=tp_size,
+        shard_width=shard_width,
+    )
+
+    def _call(
+        hs_t,
+        lidx_t,
+        v_start_t,
+        active_t,
+        stop_t,
+        bonus_t,
+        target_t,
+        draft_t,
+        dlens_t,
+        seg_t,
+        grp_t,
+    ):
+        return sgv.fused_verify(
+            head,
+            hs_t,
+            lidx_t,
+            v_start_t,
+            active_t,
+            stop_t,
+            bonus_t,
+            target_t,
+            draft_t,
+            dlens_t,
+            seg_t,
+            grp_t,
+            max_draft,
+            None,
+            None,
+            False,
+        )
+
+    compiled = torch.compile(_call, backend="eager", fullgraph=True, dynamic=False)
+    args = (
+        hs,
+        None if preselected else logits_idx,
+        head.vocab_start,
+        active,
+        stop_ids,
+        bonus_idx,
+        target_idx,
+        draft_ids,
+        draft_lens,
+        seg_ids,
+        group_idx,
+    )
+
+    # Use monkeypatch (not unittest.mock.patch) so Dynamo does not hit
+    # unittest.mock's skipped CallableMixin.__call__.
+    def _fake_ag(pair, dim=-1):
+        return pair.repeat(1, tp_size)
+
+    monkeypatch.setattr(sgv, "tensor_model_parallel_all_gather", _fake_ag)
+    want = _call(*args)
+    got = compiled(*args)
+    assert torch.equal(got, want)
+
+
+def test_sample_spec_verify_chunk_sgv_fast_and_late_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm_torchtpu.runner import (
+        min_tokens as min_tokens_mask,
+    )
+    from vllm_torchtpu.runner import (
+        spec_verify_argmax,
+        tpu_runner,
+    )
+
+    fast_out = torch.full((2, 2), 9, dtype=torch.int32)
+    md = SimpleNamespace(
+        draft_token_ids=torch.tensor([5, 6], dtype=torch.int32),
+        draft_lengths=torch.tensor([1, 1], dtype=torch.int32),
+        draft_lengths_cpu=np.array([1, 1], dtype=np.int32),
+        bonus_logits_indices=torch.tensor([1, 3], dtype=torch.int32),
+        target_logits_indices=torch.tensor([0, 2], dtype=torch.int32),
+        segment_ids=torch.tensor([0, 1], dtype=torch.int64),
+        group_indices=torch.tensor([0, 0], dtype=torch.int32),
+    )
+    rej_calls: list[int] = []
+    runner = SimpleNamespace(
+        model_hooks=ModelHooks(),
+        rejection_sampler=lambda **_kw: (
+            rej_calls.append(1) or torch.zeros((2, 2), dtype=torch.int32)
+        ),
+        speculative_config=SimpleNamespace(num_speculative_tokens=1),
+        _min_tokens_shared_stop_where=False,
+        _apply_min_tokens_stop_table=lambda logits, stop_ids, restore: logits,
+        spec_apply_min_tokens_mask=lambda logits, *_a: logits,
+    )
+    inp = sgv.GreedyVocabShardInputs(
+        torch.zeros((4, 8), dtype=torch.float32),
+        torch.tensor([0, 1, 2, 3], dtype=torch.int32),
+    )
+
+    # Fast path returns immediately and skips rejection_sampler.
+    monkeypatch.setattr(
+        sgv, "sample_chunk_or_fallback", lambda *_a, **_kw: (fast_out, None, None)
+    )
+    got = TPUModelRunner._sample_spec_verify_chunk(
+        runner,
+        inp,
+        md,
+        grammar_output=None,
+        scheduler_output=SimpleNamespace(),
+        cur_start_idx=0,
+        cur_end_idx=2,
+        all_greedy=True,
+        sampling_generator=None,
+    )
+    assert got is fast_out
+    assert rej_calls == []
+
+    # Late fallback applies precomputed stop table and clears min_toks before
+    # spec_verify_argmax.spec_bonus_and_target_argmax.
+    dense = torch.zeros((4, 16), dtype=torch.float32)
+    stop_tbl = np.full((4, 8), -1, dtype=np.int32)
+    stop_tbl[0, 0] = 3
+    stop_tbl[2, 0] = 5
+    restore_tbl = np.zeros((4, 8), dtype=np.bool_)
+    seen_logits: list[torch.Tensor] = []
+
+    def _capture_apply(_r, logits, s_tbl, r_tbl):
+        assert s_tbl is stop_tbl and r_tbl is restore_tbl
+        out = logits.clone()
+        for row in range(out.shape[0]):
+            for sid in s_tbl[row]:
+                if sid >= 0:
+                    out[row, sid] = float("-inf")
+        return out
+
+    def _capture_argmax(logits, bonus_idx, target_idx):
+        seen_logits.append(logits.clone())
+        return (
+            torch.zeros((bonus_idx.shape[0],), dtype=torch.int64),
+            torch.zeros((target_idx.shape[0],), dtype=torch.int64),
+        )
+
+    monkeypatch.setattr(
+        sgv,
+        "sample_chunk_or_fallback",
+        lambda *_a, **_kw: (None, dense, (stop_tbl, restore_tbl)),
+    )
+    monkeypatch.setattr(min_tokens_mask, "apply_stop_table", _capture_apply)
+    monkeypatch.setattr(
+        min_tokens_mask,
+        "prepare_verify_stop_mask",
+        lambda *_a, **_kw: pytest.fail("min_toks should have been cleared"),
+    )
+    monkeypatch.setattr(
+        spec_verify_argmax, "spec_bonus_and_target_argmax", _capture_argmax
+    )
+    monkeypatch.setattr(
+        tpu_runner,
+        "model_hooks",
+        lambda _r: ModelHooks(),
+    )
+
+    class _FakeRej:
+        synthetic_mode = False
+
+        def __call__(self, **_kw):
+            rej_calls.append(1)
+            return torch.zeros((2, 2), dtype=torch.int32)
+
+    runner.rejection_sampler = _FakeRej()
+    TPUModelRunner._sample_spec_verify_chunk(
+        runner,
+        inp,
+        md,
+        grammar_output=None,
+        scheduler_output=SimpleNamespace(),
+        cur_start_idx=0,
+        cur_end_idx=2,
+        all_greedy=True,
+        sampling_generator=None,
+        min_toks={0: (10, 0, (3,), False)},
+    )
+    assert len(seen_logits) == 1
+    assert seen_logits[0][0, 3] == float("-inf")
+    assert seen_logits[0][2, 5] == float("-inf")
+    assert seen_logits[0][0, 0] == 0.0
+    assert rej_calls == [1]
+
+
+@pytest.mark.parametrize(
+    ("has_min_toks", "masks_min_tokens", "has_rep", "has_think", "has_trace", "want"),
+    [
+        (False, False, False, False, False, False),
+        (True, False, False, False, False, True),
+        (True, True, False, False, False, False),
+        (False, True, True, False, False, True),
+        (False, True, False, True, False, True),
+        (False, True, False, False, True, True),
+    ],
+)
+def test_step_reads_full_logits(
+    has_min_toks: bool,
+    masks_min_tokens: bool,
+    has_rep: bool,
+    has_think: bool,
+    has_trace: bool,
+    want: bool,
+) -> None:
+    from vllm_torchtpu.runner import tpu_runner
+
+    runner = SimpleNamespace(
+        input_batch=SimpleNamespace(req_id_to_index={"r0": 0}),
+        _min_tokens=SimpleNamespace(any_in=lambda _m: has_min_toks),
+        _repetition_penalty=SimpleNamespace(active=lambda _b: has_rep),
+        _thinking_budget=(
+            SimpleNamespace(requests={"r0": object()}) if has_think else None
+        ),
+        _trace_replay=(
+            SimpleNamespace(active_in=lambda _m: has_trace) if has_trace else None
+        ),
+    )
+    assert (
+        tpu_runner._step_reads_full_logits(runner, masks_min_tokens=masks_min_tokens)
+        is want
+    )
 
 
 def test_precompile_local_logits_warms_selection_and_fallback_dense_logits(

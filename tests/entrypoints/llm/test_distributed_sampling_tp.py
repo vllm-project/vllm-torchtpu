@@ -73,8 +73,23 @@ def _install_distributed_sampling_counters(worker):
         runner.greedy_fast_steps += int(took)
         return took
 
+    orig_logprobs = runner.gather_distributed_sampled_logprobs
+    runner.dist_logprob_calls = 0
+
+    def counted_logprobs(hidden_states, sampled_tokens):
+        runner.dist_logprob_calls += 1
+        return orig_logprobs(hidden_states, sampled_tokens)
+
     runner._sample_distributed = counted_dist
     runner._greedy_top_tokens_this_step = counted_greedy
+    runner.gather_distributed_sampled_logprobs = counted_logprobs
+
+
+def _first_token_logprob(output) -> tuple[float, int]:
+    """Logprob and rank that a ``logprobs=0`` request reports for its first token."""
+    completion = output.outputs[0]
+    entry = completion.logprobs[0][completion.token_ids[0]]
+    return entry.logprob, entry.rank
 
 
 def test_distributed_sampling_tp_runs_topk_pure_temp_mixed_and_greedy(monkeypatch):
@@ -133,12 +148,33 @@ def test_distributed_sampling_tp_runs_topk_pure_temp_mixed_and_greedy(monkeypatc
                 temperature=0.8, top_k=200, top_p=0.95, max_tokens=6
             ),
         )
+        mode_counts_after_search = llm.collective_rpc(
+            lambda worker: dict(worker.model_runner.dist_mode_counts)
+        )
         out_greedy = llm.generate(
             ["2 + 2 ="],
             sampling_params=SamplingParams(temperature=0.0, max_tokens=4),
         )
+        # top_k=1 keeps only the most likely token, so its logprob must match
+        # the greedy request's, which reads the full logits. The second row
+        # is pure temperature, so the chunk takes the cutoff search.
+        logprob_prompt = "The capital of France is"
+        out_logprobs = llm.generate(
+            [logprob_prompt, "What color is the sky?"],
+            sampling_params=[
+                SamplingParams(temperature=1.0, top_k=1, logprobs=0, max_tokens=4),
+                SamplingParams(temperature=1.0, logprobs=0, max_tokens=4),
+            ],
+        )
+        out_greedy_logprobs = llm.generate(
+            [logprob_prompt],
+            sampling_params=SamplingParams(temperature=0.0, logprobs=0, max_tokens=4),
+        )
         mode_counts = llm.collective_rpc(
             lambda worker: worker.model_runner.dist_mode_counts
+        )
+        logprob_calls = llm.collective_rpc(
+            lambda worker: worker.model_runner.dist_logprob_calls
         )
         greedy_steps = llm.collective_rpc(
             lambda worker: worker.model_runner.greedy_fast_steps
@@ -167,9 +203,20 @@ def test_distributed_sampling_tp_runs_topk_pure_temp_mixed_and_greedy(monkeypatc
     assert rank0_counts.get(DistributedSamplingMode.TOPK_TOPP.value, 0) > 0
     assert rank0_counts.get(DistributedSamplingMode.PURE_TEMP.value, 0) > 0
     assert rank0_counts.get(DistributedSamplingMode.SEARCH_TOPP.value, 0) > 0
-    # The top_k + pure-temperature batch and the top_k=200 request both search.
+    # The top_k + pure-temperature batch, the top_k=200 request, and the
+    # mixed logprobs=0 batch each take SEARCH_TOPK_TOPP.
     search_topk_topp = DistributedSamplingMode.SEARCH_TOPK_TOPP.value
     mixed_steps = mode_counts_after_mixed[0].get(search_topk_topp, 0)
+    search_steps = mode_counts_after_search[0].get(search_topk_topp, 0)
     assert mixed_steps > 0
-    assert rank0_counts.get(search_topk_topp, 0) > mixed_steps
+    assert search_steps > mixed_steps
+    assert rank0_counts.get(search_topk_topp, 0) > search_steps
     assert greedy_steps[0] > 0
+
+    assert logprob_calls[0] > 0
+    first_token = out_logprobs[0].outputs[0].token_ids[0]
+    assert first_token == out_greedy_logprobs[0].outputs[0].token_ids[0]
+    logprob, rank = _first_token_logprob(out_logprobs[0])
+    greedy_logprob, greedy_rank = _first_token_logprob(out_greedy_logprobs[0])
+    assert logprob == pytest.approx(greedy_logprob, abs=2e-2)
+    assert rank == greedy_rank

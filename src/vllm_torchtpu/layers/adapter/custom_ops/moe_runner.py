@@ -13,8 +13,10 @@
 # limitations under the License.
 """Out-of-tree (OOT) MoE runner: the TPU side of vLLM's MoE forward path."""
 
+import importlib
 import inspect
 from collections.abc import Callable
+from types import ModuleType
 from typing import Any
 
 import torch
@@ -24,12 +26,16 @@ from vllm.model_executor.layers.fused_moe.router.routing_simulator_router import
 from vllm.model_executor.layers.fused_moe.runner import moe_runner as _moe_runner
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 
-from vllm_torchtpu import envs
+from vllm_torchtpu import envs, model_features
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.kernels.experimental.adaptive_fused_moe.vllm_adapter import (
     adaptive_fused_moe_supported,
 )
-from vllm_torchtpu.layers.adapter import expert_placement, moe_routing_counts
+from vllm_torchtpu.layers.adapter import (
+    expert_placement,
+    moe_routing,
+    moe_routing_counts,
+)
 from vllm_torchtpu.layers.adapter.fused_moe_decode import (
     RUNNER_ARMED_ATTR,
     RUNNER_MAX_TOKENS_ATTR,
@@ -71,11 +77,54 @@ def check_upstream_forward_signature(forward_fn: Callable | None = None) -> None
         )
 
 
+# The MoE exchange module a model directory names
+# (`SharedFeatures.moe_exchange_module`), imported when a runner is built,
+# outside the traced forward. None: every layer keeps its main MoE path.
+_moe_exchange: ModuleType | None = None
+
 # The switches of the fused kernels that pick a MoE layer's experts inside the
 # kernel instead of in `route()` (`VllmMoERunner.picks_experts_in_route`).
 FUSED_ROUTING_KERNEL_SWITCHES = (
     "USE_MOE_FUSED_EP_KERNEL, MOE_FUSED_EP_KERNEL_IMPL and USE_MOE_TP_DECODE_KERNEL"
 )
+
+# The kernels other than the MoE exchange that own a layer's EP exchange once
+# armed on its quant method: the switch that arms each, and its check.
+_EP_EXCHANGE_KERNELS: tuple[tuple[str, Callable[[Any], bool]], ...] = (
+    ("USE_MOE_FUSED_EP_KERNEL", fused_moe_ep_supported),
+    ("MOE_FUSED_EP_KERNEL_IMPL=adaptive", adaptive_fused_moe_supported),
+    ("TPU_USE_ROUTING_MOE", routing_moe_supported),
+)
+
+
+def check_one_ep_exchange_owner(*models: torch.nn.Module | None) -> None:
+    """Refuse a MoE layer of `models` (None skipped; a module they share is
+    checked once) whose EP exchange both a model directory's MoE exchange
+    (`SharedFeatures.moe_exchange_module`) and one of `_EP_EXCHANGE_KERNELS`
+    armed. Called once every model has loaded, so the order in which the
+    quant method arms them does not matter."""
+    seen: set[int] = set()
+    for model in models:
+        if model is None:
+            continue
+        for name, module in model.named_modules():
+            if id(module) in seen:
+                continue
+            seen.add(id(module))
+            quant_method = getattr(module, "quant_method", None)
+            if getattr(quant_method, "_moe_exchange_forward", None) is None:
+                continue
+            armed = [
+                switch
+                for switch, kernel_armed in _EP_EXCHANGE_KERNELS
+                if kernel_armed(quant_method)
+            ]
+            if armed:
+                raise NotImplementedError(
+                    "A model directory's MoE exchange (SharedFeatures."
+                    f"moe_exchange_module) and {', '.join(armed)} both own the EP "
+                    f"exchange of {name}; set one"
+                )
 
 
 @MoERunner.register_oot
@@ -90,8 +139,18 @@ class VllmMoERunner(MoERunner):
     """
 
     def __init__(self, *args, **kwargs):
+        global _moe_exchange
         super().__init__(*args, **kwargs)
         self._take_over_moe_quant_config_init()
+        name = model_features.current().moe_exchange_module
+        _moe_exchange = importlib.import_module(name) if name else None
+        if _moe_exchange is not None:
+            # Read by the quant method at weight load, after model patches
+            # have set the config.
+            _moe_exchange.bind_runner(self)
+        # A model directory's router top-k module, imported outside the
+        # traced forward.
+        moe_routing.bind_router_topk()
         if isinstance(self.router, RoutingSimulatorRouter):
             # With VLLM_MOE_ROUTING_SIMULATION_STRATEGY set, the simulator
             # replaces the logits before a monolithic kernel (or raises for
@@ -168,6 +227,11 @@ class VllmMoERunner(MoERunner):
         # Not super()._fused_output_is_reduced: under torch.compile dynamo
         # reads that as truthy, and the routed output then skips its TP
         # all-reduce.
+        #
+        # The MoE exchange's owner combine returns the final sum, shared
+        # expert included.
+        if self._owner_combine_armed():
+            return True
         # A layer armed by moe_tp_decode reduces shared + routed in its op.
         if moe_tp_decode_supported(self._quant_method) and not getattr(
             self.moe_config, "skip_final_all_reduce", False
@@ -256,4 +320,26 @@ class VllmMoERunner(MoERunner):
             if self.shared_experts is not None:
                 return shared_output, hidden_states
             return hidden_states
+        if self._owner_combine_armed():
+            # The routed op returned the final sum, shared expert included.
+            if self.shared_experts is not None:
+                return None, hidden_states
+            return hidden_states
         return super()._maybe_combine(shared_output, hidden_states)
+
+    def _owner_combine_armed(self) -> bool:
+        """Whether this layer's routed op returns its tokens summed over TP,
+        shared expert included (the owner combine of a model directory's MoE
+        exchange, decided at weight load); False without the exchange."""
+        exchange = _moe_exchange
+        return exchange is not None and exchange.owner_combine_armed(
+            self.routed_experts
+        )
+
+    def _apply_quant_method(self, *args, **kwargs):
+        exchange = _moe_exchange
+        if exchange is None or not self._owner_combine_armed():
+            return super()._apply_quant_method(*args, **kwargs)
+        # Runs the shared experts first, so the routed op adds their partial
+        # before its TP sum.
+        return exchange.apply_owner_combine(self, *args, **kwargs)

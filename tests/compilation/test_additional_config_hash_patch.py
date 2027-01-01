@@ -34,6 +34,7 @@ from vllm_torchtpu.additional_config_flags import (
     DEFER_KV_CONNECTOR_INIT_KEY,
     EMIT_PLACEMENT_KEY,
     MIN_TOKENS_SHARED_STOP_WHERE_KEY,
+    MOE_PACKED_DISPATCH_KEY,
     MOE_ROUTING_COUNTS_DIR_KEY,
     NEWREQ_BLKARR_KEY,
     PAW_CONNECTOR_WARMTH_KEY,
@@ -169,6 +170,12 @@ def test_diagnostic_key_is_dropped_next_to_live_keys(patched_compile_factors):
     assert patched_compile_factors(
         _StubVllmConfig({"some_plugin_knob": 1, KEY: 128})
     ) == patched_compile_factors(_StubVllmConfig({"some_plugin_knob": 1}))
+
+
+def test_packed_dispatch_changes_the_compile_key(patched_compile_factors):
+    # A cached graph must not substitute two collectives for one.
+    packed = _StubVllmConfig({MOE_PACKED_DISPATCH_KEY: True})
+    assert patched_compile_factors(packed) != patched_compile_factors(_StubVllmConfig())
 
 
 def test_tpu_compile_section_changes_the_factors(patched_compile_factors):

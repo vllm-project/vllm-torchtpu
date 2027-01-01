@@ -26,7 +26,8 @@ Two-phase vocab-sharded greedy verification for speculative decoding:
    TP all-gather + exact lowest-id-on-tie argmax + bonus/target gather + greedy
    rejection sampling. When no ``min_tokens`` stop set is active, cached device
    zero tensors are reused to skip per-step H2D uploads. Late-ineligible chunks
-   reconstruct dense logits and fall back cleanly to the stock verify path.
+   fall back cleanly to the stock verify path via ``compute_selected_logits`` /
+   ``compute_logits_from_hidden_states``.
 """
 
 from __future__ import annotations
@@ -42,13 +43,16 @@ from vllm_torchtpu import utils
 from vllm_torchtpu.layers.adapter.sample.distributed_sampling import (
     _select_column,
 )
+from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
+    _greedy_rejection_sample,
+)
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner import (
     distributed_sampling,
     min_tokens,
     token_id_logprobs,
 )
-from vllm_torchtpu.runner.model_adapters import ModelHooks, model_hooks
+from vllm_torchtpu.runner.model_adapters import hooks_own_verify, model_hooks
 from vllm_torchtpu.utils import synchronize_tensors
 
 if TYPE_CHECKING:
@@ -61,14 +65,6 @@ if TYPE_CHECKING:
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
 logger = init_logger(__name__)
-
-
-def _hooks_own_verify(hooks: ModelHooks) -> bool:
-    cls = type(hooks)
-    return (
-        cls.verify_logits is not ModelHooks.verify_logits
-        or cls.sample_verify_chunk is not ModelHooks.sample_verify_chunk
-    )
 
 
 class GreedyVocabShardInputs(NamedTuple):
@@ -114,18 +110,18 @@ def resolve(runner: TPUModelRunner) -> ShardedGreedyVerifyHead | None:
     reason = None
     if runner.speculative_config is None:
         reason = "no speculative decoding"
-    elif _hooks_own_verify(model_hooks(runner)):
+    elif hooks_own_verify(model_hooks(runner)):
         reason = "the model's hooks compute or sample its verify chunks"
     elif (
         utils.get_dp_size(parallel) != 1
         or parallel.pipeline_parallel_size != 1
-        or getattr(parallel, "prefill_context_parallel_size", 1) != 1
+        or parallel.prefill_context_parallel_size != 1
         or parallel.tensor_parallel_size <= 1
     ):
         reason = "requires DP=1, PP=1, PCP=1, and TP>1"
     else:
-        owner, reason = distributed_sampling._ineligible_reason(
-            runner.model, dp_lockstep=runner._dp_lockstep_enabled(), speculative=False
+        owner, reason = distributed_sampling.vocab_shard_head_owner(
+            runner.model, dp_lockstep=runner._dp_lockstep_enabled()
         )
     if owner is not None:
         head = cast("VocabParallelEmbedding", owner.lm_head)
@@ -208,13 +204,6 @@ def local_logits(
     return logits
 
 
-def gather_dense_logits(
-    sgv_head: ShardedGreedyVerifyHead, local: torch.Tensor
-) -> torch.Tensor:
-    """Reconstruct full ``[rows, vocab_size]`` logits for a late fallback."""
-    return sgv_head.processor._gather_logits(local)[..., : sgv_head.vocab_size]
-
-
 def masked_shard_argmax_tokens(
     local: torch.Tensor,
     vocab_start: torch.Tensor,
@@ -253,20 +242,69 @@ def masked_shard_argmax_tokens(
     return _select_column(shard_ids, best_rank)
 
 
+def fused_verify(
+    head: ShardedGreedyVerifyHead,
+    hidden_states: torch.Tensor,
+    logits_indices: torch.Tensor | None,
+    vocab_start: torch.Tensor,
+    active_rows: torch.Tensor,
+    stop_ids: torch.Tensor,
+    bonus_logits_indices: torch.Tensor,
+    target_logits_indices: torch.Tensor,
+    draft_token_ids: torch.Tensor,
+    num_draft_tokens: torch.Tensor,
+    segment_ids: torch.Tensor,
+    group_indices: torch.Tensor,
+    max_draft_tokens: int,
+    accept_u: torch.Tensor | None,
+    synthetic_conditional_rates: torch.Tensor | None,
+    synthetic_mode: bool,
+) -> torch.Tensor:
+    """Single-graph fused vocab-sharded greedy speculative verification."""
+    selected = (
+        torch.index_select(hidden_states, 0, logits_indices)
+        if logits_indices is not None
+        else hidden_states
+    )
+    local = local_logits(head, selected)
+    tokens = masked_shard_argmax_tokens(
+        local,
+        vocab_start,
+        active_rows,
+        stop_ids,
+        vocab_size=head.vocab_size,
+        tp_size=head.tp_size,
+        shard_width=head.shard_width,
+    )
+    bonus_token_ids = torch.index_select(tokens, 0, bonus_logits_indices).view(-1)
+    target_argmax = (
+        torch.index_select(tokens, 0, target_logits_indices).view(-1).to(torch.int32)
+    )
+    return _greedy_rejection_sample(
+        draft_token_ids,
+        target_argmax,
+        num_draft_tokens,
+        bonus_token_ids,
+        segment_ids,
+        group_indices,
+        max_draft_tokens,
+        accept_u,
+        synthetic_conditional_rates,
+        synthetic_mode,
+    )
+
+
 def _zero_stop_tensors(
     sgv_head: ShardedGreedyVerifyHead, device: torch.device, num_rows: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return cached read-only zero ``(active_rows, stop_ids)`` device tensors."""
-    cache = getattr(sgv_head, "_zero_stop_cache", None)
+    cache = sgv_head._zero_stop_cache
     key = (str(device), num_rows)
-    if cache is not None and key in cache:
+    if key in cache:
         return cache[key]
-    active = torch.zeros((num_rows,), dtype=torch.bool, device=device)
-    stop_ids = torch.zeros(
-        (min_tokens.STOP_IDS_WIDTH,), dtype=torch.int32, device=device
-    )
-    if cache is not None:
-        cache[key] = (active, stop_ids)
+    active = torch.zeros((num_rows,), dtype=torch.bool).to(device)
+    stop_ids = torch.zeros((min_tokens.STOP_IDS_WIDTH,), dtype=torch.int32).to(device)
+    cache[key] = (active, stop_ids)
     return active, stop_ids
 
 
@@ -449,7 +487,6 @@ def precompile_verify(runner: TPUModelRunner) -> None:
     synthetic_rates = (
         runner.rejection_sampler.synthetic_conditional_rates if synthetic_mode else None
     )
-    stop_ids = torch.zeros((min_tokens.STOP_IDS_WIDTH,), dtype=torch.int32).to(device)
     with runner._precompile_timed("sharded_greedy_verify_fused"):
         for num_tokens, num_reqs in runner._spec_verify_warm_pairs():
             hidden = torch.zeros(
@@ -467,26 +504,23 @@ def precompile_verify(runner: TPUModelRunner) -> None:
                 if synthetic_mode
                 else None
             )
+            active, stop_ids = _zero_stop_tensors(sgv_head, device, num_tokens)
             for idx_arg in (logits_idx, None):
-                for active_val in (False, True):
-                    active = torch.full((num_tokens,), active_val, dtype=torch.bool).to(
-                        device
-                    )
-                    out = runner.sharded_greedy_verify_fused(
-                        hidden,
-                        idx_arg,
-                        sgv_head.vocab_start,
-                        active,
-                        stop_ids,
-                        bonus_idx,
-                        target_idx,
-                        draft_ids,
-                        draft_lens,
-                        seg_ids,
-                        group_idx,
-                        max_draft_tokens,
-                        accept_u,
-                        synthetic_rates,
-                        synthetic_mode,
-                    )
-                    synchronize_tensors(out)
+                out = runner.sharded_greedy_verify_fused(
+                    hidden,
+                    idx_arg,
+                    sgv_head.vocab_start,
+                    active,
+                    stop_ids,
+                    bonus_idx,
+                    target_idx,
+                    draft_ids,
+                    draft_lens,
+                    seg_ids,
+                    group_idx,
+                    max_draft_tokens,
+                    accept_u,
+                    synthetic_rates,
+                    synthetic_mode,
+                )
+                synchronize_tensors(out)

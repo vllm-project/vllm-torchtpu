@@ -82,6 +82,7 @@ def test_defaults_are_no_ops():
     assert hooks.sample_verify_chunk(runner, MagicMock()) is None
     assert hooks.verify_logits(runner, None, torch.zeros(1), torch.zeros(1)) is None
     assert hooks.precompile(runner) is None
+    assert hooks.get_model_all_reduce(runner) is None
     exc = RuntimeError()
     assert hooks.warmup_failure_is_fatal(runner, exc) is False
     assert hooks.warmup_failure_is_fatal(runner, exc, will_retry=True) is False
@@ -297,6 +298,8 @@ def test_capture_model_runs_precompile_under_no_grad(monkeypatch, async_drafter)
         _mtp_prefill_only=False,
         _is_async_drafter=async_drafter,
         _async_drafter=NS(precompile=step("drafter")),
+        _candidate_head=None,
+        _sharded_greedy_verify_head=None,
         _adaptive_verification=None,
         _warmup_spec_decode=step("warmup_spec_decode"),
     )
@@ -634,6 +637,7 @@ def test_load_model_ends_with_on_load(monkeypatch, tmp_path, counting):
         drafter=None,
         _pp_is_last=True,
         _is_async_drafter=False,
+        _two_slot_ckpts=False,
         _resolve_bf16_moe_skip_policy=lambda: None,
         _prompt_logprobs_unsupported_reason=lambda: None,
         _resolve_static_pooler=lambda: events.append("pooler"),
