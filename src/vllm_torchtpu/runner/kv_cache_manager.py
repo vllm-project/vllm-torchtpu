@@ -23,7 +23,7 @@ import dataclasses
 import functools
 import math
 import sys
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 import torch
@@ -53,7 +53,6 @@ from vllm.v1.core.kv_cache_planning import (
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
     KVCacheSpec,
     KVCacheTensor,
     MambaSpec,
@@ -371,9 +370,9 @@ def _resolve_layer_native_kv_cache_geometry(
 
     ``geometry`` is the exact ``[(shape, dtype), ...]`` list of native TPU
     arrays allocated for ``layer_name`` at ``num_blocks`` (or ``None`` for
-    non-attention / Mamba specs). Used uniformly for HMA budget sizing,
-    dual-bank region bucketing, and device cache allocation so all three
-    agree on every layer's native array geometry.
+    non-attention / Mamba specs). Used uniformly for HMA budget sizing and
+    device cache allocation so both agree on every layer's native array
+    geometry.
     """
     if isinstance(spec, MambaSpec) or not isinstance(spec, AttentionSpec):
         return None, None
@@ -445,78 +444,6 @@ def _resolve_layer_native_kv_cache_geometry(
     return [(tuple(kv_cache_shape), spec.dtype)], None
 
 
-def _layer_native_kv_cache_geometry(
-    layer_name: str,
-    spec: KVCacheSpec,
-    num_blocks: int,
-    *,
-    static_forward_context: Mapping[str, Any],
-    backend_cls: type[_TpuKVCacheBackend] | None,
-    vllm_config: VllmConfig,
-    attn_subpage_layout: Mapping[str, tuple[int, int]] = {},
-    owned_block_shapes: Mapping[str, tuple[int, ...]] | None = None,
-) -> list[tuple[tuple[int, ...], torch.dtype]] | None:
-    """Return the native ``[(shape, dtype), ...]`` list for one layer."""
-    geometry, _ = _resolve_layer_native_kv_cache_geometry(
-        layer_name,
-        spec,
-        num_blocks,
-        static_forward_context=static_forward_context,
-        backend_cls=backend_cls,
-        vllm_config=vllm_config,
-        attn_subpage_layout=attn_subpage_layout,
-        owned_block_shapes=owned_block_shapes,
-    )
-    return geometry
-
-
-def _assign_non_colliding_regions(
-    layers: Sequence[str],
-    pool: Sequence[tuple[int, int]],
-    current: Mapping[str, tuple[int, int]],
-    forbidden: Mapping[str, set[tuple[int, int]]],
-) -> dict[str, tuple[int, int]] | None:
-    """Reassign colliding layers in ``layers`` to distinct non-forbidden regions."""
-    region_owner: dict[tuple[int, int], str] = {}
-    colliding: list[str] = []
-    for layer in layers:
-        if current[layer] in forbidden[layer]:
-            colliding.append(layer)
-        else:
-            region_owner[current[layer]] = layer
-
-    cur_used = {current[layer] for layer in layers}
-    all_forbidden = {r for regs in forbidden.values() for r in regs}
-    # Prefer unused regions never read as prefix sources, then other unused
-    # regions, then vacated colliding regions, and kept peer regions last.
-    candidates = (
-        [r for r in pool if r not in cur_used and r not in all_forbidden]
-        + [r for r in pool if r not in cur_used and r in all_forbidden]
-        + [r for r in pool if r in cur_used and r not in region_owner]
-        + [r for r in pool if r in region_owner]
-    )
-
-    def augment(layer: str, visited: set[tuple[int, int]]) -> bool:
-        forb = forbidden[layer]
-        for region in candidates:
-            if region not in forb and region not in region_owner:
-                region_owner[region] = layer
-                return True
-        for region in candidates:
-            if region in forb or region in visited:
-                continue
-            visited.add(region)
-            owner = region_owner.get(region)
-            if owner is not None and augment(owner, visited):
-                region_owner[region] = layer
-                return True
-        return False
-
-    if not all(augment(layer, set()) for layer in colliding):
-        return None
-    return {layer: region for region, layer in region_owner.items()}
-
-
 @runtime_checkable
 class DcpShardedAttentionLayer(Protocol):
     """Attention layer that explicitly declares whether its KV cache is
@@ -545,138 +472,40 @@ class LoopSourceAttentionLayer(Protocol):
 
 
 def _resolve_attention_regions(
-    kv_cache_tensors: Sequence[KVCacheTensor],
+    kv_cache_tensors: Iterable[KVCacheTensor],
     static_forward_context: Mapping[str, Any],
-    per_layer_spec: Callable[[str], KVCacheSpec],
-    attn_subpage_layout: Mapping[str, tuple[int, int]],
-    *,
-    vllm_config: VllmConfig,
-    kv_cache_groups: Sequence[KVCacheGroupSpec] = (),
-    backend_cls: type[_TpuKVCacheBackend] | None = None,
 ) -> dict[str, tuple[int, int]]:
     """Map each layer in ``kv_cache_tensors`` to its ``(offset, block_stride)`` region.
 
-    Starts from vLLM's default placement. When a dual-bank layer reads a
-    separate source layer's KV cache (``loop_source_layer_name``) while writing
-    its own KV cache in the same step, landing both on the same physical region
-    aliases the live read with the in-place write and forces full-pool buffer
-    copies. Reassign colliding groups within the existing regions of the same
-    native cache geometry so HBM usage, block budget, and intra-group
-    exclusivity (including sibling ``KVCacheTensor``s of the same
-    ``KVCacheGroupSpec``) are unchanged.
+    Raises ``ValueError`` if any ``LoopSourceAttentionLayer`` aliases the
+    physical region of its ``loop_source_layer_name``, which would collide the
+    live prefix read with the in-place write in the same step.
     """
-    default_region: dict[str, tuple[int, int]] = {}
+    layer_regions: dict[str, tuple[int, int]] = {}
     for tensor in kv_cache_tensors:
         for index, layer_name in enumerate(tensor.layers):
-            default_region[layer_name] = (
+            layer_regions[layer_name] = (
                 tensor.offset + index * tensor.layer_stride,
                 tensor.block_stride,
             )
 
-    source_by_layer: dict[str, str] = {}
-    conflicts_by_layer: dict[str, list[str]] = {}
-    for layer_name in default_region:
+    for layer_name, region in layer_regions.items():
         module = static_forward_context.get(layer_name)
         if not isinstance(module, LoopSourceAttentionLayer):
             continue
         source_name = module.loop_source_layer_name
-        if source_name is not None and source_name in default_region:
-            source_by_layer[layer_name] = source_name
-            conflicts_by_layer.setdefault(layer_name, []).append(source_name)
-            conflicts_by_layer.setdefault(source_name, []).append(layer_name)
-
-    if not any(
-        default_region[layer] == default_region[src]
-        for layer, src in source_by_layer.items()
-    ):
-        return default_region
-
-    layer_bucket: dict[str, tuple[Any, ...]] = {}
-    bucket_regions: dict[tuple[Any, ...], list[tuple[int, int]]] = {}
-    bucket_region_sets: dict[tuple[Any, ...], set[tuple[int, int]]] = {}
-    for tensor in kv_cache_tensors:
-        for layer_name in tensor.layers:
-            region = default_region[layer_name]
-            geom = _layer_native_kv_cache_geometry(
-                layer_name,
-                per_layer_spec(layer_name),
-                1,
-                static_forward_context=static_forward_context,
-                backend_cls=backend_cls,
-                vllm_config=vllm_config,
-                attn_subpage_layout=attn_subpage_layout,
-            )
-            if geom is not None:
-                bucket: tuple[Any, ...] = (tensor.block_stride, tuple(geom))
-                layer_bucket[layer_name] = bucket
-                seen = bucket_region_sets.setdefault(bucket, set())
-                if region not in seen:
-                    seen.add(region)
-                    bucket_regions.setdefault(bucket, []).append(region)
-
-    group_siblings: dict[str, set[str]] = {}
-    for group in kv_cache_groups:
-        members = set(group.layer_names)
-        for layer_name in group.layer_names:
-            group_siblings.setdefault(layer_name, set()).update(members)
-
-    assigned = dict(default_region)
-    for regions in bucket_regions.values():
-        regions.sort()
-
-    for tensor in kv_cache_tensors:
-        layers = list(tensor.layers)
-        if not any(
-            layer in source_by_layer
-            and assigned[layer] == assigned[source_by_layer[layer]]
-            for layer in layers
-        ):
+        if source_name is None or source_name not in layer_regions:
             continue
-        buckets = {layer_bucket.get(layer) for layer in layers}
-        if len(buckets) != 1 or None in buckets:
-            logger.warning_once(
-                "Skipping dual-bank KV cache region de-aliasing for %d layers "
-                "spanning incompatible geometry buckets %s; keeping default "
-                "placement.",
-                len(layers),
-                tuple(sorted(buckets, key=repr)),
+        if region == layer_regions[source_name]:
+            raise ValueError(
+                f"Dual-bank attention layer {layer_name!r} aliases its loop "
+                f"source layer {source_name!r} at physical KV cache region "
+                f"(offset={region[0]}, block_stride={region[1]}). "
+                "Writing to this layer would overwrite live KV entries read "
+                f"from {source_name!r} in the same step."
             )
-            continue
-        tensor_bucket = next(iter(buckets))
-        assert tensor_bucket is not None
-        pool = bucket_regions[tensor_bucket]
-        tensor_layer_set = set(layers)
-        forbidden = {
-            layer: (
-                {assigned[other] for other in conflicts_by_layer.get(layer, ())}
-                | {
-                    assigned[sib]
-                    for sib in group_siblings.get(layer, ())
-                    if sib not in tensor_layer_set and sib in assigned
-                }
-            )
-            for layer in layers
-        }
-        cur = _assign_non_colliding_regions(layers, pool, assigned, forbidden)
-        if cur is None:
-            logger.warning_once(
-                "Unable to eliminate dual-bank KV cache region collision "
-                "within %d existing regions for %d layers; keeping default "
-                "placement.",
-                len(pool),
-                len(layers),
-            )
-            continue
 
-        assert len(cur) == len(layers), (
-            "Reassigned KV cache regions within a group must remain distinct"
-        )
-        assert set(cur.values()).issubset(bucket_region_sets[tensor_bucket]), (
-            "Reassigned KV cache regions must stay within existing pool regions"
-        )
-        assigned.update(cur)
-
-    return assigned
+    return layer_regions
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1433,7 +1262,7 @@ class KVCacheManager:
                         block_alignment, spec.get_block_stride_alignment()
                     )
                     for index, layer_name in enumerate(layer_names):
-                        geom = _layer_native_kv_cache_geometry(
+                        geom, _ = _resolve_layer_native_kv_cache_geometry(
                             layer_name,
                             spec,
                             1,
@@ -1480,7 +1309,7 @@ class KVCacheManager:
             for layer_name in group.layer_names:
                 leaf = named[layer_name]
                 assert isinstance(leaf, AttentionSpec)
-                geom = _layer_native_kv_cache_geometry(
+                geom, _ = _resolve_layer_native_kv_cache_geometry(
                     layer_name,
                     leaf,
                     1,
@@ -2996,7 +2825,6 @@ class KVCacheManager:
                 native_caches[key] = caches
             return caches
 
-        layer_regions: dict[str, tuple[int, int]] | None = None
         shared_attention_caches: dict[tuple[int, int], torch.Tensor] = {}
         if (
             share_attention_regions
@@ -3004,17 +2832,9 @@ class KVCacheManager:
             and not _is_ds_v4
             and not _is_ds_v41
         ):
-            forward_context = (
-                self.runner.vllm_config.compilation_config.static_forward_context
-            )
             layer_regions = _resolve_attention_regions(
                 kv_cache_config.kv_cache_tensors,
                 forward_context,
-                layer_name_to_spec.__getitem__,
-                attn_subpage_layout,
-                kv_cache_groups=kv_cache_config.kv_cache_groups,
-                backend_cls=backend_cls,
-                vllm_config=self.runner.vllm_config,
             )
             region_specs: dict[tuple[int, int], list[tuple[str, KVCacheSpec]]] = {}
             for tensor in kv_cache_config.kv_cache_tensors:
@@ -3084,13 +2904,8 @@ class KVCacheManager:
             for layer_index, layer_name in enumerate(kv_cache_tensor.layers):
                 kv_cache_spec = layer_name_to_spec[layer_name]
                 region = (
-                    layer_regions[layer_name]
-                    if layer_regions is not None
-                    else (
-                        kv_cache_tensor.offset
-                        + layer_index * kv_cache_tensor.layer_stride,
-                        kv_cache_tensor.block_stride,
-                    )
+                    kv_cache_tensor.offset + layer_index * kv_cache_tensor.layer_stride,
+                    kv_cache_tensor.block_stride,
                 )
 
                 if isinstance(kv_cache_spec, MambaSpec):
