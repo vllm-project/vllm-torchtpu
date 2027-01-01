@@ -278,6 +278,25 @@ def calculate_block_sizes(
     else:
         compute_kv_head_dim = aligned_head_dim
 
+    # Q heads, loaded K+V and the m/l/acc scratch at the widths the kernel
+    # allocates. Validated on TPU v7x only, where the undercount picked a
+    # prefill tile that OOMs (#5195); other generations keep the previous
+    # estimate until their tiles are timed. The K+V term is never below the
+    # lane-aligned K-only count, so no v7x tile grows past the previous one.
+    if tpu_info.generation == 7:
+        estimate_num_q_heads = aligned_num_q_heads
+        loaded_kv_width = max(
+            model_cfgs.num_kv_heads * 2 * aligned_kv_head_dim_val,
+            model_cfgs.num_kv_heads * aligned_head_dim,
+        )
+        lm_scratch_lanes = num_lanes
+        acc_scratch_head_dim = compute_kv_head_dim
+    else:
+        estimate_num_q_heads = model_cfgs.num_q_heads
+        loaded_kv_width = model_cfgs.num_kv_heads * aligned_head_dim
+        lm_scratch_lanes = 1
+        acc_scratch_head_dim = 1
+
     def calculate_vmem_usage(batch_size: int, bq_sz: int, bkv_sz: int) -> int:
         """Given tile size, calculate VMEM usage of the kernel."""
 
@@ -316,19 +335,14 @@ def calculate_block_sizes(
 
         # Step 2: Calculate worst case memory usage during computation.
 
-        # Calculate the size of loaded bq and bkv, K and V both, at the widths
-        # the kernel lays them out in VMEM. The K+V term is never below the
-        # lane-aligned K-only count, so no tile grows past the one chosen before.
-        loaded_bq_size = bq_sz * aligned_num_q_heads * aligned_head_dim
-        loaded_bkv_size = bkv_sz * max(
-            model_cfgs.num_kv_heads * 2 * aligned_kv_head_dim_val,
-            model_cfgs.num_kv_heads * aligned_head_dim,
-        )
+        # Calculate the size of loaded bq and bkv.
+        loaded_bq_size = bq_sz * estimate_num_q_heads * aligned_head_dim
+        loaded_bkv_size = bkv_sz * loaded_kv_width
 
         # Calculate peak memory requirement of otuput - which is attention weight.
         # Priced over the whole bq_sz at out_bytes, which also covers the fp32
         # qk of one bq_c_sz chunk whenever bq_c_sz <= bq_sz / 2.
-        qk_size = bq_sz * bkv_sz * aligned_num_q_heads
+        qk_size = bq_sz * bkv_sz * estimate_num_q_heads
 
         # Convert to bytes.
         loaded_bq_bytes = loaded_bq_size * q_bytes
@@ -366,13 +380,13 @@ def calculate_block_sizes(
             model_cfgs.num_kv_heads
             * bq_sz
             * aligned_num_q_heads_per_kv_head
-            * num_lanes
+            * lm_scratch_lanes
         )
         acc_array_size = (
             model_cfgs.num_kv_heads
             * bq_sz
             * aligned_num_q_heads_per_kv_head
-            * compute_kv_head_dim
+            * acc_scratch_head_dim
         )
         # m and l scratches share the same shape.
         scratch_bytes = (2 * lm_array_size + acc_array_size) * out_bytes

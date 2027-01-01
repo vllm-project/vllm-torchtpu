@@ -302,6 +302,39 @@ def test_vmem_accounting_picks_tiles_the_kernel_fits(
     assert prefill_blocks.batch_size == 2
 
 
+def test_vmem_accounting_keeps_the_previous_estimate_off_v7x():
+    """The allocated-width accounting is gated to v7x: on v6e, tiles stay where
+    the previous estimate put them (4 Q / 4 KV heads would shrink to 1280)."""
+    model_cfg = configs.ModelConfigs(
+        num_q_heads=4, num_kv_heads=4, head_dim=128, mask_value=-1e9
+    )
+    serve_cfg = configs.ServingConfigs(
+        num_seqs=8,
+        page_size=256,
+        total_q_tokens=2048,
+        num_page_indices=512,
+        dtype_q=jnp.bfloat16,
+        dtype_kv=jnp.bfloat16,
+        dtype_out=jnp.bfloat16,
+        kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+    )
+    vmem_limit = 128 * 1024 * 1024
+    with patch(
+        "jax.experimental.pallas.tpu.get_tpu_info",
+        return_value=_create_mock_tpu_info(
+            6,
+            chip_version="v6e",
+            mxu_column_size=256,
+            vmem_capacity_bytes=vmem_limit,
+        ),
+    ):
+        decode_blocks, prefill_blocks = wrapper.calculate_block_sizes(
+            model_cfg, serve_cfg, vmem_limit
+        )
+    assert (decode_blocks.bkv_sz, decode_blocks.batch_size) == (1536, 8)
+    assert (prefill_blocks.bq_sz, prefill_blocks.bkv_sz) == (1536, 1536)
+
+
 def test_head_along_sublane_large_page_size_aligns_bkv_default():
     """When page_size > mxu_column_size, bkv_default aligns up to page_size."""
     model_cfg = configs.ModelConfigs(
