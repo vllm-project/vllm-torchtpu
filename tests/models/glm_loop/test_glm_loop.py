@@ -1113,6 +1113,7 @@ def test_glm_loop_later_cycle_decoder_layer_and_mla_forward(
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             return x + 1.0
 
+    real_later_attn_cls = glm_layers.GlmLoopLaterCycleMLAAttention
     monkeypatch.setattr(glm_layers, "DeepseekV2MLAAttention", SimpleNamespace)
     monkeypatch.setattr(glm_layers, "GlmLoopLaterCycleMLAAttention", _FakeLaterAttn)
 
@@ -1151,8 +1152,8 @@ def test_glm_loop_later_cycle_decoder_layer_and_mla_forward(
     torch.testing.assert_close(r2, 2.0 * (x + res_in))
     torch.testing.assert_close(h2, 0.5 * (x + res_in) + 1.0)
 
-    # Also exercise GlmLoopLaterCycleMLAAttention.forward directly.
-    mla_stub = object.__new__(glm_layers.GlmLoopLaterCycleMLAAttention)
+    # Also exercise real GlmLoopLaterCycleMLAAttention.forward directly.
+    mla_stub = object.__new__(real_later_attn_cls)
     nn.Module.__init__(mla_stub)
     wrapper_seen: list[tuple[object, ...]] = []
     mla_stub.mla_attn = lambda p, h, l4: (wrapper_seen.append((p, h, l4)), h * 3.0)[1]
