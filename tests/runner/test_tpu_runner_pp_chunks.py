@@ -595,6 +595,53 @@ def test_schedule_capacity_sizes_a_layer_at_its_page_head_width(monkeypatch, bou
     assert elsewhere != capacity
 
 
+@pytest.mark.parametrize("bound", [True, False], ids=["bound", "unbound"])
+def test_a_head_size_64_layer_on_a_wider_page_is_checked(monkeypatch, bound):
+    """A head-size-64 draft layer in a target pool of head size 128 runs
+    the batched kernel on q/k/v padded to 128 (forward), not the hd64
+    kernel, so the runner counts its steps and its drafter's calls at
+    width 128. Before its KV cache is bound it has width 64, the hd64
+    kernel's, and is not counted."""
+    from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
+    from vllm_torchtpu.runner import tpu_runner
+
+    _batched_layer(monkeypatch, shape=(32, 4, 64))
+    layer = tpu_runner.get_layers_from_vllm_config(None, None)["layer.0"]
+    layer.impl._pool_is_seq_along_lane = False
+    if bound:
+        layer.kv_cache = torch.zeros(
+            PallasAttentionBackend.get_kv_cache_shape(2, 16, 4, 128, torch.bfloat16),
+            dtype=torch.bfloat16,
+        )
+    else:
+        layer.kv_cache = torch.tensor([])
+    widths = []
+
+    def schedule_capacity(**kwargs):
+        widths.append(kwargs["head_dim"])
+        return (1, 256, 256)
+
+    monkeypatch.setattr(rpa_batched, "schedule_capacity", schedule_capacity)
+    runner = _capacity_runner()
+    runner._attention_schedule_capacity = (
+        TPUModelRunner._attention_schedule_capacity.__get__(runner)
+    )
+    runner.drafter = _dflash_drafter(
+        "decode", block=16, max_rows=8, draft_layers=("layer.0",)
+    )
+    capacity = runner._attention_schedule_capacity()
+    calls = TPUModelRunner._draft_attention_calls(runner)
+    if bound:
+        assert capacity == {"decode": (1, 256, 256), "mixed": (1, 256, 256)}
+        assert [shape[:3] for shape in runner._attention_layer_shapes] == [(32, 4, 128)]
+        assert set(widths) == {128}
+        assert [call[0] for call in calls] == ["draft forward"]
+    else:
+        assert capacity is None
+        assert widths == []
+        assert calls == []
+
+
 def test_schedule_capacity_is_unbounded_when_no_layer_runs_the_batched_kernel(
     monkeypatch,
 ):
