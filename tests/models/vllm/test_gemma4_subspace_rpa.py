@@ -238,7 +238,10 @@ def _build_gemma4_global_attn_pair(
             k_norm.weight.copy_(k_w.to(dtype))
 
         with set_current_vllm_config(
-            VllmConfig(device_config=DeviceConfig(device="cpu"))
+            VllmConfig(
+                device_config=DeviceConfig(device="cpu"),
+                additional_config={"tpu_rope_in_graph": False},
+            )
         ):
             rope = get_rope(
                 head_dim,
