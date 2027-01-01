@@ -351,6 +351,122 @@ def test_dp4_tp2_warmup_buckets_hand_over_with_the_small_collectives_armed(
     assert session.get(None, "piece", graphs[0]) is not None
 
 
+def _compile_once(fn, rows, *widths):
+    """The one graph Dynamo traces for ``fn`` at ``rows`` rows, with the row
+    dimension dynamic and no warmup session: how a speculative drafter is
+    compiled, once for every bucket."""
+    import torch._dynamo
+
+    graphs = []
+
+    def capture(graph, example_inputs):
+        graphs.append(graph)
+        return graph.forward
+
+    torch._dynamo.reset()
+    try:
+        compiled = torch.compile(fn, backend=capture, fullgraph=True)
+        inputs = [torch.zeros(rows, width, dtype=dtype) for width, dtype in widths]
+        for t in inputs:
+            torch._dynamo.maybe_mark_dynamic(t, 0)
+        compiled(*inputs)
+    finally:
+        torch._dynamo.reset()
+    assert len(graphs) == 1
+    return graphs[0]
+
+
+@pytest.mark.parametrize(
+    "tp, min_rows, reads",
+    [(1, 0, True), (2, 0, True), (2, 2 * GATE, False)],
+    ids=["no_tp", "tp_below_the_gate", "tp_at_the_gate"],
+)
+def test_the_step_gate_guards_the_token_count_while_it_reads_rows(
+    monkeypatch, tp, min_rows, reads
+):
+    """While fused_moe_ep_v3.step_gate_reads_rows holds (always without
+    tensor parallelism, and under it while a sliced step can have fewer rows
+    per rank than the gate), a graph traced once through the step gate
+    serves only its own side of the gate: a bucket on the other side is
+    refused, and outside a warmup runnable_for raises. Once it does not hold,
+    the gate is settled without the row count and the graph serves both."""
+    from vllm_torchtpu.compilation import shape_variants
+
+    monkeypatch.setattr(fused_moe_ep_v3, "tensor_parallel_size", lambda: tp)
+    monkeypatch.setattr(fused_moe_ep_v3, "step_min_tokens", lambda *args: GATE)
+    monkeypatch.setattr(sequence_parallel, "is_active", lambda: True)
+    monkeypatch.setattr(sequence_parallel, "min_rows", lambda *args: min_rows)
+    assert fused_moe_ep_v3.step_gate_reads_rows(tp) is reads
+
+    def step(x):
+        if fp8._fused_kernel_takes(x.shape[0], GATE):
+            return x * 2
+        return x + 1
+
+    graph = _compile_once(step, GATE // 2, (8, torch.float32))
+    reason = shape_variants.unsupported_reason(
+        shape_variants.trace_shape_env(graph), GATE
+    )
+    assert (reason is not None) is reads, reason
+    if reads:
+        with pytest.raises(
+            shape_variants.ShapeSpecializationError, match="cannot be served"
+        ):
+            shape_variants.runnable_for(None, "piece", graph, GATE)
+    else:
+        assert shape_variants.runnable_for(None, "piece", graph, GATE) is None
+
+
+def test_a_drafter_compiled_once_is_refused_past_the_gate_with_v3_armed(
+    dp4_tp2_leg, monkeypatch
+):
+    """The failure the MTP drafter hit on TPU, at this leg's layout with a
+    drafter whose proposer does not record each draft's form (so the row
+    threshold is 0 and the step gate, 32 rows per rank, reads the traced row
+    count). A drafter is compiled once, outside shape_variants.warmup().
+    Compiled at 16 rows per rank with fused EP v3 armed on its MoE layer, its
+    graph is guarded below the gate, so the first bucket at the gate is
+    refused: unsupported_reason names the guard and runnable_for raises
+    ShapeSpecializationError. With the layer on vLLM's dispatch and combine,
+    as prebuild leaves a drafter's layer at this layout, the same compile
+    serves every bucket of the leg up to 128 tokens. (That side runs vLLM's
+    EP dispatch and combine around the layer, as the MoE runner does for a
+    layer that does not own its collectives: its padding mask is gathered
+    over DP, so it needs the dispatched rows.)"""
+    import vllm.distributed.parallel_state as parallel_state
+
+    from vllm_torchtpu.compilation import shape_variants
+
+    monkeypatch.setattr(sequence_parallel, "_HAS_DRAFTER", True)
+    monkeypatch.setattr(sequence_parallel, "DRAFT_RECORDS_STEP_FORM", False)
+    assert fused_moe_ep_v3.step_gate_reads_rows(2)
+    method, _, step = dp4_tp2_leg
+    widths = ((8, torch.bfloat16), (8, torch.bfloat16), (8, torch.float32))
+
+    graph = _compile_once(step, 16, *widths)
+    shape_env = shape_variants.trace_shape_env(graph)
+    assert shape_variants.unsupported_reason(shape_env, 16) is None
+    assert shape_variants.unsupported_reason(shape_env, 32) is not None
+    with pytest.raises(
+        shape_variants.ShapeSpecializationError, match="cannot be served"
+    ):
+        shape_variants.runnable_for(None, "piece", graph, 32)
+
+    method._tpu_fused_ep_eligible = False
+
+    def drafter_step(h, x, logits):
+        ep = parallel_state.get_ep_group()
+        x, logits = ep.dispatch_router_logits(x, logits, True)
+        h, out = step(h, x, logits)
+        return h, ep.combine(out, True)
+
+    graph = _compile_once(drafter_step, 16, *widths)
+    shape_env = shape_variants.trace_shape_env(graph)
+    for rows in DP4_TP2_ROWS_PER_RANK:
+        assert shape_variants.unsupported_reason(shape_env, rows) is None, rows
+        assert shape_variants.runnable_for(None, "piece", graph, rows) is None
+
+
 def test_the_fused_kernel_graph_keeps_the_copy_tables(monkeypatch, v3):
     """A layer with few-token copy tables: its other compiled shapes take the
     scores op, which reads the four tables, so a fused-kernel step's graph
