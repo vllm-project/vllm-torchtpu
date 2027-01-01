@@ -33,10 +33,8 @@ from tests.scheduler_test_utils import (
     _make_real_request,
 )
 from vllm_torchtpu.core import prefix_aware_scheduler, prefix_change_log
-from vllm_torchtpu.core.prefix_aware_scheduler import (
-    PrefixAwareScheduler,
-    is_waiting_status,
-)
+from vllm_torchtpu.core.prefix_aware_scheduler import PrefixAwareScheduler
+from vllm_torchtpu.core.scheduler_utils import is_waiting_status
 
 
 def _make_request(
