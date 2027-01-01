@@ -36,6 +36,7 @@ def module_type():
             ("name", 1, 9, False, None),
             ("opcode", 2, 9, False, None),
             ("metadata", 7, 11, False, "Metadata"),
+            ("fusion_kind", 11, 9, False, None),
             ("id", 35, 3, False, None),
             ("operand_ids", 36, 3, True, None),
             ("control_predecessor_ids", 37, 3, True, None),
@@ -188,6 +189,9 @@ def _reach(seeds: list[int], edges: dict[int, list[int]]) -> set[int]:
     return seen
 
 
+# Ops that only view another op's output.
+_FREE = {"get-tuple-element", "bitcast"}
+
 # Ops a filler chain may end in that do no work of their own.
 _PASS_THROUGH = {"opt-barrier", "bitcast", "reshape", "copy"}
 
@@ -220,6 +224,43 @@ def _filler_tail(
     return tail
 
 
+def _filler_epilogue(
+    fillers: list[int],
+    by_id: dict[int, Any],
+    inputs: dict[int, list[int]],
+    users: dict[int, list[int]],
+    tail: set[int],
+    before: set[int],
+) -> set[int]:
+    """The filler ops below a matmul of their chain (an output fusion: the
+    shared expert's gate/up) that only the chain's tail reads, directly or
+    through each other (the SwiGLU and its quantization ahead of the down
+    projection)."""
+    fset = set(fillers) - tail - before
+    matmuls = [n for n in fset if by_id[n].fusion_kind == "kOutput"]
+    below = _reach(matmuls, users) - set(matmuls)
+
+    # A custom call's outputs are read through get-tuple-element.
+    def across(n, edges):
+        for m in edges[n]:
+            if by_id[m].opcode in _FREE:
+                yield from across(m, edges)
+            else:
+                yield m
+
+    stack = [p for n in tail for p in across(n, inputs) if p in fset and p in below]
+    epilogue: set[int] = set()
+    while stack:
+        n = stack.pop()
+        if n in epilogue or not all(
+            u in tail or u in epilogue for u in across(n, users)
+        ):
+            continue
+        epilogue.add(n)
+        stack.extend(p for p in across(n, inputs) if p in fset and p in below)
+    return epilogue
+
+
 def _post_kernel_gather(kernel: Any, by_id: dict[int, Any], users) -> Any:
     """The completion of an offloaded gather of the kernel's own output (the
     combine's arrival-scale lookup at the prefill buckets), or None."""
@@ -250,7 +291,7 @@ def _post_kernel_gather(kernel: Any, by_id: dict[int, Any], users) -> Any:
 
 def _fill_metadata_waits(
     by_id: dict[int, Any],
-    layers: list[tuple[Any, Any, Any, list[int], Any]],
+    layers: list[tuple[Any, Any, Any, list[int], Any, Any]],
     kernels: list[Any],
     positions: dict[int, int],
 ) -> bool:
@@ -269,6 +310,11 @@ def _fill_metadata_waits(
     A layer whose kernel output is gathered before the combine (``post_done``,
     the gather's completion) keeps the tail of each filler chain for that
     wait instead: run after the gather is submitted and before it completes.
+    Where the kernel also waits on the routing plan's own offloads
+    (``scatters``: their submissions and completions, see
+    _order_ragged_layer), that tail and the ops between each chain's matmul
+    and its tail run there instead, after the submissions and before the
+    completions.
     """
     inputs = {
         n: [*node.operand_ids, *node.control_predecessor_ids]
@@ -279,7 +325,7 @@ def _fill_metadata_waits(
         for d in deps:
             users[d].append(n)
     changed = False
-    for kernel, metadata_start, metadata_done, sources, post_done in layers:
+    for kernel, metadata_start, metadata_done, sources, post_done, scatters in layers:
         # Recomputed per layer: earlier layers' edges are part of the graph.
         needed = _reach([metadata_start.id], inputs)
         earlier = [k for k in kernels if k.id in needed]
@@ -316,6 +362,7 @@ def _fill_metadata_waits(
             and by_id[n].opcode not in _NOT_FILLERS
             and not by_id[n].opcode.endswith(("-start", "-update", "-done"))
         ]
+        kernel_inputs = _reach([kernel.id], inputs)
         tail = (
             set()
             if post_done is None
@@ -330,17 +377,25 @@ def _fill_metadata_waits(
                 _reach([post_done.operand_ids[0]], inputs),
             )
         )
+        epilogue = (
+            set()
+            if scatters is None
+            else _filler_epilogue(fillers, by_id, inputs, users, tail, kernel_inputs)
+        )
         # A filler is neither needed by the submission nor reachable from the
         # completion, so neither edge closes a cycle; a tail op is not the
         # gather submission's ancestor and is read only after it, so neither
-        # are its.
+        # are its; an epilogue or tail op reads no completion and feeds
+        # neither the plan's offloads nor the kernel.
         for n in fillers:
-            window = (
-                (post_done.operand_ids[0], post_done.id)
-                if n in tail
-                else (metadata_start.id, metadata_done.id)
-            )
-            for before, after_id in ((window[0], n), (n, window[1])):
+            if scatters is not None and (n in tail or n in epilogue):
+                submissions, waits = scatters
+                edges = [(s, n) for s in submissions] + [(n, w) for w in waits]
+            elif n in tail:
+                edges = [(post_done.operand_ids[0], n), (n, post_done.id)]
+            else:
+                edges = [(metadata_start.id, n), (n, metadata_done.id)]
+            for before, after_id in edges:
                 node = by_id[after_id]
                 if before not in node.control_predecessor_ids:
                     node.control_predecessor_ids.append(before)
@@ -438,7 +493,9 @@ def _router_roots(
     ]
 
 
-def _order_ragged_layer(kernel, gather, payload, payload_done, by_id, edge) -> None:
+def _order_ragged_layer(
+    kernel, gather, payload, payload_done, by_id, edge
+) -> tuple[list[int], list[int]] | None:
     """Place a layer's ragged activation gather (fused_moe/v2 layer.py
     ragged_dispatch) between its routing payload gather and the routing plan.
 
@@ -446,7 +503,9 @@ def _order_ragged_layer(kernel, gather, payload, payload_done, by_id, edge) -> N
     hold it up on the links, and later they lose lead on the expert kernel.
     The gather's completion is ordered after everything else the kernel
     reads from the payload, so the routing plan runs while the rows travel
-    rather than behind their completion.
+    rather than behind their completion. Returns (submissions, completions)
+    of the plan's own offloads the kernel waits on (the slab scatters), when
+    it has any.
     """
     edge(payload, gather)
     gather_done = next(
@@ -458,7 +517,7 @@ def _order_ragged_layer(kernel, gather, payload, payload_done, by_id, edge) -> N
         None,
     )
     if gather_done is None:
-        return
+        return None
     users: dict[int, list[int]] = {n: [] for n in by_id}
     for node in by_id.values():
         for p in node.operand_ids:
@@ -467,6 +526,12 @@ def _order_ragged_layer(kernel, gather, payload, payload_done, by_id, edge) -> N
     for operand in kernel.operand_ids:
         if operand in from_payload:
             edge(by_id[operand], gather_done)
+    waits = sorted(
+        n
+        for n in _ancestors(kernel, by_id) & from_payload
+        if by_id[n].opcode == "async-done" and n != payload_done.id
+    )
+    return ([by_id[w].operand_ids[0] for w in waits], waits) if waits else None
 
 
 def _ragged_count_gathers(gather: Any, by_id: dict[int, Any]) -> list[Any]:
@@ -535,8 +600,9 @@ def rewrite_moe_schedule(blob: bytes) -> bytes | None:
         comp_changed = False
         kernels: list[Any] = []
         # (kernel, metadata start, metadata done, filler seeds of the layer,
-        # completion of the gather between its kernel and combine)
-        layers: list[tuple[Any, Any, Any, list[int], Any]] = []
+        # completion of the gather between its kernel and combine, the routing
+        # plan's offloads of _order_ragged_layer)
+        layers: list[tuple[Any, Any, Any, list[int], Any, Any]] = []
         users: dict[int, list[int]] = {n: [] for n in by_id}
         for node in comp.instructions:
             for p in node.operand_ids:
@@ -577,7 +643,9 @@ def rewrite_moe_schedule(blob: bytes) -> bytes | None:
                         and by_id[p].opcode not in ("parameter", "constant")
                     }
                 )
-                layers.append((kernel, metadata_start, native[2], moe_inputs, None))
+                layers.append(
+                    (kernel, metadata_start, native[2], moe_inputs, None, None)
+                )
                 # The metadata gather is on the critical path to the plan;
                 # DeepSeek-V4.1's indexer runs its SparseCore top-k on SC0, so
                 # the metadata gather takes SC1 (symmetric for other models).
@@ -623,15 +691,7 @@ def rewrite_moe_schedule(blob: bytes) -> bytes | None:
             metadata_start = by_id[metadata_done.operand_ids[0]]
             if metadata_start.opcode not in ("async-start", "async-update"):
                 continue
-            layers.append(
-                (
-                    kernel,
-                    metadata_start,
-                    metadata_done,
-                    [],
-                    _post_kernel_gather(kernel, by_id, users) if ragged else None,
-                )
-            )
+            post_done = _post_kernel_gather(kernel, by_id, users) if ragged else None
             scatter = _nearest(
                 by_id[kernel.operand_ids[tokens]],
                 by_id,
@@ -643,10 +703,16 @@ def rewrite_moe_schedule(blob: bytes) -> bytes | None:
             for node, core_id in (*pins, (metadata_start, 0), (scatter, 0)):
                 if node is not None and _pin_sparse_core(node, core_id):
                     comp_changed = changed = True
-            if ragged:
+            scatters = (
                 _order_ragged_layer(
                     kernel, activation, metadata_start, metadata_done, by_id, edge
                 )
+                if ragged
+                else None
+            )
+            layers.append(
+                (kernel, metadata_start, metadata_done, [], post_done, scatters)
+            )
             activation_deps = _ancestors(activation, by_id)
             for done in multicore_done:
                 # Serialized instruction order is not execution order. edge()
