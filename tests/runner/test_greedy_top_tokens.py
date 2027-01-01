@@ -741,6 +741,49 @@ def test_find_passthrough_rejects_suppress_tokens_with_extra_logit_mutation(kwar
     assert not hasattr(model, "_suppress_token_ids_cache")
 
 
+@pytest.mark.parametrize(
+    ("setup_kind", "expected_substr"),
+    [
+        ("logits_as_input", "logits_as_input=True with suppress_tokens"),
+        ("added_vocab", "added vocabulary elements and suppress_tokens"),
+        ("parallel_group", "custom parallel_group and suppress_tokens"),
+        ("missing_buffer", "not registered as buffers"),
+    ],
+)
+def test_find_passthrough_rejects_incompatible_head_with_suppress_tokens(
+    setup_kind, expected_substr
+):
+    head = _shards(torch.zeros(64, 4), 2)[0]
+    owner = _Owner(head, vocab_size=64)
+    if setup_kind == "logits_as_input":
+        owner.logits_processor.logits_as_input = True
+    elif setup_kind == "added_vocab":
+        head.shard_indices.num_added_elements = 1
+    elif setup_kind == "parallel_group":
+        head.parallel_group = object()
+    elif setup_kind == "missing_buffer":
+        del head._buffers["org_vocab_start_index"]
+    model = _SuppressTokensWrapper(owner, [0, 5])
+
+    resolved, reason = greedy_top_tokens.find_passthrough_head_owner(model)
+
+    assert resolved is None and reason is not None
+    assert expected_substr in reason
+
+
+def test_find_passthrough_admits_lora_head_with_suppress_tokens_without_buffers(
+    monkeypatch,
+):
+    owner = _lora_owner(monkeypatch)
+    del owner.lm_head._buffers["org_vocab_start_index"]
+    model = _SuppressTokensWrapper(owner, [0, 5])
+
+    resolved, reason = greedy_top_tokens.find_passthrough_head_owner(model)
+
+    assert resolved is owner and reason is None
+    assert distributed_sampling_ops.get_suppress_token_ids(owner) == (0, 5)
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("tp_size", [1, 2, 4])
 def test_top_tokens_with_suppress_tokens_and_soft_cap_matches_full_logits(

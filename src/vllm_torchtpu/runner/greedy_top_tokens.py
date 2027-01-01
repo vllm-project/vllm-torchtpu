@@ -155,10 +155,9 @@ def _verify_passthrough_compute_logits(
 
         # Verify compute_logits does nothing besides masking suppress_ids to
         # -inf across the full vocabulary width and a wide value range.
-        width = max(org_vocab_size, max(suppress_ids) + 2)
-        probe_logits = torch.linspace(-1e4, 1e4, width, dtype=torch.float32).unsqueeze(
-            0
-        )
+        probe_logits = torch.linspace(
+            -1e4, 1e4, org_vocab_size, dtype=torch.float32
+        ).unsqueeze(0)
         expected = probe_logits.clone()
         expected[:, list(suppress_ids)] = float("-inf")
         probe, out = _run_logits_probe(compute_logits, owner, sentinel_out=probe_logits)
