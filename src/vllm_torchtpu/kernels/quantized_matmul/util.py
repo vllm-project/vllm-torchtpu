@@ -320,10 +320,19 @@ def quantize_block(data, axis, target_dtype):
     )
     dtype_max, dtype_min = get_max_min(target_dtype)
     scale = abs_max / dtype_max
-    scale = jnp.where(scale == 0, 1.0, scale)
 
     if jnp.issubdtype(target_dtype, jnp.floating):
-        data_q = (data / scale).clip(dtype_min, dtype_max).astype(target_dtype)
+        scale = jnp.maximum(scale, jnp.asarray(1e-12, dtype=scale.dtype))
+        scaled = data / scale
+        if jnp.dtype(target_dtype).itemsize == 1:
+            # For 1-byte FP8 targets (e.g. e4m3fn, e5m2), |data / scale| is
+            # bounded by dtype_max * (1 + 2^-23), well below the midpoint to
+            # the next representable bin (0.5 ulp >= 16.0), so skipping the
+            # redundant clip is bit-exact and avoids clamp_convert_fusion.
+            data_q = scaled.astype(target_dtype)
+        else:
+            data_q = scaled.clip(dtype_min, dtype_max).astype(target_dtype)
     else:
+        scale = jnp.where(scale == 0, 1.0, scale)
         data_q = jnp.round(data / scale).astype(target_dtype)
     return data_q, scale

@@ -434,9 +434,11 @@ def test_quantized_token_shards_match_fused_fp8_matmul(tp: int) -> None:
     )
 
 
-def test_quantize_block_fp8_preserves_f32_parity_and_handles_zero_rows() -> None:
-    """Dynamic FP8 quantization keeps f32 scale math and handles all-zero rows
-    without emitting multiply_maximum_fusion."""
+def test_quantize_block_fp8_avoids_clamp_and_handles_zero_rows() -> None:
+    """Dynamic FP8 quantization clamps scales with maximum(..., 1e-12) in f32
+    and omits the redundant FP8 clip so XLA emits zero compare_select_fusion or
+    clamp_convert_fusion ops while matching the clipped reference bit-for-bit
+    across all finite bf16 values and all-zero rows."""
     from vllm_torchtpu.kernels.quantized_matmul import util as qmm_util
 
     _require_tpu_v7()
@@ -455,14 +457,39 @@ def test_quantize_block_fp8_preserves_f32_parity_and_handles_zero_rows() -> None
     np.testing.assert_array_equal(
         np.asarray(q_got).view(np.uint8), np.asarray(q_ref).view(np.uint8)
     )
-    np.testing.assert_array_equal(np.asarray(s_got), np.asarray(s_ref))
+    nonzero_rows = np.ones((48,), dtype=bool)
+    nonzero_rows[[0, 17]] = False
+    np.testing.assert_array_equal(
+        np.asarray(s_got)[nonzero_rows], np.asarray(s_ref)[nonzero_rows]
+    )
+
+    # Exhaustive check across all 65,536 bf16 bit patterns (256x256 and 1-col
+    # rows where |x| == abs_max) confirms skipping .clip() is bit-exact.
+    all_bf16 = jax.lax.bitcast_convert_type(
+        jnp.arange(65536, dtype=jnp.uint16), jnp.bfloat16
+    )
+    fin = jnp.where(jnp.isfinite(all_bf16), all_bf16, jnp.bfloat16(0.0))
+    for shape in ((256, 256), (65536, 1)):
+        inp = fin.reshape(shape)
+        q_e, s_e = qmm_util.quantize_block(inp, axis=-1, target_dtype=jnp.float8_e4m3fn)
+        s_r = jnp.maximum(
+            jnp.max(jnp.abs(inp), axis=-1, keepdims=True) / dmax,
+            jnp.asarray(1e-12, dtype=jnp.float32),
+        )
+        q_r = (inp / s_r).clip(dmin, dmax).astype(jnp.float8_e4m3fn)
+        np.testing.assert_array_equal(
+            np.asarray(q_e).view(np.uint8), np.asarray(q_r).view(np.uint8)
+        )
+        np.testing.assert_array_equal(np.asarray(s_e), np.asarray(s_r))
 
     w = jnp.asarray(rng.standard_normal((6144, 2048)), dtype=jnp.float8_e4m3fn)
     w_scale = jnp.asarray(rng.uniform(0.01, 0.1, (2048,)), dtype=jnp.float32)
 
     fn = jax.jit(lambda a, b, c: xla_quantized_matmul(a, b, c))
     compiled = fn.lower(x, w, w_scale).compile()
-    assert "multiply_maximum_fusion" not in compiled.as_text()
+    hlo_text = compiled.as_text()
+    assert "compare_select_fusion" not in hlo_text
+    assert "clamp_convert_fusion" not in hlo_text
 
     out = compiled(x, w, w_scale)
     assert jnp.all(jnp.isfinite(out))
