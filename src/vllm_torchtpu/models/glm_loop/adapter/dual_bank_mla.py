@@ -26,8 +26,8 @@ Changes from the shared impl:
 
 Subclasses ``VllmTPUMLAAttention`` so ``KVCacheManager`` recognizes later-cycle
 layers natively as ``MLAAttention`` (emitting ``SlidingWindowMLASpec`` and
-de-aliasing HMA regions via ``loop_source_layer_name``) while keeping all
-Dual-Bank LSE merge and Pallas custom-op wiring contained inside
+validating HMA region non-aliasing via ``loop_source_layer_name``) while keeping
+all Dual-Bank LSE merge and Pallas custom-op wiring contained inside
 ``models/glm_loop/``.
 """
 
@@ -211,7 +211,7 @@ class GlmLoopDualBankMLAAttention(VllmTPUMLAAttention):
         bound.dcp_sharded = dcp_sharded
         bound._dual_bank_prefix_op = None
         bound._dual_bank_window_op = None
-        bound._dcp_is_rank0 = None
+        bound.register_buffer("_dcp_is_rank0", None, persistent=False)
         return bound
 
     def _build_prefix_read_lse_op(self, dcp_size: int):
@@ -354,6 +354,21 @@ class GlmLoopDualBankMLAAttention(VllmTPUMLAAttention):
 
     def process_weights_after_loading(self) -> None:
         source_mla = self.source_mla
+        if PallasMLAttentionBackendImpl._is_turboquant(
+            self
+        ) or PallasMLAttentionBackendImpl._is_turboquant(source_mla):
+            raise NotImplementedError(
+                "GlmLoopDualBankMLAAttention does not support TurboQuant KV caches yet."
+            )
+
+        impl = cast(PallasMLAttentionBackendImpl, self.impl)
+        dcp_size = impl.dcp_size
+        if dcp_size > 1 and self.dcp_sharded:
+            raise ValueError(
+                "GlmLoopDualBankMLAAttention requires replicated Bank B KV cache "
+                "(dcp_sharded=False) when dcp_size > 1."
+            )
+
         # Cycle 0 processes weights first in module-tree order; reuse its
         # extracted W_UK_T / W_UV parameters so kv_b_proj is never read twice.
         self.W_UK_T = source_mla.W_UK_T
@@ -367,15 +382,19 @@ class GlmLoopDualBankMLAAttention(VllmTPUMLAAttention):
             if hasattr(source_mla, optional_attr):
                 setattr(self, optional_attr, getattr(source_mla, optional_attr))
 
-        impl = cast(PallasMLAttentionBackendImpl, self.impl)
-        dcp_size = getattr(impl, "dcp_size", 1)
         self._dual_bank_prefix_op = self._build_prefix_read_lse_op(dcp_size)
         self._dual_bank_window_op = self._build_window_lse_op()
         if dcp_size > 1:
             dcp_group = get_dcp_group()
-            is_rank0 = dcp_group is None or int(dcp_group.rank_in_group) == 0
-            self._dcp_is_rank0 = torch.tensor(
-                is_rank0, dtype=torch.bool, device=self.W_UK_T.device
+            if dcp_group is None:
+                raise RuntimeError(
+                    f"dcp_size={dcp_size} requires an initialized DCP process group."
+                )
+            is_rank0 = int(dcp_group.rank_in_group) == 0
+            self.register_buffer(
+                "_dcp_is_rank0",
+                torch.tensor(is_rank0, dtype=torch.bool, device=self.W_UK_T.device),
+                persistent=False,
             )
 
     def _run_window_op(
@@ -499,7 +518,7 @@ class GlmLoopDualBankMLAAttention(VllmTPUMLAAttention):
         assert isinstance(source_kv_cache, (tuple, list)) and len(source_kv_cache) == 2
 
         impl = cast(PallasMLAttentionBackendImpl, self.impl)
-        dcp_size = getattr(impl, "dcp_size", 1)
+        dcp_size = impl.dcp_size
         use_qrep = dcp_size > 1 and q_dcp_replicated is not None
         q_nope, q_pe = q_dcp_replicated if use_qrep else q
         input_dtype = q_nope.dtype
@@ -553,13 +572,11 @@ class GlmLoopDualBankMLAAttention(VllmTPUMLAAttention):
                     ql_nope_flat,
                     q_pe_flat,
                     self.kv_lora_rank,
-                    spans_pcp=impl.pcp_kv_gather,
+                    spans_pcp=False,
                 )
             else:
-                ql_nope_dcp = all_gather_heads(
-                    ql_nope_flat, spans_pcp=impl.pcp_kv_gather
-                )
-                q_pe_dcp = all_gather_heads(q_pe_flat, spans_pcp=impl.pcp_kv_gather)
+                ql_nope_dcp = all_gather_heads(ql_nope_flat, spans_pcp=False)
+                q_pe_dcp = all_gather_heads(q_pe_flat, spans_pcp=False)
 
             prefix_out, prefix_lse, window_out, window_lse = self._run_dual_bank_ops(
                 shared_bank=shared_bank,
@@ -575,14 +592,12 @@ class GlmLoopDualBankMLAAttention(VllmTPUMLAAttention):
                 source_metadata=source_metadata,
                 attn_metadata=attn_metadata,
             )
-            dcp_is_rank0 = self._dcp_is_rank0
-            if dcp_is_rank0 is None:
-                dcp_group = get_dcp_group()
-                dcp_is_rank0 = (
-                    int(dcp_group.rank_in_group) if dcp_group is not None else 0
-                )
+            assert self._dcp_is_rank0 is not None, (
+                "process_weights_after_loading() must initialize _dcp_is_rank0 "
+                "when dcp_size > 1."
+            )
             merged_partial, merged_lse = merge_rank0_window_lse(
-                dcp_is_rank0,
+                self._dcp_is_rank0,
                 prefix_out,
                 prefix_lse,
                 window_out,
@@ -592,7 +607,7 @@ class GlmLoopDualBankMLAAttention(VllmTPUMLAAttention):
                 merged_partial,
                 merged_lse,
                 is_backbone=vllm_compilation_backends.model_tag == "backbone",
-                spans_pcp=impl.pcp_kv_gather,
+                spans_pcp=False,
             )
         else:
             prefix_out, prefix_lse, window_out, window_lse = self._run_dual_bank_ops(
