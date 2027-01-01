@@ -1073,15 +1073,18 @@ def _dispatch_runner(
     K, block, max_seqs, budget, paddings, max_len=2048, num_blocks=1_000_000
 ):
     """A runner whose spec-decode warm-up runs the real sweep, batch and
-    prompt steps, recording each step's (request count, token count)."""
+    prompt steps, recording each step's (request count, token count, whether
+    it verifies drafts)."""
     spec = FullAttentionSpec(
         block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
     )
-    steps: list[tuple[int, int]] = []
+    steps: list[tuple[int, int, bool]] = []
 
     def execute_model(so):
         n = len(so.scheduled_new_reqs) + len(so.scheduled_cached_reqs.req_ids)
-        steps.append((n, so.total_num_scheduled_tokens))
+        steps.append(
+            (n, so.total_num_scheduled_tokens, bool(so.scheduled_spec_decode_tokens))
+        )
 
     runner = SimpleNamespace(
         enforce_eager=False,
@@ -1173,10 +1176,12 @@ DFLASH_K7 = dict(
     ids=["dflash-k15", "dflash-k5", "dflash-k7", "tight", "dspark-bs4"],
 )
 def test_spec_decode_warmup_reaches_every_draft_input_bucket(cfg):
-    """A served step of n requests holds n to max_num_tokens tokens. The
-    warm-up's steps reach every (token bucket, request pad, draft-row bucket)
-    those steps can take, so no draft input program compiles while
-    serving."""
+    """A served step of n requests that verifies drafts holds K + n to
+    max_num_tokens tokens. The warm-up's verify steps reach every (token
+    bucket, request pad, draft-row bucket) those steps can take, and its
+    single-request sweep every key of one prompt. A step without a verify
+    window builds the seed-path program, so it doesn't count for the verify
+    steps' program."""
     runner = _dispatch_runner(**cfg)
     with (
         patch.object(tpu_runner.envs, "SPEC_WARMUP", True),
@@ -1188,13 +1193,17 @@ def test_spec_decode_warmup_reaches_every_draft_input_bucket(cfg):
     ):
         spec_warmup.warmup_spec_decode(runner)
 
-    warmed = {_draft_input_key(runner, n, t) for n, t in runner.steps}
+    K = cfg["K"]
+    verify = {_draft_input_key(runner, n, t) for n, t, v in runner.steps if v}
+    seed = {_draft_input_key(runner, n, t) for n, t, v in runner.steps if not v}
     single = min(runner.max_num_tokens, runner.max_model_len)
-    reachable = {_draft_input_key(runner, 1, t) for t in range(1, single + 1)}
+    one_prompt = {_draft_input_key(runner, 1, t) for t in range(1, single + 1)}
+    assert one_prompt <= seed, sorted(one_prompt - seed)
+    reachable = {_draft_input_key(runner, 1, 1 + K)}
     for n in range(2, cfg["max_seqs"] + 1):
-        for t in range(n, runner.max_num_tokens + 1):
+        for t in range(K + n, runner.max_num_tokens + 1):
             reachable.add(_draft_input_key(runner, n, t))
-    assert reachable <= warmed, sorted(reachable - warmed)
+    assert reachable <= verify, sorted(reachable - verify)
 
 
 @pytest.mark.parametrize("cfg", [DFLASH_K5, DFLASH_K7], ids=["dflash-k5", "dflash-k7"])
@@ -1213,8 +1222,8 @@ def test_spec_decode_warmup_reaches_token_bucket_16_with_draft_bucket_32(cfg):
     ):
         spec_warmup.warmup_spec_decode(runner)
 
-    warmed = {_draft_input_key(runner, n, t) for n, t in runner.steps}
-    assert (16, 8, 32) in warmed
+    verify = {_draft_input_key(runner, n, t) for n, t, v in runner.steps if v}
+    assert (16, 8, 32) in verify
 
 
 def _many_bucket_warmup_runner(

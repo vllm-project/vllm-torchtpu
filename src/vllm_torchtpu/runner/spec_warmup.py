@@ -297,10 +297,14 @@ def spec_warmup_mixed_plan(
     to `DFlashProposer.draft_forward_buckets`), and only a real step
     compiles it. A served step of n requests holds n to max_num_tokens
     tokens, so it can land in any token bucket from the one that holds n.
-    The plan adds one step for each such key that the single-request sweep,
-    the decode steps and the full-budget mixed steps (`P`-token prompts)
-    don't reach: R decoders' verify windows plus n - R prompts that fill the
-    bucket, with the R that needs the fewest prompts.
+    The plan adds one step for each such key that the decode steps and the
+    full-budget mixed steps (`P`-token prompts) don't reach: R decoders'
+    verify windows plus n - R prompts that fill the bucket, with the R that
+    needs the fewest prompts. A step without a verify window builds the
+    seed-path program (`_tpu_build_dflash_inputs_seed`) instead, so the
+    single-request sweep and each batch's first prefill don't count. A key
+    that no verify window fits gets a step of prompts alone, unless those
+    steps reach it.
     """
     # Avoids a top-level import cycle with tpu_runner.py.
     from vllm_torchtpu.runner import tpu_runner
@@ -335,13 +339,13 @@ def spec_warmup_mixed_plan(
             bucket(draft_pads, n * block),
         )
 
-    covered = {key(1, p) for p in pads if p <= max_len}
-    covered.add(key(1, 1 + K))
+    prompt_only = {key(1, p) for p in pads if p <= max_len}
+    covered = {key(1, 1 + K)}
     per_chunk = max(1, budget // P)
     for R in grid:
         for c0 in range(0, R, per_chunk):
             c = min(per_chunk, R - c0)
-            covered.add(key(c, c * P))
+            prompt_only.add(key(c, c * P))
         covered.add(key(R, R * (1 + K)))
         for prefills in spec_warmup_full_budget_prefills(runner, R, P):
             covered.add(key(R + len(prefills), R * (1 + K) + sum(prefills)))
@@ -362,7 +366,7 @@ def spec_warmup_mixed_plan(
                 m, room = n - R, tokens - R * (1 + K)
                 if m <= room <= m * longest and (best is None or m < best[0]):
                     best = (m, R, room)
-        if best is None:
+        if best is None or (best[1] == 0 and k in prompt_only):
             continue
         m, R, room = best
         q, r = divmod(room, m)
