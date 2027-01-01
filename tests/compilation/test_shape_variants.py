@@ -555,18 +555,22 @@ def test_one_input_handed_graph_gets_its_input_from_a_wider_live_graph(
     assert got is weight
 
 
+_HALF = (("size", _SIZE[0][1], "(root//2)"), "SymInt")
+
+
 @pytest.mark.parametrize(
-    "handed_size",
+    ("handed_size", "live", "picks"),
     [
+        # The same expression in a root of the same source.
+        (_HALF, (_X, _HALF), (0, 1)),
         # Same root, another expression: n // 4 is not n // 2.
-        (("size", _SIZE[0][1], "(root//4)"), "SymInt"),
+        ((("size", _SIZE[0][1], "(root//4)"), "SymInt"), (_X, _HALF), None),
         # Unbacked or in two symbols: no identity, and no position either.
-        (None, "SymInt"),
+        ((None, "SymInt"), (_X, _HALF, (None, "SymInt")), None),
     ],
 )
-def test_a_size_matches_only_its_own_expression_by_source(handed_size):
-    live = (_X, (("size", _SIZE[0][1], "(root//2)"), "SymInt"), (None, "SymInt"))
-    assert shape_variants._pick_inputs((_X, handed_size), live) is None
+def test_a_size_matches_only_its_own_expression_by_source(handed_size, live, picks):
+    assert shape_variants._pick_inputs((_X, handed_size), live) == picks
 
 
 def _split_graph_is_refused(cache_root):

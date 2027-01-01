@@ -12,21 +12,39 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import argparse
+import sys
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 import torch
+from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
 
 from vllm_torchtpu.distributed import tpu_communicator as comm
 
 
 @pytest.fixture
-def communicator(monkeypatch):
+def stub_communicator_base(monkeypatch):
     def init(instance, *args, **kwargs):
         instance.use_all2all = False
 
     monkeypatch.setattr(comm.DeviceCommunicatorBase, "__init__", init)
+
+
+@pytest.fixture
+def communicator(stub_communicator_base):
     return comm.TpuDeviceCommunicator()
+
+
+@pytest.fixture
+def packed_communicator(stub_communicator_base):
+    config = VllmConfig(
+        device_config=DeviceConfig(device="cpu"),
+        additional_config={"tpu_moe_packed_dispatch": True},
+    )
+    with set_current_vllm_config(config):
+        return comm.TpuDeviceCommunicator()
 
 
 @pytest.mark.parametrize("use_all2all", [False, True])
@@ -164,17 +182,6 @@ class _FakeAllReduce:
         return x + 1
 
 
-class _Model(torch.nn.Module):
-    """A top-level model that supplies its own all-reduce."""
-
-    def __init__(self, impl):
-        super().__init__()
-        self.impl = impl
-
-    def get_model_all_reduce(self):
-        return self.impl
-
-
 class _ModuleAllReduce(torch.nn.Module, _FakeAllReduce):
     """An implementation that is itself an `nn.Module` (a submodule)."""
 
@@ -197,15 +204,9 @@ def base_all_reduce(monkeypatch):
 
 
 def test_model_all_reduce_off_by_default(communicator, base_all_reduce):
+    """Model hooks that give no all-reduce keep vLLM's."""
     communicator.ranks = [0, 1]
-    assert not comm.install_model_all_reduce(Mock(spec=[]), None, "cpu")
-    # A module without the capability, and one that declares no implementation.
-    plain = torch.nn.Linear(1, 1)
-    assert not isinstance(plain, comm.SupportsModelAllReduce)
-    assert not comm.install_model_all_reduce(plain, None, "cpu")
-    declines = _Model(None)
-    assert isinstance(declines, comm.SupportsModelAllReduce)
-    assert not comm.install_model_all_reduce(declines, None, "cpu")
+    assert not comm.install_model_all_reduce(Mock(), None, "cpu", None)
     x = torch.ones(8, 128, dtype=torch.bfloat16)
     assert torch.equal(communicator.all_reduce(x), x * 2)
     assert base_all_reduce == [(8, 128)]
@@ -213,8 +214,8 @@ def test_model_all_reduce_off_by_default(communicator, base_all_reduce):
 
 def test_model_all_reduce_dispatch(communicator, base_all_reduce):
     impl = _FakeAllReduce()
-    model = _Model(impl)
-    assert comm.install_model_all_reduce(model, "cfg", "dev")
+    model = torch.nn.Linear(1, 1)
+    assert comm.install_model_all_reduce(model, "cfg", "dev", impl)
     assert impl.setups == [(model, "cfg", "dev")]
     x = torch.ones(8, 128, dtype=torch.bfloat16)
     communicator.ranks = [0, 1]
@@ -229,9 +230,9 @@ def test_model_all_reduce_dispatch(communicator, base_all_reduce):
 
 
 def test_model_all_reduce_module_implementation(communicator, base_all_reduce):
-    """An implementation that is an `nn.Module` is found through the method."""
+    """An implementation that is an `nn.Module` installs and serves too."""
     impl = _ModuleAllReduce()
-    assert comm.install_model_all_reduce(_Model(impl), None, "cpu")
+    assert comm.install_model_all_reduce(Mock(), None, "cpu", impl)
     communicator.ranks = [0, 1]
     x = torch.ones(8, 128, dtype=torch.bfloat16)
     assert torch.equal(communicator.all_reduce(x), x + 1)
@@ -241,7 +242,7 @@ def test_model_all_reduce_not_installed_when_setup_declines(
     communicator, base_all_reduce
 ):
     impl = _FakeAllReduce(ranks=None)
-    assert not comm.install_model_all_reduce(_Model(impl), None, "cpu")
+    assert not comm.install_model_all_reduce(Mock(), None, "cpu", impl)
     communicator.ranks = [0, 1]
     x = torch.ones(8, 128, dtype=torch.bfloat16)
     assert torch.equal(communicator.all_reduce(x), x * 2)
@@ -255,18 +256,18 @@ def test_model_all_reduce_needs_every_rank(monkeypatch, base_all_reduce):
     monkeypatch.setattr(
         hrs, "_gather_reasons", lambda reason: [reason, "setup() declined"]
     )
-    assert not comm.install_model_all_reduce(_Model(_FakeAllReduce()), None, "cpu")
+    assert not comm.install_model_all_reduce(Mock(), None, "cpu", _FakeAllReduce())
     assert comm._model_all_reduce is None
 
 
 def test_model_all_reduce_reinstall_clears_previous(base_all_reduce):
-    assert comm.install_model_all_reduce(_Model(_FakeAllReduce()), None, "cpu")
-    assert not comm.install_model_all_reduce(Mock(spec=[]), None, "cpu")
+    assert comm.install_model_all_reduce(Mock(), None, "cpu", _FakeAllReduce())
+    assert not comm.install_model_all_reduce(Mock(), None, "cpu", None)
     assert comm._model_all_reduce is None
 
 
 def test_model_all_reduce_cleared_on_destroy(communicator, base_all_reduce):
-    assert comm.install_model_all_reduce(_Model(_FakeAllReduce()), None, "cpu")
+    assert comm.install_model_all_reduce(Mock(), None, "cpu", _FakeAllReduce())
     communicator.destroy()
     assert comm._model_all_reduce is None
     communicator.ranks = [0, 1]
@@ -276,7 +277,7 @@ def test_model_all_reduce_cleared_on_destroy(communicator, base_all_reduce):
 
 def test_model_all_reduce_compiles_without_a_graph_break(communicator, base_all_reduce):
     impl = _FakeAllReduce()
-    assert comm.install_model_all_reduce(_Model(impl), None, "cpu")
+    assert comm.install_model_all_reduce(Mock(), None, "cpu", impl)
     communicator.ranks = [0, 1]
     fn = torch.compile(communicator.all_reduce, backend="eager", fullgraph=True)
     x = torch.ones(8, 128, dtype=torch.bfloat16)
@@ -285,9 +286,13 @@ def test_model_all_reduce_compiles_without_a_graph_break(communicator, base_all_
 
 
 def test_load_model_installs_through_the_runner(monkeypatch):
+    """The runner installs the all-reduce its model hooks give
+    (`ModelHooks.get_model_all_reduce`, asked with the runner); without
+    registered hooks, None."""
     import inspect
 
     from vllm_torchtpu.runner import tpu_runner
+    from vllm_torchtpu.runner.model_adapters import ModelHooks
 
     runner_cls = tpu_runner.TPUModelRunner
     assert "self._install_model_all_reduce()" in inspect.getsource(
@@ -297,12 +302,37 @@ def test_load_model_installs_through_the_runner(monkeypatch):
     monkeypatch.setattr(
         comm,
         "install_model_all_reduce",
-        lambda model, vllm_config, device: seen.append((model, vllm_config, device)),
+        lambda model, vllm_config, device, impl: seen.append(
+            (model, vllm_config, device, impl)
+        ),
     )
     runner = object.__new__(runner_cls)
     runner.model, runner.vllm_config, runner.device = "model", "cfg", "dev"
     runner._install_model_all_reduce()
-    assert seen == [("model", "cfg", "dev")]
+    assert seen == [("model", "cfg", "dev", None)]
+
+    impl = _FakeAllReduce()
+    asked = []
+
+    class _Hooks(ModelHooks):
+        def get_model_all_reduce(self, runner):
+            asked.append(runner)
+            return impl
+
+    runner.model_hooks = _Hooks()
+    runner._install_model_all_reduce()
+    assert seen[1:] == [("model", "cfg", "dev", impl)]
+    assert asked == [runner]
+
+
+def test_installed_model_all_reduce_names_the_installed_class(base_all_reduce):
+    """The compile cache key's name of the installed all-reduce: None until
+    one is installed and again after a load installs none."""
+    assert comm.installed_model_all_reduce() is None
+    assert comm.install_model_all_reduce(Mock(), None, "cpu", _FakeAllReduce())
+    assert comm.installed_model_all_reduce() == f"{__name__}._FakeAllReduce"
+    assert not comm.install_model_all_reduce(Mock(), None, "cpu", None)
+    assert comm.installed_model_all_reduce() is None
 
 
 def _other_rank(x):
@@ -313,7 +343,7 @@ def _other_rank(x):
 @pytest.mark.parametrize("is_sequence_parallel", [False, True])
 @pytest.mark.parametrize("world_size", [1, 2])
 def test_packed_dispatch_matches_two_gathers(
-    monkeypatch, communicator, world_size, is_sequence_parallel
+    monkeypatch, communicator, packed_communicator, world_size, is_sequence_parallel
 ):
     group = Mock(world_size=world_size)
     getter = "get_ep_group" if is_sequence_parallel else "get_dp_group"
@@ -325,14 +355,12 @@ def test_packed_dispatch_matches_two_gathers(
     hidden = torch.randn(3, 16, generator=generator).to(torch.bfloat16)
     logits = torch.randn(3, 5, generator=generator).to(torch.bfloat16)
 
-    monkeypatch.setenv("TPU_MOE_PACKED_DISPATCH", "0")
     expected = communicator.dispatch_router_logits(
         hidden, logits, is_sequence_parallel=is_sequence_parallel
     )
     unpacked_calls = group.all_gather.call_count
     group.all_gather.reset_mock()
-    monkeypatch.setenv("TPU_MOE_PACKED_DISPATCH", "1")
-    result = communicator.dispatch_router_logits(
+    result = packed_communicator.dispatch_router_logits(
         hidden, logits, is_sequence_parallel=is_sequence_parallel
     )
 
@@ -368,14 +396,13 @@ def test_packed_dispatch_matches_two_gathers(
     ],
 )
 def test_packed_dispatch_keeps_two_gathers(
-    monkeypatch, communicator, hidden_shape, logits_shape, logits_dtype, reason
+    monkeypatch, packed_communicator, hidden_shape, logits_shape, logits_dtype, reason
 ):
     group = Mock(world_size=2)
     monkeypatch.setattr(comm, "get_dp_group", lambda: group)
     group.all_gather.side_effect = lambda x, dim: torch.cat(
         [x, _other_rank(x)], dim=dim
     )
-    monkeypatch.setenv("TPU_MOE_PACKED_DISPATCH", "1")
     logs = []
     monkeypatch.setattr(
         comm.logger, "info_once", lambda msg, *args: logs.append(msg % args)
@@ -384,7 +411,7 @@ def test_packed_dispatch_keeps_two_gathers(
     hidden = torch.randn(hidden_shape, generator=generator).to(torch.bfloat16)
     logits = torch.randn(logits_shape, generator=generator).to(logits_dtype)
 
-    result = communicator.dispatch_router_logits(hidden, logits)
+    result = packed_communicator.dispatch_router_logits(hidden, logits)
 
     assert group.all_gather.call_count == 2
     expected = [torch.cat([x, _other_rank(x)]) for x in (hidden, logits)]
@@ -392,7 +419,7 @@ def test_packed_dispatch_keeps_two_gathers(
         assert actual.dtype == reference.dtype
         assert torch.equal(actual, reference)
     assert logs == [
-        f"TPU_MOE_PACKED_DISPATCH: the MoE dispatch keeps two all-gathers: {reason}."
+        f"tpu_moe_packed_dispatch: the MoE dispatch keeps two all-gathers: {reason}."
     ]
 
 
@@ -418,13 +445,11 @@ class _TwoRankGroup:
     ],
 )
 def test_packed_dispatch_compiles_without_a_graph_break(
-    monkeypatch, communicator, logits_dtype, gathers
+    monkeypatch, packed_communicator, logits_dtype, gathers
 ):
-    """The real flag read and fallback log, traced as vLLM compiles the
-    dispatch."""
+    """Trace the dispatch and fallback log outside the config context."""
     group = _TwoRankGroup()
     monkeypatch.setattr(comm, "get_dp_group", lambda: group)
-    monkeypatch.setenv("TPU_MOE_PACKED_DISPATCH", "1")
     generator = torch.Generator().manual_seed(0)
     hidden = torch.randn(3, 16, generator=generator).to(torch.bfloat16)
     logits = torch.randn(3, 5, generator=generator).to(logits_dtype)
@@ -432,7 +457,7 @@ def test_packed_dispatch_compiles_without_a_graph_break(
     torch._dynamo.reset()
     try:
         fn = torch.compile(
-            communicator.dispatch_router_logits, backend="eager", fullgraph=True
+            packed_communicator.dispatch_router_logits, backend="eager", fullgraph=True
         )
         result = fn(hidden, logits)
     finally:
@@ -443,3 +468,88 @@ def test_packed_dispatch_compiles_without_a_graph_break(
     for actual, reference in zip(result, expected):
         assert actual.dtype == reference.dtype
         assert torch.equal(actual, reference)
+
+
+def _check_packed_dispatch(rank: int) -> dict:
+    from vllm.distributed import parallel_state
+
+    world = parallel_state.get_world_group()
+    backend = torch.distributed.get_backend(world.device_group)
+    gen = torch.Generator().manual_seed(0)
+    # Each rank checks both modes against the same rank-ordered CPU tensors.
+    hidden, logits = [
+        torch.randn(world.world_size, 16, width, generator=gen).bfloat16()
+        for width in (4096, 512)
+    ]
+    inputs = hidden[rank].to("tpu"), logits[rank].to("tpu")
+    for enabled in (False, True):
+        config = VllmConfig(additional_config={"tpu_moe_packed_dispatch": enabled})
+        with set_current_vllm_config(config):
+            group = parallel_state.init_model_parallel_group(
+                [list(range(world.world_size))],
+                world.local_rank,
+                backend,
+                group_name=f"dp_{enabled}",
+            )
+        parallel_state._DP = group
+        communicator = group.device_communicator
+        assert isinstance(communicator, comm.TpuDeviceCommunicator)
+        assert communicator._packed_dispatch is enabled
+        dispatch = communicator.dispatch_router_logits
+        calls = 0
+        real_all_gather = group.all_gather
+
+        def count_all_gather(*args, _orig=real_all_gather, **kwargs):
+            nonlocal calls
+            calls += 1
+            return _orig(*args, **kwargs)
+
+        group.all_gather = count_all_gather
+        try:
+            eager_out = dispatch(*inputs)
+        finally:
+            group.all_gather = real_all_gather
+        assert calls == (1 if enabled else 2)
+        torch.compiler.reset()
+        compiled = torch.compile(dispatch, backend="tpu", fullgraph=True, dynamic=False)
+        for got_hidden, got_logits in (eager_out, compiled(*inputs)):
+            for actual, expected in ((got_hidden, hidden), (got_logits, logits)):
+                torch.testing.assert_close(
+                    actual.cpu(), expected.flatten(0, 1), rtol=0, atol=0
+                )
+    return {}
+
+
+@pytest.mark.multichip
+@pytest.mark.spawns_tpu_workers
+def test_packed_dispatch_on_real_dp_group(tmp_path):
+    from tests.distributed.tpu_test_utils import (
+        launch_torchrun_workers,
+        read_worker_results,
+        torchrun_worker_env,
+    )
+
+    world_size = 8
+    script = Path(__file__).resolve()
+    completed = launch_torchrun_workers(
+        script,
+        tmp_path,
+        world_size=world_size,
+        env=torchrun_worker_env(world_size),
+        cwd=script.parents[2],
+        timeout=480,
+    )
+    read_worker_results(tmp_path, world_size, completed)
+    assert completed.returncode == 0, completed.stdout[-4000:]
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--worker", action="store_true")
+    parser.add_argument("--result-dir", type=Path, required=True)
+    args = parser.parse_args()
+    if args.worker:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+        from tests.distributed.tpu_test_utils import run_torchrun_worker
+
+        run_torchrun_worker(args.result_dir, _check_packed_dispatch)

@@ -13,6 +13,7 @@
 # limitations under the License.
 """The Qwen3-VL family's runner hooks, for its opt-in TPU features."""
 
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from vllm_torchtpu import additional_config_flags
@@ -20,10 +21,12 @@ from vllm_torchtpu.runner.model_adapters import ModelHooks
 
 
 class Qwen3VLHooks(ModelHooks):
-    def on_load(self, runner: Any) -> None:
-        from vllm_torchtpu.models.qwen3_vl import sequence_parallel_prefill
+    def __init__(self, installs: Sequence[Callable[[Any], None]]) -> None:
+        self.installs = installs
 
-        sequence_parallel_prefill.install(runner.model)
+    def on_load(self, runner: Any) -> None:
+        for install in self.installs:
+            install(runner.model)
 
     def profile_in_warmup(self, runner: Any) -> bool:
         # The sequence-parallel side needs more HBM than the TP side a compile
@@ -36,8 +39,23 @@ class Qwen3VLHooks(ModelHooks):
 def make(runner: Any) -> ModelHooks | None:
     """The hooks when a feature needs them, else None: a model with hooks is
     not eligible for the megakernel (`megakernel.adapter.guards`)."""
-    if not additional_config_flags.additional_config_bool(
-        runner.vllm_config, additional_config_flags.SEQUENCE_PARALLEL_PREFILL_KEY
-    ):
-        return None
-    return Qwen3VLHooks()
+    from vllm_torchtpu.models.qwen3_vl import (
+        sequence_parallel_prefill,
+        sequence_parallel_vision,
+    )
+
+    installs = [
+        module.install
+        for key, module in (
+            (
+                additional_config_flags.SEQUENCE_PARALLEL_PREFILL_KEY,
+                sequence_parallel_prefill,
+            ),
+            (
+                additional_config_flags.SEQUENCE_PARALLEL_VISION_KEY,
+                sequence_parallel_vision,
+            ),
+        )
+        if additional_config_flags.additional_config_bool(runner.vllm_config, key)
+    ]
+    return Qwen3VLHooks(installs) if installs else None

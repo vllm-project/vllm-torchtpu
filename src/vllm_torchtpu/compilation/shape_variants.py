@@ -47,6 +47,7 @@ from __future__ import annotations
 import contextlib
 import operator
 import time
+from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -282,20 +283,21 @@ def symint_permutation(
     old_ints = [i for i, v in enumerate(old_sig) if v == "SymInt"]
     new_ints = [i for i, v in enumerate(new_sig) if v == "SymInt"]
     keys = [old_srcs[i] for i in old_ints]
-    new_by_key = {new_srcs[i]: i for i in new_ints}
-    if (
-        any(key is None for key in keys)
-        or None in new_by_key
-        or len(set(keys)) != len(keys)
-        or len(new_by_key) != len(new_ints)
-        or set(keys) != set(new_by_key)
-    ):
+    new_keys = [new_srcs[i] for i in new_ints]
+    if None in keys or None in new_keys or Counter(keys) != Counter(new_keys):
         return None
+    # A key can repeat: a guard that equates two sizes (Qwen3.5's layer-0
+    # token check, or rotary) replaces one symbol by the other, and both
+    # placeholders then resolve to the same source and expression. Such
+    # placeholders carry the same value, so they pair up in order.
+    new_by_key: dict[Any, list[int]] = {}
+    for n in new_ints:
+        new_by_key.setdefault(new_srcs[n], []).append(n)
     perm = [0] * len(old_sig)
     for o, n in zip(old_rest, new_rest):
         perm[o] = n
     for o in old_ints:
-        perm[o] = new_by_key[old_srcs[o]]
+        perm[o] = new_by_key[old_srcs[o]].pop(0)
     return perm
 
 
@@ -343,9 +345,11 @@ def _symint_bucket_plan(
     old_keys = {old_srcs[o] for o in old_ints if old_srcs[o] is not None}
     if any(new_srcs[i] is None or new_srcs[i] not in old_keys for i in new_ints):
         return None
-    new_by_key = {new_srcs[i]: i for i in new_ints}
-    if len(new_by_key) != len(new_ints):
-        return None
+    # A key can repeat, as in symint_permutation. Such placeholders carry the
+    # same value, so any of them serves.
+    new_by_key: dict[Any, int] = {}
+    for n in new_ints:
+        new_by_key.setdefault(new_srcs[n], n)
     plan: list[tuple[bool, int]] = [(False, 0)] * len(old_sig)
     for o, n in zip(old_rest, new_rest):
         plan[o] = (True, n)
@@ -775,6 +779,8 @@ def defer(backend: Any) -> None:
     assert _deferred is not None and _session is not None
     shape_env = trace_shape_env(backend.graph)
     placeholder = _placeholder_runnable(backend.graph, backend.sym_shape_indices)
+    # RangeEntry uses slots=True in vLLM v0.35+, so store per-range modes on backend.
+    deferred_modes: dict[Any, str] = {}
     for entry in backend.range_entries.values():
         if entry.compiled:
             continue
@@ -786,16 +792,17 @@ def defer(backend: Any) -> None:
         )
         if subgraph_bucket is not None and subgraph_bucket in _deferred.accepted:
             # An earlier trace builds it; hand it over, as runnable_for does.
-            entry._tpu_deferred = "hand_over"
+            deferred_modes[entry.compile_range] = "hand_over"
         elif size is None or unsupported_reason(shape_env, size) is None:
-            entry._tpu_deferred = "compile"
+            deferred_modes[entry.compile_range] = "compile"
             if subgraph_bucket is not None:
                 _deferred.accepted.add(subgraph_bucket)
         else:
-            entry._tpu_deferred = "hand_over"
+            deferred_modes[entry.compile_range] = "hand_over"
             _session.refused.add(size)
         entry.runnable = placeholder(size)
         entry.compiled = True
+    backend._tpu_deferred = deferred_modes
     backend._tpu_trace = _session.traces
     # Which compiled module this trace belongs to, when the model routes
     # buckets to several (compilation/bucket_filter); None otherwise.

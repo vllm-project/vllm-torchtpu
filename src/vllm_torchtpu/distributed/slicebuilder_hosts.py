@@ -319,3 +319,24 @@ def validate_slicebuilder_hosts(host_ips: list[str], sb_hosts: list[str]) -> lis
             "slice host must be resolvable through DNS shared by all peers."
         )
     return cleaned
+
+
+def validate_preset_slicebuilder_addresses(
+    preset_sb: str,
+    expected_count: int,
+    num_hosts: int,
+) -> str:
+    """Strip and validate a pre-set ``TORCH_TPU_SLICEBUILDER_ADDRESSES`` string.
+
+    Requires ``expected_count`` non-empty comma-separated entries (one per TPU
+    device in the slice) and returns the normalized comma-separated string.
+    """
+    sb_entries = [entry.strip() for entry in preset_sb.split(",")]
+    if len(sb_entries) != expected_count or any(not e for e in sb_entries):
+        raise ValueError(
+            "Pre-set TORCH_TPU_SLICEBUILDER_ADDRESSES must contain "
+            f"{expected_count} non-empty comma-separated entries "
+            f"(one per TPU device across {num_hosts} host(s)), "
+            f"got {preset_sb!r}."
+        )
+    return ",".join(sb_entries)
