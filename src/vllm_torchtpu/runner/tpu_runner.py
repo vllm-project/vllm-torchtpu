@@ -8445,22 +8445,12 @@ class TPUModelRunner(GPUModelRunner):
         ).to(self.device)
 
     def _precompile_compute_selected_logits(self) -> None:
-        hsize = self.model_config.get_hidden_size()
-        with self._precompile_timed("compute_selected_logits"):
-            for num_tokens in self.num_tokens_paddings:
-                dummy_hidden = torch.zeros(
-                    (num_tokens, hsize),
-                    dtype=self._hidden_states_dtype,
-                ).to(self.device)
-                for num_reqs in self.num_reqs_paddings:
-                    indices = torch.zeros(num_reqs, dtype=torch.int32).to(self.device)
-                    out = self.compute_selected_logits(dummy_hidden, indices)
-                    synchronize_tensors(out)
-                    logger.info(
-                        "  -- num_tokens: %d, num_seqs: %d", num_tokens, num_reqs
-                    )
-                    if num_reqs >= min(num_tokens, self.max_num_reqs):
-                        break
+        _precompile_row_indexed_logits(
+            self,
+            "compute_selected_logits",
+            self.compute_selected_logits,
+            log_shapes=True,
+        )
 
     def _precompile_compute_logits_from_hidden_states(self) -> None:
         hsize = self.model_config.get_hidden_size()
@@ -8477,24 +8467,17 @@ class TPUModelRunner(GPUModelRunner):
     def _precompile_compute_top_tokens(self) -> None:
         if self._greedy_head_owner is None:
             return
-        hsize = self.model_config.get_hidden_size()
-        with self._precompile_timed("compute_selected_top_tokens"):
-            for num_tokens in self.num_tokens_paddings:
-                dummy_hidden = torch.zeros(
-                    (num_tokens, hsize),
-                    dtype=self._hidden_states_dtype,
-                ).to(self.device)
-                for num_reqs in self.num_reqs_paddings:
-                    indices = torch.zeros(num_reqs, dtype=torch.int32).to(self.device)
-                    out = self.compute_selected_top_tokens(dummy_hidden, indices)
-                    synchronize_tensors(out)
-                    if num_reqs >= min(num_tokens, self.max_num_reqs):
-                        break
+        _precompile_row_indexed_logits(
+            self,
+            "compute_selected_top_tokens",
+            self.compute_selected_top_tokens,
+        )
         if not (
             self.pcp_manager is not None
             and self.pcp_manager.uses_selected_logits_hidden_states
         ):
             return
+        hsize = self.model_config.get_hidden_size()
         with self._precompile_timed("compute_top_tokens_from_hidden_states"):
             for num_reqs in self.num_reqs_paddings:
                 dummy_hidden = torch.zeros(
@@ -10968,6 +10951,62 @@ def _get_padded_token_len(paddings: list[int], x: int) -> int:
             f"bucket {paddings[-1]} (available paddings: {paddings})"
         )
     return paddings[index]
+
+
+def _selected_logits_rows_for_tokens(
+    num_tokens: int,
+    num_reqs_paddings: list[int],
+    verify_paddings: list[int],
+    max_num_reqs: int,
+) -> list[int]:
+    """Row bucket sizes to warm for one ``num_tokens`` bucket.
+
+    Includes the non-spec request buckets up to the first
+    ``r >= min(num_tokens, max_num_reqs)`` (used by non-verify chunks, idle DP
+    dummy runs, and prompt logprobs), unioned with speculative verify buckets
+    ``t <= num_tokens``.
+    """
+    req_rows: list[int] = []
+    req_limit = min(num_tokens, max_num_reqs)
+    for num_reqs in num_reqs_paddings:
+        req_rows.append(num_reqs)
+        if num_reqs >= req_limit:
+            break
+    if not verify_paddings:
+        return req_rows
+    return sorted(set(req_rows) | {t for t in verify_paddings if t <= num_tokens})
+
+
+def _precompile_row_indexed_logits(
+    runner: Any,
+    name: str,
+    fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+    *,
+    log_shapes: bool = False,
+) -> None:
+    """Warm a row-indexed logits or top-tokens subgraph over token and row buckets."""
+    hsize = runner.model_config.get_hidden_size()
+    # A verify chunk has at least one draft plus its bonus (>= 2 rows); skip
+    # bucket 1 if compile_sizes holds it (matching _async_spec_glue_shapes).
+    verify_paddings = [t for t in runner._verify_logits_paddings() if t >= 2]
+    with runner._precompile_timed(name):
+        for num_tokens in runner.num_tokens_paddings:
+            dummy_hidden = torch.zeros(
+                (num_tokens, hsize),
+                dtype=runner._hidden_states_dtype,
+            ).to(runner.device)
+            for num_rows in _selected_logits_rows_for_tokens(
+                num_tokens,
+                runner.num_reqs_paddings,
+                verify_paddings,
+                runner.max_num_reqs,
+            ):
+                indices = torch.zeros(num_rows, dtype=torch.int32).to(runner.device)
+                out = fn(dummy_hidden, indices)
+                synchronize_tensors(out)
+                del out
+                if log_shapes:
+                    logger.info("  -- num_tokens: %d, rows: %d", num_tokens, num_rows)
 
 
 def _non_pcp_padded_num_tokens(runner: Any, total_tokens: int) -> int:
