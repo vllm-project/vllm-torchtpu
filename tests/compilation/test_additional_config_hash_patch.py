@@ -31,7 +31,7 @@ from vllm_torchtpu import (
     tpu_info,
 )
 from vllm_torchtpu.additional_config_flags import (
-    ADMIT_OFF_KEY,
+    ADMIT_IN_WAIT_KEY,
     DEFER_KV_CONNECTOR_INIT_KEY,
     EMIT_PLACEMENT_KEY,
     MOE_PACKED_DISPATCH_KEY,
@@ -243,7 +243,7 @@ def test_ignored_keys_match_the_keys_the_runner_reads(patched_compile_factors):
         RUNAI_MEM_KEY,
         SAMPLING_KEY,
         STORE_KEY,
-        ADMIT_OFF_KEY,
+        ADMIT_IN_WAIT_KEY,
         MOE_ROUTING_COUNTS_DIR_KEY,
         DEFER_KV_CONNECTOR_INIT_KEY,
         EMIT_PLACEMENT_KEY,
@@ -264,7 +264,7 @@ def test_ignored_keys_match_the_keys_the_runner_reads(patched_compile_factors):
         _StubVllmConfig({RUNAI_MEM_KEY: 5 << 30})
     )
     assert patched_compile_factors(_StubVllmConfig({})) == patched_compile_factors(
-        _StubVllmConfig({ADMIT_OFF_KEY: True})
+        _StubVllmConfig({ADMIT_IN_WAIT_KEY: True})
     )
     assert patched_compile_factors(_StubVllmConfig({})) == patched_compile_factors(
         _StubVllmConfig({NEWREQ_BLKARR_KEY: True})

@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import collections
 import queue
-import time
 from types import SimpleNamespace
 
 import pytest
@@ -31,6 +30,9 @@ from vllm.config import (
     ParallelConfig,
     SchedulerConfig,
     VllmConfig,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
+    OffloadingConnector,
 )
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
@@ -50,8 +52,8 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
-from vllm_torchtpu.additional_config_flags import ADMIT_OFF_KEY
-from vllm_torchtpu.core import admit_off, spin_wait
+from vllm_torchtpu.additional_config_flags import ADMIT_IN_WAIT_KEY
+from vllm_torchtpu.core import admit_in_wait, spin_wait
 
 BLOCK_SIZE = 16
 EOS_TOKEN_ID = 127
@@ -59,7 +61,7 @@ EOS_TOKEN_ID = 127
 
 @pytest.fixture(scope="module")
 def tiny_model(tmp_path_factory: pytest.TempPathFactory) -> str:
-    model_dir = tmp_path_factory.mktemp("tiny-llama-admit-off")
+    model_dir = tmp_path_factory.mktemp("tiny-llama-admit-in-wait")
     LlamaConfig(
         vocab_size=128,
         hidden_size=16,
@@ -107,7 +109,7 @@ class _StubAsyncConnector:
         return []
 
 
-def _create_real_kv_consumer_scheduler(model: str) -> Scheduler:
+def _create_real_kv_consumer_scheduler(model: str, num_blocks: int = 16) -> Scheduler:
     model_config = ModelConfig(
         model=model,
         tokenizer=model,
@@ -129,14 +131,14 @@ def _create_real_kv_consumer_scheduler(model: str) -> Scheduler:
         cache_dtype="auto",
         enable_prefix_caching=True,
     )
-    cache_config.num_gpu_blocks = 16
+    cache_config.num_gpu_blocks = num_blocks
     vllm_config = VllmConfig(
         model_config=model_config,
         scheduler_config=scheduler_config,
         cache_config=cache_config,
         parallel_config=ParallelConfig(),
         device_config=DeviceConfig(device="cpu"),
-        additional_config={ADMIT_OFF_KEY: True},
+        additional_config={ADMIT_IN_WAIT_KEY: True},
     )
     vllm_config.kv_transfer_config = KVTransferConfig(
         kv_connector="ExampleConnector",
@@ -151,7 +153,7 @@ def _create_real_kv_consumer_scheduler(model: str) -> Scheduler:
         dtype=torch.float32,
     )
     kv_cache_config = KVCacheConfig(
-        num_blocks=16,
+        num_blocks=num_blocks,
         kv_cache_tensors=[],
         kv_cache_groups=[KVCacheGroupSpec(["layer"], kv_spec)],
     )
@@ -167,10 +169,7 @@ def _create_real_kv_consumer_scheduler(model: str) -> Scheduler:
 
 
 def _init_test_none_hash(monkeypatch: pytest.MonkeyPatch) -> None:
-    if hasattr(kv_cache_utils, "NONE_HASH"):
-        monkeypatch.setattr(kv_cache_utils, "NONE_HASH", kv_cache_utils.NONE_HASH)
-    else:
-        monkeypatch.setattr(kv_cache_utils, "NONE_HASH", None, raising=False)
+    monkeypatch.setattr(kv_cache_utils, "NONE_HASH", None, raising=False)
     init_none_hash(sha256)
 
 
@@ -187,19 +186,16 @@ def _make_remote_req(req_id: str, num_tokens: int = 32) -> Request:
     return req
 
 
-class TestAdmitOff:
+class TestAdmitInWait:
     def test_vllm_scheduler_fingerprints_match(self):
-        assert admit_off.check_fingerprints() == []
+        assert admit_in_wait.check_fingerprints() == []
 
     def test_real_scheduler_step_window_and_deferred_inputs_ordering(
         self, tiny_model: str, monkeypatch: pytest.MonkeyPatch
     ):
         _init_test_none_hash(monkeypatch)
-
-        monkeypatch.setattr(admit_off, "PENDING", {})
-        monkeypatch.setattr(admit_off, "HELD", [])
         monkeypatch.setattr(
-            admit_off,
+            admit_in_wait,
             "_state",
             {
                 "engine": None,
@@ -211,6 +207,13 @@ class TestAdmitOff:
                 "busy": False,
             },
         )
+        monkeypatch.setattr(spin_wait, "_WAIT_HOOKS", [])
+        monkeypatch.setattr(spin_wait, "_WAIT_HOOK_OPTS", {})
+        monkeypatch.setattr(spin_wait, "_READ_HOOKS", [])
+        monkeypatch.setattr(spin_wait, "_in_spin_wait", False)
+
+        now_ns = [1_000_000_000]
+        monkeypatch.setattr(spin_wait.time, "monotonic_ns", lambda: now_ns[0])
 
         sched = _create_real_kv_consumer_scheduler(tiny_model)
         iq: queue.Queue = queue.Queue()
@@ -228,38 +231,46 @@ class TestAdmitOff:
             model_executor=object.__new__(MultiprocExecutor),
             _handle_client_request=lambda _t, r: sched.add_request(r),
         )
-        assert admit_off.engage_reason(engine) is None
-        admit_off._state["engine"] = engine
+        assert admit_in_wait.engage_reason(engine) is None
+        admit_in_wait._state["engine"] = engine
+        spin_wait.register_wait_hooks(
+            on_wait=admit_in_wait.step_window,
+            min_wait_ns=admit_in_wait.OPEN_AFTER_NS,
+            spin_only=True,
+        )
 
         # Non-empty _deferred_inputs prevents pulling ADD ahead of UTILITY.
-        admit_off.step_window()
+        admit_in_wait.step_window()
         assert iq.qsize() == 2
-        assert "r1" not in admit_off.PENDING
+        assert req1.status == RequestStatus.WAITING
 
-        # Once _deferred_inputs drains, note_wait does NOT admit before
-        # OPEN_AFTER_NS elapses.
+        # Once _deferred_inputs drains, waits outside spin_until_readable
+        # (e.g. UTILITY collective_rpc) must NOT pull or admit ADD.
         deferred.clear()
         cond = SimpleNamespace()
-        admit_off.note_wait(cond)
-        admit_off.note_wait(cond)
+        spin_wait._dispatch_wait_hooks(cond)
+        now_ns[0] += admit_in_wait.OPEN_AFTER_NS + 10_000
+        spin_wait._dispatch_wait_hooks(cond)
         assert iq.qsize() == 2
-        assert "r1" not in admit_off.PENDING
+        assert req1.status == RequestStatus.WAITING
 
-        # After OPEN_AFTER_NS, step_window pulls and admits r1, then r2 on a
-        # second wait iteration while r1 sits in kv_holding_waiting.
-        setattr(
-            cond,
-            admit_off._WAIT_START,
-            time.monotonic_ns() - admit_off.OPEN_AFTER_NS - 10_000,
-        )
-        admit_off.note_wait(cond)
+        # Inside spin_until_readable, pre-deadline waits do NOT admit yet.
+        monkeypatch.setattr(spin_wait, "_in_spin_wait", True)
+        spin_wait._dispatch_wait_hooks(cond)
+        now_ns[0] += admit_in_wait.OPEN_AFTER_NS - 1
+        spin_wait._dispatch_wait_hooks(cond)
+        assert iq.qsize() == 2
+        assert req1.status == RequestStatus.WAITING
+
+        # After OPEN_AFTER_NS inside spin_until_readable, admits r1 then r2
+        # while r1 sits in kv_holding_waiting.
+        now_ns[0] += 10_000
+        spin_wait._dispatch_wait_hooks(cond)
         assert iq.qsize() == 1
-        assert "r1" in admit_off.PENDING
         assert req1.status == RequestStatus.WAITING_FOR_REMOTE_KVS
 
-        admit_off.note_wait(cond)
+        spin_wait._dispatch_wait_hooks(cond)
         assert iq.empty()
-        assert "r2" in admit_off.PENDING
         assert req2.status == RequestStatus.WAITING_FOR_REMOTE_KVS
         assert sched.connector.updated == [("r1", 32), ("r2", 32)]
         assert not sched.waiting
@@ -271,8 +282,37 @@ class TestAdmitOff:
         assert sched_out.total_num_scheduled_tokens == 0
         assert list(sched.kv_holding_waiting) == [req1, req2]
 
-        admit_off.note_read(cond)
-        assert getattr(cond, admit_off._WAIT_START) == 0
+        spin_wait._dispatch_read_hooks(cond)
+        assert getattr(cond, spin_wait._WAIT_START) == 0
+
+    def test_admit_one_reserves_running_decode_headroom(
+        self, tiny_model: str, monkeypatch: pytest.MonkeyPatch
+    ):
+        _init_test_none_hash(monkeypatch)
+        # 7 blocks total (1 null + 6 usable): req1 takes 2 blocks (4 free remain).
+        sched = _create_real_kv_consumer_scheduler(tiny_model, num_blocks=7)
+        req1 = _make_remote_req("r1", num_tokens=32)
+        req2 = _make_remote_req("r2", num_tokens=32)
+        sched.add_request(req1)
+        sched.add_request(req2)
+
+        assert admit_in_wait.admit_one(sched, req1, sched.waiting) is True
+        assert req1.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+
+        # 3 running decode requests (1 block headroom each) need 3 blocks out of
+        # 4 free -> admitting a 2-block arrival must back out rather than
+        # triggering preemption on the next schedule().
+        running_reqs = [_make_remote_req(f"run-{i}", num_tokens=16) for i in range(3)]
+        sched.running.extend(running_reqs)
+        assert admit_in_wait.admit_one(sched, req2, sched.waiting) is False
+        assert req2.status == RequestStatus.WAITING
+
+        # 2 running requests already counted in _inflight_prefills (1 remaining
+        # block each = 2 reserved) must NOT be double-counted (+2 would exceed 4).
+        sched.running[:] = running_reqs[:2]
+        sched._inflight_prefills.update(running_reqs[:2])
+        assert admit_in_wait.admit_one(sched, req2, sched.waiting) is True
+        assert req2.status == RequestStatus.WAITING_FOR_REMOTE_KVS
 
     def test_pull_add_window_cap_stall_backout_and_partial_tail(
         self, monkeypatch: pytest.MonkeyPatch
@@ -280,12 +320,10 @@ class TestAdmitOff:
         q: queue.Queue = queue.Queue()
         q.put((EngineCoreRequestType.ABORT, ["r1"]))
         q.put((EngineCoreRequestType.ADD, "r2"))
-        assert admit_off.pull_add(q) is None
+        assert admit_in_wait.pull_add(q) is None
         assert q.get_nowait()[0] == EngineCoreRequestType.ABORT
-        assert admit_off.pull_add(q) == (EngineCoreRequestType.ADD, "r2")
+        assert admit_in_wait.pull_add(q) == (EngineCoreRequestType.ADD, "r2")
 
-        # Partial-tail truncation (ext > partial_tail) and backout restoring
-        # shared_prefix_boundary (ext <= partial_tail).
         class _Q:
             def __init__(self, items):
                 self.items = collections.deque(items)
@@ -298,14 +336,20 @@ class TestAdmitOff:
 
         truncs: list[int] = []
         alloc_local_tokens: list[int] = []
+        alloc_computed_blocks: list[object] = []
 
         class _KVM:
+            coordinator = SimpleNamespace(
+                single_type_managers=[SimpleNamespace(block_size=16)]
+            )
+
             def truncate_computed_blocks(self, blocks, aligned):
                 truncs.append(aligned)
                 return blocks[:1]
 
             def allocate_slots(self, *a, **kw):
                 alloc_local_tokens.append(kw["num_new_computed_tokens"])
+                alloc_computed_blocks.append(kw["new_computed_blocks"])
                 return ["b"]
 
             def get_blocks(self, _rid):
@@ -334,7 +378,10 @@ class TestAdmitOff:
             kv_holding_waiting=_Q([]),
             deferred_waiting=set(),
             running=[],
+            _inflight_prefills={},
             block_size=16,
+            num_spec_tokens=0,
+            num_lookahead_tokens=0,
             _spec_decode_step_blocks=0,
             _inflight_prefill_reserved_blocks=lambda: 0,
             scheduler_reserve_full_isl=False,
@@ -346,23 +393,23 @@ class TestAdmitOff:
             _set_kv_fetch_stage=lambda r, s: None,
         )
         # ext_tokens=4 <= partial_tail=4 -> backs out and restores boundary=7.
-        assert admit_off.admit_one(sched, req, sched.waiting) is False
+        assert admit_in_wait.admit_one(sched, req, sched.waiting) is False
         assert req.shared_prefix_boundary == 7
         assert truncs == []
 
         # ext_tokens=44 > partial_tail=4 -> truncates to block_aligned=16.
         sched.connector.ext_tokens = 44
-        assert admit_off.admit_one(sched, req, sched.waiting) is True
+        assert admit_in_wait.admit_one(sched, req, sched.waiting) is True
         assert truncs == [16]
         assert alloc_local_tokens == [16]
+        assert alloc_computed_blocks == [["b0"]]
         assert req.num_computed_tokens == 60
         assert req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
         assert sched.connector.updated == [("pt", 44)]
 
         # Window cap and stalled_seq throttling in step_window().
-        monkeypatch.setattr(admit_off, "PENDING", {})
         monkeypatch.setattr(
-            admit_off,
+            admit_in_wait,
             "_state",
             {
                 "engine": None,
@@ -376,22 +423,20 @@ class TestAdmitOff:
         )
         called: list[str] = []
         bad_req = SimpleNamespace(status=RequestStatus.RUNNING)
-        fake_q = SimpleNamespace(
-            __bool__=lambda self: True, peek_request=lambda: bad_req
-        )
+        fake_q = SimpleNamespace(peek_request=lambda: bad_req)
         eng = SimpleNamespace(
             scheduler=SimpleNamespace(
                 _next_waiting_queue=lambda _f=True: (called.append("q") or fake_q)
             )
         )
-        admit_off._state["engine"] = eng
-        admit_off.step_window()  # blocked by window_n >= limit
+        admit_in_wait._state["engine"] = eng
+        admit_in_wait.step_window()  # blocked by window_n >= limit
         assert called == []
 
-        admit_off._state["window_n"] = 0
-        admit_off.step_window()  # bad_req ineligible -> sets stalled_seq=3
-        assert admit_off._state["stalled_seq"] == 3
-        admit_off.step_window()  # throttled by stalled_seq == seq
+        admit_in_wait._state["window_n"] = 0
+        admit_in_wait.step_window()  # bad_req ineligible -> sets stalled_seq=3
+        assert admit_in_wait._state["stalled_seq"] == 3
+        admit_in_wait.step_window()  # throttled by stalled_seq == seq
         assert len(called) == 1
 
     @pytest.mark.parametrize(
@@ -402,14 +447,14 @@ class TestAdmitOff:
             ({"resumable": True}, "kind"),
             ({"skip_reading_external_kv": True}, "stale_or_skip"),
             ({"kv_transfer_params": None}, "no_remote_load"),
+            ({"req_to_blocks": {"r": [1]}}, "holds_blocks"),
             ({"pause_state": PauseState.PAUSED_ALL}, "paused"),
             ({"admits_inflight": False}, "inflight_load_cap"),
             ({"running_len": 4}, "no_slot"),
             ({"max_num_scheduled_tokens": 1, "running_len": 1}, "no_budget"),
         ],
     )
-    def test_ineligible_branches(self, override, expected, monkeypatch):
-        monkeypatch.setattr(admit_off, "PENDING", {})
+    def test_ineligible_branches(self, override, expected):
         req = SimpleNamespace(
             request_id="r",
             status=override.get("req_status", RequestStatus.WAITING),
@@ -429,7 +474,9 @@ class TestAdmitOff:
         sched = SimpleNamespace(
             kv_cache_manager=SimpleNamespace(
                 coordinator=SimpleNamespace(
-                    single_type_managers=[SimpleNamespace(req_to_blocks={})]
+                    single_type_managers=[
+                        SimpleNamespace(req_to_blocks=override.get("req_to_blocks", {}))
+                    ]
                 )
             ),
             pause_state=override.get("pause_state", PauseState.UNPAUSED),
@@ -442,7 +489,7 @@ class TestAdmitOff:
             max_num_scheduled_tokens=override.get("max_num_scheduled_tokens", 1024),
             scheduler_config=SimpleNamespace(max_num_batched_tokens=1024),
         )
-        assert admit_off.ineligible(sched, req) == expected
+        assert admit_in_wait.ineligible(sched, req) == expected
 
     def test_engage_reason_and_attach_paths(
         self, tiny_model: str, monkeypatch: pytest.MonkeyPatch
@@ -450,8 +497,15 @@ class TestAdmitOff:
         _init_test_none_hash(monkeypatch)
 
         eng_uni = SimpleNamespace(scheduler=None, model_executor=object())
-        why = admit_off.engage_reason(eng_uni)
+        why = admit_in_wait.engage_reason(eng_uni)
         assert why is not None and "MultiprocExecutor" in why
+
+        # RayExecutorV2 subclasses MultiprocExecutor with uses_ray=True -> refused.
+        ray_exec = object.__new__(MultiprocExecutor)
+        ray_exec.uses_ray = True
+        eng_ray = SimpleNamespace(scheduler=None, model_executor=ray_exec)
+        why_ray = admit_in_wait.engage_reason(eng_ray)
+        assert why_ray is not None and "MultiprocExecutor" in why_ray
 
         sched = _create_real_kv_consumer_scheduler(tiny_model)
         eng = SimpleNamespace(
@@ -460,62 +514,85 @@ class TestAdmitOff:
             input_queue=queue.Queue(),
             model_executor=object.__new__(MultiprocExecutor),
         )
+
+        # Instance-bound Scheduler.schedule override -> refused.
+        sched.schedule = lambda: None  # type: ignore[method-assign]
+        why_inst = admit_in_wait.engage_reason(eng)
+        assert why_inst is not None and "overrides Scheduler.schedule" in why_inst
+        del sched.__dict__["schedule"]
+
+        # OffloadingConnector (direct and nested under MultiConnector) -> refused.
+        orig_conn = sched.connector
+        offload_conn = object.__new__(OffloadingConnector)
+        sched.connector = offload_conn
+        assert admit_in_wait.engage_reason(eng) == "OffloadingConnector enabled"
+        sched.connector = SimpleNamespace(sub_connectors=[orig_conn, offload_conn])
+        assert admit_in_wait.engage_reason(eng) == "OffloadingConnector enabled"
+        sched.connector = orig_conn
+
+        # cache_aware_window != 0 -> refused.
+        sched.cache_aware_window = 4
+        assert admit_in_wait.engage_reason(eng) == "cache-aware waiting reorder enabled"
+        sched.cache_aware_window = 0
+
         sched.defer_async_loads = True
-        assert admit_off.engage_reason(eng) == "deferred async KV loads enabled"
+        assert admit_in_wait.engage_reason(eng) == "deferred async KV loads enabled"
         sched.defer_async_loads = False
         sched.policy = SchedulingPolicy.PRIORITY
-        assert admit_off.engage_reason(eng) == "scheduling policy is not FCFS"
+        assert admit_in_wait.engage_reason(eng) == "scheduling policy is not FCFS"
         sched.policy = SchedulingPolicy.FCFS
         eng.input_queue = None
-        assert admit_off.engage_reason(eng) == "no input queue"
+        assert admit_in_wait.engage_reason(eng) == "no input queue"
         eng.input_queue = queue.Queue()
-        assert admit_off.engage_reason(eng) is None
+        assert admit_in_wait.engage_reason(eng) is None
 
-        # Test patch_admit_off() and attach() branches on real Scheduler.
+        # Test patch_admit_in_wait() and attach() branches on real Scheduler.
         monkeypatch.setattr(spin_wait, "_WAIT_HOOKS", [])
+        monkeypatch.setattr(spin_wait, "_WAIT_HOOK_OPTS", {})
         monkeypatch.setattr(spin_wait, "_READ_HOOKS", [])
         monkeypatch.setattr(spin_wait, "_INIT_HOOKS", [])
         monkeypatch.setattr(Scheduler, "schedule", Scheduler.schedule)
-        monkeypatch.setattr(Scheduler, "finish_requests", Scheduler.finish_requests)
-        monkeypatch.setattr(admit_off, "_state", dict(admit_off._state))
+        monkeypatch.setattr(admit_in_wait, "_state", dict(admit_in_wait._state))
 
-        admit_off.patch_admit_off()
-        assert admit_off.attach in spin_wait._INIT_HOOKS
+        admit_in_wait.patch_admit_in_wait()
+        assert admit_in_wait.attach in spin_wait._INIT_HOOKS
 
         # Flag off -> no-op.
         eng_off = SimpleNamespace(
-            vllm_config=SimpleNamespace(additional_config={ADMIT_OFF_KEY: False})
+            vllm_config=SimpleNamespace(additional_config={ADMIT_IN_WAIT_KEY: False})
         )
-        admit_off.attach(eng_off)
+        admit_in_wait.attach(eng_off)
         assert spin_wait._WAIT_HOOKS == []
 
         # Fingerprint mismatch -> refused.
         monkeypatch.setattr(
-            admit_off, "check_fingerprints", lambda: ["Scheduler.schedule"]
+            admit_in_wait, "check_fingerprints", lambda: ["Scheduler.schedule"]
         )
-        admit_off.attach(eng)
+        admit_in_wait.attach(eng)
         assert spin_wait._WAIT_HOOKS == []
-        monkeypatch.setattr(admit_off, "check_fingerprints", lambda: [])
+        monkeypatch.setattr(admit_in_wait, "check_fingerprints", lambda: [])
 
         # ensure_spin_wait_installed() False -> refused.
         monkeypatch.setattr(spin_wait, "ensure_spin_wait_installed", lambda: False)
-        admit_off.attach(eng)
+        admit_in_wait.attach(eng)
         assert spin_wait._WAIT_HOOKS == []
 
-        # Engaged on real Scheduler.
+        # Engaged on real Scheduler with spin_only=True and min_wait_ns=OPEN_AFTER_NS.
         monkeypatch.setattr(spin_wait, "ensure_spin_wait_installed", lambda: True)
-        admit_off.attach(eng)
-        assert admit_off.note_wait in spin_wait._WAIT_HOOKS
-        assert admit_off.note_read in spin_wait._READ_HOOKS
-        assert getattr(Scheduler.finish_requests, admit_off._PATCH_FLAG, False)
+        admit_in_wait.attach(eng)
+        assert admit_in_wait.step_window in spin_wait._WAIT_HOOKS
+        assert spin_wait._WAIT_HOOK_OPTS[admit_in_wait.step_window] == (
+            admit_in_wait.OPEN_AFTER_NS,
+            True,
+        )
+        assert getattr(Scheduler.schedule, admit_in_wait._PATCH_FLAG, False)
+        assert admit_in_wait._state["engine"] is eng
 
-    def test_abort_hold_reissues_after_schedule_and_preserves_inputs(
+    def test_schedule_wrapper_resets_window_state(
         self, monkeypatch: pytest.MonkeyPatch
     ):
-        monkeypatch.setattr(admit_off, "PENDING", {"req-1": 1})
-        monkeypatch.setattr(admit_off, "HELD", [])
         monkeypatch.setattr(
-            admit_off,
+            admit_in_wait,
             "_state",
             {
                 "engine": None,
@@ -527,46 +604,19 @@ class TestAdmitOff:
                 "busy": False,
             },
         )
-        finished_calls = []
-        seen_during_schedule = []
         state_during_schedule = []
 
         class _Sched:
-            def finish_requests(self, ids, status):
-                norm = (
-                    None if ids is None else ids if isinstance(ids, str) else list(ids)
-                )
-                finished_calls.append((norm, status))
-                return []
-
             def schedule(self):
-                seen_during_schedule.append(list(finished_calls))
-                state_during_schedule.append(dict(admit_off._state))
+                state_during_schedule.append(dict(admit_in_wait._state))
                 return "out"
 
-        _Sched.finish_requests = admit_off.make_finish_requests(_Sched.finish_requests)
-        _Sched.schedule = admit_off.make_schedule(_Sched.schedule)
+        _Sched.schedule = admit_in_wait.make_schedule(_Sched.schedule)
         s = _Sched()
-        s.finish_requests(iter(["req-1", "req-2"]), RequestStatus.FINISHED_ABORTED)
-        s.finish_requests("req-3", RequestStatus.FINISHED_ABORTED)
-        s.finish_requests(None, RequestStatus.FINISHED_ABORTED)
-        s.finish_requests(iter(["req-4"]), RequestStatus.FINISHED_ABORTED)
 
         assert s.schedule() == "out"
         assert len(state_during_schedule) == 1
         assert state_during_schedule[0]["in_sched"] is True
         assert state_during_schedule[0]["window_n"] == 0
         assert state_during_schedule[0]["seq"] == 6
-        assert admit_off._state["in_sched"] is False
-        assert admit_off.PENDING == {}
-        assert admit_off.HELD == []
-        # req-1 was NOT finished before/during schedule(); reissued strictly after.
-        assert seen_during_schedule == [
-            [
-                (["req-2"], RequestStatus.FINISHED_ABORTED),
-                (["req-3"], RequestStatus.FINISHED_ABORTED),
-                (None, RequestStatus.FINISHED_ABORTED),
-                (["req-4"], RequestStatus.FINISHED_ABORTED),
-            ]
-        ]
-        assert finished_calls[-1] == (["req-1"], RequestStatus.FINISHED_ABORTED)
+        assert admit_in_wait._state["in_sched"] is False

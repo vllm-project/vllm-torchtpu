@@ -250,7 +250,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "_patch_vllm_same_step_prefix_hits",
         "patch_scheduler",
         "patch_newreq_blkarr",
-        "patch_admit_off",
+        "patch_admit_in_wait",
         "patch_spin_until_readable",
         "patch_mamba_checkpoint_free_order",
         "patch_divergent_hybrid_hits",

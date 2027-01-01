@@ -257,6 +257,12 @@ class TestSpinWait:
                 model_executor=object.__new__(MultiprocExecutor),
             )
             assert spin_wait.is_multiproc_engine(eng) is True
+            ray_exec = object.__new__(MultiprocExecutor)
+            ray_exec.uses_ray = True
+            assert (
+                spin_wait.is_multiproc_engine(SimpleNamespace(model_executor=ray_exec))
+                is False
+            )
             assert (
                 spin_wait.is_multiproc_engine(SimpleNamespace(model_executor=object()))
                 is False
@@ -294,3 +300,55 @@ class TestSpinWait:
             assert idle_calls == [eng]
         finally:
             spin_wait.unregister_wait_hooks(on_idle=on_idle)
+
+    def test_gated_wait_hooks_respect_spin_only_min_wait_and_main_thread(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr(spin_wait, "_WAIT_HOOKS", [])
+        monkeypatch.setattr(spin_wait, "_WAIT_HOOK_OPTS", {})
+        monkeypatch.setattr(spin_wait, "_READ_HOOKS", [])
+        monkeypatch.setattr(spin_wait, "_in_spin_wait", False)
+
+        now_ns = [10_000_000]
+        monkeypatch.setattr(spin_wait.time, "monotonic_ns", lambda: now_ns[0])
+
+        hits: list[str] = []
+        spin_wait.register_wait_hooks(
+            on_wait=lambda _c: hits.append("gated"),
+            min_wait_ns=2_000_000,
+            spin_only=True,
+        )
+        cond = SimpleNamespace()
+
+        # Outside spin_until_readable (e.g. collective_rpc), hook does not fire.
+        spin_wait._dispatch_wait_hooks(cond)
+        now_ns[0] += 5_000_000
+        spin_wait._dispatch_wait_hooks(cond)
+        assert hits == []
+
+        # Inside spin_until_readable, fires only after min_wait_ns on main thread.
+        reader, _waits = self._reader(written_after_waits=3)
+        orig_wait = reader._spin_condition.wait
+
+        def hooked_wait(timeout_ms=None):
+            spin_wait._dispatch_wait_hooks(cond)
+            now_ns[0] += 1_500_000
+            return orig_wait(timeout_ms)
+
+        reader._spin_condition.wait = hooked_wait
+        self._spin()(reader, [], time.monotonic() + 10)
+        # Iter 1 sets start; iter 2 is at +1.5ms (<2ms); iter 3 is +3.0ms (>=2ms).
+        assert hits == ["gated"]
+        assert spin_wait._in_spin_wait is False
+
+        # record_read resets wait start.
+        spin_wait._dispatch_read_hooks(cond)
+        assert getattr(cond, spin_wait._WAIT_START) == 0
+
+        # Background thread does not fire gated hook even if _in_spin_wait were True.
+        monkeypatch.setattr(spin_wait, "_in_spin_wait", True)
+        setattr(cond, spin_wait._WAIT_START, 1)
+        t = threading.Thread(target=spin_wait._dispatch_wait_hooks, args=(cond,))
+        t.start()
+        t.join(timeout=2.0)
+        assert hits == ["gated"]
