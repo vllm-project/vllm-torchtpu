@@ -1573,7 +1573,10 @@ def _runner_with_shared(limit, shared_limit=10.0):
         fused_operands=lambda: ("w13", "s13", "w2", "s2", shared_limit)
     )
     runner = SimpleNamespace(
-        _quant_method=routed.quant_method, routed_experts=routed, _tpu_shared_mlp=mlp
+        _quant_method=routed.quant_method,
+        routed_experts=routed,
+        _tpu_shared_mlp=mlp,
+        _folds_shared_add=lambda: False,
     )
     return runner, calls
 
@@ -1596,6 +1599,103 @@ def test_runner_refuses_a_shared_expert_the_op_was_not_built_for():
         VllmMoERunner._apply_quant_method(
             runner, hidden, torch.zeros(2, 3), hidden.clone()
         )
+
+
+def test_folded_shared_add_needs_the_v2_kernel(monkeypatch):
+    monkeypatch.setitem(vars(envs), "MOE_FUSED_EP_KERNEL_IMPL", "push")
+    monkeypatch.setattr(bridge, "_OPS", {})
+    with pytest.raises(ValueError, match="v2"):
+        bridge._build_op(None, 2, True, "silu", None, True, addend_scale=1.5)
+
+
+@pytest.mark.parametrize(
+    "impl,enabled,scale,expected",
+    [
+        ("v2", True, 1.5, 1.5),
+        ("v2", False, 1.5, None),
+        ("push", True, 1.5, None),
+        ("v2", True, None, None),
+        # Not exact in bf16: the runner keeps its own add.
+        ("v2", True, 1.0 + 2.0**-10, None),
+    ],
+)
+def test_mxfp4_prebuild_folds_the_runners_shared_add(
+    monkeypatch, impl, enabled, scale, expected
+):
+    from vllm_torchtpu.layers.adapter.custom_ops.moe_runner import (
+        RUNNER_ADDEND_SCALE_ATTR,
+    )
+    from vllm_torchtpu.layers.adapter.quantization.mxfp4 import (
+        VllmDeepseekV4Mxfp4MoEMethod,
+    )
+
+    monkeypatch.setitem(vars(envs), "MOE_FUSED_EP_KERNEL_IMPL", impl)
+    monkeypatch.setitem(vars(envs), "MOE_FUSED_EP_V2_FOLD_SHARED_ADD", enabled)
+    method = object.__new__(VllmDeepseekV4Mxfp4MoEMethod)
+    method.fused_ep = True
+    layer = _layer(renormalize=True, swiglu_limit=10.0)
+    if scale is not None:
+        setattr(layer, RUNNER_ADDEND_SCALE_ATTR, scale)
+    w13 = torch.empty((4, 512, 1024), device="meta")
+    w2 = torch.empty((4, 512, 512), device="meta")
+    with patch.object(bridge, "prebuild_fused_moe_ep", return_value="op") as build:
+        assert method._prebuild_w4a8(layer, "silu", w13, w2, 512) == "op"
+    assert build.call_args.kwargs["addend_scale"] == expected
+
+
+def _runner_folding(op_scale, runner_scale=1.5):
+    """A runner whose layer's op adds the shared expert output itself."""
+    shared = torch.full((2, 4), 3.0)
+    calls = []
+
+    def forward(layer, x, logits, input_ids, addend):
+        calls.append(addend)
+        return "folded"
+
+    routed = SimpleNamespace(
+        quant_method=SimpleNamespace(
+            fused_ep_addend_scale=op_scale, forward_monolithic_with_addend=forward
+        )
+    )
+    runner = SimpleNamespace(
+        _quant_method=routed.quant_method,
+        routed_experts=routed,
+        routed_scaling_factor=runner_scale,
+        _shared_experts=SimpleNamespace(output=shared),
+        _fused_output_is_reduced=True,
+        _maybe_apply_shared_experts=lambda x, order: None,
+        _maybe_reduce_shared_expert_output=lambda out, reduced: out,
+    )
+    for name in ("_folds_shared_add", "_apply_quant_method_with_addend"):
+        setattr(runner, name, getattr(VllmMoERunner, name).__get__(runner))
+    return runner, calls, shared
+
+
+def test_runner_hands_the_shared_output_to_a_folding_op_and_adds_nothing():
+    runner, calls, shared = _runner_folding(1.5)
+    hidden = torch.zeros(2, 4)
+    out = VllmMoERunner._apply_quant_method(runner, hidden, torch.zeros(2, 3), hidden)
+    assert out == (None, "folded")
+    assert len(calls) == 1 and calls[0] is shared
+    routed = torch.ones(2, 4)
+    shared_out, scaled = VllmMoERunner._maybe_apply_routed_scale_to_output(
+        runner, None, routed
+    )
+    assert shared_out is None and scaled is routed
+    assert torch.equal(routed, torch.ones(2, 4))
+    shared_out, combined = VllmMoERunner._maybe_combine(runner, None, routed)
+    assert shared_out is None and combined is routed
+
+
+def test_runner_refuses_a_fold_it_does_not_match():
+    hidden = torch.zeros(2, 4)
+    runner, _, _ = _runner_folding(1.5, runner_scale=2.0)
+    with pytest.raises(RuntimeError, match="scales by"):
+        VllmMoERunner._apply_quant_method(runner, hidden, torch.zeros(2, 3), hidden)
+    runner, _, _ = _runner_folding(1.5)
+    half = hidden.half()
+    with pytest.raises(RuntimeError, match="float16"):
+        VllmMoERunner._apply_quant_method(runner, half, torch.zeros(2, 3), half)
 
 
 def test_op_sees_padded_rows_routed_nowhere_and_real_rows_unchanged():

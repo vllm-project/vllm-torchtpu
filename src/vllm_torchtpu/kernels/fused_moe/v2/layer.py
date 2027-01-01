@@ -22,6 +22,7 @@ from typing import cast
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import lax
 
 from vllm_torchtpu import envs
@@ -164,6 +165,12 @@ def _lookup_row_scales(arrival_scales, scl, shift):
     return lax.bitcast_convert_type(word, jnp.float32).reshape(shape)
 
 
+def _add_scaled(addend, routed, scale):
+    """addend + routed * scale in routed's dtype, as a caller adding the
+    layer's output to its own would compute it."""
+    return addend + routed * jnp.asarray(scale, routed.dtype)
+
+
 def _combine_arrivals(
     arrivals,
     arrival_scales,
@@ -171,8 +178,16 @@ def _combine_arrivals(
     mirror_pos,
     topk_weights,
     out_dtype,
+    *,
+    row_routes=None,
+    addend=None,
+    addend_scale=None,
 ):
     """Combine arrivals [rows, lane blocks, 128] into [t_local, hidden].
+
+    With `row_routes` [t_local, 1] a token that routes nowhere comes back
+    zero; with an `addend` the result is _add_scaled(addend, combined,
+    addend_scale), which the kernel path computes in the same call.
 
     Two tables index two different objects, so each owns its own clamp.
     `pos` is the arrival ROW: a row of `arrivals`, and on the kernel path
@@ -206,6 +221,7 @@ def _combine_arrivals(
     row_scales = _lookup_row_scales(arrival_scales, scl, shift)
     coef = row_scales * topk_weights.astype(jnp.float32)
     if combine_step_tokens(t_local):
+        fold = addend is not None
         combine = build_combine_kernel(
             t_local=t_local,
             topk=topk,
@@ -213,8 +229,11 @@ def _combine_arrivals(
             lane_blocks=lane_blocks,
             wire_dtype=arrivals.dtype,
             out_dtype=out_dtype,
+            addend_scale=addend_scale if fold else None,
         )
-        return combine(arrivals, coef, rows)
+        if fold:
+            return combine(arrivals, coef, rows, row_routes, addend)
+        return _route_and_add(combine(arrivals, coef, rows), row_routes, None, None)
     rows_fp8 = arrivals[pos.T.reshape(-1)]  # f8 [K*t, lane blocks, 128]
     coef_k = coef.T.reshape(-1)  # k-major [K*t_local]
     terms = []
@@ -224,7 +243,18 @@ def _combine_arrivals(
         )
         slot_coef = lax.slice(coef_k, (k * t_local,), ((k + 1) * t_local,))
         terms.append(slot_rows.astype(jnp.float32) * slot_coef[:, None, None])
-    return sum(terms).astype(out_dtype).reshape(t_local, hidden)
+    combined = sum(terms).astype(out_dtype).reshape(t_local, hidden)
+    return _route_and_add(combined, row_routes, addend, addend_scale)
+
+
+def _route_and_add(combined, row_routes, addend, addend_scale):
+    if row_routes is not None:
+        # A row that routed nowhere read arrival rows nobody wrote; its
+        # weight is zero, but zero times an unwritten NaN is not.
+        combined = jnp.where(row_routes, combined, jnp.zeros_like(combined))
+    if addend is not None:
+        combined = _add_scaled(addend, combined, addend_scale)
+    return combined
 
 
 def _exchange_layout(t_local, topk, e_total, quantized):
@@ -413,6 +443,8 @@ def fused_ep_moe_v2(
     gather_positions=None,
     preprocess_topology: PreprocessTopology | None = None,
     gather_topology: PreprocessTopology | None = None,
+    addend=None,
+    addend_scale=None,
 ):
     """Run one MoE layer through the fused expert-parallel kernel.
 
@@ -513,6 +545,11 @@ def fused_ep_moe_v2(
     tail_barrier=False builds the kernel without its all-pairs barrier after
     the transport drain (kernel.py's builder says when that is safe).
 
+    addend [tokens, hidden], sharded like x, with addend_scale returns
+    addend + output * addend_scale in x's dtype, bit for bit what a caller
+    adding the output to its own rows that way gets -- a shared expert's, say
+    -- with the sum done in the combine at the token counts its kernel takes.
+
     expert_load [e_total] i32, replicated, is a routed-row accumulator: with
     it the layer returns (output, expert_load + this step's rows per physical
     slot), the counts every shard already holds from the routing exchange.
@@ -606,6 +643,23 @@ def fused_ep_moe_v2(
         raise ValueError(f"stage must be fused, route or compute; got {stage!r}")
     if (routed is not None) != (stage == "compute"):
         raise ValueError('routed is passed exactly when stage == "compute"')
+    # The traced bodies test this, never the per-call array itself.
+    has_addend = addend is not None
+    if (addend is None) != (addend_scale is None):
+        raise ValueError("addend and addend_scale are passed together")
+    if addend is not None:
+        if stage == "route":
+            raise ValueError('an addend goes with the "fused" or "compute" stage')
+        if addend.shape != x.shape or addend.dtype != x.dtype:
+            raise ValueError(
+                f"the addend is shaped and typed like x {x.shape} {x.dtype}, "
+                f"got {addend.shape} {addend.dtype}"
+            )
+        if float(np.dtype(x.dtype).type(addend_scale)) != addend_scale:
+            raise ValueError(
+                f"addend_scale {addend_scale} is not exact in {x.dtype}, so the "
+                "sum would depend on where it is rounded"
+            )
     if gather_positions is not None:
         gather_positions = tuple(int(i) for i in gather_positions)
         if stage != "compute" or tuple(sorted(gather_positions)) != tuple(range(ep)):
@@ -1034,11 +1088,15 @@ def fused_ep_moe_v2(
         out_dtype,
         updated_load,
         pair_table=None,
+        # Required, so no plan path can drop the caller's addend unnoticed.
+        *,
+        addend,
     ):
         """Kernel and combine from the routing plan's tables.
 
         pair_table is the routing plan kernel's per-pair table; where it is
-        given the combine reads it in place of pos and mirror_pos.
+        given the combine reads it in place of pos and mirror_pos. addend is
+        this shard's rows of the layer's addend.
         """
         recv_rows = align_up(t_local * topk + (ROWBLK - 1) * e_total, ROWBLK)
         # The bias tables are per expert and per output channel on every
@@ -1068,6 +1126,8 @@ def fused_ep_moe_v2(
             combined = decode_combine(
                 pair_table, topk_weights, arrivals, arrival_scales, out_dtype=out_dtype
             )
+            if addend is not None:
+                combined = _add_scaled(addend, combined, addend_scale)
         else:
             combined = _combine_arrivals(
                 arrivals,
@@ -1076,10 +1136,10 @@ def fused_ep_moe_v2(
                 mirror_pos,
                 topk_weights,
                 out_dtype,
+                row_routes=row_routes,
+                addend=addend,
+                addend_scale=addend_scale,
             )
-            # A row that routed nowhere read arrival rows nobody wrote; its
-            # weight is zero, but zero times an unwritten NaN is not.
-            combined = jnp.where(row_routes, combined, jnp.zeros_like(combined))
         out = token_layout.restore(combined, ax)
         return out if updated_load is None else (out, updated_load)
 
@@ -1190,6 +1250,8 @@ def fused_ep_moe_v2(
         bias_it,
         out_dtype,
         expert_load_l=None,
+        *,
+        addend_l,
     ):
         """Plan, kernel and combine over the gathered rows and payload."""
         updated_load = step_load(exchange, expert_load_l)
@@ -1226,6 +1288,7 @@ def fused_ep_moe_v2(
                 out_dtype,
                 updated_load,
                 pair_table=plan.pair_table if fits_combine else None,
+                addend=addend_l,
             )
         if use_chunked_plan:
             plan = chunked_routing_plan(exchange, rank_l, plan_shape)
@@ -1253,6 +1316,7 @@ def fused_ep_moe_v2(
                 bias_it,
                 out_dtype,
                 updated_load,
+                addend=addend_l,
             )
         me = rank_l[0, 0]
         pairs_g, scale_bits_g, rows_by_dest = _unpack_routing_exchange(
@@ -1356,10 +1420,19 @@ def fused_ep_moe_v2(
             bias_it,
             out_dtype,
             updated_load,
+            addend=addend_l,
         )
+
+    def split_addend(rest, rank_l):
+        """(operands before the addend, this shard's rows of it or None)."""
+        if not has_addend:
+            return rest, None
+        *rest, addend_l = rest
+        return rest, token_layout.split(addend_l, rank_l[0, 0])
 
     def local_fn(x_l, rank_l, w1_l, w2_l, *scales_gating_biases):
         """One shard's half of the layer: route, dispatch, kernel, combine."""
+        scales_gating_biases, addend_l = split_addend(scales_gating_biases, rank_l)
         (
             w1s_l,
             w2s_l,
@@ -1438,6 +1511,7 @@ def fused_ep_moe_v2(
             bias_it,
             x_l.dtype,
             expert_load_l,
+            addend_l=addend_l,
         )
 
     def route_fn(x_l, rank_l, w1_l, w2_l, *scales_gating_biases):
@@ -1458,7 +1532,8 @@ def fused_ep_moe_v2(
 
     def compute_fn(x_l, rank_l, w1_l, w2_l, *scales_gating_biases_routed):
         """stage="compute": the layer from route's outputs, rows gathered."""
-        *scales_gating_biases, q_g, topk_weights, packed = scales_gating_biases_routed
+        rest, addend_l = split_addend(scales_gating_biases_routed, rank_l)
+        *scales_gating_biases, q_g, topk_weights, packed = rest
         w1s_l, w2s_l, _, _, _, _, _, bias_it = unpack_operands(scales_gating_biases)
         # Every block of q_g carries route's padding rows; drop them so token
         # t sits at row t of the mesh-order layout the kernel indexes.
@@ -1493,6 +1568,7 @@ def fused_ep_moe_v2(
             w2s_l,
             bias_it,
             x_l.dtype,
+            addend_l=addend_l,
         )
 
     # The biases ride the same expert-axis sharding as the weights they
@@ -1539,6 +1615,9 @@ def fused_ep_moe_v2(
     if routed is not None:
         args += tuple(routed)
         in_specs += (P(ax),) * len(routed)
+    if addend is not None:
+        args += (addend,)
+        in_specs += (P(ax),)
     NS = jax.sharding.NamedSharding
     args = tuple(jax.device_put(a, NS(mesh, sp)) for a, sp in zip(args, in_specs))
     # local_fn closes over config-static values only -- the per-call data
@@ -1582,6 +1661,7 @@ def fused_ep_moe_v2(
         gather_positions,
         logical_intermediate_size,
         bool(tail_barrier),
+        addend is not None and (addend.dtype, float(addend_scale)),
     )
     body, out_specs = {
         "fused": (local_fn, (P(ax), P()) if has_expert_load else P(ax)),

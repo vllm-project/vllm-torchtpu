@@ -133,3 +133,57 @@ def test_combine_kernel_is_bitwise_the_slot_order_sum(t_local, lane_blocks, inte
     swapped = want.at[jnp.array([0, 1])].set(want[jnp.array([1, 0])])
     for fault in (reordered, shifted, swapped):
         assert not np.array_equal(_bits(got), _bits(fault))
+
+
+@pytest.mark.parametrize("t_local", [256, 512])
+def test_combine_kernel_folds_the_addend_bit_for_bit(t_local, interpret):
+    """addend + where(routes, out, 0) * scale, rounded per operation as XLA
+    rounds it; rows that route nowhere read NaN rows and contribute zero."""
+    lane_blocks, scale = 3, 1.5
+    arrivals, coef, pos = _routing(t_local, lane_blocks, seed=t_local)
+    rng = np.random.default_rng(t_local + 1)
+    routes = rng.random((t_local, 1)) < 0.9
+    poisoned = np.array(arrivals.astype(jnp.float32))
+    poisoned[np.asarray(pos)[~routes[:, 0]].reshape(-1)] = np.nan
+    arrivals = jnp.asarray(poisoned).astype(arrivals.dtype)
+    # Addend magnitudes far from the routed output's, so the f32 sum is
+    # inexact and the rounding points show.
+    addend = jnp.asarray(
+        rng.standard_normal((t_local, lane_blocks * 128))
+        * np.exp2(rng.integers(-12, 12, (t_local, lane_blocks * 128)))
+    ).astype(jnp.bfloat16)
+    routes = jnp.asarray(routes)
+
+    # As served: the combine's bf16 output lands in HBM, then one XLA pass
+    # does the runner's add. Fused into one program with the combine's math,
+    # XLA may keep the routed sum in f32 (excess precision): another sum.
+    routed = jax.jit(_reference)(arrivals, coef, pos)
+
+    @jax.jit
+    def runner_add(routed, routes, addend):
+        out = jnp.where(routes, routed, jnp.bfloat16(0))
+        return addend + out * jnp.asarray(scale, out.dtype)
+
+    want = runner_add(routed, routes, addend)
+    build = functools.partial(
+        kernel._build_combine_kernel,
+        t_local=t_local,
+        topk=TOPK,
+        hidden=lane_blocks * 128,
+        lane_blocks=lane_blocks,
+        wire_dtype=arrivals.dtype,
+        out_dtype=jnp.bfloat16,
+        addend_scale=scale,
+    )
+    with pltpu.force_tpu_interpret_mode() if interpret else contextlib.nullcontext():
+        got = jax.jit(build())(arrivals, coef, pos, routes, addend)
+    assert np.isfinite(np.asarray(got.astype(jnp.float32))).all()
+    np.testing.assert_array_equal(_bits(got), _bits(want))
+
+    # One rounding fewer -- the scaled output kept in f32 -- is a different sum.
+    unrounded = (
+        addend.astype(jnp.float32)
+        + jnp.where(routes, _reference(arrivals, coef, pos), 0).astype(jnp.float32)
+        * scale
+    ).astype(jnp.bfloat16)
+    assert not np.array_equal(_bits(got), _bits(unrounded))

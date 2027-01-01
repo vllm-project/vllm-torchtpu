@@ -137,6 +137,7 @@ if TYPE_CHECKING:
     MOE_FUSED_EP_PUSH_EXCHANGE_TABLES: bool = True
     MOE_FUSED_EP_PUSH_KERNEL_PLAN_TABLES: bool = True
     MOE_FUSED_EP_PUSH_SHARED_EXPERT: bool = True
+    MOE_FUSED_EP_V2_FOLD_SHARED_ADD: bool = True
     MOE_FUSED_EP_PUSH_LIGHT_PREPUSH: int = 2
     MOE_FUSED_EP_PUSH_SINGLE_BARRIER: bool = True
     MOE_FUSED_EP_PUSH_EARLY_SCALE_SCATTER: int = 2
@@ -1171,6 +1172,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the TensorCore computes it while the pre-push is in flight.
     "MOE_FUSED_EP_PUSH_SHARED_EXPERT": env_bool(
         "MOE_FUSED_EP_PUSH_SHARED_EXPERT", default=True
+    ),
+    # Fused EP v2: where the MoE runner adds a separately computed shared
+    # expert's output to the scaled routed output, the op takes the shared
+    # output and does the add in the combine, bit for bit the runner's sum.
+    "MOE_FUSED_EP_V2_FOLD_SHARED_ADD": env_bool(
+        "MOE_FUSED_EP_V2_FOLD_SHARED_ADD", default=True
     ),
     # Shard Kimi K3's latent-MoE down/up projections across the cores of a
     # chip instead of replicating them. They are unquantized [7168, 3584] and

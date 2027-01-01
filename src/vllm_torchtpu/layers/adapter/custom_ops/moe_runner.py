@@ -16,9 +16,13 @@
 import inspect
 from collections.abc import Callable
 
+import torch
 from vllm.distributed.parallel_state import get_dp_group, get_ep_group
 from vllm.model_executor.layers.fused_moe.runner import moe_runner as _moe_runner
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
+from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
+    SharedExpertsOrder,
+)
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.experimental.adaptive_fused_moe.vllm_adapter import (
@@ -33,6 +37,11 @@ from vllm_torchtpu.layers.adapter.fused_moe_ep import fused_moe_ep_supported
 # _fused_output_is_reduced).
 _upstream_fused_output_is_reduced = MoERunner._fused_output_is_reduced.fget
 assert _upstream_fused_output_is_reduced is not None
+
+# Set on the routed experts by a runner that adds its shared expert's output to
+# routed * this scale: what a quant method needs to fold that add into its op
+# (the DeepSeek-V4 MXFP4 method's `fused_ep_addend_scale`).
+RUNNER_ADDEND_SCALE_ATTR = "_tpu_runner_addend_scale"
 
 
 @MoERunner.register_oot
@@ -56,6 +65,18 @@ class VllmMoERunner(MoERunner):
         object.__setattr__(
             self, "_tpu_shared_mlp", bound.arguments.get("shared_experts")
         )
+        # forward() computes shared + routed * routed_scaling_factor on these
+        # layers, and nothing transforms the routed output before the add.
+        if (
+            self._shared_experts is not None
+            and self.shared_expert_gate is None
+            and self.routed_output_transform is None
+        ):
+            object.__setattr__(
+                self.routed_experts,
+                RUNNER_ADDEND_SCALE_ATTR,
+                float(self.routed_scaling_factor),
+            )
 
     def _apply_quant_method(
         self,
@@ -65,6 +86,14 @@ class VllmMoERunner(MoERunner):
         input_ids=None,
         shared_experts_overlapping=False,
     ):
+        if self._folds_shared_add():
+            return self._apply_quant_method_with_addend(
+                hidden_states,
+                router_logits,
+                shared_experts_input,
+                input_ids,
+                shared_experts_overlapping,
+            )
         # A fused EP op built with the shared expert inside computes both
         # outputs; the runner then must not run the shared expert again.
         limit = getattr(self._quant_method, "shared_expert_limit", None)
@@ -103,6 +132,54 @@ class VllmMoERunner(MoERunner):
             )
         )
         return shared_out, routed
+
+    def _folds_shared_add(self) -> bool:
+        """Whether this layer's op adds the shared expert output itself."""
+        scale = getattr(self._quant_method, "fused_ep_addend_scale", None)
+        if scale is None:
+            return False
+        if scale != self.routed_scaling_factor or self._shared_experts is None:
+            raise RuntimeError(
+                f"the fused EP op adds the shared expert output after routed * "
+                f"{scale}; this runner scales by {self.routed_scaling_factor} "
+                f"and {'has' if self._shared_experts else 'has no'} shared expert"
+            )
+        return True
+
+    def _apply_quant_method_with_addend(
+        self,
+        hidden_states,
+        router_logits,
+        shared_experts_input,
+        input_ids,
+        shared_experts_overlapping,
+    ):
+        """(None, shared + routed * scale): the shared expert runs here as in
+        upstream, and the op does the scale and the add forward() would."""
+        if shared_experts_overlapping or hidden_states.dtype == torch.float16:
+            # Upstream scales an fp16 layer's shared output instead of the
+            # routed one, which is a different sum.
+            raise RuntimeError(
+                "the fused EP op adds the shared expert output after scaling "
+                "the routed one; this layer runs the shared expert on another "
+                f"stream or in {hidden_states.dtype}"
+            )
+        self._maybe_apply_shared_experts(
+            shared_experts_input, SharedExpertsOrder.NO_OVERLAP
+        )
+        shared = self._maybe_reduce_shared_expert_output(
+            self._shared_experts.output, self._fused_output_is_reduced
+        )
+        out = self.routed_experts.quant_method.forward_monolithic_with_addend(
+            self.routed_experts, hidden_states, router_logits, input_ids, shared
+        )
+        return None, out
+
+    def _maybe_apply_routed_scale_to_output(self, shared_output, fused_output):
+        if shared_output is None and self._folds_shared_add():
+            # The op already scaled the routed output and added the shared.
+            return shared_output, fused_output
+        return super()._maybe_apply_routed_scale_to_output(shared_output, fused_output)
 
     def _take_over_moe_quant_config_init(self) -> None:
         routed_experts = self.routed_experts
@@ -208,6 +285,10 @@ class VllmMoERunner(MoERunner):
         return super()._maybe_dispatch(hidden_states, router_logits)
 
     def _maybe_combine(self, shared_output, hidden_states):
+        if shared_output is None and self._folds_shared_add():
+            # The fused op owns the combine, and its output holds the shared
+            # expert's, which upstream would pair with it here.
+            return shared_output, hidden_states
         if self._fused_ep_owns_pcp_collectives():
             # The fused program has already pushed and summed routed rows
             # back onto their token-owning PCP rank. Preserve upstream's

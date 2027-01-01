@@ -504,6 +504,7 @@ class VllmDeepseekV4Mxfp4MoEMethod(VllmMxfp4MoEMethod):
             # below then hands the kernel one bias row per token.
             row_score_bias=getattr(layer, "bias_vl", None) is not None,
             shared_limit=self._shared_limit(layer),
+            addend_scale=self._addend_scale(layer),
         )
         if self.fused_ep and op is None:
             raise ValueError(
@@ -529,6 +530,30 @@ class VllmDeepseekV4Mxfp4MoEMethod(VllmMxfp4MoEMethod):
         if limit is None:
             raise ValueError("MOE_FUSED_EP_PUSH_SHARED_EXPERT needs a swiglu limit")
         return float(limit)
+
+    @staticmethod
+    def _addend_scale(layer) -> float | None:
+        """The routed scale the MoE runner applies before adding its shared
+        expert's output, when that add runs inside the MoE op.
+
+        The runner records it on the layer (custom_ops/moe_runner.py); a
+        layer whose runner adds no shared expert output has none.
+        """
+        from vllm_torchtpu.layers.adapter.custom_ops.moe_runner import (
+            RUNNER_ADDEND_SCALE_ATTR,
+        )
+
+        if (
+            not envs.MOE_FUSED_EP_V2_FOLD_SHARED_ADD
+            or envs.MOE_FUSED_EP_KERNEL_IMPL == "push"
+        ):
+            return None
+        scale = getattr(layer, RUNNER_ADDEND_SCALE_ATTR, None)
+        # The op refuses a scale its bf16 activations cannot hold exactly;
+        # such a layer keeps the runner's own add.
+        if scale is None or float(torch.tensor(scale, dtype=torch.bfloat16)) != scale:
+            return None
+        return scale
 
     def _resolve_tpu_activation(self, layer) -> str:
         # This variant runs the clamped kernel, so the string is not
@@ -714,6 +739,7 @@ class VllmDeepseekV4Mxfp4MoEMethod(VllmMxfp4MoEMethod):
         activation_str = self._set_tpu_activation(layer)
 
         from vllm_torchtpu.layers.adapter.fused_moe_ep import (
+            FUSED_MOE_EP_ADDEND_SCALE_ATTR,
             FUSED_MOE_EP_OP_ATTR,
             FUSED_MOE_EP_SHARED_LIMIT_ATTR,
             fused_moe_ep_unsupported_reason,
@@ -793,6 +819,11 @@ class VllmDeepseekV4Mxfp4MoEMethod(VllmMxfp4MoEMethod):
             FUSED_MOE_EP_SHARED_LIMIT_ATTR,
             None if op is None else self._shared_limit(layer),
         )
+        setattr(
+            self,
+            FUSED_MOE_EP_ADDEND_SCALE_ATTR,
+            None if op is None else self._addend_scale(layer),
+        )
         expert_placement.check_layer_served(layer, fused_armed=op is not None)
         if op is not None:
             reason = fused_moe_ep_unsupported_reason(
@@ -863,6 +894,11 @@ class VllmDeepseekV4Mxfp4MoEMethod(VllmMxfp4MoEMethod):
                     "this layer's fused EP op computes the shared expert too; "
                     "the MoE runner calls forward_monolithic_with_shared_expert"
                 )
+            if self.fused_ep_addend_scale is not None:
+                raise RuntimeError(
+                    "this layer's fused EP op adds the shared expert output; "
+                    "the MoE runner calls forward_monolithic_with_addend"
+                )
             # This rank's own tokens in and out: the kernel scores, selects,
             # dispatches, runs both matmuls and combines inside one program.
             # `input_ids` select hash-routed and image rows.
@@ -898,6 +934,49 @@ class VllmDeepseekV4Mxfp4MoEMethod(VllmMxfp4MoEMethod):
         )
 
         return getattr(self, FUSED_MOE_EP_SHARED_LIMIT_ATTR, None)
+
+    @property
+    def fused_ep_addend_scale(self) -> float | None:
+        """The routed scale this layer's op applies before adding the shared
+        expert output it is handed, or None when the op takes no addend."""
+        from vllm_torchtpu.layers.adapter.fused_moe_ep import (
+            FUSED_MOE_EP_ADDEND_SCALE_ATTR,
+        )
+
+        return getattr(self, FUSED_MOE_EP_ADDEND_SCALE_ATTR, None)
+
+    def forward_monolithic_with_addend(
+        self,
+        layer: RoutedExperts,
+        x: torch.Tensor,
+        router_logits: torch.Tensor,
+        input_ids: torch.Tensor | None,
+        addend: torch.Tensor,
+    ) -> torch.Tensor:
+        """addend + routed * addend_scale from the one op, where routed is
+        what `_forward_monolithic_tpu` returns."""
+        from vllm_torchtpu.layers.adapter.fused_moe_ep import (
+            fused_moe_ep,
+            hash_topk_ids_operand,
+            score_bias_operand,
+        )
+
+        layer = cast("TpuRoutedExperts", layer)
+        rows = router_logits.shape[0]
+        return fused_moe_ep(
+            self,
+            x,
+            layer.w13_weight,
+            layer.w2_weight,
+            layer._tpu_fused_w13_scale,
+            layer._tpu_fused_w2_scale,
+            router_logits,
+            _with_image_bias(layer, score_bias_operand(layer), input_ids, rows),
+            hash_topk_ids_operand(layer, input_ids),
+            expert_placement.expert_slot_table(layer),
+            expert_load.operand(layer),
+            addend=addend,
+        )
 
     def forward_monolithic_with_shared_expert(
         self,

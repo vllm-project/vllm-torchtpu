@@ -127,6 +127,9 @@ FUSED_MOE_EP_OP_ATTR = "_fused_moe_ep_op"
 # Set beside the op when it was built with the layer's shared expert inside
 # (MOE_FUSED_EP_PUSH_SHARED_EXPERT): the swiglu limit it closed over.
 FUSED_MOE_EP_SHARED_LIMIT_ATTR = "_fused_moe_ep_shared_limit"
+# Set beside the op when it was built to add the runner's shared expert output
+# itself (MOE_FUSED_EP_V2_FOLD_SHARED_ADD): the routed scale it closed over.
+FUSED_MOE_EP_ADDEND_SCALE_ATTR = "_fused_moe_ep_addend_scale"
 
 # Set on a DSpark draft layer's routed experts (the object prebuild receives)
 # by `mark_dspark_draft_moe`, so that prebuild can build that layer's op with
@@ -206,6 +209,7 @@ def _build_op(
     row_score_bias=False,
     dspark_draft=False,
     shared_limit: float | None = None,
+    addend_scale: float | None = None,
     tail_barrier=True,
 ):
     """The op for this closure, built once per distinct closure and reused.
@@ -223,8 +227,13 @@ def _build_op(
     every placed layer of a model shares this one op and one exported program
     per shape. A `shared_limit` adds the layer's FP8 shared expert (w13, s13,
     w2, s2; replicated) as four trailing operands, computed inside the op
-    (push only), and the op returns (routed, shared).
+    (push only), and the op returns (routed, shared). An `addend_scale` adds
+    one trailing operand sharded like x, the shared expert's output computed
+    outside, and the op returns addend + routed * addend_scale (v2 only; see
+    fused_ep_moe_v2's `addend`).
     """
+    if addend_scale is not None and envs.MOE_FUSED_EP_KERNEL_IMPL == "push":
+        raise ValueError("MOE_FUSED_EP_V2_FOLD_SHARED_ADD needs the v2 kernel")
     from vllm_torchtpu.compilation.moe_preprocessing import (
         prepare_moe_preprocessing,
         ragged_gather_topology,
@@ -295,6 +304,7 @@ def _build_op(
         tuple(sorted(impl_kw.items())),
         has_expert_slot,
         shared_limit,
+        addend_scale,
     )
     cached = _OPS.get(key)
     if cached is not None:
@@ -316,6 +326,8 @@ def _build_op(
         if shared_limit is not None:
             bias_kw["shared_expert"] = tuple(bias_kw.pop(n) for n in _SHARED_OPERANDS)
             bias_kw["shared_limit"] = shared_limit
+        if addend_scale is not None:
+            bias_kw["addend_scale"] = addend_scale
         # The router's top-k selector writes into an f32 accumulator ref, so a
         # bf16 gate output -- which is what the model's gate matmul produces --
         # fails inside the kernel on a dtype mismatch. Widen at the boundary;
@@ -563,6 +575,8 @@ def _build_op(
         # Every rank holds the whole shared expert.
         + (PartitionSpec(),)
         * (len(_SHARED_OPERANDS) if shared_limit is not None else 0)
+        # The addend is this rank's tokens, like x.
+        + ((spec,) if addend_scale is not None else ())
     )
     load_argnum = 7 + has_score_bias + has_hash_ids + has_expert_slot
     # Stock jax_op. It used to size its outputs from the export's avals, where
@@ -571,14 +585,15 @@ def _build_op(
     # JaxCallable with that one line replaced, was the way around it. Torchtpu
     # takes output_partition_specs itself now, which is the same information
     # without a copy of anyone's source.
-    if has_expert_slot or shared_limit is not None:
+    if has_expert_slot or shared_limit is not None or addend_scale is not None:
         fn = _operand_fn(
             call,
             ("score_bias",) * has_score_bias
             + ("hash_ids",) * has_hash_ids
             + ("expert_slot",) * has_expert_slot
             + ("expert_load",) * has_expert_load
-            + (_SHARED_OPERANDS if shared_limit is not None else ()),
+            + (_SHARED_OPERANDS if shared_limit is not None else ())
+            + ("addend",) * (addend_scale is not None),
             outputs=1 + has_expert_load + (shared_limit is not None),
         )
     elif has_score_bias:
@@ -630,6 +645,7 @@ _OPERAND_DTYPES = {
     "expert_slot": None,
     "expert_load": jnp.int32,
     **dict.fromkeys(("shared_w13", "shared_s13", "shared_w2", "shared_s2")),
+    "addend": None,
 }
 # Operands whose keyword in the kernel call differs from their operand name.
 _KERNEL_KWARGS = {"hash_ids": "hash_topk_ids"}
@@ -695,6 +711,7 @@ def fused_moe_ep(
     expert_slot: torch.Tensor | None = None,
     expert_load: torch.Tensor | None = None,
     shared_expert: tuple[torch.Tensor, ...] | None = None,
+    addend: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Run one MoE layer through the fused EP kernel.
 
@@ -715,6 +732,8 @@ def fused_moe_ep(
     op's signature around that. Getting it wrong is a torch arity error at the
     first call, not a wrong answer. `shared_expert` (w13, s13, w2, s2) goes
     with an op built with a shared limit, which then returns (routed, shared).
+    `addend` goes with an op built with an addend scale, which then returns
+    addend + routed * scale.
     """
     op = getattr(owner, FUSED_MOE_EP_OP_ATTR)
     router_logits = _route_padded_rows_nowhere(router_logits)
@@ -732,6 +751,7 @@ def fused_moe_ep(
         t for t in (score_bias, hash_ids, expert_slot, expert_load) if t is not None
     )
     extra += tuple(shared_expert or ())
+    extra += (addend,) if addend is not None else ()
     result = op(hidden_states, w1, w2, *scales, router_logits, _RANK_BUFFER, *extra)
     if expert_load is None:
         return result
@@ -847,6 +867,7 @@ def prebuild_fused_moe_ep(
     policy: FusedEPPolicy = FusedEPPolicy.LEGACY,
     row_score_bias: bool = False,
     shared_limit: float | None = None,
+    addend_scale: float | None = None,
 ) -> Any | None:
     """Resolve the mesh and build the fused-EP op for one layer.
 
@@ -876,7 +897,8 @@ def prebuild_fused_moe_ep(
     `row_score_bias` says the caller will pass `score_bias` as [tokens,
     experts], one row per token, instead of the staged [experts] vector.
     `shared_limit` builds the op with the layer's shared expert inside (see
-    `_build_op`); the caller then passes it on every forward.
+    `_build_op`); the caller then passes it on every forward. So does
+    `addend_scale`, with the shared expert's output as the addend.
     """
     if policy == FusedEPPolicy.LEGACY:
         if not envs.USE_MOE_FUSED_EP_KERNEL:
@@ -1058,6 +1080,7 @@ def prebuild_fused_moe_ep(
         row_score_bias=row_score_bias,
         dspark_draft=bool(getattr(layer, DSPARK_DRAFT_MOE_ATTR, False)),
         shared_limit=shared_limit,
+        addend_scale=addend_scale,
         # Under PCP the attention's streaming kernel can follow this op with no
         # collective in between and opens with no barrier of its own.
         tail_barrier=pcp > 1,
