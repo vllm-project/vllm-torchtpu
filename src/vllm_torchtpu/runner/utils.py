@@ -73,6 +73,9 @@ PAW_MAX_PROBES_PER_STEP_KEY = "paw_max_probes_per_step"
 # (vllm_torchtpu.compilation.helper_cache).
 HELPER_COMPILE_CACHE_KEY = "helper_compile_cache"
 
+# EngineCore Python GC control (vllm_torchtpu.core.engine_gc): host only.
+ENGINE_GC_KEY = "engine_gc"
+
 # Knobs that steer profiling or request routing and never change the compiled
 # graph, so `_patch_vllm_config_hash_ignore_diagnostics` keeps them out of the
 # TPU compile cache key.
@@ -95,6 +98,7 @@ HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
         PAW_EXTERNAL_PROBE_REFRESH_STEPS_KEY,
         PAW_MAX_PROBES_PER_STEP_KEY,
         HELPER_COMPILE_CACHE_KEY,
+        ENGINE_GC_KEY,
     }
 )
 

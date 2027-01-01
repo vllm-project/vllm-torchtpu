@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """TPU_COMPACT_NEW_REQ_TOKENS: new requests' prompt ids travel to the workers
 as int32 arrays. Off, nothing is patched; on, the worker sees the same token
 values (pickled through the scheduler-output path) and fills the same
@@ -122,8 +134,18 @@ def test_on_keeps_lists_when_short_or_changed(monkeypatch, restore_classes):
     cpt.install_compact_prompt_tokens()
     assert cpt.to_compact(list(range(100)), 4096) is None
     assert cpt.to_compact([2**40] * 5000, 4096) is None  # does not fit int32
+    # A bad token in a later slice still refuses the whole prompt.
+    late_wide = list(range(3 * cpt._SLICE_TOKENS)) + [2**40]
+    assert cpt.to_compact(late_wide, 4096) is None
+    assert cpt.to_compact([[1]] * 5000, 4096) is None  # not one-dimensional
+    assert cpt.to_compact(np.array([[1]], dtype=np.int32), 1) is None
+    assert cpt.to_compact("1234567890", 1) is None
+    assert cpt.to_compact(b"1234567890", 1) is None
+    assert cpt.to_compact({0: 1, 1: 2}, 1) is None
     short = list(range(100))
-    assert NewRequestData.from_request(_request(short), ([1],)).prompt_token_ids is short
+    assert (
+        NewRequestData.from_request(_request(short), ([1],)).prompt_token_ids is short
+    )
     # The prompt changed after the conversion (e.g. a P/D pop): send the list.
     ids = list(range(5000))
     req = _request(ids)
@@ -145,3 +167,10 @@ def test_preprocess_add_request_attaches_array(monkeypatch, restore_classes):
     assert out is req and wave == 3
     arr = getattr(req, cpt._ATTR)
     assert arr.dtype == np.int32 and arr.tolist() == ids
+
+
+def test_to_compact_matches_across_slices():
+    ids = [(7 * i) % 200_003 for i in range(2 * cpt._SLICE_TOKENS + 5)]
+    arr = cpt.to_compact(ids, 4096)
+    assert arr is not None and arr.dtype == np.int32 and not arr.flags.writeable
+    assert arr.tolist() == ids

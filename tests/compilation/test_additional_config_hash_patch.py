@@ -27,6 +27,7 @@ from vllm.config import VllmConfig
 from vllm_torchtpu import _patch_vllm_config_hash_ignore_diagnostics
 from vllm_torchtpu.runner.utils import (
     DP_PREFIX_AFFINITY_KEY,
+    ENGINE_GC_KEY,
     HASH_IGNORED_ADDITIONAL_CONFIG_KEYS,
     HELPER_COMPILE_CACHE_KEY,
     PAW_EXTERNAL_PROBE_REFRESH_STEPS_KEY,
@@ -222,6 +223,16 @@ def test_helper_compile_cache_flag_does_not_change_hash(patched_compute_hash):
     )
 
 
+def test_engine_gc_flag_does_not_change_hash(patched_compute_hash):
+    baseline = patched_compute_hash(_StubVllmConfig())
+    assert (
+        patched_compute_hash(
+            _StubVllmConfig({ENGINE_GC_KEY: {"untrack_tokens": True, "log_s": 60}})
+        )
+        == baseline
+    )
+
+
 def test_ignored_keys_match_the_keys_the_runner_reads():
     assert {
         KEY,
@@ -241,4 +252,5 @@ def test_ignored_keys_match_the_keys_the_runner_reads():
         PAW_EXTERNAL_PROBE_REFRESH_STEPS_KEY,
         PAW_MAX_PROBES_PER_STEP_KEY,
         HELPER_COMPILE_CACHE_KEY,
+        ENGINE_GC_KEY,
     } == HASH_IGNORED_ADDITIONAL_CONFIG_KEYS

@@ -749,6 +749,11 @@ def _run_engine_core_with_tpu_patches(*args, **kwargs):
     patch_executor_for_pp_handoff(kwargs.get("vllm_config"))
     patch_engine_core_for_pp_chunks(kwargs.get("vllm_config"))
     patch_engine_core_for_lazy_push(kwargs.get("vllm_config"))
+    # No-op unless additional_config["engine_gc"]; defers thread/GC setup until
+    # after EngineCore.__init__ finishes (post-worker-spawn and post-warmup).
+    from vllm_torchtpu.core.engine_gc import patch_engine_core_for_engine_gc
+
+    patch_engine_core_for_engine_gc(kwargs.get("vllm_config"))
 
     from vllm.v1.engine.core import EngineCoreProc
 

@@ -876,6 +876,12 @@ class TpuPlatform(Platform):
                 "represented as a JAX mesh axis."
             )
         validate_pipeline_parallel_config(vllm_config)
+        from vllm_torchtpu.core.engine_gc import patch_engine_core_for_engine_gc
+
+        # Validate additional_config["engine_gc"] up front and arm in-process
+        # engines (VLLM_ENABLE_V1_MULTIPROCESSING=0); multiprocess EngineCore
+        # installs the same hook in _run_engine_core_with_tpu_patches.
+        patch_engine_core_for_engine_gc(vllm_config)
         if vllm_config.parallel_config.pipeline_parallel_size > 1:
             # Engines built in this process (VLLM_ENABLE_V1_MULTIPROCESSING=0)
             # get the hand-off's engine side here; engine-core processes
