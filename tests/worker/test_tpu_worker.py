@@ -602,8 +602,13 @@ def test_drop_traced_module_refs_skips_heap_scan_without_aot_compiles(monkeypatc
 def test_compile_or_warm_up_drops_traced_modules_before_freezing_the_heap():
     """The dropped graphs must still be collectable when the heap is frozen."""
     worker = SimpleNamespace(
-        model_runner=SimpleNamespace(capture_model=lambda: None),
-        compilation_config=SimpleNamespace(compilation_time=0.0),
+        model_runner=SimpleNamespace(
+            capture_model=lambda: None, model=torch.nn.Module()
+        ),
+        compilation_config=SimpleNamespace(
+            compilation_time=0.0,
+            dynamic_shapes_config=SimpleNamespace(evaluate_guards=False),
+        ),
         vllm_config=SimpleNamespace(additional_config={}),
     )
     calls = []
@@ -1058,8 +1063,13 @@ def test_load_model_patches_loads_releases_then_sets_runtime_threads(
 def test_warmup_freezes_heap_and_reports_compilation_time():
     capture_model = MagicMock()
     worker = SimpleNamespace(
-        model_runner=SimpleNamespace(capture_model=capture_model),
-        compilation_config=SimpleNamespace(compilation_time=0.0),
+        model_runner=SimpleNamespace(
+            capture_model=capture_model, model=torch.nn.Module()
+        ),
+        compilation_config=SimpleNamespace(
+            compilation_time=0.0,
+            dynamic_shapes_config=SimpleNamespace(evaluate_guards=False),
+        ),
         vllm_config=SimpleNamespace(additional_config={}),
     )
     with (
@@ -1080,14 +1090,32 @@ def test_warmup_freezes_heap_and_reports_compilation_time():
     assert result.encoder == 0.0
 
 
+@pytest.mark.parametrize("evaluate_guards", [False, True])
+def test_disable_aot_guard_checks_follows_evaluate_guards(evaluate_guards):
+    from vllm_torchtpu.worker.tpu_worker import _disable_aot_guard_checks
+
+    model = torch.nn.Module()
+    model.inner = torch.nn.Module()
+    model.inner.aot_compiled_fn = MagicMock()
+    model.aot_compiled_fn = None
+
+    disabled = _disable_aot_guard_checks(model, evaluate_guards)
+
+    assert disabled == (0 if evaluate_guards else 1)
+    assert model.inner.aot_compiled_fn.disable_guard_check.call_count == disabled
+
+
 def test_warmup_installs_the_lean_forward_after_capture_when_enabled():
     calls = []
-    model = object()
+    model = torch.nn.Module()
     worker = SimpleNamespace(
         model_runner=SimpleNamespace(
             capture_model=lambda: calls.append("capture"), model=model
         ),
-        compilation_config=SimpleNamespace(compilation_time=0.0),
+        compilation_config=SimpleNamespace(
+            compilation_time=0.0,
+            dynamic_shapes_config=SimpleNamespace(evaluate_guards=False),
+        ),
         vllm_config=SimpleNamespace(
             additional_config={"tpu_compile": {"lean_aot_forward": True}}
         ),

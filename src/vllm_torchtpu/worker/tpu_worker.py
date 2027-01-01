@@ -146,6 +146,25 @@ def _release_free_host_heap() -> None:
 _AOT_TRACED_MODULE_ATTRS = ("zero_grad", "named_parameters", "named_buffers")
 
 
+def _disable_aot_guard_checks(model: torch.nn.Module, evaluate_guards: bool) -> int:
+    """Skip the guard check of each freshly AOT-compiled forward, as vLLM does
+    for one it loads from the cache (`_try_load_aot_compiled_fn`).
+
+    The guards were dropped at compile time (vLLM's guard filter), so the
+    check binds the call's arguments to the forward's signature on every step
+    and then checks nothing. Returns how many forwards it changed.
+    """
+    if evaluate_guards:
+        return 0
+    disabled = 0
+    for module in model.modules():
+        aot = getattr(module, "aot_compiled_fn", None)
+        if aot is not None:
+            aot.disable_guard_check()
+            disabled += 1
+    return disabled
+
+
 def _drop_traced_module_refs() -> None:
     """Drop the traced modules that aot_autograd leaves on compiled forwards.
 
@@ -958,6 +977,11 @@ class TPUWorker(WorkerBase):
     def compile_or_warm_up_model(self) -> CompilationTimes:
         start = time.perf_counter()
         self.model_runner.capture_model()
+        disabled = _disable_aot_guard_checks(
+            self.model_runner.model,
+            self.compilation_config.dynamic_shapes_config.evaluate_guards,
+        )
+        logger.info("AOT forward guard check disabled on %d module(s)", disabled)
         if compile_options.get(self.vllm_config).lean_aot_forward:
             replaced = lean_forward.install(self.model_runner.model)
             logger.info("Lean AOT forward: replaced %d module forward(s)", replaced)
