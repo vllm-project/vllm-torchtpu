@@ -301,6 +301,7 @@ def step_runner(
         _distributed_sampling_step_eligible=lambda: False,
         _candidate_sampling_step_width=lambda: None,
         _candidate_head=None,
+        _sharded_greedy_verify_head=None,
         _min_tokens_shared_stop_where=False,
         _min_tokens_batch_state=lambda: {},
         _repetition_penalty=SimpleNamespace(begin_step=lambda _batch: False),

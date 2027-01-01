@@ -853,6 +853,7 @@ def test_runner_sampling_precompile_bypassed_for_pooling(
             if armed
             else None
         ),
+        _sharded_greedy_verify_head=None,
     )
     for name in names:
         setattr(runner, name, MagicMock())

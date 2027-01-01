@@ -1209,6 +1209,7 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         _greedy_head_owner=None,
         _distributed_sampling_owner=owner,
         _candidate_head=None,
+        _sharded_greedy_verify_head=None,
         vocab_size=128,
         _min_tokens=SimpleNamespace(any_in=lambda _idx: False),
         _min_tokens_batch_state=lambda: {},
