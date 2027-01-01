@@ -61,6 +61,107 @@ _DCP_Q_GATHER_OPS: dict[tuple[int, int], Any] = {}
 _DCP_A2A_MERGE_OPS: dict[int, Any] = {}
 
 
+# Maximum token count and VMEM input budget for the VMEM-in / HBM-out Pallas
+# ICI DCP=2 Q-gather kernel (covers decode buckets while leaving large prefill
+# steps on XLA all_gather).
+_DCP_PALLAS_Q_GATHER_MAX_TOKENS = 128
+_DCP_PALLAS_Q_GATHER_MAX_VMEM_BYTES = 16 * 1024 * 1024
+
+
+def _pallas_dcp_q_gather_w2(
+    qn: Any,
+    qp: Any,
+    *,
+    axis_name: str,
+) -> tuple[Any, Any]:
+    """VMEM-in / HBM-out Pallas ICI Q-gather for ``world == 2``.
+
+    Eliminates ``concat([d_nope, d_pe]) -> all_gather -> slice`` padding and
+    HBM re-tiling copies while keeping small-M query inputs resident in VMEM
+    (avoiding VMEM-to-HBM spills before the kernel). Pushes ``qn`` and ``qp``
+    straight from VMEM into each rank's head slice of the two HBM output
+    buffers in one barrier + async DMA wave.
+    """
+    import jax
+    import jax.numpy as jnp
+    from jax import lax
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    t, h_local, d_nope = qn.shape
+    d_pe = qp.shape[-1]
+
+    def _kern(
+        qn_vmem,
+        qp_vmem,
+        on_hbm,
+        op_hbm,
+        send_sem,
+        recv_sem,
+        loc_sem,
+        bar_sem,
+    ):
+        me = lax.axis_index(axis_name)
+        peer = jnp.int32(1) - me
+        my_off = me * h_local
+        pl.semaphore_signal(bar_sem, device_id={axis_name: peer})
+        pl.semaphore_wait(bar_sem, 1)
+        c_loc_n = pltpu.make_async_copy(
+            qn_vmem, on_hbm.at[:, pl.ds(my_off, h_local), :], loc_sem
+        )
+        c_loc_p = pltpu.make_async_copy(
+            qp_vmem, op_hbm.at[:, pl.ds(my_off, h_local), :], loc_sem
+        )
+        c_rem_n = pltpu.make_async_remote_copy(
+            qn_vmem,
+            on_hbm.at[:, pl.ds(my_off, h_local), :],
+            send_sem=send_sem,
+            recv_sem=recv_sem,
+            device_id={axis_name: peer},
+        )
+        c_rem_p = pltpu.make_async_remote_copy(
+            qp_vmem,
+            op_hbm.at[:, pl.ds(my_off, h_local), :],
+            send_sem=send_sem,
+            recv_sem=recv_sem,
+            device_id={axis_name: peer},
+        )
+        c_loc_n.start()
+        c_loc_p.start()
+        c_rem_n.start()
+        c_rem_p.start()
+        c_loc_n.wait()
+        c_loc_p.wait()
+        c_rem_n.wait()
+        c_rem_p.wait()
+
+    vmem_spec = pl.BlockSpec(memory_space=pltpu.MemorySpace.VMEM)
+    hbm_spec = pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)
+    return pl.pallas_call(
+        _kern,
+        out_shape=[
+            jax.ShapeDtypeStruct((t, h_local * 2, d_nope), qn.dtype),
+            jax.ShapeDtypeStruct((t, h_local * 2, d_pe), qp.dtype),
+        ],
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=0,
+            in_specs=[vmem_spec, vmem_spec],
+            out_specs=[hbm_spec, hbm_spec],
+            scratch_shapes=[
+                pltpu.SemaphoreType.DMA,
+                pltpu.SemaphoreType.DMA,
+                pltpu.SemaphoreType.DMA,
+                pltpu.SemaphoreType.BARRIER,
+            ],
+        ),
+        compiler_params=pltpu.CompilerParams(
+            collective_id=0,
+            allow_collective_id_without_custom_barrier=True,
+        ),
+        name=f"pallas_dcp_q_gather_w2_t{t}_h{h_local}",
+    )(qn, qp)
+
+
 def prebuild_dcp_mla_ops(kv_lora_rank: int = 512) -> None:
     """Prebuild JAX shard_map ops for DCP Q-gather and all-to-all LSE merge.
 
@@ -99,6 +200,18 @@ def prebuild_dcp_mla_ops(kv_lora_rank: int = 512) -> None:
                 check_vma=False,
             )
             def _local(qn, qp):
+                t, h_local, d_nope = qn.shape
+                d_pe = qp.shape[-1]
+                if (
+                    world == 2
+                    and t <= _DCP_PALLAS_Q_GATHER_MAX_TOKENS
+                    and h_local % 8 == 0
+                    and d_nope % 128 == 0
+                    and d_pe % 64 == 0
+                    and t * h_local * (d_nope + d_pe) * qn.dtype.itemsize
+                    <= _DCP_PALLAS_Q_GATHER_MAX_VMEM_BYTES
+                ):
+                    return _pallas_dcp_q_gather_w2(qn, qp, axis_name=DCP_AXIS_NAME)
                 q_cat = jnp.concatenate([qn, qp], axis=-1)
                 q_dcp = lax.all_gather(q_cat, DCP_AXIS_NAME, axis=1, tiled=True)
                 return q_dcp[..., :kv_lora_rank], q_dcp[..., kv_lora_rank:]

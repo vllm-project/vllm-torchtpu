@@ -434,10 +434,9 @@ def test_quantized_token_shards_match_fused_fp8_matmul(tp: int) -> None:
     )
 
 
-def test_quantize_block_fp8_avoids_compare_select_and_handles_zero_rows() -> None:
-    """Dynamic FP8 quantization clamps scales with maximum(..., 1e-12) in f32
-    so XLA emits zero compare_select_fusion ops, matches the legacy where()
-    formula bit-for-bit on all non-zero rows, and keeps zero rows exact."""
+def test_quantize_block_fp8_preserves_f32_parity_and_handles_zero_rows() -> None:
+    """Dynamic FP8 quantization keeps f32 scale math and handles all-zero rows
+    without emitting multiply_maximum_fusion."""
     from vllm_torchtpu.kernels.quantized_matmul import util as qmm_util
 
     _require_tpu_v7()
@@ -446,7 +445,6 @@ def test_quantize_block_fp8_avoids_compare_select_and_handles_zero_rows() -> Non
     x = x.at[0].set(0)
     x = x.at[17].set(0)
 
-    # Bit-exact check against the legacy where(scale == 0, 1.0, scale) formula.
     q_got, s_got = qmm_util.quantize_block(x, axis=1, target_dtype=jnp.float8_e4m3fn)
     dmax, dmin = qmm_util.get_max_min(jnp.float8_e4m3fn)
     abs_max = jnp.max(jnp.abs(x), axis=1, keepdims=True)
@@ -457,18 +455,14 @@ def test_quantize_block_fp8_avoids_compare_select_and_handles_zero_rows() -> Non
     np.testing.assert_array_equal(
         np.asarray(q_got).view(np.uint8), np.asarray(q_ref).view(np.uint8)
     )
-    nonzero_rows = np.ones((48,), dtype=bool)
-    nonzero_rows[[0, 17]] = False
-    np.testing.assert_array_equal(
-        np.asarray(s_got)[nonzero_rows], np.asarray(s_ref)[nonzero_rows]
-    )
+    np.testing.assert_array_equal(np.asarray(s_got), np.asarray(s_ref))
 
     w = jnp.asarray(rng.standard_normal((6144, 2048)), dtype=jnp.float8_e4m3fn)
     w_scale = jnp.asarray(rng.uniform(0.01, 0.1, (2048,)), dtype=jnp.float32)
 
     fn = jax.jit(lambda a, b, c: xla_quantized_matmul(a, b, c))
     compiled = fn.lower(x, w, w_scale).compile()
-    assert "compare_select_fusion" not in compiled.as_text()
+    assert "multiply_maximum_fusion" not in compiled.as_text()
 
     out = compiled(x, w, w_scale)
     assert jnp.all(jnp.isfinite(out))

@@ -328,38 +328,50 @@ def _check(rank, world, group, cp_mla):
                     traceback.print_exc()
                     report[f"prebuilt_{tag}/a2a/{how}"] = {"error": repr(exc)[:400]}
 
-            # Q-gather parity: prebuilt `pallas::dcp_q_gather` vs global slice.
-            qg = torch.Generator().manual_seed(20261003 + sub_world)
-            q_nope_all = torch.randn(
-                CHECK_TOKENS, HEADS, VDIM, generator=qg, dtype=torch.bfloat16
+            # Q-gather parity: prebuilt `pallas::dcp_q_gather` vs global slice
+            # across decode buckets (T=1, 16, 48, 64) and fallback (T=160 > 128).
+            qg_tokens_list = (
+                (1, 16, 48, CHECK_TOKENS, 160) if sub_world == 2 else (CHECK_TOKENS,)
             )
-            q_pe_all = torch.randn(
-                CHECK_TOKENS, HEADS, rope_dim, generator=qg, dtype=torch.bfloat16
-            )
-            qn_dev = q_nope_all[
-                :, sub_rank * sub_local : (sub_rank + 1) * sub_local
-            ].to("tpu")
-            qp_dev = q_pe_all[:, sub_rank * sub_local : (sub_rank + 1) * sub_local].to(
-                "tpu"
-            )
+            for q_tok in qg_tokens_list:
+                qg = torch.Generator().manual_seed(20261003 + sub_world + q_tok)
+                q_nope_all = torch.randn(
+                    q_tok, HEADS, VDIM, generator=qg, dtype=torch.bfloat16
+                )
+                q_pe_all = torch.randn(
+                    q_tok, HEADS, rope_dim, generator=qg, dtype=torch.bfloat16
+                )
+                qn_dev = q_nope_all[
+                    :, sub_rank * sub_local : (sub_rank + 1) * sub_local
+                ].to("tpu")
+                qp_dev = q_pe_all[
+                    :, sub_rank * sub_local : (sub_rank + 1) * sub_local
+                ].to("tpu")
 
-            def _q_gather_call(qn, qp):
-                return cp_mla.all_gather_q_nope_pe_heads(qn, qp, kv_lora_rank=VDIM)
+                def _q_gather_call(qn, qp):
+                    return cp_mla.all_gather_q_nope_pe_heads(qn, qp, kv_lora_rank=VDIM)
 
-            for how in ("eager", "compiled"):
-                try:
-                    fn = _q_gather_call if how == "eager" else _compile(_q_gather_call)
-                    got_qn, got_qp = fn(qn_dev, qp_dev)
-                    got_qn_cpu, got_qp_cpu = got_qn.cpu(), got_qp.cpu()
-                    report[f"prebuilt_{tag}/q_gather/{how}"] = {
-                        "exact_nope": bool(torch.equal(got_qn_cpu, q_nope_all)),
-                        "exact_pe": bool(torch.equal(got_qp_cpu, q_pe_all)),
-                    }
-                except Exception as exc:  # noqa: BLE001 - reported to the parent
-                    traceback.print_exc()
-                    report[f"prebuilt_{tag}/q_gather/{how}"] = {
-                        "error": repr(exc)[:400]
-                    }
+                for how in ("eager", "compiled"):
+                    key = (
+                        f"prebuilt_{tag}/q_gather/{how}"
+                        if q_tok == CHECK_TOKENS
+                        else f"prebuilt_{tag}/q_gather_t{q_tok}/{how}"
+                    )
+                    try:
+                        fn = (
+                            _q_gather_call
+                            if how == "eager"
+                            else _compile(_q_gather_call)
+                        )
+                        got_qn, got_qp = fn(qn_dev, qp_dev)
+                        got_qn_cpu, got_qp_cpu = got_qn.cpu(), got_qp.cpu()
+                        report[key] = {
+                            "exact_nope": bool(torch.equal(got_qn_cpu, q_nope_all)),
+                            "exact_pe": bool(torch.equal(got_qp_cpu, q_pe_all)),
+                        }
+                    except Exception as exc:  # noqa: BLE001 - reported to the parent
+                        traceback.print_exc()
+                        report[key] = {"error": repr(exc)[:400]}
     finally:
         cp_mla._DCP_Q_GATHER_OPS.clear()
         cp_mla._DCP_A2A_MERGE_OPS.clear()
@@ -556,6 +568,16 @@ def assert_merge_results(results: list[dict]) -> None:
                 q = check[f"prebuilt_{tag}/q_gather/{how}"]
                 assert "error" not in q, (r["rank"], tag, how, q)
                 assert q["exact_nope"] and q["exact_pe"], (r["rank"], tag, how, q)
+                if tag == "w2":
+                    for q_tok in (1, 16, 48, 160):
+                        qt = check[f"prebuilt_w2/q_gather_t{q_tok}/{how}"]
+                        assert "error" not in qt, (r["rank"], q_tok, how, qt)
+                        assert qt["exact_nope"] and qt["exact_pe"], (
+                            r["rank"],
+                            q_tok,
+                            how,
+                            qt,
+                        )
 
 
 def test_all_to_all_merge_on_real_collectives(tmp_path):

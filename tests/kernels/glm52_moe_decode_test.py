@@ -252,8 +252,9 @@ def test_decode_buckets_and_nan_padding_mask(tokens_per_rank):
     assert np.isfinite(perm_out.astype(np.float32)).all()
     np.testing.assert_array_equal(perm_out[2:], 0)
 
-    # Fused shared-expert partial reduce-scatter matches external TP2 all-reduce
-    # + post-add bit-for-bit, and HLO emits zero standalone topk HBM pads.
+    # Fused shared-expert partial in-kernel TP2 peer-DMA matches external TP2
+    # all-reduce + routed_output_scale + post-add bit-for-bit, and HLO emits
+    # zero standalone reduce-scatter / all-gather / multiply_add / topk pads.
     sp_arr = jax.device_put(
         jnp.asarray(rng.standard_normal((ep * tokens_per_rank, hidden)), jnp.bfloat16),
         sh,
@@ -287,12 +288,15 @@ def test_decode_buckets_and_nan_padding_mask(tokens_per_rank):
             scale=2.5,
             renormalize=True,
             shared_partial=sp_a,
-            routed_output_scale=1.5,
+            routed_output_scale=2.5,
         )
     )
     compiled = fused_fn.lower(x_in, g_in, sp_arr).compile()
     hlo_text = compiled.as_text()
-    assert "reduce-scatter(" in hlo_text
+    assert "reduce-scatter(" not in hlo_text
+    assert "all-gather(" not in hlo_text
+    assert "multiply_add_fusion" not in hlo_text
+    assert "tp2_shared-tp2_out" in hlo_text
     assert "pad.topk_weights_hbm" not in hlo_text
     assert "pad.topk_ids_hbm" not in hlo_text
 
@@ -307,7 +311,7 @@ def test_decode_buckets_and_nan_padding_mask(tokens_per_rank):
         )
         se_sum[g0] = s
         se_sum[g1] = s
-    scaled_routed = (full.astype(np.float32) * 1.5).astype(full.dtype)
+    scaled_routed = (full.astype(np.float32) * 2.5).astype(full.dtype)
     ref_fused = (scaled_routed.astype(np.float32) + se_sum.astype(np.float32)).astype(
         full.dtype
     )

@@ -101,6 +101,59 @@ def decode(
         )
         return rows, weights, ids
 
+    # Use the in-kernel TP2 peer-DMA path when replica groups are exact pairs
+    # whose rows split evenly into `2 * layout.local_rows` (T=16/32/48 decode
+    # buckets): overlaps shared-expert peer exchange with the ~165 us expert
+    # FFN, fuses routed_output_scale + shared addition into VMEM output store,
+    # and pushes each rank's slice straight to its TP peer's output buffer.
+    use_inkernel_tp2 = (
+        len(layout.groups[0]) == 2 and layout.input_rows == 2 * layout.local_rows
+    )
+    peer_table = [0] * ep
+    if use_inkernel_tp2:
+        for g0, g1 in layout.groups:
+            peer_table[g0] = g1
+            peer_table[g1] = g0
+
+    if use_inkernel_tp2:
+
+        @jax.shard_map(
+            mesh=mesh,
+            in_specs=(shard, shard, shard, P()),
+            out_specs=(shard, shard, shard, shard),
+            check_vma=False,
+        )
+        def prepare_tp2(rows, gate, rank_buffer, correction):
+            me = rank_buffer[0, 0]
+            tp_peer = jnp.asarray(peer_table, dtype=jnp.int32)[me]
+            my_slot = jnp.asarray(layout.slots, dtype=jnp.int32)[me]
+            tp2_info = jnp.stack([me, tp_peer, my_slot])[None, :]
+            rows, weights, ids = _prepare_body(rows, gate, rank_buffer, correction)
+            return rows, weights, ids, tp2_info
+
+        rows, weights, ids, tp2_info = prepare_tp2(x, logits, rank, bias)
+        block_config = _decode_block_config(layout.local_rows)
+        return fused_ep_moe_v2(
+            mesh,
+            rows,
+            w13,
+            w2,
+            None,
+            weights,
+            ids,
+            8,
+            rank=rank,
+            w1_scale=s13.astype(jnp.float32)[:, None, None, :],
+            w2_scale=s2.astype(jnp.float32)[:, None, None, :],
+            w3_scale=None,
+            dp_axis_name=axis,
+            block_config=block_config,
+            shared_partial=shared_partial,
+            routed_output_scale=routed_output_scale,
+            tp2_peer_info=tp2_info,
+            tp2_gather_output=True,
+        )
+
     if shared_partial is not None:
 
         @jax.shard_map(
