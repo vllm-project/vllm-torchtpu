@@ -31,7 +31,6 @@ from jax.experimental import shard_map
 from jax.sharding import Mesh
 from jax.sharding import PartitionSpec as P
 
-from vllm_torchtpu import envs
 from vllm_torchtpu.distributed.dcp import DCP_AXIS_NAME
 from vllm_torchtpu.kernels.mla import kv_cache_utils
 from vllm_torchtpu.kernels.mla.kv_cache_utils import SparseMLAKVCacheSpec
@@ -108,6 +107,8 @@ def dual_bank_prefix_read_lse(
     sparsecore_gather_ring: bool = True,
     dcp_size: int = 1,
     dcp_axis_name: str = DCP_AXIS_NAME,
+    topk_cap: int | None = None,
+    topk_cap_chunk: int = 256,
 ) -> tuple[jax.Array, jax.Array]:
     """Read-only Bank A attention over Cycle 0's split ``(nope, rope)`` cache."""
     cache_layout = _check_sparse_mla_dims(ql_nope, q_pe, nope_spec, rope_spec)
@@ -177,16 +178,16 @@ def dual_bank_prefix_read_lse(
         else:
             q, split_kwargs = jnp.concatenate([ql_nope_, q_pe_], axis=-1), {}
 
-        topk_cap = envs.TPU_DCP_MLA_TOPK_CAP if is_dcp else None
+        eff_topk_cap = topk_cap if is_dcp else None
         if not (
-            topk_cap
+            eff_topk_cap
             and cache_layout == sparse_mla_kernel.SPARSECORE_CACHE_LAYOUT
-            and safe_topk.shape[-1] > topk_cap
+            and safe_topk.shape[-1] > eff_topk_cap
         ):
-            topk_cap = None
+            eff_topk_cap = None
         chunk_kwargs = (
-            {"gather_and_attention_chunk_size": envs.TPU_DCP_MLA_TOPK_CAP_CHUNK}
-            if topk_cap
+            {"gather_and_attention_chunk_size": topk_cap_chunk}
+            if eff_topk_cap
             else sparse_mla_chunk_kwargs()
         )
         local_block_tables = (
@@ -206,7 +207,7 @@ def dual_bank_prefix_read_lse(
             k_scale=dequant_scale,
             return_lse=True,
             cache_layout=cache_layout,
-            topk_cap=topk_cap,
+            topk_cap=eff_topk_cap,
             **chunk_kwargs,
             **gather_kwargs,
             **split_kwargs,

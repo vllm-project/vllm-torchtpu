@@ -26,18 +26,15 @@ PROFILES: dict[str, dict[str, tuple[str, ...]]] = {
         "backbone": ("generic",),
         "gkv_sharing": ("off",),
         "moe_exchange": ("off",),
-        "pp4_handoff": ("depth1",),
     },
     "prefill-pp4-dp4": {
         "backbone": ("prefill_pp4", "generic"),
         "gkv_sharing": ("slot_pingpong",),
         "moe_exchange": ("paired_ep4",),
-        "pp4_handoff": ("depth2",),
     },
     "decode-dcp2-dp16-mtp5": {
         "backbone": ("decode_legacy", "generic"),
-        "gkv_sharing": ("ephemeral",),
+        "gkv_sharing": ("off",),
         "moe_exchange": ("off",),
-        "pp4_handoff": ("depth1",),
     },
 }

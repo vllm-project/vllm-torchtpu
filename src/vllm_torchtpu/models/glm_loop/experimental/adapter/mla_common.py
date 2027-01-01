@@ -72,15 +72,6 @@ class GkvSlotHandle:
         )
 
 
-@dataclass(frozen=True)
-class EphemeralGkv:
-    """In-graph SSA gathered KV handed from a Cycle-0 layer to its Cycle-1 twin."""
-
-    nope: torch.Tensor
-    rope: torch.Tensor
-    kv_lens: torch.Tensor
-
-
 def empty_cache_probe_output(
     layer: Any,
     q_nope: torch.Tensor,

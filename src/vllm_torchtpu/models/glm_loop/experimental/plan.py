@@ -44,10 +44,13 @@ class GlmLoopPlan:
     share_gather_kv: bool
     use_slot_gkv: bool
     compact_swa128: bool
-    compact_swa_inline_prior: bool
     moe_exchange: str
+    moe_exchange_target: str
     paired_moe_fold_shared_experts: bool
-    pp4_handoff_depth: int
+
+    @property
+    def moe_exchange_module(self) -> str:
+        return self.moe_exchange_target.partition(":")[0]
 
     def backbone_cls(self) -> type[Any]:
         module_name, _, attr = self.backbone_target.partition(":")
@@ -131,10 +134,9 @@ def resolve_glm_loop_plan(vllm_config: Any) -> GlmLoopPlan:
         share_gather_kv=bool(feats["share_gather_kv"]),
         use_slot_gkv=bool(feats["use_slot_gkv"]),
         compact_swa128=bool(feats["compact_swa128"]),
-        compact_swa_inline_prior=bool(feats["compact_swa_inline_prior"]),
         moe_exchange=str(feats["moe_exchange"]),
+        moe_exchange_target=str(feats["moe_exchange_target"]),
         paired_moe_fold_shared_experts=bool(feats["paired_moe_fold_shared_experts"]),
-        pp4_handoff_depth=int(feats["pp4_handoff_depth"]),
     )
 
 

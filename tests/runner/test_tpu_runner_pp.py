@@ -1039,6 +1039,7 @@ class TestGlmLoopPingPongLockstep:
             "vllm_torchtpu.core.pp_chunk_scheduler.uses_dynamic_chunks",
             lambda _cfg: False,
         )
+        monkeypatch.setattr(envs, "TPU_GLM_LOOP_SHARE_GATHER_KV", True)
         monkeypatch.setattr(envs, "TPU_PP_HANDOFF_DEPTH", 2)
 
         outer_runner = make_stage_runner(0)  # PP0 or PP3
@@ -1054,10 +1055,8 @@ class TestGlmLoopPingPongLockstep:
         mid_depth1 = TPUModelRunner.pp_handoff_hbm_reserve_bytes(middle_runner)
         assert mid_depth1 - base_depth1 == expected_gkv_depth2 // 2
 
-        disabled_runner = make_stage_runner(14, enabled=False)
-        assert (
-            TPUModelRunner.pp_handoff_hbm_reserve_bytes(disabled_runner) == base_depth1
-        )
+        monkeypatch.setattr(envs, "TPU_GLM_LOOP_SHARE_GATHER_KV", False)
+        assert TPUModelRunner.pp_handoff_hbm_reserve_bytes(middle_runner) == base_depth1
 
     def test_dp_num_tokens_across_dp_registers_persistent_cached_host_counts(self):
         from vllm_torchtpu.layers.core.attention_metadata import (

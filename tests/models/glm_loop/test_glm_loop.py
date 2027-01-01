@@ -1299,16 +1299,24 @@ def test_tpu_glm_loop_config_validation(monkeypatch: pytest.MonkeyPatch) -> None
         pp: int = 1,
         pcp: int = 1,
         spec_method: str | None = None,
+        additional: dict | None = None,
+        cache_config: object = None,
     ) -> SimpleNamespace:
         return SimpleNamespace(
             model_config=SimpleNamespace(
-                hf_text_config=SimpleNamespace(loop_swa_window=window)
+                hf_text_config=SimpleNamespace(
+                    loop_swa_window=window,
+                    kv_lora_rank=512,
+                    qk_rope_head_dim=64,
+                )
             ),
             parallel_config=SimpleNamespace(
                 pipeline_parallel_size=pp,
                 prefill_context_parallel_size=pcp,
+                decode_context_parallel_size=1,
             ),
-            additional_config={},
+            additional_config=additional or {},
+            cache_config=cache_config,
             speculative_config=(
                 None if spec_method is None else SimpleNamespace(method=spec_method)
             ),
@@ -1327,6 +1335,17 @@ def test_tpu_glm_loop_config_validation(monkeypatch: pytest.MonkeyPatch) -> None
         TPUGlmLoopConfig.verify_and_update_config(_make_cfg(pcp=2))
     with pytest.raises(ValueError, match="speculative method 'mtp'"):
         TPUGlmLoopConfig.verify_and_update_config(_make_cfg(spec_method="eagle3"))
+
+    # Baseline (generic) backbone rejects unified sparse MLA KV cache.
+    monkeypatch.setattr(envs, "TPU_SPARSE_MLA_UNIFIED_CACHE", True)
+    with pytest.raises(NotImplementedError, match="split-bank MLA"):
+        TPUGlmLoopConfig.verify_and_update_config(
+            _make_cfg(cache_config=SimpleNamespace(block_size=1024, cache_dtype="fp8"))
+        )
+    monkeypatch.setattr(envs, "TPU_SPARSE_MLA_UNIFIED_CACHE", False)
+    TPUGlmLoopConfig.verify_and_update_config(
+        _make_cfg(cache_config=SimpleNamespace(block_size=1024, cache_dtype="fp8"))
+    )
 
     monkeypatch.setattr(envs, "TPU_MOE_SEQUENCE_PARALLEL", True)
     with pytest.raises(ValueError, match="TPU_MOE_SEQUENCE_PARALLEL"):

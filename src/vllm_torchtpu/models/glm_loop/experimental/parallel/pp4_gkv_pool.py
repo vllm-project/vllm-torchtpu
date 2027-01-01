@@ -20,6 +20,7 @@ from typing import Any
 
 import torch
 
+import vllm_torchtpu.envs as envs  # experimental-env-read: GKV sharing toggle
 from vllm_torchtpu.kernels.mla.kv_cache_utils import KVCacheType
 from vllm_torchtpu.layers.adapter.attention import PallasMLAttentionBackend
 from vllm_torchtpu.models.glm_loop.experimental.adapter.mla_common import (
@@ -71,7 +72,9 @@ class GlmLoopPP4GkvPool:
 
     @property
     def enabled(self) -> bool:
-        return self._enabled
+        return self._enabled and bool(
+            envs.TPU_GLM_LOOP_SHARE_GATHER_KV  # experimental-env-read: GKV toggle
+        )
 
     def reserve_bytes(
         self,
@@ -83,7 +86,7 @@ class GlmLoopPP4GkvPool:
         cache_dtype: str,
     ) -> int:
         """Exact HBM bytes reserved for ``depth`` persistent ping-pong slots."""
-        if not (self._enabled and self._source_mlas and depth > 0 and max_tokens > 0):
+        if not (self.enabled and self._source_mlas and depth > 0 and max_tokens > 0):
             return 0
         if not PallasMLAttentionBackend.use_unified_sparse_kv_cache(
             block_size, head_size, cache_dtype
@@ -98,7 +101,7 @@ class GlmLoopPP4GkvPool:
         self, max_tokens: int
     ) -> tuple[int, int, int, int, torch.dtype] | None:
         """Return ``(num_layers, num_chunks, chunk_cap, topk, cache_dtype)`` or None."""
-        if not (self._enabled and self._source_mlas):
+        if not (self.enabled and self._source_mlas):
             return None
         topk = self._index_topk
         if max_tokens <= 0 or topk % (GATHERED_KV_SLOTS * 4) != 0:

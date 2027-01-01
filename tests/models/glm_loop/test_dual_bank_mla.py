@@ -937,10 +937,23 @@ def test_dual_bank_mla_process_weights_and_dcp2_forward(
         [] if use_qrep else (["fused"] if fused_gather else ["separate", "separate"])
     )
     assert gather_calls == expected_gather
+    if use_qrep:
+        expected_ql = torch.bmm(
+            q_rep[0].transpose(0, 1), bound.W_UK_T_dcp_qrep
+        ).transpose(0, 1)
+        expected_qpe = q_rep[1]
+    else:
+        local_ql = torch.bmm(q_local[0].transpose(0, 1), bound.W_UK_T).transpose(0, 1)
+        expected_ql = local_ql.repeat(1, 2, 1)
+        expected_qpe = q_local[1].repeat(1, 2, 1)
     assert prefix_seen[0][0] is src_nope and prefix_seen[0][1] is src_rope
+    torch.testing.assert_close(prefix_seen[0][2], expected_ql)
+    torch.testing.assert_close(prefix_seen[0][3], expected_qpe)
     assert prefix_seen[0][4] is topk_in
     assert prefix_seen[0][5] is src_meta.block_tables
     assert window_seen[0][0] is win_nope and window_seen[0][1] is win_rope
+    torch.testing.assert_close(window_seen[0][2], expected_ql)
+    torch.testing.assert_close(window_seen[0][3], expected_qpe)
     assert window_seen[0][4] is kv_c_in and window_seen[0][5] is k_pe_in
     assert window_seen[0][7] is win_meta.block_tables
     torch.testing.assert_close(win_nope, updated_nope)

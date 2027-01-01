@@ -53,11 +53,9 @@ DEFAULTS: dict[str, Any] = {
     "share_gather_kv": False,
     "use_slot_gkv": False,
     "compact_swa128": False,
-    "compact_swa_inline_prior": False,
     "moe_exchange": "off",
     "moe_exchange_target": "",
     "paired_moe_fold_shared_experts": False,
-    "pp4_handoff_depth": 1,
 }
 
 VARIANTS: dict[str, dict[str, Variant]] = {
@@ -76,7 +74,6 @@ VARIANTS: dict[str, dict[str, Variant]] = {
                     "modeling_prefill_pp4:GlmLoopPrefillPP4Model"
                 ),
                 "compact_swa128": True,
-                "compact_swa_inline_prior": True,
             },
             eligible=_is_pp4,
         ),
@@ -127,9 +124,5 @@ VARIANTS: dict[str, dict[str, Variant]] = {
                 "paired_moe_fold_shared_experts": True,
             },
         ),
-    },
-    "pp4_handoff": {
-        "depth1": Variant(features={"pp4_handoff_depth": 1}),
-        "depth2": Variant(features={"pp4_handoff_depth": 2}),
     },
 }

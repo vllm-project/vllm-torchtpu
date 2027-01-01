@@ -22,11 +22,9 @@ from vllm.config.compilation import CompilationMode
 from vllm.sequence import IntermediateTensors
 
 from scripts.glm54_bench.prepare import build_config
+from vllm_torchtpu.models.glm_loop.config import GlmLoopTextConfig
+from vllm_torchtpu.models.glm_loop.entry import TPUGlmLoopConfig
 from vllm_torchtpu.models.vllm.glm_loop import model
-from vllm_torchtpu.models.vllm.glm_loop.config import (
-    GlmLoopTextConfig,
-    TPUGlmLoopConfig,
-)
 from vllm_torchtpu.models.vllm.glm_loop.layout import expand_glm_loop_config
 
 

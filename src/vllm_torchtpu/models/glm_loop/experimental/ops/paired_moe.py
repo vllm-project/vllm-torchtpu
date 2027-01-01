@@ -92,6 +92,9 @@ def paired_ep_moe(
             None,
             weights,
             ids,
+            # An axis_index outside Pallas becomes a partition-id that the
+            # TorchTPU bridge cannot recompile. Consume the same rank-local
+            # expert offset as the stock op.
             experts_start=experts_start.reshape(()),
             topk=8,
             activation="silu",
@@ -106,6 +109,9 @@ def paired_ep_moe(
             else None
         )
         if shared is not None:
+            # Anchor shared expert completion before paired_reduce_scatter so
+            # XLA schedules gate_up + silu + down_proj inside the SparseCore
+            # combine wait instead of sinking down_proj after the RS barrier.
             raw_f32, mask, shared = lax.optimization_barrier((raw_f32, mask, shared))
         routed = paired_reduce_scatter_f32_masked(raw_f32, mask, axis_name=axis_name)
     else:

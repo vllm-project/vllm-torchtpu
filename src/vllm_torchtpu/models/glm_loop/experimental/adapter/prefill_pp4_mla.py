@@ -13,8 +13,18 @@
 # limitations under the License.
 """Folded PP4 Prefill Cycle-0 and Cycle-1 MLA adapters with explicit GKV slots.
 
-Zero ``layer.__dict__`` side-channel mutations, zero DCP/Decode branches, and
-all custom ops namespaced under ``pallas::glm_loop_*``.
+Provenance: model-owned specializations extracted at commit ``b9816568b5`` from:
+* ``src/vllm_torchtpu/layers/adapter/attention.py``
+  (``_build_sparse_mla_export_gathered_into_slot_op``,
+  ``_build_sparse_mla_gathered_slot_prefix_lse_op``, and
+  ``_build_sparse_mla_prefix_read_lse_op``). Changes from source: namespaced
+  under ``pallas::glm_loop_pp4_*``, ``preserve_q=True`` (PP4 Prefill always runs
+  at ``dcp_size=1``), and Bank-A prefix ops read ``k_scale`` from ``source_mla``.
+* ``src/vllm_torchtpu/layers/adapter/custom_ops/mla_attention_op.py``
+  (``VllmTPUMultiHeadLatentAttentionWrapper.forward``). Changes from source:
+  threads ``gkv_slot: GkvSlotHandle | None`` explicitly into ``mla_attn`` with
+  zero ``layer.__dict__`` side-channel mutations, and omits kimi/llama4/DCP-qrep
+  and ``prefill_group`` branches unused on PP4 Prefill.
 """
 
 from dataclasses import dataclass

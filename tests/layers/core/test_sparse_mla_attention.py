@@ -770,10 +770,28 @@ class SparseMlaAttentionTest(parameterized.TestCase):
             chunk_cap=128,
             num_heads=64,
             topk=2048,
+            ops_source="attention_interface",
+        ),
+        dict(
+            testcase_name="glm_prefill_t1024_sring_experimental_gkv_slots",
+            num_tokens=1024,
+            max_tokens=1024,
+            num_slot_chunks=8,
+            chunk_cap=128,
+            num_heads=64,
+            topk=2048,
+            ops_source="gkv_slots",
         ),
     )
     def test_unified_gathered_kv_persistent_slot_matches_prefix_read_dcp1(
-        self, num_tokens, max_tokens, num_slot_chunks, chunk_cap, num_heads, topk
+        self,
+        num_tokens,
+        max_tokens,
+        num_slot_chunks,
+        chunk_cap,
+        num_heads,
+        topk,
+        ops_source="attention_interface",
     ):
         """Multi-layer in-place persistent slot gather + read matches reference
         for both T=16 (emit_pipeline) and T=1024 (sring) without layer clobber."""
@@ -895,13 +913,19 @@ class SparseMlaAttentionTest(parameterized.TestCase):
                 skip_kv_update=True,
                 return_lse=True,
             )
+            if ops_source == "gkv_slots":
+                from vllm_torchtpu.models.glm_loop.experimental.ops import (
+                    gkv_slots as slot_ops,
+                )
+            else:
+                slot_ops = attention_interface
             (
                 got_cache,
                 got_out0,
                 slot_nope,
                 slot_rope,
                 slot_lens,
-            ) = attention_interface.sparse_mla_attention_unified_into_slot(
+            ) = slot_ops.sparse_mla_attention_unified_into_slot(
                 ql_nope_0,
                 q_pe_0,
                 kv_c_fp8,
@@ -937,7 +961,13 @@ class SparseMlaAttentionTest(parameterized.TestCase):
         for layer_idx in range(num_layers):
             ql_nope_1, q_pe_1 = layer_q1[layer_idx]
             ref_out1, ref_lse1 = refs[layer_idx]
-            got_out1, got_lse1 = attention_interface.sparse_mla_from_gathered_kv_slot(
+            if ops_source == "gkv_slots":
+                from vllm_torchtpu.models.glm_loop.experimental.ops import (
+                    gkv_slots as slot_ops,
+                )
+            else:
+                slot_ops = attention_interface
+            got_out1, got_lse1 = slot_ops.sparse_mla_from_gathered_kv_slot(
                 ql_nope_1,
                 q_pe_1,
                 slot_nope,
@@ -951,6 +981,7 @@ class SparseMlaAttentionTest(parameterized.TestCase):
                 sm_scale=self.sm_scale,
                 k_scale=self.k_scale,
                 tune_glm52=True,
+                preserve_q=True,
             )
             np.testing.assert_allclose(
                 np.asarray(got_out1, np.float32)[: active_tokens - 1],

@@ -21,9 +21,6 @@ lazily on first use.
 from typing import Any
 
 _ARCHITECTURES = frozenset({"GlmLoopForCausalLM", "GlmLoopForConditionalGeneration"})
-_MOE_EXCHANGE_MODULE = (
-    "vllm_torchtpu.models.glm_loop.experimental.parallel.moe_exchange"
-)
 
 
 def _setup_runner(vllm_config: Any) -> None:
@@ -38,34 +35,22 @@ def _make_hooks(runner: Any) -> Any:
     return hooks.make_hooks(runner)
 
 
-def _requested_profile(vllm_config: Any) -> str | None:
-    additional = getattr(vllm_config, "additional_config", None)
-    plan = additional.get("model_plan") if isinstance(additional, dict) else None
-    if isinstance(plan, dict):
-        profile = plan.get("profile")
-        if isinstance(profile, str) and profile:
-            return profile
-    return None
-
-
 def shared_features(vllm_config: Any) -> dict[str, Any]:
-    """Turn on GLM-Loop's FP8 MoE exchange module for Folded PP4 Prefill.
+    """Turn on GLM-Loop's FP8 MoE exchange module when the resolved plan selects it.
 
-    Reads only process-invariant ``vllm_config`` fields (never environment
-    variables or experimental imports). Returns ``{}`` for every unrelated
-    model and for non-PP4 configs.
+    Reads only process-invariant ``vllm_config`` fields via ``experimental.plan``.
+    Returns ``{}`` for every unrelated model and for profiles whose
+    ``moe_exchange`` slot is ``"off"``.
     """
     model_config = getattr(vllm_config, "model_config", None)
     architectures = getattr(model_config, "architectures", None) or ()
     if _ARCHITECTURES.isdisjoint(architectures):
         return {}
-    profile = _requested_profile(vllm_config)
-    if profile == "baseline":
-        return {}
-    parallel = getattr(vllm_config, "parallel_config", None)
-    pp_size = getattr(parallel, "pipeline_parallel_size", 1)
-    if profile == "prefill-pp4-dp4" or (profile is None and pp_size == 4):
-        return {"moe_exchange_module": _MOE_EXCHANGE_MODULE}
+    from .experimental import plan
+
+    resolved = plan.resolve_glm_loop_plan(vllm_config)
+    if resolved.moe_exchange_module:
+        return {"moe_exchange_module": resolved.moe_exchange_module}
     return {}
 
 

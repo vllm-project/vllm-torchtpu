@@ -41,9 +41,12 @@ from vllm_torchtpu.layers.adapter.attention import (
 from vllm_torchtpu.layers.adapter.cp_mla_attention import (
     all_gather_heads,
     all_gather_q_nope_pe_heads,
+    merge_attn_lse_pair,
     merge_lse_partials_scatter_heads,
+    merge_rank0_window_lse,
 )
 from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import VllmTPUMLAAttention
+from vllm_torchtpu.layers.core.turboquant import is_turboquant_kv_cache_dtype
 from vllm_torchtpu.models.glm_loop.ops.dual_bank_mla import (
     dual_bank_prefix_read_lse,
     dual_bank_window_lse,
@@ -72,63 +75,6 @@ _DUAL_BANK_PREFIX_DCP_OUTPUT_PARTITION_SPECS = (
     P(DCP_AXIS_NAME),
     P(DCP_AXIS_NAME),
 )
-
-
-def merge_attn_lse_pair(
-    out_a: torch.Tensor,
-    lse_a: torch.Tensor,
-    out_b: torch.Tensor,
-    lse_b: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Numerically stable log-sum-exp merge of two attention banks."""
-    la = lse_a.to(torch.float32)
-    lb = lse_b.to(torch.float32)
-    finite_a = torch.isfinite(la)
-    finite_b = torch.isfinite(lb)
-    neg_inf = torch.full_like(la, float("-inf"))
-    safe_la = torch.where(finite_a, la, neg_inf)
-    safe_lb = torch.where(finite_b, lb, neg_inf)
-    shift = torch.maximum(safe_la, safe_lb)
-    valid = torch.isfinite(shift)
-    safe_shift = torch.where(valid, shift, torch.zeros_like(shift))
-
-    ea = torch.where(finite_a, torch.exp(safe_la - safe_shift), torch.zeros_like(la))
-    eb = torch.where(finite_b, torch.exp(safe_lb - safe_shift), torch.zeros_like(lb))
-    denom = ea + eb
-    safe_denom = torch.where(denom > 0, denom, torch.ones_like(denom))
-
-    wa = (ea / safe_denom).unsqueeze(-1)
-    wb = (eb / safe_denom).unsqueeze(-1)
-    clean_a = torch.where(
-        finite_a.unsqueeze(-1),
-        out_a.to(torch.float32),
-        torch.zeros_like(out_a, dtype=torch.float32),
-    )
-    clean_b = torch.where(
-        finite_b.unsqueeze(-1),
-        out_b.to(torch.float32),
-        torch.zeros_like(out_b, dtype=torch.float32),
-    )
-    merged = (wa * clean_a + wb * clean_b).to(out_a.dtype)
-    merged_lse = torch.where(valid, safe_shift + torch.log(safe_denom), neg_inf)
-    return merged, merged_lse
-
-
-def merge_rank0_window_lse(
-    dcp_rank: int | torch.Tensor,
-    prefix_out: torch.Tensor,
-    prefix_lse: torch.Tensor,
-    window_out: torch.Tensor,
-    window_lse: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Merge the replicated window bank on DCP rank 0 before cross-rank combine."""
-    if isinstance(dcp_rank, torch.Tensor):
-        neg_inf = torch.full_like(window_lse, float("-inf"))
-        eff_window_lse = torch.where(dcp_rank, window_lse, neg_inf)
-        return merge_attn_lse_pair(prefix_out, prefix_lse, window_out, eff_window_lse)
-    if dcp_rank != 0:
-        return prefix_out, prefix_lse
-    return merge_attn_lse_pair(prefix_out, prefix_lse, window_out, window_lse)
 
 
 @dataclass(frozen=True)
@@ -195,6 +141,9 @@ class GlmLoopDualBankMLAAttention(VllmTPUMLAAttention):
         else:
             mesh = vllm_context.mesh
 
+        topk_cap = envs.TPU_DCP_MLA_TOPK_CAP if dcp_size > 1 else None
+        topk_cap_chunk = envs.TPU_DCP_MLA_TOPK_CAP_CHUNK
+
         def core(
             kv_cache_nope: jax.Array,
             kv_cache_rope: jax.Array,
@@ -225,6 +174,8 @@ class GlmLoopDualBankMLAAttention(VllmTPUMLAAttention):
                 k_scale=k_scale,
                 sparsecore_gather_ring=gather_ring,
                 dcp_size=dcp_size,
+                topk_cap=topk_cap,
+                topk_cap_chunk=topk_cap_chunk,
             )
 
         suffix = "dcp" if dcp_size > 1 else "single"
@@ -319,16 +270,9 @@ class GlmLoopDualBankMLAAttention(VllmTPUMLAAttention):
         if getattr(self, "_tpu_mla_weights_processed", False):
             return
         source_mla = self.source_mla
-        is_tq = getattr(PallasMLAttentionBackendImpl, "_is_turboquant", None)
-        has_tq = (
-            (is_tq(self) or is_tq(source_mla))
-            if callable(is_tq)
-            else any(
-                "turboquant" in str(getattr(lyr, "kv_cache_dtype", "")).lower()
-                for lyr in (self, source_mla)
-            )
-        )
-        if has_tq:
+        if is_turboquant_kv_cache_dtype(
+            getattr(self, "kv_cache_dtype", None)
+        ) or is_turboquant_kv_cache_dtype(getattr(source_mla, "kv_cache_dtype", None)):
             raise NotImplementedError(
                 "GlmLoopDualBankMLAAttention does not support TurboQuant KV caches yet."
             )

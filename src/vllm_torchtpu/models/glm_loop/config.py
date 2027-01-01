@@ -417,7 +417,55 @@ def verify_and_update_config_impl(vllm_config: VllmConfig) -> None:
     # Validate optional model_plan eagerly in the engine config process.
     from vllm_torchtpu.models.glm_loop.experimental import plan as glm_plan
 
-    glm_plan.validate_config_plan(vllm_config)
+    resolved_plan = glm_plan.validate_config_plan(vllm_config)
+    backbone = resolved_plan.slots["backbone"]
+    if (
+        vllm_config.parallel_config.pipeline_parallel_size != 1
+        and backbone != "prefill_pp4"
+    ):
+        raise NotImplementedError(
+            f"GLM-Loop profile {resolved_plan.profile!r} resolves backbone "
+            f"{backbone!r}, which does not support pipeline_parallel_size="
+            f"{vllm_config.parallel_config.pipeline_parallel_size}; use "
+            "'prefill-pp4-dp4'."
+        )
+    if backbone == "prefill_pp4" and not envs.TPU_SPARSE_MLA_UNIFIED_CACHE:
+        raise NotImplementedError(
+            "GLM Loop PP4 requires unified sparse MLA KV cache "
+            "(TPU_SPARSE_MLA_UNIFIED_CACHE=1)."
+        )
+    cache_cfg = getattr(vllm_config, "cache_config", None)
+    if cache_cfg is not None:
+        from vllm_torchtpu.layers.adapter.attention import PallasMLAttentionBackend
+
+        block_size = getattr(cache_cfg, "block_size", None)
+        cache_dtype = getattr(cache_cfg, "cache_dtype", None)
+        kv_lora_rank = getattr(hf_config, "kv_lora_rank", None)
+        qk_rope_head_dim = getattr(hf_config, "qk_rope_head_dim", None)
+        if (
+            block_size is not None
+            and cache_dtype is not None
+            and kv_lora_rank is not None
+            and qk_rope_head_dim is not None
+        ):
+            use_unified = PallasMLAttentionBackend.use_unified_sparse_kv_cache(
+                int(block_size),
+                int(kv_lora_rank) + int(qk_rope_head_dim),
+                cache_dtype,
+            )
+            if backbone == "prefill_pp4" and not use_unified:
+                raise NotImplementedError(
+                    "GLM Loop PP4 requires unified sparse MLA KV cache "
+                    "(TPU_SPARSE_MLA_UNIFIED_CACHE=1 with sparsecore layouts "
+                    "and unified-compatible block_size/cache_dtype)."
+                )
+            if backbone == "generic" and use_unified:
+                raise NotImplementedError(
+                    "GLM-Loop 'baseline' generic backbone uses split-bank MLA "
+                    "caches and does not support TPU_SPARSE_MLA_UNIFIED_CACHE=1 "
+                    "yet; set TPU_SPARSE_MLA_UNIFIED_CACHE=0 or select a "
+                    "unified-cache profile."
+                )
 
 
 def _register_hf_configs() -> None:

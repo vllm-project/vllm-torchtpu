@@ -635,3 +635,280 @@ def test_fp8_moe_exchange_module_seam_dispatch() -> None:
     )
     assert out is expected
     assert calls == ["prepare_logits", "forward:silu"]
+
+
+def test_fp8_offer_moe_exchange_weight_load_arming(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_offer_moe_exchange imports moe_exchange_module, calls offer_fp8 and
+    prebuild, and respects offer=False, empty feature, and collective guards."""
+    import sys
+    import types
+
+    from vllm_torchtpu import envs
+
+    calls: list[str] = []
+    accept = {"value": True}
+    fake_mod = types.ModuleType("_fake_glm_moe_exchange")
+
+    def _offer_fp8(layer, method, *, activation):
+        calls.append(f"offer:{activation}")
+        return accept["value"]
+
+    def _prebuild(layer, method, *, activation):
+        calls.append(f"prebuild:{activation}")
+
+    fake_mod.offer_fp8 = _offer_fp8  # type: ignore[attr-defined]
+    fake_mod.prebuild = _prebuild  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "_fake_glm_moe_exchange", fake_mod)
+    monkeypatch.setattr(envs, "TPU_MOE_FP8_ALL_GATHER", False)
+
+    def _fresh_method() -> VllmFp8MoEMethodTPU:
+        m = object.__new__(VllmFp8MoEMethodTPU)
+        m._tpu_topk_weights_float32 = False
+        m._moe_exchange_module = None
+        return m
+
+    try:
+        # 1. Active feature + offer_fp8 True -> prebuild runs and module is stored.
+        model_features._current = model_features.SharedFeatures(
+            moe_exchange_module="_fake_glm_moe_exchange"
+        )
+        m1 = _fresh_method()
+        m1._offer_moe_exchange(MagicMock(), "silu")
+        assert m1._moe_exchange_module is fake_mod
+        assert calls == ["offer:silu", "prebuild:silu"]
+
+        # 2. offer_fp8 False -> prebuild skipped, _moe_exchange_module stays None.
+        calls.clear()
+        accept["value"] = False
+        m2 = _fresh_method()
+        m2._offer_moe_exchange(MagicMock(), "silu")
+        assert m2._moe_exchange_module is None
+        assert calls == ["offer:silu"]
+
+        # 3. Empty feature -> nothing imported or armed.
+        calls.clear()
+        accept["value"] = True
+        model_features._current = model_features.SharedFeatures()
+        m3 = _fresh_method()
+        m3._offer_moe_exchange(MagicMock(), "silu")
+        assert m3._moe_exchange_module is None
+        assert calls == []
+
+        # 4. TPU_MOE_FP8_ALL_GATHER=True (moe_owns_collectives) -> declined.
+        model_features._current = model_features.SharedFeatures(
+            moe_exchange_module="_fake_glm_moe_exchange"
+        )
+        monkeypatch.setattr(envs, "TPU_MOE_FP8_ALL_GATHER", True)
+        m4 = _fresh_method()
+        m4._offer_moe_exchange(MagicMock(), "silu")
+        assert m4._moe_exchange_module is None
+        assert calls == []
+    finally:
+        model_features.reset()
+
+
+def test_pp4_config_rejects_non_pp4_plan_and_non_unified_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PP4 refuses non-prefill_pp4 plans and non-unified sparse MLA KV caches."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.models.glm_loop.config import GlmLoopTextConfig
+    from vllm_torchtpu.models.glm_loop.entry import TPUGlmLoopConfig
+    from vllm_torchtpu.models.glm_loop.layout import expand_glm_loop_config
+
+    monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "4,4,8,2")
+    monkeypatch.setenv("TPU_PP_HANDOFF_DEPTH", "2")
+    monkeypatch.setenv("TPU_PARALLEL_PRECOMPILE", "0")
+    monkeypatch.setenv("TPU_PRECOMPILE_PEER_REPLAY", "0")
+    monkeypatch.setenv("TPU_MOE_SEQUENCE_PARALLEL", "0")
+    monkeypatch.setattr(envs, "TPU_SPARSE_MLA_UNIFIED_CACHE", True)
+
+    def _pp4_cfg(*, additional=None, cache_dtype="fp8"):
+        hf = GlmLoopTextConfig(**build_config())
+        expand_glm_loop_config(hf)
+        return SimpleNamespace(
+            additional_config=additional or {},
+            model_config=SimpleNamespace(hf_text_config=hf),
+            load_config=SimpleNamespace(load_format="dummy"),
+            cache_config=SimpleNamespace(block_size=1024, cache_dtype=cache_dtype),
+            parallel_config=SimpleNamespace(
+                pipeline_parallel_size=4,
+                tensor_parallel_size=1,
+                data_parallel_size=2,
+                data_parallel_size_local=2,
+                enable_expert_parallel=True,
+                decode_context_parallel_size=1,
+                prefill_context_parallel_size=1,
+                nnodes=1,
+            ),
+            scheduler_config=SimpleNamespace(
+                max_num_batched_tokens=1024,
+                enable_chunked_prefill=True,
+                async_scheduling=False,
+            ),
+            speculative_config=None,
+            kv_transfer_config=None,
+        )
+
+    TPUGlmLoopConfig.verify_and_update_config(_pp4_cfg())
+    with pytest.raises(NotImplementedError, match="baseline"):
+        TPUGlmLoopConfig.verify_and_update_config(
+            _pp4_cfg(additional={"model_plan": {"profile": "baseline"}})
+        )
+    with pytest.raises(NotImplementedError, match="decode-dcp2-dp16-mtp5"):
+        TPUGlmLoopConfig.verify_and_update_config(
+            _pp4_cfg(additional={"model_plan": {"profile": "decode-dcp2-dp16-mtp5"}})
+        )
+    monkeypatch.setattr(envs, "TPU_SPARSE_MLA_UNIFIED_CACHE", False)
+    with pytest.raises(NotImplementedError, match="unified sparse MLA"):
+        TPUGlmLoopConfig.verify_and_update_config(_pp4_cfg())
+
+
+@torch.no_grad()
+def test_prefill_pp4_forward_with_exchange_depth1_and_warmup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """forward_with_exchange matches GlmLoopGenericModel (depth-1) and handles
+    loop_exchange=None warmup on both PP1 and PP2."""
+    build, _ = _make_pp4_v2_stage_builder(monkeypatch, full=False)
+    pos = torch.arange(8)
+    x = torch.arange(32).reshape(8, 4).float() / 10
+    expected = build(0, 1)(None, pos, inputs_embeds=x)
+
+    s0, s1, s2, s3 = build(0), build(1), build(2), build(3)
+    in_s1 = s0(None, pos, inputs_embeds=x)
+
+    # Standalone warmup / profile path (loop_exchange=None) executes both phases.
+    w1 = s1(None, pos, in_s1)
+    assert isinstance(w1, IntermediateTensors)
+    assert {"hidden_states", "residual", "cycle_input", "beta"} <= set(w1.tensors)
+    s2.model.topk_indices_buffer.fill_(-1)
+    w2 = s2(None, pos, in_s1)
+    assert isinstance(w2, IntermediateTensors)
+    assert set(w2.tensors) == {"hidden_states", "residual"}
+
+    # Full depth-1 round trip with explicit loop_exchange callbacks matches PP1.
+    sent: dict[str, IntermediateTensors] = {}
+
+    def exchange1(out: IntermediateTensors) -> IntermediateTensors:
+        btopk = out["boundary_topk"]
+        s2.model.topk_indices_buffer[:8].copy_(btopk)
+        sent["in_s2"] = _pack(_sum(out))
+        sent["out_s2_p0"] = s2.model(None, pos, sent["in_s2"])
+        return _pack(_sum(sent["out_s2_p0"]), out)
+
+    repeat = s1(None, pos, in_s1, loop_exchange=exchange1)
+
+    def exchange2(out: IntermediateTensors) -> IntermediateTensors:
+        torch.testing.assert_close(_sum(out), _sum(sent["out_s2_p0"]))
+        return _pack(_sum(repeat), repeat)
+
+    final = s2(None, pos, sent["in_s2"], loop_exchange=exchange2)
+    assert set(final.tensors) == {"hidden_states", "residual"}
+    torch.testing.assert_close(s3(None, pos, final), expected)
+
+
+@pytest.mark.parametrize("mode", ["slot", "fallback_distinct", "fallback_shared"])
+@torch.no_grad()
+def test_prefill_pp4_mla_adapters_forward_slot_and_fallbacks(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """PrefillPP4Cycle0MLAAttention and PrefillPP4Cycle1MLAAttention execute
+    export/prefix/window ops in the right order and copy_ into the window cache."""
+    from vllm_torchtpu.models.glm_loop.experimental.adapter import (
+        prefill_pp4_mla as mla_mod,
+    )
+
+    T, H, qk_nope_dim, rope_dim, lkv_dim, v_dim = 4, 2, 4, 2, 6, 5
+    calls: list[str] = []
+
+    def _make_stub_core(name: str) -> VllmTPUMLAAttention:
+        core = object.__new__(VllmTPUMLAAttention)
+        nn.Module.__init__(core)
+        core.layer_name = name
+        core.num_heads = H
+        core.kv_lora_rank = lkv_dim
+        core.qk_rope_head_dim = rope_dim
+        core.v_head_dim = v_dim
+        core.W_UK_T = torch.randn(H, qk_nope_dim, lkv_dim)
+        core.W_UV = torch.randn(H, lkv_dim, v_dim)
+        core.impl = SimpleNamespace(
+            _quantized_kv_latents=lambda _s, kv_c, k_pe: (kv_c, k_pe)
+        )
+        return core
+
+    c0 = PrefillPP4Cycle0MLAAttention.bind(
+        _make_stub_core("layers.0.mla"), slot_layer_idx=0
+    )
+    c1 = PrefillPP4Cycle1MLAAttention.bind(
+        _make_stub_core("layers.1.mla"),
+        source_mla=c0,
+        window_size=128,
+        swa_kv_cache=True,
+        slot_layer_idx=0,
+    )
+
+    src_cache = torch.zeros(2, 4)
+    win_cache = src_cache if mode == "fallback_shared" else torch.zeros(2, 4)
+    updated_win = torch.full_like(win_cache, 7.0)
+    meta = SimpleNamespace(
+        seq_lens=torch.tensor([4]),
+        block_tables=torch.tensor([[0]]),
+        query_start_loc=torch.tensor([0, 4]),
+        request_distribution=torch.tensor([0, 1, 1]),
+    )
+    contexts = {
+        c0.layer_name: (meta, None, (src_cache,), None),
+        c1.layer_name: (meta, None, (win_cache,), None),
+    }
+    monkeypatch.setattr(mla_mod, "get_attention_context", lambda n: contexts[n])
+
+    latent_out = torch.randn(T, H, lkv_dim)
+    lse = torch.zeros(T, H)
+    c0._pp4_export_slot_ops[1] = lambda *_a: (calls.append("c0_export"), latent_out)[1]
+    c1._pp4_prefix_slot_ops[1] = lambda *_a: (
+        calls.append("c1_prefix_slot"),
+        (latent_out, lse),
+    )[1]
+    c1._pp4_prefix_read_lse_op = lambda *_a: (
+        calls.append("c1_prefix_read"),
+        (latent_out, lse),
+    )[1]
+    c1._pp4_window_prior_op = lambda *_a: (
+        calls.append("c1_win_prior"),
+        (updated_win, latent_out),
+    )[1]
+    c1._pp4_window_lse_op = lambda *_a: (
+        calls.append("c1_win_lse"),
+        (updated_win, latent_out, lse),
+    )[1]
+
+    q = (torch.randn(T, H, qk_nope_dim), torch.randn(T, H, rope_dim))
+    kv_c = torch.randn(T, lkv_dim)
+    k_pe = torch.randn(T, 1, rope_dim)
+    topk = torch.zeros((T, 4), dtype=torch.int32)
+    slot = (
+        GkvSlotHandle(
+            nope_chunks=(torch.zeros(4, 2, 2),),
+            rope_chunks=(torch.zeros(4, 1, 2),),
+            kv_lens=torch.zeros(1, 4, dtype=torch.int32),
+            chunk_cap=4,
+        )
+        if mode == "slot"
+        else None
+    )
+
+    if mode == "slot":
+        out0 = c0.forward(q, kv_c, k_pe, topk_indices=topk, gkv_slot=slot)
+        assert out0.shape == (T, H * v_dim)
+    out1 = c1.forward(q, kv_c, k_pe, topk_indices=topk, gkv_slot=slot)
+    assert out1.shape == (T, H * v_dim)
+    torch.testing.assert_close(win_cache, updated_win)
+    if mode == "slot":
+        assert calls == ["c0_export", "c1_prefix_slot", "c1_win_prior"]
+    elif mode == "fallback_distinct":
+        assert calls == ["c1_prefix_read", "c1_win_prior"]
+    else:
+        assert calls == ["c1_win_lse", "c1_prefix_read"]

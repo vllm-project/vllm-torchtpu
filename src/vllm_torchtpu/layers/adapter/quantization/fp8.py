@@ -1235,6 +1235,10 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             ROUTING_MOE_OP_ATTR,
             prebuild_routing_moe(layer, activation=activation_str),
         )
+        self._offer_moe_exchange(layer, activation_str)
+
+    def _offer_moe_exchange(self, layer: Any, activation_str: str) -> None:
+        """Offer an FP8 MoE layer to ``SharedFeatures.moe_exchange_module``."""
         exchange_name = model_features.current().moe_exchange_module
         if (
             exchange_name
