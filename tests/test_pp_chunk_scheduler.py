@@ -61,6 +61,9 @@ def _scheduler(
     scheduler = TpuPipelineChunkScheduler.__new__(TpuPipelineChunkScheduler)
     scheduler._lone_prompt = lone_prompt
     scheduler._equal_cost = equal_cost
+    scheduler.cache_aware_window = 0
+    scheduler.cache_aware_threshold = 0.5
+    scheduler._init_warm_first(0.0)
     scheduler._cost = cost
     scheduler._granularity = cost.granularity if cost is not None else granularity
     scheduler._schedule = cost.schedule if cost is not None else schedule
@@ -399,12 +402,17 @@ def _config(pp=8, cls=SCHEDULER_CLS):
     )
 
 
-def test_uses_dynamic_chunks_follows_the_installed_scheduler_class():
+def test_uses_dynamic_chunks_follows_the_installed_scheduler_class(monkeypatch):
+    monkeypatch.setattr(pp_chunk_scheduler.envs, "TPU_PP_LONE_PROMPT_CHUNKS", True)
+    monkeypatch.setattr(pp_chunk_scheduler.envs, "TPU_PP_EQUAL_COST_CHUNKS", True)
     assert uses_dynamic_chunks(_config())
     assert not uses_dynamic_chunks(_config(pp=1))
     assert not uses_dynamic_chunks(_config(cls=None))
     assert not uses_dynamic_chunks(_config(cls="other.Scheduler"))
     assert not uses_dynamic_chunks(None)
+    monkeypatch.setattr(pp_chunk_scheduler.envs, "TPU_PP_LONE_PROMPT_CHUNKS", False)
+    monkeypatch.setattr(pp_chunk_scheduler.envs, "TPU_PP_EQUAL_COST_CHUNKS", False)
+    assert not uses_dynamic_chunks(_config())
 
 
 class _Executor:
@@ -463,6 +471,25 @@ def test_install_chunk_limits_skips_other_schedulers(monkeypatch):
     executor = _Executor([])
     install_chunk_limits_from_workers(object(), executor)
     assert executor.calls == []
+
+
+def test_install_chunk_limits_skips_warm_first_only_scheduler():
+    executor = _Executor([])
+    scheduler = _scheduler(lone_prompt=False, equal_cost=False)
+    install_chunk_limits_from_workers(scheduler, executor)
+    assert executor.calls == []
+    assert scheduler._granularity is None
+    assert scheduler._cost is None
+
+
+def test_install_chunk_limits_profiles_equal_cost_only_scheduler(monkeypatch):
+    monkeypatch.setattr(pp_chunk_scheduler.envs, "TPU_PP_CHUNK_SLACK", 0.1)
+    executor = _Executor([_report(10.0), _report(20.0)])
+    scheduler = _scheduler(lone_prompt=False, equal_cost=True)
+    install_chunk_limits_from_workers(scheduler, executor)
+    assert executor.calls == ["profile_pipeline_chunks"]
+    assert scheduler._cost is not None
+    assert scheduler._granularity == 4096
 
 
 def test_engine_core_patch_installs_after_init_of_subclasses(monkeypatch):

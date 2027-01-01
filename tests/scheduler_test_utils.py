@@ -102,6 +102,8 @@ def _build_real_scheduler(
     policy: str = "fcfs",
     async_scheduling: bool = True,
     speculative_config: SpeculativeConfig | None = None,
+    cache_aware_admission_window: int = 0,
+    cache_aware_admission_threshold: float = 0.5,
 ):
     vllm_config = VllmConfig(
         scheduler_config=SchedulerConfig(
@@ -115,6 +117,8 @@ def _build_real_scheduler(
             watermark=0.0,
             async_scheduling=async_scheduling,
             policy=policy,
+            cache_aware_admission_window=cache_aware_admission_window,
+            cache_aware_admission_threshold=cache_aware_admission_threshold,
         ),
         model_config=model_config,
         cache_config=CacheConfig(
@@ -161,10 +165,16 @@ def _make_real_request(
     hasher,
     seed: int = 0,
     shared_prefix: list[int] | None = None,
+    *,
+    max_tokens: int = 8,
+    arrival_time: float | None = None,
 ) -> Request:
-    params = SamplingParams(max_tokens=8, ignore_eos=True)
+    params = SamplingParams(max_tokens=max_tokens, ignore_eos=True)
     params.update_from_generation_config({}, 2)
     prefix = list(shared_prefix) if shared_prefix is not None else []
     tail_len = num_tokens - len(prefix)
     prompt = prefix + [seed * 100_000 + i for i in range(tail_len)]
-    return Request(request_id, prompt, params, None, block_hasher=hasher)
+    req = Request(request_id, prompt, params, None, block_hasher=hasher)
+    if arrival_time is not None:
+        req.arrival_time = arrival_time
+    return req

@@ -34,29 +34,55 @@ pairs as the batched attention kernel can schedule, which bounds a chunk
 deep in a very long prompt so the kernel never overruns its SMEM. The
 limits arrive after the engine core has built its executor and scheduler;
 until then chunks are cut by token count alone.
+
+When ``--cache-aware-admission-window`` is set (with FCFS and prefix caching
+enabled), ``_reorder_waiting_by_cached_prefix`` orders plain waiting requests
+in the window by fewest uncached prompt tokens aged by wait time
+(``TPU_PP_WARM_FIRST_AGING``) once KV cache usage reaches
+``--cache-aware-admission-threshold``. With
+``additional_config["paw_connector_warmth"]`` enabled, host-tier hits reported
+by an ``ExternalPrefixProbe`` KV connector also count as cached.
 """
 
 import math
+import time
+from itertools import islice
 from typing import Any, cast
 
+from vllm.v1.core.sched.request_queue import SchedulingPolicy
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.request import RequestStatus
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.additional_config_flags import (
+    PAW_CONNECTOR_WARMTH_KEY,
+    additional_config_bool,
+)
 from vllm_torchtpu.core.pp_chunks import StepCostModel, chunk_pairs, step_limit
+from vllm_torchtpu.core.prefix_aware_scheduler import (
+    find_external_prefix_probe,
+    local_prefix_warmth,
+    probe_external_prefix_warmth,
+)
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
 
 SCHEDULER_CLS = "vllm_torchtpu.core.pp_chunk_scheduler.TpuPipelineChunkScheduler"
 
+# Warm-first cache-aware admission: re-probe a request's uncached prompt tokens
+# once its cached lookup is this old, so evictions while waiting are observed.
+_WARM_FIRST_LOOKUP_TTL_S = 10.0
+_WARM_FIRST_LOG_INTERVAL_S = 60.0
+
 
 def uses_dynamic_chunks(vllm_config: Any) -> bool:
-    """Whether this configuration sizes pipeline chunks; the platform
-    installs the scheduler class only when it does."""
+    """Whether this configuration dynamically sizes pipeline chunks."""
     return (
         vllm_config is not None
         and vllm_config.parallel_config.pipeline_parallel_size > 1
         and vllm_config.scheduler_config.scheduler_cls == SCHEDULER_CLS
+        and bool(envs.TPU_PP_LONE_PROMPT_CHUNKS or envs.TPU_PP_EQUAL_COST_CHUNKS)
     )
 
 
@@ -65,10 +91,30 @@ def _prefill_end(request: Any) -> int:
 
 
 class TpuPipelineChunkScheduler(Scheduler):
+    def _prefix_warmth(self, request: Any) -> int:
+        """Prompt tokens of ``request`` resident in the local prefix cache."""
+        try:
+            return local_prefix_warmth(self.kv_cache_manager, request)
+        except Exception:
+            if not self._paw_scoring_broken:
+                self._paw_scoring_broken = True
+                logger.exception(
+                    "Pipeline chunk scheduler: warmth scoring failed; "
+                    "treating requests as cold."
+                )
+            return 0
+
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._lone_prompt = envs.TPU_PP_LONE_PROMPT_CHUNKS
         self._equal_cost = envs.TPU_PP_EQUAL_COST_CHUNKS
+        connector_warmth = additional_config_bool(
+            self.vllm_config, PAW_CONNECTOR_WARMTH_KEY
+        )
+        self._init_warm_first(
+            float(envs.TPU_PP_WARM_FIRST_AGING),
+            connector_warmth,
+        )
         self._cost: StepCostModel | None = None
         self._granularity: int | None = None
         # (pairs, bq, bkv) the batched attention kernel schedules per step.
@@ -117,6 +163,145 @@ class TpuPipelineChunkScheduler(Scheduler):
         self._step_tokens += tokens
         self._step_pairs += float(tokens) * prefix
         self._step_squares += float(tokens) * tokens
+
+    def _init_warm_first(
+        self,
+        aging: float,
+        connector_warmth: bool = False,
+    ) -> None:
+        if not math.isfinite(aging) or aging < 0:
+            raise ValueError(
+                f"TPU_PP_WARM_FIRST_AGING must be finite and >= 0, got {aging}"
+            )
+        self._warm_first_aging = aging
+        window = int(self.cache_aware_window or 0)
+        self._tier = (
+            find_external_prefix_probe(self.connector) if connector_warmth else None
+        )
+        if window > 0 and connector_warmth and self._tier is None:
+            logger.warning(
+                "Pipeline chunk scheduler: %s is set but no KV connector "
+                "reports host-tier hits; only the local prefix cache counts.",
+                PAW_CONNECTOR_WARMTH_KEY,
+            )
+        self._wf_tier_hits = 0
+        # Request id -> (uncached prompt tokens, monotonic time of the lookup).
+        self._uncached: dict[str, tuple[int, float]] = {}
+        self._paw_scoring_broken = False
+        self._wf_sorts = 0
+        self._wf_reorders = 0
+        self._wf_lookups = 0
+        self._wf_log_t = time.monotonic()
+        if window > 0:
+            logger.info(
+                "Pipeline chunk scheduler: warm-first admission "
+                "(window %d, threshold %g, aging %g tokens/s, host tier %s)",
+                window,
+                float(self.cache_aware_threshold),
+                aging,
+                "counted" if self._tier is not None else "not counted",
+            )
+
+    def _uncached_tokens(self, request: Any, now: float) -> int:
+        """Uncached prompt tokens for a waiting request, cached for TTL."""
+        cached = self._uncached.get(request.request_id)
+        if cached is not None and now - cached[1] < _WARM_FIRST_LOOKUP_TTL_S:
+            return cached[0]
+        if (
+            not self.kv_cache_manager.enable_caching
+            or request.get_max_cache_hit_length() <= 0
+        ):
+            warmth = 0
+        else:
+            warmth = self._prefix_warmth(request)
+            if self._tier is not None and not self._paw_scoring_broken:
+                tier, ok = probe_external_prefix_warmth(
+                    self._tier,
+                    request,
+                    warmth,
+                    log_prefix="Pipeline chunk scheduler",
+                )
+                if not ok:
+                    self._tier = None
+                elif tier > 0:
+                    self._wf_tier_hits += 1
+                    warmth += tier
+        uncached = max(request.num_tokens - warmth, 0)
+        self._uncached[request.request_id] = (uncached, now)
+        self._wf_lookups += 1
+        return uncached
+
+    def _reorder_waiting_by_cached_prefix(self) -> None:
+        """Order plain waiting requests in the window by aged uncached tokens."""
+        self._order_waiting(time.time(), time.monotonic())
+
+    def _order_waiting(self, now: float, now_mono: float | None = None) -> None:
+        """Reorder plain waiting slots in ``cache_aware_window`` by aged warmth."""
+        queue = self.waiting
+        window_size = int(self.cache_aware_window or 0)
+        if (
+            window_size <= 0
+            or self.policy != SchedulingPolicy.FCFS
+            or len(queue) < 2
+            or self.kv_cache_manager.usage < self.cache_aware_threshold
+        ):
+            return
+        ttl_now = now if now_mono is None else now_mono
+        head = list(islice(queue, window_size))
+        slots = [
+            i
+            for i, req in enumerate(head)
+            if req.status == RequestStatus.WAITING
+            and not req.num_computed_tokens
+            and not req.num_preemptions
+        ]
+        if len(slots) < 2:
+            self._uncached.clear()
+            return
+        rate = self._warm_first_aging
+        keys = {
+            i: (
+                self._uncached_tokens(head[i], ttl_now)
+                - rate * max(now - head[i].arrival_time, 0.0),
+                head[i].arrival_time,
+                i,
+            )
+            for i in slots
+        }
+        live_ids = {head[i].request_id for i in slots}
+        self._uncached = {
+            req_id: entry
+            for req_id, entry in self._uncached.items()
+            if req_id in live_ids
+        }
+        order = sorted(slots, key=lambda i: keys[i])
+        self._wf_sorts += 1
+        if order != slots:
+            self._wf_reorders += 1
+            reordered = list(head)
+            for slot, source in zip(slots, order):
+                reordered[slot] = head[source]
+            for _ in head:
+                queue.pop_request()
+            # FCFSRequestQueue.prepend_requests reverses its argument.
+            queue.prepend_requests(reversed(reordered))
+            head_req = reordered[0]
+        else:
+            head_req = head[0]
+        now_m = time.monotonic() if now_mono is None else now_mono
+        if now_m - self._wf_log_t >= _WARM_FIRST_LOG_INTERVAL_S:
+            self._wf_log_t = now_m
+            head_uncached = self._uncached.get(head_req.request_id)
+            logger.info(
+                "Pipeline chunk scheduler warm-first: sorts=%d reordered=%d "
+                "lookups=%d tier_hits=%d waiting=%d head_uncached=%s",
+                self._wf_sorts,
+                self._wf_reorders,
+                self._wf_lookups,
+                self._wf_tier_hits,
+                len(queue),
+                head_uncached[0] if head_uncached is not None else "started",
+            )
 
     def schedule(self, throttle_prefills: bool = False):
         self._step_tokens = 0
@@ -295,7 +480,9 @@ def install_chunk_limits_from_workers(scheduler: Any, executor: Any) -> None:
     """Hand the scheduler its chunk limits from every stage: the largest
     granule, the smallest attention schedule capacity and, with equal-cost
     chunking, a step cost model fit to each stage's timed forwards."""
-    if not isinstance(scheduler, TpuPipelineChunkScheduler):
+    if not isinstance(scheduler, TpuPipelineChunkScheduler) or not (
+        scheduler._lone_prompt or scheduler._equal_cost
+    ):
         return
     method = (
         "profile_pipeline_chunks" if scheduler._equal_cost else "pipeline_chunk_limits"

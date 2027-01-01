@@ -19,22 +19,30 @@ from unittest.mock import patch
 import pytest
 
 from vllm_torchtpu.compilation import tpu_compiler
-from vllm_torchtpu.core.pp_chunk_scheduler import SCHEDULER_CLS
+from vllm_torchtpu.core.pp_chunk_scheduler import SCHEDULER_CLS, uses_dynamic_chunks
 from vllm_torchtpu.platforms import tpu_platform
 
 
-def _config(dp=1, cls=None, chunked=True):
+def _config(dp=1, cls=None, chunked=True, cache_aware_window=0):
     return SimpleNamespace(
         parallel_config=SimpleNamespace(
             pipeline_parallel_size=8, data_parallel_size=dp
         ),
         scheduler_config=SimpleNamespace(
-            scheduler_cls=cls, enable_chunked_prefill=chunked
+            scheduler_cls=cls,
+            enable_chunked_prefill=chunked,
+            cache_aware_admission_window=cache_aware_window,
         ),
     )
 
 
-def _env(monkeypatch, lone_prompt=True, equal_cost=True, dp_sched=False, slack=0.1):
+def _env(
+    monkeypatch,
+    lone_prompt=True,
+    equal_cost=True,
+    dp_sched=False,
+    slack=0.1,
+):
     monkeypatch.setattr(tpu_platform.envs, "TPU_PP_LONE_PROMPT_CHUNKS", lone_prompt)
     monkeypatch.setattr(tpu_platform.envs, "TPU_PP_EQUAL_COST_CHUNKS", equal_cost)
     monkeypatch.setattr(tpu_platform.envs, "DP_SCHED_ENABLED", dp_sched)
@@ -50,16 +58,35 @@ def _configure(config):
 
 
 @pytest.mark.parametrize(
-    "lone_prompt,equal_cost", [(True, True), (True, False), (False, True)]
+    "lone_prompt,equal_cost",
+    [
+        (True, True),
+        (True, False),
+        (False, True),
+    ],
 )
 def test_pipeline_gets_the_chunk_scheduler_and_the_engine_hook(
     monkeypatch, lone_prompt, equal_cost
 ):
-    _env(monkeypatch, lone_prompt=lone_prompt, equal_cost=equal_cost)
+    _env(
+        monkeypatch,
+        lone_prompt=lone_prompt,
+        equal_cost=equal_cost,
+    )
     config = _config()
     hook = _configure(config)
     assert config.scheduler_config.scheduler_cls == SCHEDULER_CLS
+    assert uses_dynamic_chunks(config)
     hook.assert_called_once_with(config)
+
+
+def test_warm_first_only_installs_scheduler_without_dynamic_chunks(monkeypatch):
+    _env(monkeypatch, lone_prompt=False, equal_cost=False)
+    config = _config(cache_aware_window=128)
+    hook = _configure(config)
+    assert config.scheduler_config.scheduler_cls == SCHEDULER_CLS
+    assert not uses_dynamic_chunks(config)
+    hook.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -118,3 +145,4 @@ def test_pipeline_knobs_do_not_change_the_compile_cache_key():
     assert "TPU_PP_EQUAL_COST_CHUNKS" in tpu_compiler._TPU_COMPILE_ENV_IGNORED
     assert "TPU_PP_CHUNK_SLACK" in tpu_compiler._TPU_COMPILE_ENV_IGNORED
     assert "TPU_PP_HANDOFF_DEPTH" in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+    assert "TPU_PP_WARM_FIRST_AGING" in tpu_compiler._TPU_COMPILE_ENV_IGNORED
