@@ -319,6 +319,102 @@ def test_gumbel_noise_from_uniform_stays_finite_at_endpoints():
     assert float(g[0]) < float(g[1]) < float(g[2])
 
 
+@pytest.mark.parametrize("key_dtype", [torch.int16, torch.int32])
+def test_kth_largest_key_sorted_matches_quaternary_search(key_dtype):
+    lo = torch.iinfo(key_dtype).min
+    hi = torch.iinfo(key_dtype).max
+    vals = torch.tensor(
+        [lo, lo + 1, -37, -36, -1, 0, 1, 127, 128, 129, hi - 1, hi], dtype=key_dtype
+    )
+    n = vals.numel()
+    keys_batch = vals.unsqueeze(0).expand(n + 3, n)
+    ks = torch.cat(
+        [
+            torch.tensor([-2], dtype=torch.int32),
+            torch.arange(0, n + 2, dtype=torch.int32),
+        ]
+    )
+    ref = sampling._kth_largest_key(keys_batch, ks)
+    got = sampling._kth_largest_key_sorted(keys_batch, ks)
+    assert got.dtype == key_dtype
+    assert torch.equal(got, ref)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_topk_mask_sorted_cutoff_bitwise_matches_default(dtype):
+    torch.manual_seed(2)
+    logits = torch.randn((11, 16), dtype=dtype)
+    logits[1, [2, 5, 9]] = logits[1, 2].item()
+    logits[2, :] = float("-inf")
+    logits[3, 0] = float("inf")
+    logits[4, 3] = float("nan")
+    logits[8, 0] = float("inf")
+    logits[9, 0] = float("inf")
+    logits[10, :] = torch.tensor(-0.0, dtype=dtype)
+    logits[10, 4] = torch.tensor(0.0, dtype=dtype)
+    k = torch.tensor(
+        [[1], [3], [2], [1], [4], [0], [20], [-2], [0], [-1], [2]], dtype=torch.int32
+    )
+    ref = sampling.topk_mask(logits, k)
+    got = sampling.topk_mask(logits, k, sorted_cutoff=True)
+    assert torch.equal(got.isnan(), ref.isnan())
+    mask = ~ref.isnan()
+    assert torch.equal(got[mask], ref[mask])
+
+
+def test_apply_top_k_top_p_sorted_cutoff_matches_default():
+    torch.manual_seed(3)
+    logits = torch.randn((6, 16), dtype=torch.float32)
+    top_k = torch.tensor([[0], [4], [8], [1], [16], [5]], dtype=torch.int32)
+    top_p = torch.tensor(
+        [[1.0], [0.9], [0.5], [0.8], [1.0], [0.95]], dtype=torch.float32
+    )
+    ref = sampling.apply_top_k_top_p(logits, top_k, top_p)
+    got = sampling.apply_top_k_top_p(logits, top_k, top_p, sorted_cutoff=True)
+    assert torch.equal(got, ref)
+
+
+@pytest.mark.tpu_test
+def test_tpu_compiled_monotonic_keys_and_sorted_cutoff_match_cpu():
+    import torch_tpu  # noqa: F401
+
+    from vllm_torchtpu.utils import synchronize_tensors
+
+    tpu = torch.device("tpu")
+    # Verify integer-space -0.0 canonicalization survives OpenXLA compilation
+    # for both the bfloat16 (int16) and float32 (int32) branches.
+    compiled_keys = torch.compile(
+        sampling.monotonic_int_keys, backend="tpu", fullgraph=True, dynamic=False
+    )
+    for dtype in (torch.bfloat16, torch.float32):
+        zeros = torch.tensor([-0.0, 0.0, -1.0, 1.0], dtype=dtype)
+        with torch.compiler.set_stance("force_eager"):
+            cpu_keys = sampling.monotonic_int_keys(zeros)
+        tpu_keys = compiled_keys(zeros.to(tpu))
+        synchronize_tensors([tpu_keys])
+        assert torch.equal(tpu_keys.cpu(), cpu_keys)
+        assert int(tpu_keys.cpu()[0]) == int(tpu_keys.cpu()[1])
+
+    torch.manual_seed(11)
+    cand_logits = torch.randn((5, 16), dtype=torch.float32)
+    cand_logits[4, :] = float("-inf")
+    cand_logits[4, 3] = 2.0
+    top_k = torch.tensor([[0], [4], [1], [8], [4]], dtype=torch.int32)
+    top_p = torch.tensor([[0.9], [0.85], [1.0], [0.5], [1.0]], dtype=torch.float32)
+
+    def run_cutoff(x, k, p):
+        return sampling.apply_top_k_top_p(x, k, p, sorted_cutoff=True)
+
+    with torch.compiler.set_stance("force_eager"):
+        cpu_masked = run_cutoff(cand_logits, top_k, top_p)
+    compiled_cutoff = torch.compile(
+        run_cutoff, backend="tpu", fullgraph=True, dynamic=False
+    )
+    tpu_masked = compiled_cutoff(cand_logits.to(tpu), top_k.to(tpu), top_p.to(tpu))
+    synchronize_tensors([tpu_masked])
+    assert torch.equal(tpu_masked.cpu(), cpu_masked)
+
+
 @pytest.mark.tpu_test
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @torch.inference_mode()

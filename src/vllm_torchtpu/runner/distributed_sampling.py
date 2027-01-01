@@ -86,14 +86,12 @@ def get_vocab_parallel_sampling_config(
         ) from None
 
 
-def _ineligible_reason(
-    model: torch.nn.Module,
-    dp_lockstep: bool,
-    *,
-    speculative: bool,
+def vocab_shard_head_owner(
+    model: torch.nn.Module, dp_lockstep: bool
 ) -> tuple[torch.nn.Module | None, str | None]:
-    if speculative:
-        return None, "speculative decoding uses the full-logits rejection sampler"
+    """``(owner, None)`` for the module holding an LM head whose TP ranks can
+    each sample from their own logits shard (``skip_gather=True``), or
+    ``(None, reason)``. Also called from ``runner/candidate_sampling.py``."""
     owner, reason = find_passthrough_head_owner(model)
     if owner is None:
         return None, reason
@@ -137,14 +135,11 @@ def _ineligible_reason(
 
 
 def resolve_head_owner(
-    model: torch.nn.Module,
-    dp_lockstep: bool,
-    *,
-    speculative: bool = False,
+    model: torch.nn.Module, dp_lockstep: bool
 ) -> torch.nn.Module | None:
     """Returns the module holding ``lm_head`` and ``logits_processor``, or
     ``None`` (with one ``warning_once``) when the config is ineligible."""
-    owner, reason = _ineligible_reason(model, dp_lockstep, speculative=speculative)
+    owner, reason = vocab_shard_head_owner(model, dp_lockstep)
     if reason is not None:
         logger.warning_once(
             "Ignoring %s=%s for non-greedy sampling: %s. Falling back to "
@@ -154,23 +149,6 @@ def resolve_head_owner(
             reason,
         )
         return None
-    return owner
-
-
-def verify_head_owner(
-    model: torch.nn.Module, dp_lockstep: bool
-) -> torch.nn.Module | None:
-    """The module holding ``lm_head`` and ``logits_processor`` for a model
-    that verifies speculative drafts from the vocab shards itself
-    (``ModelHooks.verify_logits``): ``resolve_head_owner``'s checks other
-    than the speculative one. ``None`` (with one ``warning_once``) when the
-    head is ineligible."""
-    owner, reason = _ineligible_reason(model, dp_lockstep, speculative=False)
-    if reason is not None:
-        logger.warning_once(
-            "Verifying drafts from the full logits, not the vocab shards: %s.",
-            reason,
-        )
     return owner
 
 
@@ -210,7 +188,7 @@ def draft_greedy_head_owner(
     """``(owner, None)`` when a draft's greedy tokens can come from the shard pairs
     (``greedy_tokens``), else ``(None, reason)``. EP-DP does not refuse it: idle
     engines run each draft step's LM head through the same call."""
-    return _ineligible_reason(draft_model, dp_lockstep=False, speculative=False)
+    return vocab_shard_head_owner(draft_model, dp_lockstep=False)
 
 
 def head_tp_and_shard_vocab(owner: torch.nn.Module) -> tuple[int, int]:

@@ -11,6 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+from unittest.mock import patch
+
+import jax.experimental.pallas.tpu as pltpu
 import jax.numpy as jnp
 import pytest
 
@@ -198,3 +201,43 @@ def test_two_rung_ladder_tracks_the_expected_expert_load(monkeypatch, t_local, w
     ep, g_local, topk, tile_m = 16, 24, 6, 128
     rows_alloc = host.ragged_stride_bound(t_local * ep, topk, ep * g_local, tile_m)
     assert kernel.tile_height_rungs(tile_m, rows_alloc, g_local, ep) == want
+
+
+def test_build_refuses_fp4_but_allows_fp8_on_16_sublane_chip():
+    """Sublane tiling guard applies to FP4 packed weights, not FP8."""
+    common = dict(
+        g_local=4,
+        capacity=128,
+        hidden=256,
+        inter=256,
+        ep=2,
+        rhs_qb=64,
+        ragged_rows_alloc=512,
+    )
+    tpu_7x = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    tpu_8t = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_8T, 1)
+    assert tpu_7x.get_sublane_tiling(jnp.uint32) == host.U32_SUBLANE_TILE
+    assert tpu_8t.get_sublane_tiling(jnp.uint32) == 16
+
+    with patch.object(pltpu, "get_tpu_info", return_value=tpu_7x):
+        assert callable(
+            kernel._build_fused_ep_moe_kernel(
+                weight_format=host.WeightFormat.FP4, **common
+            )
+        )
+        assert callable(
+            kernel._build_fused_ep_moe_kernel(
+                weight_format=host.WeightFormat.FP8, **common
+            )
+        )
+
+    with patch.object(pltpu, "get_tpu_info", return_value=tpu_8t):
+        with pytest.raises(ValueError, match="tiles them to 16"):
+            kernel._build_fused_ep_moe_kernel(
+                weight_format=host.WeightFormat.FP4, **common
+            )
+        assert callable(
+            kernel._build_fused_ep_moe_kernel(
+                weight_format=host.WeightFormat.FP8, **common
+            )
+        )

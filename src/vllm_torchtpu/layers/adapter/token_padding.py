@@ -94,11 +94,14 @@ _extra_padding: torch.Tensor | None = None
 def extra_padding(rows: torch.Tensor | None) -> Iterator[None]:
     """Within the block, the padding masks also count the True rows of `rows`
     (`[T]` bool over the forward's tokens) as padding, so the MoE routes
-    them nowhere: rows a forward computes but whose outputs go unread. Only
-    for the whole step's rows: DP, PCP, sequence-parallel MoE, a
-    `padding_of_rows` selection and `moe_tp_decode` (which reads the mask as
-    a valid prefix) raise NotImplementedError. Enter it inside the forward,
-    so a compiled forward traces `rows` as an input."""
+    them nowhere: rows a forward computes but whose outputs go unread. With
+    no padding state set (`TPU_MOE_SKIP_PADDED_TOKENS` off, no MXFP4 MoE or
+    routing counts) nothing reads the masks, so it does nothing. Only for
+    the whole step's rows: a gathered mask under DP or PCP, a local mask
+    under sequence-parallel MoE, a `padding_of_rows` selection and
+    `moe_tp_decode` (which reads the mask as a valid prefix) raise
+    NotImplementedError. Enter it inside the forward, so a compiled forward
+    traces `rows` as an input."""
     global _extra_padding
     previous, _extra_padding = _extra_padding, rows
     try:
@@ -180,6 +183,42 @@ def mark_padding(num_valid_tokens: int, num_padded_tokens: int) -> None:
     """
     if _padding_state is not None:
         _padding_state.update(num_valid_tokens, num_padded_tokens)
+
+
+def require_prefix_padding_state(caller: str) -> TokenPaddingState:
+    """Return the active ``TokenPaddingState`` for a reader that treats the
+    padding mask as an unpadded prefix (followed by a padded suffix).
+
+    Raises ``AssertionError`` when no padding state is active and
+    ``NotImplementedError`` inside ``padding_of_rows`` (a row selection is not
+    a prefix) or ``extra_padding`` (its rows sit anywhere in the step).
+    """
+    state = _padding_state
+    assert state is not None, f"{caller} needs a padding state"
+    if not isinstance(state, TokenPaddingState):
+        raise NotImplementedError(f"{caller} inside padding_of_rows is not supported.")
+    if _extra_padding is not None:
+        raise NotImplementedError(f"{caller} does not support extra_padding.")
+    return state
+
+
+def local_valid_count(num_tokens: int) -> torch.Tensor:
+    """The rows before this rank's padding among its first ``num_tokens``, as
+    int32 [1]: the mask marks a suffix of the rows (``TokenPaddingState.update``).
+
+    Limits:
+      - Needs an active ``TokenPaddingState`` (raises ``AssertionError`` when
+        unset and ``NotImplementedError`` inside ``padding_of_rows``).
+      - The result is a prefix length only when ``num_tokens`` does not exceed
+        the ``local_padded_tokens`` passed to the last ``update()`` (rows past
+        that are False, so e.g. after ``update(5, 8)``, ``local_valid_count(12)``
+        returns 9).
+      - Not for sequence-parallel shards: the mask covers the whole step, so
+        every TP rank would get rank 0's count.
+    """
+    state = require_prefix_padding_state("local_valid_count")
+    padding = state.get_local_padding_mask(num_tokens)
+    return (num_tokens - padding.sum(dtype=torch.int32)).reshape(1)
 
 
 def _local_padding_mask(

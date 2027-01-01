@@ -25,13 +25,8 @@ import torch
 NEG = -3.0e38
 
 
-def rowmax_topk(
-    scores: torch.Tensor, k: int, values: torch.Tensor | None = None
-) -> tuple[torch.Tensor, torch.Tensor]:
+def rowmax_topk(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
     """``torch.topk(scores, k, dim=-1)`` without the sort.
-
-    With ``values`` (the shape of ``scores``) the returned weights are
-    ``values`` at the selected experts instead of the scores there.
 
     Returns ``(values, indices)``, values descending and indices int32. Ties
     resolve to the lowest expert id; the sort path leaves them undefined,
@@ -48,21 +43,19 @@ def rowmax_topk(
     masked = torch.finfo(scores.dtype).min
 
     cur = torch.where(scores > NEG, scores, NEG)
-    picked, indices, top = [], [], None
+    values, indices = [], []
     for _ in range(k):
         m = torch.amax(cur, dim=-1, keepdim=True)
         # Lowest column attaining the max; the rest fill with the last expert
         # so the min never selects a phantom.
         idx = torch.amin(torch.where(cur == m, iota, n - 1), dim=-1, keepdim=True)
-        picked.append(m if values is None else values.gather(-1, idx.long()))
+        values.append(m)
         indices.append(idx)
-        top = m if top is None else top
         cur = torch.where(iota == idx, masked, cur)
 
-    weights = torch.cat(picked, dim=-1)
+    weights = torch.cat(values, dim=-1)
     ids = torch.cat(indices, dim=-1)
     # No score above the sentinel means no real maximum: keep the row
     # poisonous so the caller's renormalization propagates it.
-    assert top is not None  # k >= 1
-    weights = torch.where(top <= NEG, torch.nan, weights)
+    weights = torch.where(weights[..., :1] <= NEG, torch.nan, weights)
     return weights, ids

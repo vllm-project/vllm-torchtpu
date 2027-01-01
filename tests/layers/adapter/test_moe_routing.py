@@ -169,89 +169,48 @@ def test_select_experts_rowmax_matches_sort(monkeypatch):
     assert torch.equal(got_i, ref_i.to(torch.int32))
 
 
-@pytest.mark.parametrize("impl", ["rowmax", "sort"])
-def test_select_experts_bias_weights_match_gather(monkeypatch, impl):
-    """With a correction bias, experts are chosen on the biased scores and
-    weighted by the unbiased ones: exactly `scores.gather` at the chosen ids."""
+def test_biased_rowmax_reads_weights_in_the_kernel(monkeypatch):
+    """Biased sigmoid rowmax matches sort + gather and uses the fused weight read."""
     torch = pytest.importorskip("torch")
-    gen = torch.Generator().manual_seed(0)
-    hidden = torch.randn(64, 8, dtype=torch.bfloat16, generator=gen)
-    logits = torch.randn(64, 512, generator=gen)
-    bias = torch.randn(512, generator=gen) / 4
+    torch.manual_seed(0)
+    rows, experts, topk = 64, 256, 8
+    hidden = torch.randn(rows, 8, dtype=torch.bfloat16)
+    logits = torch.randn(rows, experts)
     layer = _routing_layer(
-        topk=16, renormalize=False, scoring_func="sigmoid", e_score_correction_bias=bias
+        topk=topk,
+        scoring_func="sigmoid",
+        e_score_correction_bias=torch.randn(experts),
     )
-    monkeypatch.setattr(moe_routing, "_ROUTER_TOPK", impl)
-    weights, ids = moe_routing.select_experts(
-        hidden_states=hidden,
-        router_logits=logits,
-        topk=16,
-        renormalize=False,
-        scoring_fn="sigmoid",
-        layer=layer,
-        topk_weights_float32=True,
-    )
-
-    scores = logits.sigmoid()
-    want_ids = torch.topk(scores + bias, k=16, dim=-1).indices
-    assert torch.equal(ids, want_ids.to(torch.int32))
-    assert torch.equal(weights, scores.gather(-1, want_ids))
-
-
-def test_rowmax_select_weights_by_values_on_the_host_and_on_a_tpu(monkeypatch):
-    """With `values`, `rowmax_select` weights the selected experts by them:
-    on the host through `rowmax_topk`, and for a TPU tensor through the
-    values op, which is registered at import as the plain op is."""
-    import torch
-    from torch._subclasses.fake_tensor import FakeTensorMode
-
-    from vllm_torchtpu.layers.adapter import router_topk
-
-    gen = torch.Generator().manual_seed(0)
-    values = torch.rand(8, 64, generator=gen)
-    scores = values + torch.randn(64, generator=gen) / 4
-    weights, ids = router_topk.rowmax_select(scores, 4, values)
-    want_ids = torch.topk(scores, k=4, dim=-1).indices
-    assert torch.equal(ids, want_ids.to(torch.int32))
-    assert torch.equal(weights, values.gather(-1, want_ids))
-
-    # The op a compile traces: its fake gives the kernel's output shapes.
-    assert hasattr(torch.ops.pallas, "moe_router_topk_values")
-    with FakeTensorMode() as mode:
-        fake = router_topk._values_op(
-            mode.from_tensor(scores), mode.from_tensor(values), 4
-        )
-    assert [(t.shape, t.dtype) for t in fake] == [
-        ((8, 4), torch.float32),
-        ((8, 4), torch.int32),
-    ]
-
-    class OnTpu:
-        device = SimpleNamespace(type="tpu")
-
-        def __init__(self, name):
-            self.name = name
-
-        def dim(self):
-            return 2
-
-        def float(self):
-            return self.name
-
     calls = []
-    monkeypatch.setattr(
-        router_topk, "_values_op", lambda *args: calls.append(("values", *args))
-    )
-    monkeypatch.setattr(
-        router_topk, "_op", lambda *args: calls.append(("plain", *args))
-    )
-    router_topk.rowmax_select(OnTpu("scores"), 4, OnTpu("values"))
-    router_topk.rowmax_select(OnTpu("scores"), 4)
-    assert calls == [("values", "scores", "values", 4), ("plain", "scores", 4)]
+    real = moe_routing.rowmax_select_with_weights
+
+    def spy(choice, weights, k):
+        calls.append(choice.shape)
+        return real(choice, weights, k)
+
+    def run():
+        return moe_routing.select_experts(
+            hidden_states=hidden,
+            router_logits=logits,
+            topk=topk,
+            renormalize=True,
+            scoring_fn="sigmoid",
+            layer=layer,
+        )
+
+    monkeypatch.setattr(moe_routing, "rowmax_select_with_weights", spy)
+    monkeypatch.setattr(moe_routing, "_ROUTER_TOPK", "sort")
+    ref_w, ref_i = run()
+    monkeypatch.setattr(moe_routing, "_ROUTER_TOPK", "rowmax")
+    got_w, got_i = run()
+
+    assert calls == [(rows, experts)]
+    assert torch.equal(got_w, ref_w)
+    assert torch.equal(got_i, ref_i.to(torch.int32))
 
 
 def test_router_topk_op_is_registered_at_import():
-    """The op must exist before the first call: a lazy, lock-guarded
+    """The ops must exist before the first call: a lazy, lock-guarded
     registration is untraceable by Dynamo and aborts the MoE compile."""
     import torch
 
@@ -259,6 +218,137 @@ def test_router_topk_op_is_registered_at_import():
 
     assert router_topk._op is not None
     assert hasattr(torch.ops.pallas, "moe_router_topk")
+    assert router_topk._op_with_weights is not None
+    assert hasattr(torch.ops.pallas, "moe_router_topk_with_weights")
+
+    choice = torch.empty((16, 64), dtype=torch.float32)
+    weights = torch.empty((16, 64), dtype=torch.float32)
+    fake_w, fake_i = router_topk._fake_router_topk_with_weights(choice, weights, 4)
+    assert fake_w.shape == (16, 4) and fake_w.dtype == torch.float32
+    assert fake_i.shape == (16, 4) and fake_i.dtype == torch.int32
+    assert fake_w.device == choice.device and fake_i.device == choice.device
+
+
+def test_fused_bias_weights_chip_checks_chip_version_propagates_errors_and_compiles(
+    monkeypatch,
+):
+    """Real _fused_bias_weights_chip() checks ChipVersion, propagates errors,
+    and traces."""
+    torch = pytest.importorskip("torch")
+    from jax.experimental.pallas import tpu as pltpu
+
+    for chip, expected in (
+        (pltpu.ChipVersion.TPU_7X, True),
+        (pltpu.ChipVersion.TPU_V6E, True),
+        (pltpu.ChipVersion.TPU_V5E, False),
+    ):
+        monkeypatch.setattr(
+            pltpu, "get_tpu_info", lambda c=chip: pltpu.get_tpu_info_for_chip(c, 1)
+        )
+        assert moe_routing._fused_bias_weights_chip() is expected
+
+    def boom():
+        raise RuntimeError("tpu info unavailable")
+
+    monkeypatch.setattr(pltpu, "get_tpu_info", boom)
+    with pytest.raises(RuntimeError, match="tpu info unavailable"):
+        moe_routing._fused_bias_weights_chip()
+
+    torch._dynamo.reset()
+    monkeypatch.setattr(
+        pltpu,
+        "get_tpu_info",
+        lambda: pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1),
+    )
+
+    def fn(x):
+        return x + 1.0 if moe_routing._fused_bias_weights_chip() else x - 1.0
+
+    compiled = torch.compile(fn, fullgraph=True, backend="eager", dynamic=False)
+    x = torch.zeros(4)
+    assert torch.equal(compiled(x), torch.ones(4))
+
+
+@pytest.mark.tpu_test
+def test_rowmax_select_with_weights_on_tpu_and_compile(monkeypatch):
+    """Exercises _op_with_weights, input guards, ChipVersion gate, and compile."""
+    torch = pytest.importorskip("torch")
+    from vllm_torchtpu.layers.adapter import router_topk
+
+    torch.manual_seed(0)
+    rows, experts, topk = 64, 256, 8
+    raw_cpu = torch.sigmoid(torch.randn(rows, experts))
+    bias_cpu = torch.randn(experts) * 0.5
+    choice_cpu = raw_cpu + bias_cpu
+
+    got_w, got_i = router_topk.rowmax_select_with_weights(
+        choice_cpu.to("tpu"), raw_cpu.to("tpu"), topk
+    )
+    _, ref_i = torch.topk(choice_cpu, topk, dim=-1)
+    ref_w = raw_cpu.gather(-1, ref_i)
+    assert got_w.dtype == torch.float32 and got_i.dtype == torch.int32
+    assert torch.equal(got_i.cpu(), ref_i.to(torch.int32))
+    assert torch.equal(got_w.cpu(), ref_w)
+
+    with pytest.raises(ValueError, match="matching"):
+        router_topk.rowmax_select_with_weights(
+            torch.zeros((2, 4, 8), device="tpu"),
+            torch.zeros((2, 4, 8), device="tpu"),
+            2,
+        )
+    with pytest.raises(ValueError, match="matching"):
+        router_topk.rowmax_select_with_weights(
+            torch.zeros((4, 8), device="tpu"),
+            torch.zeros((4, 16), device="tpu"),
+            2,
+        )
+
+    torch._dynamo.reset()
+    monkeypatch.setattr(moe_routing, "_ROUTER_TOPK", "rowmax")
+    layer = _routing_layer(
+        topk=topk,
+        scoring_func="sigmoid",
+        e_score_correction_bias=bias_cpu.to("tpu"),
+    )
+    hidden = torch.randn(rows, 8, dtype=torch.bfloat16).to("tpu")
+    logits = torch.randn(rows, experts).to("tpu")
+
+    def run(h, r):
+        return moe_routing.select_experts(
+            hidden_states=h,
+            router_logits=r,
+            topk=topk,
+            renormalize=True,
+            scoring_fn="sigmoid",
+            layer=layer,
+        )
+
+    # Trace with _fused_bias_weights_chip unpatched, so the trace runs
+    # assume_constant_result.
+    compiled = torch.compile(run, fullgraph=True, backend="eager", dynamic=False)
+    cw, ci = compiled(hidden, logits)
+
+    monkeypatch.setattr(moe_routing, "_fused_bias_weights_chip", lambda: True)
+    assert moe_routing._use_fused_bias_weights(logits)
+
+    calls = []
+    real = moe_routing.rowmax_select_with_weights
+
+    def spy(choice, weights, k):
+        calls.append(choice.shape)
+        return real(choice, weights, k)
+
+    monkeypatch.setattr(moe_routing, "rowmax_select_with_weights", spy)
+    rw, ri = run(hidden, logits)
+    assert calls == [(rows, experts)]
+    assert torch.equal(cw.cpu(), rw.cpu()) and torch.equal(ci.cpu(), ri.cpu())
+
+    calls.clear()
+    monkeypatch.setattr(moe_routing, "_fused_bias_weights_chip", lambda: False)
+    assert not moe_routing._use_fused_bias_weights(logits)
+    off_w, off_i = run(hidden, logits)
+    assert calls == []
+    assert torch.equal(off_w.cpu(), rw.cpu()) and torch.equal(off_i.cpu(), ri.cpu())
 
 
 def test_router_topk_module_is_none_by_default(monkeypatch):
@@ -330,9 +420,8 @@ def test_select_experts_takes_the_router_topk_module_where_it_selects(
 @pytest.mark.parametrize("bias", [False, True])
 def test_routing_path_compiles_fullgraph(monkeypatch, impl, bias):
     """No graph break, no Dynamo error, on the path vLLM compiles. With a
-    score-correction bias, rowmax runs the values kernel
-    (`moe_router_topk_values`): the weights are the unbiased sigmoid scores
-    at the ids the biased scores choose.
+    score-correction bias, the weights are the unbiased sigmoid scores at the
+    ids the biased scores choose.
 
     The tensors have to be on device: torch_tpu owns the default compile
     backend, so CPU inputs abort the compile before the router is reached.
@@ -340,14 +429,15 @@ def test_routing_path_compiles_fullgraph(monkeypatch, impl, bias):
     torch = pytest.importorskip("torch")
     torch._dynamo.reset()
     monkeypatch.setattr(moe_routing, "_ROUTER_TOPK", impl)
-    correction = torch.randn(512) / 4 if bias else None
+    gen = torch.Generator().manual_seed(0)
+    correction = torch.randn(512, generator=gen) / 4 if bias else None
     scoring = "sigmoid" if bias else "softmax"
     layer = _routing_layer(
         scoring_func=scoring,
         e_score_correction_bias=None if correction is None else correction.to("tpu"),
     )
     hidden = torch.randn(16, 8, dtype=torch.bfloat16).to("tpu")
-    logits_cpu = torch.randn(16, 512)
+    logits_cpu = torch.randn(16, 512, generator=gen)
     logits = logits_cpu.to("tpu")
 
     def run(h, r):

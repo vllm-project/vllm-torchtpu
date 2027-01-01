@@ -24,17 +24,19 @@ import numpy as np
 import pytest
 import torch
 from jax import lax
+from jax.sharding import AbstractDevice, AbstractMesh, AxisType, use_abstract_mesh
 
-from vllm_torchtpu.kernels.router_topk import MAX_BLOCK_ROWS, select
+from vllm_torchtpu.kernels.router_topk import (
+    MAX_BLOCK_ROWS,
+    NEG,
+    router_topk_with_weights,
+    select,
+    select_with_weights,
+)
 from vllm_torchtpu.layers.core.rowmax_topk import rowmax_topk
 
 EXPERTS = 512
 TOPK = 10
-
-
-def _interpret() -> bool:
-    """The Pallas interpreter off a TPU (called in tests, not at import)."""
-    return jax.default_backend() != "tpu"
 
 
 def _both(scores_np):
@@ -155,50 +157,6 @@ def test_kernel_ties_and_nan_match_the_reference():
     np.testing.assert_array_equal(kw[keep], rw[keep])
 
 
-@pytest.mark.parametrize("rows", [8, 250, 1040])
-def test_values_are_read_at_the_selected_experts(rows):
-    """Bias-corrected routing: choose on biased scores, weight by unbiased."""
-    rng = np.random.default_rng(rows)
-    values = rng.random((rows, EXPERTS), dtype=np.float32)
-    values[0, :5] = -0.0  # bit-exact, not a sum
-    bias = rng.standard_normal(EXPERTS).astype(np.float32) / 4
-    bias[:5] = 10.0  # row 0 selects its -0.0 values
-    scores = values + bias
-    kw, ki = select(
-        jnp.asarray(scores), TOPK, jnp.asarray(values), interpret=_interpret()
-    )
-    rw, ri = rowmax_topk(
-        torch.from_numpy(scores), TOPK, values=torch.from_numpy(values)
-    )
-    _, ref_i = rowmax_topk(torch.from_numpy(scores), TOPK)
-    ki = np.asarray(ki)
-    np.testing.assert_array_equal(ki, ref_i.numpy())
-    np.testing.assert_array_equal(ri.numpy(), ref_i.numpy())
-    want = np.take_along_axis(values, ki, axis=1)
-    np.testing.assert_array_equal(np.asarray(kw), want)
-    np.testing.assert_array_equal(rw.numpy(), want)
-    assert np.signbit(want[0]).sum() == 5
-    assert np.signbit(np.asarray(kw)).tolist() == np.signbit(want).tolist()
-
-
-@pytest.mark.tpu_test
-@pytest.mark.parametrize("rows", [8, 1040])
-def test_values_are_read_at_the_selected_experts_on_tpu(rows):
-    """The two-input kernel, compiled."""
-    test_values_are_read_at_the_selected_experts(rows)
-
-
-def test_values_keep_the_poisoned_rows_nan():
-    scores = np.random.default_rng(0).random((3, EXPERTS), dtype=np.float32)
-    values = scores.copy()
-    scores[1] = np.nan
-    kw, _ = select(jnp.asarray(scores), TOPK, jnp.asarray(values), interpret=True)
-    rw, _ = rowmax_topk(torch.from_numpy(scores), TOPK, values=torch.from_numpy(values))
-    for w in (np.asarray(kw), rw.numpy()):
-        assert np.isnan(w[1]).all()
-        assert np.isfinite(w[[0, 2]]).all()
-
-
 @pytest.mark.parametrize(
     "rows,grid",
     [
@@ -214,3 +172,83 @@ def test_values_keep_the_poisoned_rows_nan():
 def test_grid_rounds_up_over_the_tuned_block(rows, grid):
     block = min(MAX_BLOCK_ROWS, rows)
     assert -(-rows // block) == grid
+
+
+def _biased(rows, experts, seed):
+    """Sigmoid-like weights and the bias-shifted scores that rank them."""
+    rng = np.random.default_rng(seed)
+    weights = rng.random((rows, experts), dtype=np.float32)
+    bias = rng.standard_normal((1, experts), dtype=np.float32) * 0.5
+    return weights + bias, weights
+
+
+def _edge_rows(choice, weights):
+    """Ties, NaN/-inf rows, and -0.0/subnormal weights a float op would alter."""
+    choice[0] = 0.25
+    choice[1, 10:25] = 5.0
+    weights[2], choice[2] = np.nan, np.nan
+    weights[3, :4], choice[3, :4] = np.nan, np.nan
+    choice[4] = -np.inf
+    choice[5, :3] = 9.0
+    weights[5, :3] = [-np.inf, -0.0, np.float32(1e-40)]
+    return choice, weights
+
+
+def _reference(choice, weights, topk):
+    """Independent CPU reference: clamp <= NEG, stable argsort, gather weights."""
+    clamped = np.where(choice > NEG, choice, NEG)
+    ids = np.argsort(-clamped, axis=-1, kind="stable")[:, :topk].astype(np.int32)
+    return np.take_along_axis(weights, ids, axis=-1), ids
+
+
+def _assert_bits_equal(got, want):
+    np.testing.assert_array_equal(
+        np.asarray(got).view(np.uint32), np.asarray(want).view(np.uint32)
+    )
+
+
+@pytest.mark.parametrize(
+    ("rows", "experts", "topk"),
+    [(8, 64, 6), (108, 256, 8), (512, 512, 10), (1040, 512, 10)],
+)
+def test_select_with_weights_matches_select_then_gather(rows, experts, topk):
+    """Ids rank by the biased scores; weights come bit-for-bit from the other."""
+    choice, weights = _edge_rows(*_biased(rows, experts, rows + experts))
+    got_w, got_i = select_with_weights(
+        jnp.asarray(choice), jnp.asarray(weights), topk, interpret=True
+    )
+    want_w, want_i = _reference(choice, weights, topk)
+    np.testing.assert_array_equal(np.asarray(got_i), want_i)
+    _assert_bits_equal(got_w, want_w)
+
+
+def test_select_with_weights_lowers_to_one_kernel_without_gather_or_sort():
+    mesh = AbstractMesh(
+        (1,),
+        ("x",),
+        axis_types=(AxisType.Auto,),
+        abstract_device=AbstractDevice("TPU7x", num_cores=1, platform="tpu"),
+    )
+    spec = jax.ShapeDtypeStruct((108, 256), jnp.float32)
+    with use_abstract_mesh(mesh):
+        hlo = (
+            jax.jit(lambda c, w: router_topk_with_weights(c, w, 8))
+            .trace(spec, spec)
+            .lower(lowering_platforms=("tpu",))
+            .as_text()
+        )
+    assert hlo.count("tpu_custom_call") == 1
+    assert "stablehlo.gather" not in hlo and "stablehlo.sort" not in hlo
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize(("rows", "experts", "topk"), [(512, 512, 10), (1040, 256, 8)])
+def test_select_with_weights_on_tpu_matches_select_then_gather(rows, experts, topk):
+    """Mosaic compile, full and partial blocks, and -0.0 / NaN on the VPU."""
+    choice, weights = _edge_rows(*_biased(rows, experts, 7))
+    got_w, got_i = jax.jit(select_with_weights, static_argnums=2)(
+        jnp.asarray(choice), jnp.asarray(weights), topk
+    )
+    want_w, want_i = _reference(choice, weights, topk)
+    np.testing.assert_array_equal(np.asarray(got_i), want_i)
+    _assert_bits_equal(got_w, want_w)
