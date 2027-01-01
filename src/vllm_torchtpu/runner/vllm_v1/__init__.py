@@ -32,9 +32,12 @@ _load_custom_logitsprocs returns [] and the plugin and FQCN loaders it called
 are removed. worker/gpu_input_batch.py and sample/metadata.py drop upstream's
 ThinkingBudgetStateHolder (and InputBatch's reasoning_config parameter):
 TPUModelRunner enforces thinking_token_budget with
-runner/thinking_budget_tracker.py. spec_decode/ngram_proposer.py puts
-torch's thread count back after starting numba's OpenMP pool moves it,
-since torch.compile guards on that count.
+runner/thinking_budget_tracker.py. worker/gpu_input_batch.py also keeps the
+sampling metadata on the host: the TPU sampler builds its own padded device
+copies of temperature, top_p and top_k, and nothing on TPU reads device copies
+of the penalties, the allowed-token mask or the prompt token ids.
+spec_decode/ngram_proposer.py puts torch's thread count back after starting
+numba's OpenMP pool moves it, since torch.compile guards on that count.
 
 TPUModelRunner applies no custom logits processors, so config-time
 logits_processors are rejected (platforms/tpu_platform.py

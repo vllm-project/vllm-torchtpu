@@ -13,8 +13,9 @@
 # limitations under the License.
 
 # Copied from vLLM v0.33.0 vllm/v1/worker/gpu_input_batch.py, unchanged apart
-# from imports and the dropped thinking-budget state holder: TPU enforces
-# thinking_token_budget with runner/thinking_budget_tracker.py. See
+# from imports, the dropped thinking-budget state holder (TPU enforces
+# thinking_token_budget with runner/thinking_budget_tracker.py) and keeping
+# the sampling metadata on the host (see _make_sampling_metadata). See
 # vllm_torchtpu/runner/vllm_v1/__init__.py.
 
 # Datastructures defining a GPU input batch
@@ -39,7 +40,7 @@ from vllm_torchtpu.runner.vllm_v1.sample.logits_processor import (
     MoveDirectionality,
 )
 from vllm_torchtpu.runner.vllm_v1.sample.metadata import SamplingMetadata
-from vllm_torchtpu.runner.vllm_v1.utils import copy_slice, swap_dict_values
+from vllm_torchtpu.runner.vllm_v1.utils import swap_dict_values
 from vllm_torchtpu.runner.vllm_v1.worker.block_table import (
     MultiGroupBlockTable,
     SlotMappingMode,
@@ -197,10 +198,9 @@ class InputBatch:
             slot_mapping_modes=slot_mapping_modes,
         )
 
-        # Sampling-related.
-        self.temperature = torch.empty(
-            (max_num_reqs,), dtype=torch.float32, device=device
-        )
+        # Sampling-related. The sampling parameters, penalties and
+        # allowed-token mask have no device copy on TPU; see
+        # _make_sampling_metadata.
         self.temperature_cpu_tensor = torch.empty(
             (max_num_reqs,), dtype=torch.float32, device="cpu", pin_memory=PIN_MEMORY
         )
@@ -208,14 +208,12 @@ class InputBatch:
         self.greedy_reqs: set[str] = set()
         self.random_reqs: set[str] = set()
 
-        self.top_p = torch.empty((max_num_reqs,), dtype=torch.float32, device=device)
         self.top_p_cpu_tensor = torch.empty(
             (max_num_reqs,), dtype=torch.float32, device="cpu", pin_memory=PIN_MEMORY
         )
         self.top_p_cpu = self.top_p_cpu_tensor.numpy()
         self.top_p_reqs: set[str] = set()
 
-        self.top_k = torch.empty((max_num_reqs,), dtype=torch.int32, device=device)
         self.top_k_cpu_tensor = torch.empty(
             (max_num_reqs,), dtype=torch.int32, device="cpu", pin_memory=PIN_MEMORY
         )
@@ -223,9 +221,6 @@ class InputBatch:
         self.top_k_reqs: set[str] = set()
 
         # Frequency penalty related data structures
-        self.frequency_penalties = torch.empty(
-            (max_num_reqs,), dtype=torch.float, device=device
-        )
         self.frequency_penalties_cpu_tensor = torch.empty(
             (max_num_reqs,), dtype=torch.float, device="cpu", pin_memory=PIN_MEMORY
         )
@@ -233,9 +228,6 @@ class InputBatch:
         self.frequency_penalties_reqs: set[str] = set()
 
         # Presence penalty related data structures
-        self.presence_penalties = torch.empty(
-            (max_num_reqs,), dtype=torch.float, device=device
-        )
         self.presence_penalties_cpu_tensor = torch.empty(
             (max_num_reqs,), dtype=torch.float, device="cpu", pin_memory=PIN_MEMORY
         )
@@ -243,9 +235,6 @@ class InputBatch:
         self.presence_penalties_reqs: set[str] = set()
 
         # Repetition penalty related data structures
-        self.repetition_penalties = torch.empty(
-            (max_num_reqs,), dtype=torch.float, device=device
-        )
         self.repetition_penalties_cpu_tensor = torch.empty(
             (max_num_reqs,), dtype=torch.float, device="cpu", pin_memory=PIN_MEMORY
         )
@@ -283,7 +272,6 @@ class InputBatch:
         self.has_allowed_token_ids: set[str] = set()
         # NOTE(lufang): In the mask tensor, if the corresponding token allowed,
         # the value is False. Since we use masked_fill_ to set -inf.
-        self.allowed_token_ids_mask: torch.Tensor | None = None
         self.allowed_token_ids_mask_cpu_tensor: torch.Tensor | None = None
 
         # req_index -> bad_words_token_ids
@@ -449,12 +437,6 @@ class InputBatch:
                 if self.allowed_token_ids_mask_cpu_tensor is None:
                     # Lazy allocation for this tensor, which can be large.
                     # False means we don't fill with -inf.
-                    self.allowed_token_ids_mask = torch.zeros(
-                        self.max_num_reqs,
-                        self.vocab_size,
-                        dtype=torch.bool,
-                        device=self.device,
-                    )
                     self.allowed_token_ids_mask_cpu_tensor = torch.zeros(
                         self.max_num_reqs,
                         self.vocab_size,
@@ -853,48 +835,29 @@ class InputBatch:
 
     def _make_sampling_metadata(self) -> SamplingMetadata:
         num_reqs = self.num_reqs
-        if not self.all_greedy:
-            temperature = copy_slice(
-                self.temperature_cpu_tensor, self.temperature, num_reqs
-            )
-        else:
-            temperature = None
-        if not self.no_top_p:
-            copy_slice(self.top_p_cpu_tensor, self.top_p, num_reqs)
-        if not self.no_top_k:
-            copy_slice(self.top_k_cpu_tensor, self.top_k, num_reqs)
-
-        if not self.no_penalties:
-            # Since syncing these tensors is expensive only copy them
-            # if necessary i.e. if there are requests which require
-            # penalties to be applied during sampling.
-            copy_slice(
-                self.frequency_penalties_cpu_tensor, self.frequency_penalties, num_reqs
-            )
-            copy_slice(
-                self.presence_penalties_cpu_tensor, self.presence_penalties, num_reqs
-            )
-            copy_slice(
-                self.repetition_penalties_cpu_tensor,
-                self.repetition_penalties,
-                num_reqs,
-            )
+        # vllm-torchtpu: the sampling metadata stays on the host. The TPU
+        # runner samples with padded device copies it builds from the CPU
+        # tensors (TPUModelRunner._build_padded_sampling_params), applies
+        # repetition_penalty from repetition_penalties_cpu
+        # (runner/repetition_penalty.py) and never reads device copies made
+        # here. Upstream copies temperature, top_p, top_k, the penalties, the
+        # allowed-token mask and the prompt token ids to the device at the
+        # unpadded num_reqs, which on TPU needs a new program for every batch
+        # size.
+        temperature = (
+            None if self.all_greedy else self.temperature_cpu_tensor[:num_reqs]
+        )
 
         needs_prompt_token_ids = (
             not self.no_penalties
             or self.logits_processing_needs_token_ids[:num_reqs].any()
         )
-        # The device prompt tokens are used only for applying penalties or
-        # pooling methods that explicitly request GPU token IDs.
-        # Hence copy these tensors only when there are requests which
+        # The prompt tokens are used only for applying penalties or
+        # pooling methods that explicitly request token IDs.
+        # Hence build this tensor only when there are requests which
         # need penalties/step_pooler to be applied.
-        prompt_token_ids_cpu = (
-            self._make_prompt_token_ids_cpu_tensor() if needs_prompt_token_ids else None
-        )
         prompt_token_ids = (
-            prompt_token_ids_cpu.to(device=self.device, non_blocking=True)
-            if prompt_token_ids_cpu is not None
-            else None
+            self._make_prompt_token_ids_cpu_tensor() if needs_prompt_token_ids else None
         )
 
         # Only set output_token_ids if required by the current requests'
@@ -912,13 +875,8 @@ class InputBatch:
 
         allowed_token_ids_mask: torch.Tensor | None = None
         if not self.no_allowed_token_ids:
-            assert self.allowed_token_ids_mask is not None
-            copy_slice(
-                self.allowed_token_ids_mask_cpu_tensor,
-                self.allowed_token_ids_mask,
-                num_reqs,
-            )
-            allowed_token_ids_mask = self.allowed_token_ids_mask[:num_reqs]
+            assert self.allowed_token_ids_mask_cpu_tensor is not None
+            allowed_token_ids_mask = self.allowed_token_ids_mask_cpu_tensor[:num_reqs]
 
         # Build per-request logprob_token_ids mapping: req_index -> token_ids
         logprob_token_ids_by_index: dict[int, list[int]] | None = None
@@ -933,15 +891,15 @@ class InputBatch:
             temperature=temperature,
             all_greedy=self.all_greedy,
             all_random=self.all_random,
-            top_p=None if self.no_top_p else self.top_p[:num_reqs],
-            top_k=None if self.no_top_k else self.top_k[:num_reqs],
+            top_p=None if self.no_top_p else self.top_p_cpu_tensor[:num_reqs],
+            top_k=None if self.no_top_k else self.top_k_cpu_tensor[:num_reqs],
             generators=self.generators,
             max_num_logprobs=self.max_num_logprobs,
             logprob_token_ids=logprob_token_ids_by_index,
             prompt_token_ids=prompt_token_ids,
-            frequency_penalties=self.frequency_penalties[:num_reqs],
-            presence_penalties=self.presence_penalties[:num_reqs],
-            repetition_penalties=self.repetition_penalties[:num_reqs],
+            frequency_penalties=self.frequency_penalties_cpu_tensor[:num_reqs],
+            presence_penalties=self.presence_penalties_cpu_tensor[:num_reqs],
+            repetition_penalties=self.repetition_penalties_cpu_tensor[:num_reqs],
             output_token_ids=output_token_ids,
             spec_token_ids=self.spec_token_ids,
             no_penalties=self.no_penalties,

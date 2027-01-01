@@ -27,6 +27,7 @@ from vllm.utils.torch_utils import TORCH_DTYPE_TO_NUMPY_DTYPE, make_ndarray_with
 from vllm.v1.pool.metadata import PoolingMetadata
 from vllm.v1.utils import CpuGpuBuffer
 
+from tests.dispatch_test_utils import RecordOps
 from vllm_torchtpu.runner.vllm_v1.sample.logits_processor import LogitsProcessors
 from vllm_torchtpu.runner.vllm_v1.sample.metadata import SamplingMetadata
 from vllm_torchtpu.runner.vllm_v1.worker.block_table import (
@@ -743,3 +744,120 @@ def test_pooling_model_releases_prompt_embeds():
     input_batch.condense()
 
     assert req_index not in input_batch.req_prompt_embeds
+
+
+class _DeviceOps(RecordOps):
+    """Records the aten ops that touch a tensor on `device`, except views,
+    which compute nothing."""
+
+    def __init__(self, device: torch.device):
+        super().__init__()
+        self.device = device
+
+    def record(self, func, tensors):
+        if func.is_view or all(t.device != self.device for t in tensors):
+            return None
+        return str(func.overloadpacket)
+
+
+def test_sampling_params_stay_on_the_host():
+    """The TPU runner samples with padded copies it builds from the host
+    tensors, and torch-tpu compiles a program per shape of a device op, so a
+    batch change runs no device op at any batch size for the sampling
+    parameters, the penalties, the allowed-token mask or the prompt token ids,
+    and the metadata holds the host values. The meta device stands in for the
+    TPU."""
+    device = torch.device("meta")
+    input_batch = InputBatch(
+        max_num_reqs=6,
+        max_model_len=MAX_PROMPT_SIZE + NUM_OUTPUT_TOKENS,
+        max_num_batched_tokens=MAX_PROMPT_SIZE + NUM_OUTPUT_TOKENS,
+        device=device,
+        vocab_size=VOCAB_SIZE,
+        block_sizes=[16],
+        max_num_blocks_per_req=[64],
+    )
+    params = {
+        "greedy": SamplingParams(temperature=0.0),
+        "random": SamplingParams(temperature=1.0),
+        "top_k_top_p": SamplingParams(temperature=0.8, top_k=20, top_p=0.9),
+        "top_p": SamplingParams(temperature=1.0, top_p=0.5, logprobs=2),
+        "penalties": SamplingParams(
+            temperature=1.0,
+            frequency_penalty=0.5,
+            presence_penalty=-0.5,
+            repetition_penalty=1.2,
+        ),
+        "allowed_token_ids": SamplingParams(temperature=1.0, allowed_token_ids=[3, 7]),
+    }
+
+    def refresh_and_check():
+        with _DeviceOps(device) as device_ops:
+            input_batch.refresh_metadata()
+        assert device_ops.ops == []
+        metadata = input_batch.sampling_metadata
+        batch = [params[req_id] for req_id in input_batch.req_ids]
+        temperature = torch.tensor([p.temperature for p in batch])
+        top_p = torch.tensor([p.top_p for p in batch])
+        top_k = torch.tensor(
+            [p.top_k if p.top_k > 0 else VOCAB_SIZE for p in batch], dtype=torch.int32
+        )
+        allowed = torch.zeros((len(batch), VOCAB_SIZE), dtype=torch.bool)
+        for row, p in enumerate(batch):
+            if p.allowed_token_ids:
+                allowed[row] = True
+                allowed[row, p.allowed_token_ids] = False
+        for got, expected, expect_none in [
+            (metadata.temperature, temperature, input_batch.all_greedy),
+            (metadata.top_p, top_p, input_batch.no_top_p),
+            (metadata.top_k, top_k, input_batch.no_top_k),
+            (
+                metadata.frequency_penalties,
+                torch.tensor([p.frequency_penalty for p in batch]),
+                False,
+            ),
+            (
+                metadata.presence_penalties,
+                torch.tensor([p.presence_penalty for p in batch]),
+                False,
+            ),
+            (
+                metadata.repetition_penalties,
+                torch.tensor([p.repetition_penalty for p in batch]),
+                False,
+            ),
+            (
+                metadata.prompt_token_ids,
+                torch.tensor([[10, 11, 12]] * len(batch)),
+                input_batch.no_penalties,
+            ),
+            (
+                metadata.allowed_token_ids_mask,
+                allowed,
+                input_batch.no_allowed_token_ids,
+            ),
+        ]:
+            if expect_none:
+                assert got is None
+            else:
+                assert got is not None
+                assert got.device.type == "cpu"
+                assert torch.equal(got, expected)
+
+    for req_id, sampling_params in params.items():
+        input_batch.add_request(
+            CachedRequestState(
+                req_id=req_id,
+                prompt_token_ids=[10, 11, 12],
+                mm_features=[],
+                sampling_params=sampling_params,
+                block_ids=([],),
+                generator=None,
+                num_computed_tokens=0,
+                output_token_ids=[],
+            )
+        )
+        refresh_and_check()
+    input_batch.remove_request("random")
+    input_batch.condense()
+    refresh_and_check()

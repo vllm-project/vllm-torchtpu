@@ -1393,6 +1393,7 @@ def test_precompile_distributed_sampling_warms_all_subgraphs(monkeypatch):
         num_reqs_paddings=[4, 8],
         max_num_reqs=8,
         _precompile_timed=_timed,
+        _get_warmup_sampling_generator=lambda: torch.Generator(),
         select_sample_hidden_states=_rec_select,
         sample_distributed_topk_topp=lambda _h, t, _k, _p, u: _rec_sample(
             Mode.TOPK_TOPP, t, u

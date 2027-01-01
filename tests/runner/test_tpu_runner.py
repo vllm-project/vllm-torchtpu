@@ -54,6 +54,7 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
 )
 
+from tests.distributed.tpu_test_utils import run_in_isolated_process
 from vllm_torchtpu.distributed.kv_transfer.tpu_connector_stats import (
     TpuKVConnectorStats,
 )
@@ -4839,6 +4840,7 @@ def _precompile_runner(
             candidate_blocks, _VOCAB_SIZE
         ),
         _precompile_timed=lambda _name: contextlib.nullcontext(),
+        _get_warmup_sampling_generator=lambda: torch.Generator(),
         sample_from_logits_func=_recording_sampler(record),
         speculative_config=speculative_config,
     )
@@ -5189,6 +5191,246 @@ def test_runner_sampling_paths_draw_float32_uniform_noise(monkeypatch):
     assert seen_u_dtypes == [torch.float32, torch.float32]
 
 
+def _sample_chunk_noise_runner():
+    """`_precompile_runner` with what `_sample_chunk_logits` reads to sample a
+    chunk of two rows."""
+    runner = _precompile_runner(lambda u, variant: None)
+    padded_params = (
+        torch.ones((2, 1), dtype=torch.bfloat16),
+        torch.zeros((2, 1), dtype=torch.int32),
+        torch.ones((2, 1), dtype=torch.float32),
+    )
+    runner._build_padded_sampling_params = lambda start, end, logits: padded_params
+    runner._sampler_topk_candidates = lambda start, end, grammar: 0
+    runner._sampler_applies_topk_topp = lambda: True
+    return runner
+
+
+def _sample_chunk_noise(runner, generator):
+    TPUModelRunner._sample_chunk_logits(
+        runner,
+        runner._dummy_logits(2),
+        cur_start_idx=0,
+        cur_end_idx=2,
+        all_greedy=False,
+        grammar_output=None,
+        sampling_generator=generator,
+    )
+
+
+def _distributed_noise_runner():
+    """A runner stand-in for `_precompile_distributed_sampling` and
+    `_sample_distributed` with one bucket of two rows. The test stubs
+    `head_tp_and_shard_vocab`, so the owner is a placeholder."""
+    padded_params = (
+        torch.ones((2, 1), dtype=torch.float32),
+        torch.zeros((2, 1), dtype=torch.int32),
+        torch.ones((2, 1), dtype=torch.float32),
+    )
+
+    def tokens(hidden, *args):
+        return torch.zeros((hidden.shape[0], 1), dtype=torch.int64)
+
+    return SimpleNamespace(
+        _distributed_sampling_owner=object(),
+        pcp_manager=SimpleNamespace(uses_selected_logits_hidden_states=True),
+        model_config=SimpleNamespace(
+            get_hidden_size=lambda: 16, logprobs_mode="raw_logprobs"
+        ),
+        device=torch.device("cpu"),
+        _hidden_states_dtype=torch.bfloat16,
+        num_reqs_paddings=[2],
+        _precompile_timed=lambda _name: contextlib.nullcontext(),
+        input_batch=SimpleNamespace(req_ids=["r0", "r1"]),
+        _build_padded_sampling_params=lambda start, end, hidden, temp_dtype: (
+            padded_params
+        ),
+        sample_distributed_topk_topp=tokens,
+        sample_distributed_pure_temp=tokens,
+        sample_distributed_cutoff_search=tokens,
+        gather_distributed_sampled_logprobs=lambda hidden, token_ids: SimpleNamespace(
+            logprobs=torch.zeros(token_ids.shape)
+        ),
+    )
+
+
+def _sample_distributed_noise(runner, generator):
+    """One serving step in each vocab-parallel sampling mode."""
+    for mode in tpu_runner.distributed_sampling_ops.DistributedSamplingMode:
+        TPUModelRunner._sample_distributed(
+            runner,
+            torch.zeros((2, 16), dtype=torch.bfloat16),
+            mode,
+            0,
+            2,
+            generator,
+        )
+
+
+@pytest.mark.parametrize(
+    "make_runner, precompile, serve",
+    [
+        (
+            _sample_chunk_noise_runner,
+            TPUModelRunner._precompile_sample_from_logits,
+            _sample_chunk_noise,
+        ),
+        (
+            _distributed_noise_runner,
+            TPUModelRunner._precompile_distributed_sampling,
+            _sample_distributed_noise,
+        ),
+    ],
+    ids=["sample_from_logits", "vocab_parallel"],
+)
+def test_sampler_precompile_draws_noise_as_serving_does(
+    monkeypatch, make_runner, precompile, serve
+):
+    """Serving draws the sampler noise with the runner's generator, and on TPU
+    a draw with a generator is a different program from one without, so the
+    precompile draws it the same way, from its own generator: the first
+    sampled step of a bucket finds its program, and the serving generator is
+    left where it starts. Holds for the sampler on gathered logits and for the
+    vocab-parallel one, whose top-k/top-p, pure-temperature and cutoff-search
+    steps each draw their own noise. A serving step draws once, and the
+    precompile draws each kind once per bucket, so the test compares the kinds
+    of draw: the op, shape, dtype and arguments other than the generator."""
+    draws = []
+
+    def recording(draw):
+        def recorded(*args, **kwargs):
+            u = draw(*args, **kwargs)
+            draws.append((draw.__name__, u.shape, u.dtype, kwargs))
+            return u
+
+        return recorded
+
+    def kinds(draws):
+        return {
+            (
+                name,
+                shape,
+                dtype,
+                tuple(sorted((k, v) for k, v in kwargs.items() if k != "generator")),
+            )
+            for name, shape, dtype, kwargs in draws
+        }
+
+    monkeypatch.setattr(torch, "rand", recording(torch.rand))
+    monkeypatch.setattr(torch, "rand_like", recording(torch.rand_like))
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda *a, **k: None)
+    monkeypatch.setattr(
+        tpu_runner.distributed_sampling,
+        "head_tp_and_shard_vocab",
+        lambda _owner: (2, 4096),
+    )
+    serving = torch.Generator().manual_seed(7)
+    serving_state = serving.get_state()
+    warmup = torch.Generator().manual_seed(7)
+
+    runner = make_runner()
+    runner._get_sampling_generator = lambda: serving
+    runner._get_warmup_sampling_generator = lambda: warmup
+    precompile(runner)
+    warm_draws = list(draws)
+    assert warm_draws
+    assert all(kwargs.get("generator") is warmup for _, _, _, kwargs in warm_draws)
+    assert torch.equal(serving.get_state(), serving_state)
+
+    draws.clear()
+    serve(runner, serving)
+    assert all(kwargs.get("generator") is serving for _, _, _, kwargs in draws)
+    assert kinds(draws) == kinds(warm_draws)
+
+
+# The test below runs on the chip in a spawned child, and spawns_tpu_workers
+# runs it before tests that hold the chip in-process.
+
+_TPU_VOCAB_SIZE = 1024
+
+
+def _tpu_sampler_runner(input_batch):
+    """A runner built without __init__ that samples on the chip with the
+    compiled `sample_from_logits`, holding what
+    `_precompile_sample_from_logits` and `_sample_chunk_logits` read, including
+    the upload staging state (`_registered_h2d_sources`, `_unfenced_h2d_sources`)
+    that `_build_padded_sampling_params` reads through `stage_h2d_upload`."""
+    runner = object.__new__(TPUModelRunner)
+    runner.device = torch.device("tpu")
+    runner.model_config = SimpleNamespace(seed=0)
+    runner.parallel_config = SimpleNamespace(data_parallel_index=0)
+    runner.vocab_size = _TPU_VOCAB_SIZE
+    runner._hidden_states_dtype = torch.bfloat16
+    runner.num_reqs_paddings = [8, 16]
+    runner.speculative_config = None
+    runner.input_batch = input_batch
+    runner._sampling_generator = None
+    runner._warmup_sampling_generator = None
+    runner._registered_h2d_sources = set()
+    runner._unfenced_h2d_sources = []
+    # The real one also runs the pass under no_grad, as serving runs.
+    runner._precompile_timed = lambda _name: torch.no_grad()
+    runner.sample_from_logits_func = runner.sample_from_logits
+    return runner
+
+
+def _sampler_compiles_nothing_after_warmup_on_tpu():
+    from torch_tpu._internal import execution_mode
+
+    # The engine runs eager ops in this mode.
+    execution_mode.eager_mode = execution_mode.EagerMode.DEFER_AND_FUSE
+    torch._dynamo.reset()
+    top_k = torch.full((16,), _TPU_VOCAB_SIZE, dtype=torch.int32)
+    top_k[::2] = 20
+    top_p = torch.ones(16)
+    top_p[::2] = 0.9
+    input_batch = SimpleNamespace(
+        temperature_cpu_tensor=torch.full((16,), 0.8),
+        top_k_cpu_tensor=top_k,
+        top_p_cpu_tensor=top_p,
+        no_top_k=False,
+        no_top_p=False,
+    )
+    runner = _tpu_sampler_runner(input_batch)
+    # Both generators before any host-to-device copy, as load_model makes them.
+    serving = TPUModelRunner._get_sampling_generator(runner)
+    assert serving is not TPUModelRunner._get_warmup_sampling_generator(runner)
+    TPUModelRunner._precompile_sample_from_logits(runner)
+    compiles = torch.tpu._get_cache_stats().num_compilations
+
+    # (bucket, requests, whether a request sets top-k/top-p)
+    steps = [(8, 3, True), (16, 9, True), (16, 16, False), (8, 1, False), (8, 8, True)]
+    with torch.no_grad():
+        for bucket, num_reqs, topk_topp in steps:
+            input_batch.no_top_k = input_batch.no_top_p = not topk_topp
+            logits = torch.randn((bucket, _TPU_VOCAB_SIZE), dtype=torch.bfloat16)
+            tokens, _ = TPUModelRunner._sample_chunk_logits(
+                runner,
+                logits.to("tpu"),
+                cur_start_idx=0,
+                cur_end_idx=num_reqs,
+                all_greedy=False,
+                grammar_output=None,
+                sampling_generator=serving,
+            )
+            tokens = tokens.cpu()
+            assert tokens.shape == (bucket, 1)
+            assert bool(((tokens >= 0) & (tokens < _TPU_VOCAB_SIZE)).all())
+
+    assert torch.tpu._get_cache_stats().num_compilations == compiles
+
+
+@pytest.mark.tpu_test
+@pytest.mark.spawns_tpu_workers
+def test_sampler_compiles_nothing_after_warmup_on_tpu():
+    """The sampler precompile draws its noise with its own generator, and
+    serving draws it with the runner's, both as eager ops in DEFER_AND_FUSE
+    mode. Once each bucket is warmed, a sampled step with any request count,
+    with or without top-k/top-p, compiles nothing: the draw from the second
+    generator runs the program the precompile compiled."""
+    run_in_isolated_process(_sampler_compiles_nothing_after_warmup_on_tpu)
+
+
 def test_decode_metadata_cache_hit_updates_request_distribution_cpu():
     from runner_input_test_utils import (
         _make_runner,
@@ -5485,12 +5727,29 @@ def test_precompile_substitute_placeholder_token_matches_2d_sampled_tokens(monke
     assert int(out[5].item()) == 202
 
 
+def _record_generator_devices(monkeypatch):
+    """Patch torch.Generator to record the device each call asks for, and
+    return the real class and the record. These runners are on the CPU, where
+    a generator made without a device is on the runner's device anyway, so
+    the generator's own device cannot show that the runner passed one."""
+    real_generator = torch.Generator
+    devices = []
+
+    def recording_generator(*args, **kwargs):
+        devices.append(kwargs.get("device", args[0] if args else None))
+        return real_generator(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "Generator", recording_generator)
+    return real_generator, devices
+
+
 def test_load_model_eagerly_initializes_sampling_generator_before_transfers(
     monkeypatch,
 ):
-    """load_model allocates and seeds _sampling_generator before weight loading
-    so Step 0's sample_tokens never calls THPGenerator_pynew while async H2D
-    transfers from _prepare_inputs are in flight.
+    """load_model allocates and seeds _sampling_generator, and the sampler
+    precompile's _warmup_sampling_generator, before weight loading so neither
+    Step 0's sample_tokens nor the precompile calls THPGenerator_pynew while
+    async H2D transfers are in flight.
     """
     from vllm_torchtpu.runner import tpu_runner as tpu_runner_mod
 
@@ -5505,6 +5764,7 @@ def test_load_model_eagerly_initializes_sampling_generator_before_transfers(
             real_device("cpu") if dev == "tpu" else real_device(dev, *args, **kwargs)
         ),
     )
+    real_generator, generator_devices = _record_generator_devices(monkeypatch)
 
     class _StopAfterModelLoad(RuntimeError):
         pass
@@ -5512,6 +5772,10 @@ def test_load_model_eagerly_initializes_sampling_generator_before_transfers(
     def spy_get_sampling_generator(self):
         events.append("init_sampling_generator")
         return TPUModelRunner._get_sampling_generator(self)
+
+    def spy_get_warmup_sampling_generator(self):
+        events.append("init_warmup_sampling_generator")
+        return TPUModelRunner._get_warmup_sampling_generator(self)
 
     def fake_get_tpu_quantization_config(_vllm_config):
         events.append("get_tpu_quantization_config")
@@ -5532,16 +5796,55 @@ def test_load_model_eagerly_initializes_sampling_generator_before_transfers(
         kv_cache_manager=SimpleNamespace(),
         is_pooling_model=False,
         _sampling_generator=None,
+        _warmup_sampling_generator=None,
     )
     runner._get_sampling_generator = spy_get_sampling_generator.__get__(runner)
+    runner._get_warmup_sampling_generator = spy_get_warmup_sampling_generator.__get__(
+        runner
+    )
+    runner._new_sampling_generator = TPUModelRunner._new_sampling_generator.__get__(
+        runner
+    )
 
     with pytest.raises(_StopAfterModelLoad):
         TPUModelRunner.load_model(runner)
 
-    assert events == ["init_sampling_generator", "get_tpu_quantization_config"]
-    assert isinstance(runner._sampling_generator, torch.Generator)
+    assert events == [
+        "init_sampling_generator",
+        "init_warmup_sampling_generator",
+        "get_tpu_quantization_config",
+    ]
+    assert generator_devices == [runner.device, runner.device]
+    assert isinstance(runner._sampling_generator, real_generator)
     assert runner._sampling_generator.initial_seed() == 42
+    assert runner._sampling_generator.device == runner.device
     assert TPUModelRunner._get_sampling_generator(runner) is runner._sampling_generator
+    warmup = runner._warmup_sampling_generator
+    assert isinstance(warmup, real_generator)
+    assert warmup is not runner._sampling_generator
+    assert warmup.initial_seed() == 42
+    assert warmup.device == runner.device
+    assert TPUModelRunner._get_warmup_sampling_generator(runner) is warmup
+
+
+def test_warmup_sampling_generator_is_made_on_a_runner_built_without_init(monkeypatch):
+    """A runner built without __init__, as many runner unit tests build it,
+    still gets the warm-up generator lazily: seeded from model_config.seed,
+    on the runner's device, and kept on the instance."""
+    real_generator, generator_devices = _record_generator_devices(monkeypatch)
+    runner = object.__new__(TPUModelRunner)
+    runner.device = torch.device("cpu")
+    runner.model_config = SimpleNamespace(seed=7)
+    runner.parallel_config = SimpleNamespace(data_parallel_index=0)
+
+    warmup = TPUModelRunner._get_warmup_sampling_generator(runner)
+
+    assert generator_devices == [runner.device]
+    assert isinstance(warmup, real_generator)
+    assert warmup.initial_seed() == 7
+    assert warmup.device == runner.device
+    assert runner._warmup_sampling_generator is warmup
+    assert TPUModelRunner._warmup_sampling_generator is None
 
 
 def _sampling_generator_runner(
@@ -5550,7 +5853,7 @@ def _sampling_generator_runner(
     data_parallel_index: int,
     rank: int = 0,
 ) -> SimpleNamespace:
-    return SimpleNamespace(
+    runner = SimpleNamespace(
         device=torch.device("cpu"),
         model_config=SimpleNamespace(seed=seed),
         parallel_config=SimpleNamespace(
@@ -5558,7 +5861,12 @@ def _sampling_generator_runner(
             rank=rank,
         ),
         _sampling_generator=None,
+        _warmup_sampling_generator=None,
     )
+    runner._new_sampling_generator = TPUModelRunner._new_sampling_generator.__get__(
+        runner
+    )
+    return runner
 
 
 def _upstream_dp_seed(
@@ -5631,6 +5939,23 @@ def test_sampling_generator_seed_matches_across_tp_ranks_in_same_dp_rank():
         torch.rand((8,), generator=gen_zero),
         torch.rand((8,), generator=gen_one),
     )
+
+
+@pytest.mark.parametrize("data_parallel_index", [0, 1, 3])
+def test_warmup_sampling_generator_is_seeded_like_the_serving_one(
+    data_parallel_index: int,
+):
+    """One helper builds both generators, so the precompile's warm-up
+    generator gets the serving seed on every DP replica, as its own object."""
+    runner = _sampling_generator_runner(
+        seed=42, data_parallel_index=data_parallel_index
+    )
+
+    serving = TPUModelRunner._get_sampling_generator(runner)
+    warmup = TPUModelRunner._get_warmup_sampling_generator(runner)
+
+    assert warmup is not serving
+    assert warmup.initial_seed() == serving.initial_seed()
 
 
 def test_truncate_rope_caches_suppresses_warning_when_in_graph_enabled(

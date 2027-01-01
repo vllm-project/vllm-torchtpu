@@ -73,6 +73,7 @@ def _runner(seen, speculative=False):
         model_config=SimpleNamespace(max_logprobs=5),
         _hidden_states_dtype=torch.float32,
         _precompile_timed=lambda name: contextlib.nullcontext(),
+        _get_warmup_sampling_generator=lambda: torch.Generator(),
         _dummy_logits=logits,
         _topk_candidate_blocks=lambda: 0,
         sample_from_logits_func=lambda logits, *args, **kwargs: logits,

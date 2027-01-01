@@ -895,6 +895,7 @@ class TPUModelRunner(GPUModelRunner):
     # Default for a runner built without __init__.
     _pp_handoff: PPBuffered | None = None
     _dp_step_other_decode: bool = False
+    _warmup_sampling_generator: torch.Generator | None = None
     _bounded_replay: bounded_replay.BoundedReplayTracker | None = None
     _needs_host_schedule: bool = False
     _token_lookback: token_lookback.TokenLookbackBuffer | None = None
@@ -1390,6 +1391,8 @@ class TPUModelRunner(GPUModelRunner):
         # Dedicated RNG for non-greedy sampling, to keep the draws consistent
         # across a replica's TP ranks (else they diverge -> collective hang).
         self._sampling_generator: torch.Generator | None = None
+        # The sampler precompile's RNG; see _get_warmup_sampling_generator.
+        self._warmup_sampling_generator: torch.Generator | None = None
         # JAX Mesh for shard_map ops in TPU kernels. Real DP is vLLM
         # multi-engine DP, so this per-worker mesh only has a model axis.
         self.mesh = self._create_mesh_for_parallelism()
@@ -5762,20 +5765,41 @@ class TPUModelRunner(GPUModelRunner):
             return None
         return self.spec_decode_manager.take_draft_token_ids()
 
+    def _new_sampling_generator(self) -> torch.Generator:
+        """Return a new generator on ``self.device`` seeded with
+        ``model_config.seed``, mixed with ``data_parallel_index`` on DP replicas
+        other than the first, so TP ranks in one replica share the seed and
+        distinct DP replicas do not. Both sampling generators are built here."""
+        seed = int(self.model_config.seed or 0)
+        data_parallel_index = self.parallel_config.data_parallel_index
+        if data_parallel_index:
+            seed_sequence = np.random.SeedSequence((seed, data_parallel_index))
+            seed = int(seed_sequence.generate_state(1)[0])
+        gen = torch.Generator(device=self.device)
+        gen.manual_seed(seed)
+        return gen
+
     def _get_sampling_generator(self) -> torch.Generator:
         """Return the dedicated non-greedy sampling generator, seeded once.
 
         TP ranks in one replica share a seed; distinct DP replicas do not."""
         if self._sampling_generator is None:
-            seed = int(self.model_config.seed or 0)
-            data_parallel_index = self.parallel_config.data_parallel_index
-            if data_parallel_index:
-                seed_sequence = np.random.SeedSequence((seed, data_parallel_index))
-                seed = int(seed_sequence.generate_state(1)[0])
-            gen = torch.Generator(device=self.device)
-            gen.manual_seed(seed)
-            self._sampling_generator = gen
+            self._sampling_generator = self._new_sampling_generator()
         return self._sampling_generator
+
+    def _get_warmup_sampling_generator(self) -> torch.Generator:
+        """Return the generator the sampler precompile draws its noise with.
+
+        Serving draws the noise with ``_get_sampling_generator()``, and on TPU
+        a draw with a generator is a different program from one without, so
+        the precompile draws with a generator too. A separate one, seeded the
+        same way (``_new_sampling_generator``), leaves the serving stream
+        untouched. Initialized eagerly in ``load_model`` next to the serving
+        generator (see the comment there), with a lazy fallback for unit tests.
+        """
+        if self._warmup_sampling_generator is None:
+            self._warmup_sampling_generator = self._new_sampling_generator()
+        return self._warmup_sampling_generator
 
     @torch.no_grad()
     def _update_mamba_slot_read_offsets(
@@ -7160,12 +7184,13 @@ class TPUModelRunner(GPUModelRunner):
         self.device = self.device_config.device
         self.vllm_config.device_config = self.device_config
         if not self.is_pooling_model:
-            # Allocate and seed the device RNG before any non_blocking=True H2D
+            # Allocate and seed the device RNGs before any non_blocking=True H2D
             # transfer runs: THPGenerator_pynew / manual_seed block in
             # TpuMallocAndMemcpyHtoD while holding the GIL, which deadlocks if
             # libtpu's DMA completion thread is waiting on the GIL to decref a
             # host tensor from an in-flight async H2D copy.
             self._get_sampling_generator()
+            self._get_warmup_sampling_generator()
 
         # Set TPU-specific quantization config before model loading.
         # This ensures that TPU-compatible quantization methods are used
@@ -8525,6 +8550,9 @@ class TPUModelRunner(GPUModelRunner):
         search_width = distributed_sampling_ops.rng_width(
             mode.SEARCH_TOPK_TOPP, tp_size, shard_vocab
         )
+        # The noise is drawn as _sample_distributed draws it, with a generator,
+        # so the first sampled step of each bucket finds its program.
+        generator = self._get_warmup_sampling_generator()
         # Iterate unrotated: distributed sampling graphs contain TP collectives,
         # so every TP rank must warm buckets in identical order.
         with self._precompile_timed("distributed_sampling"):
@@ -8552,6 +8580,7 @@ class TPUModelRunner(GPUModelRunner):
                     (num_reqs, topk_topp_width),
                     dtype=torch.float32,
                     device=self.device,
+                    generator=generator,
                 )
                 out_topk = self.sample_distributed_topk_topp(
                     dummy_hidden,
@@ -8565,6 +8594,7 @@ class TPUModelRunner(GPUModelRunner):
                     (num_reqs, pure_temp_width),
                     dtype=torch.float32,
                     device=self.device,
+                    generator=generator,
                 )
                 out_pure = self.sample_distributed_pure_temp(
                     dummy_hidden, dummy_temperatures, pure_temp_u
@@ -8574,6 +8604,7 @@ class TPUModelRunner(GPUModelRunner):
                     (num_reqs, search_width),
                     dtype=torch.float32,
                     device=self.device,
+                    generator=generator,
                 )
                 # top_k=None and top_k=tensor compile to separate graphs.
                 for search_top_k in (None, dummy_top_k):
@@ -8702,6 +8733,7 @@ class TPUModelRunner(GPUModelRunner):
                 logger.info("  -- num_rows: %d", num_rows)
 
     def _precompile_sample_from_logits(self) -> None:
+        generator = self._get_warmup_sampling_generator()
         with self._precompile_timed("sample_from_logits"):
             for num_reqs in _rotate_precompile_sweep(
                 self.num_reqs_paddings, "sample_from_logits"
@@ -8710,7 +8742,11 @@ class TPUModelRunner(GPUModelRunner):
                 dummy_temperatures = torch.ones(
                     (num_reqs, 1), dtype=self._hidden_states_dtype
                 ).to(self.device)
-                dummy_u = torch.rand_like(dummy_logits, dtype=torch.float32)
+                # Drawn as _sample_chunk_logits draws it, with a generator, so
+                # the first sampled step of each bucket finds its program.
+                dummy_u = torch.rand_like(
+                    dummy_logits, dtype=torch.float32, generator=generator
+                )
                 dummy_top_k = torch.zeros((num_reqs, 1), dtype=torch.int32).to(
                     self.device
                 )
