@@ -33,6 +33,7 @@ from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v2 import (
 )
 from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v2.wrapper import (
     ragged_gather_reduce_v2,
+    ragged_gather_reduce_v2_raw_f32,
 )
 from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v3 import (
     ragged_gather_reduce as ragged_gather_reduce_v3,
@@ -206,6 +207,27 @@ class ScatterTest(jtu.JaxTestCase):
         )
         actual = ragged_gather_reduce_v2(x, indices, topk_weights, valid_rows_mask, rgs)
         np.testing.assert_allclose(actual, desired, atol=1e-2, rtol=1e-2)
+
+    def test_sc_ragged_gather_reduce_v2_raw_f32_matches_masked_bf16(self):
+        """Raw FP32 + mask output matches ragged_gather_reduce_v2 bit-for-bit."""
+        info = pltpu.get_tpu_info()
+        if get_sparse_core_info(info) is None:
+            self.skipTest("no SparseCore on this TPU")
+        key = jax.random.key(42)
+        k1, k2, k3, k4 = jax.random.split(key, 4)
+        n, hidden, rgs = 32768, 6144, 8
+        x = jax.random.normal(k1, (n, hidden), jnp.bfloat16)
+        indices = jax.random.randint(k2, (n,), 0, n, jnp.int32)
+        tw = jax.random.normal(k3, (n,), jnp.bfloat16)
+        valid = jax.random.uniform(k4, (n,)) < 0.25
+
+        expected = ragged_gather_reduce_v2(x, indices, tw, valid, rgs)
+        raw_f32, mask = ragged_gather_reduce_v2_raw_f32(x, indices, tw, valid, rgs)
+        self.assertEqual(raw_f32.dtype, jnp.float32)
+        actual = jnp.where(
+            mask[: n // rgs, None], raw_f32[: n // rgs, :hidden], jnp.float32(0.0)
+        ).astype(jnp.bfloat16)
+        np.testing.assert_array_equal(np.asarray(actual), np.asarray(expected))
 
     def test_sc_ragged_gather_reduce_v2_multiwindow(self):
         """v2 is correct when the input spans multiple resident sort-permutation

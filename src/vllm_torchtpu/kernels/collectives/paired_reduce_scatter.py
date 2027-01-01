@@ -126,3 +126,190 @@ def paired_reduce_scatter(x: jax.Array, *, axis_name: str) -> jax.Array:
             vmem_limit_bytes=pltpu.get_tpu_info().vmem_capacity_bytes * 7 // 8,
         ),
     )(x)
+
+
+def paired_reduce_scatter_f32_masked(
+    x_f32: jax.Array, mask: jax.Array, *, axis_name: str
+) -> jax.Array:
+    """Fused mask + FP32->BF16 cast + paired EP4 reduce-scatter.
+
+    Consumes the raw FP32 output ``(>=4096, 6144)`` and per-row validity mask
+    from ``sc_ragged_gather_reduce_v2`` directly in VMEM, eliminating the
+    standalone HBM ``f32 -> bf16`` post-processing fusion while preserving the
+    exact BF16 two-hop reduction tree and ICI byte volume.
+    """
+    if (
+        x_f32.ndim != 2
+        or x_f32.shape[0] < 4096
+        or x_f32.shape[1] != 6144
+        or x_f32.dtype != jnp.float32
+        or mask.ndim != 1
+        or mask.shape[0] < 4096
+        or jax.lax.axis_size(axis_name) != 4
+    ):
+        raise ValueError(
+            "Expected four ranks with FP32[>=4096,6144] and mask[>=4096] per rank"
+        )
+    rows, width = 1024, 6144
+    tile = 64
+    count = rows // tile
+    mask_i32 = jnp.broadcast_to(mask[:4096].astype(jnp.int32)[:, None], (4096, 128))
+
+    def kernel(
+        src,
+        mask_ref,
+        dst,
+        buf,
+        send_buf,
+        stage_f32,
+        local_bf16,
+        load_sem,
+        send,
+        recv,
+        write,
+    ):
+        rank = jax.lax.axis_index(axis_name)
+        barrier = pltpu.get_barrier_semaphore()
+        for bit in (1, 2):
+            pl.semaphore_signal(barrier, 1, device_id={axis_name: rank ^ bit})
+        pl.semaphore_wait(barrier, 2)
+
+        def wait(ref, sem):
+            pltpu.make_async_copy(ref, ref, sem).wait()
+
+        def block(ref, index, k):
+            return ref.at[pl.ds(index * rows + k * tile, tile), :]
+
+        def load_tile_f32(index, k, dst_vmem, sem):
+            pltpu.make_async_copy(block(src, index, k), dst_vmem, sem).start()
+
+        def mask_and_cast(v_f32, dst_bf16, index, k):
+            base = index * rows + k * tile
+            for offset in range(0, tile, 16):
+                s = pl.ds(offset, 16)
+                m = mask_ref[pl.ds(base + offset, 16), 0:1] != 0
+                v = jnp.where(m, v_f32[s, :], jnp.float32(0.0))
+                dst_bf16[s, :] = v.astype(jnp.bfloat16)
+
+        def merge(a, b):
+            for offset in range(0, tile, 16):
+                s = pl.ds(offset, 16)
+                a[s, :] = a[s, :] + b[s, :]
+
+        def start_send_load(k):
+            for j in (1, 0):
+                load_tile_f32(
+                    rank ^ (2 * j + 1),
+                    k,
+                    stage_f32.at[k % 2, j],
+                    load_sem.at[k % 2, j],
+                )
+
+        start_send_load(0)
+
+        @pl.loop(0, count)
+        def exchange_local(k):
+            @pl.when(k + 1 < count)
+            def prefetch_send():
+                start_send_load(k + 1)
+
+            slot = k % 2
+
+            def send_one(j):
+                sb = send_buf.at[slot, j]
+
+                @pl.when(k >= 2)
+                def wait_prev_send():
+                    wait(sb, send.at[slot, j])
+
+                sf = stage_f32.at[slot, j]
+                wait(sf, load_sem.at[slot, j])
+                mask_and_cast(sf, sb, rank ^ (2 * j + 1), k)
+                pltpu.make_async_remote_copy(
+                    sb,
+                    block(buf, j, k),
+                    send.at[slot, j],
+                    recv.at[j, k],
+                    device_id={axis_name: rank ^ 1},
+                ).start()
+
+            send_one(1)
+            send_one(0)
+
+        def start_local_load(k):
+            for j in (1, 0):
+                load_tile_f32(
+                    rank ^ (2 * j),
+                    k,
+                    stage_f32.at[k % 2, j],
+                    load_sem.at[k % 2, j],
+                )
+
+        start_local_load(0)
+
+        @pl.loop(0, count)
+        def reduce_local(k):
+            @pl.when(k + 1 < count)
+            def prefetch_local():
+                start_local_load(k + 1)
+
+            for j in (1, 0):
+                lf = stage_f32.at[k % 2, j]
+                wait(lf, load_sem.at[k % 2, j])
+                lb = local_bf16.at[j]
+                mask_and_cast(lf, lb, rank ^ (2 * j), k)
+                a = block(buf, j, k)
+                wait(a, recv.at[j, k])
+                merge(a, lb)
+                if j == 1:
+                    pltpu.make_async_remote_copy(
+                        a,
+                        block(buf, 2, k),
+                        send.at[2, 0],
+                        recv.at[2, k],
+                        device_id={axis_name: rank ^ 2},
+                    ).start()
+
+        @pl.loop(0, count)
+        def reduce_remote(k):
+            a = block(buf, 0, k)
+            b = block(buf, 2, k)
+            wait(b, recv.at[2, k])
+            merge(a, b)
+            pltpu.make_async_copy(a, block(dst, 0, k), write).start()
+
+        wait(dst, write)
+        for slot in (0, 1):
+            for j in (0, 1):
+                wait(send_buf.at[slot, j], send.at[slot, j])
+        wait(dst, send.at[2, 0])
+
+    dma = pltpu.SemaphoreType.DMA
+    return pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((rows, width), jnp.bfloat16),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=0,
+            in_specs=[
+                pl.BlockSpec(memory_space=pl.ANY),
+                pl.BlockSpec(memory_space=pltpu.VMEM),
+            ],
+            out_specs=pl.BlockSpec(memory_space=pl.ANY),
+            scratch_shapes=[
+                pltpu.VMEM((3 * rows, width), jnp.bfloat16),
+                pltpu.VMEM((2, 2, tile, width), jnp.bfloat16),
+                pltpu.VMEM((2, 2, tile, width), jnp.float32),
+                pltpu.VMEM((2, tile, width), jnp.bfloat16),
+                dma((2, 2)),
+                dma((3, 2)),
+                dma((3, count)),
+                dma,
+            ],
+            grid=(),
+        ),
+        name="paired_reduce_scatter_f32_masked",
+        compiler_params=pltpu.CompilerParams(
+            collective_id=0,
+            vmem_limit_bytes=pltpu.get_tpu_info().vmem_capacity_bytes * 7 // 8,
+        ),
+    )(x_f32, mask_i32)

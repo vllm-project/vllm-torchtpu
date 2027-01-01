@@ -1341,6 +1341,23 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
 
         if paired_ops is not None:
             assert layer._experts_start is not None
+            if paired_ops.has_shared_experts:
+                from vllm_torchtpu.layers.adapter.paired_moe import (
+                    SHARED_EXPERT_BUFFERS,
+                )
+
+                shared_args = tuple(getattr(layer, n) for n in SHARED_EXPERT_BUFFERS)
+                return paired_ops.moe(
+                    x,
+                    layer.w13_weight,
+                    layer.w2_weight,
+                    layer.w13_weight_scale_inv,
+                    layer.w2_weight_scale_inv,
+                    topk_weights,
+                    topk_ids,
+                    layer._experts_start.reshape(1),
+                    *shared_args,
+                )
             return paired_ops.moe(
                 x,
                 layer.w13_weight,
