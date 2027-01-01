@@ -107,6 +107,7 @@ if TYPE_CHECKING:
     TPU_GDN_QKVZ_KERNEL_LAYOUT: bool = False
     TPU_ENABLE_GDN_DYNAMIC_TILING: bool = False
     TPU_GDN_PREFILL_CHECKPOINT: bool = True
+    TPU_GDN_VECTOR_METADATA: bool = False
     TPU_MOE_SKIP_PADDED_TOKENS: bool = False
     TPU_MOE_HIERARCHICAL_EP: bool = False
     TPU_MOE_ROUTER_TOPK: str = "rowmax"
@@ -537,6 +538,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # block boundary. Set it to the same value on every rank and PP stage: the
     # scheduler requires identical MambaSpecs.
     "TPU_GDN_PREFILL_CHECKPOINT": env_bool("TPU_GDN_PREFILL_CHECKPOINT", default=True),
+    # Pooled PCP GDN prefill (gdn_pcp_fused): build the per-step stage and
+    # tile metadata without while loops. Each GDN layer's op rebuilds the
+    # metadata; the loop builder runs its scalar loops once per stage, rank
+    # slot and tile. Same arrays.
+    "TPU_GDN_VECTOR_METADATA": env_bool("TPU_GDN_VECTOR_METADATA", default=False),
     # Register the DeepSeek-V4 / V4.1 tokenizers that honor continue_final_message.
     # Off by default so tokenizer behavior matches stock vLLM; set it to 1 for
     # evals that use prefilled assistant turns (e.g. the DSv4 benchmark configs).

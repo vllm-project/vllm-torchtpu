@@ -162,25 +162,8 @@ def test_pooled_local_hands_checkpoint_operands_to_the_kernel(monkeypatch):
     assert seen["kwargs"]["prefill_ckpt_indices"] is ids
 
 
-@pytest.mark.parametrize("with_checkpoints", [False, True])
-def test_pcp_projection_wrapper_hands_checkpoint_operands_to_the_kernel(
-    monkeypatch, with_checkpoints
-):
-    seen = {}
-
-    def fake_kernel(*args, **kwargs):
-        seen["offsets_is_none"] = kwargs["prefill_ckpt_offsets"] is None
-        seen["ids_is_none"] = kwargs["prefill_ckpt_indices"] is None
-        pool = args[5]
-        out = jnp.zeros((NUM_TOKENS, 2, 4), jnp.float32)
-        if not with_checkpoints:
-            return pool, out, out
-        tag = (
-            kwargs["prefill_ckpt_offsets"].sum()
-            + 1000 * kwargs["prefill_ckpt_indices"].sum()
-        )
-        return pool, out + tag, out
-
+def _run_pcp_projection_wrapper(monkeypatch, fake_kernel, **kwargs):
+    """Run the fused PCP projection wrapper on one device with fake_kernel."""
     monkeypatch.setattr(
         gdn_attention.gdn_pcp_fused_wrapper,
         "fused_qkvz_projection_pcp_gdn",
@@ -193,14 +176,7 @@ def test_pcp_projection_wrapper_hands_checkpoint_operands_to_the_kernel(
         lambda: pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1),
     )
     mesh = Mesh(np.asarray(jax.devices()[:1]).reshape(1, 1), ("pcp", "tp"))
-    ckpt_kwargs = {}
-    if with_checkpoints:
-        ckpt_kwargs = dict(
-            prefill_ckpt_offsets=jnp.array([0, 0, 3072, 0], jnp.int32),
-            prefill_ckpt_indices=jnp.array([-1, -1, 5, -1], jnp.int32),
-        )
-
-    _, output, _ = gdn_attention.run_jax_gdn_attention_pooled_pcp_prefill_projection(
+    return gdn_attention.run_jax_gdn_attention_pooled_pcp_prefill_projection(
         jnp.zeros((NUM_TOKENS, 8), jnp.bfloat16),
         jnp.zeros((32, 8), jnp.bfloat16),
         None,
@@ -224,10 +200,62 @@ def test_pcp_projection_wrapper_hands_checkpoint_operands_to_the_kernel(
         pcp_size=1,
         interleave_size=4,
         mesh=mesh,
-        **ckpt_kwargs,
+        **kwargs,
     )
+
+
+@pytest.mark.parametrize("with_checkpoints", [False, True])
+def test_pcp_projection_wrapper_hands_checkpoint_operands_to_the_kernel(
+    monkeypatch, with_checkpoints
+):
+    seen = {}
+
+    def fake_kernel(*args, **kwargs):
+        seen["offsets_is_none"] = kwargs["prefill_ckpt_offsets"] is None
+        seen["ids_is_none"] = kwargs["prefill_ckpt_indices"] is None
+        pool = args[5]
+        out = jnp.zeros((NUM_TOKENS, 2, 4), jnp.float32)
+        if not with_checkpoints:
+            return pool, out, out
+        tag = (
+            kwargs["prefill_ckpt_offsets"].sum()
+            + 1000 * kwargs["prefill_ckpt_indices"].sum()
+        )
+        return pool, out + tag, out
+
+    ckpt_kwargs = {}
+    if with_checkpoints:
+        ckpt_kwargs = dict(
+            prefill_ckpt_offsets=jnp.array([0, 0, 3072, 0], jnp.int32),
+            prefill_ckpt_indices=jnp.array([-1, -1, 5, -1], jnp.int32),
+        )
+
+    _, output, _ = _run_pcp_projection_wrapper(monkeypatch, fake_kernel, **ckpt_kwargs)
 
     assert seen["offsets_is_none"] is not with_checkpoints
     assert seen["ids_is_none"] is not with_checkpoints
     if with_checkpoints:
         assert float(output[0, 0, 0]) == 3072 + 1000 * 2
+
+
+@pytest.mark.parametrize(
+    ("value", "vectorized"), [(None, False), ("0", False), ("1", True)]
+)
+def test_pcp_projection_wrapper_follows_the_vector_metadata_switch(
+    monkeypatch, value, vectorized
+):
+    seen = {}
+
+    def fake_kernel(*args, **kwargs):
+        seen["vectorized_metadata"] = kwargs["vectorized_metadata"]
+        out = jnp.zeros((NUM_TOKENS, 2, 4), jnp.float32)
+        return args[5], out, out
+
+    if value is None:
+        monkeypatch.delenv("TPU_GDN_VECTOR_METADATA", raising=False)
+    else:
+        monkeypatch.setenv("TPU_GDN_VECTOR_METADATA", value)
+
+    _run_pcp_projection_wrapper(monkeypatch, fake_kernel)
+
+    assert seen["vectorized_metadata"] is vectorized

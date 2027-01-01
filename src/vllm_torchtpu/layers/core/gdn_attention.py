@@ -27,6 +27,7 @@ from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import PartitionSpec as P
 from vllm import envs
 
+from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.kernels.experimental.gdn_pcp_fused import (
     pcp_wrapper as gdn_pcp_fused_wrapper,
 )
@@ -1146,6 +1147,7 @@ def run_jax_gdn_attention_pooled_pcp_prefill_projection(
     geometry = derive_gdn_head_geometry(n_kq, n_v, pcp_size)
     local_n_v = geometry.local_num_v_heads
     local_conv_dim = geometry.local_conv_dim(d_k, d_v)
+    vectorized_metadata = tpu_envs.TPU_GDN_VECTOR_METADATA
 
     tp_axis = _gdn_tp_axis_name(mesh)
     pcp_tp_state_axis = _gdn_pcp_tp_state_axis(pcp_axis, tp_axis)
@@ -1287,6 +1289,7 @@ def run_jax_gdn_attention_pooled_pcp_prefill_projection(
             recurrent_state_dtype=jnp.dtype(recurrent_state_dtype),
             prefill_ckpt_offsets=prefill_ckpt_offsets_,
             prefill_ckpt_indices=prefill_ckpt_indices_,
+            vectorized_metadata=vectorized_metadata,
         )
         return pool.reshape(pool_shape), output, z
 

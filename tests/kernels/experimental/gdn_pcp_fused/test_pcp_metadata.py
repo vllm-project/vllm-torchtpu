@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import functools
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -394,7 +396,7 @@ def _prefill_ckpt_case(lengths, ckpt_offsets, *, max_num_seqs):
     return (seq_lens, query_start, state_indices, distribution), jnp.asarray(ckpt)
 
 
-def _build_pcp8(cfg, inputs, prefill_ckpt_offsets=None):
+def _build_pcp8(cfg, inputs, prefill_ckpt_offsets=None, *, vectorized=False):
     seq_lens, query_start, state_indices, distribution = inputs
     return pcp_metadata.compute_pcp_stage_metadata(
         cfg,
@@ -409,6 +411,7 @@ def _build_pcp8(cfg, inputs, prefill_ckpt_offsets=None):
         num_qkv_out_blocks=_CKPT_NUM_QKV_OUT_BLOCKS,
         num_projection_out_blocks=_CKPT_NUM_PROJECTION_OUT_BLOCKS,
         prefill_ckpt_offsets=prefill_ckpt_offsets,
+        vectorized=vectorized,
     )
 
 
@@ -810,3 +813,189 @@ def test_prefill_ckpt_pcp8_projection_work_exactly_once(lengths, ckpt_offsets):
                 num_qkv_out_blocks=_CKPT_NUM_QKV_OUT_BLOCKS,
                 num_projection_out_blocks=_CKPT_NUM_PROJECTION_OUT_BLOCKS,
             )
+
+
+def _assert_same_arrays(actual, expected):
+    """Equal leaves, dtypes and shapes, padding past the active prefixes
+    included."""
+    _assert_pytree_array_equal(actual, expected)
+    for actual_leaf, expected_leaf in zip(
+        jax.tree.leaves(actual), jax.tree.leaves(expected)
+    ):
+        assert actual_leaf.dtype == expected_leaf.dtype
+        assert actual_leaf.shape == expected_leaf.shape
+
+
+def _random_lengths(rng, total, num_requests):
+    cuts = np.sort(rng.integers(0, total + 1, size=num_requests))
+    return np.diff(cuts, prepend=0)
+
+
+def _random_ckpt_offsets(rng, lengths, max_num_seqs):
+    """Checkpoint offsets mid-tile, on a tile end, or outside (0, length)."""
+    offsets = np.zeros((max_num_seqs,), dtype=np.int32)
+    for request, length in enumerate(lengths):
+        kind = rng.integers(4)
+        if kind == 0 and length > 1:
+            offsets[request] = rng.integers(1, length)
+        elif kind == 1 and length > 64:
+            offsets[request] = 64 * rng.integers(1, (length - 1) // 64 + 1)
+        elif kind == 2:
+            offsets[request] = rng.choice([0, length])
+    return jnp.asarray(offsets)
+
+
+@functools.lru_cache
+def _pcp8_builders(batch_size):
+    """Jitted loop and vectorized PCP8 builders, keyed by vectorized."""
+    cfg = _cfg(batch_size=batch_size)
+    return {
+        vectorized: jax.jit(functools.partial(_build_pcp8, cfg, vectorized=vectorized))
+        for vectorized in (True, False)
+    }
+
+
+@pytest.mark.parametrize("batch_size", [8192, 16384, 24576, 32768])
+@pytest.mark.parametrize("seed", range(3))
+def test_vectorized_metadata_matches_the_loop_builder(batch_size, seed):
+    # Production PCP8 geometry, projection blocks (those of Z shards wider
+    # than one tile, as Qwen3.8's) and request capacity. Requests are a few
+    # long ones or up to all 64 slots of short ones, several to an owner
+    # round. Several end mid owner round, some are empty, half continue a
+    # cached prefix, and checkpoint offsets fall mid-tile (shadow), on a tile
+    # end (export) or nowhere.
+    rng = np.random.default_rng(seed)
+    max_num_seqs = 64
+    build = _pcp8_builders(batch_size)
+    catchup = 0
+    for iteration in range(4):
+        if iteration % 2:
+            num_requests = int(rng.integers(33, max_num_seqs + 1))
+            total = int(
+                rng.integers(num_requests, min(batch_size, 128 * num_requests) + 1)
+            )
+        else:
+            num_requests = int(rng.integers(1, 9))
+            total = batch_size
+        lengths = _random_lengths(rng, total, num_requests)
+        lengths[rng.random(num_requests) < 0.2] = 0
+        prefix = rng.integers(1, 342, size=num_requests) * 384
+        inputs = _metadata_inputs(
+            lengths=lengths,
+            offsets=np.where(rng.random(num_requests) < 0.5, prefix, 0),
+            max_num_seqs=max_num_seqs,
+        )
+        ckpt = _random_ckpt_offsets(rng, lengths, max_num_seqs)
+        for prefill_ckpt_offsets in (None, ckpt):
+            loop = build[False](inputs, prefill_ckpt_offsets)
+            _assert_same_arrays(build[True](inputs, prefill_ckpt_offsets), loop)
+            catchup += int(np.asarray(loop[1].projection_catchup_count).sum())
+    # Some stages need projection catch-up work, so the running maximum that
+    # replaces its carry is compared too.
+    assert catchup > 0
+
+
+@functools.lru_cache
+def _coordinate_builders(pcp_size, comm_chunk_size, tile_size, batch_size):
+    """Jitted loop and vectorized builders on independent coordinates."""
+    cfg = _cfg(batch_size=batch_size, tile_size=tile_size)
+
+    def build(vectorized, query_start, state_indices, start_seq, end_seq, **kwargs):
+        return pcp_metadata._compute_pcp_stage_metadata_from_coordinates(
+            cfg,
+            query_start,
+            state_indices,
+            start_seq,
+            end_seq,
+            pcp_size=pcp_size,
+            comm_chunk_size=comm_chunk_size,
+            projection_token_block_size=2 * comm_chunk_size,
+            num_qkv_out_blocks=pcp_size,
+            num_projection_out_blocks=2 * pcp_size,
+            vectorized=vectorized,
+            **kwargs,
+        )
+
+    max_stages, _ = pcp_metadata._schedule_capacities(
+        cfg,
+        max_num_seqs=8,
+        pcp_size=pcp_size,
+        comm_chunk_size=comm_chunk_size,
+    )
+    builders = {
+        vectorized: jax.jit(functools.partial(build, vectorized))
+        for vectorized in (True, False)
+    }
+    return builders, max_stages
+
+
+@pytest.mark.parametrize(
+    ("pcp_size", "comm_chunk_size", "tile_size"),
+    [(4, 4, 4), (4, 16, 16), (2, 8, 16)],
+)
+@pytest.mark.parametrize("seed", range(3))
+def test_vectorized_metadata_matches_the_loop_builder_on_any_coordinates(
+    pcp_size, comm_chunk_size, tile_size, seed
+):
+    # Owner starts unrelated to the query rows, live requests that start
+    # past request 0 or end before the last one, and tiles wider than one
+    # owner chunk.
+    rng = np.random.default_rng(seed)
+    max_num_seqs = 8
+    round_size = pcp_size * comm_chunk_size
+    batch_size = 12 * round_size
+    build, max_stages = _coordinate_builders(
+        pcp_size, comm_chunk_size, tile_size, batch_size
+    )
+    for _ in range(4):
+        lengths = _random_lengths(rng, batch_size // 2, max_num_seqs)
+        _, query_start, state_indices, _ = _metadata_inputs(
+            lengths=lengths, offsets=[0] * max_num_seqs, max_num_seqs=max_num_seqs
+        )
+        start_seq, end_seq = np.sort(rng.integers(0, max_num_seqs + 1, size=2))
+        owner_starts = rng.integers(0, batch_size, size=max_num_seqs)
+        live = (np.arange(max_num_seqs) >= start_seq) & (
+            np.arange(max_num_seqs) < end_seq
+        )
+        windows = -(-(owner_starts + lengths) // round_size) - (
+            owner_starts // round_size
+        )
+        if np.sum(np.where(live & (lengths > 0), windows, 0)) > max_stages:
+            # Beyond the stage capacity; batch-flat owners always fit.
+            owner_starts = np.asarray(query_start[:-1])
+        kwargs = dict(
+            token_owner_starts=jnp.asarray(owner_starts, jnp.int32),
+            request_absolute_starts=jnp.asarray(
+                rng.integers(0, 2, size=max_num_seqs), jnp.int32
+            ),
+        )
+        ckpt = _random_ckpt_offsets(rng, lengths, max_num_seqs)
+        for prefill_ckpt_offsets in (None, ckpt):
+            vector, loop = (
+                build[vectorized](
+                    query_start,
+                    state_indices,
+                    jnp.asarray(start_seq, jnp.int32),
+                    jnp.asarray(end_seq, jnp.int32),
+                    prefill_ckpt_offsets=prefill_ckpt_offsets,
+                    **kwargs,
+                )
+                for vectorized in (True, False)
+            )
+            _assert_same_arrays(vector, loop)
+
+
+def test_vectorized_metadata_lowers_without_while_loops():
+    cfg = _cfg(batch_size=24576)
+    inputs, ckpt = _prefill_ckpt_case(
+        [8192, 8000, 8192], [3072, 0, 6100], max_num_seqs=64
+    )
+
+    def lowered(vectorized):
+        build = jax.jit(
+            lambda ckpt: _build_pcp8(cfg, inputs, ckpt, vectorized=vectorized)
+        )
+        return build.lower(ckpt).as_text()
+
+    assert "stablehlo.while" in lowered(False)
+    assert "stablehlo.while" not in lowered(True)

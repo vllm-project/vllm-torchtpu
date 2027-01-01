@@ -1602,41 +1602,49 @@ def test_pooled_pcp_prefill_fused_projection_writes_prefill_checkpoint(
                 recurrent_dtype=recurrent_state_dtype,
             )
         )
-    pool = jax.device_put(
-        jax.lax.bitcast_convert_type(
-            jnp.asarray(initial_pool_bytes), jnp.float8_e4m3fn
-        ),
-        NamedSharding(mesh, P("pcp")),
-    )
 
-    new_pool, pcp_output, _ = run_jax_gdn_attention_pooled_pcp_prefill_projection(
-        shard_tokens(pack_tokens(hidden)),
-        replicate(qkvz_weight),
-        None,
-        shard_tokens(pack_tokens(b)),
-        shard_tokens(pack_tokens(a)),
-        pool,
-        replicate(conv_weight),
-        replicate(conv_bias),
-        replicate(A_log),
-        replicate(dt_bias),
-        replicate(state_indices),
-        replicate(query_start_loc),
-        replicate(distribution),
-        replicate(seq_lens),
-        n_kq=n_kq,
-        n_v=n_v,
-        d_k=d_k,
-        d_v=d_v,
-        kernel_size=kernel_size,
-        pool_block_tokens=pool_block_tokens,
-        pcp_size=pcp_size,
-        interleave_size=interleave_size,
-        mesh=mesh,
-        recurrent_state_dtype=recurrent_state_dtype,
-        prefill_ckpt_offsets=replicate(jnp.asarray(ckpt_offsets)),
-        prefill_ckpt_indices=replicate(ckpt_indices),
-    )
+    def run_pcp(vectorized_metadata):
+        """The fused PCP op on a fresh copy of the initial pool, with the loop
+        or the loop-free stage metadata builder."""
+        monkeypatch.setenv(
+            "TPU_GDN_VECTOR_METADATA", "1" if vectorized_metadata else "0"
+        )
+        pool = jax.device_put(
+            jax.lax.bitcast_convert_type(
+                jnp.asarray(initial_pool_bytes), jnp.float8_e4m3fn
+            ),
+            NamedSharding(mesh, P("pcp")),
+        )
+        return run_jax_gdn_attention_pooled_pcp_prefill_projection(
+            shard_tokens(pack_tokens(hidden)),
+            replicate(qkvz_weight),
+            None,
+            shard_tokens(pack_tokens(b)),
+            shard_tokens(pack_tokens(a)),
+            pool,
+            replicate(conv_weight),
+            replicate(conv_bias),
+            replicate(A_log),
+            replicate(dt_bias),
+            replicate(state_indices),
+            replicate(query_start_loc),
+            replicate(distribution),
+            replicate(seq_lens),
+            n_kq=n_kq,
+            n_v=n_v,
+            d_k=d_k,
+            d_v=d_v,
+            kernel_size=kernel_size,
+            pool_block_tokens=pool_block_tokens,
+            pcp_size=pcp_size,
+            interleave_size=interleave_size,
+            mesh=mesh,
+            recurrent_state_dtype=recurrent_state_dtype,
+            prefill_ckpt_offsets=replicate(jnp.asarray(ckpt_offsets)),
+            prefill_ckpt_indices=replicate(ckpt_indices),
+        )
+
+    new_pool, pcp_output, pcp_z = run_pcp(vectorized_metadata=False)
 
     # A shadow tile must leave the real tile's output and carry untouched,
     # and an export must leave the next request's incoming state untouched.
@@ -1695,4 +1703,14 @@ def test_pooled_pcp_prefill_fused_projection_writes_prefill_checkpoint(
             _pool_block_words(initial_rank_pool, num_blocks)[
                 written_blocks, state_words:
             ],
+        )
+
+    # The loop-free stage metadata builder gives the same bytes: the output,
+    # z and the whole pool, final states and checkpoint blocks included.
+    for vector, loop in zip(
+        run_pcp(vectorized_metadata=True), (new_pool, pcp_output, pcp_z), strict=True
+    ):
+        assert (vector.dtype, vector.shape) == (loop.dtype, loop.shape)
+        np.testing.assert_array_equal(
+            np.asarray(vector).view(np.uint8), np.asarray(loop).view(np.uint8)
         )

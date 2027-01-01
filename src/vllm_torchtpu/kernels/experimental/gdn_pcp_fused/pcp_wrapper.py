@@ -1468,6 +1468,7 @@ def _scatter_state_updates(
         "mesh_axis_names",
         "pcp_axis_name",
         "recurrent_state_dtype",
+        "vectorized_metadata",
     ),
 )
 def fused_qkvz_projection_pcp_gdn(
@@ -1500,6 +1501,7 @@ def fused_qkvz_projection_pcp_gdn(
     compute_precision: jnp.dtype = jnp.float32.dtype,
     prefill_ckpt_offsets: jax.Array | None = None,
     prefill_ckpt_indices: jax.Array | None = None,
+    vectorized_metadata: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Run ragged PCP prefill with fused QKVZ projection and communication.
 
@@ -1520,6 +1522,9 @@ def fused_qkvz_projection_pcp_gdn(
     sequence with 0 < offset < query_len and index >= 0, the state after its
     first offset global logical query tokens is written, encoded like the
     final state, to block index of this rank's pool shard.
+
+    vectorized_metadata builds the stage metadata without while loops; the
+    arrays are the same.
     """
     if pcp_size <= 1:
         raise ValueError("The PCP fused GDN kernel requires pcp_size > 1.")
@@ -1806,6 +1811,7 @@ def fused_qkvz_projection_pcp_gdn(
         num_qkv_out_blocks=num_qkv_out_blocks,
         num_projection_out_blocks=num_projection_out_blocks,
         prefill_ckpt_offsets=prefill_ckpt_offsets,
+        vectorized=vectorized_metadata,
     )
     metadata_spec = jax.tree.map(
         lambda _: pl.BlockSpec(memory_space=pltpu.SMEM),
