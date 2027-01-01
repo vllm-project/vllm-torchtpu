@@ -5154,3 +5154,38 @@ def test_override_budget_applies_the_kv_cache_budget_hook():
         ),
     ):
         assert manager._available_kv_cache_hbm() == 10_000 - 500 - 1000
+
+
+def test_override_budget_skips_the_hook_without_a_budget():
+    """With the reserves above the budget the hook doesn't run, so the
+    override paths see the real deficit, as the worker does."""
+    seen = []
+
+    class Hooks(ModelHooks):
+        def kv_cache_budget(self, runner, available):
+            seen.append(available)
+            return max(available, 0)
+
+    runner = SimpleNamespace(
+        model_hooks=Hooks(),
+        cache_config=SimpleNamespace(
+            kv_cache_memory_bytes=None, resolved_gpu_memory_utilization=0.9
+        ),
+        device=None,
+        vllm_config=SimpleNamespace(parallel_config=None),
+        post_profile_hbm_reserves=lambda: [600, 500],
+    )
+    manager = KVCacheManager.__new__(KVCacheManager)
+    manager.runner = runner
+    with (
+        patch(
+            "vllm_torchtpu.runner.kv_cache_manager.utils.compute_hbm_budget",
+            return_value=SimpleNamespace(available=1_000),
+        ),
+        patch(
+            "vllm_torchtpu.runner.kv_cache_manager.utils.min_across_ep_dp",
+            side_effect=lambda parallel_config, value: value,
+        ),
+    ):
+        assert manager._available_kv_cache_hbm() == -100
+    assert seen == []

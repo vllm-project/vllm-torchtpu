@@ -4422,9 +4422,14 @@ class TestAllRanksKvBytesPerBlock(unittest.TestCase):
 
         with (
             patch.object(rs, "connector_side_bytes_per_block", return_value=1024),
-            self.assertRaisesRegex(NotImplementedError, "side buffers"),
+            patch.object(rs, "multi_shapes_kv_leaf_counts", return_value=()),
+            patch.object(rs, "multi_shapes_mla_leaf_counts", return_value=()),
+            self.assertRaisesRegex(NotImplementedError, "doesn't stage"),
         ):
-            _build_spec({"cpu_bytes_to_use": 1 << 20, rs.STAGING_BLOCKS_KEY: 8})
+            _build_spec(
+                {"cpu_bytes_to_use": 1 << 20, rs.STAGING_BLOCKS_KEY: 8},
+                geometry=self.MULTI_SHAPE,
+            )
 
     def test_pipeline_parallel_without_a_record_stops_construction(self):
         from vllm_torchtpu.offload import raiden_store as rs
