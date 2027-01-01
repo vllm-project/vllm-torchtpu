@@ -62,8 +62,18 @@ def merge_attn_results(
     ea = torch.exp(lse_a - m_safe)
     eb = torch.exp(lse_b - m_safe)
     norm = ea + eb
-    out_a = torch.nan_to_num(out_a, nan=0.0, posinf=0.0, neginf=0.0)
-    out_b = torch.nan_to_num(out_b, nan=0.0, posinf=0.0, neginf=0.0)
+    # Zero out zero-weight partials (e.g. unvisited rows from jax.lax.empty)
+    # without scanning the full [T, H, D] buffer for NaN/Inf.
+    out_a = torch.where(
+        (ea > 0).unsqueeze(-1),
+        out_a,
+        torch.zeros((), dtype=out_a.dtype, device=out_a.device),
+    )
+    out_b = torch.where(
+        (eb > 0).unsqueeze(-1),
+        out_b,
+        torch.zeros((), dtype=out_b.dtype, device=out_b.device),
+    )
     norm_safe = torch.where(norm > 0, norm, torch.ones_like(norm))
     out = (ea.unsqueeze(-1) * out_a + eb.unsqueeze(-1) * out_b) / norm_safe.unsqueeze(
         -1
