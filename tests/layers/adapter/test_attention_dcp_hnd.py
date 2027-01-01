@@ -223,7 +223,9 @@ def _run_adapter(args, rank, scope, monkeypatch, *, dcp_size, own_q_heads):
         else impl.rpa_dcp_new_kernel
     )
     device_args = tuple(tensor.to("tpu") for tensor in args)
-    output, lse = kernel(*device_args, None, _K_SCALE, _V_SCALE)
+    output, lse = kernel(
+        *device_args, layer.dcp_rank.to("tpu"), None, _K_SCALE, _V_SCALE
+    )
     return (
         output.cpu().float().numpy(),
         lse.cpu().float().numpy(),

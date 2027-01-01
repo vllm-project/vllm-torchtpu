@@ -73,6 +73,7 @@ def cp_lse_ag_out_rs(
     return_lse: Literal[False] = False,
     rs_dtype: torch.dtype | None = None,
     weight_in_out_dtype: bool = False,
+    rank_tensor: torch.Tensor | None = None,
 ) -> torch.Tensor: ...
 
 
@@ -84,6 +85,7 @@ def cp_lse_ag_out_rs(
     return_lse: Literal[True],
     rs_dtype: torch.dtype | None = None,
     weight_in_out_dtype: bool = False,
+    rank_tensor: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]: ...
 
 
@@ -94,6 +96,7 @@ def cp_lse_ag_out_rs(
     return_lse: bool = False,
     rs_dtype: torch.dtype | None = None,
     weight_in_out_dtype: bool = False,
+    rank_tensor: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Mirror vllm.v1.attention.ops.dcp.cp_lse_ag_out_rs.
 
@@ -133,6 +136,14 @@ def cp_lse_ag_out_rs(
         return merged
 
     heads = merged.shape[1]
+    n = int(group.world_size)
+    if rank_tensor is not None:
+        lse3 = merged_lse.reshape(merged_lse.shape[0], n, heads)
+        r = rank_tensor.reshape(1, 1)
+        local_lse = lse3[:, 0]
+        for k in range(1, n):
+            local_lse = torch.where(r == k, lse3[:, k], local_lse)
+        return merged, local_lse
     start = int(group.rank_in_group) * heads
     return merged, merged_lse[:, start : start + heads]
 
@@ -337,6 +348,7 @@ def cp_lse_packed_a2a(
     max_tokens: int = _PACKED_A2A_MAX_TOKENS,
     rs_dtype: torch.dtype | None = None,
     weight_in_out_dtype: bool = False,
+    rank_tensor: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Single-exchange packed all_to_all GQA DCP merge via a prebuilt jax_op.
 
@@ -347,8 +359,8 @@ def cp_lse_packed_a2a(
     ``output.shape[0] <= max_tokens`` so auxiliary compiles outside backbone
     warmup emit no token-count guards, while backbone warmup splits traces at
     ``max_tokens`` and falls back cleanly to ``cp_lse_ag_out_rs`` (forwarding
-    ``rs_dtype`` and ``weight_in_out_dtype``) on larger buckets, missing
-    ``prebuilt_op``, or unsupported dtypes.
+    ``rs_dtype``, ``weight_in_out_dtype``, and ``rank_tensor``) on larger
+    buckets, missing ``prebuilt_op``, or unsupported dtypes.
     """
     if group is None or int(group.world_size) == 1:
         return output, lse
@@ -373,6 +385,7 @@ def cp_lse_packed_a2a(
             return_lse=True,
             rs_dtype=rs_dtype,
             weight_in_out_dtype=weight_in_out_dtype,
+            rank_tensor=rank_tensor,
         )
 
     return prebuilt_op(output.contiguous(), lse.contiguous())

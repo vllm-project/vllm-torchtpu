@@ -997,6 +997,41 @@ class PallasBatchedRPAAttentionBackend(PallasAttentionBackend):
         return [128, 256]
 
 
+_SHARED_DCP_RANK_BUFFERS: dict[tuple[str, str | None, int], torch.Tensor] = {}
+
+
+def _get_shared_dcp_rank_buffer(
+    name: str, rank: int, device: torch.device | None
+) -> torch.Tensor:
+    """Return one shared read-only int32[1] rank buffer per (name, device, rank).
+
+    Sharing a single tensor object across all DCP attention layers makes
+    TorchDynamo lift one graph placeholder instead of one per layer, so XLA
+    can CSE ``rpa_metadata_schedule`` across full-attention layers while
+    preserving runtime-rank graph sharing across DCP ranks.
+    """
+    dev_key = None if device is None else str(device)
+    key = (name, dev_key, int(rank))
+    buf = _SHARED_DCP_RANK_BUFFERS.get(key)
+    if buf is None:
+        buf = torch.tensor([int(rank)], dtype=torch.int32, device=device)
+        _SHARED_DCP_RANK_BUFFERS[key] = buf
+    return buf
+
+
+def _register_shared_dcp_rank_buffer(
+    layer: AttentionLayer, name: str, rank: int
+) -> None:
+    """Register a shared non-persistent int32[1] rank buffer on ``layer``."""
+    device = layer._k_scale.device if hasattr(layer, "_k_scale") else None
+    rank_buf = _get_shared_dcp_rank_buffer(name, rank, device)
+    if hasattr(layer, "register_buffer"):
+        layer.register_buffer(name, rank_buf, persistent=False)
+    else:
+        layer_any: Any = layer
+        setattr(layer_any, name, rank_buf)
+
+
 class PallasAttentionBackendImpl(AttentionImpl):
     supported_pcp_sharding_plans: ClassVar[frozenset[PcpShardingPlanName]] = frozenset(
         {PcpShardingPlanName.INTERLEAVED}
@@ -1568,6 +1603,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
         kv_cache: torch.Tensor,
         attn_metadata: AttentionMetadata,
     ) -> torch.Tensor:
+        gray_group = getattr(self, "dcp_gray_group", None)
         return _forward_with_dcp(
             layer=layer,
             query=query,
@@ -1580,9 +1616,11 @@ class PallasAttentionBackendImpl(AttentionImpl):
             logits_soft_cap=self.logits_soft_cap,
             kv_cache_quantized_dtype=self.kv_cache_quantized_dtype,
             dcp_world_size=self.dcp_world_size,
-            dcp_rank=self.dcp_rank,
+            dcp_rank=getattr(layer, "dcp_rank", None),
             kv_layout=self.kv_layout,
             decode_query_size=self.decode_query_size,
+            gray_group=gray_group,
+            dcp_gray_rank=getattr(layer, "dcp_gray_rank", None),
             gqa_rs_bf16=self.dcp_gqa_rs_bf16,
             dcp_comm_packed_a2a=self.dcp_comm_packed_a2a,
             packed_a2a_op=self.dcp_packed_a2a_op,
@@ -1827,6 +1865,12 @@ class PallasAttentionBackendImpl(AttentionImpl):
                     )
                 self.dcp_world_size = int(dcp_group.world_size)
                 self.dcp_rank = int(dcp_group.rank_in_group)
+                _register_shared_dcp_rank_buffer(layer, "dcp_rank", self.dcp_rank)
+                gray_group = getattr(self, "dcp_gray_group", None)
+                if gray_group is not None:
+                    _register_shared_dcp_rank_buffer(
+                        layer, "dcp_gray_rank", int(gray_group.rank_in_group)
+                    )
                 self.rpa_dcp_cache_kernel, self.rpa_dcp_new_kernel = _build_dcp_kernels(
                     sliding_window=self.sliding_window,
                     sm_scale=self.scale,
@@ -1835,7 +1879,6 @@ class PallasAttentionBackendImpl(AttentionImpl):
                     k_scale=k_scale,
                     v_scale=v_scale,
                     cp_group_size=self.dcp_world_size,
-                    cp_rank=self.dcp_rank,
                     kv_layout=self.kv_layout,
                     decode_query_size=self.decode_query_size,
                 )

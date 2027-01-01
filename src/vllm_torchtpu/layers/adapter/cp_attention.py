@@ -88,6 +88,7 @@ def _pallas_rpa_kernel_dcp(
     block_tables: jax.Array,
     query_start_loc: jax.Array,
     request_distribution: jax.Array,
+    cp_rank_arr: jax.Array,
     q_scale: float | None,
     k_scale: float | None,
     v_scale: float | None,
@@ -96,7 +97,6 @@ def _pallas_rpa_kernel_dcp(
     sm_scale: float | None = None,
     soft_cap: float | None = None,
     cp_group_size: int,
-    cp_rank_val: int,
     attention_scope: _batched_rpa_configs.AttentionScope,
     kv_layout: _batched_rpa_configs.KVLayout = (
         _batched_rpa_configs.KVLayout.HEAD_ALONG_SUBLANE
@@ -112,9 +112,6 @@ def _pallas_rpa_kernel_dcp(
     write on the right physical page of this rank's DCP-interleaved
     kv_cache (its own write offset is otherwise global, not rank-local).
     """
-    import jax.numpy as jnp
-
-    cp_rank_arr = jnp.array([cp_rank_val], dtype=jnp.int32)
     output, new_kv_cache, lse = _batched_rpa_wrapper.ragged_paged_attention(
         queries=query,
         keys=key,
@@ -196,7 +193,6 @@ def build_dcp_kernels(
     k_scale: float | None,
     v_scale: float | None,
     cp_group_size: int,
-    cp_rank: int,
     kv_layout: _batched_rpa_configs.KVLayout = (
         _batched_rpa_configs.KVLayout.HEAD_ALONG_SUBLANE
     ),
@@ -207,8 +203,8 @@ def build_dcp_kernels(
     Returns:
         (cache_kernel, new_kernel) where each is callable as
         ``kernel(kv_cache, query, key, value, seq_lens, block_tables,
-                 query_start_loc, request_distribution, q_scale, k_scale,
-                 v_scale) -> (output [T,H,D], lse [T,H])``
+                 query_start_loc, request_distribution, cp_rank_arr,
+                 q_scale, k_scale, v_scale) -> (output [T,H,D], lse [T,H])``
     """
     # The adapter uses batched_rpa's equivalent enum. Normalize here so both
     # entry points bind LONGCTX's enum and share ops for the same layout.
@@ -221,7 +217,6 @@ def build_dcp_kernels(
         k_scale,
         v_scale,
         cp_group_size,
-        cp_rank,
         kv_layout,
         decode_query_size,
     )
@@ -240,7 +235,6 @@ def build_dcp_kernels(
             sm_scale=sm_scale,
             soft_cap=logits_soft_cap,
             cp_group_size=cp_group_size,
-            cp_rank_val=cp_rank,
             attention_scope=_batched_rpa_configs.AttentionScope.CACHE_ONLY,
             kv_layout=kv_layout,
             decode_query_size=decode_query_size,
@@ -256,7 +250,6 @@ def build_dcp_kernels(
             sm_scale=sm_scale,
             soft_cap=logits_soft_cap,
             cp_group_size=cp_group_size,
-            cp_rank_val=cp_rank,
             attention_scope=_batched_rpa_configs.AttentionScope.NEW_TOKENS_ONLY,
             kv_layout=kv_layout,
             decode_query_size=decode_query_size,
@@ -286,11 +279,13 @@ def forward_with_dcp(
     logits_soft_cap: float | None,
     kv_cache_quantized_dtype,
     dcp_world_size: int,
-    dcp_rank: int,
+    dcp_rank: torch.Tensor | int | None = None,
     kv_layout: _batched_rpa_configs.KVLayout = (
         _batched_rpa_configs.KVLayout.HEAD_ALONG_SUBLANE
     ),
     decode_query_size: int = 1,
+    gray_group: Any | None = None,
+    dcp_gray_rank: torch.Tensor | None = None,
     gqa_rs_bf16: bool = False,
     dcp_comm_packed_a2a: bool = False,
     packed_a2a_op: Any | None = None,
@@ -307,6 +302,7 @@ def forward_with_dcp(
     dcp_group = get_dcp_group()
     if dcp_group is None:
         raise RuntimeError("DCP group not initialized; cannot run DCP attention.")
+    comm_group = gray_group if gray_group is not None else dcp_group
 
     q_scale = None
     k_scale = layer._k_scale_float if kv_cache_quantized_dtype else None
@@ -320,12 +316,11 @@ def forward_with_dcp(
         k_scale=k_scale,
         v_scale=v_scale,
         cp_group_size=dcp_world_size,
-        cp_rank=dcp_rank,
         kv_layout=kv_layout,
         decode_query_size=decode_query_size,
     )
 
-    query_across_dcp = dcp_group.all_gather(query.contiguous(), dim=1)
+    query_across_dcp = comm_group.all_gather(query.contiguous(), dim=1)
 
     shared_args = (
         key,
@@ -334,6 +329,7 @@ def forward_with_dcp(
         attn_metadata.block_tables,
         attn_metadata.query_start_loc,
         attn_metadata.request_distribution,
+        dcp_rank,
         q_scale,
         k_scale,
         v_scale,
@@ -341,24 +337,32 @@ def forward_with_dcp(
 
     ctx_output, ctx_lse = cache_kernel(kv_cache, query_across_dcp, *shared_args)
 
+    active_rank = (
+        dcp_gray_rank
+        if (gray_group is not None and dcp_gray_rank is not None)
+        else dcp_rank
+    )
+    rank_tensor = active_rank if isinstance(active_rank, torch.Tensor) else None
     rs_dtype = ctx_output.dtype if gqa_rs_bf16 else None
     if dcp_comm_packed_a2a and vllm_compilation_backends.model_tag == "backbone":
         ctx_output, ctx_lse = cp_lse_packed_a2a(
             ctx_output,
             ctx_lse,
-            dcp_group,
+            comm_group,
             prebuilt_op=packed_a2a_op,
             rs_dtype=rs_dtype,
             weight_in_out_dtype=gqa_rs_bf16,
+            rank_tensor=rank_tensor,
         )
     else:
         ctx_output, ctx_lse = cp_lse_ag_out_rs(
             ctx_output,
             ctx_lse,
-            dcp_group,
+            comm_group,
             return_lse=True,
             rs_dtype=rs_dtype,
             weight_in_out_dtype=gqa_rs_bf16,
+            rank_tensor=rank_tensor,
         )
 
     new_output, new_lse = new_kernel(kv_cache, query, *shared_args)
