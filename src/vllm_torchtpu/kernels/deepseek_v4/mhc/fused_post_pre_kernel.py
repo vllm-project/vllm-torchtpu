@@ -24,22 +24,32 @@ from vllm_torchtpu.kernels.deepseek_v4.mhc import utils
 from vllm_torchtpu.kernels.deepseek_v4.mhc.utils import DEFAULT_VMEM_LIMIT_BYTES
 
 
-def _recombine(x_ref, res_ref, post_ref, comb_ref, newres_ref, *, hc_mult, hidden_size):
-    """Recombine the streams and store them once.
+def _recombine(
+    x_ref,
+    res_ref,
+    post_ref,
+    comb_ref,
+    newres_ref,
+    *,
+    hc_mult,
+    hidden_size,
+    rows=slice(None),
+):
+    """Recombine the streams of the block's `rows` and store them once.
 
-    Returns the new streams (tb, hc_mult * hidden_size) bf16, as stored.
+    Returns the new streams (rows, hc_mult * hidden_size) bf16, as stored.
     """
-    post = post_ref[...]  # (tb, hc_mult) f32
-    comb = comb_ref[...]  # (tb, hc_mult * hc_mult) f32, row-major (i, j)
+    post = post_ref[rows, :]  # (rows, hc_mult) f32
+    comb = comb_ref[rows, :]  # (rows, hc_mult * hc_mult) f32, row-major (i, j)
 
     # Keep the streams (and x) in their storage dtype and upcast per use:
     # transient f32 values instead of 4 held f32 copies halves the resident
     # working set, leaving VMEM headroom for the pipeline to prefetch the next
     # block. x is bf16, or float8_e5m2 in `fused_post_pre_gated`; both upcast
     # to f32 exactly, so results are unchanged.
-    x_in = x_ref[...]  # (tb, hidden)
+    x_in = x_ref[rows, :]  # (rows, hidden)
     old_bf = [
-        res_ref[:, i * hidden_size : (i + 1) * hidden_size] for i in range(hc_mult)
+        res_ref[rows, i * hidden_size : (i + 1) * hidden_size] for i in range(hc_mult)
     ]
 
     streams_bf = []
@@ -51,7 +61,7 @@ def _recombine(x_ref, res_ref, post_ref, comb_ref, newres_ref, *, hc_mult, hidde
         # Round to bf16 BEFORE the GEMM: the unfused path's pre reads the
         # bf16 residual that post stored, and parity requires matching it.
         new_bf = acc.astype(jnp.bfloat16)
-        newres_ref[:, j * hidden_size : (j + 1) * hidden_size] = new_bf
+        newres_ref[rows, j * hidden_size : (j + 1) * hidden_size] = new_bf
         streams_bf.append(new_bf)
 
     return jnp.concatenate(streams_bf, axis=1)
@@ -180,39 +190,65 @@ def _gated_kernel(
     hc_post_mult_value,
     sinkhorn_repeat,
     norm_eps,
+    piece_rows,
 ):
-    """One token block of the whole seam: the recombine, the mix GEMM on the
-    ``utils.stack_fn3`` weight, then the gates, the Sinkhorn, the collapse
-    and the next sublayer's input RMSNorm in-block. Its mixes add the three
-    weight chunks' products in f32 after the MXU, where ``_fused_kernel``'s
-    chained dots accumulate them in one chain: not bitwise the same."""
-    g_bf = _recombine(
-        x_ref,
-        res_ref,
-        post_ref,
-        comb_ref,
-        newres_ref,
-        hc_mult=hc_mult,
-        hidden_size=hidden_size,
+    """One token block of the whole seam, in pieces of `piece_rows` rows:
+    each piece's recombine, mix GEMM on the ``utils.stack_fn3`` weight,
+    gates, collapse and the next sublayer's input RMSNorm, then the Sinkhorn
+    of the whole block. Its mixes add the three weight chunks' products in
+    f32 after the MXU, where ``_fused_kernel``'s chained dots accumulate
+    them in one chain: not bitwise the same."""
+    comb_logits = []
+    for start in range(0, x_ref.shape[0], piece_rows):
+        rows = slice(start, start + piece_rows)
+        g_bf = _recombine(
+            x_ref,
+            res_ref,
+            post_ref,
+            comb_ref,
+            newres_ref,
+            hc_mult=hc_mult,
+            hidden_size=hidden_size,
+            rows=rows,
+        )
+        acc = utils.mixes_from_stack(g_bf, fn_ref[...])
+        sqr, gf = _sqrsum_f32(g_bf)
+        pre_mix, post_mix, logits = utils.mhc_gate_logits_in_block(
+            acc,
+            sqr,
+            gate_ref[...],
+            hc_mult,
+            hidden_size,
+            rms_eps,
+            hc_pre_eps,
+            hc_post_mult_value,
+        )
+        post_out_ref[rows, :] = post_mix
+        comb_logits.append(logits)
+        collapsed = _collapse(pre_mix, gf, hc_mult, hidden_size).astype(jnp.bfloat16)
+        layer_ref[rows, :] = utils.rms_norm_in_block(
+            collapsed, norm_w_ref[...], norm_eps
+        )
+    comb_out_ref[...] = utils.comb_sinkhorn_in_block(
+        jnp.concatenate(comb_logits, axis=0), hc_mult, hc_sinkhorn_eps, sinkhorn_repeat
     )
-    acc = utils.mixes_from_stack(g_bf, fn_ref[...])
-    sqr, gf = _sqrsum_f32(g_bf)
-    pre_mix, post_mix, comb_mix = utils.mhc_gates_in_block(
-        acc,
-        sqr,
-        gate_ref[...],
-        hc_mult,
-        hidden_size,
-        rms_eps,
-        hc_pre_eps,
-        hc_sinkhorn_eps,
-        hc_post_mult_value,
-        sinkhorn_repeat,
-    )
-    post_out_ref[...] = post_mix
-    comb_out_ref[...] = comb_mix
-    collapsed = _collapse(pre_mix, gf, hc_mult, hidden_size).astype(jnp.bfloat16)
-    layer_ref[...] = utils.rms_norm_in_block(collapsed, norm_w_ref[...], norm_eps)
+
+
+_PIECE_ROWS = 64
+
+
+def _piece_rows(token_block: int) -> int:
+    """Rows per piece of a ``_gated_kernel`` block.
+
+    In one piece the mix GEMM waits for the whole block's recombine, then
+    runs with the vector units idle. In 64-row pieces a piece's GEMM runs
+    beside the next piece's recombine: a 2048-row call went 115.5 -> 109.2
+    us on tpu7x (32-row pieces: 126.7 us; 128-row ones do not fit VMEM).
+    The MXU then sums a piece's K in another order than a whole block's:
+    the mixes move by about one f32 ulp."""
+    if token_block > _PIECE_ROWS and token_block % _PIECE_ROWS == 0:
+        return _PIECE_ROWS
+    return token_block
 
 
 @functools.partial(
@@ -579,6 +615,7 @@ def fused_post_pre_gated(
         hc_post_mult_value=hc_post_mult_value,
         sinkhorn_repeat=sinkhorn_repeat,
         norm_eps=norm_eps,
+        piece_rows=_piece_rows(tb),
     )
     aliased: tuple[jax.Array, ...] = ()
     if layer_out is not None:

@@ -657,7 +657,8 @@ class MhcGatedPallasTest(parameterized.TestCase):
             self.skipTest("Pallas TPU kernel needs TPU hardware")
 
     @parameterized.product(
-        num_tokens=[1, 17, 64, 200],
+        # 512 at block 256: two blocks, each in 64-row pieces.
+        num_tokens=[1, 17, 64, 200, 512],
         hidden_size=[256, 4096],
         token_block_size=[32, 256],
     )

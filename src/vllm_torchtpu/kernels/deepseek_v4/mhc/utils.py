@@ -287,6 +287,36 @@ def mhc_gates_in_block(
     ``gate_table_block`` the (8, 128) ``gate_table`` value. Returns
     (pre_mix (tb, M), post_mix (tb, M), comb_mix (tb, M * M) row-major).
     """
+    pre_mix, post_mix, comb_logits = mhc_gate_logits_in_block(
+        mixes,
+        sqrsum,
+        gate_table_block,
+        hc_mult,
+        hidden_size,
+        rms_eps,
+        hc_pre_eps,
+        hc_post_mult_value,
+    )
+    return (
+        pre_mix,
+        post_mix,
+        comb_sinkhorn_in_block(comb_logits, hc_mult, hc_sinkhorn_eps, sinkhorn_repeat),
+    )
+
+
+def mhc_gate_logits_in_block(
+    mixes: jax.Array,
+    sqrsum: jax.Array,
+    gate_table_block: jax.Array,
+    hc_mult: int,
+    hidden_size: int,
+    rms_eps: float,
+    hc_pre_eps: float,
+    hc_post_mult_value: float,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """``mhc_gates_in_block`` up to the Sinkhorn: (pre_mix (tb, M),
+    post_mix (tb, M), the comb logits (tb, M * M)), for
+    ``comb_sinkhorn_in_block``."""
     m = hc_mult
     hc_mult3 = mixes.shape[1]
     scaled = mixes * jax.lax.rsqrt(sqrsum / (m * hidden_size) + rms_eps)
@@ -297,10 +327,18 @@ def mhc_gates_in_block(
     )
     pre_mix = jax.nn.sigmoid(logits[:, :m]) + hc_pre_eps
     post_mix = jax.nn.sigmoid(logits[:, m : 2 * m]) * hc_post_mult_value
+    return pre_mix, post_mix, logits[:, 2 * m :]
+
+
+def comb_sinkhorn_in_block(
+    comb_logits: jax.Array, hc_mult: int, hc_sinkhorn_eps: float, sinkhorn_repeat: int
+) -> jax.Array:
+    """The comb mix (tb, M * M) row-major from its logits, the Sinkhorn
+    with the tokens on lanes."""
     comb_t = _sinkhorn_tokens_on_lanes(
-        logits.T[2 * m :, :], m, hc_sinkhorn_eps, sinkhorn_repeat
+        comb_logits.T, hc_mult, hc_sinkhorn_eps, sinkhorn_repeat
     )
-    return pre_mix, post_mix, comb_t.T
+    return comb_t.T
 
 
 def rms_norm_in_block(x_bf16: jax.Array, weight: jax.Array, eps: float) -> jax.Array:
