@@ -107,6 +107,93 @@ class VerifyChunk:
     draft_chunk: Any = None
 
 
+class PipelinePhaseDriver:
+    """Optional model-owned multi-phase pipeline driver (e.g. folded PP4).
+
+    Installed via ``ModelHooks.get_pipeline_driver(runner)`` once the model is
+    loaded. Every default leaves the runner's stock linear pipeline path
+    unchanged.
+    """
+
+    handles_outgoing_topk: bool = False
+
+    @property
+    def is_active(self) -> bool:
+        """Whether this stage runs decoupled multi-phase microbatch scheduling."""
+        return False
+
+    def set_next_step_probe(self, probe: Callable[[], bool] | None) -> None:
+        """Register an optional non-blocking lookahead probe on worker RPCs."""
+
+    def on_model_loaded(self, runner: Any) -> None:
+        """Called in ``load_model`` under PP > 1 to configure stage buffers."""
+
+    def extra_hbm_reserve_bytes(self, runner: Any) -> int:
+        """Additional per-stage HBM bytes reserved before KV cache sizing."""
+        return 0
+
+    def on_kv_cache_ready(self, runner: Any) -> Any:
+        """Build the pipeline hand-off and allocate persistent phase buffers."""
+        return None
+
+    def run_chunk(
+        self,
+        runner: Any,
+        *,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        inputs_embeds: torch.Tensor | None,
+        attn_metadata: dict[str, Any],
+        num_tokens_padded: int,
+        num_reqs: int,
+        trace_kwargs: dict[str, Any],
+        more_chunks_in_step: bool,
+    ) -> None:
+        """Run one real forward chunk through the phase driver."""
+        raise NotImplementedError
+
+    def run_dummy_chunk(
+        self,
+        runner: Any,
+        bucket: int,
+        *,
+        more_chunks_in_step: bool,
+        dp_lockstep: bool = True,
+    ) -> None:
+        """Run one DP-lockstep dummy chunk through the phase driver."""
+        raise NotImplementedError
+
+    def run_handoff_warmup(
+        self,
+        runner: Any,
+        *,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        inputs_embeds: torch.Tensor | None,
+        attn_metadata: dict[str, Any],
+        num_tokens: int,
+    ) -> None:
+        """Exercise all phases across the ICI hand-off during warmup."""
+        raise NotImplementedError
+
+    def drain_pending(self, runner: Any) -> None:
+        """Complete any deferred phase state before non-driver or idle steps."""
+
+    def drain_handoff(self) -> None:
+        """Wait for queued asynchronous hand-off sends."""
+
+    def augment_forward_kwargs(self, kwargs: dict[str, Any]) -> None:
+        """Attach optional synchronous exchange kwargs for non-pipelined runs."""
+
+    def end_last_stage_forward(
+        self, num_tokens: int, hidden_states: torch.Tensor
+    ) -> None:
+        """Complete the last pipeline stage's hand-off with its output tensor."""
+
+    def close(self, runner: Any = None) -> None:
+        """Release phase buffers and close underlying hand-off resources."""
+
+
 class ModelHooks:
     """Generic runner hook points; every default leaves the runner's own
     path unchanged. Subclass and override the ones a model needs."""
@@ -199,6 +286,10 @@ class ModelHooks:
         """`capture_model`, after the stock spec-decode precompiles: warm the
         model's own programs. Runs inside `_precompile_timed` (under
         `torch.no_grad()`, as serving does)."""
+
+    def get_pipeline_driver(self, runner: Any) -> PipelinePhaseDriver | None:
+        """Optional multi-phase pipeline driver for PP > 1 (`None`: stock)."""
+        return None
 
 
 class ModelAdapter(ModelHooks, abc.ABC):

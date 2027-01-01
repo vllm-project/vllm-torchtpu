@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""HF configs and vLLM v0.34.0 control-plane glue for GLM-5.4 (Route A)."""
+"""HF configs and vLLM control-plane registration for GLM-Loop."""
 
 from __future__ import annotations
 
@@ -19,23 +19,20 @@ import copy
 from typing import TYPE_CHECKING, Any
 
 from transformers import PretrainedConfig
-from vllm.model_executor.models.config import VerifyAndUpdateConfig
 
 from vllm_torchtpu import envs
-from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.models.vllm.glm_loop.kv_config import GlmLoopKVCacheOptions
-from vllm_torchtpu.models.vllm.glm_loop.layout import (
+from vllm_torchtpu.models.glm_loop.kv_config import GlmLoopKVCacheOptions
+from vllm_torchtpu.models.glm_loop.layout import (
     GLM_LOOP_REQUIRED_INDEX_TOPK,
     GLM_LOOP_WINDOW_GRANULARITY,
     _expand_quantization_exclusions,
     expand_glm_loop_config,
     glm_loop_pp4_partition,
+    strip_language_model_prefix,
 )
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, VllmConfig
-
-logger = init_logger(__name__)
 
 GLM_LOOP_MODEL_TYPES = ("glm_loop", "glm_loop_text", "glm_loop_mtp")
 
@@ -44,7 +41,7 @@ _ORIG_SPEC_HF_CONFIG_OVERRIDE: Any = None
 
 
 class GlmLoopTextConfig(PretrainedConfig):
-    """Physical GLM-5.4 decoder configuration (``model_type = glm_loop_text``)."""
+    """Physical GLM-Loop decoder configuration (``model_type = glm_loop_text``)."""
 
     model_type = "glm_loop_text"
     keys_to_ignore_at_inference = ["past_key_values"]
@@ -125,6 +122,7 @@ class GlmLoopTextConfig(PretrainedConfig):
         self.v_head_dim = v_head_dim
         self.qk_nope_head_dim = qk_nope_head_dim
         self.qk_head_dim = qk_nope_head_dim + qk_rope_head_dim
+        del head_dim
         self.head_dim = qk_rope_head_dim
         self.n_group = n_group
         self.topk_group = topk_group
@@ -192,7 +190,7 @@ class GlmLoopTextConfig(PretrainedConfig):
 
 
 class GlmLoopVisionConfig(PretrainedConfig):
-    """GLM-5.4 vision configuration (kept for parsing nested HF configs)."""
+    """GLM-Loop vision configuration (kept for parsing nested HF configs)."""
 
     model_type = "glm_loop_vision"
     attribute_map = {"num_attention_heads": "num_heads"}
@@ -241,7 +239,7 @@ class GlmLoopVisionConfig(PretrainedConfig):
 
 
 class GlmLoopConfig(PretrainedConfig):
-    """Nested GLM-5.4 text + vision configuration (``model_type = glm_loop``)."""
+    """Nested GLM-Loop text + vision configuration (``model_type = glm_loop``)."""
 
     model_type = "glm_loop"
     sub_configs = {
@@ -285,19 +283,15 @@ class GlmLoopConfig(PretrainedConfig):
         self.video_end_token_id = video_end_token_id
         super().__init__(tie_word_embeddings=tie_word_embeddings, **kwargs)
 
-    def get_text_config(self, decoder: bool = False) -> GlmLoopTextConfig:
-        del decoder
+    def get_text_config(
+        self, decoder: bool | None = None, encoder: bool | None = None
+    ) -> PretrainedConfig:
+        del decoder, encoder
         return self.text_config
 
 
 def _strip_text_only_mrope_section(text_config: Any) -> None:
-    """Degenerate MRoPE to standard 1D GPT-J interleaved RoPE for pure text.
-
-    For text-only tokens all 3 MRoPE position axes are identical, so
-    ``mrope_section=[8, 12, 12]`` is mathematically identical to standard 1D
-    interleaved RoPE (``TpuRotaryEmbedding``, supporting #4738 zero-copy
-    in-graph RoPE and dynamic-dim ``torch.compile`` without 3D scatter).
-    """
+    """Degenerate MRoPE to standard 1D GPT-J interleaved RoPE for pure text."""
     for attr in ("rope_parameters", "rope_scaling"):
         val = getattr(text_config, attr, None)
         if isinstance(val, dict) and "mrope_section" in val:
@@ -309,6 +303,11 @@ def _strip_text_only_mrope_section(text_config: Any) -> None:
 def _verify_folded_pipeline(vllm_config: VllmConfig) -> None:
     """Keep each TP1/PP4 replica on one host, with two replicas per host."""
     parallel = vllm_config.parallel_config
+    if parallel.pipeline_parallel_size != 4:
+        raise NotImplementedError(
+            "GLM Loop pipeline parallelism on TPU supports only "
+            "pipeline-parallel-size 4 (folded PP4)."
+        )
     hf = vllm_config.model_config.hf_text_config
     shape = (
         hf.loop_prelude_layers,
@@ -324,8 +323,6 @@ def _verify_folded_pipeline(vllm_config: VllmConfig) -> None:
         and vllm_config.load_config.load_format == "dummy"
         and parallel.data_parallel_size == 2
     )
-    # Only the 1 -> 2 edge carries a Top-K table. All other regions
-    # must start with a local producer on the first visit.
     full = (
         shape == (26, 28, 2, 24)
         and hf.num_hidden_layers == 106
@@ -370,8 +367,6 @@ def _verify_folded_pipeline(vllm_config: VllmConfig) -> None:
             "GLM Loop PP4 requires synchronous 1024-token chunked prefill "
             "without speculative decoding or KV transfer."
         )
-    # vLLM accounts for execution slots. The folded model co-locates the
-    # two visits to each middle stage.
     from vllm.distributed.utils import get_pp_indices
 
     pp = parallel.pipeline_parallel_size
@@ -382,47 +377,95 @@ def _verify_folded_pipeline(vllm_config: VllmConfig) -> None:
         raise ValueError(f"GLM Loop PP4 requires VLLM_PP_LAYER_PARTITION={expected}.")
 
 
-class TPUGlmLoopConfig(VerifyAndUpdateConfig):
-    """Expands physical 78 layers -> 106 slots and checks TPU constraints."""
+def verify_and_update_model_config_impl(model_config: ModelConfig) -> None:
+    config = model_config.hf_text_config
+    already_expanded = hasattr(config, "loop_physical_num_hidden_layers")
+    layout = expand_glm_loop_config(config)
+    _strip_text_only_mrope_section(config)
+    if model_config.hf_config is not config and not already_expanded:
+        _expand_quantization_exclusions(model_config.hf_config, layout)
+    model_config.model_arch_config = model_config.get_model_arch_config()
 
-    @staticmethod
-    def verify_and_update_model_config(model_config: ModelConfig) -> None:
-        config = model_config.hf_text_config
-        already_expanded = hasattr(config, "loop_physical_num_hidden_layers")
-        layout = expand_glm_loop_config(config)
-        _strip_text_only_mrope_section(config)
-        if model_config.hf_config is not config and not already_expanded:
-            _expand_quantization_exclusions(model_config.hf_config, layout)
-        model_config.model_arch_config = model_config.get_model_arch_config()
 
-    @staticmethod
-    def verify_and_update_config(vllm_config: VllmConfig) -> None:
-        hf_config = vllm_config.model_config.hf_text_config
-        window = hf_config.loop_swa_window
-        if window <= 0 or window % GLM_LOOP_WINDOW_GRANULARITY != 0:
-            raise ValueError(
-                f"GLM LoopLM loop_swa_window={window} must be a positive multiple of "
-                f"{GLM_LOOP_WINDOW_GRANULARITY}."
-            )
-        # Validate additional_config.loop_kv_cache_swa early.
-        GlmLoopKVCacheOptions.from_vllm_config(vllm_config)
+def verify_and_update_config_impl(vllm_config: VllmConfig) -> None:
+    hf_config = vllm_config.model_config.hf_text_config
+    window = hf_config.loop_swa_window
+    if window <= 0 or window % GLM_LOOP_WINDOW_GRANULARITY != 0:
+        raise ValueError(
+            f"GLM LoopLM loop_swa_window={window} must be a positive multiple of "
+            f"{GLM_LOOP_WINDOW_GRANULARITY}."
+        )
+    # Validate additional_config.loop_kv_cache_swa early.
+    GlmLoopKVCacheOptions.from_vllm_config(vllm_config)
 
-        if vllm_config.parallel_config.pipeline_parallel_size != 1:
-            _verify_folded_pipeline(vllm_config)
-        # Upstream vLLM's GPU ParallelConfig.use_sequence_parallel_moe property
-        # transiently returns True for DP>1 + TP>1 + EP before TPU's
-        # _patch_sequence_parallel_moe_admission() disables it. Gate on the TPU
-        # env knob directly.
-        if envs.TPU_MOE_SEQUENCE_PARALLEL:
-            raise ValueError(
-                "GLM-5.4 does not support TPU_MOE_SEQUENCE_PARALLEL=1 because "
-                "region boundaries materialize the full residual stream."
+    if vllm_config.parallel_config.pipeline_parallel_size != 1:
+        _verify_folded_pipeline(vllm_config)
+    if vllm_config.parallel_config.prefill_context_parallel_size != 1:
+        raise NotImplementedError(
+            "GLM-Loop currently supports only prefill-context-parallel-size 1 on TPU."
+        )
+    if envs.TPU_MOE_SEQUENCE_PARALLEL:
+        raise ValueError(
+            "GLM-Loop does not support TPU_MOE_SEQUENCE_PARALLEL=1 because "
+            "region boundaries materialize the full residual stream."
+        )
+    spec = vllm_config.speculative_config
+    if spec is not None and spec.method != "mtp":
+        raise ValueError(
+            f"GLM-Loop only supports speculative method 'mtp', got {spec.method!r}."
+        )
+    # Validate optional model_plan eagerly in the engine config process.
+    from vllm_torchtpu.models.glm_loop.experimental import plan as glm_plan
+
+    resolved_plan = glm_plan.validate_config_plan(vllm_config)
+    backbone = resolved_plan.slots["backbone"]
+    if (
+        vllm_config.parallel_config.pipeline_parallel_size != 1
+        and backbone != "prefill_pp4"
+    ):
+        raise NotImplementedError(
+            f"GLM-Loop profile {resolved_plan.profile!r} resolves backbone "
+            f"{backbone!r}, which does not support pipeline_parallel_size="
+            f"{vllm_config.parallel_config.pipeline_parallel_size}; use "
+            "'prefill-pp4-dp4'."
+        )
+    if backbone == "prefill_pp4" and not envs.TPU_SPARSE_MLA_UNIFIED_CACHE:
+        raise NotImplementedError(
+            "GLM Loop PP4 requires unified sparse MLA KV cache "
+            "(TPU_SPARSE_MLA_UNIFIED_CACHE=1)."
+        )
+    cache_cfg = getattr(vllm_config, "cache_config", None)
+    if cache_cfg is not None:
+        from vllm_torchtpu.layers.adapter.attention import PallasMLAttentionBackend
+
+        block_size = getattr(cache_cfg, "block_size", None)
+        cache_dtype = getattr(cache_cfg, "cache_dtype", None)
+        kv_lora_rank = getattr(hf_config, "kv_lora_rank", None)
+        qk_rope_head_dim = getattr(hf_config, "qk_rope_head_dim", None)
+        if (
+            block_size is not None
+            and cache_dtype is not None
+            and kv_lora_rank is not None
+            and qk_rope_head_dim is not None
+        ):
+            use_unified = PallasMLAttentionBackend.use_unified_sparse_kv_cache(
+                int(block_size),
+                int(kv_lora_rank) + int(qk_rope_head_dim),
+                cache_dtype,
             )
-        spec = vllm_config.speculative_config
-        if spec is not None and spec.method != "mtp":
-            raise ValueError(
-                f"GLM-5.4 only supports speculative method 'mtp', got {spec.method!r}."
-            )
+            if backbone == "prefill_pp4" and not use_unified:
+                raise NotImplementedError(
+                    "GLM Loop PP4 requires unified sparse MLA KV cache "
+                    "(TPU_SPARSE_MLA_UNIFIED_CACHE=1 with sparsecore layouts "
+                    "and unified-compatible block_size/cache_dtype)."
+                )
+            if backbone == "generic" and use_unified:
+                raise NotImplementedError(
+                    "GLM-Loop 'baseline' generic backbone uses split-bank MLA "
+                    "caches and does not support TPU_SPARSE_MLA_UNIFIED_CACHE=1 "
+                    "yet; set TPU_SPARSE_MLA_UNIFIED_CACHE=0 or select a "
+                    "unified-cache profile."
+                )
 
 
 def _register_hf_configs() -> None:
@@ -481,7 +524,6 @@ def _patched_hf_config_override(
             + text_config.loop_layers
             + text_config.loop_coda_layers
         )
-        # Strip any previously expanded attributes on the copied draft config.
         if hasattr(text_config, "loop_physical_num_hidden_layers"):
             delattr(text_config, "loop_physical_num_hidden_layers")
         if hasattr(text_config, "index_topk_pattern"):
@@ -501,11 +543,9 @@ def _patched_hf_config_override(
                 for entry in entries:
                     if not isinstance(entry, str):
                         continue
-                    norm = entry
-                    if norm.startswith("model.language_model."):
-                        norm = "model." + norm[len("model.language_model.") :]
-                        if norm not in entries and norm not in extra:
-                            extra.append(norm)
+                    norm = strip_language_model_prefix(entry)
+                    if norm != entry and norm not in entries and norm not in extra:
+                        extra.append(norm)
                     if norm.startswith("model.layers."):
                         prefixed = f"mtp.{norm}"
                         if prefixed not in entries and prefixed not in extra:
@@ -548,7 +588,7 @@ def _patch_speculative_hf_config_override() -> None:
 
 
 def register_glm_loop_control_plane() -> None:
-    """Install all GLM-5.4 Route A control-plane hooks idempotently."""
+    """Install all GLM-Loop control-plane hooks idempotently."""
     _register_hf_configs()
     _patch_model_arch_convertor()
     _patch_speculative_hf_config_override()

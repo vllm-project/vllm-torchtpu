@@ -117,7 +117,7 @@ def _install_glm_loop_rpc_lookahead() -> None:
             return
         inner_worker = getattr(worker, "worker", worker)
         runner = getattr(inner_worker, "model_runner", None)
-        if runner is None or not getattr(runner, "_glm_loop_pp", False):
+        if runner is None or getattr(runner, "_pipeline_driver", None) is None:
             return
         from vllm.distributed.parallel_state import get_pp_group
 
@@ -125,7 +125,7 @@ def _install_glm_loop_rpc_lookahead() -> None:
             return
         if not isinstance(self.rpc_broadcast_mq, _RpcLookaheadQueue):
             self.rpc_broadcast_mq = _RpcLookaheadQueue(self.rpc_broadcast_mq)
-        runner.set_glm_loop_next_step_probe(self.rpc_broadcast_mq.has_next_forward)
+        runner.set_pipeline_next_step_probe(self.rpc_broadcast_mq.has_next_forward)
 
     WorkerProc._init_message_queues = _init_message_queues  # type: ignore[method-assign]
     WorkerProc._tpu_glm_loop_lookahead_patch = True  # type: ignore[attr-defined]

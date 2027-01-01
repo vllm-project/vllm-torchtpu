@@ -1,0 +1,992 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Folded PP4 Prefill Cycle-0 and Cycle-1 MLA adapters with explicit GKV slots.
+
+Provenance: model-owned specializations extracted at commit ``b9816568b5`` from:
+* ``src/vllm_torchtpu/layers/adapter/attention.py``
+  (``_build_sparse_mla_export_gathered_into_slot_op``,
+  ``_build_sparse_mla_gathered_slot_prefix_lse_op``, and
+  ``_build_sparse_mla_prefix_read_lse_op``). Changes from source: namespaced
+  under ``pallas::glm_loop_pp4_*``, ``preserve_q=True`` (PP4 Prefill always runs
+  at ``dcp_size=1``), and Bank-A prefix ops read ``k_scale`` from ``source_mla``.
+* ``src/vllm_torchtpu/layers/adapter/custom_ops/mla_attention_op.py``
+  (``VllmTPUMultiHeadLatentAttentionWrapper.forward``). Changes from source:
+  threads ``gkv_slot: GkvSlotHandle | None`` explicitly into ``mla_attn`` with
+  zero ``layer.__dict__`` side-channel mutations, and omits kimi/llama4/DCP-qrep
+  and ``prefill_group`` branches unused on PP4 Prefill.
+"""
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, ClassVar, cast
+
+import jax
+import torch
+from torch.tpu import pallas
+from vllm.model_executor.layers.attention.attention import get_attention_context
+
+from vllm_torchtpu.layers.adapter.attention import (
+    PallasMLAttentionBackendImpl,
+    _use_glm52_sparse_mla,
+    sparse_mla_sc_gather_ring,
+)
+from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import VllmTPUMLAAttention
+from vllm_torchtpu.models.glm_loop.adapter.dual_bank_mla import merge_attn_lse_pair
+from vllm_torchtpu.models.glm_loop.experimental.adapter.mla_common import (
+    GkvSlotHandle,
+    empty_cache_probe_output,
+    project_out,
+    project_q_nope,
+)
+from vllm_torchtpu.models.glm_loop.experimental.ops.gkv_slots import (
+    sparse_mla_attention_unified_into_slot,
+    sparse_mla_from_gathered_kv_slot,
+)
+from vllm_torchtpu.models.glm_loop.experimental.ops.swa_compact import (
+    dual_bank_window_compact_unified,
+)
+from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
+    get_vllm_model_wrapper_context,
+)
+from vllm_torchtpu.pcp_sharding_plan import PcpShardingPlanName
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+
+
+@dataclass(frozen=True)
+class _SourceMlaRef:
+    """Non-``nn.Module`` holder for Cycle 0's attention core."""
+
+    mla: VllmTPUMLAAttention
+
+
+def _build_export_slot_op(
+    layer: VllmTPUMLAAttention,
+    *,
+    num_slot_chunks: int,
+    layer_idx: int,
+    chunk_cap: int,
+):
+    """Build Cycle-0 unified sparse MLA op writing in place into a GKV slot."""
+    vllm_context = get_vllm_model_wrapper_context()
+    config = cast("VllmConfig | None", vllm_context.vllm_config)
+    gather_ring = sparse_mla_sc_gather_ring(config)
+    tune_glm52 = _use_glm52_sparse_mla(config)
+    impl = cast(PallasMLAttentionBackendImpl, layer.impl)
+    k_scale = None
+    if layer.kv_cache_quantized_dtype is not None:
+        _, k_scale, _ = impl._get_kv_scales(layer)
+    (unified_spec,) = layer.mla_kv_spec
+
+    def _run_core(
+        kv_cache_u: jax.Array,
+        ql_nope: jax.Array,
+        q_pe: jax.Array,
+        kv_c_normed: jax.Array,
+        k_pe: jax.Array,
+        topk_indices: jax.Array,
+        seq_lens: jax.Array,
+        block_tables: jax.Array,
+        query_start_loc: jax.Array,
+        request_distribution: jax.Array,
+        slot_nope_bufs: tuple[jax.Array, ...],
+        slot_rope_bufs: tuple[jax.Array, ...],
+        slot_lens_buf: jax.Array,
+    ) -> tuple[jax.Array, ...]:
+        new_kv, out, new_nope, new_rope, new_lens = (
+            sparse_mla_attention_unified_into_slot(
+                ql_nope,
+                q_pe,
+                kv_c_normed,
+                k_pe,
+                kv_cache_u,
+                topk_indices,
+                seq_lens,
+                block_tables,
+                query_start_loc,
+                request_distribution,
+                slot_nope_bufs,
+                slot_rope_bufs,
+                slot_lens_buf,
+                layer_idx,
+                chunk_cap,
+                vllm_context.mesh,
+                unified_spec,
+                sm_scale=layer.scale,
+                k_scale=k_scale,
+                sparsecore_gather_ring=gather_ring,
+                tune_glm52=tune_glm52,
+            )
+        )
+        return new_kv, out, *new_nope, *new_rope, new_lens
+
+    if num_slot_chunks == 1:
+
+        def export_core_1(
+            kv_cache_u: jax.Array,
+            ql_nope: jax.Array,
+            q_pe: jax.Array,
+            kv_c_normed: jax.Array,
+            k_pe: jax.Array,
+            topk_indices: jax.Array,
+            seq_lens: jax.Array,
+            block_tables: jax.Array,
+            query_start_loc: jax.Array,
+            request_distribution: jax.Array,
+            gn0: jax.Array,
+            gr0: jax.Array,
+            slot_lens: jax.Array,
+        ) -> tuple[jax.Array, ...]:
+            return _run_core(
+                kv_cache_u,
+                ql_nope,
+                q_pe,
+                kv_c_normed,
+                k_pe,
+                topk_indices,
+                seq_lens,
+                block_tables,
+                query_start_loc,
+                request_distribution,
+                (gn0,),
+                (gr0,),
+                slot_lens,
+            )
+
+        core_fn: Any = export_core_1
+        donate_argnums: tuple[int, ...] = (0, 10, 11, 12)
+    elif num_slot_chunks == 8:
+
+        def export_core_8(
+            kv_cache_u: jax.Array,
+            ql_nope: jax.Array,
+            q_pe: jax.Array,
+            kv_c_normed: jax.Array,
+            k_pe: jax.Array,
+            topk_indices: jax.Array,
+            seq_lens: jax.Array,
+            block_tables: jax.Array,
+            query_start_loc: jax.Array,
+            request_distribution: jax.Array,
+            gn0: jax.Array,
+            gn1: jax.Array,
+            gn2: jax.Array,
+            gn3: jax.Array,
+            gn4: jax.Array,
+            gn5: jax.Array,
+            gn6: jax.Array,
+            gn7: jax.Array,
+            gr0: jax.Array,
+            gr1: jax.Array,
+            gr2: jax.Array,
+            gr3: jax.Array,
+            gr4: jax.Array,
+            gr5: jax.Array,
+            gr6: jax.Array,
+            gr7: jax.Array,
+            slot_lens: jax.Array,
+        ) -> tuple[jax.Array, ...]:
+            return _run_core(
+                kv_cache_u,
+                ql_nope,
+                q_pe,
+                kv_c_normed,
+                k_pe,
+                topk_indices,
+                seq_lens,
+                block_tables,
+                query_start_loc,
+                request_distribution,
+                (gn0, gn1, gn2, gn3, gn4, gn5, gn6, gn7),
+                (gr0, gr1, gr2, gr3, gr4, gr5, gr6, gr7),
+                slot_lens,
+            )
+
+        core_fn = export_core_8
+        donate_argnums = (0, *range(10, 27))
+    else:
+        raise ValueError(
+            f"Unsupported persistent gathered-KV slot chunk count: {num_slot_chunks}"
+        )
+
+    layer_id = layer.layer_name.replace(".", "_")
+    op_name = (
+        f"pallas::glm_loop_pp4_export_slot{num_slot_chunks}_c{chunk_cap}_{layer_id}"
+    )
+    export_op = pallas.jax_op(op_name, core_fn, donate_argnums=donate_argnums)
+
+    def _fake_export_slot(
+        kv_cache_u,
+        ql_nope,
+        q_pe,
+        kv_c_normed,
+        k_pe,
+        topk_indices,
+        seq_lens,
+        block_tables,
+        query_start_loc,
+        request_distribution,
+        *slot_tensors,
+    ):
+        del q_pe, kv_c_normed, k_pe, topk_indices
+        del seq_lens, block_tables, query_start_loc, request_distribution
+        out_shape = (ql_nope.size(0), layer.num_heads, layer.kv_lora_rank)
+        return (
+            torch.empty_like(kv_cache_u),
+            ql_nope.new_empty(out_shape),
+            *(torch.empty_like(t) for t in slot_tensors),
+        )
+
+    export_op.register_fake(_fake_export_slot)
+
+    def export_slot_impl(
+        unified_cache: torch.Tensor,
+        ql_nope: torch.Tensor,
+        q_pe: torch.Tensor,
+        kv_c_normed: torch.Tensor,
+        k_pe: torch.Tensor,
+        topk_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        block_tables: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        request_distribution: torch.Tensor,
+        slot_nope_bufs: tuple[torch.Tensor, ...],
+        slot_rope_bufs: tuple[torch.Tensor, ...],
+        slot_lens_buf: torch.Tensor,
+    ) -> torch.Tensor:
+        res = export_op(
+            unified_cache,
+            ql_nope,
+            q_pe,
+            kv_c_normed,
+            k_pe,
+            topk_indices,
+            seq_lens,
+            block_tables,
+            query_start_loc,
+            request_distribution,
+            *slot_nope_bufs,
+            *slot_rope_bufs,
+            slot_lens_buf,
+        )
+        new_unified = res[0]
+        outputs = res[1]
+        new_nope = res[2 : 2 + num_slot_chunks]
+        new_rope = res[2 + num_slot_chunks : 2 + 2 * num_slot_chunks]
+        new_lens = res[-1]
+        unified_cache.copy_(new_unified)
+        for i in range(num_slot_chunks):
+            slot_nope_bufs[i].copy_(new_nope[i])
+        for i in range(num_slot_chunks):
+            slot_rope_bufs[i].copy_(new_rope[i])
+        slot_lens_buf.copy_(new_lens)
+        return outputs
+
+    return export_slot_impl
+
+
+def _build_prefix_slot_op(
+    layer: VllmTPUMLAAttention,
+    *,
+    num_slot_chunks: int,
+    layer_idx: int,
+    chunk_cap: int,
+):
+    """Build Cycle-1 Bank A op reading directly from a persistent HBM slot."""
+    vllm_context = get_vllm_model_wrapper_context()
+    config = cast("VllmConfig | None", vllm_context.vllm_config)
+    gather_ring = sparse_mla_sc_gather_ring(config)
+    tune_glm52 = _use_glm52_sparse_mla(config)
+    impl = cast(PallasMLAttentionBackendImpl, layer.impl)
+    source_layer: VllmTPUMLAAttention = (
+        layer.source_mla if isinstance(layer, PrefillPP4Cycle1MLAAttention) else layer
+    )
+    k_scale = None
+    if source_layer.kv_cache_quantized_dtype is not None:
+        _, k_scale, _ = impl._get_kv_scales(source_layer)
+
+    def _run_prefix(
+        ql_nope: jax.Array,
+        q_pe: jax.Array,
+        query_start_loc: jax.Array,
+        request_distribution: jax.Array,
+        slot_nope_bufs: tuple[jax.Array, ...],
+        slot_rope_bufs: tuple[jax.Array, ...],
+        slot_lens_buf: jax.Array,
+    ) -> tuple[jax.Array, jax.Array]:
+        return sparse_mla_from_gathered_kv_slot(
+            ql_nope,
+            q_pe,
+            slot_nope_bufs,
+            slot_rope_bufs,
+            slot_lens_buf,
+            query_start_loc,
+            request_distribution,
+            layer_idx,
+            chunk_cap,
+            vllm_context.mesh,
+            sm_scale=layer.scale,
+            k_scale=k_scale,
+            sparsecore_gather_ring=gather_ring,
+            tune_glm52=tune_glm52,
+            preserve_q=True,
+        )
+
+    if num_slot_chunks == 1:
+
+        def prefix_core_1(
+            ql_nope: jax.Array,
+            q_pe: jax.Array,
+            query_start_loc: jax.Array,
+            request_distribution: jax.Array,
+            gn0: jax.Array,
+            gr0: jax.Array,
+            slot_lens: jax.Array,
+        ) -> tuple[jax.Array, jax.Array]:
+            return _run_prefix(
+                ql_nope,
+                q_pe,
+                query_start_loc,
+                request_distribution,
+                (gn0,),
+                (gr0,),
+                slot_lens,
+            )
+
+        core_fn: Any = prefix_core_1
+    elif num_slot_chunks == 8:
+
+        def prefix_core_8(
+            ql_nope: jax.Array,
+            q_pe: jax.Array,
+            query_start_loc: jax.Array,
+            request_distribution: jax.Array,
+            gn0: jax.Array,
+            gn1: jax.Array,
+            gn2: jax.Array,
+            gn3: jax.Array,
+            gn4: jax.Array,
+            gn5: jax.Array,
+            gn6: jax.Array,
+            gn7: jax.Array,
+            gr0: jax.Array,
+            gr1: jax.Array,
+            gr2: jax.Array,
+            gr3: jax.Array,
+            gr4: jax.Array,
+            gr5: jax.Array,
+            gr6: jax.Array,
+            gr7: jax.Array,
+            slot_lens: jax.Array,
+        ) -> tuple[jax.Array, jax.Array]:
+            return _run_prefix(
+                ql_nope,
+                q_pe,
+                query_start_loc,
+                request_distribution,
+                (gn0, gn1, gn2, gn3, gn4, gn5, gn6, gn7),
+                (gr0, gr1, gr2, gr3, gr4, gr5, gr6, gr7),
+                slot_lens,
+            )
+
+        core_fn = prefix_core_8
+    else:
+        raise ValueError(
+            f"Unsupported persistent gathered-KV slot chunk count: {num_slot_chunks}"
+        )
+
+    layer_id = layer.layer_name.replace(".", "_")
+    op_name = (
+        f"pallas::glm_loop_pp4_prefix_slot{num_slot_chunks}_c{chunk_cap}_{layer_id}"
+    )
+    op = pallas.jax_op(op_name, core_fn, donate_argnums=None)
+
+    def _fake_prefix_slot(ql_nope, *rest, **kwargs):
+        del rest, kwargs
+        return (
+            torch.empty_like(ql_nope),
+            ql_nope.new_empty(ql_nope.shape[:2], dtype=torch.float32),
+        )
+
+    op.register_fake(_fake_prefix_slot)
+    return op
+
+
+def _build_window_compact_ops(
+    layer: VllmTPUMLAAttention,
+    *,
+    window_size: int,
+    allow_compact_window: bool,
+):
+    """Build Cycle-1 unified SWA-128 ops (inline-prior + standalone LSE)."""
+    vllm_context = get_vllm_model_wrapper_context()
+    config = cast("VllmConfig | None", vllm_context.vllm_config)
+    gather_ring = sparse_mla_sc_gather_ring(config)
+    impl = cast(PallasMLAttentionBackendImpl, layer.impl)
+    k_scale = None
+    if layer.kv_cache_quantized_dtype is not None:
+        _, k_scale, _ = impl._get_kv_scales(layer)
+    use_compact = bool(allow_compact_window and window_size == 128 and gather_ring)
+    layer_id = layer.layer_name.replace(".", "_")
+
+    def core_prior(
+        kv_cache_u: jax.Array,
+        ql_nope: jax.Array,
+        q_pe: jax.Array,
+        kv_c_normed: jax.Array,
+        k_pe: jax.Array,
+        seq_lens: jax.Array,
+        block_tables: jax.Array,
+        query_start_loc: jax.Array,
+        request_distribution: jax.Array,
+        prior_out: jax.Array,
+        prior_lse: jax.Array,
+    ) -> tuple[jax.Array, jax.Array]:
+        (unified_spec,) = layer.mla_kv_spec
+        new_kv, out = dual_bank_window_compact_unified(
+            ql_nope,
+            q_pe,
+            kv_c_normed,
+            k_pe,
+            kv_cache_u,
+            seq_lens,
+            block_tables,
+            query_start_loc,
+            request_distribution,
+            vllm_context.mesh,
+            unified_spec,
+            window_size=window_size,
+            sm_scale=layer.scale,
+            k_scale=k_scale,
+            sparsecore_gather_ring=gather_ring,
+            allow_compact_window=use_compact,
+            prior=(prior_out, prior_lse),
+            return_lse=False,
+        )
+        return new_kv, out
+
+    prior_op = pallas.jax_op(
+        f"pallas::glm_loop_pp4_window_prior_{layer_id}",
+        core_prior,
+        donate_argnums=(0,),
+    )
+    prior_op.register_fake(
+        lambda kv_cache_u, ql_nope, *rest, **kw: (
+            torch.empty_like(kv_cache_u),
+            torch.empty_like(ql_nope),
+        )
+    )
+
+    def core_lse(
+        kv_cache_u: jax.Array,
+        ql_nope: jax.Array,
+        q_pe: jax.Array,
+        kv_c_normed: jax.Array,
+        k_pe: jax.Array,
+        seq_lens: jax.Array,
+        block_tables: jax.Array,
+        query_start_loc: jax.Array,
+        request_distribution: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        (unified_spec,) = layer.mla_kv_spec
+        new_kv, out, lse = dual_bank_window_compact_unified(
+            ql_nope,
+            q_pe,
+            kv_c_normed,
+            k_pe,
+            kv_cache_u,
+            seq_lens,
+            block_tables,
+            query_start_loc,
+            request_distribution,
+            vllm_context.mesh,
+            unified_spec,
+            window_size=window_size,
+            sm_scale=layer.scale,
+            k_scale=k_scale,
+            sparsecore_gather_ring=gather_ring,
+            allow_compact_window=use_compact,
+            prior=None,
+            return_lse=True,
+        )
+        return new_kv, out, lse
+
+    lse_op = pallas.jax_op(
+        f"pallas::glm_loop_pp4_window_lse_{layer_id}",
+        core_lse,
+        donate_argnums=(0,),
+    )
+    lse_op.register_fake(
+        lambda kv_cache_u, ql_nope, *rest, **kw: (
+            torch.empty_like(kv_cache_u),
+            torch.empty_like(ql_nope),
+            ql_nope.new_empty(ql_nope.shape[:2], dtype=torch.float32),
+        )
+    )
+    return prior_op, lse_op
+
+
+def _build_prefix_read_lse_op(layer: "PrefillPP4Cycle1MLAAttention"):
+    """Build fallback read-only Bank A op reading Cycle 0's unified KV cache."""
+    from vllm_torchtpu.layers.core.attention_interface import (
+        sparse_mla_attention_unified,
+    )
+
+    vllm_context = get_vllm_model_wrapper_context()
+    config = cast("VllmConfig | None", vllm_context.vllm_config)
+    gather_ring = sparse_mla_sc_gather_ring(config)
+    tune_glm52 = _use_glm52_sparse_mla(config)
+    impl = cast(PallasMLAttentionBackendImpl, layer.impl)
+    source_layer = layer.source_mla
+    k_scale = None
+    if source_layer.kv_cache_quantized_dtype is not None:
+        _, k_scale, _ = impl._get_kv_scales(source_layer)
+
+    def core_u(
+        kv_cache_u: jax.Array,
+        ql_nope: jax.Array,
+        q_pe: jax.Array,
+        topk_indices: jax.Array,
+        seq_lens: jax.Array,
+        block_tables: jax.Array,
+        query_start_loc: jax.Array,
+        request_distribution: jax.Array,
+    ) -> tuple[jax.Array, jax.Array]:
+        (unified_spec,) = source_layer.mla_kv_spec
+        return sparse_mla_attention_unified(
+            ql_nope,
+            q_pe,
+            None,
+            None,
+            kv_cache_u,
+            topk_indices,
+            seq_lens,
+            block_tables,
+            query_start_loc,
+            request_distribution,
+            vllm_context.mesh,
+            unified_spec,
+            sm_scale=layer.scale,
+            k_scale=k_scale,
+            sparsecore_gather_ring=gather_ring,
+            tune_glm52=tune_glm52,
+            skip_kv_update=True,
+            return_lse=True,
+        )
+
+    op = pallas.jax_op(
+        f"pallas::glm_loop_pp4_prefix_read_lse_{layer.layer_name.replace('.', '_')}",
+        core_u,
+        donate_argnums=None,
+    )
+    op.register_fake(
+        lambda kv_cache_u, ql_nope, *rest, **kw: (
+            torch.empty_like(ql_nope),
+            ql_nope.new_empty(ql_nope.shape[:2], dtype=torch.float32),
+        )
+    )
+
+    def call_op(
+        source_kv_cache: tuple[torch.Tensor, ...] | list[torch.Tensor],
+        ql_nope: torch.Tensor,
+        q_pe: torch.Tensor,
+        topk_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        block_tables: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        request_distribution: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        assert len(source_kv_cache) == 1
+        return op(
+            source_kv_cache[0],
+            ql_nope,
+            q_pe,
+            topk_indices,
+            seq_lens,
+            block_tables,
+            query_start_loc,
+            request_distribution,
+        )
+
+    return call_op
+
+
+class PrefillPP4Cycle0MLAAttention(VllmTPUMLAAttention):
+    """Cycle-0 MLA core on folded PP4 middle stages exporting into a GKV slot."""
+
+    supported_pcp_sharding_plans: ClassVar[frozenset[PcpShardingPlanName]] = frozenset()
+    _pp4_slot_layer_idx: int
+    _pp4_export_slot_ops: dict[int, Any]
+
+    @classmethod
+    def bind(
+        cls,
+        mla_attn: VllmTPUMLAAttention,
+        *,
+        slot_layer_idx: int,
+    ) -> "PrefillPP4Cycle0MLAAttention":
+        mla_attn.__class__ = cls
+        bound = cast(PrefillPP4Cycle0MLAAttention, mla_attn)
+        bound._pp4_slot_layer_idx = slot_layer_idx
+        bound._pp4_export_slot_ops = {}
+        return bound
+
+    def prebuild_slot_export_op(
+        self, *, num_slot_chunks: int, layer_idx: int, chunk_cap: int
+    ) -> None:
+        self._pp4_slot_layer_idx = layer_idx
+        self._pp4_export_slot_ops[num_slot_chunks] = _build_export_slot_op(
+            self,
+            num_slot_chunks=num_slot_chunks,
+            layer_idx=layer_idx,
+            chunk_cap=chunk_cap,
+        )
+
+    def forward(
+        self,
+        q: tuple[torch.Tensor, torch.Tensor],
+        kv_c_normed: torch.Tensor,
+        k_pe: torch.Tensor,
+        output: torch.Tensor | None = None,
+        *,
+        gkv_slot: GkvSlotHandle | None = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        if gkv_slot is None:
+            return super().forward(q, kv_c_normed, k_pe, output=output, **kwargs)
+        attn_metadata, _, kv_cache, _ = get_attention_context(self.layer_name)
+        if isinstance(kv_cache, torch.Tensor) and kv_cache.numel() == 0:
+            return empty_cache_probe_output(self, q[0], output)
+        if not (isinstance(kv_cache, (tuple, list)) and len(kv_cache) == 1):
+            return super().forward(q, kv_c_normed, k_pe, output=output, **kwargs)
+
+        topk_indices = kwargs.get("topk_indices")
+        assert topk_indices is not None, "PrefillPP4Cycle0MLAAttention needs topk"
+        q_nope, q_pe = q
+        input_dtype = q_nope.dtype
+        attn_heads = q_nope.shape[-2]
+        ql_nope = project_q_nope(self, q_nope)
+        ql_nope_flat = ql_nope.view(-1, attn_heads, self.kv_lora_rank)
+        q_pe_flat = q_pe.view(-1, attn_heads, self.qk_rope_head_dim)
+        impl = cast(PallasMLAttentionBackendImpl, self.impl)
+        kv_c_normed_flat, k_pe_flat = impl._quantized_kv_latents(
+            self, kv_c_normed, k_pe
+        )
+        export_op = self._pp4_export_slot_ops.get(gkv_slot.num_chunks)
+        if export_op is None:
+            export_op = _build_export_slot_op(
+                self,
+                num_slot_chunks=gkv_slot.num_chunks,
+                layer_idx=self._pp4_slot_layer_idx,
+                chunk_cap=gkv_slot.chunk_cap,
+            )
+            self._pp4_export_slot_ops[gkv_slot.num_chunks] = export_op
+        outputs = export_op(
+            kv_cache[0],
+            ql_nope_flat,
+            q_pe_flat,
+            kv_c_normed_flat,
+            k_pe_flat,
+            topk_indices,
+            attn_metadata.seq_lens,
+            attn_metadata.block_tables,
+            attn_metadata.query_start_loc,
+            attn_metadata.request_distribution,
+            gkv_slot.nope_chunks,
+            gkv_slot.rope_chunks,
+            gkv_slot.kv_lens,
+        )
+        return project_out(self, outputs, input_dtype, output)
+
+
+class PrefillPP4Cycle1MLAAttention(VllmTPUMLAAttention):
+    """Cycle-1 MLA core on folded PP4 middle stages reading GKV slot + SWA-128."""
+
+    supported_pcp_sharding_plans: ClassVar[frozenset[PcpShardingPlanName]] = frozenset()
+    loop_source_layer_name: str | None
+    loop_swa_window: int | None
+    dcp_sharded: bool
+    _source_mla_ref: _SourceMlaRef
+    _pp4_slot_layer_idx: int
+    _pp4_allow_compact_window: bool
+    _pp4_prefix_slot_ops: dict[int, Any]
+    _pp4_window_prior_op: Any
+    _pp4_window_lse_op: Any
+    _pp4_prefix_read_lse_op: Any
+
+    @property
+    def source_mla(self) -> VllmTPUMLAAttention:
+        return self._source_mla_ref.mla
+
+    @classmethod
+    def bind(
+        cls,
+        mla_attn: VllmTPUMLAAttention,
+        *,
+        source_mla: VllmTPUMLAAttention,
+        window_size: int,
+        swa_kv_cache: bool,
+        dcp_sharded: bool = True,
+        slot_layer_idx: int = 0,
+        allow_compact_window: bool = True,
+    ) -> "PrefillPP4Cycle1MLAAttention":
+        mla_attn.__class__ = cls
+        bound = cast(PrefillPP4Cycle1MLAAttention, mla_attn)
+        bound.loop_source_layer_name = source_mla.layer_name
+        bound._source_mla_ref = _SourceMlaRef(source_mla)
+        bound.loop_swa_window = window_size
+        bound.sliding_window = window_size if swa_kv_cache else None
+        bound.dcp_sharded = dcp_sharded
+        bound._pp4_slot_layer_idx = slot_layer_idx
+        bound._pp4_allow_compact_window = allow_compact_window
+        bound._pp4_prefix_slot_ops = {}
+        bound._pp4_window_prior_op = None
+        bound._pp4_window_lse_op = None
+        bound._pp4_prefix_read_lse_op = None
+        return bound
+
+    def prebuild_slot_prefix_op(
+        self, *, num_slot_chunks: int, layer_idx: int, chunk_cap: int
+    ) -> None:
+        self._pp4_slot_layer_idx = layer_idx
+        self._pp4_prefix_slot_ops[num_slot_chunks] = _build_prefix_slot_op(
+            self,
+            num_slot_chunks=num_slot_chunks,
+            layer_idx=layer_idx,
+            chunk_cap=chunk_cap,
+        )
+
+    def process_weights_after_loading(self) -> None:
+        if getattr(self, "_tpu_mla_weights_processed", False):
+            return
+        source_mla = self.source_mla
+        if (
+            not hasattr(source_mla, "W_UK_T")
+            and not getattr(source_mla, "_tpu_mla_weights_processed", False)
+            and hasattr(source_mla, "kv_b_proj")
+        ):
+            source_mla.process_weights_after_loading()
+        self.W_UK_T = source_mla.W_UK_T
+        self.W_UV = source_mla.W_UV
+        for attr in (
+            "W_UK_T_scale",
+            "W_UV_scale",
+            "_q_scale",
+            "_q_scale_float",
+            "_k_scale",
+            "_k_scale_float",
+            "_v_scale",
+            "_v_scale_float",
+        ):
+            if hasattr(source_mla, attr):
+                setattr(self, attr, getattr(source_mla, attr))
+        self._pp4_window_prior_op, self._pp4_window_lse_op = _build_window_compact_ops(
+            self,
+            window_size=int(self.loop_swa_window or 128),
+            allow_compact_window=self._pp4_allow_compact_window,
+        )
+        self._pp4_prefix_read_lse_op = _build_prefix_read_lse_op(self)
+        self._tpu_mla_weights_processed = True
+
+    def forward(
+        self,
+        q: tuple[torch.Tensor, torch.Tensor],
+        kv_c_normed: torch.Tensor,
+        k_pe: torch.Tensor,
+        output: torch.Tensor | None = None,
+        *,
+        gkv_slot: GkvSlotHandle | None = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        attn_metadata, _, kv_cache, _ = get_attention_context(self.layer_name)
+        if isinstance(kv_cache, torch.Tensor) and kv_cache.numel() == 0:
+            return empty_cache_probe_output(self, q[0], output)
+
+        source_metadata, _, source_kv_cache, _ = get_attention_context(
+            cast(str, self.loop_source_layer_name)
+        )
+        q_nope, q_pe = q
+        input_dtype = q_nope.dtype
+        attn_heads = q_nope.shape[-2]
+        ql_nope = project_q_nope(self, q_nope)
+        ql_nope_flat = ql_nope.view(-1, attn_heads, self.kv_lora_rank)
+        q_pe_flat = q_pe.view(-1, attn_heads, self.qk_rope_head_dim)
+        impl = cast(PallasMLAttentionBackendImpl, self.impl)
+        kv_c_normed_flat, k_pe_flat = impl._quantized_kv_latents(
+            self, kv_c_normed, k_pe
+        )
+        if self._pp4_window_prior_op is None or self._pp4_window_lse_op is None:
+            self._pp4_window_prior_op, self._pp4_window_lse_op = (
+                _build_window_compact_ops(
+                    self,
+                    window_size=int(self.loop_swa_window or 128),
+                    allow_compact_window=self._pp4_allow_compact_window,
+                )
+            )
+
+        assert isinstance(kv_cache, (tuple, list)) and len(kv_cache) == 1
+        (unified_win_cache,) = kv_cache
+
+        if gkv_slot is not None:
+            prefix_slot_op = self._pp4_prefix_slot_ops.get(gkv_slot.num_chunks)
+            if prefix_slot_op is None:
+                prefix_slot_op = _build_prefix_slot_op(
+                    self,
+                    num_slot_chunks=gkv_slot.num_chunks,
+                    layer_idx=self._pp4_slot_layer_idx,
+                    chunk_cap=gkv_slot.chunk_cap,
+                )
+                self._pp4_prefix_slot_ops[gkv_slot.num_chunks] = prefix_slot_op
+            prefix_out, prefix_lse = prefix_slot_op(
+                ql_nope_flat,
+                q_pe_flat,
+                source_metadata.query_start_loc,
+                source_metadata.request_distribution,
+                *gkv_slot.nope_chunks,
+                *gkv_slot.rope_chunks,
+                gkv_slot.kv_lens,
+            )
+            new_u, outputs = self._pp4_window_prior_op(
+                unified_win_cache,
+                ql_nope_flat,
+                q_pe_flat,
+                kv_c_normed_flat,
+                k_pe_flat,
+                attn_metadata.seq_lens,
+                attn_metadata.block_tables,
+                attn_metadata.query_start_loc,
+                attn_metadata.request_distribution,
+                prefix_out,
+                prefix_lse,
+            )
+            unified_win_cache.copy_(new_u)
+            return project_out(self, outputs, input_dtype, output)
+
+        # Fallback when slot GKV is inactive (e.g., non-8-aligned rows or
+        # share_gather_kv=False): read Bank A directly + Bank B compact SWA.
+        topk_indices = kwargs.get("topk_indices")
+        assert topk_indices is not None
+        if self._pp4_prefix_read_lse_op is None:
+            self._pp4_prefix_read_lse_op = _build_prefix_read_lse_op(self)
+        shared_bank = (
+            isinstance(source_kv_cache, (tuple, list))
+            and len(source_kv_cache) == 1
+            and unified_win_cache is source_kv_cache[0]
+        )
+        if shared_bank:
+            new_u, window_out, window_lse = self._pp4_window_lse_op(
+                unified_win_cache,
+                ql_nope_flat,
+                q_pe_flat,
+                kv_c_normed_flat,
+                k_pe_flat,
+                attn_metadata.seq_lens,
+                attn_metadata.block_tables,
+                attn_metadata.query_start_loc,
+                attn_metadata.request_distribution,
+            )
+            unified_win_cache.copy_(new_u)
+            prefix_out, prefix_lse = self._pp4_prefix_read_lse_op(
+                source_kv_cache,
+                ql_nope_flat,
+                q_pe_flat,
+                topk_indices,
+                source_metadata.seq_lens,
+                source_metadata.block_tables,
+                source_metadata.query_start_loc,
+                source_metadata.request_distribution,
+            )
+            outputs, _ = merge_attn_lse_pair(
+                prefix_out, prefix_lse, window_out, window_lse
+            )
+        else:
+            prefix_out, prefix_lse = self._pp4_prefix_read_lse_op(
+                source_kv_cache,
+                ql_nope_flat,
+                q_pe_flat,
+                topk_indices,
+                source_metadata.seq_lens,
+                source_metadata.block_tables,
+                source_metadata.query_start_loc,
+                source_metadata.request_distribution,
+            )
+            new_u, outputs = self._pp4_window_prior_op(
+                unified_win_cache,
+                ql_nope_flat,
+                q_pe_flat,
+                kv_c_normed_flat,
+                k_pe_flat,
+                attn_metadata.seq_lens,
+                attn_metadata.block_tables,
+                attn_metadata.query_start_loc,
+                attn_metadata.request_distribution,
+                prefix_out,
+                prefix_lse,
+            )
+            unified_win_cache.copy_(new_u)
+        return project_out(self, outputs, input_dtype, output)
+
+
+def forward_pp4_mla_wrapper(
+    wrapper: Any,
+    positions: torch.Tensor,
+    hidden_states: torch.Tensor,
+    *,
+    gkv_slot: GkvSlotHandle | None = None,
+) -> torch.Tensor:
+    """Run ``VllmTPUMultiHeadLatentAttentionWrapper`` with explicit ``gkv_slot``."""
+    q_c, kv_lora, output_gate = wrapper._project_qkv_a(hidden_states)
+    if q_c is not None:
+        q_c = wrapper.q_a_layernorm(q_c)
+        q = wrapper.q_b_proj(q_c)[0]
+    else:
+        q = wrapper.q_proj(hidden_states)[0]
+    kv_c_normed, k_pe = wrapper._split_kv_lora(kv_lora)
+
+    q = q.view(-1, wrapper.num_heads * wrapper.dcp_group_size, wrapper.qk_head_dim)
+    q_nope, q_pe = q.split([wrapper.qk_nope_head_dim, wrapper.qk_rope_head_dim], dim=-1)
+    k_pe = k_pe.unsqueeze(1)
+
+    if wrapper.rotary_emb is not None:
+        q_pe_dtype = q_pe.dtype
+        k_pe_dtype = k_pe.dtype
+        q_pe, k_pe = wrapper.rotary_emb(positions, q_pe, k_pe)
+        q_pe = q_pe.to(dtype=q_pe_dtype)
+        k_pe = k_pe.to(dtype=k_pe_dtype)
+
+    topk_indices = None
+    if wrapper.is_sparse:
+        if wrapper.indexer is not None and not wrapper.skip_topk:
+            topk_index = wrapper.indexer(
+                hidden_states, q_c, positions, wrapper.indexer_rope_emb
+            )
+        else:
+            topk_index = wrapper.topk_indices_buffer
+        assert topk_index is not None
+        topk_indices = topk_index[: hidden_states.shape[0]]
+
+    attn_out = wrapper.mla_attn(
+        (q_nope, q_pe),
+        kv_c_normed,
+        k_pe,
+        output_shape=(q.shape[0], wrapper.num_heads * wrapper.v_head_dim),
+        topk_indices=topk_indices,
+        q_dcp_replicated=None,
+        gkv_slot=gkv_slot,
+    )
+    if output_gate is not None:
+        attn_out *= output_gate.sigmoid()
+    elif wrapper.g_proj is not None:
+        attn_out *= wrapper.g_proj(hidden_states)[0].sigmoid()
+    return wrapper.o_proj(attn_out)[0]

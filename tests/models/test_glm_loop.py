@@ -569,7 +569,7 @@ def test_glm_loop_control_plane_hooks_are_picklable(
         )
         spec_cls = _DummySpeculativeConfig
 
-    import vllm_torchtpu.models.vllm.glm_loop.config as glm_cfg
+    import vllm_torchtpu.models.glm_loop.config as glm_cfg
 
     orig_saved = glm_cfg._ORIG_SPEC_HF_CONFIG_OVERRIDE
     orig_attr = spec_cls.__dict__["hf_config_override"]

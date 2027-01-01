@@ -265,7 +265,7 @@ PATCHES = (
     # Register GLM-5.4 (glm_loop) HF configs, MTP override, and MLA detection
     # before ModelConfig / SpeculativeConfig parsing in every process.
     Patch(
-        "vllm_torchtpu.models.vllm.glm_loop.config:register_glm_loop_control_plane",
+        "vllm_torchtpu.models.glm_loop.config:register_glm_loop_control_plane",
         ("plugin_load", *_ENGINE),
     ),
     # Model-specific patches.

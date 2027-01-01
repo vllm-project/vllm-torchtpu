@@ -88,6 +88,19 @@ class SharedFeatures:
         default=False, metadata=GRAPH_NEUTRAL
     )
 
+    # The module of a model directory's MoE token exchange ("": none; every MoE
+    # layer keeps its main path). The FP8 MoE method (`VllmFp8MoEMethodTPU`)
+    # offers its layers to this module at weight load and runs admitted layers
+    # through it. A module registered here must define four callables:
+    # `offer_fp8(layer, method, *, activation) -> bool`,
+    # `prebuild(layer, method, *, activation)`,
+    # `prepare_router_logits(layer, method, router_logits) -> Tensor`, and
+    # `forward(layer, x, topk_weights, topk_ids, *, activation, w1_scale, w2_scale)`.
+    # Off by default: each exchange is validated only on its model's DP + EP
+    # topology. TODO(CarmenDong): remove once a same-rig A/B on a second DP + EP
+    # MoE model validates promoting the exchange into shared layers/.
+    moe_exchange_module: str = ""
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]

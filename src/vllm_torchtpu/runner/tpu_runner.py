@@ -105,7 +105,6 @@ from vllm_torchtpu.core.kv_cache_compat import (
 )
 from vllm_torchtpu.core.prefill_only_mtp import prefill_only_mtp
 from vllm_torchtpu.distributed import utils as dist_utils
-from vllm_torchtpu.distributed.glm_loop_pp import GlmLoopHandoff
 from vllm_torchtpu.distributed.kv_transfer.connector_names import (
     RAIDEN_PD_CONNECTOR_NAMES,
 )
@@ -233,6 +232,7 @@ from vllm_torchtpu.runner.model_adapters import (
     ModelAdapter,
     ModelHooks,
     ModelInputSnapshot,
+    PipelinePhaseDriver,
     VerifyChunk,
     model_hooks,
     run_model_setup,
@@ -302,39 +302,15 @@ if TYPE_CHECKING:
     from vllm.model_executor.models.interfaces import SupportsPP
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 
-    from vllm_torchtpu.models.vllm.glm_loop.model import GlmLoopForCausalLM
 
-
-@dataclass
-class _GlmLoopPendingPhase1:
-    """Deferred Cycle-1 visit state on folded PP4 middle stages (PP1/PP2)."""
-
-    num_tokens_padded: int
-    is_dummy: bool
-    generation: int | None
-    positions: torch.Tensor
-    attn_metadata: dict[str, AttentionMetadata]
-    saved_topk: tuple[torch.Tensor, ...]
-    boundary_topk: torch.Tensor | None
-    cycle_input: torch.Tensor | None
-    beta: torch.Tensor | None
-    num_reqs: int
-    valid_tokens: int
-    trace_kwargs: dict[str, Any]
-    dp_lockstep: bool
-    saved_gathered_kv: dict[str, torch.Tensor] = field(default_factory=dict)
-    gkv_slot_idx: int | None = None
-
-
-def _is_glm_loop_pingpong_active(runner: Any) -> bool:
-    """Check whether ``runner`` is a TPUModelRunner with PP1/PP2 ping-pong on.
+def _pipeline_driver(runner: Any) -> PipelinePhaseDriver | None:
+    """Return ``runner._pipeline_driver`` if installed, else ``None``.
 
     Guards against ``SimpleNamespace`` and ``MagicMock(spec=TPUModelRunner)``
     test stand-ins that call unbound runner methods without running ``__init__``.
     """
-    return (
-        isinstance(runner, TPUModelRunner) and runner._glm_loop_pingpong_active is True
-    )
+    driver = getattr(runner, "__dict__", {}).get("_pipeline_driver")
+    return driver if isinstance(driver, PipelinePhaseDriver) else None
 
 
 @dataclass
@@ -929,10 +905,9 @@ class TPUModelRunner(GPUModelRunner):
     input_ids: torch.Tensor
     empty_slot_mappings: dict[int, torch.Tensor]
     # Default for a runner built without __init__.
-    _pp_handoff: PPBuffered | GlmLoopHandoff | None = None
-    _glm_loop_pp: bool = False
-    _glm_loop_pending: _GlmLoopPendingPhase1 | None = None
-    _glm_loop_next_step_probe: Callable[[], bool] | None = None
+    _pp_handoff: Any = None
+    _pipeline_driver: PipelinePhaseDriver | None = None
+    _pipeline_next_step_probe: Callable[[], bool] | None = None
     _dp_step_other_decode: bool = False
     _bounded_replay: bounded_replay.BoundedReplayTracker | None = None
     _needs_host_schedule: bool = False
@@ -1426,12 +1401,11 @@ class TPUModelRunner(GPUModelRunner):
         self.batch_counter = 0
         self._megakernel: Any = None
 
-        # Hand-off between stages (pp_buffered); built in capture_model,
-        # where every stage reaches the same point.
+        # Hand-off between stages (pp_buffered or model PipelinePhaseDriver);
+        # built in capture_model, where every stage reaches the same point.
         self._pp_handoff = None
-        self._glm_loop_pending = None
-        self._glm_loop_next_step_probe = None
-        self._glm_loop_gkv_slot_seq: int = 0
+        self._pipeline_driver = None
+        self._pipeline_next_step_probe = None
         # A sparse model's shared top-k index table, when this stage's layers
         # cannot all recompute it; set at load time under a pipeline.
         self._pp_topk_buffer: torch.Tensor | None = None
@@ -2319,33 +2293,18 @@ class TPUModelRunner(GPUModelRunner):
         if self._routed_experts is not None:
             self._routed_experts.close()
 
-    def set_glm_loop_next_step_probe(self, probe: Callable[[], bool] | None) -> None:
-        """Register a non-blocking RPC probe for folded PP4 ping-pong."""
-        self._glm_loop_next_step_probe = probe
+    def set_pipeline_next_step_probe(self, probe: Callable[[], bool] | None) -> None:
+        """Register a non-blocking RPC lookahead probe for a pipeline driver."""
+        self._pipeline_next_step_probe = probe
+        driver = _pipeline_driver(self)
+        if driver is not None:
+            driver.set_next_step_probe(probe)
 
-    @property
-    def _glm_loop_pingpong_active(self) -> bool:
-        """Whether PP1/PP2 decouple Cycle 0 and Cycle 1 for 2-microbatch overlap."""
-        if not (
-            self._glm_loop_pp
-            and isinstance(self._pp_handoff, GlmLoopHandoff)
-            and self._pp_handoff.depth == 2
-            and self._pp_handoff.stage in (1, 2)
-        ):
-            return False
-        from vllm_torchtpu.models.vllm.glm_loop.model import GlmLoopForCausalLM
-
-        return isinstance(self.model, GlmLoopForCausalLM)
-
-    def close_glm_loop_handoff(self) -> None:
-        self._glm_loop_pending = None
-        self._glm_loop_gkv_slot_seq = 0
-        model_inner = getattr(getattr(self, "model", None), "model", None)
-        release = getattr(model_inner, "release_pp4_gathered_kv_slots", None)
-        if callable(release):
-            release()
-        if isinstance(self._pp_handoff, GlmLoopHandoff):
-            self._pp_handoff.close()
+    def close_pipeline_driver(self) -> None:
+        """Release resources held by any installed ``PipelinePhaseDriver``."""
+        driver = _pipeline_driver(self)
+        if driver is not None:
+            driver.close(self)
 
     def _init_prefill_checkpoint_units(self, kv_cache_config: KVCacheConfig) -> None:
         """Initializes the units the worker places prefill checkpoints with.
@@ -4897,316 +4856,12 @@ class TPUModelRunner(GPUModelRunner):
                     scheduler_output.free_encoder_mm_hashes,
                 )
 
-    def _glm_loop_should_defer_phase1(self, *, more_chunks_in_step: bool) -> bool:
-        """Agree across DP ranks and PP1/PP2 whether another forward follows.
-
-        All DP ranks on a stage must execute Phase 0 and Phase 1 in lockstep so
-        EP MoE collectives never deadlock, and PP1 and PP2 must make the exact
-        same defer/drain decision for every microbatch so the shared PP1->PP2
-        ICI link preserves strict FIFO send/receive order across hops 1 and 3.
-
-        Within a multi-chunk step, ``target_num_chunks`` is already identical
-        across DP ranks and PP stages. At a step boundary, PP1 runs the DP
-        readiness consensus (with a brief spin on partial readiness to absorb
-        IPC skew) and sends the authoritative decision to PP2 over the PP CPU
-        group; PP2 receives that decision instead of re-probing locally.
-        """
-        if more_chunks_in_step:
-            return True
-        handoff = self._pp_handoff
-        if isinstance(handoff, GlmLoopHandoff) and handoff.stage == 2:
-            return handoff.recv_defer_decision()
-
-        probe = self._glm_loop_next_step_probe
-        defer = False
-        if probe is not None:
-            if not self._dp_lockstep_enabled():
-                defer = bool(probe())
-            else:
-                from vllm.distributed.parallel_state import get_dp_group
-
-                dp_group = get_dp_group()
-                dp_size = dp_group.world_size
-                if dp_size <= 1:
-                    defer = bool(probe())
-                else:
-                    buf = torch.empty((1,), dtype=torch.int32, device="cpu")
-                    for attempt in range(4):
-                        buf[0] = 1 if probe() else 0
-                        torch.distributed.all_reduce(
-                            buf,
-                            op=torch.distributed.ReduceOp.SUM,
-                            group=dp_group.cpu_group,
-                        )
-                        ready = int(buf[0].item())
-                        if ready == dp_size:
-                            defer = True
-                            break
-                        if ready == 0:
-                            break
-                        if attempt < 3:
-                            time.sleep(0.00025)
-        if isinstance(handoff, GlmLoopHandoff) and handoff.stage == 1:
-            handoff.send_defer_decision(defer)
-        return defer
-
-    def _glm_loop_post_next_recv(self) -> None:
-        """Pre-post the next planned entry receive after Phase 1 ordering settles."""
-        handoff = self._pp_handoff
-        if isinstance(handoff, GlmLoopHandoff):
-            handoff.post_next()
-
-    def _next_glm_loop_gkv_slot(
-        self, glm_model: "GlmLoopForCausalLM"
-    ) -> tuple[int | None, tuple[torch.Tensor, ...] | None]:
-        """Select the next ping-pong gathered-KV slot, strictly alternating
-        across consecutive Phase 0 invocations (real or dummy) so a new Phase 0
-        never clobbers a deferred microbatch's slot."""
-        slots = getattr(glm_model.model, "_pp4_gkv_slots", ())
-        if not slots:
-            return None, None
-        slot_idx = self._glm_loop_gkv_slot_seq % len(slots)
-        self._glm_loop_gkv_slot_seq += 1
-        return slot_idx, glm_model.model.get_pp4_gathered_kv_slot(slot_idx)
-
-    def _glm_loop_run_real_phase0(
-        self,
-        *,
-        input_ids: torch.Tensor | None,
-        positions: torch.Tensor,
-        inputs_embeds: torch.Tensor | None,
-        attn_metadata: dict[str, AttentionMetadata],
-        num_tokens_padded: int,
-        num_reqs: int,
-        trace_kwargs: dict[str, Any],
-    ) -> _GlmLoopPendingPhase1:
-        handoff = self._pp_handoff
-        assert isinstance(handoff, GlmLoopHandoff)
-        glm_model = cast("GlmLoopForCausalLM", self.model)
-        gen, phase0_inputs = handoff.start_phase0(num_tokens_padded)
-        boundary_topk: torch.Tensor | None = None
-        if self._pp_topk_buffer is not None:
-            received_topk = phase0_inputs.tensors.get(_TOPK_INDICES)
-            if received_topk is not None:
-                boundary_topk = fresh_buffer(received_topk)
-        self._pp_take_topk_indices(phase0_inputs, num_tokens_padded)
-        local_num_tokens = self._last_non_pcp_local_num_tokens
-        if self.pcp_manager is None and local_num_tokens is not None:
-            valid_tokens = min(local_num_tokens, num_tokens_padded)
-        else:
-            valid_tokens = num_tokens_padded
-        trace_name = f"ModelForwardPhase0: {num_reqs} reqs, {num_tokens_padded} toks"
-        if "min_kv_len" in trace_kwargs:
-            trace_name += (
-                f", kv_len min={trace_kwargs['min_kv_len']} "
-                f"avg={trace_kwargs['avg_kv_len']} "
-                f"max={trace_kwargs['max_kv_len']}"
-            )
-        gkv_slot_idx, gkv_slot = self._next_glm_loop_gkv_slot(glm_model)
-        with (
-            TraceAnnotation(
-                name=trace_name,
-                num_reqs=num_reqs,
-                **trace_kwargs,
-            ),
-            set_forward_context(
-                attn_metadata,
-                self.vllm_config,
-                num_tokens=num_tokens_padded,
-                num_tokens_across_dp=self._dp_num_tokens_across_dp(num_tokens_padded),
-            ),
-            set_vllm_model_wrapper_context(
-                mesh=self.mesh,
-                vllm_config=self.vllm_config,
-                kv_cache_bundle=self._kv_cache_bundle,
-            ),
-            self._stage_timing.stage("main_forward"),
-        ):
-            first, saved_topk = glm_model.forward_pp4_phase0(
-                input_ids,
-                positions,
-                phase0_inputs,
-                inputs_embeds,
-                gathered_kv_slot=gkv_slot,
-            )
-        saved_gathered_kv = glm_model.model.pop_pp4_gathered_kv(first)
-        cycle_input = first.tensors.get("cycle_input")
-        beta = first.tensors.get("beta")
-        handoff.finish_phase0(
-            gen,
-            num_tokens_padded,
-            self._pp_outgoing_tensors(first.tensors, num_tokens_padded),
-        )
-        return _GlmLoopPendingPhase1(
-            num_tokens_padded=num_tokens_padded,
-            is_dummy=False,
-            generation=gen,
-            positions=positions,
-            attn_metadata=attn_metadata,
-            saved_topk=saved_topk,
-            boundary_topk=boundary_topk,
-            cycle_input=cycle_input,
-            beta=beta,
-            num_reqs=num_reqs,
-            valid_tokens=valid_tokens,
-            trace_kwargs=trace_kwargs,
-            dp_lockstep=False,
-            saved_gathered_kv=saved_gathered_kv,
-            gkv_slot_idx=gkv_slot_idx,
-        )
-
-    def _glm_loop_run_real_phase1(self, pending: _GlmLoopPendingPhase1) -> None:
-        handoff = self._pp_handoff
-        assert isinstance(handoff, GlmLoopHandoff)
-        assert pending.generation is not None
-        glm_model = cast("GlmLoopForCausalLM", self.model)
-        padding_state = getattr(self, "_token_padding_state", None)
-        if padding_state is not None:
-            padding_state.update(pending.valid_tokens, pending.num_tokens_padded)
-        second_inputs = handoff.start_phase1(
-            pending.generation,
-            pending.num_tokens_padded,
-            cycle_input=pending.cycle_input,
-            beta=pending.beta,
-        )
-        second_inputs.tensors.update(pending.saved_gathered_kv)
-        glm_model.model.restore_pp4_topk(
-            pending.saved_topk,
-            pending.num_tokens_padded,
-            boundary_topk=pending.boundary_topk,
-        )
-        trace_name = (
-            f"ModelForwardPhase1: {pending.num_reqs} reqs, "
-            f"{pending.num_tokens_padded} toks"
-        )
-        gkv_slot = glm_model.model.get_pp4_gathered_kv_slot(pending.gkv_slot_idx)
-        with (
-            TraceAnnotation(
-                name=trace_name,
-                num_reqs=pending.num_reqs,
-                **pending.trace_kwargs,
-            ),
-            set_forward_context(
-                pending.attn_metadata,
-                self.vllm_config,
-                num_tokens=pending.num_tokens_padded,
-                num_tokens_across_dp=self._dp_num_tokens_across_dp(
-                    pending.num_tokens_padded
-                ),
-            ),
-            set_vllm_model_wrapper_context(
-                mesh=self.mesh,
-                vllm_config=self.vllm_config,
-                kv_cache_bundle=self._kv_cache_bundle,
-            ),
-            self._stage_timing.stage("main_forward"),
-        ):
-            phase1_out = glm_model.forward_pp4_phase1(
-                pending.positions,
-                second_inputs,
-                gathered_kv_slot=gkv_slot,
-            )
-        handoff.finish_phase1(
-            pending.generation,
-            pending.num_tokens_padded,
-            self._pp_outgoing_tensors(phase1_out.tensors, pending.num_tokens_padded),
-        )
-
-    def _glm_loop_run_dummy_phase0(
-        self, bucket: int, *, dp_lockstep: bool
-    ) -> _GlmLoopPendingPhase1:
-        captured: list[_GlmLoopPendingPhase1] = []
-        self._dummy_run(
-            bucket,
-            self.num_reqs_max_model_len,
-            self.max_num_blocks_per_req,
-            use_max_model_len=True,
-            dp_lockstep=dp_lockstep,
-            _glm_loop_phase0_capture=captured,
-        )
-        assert len(captured) == 1
-        return captured[0]
-
-    def _glm_loop_run_dummy_phase1(self, pending: _GlmLoopPendingPhase1) -> None:
-        glm_model = cast("GlmLoopForCausalLM", self.model)
-        padding_state = getattr(self, "_token_padding_state", None)
-        if padding_state is not None:
-            padding_state.update(pending.valid_tokens, pending.num_tokens_padded)
-        hidden = torch.zeros(
-            (pending.num_tokens_padded, self.model_config.get_hidden_size()),
-            dtype=self._hidden_states_dtype,
-            device=self.device,
-        )
-        gkv_slot = glm_model.model.get_pp4_gathered_kv_slot(pending.gkv_slot_idx)
-        second_inputs = glm_model.make_dummy_pp4_phase1_inputs(
-            hidden, use_gkv_slot=gkv_slot is not None
-        )
-        with (
-            self.maybe_select_dummy_loras(
-                self.lora_config,
-                np.array([pending.num_tokens_padded], dtype=np.int32),
-            ),
-            set_forward_context(
-                pending.attn_metadata,
-                self.vllm_config,
-                num_tokens=pending.num_tokens_padded,
-                num_tokens_across_dp=self._dp_num_tokens_across_dp(
-                    pending.num_tokens_padded
-                ),
-            ),
-            set_vllm_model_wrapper_context(
-                mesh=self.mesh,
-                vllm_config=self.vllm_config,
-                kv_cache_bundle=self._kv_cache_bundle,
-            ),
-            megakernel_adapter.suppressed(self),
-        ):
-            out = glm_model.forward_pp4_phase1(
-                pending.positions,
-                second_inputs,
-                gathered_kv_slot=gkv_slot,
-            )
-            synchronize_tensors(
-                list(out.tensors.values()), wait=not pending.dp_lockstep
-            )
-
-    def _glm_loop_run_phase1(self, pending: _GlmLoopPendingPhase1) -> None:
-        if pending.is_dummy:
-            self._glm_loop_run_dummy_phase1(pending)
-        else:
-            self._glm_loop_run_real_phase1(pending)
-
-    def _glm_loop_advance_phase(
-        self,
-        new_pending: _GlmLoopPendingPhase1,
-        *,
-        more_chunks_in_step: bool,
-    ) -> None:
-        """Advance PP1/PP2 ping-pong state by one microbatch in DP lockstep."""
-        prev = self._glm_loop_pending
-        self._glm_loop_pending = None
-        if prev is not None:
-            self._glm_loop_run_phase1(prev)
-        if self._glm_loop_should_defer_phase1(more_chunks_in_step=more_chunks_in_step):
-            self._glm_loop_pending = new_pending
-        else:
-            self._glm_loop_run_phase1(new_pending)
-        self._glm_loop_post_next_recv()
-
-    def _glm_loop_drain_pending(self) -> None:
-        """Complete any suspended Phase 1 before non-pingpong or idle steps."""
-        pending = self._glm_loop_pending
-        if pending is None:
-            return
-        self._glm_loop_pending = None
-        self._glm_loop_run_phase1(pending)
-        self._glm_loop_post_next_recv()
-
     def _run_dp_dummy_chunk(self, bucket: int) -> None:
-        # Idle DP columns execute both local graphs without a transfer.
-        # Finish any tail before those graphs can reuse the index tables.
-        if isinstance(self._pp_handoff, GlmLoopHandoff):
-            self._pp_handoff.drain()
+        # Idle DP columns execute local graphs without a transfer. Drain any
+        # pending hand-off tail before those graphs can reuse index tables.
+        driver = _pipeline_driver(self)
+        if driver is not None:
+            driver.drain_handoff()
         self._dummy_run(
             bucket,
             self.num_reqs_max_model_len,
@@ -5222,15 +4877,17 @@ class TPUModelRunner(GPUModelRunner):
         # run_dp_dummy_draft read _dp_target_bucket for the coordinated,
         # equal-token shape.
         self._dp_target_bucket = bucket
-        pingpong_active = _is_glm_loop_pingpong_active(self)
-        if num_chunks == 0 and pingpong_active:
-            TPUModelRunner._glm_loop_drain_pending(self)
+        driver = _pipeline_driver(self)
+        driver_active = driver is not None and driver.is_active
+        if num_chunks == 0 and driver_active:
+            assert driver is not None
+            driver.drain_pending(self)
         # Phase 1: all TARGET dummy forwards.
         for chunk_idx in range(num_chunks):
-            if pingpong_active:
-                pending = self._glm_loop_run_dummy_phase0(bucket, dp_lockstep=True)
-                self._glm_loop_advance_phase(
-                    pending, more_chunks_in_step=chunk_idx + 1 < num_chunks
+            if driver_active:
+                assert driver is not None
+                driver.run_dummy_chunk(
+                    self, bucket, more_chunks_in_step=chunk_idx + 1 < num_chunks
                 )
             else:
                 self._run_dp_dummy_chunk(bucket)
@@ -5511,17 +5168,16 @@ class TPUModelRunner(GPUModelRunner):
             if has_kv_transfer_group()
             else None
         )
-        pingpong_active = _is_glm_loop_pingpong_active(self)
+        driver = _pipeline_driver(self)
+        driver_active = driver is not None and driver.is_active
         while chunk_index < target_num_chunks:
             more_chunks = chunk_index + 1 < target_num_chunks
             if start_index >= self.input_batch.num_reqs:
                 assert self._dp_target_bucket is not None
-                if pingpong_active:
-                    pending = self._glm_loop_run_dummy_phase0(
-                        self._dp_target_bucket, dp_lockstep=True
-                    )
-                    self._glm_loop_advance_phase(
-                        pending, more_chunks_in_step=more_chunks
+                if driver_active:
+                    assert driver is not None
+                    driver.run_dummy_chunk(
+                        self, self._dp_target_bucket, more_chunks_in_step=more_chunks
                     )
                 else:
                     self._run_dp_dummy_chunk(self._dp_target_bucket)
@@ -5653,12 +5309,14 @@ class TPUModelRunner(GPUModelRunner):
                 )
 
             if (
-                pingpong_active
+                driver_active
                 and model_kwargs is None
                 and self._routed_experts is None
                 and nan_check is None
             ):
-                pending = self._glm_loop_run_real_phase0(
+                assert driver is not None
+                driver.run_chunk(
+                    self,
                     input_ids=input_ids,
                     positions=self.position_ids,
                     inputs_embeds=inputs_embeds,
@@ -5666,14 +5324,15 @@ class TPUModelRunner(GPUModelRunner):
                     num_tokens_padded=num_tokens_padded,
                     num_reqs=num_reqs,
                     trace_kwargs=trace_kwargs,
+                    more_chunks_in_step=more_chunks,
                 )
-                self._glm_loop_advance_phase(pending, more_chunks_in_step=more_chunks)
                 start_index = end_index
                 chunk_index += 1
                 continue
 
-            if pingpong_active and self._glm_loop_pending is not None:
-                TPUModelRunner._glm_loop_drain_pending(self)
+            if driver_active:
+                assert driver is not None
+                driver.drain_pending(self)
             intermediate_tensors = None
             if self._pp_handoff is not None:
                 intermediate_tensors = self._pp_handoff.start_forward(num_tokens_padded)
@@ -5765,10 +5424,8 @@ class TPUModelRunner(GPUModelRunner):
             # The last stage returns the final hidden states, not
             # IntermediateTensors.
             hidden_states = cast(torch.Tensor, hidden_states)
-            if isinstance(self._pp_handoff, GlmLoopHandoff):
-                self._pp_handoff.end_forward(
-                    None, num_tokens_padded, output=hidden_states
-                )
+            if driver is not None:
+                driver.end_last_stage_forward(num_tokens_padded, hidden_states)
             elif self._pp_handoff is not None:
                 self._pp_handoff.end_forward(None, num_tokens_padded)
 
@@ -7710,24 +7367,20 @@ class TPUModelRunner(GPUModelRunner):
         if self.parallel_config.pipeline_parallel_size > 1:
             # A sparse model's layers share one top-k index table, and under a
             # pipeline the layer that writes it and the layers that reuse it
-            # can sit on different chips. Hand the table between stages
-            # instead.
-            self._glm_loop_pp = (
-                getattr(self.model_config.hf_text_config, "model_type", None)
-                == "glm_loop_text"
-            )
-            if self._glm_loop_pp:
-                from vllm.distributed.parallel_state import get_pp_group
-
-                # Only stage 2 consumes another stage's table. Other anchors
-                # remain local across both visits, including stage 2's own.
-                if get_pp_group().rank_in_group == 2:
-                    self._pp_topk_buffer = self.model.model.topk_indices_buffer
+            # can sit on different chips. Model-owned pipeline drivers (e.g.
+            # folded PP4) configure stage buffers themselves.
+            self._pipeline_driver = model_hooks(self).get_pipeline_driver(self)
+            if self._pipeline_driver is not None:
+                if self._pipeline_next_step_probe is not None:
+                    self._pipeline_driver.set_next_step_probe(
+                        self._pipeline_next_step_probe
+                    )
+                self._pipeline_driver.on_model_loaded(self)
             else:
                 self._pp_topk_buffer = _find_topk_indices_buffer(self.model)
-            if self._pp_topk_buffer is not None:
-                # -1 is "no token": a row of it attends to nothing.
-                self._pp_topk_buffer.fill_(-1)
+                if self._pp_topk_buffer is not None:
+                    # -1 is "no token": a row of it attends to nothing.
+                    self._pp_topk_buffer.fill_(-1)
         if envs.TPU_ROPE_CACHE_TRUNCATE:
             self._truncate_rope_caches(self.model)
         if envs.TPU_ROPE_CACHE_ROW_MAJOR:
@@ -7882,11 +7535,6 @@ class TPUModelRunner(GPUModelRunner):
             draft = self._async_drafter.draft_model if self._is_async_drafter else None
             arm(self.model, draft)
 
-        from vllm_torchtpu.layers.adapter.paired_moe import (
-            arm_paired_moe_shared_experts,
-        )
-
-        arm_paired_moe_shared_experts(self.model)
         # After arming: a layer counts its routes only where route() picks its
         # experts. Before the first trace, which keeps the counting it saw.
         # Under the vLLM config, which expert_placement.layer_index reads.
@@ -8201,7 +7849,7 @@ class TPUModelRunner(GPUModelRunner):
         profile_prefix: int | None = None,
         through_handoff: bool = False,
         profile_decode_query_lens: Sequence[int] | None = None,
-        _glm_loop_phase0_capture: list[_GlmLoopPendingPhase1] | None = None,
+        _phase_forward_override: Callable[..., None] | None = None,
     ) -> float | None:
         """Run the forward at one bucket shape.
 
@@ -8223,9 +7871,11 @@ class TPUModelRunner(GPUModelRunner):
         """
         # Same fence discipline as a serving chunk: release the previous
         # chunk's host sources, then fence this one's before its forward.
-        pingpong_active = _is_glm_loop_pingpong_active(self)
-        if _glm_loop_phase0_capture is None and pingpong_active:
-            TPUModelRunner._glm_loop_drain_pending(self)
+        driver = _pipeline_driver(self)
+        driver_active = driver is not None and driver.is_active
+        if _phase_forward_override is None and driver_active:
+            assert driver is not None
+            driver.drain_pending(self)
         self._wait_input_staging_fence()
         if self.model_adapter is not None:
             # The adapter owns its dummy-run geometry, so num_blocks and
@@ -8450,89 +8100,16 @@ class TPUModelRunner(GPUModelRunner):
         if self._token_lookback is not None:
             self._token_lookback.prepare_dummy()
         self._record_input_staging_fence()
-        if through_handoff and pingpong_active:
-            assert self._pp_handoff is not None and not profiling
-            assert isinstance(self._pp_handoff, GlmLoopHandoff)
-            handoff = self._pp_handoff
-            glm_model = cast("GlmLoopForCausalLM", self.model)
-            gen, phase0_inputs = handoff.start_phase0(num_tokens)
-            boundary_topk: torch.Tensor | None = None
-            if self._pp_topk_buffer is not None:
-                received_topk = phase0_inputs.tensors.get(_TOPK_INDICES)
-                if received_topk is not None:
-                    boundary_topk = fresh_buffer(received_topk)
-            self._pp_take_topk_indices(phase0_inputs, num_tokens)
-            gkv_slot = glm_model.model.get_pp4_gathered_kv_slot(0)
-            with (
-                self.maybe_select_dummy_loras(
-                    self.lora_config, np.array([num_tokens], dtype=np.int32)
-                ),
-                set_forward_context(
-                    per_layer_attn_metadata,
-                    self.vllm_config,
-                    num_tokens=num_tokens,
-                    num_tokens_across_dp=self._dp_num_tokens_across_dp(num_tokens),
-                ),
-                set_vllm_model_wrapper_context(
-                    mesh=self.mesh,
-                    vllm_config=self.vllm_config,
-                    kv_cache_bundle=self._kv_cache_bundle,
-                ),
-                megakernel_adapter.suppressed(self),
-            ):
-                first, saved_topk = glm_model.forward_pp4_phase0(
-                    input_ids,
-                    position_ids,
-                    phase0_inputs,
-                    inputs_embeds,
-                    gathered_kv_slot=gkv_slot,
-                )
-            saved_gathered_kv = glm_model.model.pop_pp4_gathered_kv(first)
-            cycle_input = first.tensors.get("cycle_input")
-            beta = first.tensors.get("beta")
-            handoff.finish_phase0(
-                gen,
-                num_tokens,
-                self._pp_outgoing_tensors(first.tensors, num_tokens),
+        if through_handoff and driver_active:
+            assert driver is not None and not profiling
+            driver.run_handoff_warmup(
+                self,
+                input_ids=input_ids,
+                positions=position_ids,
+                inputs_embeds=inputs_embeds,
+                attn_metadata=per_layer_attn_metadata,
+                num_tokens=num_tokens,
             )
-            second_inputs = handoff.start_phase1(
-                gen,
-                num_tokens,
-                cycle_input=cycle_input,
-                beta=beta,
-            )
-            second_inputs.tensors.update(saved_gathered_kv)
-            glm_model.model.restore_pp4_topk(
-                saved_topk, num_tokens, boundary_topk=boundary_topk
-            )
-            with (
-                self.maybe_select_dummy_loras(
-                    self.lora_config, np.array([num_tokens], dtype=np.int32)
-                ),
-                set_forward_context(
-                    per_layer_attn_metadata,
-                    self.vllm_config,
-                    num_tokens=num_tokens,
-                    num_tokens_across_dp=self._dp_num_tokens_across_dp(num_tokens),
-                ),
-                set_vllm_model_wrapper_context(
-                    mesh=self.mesh,
-                    vllm_config=self.vllm_config,
-                    kv_cache_bundle=self._kv_cache_bundle,
-                ),
-                megakernel_adapter.suppressed(self),
-            ):
-                phase1_out = glm_model.forward_pp4_phase1(
-                    position_ids,
-                    second_inputs,
-                    gathered_kv_slot=gkv_slot,
-                )
-            handoff.finish_phase1(
-                gen,
-                num_tokens,
-                self._pp_outgoing_tensors(phase1_out.tensors, num_tokens),
-            )
-            synchronize_tensors(None, wait=False)
             return None
         intermediate_tensors = None
         if through_handoff:
@@ -8583,37 +8160,17 @@ class TPUModelRunner(GPUModelRunner):
                     inputs.append(self._pp_topk_buffer)
                 synchronize_tensors(inputs)
             started = time.perf_counter()
-            if _glm_loop_phase0_capture is not None:
-                assert intermediate_tensors is not None
-                glm_model = cast("GlmLoopForCausalLM", self.model)
-                gkv_slot_idx, gkv_slot = self._next_glm_loop_gkv_slot(glm_model)
-                glm_model.forward_pp4_phase0(
-                    input_ids,
-                    position_ids,
-                    intermediate_tensors,
-                    inputs_embeds,
-                    snapshot_topk=False,
-                    gathered_kv_slot=gkv_slot,
+            if _phase_forward_override is not None:
+                _phase_forward_override(
+                    input_ids=input_ids,
+                    positions=position_ids,
+                    inputs_embeds=inputs_embeds,
+                    intermediate_tensors=intermediate_tensors,
+                    attn_metadata=per_layer_attn_metadata,
+                    num_tokens=num_tokens,
+                    num_reqs=actual_num_reqs,
+                    dp_lockstep=dp_lockstep,
                 )
-                _glm_loop_phase0_capture.append(
-                    _GlmLoopPendingPhase1(
-                        num_tokens_padded=num_tokens,
-                        is_dummy=True,
-                        generation=None,
-                        positions=position_ids,
-                        attn_metadata=per_layer_attn_metadata,
-                        saved_topk=(),
-                        boundary_topk=None,
-                        cycle_input=None,
-                        beta=None,
-                        num_reqs=actual_num_reqs,
-                        valid_tokens=0,
-                        trace_kwargs={},
-                        dp_lockstep=dp_lockstep,
-                        gkv_slot_idx=gkv_slot_idx,
-                    )
-                )
-                synchronize_tensors(None, wait=not dp_lockstep)
                 return None
             out, _ = self.forward_model(
                 input_ids=input_ids,
@@ -8636,10 +8193,10 @@ class TPUModelRunner(GPUModelRunner):
                 synchronize_tensors(list(out.tensors.values()))
                 return (time.perf_counter() - started) * 1000.0 if profiling else None
             if through_handoff:
-                assert self._pp_handoff is not None
-                if isinstance(self._pp_handoff, GlmLoopHandoff):
-                    self._pp_handoff.end_forward(None, num_tokens, output=out)
+                if driver is not None:
+                    driver.end_last_stage_forward(num_tokens, out)
                 else:
+                    assert self._pp_handoff is not None
                     self._pp_handoff.end_forward(None, num_tokens)
             if dp_lockstep:
                 # Idle DP engines must issue the same TP logits collective as
@@ -10112,29 +9669,9 @@ class TPUModelRunner(GPUModelRunner):
             envs.TPU_PP_HANDOFF_DEPTH,
             sum(rows),
         )
-        if getattr(self, "_glm_loop_pp", False) and envs.TPU_GLM_LOOP_SHARE_GATHER_KV:
-            from vllm_torchtpu.layers.adapter.attention import PallasMLAttentionBackend
-
-            model_inner = getattr(getattr(self, "model", None), "model", None)
-            source_mlas = getattr(model_inner, "_local_loop_source_mlas", ())
-            if source_mlas:
-                hf_cfg = self.model_config.hf_text_config
-                head_size = int(hf_cfg.kv_lora_rank) + int(hf_cfg.qk_rope_head_dim)
-                if PallasMLAttentionBackend.use_unified_sparse_kv_cache(
-                    self.cache_config.block_size,
-                    head_size,
-                    self.cache_config.cache_dtype,
-                ):
-                    topk = int(hf_cfg.index_topk)
-                    # Each in-flight microbatch on a folded middle stage (PP1/PP2)
-                    # retains 8 zero-copy gathered-KV chunk slots totaling
-                    # [max_num_tokens, topk, 640B] (512B NoPE + 128B unpacked RoPE)
-                    # plus int32[max_num_tokens] kv_lens per local Cycle-0 layer
-                    # across Phase 0 -> Phase 1; outer stages (PP0/PP3) hold 0.
-                    per_layer_bytes = self.max_num_tokens * (topk * 640 + 4)
-                    reserve += (
-                        envs.TPU_PP_HANDOFF_DEPTH * len(source_mlas) * per_layer_bytes
-                    )
+        driver = _pipeline_driver(self)
+        if driver is not None:
+            reserve += driver.extra_hbm_reserve_bytes(self)
         return reserve
 
     def capture_model(self) -> None:
@@ -10155,36 +9692,9 @@ class TPUModelRunner(GPUModelRunner):
                     f"{self._pp_topk_buffer.shape[0]} rows, fewer than the "
                     f"{self.max_num_tokens} tokens a hand-off carries"
                 )
-            if self._glm_loop_pp:
-                config = self.model_config.hf_text_config
-                self._pp_handoff = GlmLoopHandoff(
-                    self.device,
-                    self.max_num_tokens,
-                    config.hidden_size,
-                    config.index_topk,
-                    cast(torch.dtype, self.model_config.dtype),
-                    depth=envs.TPU_PP_HANDOFF_DEPTH,
-                )
-                model_inner = getattr(getattr(self, "model", None), "model", None)
-                alloc_slots = getattr(
-                    model_inner, "allocate_pp4_gathered_kv_slots", None
-                )
-                if callable(alloc_slots):
-                    with set_vllm_model_wrapper_context(
-                        mesh=self.mesh, vllm_config=self.vllm_config
-                    ):
-                        gkv_bytes = alloc_slots(
-                            self.max_num_tokens,
-                            envs.TPU_PP_HANDOFF_DEPTH,
-                            self.device,
-                        )
-                    if gkv_bytes > 0:
-                        logger.info(
-                            "Allocated %d persistent PP4 gathered-KV ping-pong "
-                            "slots (%.2f GiB total)",
-                            envs.TPU_PP_HANDOFF_DEPTH,
-                            gkv_bytes / utils.GBYTES,
-                        )
+            driver = _pipeline_driver(self)
+            if driver is not None:
+                self._pp_handoff = driver.on_kv_cache_ready(self)
             else:
                 self._pp_handoff = PPBuffered(
                     self.device,
@@ -10594,8 +10104,9 @@ class TPUModelRunner(GPUModelRunner):
                     use_max_model_len=False,
                     through_handoff=True,
                 )
-        if isinstance(self._pp_handoff, GlmLoopHandoff):
-            self._pp_handoff.drain()
+        driver = _pipeline_driver(self)
+        if driver is not None:
+            driver.drain_handoff()
         synchronize_device()
         logger.info(
             "Pipeline hand-off warmup: %d buckets in %.1f s",
@@ -11778,9 +11289,9 @@ class TPUModelRunner(GPUModelRunner):
             # @support_torch_compile annotations will be put on the vLLM model
             # if it supports torch.compile
             kwargs = {} if model_kwargs is None else dict(model_kwargs)
-            handoff = getattr(self, "_pp_handoff", None)
-            if isinstance(handoff, GlmLoopHandoff) and handoff.rows:
-                kwargs["loop_exchange"] = handoff.exchange
+            driver = _pipeline_driver(self)
+            if driver is not None:
+                driver.augment_forward_kwargs(kwargs)
             if intermediate_tensors is not None:
                 kwargs["intermediate_tensors"] = intermediate_tensors
             if (
@@ -11871,7 +11382,10 @@ class TPUModelRunner(GPUModelRunner):
         """What this stage hands the next one: the model's activations, plus
         the top-k table whether this stage chose it or passed it through.
         """
-        if self._pp_topk_buffer is None or getattr(self, "_glm_loop_pp", False):
+        driver = _pipeline_driver(self)
+        if self._pp_topk_buffer is None or (
+            driver is not None and driver.handles_outgoing_topk
+        ):
             return tensors
         # A buffer of its own: torch_tpu may satisfy a clone of a view by
         # aliasing the table's buffer (fresh_buffer documents this for copy_),
