@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import dataclasses
+import functools
 
 import jax
 import jax.numpy as jnp
@@ -543,6 +544,76 @@ def test_pooled_pcp_prefill_projection_rejects_unvalidated_tpu_chip(monkeypatch,
         )
 
 
+@pytest.mark.parametrize("token_major_output", [False, True])
+def test_pooled_pcp_prefill_projection_lowers_the_output_layout(
+    monkeypatch, token_major_output
+):
+    """On CPU, trace and lower the Qwen3.8 PCP8 fused op for a TPU 7x mesh.
+
+    The output and z come back [tokens, n_v, d_v], or [tokens, n_v * d_v] with
+    token_major_output, whose kernel (name suffix `_ztm`) writes z token-major.
+    """
+    monkeypatch.setattr(
+        "vllm_torchtpu.layers.core.gdn_attention.pltpu.get_tpu_info",
+        lambda: pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1),
+    )
+    pcp_size, n_kq, n_v, d_k, d_v, kernel_size = 8, 4, 32, 128, 128, 4
+    hidden_size, interleave_size, pool_block_tokens = 2048, 16, 1024
+    num_tokens = pcp_size * 8 * 2 * interleave_size
+    qkv_dim = 2 * n_kq * d_k + n_v * d_v
+    num_seqs = 2
+    shape = jax.ShapeDtypeStruct
+    args = (
+        shape((num_tokens, hidden_size), jnp.bfloat16),
+        shape((qkv_dim + n_v * d_v, hidden_size), jnp.float8_e4m3fn),
+        shape((qkv_dim + n_v * d_v,), jnp.float32),
+        shape((num_tokens, n_v), jnp.bfloat16),
+        shape((num_tokens, n_v), jnp.bfloat16),
+        # (pool blocks x 4 pages, page tokens, lanes / packing, packing, 128)
+        shape((pcp_size * 16, 256, 2, 4, 128), jnp.float8_e4m3fn),
+        shape((qkv_dim, 1, kernel_size), jnp.bfloat16),
+        None,
+        shape((n_v,), jnp.float32),
+        shape((n_v,), jnp.float32),
+        shape((num_seqs,), jnp.int32),
+        shape((num_seqs + 1,), jnp.int32),
+        shape((3,), jnp.int32),
+        shape((num_seqs,), jnp.int32),
+    )
+    mesh = jax.sharding.AbstractMesh(
+        (pcp_size, 1),
+        ("pcp", "tp"),
+        (jax.sharding.AxisType.Auto,) * 2,
+        abstract_device=jax.sharding.AbstractDevice("TPU7x", 1, "tpu"),
+    )
+    op = jax.jit(
+        functools.partial(
+            run_jax_gdn_attention_pooled_pcp_prefill_projection,
+            n_kq=n_kq,
+            n_v=n_v,
+            d_k=d_k,
+            d_v=d_v,
+            kernel_size=kernel_size,
+            pool_block_tokens=pool_block_tokens,
+            pcp_size=pcp_size,
+            interleave_size=interleave_size,
+            mesh=mesh,
+            token_major_output=token_major_output,
+        )
+    )
+    with jax.sharding.use_abstract_mesh(mesh):
+        new_pool, output, z = jax.eval_shape(op, *args)
+        text = op.trace(*args).lower(lowering_platforms=("tpu",)).as_text()
+
+    assert new_pool.shape == args[5].shape
+    expected = (num_tokens, n_v * d_v) if token_major_output else (num_tokens, n_v, d_v)
+    assert output.shape == z.shape == expected
+    assert output.dtype == z.dtype == jnp.bfloat16
+    kernel = "fused_pcp_qkvz_projection_gdn_per_seq_compact_qkv_c16_p8_pooled"
+    assert kernel in text
+    assert (f"{kernel}_ztm" in text) == token_major_output
+
+
 def _require_tpu_devices(min_count, reason):
     devices = jax.local_devices()
     if len(devices) < min_count or devices[0].platform != "tpu":
@@ -790,6 +861,30 @@ def test_pcp_prefill_matches_non_pcp_baseline_with_raw_qkv_layout(
         assert np.any(np.array(pcp_pool).view(np.uint8))
 
 
+_FUSED_PROJECTION_CASE_NAMES = (
+    "pcp_size",
+    "n_kq",
+    "n_v",
+    "hidden_size",
+    "lengths",
+    "token_owner_starts",
+    "request_absolute_starts",
+    "recurrent_state_dtype",
+    "pool_block_tokens",
+    "kv_layout",
+)
+# Token-major output (TPU_GDN_NORM_QUANT_FUSED=layout): a padded Z shard
+# (wide-z-partial-tile), several KQ groups per shard, the Qwen3.8 PCP8 head
+# split, and ragged owner rows with history, in both pool layouts.
+_TOKEN_MAJOR_FUSED_PROJECTION_CASE_IDS = (
+    "wide-z-partial-tile",
+    "gqa-multiple-groups-per-shard",
+    "qwen38-kq-replication-pcp8-spmd",
+    "batch-flat-owner-with-history",
+    "batch-flat-owner-with-history-bf16-ssm-cache-hnd",
+)
+
+
 @pytest.mark.parametrize(
     "projection_dtype,weight_scheme",
     [
@@ -800,21 +895,7 @@ def test_pcp_prefill_matches_non_pcp_baseline_with_raw_qkv_layout(
         pytest.param(jnp.float8_e4m3fn, "block_nk", id="fp8-block-n512-k128"),
     ],
 )
-@pytest.mark.parametrize(
-    (
-        "pcp_size",
-        "n_kq",
-        "n_v",
-        "hidden_size",
-        "lengths",
-        "token_owner_starts",
-        "request_absolute_starts",
-        "recurrent_state_dtype",
-        "pool_block_tokens",
-        "kv_layout",
-    ),
-    _GDN_PCP_FUSED_PROJECTION_CASES,
-)
+@pytest.mark.parametrize(_FUSED_PROJECTION_CASE_NAMES, _GDN_PCP_FUSED_PROJECTION_CASES)
 @pytest.mark.multichip
 def test_pooled_pcp_prefill_fused_projection_matches_non_pcp_baseline(
     pcp_size,
@@ -832,6 +913,91 @@ def test_pooled_pcp_prefill_fused_projection_matches_non_pcp_baseline(
     monkeypatch,
 ):
     """Cover PCP stage metadata, native BF16/FP8 projection, and pooled GDN."""
+    _check_pooled_pcp_prefill_fused_projection(
+        pcp_size=pcp_size,
+        n_kq=n_kq,
+        n_v=n_v,
+        hidden_size=hidden_size,
+        lengths=lengths,
+        token_owner_starts=token_owner_starts,
+        request_absolute_starts=request_absolute_starts,
+        recurrent_state_dtype=recurrent_state_dtype,
+        pool_block_tokens=pool_block_tokens,
+        kv_layout=kv_layout,
+        projection_dtype=projection_dtype,
+        weight_scheme=weight_scheme,
+        monkeypatch=monkeypatch,
+        token_major_output=False,
+    )
+
+
+@pytest.mark.parametrize(
+    "projection_dtype,weight_scheme",
+    [
+        pytest.param(jnp.bfloat16, "none", id="bf16"),
+        pytest.param(jnp.float8_e4m3fn, "channel", id="fp8-channel"),
+    ],
+)
+@pytest.mark.parametrize(
+    _FUSED_PROJECTION_CASE_NAMES,
+    [
+        case
+        for case in _GDN_PCP_FUSED_PROJECTION_CASES
+        if case.id in _TOKEN_MAJOR_FUSED_PROJECTION_CASE_IDS
+    ],
+)
+@pytest.mark.multichip
+def test_pooled_pcp_prefill_fused_projection_token_major_output(
+    pcp_size,
+    n_kq,
+    n_v,
+    hidden_size,
+    lengths,
+    token_owner_starts,
+    request_absolute_starts,
+    recurrent_state_dtype,
+    pool_block_tokens,
+    kv_layout,
+    projection_dtype,
+    weight_scheme,
+    monkeypatch,
+):
+    """The same checks on the [tokens, n_v * d_v] output and z."""
+    _check_pooled_pcp_prefill_fused_projection(
+        pcp_size=pcp_size,
+        n_kq=n_kq,
+        n_v=n_v,
+        hidden_size=hidden_size,
+        lengths=lengths,
+        token_owner_starts=token_owner_starts,
+        request_absolute_starts=request_absolute_starts,
+        recurrent_state_dtype=recurrent_state_dtype,
+        pool_block_tokens=pool_block_tokens,
+        kv_layout=kv_layout,
+        projection_dtype=projection_dtype,
+        weight_scheme=weight_scheme,
+        monkeypatch=monkeypatch,
+        token_major_output=True,
+    )
+
+
+def _check_pooled_pcp_prefill_fused_projection(
+    *,
+    pcp_size,
+    n_kq,
+    n_v,
+    hidden_size,
+    lengths,
+    token_owner_starts,
+    request_absolute_starts,
+    recurrent_state_dtype,
+    pool_block_tokens,
+    kv_layout,
+    projection_dtype,
+    weight_scheme,
+    monkeypatch,
+    token_major_output,
+):
     lengths = np.asarray(lengths, dtype=np.int32)
     token_owner_starts = (
         np.zeros_like(lengths)
@@ -1105,7 +1271,14 @@ def test_pooled_pcp_prefill_fused_projection_matches_non_pcp_baseline(
         interleave_size=interleave_size,
         mesh=mesh,
         recurrent_state_dtype=recurrent_state_dtype,
+        token_major_output=token_major_output,
     )
+    output_shape = (
+        (padded_num_tokens, n_v * d_v)
+        if token_major_output
+        else (padded_num_tokens, n_v, d_v)
+    )
+    assert pcp_output.shape == pcp_z.shape == output_shape
     # Compare raw bytes: fp8 NaN patterns must not go through a float path.
     # Reinterpret on host: a standalone fp8 -> uint8 bitcast on TPU (JAX
     # 0.11.2 / libtpu 0.0.50) canonicalizes NaN 0xFF to 0x7F.

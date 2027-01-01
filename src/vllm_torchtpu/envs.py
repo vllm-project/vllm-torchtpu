@@ -105,6 +105,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MOST_MODEL_LEN: int | None = None
     TPU_GDN_CONV_QK_PAIR_LAYOUT: bool = False
     TPU_GDN_QKVZ_KERNEL_LAYOUT: bool = False
+    TPU_GDN_NORM_QUANT_FUSED: str = "0"
     TPU_ENABLE_GDN_DYNAMIC_TILING: bool = False
     TPU_GDN_PREFILL_CHECKPOINT: bool = True
     TPU_GDN_VECTOR_METADATA: bool = False
@@ -525,6 +526,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # checkpoint-FP8 and per-channel paths are verified and the export mapper
     # reads the layer's layout marker, make it the default and delete the flag.
     "TPU_GDN_QKVZ_KERNEL_LAYOUT": env_bool("TPU_GDN_QKVZ_KERNEL_LAYOUT", default=False),
+    # How the gated RMSNorm and the out_proj FP8 input quantize read the GDN
+    # output on the prefill context parallel path (the fused PCP projection
+    # op). "0" (the default) keeps the kernel's per-token [T, heads, head_dim]
+    # tiles, heads on sublanes, which XLA transposes inside the quantize
+    # fusions, reading two materialized FP32 copies. "layout" has the kernel
+    # write z token-major ([T, heads * head_dim], the layout of FA's o_proj
+    # input), relayouts the GDN output once as a standalone copy, and runs the
+    # norm as a JAX op on 8-token tiles of the token-major tensors, so the
+    # quantize reads the norm's output without a copy. Same math; only
+    # reduction orders may change.
+    "TPU_GDN_NORM_QUANT_FUSED": env_with_choices(
+        "TPU_GDN_NORM_QUANT_FUSED", "0", ["0", "layout"]
+    ),
     # Size GDN v3 decode tiles and prefill chunks from per-rank heads, active
     # sequences and the VMEM estimate (kernels/gdn/v3/tiling.py) instead of
     # the fixed defaults.

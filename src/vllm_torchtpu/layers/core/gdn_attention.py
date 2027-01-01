@@ -1126,12 +1126,16 @@ def run_jax_gdn_attention_pooled_pcp_prefill_projection(
     recurrent_state_dtype: jax.typing.DTypeLike = jnp.float32,
     prefill_ckpt_offsets: jnp.ndarray | None = None,
     prefill_ckpt_indices: jnp.ndarray | None = None,
+    token_major_output: bool = False,
 ) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
     """Fused QKVZ projection, PCP exchange, and GDN over the unified pool.
 
     prefill_ckpt_offsets (global logical query tokens) and prefill_ckpt_indices
     come together or not at all; every PCP rank writes its head shard of the
     checkpoint into its own pool.
+
+    The output and z are [tokens, n_v, d_v], or [tokens, n_v * d_v] with
+    token_major_output (see fused_qkvz_projection_pcp_gdn).
     """
     assert (prefill_ckpt_offsets is None) == (prefill_ckpt_indices is None)
     pcp_axis = "pcp"
@@ -1175,7 +1179,9 @@ def run_jax_gdn_attention_pooled_pcp_prefill_projection(
         prefill_ckpt_spec,  # prefill checkpoint offsets
         prefill_ckpt_spec,  # prefill checkpoint block ids
     )
-    output_spec = P(pcp_axis, tp_axis, None)
+    output_spec = (
+        P(pcp_axis, tp_axis) if token_major_output else P(pcp_axis, tp_axis, None)
+    )
     out_specs = (pool_spec, output_spec, output_spec)
 
     def _pooled_pcp_prefill_fn(
@@ -1290,6 +1296,7 @@ def run_jax_gdn_attention_pooled_pcp_prefill_projection(
             prefill_ckpt_offsets=prefill_ckpt_offsets_,
             prefill_ckpt_indices=prefill_ckpt_indices_,
             vectorized_metadata=vectorized_metadata,
+            token_major_output=token_major_output,
         )
         return pool.reshape(pool_shape), output, z
 
@@ -1318,6 +1325,82 @@ def run_jax_gdn_attention_pooled_pcp_prefill_projection(
         prefill_ckpt_offsets,
         prefill_ckpt_indices,
     )
+
+
+# Token rows per tile of the view the token-major gated norm computes on,
+# [tokens / 8, heads, 8, head_dim]. XLA stores that view in (8, 128) BF16
+# tiles, each 8 tokens of one head's 128 channels, which is the layout the
+# standalone relayout of the GDN output writes. z and the norm's output stay
+# plain 2-D arrays, which XLA may tile (16, 128) instead; then the norm fusion
+# relays z into 8-row tiles (a copy, not a transpose), and the quantize reads
+# the norm's output as it is.
+TOKEN_MAJOR_TILE_ROWS = 8
+
+
+def gated_rms_norm_token_major(
+    x: jnp.ndarray,
+    z: jnp.ndarray,
+    weight: jnp.ndarray,
+    *,
+    head_dim: int,
+    eps: float,
+) -> jnp.ndarray:
+    """vLLM's RMSNormGated (per head, norm_before_gate, SiLU gate) on
+    token-major [tokens, heads * head_dim] inputs, returned in that layout.
+
+    The ops are the ones XLA compiles torch_tpu's RMSNormGated.forward_native
+    into, in the same order and precision: FP32 upcasts, the head_dim sum of
+    x * x times 1 / head_dim (torch_tpu emits pow(x, 2) and a division by
+    head_dim, which XLA rewrites into these multiplies), rsqrt(variance + eps),
+    times the FP32 weight, times z / (1 + exp(-z)) (torch_tpu's SiLU
+    lowering), rounded back to x's dtype. The computation runs on the
+    [tokens / 8, heads, 8, head_dim] view (see TOKEN_MAJOR_TILE_ROWS), which
+    keeps each head's channels on lanes, so the per-head reduction and the
+    way back to [tokens, heads * head_dim] need no transpose. (The
+    [tokens, heads, head_dim] view puts heads on sublanes, and XLA then
+    transposes inside the norm and quantize fusions.)
+    """
+    num_tokens, width = x.shape
+    rows = TOKEN_MAJOR_TILE_ROWS
+    if num_tokens % rows or width % head_dim:
+        raise ValueError(
+            f"Token-major gated norm needs a multiple of {rows} tokens and of "
+            f"head_dim={head_dim} channels, got {x.shape}."
+        )
+    heads = width // head_dim
+
+    def tiles(a: jnp.ndarray) -> jnp.ndarray:
+        return a.reshape(num_tokens // rows, rows, heads, head_dim).transpose(
+            0, 2, 1, 3
+        )
+
+    x32 = tiles(x).astype(jnp.float32)
+    variance = jnp.sum(x32 * x32, axis=-1, keepdims=True) * (1.0 / head_dim)
+    out = (x32 * jax.lax.rsqrt(variance + eps)) * weight.astype(jnp.float32)
+    z32 = tiles(z).astype(jnp.float32)
+    out = out * (z32 / (1.0 + jnp.exp(-z32)))
+    return out.astype(x.dtype).transpose(0, 2, 1, 3).reshape(num_tokens, width)
+
+
+def run_jax_gated_rms_norm_token_major(
+    x: jnp.ndarray,
+    z: jnp.ndarray,
+    weight: jnp.ndarray,
+    *,
+    head_dim: int,
+    eps: float,
+    mesh: jax.sharding.Mesh,
+) -> jnp.ndarray:
+    """`gated_rms_norm_token_major` on each PCP token shard of the pooled PCP
+    projection's token-major output and z."""
+    token_spec = P("pcp", _gdn_tp_axis_name(mesh))
+    return jax.shard_map(
+        functools.partial(gated_rms_norm_token_major, head_dim=head_dim, eps=eps),
+        mesh=mesh,
+        in_specs=(token_spec, token_spec, P()),
+        out_specs=token_spec,
+        check_vma=False,
+    )(x, z, weight)
 
 
 def run_jax_gdn_attention_pooled_pcp_prefill(

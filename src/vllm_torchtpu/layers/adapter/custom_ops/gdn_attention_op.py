@@ -64,6 +64,7 @@ from vllm_torchtpu.layers.adapter.linear_common import KEEP_VLLM_LAYOUT_ATTR
 from vllm_torchtpu.layers.core.gdn_attention import (
     GdnKernelOptions,
     gdn_kernel_wrapper,
+    run_jax_gated_rms_norm_token_major,
     run_jax_gdn_attention,
     run_jax_gdn_attention_pcp_tp_prefill,
     run_jax_gdn_attention_pooled,
@@ -410,6 +411,11 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
     # configs, whose in_proj_ba is replicated); declared here, like
     # _checkpoint_alignment, for a layer built without that __init__.
     disable_tp_for_ba_proj: bool = False
+    # Whether the pooled PCP op returns the GDN output and z as
+    # [tokens, heads * head_dim] (TPU_GDN_NORM_QUANT_FUSED=layout).
+    # _build_pooled_pcp_gdn_op sets it with the op it builds, so the op and
+    # its consumer agree on the layout.
+    _pcp_token_major_output: bool = False
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -946,6 +952,10 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         d_v = self.head_v_dim
         kernel_size = self.conv_kernel_size
         recurrent_state_dtype = _to_jax_ssm_state_dtype(self.get_state_dtype()[1])
+        token_major_output = envs.TPU_GDN_NORM_QUANT_FUSED == "layout"
+        self._pcp_token_major_output = token_major_output
+        if token_major_output:
+            self.gdn_token_major_norm_op = self._build_token_major_norm_op(pcp_mesh)
 
         def wrapped_fn(
             hidden_states: jax.Array,
@@ -993,6 +1003,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 recurrent_state_dtype=recurrent_state_dtype,
                 prefill_ckpt_offsets=prefill_ckpt_offsets,
                 prefill_ckpt_indices=prefill_ckpt_indices,
+                token_major_output=token_major_output,
             )
             if not block_major:
                 return result
@@ -1022,10 +1033,16 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             PartitionSpec(),  # optional prefill checkpoint offsets
             PartitionSpec(),  # optional prefill checkpoint block ids
         )
+        # [tokens, heads, head_dim], or [tokens, heads * head_dim] token-major.
+        output_spec = (
+            PartitionSpec(_GDN_PCP_AXIS_NAME, _GDN_TP_AXIS_NAME)
+            if token_major_output
+            else PartitionSpec(_GDN_PCP_AXIS_NAME, _GDN_TP_AXIS_NAME, None)
+        )
         output_partition_specs = (
             PartitionSpec(_GDN_PCP_TP_STATE_AXIS),  # new pool
-            PartitionSpec(_GDN_PCP_AXIS_NAME, _GDN_TP_AXIS_NAME, None),  # output
-            PartitionSpec(_GDN_PCP_AXIS_NAME, _GDN_TP_AXIS_NAME, None),  # z
+            output_spec,  # output
+            output_spec,  # z
         )
         # Torchtpu native jax_op. The pcp_streaming wrapper adds only
         # kernel_reload's dispatcher, which GDN does not use.
@@ -1042,7 +1059,11 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
 
         def _fake_gdn(hidden_states, _weight, _b, _a, recurrent_state, *args, **kwargs):
             num_tokens = hidden_states.size(0)
-            out_shape = (num_tokens, local_num_v_heads, self.head_v_dim)
+            out_shape = (
+                (num_tokens, local_num_v_heads * self.head_v_dim)
+                if token_major_output
+                else (num_tokens, local_num_v_heads, self.head_v_dim)
+            )
             output = torch.empty(
                 out_shape, dtype=hidden_states.dtype, device=hidden_states.device
             )
@@ -1150,6 +1171,65 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         output, _ = self.out_proj(core_attn_out)
         return output
 
+    def _build_token_major_norm_op(self, pcp_mesh):
+        """The gated RMSNorm as a JAX op on token-major [tokens, heads *
+        head_dim] inputs (`run_jax_gated_rms_norm_token_major`).
+
+        It replaces `self.norm` for the pooled PCP op's token-major output, so
+        it takes the configuration this layer's RMSNormGated has and refuses
+        any other.
+        """
+        norm = self.norm
+        if (
+            norm.group_size not in (None, self.head_v_dim)
+            or not norm.norm_before_gate
+            or norm.activation not in ("silu", "swish")
+            or tuple(norm.weight.shape) != (self.head_v_dim,)
+        ):
+            raise NotImplementedError(
+                "TPU_GDN_NORM_QUANT_FUSED=layout supports the per-head gated "
+                "RMSNorm with the SiLU gate after the norm and one "
+                "head_v_dim-wide weight; this layer has "
+                f"group_size={norm.group_size}, "
+                f"norm_before_gate={norm.norm_before_gate}, "
+                f"activation={norm.activation}, "
+                f"weight shape={tuple(norm.weight.shape)}."
+            )
+        if self.head_v_dim % 128:
+            raise NotImplementedError(
+                "TPU_GDN_NORM_QUANT_FUSED=layout needs head_v_dim to be a "
+                f"multiple of 128, got {self.head_v_dim}."
+            )
+        token_spec = PartitionSpec(_GDN_PCP_AXIS_NAME, _GDN_TP_AXIS_NAME)
+        norm_op = pallas.jax_op(
+            f"pallas::gdn_token_major_gated_norm_{self.prefix.replace('.', '_')}",
+            functools.partial(
+                run_jax_gated_rms_norm_token_major,
+                head_dim=self.head_v_dim,
+                eps=norm.eps,
+                mesh=pcp_mesh,
+            ),
+            mesh=pcp_mesh,
+            input_partition_specs=(token_spec, token_spec, PartitionSpec()),
+            output_partition_specs=token_spec,
+        )
+        norm_op.register_fake(lambda x, _z, _weight: torch.empty_like(x))
+        return norm_op
+
+    def _apply_token_major_output_projection(
+        self, core_attn_out: torch.Tensor, z: torch.Tensor
+    ) -> torch.Tensor:
+        """`_apply_output_projection` for [tokens, heads * head_dim] inputs.
+
+        The gated RMSNorm runs as `gdn_token_major_norm_op`, which computes
+        `self.norm`'s ops on the token-major tensors without a transpose
+        (`gated_rms_norm_token_major`, which also checks that each PCP token
+        shard holds whole 8-token tiles); only reduction orders may differ.
+        """
+        core_attn_out = self.gdn_token_major_norm_op(core_attn_out, z, self.norm.weight)
+        output, _ = self.out_proj(core_attn_out)
+        return output
+
     def _forward_fused_pooled_pcp(
         self, hidden_states: torch.Tensor, state_pool: torch.Tensor, attn_metadata
     ) -> torch.Tensor:
@@ -1197,6 +1277,8 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         num_tokens = hidden_states.size(0)
         if core_attn_out.shape[0] != num_tokens:
             raise RuntimeError("GDN op returned an incompatible output shape.")
+        if self._pcp_token_major_output:
+            return self._apply_token_major_output_projection(core_attn_out, z)
         return self._apply_output_projection(core_attn_out, z, num_tokens)
 
     def forward(
