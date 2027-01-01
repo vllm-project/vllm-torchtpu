@@ -414,17 +414,22 @@ def glm53_dsa_indexer_select(
         # whenever a step is padded to a compile bucket; place `[valid_end,
         # tokens)` on a trailing `-1` block-table row (`live_tiles == 0`) so the
         # scorer advances past `valid_end` to `end` instead of spinning.
+        # The scorer finds a query's request by stepping through the offsets
+        # one request at a time, so a rank whose rows lie past `valid_end`
+        # walks every padding request slot. Every scheduled request owns a
+        # row, so the slots past the first `tokens` are always empty: drop them.
+        groups = min(tokens, num_seqs_cap)
         valid_end = jnp.clip(query_start_loc[num_seqs], 0, tokens)
-        seq_slots = jnp.arange(num_seqs_cap + 1, dtype=jnp.int32)
+        seq_slots = jnp.arange(groups + 1, dtype=jnp.int32)
         capped_offsets = jnp.where(
             seq_slots <= num_seqs,
-            jnp.clip(query_start_loc, 0, valid_end),
+            jnp.clip(query_start_loc[: groups + 1], 0, valid_end),
             valid_end,
         )
         scorer_offsets = jnp.concatenate(
             (capped_offsets, jnp.asarray([tokens], dtype=jnp.int32))
         )
-        scorer_table = jnp.pad(table, ((0, 1), (0, 0)), constant_values=-1)
+        scorer_table = jnp.pad(table[:groups], ((0, 1), (0, 0)), constant_values=-1)
         # Prefill rows score in query tiles of up to 8; paged_mqa_query_tile
         # picks the chip's tile (on tpu7x 8 queries x 32 heads fill 256 columns).
         scorer_query_size = max(spec.query_size, 8) if tokens > 64 else spec.query_size
