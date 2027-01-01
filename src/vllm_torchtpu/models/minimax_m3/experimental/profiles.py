@@ -2312,7 +2312,9 @@ PROFILES["agentx-disagg-decode-s18c2-v12-w3"] = _derive(
 #     (msa_decode_whole_sets_min_tokens; same bits): no closing 4-tile set's
 #     bodies in the 224-token call's code, which keeps it a shared function
 #     (at 160 the served capture shows no overlay cost to remove, and the
-#     padding itself costs ~2.3 us a call).
+#     padding itself costs ~2.3 us a call);
+#   - the folded MoE kernel's cold loops rolled at 352-448 tokens
+#     (moe_fold_compact level 2; code size only, same bits).
 PROFILES["agentx-disagg-decode-s18c2-v12-w8"] = _derive(
     "agentx-disagg-decode-s18c2-v12-w3",
     {
@@ -2348,6 +2350,11 @@ PROFILES["agentx-disagg-decode-s18c2-v12-w8"] = _derive(
             )
             + ";288-448:xla_tpu_flatten_conditional_in_emitter=true"
         ),
+        # The folded MoE kernel's cold loops rolled (compact level 2) at
+        # 352-448 tokens too: its one shared copy, called by every MoE
+        # layer, shrinks from 37k to 22k bundles at 448 and its code load
+        # hides under the ops ahead of the call; same bits.
+        "moe_fold_compact": "48-128:3;192-192:1;352-448;512-512",
     },
 )
 PROFILES["agentx-disagg-decode-s18c2-dk-lc"] = _derive(

@@ -315,7 +315,11 @@ KNOBS: dict[str, Knob] = {
     # gmm_decode_stream_fold compact levels per bucket
     # (`fused_moe_gmm.set_fold_compact`, as TPU_MOE_DECODE_STREAM_FOLD_COMPACT,
     # the fallback when ""): "<lo>-<hi>[:<level 1|2|3>]" entries.
-    "moe_fold_compact": Knob(STR, "", values=("48-128:3;192-192:1;512-512",)),
+    "moe_fold_compact": Knob(
+        STR,
+        "",
+        values=("48-128:3;192-192:1;512-512", "48-128:3;192-192:1;352-448;512-512"),
+    ),
     # Redundant-expert replica moves weigh each expert by its routed rows
     # (`moe_redundant.set_assign_cost`; as TPU_MOE_REPLICA_ASSIGN_COST=1, the
     # fallback). Needs TPU_MOE_REPLICA_ASSIGN_MOVES.
