@@ -110,10 +110,12 @@ def test_ragged_paged_attention_forwards_sliding_window_to_block_sizes(monkeypat
         jnp.asarray([0, 1], jnp.int32),
         jnp.asarray([1, 1, 1], jnp.int32),
         sliding_window=1024,
+        chunk_prefill_size=1,
         vmem_limit_bytes=16 * 1024 * 1024,
     )
     assert seen == [
         (RpaCase.DECODE, 1024),
+        (RpaCase.PREFILL, 1024),
         (RpaCase.MIXED, 1024),
     ]
 
@@ -132,9 +134,10 @@ def test_swa_cap_does_not_change_tpu_v5(monkeypatch):
         pages_per_seq=256,
     )
     for case in (RpaCase.DECODE, RpaCase.PREFILL, RpaCase.MIXED):
-        assert get_default_block_sizes(
-            **common, case=case, sliding_window=1024
-        ) == get_default_block_sizes(**common, case=case)
+        for sw in (256, 768, 1024):
+            assert get_default_block_sizes(
+                **common, case=case, sliding_window=sw
+            ) == get_default_block_sizes(**common, case=case)
 
 
 @pytest.mark.parametrize("tpu_version", [6, 7])
@@ -175,8 +178,9 @@ def test_rpa_v3_default_swa_block_sizes_match_reference(stage, sliding_window):
     _require_tpu()
 
     page_size = 128
-    kv_len = 1536
-    pages_per_seq = kv_len // page_size
+    # Unaligned kv_len so the sliding window crosses a bkv_csz chunk boundary.
+    kv_len = 1600
+    pages_per_seq = -(-kv_len // page_size)
     q_len = 1 if stage == "decode" else 16
     num_q_heads, num_kv_heads, head_dim = 4, 2, 256
     dtype = jnp.bfloat16
