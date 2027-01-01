@@ -130,6 +130,10 @@ def _runner(gaad_options=None):
     runner._spec_verify_warm_pairs = functools.partial(
         TPUModelRunner._spec_verify_warm_pairs, runner
     )
+    runner._verify_logits_paddings = functools.partial(
+        TPUModelRunner._verify_logits_paddings, runner
+    )
+    runner._dummy_logits = functools.partial(TPUModelRunner._dummy_logits, runner)
     return runner, runner.rejection_sampler.calls
 
 
@@ -584,8 +588,9 @@ def test_gaad_warmup_passes_int32_draft_flags_to_every_verify_path(
 
 def test_gaad_skip_rows_precompile_bounds_and_small_buckets(monkeypatch):
     """Under GaaD:
-    1. _precompile_compute_selected_logits bounds num_rows by max_logits_len,
-       not just num_tokens.
+    1. _precompile_compute_selected_logits warms verify_paddings (including
+       1-row bonus-only verify buckets) bounded by max_target_rows, not just
+       num_tokens.
     2. _precompile_rejection_sampler warms num_rows below padded_num_reqs down
        to prev_num_reqs + 1 (such as num_rows=6 when padded_num_reqs=8 and
        prev_num_reqs=4)."""
@@ -597,11 +602,14 @@ def test_gaad_skip_rows_precompile_bounds_and_small_buckets(monkeypatch):
     gather_shapes: list[tuple[int, int, int]] = []
 
     runner, _ = _runner(gaad_options={})
-    runner.num_tokens_paddings = [4, 6, 8, 16, 32]
+    runner.num_tokens_paddings = [1, 4, 6, 8, 16, 32]
     runner.num_reqs_paddings = [4, 8, 16]
     runner.max_num_reqs = 5
     runner.speculative_config = SimpleNamespace(num_speculative_tokens=1)
     runner.model_config = SimpleNamespace(get_hidden_size=lambda: 4)
+    runner.structured_decoding_manager = SimpleNamespace(
+        target_grammar_bitmask_cpu=torch.zeros(16, 1)
+    )
     runner.compute_selected_logits = lambda hidden, indices: (
         logits_shapes.append((hidden.shape[0], indices.shape[0])) or hidden
     )
@@ -611,8 +619,10 @@ def test_gaad_skip_rows_precompile_bounds_and_small_buckets(monkeypatch):
     )
 
     TPUModelRunner._precompile_compute_selected_logits(runner)  # type: ignore[arg-type]
-    # max_num_reqs=5, K=1 -> max_logits_len = 16; num_rows never hits 32.
+    # max_num_reqs=5, K=1 -> max_target_rows = 16; num_rows never hits 32, and
+    # bucket 1 is warmed for bonus-only GaaD steps.
     assert max(r for _, r in logits_shapes) == 16
+    assert (32, 1) in logits_shapes
     assert (32, 16) in logits_shapes
     assert (32, 32) not in logits_shapes
 

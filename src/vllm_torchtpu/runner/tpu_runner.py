@@ -9209,10 +9209,7 @@ class TPUModelRunner(GPUModelRunner):
                             continue
                         synchronize_tensors(
                             self.spec_gather_bonus_and_target_logits(
-                                torch.zeros(
-                                    (num_rows, self.vocab_size),
-                                    dtype=self._hidden_states_dtype,
-                                ).to(self.device),
+                                self._dummy_logits(num_rows),
                                 bonus_logits_indices,
                                 target_logits_indices,
                             )
@@ -11060,9 +11057,13 @@ def _precompile_row_indexed_logits(
 ) -> None:
     """Warm a row-indexed logits or top-tokens subgraph over token and row buckets."""
     hsize = runner.model_config.get_hidden_size()
-    # A verify chunk has at least one draft plus its bonus (>= 2 rows); skip
-    # bucket 1 if compile_sizes holds it (matching _async_spec_glue_shapes).
-    verify_paddings = [t for t in runner._verify_logits_paddings() if t >= 2]
+    # A verify chunk has at least one draft plus its bonus (>= 2 rows), or
+    # only the 1 bonus row when GaaD skips every GRAMMAR draft row; skip
+    # bucket 1 otherwise (matching _async_spec_glue_shapes).
+    min_verify_rows = 1 if gaad.is_enabled(runner.vllm_config) else 2
+    verify_paddings = [
+        t for t in runner._verify_logits_paddings() if t >= min_verify_rows
+    ]
     with runner._precompile_timed(name):
         for num_tokens in runner.num_tokens_paddings:
             dummy_hidden = torch.zeros(

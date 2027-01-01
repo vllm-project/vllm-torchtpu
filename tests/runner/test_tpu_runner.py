@@ -5758,6 +5758,7 @@ def test_precompile_selected_logits_includes_spec_verify_rows(
             return torch.zeros((idx.shape[0], 4), dtype=h.dtype)
 
         runner = SimpleNamespace(
+            vllm_config=SimpleNamespace(additional_config={}),
             model_config=SimpleNamespace(get_hidden_size=lambda: 16),
             speculative_config=(
                 SimpleNamespace(num_speculative_tokens=num_spec_tokens)
@@ -6582,6 +6583,7 @@ def _glue_runner(
     num_tokens_paddings: list[int] = SERVED_PADDINGS,
 ):
     runner = SimpleNamespace(
+        vllm_config=SimpleNamespace(additional_config={}),
         speculative_config=SimpleNamespace(num_speculative_tokens=K),
         scheduler_config=SimpleNamespace(max_num_seqs=max_seqs, async_scheduling=True),
         _is_async_drafter=True,
