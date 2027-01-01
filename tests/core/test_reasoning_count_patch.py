@@ -195,6 +195,50 @@ def test_fast_count_subclass_fallback_and_validator_false(monkeypatch):
     assert fast_adapter.count_reasoning_tokens(output) == stock(stock_adapter, output)
 
 
+def test_fast_count_delegates_empty_and_streaming_valid(monkeypatch):
+    from vllm.parser.engine.adapters import ParserEngineReasoningAdapter
+    from vllm.parser.engine.registered_adapters import Qwen3ParserReasoningAdapter
+
+    stock = ParserEngineReasoningAdapter.count_reasoning_tokens
+    monkeypatch.setattr(ParserEngineReasoningAdapter, "count_reasoning_tokens", stock)
+    monkeypatch.setattr(
+        ParserEngineReasoningAdapter, "_tpu_count_fast", False, raising=False
+    )
+    assert (
+        reasoning_count_patch.patch_reasoning_count_fast(_make_vllm_config(True))
+        is True
+    )
+
+    # 1. Empty token_ids delegates to stock without building a counting engine.
+    empty_tok = _qwen3_tokenizer()
+    empty_adapter = Qwen3ParserReasoningAdapter(empty_tok)
+    empty_tok.decode.reset_mock()
+    assert (
+        empty_adapter.count_reasoning_tokens([])
+        == stock(Qwen3ParserReasoningAdapter(_qwen3_tokenizer()), [])
+        == 0
+    )
+    assert empty_adapter._counting_parser_engine is None
+    empty_tok.decode.assert_not_called()
+
+    # 2. Streaming-valid adapter returns the cached streaming count without
+    # building a counting engine or decoding again.
+    output = _ids("think") + [51] + _ids("ok")
+    text = "think</think>ok"
+    stream_tok = _qwen3_tokenizer()
+    fast_stream = Qwen3ParserReasoningAdapter(stream_tok)
+    stock_stream = Qwen3ParserReasoningAdapter(_qwen3_tokenizer())
+    fast_stream.extract_reasoning_streaming("", text, text, [], output, output)
+    stock_stream.extract_reasoning_streaming("", text, text, [], output, output)
+    assert fast_stream._streaming_count_valid is True
+    stream_tok.decode.reset_mock()
+    want = stock(stock_stream, output)
+    assert want > 0
+    assert fast_stream.count_reasoning_tokens(output) == want
+    assert fast_stream._counting_parser_engine is None
+    stream_tok.decode.assert_not_called()
+
+
 def test_fast_flag_off_leaves_vllm_unpatched():
     from vllm.parser.engine.adapters import ParserEngineReasoningAdapter
 
