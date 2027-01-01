@@ -559,8 +559,11 @@ def test_resolve_attention_regions_accepts_non_colliding_blnhc_topology(
     assert isinstance(ctx["swa.0"], LoopSourceAttentionLayer)
 
     resolved = _resolve_attention_regions(tensors, ctx)
+    idx_base = len(full_names) * mla_page
     for i, name in enumerate(full_names):
         assert resolved[name] == (i * mla_page, block_stride)
+    for i, name in enumerate(idx_names):
+        assert resolved[name] == (idx_base + i * idx_page, block_stride)
     for i, name in enumerate(swa_names):
         assert resolved[name] == (i * mla_page, block_stride)
         assert resolved[name] != resolved[f"full.{prelude + i}"]
@@ -582,7 +585,9 @@ def test_resolve_attention_regions_accepts_non_colliding_blnhc_topology(
 
 def test_resolve_attention_regions_rejects_loop_source_alias() -> None:
     """Any LoopSourceAttentionLayer landing on its source's physical region
-    raises ValueError fail-fast with layer, source, and region details."""
+    (including via non-zero tensor.offset) raises ValueError fail-fast with
+    layer, source, and region details, without false positives when offsets
+    differ."""
     mla_page = 16 * 576
     idx_page = 16 * 129
 
@@ -658,6 +663,63 @@ def test_resolve_attention_regions_rejects_loop_source_alias() -> None:
         match=rf"swa\.0.*full\.0.*offset=0, block_stride={mla_page}",
     ):
         _resolve_attention_regions(tensors_lbnhc, ctx_lbnhc)
+
+    # Case 4: Non-zero tensor.offset with distinct byte offsets (no false
+    # positive): full.0 follows idx.0 at offset=idx_page while swa.0 starts at
+    # offset=0. Both are index 0 in their tensors, so dropping tensor.offset
+    # would falsely flag an alias.
+    stride_non_alias = idx_page + mla_page
+    tensors_non_alias = [
+        KVCacheTensor(2 * stride_non_alias, ["idx.0"], idx_page, stride_non_alias, 0),
+        KVCacheTensor(
+            2 * stride_non_alias, ["full.0"], mla_page, stride_non_alias, idx_page
+        ),
+        KVCacheTensor(2 * stride_non_alias, ["swa.0"], mla_page, stride_non_alias, 0),
+    ]
+    ctx_non_alias: dict[str, object] = {
+        "idx.0": MagicMock(spec=DeepseekV32IndexerCache),
+        "full.0": SimpleNamespace(use_sparse=True),
+        "swa.0": _DualBankLayer(use_sparse=True, loop_source_layer_name="full.0"),
+    }
+    assert _resolve_attention_regions(tensors_non_alias, ctx_non_alias) == {
+        "idx.0": (0, stride_non_alias),
+        "full.0": (idx_page, stride_non_alias),
+        "swa.0": (0, stride_non_alias),
+    }
+
+    # Case 5: Non-zero tensor.offset cross-tensor alias: swa.0 sits at index 0
+    # of a tensor starting at offset=mla_page, colliding with full.1 at index 1
+    # of a tensor starting at offset=0.
+    stride_offset_alias = 2 * mla_page
+    tensors_offset_alias = [
+        KVCacheTensor(
+            2 * stride_offset_alias,
+            ["full.0", "full.1"],
+            mla_page,
+            stride_offset_alias,
+            0,
+        ),
+        KVCacheTensor(
+            2 * stride_offset_alias,
+            ["swa.0"],
+            mla_page,
+            stride_offset_alias,
+            mla_page,
+        ),
+    ]
+    ctx_offset_alias: dict[str, object] = {
+        "full.0": SimpleNamespace(use_sparse=True),
+        "full.1": SimpleNamespace(use_sparse=True),
+        "swa.0": _DualBankLayer(use_sparse=True, loop_source_layer_name="full.1"),
+    }
+    with pytest.raises(
+        ValueError,
+        match=(
+            rf"swa\.0.*full\.1.*"
+            rf"offset={mla_page}, block_stride={stride_offset_alias}"
+        ),
+    ):
+        _resolve_attention_regions(tensors_offset_alias, ctx_offset_alias)
 
 
 def test_initialize_kv_cache_validates_blnhc_dual_bank_regions() -> None:
