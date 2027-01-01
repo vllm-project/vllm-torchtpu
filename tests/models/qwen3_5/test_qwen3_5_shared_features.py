@@ -80,6 +80,7 @@ def _config(architecture: str, text_config, tp: int) -> SimpleNamespace:
             hf_text_config=text_config,
         ),
         parallel_config=SimpleNamespace(tensor_parallel_size=tp),
+        additional_config={},
     )
 
 

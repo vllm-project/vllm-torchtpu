@@ -1326,8 +1326,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TORCH_TPU_TIER2_COMPILATION_CACHE": lambda: os.getenv(
         "TORCH_TPU_TIER2_COMPILATION_CACHE", ""
     ),
-    # Directory for the on-disk TorchTPU compilation cache; read raw because
-    # env_override.py copies it verbatim into the TORCH_TPU_INTERNAL_* vars.
+    # Directory for the on-disk TorchTPU compilation cache; passed directly to
+    # TorchTPU as a raw path string.
     "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT": lambda: os.getenv(
         "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT", ""
     ),
@@ -1495,3 +1495,18 @@ def parse_tokamax_gdn_decode_tile_size(
             f"or '0'/'auto', got {normalized!r}"
         )
     return tile_size
+
+
+def libtpu_flag_on(name: str) -> bool:
+    """True when LIBTPU_INIT_ARGS turns the boolean libtpu flag ``name``
+    (``--<flag>``) on: as ``name``, ``name=true`` or ``name=1``, the last
+    occurrence winning (``--no<flag>`` turns it off)."""
+    negated = f"--no{name.removeprefix('--')}"
+    on = False
+    for token in os.environ.get("LIBTPU_INIT_ARGS", "").split():
+        flag, sep, value = token.partition("=")
+        if flag == name:
+            on = not sep or value.lower() in ("true", "1")
+        elif flag == negated:
+            on = False
+    return on
