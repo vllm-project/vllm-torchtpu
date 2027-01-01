@@ -107,6 +107,9 @@ if TYPE_CHECKING:
     TPU_GDN_QKVZ_KERNEL_LAYOUT: bool = False
     TPU_ENABLE_GDN_DYNAMIC_TILING: bool = False
     TPU_GDN_PREFILL_CHECKPOINT: bool = True
+    VLLM_TPU_GDN_PREFILL_CKPT_DCP2: bool = False
+    VLLM_TPU_USE_TOKAMAX_GDN: bool = False
+    VLLM_TPU_TOKAMAX_GDN_DECODE_TILE_SIZE: str = ""
     TPU_MOE_SKIP_PADDED_TOKENS: bool = False
     TPU_MOE_HIERARCHICAL_EP: bool = False
     TPU_MOE_ROUTER_TOPK: str = "rowmax"
@@ -534,6 +537,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # block boundary. Set it to the same value on every rank and PP stage: the
     # scheduler requires identical MambaSpecs.
     "TPU_GDN_PREFILL_CHECKPOINT": env_bool("TPU_GDN_PREFILL_CHECKPOINT", default=True),
+    # Opt-in allowance for pooled GDN internal prefill checkpoints at DCP=2
+    # (keeps DCP>=4 excluded; default off).
+    "VLLM_TPU_GDN_PREFILL_CKPT_DCP2": env_bool(
+        "VLLM_TPU_GDN_PREFILL_CKPT_DCP2", default=False
+    ),
+    # Opt-in Tokamax GDN kernel routing and decode tile override (default off).
+    # Decode tile size defaults to 4 (the validated internal tuning default);
+    # set VLLM_TPU_TOKAMAX_GDN_DECODE_TILE_SIZE=0 or "auto" to let Tokamax pick.
+    "VLLM_TPU_USE_TOKAMAX_GDN": env_bool("VLLM_TPU_USE_TOKAMAX_GDN", default=False),
+    "VLLM_TPU_TOKAMAX_GDN_DECODE_TILE_SIZE": env_str(
+        "VLLM_TPU_TOKAMAX_GDN_DECODE_TILE_SIZE", ""
+    ),
     # Register the DeepSeek-V4 / V4.1 tokenizers that honor continue_final_message.
     # Off by default so tokenizer behavior matches stock vLLM; set it to 1 for
     # evals that use prefilled assistant turns (e.g. the DSv4 benchmark configs).
@@ -1442,6 +1457,44 @@ def use_raiden_glm_admission() -> bool:
 def is_indexer_kv_cache_mode_explicit() -> bool:
     """True when VLLM_TPU_INDEXER_KV_CACHE_MODE was explicitly set."""
     return "VLLM_TPU_INDEXER_KV_CACHE_MODE" in os.environ
+
+
+def is_gdn_prefill_checkpoint_explicit() -> bool:
+    """True when TPU_GDN_PREFILL_CHECKPOINT was explicitly set to a non-empty value."""
+    return bool(os.getenv("TPU_GDN_PREFILL_CHECKPOINT", "").strip())
+
+
+# Validated internal tuning default decode tile size when
+# VLLM_TPU_TOKAMAX_GDN_DECODE_TILE_SIZE is unset.
+TOKAMAX_GDN_DECODE_TILE_SIZE_DEFAULT = 4
+
+
+def parse_tokamax_gdn_decode_tile_size(
+    raw: str, *, default: int = TOKAMAX_GDN_DECODE_TILE_SIZE_DEFAULT
+) -> int | None:
+    """Parse VLLM_TPU_TOKAMAX_GDN_DECODE_TILE_SIZE.
+
+    Returns ``default`` when unset/empty, ``None`` for ``0``/``auto``, or a
+    positive integer override. Raises ``ValueError`` for invalid values.
+    """
+    normalized = raw.strip().lower()
+    if not normalized:
+        return default
+    if normalized in ("0", "auto"):
+        return None
+    try:
+        tile_size = int(normalized)
+    except ValueError as e:
+        raise ValueError(
+            "VLLM_TPU_TOKAMAX_GDN_DECODE_TILE_SIZE must be a positive integer "
+            f"or '0'/'auto', got {normalized!r}"
+        ) from e
+    if tile_size <= 0:
+        raise ValueError(
+            "VLLM_TPU_TOKAMAX_GDN_DECODE_TILE_SIZE must be a positive integer "
+            f"or '0'/'auto', got {normalized!r}"
+        )
+    return tile_size
 
 
 def libtpu_flag_on(name: str) -> bool:

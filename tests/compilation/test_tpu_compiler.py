@@ -216,6 +216,33 @@ class TestTpuCompilerCache:
         assert enabled == enabled_block_unit
         assert disabled_fine_unit == disabled
 
+    def test_tpu_hash_covers_tokamax_gdn_and_dcp2_ckpt_envs(self, monkeypatch):
+        """VLLM_TPU_USE_TOKAMAX_GDN, decode tile size, and DCP2 ckpt alter the key."""
+        from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
+
+        with patch(
+            "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
+            return_value=[],
+        ):
+            cfg = self._config(mamba_cache_mode="align")
+            for env_var in (
+                "VLLM_TPU_USE_TOKAMAX_GDN",
+                "VLLM_TPU_TOKAMAX_GDN_DECODE_TILE_SIZE",
+                "VLLM_TPU_GDN_PREFILL_CKPT_DCP2",
+            ):
+                monkeypatch.delenv(env_var, raising=False)
+            base = compute_tpu_compilation_hash(cfg)
+            monkeypatch.setenv("VLLM_TPU_USE_TOKAMAX_GDN", "1")
+            tokamax_on = compute_tpu_compilation_hash(cfg)
+            monkeypatch.setenv("VLLM_TPU_TOKAMAX_GDN_DECODE_TILE_SIZE", "8")
+            tokamax_tile8 = compute_tpu_compilation_hash(cfg)
+            monkeypatch.delenv("VLLM_TPU_USE_TOKAMAX_GDN", raising=False)
+            monkeypatch.delenv("VLLM_TPU_TOKAMAX_GDN_DECODE_TILE_SIZE", raising=False)
+            monkeypatch.setenv("VLLM_TPU_GDN_PREFILL_CKPT_DCP2", "1")
+            dcp2_on = compute_tpu_compilation_hash(cfg)
+
+        assert len({base, tokamax_on, tokamax_tile8, dcp2_on}) == 4
+
     def test_tpu_hash_covers_shared_features_turned_on(
         self, monkeypatch, hashed_factors
     ):

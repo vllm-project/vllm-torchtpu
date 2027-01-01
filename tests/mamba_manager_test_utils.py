@@ -15,6 +15,7 @@
 lockstep, for the GDN internal prefill checkpoint tests."""
 
 import inspect
+import math
 import random
 from collections import Counter
 from dataclasses import dataclass
@@ -73,9 +74,15 @@ class Geometry:
     # Main-KV group block when it is a multiple of the Mamba block while
     # vLLM's DCP size is 1 (DCP inside the model); None: the hash block.
     attention_block: int | None = None
+    decode_context_parallel_size: int = 1
 
     @property
     def scheduler_block(self) -> int:
+        if self.decode_context_parallel_size > 1:
+            attn_block = (
+                self.attention_block or self.hash_block
+            ) * self.decode_context_parallel_size
+            return math.lcm(self.block, attn_block)
         return self.attention_block or self.block
 
     def reserves_every_chunk(self) -> bool:
@@ -121,7 +128,8 @@ def make_kv_cache_manager(
             SimpleNamespace(
                 cache_config=SimpleNamespace(enable_prefix_caching=True),
                 parallel_config=SimpleNamespace(
-                    decode_context_parallel_size=1, prefill_context_parallel_size=1
+                    decode_context_parallel_size=geometry.decode_context_parallel_size,
+                    prefill_context_parallel_size=1,
                 ),
                 kv_transfer_config=None,
             ),
@@ -138,6 +146,7 @@ def make_kv_cache_manager(
         # The scheduler passes use_eagle_block_drop, True under MTP.
         use_eagle=geometry.eagle,
         enable_kv_cache_events=True,
+        dcp_world_size=geometry.decode_context_parallel_size,
         num_hash_lookahead_tokens=geometry.lookahead,
     )
 

@@ -15,10 +15,11 @@
 """The GDN kernel dispatch: the dense and pooled GDN ops run the kernel module
 named by the process's shared feature `gdn_kernel_module` (the shared kernel in
 kernels/gdn/v3 by default, a model directory's copy when it turns one on), and
-nothing in the GDN layer calls a kernel except through `gdn_kernel_wrapper`,
-apart from the PCP prefill (`run_jax_gdn_attention_pcp_tp_prefill`), which
-calls the shared kernel directly. Which configurations turn the Qwen3.5 copy on
-is tested in tests/models/qwen3_5/test_qwen3_5_shared_features.py."""
+nothing in the GDN layer calls a kernel except through `gdn_kernel_wrapper` (or
+`_get_gdn_wrapper`, which routes every call path including PCP prefill to
+Tokamax when `VLLM_TPU_USE_TOKAMAX_GDN=1`). Which configurations turn the
+Qwen3.5 copy on is tested in
+tests/models/qwen3_5/test_qwen3_5_shared_features.py."""
 
 import ast
 import inspect
@@ -144,8 +145,13 @@ def test_the_options_are_part_of_the_compile_cache_key(options_module, monkeypat
 
 # The PCP prefill keeps the shared kernel whatever the feature says: none of the
 # Qwen3.5-397B serving configurations the copy was validated with ran prefill
-# context parallelism.
-_SHARED_KERNEL_CALLERS = ("gdn_kernel_wrapper", "run_jax_gdn_attention_pcp_tp_prefill")
+# context parallelism. `_get_gdn_wrapper` references `gdn_v3_wrapper.__name__`
+# only to skip the Tokamax override warning on the default shared kernel.
+_SHARED_KERNEL_CALLERS = (
+    "_get_gdn_wrapper",
+    "gdn_kernel_wrapper",
+    "run_jax_gdn_attention_pcp_tp_prefill",
+)
 
 
 def test_the_layer_calls_a_kernel_only_through_the_dispatch():
@@ -496,3 +502,133 @@ def test_the_layer_hands_the_process_kernel_module_to_both_ops(monkeypatch, copy
     # Neither kernel takes options of its own.
     assert dense_fn.keywords["kernel_options"] == ()
     assert core.call_args.kwargs["kernel_options"] == ()
+
+
+@pytest.mark.parametrize(
+    "run",
+    [
+        _run_pooled_local,
+        _run_dense,
+        _run_pooled_sharded,
+        _run_dense_core_tpu,
+        _run_pooled_core_tpu,
+    ],
+    ids=lambda f: f.__name__,
+)
+def test_tokamax_override_drops_model_kernel_options(monkeypatch, run):
+    """When VLLM_TPU_USE_TOKAMAX_GDN=1 is enabled, model-directory
+    kernel_options are not forwarded to Tokamax fused_conv1d_gdn."""
+    import sys
+
+    seen_kwargs: list[dict] = []
+
+    def fake_tokamax_fused(qkv, b, a, states, *args, n_v, d_v, **kwargs):
+        if "custom_opt" in kwargs:
+            raise TypeError(f"unexpected custom_opt kwarg: {kwargs}")
+        seen_kwargs.append(kwargs)
+        return states, jnp.zeros((qkv.shape[0], n_v * d_v), qkv.dtype)
+
+    fake_tokamax_mod = SimpleNamespace(fused_conv1d_gdn=fake_tokamax_fused)
+    tokamax_name = "tokamax._src.ops.causal_conv1d_gated_delta_rule.wrapper"
+    for pkg in (
+        "tokamax",
+        "tokamax._src",
+        "tokamax._src.ops",
+        "tokamax._src.ops.causal_conv1d_gated_delta_rule",
+    ):
+        if pkg not in sys.modules:
+            monkeypatch.setitem(sys.modules, pkg, SimpleNamespace())
+    monkeypatch.setitem(sys.modules, tokamax_name, fake_tokamax_mod)
+
+    _, out = run(
+        None,
+        kernel_options=(("custom_opt", True),),
+        use_tokamax=True,
+        tokamax_decode_tile=4,
+    )
+    assert np.asarray(out).shape == (NUM_TOKENS, N_V * D_V)
+    assert len(seen_kwargs) == 1
+    assert "custom_opt" not in seen_kwargs[0]
+    assert seen_kwargs[0]["decode_tile_size"] == 4
+
+
+def test_tokamax_override_warns_only_for_non_default_kernel_module(monkeypatch):
+    tokamax_name = "tokamax._src.ops.causal_conv1d_gated_delta_rule.wrapper"
+    for pkg in (
+        "tokamax",
+        "tokamax._src",
+        "tokamax._src.ops",
+        "tokamax._src.ops.causal_conv1d_gated_delta_rule",
+    ):
+        if pkg not in sys.modules:
+            monkeypatch.setitem(sys.modules, pkg, SimpleNamespace())
+    monkeypatch.setitem(sys.modules, tokamax_name, SimpleNamespace())
+
+    with patch.object(gdn_attention.logger, "warning_once") as mock_warn:
+        gdn_attention._get_gdn_wrapper(None, use_tokamax=True)
+        gdn_attention._get_gdn_wrapper(SHARED, use_tokamax=True)
+        assert mock_warn.call_count == 0
+        gdn_attention._get_gdn_wrapper(GDN_KERNEL_COPY, use_tokamax=True)
+        assert mock_warn.call_count == 1
+        assert GDN_KERNEL_COPY in str(mock_warn.call_args.args)
+
+
+def test_tokamax_override_rejects_two_slot_ckpts(monkeypatch):
+    """VLLM_TPU_USE_TOKAMAX_GDN=1 must raise instead of dropping two_slot_ckpts."""
+    seen_calls = []
+
+    def fake_tokamax_fused(*args, **kwargs):
+        seen_calls.append((args, kwargs))
+        raise AssertionError("Tokamax must not be called for two_slot_ckpts=True")
+
+    tokamax_name = "tokamax._src.ops.causal_conv1d_gated_delta_rule.wrapper"
+    for pkg in (
+        "tokamax",
+        "tokamax._src",
+        "tokamax._src.ops",
+        "tokamax._src.ops.causal_conv1d_gated_delta_rule",
+    ):
+        if pkg not in sys.modules:
+            monkeypatch.setitem(sys.modules, pkg, SimpleNamespace())
+    monkeypatch.setitem(
+        sys.modules, tokamax_name, SimpleNamespace(fused_conv1d_gdn=fake_tokamax_fused)
+    )
+
+    with pytest.raises(NotImplementedError, match="two-slot GDN checkpoints"):
+        _run_pooled_local(
+            None,
+            kernel_options=(("two_slot_ckpts", True),),
+            use_tokamax=True,
+        )
+    assert seen_calls == []
+
+
+def test_tokamax_override_allows_two_slot_ckpts_false(monkeypatch):
+    """two_slot_ckpts=False is not rejected under VLLM_TPU_USE_TOKAMAX_GDN=1."""
+    seen_kwargs: list[dict] = []
+
+    def fake_tokamax_fused(qkv, b, a, states, *args, n_v, d_v, **kwargs):
+        seen_kwargs.append(kwargs)
+        return states, jnp.zeros((qkv.shape[0], n_v * d_v), qkv.dtype)
+
+    tokamax_name = "tokamax._src.ops.causal_conv1d_gated_delta_rule.wrapper"
+    for pkg in (
+        "tokamax",
+        "tokamax._src",
+        "tokamax._src.ops",
+        "tokamax._src.ops.causal_conv1d_gated_delta_rule",
+    ):
+        if pkg not in sys.modules:
+            monkeypatch.setitem(sys.modules, pkg, SimpleNamespace())
+    monkeypatch.setitem(
+        sys.modules, tokamax_name, SimpleNamespace(fused_conv1d_gdn=fake_tokamax_fused)
+    )
+
+    _, out = _run_pooled_local(
+        None,
+        kernel_options=(("two_slot_ckpts", False),),
+        use_tokamax=True,
+    )
+    assert np.asarray(out).shape == (NUM_TOKENS, N_V * D_V)
+    assert len(seen_kwargs) == 1
+    assert "two_slot_ckpts" not in seen_kwargs[0]

@@ -241,15 +241,27 @@ def prefill_checkpoint_enabled(vllm_config: VllmConfig) -> bool:
         return False
     cache = vllm_config.cache_config
     parallel = vllm_config.parallel_config
-    if (
-        cache.mamba_cache_mode != "align"
-        or parallel.decode_context_parallel_size != 1
-        or not unified_kv_layout_enabled_for_architecture(
-            vllm_config.model_config.architecture
-        )
+    if cache.mamba_cache_mode != "align":
+        return False
+    dcp = parallel.decode_context_parallel_size
+    dcp_ok = dcp == 1 or (dcp == 2 and tpu_envs.VLLM_TPU_GDN_PREFILL_CKPT_DCP2)
+    if not dcp_ok or not unified_kv_layout_enabled_for_architecture(
+        vllm_config.model_config.architecture
     ):
         return False
     assert cache.mamba_block_size is not None
+    if (
+        tpu_envs.VLLM_TPU_USE_TOKAMAX_GDN
+        and vllm_config.model_config.architecture in QWEN_GDN_ARCHITECTURES
+    ):
+        # TODO: Remove this gate once tokamax's fused_conv1d_gdn supports
+        # internal prefill checkpoints.
+        logger.info_once(
+            "GDN internal prefill checkpoints are off: VLLM_TPU_USE_TOKAMAX_GDN=1 "
+            "uses tokamax's fused_conv1d_gdn kernel, which does not yet "
+            "support internal prefill checkpoints."
+        )
+        return False
     # vLLM 0.32.0 can hash a partial-hit state copy at the next block boundary
     # without writing it when an internal checkpoint skips that boundary.
     # TODO(https://github.com/vllm-project/vllm/issues/65264): remove this
