@@ -1134,6 +1134,7 @@ def test_post_profile_hbm_reserves_counts_each_draft_reserve_for_its_proposer(
             megakernel_hbm_reserve_bytes=lambda: 0,
             pcp_streaming_hbm_reserve_bytes=lambda: pcp_streaming,
             drafter=drafter,
+            kv_cache_manager=SimpleNamespace(nixl_staging_hbm_reserve_bytes=lambda: 0),
         )
         return TPUModelRunner.post_profile_hbm_reserves(runner)
 

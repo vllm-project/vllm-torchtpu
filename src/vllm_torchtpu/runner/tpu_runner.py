@@ -7324,7 +7324,10 @@ class TPUModelRunner(GPUModelRunner):
         with KV blocks.
         """
         return utils.HbmReserves(
-            kv_connector=utils.estimate_kv_connector_hbm_reserve(self.vllm_config),
+            kv_connector=(
+                utils.estimate_kv_connector_hbm_reserve(self.vllm_config)
+                + self.kv_cache_manager.nixl_staging_hbm_reserve_bytes()
+            ),
             lora_slot_write=self.lora_slot_write_hbm_bytes(),
             pp_handoff=self.pp_handoff_hbm_reserve_bytes(),
             routed_experts=routed_experts.hbm_reserve_bytes(

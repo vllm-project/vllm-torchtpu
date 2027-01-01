@@ -178,16 +178,45 @@ def _nixl_block_count_bucket(num_blocks: int) -> int:
 _NIXL_COPY_THREADS = 8
 
 
+def _nixl_copy_is_threaded() -> bool:
+    """Whether NIXL block copies run on a thread pool, not one layer at a time."""
+    # The threaded copy has only been measured on TPU_7X.
+    return get_chip_version() == pltpu.ChipVersion.TPU_7X
+
+
 def _nixl_copy_pool() -> ThreadPoolExecutor | None:
     """The NIXL copy's thread pool, or None to copy one layer at a time."""
-    # The threaded copy has only been measured on TPU_7X.
-    if get_chip_version() != pltpu.ChipVersion.TPU_7X:
+    if not _nixl_copy_is_threaded():
         return None
     # Not host_parallel's pool: the copy blocks the engine loop, so it must not
     # wait behind other host work.
     return ThreadPoolExecutor(
         host_parallel.threads(_NIXL_COPY_THREADS), thread_name_prefix="nixl-copy"
     )
+
+
+def _nixl_staging_hbm_bytes(
+    kv_cache_spec: Mapping[str, KVCacheLayerEntry], vllm_config: VllmConfig
+) -> int:
+    """HBM a NIXL block copy holds on device while it runs.
+
+    It holds _NIXL_COPY_THREADS layers' blocks when threaded, one layer's
+    otherwise. A call moves at most num_groups full-length requests' blocks,
+    padded to a bucket; the cap at the cache's block count is not known before
+    the cache is allocated, so it is left out.
+    """
+    specs = {name: unwrap_layer_spec(entry) for name, entry in kv_cache_spec.items()}
+    attention = [spec for spec in specs.values() if isinstance(spec, AttentionSpec)]
+    if not attention:
+        return 0
+    num_groups = len(get_kv_cache_groups(vllm_config, specs))
+    # The smallest block size takes the most blocks to cover max_model_len.
+    block_size = min(spec.block_size for spec in attention)
+    blocks = _nixl_block_count_bucket(
+        num_groups * cdiv(vllm_config.model_config.max_model_len, block_size)
+    )
+    layers = _NIXL_COPY_THREADS if _nixl_copy_is_threaded() else 1
+    return layers * blocks * max(spec.page_size_bytes for spec in attention)
 
 
 def _block_indices(
@@ -1637,6 +1666,24 @@ class KVCacheManager:
             group_size=len(mamba_entries),
             mamba_slot_bytes=sum(unpadded_page_sizes),
         )
+
+    def nixl_staging_hbm_reserve_bytes(self) -> int:
+        """HBM NixlConnector's block copies hold on this device; 0 without it."""
+        vllm_config = self.runner.vllm_config
+        kv_tc = vllm_config.kv_transfer_config
+        # Checked before get_kv_cache_spec, which sizes a hybrid model's Mamba
+        # layout through this reserve. NIXL on TPU rejects hybrid models anyway.
+        if (
+            kv_tc is None
+            or kv_tc.kv_connector != "NixlConnector"
+            or get_layers_from_vllm_config(vllm_config, MambaBase)  # type: ignore[type-abstract]
+        ):
+            return 0
+        # The worker's memory profile calls this outside the config context,
+        # and attention page sizes read the current config.
+        with set_current_vllm_config(vllm_config):
+            kv_cache_spec = self.get_kv_cache_spec()
+        return _nixl_staging_hbm_bytes(kv_cache_spec, vllm_config)
 
     def _available_kv_cache_hbm(self) -> int:
         """KV-cache HBM budget for the block-count override paths.
