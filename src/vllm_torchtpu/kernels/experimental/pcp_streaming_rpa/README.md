@@ -114,8 +114,16 @@ The production path is intentionally narrow:
 - `cp_kv_cache_interleave_size <= page_size`, and `page_size` must be
   divisible by `cp_kv_cache_interleave_size`.
 - `q_block_size` must be a multiple of the interleave size.
-- The metadata schedule path supports `num_lanes == 1` and
-  `kv_pages_per_block == 1`.
+- The metadata schedule path supports `num_lanes == 1`. The current pass
+  streams one KV page per ring round; the history pass streams
+  `history_kv_pages` local pages per round and updates the online-softmax
+  state once per such block. vLLM serving sets it from
+  `additional_config["tpu_pcp_attn_kv_pages"]` (default `auto`: two pages on
+  TPU v7x when they fit VMEM with the whole Q tile as one compute step and the
+  block is at most 256 tokens of a `SEQ_ALONG_LANE` cache, else one). The
+  kernel logs the block it picks
+  ("PCP streaming attention history block: ...") and names the history
+  kernel after it (`_kv{N}`, `_lean`).
 - `head_dim == 64` and attention sinks are not supported.
 - The current pass captures fresh KV while attention consumes the ring; the
   cache writeback completes before the history pass begins.

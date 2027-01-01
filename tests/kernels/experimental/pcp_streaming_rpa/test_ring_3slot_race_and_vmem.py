@@ -333,6 +333,18 @@ def test_qwen35_stale_slot_control_exceeds_rmse_tolerance():
 @pytest.mark.tpu_test
 @pytest.mark.multichip
 @pytest.mark.parametrize(
+    "history_kwargs",
+    [
+        pytest.param({}, id="one_page"),
+        # On v7 two 256-token pages do not fit one 512-row step, so the Q tile
+        # runs as two 256-row steps.
+        pytest.param(dict(history_kv_pages=2, lean=True), id="kv2_lean"),
+        # "auto" keeps one page of 256 tokens (past its two-page range); lean
+        # still takes the block loader.
+        pytest.param(dict(history_kv_pages="auto", lean=True), id="auto_lean"),
+    ],
+)
+@pytest.mark.parametrize(
     ("kv_dtype", "kv_layout"),
     [
         (jnp.float8_e4m3fn, KVLayout.HEAD_ALONG_SUBLANE),
@@ -341,7 +353,7 @@ def test_qwen35_stale_slot_control_exceeds_rmse_tolerance():
     ],
 )
 def test_3slot_ring_matches_fp64_at_qwen35_pcp8(
-    release_jax_backend, kv_dtype, kv_layout
+    release_jax_backend, kv_dtype, kv_layout, history_kwargs
 ):
     """Run the 3-slot kernel at the Qwen3.5 PCP8 geometry and compare to float64."""
     mesh = _require_tpu_mesh((QWEN35_PCP_SIZE,))
@@ -410,6 +422,7 @@ def test_3slot_ring_matches_fp64_at_qwen35_pcp8(
         v_scale=scale,
         cp_kv_cache_interleave_size=QWEN35_INTERLEAVE_SIZE,
         kv_layout=kv_layout,
+        **history_kwargs,
     )
     out = np.asarray(jax.device_get(output), dtype=np.float64)[inverse_order]
 

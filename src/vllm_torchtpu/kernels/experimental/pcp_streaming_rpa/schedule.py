@@ -122,6 +122,7 @@ def build_pcp_streaming_schedule_inputs_from_metadata_jax(
     interleave_size: int,
     q_block_size: int,
     num_lanes: int = 1,
+    history_pages_per_group: int = 1,
 ):
     """Build the single production current/history tile plan with JAX ops.
 
@@ -129,6 +130,8 @@ def build_pcp_streaming_schedule_inputs_from_metadata_jax(
     coordinate. Causality, history, capture ownership, and cache destinations
     remain request-absolute. The result is always the compact tile plan consumed
     by the production Pallas kernels; there is no dense schedule fallback.
+    Each history group covers ``history_pages_per_group`` full virtual pages
+    (the tile's last group may cover fewer).
     """
     import jax.numpy as jnp
 
@@ -139,7 +142,10 @@ def build_pcp_streaming_schedule_inputs_from_metadata_jax(
     interleave_size = int(interleave_size)
     q_block_size = int(q_block_size)
     num_lanes = int(num_lanes)
+    history_pages_per_group = int(history_pages_per_group)
 
+    if history_pages_per_group < 1:
+        raise ValueError("history_pages_per_group must be positive.")
     if num_lanes != 1:
         raise NotImplementedError(
             "PCP streaming JAX metadata schedule only supports num_lanes == 1."
@@ -317,7 +323,12 @@ def build_pcp_streaming_schedule_inputs_from_metadata_jax(
         + has_history_boundary.astype(jnp.int32),
         0,
     )
-    history_num_groups = jnp.where(tile_active, full_history_num_groups, 0)
+    history_num_groups = jnp.where(
+        tile_active,
+        (full_history_num_groups + history_pages_per_group - 1)
+        // history_pages_per_group,
+        0,
+    )
     capture_current_kv = jnp.logical_and(
         tile_active,
         current_effective_lens == q_len[:, None],

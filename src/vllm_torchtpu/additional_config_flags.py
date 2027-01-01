@@ -113,6 +113,16 @@ STAGE3_PARK_SEND_REGISTRATION_KEY = "tpu_stage3_park_send_registration"
 NEWREQ_BLKARR_KEY = "tpu_newreq_blkarr"
 
 
+# PCP streaming attention's history (cached-prefix) pass: the KV pages per
+# source rank folded into each online-softmax update ("auto", the default, or a
+# positive count; see pcp_streaming_rpa's select_history_kv_block), and the lean
+# per-page work (bool, default true), which drops only work that does not change
+# results. Every PCP rank reads them from the same config; both change the
+# compiled attention, so they stay in the compile cache key.
+PCP_ATTN_KV_PAGES_KEY = "tpu_pcp_attn_kv_pages"
+PCP_ATTN_LEAN_KEY = "tpu_pcp_attn_lean"
+
+
 def _additional_config(vllm_config: "VllmConfig | None") -> dict[str, Any] | None:
     if vllm_config is None:
         return None
@@ -137,6 +147,26 @@ def additional_config_bool(
     if not isinstance(value, bool):
         raise ValueError(f"additional_config[{key!r}] must be a bool, got {value!r}")
     return value
+
+
+def pcp_attn_kv_pages(vllm_config: "VllmConfig | None") -> int | str:
+    """Returns `additional_config[PCP_ATTN_KV_PAGES_KEY]`: "auto" (the default)
+    or a positive int; anything else raises."""
+    additional_config = _additional_config(vllm_config)
+    value = (
+        "auto"
+        if additional_config is None
+        else additional_config.get(PCP_ATTN_KV_PAGES_KEY, "auto")
+    )
+    # A bool is an int, so True would otherwise read as one page.
+    if value == "auto" or (
+        isinstance(value, int) and not isinstance(value, bool) and value > 0
+    ):
+        return value
+    raise ValueError(
+        f'additional_config[{PCP_ATTN_KV_PAGES_KEY!r}] must be "auto" or a '
+        f"positive int, got {value!r}"
+    )
 
 
 def routing_moe_gmm_vmem_fraction(vllm_config: "VllmConfig | None") -> float | None:

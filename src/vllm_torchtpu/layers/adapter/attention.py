@@ -48,7 +48,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 
 import vllm_torchtpu.kernels.experimental.batched_rpa.wrapper as rpa_batched_wrapper
-from vllm_torchtpu import envs, model_features
+from vllm_torchtpu import additional_config_flags, envs, model_features
 from vllm_torchtpu.block_major_pool import (
     BlockMajorPoolLayout,
     flat_kernel_ids,
@@ -1288,6 +1288,17 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 *cast(tuple[P, ...], input_partition_specs)[1:],
             )
             output_partition_specs = (cache_spec, output_partition_specs[1])
+        # The PCP streaming history block: KV pages per update and lean.
+        pcp_history = (
+            (
+                additional_config_flags.pcp_attn_kv_pages(vllm_config),
+                additional_config_flags.additional_config_bool(
+                    vllm_config, additional_config_flags.PCP_ATTN_LEAN_KEY, default=True
+                ),
+            )
+            if use_pcp_streaming
+            else None
+        )
         registry_key = (
             self._kernel_op_prefix,
             self.sliding_window,
@@ -1299,6 +1310,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             v_scale,
             skip_kv_update,
             use_pcp_streaming,
+            pcp_history,
             cp_kv_cache_interleave_size,
             max_model_len,
             self.use_causal_mask,
@@ -1322,6 +1334,8 @@ class PallasAttentionBackendImpl(AttentionImpl):
 
         pcp_make_kwargs: dict[str, Any] = {}
         if use_pcp_streaming:
+            assert pcp_history is not None
+            history_kv_pages, lean = pcp_history
             pcp_make_kwargs = dict(
                 mesh=mesh,
                 sliding_window=self.sliding_window,
@@ -1334,7 +1348,17 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 cp_kv_cache_interleave_size=cp_kv_cache_interleave_size,
                 kv_layout=pcp_kv_layout,
                 block_major=block_major,
+                history_kv_pages=history_kv_pages,
+                lean=lean,
             )
+            if history_kv_pages != 1 or lean:
+                # The block each trace picks is logged by the kernel ("PCP
+                # streaming attention history block: ...").
+                logger.info_once(
+                    "PCP streaming attention: history KV pages %s, lean %s",
+                    history_kv_pages,
+                    "on" if lean else "off",
+                )
             wrapped_fn = make_pcp_streaming_rpa_kernel(**pcp_make_kwargs)
         else:
             entry_kwargs: dict[str, Any] = {}

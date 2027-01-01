@@ -44,13 +44,14 @@ def _mesh():
     return SimpleNamespace(shape={"attn_dp": 1, "expert": 1, "model": 1})
 
 
-def _vllm_config(pcp_size=2, interleave_size=4):
+def _vllm_config(pcp_size=2, interleave_size=4, additional_config=None):
     return SimpleNamespace(
         model_config=SimpleNamespace(max_model_len=128),
         parallel_config=SimpleNamespace(
             prefill_context_parallel_size=pcp_size,
             cp_kv_cache_interleave_size=interleave_size,
         ),
+        additional_config=additional_config or {},
     )
 
 
@@ -583,6 +584,74 @@ def test_pcp_hnd_layout_is_forwarded_to_streaming_kernel(
     assert captured["kv_layout"] == KVLayout.SEQ_ALONG_LANE
 
 
+def _build_pcp_streaming_with_config(monkeypatch, additional_config):
+    """Build the PCP streaming kernel under `additional_config` and return the
+    arguments it was made with."""
+    impl = _impl()
+    captured = {}
+
+    monkeypatch.setattr(PallasAttentionBackendImpl, "_kernel_registry", {})
+    monkeypatch.setattr(
+        PallasAttentionBackendImpl,
+        "_select_kernel_mesh",
+        staticmethod(lambda _mesh, _pcp: (object(), object(), None)),
+    )
+
+    def fake_make_kernel(**kwargs):
+        captured.update(kwargs)
+        return object()
+
+    class FakeOp:
+        def register_fake(self, _fake_impl):
+            pass
+
+    monkeypatch.setattr(
+        "vllm_torchtpu.layers.adapter.attention.make_pcp_streaming_rpa_kernel",
+        fake_make_kernel,
+    )
+    monkeypatch.setattr(
+        "vllm_torchtpu.layers.adapter.attention.pcp_streaming_jax_op",
+        lambda *_args, **_kwargs: FakeOp(),
+    )
+
+    vllm_config = _vllm_config(additional_config=additional_config)
+    with set_vllm_model_wrapper_context(mesh=_mesh(), vllm_config=vllm_config):
+        impl._build_rpa_kernel(
+            None,
+            None,
+            None,
+            use_pcp_streaming=True,
+            cp_kv_cache_interleave_size=4,
+        )
+    return captured
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize(
+    ("additional_config", "expected"),
+    [
+        pytest.param({}, ("auto", True), id="defaults"),
+        pytest.param(
+            {"tpu_pcp_attn_kv_pages": 1, "tpu_pcp_attn_lean": False},
+            (1, False),
+            id="one_page",
+        ),
+        pytest.param({"tpu_pcp_attn_kv_pages": 4}, (4, True), id="explicit"),
+    ],
+)
+def test_pcp_history_switches_reach_the_streaming_kernel(
+    monkeypatch, vllm_config_context, additional_config, expected
+):
+    captured = _build_pcp_streaming_with_config(monkeypatch, additional_config)
+    assert (captured["history_kv_pages"], captured["lean"]) == expected
+
+
+@pytest.mark.tpu_test
+def test_pcp_history_zero_kv_pages_is_refused(monkeypatch, vllm_config_context):
+    with pytest.raises(ValueError, match="tpu_pcp_attn_kv_pages"):
+        _build_pcp_streaming_with_config(monkeypatch, {"tpu_pcp_attn_kv_pages": 0})
+
+
 @pytest.mark.tpu_test
 def test_pcp_hnd_layout_selects_sequence_cache_shape_and_page_sizes(
     hnd_vllm_config_context,
@@ -676,6 +745,8 @@ def test_adapter_make_streaming_kernel_has_eight_tensor_signature_and_calls_wrap
         soft_cap=None,
         skip_kv_update=False,
         cp_kv_cache_interleave_size=4,
+        history_kv_pages="auto",
+        lean=True,
     )
 
     params = list(inspect.signature(kernel).parameters.values())
@@ -702,6 +773,8 @@ def test_adapter_make_streaming_kernel_has_eight_tensor_signature_and_calls_wrap
     assert captured["update_kv_cache"] is True
     assert captured["cp_kv_cache_interleave_size"] == 4
     assert captured["q_block_size"] is None
+    assert captured["history_kv_pages"] == "auto"
+    assert captured["lean"] is True
 
 
 @pytest.mark.parametrize(
