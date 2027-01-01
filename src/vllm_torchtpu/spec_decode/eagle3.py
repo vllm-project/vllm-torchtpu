@@ -461,7 +461,7 @@ class Eagle3Proposer:
             self._share_mtp_indices
             or runner._pcp_enabled
             or runner._dp_lockstep_enabled()
-            or getattr(runner, "most_model_len", None) is not None
+            or runner.most_model_len is not None
         ):
             logger.warning_once(
                 "mtp_draft_rows is unsupported with IndexShare, "

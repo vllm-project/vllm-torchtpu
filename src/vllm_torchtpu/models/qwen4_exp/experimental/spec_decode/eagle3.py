@@ -651,10 +651,12 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             self._share_mtp_indices
             or getattr(runner, "_pcp_enabled", False)
             or runner._dp_lockstep_enabled()
+            or runner.most_model_len is not None
         ):
             logger.warning_once(
                 "Row-selected draft step 0 is unsupported with IndexShare, "
-                "context parallelism or EP-DP lockstep; it runs at every token."
+                "context parallelism, EP-DP lockstep, or "
+                "VLLM_TPU_MOST_MODEL_LEN; it runs at every token."
             )
             return False
         logger.info("MTP draft step 0 runs at each request's last token only.")

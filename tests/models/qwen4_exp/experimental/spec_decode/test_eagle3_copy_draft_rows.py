@@ -34,6 +34,7 @@ def _draft_rows_proposer(monkeypatch, **runner):
     proposer.runner = SimpleNamespace(
         _pcp_enabled=runner.get("pcp", False),
         _dp_lockstep_enabled=lambda: runner.get("lockstep", False),
+        most_model_len=runner.get("most_model_len"),
     )
     proposer._share_mtp_indices = runner.get("share", False)
     return proposer
@@ -47,6 +48,7 @@ def _draft_rows_proposer(monkeypatch, **runner):
         (True, {"share": True}, False),
         (True, {"pcp": True}, False),
         (True, {"lockstep": True}, False),
+        (True, {"most_model_len": 1024}, False),
     ],
 )
 def test_resolve_draft_rows(monkeypatch, supported, runner, expected):
@@ -204,6 +206,7 @@ def test_load_model_binds_shared_selection_only_when_draft_rows_on(
     proposer.vllm_config.scheduler_config = SimpleNamespace(max_num_batched_tokens=512)
     proposer.runner._pcp_enabled = pcp
     proposer.runner._dp_lockstep_enabled = lambda: lockstep
+    proposer.runner.most_model_len = None
 
     target = SimpleNamespace(model=SimpleNamespace(embed_tokens=None), lm_head=None)
     bound: list[tuple[object, int]] = []

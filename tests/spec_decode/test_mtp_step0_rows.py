@@ -247,7 +247,9 @@ def test_draft_padding_mask(monkeypatch):
 def test_resolve_draft_rows_requires_fused_loop_when_k_gt_1(monkeypatch):
     proposer = eagle3.Eagle3Proposer.__new__(eagle3.Eagle3Proposer)
     proposer.runner = types.SimpleNamespace(
-        _pcp_enabled=False, _dp_lockstep_enabled=lambda: False
+        _pcp_enabled=False,
+        _dp_lockstep_enabled=lambda: False,
+        most_model_len=None,
     )
     proposer._share_mtp_indices = False
     proposer.draft_model = types.SimpleNamespace(supports_draft_rows=True)
