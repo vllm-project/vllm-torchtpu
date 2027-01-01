@@ -78,6 +78,8 @@ def _build_real_scheduler(
     long_prefill_token_threshold: int = 0,
     scheduler_reserve_full_isl: bool = False,
     policy: str = "fcfs",
+    kv_transfer_config=None,
+    additional_config: dict | None = None,
 ):
     vllm_config = VllmConfig(
         scheduler_config=SchedulerConfig(
@@ -91,6 +93,7 @@ def _build_real_scheduler(
             watermark=0.0,
             async_scheduling=True,
             policy=policy,
+            disable_hybrid_kv_cache_manager=kv_transfer_config is not None,
         ),
         model_config=model_config,
         cache_config=CacheConfig(
@@ -101,7 +104,10 @@ def _build_real_scheduler(
         ),
         parallel_config=ParallelConfig(),
         device_config=DeviceConfig(device="cpu"),
+        additional_config=additional_config or {},
     )
+    if kv_transfer_config is not None:
+        vllm_config.kv_transfer_config = kv_transfer_config
     kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[],
