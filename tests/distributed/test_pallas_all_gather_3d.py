@@ -612,10 +612,19 @@ def test_ag3d_ici_recv_unique_per_event_no_aliasing(
         (2, 2, 4), plan.orders, sp, row_unit=64, num_mb=2
     )
     assert len(evs) == 30 and ns == 6
-    # Every (ev_idx, d_idx) maps to a distinct ici_recv semaphore; zero reuse
-    # across phases, axes, steps, or slots.
-    recv_keys = [(ev_idx, d_idx) for ev_idx in range(len(evs)) for d_idx in (0, 1)]
-    assert len(recv_keys) == len(set(recv_keys)) == 2 * len(evs)
+    # Every event maps to a distinct (color, mb, phase, axis, step, r_start,
+    # r_width) tuple, and each slot holds events for a single (color, mb,
+    # r_start, r_width) slice with no cross-slice aliasing.
+    ev_keys = [
+        (ev.color, ev.mb, ev.phase, ev.axis, ev.step, ev.r_start, ev.r_width)
+        for ev in evs
+    ]
+    assert len(ev_keys) == len(set(ev_keys)) == 30
+    slot_slices: dict[int, tuple[int, int, int, int]] = {}
+    for ev in evs:
+        sl = (ev.color, ev.mb, ev.r_start, ev.r_width)
+        assert slot_slices.setdefault(ev.slot, sl) == sl
+    assert len(slot_slices) == ns
 
     mesh = Mesh(np.array(devs), ("ep",))
     for use_wv in (False, True):
@@ -769,9 +778,10 @@ def test_pallas_3d_all_gather_interpret_matches_lax(
 ) -> None:
     """Execute each VMEM/direct 3D AG kernel body via Pallas CPU interpreter.
 
-    Note: ``work_hbm`` allocates ``pltpu.HBM`` scratch buffers, which JAX's
+    Note: ``work_hbm`` allocates ``pltpu.HBM`` scratch buffers, which JAX 0.12
     CPU ``interpret_pallas_call`` does not support (``assert is_input ^
-    is_output``); ``work_hbm`` is covered by ``tpu_export`` and permutation tests.
+    is_output`` even with ``allow_hbm_allocation_in_run_scoped=True``);
+    ``work_hbm`` is covered by ``tpu_export`` and permutation tests.
     """
     devs = _require_cpu_devices(8, request)
     if devs is None:
