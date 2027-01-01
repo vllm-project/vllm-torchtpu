@@ -1016,6 +1016,7 @@ def _csa2_kernel(
         "query_offset",
         "new_owners",
         "stream_metadata",
+        "vmem_out",
     ),
 )
 def csa2(
@@ -1039,6 +1040,7 @@ def csa2(
     kv_out: jax.Array | None = None,
     new_owners: bool = False,
     stream_metadata: bool = False,
+    vmem_out: bool = False,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Ragged CSA2 attention with FP32 scales and independent SWA visibility.
 
@@ -1067,6 +1069,10 @@ def csa2(
     the tile's KV instead of staging them whole in VMEM before the call: for
     scales a SparseCore gather has just written, XLA can only start that
     staging copy once the gather is done, so it is exposed.
+
+    ``vmem_out`` places the attention output in VMEM, for a consumer that
+    reads it from there (the paired output projection's ``x_in_vmem``); not
+    with KV owners.
     """
     has_main = main_kv is not None
     if has_main != (main_kv_scale is not None):
@@ -1079,6 +1085,8 @@ def csa2(
         raise ValueError("CSA2 new_owners excludes out and kv_out")
     if not has_main and (destinations or new_owners):
         raise ValueError("SWA-only CSA2 has no main KV owner to return")
+    if vmem_out and (destinations or new_owners):
+        raise ValueError("CSA2 vmem_out excludes KV owners")
     owners = "aliased" if destinations else "new" if new_owners else "none"
     if q.ndim != 3 or q.shape[2] != 512:
         raise ValueError("CSA2 q must be [T,H,512]")
@@ -1206,11 +1214,12 @@ def csa2(
         sink[:, None],
         rope_cache,
     )
-    # Pin the attention output to HBM. As a plain ShapeDtypeStruct XLA may
-    # place it in VMEM, and the output projection, which takes its input in
-    # HBM, then waits on a blocking copy of the whole [T, heads, 512] result.
-    out_shape = pltpu.HBM(shape=q.shape, dtype=q.dtype)
-    out_specs = pl.BlockSpec(memory_space=pltpu.HBM)
+    # Pin the attention output. As a plain ShapeDtypeStruct XLA may place it
+    # in VMEM, and an output projection that takes its input in HBM then
+    # waits on a blocking copy of the whole [T, heads, 512] result.
+    out_space = pltpu.VMEM if vmem_out else pltpu.HBM
+    out_shape = out_space(shape=q.shape, dtype=q.dtype)
+    out_specs = pl.BlockSpec(memory_space=out_space)
     aliases = {}
     if owners != "none":
         out_shape = (

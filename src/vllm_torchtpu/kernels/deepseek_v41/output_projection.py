@@ -822,7 +822,7 @@ def _pair_kernel(rank, x, *refs, staged, pairs):
 
 def _pair_body(
     ids,  # (the chip-mate's mesh index, this core's half (0, 1))
-    x,  # HBM [T, 64, 512] bf16, this core's rows
+    x,  # HBM (or VMEM, x_in_vmem) [T, 64, 512] bf16, this core's rows
     wa_head,  # VMEM [4096, H * width] fp8: this half's first H wo_a groups, or None
     wa,  # HBM [4096, 8192] fp8
     sa,  # HBM [1, 8192] f32
@@ -1111,7 +1111,7 @@ def _pair_body(
             out_send(i).wait_send()
 
 
-@functools.partial(jax.jit, static_argnames=("pairs",))
+@functools.partial(jax.jit, static_argnames=("pairs", "x_in_vmem"))
 def fused_output_projection_pair(
     x: jax.Array,  # [T, 64, 512] bf16, this core's rows (is_pair_supported)
     wa: jax.Array,  # [4096, 8192] fp8
@@ -1122,6 +1122,7 @@ def fused_output_projection_pair(
     wa_head: jax.Array | None = None,  # [4096, H * 1024] fp8 (pair_head_columns)
     *,
     pairs: tuple[tuple[int, int], ...],
+    x_in_vmem: bool = False,
 ) -> jax.Array:
     """``fused_output_projection(x, ...)``, bit for bit, with the work split
     between this core and its chip-mate, which runs the same call on its own
@@ -1131,7 +1132,10 @@ def fused_output_projection_pair(
     cores of a pair hold the same weights. ``wa_head``, if
     given, is this core's half's first wo_a groups, read from VMEM (XLA copies
     it in ahead of the call) instead of streamed in calls of up to
-    PAIR_HEAD_MAX_ROWS rows; larger calls ignore it and stream them."""
+    PAIR_HEAD_MAX_ROWS rows; larger calls ignore it and stream them.
+    ``x_in_vmem`` takes x as a VMEM operand, for a producer that leaves it
+    there (``csa2(vmem_out=True)``); the x exchange then copies VMEM to VMEM.
+    """
     if not is_pair_supported(x, wa, sa, wb, sb):
         raise ValueError("Paired output projection requires qualified v7 inputs")
     tokens, heads, head_dim = x.shape
@@ -1150,8 +1154,10 @@ def fused_output_projection_pair(
     assert k % (PAIR_WINDOW_CHUNKS * MXU_TILE) == 0
     assert groups > 1
     hbm = pltpu.HBM
+    x_space = pltpu.VMEM if x_in_vmem else hbm
     inputs = (x, wa, sa.reshape(1, features), wb, sb)
-    inputs = tuple(pltpu.with_memory_space_constraint(a, hbm) for a in inputs)
+    spaces = (x_space,) + (hbm,) * (len(inputs) - 1)
+    inputs = tuple(map(pltpu.with_memory_space_constraint, inputs, spaces))
     f32, fp8, dma = jnp.float32, wa.dtype, pltpu.SemaphoreType.DMA
     staged = wa_head is not None
     head_groups = wa_head.shape[1] // width if staged else 0
@@ -1168,7 +1174,7 @@ def fused_output_projection_pair(
         out_shape=jax.ShapeDtypeStruct((slot, n), x.dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
-            in_specs=[pl.BlockSpec(memory_space=hbm)]
+            in_specs=[pl.BlockSpec(memory_space=x_space)]
             + [pl.BlockSpec(memory_space=pltpu.VMEM)] * len(head_args)
             + [pl.BlockSpec(memory_space=hbm)] * (len(inputs) - 1),
             out_specs=pl.BlockSpec(memory_space=hbm),
@@ -1202,10 +1208,11 @@ def fused_output_projection_pair(
             # Every semaphore wait is matched; Mosaic's exit checks of the
             # ~34 semaphores cost 0.3 us a call (v7 T16).
             disable_semaphore_checks=True,
-            # The head's VMEM comes out of the call's own limit, so XLA keeps
+            # VMEM operands come out of the call's own limit, so XLA keeps
             # the room it has for the layer's live values.
             vmem_limit_bytes=DECODE_VMEM_LIMIT_BYTES
-            - (wa_head.nbytes if wa_head is not None else 0),
+            - (wa_head.nbytes if wa_head is not None else 0)
+            - (x.nbytes if x_in_vmem else 0),
         ),
         name="fused_output_projection_pair",
     )(jnp.asarray(rank, jnp.int32).reshape(1), inputs[0], *head_args, *inputs[1:])[

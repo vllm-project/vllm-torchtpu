@@ -36,9 +36,12 @@ def _on_tpu7x() -> bool:
 # 128 rows per rank is past PAIR_MAX_ROWS: those steps keep the replicated
 # kernel. 8 and 40 rows (the DSpark draft's) pair in zero-padded 16 and 48-row
 # slots.
+@pytest.mark.parametrize("x_in_vmem", [False, True], ids=["x_hbm", "x_vmem"])
 @pytest.mark.parametrize("staged", [True, False], ids=["staged_head", "streamed"])
 @pytest.mark.parametrize("rows", [8, 16, 40, 48, output_projection.PAIR_MAX_ROWS, 128])
-def test_pairs_match_replicated(rows, staged):
+def test_pairs_match_replicated(rows, staged, x_in_vmem):
+    if x_in_vmem and rows > output_projection.PAIR_MAX_ROWS:
+        pytest.skip("only paired calls take x in VMEM")
     if not _on_tpu7x():
         pytest.skip("needs the 8 TensorCores of a tpu7x host")
     devices = jax.devices()[:WORLD]
@@ -79,7 +82,9 @@ def test_pairs_match_replicated(rows, staged):
 
     heads = pair_heads(ids[:, 1])
     rank = jnp.arange(WORLD, dtype=jnp.int32).reshape(WORLD, 1)
-    paired = functools.partial(csa2_adapter._project_out_pairs, pairs=pairs)
+    paired = functools.partial(
+        csa2_adapter._project_out_pairs, pairs=pairs, x_in_vmem=x_in_vmem
+    )
     if staged:
         got = run(paired, x, *weights, rank, heads)
         # The head is read at these rows: the mate's columns in its place show.

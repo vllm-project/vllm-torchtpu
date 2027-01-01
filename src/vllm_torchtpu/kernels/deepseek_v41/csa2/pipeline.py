@@ -207,6 +207,7 @@ class ChunkedAttention:
         "scale",
         "compress_ratio",
         "deep_gather",
+        "vmem_out",
     ),
 )
 def csa2_pipeline(
@@ -228,6 +229,7 @@ def csa2_pipeline(
     scale: float,
     compress_ratio: int,
     deep_gather: bool = False,
+    vmem_out: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Return attention and contiguous gathered KV for subsequent layer reuse.
 
@@ -245,12 +247,15 @@ def csa2_pipeline(
     bounds retain their absolute positions, including future draft tokens.
 
     ``deep_gather`` selects the three-slot SparseCore gather
-    (``gather_csa2_kv_sc(deep=True)``).
+    (``gather_csa2_kv_sc(deep=True)``). ``vmem_out`` is csa2's, for a
+    single chunk.
     """
     if chunk_size < 1 or not q.shape[0]:
         raise ValueError("CSA2 pipeline requires nonempty queries and positive chunks")
     if records.shape != (q.shape[0], 512) or counts.shape != q.shape[:1]:
         raise ValueError("CSA2 pipeline requires [T,512] records and [T] counts")
+    if q.shape[0] > chunk_size and vmem_out:
+        raise ValueError("CSA2 pipeline vmem_out takes one chunk")
     if q.shape[0] <= chunk_size:
         # Rows from starts[B] are padding that csa2 never attends.
         gathered_words, gathered_scales = gather_csa2_kv_sc(
@@ -272,6 +277,7 @@ def csa2_pipeline(
             compress_ratio=compress_ratio,
             bq=bq,
             stream_metadata=True,
+            vmem_out=vmem_out,
         )
         return output, gathered_words, gathered_scales
     pipeline = ChunkedAttention(

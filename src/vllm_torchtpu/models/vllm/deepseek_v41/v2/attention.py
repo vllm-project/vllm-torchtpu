@@ -634,8 +634,10 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                 f"local heads divisible by 8, got {self.n_local_heads}"
             )
         self._fused_wo_b = False
-        # TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT (``pair_output_projection``).
+        # TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT (``pair_output_projection``), and
+        # its op taking the attention output from VMEM (``_vmem_handoff``).
         self._oproj_pairs_op = None
+        self._oproj_pairs_vmem_op = None
         # TPU_DEEPSEEK_V41_QB_CHIP_SPLIT (``pair_q_projection``).
         self._qb_pairs_op = None
         # The fused Q-A/KV, Q-B and compressor kernels are TP1, 64-head kernels;
@@ -1848,6 +1850,10 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                     self.compress_ratio,
                     self.scale,
                     non_causal,
+                    # _o_proj decides the same from the same row count. The
+                    # copy into o_padded below is left to XLA to elide (same
+                    # shape); if it did not, the hand-off would cost a copy.
+                    vmem_out=self._vmem_handoff(q.shape[0]),
                 )
                 output.copy_(result)
                 return None
@@ -2149,7 +2155,22 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             "_oproj_pair_rank", self._chip_pair_rank(self.wo_a.weight), persistent=False
         )
         self._oproj_pairs_op = csa2_adapter.build_project_out_pairs()
+        self._oproj_pairs_vmem_op = csa2_adapter.build_project_out_pairs(x_in_vmem=True)
         self._stage_oproj_head()
+
+    def _vmem_handoff(self, tokens: int) -> bool:
+        """Whether CSA2 leaves this step's attention output in VMEM for the
+        paired output projection: rows it splits, with o_padded's heads
+        exactly the projected ones (no slice between the two kernels). Only
+        the tiled CSA2 path writes it there; another producer's output
+        reaches the projection through an XLA copy."""
+        # bool(): a traced row count must give a static decision, as the
+        # ops take it as a compile-time argument.
+        return bool(
+            self._oproj_pairs_vmem_op is not None
+            and 0 < tokens <= output_projection.PAIR_MAX_ROWS
+            and self.padded_heads == self.n_local_heads
+        )
 
     @staticmethod
     def _chip_pair_rank(weight: torch.Tensor) -> torch.Tensor:
@@ -2271,7 +2292,12 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         assert output.shape[1:] == (self.n_local_heads, self.head_dim)
         if self._csa2:
             if self._oproj_pairs_op is not None:
-                return self._oproj_pairs_op(
+                op = (
+                    self._oproj_pairs_vmem_op
+                    if self._vmem_handoff(output.shape[0])
+                    else self._oproj_pairs_op
+                )
+                return op(
                     output,
                     self.wo_a.weight,
                     self.wo_a.weight_scale.reshape(1, -1),

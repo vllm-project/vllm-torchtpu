@@ -299,3 +299,31 @@ def test_decode_bucket_zeroes_padding_rows(benchmark, requests):
         expected = benchmark.reference(host, range(real))
         np.testing.assert_allclose(actual[:real], expected, atol=3e-3, rtol=3e-2)
     np.testing.assert_array_equal(actual[real:], 0)
+
+
+@pytest.mark.parametrize("tokens", [16, 48, 64])
+@pytest.mark.parametrize("requests", [0, 1, 2])
+def test_decode_bucket_vmem_out_is_bitwise(benchmark, requests, tokens):
+    """``vmem_out`` moves the output, not arithmetic: its bits equal the
+    plain call's, padding rows included, up to the paired projection's
+    PAIR_MAX_ROWS (64)."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("Async MXU operations require TPU")
+    slots, real = 64, 6 * requests
+    host = benchmark.make_inputs(max(requests, 1), 6, 64)
+    for key in ("q", "main_kv", "main_kv_scale", "positions", "rope_cache"):
+        value = host[key][:real]
+        host[key] = np.concatenate(
+            (value, np.zeros((tokens - real, *value.shape[1:]), value.dtype))
+        )
+    host["main_lengths"] = np.where(np.arange(tokens) < real, 512, 0).astype(np.int32)
+    starts = np.full(slots + 1, real, np.int32)
+    starts[: requests + 1] = np.arange(requests + 1) * 6
+    metadata = np.zeros((slots, host["swa_metadata"].shape[1]), np.int32)
+    metadata[:requests] = host["swa_metadata"][:requests]
+    host.update(starts=starts, swa_metadata=metadata)
+    inputs = jax.device_put(host)
+    want = np.asarray(csa2(**inputs, bq=6).view(jnp.uint16))
+    # The consumer reads the output where it lands (VMEM).
+    got = jax.jit(lambda inputs: csa2(**inputs, bq=6, vmem_out=True) + 0)(inputs)
+    np.testing.assert_array_equal(np.asarray(got.view(jnp.uint16)), want)

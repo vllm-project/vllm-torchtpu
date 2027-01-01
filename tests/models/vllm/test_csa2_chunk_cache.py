@@ -111,7 +111,7 @@ def test_chunk_cache_reuse_and_stage_invalidation(monkeypatch, tokens):
         )
 
     def attend(query, words, scales, raw, high, starts, *args):
-        consumed.append((words, scales, starts, args[-1]))
+        consumed.append((words, scales, starts, args[-2]))
         return query * 2
 
     monkeypatch.setattr(

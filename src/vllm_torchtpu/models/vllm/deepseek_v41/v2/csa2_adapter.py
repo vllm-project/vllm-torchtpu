@@ -206,6 +206,7 @@ def _attend(
     scale: float,
     non_causal: bool,
     bq: int,
+    vmem_out: bool,
 ) -> jax.Array:
     return csa2(
         q,
@@ -222,6 +223,7 @@ def _attend(
         compress_ratio=ratio,
         scale=scale,
         bq=bq,
+        vmem_out=vmem_out,
     )
 
 
@@ -239,6 +241,7 @@ def _attend_swa(
     scale: float,
     non_causal: bool,
     bq: int,
+    vmem_out: bool,
 ) -> jax.Array:
     """Attention over the SWA window alone: the layers whose compress ratio is 0."""
     return csa2(
@@ -254,6 +257,7 @@ def _attend_swa(
         swa_bounds=bounds if non_causal else None,
         scale=scale,
         bq=bq,
+        vmem_out=vmem_out,
     )
 
 
@@ -280,6 +284,7 @@ def _gather_attend(
     scale: float,
     non_causal: bool,
     bq: int,
+    vmem_out: bool,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     records, counts = prepare_main_records(
         selected,
@@ -306,6 +311,7 @@ def _gather_attend(
         scale=scale,
         compress_ratio=ratio,
         deep_gather=envs.TPU_DEEPSEEK_V41_CSA2_DEEP_GATHER,
+        vmem_out=vmem_out,
     )
     return output, words, scales, counts
 
@@ -470,6 +476,7 @@ def _project_out_pairs(
     wa_head: jax.Array | None,
     *,
     pairs: tuple[tuple[int, int], ...],
+    x_in_vmem: bool = False,
 ) -> jax.Array:
     # One EP rank's ``_project_out``; in decode-sized steps the work is split
     # with the chip-mate ``pairs`` names for ``rank``. Every rank runs the same
@@ -478,8 +485,17 @@ def _project_out_pairs(
     sa, sb = sa.reshape(-1), sb.reshape(-1)
     if output_projection.is_pair_supported(output, wa, sa, wb, sb):
         return output_projection.fused_output_projection_pair(
-            output, wa, sa, wb, sb, rank.reshape(-1), wa_head, pairs=pairs
+            output,
+            wa,
+            sa,
+            wb,
+            sb,
+            rank.reshape(-1),
+            wa_head,
+            pairs=pairs,
+            x_in_vmem=x_in_vmem,
         )
+    # x_in_vmem only places x for the paired kernel; this path reads it anywhere.
     return _project_out(output, wa, sa, wb, sb)
 
 
@@ -592,19 +608,19 @@ def initialize_csa2_ops() -> None:
         (
             "attend",
             _attend,
-            (P(),) * 12 + (None,) * 5,
+            (P(),) * 12 + (None,) * 6,
             lambda q, *_: torch.empty_like(q),
         ),
         (
             "attend_swa",
             _attend_swa,
-            (P(),) * 9 + (None,) * 4,
+            (P(),) * 9 + (None,) * 5,
             lambda q, *_: torch.empty_like(q),
         ),
         (
             "gather_attend",
             _gather_attend,
-            (P(),) * 16 + (None,) * 6,
+            (P(),) * 16 + (None,) * 7,
             _fake_gather_attend,
         ),
         (
@@ -767,7 +783,11 @@ def attention(
     ratio: int,
     scale: float,
     non_causal: bool,
+    vmem_out: bool = False,
 ) -> torch.Tensor:
+    """CSA2 attention of q. ``vmem_out`` leaves the result in VMEM, for the
+    paired output projection's op that takes it there
+    (``build_project_out_pairs(x_in_vmem=True)``); decode-sized q only."""
     from . import attention_kernels
 
     if not q.shape[0]:
@@ -788,6 +808,7 @@ def attention(
             scale,
             non_causal,
             bq,
+            vmem_out,
         )
     if pages is None:
         # Already physical records: a single synthetic sequence preserves IDs.
@@ -830,6 +851,7 @@ def attention(
             scale,
             non_causal,
             bq,
+            vmem_out,
         )
         if cache is not None:
             cache.put(main, records, layout, (words, scales), valid_counts=counts)
@@ -854,6 +876,7 @@ def attention(
         scale,
         non_causal,
         bq,
+        vmem_out,
     )
 
 
@@ -905,14 +928,16 @@ def chip_pair_ids() -> tuple[int, int]:
 # One op for every layer and token bucket; never evicted, or a rebuilt op
 # would re-register the same op name while serving.
 @functools.cache
-def build_project_out_pairs():
+def build_project_out_pairs(x_in_vmem: bool = False):
     """Torch op ``(output, wa, sa [1, n], wb, sb [1, n], rank [1, 1], wa_head)
     -> project_out(output, wa, sa, wb, sb)``, with each chip's two ranks
     splitting the work in decode steps (TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT).
     ``rank`` is the rank's EP mesh index; ``wa_head`` is its half's first
     wo_a groups (``output_projection.pair_head_columns``), which the split
-    kernel reads from VMEM. Every EP rank calls it in the same order. Build it
-    outside a trace: it builds the EP mesh."""
+    kernel reads from VMEM. With ``x_in_vmem`` the op takes ``output`` from
+    VMEM (``attention(vmem_out=True)``); only for rows the split kernel
+    takes (``output_projection.is_pair_supported``). Every EP rank calls it
+    in the same order. Build it outside a trace: it builds the EP mesh."""
     from jax.sharding import PartitionSpec as P
     from torch_tpu._internal.pallas import jax_op
 
@@ -935,7 +960,7 @@ def build_project_out_pairs():
         wa_head: jax.Array,
     ) -> jax.Array:
         return jax.shard_map(
-            functools.partial(_project_out_pairs, pairs=pairs),
+            functools.partial(_project_out_pairs, pairs=pairs, x_in_vmem=x_in_vmem),
             mesh=mesh,
             in_specs=specs,
             out_specs=rows,
@@ -943,7 +968,7 @@ def build_project_out_pairs():
         )(output, wa, sa, wb, sb, rank, wa_head)
 
     op = jax_op(
-        "pallas::dsv41v2_csa2_project_out_pairs",
+        "pallas::dsv41v2_csa2_project_out_pairs" + ("_vmem" if x_in_vmem else ""),
         project,
         mesh=mesh,
         input_partition_specs=specs,
