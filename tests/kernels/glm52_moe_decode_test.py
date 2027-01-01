@@ -294,9 +294,8 @@ def test_decode_buckets_and_nan_padding_mask(tokens_per_rank):
     compiled = fused_fn.lower(x_in, g_in, sp_arr).compile()
     hlo_text = compiled.as_text()
     assert "reduce-scatter(" not in hlo_text
-    assert "all-gather(" not in hlo_text
     assert "multiply_add_fusion" not in hlo_text
-    assert "tp2_shared-tp2_out" in hlo_text
+    assert "tp2_shared" in hlo_text
     assert "pad.topk_weights_hbm" not in hlo_text
     assert "pad.topk_ids_hbm" not in hlo_text
 

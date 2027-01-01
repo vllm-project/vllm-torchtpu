@@ -129,7 +129,7 @@ def decode(
 
     rows, weights, ids, tp2_info = prepare_tp2(x, logits, rank, bias)
     block_config = _decode_block_config(layout.local_rows)
-    return fused_ep_moe_v2(
+    out = fused_ep_moe_v2(
         mesh,
         rows,
         w13,
@@ -147,5 +147,10 @@ def decode(
         shared_partial=shared_partial,
         routed_output_scale=routed_output_scale,
         tp2_peer_info=tp2_info,
-        tp2_gather_output=True,
     )
+
+    @jax.shard_map(mesh=mesh, in_specs=shard, out_specs=shard, check_vma=False)
+    def restore(local):
+        return layout.restore(local.reshape(layout.local_rows, x.shape[-1]), axis)
+
+    return restore(out)

@@ -88,9 +88,10 @@ def pallas_dcp_q_gather_w2(
 
     Eliminates ``concat([d_nope, d_pe]) -> all_gather -> slice`` padding and
     HBM re-tiling copies while keeping small-M query inputs resident in VMEM
-    (avoiding VMEM-to-HBM spills before the kernel). Pushes ``qn`` and ``qp``
-    straight from VMEM into each rank's head slice of the two HBM output
-    buffers in one barrier + async DMA wave.
+    (avoiding VMEM-to-HBM spills before the kernel). Pre-allocates aliased
+    HBM output buffers via ``input_output_aliases`` so XLA MSA keeps both
+    outputs directly in HBM (zero trailing VMEM-to-HBM ``copy-done`` spills
+    and zero VMEM pressure on surrounding attention ops).
     """
     import jax
     import jax.numpy as jnp
@@ -104,11 +105,16 @@ def pallas_dcp_q_gather_w2(
     def _kern(
         qn_vmem,
         qp_vmem,
+        _on_in_hbm,
+        _op_in_hbm,
         on_hbm,
         op_hbm,
-        send_sem,
-        recv_sem,
-        loc_sem,
+        send_sem_n,
+        recv_sem_n,
+        send_sem_p,
+        recv_sem_p,
+        loc_sem_n,
+        loc_sem_p,
         bar_sem,
     ):
         me = lax.axis_index(axis_name)
@@ -117,23 +123,23 @@ def pallas_dcp_q_gather_w2(
         pl.semaphore_signal(bar_sem, device_id={axis_name: peer})
         pl.semaphore_wait(bar_sem, 1)
         c_loc_n = pltpu.make_async_copy(
-            qn_vmem, on_hbm.at[:, pl.ds(my_off, h_local), :], loc_sem
+            qn_vmem, on_hbm.at[:, pl.ds(my_off, h_local), :], loc_sem_n
         )
         c_loc_p = pltpu.make_async_copy(
-            qp_vmem, op_hbm.at[:, pl.ds(my_off, h_local), :], loc_sem
+            qp_vmem, op_hbm.at[:, pl.ds(my_off, h_local), :], loc_sem_p
         )
         c_rem_n = pltpu.make_async_remote_copy(
             qn_vmem,
             on_hbm.at[:, pl.ds(my_off, h_local), :],
-            send_sem=send_sem,
-            recv_sem=recv_sem,
+            send_sem=send_sem_n,
+            recv_sem=recv_sem_n,
             device_id={axis_name: peer},
         )
         c_rem_p = pltpu.make_async_remote_copy(
             qp_vmem,
             op_hbm.at[:, pl.ds(my_off, h_local), :],
-            send_sem=send_sem,
-            recv_sem=recv_sem,
+            send_sem=send_sem_p,
+            recv_sem=recv_sem_p,
             device_id={axis_name: peer},
         )
         c_loc_n.start()
@@ -147,6 +153,12 @@ def pallas_dcp_q_gather_w2(
 
     vmem_spec = pl.BlockSpec(memory_space=pltpu.MemorySpace.VMEM)
     hbm_spec = pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)
+    on_buf = pltpu.with_memory_space_constraint(
+        pl.empty((t, h_local * 2, d_nope), qn.dtype), pltpu.HBM
+    )
+    op_buf = pltpu.with_memory_space_constraint(
+        pl.empty((t, h_local * 2, d_pe), qp.dtype), pltpu.HBM
+    )
     return pl.pallas_call(
         _kern,
         out_shape=[
@@ -155,18 +167,22 @@ def pallas_dcp_q_gather_w2(
         ],
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=0,
-            in_specs=[vmem_spec, vmem_spec],
+            in_specs=[vmem_spec, vmem_spec, hbm_spec, hbm_spec],
             out_specs=[hbm_spec, hbm_spec],
             scratch_shapes=[
+                pltpu.SemaphoreType.DMA,
+                pltpu.SemaphoreType.DMA,
+                pltpu.SemaphoreType.DMA,
                 pltpu.SemaphoreType.DMA,
                 pltpu.SemaphoreType.DMA,
                 pltpu.SemaphoreType.DMA,
                 pltpu.SemaphoreType.BARRIER,
             ],
         ),
+        input_output_aliases={2: 0, 3: 1},
         compiler_params=pltpu.CompilerParams(
             collective_id=0,
             allow_collective_id_without_custom_barrier=True,
         ),
         name=f"pallas_dcp_q_gather_w2_t{t}_h{h_local}",
-    )(qn, qp)
+    )(qn, qp, on_buf, op_buf)
