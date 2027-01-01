@@ -19,9 +19,11 @@ it still refuses. None of this needs a TPU: the refusals are decided before any
 op is built, and the one path that does build stops at `_build_op`.
 """
 
+import contextlib
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import jax.experimental.pallas.tpu as pltpu
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -43,7 +45,6 @@ _STUB_EP = 2
 _MESH_ORDER_ARG = 4
 _SHARDED_PLAN_ARG = 5
 _WEIGHT_FORMAT_ARG = 6
-_UNSET = object()
 
 
 def _layer(experts=4, hidden=8, inter=16, **overrides):
@@ -82,7 +83,7 @@ def _prebuild(
     smem_bytes=1024 * 1024,
     ep_order=None,
     replica_groups=((0,), (1,)),
-    tpu_info=_UNSET,
+    tpu_info=None,
     build_op=None,
     **kwargs,
 ):
@@ -95,11 +96,11 @@ def _prebuild(
     """
     mesh = SimpleNamespace(shape={bridge.EP_AXIS_NAME: _STUB_EP}) if has_mesh else None
     build_op = build_op or (lambda *_args, **_kwargs: "op")
-    if tpu_info is _UNSET:
-        tpu_info = SimpleNamespace(
-            smem_capacity_bytes=smem_bytes,
-            get_sublane_tiling=lambda _dt: bridge.U32_SUBLANE_TILE,
-        )
+    tpu_info_patch = (
+        patch.object(bridge, "tpu_info_or_none", return_value=tpu_info)
+        if tpu_info is not None
+        else contextlib.nullcontext()
+    )
     with (
         patch.object(bridge, "build_ep_mesh", return_value=mesh),
         patch.object(bridge, "ep_mesh_index", return_value=0),
@@ -107,12 +108,18 @@ def _prebuild(
         patch.object(bridge, "ep_token_replica_groups", return_value=replica_groups),
         patch.object(bridge, "_max_node_tokens", return_value=node_tokens),
         patch.object(bridge, "_smem_capacity_bytes", return_value=smem_bytes),
-        patch.object(bridge, "tpu_info_or_none", return_value=tpu_info),
+        tpu_info_patch,
         patch.object(bridge, "_build_op", side_effect=build_op),
     ):
         defaults = dict(topk=2, renormalize=True, activation="silu")
         defaults.update(kwargs)
         return bridge.prebuild_fused_moe_ep(layer, **defaults)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_tpu_info(monkeypatch):
+    """Keep host chip queries out of CPU admission tests across the module."""
+    monkeypatch.setattr(bridge, "tpu_info_or_none", lambda: None)
 
 
 @pytest.fixture(autouse=True)
@@ -142,14 +149,10 @@ def test_arms_on_a_supported_layer():
 def test_refuses_chip_with_non_matching_sublanes():
     fp8_layer = _layer()
     fp4_layer = _fp4_layer()
-    matching_info = SimpleNamespace(
-        smem_capacity_bytes=1024 * 1024,
-        get_sublane_tiling=lambda _dt: bridge.U32_SUBLANE_TILE,
-    )
-    mismatch_info = SimpleNamespace(
-        smem_capacity_bytes=1024 * 1024,
-        get_sublane_tiling=lambda _dt: 16,
-    )
+    matching_info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    mismatch_info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_8T, 1)
+    assert matching_info.get_sublane_tiling(jnp.uint32) == bridge.U32_SUBLANE_TILE
+    assert mismatch_info.get_sublane_tiling(jnp.uint32) == 16
 
     assert (
         _prebuild(fp4_layer, weight_format="fp4", rhs_qb=512, tpu_info=matching_info)
