@@ -101,7 +101,7 @@ Off by default. When on, the engine builds two Pallas kernels over ICI on the ex
 
 All need a MoE model on more than one rank (the platform refuses the option on a dense model or a single rank at startup), 2-D bf16 blocks whose width is a whole number of 128-lane tiles (on each core, for the all-reduces), and steps compiled inside the token-bucket warmup; a graph compiled outside it (the MTP drafter's) keeps XLA's collectives. On any other layout, for example `DP>1` with TP groups that span more than one chip, the option changes nothing. The row caps are the largest timed sizes at which the kernels beat XLA on one TPU v7x host: 128 rows for the all-reduce (on its 8 cores, at hidden 4096) and 40 rows per engine for the reduce-scatter.
 
-The all-reduce picks a form from the block's size:
+The all-reduce over the expert-parallel mesh picks a form from the block's size, as in the table below. The TP-pair all-reduce does not: it always takes the one-shot form, at every block size up to its 128-row cap.
 
 | Form | Blocks | Exchange |
 | :--- | :--- | :--- |
