@@ -38,10 +38,22 @@ from vllm_torchtpu.models.minimax_m3.kernels import (  # noqa: E402
 )
 
 N, G, HG, D, TOPK, PAGE = 8, 4, 16, 128, 16, 128
-TPU = jax.devices()[0].platform == "tpu"
-needs_8_tpu = pytest.mark.skipif(
-    not TPU or len(jax.devices()) < N, reason="needs the 8 TensorCores of a tpu7x 2x2x1"
-)
+
+
+def _is_tpu() -> bool:
+    return jax.devices()[0].platform == "tpu"
+
+
+@pytest.fixture
+def _require_8_tpu():
+    if not _is_tpu() or len(jax.devices()) < N:
+        pytest.skip("needs the 8 TensorCores of a tpu7x 2x2x1")
+
+
+def needs_8_tpu(fn):
+    return pytest.mark.multichip(
+        pytest.mark.tpu_test(pytest.mark.usefixtures("_require_8_tpu")(fn))
+    )
 ROWS = 512  # page keys a request row
 
 
@@ -104,7 +116,7 @@ def served(monkeypatch):
 def _attend(q, sel, local, limit, table, kv, sc, **kw):
     return msa_attention_lse.msa_sparse_attention_lse_heads(
         q, kv, sel, local, limit, table, sm_scale=D**-0.5, block_q=8, scale_cache=sc,
-        interpret=not TPU, head_major=True, pages_per_step=16,
+        interpret=not _is_tpu(), head_major=True, pages_per_step=16,
         step_widths=msa_dcp.DECODE_PAIR_STEP_WIDTHS, **kw,
     )  # fmt: skip
 
@@ -129,7 +141,7 @@ def _run(args, send, defer=False, send_first=False, early=False, stage=False,
         ins = (sel[0], local[0], limit[0], table[0], kv[0], sc[0])
         if not send:
             out, lse = _attend(q, *ins)
-            y = msa_dcp_merge_rh._call_direct(G * HG, tokens, D, "x", not TPU)(
+            y = msa_dcp_merge_rh._call_direct(G * HG, tokens, D, "x", not _is_tpu())(
                 rank, out, lse[:, :tokens], hadamard
             )
             return y[None]
@@ -153,7 +165,7 @@ def _run(args, send, defer=False, send_first=False, early=False, stage=False,
             rank[0],
             num_kv_heads=G,
             pairs=send == "pairs",
-            interpret=not TPU,
+            interpret=not _is_tpu(),
             late=(*late_sem, part) if spec.late else None,
         )
         return y.reshape(tokens, -1)[None]

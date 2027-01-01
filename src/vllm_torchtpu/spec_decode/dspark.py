@@ -37,12 +37,14 @@ ratio test / block verification against it (`take_draft_probs`).
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping, Sequence
 from typing import NamedTuple, Protocol, runtime_checkable
 
 import torch
 from vllm.config import VllmConfig
 
 import vllm_torchtpu.envs as envs
+from vllm_torchtpu.distributed import pallas_all_reduce
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.utils import DraftChunkInputs
@@ -88,6 +90,7 @@ class DSparkProposer(DFlashProposer):
         self._draft_q: list[tuple[torch.Tensor, int, list[str]]] = []
         self._draft_rng_step = 0
         self._warmed_q_shapes: set[tuple[int, int, int]] = set()
+        self._dummy_q_logits: torch.Tensor | None = None
         if (
             spec.draft_sample_method not in ("greedy", "probabilistic")
             or spec.enable_adaptive_verification
@@ -274,25 +277,85 @@ class DSparkProposer(DFlashProposer):
             "rng_counter": torch.tensor(1, dtype=torch.int32).to(device),
         }
 
+    def _dummy_placeholder_q_logits(self) -> torch.Tensor | None:
+        """Cached zero bf16 q logits sized to the smallest draft bucket
+        (``reqs = 1``, always warmed by ``precompile_draft_probs``) for
+        cold-start steps whose verified drafts are all ``-1`` placeholders
+        (e.g., PD decode admission before the first proposal)."""
+        if self.draft_model is None:
+            return None
+        block = self.block_size
+        steps = block - (0 if self.sample_from_anchor else 1)
+        q_rows = self._get_padded_len(block) // block * steps
+        if q_rows <= 0:
+            return None
+        cols = (
+            int(self.draft_model.lm_head.num_embeddings_per_partition)
+            if self._vocab_parallel_markov
+            else int(self.draft_model.lm_head.org_vocab_size)
+        )
+        cached = self._dummy_q_logits
+        if cached is not None and tuple(cached.shape) == (q_rows, cols):
+            return cached
+        cached = torch.zeros((q_rows, cols), dtype=torch.bfloat16).to(
+            self.runner.device
+        )
+        self._dummy_q_logits = cached
+        return cached
+
     def take_draft_probs(
         self,
         req_ids: list[str],
         draft_lengths: list[int],
         num_rows: int,
         split_tp: int = 0,
+        scheduled_spec_decode_tokens: Mapping[str, Sequence[int]] | None = None,
     ) -> torch.Tensor | None:
         """q for the draft rows the verifier sees, request-major
         (``draft_lengths`` per request in ``req_ids`` order, padded to
         ``num_rows``), from the last proposal. None when not probabilistic or
-        a request's q is missing; the verifier then treats the drafts as
-        one-hot, which is still exact for the target distribution.
+        a request with real (non-placeholder) drafts has no stored q; the
+        verifier then treats the drafts as one-hot, which is still exact for
+        the target distribution.
+
+        Requests carrying only ``-1`` placeholder drafts (e.g., newly admitted
+        PD decode requests) never read ``q`` in rejection sampling, so their
+        rows alias row 0 to preserve every active request's ``q`` and keep the
+        warmed verify program signature.
 
         With q on the vocab shards: ``split_tp`` > 0 (the verify rows are
         split over the TP ranks) returns this rank's row block ``[num_rows /
         split_tp, V]`` through one all-to-all; else the full rows through an
         all-gather of the selected shard rows."""
-        if not self.probabilistic or not self._draft_q:
+        if not self.probabilistic:
             return None
+        if self._vocab_parallel_markov and not self._keep_q:
+            return None
+        if not self._draft_q:
+            # Cold-start PD admission: no prior proposal exists yet, and every
+            # verified request carries only -1 placeholder drafts. Run the
+            # warmed q gather/a2a on a zero dummy tensor so verify keeps its
+            # warmed draft_probs signature without recompiling.
+            verified = [
+                (rid, n) for rid, n in zip(req_ids, draft_lengths) if n > 0
+            ]
+            if not verified or sum(n for _, n in verified) > num_rows:
+                return None
+            if not all(
+                _is_placeholder_draft(scheduled_spec_decode_tokens, rid, n)
+                for rid, n in verified
+            ):
+                return None
+            q_all = self._dummy_placeholder_q_logits()
+            if q_all is None:
+                return None
+            index = torch.zeros(num_rows, dtype=torch.int32).to(q_all.device)
+            if not self._vocab_parallel_markov:
+                return _draft_probs_from_logits(q_all, index)
+            vocab = int(self.draft_model.lm_head.org_vocab_size)
+            if split_tp > 0:
+                return _draft_probs_rows_a2a(q_all, index, split_tp, vocab)
+            return _draft_probs_rows_gathered(q_all, index, vocab)
         # q chunks are [rows, steps, V]; a request maps to its chunk row only
         # when that row exists (a draft bucket can hold fewer rows than the
         # chunk's requests) and it verifies at most `steps` drafts.
@@ -308,13 +371,16 @@ class DSparkProposer(DFlashProposer):
             if n == 0:
                 continue
             row = where.get(rid)
-            if row is None or n > steps:
+            if row is not None and n <= steps:
+                idx.extend(row * steps + g for g in range(n))
+            elif _is_placeholder_draft(scheduled_spec_decode_tokens, rid, n):
+                idx.extend([0] * n)
+            else:
                 logger.warning_once(
                     "DSpark probabilistic: no draft q for a verified request; "
                     "verifying that step's drafts as one-hot."
                 )
                 return None
-            idx.extend(row * steps + g for g in range(n))
         if len(idx) > num_rows:
             return None
         idx.extend([0] * (num_rows - len(idx)))
@@ -336,6 +402,16 @@ class DSparkProposer(DFlashProposer):
             return _draft_probs_rows_a2a(q_all, index, split_tp, vocab)
         return _draft_probs_rows_gathered(q_all, index, vocab)
 
+    def _chunk_req_caps(self) -> tuple[int, int]:
+        """Per-chunk request caps ``(cap_max, cap_most)`` matching
+        `TPUModelRunner._count_input_chunks`. When ``most_model_len`` is off,
+        both caps equal ``_max_chunk_reqs()``."""
+        cap_most = max(self._max_chunk_reqs(), 1)
+        cap_max_raw = self.runner.num_reqs_max_model_len
+        if isinstance(cap_max_raw, int) and 0 < cap_max_raw < cap_most:
+            return (cap_max_raw, cap_most)
+        return (cap_most, cap_most)
+
     def precompile_draft_probs(
         self,
         num_rows: int,
@@ -345,10 +421,11 @@ class DSparkProposer(DFlashProposer):
     ) -> int:
         """Warm `take_draft_probs`'s gather/all-to-all + softmax for a verify
         bucket of ``num_rows`` global rows whose step drafts
-        ``min_reqs``..``max_reqs`` requests in one chunk: one program per draft
-        bucket those request counts pad to (q holds that bucket's rows). Covers
-        both gathered-logits and vocab-parallel-q (`_keep_q`) modes. Returns
-        how many programs it warmed."""
+        ``min_reqs``..``max_reqs`` requests across one or more draft chunks
+        (`_chunk_req_caps`): one program per reachable total padded q row count.
+        Covers single-cap and dual-cap (`most_model_len`) chunking as well as
+        gathered-logits and vocab-parallel-q (`_keep_q`) modes. Returns how
+        many programs it warmed."""
         if not self.probabilistic or self.draft_model is None:
             return 0
         if self._vocab_parallel_markov and not self._keep_q:
@@ -358,26 +435,44 @@ class DSparkProposer(DFlashProposer):
         steps = block - (0 if self.sample_from_anchor else 1)
         vocab = int(self.draft_model.lm_head.org_vocab_size)
         device = self.runner.device
-        top = min(max_reqs, self._max_chunk_reqs())
+        cap_max, cap_most = self._chunk_req_caps()
+
+        def _q_rows_for(n: int) -> int:
+            return self._get_padded_len(n * block) // block * steps
+
+        q_max = _q_rows_for(cap_max)
+        q_most = _q_rows_for(cap_most)
         mode_key = split_tp if self._vocab_parallel_markov else -1
         count = 0
-        for reqs in range(max(min_reqs, 1), top + 1):
-            q_rows = self._get_padded_len(reqs * block) // block * steps
-            if (q_rows, num_rows, mode_key) in warmed:
-                continue
-            warmed.add((q_rows, num_rows, mode_key))
-            index = torch.zeros(num_rows, dtype=torch.int32).to(device)
-            if not self._vocab_parallel_markov:
-                q = torch.zeros((q_rows, vocab), dtype=torch.bfloat16).to(device)
-                synchronize_tensors(_draft_probs_from_logits(q, index))
-            else:
-                width = int(self.draft_model.lm_head.num_embeddings_per_partition)
-                q = torch.zeros((q_rows, width), dtype=torch.bfloat16).to(device)
-                if split_tp > 0:
-                    synchronize_tensors(_draft_probs_rows_a2a(q, index, split_tp, vocab))
+        for reqs in range(max(min_reqs, 1), max_reqs + 1):
+            max_n_max = (reqs // cap_max) if cap_max < cap_most else 0
+            for n_max in range(max_n_max + 1):
+                rest = reqs - n_max * cap_max
+                n_most, rem = divmod(rest, cap_most)
+                q_rows = (
+                    n_max * q_max
+                    + n_most * q_most
+                    + (_q_rows_for(rem) if rem else 0)
+                )
+                if (q_rows, num_rows, mode_key) in warmed:
+                    continue
+                warmed.add((q_rows, num_rows, mode_key))
+                index = torch.zeros(num_rows, dtype=torch.int32).to(device)
+                if not self._vocab_parallel_markov:
+                    q = torch.zeros((q_rows, vocab), dtype=torch.bfloat16).to(device)
+                    synchronize_tensors(_draft_probs_from_logits(q, index))
                 else:
-                    synchronize_tensors(_draft_probs_rows_gathered(q, index, vocab))
-            count += 1
+                    width = int(self.draft_model.lm_head.num_embeddings_per_partition)
+                    q = torch.zeros((q_rows, width), dtype=torch.bfloat16).to(device)
+                    if split_tp > 0:
+                        synchronize_tensors(
+                            _draft_probs_rows_a2a(q, index, split_tp, vocab)
+                        )
+                    else:
+                        synchronize_tensors(
+                            _draft_probs_rows_gathered(q, index, vocab)
+                        )
+                count += 1
         return count
 
     def _observe_draft_aux(
@@ -425,7 +520,13 @@ class DSparkProposer(DFlashProposer):
         num_reqs = num_tokens // block_size
         anchors = input_ids[: num_reqs * block_size].view(num_reqs, block_size)[:, 0]
         mask = torch.full_like(anchors[:1], self.mask_token_id)
-        looked_up = self.draft_model.model.embed_input_ids(torch.cat([anchors, mask]))
+        prev_scope = pallas_all_reduce.enter_draft_scope()
+        try:
+            looked_up = self.draft_model.model.embed_input_ids(
+                torch.cat([anchors, mask])
+            )
+        finally:
+            pallas_all_reduce.exit_draft_scope(prev_scope)
         mask_embed = looked_up[num_reqs:]
         slot = torch.arange(block_size, device=input_ids.device).view(1, block_size, 1)
         blocks = torch.where(
@@ -724,6 +825,19 @@ def _probabilistic_markov_shard(
         prev = step
     q = torch.stack(q_shards, dim=1) if keep_q else None
     return torch.stack(drafts, dim=1), q
+
+
+def _is_placeholder_draft(
+    scheduled_spec_decode_tokens: Mapping[str, Sequence[int]] | None,
+    rid: str,
+    n: int,
+) -> bool:
+    """Whether all ``n`` scheduled draft slots for ``rid`` are ``-1``
+    placeholders (e.g., a newly admitted PD decode request)."""
+    if not scheduled_spec_decode_tokens:
+        return False
+    toks = scheduled_spec_decode_tokens.get(rid)
+    return toks is not None and len(toks) >= n and all(t < 0 for t in toks[:n])
 
 
 @torch.compile(backend="tpu", fullgraph=True, dynamic=False)

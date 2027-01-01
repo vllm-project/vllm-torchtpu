@@ -83,7 +83,10 @@ def _scoped_heads(monkeypatch, hs, w, logits_indices, target, bonus, fault=None)
             )
             outs.append(
                 head(
-                    types.SimpleNamespace(model=model),
+                    types.SimpleNamespace(
+                        model=model,
+                        _fused_logit_rows_all_to_all=lambda *a, **kw: None,
+                    ),
                     hs,
                     logits_indices,
                     target,
@@ -157,7 +160,10 @@ def test_head_traces_fullgraph_with_the_armed_gather(monkeypatch):
         _body(TPUModelRunner.compute_verify_logit_rows), backend=capture, fullgraph=True
     )
     head(
-        types.SimpleNamespace(model=model),
+        types.SimpleNamespace(
+            model=model,
+            _fused_logit_rows_all_to_all=lambda *a, **kw: None,
+        ),
         torch.randn(32, 64),
         torch.arange(32, dtype=torch.int32),
         target,

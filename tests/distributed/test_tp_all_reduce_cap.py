@@ -238,7 +238,11 @@ def test_sp_ag_qkv_arms_without_sp_qrs(monkeypatch):
     class _FakeAttn(attn_mod.MiniMaxM3SparseAttention):
         def __init__(self):
             torch.nn.Module.__init__(self)
+            self.num_heads = 4
+            self.num_kv_heads = 1
+            self.head_dim = 128
             self.q_size = 512
+            self.q_norm = types.SimpleNamespace(variance_epsilon=1e-6)
             self.qkv_proj = types.SimpleNamespace(
                 quant_method=quant.MiniMaxM3Mxfp8LinearMethod(True),
                 weight=torch.empty((6144, 1024), dtype=torch.float8_e4m3fn),
@@ -250,6 +254,7 @@ def test_sp_ag_qkv_arms_without_sp_qrs(monkeypatch):
     )
     monkeypatch.setattr(sp_ag_qkv, "get_tp_group", lambda: fake_tp)
     monkeypatch.setattr(sp_ag_qkv, "_OPS", {})
+    monkeypatch.setattr(sp_ag_qkv, "_NORM_OPS", {})
     monkeypatch.setattr(sp_ag_qkv.sp_o_proj, "local_weight", lambda lin: lin.weight)
     monkeypatch.setenv("TPU_MINIMAX_M3_SP_AG_QKV_MIN_TOKENS", "3072")
     monkeypatch.setenv("TPU_MINIMAX_M3_SP_E4M3_QKV", "1")
@@ -259,9 +264,11 @@ def test_sp_ag_qkv_arms_without_sp_qrs(monkeypatch):
     monkeypatch.setattr(
         sp_ag_qkv,
         "_make_op",
-        lambda mesh, widths, tab: built_tabs.append((widths, tab)) or object(),
+        lambda mesh, widths, tab, norm=None: built_tabs.append((widths, tab))
+        or object(),
     )
     monkeypatch.setattr(sp_ag_qkv, "_selftest", lambda *a, **kw: 0.0)
+    monkeypatch.setattr(sp_ag_qkv, "_selftest_kv_norm", lambda *a, **kw: True)
     monkeypatch.setattr(
         torch.distributed,
         "all_gather_object",
@@ -280,11 +287,12 @@ def test_sp_ag_qkv_arms_without_sp_qrs(monkeypatch):
     )
     monkeypatch.setattr(par, "armed_for", lambda ranks: armed)
     assert sp_ag_qkv.arm(model) == 1
-    assert len(built_tabs) == 2
+    assert len(built_tabs) == 3
     assert all(tab.shape == (6, 8) for _, tab in built_tabs)
 
     # Not rank-ordered -> refuses to arm.
     monkeypatch.setattr(sp_ag_qkv, "_OPS", {})
+    monkeypatch.setattr(sp_ag_qkv, "_NORM_OPS", {})
     armed_unordered = par._Armed(
         ranks=tuple(range(8)),
         op=None,

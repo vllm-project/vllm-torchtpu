@@ -89,6 +89,7 @@ def test_take_draft_probs_maps_rows_by_request(monkeypatch):
     q_chunk = torch.randn(3, K, V).to(torch.bfloat16)  # 3 bucketed rows
     stub = SimpleNamespace(
         probabilistic=True,
+        _vocab_parallel_markov=False,
         speculative_config=SimpleNamespace(num_speculative_tokens=K),
         _draft_q=[(q_chunk, 0, ["a", "b"])],
     )
@@ -231,6 +232,7 @@ def test_take_draft_probs_warmup_shapes_stay_in_range(
     req_ids = [f"r{i}" for i in range(num_reqs)]
     stub = SimpleNamespace(
         probabilistic=True,
+        _vocab_parallel_markov=False,
         speculative_config=SimpleNamespace(num_speculative_tokens=K),
         _draft_q=[(torch.randn(bucket_rows, K, V).to(torch.bfloat16), 0, req_ids)],
     )

@@ -6082,6 +6082,11 @@ class TPUModelRunner(GPUModelRunner):
                 ),
                 target_argmax=target_argmax,
             )
+        sched_spec = (
+            scheduler_output.scheduled_spec_decode_tokens
+            if scheduler_output is not None
+            else None
+        )
         if md.row_scoped_bonus_logits is not None:
             # `_verify_row_scoped` chose this path before the LM head.
             assert grammar_output is None and not all_greedy
@@ -6099,6 +6104,7 @@ class TPUModelRunner(GPUModelRunner):
                 cur_start_idx,
                 cur_end_idx,
                 split,
+                scheduled_spec_decode_tokens=sched_spec,
             )
         req_temperatures = req_top_k = req_top_p = None
         topk_candidates = 0
@@ -6161,6 +6167,7 @@ class TPUModelRunner(GPUModelRunner):
                     grammar_output,
                     cur_start_idx,
                     cur_end_idx,
+                    scheduled_spec_decode_tokens=sched_spec,
                 )
             else:
                 req_temperatures, req_top_k, req_top_p = (
@@ -6222,8 +6229,20 @@ class TPUModelRunner(GPUModelRunner):
         apply_top_k = self._sampler_applies_top_k()
         if envs.TPU_SPEC_PRECOMPILE_SAMPLER_VARIANTS:
             self._note_sampler_variant(topk_candidates, apply_topk_topp, apply_top_k)
+        unkeyed_split = (
+            self.rejection_sampler.row_split_for(
+                md.draft_token_ids.shape[0], target_logits.shape[-1], True
+            )
+            if isinstance(self.drafter, DSparkProposer) and self.drafter.probabilistic
+            else None
+        )
         draft_probs, draft_probs_split = self._verify_draft_probs(
-            md, target_logits, cur_start_idx, cur_end_idx
+            md,
+            target_logits,
+            cur_start_idx,
+            cur_end_idx,
+            split_tp=int(unkeyed_split[1]) if unkeyed_split else 0,
+            scheduled_spec_decode_tokens=sched_spec,
         )
         return self.rejection_sampler(
             draft_token_ids=md.draft_token_ids,
@@ -6252,37 +6271,30 @@ class TPUModelRunner(GPUModelRunner):
         target_logits: torch.Tensor,
         cur_start_idx: int,
         cur_end_idx: int,
-        row_split: tuple[torch.Tensor, int] | None = None,
+        split_tp: int = 0,
+        scheduled_spec_decode_tokens: Mapping[str, Sequence[int]] | None = None,
     ) -> tuple[torch.Tensor | None, bool]:
         """q of a probabilistic drafter for this chunk's draft rows and
         whether it holds only this rank's row block: shaped like the global
         verify rows ``[global_rows, vocab]``, or this rank's row block when q
-        comes from the vocab shards and verify splits the rows over TP ranks.
-        ``row_split`` carries the already-chosen TP row split when
-        ``target_logits`` is row-scoped (only ``global_rows // tp`` rows).
-        Returns (None, False) for greedy drafting (one-hot q)."""
+        comes from the vocab shards and the caller splits the verify rows over
+        ``split_tp`` TP ranks (``0`` = unsplit). Returns ``(None, False)`` for
+        greedy drafting (one-hot q)."""
         if not (
             isinstance(self.drafter, DSparkProposer) and self.drafter.probabilistic
         ):
             return None, False
         assert md.draft_token_ids is not None
-        assert self.rejection_sampler is not None
         num_reqs = cur_end_idx - cur_start_idx
         global_rows = md.draft_token_ids.shape[0]
         vocab = target_logits.shape[-1]
-        split_tp = 0
-        if self.drafter._vocab_parallel_markov:
-            split = (
-                row_split
-                if row_split is not None
-                else self.rejection_sampler.row_split_for(global_rows, vocab, True)
-            )
-            split_tp = int(split[1]) if split else 0
+        effective_split_tp = split_tp if self.drafter._vocab_parallel_markov else 0
         q = self.drafter.take_draft_probs(
             list(self.input_batch.req_ids[cur_start_idx:cur_end_idx]),
             [int(n) for n in md.draft_lengths_cpu[:num_reqs]],
             global_rows,
-            split_tp,
+            effective_split_tp,
+            scheduled_spec_decode_tokens=scheduled_spec_decode_tokens,
         )
         if q is None:
             return None, False
@@ -6290,7 +6302,7 @@ class TPUModelRunner(GPUModelRunner):
             q = torch.nn.functional.pad(q, (0, vocab - q.shape[-1]))
         elif q.shape[-1] > vocab:
             q = q[:, :vocab]
-        return q, split_tp > 0
+        return q, effective_split_tp > 0
 
     def _keyed_real_verify(self) -> bool:
         """TPU_SAMPLER_KEYED_RNG on a non-greedy verify (standard, synthetic,
@@ -6306,6 +6318,7 @@ class TPUModelRunner(GPUModelRunner):
         cur_start_idx: int,
         cur_end_idx: int,
         row_split: tuple[torch.Tensor, int] | None = None,
+        scheduled_spec_decode_tokens: Mapping[str, Sequence[int]] | None = None,
     ) -> torch.Tensor:
         """The non-greedy verify's bonus sample + rejection sampling as one
         program on keyed in-graph uniforms (`random_rejection_sample_keyed`):
@@ -6334,13 +6347,14 @@ class TPUModelRunner(GPUModelRunner):
             if row_split is None
             else (*row_split, True)
         )
-        effective_split = (
-            row_split
-            if row_split is not None
-            else (split_args if split_args else None)
-        )
+        split_tp = int(split_args[1]) if split_args else 0
         draft_probs, draft_probs_split = self._verify_draft_probs(
-            md, target_logits, cur_start_idx, cur_end_idx, row_split=effective_split
+            md,
+            target_logits,
+            cur_start_idx,
+            cur_end_idx,
+            split_tp=split_tp,
+            scheduled_spec_decode_tokens=scheduled_spec_decode_tokens,
         )
         extra_kw: dict[str, object] = {}
         if draft_probs is not None:
@@ -8636,30 +8650,6 @@ class TPUModelRunner(GPUModelRunner):
                         warm_accept_u,
                     )
                 # --- non-greedy verify path (do_sampling=True) ---
-                if (
-                    isinstance(self.drafter, DSparkProposer)
-                    and self.drafter.probabilistic
-                ):
-                    # The q gather/a2a itself (`take_draft_probs`), keyed on the
-                    # draft bucket of this bucket's request counts and split_tp.
-                    warm_q_split = self.rejection_sampler.row_split_for(
-                        num_tokens, self.vocab_size, True
-                    )
-                    warm_split_tp = (
-                        int(warm_q_split[1])
-                        if self.drafter._vocab_parallel_markov and warm_q_split
-                        else 0
-                    )
-                    self.drafter.precompile_draft_probs(
-                        num_tokens,
-                        max(
-                            (p for p in self.num_reqs_paddings if p < num_reqs),
-                            default=0,
-                        )
-                        + 1,
-                        num_reqs,
-                        split_tp=warm_split_tp,
-                    )
                 if envs.TPU_SAMPLER_KEYED_RNG:
                     # For non-synthetic steps, `_sample_spec_verify_chunk`
                     # routes non-greedy verify to `_sample_real_verify_keyed`
@@ -8723,6 +8713,10 @@ class TPUModelRunner(GPUModelRunner):
                     if (
                         isinstance(self.drafter, DSparkProposer)
                         and self.drafter.probabilistic
+                        and (
+                            not self.drafter._vocab_parallel_markov
+                            or self.drafter._keep_q
+                        )
                     ):
                         from vllm_torchtpu.spec_decode.dspark import (
                             draft_probs_softmax,
@@ -8787,7 +8781,62 @@ class TPUModelRunner(GPUModelRunner):
                     num_tokens,
                     num_reqs,
                 )
+        if (
+            not synthetic_only
+            and isinstance(self.drafter, DSparkProposer)
+            and self.drafter.probabilistic
+            and (not self.drafter._vocab_parallel_markov or self.drafter._keep_q)
+        ):
+            self._precompile_draft_probs(head_pairs)
         self._precompile_synthetic_verify_heads(head_pairs)
+
+    def _precompile_draft_probs(
+        self, head_pairs: list[tuple[int, int]]
+    ) -> None:
+        """Warm `DSparkProposer.precompile_draft_probs` in deterministic
+        ``head_pairs`` order across every TP rank (never inside the rotated
+        sweep: vocab-parallel q warming issues TP collectives). Covers every
+        ``split_tp`` reachable by the active verify paths and all draft
+        buckets ``1..max_num_reqs`` so batch-size jumps and PD admissions hit
+        warmed programs."""
+        assert isinstance(self.drafter, DSparkProposer)
+        assert self.rejection_sampler is not None
+        row_scoped_armed = (
+            envs.TPU_SAMPLER_KEYED_RNG and self._verify_row_scoped_armed()
+        )
+        for num_tokens, num_reqs in head_pairs:
+            split_tps: list[int] = []
+            if not self.drafter._vocab_parallel_markov:
+                split_tps.append(0)
+            elif envs.TPU_SAMPLER_KEYED_RNG:
+                if row_scoped_armed:
+                    scoped_split = self.rejection_sampler.row_split_for(
+                        num_tokens, self.vocab_size, False
+                    )
+                    if scoped_split and num_reqs % scoped_split[1] == 0:
+                        split_tps.append(int(scoped_split[1]))
+                keyed_split = (
+                    self.rejection_sampler.row_split_for(
+                        num_tokens, self.vocab_size, False
+                    )
+                    if envs.TPU_SAMPLER_KEYED_ROW_SPLIT
+                    else None
+                )
+                keyed_tp = int(keyed_split[1]) if keyed_split else 0
+                if keyed_tp not in split_tps:
+                    split_tps.append(keyed_tp)
+            else:
+                unkeyed_split = self.rejection_sampler.row_split_for(
+                    num_tokens, self.vocab_size, True
+                )
+                split_tps.append(int(unkeyed_split[1]) if unkeyed_split else 0)
+            for st in split_tps:
+                self.drafter.precompile_draft_probs(
+                    num_tokens,
+                    1,
+                    self.max_num_reqs,
+                    split_tp=st,
+                )
 
     def _precompile_real_verify_keyed(
         self,
@@ -8823,11 +8872,7 @@ class TPUModelRunner(GPUModelRunner):
             if row_split is None
             else (*row_split, True)
         )
-        effective_split = (
-            row_split
-            if row_split is not None
-            else (split_args if split_args else None)
-        )
+        split_tp = int(split_args[1]) if split_args else 0
         extra_kw: dict[str, object] = {}
         if (
             isinstance(self.drafter, DSparkProposer)
@@ -8838,12 +8883,8 @@ class TPUModelRunner(GPUModelRunner):
 
             global_rows = draft_token_ids.shape[0]
             vocab = target_logits.shape[-1]
-            warm_split = bool(self.drafter._vocab_parallel_markov and effective_split)
-            q_rows = (
-                global_rows // int(effective_split[1])
-                if warm_split and effective_split is not None
-                else global_rows
-            )
+            warm_split = bool(self.drafter._vocab_parallel_markov and split_tp > 0)
+            q_rows = global_rows // split_tp if warm_split else global_rows
             extra_kw["draft_probs"] = draft_probs_softmax(
                 torch.zeros((q_rows, vocab), dtype=torch.bfloat16).to(self.device)
             )

@@ -70,6 +70,7 @@ def _runner():
         _greedy_head_owner=None,
         _topk_candidate_blocks=lambda: 0,
         _precompile_synthetic_verify_heads=lambda pairs: None,
+        drafter=None,
     )
     runner._spec_verify_bucket_reachable = functools.partial(
         TPUModelRunner._spec_verify_bucket_reachable, runner
@@ -87,10 +88,10 @@ def _sweep(monkeypatch, flag, rank=3):
         monkeypatch.setenv(FLAG, flag)
     runner, calls = _runner()
     TPUModelRunner._precompile_rejection_sampler(runner)  # type: ignore[arg-type]
-    # Each warmup shape runs the greedy verify path and the non-greedy one with
-    # and without top-k/top-p.
-    assert calls[::3] == calls[1::3] == calls[2::3]
-    return calls[::3]
+    # Each warmup shape runs the greedy verify path and the 3 default non-greedy
+    # variants (full, no top-k/top-p, top-p only).
+    assert calls[::4] == calls[1::4] == calls[2::4] == calls[3::4]
+    return calls[::4]
 
 
 # The reachable (padded_logits_length, padded_num_reqs) pairs for these
@@ -138,6 +139,7 @@ def test_row_split_shapes_run_last_in_the_same_order(monkeypatch, rank):
     monkeypatch.setenv("LOCAL_RANK", str(rank))
     monkeypatch.setenv(FLAG, "1")
     monkeypatch.setenv("TPU_SPEC_PRECOMPILE_SYNTHETIC_VERIFY_ONLY", "1")
+    monkeypatch.setenv("TPU_SPEC_SYNTHETIC_ONE_ROW_VERIFY", "1")
     monkeypatch.delenv("TPU_SPEC_PRECOMPILE_SAMPLER_VARIANTS", raising=False)
     runner, _ = _runner()
     runner.rejection_sampler.synthetic_mode = True
@@ -228,6 +230,7 @@ def test_rotated_sweep_holds_no_collective(monkeypatch, synthetic, optional_path
         # No row split: these shapes are all in the rotated share.
         _synthetic_rows_split=lambda num_reqs: False,
         _precompile_synthetic_verify_heads=lambda pairs: None,
+        drafter=None,
     )
     runner.spec_bonus_and_target_logits = functools.partial(
         _recording(TPUModelRunner.spec_bonus_and_target_logits, graphs), None
@@ -267,12 +270,12 @@ def test_rotated_sweep_holds_no_collective(monkeypatch, synthetic, optional_path
         # Drop the recording backend's entries so later tests compile afresh.
         torch._dynamo.reset()
 
-    # Each shape compiles the random path with and without top-k/top-p, plus
-    # the top-k candidate variant when that path is on.
+    # Each shape compiles the 3 default random variants (full, no top-k/top-p,
+    # top-p only), plus the top-k candidate variant when that path is on.
     shapes = len(sampler_graphs["_greedy_rejection_sample_with_segment"])
     assert shapes > 0
     assert len(sampler_graphs["_random_rejection_sample_with_segment"]) == shapes * (
-        3 if optional_paths else 2
+        4 if optional_paths else 3
     )
     # The optional paths ran only when enabled.
     assert bool(token_graphs) == optional_paths
@@ -412,7 +415,13 @@ def test_keyed_rng_serving_verify_routes_all_non_greedy_paths(
     )
 
     def fake_keyed(
-        bonus_logits, target_logits, md_arg, grammar_arg, start_idx, end_idx
+        bonus_logits,
+        target_logits,
+        md_arg,
+        grammar_arg,
+        start_idx,
+        end_idx,
+        scheduled_spec_decode_tokens=None,
     ):
         keyed_verify_calls.append(grammar_arg is not None)
         return torch.zeros((2, 1 + K), dtype=torch.int32)
@@ -440,9 +449,13 @@ def test_keyed_rng_serving_verify_routes_all_non_greedy_paths(
         sample_from_logits_func=lambda bl, *args, **kwargs: torch.zeros(
             (2, 1), dtype=torch.int32
         ),
+        drafter=None,
     )
     runner._keyed_real_verify = functools.partial(
         TPUModelRunner._keyed_real_verify, runner
+    )
+    runner._verify_draft_probs = functools.partial(
+        TPUModelRunner._verify_draft_probs, runner
     )
 
     grammar_output = SimpleNamespace() if with_grammar else None

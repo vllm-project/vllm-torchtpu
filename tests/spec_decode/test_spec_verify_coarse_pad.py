@@ -236,6 +236,7 @@ def _verify_runner(step, synthetic, vocab):
         _sampler_applies_topk_topp=lambda: True,
         _sampler_applies_top_k=lambda: True,
         _note_sampler_variant=lambda *a: None,
+        drafter=None,
     )
     for name in (
         "_build_padded_sampling_params",
@@ -245,6 +246,8 @@ def _verify_runner(step, synthetic, vocab):
         "_sample_synthetic_verify",
         "_get_synthetic_rng_counter",
         "_log_spec_glue_once",
+        "_verify_draft_probs",
+        "_keyed_real_verify",
         "spec_gather_bonus_and_target_logits",
         "spec_bonus_and_target_logits",
     ):
@@ -296,7 +299,7 @@ def _run(step, coarse, path, vocab, seed, monkeypatch):
             logits,
             md,
             grammar_output=None,
-            scheduler_output=SimpleNamespace(),
+            scheduler_output=SimpleNamespace(scheduled_spec_decode_tokens={}),
             cur_start_idx=0,
             cur_end_idx=step.num_reqs,
             all_greedy=all_greedy,
@@ -423,6 +426,7 @@ def test_uniform_draw_matches_off_path_stream():
 
 class _Sampler:
     synthetic_mode = False
+    verify_row_split = None
 
     def __init__(self):
         self.calls: list[tuple[int, int]] = []
@@ -436,6 +440,8 @@ def _sweep_runner(conc, coarse):
     runner = _shape_runner(conc, coarse)
     runner.__dict__.update(
         _is_async_drafter=True,
+        _is_dspark_pd_producer=False,
+        drafter=None,
         rejection_sampler=_Sampler(),
         vocab_size=4,
         _hidden_states_dtype=torch.float32,

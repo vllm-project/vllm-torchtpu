@@ -105,6 +105,7 @@ def _runner(defaults: dict, num_reqs: int = 4, blocks: int = BLOCKS):
         "_log_spec_glue_once",
         "_plan_synthetic_verify",
         "_sample_synthetic_verify",
+        "_verify_draft_probs",
     )
     return runner
 
@@ -384,6 +385,7 @@ def test_keyed_sweep_skips_shadowed_full_logits_only_when_env_set_and_covered(
         _spec_verify_coarse_pad=coarse_pad,
         speculative_config=SimpleNamespace(num_speculative_tokens=K),
         rejection_sampler=_FakeSampler(),
+        drafter=None,
         num_tokens_paddings=[16, 24, 32],
         num_reqs_paddings=[4, 8],
         max_num_reqs=8,
@@ -554,6 +556,7 @@ def test_unkeyed_verify_precompile_and_serving_note_sampler_variants(
         _is_async_drafter=True,
         speculative_config=SimpleNamespace(num_speculative_tokens=K),
         rejection_sampler=_FakeSampler(),
+        drafter=None,
         num_tokens_paddings=[16],
         num_reqs_paddings=[4],
         max_num_reqs=4,
@@ -575,6 +578,7 @@ def test_unkeyed_verify_precompile_and_serving_note_sampler_variants(
         "_warm_sampler_variants",
         "_note_sampler_variant",
         "_keyed_real_verify",
+        "_verify_draft_probs",
     )
 
     TPUModelRunner._precompile_rejection_sampler(runner)  # type: ignore[arg-type]

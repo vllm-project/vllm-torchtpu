@@ -947,6 +947,7 @@ def test_build_draft_layer_metadata_rejects_an_unresolved_layer():
     KV cache silently instead of failing.
     """
     proposer = _make_proposer(draft_tp=1)
+    proposer.runner._draft_hbm_slot_lut = None
     named = mock.MagicMock()
     named.self_attn.attn.layer_name = "dummy_layer"
     unnamed = mock.MagicMock()

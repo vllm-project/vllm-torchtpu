@@ -110,6 +110,8 @@ def _model(dspark, layers, hidden, seen):
         hidden_norm=_Norm(),
         _one_kv_write_op=None,
         context_kv_weight=None,
+        context_gather=None,
+        _mesh_rank=None,
     )
     for name in (
         "prepare_draft_kv_write",
