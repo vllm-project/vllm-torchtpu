@@ -65,7 +65,9 @@ def row_block_bytes(stack: jax.Array) -> int:
 def pick_row(block: jax.Array, index: jax.Array) -> jax.Array:
     """Row `index` of the stack, as f32 `[1, d]`, from the block `row_spec`
     fetched. Bit for bit: the other rows (padding past the stack's end, if
-    the block runs over it) add zero bits."""
+    the block runs over it) add zero bits. A masked sum over the tile,
+    because Mosaic loads one row at a dynamic offset only for f32, not for
+    packed dtypes such as bf16 and int8."""
     bits = lax.bitcast_convert_type(block.astype(jnp.float32), jnp.int32)
     at = lax.broadcasted_iota(jnp.int32, block.shape, 0) == floor_mod(
         index, block.shape[0]

@@ -21,6 +21,7 @@ import numpy as np
 import pytest
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
+from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
 
 from tests.utils.interpret import v6e_device, v6e_interpreter
 from vllm_torchtpu.kernels.layer_stacks import pick_row, row_block_bytes, row_spec
@@ -86,19 +87,24 @@ def test_reads_each_row_bit_for_bit_with_x64():
 
 
 @pytest.mark.parametrize(
-    ("rows", "dtype", "block_rows"),
+    ("chip", "rows", "dtype", "block_rows"),
     [
-        (42, jnp.bfloat16, 8),
-        (41, jnp.float32, 8),
-        (70, jnp.int8, 32),
-        (5, jnp.bfloat16, 5),
-        (100, jnp.int4, 64),
+        ("TPU v6e", 42, jnp.bfloat16, 8),
+        ("TPU v6e", 41, jnp.float32, 8),
+        ("TPU v6e", 70, jnp.int8, 32),
+        ("TPU v6e", 5, jnp.bfloat16, 5),
+        ("TPU v6e", 100, jnp.int4, 64),
+        ("TPU7x", 42, jnp.bfloat16, 16),
     ],
 )
-def test_row_block_bytes_count_the_block_row_spec_fetches(rows, dtype, block_rows):
-    """The block is one tile of the stack's HBM layout on a v6e."""
+def test_row_block_bytes_count_the_block_row_spec_fetches(
+    chip, rows, dtype, block_rows
+):
+    """The block is one tile of the stack's HBM layout on the chip: a v7x
+    tiles bf16 by 16 rows where a v6e tiles it by 8."""
     stack = jnp.zeros((rows, 256), dtype)
-    with v6e_device():
+    mesh = AbstractMesh((), (), abstract_device=AbstractDevice(chip, 1, "tpu"))
+    with use_abstract_mesh(mesh):
         assert row_spec(stack, lambda i: 0).block_shape == (block_rows, 256)
         bits = block_rows * 256 * jax.dtypes.itemsize_bits(dtype)
         assert row_block_bytes(stack) == bits // 8

@@ -14,18 +14,10 @@
 """Benchmark: int32 floor division by a power of two in a Pallas TPU kernel,
 `//` against `pow2_div.floor_div`.
 
-One kernel runs a loop of dependent scalar divisions on an SMEM int32, once
-with a dividend that stays negative (`acc = acc // d - c - i` from a
-negative start) and once with one that stays positive (`acc = acc // d + c
-+ i` from a positive start): the quotient has the dividend's sign and
-`c + i > 0`, so neither loop changes sign. The time per iteration is the
-slope between two loop lengths (20,000 and 120,000 iterations, the median of
-7 runs each), so the launch cost cancels.
-
-Before it times them, the script checks both forms one value at a time in a
-kernel: the int32 values from -4,096 to 4,095, 8,192 random ones and the
-int32 extremes. Every quotient and remainder must match numpy's floor
-division.
+A kernel runs a loop of dependent scalar divisions whose dividend keeps one
+sign, once negative and once positive. The time per iteration is the slope
+between two loop lengths, so the launch cost cancels. Before it times them,
+the script checks both forms against numpy's floor division.
 
 Run:  python scripts/benchmark_pow2_div.py [--divisor 4]
 """
