@@ -17,6 +17,10 @@
 Usage:
     validate_evals.py [--repo-root <dir>]
     validate_evals.py resolve --eval <eval_id_or_path> [--repo-root <dir>]
+    validate_evals.py lookup-engine --engine <id> [--repo-root <dir>]
+    validate_evals.py list-engines [--repo-root <dir>]
+    validate_evals.py render-engine --engine <id>
+        [--eval <eval_id_or_path> | --serve-only] [--repo-root <dir>]
     validate_evals.py detect-chip
 """
 
@@ -40,6 +44,7 @@ if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
 import baseline_policy  # noqa: E402
+import engine_config  # noqa: E402
 from check_baseline_updates import (  # noqa: E402
     BASELINE_SUFFIX,
     is_baseline_path,
@@ -84,8 +89,8 @@ _WALK_SKIP_DIRS = frozenset(
     }
 )
 
-# Manifest-specific bans so public eval and load manifests stay free of bucket
-# URIs and container registries (internal hostnames are checked by
+# Manifest-specific bans so public engine, eval, and load manifests stay free
+# of bucket URIs and container registries (internal hostnames are checked by
 # tools/check_internal_refs.py).
 FORBIDDEN_MANIFEST_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"gs://", re.IGNORECASE),
@@ -157,11 +162,18 @@ class ContractPaths:
 
 @dataclasses.dataclass(frozen=True)
 class ValidationIndex:
-    """Multi-root index of declared validation directories and eval manifests."""
+    """Multi-root index of declared validation dirs, evals, and engines."""
 
     validation_dirs: tuple[Path, ...]
     eval_paths: dict[str, Path]
+    engine_paths: dict[str, Path]
+    legacy_engine_paths: dict[str, Path]
     duplicate_eval_errors: tuple[str, ...]
+    duplicate_engine_errors: tuple[str, ...]
+
+
+class _EngineNotFoundError(ValueError):
+    """Raised when an engine ID does not exist in YAML roots or legacy configs."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -499,36 +511,82 @@ def manifest_validation_dir(
     return None
 
 
+def engine_validation_dir(engine_path: Path, contract: ContractPaths) -> Path | None:
+    """Return the declared validation directory containing `engine_path`, or None."""
+    resolved = engine_path.resolve()
+    if resolved.parent.name != "engines":
+        return None
+    vdir = resolved.parent.parent
+    if is_declared_validation_dir(vdir, contract):
+        return vdir
+    return None
+
+
 def build_validation_index(contract: ContractPaths) -> ValidationIndex:
-    """Build the multi-root bare-ID index of declared eval manifests."""
+    """Build the multi-root bare-ID index of declared evals and engines."""
     vdirs = iter_declared_validation_dirs(contract)
     eval_sources: dict[str, list[Path]] = {}
+    engine_sources: dict[str, list[Path]] = {}
     for vdir in vdirs:
         evals_dir = vdir / "evals"
-        if not evals_dir.is_dir():
-            continue
-        for path in sorted(evals_dir.glob("*.yaml")):
-            if not path.is_file():
-                continue
-            eval_sources.setdefault(path.stem, []).append(path.resolve())
+        if evals_dir.is_dir():
+            for path in sorted(evals_dir.glob("*.yaml")):
+                if path.is_file():
+                    eval_sources.setdefault(path.stem, []).append(path.resolve())
+        engines_dir = vdir / "engines"
+        if engines_dir.is_dir():
+            for path in sorted(engines_dir.glob("*.yaml")):
+                if path.is_file():
+                    engine_sources.setdefault(path.stem, []).append(path.resolve())
+
+    legacy_engine_paths: dict[str, Path] = {}
+    if contract.legacy_configs_dir.is_dir():
+        for path in sorted(contract.legacy_configs_dir.glob("*.sh")):
+            if path.is_file():
+                legacy_engine_paths[path.stem] = path.resolve()
 
     eval_paths: dict[str, Path] = {}
-    dup_errors: list[str] = []
+    dup_eval_errors: list[str] = []
     for eval_id, paths in sorted(eval_sources.items()):
         if len(paths) > 1:
             rels = ", ".join(
                 _display_rel_path(path, contract.repo_root) for path in paths
             )
-            dup_errors.append(
+            dup_eval_errors.append(
                 f"duplicate eval id {eval_id!r} found across roots: {rels}"
             )
         else:
             eval_paths[eval_id] = paths[0]
 
+    engine_paths: dict[str, Path] = {}
+    dup_engine_errors: list[str] = []
+    for engine_id, paths in sorted(engine_sources.items()):
+        if len(paths) > 1:
+            rels = ", ".join(
+                _display_rel_path(path, contract.repo_root) for path in paths
+            )
+            dup_engine_errors.append(
+                f"duplicate engine id {engine_id!r} found across roots: {rels}"
+            )
+        else:
+            engine_paths[engine_id] = paths[0]
+        if engine_id in legacy_engine_paths:
+            yaml_rel = _display_rel_path(paths[0], contract.repo_root)
+            legacy_rel = _display_rel_path(
+                legacy_engine_paths[engine_id], contract.repo_root
+            )
+            dup_engine_errors.append(
+                f"engine {engine_id!r} is defined by both {yaml_rel} and "
+                f"{legacy_rel}; delete the .sh file"
+            )
+
     return ValidationIndex(
         validation_dirs=vdirs,
         eval_paths=eval_paths,
-        duplicate_eval_errors=tuple(dup_errors),
+        engine_paths=engine_paths,
+        legacy_engine_paths=legacy_engine_paths,
+        duplicate_eval_errors=tuple(dup_eval_errors),
+        duplicate_engine_errors=tuple(dup_engine_errors),
     )
 
 
@@ -560,15 +618,14 @@ def find_undeclared_validation_files(contract: ContractPaths) -> list[str]:
                             f"'{val_name}/{sub}/' is outside declared "
                             "model_roots and upstream_root"
                         )
-            elif sub == "evals":
+            elif sub in ("evals", "engines"):
                 for path in sorted(sub_dir.rglob("*")):
                     if not path.is_file():
                         continue
                     if path.parent != sub_dir or path.suffix != ".yaml":
                         errors.append(
-                            f"{_display_rel_path(path, repo_root)}: eval "
-                            f"manifests under '{val_name}/evals/' must be "
-                            "direct '*.yaml' files"
+                            f"{_display_rel_path(path, repo_root)}: files "
+                            f"under '{val_name}/{sub}/' must be direct '*.yaml' files"
                         )
     return errors
 
@@ -814,6 +871,134 @@ def resolve_eval_path(eval_ref: str, contract: ContractPaths) -> Path:
     )
 
 
+def resolve_engine(
+    contract: ContractPaths,
+    engine_id: str,
+    *,
+    label: str,
+    manifest_path: Path | None = None,
+    index: ValidationIndex | None = None,
+) -> tuple[str, Path]:
+    """Resolve `engine_id` to `('yaml' | 'legacy', path)` across all roots."""
+    if not SAFE_ID_RE.match(engine_id):
+        raise _EngineNotFoundError(f"{label}: invalid engine id {engine_id!r}")
+    idx = index if index is not None else build_validation_index(contract)
+    for err in idx.duplicate_engine_errors:
+        if (
+            f"engine id {engine_id!r}" in err
+            or f"engine {engine_id!r} is defined by both" in err
+        ):
+            raise ValueError(f"{label}: {err}")
+    yaml_path = idx.engine_paths.get(engine_id)
+    if yaml_path is not None:
+        if manifest_path is not None:
+            m_vdir = manifest_validation_dir(manifest_path, contract)
+            e_vdir = engine_validation_dir(yaml_path, contract)
+            if m_vdir is not None and e_vdir is not None and m_vdir != e_vdir:
+                raise ValueError(
+                    f"{label}: engine {engine_id!r} lives under "
+                    f"{_display_rel_path(e_vdir, contract.repo_root)}, not "
+                    f"model-local {_display_rel_path(m_vdir, contract.repo_root)}"
+                )
+        return ("yaml", yaml_path)
+    legacy_path = idx.legacy_engine_paths.get(engine_id)
+    if legacy_path is not None:
+        return ("legacy", legacy_path)
+    searched = ", ".join(
+        _display_rel_path(root, contract.repo_root)
+        for root in (*contract.model_roots, contract.upstream_root)
+    )
+    raise _EngineNotFoundError(
+        f"{label}: engine {engine_id!r} not found under declared roots "
+        f"({searched}) or {contract.legacy_configs_dir}"
+    )
+
+
+def _require_engine(
+    contract: ContractPaths,
+    engine: str,
+    *,
+    label: str,
+    manifest_path: Path | None = None,
+    index: ValidationIndex | None = None,
+) -> tuple[str, Path]:
+    """Raise unless `engine` has exactly one valid definition."""
+    return resolve_engine(
+        contract,
+        engine,
+        label=label,
+        manifest_path=manifest_path,
+        index=index,
+    )
+
+
+def render_engine(
+    engine_id: str,
+    *,
+    eval_ref: str | None = None,
+    serve_only: bool = False,
+    repo_root: Path | None = None,
+) -> str:
+    """Render a YAML engine as the assignments a `configs/<id>.sh` makes.
+
+    When `serve_only` is True, renders only the engine's serving settings
+    without reading any evaluation manifest. Otherwise, the workload comes from
+    `eval_ref` (`for_eval=True`), or by default from the evaluation named after
+    the engine (`for_eval=False`, for `--config`).
+    """
+    if serve_only and eval_ref is not None:
+        raise ValueError("render-engine: --serve-only cannot be combined with --eval")
+    if eval_ref is not None and not eval_ref.strip():
+        raise ValueError("render-engine: --eval cannot be empty")
+    contract = load_contract(repo_root)
+    index = build_validation_index(contract)
+    kind, engine_path = resolve_engine(
+        contract,
+        engine_id,
+        label=f"engine {engine_id!r}",
+        index=index,
+    )
+    if kind != "yaml":
+        raise ValueError(
+            f"engine {engine_id!r} uses legacy shell config "
+            f"{engine_path}, not a YAML engine"
+        )
+    engine = engine_config.parse_engine(
+        load_yaml_mapping(engine_path),
+        engine_path,
+        contract.schemas_dir / "engine.schema.json",
+    )
+    if serve_only:
+        return engine_config.render_shell(engine)
+    manifest_path = resolve_eval_path(eval_ref or engine_id, contract)
+    e_vdir = engine_validation_dir(engine_path, contract)
+    m_vdir = manifest_validation_dir(manifest_path, contract)
+    if e_vdir is not None and m_vdir is not None and e_vdir != m_vdir:
+        raise ValueError(
+            f"{manifest_path}: engine {engine_id!r} lives under "
+            f"{_display_rel_path(e_vdir, contract.repo_root)}, not "
+            f"model-local {_display_rel_path(m_vdir, contract.repo_root)}"
+        )
+    manifest = load_eval_manifest(
+        manifest_path,
+        schemas_dir=contract.schemas_dir,
+    )
+    checks = [
+        (
+            check,
+            load_load_spec(
+                contract.loads_dir / f"{check.load}.yaml",
+                schemas_dir=contract.schemas_dir,
+            ),
+        )
+        for check in manifest.checks
+        if check.gate != "off"
+    ]
+    return engine_config.render_shell(
+        engine, manifest, checks, for_eval=eval_ref is not None
+    )
+
+
 def resolve_eval_manifest(
     eval_ref: str,
     *,
@@ -826,12 +1011,9 @@ def resolve_eval_manifest(
         manifest_path,
         schemas_dir=contract.schemas_dir,
     )
-    legacy_engine = contract.legacy_configs_dir / f"{manifest.engine}.sh"
-    if not legacy_engine.is_file():
-        raise ValueError(
-            f"{manifest_path}: engine {manifest.engine!r} not found in "
-            f"{contract.legacy_configs_dir}"
-        )
+    _require_engine(
+        contract, manifest.engine, label=str(manifest_path), manifest_path=manifest_path
+    )
 
     eval_suites: list[str] = []
     perf_suites: list[str] = []
@@ -881,6 +1063,17 @@ def resolve_eval_manifest(
     }
 
 
+def _golden_name_for_config(manifest: EvalManifest, load_spec: LoadSpec) -> str | None:
+    """The golden `--config` compares this load with, under `baselines_dir`."""
+    if load_spec.runner == "json_schema":
+        return "eval/json_schema.pass_rule.baseline.json"
+    if load_spec.kind == "accuracy":
+        return f"eval/{manifest.engine}.{load_spec.suite}{BASELINE_SUFFIX}"
+    if load_spec.runner == "bench_serve" and manifest.accelerator is not None:
+        return f"perf/{manifest.accelerator}/{manifest.engine}{BASELINE_SUFFIX}"
+    return None
+
+
 def _display_rel_path(path: Path, repo_root: Path) -> str:
     """Format `path` relative to `repo_root` so host paths never leak."""
     try:
@@ -901,7 +1094,7 @@ def allowed_golden_roots(
 
 
 def resolve_golden_path(
-    contract: ContractPaths, manifest: EvalManifest, golden: str
+    contract: ContractPaths, manifest: EvalManifest, load_spec: LoadSpec, golden: str
 ) -> Path:
     """Resolve a manifest's golden path under its model-local or canonical root."""
     manifest_label = _display_rel_path(manifest.path, contract.repo_root)
@@ -922,6 +1115,27 @@ def resolve_golden_path(
             f"{manifest_label}: golden {golden!r} must end in {BASELINE_SUFFIX} "
             "with a non-empty stem"
         )
+    # Legacy `--config <engine>` finds its goldens by canonical name under
+    # baselines_dir (co-located validation/baselines/ goldens are gated by
+    # `--eval` only). Reject another name in baselines_dir or a co-located
+    # golden shadowing an existing legacy baseline so the two entry points
+    # cannot silently gate on different files.
+    if manifest.eval_id == manifest.engine:
+        expected = _golden_name_for_config(manifest, load_spec)
+        if expected:
+            canonical_expected = contract.baselines_dir / expected
+            if golden_path.is_relative_to(contract.baselines_dir):
+                if golden_path != canonical_expected:
+                    raise ValueError(
+                        f"{manifest_label}: the default evaluation must name golden "
+                        f"{expected!r}, which --config uses, got {golden!r}"
+                    )
+            elif canonical_expected.is_file():
+                raise ValueError(
+                    f"{manifest_label}: the default evaluation must name golden "
+                    f"{expected!r}, which --config uses (legacy baseline exists), "
+                    f"got {golden!r}"
+                )
     return golden_path
 
 
@@ -1014,6 +1228,17 @@ def validate_repo(repo_root: Path | None = None) -> list[str]:
     errors.extend(find_undeclared_validation_files(contract))
     index = build_validation_index(contract)
     errors.extend(index.duplicate_eval_errors)
+    errors.extend(index.duplicate_engine_errors)
+
+    # Rendering checks each unique YAML engine, its default evaluation, and that
+    # no legacy configs/<id>.sh remains, which is what `--config <id>` needs.
+    for engine_id in sorted(index.engine_paths):
+        if engine_id in index.legacy_engine_paths:
+            continue
+        try:
+            render_engine(engine_id, repo_root=contract.repo_root)
+        except ValueError as exc:
+            errors.append(str(exc))
 
     manifest_files: list[Path] = []
     for vdir in index.validation_dirs:
@@ -1033,11 +1258,17 @@ def validate_repo(repo_root: Path | None = None) -> list[str]:
             errors.append(str(exc))
             continue
 
-        if not (contract.legacy_configs_dir / f"{manifest.engine}.sh").is_file():
-            errors.append(
-                f"{path}: engine {manifest.engine!r} not found in "
-                f"{contract.legacy_configs_dir}"
+        engine_kind: str | None = None
+        try:
+            engine_kind, _ = _require_engine(
+                contract,
+                manifest.engine,
+                label=str(path),
+                manifest_path=path,
+                index=index,
             )
+        except ValueError as exc:
+            errors.append(str(exc))
 
         active_suites: set[str] = set()
         has_active_perf = False
@@ -1068,7 +1299,9 @@ def validate_repo(repo_root: Path | None = None) -> list[str]:
                 )
             if check.golden is not None:
                 try:
-                    golden_path = resolve_golden_path(contract, manifest, check.golden)
+                    golden_path = resolve_golden_path(
+                        contract, manifest, loads[check.load], check.golden
+                    )
                     if not golden_path.is_file():
                         raise ValueError(
                             f"{path}: golden file not found: {check.golden}"
@@ -1081,6 +1314,22 @@ def validate_repo(repo_root: Path | None = None) -> list[str]:
             errors.append(
                 f"{path}: manifest with active perf check(s) must specify 'accelerator'"
             )
+
+        if (
+            manifest.eval_id != manifest.engine
+            and engine_kind == "yaml"
+            and all(
+                check.load in loads for check in manifest.checks if check.gate != "off"
+            )
+        ):
+            try:
+                render_engine(
+                    manifest.engine,
+                    eval_ref=manifest.eval_id,
+                    repo_root=contract.repo_root,
+                )
+            except ValueError as exc:
+                errors.append(str(exc))
 
     return errors
 
@@ -1098,6 +1347,31 @@ def main(argv: list[str] | None = None) -> int:
     resolve_p.add_argument("--eval", dest="eval_ref", required=True)
     resolve_p.add_argument("--repo-root", type=Path, default=None)
 
+    render_p = subparsers.add_parser(
+        "render-engine", help="Print a YAML engine as shell assignments."
+    )
+    render_p.add_argument("--engine", required=True)
+    render_p.add_argument("--eval", dest="eval_ref", default=None)
+    render_p.add_argument(
+        "--serve-only",
+        action="store_true",
+        help="Render only engine serving settings without reading an eval manifest.",
+    )
+    render_p.add_argument("--repo-root", type=Path, default=None)
+
+    lookup_p = subparsers.add_parser(
+        "lookup-engine",
+        help="Look up an engine ID across declared roots and legacy configs.",
+    )
+    lookup_p.add_argument("--engine", required=True)
+    lookup_p.add_argument("--repo-root", type=Path, default=None)
+
+    list_p = subparsers.add_parser(
+        "list-engines",
+        help="List all declared YAML and legacy engine IDs.",
+    )
+    list_p.add_argument("--repo-root", type=Path, default=None)
+
     subparsers.add_parser(
         "detect-chip",
         help="Detect normalized host TPU chip (prints TPU_CHIP=<chip> if found).",
@@ -1114,6 +1388,44 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         if chip is not None:
             print(f"TPU_CHIP={chip}")
+        return 0
+    if args.command == "lookup-engine":
+        try:
+            contract = load_contract(args.repo_root)
+            kind, engine_path = resolve_engine(
+                contract, args.engine, label=f"engine {args.engine!r}"
+            )
+        except _EngineNotFoundError:
+            return 1
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        print(f"{kind}\t{_display_rel_path(engine_path, contract.repo_root)}")
+        return 0
+    if args.command == "list-engines":
+        try:
+            contract = load_contract(args.repo_root)
+            index = build_validation_index(contract)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        for name in sorted(
+            index.engine_paths.keys() | index.legacy_engine_paths.keys()
+        ):
+            print(name)
+        return 0
+    if args.command == "render-engine":
+        try:
+            rendered = render_engine(
+                args.engine,
+                eval_ref=args.eval_ref,
+                serve_only=args.serve_only,
+                repo_root=args.repo_root,
+            )
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        print(rendered, end="")
         return 0
     if args.command == "resolve":
         try:

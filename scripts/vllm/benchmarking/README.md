@@ -2,6 +2,103 @@
 
 All configs target TPU v7x-8 (TP=8). KV cache is forced to fp8 in `run_benchmarks.sh`.
 
+## What goes where
+
+A run has three inputs: an engine, a load, and a golden file to compare with. An
+eval names all three.
+
+```text
+src/vllm_torchtpu/models/<model>/validation/engines/<engine>.yaml   how the server starts (configs/<engine>.sh until migrated, never both)
+src/vllm_torchtpu/models/<model>/validation/evals/<engine>[.<what>].yaml   which loads run on which engine, with golden and tolerance
+src/vllm_torchtpu/models/<model>/validation/baselines/              co-located model baselines for --eval (legacy --config reads baselines/ only)
+scripts/vllm/benchmarking/upstream/<family>/validation/             engines, evals, and baselines for upstream-only models
+scripts/vllm/benchmarking/loads/<load>.yaml                         what is sent: accuracy, speed or AgentX
+scripts/vllm/benchmarking/baselines/eval/<engine>.<load>.baseline.json
+scripts/vllm/benchmarking/baselines/perf/<chip>/<engine>[.<load>].baseline.json
+scripts/vllm/benchmarking/schema/                                   JSON Schemas for these files
+task_configs/ lm_eval_tasks/ structured_schemas/ datasets/          files a load points to
+```
+
+- A load ID names the suite, then what differs: `bench_serve_1k1k_c64` sends
+  1024 input and 1024 output tokens at 64 concurrent requests.
+- The eval named `<engine>` is the default one. `--config <engine>` takes its
+  benchmark traffic, tolerances, and matching suite parameters from this eval
+  while keeping its own suite selection (for example `--run-lm-eval` or
+  `--eval-suites`). Use `run_eval_flow.sh --eval <engine>` to run the full eval
+  manifest and write `gate_result.json`. `run_benchmarks.sh` also accepts
+  `--eval <id>` alongside `--config <engine>` to select which eval's
+  `bench_serve` traffic to send (no accuracy checks and no `gate_result.json`).
+  Other evals add what differs: `<engine>.accuracy`, `<engine>.speed`,
+  `<engine>.agentx`, `<engine>.v6e`.
+- A golden belongs to an engine and a load, plus the chip for speed. It never
+  belongs to an eval, so two evals can name the same one. Co-located goldens
+  under `<model>/validation/baselines/` are gated by `--eval` only; legacy
+  `--config <engine>` reads fixed paths under `baselines/`
+  (`baselines/perf/<chip>/<engine>.baseline.json` for speed and
+  `baselines/eval/<engine>.<suite>.baseline.json` for accuracy, or
+  `baselines/eval/json_schema.pass_rule.baseline.json`). In the default eval,
+  any golden placed under `baselines/` must use that canonical name, and a
+  co-located golden cannot shadow an existing legacy baseline in `baselines/`.
+  Any other speed load adds its ID.
+- `_meta` in a golden records its `engine`, `load`, `accelerator`, a copy of the
+  load's `params`, and the number of `runs` when it is known.
+  `validate_evals.py` fails when `params` differ from the load file, so a load
+  cannot change without calibrating its goldens again.
+
+### Example: add a second speed test to an engine
+
+`qwen3.5-35b-fp8-tp4-ep` has a speed load with 1024 input tokens. To also test
+8192 input tokens:
+
+1. Describe the traffic in `loads/bench_serve_8k1k_c16.yaml`:
+
+   ```yaml
+   schema_version: 1
+   id: bench_serve_8k1k_c16
+   kind: perf
+   runner: bench_serve
+   suite: bench_serve
+   params:
+     isl_osl: ["8192:1024"]
+     concurrency: [16]
+     random_range_ratio: 0.8
+     temperature: 0
+   ```
+
+2. Bind it to the engine in
+   `src/vllm_torchtpu/models/qwen3_5/validation/evals/qwen3.5-35b-fp8-tp4-ep.speed-8k1k.yaml`:
+
+   ```yaml
+   schema_version: 1
+   id: qwen3.5-35b-fp8-tp4-ep.speed-8k1k
+   engine: qwen3.5-35b-fp8-tp4-ep
+   accelerator: v7x
+   checks:
+     - load: bench_serve_8k1k_c16
+       golden: scripts/vllm/benchmarking/baselines/perf/v7x/qwen3.5-35b-fp8-tp4-ep.bench_serve_8k1k_c16.baseline.json
+       gate: required
+       tolerance: 0.05
+   ```
+
+3. Run it three times. Each run needs its own `--results-dir`, because `--eval`
+   deletes earlier results from the directory. These runs fail with
+   `MISSING_GOLDEN`, since the golden does not exist yet:
+
+   ```bash
+   for i in 1 2 3; do
+     ./scripts/vllm/benchmarking/run_eval_flow.sh \
+       --eval qwen3.5-35b-fp8-tp4-ep.speed-8k1k --results-dir /tmp/speed-8k1k/$i
+   done
+   ```
+
+4. Write the golden with `check_regression.py --mode perf --calibrate`, one
+   `--results-dir` per run, and add its `_meta` block.
+5. Check the files:
+
+   ```bash
+   python3 scripts/vllm/benchmarking/validate_evals.py
+   ```
+
 ## Quick Start
 
 ```bash
@@ -39,7 +136,30 @@ All configs target TPU v7x-8 (TP=8). KV cache is forced to fp8 in `run_benchmark
 | `qwen3-coder-480b-fp8-tp8-ep-full` | Qwen3-Coder-480B-A35B-Instruct-FP8 | yes | on | fp8 | manual only |
 | `cosmos3-super-tp8-multimodal` | Cosmos3-Super (reasoner), image requests | no | off | none | manual only |
 
-Configs are shell files in `configs/`. Add your own by copying an existing one.
+Most configs are shell files in `configs/`. Add your own by copying an existing one.
+
+`qwen3.5-35b-fp8-tp4-ep` is a YAML engine in
+`src/vllm_torchtpu/models/qwen3_5/validation/engines/`. Use
+`run_eval_flow.sh --eval qwen3.5-35b-fp8-tp4-ep` to run its full default eval
+manifest and write `gate_result.json`. With `--config qwen3.5-35b-fp8-tp4-ep`,
+`run_benchmarks.sh` takes the engine settings, benchmark traffic, and tolerances
+from that default eval (and `run_eval_flow.sh --config` keeps its own suite
+selection while taking matching suite parameters); pass `--eval <eval_id>`
+alongside `--config` in `run_benchmarks.sh` to send another eval's `bench_serve`
+traffic only (see [What goes where](#what-goes-where)).
+
+An engine is either a co-located `<model>/validation/engines/<id>.yaml` (or
+`upstream/<family>/validation/engines/<id>.yaml`) or `configs/<id>.sh`, never
+both: `validate_evals.py` rejects a name that has both or is duplicated across
+roots. Several scripts still read `configs/<id>.sh` directly (for example
+`mp_multihost_entry.sh`, `k3_1p1d.sh`, `inferencex/agentx_sweep.sh`, and
+`generate_roofline_targets.py`), so only migrate a config from
+`configs/<id>.sh` to a YAML engine after all of its readers can handle YAML
+engines. To see the shell variables an engine sets:
+
+```bash
+python3 scripts/vllm/benchmarking/validate_evals.py render-engine --engine qwen3.5-35b-fp8-tp4-ep
+```
 
 ## What It Does
 

@@ -18,7 +18,7 @@
 # combo, saves results locally.
 #
 # Usage:
-#   ./scripts/vllm/benchmarking/run_benchmarks.sh [--config CONFIG_NAME] [--mode MODE] [--results-dir DIR] [--dry-run] [--keep-alive] [--serve-only] [--skip-bench-cells] [--host HOST] [--port PORT] [--base-url URL] [--served-model-name NAME]
+#   ./scripts/vllm/benchmarking/run_benchmarks.sh [--config CONFIG_NAME] [--eval EVAL_ID] [--mode MODE] [--results-dir DIR] [--dry-run] [--keep-alive] [--serve-only] [--skip-bench-cells] [--host HOST] [--port PORT] [--base-url URL] [--served-model-name NAME]
 #
 #   --serve-only       start the config's server and wait on it, running no benchmark
 #   --skip-bench-cells start the server (if local) and write config.json without running bench cells
@@ -70,6 +70,8 @@ REPO_DIR="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 # Parse arguments
 # =============================================================================
 CONFIG_NAME="qwen3-coder-480b-fp8-tp8-ep"
+EVAL_REF=""
+EVAL_REF_SET=0
 DRY_RUN=0
 RESULTS_DIR_OVERRIDE="${RESULTS_DIR:-}"
 KEEP_ALIVE=0
@@ -98,6 +100,14 @@ while [[ $# -gt 0 ]]; do
         --config)
             require_arg "$@"
             CONFIG_NAME="$2"
+            shift 2
+            ;;
+        # The evaluation manifest a YAML engine takes its workload from. Defaults
+        # to the one named after the engine. A configs/*.sh sets its own workload.
+        --eval)
+            require_arg "$@"
+            EVAL_REF="$2"
+            EVAL_REF_SET=1
             shift 2
             ;;
         --results-dir)
@@ -158,7 +168,7 @@ while [[ $# -gt 0 ]]; do
             ;;
         *)
             echo "Unknown argument: $1"
-            echo "Usage: $0 [--config CONFIG_NAME] [--mode MODE] [--results-dir DIR] [--dry-run] [--keep-alive] [--serve-only] [--skip-bench-cells] [--host HOST] [--port PORT] [--base-url URL] [--served-model-name NAME]"
+            echo "Usage: $0 [--config CONFIG_NAME] [--eval EVAL_ID] [--mode MODE] [--results-dir DIR] [--dry-run] [--keep-alive] [--serve-only] [--skip-bench-cells] [--host HOST] [--port PORT] [--base-url URL] [--served-model-name NAME]"
             exit 1
             ;;
     esac
@@ -195,12 +205,69 @@ fi
 # =============================================================================
 # Load config
 # =============================================================================
-CONFIG_FILE="$SCRIPT_DIR/configs/${CONFIG_NAME}.sh"
-if [ ! -f "$CONFIG_FILE" ]; then
-    echo "ERROR: Config file not found: $CONFIG_FILE"
-    echo "Available configs:"
-    find "$SCRIPT_DIR/configs/" -name '*.sh' -print0 2>/dev/null | xargs -0 -I{} basename {} .sh
+# CONFIG_SOURCE is the shell code that sets the config's variables: a source of
+# configs/<name>.sh, or the assignments rendered from a co-located YAML engine.
+if [ "$EVAL_REF_SET" = "1" ] && [ -z "${EVAL_REF//[[:space:]]/}" ]; then
+    echo "ERROR: --eval cannot be empty"
     exit 1
+fi
+
+if [ "$SERVE_ONLY" = "1" ] && [ -n "$EVAL_REF" ]; then
+    echo "ERROR: --serve-only cannot be combined with --eval"
+    exit 1
+fi
+
+CONFIG_FILE="$SCRIPT_DIR/configs/${CONFIG_NAME}.sh"
+if [[ "$CONFIG_NAME" == */* ]]; then
+    if [ -n "$EVAL_REF" ]; then
+        echo "ERROR: --eval needs a YAML engine, and there is no YAML engine for '${CONFIG_NAME}'"
+        exit 1
+    fi
+    if [[ "$CONFIG_NAME" == /* ]] || [[ "/$CONFIG_NAME/" == */../* ]] || [ ! -f "$CONFIG_FILE" ]; then
+        echo "ERROR: Config file not found: $CONFIG_FILE"
+        echo "Available configs:"
+        python3 "$SCRIPT_DIR/validate_evals.py" list-engines 2>/dev/null || true
+        exit 1
+    fi
+    CONFIG_SOURCE="source $(printf '%q' "$CONFIG_FILE")"
+else
+    _engine_lookup_rc=0
+    _engine_lookup=$(python3 "$SCRIPT_DIR/validate_evals.py" lookup-engine --engine "$CONFIG_NAME") || _engine_lookup_rc=$?
+    _engine_kind=""
+    _engine_rel=""
+    if [ "$_engine_lookup_rc" -eq 0 ]; then
+        IFS=$'\t' read -r _engine_kind _engine_rel <<< "$_engine_lookup"
+    fi
+
+    if [ "$_engine_lookup_rc" -eq 2 ]; then
+        exit 1
+    elif [ "$_engine_kind" = "yaml" ]; then
+        RENDER_ARGS=(--engine "$CONFIG_NAME")
+        if [ "$SERVE_ONLY" = "1" ]; then
+            RENDER_ARGS+=(--serve-only)
+        elif [ -n "$EVAL_REF" ]; then
+            RENDER_ARGS+=(--eval "$EVAL_REF")
+        fi
+        CONFIG_SOURCE=$(python3 "$SCRIPT_DIR/validate_evals.py" render-engine "${RENDER_ARGS[@]}") || exit 1
+    elif [ -n "$EVAL_REF" ]; then
+        echo "ERROR: --eval needs a YAML engine, and there is no YAML engine for '${CONFIG_NAME}'"
+        exit 1
+    elif [ "$_engine_kind" = "legacy" ]; then
+        CONFIG_FILE="$REPO_DIR/$_engine_rel"
+        CONFIG_SOURCE="source $(printf '%q' "$CONFIG_FILE")"
+    else
+        echo "ERROR: Config file not found: $CONFIG_FILE"
+        echo "Available configs:"
+        python3 "$SCRIPT_DIR/validate_evals.py" list-engines 2>/dev/null || true
+        exit 1
+    fi
+fi
+
+if [ -n "$EVAL_REF" ]; then
+    # shellcheck source=scripts/vllm/benchmarking/eval_env.sh
+    # shellcheck disable=SC1091
+    source "$SCRIPT_DIR/eval_env.sh"
+    unset_eval_protocol_overrides
 fi
 
 # Defaults (config can override)
@@ -276,8 +343,7 @@ SPEC_WARMUP_PROMPTS="${SPEC_WARMUP_PROMPTS:-20}"
 SPEC_REPS="${SPEC_REPS:-2}"
 SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-}"
 
-# shellcheck source=/dev/null
-source "$CONFIG_FILE"
+eval "$CONFIG_SOURCE"
 
 # Where vllm bench serve sends requests.
 if [ -n "$BASE_URL" ]; then
@@ -318,18 +384,27 @@ if [ -z "$MODEL" ]; then
     exit 1
 fi
 
+# An accuracy-only evaluation has no traffic to send. Without this check, a
+# benchmark run of it would start a server, measure nothing and exit 0.
+if [ "$BENCHMARK_MODE" = "serving" ] && [ -z "${ISL_OSL_CONFIGS// /}" ] && [ "$SKIP_BENCH_CELLS$SERVE_ONLY$DRY_RUN" = "000" ]; then
+    echo "ERROR: $CONFIG_NAME has no benchmark traffic to run (no bench_serve load, or an empty ISL_OSL_CONFIGS)"
+    exit 1
+fi
+
 if [ "$BENCHMARK_MODE" != "spec_bench" ]; then
-    if [ -z "$RANDOM_RANGE_RATIO" ]; then
-        echo "ERROR: Config must set RANDOM_RANGE_RATIO"
-        exit 1
-    fi
-    if [ -z "$EVAL_TOLERANCE" ]; then
-        echo "ERROR: Config must set EVAL_TOLERANCE"
-        exit 1
-    fi
-    if [ "$RANGE_RATIO_STYLE" != "symmetric" ] && [ "$RANGE_RATIO_STYLE" != "min" ]; then
-        echo "ERROR: RANGE_RATIO_STYLE must be 'symmetric' or 'min'"
-        exit 1
+    if [ "$SERVE_ONLY" != "1" ]; then
+        if [ -z "$RANDOM_RANGE_RATIO" ]; then
+            echo "ERROR: Config must set RANDOM_RANGE_RATIO"
+            exit 1
+        fi
+        if [ -z "$EVAL_TOLERANCE" ]; then
+            echo "ERROR: Config must set EVAL_TOLERANCE"
+            exit 1
+        fi
+        if [ "$RANGE_RATIO_STYLE" != "symmetric" ] && [ "$RANGE_RATIO_STYLE" != "min" ]; then
+            echo "ERROR: RANGE_RATIO_STYLE must be 'symmetric' or 'min'"
+            exit 1
+        fi
     fi
 else
     if [ "$START_SERVER" != "1" ]; then

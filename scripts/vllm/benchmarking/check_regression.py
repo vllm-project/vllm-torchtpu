@@ -939,12 +939,29 @@ def evaluate_eval_manifest(
     check_entries: list[dict[str, Any]] = []
 
     for check, load_spec, tolerance in resolved_checks:
+        try:
+            validate_evals.validate_active_flow_check(
+                load_spec,
+                check,
+                label=validate_evals._display_rel_path(
+                    manifest_path, contract.repo_root
+                ),
+            )
+        except ValueError as exc:
+            return _build_error_gate_result(
+                eval_id=manifest.eval_id,
+                engine=manifest.engine,
+                accelerator=detected_accelerator,
+                message=str(exc),
+                schemas_dir=contract.schemas_dir,
+            )
+
         golden_file: Path | None = None
         golden_sha: str | None = None
         if check.golden is not None:
             try:
                 golden_file = validate_evals.resolve_golden_path(
-                    contract, manifest, check.golden
+                    contract, manifest, load_spec, check.golden
                 )
             except ValueError as exc:
                 return _build_error_gate_result(
@@ -973,23 +990,6 @@ def evaluate_eval_manifest(
                 }
             )
             continue
-
-        try:
-            validate_evals.validate_active_flow_check(
-                load_spec,
-                check,
-                label=validate_evals._display_rel_path(
-                    manifest_path, contract.repo_root
-                ),
-            )
-        except ValueError as exc:
-            return _build_error_gate_result(
-                eval_id=manifest.eval_id,
-                engine=manifest.engine,
-                accelerator=detected_accelerator,
-                message=str(exc),
-                schemas_dir=contract.schemas_dir,
-            )
 
         if load_spec.runner == "bench_serve":
             if config_data is None:

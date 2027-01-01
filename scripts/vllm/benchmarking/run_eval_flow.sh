@@ -24,6 +24,7 @@ HOST=""
 HOST_PORT_CLI=0
 CONFIG_NAME=""
 EVAL_MANIFEST_CLI=""
+EVAL_ID=""
 EVAL_MANIFEST_FILE=""
 EVAL_MANIFEST_ACCELERATOR=""
 EVAL_HAS_ACTIVE_PERF_CHECK=0
@@ -183,7 +184,7 @@ while [[ $# -gt 0 ]]; do
             echo "Unknown argument: $1"
             echo "Usage: $0 (--config CONFIG_NAME | --eval EVAL_ID_OR_PATH) [--base-url URL] [--served-model-name NAME] [--eval-suites LIST] [--perf-suites LIST] [--results-dir DIR] [--run-lm-eval] [--run-code-eval] [--run-mm-eval] [--host HOST] [--port PORT] [--skip-db-upload] [--skip-perf-check] [--skip-benchmark] [--baseline-config CONFIG_NAME]"
             # shellcheck disable=SC2016
-            echo '  --results-dir defaults to $ARTIFACTS_DIR/$CONFIG_NAME when ARTIFACTS_DIR is set, else /tmp/perf_eval_$CONFIG_NAME'
+            echo '  --results-dir defaults to $ARTIFACTS_DIR/NAME when ARTIFACTS_DIR is set, else /tmp/perf_eval_NAME, where NAME is the --config name or the ID of the --eval manifest'
             parse_fail
             ;;
     esac
@@ -203,8 +204,8 @@ if [ -n "$EVAL_MANIFEST_CLI" ]; then
     if [ -n "$RESULTS_DIR" ]; then
         EARLY_EVAL_RESULTS_DIR="$RESULTS_DIR"
     else
-        _early_engine=$(python3 - "$SCRIPT_DIR" "$EVAL_MANIFEST_CLI" <<'EOF' 2>/dev/null || true
-import pathlib, re, sys
+        _early_eval_id=$(python3 - "$SCRIPT_DIR" "$EVAL_MANIFEST_CLI" <<'EOF' 2>/dev/null || true
+import pathlib, sys
 sys.path.insert(0, sys.argv[1])
 import validate_evals
 
@@ -214,9 +215,9 @@ name = None
 try:
     path = validate_evals.resolve_eval_path(ref, contract)
     data = validate_evals.load_yaml_mapping(path)
-    eng = data.get("engine")
-    if isinstance(eng, str) and validate_evals.SAFE_ID_RE.match(eng):
-        name = eng
+    eval_id = data.get("id")
+    if isinstance(eval_id, str) and validate_evals.SAFE_ID_RE.match(eval_id):
+        name = eval_id
 except Exception:
     pass
 if name is None:
@@ -229,11 +230,11 @@ if name:
     print(name)
 EOF
         )
-        if [ -n "$_early_engine" ]; then
+        if [ -n "$_early_eval_id" ]; then
             if [ -n "${ARTIFACTS_DIR:-}" ]; then
-                EARLY_EVAL_RESULTS_DIR="$ARTIFACTS_DIR/$_early_engine"
+                EARLY_EVAL_RESULTS_DIR="$ARTIFACTS_DIR/$_early_eval_id"
             else
-                EARLY_EVAL_RESULTS_DIR="/tmp/perf_eval_$_early_engine"
+                EARLY_EVAL_RESULTS_DIR="/tmp/perf_eval_$_early_eval_id"
             fi
         fi
     fi
@@ -307,6 +308,10 @@ if [ "$PERF_SUITES_CLI_SET" = "1" ] && [ -z "${PERF_SUITES_CLI// /}" ]; then
     early_fail "--perf-suites cannot be empty"
 fi
 
+extract_eval_load_params_json() {
+    python3 -c 'import json, sys; print(json.dumps(json.loads(sys.argv[1]).get("load_params") or {}, sort_keys=True))' "$1"
+}
+
 if [ -n "$EVAL_MANIFEST_CLI" ]; then
     if [ -n "$CONFIG_NAME" ]; then
         echo "ERROR: --eval cannot be combined with --config"
@@ -343,23 +348,25 @@ if [ -n "$EVAL_MANIFEST_CLI" ]; then
 import json, shlex, sys
 data = json.loads(sys.argv[1])
 print("CONFIG_NAME=" + shlex.quote(data["engine"]))
+print("EVAL_ID=" + shlex.quote(data["eval_id"]))
 print("EVAL_MANIFEST_FILE=" + shlex.quote(data["manifest_path"]))
 print("EVAL_MANIFEST_ACCELERATOR=" + shlex.quote(data.get("accelerator") or ""))
 print("EVAL_HAS_ACTIVE_PERF_CHECK=" + ("1" if data.get("has_active_perf_check") else "0"))
 print("EVAL_RESOLVED_EVAL_SUITES=" + shlex.quote(data["eval_suites"]))
 print("EVAL_RESOLVED_PERF_SUITES=" + shlex.quote(data["perf_suites"]))
-print("EVAL_LOAD_PARAMS_JSON=" + shlex.quote(json.dumps(data.get("load_params") or {}, sort_keys=True)))
 ' "$_resolved_eval_json") || early_fail "failed to parse resolved evaluation manifest"
     eval "$_eval_vars"
+    EVAL_LOAD_PARAMS_JSON=$(extract_eval_load_params_json "$_resolved_eval_json") || early_fail "failed to extract evaluation load parameters"
     EVAL_SUITES_CLI="$EVAL_RESOLVED_EVAL_SUITES"
     EVAL_SUITES_CLI_SET=1
     PERF_SUITES_CLI="$EVAL_RESOLVED_PERF_SUITES"
     PERF_SUITES_CLI_SET=1
     # Prevent ambient caller environment variables from hijacking the declared
     # benchmark or eval protocol. Assignments inside legacy configs/<id>.sh still apply.
-    unset DATASET_NAME DATASET_PATH BENCHMARK_TEMPERATURE BENCHMARK_WARMUP_RUNS \
-        EXTRA_BENCH_ARGS BENCHMARK_EXTRA_BODY EXTRA_LM_EVAL_MODEL_ARGS \
-        LM_EVAL_GEN_KWARGS BENCHMARK_MODE MM_EVAL_LIMIT MM_EVAL_BATCH_SIZE
+    # shellcheck source=scripts/vllm/benchmarking/eval_env.sh
+    # shellcheck disable=SC1091
+    source "$SCRIPT_DIR/eval_env.sh"
+    unset_eval_protocol_overrides
     _eval_warmup_runs=$(python3 -c 'import json, sys; v = json.loads(sys.argv[1]).get("bench_serve", {}).get("warmup_runs"); print("" if v is None else v)' "$EVAL_LOAD_PARAMS_JSON")
     if [ -n "$_eval_warmup_runs" ]; then
         export BENCHMARK_WARMUP_RUNS="$_eval_warmup_runs"
@@ -397,10 +404,12 @@ fi
 if [ -z "$RESULTS_DIR" ]; then
     # Under ARTIFACTS_DIR when the caller set one, so results are picked up as
     # artifacts without every step restating the path it already declared.
+    # Named after the evaluation, because --eval deletes earlier results below
+    # and one engine can have several evaluations.
     if [ -n "${ARTIFACTS_DIR:-}" ]; then
-        RESULTS_DIR="$ARTIFACTS_DIR/$CONFIG_NAME"
+        RESULTS_DIR="$ARTIFACTS_DIR/${EVAL_ID:-$CONFIG_NAME}"
     else
-        RESULTS_DIR="/tmp/perf_eval_$CONFIG_NAME"
+        RESULTS_DIR="/tmp/perf_eval_${EVAL_ID:-$CONFIG_NAME}"
     fi
 fi
 mkdir -p "$RESULTS_DIR"
@@ -455,7 +464,7 @@ run_lm_eval() {
     local load_num_concurrent="128"
     local load_seed="0,1234,None,1234"
     local load_limit=""
-    if [ -n "$EVAL_MANIFEST_FILE" ]; then
+    if [ "$EVAL_LOAD_PARAMS_JSON" != "{}" ]; then
         local _task_params
         _task_params=$(python3 -c '
 import json, shlex, sys
@@ -615,7 +624,7 @@ run_mm_eval() {
     local mm_workdir="${RESULTS_DIR}/${task}_evalscope"
     local mm_limit="${MM_EVAL_LIMIT:-4}"
     local mm_batch_size="${MM_EVAL_BATCH_SIZE:-128}"
-    if [ -n "$EVAL_MANIFEST_FILE" ]; then
+    if [ "$EVAL_LOAD_PARAMS_JSON" != "{}" ]; then
         local _mm_params
         _mm_params=$(python3 -c '
 import json, shlex, sys
@@ -754,10 +763,47 @@ append_all_eval_suites() {
     done
 }
 
+# A YAML engine is rendered to the assignments a configs/<name>.sh makes.
+# Subfolder configs (for example `kimi-k3-megakernel/p1-c1`) are always legacy
+# shell files under `configs/` because YAML engine IDs cannot contain `/`.
 CONFIG_FILE="$SCRIPT_DIR/configs/${CONFIG_NAME}.sh"
-if [ ! -f "$CONFIG_FILE" ]; then
-    echo "ERROR: Config file not found: $CONFIG_FILE"
-    exit 1
+ENGINE_EVAL_ARGS=()
+if [[ "$CONFIG_NAME" == */* ]]; then
+    if [[ "$CONFIG_NAME" == /* ]] || [[ "/$CONFIG_NAME/" == */../* ]] || [ ! -f "$CONFIG_FILE" ]; then
+        echo "ERROR: Config file not found: $CONFIG_FILE"
+        exit 1
+    fi
+    CONFIG_SOURCE="source $(printf '%q' "$CONFIG_FILE")"
+else
+    _engine_lookup_rc=0
+    _engine_lookup=$(python3 "$SCRIPT_DIR/validate_evals.py" lookup-engine --engine "$CONFIG_NAME") || _engine_lookup_rc=$?
+    _engine_kind=""
+    _engine_rel=""
+    if [ "$_engine_lookup_rc" -eq 0 ]; then
+        IFS=$'\t' read -r _engine_kind _engine_rel <<< "$_engine_lookup"
+    fi
+
+    if [ "$_engine_lookup_rc" -eq 2 ]; then
+        exit 1
+    elif [ "$_engine_kind" = "yaml" ]; then
+        CONFIG_FILE="$REPO_DIR/$_engine_rel"
+        if [ -n "$EVAL_MANIFEST_FILE" ]; then
+            ENGINE_EVAL_ARGS=(--eval "$EVAL_MANIFEST_FILE")
+        else
+            # Under --config on a YAML engine, keep legacy suite selection while
+            # taking load parameters for suites named in the default evaluation so
+            # both entry points send the same parameters for shared goldens.
+            _default_eval_json=$(python3 "$SCRIPT_DIR/validate_evals.py" resolve --eval "$CONFIG_NAME") || exit 1
+            EVAL_LOAD_PARAMS_JSON=$(extract_eval_load_params_json "$_default_eval_json") || exit 1
+        fi
+        CONFIG_SOURCE=$(python3 "$SCRIPT_DIR/validate_evals.py" render-engine --engine "$CONFIG_NAME" "${ENGINE_EVAL_ARGS[@]}") || exit 1
+    elif [ "$_engine_kind" = "legacy" ]; then
+        CONFIG_FILE="$REPO_DIR/$_engine_rel"
+        CONFIG_SOURCE="source $(printf '%q' "$CONFIG_FILE")"
+    else
+        echo "ERROR: Config file not found: $CONFIG_FILE"
+        exit 1
+    fi
 fi
 
 # Read config-declared suite defaults in an isolated subshell before launching.
@@ -781,7 +827,7 @@ _config_vars=$(
         RANDOM_RANGE_RATIO=""
         BENCHMARK_TEMPERATURE="${BENCHMARK_TEMPERATURE:-}"
         BENCHMARK_WARMUP_RUNS="${BENCHMARK_WARMUP_RUNS:-0}"
-        source "$1" >/dev/null
+        eval "$1" >/dev/null
         for var in LM_EVAL_TASKS EVAL_SUITES PERF_SUITES JSON_SCHEMA_TASK_CONFIG; do
             printf "%s=%q\n" "$var" "${!var}"
         done
@@ -793,7 +839,7 @@ _config_vars=$(
         printf "CONFIG_RANDOM_RANGE_RATIO=%q\n" "$RANDOM_RANGE_RATIO"
         printf "CONFIG_BENCHMARK_TEMPERATURE=%q\n" "$BENCHMARK_TEMPERATURE"
         printf "CONFIG_BENCHMARK_WARMUP_RUNS=%q\n" "$BENCHMARK_WARMUP_RUNS"
-    ' _ "$CONFIG_FILE"
+    ' _ "$CONFIG_SOURCE"
 ) || {
     echo "ERROR: Failed to read config defaults from $CONFIG_FILE" >&2
     exit 1
@@ -854,7 +900,7 @@ EOF
     fi
 fi
 
-if [ -n "$EVAL_MANIFEST_FILE" ]; then
+if [ "$EVAL_LOAD_PARAMS_JSON" != "{}" ]; then
     _js_task_cfg=$(python3 -c 'import json, sys; print(json.loads(sys.argv[1]).get("json_schema", {}).get("task_config", ""))' "$EVAL_LOAD_PARAMS_JSON")
     if [ -n "$_js_task_cfg" ]; then
         if [ -f "$_js_task_cfg" ]; then
@@ -1071,6 +1117,7 @@ echo "Running benchmarks for $CONFIG_NAME..."
 BENCH_ARGS=(
   --config "$CONFIG_NAME"
   --results-dir "$RESULTS_DIR"
+  "${ENGINE_EVAL_ARGS[@]}"
 )
 if [ "$BOOT_SERVER" = "1" ]; then
   BENCH_ARGS+=(--keep-alive --port "$PORT")
@@ -1122,7 +1169,7 @@ if isinstance(max_seqs, int) and not isinstance(max_seqs, bool) and max_seqs > 0
 else:
     print(16)
 ' "$RESULTS_DIR/config.json")
-if [ -n "$EVAL_MANIFEST_FILE" ]; then
+if [ "$EVAL_LOAD_PARAMS_JSON" != "{}" ]; then
     _js_conc=$(python3 -c 'import json, sys; v = json.loads(sys.argv[1]).get("json_schema", {}).get("num_concurrent"); print("" if v is None else v)' "$EVAL_LOAD_PARAMS_JSON")
     if [ -n "$_js_conc" ]; then
         JSON_SCHEMA_CONCURRENCY="$_js_conc"

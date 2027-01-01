@@ -88,6 +88,7 @@ def _make_mini_repo(tmp_path: pathlib.Path) -> pathlib.Path:
         "params:\n"
         "  isl_osl: ['1024:1024']\n"
         "  concurrency: [64]\n"
+        "  random_range_ratio: 0.8\n"
     )
     (bench / "baselines" / "eval" / "demo-model.mmlu_pro.baseline.json").write_text(
         json.dumps(
@@ -115,7 +116,11 @@ def _make_mini_repo(tmp_path: pathlib.Path) -> pathlib.Path:
                     "engine": "demo-model",
                     "load": "bench_serve",
                     "accelerator": "v7x",
-                    "params": {"isl_osl": ["1024:1024"], "concurrency": [64]},
+                    "params": {
+                        "isl_osl": ["1024:1024"],
+                        "concurrency": [64],
+                        "random_range_ratio": 0.8,
+                    },
                 },
                 "isl1024_osl1024_c64": {
                     "completed": 320,
@@ -150,7 +155,13 @@ def _make_mini_repo(tmp_path: pathlib.Path) -> pathlib.Path:
 def _write_passing_results(results_dir: pathlib.Path) -> None:
     results_dir.mkdir(parents=True, exist_ok=True)
     (results_dir / "config.json").write_text(
-        json.dumps({"isl_osl_configs": "1024:1024", "concurrency_options": "64"})
+        json.dumps(
+            {
+                "isl_osl_configs": "1024:1024",
+                "concurrency_options": "64",
+                "random_range_ratio": 0.8,
+            }
+        )
     )
     (results_dir / "results_mmlu_pro.json").write_text(
         json.dumps(
@@ -540,6 +551,43 @@ def test_validate_requires_the_suffix_the_freeze_check_looks_for(tmp_path):
     assert "must end in .baseline.json" in errors[0]
 
 
+@pytest.mark.parametrize("golden_rel", [_DEMO_EVAL_GOLDEN, _DEMO_PERF_GOLDEN])
+def test_default_eval_must_name_the_goldens_that_config_finds(tmp_path, golden_rel):
+    repo = _make_mini_repo(tmp_path)
+    other_rel = golden_rel.replace(".baseline.json", ".other.baseline.json")
+    (repo / golden_rel).rename(repo / other_rel)
+    evals = (repo / _DEMO_EVAL_REL).parent
+    text = (evals / "demo-model.yaml").read_text().replace(golden_rel, other_rel)
+    (evals / "demo-model.yaml").write_text(text)
+    errors = validate_evals.validate_repo(repo)
+    assert len(errors) == 1
+    assert "the default evaluation must name golden" in errors[0]
+
+    # Only the default evaluation stands in for --config.
+    (evals / "demo-model.yaml").unlink()
+    (evals / "demo-model.other.yaml").write_text(
+        text.replace("id: demo-model\n", "id: demo-model.other\n")
+    )
+    assert validate_evals.validate_repo(repo) == []
+
+
+def test_default_eval_rejects_model_local_golden_shadowing_legacy_baseline(tmp_path):
+    """Default eval cannot shadow an existing legacy baseline with a local golden."""
+    repo = _make_mini_repo(tmp_path)
+    local_rel = (
+        "src/vllm_torchtpu/models/demo_model/validation/baselines/"
+        "demo-model.mmlu_pro.baseline.json"
+    )
+    local_path = repo / local_rel
+    local_path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(repo / _DEMO_EVAL_GOLDEN, local_path)
+    manifest = repo / _DEMO_EVAL_REL
+    manifest.write_text(manifest.read_text().replace(_DEMO_EVAL_GOLDEN, local_rel))
+    errors = validate_evals.validate_repo(repo)
+    assert len(errors) == 1
+    assert "legacy baseline exists" in errors[0]
+
+
 def test_evals_on_two_chips_share_an_accuracy_golden_but_not_a_speed_golden(tmp_path):
     repo = _make_mini_repo(tmp_path)
     evals = (repo / _DEMO_EVAL_REL).parent
@@ -713,7 +761,13 @@ def test_check_regression_eval_manifest_missing_result_and_missing_golden(tmp_pa
     empty_results = tmp_path / "empty_results"
     empty_results.mkdir()
     (empty_results / "config.json").write_text(
-        json.dumps({"isl_osl_configs": "1024:1024", "concurrency_options": "64"})
+        json.dumps(
+            {
+                "isl_osl_configs": "1024:1024",
+                "concurrency_options": "64",
+                "random_range_ratio": 0.8,
+            }
+        )
     )
 
     # Delete the perf golden file to test MISSING_GOLDEN alongside MISSING_RESULT.
@@ -1269,7 +1323,13 @@ def test_check_regression_eval_fails_on_load_param_mismatches(tmp_path):
 
     # Restore config.json and fail closed when lm_eval results lack a config block.
     (results_dir / "config.json").write_text(
-        json.dumps({"isl_osl_configs": "1024:1024", "concurrency_options": "64"})
+        json.dumps(
+            {
+                "isl_osl_configs": "1024:1024",
+                "concurrency_options": "64",
+                "random_range_ratio": 0.8,
+            }
+        )
     )
     (results_dir / "results_mmlu_pro.json").write_text(
         json.dumps(
@@ -1481,6 +1541,7 @@ def test_check_regression_eval_fails_on_load_param_mismatches(tmp_path):
         "params:\n"
         "  isl_osl: ['1024:1024']\n"
         "  concurrency: [64]\n"
+        "  random_range_ratio: 0.8\n"
         "  warmup_runs: 1\n"
     )
     perf_golden = repo / _DEMO_PERF_GOLDEN
@@ -1507,6 +1568,7 @@ def test_check_regression_eval_fails_on_load_param_mismatches(tmp_path):
             {
                 "isl_osl_configs": "1024:1024",
                 "concurrency_options": "64",
+                "random_range_ratio": 0.8,
                 "benchmark_warmup_runs": 0,
             }
         )
@@ -1522,6 +1584,7 @@ def test_check_regression_eval_fails_on_load_param_mismatches(tmp_path):
             {
                 "isl_osl_configs": "1024:1024",
                 "concurrency_options": "64",
+                "random_range_ratio": 0.8,
                 "benchmark_warmup_runs": 1,
             }
         )
@@ -1754,8 +1817,26 @@ def test_perf_manifest_without_accelerator_rejected_by_validator_and_gate(
     [
         ("accuracy", "lm_eval", "mmlu_pro", "{temperature: 0}", "temperature"),
         ("accuracy", "lm_eval", "mmlu_pro", "{concurrency: [64]}", "concurrency"),
-        ("perf", "bench_serve", "bench_serve", '{seed: "0,1234,None,1234"}', "seed"),
-        ("perf", "bench_serve", "bench_serve", "{limit: 100}", "limit"),
+        (
+            "perf",
+            "bench_serve",
+            "bench_serve",
+            (
+                '{isl_osl: ["1024:1024"], concurrency: [64], '
+                'random_range_ratio: 0.8, seed: "0,1234,None,1234"}'
+            ),
+            "seed",
+        ),
+        (
+            "perf",
+            "bench_serve",
+            "bench_serve",
+            (
+                '{isl_osl: ["1024:1024"], concurrency: [64], '
+                "random_range_ratio: 0.8, limit: 100}"
+            ),
+            "limit",
+        ),
         ("accuracy", "evalscope", "mmmu_pro", '{seed: "42"}', "seed"),
         ("accuracy", "json_schema", "json_schema", "{limit: 10}", "limit"),
     ],
@@ -2017,7 +2098,13 @@ def test_check_regression_eval_validates_golden_meta_at_runtime(
     results_dir = tmp_path / "results"
     _write_passing_results(results_dir)
     (results_dir / "config.json").write_text(
-        json.dumps({"isl_osl_configs": "1024:1024", "concurrency_options": "64"})
+        json.dumps(
+            {
+                "isl_osl_configs": "1024:1024",
+                "concurrency_options": "64",
+                "random_range_ratio": 0.8,
+            }
+        )
     )
     golden_path = repo / golden_rel
     data = json.loads(golden_path.read_text())
@@ -2190,7 +2277,13 @@ def test_load_eval_results_rejects_booleans_and_preserves_nan_rejection(
     results_dir = tmp_path / "bool_results"
     _write_passing_results(results_dir)
     (results_dir / "config.json").write_text(
-        json.dumps({"isl_osl_configs": "1024:1024", "concurrency_options": "64"})
+        json.dumps(
+            {
+                "isl_osl_configs": "1024:1024",
+                "concurrency_options": "64",
+                "random_range_ratio": 0.8,
+            }
+        )
     )
     # Boolean accuracy value must never be coerced to 1.0.
     (results_dir / "results_mmlu_pro.json").write_text(
@@ -2328,6 +2421,36 @@ def test_load_eval_results_rejects_booleans_and_preserves_nan_rejection(
     )
     assert check_regression.main() == 2
     assert not out_json.exists()
+
+
+@pytest.mark.parametrize("omitted", ["isl_osl", "concurrency", "random_range_ratio"])
+def test_load_schema_requires_bench_serve_traffic_params(tmp_path, omitted):
+    repo = _make_mini_repo(tmp_path)
+    params = {
+        "isl_osl": ["1024:1024"],
+        "concurrency": [64],
+        "random_range_ratio": 0.8,
+    }
+    params.pop(omitted)
+    bad_load = repo / "scripts" / "vllm" / "benchmarking" / "loads" / "incomplete.yaml"
+    bad_load.write_text(
+        "schema_version: 1\n"
+        "id: incomplete\n"
+        "kind: perf\n"
+        "runner: bench_serve\n"
+        "suite: bench_serve\n"
+        f"params: {json.dumps(params)}\n"
+    )
+    errors = validate_evals.validate_repo(repo)
+    assert any("schema violation" in err and omitted in err for err in errors), errors
+
+    data = validate_evals.load_yaml_mapping(bad_load)
+    with pytest.raises(ValueError, match="schema violation"):
+        validate_evals._validate_with_jsonschema(
+            data,
+            repo / "scripts" / "vllm" / "benchmarking" / "schema" / "load.schema.json",
+            label=str(bad_load),
+        )
 
 
 @pytest.mark.parametrize(
@@ -2535,6 +2658,14 @@ def test_multi_root_index_resolves_vllm_and_upstream_and_model_local_goldens(tmp
             "src/vllm_torchtpu/models/demo_model/validation/evals/sub/x.yaml",
             "must be direct '*.yaml' files",
         ),
+        (
+            "src/vllm_torchtpu/models/demo_model/validation/engines/extra.yml",
+            "must be direct '*.yaml' files",
+        ),
+        (
+            "src/vllm_torchtpu/models/demo_model/validation/engines/sub/x.yaml",
+            "must be direct '*.yaml' files",
+        ),
     ],
 )
 def test_validate_rejects_undeclared_validation_files(
@@ -2572,11 +2703,13 @@ def test_wheel_excludes_validation_files(tmp_path):
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text("# test module\n")
 
-    pilot_rel = (
-        "src/vllm_torchtpu/models/qwen3_5/validation/evals/qwen3.5-35b-fp8-tp4-ep.yaml"
-    )
-    (pkg_repo / pilot_rel).parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(_REPO_ROOT / pilot_rel, pkg_repo / pilot_rel)
+    for pilot_rel in (
+        "src/vllm_torchtpu/models/qwen3_5/validation/evals/qwen3.5-35b-fp8-tp4-ep.yaml",
+        "src/vllm_torchtpu/models/qwen3_5/validation/engines/"
+        "qwen3.5-35b-fp8-tp4-ep.yaml",
+    ):
+        (pkg_repo / pilot_rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(_REPO_ROOT / pilot_rel, pkg_repo / pilot_rel)
 
     for val_rel in (
         "src/vllm_torchtpu/models/qwen3_5/validation/__init__.py",
