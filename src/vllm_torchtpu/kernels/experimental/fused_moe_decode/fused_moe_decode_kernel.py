@@ -176,43 +176,42 @@ def _balance_replicas(touched, loads, *, n, r):
     return flags
 
 
-# Greedy passes of the half-expert replica assignment (_balance_replica_halves):
-# moving one half per visit, a whole expert takes two visits. On sigma-1.2
-# log-normal top-8 routing over 8 x 36 experts with 18 replicas per rank, the
-# busiest rank streams 0.16-0.29 experts fewer than the whole-expert balance
-# after three passes, from 1 to 64 tokens (and 0.07 less after two).
-_HALF_PASSES = 3
+# Greedy passes of the block-granular replica assignment
+# (_balance_replica_blocks). On sigma-1.2 log-normal top-8 routing over 8 x 36
+# experts with 18 replicas per rank, in 8 blocks per expert, the busiest rank
+# streams 0.07-0.21 experts fewer after three passes than a balance that moves
+# half experts, from 1 to 64 tokens (0.03-0.15 fewer after two).
+_BLOCK_PASSES = 3
 # Padded tokens up to which the routed kernel's dense loop reorders its work
-# (half-expert balance, a fixed expert streamed before the balance); from
+# (block-granular balance, a lead expert streamed before the balance); from
 # _COMPACT_MIN_TOKENS the compact loop keeps whole experts in slot order, and
 # a dense loop forced there keeps its numerics.
 _DENSE_REORDER_MAX_TOKENS = 64
 
 
-def _balance_replica_halves(touched, loads, *, n, r):
-    """_balance_replicas with half experts: halves[b][j] in {0, 1, 2} of block
-    b's replicated expert j run on its holder (the holder takes the second
-    half of the expert's blocks first). Each visit moves one half toward the
-    lighter holder when that leaves the two holders' loads (in halves) closer.
-    The first visit of each expert knows it is all at its own block."""
-    loads = [2 * load for load in loads]
-    halves = [[0] * r for _ in range(n)]
-    for _ in range(_HALF_PASSES):
+def _balance_replica_blocks(touched, loads, *, n, r, nblk):
+    """_balance_replicas in intermediate blocks: moved[b][j] of the nblk
+    blocks of block b's replicated expert j run on its holder, its last ones
+    (the owner keeps blocks 0 .. nblk - moved[b][j] - 1).
+    Each visit moves the blocks (either way) that bring the two holders'
+    loads, in blocks, closest together: half their difference, rounded down,
+    within what the expert holds. touched and loads as _balance_replicas'."""
+    loads = [nblk * load for load in loads]
+    moved = [[0] * r for _ in range(n)]
+    for _ in range(_BLOCK_PASSES):
         for b in range(n):
             for j in range(r):
                 other = replica_holder_block(b, j, n)
-                give = touched[b][j] & (loads[other] + 1 < loads[b])
-                if isinstance(halves[b][j], int):
-                    delta = give.astype(jnp.int32)
-                else:
-                    give = give & (halves[b][j] < 2)
-                    take = touched[b][j] & (loads[b] + 1 < loads[other])
-                    take = take & (halves[b][j] > 0)
-                    delta = jnp.where(give, 1, jnp.where(take, -1, 0)).astype(jnp.int32)
+                # Floored, not truncated: a difference of -1 may move a block
+                # back, which leaves the pair as even and costs fewer scalar
+                # ops per visit than rounding toward 0.
+                want = lax.shift_right_arithmetic(loads[b] - loads[other], 1)
+                delta = jnp.minimum(jnp.maximum(want, -moved[b][j]), nblk - moved[b][j])
+                delta = jnp.where(touched[b][j], delta, 0).astype(jnp.int32)
                 loads[b] = loads[b] - delta
                 loads[other] = loads[other] + delta
-                halves[b][j] = halves[b][j] + delta
-    return halves
+                moved[b][j] = moved[b][j] + delta
+    return moved
 
 
 def _assign_replicas(touched_ref, rank_ref, load_ref, active_ref, moved, *, e, r, n):
@@ -394,7 +393,7 @@ def _routed_kernel(
     routed_scale,
     replicas=0,
     local_experts=None,
-    halves=False,
+    blocks=False,
     early=False,
     **kwargs,
 ):
@@ -555,28 +554,25 @@ def _routed_kernel(
                     for j in range(replicas)
                 ]
             )
-        if halves:
-            moved_halves = _balance_replica_halves(
-                replicated, loads, n=n_ranks, r=replicas
+        if blocks:
+            nblk = kwargs["i"] // kwargs["ib"]
+            moved_blocks = _balance_replica_blocks(
+                replicated, loads, n=n_ranks, r=replicas, nblk=nblk
             )
             for b in range(n_ranks):
                 for j in range(replicas):
-                    moved[b * replicas + j] = moved_halves[b][j]
-            # Half 2 s + 1 (the second half of slot s's blocks) moves first.
+                    moved[b * replicas + j] = moved_blocks[b][j]
+            # active_ref[s] = lo << 8 | hi: slot s streams blocks lo .. hi - 1.
             for s in range(e_local):
-                bit = slot_bit(s)
-                first, second = bit, bit
+                hi = nblk * slot_bit(s)
                 if s < replicas:
-                    away = moved[block * replicas + s]
-                    first = jnp.where(away < 2, bit, 0)
-                    second = jnp.where(away == 0, bit, 0)
-                active_ref[2 * s] = first
-                active_ref[2 * s + 1] = second
+                    hi = jnp.where(hi != 0, nblk - moved[block * replicas + s], 0)
+                active_ref[s] = hi
             for j in range(replicas):
                 away = moved[replica_source_block(block, j, n_ranks) * replicas + j]
-                bit = slot_bit(e_local + j)
-                active_ref[2 * (e_local + j)] = jnp.where(away == 2, bit, 0)
-                active_ref[2 * (e_local + j) + 1] = jnp.where(away > 0, bit, 0)
+                active_ref[e_local + j] = jnp.where(
+                    away > 0, lax.shift_left(nblk - away, 8) | nblk, 0
+                )
             return
         flags = _balance_replicas(replicated, loads, n=n_ranks, r=replicas)
         for b in range(n_ranks):
@@ -611,7 +607,7 @@ def _routed_kernel(
         n_ranks=n_ranks,
         replica_hbm=tuple(w_hbm[4:8]) if replicas else None,
         local_experts=local_experts,
-        halves=halves,
+        blocks=blocks,
         first_slot=first_slot if early else None,
         prologue=prologue,
         x_ready=x_ready,
@@ -877,7 +873,7 @@ def _kernel(
     swiglu_limit=None,
     replica_hbm=None,
     local_experts=None,
-    halves=False,
+    blocks=False,
     first_slot=None,
     prologue=None,
     x_ready=None,
@@ -959,10 +955,10 @@ def _kernel(
     w1 scale, w2 scale) HBM refs of this rank's replica slots; expert slots
     local_experts .. experts - 1 stream from them, slot e - local_experts.
 
-    halves (static, blocked mode with an even block count): active_ref and
-    ids_ref hold half experts, 2 E of them, half 2 e + k streaming blocks
-    k nblk / 2 .. (k + 1) nblk / 2 - 1 of slot e; a replicated expert may run
-    one half on each of its holders (_balance_replica_halves).
+    blocks (static, blocked dense mode): the replica balance assigns blocks
+    (_balance_replica_blocks), so active_ref[e] holds lo << 8 | hi, slot e
+    streaming blocks lo .. hi - 1 (0: none), and ids_ref, past its E
+    compacted slot ids, holds the ring units themselves, e nblk + block each.
 
     one_hop: (pack [m, w], recv [n, m, w] bf16 refs, live) for the TP
     all-reduce of a step whose live rows (the int32 scalar live(), read after
@@ -984,10 +980,8 @@ def _kernel(
     loop read), x_ready makes shared_gate_ref valid.
     """
     nblk = 1 if ib is None else i // ib
-    # Ring units per entry of ids_ref: an expert's blocks, or half of them.
-    group = nblk // 2 if halves else nblk
-    if halves and (ib is None or nblk % 2 or compact is not None):
-        raise ValueError("half experts need blocked, dense mode and even blocks")
+    if blocks and (ib is None or compact is not None):
+        raise ValueError("block balance needs blocked, dense mode")
     if compact is not None:
         x3, xg, xg_s, cg, yg, tok_v, tok, tok_sem = compact_scratch
     qmax = float(jnp.finfo(weight_dtype).max)
@@ -1016,10 +1010,10 @@ def _kernel(
 
     def unit_slot(step):
         """(expert slot, block index) of blocked ring unit `step`."""
-        entry = ids_ref[step // group]
-        if not halves:
-            return entry, step % nblk
-        return lax.shift_right_logical(entry, 1), (entry & 1) * group + step % group
+        if not blocks:
+            return ids_ref[step // nblk], step % nblk
+        unit = ids_ref[experts + step]
+        return unit // nblk, unit % nblk
 
     def sources(e):
         """[(expert index, (w1, w2, w1 scale, w2 scale) HBM refs, condition)]
@@ -1107,11 +1101,14 @@ def _kernel(
         n_rep = experts - local_experts
         order = order[n_rep:local_experts] + order[:n_rep] + order[local_experts:]
         first = first_slot()
-        # Its units lead the ring (see the compaction below): stream them now.
-        lead = [2 * first, 2 * first + 1] if halves else [first]
-        for k, entry in enumerate(lead):
-            ids_ref[k] = entry
+        # Its units lead the ring (the compaction below puts it first, with
+        # its blocks from 0): stream them now.
         n_early = 1 if ib is None else min(nb, nblk)
+        if blocks:
+            for k in range(n_early):
+                ids_ref[experts + k] = first * nblk + k
+        else:
+            ids_ref[0] = first
 
         @pl.when(first >= 0)
         def prime_first():
@@ -1126,11 +1123,25 @@ def _kernel(
     # Compact the active slot ids, unrolled and branch-free: each slot id is
     # stored at the next free position, which only an active slot claims.
     count = jnp.int32(0)
-    for e in [2 * s + k for s in order for k in (0, 1)] if halves else order:
+    for e in order:
         ids_ref[count] = jnp.int32(e)
         count = count + (active_ref[e] != 0).astype(jnp.int32)
-    # Ring units: one per active expert, or `group` per active entry (blocked).
-    units = count if ib is None else count * group
+    # Ring units: one per active expert, or its blocks (blocked).
+    units = count if ib is None else count * nblk
+    if blocks:
+
+        def list_units(k, total):
+            """Append slot ids_ref[k]'s blocks to the ring units."""
+            e = ids_ref[k]
+            lo = lax.shift_right_logical(active_ref[e], 8)
+            hi = active_ref[e] & 255
+            # Branch-free: all nblk stores, the ones past hi overwritten by
+            # the next slot's (ids_ref has nblk entries of slack).
+            for b in range(nblk):
+                ids_ref[experts + total + b] = e * nblk + lo + b
+            return total + hi - lo
+
+        units = lax.fori_loop(0, count, list_units, jnp.int32(0))
 
     def first_matmul(w1, lhs=None, scales=None):
         """xq @ w1 ([h, 2 width] ref) in f32, each _Q_BLOCK-row slab of w1
@@ -1893,17 +1904,20 @@ def _launch(
     )
     w = i if ib is None else ib  # ring slot width
     chunk = h // n_ranks
-    # In the routed kernel's dense loop a never-moved expert streams before
-    # the replica balance runs (_kernel's first_slot), and the balance may
-    # split an expert's blocks between its holders (halves).
+    # In the routed kernel's dense loop a lead expert streams before the
+    # replica balance runs (_kernel's first_slot), and the balance may split
+    # an expert's blocks between its holders (blocks).
     reorder = (
         body is _routed_kernel
         and replicas > 0
         and compact is None
         and m <= _DENSE_REORDER_MAX_TOKENS
     )
-    halves = reorder and ib is not None and (i // ib) % 2 == 0
-    entries = 2 * slots_total if halves else slots_total
+    blocks = reorder and ib is not None
+    # active_ref packs a block range into one word (lo << 8 | hi).
+    assert not blocks or i // ib < 256, "block balance packs fewer than 256 blocks"
+    # With blocks, ids_ref also lists the ring units (see _kernel).
+    entries = slots_total + (slots_total + 1) * (i // ib) if blocks else slots_total
     if rows is None:
         out_rows, wire = m, hidden_dtype
         acc_bf16_shape, recv_shape, red_shape = (m, h), (n_ranks, m, chunk), (m, chunk)
@@ -1931,7 +1945,7 @@ def _launch(
         **body_kwargs,
     )
     if reorder:
-        body = functools.partial(body, halves=halves, early=True)
+        body = functools.partial(body, blocks=blocks, early=True)
     compact_scratch = []
     if compact is not None:
         c = -(-m // compact) * compact
@@ -1950,7 +1964,7 @@ def _launch(
     if replicas:
         body = functools.partial(body, replicas=replicas, local_experts=experts)
         replica_scratch = [
-            pltpu.SMEM((entries,), jnp.int32),
+            pltpu.SMEM((slots_total,), jnp.int32),
             pltpu.SMEM((n_ranks * replicas,), jnp.int32),
         ]
         replica_operands = tuple(replica_weights)

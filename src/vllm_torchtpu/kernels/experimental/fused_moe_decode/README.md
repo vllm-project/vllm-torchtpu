@@ -76,9 +76,9 @@ hop; the rows past them (padding rows, which route nowhere) come back 0
 instead of the shared expert's output.
 
 Up to 64 padded rows (the dense loop) the replica balance may split a
-replicated expert's blocks in two halves, one on each holder, so that
-expert's sum runs on two ranks: its output can differ in the last bits from
-a whole-expert balance.
+replicated expert's intermediate blocks between its two holders (the holder
+takes the last ones), so that expert's sum runs on two ranks: its output can
+differ in the last bits from a whole-expert balance.
 
 ### Serving
 

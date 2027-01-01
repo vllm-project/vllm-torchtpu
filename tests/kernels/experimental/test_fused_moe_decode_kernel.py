@@ -530,38 +530,42 @@ def test_replica_placement():
         assert held == {(b, j) for b in range(n) for j in range(REPLICAS)}
 
 
-def test_replica_halves_balance():
-    """Half-expert replica balance: every touched replicated expert's two
-    halves each run on exactly one of its holders, untouched ones stay home,
-    and on a hot block the busiest rank streams fewer halves than twice the
-    whole-expert balance's busiest (3 vs 4 here: 3 touched experts at block
-    0, two of them replicated to block 1)."""
+def test_replica_blocks_balance():
+    """Block-granular replica balance: every touched replicated expert's
+    blocks each run on exactly one of its holders (the holder takes the last
+    ones), untouched ones stay home, and on a hot block the busiest rank
+    streams fewer blocks than the whole-expert balance's busiest (3 touched
+    experts at block 0, two of them replicated to block 1: 6 blocks vs 2
+    whole experts of 4)."""
     rng = np.random.default_rng(5)
+    nblk = 4
     for n, r in ((2, 2), (8, REPLICAS), (8, 18)):
         for _ in range(20):
             touched_np = rng.random((n, r)) < 0.4
             own = touched_np.sum(1) + rng.integers(0, 4, n)
             touched = [[jnp.asarray(t) for t in row] for row in touched_np]
             loads = [jnp.int32(v) for v in own]
-            halves = kernel_module._balance_replica_halves(touched, loads, n=n, r=r)
-            got = np.asarray([[int(v) for v in row] for row in halves])
-            assert ((got >= 0) & (got <= 2)).all()
+            moved = kernel_module._balance_replica_blocks(
+                touched, loads, n=n, r=r, nblk=nblk
+            )
+            got = np.asarray([[int(v) for v in row] for row in moved])
+            assert ((got >= 0) & (got <= nblk)).all()
             assert (got[~touched_np] == 0).all()
-            per_rank = 2 * own
+            per_rank = nblk * own
             for b in range(n):
                 for j in range(r):
                     per_rank[b] -= got[b, j]
                     per_rank[replica_holder_block(b, j, n)] += got[b, j]
-            assert per_rank.sum() == 2 * own.sum() and (per_rank >= 0).all()
+            assert per_rank.sum() == nblk * own.sum() and (per_rank >= 0).all()
     touched = [[jnp.asarray(True)] * 2, [jnp.asarray(False)] * 2]
     loads = [jnp.int32(3), jnp.int32(0)]
-    halves = kernel_module._balance_replica_halves(touched, loads, n=2, r=2)
+    moved = kernel_module._balance_replica_blocks(touched, loads, n=2, r=2, nblk=nblk)
     flags = kernel_module._balance_replicas(touched, loads, n=2, r=2)
-    half_loads = [6 - int(halves[0][0]) - int(halves[0][1])]
-    half_loads.append(int(halves[0][0]) + int(halves[0][1]))
+    block_loads = [3 * nblk - int(moved[0][0]) - int(moved[0][1])]
+    block_loads.append(int(moved[0][0]) + int(moved[0][1]))
     whole_loads = [3 - int(flags[0][0]) - int(flags[0][1])]
     whole_loads.append(int(flags[0][0]) + int(flags[0][1]))
-    assert max(half_loads) == 3 and 2 * max(whole_loads) == 4
+    assert max(block_loads) == 6 and nblk * max(whole_loads) == 8
 
 
 def _xla_routes(scores, bias, renormalize=True):
@@ -826,8 +830,8 @@ def test_one_hop_all_reduce_matches_two_hops(
 @pytest.mark.parametrize("m", [8, 32])
 @pytest.mark.parametrize("routes", ["fixed", "replicated"])
 def test_dense_reorder_matches_slot_order(setup, monkeypatch, m, routes):
-    """Up to _DENSE_REORDER_MAX_TOKENS rows the routed kernel streams a
-    never-moved expert first and balances half experts; the output matches
+    """Up to _DENSE_REORDER_MAX_TOKENS rows the routed kernel streams a lead
+    expert first and balances replicas by blocks; the output matches
     the same call with both off (whole experts in slot order) up to the
     accumulation order, and ranks agree."""
     rng = np.random.default_rng(1000 + m)
