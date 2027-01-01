@@ -2107,18 +2107,20 @@ def fused_ep_moe_v2(
         tokens = tokens.reshape(-1, in_packing, h_per_in)
 
     if padded_top_k > top_k:
-        topk_ids = jnp.pad(
-            topk_ids,
-            ((0, 0), (0, padded_top_k - top_k)),
-            mode="constant",
-            constant_values=-1,
-        )
-        topk_weights = jnp.pad(
-            topk_weights,
-            ((0, 0), (0, padded_top_k - top_k)),
-            mode="constant",
-            constant_values=0,
-        )
+        if topk_ids.shape[-1] < padded_top_k:
+            topk_ids = jnp.pad(
+                topk_ids,
+                ((0, 0), (0, padded_top_k - topk_ids.shape[-1])),
+                mode="constant",
+                constant_values=-1,
+            )
+        if topk_weights.shape[-1] < padded_top_k:
+            topk_weights = jnp.pad(
+                topk_weights,
+                ((0, 0), (0, padded_top_k - topk_weights.shape[-1])),
+                mode="constant",
+                constant_values=0,
+            )
 
     acc_bt = math.gcd(bt, 16)
     hbm_spec = pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)

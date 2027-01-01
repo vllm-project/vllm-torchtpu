@@ -255,3 +255,87 @@ def test_routing_counts_are_declared_unset(capture_runner):
     assert getattr(layer, moe_routing_counts.DP_RANK_ATTR) is None
     # Returns before any tensor op.
     moe_routing_counts.count(layer, object())
+
+
+def test_can_fuse_shared_with_ep_admits_ep_mode_and_rejects_gated_shared():
+    """Under EP, `moe_config.tp_size == 1` even when TP > 1; shared-expert
+    fusion must admit that case and reject gated shared experts."""
+    quant_method = SimpleNamespace(moe_kernel=None)
+    setattr(quant_method, FUSED_MOE_EP_OP_ATTR, "op")
+
+    class _FakeSharedMLP(torch.nn.Module):
+        def __init__(self, *, reduce_results: bool = False, expert_gate=None):
+            super().__init__()
+            self.down_proj = SimpleNamespace(reduce_results=reduce_results)
+            self.expert_gate = expert_gate
+            self.calls = 0
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            self.calls += 1
+            return x * 3.0
+
+    mlp = _FakeSharedMLP(reduce_results=False)
+    runner = VllmMoERunner.__new__(VllmMoERunner)
+    torch.nn.Module.__init__(runner)
+    runner.routed_experts = SimpleNamespace(
+        quant_method=quant_method,
+        w13_weight=torch.zeros(1),
+        w2_weight=torch.zeros(1),
+        w13_weight_scale_inv=torch.ones(1),
+        w2_weight_scale_inv=torch.ones(1),
+        _ensure_moe_quant_config_init=lambda: None,
+    )
+    runner._shared_experts = SimpleNamespace(_layer=mlp)
+    runner.gate = None
+    runner.router = SimpleNamespace(prepare_monolithic_logits=lambda x: x)
+    runner.moe_config = SimpleNamespace(
+        tp_size=1,
+        is_sequence_parallel=False,
+        pcp_size=1,
+        # Real FusedMoEConfig exposes both `defer_moe_finalize` and
+        # `should_defer_moe_finalize` as methods; guard must check the bool
+        # property `use_deferred_moe_finalize` only.
+        defer_moe_finalize=lambda: False,
+        should_defer_moe_finalize=lambda: False,
+        use_deferred_moe_finalize=False,
+        skip_final_all_reduce=False,
+        # Real FusedMoEConfig sets hidden_dim_unpadded=0 when not padded.
+        hidden_dim_unpadded=0,
+    )
+    runner._maybe_add_zero_expert_output = lambda x: x
+
+    x = torch.ones(4, 8)
+    logits = torch.zeros(4, 4)
+
+    with (
+        patch.object(envs, "USE_MOE_FUSED_EP_KERNEL", True),
+        patch(
+            "vllm_torchtpu.layers.adapter.custom_ops.moe_runner."
+            "fused_moe_ep_shared_supported",
+            return_value=True,
+        ),
+        patch(
+            "vllm_torchtpu.layers.adapter.custom_ops.moe_runner.fused_moe_ep"
+        ) as mock_ep,
+    ):
+        mock_ep.side_effect = lambda *_a, shared_partial=None, **_kw: shared_partial
+        assert runner._can_fuse_shared_with_ep(x, None) is True
+        out = runner.forward(x, logits)
+        torch.testing.assert_close(out, x * 3.0)
+        assert mlp.calls == 1
+        assert mock_ep.call_count == 1
+        assert mock_ep.call_args.kwargs["shared_partial"] is out
+
+        # Reject when shared expert has an expert_gate (post-AR sigmoid).
+        mlp.expert_gate = SimpleNamespace(weight=torch.ones(1, 8))
+        assert runner._can_fuse_shared_with_ep(x, None) is False
+        mlp.expert_gate = None
+
+        # Reject when runner itself holds a shared_expert_gate.
+        runner.shared_expert_gate = SimpleNamespace()
+        assert runner._can_fuse_shared_with_ep(x, None) is False
+        runner.shared_expert_gate = None
+
+        # Reject when down_proj already reduces its own output.
+        mlp.down_proj.reduce_results = True
+        assert runner._can_fuse_shared_with_ep(x, None) is False

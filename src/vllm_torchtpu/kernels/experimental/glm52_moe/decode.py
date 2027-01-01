@@ -63,6 +63,7 @@ def decode(
     scale,
     renormalize,
     mesh_ep_ranks=None,
+    shared_partial=None,
 ):
     (axis,) = mesh.axis_names
     ep = mesh.shape[axis]
@@ -70,14 +71,12 @@ def decode(
         ep=ep, input_rows=x.shape[0] // ep, groups=groups
     )
     shard = P(axis)
+    # Pad topk weights/ids to 128 columns inside prepare() so XLA fuses the
+    # padding into prepare's output write instead of launching two standalone
+    # HBM pad kernels (pad.topk_weights_hbm / pad.topk_ids_hbm) per MoE layer.
+    padded_top_k = 128
 
-    @jax.shard_map(
-        mesh=mesh,
-        in_specs=(shard, shard, shard, P()),
-        out_specs=(shard, shard, shard),
-        check_vma=False,
-    )
-    def prepare(rows, gate, rank_buffer, correction):
+    def _prepare_body(rows, gate, rank_buffer, correction):
         me = rank_buffer[0, 0]
         rows = layout.split(rows, me)
         gate = layout.split(gate, me, fill_value=-jnp.inf)
@@ -90,9 +89,46 @@ def decode(
         if renormalize:
             weights = weights / jnp.maximum(weights.sum(-1, keepdims=True), 1e-20)
         valid = jnp.any(jnp.isfinite(gate), axis=-1, keepdims=True)
-        return rows, jnp.where(valid, weights * scale, 0), jnp.where(valid, ids, -1)
+        weights = jnp.where(valid, weights * scale, jnp.float32(0.0))
+        ids = jnp.where(valid, ids, jnp.int32(-1))
+        weights = jnp.pad(
+            weights, ((0, 0), (0, padded_top_k - 8)), constant_values=jnp.float32(0.0)
+        )
+        ids = jnp.pad(
+            ids, ((0, 0), (0, padded_top_k - 8)), constant_values=jnp.int32(-1)
+        )
+        return rows, weights, ids
 
-    rows, weights, ids = prepare(x, logits, rank, bias)
+    if shared_partial is not None:
+
+        @jax.shard_map(
+            mesh=mesh,
+            in_specs=(shard, shard, shard, P(), shard),
+            out_specs=(shard, shard, shard, shard),
+            check_vma=False,
+        )
+        def prepare_with_shared(rows, gate, rank_buffer, correction, sp):
+            shared_local = layout.reduce_scatter(sp, axis)
+            rows, weights, ids = _prepare_body(rows, gate, rank_buffer, correction)
+            return rows, weights, ids, shared_local
+
+        rows, weights, ids, shared_local = prepare_with_shared(
+            x, logits, rank, bias, shared_partial
+        )
+    else:
+
+        @jax.shard_map(
+            mesh=mesh,
+            in_specs=(shard, shard, shard, P()),
+            out_specs=(shard, shard, shard),
+            check_vma=False,
+        )
+        def prepare(rows, gate, rank_buffer, correction):
+            return _prepare_body(rows, gate, rank_buffer, correction)
+
+        rows, weights, ids = prepare(x, logits, rank, bias)
+        shared_local = None
+
     block_config = _decode_block_config(layout.local_rows)
     out = fused_ep_moe_v2(
         mesh,
@@ -110,6 +146,20 @@ def decode(
         dp_axis_name=axis,
         block_config=block_config,
     )
+
+    if shared_local is not None:
+
+        @jax.shard_map(
+            mesh=mesh,
+            in_specs=(shard, shard),
+            out_specs=shard,
+            check_vma=False,
+        )
+        def restore_with_shared(local, sl):
+            combined = local.reshape(layout.local_rows, x.shape[-1]) + sl
+            return layout.restore(combined, axis)
+
+        return restore_with_shared(out, shared_local)
 
     @jax.shard_map(mesh=mesh, in_specs=shard, out_specs=shard, check_vma=False)
     def restore(local):

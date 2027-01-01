@@ -432,3 +432,24 @@ def test_quantized_token_shards_match_fused_fp8_matmul(tp: int) -> None:
     np.testing.assert_allclose(
         np.asarray(out, np.float32), np.asarray(ref, np.float32), rtol=2e-2, atol=2e-2
     )
+
+
+def test_quantize_block_fp8_avoids_compare_select_and_handles_zero_rows() -> None:
+    """Dynamic FP8 quantization clamps scales with maximum(..., 1e-12) so XLA
+    emits zero compare_select_fusion ops while keeping all-zero rows exact."""
+    _require_tpu_v7()
+    rng = np.random.default_rng(7)
+    x = jnp.asarray(rng.standard_normal((48, 6144)) * 2.0, dtype=jnp.bfloat16)
+    x = x.at[0].set(0)
+    x = x.at[17].set(0)
+    w = jnp.asarray(rng.standard_normal((6144, 2048)), dtype=jnp.float8_e4m3fn)
+    w_scale = jnp.asarray(rng.uniform(0.01, 0.1, (2048,)), dtype=jnp.float32)
+
+    fn = jax.jit(lambda a, b, c: xla_quantized_matmul(a, b, c))
+    compiled = fn.lower(x, w, w_scale).compile()
+    assert "compare_select_fusion" not in compiled.as_text()
+
+    out = compiled(x, w, w_scale)
+    assert jnp.all(jnp.isfinite(out))
+    np.testing.assert_array_equal(np.asarray(out[0], np.float32), 0.0)
+    np.testing.assert_array_equal(np.asarray(out[17], np.float32), 0.0)

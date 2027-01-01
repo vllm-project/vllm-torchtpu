@@ -132,3 +132,35 @@ def test_dispatch_selects_tpu_provider_under_platform_priority(bf16_inputs):
             rtol=0,
             atol=0,
         )
+
+
+def test_precast_rms_norm_weights_to_fp32_preserves_bit_exact_numerics(bf16_inputs):
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.layernorm import RMSNorm
+
+    x, residual, weight = bf16_inputs
+    TpuPlatform.import_ir_kernels()
+    priority = TpuPlatform.get_default_ir_op_priority(vllm_config=None)
+
+    with set_current_vllm_config(VllmConfig()):
+        norm = RMSNorm(weight.shape[0], eps=EPS)
+    norm.weight.data = weight.clone()
+
+    with priority.set_priority():
+        ref_out = ir.ops.rms_norm(x, norm.weight, EPS)
+        ref_fused_out, ref_res = ir.ops.fused_add_rms_norm(
+            x, residual, norm.weight, EPS
+        )
+        converted = ir_ops.precast_rms_norm_weights_to_fp32(norm)
+        assert converted == 1
+        assert norm.weight.dtype == torch.float32
+        # Re-running is a no-op.
+        assert ir_ops.precast_rms_norm_weights_to_fp32(norm) == 0
+        got_out = ir.ops.rms_norm(x, norm.weight, EPS)
+        got_fused_out, got_res = ir.ops.fused_add_rms_norm(
+            x, residual, norm.weight, EPS
+        )
+
+    torch.testing.assert_close(got_out, ref_out, rtol=0, atol=0)
+    torch.testing.assert_close(got_fused_out, ref_fused_out, rtol=0, atol=0)
+    torch.testing.assert_close(got_res, ref_res, rtol=0, atol=0)

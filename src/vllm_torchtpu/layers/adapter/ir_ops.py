@@ -55,8 +55,51 @@ def _normalize_fp32(
     variance = x_var.pow(2).mean(dim=-1, keepdim=True)
     x_f32 = x_f32 * torch.rsqrt(variance + epsilon)
     if weight is not None:
-        x_f32 = x_f32 * weight.to(torch.float32)
+        w_f32 = weight if weight.dtype == torch.float32 else weight.to(torch.float32)
+        x_f32 = x_f32 * w_f32
     return x_f32
+
+
+def precast_rms_norm_weights_to_fp32(module: torch.nn.Module) -> int:
+    """Pre-cast loaded ``RMSNorm`` weights from BF16 to FP32 in place.
+
+    The TPU IR providers compute ``x * rsqrt(var + eps) * weight`` in FP32.
+    Converting the small 1-D norm weights once after loading eliminates runtime
+    ``bf16 -> f32`` ``to_copy`` ops without changing numerics (BF16 -> FP32 is
+    exact). Only runs when the ``tpu`` IR provider is first priority so native
+    rounding mode keeps its original weight dtype.
+    """
+    from vllm.model_executor.layers.layernorm import RMSNorm
+
+    from vllm_torchtpu.utils import fresh_buffer
+
+    rms_prio = ir.ops.rms_norm.get_priority()
+    fused_prio = ir.ops.fused_add_rms_norm.get_priority()
+    if (
+        not rms_prio
+        or rms_prio[0] != TPU_IR_PROVIDER
+        or not fused_prio
+        or fused_prio[0] != TPU_IR_PROVIDER
+    ):
+        return 0
+
+    converted = 0
+    seen: set[int] = set()
+    for sub in module.modules():
+        if not isinstance(sub, RMSNorm):
+            continue
+        if getattr(sub, "_tpu_fused_rmsnorm_fp8_skip", False):
+            continue
+        weight = sub.weight
+        if weight is None or not isinstance(weight, torch.nn.Parameter):
+            continue
+        if id(weight) in seen or weight.dtype != torch.bfloat16:
+            continue
+        seen.add(id(weight))
+        w_f32 = fresh_buffer(weight.data.to(torch.float32))
+        weight.data = w_f32
+        converted += 1
+    return converted
 
 
 @ir.ops.rms_norm.register_impl(TPU_IR_PROVIDER)

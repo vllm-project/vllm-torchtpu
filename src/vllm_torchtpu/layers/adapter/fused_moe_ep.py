@@ -105,6 +105,7 @@ FUSED_MOE_EP_OP_NAME = "pallas::fused_moe_ep"
 # and the caller records it on the layer's own quant method; see
 # `fused_moe_ep_supported`.
 _OPS: dict[tuple, Any] = {}
+_SHARED_OPS: dict[int, Any] = {}
 # This is a fact about the mesh, not about a layer, so one copy for the process
 # is what it is: every layer in a deployment sees the same EP group.
 # This rank's mesh index, as a device tensor. The kernel needs it as data;
@@ -164,6 +165,13 @@ def fused_moe_ep_supported(owner: Any) -> bool:
     return getattr(owner, FUSED_MOE_EP_OP_ATTR, None) is not None
 
 
+def fused_moe_ep_shared_supported(owner: Any) -> bool:
+    """Whether the armed fused-EP op also accepts an unreduced TP shared-expert
+    partial to reduce-scatter and fuse before token restore."""
+    op = getattr(owner, FUSED_MOE_EP_OP_ATTR, None)
+    return op is not None and id(op) in _SHARED_OPS
+
+
 def _build_op(
     mesh,
     topk: int,
@@ -183,6 +191,7 @@ def _build_op(
     w1_scales_expert_second_minor=False,
     w2_scales_expert_second_minor=False,
     agq_min_local_tokens=1024,
+    has_shared_partial=False,
 ):
     """The op for this closure, built once per distinct closure and reused.
 
@@ -208,6 +217,7 @@ def _build_op(
         w1_scales_expert_second_minor,
         w2_scales_expert_second_minor,
         agq_min_local_tokens,
+        has_shared_partial,
     )
     cached = _OPS.get(key)
     if cached is not None:
@@ -264,6 +274,7 @@ def _build_op(
                 mesh_ep_ranks=mesh_expert_order,
                 scale=routed_scaling_factor,
                 renormalize=renormalize,
+                shared_partial=bias_kw.get("shared_partial"),
             )
         return fused_ep_moe_v2(
             x,
@@ -348,10 +359,53 @@ def _build_op(
             hash_topk_ids=hash_ids.astype(jnp.int32),
         )
 
+    def moe_with_shared(
+        x: jax.Array,
+        w1: jax.Array,
+        w2: jax.Array,
+        w1_scale: jax.Array,
+        w2_scale: jax.Array,
+        gating: jax.Array,
+        rank: jax.Array,
+        shared_partial: jax.Array,
+    ) -> jax.Array:
+        return call(
+            x,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            gating,
+            rank,
+            shared_partial=shared_partial,
+        )
+
+    def moe_with_score_bias_and_shared(
+        x: jax.Array,
+        w1: jax.Array,
+        w2: jax.Array,
+        w1_scale: jax.Array,
+        w2_scale: jax.Array,
+        gating: jax.Array,
+        rank: jax.Array,
+        score_bias: jax.Array,
+        shared_partial: jax.Array,
+    ) -> jax.Array:
+        return call(
+            x,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            gating,
+            rank,
+            score_bias=score_bias.astype(jnp.float32),
+            shared_partial=shared_partial,
+        )
+
     assert not (has_score_bias and has_hash_ids)
+    assert not (has_shared_partial and has_hash_ids)
     spec = PartitionSpec(EP_AXIS_NAME)
-    # The score-correction bias is indexed by GLOBAL expert id and read by
-    # every shard for its own tokens, so it is replicated where the other
     # The score-correction bias is indexed by GLOBAL expert id and read by
     # every shard for its own tokens, so it is replicated where the other
     # seven are sharded on axis 0. The spec tuple goes straight to shard_map,
@@ -362,6 +416,7 @@ def _build_op(
         (spec,) * 7
         + ((PartitionSpec(),) if has_score_bias else ())
         + ((spec,) if has_hash_ids else ())
+        + ((spec,) if has_shared_partial else ())
     )
     # Stock jax_op. It used to size its outputs from the export's avals, where
     # a shard_map result is recorded as replicated, so this rank's 2048 rows
@@ -369,7 +424,9 @@ def _build_op(
     # JaxCallable with that one line replaced, was the way around it. Torchtpu
     # takes output_partition_specs itself now, which is the same information
     # without a copy of anyone's source.
-    if has_score_bias:
+    if has_shared_partial:
+        fn = moe_with_score_bias_and_shared if has_score_bias else moe_with_shared
+    elif has_score_bias:
         fn = moe_with_score_bias
     elif has_hash_ids:
         fn = moe_with_hash_ids
@@ -608,6 +665,7 @@ def fused_moe_ep(
     hash_ids: torch.Tensor | None = None,
     *,
     is_sequence_parallel: bool = False,
+    shared_partial: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run one MoE layer through the fused EP kernel.
 
@@ -623,8 +681,14 @@ def fused_moe_ep(
     thing on the layer -- prebuild built the op's signature around that.
     Getting it wrong is a torch arity error at the first call, not a wrong
     answer.
+
+    When `shared_partial` is supplied (an unreduced TP-partial shared-expert
+    output `[tokens, hidden]`), the fused op reduce-scatters it across the
+    token replica group, adds it to each rank's local routed slice before
+    `TokenReplicaLayout.restore`, and returns the combined output directly.
     """
-    op = getattr(owner, FUSED_MOE_EP_OP_ATTR)
+    base_op = getattr(owner, FUSED_MOE_EP_OP_ATTR)
+    op = _SHARED_OPS[id(base_op)] if shared_partial is not None else base_op
     if w1.dtype == torch.float4_e2m1fn_x2:
         # FP4 scales are already [E, K/block, N]. Even a single block must
         # retain its axis; the per-channel helper would incorrectly drop it.
@@ -643,7 +707,7 @@ def fused_moe_ep(
         router_logits = token_padding.mask_router_logits_for_padding(
             router_logits, is_sequence_parallel
         )
-    extra = tuple(t for t in (score_bias, hash_ids) if t is not None)
+    extra = tuple(t for t in (score_bias, hash_ids, shared_partial) if t is not None)
     return op(hidden_states, w1, w2, *scales, router_logits, _RANK_BUFFER, *extra)
 
 
@@ -1067,6 +1131,34 @@ def prebuild_fused_moe_ep(
         and _scales_expert_second_minor(w2_scale),
         agq_min_local_tokens=envs.MOE_FUSED_EP_V2_AGQ_MIN_LOCAL_TOKENS,
     )
+    if (
+        sorted_gather is None
+        and not has_hash_ids
+        and token_replica_groups
+        and all(len(group) > 1 for group in token_replica_groups)
+    ):
+        _SHARED_OPS[id(op)] = _build_op(
+            mesh,
+            topk,
+            renormalize,
+            activation,
+            mesh_expert_order,
+            sharded_plan,
+            weight_format,
+            rhs_qb,
+            scoring_fn,
+            has_score_bias,
+            routed_scale,
+            has_hash_ids,
+            token_replica_groups=token_replica_groups,
+            sorted_gather=None,
+            w1_scales_expert_second_minor=weight_format == "fp4"
+            and _scales_expert_second_minor(w1_scale),
+            w2_scales_expert_second_minor=weight_format == "fp4"
+            and _scales_expert_second_minor(w2_scale),
+            agq_min_local_tokens=envs.MOE_FUSED_EP_V2_AGQ_MIN_LOCAL_TOKENS,
+            has_shared_partial=True,
+        )
     logger.info_once(
         "Fused EP MoE armed | hidden=%d inter=%d local_experts=%d ep=%d "
         "pcp=%d topk=%d capacity=%d prefill_capacity=%d sharded_plan=%s "

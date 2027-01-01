@@ -109,3 +109,12 @@ class GlmLoopMTP(DeepSeekMTP):
                 yield self._normalize_weight_name(name), tensor
 
         return super().load_weights(_filtered())
+
+    def process_weights_after_loading(self) -> None:
+        from vllm_torchtpu.layers.adapter.cp_mla_attention import prebuild_dcp_mla_ops
+        from vllm_torchtpu.layers.adapter.ir_ops import precast_rms_norm_weights_to_fp32
+
+        precast_rms_norm_weights_to_fp32(self)
+        kv_lora_rank = getattr(self.config, "kv_lora_rank", 512)
+        if kv_lora_rank is not None:
+            prebuild_dcp_mla_ops(int(kv_lora_rank))

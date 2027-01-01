@@ -762,3 +762,176 @@ def test_dual_bank_decode_hlo_zero_lax_cond_and_identical_dcp_ranks() -> None:
         if mem is not None:
             # Verify no runaway temp HBM allocation for small decode batch.
             assert mem.temp_size_in_bytes < 64 * 1024 * 1024
+
+
+def test_dual_bank_decode_dcp_window_split_matches_full_and_identical_mlir() -> None:
+    """Under dcp_window_split=True, DCP0 (first half of Bank B chunks) and DCP1
+    (second half) merge via online softmax to the exact full Bank A U Bank B
+    result, with zero stablehlo.case and identical lowered MLIR."""
+    num_tokens = 48
+    num_heads = 16
+    topk = 512
+    page_size = 256
+    seq_lens_list = [30, 128, 255, 256, 260, 510, 512, 700]
+    q_lens_list = [6] * 8
+    rng = np.random.default_rng(777)
+    kv_lens_a_0 = rng.integers(0, topk // 2 + 1, size=(num_tokens,), dtype=np.int32)
+    kv_lens_a_1 = rng.integers(0, topk // 2 + 1, size=(num_tokens,), dtype=np.int32)
+
+    (
+        ql_nope,
+        q_pe,
+        bank_a_nope_0,
+        bank_a_rope_0,
+        g_nope_0,
+        g_rope_0,
+        win_fp8,
+        win_cache,
+        seq_lens,
+        bt,
+        cu_q_lens,
+        dist,
+    ) = _make_decode_problem(
+        num_tokens=num_tokens,
+        num_heads=num_heads,
+        topk=topk,
+        page_size=page_size,
+        seq_lens_list=seq_lens_list,
+        q_lens_list=q_lens_list,
+        kv_lens_a=kv_lens_a_0,
+        seed=777,
+        poison_unwritten_nan=True,
+    )
+    bank_a_nope_1 = (
+        rng.standard_normal((num_tokens, topk, D), dtype=np.float32) * 0.5
+    ).astype(FP8)
+    bank_a_rope_1 = (
+        rng.standard_normal((num_tokens, topk, R), dtype=np.float32) * 0.5
+    ).astype(FP8)
+    g_nope_1, g_rope_1 = _pack_gathered_bank_a(bank_a_nope_1, bank_a_rope_1)
+    for t in range(num_tokens):
+        la = int(kv_lens_a_1[t])
+        g_nope_1[t, la:, :] = FP8_NAN_WORD
+        g_rope_1[t, (la + 3) // 4 :, :] = FP8_NAN_WORD
+
+    # Reference: rank 0 includes full window, rank 1 excludes window.
+    ref_o0, ref_l0 = _dense_fp32_dual_bank_ref(
+        ql_nope,
+        q_pe,
+        bank_a_nope_0,
+        bank_a_rope_0,
+        kv_lens_a_0,
+        win_fp8,
+        seq_lens,
+        bt,
+        cu_q_lens,
+        dist,
+        include_window=True,
+    )
+    ref_o1, ref_l1 = _dense_fp32_dual_bank_ref(
+        ql_nope,
+        q_pe,
+        bank_a_nope_1,
+        bank_a_rope_1,
+        kv_lens_a_1,
+        win_fp8,
+        seq_lens,
+        bt,
+        cu_q_lens,
+        dist,
+        include_window=False,
+    )
+    ref_out, ref_lse = cp_mla.merge_attn_lse_pair(
+        torch.from_numpy(ref_o0),
+        torch.from_numpy(ref_l0),
+        torch.from_numpy(ref_o1),
+        torch.from_numpy(ref_l1),
+    )
+
+    # Split Bank B evenly across DCP0 and DCP1.
+    o0, l0 = dual_bank_decode.sparse_dual_bank_decode_attention(
+        jnp.asarray(ql_nope),
+        jnp.asarray(q_pe),
+        jnp.asarray(g_nope_0),
+        jnp.asarray(g_rope_0),
+        jnp.asarray(kv_lens_a_0),
+        jnp.asarray(win_cache),
+        jnp.asarray(seq_lens),
+        jnp.asarray(bt),
+        jnp.asarray(cu_q_lens),
+        jnp.asarray(dist),
+        jnp.asarray(True, dtype=jnp.bool_),
+        sm_scale=SCALE,
+        page_size=page_size,
+        window_size=W,
+        attention_kernel_batch_size=8,
+        dcp_window_split=True,
+    )
+    o1, l1 = dual_bank_decode.sparse_dual_bank_decode_attention(
+        jnp.asarray(ql_nope),
+        jnp.asarray(q_pe),
+        jnp.asarray(g_nope_1),
+        jnp.asarray(g_rope_1),
+        jnp.asarray(kv_lens_a_1),
+        jnp.asarray(win_cache),
+        jnp.asarray(seq_lens),
+        jnp.asarray(bt),
+        jnp.asarray(cu_q_lens),
+        jnp.asarray(dist),
+        jnp.asarray(False, dtype=jnp.bool_),
+        sm_scale=SCALE,
+        page_size=page_size,
+        window_size=W,
+        attention_kernel_batch_size=8,
+        dcp_window_split=True,
+    )
+    got_out, got_lse = cp_mla.merge_attn_lse_pair(
+        torch.from_numpy(np.asarray(o0).astype(np.float32)),
+        torch.from_numpy(np.asarray(l0)),
+        torch.from_numpy(np.asarray(o1).astype(np.float32)),
+        torch.from_numpy(np.asarray(l1)),
+    )
+    _assert_close_out_lse(
+        got_out.numpy(),
+        got_lse.numpy(),
+        ref_out.numpy(),
+        ref_lse.numpy(),
+        tag="dcp-window-split",
+    )
+
+    fn = jax.jit(
+        lambda qn, qr, gn, gr, kl, wc, sl, bt_, cu, d_, inc: (
+            dual_bank_decode.sparse_dual_bank_decode_attention(
+                qn,
+                qr,
+                gn,
+                gr,
+                kl,
+                wc,
+                sl,
+                bt_,
+                cu,
+                d_,
+                inc,
+                sm_scale=SCALE,
+                page_size=page_size,
+                window_size=W,
+                attention_kernel_batch_size=8,
+                dcp_window_split=True,
+            )
+        )
+    )
+    low = fn.lower(
+        jax.ShapeDtypeStruct((num_tokens, num_heads, D), jnp.bfloat16),
+        jax.ShapeDtypeStruct((num_tokens, num_heads, R), jnp.bfloat16),
+        jax.ShapeDtypeStruct((num_tokens, topk, 128), jnp.uint32),
+        jax.ShapeDtypeStruct((num_tokens, topk // 4, 128), jnp.uint32),
+        jax.ShapeDtypeStruct((num_tokens,), jnp.int32),
+        jax.ShapeDtypeStruct(win_cache.shape, jnp.uint32),
+        jax.ShapeDtypeStruct(seq_lens.shape, jnp.int32),
+        jax.ShapeDtypeStruct(bt.shape, jnp.int32),
+        jax.ShapeDtypeStruct(cu_q_lens.shape, jnp.int32),
+        jax.ShapeDtypeStruct(dist.shape, jnp.int32),
+        jax.ShapeDtypeStruct((), jnp.bool_),
+    )
+    assert "stablehlo.case" not in low.as_text()

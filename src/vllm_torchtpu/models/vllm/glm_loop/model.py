@@ -1254,6 +1254,14 @@ class GlmLoopForCausalLM(DeepseekV2ForCausalLM, SupportsKVCacheGrouping):
         if loaded is not None:
             layout = cast(GlmLoopModel, self.model).loop_layout
             check_glm_loop_gate_weights(layout, loaded)
+        from vllm_torchtpu.layers.adapter.cp_mla_attention import prebuild_dcp_mla_ops
+        from vllm_torchtpu.layers.adapter.ir_ops import precast_rms_norm_weights_to_fp32
+
+        if get_pp_group().world_size == 1:
+            precast_rms_norm_weights_to_fp32(self)
+        kv_lora_rank = getattr(self.config, "kv_lora_rank", 512)
+        if kv_lora_rank is not None:
+            prebuild_dcp_mla_ops(int(kv_lora_rank))
 
 
 class GlmLoopForConditionalGeneration(GlmLoopForCausalLM):

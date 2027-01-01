@@ -105,6 +105,23 @@ class TokenReplicaLayout:
             rows, slot * self.local_rows, self.local_rows, axis=0
         )
 
+    def reduce_scatter(self, rows: jax.Array, axis: str) -> jax.Array:
+        """Sum a TP-partial activation across each replica group and scatter
+        each member's disjoint ``local_rows`` slice."""
+        width = len(self.groups[0])
+        if width == 1:
+            return rows
+        padding = self.local_rows * width - self.input_rows
+        if padding > 0:
+            rows = jnp.pad(rows, ((0, padding), (0, 0)), constant_values=0)
+        return lax.psum_scatter(
+            rows,
+            axis,
+            scatter_dimension=0,
+            axis_index_groups=self.groups,
+            tiled=True,
+        )
+
     def restore(self, rows: jax.Array, axis: str) -> jax.Array:
         if len(self.groups[0]) == 1:
             return rows

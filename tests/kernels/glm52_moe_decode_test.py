@@ -251,3 +251,60 @@ def test_decode_buckets_and_nan_padding_mask(tokens_per_rank):
     perm_out = run(x_dp, g_perm, mesh_ep_ranks=(0, 2, 3, 1))
     assert np.isfinite(perm_out.astype(np.float32)).all()
     np.testing.assert_array_equal(perm_out[2:], 0)
+
+    # Fused shared-expert partial reduce-scatter matches external TP2 all-reduce
+    # + post-add bit-for-bit, and HLO emits zero standalone topk HBM pads.
+    sp_arr = jax.device_put(
+        jnp.asarray(rng.standard_normal((ep * tokens_per_rank, hidden)), jnp.bfloat16),
+        sh,
+    )
+    x_in = jax.device_put(
+        jnp.asarray(
+            np.repeat(x_dp, 2, axis=0).reshape(ep * tokens_per_rank, hidden),
+            jnp.bfloat16,
+        ),
+        sh,
+    )
+    g_in = jax.device_put(
+        jnp.asarray(
+            np.repeat(g_dp, 2, axis=0).reshape(ep * tokens_per_rank, experts),
+            jnp.bfloat16,
+        ),
+        sh,
+    )
+    fused_fn = jax.jit(
+        lambda x_a, g_a, sp_a: decode(
+            x_a,
+            w13,
+            w2,
+            s13,
+            s2,
+            g_a,
+            rank,
+            bias,
+            mesh=mesh,
+            groups=groups,
+            scale=2.5,
+            renormalize=True,
+            shared_partial=sp_a,
+        )
+    )
+    compiled = fused_fn.lower(x_in, g_in, sp_arr).compile()
+    hlo_text = compiled.as_text()
+    assert "reduce-scatter(" in hlo_text
+    assert "pad.topk_weights_hbm" not in hlo_text
+    assert "pad.topk_ids_hbm" not in hlo_text
+
+    got_fused = np.asarray(compiled(x_in, g_in, sp_arr)).reshape(
+        ep, tokens_per_rank, hidden
+    )
+    sp_np = np.asarray(sp_arr).reshape(ep, tokens_per_rank, hidden)
+    se_sum = np.empty_like(sp_np)
+    for g0, g1 in groups:
+        s = (sp_np[g0].astype(np.float32) + sp_np[g1].astype(np.float32)).astype(
+            sp_np.dtype
+        )
+        se_sum[g0] = s
+        se_sum[g1] = s
+    ref_fused = (full.astype(np.float32) + se_sum.astype(np.float32)).astype(full.dtype)
+    np.testing.assert_array_equal(got_fused.view(np.uint16), ref_fused.view(np.uint16))
