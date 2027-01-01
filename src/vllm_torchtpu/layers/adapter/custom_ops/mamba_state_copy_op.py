@@ -51,6 +51,19 @@ def _fake_copy(pool: torch.Tensor, src: torch.Tensor, dst: torch.Tensor):
 _copy_op.register_fake(_fake_copy)
 
 
+def _apply_pool_copies(
+    pools: list[torch.Tensor],
+    src: torch.Tensor,
+    dst: torch.Tensor,
+) -> torch.Tensor | None:
+    marker = None
+    for pool in pools:
+        # Plain donation + copy_ writeback (aliased in-place by XLA).
+        new_pool, marker = _copy_op(pool, src, dst)
+        pool.copy_(new_pool)
+    return marker
+
+
 @tpu_compile
 def copy_mamba_state_blocks(
     pools: list[torch.Tensor], src: torch.Tensor, dst: torch.Tensor
@@ -67,12 +80,7 @@ def copy_mamba_state_blocks(
     ``(0, 0)`` padding pair, which copies the null block onto itself, so it
     changes no block (``pool_adapters.copy_blocks``).
     """
-    marker = None
-    for pool in pools:
-        # Plain donation + copy_ writeback (aliased in-place by XLA).
-        new_pool, marker = _copy_op(pool, src, dst)
-        pool.copy_(new_pool)
-    return marker
+    return _apply_pool_copies(pools, src, dst)
 
 
 # The copy is layout-agnostic (any block-major pool); this name is for

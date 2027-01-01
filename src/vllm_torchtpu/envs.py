@@ -133,6 +133,7 @@ if TYPE_CHECKING:
     TPU_ROPE_CACHE_TRUNCATE: bool = False
     TPU_ROPE_CACHE_ROW_MAJOR: bool = False
     TPU_MOE_HASH_TABLE_ROW_MAJOR: bool = False
+    TPU_FUSED_POST_VERIFY: bool = False
     TPU_PARALLEL_PRECOMPILE: bool = False
     TPU_PRECOMPILE_BIGGEST_FIRST: bool = False
     TPU_PRECOMPILE_PEER_REPLAY: bool = False
@@ -977,6 +978,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_HASH_TABLE_ROW_MAJOR": env_bool(
         "TPU_MOE_HASH_TABLE_ROW_MAJOR", default=False
     ),
+    # Opt-in fused post-verify host chain: caches 0-d num_reqs scalars and
+    # all-INVALID eagle3 seed overrides (skipping 3x aten::to H2D calls per
+    # decode step), collapses stack + _update_read_offsets +
+    # _spec_boundary_pairs + multi-group mamba block copies into one compiled
+    # program, and fuses eagle3 _async_seed_rows + _draft_seed_input_ids.
+    # Default False.
+    "TPU_FUSED_POST_VERIFY": env_bool("TPU_FUSED_POST_VERIFY", default=False),
     # Extra token buckets added to the default list of buckets.
     "TPU_TOKEN_BUCKET_EXTRA": lambda: [
         int(v) for v in os.getenv("TPU_TOKEN_BUCKET_EXTRA", "").split(",") if v.strip()
