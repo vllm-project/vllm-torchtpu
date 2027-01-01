@@ -12,7 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Tests for Hy4-Flash's vocab-parallel verify (models/hy_v4_flash/vocab_verify.py).
-`verify_pure_temp` itself is tested in tests/runner/test_distributed_sampling.py."""
+`verify_spec_vocab_parallel` itself is tested in
+tests/runner/test_distributed_sampling.py."""
 
 from types import SimpleNamespace
 
@@ -26,45 +27,53 @@ from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
 from vllm_torchtpu.models.hy_v4_flash import vocab_verify
 
 
-def test_verify_chunk_routes_bonus_and_draft_rows(monkeypatch):
+def test_verify_chunk_calls_main_verify_in_pure_temp_mode(monkeypatch):
     seen = {}
 
-    def fake_verify(owner, hidden, drafts, temps, accept, u):
-        seen.update(hidden=hidden, drafts=drafts, temps=temps, accept=accept)
-        # Rows are [bonus 0, bonus 1, slot 0 .. slot 7]; slot 2 rejects.
-        accepted = torch.tensor([0, 0, 1, 1, 0, 1, 1, 1, 0, 0], dtype=torch.bool)
-        return accepted, torch.arange(100, 110, dtype=torch.int32)
+    def fake_verify(*args, mode):
+        seen.update(args=args, mode=mode)
+        return "tokens"
 
-    monkeypatch.setattr(vocab_verify.sampling_ops, "verify_pure_temp", fake_verify)
-    rows = torch.arange(8, dtype=torch.float32).view(8, 1).expand(8, 4)
-    # Two requests of three drafts each, then two padding slots, whose
-    # segment id is the request count.
-    out = vocab_verify.verify_chunk(
+    monkeypatch.setattr(
+        vocab_verify.sampling_ops, "verify_spec_vocab_parallel", fake_verify
+    )
+    names = [
+        "rows",
+        "bonus",
+        "target",
+        "drafts",
+        "num_drafts",
+        "segments",
+        "groups",
+        "temps",
+        "top_k",
+        "top_p",
+        "accept_u",
+        "sample_u",
+    ]
+    args = {name: object() for name in names}
+
+    out = vocab_verify.verify_chunk(None, *args.values(), 5)
+
+    assert out == "tokens"
+    assert seen["mode"] is vocab_verify.sampling_ops.DistributedSamplingMode.PURE_TEMP
+    a = args
+    assert seen["args"] == (
         None,
-        rows,
-        torch.tensor([3, 7], dtype=torch.int32),
-        torch.tensor([0, 1, 2, 4, 5, 6, 0, 0], dtype=torch.int32),
-        torch.tensor([10, 11, 12, 20, 21, 22, -1, -1], dtype=torch.int32),
-        torch.tensor([3, 3], dtype=torch.int32),
-        torch.tensor([0, 0, 0, 1, 1, 1, 2, 2], dtype=torch.int64),
-        torch.tensor([0, 1, 2, 0, 1, 2, 0, 0], dtype=torch.int32),
-        torch.tensor([[0.0], [0.8]]),
-        torch.arange(1, 9, dtype=torch.float32) / 10,
-        torch.zeros(10, 5),
-        3,
+        a["rows"],
+        a["drafts"],
+        a["num_drafts"],
+        a["target"],
+        a["bonus"],
+        a["segments"],
+        a["groups"],
+        5,
+        a["temps"],
+        a["top_k"],
+        a["top_p"],
+        a["accept_u"],
+        a["sample_u"],
     )
-
-    assert seen["hidden"][:, 0].tolist() == [3, 7, 0, 1, 2, 4, 5, 6, 0, 0]
-    assert seen["drafts"].tolist() == [-1, -1, 10, 11, 12, 20, 21, 22, -1, -1]
-    assert seen["temps"].view(-1).tolist() == pytest.approx(
-        [0.0, 0.8, 0.0, 0.0, 0.0, 0.8, 0.8, 0.8, 0.8, 0.8]
-    )
-    assert seen["accept"].tolist() == pytest.approx(
-        [0.0, 0.0, *(torch.arange(1, 9) / 10).tolist()]
-    )
-    # Request 0 keeps its first two drafts and recovers slot 2; request 1
-    # accepts all three and takes its bonus token.
-    assert out.tolist() == [[10, 11, 104, PLACEHOLDER_TOKEN_ID], [20, 21, 22, 101]]
 
 
 def _runner(eligible, temps, top_k, top_p):
@@ -130,10 +139,11 @@ def test_resolve_needs_the_switch_and_speculative_decoding(monkeypatch):
 def test_compiled_verify_accepts_rejects_and_recovers(
     tensor_parallel_group, monkeypatch
 ):
-    """`_verify` compiled on one chip (one rank, so the all-gather is the
-    identity): a greedy request keeps its argmax drafts up to a wrong one, a
-    request drawn u = 0 keeps every draft and gets a bonus token, and one
-    drawn u = 1 rejects its first draft and recovers another token."""
+    """`_verify` compiled on one chip (one rank, so the all-gather and the
+    all-reduce are the identity): a greedy request keeps its argmax drafts
+    up to a wrong one, a request drawn u = 0 keeps every draft and gets a
+    bonus token, and one drawn u = 1 rejects its first draft and recovers
+    another token."""
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.model_executor.layers.logits_processor import LogitsProcessor
     from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
@@ -141,6 +151,7 @@ def test_compiled_verify_accepts_rejects_and_recovers(
     from vllm_torchtpu.layers.adapter.sample import distributed_sampling as ops
 
     monkeypatch.setattr(ops, "tensor_model_parallel_all_gather", lambda t, dim=-1: t)
+    monkeypatch.setattr(ops, "tensor_model_parallel_all_reduce", lambda t: t)
     vocab, hidden, k = 4224, 256, 5
     gen = torch.Generator().manual_seed(3)
     owner = torch.nn.Module()
@@ -173,8 +184,10 @@ def test_compiled_verify_accepts_rejects_and_recovers(
         torch.tensor([0] * 5 + [1] * 5 + [2] * 5 + [3], dtype=torch.int64),
         torch.tensor([*range(5)] * 3 + [0], dtype=torch.int32),
         torch.tensor([[0.0], [1.0], [1.0]]),
+        torch.zeros((3, 1), dtype=torch.int32),
+        torch.ones((3, 1)),
         accept_u,
-        torch.rand((19, width), generator=gen),
+        torch.rand((3, width), generator=gen),
     ]
 
     out = vocab_verify._verify(owner, *(a.to("tpu") for a in args), k).cpu()
