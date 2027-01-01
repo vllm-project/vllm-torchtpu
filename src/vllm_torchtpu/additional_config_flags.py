@@ -120,6 +120,11 @@ STAGE3_PARK_SEND_REGISTRATION_KEY = "tpu_stage3_park_send_registration"
 # HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
 NEWREQ_BLKARR_KEY = "tpu_newreq_blkarr"
 
+# Later-cycle SWA KV cache retention for GLM-Loop (models/glm_loop/kv_config.py).
+# On by default; setting False retains full KV in later-cycle layers for
+# debugging comparisons while attention still reads the trailing window.
+LOOP_KV_CACHE_SWA_KEY = "loop_kv_cache_swa"
+
 
 def _additional_config(vllm_config: "VllmConfig | None") -> dict[str, Any] | None:
     if vllm_config is None:

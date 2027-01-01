@@ -234,6 +234,16 @@ PATCHES = (
         "vllm_torchtpu.models.mamba.config:register_mamba3_config",
         ("plugin_load",),
     ),
+    # Register GlmLoop HF configs, MLA arch-convertor detection, and MTP draft
+    # config override before any ModelConfig is parsed; kept out of
+    # models/glm_loop.register() so that hook stays framework-free.
+    # TODO(https://github.com/vllm-project/vllm/pull/77220): Remove once the
+    # pinned vLLM includes native GLM-Loop HF config, arch-convertor, and MTP
+    # config override support.
+    Patch(
+        "vllm_torchtpu.models.glm_loop.config:register_glm_loop_control_plane",
+        ("plugin_load",),
+    ),
     # Before create_engine_config resolves --device-ids.
     Patch(
         "vllm_torchtpu.distributed.tpu_multiport_dp:install_device_ids_patch",

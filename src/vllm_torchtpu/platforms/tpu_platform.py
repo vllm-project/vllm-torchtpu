@@ -187,6 +187,36 @@ _TPU_DUAL_DEVICE_GENERATIONS = ("v7", "tpu7x")
 _TPU_8I_GENERATIONS = ("v8i", "tpu8i")
 
 
+def _override_supported_kv_cache_layouts(
+    vllm_config: VllmConfig,
+    supported: list[str],
+) -> list[str]:
+    """Return architecture-specific KV cache layout overrides, if any."""
+    model_config = vllm_config.model_config
+    if model_config is None:
+        return supported
+    architectures = model_config.architectures or ()
+    if any(
+        arch in ("DeepseekV4ForCausalLM", "DeepseekV41ForCausalLM")
+        for arch in architectures
+    ):
+        return ["BLHNC"]
+    if any(
+        arch in ("GlmLoopForCausalLM", "GlmLoopForConditionalGeneration")
+        for arch in architectures
+    ):
+        # Lazy import so platform startup never imports model packages eagerly.
+        from vllm_torchtpu.models.glm_loop.kv_config import GlmLoopKVCacheOptions
+
+        scheduler_config = vllm_config.scheduler_config
+        if (
+            scheduler_config is None
+            or not scheduler_config.disable_hybrid_kv_cache_manager
+        ) and GlmLoopKVCacheOptions.from_vllm_config(vllm_config).swa:
+            return ["BLNHC"]
+    return supported
+
+
 def get_tpu_multihost_topology(
     world_size: int,
     device_name: str | None = None,
@@ -1370,12 +1400,10 @@ class TpuPlatform(Platform):
             backend = PallasBatchedRPAAttentionBackend
         else:
             backend = PallasAttentionBackend
-        supported = [layout.name for layout in backend.supported_kv_cache_layouts()]
-        if vllm_config.model_config is not None and any(
-            arch in vllm_config.model_config.architectures
-            for arch in ("DeepseekV4ForCausalLM", "DeepseekV41ForCausalLM")
-        ):
-            supported = ["BLHNC"]
+        supported = _override_supported_kv_cache_layouts(
+            vllm_config,
+            [layout.name for layout in backend.supported_kv_cache_layouts()],
+        )
         layout = resolve_kv_cache_layout(vllm_config, [supported])
         # The hd64 kernel allocates HEAD_ALONG_SUBLANE pages even under HND.
         # ModelConfig.get_head_size() collapses differing layers with max(), so
