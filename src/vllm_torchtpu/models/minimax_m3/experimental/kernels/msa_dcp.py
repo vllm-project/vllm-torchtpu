@@ -3525,6 +3525,19 @@ def merge_head_candidates(
     return out[:num_tokens].reshape(num_tokens, num_heads, topk)
 
 
+def local_selection(candidates: jax.Array, topk: int) -> jax.Array:
+    """`merge_head_candidates` of one rank's lists (dcp 1) ``[T, G * 2 * topk]``
+    -> ``[T, G, topk]``: a list in pick order (`candidates_dcp`'s) is its
+    own merge, each real candidate (score > -inf) in its place and -1 past
+    them. An elementwise select, where the compare-reduce merge's
+    ``[T * G, topk, topk]`` ranking also relaid out the lists around it."""
+    num_tokens, width = candidates.shape
+    lists = candidates.reshape(num_tokens, width // (2 * topk), 2 * topk)
+    return jnp.where(
+        lists[..., :topk] > _NEG_INF, lists[..., topk:].astype(jnp.int32), -1
+    )
+
+
 def _merge_kernel_lanes(c_ref, o_ref, *, topk: int):
     """`_merge_kernel_t` of one head's candidates already token-minor:
     ``c_ref [dcp, 2 * topk, Bt]``, ``o_ref [topk, Bt]``."""
@@ -5222,7 +5235,8 @@ def msa_attend_dcp(
     (KV head ``h`` owns query heads ``[h * Hg, (h + 1) * Hg)``), or ``[G * Hg,
     T, D]`` with `q_head_major`; ``candidates [dcp, T, G * 2 * topk]`` every
     rank's candidates, each list in pick order (`candidates_dcp`'s:
-    `merge_head_candidates` with `in_pick_order`). Returns
+    `merge_head_candidates` with `in_pick_order`; at dcp 1 the one list is
+    the selection, `local_selection`). Returns
     the partial head-major, as the kernel writes it, ``(out [G * Hg, T, D],
     lse [G * Hg, T] f32)``: the LSE merge reduce-scatters heads along the
     leading axis (`ops.msa.merge_head_partials`), or the merge's all-to-all
@@ -5250,9 +5264,12 @@ def msa_attend_dcp(
     pages_per_seq = block_tables_2d.shape[1]
     seq_id, pos, valid = msa.token_positions(num_tokens, seq_lens, cu_q_lens)
     # [T, G, topk]
-    selected = merge_head_candidates(
-        candidates, topk, interpret, in_pick_order=model_plan.value("dcp_merge_net")
-    )
+    if dcp == 1:
+        selected = local_selection(candidates[0], topk)
+    else:
+        selected = merge_head_candidates(
+            candidates, topk, interpret, in_pick_order=model_plan.value("dcp_merge_net")
+        )
     out = _attend_selected(
         q,
         kv_cache,
