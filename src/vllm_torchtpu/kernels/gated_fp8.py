@@ -34,13 +34,13 @@ import jax.experimental.pallas.tpu as pltpu
 import jax.numpy as jnp
 
 from vllm_torchtpu.kernels.quantized_matmul.util import (
+    FP8_SCALE_LANES,
+    fp8_vmem_limit_bytes,
     quantize_block,
     quantize_tensor,
 )
 from vllm_torchtpu.kernels.rmsnorm_fp8 import (
     _FP8_M_ALIGN,
-    _SCALE_LANES,
-    _vmem_limit_bytes,
 )
 from vllm_torchtpu.kernels.rmsnorm_fp8 import (
     select_block_m as _shared_select_block_m,
@@ -59,7 +59,9 @@ def _quant_row_fp8(
     y_f32: jax.Array, quant_dtype: jax.typing.DTypeLike
 ) -> tuple[jax.Array, jax.Array]:
     q, scale = quantize_block(y_f32, axis=1, target_dtype=quant_dtype)
-    s_wide = jnp.broadcast_to(scale.astype(jnp.float32), (y_f32.shape[0], _SCALE_LANES))
+    s_wide = jnp.broadcast_to(
+        scale.astype(jnp.float32), (y_f32.shape[0], FP8_SCALE_LANES)
+    )
     return q, s_wide
 
 
@@ -195,7 +197,7 @@ def fused_rmsnorm_gated_fp8_quant(
         ),
         out_shape=[
             jax.ShapeDtypeStruct((m, k), quant_dtype),
-            jax.ShapeDtypeStruct((m, _SCALE_LANES), jnp.float32),
+            jax.ShapeDtypeStruct((m, FP8_SCALE_LANES), jnp.float32),
         ],
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=0,
@@ -207,13 +209,13 @@ def fused_rmsnorm_gated_fp8_quant(
             ],
             out_specs=[
                 pl.BlockSpec((bm, k), lambda i: (i, 0)),
-                pl.BlockSpec((bm, _SCALE_LANES), lambda i: (i, 0)),
+                pl.BlockSpec((bm, FP8_SCALE_LANES), lambda i: (i, 0)),
             ],
         ),
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("parallel",),
             disable_bounds_checks=True,
-            vmem_limit_bytes=_vmem_limit_bytes(vmem_capacity_bytes),
+            vmem_limit_bytes=fp8_vmem_limit_bytes(vmem_capacity_bytes),
         ),
         name="fused_rmsnorm_gated_fp8",
     )(x_2d, z_2d, gamma)
@@ -285,7 +287,7 @@ def fused_attn_gate_fp8_quant(
         functools.partial(_attn_gate_fp8_kernel, quant_dtype=quant_dtype),
         out_shape=[
             jax.ShapeDtypeStruct((m, k), quant_dtype),
-            jax.ShapeDtypeStruct((m, _SCALE_LANES), jnp.float32),
+            jax.ShapeDtypeStruct((m, FP8_SCALE_LANES), jnp.float32),
         ],
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=0,
@@ -296,13 +298,13 @@ def fused_attn_gate_fp8_quant(
             ],
             out_specs=[
                 pl.BlockSpec((bm, k), lambda i: (i, 0)),
-                pl.BlockSpec((bm, _SCALE_LANES), lambda i: (i, 0)),
+                pl.BlockSpec((bm, FP8_SCALE_LANES), lambda i: (i, 0)),
             ],
         ),
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("parallel",),
             disable_bounds_checks=True,
-            vmem_limit_bytes=_vmem_limit_bytes(vmem_capacity_bytes),
+            vmem_limit_bytes=fp8_vmem_limit_bytes(vmem_capacity_bytes),
         ),
         name="fused_attn_gate_fp8",
     )(attn_out, gate)

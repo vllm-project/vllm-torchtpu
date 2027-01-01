@@ -79,8 +79,16 @@ def _np_attn_gate_fp8_quant(
 
 def test_select_block_m_megacore_cpu(tpu_vmem: int) -> None:
     assert kernel.select_block_m(8192, 2048, tpu_vmem) == 512
+    assert kernel.select_block_m(8192, 6144, tpu_vmem) == 256
     assert kernel.select_block_m(512, 2048, tpu_vmem) == 256
     assert kernel.select_block_m(256, 2048, tpu_vmem) == 256
+    assert kernel.select_block_m(256, 2048, tpu_vmem, min_tokens=256) == 128
+    # gamma_bytes shifts the tile budget right at the boundary.
+    tight_vmem = int(
+        (256 * (kernel._MULTI_TILE_BPE * 2048 + 2 * 128 * 4) + 1024) * 8 / 7
+    )
+    assert kernel.select_block_m(512, 2048, tight_vmem, gamma_bytes=0) == 256
+    assert kernel.select_block_m(512, 2048, tight_vmem, gamma_bytes=4096) == 128
     assert kernel.select_block_m(0, 2048, tpu_vmem) is None
     assert kernel.select_block_m(512, 64, tpu_vmem) is None
     assert kernel.select_block_m(512, 192, tpu_vmem) is None
@@ -261,8 +269,13 @@ def test_gated_fp8_jax_export_lowering_cpu() -> None:
 
 
 @pytest.mark.tpu_test
-@pytest.mark.parametrize("use_sigmoid", [False, True])
-def test_pallas_rmsnorm_gated_fp8_parity_tpu(use_sigmoid: bool) -> None:
+@pytest.mark.parametrize(
+    ("use_sigmoid", "gamma_dtype"),
+    [(False, jnp.bfloat16), (True, jnp.float32)],
+)
+def test_pallas_rmsnorm_gated_fp8_parity_tpu(
+    use_sigmoid: bool, gamma_dtype: jnp.dtype
+) -> None:
     """Multi-tile bucket runs Pallas on TPU and matches NumPy f32 + zero row."""
     if jax.default_backend() != "tpu":
         pytest.skip("requires TPU")
@@ -275,7 +288,7 @@ def test_pallas_rmsnorm_gated_fp8_parity_tpu(use_sigmoid: bool) -> None:
     x = jax.random.normal(k1, (m, h, d), jnp.float32).astype(jnp.bfloat16)
     x = x.at[zero_row].set(0.0)
     z = jax.random.normal(k2, (m, h, d), jnp.float32).astype(jnp.bfloat16)
-    gamma = (0.8 + 0.2 * jax.random.normal(k3, (d,), jnp.float32)).astype(jnp.bfloat16)
+    gamma = (0.8 + 0.2 * jax.random.normal(k3, (d,), jnp.float32)).astype(gamma_dtype)
 
     with mock.patch.object(
         kernel.pl, "pallas_call", wraps=kernel.pl.pallas_call
@@ -303,7 +316,9 @@ def test_pallas_rmsnorm_gated_fp8_parity_tpu(use_sigmoid: bool) -> None:
     cos = float(
         np.sum(q_deq * ref_deq) / (np.linalg.norm(q_deq) * np.linalg.norm(ref_deq))
     )
+    rms_rel = float(np.linalg.norm(q_deq - ref_deq) / np.linalg.norm(ref_deq))
     assert cos > 0.9999, f"cos={cos:.6f}"
+    assert rms_rel < 0.005, f"rms_rel={rms_rel:.6f}"
     np.testing.assert_allclose(np.asarray(s), ref_s, rtol=1e-3, atol=1e-6)
 
 
@@ -340,5 +355,7 @@ def test_pallas_attn_gate_fp8_parity_tpu() -> None:
     cos = float(
         np.sum(q_deq * ref_deq) / (np.linalg.norm(q_deq) * np.linalg.norm(ref_deq))
     )
+    rms_rel = float(np.linalg.norm(q_deq - ref_deq) / np.linalg.norm(ref_deq))
     assert cos > 0.9999, f"cos={cos:.6f}"
+    assert rms_rel < 0.005, f"rms_rel={rms_rel:.6f}"
     np.testing.assert_allclose(np.asarray(s), ref_s, rtol=1e-3, atol=1e-6)

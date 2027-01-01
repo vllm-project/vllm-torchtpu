@@ -40,6 +40,7 @@ from vllm.sampling_params import StructuredOutputsParams
 from vllm.v1.metrics.reader import Counter
 
 from vllm_torchtpu import tpu_info
+from vllm_torchtpu.runner.utils import VOCAB_PARALLEL_SAMPLING_KEY
 
 pytestmark = pytest.mark.tpu_test
 
@@ -1148,6 +1149,232 @@ def test_qwen35_mtp_fast_compiled_call_keeps_greedy_tokens(
         f"the armed engine did not dispatch directly during generation (the tokens "
         f"matched): {on_direct}"
     )
+
+
+def _spy_candidate_verifies(self) -> None:
+    """Count this worker's verify chunks sampled from per-shard candidates."""
+    from vllm_torchtpu.runner import candidate_sampling
+
+    sample = candidate_sampling.sample_verify_chunk
+
+    def counted(*args, **kwargs):
+        counted.calls += 1
+        return sample(*args, **kwargs)
+
+    counted.calls = 0
+    candidate_sampling.sample_verify_chunk = counted
+
+
+def _candidate_verifies(self) -> int | None:
+    """The count `_spy_candidate_verifies` keeps, or None when the candidate
+    verify did not arm on this worker."""
+    from vllm_torchtpu.runner import candidate_sampling
+
+    if self.model_runner._candidate_head is None:
+        return None
+    return candidate_sampling.sample_verify_chunk.calls
+
+
+def _candidate_op_mismatch(self) -> str | None:
+    """Run this worker's candidate verify op, the TP mesh program verify
+    steps call, at a verify shape the warm-up compiled, on rows whose
+    decisions do not depend on the draws: each row has one maximum, each
+    request is greedy or keeps top_k=1, and every second draft is its row's
+    maximum. None when the bonus and recovered tokens are the maxima and the
+    accept flags mark the drafts that are, else what differs."""
+    import torch
+
+    from vllm_torchtpu.layers.adapter.sample.candidate_sampling import (
+        candidate_verify_decisions,
+    )
+    from vllm_torchtpu.runner.candidate_sampling import NARROW_CANDIDATES
+
+    runner = self.model_runner
+    candidate_head = runner._candidate_head
+    if candidate_head is None or candidate_head.gathered_logits:
+        return "no candidate verify mesh on this worker"
+    head = candidate_head.head
+    vocab, shard = head.org_vocab_size, head.num_embeddings_per_partition
+    rows, num_bonus = max(runner._spec_verify_warm_pairs(), key=lambda p: p[1])
+    # Seeded alike on every rank, so the ranks hold shards of the same rows.
+    gen = torch.Generator().manual_seed(0)
+    logits = torch.randn((rows, head.tp_size * shard), generator=gen).clamp(-4, 4)
+    maxima = torch.randint(0, vocab, (rows,), generator=gen)
+    logits[torch.arange(rows), maxima] = 8.0
+    start = head.tp_rank * shard
+    local = logits[:, start : start + shard].to(torch.bfloat16).contiguous()
+    # Every row is a verified slot, and the last num_bonus rows hold the
+    # bonus tokens.
+    num_targets = rows
+    bonus_idx = torch.arange(rows - num_bonus, rows, dtype=torch.int32)
+    target_idx = torch.arange(rows, dtype=torch.int32)
+    bonus_max, target_max = maxima[rows - num_bonus :], maxima
+    draft = torch.where(
+        torch.arange(num_targets) % 2 == 0, target_max, (target_max + 1) % vocab
+    ).to(torch.int32)
+    # Odd requests keep top_k=1 at temperature 1, even ones are greedy.
+    sampled = (torch.arange(num_bonus) % 2 == 1)[:, None]
+    temps = sampled.to(torch.bfloat16)
+    top_k = sampled.to(torch.int32)
+    top_p = torch.ones((num_bonus, 1), dtype=torch.float32)
+    segment = torch.arange(num_targets) % num_bonus
+    # The width steps whose requests keep top_k <= 48 take.
+    width = NARROW_CANDIDATES
+    accept_u = torch.rand((num_targets,), generator=gen)
+    operands = (
+        local,
+        bonus_idx,
+        target_idx,
+        candidate_head.bounds,
+        draft,
+        temps,
+        top_k,
+        top_p,
+        temps[segment],
+        top_k[segment],
+        top_p[segment],
+        torch.rand((num_bonus, width), generator=gen),
+        accept_u,
+        torch.rand((num_targets, width), generator=gen),
+        accept_u,
+        torch.zeros((2,), dtype=torch.int32),
+    )
+    bonus, accepted, recovered, exact = candidate_verify_decisions(
+        *(t.to(runner.device) for t in operands),
+        vocab_size=vocab,
+        kc=width,
+        synthetic=False,
+    )
+    mismatches = [
+        f"{name} {got.tolist()} != {want.tolist()}"
+        for name, got, want in (
+            ("bonus", bonus.cpu().long(), bonus_max),
+            ("accepted", accepted.cpu().long(), (draft == target_max).long()),
+            ("recovered", recovered.cpu().long(), target_max),
+        )
+        if not torch.equal(got, want)
+    ]
+    # Every row has one maximum and keeps at most one token, so the
+    # candidates hold every kept token and the program must not fall back.
+    if not bool(exact.cpu().all()):
+        mismatches.append(f"exact {exact.cpu().tolist()}: the program fell back")
+    return "; ".join(mismatches) or None
+
+
+@pytest.mark.timeout(1800)
+def test_qwen35_mtp_candidate_sampling_serves_top_k_requests(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """tpu_vocab_parallel_sampling="all" arms the candidate verify on a TP > 1
+    LM head, non-greedy requests that keep top_k <= 100 verify their MTP
+    drafts from per-shard candidates on every worker, and the served verify
+    op returns the decisions of rows whose outcome is known."""
+    tp = _get_tensor_parallel_size()
+    if tp < 2:
+        pytest.skip("candidate sampling needs a vocab-parallel LM head")
+    kwargs = {
+        "max_model_len": 256,
+        "max_num_batched_tokens": MAX_NUM_BATCHED_TOKENS,
+        "max_num_seqs": 4,
+        "tensor_parallel_size": tp,
+        "async_scheduling": True,
+        "additional_config": {VOCAB_PARALLEL_SAMPLING_KEY: "all"},
+        **QWEN35_KWARGS,
+    }
+    sampling = SamplingParams(
+        temperature=0.7, top_k=20, top_p=0.8, max_tokens=32, ignore_eos=True
+    )
+    speculative_config = _qwen35_mtp_speculative_config(num_speculative_tokens=3)
+    with monkeypatch.context() as mp:
+        # collective_rpc ships a Python function to the TPU workers.
+        mp.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+        with _engine(QWEN35_MTP_MODEL, speculative_config, kwargs) as engine:
+            engine.collective_rpc(_spy_candidate_verifies)
+            outputs = engine.generate_outputs(get_mtp_test_prompts(), sampling)
+            verifies = engine.collective_rpc(_candidate_verifies)
+            mismatches = engine.collective_rpc(_candidate_op_mismatch)
+    assert all(len(output.outputs[0].token_ids) == 32 for output in outputs)
+    assert verifies and None not in verifies, (
+        f"the candidate verify did not arm on every worker: {verifies}"
+    )
+    assert all(n > 0 for n in verifies), (
+        f"no verify chunk sampled from candidates on some worker: {verifies}"
+    )
+    # ignore_eos keeps the lengths above whatever tokens the op returns; rows
+    # with a known outcome check its decisions.
+    assert mismatches and all(m is None for m in mismatches), (
+        f"candidate verify op decisions differ: {mismatches}"
+    )
+
+
+def _candidate_step_counts(self) -> tuple[int, int, int] | None:
+    """This worker's non-greedy spec steps that sampled 64 candidates per
+    shard, 128, and the full logits, or None when the candidate verify did
+    not arm."""
+    candidate_head = self.model_runner._candidate_head
+    if candidate_head is None:
+        return None
+    counts = candidate_head.counts
+    return counts.candidates[64], counts.candidates[128], counts.full_logits
+
+
+@pytest.mark.timeout(1800)
+def test_ngram_candidate_sampling_keeps_top1_greedy(
+    monkeypatch: pytest.MonkeyPatch, model_name: str
+):
+    """tpu_vocab_parallel_sampling="all" arms the candidate verify for ngram
+    drafts on a TP > 1 LM head: top_k=1 requests verify from 64 candidates
+    per shard and keep the greedy tokens, and top_k=64, top_p=0.95 requests
+    verify from 128."""
+    tp = _get_tensor_parallel_size()
+    if tp < 2:
+        pytest.skip("candidate sampling needs a vocab-parallel LM head")
+    kwargs = {
+        "max_model_len": 256,
+        "max_num_batched_tokens": MAX_NUM_BATCHED_TOKENS,
+        "max_num_seqs": 4,
+        "tensor_parallel_size": tp,
+        "async_scheduling": False,
+        "additional_config": {VOCAB_PARALLEL_SAMPLING_KEY: "all"},
+    }
+    speculative_config = {
+        "method": "ngram",
+        "num_speculative_tokens": 3,
+        "prompt_lookup_max": 4,
+    }
+    prompt = [
+        "Repeat the phrase tensor parallelism twice: tensor parallelism, "
+        "tensor parallelism, "
+    ]
+    with monkeypatch.context() as mp:
+        # collective_rpc ships a Python function to the TPU workers.
+        mp.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+        with _engine(model_name, speculative_config, kwargs) as engine:
+            greedy = engine.generate_outputs(
+                prompt, SamplingParams(temperature=0.0, max_tokens=16)
+            )
+            before = engine.collective_rpc(_candidate_step_counts)
+            top1 = engine.generate_outputs(
+                prompt, SamplingParams(temperature=0.8, top_k=1, max_tokens=16)
+            )
+            after_top1 = engine.collective_rpc(_candidate_step_counts)
+            top64 = engine.generate_outputs(
+                prompt,
+                SamplingParams(temperature=0.8, top_k=64, top_p=0.95, max_tokens=16),
+            )
+            after = engine.collective_rpc(_candidate_step_counts)
+    assert None not in before + after, (
+        f"the candidate verify did not arm on every worker: {after}"
+    )
+    assert len(greedy[0].outputs[0].token_ids) > 0
+    assert top1[0].outputs[0].token_ids == greedy[0].outputs[0].token_ids
+    # (64-wide, 128-wide) steps each run added: top_k=1 steps take the
+    # narrow width only, top_k=64 steps the wide one.
+    top1_steps = [(a[0] - b[0], a[1] - b[1]) for a, b in zip(after_top1, before)]
+    top64_steps = [(a[0] - b[0], a[1] - b[1]) for a, b in zip(after, after_top1)]
+    assert all(n > 0 and w == 0 for n, w in top1_steps), top1_steps
+    assert len(top64[0].outputs[0].token_ids) > 0
+    assert all(n == 0 and w > 0 for n, w in top64_steps), top64_steps
 
 
 def _test_performance_helper(

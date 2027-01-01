@@ -217,11 +217,13 @@ def test_register_gated_fp8_ops_fake_and_idempotent(
             self.name = name
             self.fn = fn
             self.fake_fn = None
+            self.calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
 
         def register_fake(self, fn: object) -> None:
             self.fake_fn = fn
 
         def __call__(self, *args, **kwargs):
+            self.calls.append((args, kwargs))
             assert self.fake_fn is not None
             return self.fake_fn(*args, **kwargs)
 
@@ -249,12 +251,41 @@ def test_register_gated_fp8_ops_fake_and_idempotent(
         q1, s1 = fp8_linear_op.rmsnorm_gated_fp8_quant(x, z, gamma)
         assert q1.shape == (16, 1024) and q1.dtype == torch.uint8
         assert s1.shape == (16, 1) and s1.dtype == torch.float32
+        rmsnorm_args, rmsnorm_kwargs = registered[0][1].calls[-1]
+        assert rmsnorm_kwargs == {}
+        assert (
+            rmsnorm_args[0] is x
+            and rmsnorm_args[1] is z
+            and rmsnorm_args[2] is gamma
+            and rmsnorm_args[3] == 1e-6
+            and rmsnorm_args[4] is False
+        )
 
         a = torch.empty((16, 1024), dtype=torch.bfloat16)
         g = torch.empty((16, 1024), dtype=torch.bfloat16)
         q2, s2 = fp8_linear_op.attn_gate_fp8_quant(a, g)
         assert q2.shape == (16, 1024) and q2.dtype == torch.uint8
         assert s2.shape == (16, 1) and s2.dtype == torch.float32
+        attn_args, attn_kwargs = registered[1][1].calls[-1]
+        assert attn_kwargs == {}
+        assert attn_args[0] is a and attn_args[1] is g
+
+
+def test_gated_fp8_custom_op_fake_registrations() -> None:
+    """Real custom ops register cleanly and trace on meta tensors."""
+    fp8_linear_op.register_gated_fp8_ops()
+    x = torch.empty((16, 8, 128), dtype=torch.bfloat16, device="meta")
+    z = torch.empty((16, 8, 128), dtype=torch.bfloat16, device="meta")
+    gamma = torch.empty((128,), dtype=torch.bfloat16, device="meta")
+    q1, s1 = fp8_linear_op.rmsnorm_gated_fp8_quant(x, z, gamma)
+    assert (q1.shape, q1.dtype, q1.device.type) == ((16, 1024), torch.uint8, "meta")
+    assert (s1.shape, s1.dtype, s1.device.type) == ((16, 1), torch.float32, "meta")
+
+    a = torch.empty((16, 1024), dtype=torch.bfloat16, device="meta")
+    g = torch.empty((16, 1024), dtype=torch.bfloat16, device="meta")
+    q2, s2 = fp8_linear_op.attn_gate_fp8_quant(a, g)
+    assert (q2.shape, q2.dtype, q2.device.type) == ((16, 1024), torch.uint8, "meta")
+    assert (s2.shape, s2.dtype, s2.device.type) == ((16, 1), torch.float32, "meta")
 
 
 def test_gated_fp8_jax_bridges_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
