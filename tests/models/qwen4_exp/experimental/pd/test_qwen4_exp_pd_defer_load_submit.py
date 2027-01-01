@@ -15,9 +15,9 @@
 step's forward dispatch and nothing else changes.
 
 Four gloo ranks drive the real runner hooks
-(``TPUModelRunner.maybe_setup_kv_connector``, ``_submit_deferred_kv_loads``,
+(``TPUModelRunner.maybe_setup_kv_connector``, ``finish_forward``,
 ``get_finished_kv_transfers``, ``kv_connector_no_forward``) and the real
-``Qwen4ExpRaidenConnector.start_load_kv`` / ``submit_deferred_loads`` over a fake
+``Qwen4ExpRaidenConnector.start_load_kv`` / ``finish_forward`` over a fake
 connector worker. The worker's submit mirrors ``_submit_stage3_loads``: parked
 loads first, then the step's new ones, one CPU-group all-reduce (MIN of the ranks'
 free staging pages, as the batched admission agrees), a load that does not fit
@@ -141,7 +141,6 @@ STEPS = [
 
 
 def _drive(rank, defer, group):
-    from vllm_torchtpu.models.qwen4_exp.experimental import envs
     from vllm_torchtpu.models.qwen4_exp.experimental.pd_connector import (
         Qwen4ExpRaidenConnector,
     )
@@ -168,7 +167,6 @@ def _drive(rank, defer, group):
 
     class Runner:
         maybe_setup_kv_connector = TPUModelRunner.maybe_setup_kv_connector
-        _submit_deferred_kv_loads = TPUModelRunner._submit_deferred_kv_loads
         get_finished_kv_transfers = TPUModelRunner.get_finished_kv_transfers
         _build_kv_connector_output = TPUModelRunner._build_kv_connector_output
         kv_connector_no_forward = TPUModelRunner.kv_connector_no_forward
@@ -188,8 +186,8 @@ def _drive(rank, defer, group):
         if kind == "forward":
             runner.maybe_setup_kv_connector(so)  # execute_model, before the chunk loop
             log.append(("forward_dispatch",))
-            if envs.QWEN4_EXP_PD_DEFER_LOAD_SUBMIT:  # sample_tokens, as served
-                runner._submit_deferred_kv_loads()
+            if tpu_runner.has_kv_transfer_group():  # sample_tokens, as served
+                tpu_runner.get_kv_transfer_group().finish_forward()
             log.append(("prev_results_wait",))
             res = runner.get_finished_kv_transfers(so)
             finished_recving, failed_recving = res[1], res[2]
@@ -331,14 +329,18 @@ def test_sample_tokens_submits_before_the_wait_and_the_poll():
 
     for runner_cls in (TPUModelRunner, Qwen38Runner):
         src = inspect.getsource(runner_cls.sample_tokens)
-        submit = src.index("self._submit_deferred_kv_loads()")
+        submit = src.index("get_kv_transfer_group().finish_forward()")
         wait = src.index("self._modify_prev_results()", submit)
         poll = src.index("self._build_kv_connector_output(scheduler_output)", submit)
         assert submit < wait < poll, runner_cls.__name__
-    src = inspect.getsource(TPUModelRunner.get_finished_kv_transfers)
-    assert src.index("self._submit_deferred_kv_loads()") < src.index(
-        "kv_connector.clear_connector_metadata()"
-    )
+    for method in (
+        TPUModelRunner.kv_connector_no_forward,
+        TPUModelRunner._sample_tokens_pp_intermediate_stage,
+    ):
+        src = inspect.getsource(method)
+        assert src.index("get_kv_transfer_group().finish_forward()") < src.index(
+            "self._build_kv_connector_output(scheduler_output)"
+        )
 
 
 def test_inline_mode_and_producer_never_defer():
@@ -363,6 +365,6 @@ def test_inline_mode_and_producer_never_defer():
     assert conn._deferred_load_submit is None
     conn.start_load_kv(None)
     assert len(calls) == 1 and conn._deferred_load_submit is not None
-    conn.submit_deferred_loads()
-    conn.submit_deferred_loads()
+    conn.finish_forward()
+    conn.finish_forward()
     assert len(calls) == 2 and conn._deferred_load_submit is None

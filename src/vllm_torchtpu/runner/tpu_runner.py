@@ -1751,15 +1751,6 @@ class TPUModelRunner(GPUModelRunner):
         else:
             kv_connector.start_load_kv(None)
 
-    def _submit_deferred_kv_loads(self) -> None:
-        """Submits any KV loads held back by the connector until after this
-        step's forward; a no-op when the connector does not defer loads."""
-        if not has_kv_transfer_group():
-            return
-        submit = getattr(get_kv_transfer_group(), "submit_deferred_loads", None)
-        if submit is not None:
-            submit()
-
     def maybe_wait_for_kv_save(self, nan_check: KVSaveNanCheck | None = None) -> None:
         if has_kv_transfer_group():
             connector = get_kv_transfer_group()
@@ -1772,7 +1763,6 @@ class TPUModelRunner(GPUModelRunner):
         if not has_kv_transfer_group():
             self._stage_timing.take_samples()
             return None, None, set(), None, set(), None, None
-        self._submit_deferred_kv_loads()
         kv_connector = get_kv_transfer_group()
         # get_transfer_results, not get_finished: only it carries
         # failed_recving, the per-request failure channel that multi-group
@@ -1857,6 +1847,8 @@ class TPUModelRunner(GPUModelRunner):
         self.maybe_setup_kv_connector(
             scheduler_output, wait_for_completion=dist_utils.get_raiden_inline_load()
         )
+        if has_kv_transfer_group():
+            get_kv_transfer_group().finish_forward()
         kv_connector_output = self._build_kv_connector_output(scheduler_output)
         if kv_connector_output is None:
             return EMPTY_MODEL_RUNNER_OUTPUT
@@ -7068,7 +7060,7 @@ class TPUModelRunner(GPUModelRunner):
             and not has_kv_transfer_group()
         )
         if has_kv_transfer_group():
-            self._submit_deferred_kv_loads()
+            get_kv_transfer_group().finish_forward()
         if self.scheduler_config.async_scheduling and not defer_prev_wait:
             self._modify_prev_results()
 
@@ -11228,6 +11220,8 @@ class TPUModelRunner(GPUModelRunner):
         self._pp_pending_kv_save_nan_check = None
         if scheduler_output is None:
             return EMPTY_MODEL_RUNNER_OUTPUT
+        if has_kv_transfer_group():
+            get_kv_transfer_group().finish_forward()
         self.maybe_wait_for_kv_save(nan_check)
         kv_connector_output = self._build_kv_connector_output(scheduler_output)
         if kv_connector_output is None:

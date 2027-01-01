@@ -98,7 +98,7 @@ def sync_repack_enabled() -> bool:
 # of the step whose scheduler names it, because that step also admits the
 # request. With this flag on, the scheduler holds the load out of vLLM's
 # finished_recving for one step and names it in qwen_landx_repack_req_ids;
-# every rank repacks it in submit_deferred_loads, after the step's forward and
+# every rank repacks it in finish_forward, after the step's forward and
 # sampling dispatch; the scheduler releases it at its next
 # update_connector_output, so the request is first scheduled one step later.
 # Device order (the repack enqueued before that later step's forward) keeps the
@@ -230,7 +230,7 @@ class Qwen4ExpRaidenConnector(TPURaidenConnector):
         self._failed_on_some_rank: list[str] = []
         # QWEN4_EXP_PD_DEFER_LOAD_SUBMIT (consumer): start_load_kv keeps the
         # quarantine advance and the staged repack before the forward and
-        # leaves the load submit for submit_deferred_loads, which the runner
+        # leaves the load submit for finish_forward, which the runner
         # calls once the step's forward and sampling are dispatched.
         self._defer_load_submit = bool(envs.QWEN4_EXP_PD_DEFER_LOAD_SUBMIT) and not (
             transfer is not None and transfer.is_kv_producer
@@ -547,7 +547,7 @@ class Qwen4ExpRaidenConnector(TPURaidenConnector):
             )
         ):
             # QWEN4_EXP_PD_LANDX_DEFER_REPACK: keep this step's deferred names
-            # for submit_deferred_loads (and flush names an earlier step left
+            # for finish_forward (and flush names an earlier step left
             # behind). A worker obeys the scheduler's metadata, whatever its
             # own copy of the flag reads.
             self._landx_take(worker)
@@ -567,15 +567,14 @@ class Qwen4ExpRaidenConnector(TPURaidenConnector):
             return
         super().start_load_kv(*args, **kwargs)
 
-    def submit_deferred_loads(self) -> None:
+    def finish_forward(self) -> None:
         """Submits the loads start_load_kv deferred in this step, once.
 
-        The runner calls it after the step's forward and sampling dispatch and
-        again before polling for finished transfers (the poll clears the
-        metadata), so a step without a forward submits at the poll and a
-        submit-time failure still reaches the same step's output. Every rank
-        reaches both call sites in the same order, so the submit's CPU-group
-        collectives stay paired across ranks.
+        The runner calls ``KVConnectorBase_V1.finish_forward()`` once per step:
+        after the step's forward and sampling dispatch (and on no-forward or
+        PP intermediate-stage steps before polling for finished transfers,
+        which clears the metadata). Every rank reaches the call in the same
+        order, so the submit's CPU-group collectives stay paired across ranks.
 
         Under QWEN4_EXP_PD_LANDX_DEFER_REPACK, loads this step's metadata named
         for the deferred repack are repacked here first, on every rank at the
@@ -594,7 +593,7 @@ class Qwen4ExpRaidenConnector(TPURaidenConnector):
         super().start_load_kv(*args, **kwargs)
 
     def _submit_deferred_first(self) -> None:
-        """``VLLM_TPU_KVL_INWAIT``: ``submit_deferred_loads`` with the Stage-3
+        """``VLLM_TPU_KVL_INWAIT``: ``finish_forward`` with the Stage-3
         submit pass before deferred repacks, on every rank alike. Released
         staging pages are quarantined (required at engage), so the pass sees
         the same free map either way."""
@@ -629,7 +628,7 @@ class Qwen4ExpRaidenConnector(TPURaidenConnector):
 
     def _landx_take(self, worker) -> None:
         """start_load_kv, before the pre-forward repack: keep this step's
-        deferred names for submit_deferred_loads. Names a previous step left
+        deferred names for finish_forward. Names a previous step left
         behind (its post-forward point never ran) are repacked now, before this
         step's forward: their requests are released only after the step that
         named them, so they cannot be in an earlier forward, and this keeps
@@ -667,7 +666,7 @@ class Qwen4ExpRaidenConnector(TPURaidenConnector):
             )
 
     def _landx_run(self) -> bool:
-        """submit_deferred_loads: this step's deferred repacks, once."""
+        """finish_forward: this step's deferred repacks, once."""
         names = self.__dict__.get("_landx_pending")
         worker = self.connector_worker
         if not names or worker is None:

@@ -436,7 +436,7 @@ def test_landx_worker_repacks_post_forward_before_deferred_submit_and_falls_back
     )
 
     # Normal step: deferred names are parked in start_load_kv, then executed
-    # inside submit_deferred_loads BEFORE the deferred load submit.
+    # inside finish_forward BEFORE the deferred load submit.
     c._connector_metadata = SimpleNamespace(
         qwen_repack_req_ids=[],
         qwen_landx_repack_req_ids=["r1"],
@@ -444,7 +444,7 @@ def test_landx_worker_repacks_post_forward_before_deferred_submit_and_falls_back
     )
     c.start_load_kv("payload")
     assert events == [("adv", None), ("repack", ([], ["d1"]))]
-    c.submit_deferred_loads()
+    c.finish_forward()
     assert events == [
         ("adv", None),
         ("repack", ([], ["d1"])),
@@ -452,12 +452,12 @@ def test_landx_worker_repacks_post_forward_before_deferred_submit_and_falls_back
         ("submit", ("payload",)),
     ]
     # Second call in the same step is a no-op.
-    c.submit_deferred_loads()
+    c.finish_forward()
     assert len(events) == 4
     assert c._landx_stats()["post_loads"] == 1
     assert c._landx_stats()["fallback_loads"] == 0
 
-    # Fallback: if submit_deferred_loads never ran, next start_load_kv flushes.
+    # Fallback: if finish_forward never ran, next start_load_kv flushes.
     events.clear()
     c._connector_metadata = SimpleNamespace(
         qwen_repack_req_ids=[],

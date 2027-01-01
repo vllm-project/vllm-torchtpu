@@ -4315,8 +4315,8 @@ class Qwen38Runner(TPUModelRunner):
                 and self._pd_consumer_defer()
             )
         )
-        if envs.QWEN4_EXP_PD_DEFER_LOAD_SUBMIT or envs.QWEN4_EXP_PD_LANDX_DEFER_REPACK:
-            self._submit_deferred_kv_loads()
+        if has_kv_transfer_group():
+            get_kv_transfer_group().finish_forward()
         if envs.QWEN4_EXP_PD_EARLY_POLL and self._kv_early_poll():
             self._early_poll_kv_connector(scheduler_output)
         if self.scheduler_config.async_scheduling and not defer_prev_wait:
