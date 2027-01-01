@@ -26,8 +26,9 @@ from tests.models.qwen4_exp.experimental.spec_decode.eagle3_copy_utils import (
 
 
 def _load_draft(monkeypatch, proposer):
-    """Runs `_load_draft_model` with a stub loader. Returns the current vLLM
-    config during the load, and the config passed to the loader."""
+    """Runs `_load_draft_model` with a stub loader. Returns what the loader
+    saw: the current vLLM config, the config passed to it, and whether
+    routed-experts capture was on."""
     proposer.runner = SimpleNamespace(mesh=object())
     proposer.vllm_config.load_config = object()
     proposer.vllm_config.compilation_config = SimpleNamespace(
@@ -49,6 +50,8 @@ def _load_draft(monkeypatch, proposer):
         def load_model(self, *, vllm_config, model_config):
             observed["current"] = active[0]
             observed["arg"] = vllm_config
+            # Read here, as the fused EP op reads the flag during the load.
+            observed["capture"] = active[0].aux_output_config.enabled
             return object()
 
     monkeypatch.setattr(e3, "get_model_loader", lambda _cfg: Loader())
@@ -60,7 +63,7 @@ def _load_draft(monkeypatch, proposer):
     monkeypatch.setattr(e3, "_force_draft_tp1", lambda: contextlib.nullcontext())
 
     proposer._load_draft_model()
-    return observed["current"], observed["arg"]
+    return SimpleNamespace(**observed)
 
 
 @pytest.mark.parametrize(
@@ -77,10 +80,10 @@ def test_replicated_draft_load_disables_ep_weight_filter(
     proposer = make_proposer(draft_tp=draft_tp, target_tp=target_tp, method="mtp")
     proposer.vllm_config.parallel_config.enable_ep_weight_filter = True
 
-    current, arg = _load_draft(monkeypatch, proposer)
+    observed = _load_draft(monkeypatch, proposer)
 
-    assert current is arg is proposer.draft_vllm_config
-    assert current.parallel_config.enable_ep_weight_filter is draft_filter
+    assert observed.current is observed.arg is proposer.draft_vllm_config
+    assert observed.current.parallel_config.enable_ep_weight_filter is draft_filter
     assert proposer.vllm_config.parallel_config.enable_ep_weight_filter is True
 
 
@@ -92,8 +95,7 @@ def test_draft_loads_with_routed_experts_off(monkeypatch):
         enable_return_routed_experts=True
     )
 
-    current, _ = _load_draft(monkeypatch, proposer)
+    observed = _load_draft(monkeypatch, proposer)
 
-    # The fused EP op reads the flag from the current config during the load.
-    assert current.aux_output_config.enabled is False
+    assert observed.capture is False
     assert proposer.vllm_config.aux_output_config.enabled
