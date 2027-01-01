@@ -94,6 +94,15 @@ def step_limit(pending: int, pp_size: int, granularity: int, step: int) -> int |
     return min(-(-share // granularity) * granularity, step)
 
 
+def population_floor(work: int, spread: int, granularity: int, step: int) -> int:
+    """Step size, in tokens, that moves ``work`` prefill tokens (pending and
+    in flight) through in ``spread`` steps: the work per step rounded to the
+    nearest whole ``granularity`` (a half to the even multiple, as ``round``
+    does), at least one granule and at most ``step``."""
+    granules = round(work / spread / granularity)
+    return min(max(granules, 1) * granularity, step)
+
+
 def chunk_buckets(max_tokens: int, granularity: int) -> list[int]:
     """Token buckets at every granule multiple below ``max_tokens``."""
     return list(range(granularity, max_tokens, granularity))
