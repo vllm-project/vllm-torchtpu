@@ -232,6 +232,19 @@ if TYPE_CHECKING:
     TPU_PALLAS_AG3D_WAVE_ACK_DIRECT_VMEM: bool = False
     TPU_PALLAS_AG3D_WAVE_ACK_NEIGHBOR_SYNC: bool = False
     TPU_PALLAS_AG3D_WAVE_ACK_MB128: bool = False
+    TPU_PALLAS_RS3D_MB_ROWS: int = 0
+    TPU_PALLAS_RS3D_COALESCE_G: int = 0
+    TPU_PALLAS_RS3D_RING_DEPTH: int = 0
+    TPU_PALLAS_RS3D_DOUBLE_BUF: bool = True
+    TPU_PALLAS_RS3D_DISPATCH_MODE: str = "legacy"
+    TPU_PALLAS_RS3D_16CH_3C: bool = False
+    TPU_PALLAS_RS3D_PER_COLOR_LOAD: bool = False
+    TPU_PALLAS_RS3D_FP8_WIRE: str = "off"
+    TPU_PALLAS_RS3D_FP8_WIRE_SCOPE: str = "all"
+    TPU_PALLAS_RS3D_SINGLE_DMA: bool = False
+    TPU_RS3D_SHDN_STREAM: bool = False
+    TPU_RS3D_SHDN_RES_TILED: bool = False
+    TPU_RS3D_SHDN_WEIGHT_DMA_PRIO: int = 0
 
 
 def env_with_choices(
@@ -1482,6 +1495,59 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "TPU_PALLAS_AG3D_WAVE_ACK_MB128": env_bool(
         "TPU_PALLAS_AG3D_WAVE_ACK_MB128", default=False
+    ),
+    # Optional override for pallas_3d RS micro-batch rows (0=auto).
+    "TPU_PALLAS_RS3D_MB_ROWS": env_int("TPU_PALLAS_RS3D_MB_ROWS", default=0),
+    # Optional overrides for pallas_3d RS coalesced rank group size and
+    # per-axis ping-pong ring depth (0=auto).
+    "TPU_PALLAS_RS3D_COALESCE_G": env_int("TPU_PALLAS_RS3D_COALESCE_G", default=0),
+    "TPU_PALLAS_RS3D_RING_DEPTH": env_int("TPU_PALLAS_RS3D_RING_DEPTH", default=0),
+    # Double-buffer RS3D work_vmem (default True = overlap HBM load with RDMA).
+    "TPU_PALLAS_RS3D_DOUBLE_BUF": env_bool("TPU_PALLAS_RS3D_DOUBLE_BUF", default=True),
+    # RS3D static dispatch scheduler: "legacy" or "eft" (earliest-finish-time).
+    "TPU_PALLAS_RS3D_DISPATCH_MODE": env_with_choices(
+        "TPU_PALLAS_RS3D_DISPATCH_MODE",
+        "legacy",
+        ["legacy", "eft"],
+        case_sensitive=False,
+    ),
+    # Opt-in 3-color RS3D plan for 16ch (2x2x4).
+    "TPU_PALLAS_RS3D_16CH_3C": env_bool("TPU_PALLAS_RS3D_16CH_3C", default=False),
+    # Opt-in per-color HBM load semaphore for single-buffered RS3D.
+    "TPU_PALLAS_RS3D_PER_COLOR_LOAD": env_bool(
+        "TPU_PALLAS_RS3D_PER_COLOR_LOAD", default=False
+    ),
+    # Opt-in quantized wire compression inside Pallas 3D reduce-scatter.
+    "TPU_PALLAS_RS3D_FP8_WIRE": env_with_choices(
+        "TPU_PALLAS_RS3D_FP8_WIRE",
+        "off",
+        [
+            "off",
+            "raw",
+            "row_bf16",
+            "int8_e8m0_b128",
+            "int8_b128_bf16",
+            "int8_col_bf16",
+            "int8_16sl_bf16",
+        ],
+        case_sensitive=False,
+    ),
+    # Call-site scope for TPU_PALLAS_RS3D_FP8_WIRE ("all", "attn", or "moe").
+    "TPU_PALLAS_RS3D_FP8_WIRE_SCOPE": env_with_choices(
+        "TPU_PALLAS_RS3D_FP8_WIRE_SCOPE",
+        "all",
+        ["all", "attn", "moe"],
+        case_sensitive=False,
+    ),
+    # Opt-in single-DMA packing for scaled RS3D wire modes.
+    "TPU_PALLAS_RS3D_SINGLE_DMA": env_bool("TPU_PALLAS_RS3D_SINGLE_DMA", default=False),
+    # Stream fused shared_experts.down_proj via sa_mb + ping-pong wd_tile VMEM.
+    "TPU_RS3D_SHDN_STREAM": env_bool("TPU_RS3D_SHDN_STREAM", default=False),
+    # Keep resident sa+wd and tile sh_tmp_vmem along H to fit VMEM limits.
+    "TPU_RS3D_SHDN_RES_TILED": env_bool("TPU_RS3D_SHDN_RES_TILED", default=False),
+    # Opt-in DMA queue priority for RS3D shared-expert weight refills.
+    "TPU_RS3D_SHDN_WEIGHT_DMA_PRIO": env_nonnegative_int(
+        "TPU_RS3D_SHDN_WEIGHT_DMA_PRIO", default=0
     ),
 }
 
