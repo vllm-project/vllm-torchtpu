@@ -744,6 +744,27 @@ def test_pad_in_proj_weight_pads_the_flipped_weight_to_a_lane_multiple(
     layer.process_weights_after_loading(torch.bfloat16)  # idempotent
     assert layer.in_proj_qkvgfab.weight is padded
     assert layer.in_proj_lane_padding == padding
+    assert layer.in_proj_head is None  # K is not two 128-row chunks
+
+
+def test_pad_in_proj_weight_splits_off_a_decode_head(
+    monkeypatch: pytest.MonkeyPatch, builders: dict
+) -> None:
+    layer = _make_layer(monkeypatch)
+    weight = torch.randn(384, DIM + PROJ + D + H)
+    padded_n = weight.shape[1] - weight.shape[1] % -128
+    monkeypatch.setattr(L, "_IN_PROJ_DECODE_HEAD_BYTES", 2 * 128 * padded_n * 2)
+    layer.in_proj_qkvgfab = _FlippedLinear(weight)
+    layer.pad_in_proj_weight()
+    head, rest = layer.in_proj_head, layer.in_proj_rest
+    assert layer.in_proj_qkvgfab.weight is None
+    assert head.shape == (256, padded_n) and rest.shape == (128, padded_n)
+    want = F.pad(weight.to(torch.bfloat16), (0, padded_n - weight.shape[1]))
+    torch.testing.assert_close(torch.cat((head, rest)), want, rtol=0, atol=0)
+    hidden = torch.randn(T, 384).to(torch.bfloat16)
+    torch.testing.assert_close(layer._project_in(hidden), hidden @ want)
+    layer.process_weights_after_loading(torch.bfloat16)  # idempotent
+    assert layer.in_proj_head is head and layer.in_proj_rest is rest
 
 
 @pytest.mark.parametrize("case", ["unflipped", "float32"])
@@ -761,6 +782,7 @@ def test_pad_in_proj_weight_leaves_other_weights_alone(
     layer.pad_in_proj_weight()
     assert layer.in_proj_qkvgfab.weight is weight
     assert layer.in_proj_lane_padding == 0
+    assert layer.in_proj_head is None
 
 
 @torch.no_grad()

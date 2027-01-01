@@ -80,6 +80,12 @@ def test_rejects_an_unsupported_shape() -> None:
         decode_matmul(x, w[:, :3208])
 
 
+def test_rejects_a_split_that_is_not_whole_chunks() -> None:
+    x, w = _inputs(16, 512, 256)
+    with pytest.raises(ValueError, match="does not take"):
+        decode_matmul(x, w[100:], w[:100])
+
+
 @pytest.mark.parametrize("rows, k, n", SHAPES)
 def test_matches_the_reference_in_interpret_mode(rows: int, k: int, n: int) -> None:
     x, w = _inputs(rows, k, n)
@@ -89,9 +95,34 @@ def test_matches_the_reference_in_interpret_mode(rows: int, k: int, n: int) -> N
     _assert_close(got, _reference(x, w))
 
 
+@pytest.mark.parametrize("head_rows", [128, 256, 384])
+def test_a_split_weight_gives_the_same_bits_in_interpret_mode(head_rows: int) -> None:
+    # The chunks accumulate in row order wherever they come from. A split whose
+    # head is taken from other rows must change the output.
+    x, w = _inputs(16, 512, 256)
+    with pltpu.force_tpu_interpret_mode():
+        want = np.asarray(decode_matmul(x, w))
+        got = np.asarray(decode_matmul(x, w[head_rows:], w[:head_rows]))
+        moved = np.asarray(
+            decode_matmul(x, w[head_rows:], jnp.roll(w, 128, axis=0)[:head_rows])
+        )
+    np.testing.assert_array_equal(got.view(np.uint16), want.view(np.uint16))
+    assert not np.array_equal(moved.view(np.uint16), want.view(np.uint16))
+
+
 @pytest.mark.tpu_test
 @pytest.mark.parametrize("rows, k, n", SHAPES)
 def test_matches_xla_on_tpu(rows: int, k: int, n: int) -> None:
     x, w = _inputs(rows, k, n, seed=1)
     want = jnp.dot(x, w, preferred_element_type=jnp.float32).astype(jnp.bfloat16)
     _assert_close(decode_matmul(x, w), np.asarray(want, np.float64))
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("rows, k, n", SHAPES)
+def test_a_split_weight_gives_the_same_bits_on_tpu(rows: int, k: int, n: int) -> None:
+    x, w = _inputs(rows, k, n, seed=2)
+    head_rows = k // 2
+    want = np.asarray(decode_matmul(x, w))
+    got = np.asarray(decode_matmul(x, w[head_rows:], w[:head_rows]))
+    np.testing.assert_array_equal(got.view(np.uint16), want.view(np.uint16))

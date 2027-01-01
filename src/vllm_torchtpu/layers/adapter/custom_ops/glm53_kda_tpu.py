@@ -74,6 +74,7 @@ from vllm_torchtpu.glm53_dsa_pool_layout import glm53_dsa_enabled
 from vllm_torchtpu.layers.adapter.custom_ops.decode_matmul_op import (
     decode_matmul,
     prebuild_decode_matmul_op,
+    split_decode_matmul_weight,
     supports_torch_decode_matmul,
 )
 from vllm_torchtpu.layers.adapter.custom_ops.kda_attention_op import (
@@ -93,6 +94,13 @@ from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.utils import fresh_buffer, synchronize_tensors
 
 logger = init_logger(__name__)
+
+# VMEM for the head of the in-projection's weight that decode steps take as a
+# VMEM operand (`split_decode_matmul_weight`). In the served decode program
+# XLA prefetches weights of up to ~12.6 MB ahead of their use (the dense MLP's
+# W13 under the TP all-reduce) but copies the whole 26 MiB in-projection in
+# just before the call, so the head is kept to that size.
+_IN_PROJ_DECODE_HEAD_BYTES = 13 << 20
 
 # GLM-5.3's attention layers use the ragged paged attention pool, which keeps
 # one token per pool row. The pooled op's default infers the packing of the
@@ -291,6 +299,10 @@ class Glm53TpuKimiDeltaAttention(KimiGatedDeltaNetAttention):
         self._conv_weight_folded = False
         # Zero output columns `pad_in_proj_weight` appends to `in_proj_qkvgfab`.
         self.in_proj_lane_padding = 0
+        # The padded weight's first rows and the rest, if `pad_in_proj_weight`
+        # split it; `in_proj_qkvgfab.weight` is then None.
+        self.register_buffer("in_proj_head", None, persistent=False)
+        self.register_buffer("in_proj_rest", None, persistent=False)
         prebuild_decode_matmul_op()
         prebuild_uninitialized_rows_op()
 
@@ -322,14 +334,19 @@ class Glm53TpuKimiDeltaAttention(KimiGatedDeltaNetAttention):
         self._conv_weight_folded = True
 
     def pad_in_proj_weight(self) -> None:
-        """Pad ``in_proj_qkvgfab``'s output columns to a multiple of 128.
+        """Pad ``in_proj_qkvgfab``'s output columns to a multiple of 128, and
+        split the padded weight into ``in_proj_head`` (its first rows) and
+        ``in_proj_rest``.
 
         The unquantized linear stores the weight ``[K, N]``, and torch_tpu's
         default device layout of ``bf16[4096, 3208]`` keeps K minor, so the
         decode matmul pushes every weight element through the MXU transposed.
         With N a lane multiple the default layout is K-major: at 32 rows XLA's
         dot and ``decode_matmul`` stream it 11% and 20% faster. The zero columns
-        are split off after the projection. Idempotent.
+        are split off after the projection. Decode steps take the head as a
+        VMEM operand, which XLA prefetches while earlier ops leave HBM idle.
+        Every step reads both parts, so every traced variant of the model takes
+        the same inputs. Idempotent.
         """
         layer = self.in_proj_qkvgfab
         weight = getattr(layer, "weight", None)
@@ -344,9 +361,21 @@ class Glm53TpuKimiDeltaAttention(KimiGatedDeltaNetAttention):
         if not padding:
             return
         padded = torch.nn.functional.pad(weight.data, (0, padding))
-        replace_parameter(layer, "weight", nn.Parameter(padded, requires_grad=False))
+        split = split_decode_matmul_weight(padded, _IN_PROJ_DECODE_HEAD_BYTES)
+        if split is None:
+            replace_parameter(
+                layer, "weight", nn.Parameter(padded, requires_grad=False)
+            )
+            parts = [layer.weight]
+        else:
+            # New buffers, not `weight` rebound: a smaller tensor put back under
+            # the loaded parameter's name was kept in that parameter's buffer
+            # and re-materialized before every forward (measured on TPU).
+            self.in_proj_head, self.in_proj_rest = split
+            replace_parameter(layer, "weight", None)
+            parts = list(split)
         if padded.device.type == "tpu":
-            synchronize_tensors([layer.weight])
+            synchronize_tensors(parts)
         self.in_proj_lane_padding = padding
 
     def process_weights_after_loading(
@@ -553,12 +582,25 @@ class Glm53TpuKimiDeltaAttention(KimiGatedDeltaNetAttention):
 
     def _project_in(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """``in_proj_qkvgfab``; steps of at most ``DECODE_MATMUL_MAX_ROWS`` rows
-        stream its padded (K-major) weight through ``decode_matmul``."""
-        if self.in_proj_lane_padding and hidden_states.device.type == "tpu":
+        stream its padded (K-major) weight through ``decode_matmul``, taking
+        ``in_proj_head`` as a VMEM operand; other steps use the whole weight."""
+        if self.in_proj_head is None:
             weight = self.in_proj_qkvgfab.weight
-            if supports_torch_decode_matmul(hidden_states, weight):
+            if (
+                self.in_proj_lane_padding
+                and hidden_states.device.type == "tpu"
+                and supports_torch_decode_matmul(hidden_states, weight)
+            ):
                 return decode_matmul(hidden_states, weight)
-        return self.in_proj_qkvgfab(hidden_states)[0]
+            return self.in_proj_qkvgfab(hidden_states)[0]
+        head, rest = self.in_proj_head, self.in_proj_rest
+        if hidden_states.device.type == "tpu" and supports_torch_decode_matmul(
+            hidden_states, rest, head
+        ):
+            return decode_matmul(hidden_states, rest, head)
+        # The linear method's own product: `pad_in_proj_weight` splits only the
+        # flipped, bias-free bf16 weight of the unquantized method.
+        return torch.matmul(hidden_states, torch.cat((head, rest)))
 
     def _kda_row_chunks(self, out_row_chunks: int, row_bytes: int) -> int:
         """How many row chunks the KDA op computes its output in for an
