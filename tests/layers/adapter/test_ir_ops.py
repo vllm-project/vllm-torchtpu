@@ -169,7 +169,8 @@ def test_precast_rms_norm_weights_to_fp32_preserves_bit_exact_numerics(bf16_inpu
 def test_precast_rms_norm_weights_respects_priority_and_skip_guards(bf16_inputs):
     """Pre-casting must stand down whenever either norm op prioritizes native
     and skip norms flagged with _tpu_fused_rmsnorm_fp8_skip or weight=None."""
-    from vllm.config import IrOpPriorityConfig, VllmConfig, set_current_vllm_config
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.config.kernel import IrOpPriorityConfig
     from vllm.model_executor.layers.layernorm import RMSNorm
 
     _, _, weight = bf16_inputs

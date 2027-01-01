@@ -1499,7 +1499,9 @@ def test_shared_partial_op_registration_and_dispatch(monkeypatch):
     kernel = Mock(side_effect=lambda x, *args, **kwargs: x)
     monkeypatch.setattr(v2, "fused_ep_moe_v2", kernel)
     monkeypatch.setattr(
-        bridge, "build_ep_mesh", lambda: SimpleNamespace(shape={"ep": 4}, size=4)
+        bridge,
+        "build_ep_mesh",
+        lambda: SimpleNamespace(shape={bridge.EP_AXIS_NAME: 4}, size=4),
     )
     monkeypatch.setattr(bridge, "ep_mesh_index", lambda: 0)
     monkeypatch.setattr(bridge, "ep_rank_order", lambda: (0, 1, 2, 3))
