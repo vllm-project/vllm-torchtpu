@@ -17,6 +17,10 @@ import contextlib
 
 import pytest
 
+from tests.models.deepseek_v41.experimental.engram_test_utils import (
+    install_cpu_engram_transfer,
+)
+
 
 @pytest.fixture(autouse=True)
 def _unbound_model_plan():
@@ -25,6 +29,11 @@ def _unbound_model_plan():
     plan.unbind()
     yield
     plan.unbind()
+
+
+@pytest.fixture
+def cpu_engram_transfer(monkeypatch):
+    install_cpu_engram_transfer(monkeypatch)
 
 
 @pytest.fixture
