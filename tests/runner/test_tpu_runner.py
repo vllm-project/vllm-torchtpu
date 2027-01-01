@@ -6844,7 +6844,6 @@ def test_strip_prefill_only_padding_real_scheduler_rollback(
             num_speculative_tokens=num_spec_tokens,
             target_model_config=_scheduler_model_config,
             target_parallel_config=ParallelConfig(),
-            disable_eagle_block_drop=True,
         ),
     )
     shared = list(range(500, 548))
