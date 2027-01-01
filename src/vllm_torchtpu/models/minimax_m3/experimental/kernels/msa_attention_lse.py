@@ -5790,9 +5790,20 @@ def decode_tiles_per_body(num_tokens: int) -> int:
 # least `_DECODE_WHOLE_SETS_MIN_TOKENS` rows take their rows padded to whole
 # tile sets a KV head (`decode_whole_set_tokens`). Below it the served decode
 # capture (j-95e7a94a, real weights) shows no short-set penalty: 224 rows ran
-# 44.2 us a layer against 47.5 at 192.
+# 44.2 us a layer against 47.5 at 192. msa_decode_whole_sets_min_tokens lowers
+# it: at 160 / 224 rows the short set's bodies put the call over the size XLA
+# keeps as one shared function, and the inlined copies thrash instruction
+# overlays (60-layer decode microbenchmark: -8% step at both with 160; the
+# served capture shows that cost at 224, not at 160).
 _DECODE_WHOLE_SETS = True
 _DECODE_WHOLE_SETS_MIN_TOKENS = 256
+WHOLE_SETS_MIN_SLOT = "msa_decode_whole_sets_min_tokens"
+
+
+def decode_whole_sets_min_tokens() -> int:
+    """`_DECODE_WHOLE_SETS_MIN_TOKENS`, or msa_decode_whole_sets_min_tokens
+    (read when traced)."""
+    return int(model_plan.value(WHOLE_SETS_MIN_SLOT) or _DECODE_WHOLE_SETS_MIN_TOKENS)
 
 
 def decode_whole_set_tokens(num_tokens: int) -> int:
@@ -5807,18 +5818,24 @@ def decode_whole_set_tokens(num_tokens: int) -> int:
     ``cu_q_lens[-1]``, so they select no pages) and the real tiles' outputs
     are the same bits; their partials still cross the send merge (+7% rows
     at 480 tokens). Returns `num_tokens` unchanged when it already fills
-    whole sets, is below `_DECODE_WHOLE_SETS_MIN_TOKENS`, or when the padded
+    whole sets, is below `decode_whole_sets_min_tokens`, or when the padded
     count would exceed `_DECODE_MAX_TOKENS` or change the set size."""
     block_q = msa_attention.SMALL_BATCH_BLOCK_Q
     if not (_DECODE_WHOLE_SETS and decode_pair() and decode_pair8()) or (
         num_tokens % block_q
-        or not _DECODE_WHOLE_SETS_MIN_TOKENS <= num_tokens <= _DECODE_MAX_TOKENS
+        or not decode_whole_sets_min_tokens() <= num_tokens <= _DECODE_MAX_TOKENS
     ):
         return num_tokens
     unit = decode_tiles_per_body(num_tokens) * block_q
     padded = -(-num_tokens // unit) * unit
     if padded > _DECODE_MAX_TOKENS or decode_tiles_per_body(padded) * block_q != unit:
         return num_tokens
+    if padded != num_tokens and num_tokens < _DECODE_WHOLE_SETS_MIN_TOKENS:
+        _proof(
+            WHOLE_SETS_MIN_SLOT,
+            f"MSA sending decode rows padded to whole tile sets: {num_tokens} -> "
+            f"{padded}",
+        )
     return padded
 
 

@@ -326,6 +326,7 @@ PROFILES: dict[str, dict[str, tuple[str, ...]]] = {
         "dcp_send_merge_order_select": ("none",),
         "msa_decode_small_sets": ("none",),
         "msa_decode_small_sets_lean": ("none",),
+        "msa_decode_whole_sets_min_tokens": ("256",),
         "msa_decode_work_list_in_call": ("none",),
         "fused_residual_ar_rh_epilogue": ("off",),
         "kv4_gather_min_tokens": ("0",),
@@ -599,6 +600,7 @@ PROFILES: dict[str, dict[str, tuple[str, ...]]] = {
         "dcp_send_merge_order_select": ("none",),
         "msa_decode_small_sets": ("none",),
         "msa_decode_small_sets_lean": ("none",),
+        "msa_decode_whole_sets_min_tokens": ("256",),
         "msa_decode_work_list_in_call": ("none",),
         "fused_residual_ar_rh_epilogue": ("off",),
         "kv4_gather_min_tokens": ("0",),
@@ -872,6 +874,7 @@ PROFILES: dict[str, dict[str, tuple[str, ...]]] = {
         "dcp_send_merge_order_select": ("none",),
         "msa_decode_small_sets": ("none",),
         "msa_decode_small_sets_lean": ("none",),
+        "msa_decode_whole_sets_min_tokens": ("256",),
         "msa_decode_work_list_in_call": ("none",),
         "fused_residual_ar_rh_epilogue": ("off",),
         "kv4_gather_min_tokens": ("0",),
@@ -1149,6 +1152,7 @@ PROFILES: dict[str, dict[str, tuple[str, ...]]] = {
         "dcp_send_merge_order_select": ("none",),
         "msa_decode_small_sets": ("none",),
         "msa_decode_small_sets_lean": ("none",),
+        "msa_decode_whole_sets_min_tokens": ("256",),
         "msa_decode_work_list_in_call": ("none",),
         "fused_residual_ar_rh_epilogue": ("off",),
         "kv4_gather_min_tokens": ("0",),
@@ -2303,7 +2307,12 @@ PROFILES["agentx-disagg-decode-s18c2-v12-w3"] = _derive(
 #     416-448 tokens, up to 4096 at 192 and 6144 at 352-384
 #     (xla_dedup_min_bundles; code placement only, same bits).
 #   - conditionals flattened into the emitted code at 256-448 tokens
-#     (xla_bucket_options; code placement only, same bits).
+#     (xla_bucket_options; code placement only, same bits);
+#   - the sending attention's rows padded to whole tile sets from 224 tokens
+#     (msa_decode_whole_sets_min_tokens; same bits): no closing 4-tile set's
+#     bodies in the 224-token call's code, which keeps it a shared function
+#     (at 160 the served capture shows no overlay cost to remove, and the
+#     padding itself costs ~2.3 us a call).
 PROFILES["agentx-disagg-decode-s18c2-v12-w8"] = _derive(
     "agentx-disagg-decode-s18c2-v12-w3",
     {
@@ -2318,6 +2327,7 @@ PROFILES["agentx-disagg-decode-s18c2-v12-w8"] = _derive(
         "dcp_send_merge_pair_early": "32-32;48-48;64-512",
         "dcp_send_merge_pair_send_first": "288-512",
         "dcp_send_merge_order_select": "16-16;32-32;192-224;288-512",
+        "msa_decode_whole_sets_min_tokens": "224",
         # Kernels of up to 8192 bundles inlined per layer at 192-224 and
         # 288-448 tokens (the compiler's default there called one shared
         # copy, whose code load landed in the short ops ahead of the block

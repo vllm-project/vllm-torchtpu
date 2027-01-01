@@ -1524,6 +1524,10 @@ KNOBS: dict[str, Knob] = {
     "msa_decode_small_sets": Knob(STR, "", values=("48-128",)),
     # Of those, the intervals that keep lean sets (`decode_small_sets_lean`).
     "msa_decode_small_sets_lean": Knob(STR, "", values=("64-128",)),
+    # kernels/msa_attention_lse.py: sending paired decode calls of at least
+    # this many tokens run their rows padded to whole tile sets
+    # (`decode_whole_set_tokens`; same bits).
+    "msa_decode_whole_sets_min_tokens": Knob(INT, 256, values=(224, 160)),
     # kernels/msa_attention_lse.py: token intervals of paired one-call decode
     # calls that build their work list inside the attention call
     # (`decode_work_list_in_call`); "" off.
