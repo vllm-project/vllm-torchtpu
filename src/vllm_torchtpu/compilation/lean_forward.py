@@ -139,6 +139,13 @@ class BuildList:
     items: tuple
 
 
+@dataclasses.dataclass(frozen=True)
+class BuildMap:
+    """A new dict; ``items`` alternates keys and values."""
+
+    items: tuple
+
+
 # Statements: ("assign", Var, expr), ("expr", expr), ("setitem", container,
 # key, value), ("return", expr).
 
@@ -265,6 +272,10 @@ def read(code: types.CodeType) -> Program:
             # A list is a new object each run: assign it once so every use
             # sees that one list.
             stack.append(assign(BuildList(tuple(pop(ins.arg)))))
+        elif op == "BUILD_MAP":
+            # A new object each run, like a list (a returned dataclass's
+            # fields, say).
+            stack.append(assign(BuildMap(tuple(pop(2 * ins.arg)))))
         elif op == "LIST_EXTEND":
             (seq,) = read_pending_loads(*pop(1))
             target = stack[-ins.arg]
@@ -297,7 +308,7 @@ def read(code: types.CodeType) -> Program:
 def _has_load(expr: Any) -> bool:
     if isinstance(expr, (Attr, Item)):
         return True
-    if isinstance(expr, (Tuple, BuildList)):
+    if isinstance(expr, (Tuple, BuildList, BuildMap)):
         return any(map(_has_load, expr.items))
     if isinstance(expr, Slice):
         return _has_load(expr.start) or _has_load(expr.stop)
@@ -350,7 +361,7 @@ def _resolve(expr: Any, self_obj: Any, memo: dict[int, Any]) -> Any:
             out = Item(_unwrap(base), key_expr)
     elif isinstance(expr, Call):
         out = Call(sub(expr.func), tuple(sub(a) for a in expr.args))
-    elif isinstance(expr, (Tuple, BuildList)):
+    elif isinstance(expr, (Tuple, BuildList, BuildMap)):
         out = type(expr)(tuple(sub(a) for a in expr.items))
     elif isinstance(expr, Slice):
         out = Slice(sub(expr.start), sub(expr.stop))
@@ -423,6 +434,13 @@ class _Writer:
             return f"({inner})"
         if isinstance(e, BuildList):
             return "[" + ", ".join(self.expr(a) for a in e.items) + "]"
+        if isinstance(e, BuildMap):
+            pairs = zip(e.items[::2], e.items[1::2])
+            return (
+                "{"
+                + ", ".join(f"{self.expr(k)}: {self.expr(v)}" for k, v in pairs)
+                + "}"
+            )
         if isinstance(e, Call):
             args = ", ".join(self.expr(a) for a in e.args)
             return f"{self.expr(e.func)}({args})"

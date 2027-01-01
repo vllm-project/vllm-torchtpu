@@ -19,6 +19,7 @@ from typing import Any, NamedTuple, cast
 
 import pytest
 import torch
+from vllm.sequence import IntermediateTensors
 
 from vllm_torchtpu.compilation import lean_forward
 
@@ -375,4 +376,47 @@ def test_install_rewrites_a_dynamo_aot_forward():
         got = model.aot_compiled_fn(model, input_ids=ids, positions=pos, unused=1)
     assert torch.equal(got, want)
     assert torch.equal(want, model.forward(ids, pos))
+    torch._dynamo.reset()
+
+
+class _Stage(torch.nn.Module):
+    """A non-last pipeline stage: it returns its hidden states in a new
+    dataclass holding a dict, and updates a module attribute and a cache
+    list as side effects."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.lin = torch.nn.Linear(4, 4)
+        self.cache: list[Any] = [None]
+
+    def forward(self, x, **kwargs):
+        y = self.lin(x)
+        self.lin.calls = 1
+        self.cache[0] = y
+        return IntermediateTensors({"hidden_states": y})
+
+
+def test_install_rewrites_a_forward_that_builds_a_dict_and_stores():
+    torch.manual_seed(0)
+    model = _Stage().eval()
+    x = torch.ones(3, 4)
+    torch._dynamo.reset()
+    with torch._dynamo.config.patch(enable_aot_compile=True), torch.no_grad():
+        compiled = torch.compile(
+            model.forward,
+            fullgraph=True,
+            dynamic=False,
+            backend="eager",
+            options={"guard_filter_fn": torch.compiler.skip_all_guards_unsafe},
+        )
+        model.aot_compiled_fn = compiled.aot_compile(((x,), {}))
+    assert lean_forward.install(model) == 1
+
+    model.cache[0] = None
+    with torch.no_grad():
+        out = model.aot_compiled_fn(model, x)
+    assert isinstance(out, IntermediateTensors)
+    assert torch.equal(out["hidden_states"], model.lin(x))
+    assert model.cache[0] is out["hidden_states"]
+    assert model.lin.calls == 1
     torch._dynamo.reset()
