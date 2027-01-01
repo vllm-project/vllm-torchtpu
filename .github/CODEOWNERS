@@ -229,6 +229,10 @@
 /src/vllm_torchtpu/models/muse_spark/ @majunze2001 @Nanfang-Li @yiw-wang
 /tests/models/muse_spark/ @majunze2001 @Nanfang-Li @yiw-wang
 
+# Models: GLM Loop
+/src/vllm_torchtpu/models/glm_loop/ @CarmenDong @cjx0709 @qizzzh @Nanfang-Li
+/tests/models/glm_loop/ @CarmenDong @cjx0709 @qizzzh @Nanfang-Li
+
 # Megakernel (root package and shared test setup)
 /src/vllm_torchtpu/megakernel/ @caojx-google @annyan09023 @weinan1997 @hhb @brianseung-google @mshrihari3
 /tests/megakernel/ @caojx-google @annyan09023 @weinan1997 @hhb @brianseung-google @mshrihari3

@@ -222,13 +222,17 @@ def _build_group(self, common_prefix_len, common_attn_metadata, fast_build=False
             else runner.position_ids
         )
     elif ctx.position_ids_override is not None:
-        _, target_num_blocks = self._block_table_geometry(ctx)
+        _, target_num_blocks = self._block_table_geometry(
+            ctx.use_max_model_len, ctx.mamba_ckpt_window
+        )
         block_tables_dev = torch.zeros(
             (target_num_reqs * target_num_blocks,), dtype=torch.int32
         ).to(runner.device)
         input_positions = ctx.position_ids_override
     else:
-        block_table_obj, target_num_blocks = self._block_table_geometry(ctx)
+        block_table_obj, target_num_blocks = self._block_table_geometry(
+            ctx.use_max_model_len, ctx.mamba_ckpt_window
+        )
         # Per-call buffer: a later chunk or draft walk must not overwrite a
         # table whose upload is still in flight (see `stage_h2d_upload`).
         flat = zeros_h2d_source(runner, target_num_reqs * target_num_blocks)
@@ -276,7 +280,9 @@ def _build_group(self, common_prefix_len, common_attn_metadata, fast_build=False
                 mamba_prefill_ckpt_indices,
             ) = staged_products
         else:
-            _, target_num_blocks = self._block_table_geometry(ctx)
+            _, target_num_blocks = self._block_table_geometry(
+                ctx.use_max_model_len, ctx.mamba_ckpt_window
+            )
             block_tables_2d = block_tables_dev.reshape(
                 target_num_reqs, target_num_blocks
             )
@@ -452,7 +458,9 @@ def stage_block_table_uploads(
                 if gid in seen or (gids is not None and gid not in gids):
                     continue
                 seen.add(gid)
-                block_table_obj, target_num_blocks = builder._block_table_geometry(ctx)
+                block_table_obj, target_num_blocks = builder._block_table_geometry(
+                    ctx.use_max_model_len, ctx.mamba_ckpt_window
+                )
                 entries.append((gid, block_table_obj, target_num_blocks))
                 entry_builders.append(builder)
         runner._stage_entries_cache = (entries_key, entries, entry_builders)
