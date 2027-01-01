@@ -82,8 +82,6 @@ def check_turboquant_config(vllm_config: VllmConfig) -> None:
     parallel = vllm_config.parallel_config
     if parallel.prefill_context_parallel_size > 1:
         raise NotImplementedError("TurboQuant KV cache does not support PCP.")
-    if parallel.decode_context_parallel_size > 1:
-        raise NotImplementedError("TurboQuant KV cache does not support DCP.")
     _clear_boundary_skip_layers(cache_config, model_config)
     if cache_config.kv_cache_dtype_skip_layers:
         raise NotImplementedError(
@@ -93,6 +91,17 @@ def check_turboquant_config(vllm_config: VllmConfig) -> None:
     if model_config.use_mla:
         check_turboquant_sparse_mla_config(vllm_config)
         return
+
+    if parallel.decode_context_parallel_size > 1:
+        raise NotImplementedError("TurboQuant GQA KV cache does not support DCP.")
+    if (
+        vllm_config.kv_transfer_config is not None
+        or getattr(cache_config, "kv_offloading_size", None) is not None
+    ):
+        raise NotImplementedError(
+            "TurboQuant GQA Batched RPA does not support kv_transfer_config / "
+            "kv_offloading_size yet."
+        )
 
     if preset not in tq.GQA_TURBOQUANT_PRESETS:
         raise NotImplementedError(

@@ -73,11 +73,14 @@ def _fake_gqa_vllm_config(
     is_hybrid: bool = False,
     skip_layers: list[str] | None = None,
     hf_text_config: object | None = None,
+    kv_transfer_config: object | None = None,
+    kv_offloading_size: float | None = None,
 ) -> Any:
     return SimpleNamespace(
         cache_config=SimpleNamespace(
             cache_dtype=cache_dtype,
             kv_cache_dtype_skip_layers=skip_layers or [],
+            kv_offloading_size=kv_offloading_size,
             get_resolved_kv_cache_layout=lambda: VllmKVCacheLayout.LBHNC,
         ),
         model_config=SimpleNamespace(
@@ -91,6 +94,7 @@ def _fake_gqa_vllm_config(
             decode_context_parallel_size=1,
         ),
         attention_config=SimpleNamespace(backend=backend),
+        kv_transfer_config=kv_transfer_config,
     )
 
 
@@ -144,6 +148,16 @@ def test_check_turboquant_config_gqa() -> None:
         check_turboquant_config(mixed_cfg)
     with pytest.raises(NotImplementedError, match="skip_layers"):
         check_turboquant_config(_fake_gqa_vllm_config(skip_layers=["layers.0"]))
+    with pytest.raises(NotImplementedError, match="kv_transfer_config"):
+        check_turboquant_config(
+            _fake_gqa_vllm_config(
+                kv_transfer_config=SimpleNamespace(
+                    kv_connector="TPURaidenOffloadingConnector"
+                )
+            )
+        )
+    with pytest.raises(NotImplementedError, match="kv_offloading_size"):
+        check_turboquant_config(_fake_gqa_vllm_config(kv_offloading_size=16.0))
 
 
 def test_batched_rpa_kv_cache_shape_uint8_guard(monkeypatch) -> None:

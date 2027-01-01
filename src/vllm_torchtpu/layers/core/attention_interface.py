@@ -550,6 +550,12 @@ def sharded_ragged_paged_attention(
         block_kwargs["kv_update_only"] = True
 
     def _ragged_paged_attention(*args):
+        h_bf16 = None
+        scale_kwargs: dict[str, Any] = {
+            "q_scale": q_scale,
+            "k_scale": k_scale,
+            "v_scale": v_scale,
+        }
         if turboquant_preset is not None:
             q_in, k_in, v_in, kv_cache_in, *rest = args
             h_bf16 = jnp.asarray(tq.hadamard_matrix(q_in.shape[-1]), dtype=jnp.bfloat16)
@@ -558,41 +564,27 @@ def sharded_ragged_paged_attention(
             kv_u8, kv_sc = tq.quantize_fp4_hadamard_per_token(
                 jnp.concatenate([k_in, v_in], axis=1), h_bf16
             )
-            o_rot, new_kv_cache = func(
-                q_rot,
-                kv_u8[:, :h_kv],
-                kv_u8[:, h_kv:],
-                kv_cache_in,
-                *rest,
-                sm_scale=sm_scale,
-                sliding_window=attention_chunk_size,
-                use_per_token_scale=True,
-                per_token_scale_dtype=jnp.dtype(jnp.bfloat16),
-                dynamic_k_scale=kv_sc[:, :h_kv],
-                dynamic_v_scale=kv_sc[:, h_kv:],
-                soft_cap=soft_cap,
-                skip_kv_update=skip_kv_update,
-                use_causal_mask=use_causal_mask,
-                **layout_kwargs,
-                **block_kwargs,
-            )
-            return (
-                tq.rotate(o_rot.astype(jnp.bfloat16), h_bf16).astype(o_rot.dtype),
-                new_kv_cache,
-            )
-        return func(
+            args = (q_rot, kv_u8[:, :h_kv], kv_u8[:, h_kv:], kv_cache_in, *rest)
+            scale_kwargs = {
+                "use_per_token_scale": True,
+                "per_token_scale_dtype": jnp.dtype(jnp.bfloat16),
+                "dynamic_k_scale": kv_sc[:, :h_kv],
+                "dynamic_v_scale": kv_sc[:, h_kv:],
+            }
+        out, new_kv_cache = func(
             *args,
             sm_scale=sm_scale,
             sliding_window=attention_chunk_size,
-            q_scale=q_scale,
-            k_scale=k_scale,
-            v_scale=v_scale,
             soft_cap=soft_cap,
             skip_kv_update=skip_kv_update,
             use_causal_mask=use_causal_mask,
+            **scale_kwargs,
             **layout_kwargs,
             **block_kwargs,
         )
+        if h_bf16 is not None:
+            out = tq.rotate(out.astype(jnp.bfloat16), h_bf16).astype(out.dtype)
+        return out, new_kv_cache
 
     if not shard:
         # Local per-worker path: run the kernel directly on the worker's device.
