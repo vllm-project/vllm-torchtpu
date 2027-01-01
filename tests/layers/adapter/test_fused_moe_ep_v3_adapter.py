@@ -846,6 +846,67 @@ def test_a_draft_load_logs_the_configs_step_gate(armed, groups, monkeypatch):
     assert gates == [(8, 33)]
 
 
+@pytest.mark.parametrize(
+    ("dp", "tp", "records_form", "drafter_arms"),
+    [
+        # With a drafter whose proposer does not record each draft's form,
+        # the row threshold is 0: a sliced step can have fewer rows per rank
+        # than the gate (33 at TP8, 32 at DP4 x TP2), so the gate reads them.
+        (1, 8, False, False),
+        (4, 2, False, False),
+        # Without tensor parallelism the gate always reads them.
+        (8, 1, False, False),
+        (8, 1, True, False),
+        # Once the proposer records it, the thresholds are 512 and 64 rows:
+        # 64 and 32 rows per rank, at or above the gates, so the gate reads
+        # no row count and the drafter arms, as the backbone does.
+        (1, 8, True, True),
+        (4, 2, True, True),
+    ],
+    ids=[
+        "tp8",
+        "dp4_tp2",
+        "dp8",
+        "dp8_form_recorded",
+        "tp8_form_recorded",
+        "dp4_tp2_form_recorded",
+    ],
+)
+def test_a_drafter_layer_keeps_dispatch_while_the_step_gate_reads_rows(
+    armed, groups, monkeypatch, dp, tp, records_form, drafter_arms
+):
+    """A drafter is compiled once for every token bucket; only the backbone
+    is re-traced per bucket group. While the FP8 method's step gate compares
+    the traced row count with the gate, a drafter's MoE layer keeps vLLM's
+    dispatch and combine, and the backbone's layer of the same shape arms.
+    The drafter is told apart by the compile model tag its load runs under."""
+    from vllm.compilation import backends
+
+    monkeypatch.setitem(vars(envs), "TPU_MOE_SEQUENCE_PARALLEL", True)
+    monkeypatch.setattr(v3, "build_ep_mesh", lambda: _mesh(dp * tp))
+    monkeypatch.setattr("vllm.config.vllm._current_vllm_config", _config(dp, tp))
+    groups(dp, tp)
+    monkeypatch.setattr(sequence_parallel, "_FOLLOWS_STEP_FORM", True)
+    monkeypatch.setattr(sequence_parallel, "_HAS_DRAFTER", True)
+    monkeypatch.setattr(sequence_parallel, "DRAFT_RECORDS_STEP_FORM", records_form)
+    warnings = []
+    monkeypatch.setattr(
+        v3.logger, "warning_once", lambda msg, *a, **k: warnings.append(msg % a)
+    )
+    assert v3.step_gate_reads_rows(tp, _config(dp, tp).parallel_config) is not (
+        drafter_arms
+    )
+
+    assert _prebuild(_sp_layer(dp * tp, tp))
+    with backends.set_model_tag("eagle_head"):
+        assert _prebuild(_sp_layer(dp * tp, tp)) is drafter_arms
+    # The backbone's layers after the drafter's still arm.
+    assert _prebuild(_sp_layer(dp * tp, tp))
+    refusals = [w for w in warnings if "compiled once for every token bucket" in w]
+    assert len(refusals) == (0 if drafter_arms else 1)
+    assert all("'eagle_head'" in w for w in refusals)
+
+
 @pytest.mark.parametrize("ep", [6, 64])
 def test_a_mesh_width_the_transport_cannot_take_is_refused(armed, monkeypatch, ep):
     """The transport takes a power-of-two mesh of at most MAX_SHARDS (32)."""
