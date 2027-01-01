@@ -254,7 +254,7 @@ def test_decode_buckets_and_nan_padding_mask(tokens_per_rank):
 
     # Fused shared-expert partial in-kernel TP2 peer-DMA matches external TP2
     # all-reduce + routed_output_scale + post-add bit-for-bit, and HLO emits
-    # zero standalone reduce-scatter / all-gather / multiply_add / topk pads.
+    # zero standalone reduce-scatter / multiply_add / topk pads.
     sp_arr = jax.device_put(
         jnp.asarray(rng.standard_normal((ep * tokens_per_rank, hidden)), jnp.bfloat16),
         sh,
