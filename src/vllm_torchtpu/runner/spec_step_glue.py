@@ -151,8 +151,9 @@ def precompile_spec_tail(runner: TPUModelRunner) -> None:
     k = runner.speculative_config.num_speculative_tokens
     bound = _spec_tail_bound(runner)
     drafter = _bucketed_drafter(runner)
+    max_chunk_reqs = min(runner.max_num_reqs, max(runner._chunk_request_capacities()))
     with runner._precompile_timed("async-spec substitution tail"):
-        for num_reqs in range(1, runner.max_num_reqs + 1):
+        for num_reqs in range(1, max_chunk_reqs + 1):
             rows = _get_padded_num_reqs_with_upper_limit(num_reqs, runner.max_num_reqs)
             next_tokens = torch.full((rows, k + 1), -1, dtype=torch.int32).to(
                 runner.device

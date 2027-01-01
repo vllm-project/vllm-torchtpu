@@ -182,6 +182,7 @@ class SharedFeatures:
     # remove this field once a same-rig TPU run of a second async spec-decode
     # model shows no startup or step-time regression.
     spec_tail_compiled: bool = False
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]

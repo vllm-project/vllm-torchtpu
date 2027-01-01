@@ -238,6 +238,42 @@ def test_capture_model_precompiles_spec_tail(monkeypatch, enabled):
     assert called == ([runner] if enabled else [])
 
 
+def test_precompile_spec_tail_bounds_exact_drafter_by_chunk_capacity(monkeypatch):
+    """One chunk holds at most max(_chunk_request_capacities()) requests, so
+    exact-count warmup stops there instead of compiling up to max_num_reqs."""
+    warmed_num_reqs = []
+    monkeypatch.setattr(
+        spec_step_glue,
+        "spec_tail_compiled",
+        lambda _nt, drafts, _dl, _rows, num_reqs, _bound: (
+            warmed_num_reqs.append((num_reqs, drafts.shape[0])),
+            None,
+        ),
+    )
+    monkeypatch.setattr(spec_step_glue, "synchronize_tensors", lambda _x: None)
+    orig_to = torch.Tensor.to
+    monkeypatch.setattr(
+        torch.Tensor, "to", lambda self, *_a, **_kw: orig_to(self, "cpu")
+    )
+    runner = SimpleNamespace(
+        device=SimpleNamespace(type="tpu"),
+        speculative_config=SimpleNamespace(num_speculative_tokens=K),
+        scheduler_config=SimpleNamespace(async_scheduling=True),
+        _is_async_drafter=True,
+        _mtp_prefill_only=False,
+        _adaptive_verification=None,
+        drafter=_ExactDrafter(),
+        max_num_reqs=8,
+        _chunk_request_capacities=lambda: [2, 3],
+        _async_spec_source_rows=lambda: 8,
+        check_recompilation=False,
+        enforce_eager=False,
+    )
+    _bind(runner, "_precompile_timed", "_update_num_xla_graphs")
+    spec_step_glue.precompile_spec_tail(runner)
+    assert warmed_num_reqs == [(1, 1), (2, 2), (3, 3)]
+
+
 def _dynamo_graphs() -> int:
     return torch._dynamo.utils.counters["stats"]["unique_graphs"]
 
@@ -261,6 +297,7 @@ def _warmup_runner(max_num_reqs: int = 4):
         # Exact-count drafts (Eagle3 / MTP): `[num_reqs, K]` int32.
         drafter=_ExactDrafter(),
         max_num_reqs=max_num_reqs,
+        _chunk_request_capacities=lambda: [max_num_reqs],
         _async_spec_source_rows=lambda: max_num_reqs,
         num_tokens_paddings=[4, 8, 16],
         check_recompilation=False,
