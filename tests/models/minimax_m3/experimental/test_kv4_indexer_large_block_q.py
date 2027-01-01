@@ -40,6 +40,10 @@ def test_large_block_q_selection(monkeypatch):
     model_plan.pin_value(SLOT, "2048", monkeypatch)  # PP 8 TP 1 stages
     assert msa_indexer.kv4_large_block_q(fp4, 4 * 16384, 512) == 2048
     assert msa_indexer.kv4_large_block_q(fp4, 4095, 512) == 512
+    model_plan.pin_value(SLOT, "4096", monkeypatch)  # halves on shorter steps
+    assert msa_indexer.kv4_large_block_q(fp4, 4 * 8192, 512) == 4096
+    assert msa_indexer.kv4_large_block_q(fp4, 8191, 512) == 2048
+    assert msa_indexer.kv4_large_block_q(fp4, 4095, 512) == 512
     model_plan.pin_value(SLOT, "1024", monkeypatch)
     assert msa_indexer.kv4_large_block_q(fp8, 8192, 512) == 512  # fp8 cache
     for bad in ("100", "64"):  # not a multiple of 8; transposed-size tiles

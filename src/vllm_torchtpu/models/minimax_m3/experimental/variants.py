@@ -1351,8 +1351,9 @@ KNOBS: dict[str, Knob] = {
     # same keys and query: bitwise. 0 (default) = off. 2048 (the PP 8 TP 1
     # stages' 4 folded index heads, pair with indexer_prefill_opt
     # "unpair+chunk8"): the prefill picks follow with 2048-row blocks
-    # (`msa_dcp._pick_rows`), 1024 where those do not fit VMEM.
-    "kv4_indexer_large_block_q": Knob(NONNEG_INT, 0, values=(1024, 2048)),
+    # (`msa_dcp._pick_rows`), 1024 where those do not fit VMEM. 4096: steps
+    # of fewer than 8192 rows take 2048.
+    "kv4_indexer_large_block_q": Knob(NONNEG_INT, 0, values=(1024, 2048, 4096)),
     # Former direct os.environ reads in the kernels (raw string values, parsed
     # where they are read).
     # kernels/msa_dcp_heads.py: "1" all-gathers q before the DCP heads attend

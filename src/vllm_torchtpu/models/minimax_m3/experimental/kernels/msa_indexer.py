@@ -3962,14 +3962,22 @@ def is_prefill_step(
     return num_tokens > max_num_seqs * rows
 
 
+# kv4_indexer_large_block_q above this steps down to it on shorter steps.
+_KV4_STEP_DOWN_ROWS = 2048
+
+
 def kv4_large_block_q(index_cache: jax.Array, num_rows: int, default: int) -> int:
     """The large class's tile rows: `kv4_indexer_large_block_q`
     for a 4-bit index cache with folded scales (kernel v3, keys scaled to
     bf16 per tile) on a step of at least twice that many query rows (read
-    when traced, through `envs`), else `default`."""
+    when traced, through `envs`), halved while above `_KV4_STEP_DOWN_ROWS`
+    on shorter steps, else `default`."""
 
-    wide = model_plan.value("kv4_indexer_large_block_q")
+    setting = wide = model_plan.value("kv4_indexer_large_block_q")
     folded = msa_fp4.scales_in_page(index_cache.shape[1], index_cache.dtype)
+    # Tiles wider than _KV4_STEP_DOWN_ROWS halve on steps too short for them.
+    while wide > _KV4_STEP_DOWN_ROWS and num_rows < 2 * wide:
+        wide //= 2
     if not wide or not folded or num_rows < 2 * wide:
         return default
     if wide % _ROW_ALIGN or wide <= _TRANSPOSED_MAX_ROWS:
@@ -3979,19 +3987,18 @@ def kv4_large_block_q(index_cache: jax.Array, num_rows: int, default: int) -> in
             f"kv4_indexer_large_block_q={wide}: want a multiple "
             f"of {_ROW_ALIGN} above {_TRANSPOSED_MAX_ROWS}"
         )
-    global _KV4_LARGE_LOGGED
-    if not _KV4_LARGE_LOGGED:
-        _KV4_LARGE_LOGGED = True
+    if wide not in _KV4_LARGE_LOGGED:
+        _KV4_LARGE_LOGGED.add(wide)
         logger.info(
             "kv4_indexer_large_block_q=%d: 4-bit MSA indexer prefill "
             "tiles of %d query rows.",
-            wide,
+            setting,
             wide,
         )
     return wide
 
 
-_KV4_LARGE_LOGGED = False
+_KV4_LARGE_LOGGED: set[int] = set()
 
 
 @functools.cache

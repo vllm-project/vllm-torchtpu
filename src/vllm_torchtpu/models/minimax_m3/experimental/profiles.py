@@ -2512,9 +2512,13 @@ PROFILES["agentx-disagg-prefill-r24a-bitexact"] = {
     "indexer_prefill_glue": ("rowmax+lanes",),
     "pp_dspark_handoff_async": ("on",),
 }
+# The fp8 large-class prefill tiles hold 4096 folded query rows (2048 on
+# steps of fewer than 8192 rows): each page's keys are read and pushed for
+# half as many tiles, the same candidates.
 PROFILES["agentx-disagg-prefill-r24b-fp8idx"] = {
     **PROFILES["agentx-disagg-prefill-r24a-bitexact"],
     "indexer_fp8_scores": ("2",),
+    "kv4_indexer_large_block_q": ("4096",),
 }
 PROFILES["agentx-disagg-prefill-r24a-dw256"] = {
     **PROFILES["agentx-disagg-prefill-r24a-bitexact"],
