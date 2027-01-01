@@ -36,11 +36,12 @@ from ..kernels.gmm_v2 import (
 logger = init_logger(__name__)
 
 
-def _is_fp4_weight(rhs: jax.Array) -> bool:
-    return (
-        jnp.issubdtype(rhs.dtype, jnp.floating)
-        and jax.dtypes.itemsize_bits(rhs.dtype) == 4
-    )
+# The expert GMMs keep bf16 activations whatever the weight dtype (W4A16 for
+# fp4 weights, W8A16 for fp8): decode steps multiply a few rows per expert, so
+# reading the weights, not the matmuls, bounds them; fp8 activations collapse
+# fp4 accuracy (the error compounds across MoE layers); and the fused expert
+# kernels (gmm_v2_mlp, gmm_v2_mlp_scatter) take bf16 activations only.
+QUANTIZE_ACTIVATIONS = False
 
 
 def gmm_wrapper(
@@ -59,10 +60,6 @@ def gmm_wrapper(
 ):
     # `weight_lookahead`: keep two expert-weight buffers with lookahead instead
     # of three (gmm_v2's weight_lookahead).
-    # fp4 weights: keep bf16 activations. Quantizing activations to fp8 collapses
-    # fp4 accuracy (error compounds across MoE layers) with no decode speedup
-    # (decode is weight-HBM-bound). fp8/int4 weights keep the default fp8 act.
-    is_fp4_weight = _is_fp4_weight(rhs)
     return gmm_v2(
         lhs=lhs,
         rhs=rhs,
@@ -73,7 +70,7 @@ def gmm_wrapper(
         zero_initialize=zero_initialize,
         fuse_act=fuse_act,
         preferred_element_type=preferred_element_type,
-        maybe_quantize_lhs=not is_fp4_weight,
+        maybe_quantize_lhs=QUANTIZE_ACTIVATIONS,
         rhs_quant_dtype=rhs_quant_dtype,
         rhs_global_scale=rhs_global_scale,
         weight_lookahead=weight_lookahead,
@@ -109,7 +106,6 @@ def expert_mlp(
     three (same results).
     """
     group_offset = jnp.array([0], dtype=jnp.int32)
-    maybe_quantize_lhs = not _is_fp4_weight(w1)
     if fused_mlp:
         if x.shape[0] > _MLP_KERNEL_MAX_ROWS:
             reason = f"{x.shape[0]} routed rows exceed {_MLP_KERNEL_MAX_ROWS}"
@@ -124,7 +120,7 @@ def expert_mlp(
                 w2_scale,
                 group_sizes,
                 fuse_act=activation,
-                maybe_quantize_lhs=maybe_quantize_lhs,
+                maybe_quantize_lhs=QUANTIZE_ACTIVATIONS,
                 rhs_quant_dtype=rhs_quant_dtype,
             )
         if reason is None:
@@ -137,7 +133,7 @@ def expert_mlp(
                 w2_scale,
                 group_offset[0],
                 fuse_act=activation,
-                maybe_quantize_lhs=maybe_quantize_lhs,
+                maybe_quantize_lhs=QUANTIZE_ACTIVATIONS,
                 rhs_quant_dtype=rhs_quant_dtype,
             )
         logger.info_once("MoE expert MLP runs as two gmm_v2 kernels: %s", reason)

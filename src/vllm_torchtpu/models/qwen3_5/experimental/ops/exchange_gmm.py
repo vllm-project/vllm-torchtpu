@@ -39,7 +39,7 @@ from ..kernels.gmm_v2 import (
 )
 from ..kernels.row_copy import gather_rows
 from . import gmm
-from .gmm import _MLP_KERNEL_MAX_ROWS, _is_fp4_weight
+from .gmm import _MLP_KERNEL_MAX_ROWS, QUANTIZE_ACTIVATIONS
 
 # Largest decode step (routed rows) the auto threshold moves to the one-hot
 # path for the ragged all-to-all exchange. The one-hot matmuls grow with
@@ -296,7 +296,7 @@ def scatter_moe_supported(
         # pyrefly: ignore[bad-argument-type]
         jax.ShapeDtypeStruct((w1.shape[0],), jnp.int32),
         fuse_act=activation,
-        maybe_quantize_lhs=not _is_fp4_weight(w1),
+        maybe_quantize_lhs=QUANTIZE_ACTIVATIONS,
         rhs_quant_dtype=rhs_quant_dtype,
         stage=stage or ScatterStage(DEFAULT_SCATTER_STAGE_SLOTS),
     )
@@ -577,7 +577,7 @@ def fused_moe_scatter_planned(
         collective_id=collective_id,
         fuse_act=activation,
         buckets=buckets,
-        maybe_quantize_lhs=not _is_fp4_weight(w1),
+        maybe_quantize_lhs=QUANTIZE_ACTIVATIONS,
         rhs_quant_dtype=rhs_quant_dtype,
         fp8_combine=fp8_combine,
         stage_slots=stage_slots,
