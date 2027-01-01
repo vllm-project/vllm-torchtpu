@@ -588,6 +588,8 @@ def rpa_body(
     # We use strided_load to avoid the expensive transpose.
     k_b = []
     v_b = []
+    k_scale_b = []
+    v_scale_b = []
 
     if cfgs.serve.kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
         pack_dim = cfgs.aligned_kv_head_dim // cfgs.serve.packing_kv
@@ -615,8 +617,6 @@ def rpa_body(
                 if cfgs.serve.mask_invalid_v
                 else None
             )
-            k_scale_b = []
-            v_scale_b = []
             for b_idx in range(cfgs.batch_size):
                 valid_sc = (
                     _compute_valid_kv_mask(token_sc, b_idx, stitch_meta, step_meta)
