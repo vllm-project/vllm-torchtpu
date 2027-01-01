@@ -393,6 +393,14 @@ def uses_seq_along_lane_kv_page(
     return head_size != 64 and kv_layout == batched_rpa_configs.KVLayout.SEQ_ALONG_LANE
 
 
+def _is_rpa_v3(rpa_func: Callable) -> bool:
+    """Return whether `rpa_func` dispatches to RPA v3 (`ragged_paged_attention`)."""
+    base = rpa_func
+    while isinstance(base, functools.partial):
+        base = base.func
+    return base is ragged_paged_attention
+
+
 def _live_rows(
     num_tokens: int,
     kv_lens: jax.Array,
@@ -446,6 +454,7 @@ def sharded_ragged_paged_attention(
     kv_layout: batched_rpa_configs.KVLayout | None = None,
     chunk_prefill_size: int | None = None,
     kv_update_only: bool = False,
+    mm_prefix_ranges: jax.Array | None = None,
 ):
     """Shards along KV heads.
 
@@ -457,6 +466,10 @@ def sharded_ragged_paged_attention(
 
     `kv_update_only` writes the new K/V into the cache and skips the attention;
     the returned output is unspecified. Only RPA v3 has this mode.
+
+    `mm_prefix_ranges` lets the tokens of each image/video span attend to each
+    other in both directions (see `batched_rpa.wrapper.ragged_paged_attention`).
+    Only the batched RPA kernel accepts it.
     """
 
     qkv_spec = P(None, "model", None)
@@ -493,14 +506,24 @@ def sharded_ragged_paged_attention(
         raise NotImplementedError(
             "Attention sink support is only available when head_dim==64"
         )
-    if kv_update_only and (use_hd64 or rpa_func is not ragged_paged_attention):
+    if kv_update_only and (use_hd64 or not _is_rpa_v3(rpa_func)):
         # TODO: add kv_update_only to the hd64 and batched RPA kernels.
         raise NotImplementedError(
             "kv_update_only is only implemented in the RPA v3 kernel with "
             "head_dim != 64; run a normal attention call to write the K/V."
         )
+    if mm_prefix_ranges is not None:
+        if use_hd64:
+            raise NotImplementedError(
+                "mm_prefix_ranges is not supported by the head_dim==64 RPA kernel."
+            )
+        if _is_rpa_v3(rpa_func):
+            raise NotImplementedError(
+                "mm_prefix_ranges is only supported by the batched RPA kernel, "
+                "not RPA v3."
+            )
 
-    if use_hd64 or rpa_func is ragged_paged_attention:
+    if use_hd64 or _is_rpa_v3(rpa_func):
         # Both scalar-prefetch the whole page table; the batched kernel reads it
         # from HBM in windows.
         kv_lens, page_indices, cu_q_lens, distribution = _live_rows(
@@ -511,6 +534,9 @@ def sharded_ragged_paged_attention(
     if attention_sink is not None:
         in_specs += (P("model"),)
         args += (attention_sink,)
+    if mm_prefix_ranges is not None:
+        in_specs += (P(None, None, None),)
+        args += (mm_prefix_ranges,)
 
     # Speculative decoding draft-only VMEM relief: cap the KV-fetch block on the
     # local path.
@@ -549,6 +575,10 @@ def sharded_ragged_paged_attention(
         block_kwargs["kv_update_only"] = True
 
     def _ragged_paged_attention(*args):
+        mm_kwargs: dict[str, Any] = {}
+        if mm_prefix_ranges is not None:
+            mm_kwargs["mm_prefix_ranges"] = args[-1]
+            args = args[:-1]
         return func(
             *args,
             sm_scale=sm_scale,
@@ -561,6 +591,7 @@ def sharded_ragged_paged_attention(
             use_causal_mask=use_causal_mask,
             **layout_kwargs,
             **block_kwargs,
+            **mm_kwargs,
         )
 
     if not shard:
