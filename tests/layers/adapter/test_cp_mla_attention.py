@@ -1178,3 +1178,38 @@ def test_merge_received_with_lse_r2_single_pass_matches_fp64():
     w = w / np.where(denom > 0.0, denom, 1.0)
     ref = (o64 * w[..., None]).sum(axis=0)
     np.testing.assert_allclose(merged.numpy(), ref, rtol=1e-5, atol=1e-5)
+
+
+def test_pallas_dcp_q_gather_admission_accounts_for_tiled_vmem():
+    """Tiled VMEM accounting rejects shapes whose padded lane/sublane footprint
+    exceeds the 25% VMEM budget even when raw untiled bytes appear to fit."""
+    from types import SimpleNamespace
+
+    from vllm_torchtpu.kernels.collectives.dcp_q_gather import (
+        can_use_pallas_dcp_q_gather_w2,
+    )
+
+    info = SimpleNamespace(
+        vmem_capacity_bytes=64 * 1024 * 1024,
+        num_lanes=128,
+        get_sublane_tiling=lambda _dtype: 8,
+    )
+
+    def _arr(shape, dtype=jnp.bfloat16):
+        return SimpleNamespace(shape=shape, ndim=len(shape), dtype=jnp.dtype(dtype))
+
+    # Decode T=48 fits easily (1.5 MiB + 0.375 MiB tiled = 1.875 MiB <= 16 MiB).
+    assert can_use_pallas_dcp_q_gather_w2(
+        2, _arr((48, 32, 512)), _arr((48, 32, 64)), tpu_info=info
+    )
+    # Untiled bytes are 15.3 MiB, but d_pe=64 pads to 128 lanes -> 17.0 MiB > 16 MiB.
+    assert not can_use_pallas_dcp_q_gather_w2(
+        2, _arr((104, 128, 512)), _arr((104, 128, 64)), tpu_info=info
+    )
+    # Prefill T=160 > 128 and non-w2 world are rejected.
+    assert not can_use_pallas_dcp_q_gather_w2(
+        2, _arr((160, 32, 512)), _arr((160, 32, 64)), tpu_info=info
+    )
+    assert not can_use_pallas_dcp_q_gather_w2(
+        4, _arr((48, 32, 512)), _arr((48, 32, 64)), tpu_info=info
+    )

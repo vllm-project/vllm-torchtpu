@@ -274,9 +274,18 @@ def _check(rank, world, group, cp_mla):
     from vllm.distributed.parallel_state import init_model_parallel_group
 
     from vllm_torchtpu.distributed import dcp as dcp_mod
+    from vllm_torchtpu.kernels.collectives import dcp_q_gather
 
     orig_cp_get_dcp = cp_mla.get_dcp_group
     orig_dcp_get_dcp = dcp_mod.get_dcp_group
+    orig_pallas_qg = dcp_q_gather.pallas_dcp_q_gather_w2
+    pallas_qg_calls: list[int] = []
+
+    def _spy_pallas_qg(qn, qp, *, axis_name):
+        pallas_qg_calls.append(int(qn.shape[0]))
+        return orig_pallas_qg(qn, qp, axis_name=axis_name)
+
+    dcp_q_gather.pallas_dcp_q_gather_w2 = _spy_pallas_qg
     dcp2_ranks = [[i, i + 1] for i in range(0, world, 2)]
     dcp2_group = init_model_parallel_group(
         dcp2_ranks,
@@ -287,6 +296,7 @@ def _check(rank, world, group, cp_mla):
     rope_dim = 64
     try:
         for tag, sub_group in (("w8", group), ("w2", dcp2_group)):
+            pallas_qg_calls.clear()
             sub_world = int(sub_group.world_size)
             sub_rank = int(sub_group.rank_in_group)
             sub_local = HEADS // sub_world
@@ -368,11 +378,13 @@ def _check(rank, world, group, cp_mla):
                         report[key] = {
                             "exact_nope": bool(torch.equal(got_qn_cpu, q_nope_all)),
                             "exact_pe": bool(torch.equal(got_qp_cpu, q_pe_all)),
+                            "pallas_called": q_tok in pallas_qg_calls,
                         }
                     except Exception as exc:  # noqa: BLE001 - reported to the parent
                         traceback.print_exc()
                         report[key] = {"error": repr(exc)[:400]}
     finally:
+        dcp_q_gather.pallas_dcp_q_gather_w2 = orig_pallas_qg
         cp_mla._DCP_Q_GATHER_OPS.clear()
         cp_mla._DCP_A2A_MERGE_OPS.clear()
         cp_mla.get_dcp_group = orig_cp_get_dcp
@@ -569,6 +581,7 @@ def assert_merge_results(results: list[dict]) -> None:
                 assert "error" not in q, (r["rank"], tag, how, q)
                 assert q["exact_nope"] and q["exact_pe"], (r["rank"], tag, how, q)
                 if tag == "w2":
+                    assert q["pallas_called"], (r["rank"], tag, how, q)
                     for q_tok in (1, 16, 48, 160):
                         qt = check[f"prebuilt_w2/q_gather_t{q_tok}/{how}"]
                         assert "error" not in qt, (r["rank"], q_tok, how, qt)
@@ -578,6 +591,12 @@ def assert_merge_results(results: list[dict]) -> None:
                             how,
                             qt,
                         )
+                        if q_tok <= 128:
+                            assert qt["pallas_called"], (r["rank"], q_tok, how, qt)
+                        else:
+                            assert not qt["pallas_called"], (r["rank"], q_tok, how, qt)
+                else:
+                    assert not q["pallas_called"], (r["rank"], tag, how, q)
 
 
 def test_all_to_all_merge_on_real_collectives(tmp_path):

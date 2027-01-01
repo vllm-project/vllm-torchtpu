@@ -317,6 +317,52 @@ def test_decode_buckets_and_nan_padding_mask(tokens_per_rank):
     )
     np.testing.assert_array_equal(got_fused.view(np.uint16), ref_fused.view(np.uint16))
 
+    # Verify compatibility with a downstream (16, 128)-tiled residual+norm
+    # consumer (mirrors the full decode backbone where bt=24 is not divisible
+    # by 16 on dim 0 if output_hbm were left 2-D).
+    def fused_with_norm(x_a, g_a, sp_a, res_a):
+        y = decode(
+            x_a,
+            w13,
+            w2,
+            s13,
+            s2,
+            g_a,
+            rank,
+            bias,
+            mesh=mesh,
+            groups=groups,
+            scale=2.5,
+            renormalize=True,
+            shared_partial=sp_a,
+            routed_output_scale=2.5,
+        )
+        summed = (y.astype(jnp.float32) + res_a.astype(jnp.float32)).astype(y.dtype)
+        var = jnp.mean(summed.astype(jnp.float32) ** 2, axis=-1, keepdims=True)
+        return (summed.astype(jnp.float32) * jax.lax.rsqrt(var + 1e-6)).astype(y.dtype)
+
+    res_arr = jax.device_put(
+        jnp.asarray(rng.standard_normal(x_in.shape), dtype=jnp.bfloat16), sh
+    )
+    norm_out = np.asarray(jax.jit(fused_with_norm)(x_in, g_in, sp_arr, res_arr))
+    assert np.isfinite(norm_out).all()
+
+    with pytest.raises(NotImplementedError, match="TP2 token-replica pairs"):
+        decode(
+            x_in,
+            w13,
+            w2,
+            s13,
+            s2,
+            g_in,
+            rank,
+            bias,
+            mesh=mesh,
+            groups=(tuple(range(ep)),),
+            scale=2.5,
+            renormalize=True,
+        )
+
     # Generic fused_ep_moe_v2 shared_partial path + stage/shape guards.
     from vllm_torchtpu.kernels.fused_moe.v2 import WeightFormat, fused_ep_moe_v2
 
