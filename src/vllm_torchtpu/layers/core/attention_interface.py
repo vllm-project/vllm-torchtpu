@@ -112,6 +112,11 @@ SPARSE_MLA_NOPE_DENSE_MAX_KEYS = 8192
 # kernel's code size (an unrolled batch): 6.4 us at 16 rows, 1.5 us at 8
 # (GLM-5.3 on tpu7x).
 SPARSE_MLA_NOPE_LARGE_STEP_BATCH = 8
+# Attention batch of small chunks (decode steps of at most 16 rows a rank): two
+# rows a grid step let one row's P.V run beside the next row's scores and
+# softmax. One rank's attention kernel on tpu7x (GLM-5.3, 2176 keys a row):
+# 19.1 -> 13.8 us at 16 rows x 8 heads, 7.0 -> 5.5 us at 4 rows x 64 heads.
+SPARSE_MLA_NOPE_SMALL_CHUNK_BATCH = 2
 
 
 def sparse_mla_nope_chunk_kwargs(num_tokens: int) -> dict[str, int | bool | None]:
@@ -153,7 +158,7 @@ def sparse_mla_nope_chunk_kwargs(num_tokens: int) -> dict[str, int | bool | None
             "gather_and_attention_chunk_size": SPARSE_MLA_NOPE_LARGE_CHUNK_TOKENS,
             **skip,
         }
-    return {}
+    return {"small_chunk_batch_size": SPARSE_MLA_NOPE_SMALL_CHUNK_BATCH}
 
 
 def _resolve_sparse_mla_split_q(ql_nope: jax.Array, q_pe: jax.Array) -> bool:

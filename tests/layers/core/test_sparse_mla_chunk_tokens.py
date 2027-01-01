@@ -83,7 +83,10 @@ def test_large_steps_use_large_chunks(monkeypatch, tokens):
 def test_other_steps_keep_the_default_chunk(monkeypatch, tokens):
     monkeypatch.delenv(ENV, raising=False)
 
-    assert attention_interface.sparse_mla_nope_chunk_kwargs(tokens) == {}
+    # Their small chunks attend two rows a grid step.
+    assert attention_interface.sparse_mla_nope_chunk_kwargs(tokens) == {
+        "small_chunk_batch_size": 2,
+    }
 
 
 @pytest.mark.parametrize(
