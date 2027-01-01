@@ -10025,9 +10025,17 @@ class TPUModelRunner(GPUModelRunner):
         short: bool = False,
         mixed: bool = False,
         top_k: int = 0,
+        extra: Sequence[Sequence[int]] = (),
     ) -> None:
         spec_warmup.warmup_spec_batch(
-            self, R, P, greedy=greedy, short=short, mixed=mixed, top_k=top_k
+            self,
+            R,
+            P,
+            greedy=greedy,
+            short=short,
+            mixed=mixed,
+            top_k=top_k,
+            extra=extra,
         )
 
     def _warmup_one_spec_request(
