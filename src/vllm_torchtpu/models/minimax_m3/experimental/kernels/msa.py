@@ -240,14 +240,18 @@ def write_fp4(
             interpret=interpret,
         )
         return kv_cache, index_cache, msa_fp4.with_row0(scale_cache, row0)
-    if kv_head_major is None:
-        k_hm, v_hm, cols = k.transpose(1, 0, 2), v.transpose(1, 0, 2), (0, 0)
+    # The window write reads the step's own K / V token-major (one strided
+    # copy per head and run), the group gather's head-major.
+    token_major = kv_head_major is None
+    if token_major:
+        k_src, v_src, cols = k, v, (0, 0)
     else:
-        k_hm = v_hm = kv_head_major
+        k_src = v_src = kv_head_major
         cols = (0, k.shape[-1])
     if model_plan.value("msa_fp4_window_write") and msa_write.fp4_window_fits(
-        kv_cache, scale_pages, row0, k_hm, v_hm, index_k, *cols, head_dim=k.shape[-1]
-    ):
+        kv_cache, scale_pages, row0, k_src, v_src, index_k, *cols,
+        head_dim=k.shape[-1], token_major=token_major,
+    ):  # fmt: skip
         # msa_fp4_window_write (r5 c40443ea6c, ff42e905e4, 16d41b62aa):
         # prefill runs quantize their own rows in the write kernel
         kv_cache, index_cache, scale_cache = msa_write.write_fp4_window_runs(
@@ -255,8 +259,8 @@ def write_fp4(
             index_cache,
             scale_pages,
             row0,
-            k_hm,
-            v_hm,
+            k_src,
+            v_src,
             index_k,
             pages,
             pos % block_size,
@@ -267,6 +271,7 @@ def write_fp4(
             ),
             k_col=cols[0],
             v_col=cols[1],
+            token_major=token_major,
             interpret=interpret,
         )
         return kv_cache, index_cache, msa_fp4.with_row0(scale_cache, row0)

@@ -125,6 +125,36 @@ def test_window_write_head_major_direct():
         _assert_same(ref, got)
 
 
+def test_window_write_token_major():
+    """Token-major keys (``token_major``, the step's own K / V) write the same
+    bytes as their head-major transposes; a head mix-up is caught."""
+    heads = 4
+    rng = np.random.default_rng(11)
+    caches, (k, v, ik), pages, pos = _case(rng, heads, [700, 324], [60, 2000])
+    scale_pages, row0 = msa_fp4.split_scales(caches[2])
+    common = dict(
+        max_runs=msa_write.max_write_runs(k.shape[0], 3, PAGE), interpret=True
+    )
+    ref = msa_write.write_fp4_window_runs(
+        caches[0], caches[1], scale_pages, row0, k.transpose(1, 0, 2),
+        v.transpose(1, 0, 2), ik, pages, pos % PAGE, **common,
+    )  # fmt: skip
+    assert msa_write.fp4_window_fits(
+        caches[0], scale_pages, row0, k, v, ik, head_dim=D, token_major=True
+    )
+    got = msa_write.write_fp4_window_runs(
+        caches[0], caches[1], scale_pages, row0, k, v, ik, pages, pos % PAGE,
+        token_major=True, **common,
+    )  # fmt: skip
+    _assert_same(ref, got)
+    bad = msa_write.write_fp4_window_runs(
+        caches[0], caches[1], scale_pages, row0, k[:, ::-1], v, ik, pages,
+        pos % PAGE, token_major=True, **common,
+    )  # fmt: skip
+    with pytest.raises(AssertionError):
+        _assert_same(ref, bad)
+
+
 def _nibbles(k, v):
     k_nib, _ = msa_fp4.quantize(msa_fp4.rotate_keys(k))
     v_nib, _ = msa_fp4.quantize(msa_fp4.rotate_keys(v))
