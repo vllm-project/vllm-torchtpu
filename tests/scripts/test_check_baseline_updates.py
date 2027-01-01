@@ -404,3 +404,56 @@ def test_colocated_frozen_baseline_modify_delete_and_rename(tmp_path: Path):
     assert proc_del.returncode == 1
     assert f"FAIL [D] {_COLOCATED_BASELINE_REL}" in proc_del.stderr
     assert "frozen baseline cannot be deleted" in proc_del.stderr
+
+
+def test_modify_frozen_baseline_meta_requires_owner_approval(tmp_path: Path):
+    repo = _init_repo(tmp_path)
+    meta_v1 = {
+        "schema_version": 1,
+        "engine": "demo",
+        "load": "mmlu_pro",
+        "params": {"limit": 100},
+    }
+    meta_v2 = {
+        "schema_version": 1,
+        "engine": "demo",
+        "load": "mmlu_pro",
+        "params": {"limit": 50},
+    }
+    base = _write_and_commit(
+        repo,
+        _BASELINE_REL,
+        json.dumps({**_TASK, "_policy": _FROZEN, "_meta": meta_v1}),
+        "add frozen baseline with _meta",
+    )
+    unapproved = _write_and_commit(
+        repo,
+        _BASELINE_REL,
+        json.dumps({**_TASK, "_policy": _FROZEN, "_meta": meta_v2}),
+        "change _meta.params without approval",
+    )
+    proc_fail = _run_checker(repo, "--base-ref", base, "--head-ref", unapproved)
+    assert proc_fail.returncode == 1
+    assert f"FAIL [M] {_BASELINE_REL}" in proc_fail.stderr
+
+    approved = _write_and_commit(
+        repo,
+        _BASELINE_REL,
+        json.dumps(
+            {
+                **_TASK,
+                "_policy": {
+                    **_FROZEN,
+                    "approval": {
+                        "approver": "alice",
+                        "reference": "https://example.invalid/pull/99",
+                    },
+                },
+                "_meta": meta_v2,
+            }
+        ),
+        "change _meta.params with owner approval",
+    )
+    proc_pass = _run_checker(repo, "--base-ref", base, "--head-ref", approved)
+    assert proc_pass.returncode == 0
+    assert f"PASS [M] {_BASELINE_REL}" in proc_pass.stdout

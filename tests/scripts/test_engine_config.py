@@ -101,6 +101,7 @@ def test_pilot_engine_renders_the_settings_of_its_former_shell_config():
         "RANDOM_RANGE_RATIO": "0.8",
         "GPU_MEMORY_UTILIZATION": "0.9",
         "BENCHMARK_TEMPERATURE": "0",
+        "BENCHMARK_WARMUP_RUNS": "1",
         "USE_MOE_SPARSE_CORE": "1",
         "EXTRA_SERVE_ARGS": (
             '--caller-flag --block-size 256 --limit-mm-per-prompt {"image":0,"video":0}'
@@ -189,7 +190,7 @@ def test_eval_selects_the_workload(repo):
     (bench / "loads" / "bench_long.yaml").write_text(yaml.safe_dump(load))
     manifest = yaml.safe_load((evals / f"{_PILOT}.yaml").read_text())
     manifest["id"] = "long-context"
-    manifest["checks"][1].update(load="bench_long", tolerance=0.1)
+    manifest["checks"][-1].update(load="bench_long", tolerance=0.1)
     (evals / "long-context.yaml").write_text(yaml.safe_dump(manifest))
 
     names = ["ISL_OSL_CONFIGS", "CONCURRENCY_OPTIONS", "NUM_PROMPTS", "PERF_TOLERANCE"]
@@ -211,7 +212,7 @@ def test_manifest_that_the_shell_scripts_cannot_express_is_rejected(repo):
     second = repo / _BENCH_REL / "loads" / "bench_two.yaml"
     load = yaml.safe_load((second.parent / "bench_serve_1k1k_c64.yaml").read_text())
     second.write_text(yaml.safe_dump({**load, "id": "bench_two"}))
-    _edit(path, lambda d: d["checks"].append({**d["checks"][1], "load": "bench_two"}))
+    _edit(path, lambda d: d["checks"].append({**d["checks"][-1], "load": "bench_two"}))
     with pytest.raises(ValueError, match="run one bench_serve check, got 2"):
         validate_evals.render_engine(_PILOT, repo_root=repo)
 
@@ -287,7 +288,7 @@ def test_gate_off_checks_ignored_by_workload_settings_and_accuracy_tolerance(rep
         "0.02",
         "64",
     ]
-    assert validate_evals.validate_repo(repo, require_jsonschema=True) == []
+    assert validate_evals.validate_repo(repo) == []
 
 
 def test_one_tolerance_rule_applies_only_to_config_not_eval_or_serve_only(repo):
@@ -364,7 +365,7 @@ def test_validate_repo_renders_variant_evals_on_yaml_engine(repo):
         ],
     }
     (evals / f"{_PILOT}.acc2.yaml").write_text(yaml.safe_dump(variant_ok))
-    assert validate_evals.validate_repo(repo, require_jsonschema=True) == []
+    assert validate_evals.validate_repo(repo) == []
 
     # Variant eval with two active bench_serve checks is caught by validate_repo.
     second_bench = bench / "loads" / "bench_two.yaml"
@@ -374,12 +375,12 @@ def test_validate_repo_renders_variant_evals_on_yaml_engine(repo):
         **default_manifest,
         "id": f"{_PILOT}.bad_perf",
         "checks": [
-            default_manifest["checks"][1],
-            {**default_manifest["checks"][1], "load": "bench_two"},
+            default_manifest["checks"][-1],
+            {**default_manifest["checks"][-1], "load": "bench_two"},
         ],
     }
     (evals / f"{_PILOT}.bad_perf.yaml").write_text(yaml.safe_dump(variant_bad))
-    errors = validate_evals.validate_repo(repo, require_jsonschema=True)
+    errors = validate_evals.validate_repo(repo)
     assert any("run one bench_serve check, got 2" in err for err in errors), errors
 
 
@@ -398,7 +399,7 @@ def test_duplicate_engine_across_roots_and_cross_model_engine_ref_rejected(
     )
     dup_engine.parent.mkdir(parents=True)
     shutil.copy2(_engine(repo), dup_engine)
-    errors = validate_evals.validate_repo(repo, require_jsonschema=True)
+    errors = validate_evals.validate_repo(repo)
     assert any(f"duplicate engine id {_PILOT!r}" in err for err in errors), errors
     with pytest.raises(ValueError, match=f"duplicate engine id {_PILOT!r}"):
         validate_evals.render_engine(_PILOT, repo_root=repo)
@@ -425,7 +426,7 @@ def test_duplicate_engine_across_roots_and_cross_model_engine_ref_rejected(
     default_manifest = yaml.safe_load((_evals(repo) / f"{_PILOT}.yaml").read_text())
     cross_manifest = {**default_manifest, "id": "cross-model-eval"}
     (other_evals / "cross-model-eval.yaml").write_text(yaml.safe_dump(cross_manifest))
-    errors = validate_evals.validate_repo(repo, require_jsonschema=True)
+    errors = validate_evals.validate_repo(repo)
     assert any("not model-local" in err for err in errors), errors
     with pytest.raises(ValueError, match="not model-local"):
         validate_evals.resolve_eval_manifest("cross-model-eval", repo_root=repo)
@@ -499,7 +500,7 @@ def test_render_engine_excludes_json_schema_from_accuracy_tolerance(repo):
             }
         ),
     )
-    assert validate_evals.validate_repo(repo, require_jsonschema=True) == []
+    assert validate_evals.validate_repo(repo) == []
     rendered = validate_evals.render_engine(_PILOT, repo_root=repo)
     assert _shell_values(rendered, ["EVAL_TOLERANCE"], {}) == ["0.02"]
 

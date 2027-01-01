@@ -20,7 +20,7 @@
     },
     "runner": {
       "type": "string",
-      "enum": ["lm_eval", "evalscope", "json_schema", "bench_serve", "agentx"]
+      "enum": ["lm_eval", "evalscope", "json_schema", "bench_serve"]
     },
     "suite": {
       "type": "string",
@@ -49,7 +49,8 @@
         },
         "seed": {
           "type": "string",
-          "maxLength": 64
+          "maxLength": 64,
+          "pattern": "^\\s*(?:-?[0-9]+|[Nn][Oo][Nn][Ee])(?:\\s*,\\s*(?:-?[0-9]+|[Nn][Oo][Nn][Ee])){3}\\s*$|^\\s*(?:-?[0-9]+|[Nn][Oo][Nn][Ee])\\s*$"
         },
         "task_config": {
           "type": "string",
@@ -83,6 +84,10 @@
         "temperature": {
           "type": "number",
           "minimum": 0.0
+        },
+        "warmup_runs": {
+          "type": "integer",
+          "minimum": 0
         }
       }
     }
@@ -142,21 +147,9 @@
                 "concurrency",
                 "num_prompts",
                 "random_range_ratio",
-                "temperature"
+                "temperature",
+                "warmup_runs"
               ]
-            }
-          }
-        }
-      }
-    },
-    {
-      "if": { "properties": { "runner": { "const": "agentx" } } },
-      "then": {
-        "properties": {
-          "kind": { "const": "perf" },
-          "params": {
-            "propertyNames": {
-              "enum": ["concurrency", "num_prompts"]
             }
           }
         }

@@ -14,27 +14,14 @@
 # limitations under the License.
 """Validate and resolve repository evaluation manifests.
 
-Enforces the repository evaluation contract:
-- Loads YAML safely with a 64 KiB cap and rejects anchors and aliases.
-- Validates `loads/*.yaml`, co-located
-  `<root>/<model>/validation/{engines,evals}/*.yaml` and
-  `upstream/<family>/validation/{engines,evals}/*.yaml`, and `gate_result.json`
-  against the JSON Schemas under `schema/`.
-- Enforces a single source of truth: every referenced engine exists as either a
-  model-local YAML engine (`<model>/validation/engines/<id>.yaml`) or legacy
-  `configs/<id>.sh` (never both, and never duplicated across roots), every
-  referenced load and golden file exists, every golden's `_meta` block matches
-  the manifest and the load's parameters, and no stray
-  `validation/{evals,engines,baselines}/` files exist outside declared roots.
-- Rejects cloud-storage and internal-only URI literals inside public manifests.
-
 Usage:
-    validate_evals.py [--repo-root <dir>] [--require-jsonschema]
+    validate_evals.py [--repo-root <dir>]
     validate_evals.py resolve --eval <eval_id_or_path> [--repo-root <dir>]
     validate_evals.py lookup-engine --engine <id> [--repo-root <dir>]
     validate_evals.py list-engines [--repo-root <dir>]
     validate_evals.py render-engine --engine <id>
         [--eval <eval_id_or_path> | --serve-only] [--repo-root <dir>]
+    validate_evals.py detect-chip
 """
 
 from __future__ import annotations
@@ -70,74 +57,8 @@ except ImportError:  # pragma: no cover - optional on minimal host Python
 
 MAX_YAML_BYTES = 64 * 1024
 SAFE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
-ACCELERATOR_RE = re.compile(r"^v[0-9]+[a-z0-9]*$")
-_DEFAULT_LOAD_SCHEMA_PATH = (
-    Path(__file__).resolve().parent / "schema" / "load.schema.json"
-)
+_DEFAULT_SCHEMAS_DIR = Path(__file__).resolve().parent / "schema"
 
-
-def _load_runner_rules_from_schema(
-    schema_path: Path,
-) -> tuple[
-    frozenset[str],
-    frozenset[str],
-    dict[str, frozenset[str]],
-    dict[str, frozenset[str]],
-    dict[str, frozenset[str]],
-    dict[str, str],
-]:
-    """Derive load kinds, runners, fixed suites, and param rules from schema."""
-    schema = json.loads(schema_path.read_text(encoding="utf-8"))
-    props = schema["properties"]
-    valid_kinds = frozenset(props["kind"]["enum"])
-    valid_runners = frozenset(props["runner"]["enum"])
-    kind_to_runners_mut: dict[str, set[str]] = {kind: set() for kind in valid_kinds}
-    runner_allowed_params: dict[str, frozenset[str]] = {}
-    runner_required_params: dict[str, frozenset[str]] = {}
-    runner_fixed_suite: dict[str, str] = {}
-
-    for clause in schema.get("allOf", []):
-        runner = clause["if"]["properties"]["runner"]["const"]
-        then_props = clause["then"]["properties"]
-        kind = then_props["kind"]["const"]
-        kind_to_runners_mut.setdefault(kind, set()).add(runner)
-        params_schema = then_props["params"]
-        runner_allowed_params[runner] = frozenset(
-            params_schema["propertyNames"]["enum"]
-        )
-        runner_required_params[runner] = frozenset(params_schema.get("required", ()))
-        suite_spec = then_props.get("suite")
-        if isinstance(suite_spec, dict) and "const" in suite_spec:
-            runner_fixed_suite[runner] = suite_spec["const"]
-
-    if set(runner_allowed_params) != set(valid_runners):
-        raise ValueError(
-            f"{schema_path}: allOf runner rules {sorted(runner_allowed_params)} "
-            f"do not match runner enum {sorted(valid_runners)}"
-        )
-    kind_to_runners = {
-        kind: frozenset(runners) for kind, runners in kind_to_runners_mut.items()
-    }
-    return (
-        valid_kinds,
-        valid_runners,
-        kind_to_runners,
-        runner_allowed_params,
-        runner_required_params,
-        runner_fixed_suite,
-    )
-
-
-(
-    VALID_LOAD_KINDS,
-    VALID_RUNNERS,
-    KIND_TO_RUNNERS,
-    RUNNER_ALLOWED_PARAMS,
-    RUNNER_REQUIRED_PARAMS,
-    RUNNER_FIXED_SUITE,
-) = _load_runner_rules_from_schema(_DEFAULT_LOAD_SCHEMA_PATH)
-ACCURACY_RUNNERS = KIND_TO_RUNNERS["accuracy"]
-PERF_RUNNERS = KIND_TO_RUNNERS["perf"]
 SUPPORTED_FLOW_SUITES: dict[str, str] = {
     "mmlu_llama": "lm_eval",
     "mmlu_pro": "lm_eval",
@@ -148,13 +69,6 @@ SUPPORTED_FLOW_SUITES: dict[str, str] = {
     "json_schema": "json_schema",
     "bench_serve": "bench_serve",
 }
-SUPPORTED_FLOW_RUNNERS = frozenset(SUPPORTED_FLOW_SUITES.values())
-KNOWN_SUITE_RUNNERS: dict[str, str] = {
-    **SUPPORTED_FLOW_SUITES,
-    "agentx": "agentx",
-}
-VALID_GATES = frozenset({"required", "off"})
-VALID_VERDICTS = frozenset({"PASS", "FAIL", "ERROR"})
 MAX_ACCURACY_TOLERANCE = 0.03
 MAX_PERF_TOLERANCE = 0.20
 VALIDATION_MANAGED_SUBDIRS = frozenset({"evals", "engines", "baselines"})
@@ -174,18 +88,12 @@ _WALK_SKIP_DIRS = frozenset(
         "venv",
     }
 )
-VALID_CHECK_STATUSES = frozenset(
-    {"PASS", "FAIL", "SKIP", "MISSING_RESULT", "MISSING_GOLDEN"}
-)
-VALID_METRIC_STATUSES = frozenset({"PASS", "FAIL", "SKIP"})
-VALID_DIRECTIONS = frozenset({"higher_is_better", "lower_is_better"})
 
-# Substrings forbidden inside public engine, eval, and load manifests so repository
-# manifests stay free of bucket URIs, container registries, and internal
-# hostnames.
+# Manifest-specific bans so public engine, eval, and load manifests stay free
+# of bucket URIs and container registries (internal hostnames are checked by
+# tools/check_internal_refs.py).
 FORBIDDEN_MANIFEST_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"gs://", re.IGNORECASE),
-    re.compile(r"\.corp\.", re.IGNORECASE),
     re.compile(r"\bpkg\.dev\b", re.IGNORECASE),
     re.compile(r"\bgcr\.io\b", re.IGNORECASE),
 )
@@ -364,6 +272,123 @@ def _check_forbidden_literals(text: str, path: Path) -> None:
             )
 
 
+def _reject_non_finite_floats(value: Any, *, label: str) -> None:
+    """Reject NaN/Infinity floats anywhere in a parsed YAML or JSON structure."""
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"{label}: non-finite number {value!r} is not allowed")
+    if isinstance(value, dict):
+        for key, item in value.items():
+            _reject_non_finite_floats(key, label=label)
+            _reject_non_finite_floats(item, label=label)
+    elif isinstance(value, list):
+        for item in value:
+            _reject_non_finite_floats(item, label=label)
+
+
+def parse_lm_eval_seed(
+    raw_seed: str,
+) -> tuple[int | None, int | None, int | None, int | None]:
+    """Parse an lm-eval `--seed` string into 4 (random, numpy, torch, fewshot) seeds."""
+    if not isinstance(raw_seed, str) or not raw_seed.strip():
+        raise ValueError(f"invalid lm_eval seed {raw_seed!r}: must be non-empty")
+    parts = [part.strip() for part in raw_seed.split(",")]
+    if len(parts) not in (1, 4):
+        raise ValueError(
+            f"invalid lm_eval seed {raw_seed!r}: expected 1 or 4 comma-separated "
+            f"values, got {len(parts)}"
+        )
+    parsed: list[int | None] = []
+    for part in parts:
+        if part.lower() == "none":
+            parsed.append(None)
+        elif not part:
+            raise ValueError(
+                f"invalid lm_eval seed {raw_seed!r}: empty seed entry (use 'None')"
+            )
+        else:
+            try:
+                parsed.append(int(part))
+            except ValueError as exc:
+                raise ValueError(
+                    f"invalid lm_eval seed {raw_seed!r}: {part!r} is not an integer "
+                    "or 'None'"
+                ) from exc
+    if len(parsed) == 1:
+        return (parsed[0], parsed[0], parsed[0], parsed[0])
+    return (parsed[0], parsed[1], parsed[2], parsed[3])
+
+
+def validate_bench_serve_params(
+    load_params: dict[str, Any], config_data: dict[str, Any]
+) -> list[str]:
+    """Compare declared bench_serve load params against config settings."""
+    mismatches: list[str] = []
+    if "isl_osl" in load_params:
+        expected_isl_osl = [str(item) for item in load_params["isl_osl"]]
+        raw_isl_osl = config_data.get("isl_osl_configs")
+        actual_isl_osl = raw_isl_osl.split() if isinstance(raw_isl_osl, str) else []
+        if sorted(actual_isl_osl) != sorted(expected_isl_osl):
+            mismatches.append(
+                f"isl_osl expected {expected_isl_osl!r}, got {actual_isl_osl!r}"
+            )
+    if "concurrency" in load_params:
+        expected_conc = [int(item) for item in load_params["concurrency"]]
+        raw_conc = config_data.get("concurrency_options")
+        actual_conc: list[int] | None = None
+        if isinstance(raw_conc, str):
+            try:
+                actual_conc = [int(tok) for tok in raw_conc.split()]
+            except ValueError:
+                actual_conc = None
+        if actual_conc is None or sorted(actual_conc) != sorted(expected_conc):
+            mismatches.append(
+                f"concurrency expected {expected_conc!r}, got {raw_conc!r}"
+            )
+    if "num_prompts" in load_params:
+        expected_prompts = int(load_params["num_prompts"])
+        actual_prompts = baseline_policy.finite_number(config_data.get("num_prompts"))
+        if actual_prompts is None or int(actual_prompts) != expected_prompts:
+            mismatches.append(
+                f"num_prompts expected {expected_prompts!r}, "
+                f"got {config_data.get('num_prompts')!r}"
+            )
+    if "random_range_ratio" in load_params:
+        expected_ratio = float(load_params["random_range_ratio"])
+        actual_ratio = baseline_policy.finite_number(
+            config_data.get("random_range_ratio")
+        )
+        if actual_ratio is None or not math.isclose(
+            actual_ratio, expected_ratio, rel_tol=0.0, abs_tol=1e-9
+        ):
+            mismatches.append(
+                f"random_range_ratio expected {expected_ratio!r}, "
+                f"got {config_data.get('random_range_ratio')!r}"
+            )
+    if "temperature" in load_params:
+        expected_temp = float(load_params["temperature"])
+        actual_temp = baseline_policy.finite_number(
+            config_data.get("benchmark_temperature")
+        )
+        if actual_temp is None or not math.isclose(
+            actual_temp, expected_temp, rel_tol=0.0, abs_tol=1e-9
+        ):
+            mismatches.append(
+                f"temperature expected {expected_temp!r}, "
+                f"got {config_data.get('benchmark_temperature')!r}"
+            )
+    if "warmup_runs" in load_params:
+        expected_warmup = int(load_params["warmup_runs"])
+        raw_warmup = config_data.get("benchmark_warmup_runs")
+        actual_warmup = (
+            raw_warmup if type(raw_warmup) is int and raw_warmup >= 0 else None
+        )
+        if actual_warmup is None or actual_warmup != expected_warmup:
+            mismatches.append(
+                f"warmup_runs expected {expected_warmup!r}, got {raw_warmup!r}"
+            )
+    return mismatches
+
+
 def load_yaml_mapping(path: Path, *, check_forbidden: bool = True) -> dict[str, Any]:
     """Read a bounded YAML mapping with anchors/aliases disabled."""
     try:
@@ -383,6 +408,7 @@ def load_yaml_mapping(path: Path, *, check_forbidden: bool = True) -> dict[str, 
         raise ValueError(f"{path}: invalid YAML: {exc}") from exc
     if not isinstance(data, dict):
         raise ValueError(f"{path}: top-level YAML document must be a mapping")
+    _reject_non_finite_floats(data, label=str(path))
     return data
 
 
@@ -609,15 +635,12 @@ def _validate_with_jsonschema(
     schema_path: Path,
     *,
     label: str,
-    require_jsonschema: bool = False,
 ) -> None:
     if jsonschema is None:
-        if require_jsonschema:
-            raise ValueError(
-                "jsonschema package is required (--require-jsonschema) "
-                "but not installed"
-            )
-        return
+        raise ValueError(
+            "jsonschema package is required for evaluation manifest validation; "
+            "install the benchmarking extra (e.g. `pip install -e '.[benchmarking]'`)"
+        )
     if not schema_path.is_file():
         raise ValueError(f"schema file missing: {schema_path}")
     schema = json.loads(schema_path.read_text(encoding="utf-8"))
@@ -627,70 +650,6 @@ def _validate_with_jsonschema(
         first = errors[0]
         where = ".".join(str(part) for part in first.path) or "<root>"
         raise ValueError(f"{label}: schema violation at {where}: {first.message}")
-
-
-def _validate_load_builtin(data: dict[str, Any], path: Path) -> None:
-    allowed = {
-        "schema_version",
-        "id",
-        "kind",
-        "runner",
-        "suite",
-        "description",
-        "params",
-    }
-    unknown = sorted(set(data) - allowed)
-    if unknown:
-        raise ValueError(f"{path}: unknown load field(s): {', '.join(unknown)}")
-    if data.get("schema_version") != 1:
-        raise ValueError(f"{path}: schema_version must be 1")
-    load_id = data.get("id")
-    if not isinstance(load_id, str) or not SAFE_ID_RE.match(load_id):
-        raise ValueError(f"{path}: invalid id {load_id!r}")
-    kind = data.get("kind")
-    if kind not in VALID_LOAD_KINDS:
-        raise ValueError(f"{path}: kind must be one of {sorted(VALID_LOAD_KINDS)}")
-    runner = data.get("runner")
-    if runner not in VALID_RUNNERS:
-        raise ValueError(f"{path}: runner must be one of {sorted(VALID_RUNNERS)}")
-    if runner not in KIND_TO_RUNNERS[kind]:
-        raise ValueError(
-            f"{path}: runner {runner!r} is incompatible with kind {kind!r} "
-            f"(expected one of {sorted(KIND_TO_RUNNERS[kind])})"
-        )
-    suite = data.get("suite")
-    if not isinstance(suite, str) or not SAFE_ID_RE.match(suite):
-        raise ValueError(f"{path}: invalid suite {suite!r}")
-    fixed_suite = RUNNER_FIXED_SUITE.get(runner)
-    if fixed_suite is not None and suite != fixed_suite:
-        raise ValueError(
-            f"{path}: runner {runner!r} requires suite {fixed_suite!r}, got {suite!r}"
-        )
-    expected_runner = KNOWN_SUITE_RUNNERS.get(suite)
-    if expected_runner is not None and expected_runner != runner:
-        raise ValueError(
-            f"{path}: suite {suite!r} requires runner {expected_runner!r}, "
-            f"got {runner!r}"
-        )
-    params = data.get("params")
-    if not isinstance(params, dict):
-        raise ValueError(f"{path}: params must be a mapping")
-    allowed_params = RUNNER_ALLOWED_PARAMS[runner]
-    unsupported_params = sorted(set(params) - allowed_params)
-    if unsupported_params:
-        raise ValueError(
-            f"{path}: param(s) {', '.join(unsupported_params)} not supported for "
-            f"runner {runner!r} (allowed: {', '.join(sorted(allowed_params))})"
-        )
-    missing_params = sorted(RUNNER_REQUIRED_PARAMS[runner] - set(params))
-    if missing_params:
-        raise ValueError(
-            f"{path}: runner {runner!r} requires param(s) {', '.join(missing_params)}"
-        )
-    if runner == "lm_eval" and "task" in params and params["task"] != suite:
-        raise ValueError(
-            f"{path}: params.task {params['task']!r} must match suite {suite!r}"
-        )
 
 
 def validate_check_tolerance(
@@ -728,16 +687,11 @@ def validate_active_flow_check(
     """Reject active checks that `run_eval_flow.sh --eval` cannot execute."""
     if check.gate == "off":
         return
-    if load_spec.runner not in SUPPORTED_FLOW_RUNNERS:
-        raise ValueError(
-            f"{label}: check {check.load!r} uses runner "
-            f"{load_spec.runner!r}, which run_eval_flow.sh --eval does not "
-            "execute yet"
-        )
     if SUPPORTED_FLOW_SUITES.get(load_spec.suite) != load_spec.runner:
         raise ValueError(
-            f"{label}: check {check.load!r} uses suite {load_spec.suite!r}, "
-            "which run_eval_flow.sh --eval does not support "
+            f"{label}: check {check.load!r} uses suite {load_spec.suite!r} "
+            f"with runner {load_spec.runner!r}, which run_eval_flow.sh --eval "
+            "does not support "
             f"(supported suites: {', '.join(sorted(SUPPORTED_FLOW_SUITES))})"
         )
 
@@ -764,97 +718,50 @@ class StaleGoldenParamsError(ValueError):
     """Raised when a golden's `_meta.params` no longer matches its load."""
 
 
-def _validate_eval_builtin(data: dict[str, Any], path: Path) -> None:
-    allowed = {"schema_version", "id", "engine", "accelerator", "description", "checks"}
-    unknown = sorted(set(data) - allowed)
-    if unknown:
-        raise ValueError(f"{path}: unknown eval field(s): {', '.join(unknown)}")
-    if data.get("schema_version") != 1:
-        raise ValueError(f"{path}: schema_version must be 1")
-    for field in ("id", "engine"):
-        val = data.get(field)
-        if not isinstance(val, str) or not SAFE_ID_RE.match(val):
-            raise ValueError(f"{path}: invalid {field} {val!r}")
-    accel = data.get("accelerator")
-    if accel is not None and (
-        not isinstance(accel, str) or not ACCELERATOR_RE.match(accel)
-    ):
-        raise ValueError(f"{path}: invalid accelerator {accel!r}")
-    checks = data.get("checks")
-    if not isinstance(checks, list) or not checks:
-        raise ValueError(f"{path}: checks must be a non-empty list")
-    check_allowed = {"load", "golden", "gate", "tolerance"}
-    has_required = False
-    for idx, check in enumerate(checks):
-        if not isinstance(check, dict):
-            raise ValueError(f"{path}: checks[{idx}] must be a mapping")
-        extra = sorted(set(check) - check_allowed)
-        if extra:
-            raise ValueError(
-                f"{path}: checks[{idx}] unknown field(s): {', '.join(extra)}"
-            )
-        load_id = check.get("load")
-        if not isinstance(load_id, str) or not SAFE_ID_RE.match(load_id):
-            raise ValueError(f"{path}: checks[{idx}].load is invalid: {load_id!r}")
-        gate = check.get("gate")
-        if gate not in VALID_GATES:
-            raise ValueError(
-                f"{path}: checks[{idx}].gate must be one of {sorted(VALID_GATES)}"
-            )
-        golden = check.get("golden")
-        if golden is not None and not isinstance(golden, str):
-            raise ValueError(f"{path}: checks[{idx}].golden must be a string or null")
-        if gate == "required":
-            has_required = True
-            if not isinstance(golden, str) or not golden.strip():
-                raise ValueError(
-                    f"{path}: checks[{idx}] with gate='required' must specify "
-                    "a non-empty golden baseline path"
-                )
-        tol = check.get("tolerance")
-        if tol is not None:
-            if (
-                isinstance(tol, bool)
-                or not isinstance(tol, (int, float))
-                or not math.isfinite(tol)
-            ):
-                raise ValueError(f"{path}: checks[{idx}].tolerance must be a number")
-            if tol < 0.0 or tol > 1.0:
-                raise ValueError(
-                    f"{path}: checks[{idx}].tolerance must be in [0.0, 1.0]"
-                )
-    if not has_required:
-        raise ValueError(
-            f"{path}: checks must include at least one check with gate='required'"
-        )
-
-
 def load_load_spec(
     path: Path,
     *,
     schemas_dir: Path | None = None,
-    require_jsonschema: bool = False,
 ) -> LoadSpec:
     """Load and validate one `loads/<id>.yaml` file."""
     data = load_yaml_mapping(path)
-    _validate_load_builtin(data, path)
-    if schemas_dir is not None:
-        _validate_with_jsonschema(
-            data,
-            schemas_dir / "load.schema.json",
-            label=str(path),
-            require_jsonschema=require_jsonschema,
-        )
+    effective_schemas = schemas_dir or _DEFAULT_SCHEMAS_DIR
+    _validate_with_jsonschema(
+        data,
+        effective_schemas / "load.schema.json",
+        label=str(path),
+    )
+    if type(data.get("schema_version")) is not int:
+        raise ValueError(f"{path}: schema_version must be integer 1")
     if data["id"] != path.stem:
         raise ValueError(
             f"{path}: load id {data['id']!r} must match filename stem {path.stem!r}"
         )
+    runner = data["runner"]
+    suite = data["suite"]
+    expected_runner = SUPPORTED_FLOW_SUITES.get(suite)
+    if expected_runner is not None and expected_runner != runner:
+        raise ValueError(
+            f"{path}: suite {suite!r} requires runner {expected_runner!r}, "
+            f"got {runner!r}"
+        )
+    params = dict(data["params"])
+    if runner == "lm_eval":
+        if "task" in params and params["task"] != suite:
+            raise ValueError(
+                f"{path}: params.task {params['task']!r} must match suite {suite!r}"
+            )
+        if "seed" in params:
+            try:
+                parse_lm_eval_seed(params["seed"])
+            except ValueError as exc:
+                raise ValueError(f"{path}: {exc}") from exc
     return LoadSpec(
         load_id=data["id"],
         kind=data["kind"],
-        runner=data["runner"],
-        suite=data["suite"],
-        params=dict(data["params"]),
+        runner=runner,
+        suite=suite,
+        params=params,
         path=path,
     )
 
@@ -863,18 +770,17 @@ def load_eval_manifest(
     path: Path,
     *,
     schemas_dir: Path | None = None,
-    require_jsonschema: bool = False,
 ) -> EvalManifest:
     """Load and validate one `evals/<id>.yaml` file."""
     data = load_yaml_mapping(path)
-    _validate_eval_builtin(data, path)
-    if schemas_dir is not None:
-        _validate_with_jsonschema(
-            data,
-            schemas_dir / "eval.schema.json",
-            label=str(path),
-            require_jsonschema=require_jsonschema,
-        )
+    effective_schemas = schemas_dir or _DEFAULT_SCHEMAS_DIR
+    _validate_with_jsonschema(
+        data,
+        effective_schemas / "eval.schema.json",
+        label=str(path),
+    )
+    if type(data.get("schema_version")) is not int:
+        raise ValueError(f"{path}: schema_version must be integer 1")
     if data["id"] != path.stem:
         raise ValueError(
             f"{path}: eval id {data['id']!r} must match filename stem {path.stem!r}"
@@ -908,59 +814,17 @@ def validate_gate_result(
     payload: dict[str, Any],
     *,
     schemas_dir: Path | None = None,
-    require_jsonschema: bool = False,
 ) -> None:
     """Validate a `gate_result.json` payload against the contract schema."""
-    if payload.get("schema_version") != 1:
-        raise ValueError("gate_result.schema_version must be 1")
-    if payload.get("verdict") not in VALID_VERDICTS:
-        raise ValueError(f"invalid gate_result verdict: {payload.get('verdict')!r}")
-    top_msg = payload.get("message")
-    if top_msg is not None and not isinstance(top_msg, str):
-        raise ValueError("gate_result.message must be a string or null")
-    checks = payload.get("checks")
-    if not isinstance(checks, list):
-        raise ValueError("gate_result.checks must be a list")
-    if payload.get("verdict") != "ERROR" and not any(
-        isinstance(check, dict) and check.get("gate") == "required" for check in checks
-    ):
-        raise ValueError(
-            "gate_result with non-ERROR verdict must include at least one "
-            "required check"
-        )
-    for idx, check in enumerate(checks):
-        if check.get("status") not in VALID_CHECK_STATUSES:
-            raise ValueError(
-                f"gate_result.checks[{idx}].status invalid: {check.get('status')!r}"
-            )
-        if check.get("kind") not in VALID_LOAD_KINDS:
-            raise ValueError(
-                f"gate_result.checks[{idx}].kind invalid: {check.get('kind')!r}"
-            )
-        if check.get("runner") not in VALID_RUNNERS:
-            raise ValueError(
-                f"gate_result.checks[{idx}].runner invalid: {check.get('runner')!r}"
-            )
-        if check.get("gate") not in VALID_GATES:
-            raise ValueError(
-                f"gate_result.checks[{idx}].gate invalid: {check.get('gate')!r}"
-            )
-        for m_idx, metric in enumerate(check.get("metrics", [])):
-            if metric.get("status") not in VALID_METRIC_STATUSES:
-                raise ValueError(
-                    f"gate_result.checks[{idx}].metrics[{m_idx}].status invalid"
-                )
-            if metric.get("direction") not in VALID_DIRECTIONS:
-                raise ValueError(
-                    f"gate_result.checks[{idx}].metrics[{m_idx}].direction invalid"
-                )
-    if schemas_dir is not None:
-        _validate_with_jsonschema(
-            payload,
-            schemas_dir / "gate_result.schema.json",
-            label="gate_result.json",
-            require_jsonschema=require_jsonschema,
-        )
+    _reject_non_finite_floats(payload, label="gate_result.json")
+    effective_schemas = schemas_dir or _DEFAULT_SCHEMAS_DIR
+    _validate_with_jsonschema(
+        payload,
+        effective_schemas / "gate_result.schema.json",
+        label="gate_result.json",
+    )
+    if type(payload.get("schema_version")) is not int:
+        raise ValueError("gate_result.schema_version must be integer 1")
 
 
 def resolve_eval_path(eval_ref: str, contract: ContractPaths) -> Path:
@@ -1139,7 +1003,6 @@ def resolve_eval_manifest(
     eval_ref: str,
     *,
     repo_root: Path | None = None,
-    require_jsonschema: bool = False,
 ) -> dict[str, Any]:
     """Resolve one eval manifest into concrete engine and suite selections."""
     contract = load_contract(repo_root)
@@ -1147,7 +1010,6 @@ def resolve_eval_manifest(
     manifest = load_eval_manifest(
         manifest_path,
         schemas_dir=contract.schemas_dir,
-        require_jsonschema=require_jsonschema,
     )
     _require_engine(
         contract, manifest.engine, label=str(manifest_path), manifest_path=manifest_path
@@ -1166,7 +1028,6 @@ def resolve_eval_manifest(
         load_spec = load_load_spec(
             load_path,
             schemas_dir=contract.schemas_dir,
-            require_jsonschema=require_jsonschema,
         )
         validate_load_files(load_spec, contract)
         validate_check_tolerance(load_spec, check, label=str(manifest_path))
@@ -1292,7 +1153,8 @@ def validate_golden_meta(
         return  # One fixed pass rule, shared by every engine.
     if not isinstance(meta, dict):
         raise ValueError(f"{label}: _meta must be a JSON object")
-    if meta.get("schema_version") != 1:
+    schema_version = meta.get("schema_version")
+    if type(schema_version) is not int or schema_version != 1:
         raise ValueError(f"{label}: _meta.schema_version must be 1")
     if meta.get("engine") != manifest.engine:
         raise ValueError(
@@ -1342,9 +1204,7 @@ def _validate_golden_meta(
     )
 
 
-def validate_repo(
-    repo_root: Path | None = None, *, require_jsonschema: bool = False
-) -> list[str]:
+def validate_repo(repo_root: Path | None = None) -> list[str]:
     """Validate all manifests under `repo_root`; return list of error strings."""
     errors: list[str] = []
     try:
@@ -1359,7 +1219,6 @@ def validate_repo(
                 spec = load_load_spec(
                     path,
                     schemas_dir=contract.schemas_dir,
-                    require_jsonschema=require_jsonschema,
                 )
                 validate_load_files(spec, contract)
                 loads[spec.load_id] = spec
@@ -1394,7 +1253,6 @@ def validate_repo(
             manifest = load_eval_manifest(
                 path,
                 schemas_dir=contract.schemas_dir,
-                require_jsonschema=require_jsonschema,
             )
         except ValueError as exc:
             errors.append(str(exc))
@@ -1482,14 +1340,12 @@ def main(argv: list[str] | None = None) -> int:
 
     validate_p = subparsers.add_parser("validate", help="Validate all repo manifests.")
     validate_p.add_argument("--repo-root", type=Path, default=None)
-    validate_p.add_argument("--require-jsonschema", action="store_true")
 
     resolve_p = subparsers.add_parser(
         "resolve", help="Resolve one eval manifest for run_eval_flow.sh."
     )
     resolve_p.add_argument("--eval", dest="eval_ref", required=True)
     resolve_p.add_argument("--repo-root", type=Path, default=None)
-    resolve_p.add_argument("--require-jsonschema", action="store_true")
 
     render_p = subparsers.add_parser(
         "render-engine", help="Print a YAML engine as shell assignments."
@@ -1522,7 +1378,6 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     parser.add_argument("--repo-root", type=Path, default=None)
-    parser.add_argument("--require-jsonschema", action="store_true")
 
     args = parser.parse_args(argv)
     if args.command == "detect-chip":
@@ -1577,7 +1432,6 @@ def main(argv: list[str] | None = None) -> int:
             resolved = resolve_eval_manifest(
                 args.eval_ref,
                 repo_root=args.repo_root,
-                require_jsonschema=args.require_jsonschema,
             )
         except ValueError as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
@@ -1585,7 +1439,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(resolved, sort_keys=True))
         return 0
 
-    errors = validate_repo(args.repo_root, require_jsonschema=args.require_jsonschema)
+    errors = validate_repo(args.repo_root)
     if errors:
         for err in errors:
             print(f"ERROR: {err}", file=sys.stderr)

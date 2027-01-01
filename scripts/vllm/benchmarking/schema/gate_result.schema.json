@@ -54,7 +54,7 @@
           },
           "runner": {
             "type": "string",
-            "enum": ["lm_eval", "evalscope", "json_schema", "bench_serve", "agentx"]
+            "enum": ["lm_eval", "evalscope", "json_schema", "bench_serve"]
           },
           "gate": {
             "type": "string",

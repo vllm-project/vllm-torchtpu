@@ -11,7 +11,8 @@
         "1024:1024"
       ],
       "random_range_ratio": 0.8,
-      "temperature": 0
+      "temperature": 0,
+      "warmup_runs": 1
     },
     "schema_version": 1
   },

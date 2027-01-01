@@ -52,6 +52,7 @@ _RESERVED_RENDERED_VARS = frozenset(
         "EVAL_TOLERANCE",
         "NUM_PROMPTS",
         "BENCHMARK_TEMPERATURE",
+        "BENCHMARK_WARMUP_RUNS",
         "PERF_TOLERANCE",
         "EXTRA_SERVE_ARGS",
     }
@@ -193,6 +194,8 @@ def _workload_settings(
         settings["NUM_PROMPTS"] = str(params["num_prompts"])
     if "temperature" in params:
         settings["BENCHMARK_TEMPERATURE"] = str(params["temperature"])
+    if "warmup_runs" in params:
+        settings["BENCHMARK_WARMUP_RUNS"] = str(params["warmup_runs"])
     if check.tolerance is not None:
         settings["PERF_TOLERANCE"] = str(check.tolerance)
     return settings

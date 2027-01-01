@@ -18,6 +18,10 @@ engine: qwen3.5-35b-fp8-tp4-ep
 accelerator: v7x
 description: Qwen3.5-35B-A3B-FP8 TP4 EP accuracy and serving speed gate on TPU v7x.
 checks:
+  - load: mmlu_llama
+    golden: scripts/vllm/benchmarking/baselines/eval/qwen3.5-35b-fp8-tp4-ep.mmlu_llama.baseline.json
+    gate: required
+    tolerance: 0.02
   - load: mmlu_pro
     golden: scripts/vllm/benchmarking/baselines/eval/qwen3.5-35b-fp8-tp4-ep.mmlu_pro.baseline.json
     gate: required

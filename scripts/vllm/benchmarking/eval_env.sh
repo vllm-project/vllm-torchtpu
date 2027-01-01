@@ -15,9 +15,8 @@
 
 # Shared environment isolation for --eval runs so run_eval_flow.sh and
 # run_benchmarks.sh cannot drift on which ambient overrides are cleared.
-# BENCHMARK_WARMUP_RUNS remains allowed as a harness stability control.
 unset_eval_protocol_overrides() {
-    unset DATASET_NAME DATASET_PATH BENCHMARK_TEMPERATURE EXTRA_BENCH_ARGS \
-        BENCHMARK_EXTRA_BODY EXTRA_LM_EVAL_MODEL_ARGS LM_EVAL_GEN_KWARGS \
-        BENCHMARK_MODE MM_EVAL_LIMIT MM_EVAL_BATCH_SIZE
+    unset DATASET_NAME DATASET_PATH BENCHMARK_TEMPERATURE BENCHMARK_WARMUP_RUNS \
+        EXTRA_BENCH_ARGS BENCHMARK_EXTRA_BODY EXTRA_LM_EVAL_MODEL_ARGS \
+        LM_EVAL_GEN_KWARGS BENCHMARK_MODE MM_EVAL_LIMIT MM_EVAL_BATCH_SIZE
 }
