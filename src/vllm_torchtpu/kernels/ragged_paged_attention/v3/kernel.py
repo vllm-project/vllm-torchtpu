@@ -1639,22 +1639,34 @@ def get_default_block_sizes(
     # The query compute block should never exceed the query fetch block.
     bq_csz = min(bq_csz, bq_sz)
 
-    # Cap KV block sizes for sliding-window attention so decode/prefill do not
-    # fetch 4x-8x more KV pages than the active window (bit-exact).
-    if sliding_window is not None and sliding_window > 0:
+    bkv_sz = align_to(bkv_sz, page_size)
+    bkv_csz = align_to(bkv_csz, page_size)
+
+    # Cap KV block sizes on TPU v6+ decode/prefill for sliding-window attention
+    # so the kernel does not fetch 4x-8x more KV pages than the active window
+    # (bit-exact), preserving bkv_sz % bkv_csz == 0.
+    if (
+        tpu_version >= 6
+        and sliding_window is not None
+        and sliding_window > 0
+        and case in (RpaCase.DECODE, RpaCase.PREFILL)
+    ):
         sw_aligned = align_to(sliding_window, page_size)
         if case == RpaCase.DECODE:
-            bkv_sz = min(bkv_sz, align_to(2 * sliding_window, page_size))
             bkv_csz = min(bkv_csz, sw_aligned)
+            bkv_sz = min(bkv_sz, align_to(2 * sliding_window, page_size))
         else:
             bkv_sz = min(bkv_sz, sw_aligned)
-            bkv_csz = min(bkv_csz, sw_aligned)
+            bkv_csz = min(bkv_csz, bkv_sz)
+        bkv_csz = min(bkv_csz, bkv_sz)
+        if bkv_csz > 0:
+            bkv_sz = max(bkv_csz, (bkv_sz // bkv_csz) * bkv_csz)
 
     return {
         "bq_sz": max(1, bq_sz),
-        "bkv_sz": align_to(bkv_sz, page_size),
+        "bkv_sz": bkv_sz,
         "bq_csz": max(1, bq_csz),
-        "bkv_csz": align_to(bkv_csz, page_size),
+        "bkv_csz": bkv_csz,
     }
 
 

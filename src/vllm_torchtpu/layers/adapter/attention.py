@@ -1008,7 +1008,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
     _kernel_entry: ClassVar[Callable[..., tuple[jax.Array, jax.Array]]] = staticmethod(
         _pallas_rpa_kernel_default
     )
-    _kernel_op_prefix: str = "pallas::rpa_kernel"
+    _kernel_op_prefix: ClassVar[str] = "pallas::rpa_kernel"
     decode_query_size: int = 1
     # The batched RPA kernel module this layer's kernel is built with (shared
     # feature `batched_rpa_kernel_module`) and the flags of the batched RPA
@@ -2144,13 +2144,6 @@ class PallasAttentionBackendImpl(AttentionImpl):
         return outputs
 
 
-# Head-dim threshold above which global (non-SWA) layers route back to RPA v3
-# under the batched RPA backend: batching 8 sequences in VMEM shrinks bkv_sz on
-# head_dim >= 512 global layers (regressing ~7% on TPU v7x), while local SWA
-# layers (head_dim <= 256) gain 1.94x-2.42x from batched_rpa.
-_BATCHED_RPA_GLOBAL_MAX_HEAD_DIM = 512
-
-
 class PallasBatchedRPAAttentionBackendImpl(PallasAttentionBackendImpl):
     """Impl variant that dispatches to the batched RPA Pallas kernel."""
 
@@ -2159,17 +2152,6 @@ class PallasBatchedRPAAttentionBackendImpl(PallasAttentionBackendImpl):
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        # Hybrid per-layer dispatch: keep global large-head-dim layers
-        # (e.g. Gemma 4 d=512 global) on RPA v3 when the KV layout is
-        # compatible, while local SWA layers stay on batched_rpa.
-        if (
-            self.sliding_window is None
-            and self.head_size >= _BATCHED_RPA_GLOBAL_MAX_HEAD_DIM
-            and not self._pool_is_seq_along_lane
-        ):
-            self._kernel_entry = PallasAttentionBackendImpl._kernel_entry
-            self._kernel_op_prefix = PallasAttentionBackendImpl._kernel_op_prefix
-            return
         vllm_config = get_current_vllm_config_or_none()
         spec = vllm_config.speculative_config if vllm_config else None
         # Run K + 1 verify tokens in the DECODE stage.

@@ -11,113 +11,183 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Unit tests for RPA v3 SWA block-size capping and hybrid batched_rpa dispatch."""
+"""Tests for RPA v3 sliding-window default KV block-size capping."""
 
-from types import SimpleNamespace
-from unittest.mock import patch
-
+import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 
 from vllm_torchtpu.kernels.ragged_paged_attention.v3 import kernel as rpa_v3
-from vllm_torchtpu.layers.adapter import attention as attn_adapter
+from vllm_torchtpu.kernels.ragged_paged_attention.v3.kernel import (
+    RpaCase,
+    get_default_block_sizes,
+)
+
+
+def _require_tpu() -> None:
+    if jax.default_backend() != "tpu":
+        pytest.skip(f"Requires TPU backend, found {jax.default_backend()!r}.")
 
 
 @pytest.mark.parametrize("tpu_version", [6, 7])
-def test_get_default_block_sizes_caps_swa_and_preserves_global(tpu_version: int):
-    # Gemma 4 31B SWA: 4 Q heads / 2 KV heads per rank, head_dim=256, sw=1024.
-    with patch.object(rpa_v3, "get_tpu_version", return_value=tpu_version):
-        dec_global = rpa_v3.get_default_block_sizes(
-            jnp.bfloat16,
-            jnp.bfloat16,
-            actual_num_q_heads=4,
-            actual_num_kv_heads=2,
-            head_dim=256,
-            page_size=64,
-            max_num_tokens=64,
-            max_num_seqs=64,
-            pages_per_seq=512,
-            case=rpa_v3.RpaCase.DECODE,
-            sliding_window=None,
-        )
-        dec_swa = rpa_v3.get_default_block_sizes(
-            jnp.bfloat16,
-            jnp.bfloat16,
-            actual_num_q_heads=4,
-            actual_num_kv_heads=2,
-            head_dim=256,
-            page_size=64,
-            max_num_tokens=64,
-            max_num_seqs=64,
-            pages_per_seq=512,
-            case=rpa_v3.RpaCase.DECODE,
-            sliding_window=1024,
-        )
-        pre_swa = rpa_v3.get_default_block_sizes(
-            jnp.bfloat16,
-            jnp.bfloat16,
-            actual_num_q_heads=4,
-            actual_num_kv_heads=2,
-            head_dim=256,
-            page_size=64,
-            max_num_tokens=8192,
-            max_num_seqs=64,
-            pages_per_seq=512,
-            case=rpa_v3.RpaCase.PREFILL,
-            sliding_window=1024,
-        )
+def test_swa_decode_and_prefill_block_sizes_exact(monkeypatch, tpu_version):
+    monkeypatch.setattr(rpa_v3, "get_tpu_version", lambda: tpu_version)
+    common = dict(
+        q_dtype=jnp.bfloat16,
+        kv_dtype=jnp.bfloat16,
+        actual_num_q_heads=4,
+        actual_num_kv_heads=2,
+        head_dim=256,
+        page_size=128,
+        max_num_tokens=128,
+        max_num_seqs=64,
+        pages_per_seq=256,  # max_kv = 32768
+    )
 
-    # Global decode keeps full peak bkv_sz (8192 on BF16 d=256).
-    assert dec_global["bkv_sz"] >= 4096
-    # SWA decode caps to (1, 2048, 1, 1024).
+    dec_global = get_default_block_sizes(**common, case=RpaCase.DECODE)
+    dec_swa = get_default_block_sizes(
+        **common, case=RpaCase.DECODE, sliding_window=1024
+    )
+    assert dec_global == {"bq_sz": 1, "bkv_sz": 8192, "bq_csz": 1, "bkv_csz": 8192}
     assert dec_swa == {"bq_sz": 1, "bkv_sz": 2048, "bq_csz": 1, "bkv_csz": 1024}
-    # SWA prefill caps bkv_sz <= 1024 and bkv_csz <= 512.
-    assert pre_swa["bkv_sz"] <= 1024
-    assert pre_swa["bkv_csz"] <= 512
+
+    pre_global = get_default_block_sizes(**common, case=RpaCase.PREFILL)
+    pre_swa = get_default_block_sizes(
+        **common, case=RpaCase.PREFILL, sliding_window=1024
+    )
+    if tpu_version == 7:
+        assert pre_global["bkv_sz"] == 2048 and pre_global["bkv_csz"] == 512
+        assert pre_swa["bkv_sz"] == 1024 and pre_swa["bkv_csz"] == 512
+    else:
+        assert pre_global["bkv_sz"] == 1024 and pre_global["bkv_csz"] == 512
+        assert pre_swa["bkv_sz"] == 1024 and pre_swa["bkv_csz"] == 512
+
+    # MIXED is left untouched.
+    mix_global = get_default_block_sizes(**common, case=RpaCase.MIXED)
+    mix_swa = get_default_block_sizes(**common, case=RpaCase.MIXED, sliding_window=1024)
+    assert mix_swa == mix_global
 
 
-def test_batched_rpa_routes_large_global_layers_to_rpa_v3_and_keeps_swa(monkeypatch):
-    """Under PallasBatchedRPAAttentionBackendImpl, global d=512 layers route to
-    RPA v3 while local SWA d=256 layers stay on batched_rpa."""
-    dummy_cfg = SimpleNamespace(
-        cache_config=SimpleNamespace(
-            get_resolved_kv_cache_layout=lambda: attn_adapter.VllmKVCacheLayout.LBNHC
-        ),
-        speculative_config=None,
-        additional_config={},
+def test_swa_cap_does_not_change_tpu_v5(monkeypatch):
+    monkeypatch.setattr(rpa_v3, "get_tpu_version", lambda: 5)
+    common = dict(
+        q_dtype=jnp.bfloat16,
+        kv_dtype=jnp.bfloat16,
+        actual_num_q_heads=4,
+        actual_num_kv_heads=2,
+        head_dim=256,
+        page_size=128,
+        max_num_tokens=128,
+        max_num_seqs=64,
+        pages_per_seq=256,
     )
-    monkeypatch.setattr(attn_adapter, "get_current_vllm_config", lambda: dummy_cfg)
-    monkeypatch.setattr(
-        attn_adapter, "get_current_vllm_config_or_none", lambda: dummy_cfg
-    )
-    monkeypatch.setattr(attn_adapter, "unified_block_major_enabled", lambda _cfg: False)
+    for case in (RpaCase.DECODE, RpaCase.PREFILL, RpaCase.MIXED):
+        assert get_default_block_sizes(
+            **common, case=case, sliding_window=1024
+        ) == get_default_block_sizes(**common, case=case)
 
-    swa_impl = attn_adapter.PallasBatchedRPAAttentionBackendImpl(
-        num_heads=4,
-        head_size=256,
-        scale=1.0,
-        num_kv_heads=2,
-        alibi_slopes=None,
-        sliding_window=1024,
-        kv_cache_dtype="auto",
+
+@pytest.mark.parametrize("tpu_version", [6, 7])
+@pytest.mark.parametrize("case", [RpaCase.DECODE, RpaCase.PREFILL, RpaCase.MIXED])
+@pytest.mark.parametrize("sliding_window", [512, 768, 1024, 1025, 1100])
+@pytest.mark.parametrize("page_size", [64, 128])
+@pytest.mark.parametrize("max_kv", [1536, 32768])
+def test_swa_block_sizes_preserve_divisibility_and_alignment(
+    monkeypatch, tpu_version, case, sliding_window, page_size, max_kv
+):
+    monkeypatch.setattr(rpa_v3, "get_tpu_version", lambda: tpu_version)
+    bs = get_default_block_sizes(
+        q_dtype=jnp.bfloat16,
+        kv_dtype=jnp.bfloat16,
+        actual_num_q_heads=4,
+        actual_num_kv_heads=2,
+        head_dim=256,
+        page_size=page_size,
+        max_num_tokens=128,
+        max_num_seqs=16,
+        pages_per_seq=max_kv // page_size,
+        case=case,
+        sliding_window=sliding_window,
     )
-    global_impl = attn_adapter.PallasBatchedRPAAttentionBackendImpl(
-        num_heads=4,
-        head_size=512,
-        scale=1.0,
-        num_kv_heads=1,
-        alibi_slopes=None,
-        sliding_window=None,
-        kv_cache_dtype="auto",
+    assert bs["bkv_sz"] >= page_size
+    assert bs["bkv_csz"] >= page_size
+    assert bs["bkv_sz"] % page_size == 0
+    assert bs["bkv_csz"] % page_size == 0
+    assert bs["bkv_csz"] <= bs["bkv_sz"]
+    assert bs["bkv_sz"] % bs["bkv_csz"] == 0
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("stage", ["decode", "prefill", "mixed"])
+@pytest.mark.parametrize("sliding_window", [768, 1024])
+def test_rpa_v3_default_swa_block_sizes_match_reference(stage, sliding_window):
+    """Runs RPA v3 with default SWA block sizes against reference attention."""
+    _require_tpu()
+
+    page_size = 128
+    kv_len = 1536
+    pages_per_seq = kv_len // page_size
+    q_len = 1 if stage == "decode" else 16
+    num_q_heads, num_kv_heads, head_dim = 4, 2, 256
+    dtype = jnp.bfloat16
+    sm_scale = head_dim**-0.5
+
+    rng = np.random.default_rng(0)
+    q = jnp.asarray(
+        rng.standard_normal((q_len, num_q_heads, head_dim), dtype=np.float32), dtype
+    )
+    all_k = jnp.asarray(
+        rng.standard_normal((kv_len, num_kv_heads, head_dim), dtype=np.float32), dtype
+    )
+    all_v = jnp.asarray(
+        rng.standard_normal((kv_len, num_kv_heads, head_dim), dtype=np.float32), dtype
+    )
+    cache_shape = rpa_v3.get_kv_cache_shape(
+        pages_per_seq, page_size, num_kv_heads, head_dim, dtype
+    )
+    merged = rpa_v3.merge_kv(all_k[:-q_len], all_v[:-q_len])
+    kv_cache = jnp.zeros(cache_shape, dtype)
+    flat = kv_cache.reshape(pages_per_seq * page_size, *cache_shape[2:])
+    flat = flat.at[: kv_len - q_len].set(merged)
+    kv_cache = flat.reshape(cache_shape)
+
+    k_new, v_new = all_k[-q_len:], all_v[-q_len:]
+    kv_lens = jnp.asarray([kv_len], jnp.int32)
+    page_indices = jnp.arange(pages_per_seq, dtype=jnp.int32)
+    cu_q_lens = jnp.asarray([0, q_len], jnp.int32)
+    distribution = jnp.asarray(
+        {"decode": [1, 1, 1], "prefill": [0, 1, 1], "mixed": [0, 0, 1]}[stage],
+        jnp.int32,
     )
 
-    assert swa_impl._kernel_entry is attn_adapter._pallas_rpa_kernel_batched
-    assert swa_impl._kernel_op_prefix == "pallas::rpa_kernel_batched"
-    assert (
-        global_impl._kernel_entry
-        is attn_adapter.PallasAttentionBackendImpl._kernel_entry
+    want, _ = rpa_v3.ref_ragged_paged_attention(
+        q,
+        k_new,
+        v_new,
+        kv_cache,
+        kv_lens,
+        page_indices,
+        cu_q_lens,
+        distribution,
+        sm_scale=sm_scale,
+        sliding_window=sliding_window,
     )
-    assert (
-        global_impl._kernel_op_prefix
-        == attn_adapter.PallasAttentionBackendImpl._kernel_op_prefix
+    want_f32 = np.asarray(want, np.float32)
+
+    out, _ = rpa_v3.ragged_paged_attention(
+        q,
+        k_new,
+        v_new,
+        kv_cache,
+        kv_lens,
+        page_indices,
+        cu_q_lens,
+        distribution,
+        sm_scale=sm_scale,
+        sliding_window=sliding_window,
+        chunk_prefill_size=q_len if stage == "prefill" else None,
     )
+    got_f32 = np.asarray(out, np.float32)
+    rel_err = float(np.linalg.norm(got_f32 - want_f32) / np.linalg.norm(want_f32))
+    assert rel_err < 2e-2, f"stage={stage} sw={sliding_window} rel_err={rel_err:.4e}"
