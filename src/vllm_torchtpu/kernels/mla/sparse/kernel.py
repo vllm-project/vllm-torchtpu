@@ -464,6 +464,7 @@ def _attention_kernel(
     split_q: bool = False,
     lse_lane_dense: bool = False,
     bkv_pieces: int = 1,
+    skip_empty_tail: bool = False,
 ):
     # Split-q mode (`split_q`): `q_hbm_ref` holds q_nope only and the rope
     # part arrives as a separate input `q_pe_hbm_ref` (first of `refs`), with
@@ -558,6 +559,9 @@ def _attention_kernel(
     end_seq_idx = start_end_seq_idx_ref[1]
     if preserve_suffix:
         prefix_end = start_end_seq_idx_ref[2]
+    if skip_empty_tail:
+        assert not preserve_suffix
+        live_end = start_end_seq_idx_ref[2]
 
     batch_start_seq_idx = start_seq_idx + pl.program_id(0) * batch_size
     batch_end_seq_idx = batch_start_seq_idx + batch_size - 1
@@ -974,12 +978,6 @@ def _attention_kernel(
         bo_sem_idx = sem_ids_ref[1]
         sem_ids_ref[1] = lax.select(bo_sem_idx == 0, 1, 0)
 
-        prev_p = None
-        prev_bkv = None
-        prev_l_sum = None
-        prev_m = None
-        prev_out = None
-
         def write_blse(batch_idx, m, l_sum):
             # log-sum-exp in the *unshifted* frame, so a peer holding a
             # disjoint slice of the same token's top-k can merge with
@@ -1005,42 +1003,64 @@ def _attention_kernel(
             if return_lse:
                 _send_blse_batch(batch_start_seq_idx, bo_sem_idx, wait=True)
 
-        for batch_idx in range(batch_size):
-            kv_len = kv_lens_ref[batch_start_seq_idx + batch_idx]
-            if bkv_pieces > 1 and batch_idx % piece_rows == 0:
-                piece = batch_idx // piece_rows
-                _bkv_piece_copy(batch_start_seq_idx, bi_sem_idx, piece).wait()
-            bkv = load_bkv(bi_sem_idx, batch_idx)
-            bq = load_bq(bi_sem_idx, batch_idx)
+        def attend_rows(rows):
+            """The pipelined body over the batch's first `rows` rows."""
+            prev_p = None
+            prev_bkv = None
+            prev_l_sum = None
+            prev_m = None
+            prev_out = None
+            for batch_idx in range(rows):
+                kv_len = kv_lens_ref[batch_start_seq_idx + batch_idx]
+                if bkv_pieces > 1 and batch_idx % piece_rows == 0:
+                    piece = batch_idx // piece_rows
+                    _bkv_piece_copy(batch_start_seq_idx, bi_sem_idx, piece).wait()
+                bkv = load_bkv(bi_sem_idx, batch_idx)
+                bq = load_bq(bi_sem_idx, batch_idx)
 
-            if prev_out is not None:
-                # Artificial dependency to force MXU/VPU interleaving by limiting
-                # LLO's QK runahead
-                # We use jnp.where to prevent XLA from optimizing the dependency away.
-                # prev_out won't be inf in practice.
-                bq = jnp.where(prev_out == jnp.inf, prev_out, bq)
+                if prev_out is not None:
+                    # Artificial dependency to force MXU/VPU interleaving by
+                    # limiting LLO's QK runahead
+                    # We use jnp.where to prevent XLA from optimizing the
+                    # dependency away. prev_out won't be inf in practice.
+                    bq = jnp.where(prev_out == jnp.inf, prev_out, bq)
 
-            p, l_sum, m = attention_step1_qk_softmax(bq, bkv, kv_len)
+                p, l_sum, m = attention_step1_qk_softmax(bq, bkv, kv_len)
 
-            if prev_p is not None:
-                assert prev_bkv is not None
-                assert prev_l_sum is not None
-                out = attention_step2_pv(prev_p, prev_bkv, prev_l_sum)
+                if prev_p is not None:
+                    assert prev_bkv is not None
+                    assert prev_l_sum is not None
+                    out = attention_step2_pv(prev_p, prev_bkv, prev_l_sum)
 
-                # Store output from acc to bo.
-                bo_x2_ref.at[bo_sem_idx, batch_idx - 1][...] = out[:, :o_dim]
-                write_blse(batch_idx - 1, prev_m, prev_l_sum)
-                prev_out = out
+                    # Store output from acc to bo.
+                    bo_x2_ref.at[bo_sem_idx, batch_idx - 1][...] = out[:, :o_dim]
+                    write_blse(batch_idx - 1, prev_m, prev_l_sum)
+                    prev_out = out
 
-            prev_p = p
-            prev_bkv = bkv
-            prev_l_sum = l_sum
-            prev_m = m
+                prev_p = p
+                prev_bkv = bkv
+                prev_l_sum = l_sum
+                prev_m = m
 
-        # end of pipelining loop
-        out = attention_step2_pv(prev_p, prev_bkv, prev_l_sum)
-        bo_x2_ref.at[bo_sem_idx, batch_size - 1][...] = out[:, :o_dim]
-        write_blse(batch_size - 1, prev_m, prev_l_sum)
+            # end of pipelining loop
+            out = attention_step2_pv(prev_p, prev_bkv, prev_l_sum)
+            bo_x2_ref.at[bo_sem_idx, rows - 1][...] = out[:, :o_dim]
+            write_blse(rows - 1, prev_m, prev_l_sum)
+
+        if skip_empty_tail:
+            # The grid rounds the live rows up to the batch: attend a last row
+            # past them (ungathered) not at all, and store zeros for it.
+            tail_live = batch_start_seq_idx + batch_size - 1 < live_end
+            pl.when(tail_live)(lambda: attend_rows(batch_size))
+
+            @pl.when(jnp.logical_not(tail_live))
+            def _attend_without_tail():
+                attend_rows(batch_size - 1)
+                tail = bo_x2_ref.at[bo_sem_idx, batch_size - 1]
+                tail[...] = jnp.zeros(tail.shape, tail.dtype)
+
+        else:
+            attend_rows(batch_size)
         if capped_windows is not None:
             fixup_capped_overflow(bi_sem_idx, bo_sem_idx)
         start_send_bo_batch(batch_start_seq_idx, bo_sem_idx)
@@ -1905,6 +1925,7 @@ def sparse_attention_chunk(
         end_seq_idx: jax.Array,  # i32
         kernel_batch_size: int,
         lse: jax.Array | None = None,  # f32[max_num_tokens, num_q_heads, 1]
+        skip_empty_tail: bool = False,
     ):
         batch_size = kernel_batch_size
         end_seq_idx = jnp.maximum(start_seq_idx, end_seq_idx)
@@ -2024,6 +2045,8 @@ def sparse_attention_chunk(
         bounds = [start_seq_idx, end_seq_idx]
         if preserve_suffix:
             bounds.append(token_end)
+        if skip_empty_tail:
+            bounds.append(start_seq_idx + valid_rows)
         scalar_prefetches = (
             kv_lens,
             jnp.array(bounds, jnp.int32),
@@ -2042,6 +2065,7 @@ def sparse_attention_chunk(
             split_q=split_q,
             lse_lane_dense=lse_lane_dense,
             bkv_pieces=bkv_pieces,
+            skip_empty_tail=skip_empty_tail,
         )
         if nope_only:
             kernel_body = _nope_only_kernel_body(
@@ -2111,6 +2135,7 @@ def sparse_attention_chunk(
         return kernel(*scalar_prefetches, *operands)
 
     indices = None if physical_indices is None else physical_indices[start_pos:end_pos]
+    skip_empty_tail = False
 
     # Batching
     small_chunk, kernel_batch_size = _chunk_kernel_batch_size(
@@ -2200,6 +2225,16 @@ def sparse_attention_chunk(
                 live_multiple=kernel_batch_size * topk,
             )
         if cache_kv_rope is None and sparsecore_gather_ring_slots > 0:
+            if (
+                small_chunk
+                and small_chunk_live_gather
+                and kernel_batch_size == 2
+                and not return_lse
+            ):
+                # Gather the live rows only; the kernel skips the grid's
+                # rounding row past them.
+                live_kwargs["num_live_indices"] = valid_rows * topk
+                skip_empty_tail = True
             out_size = chunk_size * topk
             atom_rows = (
                 NOPE_RING_ATOM_ROWS
@@ -2267,4 +2302,5 @@ def sparse_attention_chunk(
         end_seq_idx=batch_end,
         kernel_batch_size=kernel_batch_size,
         lse=lse,
+        skip_empty_tail=skip_empty_tail,
     )
