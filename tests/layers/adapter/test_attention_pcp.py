@@ -415,6 +415,57 @@ def test_only_a_one_pass_batched_layer_reports_its_schedule(impl_cls, state, run
 
 
 @pytest.mark.parametrize(
+    ("head_size", "page_head_size", "runs"),
+    [
+        (64, None, False),
+        (64, 64, False),
+        (64, 128, True),
+        (256, None, True),
+        (256, 256, True),
+    ],
+    ids=[
+        "hd64-unbound",
+        "hd64-own-page",
+        "hd64-on-a-wider-page",
+        "hd256-unbound",
+        "hd256",
+    ],
+)
+def test_a_layer_reports_its_schedule_at_the_head_width_its_kernel_runs_at(
+    cpu_vllm_config_context, head_size, page_head_size, runs
+):
+    """forward pads a layer's q/k/v to its page's head width
+    (kv_page_head_size), and the hd64 kernel runs only a query of width 64.
+    A head-size-64 layer in a wider page another spec defines runs the
+    batched kernel, so with that page bound it reports its schedule."""
+    from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
+
+    impl = object.__new__(PallasBatchedRPAAttentionBackendImpl)
+    state = dict(
+        _pcp_streaming=False,
+        dcp_world_size=1,
+        kv_replicated_over_dcp=False,
+        sharded_draft_dcp=None,
+        head_size=head_size,
+        num_kv_heads=4,
+        _pool_is_seq_along_lane=False,
+        sliding_window=None,
+        use_causal_mask=True,
+    )
+    for name, value in state.items():
+        setattr(impl, name, value)
+    kv_cache = None
+    if page_head_size is not None:
+        kv_cache = torch.zeros(
+            PallasAttentionBackend.get_kv_cache_shape(
+                2, 16, 4, page_head_size, torch.bfloat16
+            ),
+            dtype=torch.bfloat16,
+        )
+    assert impl.runs_batched_rpa_schedule(kv_cache) is runs
+
+
+@pytest.mark.parametrize(
     ("impl_cls", "state"),
     [
         (PallasAttentionBackendImpl, {}),
