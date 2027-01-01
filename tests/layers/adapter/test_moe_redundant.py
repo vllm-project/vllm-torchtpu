@@ -87,16 +87,16 @@ def test_layer_key_and_sources(tmp_path):
     assert rx._load_source(str(f)) == {"mtp0": [15]}
     assert rx.hot_for_layer({"L3": [9]}, "model.layers.3.mlp.experts") == [9]
     assert rx.hot_for_layer({"moe0": [7]}, "model.layers.3.mlp.experts", 0) == [7]
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="unknown builtin"):
         rx._load_source("builtin:nope")
-    served = rx._load_source("builtin:minimax_m31_agentx")
-    assert len(served) == 57 and not any(k.startswith("_") for k in served)
-    plan = rx.compute_placement(128, 8, 8, served["moe0"])
-    top = sorted(served["moe0"], key=lambda e: -served["moe0"][e])[:8]
-    assert {int(e) for e in top} <= set(plan.rep_logical)
+    with pytest.raises(ValueError, match="unknown builtin"):
+        rx._load_source("builtin:minimax_m31_agentx")
+    shares = {str(e): float(128 - e) for e in range(128)}
+    plan = rx.compute_placement(128, 8, 8, shares)
+    assert set(range(8)) <= set(plan.rep_logical)
 
 
-def test_explicit_placement_and_fitted_builtin():
+def test_explicit_placement_and_removed_fitted_builtins():
     rep = [((r + 1) % 4) * 4 + j for r in range(4) for j in range(2)]
     plan = rx.explicit_placement(16, 4, 2, rep)
     assert plan.rep_logical == tuple(rep)
@@ -107,21 +107,15 @@ def test_explicit_placement_and_fitted_builtin():
         rx.explicit_placement(16, 4, 2, rep[:7] + [rep[0]])
     with pytest.raises(ValueError):  # wrong length
         rx.explicit_placement(16, 4, 2, rep[:7])
-    fitted = rx._load_source("builtin:minimax_m31_agentx_fit")
-    assert len(fitted) == 57
-    for key, value in fitted.items():
-        plan = rx.explicit_placement(128, 8, 8, value["rep"])
-        assert len(set(plan.rep_logical)) == 64, key
-
-
-@pytest.mark.parametrize("slots", [2, 3, 4])
-def test_perm_r5_builtin_tables(slots):
-    """The perm_r5 copy tables load for every MoE layer at their slot count."""
-    table = rx._load_source(f"builtin:minimax_m31_agentx_perm_r5_rx{slots}")
-    assert sorted(table) == sorted(f"L{i}" for i in range(3, 60))
-    for key, value in table.items():
-        plan = rx.explicit_placement(128, 8, slots, value["rep"])
-        assert len(set(plan.rep_logical)) == 8 * slots, key
+    for name in (
+        "minimax_m31_agentx_fit",
+        "minimax_m31_agentx_perm_rx2",
+        "minimax_m31_agentx_perm_r5_rx2",
+        "minimax_m31_agentx_perm_r5_rx3",
+        "minimax_m31_agentx_perm_r5_rx4",
+    ):
+        with pytest.raises(ValueError, match="unknown builtin"):
+            rx._load_source(f"builtin:{name}")
 
 
 # --------------------------------------------------------------------------

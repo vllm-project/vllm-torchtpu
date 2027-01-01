@@ -96,10 +96,15 @@ def test_parse_table_rejects_bad_tables():
         mp.parse_table({"moe0": [0, 1]})
 
 
-def test_builtin_minimax_table_is_a_permutation_per_moe_layer():
-    data = mp._read("builtin:minimax_m31_agentx_perm_r5")
-    table = mp.parse_table(data)
-    assert sorted(table) == list(range(3, 60))
-    for perm in table.values():
-        assert len(perm) == 128
-        assert np.bincount(np.asarray(perm) // 16, minlength=8).tolist() == [16] * 8
+def test_static_minimax_builtin_tables_are_removed(tmp_path):
+    for name in (
+        "minimax_m31_agentx_perm_r5",
+        "minimax_m31_agentx_perm",
+        "minimax_m31_agentx_prefill_c4",
+    ):
+        with pytest.raises(ValueError, match="unknown builtin"):
+            mp._read(f"builtin:{name}")
+    p = tmp_path / "perm.json"
+    p.write_text('{"_comment": "synthetic", "L3": [3, 2, 1, 0]}')
+    table = mp.parse_table(mp._read(str(p)))
+    assert table == {3: (3, 2, 1, 0)}

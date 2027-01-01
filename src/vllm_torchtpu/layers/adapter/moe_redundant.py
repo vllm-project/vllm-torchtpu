@@ -326,7 +326,11 @@ def _load_source(spec: str) -> dict[str, Any]:
         name = spec.split(":", 1)[1]
         path = os.path.join(_BUILTIN_DIR, f"{name}.json")
         if not os.path.isfile(path):
-            have = sorted(f[:-5] for f in os.listdir(_BUILTIN_DIR) if f.endswith(".json"))
+            have = (
+                sorted(f[:-5] for f in os.listdir(_BUILTIN_DIR) if f.endswith(".json"))
+                if os.path.isdir(_BUILTIN_DIR)
+                else []
+            )
             raise ValueError(
                 f"VLLM_TPU_MOE_REDUNDANT_PLACEMENT={spec!r}: unknown builtin "
                 f"(have {have})"

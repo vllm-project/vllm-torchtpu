@@ -67,6 +67,15 @@ def _read(spec: str) -> dict[str, Any]:
     spec = spec.strip()
     if spec.startswith("builtin:"):
         path = os.path.join(_BUILTIN_DIR, spec.split(":", 1)[1] + ".json")
+        if not os.path.isfile(path):
+            have = (
+                sorted(f[:-5] for f in os.listdir(_BUILTIN_DIR) if f.endswith(".json"))
+                if os.path.isdir(_BUILTIN_DIR)
+                else []
+            )
+            raise ValueError(
+                f"TPU_MOE_EXPERT_PERMUTATION={spec!r}: unknown builtin (have {have})"
+            )
     else:
         path = os.path.expanduser(spec)
     with open(path) as f:

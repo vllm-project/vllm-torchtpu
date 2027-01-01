@@ -183,12 +183,14 @@ def test_sources_and_validation(tmp_path):
         mp.load_source("builtin:does_not_exist")
 
 
-def test_builtin_table_is_valid():
-    data = mp.load_source("builtin:minimax_m31_agentx_perm")
-    assert len(data) == 57
-    for key, perm in data.items():
-        assert key.startswith("moe")
-        mp.validate(perm, 128)
+def test_static_minimax_builtin_tables_are_removed():
+    for name in (
+        "minimax_m31_agentx_perm",
+        "minimax_m31_agentx_perm_r5",
+        "minimax_m31_agentx_prefill_c4",
+    ):
+        with pytest.raises(ValueError, match="unknown builtin"):
+            mp.load_source(f"builtin:{name}")
 
 
 def _load_rank(num_logical, ep, rank, name, perm_table, gids):
