@@ -112,9 +112,11 @@ reach the copies.
 `experimental/ops/fused_moe.py` is a copy of the shared grouped-matmul MoE
 (`fused_moe_func` and `moe_gmm` of `layers/core/fused_moe_gmm.py`) that the
 ragged all-to-all exchange (`experimental/ops/ragged_a2a_core.py`) runs as its
-local MoE. Its expert step runs `experimental/ops/gmm.py`: the fused expert MLP
-and the expert weight lookahead on `experimental/kernels/gmm_v2.py` (decode
-paths `a2a_fused_expert_mlp` and `a2a_weight_lookahead`). The exchange hands
+local MoE. Its expert step runs `experimental/ops/gmm.py`: bf16 activations for
+every expert weight dtype (main's expert GMMs quantize them for weights other
+than fp4), and the fused expert MLP and the expert weight lookahead on
+`experimental/kernels/gmm_v2.py` (decode paths `a2a_fused_expert_mlp` and
+`a2a_weight_lookahead`). The exchange hands
 the copy the settings of `USE_MOE_SPARSE_CORE`, `ONEHOT_MOE_PERMUTE_THRESHOLD`,
 `TPU_MOE_OWNER_OUTPUT_MODE` and `TPU_MOE_DENSE_EXPERT_THRESHOLD` from its own
 section, `tpu_moe_exchange`, not from those environment variables; the
