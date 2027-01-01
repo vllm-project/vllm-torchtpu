@@ -371,7 +371,10 @@ def _routed_kernel(
     after the experts'), output and scratch, the replica scratch (active
     [E + R], moved [n R]; active [E] alone without replicas), then coeff [m,
     slots padded to 128], shared gate [m, 128] (an ungated shared expert:
-    ones), choice, scores, rank and their DMA semaphores [3].
+    ones), choice, scores, rank and their DMA semaphores [3]; at m =
+    _ONE_HOP_M rows, then the one-hop all-reduce's pack [m, w] and receive
+    [n, m, w] buffers (_kernel's one_hop; w = h _ONE_HOP_ROWS[-1] / m), for
+    steps whose live rows (rows with a route) are few.
 
     Each route weight is moe_routing.select_experts' (the score at the pick,
     renormalized over the token's routes when asked, times route_scale)
@@ -380,6 +383,10 @@ def _routed_kernel(
     nowhere."""
     n_hbm = 12 if replicas else 8
     w_hbm, out_ref, scratch = refs[:n_hbm], refs[n_hbm], refs[n_hbm + 1 :]
+    one_hop = None
+    if m == _ONE_HOP_M:
+        *scratch, pack, recv1 = scratch
+        one_hop = (pack, recv1, lambda: routes["live"])
     if replicas:
         *body, active_ref, moved = scratch[:-6]
     else:
@@ -400,6 +407,10 @@ def _routed_kernel(
     f32, i32 = jnp.float32, jnp.int32
     e_local = experts - replicas
     n_global = scores_ref.shape[1]
+
+    # Read by the all-reduce after the prologue, which _kernel traces inline
+    # (under no pl.when or loop), so the value is in scope there.
+    routes = {}
 
     def prologue():
         for copy in copies[:3]:
@@ -432,6 +443,13 @@ def _routed_kernel(
             jnp.concatenate([b[k] for b in id_blocks]).astype(i32) for k in range(topk)
         ]
         w_cols = [jnp.concatenate([b[k] for b in w_blocks]) for k in range(topk)]
+        if one_hop is not None:
+            # Rows with a route: the live prefix (padding rows route nowhere).
+            routed = functools.reduce(
+                jnp.maximum, [jnp.where(w != 0, 1.0, 0.0) for w in w_cols]
+            )
+            row = lax.broadcasted_iota(i32, (m, 1), 0).astype(f32)
+            routes["live"] = jnp.max(jnp.where(routed != 0, row + 1, 0.0)).astype(i32)
 
         block = rank_ref[1]
         lanes = lax.broadcasted_iota(i32, (1, coeff_ref.shape[1]), 1)
@@ -511,6 +529,7 @@ def _routed_kernel(
         local_experts=local_experts,
         prologue=prologue,
         x_ready=x_ready,
+        one_hop=one_hop,
         **kwargs,
     )
 
@@ -774,6 +793,7 @@ def _kernel(
     local_experts=None,
     prologue=None,
     x_ready=None,
+    one_hop=None,
 ):
     """One rank's MoE block. Shapes use m tokens (padded to 16), h hidden, i
     and i_s the routed and shared intermediate sizes of this rank's slice, E
@@ -850,6 +870,13 @@ def _kernel(
     replica_hbm: with replicated experts (see _replica_kernel), the (w1, w2,
     w1 scale, w2 scale) HBM refs of this rank's replica slots; expert slots
     local_experts .. experts - 1 stream from them, slot e - local_experts.
+
+    one_hop: (pack [m, w], recv [n, m, w] bf16 refs, live) for the TP
+    all-reduce of a step whose live rows (the int32 scalar live(), read after
+    the prologue) fit in _ONE_HOP_ROWS[-1]: the live rows' partials, packed
+    into whole tiles, go to every peer in one hop and each rank sums all n
+    in rank order, as the two-hop all-reduce sums a chunk; the rows past the
+    sent ones (live rounded up to a bucket) come out 0.
 
     prologue, x_ready: called once the barrier is signalled and the shared
     expert's transfers are started, and once the routed ring is primed:
@@ -1182,29 +1209,93 @@ def _kernel(
     # TP attention, all-reduce: all-to-all + local sum over column chunks (rank
     # d keeps columns [d * chunk, (d + 1) * chunk) of every token), then an
     # all-gather of the reduced chunks.
-    if compact is None:
-        acc_bf16[...] = acc_ref[...].astype(acc_bf16.dtype)
-    else:
-        for c in range(h // 128):
-            acc_bf16[:, c * 128 : (c + 1) * 128] = acc_ref[c].astype(acc_bf16.dtype)
-    all_to_all_sum(lambda d: acc_bf16.at[:, pl.ds(d * chunk, chunk)], red)
-    col = pl.multiple_of(me * chunk, chunk)
-    gather = [
-        pltpu.make_async_remote_copy(
-            red,
-            out_ref.at[:, pl.ds(col, chunk)],
-            ag_send.at[d],
-            ag_recv,
-            device_id=(jnp.int32(d),),
-            device_id_type=pl.DeviceIdType.MESH,
-        )
-        for d in range(n_ranks)
-    ]
-    for copy in gather:
-        copy.start()
-    pltpu.make_async_copy(out_ref, out_ref, ag_recv).wait()
-    for copy in gather:
-        copy.wait_send()
+    def two_hop():
+        if compact is None:
+            acc_bf16[...] = acc_ref[...].astype(acc_bf16.dtype)
+        else:
+            for c in range(h // 128):
+                acc_bf16[:, c * 128 : (c + 1) * 128] = acc_ref[c].astype(acc_bf16.dtype)
+        all_to_all_sum(lambda d: acc_bf16.at[:, pl.ds(d * chunk, chunk)], red)
+        col = pl.multiple_of(me * chunk, chunk)
+        gather = [
+            pltpu.make_async_remote_copy(
+                red,
+                out_ref.at[:, pl.ds(col, chunk)],
+                ag_send.at[d],
+                ag_recv,
+                device_id=(jnp.int32(d),),
+                device_id_type=pl.DeviceIdType.MESH,
+            )
+            for d in range(n_ranks)
+        ]
+        for copy in gather:
+            copy.start()
+        pltpu.make_async_copy(out_ref, out_ref, ag_recv).wait()
+        for copy in gather:
+            copy.wait_send()
+
+    if one_hop is None:
+        two_hop()
+        return
+    assert compact is None, "one-hop all-reduce runs in the dense loop"
+    pack, recv1, live_rows = one_hop
+    # Every rank derives `live` from the same replicated routes, so all take
+    # the same branch below; the routed rows are a prefix of the step.
+    live = live_rows()
+
+    def packed_one_hop(lb):
+        """Rows 0 .. lb - 1, as m whole rows of w = h lb / m columns: row
+        t q + p of the pack holds columns [p w, (p + 1) w) of token t."""
+        w, q = h * lb // m, m // lb
+        for t in range(lb):
+            for p in range(q):
+                pack[pl.ds(t * q + p, 1), pl.ds(0, w)] = acc_ref[
+                    pl.ds(t, 1), pl.ds(p * w, w)
+                ].astype(pack.dtype)
+        pl.semaphore_wait(barrier, n_ranks)
+        copies = [
+            pltpu.make_async_remote_copy(
+                pack.at[:, pl.ds(0, w)],
+                recv1.at[me, :, pl.ds(0, w)],
+                a2a_send.at[d],
+                a2a_recv,
+                device_id=(jnp.int32(d),),
+                device_id_type=pl.DeviceIdType.MESH,
+            )
+            for d in range(n_ranks)
+        ]
+        for copy in copies:
+            copy.start()
+        received = recv1.at[:, :, pl.ds(0, w)]
+        pltpu.make_async_copy(received, received, a2a_recv).wait()
+        total = recv1[0, :, pl.ds(0, w)].astype(jnp.float32)
+        for src in range(1, n_ranks):
+            total = total + recv1[src, :, pl.ds(0, w)].astype(jnp.float32)
+        total = total.astype(out_ref.dtype)
+        out_ref[...] = jnp.zeros(out_ref.shape, out_ref.dtype)
+        for t in range(lb):
+            for p in range(q):
+                out_ref[pl.ds(t, 1), pl.ds(p * w, w)] = total[t * q + p : t * q + p + 1]
+        for copy in copies:
+            copy.wait_send()
+
+    below = jnp.int32(-1)
+    # Packed rows a whole number of lane tiles wide.
+    for lb in (lb for lb in _ONE_HOP_ROWS if (h * lb // m) % 128 == 0):
+        pl.when((live > below) & (live <= lb))(functools.partial(packed_one_hop, lb))
+        below = jnp.int32(lb)
+    pl.when(live > below)(two_hop)
+
+
+# Live-row counts (rounded up) whose partials the one-hop all-reduce sends;
+# more live rows take the two hops. On GLM-5.3-Flash's EP8 call (8 ranks,
+# 16-row bucket, bf16 [16, 4096] partials, chained 8-device clock) one hop
+# took 5-10 us off a call at 1-4 live rows and 1.6-4 us at 5-8, while a
+# one-hop of all 16 rows is slower than two hops (each rank sends 7 whole
+# partials); packing L live rows cuts those bytes by 16 / L.
+_ONE_HOP_ROWS = (1, 2, 4, 8)
+# The bucket the routed kernel offers it in (packing needs m // L whole rows).
+_ONE_HOP_M = 16
 
 
 def _weight_ring_depth(h, i, weight_dtype):
@@ -1556,7 +1647,10 @@ def fused_moe_decode_routed(
     fused_moe_decode's: weights rounded to the activation dtype, times
     routed_scale, routed + shared experts and the all-reduce, replica slots
     balanced per step. expert_start: the rank's first global expert (a
-    multiple of E)."""
+    multiple of E). A row without a route (zero scores: a padding row) may
+    come back 0 instead of the shared expert's output (the one-hop
+    all-reduce of a 16-row step sends only the rows up to the last routed
+    one)."""
     tokens, h = hidden.shape
     if h % _Q_BLOCK:
         raise ValueError(f"hidden size {h} must be a multiple of {_Q_BLOCK}")
@@ -1593,6 +1687,12 @@ def fused_moe_decode_routed(
     ]
     if not replicas:
         fold_scratch.insert(0, pltpu.SMEM((experts,), jnp.int32))
+    if m == _ONE_HOP_M:
+        packed = h * _ONE_HOP_ROWS[-1] // m
+        fold_scratch += [
+            pltpu.VMEM((m, packed), hidden.dtype),
+            pltpu.VMEM((n_ranks, m, packed), hidden.dtype),
+        ]
     out = _launch(
         _routed_kernel,
         (),

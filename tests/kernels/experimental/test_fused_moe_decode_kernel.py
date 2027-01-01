@@ -47,13 +47,9 @@ GLM_SCALE = 2.5  # GLM-5.2's routed_scaling_factor
 CLAMP = 10.0  # GLM-5.3's swiglu_limit, the GMM path's clamped SwiGLU limit
 
 
-@pytest.fixture(scope="module")
-def setup():
-    if jax.default_backend() != "tpu" or jax.device_count() < N:
-        pytest.skip("requires 8 TPU devices")
-    mesh = Mesh(np.asarray(jax.devices()[:N]), ("d",))
-    sh = NamedSharding(mesh, P("d"))
-    rank = jax.device_put(np.arange(N, dtype=np.int32).reshape(N, 1), sh)
+def _weights(mesh, rank, h, e):
+    """Each rank's FP8 routed experts [e, ...] and shared expert slice, at
+    hidden size h."""
 
     def gen(r):
         ks = jax.random.split(jax.random.fold_in(jax.random.key(3), r[0, 0]), 4)
@@ -62,12 +58,12 @@ def setup():
             s = jnp.max(jnp.abs(w), axis=axis, keepdims=True) / 448.0
             return (w / s).astype(F8), s
 
-        w1, w1_scale = q(jax.random.normal(ks[0], (E, H, 2 * INTER)) * 0.02, 1)
-        w2, w2_scale = q(jax.random.normal(ks[1], (E, INTER, H)) * 0.02, 1)
+        w1, w1_scale = q(jax.random.normal(ks[0], (e, h, 2 * INTER)) * 0.02, 1)
+        w2, w2_scale = q(jax.random.normal(ks[1], (e, INTER, h)) * 0.02, 1)
         shared_w1, shared_w1_scale = q(
-            jax.random.normal(ks[2], (H, 2 * INTER_S)) * 0.02, 0
+            jax.random.normal(ks[2], (h, 2 * INTER_S)) * 0.02, 0
         )
-        shared_w2, shared_w2_scale = q(jax.random.normal(ks[3], (INTER_S, H)) * 0.02, 0)
+        shared_w2, shared_w2_scale = q(jax.random.normal(ks[3], (INTER_S, h)) * 0.02, 0)
         return (
             w1,
             w2,
@@ -79,11 +75,21 @@ def setup():
             shared_w2_scale,
         )
 
-    weights = jax.jit(
+    return jax.jit(
         jax.shard_map(
             gen, mesh=mesh, in_specs=P("d"), out_specs=P("d"), check_vma=False
         )
     )(rank)
+
+
+@pytest.fixture(scope="module")
+def setup():
+    if jax.default_backend() != "tpu" or jax.device_count() < N:
+        pytest.skip("requires 8 TPU devices")
+    mesh = Mesh(np.asarray(jax.devices()[:N]), ("d",))
+    sh = NamedSharding(mesh, P("d"))
+    rank = jax.device_put(np.arange(N, dtype=np.int32).reshape(N, 1), sh)
+    weights = _weights(mesh, rank, H, E)
     shared_gate_weight = jax.device_put(
         jnp.asarray(np.random.default_rng(1).normal(size=(H, 1)) * 0.02, jnp.bfloat16),
         NamedSharding(mesh, P()),
@@ -698,3 +704,83 @@ def _routed_from_routes(rank, x, w1, w2, w1_scale, w2_scale, *rest, ids, i_block
         swiglu_limit=CLAMP,
         replica_weights=replicas,
     )
+
+
+@pytest.fixture(scope="module")
+def wide_weights(setup):
+    """Routed + shared expert weights at GLM-5.3-Flash's hidden size."""
+    mesh, _, rank, _, _ = setup
+    return _weights(mesh, rank, 4096, 16)
+
+
+# Live rows of a 16-row step: each one-hop bucket, rows between buckets, and
+# 9 and 16, which take the two hops.
+@pytest.mark.parametrize("live", [1, 2, 3, 4, 5, 8, 9, 16])
+@pytest.mark.parametrize("wide", [False, True])
+def test_one_hop_all_reduce_matches_two_hops(
+    setup, wide_weights, monkeypatch, live, wide
+):
+    """A 16-row step whose routed rows are few sends only those rows'
+    partials, in one hop, and each rank sums the n partials in rank order as
+    the two hops sum a chunk: the rows it sends match the two-hop call
+    bitwise, and the rows past them come out 0 where the two hops return the
+    shared expert's output (the check that one hop ran). At h = 4096 a single
+    live row is its own bucket; at h = 1024 it rounds up to two."""
+    mesh, _, rank, weights, _ = setup
+    weights = wide_weights if wide else weights
+    e, h = weights[0].shape[0] // N, weights[0].shape[1]  # global [N e, h, ...]
+    m = kernel_module._ONE_HOP_M
+    rng = np.random.default_rng(900 + live)
+    scores = jax.nn.sigmoid(jnp.asarray(rng.normal(size=(m, N * e)), jnp.float32))
+    scores = jnp.where(jnp.arange(m)[:, None] < live, scores, 0.0)
+    x = jnp.asarray(rng.normal(size=(m, h)), jnp.bfloat16)
+
+    def routed(r, x, scores, *ws):
+        j = jnp.arange(REPLICAS)
+        source = replica_source_block(r.reshape(()), j, N)
+        replicas = tuple(
+            jax.lax.all_gather(w[:REPLICAS], "d")[source, j] for w in ws[:4]
+        )
+        return fused_moe_decode_routed(
+            r.reshape(-1),
+            x,
+            *ws,
+            scores,
+            None,
+            topk=TOPK,
+            renormalize=True,
+            n_ranks=N,
+            expert_start=r.reshape(()) * e,
+            routed_scale=GLM_SCALE,
+            i_block=128,
+            swiglu_limit=CLAMP,
+            replica_weights=replicas,
+        )
+
+    def run():
+        out = jax.jit(
+            jax.shard_map(
+                routed,
+                mesh=mesh,
+                in_specs=(P("d"), P(), P()) + (P("d"),) * 8,
+                out_specs=P("d"),
+                check_vma=False,
+            )
+        )(rank, x, scores, *weights)
+        return np.asarray(out.astype(jnp.float32)).reshape(N, m, h)
+
+    got = run()
+    monkeypatch.setattr(kernel_module, "_ONE_HOP_M", 0)
+    two_hops = run()
+    assert np.isfinite(got).all() and np.isfinite(two_hops).all()
+    assert all(np.array_equal(got[0], got[r]) for r in range(N)), "ranks disagree"
+    sent = [
+        lb
+        for lb in kernel_module._ONE_HOP_ROWS
+        if lb >= live and (h * lb // m) % 128 == 0
+    ]
+    rows = sent[0] if sent else m
+    np.testing.assert_array_equal(got[:, :rows], two_hops[:, :rows])
+    if rows < m:
+        assert (got[:, rows:] == 0).all()
+        assert (two_hops[:, rows:] != 0).any()

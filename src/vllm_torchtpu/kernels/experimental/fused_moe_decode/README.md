@@ -70,6 +70,11 @@ order), before the bf16 rounding both apply. The adapter arms it for decode
 steps of layers whose op serves every step (`FUSED_MOE_DECODE_REPLICAS > 0`),
 opt-out `FUSED_MOE_DECODE_ROUTE_IN_KERNEL=0`.
 
+On a 16-row step whose routed rows (the rows up to the last one with a route)
+fit in 1, 2, 4 or 8, the kernel all-reduces only those rows' partials, in one
+hop; the rows past them (padding rows, which route nowhere) come back 0
+instead of the shared expert's output.
+
 ### Serving
 
 `layers/adapter/fused_moe_decode.py` arms eligible layers once after load. That
