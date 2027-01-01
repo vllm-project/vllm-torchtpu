@@ -302,9 +302,10 @@ def test_vmem_accounting_picks_tiles_the_kernel_fits(
     assert prefill_blocks.batch_size == 2
 
 
-def test_vmem_accounting_keeps_the_previous_estimate_off_v7x():
-    """The allocated-width accounting is gated to v7x: on v6e, tiles stay where
-    the previous estimate put them (4 Q / 4 KV heads would shrink to 1280)."""
+@pytest.mark.parametrize("generation,chip_version", [(6, "v6e"), (8, "v8i")])
+def test_vmem_accounting_keeps_the_previous_estimate_off_v7x(generation, chip_version):
+    """The allocated-width accounting is gated to v7x: elsewhere, tiles stay
+    where the previous estimate puts them (4 Q / 4 KV heads would shrink)."""
     model_cfg = configs.ModelConfigs(
         num_q_heads=4, num_kv_heads=4, head_dim=128, mask_value=-1e9
     )
@@ -322,8 +323,8 @@ def test_vmem_accounting_keeps_the_previous_estimate_off_v7x():
     with patch(
         "jax.experimental.pallas.tpu.get_tpu_info",
         return_value=_create_mock_tpu_info(
-            6,
-            chip_version="v6e",
+            generation,
+            chip_version=chip_version,
             mxu_column_size=256,
             vmem_capacity_bytes=vmem_limit,
         ),

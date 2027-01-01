@@ -269,28 +269,29 @@ def calculate_block_sizes(
     else:
         aligned_kv_head_dim_val = utils.align_to(model_cfgs.head_dim, num_lanes)
 
-    # Head dim of the kernel's accumulator scratch; must match
-    # RpaConfigs.compute_kv_head_dim.
-    if serve_cfgs.kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
-        compute_kv_head_dim = utils.align_to(
-            model_cfgs.head_dim, num_sublanes * packing_kv
-        )
-    else:
-        compute_kv_head_dim = aligned_head_dim
-
-    # Q heads, loaded K+V and the m/l/acc scratch at the widths the kernel
-    # allocates. Validated on TPU v7x only, where the undercount picked a
-    # prefill tile that OOMs (#5195); other generations keep the previous
-    # estimate until their tiles are timed. The K+V term is never below the
-    # lane-aligned K-only count, so no v7x tile grows past the previous one.
+    # On TPU v7x, the only generation these widths are timed on, count Q heads,
+    # the loaded K/V slots and the m/l/acc scratch at the widths the kernel
+    # allocates; the K/V term is floored at the lane-aligned K-only count, so
+    # no tile is larger than the other generations' estimate would give. Other
+    # generations count unaligned Q heads, K only, and the scratch without its
+    # lane and head-dim widths.
     if tpu_info.generation == 7:
+        # Slots one KV head's K and V take in the layout, without bank padding.
+        if serve_cfgs.kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
+            kv_slots = aligned_num_kv_heads_x2
+            # Must match RpaConfigs.compute_kv_head_dim.
+            acc_scratch_head_dim = utils.align_to(
+                model_cfgs.head_dim, num_sublanes * packing_kv
+            )
+        else:
+            kv_slots = model_cfgs.num_kv_heads * 2
+            acc_scratch_head_dim = aligned_head_dim
         estimate_num_q_heads = aligned_num_q_heads
         loaded_kv_width = max(
-            model_cfgs.num_kv_heads * 2 * aligned_kv_head_dim_val,
+            kv_slots * aligned_kv_head_dim_val,
             model_cfgs.num_kv_heads * aligned_head_dim,
         )
         lm_scratch_lanes = num_lanes
-        acc_scratch_head_dim = compute_kv_head_dim
     else:
         estimate_num_q_heads = model_cfgs.num_q_heads
         loaded_kv_width = model_cfgs.num_kv_heads * aligned_head_dim
