@@ -64,7 +64,7 @@ def _st(executor: Any) -> dict[str, Any]:
     st = executor.__dict__.get("_tpu_fanin_late")
     if st is None:
         # pending: deque of (deque[int] remaining ranks, keep replies,
-        # partial {resps, carry, failed, deadline} preserved across drain timeouts)
+        # partial {carry, deadline} preserved across drain timeouts)
         st = {
             "pending": collections.deque(),
             "carry": [],
@@ -82,20 +82,13 @@ def _min_deadline(a: float | None, b: float | None) -> float | None:
     return min(a, b)
 
 
-def _ft_on(executor: Any) -> bool:
-    return (
-        bool(executor.vllm_config.parallel_config.enable_fault_tolerance)
-        and not executor.is_failed
-    )
-
-
 def _make_pending_entry(
     ranks: Any, keep: bool, deadline: float | None
 ) -> tuple[collections.deque[int], bool, dict[str, Any]]:
     return (
         collections.deque(ranks),
         keep,
-        {"resps": [], "carry": [], "failed": False, "deadline": deadline},
+        {"carry": [], "deadline": deadline},
     )
 
 
@@ -113,14 +106,11 @@ def _is_sync_kv_load_step(
 
 
 def _read_rank(
-    executor: Any,
     mq: Any,
     method: Any,
     deadline: float | None,
     WorkerProc: Any,
-    KVConnectorOutput: Any,
-) -> tuple[bool, Any, bool]:
-    ft_on = _ft_on(executor)
+) -> Any:
     dequeue_timeout = (
         None if deadline is None else max(0.0, deadline - time.monotonic())
     )
@@ -130,83 +120,13 @@ def _read_rank(
         raise TimeoutError(f"RPC call to {method} timed out.") from e
 
     if status == WorkerProc.ResponseStatus.FAILURE_WITH_KV_OUTPUT:
-        if not ft_on:
-            raise RuntimeError("Worker failed with KV connector output")
-        assert isinstance(result, KVConnectorOutput)
-        return True, result, True
+        raise RuntimeError("Worker failed with KV connector output")
     if status != WorkerProc.ResponseStatus.SUCCESS:
-        if not ft_on:
-            raise RuntimeError(
-                f"Worker failed with error '{result}', please check the"
-                " stack trace above for the root cause"
-            )
-        return True, None, False
-    return False, result, True
-
-
-def _defer_kv_outputs(
-    executor: Any,
-    responses: list[Any],
-    KVConnectorOutput: Any,
-) -> None:
-    kv_connector_outputs: list[Any] = []
-    for resp in responses:
-        if isinstance(resp, KVConnectorOutput):
-            kv_connector_outputs.append(resp)
-        elif resp is not None and hasattr(resp, "kv_connector_output"):
-            kv_output = resp.kv_connector_output
-            if kv_output is not None:
-                kv_connector_outputs.append(kv_output)
-    agg = executor.kv_output_aggregator
-    if kv_connector_outputs and agg is not None:
-        agg.ft_defer_kv_connector_outputs(kv_connector_outputs)
-
-
-def _raise_on_failures(
-    executor: Any,
-    responses: list[Any],
-    KVConnectorOutput: Any,
-) -> None:
-    _defer_kv_outputs(executor, responses, KVConnectorOutput)
-    raise RuntimeError("One or more workers failed")
-
-
-def _salvage_after_drain_failure(
-    executor: Any,
-    expected_ranks: tuple[int, ...],
-    method: Any,
-    deadline: float | None,
-    WorkerProc: Any,
-    KVConnectorOutput: Any,
-) -> None:
-    """Drain/salvage remaining pending entries and the broadcast RPC on FT failure."""
-    st = _st(executor)
-    st["pending"].append(_make_pending_entry(expected_ranks, False, deadline))
-    mqs = executor.response_mqs
-    salvage: list[Any] = []
-    while st["pending"]:
-        ranks, _, partial = st["pending"][0]
-        eff_deadline = _min_deadline(deadline, partial.get("deadline"))
-        while ranks:
-            r = ranks[0]
-            try:
-                _, result, has_payload = _read_rank(
-                    executor,
-                    mqs[r],
-                    method,
-                    eff_deadline,
-                    WorkerProc,
-                    KVConnectorOutput,
-                )
-            except TimeoutError:
-                _defer_kv_outputs(executor, salvage, KVConnectorOutput)
-                return
-            ranks.popleft()
-            stats["drained"] += 1
-            if has_payload:
-                salvage.append(result)
-        st["pending"].popleft()
-    _defer_kv_outputs(executor, salvage, KVConnectorOutput)
+        raise RuntimeError(
+            f"Worker failed with error '{result}', please check the"
+            " stack trace above for the root cause"
+        )
+    return result
 
 
 def drain_pending(
@@ -217,7 +137,6 @@ def drain_pending(
 ) -> None:
     """Drain unread late replies in FIFO order; preserves remaining ranks on timeout."""
     from vllm.v1.executor.multiproc_executor import WorkerProc
-    from vllm.v1.outputs import KVConnectorOutput
 
     st = _st(executor)
     if not st["pending"]:
@@ -227,28 +146,17 @@ def drain_pending(
     while st["pending"]:
         ranks, keep, partial = st["pending"][0]
         eff_deadline = _min_deadline(deadline, partial.get("deadline"))
-        drained_resps: list[Any] = partial["resps"]
         entry_carry: list[Any] = partial["carry"]
         while ranks:
             r = ranks[0]
-            failed, result, has_payload = _read_rank(
-                executor, mqs[r], method, eff_deadline, WorkerProc, KVConnectorOutput
-            )
+            result = _read_rank(mqs[r], method, eff_deadline, WorkerProc)
             ranks.popleft()
             stats["drained"] += 1
-            if failed:
-                partial["failed"] = True
-                if has_payload:
-                    drained_resps.append(result)
-                continue
-            drained_resps.append(result)
             if keep and result:
                 entry_carry.append(result)
             elif result:
                 stats["dropped"] += 1
         st["pending"].popleft()
-        if partial["failed"]:
-            _raise_on_failures(executor, drained_resps, KVConnectorOutput)
         if entry_carry:
             st["carry"].extend(entry_carry)
             stats["carried"] += len(entry_carry)
@@ -278,7 +186,6 @@ def collective_rpc_late(
     """``MultiprocExecutor.collective_rpc`` with late non-output-rank fan-in."""
     cloudpickle = importlib.import_module("cloudpickle")
     from vllm.v1.executor.multiproc_executor import FutureWrapper, WorkerProc
-    from vllm.v1.outputs import KVConnectorOutput
 
     assert executor.rpc_broadcast_mq is not None, (
         "collective_rpc should not be called on follower node"
@@ -292,7 +199,8 @@ def collective_rpc_late(
     rank = unique_reply_rank or 0
     output_rank = None if aggregators else unique_reply_rank
     mqs = executor.response_mqs
-    pp = executor.vllm_config.parallel_config.pipeline_parallel_size
+    parallel_cfg = executor.vllm_config.parallel_config
+    pp = parallel_cfg.pipeline_parallel_size
     sync_kv = _is_sync_kv_load_step(method, args, st)
     late_ok = (
         kv_output_aggregator is not None
@@ -300,6 +208,7 @@ def collective_rpc_late(
         and len(mqs) > 1
         and method in LATE_METHODS
         and pp == 1
+        and not parallel_cfg.enable_fault_tolerance
         and not sync_kv
     )
 
@@ -325,53 +234,10 @@ def collective_rpc_late(
                     _make_pending_entry(expected_ranks, False, discard_deadline)
                 )
                 raise
-            except RuntimeError:
-                if _ft_on(executor):
-                    _salvage_after_drain_failure(
-                        executor,
-                        expected_ranks,
-                        method,
-                        deadline,
-                        WorkerProc,
-                        KVConnectorOutput,
-                    )
-                raise
         if output_rank is not None:
-            failed, result, has_payload = _read_rank(
-                executor,
-                mqs[output_rank],
-                method,
-                deadline,
-                WorkerProc,
-                KVConnectorOutput,
-            )
-            if failed:
-                _raise_on_failures(
-                    executor, [result] if has_payload else [], KVConnectorOutput
-                )
-            return result
+            return _read_rank(mqs[output_rank], method, deadline, WorkerProc)
         if late_ok:
-            failed, result, has_payload = _read_rank(
-                executor, mqs[rank], method, deadline, WorkerProc, KVConnectorOutput
-            )
-            if failed:
-                # Output rank failed with FT active; drain non-output ranks so
-                # their replies are not orphaned and KV outputs are salvaged.
-                fail_resps = [result] if has_payload else []
-                for r in range(len(mqs)):
-                    if r == rank:
-                        continue
-                    _, other_res, other_has = _read_rank(
-                        executor,
-                        mqs[r],
-                        method,
-                        deadline,
-                        WorkerProc,
-                        KVConnectorOutput,
-                    )
-                    if other_has:
-                        fail_resps.append(other_res)
-                _raise_on_failures(executor, fail_resps, KVConnectorOutput)
+            result = _read_rank(mqs[rank], method, deadline, WorkerProc)
             st["pending"].append(
                 _make_pending_entry(
                     (r for r in range(len(mqs)) if r != rank),
@@ -394,21 +260,9 @@ def collective_rpc_late(
             return [result]
 
         stats["full"] += 1
-        responses: list[Any] = []
-        has_failure = False
-        for r in range(len(mqs)):
-            failed, result, has_payload = _read_rank(
-                executor, mqs[r], method, deadline, WorkerProc, KVConnectorOutput
-            )
-            if failed:
-                has_failure = True
-                if has_payload:
-                    responses.append(result)
-            else:
-                responses.append(result)
-        if has_failure:
-            _raise_on_failures(executor, responses, KVConnectorOutput)
-        return responses
+        return [
+            _read_rank(mqs[r], method, deadline, WorkerProc) for r in range(len(mqs))
+        ]
 
     if aggregators:
 
@@ -472,7 +326,10 @@ def engaged(executor: Any) -> str:
         return "no KV connector aggregator"
     if executor.ec_output_aggregator is not None:
         return "EC output aggregator is active"
-    pp = executor.vllm_config.parallel_config.pipeline_parallel_size
+    parallel_cfg = executor.vllm_config.parallel_config
+    if parallel_cfg.enable_fault_tolerance:
+        return "fault tolerance is enabled"
+    pp = parallel_cfg.pipeline_parallel_size
     if pp != 1:
         return f"pipeline parallel size {pp}"
     return ""

@@ -123,6 +123,9 @@ class TestFaninLate:
         ex_pp, _ = _make_ex([[], []], pp=2, kv_agg=agg)
         assert fanin_late.engaged(ex_pp) == "pipeline parallel size 2"
 
+        ex_ft, _ = _make_ex([[], []], ft=True, kv_agg=agg)
+        assert fanin_late.engaged(ex_ft) == "fault tolerance is enabled"
+
         ex_ok, _ = _make_ex([[], []], kv_agg=agg)
         assert fanin_late.engaged(ex_ok) == ""
 
@@ -155,40 +158,12 @@ class TestFaninLate:
         assert fanin_late.stats["full"] == 2
         assert fanin_late.stats["late"] == 0
 
-    def test_drain_late_rank_failure_with_ft_salvage_and_timeout_preserves_pending(
-        self, monkeypatch
-    ):
+    def test_drain_timeout_preserves_pending_and_partial_carry(self, monkeypatch):
         monkeypatch.setattr(fanin_late, "stats", dict.fromkeys(fanin_late.stats, 0))
         ok = WorkerProc.ResponseStatus.SUCCESS
-        fail_kv = WorkerProc.ResponseStatus.FAILURE_WITH_KV_OUTPUT
-        kv_out = KVConnectorOutput()
         agg = _FakeAgg()
 
-        # 1. Late rank fails with FAILURE_WITH_KV_OUTPUT; next RPC is
-        # take_draft_token_ids (kv_output_aggregator=None), yet FT salvage runs
-        # via executor.kv_output_aggregator.
-        ex, (mq0, mq1) = _make_ex(
-            [[(ok, "r0-1"), (ok, "draft")], [(fail_kv, kv_out)]],
-            ft=True,
-            kv_agg=agg,
-        )
-        assert (
-            fanin_late.collective_rpc_late(
-                ex,
-                "execute_model",
-                args=(SimpleNamespace(has_sync_kv_loads=False),),
-                unique_reply_rank=0,
-                kv_output_aggregator=agg,
-            )
-            == "r0-1"
-        )
-        with pytest.raises(RuntimeError, match="One or more workers failed"):
-            fanin_late.collective_rpc_late(
-                ex, "take_draft_token_ids", unique_reply_rank=0
-            )
-        assert agg.ft_deferred == [[kv_out]]
-
-        # 2. TimeoutError mid-drain preserves unread ranks AND partial replies
+        # TimeoutError mid-drain preserves unread ranks AND partial replies
         # already read from earlier ranks in the same entry.
         ex_to, (m0, m1, m2) = _make_ex(
             [[(ok, "a0")], [(ok, "a1")], [TimeoutError("slow"), (ok, "a2")]],
@@ -208,35 +183,7 @@ class TestFaninLate:
         fanin_late.drain_on_idle(SimpleNamespace(model_executor=ex_to))
         assert not fanin_late._st(ex_to)["pending"]
         assert fanin_late._st(ex_to)["carry"] == ["a1", "a2"]
-        assert m1.reads == 1 and m2.reads == 2
-
-        # 3. With FT enabled, a failure on rank 1 before rank 2 times out is
-        # preserved on the pending entry and surfaces on retry with KV salvage.
-        kv_ft_to = KVConnectorOutput()
-        agg_ft = _FakeAgg()
-        ex_ft_to, _ = _make_ex(
-            [
-                [(ok, "a0")],
-                [(fail_kv, kv_ft_to)],
-                [TimeoutError("slow"), (ok, "a2")],
-            ],
-            ft=True,
-            kv_agg=agg_ft,
-        )
-        fanin_late.collective_rpc_late(
-            ex_ft_to,
-            "execute_model",
-            args=(SimpleNamespace(has_sync_kv_loads=False),),
-            unique_reply_rank=0,
-            kv_output_aggregator=agg_ft,
-        )
-        with pytest.raises(TimeoutError, match="timed out"):
-            fanin_late.drain_pending(ex_ft_to, method="next")
-        with pytest.raises(RuntimeError, match="One or more workers failed"):
-            fanin_late.drain_pending(ex_ft_to, method="retry")
-        assert agg_ft.ft_deferred[-1] == [kv_ft_to]
-        assert not fanin_late._st(ex_ft_to)["pending"]
-        assert fanin_late._st(ex_ft_to)["carry"] == []
+        assert m0.reads == 1 and m1.reads == 1 and m2.reads == 2
 
     def test_late_carry_merges_into_next_call_and_falsy_preserves_carry(
         self, monkeypatch
@@ -280,59 +227,6 @@ class TestFaninLate:
         assert out3 == "r0-3"
         assert agg.calls[-1] == (["r0-3", "r1-1"], 0)
         assert fanin_late._st(ex)["carry"] == []
-
-    def test_ft_no_double_carry_and_output_rank_failure_drains_peers(self, monkeypatch):
-        monkeypatch.setattr(fanin_late, "stats", dict.fromkeys(fanin_late.stats, 0))
-        ok = WorkerProc.ResponseStatus.SUCCESS
-        fail_kv = WorkerProc.ResponseStatus.FAILURE_WITH_KV_OUTPUT
-        kv1 = KVConnectorOutput()
-        kv2 = KVConnectorOutput()
-        agg = _FakeAgg()
-
-        # 3 ranks: rank 1 succeeds with kv_connector_output, rank 2 fails.
-        # Rank 1's output goes to ft_defer_kv_connector_outputs and NOT st["carry"].
-        ex, _ = _make_ex(
-            [
-                [(ok, "r0-1"), (ok, "draft")],
-                [(ok, SimpleNamespace(kv_connector_output=kv1))],
-                [(fail_kv, kv2)],
-            ],
-            ft=True,
-            kv_agg=agg,
-        )
-        fanin_late.collective_rpc_late(
-            ex,
-            "execute_model",
-            args=(SimpleNamespace(has_sync_kv_loads=False),),
-            unique_reply_rank=0,
-            kv_output_aggregator=agg,
-        )
-        with pytest.raises(RuntimeError, match="One or more workers failed"):
-            fanin_late.collective_rpc_late(
-                ex, "take_draft_token_ids", unique_reply_rank=0
-            )
-        assert agg.ft_deferred == [[kv1, kv2]]
-        assert fanin_late._st(ex)["carry"] == []
-
-        # Output rank fails on late_ok with FT: peer rank is drained and salvaged.
-        agg2 = _FakeAgg()
-        kv0 = KVConnectorOutput()
-        kv_peer = KVConnectorOutput()
-        ex2, (p0, p1) = _make_ex(
-            [[(fail_kv, kv0)], [(ok, SimpleNamespace(kv_connector_output=kv_peer))]],
-            ft=True,
-            kv_agg=agg2,
-        )
-        with pytest.raises(RuntimeError, match="One or more workers failed"):
-            fanin_late.collective_rpc_late(
-                ex2,
-                "execute_model",
-                args=(SimpleNamespace(has_sync_kv_loads=False),),
-                unique_reply_rank=0,
-                kv_output_aggregator=agg2,
-            )
-        assert p0.reads == 1 and p1.reads == 1
-        assert agg2.ft_deferred == [[kv0, kv_peer]]
 
     def test_tpu_multiproc_executor_init_and_collective_rpc_forwarding(
         self, monkeypatch
@@ -393,6 +287,7 @@ class TestFaninLate:
                 parallel_config=SimpleNamespace(
                     pipeline_parallel_size=1,
                     world_size=world_size,
+                    enable_fault_tolerance=False,
                 ),
                 scheduler_config=None,
                 device_config=None,
@@ -664,55 +559,14 @@ class TestFaninLate:
         assert mq1_c.timeouts[-1] is not None
         assert 0.5 < mq1_c.timeouts[-1] <= 2.5
 
-    def test_broadcast_before_drain_error_tracks_or_drains_current_replies(
-        self, monkeypatch
-    ):
+    def test_broadcast_before_drain_timeout_tracks_current_replies(self, monkeypatch):
         monkeypatch.setattr(fanin_late, "stats", dict.fromkeys(fanin_late.stats, 0))
         ok = WorkerProc.ResponseStatus.SUCCESS
-        fail_kv = WorkerProc.ResponseStatus.FAILURE_WITH_KV_OUTPUT
         sched_out = SimpleNamespace(has_sync_kv_loads=False)
 
-        # 1. FT failure during drain_pending drains and salvages the just-broadcast
-        # RPC's reply so a subsequent handle_ft_command reads fresh replies.
-        agg_ft = _FakeAgg()
-        kv_late = KVConnectorOutput()
-        kv_cur = KVConnectorOutput()
-        ex_ft, (mq0, mq1) = _make_ex(
-            [
-                [
-                    (ok, "r0-step1"),
-                    (ok, SimpleNamespace(kv_connector_output=kv_cur)),
-                    (ok, "ft-mask"),
-                ],
-                [(fail_kv, kv_late)],
-            ],
-            ft=True,
-            kv_agg=agg_ft,
-        )
-        fanin_late.collective_rpc_late(
-            ex_ft,
-            "execute_model",
-            args=(sched_out,),
-            unique_reply_rank=0,
-            kv_output_aggregator=agg_ft,
-        )
-        with pytest.raises(RuntimeError, match="One or more workers failed"):
-            fanin_late.collective_rpc_late(
-                ex_ft, "take_draft_token_ids", unique_reply_rank=0
-            )
-        assert agg_ft.ft_deferred == [[kv_late], [kv_cur]]
-        assert not fanin_late._st(ex_ft)["pending"]
-        assert (
-            fanin_late.collective_rpc_late(
-                ex_ft, "handle_ft_command", unique_reply_rank=0
-            )
-            == "ft-mask"
-        )
-        assert mq0.reads == 3 and mq1.reads == 1
-
-        # 2. TimeoutError during drain_pending tracks the just-broadcast RPC on
-        # st["pending"] behind the timed-out entry with a fresh deadline (not the
-        # expired caller deadline); retry drains both in FIFO order.
+        # 1. Single-rank RPC (output_rank=0) hitting TimeoutError during drain_pending
+        # tracks the broadcast on st["pending"] behind the timed-out entry with a
+        # fresh deadline (not the expired caller deadline); retry drains FIFO.
         now = [100.0]
         monkeypatch.setattr(fanin_late.time, "monotonic", lambda: now[0])
         agg_to = _FakeAgg()
@@ -760,38 +614,37 @@ class TestFaninLate:
         )
         assert t0.reads == 3 and t1.reads == 2
 
-        # 3. Aggregated call (output_rank is None) hitting FT drain failure drains
-        # all ranks 0..W-1; if a rank times out during salvage, RuntimeError still
-        # propagates, already-collected KV outputs are deferred, and the timed-out
-        # rank stays tracked in st["pending"].
+        # 2. Aggregated call (output_rank is None) hitting TimeoutError during
+        # drain_pending tracks all ranks 0..W-1 on st["pending"].
         agg_all = _FakeAgg()
-        kv_late2 = KVConnectorOutput()
-        kv_r0 = KVConnectorOutput()
         ex_all, (a0, a1) = _make_ex(
             [
-                [(ok, "r0-step1"), (ok, SimpleNamespace(kv_connector_output=kv_r0))],
-                [(fail_kv, kv_late2), TimeoutError("slow-salvage"), (ok, "r1-step2")],
+                [(ok, "r0-step1"), (ok, "stale-r0")],
+                [TimeoutError("slow"), (ok, "r1-step1"), (ok, "stale-r1")],
             ],
-            ft=True,
             kv_agg=agg_all,
         )
         fanin_late.collective_rpc_late(
             ex_all,
             "execute_model",
+            timeout=30.0,
             args=(sched_out,),
             unique_reply_rank=0,
             kv_output_aggregator=agg_all,
         )
-        with pytest.raises(RuntimeError, match="One or more workers failed"):
+        with pytest.raises(TimeoutError, match="timed out"):
             fanin_late.collective_rpc_late(
                 ex_all,
                 "execute_model",
+                timeout=5.0,
                 args=(sched_out,),
                 unique_reply_rank=0,
                 kv_output_aggregator=agg_all,
             )
-        assert agg_all.ft_deferred == [[kv_late2], [kv_r0]]
-        assert [list(r) for r, _, _ in fanin_late._st(ex_all)["pending"]] == [[1]]
+        assert [list(r) for r, _, _ in fanin_late._st(ex_all)["pending"]] == [
+            [1],
+            [0, 1],
+        ]
         fanin_late.drain_on_idle(SimpleNamespace(model_executor=ex_all))
         assert not fanin_late._st(ex_all)["pending"]
         assert a0.reads == 2 and a1.reads == 3
