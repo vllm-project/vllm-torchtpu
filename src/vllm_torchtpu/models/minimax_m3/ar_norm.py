@@ -36,7 +36,8 @@ layer two torch ops over the armed all-reduce's mesh:
       whose qkv_proj takes `NormedRows` (TPU_MINIMAX_M3_AR_NORM_QKV): the
       projection runs in the stats epilogue per column chunk of r on the
       rows armed for it (`stats_qkv_kernel_args`), else stats then
-      qkv_proj's own math (`quant.widen_norm_planned_matmul`).
+      qkv_proj's own math (`quant.widen_norm_planned_matmul`), or norm then
+      its matmul where that math normalizes in XLA.
 
 x is a TP partial sum. Each op decides on its static row count (the model
 branches only where the base graph does): the kernel
@@ -67,7 +68,6 @@ from vllm_torchtpu.distributed import pallas_all_reduce
 from vllm_torchtpu.kernels.collectives import tp_all_reduce_rh as rh
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3 import mega_moe, quant, sp_o_proj
-from vllm_torchtpu.models.minimax_m3.kernels import e4m3_dot
 from vllm_torchtpu.models.minimax_m3.residual_ar import (
     _ffn_reduces_itself,
     _ffn_reduction_owner,
@@ -79,10 +79,6 @@ SELFTEST_TIMEOUT_S = 300
 # normed: one bf16 rounding of the same f32 value, whose inverse RMS may
 # differ in its last bits (another f32 summation order).
 _SELFTEST_REL_TOL = 2**-7
-# The o_proj prologue's call stays within the VMEM limit the widening kernel
-# it replaces keeps to (a limit above it costs time per call,
-# kernels/tight_vmem.py).
-_PROJ_VMEM_LIMIT = e4m3_dot.MAX_VMEM_LIMIT
 # stats_qkv's projection: bf16(r * w) rounds before the inverse RMS where
 # qkv_proj's kernel rounds after it.
 _SELFTEST_QKV_REL_TOL = 2**-6
@@ -107,7 +103,7 @@ def kernel_args(
         return None
     mode = args["mode"]
     if rh.q_supported(rows, args["q_group_min_rows"]):
-        vmem = rh.q_vmem_bytes(rows, hidden, mode in ("i8", "e4m3"), op)
+        vmem = rh.q_vmem_bytes(rows, hidden, rh._q_ag(mode), op)
     elif op == "stats":
         return None
     else:
@@ -125,17 +121,15 @@ def proj_kernel_args(
     armed, rows: int, hidden: int, k_in: int, lo: int, hi: int
 ) -> dict | None:
     """`kernel_args` of the norm epilogue with the o_proj prologue: rows the
-    payload-mode kernel takes (`rh.proj_supported`), within the VMEM cap with
-    the heads and the e4m3 weight."""
+    payload-mode kernel takes (`rh.proj_supported`), within the epilogue
+    kernels' VMEM cap with the heads and the e4m3 weight."""
     args = kernel_args(armed, rows, hidden, lo, hi, "norm")
     if args is None or not rh.proj_supported(
         rows, hidden, k_in, args["mode"], args["q_group_min_rows"]
     ):
         return None
-    vmem = rh.q_vmem_bytes(
-        rows, hidden, args["mode"] in ("i8", "e4m3"), "norm", k_in
-    )
-    if vmem + (4 << 20) > _PROJ_VMEM_LIMIT:
+    vmem = rh.q_vmem_bytes(rows, hidden, rh._q_ag(args["mode"]), "norm", k_in)
+    if vmem + (4 << 20) > pallas_all_reduce.RH_EXT_VMEM_BYTES:
         return None
     return args
 
@@ -144,17 +138,20 @@ def stats_qkv_kernel_args(
     armed, rows: int, hidden: int, n: int, lo: int, hi: int
 ) -> dict | None:
     """`kernel_args` of the stats epilogue with the n-column projection:
-    rows `rh.stats_proj_supported` takes, within the VMEM cap with the
-    weight and the accumulator."""
+    rows `rh.stats_proj_supported` takes whose call's scoped VMEM (with the
+    weight and the accumulator) is within the cap and, with its outputs,
+    within `rh.Q_VMEM_TOTAL_BYTES`."""
     args = kernel_args(armed, rows, hidden, lo, hi, "stats")
     if args is None or not rh.stats_proj_supported(
         rows, hidden, n, args["mode"], args["q_group_min_rows"]
     ):
         return None
-    vmem = rh.q_vmem_bytes(
-        rows, hidden, args["mode"] in ("i8", "e4m3"), "stats", q_cols=n
-    )
-    if vmem + (4 << 20) > pallas_all_reduce.RH_EXT_VMEM_BYTES:
+    q_args = (rows, hidden, args["parts"], rh._q_ag(args["mode"]), "stats", 0, n)
+    wire = rh._wire(args["mode"])
+    if (
+        rh.q_limit_bytes(*q_args, wire) > pallas_all_reduce.RH_EXT_VMEM_BYTES
+        or rh.q_vmem_total_bytes(*q_args, wire) > rh.Q_VMEM_TOTAL_BYTES
+    ):
         return None
     return args
 
@@ -222,14 +219,30 @@ def _op_bodies(
     def body_stats_qkv(x, residual, weight, rank, w, s):
         rows = x.shape[0]
         args = None
-        if qkv_rows[0] <= rows <= qkv_rows[1] and quant.widen_norm_matmul_kernel(
-            qkv_plan, rows, *w.shape
+        if (
+            qkv_plan
+            and qkv_rows[0] <= rows <= qkv_rows[1]
+            and quant.plan_holds(qkv_plan, rows)
         ):
             args = stats_qkv_kernel_args(armed, rows, hidden, w.shape[1], lo, hi)
         if args is not None:
             return rh.all_reduce_add_norm_proj(
                 x, residual, weight, w, s, rank, eps=eps, estimate=estimate, **args
             )
+        epilogues = all(
+            kernel_args(armed, rows, hidden, lo, hi, op) is not None
+            for op in ("stats", "norm")
+        )
+        if (
+            qkv_plan
+            and epilogues
+            and not quant.widen_norm_matmul_kernel(qkv_plan, rows, *w.shape)
+        ):
+            # qkv_proj's own math would normalize the stats epilogue's rows in
+            # XLA before its matmul: the norm epilogue writes those rows
+            # instead (the same inverse RMS, so the same bits).
+            normed, r = body_norm(x, residual, weight, rank)
+            return quant.widen_planned_matmul(normed, w, s, qkv_plan), r
         r, inv = body_stats(x, residual, rank)
         return quant.widen_norm_planned_matmul(r, inv, weight, w, s, qkv_plan), r
 
@@ -538,14 +551,24 @@ def arm(model: torch.nn.Module, lo: int, hi: int) -> int:
         )
         if envs.TPU_MINIMAX_M3_AR_NORM_QKV
         and qkv_plan
-        and all(quant.widen_plan(m.self_attn.qkv_proj) == qkv_plan for m in layers)
+        and qkv_proj.weight.dtype == torch.float8_e4m3fn
+        and qkv_proj._parameters.get("bias") is None
+        and all(
+            quant.widen_plan(m.self_attn.qkv_proj) == qkv_plan
+            and m.self_attn.qkv_proj.weight.dtype == qkv_proj.weight.dtype
+            and m.self_attn.qkv_proj._parameters.get("bias") is None
+            for m in layers
+        )
         else (1, 0)
     )
     qkv_n = sp_o_proj.local_weight(qkv_proj).shape[1]
     qkv_rows = [
         r
         for r in stats_rows
-        if qkv_lo <= r <= qkv_hi and quant.widen_norm_kernel_applies(qkv_proj, r)
+        if qkv_plan
+        and qkv_lo <= r <= qkv_hi
+        and quant.widen_norm_applies(qkv_proj, r)
+        and quant.plan_holds(qkv_plan, r)
     ]
     qkv_kernel = [
         r for r in qkv_rows if stats_qkv_kernel_args(armed, r, hidden, qkv_n, lo, hi)

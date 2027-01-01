@@ -744,9 +744,9 @@ def test_rh_int8_proj_scale_mutation_is_caught(interpret):
     assert not np.array_equal(good, bad)
 
 
-@pytest.mark.parametrize("mode", rh.Q_MODES)
+@pytest.mark.parametrize("mode", ("i8", "i8rs", "e4m3", "e4m3rs"))
 @pytest.mark.parametrize("rows,nparts,n_out",
-                         [(128, 2, 1536), (160, 2, 256), (192, 1, 512)])
+                         [(128, 2, 384), (160, 2, 256), (192, 1, 512)])
 def test_rh_int8_add_norm_proj(interpret, mode, rows, nparts, n_out):
     """The stats epilogue's projection: r bitwise as all_reduce_add_stats; q
     within f32 summation order of its own formula (bf16(r * g) projected,
@@ -804,7 +804,8 @@ def test_rh_int8_add_stats_refuses_other_rows():
 
 @pytest.mark.parametrize("kind,rows", [("flat", 96), ("f32", 16), ("bf16", 16), ("i8", 64),
                                        ("i8rs", 64), ("i8_norm", 64), ("i8_stats", 64),
-                                       ("i8_proj", 64), ("i8_stats_proj", 64)])
+                                       ("i8_proj", 64), ("i8_stats_proj", 64),
+                                       ("e4m3_norm", 64), ("e4m3_stats_proj", 64)])
 def test_no_races(monkeypatch, kind, rows):
     """Interpret-mode race detection over the 8 cores' DMAs and buffers."""
     if len(jax.devices()) < N:
@@ -824,14 +825,24 @@ def test_no_races(monkeypatch, kind, rows):
         parts = _random_parts(rows, H, seed=2)
         if kind == "flat":
             out = _run_flat(parts, 0)
-        elif kind == "i8_stats_proj":
+        elif kind in ("i8_stats_proj", "e4m3_stats_proj"):
             tab = rh.layout_table(_devices(ORDERS[1]))
             res = jnp.ones((rows, H), jnp.bfloat16)
             g = jnp.ones((H,), jnp.float32)
-            wq = jnp.ones((H, 256), jnp.float8_e4m3fn)
-            sq = jnp.ones((256,), jnp.bfloat16)
+            n_out = 384 if kind == "e4m3_stats_proj" else 256
+            mode = "e4m3" if kind == "e4m3_stats_proj" else "i8"
+            wq = jnp.ones((H, n_out), jnp.float8_e4m3fn)
+            sq = jnp.ones((n_out,), jnp.bfloat16)
             fn = _shard(lambda x, r: rh.all_reduce_add_norm_proj(
-                x, res, g, wq, sq, r, tab, 1e-6, "i8", 2)[0], 2)
+                x, res, g, wq, sq, r, tab, 1e-6, mode, 2)[0], 2)
+            out = np.asarray(fn(jnp.asarray(parts.reshape(N * rows, -1), jnp.bfloat16),
+                                _ranks()).astype(jnp.float32))
+        elif kind == "e4m3_norm":
+            tab = rh.layout_table(_devices(ORDERS[1]))
+            res = jnp.ones((rows, H), jnp.bfloat16)
+            w = jnp.ones((H,), jnp.float32)
+            fn = _shard(lambda x, r: rh.all_reduce_add_norm(
+                x, res, w, r, tab, 1e-6, "e4m3", 2)[1], 2)
             out = np.asarray(fn(jnp.asarray(parts.reshape(N * rows, -1), jnp.bfloat16),
                                 _ranks()).astype(jnp.float32))
         elif kind == "i8_proj":
@@ -964,6 +975,9 @@ def test_rh_extended_vmem_fallback():
     assert par.rh_extended(480, H, N, 64, 512, "i8")
     # VMEM above the scoped budget: falls back (qar / psum route).
     assert not par.rh_extended(1024, H, N, 64, 1024, "i8")
+    # Unsupported hidden (% 1024 != 0): must return False, not raise.
+    assert not par.rh_extended(512, 6272, N, 64, 512, "i8")
+    assert not par.rh_extended(512, 512, N, 64, 512, "e4m3")
     assert par.rh_extended(384, H, N, 64, 512, "bf16")
     assert par.rh_extended(512, H, N, 64, 512, "bf16")
     assert not par.rh_extended(576, H, N, 64, 576, "bf16")
@@ -1089,10 +1103,11 @@ def test_rh_bf16_rows_knob_routing(monkeypatch, knob, rows, want):
     assert calls == [want]
 
 
-def _pallas_eqn(call, rows):
+def _pallas_eqn(call, rows, tab_operand=True):
+    tab = [jax.ShapeDtypeStruct((rh._TAB_ROWS, N), jnp.int32)] if tab_operand else []
     jaxpr = jax.make_jaxpr(call)(
         jax.ShapeDtypeStruct((1,), jnp.int32),
-        jax.ShapeDtypeStruct((rh._TAB_ROWS, N), jnp.int32),
+        *tab,
         jax.ShapeDtypeStruct((rows, H), jnp.bfloat16),
     )
     (eqn,) = [e for e in jaxpr.jaxpr.eqns if e.primitive.name == "pallas_call"]
@@ -1108,9 +1123,11 @@ def test_rh_estimate_changes_only_the_cost(kind):
     def call(est):
         if kind == "bf16":
             return rh._call(rows, H, "bf16", 2, False, 0.0, est)
-        return rh._call_q(rows, H, 2, True, estimate=est)
+        table = rh._flat(rh.layout_table(_devices(ORDERS[0])))
+        return rh._call_q(rows, H, 2, True, estimate=est, table=table)
 
-    plain, est = _pallas_eqn(call(False), rows), _pallas_eqn(call(True), rows)
+    tab = kind == "bf16"
+    plain, est = _pallas_eqn(call(False), rows, tab), _pallas_eqn(call(True), rows, tab)
     assert plain.params["cost_estimate"] is None
     assert est.params["cost_estimate"].flops == flat.cost_estimate(rows * H * 2).flops
     for k in plain.params:
@@ -1250,7 +1267,40 @@ def test_rh_e4m3_epilogue_gates():
         rh.all_reduce_add_stats(x, x, jnp.zeros((1,), jnp.int32),
                                 rh.layout_table(_devices(range(N))), 1e-6, "e4m3", 2)
     assert rh.proj_supported(64, H, 384, "e4m3") and not rh.proj_supported(64, H, 384, "bf16")
+    assert rh.stats_proj_supported(128, H, 2688, "e4m3")
+    assert not rh.stats_proj_supported(128, H, 0, "e4m3")
+    assert not rh.stats_proj_supported(128, H, 192, "e4m3")
     assert "e4m3" not in rh.Q_MODES and set(rh.F8_MODES) <= set(rh.PAYLOAD_MODES)
+
+
+def test_q_limit_bytes_and_total_bytes():
+    """An epilogue `_call_q`'s scoped limit is strictly below its whole
+    footprint, and stats_qkv (2688 cols) fits Q_VMEM_TOTAL_BYTES up to 480
+    rows and exceeds it at 512."""
+    import math
+
+    qkv_2688 = 2688
+    for rows in (128, 192, 256, 352, 448, 512):
+        plain = rh.q_limit_bytes(rows, H, 2, True)
+        assert plain == rh.q_vmem_bytes(rows, H, True, parts=2) + (4 << 20)
+        for epi, k_in, q_cols in (("norm", 0, 0), ("norm", 1024, 0),
+                                  ("stats", 0, qkv_2688), ("stats", 0, 0)):
+            parts = rh.parts_for(H // 8, 2)
+            shapes = rh._q_scratch(rows, H, parts, True, epi, k_in, q_cols, "e4m3")
+            scratch = sum(
+                math.prod(s.shape) * jnp.dtype(s.dtype).itemsize
+                for s in shapes
+                if s.memory_space == pltpu.VMEM
+            )
+            limit = rh.q_limit_bytes(rows, H, 2, True, epi, k_in, q_cols)
+            footprint = rh.q_vmem_bytes(rows, H, True, epi, k_in, q_cols, 2)
+            assert scratch < limit < footprint + (4 << 20)
+    mib = {r: rh.q_limit_bytes(r, H, 2, True, "stats", 0, qkv_2688) / 2**20
+           for r in (192, 448)}
+    assert round(mib[192], 1) == 27.0 and round(mib[448], 1) == 37.9
+    tot_480 = rh.q_vmem_total_bytes(480, H, 2, True, "stats", 0, qkv_2688)
+    tot_512 = rh.q_vmem_total_bytes(512, H, 2, True, "stats", 0, qkv_2688)
+    assert tot_480 <= rh.Q_VMEM_TOTAL_BYTES < tot_512
 
 
 def test_rh_wire_knob(monkeypatch):

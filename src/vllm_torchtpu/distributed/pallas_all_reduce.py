@@ -297,20 +297,32 @@ def rh_extended(rows: int, hidden: int, n: int, rh_min_rows: int, rh_max_rows: i
     it may be above the byte cap. Such buckets take the RH kernel before qar
     (TPU_TP_QAR_MIN_TOKENS). The e4m3 modes run mode bf16 on rows they do
     not tile (`rh_ar.all_reduce`), so those rows take bf16's range."""
+    if not (0 < rh_min_rows <= rows and n == 8 and rh_ar.supported(rows, hidden)):
+        return False
     if rh_mode in rh_ar.F8_MODES and not rh_ar.q_supported(rows, RH_Q_GROUP_MIN_ROWS):
         rh_mode = "bf16"
     if rh_mode in rh_ar.PAYLOAD_MODES:
+        q_ag = rh_mode in ("i8", "e4m3")
         ok = rh_ar.q_supported(rows, RH_Q_GROUP_MIN_ROWS)
-        vmem = rh_ar.q_vmem_bytes(rows, hidden, rh_mode in ("i8", "e4m3"))
+        vmem = rh_ar.q_vmem_bytes(rows, hidden, q_ag)
+        total_ok = (
+            rh_ar.q_vmem_total_bytes(rows, hidden, 1, q_ag)
+            <= rh_ar.Q_VMEM_TOTAL_BYTES
+        )
     elif rh_mode == "bf16":
         rh_max_rows = min(rh_max_rows, _rh_bf16_cap())
         ok = True
         xchg, _ = rh_transport(rows, hidden, 1)
         vmem = rh_ar.vmem_bytes(rows, hidden, rh_mode, False, xchg)
+        total_ok = True
     else:
         return False
-    return (ok and 0 < rh_min_rows <= rows <= rh_max_rows and n == 8
-            and rh_ar.supported(rows, hidden) and vmem + (4 << 20) <= RH_EXT_VMEM_BYTES)
+    return (
+        ok
+        and total_ok
+        and rows <= rh_max_rows
+        and vmem + (4 << 20) <= RH_EXT_VMEM_BYTES
+    )
 
 
 def _rh_table(mesh, n: int) -> np.ndarray | None:
