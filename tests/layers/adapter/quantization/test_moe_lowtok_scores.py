@@ -378,6 +378,21 @@ def test_route_readers_keep_the_ids_entry(enabled, monkeypatch, reader):
         assert "the experts route() picks" in line
 
 
+@pytest.mark.parametrize("config", ["no_capture_field", "no_config"])
+def test_the_capture_setting_is_read_directly(enabled, monkeypatch, config):
+    """The capture setting is read as the capturer reads it, so a config
+    without `aux_output_config` raises rather than arming the scores entry
+    unseen; with no current config the check is skipped and the entry arms."""
+    missing = config == "no_capture_field"
+    value = SimpleNamespace(additional_config={}) if missing else None
+    monkeypatch.setattr(scores, "get_current_vllm_config_or_none", lambda: value)
+    if missing:
+        with pytest.raises(AttributeError, match="aux_output_config"):
+            scores.prebuild(method(), make_layer(), "silu")
+    else:
+        assert scores.prebuild(method(), make_layer(), "silu") is enabled
+
+
 @pytest.mark.parametrize("option", ["chunk_pipelining", "fp8_all_gather"])
 def test_rank_local_router_input_keeps_the_ids_entry(enabled, monkeypatch, option):
     """With either option the FP8 method owns the DP exchange, so vLLM leaves

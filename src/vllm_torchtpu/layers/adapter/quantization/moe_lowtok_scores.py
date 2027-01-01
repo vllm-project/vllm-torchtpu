@@ -272,9 +272,13 @@ def _routing_unsupported_reason(layer: RoutedExperts) -> str | None:
     # `moe_routing.route` picks. The scores entry never calls it: its op
     # picks them itself at every row count (the kernel's router up to the
     # cap, top-k in JAX above it). With either on, the layer keeps route()
-    # and the routed-ids entry.
+    # and the routed-ids entry. Each setting is read as its reader reads it:
+    # `aux_output_config.enabled` directly, so a config without the field
+    # fails here, and the counts directory through moe_routing_counts_dir.
+    # With no current config, picks_experts_in_route refuses a layer that
+    # holds a scores op once capture or counts asks.
     vllm_config = get_current_vllm_config_or_none()
-    if getattr(getattr(vllm_config, "aux_output_config", None), "enabled", False):
+    if vllm_config is not None and vllm_config.aux_output_config.enabled:
         return "routed-experts capture records the experts route() picks"
     if moe_routing_counts_dir(vllm_config):
         return "MoE routing counts record the experts route() picks"
