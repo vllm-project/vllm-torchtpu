@@ -35,6 +35,7 @@ def _int32_bsearch(
     batch_shape: Sequence[int],
     predicate: Callable[[torch.Tensor], torch.Tensor],
     device: torch.device,
+    low_bits: int = 0,
 ) -> torch.Tensor:
     """Batched binary search over int32 values.
 
@@ -50,6 +51,11 @@ def _int32_bsearch(
         then return True for all numbers > that threshold. The threshold may be
         different for different elements of the batch.
       device: device to allocate the search state on.
+      low_bits: with ``mask = 2**low_bits - 1`` and ``x`` any int32 whose low
+        ``low_bits`` bits are zero: when ``predicate(INT32_MIN)`` is False and
+        the predicate is constant on ``(x, x | mask]`` for ``x >= 0`` and on
+        ``[x, x | mask)`` for ``x < 0``, the low bits are decided by one call
+        at ``x | mask`` instead of ``low_bits`` calls (same result).
 
     Returns:
       For each element of the batch, the largest int32 for which the predicate
@@ -63,11 +69,22 @@ def _int32_bsearch(
     # bits.
     current_bits = current_bits | torch.where(predicate(current_bits), sign_bit, zero)
 
-    for i in range(31):
+    for i in range(31 - low_bits):
         bit = 1 << (30 - i)
         bit_t = torch.full_like(current_bits, bit)
         midpoint = current_bits | bit
         current_bits = current_bits | torch.where(predicate(midpoint), zero, bit_t)
+    if low_bits:
+        # The predicate is False at `current`. For current >= 0 it is
+        # constant on (current, current | mask]: the bit-by-bit steps set
+        # every low bit or none. For current < 0 it is False on
+        # [current, current | mask) and only the last key can be True: they
+        # set every low bit, or all but bit 0.
+        mask_t = torch.full_like(current_bits, (1 << low_bits) - 1)
+        true_low = torch.where(current_bits < 0, mask_t - 1, zero)
+        current_bits = current_bits | torch.where(
+            predicate(current_bits | mask_t), true_low, mask_t
+        )
     return current_bits
 
 
@@ -121,6 +138,7 @@ def _float32_bsearch(
     batch_shape: Sequence[int],
     predicate: Callable[[torch.Tensor], torch.Tensor],
     device: torch.device,
+    low_bits: int = 0,
 ) -> torch.Tensor:
     """Binary search on finite float32 numbers.
 
@@ -159,8 +177,22 @@ def _float32_bsearch(
 
     # We search over bit patterns, which requires bit shifting and ordering of
     # bit patterns. This is natively supported on int32 but not on float32.
-    result = _int32_bsearch(batch_shape, int32_predicate, device)
+    result = _int32_bsearch(batch_shape, int32_predicate, device, low_bits)
     return _monotonic_int32_to_float32(result)
+
+
+def _bf16_low_bits(values: torch.Tensor) -> int:
+    """TPU_SAMPLER_TOPP_BF16_COARSE: 16 when the searched predicate only
+    compares the float32 threshold with bfloat16 ``values``.
+
+    Such a predicate changes only at bfloat16 values, whose float32 patterns
+    have 16 zero low bits: 17 predicate calls over the vocabulary instead of
+    32, the same threshold for every input."""
+    from vllm_torchtpu import envs
+
+    if values.dtype == torch.bfloat16 and envs.TPU_SAMPLER_TOPP_BF16_COARSE:
+        return 16
+    return 0
 
 
 # Three probes per pass cost about one while the rows fit one 8-sublane
@@ -361,7 +393,9 @@ def topk_mask(
         count_gt = torch.sum((logits > neg_threshold).to(torch.int32), dim=-1)
         return count_gt >= k
 
-    cutoff = -_float32_bsearch(logits.shape[:-1], predicate, logits.device)
+    cutoff = -_float32_bsearch(
+        logits.shape[:-1], predicate, logits.device, _bf16_low_bits(logits)
+    )
     cutoff = cutoff.unsqueeze(-1)
     replace_tensor = torch.full_like(logits, replace_val)
     return torch.where(logits >= cutoff, logits, replace_tensor)
@@ -487,11 +521,83 @@ def _rows_threshold(
     probes = envs.TPU_SAMPLER_TOPP_SEARCH_PROBES
     if _topp_kernel_applies(probs):
         return _topp_kernel_threshold(probs, p)
+    if _topp_vmem_applies(probs):
+        assert _topp_vmem_op is not None
+        return _topp_vmem_op(probs, p.to(torch.float32))
     if order is not None and envs.TPU_SAMPLER_TOPP_LOGIT_SEARCH:
         return _logit_threshold(probs, order, mass_below_p, p, probes or 1)
     if probes:
         return _probability_threshold(probs, predicate, p, probes)
-    return _float32_bsearch(probs.shape[:-1], predicate, probs.device)
+    return _float32_bsearch(
+        probs.shape[:-1], predicate, probs.device, _bf16_low_bits(probs)
+    )
+
+
+_topp_vmem_op = None
+
+
+def arm_topp_vmem_kernel() -> bool:
+    """Register the TPU_SAMPLER_TOPP_VMEM_KERNEL op eagerly, before any
+    sampler graph traces. Returns whether it is armed."""
+    global _topp_vmem_op
+    from vllm_torchtpu import envs
+
+    if not envs.TPU_SAMPLER_TOPP_VMEM_KERNEL:
+        return False
+    from vllm_torchtpu.logger import init_logger
+
+    if not envs.TPU_SAMPLER_TOPP_BF16_COARSE:
+        init_logger(__name__).warning(
+            "TPU_SAMPLER_TOPP_VMEM_KERNEL requires TPU_SAMPLER_TOPP_BF16_COARSE=1; "
+            "keeping XLA top-p search."
+        )
+        return False
+    if _topp_vmem_op is not None:
+        return True
+    import jax
+    from torch_tpu._internal import pallas
+
+    from vllm_torchtpu.kernels import topp_vmem
+
+    if not topp_vmem.is_supported_tpu_chip():
+        init_logger(__name__).warning(
+            "TPU_SAMPLER_TOPP_VMEM_KERNEL: XLA reduce-order table is verified "
+            "only on TPU v7x; keeping XLA top-p search."
+        )
+        return False
+
+    def fn(probs: jax.Array, p: jax.Array) -> jax.Array:
+        return topp_vmem.vmem_threshold(probs, p)
+
+    op = pallas.jax_op("pallas::topp_vmem_threshold", fn)
+    op.register_fake(
+        lambda probs, p: probs.new_empty(probs.shape[:1], dtype=torch.float32)
+    )
+    _topp_vmem_op = op
+    init_logger(__name__).info(
+        "TPU_SAMPLER_TOPP_VMEM_KERNEL: bf16 top-p threshold search in one "
+        "Pallas call (TPU v7x XLA reduce order, same threshold)."
+    )
+    return True
+
+
+def _topp_vmem_applies(probs: torch.Tensor) -> bool:
+    """The armed TPU_SAMPLER_TOPP_VMEM_KERNEL op, on a TPU bf16
+    ``[rows, vocab]`` COARSE search whose XLA reduce order is known."""
+    if _topp_vmem_op is None:
+        return False
+    from vllm_torchtpu.kernels.topp_vmem import (
+        SERVE_ROWS,
+        xla_order_known,
+    )
+
+    return (
+        probs.device.type == "tpu"
+        and probs.dim() == 2
+        and _bf16_low_bits(probs) == 16
+        and probs.shape[0] in SERVE_ROWS
+        and xla_order_known(probs.shape[0], probs.shape[1])
+    )
 
 
 _topp_threshold_op = None

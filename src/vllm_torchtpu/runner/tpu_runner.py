@@ -2071,9 +2071,7 @@ class TPUModelRunner(GPUModelRunner):
         ctx = self._attn_metadata_builder_ctx
         use_draft_lut = False
         if self._draft_hbm_slot_lut is not None and layer_names:
-            compact_hits = [
-                n for n in layer_names if n in self._draft_hbm_layer_names
-            ]
+            compact_hits = [n for n in layer_names if n in self._draft_hbm_layer_names]
             if compact_hits:
                 if len(compact_hits) != len(layer_names):
                     raise RuntimeError(
@@ -2155,9 +2153,7 @@ class TPUModelRunner(GPUModelRunner):
         self._draft_hbm_caches = tuple(draft_kv_caches)
         self._draft_hbm_slot_lut = np.zeros(int(num_target_blocks), dtype=np.int32)
 
-    def apply_draft_hbm_slot_updates(
-        self, updates: Sequence[tuple[int, int]]
-    ) -> None:
+    def apply_draft_hbm_slot_updates(self, updates: Sequence[tuple[int, int]]) -> None:
         """Apply scheduler-emitted ``(target_block_id, draft_slot_id)`` deltas
         before any step transfer or forward reads the draft LUT."""
         if not updates:
@@ -7208,6 +7204,28 @@ class TPUModelRunner(GPUModelRunner):
 
             arm_topp_kernel()
 
+        if (
+            envs.TPU_SAMPLER_TOPP_VMEM_KERNEL
+            and self._pp_is_last
+            and not self.is_pooling_model
+        ):
+            from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
+                arm_topp_vmem_kernel,
+            )
+
+            arm_topp_vmem_kernel()
+
+        if (
+            envs.TPU_SAMPLER_BONUS_VMEM_KERNEL
+            and self._pp_is_last
+            and not self.is_pooling_model
+        ):
+            from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
+                arm_bonus_vmem_kernel,
+            )
+
+            arm_bonus_vmem_kernel(self.vocab_size)
+
         if envs.TPU_SAMPLER_TOPP_ROW_CHUNK:
             from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
                 arm_topp_row_chunks,
@@ -8820,9 +8838,7 @@ class TPUModelRunner(GPUModelRunner):
             self._precompile_draft_probs(head_pairs)
         self._precompile_synthetic_verify_heads(head_pairs)
 
-    def _precompile_draft_probs(
-        self, head_pairs: list[tuple[int, int]]
-    ) -> None:
+    def _precompile_draft_probs(self, head_pairs: list[tuple[int, int]]) -> None:
         """Warm `DSparkProposer.precompile_draft_probs` in deterministic
         ``head_pairs`` order across every TP rank (never inside the rotated
         sweep: vocab-parallel q warming issues TP collectives). Covers every

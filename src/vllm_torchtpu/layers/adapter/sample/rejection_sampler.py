@@ -204,7 +204,10 @@ class RejectionSampler:
                         "draft_probs_split needs the verify rows split over "
                         "the TP ranks."
                     )
-                expect = (target_logits.shape[0] // split_args[1], target_logits.shape[1])
+                expect = (
+                    target_logits.shape[0] // split_args[1],
+                    target_logits.shape[1],
+                )
                 if tuple(draft_probs.shape) != expect:
                     raise ValueError(
                         f"split draft_probs shape {tuple(draft_probs.shape)} is "
@@ -1890,6 +1893,7 @@ def counter_uniform_index(idx: torch.Tensor, counter: torch.Tensor) -> torch.Ten
     h = _fmix32(_fmix32(idx ^ k1) + k2)
     return ((h >> 8) & 0xFFFFFF).to(torch.float32) * (1.0 / 16777216.0)
 
+
 def initial_rng_counter(seed: int) -> int:
     """The counter's start value for a seed, as an int32."""
     x = (int(seed) * 0x9E3779B9 + 0x7F4A7C15) & 0xFFFFFFFF
@@ -2370,6 +2374,134 @@ def sample_bonus(
     return torch.argmax(final_logits, dim=-1, keepdim=True)
 
 
+_bonus_vmem_op = None
+_bonus_vmem_vocab = 0
+
+
+def arm_bonus_vmem_kernel(vocab: int) -> bool:
+    """Register the TPU_SAMPLER_BONUS_VMEM_KERNEL op for ``vocab`` eagerly,
+    before any sampler graph traces. Returns whether it is armed."""
+    global _bonus_vmem_op, _bonus_vmem_vocab
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.layers.adapter.sample.top_k_top_p import arm_topp_vmem_kernel
+
+    if not envs.TPU_SAMPLER_BONUS_VMEM_KERNEL:
+        return False
+    from vllm_torchtpu.logger import init_logger
+
+    if not arm_topp_vmem_kernel():
+        init_logger(__name__).warning(
+            "TPU_SAMPLER_BONUS_VMEM_KERNEL requires TPU_SAMPLER_TOPP_VMEM_KERNEL=1 "
+            "and TPU_SAMPLER_TOPP_BF16_COARSE=1 on TPU v7x; keeping XLA bonus sampler."
+        )
+        return False
+    if _bonus_vmem_op is not None:
+        return _bonus_vmem_vocab == vocab
+    import jax
+    from torch_tpu._internal import pallas
+
+    from vllm_torchtpu.kernels import bonus_vmem, topp_vmem
+
+    if topp_vmem.one_row_tiles(vocab) is None:
+        init_logger(__name__).info(
+            "TPU_SAMPLER_BONUS_VMEM_KERNEL: no served top-p order for vocab %d; "
+            "the bonus rows keep the XLA sampler.",
+            vocab,
+        )
+        return False
+
+    def fn(slab: jax.Array, fscal: jax.Array, iscal: jax.Array) -> jax.Array:
+        return bonus_vmem.bonus_sample(slab, fscal, iscal, vocab=vocab)
+
+    op = pallas.jax_op("pallas::bonus_vmem_sample", fn)
+    op.register_fake(
+        lambda slab, fscal, iscal: slab.new_empty(slab.shape[:1], dtype=torch.int32)
+    )
+    _bonus_vmem_op, _bonus_vmem_vocab = op, vocab
+    init_logger(__name__).info(
+        "TPU_SAMPLER_BONUS_VMEM_KERNEL: keyed bonus sample in one Pallas call "
+        "(vocab %d).",
+        vocab,
+    )
+    return True
+
+
+def _bonus_vmem_applies(
+    logits: torch.Tensor,
+    temperatures: torch.Tensor,
+    topk_candidates: int,
+    apply_topk_topp: bool,
+    apply_top_k: bool,
+) -> bool:
+    """The armed op on bf16 TPU rows with bf16 temperatures, top-p enabled and
+    no top-k, and a row count whose top-p search `bonus_vmem` keeps in the
+    served order (the vmem search's: not with TPU_SAMPLER_TOPP_CANDIDATES,
+    which `topp_mask` would take first)."""
+    if _bonus_vmem_op is None:
+        return False
+    from vllm_torchtpu.kernels import bonus_vmem
+    from vllm_torchtpu.layers.adapter.sample import top_k_top_p
+
+    if top_k_top_p._topp_threshold_op is not None:
+        return False
+
+    return (
+        logits.device.type == "tpu"
+        and logits.dim() == 2
+        and logits.dtype == torch.bfloat16
+        and temperatures.dtype == torch.bfloat16
+        and logits.shape[-1] == _bonus_vmem_vocab
+        and topk_candidates == 0
+        and apply_topk_topp
+        and not apply_top_k
+        and bonus_vmem.order_known(logits.shape[0], logits.shape[-1])
+    )
+
+
+def sample_bonus_vmem(
+    logits: torch.Tensor,
+    temperatures: torch.Tensor,
+    keys: torch.Tensor,
+    top_p: torch.Tensor,
+) -> torch.Tensor:
+    """`sample_bonus` with ``keyed_uniform(keys, vocab)`` (top-p, no top-k)
+    through `bonus_vmem.bonus_sample`: the token per row ``[rows, 1]``. The ops
+    up to the softmax's reductions are `sample_bonus`'s and torch.softmax's."""
+    from vllm_torchtpu.kernels import bonus_vmem
+
+    sampling_eps = 1e-5  # tpu_runner.SAMPLING_EPS
+    is_greedy = temperatures <= sampling_eps
+    safe_temperatures = torch.where(temperatures == 0.0, 1.0, temperatures)
+    scaled_logits = logits / safe_temperatures
+    row_max = scaled_logits.amax(dim=-1, keepdim=True).to(torch.float32)
+    exp_sum = torch.exp(scaled_logits.to(torch.float32) - row_max).sum(
+        dim=-1, keepdim=True
+    )
+    inv_sum = torch.ones_like(exp_sum) / exp_sum
+    rows, vocab = logits.shape
+    tiles = vocab // bonus_vmem.LANES
+    slab = torch.nn.functional.pad(
+        logits.reshape(rows, tiles, bonus_vmem.LANES),
+        (0, 0, 0, bonus_vmem.slab_rows(vocab) - tiles),
+    )
+    fscal = torch.cat(
+        [
+            safe_temperatures.to(torch.float32),
+            top_p.to(torch.float32),
+            row_max,
+            inv_sum,
+        ],
+        dim=1,
+    )
+    apply_top_p = top_p < 1.0
+    iscal = torch.cat(
+        [keys.view(rows, 1), is_greedy.to(torch.int32), apply_top_p.to(torch.int32)],
+        dim=1,
+    )
+    assert _bonus_vmem_op is not None
+    return _bonus_vmem_op(slab, fscal, iscal).view(rows, 1).to(torch.int64)
+
+
 def _random_rejection_sample_keyed_impl(
     draft_token_ids: torch.Tensor,
     target_logits: torch.Tensor,
@@ -2438,20 +2570,30 @@ def _random_rejection_sample_keyed_impl(
             _rank_rows(x, row_split_rank, per_rank) for x in bonus_params
         )
         bonus_row0 = row_split_rank * per_rank
-    bonus_u = keyed_uniform(
-        stream_keys(rng_counter, bonus_logits.shape[0], STREAM_BONUS, bonus_row0),
-        bonus_logits.shape[-1],
+    bonus_keys = stream_keys(
+        rng_counter, bonus_logits.shape[0], STREAM_BONUS, bonus_row0
     )
-    bonus_sampled = sample_bonus(
-        bonus_logits,
-        bonus_params[0],
-        bonus_u,
-        bonus_params[1],
-        bonus_params[2],
-        topk_candidates,
-        apply_topk_topp,
-        apply_top_k,
-    ).view(-1)
+    if _bonus_vmem_applies(
+        bonus_logits, bonus_params[0], topk_candidates, apply_topk_topp, apply_top_k
+    ):
+        bonus_sampled = sample_bonus_vmem(
+            bonus_logits,
+            bonus_params[0],
+            bonus_keys,
+            bonus_params[2],
+        ).view(-1)
+    else:
+        bonus_u = keyed_uniform(bonus_keys, bonus_logits.shape[-1])
+        bonus_sampled = sample_bonus(
+            bonus_logits,
+            bonus_params[0],
+            bonus_u,
+            bonus_params[1],
+            bonus_params[2],
+            topk_candidates,
+            apply_topk_topp,
+            apply_top_k,
+        ).view(-1)
     accept_u = keyed_row_uniform(stream_keys(rng_counter, num_rows, STREAM_ACCEPT))
     recover_keys = stream_keys(rng_counter, num_rows, STREAM_RECOVER)
     row_temperatures, row_top_k, row_top_p = _segment_take(

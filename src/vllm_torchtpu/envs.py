@@ -467,6 +467,9 @@ if TYPE_CHECKING:
     TPU_SAMPLER_TOPP_SEARCH_PROBES: int = 0
     TPU_SAMPLER_TOPP_ROW_CHUNK: int = 0
     TPU_SAMPLER_TOPP_LOGIT_SEARCH: bool = False
+    TPU_SAMPLER_TOPP_BF16_COARSE: bool = False
+    TPU_SAMPLER_TOPP_VMEM_KERNEL: bool = False
+    TPU_SAMPLER_BONUS_VMEM_KERNEL: bool = False
     TPU_LM_HEAD_E4M3: bool = False
     TPU_LM_HEAD_E4M3_SPLIT_MAX_ROWS: int = 0
     TPU_LM_HEAD_E4M3_DUMP: int = 0
@@ -3509,6 +3512,24 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # TPU_SAMPLER_TOPP_ROW_CHUNK's row blocks keep the bisection.
     "TPU_SAMPLER_TOPP_LOGIT_SEARCH": env_bool(
         "TPU_SAMPLER_TOPP_LOGIT_SEARCH", default=False
+    ),
+    # With bfloat16 logits / probabilities: topk_mask and topp_mask skip the
+    # 16 low float32 mantissa bits where the predicate is constant (17
+    # predicate calls instead of 32). Bit-identical threshold.
+    "TPU_SAMPLER_TOPP_BF16_COARSE": env_bool(
+        "TPU_SAMPLER_TOPP_BF16_COARSE", default=False
+    ),
+    # With TPU_SAMPLER_TOPP_BF16_COARSE: run topp_mask's 17-step bf16
+    # threshold search in one VMEM Pallas call (kernels/topp_vmem.py),
+    # preserving TPU v7x XLA's reduce order (bit-identical threshold).
+    "TPU_SAMPLER_TOPP_VMEM_KERNEL": env_bool(
+        "TPU_SAMPLER_TOPP_VMEM_KERNEL", default=False
+    ),
+    # With TPU_SAMPLER_TOPP_VMEM_KERNEL: run keyed bonus row sampling (1-2
+    # rows, no top-k, bf16) in one VMEM Pallas call matching topp_vmem's exact
+    # TPU v7x XLA reduce order (kernels/bonus_vmem.py).
+    "TPU_SAMPLER_BONUS_VMEM_KERNEL": env_bool(
+        "TPU_SAMPLER_BONUS_VMEM_KERNEL", default=False
     ),
     # Store the LM head (shared with the draft) as e4m3 with a per-row scale,
     # halving the bytes every logits call reads (`layers.adapter.lm_head_e4m3`).
