@@ -282,10 +282,7 @@ from vllm_torchtpu.spec_decode.dflash2_architectures import (
 )
 from vllm_torchtpu.spec_decode.dspark import DSparkProposer, sampling_drafter
 from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
-from vllm_torchtpu.spec_decode.proposer_registry import (
-    build_dflash_proposer,
-    build_draft_proposer,
-)
+from vllm_torchtpu.spec_decode.proposer_registry import build_draft_proposer
 from vllm_torchtpu.spec_decode.utils import (
     DraftChunkInputs,
     fit_rows,
@@ -1757,11 +1754,7 @@ class TPUModelRunner(GPUModelRunner):
             elif self.speculative_config.method == "dflash":
                 draft_cfg = self.speculative_config.draft_model_config
                 archs = draft_cfg.architectures if draft_cfg is not None else None
-                # A model directory may supply its own proposer for its draft
-                # architecture, as for EAGLE/MTP below.
-                self.drafter = build_dflash_proposer(
-                    self, self.vllm_config, _dflash_proposer_cls(archs)
-                )
+                self.drafter = _dflash_proposer_cls(archs)(self, self.vllm_config)
             elif self.speculative_config.method == "dspark":
                 self.drafter = DSparkProposer(self, self.vllm_config)
             elif self.speculative_config.use_eagle():

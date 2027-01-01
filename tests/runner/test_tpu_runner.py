@@ -95,7 +95,6 @@ from vllm_torchtpu.runner.tpu_runner_async_output import (
 )
 from vllm_torchtpu.runner.vllm_v1.spec_decode.ngram_proposer import NgramProposer
 from vllm_torchtpu.runner.vllm_v1.worker.gpu_model_runner import GPUModelRunner
-from vllm_torchtpu.spec_decode import proposer_registry
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.dflash2 import DFlash2Proposer
 from vllm_torchtpu.spec_decode.dspark import DSparkProposer
@@ -1177,9 +1176,6 @@ def test_dflash_proposer_cls_rejects_unsupported_and_mixed_dflash2(archs):
 
 
 def test_init_speculative_decoding_dispatches_dflash_and_dspark(monkeypatch):
-    # The shared proposers only: a model directory's register() may have
-    # added factories in this process.
-    monkeypatch.setattr(proposer_registry, "_FACTORIES", {})
     monkeypatch.setattr(tpu_runner, "RejectionSampler", MagicMock())
     dflash_cls = MagicMock()
     dflash2_cls = MagicMock()
