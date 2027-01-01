@@ -71,3 +71,46 @@ def test_dispatch_off_by_default(monkeypatch):
     assert envs.TPU_SAMPLER_TOP_P_KERNEL is False
     assert top_p_sample.arm() is False
     assert not top_p_sample.applies(torch.zeros(2, 256))
+
+
+@pytest.mark.parametrize("rows", [3, 8])
+def test_looped_full_verify_matches_straight_line(rows):
+    """The served full-verify variant (keyed, logit search, gathered p(draft))
+    runs `_looped_kernel` from `_LOOP_MIN_ROWS` rows; each row must match the
+    same row through the straight-line kernel (one-row calls). The slab's
+    last vreg block is partial (G = 131) and the rows cover greedy, no top-p,
+    a padding row, draft -1 and a draft in the last rows. Interpret mode's
+    CPU sums may associate differently from Mosaic's, so p(draft) is compared
+    to 1e-6; the bitwise equality is a TPU property (checked on tpu7x)."""
+    rng = np.random.default_rng(rows)
+    groups = 131
+    logits = (rng.standard_normal((rows, groups, 128)) * 3).astype(np.float32)
+    logits[0, groups - 1, 5] = logits[0].max() + 5
+    keys = rng.integers(-(2**31), 2**31 - 1, rows).astype(np.int32)
+    temps = np.array([0.0, 1.0, 0.7, 1.0, 1.3, 1.0, 0.9, 1.0][:rows], np.float32)
+    top_p = np.array([0.95, 1.0, 0.9, kernel.PAD_TOP_P, 0.8, 0.95, 0.5, 0.99][:rows])
+    draft = rng.integers(0, groups * 128, rows).astype(np.int32)
+    draft[1] = -1
+    draft[-1] = groups * 128 - 3
+    params = np.stack([temps, top_p.astype(np.float32)])
+
+    def run(lo, hi):
+        out = kernel.top_p_rows(
+            jnp.asarray(logits[lo:hi]).astype(jnp.bfloat16),
+            jnp.asarray(keys[lo:hi]),
+            jnp.asarray(params[:, lo:hi]),
+            jnp.asarray(draft[lo:hi]),
+            interpret=True,
+            skip_pad=True,
+            full=True,
+            logit_search=True,
+            gather_draft=True,
+        )
+        return np.asarray(out)[: hi - lo, :3]
+
+    looped = run(0, rows)
+    single = np.concatenate([run(r, r + 1) for r in range(rows)])
+    np.testing.assert_array_equal(looped[:, :2], single[:, :2])
+    np.testing.assert_allclose(
+        looped[:, 2].view(np.float32), single[:, 2].view(np.float32), rtol=1e-6
+    )
