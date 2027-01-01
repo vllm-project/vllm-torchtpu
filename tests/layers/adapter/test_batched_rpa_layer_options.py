@@ -449,18 +449,22 @@ def test_a_head_size_64_layer_binds_neither_option(monkeypatch):
     "additional_config, layout, kv_cache_dtype",
     [
         ({SKIP: True}, "LBNHC", "bfloat16"),
+        ({TUNED: True}, "LBHNC", "fp8"),
         ({TUNED: True, SKIP: True}, "LBHNC", "fp8"),
     ],
-    ids=["skip-nhd-bf16", "both-hnd-fp8"],
+    ids=["skip-nhd-bf16", "tuned-hnd-fp8", "both-hnd-fp8"],
 )
 @pytest.mark.parametrize("hd64_first", [True, False], ids=["hd64-first", "hd64-last"])
 def test_layers_of_both_head_sizes_get_their_own_options_from_one_registry(
     monkeypatch, additional_config, layout, kv_cache_dtype, hd64_first
 ):
     """Layers of every head size share the kernel registry. A head-size-64
-    layer binds neither option and a layer of another head size binds
-    both, so with an otherwise equal key they get two ops, whichever is
-    built first; two layers of one head size still share one op."""
+    layer binds neither option and a layer of another head size binds the
+    ones it requests, so with an otherwise equal key they get two ops,
+    whichever is built first; two layers of one head size still share one
+    op. Each option is also requested on its own, so that the other one
+    cannot tell the two keys apart: a key that held either option as the
+    layer requested it would give both layers one op."""
     captured = []
 
     class FakeOp:
@@ -504,7 +508,7 @@ def test_layers_of_both_head_sizes_get_their_own_options_from_one_registry(
     bound = dict(zip(layers, captured, strict=True))
     assert "tuned_tiles" not in bound[64] and "skip_empty_mixed" not in bound[64]
     assert bound[256]["tuned_tiles"] is (TUNED in additional_config)
-    assert bound[256]["skip_empty_mixed"] is True
+    assert bound[256]["skip_empty_mixed"] is (SKIP in additional_config)
 
 
 def test_dcp_kernels_take_the_tuned_tiles(monkeypatch):
