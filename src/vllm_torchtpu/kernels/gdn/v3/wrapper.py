@@ -101,12 +101,18 @@ def inner_kernel(
         assert qkv_rows_scratch_ref is not None and a_rows_scratch_ref is not None
         assert num_row_groups is not None
         _, offset = memory_ref.row_window(metadata_ref, p_id, num_row_groups, cfg)
-        qkv_slot_ref = vmem_ldst.rows_to_compact(
-            qkv_slot_ref, qkv_rows_scratch_ref, offset, cfg.chunk_size
-        )
-        a_slot_ref = vmem_ldst.rows_to_compact(
-            a_slot_ref, a_rows_scratch_ref, offset, cfg.chunk_size
-        )
+        if cfg.rows_in_columns:
+            columns_first_row = vmem_ldst.rows_to_columns(
+                qkv_slot_ref, qkv_rows_scratch_ref, offset
+            )
+            vmem_ldst.rows_to_columns(a_slot_ref, a_rows_scratch_ref, offset)
+        else:
+            qkv_slot_ref = vmem_ldst.rows_to_compact(
+                qkv_slot_ref, qkv_rows_scratch_ref, offset, cfg.chunk_size
+            )
+            a_slot_ref = vmem_ldst.rows_to_compact(
+                a_slot_ref, a_rows_scratch_ref, offset, cfg.chunk_size
+            )
 
     # Prepare states.
     real_sizes, prev_conv, prev_recurrent = vmem_ldst.load_and_select_states(
@@ -119,32 +125,45 @@ def inner_kernel(
         cfg=cfg,
     )
 
-    # Step 1: Conv1D.
-    # NOTE: Conv1D requires performing sliding window where inputs are slided
-    # across rows. If typical 2D layout was used, multiple rows are stored in a
-    # single register which necessitate costly shuffling for every sliding.
-    # Therefore, it is extremely important to leverage compact layout that
-    # ensures 1 register only stores data from 1 row.
-    qkv_in_compact = qkv_slot_ref[...].astype(jnp.float32)
-    qkv_in_compact = jnp.concat([prev_conv, qkv_in_compact], axis=1)
-
-    # Prepare conv1d weights.
-    conv_weight = weights_ref.conv.weight[...].astype(jnp.float32)
     conv_bias = None
     if weights_ref.conv.bias is not None:
         conv_bias = weights_ref.conv.bias[...].astype(jnp.float32)
 
-    qkv_out_compact, new_conv_state = compute_conv1d.causal_conv1d(
-        real_sizes=real_sizes,
-        lhs=qkv_in_compact,
-        conv_weight=conv_weight,
-        conv_bias=conv_bias,
-        cfg=cfg,
-        rows_ref=qkv_slot_ref,
-        row_counts=[
-            metadata_ref.p_id_to_r_size[p_id, idx] for idx in range(cfg.seq_tile_size)
-        ],
-    )
+    # Step 1: Conv1D.
+    if cfg.rows_in_columns:
+        # Each head's rows are already a [rows, head_dim] slab (see
+        # `GDNConfig.rows_in_columns`).
+        qkv_out_columns, new_conv_state = compute_conv1d.causal_conv1d_columns(
+            real_size=metadata_ref.p_id_to_r_size[p_id, 0],
+            prev_conv_state=prev_conv[0],
+            columns_ref=qkv_rows_scratch_ref,
+            first_row=columns_first_row,
+            conv_weight_ref=weights_ref.conv.weight,
+            conv_bias=conv_bias,
+            cfg=cfg,
+        )
+    else:
+        # NOTE: Conv1D requires performing sliding window where inputs are
+        # slided across rows. If typical 2D layout was used, multiple rows are
+        # stored in a single register which necessitate costly shuffling for
+        # every sliding. Therefore, it is extremely important to leverage
+        # compact layout that ensures 1 register only stores data from 1 row.
+        qkv_in_compact = qkv_slot_ref[...].astype(jnp.float32)
+        qkv_in_compact = jnp.concat([prev_conv, qkv_in_compact], axis=1)
+
+        conv_weight = weights_ref.conv.weight[...].astype(jnp.float32)
+        qkv_out_compact, new_conv_state = compute_conv1d.causal_conv1d(
+            real_sizes=real_sizes,
+            lhs=qkv_in_compact,
+            conv_weight=conv_weight,
+            conv_bias=conv_bias,
+            cfg=cfg,
+            rows_ref=qkv_slot_ref,
+            row_counts=[
+                metadata_ref.p_id_to_r_size[p_id, idx]
+                for idx in range(cfg.seq_tile_size)
+            ],
+        )
 
     conv_state_out_slot_ref[...] = new_conv_state.astype(conv_state_out_slot_ref.dtype)
     if carry_conv_scratch_ref is not None:
@@ -153,7 +172,10 @@ def inner_kernel(
         carry_conv_scratch_ref[...] = new_conv_state[:, -1]
 
     # Apply activation function.
-    qkv_out_compact = jax.nn.silu(qkv_out_compact)
+    if cfg.rows_in_columns:
+        qkv_out_columns = [jax.nn.silu(column) for column in qkv_out_columns]
+    else:
+        qkv_out_compact = jax.nn.silu(qkv_out_compact)
 
     # Step 2: GDN.
 
@@ -200,15 +222,26 @@ def inner_kernel(
 
     else:
         chunked_fn = compute_kda.chunked_kda if cfg.is_kda else compute_gdn.chunked_gdn
-        q_large, k_large, v_large, b_large, a_large = (
-            vmem_ldst.load_activation_as_large(
-                qkv_vreg=qkv_out_compact,
-                qkv_vmem_ref=qkv_slot_ref,
-                b_vmem_ref=b_slot_ref,
-                a_vmem_ref=a_slot_ref,
-                cfgs=cfg,
+        if cfg.rows_in_columns:
+            q_large, k_large, v_large, b_large, a_large = (
+                vmem_ldst.load_activation_from_columns(
+                    qkv_columns=qkv_out_columns,
+                    b_vmem_ref=b_slot_ref,
+                    a_columns_ref=a_rows_scratch_ref,
+                    first_row=columns_first_row,
+                    cfgs=cfg,
+                )
             )
-        )
+        else:
+            q_large, k_large, v_large, b_large, a_large = (
+                vmem_ldst.load_activation_as_large(
+                    qkv_vreg=qkv_out_compact,
+                    qkv_vmem_ref=qkv_slot_ref,
+                    b_vmem_ref=b_slot_ref,
+                    a_vmem_ref=a_slot_ref,
+                    cfgs=cfg,
+                )
+            )
 
         out, new_recurrent_state = chunked_fn(
             q_large=q_large,

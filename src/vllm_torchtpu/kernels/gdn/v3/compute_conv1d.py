@@ -138,3 +138,59 @@ def causal_conv1d(
         state_list.append(new_conv_state)
 
     return jnp.stack(out_list, axis=1), jnp.stack(state_list, axis=1)
+
+
+def causal_conv1d_columns(
+    real_size: jax.Array,  # scalar
+    prev_conv_state: jax.Array,  # [prev_kernel_size, 1, dim_size]
+    columns_ref: jax.Ref,  # [dim_size // lanes, rows, lanes]
+    first_row: int,
+    conv_weight_ref: jax.Ref,  # [kernel_size, 1, dim_size]
+    conv_bias: jax.Array | None,  # [dim_size]
+    cfg: config.GDNConfig,
+) -> tuple[list[jax.Array], jax.Array]:
+    """`causal_conv1d` of one sequence tile laid out in columns.
+
+    Column c of tile row r is columns_ref[c, first_row + r]
+    (`vmem_ldst.rows_to_columns`). The state rows are stored into the
+    prev_kernel_size rows just before them, so each tap is one load at a
+    sublane offset, and a checkpoint is one strided load across the columns.
+
+    Returns:
+        The output as [chunk_size, lanes] columns, and the conv states as
+        [1, window_size, prev_kernel_size, 1, dim_size].
+    """
+    num_cols, num_rows, lanes = columns_ref.shape
+    prev = cfg.prev_kernel_size
+    assert first_row >= prev, "the state rows must fit in the row-group headroom"
+    assert num_cols * lanes == cfg.dim_size
+    flat = columns_ref.reshape(num_cols * num_rows, lanes)
+    for j in range(prev):
+        state_row = prev_conv_state[j].reshape(num_cols, lanes)
+        flat[pl.ds(first_row - prev + j, num_cols, stride=num_rows)] = state_row
+
+    out_list = []
+    for col in range(num_cols):
+        lane_slice = pl.ds(col * lanes, lanes)
+        out = jnp.zeros((cfg.chunk_size, lanes), jnp.float32)
+        for k in range(cfg.kernel_size):
+            lhs_curr = columns_ref[col, pl.ds(first_row - prev + k, cfg.chunk_size)]
+            weight = conv_weight_ref[k, :, lane_slice].astype(jnp.float32)
+            out += lhs_curr * weight
+        if conv_bias is not None:
+            out += conv_bias[col * lanes : (col + 1) * lanes].reshape(1, -1)
+        out_list.append(out)
+
+    # As `causal_conv1d`: checkpoint w ends at token
+    # chunk_size - window_size + w, or at the last real token before it.
+    state_list = []
+    for w_idx in range(cfg.window_size):
+        last_row = 1 + cfg.chunk_size - cfg.window_size + w_idx
+        shorter = (real_size >= 1) & (real_size < last_row)
+        start = first_row - prev + jnp.where(shorter, real_size, last_row)
+        rows = [
+            flat[pl.ds(start + j, num_cols, stride=num_rows)].reshape(1, -1)
+            for j in range(prev)
+        ]
+        state_list.append(jnp.stack(rows))
+    return out_list, jnp.stack(state_list)[None]

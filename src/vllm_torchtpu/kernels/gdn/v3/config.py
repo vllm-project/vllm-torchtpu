@@ -95,9 +95,9 @@ class GDNConfig:
     # PER_SEQ only. When set, qkv and a arrive as the caller's [rows, cols]
     # activations in this dtype, grouped [rows // P, P, cols] by their
     # (8, 128) tile (P = `rows_per_group`): each tile copies the aligned
-    # groups holding its rows and lays them out one row per vreg row itself
-    # (`vmem_ldst.rows_to_compact`), so no [rows, 1, cols] relayout copy runs
-    # before the kernel. None reads [rows, 1, cols] operands.
+    # groups holding its rows and lays them out itself (`rows_in_columns`),
+    # so no [rows, 1, cols] relayout copy runs before the kernel. None reads
+    # [rows, 1, cols] operands.
     rows_dtype: jnp.dtype | None = None
 
     @property
@@ -140,6 +140,18 @@ class GDNConfig:
     def row_window_groups(self, num_groups: int) -> int:
         """Row groups a tile copies: its rows at any alignment, within the array."""
         return min(pl.cdiv(self.chunk_size, self.rows_per_group) + 1, num_groups)
+
+    @property
+    def rows_in_columns(self) -> bool:
+        """Whether the `rows_dtype` window is laid out as [cols // 128, rows, 128]
+        slabs (`vmem_ldst.rows_to_columns`) rather than one row per vreg row
+        (`vmem_ldst.rows_to_compact`).
+
+        In the slabs each head's rows already sit in the chunked solve's
+        [rows, head_dim] layout, and the conv's row shifts are loads at a
+        sublane offset. The token-recurrent scan reads the compact layout.
+        """
+        return self.rows_dtype is not None and not self.use_recurrent
 
     @property
     def seq_tile_size(self) -> int:
@@ -345,14 +357,21 @@ class GDNConfig:
         if self.rows_dtype is not None:
             assert self.mode == GDNMode.PER_SEQ
             # A row group of headroom before the tile's rows and two after,
-            # where the window's other rows land (`vmem_ldst.rows_to_compact`).
-            rows = self.chunk_size + 3 * self.rows_per_group
+            # where the window's other rows land (`vmem_ldst.rows_to_compact`,
+            # `vmem_ldst.rows_to_columns`), in whole row groups so the column
+            # slabs are contiguous (`compute_conv1d.causal_conv1d_columns`
+            # reads across them).
+            rows_per_group = self.rows_per_group
+            rows = (pl.cdiv(self.chunk_size, rows_per_group) + 3) * rows_per_group
+            if self.rows_in_columns:
+                num_lanes = pltpu.get_tpu_info().num_lanes
+                qkv_shape = (self.dim_size // num_lanes, rows, num_lanes)
+                a_shape = (self.aligned_gate_dim // num_lanes, rows, num_lanes)
+            else:
+                qkv_shape = (1, rows, 1, self.dim_size)
+                a_shape = (1, rows, 1, self.aligned_gate_dim)
             scratch.update(
-                qkv_rows_scratch_ref=pltpu.VMEM(
-                    (1, rows, 1, self.dim_size), jnp.float32
-                ),
-                a_rows_scratch_ref=pltpu.VMEM(
-                    (1, rows, 1, self.aligned_gate_dim), jnp.float32
-                ),
+                qkv_rows_scratch_ref=pltpu.VMEM(qkv_shape, jnp.float32),
+                a_rows_scratch_ref=pltpu.VMEM(a_shape, jnp.float32),
             )
         return scratch

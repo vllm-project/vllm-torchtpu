@@ -289,9 +289,10 @@ class RowWindowRef(BaseBufferedRef):
 
     The source is [rows // P, P, cols] (`GDNConfig.rows_dtype`); a DMA can
     only start on a whole (8, 128) tile, so the window holds the groups that
-    cover the tile's rows at any alignment, and `vmem_ldst.rows_to_compact`
-    picks the rows out. A source wider than the window gives its first
-    columns (`fused_conv1d_gdn`'s `qkv`).
+    cover the tile's rows at any alignment, and `vmem_ldst.rows_to_columns`
+    (`vmem_ldst.rows_to_compact` for the token-recurrent scan) picks the rows
+    out. A source wider than the window gives its first columns
+    (`fused_conv1d_gdn`'s `qkv`).
     """
 
     def copy_in(self, src_ref: jax.Ref, grid_indices: tuple[int | jax.Array]):

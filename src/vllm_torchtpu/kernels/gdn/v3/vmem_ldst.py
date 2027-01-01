@@ -132,6 +132,47 @@ def rows_to_compact(
     return compact_ref.at[:, pl.ds(rows_per_group, num_rows)]
 
 
+def rows_to_columns(
+    window_ref: jax.Ref,  # [1, groups, P, cols]
+    columns_ref: jax.Ref,  # [cols // lanes, rows, lanes] f32 scratch
+    offset: jax.Array,
+) -> int:
+    """Lay a row window out as one [rows, lanes] slab per 128-lane column.
+
+    Window row w of column c lands at columns_ref[c, P + w - offset], so the
+    tile's first row (window row `offset`) is slab row P. Each row group
+    lands with plain stores at a sublane offset. A group wholly before the
+    tile's first row lands at row 0 instead, in the headroom: the tile reads
+    nothing below row P that later stores (the later groups and
+    `compute_conv1d.causal_conv1d_columns`'s state rows) do not overwrite.
+
+    Returns:
+        P, the slab row of the tile's first row.
+    """
+    _, groups, rows_per_group, cols = window_ref.shape
+    lanes = pltpu.get_tpu_info().num_lanes
+    for group in range(groups):
+        first = jnp.maximum(rows_per_group + group * rows_per_group - offset, 0)
+        rows = window_ref[0, group].astype(columns_ref.dtype)
+        for col in range(cols // lanes):
+            columns_ref[col, pl.ds(first, rows_per_group)] = rows[
+                :, col * lanes : (col + 1) * lanes
+            ]
+    return rows_per_group
+
+
+def _heads_from_columns(
+    columns: list[jax.Array], num_heads: int, head_dim: int, first_col: int = 0
+) -> jax.Array:
+    """[num_heads, rows, head_dim] from [rows, lanes] columns, lanes-wide each."""
+    lanes_per_head = head_dim // pltpu.get_tpu_info().num_lanes
+    heads = []
+    for head in range(num_heads):
+        start = first_col + head * lanes_per_head
+        heads.append(jnp.concat(columns[start : start + lanes_per_head], axis=-1))
+    return jnp.stack(heads, axis=0)
+
+
 def load_and_select_states(
     metadata_ref: memory_ref.MetadataRef,
     p_id: jax.Array,
@@ -292,3 +333,35 @@ def load_activation_as_large(
         a_large = jnp.expand_dims(load_compact_to_large(a_vmem_ref), axis=1)
 
     return q_large, k_large, v_large, b_large, a_large
+
+
+def load_activation_from_columns(
+    qkv_columns: list[jax.Array],
+    b_vmem_ref: jax.Ref,
+    a_columns_ref: jax.Ref,
+    first_row: int,
+    cfgs: config.GDNConfig,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """The large layout of `load_activation_as_large`, from [rows, lanes]
+    columns: qkv's computed ones and a's slabs (`rows_to_columns`) from
+    `first_row` on.
+    """
+    # `rows_dtype` (and so this layout) is KDA only: a per-channel gate.
+    assert cfgs.seq_tile_size == 1 and cfgs.is_kda
+    num_lanes = pltpu.get_tpu_info().num_lanes
+    kq_cols = cfgs.num_kq_heads * (cfgs.kq_head_dim // num_lanes)
+
+    q_large = _heads_from_columns(qkv_columns, cfgs.num_kq_heads, cfgs.kq_head_dim)
+    k_large = _heads_from_columns(
+        qkv_columns, cfgs.num_kq_heads, cfgs.kq_head_dim, kq_cols
+    )
+    v_large = _heads_from_columns(
+        qkv_columns, cfgs.num_v_heads, cfgs.v_head_dim, 2 * kq_cols
+    )
+    a_columns = [
+        a_columns_ref[col, pl.ds(first_row, cfgs.chunk_size)]
+        for col in range(a_columns_ref.shape[0])
+    ]
+    b_large = jnp.expand_dims(load_compact_to_large(b_vmem_ref), axis=1)
+    a_large = _heads_from_columns(a_columns, cfgs.num_v_heads, cfgs.kq_head_dim)
+    return q_large[None], k_large[None], v_large[None], b_large, a_large[None]
