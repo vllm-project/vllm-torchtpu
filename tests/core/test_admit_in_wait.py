@@ -534,6 +534,8 @@ class TestAdmitInWait:
         multi_conn._connectors = [orig_conn, offload_conn]
         sched.connector = multi_conn
         assert admit_in_wait.engage_reason(eng) == "OffloadingConnector enabled"
+        multi_conn._connectors = [orig_conn]
+        assert admit_in_wait.engage_reason(eng) is None
         sched.connector = orig_conn
 
         # cache_aware_window != 0 -> refused.
