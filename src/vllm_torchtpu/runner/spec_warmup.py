@@ -299,13 +299,14 @@ def spec_warmup_mixed_plan(
     compiles it. A served step of n requests holds n to max_num_tokens
     tokens, so it can land in any token bucket from the one that holds n.
     The plan adds one step for each such key that the decode steps and the
-    full-budget mixed steps (`P`-token prompts) don't reach: R decoders'
-    verify windows plus n - R prompts that fill the bucket, with the R that
-    needs the fewest prompts. A step without a verify window builds the
-    seed-path program (`_tpu_build_dflash_inputs_seed`) instead, so the
-    single-request sweep and each batch's first prefill don't count. A key
-    that no verify window fits gets a step of prompts alone, unless those
-    steps reach it.
+    full-budget mixed steps (`P`-token prompts) don't reach. The step holds
+    R decoders' verify windows plus n - R prompts of at most `longest`
+    tokens, and takes the most tokens that fit the bucket. The plan picks a
+    verify step first, then the fewest prompts. A step without a verify
+    window builds the seed-path program (`_tpu_build_dflash_inputs_seed`)
+    instead, so the single-request sweep and each batch's first prefill
+    don't count. A key that no verify window fits gets a step of prompts
+    alone, unless those steps reach it.
     """
     # Avoids a top-level import cycle with tpu_runner.py.
     from vllm_torchtpu.runner import tpu_runner
@@ -629,17 +630,11 @@ def warmup_spec_batch(
     if mixed:
         variants = spec_warmup_full_budget_prefills(runner, R, P)
         variants += [list(prefills) for prefills in extra]
-        # Each mixed step is one more verify step of the R decoders, and a
-        # verify step at nct writes positions nct..nct+K. Each step also
-        # commits up to 1 + K tokens to the decoders' token ids, past the P
-        # prompt tokens and the first sampled one.
-        fits = max(
-            0,
-            min(
-                runner.max_model_len - K - (P + n_decode),
-                (runner.max_model_len - P - 1) // (1 + K) - n_decode,
-            ),
-        )
+        # Each mixed step is one more verify step of the R decoders. It
+        # commits up to 1 + K tokens to their token ids, past the P prompt
+        # tokens and the first sampled one. That bound also keeps each verify
+        # window (positions nct..nct+K) below max_model_len.
+        fits = max(0, (runner.max_model_len - P - 1) // (1 + K) - n_decode)
         if len(variants) > fits:
             logger.warning(
                 "spec-decode warmup R=%d: %d of %d mixed steps skipped: "
