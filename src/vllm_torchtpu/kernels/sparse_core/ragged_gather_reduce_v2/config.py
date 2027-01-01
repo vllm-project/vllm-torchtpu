@@ -83,6 +83,11 @@ class Config:
         return self.input_size // self.reduce_group_size
 
     @property
+    def output_rows(self) -> int:
+        """Output groups of the padded input; the throwaway rows follow them."""
+        return self.padded_input_size // self.reduce_group_size
+
+    @property
     def in_dtype_bytes(self) -> int:
         return jax.dtypes.itemsize_bits(self.in_dtype) // 8
 
@@ -107,13 +112,24 @@ class Config:
         return self.padded_input_size // self.num_row_partitions
 
     @property
-    def row_partition_size_padded(self) -> int:
+    def row_partition_capacity(self) -> int:
+        """Most valid rows one partition can get.
+
+        Partitions take equal shares of the valid rows, each cut moved to the
+        next reduce-group start (wrapper._preprocess_scalar_data), so a share
+        can exceed the average by up to a group, and the average is at most
+        ``row_partition_size``.
+        """
+        return self.row_partition_size + self.reduce_group_size
+
+    @property
+    def row_partition_capacity_padded(self) -> int:
         # Pad each partition to a whole number of windows (fixed per-window DMA size).
-        return _align_to(self.row_partition_size, self.window_size)
+        return _align_to(self.row_partition_capacity, self.window_size)
 
     @property
     def max_blocks_per_partition(self) -> int:
-        return pl.cdiv(self.row_partition_size, self.row_chunk_size)
+        return pl.cdiv(self.row_partition_capacity, self.row_chunk_size)
 
     @property
     def max_window(self) -> int:

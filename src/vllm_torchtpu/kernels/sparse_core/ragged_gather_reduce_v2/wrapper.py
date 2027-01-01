@@ -45,7 +45,15 @@ def _preprocess_scalar_data(
     valid_rows_mask: jax.Array,
     cfg: config.Config,
 ) -> tuple[memory_ref.IndexRef, jax.Array]:
-    """Sorts valid source rows to the front of each row partition.
+    """Splits the valid source rows into row partitions of equal size.
+
+    A row partition is one subcore's share of the rows: the kernel ends when
+    the fullest one does. Cutting the input into equal slot ranges gives each
+    the same share only when valid rows spread evenly over the slots; under
+    EP, a rank's valid rows cluster where tokens route to its experts. So the
+    partitions are cut in equal shares of the valid rows instead, each cut
+    moved to the next reduce-group start (a group never spans two partitions,
+    which keeps one writer per output row).
 
     Args:
       indices: Indices for gather.
@@ -53,36 +61,66 @@ def _preprocess_scalar_data(
       cfg: Ragged gather reduce config.
 
     Returns:
-      sorted_by_validity: original row index of each slot after the stable
-        sort, flattened across partitions and padded to ``row_chunk_size``.
+      sorted_by_validity: per partition, the input index of each of its valid
+        rows in input order, padded to ``row_partition_capacity_padded``.
       num_src_rows_per_row_partition: valid row count per partition, padded to
         ``num_simd_lanes`` so the kernel can load it as a single vector.
       mask: per output group, whether the group has any valid source row.
     """
     num_simd_lanes = cfg.sc_info.num_lanes
-    valid_rows_mask_2d = valid_rows_mask.reshape(cfg.num_row_partitions, -1)
+    num_partitions = cfg.num_row_partitions
+    group_size = cfg.reduce_group_size
+    input_size = valid_rows_mask.shape[0]
 
-    # Stable sort of a boolean key is a stable partition: valid rows keep their
-    # relative order and move ahead of the invalid ones.
-    sorted_by_validity = jnp.argsort(
-        ~valid_rows_mask_2d, descending=False, stable=True, axis=-1
+    group_valid = valid_rows_mask.reshape(-1, group_size)
+    rows_per_group = jnp.sum(group_valid, axis=-1, dtype=jnp.int32)
+    # rows_before[g]: valid rows in groups [0, g), for g up to the group count.
+    rows_before = jnp.concatenate(
+        [jnp.zeros((1,), jnp.int32), jnp.cumsum(rows_per_group, dtype=jnp.int32)]
     )
-    sorted_by_validity += (
-        jnp.arange(cfg.num_row_partitions)[:, None] * cfg.row_partition_size
+    total_rows = rows_before[-1]
+    targets = (
+        jnp.arange(num_partitions + 1, dtype=jnp.int32) * total_rows
+    ) // num_partitions
+    # Partition p starts at the first group with at least targets[p] valid
+    # rows ahead of it; partition_rows_before[p] is that count.
+    first_group = jnp.sum(
+        rows_before[None, :-1] < targets[:, None], axis=-1, dtype=jnp.int32
     )
+    partition_rows_before = rows_before[first_group]
 
-    padding = cfg.row_partition_size_padded - cfg.row_partition_size
-    sorted_by_validity = jnp.pad(sorted_by_validity, ((0, 0), (0, padding)))
-    sorted_by_validity = sorted_by_validity.reshape(-1)
+    # Stable partition of all input indices, valid first: the valid rows of
+    # partition p are then compact[partition_rows_before[p]:][:count].
+    position = jnp.arange(input_size, dtype=jnp.int32)
+    position_bits = max(1, (input_size - 1).bit_length())
+    if position_bits < 31:
+        # One sort of (invalid, position) packed in an int32: unique keys, so
+        # an unstable sort orders them as a stable argsort would.
+        packed = jnp.left_shift((~valid_rows_mask).astype(jnp.int32), position_bits)
+        compact = jnp.bitwise_and(
+            jax.lax.sort(packed | position, is_stable=False),
+            (1 << position_bits) - 1,
+        )
+    else:
+        compact = jnp.argsort(~valid_rows_mask, stable=True).astype(jnp.int32)
+    # Each partition's rows laid out at its fixed offset, as the kernel reads
+    # them. Rows past a partition's count are never written out; the clip
+    # keeps their gathered indices in range.
+    capacity = cfg.row_partition_capacity_padded
+    gather_at = (
+        partition_rows_before[:num_partitions, None]
+        + jnp.arange(capacity, dtype=jnp.int32)[None, :]
+    )
+    sorted_by_validity = jnp.take(compact, gather_at.reshape(-1), mode="clip")
 
     num_src_rows_per_row_partition = jnp.pad(
-        jnp.sum(valid_rows_mask_2d, axis=-1).astype(jnp.int32),
-        (0, max(0, num_simd_lanes - cfg.num_row_partitions)),
+        partition_rows_before[1:] - partition_rows_before[:-1],
+        (0, max(0, num_simd_lanes - num_partitions)),
     )
-    mask = jnp.any(valid_rows_mask.reshape(-1, cfg.reduce_group_size), axis=-1)
+    mask = jnp.any(group_valid, axis=-1)
     scalar = memory_ref.IndexRef(
         indices=indices,
-        sorted_by_validity=sorted_by_validity.astype(jnp.int32),
+        sorted_by_validity=sorted_by_validity,
         num_src_rows_per_row_partition=num_src_rows_per_row_partition,
     )
     return scalar, mask
@@ -179,8 +217,8 @@ def ragged_gather_reduce_v2(
     # Simplify topk gather by using fp32 and ensure data is always word aligned.
     topk_weights_f32 = topk_weights.astype(jnp.float32)
 
-    # Pad the input so each row partition holds a whole number of reduce
-    # groups; no group is then split across two physical cores.
+    # Pad the input to whole reduce groups, a multiple of num_row_partitions
+    # of them (row_partition_size and the partition capacity derive from it).
     valid_rows_mask = jnp.pad(
         valid_rows_mask,
         (0, cfg.padded_input_size - cfg.input_size),
@@ -197,12 +235,13 @@ def ragged_gather_reduce_v2(
         subcore_axis_name=cfg.subcore_axis_name,
     )
 
-    # The output gets one extra row: the kernel's garbage scatter destination.
+    # The output gets one extra row per row partition: the kernel's garbage
+    # scatter destinations.
     out = core_map_helper.kernel(
         functools.partial(main_kernel, cfg=cfg),
         out_type=jax.ShapeDtypeStruct(
             (
-                cfg.padded_input_size // reduce_group_size + 1,
+                cfg.output_rows + cfg.num_row_partitions,
                 cfg.aligned_hidden_size,
             ),
             jnp.float32,

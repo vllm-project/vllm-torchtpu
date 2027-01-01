@@ -31,6 +31,9 @@ from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce import (
 from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v2 import (
     config as rgr_v2_config,
 )
+from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v2 import (
+    wrapper as rgr_v2_wrapper,
+)
 from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v2.wrapper import (
     ragged_gather_reduce_v2,
 )
@@ -244,6 +247,49 @@ class ScatterTest(jtu.JaxTestCase):
             np.testing.assert_array_equal(
                 np.asarray(jnp.concatenate(blocks)), np.asarray(whole)
             )
+
+    def test_sc_ragged_gather_reduce_v2_clustered_rows(self):
+        """Valid rows clustered in a few slot ranges, as a rank's EP routes
+        cluster in token ranges: the row partitions get equal shares of the
+        valid rows, whole reduce groups each, and the output is unchanged."""
+        out_size, hidden, rgs = 65536, 4096, 8
+        key = jax.random.key(0)
+        x = jax.random.normal(key, (out_size, hidden), jnp.float32)
+        x = x.astype(jnp.bfloat16)
+        indices = jax.random.permutation(key, out_size)
+        topk_weights = jax.random.normal(key, (out_size,), jnp.bfloat16)
+        # A sixteenth of the input all valid, the rest at one row in sixteen.
+        slot = jnp.arange(out_size)
+        valid_rows_mask = (slot < out_size // 16) | (indices % 16 == 0)
+        cfg = rgr_v2_config.Config(
+            input_size=indices.size,
+            hidden_size=hidden,
+            source_rows=out_size,
+            reduce_group_size=rgs,
+            in_dtype=x.dtype,
+            core_axis_name="core",
+            subcore_axis_name="subcore",
+            tpu_info=pltpu.get_tpu_info(),
+        )
+        if get_sparse_core_info(cfg.tpu_info) is None:
+            self.skipTest("no SparseCore on this TPU")
+        self.assertFalse(cfg.should_fallback)
+        scalar, _ = rgr_v2_wrapper._preprocess_scalar_data(
+            indices, valid_rows_mask, cfg
+        )
+        counts = np.asarray(scalar.num_src_rows_per_row_partition)
+        counts = counts[: cfg.num_row_partitions]
+        self.assertEqual(counts.sum(), int(valid_rows_mask.sum()))
+        self.assertLessEqual(counts.max() - counts.min(), 2 * rgs)
+        rows = np.asarray(scalar.sorted_by_validity).reshape(cfg.num_row_partitions, -1)
+        taken = np.concatenate([rows[p, :c] for p, c in enumerate(counts)])
+        np.testing.assert_array_equal(taken, np.flatnonzero(valid_rows_mask))
+
+        desired = reference_ragged_gather_reduce(
+            x, indices, topk_weights, valid_rows_mask, rgs
+        )
+        actual = ragged_gather_reduce_v2(x, indices, topk_weights, valid_rows_mask, rgs)
+        np.testing.assert_allclose(actual, desired, atol=1e-2, rtol=1e-2)
 
     def test_sc_ragged_gather_reduce_v2_multiwindow(self):
         """v2 is correct when the input spans multiple resident sort-permutation

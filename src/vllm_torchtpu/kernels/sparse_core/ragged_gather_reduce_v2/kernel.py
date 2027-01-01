@@ -75,7 +75,7 @@ def _window_kernel(
     recv_sem = refs.scratch.sem.at[0]
     window_words = cfg.window_size
     window_start = (
-        row_partition_id * cfg.row_partition_size_padded + window_id * window_words
+        row_partition_id * cfg.row_partition_capacity_padded + window_id * window_words
     )
     window_block_base = window_id * cfg.max_window
 
@@ -113,6 +113,7 @@ def _window_kernel(
             _row_kernel,
             cfg=cfg,
             refs=refs,
+            row_partition_id=row_partition_id,
             num_rows_current_row_partition=num_rows_current_row_partition,
             col_start=col_start,
             window_block_base=window_block_base,
@@ -187,6 +188,7 @@ def _row_kernel(
     topk_weights_refs: tuple[jax.Ref, ...],
     *,
     refs: memory_ref.KernelRefs,
+    row_partition_id: jax.Array,
     num_rows_current_row_partition: jax.Array,
     col_start: jax.Array,
     window_block_base: jax.Array,
@@ -286,8 +288,10 @@ def _row_kernel(
 
     # Per source row, the (VMEM source row, HBM destination row) of its
     # scatter. Rows whose group is not yet fully reduced in this sub-chunk,
-    # and padding rows, are routed to a throwaway row.
-    garbage_dst = refs.data.out.shape[0] - 1
+    # and padding rows, are routed to a throwaway row, one per row partition:
+    # with balanced partitions every subcore reaches its padded last block at
+    # once, and their scatters into one shared row serialize.
+    garbage_dst = cfg.output_rows + row_partition_id
     dma_src_rows = []
     dma_dst_rows = []
     for s in range(cfg.num_row_subchunks):
