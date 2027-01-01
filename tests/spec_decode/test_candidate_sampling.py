@@ -1715,7 +1715,7 @@ def test_sample_verify_chunk_forwards_its_draws_and_sampling_params(
     recover_u = torch.rand((rows, kc), generator=ref)
     seed = (torch.rand(2, generator=ref) * (1 << 24)).to(torch.int32)
     # The padding request: temperature 0, top_k 0, top_p 1.
-    temps = torch.tensor([[0.5], [0.0], [1.5], [0.0]], dtype=torch.bfloat16)
+    temps = torch.tensor([[0.5], [0.0], [1.5], [0.0]], dtype=torch.float32)
     top_k = torch.tensor([[3], [0], [7], [0]], dtype=torch.int32)
     top_p = torch.tensor([[0.75], [1.0], [0.5], [1.0]])
     temps, top_k, top_p = temps[:num_bonus], top_k[:num_bonus], top_p[:num_bonus]
@@ -1723,7 +1723,7 @@ def test_sample_verify_chunk_forwards_its_draws_and_sampling_params(
     slots = [0, 0, 1, 1, 2, 2, num_bonus - 1, num_bonus - 1]
     slot_temps = torch.tensor(
         [[0.5], [0.5], [0.0], [0.0], [1.5], [1.5], [0.0], [0.0]],
-        dtype=torch.bfloat16,
+        dtype=torch.float32,
     )
     expected = (
         md.draft_token_ids,
@@ -1897,7 +1897,7 @@ def test_padding_rows_take_pad_temperature(monkeypatch):
     )
     # Padding rows take temperature 0; an unset top_k (the vocabulary size)
     # stays 0.
-    assert temps.dtype == torch.bfloat16 and temps.shape == (4, 1)
+    assert temps.dtype == torch.float32 and temps.shape == (4, 1)
     assert temps.view(-1).tolist()[1:] == [0.0, 0.0, 0.0]
     assert top_k.view(-1).tolist() == [20, 0, 0, 0]
     assert top_p.view(-1).tolist()[2:] == [1.0, 1.0]

@@ -390,7 +390,7 @@ def test_spec_verify_chunk_skips_fused_verify_for_probabilistic_drafter(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """With ``tpu_verify_fused=True``, a probabilistic DSpark drafter skips
-    ``_sample_spec_verify_fused`` and uses the separate path that gathers
+    ``_sample_spec_verify_chunk_fused`` and uses the separate path that gathers
     ``draft_probs``; a non-probabilistic drafter still takes the fused path."""
     from vllm_torchtpu.additional_config_flags import VERIFY_FUSED_KEY
 
@@ -421,7 +421,7 @@ def test_spec_verify_chunk_skips_fused_verify_for_probabilistic_drafter(
         sampler = runner.rejection_sampler
         runner.rejection_sampler = MagicMock(side_effect=lambda **kw: sampler(**kw))
         runner.rejection_sampler.synthetic_mode = False
-        runner._sample_spec_verify_fused = MagicMock(
+        runner._sample_spec_verify_chunk_fused = MagicMock(
             return_value=torch.tensor([[99, 98], [97, 96]], dtype=torch.int32)
         )
         drafter = object.__new__(DSparkProposer)
@@ -443,7 +443,7 @@ def test_spec_verify_chunk_skips_fused_verify_for_probabilistic_drafter(
         2,
         all_greedy=False,
     )
-    prob_runner._sample_spec_verify_fused.assert_not_called()
+    prob_runner._sample_spec_verify_chunk_fused.assert_not_called()
     prob_runner.drafter.gather_draft_probs.assert_called_once()
     assert prob_runner.rejection_sampler.call_args.kwargs["draft_probs"] is not None
     warn.assert_called_once()
@@ -463,7 +463,7 @@ def test_spec_verify_chunk_skips_fused_verify_for_probabilistic_drafter(
         2,
         all_greedy=False,
     )
-    off_runner._sample_spec_verify_fused.assert_not_called()
+    off_runner._sample_spec_verify_chunk_fused.assert_not_called()
     assert not tpu_runner._verify_fused_enabled(
         SimpleNamespace(additional_config={VERIFY_FUSED_KEY: False}),
         prob_runner.drafter,
@@ -481,7 +481,7 @@ def test_spec_verify_chunk_skips_fused_verify_for_probabilistic_drafter(
         2,
         all_greedy=False,
     )
-    det_runner._sample_spec_verify_fused.assert_called_once()
+    det_runner._sample_spec_verify_chunk_fused.assert_called_once()
     det_runner.drafter.gather_draft_probs.assert_not_called()
     warn.assert_not_called()
     assert out.tolist() == [[99, 98], [97, 96]]

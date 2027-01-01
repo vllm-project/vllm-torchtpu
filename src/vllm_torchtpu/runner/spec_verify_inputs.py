@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """The runner's non-greedy spec-verify inputs, shared by
-`TPUModelRunner._sample_spec_verify_fused` / `_precompile_verify_fused`
+`TPUModelRunner._sample_spec_verify_chunk_fused` / `_precompile_spec_verify_fused`
 (when `tpu_verify_fused` is enabled) and a model's
 `ModelHooks.sample_verify_chunk`.
 

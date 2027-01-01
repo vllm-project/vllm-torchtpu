@@ -6404,7 +6404,7 @@ class TPUModelRunner(GPUModelRunner):
             and not processors
             and _verify_fused_enabled(self.vllm_config, self.drafter)
         ):
-            return self._sample_spec_verify_fused(verify_chunk)
+            return self._sample_spec_verify_chunk_fused(verify_chunk)
         else:
             min_toks = min_toks or {}
             min_tokens_rows = None
@@ -6542,7 +6542,7 @@ class TPUModelRunner(GPUModelRunner):
             req_ids, md.draft_lengths_cpu, md.segment_ids, md.group_indices
         )
 
-    def _sample_spec_verify_fused(self, chunk: VerifyChunk) -> torch.Tensor:
+    def _sample_spec_verify_chunk_fused(self, chunk: VerifyChunk) -> torch.Tensor:
         """`_sample_spec_verify_chunk`'s non-greedy branch as one program."""
         vi = spec_verify_inputs.verify_inputs(self, chunk)
         assert vi is not None
@@ -9344,7 +9344,7 @@ class TPUModelRunner(GPUModelRunner):
                     )
                     synchronize_tensors(out)
                 if warm_verify_fused:
-                    self._precompile_verify_fused(num_tokens, num_reqs)
+                    self._precompile_spec_verify_fused(num_tokens, num_reqs)
                 logger.info(
                     "  -- padded_logits_length: %d, num_seqs: %d",
                     num_tokens,
@@ -9409,7 +9409,7 @@ class TPUModelRunner(GPUModelRunner):
                     num_reqs,
                 )
 
-    def _precompile_verify_fused(self, num_tokens: int, num_reqs: int) -> None:
+    def _precompile_spec_verify_fused(self, num_tokens: int, num_reqs: int) -> None:
         """Warm `_verify_fused_compiled` for one (padded_logits_length,
         padded_num_reqs) bucket across all `random_sampler_variants`."""
         vi = spec_verify_inputs.warm_verify_inputs(self, num_tokens, num_reqs)
