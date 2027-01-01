@@ -107,6 +107,7 @@ benchmarking = [
     "rouge-score",
     "scikit-learn",
     "pandas",
+    "jsonschema",
     "lm-eval[api]==0.5.0.dev1",
     "evalscope==1.10.0",
     # Stream gs:// checkpoints via --load-format runai_streamer (multihost

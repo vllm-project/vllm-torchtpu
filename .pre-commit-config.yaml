@@ -167,7 +167,7 @@ repos:
     pass_filenames: false
   - id: validate-eval-manifests
     name: Validate evaluation manifests and schemas
-    entry: python scripts/vllm/benchmarking/validate_evals.py --require-jsonschema
+    entry: python scripts/vllm/benchmarking/validate_evals.py
     language: python
     additional_dependencies: [pyyaml==6.0.3, jsonschema==4.26.0]
     always_run: true

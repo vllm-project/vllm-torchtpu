@@ -53,14 +53,37 @@ PERF_SUITES_CLI_SET=0
 SERVED_MODEL_NAME_CLI=""
 SERVED_MODEL_NAME_CLI_SET=0
 
+# Detect --eval and any --results-dir before parsing so parse failures always
+# exit 2 under --eval and clear any stale gate_result.json first.
+EVAL_MODE_REQUESTED=0
+PRESCAN_RESULTS_DIR=""
+_prev_arg=""
+for _arg in "$@"; do
+    if [ "$_prev_arg" = "--results-dir" ] && [[ "$_arg" != --* ]]; then
+        PRESCAN_RESULTS_DIR="$_arg"
+    fi
+    if [ "$_arg" = "--eval" ]; then
+        EVAL_MODE_REQUESTED=1
+    fi
+    _prev_arg="$_arg"
+done
+
+parse_fail() {
+    if [ "$EVAL_MODE_REQUESTED" = "1" ] || [ -n "$EVAL_MANIFEST_CLI" ]; then
+        local stale_dir="${RESULTS_DIR:-$PRESCAN_RESULTS_DIR}"
+        if [ -n "$stale_dir" ]; then
+            rm -f "$stale_dir/gate_result.json"
+        fi
+        exit 2
+    fi
+    exit 1
+}
+
 # A value never starts with "--", so "--config --dry-run" is a missing value.
 require_arg() {
     if [ "$#" -lt 2 ] || [[ "$2" == --* ]]; then
         echo "ERROR: $1 requires a value"
-        if [ "$1" = "--eval" ] || [ -n "$EVAL_MANIFEST_CLI" ]; then
-            exit 2
-        fi
-        exit 1
+        parse_fail
     fi
 }
 
@@ -162,13 +185,15 @@ while [[ $# -gt 0 ]]; do
             echo "Usage: $0 (--config CONFIG_NAME | --eval EVAL_ID_OR_PATH) [--base-url URL] [--served-model-name NAME] [--eval-suites LIST] [--perf-suites LIST] [--results-dir DIR] [--run-lm-eval] [--run-code-eval] [--run-mm-eval] [--host HOST] [--port PORT] [--skip-db-upload] [--skip-perf-check] [--skip-benchmark] [--baseline-config CONFIG_NAME]"
             # shellcheck disable=SC2016
             echo '  --results-dir defaults to $ARTIFACTS_DIR/NAME when ARTIFACTS_DIR is set, else /tmp/perf_eval_NAME, where NAME is the --config name or the ID of the --eval manifest'
-            if [ -n "$EVAL_MANIFEST_CLI" ]; then
-                exit 2
-            fi
-            exit 1
+            parse_fail
             ;;
     esac
 done
+
+if [ "$EVAL_MODE_REQUESTED" = "1" ] && [ -z "${EVAL_MANIFEST_CLI//[[:space:]]/}" ]; then
+    echo "ERROR: --eval cannot be empty"
+    parse_fail
+fi
 
 # Under --eval only, determine any known results directory (explicit
 # --results-dir or the validated default results directory) and clear stale
@@ -342,6 +367,10 @@ print("EVAL_RESOLVED_PERF_SUITES=" + shlex.quote(data["perf_suites"]))
     # shellcheck disable=SC1091
     source "$SCRIPT_DIR/eval_env.sh"
     unset_eval_protocol_overrides
+    _eval_warmup_runs=$(python3 -c 'import json, sys; v = json.loads(sys.argv[1]).get("bench_serve", {}).get("warmup_runs"); print("" if v is None else v)' "$EVAL_LOAD_PARAMS_JSON")
+    if [ -n "$_eval_warmup_runs" ]; then
+        export BENCHMARK_WARMUP_RUNS="$_eval_warmup_runs"
+    fi
 fi
 
 if [ -z "$CONFIG_NAME" ]; then
@@ -792,18 +821,84 @@ _config_vars=$(
         JSON_SCHEMA_TASK_CONFIG="$SCRIPT_DIR/task_configs/json_schema_default.yaml"
         MODEL=""
         BENCHMARK_MODE="${BENCHMARK_MODE:-serving}"
+        ISL_OSL_CONFIGS="512:512"
+        CONCURRENCY_OPTIONS="1"
+        NUM_PROMPTS=""
+        RANDOM_RANGE_RATIO=""
+        BENCHMARK_TEMPERATURE="${BENCHMARK_TEMPERATURE:-}"
+        BENCHMARK_WARMUP_RUNS="${BENCHMARK_WARMUP_RUNS:-0}"
         eval "$1" >/dev/null
         for var in LM_EVAL_TASKS EVAL_SUITES PERF_SUITES JSON_SCHEMA_TASK_CONFIG; do
             printf "%s=%q\n" "$var" "${!var}"
         done
         printf "CONFIG_MODEL=%q\n" "$MODEL"
         printf "CONFIG_BENCHMARK_MODE=%q\n" "$BENCHMARK_MODE"
+        printf "CONFIG_ISL_OSL_CONFIGS=%q\n" "$ISL_OSL_CONFIGS"
+        printf "CONFIG_CONCURRENCY_OPTIONS=%q\n" "$CONCURRENCY_OPTIONS"
+        printf "CONFIG_NUM_PROMPTS=%q\n" "$NUM_PROMPTS"
+        printf "CONFIG_RANDOM_RANGE_RATIO=%q\n" "$RANDOM_RANGE_RATIO"
+        printf "CONFIG_BENCHMARK_TEMPERATURE=%q\n" "$BENCHMARK_TEMPERATURE"
+        printf "CONFIG_BENCHMARK_WARMUP_RUNS=%q\n" "$BENCHMARK_WARMUP_RUNS"
     ' _ "$CONFIG_SOURCE"
 ) || {
     echo "ERROR: Failed to read config defaults from $CONFIG_FILE" >&2
     exit 1
 }
 eval "$_config_vars"
+
+if [ -n "$EVAL_MANIFEST_FILE" ]; then
+    _bench_drift=$(
+        python3 - "$SCRIPT_DIR" "$EVAL_LOAD_PARAMS_JSON" \
+            "$CONFIG_ISL_OSL_CONFIGS" "$CONFIG_CONCURRENCY_OPTIONS" \
+            "$CONFIG_NUM_PROMPTS" "$CONFIG_RANDOM_RANGE_RATIO" \
+            "$CONFIG_BENCHMARK_TEMPERATURE" "$CONFIG_BENCHMARK_WARMUP_RUNS" <<'EOF'
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import validate_evals
+
+bench_params = json.loads(sys.argv[2]).get("bench_serve") or {}
+if not bench_params:
+    sys.exit(0)
+
+def _parse_int(raw, default=None):
+    if raw == "":
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return raw
+
+def _parse_float(raw):
+    if raw == "":
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        return raw
+
+cfg = {
+    "isl_osl_configs": sys.argv[3],
+    "concurrency_options": sys.argv[4],
+    "num_prompts": _parse_int(sys.argv[5], default=320),
+    "random_range_ratio": _parse_float(sys.argv[6]),
+    "benchmark_temperature": _parse_float(sys.argv[7]),
+    "benchmark_warmup_runs": _parse_int(sys.argv[8], default=0),
+}
+mismatches = validate_evals.validate_bench_serve_params(bench_params, cfg)
+if mismatches:
+    print("; ".join(mismatches))
+EOF
+    ) || {
+        EVAL_ERROR_MESSAGE="failed to validate bench_serve config parameters for $CONFIG_NAME before server boot"
+        echo "ERROR: $EVAL_ERROR_MESSAGE" >&2
+        exit 2
+    }
+    if [ -n "$_bench_drift" ]; then
+        EVAL_ERROR_MESSAGE="load params mismatch config $CONFIG_NAME before server boot: $_bench_drift"
+        echo "ERROR: $EVAL_ERROR_MESSAGE" >&2
+        exit 2
+    fi
+fi
 
 if [ "$EVAL_LOAD_PARAMS_JSON" != "{}" ]; then
     _js_task_cfg=$(python3 -c 'import json, sys; print(json.loads(sys.argv[1]).get("json_schema", {}).get("task_config", ""))' "$EVAL_LOAD_PARAMS_JSON")
