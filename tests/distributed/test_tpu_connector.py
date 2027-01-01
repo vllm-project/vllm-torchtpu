@@ -900,7 +900,7 @@ class TestTPUConnector:
         )
         mock_raiden_worker_cls.assert_not_called()
 
-    @patch(f"{_MOD}.TPURaidenConnectorWorker", wraps=TPURaidenConnectorWorker)
+    @patch(f"{_MOD}.TPURaidenConnectorWorker")
     @patch(f"{_MOD}.TPURaidenConnectorScheduler")
     def test_stage3_multi_group_without_dsv4_admission_is_rejected(
         self, mock_raiden_sched_cls, mock_raiden_worker_cls, raiden_pd_env
@@ -913,17 +913,13 @@ class TestTPUConnector:
             TPU_RAIDEN_DSV4_ADMISSION="1", TPU_RAIDEN_TRANSFER_PARALLELISM="1"
         )
 
-        with (
-            patch.object(
-                TPURaidenConnectorWorker,
-                "_uses_stage3_grouped_pages",
-                return_value=False,
-            ),
-            pytest.raises(NotImplementedError, match="grouped pages"),
-        ):
-            TPUConnector(cfg, KVConnectorRole.SCHEDULER, cache_config)
+        connector = TPUConnector(cfg, KVConnectorRole.SCHEDULER, cache_config)
 
-        mock_raiden_sched_cls.assert_not_called()
+        raiden_pd_env(TPU_RAIDEN_DSV4_ADMISSION="0")
+        with pytest.raises(NotImplementedError, match="TPU_RAIDEN_DSV4_ADMISSION"):
+            connector.request_finished_all_groups(MagicMock(), ([1], [2], [3, 4]))
+
+        mock_raiden_sched_cls.return_value.request_finished.assert_not_called()
         mock_raiden_worker_cls.assert_not_called()
 
     @patch(f"{_MOD}.TPURaidenConnectorWorker")
@@ -8177,6 +8173,7 @@ class TestContextParallelRegisterAheadWorker:
             worker.process_send_load(replace)
             assert worker.get_finished({"early"}) == ({"early"}, set())
             assert worker.get_finished() == (set(), set())
+
     def test_v3_stage3_pcp_ahead_registration_is_armed_by_finished_req_ids(self):
         worker, facade = self._pcp_worker()
         meta = TPUConnectorMetadata()
@@ -10133,49 +10130,6 @@ class TestStage3TransferGroupsAndRegisterAhead:
         with pytest.raises(ValueError):
             _Stage3TransferGroup(0, 16, **options)
 
-    def test_grouped_connector_roles(self, raiden_pd_env):
-        class Worker(TPURaidenConnectorWorker):
-            def __init__(self, config):
-                pass
-
-            @staticmethod
-            def _uses_stage3_grouped_pages():
-                return True
-
-        class Connector(TPURaidenConnector):
-            supports_stage3_grouped_prefix_loads = True
-
-            @staticmethod
-            def _raiden_worker_type():
-                return Worker
-
-            @staticmethod
-            def _build_stage3_transfer_groups(config):
-                return (
-                    _Stage3TransferGroup(0, 16),
-                    _Stage3TransferGroup(1, 16, request_state=True),
-                )
-
-        class NoPrefixConnector(Connector):
-            supports_stage3_grouped_prefix_loads = False
-
-        cfg = _make_vllm_config(is_producer=False, enable_prefix_caching=True)
-        cache = _make_stage3_hybrid_kv_cache_config(fa_group_index=0)
-        with patch(f"{_MOD}._prefix_aware_load_enabled", return_value=True):
-            connector = Connector(cfg, KVConnectorRole.SCHEDULER, cache)
-            no_prefix = NoPrefixConnector(cfg, KVConnectorRole.SCHEDULER, cache)
-        with patch(f"{_MOD}._prefix_aware_load_enabled", return_value=False):
-            disabled_prefix = Connector(cfg, KVConnectorRole.SCHEDULER, cache)
-
-        scheduler = connector.connector_scheduler
-        assert scheduler._stage3_mamba_group_indices == [2, 3]
-        assert scheduler._stage3_grouped_prefix_loads
-        assert not no_prefix.connector_scheduler._stage3_grouped_prefix_loads
-        assert not disabled_prefix.connector_scheduler._stage3_grouped_prefix_loads
-        assert isinstance(
-            Connector(cfg, KVConnectorRole.WORKER, cache).connector_worker, Worker
-        )
-
     @pytest.mark.parametrize("pcp,dcp,window", [(2, 1, None), (1, 2, None), (1, 1, 16)])
     def test_unsupported_state_layout_fails_at_startup(self, pcp, dcp, window):
         cfg = _make_vllm_config(is_producer=False, pcp_size=pcp)
@@ -10186,46 +10140,34 @@ class TestStage3TransferGroupsAndRegisterAhead:
         )
         with (
             patch(f"{_MOD}.validate_raiden_pd_config"),
-            patch.object(
-                TPURaidenConnector, "_build_stage3_transfer_groups", return_value=groups
-            ),
-            patch.object(
-                TPURaidenConnectorWorker,
-                "_uses_stage3_grouped_pages",
-                return_value=True,
-            ),
+            patch(f"{_MOD}._stage3_transfer_groups", return_value=groups),
             pytest.raises(NotImplementedError, match="request state"),
         ):
             cache = _make_stage3_hybrid_kv_cache_config(fa_group_index=0)
             TPURaidenConnector(cfg, KVConnectorRole.SCHEDULER, cache)
 
-    @pytest.mark.parametrize("is_producer", [True, False])
-    @pytest.mark.parametrize(
-        "role", [KVConnectorRole.SCHEDULER, KVConnectorRole.WORKER]
-    )
-    def test_grouped_plan_without_grouped_pages_fails_at_startup(
-        self, is_producer, role
-    ):
-        cfg = _make_vllm_config(is_producer=is_producer)
-        groups = (
-            _Stage3TransferGroup(
-                cache_group_index=0, page_tokens=16, request_state=True
-            ),
-        )
+    def test_request_state_handoff_prefix_aligns_to_destination_checkpoint(self):
+        cfg = _make_vllm_config(is_producer=True, block_size=16)
+        cfg.kv_transfer_config.kv_connector_extra_config = {
+            "destination_hash_block_size": 16,
+        }
         cache = _make_stage3_hybrid_kv_cache_config(fa_group_index=0)
+        groups = (
+            _Stage3TransferGroup(0, 16),
+            _Stage3TransferGroup(1, 16, request_state=True),
+            _Stage3TransferGroup(2, 16, request_state=True),
+            _Stage3TransferGroup(3, 16, request_state=True),
+        )
         with (
             patch(f"{_MOD}.validate_raiden_pd_config"),
-            patch.object(
-                TPURaidenConnector, "_build_stage3_transfer_groups", return_value=groups
-            ),
-            patch.object(
-                TPURaidenConnectorWorker,
-                "_uses_stage3_grouped_pages",
-                return_value=False,
-            ),
-            pytest.raises(NotImplementedError, match="grouped pages"),
+            patch(f"{_MOD}._stage3_transfer_groups", return_value=groups),
         ):
-            TPURaidenConnector(cfg, role, cache)
+            connector = TPURaidenConnector(cfg, KVConnectorRole.SCHEDULER, cache)
+        scheduler = connector.connector_scheduler
+        assert scheduler is not None
+        assert scheduler._stage3_mamba_group_indices == []
+        req = SimpleNamespace(num_prompt_tokens=40, mm_features=())
+        assert scheduler._stage3_handoff_prefix(req) == 32
 
     def test_transfer_group_page_count_and_transfer_pages(self):
         paged = _Stage3TransferGroup(cache_group_index=0, page_tokens=16)
@@ -10360,8 +10302,12 @@ class TestStage3TransferGroupsAndRegisterAhead:
                 return_value=SimpleNamespace(rank_in_group=0),
             ),
         ):
-            with patch.object(
-                worker, "_stage3_grouped_spans", return_value=(((10,),), [])
+            with patch(
+                "vllm_torchtpu.distributed.kv_transfer.raiden.byte_spans."
+                "lower_dsv4_row_spans",
+                side_effect=lambda **kw: SimpleNamespace(
+                    tag=kw["tag"], spans=[], declared_bytes=0
+                ),
             ):
                 worker._raiden_transfer_engine.poll_results = []
                 empty = TPUConnectorMetadata()
@@ -10430,24 +10376,6 @@ class TestStage3TransferGroupsAndRegisterAhead:
             assert ("r-ahead", 102) not in [
                 (c["req_id"], c["uuid"]) for c in facade.release_request_blocks_calls
             ]
-            if pp_size > 1:
-                # A non-DSv4 grouped pipeline subclass starts finish_pending,
-                # yet non-ahead conflicting duplicates still raise.
-                with (
-                    patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_DSV4_ADMISSION", False),
-                    patch.object(
-                        worker, "_uses_stage3_grouped_pages", return_value=True
-                    ),
-                ):
-                    meta_pp = TPUConnectorMetadata()
-                    meta_pp.reqs_to_send["r-pp"] = _send(105, ahead=False)
-                    worker.process_send_load(meta_pp)
-                    reg_pp = worker._stage3_registered_sends["r-pp"]
-                    assert reg_pp.finish_pending and not reg_pp.registered_ahead
-                    meta_pp_conflict = TPUConnectorMetadata()
-                    meta_pp_conflict.reqs_to_send["r-pp"] = _send(106, ahead=False)
-                    with pytest.raises(ValueError, match="Conflicting duplicate"):
-                        worker.process_send_load(meta_pp_conflict)
 
             # 4. reqs_to_release retires a matching registration and clears stale
             # outcome/cleanup bookkeeping.
@@ -10500,11 +10428,10 @@ class TestStage3TransferGroupsAndRegisterAhead:
             with pytest.raises(ValueError, match="Conflicting replay after terminal"):
                 worker.process_send_load(meta_term_alt)
 
-    def test_grouped_prefix_load_records_only_suffix_local_block_ids(self):
+    def test_request_state_partial_hit_fail_only_preserves_shared_prefix_blocks(self):
         consumer = _make_raiden_scheduler(
             is_producer=False, block_size=16, enable_prefix_caching=True
         )
-        consumer._stage3_grouped_prefix_loads = True
         consumer._stage3_transfer_groups = (
             _Stage3TransferGroup(cache_group_index=0, page_tokens=16),
             _Stage3TransferGroup(
@@ -10512,13 +10439,13 @@ class TestStage3TransferGroupsAndRegisterAhead:
             ),
         )
         req = MagicMock()
-        req.request_id = "grp-pfx"
+        req.request_id = "grp-fail-no-pfx"
         req.num_prompt_tokens = 32
         req.num_computed_tokens = 0
         req.prompt_token_ids = list(range(32))
         req.kv_transfer_params = {
-            "req_id": "grp-pfx-src",
-            "uuid": 501,
+            "req_id": "grp-fail-no-pfx-src",
+            "uuid": 503,
             "num_tokens": 32,
             "src_controller_address": "prefill-controller.test:27000",
             "src_job_name": "prefill",
@@ -10530,187 +10457,10 @@ class TestStage3TransferGroupsAndRegisterAhead:
         }
         blocks = MagicMock()
         blocks.get_block_ids.return_value = ([10, 11], [20])
-
         consumer.update_state_after_alloc(req, blocks, 16)
-        load = consumer.reqs_to_load["grp-pfx"]
-        assert load.skip_tokens == 16
-        assert load.group_block_ids == [[10, 11], [20]]
-        assert load.local_block_ids == [11]
-
-        worker = _make_raiden_worker(
-            tp_rank=0, tp_size=1, is_producer=False, block_size=16
-        )
-        worker._record_stage3_load_failure("grp-pfx", load.local_block_ids)
-        assert worker.get_block_ids_with_load_errors() == {11}
-
-    def test_grouped_prefix_fail_only_preserves_shared_prefix_blocks(self):
-        def _make_req(req_id: str, *, dcp_size: int = 1) -> MagicMock:
-            req = MagicMock()
-            req.request_id = req_id
-            req.num_prompt_tokens = 32
-            req.num_computed_tokens = 0
-            req.prompt_token_ids = list(range(32))
-            req.kv_transfer_params = {
-                "req_id": f"{req_id}-src",
-                "uuid": 503,
-                "num_tokens": 32,
-                "src_controller_address": "prefill-controller.test:27000",
-                "src_job_name": "prefill",
-                "src_engine_id": "producer-engine",
-                "src_data_replica_idx": 0,
-                "src_parallelism": 1,
-                "dst_tp_size": 1,
-                "dst_dcp_size": dcp_size,
-            }
-            return req
-
-        # Case 1: Secondary positional-state group is incomplete.
-        consumer1 = _make_raiden_scheduler(
-            is_producer=False, block_size=16, enable_prefix_caching=True
-        )
-        consumer1._stage3_grouped_prefix_loads = True
-        consumer1._stage3_transfer_groups = (
-            _Stage3TransferGroup(cache_group_index=0, page_tokens=16),
-            _Stage3TransferGroup(
-                cache_group_index=1,
-                page_tokens=16,
-                request_state=True,
-                positional_state=True,
-            ),
-        )
-        blocks1 = MagicMock()
-        blocks1.get_block_ids.return_value = ([10, 11], [20])
-        consumer1.update_state_after_alloc(_make_req("grp-fail-pos"), blocks1, 16)
-        fail1 = consumer1.reqs_to_load["grp-fail-pos"]
-        assert fail1.fail_only is True
-        assert fail1.local_block_ids == [11]
-
-        short = _make_req("short-primary")
-        short.num_prompt_tokens = 48
-        short.prompt_token_ids = list(range(48))
-        short.kv_transfer_params["num_tokens"] = 48
-        blocks1.get_block_ids.return_value = ([10, 11], [20, 21, 22])
-        consumer1.update_state_after_alloc(short, blocks1, 32)
-        failed = consumer1.reqs_to_load["short-primary"]
-        assert failed.fail_only and failed.local_block_ids == [11]
-
-        # Case 2: Secondary token group page boundary is misaligned (skip=16 vs 32).
-        consumer2 = _make_raiden_scheduler(
-            is_producer=False, block_size=16, enable_prefix_caching=True
-        )
-        consumer2._stage3_grouped_prefix_loads = True
-        consumer2._stage3_transfer_groups = (
-            _Stage3TransferGroup(cache_group_index=0, page_tokens=16),
-            _Stage3TransferGroup(cache_group_index=1, page_tokens=32),
-        )
-        blocks2 = MagicMock()
-        blocks2.get_block_ids.return_value = ([10, 11], [30])
-        consumer2.update_state_after_alloc(_make_req("grp-fail-align"), blocks2, 16)
-        fail2 = consumer2.reqs_to_load["grp-fail-align"]
-        assert fail2.fail_only is True
-        assert fail2.local_block_ids == [11]
-
-        # Case 3: Request-state partial prefix hit with grouped_prefix disabled
-        # still excludes shared local prefix blocks from load-error reporting.
-        consumer3 = _make_raiden_scheduler(
-            is_producer=False, block_size=16, enable_prefix_caching=True
-        )
-        consumer3._stage3_grouped_prefix_loads = False
-        consumer3._stage3_transfer_groups = (
-            _Stage3TransferGroup(cache_group_index=0, page_tokens=16),
-            _Stage3TransferGroup(
-                cache_group_index=1, page_tokens=16, request_state=True
-            ),
-        )
-        blocks3 = MagicMock()
-        blocks3.get_block_ids.return_value = ([10, 11], [20])
-        consumer3.update_state_after_alloc(_make_req("grp-fail-no-pfx"), blocks3, 16)
-        fail3 = consumer3.reqs_to_load["grp-fail-no-pfx"]
-        assert fail3.fail_only is True
-        assert fail3.local_block_ids == [11]
-
-        # Case 4: Grouped prefix load with DCP > 1 fails closed while preserving
-        # shared prefix blocks.
-        consumer4 = _make_raiden_scheduler(
-            is_producer=False, block_size=8, enable_prefix_caching=True
-        )
-        consumer4.vllm_config.parallel_config.decode_context_parallel_size = 2
-        consumer4._stage3_grouped_prefix_loads = True
-        consumer4._stage3_transfer_groups = (
-            _Stage3TransferGroup(cache_group_index=0, page_tokens=8),
-            _Stage3TransferGroup(cache_group_index=1, page_tokens=8),
-        )
-        req4 = _make_req("grp-fail-dcp", dcp_size=2)
-        req4.num_prompt_tokens = 64
-        req4.prompt_token_ids = list(range(64))
-        req4.kv_transfer_params["num_tokens"] = 64
-        blocks4 = MagicMock()
-        blocks4.get_block_ids.return_value = ([10, 11, 12, 13], [20, 21, 22, 23])
-        with patch(f"{_MOD}.logger") as mock_logger:
-            consumer4.update_state_after_alloc(req4, blocks4, 32)
-        fail4 = consumer4.reqs_to_load["grp-fail-dcp"]
-        assert fail4.fail_only is True
-        assert fail4.local_block_ids == [12, 13]
-        assert any(
-            "DCP=1" in str(arg)
-            for call in mock_logger.error.call_args_list
-            for arg in call.args
-        )
-
-    def test_grouped_load_wire_args_uses_custom_destination_pages_and_dst_skip_bytes(
-        self,
-    ):
-        class CustomGroupedWorker(TPURaidenConnectorWorker):
-            @staticmethod
-            def _uses_stage3_grouped_pages() -> bool:
-                return True
-
-            def _stage3_grouped_destination_pages(
-                self, req_meta: LoadMeta, num_tokens: int
-            ) -> tuple[list[str], list[int], list[int]]:
-                assert req_meta.group_block_ids is not None
-                del num_tokens
-                return (
-                    ["attn.g0", "state.g1"],
-                    req_meta.group_block_ids[0][1:] + req_meta.group_block_ids[1],
-                    [1, 1],
-                )
-
-            def _stage3_dst_skip_bytes(
-                self, req_meta: Any, skip_tokens: int, num_tags: int, fa_tag_count: int
-            ) -> list[int]:
-                del req_meta, num_tags, fa_tag_count
-                return [skip_tokens * 64, 0]
-
-        cfg = _make_vllm_config(is_producer=False, block_size=16, tp_size=1)
-        with (
-            patch(f"{_MOD}.get_tensor_model_parallel_rank", return_value=0),
-            patch(f"{_MOD}.get_tensor_model_parallel_world_size", return_value=1),
-            patch(f"{_MOD}.dist_utils.get_kv_transfer_port", return_value=9100),
-        ):
-            worker = CustomGroupedWorker(cfg)
-        load_meta = LoadMeta(
-            uuid=702,
-            source_req_id="src-custom",
-            local_block_ids=[11],
-            group_block_ids=[[10, 11], [20]],
-            num_tokens=32,
-            skip_tokens=16,
-            src_controller_address="prefill-controller.test:27000",
-            src_job_name="prefill",
-            src_engine_id="producer-engine",
-            src_data_replica_idx=0,
-            src_parallelism=1,
-        )
-        tags, dst_blocks, dst_counts, clip_kwargs, skip_tokens, fa_skip_bytes = (
-            worker._stage3_load_wire_args(load_meta, [11], 32)
-        )
-        assert tags == ["attn.g0", "state.g1"]
-        assert dst_blocks == [11, 20]
-        assert dst_counts == [1, 1]
-        assert skip_tokens == 16
-        assert fa_skip_bytes == 1024
-        assert clip_kwargs == {"dst_skip_bytes": [1024, 0]}
+        fail = consumer.reqs_to_load["grp-fail-no-pfx"]
+        assert fail.fail_only is True
+        assert fail.local_block_ids == [11]
 
     def test_single_request_state_group_consumer_matches_producer(self):
         consumer = _make_raiden_scheduler(is_producer=False, block_size=16)
@@ -10774,7 +10524,13 @@ class TestStage3TransferGroupsAndRegisterAhead:
             ),
             patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 1),
         ):
-            delay, params = conn.request_finished_all_groups(prod_req, ([20],))
+            with (
+                patch(f"{_MOD}._use_raiden_dsv4_admission", return_value=False),
+                pytest.raises(NotImplementedError, match="TPU_RAIDEN_DSV4_ADMISSION"),
+            ):
+                conn.request_finished_all_groups(prod_req, ([20],))
+            with patch(f"{_MOD}._use_raiden_dsv4_admission", return_value=True):
+                delay, params = conn.request_finished_all_groups(prod_req, ([20],))
         assert delay is True
         assert params is not None
         assert producer.reqs_to_send["single-state-prod"].group_block_ids == [[20]]
