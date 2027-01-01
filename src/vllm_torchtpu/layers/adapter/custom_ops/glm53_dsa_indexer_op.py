@@ -69,6 +69,8 @@ from vllm_torchtpu.kernels.index_selection.fp8.dense_logits import (
 # `block_order` buffers when `score_width > 16384`).
 _PREFILL_QUERY_CHUNK = 256
 _PREFILL_MAX_CHUNKS = 16
+# Rows up to which a [rows, rows] compare finds query-group starts faster than a sort.
+_COMPARE_ALL_ROWS = 1024
 
 
 @dataclass(frozen=True)
@@ -354,47 +356,61 @@ def glm53_dsa_indexer_select(
     width = spec.topk_width
     selected = spec.topk_pools
 
-    # This device selects rows [row_start, row_start + local); a bucket the
-    # shards do not divide is selected whole on every device.
+    # This device selects `local` of the rows; a bucket the shards do not
+    # divide is selected whole on every device.
     sharded = row_axis is not None and row_shards > 1 and tokens % row_shards == 0
     local = tokens // row_shards if sharded else tokens
-    row_start = jnp.int32(0)
+    shard = jnp.int32(0)
     if sharded:
         assert row_index is not None, "a row-sharded select needs its row_index"
-        row_start = row_index[0].astype(jnp.int32) * local
+        shard = row_index[0].astype(jnp.int32)
+    # Prefill rows score in query tiles of up to 8; paged_mqa_query_tile
+    # picks the chip's tile (on tpu7x 8 queries x 32 heads fill 256 columns).
+    # A step that can be all one-row requests (a decode bucket) keeps one query
+    # per tile: a lone row in a tile of 8 costs ~1.3x a tile of its own, while
+    # prefill rows need tiles of 8 (one-query tiles measured 4x slower on two
+    # 128-row requests). Measured up to 256 rows; larger steps keep tiles of 8.
+    decode_bucket = tokens <= max(64, min(num_seqs_cap, 256))
+    scorer_query_size = spec.query_size if decode_bucket else max(spec.query_size, 8)
+    # Prefill steps deal the rows to the shards in blocks of one query tile,
+    # round-robin (shard s holds blocks s, s + row_shards, ...), so the one-row
+    # requests a step leads with (decode rows) spread over the shards. Decode
+    # buckets keep one contiguous block per shard, as does a consumer of only
+    # this device's rows: a dealt block's bookkeeping depends on the row index,
+    # a per-layer input, so XLA repeats it in every layer (measured slower at
+    # c4 than the ~1 us of balance it buys there).
+    block = local
+    dealt = sharded and not keep_local_rows and not decode_bucket
+    if dealt and local % scorer_query_size == 0:
+        block = scorer_query_size
+    row_start = shard * local
 
-    def rows_slice(x: jax.Array, start: jax.Array, count: int) -> jax.Array:
-        return jax.lax.dynamic_slice_in_dim(x, start, count, axis=0)
+    def local_rows(x: jax.Array) -> jax.Array:
+        """This device's rows of a ``[tokens, ...]`` array, in step order."""
+        if not sharded:
+            return x
+        blocks = x.reshape(local // block, row_shards, block, *x.shape[1:])
+        mine = jax.lax.dynamic_index_in_dim(blocks, shard, axis=1, keepdims=False)
+        return mine.reshape(local, *x.shape[1:])
 
-    def local_queries() -> tuple[jax.Array, jax.Array]:
-        """Quantized queries and weights, filled in only for this device's rows."""
-        q_rows = rows_slice(q, row_start, local)
-        w_rows = rows_slice(weights, row_start, local)
+    def step_rows(x: jax.Array) -> jax.Array:
+        """Shard-major ``[row_shards * local, ...]`` rows back in step order."""
+        blocks = x.reshape(row_shards, local // block, block, *x.shape[1:])
+        return jnp.swapaxes(blocks, 0, 1).reshape(tokens, *x.shape[1:])
+
+    def quantized(q_rows: jax.Array, w_rows: jax.Array) -> tuple[jax.Array, jax.Array]:
         if use_kernels:
             # Equal to the XLA path as XLA:TPU compiles it (excess precision on).
-            q8, w = quantize_query_weights(q_rows, w_rows, interpret=scorer_interpret)
-        else:
-            q8, q_scale = kpool.quantize_query(q_rows)
-            w = kpool.indexer_weights(w_rows, q_scale)
-        if not sharded:
-            return q8, w
-        # The scorer reads queries at their step row; other rows stay unread.
-        return (
-            jax.lax.dynamic_update_slice_in_dim(
-                jnp.zeros(q.shape, q8.dtype), q8, row_start, axis=0
-            ),
-            jax.lax.dynamic_update_slice_in_dim(
-                jnp.zeros(weights.shape, w.dtype), w, row_start, axis=0
-            ),
-        )
+            return quantize_query_weights(q_rows, w_rows, interpret=scorer_interpret)
+        q8, q_scale = kpool.quantize_query(q_rows)
+        return q8, kpool.indexer_weights(w_rows, q_scale)
 
     def sparse_packed() -> jax.Array:
-        q8, w = local_queries()
-        ones = jnp.ones_like(w)
         score_width = spec.score_width(pages_per_seq)
         clipped = jnp.minimum(lengths, score_width)
-        local_pos = rows_slice(pos, row_start, local)
+        local_pos = local_rows(pos)
         if not use_kernels:
+            q8, w = quantized(q, weights)
             scores = selection.paged_index_scores_reference(
                 q8,
                 banks,
@@ -403,44 +419,71 @@ def glm53_dsa_indexer_select(
                 table,
                 query_start_loc=query_start_loc,
                 max_model_len=score_width,
-                q_scale=ones,
+                q_scale=jnp.ones_like(w),
                 cache_layout=ik_layout,
             )
-            ids = selection.select_pools(scores, clipped, selected)
-            ids = rows_slice(ids, row_start, local)
+            ids = local_rows(selection.select_pools(scores, clipped, selected))
             return kpool.pack_pools(ids, local_pos, kpool=kp)
-        # `fp8_paged_mqa_logits` walks `query_start_loc` until `start >= end`.
-        # vLLM sets `query_start_loc[num_seqs:] = valid_end`, which is `< tokens`
-        # whenever a step is padded to a compile bucket; place `[valid_end,
-        # tokens)` on a trailing `-1` block-table row (`live_tiles == 0`) so the
-        # scorer advances past `valid_end` to `end` instead of spinning.
-        # The scorer finds a query's request by stepping through the offsets
-        # one request at a time, so a rank whose rows lie past `valid_end`
-        # walks every padding request slot. Every scheduled request owns a
-        # row, so the slots past the first `tokens` are always empty: drop them.
-        groups = min(tokens, num_seqs_cap)
-        valid_end = jnp.clip(query_start_loc[num_seqs], 0, tokens)
-        seq_slots = jnp.arange(groups + 1, dtype=jnp.int32)
-        capped_offsets = jnp.where(
-            seq_slots <= num_seqs,
-            jnp.clip(query_start_loc[: groups + 1], 0, valid_end),
-            valid_end,
-        )
-        scorer_offsets = jnp.concatenate(
-            (capped_offsets, jnp.asarray([tokens], dtype=jnp.int32))
-        )
-        scorer_table = jnp.pad(table[:groups], ((0, 1), (0, 0)), constant_values=-1)
-        # Prefill rows score in query tiles of up to 8; paged_mqa_query_tile
-        # picks the chip's tile (on tpu7x 8 queries x 32 heads fill 256 columns).
-        # A step that can be all one-row requests (a decode bucket) keeps one
-        # query per tile: a lone row in a tile of 8 costs ~1.3x a tile of its
-        # own, while prefill rows need tiles of 8 (one-query tiles measured 4x
-        # slower on two 128-row requests). Measured up to 256 rows; larger
-        # steps keep tiles of 8.
-        decode_bucket = tokens <= max(64, min(num_seqs_cap, 256))
-        scorer_query_size = (
-            spec.query_size if decode_bucket else max(spec.query_size, 8)
-        )
+        q8, w = quantized(local_rows(q), local_rows(weights))
+        local_clipped = local_rows(clipped)
+        if block < local:
+            # Dealt rows: the scorer sees this device's rows as a step of their
+            # own, one query group per run of rows of one request (it steps
+            # through the groups one at a time), the padding rows in a trailing
+            # group with no pages.
+            scorer_lengths, first_row = local_clipped, 0
+            owner = jnp.where(local_rows(valid), local_rows(request), num_seqs_cap)
+            new_group = jnp.concatenate((jnp.ones((1,), bool), owner[1:] != owner[:-1]))
+            group = jnp.cumsum(new_group.astype(jnp.int32)) - 1
+            # At most one group per request plus the padding group: the scorer
+            # steps through every slot past the last group at a call's end.
+            groups = min(local, num_seqs_cap + 1)
+            slots = jnp.arange(groups + 1, dtype=jnp.int32)
+            scorer_offsets = jnp.searchsorted(
+                group,
+                slots,
+                side="left",
+                method="compare_all" if local <= _COMPARE_ALL_ROWS else "sort",
+            ).astype(jnp.int32)
+            group_owner = jnp.where(
+                slots[:-1] <= group[-1],
+                owner[jnp.minimum(scorer_offsets[:-1], local - 1)],
+                num_seqs_cap,
+            )
+            scorer_table = jnp.pad(table, ((0, 1), (0, 0)), constant_values=-1)[
+                group_owner
+            ]
+        else:
+            # One block: the scorer reads it at its step rows, so its offsets
+            # and table depend on the step alone, not on the row index (a
+            # per-layer input), and XLA builds them once for every layer.
+            scorer_lengths, first_row = clipped, row_start
+            if sharded:
+                q8 = jax.lax.dynamic_update_slice_in_dim(
+                    jnp.zeros(q.shape, q8.dtype), q8, row_start, axis=0
+                )
+                w = jax.lax.dynamic_update_slice_in_dim(
+                    jnp.zeros(weights.shape, w.dtype), w, row_start, axis=0
+                )
+            # Every scheduled request owns a row: request slots past the first
+            # `tokens` are empty, and the scorer would step through each.
+            groups = min(tokens, num_seqs_cap)
+            valid_end = jnp.clip(query_start_loc[num_seqs], 0, tokens)
+            slots = jnp.arange(groups + 1, dtype=jnp.int32)
+            # `[valid_end, tokens)` goes on a trailing group with no pages, so
+            # the scorer advances past it to `tokens` instead of spinning.
+            scorer_offsets = jnp.concatenate(
+                (
+                    jnp.where(
+                        slots <= num_seqs,
+                        jnp.clip(query_start_loc[: groups + 1], 0, valid_end),
+                        valid_end,
+                    ),
+                    jnp.asarray([tokens], dtype=jnp.int32),
+                )
+            )
+            scorer_table = jnp.pad(table[:groups], ((0, 1), (0, 0)), constant_values=-1)
+        ones = jnp.ones_like(w)
         use_sc = not scorer_interpret
         # Scores past a row's visible pools are never read by the top-k then.
         fill_dead_tiles = not selection.reads_only_visible(
@@ -449,19 +492,19 @@ def glm53_dsa_indexer_select(
         chunk = max(_PREFILL_QUERY_CHUNK, -(-local // _PREFILL_MAX_CHUNKS))
         chunk = -(-chunk // 16) * 16
 
-        def packed_rows(start: jax.Array, count: int) -> jax.Array:
+        def packed_rows(q8: jax.Array, start: int, count: int) -> jax.Array:
             scores = fp8_paged_mqa_logits(
                 q8,
                 banks,
                 w,
-                clipped,
+                scorer_lengths,
                 scorer_table,
                 query_start_loc=scorer_offsets,
                 max_model_len=score_width,
                 q_scale=ones,
                 query_size=scorer_query_size,
                 cache_layout=ik_layout,
-                query_start=start,
+                query_start=first_row + start,
                 query_count=count,
                 fp32_head_reduce=True,
                 fill_dead_tiles=fill_dead_tiles,
@@ -469,11 +512,11 @@ def glm53_dsa_indexer_select(
             )
             ids = selection.select_pools(
                 scores,
-                rows_slice(clipped, start, count),
+                local_clipped[start : start + count],
                 selected,
                 use_sparsecore=use_sc,
             )
-            row_pos = rows_slice(pos, start, count)
+            row_pos = local_pos[start : start + count]
             if pool_sort.supports(count, selected):
                 # Decode rows (2 or 4 per device); larger chunks sort faster in XLA.
                 return pool_sort.pack_pools(
@@ -482,14 +525,13 @@ def glm53_dsa_indexer_select(
             return kpool.pack_pools(ids, row_pos, kpool=kp)
 
         if local <= chunk:
-            return packed_rows(row_start, local)
+            return packed_rows(q8, 0, local)
         out = jnp.full((local, selected), kpool.PACKED_POOL_NONE, jnp.int32)
         for begin in range(0, local, chunk):
-            q_start = row_start + begin
             if begin > 0:
-                out, q_start = jax.lax.optimization_barrier((out, q_start))
+                out, q8 = jax.lax.optimization_barrier((out, q8))
             cur = min(chunk, local - begin)
-            out = out.at[begin : begin + cur].set(packed_rows(q_start, cur))
+            out = out.at[begin : begin + cur].set(packed_rows(q8, begin, cur))
         return out
 
     # No short-context branch: a row with at most `selected` visible pools
@@ -500,11 +542,8 @@ def glm53_dsa_indexer_select(
     first = jnp.arange(width, dtype=jnp.int32)[None, :] == 0
     padding_row = jnp.where(first, 0, -1)
     if sharded and keep_local_rows:
-        local_pos = rows_slice(pos, row_start, local)
-        mine = kpool.expand_packed_pools(packed, local_pos, kpool=kp, width=width)
-        mine = jnp.where(
-            rows_slice(valid, row_start, local)[:, None], mine, padding_row
-        )
+        mine = kpool.expand_packed_pools(packed, local_rows(pos), kpool=kp, width=width)
+        mine = jnp.where(local_rows(valid)[:, None], mine, padding_row)
         return jax.lax.dynamic_update_slice_in_dim(
             jnp.broadcast_to(padding_row, (tokens, width)), mine, row_start, axis=0
         )
@@ -514,15 +553,15 @@ def glm53_dsa_indexer_select(
         gather = small_all_gather.all_gather_call(
             row_axis, row_shards, local, selected, packed.dtype
         )
-        packed = gather(packed).reshape(row_shards * local, selected)
+        packed = step_rows(gather(packed).reshape(row_shards * local, selected))
     elif sharded and spec.score_width(pages_per_seq) < kpool.PACKED_POOL_NONE_U16:
         # Pool ids below the score width fit 16 bits: half the gathered bytes.
         ids16 = jax.lax.all_gather(
             kpool.packed_pools_to_u16(packed), row_axis, axis=0, tiled=True
         )
-        packed = kpool.packed_pools_from_u16(ids16)
+        packed = kpool.packed_pools_from_u16(step_rows(ids16))
     elif sharded:
-        packed = jax.lax.all_gather(packed, row_axis, axis=0, tiled=True)
+        packed = step_rows(jax.lax.all_gather(packed, row_axis, axis=0, tiled=True))
     if use_kernels and expand_rows.supports(tokens, selected, width, kp):
         # Prefill buckets: one pass instead of XLA's [T, P, kpool] relayout.
         return expand_rows.expand_rows(

@@ -30,6 +30,7 @@ from glm53_dsa_reference import ref_pool_compress, ref_records
 
 from vllm_torchtpu.glm53_dsa_pool_layout import glm53_dsa_pool_layout
 from vllm_torchtpu.kernels.glm53_dsa import kpool, selection
+from vllm_torchtpu.layers.adapter.custom_ops import glm53_dsa_indexer_op as indexer_op
 from vllm_torchtpu.layers.adapter.custom_ops.glm53_dsa_indexer_op import (
     Glm53DsaIndexerSpec,
     glm53_dsa_indexer_core,
@@ -503,32 +504,40 @@ def test_row_sharded_select_matches_unsharded(shards):
         assert (others == padding).all()
 
 
-@pytest.mark.parametrize("shards", (16,))
-def test_row_shard_pallas_scorer_matches_unsharded(shards):
-    """A shard's rows scored by the Pallas scorer at `query_start = shard *
-    rows` equal the unsharded rows, also when the shard starts inside a
-    request's query tile (query size 4, a request starting at row 3).
-    """
+@pytest.mark.parametrize(
+    "shards, query_size, tokens, block, end",
+    # A decode bucket: contiguous shards, the second starting inside a
+    # request's query tile (query size 4, a request of rows [3, end)). Prefill
+    # sized steps: rows dealt to the shards in 8-row query tiles; the last
+    # scored in two chunks per shard, its long request holding several of a
+    # shard's blocks (one scorer group across them).
+    ((16, 4, 32, 2, 25), (8, 1, 128, 8, 25), (8, 1, 512, 8, 203)),
+)
+def test_row_shard_pallas_scorer_matches_unsharded(
+    shards, query_size, tokens, block, end
+):
+    """A shard's rows scored by the Pallas scorer equal the unsharded rows, and
+    the all-gathered shards land on their step rows."""
     from unittest import mock
 
     from jax._src import tpu_info as src_tpu_info
     from jax.experimental.pallas import tpu as pltpu
 
     info = src_tpu_info.get_tpu_info_for_chip(src_tpu_info.ChipVersion.TPU_7X, 1)
-    layout = _small_layout(block_size=64, num_spec=3)
-    spec = Glm53DsaIndexerSpec(layout, H, D, 4, 256, 4)
+    layout = _small_layout(block_size=64, num_spec=query_size - 1)
+    spec = Glm53DsaIndexerSpec(layout, H, D, 4, 256, query_size)
     rng = np.random.default_rng(5)
-    tokens, seqs, pages = 32, 8, 4
+    seqs, pages = 8, 4
     pos = np.zeros(tokens, np.int32)
     pos[0], pos[1], pos[2] = 84, 79, 75
-    pos[3:25] = np.arange(50, 72, dtype=np.int32)
+    pos[3:end] = np.arange(50, 47 + end, dtype=np.int32)
     tables = np.full((seqs, pages), -1, np.int32)
     tables[:4] = np.arange(1, 17, dtype=np.int32).reshape(4, 4)
     meta = (
         jnp.asarray(pos),
-        jnp.asarray([85, 80, 76, 72, 0, 0, 0, 0], jnp.int32),
+        jnp.asarray([85, 80, 76, 47 + end, 0, 0, 0, 0], jnp.int32),
         jnp.asarray(tables.reshape(-1)),
-        jnp.asarray([0, 1, 2, 3, 25, 25, 25, 25, 25], jnp.int32),
+        jnp.asarray([0, 1, 2, 3, end, end, end, end, end], jnp.int32),
         jnp.asarray([3, 4, 4], jnp.int32),
     )
     aux, _ = glm53_dsa_indexer_core(
@@ -556,15 +565,20 @@ def test_row_shard_pallas_scorer_matches_unsharded(shards):
         scorer_interpret=True,
     )
     local = tokens // shards
-    with mock.patch.object(pltpu, "get_tpu_info", return_value=info):
+    with (
+        mock.patch.object(pltpu, "get_tpu_info", return_value=info),
+        mock.patch.object(indexer_op, "_PREFILL_QUERY_CHUNK", 32),
+    ):
         expected = np.asarray(kernel(*args))
         for shard in range(shards):
-            rows = slice(shard * local, (shard + 1) * local)
+            blocks = np.arange(shard, tokens // block, shards)
+            rows = (blocks[:, None] * block + np.arange(block)).reshape(-1)
+            assert rows.size == local
 
-            def place(packed, axis_name, axis, tiled, rows=rows):
-                # The gathered pools of the other shards stay empty here.
+            def place(packed, axis_name, axis, tiled, shard=shard):
+                # Shard-major slots; the other shards' pools stay empty here.
                 full = jnp.full((tokens, packed.shape[1]), kpool.PACKED_POOL_NONE)
-                return full.at[rows].set(packed)
+                return full.at[shard * local : (shard + 1) * local].set(packed)
 
             with mock.patch.object(jax.lax, "all_gather", side_effect=place):
                 got = kernel(
@@ -577,10 +591,12 @@ def test_row_shard_pallas_scorer_matches_unsharded(shards):
             np.testing.assert_array_equal(got[rows], expected[rows])
 
 
-def test_padded_mixed_batch_pallas_scorer_matches_reference():
+@pytest.mark.parametrize("seqs", (8, 64))
+def test_padded_mixed_batch_pallas_scorer_matches_reference(seqs):
     """When `query_start_loc[num_seqs:] == valid_end < tokens` (a padded step,
     e.g. `[1, 1, 1, 22]` padded to bucket `32`), the Pallas scorer
-    `while_loop` must advance past `valid_end` to `tokens` instead of spinning.
+    `while_loop` must advance past `valid_end` to `tokens` instead of spinning,
+    also with more request slots than rows (max_num_seqs > bucket).
     """
     from unittest import mock
 
@@ -592,7 +608,7 @@ def test_padded_mixed_batch_pallas_scorer_matches_reference():
     # `topk_pools=4`: rows with `seq_lens >= 72` see more pools than they select.
     spec = Glm53DsaIndexerSpec(layout, H, D, 4, 256, 1)
     rng = np.random.default_rng(42)
-    tokens, seqs, pages = 32, 8, 4
+    tokens, pages = 32, 4
     aux = jnp.zeros((40, layout.aux_rows, 128), jnp.uint32)
     q = jnp.asarray(rng.standard_normal((tokens, H, D), np.float32), jnp.bfloat16)
     k = jnp.asarray(rng.standard_normal((tokens, D), np.float32), jnp.bfloat16)
@@ -602,10 +618,10 @@ def test_padded_mixed_batch_pallas_scorer_matches_reference():
     pos = np.zeros(tokens, np.int32)
     pos[0], pos[1], pos[2] = 84, 79, 75
     pos[3:25] = np.arange(50, 72, dtype=np.int32)
-    seq_lens = jnp.asarray([85, 80, 76, 72, 0, 0, 0, 0], jnp.int32)
+    seq_lens = jnp.asarray([85, 80, 76, 72] + [0] * (seqs - 4), jnp.int32)
     tables = np.full((seqs, pages), -1, np.int32)
     tables[:4] = np.arange(1, 17, dtype=np.int32).reshape(4, 4)
-    qsl = jnp.asarray([0, 1, 2, 3, 25, 25, 25, 25, 25], jnp.int32)
+    qsl = jnp.asarray([0, 1, 2, 3] + [25] * (seqs - 3), jnp.int32)
     dist = jnp.asarray([3, 4, 4], jnp.int32)
     call_args = (
         aux,
