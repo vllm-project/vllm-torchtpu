@@ -300,13 +300,13 @@ def spec_warmup_mixed_plan(
     tokens, so it can land in any token bucket from the one that holds n.
     The plan adds one step for each such key that the decode steps and the
     full-budget mixed steps (`P`-token prompts) don't reach. The step holds
-    R decoders' verify windows plus n - R prompts of at most `longest`
-    tokens, and takes the most tokens that fit the bucket. The plan picks a
-    verify step first, then the fewest prompts. A step without a verify
-    window builds the seed-path program (`_tpu_build_dflash_inputs_seed`)
-    instead, so the single-request sweep and each batch's first prefill
-    don't count. A key that no verify window fits gets a step of prompts
-    alone, unless those steps reach it.
+    R decoders' verify windows plus n - R prompts of at most
+    max_model_len - 1 - K tokens, and takes the most tokens that fit the
+    bucket and max_num_tokens. The plan picks a verify step first, then the
+    fewest prompts. A step without a verify window builds the seed-path
+    program (`_tpu_build_dflash_inputs_seed`) instead, so the single-request
+    sweep and each batch's first prefill don't count. A key that no verify
+    window fits gets a step of prompts alone, unless those steps reach it.
     """
     # Avoids a top-level import cycle with tpu_runner.py.
     from vllm_torchtpu.runner import tpu_runner
