@@ -3041,6 +3041,70 @@ class TPUModelRunner(GPUModelRunner):
                     n *= 4
                 synchronize_tensors(pools)
 
+    def _side_buffer_pools(self) -> list[torch.Tensor]:
+        """The model's per-block side buffers (`ModelHooks.connector_kv_caches`),
+        checked for one row per KV block."""
+        side = model_hooks(self).connector_kv_caches(self)
+        if not side:
+            return []
+        assert self.kv_cache_config is not None
+        num_blocks = self.kv_cache_config.num_blocks
+        rows = sorted((name, t.shape[0]) for name, t in side.items())
+        if any(n != num_blocks for _, n in rows):
+            raise ValueError(
+                f"side buffers must have one row per KV block ({num_blocks}), "
+                f"got {rows}"
+            )
+        return list(side.values())
+
+    def _apply_side_buffer_block_copies(self, copies) -> None:
+        """Copy the model's per-block side buffers for CoW block copies.
+
+        A partial prefix-cache hit moves a request's shared tail block to a
+        private block and copies its KV there. The side buffers are addressed
+        by the same block ids, so their rows are copied with the same pairs,
+        padded like the dense copy.
+        """
+        pools = self._side_buffer_pools()
+        if not pools:
+            return
+        pairs = [(c.src_block_id, c.dst_block_id) for c in copies]
+        pairs = self._pad_to_bucket(pairs, pad=(0, 0))
+        src_t = stage_h2d_upload(
+            self, torch.tensor([s for s, _ in pairs], dtype=torch.int32)
+        )
+        dst_t = stage_h2d_upload(
+            self, torch.tensor([d for _, d in pairs], dtype=torch.int32)
+        )
+        copy_pool_blocks(pools, src_t, dst_t)
+
+    def _precompile_side_buffer_block_copies(self) -> None:
+        """Warm the side-buffer CoW copy program at every bucket length.
+
+        Only when prefix caching matches at `prefix_match_unit`, the setting
+        that lets a hit end inside a block, and the model has side buffers.
+        Must run while the caches are quiescent, like the dense copy precompile.
+        """
+        cache_config = self.vllm_config.cache_config
+        if not cache_config.enable_prefix_caching or (
+            cache_config.prefix_match_unit is None
+        ):
+            return
+        pools = self._side_buffer_pools()
+        if not pools:
+            return
+        # At most one CoW pair per newly scheduled request per step.
+        with self._precompile_timed("side buffer CoW copies"):
+            synchronize_tensors(pools)
+            limit = self._bucket_len(self.max_num_reqs)
+            n = 8
+            while n <= limit:
+                src = torch.zeros(n, dtype=torch.int32).to(self.device)
+                dst = torch.zeros(n, dtype=torch.int32).to(self.device)
+                copy_pool_blocks(pools, src, dst)
+                n *= 4
+            synchronize_tensors(pools)
+
     def _prepare_async_token_substitution_indices(
         self, start_index: int, num_reqs: int, num_scheduled_tokens_per_req: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray]:
@@ -3352,6 +3416,8 @@ class TPUModelRunner(GPUModelRunner):
             self._apply_kv_cache_block_copies(copies)
         elif use_dense_copy:
             self._apply_dense_kv_cache_block_copies(copies)
+        if copies:
+            self._apply_side_buffer_block_copies(copies)
         return result
 
     def _settle_prev_async_results(self) -> None:

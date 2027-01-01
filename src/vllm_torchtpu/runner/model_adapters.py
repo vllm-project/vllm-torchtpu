@@ -181,6 +181,8 @@ class ModelHooks:
         """Per-block side buffers (first dimension: the KV block count) that
         the host KV offload saves and loads with each block, keyed by a name
         no KV cache layer uses; the runner registers them with the KV caches.
+        The runner also copies their rows with the KV blocks that the
+        scheduler copies (copy-on-write of a partial prefix-cache hit).
 
         Only `TPURaidenOffloadingConnector` moves them, and only for a
         multi-shape KV layout, which it registers array by array (MLA caches

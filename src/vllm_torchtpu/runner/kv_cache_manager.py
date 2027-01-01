@@ -2907,6 +2907,7 @@ class KVCacheManager:
         # these per-layer caches (same gate as the runtime path); compile
         # before any forward runs.
         self.runner._precompile_dense_kv_cache_block_copies()
+        self.runner._precompile_side_buffer_block_copies()
 
         if self.runner.use_spmd:
             # Shard KV Cache
