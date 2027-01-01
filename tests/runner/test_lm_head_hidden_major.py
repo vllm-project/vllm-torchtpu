@@ -197,3 +197,43 @@ def test_separate_head_dtype_is_kept():
     model.logits_processor.head_dtype = torch.float32
     assert runner_utils.relayout_lm_heads(model) == 0
     assert tuple(model.lm_head.weight.shape) == (SHARD, HIDDEN)
+
+
+@pytest.mark.parametrize("draft_rows", [0, 128])
+@pytest.mark.parametrize("rows, expect_kernel", [(64, False), (128, True)])
+def test_top_tokens_dispatches_on_hidden_major_head(
+    monkeypatch, draft_rows, rows, expect_kernel
+):
+    from vllm_torchtpu.runner import greedy_top_tokens
+
+    model = _Model(_head(_weight()))
+    runner_utils.relayout_lm_heads(model, draft_model=model, draft_top1_rows=draft_rows)
+
+    class _FakeTpuTensor(torch.Tensor):
+        @property
+        def device(self):
+            return type("Device", (), {"type": "tpu"})()
+
+    kernel_calls: list[int] = []
+    xla_calls: list[int] = []
+    monkeypatch.setattr(
+        greedy_top_tokens,
+        "_kernel_top_tokens",
+        lambda _proc, _hd, hidden: (
+            kernel_calls.append(hidden.shape[0]),
+            torch.zeros(hidden.shape[0], 1, dtype=torch.int64),
+        )[1],
+    )
+    monkeypatch.setattr(
+        model.logits_processor,
+        "get_top_tokens",
+        lambda _hd, hidden, _bias: (
+            xla_calls.append(hidden.shape[0]),
+            torch.zeros(hidden.shape[0], 1, dtype=torch.int64),
+        )[1],
+    )
+    h = torch.zeros(rows, HIDDEN, dtype=torch.bfloat16).as_subclass(_FakeTpuTensor)
+    out = greedy_top_tokens.top_tokens(model, h)
+    assert out.shape == (rows, 1)
+    assert kernel_calls == ([rows] if expect_kernel else [])
+    assert xla_calls == ([] if expect_kernel else [rows])

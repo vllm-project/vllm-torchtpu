@@ -123,8 +123,12 @@ def bf16x3_calls(monkeypatch):
     return calls
 
 
-def test_fp32_weight_is_split_into_bf16_terms():
+@pytest.mark.parametrize("k_major", [False, True])
+def test_fp32_weight_is_split_into_bf16_terms(monkeypatch, k_major):
     """The [E, H] fp32 weight stays; a [3, E, H] bf16 split sums back to it."""
+    from vllm_torchtpu import envs
+
+    monkeypatch.setattr(envs, "TPU_GATE_LINEAR_BF16_K_MAJOR", k_major)
     weight = _router_weight()
     gate = _loaded_gate(weight)
     assert type(gate) is TpuGateLinear
@@ -215,6 +219,10 @@ def test_bf16_gate_stores_its_weight_k_major_only_when_opted_in(monkeypatch):
     logits, _ = gate(x)
     want = torch.nn.functional.linear(x, weight.to(BF16))
     torch.testing.assert_close(logits, want, rtol=1e-2, atol=1e-2)
+
+    biased = _loaded_gate(weight, params_dtype=BF16, out_dtype=None, bias=True)
+    assert type(biased.quant_method) is UnquantizedLinearMethod
+    assert biased.weight.shape == (ROUTER_EXPERTS, ROUTER_HIDDEN)
 
 
 def test_reload_rebuilds_the_split():
