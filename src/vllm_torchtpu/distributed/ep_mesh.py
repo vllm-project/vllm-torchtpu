@@ -36,6 +36,7 @@ import torch
 from vllm.distributed import parallel_state
 
 import vllm_torchtpu.envs as envs
+from vllm_torchtpu import model_features
 from vllm_torchtpu.distributed.dcp import get_dcp_world_size
 from vllm_torchtpu.distributed.mesh_utils import (
     _get_current_global_rank,
@@ -215,7 +216,8 @@ def _ep_mesh_order(device_ids: tuple[int, ...]) -> tuple[int, ...]:
 
     With MOE_FUSED_EP_SORTED_GATHER the mesh stays in rank order too, and the
     activation all-gather gets the device-id order on its own instead; see
-    `ep_sorted_gather_group`.
+    `ep_sorted_gather_group`. So does a model that turns on the shared
+    feature `ep_mesh_rank_order`.
     """
     if len(set(device_ids)) != len(device_ids):
         raise RuntimeError(
@@ -226,6 +228,7 @@ def _ep_mesh_order(device_ids: tuple[int, ...]) -> tuple[int, ...]:
         get_pcp_world_size() > 1
         or get_dcp_world_size() > 1
         or envs.MOE_FUSED_EP_SORTED_GATHER
+        or model_features.current().ep_mesh_rank_order
     ):
         return tuple(ep_ranks)
     return tuple(sorted(ep_ranks, key=device_ids.__getitem__))
