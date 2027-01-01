@@ -7458,7 +7458,8 @@ class TPUModelRunner(GPUModelRunner):
         elif device_qsl_mask:
             logger.warning_once(
                 "additional_config[%r]=True has no effect without "
-                "TPU_MOE_SKIP_PADDED_TOKENS=1 or tpu_moe_routing_counts_dir.",
+                "TPU_MOE_SKIP_PADDED_TOKENS=1, tpu_moe_routing_counts_dir, "
+                "or tpu_moe_exchange.skip_padded_tokens.",
                 MOE_DEVICE_PADDING_MASK_KEY,
             )
 

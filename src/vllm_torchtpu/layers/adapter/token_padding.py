@@ -260,9 +260,13 @@ def should_create_padding_state(
 def device_qsl_mask_enabled(vllm_config: Any) -> bool:
     """Whether `vllm_config` activates `TokenPaddingState(use_device_qsl_mask=True)`.
 
-    Uses the same activation predicate as `TPUModelRunner.load_model` so callers
-    that initialize before `TokenPaddingState` is created (such as
-    `Eagle3Proposer._resolve_draft_rows`) agree with the runner.
+    Uses the same config-only activation predicate as
+    `TPUModelRunner.load_model` so callers that initialize before
+    `TokenPaddingState` is created (such as
+    `Eagle3Proposer._resolve_draft_rows`) agree with the runner. Does not cover
+    the model-dependent MoE exchange trigger
+    (`tpu_moe_exchange.skip_padded_tokens`), which `load_model` checks after
+    loading the model and drafter.
     """
     return bool(
         additional_config_bool(vllm_config, MOE_DEVICE_PADDING_MASK_KEY)
