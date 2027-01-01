@@ -68,7 +68,11 @@ def pack_metadata(
     valid = all_seqs < end_seq
     rows = [None] * _NUM_ROWS
     # Same blocks as `_GranuleStateRef._ckpt_state_idx` with one checkpoint.
-    rows[_READ_IDX] = ckpt_indices[all_seqs, read_offsets]
+    if ckpt_indices.shape[1] == 1:
+        # What the gather reads at any offset (its indices clamp), as a slice.
+        rows[_READ_IDX] = ckpt_indices[:, 0]
+    else:
+        rows[_READ_IDX] = ckpt_indices[all_seqs, read_offsets]
     rows[_WRITE_IDX] = ckpt_indices[:, 0]
     rows[_ROW] = query_start_loc[:-1]
     rows[_R_SIZE] = jnp.where(valid, query_lens, 0)

@@ -36,6 +36,27 @@ def mask_prefill_ckpt_requests(
     return jnp.where(has_ckpt, offsets, 0), jnp.where(has_ckpt, indices, -1)
 
 
+def _roll_to_front(x: jax.Array, start: jax.Array) -> jax.Array:
+    """jnp.roll(x, -start, axis=0): x[(i + start) mod n] at i, as one select-reduce.
+
+    jnp.roll's dynamic form (a doubled copy, then a dynamic slice) costs two
+    ops per array; this one fuses with its neighbours.
+    """
+    n = x.shape[0]
+    positions = jnp.arange(n)
+    src = positions + jnp.remainder(start, n)
+    src = jnp.where(src >= n, src - n, src)
+    picks = (positions[None, :] == src[:, None]).reshape(n, n, *[1] * (x.ndim - 1))
+    return jnp.sum(jnp.where(picks, x[None], 0), axis=1)
+
+
+def _tile_owners(s_idx_to_start_p_id: jax.Array, max_tiles: int) -> jax.Array:
+    """The last sequence whose tiles start at or before each tile."""
+    tiles = jnp.arange(max_tiles)
+    starts_by_tile = s_idx_to_start_p_id[None, :-1] <= tiles[:, None]
+    return jnp.sum(starts_by_tile, axis=1, dtype=jnp.int32) - 1
+
+
 def compute_batched_seq_metadata(
     cfg: config.GDNConfig,
     seq_lens: jax.Array,
@@ -118,20 +139,24 @@ def compute_per_seq_metadata(
     all_tiles = jnp.arange(max_tiles)
 
     # Shift to ensure first element is for start_seq.
-    query_start_loc = jnp.roll(query_start_loc, shift=-start_seq)
-    seq_lens = jnp.roll(seq_lens, shift=-start_seq)
-    state_indices = jnp.roll(state_indices, shift=-start_seq)
-    read_offsets = jnp.roll(read_offsets, shift=-start_seq)
+    query_start_loc = _roll_to_front(query_start_loc, start_seq)
+    seq_lens = _roll_to_front(seq_lens, start_seq)
+    state_indices = _roll_to_front(state_indices, start_seq)
+    read_offsets = _roll_to_front(read_offsets, start_seq)
     if ckpt_indices is not None:
         # Sequence-major axis only: the checkpoint axis must stay put or the
-        # read offset would select another slot's block.
-        ckpt_indices = jnp.roll(ckpt_indices, shift=-start_seq, axis=0)
+        # read offset would select another slot's block. A single checkpoint
+        # rolls flat, as the state indices it is derived from (XLA CSEs it).
+        if ckpt_indices.shape[1] == 1:
+            ckpt_indices = _roll_to_front(ckpt_indices[:, 0], start_seq)[:, None]
+        else:
+            ckpt_indices = _roll_to_front(ckpt_indices, start_seq)
     has_prefill_ckpt_input = prefill_ckpt_offsets is not None
     assert has_prefill_ckpt_input == (prefill_ckpt_indices is not None)
     if prefill_ckpt_offsets is not None:
         assert prefill_ckpt_indices is not None
-        prefill_ckpt_offsets = jnp.roll(prefill_ckpt_offsets, shift=-start_seq)
-        prefill_ckpt_indices = jnp.roll(prefill_ckpt_indices, shift=-start_seq)
+        prefill_ckpt_offsets = _roll_to_front(prefill_ckpt_offsets, start_seq)
+        prefill_ckpt_indices = _roll_to_front(prefill_ckpt_indices, start_seq)
 
     query_lens = query_start_loc[1:] - query_start_loc[:-1]
     # NOTE: query_lens is used for calculating num_tiles. Defensive programming
@@ -162,37 +187,45 @@ def compute_per_seq_metadata(
         )
     else:
         s_idx_to_num_tiles = pl.cdiv(query_lens, cfg.chunk_size)
-    # Calculate starting p_id of each sequence.
-    s_idx_to_start_p_id = jnp.cumulative_sum(s_idx_to_num_tiles, include_initial=True)
-    # Map tile index to seq index.
-    # Consider following case:
-    # all_seqs = [0 1 2 3 4]
-    # s_idx_to_num_tiles = [1 2 3 0 1]
-    # jnp.repeat will return following results:
-    # p_id_to_s_idx = [0 1 1 2 2 2 4]
-    # This means p_id_to_s_idx[i] will point to its corresponding seq index.
-
-    # NOTE: To make jnp.repeat jit compilable, we add total_repeat_length. This
-    # introduces padding to p_id_to_s_idx[i] where i >= num_tiles. Since the
-    # kernel only checks value up-to p_id_to_s_idx[num_tiles-1], padded value
-    # will not impact kernel execution.
-    p_id_to_s_idx = jnp.repeat(
-        all_seqs, s_idx_to_num_tiles, total_repeat_length=max_tiles
+    # Calculate starting p_id of each sequence: the exclusive cumulative sum,
+    # as a masked sum (a cumulative sum lowers to a reduce-window and copies).
+    s_idx_to_start_p_id = jnp.sum(
+        jnp.where(
+            all_seqs[None, :] < jnp.arange(max_seqs + 1)[:, None],
+            s_idx_to_num_tiles[None, :],
+            0,
+        ),
+        axis=1,
     )
+    # Map tile index to seq index: the last sequence whose tiles start at or
+    # before the tile. Consider following case:
+    # s_idx_to_num_tiles = [1 2 3 0 1]
+    # s_idx_to_start_p_id = [0 1 3 6 6 7]
+    # p_id_to_s_idx = [0 1 1 2 2 2 4 4 ...]
+    # For the non-negative tile counts above this equals jnp.repeat(all_seqs,
+    # s_idx_to_num_tiles, total_repeat_length=max_tiles), the padding past
+    # num_tiles included (the kernel never reads it). Compares over the
+    # [tile, seq] grid, and selects by it for the per-tile reads below, fuse
+    # into a few reductions; the repeat (a scatter) and one gather per read
+    # each cost an op.
+    p_id_to_s_idx = _tile_owners(s_idx_to_start_p_id, max_tiles)
+    is_tile_seq = all_seqs[None, :] == p_id_to_s_idx[:, None]
+
+    def per_tile(s_idx_values: jax.Array) -> jax.Array:
+        """s_idx_values[p_id_to_s_idx], for `max_seqs` values."""
+        return jnp.sum(jnp.where(is_tile_seq, s_idx_values[None, :], 0), axis=1)
+
     # Map program id (p_id) to tile id of a sequence.
-    p_id_to_t_id = all_tiles - s_idx_to_start_p_id[p_id_to_s_idx]
+    p_id_to_t_id = all_tiles - per_tile(s_idx_to_start_p_id[:-1])
     if ckpt_split_row is not None and s_idx_to_num_pre_ckpt_tiles is not None:
-        num_pre_ckpt_tiles = s_idx_to_num_pre_ckpt_tiles[p_id_to_s_idx]
+        num_pre_ckpt_tiles = per_tile(s_idx_to_num_pre_ckpt_tiles)
         is_pre_ckpt = p_id_to_t_id < num_pre_ckpt_tiles
+        tile_split_row = per_tile(ckpt_split_row)
         segment_start = jnp.where(
-            is_pre_ckpt,
-            query_start_loc[p_id_to_s_idx],
-            ckpt_split_row[p_id_to_s_idx],
+            is_pre_ckpt, per_tile(query_start_loc[:-1]), tile_split_row
         )
         segment_end = jnp.where(
-            is_pre_ckpt,
-            ckpt_split_row[p_id_to_s_idx],
-            query_start_loc[p_id_to_s_idx + 1],
+            is_pre_ckpt, tile_split_row, per_tile(query_start_loc[1:])
         )
         segment_t_id = jnp.where(
             is_pre_ckpt, p_id_to_t_id, p_id_to_t_id - num_pre_ckpt_tiles
@@ -201,10 +234,10 @@ def compute_per_seq_metadata(
         p_id_to_r_size = jnp.minimum(segment_end - p_id_to_r_base, cfg.tile_size)
     else:
         # Map tile index to starting row of its activation.
-        p_id_to_r_base = query_start_loc[p_id_to_s_idx] + p_id_to_t_id * cfg.chunk_size
+        p_id_to_r_base = per_tile(query_start_loc[:-1]) + p_id_to_t_id * cfg.chunk_size
         # Calculate number of rows to calculate / fetch for each tile.
         p_id_to_r_size = jnp.minimum(
-            query_start_loc[p_id_to_s_idx + 1] - p_id_to_r_base,
+            per_tile(query_start_loc[1:]) - p_id_to_r_base,
             cfg.tile_size,
         )
 
@@ -214,7 +247,7 @@ def compute_per_seq_metadata(
     # last tile of a sequence.
     has_initial_state = (seq_lens - query_lens) > 0
     p_id_is_first_tile = p_id_to_t_id == 0
-    p_id_is_last_tile = p_id_to_t_id == (s_idx_to_num_tiles[p_id_to_s_idx] - 1)
+    p_id_is_last_tile = p_id_to_t_id == (per_tile(s_idx_to_num_tiles) - 1)
 
     # NOTE: Since query_lens[i] = 0 where i >= num_seqs, s_idx_to_num_tiles[i]
     # where i >= num_seqs will also be 0. Therefore, s_idx_to_num_tiles.sum()
