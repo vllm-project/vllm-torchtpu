@@ -30,9 +30,8 @@ def _require_tpu() -> None:
         pytest.skip(f"Requires TPU backend, found {jax.default_backend()!r}.")
 
 
-@pytest.mark.parametrize("tpu_version", [6, 7])
-def test_swa_decode_and_prefill_block_sizes_exact(monkeypatch, tpu_version):
-    monkeypatch.setattr(rpa_v3, "get_tpu_version", lambda: tpu_version)
+def test_swa_decode_and_prefill_block_sizes_exact_v7(monkeypatch):
+    monkeypatch.setattr(rpa_v3, "get_tpu_version", lambda: 7)
     common = dict(
         q_dtype=jnp.bfloat16,
         kv_dtype=jnp.bfloat16,
@@ -56,14 +55,10 @@ def test_swa_decode_and_prefill_block_sizes_exact(monkeypatch, tpu_version):
     pre_swa = get_default_block_sizes(
         **common, case=RpaCase.PREFILL, sliding_window=1024
     )
-    if tpu_version == 7:
-        assert pre_global["bkv_sz"] == 2048 and pre_global["bkv_csz"] == 512
-        assert pre_swa["bkv_sz"] == 1024 and pre_swa["bkv_csz"] == 512
-    else:
-        assert pre_global["bkv_sz"] == 1024 and pre_global["bkv_csz"] == 512
-        assert pre_swa["bkv_sz"] == 1024 and pre_swa["bkv_csz"] == 512
+    assert pre_global["bkv_sz"] == 2048 and pre_global["bkv_csz"] == 512
+    assert pre_swa["bkv_sz"] == 1024 and pre_swa["bkv_csz"] == 512
 
-    # Smaller windows exercise both the v6 PREFILL cap and the prefill bkv_csz cap.
+    # Smaller windows exercise both the PREFILL cap and the prefill bkv_csz cap.
     pre_sw768 = get_default_block_sizes(
         **common, case=RpaCase.PREFILL, sliding_window=768
     )
@@ -120,8 +115,9 @@ def test_ragged_paged_attention_forwards_sliding_window_to_block_sizes(monkeypat
     ]
 
 
-def test_swa_cap_does_not_change_tpu_v5(monkeypatch):
-    monkeypatch.setattr(rpa_v3, "get_tpu_version", lambda: 5)
+@pytest.mark.parametrize("tpu_version", [5, 6])
+def test_swa_cap_does_not_change_pre_v7(monkeypatch, tpu_version):
+    monkeypatch.setattr(rpa_v3, "get_tpu_version", lambda: tpu_version)
     common = dict(
         q_dtype=jnp.bfloat16,
         kv_dtype=jnp.bfloat16,

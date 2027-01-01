@@ -1642,11 +1642,11 @@ def get_default_block_sizes(
     bkv_sz = align_to(bkv_sz, page_size)
     bkv_csz = align_to(bkv_csz, page_size)
 
-    # Cap KV block sizes on TPU v6+ decode/prefill for sliding-window attention
+    # Cap KV block sizes on TPU v7+ decode/prefill for sliding-window attention
     # so the kernel does not fetch 4x-8x more KV pages than the active window,
     # while preserving page alignment and bkv_sz % bkv_csz == 0.
     if (
-        tpu_version >= 6
+        tpu_version >= 7
         and sliding_window is not None
         and sliding_window > 0
         and case in (RpaCase.DECODE, RpaCase.PREFILL)
