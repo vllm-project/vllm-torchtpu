@@ -240,8 +240,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     # Only changes LIBTPU_INIT_ARGS, which is hashed on its own.
     "SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES",
     # A static expert placement permutes expert weights and router tables at
-    # load (layers/adapter/expert_placement.py); every program is the unplaced
-    # model's, so a placed server reuses its compile cache.
+    # load (layers/adapter/expert_placement.py); shared programs are the unplaced
+    # model's (a model directory with others adds its own compile key factor).
     "TPU_EXPERT_PLACEMENT",
     # Pooling: the static pooler is a separate backend="tpu" helper outside the
     # backbone graph, and the KV cap reaches the hash through num_gpu_blocks.
@@ -286,6 +286,9 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # And the routing MoE op (`pallas::routing_moe`), whose body this module
     # builds with `jax_op` around tokamax's kernel.
     "vllm_torchtpu/layers/adapter/routing_moe.py",
+    # And the candidate verify ops (`pallas::candidate_verify_*`), whose
+    # bodies and the exchange's mesh this module builds with `jax_op`.
+    "vllm_torchtpu/layers/adapter/sample/candidate_sampling.py",
     # And the mesh they export with: `build_ep_mesh` and `build_tp_mesh` decide
     # the axis, shape, and device order (DeviceAssignment) the kernels run on.
     "vllm_torchtpu/distributed/ep_mesh.py",
@@ -313,6 +316,7 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # `stage_len` decides whether the target RPA ops are built with a PREFILL
     # stage of 1 + K queries (a static `chunk_prefill_size`).
     "vllm_torchtpu/runner/verify_prefill_stage.py",
+    "vllm_torchtpu/layers/adapter/gated_mlp_fp8.py",
     "vllm_torchtpu/layers/adapter/linear_common.py",
     "vllm_torchtpu/layers/adapter/rmsnorm_fp8.py",
     "vllm_torchtpu/layers/adapter/router_topk.py",
@@ -569,7 +573,7 @@ def compute_tpu_compilation_hash(
         # flipping the gate keeps the cache.
         "gdn_prefill_checkpoint": prefill_checkpoint_enabled(vllm_config),
         # Resolved bool (raw key stripped in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS)
-        # so `{}` and `{"tpu_rope_in_graph": true}` share caches.
+        # so `{}` and `{"tpu_rope_in_graph": false}` share caches.
         "rope_in_graph": rope_in_graph_flag.in_graph_enabled(vllm_config),
         "scheduler": {
             "max_model_len": vllm_config.model_config.max_model_len,
