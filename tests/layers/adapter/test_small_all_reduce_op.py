@@ -354,10 +354,22 @@ def test_a_large_tp_pair_block_falls_back_and_reads_the_pair_rank(
     assert torch.isnan(op.all_reduce_or(x, PAIR, _fallback)).all()
 
 
-def test_a_forced_region_takes_the_tp_pair_kernel_above_the_cap(armed, pair_armed):
+def test_a_forced_region_takes_the_tp_pair_kernel_above_the_cap(
+    armed, pair_armed, monkeypatch
+):
+    """As on the mesh: the bounded MTP loop graph is traced outside the
+    warmup, and its forced region takes the TP-pair kernel at any row
+    count. Without the region, a trace outside the warmup keeps the
+    collective, even for a small block."""
+    monkeypatch.setattr(op.shape_variants, "in_warmup", lambda: False)
     x = _block(op.MAX_ROWS * 2)
+    fallback = Mock(return_value=object())
     with op.force_small_all_reduce():
-        assert op.all_reduce_or(x, PAIR, _fallback) is pair_armed.return_value
+        assert op.all_reduce_or(x, PAIR, fallback) is pair_armed.return_value
+        with op.force_small_all_reduce(enabled=False):
+            assert op.all_reduce_or(x, PAIR, fallback) is fallback.return_value
+    assert op.all_reduce_or(_block(8), PAIR, fallback) is fallback.return_value
+    assert pair_armed.call_count == 1
 
 
 @pytest.mark.parametrize(
