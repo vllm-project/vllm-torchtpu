@@ -292,10 +292,10 @@ block. A file without the block, or with a block that has no `state`, is in
 
 - `development`: the setup is still below its target. Anyone may update the
   baseline.
-- `frozen`: the setup met its target. The gated values, the state, the owner,
-  and the existing `approval` record change only when the same change adds a
-  new `approval` record whose `approver` is the `owner` named in the file
-  before the change.
+- `frozen`: the setup met its target. The gated values, `_meta`, the state,
+  the owner, and the existing `approval` record change only when the same
+  change adds a new `approval` record whose `approver` is the `owner` named in
+  the file before the change.
 
 ```json
 {
@@ -314,8 +314,10 @@ block. A file without the block, or with a block that has no `state`, is in
 The rule in detail:
 
 - The gated values are all top-level keys that do not start with `_`, compared
-  with JSON type equality (`1` and `true` are distinct). Other `_` keys, such
-  as `_source`, change freely.
+  with JSON type equality (`1` and `true` are distinct). When present, `_meta`
+  is also covered by the freeze check so changing load parameters on a frozen
+  golden requires owner approval. Other `_` keys, such as `_source`, change
+  freely.
 - A `frozen` block must name an `owner`. `approval` is optional and needs both
   `approver` and `reference`. Each of the three is a non-empty string with
   leading and trailing whitespace stripped before comparison; `owner` and

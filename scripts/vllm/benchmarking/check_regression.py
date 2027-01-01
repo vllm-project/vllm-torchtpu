@@ -391,21 +391,37 @@ def find_eval_results_jsons(results_dir: Path) -> list[Path]:
     return list(results_dir.rglob("results_*.json"))
 
 
-def _load_raw_eval_results(results_dir: Path) -> dict[str, dict]:
-    """Read and merge raw `results` mappings from `results_*.json` oldest-first."""
+def _read_eval_results_docs(results_dir: Path) -> list[tuple[Path, dict[str, Any]]]:
+    """Read `results_*.json` documents oldest-first, raising ValueError if corrupt."""
     jsons = find_eval_results_jsons(results_dir)
     if not jsons:
-        return {}
-    # One results file per lm-eval task; oldest first so a re-run wins.
-    raw_results: dict[str, dict] = {}
+        return []
+    docs: list[tuple[Path, dict[str, Any]]] = []
     for path in sorted(jsons, key=lambda p: p.stat().st_mtime):
         try:
-            with path.open() as fh:
-                loaded = json.load(fh).get("results") or {}
-                if isinstance(loaded, dict):
-                    raw_results.update(loaded)
-        except (OSError, json.JSONDecodeError) as e:
-            print(f"Warning: failed to parse {path}: {e}", file=sys.stderr)
+            with path.open(encoding="utf-8") as fh:
+                doc = json.load(fh)
+        except (OSError, ValueError) as e:
+            raise ValueError(f"cannot read {path}: {e}") from e
+        if not isinstance(doc, dict):
+            raise ValueError(f"cannot read {path}: expected a JSON object")
+        raw_results = doc.get("results")
+        if raw_results is not None and not isinstance(raw_results, dict):
+            raise ValueError(
+                f"cannot read {path}: expected 'results' to be a JSON object"
+            )
+        docs.append((path, doc))
+    return docs
+
+
+def _load_raw_eval_results(results_dir: Path) -> dict[str, dict]:
+    """Read and merge raw `results` mappings from `results_*.json` oldest-first."""
+    # One results file per lm-eval task; oldest first so a re-run wins.
+    raw_results: dict[str, dict] = {}
+    for _path, doc in _read_eval_results_docs(results_dir):
+        loaded = doc.get("results")
+        if isinstance(loaded, dict):
+            raw_results.update(loaded)
     return raw_results
 
 
@@ -708,74 +724,9 @@ def _validate_bench_serve_params(
     load_params: dict[str, Any], config_data: dict[str, Any]
 ) -> list[str]:
     """Compare declared bench_serve load params against results_dir/config.json."""
-    mismatches: list[str] = []
-    if "isl_osl" in load_params:
-        expected_isl_osl = [str(item) for item in load_params["isl_osl"]]
-        raw_isl_osl = config_data.get("isl_osl_configs")
-        actual_isl_osl = raw_isl_osl.split() if isinstance(raw_isl_osl, str) else []
-        if sorted(actual_isl_osl) != sorted(expected_isl_osl):
-            mismatches.append(
-                f"isl_osl expected {expected_isl_osl!r}, got {actual_isl_osl!r}"
-            )
-    if "concurrency" in load_params:
-        expected_conc = [int(item) for item in load_params["concurrency"]]
-        raw_conc = config_data.get("concurrency_options")
-        actual_conc: list[int] | None = None
-        if isinstance(raw_conc, str):
-            try:
-                actual_conc = [int(tok) for tok in raw_conc.split()]
-            except ValueError:
-                actual_conc = None
-        if actual_conc is None or sorted(actual_conc) != sorted(expected_conc):
-            mismatches.append(
-                f"concurrency expected {expected_conc!r}, got {raw_conc!r}"
-            )
-    if "num_prompts" in load_params:
-        expected_prompts = int(load_params["num_prompts"])
-        actual_prompts = baseline_policy.finite_number(config_data.get("num_prompts"))
-        if actual_prompts is None or int(actual_prompts) != expected_prompts:
-            mismatches.append(
-                f"num_prompts expected {expected_prompts!r}, "
-                f"got {config_data.get('num_prompts')!r}"
-            )
-    if "random_range_ratio" in load_params:
-        expected_ratio = float(load_params["random_range_ratio"])
-        actual_ratio = baseline_policy.finite_number(
-            config_data.get("random_range_ratio")
-        )
-        if actual_ratio is None or not math.isclose(
-            actual_ratio, expected_ratio, rel_tol=0.0, abs_tol=1e-9
-        ):
-            mismatches.append(
-                f"random_range_ratio expected {expected_ratio!r}, "
-                f"got {config_data.get('random_range_ratio')!r}"
-            )
-    if "temperature" in load_params:
-        expected_temp = float(load_params["temperature"])
-        actual_temp = baseline_policy.finite_number(
-            config_data.get("benchmark_temperature")
-        )
-        if actual_temp is None or not math.isclose(
-            actual_temp, expected_temp, rel_tol=0.0, abs_tol=1e-9
-        ):
-            mismatches.append(
-                f"temperature expected {expected_temp!r}, "
-                f"got {config_data.get('benchmark_temperature')!r}"
-            )
-    return mismatches
-
-
-def _parse_lm_eval_seed(raw_seed: str) -> tuple[int | None, ...]:
-    parts = [part.strip() for part in raw_seed.split(",")]
-    parsed: list[int | None] = []
-    for part in parts:
-        if part.lower() == "none" or part == "":
-            parsed.append(None)
-        else:
-            parsed.append(int(part))
-    if len(parsed) == 1:
-        return (parsed[0], parsed[0], parsed[0], parsed[0])
-    return tuple(parsed)
+    return _import_validate_evals().validate_bench_serve_params(
+        load_params, config_data
+    )
 
 
 def _extract_model_arg_int(model_args: Any, key: str) -> int | None:
@@ -812,19 +763,9 @@ def _validate_lm_eval_params(
     if not any(key in load_params for key in verifiable_keys):
         return []
 
-    jsons = sorted(
-        find_eval_results_jsons(results_dir), key=lambda p: p.stat().st_mtime
-    )
     matched_task = False
     matched_cfg: dict[str, Any] | None = None
-    for path in jsons:
-        try:
-            with path.open(encoding="utf-8") as fh:
-                doc = json.load(fh)
-        except (OSError, ValueError):
-            continue
-        if not isinstance(doc, dict):
-            continue
+    for _path, doc in _read_eval_results_docs(results_dir):
         results = doc.get("results")
         if isinstance(results, dict) and task in results:
             matched_task = True
@@ -857,22 +798,23 @@ def _validate_lm_eval_params(
             )
     if "seed" in load_params:
         seed_keys = ("random_seed", "numpy_seed", "torch_seed", "fewshot_seed")
+        validate_evals = _import_validate_evals()
         try:
-            expected_seeds = _parse_lm_eval_seed(str(load_params["seed"]))
+            expected_seeds = validate_evals.parse_lm_eval_seed(str(load_params["seed"]))
         except ValueError:
-            expected_seeds = ()
-        if len(expected_seeds) != 4:
             mismatches.append(f"invalid seed spec {load_params['seed']!r}")
-        elif not all(k in matched_cfg for k in seed_keys):
-            mismatches.append(
-                f"seed expected {expected_seeds!r}, got missing seed fields in config"
-            )
         else:
-            actual_seeds = tuple(matched_cfg.get(k) for k in seed_keys)
-            if actual_seeds != expected_seeds:
+            if not all(k in matched_cfg for k in seed_keys):
                 mismatches.append(
-                    f"seed expected {expected_seeds!r}, got {actual_seeds!r}"
+                    f"seed expected {expected_seeds!r}, "
+                    "got missing seed fields in config"
                 )
+            else:
+                actual_seeds = tuple(matched_cfg.get(k) for k in seed_keys)
+                if actual_seeds != expected_seeds:
+                    mismatches.append(
+                        f"seed expected {expected_seeds!r}, got {actual_seeds!r}"
+                    )
     return mismatches
 
 
@@ -1032,15 +974,20 @@ def evaluate_eval_manifest(
             )
             continue
 
-        if load_spec.runner not in validate_evals.SUPPORTED_FLOW_RUNNERS:
+        try:
+            validate_evals.validate_active_flow_check(
+                load_spec,
+                check,
+                label=validate_evals._display_rel_path(
+                    manifest_path, contract.repo_root
+                ),
+            )
+        except ValueError as exc:
             return _build_error_gate_result(
                 eval_id=manifest.eval_id,
                 engine=manifest.engine,
                 accelerator=detected_accelerator,
-                message=(
-                    f"unsupported active runner {load_spec.runner!r} for check "
-                    f"{check.load!r}"
-                ),
+                message=str(exc),
                 schemas_dir=contract.schemas_dir,
             )
 
@@ -1200,7 +1147,9 @@ def evaluate_eval_manifest(
                         "metric": row.metric,
                         "direction": "higher_is_better",
                         "actual": None if missing_res else row.actual,
-                        "golden": row.baseline if row.gated else None,
+                        "golden": None
+                        if (missing_res or not row.gated)
+                        else row.baseline,
                         "delta": None if missing_res else row.delta,
                         "ratio": None,
                         "allowed_drop": row.allowed_drop,
@@ -1835,7 +1784,11 @@ def main() -> int:
     if args.mode == "perf":
         return _run_perf_check(parser, args, tolerance)
 
-    results = load_eval_results(args.results_dir[0])
+    try:
+        results = load_eval_results(args.results_dir[0])
+    except ValueError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 2
     if not results:
         print(
             f"ERROR: no results_*.json found under {args.results_dir[0]}",

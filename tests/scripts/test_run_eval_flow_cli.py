@@ -2464,6 +2464,7 @@ def _seed_eval_manifest_fixture(
                     "concurrency": [64],
                     "random_range_ratio": 0.8,
                     "temperature": 0,
+                    "warmup_runs": 1,
                 },
             },
             "isl1024_osl1024_c64": {
@@ -3155,12 +3156,12 @@ def test_eval_manifest_trap_exits_2_on_error_and_preserves_term_signal(flow):
         start_new_session=True,
     )
     try:
-        deadline = time.monotonic() + 10.0
+        deadline = time.monotonic() + 60.0
         while not marker.exists() and time.monotonic() < deadline:
             time.sleep(0.05)
         assert marker.exists(), "lm_eval stub did not start in time"
         os.killpg(child.pid, signal.SIGTERM)
-        out, err = child.communicate(timeout=10)
+        out, err = child.communicate(timeout=60)
     finally:
         with contextlib.suppress(ProcessLookupError):
             os.killpg(child.pid, signal.SIGKILL)
@@ -3202,20 +3203,31 @@ def test_eval_manifest_clears_stale_gate_on_early_errors_and_default_dir(flow):
     assert bad_url_payload["verdict"] == "ERROR"
     assert "invalid --base-url" in bad_url_payload["message"]
 
-    # 1c. Missing --eval value and unknown flag under --eval both exit 2.
-    proc_bare_eval = subprocess.run(
-        ["bash", str(flow._bench_dir / "run_eval_flow.sh"), "--eval"],
-        cwd=str(flow._repo),
-        env=flow._base_env(),
-        capture_output=True,
-        text=True,
-    )
-    assert proc_bare_eval.returncode == 2
-
-    proc_unknown_flag = _run_eval_manifest(
-        flow, eval_id, "--bogus", env={"TPU_ACCELERATOR_TYPE": "tpu7x"}
-    )
-    assert proc_unknown_flag.returncode == 2
+    # 1c. Missing --eval value and unknown flags in any order exit 2 and clear
+    # any stale gate_result.json in --results-dir.
+    for bad_args in (
+        ["--eval"],
+        ["--bogus", "--eval", eval_id],
+        ["--results-dir", "--eval", eval_id],
+        ["--results-dir", str(flow.results_dir), "--eval", eval_id, "--bogus"],
+        ["--bogus", "--results-dir", str(flow.results_dir), "--eval", eval_id],
+        ["--results-dir", str(flow.results_dir), "--eval", ""],
+    ):
+        stale_explicit.write_text(json.dumps({"verdict": "PASS"}))
+        proc_parse = subprocess.run(
+            ["bash", str(flow._bench_dir / "run_eval_flow.sh"), *bad_args],
+            cwd=str(flow._repo),
+            env=flow._base_env({"TPU_ACCELERATOR_TYPE": "tpu7x"}),
+            capture_output=True,
+            text=True,
+        )
+        assert proc_parse.returncode == 2, (
+            bad_args,
+            proc_parse.stdout,
+            proc_parse.stderr,
+        )
+        if str(flow.results_dir) in bad_args:
+            assert not stale_explicit.exists(), bad_args
 
     # 2. Default results dir via ARTIFACTS_DIR (no --results-dir flag) + resolve fail.
     artifacts_dir = flow._tmp_path / "artifacts"
@@ -3299,8 +3311,8 @@ def test_eval_manifest_clears_stale_gate_on_early_errors_and_default_dir(flow):
     assert json.loads(legacy_gate.read_text())["verdict"] == "PASS"
 
 
-def test_eval_manifest_unsets_caller_bench_env_vars_and_keeps_warmup(flow):
-    """Under --eval, ambient protocol env vars are unset while warmup stays allowed."""
+def test_eval_manifest_unsets_caller_bench_env_vars_including_warmup(flow):
+    """Under --eval, ambient protocol env vars (including warmup) cannot hijack."""
     flow.stub_python_script("upload_results")
     eval_id = _seed_eval_manifest_fixture(flow, config_name="env-isolation")
     # Use a fallback assignment for BENCHMARK_TEMPERATURE so an ambient value
@@ -3383,7 +3395,7 @@ def test_eval_manifest_unsets_caller_bench_env_vars_and_keeps_warmup(flow):
             "BENCHMARK_MODE": "spec_bench",
             "MM_EVAL_LIMIT": "99",
             "MM_EVAL_BATCH_SIZE": "11",
-            "BENCHMARK_WARMUP_RUNS": "1",
+            "BENCHMARK_WARMUP_RUNS": "5",
         },
     )
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
@@ -3403,3 +3415,34 @@ def test_eval_manifest_unsets_caller_bench_env_vars_and_keeps_warmup(flow):
     assert all("max_gen_toks=5" not in arg for arg in lm_argv)
     assert flow.values("evalscope", "--limit") == ["4"]
     assert flow.values("evalscope", "--eval-batch-size") == ["128"]
+
+
+def test_eval_manifest_fails_before_server_boot_on_sh_config_drift(flow):
+    """Legacy configs/<engine>.sh drifting from bench_serve load fails pre-boot."""
+    flow.stub_python_script("upload_results")
+    eval_id = _seed_eval_manifest_fixture(flow, config_name="drift-preboot")
+    # Drift CONCURRENCY_OPTIONS and BENCHMARK_WARMUP_RUNS inside legacy .sh.
+    flow.write_config(
+        "drift-preboot",
+        f'MODEL="{_CONFIG_MODEL}"\n'
+        "TENSOR_PARALLELISM=1\n"
+        "DATA_PARALLELISM=1\n"
+        'ISL_OSL_CONFIGS="1024:1024"\n'
+        'CONCURRENCY_OPTIONS="32"\n'
+        "NUM_PROMPTS=320\n"
+        "RANDOM_RANGE_RATIO=0.8\n"
+        "BENCHMARK_TEMPERATURE=0\n"
+        "BENCHMARK_WARMUP_RUNS=0\n"
+        "EVAL_TOLERANCE=0.02\n",
+    )
+
+    proc = _run_eval_manifest(flow, eval_id, env={"TPU_ACCELERATOR_TYPE": "tpu7x"})
+    assert proc.returncode == 2, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    payload = json.loads((flow.results_dir / "gate_result.json").read_text())
+    assert payload["verdict"] == "ERROR"
+    assert "before server boot" in payload["message"]
+    assert "concurrency" in payload["message"]
+    assert "warmup_runs" in payload["message"]
+    assert not (flow.results_dir / "config.json").exists()
+    assert flow.argv("vllm") == []
+    assert flow.argv("lm_eval") == []
