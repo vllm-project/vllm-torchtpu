@@ -45,7 +45,7 @@ export TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT="/path/to/persistent_cache"
 
 ### `additional_config.tpu_compile` (Host-Side Dispatch of Compiled Programs)
 
-Options that shorten the host work around each compiled program and change no compiled artifact. Each defaults to `false` unless the model's config hook turns it on; `TpuPlatform.check_and_update_config` refuses an unknown key or a value that is not a JSON boolean at startup. The section is part of `VllmConfig.compile_factors()`, so a start with an option set the other way does not reuse the compile cache.
+Options that shorten the host work around each compiled program and change no compiled artifact. Each defaults to `false` unless the model's config hook turns it on (GLM-5.3-Flash turns on `lean_aot_forward` and `direct_split_call`; set either to `false` to turn it off); `TpuPlatform.check_and_update_config` refuses an unknown key or a value that is not a JSON boolean at startup. The section is part of `VllmConfig.compile_factors()`, so a start with an option set the other way does not reuse the compile cache.
 
 ```bash
 vllm serve <model> --additional-config '{"tpu_compile": {"lean_aot_forward": true}}'

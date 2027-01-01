@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any
 from vllm.model_executor.models.config import Glm5NextModelConfig
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.compilation import compile_options
 from vllm_torchtpu.logger import init_logger
 
 if TYPE_CHECKING:
@@ -80,6 +81,21 @@ def glm53_latent_mla(impl: str | None = None, text_config: Any | None = None) ->
     return resolved in (MLA_IMPL_ABSORBED, MLA_IMPL_DSA)
 
 
+def apply_host_dispatch_defaults(vllm_config: VllmConfig) -> None:
+    """Turn on the host-side dispatch options of ``compile_options`` (the lean
+    model forward and direct calls of single-partition programs) unless the
+    user set them: at one concurrent request the decode step's serial host
+    loop, not the device, sets the step period."""
+    additional = vllm_config.additional_config
+    if not isinstance(additional, dict):
+        return
+    section = additional.setdefault(compile_options.SECTION, {})
+    # Any other type is the user's, and compile_options.get rejects it.
+    if isinstance(section, dict):
+        section.setdefault("lean_aot_forward", True)
+        section.setdefault("direct_split_call", True)
+
+
 class TPUGlm5NextConfig(Glm5NextModelConfig):
     """Upstream GLM-5.3-Flash checks, plus what the TPU model needs."""
 
@@ -106,6 +122,7 @@ class TPUGlm5NextConfig(Glm5NextModelConfig):
     @staticmethod
     def verify_and_update_config(vllm_config: VllmConfig) -> None:
         Glm5NextModelConfig.verify_and_update_config(vllm_config)
+        apply_host_dispatch_defaults(vllm_config)
         model_config = vllm_config.model_config
         text_config = model_config.hf_text_config
         tp_size = vllm_config.parallel_config.tensor_parallel_size

@@ -100,6 +100,7 @@ def _make_fake_vllm_config(
     mhc: bool = True,
     tp_size: int = 8,
     max_model_len: int = 4096,
+    additional_config: dict | None = None,
 ):
     text_cfg = types.SimpleNamespace(
         kv_lora_rank=512,
@@ -119,7 +120,11 @@ def _make_fake_vllm_config(
         max_model_len=max_model_len,
     )
     par_cfg = types.SimpleNamespace(tensor_parallel_size=tp_size)
-    return types.SimpleNamespace(model_config=model_cfg, parallel_config=par_cfg)
+    return types.SimpleNamespace(
+        model_config=model_cfg,
+        parallel_config=par_cfg,
+        additional_config={} if additional_config is None else additional_config,
+    )
 
 
 def test_tpu_glm5_next_config_mla_modes_and_validation(monkeypatch):
@@ -164,6 +169,34 @@ def test_tpu_glm5_next_config_mla_modes_and_validation(monkeypatch):
         glm5_next_config.TPUGlm5NextConfig.verify_and_update_config(
             _make_fake_vllm_config(tp_size=6)
         )
+
+
+@pytest.mark.parametrize(
+    "user_section, want",
+    [
+        (None, (True, True)),
+        ({"lean_aot_forward": False}, (False, True)),
+        ({"direct_split_call": False}, (True, False)),
+    ],
+)
+def test_tpu_glm5_next_config_turns_on_host_dispatch(monkeypatch, user_section, want):
+    from vllm.model_executor.models.config import Glm5NextModelConfig
+
+    from vllm_torchtpu.compilation import compile_options
+
+    monkeypatch.setattr(
+        Glm5NextModelConfig,
+        "verify_and_update_config",
+        staticmethod(lambda vc: None),
+    )
+    monkeypatch.setattr(envs, "VLLM_TPU_GLM53_MLA_IMPL", "absorbed", raising=False)
+    additional = {} if user_section is None else {"tpu_compile": dict(user_section)}
+    vcfg = _make_fake_vllm_config(additional_config=additional)
+
+    glm5_next_config.TPUGlm5NextConfig.verify_and_update_config(vcfg)
+
+    options = compile_options.get(vcfg)
+    assert (options.lean_aot_forward, options.direct_split_call) == want
 
 
 def test_checkpoint_name_normalization_and_layer_helpers():
