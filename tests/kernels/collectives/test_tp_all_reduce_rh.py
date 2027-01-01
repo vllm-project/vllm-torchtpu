@@ -1020,7 +1020,7 @@ def test_rh_bf16_rows_knob_routing(monkeypatch, knob, rows, want):
     monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS", "384")
     calls = []
     monkeypatch.setattr(par.rh_ar, "all_reduce",
-                        lambda x, r, t, m="f32", p=1, e=False, g=None:
+                        lambda x, r, t, m="f32", p=1, e=False, g=None, xc=False:
                         calls.append("rh") or x)
     monkeypatch.setattr(par.qar, "all_reduce_v2", lambda x, r, t: calls.append("qar") or x)
     monkeypatch.setattr(par.lax, "psum", lambda x, a: calls.append("psum") or x)
@@ -1067,7 +1067,7 @@ def test_rh_estimate_knob_routes_to_rh_kernel(monkeypatch, knob):
     monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_COST_ESTIMATE", "1" if knob else "0")
     seen = []
     monkeypatch.setattr(par.rh_ar, "all_reduce",
-                        lambda x, r, t, m="f32", p=1, e=False, g=None:
+                        lambda x, r, t, m="f32", p=1, e=False, g=None, xc=False:
                         seen.append(("rh", e)) or x)
     monkeypatch.setattr(par.kernel, "all_reduce",
                         lambda x, r, n, d=0, e=False: seen.append(("flat", e)) or x)
@@ -1242,11 +1242,11 @@ def test_rh_wire_routing(monkeypatch, rows, want):
     monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_BF16_ROWS", "512")
     calls = []
     monkeypatch.setattr(par.rh_ar, "all_reduce",
-                        lambda x, r, t, m="f32", p=1, e=False, g=None:
-                        calls.append(("rh", m)) or x)
-    monkeypatch.setattr(par.lax, "psum", lambda x, a: calls.append(("psum", None)) or x)
+                        lambda x, r, t, m="f32", p=1, e=False, g=None, xc=False:
+                        calls.append(("rh", m, xc)) or x)
+    monkeypatch.setattr(par.lax, "psum", lambda x, a: calls.append(("psum", None, None)) or x)
     body = par._body(N, 589824, "x", direct_rows=16,
                      rh_tab=rh.layout_table(_devices(range(N))), rh_min_rows=64,
                      rh_mode="e4m3", rh_max_rows=par._rh_max_rows("e4m3"))
     body(np.zeros((rows, H), np.float32), None)
-    assert calls == [(want, "e4m3" if want == "rh" else None)]
+    assert calls == [(want, "e4m3" if want == "rh" else None, False if want == "rh" else None)]
