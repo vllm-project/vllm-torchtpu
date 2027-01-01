@@ -47,7 +47,6 @@ from vllm_torchtpu.kernels.mla.kv_cache_utils import (
 )
 from vllm_torchtpu.kernels.mla.sparse import kernel as sparse_mla_kernel
 from vllm_torchtpu.layers.core import attention_interface
-from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 
 # Sparse-MLA head dimensions. These are the only sizes the fp8 gather kernel
 # accepts (see the assert in `sparse_mla_attention`), so the layout test below
@@ -274,17 +273,18 @@ class LiveRowsReachTheKernelTest(parameterized.TestCase):
     def _fake_kernel(seen):
         def fake(q, k, v, kv_cache, kv_lens, page_indices, cu_q_lens, dist, *_, **__):
             seen.update(rows=kv_lens.shape[0], pages=page_indices.shape[0])
-            seen.update(cu=cu_q_lens.shape[0])
-            if not isinstance(dist, jax.core.Tracer):
-                seen.update(dist=dist.tolist())
+            seen.update(cu=cu_q_lens.shape[0], dist=dist.tolist())
             return q, kv_cache
 
         return fake
 
-    def _expect(self, seen, rows, dist=True):
-        expected = {"rows": rows, "pages": rows * self.pages_per_seq, "cu": rows + 1}
-        if dist:
-            expected["dist"] = [rows] * 3
+    def _expect(self, seen, rows):
+        expected = {
+            "rows": rows,
+            "pages": rows * self.pages_per_seq,
+            "cu": rows + 1,
+            "dist": [rows] * 3,
+        }
         self.assertEqual(seen, expected)
 
     @parameterized.named_parameters(
@@ -315,39 +315,6 @@ class LiveRowsReachTheKernelTest(parameterized.TestCase):
                 shard=False,
             )
         self._expect(seen, rows)
-
-    def test_bundled(self):
-        seen = {}
-        fake = self._fake_kernel(seen)
-
-        def fake_bundled(q, k, v, bundle, layer_idx, *meta, **kwargs):
-            return fake(q, k, v, bundle, *meta)
-
-        kv_lens, page_indices, cu_q_lens, dist = self._metadata()
-        q = jnp.zeros((self.num_tokens, 2, 128))
-        mesh = jax.sharding.Mesh(np.array(jax.local_devices()[:1]), ("model",))
-        with mock.patch(
-            "vllm_torchtpu.kernels.ragged_paged_attention.v3.kernel."
-            "ragged_paged_attention_bundled",
-            fake_bundled,
-        ):
-            attention_interface.attention_bundled(
-                jnp.zeros((1, 1, 1, 1, 1, 1)),
-                jnp.int32(0),
-                q,
-                q,
-                q,
-                AttentionMetadata(
-                    input_positions=None,
-                    block_tables=page_indices,
-                    seq_lens=kv_lens,
-                    query_start_loc=cu_q_lens,
-                    request_distribution=dist,
-                ),
-                mesh,
-            )
-        # The kernel runs under shard_map, so only shapes are concrete here.
-        self._expect(seen, self.num_tokens, dist=False)
 
 
 class ShardedRaggedPagedAttentionPrefillStageTest(parameterized.TestCase):

@@ -261,6 +261,7 @@ def _run_pooled_local(kernel_module, **kwargs):
         kernel_size=KERNEL_SIZE,
         pool_block_tokens=16,
         kernel_module=kernel_module,
+        seq_along_lane=False,
         **kwargs,
     )
 
@@ -317,6 +318,7 @@ def _run_pooled_sharded(kernel_module, **kwargs):
         pool_block_tokens=16,
         mesh=mesh,
         kernel_module=kernel_module,
+        seq_along_lane=False,
         **kwargs,
     )
 
@@ -379,6 +381,7 @@ def _run_pooled_core_tpu(kernel_module, **kwargs):
         pool_block_tokens=16,
         recurrent_state_dtype=jnp.dtype(jnp.float32),
         kernel_module=kernel_module,
+        seq_along_lane=False,
         **kwargs,
     )
 

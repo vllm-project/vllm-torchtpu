@@ -186,25 +186,34 @@ def _rpa_entry_args(pool):
 
 
 @pytest.mark.parametrize(
-    "entry_name",
+    ("entry_name", "kv_layout_name"),
     [
-        "_pallas_rpa_kernel_default",
-        "_pallas_rpa_kernel_batched",
+        ("_pallas_rpa_kernel_default", None),
+        ("_pallas_rpa_kernel_batched", "HEAD_ALONG_SUBLANE"),
+        ("_pallas_rpa_kernel_batched", "SEQ_ALONG_LANE"),
     ],
 )
 @pytest.mark.parametrize("block_major", [True, False])
-def test_rpa_entries_fold_the_merged_pool(entry_name, block_major):
+def test_rpa_entries_fold_the_merged_pool(entry_name, kv_layout_name, block_major):
     from vllm_torchtpu.layers.adapter import attention as adapter
 
     seen = {}
 
-    def fake_attention(pool, query, *_args, **_kwargs):
+    def fake_attention(pool, query, *_args, **kwargs):
         seen["pool_shape"] = tuple(pool.shape)
+        seen["kv_layout"] = kwargs.get("kv_layout")
         return pool, query
 
     entry = getattr(adapter, entry_name)
+    kv_layout = (
+        getattr(adapter.batched_rpa_configs.KVLayout, kv_layout_name)
+        if kv_layout_name is not None
+        else None
+    )
     pool = torch.zeros(_POOL_6D if block_major else (4 * 3 * 2,) + _POOL_6D[2:])
-    extra = {"kv_layout": None} if entry_name == "_pallas_rpa_kernel_batched" else {}
+    extra = (
+        {"kv_layout": kv_layout} if entry_name == "_pallas_rpa_kernel_batched" else {}
+    )
     with patch.object(adapter, "attention", fake_attention):
         new_pool, _ = entry(
             *_rpa_entry_args(pool),
@@ -215,6 +224,7 @@ def test_rpa_entries_fold_the_merged_pool(entry_name, block_major):
             **extra,
         )
     assert seen["pool_shape"] == (4 * 3 * 2,) + _POOL_6D[2:]
+    assert seen["kv_layout"] == kv_layout
     assert tuple(new_pool.shape) == tuple(pool.shape)
 
 
