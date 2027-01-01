@@ -1279,6 +1279,7 @@ class TpuPlatform(Platform):
         for key in (
             additional_config_flags.DENSE_SEQUENCE_PARALLEL_KEY,
             additional_config_flags.FUSED_RMSNORM_FP8_KEY,
+            additional_config_flags.FUSED_GATED_MLP_FP8_KEY,
             additional_config_flags.SEQUENCE_PARALLEL_PREFILL_KEY,
             additional_config_flags.SEQUENCE_PARALLEL_VISION_KEY,
             additional_config_flags.MOE_REMOTE_SCATTER_KEY,
@@ -2028,13 +2029,28 @@ class TpuPlatform(Platform):
 
     @classmethod
     def register_custom_kv_cache_specs(cls, vllm_config: VllmConfig) -> None:
-        # Unconditional: the manager is only used for the specs the runner
-        # emits where it owns the GDN/KDA state slots (core/runner_slot_mamba.py).
+        # Unconditional: the managers are only used for the specs the runner
+        # emits where it owns the GDN/KDA state slots (core/runner_slot_mamba.py)
+        # or retains Mamba checkpoints (core/mamba_checkpoint_retention.py).
+        from vllm_torchtpu.core.mamba_checkpoint_retention import (
+            register_retained_checkpoint_mamba_spec,
+        )
         from vllm_torchtpu.core.runner_slot_mamba import (
             register_runner_slot_mamba_spec,
         )
 
         register_runner_slot_mamba_spec()
+        register_retained_checkpoint_mamba_spec()
+
+    @classmethod
+    def get_kv_cache_config_builder_cls(cls, vllm_config: VllmConfig) -> str:
+        # TODO(https://github.com/vllm-project/vllm/issues/54106): Remove once
+        # upstream vLLM supports configurable GCD uniform-page group sizing.
+        from vllm_torchtpu import model_features
+
+        if model_features.current().kv_cache_group_size_rule == "gcd":
+            return "vllm_torchtpu.runner.kv_group_size.TpuKVCacheConfigBuilder"
+        return super().get_kv_cache_config_builder_cls(vllm_config)
 
 
 def _get_exponential_token_paddings(
