@@ -3447,6 +3447,69 @@ def test_eval_manifest_unsets_caller_bench_env_vars_including_warmup(flow):
     assert flow.values("evalscope", "--limit") == ["4"]
     assert flow.values("evalscope", "--eval-batch-size") == ["128"]
 
+    # When a bench_serve load omits warmup_runs, ambient BENCHMARK_WARMUP_RUNS
+    # must still be cleared so the run falls back to 0 rather than inheriting 5.
+    (flow._bench_dir / "loads" / "bench_serve_no_warmup.yaml").write_text(
+        "schema_version: 1\n"
+        "id: bench_serve_no_warmup\n"
+        "kind: perf\n"
+        "runner: bench_serve\n"
+        "suite: bench_serve\n"
+        "params:\n"
+        "  isl_osl: ['1024:1024']\n"
+        "  concurrency: [64]\n"
+        "  random_range_ratio: 0.8\n"
+        "  temperature: 0\n"
+    )
+    flow.write_perf_baseline(
+        config="env-isolation",
+        payload={
+            "_meta": {
+                "schema_version": 1,
+                "engine": "env-isolation",
+                "load": "bench_serve_no_warmup",
+                "accelerator": "v7x",
+                "params": {
+                    "isl_osl": ["1024:1024"],
+                    "concurrency": [64],
+                    "random_range_ratio": 0.8,
+                    "temperature": 0,
+                },
+            },
+            "isl1024_osl1024_c64": {
+                "completed": 320,
+                "num_prompts": 320,
+                "output_token_throughput": 5000.0,
+                "total_token_throughput": 10000.0,
+                "median_ttft_ms": 60.0,
+                "median_tpot_ms": 10.0,
+            },
+        },
+        chip="v7x",
+    )
+    (flow._evals_dir / f"{eval_id}.yaml").write_text(
+        "schema_version: 1\n"
+        f"id: {eval_id}\n"
+        "engine: env-isolation\n"
+        "accelerator: v7x\n"
+        "checks:\n"
+        "  - load: bench_serve_no_warmup\n"
+        "    golden: scripts/vllm/benchmarking/baselines/perf/v7x/"
+        "env-isolation.baseline.json\n"
+        "    gate: required\n"
+    )
+    proc_no_warmup = _run_eval_manifest(
+        flow,
+        eval_id,
+        *flow.host_args,
+        env={"TPU_ACCELERATOR_TYPE": "tpu7x", "BENCHMARK_WARMUP_RUNS": "5"},
+    )
+    assert proc_no_warmup.returncode == 0, (
+        f"STDOUT:\n{proc_no_warmup.stdout}\nSTDERR:\n{proc_no_warmup.stderr}"
+    )
+    cfg_no_warmup = json.loads((flow.results_dir / "config.json").read_text())
+    assert cfg_no_warmup["benchmark_warmup_runs"] == 0
+
 
 def test_eval_manifest_fails_before_server_boot_on_sh_config_drift(flow):
     """Legacy configs/<engine>.sh drifting from bench_serve load fails pre-boot."""
@@ -3826,6 +3889,41 @@ def test_run_benchmarks_eval_unsets_ambient_bench_env_vars(flow):
     assert flow.option("vllm", "--num-prompts") == {"320"}
     assert "3" not in flow.option("vllm", "--num-prompts")
     assert "/tmp/leaked.json" not in vllm_argv
+
+    # Omitting warmup_runs in the load still clears ambient BENCHMARK_WARMUP_RUNS.
+    load_path.write_text(
+        "schema_version: 1\n"
+        "id: bench_serve_8k1k_c16\n"
+        "kind: perf\n"
+        "runner: bench_serve\n"
+        "suite: bench_serve\n"
+        "params:\n"
+        "  isl_osl: ['8192:1024']\n"
+        "  concurrency: [16]\n"
+        "  random_range_ratio: 0.8\n"
+    )
+    proc_no_warmup = subprocess.run(
+        [
+            "bash",
+            str(flow._bench_dir / "run_benchmarks.sh"),
+            "--config",
+            _YAML_ENGINE,
+            "--eval",
+            f"{_YAML_ENGINE}.8k1k",
+            "--results-dir",
+            str(flow.results_dir),
+            *flow.host_args,
+        ],
+        cwd=str(flow._repo),
+        env=flow._base_env({"BENCHMARK_WARMUP_RUNS": "5"}),
+        capture_output=True,
+        text=True,
+    )
+    assert proc_no_warmup.returncode == 0, (
+        f"STDOUT:\n{proc_no_warmup.stdout}\nSTDERR:\n{proc_no_warmup.stderr}"
+    )
+    cfg_no_warmup = json.loads((flow.results_dir / "config.json").read_text())
+    assert cfg_no_warmup["benchmark_warmup_runs"] == 0
 
 
 def test_run_eval_flow_forwards_secondary_eval_traffic_to_run_benchmarks(flow):
