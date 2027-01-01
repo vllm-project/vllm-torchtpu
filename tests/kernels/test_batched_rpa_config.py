@@ -202,11 +202,12 @@ def test_swa_512_caps_decode_and_prefill_on_v7x_only():
             full_cfg, serve_cfg, vmem_limit, decode_query_size=9
         )
         # When page_size exceeds the 512 cap, align_to rounds the cap up to bkv_stride.
-        # Use num_q_heads=2 so uncapped prefill also exceeds 1024 and the cap fires.
+        # Use 2 Q heads of head_dim 64 so uncapped prefill also exceeds 1024 and
+        # the cap fires.
         large_page_size = 1024
         large_page_cfg = dataclasses.replace(serve_cfg, page_size=large_page_size)
-        large_swa_cfg = dataclasses.replace(swa_cfg, num_q_heads=2)
-        large_full_cfg = dataclasses.replace(full_cfg, num_q_heads=2)
+        large_swa_cfg = dataclasses.replace(swa_cfg, num_q_heads=2, head_dim=64)
+        large_full_cfg = dataclasses.replace(full_cfg, num_q_heads=2, head_dim=64)
         swa_dec_large, swa_pre_large = wrapper.calculate_block_sizes(
             large_swa_cfg, large_page_cfg, vmem_limit, decode_query_size=9
         )
@@ -241,11 +242,23 @@ def test_swa_512_caps_decode_and_prefill_on_v7x_only():
         )
 
 
-@pytest.mark.parametrize("sliding_window", [None, 1024])
-def test_vmem_accounting_avoids_gemma4_e4b_prefill_oom_tile(sliding_window):
-    """Regression test for #5195: avoid selecting the 1792x1792 prefill tile on v7x."""
+@pytest.mark.parametrize(
+    "num_q_heads,sliding_window,decode_bkv_sz,prefill_tile",
+    [
+        # #5195: Gemma 4 E4B picked a 1792x1792 prefill tile that OOMs on v7x.
+        (1, None, 1280, 1280),
+        (1, 1024, 512, 1280),
+        # Two Q heads: the K+V and m/l/acc scratch terms both scale with heads.
+        (2, None, 1280, 1280),
+    ],
+)
+def test_vmem_accounting_avoids_gemma4_e4b_prefill_oom_tile(
+    num_q_heads, sliding_window, decode_bkv_sz, prefill_tile
+):
+    """On v7x, the Gemma 4 E4B shapes get tiles whose estimate counts K and V,
+    and the m/l/acc scratch, at the widths the kernel allocates (#5195)."""
     model_cfg = configs.ModelConfigs(
-        num_q_heads=1,
+        num_q_heads=num_q_heads,
         num_kv_heads=1,
         head_dim=256,
         mask_value=-1e9,
@@ -266,12 +279,12 @@ def test_vmem_accounting_avoids_gemma4_e4b_prefill_oom_tile(sliding_window):
         "jax.experimental.pallas.tpu.get_tpu_info",
         return_value=_create_mock_tpu_info(7, chip_version="v7x", mxu_column_size=256),
     ):
-        _, prefill_blocks = wrapper.calculate_block_sizes(
+        decode_blocks, prefill_blocks = wrapper.calculate_block_sizes(
             model_cfg, serve_cfg, vmem_limit
         )
-    assert prefill_blocks.bq_sz < 1792
-    assert prefill_blocks.bkv_sz < 1792
-    assert prefill_blocks.bq_sz >= prefill_blocks.bq_c_sz >= 1
+    assert (decode_blocks.bkv_sz, decode_blocks.batch_size) == (decode_bkv_sz, 8)
+    assert (prefill_blocks.bq_sz, prefill_blocks.bkv_sz) == (prefill_tile, prefill_tile)
+    assert prefill_blocks.batch_size == 2
 
 
 def test_head_along_sublane_large_page_size_aligns_bkv_default():
