@@ -38,6 +38,7 @@ from torch_tpu._internal.pallas import jax_op
 from vllm.config import get_current_vllm_config_or_none
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.additional_config_flags import moe_routing_counts_dir
 from vllm_torchtpu.kernels.experimental.moe_lowtok import (
     HOT_SLOTS,
     MOE_LOWTOK_MAX_TOKENS,
@@ -245,7 +246,8 @@ def _unsupported_reason(layer: RoutedExperts, activation: str) -> str | None:
 
 
 def _routing_unsupported_reason(layer: RoutedExperts) -> str | None:
-    """Why the in-kernel router would not reproduce this layer's routing."""
+    """Why the in-kernel router would not reproduce this layer's routing, or
+    would hide it from what records the routes."""
     layer = cast("TpuRoutedExperts", layer)
     reason = moe_routing.plain_softmax_topk_unsupported(
         layer, renormalize=layer.renormalize
@@ -266,6 +268,16 @@ def _routing_unsupported_reason(layer: RoutedExperts) -> str | None:
         and _copy_placement(layer) is None
     ):
         return "the layer holds extra copy slots"
+    # Routed-experts capture and routing counts record the experts
+    # `moe_routing.route` picks. The scores entry never calls it: its op
+    # picks them itself at every row count (the kernel's router up to the
+    # cap, top-k in JAX above it). With either on, the layer keeps route()
+    # and the routed-ids entry.
+    vllm_config = get_current_vllm_config_or_none()
+    if getattr(getattr(vllm_config, "aux_output_config", None), "enabled", False):
+        return "routed-experts capture records the experts route() picks"
+    if moe_routing_counts_dir(vllm_config):
+        return "MoE routing counts record the experts route() picks"
     return None
 
 

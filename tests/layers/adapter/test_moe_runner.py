@@ -201,11 +201,21 @@ def test_a_v3_armed_layer_reads_as_reduced_under_torch_compile(monkeypatch, elig
         (FUSED_MOE_EP_OP_ATTR, False),
         (adaptive_moe.FUSED_MOE_EP_OP_ATTR, False),
         (moe_tp_decode._OP_ATTR, False),
+        # Fused EP v3 picks the experts of the steps at or above its gate.
+        ("_tpu_fused_ep_eligible", False),
+        # The few-token kernel's scores entry routes inside its op.
+        ("_moe_lowtok_scores_op", False),
         # Routing MoE takes the shared router's top-k.
         (ROUTING_MOE_OP_ATTR, True),
     ],
 )
-def test_picks_experts_in_route_unless_a_fused_kernel_is_armed(armed_attr, expected):
+def test_picks_experts_in_route_unless_a_fused_kernel_is_armed(
+    monkeypatch, armed_attr, expected
+):
+    from vllm_torchtpu.layers.adapter import fused_moe_ep_v3
+
+    # The v3 op exists in the process; a layer is armed only if marked.
+    monkeypatch.setattr(fused_moe_ep_v3, "_OP", object())
     quant_method = SimpleNamespace()
     if armed_attr is not None:
         setattr(quant_method, armed_attr, "op")
