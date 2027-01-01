@@ -22,6 +22,7 @@ the same schedule and communication once per head pair.
 
 import functools
 import math
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -44,6 +45,9 @@ from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.schedule import (
     build_pcp_streaming_schedule_inputs_from_metadata_jax,
     query_row_positions,
 )
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
 
 AXIS = "pcp"
 ONLINE_STATE_INIT_VALUE = -0.7 * float(jnp.finfo(jnp.dtype("float32")).max)
@@ -421,7 +425,25 @@ def _consume_scheduled_kv_page_multi_head(
     v_scale,
     causal,
     kv_layout,
+    q_prescaled=False,
+    fp8_k=False,
+    fp8_v=False,
+    lean_masks=False,
+    kv_valid_tokens=None,
+    unroll_q_steps=True,
 ):
+    """Fold one scheduled KV block into the online softmax state of all heads.
+
+    q_prescaled: the Q tile in VMEM already carries sm_scale.
+    fp8_k / fp8_v: K / V go to the MXU in the cache dtype (no dequantization).
+    lean_masks: the causal pass masks only scores and V (Q rows past the tile
+        are zero in VMEM; masked scores ignore K).
+    kv_valid_tokens: number of leading valid tokens in a non-causal block; the
+        remaining scores are masked. None means the whole block is valid.
+    unroll_q_steps: True unrolls every Q compute step; an int unrolls that
+        many steps per loop iteration. Steps unrolled together keep their own
+        score temporaries in VMEM and overlap; loop iterations do not.
+    """
     if causal:
         q_global_start = sched_vmem_ref[
             consumer_rank, lane, RuntimeScheduleField.Q_GLOBAL_START
@@ -449,12 +471,17 @@ def _consume_scheduled_kv_page_multi_head(
     compute_dtype = q_vmem_ref.dtype
 
     def _consume_kv_head(k, v, kv_head_idx):
-        if k_scale is not None:
+        if k_scale is not None and not fp8_k:
             k = (k.astype(jnp.float32) * k_scale).astype(compute_dtype)
-        if v_scale is not None:
+        if v_scale is not None and not fp8_v:
             v = (v.astype(jnp.float32) * v_scale).astype(compute_dtype)
-        if not causal:
+        if not causal and not q_prescaled:
             k = k * sm_scale
+        v_masked = None
+        if causal and lean_masks:
+            kv_sequence_axis = 1 if kv_layout == KVLayout.SEQ_ALONG_LANE else 0
+            kv_input_pos = lax.broadcasted_iota(jnp.int32, v.shape, kv_sequence_axis)
+            v_masked = jnp.where(kv_input_pos < kv_valid_len, v, 0.0)
 
         def _q_compute_loop(q_compute_idx, carry):
             del carry
@@ -495,13 +522,16 @@ def _consume_scheduled_kv_page_multi_head(
                 )
                 q_valid = q_row < q_tile_size
                 kv_valid = kv_local_pos < kv_valid_len
-                q_slice = jnp.where(q_valid, q_slice, 0.0)
-                kv_sequence_axis = 1 if kv_layout == KVLayout.SEQ_ALONG_LANE else 0
-                kv_input_pos = lax.broadcasted_iota(
-                    jnp.int32, k.shape, kv_sequence_axis
-                )
-                k_compute = jnp.where(kv_input_pos < kv_valid_len, k, 0.0)
-                v_compute = jnp.where(kv_input_pos < kv_valid_len, v, 0.0)
+                if lean_masks:
+                    v_compute = v_masked
+                else:
+                    q_slice = jnp.where(q_valid, q_slice, 0.0)
+                    kv_sequence_axis = 1 if kv_layout == KVLayout.SEQ_ALONG_LANE else 0
+                    kv_input_pos = lax.broadcasted_iota(
+                        jnp.int32, k.shape, kv_sequence_axis
+                    )
+                    k_compute = jnp.where(kv_input_pos < kv_valid_len, k, 0.0)
+                    v_compute = jnp.where(kv_input_pos < kv_valid_len, v, 0.0)
 
             if kv_layout == KVLayout.SEQ_ALONG_LANE:
                 qk_dimensions = (((2,), (0,)), ((), ()))
@@ -514,8 +544,13 @@ def _consume_scheduled_kv_page_multi_head(
                 preferred_element_type=jnp.float32,
             )
 
+            if not causal and kv_valid_tokens is not None:
+                kv_token = lax.broadcasted_iota(jnp.int32, (1, 1, kv_block_tokens), 2)
+                scores = jnp.where(kv_token < kv_valid_tokens, scores, -jnp.inf)
+
             if causal:
-                scores = scores * sm_scale
+                if not q_prescaled:
+                    scores = scores * sm_scale
                 q_interleave = interleave_size
                 q_pos = query_row_positions(
                     q_global_start,
@@ -589,7 +624,7 @@ def _consume_scheduled_kv_page_multi_head(
             num_q_compute_blocks,
             _q_compute_loop,
             jnp.array(0, dtype=jnp.int32),
-            unroll=True,
+            unroll=unroll_q_steps,
         )
 
     if kv_layout == KVLayout.SEQ_ALONG_LANE:
@@ -1326,6 +1361,45 @@ def _load_local_current_or_boundary_kv_all_heads_packed(
         load.wait()
 
 
+def _load_local_history_kv_block_packed(
+    kv_cache_ref,
+    kv_vmem_ref,
+    sem,
+    page_indices,
+    *,
+    packed_kv_groups,
+    page_size,
+    kv_layout,
+):
+    """DMA this rank's history pages of one block into ring slot 0.
+
+    SEQ_ALONG_LANE pages sit side by side along the token (lane) axis of the
+    slot; HEAD_ALONG_SUBLANE pages fill the slot's page axis.
+    """
+    copies = []
+    for block_page, local_page_idx in enumerate(page_indices):
+        if kv_layout == KVLayout.SEQ_ALONG_LANE:
+            src_ref = kv_cache_ref.at[0, local_page_idx, :, :, :, :]
+            dst_ref = kv_vmem_ref.at[
+                0, 0, :, :, :, pl.ds(block_page * page_size, page_size)
+            ]
+        else:
+            src_ref = kv_cache_ref.at[
+                0,
+                local_page_idx,
+                :,
+                pl.ds(0, packed_kv_groups),
+                :,
+                :,
+            ]
+            dst_ref = kv_vmem_ref.at[0, block_page]
+        copies.append(pltpu.make_async_copy(src_ref=src_ref, dst_ref=dst_ref, sem=sem))
+    for copy in copies:
+        copy.start()
+    for copy in copies:
+        copy.wait()
+
+
 def _mesh_device_id(mesh_axis_names, pcp_axis_name, pcp_rank):
     return tuple(
         pcp_rank if axis_name == pcp_axis_name else lax.axis_index(axis_name)
@@ -1379,10 +1453,33 @@ def _run_pcp_page_groups_multi_head(
     mesh_axis_names,
     pcp_axis_name,
     state_mode,
+    kv_pages_per_block=1,
+    q_unroll=None,
+    q_prescale=None,
+    fp8_k=False,
+    fp8_v=False,
+    lean=False,
 ):
+    """Run every active page group of one pass.
+
+    kv_pages_per_block > 1 (history pass only) streams that many local pages
+    per ring round, so each online-softmax update covers
+    kv_pages_per_block * page_size tokens per source rank.
+    q_unroll Q compute steps are unrolled together (None: all of them).
+    q_prescale multiplies each loaded Q tile by this power of two (sm_scale).
+    lean skips the history pass's unused per-round schedule staging and uses
+    the reduced causal masks.
+    """
     if state_mode not in ("current", "history"):
         raise ValueError(f"Unsupported PCP state mode: {state_mode}")
     causal = state_mode == "current"
+    if causal and kv_pages_per_block != 1:
+        raise NotImplementedError(
+            "The causal PCP pass consumes one page per ring round."
+        )
+    history_blocks = state_mode == "history" and (kv_pages_per_block > 1 or lean)
+    q_steps = q_vmem_ref.shape[0] // q_compute_size
+    unroll_q_steps = True if q_unroll is None or q_unroll >= q_steps else q_unroll
     my_id = lax.axis_index(pcp_axis_name)
     next_rank = lax.rem(my_id + 1, pcp_size)
     prev_rank = lax.rem(my_id + pcp_size - 1, pcp_size)
@@ -1478,40 +1575,79 @@ def _run_pcp_page_groups_multi_head(
                 q_hbm_offset,
                 q_tile_size,
             )
+            if q_prescale is not None:
+                q_vmem_ref[...] = q_vmem_ref[...] * jnp.asarray(
+                    q_prescale, dtype=q_vmem_ref.dtype
+                )
 
-        _stage_schedule_step_from_tile_plan(
-            plan_values,
-            block_table_values,
-            sched_vmem_ref,
-            group_in_tile,
-            my_id,
-            state_mode=state_mode,
-            pcp_size=pcp_size,
-            page_size=page_size,
-            interleave_size=interleave_size,
-            lane=lane,
-        )
-        if state_mode == "current":
-            _load_local_current_or_boundary_kv_all_heads_packed(
-                current_kv_ref,
+        history_valid_pages = None
+        if history_blocks:
+            # History groups hold only full virtual pages: the tile's last
+            # group may cover fewer than kv_pages_per_block of them. Its
+            # missing pages repeat the last valid page and are masked.
+            history_token_count = _tile_plan_value_static(
+                plan_values, 0, TilePlanField.REQUEST_ABSOLUTE_QUERY_START
+            )
+            full_history_pages = history_token_count // (page_size * pcp_size)
+            first_local_page = group_in_tile * kv_pages_per_block
+            history_valid_pages = jnp.clip(
+                full_history_pages - first_local_page, 0, kv_pages_per_block
+            )
+            last_local_page = jnp.maximum(full_history_pages - 1, 0)
+            page_indices = [
+                _vector_lookup(
+                    block_table_values,
+                    jnp.clip(
+                        jnp.minimum(first_local_page + block_page, last_local_page),
+                        0,
+                        block_table_values.size - 1,
+                    ),
+                )
+                for block_page in range(kv_pages_per_block)
+            ]
+            _load_local_history_kv_block_packed(
                 kv_cache_ref,
                 kv_group_ref,
                 local_dma_sem,
-                sched_vmem_ref,
-                lane,
+                page_indices,
                 packed_kv_groups=packed_kv_groups,
+                page_size=page_size,
                 kv_layout=kv_layout,
             )
         else:
-            _load_local_kv_page_all_heads_packed(
-                kv_cache_ref,
-                kv_group_ref,
-                local_dma_sem,
+            _stage_schedule_step_from_tile_plan(
+                plan_values,
+                block_table_values,
                 sched_vmem_ref,
-                lane,
-                packed_kv_groups=packed_kv_groups,
-                kv_layout=kv_layout,
+                group_in_tile,
+                my_id,
+                state_mode=state_mode,
+                pcp_size=pcp_size,
+                page_size=page_size,
+                interleave_size=interleave_size,
+                lane=lane,
             )
+            if state_mode == "current":
+                _load_local_current_or_boundary_kv_all_heads_packed(
+                    current_kv_ref,
+                    kv_cache_ref,
+                    kv_group_ref,
+                    local_dma_sem,
+                    sched_vmem_ref,
+                    lane,
+                    packed_kv_groups=packed_kv_groups,
+                    kv_layout=kv_layout,
+                )
+            else:
+                _load_local_kv_page_all_heads_packed(
+                    kv_cache_ref,
+                    kv_group_ref,
+                    local_dma_sem,
+                    sched_vmem_ref,
+                    lane,
+                    packed_kv_groups=packed_kv_groups,
+                    kv_layout=kv_layout,
+                )
 
         @pl.when(group_idx > 0)
         def _wait_previous_group_slot_free():
@@ -1522,20 +1658,22 @@ def _run_pcp_page_groups_multi_head(
             curr_slot = lax.rem(round_idx, KV_RING_SLOTS)
             src_rank = lax.rem(my_id + pcp_size - round_idx, pcp_size)
 
-            @pl.when(round_idx > 0)
-            def _load_round_schedule():
-                _stage_schedule_step_from_tile_plan(
-                    plan_values,
-                    block_table_values,
-                    sched_vmem_ref,
-                    group_in_tile,
-                    src_rank,
-                    state_mode=state_mode,
-                    pcp_size=pcp_size,
-                    page_size=page_size,
-                    interleave_size=interleave_size,
-                    lane=lane,
-                )
+            if not history_blocks:
+
+                @pl.when(round_idx > 0)
+                def _load_round_schedule():
+                    _stage_schedule_step_from_tile_plan(
+                        plan_values,
+                        block_table_values,
+                        sched_vmem_ref,
+                        group_in_tile,
+                        src_rank,
+                        state_mode=state_mode,
+                        pcp_size=pcp_size,
+                        page_size=page_size,
+                        interleave_size=interleave_size,
+                        lane=lane,
+                    )
 
             next_slot = lax.rem(round_idx + 1, KV_RING_SLOTS)
             safe_round_idx = jnp.minimum(round_idx, pcp_size - 2)
@@ -1610,7 +1748,8 @@ def _run_pcp_page_groups_multi_head(
                     def _start_capture():
                         capture_op.start()
 
-            _consume_scheduled_kv_page_multi_head(
+            consume = functools.partial(
+                _consume_scheduled_kv_page_multi_head,
                 q_vmem_ref,
                 kv_group_ref,
                 sched_vmem_ref,
@@ -1628,7 +1767,25 @@ def _run_pcp_page_groups_multi_head(
                 v_scale=v_scale,
                 causal=causal,
                 kv_layout=kv_layout,
+                q_prescaled=q_prescale is not None,
+                fp8_k=fp8_k,
+                fp8_v=fp8_v,
+                lean_masks=lean and causal,
+                unroll_q_steps=unroll_q_steps,
             )
+            if history_blocks and kv_pages_per_block > 1:
+                full_block = history_valid_pages == kv_pages_per_block
+
+                @pl.when(full_block)
+                def _consume_full_block():
+                    consume()
+
+                @pl.when(jnp.logical_not(full_block))
+                def _consume_partial_block():
+                    consume(kv_valid_tokens=history_valid_pages * page_size)
+
+            else:
+                consume()
 
             if state_mode == "current" and kv_layout != KVLayout.SEQ_ALONG_LANE:
 
@@ -1767,6 +1924,8 @@ def _pcp_streaming_attention_current_state_page_groups_multi_head_kernel(
     v_scale,
     mesh_axis_names,
     pcp_axis_name,
+    q_prescale=None,
+    lean=False,
 ):
     """Current-chunk causal PCP body that only materializes online state."""
     for lane in range(num_lanes):
@@ -1817,6 +1976,8 @@ def _pcp_streaming_attention_current_state_page_groups_multi_head_kernel(
             mesh_axis_names=mesh_axis_names,
             pcp_axis_name=pcp_axis_name,
             state_mode="current",
+            q_prescale=q_prescale,
+            lean=lean,
         )
 
 
@@ -1863,6 +2024,12 @@ def _pcp_streaming_attention_history_output_page_groups_multi_head_kernel(
     v_scale,
     mesh_axis_names,
     pcp_axis_name,
+    kv_pages_per_block=1,
+    q_unroll=None,
+    q_prescale=None,
+    fp8_k=False,
+    fp8_v=False,
+    lean=False,
 ):
     """History no-causal PCP body initialized from current state.
 
@@ -1919,6 +2086,12 @@ def _pcp_streaming_attention_history_output_page_groups_multi_head_kernel(
             mesh_axis_names=mesh_axis_names,
             pcp_axis_name=pcp_axis_name,
             state_mode="history",
+            kv_pages_per_block=kv_pages_per_block,
+            q_unroll=q_unroll,
+            q_prescale=q_prescale,
+            fp8_k=fp8_k,
+            fp8_v=fp8_v,
+            lean=lean,
         )
 
 
@@ -2055,6 +2228,8 @@ def _pcp_streaming_attention_current_state_page_groups_multi_head_pallas_call(
     v_scale: float | None = None,
     mesh_axis_names: tuple[str, ...] = (AXIS,),
     pcp_axis_name: str = AXIS,
+    q_prescale: float | None = None,
+    lean: bool = False,
 ):
     local_tokens = q_multi_head.shape[0]
     kv_heads = q_multi_head.shape[1]
@@ -2123,6 +2298,8 @@ def _pcp_streaming_attention_current_state_page_groups_multi_head_pallas_call(
             v_scale=v_scale,
             mesh_axis_names=mesh_axis_names,
             pcp_axis_name=pcp_axis_name,
+            q_prescale=q_prescale,
+            lean=lean,
         ),
         out_shape=(
             jax.ShapeDtypeStruct(state_lm_hbm_shape, jnp.float32),
@@ -2176,7 +2353,8 @@ def _pcp_streaming_attention_current_state_page_groups_multi_head_pallas_call(
         compiler_params=pltpu.CompilerParams(
             vmem_limit_bytes=pltpu.get_tpu_info().vmem_capacity_bytes
         ),
-        name="pcp_streaming_attention_current_state_page_groups_multi_head",
+        name="pcp_streaming_attention_current_state_page_groups_multi_head"
+        + ("_lean" if lean else ""),
     )(
         pass_meta,
         q_multi_head,
@@ -2186,6 +2364,16 @@ def _pcp_streaming_attention_current_state_page_groups_multi_head_pallas_call(
         block_tables,
         tile_ids,
         group_starts,
+    )
+
+
+def history_kernel_name(kv_pages_per_block: int, lean: bool) -> str:
+    """Name of the history pass's Pallas kernel: its KV pages per block and
+    lean show as the suffixes ``_kv{N}`` (N > 1) and ``_lean``."""
+    return (
+        "pcp_streaming_attention_history_output_page_groups_multi_head"
+        + (f"_kv{kv_pages_per_block}" if kv_pages_per_block > 1 else "")
+        + ("_lean" if lean else "")
     )
 
 
@@ -2211,28 +2399,41 @@ def _pcp_streaming_attention_history_output_page_groups_multi_head_pallas_call(
     v_scale: float | None = None,
     mesh_axis_names: tuple[str, ...] = (AXIS,),
     pcp_axis_name: str = AXIS,
+    kv_pages_per_block: int = 1,
+    q_unroll: int | None = None,
+    q_prescale: float | None = None,
+    fp8_k: bool = False,
+    fp8_v: bool = False,
+    lean: bool = False,
 ):
     kv_heads = q_multi_head.shape[1]
     q_per_kv = q_multi_head.shape[2]
     head_dim = q_multi_head.shape[-1]
+    if kv_pages_per_block < 1:
+        raise ValueError(f"kv_pages_per_block must be positive: {kv_pages_per_block}")
     if kv_layout == KVLayout.SEQ_ALONG_LANE:
         page_size = kv_cache_local.shape[-1]
         packed_kv_groups = kv_cache_local.shape[2]
-        kv_vmem_shape = (KV_RING_SLOTS, 1, *kv_cache_local.shape[2:])
+        kv_vmem_shape = (
+            KV_RING_SLOTS,
+            1,
+            *kv_cache_local.shape[2:-1],
+            kv_pages_per_block * page_size,
+        )
     else:
         page_size = kv_cache_local.shape[2]
         packed_kv_groups = kv_cache_local.shape[3]
         kv_packing = kv_cache_local.shape[4]
         kv_vmem_shape = (
             KV_RING_SLOTS,
-            1,
+            kv_pages_per_block,
             page_size,
             packed_kv_groups,
             kv_packing,
             head_dim,
         )
     num_tiles = tile_plan.shape[0]
-    max_page_groups = num_tiles * block_tables.shape[1]
+    max_page_groups = num_tiles * pl.cdiv(block_tables.shape[1], kv_pages_per_block)
     num_lanes = 1
     q_compute_size = _normalize_q_compute_size(q_block_size, q_compute_size)
     pass_meta = jnp.asarray(pass_meta, dtype=jnp.int32)
@@ -2261,6 +2462,12 @@ def _pcp_streaming_attention_history_output_page_groups_multi_head_pallas_call(
             v_scale=v_scale,
             mesh_axis_names=mesh_axis_names,
             pcp_axis_name=pcp_axis_name,
+            kv_pages_per_block=kv_pages_per_block,
+            q_unroll=q_unroll,
+            q_prescale=q_prescale,
+            fp8_k=fp8_k,
+            fp8_v=fp8_v,
+            lean=lean,
         ),
         out_shape=jax.ShapeDtypeStruct(q_multi_head.shape, q_multi_head.dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -2306,7 +2513,7 @@ def _pcp_streaming_attention_history_output_page_groups_multi_head_pallas_call(
             vmem_limit_bytes=pltpu.get_tpu_info().vmem_capacity_bytes
         ),
         input_output_aliases={1: 0},
-        name="pcp_streaming_attention_history_output_page_groups_multi_head",
+        name=history_kernel_name(kv_pages_per_block, lean),
     )(
         pass_meta,
         q_multi_head,
@@ -2398,6 +2605,157 @@ def _pcp_streaming_attention_zero_history_output_multi_head_pallas_call(
     )
 
 
+# "auto" folds this many history KV pages into each update when they fit VMEM
+# with the whole Q tile as one compute step, else one page. On v7, at 122,880
+# cached and 8,192 new tokens per request, two pages over the whole Q tile were
+# the fastest block for PCP16xTP2 (512-row Q tile) and PP4xPCP8 (256-row Q
+# tile) ranks, where larger blocks fit only with smaller steps. Larger blocks
+# take an explicit page count.
+PCP_HISTORY_AUTO_KV_PAGES = 2
+# "auto" takes more than one page only within the measured range: TPU v7x, and
+# blocks of at most this many tokens from a SEQ_ALONG_LANE cache (128-token
+# pages on v7).
+PCP_HISTORY_AUTO_MAX_BLOCK_TOKENS = 256
+# Register-allocator spill slots of the Q steps unrolled together, in bytes
+# per score and KV head with the block's tokens rounded up to a power of two.
+# v7 compile reports: about 3 for steps of up to 256 rows (and two-page
+# blocks over 512 rows), 4-5.1 for 512-row steps over three or more pages.
+_HISTORY_SPILL_BYTES_PER_SCORE = 3.0
+_HISTORY_VMEM_MARGIN_BYTES = 1 << 20
+
+
+class HistoryKvBlock(NamedTuple):
+    """History-pass block: KV pages per update, Q rows per step, unroll."""
+
+    kv_pages: int
+    q_compute_size: int
+    q_unroll: int
+
+
+def _is_power_of_two(x: float) -> bool:
+    return x > 0 and math.frexp(x)[0] == 0.5
+
+
+def history_auto_kv_pages(
+    kv_layout: KVLayout, page_size: int, chip_version: pltpu.ChipVersion
+) -> int:
+    """KV pages per block "auto" may take for this cache and chip: two within
+    the measured range (TPU v7x, PCP_HISTORY_AUTO_MAX_BLOCK_TOKENS,
+    SEQ_ALONG_LANE), else one."""
+    if (
+        chip_version == pltpu.ChipVersion.TPU_7X
+        and kv_layout == KVLayout.SEQ_ALONG_LANE
+        and PCP_HISTORY_AUTO_KV_PAGES * page_size <= PCP_HISTORY_AUTO_MAX_BLOCK_TOKENS
+    ):
+        return PCP_HISTORY_AUTO_KV_PAGES
+    return 1
+
+
+def history_kv_block_vmem_bytes(
+    *,
+    kv_pages: int,
+    unrolled_q_rows: int,
+    q_block_size: int,
+    kv_heads: int,
+    q_per_kv: int,
+    head_dim: int,
+    page_size: int,
+    kv_page_bytes: int,
+    q_itemsize: int,
+) -> int:
+    """Estimated VMEM of the history pass: scratch plus score spills.
+
+    unrolled_q_rows is the Q rows of the steps unrolled together (q_unroll x
+    q_compute_size); their score tiles spill to VMEM at the same time.
+    """
+    q_tile = q_block_size * kv_heads * q_per_kv * head_dim * q_itemsize
+    state = (
+        kv_heads
+        * q_block_size
+        * q_per_kv
+        * (2 * ONLINE_STATE_PADDED_LANES + head_dim)
+        * 4
+    )
+    kv_slots = KV_RING_SLOTS * kv_pages * kv_page_bytes
+    block_tokens = 1 << (kv_pages * page_size - 1).bit_length()
+    scores = unrolled_q_rows * q_per_kv * block_tokens * kv_heads
+    spills = int(scores * _HISTORY_SPILL_BYTES_PER_SCORE)
+    return q_tile + state + kv_slots + spills
+
+
+def select_history_kv_block(
+    *,
+    kv_pages: int | str,
+    q_compute_size: int | None,
+    q_unroll: int | None,
+    q_block_size: int,
+    kv_heads: int,
+    q_per_kv: int,
+    head_dim: int,
+    page_size: int,
+    kv_page_bytes: int,
+    q_itemsize: int,
+    vmem_capacity_bytes: int,
+    one_page_q_compute_size: int | None = None,
+    auto_kv_pages: int = PCP_HISTORY_AUTO_KV_PAGES,
+) -> HistoryKvBlock:
+    """Pick the history-pass block.
+
+    kv_pages is a positive int or "auto": auto_kv_pages pages (see
+    history_auto_kv_pages) if they fit the VMEM estimate, else one page.
+    "auto" keeps a given q_compute_size / q_unroll (Q rows per step, steps
+    unrolled together); without them its steps are the whole Q tile. A
+    one-page block keeps q_compute_size (default one_page_q_compute_size, then
+    the Q tile) and unrolls every step, as before. A larger block without
+    q_compute_size / q_unroll takes the most Q rows per step that fit the
+    budget, one step per loop iteration.
+    """
+    budget = vmem_capacity_bytes - _HISTORY_VMEM_MARGIN_BYTES
+
+    def _fits(pages, rows):
+        return (
+            history_kv_block_vmem_bytes(
+                kv_pages=pages,
+                unrolled_q_rows=rows,
+                q_block_size=q_block_size,
+                kv_heads=kv_heads,
+                q_per_kv=q_per_kv,
+                head_dim=head_dim,
+                page_size=page_size,
+                kv_page_bytes=kv_page_bytes,
+                q_itemsize=q_itemsize,
+            )
+            <= budget
+        )
+
+    def _one_page():
+        rows = q_compute_size or one_page_q_compute_size or q_block_size
+        return HistoryKvBlock(1, rows, q_unroll or q_block_size // rows)
+
+    if kv_pages == "auto":
+        step = q_compute_size or q_block_size // (q_unroll or 1)
+        unroll = q_unroll or q_block_size // step
+        if auto_kv_pages > 1 and _fits(auto_kv_pages, step * unroll):
+            return HistoryKvBlock(auto_kv_pages, step, unroll)
+        return _one_page()
+    pages = int(kv_pages)
+    if pages < 1:
+        raise ValueError(f"PCP history KV pages must be positive, got {kv_pages}.")
+    if pages == 1:
+        return _one_page()
+    if q_compute_size is not None and q_unroll is not None:
+        return HistoryKvBlock(pages, q_compute_size, q_unroll)
+    step = q_compute_size
+    rows = q_block_size
+    while rows > TPU_HBM_ROW_TILE and (
+        not _fits(pages, rows) or (step is not None and rows % step)
+    ):
+        rows //= 2
+    if step is None:
+        step = q_unroll and rows // q_unroll or rows
+    return HistoryKvBlock(pages, step, max(rows // step, 1))
+
+
 def pcp_streaming_attention_page_groups_packed_local_from_metadata(
     q_local,
     current_kv_local,
@@ -2420,6 +2778,10 @@ def pcp_streaming_attention_page_groups_packed_local_from_metadata(
     kv_layout: KVLayout = KVLayout.HEAD_ALONG_SUBLANE,
     mesh_axis_names: tuple[str, ...] = (AXIS,),
     pcp_axis_name: str = AXIS,
+    history_kv_pages: int | str = 1,
+    history_q_compute_size: int | None = None,
+    history_q_unroll: int | None = None,
+    lean: bool = False,
 ):
     """Generate the narrow metadata schedule and run split PCP RPA.
 
@@ -2467,6 +2829,19 @@ def pcp_streaming_attention_page_groups_packed_local_from_metadata(
         v_scale: Optional dequantization scale for V.
         mesh_axis_names: Names of the active JAX mesh axes.
         pcp_axis_name: Mesh axis used as the PCP ring axis.
+        history_kv_pages: KV pages per source rank folded into each
+            online-softmax update of the history pass (one ring round), or
+            "auto" to size it from the chip's VMEM (select_history_kv_block).
+        history_q_compute_size: Q rows per history compute step.
+        history_q_unroll: History compute steps unrolled together; the rest
+            of the Q tile runs as a loop over such groups. Unset values follow
+            select_history_kv_block.
+        lean: Drop per-page vector work that does not change results:
+            multiply each Q tile by a power-of-two sm_scale once instead of
+            every K page (history) or score tile (current pass); feed an FP8
+            SEQ_ALONG_LANE cache with unit scales to the history matmuls
+            without dequantizing; skip the history pass's unused per-round
+            schedule staging; and in the current pass mask only scores and V.
 
     Returns:
         A pair of local attention output and updated local KV cache.
@@ -2494,6 +2869,61 @@ def pcp_streaming_attention_page_groups_packed_local_from_metadata(
                 f"cache_tail={kv_cache_local.shape[2:]}."
             )
         page_size = kv_cache_local.shape[1]
+    q_compute_size = _normalize_q_compute_size(q_block_size, q_compute_size)
+    kv_page_bytes = math.prod(kv_cache_local.shape[1:]) * kv_cache_local.dtype.itemsize
+    history_block_request = history_kv_pages
+    tpu_info = pltpu.get_tpu_info()
+    history_block = select_history_kv_block(
+        kv_pages=history_kv_pages,
+        q_compute_size=history_q_compute_size,
+        q_unroll=history_q_unroll,
+        q_block_size=q_block_size,
+        kv_heads=q_local.shape[1],
+        q_per_kv=q_local.shape[2],
+        head_dim=q_local.shape[3],
+        page_size=page_size,
+        kv_page_bytes=kv_page_bytes,
+        q_itemsize=q_local.dtype.itemsize,
+        vmem_capacity_bytes=tpu_info.vmem_capacity_bytes,
+        one_page_q_compute_size=q_compute_size,
+        auto_kv_pages=history_auto_kv_pages(
+            kv_layout, page_size, tpu_info.chip_version
+        ),
+    )
+    history_kv_pages = history_block.kv_pages
+    history_q_compute_size = _normalize_q_compute_size(
+        q_block_size, history_block.q_compute_size
+    )
+    history_q_steps = q_block_size // history_q_compute_size
+    if history_block.q_unroll < 1 or history_q_steps % history_block.q_unroll:
+        raise ValueError(
+            "PCP history Q unroll must divide the Q steps per tile: "
+            f"{history_block.q_unroll=} {history_q_steps=}."
+        )
+    q_prescale = sm_scale if lean and _is_power_of_two(sm_scale) else None
+    fp8_cache = jnp.issubdtype(kv_cache_local.dtype, jnp.floating) and (
+        kv_cache_local.dtype.itemsize == 1
+    )
+    fp8_operands = lean and fp8_cache and kv_layout == KVLayout.SEQ_ALONG_LANE
+    fp8_k = fp8_operands and q_prescale is not None and k_scale in (None, 1.0)
+    fp8_v = fp8_operands and v_scale in (None, 1.0)
+    # Once per block this process traces: what the history pass runs with.
+    logger.info_once(
+        "PCP streaming attention history block: %d KV pages of %d tokens "
+        "(requested %s), %d-row Q steps x %d unrolled of a %d-row Q tile, "
+        "lean %s, Q prescale %s, FP8 K/V operands %s/%s, kernel %s",
+        history_kv_pages,
+        page_size,
+        history_block_request,
+        history_q_compute_size,
+        history_block.q_unroll,
+        q_block_size,
+        "on" if lean else "off",
+        "on" if q_prescale is not None else "off",
+        "on" if fp8_k else "off",
+        "on" if fp8_v else "off",
+        history_kernel_name(history_kv_pages, lean),
+    )
     (
         tile_plan,
         block_tables,
@@ -2515,6 +2945,7 @@ def pcp_streaming_attention_page_groups_packed_local_from_metadata(
         interleave_size=interleave_size,
         q_block_size=q_block_size,
         num_lanes=num_lanes,
+        history_pages_per_group=history_kv_pages,
     )
 
     m_state, l_state, acc_state, captured_kv_local = (
@@ -2537,6 +2968,8 @@ def pcp_streaming_attention_page_groups_packed_local_from_metadata(
             v_scale=v_scale,
             mesh_axis_names=mesh_axis_names,
             pcp_axis_name=pcp_axis_name,
+            q_prescale=q_prescale,
+            lean=lean,
         )
     )
     kv_cache_local = write_captured_kv_to_local_cache(
@@ -2561,13 +2994,19 @@ def pcp_streaming_attention_page_groups_packed_local_from_metadata(
             pcp_size=pcp_size,
             interleave_size=interleave_size,
             q_block_size=q_block_size,
-            q_compute_size=q_compute_size,
+            q_compute_size=history_q_compute_size,
             sm_scale=sm_scale,
             kv_layout=kv_layout,
             k_scale=k_scale,
             v_scale=v_scale,
             mesh_axis_names=mesh_axis_names,
             pcp_axis_name=pcp_axis_name,
+            kv_pages_per_block=history_kv_pages,
+            q_unroll=history_block.q_unroll,
+            q_prescale=q_prescale,
+            fp8_k=fp8_k,
+            fp8_v=fp8_v,
+            lean=lean,
         )
     )
     output = _pcp_streaming_attention_zero_history_output_multi_head_pallas_call(

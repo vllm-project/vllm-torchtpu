@@ -32,9 +32,11 @@ from vllm_torchtpu.additional_config_flags import (
     MOE_PACKED_DISPATCH_KEY,
     MOE_REMOTE_SCATTER_KEY,
     NEWREQ_BLKARR_KEY,
+    PCP_ATTN_KV_PAGES_KEY,
     ROUTING_MOE_GMM_VMEM_FRACTION_KEY,
     additional_config_bool,
     dense_sp_hier_rs_mode,
+    pcp_attn_kv_pages,
     routing_moe_gmm_vmem_fraction,
 )
 
@@ -150,3 +152,30 @@ def test_dense_sp_hier_rs_mode_requires_dense_sp(mode: str) -> None:
         dense_sp_hier_rs_mode(_config(**{DENSE_SP_HIER_RS_KEY: mode}))
     cfg = _config(**{DENSE_SEQUENCE_PARALLEL_KEY: True, DENSE_SP_HIER_RS_KEY: mode})
     assert dense_sp_hier_rs_mode(cfg) == mode
+
+
+@pytest.mark.parametrize(
+    "vllm_config",
+    [
+        None,
+        cast("VllmConfig", SimpleNamespace(additional_config=None)),
+        _config(),
+    ],
+    ids=["no_vllm_config", "none_additional_config", "unset"],
+)
+def test_pcp_attn_kv_pages_defaults_to_auto(vllm_config: VllmConfig | None) -> None:
+    assert pcp_attn_kv_pages(vllm_config) == "auto"
+
+
+@pytest.mark.parametrize("value", ["auto", 1, 2, 4])
+def test_pcp_attn_kv_pages_accepts_auto_and_positive_counts(value: object) -> None:
+    assert pcp_attn_kv_pages(_config(**{PCP_ATTN_KV_PAGES_KEY: value})) == value
+
+
+@pytest.mark.parametrize("value", [0, -1, "2", "AUTO", 2.0, True, None])
+def test_pcp_attn_kv_pages_rejects_anything_else(value: object) -> None:
+    """Zero pages hold no KV, a string count or a float is a typo, and True
+    would otherwise read as one page."""
+    config = _config(**{PCP_ATTN_KV_PAGES_KEY: value})
+    with pytest.raises(ValueError, match=PCP_ATTN_KV_PAGES_KEY):
+        pcp_attn_kv_pages(config)

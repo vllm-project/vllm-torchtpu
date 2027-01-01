@@ -124,6 +124,7 @@ def test_startup_rejects_use_tpu_pcp_manager_env(monkeypatch, vllm_config, value
         "tpu_newreq_blkarr",
         "tpu_lm_head_hidden_major",
         "tpu_dp_vocab_embed_rows",
+        "tpu_pcp_attn_lean",
     ],
 )
 def test_startup_rejects_non_bool_additional_config(monkeypatch, vllm_config, key):
@@ -133,6 +134,19 @@ def test_startup_rejects_non_bool_additional_config(monkeypatch, vllm_config, ke
     vllm_config.additional_config = {key: "true"}
 
     with pytest.raises(ValueError, match=key):
+        TpuPlatform.check_and_update_config(vllm_config)
+
+
+@pytest.mark.parametrize("value", [0, "2"])
+def test_startup_rejects_a_bad_pcp_attention_history_block(
+    monkeypatch, vllm_config, value
+):
+    monkeypatch.delenv(REMOVED, raising=False)
+    monkeypatch.delenv("TPU_MOE_TOPK_WEIGHTS_FLOAT32", raising=False)
+    monkeypatch.delenv("USE_TPU_PCP_MANAGER", raising=False)
+    vllm_config.additional_config = {"tpu_pcp_attn_kv_pages": value}
+
+    with pytest.raises(ValueError, match="tpu_pcp_attn_kv_pages"):
         TpuPlatform.check_and_update_config(vllm_config)
 
 
