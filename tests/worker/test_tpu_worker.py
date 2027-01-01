@@ -604,6 +604,7 @@ def test_compile_or_warm_up_drops_traced_modules_before_freezing_the_heap():
     worker = SimpleNamespace(
         model_runner=SimpleNamespace(capture_model=lambda: None),
         compilation_config=SimpleNamespace(compilation_time=0.0),
+        vllm_config=SimpleNamespace(additional_config={}),
     )
     calls = []
 
@@ -1059,8 +1060,10 @@ def test_warmup_freezes_heap_and_reports_compilation_time():
     worker = SimpleNamespace(
         model_runner=SimpleNamespace(capture_model=capture_model),
         compilation_config=SimpleNamespace(compilation_time=0.0),
+        vllm_config=SimpleNamespace(additional_config={}),
     )
     with (
+        patch("vllm_torchtpu.worker.tpu_worker.lean_forward.install") as lean,
         patch("vllm_torchtpu.worker.tpu_worker.freeze_gc_heap") as freeze,
         patch("vllm_torchtpu.worker.tpu_worker._drop_traced_module_refs") as drop,
         patch(
@@ -1069,11 +1072,37 @@ def test_warmup_freezes_heap_and_reports_compilation_time():
     ):
         result = TPUWorker.compile_or_warm_up_model(worker)
     capture_model.assert_called_once_with()
+    lean.assert_not_called()
     drop.assert_called_once_with()
     freeze.assert_called_once_with()
     gc_debug.assert_called_once_with()
     assert result.language_model == worker.compilation_config.compilation_time
     assert result.encoder == 0.0
+
+
+def test_warmup_installs_the_lean_forward_after_capture_when_enabled():
+    calls = []
+    model = object()
+    worker = SimpleNamespace(
+        model_runner=SimpleNamespace(
+            capture_model=lambda: calls.append("capture"), model=model
+        ),
+        compilation_config=SimpleNamespace(compilation_time=0.0),
+        vllm_config=SimpleNamespace(
+            additional_config={"tpu_compile": {"lean_aot_forward": True}}
+        ),
+    )
+    with (
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.lean_forward.install",
+            side_effect=lambda m: calls.append(("lean", m)) or 1,
+        ),
+        patch("vllm_torchtpu.worker.tpu_worker.freeze_gc_heap"),
+        patch("vllm_torchtpu.worker.tpu_worker._drop_traced_module_refs"),
+        patch("vllm_torchtpu.worker.tpu_worker.maybe_attach_gc_debug_callback"),
+    ):
+        TPUWorker.compile_or_warm_up_model(worker)
+    assert calls == ["capture", ("lean", model)]
 
 
 def test_precompile_timed_and_execute_dummy_batch_share_dynamo_trace():

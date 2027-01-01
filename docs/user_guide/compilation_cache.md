@@ -43,6 +43,18 @@ export TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT="/path/to/persistent_cache"
     - Clearing Tier-1 evicts all earlier eager (`DEFER_AND_FUSE`) programs in the process. Each evicted eager program reloads from Tier-2 or Tier-3 on its next use — **which can occur on a live serving step** — or recompiles from scratch if both Tier-2 and Tier-3 are disabled.
     - Measured on 8-chip `tpu7x` serving `Qwen/Qwen3.5-397B-A17B-FP8`: steady-state host `Pss_Anon` drops from `224.8 GiB` to `210.8 GiB` (`-14.0 GiB`, `531 s` to `540 s` `KV-ready -> /health`) on `PCP=8` Prefill and from `276.6 GiB` to `262.9 GiB` (`-13.8 GiB`, `421 s` to `425 s`) on `DP=8` Decode with Tier-2 disabled (`-27.8 GiB` combined across 1P1D), and from `55.2 GiB` to `53.2 GiB` (`-2.0 GiB` host, `-1.2 GiB` max worker, `627 s` to `638 s`) at `TP=2, DP=4, EP=8, MTP=3` (`41.5 GiB` to `39.8 GiB`, `-1.7 GiB` host, `-1.6 GiB` max worker without MTP) with Tier-2 enabled.
 
+### `additional_config.tpu_compile` (Host-Side Dispatch of Compiled Programs)
+
+Options that shorten the host work around each compiled program and change no compiled artifact. Each defaults to `false` unless the model's config hook turns it on; `TpuPlatform.check_and_update_config` refuses an unknown key or a value that is not a JSON boolean at startup. The section is part of `VllmConfig.compile_factors()`, so a start with an option set the other way does not reuse the compile cache.
+
+```bash
+vllm serve <model> --additional-config '{"tpu_compile": {"lean_aot_forward": true}}'
+```
+
+| Option | Effect when `true` |
+|---|---|
+| `lean_aot_forward` | After `capture_model`, each worker replaces the model's AOT-compiled forward (vLLM's `AOTCompiledFunction.fn`, the forward's bytecode as Dynamo rewrote it) with a copy that resolves the model's module tree once (`src/vllm_torchtpu/compilation/lean_forward.py`). The original walks every parameter's path through the modules' `_modules` dicts on every step; the copy looks each parameter up in its module's `_parameters` dict when it runs, except for the graph call, which keeps the list of parameters and buffers it read and reads it again only after a module registers a parameter or buffer. A value written straight into a module's `_parameters` or `_buffers` dict after warmup is not seen. The worker logs `Lean AOT forward: replaced <n> module forward(s)`, and refuses to start when a forward cannot be rewritten. |
+
 ## Multi-host Expert Parallelism
 
 Programs built over the expert-parallel (EP) mesh, such as the fused EP MoE kernel, have the EP device placement compiled in: which TPU device each EP rank runs on. On a multi-host slice this placement can change between two starts of the same deployment, because the host that runs EP ranks 0-7 does not always hold the lowest device ids. The compile cache key includes the placement, so a program compiled for one placement is never reused under another one.
