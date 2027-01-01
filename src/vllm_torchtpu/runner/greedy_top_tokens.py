@@ -248,9 +248,7 @@ def find_passthrough_head_owner(
             return None, "lm_head with custom parallel_group and suppress_tokens"
         if not isinstance(
             getattr(head, "org_vocab_start_index", None), torch.Tensor
-        ) or not isinstance(
-            getattr(head, "num_org_vocab_padding", None), torch.Tensor
-        ):
+        ) or not isinstance(getattr(head, "num_org_vocab_padding", None), torch.Tensor):
             return None, "lm_head shard bounds are not registered as buffers"
     if verified_suppress:
         setattr(
