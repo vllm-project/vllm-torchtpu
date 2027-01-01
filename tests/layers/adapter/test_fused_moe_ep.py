@@ -1516,7 +1516,7 @@ def test_shared_partial_op_registration_and_dispatch(monkeypatch):
     monkeypatch.setattr(
         bridge, "ep_token_replica_groups", lambda **_k: ((0, 1), (2, 3))
     )
-    layer = _layer(ep=4)
+    layer = _layer(global_num_experts=16)
     layer._tpu_runner_routed_scaling_factor = 2.5
     base_op = bridge.prebuild_fused_moe_ep(
         layer, topk=2, renormalize=True, activation="silu"
@@ -1551,20 +1551,33 @@ def test_shared_partial_op_registration_and_dispatch(monkeypatch):
     sp_t = torch.ones((4, 1024), dtype=torch.bfloat16) * 3
     w1 = torch.zeros((4, 1024, 256), dtype=torch.float8_e4m3fn)
     w2 = torch.zeros((4, 128, 1024), dtype=torch.float8_e4m3fn)
-    s1 = torch.ones((4, 256), dtype=torch.float32)
-    s2 = torch.ones((4, 1024), dtype=torch.float32)
+    s1 = torch.ones((4, 1, 1, 256), dtype=torch.float32)
+    s2 = torch.ones((4, 1, 1, 1024), dtype=torch.float32)
     logits = torch.zeros((4, 16), dtype=torch.float32)
     shared_op = bridge._SHARED_OPS[id(base_op)]
     bridge.fused_moe_ep(owner, x_t, w1, w2, s1, s2, logits, shared_partial=sp_t)
     assert shared_op.call_count == 1
     assert shared_op.call_args.args[-1] is sp_t
 
+    # 1b) Score-bias variant adds 1 more operand (base=8, shared=9).
+    built.clear()
+    monkeypatch.setattr(bridge, "_OPS", {})
+    monkeypatch.setattr(bridge, "_SHARED_OPS", {})
+    bias_layer = _layer(global_num_experts=16, e_score_correction_bias=torch.zeros(16))
+    base_bias = bridge.prebuild_fused_moe_ep(
+        bias_layer, topk=2, renormalize=True, activation="silu"
+    )
+    assert base_bias is not None
+    assert len(built) == 2
+    assert len(built[0][2]) == 8
+    assert len(built[1][2]) == 9
+
     # 2) Singleton replica groups do NOT register a shared op.
     monkeypatch.setattr(bridge, "_OPS", {})
     monkeypatch.setattr(bridge, "_SHARED_OPS", {})
     monkeypatch.setattr(bridge, "ep_token_replica_groups", lambda **_k: ())
     base_single = bridge.prebuild_fused_moe_ep(
-        _layer(ep=4), topk=2, renormalize=True, activation="silu"
+        _layer(global_num_experts=16), topk=2, renormalize=True, activation="silu"
     )
     assert base_single is not None
     owner_single = SimpleNamespace()
