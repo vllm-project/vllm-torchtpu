@@ -181,14 +181,17 @@ def test_precast_rms_norm_weights_respects_priority_and_skip_guards(bf16_inputs)
         normal = RMSNorm(weight.shape[0], eps=EPS)
         skipped = RMSNorm(weight.shape[0], eps=EPS)
         weightless = RMSNorm(weight.shape[0], eps=EPS, has_weight=False)
+        none_weight = RMSNorm(weight.shape[0], eps=EPS)
     normal.weight.data = weight.clone()
     skipped.weight.data = weight.clone()
     skipped._tpu_fused_rmsnorm_fp8_skip = True
+    none_weight.register_parameter("weight", None)
 
     container = torch.nn.Module()
     container.add_module("normal", normal)
     container.add_module("skipped", skipped)
     container.add_module("weightless", weightless)
+    container.add_module("none_weight", none_weight)
 
     for cfg in (
         IrOpPriorityConfig(
@@ -207,4 +210,5 @@ def test_precast_rms_norm_weights_respects_priority_and_skip_guards(bf16_inputs)
         assert ir_ops.precast_rms_norm_weights_to_fp32(container) == 1
         assert normal.weight.dtype == torch.float32
         assert skipped.weight.dtype == torch.bfloat16
-        assert weightless.weight is None
+        assert not isinstance(weightless.weight, torch.nn.Parameter)
+        assert none_weight.weight is None
