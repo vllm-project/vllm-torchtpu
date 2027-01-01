@@ -161,3 +161,13 @@ def helper_compile(name: str) -> Callable[[Callable[..., Any]], Callable[..., An
     """`torch.compile(backend="tpu", fullgraph=True, dynamic=False)`, with the
     helper's graphs cached across starts and ranks (see the module docstring)."""
     return torch.compile(backend=backend(name), fullgraph=True, dynamic=False)
+
+
+def helper_direct_compile(
+    name: str,
+) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """`helper_compile(name)` for a helper that is a function of its arguments
+    only, called without Dynamo's per-call wrapper (`direct_call`)."""
+    from vllm_torchtpu.compilation.direct_call import direct_compile
+
+    return direct_compile(backend=backend(name))

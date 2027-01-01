@@ -90,7 +90,11 @@ from vllm.v1.outputs import (
 from vllm_torchtpu import envs, rope_in_graph_flag, rope_patch, utils
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
 from vllm_torchtpu.compilation import shape_variants
-from vllm_torchtpu.compilation.helper_cache import helper_compile
+from vllm_torchtpu.compilation.direct_call import direct_compile_method
+from vllm_torchtpu.compilation.helper_cache import (
+    helper_compile,
+    helper_direct_compile,
+)
 from vllm_torchtpu.distributed import tp_small_all_gather
 from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.distributed.kv_transfer.connector_names import (
@@ -422,7 +426,7 @@ def _spec_logprob_row_tokens(
     return out[:num_rows, None]
 
 
-@helper_compile("substitute_placeholder_token")
+@helper_direct_compile("substitute_placeholder_token")
 def _substitute_placeholder_token(
     input_ids: torch.Tensor,
     token_in_tpu_cur_input_indices: torch.Tensor,
@@ -9986,13 +9990,16 @@ class TPUModelRunner(GPUModelRunner):
             )
         )
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    # The distributed-sampling programs below read only their arguments and
+    # _distributed_sampling_owner/_gather, which load_model fixes before the
+    # first call, so they can skip Dynamo's per-call guard check.
+    @direct_compile_method(backend="tpu")
     def select_sample_hidden_states(
         self, hidden_states: torch.Tensor, indices_do_sample: torch.Tensor
     ) -> torch.Tensor:
         return torch.index_select(hidden_states, 0, indices_do_sample)
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @direct_compile_method(backend="tpu")
     def sample_distributed_topk_topp(
         self,
         hidden_states: torch.Tensor,
@@ -10015,7 +10022,7 @@ class TPUModelRunner(GPUModelRunner):
             gather=self._distributed_sampling_gather,
         )
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @direct_compile_method(backend="tpu")
     def sample_distributed_pure_temp(
         self,
         hidden_states: torch.Tensor,
@@ -10034,7 +10041,7 @@ class TPUModelRunner(GPUModelRunner):
             gather=self._distributed_sampling_gather,
         )
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @direct_compile_method(backend="tpu")
     def sample_distributed_top_p(
         self,
         hidden_states: torch.Tensor,
@@ -10055,7 +10062,7 @@ class TPUModelRunner(GPUModelRunner):
             gather=self._distributed_sampling_gather,
         )
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @direct_compile_method(backend="tpu")
     def select_mixed_distributed_tokens(
         self,
         top_k: torch.Tensor,

@@ -4492,7 +4492,7 @@ def test_precompile_substitute_placeholder_token_matches_2d_sampled_tokens(monke
     from vllm_torchtpu.runner import tpu_runner as tpu_runner_mod
 
     counter = CompileCounter()
-    orig_fn = tpu_runner_mod._substitute_placeholder_token._torchdynamo_orig_callable
+    orig_fn = tpu_runner_mod._substitute_placeholder_token.__wrapped__
     compiled_sub = torch.compile(
         orig_fn, backend=counter, fullgraph=True, dynamic=False
     )
