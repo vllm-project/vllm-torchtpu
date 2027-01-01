@@ -6352,9 +6352,9 @@ def test_strip_prefill_only_padding_returns_shallow_copy_without_mutating():
     sched = _FakeSchedulerOutput(
         scheduled_new_reqs=new_reqs,
         scheduled_cached_reqs=cached,
-        num_scheduled_tokens=orig_num,
+        num_scheduled_tokens=dict(orig_num),
         total_num_scheduled_tokens=36,
-        scheduled_spec_decode_tokens=orig_spec,
+        scheduled_spec_decode_tokens=dict(orig_spec),
     )
 
     out = strip_prefill_only_padding(sched)
@@ -6362,7 +6362,7 @@ def test_strip_prefill_only_padding_returns_shallow_copy_without_mutating():
     # Original SchedulerOutput is untouched.
     assert sched.num_scheduled_tokens == orig_num
     assert sched.total_num_scheduled_tokens == 36
-    assert "r_embeds" in sched.scheduled_spec_decode_tokens
+    assert sched.scheduled_spec_decode_tokens == orig_spec
     # Trimmed: r_new (0+6>4, 0+6-2<=4), r_embeds (7+3>8, 7+3-2<=8 with
     # prompt_token_ids=None), and r_resumed (9+4>10, 9+4-3<=10).
     # Kept: r_skip (n == len(drafts)), r_real_draft (non--1 draft),

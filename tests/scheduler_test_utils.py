@@ -52,6 +52,25 @@ _TINY_OPT_CONFIG = {
     "max_position_embeddings": 2048,
     "vocab_size": 1000,
 }
+# A 2-layer GLM-4-MoE config with one MTP layer, for vLLM's MTP draft.
+_GLM4_MOE_MTP = {
+    "architectures": ["Glm4MoeForCausalLM"],
+    "model_type": "glm4_moe",
+    "hidden_size": 64,
+    "intermediate_size": 128,
+    "moe_intermediate_size": 32,
+    "num_hidden_layers": 2,
+    "num_attention_heads": 2,
+    "num_key_value_heads": 2,
+    "head_dim": 32,
+    "n_routed_experts": 4,
+    "n_shared_experts": 1,
+    "num_experts_per_tok": 2,
+    "first_k_dense_replace": 1,
+    "num_nextn_predict_layers": 1,
+    "max_position_embeddings": 2048,
+    "vocab_size": 1000,
+}
 
 
 def _local_model_config(

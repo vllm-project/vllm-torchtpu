@@ -28,11 +28,11 @@ from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 
 from tests.scheduler_test_utils import (
+    _GLM4_MOE_MTP,
     _build_real_scheduler,
     _local_model_config,
     _make_real_request,
 )
-from tests.test_prefill_only_mtp import _GLM4_MOE_MTP
 from vllm_torchtpu.runner.pcp.sharding_plan import PcpDraftLayout
 from vllm_torchtpu.runner.prefill_only_padding import strip_prefill_only_padding
 from vllm_torchtpu.runner.speculative_decoding_manager import SpeculativeDecodingManager
