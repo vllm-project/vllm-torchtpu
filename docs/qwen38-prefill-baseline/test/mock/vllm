@@ -1,0 +1,507 @@
+#!/usr/bin/env python3
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Mock `vllm serve` for a local dry run of q38pb-prefill.exos.sh (stdlib only; no vLLM,
+no TPU).
+
+Serves /health, /metrics (prefix-cache counters, running / waiting / KV gauges) and
+streaming /v1/completions on --port (token-id prompts; prefix hits counted in
+6,144-token blocks like the PCP16 scheduler block), and logs the lines the harness
+greps: a libtpu-style argv dump per fake TensorCore process (env_override.py's appended
+defaults emulated), MoE path lines chosen from the environment, memory and KV lines,
+pjrt-style lines. Env knobs: MOCK_BOOT_FAIL=1 (exit 1 at boot), MOCK_DIE_AFTER=N (exit
+after N completions), MOCK_TOK_PER_S (speed), MOCK_NOT_ENGAGED=1 (fused EP 'not engaged'
+instead of 'armed'; under the prefill model plan profile also one MoE layer unarmed in
+each process's summary), MOCK_LOG_PROMPTS=1 (log each prompt's length and sha1),
+MOCK_ERR_EVERY=N (every Nth completion streams only data: {"error": ...} under HTTP 200,
+as vLLM does for an exception raised after the header), MOCK_FIRST_TEXT_BYTES=N (the
+token event's text is N bytes long), MOCK_STACK=b78|main (main: the FP8 expert requant
+wording of origin/main; a PP x PCP engine exits at startup as main does unless the
+overlay on PYTHONPATH admits stages of several devices; the PCP attention history-block
+line of the frontier branch's kernel; the pipeline admission line where the overlay has
+core/pp_admission.py), MOCK_ATTN_PAGES=N (the history kernel's logged pages instead of
+the switches' value: a fallback), MOCK_DENSE_OFF=1 (TPU_PCP_ATTN_DENSE_STATE on, but the
+history kernel falls back to the padded sum: no _dl suffix), MOCK_NO_ADMISSION=1 (the
+admission fix does not install), MOCK_HOST_IDS=a,b,c,d (the chips libtpu logs for this
+host's processes, "current host id"; default 4 x node rank .. +3), MOCK_READY_S=S
+(seconds from startup until /health answers 200; default 2: a larger value lets the
+harness's boot-time placement check run before the arm is ready, as on TPU).
+"""
+
+import hashlib
+import http.server
+import json
+import os
+import signal
+import socketserver
+import sys
+import threading
+import time
+
+args = sys.argv[1:]
+assert args and args[0] == "serve", args
+
+
+def opt(name, default=None):
+    return args[args.index(name) + 1] if name in args else default
+
+
+model = args[1]
+port = int(opt("--port", "0") or 0)
+node_rank = int(opt("--node-rank", "0"))
+headless = "--headless" in args
+max_seqs = int(opt("--max-num-seqs", "64"))
+kv_blocks = int(opt("--num-gpu-blocks-override", "1024"))
+env = os.environ
+out = sys.stdout
+
+
+def log(msg):
+    out.write(time.strftime("INFO %m-%d %H:%M:%S ") + "[mock.py:1] " + msg + "\n")
+    out.flush()
+
+
+if env.get("MOCK_BOOT_FAIL") == "1":
+    log("Traceback (most recent call last): mock boot failure")
+    sys.exit(1)
+
+pp = int(opt("--pipeline-parallel-size", "1"))
+pcp = int(opt("--prefill-context-parallel-size", "1"))
+overlay_src = next(
+    (p for p in env.get("PYTHONPATH", "").split(":") if p.endswith("/ov/src")), ""
+)
+
+
+def overlay_refuses_stage_meshes():
+    """origin/main (#4729): _serves_stages_of_several_devices returns False."""
+    import ast
+
+    try:
+        path = os.path.join(overlay_src, "vllm_torchtpu/platforms/pp_validation.py")
+        with open(path) as fh:
+            tree = ast.parse(fh.read())
+    except OSError:
+        return False
+    for node in tree.body:
+        if (
+            isinstance(node, ast.FunctionDef)
+            and node.name == "_serves_stages_of_several_devices"
+        ):
+            body = [
+                b
+                for b in node.body
+                if not (isinstance(b, ast.Expr) and isinstance(b.value, ast.Constant))
+            ]
+            return (
+                len(body) == 1
+                and isinstance(body[0], ast.Return)
+                and isinstance(body[0].value, ast.Constant)
+                and body[0].value.value is False
+            )
+    return False
+
+
+if (
+    env.get("MOCK_STACK") == "main"
+    and pp > 1
+    and pcp > 1
+    and overlay_refuses_stage_meshes()
+):
+    log(
+        "Traceback (most recent call last): NotImplementedError: Pipeline "
+        "parallelism on TPU does not support "
+        "pipeline stages of several devices (context parallelism, or expert "
+        "parallelism across data-parallel "
+        "ranks). Use --prefill-context-parallel-size 1"
+    )
+    sys.exit(1)
+
+# env_override.py emulation: defaults appended unless LIBTPU_INIT_ARGS names the flag.
+user = env.get("LIBTPU_INIT_ARGS", "").split()
+names = {t.split("=", 1)[0] for t in user}
+extra = (
+    []
+    if "--xla_tpu_use_dynamic_smem_negotiation" in names
+    else ["--xla_tpu_use_dynamic_smem_negotiation=true"]
+)
+sc = env.get("SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES")
+sc_bytes = None
+if sc not in (None, "", "auto"):
+    sc_bytes = int(sc) if int(sc) > 0 else None
+elif env.get("TPU_ACCELERATOR_TYPE", "").startswith("tpu7x"):
+    sc_bytes = 67108864
+if sc_bytes:
+    for f in (
+        "--xla_tpu_sparse_core_all_reduce_offload_min_size_in_bytes",
+        "--xla_tpu_sparse_core_all_gather_offload_min_size_in_bytes",
+    ):
+        if f not in names:
+            extra.append(f"{f}={sc_bytes}")
+argv = (
+    ["./tpu_driver", "--minloglevel=0", "--deepsea_host_bounds=2,2,4,2"] + extra + user
+)
+host_ids = [int(t) for t in env.get("MOCK_HOST_IDS", "").split(",") if t] or [
+    4 * node_rank + i for i in range(4)
+]
+for proc in range(8):
+    tid = 40000 + proc
+    for i, a in enumerate(argv):
+        out.write(
+            f"I1231 21:00:00.{proc:06d}   {tid} b295d63588a.cc:916] argv[{i}]: '{a}'\n"
+        )
+    chip = host_ids[proc // 2]
+    out.write(
+        f"I1231 21:00:00.{proc:06d}   {tid} system.cc:1140] tpu::System "
+        f"initialized, current host id: {chip}, "
+        f"logical device ids: {2 * chip},{2 * chip + 1}\n"
+    )
+with open(os.path.join(model, "config.json")) as fh:
+    cfg = json.load(fh)
+fmt = "fp8" if cfg["quantization_config"]["quant_method"] == "fp8" else "fp4"
+log(
+    "MOCK_ENV "
+    + " ".join(
+        f"{k}={env.get(k, 'ABSENT')}"
+        for k in (
+            "MOE_FUSED_EP_KERNEL_IMPL",
+            "USE_MOE_FUSED_EP_KERNEL",
+            "MOE_REQUANTIZE_BLOCK_SIZE",
+            "MOE_FUSED_EP_V2_SHARDED_PLAN",
+            "TPU_MOE_SKIP_PADDED_TOKENS",
+            "TPU_MOE_COLLECTION_CHUNK_SIZE",
+            "SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES",
+            "VLLM_CACHE_ROOT",
+            "TPU_VMODULE",
+            "LWS_LEADER_ADDRESS",
+            "VLLM_HOST_IP",
+            "TPU_PP_LAZY_PUSH",
+            "LIBTPU_INIT_ARGS",
+            "MOE_FUSED_EP_V2_ROUTE_KERNEL",
+            "MOE_FUSED_EP_V2_FOLD_SHARED_EXPERT",
+            "MOE_FUSED_EP_V2_PAIR_STEPS",
+            "TPU_PCP_ATTN_KV_PAGES",
+            "TPU_PCP_ATTN_LEAN",
+            "TORCH_TPU_TOPOLOGY",
+            "TPU_WORKER_ID",
+        )
+    )
+)
+log("MOCK_ARGS " + " ".join(args[:60]))
+log(
+    f"TPU mp multihost: node_rank={node_rank} host_ips=['::1'] "
+    f"TORCH_TPU_SLICEBUILDER_ADDRESSES=mock:29000 "
+    f"TORCH_TPU_TOPOLOGY=2,2,4,2"
+)
+impl = env.get("MOE_FUSED_EP_KERNEL_IMPL")
+block = env.get("MOE_REQUANTIZE_BLOCK_SIZE")
+# The overlay's qwen3.8-2.4t-prefill model plan profile (--additional-config
+# model_plan): every process logs the shared features it turns on, the API server the
+# settings in effect, and fused EP v2 arms as with its env preset.
+plan = json.loads(opt("--additional-config", "{}")).get("model_plan") or {}
+features = {}
+if plan.get("profile") == "qwen3.8-2.4t-prefill":
+    features = {
+        "fused_moe_ep_v2": True,
+        "fused_moe_ep_v2_sharded_plan": True,
+        "fused_moe_ep_v2_height_rungs": 2,
+        "fused_moe_ep_v2_unfold_shared_expert": True,
+        "fused_moe_ep_w4a8": True,
+        "nvfp4_moe_requantize_block_size": 512,
+    }
+    features = {
+        k: v
+        for k, v in features.items()
+        if k not in plan.get("off", [])
+        and not (
+            fmt == "fp8"
+            and k in ("fused_moe_ep_w4a8", "nvfp4_moe_requantize_block_size")
+        )
+    }
+    impl = "v2"
+    if "nvfp4_moe_requantize_block_size" in features:
+        block = "512"
+    for proc in range(8):
+        log(f"Model shared features: {features}")
+    if node_rank == 0:
+        log(
+            f"Fused EP MoE settings from the model directory's shared "
+            f"features: fused_moe_ep_v2=True "
+            f"w4a8={'fused_moe_ep_w4a8' in features} nvfp4_block={block} "
+            f"sharded_plan=True height_rungs=2 "
+            "shared_expert_fold="
+            f"{'fused_moe_ep_v2_unfold_shared_expert' not in features}; "
+            "variables without a "
+            "feature: MOE_FUSED_EP_V2_ROUTE_KERNEL=True "
+            "MOE_FUSED_EP_V2_PAIR_STEPS=True "
+            "MOE_FUSED_EP_V2_AGQ_MIN_LOCAL_TOKENS=1024 "
+            "MOE_FUSED_EP_KERNEL_MIN_TOKENS=1024 "
+            "MOE_FUSED_EP_SORTED_GATHER=False TPU_MOE_SKIP_PADDED_TOKENS=False"
+        )
+for proc in range(8):
+    if impl == "v2":
+        if env.get("MOCK_NOT_ENGAGED") == "1" or (fmt == "fp8" and block is not None):
+            log(
+                "Fused EP MoE not engaged: w1_scale is not the "
+                "per-output-channel form the kernel takes"
+            )
+        else:
+            log(
+                f"Fused EP MoE armed | hidden=8192 inter=2048 local_experts=16 "
+                f"ep=32 pcp=16 topk=10 capacity=128 "
+                f"sharded_plan=True route_kernel=True format={fmt} rhs_qb={block or 0}"
+            )
+    if impl == "adaptive":
+        log(
+            "Experimental adaptive fused MoE armed | format=fp4 W1=2 W2=1 "
+            "hidden=8192 inter=2048"
+        )
+    if features:
+        armed = 22 if env.get("MOCK_NOT_ENGAGED") == "1" else 23
+        log(
+            f"Fused EP MoE armed on {armed} of 23 MoE layers"
+            + (
+                ""
+                if armed == 23
+                else "; the rest run the grouped-matmul path (see 'Fused EP MoE not "
+                "engaged')"
+            )
+        )
+if fmt == "fp4" and impl == "v2":
+    log(f"NVFP4 fused EP W4A8 enabled: block-{block}")
+if fmt == "fp8" and env.get("MOCK_STACK") == "main":
+    log(
+        "MoE weights requantized to float8_e4m3fn for GMM kernel: "
+        "w13_scale=[16, 1, 1, 4096], "
+        "w2_scale=[16, 1, 1, 8192], requant_block_size="
+        + ("per-channel" if block is None else block)
+    )
+elif fmt == "fp8":
+    log(
+        "FP8 weights transposed for GMM kernel: w13_scale=[G, 1, 1, 4096] "
+        "requant_block_size=" + ("per-channel" if block is None else block)
+    )
+# The frontier branch's PCP attention port: unset pages = auto, unset lean = on; logged
+# unless 1 page and lean off. Its kernel logs the block each process traces (auto = two
+# 128-token pages at Qwen3.8's tiles).
+if env.get("MOCK_STACK") == "main":
+    # Trees since the move read the block from --additional-config
+    # (tpu_pcp_attn_kv_pages / tpu_pcp_attn_lean), earlier ones from the environment.
+    extra = json.loads(opt("--additional-config", "{}"))
+    pages = extra.get("tpu_pcp_attn_kv_pages") or env.get("TPU_PCP_ATTN_KV_PAGES")
+    pages = str(pages or "auto")
+    lean = extra.get("tpu_pcp_attn_lean", env.get("TPU_PCP_ATTN_LEAN", "1") == "1")
+    if pages != "1" or lean:
+        log(
+            f"PCP streaming attention: history KV pages {pages}, Q rows auto, "
+            f"Q unroll auto, lean {'on' if lean else 'off'}"
+        )
+    if pcp > 1:
+        ran = int(env.get("MOCK_ATTN_PAGES") or (2 if pages == "auto" else pages))
+        # The history pass's lane-dense running sum (TPU_PCP_ATTN_DENSE_STATE): on at
+        # Qwen3.8's tiles unless MOCK_DENSE_OFF=1 (the kernel's padded-sum fallback).
+        dense_env = env.get("TPU_PCP_ATTN_DENSE_STATE", "").strip().lower()
+        dense = dense_env in ("1", "true", "yes", "on")
+        dense_on = dense and env.get("MOCK_DENSE_OFF") != "1"
+        if dense:
+            log(
+                "PCP streaming attention history state: lane-dense running sum "
+                + ("on" if dense_on else "off (Q tile or steps not whole slabs)")
+                + " (requested on)"
+            )
+        suffix = (
+            (f"_kv{ran}" if ran > 1 else "")
+            + ("_lean" if lean else "")
+            + ("_dl" if dense_on else "")
+        )
+        for proc in range(8):
+            log(
+                f"PCP streaming attention history block: {ran} KV pages of 128 "
+                f"tokens (requested {pages}), 256-row Q "
+                f"steps x 1 unrolled of a 256-row Q tile, lean "
+                f"{'on' if lean else 'off'}, Q prescale "
+                f"{'on' if lean else 'off'}, FP8 K/V operands "
+                f"{'on/on' if lean else 'off/off'}, kernel "
+                f"pcp_streaming_attention_history_output_page_groups_multi_head{suffix}"
+            )
+    if (
+        pp > 1
+        and node_rank == 0
+        and os.path.exists(
+            os.path.join(overlay_src, "vllm_torchtpu/core/pp_admission.py")
+        )
+    ):
+        if env.get("MOCK_NO_ADMISSION") == "1":
+            log(
+                "WARNING Pipeline admission not installed: vLLM's "
+                "EngineCore.step_with_batch_queue or "
+                "EngineCoreProc._wait_for_output is not v0.34.0's."
+            )
+        else:
+            log(
+                "(EngineCore pid=1) Applied TPU patch: a pipeline engine "
+                "admits new requests while its steps are "
+                "in flight."
+            )
+log("TPU online FP8 validated 437 runtime Linear layers")
+log(
+    "Memory statistics | total_hbm_limit_gb=94.74GiB | "
+    "total_hbm_used_gb=60.00GiB | profile_run=skipped"
+)
+log(f"Overriding num_gpu_blocks=2093 with num_gpu_blocks_override={kv_blocks}")
+log(
+    f"TPU KV cache size: {kv_blocks * 6144:,} tokens, Maximum concurrency for "
+    f"139,264 tokens per request: 64.00x"
+)
+log(
+    "Environment variables that nothing reads (unset them, or fix the name): "
+    "MOCK_DIE_AFTER"
+)
+out.write("I1231 21:00:01.000000   40000 tpu_pjrt_client.cc:1] ExecutablesStart(x)\n")
+out.flush()
+signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
+if headless or not port:
+    while True:
+        time.sleep(3600)
+
+BLOCK = 6144
+lock = threading.Lock()
+device = threading.Lock()
+seats = threading.Semaphore(max_seqs)
+state = {
+    "hits": 0,
+    "queries": 0,
+    "running": 0,
+    "waiting": 0,
+    "done": 0,
+    "seen": set(),
+    "ready": time.time() + float(env.get("MOCK_READY_S") or 2),
+}
+die_after = int(env.get("MOCK_DIE_AFTER", "0") or 0)
+tok_per_s = float(env.get("MOCK_TOK_PER_S", "2000000"))
+err_every = int(env.get("MOCK_ERR_EVERY", "0") or 0)
+first_text_bytes = int(env.get("MOCK_FIRST_TEXT_BYTES", "1") or 1)
+
+
+def block_hashes(ids):
+    h, out_h = b"", []
+    for i in range(len(ids) // BLOCK):
+        h = hashlib.sha1(
+            h + json.dumps(ids[i * BLOCK : (i + 1) * BLOCK]).encode()
+        ).digest()
+        out_h.append(h)
+    return out_h
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.0"
+
+    def log_message(self, *a):
+        pass
+
+    def _send(self, code, body, ctype="text/plain"):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path == "/health":
+            self._send(200 if time.time() >= state["ready"] else 503, b"")
+        elif self.path == "/metrics":
+            lab = '{engine="0",model_name="q38"}'
+            with lock:
+                body = (
+                    f"vllm:num_requests_running{lab} {state['running']}.0\n"
+                    f"vllm:num_requests_waiting{lab} {state['waiting']}.0\n"
+                    'vllm:num_requests_waiting_by_reason{engine="0",'
+                    'reason="capacity"} 99.0\n'
+                    f"vllm:kv_cache_usage_perc{lab} "
+                    f"{min(1.0, state['running'] * 0.01):.3f}\n"
+                    f"vllm:prefix_cache_queries_total{lab} {state['queries']}.0\n"
+                    f"vllm:prefix_cache_hits_total{lab} {state['hits']}.0\n"
+                )
+            self._send(200, body.encode())
+        else:
+            self._send(404, b"")
+
+    def do_POST(self):
+        if self.path == "/start_profile" or self.path == "/stop_profile":
+            self._send(200, b"")
+            return
+        n = int(self.headers.get("Content-Length", "0"))
+        req = json.loads(self.rfile.read(n))
+        ids = req["prompt"]
+        if not (isinstance(ids, list) and ids and all(type(t) is int for t in ids)):
+            self._send(400, b'{"error":"prompt must be token ids"}', "application/json")
+            return
+        hs = block_hashes(ids)
+        if env.get("MOCK_LOG_PROMPTS") == "1":
+            log(
+                f"MOCK_PROMPT len={len(ids)} "
+                f"sha1={hashlib.sha1(json.dumps(ids).encode()).hexdigest()}"
+            )
+        with lock:
+            state["waiting"] += 1
+        with seats:
+            with lock:
+                state["waiting"] -= 1
+                state["running"] += 1
+                hit = 0
+                for h in hs:
+                    if h not in state["seen"]:
+                        break
+                    hit += BLOCK
+                state["seen"].update(hs)
+                state["hits"] += hit
+                state["queries"] += len(ids)
+            with device:
+                time.sleep((len(ids) - hit) / tok_per_s)
+            with lock:
+                state["running"] -= 1
+                state["done"] += 1
+                done = state["done"]
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        if err_every and done % err_every == 0:
+            self.wfile.write(
+                b'data: {"error": {"object": "error", "message": "mock '
+                b'generation error", "code": 500}}\n\n'
+            )
+        else:
+            text = "x" * first_text_bytes
+            self.wfile.write(
+                (
+                    "data: "
+                    f'{{"id":"cmpl-1","choices":[{{"index":0,"text":"{text}",'
+                    '"finish_reason":"length"}]}\n\n'
+                ).encode()
+            )
+        self.wfile.write(b"data: [DONE]\n\n")
+        self.wfile.flush()
+        if die_after and done >= die_after:
+            log(f"MOCK dying after {done} completions")
+            os._exit(3)
+
+
+class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    request_queue_size = 1024
+    allow_reuse_address = True
+    address_family = __import__("socket").AF_INET6
+
+
+log("Application startup complete (mock)")
+Server(("::", port), Handler).serve_forever()

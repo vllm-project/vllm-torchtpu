@@ -1,0 +1,35 @@
+# Copyright 2027 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Entries to append to the recipes.yml of a cloud-devkit-recipes checkout from 2026-12-17 or later, after copying
+# recipes/ next to it. Set owner to your cdk user name.
+- name: q38pb-prefill
+  owner: your-cdk-user
+  description: "Qwen3.8-2.4T (92 layers, dummy weights) v7 prefill runs of vllm-torchtpu on one Exos tpu7x slice (SLICE=4x4 or 2x4x4): W2 = 122,880-token prefix hit + 8,192 new tokens, W1 = fresh 8,192-token prompts, token-id client, one or more arms (layout, MoE and libtpu presets, server environment, additional config keys)"
+  k8s_file: recipes/experimental/torchtpu-vllm/q38pb/q38pb-prefill.exos.jsonnet
+  require_gcs_mount: true
+- name: q38-prefill-nvfp4
+  owner: your-cdk-user
+  description: "The NVFP4 points of the Qwen3.8-2.4T v7 prefill dashboard: q38pb-prefill on 16 chips with every value fixed (PP4xPCP8 with and without the chart switches, src/ at 430ba8770 of yinlin/q38-max-baseline)"
+  k8s_file: recipes/experimental/torchtpu-vllm/q38pb/q38-prefill-nvfp4.exos.jsonnet
+  require_gcs_mount: true
+- name: q38-prefill-fp8
+  owner: your-cdk-user
+  description: "The FP8 points of the Qwen3.8-2.4T v7 prefill dashboard: q38pb-prefill on 32 chips with every value fixed (PP8xPCP8 and PP4xPCP16 on cube stages, the chart switches and streamed FP8 experts, src/ at 430ba8770 of yinlin/q38-max-baseline)"
+  k8s_file: recipes/experimental/torchtpu-vllm/q38pb/q38-prefill-fp8.exos.jsonnet
+  require_gcs_mount: true
+- name: q38pb-publish
+  owner: your-cdk-user
+  description: "One Qwen3.8-2.4T v7 prefill point measured by a q38pb-prefill job, published as one cdk job for cdk dash (POINT=<key> of q38pb-points.json). CPU only; nothing is measured."
+  k8s_file: recipes/experimental/torchtpu-vllm/q38pb/q38pb-publish.jsonnet

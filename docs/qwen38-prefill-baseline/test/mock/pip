@@ -1,0 +1,29 @@
+#!/bin/bash
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# Mock pip for the dry run: `pip install --no-deps --target DIR WHEEL...` writes a stub package and its dist-info
+# (name and version from the wheel file name); nothing from the wheels is unpacked or run.
+[ "$1" = install ] || { echo "mock pip: only install" >&2; exit 2; }
+shift; target=""; wheels=()
+while [ $# -gt 0 ]; do case "$1" in --no-deps) ;; --target) target=$2; shift ;; *) wheels+=("$1") ;; esac; shift; done
+[ -n "$target" ] || { echo "mock pip: no --target" >&2; exit 2; }
+for w in "${wheels[@]}"; do
+  [ -e "$w" ] || { echo "mock pip: missing $w" >&2; exit 1; }
+  b=$(basename "$w"); name=${b%%-*}; rest=${b#*-}; ver=${rest%%-*}
+  mkdir -p "$target/$name" "$target/$name-$ver.dist-info"
+  echo "# mock" > "$target/$name/__init__.py"
+  printf 'Metadata-Version: 2.1\nName: %s\nVersion: %s\n' "$name" "$ver" > "$target/$name-$ver.dist-info/METADATA"
+  [ "$name" = libtpu ] && printf 'mock libtpu changelist 123456789\n' > "$target/$name/libtpu.so"
+  echo "mock installed $name $ver"
+done
