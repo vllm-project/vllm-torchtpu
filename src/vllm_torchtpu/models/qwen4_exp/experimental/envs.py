@@ -105,6 +105,17 @@ def env_bool(env_name: str, default: bool = False) -> Callable[[], bool]:
     return _get_bool_env
 
 
+def env_exact_one(env_name: str) -> Callable[[], bool]:
+    """True only when the env var is literally ``"1"``; otherwise False."""
+
+    def _get_exact_one_env() -> bool:
+        return (
+            os.getenv(env_name) == "1"  # experimental-env-read: served reference flags
+        )
+
+    return _get_exact_one_env
+
+
 def env_int(env_name: str, default: int) -> Callable[[], int]:
     """Integer knob with a default. An unparseable value raises rather than
     falling back, for the same reason as ``env_bool``."""
@@ -250,7 +261,39 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "MOE_ADAPTIVE_2D_CHANNEL_SCALES": env_bool("MOE_ADAPTIVE_2D_CHANNEL_SCALES"),
     "MOE_ADAPTIVE_AG_LEAD_AXIS": env_bool("MOE_ADAPTIVE_AG_LEAD_AXIS"),
     "MOE_ADAPTIVE_SKIP_UNROUTED": env_bool("MOE_ADAPTIVE_SKIP_UNROUTED"),
+    "QWEN4_EXP_MAX_POOL_BYTES": env_optional_int("QWEN4_EXP_MAX_POOL_BYTES"),
     "QWEN4_EXP_MAX_STEP_TOKENS": env_int("QWEN4_EXP_MAX_STEP_TOKENS", 8192),
+    "QWEN4_EXP_PACK_COMPRESSED_K": env_optional_bool("QWEN4_EXP_PACK_COMPRESSED_K"),
+    "QWEN4_EXP_PACK_MAIN_KV": env_optional_bool("QWEN4_EXP_PACK_MAIN_KV"),
+    "QWEN4_EXP_PD_BATCHED_ADMISSION": env_bool("QWEN4_EXP_PD_BATCHED_ADMISSION"),
+    "QWEN4_EXP_PD_DEFER_LOAD_SUBMIT": env_bool("QWEN4_EXP_PD_DEFER_LOAD_SUBMIT"),
+    "QWEN4_EXP_PD_DRAFT_CACHE": env_str("QWEN4_EXP_PD_DRAFT_CACHE", ""),
+    "QWEN4_EXP_PD_DRAFT_KV": env_bool("QWEN4_EXP_PD_DRAFT_KV"),
+    "QWEN4_EXP_PD_DRAFT_KV_SPLIT_KEYS": env_bool("QWEN4_EXP_PD_DRAFT_KV_SPLIT_KEYS"),
+    "QWEN4_EXP_PD_EARLY_POLL": env_bool("QWEN4_EXP_PD_EARLY_POLL"),
+    "QWEN4_EXP_PD_FAST_ADMIT": env_bool("QWEN4_EXP_PD_FAST_ADMIT"),
+    "QWEN4_EXP_PD_LANDX_DEFER_REPACK": env_bool("QWEN4_EXP_PD_LANDX_DEFER_REPACK"),
+    "QWEN4_EXP_PD_REPACK_L2": env_bool("QWEN4_EXP_PD_REPACK_L2"),
+    "QWEN4_EXP_PD_REPACK_SHAPE": env_str("QWEN4_EXP_PD_REPACK_SHAPE", ""),
+    "QWEN4_EXP_PD_ROUTED_DST": env_str("QWEN4_EXP_PD_ROUTED_DST", ""),
+    "QWEN4_EXP_PD_STAGING_BYTES": env_int("QWEN4_EXP_PD_STAGING_BYTES", 8 << 30),
+    "QWEN4_EXP_PD_STAGING_LEASES": env_nonnegative_int(
+        "QWEN4_EXP_PD_STAGING_LEASES", 0
+    ),
+    "QWEN4_EXP_PD_STAGING_QUARANTINE_STEPS": env_nonnegative_int(
+        "QWEN4_EXP_PD_STAGING_QUARANTINE_STEPS", 3
+    ),
+    "QWEN4_EXP_PD_SYNC_REPACK": env_bool("QWEN4_EXP_PD_SYNC_REPACK"),
+    "QWEN4_EXP_PD_VERIFY_SPLIT_KEYS": env_bool("QWEN4_EXP_PD_VERIFY_SPLIT_KEYS"),
+    "QWEN4_EXP_POOL_GRAPH_COPIES": env_nonnegative_int(
+        "QWEN4_EXP_POOL_GRAPH_COPIES", 0
+    ),
+    "QWEN4_EXP_POOL_HEADROOM_BYTES": env_optional_int("QWEN4_EXP_POOL_HEADROOM_BYTES"),
+    "QWEN4_EXP_POOL_SIZING": env_str("QWEN4_EXP_POOL_SIZING", "hbm"),
+    "QWEN4_EXP_PP_LOGICAL_BLOCKS_FACTOR": env_int(
+        "QWEN4_EXP_PP_LOGICAL_BLOCKS_FACTOR", 1
+    ),
+    "QWEN4_EXP_STATIC_POOL_FILL": env_int("QWEN4_EXP_STATIC_POOL_FILL", 0),
     "QWEN4_EXP_PREFILL_SP_EXIT_ALL_TO_ALL": env_bool(
         "QWEN4_EXP_PREFILL_SP_EXIT_ALL_TO_ALL"
     ),
@@ -264,6 +307,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_GDN_KERNEL_ZERO_OUT": env_bool("TPU_GDN_KERNEL_ZERO_OUT", default=False),
     "TPU_GDN_RAW_BA": env_bool("TPU_GDN_RAW_BA", default=False),
     "TPU_GDN_RAW_QKV": env_bool("TPU_GDN_RAW_QKV", default=False),
+    "TPU_KV_CACHE_GROUP_SIZE_RULE": env_with_choices(
+        "TPU_KV_CACHE_GROUP_SIZE_RULE", None, ["gcd", "min"]
+    ),
     "TPU_MOE_SKIP_PADDED_TOKENS": env_bool("TPU_MOE_SKIP_PADDED_TOKENS"),
     "TPU_QWEN4_HC_DECODE_FUSED": env_bool("TPU_QWEN4_HC_DECODE_FUSED"),
     "TPU_QWEN4_HC_PREFILL_NORM": env_with_choices(
@@ -314,11 +360,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_HC_PREFILL_TILE": lambda: (
         None
         if not (
-            os.getenv("VLLM_TPU_HC_PREFILL_TILE") or ""  # experimental-env-read: served reference flags  # noqa: E501
-        ).strip()  # experimental-env-read: served reference flags
+            os.getenv("VLLM_TPU_HC_PREFILL_TILE")  # experimental-env-read: tile
+            or ""
+        ).strip()
         else "auto"
-        if os.getenv("VLLM_TPU_HC_PREFILL_TILE", "").strip().lower()  # experimental-env-read: served reference flags  # noqa: E501
-        == "auto"  # experimental-env-read: served reference flags
+        if (
+            os.getenv("VLLM_TPU_HC_PREFILL_TILE", "")  # experimental-env-read: tile
+            .strip()
+            .lower()
+            == "auto"
+        )
         else env_nonnegative_int("VLLM_TPU_HC_PREFILL_TILE", 0)()
     ),
     "VLLM_TPU_HC_PREFILL_UP_T": env_bool("VLLM_TPU_HC_PREFILL_UP_T"),
@@ -341,6 +392,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_MTP_DRAFT_DECODE_ROWS": env_bool("VLLM_TPU_MTP_DRAFT_DECODE_ROWS"),
     "VLLM_TPU_MTP_DRAFT_PADDING_MASK": env_bool("VLLM_TPU_MTP_DRAFT_PADDING_MASK"),
     "VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY": env_bool("VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY"),
+    "VLLM_TPU_PD_GATHER_BULK": env_exact_one("VLLM_TPU_PD_GATHER_BULK"),
+    "VLLM_TPU_PD_STAGING_FOLD": env_exact_one("VLLM_TPU_PD_STAGING_FOLD"),
     "VLLM_TPU_PINNED_TOKEN_COPY": env_bool("VLLM_TPU_PINNED_TOKEN_COPY"),
     "VLLM_TPU_PLE_CONV_HISTORY_FAST": env_bool("VLLM_TPU_PLE_CONV_HISTORY_FAST"),
     "VLLM_TPU_PLE_FUSED_GATE": env_bool("VLLM_TPU_PLE_FUSED_GATE"),
@@ -607,6 +660,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_TP_ONESHOT_AR_MAX_ROWS": env_nonnegative_int(
         "VLLM_TPU_TP_ONESHOT_AR_MAX_ROWS", 0
     ),
+    "VLLM_TPU_LAND_PACE": env_str("VLLM_TPU_LAND_PACE", ""),
+    "VLLM_TPU_VERIFY_ASYNC": env_bool("VLLM_TPU_VERIFY_ASYNC", default=False),
     "VLLM_TPU_VERIFY_FUSED": env_bool("VLLM_TPU_VERIFY_FUSED"),
     "VLLM_TPU_VERIFY_FUSED_READ_OFFSETS": env_bool(
         "VLLM_TPU_VERIFY_FUSED_READ_OFFSETS"
@@ -618,6 +673,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_TPU_ZERO_PADDED_SEQ_LENS": env_bool("VLLM_TPU_ZERO_PADDED_SEQ_LENS"),
 }
+
+
+def raw_env(env_name: str) -> str | None:
+    """Raw environment value (or None when unset) for diagnostic bind lines."""
+    return os.environ.get(env_name)  # experimental-env-read: served reference flags
 
 
 def __getattr__(name: str) -> Any:

@@ -34,6 +34,10 @@ PLAN_KEY = "model_plan"
 _PLAN_FIELDS = frozenset({"profile"})
 _bound: dict[str, str] | None = None
 _bound_config_overrides: dict[str, Any] = {}
+_bound_static: dict[str, Any] | None = None
+_bound_static_owner: dict[str, str] | None = None
+_frozen: bool = False
+_frozen_ref_values: dict[str, Any] = {}
 
 # Served reference semantics (served behavior identical to the served
 # reference config at every concurrency): each feature below takes its
@@ -252,17 +256,32 @@ def configure_kernels(plan: dict[str, str] | None = None) -> None:
 
 def bind(vllm_config: Any) -> dict[str, str]:
     """Resolve and keep this process's plan, configure the kernels; returns it."""
-    global _bound, _bound_config_overrides
+    global _bound, _bound_config_overrides, _bound_static, _bound_static_owner
     _bound = resolve_plan(vllm_config)
     _bound_config_overrides = config_overrides(vllm_config)
+    _bound_static = _build_static_features(_bound, plain=False)
+    _bound_static_owner = _bound
+    _frozen_ref_values.clear()
     configure_kernels(_bound)
     return dict(_bound)
 
 
 def unbind() -> None:
-    global _bound, _bound_config_overrides
+    global _bound, _bound_config_overrides, _bound_static, _bound_static_owner
     _bound = None
     _bound_config_overrides = {}
+    _bound_static = None
+    _bound_static_owner = None
+    _frozen_ref_values.clear()
+
+
+def freeze_reads() -> None:
+    """VLLM_TPU_ENVS_FREEZE hook: cache `REFERENCE_ENV` parses in `value()`."""
+    global _frozen
+    if _frozen:
+        return
+    _frozen_ref_values.clear()
+    _frozen = True
 
 
 # Without a bound config (unit tests, tools) every slot takes its plain
@@ -272,6 +291,27 @@ UNBOUND_PLAN: dict[str, str] = {
     "c48_stack": "off",
     "pool_budget": "auto",
 }
+
+
+def _build_static_features(plan: dict[str, str], *, plain: bool) -> dict[str, Any]:
+    out: dict[str, Any] = dict(PLAIN if plain else SERVED)
+    for slot, name in plan.items():
+        out.update(VARIANTS[slot][name].features)
+    return out
+
+
+_PLAIN_STATIC: dict[str, Any] = _build_static_features(UNBOUND_PLAN, plain=True)
+
+
+def _static_features() -> dict[str, Any]:
+    global _bound_static, _bound_static_owner
+    bound = _bound
+    if bound is None:
+        return _PLAIN_STATIC
+    if _bound_static is None or _bound_static_owner is not bound:
+        _bound_static = _build_static_features(bound, plain=False)
+        _bound_static_owner = bound
+    return _bound_static
 
 
 def bound_plan() -> dict[str, str]:
@@ -301,10 +341,19 @@ def features(
 
 def value(name: str) -> Any:
     """One feature of the bound plan (see `variants`)."""
-    feats = features()
-    if name not in feats:
-        raise KeyError(f"no Qwen3.8-Flash plan feature {name!r}")
-    return feats[name]
+    if name in _bound_config_overrides:
+        return _bound_config_overrides[name]
+    ref = REFERENCE_ENV.get(name)
+    if ref is not None:
+        if _frozen:
+            if name not in _frozen_ref_values:
+                _frozen_ref_values[name] = _parse_reference_env(name, *ref)
+            return _frozen_ref_values[name]
+        return _parse_reference_env(name, *ref)
+    static = _static_features()
+    if name in static:
+        return static[name]
+    raise KeyError(f"no Qwen3.8-Flash plan feature {name!r}")
 
 
 def compile_key_factors(vllm_config: Any = None) -> dict[str, Any]:
@@ -316,4 +365,24 @@ def compile_key_factors(vllm_config: Any = None) -> dict[str, Any]:
     `register_compile_cache_key` passes its `env_factors`; the plan is
     already bound to it.
     """
-    return {"model_plan": bound_plan(), "model_plan_features": features()}
+    factors: dict[str, Any] = {
+        "model_plan": bound_plan(),
+        "model_plan_features": features(),
+    }
+    from . import envs
+
+    if envs.QWEN4_EXP_PACK_MAIN_KV is not None:
+        factors["QWEN4_EXP_PACK_MAIN_KV"] = bool(envs.QWEN4_EXP_PACK_MAIN_KV)
+    if envs.QWEN4_EXP_PACK_COMPRESSED_K is not None:
+        factors["QWEN4_EXP_PACK_COMPRESSED_K"] = bool(
+            envs.QWEN4_EXP_PACK_COMPRESSED_K
+        )
+    for pd_key in (
+        "VLLM_TPU_PD_GATHER_BULK",
+        "VLLM_TPU_PD_STAGING_FOLD",
+        "QWEN4_EXP_PD_REPACK_SHAPE",
+    ):
+        val = getattr(envs, pd_key, None)
+        if val:
+            factors[pd_key] = val
+    return factors

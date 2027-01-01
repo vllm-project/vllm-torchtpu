@@ -5959,9 +5959,9 @@ class TPURaidenConnectorWorker:
         """Whether to use a single MIN all-reduce for ``adm.all_staged``."""
         return False
 
-    def _stage3_batched_admission_settings(self) -> tuple[bool, int, int]:
-        """Return ``(enabled, ab_passes, check_passes)`` for batched admission."""
-        return False, 0, 0
+    def _stage3_batched_admission_enabled(self) -> bool:
+        """Whether to batch destination admission into one TP collective."""
+        return False
 
     def _stage3_batched_admission(self, loads: list, tp_group: Any) -> Any:
         """Batched Stage-3 destination admission: one TP collective for the whole
@@ -5977,7 +5977,8 @@ class TPURaidenConnectorWorker:
 
         passes = getattr(self, "_stage3_admission_passes", 0) + 1
         self._stage3_admission_passes = passes
-        batched_enabled, ab, check_passes = self._stage3_batched_admission_settings()
+        batched_enabled = self._stage3_batched_admission_enabled()
+        ab, check_passes = 0, 0
         on = adm.ab_mode(passes, ab, batched_enabled)
         self._stage3_pass_meta = None
         if not on and ab <= 0:

@@ -40,7 +40,7 @@ import copy
 import itertools
 import re
 from collections.abc import Iterable
-from typing import Any, cast
+from typing import Any, ClassVar, Literal, cast
 
 import torch
 from torch import nn
@@ -367,6 +367,16 @@ class Qwen4ExpMTP(nn.Module):
     supports_draft_rows = True
     # Identical to the target's: vLLM writes this onto the shared quant config.
     packed_modules_mapping = Qwen4ExpForCausalLM.packed_modules_mapping
+    # A pipeline producer runs this draft (prefill-only, K = 1) whole on its
+    # last stage. vLLM's config check requires every model under a pipeline to
+    # satisfy SupportsPP.
+    supports_pp: ClassVar[Literal[True]] = True
+
+    def make_empty_intermediate_tensors(self, batch_size, dtype, device):
+        raise NotImplementedError(
+            "the Qwen4Exp MTP draft runs whole on the last pipeline stage; it has "
+            "no intermediate tensors"
+        )
 
     def __init__(self, *, vllm_config, prefix=""):
         super().__init__()
