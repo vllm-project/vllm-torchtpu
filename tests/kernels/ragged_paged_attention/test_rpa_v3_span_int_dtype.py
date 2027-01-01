@@ -98,6 +98,12 @@ def test_rpa_v3_sliding_window_near_32k_matches_reference() -> None:
     cu_q_lens = jnp.asarray([0, 1], jnp.int32)
     distribution = jnp.asarray([1, 1, 1], jnp.int32)
 
+    # Snapshot reference inputs before calling ragged_paged_attention, which
+    # donates queries/keys/values/kv_cache on TPU.
+    q_f32 = np.asarray(q[0], np.float32)  # [num_q_heads, head_dim]
+    k_win = np.asarray(all_k[kv_len - sliding_window :, 0], np.float32)  # [W, D]
+    v_win = np.asarray(all_v[kv_len - sliding_window :, 0], np.float32)  # [W, D]
+
     out, _ = rpa_v3.ragged_paged_attention(
         q,
         k_new,
@@ -109,13 +115,11 @@ def test_rpa_v3_sliding_window_near_32k_matches_reference() -> None:
         distribution,
         sm_scale=sm_scale,
         sliding_window=sliding_window,
+        d_block_sizes=(1, 512, 1, 512),
     )
 
     # Independent float32 reference over the active sliding window
     # [kv_len - sliding_window, kv_len).
-    q_f32 = np.asarray(q[0], np.float32)  # [num_q_heads, head_dim]
-    k_win = np.asarray(all_k[kv_len - sliding_window :, 0], np.float32)  # [W, D]
-    v_win = np.asarray(all_v[kv_len - sliding_window :, 0], np.float32)  # [W, D]
     logits = (q_f32 @ k_win.T) * sm_scale
     logits -= np.max(logits, axis=-1, keepdims=True)
     probs = np.exp(logits)
