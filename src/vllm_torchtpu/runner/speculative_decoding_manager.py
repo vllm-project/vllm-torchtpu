@@ -86,7 +86,7 @@ def skipped_drafts_to_invalid(drafts: torch.Tensor, skipped_id: int) -> torch.Te
     return torch.where(drafts == skipped_id, INVALID_TOKEN_ID, drafts)
 
 
-# One program keyed on the drafts' length, warmed by
+# One program per drafts length and per mark (a static argument), warmed by
 # `TPUModelRunner._precompile_verify`.
 _skipped_drafts_to_invalid_tpu = tpu_compile(skipped_drafts_to_invalid)
 

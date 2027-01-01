@@ -1062,7 +1062,6 @@ def test_runner_keeps_full_logits_for_steps_that_read_them(
 
     monkeypatch.setattr(candidate_sampling, "step_width", lambda *_args: 128)
     runner = types.SimpleNamespace(
-        drafter=None,
         _candidate_head=None
         if case == "unarmed"
         else candidate_sampling.CandidateHead(

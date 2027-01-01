@@ -6298,7 +6298,7 @@ def test_precompile_verify_warms_the_skipped_drafts_at_each_logits_length(
     warmed = []
 
     def record(drafts, skipped_id):
-        warmed.append((drafts.shape[0], skipped_id))
+        warmed.append((drafts.shape[0], drafts.dtype, skipped_id))
         return drafts
 
     monkeypatch.setattr(tpu_runner, "compiled_skipped_drafts_to_invalid", record)
@@ -6314,7 +6314,9 @@ def test_precompile_verify_warms_the_skipped_drafts_at_each_logits_length(
         _verify_logits_paddings=lambda: [16, 32, 64],
     )
     TPUModelRunner._precompile_verify(runner)
-    assert warmed == ([(16, 7), (32, 7), (64, 7)] if skipped == 7 else [])
+    # Serving's drafts are int32, from the host path and the device extract.
+    expected = [(n, torch.int32, 7) for n in (16, 32, 64)] if skipped == 7 else []
+    assert warmed == expected
 
 
 def test_async_spec_glue_precompile_covers_every_step(monkeypatch):

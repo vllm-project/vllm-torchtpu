@@ -168,11 +168,12 @@ def test_extract_draft_token_ids(device, extract_draft_token_ids):
     ids=["eager", "compiled"],
 )
 def test_skipped_drafts_to_invalid(device, skipped_drafts_to_invalid):
-    drafts = torch.tensor([7, 12, 7, 10], dtype=torch.int32, device=device)
+    # Drafts above and below the mark stay as they are.
+    drafts = torch.tensor([7, 12, 7, 10, 3], dtype=torch.int32, device=device)
 
     out = skipped_drafts_to_invalid(drafts, 7)
 
-    expected = torch.tensor([-1, 12, -1, 10], dtype=torch.int32)
+    expected = torch.tensor([-1, 12, -1, 10, 3], dtype=torch.int32)
     assert torch.equal(out.cpu(), expected)
 
 

@@ -9237,15 +9237,16 @@ class TPUModelRunner(GPUModelRunner):
         """The verify warm-up: the stock rejection-sampler sweep unless the
         model's `ModelHooks.skip_verify_precompile` skips it (the model then
         warms its verify programs in `ModelHooks.precompile`), the top-tokens
-        verify sweep whenever `_greedy_head_owner` is set, and the candidate
-        verify sweep whenever `_candidate_head` is set."""
+        verify sweep whenever `_greedy_head_owner` is set, the candidate
+        verify sweep whenever `_candidate_head` is set, and
+        `drop_skipped_drafts`' program at every verify logits length whenever
+        the drafter declares a skipped mark."""
         if not model_hooks(self).skip_verify_precompile(self):
             self._precompile_rejection_sampler()
         if self._greedy_head_owner is not None:
             self._precompile_top_token_verify_sweep()
         if self._candidate_head is not None:
             candidate_sampling.precompile_verify(self)
-        # `drop_skipped_drafts`' program, at every verify logits length.
         skipped = skipped_draft_token_id(self)
         if skipped is not None:
             with self._precompile_timed("skipped drafts"):
