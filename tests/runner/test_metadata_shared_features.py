@@ -25,6 +25,7 @@ from model_features_test_utils import turn_on
 from runner_input_test_utils import _make_runner, _scheduler_output
 from vllm.v1.core.sched.output import SchedulerOutput
 
+from vllm_torchtpu import model_features
 from vllm_torchtpu.runner import steady_decode_metadata as steady_md
 from vllm_torchtpu.runner.speculative_decoding_manager import SpeculativeDecodingManager
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
@@ -206,8 +207,8 @@ def test_steady_decode_metadata_async_spec_matches_full_rebuild(monkeypatch):
         ({"req0": 0, "req1": 1, "req2": 2}, [0, 1, 0], None),
         ({"req0": 0, "req1": 1, "req2": 2}, [1, 0, 0], None),
         ({"req0": 0, "req1": 1, "req2": 2}, [0, 1, 0], 16),
-        ({"req0": 2, "req1": 0, "req2": 1}, [1, 1, 0], None),
-        ({"req0": 2, "req1": 0, "req2": 1}, [0, 0, 1], 16),
+        ({"req0": 2, "req1": 0, "req2": 1}, [1, 1, 0], 16),
+        ({"req0": 2, "req1": 0, "req2": 1}, [0, 0, 1], None),
         ({"req0": 1, "req1": 2, "req2": 0}, [0, 1, 1], None),
     ]
     hits = []
@@ -329,3 +330,8 @@ def test_walk_seq_bounds():
     lo, hi, tail = steady_md.walk_seq_bounds(seq, 2, 4, margin=4)
     assert lo.tolist() == [6, 16] and hi.tolist() == [10, 20]
     assert tail == np.array([0, 0], dtype=np.int32).tobytes()
+
+
+def test_steady_decode_metadata_is_graph_neutral(monkeypatch):
+    _features(monkeypatch, steady_decode_metadata=True)
+    assert model_features.compile_key_features() == {}

@@ -178,11 +178,16 @@ class SharedFeatures:
     # products and uploads while its key repeats
     # (runner/steady_decode_metadata.py); every tensor is bitwise identical
     # to the full rebuild.
+    # Graph-neutral: read only on the host in tpu_runner.py; compiles no
+    # programs and leaves every device tensor identical to the full rebuild.
     # Off by default: it keeps a per-key host cache whose hit test must cover
     # every input of the rebuild. TODO(DRZDONG): make it the default and
     # remove this field once a same-rig TPU run of a model that does not ask
     # for it shows no regression and matching outputs.
-    steady_decode_metadata: bool = False
+    steady_decode_metadata: bool = dataclasses.field(
+        default=False, metadata=GRAPH_NEUTRAL
+    )
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
