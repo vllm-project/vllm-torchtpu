@@ -756,8 +756,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # count (num_tokens * topk) is <= this threshold. Unset or empty means
     # auto: fused_moe_gmm.resolve_onehot_permute_threshold derives the value
     # from SparseCore geometry (0 on hosts without SparseCore). With
-    # SparseCore, 0 keeps every size on the SparseCore path; without it
-    # (USE_MOE_SPARSE_CORE=0), the threshold picks between the one-hot
+    # USE_MOE_SPARSE_CORE=1, 0 keeps every size on the SparseCore path; with
+    # USE_MOE_SPARSE_CORE=0, the threshold picks between the one-hot
     # matmuls and the blockwise kernels. A positive value forces that
     # threshold. The knob and its row-count semantics come from
     # tpu-inference PR #2674.

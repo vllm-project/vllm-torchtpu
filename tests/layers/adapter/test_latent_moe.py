@@ -349,7 +349,6 @@ def test_the_gate_is_named_to_placement_before_the_experts_are_built(
     """The gate scores the hidden states outside the runner, so the layer
     names it to the static placement, under its routed experts' name, before
     building them: the runner's constructor places the layer."""
-    monkeypatch.setattr(expert_placement, "_OUTER_GATES", {})
     named = {}
 
     def fake_fused_moe(**kwargs):

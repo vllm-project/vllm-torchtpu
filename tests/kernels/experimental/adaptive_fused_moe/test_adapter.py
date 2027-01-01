@@ -39,9 +39,10 @@ def layer(fp4=False):
         topk_group=None,
         routed_scaling_factor=1.0,
         moe_config=SimpleNamespace(
+            skip_final_all_reduce=False,
             moe_parallel_config=SimpleNamespace(
                 use_ep=True, pcp_size=1, is_sequence_parallel=False
-            )
+            ),
         ),
     )
     if fp4:

@@ -135,9 +135,10 @@ def _measure(rank):
         use_grouped_topk=False,
         routed_scaling_factor=1.0,
         moe_config=SimpleNamespace(
+            skip_final_all_reduce=False,
             moe_parallel_config=SimpleNamespace(
                 use_ep=True, pcp_size=WORLD_SIZE, is_sequence_parallel=False
-            )
+            ),
         ),
     )
     config = VllmConfig(device_config=DeviceConfig(device="cpu"))

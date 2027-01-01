@@ -63,6 +63,8 @@ def _layer(experts=4, hidden=8, inter=16, **overrides):
         moe_config=SimpleNamespace(
             experts_per_token=2,
             is_sequence_parallel=False,
+            swiglu_limit=None,
+            skip_final_all_reduce=False,
             moe_parallel_config=SimpleNamespace(
                 use_ep=True, pcp_size=1, is_sequence_parallel=False
             ),
@@ -968,6 +970,8 @@ def _nvfp4_checkpoint_layer(hidden=512, inter=512, use_ep=True):
     layer.moe_config = SimpleNamespace(
         experts_per_token=2,
         is_sequence_parallel=False,
+        swiglu_limit=None,
+        skip_final_all_reduce=False,
         moe_parallel_config=SimpleNamespace(
             use_ep=use_ep, pcp_size=1, is_sequence_parallel=False
         ),

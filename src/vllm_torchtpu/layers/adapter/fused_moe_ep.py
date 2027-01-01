@@ -1081,7 +1081,7 @@ def fused_moe_ep_unsupported_reason(
     # the TP ranks. A model that all-reduces the MoE output itself
     # (`skip_final_all_reduce`, as `LatentMoE(caller_combines=True)` sets)
     # would sum those rows a second time.
-    if getattr(layer.moe_config, "skip_final_all_reduce", False):
+    if layer.moe_config.skip_final_all_reduce:
         return "the model reduces the MoE output itself (skip_final_all_reduce)"
     w1, w2, w1_scale, w2_scale = weights
     if w1.ndim != 3 or w2.ndim != 3 or w2.shape[0] != w1.shape[0]:

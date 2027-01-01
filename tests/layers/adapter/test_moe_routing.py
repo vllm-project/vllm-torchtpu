@@ -340,14 +340,15 @@ def test_routing_path_compiles_fullgraph(monkeypatch, impl, bias):
     torch = pytest.importorskip("torch")
     torch._dynamo.reset()
     monkeypatch.setattr(moe_routing, "_ROUTER_TOPK", impl)
-    correction = torch.randn(512) / 4 if bias else None
+    gen = torch.Generator().manual_seed(0)
+    correction = torch.randn(512, generator=gen) / 4 if bias else None
     scoring = "sigmoid" if bias else "softmax"
     layer = _routing_layer(
         scoring_func=scoring,
         e_score_correction_bias=None if correction is None else correction.to("tpu"),
     )
     hidden = torch.randn(16, 8, dtype=torch.bfloat16).to("tpu")
-    logits_cpu = torch.randn(16, 512)
+    logits_cpu = torch.randn(16, 512, generator=gen)
     logits = logits_cpu.to("tpu")
 
     def run(h, r):

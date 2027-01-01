@@ -128,7 +128,7 @@ A model directory can turn `tpu_cpu_pinning` on by default for its architectures
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `USE_MOE_SPARSE_CORE` | `True` | Enables TPU SparseCore offload for MoE token permutation and ragged gather/reduce. The SparseCore kernels are validated on TPU v5p, v6e, 7, and 7x; other chips fall back to TensorCore. |
-| `ONEHOT_MOE_PERMUTE_THRESHOLD` | `None` | Token threshold for switching between one-hot matmul and SparseCore sort/permute in MoE routing. |
+| `ONEHOT_MOE_PERMUTE_THRESHOLD` | `None` | Token threshold for switching between one-hot matmul and SparseCore sort/permute in MoE routing, or the blockwise TensorCore kernels when `USE_MOE_SPARSE_CORE=0`. |
 | `USE_MOE_FUSED_EP_KERNEL` | `False` | Enables the fused Expert-Parallel (`EP`) Pallas MoE kernel. |
 | `MOE_FUSED_EP_KERNEL_IMPL` | `None` | Selects a specific fused EP MoE kernel implementation (`"v2"` or `"adaptive"`); setting it also enables fused EP. |
 | `TPU_USE_ROUTING_MOE` | `False` | Runs expert-parallel FP8 MoE layers with tokamax's routing MoE kernel. Startup fails if a fused EP kernel is also enabled (`USE_MOE_FUSED_EP_KERNEL` / `MOE_FUSED_EP_KERNEL_IMPL`), and weight loading fails for an FP8 MoE layer the integration can't run rather than falling back to another kernel. MoE layers in other formats don't use it. `--additional-config '{"tpu_moe_remote_scatter": true}'` selects the kernel's remote scatter, which needs each device to hold its own tokens (`TPU_MOE_SEQUENCE_PARALLEL` or DP > 1). |

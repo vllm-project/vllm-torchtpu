@@ -2166,7 +2166,9 @@ def test_ep_without_sparse_core_matches_the_plain_path(
     bf16 and f32 route weights: the rows move exactly, and the combine sums
     the weighted rows in f32 where the plain sum rounds each of the 8 to
     bf16 first, so they differ by at most 8 bf16 roundings of the largest
-    output. With a NaN token (its router weights NaN too), the other
+    output. The blockwise combine takes bf16 route weights only, so with f32
+    weights both runs combine on the plain path and only the permute
+    differs. With a NaN token (its router weights NaN too), the other
     tokens' outputs stay finite and match."""
     _require_tpu()
     hidden_states, w1, w2, ids, weights, topk = _ep_shard_inputs(64)
@@ -2199,7 +2201,28 @@ def test_ep_without_sparse_core_matches_the_plain_path(
         )
         return np.asarray(out.astype(jnp.float32))
 
-    tensorcore = run(threshold)
+    calls = {"blockwise_onehot_permute": 0, "blockwise_onehot_unpermute": 0}
+
+    def counted(name):
+        kernel = getattr(fused_moe_gmm, name)
+
+        def call(*args, **kwargs):
+            calls[name] += 1
+            return kernel(*args, **kwargs)
+
+        return call
+
+    with monkeypatch.context() as spy:
+        for name in calls:
+            spy.setattr(fused_moe_gmm, name, counted(name))
+        tensorcore = run(threshold)
+    # Above the threshold the blockwise kernels move the rows; at or below
+    # it the one-hot matmuls do.
+    blockwise = threshold == 0
+    assert (calls["blockwise_onehot_permute"] > 0) == blockwise, calls
+    assert (calls["blockwise_onehot_unpermute"] > 0) == (
+        blockwise and not topk_weights_float32
+    ), calls
     with monkeypatch.context() as plain:
         for name in (
             "can_use_blockwise_onehot_permute",
