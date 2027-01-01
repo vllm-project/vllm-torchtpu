@@ -1041,6 +1041,126 @@ def test_glm_loop_backbone_selection_seam(monkeypatch: pytest.MonkeyPatch) -> No
     assert instantiated == [("custom", "target.model")]
 
 
+def test_glm_loop_set_moe_parameters_deduplicates_shared_later_cycles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Later-cycle slots share Cycle 0's MoE modules; set_moe_parameters must
+    count each unique DeepseekV2MoE once and pass it to extract_moe_parameters."""
+
+    class _FakeMoE(nn.Module):
+        def __init__(self, experts: object) -> None:
+            super().__init__()
+            self.experts = experts
+
+    shared_moe = _FakeMoE(sentinel.shared_experts)
+    unique_moe = _FakeMoE(sentinel.coda_experts)
+    dense_mlp = nn.Identity()
+
+    monkeypatch.setattr(glm_model, "DeepseekV2MoE", _FakeMoE)
+    extracted: list[object] = []
+
+    stub = object.__new__(glm_model.GlmLoopForCausalLM)
+    nn.Module.__init__(stub)
+    stub.config = SimpleNamespace(n_group=4)
+    stub.model = SimpleNamespace(
+        layers=[
+            SimpleNamespace(mlp=dense_mlp),
+            SimpleNamespace(mlp=shared_moe),
+            SimpleNamespace(mlp=shared_moe),  # Cycle 1 alias of Cycle 0 MoE
+            SimpleNamespace(mlp=unique_moe),
+        ]
+    )
+    stub.extract_moe_parameters = lambda mlp: extracted.append(mlp)
+
+    stub.set_moe_parameters()
+    assert stub.num_expert_groups == 4
+    assert stub.num_moe_layers == 2
+    assert stub.moe_mlp_layers == [shared_moe, unique_moe]
+    assert stub.moe_layers == [sentinel.shared_experts, sentinel.coda_experts]
+    assert extracted == [unique_moe]
+
+
+def test_glm_loop_later_cycle_decoder_layer_and_mla_forward(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise GlmLoopLaterCycleDecoderLayer.forward (residual=None and
+    residual!=None) and GlmLoopLaterCycleMLAAttention.forward."""
+    seen_attn: list[tuple[torch.Tensor, torch.Tensor]] = []
+
+    class _FakeLaterAttn(nn.Module):
+        def __init__(self, **kwargs) -> None:
+            super().__init__()
+            del kwargs
+
+        def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor):
+            seen_attn.append((positions, hidden_states))
+            return hidden_states * 2.0
+
+    class _FakeNorm(nn.Module):
+        def __init__(self, scale: float) -> None:
+            super().__init__()
+            self.scale = scale
+
+        def forward(
+            self, x: torch.Tensor, residual: torch.Tensor | None = None
+        ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+            if residual is None:
+                return x * self.scale
+            new_res = x + residual
+            return new_res * self.scale, new_res
+
+    class _FakeMlp(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x + 1.0
+
+    monkeypatch.setattr(glm_layers, "DeepseekV2MLAAttention", SimpleNamespace)
+    monkeypatch.setattr(glm_layers, "GlmLoopLaterCycleMLAAttention", _FakeLaterAttn)
+
+    source = SimpleNamespace(
+        hidden_size=4,
+        routed_scaling_factor=1.0,
+        self_attn=SimpleNamespace(),
+        input_layernorm=_FakeNorm(0.5),
+        post_attention_layernorm=_FakeNorm(0.25),
+        mlp=_FakeMlp(),
+    )
+    layer = glm_layers.GlmLoopLaterCycleDecoderLayer(
+        vllm_config=sentinel.vllm_config,
+        prefix="model.layers.10",
+        source=source,
+        topk_indices_buffer=torch.zeros((2, 4), dtype=torch.int32),
+        window=128,
+    )
+    pos = torch.tensor([0, 1])
+    x = torch.tensor([[2.0, 4.0], [6.0, 8.0]])
+
+    # Case 1: residual=None
+    h1, r1 = layer(pos, x, None)
+    assert seen_attn[-1][0] is pos
+    # input_ln: res=x, h=0.5*x; attn: 2*(0.5*x)=x; post_ln: res=x+x=2x, h=0.25*(2x)=0.5x
+    # mlp: 0.5x + 1
+    torch.testing.assert_close(r1, 2.0 * x)
+    torch.testing.assert_close(h1, 0.5 * x + 1.0)
+
+    # Case 2: residual != None
+    res_in = torch.ones_like(x)
+    h2, r2 = layer(pos, x, res_in)
+    assert seen_attn[-1][0] is pos
+    # input_ln: new_res = x + 1, h = 0.5*(x+1); attn: (x+1); post_ln: res=2*(x+1),
+    # h = 0.25 * 2*(x+1) = 0.5*(x+1); mlp: 0.5*(x+1) + 1
+    torch.testing.assert_close(r2, 2.0 * (x + res_in))
+    torch.testing.assert_close(h2, 0.5 * (x + res_in) + 1.0)
+
+    # Also exercise GlmLoopLaterCycleMLAAttention.forward directly.
+    mla_stub = object.__new__(glm_layers.GlmLoopLaterCycleMLAAttention)
+    nn.Module.__init__(mla_stub)
+    wrapper_seen: list[tuple[object, ...]] = []
+    mla_stub.mla_attn = lambda p, h, l4: (wrapper_seen.append((p, h, l4)), h * 3.0)[1]
+    mla_out = mla_stub.forward(pos, x, llama_4_scaling=None)
+    assert wrapper_seen == [(pos, x, None)]
+    torch.testing.assert_close(mla_out, x * 3.0)
+
+
 def test_glm_loop_remap_checkpoint_weights_and_gate_check() -> None:
     """Verify weights.py remapping and GlmLoopForCausalLM gate validation."""
     cfg = glm_cfg.GlmLoopTextConfig(
@@ -1120,6 +1240,7 @@ def test_glm_loop_mtp_normalize_load_and_forward(
             ("model.visual.x", t),
             ("visual.y", t),
             ("loop_region_gate_1_0.weight", t),
+            ("model.language_model.loop_region_gate_1_1.bias", t),
             ("model.language_model.layers.78.eh_proj.weight", t),
             ("model.language_model.layers.78.self_attn.indexers_proj.weight", t),
         ]

@@ -14,12 +14,13 @@
 # limitations under the License.
 """Checkpoint weight remapping, filtering, and validation for GLM-Loop.
 
-Shared across the generic bring-up backbone, future specialized backbones,
-and the GLM-Loop MTP drafter so all parameter trees follow one loading path:
-* Skips multimodal ``model.visual.*`` / ``visual.*`` weights for text-only serving.
-* Normalizes ``model.language_model.*`` and ``indexers_proj`` checkpoint keys.
-* Maps physical layers to expanded effective slots and drops target-side MTP keys.
-* Validates that every trained loop damp gate (weight and bias) was loaded.
+Adapted from upstream vLLM PR #77220; changes for TPU:
+* Skips multimodal ``model.visual.*`` / ``visual.*`` weights for day-0
+  text-only serving of ``GlmLoopForConditionalGeneration`` checkpoints.
+* Normalizes ``model.language_model.*`` and ``indexers_proj`` checkpoint keys
+  for both the target backbone and the ``GlmLoopMTP`` drafter.
+* Centralizes physical-to-logical slot remapping, target-side MTP key drop, and
+  required damp-gate validation into one reusable module.
 """
 
 from __future__ import annotations
@@ -81,6 +82,9 @@ def filter_glm_loop_mtp_weights(
 ) -> Iterable[tuple[str, torch.Tensor]]:
     """Filter and normalize checkpoint weights for ``GlmLoopMTP``."""
     for name, tensor in weights:
-        if is_visual_weight(name) or name.startswith("loop_region_gate_"):
+        if is_visual_weight(name):
             continue
-        yield normalize_glm_loop_weight_name(name), tensor
+        normalized = normalize_glm_loop_weight_name(name)
+        if normalized.startswith(("loop_region_gate_", "model.loop_region_gate_")):
+            continue
+        yield normalized, tensor

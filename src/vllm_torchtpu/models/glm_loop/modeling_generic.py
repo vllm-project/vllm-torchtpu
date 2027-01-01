@@ -14,6 +14,14 @@
 # limitations under the License.
 """Generic linear GLM-Loop decoder backbone for TPU bring-up.
 
+Adapted from upstream vLLM PR #77220; changes for TPU:
+* Sets deterministic ``self.prefix`` for persistent TPU compile caching and
+  peer-replayed precompile.
+* Collapses text-only 2D MRoPE ``positions`` to 1D via ``normalize_positions``
+  and delegates region transitions to ``layers.enter_loop_region``.
+* Uses ``layers.GlmLoopSlotBuilder`` with per-anchor Cycle-0 Top-K buffers and
+  model-owned ``GlmLoopDualBankMLAAttention`` for later cycles.
+
 Executes the expanded ``P + K*L + C`` effective slot schedule sequentially with
 Cycle 1+ weight sharing, region-boundary residual materialization, and learned
 ``loop_damp_gates``. Kept free of specialized prefill/decode execution branches

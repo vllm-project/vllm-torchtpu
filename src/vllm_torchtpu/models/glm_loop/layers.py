@@ -14,8 +14,18 @@
 # limitations under the License.
 """Shared GLM-Loop layer building blocks, region transitions, and KV grouping.
 
-Provides reusable Tier-3 components shared across the generic bring-up backbone
-and future specialized backbones:
+Adapted from upstream vLLM PR #77220; changes for TPU:
+* Uses TPU-owned ``GlmLoopDualBankMLAAttention`` for later-cycle dual-bank
+  attention instead of CUDA kernels, raising ``TypeError`` if bound to a
+  non-``VllmTPUMLAAttention`` core.
+* Allocates dedicated per-anchor Cycle-0 Top-K buffers in ``GlmLoopSlotBuilder``
+  so later-cycle slots reuse Cycle 0's indices without clobbering.
+* Adds ``get_glm_loop_kv_cache_groups`` to pair Full MLA and Indexer layers and
+  isolate later-cycle ``SlidingWindowMLASpec`` layers under BLNHC.
+* Adds ``normalize_positions`` for collapsing text-only 2D MRoPE positions.
+
+Provides reusable components shared across the generic bring-up backbone and
+future specialized backbones:
 * ``normalize_positions`` for collapsing text-only 2D MRoPE positions.
 * ``GlmLoopCycleState`` and ``enter_loop_region`` for cycle-boundary residual
   materialization and learned damp-gate interpolation.
