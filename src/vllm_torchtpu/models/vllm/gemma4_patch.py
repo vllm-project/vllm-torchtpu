@@ -65,6 +65,7 @@ _MODEL_NEXT_ACT_DTYPE: torch.dtype | None = None
 class _DenseSpLayerState:
     streaming_collectives: fused_rs_epilogue_op.FusedSublayerCollectives | None = None
     oneshot_collectives: fused_rs_epilogue_op.FusedSublayerCollectives | None = None
+    unquantized: bool = False
 
 
 def _validate_layer_norms(layer: Gemma4DecoderLayer) -> None:
@@ -160,13 +161,11 @@ def _configure_layer(
         hidden = layer.input_layernorm.weight.shape[0]
         eps = layer.input_layernorm.variance_epsilon
         if fused_rs_epilogue_op.supports_streaming_sublayer(
-            fused_rs_epilogue_op.MIN_STREAMING_RS_TOKENS,
-            hidden,
-            next_act_dtype=next_act_dtype,
+            fused_rs_epilogue_op.MIN_STREAMING_RS_TOKENS, hidden
         ):
             streaming_collectives = (
                 fused_rs_epilogue_op.build_streaming_sublayer_collectives(
-                    eps, fp8_wire=payload == "fp8", next_act_dtype=next_act_dtype
+                    eps, fp8_wire=payload == "fp8"
                 )
             )
         else:
@@ -202,6 +201,7 @@ def _configure_layer(
     cast("Any", layer)._tpu_dense_sp = _DenseSpLayerState(
         streaming_collectives=streaming_collectives,
         oneshot_collectives=oneshot_collectives,
+        unquantized=unquant_qkv,
     )
 
 
@@ -304,15 +304,10 @@ def _sequence_parallel_forward(
 
 def _run_fused_next_linear(
     linear: LinearBase,
-    epilogue_outputs: tuple[torch.Tensor, ...],
+    epilogue_outputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
     num_tokens: int | torch.SymInt,
     collectives: fused_rs_epilogue_op.FusedSublayerCollectives,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if collectives.next_act_dtype == torch.bfloat16:
-        residual, x_norm = epilogue_outputs
-        return residual, dense_sequence_parallel.all_gather_linear(
-            linear, x_norm, num_tokens
-        )
     residual, x_q, x_scale = epilogue_outputs
     if not collectives.outputs_gathered:
         return residual, dense_sequence_parallel.all_gather_prequantized_fp8_linear(
@@ -321,6 +316,54 @@ def _run_fused_next_linear(
     return residual, dense_sequence_parallel.apply_prequantized_fp8_linear(
         linear, x_q, x_scale
     )
+
+
+def _fused_bf16_sequence_parallel_forward(
+    layer: Gemma4DecoderLayer,
+    positions: torch.Tensor,
+    hidden_states: torch.Tensor,
+    collectives: fused_rs_epilogue_op.FusedSublayerCollectives,
+) -> torch.Tensor:
+    """Streaming fused RS + post-norm/residual epilogue for unquantized bf16 layers.
+
+    Uses `norm_add_scale` (`next_norm_weight=None`) and leaves the next RMSNorm
+    to XLA on the token shard, avoiding a second kernel/op family and keeping
+    the full FP8 VMEM hidden limit (measured within 0.03% of fused bf16 next-norm).
+    """
+    num_tokens = positions.shape[0]
+    attn = layer.self_attn
+    if layer.layer_idx == 0:
+        residual = dense_sequence_parallel.slice_token_shard(
+            hidden_states,
+            num_tokens,
+            cast("torch.Tensor", cast("Any", layer)._tpu_sp_tp_rank),
+            attn.o_proj.tp_size,
+        )
+    else:
+        residual = hidden_states
+    qkv = dense_sequence_parallel.all_gather_linear(
+        attn.qkv_proj, layer.input_layernorm(residual), num_tokens
+    )
+    residual = collectives.norm_add_scale(
+        _attention_partial_sum(attn, positions, qkv),
+        residual,
+        layer.post_attention_layernorm.weight,
+        torch.ones_like(layer.layer_scalar),
+    )
+    gate_up = dense_sequence_parallel.all_gather_linear(
+        layer.mlp.gate_up_proj,
+        layer.pre_feedforward_layernorm(residual),
+        num_tokens,
+    )
+    residual = collectives.norm_add_scale(
+        _mlp_partial_sum(layer.mlp, gate_up),
+        residual,
+        layer.post_feedforward_layernorm.weight,
+        layer.layer_scalar,
+    )
+    if _is_last_layer(layer):
+        residual = dense_sequence_parallel.all_gather_tokens(residual, num_tokens)
+    return residual
 
 
 def _fused_sequence_parallel_forward(
@@ -418,12 +461,16 @@ def _dense_sequence_parallel_forward(
     if dense_sequence_parallel.use_sequence_parallel(num_tokens, tp_size):
         if (
             state.streaming_collectives is not None
-            and fused_rs_epilogue_op.supports_streaming_sublayer(
-                num_tokens,
-                hidden,
-                next_act_dtype=state.streaming_collectives.next_act_dtype,
-            )
+            and fused_rs_epilogue_op.supports_streaming_sublayer(num_tokens, hidden)
         ):
+            if state.unquantized:
+                _require_no_carried_tail(residual)
+                return (
+                    _fused_bf16_sequence_parallel_forward(
+                        self, positions, hidden_states, state.streaming_collectives
+                    ),
+                    None,
+                )
             return _fused_sequence_parallel_forward(
                 self,
                 positions,

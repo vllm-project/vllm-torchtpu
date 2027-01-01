@@ -23,7 +23,6 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import jax
-import jax.numpy as jnp
 import numpy as np
 import pytest
 import torch
@@ -42,11 +41,6 @@ from vllm_torchtpu import additional_config_flags
 from vllm_torchtpu.compilation import graph_fingerprint, shape_variants
 from vllm_torchtpu.distributed import chip_topology, hier_reduce_scatter
 from vllm_torchtpu.distributed.chip_topology import ChipTopology
-from vllm_torchtpu.kernels.collectives.hierrs_tc import (
-    kernel_stream,
-    residual_epilogue,
-    topology,
-)
 from vllm_torchtpu.layers.adapter import dense_sequence_parallel
 from vllm_torchtpu.layers.adapter.custom_ops import (
     fp8_linear_op,
@@ -638,28 +632,6 @@ def test_build_sublayer_collectives_registers_jax_ops(
             r3 = ops.norm_add_scale(p, r, w, s)
             assert (r3.shape, r3.dtype) == ((2, 32), torch.bfloat16)
 
-        ops_bf16 = fused_rs_epilogue_op.build_streaming_sublayer_collectives(
-            1e-6, fp8_wire=fp8_wire, next_act_dtype=torch.bfloat16
-        )
-        assert (
-            ops_bf16 is not None
-            and not ops_bf16.outputs_gathered
-            and ops_bf16.next_act_dtype == torch.bfloat16
-        )
-        with torch._subclasses.FakeTensorMode():
-            p = torch.empty((16, 32), dtype=torch.bfloat16)
-            r = torch.empty((2, 32), dtype=torch.bfloat16)
-            w = torch.empty((32,), dtype=torch.bfloat16)
-            s = torch.empty((1,), dtype=torch.bfloat16)
-            r1, n1 = ops_bf16.norm_add_next_norm(p, r, w, w)
-            assert (r1.shape, n1.shape) == ((2, 32), (2, 32))
-            assert (r1.dtype, n1.dtype) == (torch.bfloat16, torch.bfloat16)
-            r2, n2 = ops_bf16.norm_add_scale_next_norm(p, r, w, s, w)
-            assert (r2.shape, n2.shape) == ((2, 32), (2, 32))
-            assert (r2.dtype, n2.dtype) == (torch.bfloat16, torch.bfloat16)
-            r3 = ops_bf16.norm_add_scale(p, r, w, s)
-            assert (r3.shape, r3.dtype) == ((2, 32), torch.bfloat16)
-
     oneshot = fused_rs_epilogue_op.build_oneshot_sublayer_collectives(1e-6)
     assert oneshot is not None and oneshot.outputs_gathered is True
     oneshot_alt = fused_rs_epilogue_op.build_oneshot_sublayer_collectives(1e-5)
@@ -981,12 +953,7 @@ def test_forward_matches_upstream(
             gemma4_patch, "get_current_vllm_config_or_none", lambda: cfg
         )
 
-        def _build_bf16_stand_in(
-            eps: float,
-            *,
-            fp8_wire: bool,
-            next_act_dtype: torch.dtype = torch.float8_e4m3fn,
-        ):
+        def _build_bf16_stand_in(eps: float, *, fp8_wire: bool):
             assert fp8_wire is False
             return _fused_collectives_stand_in(mock.reduce_scatter, eps)
 
@@ -1402,10 +1369,8 @@ def test_hier_rs_tp4_arms_streaming_without_oneshot_or_warning(
     unquant_layer = _mark_unquantized(_make_layer(_make_weights(0), 0, tp=4))
     gemma4_patch._configure_layer(unquant_layer)
     unquant_state = gemma4_patch._layer_state(unquant_layer)
-    assert (
-        unquant_state.streaming_collectives is not None
-        and unquant_state.streaming_collectives.next_act_dtype == torch.bfloat16
-    )
+    assert unquant_state.streaming_collectives is not None
+    assert unquant_state.unquantized is True
     assert unquant_state.oneshot_collectives is None
     warn.assert_not_called()
 
@@ -1415,15 +1380,81 @@ def test_mixed_quantization_refused(
     monkeypatch: pytest.MonkeyPatch, unquant_attr: str
 ) -> None:
     """Mixed qkv_proj/gate_up_proj works with hier_rs=off and raises when armed."""
-    layer = _make_layer(_make_weights(0), 0, tp=2)
-    target = (
-        layer.self_attn.qkv_proj
-        if unquant_attr == "qkv_proj"
-        else layer.mlp.gate_up_proj
+    monkeypatch.setattr(dense_sequence_parallel, "MIN_TOKENS_PER_RANK", 0)
+    monkeypatch.setattr(fp8_linear_op, "register_fp8_linear_ops", lambda: None)
+
+    def _make_mixed(w: dict[str, torch.Tensor], tp: int = 1, rank: int = 0):
+        layer = _make_layer(w, 0, tp=tp, rank=rank, num_layers=1)
+        target = (
+            layer.self_attn.qkv_proj
+            if unquant_attr == "qkv_proj"
+            else layer.mlp.gate_up_proj
+        )
+        target.quant_method = UnquantizedLinearMethod.__new__(UnquantizedLinearMethod)
+        return layer
+
+    # With tpu_dense_sp_hier_rs="off", all_gather_linear dispatches per linear:
+    # run an XLA sequence-parallel forward across TP=2 and match upstream TP=1.
+    tp = 2
+    mock = TPCollectiveMock(tp)
+    _patch_collectives(
+        monkeypatch,
+        all_reduce=mock.all_reduce,
+        all_gather=mock.all_gather,
+        reduce_scatter=mock.reduce_scatter,
     )
-    target.quant_method = UnquantizedLinearMethod.__new__(UnquantizedLinearMethod)
-    # With tpu_dense_sp_hier_rs="off", all_gather_linear dispatches per linear.
-    gemma4_patch._configure_layer(layer)
+    quant_calls_lock = threading.Lock()
+    quant_calls = 0
+
+    def _quant(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        nonlocal quant_calls
+        with quant_calls_lock:
+            quant_calls += 1
+        return x, torch.ones((x.shape[0], 1), dtype=torch.float32)
+
+    monkeypatch.setattr(fp8_linear_op, "quantize_fp8_activations", _quant)
+    monkeypatch.setattr(
+        dense_sequence_parallel,
+        "apply_prequantized_fp8_linear",
+        lambda linear, x_q, _x_s: linear(x_q)[0],
+    )
+
+    w0 = _make_weights(7)
+    g = torch.Generator().manual_seed(789)
+    embedding = torch.randn(NUM_TOKENS, HIDDEN, generator=g, dtype=torch.float64)
+    positions = torch.arange(NUM_TOKENS)
+    expected, _ = _UPSTREAM_FORWARD(_make_mixed(w0), positions, embedding, None)
+
+    outputs: list[torch.Tensor | None] = [None] * tp
+    errors: list[Exception | None] = [None] * tp
+
+    def _worker(rank: int) -> None:
+        try:
+            mock.rank.value = rank
+            layer = _make_mixed(w0, tp=tp, rank=rank)
+            gemma4_patch._configure_layer(layer, num_hidden_layers=1)
+            out, residual = gemma4_patch._dense_sequence_parallel_forward(
+                layer, positions, embedding.clone(), None
+            )
+            assert residual is None
+            outputs[rank] = out
+        except Exception as e:
+            errors[rank] = e
+            mock.barrier.abort()
+
+    threads = [threading.Thread(target=_worker, args=(r,)) for r in range(tp)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10.0)
+        assert not t.is_alive()
+    if any(errors):
+        raise next(e for e in errors if e is not None)
+    for out in outputs:
+        assert out is not None
+        torch.testing.assert_close(out, expected, rtol=1e-10, atol=1e-10)
+    # Only the FP8 projection (1 of 2 per rank) runs FP8 activation quantization.
+    assert quant_calls == tp
 
     cfg = SimpleNamespace(
         additional_config={
@@ -1433,7 +1464,7 @@ def test_mixed_quantization_refused(
     )
     monkeypatch.setattr(gemma4_patch, "get_current_vllm_config_or_none", lambda: cfg)
     with pytest.raises(NotImplementedError, match="same quantization"):
-        gemma4_patch._configure_layer(layer)
+        gemma4_patch._configure_layer(_make_mixed(w0, tp=2))
 
 
 def test_cross_layer_mixed_quantization_refused(
@@ -1489,86 +1520,6 @@ def test_cross_layer_mixed_quantization_refused(
             )
 
 
-def test_stream_epilogue_vmem_admission_and_unsupported_next_act_dtype(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """VMEM admission is per next_act_dtype and invalid dtypes raise ValueError."""
-    v7x_info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
-    monkeypatch.setattr(topology, "tpu_info", lambda: v7x_info)
-    monkeypatch.setattr(kernel_stream, "tpu_info", lambda: v7x_info)
-    monkeypatch.setattr(kernel_stream, "_EPILOGUE_HIDDEN_SUPPORT", {})
-    monkeypatch.setattr(fused_rs_epilogue_op, "_STREAM_COLLECTIVES_CACHE", {})
-    monkeypatch.setattr(fused_rs_epilogue_op, "_ONESHOT_COLLECTIVES_CACHE", {})
-
-    # On tpu7x (64 MiB VMEM -> 60 MiB limit - 6 MiB headroom = 54 MiB),
-    # hidden=5760 fits fp8 next rows (53.55 MiB) but exceeds bf16 (55.47 MiB).
-    assert kernel_stream.supports_stream_epilogue_hidden(5760, jnp.float8_e4m3fn)
-    assert not kernel_stream.supports_stream_epilogue_hidden(5760, jnp.bfloat16)
-    assert fused_rs_epilogue_op.supports_streaming_sublayer(
-        1024, 5760, next_act_dtype=torch.float8_e4m3fn
-    )
-    assert not fused_rs_epilogue_op.supports_streaming_sublayer(
-        1024, 5760, next_act_dtype=torch.bfloat16
-    )
-
-    # Verify `_configure_layer` passes each layer's `next_act_dtype` to VMEM
-    # admission: at hidden=5760, FP8 arms streaming collectives while bf16 does not.
-    mesh = jax.sharding.Mesh(
-        np.asarray(jax.devices()[:1]), (fused_rs_epilogue_op.TP_AXIS_NAME,)
-    )
-    cfg = SimpleNamespace(
-        additional_config={
-            "tpu_dense_sequence_parallel": True,
-            "tpu_dense_sp_hier_rs": "fp8",
-        }
-    )
-    monkeypatch.setattr(gemma4_patch, "get_current_vllm_config_or_none", lambda: cfg)
-    monkeypatch.setattr(
-        fused_rs_epilogue_op,
-        "_resolve_tp_mesh_and_order",
-        lambda **_kw: (mesh, tuple(range(8)), tuple(range(8))),
-    )
-
-    def _with_hidden_5760(layer: Gemma4DecoderLayer) -> Gemma4DecoderLayer:
-        for attr in (
-            "input_layernorm",
-            "post_attention_layernorm",
-            "pre_feedforward_layernorm",
-            "post_feedforward_layernorm",
-        ):
-            setattr(layer, attr, _TestRMSNorm(torch.ones(5760)))
-        return layer
-
-    fp8_layer = _with_hidden_5760(
-        _as_fp8_weights(_make_layer(_make_weights(0), 0, tp=8))
-    )
-    gemma4_patch._configure_layer(fp8_layer)
-    assert gemma4_patch._layer_state(fp8_layer).streaming_collectives is not None
-
-    bf16_layer = _with_hidden_5760(
-        _mark_unquantized(_make_layer(_make_weights(0), 0, tp=8))
-    )
-    gemma4_patch._configure_layer(bf16_layer)
-    assert gemma4_patch._layer_state(bf16_layer).streaming_collectives is None
-
-    with pytest.raises(ValueError, match="Unsupported next_act_dtype"):
-        fused_rs_epilogue_op.build_streaming_sublayer_collectives(
-            1e-6, fp8_wire=False, next_act_dtype=torch.float16
-        )
-    with pytest.raises(ValueError, match="Unsupported next_act_dtype"):
-        kernel_stream.supports_stream_epilogue_hidden(5376, jnp.float16)
-    with pytest.raises(ValueError, match="Unsupported next_act_dtype"):
-        residual_epilogue.apply_residual_epilogue(
-            jnp.zeros((16, 128), jnp.bfloat16),
-            jnp.zeros((16, 128), jnp.bfloat16),
-            post_norm_weight=None,
-            scale=None,
-            next_norm_weight=jnp.ones((1, 128), jnp.float32),
-            eps=1e-6,
-            next_act_dtype=jnp.float16,
-        )
-
-
 @pytest.mark.parametrize("path", ["replicated", "xla_sp", "hier_sp"])
 @pytest.mark.parametrize("tp", [2, 4, 8])
 def test_unquantized_forward_matches_upstream(
@@ -1608,10 +1559,8 @@ def test_unquantized_forward_matches_upstream(
         eps: float,
         *,
         fp8_wire: bool,
-        next_act_dtype: torch.dtype = torch.float8_e4m3fn,
     ) -> fused_rs_epilogue_op.FusedSublayerCollectives:
         del fp8_wire
-        assert next_act_dtype == torch.bfloat16
 
         def norm_add_scale(partial, residual, post_norm_weight, scale):
             nonlocal hier_calls
@@ -1622,21 +1571,10 @@ def test_unquantized_forward_matches_upstream(
             )
             return (reduced + residual) * scale
 
-        def norm_add_scale_next_norm(
-            partial, residual, post_norm_weight, scale, next_norm_weight
-        ):
-            res_new = norm_add_scale(partial, residual, post_norm_weight, scale)
-            return res_new, _rms_norm_torch(res_new, next_norm_weight, eps)
-
         return fused_rs_epilogue_op.FusedSublayerCollectives(
-            norm_add_next_norm=lambda partial, residual, post_norm_w, next_norm_w: (
-                norm_add_scale_next_norm(
-                    partial, residual, post_norm_w, 1.0, next_norm_w
-                )
-            ),
-            norm_add_scale_next_norm=norm_add_scale_next_norm,
+            norm_add_next_norm=forbid,
+            norm_add_scale_next_norm=forbid,
             norm_add_scale=norm_add_scale,
-            next_act_dtype=torch.bfloat16,
         )
 
     if path in ("replicated", "hier_sp"):
@@ -1662,15 +1600,8 @@ def test_unquantized_forward_matches_upstream(
             "build_streaming_sublayer_collectives",
             unquant_hier_ops,
         )
-
-        def require_bf16_admission(
-            *_a: object, next_act_dtype: torch.dtype = torch.float8_e4m3fn
-        ) -> bool:
-            assert next_act_dtype == torch.bfloat16
-            return True
-
         monkeypatch.setattr(
-            fused_rs_epilogue_op, "supports_streaming_sublayer", require_bf16_admission
+            fused_rs_epilogue_op, "supports_streaming_sublayer", lambda *_a, **_kw: True
         )
 
     weights = [_make_weights(seed) for seed in range(NUM_LAYERS)]
@@ -1701,9 +1632,7 @@ def test_unquantized_forward_matches_upstream(
                 hidden, residual = gemma4_patch._dense_sequence_parallel_forward(
                     layer, positions, hidden, residual
                 )
-                assert (residual is not None) == (
-                    path == "hier_sp" and idx < NUM_LAYERS - 1
-                )
+                assert residual is None
             outputs[rank] = hidden
         except Exception as e:
             errors[rank] = e

@@ -712,7 +712,7 @@ def test_gemma4_dense_sequence_parallel_on_real_collectives(tmp_path) -> None:
                 if how == "compiled":
                     assert len(case["fused_ops"]) == 4, (r["rank"], wire_mode, case)
                     assert all(
-                        "dense_sp_rs_" in op and f"_{wire_mode}_bf16act_" in op
+                        f"dense_sp_rs_norm_add_scale_{wire_mode}_" in op
                         for op in case["fused_ops"]
                     ), (r["rank"], wire_mode, case["fused_ops"])
                 min_cos = 0.995 if wire_mode == "bf16" else 0.99
