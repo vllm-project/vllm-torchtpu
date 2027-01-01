@@ -45,7 +45,7 @@ def _require_tpu() -> None:
     ],
 )
 def test_select_span_int_dtype_guards_sliding_window_overflow(
-    max_kv_len: int, sliding_window: int | None, expected: jnp.dtype
+    max_kv_len: int, sliding_window: int | None, expected: jax.typing.DTypeLike
 ) -> None:
     got = _select_span_int_dtype(
         jnp.bfloat16, max_kv_len, sliding_window, tpu_version=7

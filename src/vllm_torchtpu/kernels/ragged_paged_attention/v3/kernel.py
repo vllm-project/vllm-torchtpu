@@ -300,11 +300,11 @@ def get_kv_cache_shape(
 
 
 def _select_span_int_dtype(
-    q_dtype: jnp.dtype,
+    q_dtype: jax.typing.DTypeLike,
     max_kv_len: int,
     sliding_window: int | None,
     tpu_version: int,
-) -> jnp.dtype:
+) -> jax.typing.DTypeLike:
     """Select int16 or int32 for q/k/v span index arithmetic.
 
     When ``sliding_window`` is set, the mask evaluates ``k_span + sliding_window``,
