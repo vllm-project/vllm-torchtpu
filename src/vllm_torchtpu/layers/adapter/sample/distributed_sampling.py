@@ -72,6 +72,9 @@ CANDIDATES_PER_SHARD = CANDIDATE_BLOCK
 # Minimizes total two-stage top-k width (V_shard / b + M * b): optimum is
 # sqrt(V_shard / M) in [16, 32] for V_shard in [32k, 131k] and M = 128.
 _STAGE1_BLOCK = 32
+# Full-width descending topk beats 16-round quaternary search on TPU7x up to
+# W=1024 (TP<=8); at W=2048 (TP=16) the sort crosses over and becomes slower.
+_MAX_SORTED_CUTOFF_WIDTH = 1024
 
 
 class DistributedSamplingMode(StrEnum):
@@ -255,7 +258,11 @@ def sample_topk_topp(
 
     scaled = all_logits / _safe_temperatures(temperatures)
     masked = apply_top_k_top_p(
-        scaled, top_k, top_p, topk_candidates=0, sorted_cutoff=True
+        scaled,
+        top_k,
+        top_p,
+        topk_candidates=0,
+        sorted_cutoff=scaled.shape[-1] <= _MAX_SORTED_CUTOFF_WIDTH,
     )
     masked = torch.where(
         masked <= MASKED_LOGIT_VALUE, torch.full_like(masked, float("-inf")), masked
