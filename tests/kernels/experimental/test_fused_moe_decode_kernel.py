@@ -818,3 +818,29 @@ def test_one_hop_all_reduce_matches_two_hops(
     if rows < m:
         assert (got[:, rows:] == 0).all()
         assert (two_hops[:, rows:] != 0).any()
+
+
+# "fixed": tokens route to unreplicated experts too, so each rank streams one
+# before its replica balance; "replicated": only to replicated experts (local
+# j < REPLICAS), so no rank has a fixed expert and the ring starts after it.
+@pytest.mark.parametrize("m", [8, 32])
+@pytest.mark.parametrize("routes", ["fixed", "replicated"])
+def test_dense_reorder_matches_slot_order(setup, monkeypatch, m, routes):
+    """Up to _DENSE_REORDER_MAX_TOKENS rows the routed kernel streams a
+    never-moved expert first and balances half experts; the output matches
+    the same call with both off (whole experts in slot order) up to the
+    accumulation order, and ranks agree."""
+    rng = np.random.default_rng(1000 + m)
+    if routes == "fixed":
+        pool = np.arange(N * E)
+    else:
+        pool = np.asarray([b * E + j for b in range(N) for j in range(REPLICAS)])
+    ids = np.stack([rng.choice(pool, TOPK, replace=False) for _ in range(m)])
+    run, _ = _inputs(setup, m, ep=True, padded=False, seed=1100 + m)
+    fn = functools.partial(_routed_from_routes, ids=ids, i_block=128)
+    got = run(fn)
+    monkeypatch.setattr(kernel_module, "_DENSE_REORDER_MAX_TOKENS", 0)
+    slot_order = run(fn)
+    assert np.isfinite(got).all()
+    assert all(np.array_equal(got[0], got[r]) for r in range(N)), "ranks disagree"
+    assert _max_rel(got[0], slot_order[0]) < 1e-2

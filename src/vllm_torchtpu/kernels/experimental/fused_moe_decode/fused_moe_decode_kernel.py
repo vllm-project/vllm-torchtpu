@@ -182,10 +182,11 @@ def _balance_replicas(touched, loads, *, n, r):
 # busiest rank streams 0.16-0.29 experts fewer than the whole-expert balance
 # after three passes, from 1 to 64 tokens (and 0.07 less after two).
 _HALF_PASSES = 3
-# Padded tokens up to which the dense loop balances half experts; from
-# _COMPACT_MIN_TOKENS the compact loop balances whole ones, and a dense loop
-# forced there keeps its numerics.
-_HALF_MAX_TOKENS = 64
+# Padded tokens up to which the routed kernel's dense loop reorders its work
+# (half-expert balance, a fixed expert streamed before the balance); from
+# _COMPACT_MIN_TOKENS the compact loop keeps whole experts in slot order, and
+# a dense loop forced there keeps its numerics.
+_DENSE_REORDER_MAX_TOKENS = 64
 
 
 def _balance_replica_halves(touched, loads, *, n, r):
@@ -394,6 +395,7 @@ def _routed_kernel(
     replicas=0,
     local_experts=None,
     halves=False,
+    early=False,
     **kwargs,
 ):
     """_kernel (or _replica_kernel's balanced slots) behind an in-kernel
@@ -447,11 +449,15 @@ def _routed_kernel(
     e_local = experts - replicas
     n_global = scores_ref.shape[1]
 
-    # Read by the all-reduce after the prologue, which _kernel traces inline
-    # (under no pl.when or loop), so the value is in scope there.
+    # The routes (and live rows), kept for the replica balance and the
+    # all-reduce after them, which _kernel traces inline (under no pl.when or
+    # loop), so the values are in scope there.
     routes = {}
 
-    def prologue():
+    def route():
+        """Waits for the routing inputs, picks the routes (into `routes`) and
+        fills coeff_ref; returns the slot flags [1, lanes] (1.0 where a token
+        routes)."""
         for copy in copies[:3]:
             copy.wait()
         # Up to 128 tokens on the lanes at a time: one pass per 128 rows.
@@ -482,6 +488,7 @@ def _routed_kernel(
             jnp.concatenate([b[k] for b in id_blocks]).astype(i32) for k in range(topk)
         ]
         w_cols = [jnp.concatenate([b[k] for b in w_blocks]) for k in range(topk)]
+        routes.update(id_cols=id_cols, w_cols=w_cols)
         if one_hop is not None:
             # Rows with a route: the live prefix (padding rows route nowhere).
             routed = functools.reduce(
@@ -501,7 +508,22 @@ def _routed_kernel(
         for e, w in zip(id_cols, w_cols):
             coeff = coeff + jnp.where(e == target, w, 0.0)
         coeff_ref[...] = coeff
-        slot_flags = jnp.max(jnp.where(coeff != 0, 1.0, 0.0), axis=0, keepdims=True)
+        return jnp.max(jnp.where(coeff != 0, 1.0, 0.0), axis=0, keepdims=True)
+
+    def first_slot():
+        """The lowest own unreplicated slot (replicas .. e_local - 1) a token
+        routes to, or -1: it never moves, so it computes whatever the replica
+        balance decides."""
+        routes["slot_flags"] = slot_flags = route()
+        lanes = lax.broadcasted_iota(i32, slot_flags.shape, 1)
+        fixed = (lanes >= replicas) & (lanes < e_local) & (slot_flags != 0)
+        first = jnp.min(jnp.where(fixed, lanes.astype(f32), f32(e_local)))
+        return jnp.where(first < e_local, first, -1.0).astype(i32)
+
+    def prologue():
+        slot_flags = routes["slot_flags"] if early else route()
+        block = rank_ref[1]
+        lanes = lax.broadcasted_iota(i32, (1, coeff_ref.shape[1]), 1)
         own = [
             _scalar_bits(slot_flags, lanes, lo, min(16, experts - lo))
             for lo in range(0, experts, 16)
@@ -516,7 +538,7 @@ def _routed_kernel(
             return
         g = lax.broadcasted_iota(i32, (1, -(-n_global // 128) * 128), 1)
         touched = jnp.zeros((m, g.shape[1]), f32)
-        for e, w in zip(id_cols, w_cols):
+        for e, w in zip(routes["id_cols"], routes["w_cols"]):
             touched = jnp.maximum(touched, jnp.where((e == g) & (w != 0), 1.0, 0.0))
         touched = jnp.max(touched, axis=0, keepdims=True)
         loads, replicated = [], []
@@ -590,6 +612,7 @@ def _routed_kernel(
         replica_hbm=tuple(w_hbm[4:8]) if replicas else None,
         local_experts=local_experts,
         halves=halves,
+        first_slot=first_slot if early else None,
         prologue=prologue,
         x_ready=x_ready,
         one_hop=one_hop,
@@ -855,6 +878,7 @@ def _kernel(
     replica_hbm=None,
     local_experts=None,
     halves=False,
+    first_slot=None,
     prologue=None,
     x_ready=None,
     one_hop=None,
@@ -947,10 +971,17 @@ def _kernel(
     in rank order, as the two-hop all-reduce sums a chunk; the rows past the
     sent ones (live rounded up to a bucket) come out 0.
 
+    first_slot (with replica slots): called once the barrier is signalled and
+    the shared expert's transfers are started; returns an int32 own slot that
+    computes this step whatever the replica balance decides, or -1. The ring
+    streams its first units before prologue runs, and active slots compute in
+    slot order except that the rank's unreplicated own slots (local_experts -
+    replicas of them, from `replicas` on) come first.
+
     prologue, x_ready: called once the barrier is signalled and the shared
-    expert's transfers are started, and once the routed ring is primed:
-    prologue fills active_ref (and whatever else the ring and loop read),
-    x_ready makes shared_gate_ref valid.
+    expert's transfers are started (after first_slot), and once the routed
+    ring is primed: prologue fills active_ref (and whatever else the ring and
+    loop read), x_ready makes shared_gate_ref valid.
     """
     nblk = 1 if ib is None else i // ib
     # Ring units per entry of ids_ref: an expert's blocks, or half of them.
@@ -982,18 +1013,6 @@ def _kernel(
     ]
     for copy in shared_copies:
         copy.start()
-    if prologue is not None:
-        prologue()
-    cols = lax.broadcasted_iota(jnp.int32, coeff_ref.shape, 1)
-
-    # Compact the active slot ids, unrolled and branch-free: each slot id is
-    # stored at the next free position, which only an active slot claims.
-    count = jnp.int32(0)
-    for e in range(2 * experts if halves else experts):
-        ids_ref[count] = jnp.int32(e)
-        count = count + (active_ref[e] != 0).astype(jnp.int32)
-    # Ring units: one per active expert, or `group` per active entry (blocked).
-    units = count if ib is None else count * group
 
     def unit_slot(step):
         """(expert slot, block index) of blocked ring unit `step`."""
@@ -1082,6 +1101,37 @@ def _kernel(
         )
         return copies
 
+    order, n_early = list(range(experts)), 0
+    if first_slot is not None:
+        assert compact is None, "the compact loop keeps slot order"
+        n_rep = experts - local_experts
+        order = order[n_rep:local_experts] + order[:n_rep] + order[local_experts:]
+        first = first_slot()
+        # Its units lead the ring (see the compaction below): stream them now.
+        lead = [2 * first, 2 * first + 1] if halves else [first]
+        for k, entry in enumerate(lead):
+            ids_ref[k] = entry
+        n_early = 1 if ib is None else min(nb, nblk)
+
+        @pl.when(first >= 0)
+        def prime_first():
+            for unit in range(n_early):
+                for copy in transfers(jnp.int32(unit)):
+                    copy.start()
+
+    if prologue is not None:
+        prologue()
+    cols = lax.broadcasted_iota(jnp.int32, coeff_ref.shape, 1)
+
+    # Compact the active slot ids, unrolled and branch-free: each slot id is
+    # stored at the next free position, which only an active slot claims.
+    count = jnp.int32(0)
+    for e in [2 * s + k for s in order for k in (0, 1)] if halves else order:
+        ids_ref[count] = jnp.int32(e)
+        count = count + (active_ref[e] != 0).astype(jnp.int32)
+    # Ring units: one per active expert, or `group` per active entry (blocked).
+    units = count if ib is None else count * group
+
     def first_matmul(w1, lhs=None, scales=None):
         """xq @ w1 ([h, 2 width] ref) in f32, each _Q_BLOCK-row slab of w1
         against its column block of the hidden states, scaled by that block's
@@ -1143,8 +1193,11 @@ def _kernel(
     @pl.when(count > 0)
     def prime_routed():
         for initial in range(nb):
+            todo = units > initial
+            if initial < n_early:  # streaming already (first_slot)
+                todo = todo & (first < 0)
 
-            @pl.when(units > initial)
+            @pl.when(todo)
             def prime(*, initial=initial):
                 for copy in transfers(jnp.int32(initial)):
                     copy.start()
@@ -1840,16 +1893,16 @@ def _launch(
     )
     w = i if ib is None else ib  # ring slot width
     chunk = h // n_ranks
-    # The routed kernel's replica balance may split an expert's blocks
-    # between its holders in the dense loop (see _kernel's halves).
-    halves = (
+    # In the routed kernel's dense loop a never-moved expert streams before
+    # the replica balance runs (_kernel's first_slot), and the balance may
+    # split an expert's blocks between its holders (halves).
+    reorder = (
         body is _routed_kernel
         and replicas > 0
         and compact is None
-        and m <= _HALF_MAX_TOKENS
-        and ib is not None
-        and (i // ib) % 2 == 0
+        and m <= _DENSE_REORDER_MAX_TOKENS
     )
+    halves = reorder and ib is not None and (i // ib) % 2 == 0
     entries = 2 * slots_total if halves else slots_total
     if rows is None:
         out_rows, wire = m, hidden_dtype
@@ -1877,8 +1930,8 @@ def _launch(
         compact=compact,
         **body_kwargs,
     )
-    if halves:
-        body = functools.partial(body, halves=True)
+    if reorder:
+        body = functools.partial(body, halves=halves, early=True)
     compact_scratch = []
     if compact is not None:
         c = -(-m // compact) * compact
