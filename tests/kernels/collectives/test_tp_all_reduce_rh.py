@@ -360,10 +360,15 @@ def _add_norm_ref(y, res, w, eps):
     return (rf * inv * w).astype(jnp.bfloat16), r
 
 
-@pytest.mark.parametrize("rows", [8, 96])
-def test_rh_add_norm(interpret, rows):
+@pytest.mark.parametrize("rows,mode,nparts,xchg", [
+    (8, "f32", 2, False),
+    (96, "f32", 2, False),
+    (96, "bf16", 3, True),
+    (96, "e4m3", 3, True),
+])
+def test_rh_add_norm(interpret, rows, mode, nparts, xchg):
     """The fused epilogue: r is bitwise res + AR; normed within 1 bf16 ulp of
-    the XLA formula on the same r."""
+    the XLA formula on the same r (incl. bf16/e4m3 fallback with xchg)."""
     eps = 1e-6
     tab = rh.layout_table(_devices(ORDERS[1]))
     parts = _random_parts(rows, H, seed=5)
@@ -371,10 +376,13 @@ def test_rh_add_norm(interpret, rows):
     res = jnp.asarray(4 * rng.standard_normal((rows, H)), jnp.bfloat16)
     w = jnp.asarray(1 + 0.1 * rng.standard_normal((H,)), jnp.float32)
     mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
+    qmin = rh.QSCALE_GROUP_ROWS * 4
 
     def fn(x, r, res_, w_):
-        normed, rr = rh.all_reduce_add_norm(x, res_, w_, r, tab, eps, "f32", 2)
-        y = rh.all_reduce(x, r, tab, "f32", 2)
+        normed, rr = rh.all_reduce_add_norm(
+            x, res_, w_, r, tab, eps, mode, nparts, qmin, xchg=xchg
+        )
+        y = rh.all_reduce(x, r, tab, mode, nparts, q_group_min_rows=qmin, xchg=xchg)
         rn, rr_ref = _add_norm_ref(y, res_, w_, eps)
         return normed, rr, rn, rr_ref
 
@@ -385,6 +393,50 @@ def test_rh_add_norm(interpret, rows):
     np.testing.assert_array_equal(rr, rr_ref)
     ulp = np.maximum(np.abs(rn), 2.0**-100) * 2.0**-7
     assert np.all(np.abs(normed - rn) <= ulp)
+
+
+@pytest.mark.parametrize("mode", ["bf16", "e4m3"])
+@pytest.mark.parametrize("xchg", [False, True])
+def test_rh_add_norm_lowering_xchg_and_code_table(mode, xchg):
+    """all_reduce_add_norm lowers bf16 (and e4m3 M=96 fallback) with xchg and
+    compiled _CodeTable (1 scalar prefetch operand: rank only)."""
+    tab = rh.layout_table(_devices(ORDERS[1]))
+    mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
+    qmin = rh.QSCALE_GROUP_ROWS * 4
+    rows = 96
+
+    def fn(x, r, res_, w_):
+        return rh.all_reduce_add_norm(
+            x, res_, w_, r, tab, 1e-6, mode, 3, qmin, xchg=xchg
+        )
+
+    f = jax.shard_map(
+        fn, mesh=mesh, in_specs=(P("x"), P("x"), P(), P()),
+        out_specs=(P("x"), P("x")), check_vma=False,
+    )
+    jaxpr = jax.make_jaxpr(f)(
+        jax.ShapeDtypeStruct((N * rows, H), jnp.bfloat16),
+        jax.ShapeDtypeStruct((N, 1), jnp.int32),
+        jax.ShapeDtypeStruct((rows, H), jnp.bfloat16),
+        jax.ShapeDtypeStruct((H,), jnp.float32),
+    )
+    pallas_eqns = []
+
+    def _walk(j):
+        for eqn in j.eqns:
+            if eqn.primitive.name == "pallas_call":
+                pallas_eqns.append(eqn)
+            for sub in eqn.params.values():
+                if hasattr(sub, "eqns"):
+                    _walk(sub)
+                elif hasattr(sub, "jaxpr"):
+                    _walk(sub.jaxpr)
+
+    _walk(jaxpr.jaxpr)
+    assert len(pallas_eqns) == 1
+    eqn = pallas_eqns[0]
+    assert ("_x-" in eqn.params["name"]) is xchg, eqn.params["name"]
+    assert eqn.params["grid_mapping"].num_index_operands == 1
 
 
 @pytest.mark.parametrize("order", ORDERS)
@@ -888,6 +940,12 @@ def test_rh_transport(monkeypatch):
     assert par.rh_transport(224, H, 2) == (True, 2)
     assert par.rh_transport(512, H, 2) == (True, 2)
     assert par.rh_transport(128, 4096, 2) == (False, 2)  # no plan for that size
+    for mode in ("e4m3", "e4m3rs", "i8", "i8rs"):
+        # Non-q_supported rows (96) fall back to bf16 and take the bf16 plan.
+        assert par.rh_transport(96, H, 2, mode) == (True, 3)
+        # q_supported rows (128, 256) take the quantized kernel's default transport.
+        assert par.rh_transport(128, H, 2, mode) == (False, 2)
+        assert par.rh_transport(256, H, 2, mode) == (False, 2)
     plan = "64-128:xchg:1, 160-160:rh:3"
     monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_PLAN", plan)
     assert par.rh_transport(64, H, 2) == (True, 1)
@@ -1179,8 +1237,8 @@ def test_rh_e4m3_zero_and_other_rows(interpret):
 
 def test_rh_e4m3_epilogue_gates():
     """The e4m3 wire takes the epilogue kernels (`_call_q` builds them); other
-    wires and rows the mode does not tile are refused; the int8-only callers
-    (models/minimax_m3/ar_norm.py, gated on Q_MODES) still exclude it."""
+    wires and rows the mode does not tile are refused; `e4m3` stays outside
+    int8-only `Q_MODES` while included in `PAYLOAD_MODES`."""
     rh._call_q(64, H, 1, True, "norm", 1e-6, wire="e4m3")
     rh._call_q(64, H, 1, False, "stats", 1e-6, k_in=384, wire="e4m3")
     with pytest.raises(ValueError):
@@ -1234,19 +1292,27 @@ def test_rh_wire_knob(monkeypatch):
     assert not par.rh_extended(576, H, N, 64, 512, "e4m3")
 
 
-@pytest.mark.parametrize("rows,want", [(96, "rh"), (448, "rh"), (512, "rh"), (576, "psum")])
-def test_rh_wire_routing(monkeypatch, rows, want):
-    """The target op body sends the e4m3 mode to the RH kernel over 1-512 rows."""
+@pytest.mark.parametrize("rows,want,want_xc,want_parts", [
+    (96, "rh", True, 3),
+    (448, "rh", False, 2),
+    (512, "rh", False, 2),
+    (576, "psum", None, None),
+])
+def test_rh_wire_routing(monkeypatch, rows, want, want_xc, want_parts):
+    """The target op body sends the e4m3 mode to the RH kernel over 1-512 rows,
+    and passes the bf16 plan's (xchg, parts) on rows (96) that fall back to bf16."""
     par = pytest.importorskip("vllm_torchtpu.distributed.pallas_all_reduce")
     monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS", "384")
     monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_BF16_ROWS", "512")
+    monkeypatch.delenv("TPU_TP_PALLAS_ALL_REDUCE_RH_PLAN", raising=False)
     calls = []
     monkeypatch.setattr(par.rh_ar, "all_reduce",
                         lambda x, r, t, m="f32", p=1, e=False, g=None, xc=False:
-                        calls.append(("rh", m, xc)) or x)
-    monkeypatch.setattr(par.lax, "psum", lambda x, a: calls.append(("psum", None, None)) or x)
+                        calls.append(("rh", m, xc, p)) or x)
+    monkeypatch.setattr(par.lax, "psum",
+                        lambda x, a: calls.append(("psum", None, None, None)) or x)
     body = par._body(N, 589824, "x", direct_rows=16,
                      rh_tab=rh.layout_table(_devices(range(N))), rh_min_rows=64,
-                     rh_mode="e4m3", rh_max_rows=par._rh_max_rows("e4m3"))
+                     rh_mode="e4m3", rh_parts=2, rh_max_rows=par._rh_max_rows("e4m3"))
     body(np.zeros((rows, H), np.float32), None)
-    assert calls == [(want, "e4m3" if want == "rh" else None, False if want == "rh" else None)]
+    assert calls == [(want, "e4m3" if want == "rh" else None, want_xc, want_parts)]

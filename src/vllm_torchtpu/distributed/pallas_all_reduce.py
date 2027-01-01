@@ -213,10 +213,12 @@ def rh_plan(hidden: int) -> tuple[tuple[int, int, bool, int], ...]:
 def rh_transport(rows: int, hidden: int, parts: int,
                  mode: str = "bf16") -> tuple[bool, int]:
     """(xchg, parts) of the RH kernel's call of [rows, hidden] in ``mode``: the
-    plan's (`rh_plan`) for a bf16 / f32 call; rows outside it, and the payload
-    modes (i8 / i8rs / e4m3 / e4m3rs), run the default transport with ``parts``
-    (TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS)."""
-    if mode in rh_ar.PAYLOAD_MODES:
+    plan's (`rh_plan`) for a bf16 / f32 call (and payload-mode rows that fall
+    back to bf16 because `q_supported` is false); rows outside it, and
+    payload-mode rows that take the quantized kernel, run the default transport
+    with ``parts`` (TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS)."""
+    if (mode in rh_ar.PAYLOAD_MODES
+            and rh_ar.q_supported(rows, RH_Q_GROUP_MIN_ROWS)):
         return False, parts
     return rh_ar.planned(rows, rh_plan(hidden)) or (False, parts)
 

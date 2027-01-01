@@ -1435,11 +1435,14 @@ def all_reduce(x: jax.Array, rank: jax.Array, tab: np.ndarray, mode: str = "f32"
 def all_reduce_add_norm(x: jax.Array, res: jax.Array, w: jax.Array, rank: jax.Array,
                         tab: np.ndarray, eps: float, mode: str = "f32",
                         parts: int = 1, q_group_min_rows: int | None = None,
-                        estimate: bool = False) -> tuple[jax.Array, jax.Array]:
+                        estimate: bool = False,
+                        xchg: bool = False) -> tuple[jax.Array, jax.Array]:
     """(normed, r): r = bf16(res + all_reduce(x)), normed = RMSNorm(r) * w
     (f32 math, rounded to bf16), in one Pallas call. The payload modes run
     `_call_q`'s "norm" epilogue where q_supported (else mode bf16, as
-    `all_reduce` does), whose call states its duration with ``estimate``."""
+    `all_reduce` does), whose call states its duration with ``estimate``.
+    xchg: the bf16 / f32 call exchanges both partials at the third level
+    (`_rh_stages`); payload-mode calls ignore it."""
     if mode not in MODES:
         raise ValueError(f"tp_all_reduce_rh add_norm mode {mode!r} not in {MODES}")
     rows, hidden = x.shape
@@ -1452,8 +1455,9 @@ def all_reduce_add_norm(x: jax.Array, res: jax.Array, w: jax.Array, rank: jax.Ar
                 rank.reshape(1).astype(jnp.int32), jnp.asarray(tab), x, res.astype(BF16),
                 w.reshape(1, hidden).astype(F32))
         mode = "bf16"
-    return _call(rows, hidden, mode, parts, True, float(eps), estimate)(
-        rank.reshape(1).astype(jnp.int32), jnp.asarray(tab), x, res.astype(BF16),
+    table = tuple(int(v) for v in np.asarray(tab).ravel())
+    return _call(rows, hidden, mode, parts, True, float(eps), estimate, xchg, table)(
+        rank.reshape(1).astype(jnp.int32), x, res.astype(BF16),
         w.reshape(1, hidden).astype(F32))
 
 

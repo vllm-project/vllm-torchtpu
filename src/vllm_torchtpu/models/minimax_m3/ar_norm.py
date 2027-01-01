@@ -31,7 +31,7 @@ layer two torch ops over the armed all-reduce's mesh:
       projection runs in the epilogue kernel's prologue on the rows armed
       for it (`proj_kernel_args`), else as that op's own math
       (`quant.widen_planned_matmul`) before norm's reduction;
-  stats_qkv(x, residual, weight, w, s, rank) -> (qkv, r): stats followed by
+  stats_qkv(x, residual, weight, rank, w, s) -> (qkv, r): stats followed by
       qkv_proj of the normalized rows (e4m3 w, column scales s) on the steps
       whose qkv_proj takes `NormedRows` (TPU_MINIMAX_M3_AR_NORM_QKV): the
       projection runs in the stats epilogue per column chunk of r on the
@@ -96,22 +96,26 @@ def kernel_args(
 ) -> dict | None:
     """The epilogue kernel's arguments for op ("stats" / "norm") on [rows,
     hidden], or None for the XLA math: rows within [lo, hi] that the armed op
-    reduces with an int8-mode RH kernel, within its VMEM cap. "stats" needs
-    rows the int8 mode takes (`rh.q_supported`); "norm" also takes the rows
-    that mode runs in bf16 (its bf16 epilogue). f32 / bf16 RH modes keep the
-    XLA math."""
+    reduces with a payload-mode RH kernel (i8 / i8rs / e4m3 / e4m3rs), within
+    its VMEM cap. "stats" needs rows the payload mode takes (`rh.q_supported`);
+    "norm" also takes the rows that mode runs in bf16 (its bf16 epilogue with
+    `rh_transport`). f32 / bf16 RH modes keep the XLA math."""
     if not lo <= rows <= hi:
         return None
     args = pallas_all_reduce.rh_args(armed, rows, hidden)
-    if args is None or args["mode"] not in rh.Q_MODES:
+    if args is None or args["mode"] not in rh.PAYLOAD_MODES:
         return None
     mode = args["mode"]
     if rh.q_supported(rows, args["q_group_min_rows"]):
-        vmem = rh.q_vmem_bytes(rows, hidden, mode == "i8", op)
+        vmem = rh.q_vmem_bytes(rows, hidden, mode in ("i8", "e4m3"), op)
     elif op == "stats":
         return None
     else:
-        vmem = rh.vmem_bytes(rows, hidden, "bf16", True)
+        xchg, parts = pallas_all_reduce.rh_transport(
+            rows, hidden, args["parts"], "bf16"
+        )
+        vmem = rh.vmem_bytes(rows, hidden, "bf16", True, xchg)
+        args = {**args, "parts": parts, "xchg": xchg}
     if vmem + (4 << 20) > pallas_all_reduce.RH_EXT_VMEM_BYTES:
         return None
     return args
@@ -121,14 +125,16 @@ def proj_kernel_args(
     armed, rows: int, hidden: int, k_in: int, lo: int, hi: int
 ) -> dict | None:
     """`kernel_args` of the norm epilogue with the o_proj prologue: rows the
-    int8-mode kernel takes (`rh.proj_supported`), within the VMEM cap with
+    payload-mode kernel takes (`rh.proj_supported`), within the VMEM cap with
     the heads and the e4m3 weight."""
     args = kernel_args(armed, rows, hidden, lo, hi, "norm")
     if args is None or not rh.proj_supported(
         rows, hidden, k_in, args["mode"], args["q_group_min_rows"]
     ):
         return None
-    vmem = rh.q_vmem_bytes(rows, hidden, args["mode"] == "i8", "norm", k_in)
+    vmem = rh.q_vmem_bytes(
+        rows, hidden, args["mode"] in ("i8", "e4m3"), "norm", k_in
+    )
     if vmem + (4 << 20) > _PROJ_VMEM_LIMIT:
         return None
     return args
@@ -145,7 +151,9 @@ def stats_qkv_kernel_args(
         rows, hidden, n, args["mode"], args["q_group_min_rows"]
     ):
         return None
-    vmem = rh.q_vmem_bytes(rows, hidden, args["mode"] == "i8", "stats", q_cols=n)
+    vmem = rh.q_vmem_bytes(
+        rows, hidden, args["mode"] in ("i8", "e4m3"), "stats", q_cols=n
+    )
     if vmem + (4 << 20) > pallas_all_reduce.RH_EXT_VMEM_BYTES:
         return None
     return args
@@ -211,7 +219,7 @@ def _op_bodies(
             quant.widen_planned_matmul(a, w, s, o_plan), residual, weight, rank
         )
 
-    def body_stats_qkv(x, residual, weight, w, s, rank):
+    def body_stats_qkv(x, residual, weight, rank, w, s):
         rows = x.shape[0]
         args = None
         if qkv_rows[0] <= rows <= qkv_rows[1] and quant.widen_norm_matmul_kernel(
@@ -272,8 +280,8 @@ def _make_ops(armed, hidden: int, eps: float, lo: int, hi: int, **plans):
     def fn_norm_o(a: A, w: A, s: A, residual: A, weight: A, rank: A) -> tuple[A, A]:
         return f_norm_o(a, w, s, residual, weight, rank)
 
-    def fn_stats_qkv(x: A, residual: A, weight: A, w: A, s: A, rank: A) -> tuple[A, A]:
-        return f_stats_qkv(x, residual, weight, w, s, rank)
+    def fn_stats_qkv(x: A, residual: A, weight: A, rank: A, w: A, s: A) -> tuple[A, A]:
+        return f_stats_qkv(x, residual, weight, rank, w, s)
 
     def fake_stats(x, residual, rank):
         return torch.empty_like(x), x.new_empty((x.shape[0],), dtype=torch.float32)
@@ -284,7 +292,7 @@ def _make_ops(armed, hidden: int, eps: float, lo: int, hi: int, **plans):
     def fake_norm_o(a, w, s, residual, weight, rank):
         return torch.empty_like(residual), torch.empty_like(residual)
 
-    def fake_stats_qkv(x, residual, weight, w, s, rank):
+    def fake_stats_qkv(x, residual, weight, rank, w, s):
         return x.new_empty((x.shape[0], w.shape[1])), torch.empty_like(residual)
 
     ops = []
@@ -395,7 +403,7 @@ def _selftest(
             want_q = qkv_proj.quant_method.apply_normed_rows(
                 qkv_proj, quant.NormedRows(want_r, want_inv, weight)
             )
-            got_q, got_r = op_stats_qkv(x, res, weight, w8, qkv_proj.weight_scale, rank)
+            got_q, got_r = op_stats_qkv(x, res, weight, rank, w8, qkv_proj.weight_scale)
             results.append(
                 ("stats_qkv", _check("stats_qkv.r", rows, got_r, want_r, True))
             )
@@ -447,7 +455,7 @@ def arm(model: torch.nn.Module, lo: int, hi: int) -> int:
             if kernel_args(armed, r, hidden, lo, hi, "norm")
         ]
         if not rows_list:
-            refusal = f"no rows in [{lo}, {hi}] take the int8-mode RH all-reduce"
+            refusal = f"no rows in [{lo}, {hi}] take the payload-mode RH all-reduce"
     eps = set()
     for i, layer in enumerate(layers):
         norms = (layer.input_layernorm, layer.post_attention_layernorm)

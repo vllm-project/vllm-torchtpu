@@ -260,13 +260,19 @@ class MiniMaxM3DecoderLayer(nn.Module):
         partial, the residual, and the reduced residual-stream entry."""
         op_stats, op_norm = self._ar_norm_ops
         attn_kwargs = {}
+        post_weight = None
         if residual is None:
             entry = residual = partial
             hidden_states = self.input_layernorm(partial)
+            post_weight = norm_hoist.gemma_weight(self.post_attention_layernorm)
         else:
             # Both branches read their inputs in one order (shape_variants
-            # hands buckets between their traces).
+            # hands buckets between their traces): the zero-cost view lifts
+            # hoisted input_layernorm weight ahead of rank even when op_stats
+            # runs before qkv_proj consumes NormedRows.
             weight = norm_hoist.gemma_weight(self.input_layernorm)
+            weight = weight.view(weight.shape)
+            post_weight = norm_hoist.gemma_weight(self.post_attention_layernorm)
             rank = self._mesh_rank
             qkv_proj = self.self_attn.qkv_proj
             if not quant.widen_norm_applies(qkv_proj, partial.shape[0]):
@@ -278,9 +284,9 @@ class MiniMaxM3DecoderLayer(nn.Module):
                     partial,
                     residual,
                     weight,
+                    rank,
                     sp_o_proj.local_weight(qkv_proj),
                     qkv_proj.weight_scale,
-                    rank,
                 )
                 hidden_states, attn_kwargs = None, {"qkv": qkv}
             else:
@@ -308,7 +314,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
                     sp_o_proj.local_weight(o_proj),
                     o_proj.weight_scale,
                     residual,
-                    norm_hoist.gemma_weight(self.post_attention_layernorm),
+                    post_weight,
                     self._mesh_rank,
                 )
             else:
@@ -319,7 +325,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
             normed, residual = op_norm(
                 attn,
                 residual,
-                norm_hoist.gemma_weight(self.post_attention_layernorm),
+                post_weight,
                 self._mesh_rank,
             )
         ffn = self.block_sparse_moe if self.is_moe_layer else self.mlp
