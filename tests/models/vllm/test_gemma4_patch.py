@@ -1390,7 +1390,7 @@ def test_mixed_quantization_refused(
             if unquant_attr == "qkv_proj"
             else layer.mlp.gate_up_proj
         )
-        target.quant_method = UnquantizedLinearMethod.__new__(UnquantizedLinearMethod)
+        target.quant_method = _TestUnquantizedMethod.__new__(_TestUnquantizedMethod)
         return layer
 
     # With tpu_dense_sp_hier_rs="off", all_gather_linear dispatches per linear:

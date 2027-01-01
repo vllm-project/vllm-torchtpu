@@ -348,7 +348,7 @@ def _fused_bf16_sequence_parallel_forward(
         _attention_partial_sum(attn, positions, qkv),
         residual,
         layer.post_attention_layernorm.weight,
-        torch.ones_like(layer.layer_scalar),
+        residual.new_ones((1,)),
     )
     gate_up = dense_sequence_parallel.all_gather_linear(
         layer.mlp.gate_up_proj,
