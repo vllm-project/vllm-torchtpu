@@ -1936,6 +1936,40 @@ def test_greedy_tokens_on_tpu_keep_the_bf16_logits(monkeypatch, device, tp_size)
         assert out.cpu().view(-1).tolist() == [3] * rows, rank
 
 
+@pytest.mark.tpu_test
+def test_greedy_tokens_on_tpu_respects_suppress_token_ids(monkeypatch, device):
+    """Compiled on TPU, static suppress_token_ids mask out the top tokens
+    across TP shards and pick the highest unsuppressed token."""
+    torch._dynamo.reset()
+    vocab, hidden, rows, tp_size = 1001, 16, 8, 2
+    h = torch.ones(rows, hidden, dtype=torch.bfloat16)
+    weight = torch.zeros((vocab, hidden), dtype=torch.bfloat16)
+    weight[3] = 5.0  # suppressed on rank 0
+    weight[vocab // 2] = 4.0  # suppressed on rank 1
+    weight[vocab - 1] = 2.0  # highest unsuppressed token
+    suppress_ids = (3, vocab // 2)
+    owners = []
+    for shard in _shards(weight, tp_size, min_shard_rows=1):
+        shard.weight = shard.weight.to(device)
+        owner = _Owner(shard, vocab, soft_cap=30.0).to(device)
+        setattr(owner, distributed_sampling_ops.SUPPRESS_TOKEN_IDS_ATTR, suppress_ids)
+        owners.append(owner)
+    h = h.to(device)
+    pairs = [tpu_compile(_shard_pair)(owner, h) for owner in owners]
+    for rank in range(tp_size):
+
+        def gather(t, dim=-1, rank=rank):
+            return torch.cat(
+                [t if r == rank else pairs[r] for r in range(tp_size)], dim=dim
+            )
+
+        monkeypatch.setattr(
+            distributed_sampling_ops, "tensor_model_parallel_all_gather", gather
+        )
+        out = tpu_compile(distributed_sampling_ops.greedy_tokens)(owners[rank], h)
+        assert out.cpu().view(-1).tolist() == [vocab - 1] * rows, rank
+
+
 def test_cutoff_search_nonfinite_scaled_max_falls_back_to_argmax(monkeypatch):
     """Overflowed logits/T (+inf), literal +inf, and all--inf fall back to argmax."""
     vocab = 16
