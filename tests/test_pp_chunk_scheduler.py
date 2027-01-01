@@ -11,13 +11,17 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import logging
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from vllm import SamplingParams
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.request import RequestStatus
+from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.request import Request, RequestStatus
 
+from tests.log_capture import captured_records
 from tests.scheduler_test_utils import (
     _build_real_scheduler,
     _local_model_config,
@@ -31,7 +35,11 @@ from vllm_torchtpu.core.pp_chunk_scheduler import (
     patch_engine_core_for_pp_chunks,
     uses_dynamic_chunks,
 )
-from vllm_torchtpu.core.pp_chunks import StepCostModel, chunk_pairs
+from vllm_torchtpu.core.pp_chunks import (
+    StepCostModel,
+    chunk_pairs,
+    population_floor,
+)
 
 BUCKETS = [4096, 8192, 12288, 16384]
 _EMPTY_STEP = SimpleNamespace(total_num_scheduled_tokens=0)
@@ -54,6 +62,7 @@ def _scheduler(
     schedule=None,
     lone_prompt=True,
     equal_cost=True,
+    step_floor=False,
 ) -> TpuPipelineChunkScheduler:
     """A scheduler as the engine hook leaves it: with ``cost``, after
     ``install_cost_model``; with only ``granularity``, after
@@ -61,6 +70,7 @@ def _scheduler(
     scheduler = TpuPipelineChunkScheduler.__new__(TpuPipelineChunkScheduler)
     scheduler._lone_prompt = lone_prompt
     scheduler._equal_cost = equal_cost
+    scheduler._step_floor = step_floor
     scheduler._cost = cost
     scheduler._granularity = cost.granularity if cost is not None else granularity
     scheduler._schedule = cost.schedule if cost is not None else schedule
@@ -92,7 +102,7 @@ def _scheduler(
     return scheduler
 
 
-def _request(computed: int, prompt: int, req_id="r", num_tokens=None):
+def _request(computed: int, prompt: int, req_id="r", num_tokens=None, in_flight=0):
     num_tokens = prompt if num_tokens is None else num_tokens
     return SimpleNamespace(
         num_computed_tokens=computed,
@@ -101,6 +111,9 @@ def _request(computed: int, prompt: int, req_id="r", num_tokens=None):
         request_id=req_id,
         # A prefix-cache hit leaves the last token to recompute.
         get_max_cache_hit_length=lambda: num_tokens - 1,
+        # Tokens of its steps whose output has not returned.
+        num_in_flight_tokens=in_flight,
+        num_stale_output_tokens=0,
     )
 
 
@@ -431,6 +444,130 @@ def test_the_step_limit_keeps_a_prompt_whole_when_halves_are_no_faster():
         assert scheduler._step_limit == 8192
 
 
+@pytest.mark.parametrize(
+    ("work", "step", "floor"),
+    [
+        (0, 32768, 8192),
+        # 0.5 granules per step round to the even 0: one granule at least.
+        (20480, 32768, 8192),
+        (40960, 32768, 8192),
+        (57344, 32768, 8192),
+        # 1.5 and 2.5 round to the even 2, 3.5 and 4.5 to the even 4.
+        (61440, 32768, 16384),
+        (65536, 32768, 16384),
+        (102400, 32768, 16384),
+        (143360, 32768, 32768),
+        (184320, 32768, 32768),
+        # 5.5 granules: held to the step.
+        (225280, 32768, 32768),
+        (143360, 24576, 24576),
+    ],
+)
+def test_population_floor_rounds_the_work_per_step_to_granules(work, step, floor):
+    assert population_floor(work, 5, 8192, step) == floor
+
+
+def _pp4_model() -> StepCostModel:
+    """The step cost model a 16-chip PP4xPCP8 stage fit at startup."""
+    buckets = [4096, 8192, 16384, 24576, 32768]
+    linear = {4096: 39.5, 8192: 65.9, 16384: 107.0, 24576: 151.0, 32768: 200.5}
+    attn = 1.663e-8
+    full = linear[32768] + attn * 32768**2 / 2
+    return StepCostModel(buckets, linear, attn, full * 1.1, 8192)
+
+
+def _pp4_scheduler(running=(), waiting=(), hit=0, step_floor=True, **kwargs):
+    """Four stages of 32K steps in 8K granules, so the step floor spreads
+    over five steps; waiting requests hit ``hit`` tokens of prefix cache."""
+    scheduler = _scheduler(
+        running=running, waiting=waiting, step_floor=step_floor, **kwargs
+    )
+    scheduler._pp_size = 4
+    scheduler.scheduler_config.max_num_batched_tokens = 32768
+    scheduler.kv_cache_manager = SimpleNamespace(get_num_cached_tokens=lambda r: hit)
+    return scheduler
+
+
+def _in_flight(count: int, prompt: int, new: int):
+    """Requests with their whole prompt scheduled, ``new`` tokens of it (past
+    a prefix hit) in flight."""
+    return [_request(prompt, prompt, f"f{i}", in_flight=new) for i in range(count)]
+
+
+def _waiting(count: int, prompt: int):
+    return [_request(0, prompt, f"w{i}") for i in range(count)]
+
+
+def test_the_step_floor_counts_the_prompts_in_flight_of_other_requests():
+    """Six 8K prompts in flight and two waiting, on four stages: spread over
+    the stages, the two waiting ones take 8K steps, but the 64K pending and in
+    flight over five steps is 1.6 granules, so a step holds 16K. A lone 64K
+    prompt with 48K of it in flight keeps 8K steps for its last 16K: its own
+    tokens in flight do not count."""
+    in_flight, waiting = _in_flight(6, 8192, 8192), _waiting(2, 8192)
+    scheduler = _pp4_scheduler(in_flight, waiting, cost=_pp4_model(), step_floor=False)
+    assert scheduler._pending_step_limit() == 8192
+    scheduler = _pp4_scheduler(in_flight, waiting, cost=_pp4_model())
+    assert scheduler._pending_step_limit() == 16384
+    lone = [_request(49152, 65536, in_flight=49152)]
+    assert _pp4_scheduler(lone, cost=_pp4_model())._pending_step_limit() == 8192
+    # Decode tokens in flight are no prompt work.
+    decodes = [
+        _request(8193, 8192, f"d{i}", num_tokens=8193, in_flight=1) for i in range(6)
+    ]
+    assert _pp4_scheduler(decodes, cost=_pp4_model())._inflight_prefill_tokens() == 0
+
+
+@pytest.mark.parametrize(
+    ("running", "waiting", "hit", "spread_limit", "floored_limit"),
+    [
+        (_in_flight(4, 8192, 8192), [], 0, None, None),
+        (_in_flight(5, 8192, 8192), _waiting(1, 8192), 0, 8192, 8192),
+        (_in_flight(6, 8192, 8192), _waiting(4, 8192), 0, 8192, 16384),
+        (_in_flight(7, 8192, 8192), _waiting(5, 8192), 0, 16384, 16384),
+        (_in_flight(9, 8192, 8192), _waiting(5, 8192), 0, 16384, 24576),
+        (_in_flight(13, 8192, 8192), _waiting(8, 8192), 0, 16384, 32768),
+        (_in_flight(9, 131072, 8192), _waiting(5, 131072), 122880, 16384, 24576),
+        ([], _waiting(1, 65536), 0, 16384, 16384),
+    ],
+)
+def test_the_step_floor_only_ever_raises_the_spread_limit(
+    running, waiting, hit, spread_limit, floored_limit
+):
+    """8K prompts, or 8K past a 120K prefix hit, in flight and waiting on
+    four stages. Without TPU_PP_STEP_FLOOR a step holds what spreading the
+    pending work over the stages gives; with it, at least the work pending and
+    in flight over five steps, rounded to granules."""
+    scheduler = _pp4_scheduler(
+        running, waiting, hit, step_floor=False, cost=_pp4_model()
+    )
+    assert scheduler._pending_step_limit() == spread_limit
+    scheduler = _pp4_scheduler(running, waiting, hit, cost=_pp4_model())
+    assert scheduler._pending_step_limit() == floored_limit
+
+
+def test_the_step_floor_needs_a_cost_model_and_lone_prompt_chunks():
+    in_flight, waiting = _in_flight(6, 8192, 8192), _waiting(2, 8192)
+    # Without a cost model: 16K pending over four stages.
+    scheduler = _pp4_scheduler(in_flight, waiting, granularity=8192, equal_cost=False)
+    assert scheduler._pending_step_limit() == 8192
+    scheduler = _pp4_scheduler(in_flight, waiting, cost=_pp4_model(), lone_prompt=False)
+    assert scheduler._pending_step_limit() is None
+
+
+def test_the_startup_log_says_whether_steps_get_a_floor():
+    """With a cost model the log names the spread and the stages; without
+    one a warning says the floor does not apply."""
+    with captured_records(pp_chunk_scheduler.logger) as records:
+        _scheduler(step_floor=True).install_cost_model(_model())
+        _scheduler(step_floor=True, equal_cost=False).install_chunk_limits(4096, None)
+        _scheduler().install_cost_model(_model())
+        _scheduler(equal_cost=False).install_chunk_limits(4096, None)
+    floor = [r for r in records if "TPU_PP_STEP_FLOOR" in r.getMessage()]
+    assert [r.levelno for r in floor] == [logging.INFO, logging.WARNING]
+    assert "over 9 steps, with 8 stages" in floor[0].getMessage()
+
+
 def test_schedule_resets_the_step_accounting():
     scheduler = _scheduler(cost=_model())
     scheduler._step_tokens = 5
@@ -697,3 +834,132 @@ def test_waiting_requests_count_their_prompt_past_the_prefix_hit(model_config):
     out = scheduler.schedule()
     assert scheduler._step_limit == 16
     assert out.num_scheduled_tokens == {"w0": 16}
+
+
+@pytest.mark.parametrize(
+    ("lone_prompt", "value", "step_floor", "warns"),
+    [
+        ("1", "1", True, False),
+        ("1", None, False, False),
+        ("0", "1", False, True),
+        ("0", None, False, False),
+    ],
+)
+def test_the_step_floor_is_read_under_lone_prompt_chunks(
+    model_config, monkeypatch, lone_prompt, value, step_floor, warns
+):
+    """TPU_PP_STEP_FLOOR applies only under lone-prompt chunking; set without
+    it, a warning says steps get no floor."""
+    if value is None:
+        monkeypatch.delenv("TPU_PP_STEP_FLOOR", raising=False)
+    else:
+        monkeypatch.setenv("TPU_PP_STEP_FLOOR", value)
+    monkeypatch.setenv("TPU_PP_LONE_PROMPT_CHUNKS", lone_prompt)
+    with captured_records(pp_chunk_scheduler.logger) as records:
+        scheduler, _ = _build_real_scheduler(
+            model_config, scheduler_cls=TpuPipelineChunkScheduler
+        )
+    assert scheduler._step_floor is step_floor
+    warnings = [
+        r
+        for r in records
+        if r.levelno == logging.WARNING and "TPU_PP_STEP_FLOOR" in r.getMessage()
+    ]
+    assert len(warnings) == warns
+    if warns:
+        assert "TPU_PP_LONE_PROMPT_CHUNKS" in warnings[0].getMessage()
+
+
+@pytest.mark.parametrize(
+    ("step_floor", "scheduled"),
+    [("0", {"w0": 16}), ("1", {"w0": 16, "w1": 16})],
+)
+def test_the_step_floor_sizes_the_step_vllm_schedules(
+    model_config, monkeypatch, step_floor, scheduled
+):
+    """vLLM's own scheduler on four stages of 64-token steps in 16-token
+    granules: six one-granule prompts are in flight and two wait. Spread
+    over the stages, the 32 tokens pending run one prompt per step; with
+    TPU_PP_STEP_FLOOR, the 128 tokens pending and in flight over five steps
+    round to two granules, and the step takes both prompts."""
+    monkeypatch.setenv("TPU_PP_LONE_PROMPT_CHUNKS", "1")
+    monkeypatch.setenv("TPU_PP_STEP_FLOOR", step_floor)
+    scheduler, hasher = _build_real_scheduler(
+        model_config, scheduler_cls=TpuPipelineChunkScheduler, num_blocks=64
+    )
+    for i in range(6):
+        scheduler.add_request(_make_real_request(f"f{i}", 16, hasher, seed=i + 1))
+    # Until the limits arrive, the token budget alone cuts the steps.
+    assert len(scheduler.schedule().num_scheduled_tokens) == 4
+    assert len(scheduler.schedule().num_scheduled_tokens) == 2
+    linear = {16: 65.9, 32: 107.0, 48: 151.0, 64: 200.5}
+    model = StepCostModel(list(linear), linear, 0.0, linear[64] * 1.1, 16)
+    scheduler.install_cost_model(model)
+    scheduler._pp_size = 4
+    for i in range(2):
+        scheduler.add_request(_make_real_request(f"w{i}", 16, hasher, seed=i + 7))
+    assert scheduler.schedule().num_scheduled_tokens == scheduled
+
+
+def test_prompt_tokens_in_flight_follow_vllms_step_accounting(model_config):
+    """vLLM's own scheduler counts a step's tokens in flight when it
+    schedules the step and drops them when the step's output returns. The
+    step floor counts a request's prompt tokens in flight once its whole
+    prompt is scheduled, never its decode tokens, and none of an aborted,
+    finished or preempted request; a request preempted and resumed counts its
+    new steps only."""
+    scheduler, hasher = _build_real_scheduler(
+        model_config,
+        scheduler_cls=TpuPipelineChunkScheduler,
+        num_blocks=64,
+        max_num_seqs=4,
+        max_num_batched_tokens=64,
+    )
+    in_flight = scheduler._inflight_prefill_tokens
+    scheduler.add_request(_make_real_request("a", 48, hasher, seed=1))
+    scheduler.add_request(_make_real_request("b", 80, hasher, seed=2))
+    first = scheduler.schedule()
+    assert first.num_scheduled_tokens == {"a": 48, "b": 16}
+    # b has prompt left to schedule, which counts as pending work instead.
+    assert in_flight() == 48
+    second = scheduler.schedule()
+    assert second.num_scheduled_tokens == {"b": 64}
+    assert in_flight() == 48 + 80
+    scheduler.update_from_output(
+        first, ModelRunnerOutput(req_ids=["a", "b"], sampled_token_ids=[[7], []])
+    )
+    assert in_flight() == 64
+    assert scheduler.schedule().num_scheduled_tokens == {"a": 1}
+    assert in_flight() == 64
+    scheduler.finish_requests("b", RequestStatus.FINISHED_ABORTED)
+    assert in_flight() == 0
+
+    # A one-token request finishes when its prompt's output returns.
+    params = SamplingParams(max_tokens=1, ignore_eos=True)
+    params.update_from_generation_config({}, 2)
+    prompt = [900_000 + i for i in range(32)]
+    scheduler.add_request(Request("c", prompt, params, None, block_hasher=hasher))
+    step = scheduler.schedule()
+    assert step.num_scheduled_tokens == {"c": 32}
+    assert in_flight() == 32
+    scheduler.update_from_output(
+        step, ModelRunnerOutput(req_ids=["c"], sampled_token_ids=[[7]])
+    )
+    assert in_flight() == 0
+
+    # A request preempted while its prompt is in flight, then resumed at once.
+    scheduler.add_request(_make_real_request("p", 48, hasher, seed=3))
+    step = scheduler.schedule()
+    assert step.num_scheduled_tokens == {"p": 48}
+    assert in_flight() == 48
+    preempted = scheduler.requests["p"]
+    scheduler.running.remove(preempted)
+    scheduler._preempt_request(preempted, 0.0, drop_stale_output=True)
+    assert in_flight() == 0
+    resumed = scheduler.schedule().num_scheduled_tokens["p"]
+    assert preempted.num_in_flight_tokens == 48 + resumed
+    assert in_flight() == resumed
+    scheduler.update_from_output(
+        step, ModelRunnerOutput(req_ids=["p"], sampled_token_ids=[[7]])
+    )
+    assert in_flight() == resumed

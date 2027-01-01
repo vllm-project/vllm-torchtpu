@@ -34,6 +34,11 @@ pairs as the batched attention kernel can schedule, which bounds a chunk
 deep in a very long prompt so the kernel never overruns its SMEM. The
 limits arrive after the engine core has built its executor and scheduler;
 until then chunks are cut by token count alone.
+
+With both policies, ``TPU_PP_STEP_FLOOR`` holds a shrunk step to at least
+the prefill work pending and in flight spread over one step more than the
+pipeline has stages, so while most prompts are in flight a step still takes
+several of the waiting ones.
 """
 
 import math
@@ -42,7 +47,12 @@ from typing import Any, cast
 from vllm.v1.core.sched.scheduler import Scheduler
 
 from vllm_torchtpu import envs
-from vllm_torchtpu.core.pp_chunks import StepCostModel, chunk_pairs, step_limit
+from vllm_torchtpu.core.pp_chunks import (
+    StepCostModel,
+    chunk_pairs,
+    population_floor,
+    step_limit,
+)
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -69,6 +79,15 @@ class TpuPipelineChunkScheduler(Scheduler):
         super().__init__(*args, **kwargs)
         self._lone_prompt = envs.TPU_PP_LONE_PROMPT_CHUNKS
         self._equal_cost = envs.TPU_PP_EQUAL_COST_CHUNKS
+        # Under lone-prompt chunking, a step's limit is at least the prefill
+        # work pending and in flight spread over one step more than the
+        # pipeline has stages.
+        self._step_floor = envs.TPU_PP_STEP_FLOOR and self._lone_prompt
+        if envs.TPU_PP_STEP_FLOOR and not self._lone_prompt:
+            logger.warning(
+                "Pipeline chunk scheduler: TPU_PP_STEP_FLOOR needs "
+                "TPU_PP_LONE_PROMPT_CHUNKS; steps get no floor"
+            )
         self._cost: StepCostModel | None = None
         self._granularity: int | None = None
         # (pairs, bq, bkv) the batched attention kernel schedules per step.
@@ -105,6 +124,11 @@ class TpuPipelineChunkScheduler(Scheduler):
             pairs, bq, bkv = schedule
             text += f", at most {pairs} attention pairs ({bq}x{bkv}) per step"
         logger.info("Pipeline chunk scheduler: %s", text)
+        if self._step_floor:
+            logger.warning(
+                "Pipeline chunk scheduler: TPU_PP_STEP_FLOOR needs "
+                "TPU_PP_EQUAL_COST_CHUNKS; steps get no floor"
+            )
 
     def install_cost_model(self, model: StepCostModel) -> None:
         self._cost = model
@@ -112,6 +136,14 @@ class TpuPipelineChunkScheduler(Scheduler):
         self._schedule = model.schedule
         self._pp_size = self.vllm_config.parallel_config.pipeline_parallel_size
         logger.info("Pipeline chunk scheduler: %s", model.describe())
+        if self._step_floor:
+            logger.info(
+                "Pipeline chunk scheduler: a step holds at least the prefill "
+                "work pending and in flight over %d steps, with %d stages "
+                "(TPU_PP_STEP_FLOOR)",
+                self._pp_size + 1,
+                self._pp_size,
+            )
 
     def _account(self, tokens: int, prefix: int) -> None:
         self._step_tokens += tokens
@@ -160,10 +192,13 @@ class TpuPipelineChunkScheduler(Scheduler):
         pipeline has stages, rounded up to a granule, at most a full step.
         With a cost model, of those spreads the one that gets the work
         through the pipeline soonest is taken: a step of half the tokens
-        that takes as long as the whole one only adds steps. Without one the
-        work is spread over every stage (`step_limit`). None with lone-prompt
-        chunking off, until the limits are installed, or when no prefill
-        work is pending."""
+        that takes as long as the whole one only adds steps; with
+        ``TPU_PP_STEP_FLOOR``, the limit is then at least that work plus the
+        prompt tokens in flight of requests with no prefill left, spread over
+        one step more than the stages (`population_floor`). Without a cost model
+        the work is spread over every stage (`step_limit`). None with
+        lone-prompt chunking off, until the limits are installed, or when no
+        prefill work is pending."""
         granularity = self._granularity
         if not self._lone_prompt or granularity is None:
             return None
@@ -216,7 +251,27 @@ class TpuPipelineChunkScheduler(Scheduler):
             done_ms = steps * self._cost.step_ms(bucket, 0.0, float(share) * share)
             if done_ms < soonest:
                 limit, soonest = share, done_ms
+        if self._step_floor:
+            work = pending + self._inflight_prefill_tokens()
+            floor_spread = self._pp_size + 1
+            floor = population_floor(work, floor_spread, granularity, buckets[-1])
+            limit = max(limit, floor)
         return limit
+
+    def _inflight_prefill_tokens(self) -> int:
+        """Prompt tokens in the pipeline from running requests with no
+        prefill left to schedule; a request with prefill left counts that
+        instead. Steps in flight from before a request was preempted do not
+        count."""
+        tokens = 0
+        for request in self.running:
+            end = _prefill_end(request)
+            computed = request.num_computed_tokens
+            if computed < end:
+                continue
+            in_flight = request.num_in_flight_tokens - request.num_stale_output_tokens
+            tokens += max(in_flight - (computed - end), 0)
+        return tokens
 
     def _mamba_block_aligned_split(
         self,
