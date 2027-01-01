@@ -148,6 +148,16 @@ PATCHES = (
         "vllm_torchtpu.core.spin_wait:patch_spin_until_readable",
         ("engine_core",),
     ),
+    # TODO(vllm-project/vllm#68614): Remove this patch once the pinned vLLM
+    # (v0.35.0 or later) admits new requests past a pipeline's empty steps,
+    # after moving the rule that keeps a second empty step out of the batch
+    # queue into the scheduler's should_schedule: v0.35.0 clears its idle
+    # step whenever a step with tokens returns.
+    Patch(
+        "vllm_torchtpu.core.pp_admission:patch_engine_core_for_pp_admission",
+        ("engine_core",),
+        vllm_config=True,
+    ),
     # TODO(vllm-project/vllm#61281): Remove this patch and
     # RetainedCheckpointMambaManager once the pinned vLLM keeps a request's
     # prompt-boundary Mamba state until it is freed and frees it after the
