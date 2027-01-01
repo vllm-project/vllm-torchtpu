@@ -178,8 +178,9 @@ def test_rpa_v3_default_swa_block_sizes_match_reference(stage, sliding_window):
     _require_tpu()
 
     page_size = 128
-    # Unaligned kv_len so the sliding window crosses a bkv_csz chunk boundary.
-    kv_len = 1600
+    # Unaligned kv_len (max_kv = 2048, multiple of 512 for MIXED) so the
+    # sliding window crosses a bkv_csz chunk boundary for both sw=768 and 1024.
+    kv_len = 1984
     pages_per_seq = -(-kv_len // page_size)
     q_len = 1 if stage == "decode" else 16
     num_q_heads, num_kv_heads, head_dim = 4, 2, 256
