@@ -200,6 +200,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_PP_LONE_PROMPT_CHUNKS",
     "TPU_PP_EQUAL_COST_CHUNKS",
     "TPU_PP_CHUNK_SLACK",
+    "TPU_PP_STEP_FLOOR",
     # The depth of the hand-off between pipeline stages: it runs outside the
     # compiled forwards, which take the same inputs at any depth.
     "TPU_PP_HANDOFF_DEPTH",
