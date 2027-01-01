@@ -1475,3 +1475,96 @@ def test_glm52_decode_block_config_rejects_unsupported_local_rows():
 
     with pytest.raises(ValueError, match="local_rows=12"):
         _decode_block_config(12)
+
+
+def test_shared_partial_op_registration_and_dispatch(monkeypatch):
+    """prebuild registers a companion _SHARED_OPS entry only when replica
+    groups are wider than 1 without sorted_gather or hash routing, bakes
+    _tpu_runner_routed_scaling_factor, and fused_moe_ep forwards shared_partial
+    as the last operand."""
+    from unittest.mock import Mock
+
+    from vllm_torchtpu.kernels.fused_moe import v2
+
+    monkeypatch.setattr(bridge, "_OPS", {})
+    monkeypatch.setattr(bridge, "_SHARED_OPS", {})
+    built: list[tuple[str, object, tuple]] = []
+
+    def fake_jax_op(name, fn, **kwargs):
+        op = Mock(name=name)
+        built.append((name, fn, kwargs["input_partition_specs"]))
+        return op
+
+    monkeypatch.setattr(bridge, "jax_op", fake_jax_op)
+    kernel = Mock(side_effect=lambda x, *args, **kwargs: x)
+    monkeypatch.setattr(v2, "fused_ep_moe_v2", kernel)
+    monkeypatch.setattr(
+        bridge, "build_ep_mesh", lambda: SimpleNamespace(shape={"ep": 4}, size=4)
+    )
+    monkeypatch.setattr(bridge, "ep_mesh_index", lambda: 0)
+    monkeypatch.setattr(bridge, "ep_rank_order", lambda: (0, 1, 2, 3))
+    monkeypatch.setattr(bridge, "_max_node_tokens", lambda ep, pcp: 2048)
+    monkeypatch.setattr(bridge, "_smem_capacity_bytes", lambda: 10**9)
+    monkeypatch.setattr(envs, "USE_MOE_FUSED_EP_KERNEL", True)
+    monkeypatch.setattr(envs, "MOE_FUSED_EP_KERNEL_MIN_TOKENS", 1)
+    monkeypatch.setattr(envs, "MOE_FUSED_EP_SORTED_GATHER", False)
+    monkeypatch.setattr(bridge, "_RANK_BUFFER", torch.zeros((1, 1), dtype=torch.int32))
+
+    # 1) Width-2 replica groups register a shared op with routed_output_scale.
+    monkeypatch.setattr(
+        bridge, "ep_token_replica_groups", lambda **_k: ((0, 1), (2, 3))
+    )
+    layer = _layer(ep=4)
+    layer._tpu_runner_routed_scaling_factor = 2.5
+    base_op = bridge.prebuild_fused_moe_ep(
+        layer, topk=2, renormalize=True, activation="silu"
+    )
+    assert base_op is not None
+    owner = SimpleNamespace()
+    setattr(owner, bridge.FUSED_MOE_EP_OP_ATTR, base_op)
+    assert bridge.fused_moe_ep_shared_supported(owner) is True
+    assert len(built) == 2
+    # Base op has 7 operands (no score bias); shared op adds shared_partial (8).
+    assert len(built[0][2]) == 7
+    assert len(built[1][2]) == 8
+
+    # Call shared closure and verify routed_output_scale & shared_partial pass.
+    x_j = jnp.ones((8, 8), dtype=jnp.bfloat16)
+    sp_j = jnp.ones((8, 8), dtype=jnp.bfloat16) * 2
+    built[1][1](
+        x_j,
+        None,
+        None,
+        None,
+        None,
+        jnp.zeros((8, 4)),
+        jnp.zeros((1, 1), jnp.int32),
+        sp_j,
+    )
+    assert kernel.call_args.kwargs["shared_partial"] is sp_j
+    assert kernel.call_args.kwargs["routed_output_scale"] == 2.5
+
+    # fused_moe_ep routes shared_partial to the companion op as the last arg.
+    x_t = torch.ones((4, 1024), dtype=torch.bfloat16)
+    sp_t = torch.ones((4, 1024), dtype=torch.bfloat16) * 3
+    w1 = torch.zeros((4, 1024, 256), dtype=torch.float8_e4m3fn)
+    w2 = torch.zeros((4, 128, 1024), dtype=torch.float8_e4m3fn)
+    s1 = torch.ones((4, 256), dtype=torch.float32)
+    s2 = torch.ones((4, 1024), dtype=torch.float32)
+    logits = torch.zeros((4, 16), dtype=torch.float32)
+    shared_op = bridge._SHARED_OPS[id(base_op)]
+    bridge.fused_moe_ep(owner, x_t, w1, w2, s1, s2, logits, shared_partial=sp_t)
+    assert shared_op.call_count == 1
+    assert shared_op.call_args.args[-1] is sp_t
+
+    # 2) Singleton replica groups do NOT register a shared op.
+    monkeypatch.setattr(bridge, "_OPS", {})
+    monkeypatch.setattr(bridge, "_SHARED_OPS", {})
+    monkeypatch.setattr(bridge, "ep_token_replica_groups", lambda **_k: ())
+    base_single = bridge.prebuild_fused_moe_ep(
+        _layer(ep=4), topk=2, renormalize=True, activation="silu"
+    )
+    assert base_single is not None
+    owner_single = SimpleNamespace()
+    setattr(owner_single, bridge.FUSED_MOE_EP_OP_ATTR, base_single)
+    assert bridge.fused_moe_ep_shared_supported(owner_single) is False

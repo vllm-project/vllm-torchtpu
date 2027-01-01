@@ -628,6 +628,7 @@ def fused_ep_moe_v2(
     w2_scales_expert_second_minor=False,
     use_route_kernel=False,
     shared_partial=None,
+    routed_output_scale=1.0,
 ):
     """Run one MoE layer through the fused expert-parallel kernel.
 
@@ -677,6 +678,12 @@ def fused_ep_moe_v2(
     routes and computes a disjoint slice, then gathers the combined outputs
     within its group to restore the input row order. Expert sharding stays
     unchanged. None means singleton groups with no token replication.
+
+    shared_partial, when supplied (stage="fused" only), is an unreduced
+    TP-partial shared-expert output with the same shape as x (`[tokens,
+    hidden]`, sharded on the mesh axis like x). It is reduce-scattered across
+    token_replica_groups and added to each shard's local routed slice (scaled
+    by routed_output_scale when != 1.0) before token_layout.restore.
 
     mesh_ep_ranks names the EP rank at every device-mesh index. A non-identity
     order relabels only the selected expert ids after top-k, keeping the full
@@ -860,6 +867,17 @@ def fused_ep_moe_v2(
     has_score_bias = score_bias is not None
     has_hash_ids = hash_topk_ids is not None
     has_shared_partial = shared_partial is not None
+    if has_shared_partial:
+        if stage != "fused":
+            raise ValueError(
+                f"shared_partial is only supported for stage='fused'; "
+                f"got stage={stage!r}"
+            )
+        if shared_partial.shape != x.shape:
+            raise ValueError(
+                f"shared_partial must match x shape {tuple(x.shape)}; "
+                f"got {tuple(shared_partial.shape)}"
+            )
     if scoring_fn not in SCORING_FNS:
         raise ValueError(f"scoring_fn must be one of {SCORING_FNS}; got {scoring_fn!r}")
     if has_score_bias and score_bias.shape != (e_total,):
@@ -1183,6 +1201,10 @@ def fused_ep_moe_v2(
         # zero, but zero times an unwritten NaN is not.
         combined = jnp.where(row_routes, combined, jnp.zeros_like(combined))
         if shared_local is not None:
+            if routed_output_scale != 1.0:
+                combined = combined * jnp.asarray(
+                    routed_output_scale, dtype=combined.dtype
+                )
             combined = combined + shared_local.astype(combined.dtype)
         return token_layout.restore(combined, ax)
 
@@ -1437,6 +1459,7 @@ def fused_ep_moe_v2(
         agq_min_local_tokens,
         route_kernel,
         has_shared_partial and shared_partial.dtype,
+        float(routed_output_scale),
     )
     body, out_specs = {
         "fused": (local_fn, P(ax)),

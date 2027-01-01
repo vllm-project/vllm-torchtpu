@@ -764,13 +764,20 @@ def test_dual_bank_decode_hlo_zero_lax_cond_and_identical_dcp_ranks() -> None:
             assert mem.temp_size_in_bytes < 64 * 1024 * 1024
 
 
-def test_dual_bank_decode_dcp_window_split_matches_full_and_identical_mlir() -> None:
+@pytest.mark.tpu_test
+@pytest.mark.parametrize(
+    ("topk", "use_fast_rows"),
+    [(512, False), (2048, True)],
+)
+def test_dual_bank_decode_dcp_window_split_matches_full_and_identical_mlir(
+    topk: int, use_fast_rows: bool
+) -> None:
     """Under dcp_window_split=True, DCP0 (first half of Bank B chunks) and DCP1
     (second half) merge via online softmax to the exact full Bank A U Bank B
-    result, with zero stablehlo.case and identical lowered MLIR."""
+    result, rank 1 attends window tokens (LSE differs from unsplit), and
+    lowered MLIR has zero stablehlo.case."""
     num_tokens = 48
     num_heads = 16
-    topk = 512
     page_size = 256
     seq_lens_list = [30, 128, 255, 256, 260, 510, 512, 700]
     q_lens_list = [6] * 8
@@ -865,6 +872,7 @@ def test_dual_bank_decode_dcp_window_split_matches_full_and_identical_mlir() -> 
         page_size=page_size,
         window_size=W,
         attention_kernel_batch_size=8,
+        use_fast_rows=use_fast_rows,
         dcp_window_split=True,
     )
     o1, l1 = dual_bank_decode.sparse_dual_bank_decode_attention(
@@ -883,8 +891,32 @@ def test_dual_bank_decode_dcp_window_split_matches_full_and_identical_mlir() -> 
         page_size=page_size,
         window_size=W,
         attention_kernel_batch_size=8,
+        use_fast_rows=use_fast_rows,
         dcp_window_split=True,
     )
+    _, l1_unsplit = dual_bank_decode.sparse_dual_bank_decode_attention(
+        jnp.asarray(ql_nope),
+        jnp.asarray(q_pe),
+        jnp.asarray(g_nope_1),
+        jnp.asarray(g_rope_1),
+        jnp.asarray(kv_lens_a_1),
+        jnp.asarray(win_cache),
+        jnp.asarray(seq_lens),
+        jnp.asarray(bt),
+        jnp.asarray(cu_q_lens),
+        jnp.asarray(dist),
+        jnp.asarray(False, dtype=jnp.bool_),
+        sm_scale=SCALE,
+        page_size=page_size,
+        window_size=W,
+        attention_kernel_batch_size=8,
+        use_fast_rows=use_fast_rows,
+        dcp_window_split=False,
+    )
+    assert not np.allclose(
+        np.asarray(l1), np.asarray(l1_unsplit), atol=1e-4, rtol=1e-4
+    ), "rank 1 must attend its half of Bank B window tokens under dcp_window_split"
+
     got_out, got_lse = cp_mla.merge_attn_lse_pair(
         torch.from_numpy(np.asarray(o0).astype(np.float32)),
         torch.from_numpy(np.asarray(l0)),
@@ -896,7 +928,7 @@ def test_dual_bank_decode_dcp_window_split_matches_full_and_identical_mlir() -> 
         got_lse.numpy(),
         ref_out.numpy(),
         ref_lse.numpy(),
-        tag="dcp-window-split",
+        tag=f"dcp-window-split-topk{topk}-fast{int(use_fast_rows)}",
     )
 
     fn = jax.jit(
@@ -917,6 +949,7 @@ def test_dual_bank_decode_dcp_window_split_matches_full_and_identical_mlir() -> 
                 page_size=page_size,
                 window_size=W,
                 attention_kernel_batch_size=8,
+                use_fast_rows=use_fast_rows,
                 dcp_window_split=True,
             )
         )

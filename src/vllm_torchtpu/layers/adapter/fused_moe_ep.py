@@ -192,6 +192,7 @@ def _build_op(
     w2_scales_expert_second_minor=False,
     agq_min_local_tokens=1024,
     has_shared_partial=False,
+    routed_output_scale=1.0,
 ):
     """The op for this closure, built once per distinct closure and reused.
 
@@ -218,6 +219,7 @@ def _build_op(
         w2_scales_expert_second_minor,
         agq_min_local_tokens,
         has_shared_partial,
+        float(routed_output_scale),
     )
     cached = _OPS.get(key)
     if cached is not None:
@@ -275,6 +277,7 @@ def _build_op(
                 scale=routed_scaling_factor,
                 renormalize=renormalize,
                 shared_partial=bias_kw.get("shared_partial"),
+                routed_output_scale=routed_output_scale,
             )
         return fused_ep_moe_v2(
             x,
@@ -300,6 +303,7 @@ def _build_op(
             token_replica_groups=token_replica_groups,
             w1_scales_expert_second_minor=w1_scales_expert_second_minor,
             w2_scales_expert_second_minor=w2_scales_expert_second_minor,
+            routed_output_scale=routed_output_scale,
             **bias_kw,
             **routing_kw,
         )
@@ -1137,6 +1141,9 @@ def prebuild_fused_moe_ep(
         and token_replica_groups
         and all(len(group) > 1 for group in token_replica_groups)
     ):
+        runner_routed_scale = float(
+            getattr(layer, "_tpu_runner_routed_scaling_factor", 1.0)
+        )
         _SHARED_OPS[id(op)] = _build_op(
             mesh,
             topk,
@@ -1158,6 +1165,7 @@ def prebuild_fused_moe_ep(
             and _scales_expert_second_minor(w2_scale),
             agq_min_local_tokens=envs.MOE_FUSED_EP_V2_AGQ_MIN_LOCAL_TOKENS,
             has_shared_partial=True,
+            routed_output_scale=runner_routed_scale,
         )
     logger.info_once(
         "Fused EP MoE armed | hidden=%d inter=%d local_experts=%d ep=%d "

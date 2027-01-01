@@ -51,6 +51,9 @@ from vllm_torchtpu.distributed.dcp import (
 )
 from vllm_torchtpu.distributed.dcp_comm import cp_lse_ag_out_rs, weight_by_lse
 from vllm_torchtpu.distributed.pcp import get_pcp_group
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
 
 # Prebuilt DCP JAX ops (keyed outside torch.compile so Mesh / all_gather_object
 # never run inside a traced frame).
@@ -79,7 +82,8 @@ def prebuild_dcp_mla_ops(kv_lora_rank: int = 512) -> None:
     world = int(group.world_size)
     try:
         mesh = get_or_create_dcp_mesh(axis_name=DCP_AXIS_NAME)
-    except Exception:
+    except (RuntimeError, NotImplementedError) as exc:
+        logger.warning_once("DCP MLA prebuilt ops skipped: %s", exc)
         return
 
     q_key = (world, int(kv_lora_rank))
@@ -490,9 +494,9 @@ def merge_attn_lse_pair(
 
     Computes the exact combined output and log-sum-exp in float32, treating
     non-finite (``-inf``) LSE entries as zero weight (empty bank). Uses the
-    same bf16 hi/lo weight split as ``_merge_received_with_lse`` to preserve
-    precision when XLA lowers products. Two empty banks yield a zero output and
-    ``-inf`` LSE.
+    bf16 hi/lo weight split (as in ``_merge_received_with_lse``'s general
+    ``R > 2`` branch) to preserve precision when XLA lowers products. Two empty
+    banks yield a zero output and ``-inf`` LSE.
 
     Args:
       out_a, out_b: ``[T, H, V]`` normalized attention outputs.

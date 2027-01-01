@@ -287,6 +287,7 @@ def test_decode_buckets_and_nan_padding_mask(tokens_per_rank):
             scale=2.5,
             renormalize=True,
             shared_partial=sp_a,
+            routed_output_scale=1.5,
         )
     )
     compiled = fused_fn.lower(x_in, g_in, sp_arr).compile()
@@ -306,5 +307,100 @@ def test_decode_buckets_and_nan_padding_mask(tokens_per_rank):
         )
         se_sum[g0] = s
         se_sum[g1] = s
-    ref_fused = (full.astype(np.float32) + se_sum.astype(np.float32)).astype(full.dtype)
+    scaled_routed = (full.astype(np.float32) * 1.5).astype(full.dtype)
+    ref_fused = (scaled_routed.astype(np.float32) + se_sum.astype(np.float32)).astype(
+        full.dtype
+    )
     np.testing.assert_array_equal(got_fused.view(np.uint16), ref_fused.view(np.uint16))
+
+    # Generic fused_ep_moe_v2 shared_partial path + stage/shape guards.
+    from vllm_torchtpu.kernels.fused_moe.v2 import WeightFormat, fused_ep_moe_v2
+
+    v2_base = np.asarray(
+        fused_ep_moe_v2(
+            x_in,
+            w13,
+            w2,
+            s13,
+            s2,
+            g_in.astype(jnp.float32),
+            rank=rank,
+            topk=8,
+            renormalize=True,
+            mesh=mesh,
+            weight_format=WeightFormat.FP8,
+            act_fn="silu",
+            scoring_fn="sigmoid",
+            score_bias=bias,
+            routed_scaling_factor=2.5,
+            token_replica_groups=groups,
+        )
+    ).reshape(ep, tokens_per_rank, hidden)
+    v2_shared = np.asarray(
+        fused_ep_moe_v2(
+            x_in,
+            w13,
+            w2,
+            s13,
+            s2,
+            g_in.astype(jnp.float32),
+            rank=rank,
+            topk=8,
+            renormalize=True,
+            mesh=mesh,
+            weight_format=WeightFormat.FP8,
+            act_fn="silu",
+            scoring_fn="sigmoid",
+            score_bias=bias,
+            routed_scaling_factor=2.5,
+            token_replica_groups=groups,
+            shared_partial=sp_arr,
+            routed_output_scale=1.5,
+        )
+    ).reshape(ep, tokens_per_rank, hidden)
+    v2_scaled = (v2_base.astype(np.float32) * 1.5).astype(v2_base.dtype)
+    v2_ref = (v2_scaled.astype(np.float32) + se_sum.astype(np.float32)).astype(
+        v2_base.dtype
+    )
+    np.testing.assert_array_equal(v2_shared.view(np.uint16), v2_ref.view(np.uint16))
+
+    with pytest.raises(ValueError, match="stage='fused'"):
+        fused_ep_moe_v2(
+            x_in,
+            w13,
+            w2,
+            s13,
+            s2,
+            g_in.astype(jnp.float32),
+            rank=rank,
+            topk=8,
+            renormalize=True,
+            mesh=mesh,
+            weight_format=WeightFormat.FP8,
+            act_fn="silu",
+            scoring_fn="sigmoid",
+            score_bias=bias,
+            token_replica_groups=groups,
+            stage="route",
+            shared_partial=sp_arr,
+        )
+
+    with pytest.raises(ValueError, match="shared_partial must match x shape"):
+        fused_ep_moe_v2(
+            x_in,
+            w13,
+            w2,
+            s13,
+            s2,
+            g_in.astype(jnp.float32),
+            rank=rank,
+            topk=8,
+            renormalize=True,
+            mesh=mesh,
+            weight_format=WeightFormat.FP8,
+            act_fn="silu",
+            scoring_fn="sigmoid",
+            score_bias=bias,
+            token_replica_groups=groups,
+            shared_partial=sp_arr[:, : hidden // 2],
+        )

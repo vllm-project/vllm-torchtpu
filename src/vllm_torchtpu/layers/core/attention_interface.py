@@ -2583,7 +2583,7 @@ def sparse_mla_dual_bank_decode_from_gathered_kv(
             attention_kernel_batch_size=batch_size,
             use_fast_rows=use_fast_rows,
             zero_padding_rows=(dcp_size == 1),
-            dcp_window_split=(dcp_size == 2),
+            dcp_window_split=(dcp_size == 2 and envs.TPU_GLM_LOOP_DCP_WINDOW_SPLIT),
         )
 
     return jax.jit(

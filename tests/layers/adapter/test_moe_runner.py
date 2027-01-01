@@ -279,14 +279,20 @@ def test_can_fuse_shared_with_ep_admits_ep_mode_and_rejects_gated_shared():
     torch.nn.Module.__init__(runner)
     runner.routed_experts = SimpleNamespace(
         quant_method=quant_method,
-        w13_weight=torch.zeros(1),
-        w2_weight=torch.zeros(1),
-        w13_weight_scale_inv=torch.ones(1),
-        w2_weight_scale_inv=torch.ones(1),
+        w13_weight=torch.zeros(2, 8, 16),
+        w2_weight=torch.zeros(2, 8, 8),
+        w13_weight_scale_inv=torch.ones(2, 16),
+        w2_weight_scale_inv=torch.ones(2, 8),
+        _tpu_runner_routed_scaling_factor=2.5,
         _ensure_moe_quant_config_init=lambda: None,
     )
     runner._shared_experts = SimpleNamespace(_layer=mlp)
     runner.gate = None
+    runner._fse_fuse_gate = False
+    runner.shared_expert_gate = None
+    runner.routed_input_transform = None
+    runner.routed_output_transform = None
+    runner.routed_scaling_factor = 2.5
     runner.router = SimpleNamespace(prepare_monolithic_logits=lambda x: x)
     runner.moe_config = SimpleNamespace(
         tp_size=1,
@@ -304,7 +310,7 @@ def test_can_fuse_shared_with_ep_admits_ep_mode_and_rejects_gated_shared():
     )
     runner._maybe_add_zero_expert_output = lambda x: x
 
-    x = torch.ones(4, 8)
+    x = torch.ones(4, 8, dtype=torch.bfloat16)
     logits = torch.zeros(4, 4)
 
     with (
@@ -318,24 +324,37 @@ def test_can_fuse_shared_with_ep_admits_ep_mode_and_rejects_gated_shared():
             "vllm_torchtpu.layers.adapter.custom_ops.moe_runner.fused_moe_ep"
         ) as mock_ep,
     ):
-        mock_ep.side_effect = lambda *_a, shared_partial=None, **_kw: shared_partial
-        assert runner._can_fuse_shared_with_ep(x, None) is True
+        mock_ep.side_effect = (
+            lambda *_a, shared_partial=None, **_kw: 4.0 * 2.5 + shared_partial
+        )
+        assert runner._can_fuse_shared_with_ep(x) is True
         out = runner.forward(x, logits)
-        torch.testing.assert_close(out, x * 3.0)
+        torch.testing.assert_close(out, 4.0 * 2.5 + x * 3.0)
         assert mlp.calls == 1
         assert mock_ep.call_count == 1
-        assert mock_ep.call_args.kwargs["shared_partial"] is out
+        torch.testing.assert_close(mock_ep.call_args.kwargs["shared_partial"], x * 3.0)
+
+        # Reject when runner.routed_scaling_factor disagrees with baked op scale.
+        runner.routed_scaling_factor = 1.0
+        assert runner._can_fuse_shared_with_ep(x) is False
+        runner.routed_scaling_factor = 2.5
+
+        # Reject fp16 when routed_scaling_factor != 1.0.
+        assert runner._can_fuse_shared_with_ep(x.to(torch.float16)) is False
+
+        # Reject when hidden_states width disagrees with padded w13_weight.
+        assert runner._can_fuse_shared_with_ep(torch.ones(4, 6)) is False
 
         # Reject when shared expert has an expert_gate (post-AR sigmoid).
         mlp.expert_gate = SimpleNamespace(weight=torch.ones(1, 8))
-        assert runner._can_fuse_shared_with_ep(x, None) is False
+        assert runner._can_fuse_shared_with_ep(x) is False
         mlp.expert_gate = None
 
         # Reject when runner itself holds a shared_expert_gate.
         runner.shared_expert_gate = SimpleNamespace()
-        assert runner._can_fuse_shared_with_ep(x, None) is False
+        assert runner._can_fuse_shared_with_ep(x) is False
         runner.shared_expert_gate = None
 
         # Reject when down_proj already reduces its own output.
         mlp.down_proj.reduce_results = True
-        assert runner._can_fuse_shared_with_ep(x, None) is False
+        assert runner._can_fuse_shared_with_ep(x) is False

@@ -53,6 +53,12 @@ class Plan(NamedTuple):
         return self.steps_per_core * self.blocks_per_round * self.lanes_per_block
 
 
+# Maximum token batch size for which non-128-aligned SparseCore word rows
+# (e.g. unified 144-word KV rows) are minor-dim padded to 256 so TC T(8,128)
+# and SC T(8) match without inflating large prefill batches.
+_SMALL_BATCH_SC_COL_PAD_MAX_TOKENS = 128
+
+
 def split_plan(num_tokens: int, num_lanes: int, num_cores: int) -> Plan:
     """Choose the token -> subcore mapping for a step of ``num_tokens``."""
     assert num_tokens > 0, f"num_tokens must be positive (got {num_tokens})"
@@ -200,7 +206,7 @@ def scatter_rows(
         kv_cache_utils.align_to(row_width, kv_cache_utils.TILE_LANE_BYTES) - row_width
         if (
             not tc_tiled
-            and src.shape[0] <= 128
+            and src.shape[0] <= _SMALL_BATCH_SC_COL_PAD_MAX_TOKENS
             and row_width > kv_cache_utils.TILE_LANE_BYTES
             and row_width % kv_cache_utils.TILE_LANE_BYTES != 0
         )

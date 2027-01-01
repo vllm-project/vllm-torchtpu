@@ -24,6 +24,7 @@ from vllm.config import VllmConfig
 from vllm.model_executor.models.deepseek_mtp import DeepSeekMTP
 
 from vllm_torchtpu.layers.adapter.dp_vocab_parallel import configure_glm_loop_top_tokens
+from vllm_torchtpu.models.vllm.glm_loop.model import post_load_decode_optimizations
 
 
 @support_torch_compile(
@@ -111,10 +112,7 @@ class GlmLoopMTP(DeepSeekMTP):
         return super().load_weights(_filtered())
 
     def process_weights_after_loading(self) -> None:
-        from vllm_torchtpu.layers.adapter.cp_mla_attention import prebuild_dcp_mla_ops
-        from vllm_torchtpu.layers.adapter.ir_ops import precast_rms_norm_weights_to_fp32
-
-        precast_rms_norm_weights_to_fp32(self)
-        kv_lora_rank = getattr(self.config, "kv_lora_rank", 512)
-        if kv_lora_rank is not None:
-            prebuild_dcp_mla_ops(int(kv_lora_rank))
+        upstream = getattr(super(), "process_weights_after_loading", None)
+        if upstream is not None:
+            upstream()
+        post_load_decode_optimizations(self, self.config, precast_rms_norm=True)

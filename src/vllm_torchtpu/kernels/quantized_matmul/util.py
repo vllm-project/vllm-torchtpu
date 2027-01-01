@@ -319,21 +319,17 @@ def quantize_block(data, axis, target_dtype):
         keepdims=True,
     )
     dtype_max, dtype_min = get_max_min(target_dtype)
+    scale = abs_max / dtype_max
 
     if jnp.issubdtype(target_dtype, jnp.floating):
-        # Clamp scale with maximum(..., eps) in abs_max.dtype instead of
-        # where(scale == 0, 1.0, scale) so XLA avoids standalone
-        # compare_select_fusion launches on every dynamic FP8 linear while
-        # keeping scale in bf16/fp32 (preserving abs_reduce_fusion speed and
-        # bit-exact numerics) and keeping all-zero rows finite (0 / eps == 0).
-        eps_val = 1e-4 if abs_max.dtype == jnp.float16 else 1e-12
-        scale = jnp.maximum(
-            abs_max / jnp.asarray(dtype_max, dtype=abs_max.dtype),
-            jnp.asarray(eps_val, dtype=abs_max.dtype),
-        )
+        # Clamp scale with maximum(..., 1e-12) in scale.dtype (f32, because
+        # get_max_min returns np.float32) instead of where(scale == 0, 1.0,
+        # scale) so XLA avoids standalone compare_select_fusion launches while
+        # preserving bit-exact f32 quantization on all non-zero rows and finite
+        # zeros on all-zero rows (0 / 1e-12 == 0).
+        scale = jnp.maximum(scale, jnp.asarray(1e-12, dtype=scale.dtype))
         data_q = (data / scale).clip(dtype_min, dtype_max).astype(target_dtype)
     else:
-        scale = abs_max / dtype_max
         scale = jnp.where(scale == 0, 1.0, scale)
         data_q = jnp.round(data / scale).astype(target_dtype)
     return data_q, scale

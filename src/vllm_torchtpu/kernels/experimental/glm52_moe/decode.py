@@ -19,6 +19,7 @@ from jax.sharding import PartitionSpec as P
 
 from vllm_torchtpu.kernels.experimental.glm52_moe.kernel import (
     FusedMoEBlockConfig,
+    align_to,
     fused_ep_moe_v2,
 )
 from vllm_torchtpu.kernels.fused_moe.v2.layer import _relabel_expert_ids_to_mesh_order
@@ -64,6 +65,7 @@ def decode(
     renormalize,
     mesh_ep_ranks=None,
     shared_partial=None,
+    routed_output_scale=1.0,
 ):
     (axis,) = mesh.axis_names
     ep = mesh.shape[axis]
@@ -71,10 +73,10 @@ def decode(
         ep=ep, input_rows=x.shape[0] // ep, groups=groups
     )
     shard = P(axis)
-    # Pad topk weights/ids to 128 columns inside prepare() so XLA fuses the
-    # padding into prepare's output write instead of launching two standalone
-    # HBM pad kernels (pad.topk_weights_hbm / pad.topk_ids_hbm) per MoE layer.
-    padded_top_k = 128
+    # Pad topk weights/ids to a 128-lane multiple inside prepare() so XLA fuses
+    # the padding into prepare's output write instead of launching two
+    # standalone HBM pad kernels per MoE layer.
+    padded_top_k = align_to(8, 128)
 
     def _prepare_body(rows, gate, rank_buffer, correction):
         me = rank_buffer[0, 0]
@@ -156,7 +158,10 @@ def decode(
             check_vma=False,
         )
         def restore_with_shared(local, sl):
-            combined = local.reshape(layout.local_rows, x.shape[-1]) + sl
+            routed = local.reshape(layout.local_rows, x.shape[-1])
+            if routed_output_scale != 1.0:
+                routed = routed * jnp.asarray(routed_output_scale, dtype=routed.dtype)
+            combined = routed + sl.astype(routed.dtype)
             return layout.restore(combined, axis)
 
         return restore_with_shared(out, shared_local)
