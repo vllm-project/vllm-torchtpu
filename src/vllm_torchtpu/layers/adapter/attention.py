@@ -51,6 +51,7 @@ import vllm_torchtpu.kernels.experimental.batched_rpa.wrapper as rpa_batched_wra
 from vllm_torchtpu import envs, model_features
 from vllm_torchtpu.additional_config_flags import (
     DCP_COMM_PACKED_A2A_KEY,
+    DCP_GQA_RS_BF16_KEY,
     additional_config_bool,
 )
 from vllm_torchtpu.block_major_pool import (
@@ -1111,6 +1112,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
         # Whether kernels consume the merged block-major unified pool via
         # `kernel_view` and block tables remapped by `flat_kernel_ids`.
         self._bm_kernel = unified_block_major_enabled(vllm_config)
+        self.dcp_gqa_rs_bf16 = additional_config_bool(vllm_config, DCP_GQA_RS_BF16_KEY)
         self.dcp_comm_packed_a2a = additional_config_bool(
             vllm_config, DCP_COMM_PACKED_A2A_KEY
         )
@@ -1581,6 +1583,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             dcp_rank=self.dcp_rank,
             kv_layout=self.kv_layout,
             decode_query_size=self.decode_query_size,
+            gqa_rs_bf16=self.dcp_gqa_rs_bf16,
             dcp_comm_packed_a2a=self.dcp_comm_packed_a2a,
             packed_a2a_op=self.dcp_packed_a2a_op,
         )

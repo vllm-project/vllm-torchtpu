@@ -307,6 +307,66 @@ def test_packed_a2a_prebuild_cache_keying() -> None:
     _spawn_cpu_4dev("prebuild_keying")
 
 
+def _assert_fallback_forwarding(
+    monkeypatch,
+    out: torch.Tensor,
+    lse_t: torch.Tensor,
+    group: _FakeDcpGroup,
+    *,
+    prebuilt_op,
+    max_tokens: int,
+    alt_rs_dtype: torch.dtype,
+) -> None:
+    seen_out_dtypes: list[torch.dtype | None] = []
+    real_weight = dcp_comm.weight_by_lse
+
+    def _spy_weight(*args, **kwargs):
+        # _FakeDcpGroup.reduce_scatter creates temporary groups to recompute
+        # the reference sum; record only cp_lse_ag_out_rs's call on `group`.
+        if len(args) >= 3 and args[2] is group:
+            seen_out_dtypes.append(kwargs.get("out_dtype"))
+        return real_weight(*args, **kwargs)
+
+    monkeypatch.setattr(dcp_comm, "weight_by_lse", _spy_weight)
+    start_idx = len(group.rs_dtypes)
+    dcp_comm.cp_lse_packed_a2a(
+        out, lse_t, group, prebuilt_op=prebuilt_op, max_tokens=max_tokens
+    )
+    dcp_comm.cp_lse_packed_a2a(
+        out,
+        lse_t,
+        group,
+        prebuilt_op=prebuilt_op,
+        max_tokens=max_tokens,
+        rs_dtype=alt_rs_dtype,
+    )
+    dcp_comm.cp_lse_packed_a2a(
+        out,
+        lse_t,
+        group,
+        prebuilt_op=prebuilt_op,
+        max_tokens=max_tokens,
+        rs_dtype=out.dtype,
+        weight_in_out_dtype=False,
+    )
+    dcp_comm.cp_lse_packed_a2a(
+        out,
+        lse_t,
+        group,
+        prebuilt_op=prebuilt_op,
+        max_tokens=max_tokens,
+        rs_dtype=out.dtype,
+        weight_in_out_dtype=True,
+    )
+    assert group.rs_dtypes[start_idx:] == [
+        torch.float32,
+        alt_rs_dtype,
+        out.dtype,
+        out.dtype,
+    ]
+    assert seen_out_dtypes == [None, None, None, out.dtype]
+
+
 def test_packed_a2a_no_lazy_forward_registration(monkeypatch) -> None:
     from vllm_torchtpu.distributed import dcp
 
@@ -339,23 +399,26 @@ def test_packed_a2a_no_lazy_forward_registration(monkeypatch) -> None:
     assert out.shape == (8, 4, 256)
     assert lse.shape == (8, 4)
 
-    # Missing prebuilt_op falls back cleanly instead of registering lazily.
+    # Missing prebuilt_op falls back cleanly, defaulting to float32 and
+    # forwarding explicit rs_dtype and weight_in_out_dtype.
     g_fb = _FakeDcpGroup(
         2,
         0,
         [torch.zeros(4, 8, 256, dtype=torch.bfloat16)] * 2,
         [torch.zeros(4, 8)] * 2,
     )
-    dcp_comm.cp_lse_packed_a2a(
+    _assert_fallback_forwarding(
+        monkeypatch,
         torch.zeros(4, 8, 256, dtype=torch.bfloat16),
         torch.zeros(4, 8, dtype=torch.float32),
         g_fb,
         prebuilt_op=None,
+        max_tokens=512,
+        alt_rs_dtype=torch.float16,
     )
-    assert g_fb.rs_dtypes == [torch.float32]
 
 
-def test_packed_a2a_dynamic_token_branching_and_shape_variants() -> None:
+def test_packed_a2a_dynamic_token_branching_and_shape_variants(monkeypatch) -> None:
     captured_graphs: list[torch.fx.GraphModule] = []
 
     def _capture_backend(gm, _example_inputs):
@@ -438,9 +501,11 @@ def test_packed_a2a_dynamic_token_branching_and_shape_variants() -> None:
         assert shape_variants.unsupported_reason(large_env, 8192) is None
         assert shape_variants.unsupported_reason(large_env, 64) is not None
 
-    # 4. Eagerly, max_tokens still gates dispatch cleanly.
+    # 4. Eagerly, max_tokens still gates dispatch cleanly, defaulting to
+    #    float32 and forwarding explicit rs_dtype and weight_in_out_dtype.
     g_fb = _make_group()
-    dcp_comm.cp_lse_packed_a2a(
+    _assert_fallback_forwarding(
+        monkeypatch,
         torch.zeros(4, 8, 256, dtype=torch.bfloat16),
         torch.zeros(4, 8, dtype=torch.float32),
         g_fb,
@@ -448,18 +513,19 @@ def test_packed_a2a_dynamic_token_branching_and_shape_variants() -> None:
             AssertionError("should fallback")
         ),
         max_tokens=2,
+        alt_rs_dtype=torch.float16,
     )
-    assert g_fb.rs_dtypes == [torch.float32]
 
 
-def test_packed_a2a_unsupported_dtype_falls_back_to_ag_out_rs() -> None:
+def test_packed_a2a_unsupported_dtype_falls_back_to_ag_out_rs(monkeypatch) -> None:
     g_fb = _FakeDcpGroup(
         2,
         0,
         [torch.zeros(1, 8, 256, dtype=torch.float16)] * 2,
         [torch.zeros(1, 8, dtype=torch.float32)] * 2,
     )
-    dcp_comm.cp_lse_packed_a2a(
+    _assert_fallback_forwarding(
+        monkeypatch,
         torch.ones(4, 8, 256, dtype=torch.float16),
         torch.zeros(4, 8, dtype=torch.float32),
         g_fb,
@@ -467,8 +533,8 @@ def test_packed_a2a_unsupported_dtype_falls_back_to_ag_out_rs() -> None:
             AssertionError("should fallback")
         ),
         max_tokens=512,
+        alt_rs_dtype=torch.bfloat16,
     )
-    assert g_fb.rs_dtypes == [torch.float32]
 
 
 def _make_forward_with_dcp_harness(

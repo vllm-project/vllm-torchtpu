@@ -291,6 +291,7 @@ def forward_with_dcp(
         _batched_rpa_configs.KVLayout.HEAD_ALONG_SUBLANE
     ),
     decode_query_size: int = 1,
+    gqa_rs_bf16: bool = False,
     dcp_comm_packed_a2a: bool = False,
     packed_a2a_op: Any | None = None,
 ) -> torch.Tensor:
@@ -340,13 +341,24 @@ def forward_with_dcp(
 
     ctx_output, ctx_lse = cache_kernel(kv_cache, query_across_dcp, *shared_args)
 
+    rs_dtype = ctx_output.dtype if gqa_rs_bf16 else None
     if dcp_comm_packed_a2a and vllm_compilation_backends.model_tag == "backbone":
         ctx_output, ctx_lse = cp_lse_packed_a2a(
-            ctx_output, ctx_lse, dcp_group, prebuilt_op=packed_a2a_op
+            ctx_output,
+            ctx_lse,
+            dcp_group,
+            prebuilt_op=packed_a2a_op,
+            rs_dtype=rs_dtype,
+            weight_in_out_dtype=gqa_rs_bf16,
         )
     else:
         ctx_output, ctx_lse = cp_lse_ag_out_rs(
-            ctx_output, ctx_lse, dcp_group, return_lse=True
+            ctx_output,
+            ctx_lse,
+            dcp_group,
+            return_lse=True,
+            rs_dtype=rs_dtype,
+            weight_in_out_dtype=gqa_rs_bf16,
         )
 
     new_output, new_lse = new_kernel(kv_cache, query, *shared_args)
