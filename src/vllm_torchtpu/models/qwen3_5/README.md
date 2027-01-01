@@ -97,7 +97,10 @@ reach the copies.
   schedule flush trimmed to filled steps, after f65982e8d), and
   `batched_rpa/wrapper.py` lacks
   [#4793](https://github.com/vllm-project/vllm-torchtpu/pull/4793) (the v7x
-  tile cap for sliding windows of 512 and 1024; Qwen3.8 has none).
+  tile cap for sliding windows of 512 and 1024; Qwen3.8 has none) and
+  [#5347](https://github.com/vllm-project/vllm-torchtpu/pull/5347) (the VMEM
+  estimate counting K and V, aligned Q heads and the m/l/acc scratch at the
+  widths the kernel allocates).
 - **Fold back.** A change moves into the shared kernel, through a review by
   that kernel's owners, once it is gated by shape or keeps every value, and a
   same-rig A/B on a second model shows no slower step (each feature's

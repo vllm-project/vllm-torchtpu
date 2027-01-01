@@ -243,24 +243,39 @@ def test_swa_512_caps_decode_and_prefill_on_v7x_only():
 
 
 @pytest.mark.parametrize(
-    "num_q_heads,sliding_window,decode_bkv_sz,prefill_tile",
+    "num_q_heads,num_kv_heads,head_dim,sliding_window,dtype_kv,kv_layout,"
+    "decode_bkv_sz,prefill_tile",
     [
         # #5195: Gemma 4 E4B picked a 1792x1792 prefill tile that OOMs on v7x.
-        (1, None, 1280, 1280),
-        (1, 1024, 512, 1280),
-        # Two Q heads: the K+V and m/l/acc scratch terms both scale with heads.
-        (2, None, 1280, 1280),
+        (1, 1, 256, None, jnp.bfloat16, "SEQ_ALONG_LANE", 1280, 1280),
+        (1, 1, 256, 1024, jnp.bfloat16, "SEQ_ALONG_LANE", 512, 1280),
+        # Four Q heads: qk is priced over aligned Q heads.
+        (4, 1, 256, None, jnp.bfloat16, "SEQ_ALONG_LANE", 1280, 768),
+        (1, 1, 256, None, jnp.bfloat16, "HEAD_ALONG_SUBLANE", 1536, 1536),
+        # The acc scratch uses compute_kv_head_dim (48 here); the lane-aligned
+        # 128 would shrink prefill to 256.
+        (8, 8, 48, None, jnp.float8_e4m3fn, "SEQ_ALONG_LANE", 1280, 512),
+        # K+V at head_dim 32 is below the lane-aligned K-only count, which
+        # floors it; decode stays at the tile chosen before instead of 2816.
+        (16, 4, 32, None, jnp.bfloat16, "SEQ_ALONG_LANE", 2304, 512),
     ],
 )
-def test_vmem_accounting_avoids_gemma4_e4b_prefill_oom_tile(
-    num_q_heads, sliding_window, decode_bkv_sz, prefill_tile
+def test_vmem_accounting_picks_tiles_the_kernel_fits(
+    num_q_heads,
+    num_kv_heads,
+    head_dim,
+    sliding_window,
+    dtype_kv,
+    kv_layout,
+    decode_bkv_sz,
+    prefill_tile,
 ):
-    """On v7x, the Gemma 4 E4B shapes get tiles whose estimate counts K and V,
-    and the m/l/acc scratch, at the widths the kernel allocates (#5195)."""
+    """On v7x, the estimate counts K and V, and the m/l/acc scratch, at the
+    widths the kernel allocates (#5195), and no tile grows past main's."""
     model_cfg = configs.ModelConfigs(
         num_q_heads=num_q_heads,
-        num_kv_heads=1,
-        head_dim=256,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
         mask_value=-1e9,
         sliding_window=sliding_window,
     )
@@ -270,9 +285,9 @@ def test_vmem_accounting_avoids_gemma4_e4b_prefill_oom_tile(
         total_q_tokens=2048,
         num_page_indices=512,
         dtype_q=jnp.bfloat16,
-        dtype_kv=jnp.bfloat16,
+        dtype_kv=dtype_kv,
         dtype_out=jnp.bfloat16,
-        kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+        kv_layout=getattr(configs.KVLayout, kv_layout),
     )
     vmem_limit = 64 * 1024 * 1024
     with patch(

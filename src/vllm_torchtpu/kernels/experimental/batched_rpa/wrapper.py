@@ -273,8 +273,7 @@ def calculate_block_sizes(
     # RpaConfigs.compute_kv_head_dim.
     if serve_cfgs.kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
         compute_kv_head_dim = utils.align_to(
-            model_cfgs.head_dim,
-            num_sublanes * utils.get_dtype_packing(serve_cfgs.dtype_kv),
+            model_cfgs.head_dim, num_sublanes * packing_kv
         )
     else:
         compute_kv_head_dim = aligned_head_dim
@@ -318,9 +317,13 @@ def calculate_block_sizes(
         # Step 2: Calculate worst case memory usage during computation.
 
         # Calculate the size of loaded bq and bkv, K and V both, at the widths
-        # the kernel lays them out in VMEM.
+        # the kernel lays them out in VMEM. The K+V term is never below the
+        # lane-aligned K-only count, so no tile grows past the one chosen before.
         loaded_bq_size = bq_sz * aligned_num_q_heads * aligned_head_dim
-        loaded_bkv_size = bkv_sz * model_cfgs.num_kv_heads * 2 * aligned_kv_head_dim_val
+        loaded_bkv_size = bkv_sz * max(
+            model_cfgs.num_kv_heads * 2 * aligned_kv_head_dim_val,
+            model_cfgs.num_kv_heads * aligned_head_dim,
+        )
 
         # Calculate peak memory requirement of otuput - which is attention weight.
         # Priced over the whole bq_sz at out_bytes, which also covers the fp32
@@ -511,10 +514,6 @@ def calculate_block_sizes(
             max(bkv_stride, model_cfgs.sliding_window // 2),
             bkv_stride,
         )
-        # TODO(https://github.com/vllm-project/vllm-torchtpu/issues/5195):
-        # calculate_vmem_usage undercounts actual VMEM (~45.3 MiB estimated vs
-        # 67.87 MiB compiled for the Gemma 4 E4B (1792, 1792) prefill tile), so
-        # this cap only avoids that tile for sliding_window == 512.
         if model_cfgs.sliding_window == 512:
             prefill_max_bkv_sz = utils.align_to(model_cfgs.sliding_window, bkv_stride)
 
