@@ -156,6 +156,7 @@ if TYPE_CHECKING:
     TPU_SPARSE_MLA_NOPE_ROW_SPLIT: bool = True
     TPU_MOE_COLLECTION_CHUNK_SIZE: int = 0
     TPU_MOE_FP8_ALL_GATHER: bool = False
+    TPU_FP8_WIRE_ROW_CHUNKED_ALL_REDUCE: bool = False
     TPU_PCP_TOPOLOGY_AWARE_MESH: bool = True
     USE_RPA_PIPELINED_DMA_STAGING: bool = False
     USE_PIPELINED_DMA_STAGING: bool = False
@@ -1155,6 +1156,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # only takes effect on the grouped-matmul MoE path (the fused EP kernel
     # already carries fp8 on its own wire).
     "TPU_MOE_FP8_ALL_GATHER": env_bool("TPU_MOE_FP8_ALL_GATHER"),
+    # Reduce each row chunk of a row-chunked TP all-reduce
+    # (distributed/row_chunked_all_reduce.py: the mHC seams of large steps) as
+    # FP8 E5M2, one byte per element on the wire instead of two. Unscaled: the
+    # sums round to 2 mantissa bits and must stay below 57344.
+    "TPU_FP8_WIRE_ROW_CHUNKED_ALL_REDUCE": env_bool(
+        "TPU_FP8_WIRE_ROW_CHUNKED_ALL_REDUCE"
+    ),
     # 0 = the arithmetic device-order layout (the one every disaggregated
     # Raiden pair was verified with before #587; also the only option on a
     # torch_tpu older than 2026-08-13, which lacks the API).

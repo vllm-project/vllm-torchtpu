@@ -33,6 +33,12 @@ A chunk under the threshold would run on the TensorCore, so the chunk count
 follows the flag (:func:`row_chunks`): with tpu7x's default (64 MiB, from
 ``env_override``) an [8192, 4096] bf16 all-reduce stays whole; at 16 MiB it
 splits in 4.
+
+With ``TPU_FP8_WIRE_ROW_CHUNKED_ALL_REDUCE`` each chunk is cast to FP8 E5M2
+and reduced as such, one byte per element on the wire, so the chunk count is
+sized on that. E5M2 keeps bf16's exponent range down to 2**-16 (subnormal)
+and up to 57344, so the rows need no scale, and the cast fuses into the
+chunk's producer and consumer; the sums round to 2 mantissa bits.
 """
 
 from collections.abc import Callable
@@ -42,6 +48,7 @@ import jax
 import jax.numpy as jnp
 import torch
 
+import vllm_torchtpu.envs as envs
 from vllm_torchtpu.env_override import libtpu_flag_value
 
 SC_ALL_REDUCE_OFFLOAD_FLAG = (
@@ -66,10 +73,16 @@ def sc_all_reduce_offload_min_bytes() -> int | None:
     return int(value) if value else None
 
 
+def fp8_wire() -> bool:
+    """Whether :func:`all_reduce_rows_then` reduces its chunks as E5M2."""
+    return envs.TPU_FP8_WIRE_ROW_CHUNKED_ALL_REDUCE
+
+
 def row_chunks(rows: Any, row_bytes: int) -> int:
-    """How many row chunks an all-reduce of `rows` rows of `row_bytes` is
-    reduced in: the most, up to MAX_ROW_CHUNKS, that split the rows evenly and
-    each stay at the SparseCore offload threshold; 1 for none.
+    """How many row chunks an all-reduce of `rows` bf16 rows of `row_bytes`
+    is reduced in: the most, up to MAX_ROW_CHUNKS, that split the rows evenly
+    and each stay at the SparseCore offload threshold on the wire (half the
+    bytes with :func:`fp8_wire`); 1 for none.
 
     `rows` may be a traced token count: each comparison is then a guard on
     it, which the backbone warmup traces each side of
@@ -77,6 +90,8 @@ def row_chunks(rows: Any, row_bytes: int) -> int:
     threshold = sc_all_reduce_offload_min_bytes()
     if not threshold:
         return 1
+    if fp8_wire():
+        row_bytes //= 2
     n = MAX_ROW_CHUNKS
     while n > 1:
         if rows * row_bytes >= n * threshold and rows % (n * _ROW_ALIGN) == 0:
@@ -147,6 +162,10 @@ def all_reduce_rows_then(
     returns its token-major outputs and the next `carry` (a buffer the chunks
     fill in place, say). Returns the outputs concatenated over the chunks and
     the last carry.
+
+    With :func:`fp8_wire`, each chunk goes on the wire as E5M2: every value,
+    and every partial sum the reduction forms, must stay below 57344 in
+    magnitude, or it becomes infinite.
     """
     n = row_chunks(
         partial.shape[0], partial.size // partial.shape[0] * partial.dtype.itemsize
@@ -155,6 +174,8 @@ def all_reduce_rows_then(
         return consumer(0, 1, jax.lax.psum(partial, axis_name), *rows, carry)
     parts = jnp.split(partial, n)
     chunk_rows = list(zip(*(jnp.split(r, n) for r in rows)))
+    if fp8_wire():
+        parts = [p.astype(jnp.float8_e5m2) for p in parts]
     reduced = jax.lax.psum(parts[0], axis_name)
     outs: list[tuple[jax.Array, ...]] = []
     for k in range(n):
@@ -162,7 +183,9 @@ def all_reduce_rows_then(
             after = (reduced, *(outs[-1] if outs else ()), carry)
             operand, _ = jax.lax.optimization_barrier((parts[k + 1], after))
             next_reduced = jax.lax.psum(operand, axis_name)
-        out, carry = consumer(k, n, reduced, *chunk_rows[k], carry)
+        out, carry = consumer(
+            k, n, reduced.astype(partial.dtype), *chunk_rows[k], carry
+        )
         outs.append(out)
         if k + 1 < n:
             reduced = next_reduced

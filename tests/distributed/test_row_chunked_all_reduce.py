@@ -56,6 +56,23 @@ def test_row_chunks(monkeypatch, threshold, rows, chunks):
     assert rc.row_chunks(rows, 4096 * 2) == chunks
 
 
+@pytest.mark.parametrize(
+    "threshold, rows, chunks",
+    [
+        # One byte per element on the wire: each chunk needs twice the rows.
+        (16 << 20, 8192, 2),
+        (8 << 20, 8192, 4),
+        (8 << 20, 5120, 2),
+        (16 << 20, 5120, 1),
+        (16 << 20, 32, 1),
+    ],
+)
+def test_row_chunks_fp8_wire(monkeypatch, threshold, rows, chunks):
+    _set_threshold(monkeypatch, threshold)
+    monkeypatch.setenv("TPU_FP8_WIRE_ROW_CHUNKED_ALL_REDUCE", "1")
+    assert rc.row_chunks(rows, 4096 * 2) == chunks
+
+
 def test_row_chunks_split_rows_evenly(monkeypatch):
     _set_threshold(monkeypatch, 1)
     assert rc.row_chunks(4096, 2) == 8
@@ -122,6 +139,49 @@ def test_all_reduce_rows_then_matches_whole(monkeypatch, threshold):
         np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
     # The carry visits every chunk once (summed in another order).
     np.testing.assert_allclose(np.asarray(total), np.asarray(total_whole), rtol=1e-4)
+
+
+def _fp8_wire_run(monkeypatch, x):
+    """The first output of `_run(True, x, 0, 1)` with the FP8 wire, in 8 chunks."""
+    _set_threshold(monkeypatch, ROWS * ROW_BYTES // 16)
+    monkeypatch.setenv("TPU_FP8_WIRE_ROW_CHUNKED_ALL_REDUCE", "1")
+    ones = jnp.ones((ROWS, HIDDEN), jnp.float32)
+    zeros = jnp.zeros((ROWS, HIDDEN), jnp.float32)
+    return np.asarray(_run(True, jnp.asarray(x, jnp.bfloat16), zeros, ones)[0])
+
+
+def test_fp8_wire_all_reduce_holds_e5m2_values(monkeypatch):
+    # On one rank the reduction is the identity: what comes back is the
+    # rows' round trip through the wire, exact for values E5M2 holds (k * 2**e
+    # for k < 8) over its whole normal range, whatever the row.
+    rng = np.random.default_rng(0)
+    k = rng.integers(-7, 8, (ROWS, HIDDEN)).astype(np.float64)
+    exact = k * np.exp2(rng.integers(-14, 13, (ROWS, HIDDEN)))
+    np.testing.assert_array_equal(
+        _fp8_wire_run(monkeypatch, exact), exact.astype(np.float32)
+    )
+
+
+def test_fp8_wire_all_reduce_error(monkeypatch):
+    rng = np.random.default_rng(1)
+    x = rng.standard_normal((ROWS, HIDDEN)) * np.exp2(rng.integers(-8, 8, (ROWS, 1)))
+    ref = np.asarray(jnp.asarray(x, jnp.bfloat16), np.float64)
+    out = _fp8_wire_run(monkeypatch, x).astype(np.float64)
+    # Round to nearest with 2 mantissa bits: at most 1/8 of the value away,
+    # or half of the smallest subnormal step (2**-16) below the normal range.
+    assert (np.abs(out - ref) <= np.maximum(np.abs(ref) / 8, 2.0**-17)).all()
+
+
+def test_fp8_wire_all_reduce_range(monkeypatch):
+    # Past E5M2's largest value (57344) a value comes back infinite, not
+    # quietly wrong; below its smallest subnormal (2**-16) it comes back zero.
+    x = np.ones((ROWS, HIDDEN))
+    x[5, 7] = 1e5
+    x[6, 8] = 2.0**-18
+    out = _fp8_wire_run(monkeypatch, x)
+    assert np.isinf(out[5, 7])
+    assert out[6, 8] == 0
+    np.testing.assert_array_equal(np.delete(out, [5, 6], axis=0), 1.0)
 
 
 def test_all_reduce_rows_then_keeps_row_order(monkeypatch):
