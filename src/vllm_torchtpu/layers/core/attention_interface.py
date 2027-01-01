@@ -1451,6 +1451,11 @@ def sparse_mla_attention_dcp(
             "TurboQuant sparse_mla_attention_dcp requires matching tq_tables "
             "and narrow NoPE cache spec."
         )
+    if use_tq and rope_spec.tokens_per_row != 4:
+        raise NotImplementedError(
+            "TurboQuant sparse_mla_attention_dcp requires 4 tokens/row FP8 RoPE "
+            f"(128 B/token); got {rope_spec.tokens_per_row} tokens/row."
+        )
     # One cache_layout below governs both caches, so they must agree.
     if nope_spec.layout is not rope_spec.layout:
         raise ValueError(

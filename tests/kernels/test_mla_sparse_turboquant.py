@@ -638,7 +638,8 @@ def test_engine_args_create_engine_config_turboquant_sparse_mla(
     with pytest.raises(NotImplementedError, match="skip_layers"):
         bad_args.create_engine_config()
 
-    raiden_pd_env()
+    # The `raiden_pd_env` fixture already enables `TPU_RAIDEN_GLM_ADMISSION=1`.
+    _ = raiden_pd_env
     dcp_raiden_args = EngineArgs(
         model=model_dir,
         dtype="bfloat16",
