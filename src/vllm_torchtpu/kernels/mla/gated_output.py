@@ -45,6 +45,7 @@ f32 products fit its VMEM limit, and raises NotImplementedError otherwise.
 from __future__ import annotations
 
 import functools
+from collections.abc import Callable
 from typing import Any
 
 import jax
@@ -60,10 +61,8 @@ _NT = (((1,), (1,)), ((), ()))  # x [m, k] . w [n, k]
 # A tile's sublanes: `num_sublanes` of every chip in `pltpu.get_tpu_info`.
 _SUBLANES = 8
 # Rows `mla_gated_output_reduce_scatter_shard` computes together by default:
-# at 1,024 tokens on a v6e-8 (128 rows a ring step), two steps' rows split
-# into the gate and output halves ran the sliding-window layer's 8 heads in
-# 81 us against 99 for the kernel then the ring, where one step's rows took
-# 102 (the shorter blocks ran slower on the MXU).
+# two ring steps' rows at 1,024 tokens on 8 devices. One step's 128 rows make
+# matmul blocks too short for the MXU.
 _PRODUCTION_ROWS = 256
 
 
@@ -260,6 +259,15 @@ def mla_gated_output(
     )(attn, x, *weights)
 
 
+def _ring_group(n: int, group: int, fits: Callable[[int], bool]) -> int:
+    """The largest divisor of the ring's `n` devices, at most `group`, whose
+    ring steps' rows `fits`; 1 when none does."""
+    g = min(group, n)
+    while g > 1 and (n % g or not fits(g)):
+        g -= 1
+    return g
+
+
 def mla_gated_output_reduce_scatter_shard(
     attn: jax.Array,
     x: jax.Array,
@@ -296,8 +304,8 @@ def mla_gated_output_reduce_scatter_shard(
     block = num_tokens // (2 * n)
     if group is None:
         group = max(1, _PRODUCTION_ROWS // (2 * block))
-        while n % group:
-            group //= 2
+    elif group < 1 or n % group:
+        raise ValueError(f"group must divide the ring's {n} devices, got {group}")
     vmem_capacity = all_reduce.chip_vmem_bytes()
     _, work = _token_bytes(heads, latent, hidden, w_uv.shape[2])
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
@@ -328,8 +336,7 @@ def mla_gated_output_reduce_scatter_shard(
         return buffers + rows * (work - heads * w_uv.shape[2] * 2)
 
     # Fewer ring steps' rows at a time while they don't fit half the VMEM.
-    while group > 1 and need(group) > vmem_capacity // 2:
-        group //= 2
+    group = _ring_group(n, group, lambda g: need(g) <= vmem_capacity // 2)
     if need(group) > vmem_capacity // 2:
         raise NotImplementedError(
             f"mla_gated_output_reduce_scatter_shard: {num_tokens} tokens of "

@@ -49,14 +49,12 @@ from vllm_torchtpu.kernels.cost_estimate import estimate, nbytes
 from vllm_torchtpu.kernels.layer_stacks import pick_row, row_block_bytes, row_spec
 
 _NT = (((1,), (1,)), ((), ()))  # x [m, k] . w [n, k]
+# A tile's rows of 32-bit values, and its lanes.
+_SUBLANES, _LANES = 8, 128
 
 
 def _dot_nt(x: jax.Array, w: jax.Array) -> jax.Array:
     return lax.dot_general(x, w, _NT, preferred_element_type=jnp.float32)
-
-
-# A tile's rows of 32-bit values, and its lanes.
-_SUBLANES, _LANES = 8, 128
 
 
 def prologue_block(

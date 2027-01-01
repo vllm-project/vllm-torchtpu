@@ -59,7 +59,7 @@ def _reference(attn, x, w_uv, w_gate, w_o):
 @pytest.mark.parametrize(
     "num_tokens, heads",
     [
-        (8, 8),  # the fewest tokens
+        (8, 4),  # the fewest tokens
         (16, 8),  # decode, sliding-window layer heads
         (16, 4),  # decode, DSA layer heads
         (600, 4),  # a partial last token block
@@ -94,8 +94,8 @@ def test_mla_gated_output_matches_unfused_math(num_tokens, heads):
     assert np.mean(got == want) > 0.3, "too few bit-exact values"
 
 
-@pytest.mark.tpu_test
 def test_mla_gated_output_rejects_ragged_token_counts():
+    # `_check` raises before any chip query.
     args = (
         jnp.zeros((12, 4, LATENT), jnp.bfloat16),
         jnp.zeros((12, HIDDEN), jnp.bfloat16),
@@ -308,6 +308,7 @@ def test_mla_gated_output_halves_its_block_until_it_fits():
 
     assert block(8, 128) == 256
     assert block(4, 64) == 128
+    assert block(4, 48) == 64
 
 
 def test_all_reduced_output_rejects_steps_its_vmem_cannot_hold():
@@ -335,6 +336,23 @@ def test_reduce_scattered_output_rejects_unsplittable_and_oversized_steps():
             gated_output.mla_gated_output_reduce_scatter_shard(
                 *_shapes(4096, 8), **common
             )
+        with pytest.raises(ValueError, match="group must divide the ring's 8"):
+            gated_output.mla_gated_output_reduce_scatter_shard(
+                *_shapes(1024, 8), group=3, **common
+            )
+
+
+def test_ring_group_stays_a_divisor_of_the_ring():
+    """Fewer ring steps at a time keep dividing the ring: 5 devices that fit
+    2 steps take 1, 6 devices that fit 4 take 3."""
+
+    def fits_up_to(limit):
+        return lambda group: group <= limit
+
+    assert gated_output._ring_group(5, 5, fits_up_to(2)) == 1
+    assert gated_output._ring_group(6, 4, fits_up_to(4)) == 3
+    assert gated_output._ring_group(8, 4, fits_up_to(2)) == 2
+    assert gated_output._ring_group(8, 16, fits_up_to(8)) == 8
 
 
 @pytest.mark.timeout(900)

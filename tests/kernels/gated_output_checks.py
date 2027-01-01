@@ -66,6 +66,10 @@ def main() -> None:
         array(N * HIDDEN, width, scale=width**-0.5),
     )
     mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
+    parts = [np.split(np.asarray(a), N) for a in args]
+    total = sum(
+        np.asarray(_unfused(*(p[d] for p in parts)), np.float32) for d in range(N)
+    )
     for group in (None, 1, 4):
 
         def fused(*a, group=group):
@@ -86,10 +90,6 @@ def main() -> None:
         )
         height = TOKENS // (2 * N)
         got = np.asarray(run(*args), np.float32).reshape(N, 2 * height, HIDDEN)
-        parts = [np.split(np.asarray(a), N) for a in args]
-        total = sum(
-            np.asarray(_unfused(*(p[d] for p in parts)), np.float32) for d in range(N)
-        )
         for device in range(N):
             pos = RING.index(device)
             blocks = ((pos + 1) % N, N + (pos - 1) % N)

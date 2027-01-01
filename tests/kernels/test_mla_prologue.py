@@ -27,7 +27,7 @@ import pytest
 from jax.experimental.pallas import tpu as pltpu
 
 from tests.utils.cost_estimates import kernel_cost_estimates
-from tests.utils.interpret import v6e_device
+from tests.utils.interpret import v6e_device, v6e_mesh
 from vllm_torchtpu.kernels.mla import prologue
 
 HIDDEN, Q_LORA, LATENT, NOPE, ROPE = 3072, 1024, 512, 192, 64
@@ -121,7 +121,7 @@ def _weight_bytes(heads: int) -> int:
         (16, 8, 512),  # decode, sliding-window layer heads
         (16, 4, 512),  # decode, DSA layer heads
         (600, 4, 512),  # a partial last token block
-        (1024, 8, 512),  # two whole token blocks
+        (1024, 8, 512),  # two whole 512-token blocks (four where the block halves)
         # Every head on each rank: on a v6e the default block halves to the
         # 128 tokens that fit VMEM next to the 32 heads' weights. A v7x's
         # VMEM can't hold those weights.
@@ -176,13 +176,15 @@ def test_mla_prologue_takes_the_stacks_as_they_are():
         assert f"%arg{arg}" in operands.split(", "), (arg, operands)
 
 
-@pytest.mark.tpu_test
 def test_mla_prologue_estimates_its_matmuls_and_rotations():
+    """Lowered for a v6e on any host."""
     heads = 8
     args, _ = _inputs(16, heads)
-    got = kernel_cost_estimates(
-        lambda *args: prologue.mla_prologue(*args, eps=EPS), *args
-    )["mla_prologue"]
+    with v6e_device():
+        got = kernel_cost_estimates(
+            lambda *args: prologue.mla_prologue(*args, eps=EPS), *args, mesh=v6e_mesh()
+        )["mla_prologue"]
+        tile = pltpu.get_tpu_info().get_sublane_tiling(jnp.bfloat16)
     head_dim = NOPE + ROPE
     projections = HIDDEN * (LATENT + ROPE + Q_LORA) + Q_LORA * heads * head_dim
     # Plus the heads' absorption and a lane swap for k_pe and each head.
@@ -195,7 +197,6 @@ def test_mla_prologue_estimates_its_matmuls_and_rotations():
     # bf16 x, weights and outputs; the int32 indices and positions, the f32
     # frequency stack and one tile of each bf16 norm stack (the chip's
     # sublane tiling of rows).
-    tile = pltpu.get_tpu_info().get_sublane_tiling(jnp.bfloat16)
     assert got["bytes_accessed"] == (
         2 * (16 * HIDDEN + weights + outputs)
         + 4 * (3 + 16 + ROPE // 2 * LAYERS)

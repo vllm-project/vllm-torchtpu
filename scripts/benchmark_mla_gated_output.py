@@ -177,7 +177,7 @@ def main() -> None:
         stack = stacked_args(tokens, heads, seed=tokens + heads)
         got = [np.asarray(mapped(mesh, fn)(*stack), np.float32) for _, fn in arms[:2]]
         np.testing.assert_array_equal(got[0], got[1])
-        row = {"tokens": tokens, "heads": heads}
+        row = {"tokens": tokens, "heads": heads, "collective": "all-reduce"}
         for name, fn in arms:
             row[f"{name}_us"] = round(
                 per_call_us(mesh, fn, stack, tuple(args.lengths), args.reps), 2
