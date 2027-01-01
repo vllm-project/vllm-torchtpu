@@ -341,11 +341,24 @@ def test_decode_buckets_and_nan_padding_mask(tokens_per_rank):
         var = jnp.mean(summed.astype(jnp.float32) ** 2, axis=-1, keepdims=True)
         return (summed.astype(jnp.float32) * jax.lax.rsqrt(var + 1e-6)).astype(y.dtype)
 
-    res_arr = jax.device_put(
-        jnp.asarray(rng.standard_normal(x_in.shape), dtype=jnp.bfloat16), sh
-    )
+    res_np = rng.standard_normal(x_in.shape).astype(np.float32)
+    res_arr = jax.device_put(jnp.asarray(res_np, dtype=jnp.bfloat16), sh)
     norm_out = np.asarray(jax.jit(fused_with_norm)(x_in, g_in, sp_arr, res_arr))
+    res_bf16 = np.asarray(res_arr).reshape(ep, tokens_per_rank, hidden)
+    ref_sum = (ref_fused.astype(np.float32) + res_bf16.astype(np.float32)).astype(
+        ref_fused.dtype
+    )
+    ref_var = np.mean(ref_sum.astype(np.float32) ** 2, axis=-1, keepdims=True)
+    ref_norm = (ref_sum.astype(np.float32) / np.sqrt(ref_var + 1e-6)).astype(
+        ref_fused.dtype
+    )
     assert np.isfinite(norm_out).all()
+    np.testing.assert_allclose(
+        norm_out.reshape(ep, tokens_per_rank, hidden).astype(np.float32),
+        ref_norm.astype(np.float32),
+        rtol=2e-2,
+        atol=2e-2,
+    )
 
     with pytest.raises(NotImplementedError, match="TP2 token-replica pairs"):
         decode(

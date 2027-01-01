@@ -1192,7 +1192,7 @@ def test_pallas_dcp_q_gather_admission_accounts_for_tiled_vmem():
     info = SimpleNamespace(
         vmem_capacity_bytes=64 * 1024 * 1024,
         num_lanes=128,
-        get_sublane_tiling=lambda _dtype: 8,
+        get_sublane_tiling=lambda dtype: 32 // jnp.dtype(dtype).itemsize,
     )
 
     def _arr(shape, dtype=jnp.bfloat16):
@@ -1202,9 +1202,27 @@ def test_pallas_dcp_q_gather_admission_accounts_for_tiled_vmem():
     assert can_use_pallas_dcp_q_gather_w2(
         2, _arr((48, 32, 512)), _arr((48, 32, 64)), tpu_info=info
     )
-    # Untiled bytes are 15.3 MiB, but d_pe=64 pads to 128 lanes -> 17.0 MiB > 16 MiB.
+    # Lane padding: untiled 15.3 MiB, d_pe=64 pads to 128 lanes -> 17.0 MiB > 16 MiB.
     assert not can_use_pallas_dcp_q_gather_w2(
         2, _arr((104, 128, 512)), _arr((104, 128, 64)), tpu_info=info
+    )
+    # Sublane padding: untiled 15.23 MiB, but h_local=120 pads to 128 bf16 sublanes
+    # -> 16.25 MiB > 16 MiB.
+    assert not can_use_pallas_dcp_q_gather_w2(
+        2, _arr((104, 120, 512)), _arr((104, 120, 128)), tpu_info=info
+    )
+    # Distinct qp dtype: fp32 qp doubles itemsize (15.0 MiB bf16 -> 18.0 MiB > 16 MiB).
+    assert can_use_pallas_dcp_q_gather_w2(
+        2,
+        _arr((128, 96, 512), jnp.bfloat16),
+        _arr((128, 96, 128), jnp.bfloat16),
+        tpu_info=info,
+    )
+    assert not can_use_pallas_dcp_q_gather_w2(
+        2,
+        _arr((128, 96, 512), jnp.bfloat16),
+        _arr((128, 96, 128), jnp.float32),
+        tpu_info=info,
     )
     # Prefill T=160 > 128 and non-w2 world are rejected.
     assert not can_use_pallas_dcp_q_gather_w2(

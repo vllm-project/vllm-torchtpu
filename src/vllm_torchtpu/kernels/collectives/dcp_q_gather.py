@@ -68,12 +68,9 @@ def can_use_pallas_dcp_q_gather_w2(
     if tpu_info is None:
         from jax.experimental.pallas import tpu as pltpu
 
-        try:
-            tpu_info = pltpu.get_tpu_info()
-        except Exception:
-            return False
-    if tpu_info is None:
-        return False
+        tpu_info = pltpu.get_tpu_info()
+        if tpu_info is None:
+            raise RuntimeError("pltpu.get_tpu_info() returned None on TPU")
     budget = tpu_info.vmem_capacity_bytes // _VMEM_BUDGET_DIVISOR
     used = _tiled_vmem_bytes(qn.shape, qn.dtype, tpu_info) + _tiled_vmem_bytes(
         qp.shape, qp.dtype, tpu_info
