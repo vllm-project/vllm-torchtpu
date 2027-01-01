@@ -17,8 +17,10 @@ A model directory registers an adapter factory for its architectures; the
 runner asks for one in `load_model`. With no registration (the default) the
 selection returns None and the ordinary runner and cache paths are unchanged.
 
-`ModelHooks` holds the runner's generic hook points, each a no-op by default
-and named for where it runs, never for a model: `on_load`,
+`ModelHooks` holds the runner's generic hook points, each named for where it
+runs, never for a model, and each a no-op by default except
+`warmup_failure_is_fatal`, whose default stops the engine on a
+ShapeSpecializationError (see its docstring): `on_load`,
 `profile_in_warmup`, `before_capture`,
 `after_warmup`, `try_forward`, `on_kv_cache_config`,
 `warmup_failure_is_fatal`, `sample_verify_chunk`, `verify_logits`,
