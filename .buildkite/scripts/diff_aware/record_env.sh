@@ -50,8 +50,40 @@ fi
 
 diff_aware_upload_recordings() {
   if [ -n "${diff_aware_upload:-}" ]; then
+    _diff_aware_list_upload \
+      || echo "WARNING: could not list the diff-aware recordings to upload" >&2
     buildkite-agent artifact upload "$diff_aware_upload/**/*" \
       || echo "WARNING: could not upload the diff-aware recordings" >&2
+  fi
+}
+
+# Before each upload, list the files in the recording folder in a manifest of
+# their own, named by this job's retry: build_map.py reads a folder with no
+# manifest, one where a listed file never arrived, or one with recordings from
+# a retry that left no manifest, as an upload that stopped part-way. Every
+# upload (a retried job, a pod's SIGTERM trap) adds its own. Empty files other
+# than recordings (such as pytest.installed) are not listed: they hold no
+# record to lose, and an upload that skipped them must not read as incomplete.
+# An empty fn.*.txt is listed: it is a process the recorder failed in, and
+# losing it must not hide that. An empty folder gets no manifest, as it
+# uploads nothing.
+_diff_aware_list_upload() {
+  local dir="${FNREC_OUT:-}" names="" files=0 manifest f
+  [ -n "$dir" ] && [ -d "$dir" ] || return 0
+  for f in "$dir"/*; do
+    [ -f "$f" ] || continue
+    case "${f##*/}" in manifest.*) continue ;; esac
+    files=1
+    if [ ! -s "$f" ]; then
+      case "${f##*/}" in fn.*) ;; *) continue ;; esac
+    fi
+    names+="${f##*/}"$'\n'
+  done
+  [ "$files" = 1 ] || return 0
+  manifest="$dir/manifest.${BUILDKITE_RETRY_COUNT:-0}.${HOSTNAME:-host}.$$.$RANDOM$RANDOM.txt"
+  if ! { printf '%s' "$names" >"$manifest.tmp" && mv "$manifest.tmp" "$manifest"; }; then
+    rm -f "$manifest.tmp"
+    return 1
   fi
 }
 

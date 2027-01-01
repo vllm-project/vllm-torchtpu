@@ -35,6 +35,8 @@ import torch
 
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.layers.core.attention_metadata import stage_h2d_upload
+from vllm_torchtpu.runner.spec_seed_rows import expand_pool_split
+from vllm_torchtpu.spec_decode.utils import fit_rows
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
@@ -100,23 +102,16 @@ def _spec_boundary_pairs_impl(
     dst = torch.where(copy, dst, null)
     if split > 1:
         # A null pair fans out to (j, j) self-copies, which move nothing.
-        j = torch.arange(split, dtype=src.dtype, device=src.device)
-        src = (src.unsqueeze(2) * split + j).flatten(1)
-        dst = (dst.unsqueeze(2) * split + j).flatten(1)
+        src = expand_pool_split(src, split)
+        dst = expand_pool_split(dst, split)
     group_lists = tuple(
         [g for g, k in enumerate(group_sets) if k == key]
         for key in range(max(group_sets) + 1)
     )
-
-    def _pad_set(cat: torch.Tensor, target_len: int) -> torch.Tensor:
-        if cat.shape[0] < target_len:
-            return torch.nn.functional.pad(cat, (0, target_len - cat.shape[0]))
-        return cat
-
     return tuple(
         (
-            _pad_set(torch.cat([src[g] for g in groups]), target_len),
-            _pad_set(torch.cat([dst[g] for g in groups]), target_len),
+            fit_rows(torch.cat([src[g] for g in groups]), target_len),
+            fit_rows(torch.cat([dst[g] for g in groups]), target_len),
         )
         for groups, target_len in zip(group_lists, bucket_lens)
     )
