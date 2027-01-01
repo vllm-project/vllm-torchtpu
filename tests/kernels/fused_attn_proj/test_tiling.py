@@ -272,11 +272,43 @@ class ConfigAndUtilTest(absltest.TestCase):
             "  %copy-start.2 = (bf16[64,4096]{1,0:T(8,128)(2,1)}, "
             "bf16[64,4096]{1,0:T(8,128)}, u32[]) copy-start(%p0)"
         )
-        # Synchronous copy with only one shape printed: must not false-pass.
-        sync_copy = "  %copy.1 = bf16[64,4096]{1,0:T(8,128)} copy(%p0)"
+        # Synchronous copy with only one shape printed: needs `lines` to check
+        # the operand's layout, and must not false-pass without it.
+        src_same = "  %p0 = bf16[64,4096]{1,0:T(16,128)(2,1)} parameter(0)"
+        src_diff = "  %p1 = bf16[64,4096]{1,0:T(8,128)(2,1)} parameter(1)"
+        sync_prefetch = "  %copy.1 = bf16[64,4096]{1,0:T(16,128)(2,1)S(1)} copy(%p0)"
+        sync_relayout = "  %copy.2 = bf16[64,4096]{1,0:T(16,128)(2,1)} copy(%p1)"
+        lines = {"p0": src_same, "p1": src_diff}
         self.assertTrue(util.is_same_layout_copy(prefetch))
         self.assertFalse(util.is_same_layout_copy(relayout_async))
-        self.assertFalse(util.is_same_layout_copy(sync_copy))
+        self.assertFalse(util.is_same_layout_copy(sync_prefetch))
+        self.assertTrue(util.is_same_layout_copy(sync_prefetch, lines))
+        self.assertFalse(util.is_same_layout_copy(sync_relayout, lines))
+
+    def test_nodes_between_isolates_residual_path(self):
+        hlo = "\n".join(
+            [
+                "  %inputs_x = bf16[1024,2880]{1,0:T(16,128)(2,1)} parameter(0)",
+                "  %attn = bf16[1024,2880]{1,0:T(16,128)(2,1)} parameter(1)",
+                "  %copy.x0 = bf16[1024,2880]{1,0:T(8,128)(2,1)} copy(%inputs_x)",
+                "  %fused_qkv.1 = (bf16[1024,2880]{1,0:T(16,128)(2,1)})"
+                " custom-call(%copy.x0)",
+                "  %gte.1 = bf16[1024,2880]{1,0:T(16,128)(2,1)}"
+                " get-tuple-element(%fused_qkv.1), index=0",
+                "  %copy.attn = bf16[1024,2880]{1,0:T(16,128)(2,1)S(1)} copy(%attn)",
+                "  %add.res = bf16[1024,2880]{1,0:T(16,128)(2,1)}"
+                " add(%gte.1, %copy.attn)",
+                "  %mlp = bf16[1024,2880]{1,0:T(16,128)(2,1)} fusion(%add.res)",
+                "  %copy.x1 = bf16[1024,2880]{1,0:T(8,128)(2,1)} copy(%mlp)",
+                "  %copy.res = bf16[1024,2880]{1,0:T(8,128)(2,1)} copy(%add.res)",
+                "  %fused_qkv.2 = (bf16[1024,2880]{1,0:T(16,128)(2,1)})"
+                " custom-call(%copy.x1, %copy.res)",
+            ]
+        )
+        lines, users = util.hlo_graph(hlo)
+        between = util.nodes_between(lines, users, "fused_qkv.1", "copy.res")
+        self.assertEqual(between, {"gte.1", "add.res", "copy.res"})
+        self.assertFalse(util.is_same_layout_copy(lines["copy.res"], lines))
 
 
 if __name__ == "__main__":
