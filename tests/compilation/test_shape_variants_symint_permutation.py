@@ -420,10 +420,10 @@ def test_duplicate_identical_symint_sources_permute_cleanly():
 
 
 def test_duplicate_symint_source_count_mismatch_still_refuses():
-    old_sig = (("torch.int32", ("?",)), "SymInt", "SymInt")
-    old_srcs = (None, ("a", "root"), ("b", "root"))
-    new_sig = (("torch.int32", ("?",)), "SymInt", "SymInt")
-    new_srcs = (None, ("a", "root"), ("a", "root"))
+    old_sig = (("torch.int32", ("?",)), "SymInt", "SymInt", "SymInt")
+    old_srcs = (None, ("a", "root"), ("a", "root"), ("b", "root"))
+    new_sig = (("torch.int32", ("?",)), "SymInt", "SymInt", "SymInt")
+    new_srcs = (None, ("a", "root"), ("b", "root"), ("b", "root"))
     assert (
         shape_variants.symint_permutation((old_sig, old_srcs), (new_sig, new_srcs))
         is None

@@ -669,21 +669,33 @@ class Eagle3Proposer:
         lm-head and loop steps 1..K-1 -- as one program. Opt-in with
         ``VLLM_TPU_FUSED_DRAFT_LOOP=1``."""
         draft_model = self.draft_model
-        if (
-            draft_model is None
-            or not envs.VLLM_TPU_FUSED_DRAFT_LOOP
-            or self.speculative_config.method != "mtp"
-            or self._share_mtp_indices
-            or not self.advance_draft_positions
-            or getattr(draft_model, "draft_id_to_target_id", None) is not None
-        ):
-            return
-        draft_dims = getattr(draft_model, "_dynamic_arg_dims", None)
-        if draft_dims is None:
+        if draft_model is None or not envs.VLLM_TPU_FUSED_DRAFT_LOOP:
             return
         K = self.speculative_config.num_speculative_tokens
-        if K < 2:
+        draft_dims = getattr(draft_model, "_dynamic_arg_dims", None)
+        skip_reason: str | None = None
+        if self.speculative_config.method != "mtp":
+            skip_reason = f"method={self.speculative_config.method!r} != 'mtp'"
+        elif self._share_mtp_indices:
+            skip_reason = "IndexShare enabled"
+        elif not self.advance_draft_positions:
+            skip_reason = "draft positions do not advance (e.g. KV-sharing draft)"
+        elif getattr(draft_model, "draft_id_to_target_id", None) is not None:
+            skip_reason = "draft defines draft_id_to_target_id"
+        elif draft_dims is None:
+            skip_reason = "draft does not define _dynamic_arg_dims"
+        elif K < 2:
+            skip_reason = f"num_speculative_tokens={K} < 2"
+        elif self.runner._dp_lockstep_enabled():
+            skip_reason = "EP-DP lockstep enabled"
+        if skip_reason is not None:
+            logger.warning_once(
+                "VLLM_TPU_FUSED_DRAFT_LOOP=1 skipped (%s); falling back to "
+                "per-step draft loop.",
+                skip_reason,
+            )
             return
+        assert draft_dims is not None
         from vllm_torchtpu.spec_decode.mtp_fused_loop import (
             build_mtp_fused_loop,
             loop_compile_config,
@@ -743,7 +755,7 @@ class Eagle3Proposer:
         padded = np.zeros(kernel_num_reqs, dtype=np.int32)
         if num_rejected_np is not None:
             padded[: chunk.num_reqs] = num_rejected_np
-        return torch.from_numpy(padded).to(runner.device)
+        return stage_h2d_upload(runner, torch.from_numpy(padded))
 
     def _fused_loop_metadata(
         self,
@@ -798,8 +810,6 @@ class Eagle3Proposer:
         last_hidden: torch.Tensor,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
-        *,
-        keep_padding_mask: bool = False,
     ) -> torch.Tensor:
         """Run `_mtp_fused_loop` under step 1's metadata `md`; returns `[p, K]`
         int32 draft tokens."""
@@ -814,26 +824,6 @@ class Eagle3Proposer:
             md.base_seq_lens,
             md.num_rejected,
         )
-        effective_keep = keep_padding_mask and not getattr(
-            envs, "TPU_MTP_SHARDED_COLLECTIVES", False
-        )
-        build_mask = getattr(token_padding, "build_device_padding_mask", None)
-        is_padding = (
-            build_mask(
-                md.attn_metadata,
-                num_tokens,
-                state=self.runner._token_padding_state,
-            )
-            if effective_keep and build_mask is not None
-            else None
-        )
-        suspend_padding_ctx = (
-            contextlib.nullcontext()
-            if effective_keep
-            else getattr(
-                token_padding, "suspend_padding_mask", contextlib.nullcontext
-            )()
-        )
         with (
             set_model_tag("eagle_head"),
             set_forward_context(
@@ -841,82 +831,16 @@ class Eagle3Proposer:
                 self.draft_vllm_config,
                 num_tokens=num_tokens,
                 num_tokens_across_dp=self.runner._dp_num_tokens_across_dp(num_tokens),
-                is_padding=is_padding,
             ),
             set_vllm_model_wrapper_context(
                 mesh=self.runner.mesh, vllm_config=self._mtp_fused_loop_config
             ),
             self._draft_moe_ctx(),
-            suspend_padding_ctx,
         ):
             if not self._mtp_fused_loop_warm:
                 self._mtp_fused_loop(*args)
                 self._mtp_fused_loop_warm = True
             return self._mtp_fused_loop(*args)
-
-    def _run_mtp_fused_loop(
-        self,
-        chunk: DraftChunkInputs,
-        input_ids: torch.Tensor,
-        positions: torch.Tensor,
-        hidden_states: torch.Tensor,
-        num_rejected_np: np.ndarray | None,
-        num_rejected_dev: torch.Tensor | None,
-        loop_query_start_loc: torch.Tensor,
-        loop_request_distribution: torch.Tensor,
-    ) -> tuple[torch.Tensor, ...] | None:
-        """Legacy step-1 fused loop wrapper kept for external callers/tests."""
-        attn_metadata = self._build_draft_attn_metadata(
-            chunk=chunk,
-            step_idx=1,
-            seq_lens_delta=1,
-            num_rejected_np=num_rejected_np,
-            num_rejected_dev=num_rejected_dev,
-            loop_query_start_loc=loop_query_start_loc,
-            loop_request_distribution=loop_request_distribution,
-        )
-        seq_lens_set = {id(md.seq_lens): md.seq_lens for md in attn_metadata.values()}
-        if len(seq_lens_set) != 1:
-            return None
-        (seq_lens_raw,) = seq_lens_set.values()
-        seq_lens = cast(torch.Tensor, seq_lens_raw)
-        assert self._mtp_fused_loop is not None
-        self._draft_md_cache.pop(id(chunk), None)
-
-        num_tokens = input_ids.shape[0]
-        vllm_config = self._mtp_fused_loop_config or self.draft_vllm_config
-        moe_ctx = (
-            self._draft_moe_ctx()
-            if hasattr(self.runner, "num_tokens_paddings")
-            else contextlib.nullcontext()
-        )
-        suspend_padding_ctx = getattr(
-            token_padding, "suspend_padding_mask", contextlib.nullcontext
-        )()
-        self._mark_draft_padding(chunk, num_tokens, chunk.num_reqs)
-        with (
-            set_model_tag("eagle_head"),
-            set_forward_context(
-                attn_metadata,
-                self.draft_vllm_config,
-                num_tokens=num_tokens,
-                num_tokens_across_dp=self.runner._dp_num_tokens_across_dp(num_tokens),
-            ),
-            set_vllm_model_wrapper_context(
-                mesh=self.runner.mesh, vllm_config=vllm_config
-            ),
-            moe_ctx,
-            suspend_padding_ctx,
-        ):
-            if not self._mtp_fused_loop_warm:
-                seq_lens_step1 = seq_lens.clone()
-                self._mtp_fused_loop(input_ids, positions, hidden_states, seq_lens)
-                seq_lens.copy_(seq_lens_step1)
-                self._mtp_fused_loop_warm = True
-            return cast(
-                tuple[torch.Tensor, ...],
-                self._mtp_fused_loop(input_ids, positions, hidden_states, seq_lens),
-            )
 
     def _max_loop_bucket(self) -> int:
         """The largest loop bucket p `_loop_bucket` can return."""
@@ -1739,11 +1663,7 @@ class Eagle3Proposer:
                 every row real; the next target forward restores its own mask.
                 Returns whether loop padding is actively managed for this chunk.
                 """
-                if (
-                    self.speculative_config.method != "mtp"
-                    or self._draft_kv_shared
-                    or getattr(envs, "TPU_MTP_SHARDED_COLLECTIVES", False)
-                ):
+                if self.speculative_config.method != "mtp" or self._draft_kv_shared:
                     return False
                 p = padded_nr_per_chunk[ci]
                 rows = (
@@ -1788,7 +1708,6 @@ class Eagle3Proposer:
 
             if use_fused_loop:
                 for ci, chunk in enumerate(chunks):
-                    has_loop_padding = mark_loop_padding(ci)
                     md = self._fused_loop_metadata(
                         chunk,
                         num_rejected_np=rejected_np_per_chunk[ci],
@@ -1796,13 +1715,13 @@ class Eagle3Proposer:
                         loop_query_start_loc=loop_qsl_per_chunk[ci],
                         loop_request_distribution=loop_reqdist_per_chunk[ci],
                     )
+                    mark_loop_padding(ci)
                     if md is not None:
                         fused_tokens_per_chunk[ci] = self._call_mtp_fused_loop(
                             md,
                             last_hidden_carry_per_chunk[ci],
                             loop_positions[ci],
                             loop_hidden[ci],
-                            keep_padding_mask=has_loop_padding,
                         )
                         continue
                     with set_model_tag("eagle_head"):
@@ -2419,9 +2338,7 @@ class Eagle3Proposer:
             loop_query_start_loc=loop_query_start_loc,
             loop_request_distribution=loop_request_distribution,
         )
-        sharded_mtp = bool(getattr(envs, "TPU_MTP_SHARDED_COLLECTIVES", False))
-        effective_keep_padding = keep_padding_mask and not sharded_mtp
-        if not effective_keep_padding and not sharded_mtp:
+        if not keep_padding_mask:
             self._mark_draft_padding(chunk, input_ids.shape[0], num_valid_tokens)
         return self._run_draft_model(
             input_ids=input_ids,
@@ -2429,7 +2346,6 @@ class Eagle3Proposer:
             target_hidden_states=target_hidden_states,
             step_idx=step_idx,
             attn_metadata=attn_metadata,
-            keep_padding_mask=effective_keep_padding,
         )
 
     def _run_draft_model(
@@ -2439,7 +2355,6 @@ class Eagle3Proposer:
         target_hidden_states: torch.Tensor,
         step_idx: int,
         attn_metadata: dict,
-        keep_padding_mask: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run draft step `step_idx`'s program under `attn_metadata`; returns
         `(last_hidden, hidden)`."""
@@ -2454,14 +2369,6 @@ class Eagle3Proposer:
             kwargs["spec_step_idx"] = step_idx
 
         model = self._draft_model_for_step(step_idx)
-        suspend_padding_ctx = (
-            contextlib.nullcontext()
-            if keep_padding_mask
-            and not getattr(envs, "TPU_MTP_SHARDED_COLLECTIVES", False)
-            else getattr(
-                token_padding, "suspend_padding_mask", contextlib.nullcontext
-            )()
-        )
         with (
             set_model_tag("eagle_head"),
             set_forward_context(
@@ -2474,7 +2381,6 @@ class Eagle3Proposer:
                 mesh=self.runner.mesh, vllm_config=self.draft_vllm_config
             ),
             self._draft_moe_ctx(),
-            suspend_padding_ctx,
         ):
             if model is self._mtp_loop_model and not self._mtp_loop_model_warm:
                 # This call traces and compiles the loop-step program. Like
@@ -2560,6 +2466,7 @@ class Eagle3Proposer:
             self._mtp_fused_loop is None
             or runner._mtp_prefill_only
             or runner.pcp_manager is not None
+            or runner._dp_lockstep_enabled()
         ):
             return
         assert self._mtp_fused_loop_config is not None
@@ -2597,11 +2504,6 @@ class Eagle3Proposer:
                 last_hidden,
                 positions,
                 hidden,
-                keep_padding_mask=(
-                    self.speculative_config.method == "mtp"
-                    and not self._draft_kv_shared
-                    and not getattr(envs, "TPU_MTP_SHARDED_COLLECTIVES", False)
-                ),
             )
             synchronize_tensors(out)
 
@@ -2643,7 +2545,15 @@ class Eagle3Proposer:
         """Width of draft step 0's target hidden input and of the loop carry."""
         assert self.draft_model is not None
         width = getattr(self.draft_model, "target_hidden_size", None)
-        return int(width) if width is not None else self._draft_hidden_size()
+        if width is not None:
+            return int(width)
+        hc_count = getattr(self.draft_model, "hc_count", None)
+        if hc_count is None:
+            hc_count = getattr(self.draft_model.config, "hc_count", None)
+        hidden_size = self._draft_hidden_size()
+        if isinstance(hc_count, int) and hc_count > 1:
+            return hidden_size * hc_count
+        return hidden_size
 
     def _draft_uses_aux_hidden_state(self) -> bool:
         """Whether this draft checkpoint feeds combine_hidden_states the
