@@ -41,6 +41,7 @@ from vllm_torchtpu.layers.adapter.sample.candidate_sampling import (
 from vllm_torchtpu.layers.adapter.sample.distributed_sampling import (
     CANDIDATES_PER_SHARD,
     MAX_DISTRIBUTED_TOPK,
+    get_suppress_token_ids,
 )
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
     candidate_rejection_output,
@@ -160,7 +161,9 @@ def resolve(runner: TPUModelRunner) -> CandidateHead | None:
         # Global sizes, so every rank refuses alike. vLLM clamps the shards
         # past the vocabulary to empty ones, which `verify_gathered`'s
         # tp_size blocks of `width` columns do not allow.
-        if not isinstance(getattr(head, "org_vocab_end_index", None), torch.Tensor):
+        if get_suppress_token_ids(owner):
+            reason = "static suppress_tokens are not supported in candidate verify"
+        elif not isinstance(getattr(head, "org_vocab_end_index", None), torch.Tensor):
             reason = "lm_head shard bounds are not registered as buffers"
         elif head.org_vocab_size <= (head.tp_size - 1) * width:
             reason = (

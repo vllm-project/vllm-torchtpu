@@ -15,11 +15,12 @@
 
 With ``TPU_GREEDY_TOP_TOKENS``, a step whose requests are all greedy, ask for
 no logprobs and carry no grammar takes vLLM's
-``LogitsProcessor.get_top_tokens``: each rank argmaxes its slice of the LM
-head and only the (value, index) pairs are exchanged, so the full logits are
-never gathered. Ties resolve to the lowest token id, the same as
-``torch.argmax`` over the full logits: the local max keeps the first index of
-its slice and the cross-rank argmax keeps the first rank, which owns the
+``LogitsProcessor.get_top_tokens`` (or ``distributed_sampling.greedy_tokens``
+when the model masks static ``_suppress_token_ids``): each rank argmaxes its
+slice of the LM head and only the (value, index) pairs are exchanged, so the
+full logits are never gathered. Ties resolve to the lowest token id, the same
+as ``torch.argmax`` over the full logits: the local max keeps the first index
+of its slice and the cross-rank argmax keeps the first rank, which owns the
 lower ids.
 """
 

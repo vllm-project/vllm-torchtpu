@@ -702,6 +702,16 @@ def test_find_passthrough_admits_suppress_tokens_without_leaking_cache():
     assert distributed_sampling_ops.get_suppress_token_ids(owner) == (0, 31, 32, 63)
     assert not hasattr(model, "_suppress_token_ids_cache")
 
+    # Also restore an existing cache dict unchanged when present before load.
+    sentinel_key = torch.device("meta")
+    sentinel_val = torch.tensor([1])
+    existing_cache = {sentinel_key: sentinel_val}
+    model._suppress_token_ids_cache = existing_cache
+    resolved2, reason2 = greedy_top_tokens.find_passthrough_head_owner(model)
+    assert resolved2 is owner and reason2 is None
+    assert model._suppress_token_ids_cache is existing_cache
+    assert list(existing_cache.keys()) == [sentinel_key]
+
 
 @pytest.mark.parametrize(
     "bad_suppress",
@@ -782,6 +792,57 @@ def test_find_passthrough_admits_lora_head_with_suppress_tokens_without_buffers(
 
     assert resolved is owner and reason is None
     assert distributed_sampling_ops.get_suppress_token_ids(owner) == (0, 5)
+
+
+def test_top_tokens_with_suppress_tokens_masks_tail_past_org_vocab_size():
+    """Cut-tail columns >= processor.org_vocab_size must be masked out."""
+    vocab, cut_vocab = 32, 28
+    weight = torch.zeros(vocab, 2, dtype=torch.float32)
+    weight[5, 0] = 10.0  # best valid token in [0, cut_vocab)
+    weight[vocab - 1, 0] = 100.0  # huge logit in cut tail [cut_vocab, vocab)
+    head = _shards(weight, tp_size=1)[0]
+    owner = _Owner(head, vocab_size=cut_vocab)
+    setattr(owner, distributed_sampling_ops.SUPPRESS_TOKEN_IDS_ATTR, (0,))
+
+    hidden_states = torch.tensor([[1.0, 0.0]], dtype=torch.float32)
+    got = greedy_top_tokens.top_tokens(owner, hidden_states)
+    assert got.tolist() == [[5]]
+
+
+def test_candidate_sampling_resolve_refuses_suppress_tokens(monkeypatch):
+    """candidate_sampling.resolve refuses models with static suppress_tokens."""
+    from vllm_torchtpu.runner import candidate_sampling
+
+    head = _shards(torch.zeros(64, 4, dtype=torch.bfloat16), 2)[0]
+    head.num_embeddings = 64
+    head.org_vocab_size = 64
+    head.num_embeddings_per_partition = 32
+    head.register_buffer("org_vocab_end_index", torch.tensor(32, dtype=torch.int32))
+    owner = _Owner(head, vocab_size=64)
+    model = _SuppressTokensWrapper(owner, [0, 5])
+    runner = SimpleNamespace(
+        model=model,
+        drafter=None,
+        parallel_config=SimpleNamespace(
+            world_size=2,
+            tensor_parallel_size=2,
+            decode_context_parallel_size=1,
+            data_parallel_size=1,
+        ),
+        model_config=SimpleNamespace(dtype=torch.bfloat16),
+    )
+    warnings: list[str] = []
+    monkeypatch.setattr(candidate_sampling, "sampling_drafter", lambda _d: None)
+    monkeypatch.setattr(candidate_sampling, "model_hooks", lambda _r: None)
+    monkeypatch.setattr(candidate_sampling, "hooks_own_verify", lambda _h: False)
+    monkeypatch.setattr(
+        candidate_sampling.logger,
+        "warning_once",
+        lambda msg, *args: warnings.append(msg % args),
+    )
+
+    assert candidate_sampling.resolve(runner) is None
+    assert any("static suppress_tokens" in w for w in warnings), warnings
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
