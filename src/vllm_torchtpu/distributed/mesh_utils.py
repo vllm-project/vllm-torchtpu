@@ -184,9 +184,10 @@ def get_stage_mesh(
     """
     from torch.tpu.pallas import get_pallas_mesh
 
-    # TODO: torch_tpu releases refuse a mesh smaller than the world
-    # here, and pp_validation turns such stages away; make the stage group
-    # standalone once the pinned torch_tpu has google-pytorch/torch_tpu#4387.
+    # TODO: torch_tpu 0.2.0 and 0.2.2 refuse a mesh smaller than the world
+    # here, and pp_validation turns such stages away on them; make the stage
+    # group standalone once the pinned torch_tpu has
+    # google-pytorch/torch_tpu#4387.
     mesh = get_pallas_mesh(
         axis_names=axis_names,
         mesh_shape=mesh_shape,

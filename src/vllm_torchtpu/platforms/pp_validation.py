@@ -23,10 +23,13 @@ from vllm_torchtpu.distributed.kv_transfer.connector_names import (
 
 
 def _serves_stages_of_several_devices() -> bool:
-    """Whether pipeline stages of several devices are served. torch_tpu builds
-    a Pallas mesh over a stage's process group, but no TPU test serves such a
-    stage yet."""
-    return False
+    """Whether pipeline stages of several devices are served: the installed
+    torch_tpu builds a Pallas mesh over a stage's process group. Its 0.2.0 and
+    0.2.2 releases accept world-size meshes only
+    (``_validate_pallas_mesh_world_size``); 0.3.0 dropped that check."""
+    from torch_tpu._internal.pallas import pallas
+
+    return not hasattr(pallas, "_validate_pallas_mesh_world_size")
 
 
 # The `layer_types` spellings vLLM counts as full-attention layers
@@ -174,23 +177,30 @@ def validate_pipeline_parallel_config(vllm_config: Any) -> None:
         unsupported = "tensor parallelism inside a stage"
         remedy = " Use --tensor-parallel-size 1."
     elif (
-        parallel_config.prefill_context_parallel_size > 1
-        or (
-            parallel_config.data_parallel_size > 1
-            and parallel_config.enable_expert_parallel
+        parallel_config.data_parallel_size > 1
+        and parallel_config.enable_expert_parallel
+    ):
+        # TODO: Admit these stages once a TPU integration test serves
+        # PP x DP-EP.
+        unsupported = (
+            "pipeline stages of several devices for expert parallelism across "
+            "data-parallel ranks"
         )
-    ) and not _serves_stages_of_several_devices():
+        remedy = " Use expert parallelism only with --data-parallel-size 1."
+    elif (
+        parallel_config.prefill_context_parallel_size > 1
+        and not _serves_stages_of_several_devices()
+    ):
         # A stage of several devices builds its meshes, and the hand-off its
         # per-column mesh, over a group smaller than the world.
-        # TODO: Admit these stages once a TPU integration test serves
-        # PP x PCP prefill (and PP x DP-EP for the expert-parallel case).
+        # TODO: Add the TPU integration test that serves PP x PCP prefill.
         unsupported = (
-            "pipeline stages of several devices (context parallelism, or expert "
-            "parallelism across data-parallel ranks)"
+            "pipeline stages of several devices (context parallelism) with this "
+            "torch_tpu"
         )
         remedy = (
-            " Use --prefill-context-parallel-size 1, and expert parallelism"
-            " only with --data-parallel-size 1."
+            " They need a torch_tpu that builds Pallas meshes over a stage's"
+            " process group (0.3.0 or later), or --prefill-context-parallel-size 1."
         )
     elif (
         parallel_config.prefill_context_parallel_size > 1

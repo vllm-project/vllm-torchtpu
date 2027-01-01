@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import sys
+import types
 from types import SimpleNamespace
 
 import pytest
@@ -210,23 +212,43 @@ def test_rejects_tensor_parallel_stages():
 
 @pytest.fixture
 def stage_meshes(monkeypatch):
-    """Stages of several devices served (once a TPU test covers them)."""
+    """A torch_tpu that builds Pallas meshes over a stage's process group."""
     monkeypatch.setattr(
         pp_validation, "_serves_stages_of_several_devices", lambda: True
     )
+
+
+@pytest.fixture
+def world_meshes_only(monkeypatch):
+    """A torch_tpu that accepts world-size Pallas meshes only."""
+    monkeypatch.setattr(
+        pp_validation, "_serves_stages_of_several_devices", lambda: False
+    )
+
+
+def test_stages_of_several_devices_follow_the_torch_tpu_mesh_check(monkeypatch):
+    package = types.ModuleType("torch_tpu._internal.pallas")
+    pallas = types.ModuleType("torch_tpu._internal.pallas.pallas")
+    package.pallas = pallas
+    monkeypatch.setitem(sys.modules, "torch_tpu._internal.pallas", package)
+    assert pp_validation._serves_stages_of_several_devices()
+
+    pallas._validate_pallas_mesh_world_size = lambda *args: None
+    assert not pp_validation._serves_stages_of_several_devices()
 
 
 def test_accepts_context_parallel_stages(stage_meshes):
     validate_pipeline_parallel_config(_config(pp=4, pcp=2))
 
 
-def test_rejects_context_parallel_stages_until_served():
+def test_rejects_context_parallel_stages_with_world_meshes_only(world_meshes_only):
     with pytest.raises(NotImplementedError, match="stages of several devices"):
         validate_pipeline_parallel_config(_config(pp=4, pcp=2, kv_transfer=RAIDEN))
 
 
-def test_rejects_expert_parallel_stages_until_served():
-    with pytest.raises(NotImplementedError, match="stages of several devices"):
+def test_rejects_expert_parallel_stages_even_with_stage_meshes(stage_meshes):
+    """PP x DP-EP stays refused until a TPU test serves it."""
+    with pytest.raises(NotImplementedError, match="data-parallel-size 1"):
         validate_pipeline_parallel_config(_config(pp=4, dp=2, ep=True))
 
 

@@ -176,9 +176,9 @@ def raiden_qwen35_admission_topology(
         # PP x PCP prefill: every stage-local PCP rank is a source unit
         # (TPU_RAIDEN_TRANSFER_PARALLELISM = PP * PCP) lowering its own
         # tokens and GDN heads of its stage's layers.
-        # TODO: reachable once pp_validation admits context-parallel
-        # stages, i.e. once the pinned torch_tpu builds a stage group's meshes
-        # (google-pytorch/torch_tpu#4387, for a group made standalone).
+        # Reachable where pp_validation admits context-parallel stages,
+        # i.e. where the installed torch_tpu builds a stage group's meshes
+        # (0.3.0 or later, pp_validation._serves_stages_of_several_devices).
         dcp_size = int(parallel_config.decode_context_parallel_size or 1)
         if (
             use_seq_on_lane
