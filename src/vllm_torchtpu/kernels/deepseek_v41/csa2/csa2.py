@@ -785,10 +785,16 @@ def _csa2_kernel_impl(
         def _(*, i=i):
             start(i, i)
 
-    start_padding()
+    # A decode-sized call's few padding rows are zeroed once tile 0's inputs
+    # are in, so their writes do not delay those reads.
+    late_padding = tokens <= 64
+    if not late_padding:
+        start_padding()
 
     for copy in (*early_copies(0, 0), *swa_copies(0, 0)):
         copy.wait()
+    if late_padding:
+        start_padding()
     prepare(0, 0, 0)
 
     if kv_out_hbm is not None:
