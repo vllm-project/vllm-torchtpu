@@ -6024,7 +6024,10 @@ def test_spec_warmup_failure_is_not_fatal_by_default():
     assert ModelHooks().warmup_failure_is_fatal(object(), RuntimeError()) is False
 
 
-@pytest.mark.parametrize("error", ["direct", "raised_from", "other"])
+@pytest.mark.parametrize(
+    "error",
+    ["direct", "raised_from", "in_except", "from_none", "two_deep", "other"],
+)
 @pytest.mark.parametrize("warmup", ["one_request", "batch"])
 def test_a_bucket_the_warmup_cannot_compile_stops_the_engine(warmup, error):
     """With the default hooks, a ShapeSpecializationError in a synthetic
@@ -6032,7 +6035,12 @@ def test_a_bucket_the_warmup_cannot_compile_stops_the_engine(warmup, error):
     bucket), or an error raised from one, is re-raised at startup, on a
     first attempt too: a retry cannot pass, and serving would fail at the
     first step that reaches the bucket. Any other failure is still logged
-    and skipped. The synthetic requests are torn down either way."""
+    and skipped. The synthetic requests are torn down either way.
+
+    "Raised from one" covers each way a wrapper can carry the error:
+    `raise ... from` sets `__cause__` (raised_from); a wrapper raised
+    inside `except`, without `from` (in_except) or with `from None`
+    (from_none), has only `__context__`; and two_deep wraps a wrapper."""
     from vllm_torchtpu.compilation import shape_variants
 
     message = "Token bucket 320 cannot be served by the FX graph"
@@ -6047,6 +6055,21 @@ def test_a_bucket_the_warmup_cannot_compile_stops_the_engine(warmup, error):
         cause = shape_variants.ShapeSpecializationError(message)
         if error == "raised_from":
             raise RuntimeError("the draft's compile failed") from cause
+        if error == "in_except":
+            try:
+                raise cause
+            except shape_variants.ShapeSpecializationError:
+                raise RuntimeError("the draft's compile failed")  # noqa: B904
+        if error == "from_none":
+            try:
+                raise cause
+            except shape_variants.ShapeSpecializationError:
+                raise RuntimeError("the draft's compile failed") from None
+        if error == "two_deep":
+            try:
+                raise RuntimeError("the draft's compile failed") from cause
+            except RuntimeError:
+                raise RuntimeError("the warmup step failed")  # noqa: B904
         raise cause
 
     runner = SimpleNamespace(
@@ -6084,7 +6107,14 @@ def test_a_bucket_the_warmup_cannot_compile_stops_the_engine(warmup, error):
     else:
         with pytest.raises(RuntimeError) as raised:
             run()
-        assert message in str(raised.value) + str(raised.value.__cause__)
+        chain, exc = [], raised.value
+        while exc is not None:
+            chain.append(exc)
+            exc = exc.__cause__ or exc.__context__
+        assert message in " ".join(map(str, chain))
+        if error in ("in_except", "from_none", "two_deep"):
+            assert raised.value.__cause__ is None
+            assert raised.value.__context__ is not None
     assert len(cleaned) == 1
 
 
