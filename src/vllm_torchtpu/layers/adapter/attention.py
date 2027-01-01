@@ -1976,18 +1976,25 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 kv_update_only=True,
             )
 
-    def runs_batched_rpa_schedule(self) -> bool:
+    def runs_batched_rpa_schedule(self, kv_cache: torch.Tensor | None = None) -> bool:
         """Whether the runner checks this layer's steps against the schedule
         capacity of the shared batched RPA package: one batched pass and no
-        sliding window. A layer on another kernel entry reads nothing else."""
+        sliding window. A layer on another kernel entry reads nothing else.
+        ``kv_cache`` is the layer's bound KV cache, on which forward runs the
+        kernel at kv_page_head_size; without one, at ``head_size``."""
         if self._kernel_entry is not _pallas_rpa_kernel_batched:
             return False
+        # The hd64 kernel runs only a query of width 64; a head-size-64
+        # layer padded to a wider page runs the batched kernel.
+        kernel_head_size = (
+            self.head_size if kv_cache is None else self.kv_page_head_size(kv_cache)
+        )
         other_kernel = (
             self._pcp_streaming
             or self.dcp_world_size > 1
             or self.kv_replicated_over_dcp
             or self.sharded_draft_dcp is not None
-            or self.head_size == 64
+            or kernel_head_size == 64
             or self._batched_rpa_module != SHARED_BATCHED_RPA_PACKAGE
         )
         return not other_kernel and self.sliding_window is None

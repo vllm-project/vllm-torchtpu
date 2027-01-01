@@ -884,14 +884,22 @@ def _chunk_mm_inputs(
 #      compiled before the first real request.
 
 
+def _bound_kv_cache(layer: Any) -> torch.Tensor | None:
+    """An attention layer's KV cache once it is bound, else None."""
+    kv_cache = getattr(layer, "kv_cache", None)
+    if not isinstance(kv_cache, torch.Tensor):
+        return None
+    kv_cache = cast(torch.Tensor, kv_cache)
+    if kv_cache.numel() == 0:
+        return None
+    return kv_cache
+
+
 def _kernel_head_width(layer: Any) -> int:
     """The head width an attention layer's kernel runs at: its page's
     (kv_page_head_size) once its KV cache is bound, else its head size."""
-    kv_cache = getattr(layer, "kv_cache", None)
-    if not isinstance(kv_cache, torch.Tensor):
-        return layer.impl.head_size
-    kv_cache = cast(torch.Tensor, kv_cache)
-    if kv_cache.numel() == 0:
+    kv_cache = _bound_kv_cache(layer)
+    if kv_cache is None:
         return layer.impl.head_size
     return layer.impl.kv_page_head_size(kv_cache)
 
@@ -8117,16 +8125,17 @@ class TPUModelRunner(GPUModelRunner):
         """
         if self._attention_runs_batched_kernel is None:
             layers = get_layers_from_vllm_config(self.vllm_config, AttentionLayerBase)
-            impls = [getattr(layer, "impl", None) for layer in layers.values()]
-            batched = [
-                impl
-                for impl in impls
-                if isinstance(impl, PallasAttentionBackendImpl)
-                and impl.runs_batched_rpa_schedule()
-            ]
             # forward runs a layer's kernel at its page's head width, wider
             # than head_size on a page another spec defines (a draft layer in
-            # its target's pool); the kernel plans its tiles at that width.
+            # its target's pool); which kernel runs depends on that width (64
+            # runs the hd64 kernel), and the kernel plans its tiles at it.
+            batched: list[PallasAttentionBackendImpl] = []
+            for layer in layers.values():
+                impl = getattr(layer, "impl", None)
+                if isinstance(
+                    impl, PallasAttentionBackendImpl
+                ) and impl.runs_batched_rpa_schedule(_bound_kv_cache(layer)):
+                    batched.append(impl)
             batched_ids = {id(impl) for impl in batched}
             head_width = {
                 id(layer.impl): _kernel_head_width(layer)
@@ -8329,15 +8338,14 @@ class TPUModelRunner(GPUModelRunner):
         calls = []
         names = getattr(drafter, "_draft_attn_layer_names", None) or set()
         layers = get_layers_from_vllm_config(self.vllm_config, AttentionLayerBase)
-        impls = [
-            getattr(layers[name], "impl", None) for name in names if name in layers
-        ]
-        batched = [
-            impl
-            for impl in impls
-            if isinstance(impl, PallasAttentionBackendImpl)
-            and impl.runs_batched_rpa_schedule()
-        ]
+        batched: list[PallasAttentionBackendImpl] = []
+        for name in names:
+            layer = layers.get(name)
+            impl = getattr(layer, "impl", None)
+            if isinstance(
+                impl, PallasAttentionBackendImpl
+            ) and impl.runs_batched_rpa_schedule(_bound_kv_cache(layer)):
+                batched.append(impl)
         planned = []
         if batched and isinstance(drafter, DFlashProposer):
             block = drafter.block_size
