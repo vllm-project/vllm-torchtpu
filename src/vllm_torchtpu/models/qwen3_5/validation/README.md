@@ -44,6 +44,12 @@ Each leg (`prefill`, `decode`) lists:
   state layout on this tree
   ([Record tree and main: the GDN state](#record-tree-and-main-the-gdn-state)).
   The TP8 decode legs also pass the KV cache size they ran with, see below.
+  The prefill legs' offloading connector passes `raiden_controller_port`
+  27800, the port the record tree bound: the record runs passed 47800,
+  which that tree lowered by 20000 to leave Linux's default ephemeral
+  port range (32768-60999). This tree does not move the port; it refuses
+  to start with a controller port in the host's ephemeral range that
+  the host does not reserve, so the entries pass 27800 themselves.
   `$MODEL` and `$SERVED_MODEL` are the model path and served name. The
   prefill legs name no `--scheduler-cls`: the record runs named
   PrefixAwareScheduler there, but their platform replaced it with the
