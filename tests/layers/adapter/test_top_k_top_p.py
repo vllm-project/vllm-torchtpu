@@ -483,6 +483,12 @@ def test_sample_masked_bf16_logits_mixed_greedy_and_random(apply_topk_topp):
     assert masked_logits.dtype == torch.float32
     assert int(tokens[0, 0].item()) == int(logits[0].argmax().item())
     assert int(tokens[1, 0].item()) == 0
+    expected_row1_tok3 = (
+        sampling.MASKED_LOGIT_VALUE
+        if apply_topk_topp
+        else float(scaled_logits[1, 3].item())
+    )
+    assert float(masked_logits[1, 3].item()) == pytest.approx(expected_row1_tok3)
 
 
 @pytest.mark.tpu_test

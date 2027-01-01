@@ -207,7 +207,7 @@ def _case(
             )
         masked_rows = torch.isneginf(logits).any(-1).nonzero().view(-1).tolist()
         assert masked_rows == [*range(K + 1), K + 1, K + 2]
-    temps = torch.full((num_reqs, 1), temp, dtype=torch.bfloat16)
+    temps = torch.full((num_reqs, 1), temp, dtype=torch.float32)
     temps[torch.from_numpy(rng.random(num_reqs) < greedy_frac)] = 0.0
     top_k_r = torch.full((num_reqs, 1), top_k, dtype=torch.int32)
     top_p_r = torch.full((num_reqs, 1), top_p, dtype=torch.float32)
@@ -394,9 +394,10 @@ def _parity_cases(kc, cap):
         (dict(tp=2, shard=128 * kc - 64), 1),
         (dict(tp=8), 1),
         (dict(force_full=True, bonus_u_dtype=torch.bfloat16), 0),
-        # The bf16 probabilities of a bonus row's top 12 sum to 0.996 < top_p
-        # in any summation order: no top-p threshold is one of its values.
-        (dict(temp=1.0, top_k=12, top_p=0.999, peak=(1.125, 11)), 0),
+        # With float32 bonus scaling, the top-12 probabilities sum to 1.0 >=
+        # top_p (unlike bf16 where they rounded down to 0.996), so the row
+        # stays exact on the candidate path.
+        (dict(temp=1.0, top_k=12, top_p=0.999, peak=(1.125, 11)), 1),
     ]
 
 
