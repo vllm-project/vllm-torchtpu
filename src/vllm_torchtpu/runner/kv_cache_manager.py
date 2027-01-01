@@ -2054,6 +2054,7 @@ class KVCacheManager:
             # Same rule for the seed-copy program: compile it while the pools
             # are quiescent, before any dummy forward leaves writes pending.
             self.runner._precompile_mamba_state_seed_copies()
+            self.runner._precompile_side_buffer_block_copies(kv_cache_config)
 
         logger.info(
             "%s",
@@ -2320,6 +2321,7 @@ class KVCacheManager:
             caches = self.model_adapter.initialize_kv_cache(kv_cache_config)
             self._check_adapter_runner_state()
             self._stash_pending_kv_caches(caches)
+            self.runner._precompile_side_buffer_block_copies(kv_cache_config)
             if not self.runner.enforce_eager:
                 self.runner._precompile_substitute_placeholder_token()
             return
@@ -2907,7 +2909,7 @@ class KVCacheManager:
         # these per-layer caches (same gate as the runtime path); compile
         # before any forward runs.
         self.runner._precompile_dense_kv_cache_block_copies()
-        self.runner._precompile_side_buffer_block_copies()
+        self.runner._precompile_side_buffer_block_copies(kv_cache_config)
 
         if self.runner.use_spmd:
             # Shard KV Cache

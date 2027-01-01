@@ -598,43 +598,54 @@ def test_side_buffer_copy_pads_pairs_and_stages_uploads(monkeypatch):
     assert [t.tolist() for t in received] == [[2, 3] + [0] * 6, [5, 6] + [0] * 6]
 
 
-def test_side_buffers_need_one_row_per_block(monkeypatch):
+def _side_precompile_runner(monkeypatch, side, caching=True):
     runner = _dense_runner(monkeypatch, [], num_blocks=8, fine_unit=None)
-    runner.model_hooks = _SideBufferHooks({"m.pool": torch.zeros(16, 4)})
+    runner.vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(enable_prefix_caching=caching)
+    )
+    runner.model_hooks = _SideBufferHooks(side)
+    runner.max_num_reqs = 20
+    runner._precompile_timed = lambda _name: nullcontext()
+    monkeypatch.setattr(runner_mod, "synchronize_tensors", lambda *_: None)
+    return runner
+
+
+@pytest.mark.parametrize("caching", [True, False])
+def test_side_buffers_need_one_row_per_block(monkeypatch, caching):
+    runner = _side_precompile_runner(
+        monkeypatch, {"m.pool": torch.zeros(16, 4)}, caching=caching
+    )
     monkeypatch.setattr(runner_mod, "copy_pool_blocks", pytest.fail)
+    config = SimpleNamespace(num_blocks=8, kv_cache_groups=[object()])
 
     with pytest.raises(ValueError, match="one row per KV block"):
-        TPUModelRunner._apply_side_buffer_block_copies(
-            runner, [KVCacheBlockCopy(src_block_id=2, dst_block_id=5)]
-        )
+        TPUModelRunner._precompile_side_buffer_block_copies(runner, config)
 
 
 @pytest.mark.parametrize(
-    "caching,unit,lengths",
-    [(True, 128, [8, 32]), (True, None, []), (False, 128, [])],
+    "caching,has_side,groups,lengths",
+    [
+        (True, True, 1, [8, 32]),
+        (True, True, 2, [8, 32, 128]),
+        (False, True, 1, []),
+        (True, False, 1, []),
+    ],
 )
-def test_precompile_side_buffer_copies_needs_a_prefix_match_unit(
-    monkeypatch, caching, unit, lengths
+def test_precompile_side_buffer_copies_covers_every_group(
+    monkeypatch, caching, has_side, groups, lengths
 ):
-    """Only a prefix-match unit finer than a block lets a hit end inside a
-    block, so only then does the warm-up compile the side copy at every
-    bucket length up to one pair per request."""
-    runner = _dense_runner(monkeypatch, [], num_blocks=8, fine_unit=None)
-    runner.vllm_config = SimpleNamespace(
-        cache_config=SimpleNamespace(
-            enable_prefix_caching=caching, prefix_match_unit=unit
-        )
-    )
-    runner.model_hooks = _SideBufferHooks({"m.pool": torch.zeros(8, 4)})
-    runner.max_num_reqs = 20
-    runner._precompile_timed = lambda _name: nullcontext()
+    """With prefix caching on, the warm-up compiles the side copy at every
+    bucket length up to one pair per request and KV cache group (each group's
+    manager can copy one block per request in a step)."""
+    side = {"m.pool": torch.zeros(8, 4)} if has_side else {}
+    runner = _side_precompile_runner(monkeypatch, side, caching=caching)
     compiled = []
     monkeypatch.setattr(
         runner_mod, "copy_pool_blocks", lambda _p, s, _d: compiled.append(len(s))
     )
-    monkeypatch.setattr(runner_mod, "synchronize_tensors", lambda *_: None)
+    config = SimpleNamespace(num_blocks=8, kv_cache_groups=[object()] * groups)
 
-    TPUModelRunner._precompile_side_buffer_block_copies(runner)
+    TPUModelRunner._precompile_side_buffer_block_copies(runner, config)
 
     assert compiled == lengths
 

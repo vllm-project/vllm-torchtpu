@@ -3042,20 +3042,8 @@ class TPUModelRunner(GPUModelRunner):
                 synchronize_tensors(pools)
 
     def _side_buffer_pools(self) -> list[torch.Tensor]:
-        """The model's per-block side buffers (`ModelHooks.connector_kv_caches`),
-        checked for one row per KV block."""
-        side = model_hooks(self).connector_kv_caches(self)
-        if not side:
-            return []
-        assert self.kv_cache_config is not None
-        num_blocks = self.kv_cache_config.num_blocks
-        rows = sorted((name, t.shape[0]) for name, t in side.items())
-        if any(n != num_blocks for _, n in rows):
-            raise ValueError(
-                f"side buffers must have one row per KV block ({num_blocks}), "
-                f"got {rows}"
-            )
-        return list(side.values())
+        """The model's per-block side buffers (`ModelHooks.connector_kv_caches`)."""
+        return list(model_hooks(self).connector_kv_caches(self).values())
 
     def _apply_side_buffer_block_copies(self, copies) -> None:
         """Copy the model's per-block side buffers for CoW block copies.
@@ -3078,25 +3066,34 @@ class TPUModelRunner(GPUModelRunner):
         )
         copy_pool_blocks(pools, src_t, dst_t)
 
-    def _precompile_side_buffer_block_copies(self) -> None:
-        """Warm the side-buffer CoW copy program at every bucket length.
+    def _precompile_side_buffer_block_copies(
+        self, kv_cache_config: KVCacheConfig
+    ) -> None:
+        """Check the model's side buffers and warm their CoW copy program.
 
-        Only when prefix caching matches at `prefix_match_unit`, the setting
-        that lets a hit end inside a block, and the model has side buffers.
-        Must run while the caches are quiescent, like the dense copy precompile.
+        Each side buffer needs one row per KV block. With prefix caching on,
+        the copy program is compiled at every bucket length up to one pair
+        per request and KV cache group, the most pairs one step holds. Must
+        run while the caches are quiescent, like the dense copy precompile.
         """
-        cache_config = self.vllm_config.cache_config
-        if not cache_config.enable_prefix_caching or (
-            cache_config.prefix_match_unit is None
-        ):
+        side = model_hooks(self).connector_kv_caches(self)
+        if not side:
             return
-        pools = self._side_buffer_pools()
-        if not pools:
+        num_blocks = kv_cache_config.num_blocks
+        rows = sorted((name, t.shape[0]) for name, t in side.items())
+        if any(n != num_blocks for _, n in rows):
+            raise ValueError(
+                f"side buffers must have one row per KV block ({num_blocks}), "
+                f"got {rows}"
+            )
+        if not self.vllm_config.cache_config.enable_prefix_caching:
             return
-        # At most one CoW pair per newly scheduled request per step.
+        pools = list(side.values())
         with self._precompile_timed("side buffer CoW copies"):
             synchronize_tensors(pools)
-            limit = self._bucket_len(self.max_num_reqs)
+            limit = self._bucket_len(
+                self.max_num_reqs * len(kv_cache_config.kv_cache_groups)
+            )
             n = 8
             while n <= limit:
                 src = torch.zeros(n, dtype=torch.int32).to(self.device)

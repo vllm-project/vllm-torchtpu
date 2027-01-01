@@ -4988,6 +4988,11 @@ def test_initialize_kv_cache_defers_connector_registration(unified):
     assert calls[0][1] is bound_kv_caches
     assert calls[1][1] is copy_kv_blocks
     assert calls[2][1] is runner
+    # Both paths check and warm the side-buffer copy (the adapter path:
+    # tests/runner/test_model_adapters.py).
+    side_check = runner._precompile_side_buffer_block_copies
+    side_check.assert_called_once()
+    assert side_check.call_args.args[0].num_blocks == num_blocks
     assert all(cfg is runner.vllm_config for _, _, cfg in calls)
     runner._update_num_xla_graphs.assert_called_once_with(
         "register_kv_connector_caches"

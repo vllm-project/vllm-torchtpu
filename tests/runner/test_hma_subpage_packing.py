@@ -200,7 +200,7 @@ def _make_runner(
         vllm_config=vllm_cfg,
         cache_config=vllm_cfg.cache_config,
         _precompile_dense_kv_cache_block_copies=lambda: None,
-        _precompile_side_buffer_block_copies=lambda: None,
+        _precompile_side_buffer_block_copies=lambda _config: None,
         _initialize_attention_kernels=lambda force=False: None,
     )
 

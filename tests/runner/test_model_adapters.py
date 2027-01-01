@@ -343,6 +343,8 @@ def test_kv_cache_manager_delegates_spec_and_cache(monkeypatch, connector):
     config = NS(num_blocks=None, kv_cache_groups=["g0", "g1"])
     manager.initialize_kv_cache(config)
     assert adapter.calls == [("init", config)]
+    # The adapter path checks and warms the side-buffer copy too.
+    assert manager.runner.side_buffer_checks == [config]
     # The manager keeps the bookkeeping the adapter does not own.
     assert {
         gid: tuple(t.shape) for gid, t in manager.runner.empty_slot_mappings.items()
@@ -385,10 +387,12 @@ def _fresh_runner(enforce_eager=False):
         device=torch.device("cpu"),
         enforce_eager=enforce_eager,
         precompiled=[],
+        side_buffer_checks=[],
     )
     runner._precompile_substitute_placeholder_token = lambda: runner.precompiled.append(
         "substitute"
     )
+    runner._precompile_side_buffer_block_copies = runner.side_buffer_checks.append
     return runner
 
 
