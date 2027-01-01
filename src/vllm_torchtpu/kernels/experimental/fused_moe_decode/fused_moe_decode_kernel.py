@@ -189,10 +189,10 @@ _BLOCK_PASSES = 3
 _DENSE_REORDER_MAX_TOKENS = 64
 
 
-def _balance_replica_blocks(touched, loads, *, n, r, nblk):
+def _balance_replica_blocks(touched, loads, caps, *, n, r, nblk):
     """_balance_replicas in intermediate blocks: moved[b][j] of the nblk
     blocks of block b's replicated expert j run on its holder, its last ones
-    (the owner keeps blocks 0 .. nblk - moved[b][j] - 1).
+    (the owner keeps blocks 0 .. nblk - moved[b][j] - 1), at most caps[b][j].
     Each visit moves the blocks (either way) that bring the two holders'
     loads, in blocks, closest together: half their difference, rounded down,
     within what the expert holds. touched and loads as _balance_replicas'."""
@@ -206,7 +206,9 @@ def _balance_replica_blocks(touched, loads, *, n, r, nblk):
                 # back, which leaves the pair as even and costs fewer scalar
                 # ops per visit than rounding toward 0.
                 want = lax.shift_right_arithmetic(loads[b] - loads[other], 1)
-                delta = jnp.minimum(jnp.maximum(want, -moved[b][j]), nblk - moved[b][j])
+                delta = jnp.minimum(
+                    jnp.maximum(want, -moved[b][j]), caps[b][j] - moved[b][j]
+                )
                 delta = jnp.where(touched[b][j], delta, 0).astype(jnp.int32)
                 loads[b] = loads[b] - delta
                 loads[other] = loads[other] + delta
@@ -510,13 +512,22 @@ def _routed_kernel(
         return jnp.max(jnp.where(coeff != 0, 1.0, 0.0), axis=0, keepdims=True)
 
     def first_slot():
-        """The lowest own unreplicated slot (replicas .. e_local - 1) a token
-        routes to, or -1: it never moves, so it computes whatever the replica
-        balance decides."""
+        """The own slot whose first units stream before the replica balance,
+        or -1: the lowest unreplicated slot (replicas .. e_local - 1) a token
+        routes to, which never moves; with none, in block balance, the lowest
+        replicated one, whose first units the balance keeps home (its caps).
+        Either way the lowest of them in the compaction order."""
         routes["slot_flags"] = slot_flags = route()
         lanes = lax.broadcasted_iota(i32, slot_flags.shape, 1)
-        fixed = (lanes >= replicas) & (lanes < e_local) & (slot_flags != 0)
-        first = jnp.min(jnp.where(fixed, lanes.astype(f32), f32(e_local)))
+        touched = (lanes < e_local) & (slot_flags != 0)
+        fixed = touched & (lanes >= replicas)
+        # Replicated slots rank after every unreplicated one.
+        none = 2 * e_local
+        key = jnp.where(fixed, lanes, jnp.where(touched, lanes + e_local, none))
+        if not blocks:
+            key = jnp.where(fixed, key, none)
+        first = jnp.min(key.astype(f32))
+        first = jnp.where(first < e_local, first, first - e_local)
         return jnp.where(first < e_local, first, -1.0).astype(i32)
 
     def prologue():
@@ -556,8 +567,25 @@ def _routed_kernel(
             )
         if blocks:
             nblk = kwargs["i"] // kwargs["ib"]
+            n_early = min(kwargs["nb"], nblk)
+            caps = []
+            for b in range(n_ranks):
+                # Block b's first_slot when it is replicated (no unreplicated
+                # expert of b is touched): its first n_early units are
+                # streaming before this balance runs, so they stay home.
+                inside = (g >= b * e_local) & (g < b * e_local + replicas)
+                touched_replicated = jnp.sum(jnp.where(inside, touched, 0.0)).astype(
+                    i32
+                )
+                seen = loads[b] > touched_replicated
+                row = []
+                for j in range(replicas):
+                    lead = replicated[b][j] & jnp.logical_not(seen)
+                    row.append(jnp.where(lead, nblk - n_early, nblk).astype(i32))
+                    seen = seen | replicated[b][j]
+                caps.append(row)
             moved_blocks = _balance_replica_blocks(
-                replicated, loads, n=n_ranks, r=replicas, nblk=nblk
+                replicated, loads, caps, n=n_ranks, r=replicas, nblk=nblk
             )
             for b in range(n_ranks):
                 for j in range(replicas):

@@ -533,23 +533,25 @@ def test_replica_placement():
 def test_replica_blocks_balance():
     """Block-granular replica balance: every touched replicated expert's
     blocks each run on exactly one of its holders (the holder takes the last
-    ones), untouched ones stay home, and on a hot block the busiest rank
-    streams fewer blocks than the whole-expert balance's busiest (3 touched
-    experts at block 0, two of them replicated to block 1: 6 blocks vs 2
-    whole experts of 4)."""
+    ones), untouched ones stay home, a capped expert keeps its first blocks
+    home, and on a hot block the busiest rank streams fewer blocks than the
+    whole-expert balance's busiest (3 touched experts at block 0, two of
+    them replicated to block 1: 6 blocks vs 2 whole experts of 4)."""
     rng = np.random.default_rng(5)
     nblk = 4
     for n, r in ((2, 2), (8, REPLICAS), (8, 18)):
         for _ in range(20):
             touched_np = rng.random((n, r)) < 0.4
             own = touched_np.sum(1) + rng.integers(0, 4, n)
+            caps_np = np.where(rng.random((n, r)) < 0.3, 1, nblk)
             touched = [[jnp.asarray(t) for t in row] for row in touched_np]
             loads = [jnp.int32(v) for v in own]
+            caps = [[jnp.int32(c) for c in row] for row in caps_np]
             moved = kernel_module._balance_replica_blocks(
-                touched, loads, n=n, r=r, nblk=nblk
+                touched, loads, caps, n=n, r=r, nblk=nblk
             )
             got = np.asarray([[int(v) for v in row] for row in moved])
-            assert ((got >= 0) & (got <= nblk)).all()
+            assert ((got >= 0) & (got <= caps_np)).all()
             assert (got[~touched_np] == 0).all()
             per_rank = nblk * own
             for b in range(n):
@@ -559,7 +561,10 @@ def test_replica_blocks_balance():
             assert per_rank.sum() == nblk * own.sum() and (per_rank >= 0).all()
     touched = [[jnp.asarray(True)] * 2, [jnp.asarray(False)] * 2]
     loads = [jnp.int32(3), jnp.int32(0)]
-    moved = kernel_module._balance_replica_blocks(touched, loads, n=2, r=2, nblk=nblk)
+    caps = [[jnp.int32(nblk)] * 2] * 2
+    moved = kernel_module._balance_replica_blocks(
+        touched, loads, caps, n=2, r=2, nblk=nblk
+    )
     flags = kernel_module._balance_replicas(touched, loads, n=2, r=2)
     block_loads = [3 * nblk - int(moved[0][0]) - int(moved[0][1])]
     block_loads.append(int(moved[0][0]) + int(moved[0][1]))
@@ -826,7 +831,8 @@ def test_one_hop_all_reduce_matches_two_hops(
 
 # "fixed": tokens route to unreplicated experts too, so each rank streams one
 # before its replica balance; "replicated": only to replicated experts (local
-# j < REPLICAS), so no rank has a fixed expert and the ring starts after it.
+# j < REPLICAS), so each rank streams the first blocks of a replicated one,
+# which the balance then keeps home.
 @pytest.mark.parametrize("m", [8, 32])
 @pytest.mark.parametrize("routes", ["fixed", "replicated"])
 def test_dense_reorder_matches_slot_order(setup, monkeypatch, m, routes):
