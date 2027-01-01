@@ -11,15 +11,22 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Regression tests for RPA v3 sliding-window int16 span overflow (RPA-V3-001)."""
+"""Regression tests for RPA v3 sliding-window int16 span overflow."""
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from vllm_torchtpu.kernels.ragged_paged_attention.v3 import kernel as rpa_v3
 from vllm_torchtpu.kernels.ragged_paged_attention.v3.kernel import (
     _select_span_int_dtype,
 )
+
+
+def _require_tpu() -> None:
+    if jax.default_backend() != "tpu":
+        pytest.skip(f"Requires TPU backend, found {jax.default_backend()!r}.")
 
 
 @pytest.mark.parametrize(
@@ -51,13 +58,70 @@ def test_select_span_int_dtype_falls_back_on_fp32_and_pre_v6() -> None:
     assert _select_span_int_dtype(jnp.bfloat16, 1024, 512, tpu_version=5) == jnp.int32
 
 
-def test_sliding_window_mask_at_32500_keeps_self_attention_and_full_window() -> None:
-    kv_len, sliding_window = 32500, 512
-    span_dtype = np.dtype(
-        _select_span_int_dtype(jnp.bfloat16, kv_len, sliding_window, tpu_version=7)
+@pytest.mark.tpu_test
+def test_rpa_v3_sliding_window_near_32k_matches_reference() -> None:
+    """Runs RPA v3 at kv_len=32500, sliding_window=512 where int16 wraps."""
+    _require_tpu()
+
+    kv_len = 32500
+    sliding_window = 512
+    page_size = 128
+    pages_per_seq = -(-kv_len // page_size)  # 254 -> max_kv_len = 32512
+    num_q_heads, num_kv_heads, head_dim = 2, 1, 128
+    dtype = jnp.bfloat16
+    sm_scale = head_dim**-0.5
+
+    rng = np.random.default_rng(0)
+    q = jnp.asarray(
+        rng.standard_normal((1, num_q_heads, head_dim), dtype=np.float32), dtype
     )
-    q_span = np.array([[kv_len - 1]], dtype=span_dtype)
-    k_span = np.arange(0, kv_len, dtype=span_dtype)[None, :]
-    mask = (q_span >= k_span) & (q_span < k_span + span_dtype.type(sliding_window))
-    assert bool(mask[0, -1]) is True
-    assert int(mask.sum()) == sliding_window
+    all_k = jnp.asarray(
+        rng.standard_normal((kv_len, num_kv_heads, head_dim), dtype=np.float32), dtype
+    )
+    all_v = jnp.asarray(
+        rng.standard_normal((kv_len, num_kv_heads, head_dim), dtype=np.float32), dtype
+    )
+
+    cache_shape = rpa_v3.get_kv_cache_shape(
+        pages_per_seq, page_size, num_kv_heads, head_dim, dtype
+    )
+    merged = rpa_v3.merge_kv(all_k[:-1], all_v[:-1])
+    kv_cache = jnp.zeros(cache_shape, dtype)
+    flat_cache = kv_cache.reshape(pages_per_seq * page_size, *cache_shape[2:])
+    flat_cache = flat_cache.at[: kv_len - 1].set(merged)
+    kv_cache = flat_cache.reshape(cache_shape)
+
+    k_new = all_k[-1:]
+    v_new = all_v[-1:]
+    kv_lens = jnp.asarray([kv_len], jnp.int32)
+    page_indices = jnp.arange(pages_per_seq, dtype=jnp.int32)
+    cu_q_lens = jnp.asarray([0, 1], jnp.int32)
+    distribution = jnp.asarray([1, 1, 1], jnp.int32)
+
+    out, _ = rpa_v3.ragged_paged_attention(
+        q,
+        k_new,
+        v_new,
+        kv_cache,
+        kv_lens,
+        page_indices,
+        cu_q_lens,
+        distribution,
+        sm_scale=sm_scale,
+        sliding_window=sliding_window,
+    )
+
+    # Independent float32 reference over the active sliding window
+    # [kv_len - sliding_window, kv_len).
+    q_f32 = np.asarray(q[0], np.float32)  # [num_q_heads, head_dim]
+    k_win = np.asarray(all_k[kv_len - sliding_window :, 0], np.float32)  # [W, D]
+    v_win = np.asarray(all_v[kv_len - sliding_window :, 0], np.float32)  # [W, D]
+    logits = (q_f32 @ k_win.T) * sm_scale
+    logits -= np.max(logits, axis=-1, keepdims=True)
+    probs = np.exp(logits)
+    probs /= np.sum(probs, axis=-1, keepdims=True)
+    want = probs @ v_win
+
+    got = np.asarray(out[0], np.float32)
+    rel_err = float(np.linalg.norm(got - want) / np.linalg.norm(want))
+    assert rel_err < 2e-2, f"rel_err={rel_err:.4e} (sliding-window int16 wraparound?)"

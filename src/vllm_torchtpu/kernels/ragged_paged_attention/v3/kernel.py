@@ -308,8 +308,9 @@ def _select_span_int_dtype(
     """Select int16 or int32 for q/k/v span index arithmetic.
 
     When ``sliding_window`` is set, the mask evaluates ``k_span + sliding_window``,
-    which can reach ``max_kv_len - 1 + sliding_window``. Guard the sum against
-    signed ``int16`` overflow (e.g. ``max_kv_len=32500, sliding_window=512``).
+    which reaches ``max_kv_len - 1 + sliding_window``. We check
+    ``max_kv_len + (sliding_window or 0) <= int16.max`` (conservative by one,
+    matching the original ``max_kv_len <= int16.max`` bound).
     """
     max_span_val = max_kv_len + (sliding_window or 0)
     if (
