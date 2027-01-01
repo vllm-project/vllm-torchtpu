@@ -225,6 +225,7 @@ def _rows_at_sublane_zero(x: jax.Array) -> list[jax.Array]:
     different sublanes pays a sublane rotate; rotating each row once up
     front leaves the ops on them rotate-free.
     """
+    assert x.dtype == jnp.float32, x.dtype  # 8 sublanes per vreg
     tile = 8
     rows = []
     for k in range(x.shape[0]):
@@ -246,7 +247,16 @@ def _sinkhorn_tokens_on_lanes(
     instead of a cross-lane move per step. Returns the same layout.
     """
     m = hc_mult
-    rows = _rows_at_sublane_zero(logits_t)
+    tokens = logits_t.shape[1]
+    # More than one lane tile of tokens: fold them onto sublanes, so each op of
+    # the chain covers an entry in tokens / 1024 vregs instead of tokens / 128.
+    lane_tiles = tokens // 128 if tokens > 128 and tokens % 128 == 0 else 1
+    rows = [
+        jnp.concatenate([r[:, t * 128 : (t + 1) * 128] for t in range(lane_tiles)])
+        if lane_tiles > 1
+        else r
+        for r in _rows_at_sublane_zero(logits_t)
+    ]
     c = [[rows[i * m + j] for j in range(m)] for i in range(m)]
 
     def col_norm(c):
@@ -266,6 +276,14 @@ def _sinkhorn_tokens_on_lanes(
     for _ in range(sinkhorn_repeat - 1):
         row_sums = [_sum(row) + eps for row in c]
         c = col_norm([[v / s for v in row] for row, s in zip(c, row_sums)])
+    if lane_tiles > 1:
+        c = [
+            [
+                jnp.concatenate([v[t : t + 1] for t in range(lane_tiles)], axis=1)
+                for v in row
+            ]
+            for row in c
+        ]
     return jnp.concatenate([v for row in c for v in row], axis=0)
 
 
