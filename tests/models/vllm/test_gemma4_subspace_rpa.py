@@ -33,6 +33,7 @@ from vllm.config import (
     set_current_vllm_config,
 )
 from vllm.config.attention import AttentionConfig
+from vllm.model_executor.layers import rotary_embedding as upstream_rope
 from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding, get_rope
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
@@ -55,6 +56,12 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+
+
+@pytest.fixture(autouse=True)
+def _isolate_rope_dict(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Isolate vLLM's process-global _ROPE_DICT between tests."""
+    monkeypatch.setattr(upstream_rope, "_ROPE_DICT", {})
 
 
 def _sqnr_db(ref: torch.Tensor, cand: torch.Tensor) -> float:
