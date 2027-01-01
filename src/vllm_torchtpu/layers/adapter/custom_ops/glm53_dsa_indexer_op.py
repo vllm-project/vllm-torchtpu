@@ -432,7 +432,15 @@ def glm53_dsa_indexer_select(
         scorer_table = jnp.pad(table[:groups], ((0, 1), (0, 0)), constant_values=-1)
         # Prefill rows score in query tiles of up to 8; paged_mqa_query_tile
         # picks the chip's tile (on tpu7x 8 queries x 32 heads fill 256 columns).
-        scorer_query_size = max(spec.query_size, 8) if tokens > 64 else spec.query_size
+        # A step that can be all one-row requests (a decode bucket) keeps one
+        # query per tile: a lone row in a tile of 8 costs ~1.3x a tile of its
+        # own, while prefill rows need tiles of 8 (one-query tiles measured 4x
+        # slower on two 128-row requests). Measured up to 256 rows; larger
+        # steps keep tiles of 8.
+        decode_bucket = tokens <= max(64, min(num_seqs_cap, 256))
+        scorer_query_size = (
+            spec.query_size if decode_bucket else max(spec.query_size, 8)
+        )
         use_sc = not scorer_interpret
         # Scores past a row's visible pools are never read by the top-k then.
         fill_dead_tiles = not selection.reads_only_visible(
