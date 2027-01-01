@@ -1643,8 +1643,8 @@ def get_default_block_sizes(
     bkv_csz = align_to(bkv_csz, page_size)
 
     # Cap KV block sizes on TPU v6+ decode/prefill for sliding-window attention
-    # so the kernel does not fetch 4x-8x more KV pages than the active window
-    # (bit-exact), preserving bkv_sz % bkv_csz == 0.
+    # so the kernel does not fetch 4x-8x more KV pages than the active window,
+    # while preserving page alignment and bkv_sz % bkv_csz == 0.
     if (
         tpu_version >= 6
         and sliding_window is not None
@@ -1657,10 +1657,8 @@ def get_default_block_sizes(
             bkv_sz = min(bkv_sz, align_to(2 * sliding_window, page_size))
         else:
             bkv_sz = min(bkv_sz, sw_aligned)
-            bkv_csz = min(bkv_csz, bkv_sz)
         bkv_csz = min(bkv_csz, bkv_sz)
-        if bkv_csz > 0:
-            bkv_sz = max(bkv_csz, (bkv_sz // bkv_csz) * bkv_csz)
+        bkv_sz = max(bkv_csz, (bkv_sz // bkv_csz) * bkv_csz)
 
     return {
         "bq_sz": max(1, bq_sz),

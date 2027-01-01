@@ -63,10 +63,59 @@ def test_swa_decode_and_prefill_block_sizes_exact(monkeypatch, tpu_version):
         assert pre_global["bkv_sz"] == 1024 and pre_global["bkv_csz"] == 512
         assert pre_swa["bkv_sz"] == 1024 and pre_swa["bkv_csz"] == 512
 
+    # Smaller windows exercise both the v6 PREFILL cap and the prefill bkv_csz cap.
+    pre_sw768 = get_default_block_sizes(
+        **common, case=RpaCase.PREFILL, sliding_window=768
+    )
+    assert pre_sw768["bkv_sz"] == 512 and pre_sw768["bkv_csz"] == 512
+    pre_sw256 = get_default_block_sizes(
+        **common, case=RpaCase.PREFILL, sliding_window=256
+    )
+    assert pre_sw256["bkv_sz"] == 256 and pre_sw256["bkv_csz"] == 256
+
     # MIXED is left untouched.
     mix_global = get_default_block_sizes(**common, case=RpaCase.MIXED)
     mix_swa = get_default_block_sizes(**common, case=RpaCase.MIXED, sliding_window=1024)
     assert mix_swa == mix_global
+
+
+def test_ragged_paged_attention_forwards_sliding_window_to_block_sizes(monkeypatch):
+    """Checks ragged_paged_attention forwards sliding_window to block sizes."""
+    seen: list[tuple[RpaCase, int | None]] = []
+
+    def _spy(*args, **kwargs):
+        seen.append((kwargs["case"], kwargs.get("sliding_window")))
+        return {"bq_sz": 1, "bkv_sz": 128, "bq_csz": 1, "bkv_csz": 128}
+
+    monkeypatch.setattr(rpa_v3, "get_default_block_sizes", _spy)
+    monkeypatch.setattr(rpa_v3, "get_tpu_version", lambda: 7)
+    monkeypatch.setattr(rpa_v3.pltpu, "with_memory_space_constraint", lambda x, _ms: x)
+    monkeypatch.setattr(
+        rpa_v3.pl,
+        "pallas_call",
+        lambda *a, **kw: (lambda *args: (args[-3], args[-1])),
+    )
+
+    page_size, pages_per_seq = 128, 16
+    cache_shape = rpa_v3.get_kv_cache_shape(
+        pages_per_seq, page_size, 2, 256, jnp.bfloat16
+    )
+    rpa_v3.ragged_paged_attention.__wrapped__(
+        jnp.zeros((1, 4, 256), jnp.bfloat16),
+        jnp.zeros((1, 2, 256), jnp.bfloat16),
+        jnp.zeros((1, 2, 256), jnp.bfloat16),
+        jnp.zeros(cache_shape, jnp.bfloat16),
+        jnp.asarray([1024], jnp.int32),
+        jnp.arange(pages_per_seq, dtype=jnp.int32),
+        jnp.asarray([0, 1], jnp.int32),
+        jnp.asarray([1, 1, 1], jnp.int32),
+        sliding_window=1024,
+        vmem_limit_bytes=16 * 1024 * 1024,
+    )
+    assert seen == [
+        (RpaCase.DECODE, 1024),
+        (RpaCase.MIXED, 1024),
+    ]
 
 
 def test_swa_cap_does_not_change_tpu_v5(monkeypatch):
