@@ -491,7 +491,7 @@ class TestTpuPlatform:
                 ("platform_activation",),
                 {"model_config": config.model_config, "vllm_config": config},
             ),
-            ("apply", ("engine_core",), {}),
+            ("apply", ("engine_core",), {"vllm_config": config}),
             ("executor", (config,), {}),
             ("chunks", (config,), {}),
             ("kv", (), {}),
@@ -2722,7 +2722,9 @@ def test_engine_core_stage_precedes_original_entrypoint(monkeypatch, config):
         pp_chunk_scheduler, "patch_engine_core_for_pp_chunks", record("chunks")
     )
     monkeypatch.setattr(
-        patch_registry, "apply", lambda stage, **kwargs: events.append(stage)
+        patch_registry,
+        "apply",
+        lambda stage, **kwargs: events.append((stage, kwargs)),
     )
     run = Mock(side_effect=lambda *args, **kwargs: events.append((args, kwargs)))
     monkeypatch.setattr(
@@ -2733,7 +2735,7 @@ def test_engine_core_stage_precedes_original_entrypoint(monkeypatch, config):
     assert events == [
         "features",
         "chips",
-        "engine_core",
+        ("engine_core", {"vllm_config": config}),
         "executor",
         "chunks",
         (("engine",), {"rank": 2, **kwargs}),
