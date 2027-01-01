@@ -2299,8 +2299,9 @@ PROFILES["agentx-disagg-decode-s18c2-v12-w3"] = _derive(
 #     candidates from its VMEM scores as their tiles complete, beside its
 #     matmuls, instead of a separate candidates call (bit-exact), except at
 #     1280 rows (320 tokens: nopicks1280);
-#   - per-layer kernels of up to 8192 bundles inlined at 192-224 and 288-448
-#     tokens (xla_dedup_min_bundles; code placement only, same bits).
+#   - per-layer kernels of up to 8192 bundles inlined at 224, 288-320 and
+#     416-448 tokens, up to 4096 at 192 and 6144 at 352-384
+#     (xla_dedup_min_bundles; code placement only, same bits).
 #   - conditionals flattened into the emitted code at 256-448 tokens
 #     (xla_bucket_options; code placement only, same bits).
 PROFILES["agentx-disagg-decode-s18c2-v12-w8"] = _derive(
@@ -2320,9 +2321,13 @@ PROFILES["agentx-disagg-decode-s18c2-v12-w8"] = _derive(
         # Kernels of up to 8192 bundles inlined per layer at 192-224 and
         # 288-448 tokens (the compiler's default there called one shared
         # copy, whose code load landed in the short ops ahead of the block
-        # scores): code placement only, same bits.
+        # scores), except: at 192 tokens kernels of 4096+ bundles stay shared
+        # and at 352-384 those of 6144+ (fewer inlined kernels cross an
+        # instruction overlay boundary each layer, while the shared copies
+        # still stay loaded): code placement only, same bits.
         "xla_dedup_min_bundles": (
-            D_DECODE_V12["xla_dedup_min_bundles"] + ";192-224:8192;288-448:8192"
+            D_DECODE_V12["xla_dedup_min_bundles"]
+            + ";192:4096;224:8192;288-320:8192;352-384:6144;416-448:8192"
         ),
         # Conditionals flattened into the emitted code at 256-448 tokens too
         # (128-192 already are): the token-rows lax.cond's taken branch no
