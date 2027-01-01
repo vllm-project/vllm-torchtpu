@@ -2267,13 +2267,8 @@ class KVCacheManager:
         clash = sorted(side.keys() & kv_caches.keys())
         if clash:
             raise ValueError(f"side buffers {clash} reuse KV cache layer names")
+        # `_precompile_side_buffer_block_copies` checked one row per KV block.
         num_blocks = self.runner.kv_cache_config.num_blocks
-        rows = sorted({name: t.shape[0] for name, t in side.items()}.items())
-        if any(n != num_blocks for _, n in rows):
-            raise ValueError(
-                f"side buffers must have one row per KV block ({num_blocks}), "
-                f"got {rows}"
-            )
         side_bytes = sum(t.untyped_storage().nbytes() for t in side.values())
         if side_bytes != planned * num_blocks:
             raise ValueError(
@@ -2905,9 +2900,10 @@ class KVCacheManager:
                             cast(AttentionLayer, attn_layer),
                         )
 
-        # No-op unless DCP fine-grained prefix hits can emit CoW copies on
-        # these per-layer caches (same gate as the runtime path); compile
-        # before any forward runs.
+        # Compile the CoW copy programs before any forward runs: the dense copy
+        # only when DCP fine-grained prefix hits can emit copies on these
+        # per-layer caches (same gate as the runtime path), and the side-buffer
+        # copy, which also checks one row per KV block.
         self.runner._precompile_dense_kv_cache_block_copies()
         self.runner._precompile_side_buffer_block_copies(kv_cache_config)
 
