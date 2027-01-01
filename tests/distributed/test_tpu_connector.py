@@ -10768,3 +10768,98 @@ class TestStage3TransferGroupsAndRegisterAhead:
             for call in mock_logger.error.call_args_list
             for arg in call.args
         )
+
+    @pytest.mark.parametrize(
+        ("primary_is_state", "block_groups", "expected_groups"),
+        [
+            # Secondary positional+speculative state: 32 tokens / 16 + 1 spec = 3 slots;
+            # committed state sits at index -2 (page 21).
+            (False, ([10, 11], [20, 21, 22]), [[10, 11], [21]]),
+            (False, ([10, 11], [20, 21]), None),
+            # Primary positional+speculative state: exercises primary_ids is None.
+            (True, ([20, 21, 22],), [[21]]),
+            (True, ([20, 21],), None),
+        ],
+    )
+    def test_positional_speculative_state_producer_and_consumer(
+        self, primary_is_state, block_groups, expected_groups
+    ):
+        state_group = _Stage3TransferGroup(
+            cache_group_index=0 if primary_is_state else 1,
+            page_tokens=16,
+            request_state=True,
+            positional_state=True,
+            speculative_blocks=1,
+        )
+        groups = (
+            (state_group,)
+            if primary_is_state
+            else (
+                _Stage3TransferGroup(cache_group_index=0, page_tokens=16),
+                state_group,
+            )
+        )
+
+        producer = _make_raiden_scheduler(is_producer=True, block_size=16)
+        producer._stage3_transfer_groups = groups
+        prod_req = SimpleNamespace(
+            request_id="req-pos-spec",
+            status=RequestStatus.FINISHED_LENGTH_CAPPED,
+            prompt_token_ids=list(range(33)),
+            _all_token_ids=list(range(33)),
+            num_prompt_tokens=33,
+            num_computed_tokens=32,
+            max_tokens=1,
+            resumable=False,
+            kv_transfer_params=None,
+        )
+        with (
+            patch(
+                f"{_MOD}.tpu_envs.TPU_RAIDEN_CONTROLLER_ADDRESS",
+                "prefill-controller.test:27000",
+            ),
+            patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 1),
+        ):
+            delay, params = producer.request_finished(
+                prod_req,
+                list(block_groups[0]),
+                group_block_ids=[list(g) for g in block_groups],
+            )
+        if expected_groups is None:
+            assert delay is False and not params
+            assert "req-pos-spec" not in producer.reqs_to_send
+        else:
+            assert delay is True and params is not None
+            assert (
+                producer.reqs_to_send["req-pos-spec"].group_block_ids == expected_groups
+            )
+
+        consumer = _make_raiden_scheduler(is_producer=False, block_size=16)
+        consumer._stage3_transfer_groups = groups
+        dst_req = MagicMock()
+        dst_req.request_id = "dst-pos-spec"
+        dst_req.num_prompt_tokens = 32
+        dst_req.num_computed_tokens = 0
+        dst_req.prompt_token_ids = list(range(32))
+        dst_req.kv_transfer_params = {
+            "req_id": "src-pos-spec",
+            "uuid": 510,
+            "num_tokens": 32,
+            "src_controller_address": "prefill-controller.test:27000",
+            "src_job_name": "prefill",
+            "src_engine_id": "producer-engine",
+            "src_data_replica_idx": 0,
+            "src_parallelism": 1,
+            "dst_tp_size": 1,
+            "dst_dcp_size": 1,
+        }
+        blocks = MagicMock()
+        blocks.get_block_ids.return_value = block_groups
+        consumer.update_state_after_alloc(dst_req, blocks, 32)
+        load = consumer.reqs_to_load["dst-pos-spec"]
+        if expected_groups is None:
+            assert load.fail_only is True
+        else:
+            assert load.fail_only is False
+            assert load.local_block_ids == expected_groups[0]
+            assert load.group_block_ids == expected_groups
