@@ -23,6 +23,7 @@ from unittest.mock import MagicMock, Mock, patch
 import numpy as np
 import pytest
 import torch
+from model_features_test_utils import turn_on
 from runner_input_test_utils import _FakeTpuEvent, attention_layer_mock
 from runner_output_test_utils import (
     _assert_same_logprobs_lists,
@@ -310,6 +311,19 @@ def _smem_runner(dcp_size=8, kernel_page_size=384, most_model_len=65536):
         TPUModelRunner._refresh_smem_request_caps.__get__(runner)
     )
     return runner
+
+
+@pytest.mark.parametrize("on", [False, True])
+def test_smem_caps_refresh_drops_the_steady_decode_entry(monkeypatch, on):
+    """steady_decode_metadata: the request caps key the cache, so a refresh
+    drops its entry; with the field off the cache is not touched."""
+    turn_on(monkeypatch, steady_decode_metadata=on)
+    runner = _smem_runner(1, 384)
+    runner._steady_decode_cache = tpu_runner.steady_md.SteadyDecodeMetadataCache()
+    entry = object()
+    runner._steady_decode_cache.entry = entry
+    runner._refresh_smem_request_caps()
+    assert runner._steady_decode_cache.entry is (None if on else entry)
 
 
 @pytest.mark.parametrize(
