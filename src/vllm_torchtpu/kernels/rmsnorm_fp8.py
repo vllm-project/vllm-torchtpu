@@ -40,7 +40,11 @@ import jax.experimental.pallas.tpu as pltpu
 import jax.numpy as jnp
 
 from vllm_torchtpu.kernels.quantized_matmul.util import (
-    quantize_block,
+    FP8_SCALE_LANES,
+    fp8_vmem_limit_bytes,
+    quantize_row_tile,
+    run_row_quant_pallas,
+    validate_fp8_matmul_weights,
     xla_quantized_matmul,
 )
 
@@ -48,10 +52,6 @@ from vllm_torchtpu.kernels.quantized_matmul.util import (
 FP8_RMSNORM_MIN_TOKENS = 512
 _LANE_ALIGN = 128
 _FP8_M_ALIGN = 32  # 8 sublanes * 4-way 1-byte FP8 sublane packing
-_SCALE_LANES = 128
-# Cap scoped Pallas VMEM at 7/8 of chip capacity (56 MiB on 64 MiB TPU_7X).
-_VMEM_LIMIT_NUMERATOR = 7
-_VMEM_LIMIT_DENOMINATOR = 8
 # Multi-tile footprint per (bm, k) element: 6 bytes for double-buffered I/O
 # (2 * (2B bf16 in + 1B fp8 out)) + 8 bytes for two float32 (bm, k) temporaries
 # + 2 bytes spill headroom = 16 bytes/elem.
@@ -63,19 +63,7 @@ _SINGLE_TILE_BYTES_PER_ELEM = 13
 _NARROW_N_PREFILL_MAX_N = 6144
 _NARROW_N_PREFILL_MAX_M = 8192
 
-
-def _vmem_limit_bytes(vmem_capacity_bytes: int) -> int:
-    """Scoped VMEM byte budget passed to ``pltpu.CompilerParams``."""
-    return (vmem_capacity_bytes * _VMEM_LIMIT_NUMERATOR) // _VMEM_LIMIT_DENOMINATOR
-
-
-def _validate_fp8_dtype(dtype: jnp.dtype) -> None:
-    resolved = jnp.dtype(dtype)
-    if not (jnp.issubdtype(resolved, jnp.floating) and resolved.itemsize == 1):
-        raise ValueError(
-            "fused_rmsnorm_fp8_matmul requires a 1-byte floating FP8 dtype, "
-            f"got {resolved}"
-        )
+_vmem_limit_bytes = fp8_vmem_limit_bytes
 
 
 def _validate_x_and_gamma(x: jax.Array, gamma: jax.Array) -> tuple[int, int]:
@@ -127,13 +115,9 @@ def _rmsnorm_fp8_kernel(
 ) -> None:
     x_norm_bf16 = _rmsnorm(x_ref[...], gamma_ref[...], eps, gamma_offset)
     # Upcast to float32 for Pallas cross-lane max reduction (exact for bf16).
-    q, scale = quantize_block(
-        x_norm_bf16.astype(jnp.float32), axis=1, target_dtype=quant_dtype
+    q_ref[...], s_ref[...] = quantize_row_tile(
+        x_norm_bf16.astype(jnp.float32), quant_dtype
     )
-    q_ref[...] = q
-    # Write [bm, 128] lane-broadcast f32 to avoid lane-sparse VMEM stores;
-    # _fused_rmsnorm_fp8_quant slices back to [:, :1] outside the kernel.
-    s_ref[...] = jnp.broadcast_to(scale, (x_norm_bf16.shape[0], _SCALE_LANES))
 
 
 def _tile_vmem_bytes(m: int, bm: int, k: int) -> int:
@@ -141,7 +125,7 @@ def _tile_vmem_bytes(m: int, bm: int, k: int) -> int:
         _MULTI_TILE_BYTES_PER_ELEM if m > bm else _SINGLE_TILE_BYTES_PER_ELEM
     )
     scale_buffers = 2 if m > bm else 1
-    return bm * (bytes_per_elem * k + scale_buffers * _SCALE_LANES * 4) + 4 * k
+    return bm * (bytes_per_elem * k + scale_buffers * FP8_SCALE_LANES * 4) + 4 * k
 
 
 def select_block_m(
@@ -156,7 +140,7 @@ def select_block_m(
     """
     if m <= 0 or k < _LANE_ALIGN or k % _LANE_ALIGN != 0 or vmem_capacity_bytes <= 0:
         return None
-    limit = _vmem_limit_bytes(vmem_capacity_bytes)
+    limit = fp8_vmem_limit_bytes(vmem_capacity_bytes)
     for candidate in (512, 256, 128, 64, 32):
         if (
             m >= candidate
@@ -222,37 +206,25 @@ def _fused_rmsnorm_fp8_quant(
     # Bounds checks are off and the grid is (m // bm,), so a misaligned tile
     # would silently leave the tail rows unwritten.
     assert m % bm == 0 and bm % _FP8_M_ALIGN == 0, f"invalid tile: m={m}, bm={bm}"
-    x_q, s_wide = pl.pallas_call(
+    return run_row_quant_pallas(
         functools.partial(
             _rmsnorm_fp8_kernel,
             eps=eps,
             gamma_offset=gamma_offset,
             quant_dtype=quant_dtype,
         ),
-        out_shape=[
-            jax.ShapeDtypeStruct((m, k), quant_dtype),
-            jax.ShapeDtypeStruct((m, _SCALE_LANES), jnp.float32),
+        (x, gamma),
+        m=m,
+        k=k,
+        bm=bm,
+        quant_dtype=quant_dtype,
+        in_specs=[
+            pl.BlockSpec((bm, k), lambda i: (i, 0)),
+            pl.BlockSpec((k,), lambda i: (0,)),
         ],
-        grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=0,
-            grid=(m // bm,),
-            in_specs=[
-                pl.BlockSpec((bm, k), lambda i: (i, 0)),
-                pl.BlockSpec((k,), lambda i: (0,)),
-            ],
-            out_specs=[
-                pl.BlockSpec((bm, k), lambda i: (i, 0)),
-                pl.BlockSpec((bm, _SCALE_LANES), lambda i: (i, 0)),
-            ],
-        ),
-        compiler_params=pltpu.CompilerParams(
-            dimension_semantics=("parallel",),
-            disable_bounds_checks=True,
-            vmem_limit_bytes=_vmem_limit_bytes(vmem_capacity_bytes),
-        ),
+        vmem_capacity_bytes=vmem_capacity_bytes,
         name="fused_rmsnorm_fp8",
-    )(x, gamma)
-    return x_q, s_wide[:, :1]
+    )
 
 
 def _xla_rmsnorm_fp8_matmul(
@@ -288,19 +260,7 @@ def fused_rmsnorm_fp8_matmul(
     values raise ``ValueError``.
     """
     m, k = _validate_x_and_gamma(x, gamma)
-    if w_q.ndim != 2 or w_q.shape[0] != k or w_q.shape[1] <= 0:
-        raise ValueError(f"Expected 2D w_q with shape ({k}, N>0), got {w_q.shape}")
-    _validate_fp8_dtype(w_q.dtype)
-    n = w_q.shape[1]
-    if (
-        w_s.ndim != 1
-        or w_s.shape[0] not in (1, n)
-        or not jnp.issubdtype(w_s.dtype, jnp.floating)
-    ):
-        raise ValueError(
-            f"Expected 1D floating per-channel ({n},) or per-tensor (1,) w_s, "
-            f"got w_s.shape={w_s.shape}, dtype={w_s.dtype} for w_q.shape={w_q.shape}"
-        )
+    n = validate_fp8_matmul_weights(w_q, w_s, k, "fused_rmsnorm_fp8_matmul")
     if vmem_capacity_bytes < 0:
         raise ValueError(f"vmem_capacity_bytes must be >= 0, got {vmem_capacity_bytes}")
     if vmem_capacity_bytes == 0:

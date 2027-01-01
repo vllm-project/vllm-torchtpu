@@ -85,7 +85,7 @@ import socket
 import threading
 import time
 from collections import Counter, defaultdict
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
@@ -127,7 +127,6 @@ from vllm_torchtpu.core.kv_cache_compat import (
     group_block_size,
     group_leaf_entries,
     group_leaf_specs,
-    group_named_specs,
     group_representative_entry,
     group_representative_spec,
     is_full_attention_entry,
@@ -136,12 +135,17 @@ from vllm_torchtpu.core.kv_cache_compat import (
     iter_leaf_specs,
     unwrap_layer_spec,
 )
+from vllm_torchtpu.kernels.raiden_staging import padded_row_bytes
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.offload.block_major_layout import (
     BlockMajorContract,
     resolve_block_major_contract,
 )
 from vllm_torchtpu.offload.metrics import SubBlockSourceCounts
+from vllm_torchtpu.offload.raiden_staging import (
+    STAGING_BLOCKS_KEY,
+    parse_staging_blocks,
+)
 
 if TYPE_CHECKING:
     import torch
@@ -190,6 +194,7 @@ def _store_server_ip(store_server_ip: str) -> str:
 
 
 _IP_LOCAL_PORT_RANGE_PATH = "/proc/sys/net/ipv4/ip_local_port_range"
+_IP_LOCAL_RESERVED_PORTS_PATH = "/proc/sys/net/ipv4/ip_local_reserved_ports"
 _DEFAULT_EPHEMERAL_PORT_RANGE = (32768, 60999)
 
 
@@ -208,10 +213,66 @@ def _get_ephemeral_port_range(
     return _DEFAULT_EPHEMERAL_PORT_RANGE
 
 
+def _get_reserved_port_ranges(
+    path: str = _IP_LOCAL_RESERVED_PORTS_PATH,
+) -> tuple[tuple[int, int], ...]:
+    """Read kernel-reserved local ports from ``ip_local_reserved_ports``.
+
+    The procfs file contains a comma-separated list of single ports and
+    inclusive ``low-high`` ranges (or is empty when none are reserved).
+    """
+    try:
+        with open(path, encoding="utf-8") as f:
+            raw = f.read().strip()
+    except OSError:
+        return ()
+    if not raw:
+        return ()
+    ranges: list[tuple[int, int]] = []
+    for token in raw.split(","):
+        token = token.strip()
+        if not token:
+            continue
+        try:
+            if "-" in token:
+                lo_str, hi_str = token.split("-", 1)
+                lo, hi = int(lo_str), int(hi_str)
+            else:
+                lo = hi = int(token)
+        except ValueError:
+            continue
+        if 0 <= lo <= hi <= 65535:
+            ranges.append((lo, hi))
+    return tuple(ranges)
+
+
+def refuse_ephemeral_ports(ports: Sequence[int]) -> None:
+    """Fail startup when a controller port lies in the ephemeral range and is
+    not excluded via ``ip_local_reserved_ports``, where a listener bound to
+    port 0 can hold it and take its workers' registrations."""
+    lo, hi = _get_ephemeral_port_range()
+    reserved = _get_reserved_port_ranges()
+    inside = [
+        port
+        for port in ports
+        if lo <= port <= hi and not any(r_lo <= port <= r_hi for r_lo, r_hi in reserved)
+    ]
+    if inside:
+        raise ValueError(
+            f"TPURaidenOffloadingConnector: controller ports {inside} fall in the "
+            f"ephemeral range {lo}-{hi} and are not listed in "
+            f"{_IP_LOCAL_RESERVED_PORTS_PATH}, where a listener bound to port 0 "
+            "can hold one and take its workers' registrations; reserve them via "
+            "net.ipv4.ip_local_reserved_ports or set raiden_controller_port "
+            f"outside {lo}-{hi}"
+        )
+
+
 # Host bytes behind one offloaded block, summed over every worker rank, as
 # recorded from the per-worker KV cache configs before the offloading spec is
 # built (see ``_patch_vllm_offload_all_ranks_kv_bytes``). None until recorded.
 _all_ranks_kv_bytes_per_block: int | None = None
+_per_rank_kv_bytes_per_block: tuple[int, ...] | None = None
 
 
 def _worker_kv_bytes_per_block(kv_cache_config: Any) -> int:
@@ -235,6 +296,15 @@ def _worker_kv_bytes_per_block(kv_cache_config: Any) -> int:
     )
 
 
+def parse_skip_draft_kv(extra_config: Mapping[str, Any]) -> bool:
+    """`kv_connector_extra_config["skip_draft_kv"]`, default false."""
+    return _parse_storage_flag(
+        extra_config.get("skip_draft_kv"),
+        default=False,
+        what="kv_connector_extra_config.skip_draft_kv",
+    )
+
+
 def record_all_ranks_kv_bytes_per_block(kv_cache_configs: Sequence[Any]) -> int:
     """Sum the per-worker bytes per block over all workers and remember it.
 
@@ -244,8 +314,10 @@ def record_all_ranks_kv_bytes_per_block(kv_cache_configs: Sequence[Any]) -> int:
     over the per-worker configs is what one worker's figure times the world
     size cannot give.
     """
-    global _all_ranks_kv_bytes_per_block
-    total = sum(_worker_kv_bytes_per_block(cfg) for cfg in kv_cache_configs)
+    global _all_ranks_kv_bytes_per_block, _per_rank_kv_bytes_per_block
+    per_rank = tuple(_worker_kv_bytes_per_block(cfg) for cfg in kv_cache_configs)
+    total = sum(per_rank)
+    _per_rank_kv_bytes_per_block = per_rank
     _all_ranks_kv_bytes_per_block = total
     return total
 
@@ -254,12 +326,17 @@ def all_ranks_kv_bytes_per_block() -> int | None:
     return _all_ranks_kv_bytes_per_block
 
 
+def per_rank_kv_bytes_per_block() -> tuple[int, ...] | None:
+    return _per_rank_kv_bytes_per_block
+
+
 # Per-layer KV cache specs of every worker, recorded from the per-worker KV
 # cache configs with the bytes per block (see
 # ``_patch_vllm_offload_all_ranks_kv_bytes``). The scheduler's own config keeps
 # one spec per `UniformTypeKVCacheSpecs` group, so this is where it sees every
 # layer. None until recorded.
 _all_ranks_leaf_kv_cache_specs: tuple[Any, ...] | None = None
+_per_rank_draft_kv_bytes_per_block: tuple[int, ...] | None = None
 
 
 def record_all_ranks_leaf_kv_cache_specs(
@@ -270,12 +347,21 @@ def record_all_ranks_leaf_kv_cache_specs(
     Called where `record_all_ranks_kv_bytes_per_block` is, from the same list,
     so the engine core and each worker record the same specs.
     """
-    global _all_ranks_leaf_kv_cache_specs
+    global _all_ranks_leaf_kv_cache_specs, _per_rank_draft_kv_bytes_per_block
     _all_ranks_leaf_kv_cache_specs = tuple(
         leaf
         for cfg in kv_cache_configs
         for group in cfg.kv_cache_groups
         for leaf in group_leaf_entries(group)
+    )
+    _per_rank_draft_kv_bytes_per_block = tuple(
+        sum(
+            leaf.page_size_bytes
+            for group in cfg.kv_cache_groups
+            for leaf in group_leaf_entries(group)
+            if is_draft_kv_leaf(leaf)
+        )
+        for cfg in kv_cache_configs
     )
     return _all_ranks_leaf_kv_cache_specs
 
@@ -324,6 +410,29 @@ def all_ranks_draft_kv_bytes_per_block() -> int:
         for leaf in _require_all_ranks_leaf_kv_cache_specs()
         if is_draft_kv_leaf(leaf)
     )
+
+
+def iter_named_kv_leaves(
+    layer_names: Iterable[str], kv_cache_spec: Any
+) -> Iterator[tuple[str, Any]]:
+    """Yield `(layer_name, leaf spec)` behind `kv_cache_spec`, the spec of
+    `layer_names`: a `UniformTypeKVCacheSpecs` names its own per-layer
+    leaves, any other spec is the leaf of every name."""
+    from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
+
+    if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
+        yield from kv_cache_spec.kv_cache_specs.items()
+    else:
+        for name in layer_names:
+            yield name, kv_cache_spec
+
+
+def iter_kv_cache_config_leaves(
+    kv_cache_config: KVCacheConfig,
+) -> Iterator[tuple[str, Any]]:
+    """Yield `(layer_name, leaf spec)` over every group of `kv_cache_config`."""
+    for group in kv_cache_config.kv_cache_groups:
+        yield from iter_named_kv_leaves(group.layer_names, group.kv_cache_spec)
 
 
 def iter_leaf_kv_cache_specs(kv_cache_spec):
@@ -381,6 +490,10 @@ def has_multi_shapes_kv_caches() -> bool:
         _attention_geometry_key(leaf) for leaf in leaves if _is_mla_family_leaf(leaf)
     }
     return len(geometries) > 1
+
+
+def _ignore_evictions(evicted_hashes: list[bytes]) -> None:
+    """Eviction callback left registered after the manager shuts down."""
 
 
 class RaidenLoadStoreSpec(LoadStoreSpec):
@@ -908,6 +1021,29 @@ class RaidenOffloadingManager(OffloadingManager):
             batch *= 2
         return resident_keys
 
+    def is_key_resident(self, key: OffloadKey) -> bool:
+        """Return True if every sub-hash of `key` is loadable under `lookup`'s
+        status rules, probed without pinning or mutating `_remote_slices`."""
+        sub_hashes = self._sub_hashes(key)
+        if not sub_hashes:
+            return False
+        allow_remote = self._enable_global
+        matches = self._probe(sub_hashes, enable_global=allow_remote)
+        if len(matches) < len(sub_hashes):
+            return False
+        loadable = (
+            self._block_status.HOST,
+            self._block_status.HOST_AND_HBM,
+            self._block_status.SHARED_STORAGE,
+        )
+        resident = {
+            sub_hash
+            for sub_hash, block in matches
+            if block.status in loadable
+            or (block.status == self._block_status.REMOTE and allow_remote)
+        }
+        return all(sub_hash in resident for sub_hash in sub_hashes)
+
     def touch(self, keys, req_context: ReqContext) -> None:
         # A lookup pins what it finds and releasing drops the entry back at
         # the Most Recently Used position, so probe-then-release is the touch:
@@ -1173,9 +1309,12 @@ class RaidenOffloadingManager(OffloadingManager):
 
     def shutdown(self) -> None:
         # Unregister first: the callback runs on a Raiden-owned thread and
-        # must not fire into a half-torn-down manager while jobs drain.
+        # must not fire into a half-torn-down manager while jobs drain. The
+        # binding takes a callable only (`set_eviction_callback(self,
+        # callback: object)` rejects None with a TypeError, which aborted the
+        # connector's shutdown before the drain), so swap in a no-op.
         if self._supports_eviction_callback:
-            self._store.set_eviction_callback(None)
+            self._store.set_eviction_callback(_ignore_evictions)
         if self._admissions:
             self.drain_jobs(set(self._admissions.keys()))
 
@@ -1430,6 +1569,21 @@ class RaidenOffloadingManager(OffloadingManager):
         self._admissions[job_id] = admission
         for sub_hash in sub_hashes:
             self._hash_to_admission[sub_hash] = admission
+
+    def abandon_load(self, keys: list[OffloadKey]) -> None:
+        """Give back what `prepare_load` took for keys that will never load.
+
+        Staged loads launch in parts (`raiden_staging`); when one part fails,
+        the parts not yet launched are dropped. Their local sub-hashes still
+        hold the lookup pins and their peer or storage sub-hashes still have
+        stashed slices: release the one, forget the other.
+        """
+        local: list[bytes] = []
+        for sub_hash in self._expand_keys(list(keys)):
+            if self._pending_remote_slices.pop(sub_hash, None) is None:
+                local.append(sub_hash)
+        if local:
+            self._store.release(local)
 
     def on_store_job_cancelled(self, keys: list[OffloadKey]) -> None:
         """A fence-pending (never admitted) store job was cancelled."""
@@ -1724,6 +1878,7 @@ def derive_offload_namespace(
     kv_leaf_counts: tuple[tuple[tuple[int, ...], int], ...] = (),
     drafter_model: tuple[str | None, str | None] | None = None,
     skip_draft_kv: bool = False,
+    staged_rows: bool = False,
 ) -> bytes:
     """Derive a deterministic compatibility namespace prefixed to every store and
     registry key.
@@ -1809,6 +1964,10 @@ def derive_offload_namespace(
     if skip_draft_kv:
         # Host blocks without the drafter's arrays are a different layout.
         material_fields += ("tpu-raiden-offload-ns4-skip-draft-kv",)
+    if staged_rows:
+        # Staged multi-shape offload (`raiden_staging`): a host block is one
+        # row of every page back to back, not one slot per array.
+        material_fields += ("tpu-raiden-offload-ns5-staged-rows",)
     material = repr(material_fields)
     return hashlib.sha256(material.encode()).digest()[:16]
 
@@ -2149,12 +2308,11 @@ def _iter_named_kv_leaves(
 ) -> Iterator[tuple[str, AttentionSpec]]:
     """Yield `(layer_name, spec)` for each full-attention, non-MLA (K/V)
     layer of `kv_cache_config`."""
-    for group in kv_cache_config.kv_cache_groups:
-        for name, leaf in group_named_specs(group).items():
-            if isinstance(leaf, FullAttentionSpec) and not isinstance(
-                leaf, MLAAttentionSpec
-            ):
-                yield name, leaf
+    for name, leaf in iter_kv_cache_config_leaves(kv_cache_config):
+        if isinstance(leaf, FullAttentionSpec) and not isinstance(
+            leaf, MLAAttentionSpec
+        ):
+            yield name, leaf
 
 
 def draft_kv_layer_names(kv_cache_config: KVCacheConfig) -> set[str]:
@@ -2982,6 +3140,8 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         # that hold different layers; without it, every rank holds the same
         # bytes only on a single stage.
         bytes_per_block_all_ranks = all_ranks_kv_bytes_per_block()
+        recorded_per_rank = per_rank_kv_bytes_per_block()
+        per_rank_payloads: tuple[int, ...] | None = None
         if bytes_per_block_all_ranks is None:
             if parallel.pp_size > 1:
                 raise ValueError(
@@ -2993,17 +3153,19 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             bytes_per_block_all_ranks = (
                 config.worker_kv_bytes_per_block * self.world_size
             )
+            per_rank_payloads = (config.worker_kv_bytes_per_block,) * self.world_size
+        elif (
+            recorded_per_rank is not None
+            and sum(recorded_per_rank) == bytes_per_block_all_ranks
+        ):
+            per_rank_payloads = recorded_per_rank
         # skip_draft_kv: keep the speculative drafter's K/V out of the host
         # store. Its layers are sliding-window, so after a host hit only its
         # last window is missing and the cost is draft acceptance on that
         # request; the target output is unaffected. Workers skip registering
         # those arrays (TPURaidenOffloadingConnector.register_kv_caches), so
         # the host bytes per block shrink by the same amount on every rank.
-        self.skip_draft_kv = _parse_storage_flag(
-            self.extra_config.get("skip_draft_kv"),
-            default=False,
-            what="kv_connector_extra_config.skip_draft_kv",
-        )
+        self.skip_draft_kv = parse_skip_draft_kv(self.extra_config)
         if self.skip_draft_kv:
             if vllm_config.speculative_config is None:
                 raise ValueError(
@@ -3033,13 +3195,45 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                     "in the recorded KV cache specs"
                 )
             bytes_per_block_all_ranks -= draft_bytes
+            if (
+                per_rank_payloads is not None
+                and _per_rank_draft_kv_bytes_per_block is not None
+                and len(_per_rank_draft_kv_bytes_per_block) == len(per_rank_payloads)
+                and sum(_per_rank_draft_kv_bytes_per_block) == draft_bytes
+            ):
+                per_rank_payloads = tuple(
+                    p - d
+                    for p, d in zip(
+                        per_rank_payloads, _per_rank_draft_kv_bytes_per_block
+                    )
+                )
+            else:
+                per_rank_payloads = None
         assert bytes_per_block_all_ranks > 0
+        self.bytes_per_block_all_ranks = bytes_per_block_all_ranks
+        # Block-major HBM staging for multi-shape KV (`raiden_staging`): each
+        # block moves as one DMA of a staging row instead of one per array.
+        self.staging_blocks = parse_staging_blocks(self.extra_config)
+        # Host bytes one block takes over all ranks. With staging rows every
+        # rank registers its host blocks at its own tile-padded row size
+        # (`_init_staging`), so the budget is spent at the sum of each rank's
+        # padded row (e.g. under PP > 1 where stages hold different layers).
+        host_bytes_per_block = bytes_per_block_all_ranks
+        if self.staging_blocks:
+            if per_rank_payloads is not None:
+                host_bytes_per_block = sum(
+                    padded_row_bytes(p) for p in per_rank_payloads
+                )
+            else:
+                host_bytes_per_block = self.world_size * padded_row_bytes(
+                    -(-bytes_per_block_all_ranks // self.world_size)
+                )
         self.offload_logical_blocks_capacity = int(
-            int(cpu_bytes_to_use) // bytes_per_block_all_ranks
+            int(cpu_bytes_to_use) // host_bytes_per_block
         )
         assert self.offload_logical_blocks_capacity > 0, (
             "TPURaidenOffloadingConnector: cpu_bytes_to_use too small for even one "
-            f"offloaded block ({bytes_per_block_all_ranks} bytes)"
+            f"offloaded block ({host_bytes_per_block} bytes)"
         )
         self.kernel_physical_blocks_capacity = (
             self.offload_logical_blocks_capacity * self.device_block_size_factor
@@ -3058,6 +3252,21 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         # makes per-replica -- set it explicitly whenever another party must
         # resolve this pool's spec.
         self.kv_pool_group = str(self.extra_config.get("kv_pool_group", ""))
+        self.prefix_lookup_log = _parse_storage_flag(
+            self.extra_config.get("prefix_lookup_log"),
+            default=False,
+            what="prefix_lookup_log",
+        )
+
+        if self.staging_blocks:
+            if not is_multi_shapes_geometry(per_block_shape):
+                raise ValueError(
+                    f"TPURaidenOffloadingConnector: {STAGING_BLOCKS_KEY} is for "
+                    "multi-shape KV caches; this layout registers one array "
+                    "per block already (see VLLM_TPU_BLOCK_MAJOR_KV)"
+                )
+            assert self.block_major_contract is None
+            assert self.device_block_size_factor == 1, self.device_block_size_factor
 
         # Generate the compatibility namespace hash to isolate global registry
         # entries across incompatible engine configurations.
@@ -3086,6 +3295,7 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             ),
             rope_in_graph=rope_in_graph_flag.in_graph_enabled(vllm_config),
             skip_draft_kv=self.skip_draft_kv,
+            staged_rows=self.staging_blocks > 0,
         )
 
         # Shared-memory host pools (RAIDEN_SHM_KEY) are currently unsupported.
@@ -3115,29 +3325,13 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         if dp_rank_local is None:
             dp_rank_local = dp_rank
         self.dp_rank = vllm_config.parallel_config.data_parallel_index
-        base_controller_port = int(
+        self._dp_rank_local = dp_rank_local
+        self._controller_port_base = int(
             self.extra_config.get("raiden_controller_port", _DEFAULT_CONTROLLER_PORT)
         )
-        self.raiden_controller_port = dp_rank_local + base_controller_port
+        self.raiden_controller_port = dp_rank_local + self._controller_port_base
         if isinstance(self.raiden_controller_port, int):
-            ephemeral_low, ephemeral_high = _get_ephemeral_port_range()
-            if ephemeral_low <= self.raiden_controller_port <= ephemeral_high:
-                logger.warning(
-                    "TPURaidenOffloadingConnector: raiden_controller_port %d "
-                    "(base=%d + dp_rank_local=%d) falls inside the host "
-                    "ephemeral port range %d..%d (%s); a client socket on this "
-                    "host may claim the port before KVCacheStore binds it. Set "
-                    "'raiden_controller_port' in kv_connector_extra_config "
-                    "outside ip_local_port_range (for example, < %d such as %d).",
-                    self.raiden_controller_port,
-                    base_controller_port,
-                    dp_rank_local,
-                    ephemeral_low,
-                    ephemeral_high,
-                    _IP_LOCAL_PORT_RANGE_PATH,
-                    ephemeral_low,
-                    _DEFAULT_CONTROLLER_PORT,
-                )
+            refuse_ephemeral_ports([self.raiden_controller_port])
         self.raiden_job_name = str(
             self.extra_config.get("raiden_job_name", f"vllm-offload-{config.engine_id}")
         )

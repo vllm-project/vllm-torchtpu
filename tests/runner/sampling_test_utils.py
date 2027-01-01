@@ -30,6 +30,7 @@ def _sampling_runner(
     top_k: int = 0,
     top_p: float = 1.0,
     spec_k: int | None = None,
+    synthetic: bool = False,
 ) -> TPUModelRunner:
     """A runner with only the state the chunk samplers read; the class binds
     its methods.
@@ -37,7 +38,7 @@ def _sampling_runner(
     Every request samples at ``temperature``, ``top_k`` and ``top_p``, with no
     top-k candidate blocks, and the batch's top-k and top-p flags follow those
     values. With ``spec_k``, drafts of up to ``spec_k`` tokens are verified
-    strictly.
+    strictly (or synthetically when ``synthetic=True``).
     """
     runner = object.__new__(TPUModelRunner)
     runner.input_batch = SimpleNamespace(no_top_k=top_k == 0, no_top_p=top_p == 1.0)
@@ -57,8 +58,8 @@ def _sampling_runner(
     if spec_k is not None:
         runner.speculative_config = SimpleNamespace(
             num_speculative_tokens=spec_k,
-            rejection_sample_method="strict",
-            synthetic_acceptance_rates=None,
+            rejection_sample_method="synthetic" if synthetic else "strict",
+            synthetic_acceptance_rates=[0.5] * spec_k if synthetic else None,
         )
         runner.rejection_sampler = RejectionSampler(
             runner.speculative_config, torch.device("cpu")

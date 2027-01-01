@@ -18,10 +18,11 @@ runner asks for one in `load_model`. With no registration (the default) the
 selection returns None and the ordinary runner and cache paths are unchanged.
 
 `ModelHooks` holds the runner's generic hook points, each a no-op by default
-and named for where it runs, never for a model: `on_load`, `before_capture`,
+and named for where it runs, never for a model: `on_load`,
+`profile_in_warmup`, `before_capture`,
 `after_warmup`, `try_forward`, `on_kv_cache_config`,
 `warmup_failure_is_fatal`, `sample_verify_chunk`, `verify_logits`,
-`skip_verify_precompile` and `precompile`. A factory may
+`skip_verify_precompile`, `precompile` and `get_model_all_reduce`. A factory may
 return a bare `ModelHooks` (the runner keeps its own inputs and cache; only
 the hooks apply) or a `ModelAdapter`, which subclasses it. `runner.model_hooks` is
 always set (`ModelHooks()` with no registration), so call sites do not branch.
@@ -53,6 +54,7 @@ from vllm_torchtpu.logger import init_logger
 if TYPE_CHECKING:
     import torch
 
+    from vllm_torchtpu.distributed.tpu_communicator import ModelAllReduce
     from vllm_torchtpu.kv_cache_materializer import LayerKVCache
 
 logger = init_logger(__name__)
@@ -112,6 +114,13 @@ class ModelHooks:
 
     def on_load(self, runner: Any) -> None:
         """End of `load_model` (target, draft and samplers loaded)."""
+
+    def profile_in_warmup(self, runner: Any) -> bool:
+        """`profile_run`: True compiles its one bucket inside a
+        `shape_variants.warmup()`, so a token-count branch takes the side that
+        bucket serves with and the KV cache leaves room for it. False (the
+        default) compiles it outside one, on the branch's other side."""
+        return False
 
     def before_capture(self, runner: Any) -> None:
         """Start of `capture_model`, once the token buckets are final and
@@ -192,9 +201,26 @@ class ModelHooks:
         model's own programs. Runs inside `_precompile_timed` (under
         `torch.no_grad()`, as serving does)."""
 
+    def get_model_all_reduce(self, runner: Any) -> ModelAllReduce | None:
+        """`load_model`, once the model and its drafter are loaded: the TP
+        all-reduce to install (`tpu_communicator.install_model_all_reduce`),
+        or None (the default) for vLLM's all-reduce. Must give the same
+        answer on every rank: a rank that gets None skips the install's
+        agreement all-gather, which the other ranks then wait in."""
+        return None
+
 
 class ModelAdapter(ModelHooks, abc.ABC):
-    """Model-owned runner extension; subclass it to opt in."""
+    """Model-owned runner extension; subclass it to opt in.
+
+    Attributes:
+        supports_pipeline_parallel: Set True on subclasses that support
+            pipeline parallelism (`pipeline_parallel_size > 1`), including
+            handling `through_handoff=True` in `dummy_run` and binding draft
+            layers only on the last pipeline stage.
+    """
+
+    supports_pipeline_parallel: bool = False
 
     @abc.abstractmethod
     def bind_model(self, model: torch.nn.Module) -> None:
@@ -216,8 +242,13 @@ class ModelAdapter(ModelHooks, abc.ABC):
         profile_prefix: int | None = None,
         *,
         dp_lockstep: bool = False,
+        through_handoff: bool = False,
     ) -> float | None:
-        """The dummy/profile forward; returns the wall time in ms when profiling."""
+        """The dummy/profile forward; returns the wall time in ms when profiling.
+
+        The runner passes `through_handoff=True` only when
+        `supports_pipeline_parallel` is True, during pipeline hand-off warmup.
+        """
 
     @abc.abstractmethod
     def get_kv_cache_spec(self) -> dict[str, Any]:
@@ -278,7 +309,8 @@ class ModelAdapter(ModelHooks, abc.ABC):
 
         When not None, the worker uses this number as the KV budget in place
         of the measured one; the adapter is responsible for leaving room for
-        anything its configuration needs.
+        anything its configuration needs (including
+        `runner.pp_handoff_hbm_reserve_bytes()` under pipeline parallelism).
         """
         return None
 
@@ -365,3 +397,13 @@ def model_hooks(runner: Any) -> ModelHooks:
     `__init__` (tests)."""
     hooks = getattr(runner, "__dict__", {}).get("model_hooks")
     return hooks if isinstance(hooks, ModelHooks) else NO_HOOKS
+
+
+def hooks_own_verify(hooks: ModelHooks) -> bool:
+    """Whether `hooks` override `verify_logits` or `sample_verify_chunk`, so
+    the model may compute or sample its spec-verify chunks itself."""
+    cls = type(hooks)
+    return (
+        cls.verify_logits is not ModelHooks.verify_logits
+        or cls.sample_verify_chunk is not ModelHooks.sample_verify_chunk
+    )

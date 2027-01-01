@@ -620,3 +620,28 @@ def test_long_prefill_threshold_needs_chunked_prefill(chunked_prefill, expected)
         adaptive_long_prefill_threshold=True,
     )
     assert SrptPrefillScheduler._long_prefill_threshold(scheduler, 3) == expected
+
+
+def test_tpu_model_runner_output_forwards_other_rank_decoding(shared_model_config):
+    import pickle
+
+    from vllm.v1.core.sched.output import SchedulerOutput
+
+    from vllm_torchtpu.runner.tpu_runner_async_output import TPUModelRunnerOutput
+
+    scheduler, _ = _build_real_scheduler(
+        shared_model_config, scheduler_cls=SrptPrefillScheduler
+    )
+    assert scheduler._other_rank_decoding is False
+
+    output_true = TPUModelRunnerOutput(req_ids=[], other_rank_decoding=True)
+    round_tripped_true = pickle.loads(pickle.dumps(output_true))
+    assert round_tripped_true.other_rank_decoding is True
+    scheduler.update_from_output(SchedulerOutput.make_empty(), round_tripped_true)
+    assert scheduler._other_rank_decoding is True
+
+    output_false = TPUModelRunnerOutput(req_ids=[], other_rank_decoding=False)
+    round_tripped_false = pickle.loads(pickle.dumps(output_false))
+    assert round_tripped_false.other_rank_decoding is False
+    scheduler.update_from_output(SchedulerOutput.make_empty(), round_tripped_false)
+    assert scheduler._other_rank_decoding is False

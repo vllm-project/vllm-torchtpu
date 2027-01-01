@@ -25,13 +25,16 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 # Compute rotary cos/sin in-graph from positions instead of indexing a
-# precomputed [max_position, rotary_dim] HBM table. Off by default.
-# TODO(#2747): flip the default to true once serving and nightly coverage are
-# validated; remove this key together with TPU_ROPE_CACHE_TRUNCATE and
-# TPU_ROPE_CACHE_ROW_MAJOR one release after the default flips to true.
+# precomputed [max_position, rotary_dim] HBM table. Off by default; set to
+# true in `--additional-config` to compute them in-graph.
+# TODO(#2747): turn it on by default once in-graph RoPE is as fast as the
+# table (for example with cos/sin computed once per forward instead of in
+# every rotary call); remove this key together with TPU_ROPE_CACHE_TRUNCATE
+# and TPU_ROPE_CACHE_ROW_MAJOR one release after that.
 KEY = "tpu_rope_in_graph"
 
 
 def in_graph_enabled(vllm_config: "VllmConfig | None") -> bool:
-    """Returns the setting; a non-bool value raises."""
+    """Returns whether in-graph RoPE is enabled (off unless set, and without a
+    VllmConfig); a non-bool raises."""
     return additional_config_bool(vllm_config, KEY)

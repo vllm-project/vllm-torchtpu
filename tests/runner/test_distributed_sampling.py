@@ -14,6 +14,8 @@
 """Tests for vocabulary-parallel distributed non-greedy sampling."""
 
 import contextlib
+import functools
+import inspect
 import logging
 import math
 import threading
@@ -23,24 +25,38 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 import torch
-from runner_output_test_utils import _host_copy_state
+from runner_output_test_utils import (
+    _host_copy_state,
+    _sample_tokens_runner,
+    run_sample_tokens,
+)
 from vllm import SamplingParams
 from vllm import logger as vllm_logger
 from vllm.lora.layers import LogitsProcessorWithLoRA
 from vllm.model_executor.layers import logits_processor as lp_module
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.sampling_params import StructuredOutputsParams
+from vllm.v1.outputs import LogprobsTensors
 
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.layers.adapter import dp_vocab_parallel
 from vllm_torchtpu.layers.adapter.sample import (
     distributed_sampling as distributed_sampling_ops,
 )
+from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
+    PLACEHOLDER_TOKEN_ID,
+    _random_rejection_sample_with_segment,
+)
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     MASKED_LOGIT_VALUE,
     apply_top_k_top_p,
 )
-from vllm_torchtpu.runner import distributed_sampling, tpu_runner, trace_replay
+from vllm_torchtpu.runner import (
+    distributed_sampling,
+    token_id_logprobs,
+    tpu_runner,
+    trace_replay,
+)
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.tpu_runner_async_output import AsyncTPUCopyState
 from vllm_torchtpu.runner.utils import VOCAB_PARALLEL_SAMPLING_KEY
@@ -750,29 +766,25 @@ def test_resolve_head_owner_ignores_ineligible_configs_with_warning():
     lora_owner.logits_processor.scale = 1.0
 
     ineligible_cases = [
-        (_Owner(shard, 16), False, True, "speculative decoding"),
-        (_Owner(tp1_shard, 8), False, False, "tp_size <= 1"),
-        (_Owner(shard, 16), True, False, "expert-parallel data parallelism"),
-        (_Owner(dp_shard, 16), True, False, "TPU_DP_VOCAB_PARALLEL"),
-        (_Owner(shard, 16, logits_as_input=True), False, False, "logits_as_input=True"),
-        (_Owner(shard, 16, soft_cap=0.0), False, False, "non-positive soft_cap"),
-        (_Owner(shard, 16, scale=0.0), False, False, "non-positive logit scale"),
-        (_Owner(added_shard, 16), False, False, "added vocabulary"),
+        (_Owner(tp1_shard, 8), False, "tp_size <= 1"),
+        (_Owner(shard, 16), True, "expert-parallel data parallelism"),
+        (_Owner(dp_shard, 16), True, "TPU_DP_VOCAB_PARALLEL"),
+        (_Owner(shard, 16, logits_as_input=True), False, "logits_as_input=True"),
+        (_Owner(shard, 16, soft_cap=0.0), False, "non-positive soft_cap"),
+        (_Owner(shard, 16, scale=0.0), False, "non-positive logit scale"),
+        (_Owner(added_shard, 16), False, "added vocabulary"),
         (
             _Owner(shard, 16, processor_cls=_CustomLogitsProcessor),
             False,
-            False,
             "_CustomLogitsProcessor",
         ),
-        (lora_owner, False, False, "LoRA-wrapped"),
-        (_Owner(no_buf_shard, 16), False, False, "not registered as buffers"),
+        (lora_owner, False, "LoRA-wrapped"),
+        (_Owner(no_buf_shard, 16), False, "not registered as buffers"),
     ]
-    for model, dp_lockstep, speculative, expected_substr in ineligible_cases:
+    for model, dp_lockstep, expected_substr in ineligible_cases:
         with _capture_vllm_logs(logging.WARNING) as records:
             assert (
-                distributed_sampling.resolve_head_owner(
-                    model, dp_lockstep=dp_lockstep, speculative=speculative
-                )
+                distributed_sampling.resolve_head_owner(model, dp_lockstep=dp_lockstep)
                 is None
             )
         assert any(expected_substr in r.getMessage() for r in records), (
@@ -907,6 +919,20 @@ def test_step_eligible_and_chunk_routing():
     assert not distributed_sampling.step_eligible(
         *_make_batch(SamplingParams(temperature=1.0), max_num_logprobs=1)
     )
+    # logprobs=0 asks for the sampled token alone, which the shards report
+    # only in raw_logprobs mode.
+    assert distributed_sampling.step_eligible(
+        *_make_batch(SamplingParams(temperature=1.0), max_num_logprobs=0)
+    )
+    for mode in ("raw_logits", "processed_logprobs", "processed_logits"):
+        assert not distributed_sampling.step_eligible(
+            *_make_batch(SamplingParams(temperature=1.0), max_num_logprobs=0),
+            logprobs_mode=mode,
+        )
+        assert distributed_sampling.step_eligible(
+            *_make_batch(SamplingParams(temperature=1.0), max_num_logprobs=None),
+            logprobs_mode=mode,
+        )
     assert not distributed_sampling.step_eligible(
         *_make_batch(SamplingParams(temperature=1.0), logprob_token_ids={"r0": [1, 2]})
     )
@@ -978,6 +1004,7 @@ def test_runner_distributed_sampling_step_gating():
     runner = object.__new__(TPUModelRunner)
     runner._distributed_sampling_owner = object()
     runner.vocab_size = 100000
+    runner.model_config = SimpleNamespace(logprobs_mode="raw_logprobs")
     runner._min_tokens = SimpleNamespace(any_in=lambda _idx: False)
     runner._repetition_penalty = SimpleNamespace(active=lambda _ib: False)
     runner._thinking_budget = None
@@ -986,6 +1013,19 @@ def test_runner_distributed_sampling_step_gating():
     runner.input_batch = ib_ok
     runner.requests = reqs_ok
     assert runner._distributed_sampling_step_eligible()
+
+    # Non-raw_logprobs modes must disable sharded logprobs=0 through the runner.
+    ib_lp0, reqs_lp0 = _make_batch(
+        SamplingParams(temperature=1.0, top_k=32, top_p=0.95), max_num_logprobs=0
+    )
+    runner.input_batch = ib_lp0
+    runner.requests = reqs_lp0
+    assert runner._distributed_sampling_step_eligible()
+    runner.model_config.logprobs_mode = "processed_logprobs"
+    assert not runner._distributed_sampling_step_eligible()
+    runner.model_config.logprobs_mode = "raw_logprobs"
+    runner.input_batch = ib_ok
+    runner.requests = reqs_ok
 
     # Preempted thinking-budget request not in input_batch does not block step.
     runner._thinking_budget = SimpleNamespace(requests={"preempted_req": 100})
@@ -1153,6 +1193,7 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         _pp_pending_kv_save_nan_check=None,
         execute_model_state=None,
         _update_states=lambda _so: None,
+        model_config=SimpleNamespace(max_logprobs=5, logprobs_mode="raw_logprobs"),
         scheduler_config=SimpleNamespace(async_scheduling=False),
         _mtp_prefill_only=False,
         _reorder_batch_for_rpa=lambda _so: (0, 0),
@@ -1167,6 +1208,7 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         _is_async_drafter=False,
         _greedy_head_owner=None,
         _distributed_sampling_owner=owner,
+        _candidate_head=None,
         vocab_size=128,
         _min_tokens=SimpleNamespace(any_in=lambda _idx: False),
         _min_tokens_batch_state=lambda: {},
@@ -1211,7 +1253,10 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
             or torch.full((h.shape[0], 1), 7, dtype=torch.int64)
         ),
         _attn_metadata_builder_ctx=SimpleNamespace(
-            mamba_state_indices=None, unified_mamba_state_indices=None, seq_lens=None
+            mamba_state_indices=None,
+            unified_mamba_state_indices=None,
+            seq_lens=None,
+            mamba_window_boundary=None,
         ),
         mamba_slot_read_offsets=None,
         speculative_config=None,
@@ -1233,6 +1278,7 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         "_readmit_trimmed_drafts",
         "_greedy_top_tokens_this_step",
         "_distributed_sampling_step_eligible",
+        "_candidate_sampling_step_width",
         "_finalize_hidden_states",
         "_maybe_select_logits_hidden_states",
         "_plain_chunk_processors",
@@ -1318,6 +1364,11 @@ def test_precompile_distributed_sampling_warms_all_subgraphs(monkeypatch):
     select_grad_modes: list[bool] = []
     seen_u: list[tuple[Mode, torch.Tensor]] = []
     seen_temp_dtypes: list[torch.dtype] = []
+    logprob_calls: list[tuple[torch.dtype, tuple[int, ...]]] = []
+
+    def _rec_logprobs(h: torch.Tensor, tokens: torch.Tensor) -> LogprobsTensors:
+        logprob_calls.append((h.dtype, tuple(tokens.shape)))
+        return LogprobsTensors(tokens, torch.zeros(tokens.shape), tokens[:, 0])
 
     def _rec_select(h: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
         select_grad_modes.append(torch.is_grad_enabled())
@@ -1338,7 +1389,9 @@ def test_precompile_distributed_sampling_warms_all_subgraphs(monkeypatch):
     runner = SimpleNamespace(
         _distributed_sampling_owner=owner,
         pcp_manager=None,
-        model_config=SimpleNamespace(get_hidden_size=lambda: 16),
+        model_config=SimpleNamespace(
+            get_hidden_size=lambda: 16, logprobs_mode="raw_logprobs"
+        ),
         device=torch.device("cpu"),
         _hidden_states_dtype=torch.bfloat16,
         num_tokens_paddings=[8, 16],
@@ -1353,6 +1406,7 @@ def test_precompile_distributed_sampling_warms_all_subgraphs(monkeypatch):
         sample_distributed_cutoff_search=lambda _h, t, k, _p, u: _rec_sample(
             Mode.SEARCH_TOPP if k is None else Mode.SEARCH_TOPK_TOPP, t, u
         ),
+        gather_distributed_sampled_logprobs=_rec_logprobs,
     )
     TPUModelRunner._precompile_distributed_sampling(runner)
     assert select_grad_modes and not any(select_grad_modes)
@@ -1370,6 +1424,13 @@ def test_precompile_distributed_sampling_warms_all_subgraphs(monkeypatch):
         assert u.shape[1] == distributed_sampling_ops.rng_width(
             mode_val, tp_size, v_loc
         )
+    assert logprob_calls == [(torch.bfloat16, (4, 1)), (torch.bfloat16, (8, 1))]
+
+    # Non-raw_logprobs modes never dispatch logprobs=0 to the shards, so skip warmup.
+    logprob_calls.clear()
+    runner.model_config.logprobs_mode = "processed_logprobs"
+    TPUModelRunner._precompile_distributed_sampling(runner)
+    assert logprob_calls == []
 
 
 _DTYPES = pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
@@ -1683,6 +1744,46 @@ def test_spmd_compile_graph_symmetry_across_tp_ranks(monkeypatch, tp_size):
             distributed_sampling_ops.sample_by_cutoff_search,
             (h, temps, top_k, top_p, u_temp),
         ),
+        (
+            distributed_sampling_ops.sampled_token_logprobs,
+            (h, torch.zeros((4, 1), dtype=torch.int64)),
+        ),
+        *(
+            (
+                functools.partial(
+                    distributed_sampling_ops.verify_spec_vocab_parallel, mode=mode
+                ),
+                (
+                    h,
+                    *_spec_metadata([[0], [0]]),
+                    1,
+                    temps[:2],
+                    top_k[:2],
+                    top_p[:2],
+                    torch.full((3,), 0.5),
+                    (u_tktp if mode is Mode.TOPK_TOPP else u_temp)[:2],
+                ),
+            )
+            for mode in Mode
+        ),
+        (
+            functools.partial(
+                distributed_sampling_ops.verify_spec_vocab_parallel,
+                mode=Mode.PURE_TEMP,
+                synthetic_conditional_rates=torch.tensor([0.5]),
+                synthetic_mode=True,
+            ),
+            (
+                h,
+                *_spec_metadata([[0], [0]]),
+                1,
+                temps[:2],
+                top_k[:2],
+                top_p[:2],
+                torch.full((3,), 0.5),
+                u_temp[:2],
+            ),
+        ),
     ):
         codes: list[str] = []
         for r in range(tp_size):
@@ -1911,3 +2012,599 @@ def test_cutoff_search_and_payload_compiled_matches_cpu(monkeypatch, dtype, use_
     )
     assert torch.equal(tpu_keep.cpu(), cpu_keep)
     assert torch.equal(tpu_tok.cpu(), cpu_tok)
+
+
+@_DTYPES
+@pytest.mark.parametrize("tp_size", [2, 8])
+def test_sampled_token_logprobs_match_full_logits(monkeypatch, dtype, tp_size):
+    """Logprobs and ranks equal ``gather_logprobs`` on the gathered logits, for
+    tokens on every shard, the argmax, the least likely token and a tie."""
+    gen = torch.Generator().manual_seed(tp_size)
+    vocab, hidden, rows = 9205, 16, 64
+    weight = torch.randn(vocab, hidden, generator=gen).to(dtype)
+    weight[11] = weight[7000]
+    # Leaves vocab padding on the last shard(s); its weights give huge logits.
+    shards = _shards(weight, tp_size, min_shard_rows=1280)
+    owners = [
+        distributed_sampling.resolve_head_owner(
+            _Owner(shard, vocab, scale=0.8), dp_lockstep=False
+        )
+        for shard in shards
+    ]
+    hidden_states = torch.randn(rows, hidden, generator=gen).to(dtype)
+    full_logits = torch.cat(
+        [
+            distributed_sampling_ops._prepare_shard_logits(owner, hidden_states)[0]
+            for owner in owners
+        ],
+        dim=-1,
+    )
+    tokens = torch.randint(0, vocab, (rows, 1), generator=gen)
+    tokens[0] = full_logits[0].argmax()
+    tokens[1] = full_logits[1, :vocab].argmin()
+    tokens[2] = 11
+    tokens[3] = vocab - 1
+
+    outs = _run_across_ranks(
+        lambda rank: distributed_sampling_ops.sampled_token_logprobs(
+            owners[rank], hidden_states, tokens
+        ),
+        tp_size,
+        monkeypatch,
+    )
+
+    logprobs, ranks = outs[0]
+    for rank_logprobs, rank_ranks in outs:
+        assert torch.equal(rank_logprobs, logprobs)
+        assert torch.equal(rank_ranks, ranks)
+    expected = token_id_logprobs.gather_logprobs(full_logits, tokens)
+    assert logprobs.dtype == expected.logprobs.dtype
+    assert ranks.dtype == expected.selected_token_ranks.dtype
+    assert torch.equal(ranks, expected.selected_token_ranks)
+    assert ranks[0] == 1 and ranks[1] == vocab and ranks[2] >= 2
+    torch.testing.assert_close(logprobs, expected.logprobs, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@torch.inference_mode()
+def test_sampled_token_logprobs_compiled_matches_cpu(monkeypatch, dtype):
+    """Compiled `sampled_token_logprobs` on a padded TPU shard matches CPU."""
+    monkeypatch.setattr(
+        distributed_sampling_ops, "tensor_model_parallel_all_reduce", lambda x: x
+    )
+    monkeypatch.setattr(
+        distributed_sampling_ops,
+        "tensor_model_parallel_all_gather",
+        lambda x, dim=-1: x,
+    )
+    vocab, shard_vocab, rows = 1800, 2048, 8
+    gen = torch.Generator().manual_seed(0)
+    shard_logits = (torch.randn(rows, shard_vocab, generator=gen) * 3.0).to(dtype)
+    # Huge values in the 248 padded columns must be masked to -inf by
+    # _prepare_shard_logits; also include a tie and a scattered -inf entry.
+    shard_logits[:, vocab:] = 1e4
+    shard_logits[:, 11] = shard_logits[:, 100]
+    shard_logits[:, 500] = float("-inf")
+
+    dummy_w = torch.zeros(shard_vocab, 1, dtype=dtype)
+    cpu_shard = _HeadShard(dummy_w, start=0, tp_size=1, num_pad=shard_vocab - vocab)
+    cpu_owner = _Owner(cpu_shard, vocab, scale=1.0, logits_as_input=True)
+    tokens = torch.randint(0, vocab, (rows, 1), generator=gen, dtype=torch.int32)
+    tokens[0] = shard_logits[0, :vocab].argmax()
+    # Pick the minimum finite token in row 1 (excluding the -inf entry at 500).
+    finite_row1 = torch.where(
+        torch.isfinite(shard_logits[1, :vocab]),
+        shard_logits[1, :vocab],
+        torch.full((vocab,), float("inf"), dtype=dtype),
+    )
+    tokens[1] = finite_row1.argmin()
+    tokens[2] = 11
+    tokens[3] = vocab - 1
+
+    cpu_lp, cpu_ranks = distributed_sampling_ops.sampled_token_logprobs(
+        cpu_owner, shard_logits.clone(), tokens
+    )
+    assert cpu_ranks[0] == 1 and cpu_ranks[1] == vocab - 1 and cpu_ranks[2] >= 2
+
+    tpu_shard = _HeadShard(dummy_w, start=0, tp_size=1, num_pad=shard_vocab - vocab).to(
+        "tpu"
+    )
+    tpu_owner = _Owner(tpu_shard, vocab, scale=1.0, logits_as_input=True)
+    compiled = torch.compile(
+        lambda x, t: distributed_sampling_ops.sampled_token_logprobs(tpu_owner, x, t),
+        backend="tpu",
+        fullgraph=True,
+        dynamic=False,
+    )
+    tpu_lp, tpu_ranks = compiled(shard_logits.to("tpu"), tokens.to("tpu"))
+    assert torch.equal(tpu_ranks.cpu(), cpu_ranks)
+    torch.testing.assert_close(tpu_lp.cpu(), cpu_lp, rtol=1e-4, atol=1e-4)
+
+
+def test_sample_tokens_reports_logprobs_of_distributed_chunks():
+    """A ``logprobs=0`` step gathers each distributed chunk's logprobs from its
+    hidden states. The runner stub has no ``gather_sampled_token_logprobs`` or
+    ``gather_logprobs``, so reading them off full logits would raise."""
+    hidden = [torch.full((2, 8), 1.0), torch.full((4, 8), 2.0)]
+    runner = _sample_tokens_runner(
+        hidden,
+        [2, 3],
+        _sample_distributed=lambda h, _mode, start, _end, _gen: (
+            torch.arange(start, start + h.shape[0]).unsqueeze(-1)
+        ),
+        gather_distributed_sampled_logprobs=lambda h, tokens: LogprobsTensors(
+            logprob_token_ids=tokens.to(torch.int32),
+            logprobs=-h[:, :1] - tokens,
+            selected_token_ranks=tokens[:, 0].to(torch.int32) + 1,
+        ),
+    )
+    runner.execute_model_state.distributed_sampling_modes = [
+        Mode.TOPK_TOPP,
+        Mode.SEARCH_TOPP,
+    ]
+    batch = runner.input_batch
+    batch.all_greedy = False
+    batch.max_num_logprobs = 0
+    batch.num_logprobs = dict.fromkeys(batch.req_ids, 0)
+
+    out = run_sample_tokens(runner)
+
+    assert out.sampled_token_ids == [[0], [1], [2], [3], [4]]
+    assert out.logprobs.logprob_token_ids.tolist() == [[0], [1], [2], [3], [4]]
+    assert out.logprobs.logprobs.tolist() == [[-1.0], [-2.0], [-4.0], [-5.0], [-6.0]]
+    assert out.logprobs.sampled_token_ranks.tolist() == [1, 2, 3, 4, 5]
+
+
+def _spec_metadata(
+    drafts: list[list[int]], padding_drafts: int = 1
+) -> tuple[torch.Tensor, ...]:
+    """Draft metadata of ``verify_spec_vocab_parallel``, in argument order.
+
+    Request ``b`` owns ``len(drafts[b]) + 1`` consecutive hidden-state rows:
+    one per draft, then its bonus row. ``padding_drafts`` slots with an
+    out-of-range segment follow the drafts.
+    """
+    starts = np.cumsum([0] + [len(d) + 1 for d in drafts]).tolist()
+    pad = [0] * padding_drafts
+    slots = [(b, j) for b, d in enumerate(drafts) for j in range(len(d))]
+    return (
+        torch.tensor([t for d in drafts for t in d] + pad, dtype=torch.int32),
+        torch.tensor([len(d) for d in drafts], dtype=torch.int32),
+        torch.tensor([starts[b] + j for b, j in slots] + pad, dtype=torch.int32),
+        torch.tensor(
+            [starts[b] + len(d) for b, d in enumerate(drafts)], dtype=torch.int32
+        ),
+        torch.tensor([b for b, _ in slots] + [len(drafts)] * len(pad)),
+        torch.tensor([j for _, j in slots] + pad, dtype=torch.int32),
+    )
+
+
+def _run_spec_verify(
+    monkeypatch,
+    full_logits: torch.Tensor,
+    drafts: list[list[int]],
+    tp_size: int,
+    mode: Mode,
+    temperatures: torch.Tensor,
+    top_k: torch.Tensor,
+    top_p: torch.Tensor,
+    accept_u: torch.Tensor,
+    *,
+    max_draft_tokens: int,
+    padding_drafts: int = 1,
+    **kwargs,
+) -> torch.Tensor:
+    """Runs ``verify_spec_vocab_parallel`` on ``tp_size`` simulated TP ranks.
+
+    The hidden-state rows of ``_spec_metadata`` are the rows of ``full_logits``
+    [N, V]: each rank's head returns its slice of the selected rows as is.
+    ``accept_u`` covers the padding slots too.
+
+    Returns:
+      The tokens every rank returns. [B, max_draft_tokens + 1]
+    """
+    num_rows, vocab = full_logits.shape
+    shards = _shards(full_logits.T.contiguous(), tp_size, min_shard_rows=1)
+    for shard in shards:
+        # A matmul would turn -inf into NaN; the hidden state holds the row
+        # to return.
+        shard.quant_method = SimpleNamespace(
+            apply=lambda layer, hidden, bias=None: layer.weight.T[hidden[:, 0].long()]
+        )
+    owners = [_Owner(shard, vocab) for shard in shards]
+    hidden = torch.arange(num_rows, dtype=torch.float32).unsqueeze(-1)
+    _, shard_vocab = distributed_sampling.head_tp_and_shard_vocab(owners[0])
+    width = distributed_sampling_ops.rng_width(mode, tp_size, shard_vocab)
+    sample_u = torch.rand(
+        (len(drafts), width), generator=torch.Generator().manual_seed(1)
+    )
+    tokens = _run_across_ranks(
+        lambda rank: distributed_sampling_ops.verify_spec_vocab_parallel(
+            owners[rank],
+            hidden,
+            *_spec_metadata(drafts, padding_drafts),
+            max_draft_tokens,
+            temperatures,
+            top_k,
+            top_p,
+            accept_u,
+            sample_u,
+            mode=mode,
+            **kwargs,
+        ),
+        tp_size,
+        monkeypatch,
+    )
+    assert len(tokens) == tp_size
+    for rank_tokens in tokens:
+        assert rank_tokens.dtype == torch.int32
+        assert torch.equal(rank_tokens, tokens[0])
+    return tokens[0]
+
+
+# Per mode, the (top_k, top_p) of four requests.
+_SPEC_VERIFY_PARAMS = {
+    Mode.TOPK_TOPP: ([5, 50, 3, 100], [0.9, 1.0, 1.0, 0.8]),
+    Mode.PURE_TEMP: ([0, 0, 0, 0], [1.0, 1.0, 1.0, 1.0]),
+    Mode.SEARCH_TOPP: ([0, 0, 0, 0], [0.9, 0.6, 1.0, 0.8]),
+    Mode.SEARCH_TOPK_TOPP: ([150, 0, 5, 120], [1.0, 0.9, 0.9, 0.8]),
+}
+_SPEC_MODES = pytest.mark.parametrize("mode", list(Mode))
+
+
+@_TP_SIZES
+@_DTYPES
+@_SPEC_MODES
+def test_spec_verify_accepts_like_the_full_vocab_rejection_sampler(
+    monkeypatch, mode, dtype, tp_size
+):
+    """On the same accept draws, every request keeps the drafts that the
+    full-vocabulary ``RejectionSampler`` keeps and then emits one token: the
+    argmax on the greedy request, otherwise a token that the row of its first
+    rejected draft (or its bonus row) keeps, never the rejected draft."""
+    max_draft_tokens, greedy_request = 3, 2
+    # Each draft's rank in the logit order of its row; None is a placeholder.
+    draft_ranks = [[0, 0, 0], [0, 1, 400], [0, 0, 1], [0, None, 0], []]
+    num_requests = len(draft_ranks)
+    row_starts = np.cumsum([0] + [len(ranks) + 1 for ranks in draft_ranks])
+    full_logits = _spread_logits(int(row_starts[-1]), dtype)
+    by_rank = full_logits.argsort(dim=-1, descending=True)
+    drafts = [
+        [
+            PLACEHOLDER_TOKEN_ID if rank is None else int(by_rank[start + j, rank])
+            for j, rank in enumerate(ranks)
+        ]
+        for start, ranks in zip(row_starts, draft_ranks, strict=False)
+    ]
+    top_k, top_p = _SPEC_VERIFY_PARAMS[mode]
+    temperatures = _column([1.0, 0.7, 0.0, 2.0, 1.0])
+    top_k = _column([*top_k, top_k[0]], torch.int32)
+    top_p = _column([*top_p, top_p[0]])
+    md = _spec_metadata(drafts)
+    num_slots = md[0].shape[0]
+    accept_u = torch.rand(num_slots, generator=torch.Generator().manual_seed(3))
+
+    tokens = _run_spec_verify(
+        monkeypatch,
+        full_logits,
+        drafts,
+        tp_size,
+        mode,
+        temperatures,
+        top_k,
+        top_p,
+        accept_u,
+        max_draft_tokens=max_draft_tokens,
+    )
+
+    draft_ids, num_draft_tokens, target_rows, _, segment_ids, group_indices = md
+    request = segment_ids.clamp(max=num_requests - 1)
+    bonus_marker = -7
+    # The compiled sampler needs a TPU; its Python body runs anywhere.
+    reference = inspect.unwrap(_random_rejection_sample_with_segment)(
+        draft_ids,
+        full_logits[target_rows],
+        num_draft_tokens,
+        torch.full((num_requests,), bonus_marker, dtype=torch.int32),
+        segment_ids,
+        group_indices,
+        max_draft_tokens,
+        temperatures[request],
+        top_k[request],
+        top_p[request],
+        accept_u,
+        torch.rand(
+            (num_slots, _SEARCH_VOCAB), generator=torch.Generator().manual_seed(4)
+        ),
+        None,
+        False,
+    )
+    num_accepted = (reference != PLACEHOLDER_TOKEN_ID).sum(dim=-1, keepdim=True) - 1
+    not_sampled = torch.arange(max_draft_tokens + 1).unsqueeze(0) != num_accepted
+    assert torch.equal(tokens[not_sampled], reference[not_sampled])
+
+    sampled = tokens.gather(1, num_accepted).squeeze(1).long()
+    sampled_rows = torch.from_numpy(row_starts[:-1]) + num_accepted.squeeze(1)
+    got_bonus = reference.gather(1, num_accepted).squeeze(1) == bonus_marker
+    assert got_bonus[1:].tolist() == [False, False, False, True]
+    assert num_accepted[greedy_request] == 2
+    padded_drafts = torch.tensor(
+        [d + [PLACEHOLDER_TOKEN_ID] * (max_draft_tokens + 1 - len(d)) for d in drafts]
+    )
+    assert (sampled != padded_drafts.gather(1, num_accepted).squeeze(1)).all()
+    assert sampled[greedy_request] == full_logits[sampled_rows[greedy_request]].argmax()
+    random_requests = [b for b in range(num_requests) if b != greedy_request]
+    kept = _float32_oracle_support(
+        full_logits[sampled_rows[random_requests]],
+        temperatures[random_requests],
+        top_k[random_requests],
+        top_p[random_requests],
+    )
+    assert kept.gather(1, sampled[random_requests].unsqueeze(1)).all()
+
+
+@_SPEC_MODES
+def test_spec_verify_emits_the_target_distribution(monkeypatch, mode):
+    """With one draft per request, always the most likely token of its row,
+    the first emitted token follows the draft row's target distribution and
+    the token after an accepted draft follows the bonus row's."""
+    vocab, num_requests = 48, 2048
+    gen = torch.Generator().manual_seed(11)
+    pair = torch.stack([-0.5 * torch.randperm(vocab, generator=gen) for _ in range(2)])
+    draft = int(pair[0].argmax())
+    top_k, top_p = _SPEC_VERIFY_PARAMS[mode]
+    top_k = torch.full((num_requests, 1), min(top_k[0], 20), dtype=torch.int32)
+    top_p = torch.full((num_requests, 1), top_p[0])
+    target = apply_top_k_top_p(pair.clone(), top_k[:2], top_p[:2]).softmax(dim=-1)
+
+    tokens = _run_spec_verify(
+        monkeypatch,
+        pair.repeat(num_requests, 1),
+        [[draft]] * num_requests,
+        2,
+        mode,
+        torch.ones((num_requests, 1)),
+        top_k,
+        top_p,
+        torch.rand(num_requests + 1, generator=gen),
+        max_draft_tokens=1,
+    )
+
+    accepted = tokens[:, 1] != PLACEHOLDER_TOKEN_ID
+    assert (tokens[accepted, 0] == draft).all()
+    for row, emitted, max_tvd in (
+        (0, tokens[:, 0], 0.05),
+        (1, tokens[accepted, 1], 0.08),
+    ):
+        counts = torch.bincount(emitted.long(), minlength=vocab)
+        assert counts[target[row] == 0].sum() == 0
+        tvd = 0.5 * (counts / counts.sum() - target[row]).abs().sum()
+        assert tvd < max_tvd, tvd
+
+
+def _masked_row(vocab: int, finite: dict[int, float]) -> torch.Tensor:
+    """A ``[vocab]`` row of ``-inf`` except the ``finite`` ``{token: logit}``."""
+    row = torch.full((vocab,), float("-inf"))
+    for token, logit in finite.items():
+        row[token] = logit
+    return row
+
+
+@_DTYPES
+@_SPEC_MODES
+def test_spec_verify_masked_tied_and_non_finite_rows(monkeypatch, mode, dtype):
+    """Rows with fewer finite tokens than ``top_k``, split over both shards
+    of a 7-token vocabulary whose last shard ends in one padding column."""
+    vocab = 7
+    two = _masked_row(vocab, {1: 0.0, 5: 0.0})
+    one = _masked_row(vocab, {2: 1.0})
+    bonus = _masked_row(vocab, {3: 0.0, 6: 1.0})
+    tie = _masked_row(vocab, {0: 1.0, 2: 4.0, 6: 4.0})
+    pos_inf = _masked_row(vocab, {1: 3.0, 4: float("inf")})
+    pos_inf_tie = _masked_row(vocab, {2: float("inf"), 6: float("inf")})
+    overflow_hi = _masked_row(vocab, {1: 1e38, 6: 2e38})
+    empty = _masked_row(vocab, {})
+    # (rows, drafts, accept draws, temperature, expected tokens);
+    # a set holds the tokens that a sampled position may take.
+    requests = [
+        # p(5) = 0.5 and p(2) = 1 accept; the bonus row is sampled.
+        ([two, one, bonus], [5, 2], [0.4, 0.99], 1.0, [5, 2, {3, 6}]),
+        # p(5) = 0.5 rejects, which leaves token 1 alone.
+        ([two, one, bonus], [5, 2], [0.6, 0.0], 1.0, [1, -1, -1]),
+        # A masked draft, the padding column, and an id beyond every shard.
+        ([two, bonus], [0], [0.0], 1.0, [{1, 5}, -1, -1]),
+        ([two, bonus], [7], [0.0], 1.0, [{1, 5}, -1, -1]),
+        ([two, bonus], [100], [0.0], 1.0, [{1, 5}, -1, -1]),
+        # Greedy: the lower id of a cross-shard tie is the argmax.
+        ([tie, bonus], [6], [0.0], 0.0, [2, -1, -1]),
+        ([tie, bonus], [2], [0.99], 0.0, [2, 6, -1]),
+        # +inf, overflowed logits / T, and all -inf rows resolve to greedy.
+        ([pos_inf, empty], [4], [0.99], 1.0, [4, 0, -1]),
+        ([pos_inf, bonus], [1], [0.0], 1.0, [4, -1, -1]),
+        ([pos_inf_tie, bonus], [6], [0.0], 1.0, [2, -1, -1]),
+        ([overflow_hi, bonus], [0], [0.0], 1e-4, [6, -1, -1]),
+        ([bonus], [], [], 1.0, [{3, 6}, -1, -1]),
+    ]
+    rows = [row for request in requests for row in request[0]]
+    accept_u = [u for request in requests for u in request[2]]
+    tokens = _run_spec_verify(
+        monkeypatch,
+        torch.stack(rows).to(dtype),
+        [request[1] for request in requests],
+        2,
+        mode,
+        _column([request[3] for request in requests]),
+        torch.full((len(requests), 1), 5, dtype=torch.int32),
+        torch.ones((len(requests), 1)),
+        torch.tensor([*accept_u, 0.0]),
+        max_draft_tokens=2,
+    )
+    for got, request in zip(tokens.tolist(), requests, strict=True):
+        for token, allowed in zip(got, request[4], strict=True):
+            allowed = allowed if isinstance(allowed, set) else {allowed}
+            assert token in allowed, (got, request[4])
+
+
+@_DTYPES
+@_SPEC_MODES
+def test_spec_verify_non_finite_synthetic_rejection_uses_greedy(
+    monkeypatch, mode, dtype
+):
+    """Synthetically rejecting a +inf (or overflowed logits / T) draft with
+    ``top_p == 1.0`` must fall back to greedy rather than sampling another
+    finite token."""
+    vocab = 7
+    pos_inf = _masked_row(vocab, {1: 3.0, 4: float("inf")})
+    overflow = _masked_row(vocab, {1: 1.0, 5: 1e38})
+    bonus = _masked_row(vocab, {3: 0.0})
+    tokens = _run_spec_verify(
+        monkeypatch,
+        torch.stack([pos_inf, bonus, overflow, bonus]).to(dtype),
+        [[4], [5]],
+        2,
+        mode,
+        _column([1.0, 1e-4]),
+        torch.full((2, 1), 5, dtype=torch.int32),
+        torch.ones((2, 1)),
+        torch.full((3,), 0.5),
+        max_draft_tokens=1,
+        synthetic_conditional_rates=torch.tensor([0.0]),
+        synthetic_mode=True,
+    )
+    assert tokens.tolist() == [[4, -1], [5, -1]]
+
+
+@_SPEC_MODES
+@pytest.mark.parametrize("padding_drafts", [0, 1])
+def test_spec_verify_without_drafts_samples_each_bonus_row(
+    monkeypatch, mode, padding_drafts
+):
+    """Covers both the T == 0 branch and a padding-only draft slot."""
+    vocab = 7
+    rows = [_masked_row(vocab, {3: 0.0}), _masked_row(vocab, {1: 0.0, 6: 0.0})]
+    tokens = _run_spec_verify(
+        monkeypatch,
+        torch.stack(rows),
+        [[], []],
+        2,
+        mode,
+        _column([1.0, 1.0]),
+        _column([5, 5], torch.int32),
+        _column([1.0, 1.0]),
+        torch.zeros(padding_drafts),
+        max_draft_tokens=1,
+        padding_drafts=padding_drafts,
+    )
+    assert tokens[:, 1].tolist() == [PLACEHOLDER_TOKEN_ID] * 2
+    assert tokens[0, 0] == 3
+    assert int(tokens[1, 0]) in (1, 6)
+
+
+@_SPEC_MODES
+def test_spec_verify_synthetic_rates_replace_the_accept_test(monkeypatch, mode):
+    """Conditional rates [1, 0, 1] accept position 0 and reject position 1
+    whatever the target probabilities. A placeholder draft is still rejected,
+    and a rejected draft that held all the mass is emitted as the argmax."""
+    vocab = 7
+    likely = _masked_row(vocab, {1: 0.0, 5: 9.0})
+    one = _masked_row(vocab, {2: 1.0})
+    bonus = _masked_row(vocab, {3: 0.0})
+    rows = [likely, likely, likely, bonus, one, bonus, likely, one, one, bonus]
+    tokens = _run_spec_verify(
+        monkeypatch,
+        torch.stack(rows),
+        [[5, 5, 5], [PLACEHOLDER_TOKEN_ID], [1, 2, 2]],
+        2,
+        mode,
+        _column([1.0] * 3),
+        _column([5] * 3, torch.int32),
+        _column([1.0] * 3),
+        torch.full((8,), 0.5),
+        max_draft_tokens=3,
+        synthetic_conditional_rates=torch.tensor([1.0, 0.0, 1.0]),
+        synthetic_mode=True,
+    )
+    assert tokens.tolist() == [[5, 1, -1, -1], [2, -1, -1, -1], [1, 2, -1, -1]]
+
+
+def test_spec_verify_synthetic_mode_requires_rates():
+    with pytest.raises(ValueError, match="synthetic_conditional_rates"):
+        distributed_sampling_ops.verify_spec_vocab_parallel(
+            torch.nn.Module(),
+            *[torch.zeros(0)] * 7,
+            1,
+            *[torch.zeros(0)] * 5,
+            mode=Mode.PURE_TEMP,
+            synthetic_mode=True,
+        )
+
+
+@pytest.mark.tpu_test
+@_DTYPES
+@_SPEC_MODES
+@torch.inference_mode()
+def test_spec_verify_compiled_matches_cpu(monkeypatch, device, mode, dtype):
+    """Compiled on TPU, the last of two shards (one padding column) returns
+    the tokens it returns on CPU; the collectives stand in a second rank with
+    the same payload."""
+    monkeypatch.setattr(
+        distributed_sampling_ops,
+        "tensor_model_parallel_all_gather",
+        lambda t, dim=-1: torch.cat([t, t], dim=dim),
+    )
+    monkeypatch.setattr(
+        distributed_sampling_ops, "tensor_model_parallel_all_reduce", lambda t: 2 * t
+    )
+    vocab, max_draft_tokens = 2001, 3
+    draft_lens = [3, 2, 0, 3]
+    num_rows = sum(n + 1 for n in draft_lens)
+    gen = torch.Generator().manual_seed(0)
+    # One-hot hidden states keep the LM-head matmul exact across CPU and TPU
+    # MXU rounding so the comparison isolates the sampling ops.
+    weight = (torch.randn(vocab, num_rows, generator=gen) * 3.0).to(dtype)
+    shard = _shards(weight, 2, min_shard_rows=1)[1]
+    owner = _Owner(shard, vocab)
+    start = int(shard.org_vocab_start_index)
+    hidden = torch.eye(num_rows, dtype=dtype)
+    top_tokens = start + (hidden @ shard.weight.T)[:, : vocab - start].argmax(dim=-1)
+    rows = iter(top_tokens.tolist())
+    drafts = []
+    for n in draft_lens:
+        drafts.append([next(rows) for _ in range(n)])
+        next(rows)
+    drafts[1][1] = PLACEHOLDER_TOKEN_ID
+    top_k, top_p = _SPEC_VERIFY_PARAMS[mode]
+    width = distributed_sampling_ops.rng_width(mode, 2, shard.weight.shape[0])
+    # TOPK_TOPP extracts candidates with sorted=False, so slot order differs
+    # between CPU and TPU; a constant sample_u keeps the draw order-invariant
+    # while still checking accept/reject, exclusion, collapse, and scatter.
+    sample_u = (
+        torch.full((len(drafts), width), 0.5)
+        if mode is Mode.TOPK_TOPP
+        else torch.rand((len(drafts), width), generator=gen).clamp(1e-4, 1.0 - 1e-4)
+    )
+    args = (
+        hidden,
+        *_spec_metadata(drafts),
+        max_draft_tokens,
+        _column([1.0, 0.7, 0.0, 2.0]),
+        _column(top_k, torch.int32),
+        _column(top_p),
+        torch.rand(sum(draft_lens) + 1, generator=gen),
+        sample_u,
+    )
+
+    def run(owner, *args):
+        return distributed_sampling_ops.verify_spec_vocab_parallel(
+            owner, *args, mode=mode
+        )
+
+    expected = run(owner, *args)
+    assert (expected[:, 0] != PLACEHOLDER_TOKEN_ID).all()
+
+    torch._dynamo.reset()
+    shard.weight = shard.weight.to(device)
+    tpu_args = [a.to(device) if isinstance(a, torch.Tensor) else a for a in args]
+    got = tpu_compile(run)(owner.to(device), *tpu_args)
+    assert torch.equal(got.cpu(), expected)

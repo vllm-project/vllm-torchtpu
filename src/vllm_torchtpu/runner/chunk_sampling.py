@@ -28,6 +28,8 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from vllm_torchtpu.layers.adapter.sample.candidate_sampling import CandidateLogits
+from vllm_torchtpu.runner import candidate_sampling, spec_verify_argmax
 from vllm_torchtpu.runner import min_tokens as min_tokens_mask
 from vllm_torchtpu.runner.model_adapters import VerifyChunk, model_hooks
 
@@ -196,7 +198,7 @@ def sample_plain_chunk(
 def sample_spec_verify_chunk(
     runner: TPUModelRunner,
     step: StepContext,
-    logits: torch.Tensor,
+    logits: torch.Tensor | CandidateLogits,
     md: SpecDecodeMetadata,
     cur_start_idx: int,
     cur_end_idx: int,
@@ -214,7 +216,21 @@ def sample_spec_verify_chunk(
     ``ModelHooks.sample_verify_chunk`` may sample the chunk itself; with
     ``chunk_context`` ``(mamba_indices, num_reqs, draft_chunk)`` from
     ``sample_tokens``'s verify loop, it may return ``(tokens, read_offsets)``.
+    ``logits`` held as ``CandidateLogits`` (steps
+    ``_candidate_sampling_step_width`` admits) verify from per-shard candidates,
+    before the hook.
     """
+    if isinstance(logits, CandidateLogits):
+        assert not processors, "candidate verify takes no chunk processors"
+        return candidate_sampling.sample_verify_chunk(
+            runner,
+            logits,
+            md,
+            cur_start_idx,
+            cur_end_idx,
+            step.sampling_generator,
+            step.min_toks,
+        )
     mamba_indices, chunk_num_reqs, draft_chunk = chunk_context or (None, 0, None)
     owned = model_hooks(runner).sample_verify_chunk(
         runner,
@@ -281,8 +297,10 @@ def sample_spec_verify_chunk(
                     min_toks, cur_start_idx, draft_lengths.tolist()
                 )
         if step.all_greedy and step.grammar_output is None and not processors:
-            bonus_token_ids, target_logits = runner.spec_bonus_and_target_logits(
-                logits, md.bonus_logits_indices, md.target_logits_indices
+            bonus_token_ids, target_argmax = (
+                spec_verify_argmax.spec_bonus_and_target_argmax(
+                    logits, md.bonus_logits_indices, md.target_logits_indices
+                )
             )
         else:
             bonus_logits, target_logits = runner.spec_gather_bonus_and_target_logits(

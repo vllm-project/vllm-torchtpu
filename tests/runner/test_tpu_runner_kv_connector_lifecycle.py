@@ -79,6 +79,7 @@ def _fake_runner(method, is_async, verify, propose, fence=False):
         num_prompt_logprobs={},
         _thinking_budget=None,
         _trace_replay=None,
+        model_config=SimpleNamespace(max_logprobs=5),
         execute_model_state=SimpleNamespace(
             scheduler_output=scheduler_output,
             draft_chunks=[],
@@ -87,6 +88,7 @@ def _fake_runner(method, is_async, verify, propose, fence=False):
             spec_decode_metadata_list=[object() if verify else None],
             mamba_state_indices_list=None,
             mamba_boundary_plans=None,
+            mamba_window_boundaries=None,
             pooler_output_list=[],
             top_tokens=False,
             distributed_sampling_modes=[],
@@ -129,6 +131,7 @@ def _fake_runner(method, is_async, verify, propose, fence=False):
         _min_tokens_batch_state=lambda: {},
         _repetition_penalty=SimpleNamespace(begin_step=lambda _batch: False),
         _update_mamba_slot_read_offsets=lambda *_args: None,
+        _two_slot_ckpts=False,
         _update_num_xla_graphs=lambda *_args: None,
         _modify_prev_results=lambda: None,
         _sync_replicated_drafts_across_tp=lambda drafts: drafts,

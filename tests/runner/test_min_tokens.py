@@ -31,7 +31,7 @@ from vllm.sampling_params import StructuredOutputsParams
 from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
 
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import RejectionSampler
-from vllm_torchtpu.runner import chunk_sampling, min_tokens
+from vllm_torchtpu.runner import chunk_sampling, min_tokens, spec_verify_argmax
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.tpu_runner_async_output import (
     AsyncPreResults,
@@ -769,7 +769,7 @@ def test_plain_step_logprobs_come_from_the_unmasked_logits():
             tokens.view(-1, 1), torch.zeros(1, 1), torch.zeros(1, dtype=torch.int64)
         )
 
-    runner.gather_logprobs = gather_logprobs
+    runner.gather_sampled_token_logprobs = gather_logprobs
 
     with (
         patch(
@@ -858,7 +858,6 @@ def _spec_step_runner(num_output, logits_list, md_list, req_ids):
     runner.rejection_sampler = RejectionSampler(spec_config, torch.device("cpu"))
     for name in (
         "_gather_spec_draft_probs",
-        "spec_bonus_and_target_logits",
         "spec_gather_bonus_and_target_logits",
     ):
         setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
@@ -904,7 +903,7 @@ def test_spec_step_draft_less_chunk_logprobs_come_from_the_unmasked_logits():
             tokens.view(-1, 1), torch.zeros(n, 1), torch.zeros(n, dtype=torch.int64)
         )
 
-    runner.gather_logprobs = gather_logprobs
+    runner.gather_sampled_token_logprobs = gather_logprobs
     output = run_sample_tokens(runner)
     assert output.sampled_token_ids[1] == [5]  # r1 sampled from the masked logits
     assert seen[-1][0, 3] == 4.0  # its logprobs from the raw ones
@@ -930,8 +929,6 @@ def _verify(
         logits[r, 6] = 2.0
     md = _verify_md([[1, 1, 1], [2]], pad_reqs=2)
     runner = _sampling_runner(temperature=0.01, spec_k=3)
-    fused = MagicMock(wraps=runner.spec_bonus_and_target_logits)
-    runner.spec_bonus_and_target_logits = fused
     grammar_output = None
     if grammar:  # a grammar that allows every token ...
         grammar_output = object()
@@ -952,7 +949,14 @@ def _verify(
         grammar_output=grammar_output,
         min_toks=min_toks,
     )
-    with torch.compiler.set_stance("force_eager"):
+    with (
+        patch.object(
+            spec_verify_argmax,
+            "spec_bonus_and_target_argmax",
+            wraps=spec_verify_argmax.spec_bonus_and_target_argmax,
+        ) as fused,
+        torch.compiler.set_stance("force_eager"),
+    ):
         out = chunk_sampling.sample_spec_verify_chunk(
             runner,
             step,
