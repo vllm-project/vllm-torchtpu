@@ -1286,8 +1286,12 @@ class TpuPlatform(Platform):
             additional_config_flags.EMIT_PLACEMENT_KEY,
             additional_config_flags.STAGE3_PARK_SEND_REGISTRATION_KEY,
             additional_config_flags.NEWREQ_BLKARR_KEY,
+            additional_config_flags.PCP_ATTN_LEAN_KEY,
         ):
             additional_config_flags.additional_config_bool(vllm_config, key)
+        # And a PCP attention history block that is neither "auto" nor a
+        # positive page count.
+        additional_config_flags.pcp_attn_kv_pages(vllm_config)
         # Likewise for a non-bool CPU pinning or deferred KV connector value.
         cpu_pinning.enabled(vllm_config)
         additional_config_flags.defer_kv_connector_init_enabled(vllm_config)

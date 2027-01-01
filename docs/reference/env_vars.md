@@ -93,6 +93,10 @@ Removed context-parallel variables. Startup fails while any of them is set:
 
 - `USE_TPU_PCP_MANAGER`: `PcpManager` is now always used when `--prefill-context-parallel-size > 1`; unset it. See [Context Parallelism](../user_guide/parallelism.md#5-context-parallelism-pcp-and-dcp).
 
+### PCP streaming attention history block (`additional_config`)
+
+`--additional-config '{"tpu_pcp_attn_kv_pages": 2}'` sets the KV pages per source rank that the PCP streaming attention's history (cached-prefix) pass folds into each online-softmax update. The default, `"auto"`, takes two pages on TPU v7x when they fit VMEM with the whole Q tile as one compute step and the block is at most 256 tokens of a `SEQ_ALONG_LANE` (`VLLM_KV_CACHE_LAYOUT=HND`) cache, and one page elsewhere; `1` updates the state once per page. `{"tpu_pcp_attn_lean": false}` (default `true`) keeps per-page work that does not change results (the Q tile scaled once by a power-of-two `sm_scale`, FP8 `SEQ_ALONG_LANE` cache pages with unit scales fed to the history matmuls as stored, no unused per-round schedule staging, the causal pass masking only scores and V). `{"tpu_pcp_attn_kv_pages": 1, "tpu_pcp_attn_lean": false}` runs the one-page kernel. A page count that is not a positive int (or `"auto"`) and a non-bool lean value fail at startup. Each process logs the block it picks (`PCP streaming attention history block: ...`). Both keys change the compiled attention, so they are part of the compile cache key.
+
 ---
 
 ### Pipeline over several slices (`additional_config`)
