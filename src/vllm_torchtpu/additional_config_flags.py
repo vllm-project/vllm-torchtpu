@@ -89,6 +89,13 @@ ATTN_BATCHED_RPA_KEY = "tpu_attn_batched_rpa"
 # clean, or remove this key once FP8 MLP fusion paths are consolidated.
 FUSED_GATED_MLP_FP8_KEY = "tpu_fused_gated_mlp_fp8"
 
+# Opt-in token-major output of the pooled GDN PCP prefill op: it returns its
+# output and z as [tokens, heads * head_dim] and the gated RMSNorm runs on that
+# layout, so out_proj's FP8 input quantize needs no transpose. Off by default
+# because the norm's rounding may differ; it becomes the default (and this key
+# goes away) once a real-weight eval matches the default path.
+GDN_PCP_TOKEN_MAJOR_OUTPUT_KEY = "tpu_gdn_pcp_token_major_output"
+
 # PrefixAwareScheduler also counts the prompt tokens an `ExternalPrefixProbe`
 # KV connector (host offload) could load as warm. Off by default because host
 # tokens still need new HBM blocks at admission; it becomes the default (and
