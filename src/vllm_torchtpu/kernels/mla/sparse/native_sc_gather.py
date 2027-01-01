@@ -865,29 +865,52 @@ def _nope_only_call(
     )(*operands)
 
 
+# Share of a subcore's VMEM the NoPE ring buffers may take, for any ring: 3
+# slots of 272-row atoms (80.3% of a tpu7x subcore's 512 KiB) compile and run.
+NOPE_RING_VMEM_SHARE = 0.85
+
+
+def _nope_ring_bytes(buf_rows: int) -> int:
+    """VMEM of a NoPE ring buffer of `buf_rows` rows and its indices."""
+    return 4 * buf_rows * (128 + 1)
+
+
+def nope_ring_fits(buf_rows: int) -> bool:
+    """Whether NoPE ring buffers of `buf_rows` rows fit a subcore's VMEM."""
+    tpu_info = pltpu.get_tpu_info()
+    sc_info = tpu_info.sparse_core if tpu_info is not None else None
+    if sc_info is None:
+        return True
+    return (
+        _nope_ring_bytes(buf_rows) <= NOPE_RING_VMEM_SHARE * sc_info.vmem_capacity_bytes
+    )
+
+
 def _nope_ring_kernel(
     nope_hbm_ref: Any,  # u32[cache_rows, 128]
-    indices_hbm_ref: Any,  # i32[num_atoms * atom_rows]
+    indices_hbm_ref: Any,  # i32[out_size]
     *io_refs: Any,  # (live counts i32[2 * NUM_LANES],)? then out u32[out_size, 128]
-    buf: Any,  # u32[ring_slots, atom_rows, 128]
-    idx_buf: Any,  # i32[ring_slots * atom_rows]
-    gather_sem: Any,  # DMA[ring_slots]
-    write_sem: Any,  # DMA[ring_slots]
-    idx_sem: Any,  # DMA[ring_slots]
+    buf: Any,  # u32[ring rows, 128]: each ring's slots, back to back
+    idx_buf: Any,  # i32[ring rows]
+    gather_sem: Any,  # DMA[max ring slots]
+    write_sem: Any,  # DMA[max ring slots]
+    idx_sem: Any,  # DMA[max ring slots]
     live_vmem_ref: Any = None,
     live_sem_ref: Any = None,
-    alive_ref: Any = None,  # i32[ring_slots] SMEM, with `skip_dead_atoms`
+    alive_ref: Any = None,  # i32[max ring slots] SMEM, with `skip_dead_atoms`
     core_axis_name: str,
     subcore_axis_name: str,
     num_owners: int,
-    num_atoms: int,
-    atom_rows: int,
-    ring_slots: int,
+    rings: tuple[tuple[int, int], ...],
+    wide_min_atoms: int,
     live: bool,
     skip_dead_atoms: bool,
 ):
-    """NoPE-only gather served by a `ring_slots`-deep DMA ring per owner.
+    """NoPE-only gather served by a DMA ring per owner.
 
+    `rings` holds one or two `(atom_rows, ring_slots)` rings over the same
+    output; with two, the second (wider atoms) serves a call whose live bound
+    reaches `wide_min_atoms` of its atoms, the first any other call.
     Owner `o` serves atoms `o, o + num_owners, ...` (interleaved, so a live
     bound splits evenly). Atom `j` of an owner, in ring slot `j % ring_slots`:
     its `atom_rows` indices arrive by DMA, one indirect DMA gathers its rows
@@ -899,10 +922,54 @@ def _nope_ring_kernel(
     """
     live_hbm_ref, out_hbm_ref = io_refs if live else (None, *io_refs)
     owner = lax.axis_index((core_axis_name, subcore_axis_name))
-    live_atoms = jnp.int32(num_atoms)
+    out_rows = out_hbm_ref.shape[0]
+    # Live atoms of each ring (lanes [0, 16) and [16, 32) of the counts).
+    live_atoms = [jnp.int32(out_rows // atom_rows) for atom_rows, _ in rings]
     if live:
-        live_atoms, _ = _load_live_counts(live_hbm_ref, live_vmem_ref, live_sem_ref)
-        live_atoms = jnp.minimum(live_atoms, num_atoms)
+        live_atoms = list(_load_live_counts(live_hbm_ref, live_vmem_ref, live_sem_ref))
+    serve = functools.partial(
+        _nope_ring_serve,
+        nope_hbm_ref,
+        indices_hbm_ref,
+        out_hbm_ref,
+        buf,
+        idx_buf,
+        gather_sem,
+        write_sem,
+        idx_sem,
+        alive_ref,
+        owner=owner,
+        num_owners=num_owners,
+        skip_dead_atoms=skip_dead_atoms,
+    )
+    if len(rings) == 1:
+        serve(live_atoms[0], *rings[0])
+        return
+    wide = live_atoms[1] >= wide_min_atoms
+    pl.when(wide)(lambda: serve(live_atoms[1], *rings[1]))
+    pl.when(jnp.logical_not(wide))(lambda: serve(live_atoms[0], *rings[0]))
+
+
+def _nope_ring_serve(
+    nope_hbm_ref: Any,
+    indices_hbm_ref: Any,
+    out_hbm_ref: Any,
+    buf: Any,
+    idx_buf: Any,
+    gather_sem: Any,
+    write_sem: Any,
+    idx_sem: Any,
+    alive_ref: Any,
+    live_atoms: jax.Array,
+    atom_rows: int,
+    ring_slots: int,
+    *,
+    owner: jax.Array,
+    num_owners: int,
+    skip_dead_atoms: bool,
+):
+    """One ring of `_nope_ring_kernel` over its first `live_atoms` atoms."""
+    live_atoms = jnp.minimum(live_atoms, out_hbm_ref.shape[0] // atom_rows)
     # Atoms of this owner below the live bound: ceil((live - owner) / owners).
     log_owners = num_owners.bit_length() - 1
     n = lax.shift_right_logical(
@@ -917,6 +984,9 @@ def _nope_ring_kernel(
     def idx_slot(slot):
         return idx_buf.at[pl.ds(slot * atom_rows, atom_rows)]
 
+    def buf_slot(slot):
+        return buf.at[pl.ds(slot * atom_rows, atom_rows)]
+
     def load_idx(j, slot):
         return pltpu.make_async_copy(
             indices_hbm_ref.at[rows(j)], idx_slot(slot), idx_sem.at[slot]
@@ -924,12 +994,12 @@ def _nope_ring_kernel(
 
     def gather(slot):
         return pltpu.make_async_copy(
-            nope_hbm_ref.at[idx_slot(slot)], buf.at[slot], gather_sem.at[slot]
+            nope_hbm_ref.at[idx_slot(slot)], buf_slot(slot), gather_sem.at[slot]
         )
 
     def write(j, slot):
         return pltpu.make_async_copy(
-            buf.at[slot], out_hbm_ref.at[rows(j)], write_sem.at[slot]
+            buf_slot(slot), out_hbm_ref.at[rows(j)], write_sem.at[slot]
         )
 
     def start_gather(slot):
@@ -985,19 +1055,25 @@ def _nope_ring_kernel(
 
             return carry
 
-        log_slots = ring_slots.bit_length() - 1
-        groups = lax.shift_right_logical(n + (ring_slots - 1), log_slots)
+        groups = lax.div(n + (ring_slots - 1), jnp.int32(ring_slots))
         lax.fori_loop(0, groups, group, 0)
         last = n - 1
         for slot in range(ring_slots):
-            when_alive(slot, jnp.bitwise_and(last, ring_slots - 1) == slot)(
+            when_alive(slot, lax.rem(last, jnp.int32(ring_slots)) == slot)(
                 lambda slot=slot: write(last, slot).wait()
             )
 
 
 @functools.partial(
     jax.jit,
-    static_argnames=("out_size", "atom_rows", "ring_slots", "skip_dead_atoms"),
+    static_argnames=(
+        "out_size",
+        "atom_rows",
+        "ring_slots",
+        "skip_dead_atoms",
+        "wide",
+        "wide_min_indices",
+    ),
 )
 def dsa_gather_native_sc_nope_ring(
     nope_cache: jax.Array,
@@ -1008,6 +1084,8 @@ def dsa_gather_native_sc_nope_ring(
     ring_slots: int = 4,
     num_live_indices: jax.Array | None = None,
     skip_dead_atoms: bool = False,
+    wide: tuple[int, int] | None = None,
+    wide_min_indices: int = 0,
 ) -> jax.Array:
     """``dsa_gather_native_sc_nope`` served by a per-owner DMA ring.
 
@@ -1018,18 +1096,27 @@ def dsa_gather_native_sc_nope_ring(
     measured ~20% faster than 64 at GLM-5.3's 2176-wide rows). With
     ``skip_dead_atoms``, an atom whose first index is negative is skipped and
     its output rows are left unwritten.
+
+    ``wide = (atom_rows, ring_slots)`` adds a second ring of wider atoms that
+    serves a call with at least ``wide_min_indices`` live rows (with
+    ``num_live_indices``): a few live rows spread over more owners in the
+    narrow atoms, many move fewer, larger DMAs in the wide ones.
     """
+    rings = ((atom_rows, ring_slots),) + ((wide,) if wide is not None else ())
+    if wide is not None and (num_live_indices is None or skip_dead_atoms):
+        raise ValueError("a wide ring needs num_live_indices and no skip_dead_atoms")
     if nope_cache.dtype != jnp.uint32 or nope_cache.shape[-1] != 128:
         raise ValueError("native-SC NOPE must be explicit uint32[...,128]")
     if indices.dtype != jnp.int32 or indices.size != out_size:
         raise ValueError(f"indices must be int32 with {out_size} values")
-    if atom_rows % NUM_LANES or out_size % atom_rows:
-        raise ValueError(
-            f"atom_rows ({atom_rows}) must be a multiple of {NUM_LANES} dividing "
-            f"out_size ({out_size})"
-        )
-    if ring_slots < 2 or ring_slots & (ring_slots - 1):
-        raise ValueError(f"ring_slots ({ring_slots}) must be a power of two >= 2")
+    for rows, slots in rings:
+        if rows % NUM_LANES or out_size % rows:
+            raise ValueError(
+                f"atom_rows ({rows}) must be a multiple of {NUM_LANES} dividing "
+                f"out_size ({out_size})"
+            )
+        if slots < 2:
+            raise ValueError(f"ring_slots ({slots}) must be at least 2")
 
     tpu_info = pltpu.get_tpu_info()
     sc_info = tpu_info.sparse_core if tpu_info is not None else None
@@ -1042,40 +1129,45 @@ def dsa_gather_native_sc_nope_ring(
     num_owners = num_cores * num_subcores
     if num_owners & (num_owners - 1):
         raise ValueError(f"{num_owners} SparseCore owners is not a power of two")
-    num_atoms = out_size // atom_rows
-    scratch_bytes = 4 * ring_slots * atom_rows * (128 + 1)
-    if sc_info is not None and scratch_bytes > 0.8 * sc_info.vmem_capacity_bytes:
+    # The rings share one buffer: the larger of them.
+    buf_rows = max(rows * slots for rows, slots in rings)
+    max_slots = max(slots for _, slots in rings)
+    if not nope_ring_fits(buf_rows):
         raise ValueError(
-            f"{ring_slots} ring slots of {atom_rows} rows need {scratch_bytes} B, over "
-            f"80% of the {sc_info.vmem_capacity_bytes} B subcore VMEM"
+            f"ring buffers of {buf_rows} rows need {_nope_ring_bytes(buf_rows)} B, "
+            f"over {NOPE_RING_VMEM_SHARE:.0%} of the subcore VMEM"
         )
     logger.info_once(
-        "dsa_gather_native_sc_nope_ring: DMA-ring NoPE gather (ring_slots=%d, "
-        "atom_rows=%d).",
-        ring_slots,
-        atom_rows,
+        "dsa_gather_native_sc_nope_ring: DMA-ring NoPE gather (rings of "
+        "(atom_rows, ring_slots) %s).",
+        rings,
     )
 
     scratch_types: dict[str, Any] = {
-        "buf": pltpu.VMEM((ring_slots, atom_rows, 128), jnp.uint32),
-        "idx_buf": pltpu.VMEM((ring_slots * atom_rows,), jnp.int32),
-        "gather_sem": pltpu.SemaphoreType.DMA((ring_slots,)),
-        "write_sem": pltpu.SemaphoreType.DMA((ring_slots,)),
-        "idx_sem": pltpu.SemaphoreType.DMA((ring_slots,)),
+        "buf": pltpu.VMEM((buf_rows, 128), jnp.uint32),
+        "idx_buf": pltpu.VMEM((buf_rows,), jnp.int32),
+        "gather_sem": pltpu.SemaphoreType.DMA((max_slots,)),
+        "write_sem": pltpu.SemaphoreType.DMA((max_slots,)),
+        "idx_sem": pltpu.SemaphoreType.DMA((max_slots,)),
     }
     operands = [nope_cache.reshape(-1, 128), indices.reshape(-1)]
     live = num_live_indices is not None
     if live:
-        live_atoms = jnp.clip(
-            (jnp.asarray(num_live_indices, jnp.int32) + atom_rows - 1) // atom_rows,
-            0,
-            num_atoms,
-        )
-        operands.append(jnp.full((2 * NUM_LANES,), live_atoms, jnp.int32))
+        # Lanes [0, 16): the narrow ring's live atoms; [16, 32): the wide one's.
+        counts = [
+            jnp.clip(
+                (jnp.asarray(num_live_indices, jnp.int32) + rows - 1) // rows,
+                0,
+                out_size // rows,
+            )
+            for rows, _ in rings
+        ]
+        lanes = jnp.arange(2 * NUM_LANES, dtype=jnp.int32)
+        operands.append(jnp.where(lanes < NUM_LANES, counts[0], counts[-1]))
         scratch_types["live_vmem_ref"] = pltpu.VMEM((2 * NUM_LANES,), jnp.int32)
         scratch_types["live_sem_ref"] = pltpu.SemaphoreType.DMA((1,))
     if skip_dead_atoms:
-        scratch_types["alive_ref"] = pltpu.SMEM((ring_slots,), jnp.int32)
+        scratch_types["alive_ref"] = pltpu.SMEM((max_slots,), jnp.int32)
     mesh = plsc.VectorSubcoreMesh(
         num_cores=num_cores,
         num_subcores=num_subcores,
@@ -1087,12 +1179,12 @@ def dsa_gather_native_sc_nope_ring(
         core_axis_name=mesh.core_axis_name,
         subcore_axis_name=mesh.subcore_axis_name,
         num_owners=num_owners,
-        num_atoms=num_atoms,
-        atom_rows=atom_rows,
-        ring_slots=ring_slots,
+        rings=rings,
+        wide_min_atoms=-(-wide_min_indices // rings[-1][0]),
         live=live,
         skip_dead_atoms=skip_dead_atoms,
     )
+    wide_name = f"_w{wide[0]}x{wide[1]}" if wide is not None else ""
     return core_map_helper.kernel(
         body,
         out_type=jax.ShapeDtypeStruct((out_size, 128), jnp.uint32),
@@ -1104,7 +1196,7 @@ def dsa_gather_native_sc_nope_ring(
         scratch_types=scratch_types,
         mesh=mesh,
         name=(
-            f"sc_native_sc_gather_nope_t{atom_rows}_ring{ring_slots}"
+            f"sc_native_sc_gather_nope_t{atom_rows}_ring{ring_slots}{wide_name}"
             f"{'_live' if live else ''}{'_skip' if skip_dead_atoms else ''}"
         ),
     )(*operands)

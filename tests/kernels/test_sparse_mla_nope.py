@@ -311,6 +311,27 @@ def test_nope_ring_gather_lowers(out_size, atom_rows, skip):
     assert "AllocateBuffer" not in mlir
 
 
+def test_nope_ring_gather_with_a_wide_ring_lowers():
+    # Decode chunks: 4 x 128-row atoms for a few live rows, 3 x 272 from four on.
+    out_size = 16 * GLM_TOPK
+
+    def gather(nope, indices, num_live):
+        return native_sc_gather.dsa_gather_native_sc_nope_ring(
+            nope,
+            indices,
+            out_size=out_size,
+            atom_rows=128,
+            num_live_indices=num_live,
+            wide=(GLM_TOPK // 8, 3),
+            wide_min_indices=4 * GLM_TOPK,
+        )
+
+    idx = jax.ShapeDtypeStruct((out_size,), jnp.int32)
+    live = jax.ShapeDtypeStruct((), jnp.int32)
+    mlir = _export(gather, _nope_cache(), idx, live)
+    assert "sc_native_sc_gather_nope_t128_ring4_w272x3_live" in mlir
+
+
 def test_nope_ring_gather_validation():
     nope = jnp.zeros((PAGES, PAGE_SIZE, 128), jnp.uint32)
     idx = jnp.zeros((256,), jnp.int32)
@@ -318,7 +339,9 @@ def test_nope_ring_gather_validation():
     with pytest.raises(ValueError, match="atom_rows"):
         gather(nope, idx, out_size=256, atom_rows=24)
     with pytest.raises(ValueError, match="ring_slots"):
-        gather(nope, idx, out_size=256, atom_rows=128, ring_slots=3)
+        gather(nope, idx, out_size=256, atom_rows=128, ring_slots=1)
+    with pytest.raises(ValueError, match="wide ring"):
+        gather(nope, idx, out_size=256, atom_rows=128, wide=(64, 3))
     with pytest.raises(ValueError, match="256 values"):
         gather(nope, idx[:128], out_size=256, atom_rows=128)
 

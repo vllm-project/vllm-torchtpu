@@ -44,6 +44,13 @@ NOPE_RING_ATOM_ROWS = 2 * GATHER_ATOM_ROWS
 # waited just before its first token, so compute starts after the first piece
 # (decode chunks run one grid step; larger ones also prefetch the next batch).
 NOPE_BKV_DMA_PIECES = 4
+# Decode chunks' NoPE ring gather: from four live rows on, 3 ring slots of
+# atoms of a row's top-k / 8 rows (272 at GLM-5.3's 2176, the widest that fit
+# 3 slots in subcore VMEM) beat 4 slots of 128-row atoms; fewer rows keep the
+# narrow atoms, which spread them over more owners. One tpu7x rank's gather,
+# narrow vs wide: 16 rows 19.07 vs 16.44 us, 4 rows 7.76 vs 6.34; 2 rows 5.73
+# vs 6.26, 1 row 4.62 vs 5.96.
+NOPE_DECODE_WIDE_RING = (8, 3, 4)  # (atoms a row, ring slots, min live rows)
 # NoPE-only chunks of at most this many tokens (decode, as the mHC decode
 # seams) declare less VMEM than the default budget, which is more than the
 # core has, and a cost estimate: XLA's memory-space assignment can then keep
@@ -2240,6 +2247,15 @@ def sparse_attention_chunk(
                 # rounding row past them.
                 live_kwargs["num_live_indices"] = valid_rows * topk
                 skip_empty_tail = True
+                atoms_a_row, slots, min_rows = NOPE_DECODE_WIDE_RING
+                wide_rows = topk // atoms_a_row
+                if (
+                    topk % (atoms_a_row * native_sc_gather.NUM_LANES) == 0
+                    and dead_atom_rows == 0
+                    and native_sc_gather.nope_ring_fits(wide_rows * slots)
+                ):
+                    live_kwargs["wide"] = (wide_rows, slots)
+                    live_kwargs["wide_min_indices"] = min_rows * topk
             out_size = chunk_size * topk
             atom_rows = (
                 NOPE_RING_ATOM_ROWS
@@ -2262,6 +2278,8 @@ def sparse_attention_chunk(
                 ring_slots=sparsecore_gather_ring_slots,
                 num_live_indices=live_kwargs.get("num_live_indices"),
                 skip_dead_atoms=skip_dead_atoms,
+                wide=live_kwargs.get("wide"),
+                wide_min_indices=live_kwargs.get("wide_min_indices", 0),
             )
             gathered_rope_buffer = None
         else:
