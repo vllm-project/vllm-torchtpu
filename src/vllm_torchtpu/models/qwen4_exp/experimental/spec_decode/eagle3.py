@@ -635,8 +635,10 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         later draft steps read. A draft declaring `supports_draft_rows`
         writes those caches for all tokens and evaluates the layer at the
         given rows. Excluded: IndexShare (its saved top-k rows are per
-        token), context parallelism (rows are rank-local) and EP-DP lockstep
-        (padding chunks replay full-width step-0 collectives).
+        token), context parallelism (rows are rank-local), EP-DP lockstep
+        (padding chunks replay full-width step-0 collectives), and
+        `VLLM_TPU_MOST_MODEL_LEN` (static `draft_rows` cannot switch between
+        two request capacities).
         """
         if self.speculative_config.method != "mtp" or not getattr(
             self.draft_model, "supports_draft_rows", False

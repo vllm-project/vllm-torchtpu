@@ -434,11 +434,8 @@ class Eagle3Proposer:
 
     def _draft_rows_len(self, chunk: DraftChunkInputs) -> int:
         """Fixed `draft_rows` length for step 0: the chunk's request capacity."""
-        runner = self.runner
-        if chunk.attn_ctx.use_max_model_len:
-            capacity = runner.num_reqs_max_model_len
-        else:
-            capacity = runner.num_reqs_most_model_len
+        del chunk
+        capacity = self.runner.num_reqs_max_model_len
         assert capacity is not None
         return int(capacity)
 
@@ -532,14 +529,10 @@ class Eagle3Proposer:
             )
 
     def _min_draft_rows_len(self) -> int:
-        """The smaller request capacity a draft chunk can carry."""
-        runner = self.runner
-        caps = [
-            c
-            for c in (runner.num_reqs_max_model_len, runner.num_reqs_most_model_len)
-            if c is not None
-        ]
-        return int(min(caps))
+        """The request capacity a draft chunk carries when `_draft_rows` is on."""
+        capacity = self.runner.num_reqs_max_model_len
+        assert capacity is not None
+        return int(capacity)
 
     def _decode_rows_serves(self, tokens: int) -> bool:
         """Whether the decode-rows step-0 program has a ``tokens`` bucket:

@@ -4145,22 +4145,17 @@ def test_propose_with_draft_rows_uses_row_outputs_as_carries():
     assert calls[1][3] == 8
 
 
-@pytest.mark.parametrize(
-    "use_max_model_len, capacity, p", [(True, 16, 4), (False, 8, 16), (True, 4, 4)]
-)
-def test_draft_rows_fixed_length_per_chunk(use_max_model_len, capacity, p):
+@pytest.mark.parametrize("capacity, p", [(16, 4), (8, 16), (4, 4)])
+def test_draft_rows_fixed_length_per_chunk(capacity, p):
     """draft_rows uses the chunk's request capacity via fit_rows."""
     from vllm_torchtpu.spec_decode.utils import fit_rows
 
     proposer = make_proposer(draft_tp=1, method="mtp")
     proposer.runner = SimpleNamespace(
         max_num_reqs=32,
-        num_reqs_max_model_len=capacity if use_max_model_len else 32,
-        num_reqs_most_model_len=32 if use_max_model_len else capacity,
+        num_reqs_max_model_len=capacity,
     )
-    chunk = SimpleNamespace(
-        attn_ctx=SimpleNamespace(use_max_model_len=use_max_model_len)
-    )
+    chunk = SimpleNamespace(attn_ctx=SimpleNamespace(use_max_model_len=True))
     num_rows = proposer._draft_rows_len(chunk)
     assert num_rows == capacity
     last = torch.arange(p, dtype=torch.int64) * 3
