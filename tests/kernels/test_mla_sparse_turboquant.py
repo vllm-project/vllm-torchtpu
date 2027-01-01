@@ -558,6 +558,31 @@ def test_check_turboquant_sparse_mla_config_and_specs(monkeypatch) -> None:
             interleave_size=1,
         )
 
+    # Verify sparse_mla_attention_dcp rejects non-4-tokens/row RoPE under TQ.
+    rope8_spec = SparseMLAKVCacheSpec.create(
+        KVCacheType.ROPE, KVCacheLayout.SPARSECORE, 3, 256, 64
+    )
+    with pytest.raises(NotImplementedError, match="4 tokens/row"):
+        attention_interface.sparse_mla_attention_dcp(
+            jnp.zeros((1, 1, 512), jnp.bfloat16),
+            jnp.zeros((1, 1, 64), jnp.bfloat16),
+            jnp.zeros((1, 512), jnp.bfloat16),
+            jnp.zeros((1, 64), jnp.bfloat16),
+            jnp.zeros(nope_spec.shape, jnp.uint32),
+            jnp.zeros(rope8_spec.shape, jnp.uint32),
+            jnp.zeros((2, 1), jnp.int32),
+            jnp.zeros((1,), jnp.int32),
+            jnp.zeros((1,), jnp.int32),
+            jnp.zeros((2,), jnp.int32),
+            jnp.zeros((3,), jnp.int32),
+            cast(Any, SimpleNamespace(axis_names=("dcp",), shape={"dcp": 2})),
+            nope_spec,
+            rope8_spec,
+            dcp_size=2,
+            interleave_size=1,
+            tq_tables=tq.make_mla_latent_tables(),
+        )
+
 
 def test_engine_args_create_engine_config_turboquant_sparse_mla(
     monkeypatch, tmp_path, raiden_pd_env
