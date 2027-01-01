@@ -91,8 +91,12 @@ def _build_cropped_text_config() -> glm_cfg.GlmLoopTextConfig:
     )
 
 
-def _glm_loop_module_imports(path: Path) -> set[str]:
-    """Return every ``vllm_torchtpu.models.glm_loop.*`` module imported by ``path``."""
+def _glm_loop_module_imports(path: Path, package: str) -> set[str]:
+    """Return every ``vllm_torchtpu.models.glm_loop.*`` module imported by ``path``.
+
+    Resolves both absolute and relative imports so relative imports cannot
+    bypass tiering checks.
+    """
     tree = ast.parse(path.read_text())
     found: set[str] = set()
     for node in ast.walk(tree):
@@ -100,15 +104,27 @@ def _glm_loop_module_imports(path: Path) -> set[str]:
             for alias in node.names:
                 if alias.name.startswith("vllm_torchtpu.models.glm_loop"):
                     found.add(alias.name)
-        elif isinstance(node, ast.ImportFrom) and (
-            node.module and node.module.startswith("vllm_torchtpu.models.glm_loop")
-        ):
-            found.add(node.module)
+        elif isinstance(node, ast.ImportFrom):
+            if node.level > 0:
+                base = package.split(".")
+                resolved_parts = base[: len(base) - (node.level - 1)]
+                if node.module:
+                    resolved_parts.append(node.module)
+                resolved = ".".join(resolved_parts)
+                if resolved.startswith("vllm_torchtpu.models.glm_loop"):
+                    found.add(resolved)
+                    for alias in node.names:
+                        found.add(f"{resolved}.{alias.name}")
+            elif node.module and node.module.startswith(
+                "vllm_torchtpu.models.glm_loop"
+            ):
+                found.add(node.module)
     return found
 
 
 def test_glm_loop_v2_module_boundaries() -> None:
     """Enforce one-way Modeling V2 dependency boundaries inside models/glm_loop/."""
+    assert glm_model.__file__ is not None
     pkg_dir = Path(glm_model.__file__).resolve().parent
     allowed: dict[str, set[str]] = {
         "layout.py": set(),
@@ -136,7 +152,9 @@ def test_glm_loop_v2_module_boundaries() -> None:
         },
     }
     for filename, expected in allowed.items():
-        actual = _glm_loop_module_imports(pkg_dir / filename)
+        actual = _glm_loop_module_imports(
+            pkg_dir / filename, "vllm_torchtpu.models.glm_loop"
+        )
         assert actual <= expected, (
             f"models/glm_loop/{filename} imported disallowed modules: "
             f"{sorted(actual - expected)}"
