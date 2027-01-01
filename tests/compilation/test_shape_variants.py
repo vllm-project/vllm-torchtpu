@@ -984,6 +984,7 @@ def test_same_length_pick_inputs_refuses_ambiguous_intermediates_when_weights_mo
     w1 = (("tensor", "l_self_w1_"), ("torch.bfloat16", (4, 8)))
     w2 = (("tensor", "l_self_w2_"), ("torch.bfloat16", (4, 8)))
     w_extra = (("tensor", "l_self_w_extra_"), ("torch.bfloat16", (4, 8)))
+    s0 = (("size", frozenset({"input_ids.size()[0]"}), "root"), "SymInt")
 
     # 1. Refused: same-length, swapped weights + 2 equal-shape intermediates.
     handed = (inter, inter, w1, w2)
@@ -1005,6 +1006,13 @@ def test_same_length_pick_inputs_refuses_ambiguous_intermediates_when_weights_mo
 
     # 2. Refused: same-length, lifted weight moved past 2 equal-shape intermediates.
     assert shape_variants._pick_inputs((inter, inter, w1), (w1, inter, inter)) is None
+
+    # 2b. Refused: same-length, shifted SymInt keeps w1 at absolute index 1
+    # while w1 moves relative to an equal-shape positional intermediate.
+    assert (
+        shape_variants._pick_inputs((inter, w1, inter, s0), (s0, w1, inter, inter))
+        is None
+    )
 
     # 3. Allowed: same-length, swapped weights + 2 distinct-signature intermediates.
     assert shape_variants._pick_inputs(
@@ -1192,26 +1200,39 @@ def test_real_sources_filters_constant_only_symint():
     """_symint_sources and _symint_exprs ignore ConstantSource-only symbols."""
     from torch._dynamo.source import (
         ConstantSource,
+        LocalSource,
         TensorProperty,
         TensorPropertySource,
     )
+    from torch._subclasses.fake_tensor import FakeTensorMode
     from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
-    env = ShapeEnv()
-    const_src = TensorPropertySource(
-        ConstantSource("__meta_utils_unknown_tensor0"), TensorProperty.SIZE, 0
-    )
-    root = env.create_symbol(4, const_src)
-    n_sym = env.create_symintnode(root, hint=4)
+    def make_graph(base_source):
+        env = ShapeEnv()
+        mode = FakeTensorMode(shape_env=env)
+        size_src = TensorPropertySource(base_source, TensorProperty.SIZE, 0)
+        root = env.create_symbol(4, size_src)
+        n_sym = env.create_symintnode(root, hint=4)
+        # Include a fake tensor placeholder so trace_shape_env(gm) returns env.
+        x_fake = mode.from_tensor(torch.zeros((4, 8)), static_shapes=True)
 
-    g = fx.Graph()
-    n_node = g.placeholder("s0")
-    n_node.meta["example_value"] = n_sym
-    g.output(n_node)
-    gm = fx.GraphModule(torch.nn.Module(), g)
+        g = fx.Graph()
+        x_node = g.placeholder("x")
+        x_node.meta["example_value"] = x_fake
+        n_node = g.placeholder("s0")
+        n_node.meta["example_value"] = n_sym
+        g.output(n_node)
+        return fx.GraphModule(torch.nn.Module(), g), env
 
-    assert shape_variants._symint_sources(gm) == (None,)
-    assert shape_variants._symint_exprs(gm) == (None,)
+    gm_const, env_const = make_graph(ConstantSource("__meta_utils_unknown_tensor0"))
+    assert shape_variants.trace_shape_env(gm_const) is env_const
+    assert shape_variants._symint_sources(gm_const) == (None, None)
+    assert shape_variants._symint_exprs(gm_const) == (None, None)
+
+    gm_local, env_local = make_graph(LocalSource("input_ids"))
+    assert shape_variants.trace_shape_env(gm_local) is env_local
+    assert shape_variants._symint_sources(gm_local)[1] is not None
+    assert shape_variants._symint_exprs(gm_local)[1] is not None
 
 
 def _same_length_reordered_weights_through_warmup(cache_root, start):

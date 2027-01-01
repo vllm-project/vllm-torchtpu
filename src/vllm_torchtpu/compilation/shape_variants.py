@@ -256,11 +256,9 @@ def _pick_inputs(handed: tuple, live: tuple) -> tuple[int, ...] | None:
     if next(positional, None) is not None:
         return None
     if len(handed) == len(live):
-        named_moved = any(
-            picks[i] != i
-            for i, (key, _) in enumerate(handed)
-            if key and key[0] == "tensor"
-        )
+        named_moved = [k for k, s in handed if s != "SymInt"] != [
+            k for k, s in live if s != "SymInt"
+        ]
         if named_moved:
             intermediate_sigs = Counter(
                 sig for key, sig in handed if key is None and sig != "SymInt"
