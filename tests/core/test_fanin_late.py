@@ -65,14 +65,10 @@ class _FakeBroadcast:
 class _FakeAgg:
     def __init__(self):
         self.calls = []
-        self.ft_deferred = []
 
     def aggregate(self, outputs, output_rank=0):
         self.calls.append((list(outputs), output_rank))
         return outputs[output_rank]
-
-    def ft_defer_kv_connector_outputs(self, outputs):
-        self.ft_deferred.append(list(outputs))
 
 
 def _make_ex(
@@ -449,30 +445,27 @@ class TestFaninLate:
                 ex_single, "take_draft_token_ids", unique_reply_rank=0
             )
 
-        # 3. Default ft=False raises immediately on both FAILURE and
-        # FAILURE_WITH_KV_OUTPUT on a late rank without deferring KV outputs.
+        # 3. Late-rank FAILURE and FAILURE_WITH_KV_OUTPUT raise immediately.
         for status, payload, match in (
             (fail, "worker-err", "worker-err"),
             (fail_kv, KVConnectorOutput(), "KV connector output"),
         ):
-            agg_noft = _FakeAgg()
-            ex_noft, _ = _make_ex(
+            agg_fail = _FakeAgg()
+            ex_fail, _ = _make_ex(
                 [[(ok, "ok0"), (ok, "ok1")], [(status, payload)]],
-                ft=False,
-                kv_agg=agg_noft,
+                kv_agg=agg_fail,
             )
             fanin_late.collective_rpc_late(
-                ex_noft,
+                ex_fail,
                 "execute_model",
                 args=(SimpleNamespace(has_sync_kv_loads=False),),
                 unique_reply_rank=0,
-                kv_output_aggregator=agg_noft,
+                kv_output_aggregator=agg_fail,
             )
             with pytest.raises(RuntimeError, match=match):
                 fanin_late.collective_rpc_late(
-                    ex_noft, "take_draft_token_ids", unique_reply_rank=0
+                    ex_fail, "take_draft_token_ids", unique_reply_rank=0
                 )
-            assert agg_noft.ft_deferred == []
 
     def test_real_kv_output_aggregator_counts_across_late_carry(self, monkeypatch):
         monkeypatch.setattr(fanin_late, "stats", dict.fromkeys(fanin_late.stats, 0))
@@ -602,6 +595,7 @@ class TestFaninLate:
         assert [list(r) for r, _, _ in fanin_late._st(ex_to)["pending"]] == [[1], [0]]
         fanin_late.drain_on_idle(SimpleNamespace(model_executor=ex_to))
         assert not fanin_late._st(ex_to)["pending"]
+        assert fanin_late._st(ex_to)["carry"] == ["r1-step1"]
         # Entry 0 kept its remaining 30s budget (27s), and entry 1 got a fresh 1s
         # budget (not 0.0s from the expired caller deadline).
         assert t1.timeouts[-1] == pytest.approx(27.0)
@@ -647,4 +641,6 @@ class TestFaninLate:
         ]
         fanin_late.drain_on_idle(SimpleNamespace(model_executor=ex_all))
         assert not fanin_late._st(ex_all)["pending"]
+        assert fanin_late._st(ex_all)["carry"] == ["r1-step1"]
+        assert fanin_late.stats["dropped"] == 3
         assert a0.reads == 2 and a1.reads == 3
