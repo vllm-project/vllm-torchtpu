@@ -2251,9 +2251,10 @@ class TestTpuCompilerCache:
     def test_compile_local_replay_respects_rank_dependent_fingerprint(
         self, tmp_path, monkeypatch, peer_replay
     ):
-        """`compile()` replays local artifacts on disk (rescuing caches saved
-        without vllm_compile_cache.py), and for rank-dependent graphs it checks
-        the rank-salted fingerprint just like `load()`."""
+        """`compile()` replays local artifacts on disk when fingerprint
+        verification is active (rescuing caches saved without
+        vllm_compile_cache.py), and for rank-dependent graphs it checks the
+        rank-salted fingerprint just like `load()`."""
         import pickle
 
         import torch
@@ -2529,6 +2530,107 @@ class TestTpuArtifactStore:
         assert t.fb.compiled == [0, 0]
         assert not t.store.exists()
 
+    def test_compile_skips_local_replay_without_fingerprint_check(
+        self, tmp_path, monkeypatch
+    ):
+        """With peer replay and tpu_artifact_store off and a rank-independent
+        graph (`check_local_fp=False`), `compile()` does not read or replay an
+        existing file at `save_path`, logs no mismatch warning, and compiles
+        fresh (leaving warm starts to `load()`)."""
+        import torch
+
+        from vllm_torchtpu.compilation import tpu_compiler
+
+        t = self._setup(tmp_path, monkeypatch, peer_replay="0")
+        g_saved = torch.fx.symbolic_trace(lambda x: x * 2 + 1)
+        g_diff_sig = torch.fx.symbolic_trace(lambda x, y: x + y)
+
+        _, _, handle = t.compile(
+            vllm_hash="hashA",
+            graph=g_saved,
+            cfg=t.config(store=False),
+        )
+        _, path, _ = handle
+        assert os.path.exists(path)
+
+        real_pickle_load = tpu_compiler.pickle.load
+        unpickled_before_compile: list[bool] = []
+        warnings: list[tuple] = []
+        monkeypatch.setattr(
+            tpu_compiler.logger,
+            "warning",
+            lambda *args, **kwargs: warnings.append(args),
+        )
+
+        def spying_pickle_load(*args, **kwargs):
+            if not t.fb.compiled:
+                unpickled_before_compile.append(True)
+            return real_pickle_load(*args, **kwargs)
+
+        monkeypatch.setattr(tpu_compiler.pickle, "load", spying_pickle_load)
+
+        # Different signature: no pre-compile unpickle, no "Ignoring artifact" warning.
+        t.fb.compiled.clear()
+        t.fb.replayed.clear()
+        t.compile(
+            vllm_hash="hashA",
+            graph=g_diff_sig,
+            inputs=[torch.zeros(8, 4), torch.zeros(8, 4)],
+            cfg=t.config(store=False),
+        )
+        assert t.fb.compiled == [0]
+        assert t.fb.replayed == ["entry-from-rank-0"]
+        assert unpickled_before_compile == []
+        assert warnings == []
+
+        # Same graph already at save_path: still compiles fresh rather than
+        # replaying locally (the only replay/unpickle is the post-save reload).
+        t.fb.compiled.clear()
+        t.fb.replayed.clear()
+        t.compile(
+            vllm_hash="hashA",
+            graph=g_saved,
+            cfg=t.config(store=False),
+        )
+        assert t.fb.compiled == [0]
+        assert t.fb.replayed == ["entry-from-rank-0"]
+        assert unpickled_before_compile == []
+        assert warnings == []
+
+    def test_compile_keyed_replays_local_artifact_without_fingerprint_check(
+        self, tmp_path, monkeypatch
+    ):
+        """`compile_keyed()` passes `try_local=True`, so it still replays an
+        existing local artifact even when `check_local_fp=False`."""
+        import torch
+
+        from vllm_torchtpu.compilation import tpu_compiler
+
+        monkeypatch.setenv("TPU_PRECOMPILE_PEER_REPLAY", "0")
+        monkeypatch.setattr(tpu_compiler, "_KEYED_RUNNABLES", {})
+        fb = _install_fake_backend(monkeypatch)
+        cache_dir = str(tmp_path / "keyed_cache")
+        key = "helper_key"
+        graph = torch.fx.symbolic_trace(lambda x: x * 2 + 1)
+
+        adaptor1 = tpu_compiler.TpuCompilerAdaptor()
+        adaptor1.initialize_cache(cache_dir=cache_dir)
+        adaptor1.compile_keyed(graph, [torch.zeros(4)], key)
+        assert fb.compiled == [0]
+        assert os.path.exists(os.path.join(cache_dir, key))
+
+        # Drop the in-process memo entry to simulate a fresh process hitting
+        # the saved file on disk.
+        tpu_compiler._KEYED_RUNNABLES.clear()
+        fb.replayed.clear()
+
+        adaptor2 = tpu_compiler.TpuCompilerAdaptor()
+        adaptor2.initialize_cache(cache_dir=cache_dir)
+        fn = adaptor2.compile_keyed(graph, [torch.zeros(4)], key)
+        assert fn() == "entry-from-rank-0"
+        assert fb.compiled == [0]
+        assert fb.replayed == ["entry-from-rank-0"]
+
     @pytest.mark.parametrize(
         ("peer_replay", "store"),
         [("1", False), ("0", True)],
@@ -2536,9 +2638,10 @@ class TestTpuArtifactStore:
     def test_compile_local_replay_checks_fingerprint_for_rank_independent_graph(
         self, tmp_path, monkeypatch, peer_replay, store
     ):
-        """With peer replay or tpu_artifact_store enabled, compile() rejects
-        local rank-independent artifacts whose fingerprint is mismatched or None
-        and writes a fresh fingerprinted artifact."""
+        """With peer replay or tpu_artifact_store enabled, compile() replays
+        local rank-independent artifacts on fingerprint match, rejects
+        artifacts whose fingerprint is mismatched or None, and writes a fresh
+        fingerprinted artifact."""
         import pickle
         import shutil
 
@@ -2554,6 +2657,21 @@ class TestTpuArtifactStore:
             cfg=t.config(store=store),
         )
         _, path, _ = handle
+
+        # Matching fingerprint -> compile() replays locally without compiling.
+        if store:
+            shutil.rmtree(t.store, ignore_errors=True)
+        t.fb.compiled.clear()
+        t.fb.replayed.clear()
+        _, fn, replayed_handle = t.compile(
+            vllm_hash="hashA",
+            graph=g_new,
+            cfg=t.config(store=store),
+        )
+        assert fn() == "entry-from-rank-0"
+        assert replayed_handle is not None
+        assert t.fb.compiled == []
+        assert t.fb.replayed == ["entry-from-rank-0"]
 
         # Overwrite local artifact with another graph's payload under the same
         # key -> compile() must detect the fingerprint mismatch and recompile.
