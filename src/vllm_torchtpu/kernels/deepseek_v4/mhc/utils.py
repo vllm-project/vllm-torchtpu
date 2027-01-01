@@ -18,6 +18,7 @@ from typing import cast
 import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
 
 # bf16 tiles are (16, 128); keep token blocks sublane-aligned.
 SUBLANE = 16
@@ -217,6 +218,24 @@ def _sum(values: list[jax.Array]) -> jax.Array:
     return total
 
 
+def _rows_at_sublane_zero(x: jax.Array) -> list[jax.Array]:
+    """Each row of `x` as a (1, n) value rotated to sublane 0 of its own vreg.
+
+    A plain row slice keeps its sublane, so every op between two rows of
+    different sublanes pays a sublane rotate; rotating each row once up
+    front leaves the ops on them rotate-free.
+    """
+    tile = 8
+    rows = []
+    for k in range(x.shape[0]):
+        base, off = k - k % tile, k % tile
+        if off == 0 or base + tile > x.shape[0]:
+            rows.append(x[k : k + 1])
+        else:
+            rows.append(pltpu.roll(x[base : base + tile], tile - off, 0)[0:1])
+    return rows
+
+
 def _sinkhorn_tokens_on_lanes(
     logits_t: jax.Array, hc_mult: int, eps: float, sinkhorn_repeat: int
 ) -> jax.Array:
@@ -227,7 +246,8 @@ def _sinkhorn_tokens_on_lanes(
     instead of a cross-lane move per step. Returns the same layout.
     """
     m = hc_mult
-    c = [[logits_t[i * m + j : i * m + j + 1, :] for j in range(m)] for i in range(m)]
+    rows = _rows_at_sublane_zero(logits_t)
+    c = [[rows[i * m + j] for j in range(m)] for i in range(m)]
 
     def col_norm(c):
         s = [_sum([c[i][j] for i in range(m)]) + eps for j in range(m)]
