@@ -200,3 +200,77 @@ def test_dcp_hnd_rejects_backends_that_allocate_nhd(
         pytest.raises(NotImplementedError, match="DCP with HND requires"),
     ):
         impl.initialize_kernel(layer)
+
+
+def test_merge_attn_results_masks_zero_weight_nonfinite_without_nan_to_num():
+    out_a = torch.tensor(
+        [
+            [[float("nan"), float("inf")]],  # lse_a=-inf, lse_b finite
+            [[2.0, 4.0]],  # lse_a finite, lse_b=-inf
+            [[float("nan"), float("-inf")]],  # both -inf
+            [[1.0, 3.0]],  # both finite
+            [[100.0, -200.0]],  # ea underflows to 0
+        ],
+        dtype=torch.bfloat16,
+    )
+    out_b = torch.tensor(
+        [
+            [[5.0, 7.0]],
+            [[float("nan"), float("inf")]],
+            [[float("inf"), float("nan")]],
+            [[3.0, 5.0]],
+            [[9.0, -11.0]],
+        ],
+        dtype=torch.bfloat16,
+    )
+    lse_a = torch.tensor(
+        [[float("-inf")], [1.5], [float("-inf")], [0.0], [-1000.0]],
+        dtype=torch.float32,
+    )
+    lse_b = torch.tensor(
+        [[2.0], [float("-inf")], [float("-inf")], [0.0], [1.0]],
+        dtype=torch.float32,
+    )
+
+    out, lse = cp_attention.merge_attn_results(out_a, lse_a, out_b, lse_b)
+    assert out.dtype == torch.float32
+    assert lse.dtype == torch.float32
+    torch.testing.assert_close(
+        out,
+        torch.tensor(
+            [
+                [[5.0, 7.0]],
+                [[2.0, 4.0]],
+                [[0.0, 0.0]],
+                [[2.0, 4.0]],
+                [[9.0, -11.0]],
+            ],
+            dtype=torch.float32,
+        ),
+    )
+    assert torch.isinf(lse[2, 0]) and lse[2, 0] < 0
+    torch.testing.assert_close(lse[0, 0], torch.tensor(2.0))
+    torch.testing.assert_close(lse[1, 0], torch.tensor(1.5))
+    torch.testing.assert_close(lse[3, 0], torch.log(torch.tensor(2.0)))
+    torch.testing.assert_close(lse[4, 0], torch.tensor(1.0))
+
+    # Equal finite outputs under same dtype preserve exact values under compile.
+    compiled_merge = torch.compile(
+        cp_attention.merge_attn_results, backend="eager", fullgraph=True
+    )
+    c_out, c_lse = compiled_merge(out_a, lse_a, out_b, lse_b)
+    torch.testing.assert_close(c_out, out)
+    torch.testing.assert_close(c_lse, lse)
+
+    # Confirm the exported graph does not emit nan_to_num ops.
+    class _MergeMod(torch.nn.Module):
+        def forward(self, oa, la, ob, lb):
+            return cp_attention.merge_attn_results(oa, la, ob, lb)
+
+    gm = torch.export.export(_MergeMod(), (out_a, lse_a, out_b, lse_b)).graph_module
+    nan_to_num_nodes = [
+        n
+        for n in gm.graph.nodes
+        if n.op == "call_function" and "nan_to_num" in str(n.target)
+    ]
+    assert nan_to_num_nodes == [], f"Unexpected nan_to_num ops: {nan_to_num_nodes}"

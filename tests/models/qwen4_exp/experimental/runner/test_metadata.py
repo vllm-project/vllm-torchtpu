@@ -565,9 +565,9 @@ class TestStagedMetadataCopy:
         for gid, builder in enumerate(builders):
             orig = builder._block_table_geometry
 
-            def wrapped(c, _orig=orig, _gid=gid):
+            def wrapped(*args, _orig=orig, _gid=gid):
                 walk_counts[_gid] += 1
-                return _orig(c)
+                return _orig(*args)
 
             builder._block_table_geometry = wrapped
 

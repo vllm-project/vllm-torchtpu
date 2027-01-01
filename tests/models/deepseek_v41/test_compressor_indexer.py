@@ -77,6 +77,7 @@ from tests.models.deepseek_v41.dsv41_test_utils import (
 from tests.models.deepseek_v41.dsv41_test_utils import (
     ref_paged_indexer_topk_with_candidates as _ref_paged_indexer_topk_with_candidates,
 )
+from vllm_torchtpu import rope_in_graph_flag
 from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
 from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadataBuilder,
@@ -207,6 +208,7 @@ def test_should_route_metadata_slots_rope_and_replay_windows_when_batched(
     # Verify gather_cos_sin always returns float32 even when InGraphCosSinCache
     # (#3352) is cast to bfloat16 (required by Pallas rope_op's fp32 contract).
     vcfg_rope = _make_dsv41_vllm_config(block_size=16)
+    vcfg_rope.additional_config[rope_in_graph_flag.KEY] = True
     with monkeypatch.context() as mp:
         mp.setattr(rope_lib, "_ROPE_DICT", {})
         with set_current_vllm_config(vcfg_rope):
