@@ -379,7 +379,11 @@ def test_late_store_job_skips_the_fence():
     )
     from vllm.v1.kv_offload.base import GPULoadStoreSpec
 
-    from vllm_torchtpu.offload.raiden_store import RaidenLoadStoreSpec
+    from vllm_torchtpu.offload.raiden_store import (
+        AdmissionOp,
+        FinishedJob,
+        RaidenLoadStoreSpec,
+    )
 
     s, wb = _late_scheduler(window_blocks=1)
     keys, _ = _held(wb, "r", [5, 6])
@@ -387,7 +391,6 @@ def test_late_store_job_skips_the_fence():
     wb.block_pool.blocks[6].reset_hash()  # handed out again
     mgr = MagicMock()
     mgr.poll_finished_jobs.return_value = []
-    mgr.drain_jobs.return_value = []
     mgr.is_job_launched.return_value = True
     _with_manager(s, wb, mgr)
     job = SimpleNamespace(
@@ -404,15 +407,19 @@ def test_late_store_job_skips_the_fence():
         load_jobs={8: load}, store_jobs={7: job}, jobs_to_flush={7}
     )
     order = []
-    mgr.drain_jobs.side_effect = lambda ids: order.append(("drain", ids)) or []
+    drained_job = FinishedJob(job_id=7, op=AdmissionOp.STORE, success=True)
+    mgr.drain_jobs.side_effect = lambda ids: order.append(("drain", ids)) or [
+        drained_job
+    ]
     mgr.submit_load_job.side_effect = lambda *a, **k: order.append(("load", a[0]))
     s._current_batch_allocated_block_ids = {6}
     with patch.object(
         OffloadingConnectorScheduler, "build_connector_meta", lambda self, o: meta
     ):
-        s.build_connector_meta(_output())
+        res = s.build_connector_meta(_output())
     mgr.submit_store_job.assert_called_once_with(7, [keys[1]], [6])
     assert 7 not in s._fence_pending
+    assert 7 in res.finished_store_job_ids
     # The late store drains once, before the load that lands in its block.
     assert order == [("drain", {7}), ("load", 8)]
 
@@ -460,16 +467,29 @@ def test_late_store_under_staging_packs_before_forward():
     """Late store with staging: rows now, an urgent pack (worker
     start_load_kv, before the forward), fenced, and not cancelled by the flush
     of its reused block; the save launches from the rows after the fence."""
+    from vllm_torchtpu.offload.raiden_staging import StagedStepOutput
+    from vllm_torchtpu.offload.raiden_store import AdmissionOp, FinishedJob
+
     s, mgr, keys, res = _staged_late_step(num_rows=8)
     assert res.staging_packs == {}
     assert len(res.staging_urgent_packs) == 1
     ((part_id, (blocks, rows)),) = res.staging_urgent_packs.items()
     assert blocks == [6] and len(rows) == 1
+    assert s._staged._store_rows_held == 1
     assert part_id in res.fence_job_ids
     mgr.on_store_job_cancelled.assert_not_called()
     # Every rank retires the fence: the save reads the rows.
     s._staged.on_fenced({part_id: 1})
     mgr.submit_store_job.assert_called_once_with(part_id, [keys[1]], rows)
+    # Completing the save releases the urgent part and restores _store_rows_held.
+    mgr.poll_finished_jobs.return_value = [
+        FinishedJob(job_id=part_id, op=AdmissionOp.STORE, success=True)
+    ]
+    step_out = StagedStepOutput()
+    s._staged.step(step_out)
+    assert step_out.finished_store_job_ids == [7]
+    assert s._staged._store_rows_held == 0
+    assert s._staged.rows.num_free == 8
 
 
 def test_late_store_under_staging_without_rows_is_cancelled():

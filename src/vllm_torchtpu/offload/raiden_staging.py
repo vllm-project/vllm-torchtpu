@@ -533,6 +533,7 @@ class StagedTransferScheduler:
         for part in parts:
             rows = self.rows.take(len(part.keys))
             assert rows is not None
+            self._store_rows_held += len(rows)
             part.rows = rows
             part.state = "fencing"
             part.urgent = True
