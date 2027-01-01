@@ -8137,6 +8137,13 @@ class TestContextParallelRegisterAheadWorker:
     def test_empty_pcp_rank_waits_for_finish_before_reporting_ahead(self):
         worker, _ = self._pcp_worker()
         meta = TPUConnectorMetadata()
+        meta.reqs_to_send["plain"] = SendMeta(
+            uuid=1233,
+            local_block_ids=[100],
+            num_tokens=16,
+            expiration_time=1e20,
+            registered_ahead=True,
+        )
         meta.reqs_to_send["early"] = SendMeta(
             uuid=1234,
             local_block_ids=[100],
@@ -8147,8 +8154,12 @@ class TestContextParallelRegisterAheadWorker:
         with _stage3_worker_env():
             worker.process_send_load(meta)
             assert worker.get_finished() == (set(), set())
-            # Replacing the ahead send before finish succeeds without hitting a
-            # premature terminal tombstone.
+            # Plain path (no release/replacement): the held "done" outcome is
+            # reported once finished_req_ids arms the request.
+            assert worker.get_finished({"plain"}) == ({"plain"}, set())
+            assert worker.get_finished() == (set(), set())
+            # Replacement path: replacing the ahead send before finish succeeds
+            # without hitting a premature terminal tombstone.
             replace = TPUConnectorMetadata()
             replace.reqs_to_release["early"] = 1234
             replace.reqs_to_send["early"] = SendMeta(
