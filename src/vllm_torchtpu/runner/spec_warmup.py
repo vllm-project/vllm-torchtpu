@@ -22,6 +22,7 @@ import torch
 from vllm_torchtpu import envs
 from vllm_torchtpu.core.kv_cache_compat import group_max_num_blocks_per_req
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.runner import candidate_sampling
 from vllm_torchtpu.runner.model_adapters import model_hooks
 from vllm_torchtpu.spec_decode.adaptive_verification import StepCostTable
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
@@ -57,6 +58,21 @@ def spec_warmup_block_ids(group_nblks: list[int], first: int) -> tuple[list[int]
         ids.append(list(range(lo, lo + g_nblk)))
         lo += g_nblk
     return tuple(ids)
+
+
+def spec_warmup_sampling(runner: TPUModelRunner) -> list[dict[str, Any]]:
+    """The sampling keywords of `warmup_one_spec_request` and
+    `warmup_spec_batch`, one per verify+sample program family: greedy and
+    non-greedy, and, once `_candidate_head` is set, non-greedy requests at
+    each candidate width's top_k cap (`candidate_sampling.CANDIDATE_WIDTHS`),
+    so every width's candidate verify runs."""
+    arms: list[dict[str, Any]] = [{"greedy": True}, {"greedy": False}]
+    if runner._candidate_head is not None:
+        arms += [
+            {"greedy": False, "top_k": cap}
+            for _, cap in candidate_sampling.CANDIDATE_WIDTHS
+        ]
+    return arms
 
 
 def warmup_spec_decode(runner: TPUModelRunner) -> None:
@@ -125,10 +141,10 @@ def warmup_spec_decode(runner: TPUModelRunner) -> None:
             if int(P) > runner.max_model_len:
                 continue
             # Greedy and non-greedy (do_sampling=True) verify+sample are
-            # DISTINCT fused programs, so sweep both at every prompt bucket.
-            for greedy in (True, False):
+            # DISTINCT fused programs, so sweep each at every prompt bucket.
+            for sampling in spec_warmup_sampling(runner):
                 if not runner._warmup_one_spec_request(
-                    int(P), idx=i, quiet=True, greedy=greedy
+                    int(P), idx=i, quiet=True, **sampling
                 ):
                     # First attempt cold-compiles the draft forward; a
                     # SymInt from that cold compile can leak into the
@@ -136,7 +152,7 @@ def warmup_spec_decode(runner: TPUModelRunner) -> None:
                     # once now that the forward is compiled and returns
                     # concrete-shaped tensors (this attempt logs loudly if it
                     # also fails).
-                    runner._warmup_one_spec_request(int(P), idx=i, greedy=greedy)
+                    runner._warmup_one_spec_request(int(P), idx=i, **sampling)
         # (2) Batched spec steps. A bucketed-draft proposer depends on no
         # exact request count, so one count per program-bucket combination
         # (`spec_warmup_bucket_grid`), each with a short decode run and a
@@ -153,12 +169,10 @@ def warmup_spec_decode(runner: TPUModelRunner) -> None:
                 sweep,
             )
             for R in sweep:
-                runner._warmup_spec_batch(
-                    int(R), P_small, greedy=True, short=True, mixed=True
-                )
-                runner._warmup_spec_batch(
-                    int(R), P_small, greedy=False, short=True, mixed=True
-                )
+                for sampling in spec_warmup_sampling(runner):
+                    runner._warmup_spec_batch(
+                        int(R), P_small, short=True, mixed=True, **sampling
+                    )
         elif runner.scheduler_config.max_num_seqs > 1:
             max_reqs = int(runner.scheduler_config.max_num_seqs)
             prompt_buckets = [
@@ -175,12 +189,12 @@ def warmup_spec_decode(runner: TPUModelRunner) -> None:
                 else paddings
             )
             for R in counts:
-                runner._warmup_spec_batch(R, prompt_buckets[0], greedy=True)
-                runner._warmup_spec_batch(R, prompt_buckets[0], greedy=False)
+                for sampling in spec_warmup_sampling(runner):
+                    runner._warmup_spec_batch(R, prompt_buckets[0], **sampling)
             if prompt_buckets[-1] != prompt_buckets[0]:
                 for R in paddings:
-                    runner._warmup_spec_batch(R, prompt_buckets[-1], greedy=True)
-                    runner._warmup_spec_batch(R, prompt_buckets[-1], greedy=False)
+                    for sampling in spec_warmup_sampling(runner):
+                        runner._warmup_spec_batch(R, prompt_buckets[-1], **sampling)
     logger.info("spec-decode warmup compiled %d graphs", runner.num_xla_graphs - n0)
 
 
@@ -441,8 +455,8 @@ def warmup_adaptive_verification(
         for R, budget in plan:
             manager.forced_budget = budget
             try:
-                for greedy in (True, False):
-                    runner._warmup_spec_batch(R, P, greedy=greedy, short=True)
+                for sampling in spec_warmup_sampling(runner):
+                    runner._warmup_spec_batch(R, P, short=True, **sampling)
             finally:
                 manager.forced_budget = None
     logger.info(
@@ -459,12 +473,14 @@ def warmup_spec_batch(
     *,
     short: bool = False,
     mixed: bool = False,
+    top_k: int = 0,
 ) -> None:
     """Warm an nr=R decode batch: prefill R synthetic requests then decode
     them together so the multi-request fused programs are compiled.
 
     greedy=False routes the non-greedy (do_sampling=True) verify+sample
-    fusion, which is a distinct set of programs from the greedy path."""
+    fusion, which is a distinct set of programs from the greedy path;
+    ``top_k`` is the non-greedy requests' top_k (0: none)."""
     from vllm.sampling_params import SamplingParams
     from vllm.v1.core.sched.output import (
         CachedRequestData,
@@ -496,8 +512,14 @@ def warmup_spec_batch(
     rids = [f"__spec_warmup_b{R}_{j}__" for j in range(R)]
     mix_rid = f"__spec_warmup_b{R}_mix"
     mix_ids: list[str] = []
-    sp = SamplingParams(temperature=0.0 if greedy else 1.0)
-    logger.info("spec-decode warmup batch: R=%d P=%d greedy=%s", R, P, greedy)
+    sp = SamplingParams(temperature=0.0 if greedy else 1.0, top_k=top_k)
+    logger.info(
+        "spec-decode warmup batch: R=%d P=%d greedy=%s top_k=%d",
+        R,
+        P,
+        greedy,
+        top_k,
+    )
     try:
         # Match the low-block working set that vLLM's LIFO reuse of freed
         # blocks keeps in service. High physical block ids can trigger the v7x SC2
@@ -635,8 +657,10 @@ def warmup_one_spec_request(
     idx: int,
     quiet: bool = False,
     greedy: bool = True,
+    top_k: int = 0,
 ) -> bool:
-    """Run one synthetic spec-decode request (prefill P + decodes).
+    """Run one synthetic spec-decode request (prefill P + decodes), with
+    ``top_k`` (0: none) when not ``greedy``.
 
     Returns True on success, False if the warmup raised (and was caught).
     The caller retries a failed bucket once: the first attempt cold-compiles
@@ -681,7 +705,7 @@ def warmup_one_spec_request(
         logger.warning("skip spec-decode warmup P=%d: not enough kv blocks", P)
         return False
     block_ids = spec_warmup_block_ids(group_nblks, 1)
-    sp = SamplingParams(temperature=0.0 if greedy else 1.0)
+    sp = SamplingParams(temperature=0.0 if greedy else 1.0, top_k=top_k)
     try:
         # ---- prefill ----
         new_req = NewRequestData(
