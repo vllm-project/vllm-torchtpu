@@ -360,8 +360,8 @@ def _resolve_layer_native_kv_cache_geometry(
     *,
     static_forward_context: Mapping[str, Any],
     backend_cls: type[_TpuKVCacheBackend] | None,
+    vllm_config: VllmConfig,
     attn_subpage_layout: Mapping[str, tuple[int, int]] = {},
-    vllm_config: Any = None,
     owned_block_shapes: Mapping[str, tuple[int, ...]] | None = None,
 ) -> tuple[
     list[tuple[tuple[int, ...], torch.dtype]] | None,
@@ -377,7 +377,12 @@ def _resolve_layer_native_kv_cache_geometry(
     """
     if isinstance(spec, MambaSpec) or not isinstance(spec, AttentionSpec):
         return None, None
-    attn_module = static_forward_context.get(layer_name)
+    if layer_name not in static_forward_context:
+        raise KeyError(
+            f"Layer {layer_name!r} is missing from "
+            "compilation_config.static_forward_context"
+        )
+    attn_module = static_forward_context[layer_name]
     if isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec)):
         if getattr(attn_module, "use_sparse", False) is True:
             sparse_specs = PallasMLAttentionBackend.get_sparse_kv_cache_specs(
@@ -409,19 +414,10 @@ def _resolve_layer_native_kv_cache_geometry(
                             f"{num_blocks} and block shape {block_shape}"
                         )
                 return [(tuple(owned_shape), spec.dtype)], None
-        is_indexer = (
-            isinstance(attn_module, DeepseekV32IndexerCache)
-            if attn_module is not None
-            else (
-                _is_deepseek_v32_indexer_spec(spec)
-                and (
-                    spec.page_size_padded is not None
-                    or spec.state_content_bytes is not None
-                )
-            )
-        )
         mla_backend_cls = (
-            VllmTPUDeepseekV32IndexerBackend if is_indexer else PallasMLAttentionBackend
+            VllmTPUDeepseekV32IndexerBackend
+            if isinstance(attn_module, DeepseekV32IndexerCache)
+            else PallasMLAttentionBackend
         )
         kv_cache_shape = mla_backend_cls.get_kv_cache_shape(
             num_blocks,
@@ -438,12 +434,7 @@ def _resolve_layer_native_kv_cache_geometry(
         else cast("type[_TpuKVCacheBackend]", PallasAttentionBackend)
     )
     kbs, subpage_split = attn_subpage_layout.get(layer_name, (spec.block_size, 1))
-    page_tokens = (
-        dcp_replicated_page_tokens(attn_module, kbs, vllm_config)
-        if vllm_config is not None
-        and getattr(vllm_config, "parallel_config", None) is not None
-        else kbs
-    )
+    page_tokens = dcp_replicated_page_tokens(attn_module, kbs, vllm_config)
     kv_cache_shape = attn_backend.get_kv_cache_shape(
         num_blocks * subpage_split,
         page_tokens,
@@ -461,8 +452,8 @@ def _layer_native_kv_cache_geometry(
     *,
     static_forward_context: Mapping[str, Any],
     backend_cls: type[_TpuKVCacheBackend] | None,
+    vllm_config: VllmConfig,
     attn_subpage_layout: Mapping[str, tuple[int, int]] = {},
-    vllm_config: Any = None,
     owned_block_shapes: Mapping[str, tuple[int, ...]] | None = None,
 ) -> list[tuple[tuple[int, ...], torch.dtype]] | None:
     """Return the native ``[(shape, dtype), ...]`` list for one layer."""
@@ -472,8 +463,8 @@ def _layer_native_kv_cache_geometry(
         num_blocks,
         static_forward_context=static_forward_context,
         backend_cls=backend_cls,
-        attn_subpage_layout=attn_subpage_layout,
         vllm_config=vllm_config,
+        attn_subpage_layout=attn_subpage_layout,
         owned_block_shapes=owned_block_shapes,
     )
     return geometry
@@ -558,9 +549,10 @@ def _resolve_attention_regions(
     static_forward_context: Mapping[str, Any],
     per_layer_spec: Callable[[str], KVCacheSpec],
     attn_subpage_layout: Mapping[str, tuple[int, int]],
+    *,
+    vllm_config: VllmConfig,
     kv_cache_groups: Sequence[KVCacheGroupSpec] = (),
     backend_cls: type[_TpuKVCacheBackend] | None = None,
-    vllm_config: Any = None,
 ) -> dict[str, tuple[int, int]]:
     """Map each layer in ``kv_cache_tensors`` to its ``(offset, block_stride)`` region.
 
@@ -574,33 +566,12 @@ def _resolve_attention_regions(
     ``KVCacheGroupSpec``) are unchanged.
     """
     default_region: dict[str, tuple[int, int]] = {}
-    layer_bucket: dict[str, tuple[Any, ...]] = {}
-    bucket_regions: dict[tuple[Any, ...], list[tuple[int, int]]] = {}
-    bucket_region_sets: dict[tuple[Any, ...], set[tuple[int, int]]] = {}
-
     for tensor in kv_cache_tensors:
         for index, layer_name in enumerate(tensor.layers):
-            region = (
+            default_region[layer_name] = (
                 tensor.offset + index * tensor.layer_stride,
                 tensor.block_stride,
             )
-            default_region[layer_name] = region
-            geom = _layer_native_kv_cache_geometry(
-                layer_name,
-                per_layer_spec(layer_name),
-                1,
-                static_forward_context=static_forward_context,
-                backend_cls=backend_cls,
-                attn_subpage_layout=attn_subpage_layout,
-                vllm_config=vllm_config,
-            )
-            if geom is not None:
-                bucket: tuple[Any, ...] = (tensor.block_stride, tuple(geom))
-                layer_bucket[layer_name] = bucket
-                seen = bucket_region_sets.setdefault(bucket, set())
-                if region not in seen:
-                    seen.add(region)
-                    bucket_regions.setdefault(bucket, []).append(region)
 
     source_by_layer: dict[str, str] = {}
     conflicts_by_layer: dict[str, list[str]] = {}
@@ -619,6 +590,29 @@ def _resolve_attention_regions(
         for layer, src in source_by_layer.items()
     ):
         return default_region
+
+    layer_bucket: dict[str, tuple[Any, ...]] = {}
+    bucket_regions: dict[tuple[Any, ...], list[tuple[int, int]]] = {}
+    bucket_region_sets: dict[tuple[Any, ...], set[tuple[int, int]]] = {}
+    for tensor in kv_cache_tensors:
+        for layer_name in tensor.layers:
+            region = default_region[layer_name]
+            geom = _layer_native_kv_cache_geometry(
+                layer_name,
+                per_layer_spec(layer_name),
+                1,
+                static_forward_context=static_forward_context,
+                backend_cls=backend_cls,
+                vllm_config=vllm_config,
+                attn_subpage_layout=attn_subpage_layout,
+            )
+            if geom is not None:
+                bucket: tuple[Any, ...] = (tensor.block_stride, tuple(geom))
+                layer_bucket[layer_name] = bucket
+                seen = bucket_region_sets.setdefault(bucket, set())
+                if region not in seen:
+                    seen.add(region)
+                    bucket_regions.setdefault(bucket, []).append(region)
 
     group_siblings: dict[str, set[str]] = {}
     for group in kv_cache_groups:
@@ -1087,8 +1081,11 @@ class KVCacheManager:
                 if layer_name in kv_cache_spec:
                     continue
                 mla_sliding_window = attn_module.sliding_window
+                # nn.Module.__getattr__ makes pyrefly's overlap check fire
+                # against MLAAttention; the protocol only tests for dcp_sharded.
                 mla_dcp_sharded = (
                     attn_module.dcp_sharded
+                    # pyrefly: ignore[unsafe-overlap]
                     if isinstance(attn_module, DcpShardedAttentionLayer)
                     else True
                 )
@@ -1318,6 +1315,7 @@ class KVCacheManager:
                 kv_cache_spec,
                 cast("type[_TpuKVCacheBackend]", backend_cls),
                 owned_block_shapes,
+                layers=layers,
             )
         return kv_cache_spec
 
@@ -1385,6 +1383,8 @@ class KVCacheManager:
         kv_cache_specs: dict[str, KVCacheLayerEntry],
         backend_cls: type[_TpuKVCacheBackend],
         owned_block_shapes: dict[str, tuple[int, ...]] | None = None,
+        *,
+        layers: Mapping[str, Any] | None = None,
     ) -> dict[str, KVCacheLayerEntry]:
         """`owned_block_shapes`: per-block shapes of model-owned caches
         (`TpuOwnedKVCache.kv_cache_shape`), budgeted as allocated rather than
@@ -1401,11 +1401,10 @@ class KVCacheManager:
         groups = get_kv_cache_groups(config, kv_cache_specs.copy())
         if len(groups) <= 1:
             return kv_cache_specs
-        compilation_config = getattr(config, "compilation_config", None)
         static_forward_context = (
-            compilation_config.static_forward_context
-            if compilation_config is not None
-            else {}
+            layers
+            if layers is not None
+            else config.compilation_config.static_forward_context
         )
         if self._is_block_outermost_kv_layout() and all(
             isinstance(
@@ -1494,16 +1493,7 @@ class KVCacheManager:
                 native_pages[tuple(geom)] = sum(
                     math.prod(shape) * dtype.itemsize for shape, dtype in geom
                 )
-        if (
-            len(native_pages) <= 1
-            and len(
-                {
-                    unwrap_layer_spec(spec).page_size_bytes
-                    for spec in kv_cache_specs.values()
-                }
-            )
-            <= 1
-        ):
+        if len(native_pages) <= 1:
             return kv_cache_specs
         # Each layer position can contain at most one array of each native
         # geometry. Repeated groups with the same geometry add no HBM cost.
@@ -2951,9 +2941,15 @@ class KVCacheManager:
         # Caches allocated on the device below (shared attention regions, then
         # per-layer attention and mamba caches), flushed after the loop.
         device_caches: list[torch.Tensor] = []
+        # Under block-outermost layouts (e.g. BLNHC), regions at different
+        # sub-block offsets share one backing allocation of size `t.size`, so
+        # per-region checks alone cannot catch aggregate overruns (such as
+        # `I + 2*M > I + M`). Under layer-outermost layouts, each region owns a
+        # disjoint `num_blocks * block_stride` slice already checked per region,
+        # and synthetic configs may set `t.size` per tensor rather than globally.
         total_budget = (
-            kv_cache_config.kv_cache_tensors[0].size
-            if kv_cache_config.kv_cache_tensors
+            max(t.size for t in kv_cache_config.kv_cache_tensors)
+            if kv_cache_config.kv_cache_tensors and self._is_block_outermost_kv_layout()
             else None
         )
 

@@ -1077,6 +1077,10 @@ class VllmTPUMLAAttention(MLAAttention):
     supported_pcp_sharding_plans: ClassVar[frozenset[PcpShardingPlanName]] = frozenset(
         {PcpShardingPlanName.HEADTAIL}
     )
+    # Implements `DcpShardedAttentionLayer`; standard MLA caches shard across
+    # DCP ranks by default, while subclasses that replicate KV across DCP
+    # ranks (e.g. dual-bank loop MLA) override this to False.
+    dcp_sharded: bool = True
 
     def __init__(
         self,

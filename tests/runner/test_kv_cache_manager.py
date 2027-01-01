@@ -437,7 +437,9 @@ def test_gemma_hma_native_geometries_fit_scheduler_budget(
     )
     budget = num_blocks * 2 * page_bytes
     config = get_kv_cache_config_from_groups(runner.vllm_config, groups, budget)
-    runner.vllm_config.compilation_config.static_forward_context = {}
+    runner.vllm_config.compilation_config.static_forward_context = {
+        name: SimpleNamespace() for name in layers
+    }
     runner.block_table_cpu = torch.zeros((1, 1), dtype=torch.int32)
     runner.input_batch = SimpleNamespace(
         block_table=[
@@ -1024,7 +1026,9 @@ class TestKVCacheManager:
             kv_cache_groups=kv_cache_groups,
         )
 
-        self.runner.vllm_config.compilation_config.static_forward_context = {}
+        self.runner.vllm_config.compilation_config.static_forward_context = {
+            name: SimpleNamespace() for name in layer_names
+        }
         self.runner.block_table_cpu = torch.zeros((1, 1), dtype=torch.int32)
 
         # One block table per kv_cache_group (the per-group dtype check
@@ -1137,7 +1141,9 @@ class TestKVCacheManager:
             kv_cache_groups=kv_cache_groups,
         )
 
-        self.runner.vllm_config.compilation_config.static_forward_context = {}
+        self.runner.vllm_config.compilation_config.static_forward_context = {
+            name: SimpleNamespace() for name in layer_names
+        }
         self.runner.block_table_cpu = torch.zeros((1, 1), dtype=torch.int32)
         mock_block_tables = []
         for _ in kv_cache_groups:
@@ -1828,7 +1834,9 @@ class TestKVCacheManager:
         )
 
         self.runner.shared_kv_cache_layers = {"layer.1": "layer.0"}
-        self.runner.vllm_config.compilation_config.static_forward_context = {}
+        self.runner.vllm_config.compilation_config.static_forward_context = {
+            "layer.0": SimpleNamespace()
+        }
         self.runner.block_table_cpu = torch.zeros((1, 1), dtype=torch.int32)
         self.runner.kv_caches = []
         mock_bt = MagicMock()
@@ -2574,7 +2582,9 @@ class TestKVCacheManager:
             kv_cache_groups=kv_cache_groups,
         )
 
-        self.runner.vllm_config.compilation_config.static_forward_context = {}
+        self.runner.vllm_config.compilation_config.static_forward_context = {
+            "attn.0": SimpleNamespace()
+        }
         self.runner.block_table_cpu = torch.zeros((1, 1), dtype=torch.int32)
         self.runner.kv_caches = []
 
@@ -2631,7 +2641,9 @@ class TestKVCacheManager:
             kv_cache_groups=kv_cache_groups,
         )
 
-        self.runner.vllm_config.compilation_config.static_forward_context = {}
+        self.runner.vllm_config.compilation_config.static_forward_context = {
+            "attn.0": SimpleNamespace()
+        }
         self.runner.block_table_cpu = torch.zeros((1, 1), dtype=torch.int32)
         self.runner.kv_caches = []
 
@@ -3900,15 +3912,21 @@ def _pad_owned_regions(groups, owned_block_shapes):
     with the pool unshareable, so every group's native geometry is budgeted."""
     from vllm.v1.kv_cache_interface import KVCacheGroupSpec
 
+    specs = {name: spec for names, spec in groups for name in names}
+    kv_groups = [KVCacheGroupSpec(list(names), spec) for names, spec in groups]
+    vllm_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(
+            static_forward_context={name: SimpleNamespace() for name in specs}
+        ),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+    )
     manager = object.__new__(KVCacheManager)
     manager.runner = SimpleNamespace(
-        vllm_config=None,
+        vllm_config=vllm_config,
         cache_config=SimpleNamespace(
             get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC
         ),
     )
-    specs = {name: spec for names, spec in groups for name in names}
-    kv_groups = [KVCacheGroupSpec(list(names), spec) for names, spec in groups]
     with (
         patch(
             "vllm_torchtpu.runner.kv_cache_manager.can_share_attention_cache",
@@ -4022,7 +4040,12 @@ def test_pad_native_attention_regions_budgets_every_leaf_in_mixed_group():
     ]
     manager = object.__new__(KVCacheManager)
     manager.runner = SimpleNamespace(
-        vllm_config=None,
+        vllm_config=SimpleNamespace(
+            compilation_config=SimpleNamespace(
+                static_forward_context={name: SimpleNamespace() for name in specs}
+            ),
+            parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        ),
         cache_config=SimpleNamespace(
             get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC
         ),
@@ -4469,7 +4492,9 @@ def test_initialize_kv_cache_defers_connector_registration(unified):
     runner = _build_mock_cpu_runner(block_size=block_size)
     runner._unified_kv_layout = unified
     runner._resolve_tpu_group_backend.return_value = PallasAttentionBackend
-    runner.vllm_config.compilation_config.static_forward_context = {}
+    runner.vllm_config.compilation_config.static_forward_context = {
+        name: SimpleNamespace() for name in layer_names
+    }
     runner.block_table_cpu = torch.zeros((1, 1), dtype=torch.int32)
     runner.input_batch = SimpleNamespace(
         block_table=[

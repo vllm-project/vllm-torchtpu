@@ -45,6 +45,9 @@ from vllm_torchtpu.layers.adapter.attention import (
     PallasMLAttentionBackend,
     VllmTPUDeepseekV32IndexerBackend,
 )
+from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import (
+    VllmTPUMLAAttention,
+)
 from vllm_torchtpu.layers.adapter.owned_kv_cache import TpuOwnedKVCache
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 from vllm_torchtpu.runner.kv_cache_manager import (
@@ -231,6 +234,9 @@ def test_pad_native_attention_regions_skips_block_outermost() -> None:
         static_forward_context={
             "mla.0": SimpleNamespace(use_sparse=False),
             "mla.1": SimpleNamespace(use_sparse=False),
+            "swa_mla.0": SimpleNamespace(use_sparse=False),
+            "full.0": SimpleNamespace(),
+            "swa.0": SimpleNamespace(),
             "index.0": MagicMock(spec=DeepseekV32IndexerCache),
         }
     )
@@ -587,6 +593,7 @@ def test_dual_bank_region_resolution_avoids_aliasing_without_extra_hbm(
         ctx,
         specs.__getitem__,
         {},
+        vllm_config=_make_vllm_config(layout=KVCacheLayout.LBNHC),
         kv_cache_groups=groups,
     )
     for name, mod in ctx.items():
@@ -686,7 +693,10 @@ def test_resolve_attention_regions_tight_cycle_and_impossible_single_region() ->
     }
     assert not isinstance(ctx["full.0"], LoopSourceAttentionLayer)
     assert isinstance(ctx["swa.0"], LoopSourceAttentionLayer)
-    resolved = _resolve_attention_regions(tensors, ctx, specs.__getitem__, {})
+    cfg = _make_vllm_config(layout=KVCacheLayout.LBNHC)
+    resolved = _resolve_attention_regions(
+        tensors, ctx, specs.__getitem__, {}, vllm_config=cfg
+    )
     assert len({resolved[f"swa.{i}"] for i in range(3)}) == 3
     assert all(resolved[f"swa.{i}"] != resolved[f"full.{i}"] for i in range(3))
 
@@ -695,10 +705,16 @@ def test_resolve_attention_regions_tight_cycle_and_impossible_single_region() ->
         KVCacheTensor(stride, ["swa.0"], stride, 16 * 576, 0),
     ]
     assert (
-        _resolve_attention_regions(single, ctx, specs.__getitem__, {})["swa.0"]
-        == _resolve_attention_regions(single, ctx, specs.__getitem__, {})["full.0"]
+        _resolve_attention_regions(single, ctx, specs.__getitem__, {}, vllm_config=cfg)[
+            "swa.0"
+        ]
+        == _resolve_attention_regions(
+            single, ctx, specs.__getitem__, {}, vllm_config=cfg
+        )["full.0"]
     )
-    noop = _resolve_attention_regions([tensors[0]], ctx, specs.__getitem__, {})
+    noop = _resolve_attention_regions(
+        [tensors[0]], ctx, specs.__getitem__, {}, vllm_config=cfg
+    )
     assert [noop[f"full.{i}"][0] // stride for i in range(3)] == [0, 1, 2]
 
 
@@ -837,7 +853,11 @@ def test_resolve_attention_regions_respects_geometry_buckets(kind: str) -> None:
         }
 
     resolved = _resolve_attention_regions(
-        tensors, ctx, specs.__getitem__, subpage_layout
+        tensors,
+        ctx,
+        specs.__getitem__,
+        subpage_layout,
+        vllm_config=_make_vllm_config(layout=KVCacheLayout.LBNHC),
     )
     assert resolved["dst.0"] == r1
     assert resolved["dst.1"] == r0
@@ -890,7 +910,13 @@ def test_resolve_attention_regions_warns_on_mixed_geometry_descriptor(
         "idx.0": MagicMock(spec=DeepseekV32IndexerCache),
     }
     with caplog.at_level(logging.WARNING):
-        resolved = _resolve_attention_regions(tensors, ctx, specs.__getitem__, {})
+        resolved = _resolve_attention_regions(
+            tensors,
+            ctx,
+            specs.__getitem__,
+            {},
+            vllm_config=_make_vllm_config(layout=KVCacheLayout.LBNHC),
+        )
     assert resolved["dst.0"] == resolved["src.0"]
     assert any("incompatible geometry buckets" in rec.message for rec in caplog.records)
 
@@ -974,11 +1000,13 @@ def test_resolve_attention_regions_preserves_same_group_sibling_tensors() -> Non
         KVCacheTensor(4 * stride, ["dst.0", "dst.1"], stride, page_bytes, 0),
         KVCacheTensor(4 * stride, ["sib.0"], stride, page_bytes, 2 * stride),
     ]
+    cfg = _make_vllm_config(layout=KVCacheLayout.LBNHC)
     resolved = _resolve_attention_regions(
         tensors_4,
         ctx,
         specs.__getitem__,
         {},
+        vllm_config=cfg,
         kv_cache_groups=[src_group, shared_group],
     )
     assert resolved["dst.0"] != resolved["src.0"]
@@ -1010,6 +1038,7 @@ def test_resolve_attention_regions_preserves_same_group_sibling_tensors() -> Non
         ctx,
         specs.__getitem__,
         {},
+        vllm_config=cfg,
         kv_cache_groups=[src_group_2, shared_group_2],
     )
     assert resolved_2["dst.0"] == r0
@@ -1125,6 +1154,12 @@ def test_can_share_attention_cache_rejects_sliding_window_mla_and_pads_regions()
         [swa_small, swa_large], PallasMLAttentionBackend
     )
     cfg = _make_vllm_config(layout=KVCacheLayout.LBNHC)
+    cfg.compilation_config = SimpleNamespace(
+        static_forward_context={
+            "swa.0": SimpleNamespace(use_sparse=False),
+            "swa.1": SimpleNamespace(use_sparse=False),
+        }
+    )
     manager = KVCacheManager(
         SimpleNamespace(vllm_config=cfg, cache_config=cfg.cache_config)
     )
@@ -1199,9 +1234,26 @@ def test_mla_with_sliding_window_and_plain_drafter_pads_uniformly() -> None:
 
 
 def test_dcp_sharded_protocol_contract() -> None:
-    """get_kv_cache_spec reads dcp_sharded via DcpShardedAttentionLayer only;
-    non-conforming MLA layers (including misspelled attrs) default to True."""
+    """VllmTPUMLAAttention implements DcpShardedAttentionLayer (default True),
+    subclasses can override it to False, and non-conforming layers default to True."""
     from tests.runner.test_kv_cache_manager import _build_mock_cpu_runner
+
+    tpu_mla = object.__new__(VllmTPUMLAAttention)
+    tpu_mla.head_size = 576
+    tpu_mla.use_sparse = False
+    tpu_mla.sliding_window = None
+    assert isinstance(tpu_mla, DcpShardedAttentionLayer)
+    assert tpu_mla.dcp_sharded is True
+
+    class _ReplicatedMLAAttention(VllmTPUMLAAttention):
+        dcp_sharded: bool = False
+
+    replicated_swa = object.__new__(_ReplicatedMLAAttention)
+    replicated_swa.head_size = 576
+    replicated_swa.use_sparse = False
+    replicated_swa.sliding_window = 128
+    assert isinstance(replicated_swa, DcpShardedAttentionLayer)
+    assert replicated_swa.dcp_sharded is False
 
     runner = _build_mock_cpu_runner(
         block_size=16, kv_cache_dtype=torch.float8_e4m3fn, kv_cache_layout="BLNHC"
@@ -1222,17 +1274,11 @@ def test_dcp_sharded_protocol_contract() -> None:
     non_sharded_full.dcp_sharded = False
     assert isinstance(non_sharded_full, DcpShardedAttentionLayer)
 
-    non_sharded_swa = MagicMock(spec=MLAAttention)
-    non_sharded_swa.head_size = 576
-    non_sharded_swa.use_sparse = False
-    non_sharded_swa.sliding_window = 128
-    non_sharded_swa.dcp_sharded = False
-    assert isinstance(non_sharded_swa, DcpShardedAttentionLayer)
-
     runner.vllm_config.compilation_config.static_forward_context = {
         "layers.0.mla": plain_mla,
         "layers.1.mla": non_sharded_full,
-        "layers.2.mla": non_sharded_swa,
+        "layers.2.mla": tpu_mla,
+        "layers.3.mla": replicated_swa,
     }
     with patch.object(
         TpuPlatform, "_find_non_ssm_backend", return_value=PallasAttentionBackend
@@ -1241,7 +1287,40 @@ def test_dcp_sharded_protocol_contract() -> None:
 
     assert specs["layers.0.mla"].dcp_sharded is True
     assert specs["layers.1.mla"].dcp_sharded is False
-    assert specs["layers.2.mla"].dcp_sharded is False
+    assert specs["layers.2.mla"].dcp_sharded is True
+    assert specs["layers.3.mla"].dcp_sharded is False
+
+
+def test_pad_native_attention_regions_raises_on_missing_layer_module() -> None:
+    """Missing a layer in compilation_config.static_forward_context raises
+    instead of silently guessing its geometry."""
+    cfg = _make_vllm_config(layout=KVCacheLayout.LBNHC)
+    cfg.compilation_config = SimpleNamespace(
+        static_forward_context={"mla.0": SimpleNamespace(use_sparse=False)}
+    )
+    manager = KVCacheManager(
+        SimpleNamespace(vllm_config=cfg, cache_config=cfg.cache_config)
+    )
+    specs = {
+        "mla.0": MLAAttentionSpec(
+            block_size=16, num_kv_heads=1, head_size=576, dtype=torch.bfloat16
+        ),
+        "swa.missing": SlidingWindowMLASpec(
+            block_size=16,
+            num_kv_heads=1,
+            head_size=576,
+            dtype=torch.bfloat16,
+            sliding_window=8,
+        ),
+    }
+    with (
+        patch(
+            "vllm.v1.core.kv_cache_planning.get_hisparse_kv_cache_groups",
+            return_value=None,
+        ),
+        pytest.raises(KeyError, match="swa.missing"),
+    ):
+        manager._pad_native_attention_regions(specs, PallasMLAttentionBackend)
 
 
 def test_pad_native_attention_regions_sizes_sparse_mla_from_sparse_specs() -> None:
