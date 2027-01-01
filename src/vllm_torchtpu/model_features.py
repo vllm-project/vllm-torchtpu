@@ -152,6 +152,28 @@ class SharedFeatures:
     # softmax-scored MoE model shows no slower step with it.
     moe_router_topk_module: str = ""
 
+    # Engine core (hybrid models, Mamba "align" prefix caching): "own" holds
+    # the checkpoints a request publishes until it is freed, "own_and_hit"
+    # also the one it resumed from (`core/mamba_checkpoint_retention.py`).
+    # Graph-neutral: it changes only scheduler block bookkeeping.
+    # Off by default: a request holds one more state block per retained
+    # checkpoint and state group, and prefix-cache eviction order changes.
+    # TODO(hhb): delete this field and `core/mamba_checkpoint_retention.py`
+    # once the pinned vLLM keeps the prompt-boundary state until the request
+    # is freed (vllm-project/vllm#61281, vllm-project/vllm#61282).
+    mamba_checkpoint_retention: str = dataclasses.field(
+        default="off", metadata=GRAPH_NEUTRAL
+    )
+
+    # Planner + runner (hybrid models): uniform-page KV cache group sizing rule
+    # ("min" = upstream vLLM default; "gcd" = GCD of multi-layer buckets,
+    # padding smaller buckets up to it).
+    # Off by default: "gcd" changes vLLM's grouping heuristic and can split
+    # attention into more groups on non-divisible ratios. TODO(hhb): remove
+    # once upstream vLLM supports configurable GCD group sizing
+    # (https://github.com/vllm-project/vllm/issues/54106).
+    kv_cache_group_size_rule: str = "min"
+
     # KV offload (`raiden_store.has_multi_shapes_kv_caches`): a KV cache
     # whose MLA-family layers share one geometry is registered array by array
     # all the same, because the runner splits each sparse-MLA layer's cache
@@ -195,6 +217,11 @@ class SharedFeatures:
                 )
         for name in ("gdn_kernel_options", "gdn_pooled_kernel_options"):
             self._check_gdn_kernel_options(name, self.__dict__[name])
+        if self.kv_cache_group_size_rule not in ("min", "gcd"):
+            raise ValueError(
+                "shared feature 'kv_cache_group_size_rule' must be 'min' or "
+                f"'gcd', got {self.kv_cache_group_size_rule!r}"
+            )
 
     def _check_gdn_kernel_options(self, name: str, options: tuple) -> None:
         """Options are (name, bool) pairs with unique names, and only for a

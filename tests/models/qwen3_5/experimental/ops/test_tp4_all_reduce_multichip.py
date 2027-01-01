@@ -73,7 +73,8 @@ def _check(rank: int) -> dict:
     vllm_config = SimpleNamespace(
         parallel_config=SimpleNamespace(
             data_parallel_size=DP, enable_expert_parallel=True
-        )
+        ),
+        model_config=SimpleNamespace(supports_multimodal_inputs=False),
     )
     # The op as the model hooks give it.
     hooks = tp4_all_reduce.Tp4AllReduceHooks()

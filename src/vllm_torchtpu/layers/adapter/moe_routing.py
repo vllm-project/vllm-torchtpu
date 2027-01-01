@@ -18,11 +18,15 @@ from collections.abc import Callable
 
 import torch
 import vllm.envs as vllm_envs
+from jax.experimental.pallas import tpu as pltpu
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu import model_features
 from vllm_torchtpu.layers.adapter import moe_routing_counts
-from vllm_torchtpu.layers.adapter.router_topk import rowmax_select
+from vllm_torchtpu.layers.adapter.router_topk import (
+    rowmax_select,
+    rowmax_select_with_weights,
+)
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -30,6 +34,25 @@ logger = init_logger(__name__)
 # Resolved once, at import, so the compiled forward never reads the
 # environment.
 _ROUTER_TOPK = envs.TPU_MOE_ROUTER_TOPK
+
+
+# The chips where the router kernel reads the weights faster than a gather.
+_FUSED_BIAS_WEIGHTS_CHIPS = (pltpu.ChipVersion.TPU_7X, pltpu.ChipVersion.TPU_V6E)
+
+
+@torch.compiler.assume_constant_result
+def _fused_bias_weights_chip() -> bool:
+    """True on TPU v7x and v6e; folded into each trace by
+    assume_constant_result."""
+    return pltpu.get_tpu_info().chip_version in _FUSED_BIAS_WEIGHTS_CHIPS
+
+
+def _use_fused_bias_weights(scores: torch.Tensor) -> bool:
+    """Use the in-kernel weight read on TPU v7x and v6e (and CPU)."""
+    if _ROUTER_TOPK != "rowmax":
+        return False
+    return scores.device.type != "tpu" or _fused_bias_weights_chip()
+
 
 # The `softmax_select` of the module a model directory names
 # (`SharedFeatures.moe_router_topk_module`), bound by `bind_router_topk`
@@ -55,20 +78,11 @@ def _get_topk_weights_dtype(
     return torch.float32 if topk_weights_float32 else default_dtype
 
 
-def _topk(
-    scores: torch.Tensor, k: int, values: torch.Tensor | None = None
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Top-k over the expert axis, by the configured implementation.
-
-    With ``values`` the weights are ``values`` at the chosen experts. The
-    rowmax kernel reads them while it selects. In xprof traces on a v6e, XLA
-    offloaded a gather of them to the SparseCores and the TensorCore waited
-    on it.
-    """
+def _topk(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Top-k over the expert axis, by the configured implementation."""
     if _ROUTER_TOPK == "rowmax":
-        return rowmax_select(scores, k, values)
-    weights, ids = torch.topk(scores, k=k, dim=-1)
-    return (weights if values is None else values.gather(-1, ids)), ids
+        return rowmax_select(scores, k)
+    return torch.topk(scores, k=k, dim=-1)
 
 
 # Resolve the routing-simulation strategy once, at import, outside the compiled
@@ -306,7 +320,14 @@ def _score_topk(
     if e_score_correction_bias is not None:
         bias_shape = [1] * (scores.dim() - 1) + [-1]
         bias = e_score_correction_bias.float().view(bias_shape)
-        topk_weights, topk_ids = _topk(scores + bias, topk, values=scores)
+        scores_for_choice = scores + bias
+        if _use_fused_bias_weights(scores):
+            topk_weights, topk_ids = rowmax_select_with_weights(
+                scores_for_choice, scores, topk
+            )
+        else:
+            _, topk_ids = _topk(scores_for_choice, topk)
+            topk_weights = scores.gather(-1, topk_ids.long())
     else:
         topk_weights, topk_ids = _topk(scores, topk)
 
