@@ -91,6 +91,7 @@ def _runner(defaults: dict, num_reqs: int = 4, blocks: int = BLOCKS):
         # One rank: the synthetic verify's rows never split over TP ranks.
         _synthetic_row_rank=None,
         _synthetic_rows_split=lambda padded_num_reqs: False,
+        drafter=None,
     )
     _bind(
         runner,

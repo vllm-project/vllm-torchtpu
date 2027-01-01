@@ -87,7 +87,7 @@ class DSparkProposer(DFlashProposer):
         self.probabilistic = spec.draft_sample_method == "probabilistic"
         self._draft_q: list[tuple[torch.Tensor, int, list[str]]] = []
         self._draft_rng_step = 0
-        self._warmed_q_shapes: set[tuple[int, int]] = set()
+        self._warmed_q_shapes: set[tuple[int, int, int]] = set()
         if (
             spec.draft_sample_method not in ("greedy", "probabilistic")
             or spec.enable_adaptive_verification
@@ -337,18 +337,21 @@ class DSparkProposer(DFlashProposer):
         return _draft_probs_rows_gathered(q_all, index, vocab)
 
     def precompile_draft_probs(
-        self, num_rows: int, min_reqs: int, max_reqs: int
+        self,
+        num_rows: int,
+        min_reqs: int,
+        max_reqs: int,
+        split_tp: int = 0,
     ) -> int:
-        """Warm `take_draft_probs`'s gather + softmax for a verify bucket of
-        ``num_rows`` rows whose step drafts ``min_reqs``..``max_reqs``
-        requests in one chunk: one program per draft bucket those request
-        counts pad to (q holds that bucket's rows). Only when q is kept as the
-        gathered logits. Returns how many programs it warmed."""
-        if (
-            not self.probabilistic
-            or self._vocab_parallel_markov
-            or self.draft_model is None
-        ):
+        """Warm `take_draft_probs`'s gather/all-to-all + softmax for a verify
+        bucket of ``num_rows`` global rows whose step drafts
+        ``min_reqs``..``max_reqs`` requests in one chunk: one program per draft
+        bucket those request counts pad to (q holds that bucket's rows). Covers
+        both gathered-logits and vocab-parallel-q (`_keep_q`) modes. Returns
+        how many programs it warmed."""
+        if not self.probabilistic or self.draft_model is None:
+            return 0
+        if self._vocab_parallel_markov and not self._keep_q:
             return 0
         warmed = self._warmed_q_shapes
         block = self.block_size
@@ -356,15 +359,24 @@ class DSparkProposer(DFlashProposer):
         vocab = int(self.draft_model.lm_head.org_vocab_size)
         device = self.runner.device
         top = min(max_reqs, self._max_chunk_reqs())
+        mode_key = split_tp if self._vocab_parallel_markov else -1
         count = 0
         for reqs in range(max(min_reqs, 1), top + 1):
             q_rows = self._get_padded_len(reqs * block) // block * steps
-            if (q_rows, num_rows) in warmed:
+            if (q_rows, num_rows, mode_key) in warmed:
                 continue
-            warmed.add((q_rows, num_rows))
-            q = torch.zeros((q_rows, vocab), dtype=torch.bfloat16).to(device)
+            warmed.add((q_rows, num_rows, mode_key))
             index = torch.zeros(num_rows, dtype=torch.int32).to(device)
-            synchronize_tensors(_draft_probs_from_logits(q, index))
+            if not self._vocab_parallel_markov:
+                q = torch.zeros((q_rows, vocab), dtype=torch.bfloat16).to(device)
+                synchronize_tensors(_draft_probs_from_logits(q, index))
+            else:
+                width = int(self.draft_model.lm_head.num_embeddings_per_partition)
+                q = torch.zeros((q_rows, width), dtype=torch.bfloat16).to(device)
+                if split_tp > 0:
+                    synchronize_tensors(_draft_probs_rows_a2a(q, index, split_tp, vocab))
+                else:
+                    synchronize_tensors(_draft_probs_rows_gathered(q, index, vocab))
             count += 1
         return count
 

@@ -6252,12 +6252,15 @@ class TPUModelRunner(GPUModelRunner):
         target_logits: torch.Tensor,
         cur_start_idx: int,
         cur_end_idx: int,
+        row_split: tuple[torch.Tensor, int] | None = None,
     ) -> tuple[torch.Tensor | None, bool]:
         """q of a probabilistic drafter for this chunk's draft rows and
-        whether it holds only this rank's row block: shaped like
-        ``target_logits``, or its row block when q comes from the vocab
-        shards and the block verify splits the rows over the TP ranks.
-        (None, False) for greedy drafting (one-hot q)."""
+        whether it holds only this rank's row block: shaped like the global
+        verify rows ``[global_rows, vocab]``, or this rank's row block when q
+        comes from the vocab shards and verify splits the rows over TP ranks.
+        ``row_split`` carries the already-chosen TP row split when
+        ``target_logits`` is row-scoped (only ``global_rows // tp`` rows).
+        Returns (None, False) for greedy drafting (one-hot q)."""
         if not (
             isinstance(self.drafter, DSparkProposer) and self.drafter.probabilistic
         ):
@@ -6265,20 +6268,24 @@ class TPUModelRunner(GPUModelRunner):
         assert md.draft_token_ids is not None
         assert self.rejection_sampler is not None
         num_reqs = cur_end_idx - cur_start_idx
+        global_rows = md.draft_token_ids.shape[0]
+        vocab = target_logits.shape[-1]
         split_tp = 0
         if self.drafter._vocab_parallel_markov:
-            # The sampler's own split decision for a block verify with q.
-            split = self.rejection_sampler._row_split_args(target_logits, target_logits)
+            split = (
+                row_split
+                if row_split is not None
+                else self.rejection_sampler.row_split_for(global_rows, vocab, True)
+            )
             split_tp = int(split[1]) if split else 0
         q = self.drafter.take_draft_probs(
             list(self.input_batch.req_ids[cur_start_idx:cur_end_idx]),
             [int(n) for n in md.draft_lengths_cpu[:num_reqs]],
-            target_logits.shape[0],
+            global_rows,
             split_tp,
         )
         if q is None:
             return None, False
-        vocab = target_logits.shape[-1]
         if q.shape[-1] < vocab:
             q = torch.nn.functional.pad(q, (0, vocab - q.shape[-1]))
         elif q.shape[-1] > vocab:
@@ -6286,18 +6293,9 @@ class TPUModelRunner(GPUModelRunner):
         return q, split_tp > 0
 
     def _keyed_real_verify(self) -> bool:
-        """TPU_SAMPLER_KEYED_RNG on a non-greedy real verify: no draft
-        probabilities (greedy drafting) and nothing else needs the eager
-        draws."""
-        return (
-            envs.TPU_SAMPLER_KEYED_RNG
-            and self.rejection_sampler is not None
-            # Probabilistic drafts pass q, which the keyed program does not take.
-            and not (
-                isinstance(self.drafter, DSparkProposer)
-                and self.drafter.probabilistic
-            )
-        )
+        """TPU_SAMPLER_KEYED_RNG on a non-greedy verify (standard, synthetic,
+        or block verify, with or without probabilistic draft q)."""
+        return envs.TPU_SAMPLER_KEYED_RNG and self.rejection_sampler is not None
 
     def _sample_real_verify_keyed(
         self,
@@ -6331,6 +6329,26 @@ class TPUModelRunner(GPUModelRunner):
         apply_topk_topp = self._sampler_applies_topk_topp()
         apply_top_k = self._sampler_applies_top_k()
         self._note_sampler_variant(topk_candidates, apply_topk_topp, apply_top_k)
+        split_args = (
+            self._keyed_row_split_args(target_logits)
+            if row_split is None
+            else (*row_split, True)
+        )
+        effective_split = (
+            row_split
+            if row_split is not None
+            else (split_args if split_args else None)
+        )
+        draft_probs, draft_probs_split = self._verify_draft_probs(
+            md, target_logits, cur_start_idx, cur_end_idx, row_split=effective_split
+        )
+        extra_kw: dict[str, object] = {}
+        if draft_probs is not None:
+            extra_kw["draft_probs"] = draft_probs
+            if draft_probs_split:
+                extra_kw["draft_probs_split"] = True
+        if self.rejection_sampler.block_mode:
+            extra_kw["block_mode"] = True
         out, self._synthetic_rng_counter = random_rejection_sample_keyed(
             md.draft_token_ids,
             target_logits,
@@ -6348,11 +6366,8 @@ class TPUModelRunner(GPUModelRunner):
             topk_candidates,
             apply_topk_topp,
             apply_top_k,
-            *(
-                self._keyed_row_split_args(target_logits)
-                if row_split is None
-                else (*row_split, True)
-            ),
+            *split_args,
+            **extra_kw,
         )
         return out
 
@@ -8625,8 +8640,16 @@ class TPUModelRunner(GPUModelRunner):
                     isinstance(self.drafter, DSparkProposer)
                     and self.drafter.probabilistic
                 ):
-                    # The q gather itself (`take_draft_probs`), keyed on the
-                    # draft bucket of this bucket's request counts.
+                    # The q gather/a2a itself (`take_draft_probs`), keyed on the
+                    # draft bucket of this bucket's request counts and split_tp.
+                    warm_q_split = self.rejection_sampler.row_split_for(
+                        num_tokens, self.vocab_size, True
+                    )
+                    warm_split_tp = (
+                        int(warm_q_split[1])
+                        if self.drafter._vocab_parallel_markov and warm_q_split
+                        else 0
+                    )
                     self.drafter.precompile_draft_probs(
                         num_tokens,
                         max(
@@ -8635,6 +8658,7 @@ class TPUModelRunner(GPUModelRunner):
                         )
                         + 1,
                         num_reqs,
+                        split_tp=warm_split_tp,
                     )
                 if envs.TPU_SAMPLER_KEYED_RNG:
                     # For non-synthetic steps, `_sample_spec_verify_chunk`
@@ -8794,6 +8818,39 @@ class TPUModelRunner(GPUModelRunner):
         top_k = torch.zeros((num_reqs, 1), dtype=torch.int32).to(self.device)
         top_p = torch.ones((num_reqs, 1), dtype=torch.float32).to(self.device)
         counter = torch.zeros((), dtype=torch.int32).to(self.device)
+        split_args = (
+            self._keyed_row_split_args(target_logits)
+            if row_split is None
+            else (*row_split, True)
+        )
+        effective_split = (
+            row_split
+            if row_split is not None
+            else (split_args if split_args else None)
+        )
+        extra_kw: dict[str, object] = {}
+        if (
+            isinstance(self.drafter, DSparkProposer)
+            and self.drafter.probabilistic
+            and (not self.drafter._vocab_parallel_markov or self.drafter._keep_q)
+        ):
+            from vllm_torchtpu.spec_decode.dspark import draft_probs_softmax
+
+            global_rows = draft_token_ids.shape[0]
+            vocab = target_logits.shape[-1]
+            warm_split = bool(self.drafter._vocab_parallel_markov and effective_split)
+            q_rows = (
+                global_rows // int(effective_split[1])
+                if warm_split and effective_split is not None
+                else global_rows
+            )
+            extra_kw["draft_probs"] = draft_probs_softmax(
+                torch.zeros((q_rows, vocab), dtype=torch.bfloat16).to(self.device)
+            )
+            if warm_split:
+                extra_kw["draft_probs_split"] = True
+        if self.rejection_sampler.block_mode:
+            extra_kw["block_mode"] = True
         for variant in self._warm_sampler_variants():
             out, _ = random_rejection_sample_keyed(
                 draft_token_ids,
@@ -8812,11 +8869,8 @@ class TPUModelRunner(GPUModelRunner):
                 variant.get("topk_candidates", 0),
                 variant.get("apply_topk_topp", True),
                 variant.get("apply_top_k", True),
-                *(
-                    self._keyed_row_split_args(target_logits)
-                    if row_split is None
-                    else (*row_split, True)
-                ),
+                *split_args,
+                **extra_kw,
             )
             synchronize_tensors(out)
 
