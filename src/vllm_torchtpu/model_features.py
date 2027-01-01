@@ -179,11 +179,11 @@ class SharedFeatures:
     # their CPU staging (_padded_sampling_params, _sampler_topk_candidates).
     # Off by default: it keeps up to 17 entries of device tensors per chunk
     # slot alive, timed only on the models that ask for it.
-    # TODO(DRZDONG): merge it with sampling_params_reuse into one cache that
-    # skips the staging, make that the default and remove both fields once a
-    # same-rig TPU step-time run of a model that does not ask for it shows no
-    # regression.
+    # TODO(DRZDONG): make this the default and remove this field once a
+    # same-rig TPU step-time run of a second model that does not ask for it
+    # shows no regression.
     sampling_params_memo: bool = False
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]

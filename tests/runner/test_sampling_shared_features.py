@@ -19,6 +19,7 @@ import pytest
 import torch
 from model_features_test_utils import turn_on
 
+from vllm_torchtpu.runner import tpu_runner
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
 
@@ -112,10 +113,9 @@ def test_padded_sampling_params_memo_hits_until_values_change(monkeypatch):
 
 
 @pytest.mark.parametrize("memo", [False, True])
-def test_padded_sampling_params_memo_miss_uploads_blocking(monkeypatch, memo):
-    """The memo keeps a miss's uploads for later steps, so they block and do
-    not read the freed CPU temporaries; without the memo they stay
-    non-blocking, as on main."""
+def test_padded_sampling_params_memo_miss_stages_uploads(monkeypatch, memo):
+    """Both memo misses and the off path upload via `stage_h2d_upload`
+    (non-blocking, with host temporaries retained until the staging fence)."""
     _features(monkeypatch, sampling_params_memo=memo)
     runner = _sampling_runner()
     flags = []
@@ -126,8 +126,14 @@ def test_padded_sampling_params_memo_miss_uploads_blocking(monkeypatch, memo):
         return to(self, *args, **kwargs)
 
     monkeypatch.setattr(torch.Tensor, "to", record)
+    first = runner._padded_sampling_params(0, 2, 4, torch.float32, runner.device)
+    assert flags == [True, True, True]
+    assert [id(t) for t in first] == [
+        id(host) for host, _ in runner._unfenced_h2d_sources
+    ]
+    # A repeat call with memo on hits without staging another upload.
     runner._padded_sampling_params(0, 2, 4, torch.float32, runner.device)
-    assert flags == [not memo] * 3
+    assert len(flags) == (3 if memo else 6)
 
 
 @pytest.mark.parametrize(
@@ -155,11 +161,28 @@ def test_topk_candidates_memo_invalidates_on_top_k_change(monkeypatch):
     runner = _sampling_runner()
     runner._topk_candidate_blocks = lambda: 16
     _bind(runner, "_sampler_topk_candidates")
+    calls = 0
+    orig = tpu_runner.select_topk_candidates
+
+    def spy(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig(*args, **kwargs)
+
+    monkeypatch.setattr(tpu_runner, "select_topk_candidates", spy)
     runner.input_batch.top_k_cpu_tensor[:] = torch.tensor([3, 4, 1], dtype=torch.int32)
     assert runner._sampler_topk_candidates(0, 3, None) == 16
+    assert calls == 1
+    # Repeated call with unchanged top_k hits the memo without recomputing.
+    assert runner._sampler_topk_candidates(0, 3, None) == 16
+    assert calls == 1
     # Qualifying -> non-qualifying in place.
     runner.input_batch.top_k_cpu_tensor[1] = 9
     assert runner._sampler_topk_candidates(0, 3, None) == 0
+    assert calls == 2
+    assert runner._sampler_topk_candidates(0, 3, None) == 0
+    assert calls == 2
     # Non-qualifying -> qualifying in place.
     runner.input_batch.top_k_cpu_tensor[1] = 4
     assert runner._sampler_topk_candidates(0, 3, None) == 16
+    assert calls == 3

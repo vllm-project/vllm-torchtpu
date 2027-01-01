@@ -10504,15 +10504,14 @@ class TPUModelRunner(GPUModelRunner):
             hit = memo.get(slot)
             if hit is not None and hit[0] == values:
                 return hit[1]
-            # The memo keeps these tensors for later steps, so the uploads
-            # must not read the CPU temporaries after they are freed.
+            # `stage_h2d_upload` keeps the host temporaries alive until the
+            # next input-staging fence is waited on, so the memo can keep the
+            # resulting device tensors across steps without blocking.
             out = self._padded_sampling_params_uncached(
                 cur_start_idx,
                 cur_end_idx,
                 padded_num_reqs,
                 dtype,
-                device,
-                non_blocking=False,
                 pad_temperature=pad_temperature,
             )
             if len(memo) > 16:
@@ -10524,7 +10523,6 @@ class TPUModelRunner(GPUModelRunner):
             cur_end_idx,
             padded_num_reqs,
             dtype,
-            device,
             pad_temperature=pad_temperature,
         )
 
@@ -10534,12 +10532,9 @@ class TPUModelRunner(GPUModelRunner):
         cur_end_idx: int,
         padded_num_reqs: int,
         dtype: torch.dtype,
-        device: torch.device,
-        non_blocking: bool = True,
         pad_temperature: float = 1.0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """`_padded_sampling_params` without the memo. `non_blocking=False`
-        uploads with blocking copies."""
+        """`_padded_sampling_params` without the memo."""
         # Stage [padded_num_reqs] on CPU with neutral padding, then use one
         # fixed-shape H2D copy per tensor to keep decode shape-stable.
         num_active_reqs = cur_end_idx - cur_start_idx
@@ -10562,12 +10557,6 @@ class TPUModelRunner(GPUModelRunner):
             self.input_batch.top_p_cpu_tensor[cur_start_idx:cur_end_idx]
         )
 
-        if not non_blocking:
-            return (
-                temps_cpu.unsqueeze(1).to(device, non_blocking=False),
-                top_k_cpu.unsqueeze(1).to(device, non_blocking=False),
-                top_p_cpu.unsqueeze(1).to(device, non_blocking=False),
-            )
         # Host tensors built for this call. Sampling runs after the step's
         # input-staging fence is recorded, so staging keeps them alive until
         # the next recorded fence has been waited on.
