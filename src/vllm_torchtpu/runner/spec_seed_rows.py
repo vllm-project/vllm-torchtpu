@@ -46,6 +46,15 @@ def packed_shape(out_len: int, split: int, window: int) -> tuple[int, int]:
     return (out_len + split - 1) // split, _HEAD_COLUMNS + window
 
 
+def expand_pool_split(x: torch.Tensor, split: int) -> torch.Tensor:
+    """Fan each manager block id along the last dim out to ``split``
+    consecutive pool block ids."""
+    if split <= 1:
+        return x
+    j = torch.arange(split, dtype=x.dtype, device=x.device)
+    return (x.unsqueeze(-1) * split + j).flatten(-2)
+
+
 def pack_rows(
     rows: list[list[int]], out_len: int, split: int, window: int
 ) -> torch.Tensor:
@@ -92,10 +101,9 @@ def spec_seed_rows_impl(
     code_dst = dst
     valid = packed[:, 2] != 0
     if split > 1:
-        j = torch.arange(split, dtype=src.dtype, device=src.device)
-        src = src.unsqueeze(1) * split + j
-        dst = dst.unsqueeze(1) * split + j
-        valid = valid.unsqueeze(1).expand(-1, split)
+        src = expand_pool_split(src, split)
+        dst = expand_pool_split(dst, split)
+        valid = valid.unsqueeze(1).expand(-1, split).reshape(-1)
     src = torch.where(valid, src, 0).reshape(-1).to(torch.int32)
     dst = torch.where(valid, dst, 0).reshape(-1).to(torch.int32)
     if src.shape[0] > out_len:

@@ -33,7 +33,7 @@ def _fake_apply_pool_copies(pools, src, dst):
 
 
 def test_cached_num_reqs_scalar_reuses_device_tensor():
-    runner = SimpleNamespace(device="cpu")
+    runner = SimpleNamespace(device="cpu", _cached_num_reqs_scalars={})
     a = sbs.cached_num_reqs_scalar(runner, 5, torch.int32)
     b = sbs.cached_num_reqs_scalar(runner, 5, torch.int32)
     c = sbs.cached_num_reqs_scalar(runner, 5, torch.int64)
@@ -57,7 +57,8 @@ def test_update_offsets_and_copy_states_matches_unfused(
             [10, 11, INVALID_TOKEN_ID, INVALID_TOKEN_ID],
             [20, 21, 22, INVALID_TOKEN_ID],
             [30, INVALID_TOKEN_ID, INVALID_TOKEN_ID, INVALID_TOKEN_ID],
-            [INVALID_TOKEN_ID] * 4,
+            # Non-invalid tokens past num_reqs so dropping the valid mask fails.
+            [40, 41, INVALID_TOKEN_ID, INVALID_TOKEN_ID],
         ],
         dtype=torch.int32,
     )
@@ -91,8 +92,8 @@ def test_update_offsets_and_copy_states_matches_unfused(
     runner_got = SimpleNamespace(
         device="cpu",
         mamba_slot_read_offsets=ro_got,
-        drafter=SimpleNamespace(bucketed_drafts=True),
         bm_pool_layout=None,
+        _cached_num_reqs_scalars={},
         _mamba_copy_plan=[(1, [pool0_got]), (2, [pool1_got])],
         _mamba_ckpt_window=window,
         _pool_block_split=split,
@@ -142,8 +143,8 @@ def test_update_offsets_and_copy_states_falls_back_on_overlapping_pools():
     runner = SimpleNamespace(
         device="cpu",
         mamba_slot_read_offsets=torch.zeros(8, dtype=torch.int32),
-        drafter=SimpleNamespace(bucketed_drafts=True),
         bm_pool_layout=None,
+        _cached_num_reqs_scalars={},
         _mamba_copy_plan=[(1, [shared]), (2, [shared, other])],
         _mamba_ckpt_window=3,
         _pool_block_split=1,
@@ -192,6 +193,7 @@ def test_eagle3_async_seed_and_input_ids_matches_unfused_and_skips_h2d(
 
     # _seed_overrides caches all-INVALID overrides with zero H2D uploads.
     proposer = eagle3.Eagle3Proposer.__new__(eagle3.Eagle3Proposer)
+    proposer._cached_invalid_overrides = {}
     proposer.runner = SimpleNamespace(device="cpu", requests={})
     with patch.object(eagle3, "stage_h2d_upload") as mock_upload:
         ov1 = proposer._seed_overrides(
@@ -223,6 +225,7 @@ def test_precompile_async_seed_and_input_ids_covers_verify_shapes(
     proposer.runner = SimpleNamespace(
         device=torch.device("cpu"),
         pcp_manager=None,
+        _cached_num_reqs_scalars={},
         num_tokens_paddings=[16, 64, 128, 256, 512, 2048, 4096, 8192],
         num_reqs_paddings=[16, 32, 64, 128],
         max_num_reqs=128,
@@ -337,9 +340,10 @@ def test_precompile_spec_boundary_copies_warms_fused(
     runner.num_reqs_paddings = [16, 32, 64, 128]
     runner._mamba_column_stride = lambda: 64
     runner.mamba_slot_read_offsets = torch.zeros(1)
+    runner.kv_cache_config = None
+    runner._unified_kv_layout = False
     runner._mamba_copy_plan = [(0, [torch.zeros(1)]), (1, [torch.zeros(1)])]
     runner.bm_pool_layout = None
-    runner.drafter = SimpleNamespace(bucketed_drafts=True)
     runner.speculative_config = SimpleNamespace(num_speculative_tokens=3)
     runner.device = torch.device("cpu")
     runner._precompile_timed = lambda _name: contextlib.nullcontext()
@@ -363,9 +367,129 @@ def test_precompile_spec_boundary_copies_warms_fused(
     assert all(shape is None for _, _, shape, _ in fused_calls)
     assert copy_calls == []
 
-    # Fallback warms copy_states when update_offsets_and_copy_states declines.
+    # Unified layout with empty _mamba_copy_plan counts only mamba KV groups.
+    from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+    from vllm.v1.kv_cache_interface import (
+        FullAttentionSpec,
+        KVCacheConfig,
+        KVCacheGroupSpec,
+        MambaSpec,
+    )
+
+    attn_spec = FullAttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
+    )
+    mamba_spec = MambaSpec(
+        shapes=((4, 16), (4, 16, 16)),
+        dtypes=(torch.float32, torch.float32),
+        block_size=16,
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    runner._mamba_copy_plan = []
+    runner._unified_kv_layout = True
+    runner.kv_cache_config = KVCacheConfig(
+        num_blocks=8,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(layer_names=["attn0"], kv_cache_spec=attn_spec),
+            KVCacheGroupSpec(layer_names=["m0"], kv_cache_spec=mamba_spec),
+            KVCacheGroupSpec(layer_names=["m1"], kv_cache_spec=mamba_spec),
+        ],
+    )
+    fused_calls.clear()
+    runner._precompile_spec_boundary_copies()
+    assert fused_calls and all(n_groups == 2 for n_groups, _, _, _ in fused_calls)
+
+    # Compact pool with empty _mamba_copy_plan warms with a single group.
+    runner._unified_kv_layout = False
+    runner.kv_cache_config = None
+    fused_calls.clear()
+    runner._precompile_spec_boundary_copies()
+    assert fused_calls and all(n_groups == 1 for n_groups, _, _, _ in fused_calls)
+
+    # Restore plan for fallback check: warms copy_states when fused declines.
+    runner._mamba_copy_plan = [(0, [torch.zeros(1)]), (1, [torch.zeros(1)])]
     fused_calls.clear()
     monkeypatch.setattr(sbs, "enabled", lambda _r: True)
     monkeypatch.setattr(sbs, "update_offsets_and_copy_states", lambda *_a: False)
     runner._precompile_spec_boundary_copies()
     assert copy_calls == [(16, 9), (16, 9)]
+
+
+def test_eagle3_prepare_draft_inputs_fused_matches_unfused_and_int32_num_draft(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    req_state = SimpleNamespace(
+        num_computed_tokens=2,
+        get_token_id=lambda pos: 777 + pos,
+    )
+    proposer = eagle3.Eagle3Proposer.__new__(eagle3.Eagle3Proposer)
+    proposer._cached_invalid_overrides = {}
+    proposer._draft_seed_input_ids = eagle3._seed_input_ids_impl
+    proposer._loop_bucket = lambda n: 4
+    proposer.runner = SimpleNamespace(
+        device="cpu",
+        _cached_num_reqs_scalars={},
+        requests={"r0": req_state, "r1": req_state},
+        input_batch=SimpleNamespace(req_ids=["r0", "r1"]),
+    )
+    chunk = SimpleNamespace(
+        num_reqs=2,
+        start_index=0,
+        query_start_loc_np=np.array([0, 3, 6], dtype=np.int32),
+        draft_lengths=None,
+        pcp_draft_layout=None,
+        attn_ctx=SimpleNamespace(
+            query_start_loc=torch.tensor([0, 3, 6, 6, 6], dtype=torch.int32)
+        ),
+        input_ids=torch.tensor([1, 2, 3, 4, 5, 6, 7, 8], dtype=torch.int32),
+        position_ids=torch.tensor([0, 1, 2, 0, 1, 2, 0, 0], dtype=torch.int32),
+    )
+    scheduler_output = SimpleNamespace(
+        scheduled_spec_decode_tokens={"r0": [11, 12], "r1": [21, 22]},
+        num_scheduled_tokens={"r0": 3, "r1": 3},
+    )
+    next_tokens = torch.tensor(
+        [
+            [10, 11, INVALID_TOKEN_ID, INVALID_TOKEN_ID],
+            [20, 21, 22, INVALID_TOKEN_ID],
+            [INVALID_TOKEN_ID] * 4,
+            [INVALID_TOKEN_ID] * 4,
+        ],
+        dtype=torch.int32,
+    )
+
+    seen_dtypes: list[torch.dtype] = []
+    real_async_seed_rows = eagle3._async_seed_rows
+
+    def _spy_async_seed_rows(nt, num_draft, *args, **kwargs):
+        seen_dtypes.append(num_draft.dtype)
+        return real_async_seed_rows(nt, num_draft, *args, **kwargs)
+
+    monkeypatch.setattr(eagle3, "stage_h2d_upload", lambda _r, t: t)
+    monkeypatch.setattr(eagle3, "_async_seed_rows", _spy_async_seed_rows)
+
+    monkeypatch.setattr(envs, "TPU_FUSED_POST_VERIFY", False)
+    unfused = proposer._prepare_draft_inputs(
+        chunk,
+        sampled_token_ids=None,
+        discard_sampled_tokens_req_indices=[1],
+        num_rejected_tokens_np=None,
+        scheduler_output=scheduler_output,
+        next_tokens_device=next_tokens,
+    )
+    assert seen_dtypes == [torch.int32]
+
+    monkeypatch.setattr(envs, "TPU_FUSED_POST_VERIFY", True)
+    fused = proposer._prepare_draft_inputs(
+        chunk,
+        sampled_token_ids=None,
+        discard_sampled_tokens_req_indices=[1],
+        num_rejected_tokens_np=None,
+        scheduler_output=scheduler_output,
+        next_tokens_device=next_tokens,
+    )
+    for got, ref in zip(fused, unfused):
+        assert torch.equal(got, ref)
+    # Request 1 is discarded so its seed comes from get_token_id(2 + 3) = 782.
+    assert 782 in fused[0].tolist()

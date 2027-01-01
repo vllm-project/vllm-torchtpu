@@ -17,11 +17,13 @@ loop-width bootstrap scatter on the model-owned EAGLE/MTP proposer."""
 import contextlib
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
 from tests.models.qwen4_exp.experimental.qwen38_test_utils import set_features
 from tests.models.qwen4_exp.experimental.spec_decode.eagle3_copy_utils import (
+    make_chunk,
     make_proposer,
 )
 from vllm_torchtpu.models.qwen4_exp.experimental.spec_decode.eagle3 import (
@@ -213,3 +215,62 @@ def test_async_seed_warm_keys_clamps_to_max_loop_bucket():
     assert proposer._async_seed_warm_keys(64, 32) == [(32, 9), (32, 33)]
     proposer.runner.num_reqs_paddings = [16, 64]
     assert proposer._async_seed_warm_keys(64, 64) == [(32, 9), (32, 33)]
+
+
+def test_prepare_draft_inputs_async_plain_chunk_uses_int32_num_draft(monkeypatch):
+    """Plain chunks (draft_lengths=None) pass int32 num_draft into
+    _async_draft_seed_eager on the async path."""
+    import vllm_torchtpu.models.qwen4_exp.experimental.spec_decode.eagle3 as e3
+
+    device = torch.device("cpu")
+    proposer = make_proposer(draft_tp=1, method="eagle3")
+    proposer.runner = SimpleNamespace(
+        input_batch=SimpleNamespace(req_ids=["r0", "r1"]),
+        device=device,
+        requests={},
+        num_tokens_paddings=[16, 32],
+        _dp_lockstep_enabled=lambda: False,
+    )
+    scheduler_output = SimpleNamespace(
+        num_scheduled_tokens={}, scheduled_spec_decode_tokens={}
+    )
+    seen_num_draft: list[tuple[torch.dtype, tuple[int, ...], list[int]]] = []
+    real_async_draft_seed_eager = e3._async_draft_seed_eager
+
+    def record_seed_eager(next_tokens, num_draft, query_start_loc, num_reqs, overrides):
+        seen_num_draft.append(
+            (num_draft.dtype, tuple(num_draft.shape), num_draft.tolist())
+        )
+        return real_async_draft_seed_eager(
+            next_tokens, num_draft, query_start_loc, num_reqs, overrides
+        )
+
+    monkeypatch.setattr(e3, "_async_draft_seed_eager", record_seed_eager)
+    next_tokens = torch.tensor(
+        [[91, 92, 201, -1], [202, -1, -1, -1], [-1, -1, -1, -1], [-1, -1, -1, -1]],
+        dtype=torch.int32,
+        device=device,
+    )
+    plain_chunk = make_chunk(
+        input_ids=torch.arange(8, dtype=torch.int32, device=device),
+        position_ids=torch.arange(8, dtype=torch.int32, device=device),
+        query_start_loc_np=np.array([0, 4, 8], dtype=np.int32),
+        start_index=0,
+        num_reqs=2,
+        device=device,
+        draft_lengths=None,
+        attn_ctx=SimpleNamespace(
+            query_start_loc=torch.tensor([0, 4, 8, 8, 8], dtype=torch.int32)
+        ),
+    )
+    _, _, _, plain_rej = proposer._prepare_draft_inputs(
+        plain_chunk,
+        sampled_token_ids=None,
+        discard_sampled_tokens_req_indices=[],
+        num_rejected_tokens_np=None,
+        scheduler_output=scheduler_output,
+        next_tokens_device=next_tokens,
+    )
+    assert seen_num_draft == [(torch.int32, (4,), [0, 0, 0, 0])]
+    assert seen_num_draft[0][0] == torch.int32
+    assert plain_rej.tolist() == [0, 0, 0, 0]

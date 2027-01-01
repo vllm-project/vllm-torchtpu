@@ -819,9 +819,18 @@ def test_runner_precompile_pooler_noop_cases(monkeypatch, overrides):
     fake.assert_not_called()
 
 
+@pytest.mark.parametrize("armed", [False, True])
 @pytest.mark.parametrize("is_pooling", [True, False])
-def test_runner_sampling_precompile_bypassed_for_pooling(is_pooling):
+def test_runner_sampling_precompile_bypassed_for_pooling(
+    monkeypatch, is_pooling, armed
+):
+    """A generative model warms every sampling program, and the candidate
+    head's shard logits once load_model armed one; a pooling model warms
+    none."""
     runner_mod = _import_runner()
+    candidate_sampling = runner_mod.candidate_sampling
+    warmed = []
+    monkeypatch.setattr(candidate_sampling, "precompile_local_logits", warmed.append)
     names = (
         "_precompile_compute_selected_logits",
         "_precompile_compute_logits_from_hidden_states",
@@ -839,12 +848,18 @@ def test_runner_sampling_precompile_bypassed_for_pooling(is_pooling):
         is_pooling_model=is_pooling,
         _pp_is_last=True,
         pcp_manager=SimpleNamespace(uses_selected_logits_hidden_states=True),
+        _candidate_head=(
+            candidate_sampling.CandidateHead(owner=object(), bounds=torch.zeros(2))
+            if armed
+            else None
+        ),
     )
     for name in names:
         setattr(runner, name, MagicMock())
     runner_mod.TPUModelRunner._precompile_sampling_subgraphs(runner)
     for name in names:
         assert getattr(runner, name).called is (not is_pooling), name
+    assert warmed == ([runner] if armed and not is_pooling else [])
 
 
 def test_runner_capture_and_profile_invoke_pooler_precompile():
