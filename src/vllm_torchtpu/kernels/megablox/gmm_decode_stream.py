@@ -37,7 +37,7 @@ bytes and are widened to the same f32 values in VMEM.
 
 import functools
 import math
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -53,6 +53,8 @@ from vllm_torchtpu.kernels.megablox import scale_pairs
 _QB = 128  # quant block rows (NVFP4 requantized to block 128)
 _NCOL = 256  # output columns per matmul (MXU width)
 _SUB = 16  # bf16 sublane tiling of lhs / out rows
+_SUBLANES = 8  # f32 rows per vreg
+_LANES = 128
 _ACT_COLS = 512  # columns per activation / output-merge step
 _COLD_ROWS = 32  # entry rows above which fold compact 3 rolls a bucket (rare at decode)
 _WARM_ROWS = 64  # compact 3 buckets up to this many rows unroll their column loop by 2
@@ -140,7 +142,15 @@ def eligible(
     return None
 
 
-def _kernel(*refs, rcap: int = 0, overlap: str = "", compact: int = 0, **kw):
+def _kernel(
+    *refs,
+    rcap: int = 0,
+    overlap: str = "",
+    compact: int = 0,
+    stage_all: str = "",
+    widen_scales: bool = False,
+    **kw,
+):
     """Plain: lhs rows in, routed out rows out. With rcap > 0 (fold): hidden
     states in, combined token rows out (see gmm_decode_stream_fold)."""
     if not rcap:
@@ -148,14 +158,19 @@ def _kernel(*refs, rcap: int = 0, overlap: str = "", compact: int = 0, **kw):
         return
     (gs_ref, go_ref, vc_ref, hid_hbm, rev_ref, wt_ref, w1_hbm, s1_hbm, w2_hbm,
      s2_hbm, out_hbm, x_ref, a_ref, buf_ref, comb_ref, ost_ref, w_ref, s_ref,
-     ent_ref, cnt_ref, wsem, xsem, osem) = refs
+     ent_ref, cnt_ref, wsem, xsem, osem, *rest) = refs
+    sf_ref = rest.pop(0) if widen_scales else None
+    stage_ref = rest.pop(0) if stage_all == "scratch" else None
+    if stage_all == "acc":  # the accumulators are free until the first entry
+        stage_ref = a_ref.bitcast(hid_hbm.dtype)
     _stream(
         gs_ref, go_ref, None, w1_hbm, s1_hbm, w2_hbm, s2_hbm, out_hbm, x_ref,
         a_ref, None, None, w_ref, s_ref, ent_ref, cnt_ref, wsem, xsem, osem,
         fold=_Fold(
             vc_ref, hid_hbm, rev_ref, wt_ref, buf_ref, comb_ref, ost_ref, rcap, overlap,
-            compact,
+            compact, stage_ref,
         ),
+        sf_ref=sf_ref,
         **kw,
     )
 
@@ -177,6 +192,9 @@ class _Fold(NamedTuple):
     # once-per-call loops, and every step (matmul columns too) of the buckets
     # above _COLD_ROWS rows only (the smaller buckets' steps straight-line)
     compact: int = 0
+    # VMEM [2, H, K1]: every hidden row at once for the gather (_fold_stage_all),
+    # or None (MCAP-token blocks through h's slot)
+    stage_ref: Any = None
 
 
 def _stream(
@@ -197,13 +215,15 @@ def _stream(
     o_ref,  # VMEM [2, MCAP + 16, N] out dtype: output rows of 2 entries (None, fold)
     cs_ref,  # VMEM [16, N] out dtype: the open 16-row output slab (None, fold)
     w_ref,  # VMEM [slots, chunk, N] fp4
-    s_ref,  # VMEM [slots, chunk / 128, N or N / 2] as s1
+    s_ref,  # VMEM [slots, chunk / 128, N or N / 2] as s1, or lane-tiled
+    #         (_scale_scratch)
     ent_ref,  # SMEM [3, max entries] int32: group, first row, rows
     cnt_ref,  # SMEM [3] int32: entries, out DMA rows of entry slot 0 / 1
     wsem,  # DMA [slots, 2]
     xsem,  # DMA [2]
     osem,  # DMA [2]
     *,
+    sf_ref=None,  # VMEM [2 * tiles, 8k, 128] f32: a chunk's scales (_widened_scales)
     num_groups: int,
     chunk: int,
     slots: int,
@@ -225,6 +245,7 @@ def _stream(
     act_cols = math.gcd(chunk, _ACT_COLS)
     h_slot = 2 if fold is None else 0
     level = 0 if fold is None else fold.compact
+    tiled = s_ref.ndim == 4
 
     def rolled(mb) -> bool:
         """Whether bucket mb runs its per-entry steps as loops."""
@@ -300,15 +321,27 @@ def _stream(
             w_hbm, s_hbm, r = w1_hbm, s1_hbm, jnp.where(c < c1, c, 0)
         else:
             w_hbm, s_hbm, r = w2_hbm, s2_hbm, jnp.where(c < c1, 0, c - c1)
+        s_rows = s_hbm.at[e, pl.ds(r * kbc, kbc), 0]
+        if tiled:  # one copy per 128-lane column tile
+            s_copies = [
+                pltpu.make_async_copy(
+                    s_rows.at[:, pl.ds(j * _LANES, _LANES)],
+                    s_ref.at[slot, j, pl.ds(0, kbc)],
+                    wsem.at[slot, 1],
+                )
+                for j in range(s_ref.shape[1])
+            ]
+        else:
+            s_copies = [
+                pltpu.make_async_copy(s_rows, s_ref.at[slot], wsem.at[slot, 1])
+            ]
         return (
             pltpu.make_async_copy(
                 w_hbm.at[e, pl.ds(pl.multiple_of(r * chunk, chunk), chunk)],
                 w_ref.at[slot],
                 wsem.at[slot, 0],
             ),
-            pltpu.make_async_copy(
-                s_hbm.at[e, pl.ds(r * kbc, kbc), 0], s_ref.at[slot], wsem.at[slot, 1]
-            ),
+            *s_copies,
         )
 
     def start_chunk(t):
@@ -357,6 +390,16 @@ def _stream(
         # Rows are read and written through an aligned window one slab longer,
         # rotated by the entry's offset in its first slab.
         shifted = fold is not None and not bf16
+        # The fp8 branches past 16 rows are VALU-bound per chunk: they widen
+        # the chunk's bf16-pair scales to f32 once, so no block's scale read
+        # unpacks them again (same values).
+        widened = sf_ref is not None and tiled and not bf16 and mb > _SUB
+        if widened:
+            tiles = s_ref.shape[1]
+            for tile in range(tiles):
+                words = s_ref[slot, tile]
+                sf_ref[tile] = scale_pairs.unpack_half(words, False)
+                sf_ref[tiles + tile] = scale_pairs.unpack_half(words, True)
         off = m_off - a
         win = mb + _SUB
 
@@ -380,10 +423,32 @@ def _stream(
 
         def scales(c0, blocks, high):
             """f32 scales of the chunk's quant blocks `blocks`, columns c0 to
-            c0+255 (c0 counted within its half when packed and `high`)."""
-            if not packed:
-                return s_slot[blocks, pl.ds(c0, _NCOL)]
-            return scale_pairs.unpack_half(s_slot[blocks, pl.ds(c0, _NCOL)], high)
+            c0+255 (c0 counted within its half when packed and `high`). With
+            lane-tiled scales an int `blocks` reads that block's row onto all
+            8 sublanes (a stride-0 load: no in-register sublane broadcast)."""
+            if widened:
+                tile = (s_ref.shape[1] if high else 0) + c0 // _LANES
+                rows = (
+                    pl.ds(blocks, _SUBLANES, stride=0)
+                    if isinstance(blocks, int)
+                    else pl.ds(0, kbc)
+                )
+                return jnp.concatenate(
+                    [sf_ref[tile + i, rows, :] for i in (0, 1)], axis=1
+                )
+            if tiled:
+                tile = c0 // _LANES
+                rows = (
+                    pl.ds(blocks, _SUBLANES, stride=0)
+                    if isinstance(blocks, int)
+                    else pl.ds(0, kbc)
+                )
+                words = jnp.concatenate(
+                    [s_slot[tile + i, rows, :] for i in (0, 1)], axis=1
+                )
+            else:
+                words = s_slot[blocks, pl.ds(c0, _NCOL)]
+            return scale_pairs.unpack_half(words, high) if packed else words
 
         def col_block(c0, high):
             s0 = c0 - n // 2 if high else c0  # c0 within its scale half
@@ -406,8 +471,21 @@ def _stream(
                         w.astype(jnp.float8_e4m3fn),
                         preferred_element_type=jnp.float32,
                     )
-                    # [1, 256] row, broadcast over the rows (same products).
-                    acc = acc + blk * scales(s0, slice(kb, kb + 1), high)
+                    if tiled:
+                        # [8, 256] rows of one scale row, one product per
+                        # 8-row group (same products).
+                        sc = scales(s0, kb, high)
+                        acc = jnp.concatenate(
+                            [
+                                acc[g : g + _SUBLANES]
+                                + blk[g : g + _SUBLANES] * sc
+                                for g in range(0, mb, _SUBLANES)
+                            ],
+                            axis=0,
+                        )
+                    else:
+                        # [1, 256] row, broadcast over the rows (same products).
+                        acc = acc + blk * scales(s0, slice(kb, kb + 1), high)
             a_ref[ai, 0:mb, pl.ds(c0, _NCOL)] = acc
 
         if level >= 3 and mb > _COLD_ROWS and w_all is None:
@@ -618,6 +696,10 @@ def _stream(
         def _():
             def first_hidden():
                 # The first hidden-state block goes out ahead of the weights.
+                if fold.stage_ref is not None:
+                    for cp in _fold_stage_copies(fold, xsem.at[0]):
+                        cp.start()
+                    return
                 tb = min(mcap, fold.ost_ref.shape[1])
                 stage = x_ref.at[h_slot]
                 for cp in _fold_hidden_copies(fold, stage, xsem.at[0], chunk, 0, tb):
@@ -627,7 +709,12 @@ def _stream(
 
             def prologue():
                 _fold_prep(fold, gathered=True, w_lo=w_lo)
-                _fold_gather(fold, x_ref.at[h_slot], xsem.at[0], chunk, w_lo, ahead)
+                if fold.stage_ref is not None:
+                    _fold_gather_staged(fold, xsem.at[0], chunk, w_lo, ahead)
+                else:
+                    _fold_gather(
+                        fold, x_ref.at[h_slot], xsem.at[0], chunk, w_lo, ahead
+                    )
 
             run_stream(num_ent, prologue, (lead_live, lead_group, lead_copies))
 
@@ -848,6 +935,97 @@ def _fold_gather(
         return
     for t0 in range(0, num_tokens, mcap):
         token_block(t0, min(mcap, num_tokens - t0), t0 == 0)
+
+
+def _fold_stage_all(num_tokens: int, mcap: int) -> bool:
+    """Whether the gather stages every hidden row at once in the accumulators
+    (2 x MCAP f32 rows of K1 hold 4 x MCAP bf16 tokens), free until the first
+    entry. Up to two MCAP-token blocks the blocked gather already hides under
+    the weight chunks in flight; past that, its per-block one-hot products
+    and merges are exposed."""
+    return 2 * mcap < num_tokens <= 4 * mcap
+
+
+def _fold_stage_copies(fold: _Fold, sem):
+    """Every hidden row into fold.stage_ref: rows [h * H, (h + 1) * H) to half h."""
+    ost: Any = fold.ost_ref
+    hid: Any = fold.hid_hbm
+    stage: Any = fold.stage_ref
+    num_tokens = ost.shape[1]
+    half = stage.shape[1]
+    return [
+        pltpu.make_async_copy(
+            hid.at[pl.ds(t0, min(half, num_tokens - t0))],
+            stage.at[t0 // half, pl.ds(0, min(half, num_tokens - t0))],
+            sem,
+        )
+        for t0 in range(0, num_tokens, half)
+    ]
+
+
+def _fold_gather_staged(
+    fold: _Fold, sem, chunk: int, w_lo=0, first_ahead=False
+) -> None:
+    """_fold_gather with every token in fold.stage_ref at once: one one-hot
+    product per (slot block, k-slice) over all tokens, written once, instead
+    of one per token block merged into the earlier blocks' rows (the same
+    values: one product per element)."""
+    buf: Any = fold.buf_ref
+    stage: Any = fold.stage_ref
+    rev_ref: Any = fold.rev_ref
+    topk, tp = rev_ref.shape
+    half = stage.shape[1]
+    c1 = buf.shape[0]
+    valid = _fold_valid(fold, w_lo)
+    copies = _fold_stage_copies(fold, sem)
+
+    def start():
+        for cp in copies:
+            cp.start()
+
+    _when(
+        not first_ahead
+        if isinstance(first_ahead, bool)
+        else jnp.logical_not(first_ahead),
+        start,
+    )
+    for cp in copies:
+        cp.wait()
+    # Per half, its rows up to Tp: those past T (never copied) are sanitized
+    # too, as their one-hot columns are 0 (0 * NaN == NaN would reach every row).
+    parts = [(h, min(half, tp - h * half)) for h in range(pl.cdiv(tp, half))]
+    for h, rows in parts:
+
+        def sanitize(c0, h=h, rows=rows):
+            v = stage[h, 0:rows, pl.ds(c0, chunk)]
+            stage[h, 0:rows, pl.ds(c0, chunk)] = jnp.where(
+                v * 0 == 0, v, jnp.zeros_like(v)
+            )
+
+        _col_steps(c1, chunk, sanitize, fold.compact >= 2)
+    rev = rev_ref[...]
+
+    def block(b, carry):
+        s0 = pl.multiple_of(b * _SLOT_BLOCK, _SLOT_BLOCK)
+        slots_ = lax.broadcasted_iota(jnp.int32, (_SLOT_BLOCK, tp), 0) + (s0 + w_lo)
+        onehot = jnp.zeros((_SLOT_BLOCK, tp), jnp.float32)
+        for k in range(topk):
+            onehot += (rev[k : k + 1, :] == slots_).astype(jnp.float32)
+        onehot = onehot.astype(stage.dtype)
+        for i in range(c1):
+            g = None
+            for h, rows in parts:
+                d = jnp.dot(
+                    onehot[:, h * half : h * half + rows],
+                    stage[h, 0:rows, pl.ds(i * chunk, chunk)],
+                    preferred_element_type=jnp.float32,
+                )
+                g = d if g is None else g + d
+            assert g is not None
+            buf[i, pl.ds(s0, _SLOT_BLOCK), :] = g.astype(buf.dtype)
+        return carry
+
+    lax.fori_loop(0, pl.cdiv(valid, _SLOT_BLOCK), block, 0)
 
 
 def _fold_combine(fold: _Fold, out_hbm, osem, chunk: int, cols: int, w_lo=0) -> None:
@@ -1075,17 +1253,53 @@ def gmm_decode_stream_mlp(
     )
 
 
+def _widened_scales(compact: int, scale: jax.Array, interpret: bool) -> bool:
+    """Whether the folded kernel widens each chunk's lane-tiled bf16-pair
+    scales (_scale_scratch) to f32 once for its fp8 branches past 16 rows:
+    at compact 0 or 3 (where hot decode buckets unroll), on TPU only."""
+    return (
+        compact in (0, 3)
+        and not interpret
+        and scale.dtype == scale_pairs.PACKED_DTYPE
+        and scale.shape[-1] % _LANES == 0
+    )
+
+
+def _scale_scratch(slots, blocks, cols, dtype, tiled):
+    """VMEM for the ring's block scales: [slots, blocks, cols], or with
+    ``tiled`` (bf16-pair scales only) lane-tiled [slots, cols / 128,
+    blocks rounded to 8, 128], one 128-lane column tile per leading index,
+    so a scale row reads onto every sublane with a stride-0 load (those need
+    a 128-lane base memref)."""
+    if tiled and dtype == scale_pairs.PACKED_DTYPE and cols % _LANES == 0:
+        return pltpu.VMEM(
+            (slots, cols // _LANES, _gmm.align_to(blocks, 8), _LANES), dtype
+        )
+    return pltpu.VMEM((slots, blocks, cols), dtype)
+
+
 def _stream_scale(scale: jax.Array) -> jax.Array:
     """f32, or bf16 pairs as stored (the kernel widens them in VMEM)."""
     return scale if scale_pairs.is_packed(scale) else scale.astype(jnp.float32)
 
 
 def fold_vmem_bytes(
-    num_tokens, k1, f, n, chunk, slots, mcap, rcap, qb=_QB, scale_cols=None
+    num_tokens,
+    k1,
+    f,
+    n,
+    chunk,
+    slots,
+    mcap,
+    rcap,
+    qb=_QB,
+    scale_cols=None,
+    widened=False,
 ) -> int:
     """VMEM of the folded kernel: h only in x, the routed-row buffer and the
     combine matrix instead of the output rows, a [T, ACT] output stage (two
-    when the combine cannot write in place)."""
+    when the combine cannot write in place), and with ``widened`` one chunk's
+    scales in f32 (_widened_scales)."""
     x = mcap * k1 * 2
     acc = 2 * mcap * n * 4
     buf = (rcap + mcap) * k1 * 2
@@ -1094,7 +1308,8 @@ def fold_vmem_bytes(
     ost = ost_slots * num_tokens * math.gcd(chunk, _ACT_COLS) * 2
     w = slots * chunk * n
     s = slots * _gmm.align_to(chunk // qb, 8) * (scale_cols or n) * 4
-    return x + acc + buf + comb + ost + w + s
+    sf = _gmm.align_to(chunk // qb, 8) * n * 4 if widened else 0
+    return x + acc + buf + comb + ost + w + s + sf
 
 
 def fold_rcap(
@@ -1127,7 +1342,11 @@ def fold_rcap(
         c
         for c in caps
         if (not max_rcap or c <= max_rcap)
-        and fold_vmem_bytes(num_tokens, k1, f, n, chunk, slots, mcap, c) <= budget
+        # widened: the scale stage the kernel may add (_widened_scales)
+        and fold_vmem_bytes(
+            num_tokens, k1, f, n, chunk, slots, mcap, c, widened=True
+        )
+        <= budget
     ]
     return fits[-1] if fits else None
 
@@ -1198,12 +1417,20 @@ def gmm_decode_stream_fold(
         )
     qb = k1 // rhs1_scale.shape[1]
     s_cols = rhs1_scale.shape[-1]
+    widen = _widened_scales(compact, rhs1_scale, interpret)
     need = fold_vmem_bytes(
-        num_tokens, k1, f, n, chunk_rows, slots, mcap, rcap, qb, s_cols
+        num_tokens, k1, f, n, chunk_rows, slots, mcap, rcap, qb, s_cols, widen
     )
     capacity = 64 << 20 if interpret else pltpu.get_tpu_info().vmem_capacity_bytes
     vmem_limit = min(int(capacity * 0.9), _gmm.align_to(need + _VMEM_MARGIN, 1 << 20))
     ost_slots = 1 if _fold_in_place(num_tokens, rcap + mcap) else 2
+    stage_all = _fold_stage_all(num_tokens, mcap)
+    # The accumulators' f32 rows hold 2x as many bf16 hidden rows.
+    assert not stage_all or (n == k1 and dtype.itemsize == 2)
+    # Interpret mode cannot view the accumulators as bf16: a scratch of its own.
+    stage_scratch = (
+        [pltpu.VMEM((2, 2 * mcap, k1), dtype)] if stage_all and interpret else []
+    )
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     kernel = functools.partial(
@@ -1211,6 +1438,8 @@ def gmm_decode_stream_fold(
         rcap=rcap,
         overlap=overlap,
         compact=compact,
+        stage_all=("scratch" if interpret else "acc") if stage_all else "",
+        widen_scales=widen,
         num_groups=g,
         chunk=chunk_rows,
         slots=slots,
@@ -1249,12 +1478,34 @@ def gmm_decode_stream_fold(
                 pltpu.VMEM((tp, rcap), dtype),
                 pltpu.VMEM((ost_slots, num_tokens, cols), dtype),
                 pltpu.VMEM((slots, chunk_rows, n), rhs1.dtype),
-                pltpu.VMEM((slots, chunk_rows // qb, s_cols), rhs1_scale.dtype),
+                # Interpret mode has no stride-0 reads.
+                _scale_scratch(
+                    slots,
+                    chunk_rows // qb,
+                    s_cols,
+                    rhs1_scale.dtype,
+                    tiled=not interpret,
+                ),
                 pltpu.SMEM((3, max_ent), jnp.int32),
                 pltpu.SMEM((3,), jnp.int32),
                 pltpu.SemaphoreType.DMA((slots, 2)),
                 pltpu.SemaphoreType.DMA((2,)),
                 pltpu.SemaphoreType.DMA((2,)),
+                *(
+                    [
+                        pltpu.VMEM(
+                            (
+                                2 * s_cols // _LANES,
+                                _gmm.align_to(chunk_rows // qb, 8),
+                                _LANES,
+                            ),
+                            jnp.float32,
+                        )
+                    ]
+                    if widen
+                    else []
+                ),
+                *stage_scratch,
             ],
         ),
         compiler_params=pltpu.CompilerParams(

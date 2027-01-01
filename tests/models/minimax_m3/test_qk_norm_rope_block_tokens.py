@@ -32,3 +32,18 @@ def test_blocks_bit_equal(tokens, block):
     got = K.qk_norm_rope(qkv, cs, w, block_tokens=block, **kw)
     for a, b in zip(got, ref):
         np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+
+
+def test_whole_call_block_tokens_cap(monkeypatch):
+    """Decode-sized calls <= _WHOLE_CALL_BYTES run as one block; wider calls
+    stay on default 256-token blocks (or large-call 1024 above 6144 tokens)."""
+    from vllm_torchtpu.models.minimax_m3.ops import qk_norm_rope as op
+
+    monkeypatch.delenv("TPU_MINIMAX_M3_QK_NORM_ROPE_BLOCK_TOKENS", raising=False)
+    # 512 TP8 decode rows x 2688 bf16 cols = 2.625 MiB <= 3 MiB -> whole call.
+    assert op._block_tokens(jnp.zeros((512, 2688), jnp.bfloat16)) == 512
+    assert op._block_tokens(jnp.zeros((448, 2688), jnp.bfloat16)) == 448
+    # Wider call (all heads on one rank): 512 x 9216 bf16 = 9.0 MiB > 3 MiB -> None.
+    assert op._block_tokens(jnp.zeros((512, 9216), jnp.bfloat16)) is None
+    # Large prefill call (> 6144 tokens, > 3 MiB) -> 1024.
+    assert op._block_tokens(jnp.zeros((8192, 2688), jnp.bfloat16)) == 1024

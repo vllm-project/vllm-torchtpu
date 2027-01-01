@@ -71,3 +71,44 @@ def test_dispatch_off_by_default(monkeypatch):
     assert envs.TPU_SAMPLER_TOP_P_KERNEL is False
     assert top_p_sample.arm() is False
     assert not top_p_sample.applies(torch.zeros(2, 256))
+
+
+@pytest.mark.parametrize("all_pad", [False, True])
+def test_lockstep_skip_pad_and_keyed_bits(all_pad):
+    """Lockstep top_p_rows with skip_pad: all-pad calls return 0; mixed calls
+    zero padding rows and match non-skip_pad bit-for-bit on real rows."""
+    torch.manual_seed(17 + int(all_pad))
+    rows, vocab = 8, 4 * 128
+    shape = (rows, vocab // 128, 128)
+    logits = jnp.asarray((torch.randn(rows, vocab) * 3).numpy().reshape(shape)).astype(
+        jnp.bfloat16
+    )
+    keys = jnp.asarray(np.arange(10, 10 + rows, dtype=np.int32))
+    drafts = jnp.asarray(np.array([-1, 0, 5, 17, 128, 255, 300, 400], dtype=np.int32))
+    temps = np.array([0.0, 0.7, 1.0, 1.3, 0.5, 2.0, 0.9, 1.1], dtype=np.float32)
+    top_p = np.array([1.0, 0.9, 0.95, 0.5, 1.0, 0.8, 0.99, 0.7], dtype=np.float32)
+    ref = kernel.top_p_rows(
+        logits, keys, jnp.asarray(np.stack([temps, top_p])), drafts, interpret=True
+    )
+    pad_top_p = top_p.copy()
+    if all_pad:
+        pad_top_p[:] = kernel.PAD_TOP_P
+    else:
+        pad_top_p[[2, 5, 7]] = kernel.PAD_TOP_P
+    got = kernel.top_p_rows(
+        logits,
+        keys,
+        jnp.asarray(np.stack([temps, pad_top_p])),
+        drafts,
+        interpret=True,
+        skip_pad=True,
+    )
+    got_tok = np.asarray(got)[:rows, 0]
+    ref_tok = np.asarray(ref)[:rows, 0]
+    if all_pad:
+        assert np.all(got_tok == 0)
+    else:
+        assert np.all(got_tok[[2, 5, 7]] == 0)
+        np.testing.assert_array_equal(
+            got_tok[[0, 1, 3, 4, 6]], ref_tok[[0, 1, 3, 4, 6]]
+        )

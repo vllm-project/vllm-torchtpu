@@ -207,3 +207,41 @@ def test_stream_candidates_groups(group, monkeypatch):
     finally:
         jax.clear_caches()
     np.testing.assert_array_equal(got.view(np.uint32), base.view(np.uint32))
+
+
+@pytest.mark.parametrize("topk", [8, 32])
+def test_stream_candidates_other_topk(topk):
+    """A `topk` below a chunk's columns per stream (sorted, then cut) and
+    above it (inserted one at a time): the gathered path's picks bit for
+    bit, over three chunks."""
+    scores, pos = _inputs(200, 384, dcp=4, seed=31 + topk, crowd=True)
+    s, p = jnp.asarray(scores[:, None, :]), jnp.asarray(pos)
+    kw = dict(block_size=BLOCK_SIZE, topk=topk, init_blocks=1, local_blocks=2,
+              rank=1, dcp=4, interpret=True)  # fmt: skip
+    got = msa_dcp.decode_candidates_packed(s, p, depth=6, stream=True, **kw)
+    base = msa_dcp.pack_candidates(*msa_dcp.local_candidates(s, p, **kw))
+    np.testing.assert_array_equal(
+        np.asarray(got).view(np.uint32), np.asarray(base).view(np.uint32)
+    )
+
+
+@pytest.mark.parametrize("max_cols", [40, 64, 150, 192])
+def test_stream_candidates_half_chunk_tail(max_cols):
+    """Row blocks whose rows see at most `max_cols` columns: the last chunk
+    is sorted by its first half alone (an odd count of half chunks)."""
+    scores, pos = _inputs(256, 256, dcp=4, seed=max_cols)
+    rng = np.random.default_rng(max_cols)
+    # Every row sees between one column and `max_cols` (rank 1 of 4).
+    cols = rng.integers(1, max_cols + 1, pos.shape[0])
+    pos = ((cols - 1) * 4 + 1) * BLOCK_SIZE + rng.integers(0, BLOCK_SIZE, cols.shape)
+    pos[: max_cols // 8] = ((max_cols - 1) * 4 + 1) * BLOCK_SIZE
+    pos = pos.astype(np.int32)
+    # Finite scores where these rows see, garbage past them (as `_inputs`).
+    scores = np.where(np.isfinite(scores), scores, np.float32(0.25))
+    visible = (pos // BLOCK_SIZE + 1 - 1 + 3) // 4  # rank 1 of 4
+    garbage = np.arange(256)[None] >= visible[:, None]
+    scores = np.where(garbage & (np.arange(256) % 3 == 0)[None], np.nan, scores)
+    kw = dict(init_blocks=1, local_blocks=2, rank=1, dcp=4)
+    got, base = _both(scores, pos, 6, stream=True, **kw)
+    np.testing.assert_array_equal(got.view(np.uint32), base.view(np.uint32))
+    np.testing.assert_array_equal(got, _reference(scores, pos, **kw))

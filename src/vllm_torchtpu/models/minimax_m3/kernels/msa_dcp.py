@@ -1607,6 +1607,36 @@ def _beats(av, ac, bv, bc):
     return (av > bv) | ((av == bv) & (ac < bc))
 
 
+# A stream's columns of one 128-column chunk.
+_CHUNK_STREAM = _SLOT_CHUNK // _STREAMS
+
+
+def _sort_bitonic(v: list, c: list) -> None:
+    """A bitonic list of vregs ``v`` / ``c`` (a power-of-2 count) sorted in
+    place by `_beats`, best first."""
+    dist = len(v) // 2
+    while dist:
+        for i in range(len(v)):
+            if i & dist:
+                continue
+            k = i + dist
+            win = _beats(v[i], c[i], v[k], c[k])
+            v[i], v[k] = jnp.where(win, v[i], v[k]), jnp.where(win, v[k], v[i])
+            c[i], c[k] = jnp.where(win, c[i], c[k]), jnp.where(win, c[k], c[i])
+        dist //= 2
+
+
+def _network_sort(vals: list, cols: list) -> tuple[list, list]:
+    """A power-of-2 count of score vregs and their columns, sorted
+    elementwise by `_beats` (best first)."""
+    v, c = list(vals), list(cols)
+    for i, k in _sorting_network(len(v)):
+        win = _beats(v[i], c[i], v[k], c[k])
+        v[i], v[k] = jnp.where(win, v[i], v[k]), jnp.where(win, v[k], v[i])
+        c[i], c[k] = jnp.where(win, c[i], c[k]), jnp.where(win, c[k], c[i])
+    return v, c
+
+
 def _stream_candidates_kernel(
     rank_ref,
     live_ref,
@@ -1631,11 +1661,16 @@ def _stream_candidates_kernel(
     reductions: each block of `_SLOT_ROWS` rows (lanes) copies and masks the
     128-column chunks its rows see, as there; column ``c`` then streams
     through sublane ``c % 8``, which keeps its stream's `topk` best scores as
-    a sorted list, one vreg per level (columns arrive in increasing order, so
-    a strictly greater score goes first). The 8 lists of a row merge in 3
-    bitonic rounds across sublanes (a top-`topk` of two sorted lists, then a
-    sort of that bitonic list), each round against the lists `d` sublanes
-    on. The same picks bit for bit.
+    a sorted list, one vreg per level. A chunk's `_CHUNK_STREAM` columns of a
+    stream are sorted by a sorting network and merged into the list (a
+    top-`topk` of two sorted lists, then a sort of that bitonic list); with
+    `topk` above `_CHUNK_STREAM` they are inserted one at a time instead
+    (columns arrive in increasing order, so a strictly greater score goes
+    first). A last chunk whose second half no row of the group sees sorts
+    its first half alone. The 8 lists of a row merge in 3 such rounds
+    across sublanes, each against the lists `d` sublanes on. Every step
+    orders by `_beats` (score descending, ties to the lower column): the
+    same picks bit for bit.
 
     `group` blocks pick together (their insertion chains interleave), each
     with its own raw chunks (``raw_ref [group, chunks, rows, columns]``).
@@ -1663,15 +1698,18 @@ def _stream_candidates_kernel(
             return min(b, num_blocks - 1)
         return jnp.minimum(b, num_blocks - 1)
 
-    # Every group's chunk count (its blocks' most), straight-line: the lane
-    # maxima overlap (one at a time, each waits out the reduction's latency).
+    # Every group's count of half chunks (its blocks' most), straight-line:
+    # the lane maxima overlap (one at a time, each waits out the reduction's
+    # latency). An odd count ends in a chunk whose second half no row sees.
+    half_chunk = _SLOT_CHUNK // 2
     for gi in range(num_groups):
         count = 0
         for slot in range(group):
             b = blk(gi, slot)
             nv = pos_ref[:, pl.ds(b * _SLOT_ROWS, _SLOT_ROWS)] // block_size + 1
             cols = jnp.maximum(nv - rank + dcp - 1, 0) // dcp
-            count = jnp.maximum(count, jnp.minimum(-(-cols // _SLOT_CHUNK), max_chunks))
+            halves = jnp.minimum(-(-cols // half_chunk), 2 * max_chunks)
+            count = jnp.maximum(count, halves)
         chunks_ref[gi] = jnp.max(count)
 
     def copy(b, slot, j):
@@ -1690,7 +1728,7 @@ def _stream_candidates_kernel(
                 copy(blk(gi, slot), slot, j).start()
             return carry
 
-        jax.lax.fori_loop(0, chunks_ref[gi], body, 0)
+        jax.lax.fori_loop(0, (chunks_ref[gi] + 1) // 2, body, 0)
 
     def insert(lists, x, xc):
         # x's column follows every listed one of its stream: x goes before the
@@ -1708,30 +1746,24 @@ def _stream_candidates_kernel(
             new_cols.append(c)
         return new_vals, new_cols
 
-    def merge(vals, cols, d):
-        """Each sublane's list merged with the list `d` sublanes on."""
-        # Rolled by 8 - d: sublane s holds sublane (s + d) % 8's list.
-        ov = [pltpu.roll(v, _STREAMS - d, 0) for v in vals]
-        oc = [pltpu.roll(c, _STREAMS - d, 0) for c in cols]
-        # The top `topk` of both, as a bitonic list: level i against the
-        # other list's level topk - 1 - i.
+    def top_of_both(vals, cols, ov, oc):
+        """The top `topk` of two sorted lists, sorted: level i against the
+        other list's level topk - 1 - i (a bitonic list), then its sort."""
         v, c = [], []
         for i in range(topk):
             j = topk - 1 - i
             win = _beats(vals[i], cols[i], ov[j], oc[j])
             v.append(jnp.where(win, vals[i], ov[j]))
             c.append(jnp.where(win, cols[i], oc[j]))
-        dist = topk // 2
-        while dist:
-            for i in range(topk):
-                if i & dist:
-                    continue
-                k = i + dist
-                win = _beats(v[i], c[i], v[k], c[k])
-                v[i], v[k] = jnp.where(win, v[i], v[k]), jnp.where(win, v[k], v[i])
-                c[i], c[k] = jnp.where(win, c[i], c[k]), jnp.where(win, c[k], c[i])
-            dist //= 2
+        _sort_bitonic(v, c)
         return v, c
+
+    def merge(vals, cols, d):
+        """Each sublane's list merged with the list `d` sublanes on."""
+        # Rolled by 8 - d: sublane s holds sublane (s + d) % 8's list.
+        ov = [pltpu.roll(v, _STREAMS - d, 0) for v in vals]
+        oc = [pltpu.roll(c, _STREAMS - d, 0) for c in cols]
+        return top_of_both(vals, cols, ov, oc)
 
     empty = (
         [jnp.full((_STREAMS, _SLOT_ROWS), _NEG_INF, jnp.float32)] * topk,
@@ -1756,20 +1788,71 @@ def _stream_candidates_kernel(
             for b in blocks
         ]
 
-        def chunk(j, lists):
-            lists = list(lists)
-            scores = []
+        def chunk_columns(j, width=_SLOT_CHUNK):
+            """Each block's chunk ``j``, its first `width` columns: ``width /
+            _STREAMS`` masked score vregs and their columns, in column order."""
+            out = []
             for slot, b in enumerate(blocks):
                 copy(b, slot, j).wait()
-                scores.append(raw_ref[slot, j].T)  # [columns, rows]
-            for g in range(_SLOT_CHUNK // _STREAMS):
-                col = sub + (j * _SLOT_CHUNK + g * _STREAMS)
-                for slot in range(group):
-                    s = scores[slot][g * _STREAMS : (g + 1) * _STREAMS]
-                    lists[slot] = insert(lists[slot], masked(s, col, nvs[slot]), col)
+                scores = raw_ref[slot, j, :, :width].T  # [columns, rows]
+                vals, cols = [], []
+                for g in range(width // _STREAMS):
+                    col = sub + (j * _SLOT_CHUNK + g * _STREAMS)
+                    s = scores[g * _STREAMS : (g + 1) * _STREAMS]
+                    vals.append(masked(s, col, nvs[slot]))
+                    cols.append(col)
+                out.append((vals, cols))
+            return out
+
+        def chunk(j, lists):
+            lists = list(lists)
+            columns = chunk_columns(j)
+            for g in range(_CHUNK_STREAM):  # the blocks' chains interleave
+                for slot, (vals, cols) in enumerate(columns):
+                    lists[slot] = insert(lists[slot], vals[g], cols[g])
             return tuple(lists)
 
-        lists = jax.lax.fori_loop(0, chunks_ref[gi], chunk, (empty,) * group)
+        def sorted_chunk(j, width=_SLOT_CHUNK):
+            # Masked columns sort in as (-inf, column) where an inserted
+            # list keeps (-inf, _NO_COLUMN): the same picks, as every -inf
+            # pick's id is written -1 below.
+            out = []
+            for vals, cols in chunk_columns(j, width):
+                vals, cols = _network_sort(vals, cols)
+                pad = topk - len(vals)  # a half chunk's lists, `topk` long
+                vals = vals + [jnp.full_like(vals[0], _NEG_INF)] * pad
+                cols = cols + [jnp.full_like(cols[0], _NO_COLUMN)] * pad
+                out.append((vals[:topk], cols[:topk]))
+            return out
+
+        def first_chunk(j, lists):
+            return tuple(sorted_chunk(j))
+
+        def next_chunk(j, lists, width=_SLOT_CHUNK):
+            return tuple(
+                top_of_both(vals, cols, ov, oc)
+                for (vals, cols), (ov, oc) in zip(lists, sorted_chunk(j, width))
+            )
+
+        num_halves = chunks_ref[gi]
+        num_chunks = (num_halves + 1) // 2
+        if topk <= _CHUNK_STREAM:
+            # Whole chunks, then a last chunk whose second half no row sees
+            # sorts its first half only. A group whose rows see no column
+            # keeps the empty lists.
+            whole = num_halves // 2
+            lists = jax.lax.fori_loop(
+                0, jnp.minimum(whole, 1), first_chunk, (empty,) * group
+            )
+            lists = jax.lax.fori_loop(1, whole, next_chunk, lists)
+            lists = jax.lax.fori_loop(
+                whole,
+                num_chunks,
+                functools.partial(next_chunk, width=_SLOT_CHUNK // 2),
+                lists,
+            )
+        else:
+            lists = jax.lax.fori_loop(0, num_chunks, chunk, (empty,) * group)
         # The raw chunks are all read: copy the next group's meanwhile.
         if live:
             pl.when(gi + 1 < live_groups)(functools.partial(start, gi + 1))

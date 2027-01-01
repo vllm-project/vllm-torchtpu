@@ -83,17 +83,42 @@ def _full(x: jax.Array, op) -> jax.Array:
     return op(op(x, axis=first, keepdims=True), axis=1 - first, keepdims=True)
 
 
-def _slab_token(r, params_ref, draft_ref, logits_ref, u_ref, *, ids, valid, keyed):
-    """Row ``r``'s token ``[1, 1]``: the row is a dense ``[G, W]`` slab."""
+def _run_steps(rows: list) -> list:
+    """Advance `_slab_token_steps` generators in lockstep, one stage of every
+    row at a time (each row's ops are unchanged; only their program order
+    interleaves the rows' independent reduction chains), and return their
+    results in order."""
+    results = [None] * len(rows)
+    live = list(enumerate(rows))
+    while live:
+        nxt = []
+        for i, gen in live:
+            try:
+                next(gen)
+                nxt.append((i, gen))
+            except StopIteration as stop:
+                results[i] = stop.value
+        live = nxt
+    return results
+
+
+def _slab_token_steps(
+    r, params_ref, draft_ref, logits_ref, u_ref, *, ids, valid, keyed
+):
+    """Row ``r``'s token ``[1, 1]``: the row is a dense ``[G, W]`` slab. A
+    generator that yields after each full-slab reduction (`_run_steps`)."""
     temperature, top_p, draft = params_ref[0, r], params_ref[1, r], draft_ref[r]
     x = logits_ref[r].astype(jnp.float32)
     if valid is not None:
         x = jnp.where(valid, x, -jnp.inf)
     x_max = _full(x, jnp.max)
     argmax = _full(jnp.where(x == x_max, ids, _BIG), jnp.min)
+    yield
     denom = temperature + TEMPERATURE_EPS
     e = jnp.exp(x / denom - x_max / denom)
-    p = e / _full(e, jnp.sum)
+    e_sum = _full(e, jnp.sum)
+    yield
+    p = e / e_sum
     # The largest float32 threshold whose mass at or above stays >= top_p.
     bits = jnp.zeros((1, 1), jnp.int32)
     for bit in reversed(range(_THRESHOLD_BITS)):
@@ -101,11 +126,14 @@ def _slab_token(r, params_ref, draft_ref, logits_ref, u_ref, *, ids, valid, keye
         t = lax.bitcast_convert_type(mid, jnp.float32)
         mass = _full(jnp.where(p >= t, p, 0.0), jnp.sum)
         bits = jnp.where(mass < top_p, bits, mid)
+        yield
     threshold = jnp.where(
         top_p < 1.0, lax.bitcast_convert_type(bits, jnp.float32), -1.0
     )
     kept = jnp.where(p >= threshold, e, 0.0)
-    q = jnp.where(ids == draft, 0.0, kept / _full(kept, jnp.sum))
+    kept_sum = _full(kept, jnp.sum)
+    yield
+    q = jnp.where(ids == draft, 0.0, kept / kept_sum)
     u = uniform_from_key(ids, u_ref[r]) if keyed else u_ref[r]
     u = jnp.clip(u, _TINY, 1.0 - _EPS)
     score = q / (-jnp.log(u) + _TINY)
@@ -134,8 +162,9 @@ def _kernel(
     each row's stream key in SMEM (`uniform_from_key` of the vocab ids).
 
     With ``skip_pad`` (TPU_SAMPLER_TOP_P_SKIP_PAD) a row whose top_p is
-    `PAD_TOP_P` runs nothing and keeps token 0; the other rows run the very
-    ops of the default path and store their token to their own sublane."""
+    `PAD_TOP_P` keeps token 0 (a call of such rows only runs nothing); the
+    other rows run the very ops of the default path and store their token to
+    their own sublane."""
     sub = lax.broadcasted_iota(jnp.int32, shape, 0)
     col = lax.broadcasted_iota(jnp.int32, shape, 1)
     ids = sub * width + col
@@ -145,8 +174,8 @@ def _kernel(
     valid = None
     if width != shape[1] or vocab != shape[0] * width:
         valid = (col < width) & (ids < vocab)
-    token = functools.partial(
-        _slab_token,
+    steps = functools.partial(
+        _slab_token_steps,
         params_ref=params_ref,
         draft_ref=draft_ref,
         logits_ref=logits_ref,
@@ -155,21 +184,29 @@ def _kernel(
         valid=valid,
         keyed=keyed,
     )
-    if skip_pad:
-        out_ref[...] = jnp.zeros((ROWS, 128), jnp.int32)
-        for r in range(rows):
 
-            @pl.when(params_ref[1, r] < _PAD_TEST)
-            def _(r=r):
-                out_ref[pl.ds(r, 1), :] = jnp.broadcast_to(token(r), (1, 128))
+    def run():
+        # Every row's ops are its own; running the rows in lockstep (one
+        # program region, their stages interleaved) overlaps their serial
+        # full-slab reductions.
+        results = _run_steps([steps(r) for r in range(rows)])
+        sublane = lax.broadcasted_iota(jnp.int32, (ROWS, 128), 0)
+        out = jnp.zeros((ROWS, 128), jnp.int32)
+        for r, result in enumerate(results):
+            keep = sublane == r
+            if skip_pad:
+                keep = keep & (params_ref[1, r] < _PAD_TEST)
+            out = jnp.where(keep, jnp.broadcast_to(result, (ROWS, 128)), out)
+        out_ref[...] = out
 
+    if not skip_pad:
+        run()
         return
-    sublane = lax.broadcasted_iota(jnp.int32, (ROWS, 128), 0)
-    out = jnp.zeros((ROWS, 128), jnp.int32)
-    for r in range(rows):
-        result = token(r)
-        out = jnp.where(sublane == r, jnp.broadcast_to(result, (ROWS, 128)), out)
-    out_ref[...] = out
+    # A call of padding rows only runs nothing; a padding row in a live call
+    # runs with the others and keeps token 0.
+    out_ref[...] = jnp.zeros((ROWS, 128), jnp.int32)
+    live = [params_ref[1, r] < _PAD_TEST for r in range(rows)]
+    pl.when(functools.reduce(jnp.logical_or, live))(run)
 
 
 def supports(rows: int, vocab: int) -> bool:
@@ -195,7 +232,8 @@ def top_p_rows(
     for the shards side by side, columns past it padding; ids at or past
     ``vocab`` (default ``G * row_width``) are padding too. ``params`` f32
     ``[2, rows]``: temperature (0: greedy) and top_p (>= 1: no top-p;
-    `PAD_TOP_P` with ``skip_pad``: a padding row, not computed, token 0);
+    `PAD_TOP_P` with ``skip_pad``: a padding row, token 0; a call of such
+    rows only computes nothing);
     ``draft`` int32 ``[rows]``: the rejected draft to exclude (-1: none).
     Returns int32 ``[8, 128]``, row r's token in sublane r."""
     rows, groups, lanes = logits.shape

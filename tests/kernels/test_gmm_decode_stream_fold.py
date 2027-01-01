@@ -525,3 +525,108 @@ def test_fold_compact_env(monkeypatch):
         monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_COMPACT", bad)
         with pytest.raises(ValueError):
             M._fold_compact(32)
+
+
+def test_fold_scale_scratch_widened_and_stage_all():
+    """Lane-tiled scale scratch, widened scale stage gating (compact 0/3 on
+    TPU only), fold_rcap widened VMEM accounting, and _fold_stage_all bounds."""
+    packed = jnp.zeros((G, K // 128, 1, K // 2), scale_pairs.PACKED_DTYPE)
+    f32 = jnp.zeros((G, K // 128, 1, K), jnp.float32)
+
+    assert S._scale_scratch(3, 12, 3072, packed.dtype, tiled=True).shape == (
+        3,
+        24,
+        16,
+        128,
+    )
+    assert S._scale_scratch(3, 12, 3072, packed.dtype, tiled=False).shape == (
+        3,
+        12,
+        3072,
+    )
+    assert S._scale_scratch(3, 12, 3072, f32.dtype, tiled=True).shape == (3, 12, 3072)
+
+    assert S._widened_scales(0, packed, interpret=False)
+    assert S._widened_scales(3, packed, interpret=False)
+    assert not S._widened_scales(1, packed, interpret=False)
+    assert not S._widened_scales(2, packed, interpret=False)
+    assert not S._widened_scales(0, packed, interpret=True)
+    assert not S._widened_scales(0, f32, interpret=False)
+
+    base_b = S.fold_vmem_bytes(128, 6144, 3072, 6144, 1536, 3, 128, 512)
+    wide_b = S.fold_vmem_bytes(128, 6144, 3072, 6144, 1536, 3, 128, 512, widened=True)
+    assert wide_b - base_b == 16 * 6144 * 4
+
+    assert not S._fold_stage_all(256, 128)
+    assert S._fold_stage_all(288, 128)
+    assert S._fold_stage_all(512, 128)
+    assert not S._fold_stage_all(576, 128)
+
+
+def test_fold_rcap_accounts_for_widened_scales(monkeypatch):
+    """fold_rcap must budget the widened scale stage so rcap stays within VMEM."""
+    from types import SimpleNamespace
+
+    # Pick capacity right between unwidened and widened VMEM for rcap=512.
+    unw = S.fold_vmem_bytes(128, 6144, 3072, 6144, 1536, 3, 128, 512, widened=False)
+    wid = S.fold_vmem_bytes(128, 6144, 3072, 6144, 1536, 3, 128, 512, widened=True)
+    mid = (unw + wid) // 2 + S._VMEM_MARGIN
+    cap = int(mid / 0.9) + 1
+    monkeypatch.setattr(
+        S.pltpu, "get_tpu_info", lambda: SimpleNamespace(vmem_capacity_bytes=cap)
+    )
+    assert S.fold_rcap(128, 4, 6144, 3072, 6144, 1536, 3) == 256
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("num_tokens,rcap", [(128, 512), (384, 256)])
+@pytest.mark.parametrize("compact", [0, 3])
+def test_fold_tpu_tiled_widened_and_staged_bitwise(num_tokens, rcap, compact):
+    """On TPU hardware: exercises tiled=True, widened=True (compact 0 and 3),
+    and stage_all='acc' (T=384, multi-window rcap=256) bit-exact vs unpacked."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("requires TPU backend")
+    w1, w2, s1, s2 = _weights()
+    s1p, s2p = scale_pairs.pack(s1), scale_pairs.pack(s2)
+    revert, gs, valid, w, _ = _routing(num_tokens, 4, 29, 0.25, hot=1)
+    hidden = jax.random.uniform(
+        jax.random.key(19), (num_tokens, K), jnp.float32, -1, 1
+    ).astype(jnp.bfloat16)
+    kw = dict(
+        fuse_act="swigluoai",
+        chunk_rows=CHUNK,
+        slots=3,
+        rcap=rcap,
+        interpret=False,
+    )
+    ref = S.gmm_decode_stream_fold(
+        hidden,
+        jnp.asarray(revert),
+        jnp.asarray(w),
+        jnp.asarray([valid], jnp.int32),
+        w1,
+        w2,
+        jnp.asarray(gs),
+        s1,
+        s2,
+        jnp.zeros((1,), jnp.int32),
+        compact=0,
+        **kw,
+    )
+    got = S.gmm_decode_stream_fold(
+        hidden,
+        jnp.asarray(revert),
+        jnp.asarray(w),
+        jnp.asarray([valid], jnp.int32),
+        w1,
+        w2,
+        jnp.asarray(gs),
+        s1p,
+        s2p,
+        jnp.zeros((1,), jnp.int32),
+        compact=compact,
+        **kw,
+    )
+    np.testing.assert_array_equal(
+        np.asarray(got.astype(jnp.float32)), np.asarray(ref.astype(jnp.float32))
+    )

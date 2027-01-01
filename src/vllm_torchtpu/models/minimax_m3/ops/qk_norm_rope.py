@@ -35,15 +35,20 @@ _logged: list[int] = []
 # the kernel's default block.
 _LARGE_CALL_TOKENS = 6144
 _LARGE_CALL_BLOCK = 1024
+# Calls whose qkv rows take at most this many bytes (decode steps: 512 TP8
+# rows of 2688 bf16 columns are 2.6 MiB) run as one block rather than in the
+# kernel's 256-token blocks; wider calls keep them as VMEM grows with block.
+_WHOLE_CALL_BYTES = 3 << 20
 
 
-def _block_tokens(num_tokens: int) -> int | None:
-    """The kernel's token block for a call of ``num_tokens`` rows, or None
-    for its default: TPU_MINIMAX_M3_QK_NORM_ROPE_BLOCK_TOKENS when set and
-    the call has at least that many rows, else `_LARGE_CALL_BLOCK` above
-    `_LARGE_CALL_TOKENS`."""
+def _block_tokens(qkv: jax.Array) -> int | None:
+    """The kernel's token block for a call on rows ``qkv``, or None for its
+    default: TPU_MINIMAX_M3_QK_NORM_ROPE_BLOCK_TOKENS when set and the call
+    has at least that many rows, else one block up to `_WHOLE_CALL_BYTES`,
+    else `_LARGE_CALL_BLOCK` above `_LARGE_CALL_TOKENS`."""
     from vllm_torchtpu import envs
 
+    num_tokens = qkv.shape[0]
     block = int(envs.TPU_MINIMAX_M3_QK_NORM_ROPE_BLOCK_TOKENS)
     if block > 0:
         if num_tokens < block:
@@ -56,6 +61,8 @@ def _block_tokens(num_tokens: int) -> int | None:
                 block,
             )
         return block
+    if qkv.size * qkv.dtype.itemsize <= _WHOLE_CALL_BYTES:
+        return num_tokens
     return _LARGE_CALL_BLOCK if num_tokens > _LARGE_CALL_TOKENS else None
 
 
@@ -100,7 +107,7 @@ def get_qk_norm_rope_op(
 
     def _norm_rope(qkv: jax.Array, cos_sin: jax.Array, weight: jax.Array):
         kw = {}
-        block = _block_tokens(qkv.shape[0])
+        block = _block_tokens(qkv)
         if block is not None:
             # Rows are independent (per-row norm, exact 0/+-1 rope products):
             # same bits at any block.
