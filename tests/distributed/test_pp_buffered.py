@@ -825,6 +825,29 @@ def test_receives_a_device_can_have_posted(stages, depth, carried, posted):
     assert pp_buffered.buffered_receives_posted(stages, depth, carried) == posted
 
 
+@pytest.mark.parametrize(
+    ("stages", "depth", "carried", "posted"),
+    [
+        # the last of two stages begins each step while the one before it
+        # runs, holding the receives of both
+        (2, 50, 1, 2),
+        (2, 50, 2, 4),
+        # with more stages, a stage that sends already holds more
+        (4, 50, 1, 6),
+        (8, 2, 1, 3),
+    ],
+)
+def test_receives_a_device_can_have_posted_with_the_last_stage_ahead(
+    stages, depth, carried, posted
+):
+    assert (
+        pp_buffered.buffered_receives_posted(
+            stages, depth, carried, last_stage_ahead=True
+        )
+        == posted
+    )
+
+
 def test_a_handoff_deeper_than_the_receive_flags_is_refused(monkeypatch):
     with pytest.raises(ValueError, match="at most 8 receives can be outstanding"):
         _build(monkeypatch, stages=4, side=True, depth=3)

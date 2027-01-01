@@ -78,6 +78,8 @@ def _build_real_scheduler(
     long_prefill_token_threshold: int = 0,
     scheduler_reserve_full_isl: bool = False,
     policy: str = "fcfs",
+    pipeline_parallel_size: int = 1,
+    async_scheduling: bool = True,
 ):
     vllm_config = VllmConfig(
         scheduler_config=SchedulerConfig(
@@ -89,7 +91,7 @@ def _build_real_scheduler(
             scheduler_reserve_full_isl=scheduler_reserve_full_isl,
             is_encoder_decoder=False,
             watermark=0.0,
-            async_scheduling=True,
+            async_scheduling=async_scheduling,
             policy=policy,
         ),
         model_config=model_config,
@@ -102,6 +104,10 @@ def _build_real_scheduler(
         parallel_config=ParallelConfig(),
         device_config=DeviceConfig(device="cpu"),
     )
+    if pipeline_parallel_size != 1:
+        # Set after VllmConfig validation so the test needs no device per
+        # stage while the scheduler still sees a pipeline.
+        vllm_config.parallel_config.pipeline_parallel_size = pipeline_parallel_size
     kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[],

@@ -177,6 +177,12 @@ PATCHES = (
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
     # Process setup and runner validation.
     Patch("vllm_torchtpu:_patch_multiproc_worker_global_rank_env", _ACTIVE),
+    # TODO: Remove this patch once vLLM's WorkerProc can send an
+    # AsyncModelRunnerOutput from its output thread without async scheduling.
+    Patch(
+        "vllm_torchtpu.distributed.pp_last_stage_output:patch_worker_output_thread",
+        _ACTIVE,
+    ),
     Patch(
         "vllm_torchtpu:_patch_vllm_tpu_runner_validation",
         ("pre_register", *_ACTIVE),

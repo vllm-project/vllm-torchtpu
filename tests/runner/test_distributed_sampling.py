@@ -1184,6 +1184,7 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         model_adapter=None,
         _pp_handoff=None,
         _dp_step_other_decode=False,
+        _pp_last_async_output=False,
         _thinking_budget=None,
         _trace_replay=None,
         _routed_experts=None,

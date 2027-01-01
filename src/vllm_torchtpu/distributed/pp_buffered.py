@@ -123,6 +123,7 @@ from typing import Any
 import torch
 from vllm.sequence import IntermediateTensors
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.distributed.pp_dcn_link import DcnLink
 from vllm_torchtpu.distributed.pp_engine import buffered_extra_steps
 from vllm_torchtpu.distributed.pp_link import HopLink
@@ -173,17 +174,21 @@ def _flush(tensors: tuple[torch.Tensor, ...]) -> None:
     sync.synchronize(list(tensors), wait=False)
 
 
-def buffered_receives_posted(stages: int, depth: int, carried: int = 1) -> int:
+def buffered_receives_posted(
+    stages: int, depth: int, carried: int = 1, last_stage_ahead: bool = False
+) -> int:
     """The most receive calls a device of a ``stages``-stage pipeline
     with ``depth`` can have posted whose data has not landed, with one forward
     per step and ``carried`` tensors per forward.
 
     A stage posts a step's receives when it begins the step. The last stage
     holds no others: it waits for each step's sampled tokens before it
-    takes the next. A stage that sends also holds the receives of at most
-    ``depth`` earlier forwards: end_forward waits while that many are
-    unsent, and a forward is sent only after it has run on the data it
-    received. No stage holds more than the steps the engine keeps in
+    takes the next, or, with ``last_stage_ahead``
+    (TPU_PP_LAST_STAGE_ASYNC_OUTPUT), begins each step while the one before
+    it runs, holding the receives of both. A stage that sends also holds the
+    receives of at most ``depth`` earlier forwards: end_forward waits while
+    that many are unsent, and a forward is sent only after it has run on the
+    data it received. No stage holds more than the steps the engine keeps in
     flight: ``stages`` plus ``pp_engine.buffered_extra_steps``.
 
     At run time every device holds its posted receives to _MAX_RECEIVES,
@@ -192,14 +197,20 @@ def buffered_receives_posted(stages: int, depth: int, carried: int = 1) -> int:
     """
     if stages < 2:
         return 0
-    held = 1 if stages == 2 else min(stages + buffered_extra_steps(stages), depth + 1)
+    held = (
+        1 + int(last_stage_ahead)
+        if stages == 2
+        else min(stages + buffered_extra_steps(stages), depth + 1)
+    )
     return carried * held
 
 
-def check_buffered_receives(stages: int, depth: int, carried: int = 1) -> None:
+def check_buffered_receives(
+    stages: int, depth: int, carried: int = 1, last_stage_ahead: bool = False
+) -> None:
     """Raises ValueError when a device could have more receives posted than
     the hand-off allows."""
-    posted = buffered_receives_posted(stages, depth, carried)
+    posted = buffered_receives_posted(stages, depth, carried, last_stage_ahead)
     if posted > _MAX_RECEIVES:
         raise ValueError(
             f"TPU_PP_HANDOFF_DEPTH={depth} lets a device of a {stages}-stage "
@@ -359,7 +370,9 @@ class PPBuffered:
             )
         if depth < 1:
             raise ValueError(f"the hand-off needs a depth of at least 1, got {depth}")
-        check_buffered_receives(self.size, depth, 1 + len(extras))
+        check_buffered_receives(
+            self.size, depth, 1 + len(extras), envs.TPU_PP_LAST_STAGE_ASYNC_OUTPUT
+        )
         # The first is the activation sum; the rest are side data a stage
         # passes on unchanged. Every stage builds from the same template,
         # so the order matches across stages.

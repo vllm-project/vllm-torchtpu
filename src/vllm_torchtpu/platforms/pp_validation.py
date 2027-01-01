@@ -277,5 +277,8 @@ def validate_pipeline_parallel_config(vllm_config: Any) -> None:
     hf_config = vllm_config.model_config.hf_text_config
     carried = 2 if getattr(hf_config, "index_topk", None) is not None else 1
     check_buffered_receives(
-        parallel_config.pipeline_parallel_size, envs.TPU_PP_HANDOFF_DEPTH, carried
+        parallel_config.pipeline_parallel_size,
+        envs.TPU_PP_HANDOFF_DEPTH,
+        carried,
+        envs.TPU_PP_LAST_STAGE_ASYNC_OUTPUT,
     )

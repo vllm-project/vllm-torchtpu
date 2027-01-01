@@ -480,6 +480,7 @@ def _make_sample_runner(
         _registered_h2d_sources=set(),
         _pre_async_results=None,
         _dp_step_other_decode=False,
+        _pp_last_async_output=False,
         _min_tokens=min_tracker,
         _thinking_budget=tracker,
         _trace_replay=None,

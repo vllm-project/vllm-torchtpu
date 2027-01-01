@@ -109,6 +109,7 @@ from vllm_torchtpu.core.kv_cache_compat import (
     is_mamba_entry,
 )
 from vllm_torchtpu.core.prefill_only_mtp import prefill_only_mtp
+from vllm_torchtpu.distributed import pp_last_stage_output
 from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.distributed.kv_transfer.connector_names import (
     RAIDEN_PD_CONNECTOR_NAMES,
@@ -907,6 +908,11 @@ class TPUModelRunner(GPUModelRunner):
     _thinking_budget: thinking_budget_tracker.ThinkingBudgetTracker | None = None
     _trace_replay: trace_replay.TraceReplayTracker | None = None
     _routed_experts: routed_experts.RoutedExpertsCapture | None = None
+    # Set in __init__: the last stage returns each step before its sampled
+    # tokens reach the host (pp_last_stage_output).
+    _pp_last_async_output: bool = False
+    # The previous step's sampled-token copy while _pp_last_async_output is set.
+    _pp_copy_in_flight: AsyncTPUCopyState | None = None
     # The per-layer specs the last get_kv_cache_spec() returned.
     _kv_cache_spec: dict[str, KVCacheSpec] | None = None
     # Set at load when tpu_vocab_parallel_sampling="all" arms candidate verify
@@ -978,6 +984,9 @@ class TPUModelRunner(GPUModelRunner):
         # Stages before the last hand their hidden states to the next stage
         # instead of sampling; stages after the first take them as input.
         self._pp_is_first, self._pp_is_last = pp_rank_flags(vllm_config.parallel_config)
+        self._pp_last_async_output = pp_last_stage_output.returns_before_sampled_tokens(
+            vllm_config, self._pp_is_last
+        )
         self._mtp_prefill_only = prefill_only_mtp(vllm_config)
         pcp_manager: PcpManager | None = (
             PcpManager.from_vllm_config(vllm_config) if self._pcp_enabled else None
@@ -3380,6 +3389,20 @@ class TPUModelRunner(GPUModelRunner):
             else scheduler_output
         )
         result = super()._update_states(base_output)
+        if self._pp_last_async_output:
+            # The state of a request the step schedules holds every token
+            # the step computes, its last sampled token included.
+            scheduled = scheduler_output.num_scheduled_tokens
+            for req_id in scheduler_output.scheduled_cached_reqs.req_ids:
+                req_state = self.requests[req_id]
+                if req_state.num_tokens < (
+                    req_state.num_computed_tokens + scheduled[req_id]
+                ):
+                    raise RuntimeError(
+                        "TPU_PP_LAST_STAGE_ASYNC_OUTPUT: the scheduler sent "
+                        f"request {req_id} without its sampled tokens; unset "
+                        "the variable."
+                    )
         self._min_tokens.discard(scheduler_output.finished_req_ids)
         for new_req in scheduler_output.scheduled_new_reqs:
             self._min_tokens.add(new_req.req_id, new_req.sampling_params)
@@ -7069,6 +7092,17 @@ class TPUModelRunner(GPUModelRunner):
             )
 
         if not self.scheduler_config.async_scheduling:
+            if self._pp_last_async_output:
+                # The worker's output thread waits for this step's tokens, and
+                # _update_states takes them from the scheduler output that
+                # schedules each request's next token.
+                previous, self._pp_copy_in_flight = self._pp_copy_in_flight, copy_state
+                if previous is not None:
+                    # Drops the previous step's copy only once its tokens
+                    # land, so its host tensors outlive the transfer on the
+                    # ranks whose outputs the workers drop.
+                    previous.wait()
+                return async_output
             final_output = async_output.get_output()
             if not self.is_pooling_model:
                 for i, req_state, seq_len, req_id in request_seq_lens:

@@ -132,6 +132,7 @@ if TYPE_CHECKING:
     TPU_PP_CHUNK_SLACK: float = 0.1
     TPU_PP_HANDOFF_DEPTH: int = 2
     TPU_PP_STEP_FLOOR: bool = False
+    TPU_PP_LAST_STAGE_ASYNC_OUTPUT: bool = False
     TPU_ROPE_CACHE_TRUNCATE: bool = False
     TPU_ROPE_CACHE_ROW_MAJOR: bool = False
     TPU_MOE_HASH_TABLE_ROW_MAJOR: bool = False
@@ -1012,6 +1013,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # population_floor). Off by default until an eval with the limit firing
     # and an A/B on eight stages back it.
     "TPU_PP_STEP_FLOOR": env_bool("TPU_PP_STEP_FLOOR", default=False),
+    # Pipeline parallelism: the last stage returns each step before its sampled
+    # tokens reach the host; its workers send step outputs from an output thread
+    # (distributed/pp_last_stage_output.py).
+    "TPU_PP_LAST_STAGE_ASYNC_OUTPUT": env_bool("TPU_PP_LAST_STAGE_ASYNC_OUTPUT"),
     # Enable pre-compile rotation to speed up the startup time.
     "TPU_PARALLEL_PRECOMPILE": env_bool("TPU_PARALLEL_PRECOMPILE", default=False),
     # Under TPU_PARALLEL_PRECOMPILE, take a subgraph's ranges biggest first,

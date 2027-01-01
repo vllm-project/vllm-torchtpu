@@ -716,7 +716,12 @@ class GPUModelRunner(LoRAModelRunnerMixin, ECConnectorModelRunnerMixin):
             reqs_to_add.append(req_state)
 
         # Update the states of the running requests.
-        is_last_rank = get_pp_group().is_last_rank
+        # A last stage whose steps return before their sampled tokens reach the
+        # host (TPUModelRunner._pp_last_async_output) takes them from the
+        # scheduler output, as the other stages do.
+        caches_sampled_tokens = (
+            get_pp_group().is_last_rank and not self._pp_last_async_output
+        )
         req_data = scheduler_output.scheduled_cached_reqs
         scheduled_spec_tokens = scheduler_output.scheduled_spec_decode_tokens
 
@@ -770,7 +775,7 @@ class GPUModelRunner(LoRAModelRunnerMixin, ECConnectorModelRunnerMixin):
             # Update the cached states.
             req_state.num_computed_tokens = num_computed_tokens
 
-            if not is_last_rank:
+            if not caches_sampled_tokens:
                 if not req_data.new_token_ids:
                     # Async scheduled PP: Sampled tokens propagated via GPU broadcast.
                     new_token_ids: list[int] = []
@@ -824,7 +829,7 @@ class GPUModelRunner(LoRAModelRunnerMixin, ECConnectorModelRunnerMixin):
 
             # For the last rank, we don't need to update the token_ids_cpu
             # because the sampled tokens are already cached.
-            if not is_last_rank:
+            if not caches_sampled_tokens:
                 start_token_index = self.input_batch.num_tokens_no_spec[req_index]
                 # For chunked prefill, num_computed_tokens may less
                 # than num_tokens_no_spec.

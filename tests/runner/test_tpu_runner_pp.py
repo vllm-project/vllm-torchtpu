@@ -13,6 +13,8 @@
 # limitations under the License.
 """Pipeline-parallel paths of TPUModelRunner."""
 
+import itertools
+from collections import Counter, deque
 from contextlib import nullcontext
 from datetime import timedelta
 from types import SimpleNamespace
@@ -21,24 +23,46 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 import torch
+from vllm import SamplingParams
 from vllm.distributed import parallel_state
 from vllm.sequence import IntermediateTensors
-from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT
+from vllm.v1.core.sched.output import (
+    CachedRequestData,
+    NewRequestData,
+    SchedulerOutput,
+)
+from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ModelRunnerOutput
 
+from tests.runner.runner_output_test_utils import (
+    _sample_tokens_runner,
+    run_sample_tokens,
+)
+from tests.scheduler_test_utils import (
+    _build_real_scheduler,
+    _local_model_config,
+    _make_real_request,
+)
 from vllm_torchtpu import utils
-from vllm_torchtpu.core.pp_chunk_scheduler import SCHEDULER_CLS
+from vllm_torchtpu.core.pp_chunk_scheduler import (
+    SCHEDULER_CLS,
+    TpuPipelineChunkScheduler,
+)
 from vllm_torchtpu.core.pp_chunks import chunk_buckets, chunk_granularity
 from vllm_torchtpu.distributed import pp_slices
 from vllm_torchtpu.distributed.pp_buffered import PPBuffered, _flush, hbm_reserve_bytes
 from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import (
     _TOPK_ROWS_UPDATE_OP,
 )
-from vllm_torchtpu.runner import tpu_runner
+from vllm_torchtpu.runner import min_tokens, tpu_runner
 from vllm_torchtpu.runner.pcp import PcpManager
 from vllm_torchtpu.runner.pcp.interleaved_sharding_plan import (
     InterleavedPcpShardingPlan,
 )
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.runner.tpu_runner_async_output import AsyncTPUModelRunnerOutput
+from vllm_torchtpu.runner.vllm_v1.sample.logits_processor import LogitsProcessors
+from vllm_torchtpu.runner.vllm_v1.worker import gpu_model_runner
+from vllm_torchtpu.runner.vllm_v1.worker.gpu_input_batch import InputBatch
 
 
 def _runner(**attrs):
@@ -735,3 +759,358 @@ class TestWarmupBarrier:
 
         utils.world_barrier("pipeline hand-off warmup")
         assert barrier_calls == []
+
+
+def _armed_runner(logits):
+    """The state sample_tokens reads for a step of two greedy requests on an
+    armed last stage that holds no earlier copy."""
+    return _sample_tokens_runner(
+        [logits], [2], _pp_last_async_output=True, _pp_copy_in_flight=None
+    )
+
+
+class TestLastStageAsyncOutput:
+    """With TPU_PP_LAST_STAGE_ASYNC_OUTPUT armed, the last stage returns each
+    step before its sampled tokens land, and its persistent batch takes them
+    from the scheduler output that schedules each request next."""
+
+    @staticmethod
+    def _logits(seed):
+        torch.manual_seed(seed)
+        return torch.randn((4, 64), dtype=torch.bfloat16)
+
+    def test_a_step_returns_before_its_tokens_land(self):
+        logits = self._logits(3)
+        waited = run_sample_tokens(_sample_tokens_runner([logits], [2]))
+        runner = _armed_runner(logits)
+
+        out = run_sample_tokens(runner)
+
+        assert isinstance(out, AsyncTPUModelRunnerOutput)
+        out.copy_state.copy_ready_event.synchronize.assert_not_called()
+        assert runner._pp_copy_in_flight is out.copy_state
+        assert not runner.input_batch.token_ids_cpu.any()
+        assert runner.input_batch.num_tokens_no_spec == [1, 1]
+        assert [r.output_token_ids for r in runner.requests.values()] == [[], []]
+        assert out.get_output().sampled_token_ids == waited.sampled_token_ids
+
+    def test_a_step_holds_the_previous_copy_until_its_tokens_land(self):
+        first, second = self._logits(4), self._logits(5)
+        runner = _armed_runner(first)
+        out1 = run_sample_tokens(runner)
+        runner.execute_model_state = _sample_tokens_runner(
+            [second], [2]
+        ).execute_model_state
+
+        out2 = run_sample_tokens(runner)
+
+        out1.copy_state.copy_ready_event.synchronize.assert_called_once_with()
+        out2.copy_state.copy_ready_event.synchronize.assert_not_called()
+        assert runner._pp_copy_in_flight is out2.copy_state
+        assert [out.get_output().sampled_token_ids for out in (out1, out2)] == [
+            run_sample_tokens(_sample_tokens_runner([x], [2])).sampled_token_ids
+            for x in (first, second)
+        ]
+
+
+PROMPT = [1, 2, 3, 4]
+
+
+def _last_stage_runner(monkeypatch, armed):
+    """A last-stage runner without async scheduling whose _update_states runs
+    vLLM's copied _update_states on a real persistent batch."""
+    monkeypatch.setattr(
+        gpu_model_runner, "get_pp_group", lambda: SimpleNamespace(is_last_rank=True)
+    )
+    runner = object.__new__(TPUModelRunner)
+    runner._pp_last_async_output = armed
+    runner.device = torch.device("cpu")
+    runner.speculative_config = None
+    runner.scheduler_config = SimpleNamespace(async_scheduling=False)
+    runner.parallel_config = SimpleNamespace(
+        data_parallel_size=1, enable_expert_parallel=False
+    )
+    runner.use_async_scheduling = False
+    runner.use_async_spec_decode = False
+    runner.requests, runner.num_prompt_logprobs = {}, {}
+    runner._pre_async_results = None
+    runner.pcp_manager = None
+    runner._mamba_state_pos, runner._mamba_slot_by_req_id = {}, {}
+    runner._free_mamba_slots, runner._mamba_offset_seeded = [], set()
+    runner._install_spec_token_room_guard = lambda: None
+    runner._min_tokens = min_tokens.MinTokensTracker()
+    runner.input_batch = InputBatch(
+        max_num_reqs=4,
+        max_model_len=128,
+        max_num_batched_tokens=32,
+        device=torch.device("cpu"),
+        vocab_size=160000,
+        block_sizes=[16],
+        max_num_blocks_per_req=[8],
+        logitsprocs=LogitsProcessors(),
+        logitsprocs_need_output_token_ids=False,
+    )
+    runner.late_interaction_runner = SimpleNamespace(
+        on_requests_finished=lambda _ids: None,
+        register_request=lambda _rid, _params: None,
+    )
+    runner.encoder_cache = {}
+    runner.is_pooling_model = runner.uses_mrope = False
+    runner.uses_xdrope_dim = 0
+    runner._may_reorder_batch = lambda _output: None
+    return runner
+
+
+def _schedule_new(runner, prompt, num_tokens):
+    """A step that schedules request p's first ``num_tokens`` prompt tokens."""
+    output = SchedulerOutput.make_empty()
+    output.num_scheduled_tokens = {"p": num_tokens}
+    output.total_num_scheduled_tokens = num_tokens
+    output.scheduled_new_reqs = [
+        NewRequestData(
+            req_id="p",
+            prompt_token_ids=list(prompt),
+            mm_features=[],
+            sampling_params=SamplingParams(temperature=0.0),
+            pooling_params=None,
+            block_ids=([1],),
+            num_computed_tokens=0,
+            lora_request=None,
+            prefill_token_ids=list(prompt),
+        )
+    ]
+    runner._update_states(output)
+
+
+def _schedule_running(runner, new_token_ids, num_computed, num_output):
+    """A step that schedules running request p's ``new_token_ids``, the tokens
+    vLLM's scheduler sends a pipeline without async scheduling."""
+    output = SchedulerOutput.make_empty()
+    output.scheduled_cached_reqs = CachedRequestData(
+        req_ids=["p"],
+        new_token_ids=[list(new_token_ids)],
+        new_block_ids=[None],
+        num_computed_tokens=[num_computed],
+        num_output_tokens=[num_output],
+    )
+    output.num_scheduled_tokens = {"p": len(new_token_ids)}
+    output.total_num_scheduled_tokens = len(new_token_ids)
+    runner._update_states(output)
+
+
+def _row(runner, width=8):
+    """Request p's persistent-batch state: its first ``width`` token ids, its
+    token and computed-token counts, and its outputs."""
+    batch = runner.input_batch
+    index = batch.req_id_to_index["p"]
+    return (
+        batch.token_ids_cpu[index, :width].tolist(),
+        int(batch.num_tokens_no_spec[index]),
+        int(batch.num_computed_tokens_cpu[index]),
+        list(runner.requests["p"].output_token_ids),
+    )
+
+
+class TestLastStageStatesFromTheScheduler:
+    def test_a_running_request_takes_its_sampled_token_from_the_scheduler(
+        self, monkeypatch
+    ):
+        runner = _last_stage_runner(monkeypatch, armed=True)
+        _schedule_new(runner, PROMPT, len(PROMPT))
+        _schedule_running(runner, [7], num_computed=4, num_output=1)
+        assert _row(runner) == ([1, 2, 3, 4, 7, 0, 0, 0], 5, 4, [7])
+
+    def test_a_request_left_out_of_a_step_returns_with_its_token(self, monkeypatch):
+        runner = _last_stage_runner(monkeypatch, armed=True)
+        _schedule_new(runner, PROMPT, len(PROMPT))
+        runner._update_states(SchedulerOutput.make_empty())
+        assert "p" not in runner.input_batch.req_id_to_index
+        _schedule_running(runner, [7], num_computed=4, num_output=1)
+        assert _row(runner) == ([1, 2, 3, 4, 7, 0, 0, 0], 5, 4, [7])
+
+    def test_a_prefill_chunk_adds_no_token(self, monkeypatch):
+        runner = _last_stage_runner(monkeypatch, armed=True)
+        prompt = [1, 2, 3, 4, 5, 6, 7, 8]
+        _schedule_new(runner, prompt, 4)
+        _schedule_running(runner, prompt[4:], num_computed=4, num_output=0)
+        assert _row(runner, width=9) == ([*prompt, 0], 8, 4, [])
+
+    def test_unarmed_the_last_stage_keeps_the_tokens_it_sampled(self, monkeypatch):
+        runner = _last_stage_runner(monkeypatch, armed=False)
+        _schedule_new(runner, PROMPT, len(PROMPT))
+        _schedule_running(runner, [7], num_computed=4, num_output=1)
+        assert _row(runner) == ([1, 2, 3, 4, 0, 0, 0, 0], 4, 4, [])
+
+    def test_the_batch_matches_the_synchronous_sample_tokens_update(self, monkeypatch):
+        """Armed, each step leaves p's persistent-batch row as the synchronous
+        tail of sample_tokens, which writes the sampled token, followed by
+        the unarmed _update_states does."""
+        rows = {}
+        for armed in (False, True):
+            runner = _last_stage_runner(monkeypatch, armed)
+            _schedule_new(runner, PROMPT, len(PROMPT))
+            rows[armed] = []
+            for token in (7, 8):
+                if not armed:
+                    batch = runner.input_batch
+                    index = batch.req_id_to_index["p"]
+                    end = batch.num_tokens_no_spec[index]
+                    batch.token_ids_cpu[index, end] = token
+                    batch.num_tokens_no_spec[index] = end + 1
+                    runner.requests["p"].output_token_ids.append(token)
+                num_output = token - 6
+                _schedule_running(
+                    runner,
+                    [token],
+                    num_computed=len(PROMPT) + num_output - 1,
+                    num_output=num_output,
+                )
+                rows[armed].append(_row(runner))
+        assert rows[True] == rows[False]
+        assert rows[True][-1] == ([1, 2, 3, 4, 7, 8, 0, 0], 6, 5, [7, 8])
+
+    @pytest.mark.parametrize(
+        "new_token_ids", [[], [[]]], ids=["no_token_lists", "no_sampled_token"]
+    )
+    def test_an_armed_step_without_its_sampled_token_is_refused(
+        self, monkeypatch, new_token_ids
+    ):
+        runner = _last_stage_runner(monkeypatch, armed=True)
+        _schedule_new(runner, PROMPT, len(PROMPT))
+        output = SchedulerOutput.make_empty()
+        output.scheduled_cached_reqs = CachedRequestData(
+            req_ids=["p"],
+            new_token_ids=new_token_ids,
+            new_block_ids=[None],
+            num_computed_tokens=[4],
+            num_output_tokens=[1],
+        )
+        output.num_scheduled_tokens = {"p": 1}
+        output.total_num_scheduled_tokens = 1
+        with pytest.raises(
+            RuntimeError,
+            match="TPU_PP_LAST_STAGE_ASYNC_OUTPUT: the scheduler sent request p "
+            "without its sampled tokens",
+        ):
+            runner._update_states(output)
+
+
+@pytest.fixture(scope="module")
+def model_config(tmp_path_factory):
+    return _local_model_config(tmp_path_factory)
+
+
+def _sampling(runner, scheduler_output):
+    """The step's requests in batch order, each with whether sample_tokens
+    keeps its sampled token: a prefill chunk short of its prompt does not."""
+    batch = runner.input_batch
+    sampling = []
+    for req_id in batch.req_ids[: batch.num_reqs]:
+        req_state = runner.requests[req_id]
+        end = req_state.num_computed_tokens
+        end += scheduler_output.num_scheduled_tokens[req_id]
+        sampling.append((req_id, end >= req_state.num_tokens))
+    return sampling
+
+
+def _write_sampled(runner, req_id, token):
+    """Writes a sampled token as the synchronous tail of sample_tokens does."""
+    batch = runner.input_batch
+    index = batch.req_id_to_index[req_id]
+    end = batch.num_tokens_no_spec[index]
+    batch.token_ids_cpu[index, end] = token
+    batch.num_tokens_no_spec[index] = end + 1
+    runner.requests[req_id].output_token_ids.append(token)
+
+
+def _request_row(runner, req_id):
+    """A request's persistent-batch tokens, its computed-token count there,
+    and the tokens of its cached state."""
+    batch = runner.input_batch
+    index = batch.req_id_to_index[req_id]
+    req_state = runner.requests[req_id]
+    return (
+        batch.token_ids_cpu[index, : batch.num_tokens_no_spec[index]].tolist(),
+        int(batch.num_computed_tokens_cpu[index]),
+        [*req_state.prompt_token_ids, *req_state.output_token_ids],
+    )
+
+
+class TestLastStageStatesFromVllmsScheduler:
+    def test_the_armed_last_stage_follows_a_two_stage_pipeline(
+        self, monkeypatch, model_config
+    ):
+        """vLLM's scheduler without async scheduling, for a two-stage pipeline
+        whose engine takes each step's output after it schedules the next
+        step: a 20-token and two 12-token prompts in 8-token chunks, eight
+        tokens each, in five KV cache blocks, too few for the three at once,
+        so one request is preempted and resumes with its outputs. At
+        every step the armed last stage holds each scheduled request's tokens
+        as the scheduler has them, and the same persistent batch as an
+        unarmed last stage that writes each sampled token at once."""
+        scheduler, hasher = _build_real_scheduler(
+            model_config,
+            scheduler_cls=TpuPipelineChunkScheduler,
+            num_blocks=6,
+            max_num_seqs=4,
+            max_num_batched_tokens=8,
+            pipeline_parallel_size=2,
+            async_scheduling=False,
+        )
+        requests = [
+            _make_real_request(
+                req_id, length, hasher, shared_prefix=list(range(first, first + length))
+            )
+            for req_id, length, first in (
+                ("a", 20, 100),
+                ("b", 12, 200),
+                ("c", 12, 300),
+            )
+        ]
+        for request in requests:
+            scheduler.add_request(request)
+        armed = _last_stage_runner(monkeypatch, armed=True)
+        unarmed = _last_stage_runner(monkeypatch, armed=False)
+        seen = Counter()
+        in_flight = deque()
+        for step in itertools.count(1):
+            if not scheduler.has_unfinished_requests():
+                break
+            assert step < 200
+            output = scheduler.schedule()
+            batched = set(armed.input_batch.req_id_to_index)
+            armed._update_states(output)
+            unarmed._update_states(output)
+            seen["preempted"] += bool(output.preempted_req_ids)
+            for new_req in output.scheduled_new_reqs:
+                seen["resumed"] += len(new_req.prefill_token_ids) > new_req.prompt_len
+            for req_id in output.scheduled_cached_reqs.req_ids:
+                req_state = armed.requests[req_id]
+                computed = req_state.num_computed_tokens
+                seen["left_out"] += req_id not in batched
+                seen["decode"] += computed >= req_state.num_prompt_tokens
+                seen["chunk"] += (
+                    computed + output.num_scheduled_tokens[req_id]
+                    < req_state.num_tokens
+                )
+            for req_id in output.num_scheduled_tokens:
+                tokens = list(scheduler.requests[req_id].all_token_ids)
+                row = _request_row(armed, req_id)
+                assert row[0] == row[2] == tokens, (step, req_id)
+                assert row == _request_row(unarmed, req_id), (step, req_id)
+            sampling = _sampling(armed, output)
+            sampled = []
+            for index, (req_id, keeps) in enumerate(sampling):
+                token = 1000 + 10 * step + index
+                sampled.append([token] if keeps else [])
+                if keeps:
+                    _write_sampled(unarmed, req_id, token)
+            req_ids = [req_id for req_id, _ in sampling]
+            in_flight.append(
+                (output, ModelRunnerOutput(req_ids=req_ids, sampled_token_ids=sampled))
+            )
+            if len(in_flight) == 2:
+                scheduler.update_from_output(*in_flight.popleft())
+        assert [len(request.output_token_ids) for request in requests] == [8, 8, 8]
+        assert seen["chunk"] and seen["left_out"] and seen["decode"] >= 3, seen
+        assert seen["preempted"] and seen["resumed"], seen
