@@ -514,12 +514,13 @@ def test_ragged_layer_keeps_the_shared_down_for_the_post_kernel_gather():
         assert filler in by_id[6].control_predecessor_ids
     assert 9 not in by_id[41].control_predecessor_ids
     for tail in (31, 33):
-        assert 9 in by_id[tail].control_predecessor_ids
+        # Submitted first, the gather runs under the down projection.
+        assert 11 in by_id[tail].control_predecessor_ids
         assert tail in by_id[12].control_predecessor_ids
         assert tail not in by_id[6].control_predecessor_ids
     positions = {n.id: i for i, n in enumerate(instructions)}
     assert positions[5] < positions[30] < positions[6]
-    assert positions[9] < positions[31] < positions[33] < positions[12]
+    assert positions[9] < positions[11] < positions[31] < positions[33] < positions[12]
     for n in instructions:
         for dependency in (*n.operand_ids, *n.control_predecessor_ids):
             assert positions[dependency] < positions[n.id]

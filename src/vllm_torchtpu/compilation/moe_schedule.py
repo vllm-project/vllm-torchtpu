@@ -268,7 +268,7 @@ def _fill_metadata_waits(
 
     A layer whose kernel output is gathered before the combine (``post_done``,
     the gather's completion) keeps the tail of each filler chain for that
-    wait instead: run after the kernel and before the gather completes.
+    wait instead: run after the gather is submitted and before it completes.
     """
     inputs = {
         n: [*node.operand_ids, *node.control_predecessor_ids]
@@ -319,16 +319,24 @@ def _fill_metadata_waits(
         tail = (
             set()
             if post_done is None
+            # The gather's submission reads the kernel: nothing it reads can
+            # be tail work ordered after it.
             else _filler_tail(
-                fillers, by_id, inputs, users, after, _reach([kernel.id], inputs)
+                fillers,
+                by_id,
+                inputs,
+                users,
+                after,
+                _reach([post_done.operand_ids[0]], inputs),
             )
         )
         # A filler is neither needed by the submission nor reachable from the
         # completion, so neither edge closes a cycle; a tail op is not the
-        # kernel's ancestor and is read only after it, so neither are its.
+        # gather submission's ancestor and is read only after it, so neither
+        # are its.
         for n in fillers:
             window = (
-                (kernel.id, post_done.id)
+                (post_done.operand_ids[0], post_done.id)
                 if n in tail
                 else (metadata_start.id, metadata_done.id)
             )
