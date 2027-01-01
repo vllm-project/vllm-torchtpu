@@ -343,7 +343,8 @@ vocabulary-parallel LM-head sampling (off by default, `"off"`):
     mask). It stays off (one warning at load names the reason) with
     pipeline, prefill or decode context parallelism, vocab shards narrower
     than 128 chunks of 16 columns or an empty last shard, a logits processor
-    whose vocabulary differs from the head's, non-`bfloat16` logits,
+    whose vocabulary differs from the head's, models with static
+    `_suppress_token_ids`, non-`bfloat16` logits,
     `"draft_sample_method": "probabilistic"`, or model hooks that compute or
     sample their verify chunks. Every 200 non-greedy speculative steps the
     runner logs how many sampled 64 candidates, 128 candidates and the full
