@@ -29,9 +29,9 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec
 from vllm.distributed import parallel_state
 
 from vllm_torchtpu.distributed.ep_mesh import EP_AXIS_NAME
-from vllm_torchtpu.layers.adapter import paired_moe as bridge
 from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8MoEMethodTPU
-from vllm_torchtpu.layers.core import paired_moe as core
+from vllm_torchtpu.models.glm_loop.experimental.ops import paired_moe as core
+from vllm_torchtpu.models.glm_loop.experimental.parallel import moe_exchange as bridge
 
 
 def _fake_mesh(devices, axis_names):
@@ -384,7 +384,7 @@ def test_build_logits_ag_op_registers_sharded_spec_and_fake(monkeypatch):
         bridge._build_logits_ag_op.cache_clear()
 
     spec = PartitionSpec(EP_AXIS_NAME)
-    assert captured["name"] == "pallas::paired_ep_logits_all_gather"
+    assert captured["name"] == "pallas::glm_loop_paired_ep_logits_all_gather"
     assert captured["mesh"] is hmesh
     assert captured["in_specs"] == (spec,)
     assert captured["out_specs"] == spec
@@ -546,8 +546,11 @@ def test_fp8_apply_monolithic_uses_paired_logits_all_gather(monkeypatch):
     method._use_adaptive_fused_moe = False
     method._tpu_activation_str = "silu"
     method._tpu_topk_weights_float32 = False
-    method._paired_moe_ops = bridge.PairedMoeOps(
-        logits_all_gather=logits_ag, moe=moe_op
+    method._moe_exchange_module = bridge
+    setattr(
+        method,
+        bridge._OPS_ATTR,
+        bridge.PairedMoeOps(logits_all_gather=logits_ag, moe=moe_op),
     )
     assert method.supports_internal_mk is True
 
@@ -558,6 +561,7 @@ def test_fp8_apply_monolithic_uses_paired_logits_all_gather(monkeypatch):
     )
 
     layer = MagicMock()
+    layer.quant_method = method
     layer.moe_config.experts_per_token = 2
     layer.renormalize = True
     layer.scoring_func = "softmax"
@@ -624,12 +628,17 @@ def test_arm_paired_moe_shared_experts_folds_and_dispatches(monkeypatch):
     qm._use_adaptive_fused_moe = False
     qm._tpu_activation_str = "silu"
     qm._tpu_topk_weights_float32 = False
-    qm._paired_moe_ops = bridge.PairedMoeOps(
-        logits_all_gather=logits_ag,
-        moe=Mock(),
-        mesh=fake_mesh,
-        threshold=511,
-        use_paired_rs=True,
+    qm._moe_exchange_module = bridge
+    setattr(
+        qm,
+        bridge._OPS_ATTR,
+        bridge.PairedMoeOps(
+            logits_all_gather=logits_ag,
+            moe=Mock(),
+            mesh=fake_mesh,
+            threshold=511,
+            use_paired_rs=True,
+        ),
     )
 
     routed_experts = torch.nn.Module()
@@ -653,12 +662,13 @@ def test_arm_paired_moe_shared_experts_folds_and_dispatches(monkeypatch):
     model = torch.nn.Module()
     model.moe = runner
 
-    armed = bridge.arm_paired_moe_shared_experts(model)
+    armed = bridge.arm_shared_experts(model)
     assert armed == 1
     assert runner._shared_experts is None
     assert runner._forward_entry == "no_shared_entry"
-    assert qm._paired_moe_ops.has_shared_experts is True
-    assert qm._paired_moe_ops.moe is shared_op
+    armed_ops = getattr(qm, bridge._OPS_ATTR)
+    assert armed_ops.has_shared_experts is True
+    assert armed_ops.moe is shared_op
     assert (
         getattr(routed_experts, bridge.SHARED_EXPERT_BUFFERS[0]).data_ptr()
         == sw13.data_ptr()
@@ -668,7 +678,7 @@ def test_arm_paired_moe_shared_experts_folds_and_dispatches(monkeypatch):
         == sw2.data_ptr()
     )
     # Second call is a no-op (already armed).
-    assert bridge.arm_paired_moe_shared_experts(model) == 0
+    assert bridge.arm_shared_experts(model) == 0
 
 
 if __name__ == "__main__":

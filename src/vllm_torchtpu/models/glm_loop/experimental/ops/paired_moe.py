@@ -11,7 +11,15 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""EP4 prefill with one shared FP8 representation for dispatch and gate/up."""
+"""Pure stateless JAX op for EP4 prefill with packed FP8 dispatch and paired RS.
+
+Provenance: moved from ``src/vllm_torchtpu/layers/core/paired_moe.py``
+(commit ``b9816568b5``). Preserves packed LHS, SparseCore raw f32 combine,
+shared-expert ``optimization_barrier`` overlap, and
+``paired_reduce_scatter_f32_masked`` bit-for-bit.
+"""
+
+from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
@@ -63,11 +71,9 @@ def paired_ep_moe(
 ) -> jax.Array:
     """Per-rank shard with local hidden states and globally routed tokens.
 
-    Specialize only on static lowered sizes. Other buckets still need both
-    collectives because the layer has already claimed them from the runner.
     When shared-expert weights are provided, the shared MLP runs inside the
-    same lowering scope before ``paired_reduce_scatter`` so XLA overlaps all
-    three shared-expert matmuls with the SparseCore combine wait window.
+    same lowering scope before ``paired_reduce_scatter_f32_masked`` so XLA
+    overlaps all three shared-expert matmuls with the SparseCore combine wait.
     """
     has_shared = sw13 is not None
     packed = x.shape == (1024, packed_lhs.HIDDEN) and x.dtype == jnp.bfloat16
@@ -86,9 +92,6 @@ def paired_ep_moe(
             None,
             weights,
             ids,
-            # An axis_index outside Pallas becomes a partition-id that the
-            # TorchTPU bridge cannot recompile. Consume the same rank-local
-            # expert offset as the stock op.
             experts_start=experts_start.reshape(()),
             topk=8,
             activation="silu",
@@ -103,9 +106,6 @@ def paired_ep_moe(
             else None
         )
         if shared is not None:
-            # Anchor shared expert completion before paired_reduce_scatter so
-            # XLA schedules gate_up + silu + down_proj inside the SparseCore
-            # combine wait instead of sinking down_proj after the RS barrier.
             raw_f32, mask, shared = lax.optimization_barrier((raw_f32, mask, shared))
         routed = paired_reduce_scatter_f32_masked(raw_f32, mask, axis_name=axis_name)
     else:

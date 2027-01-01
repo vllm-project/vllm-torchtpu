@@ -22,7 +22,7 @@ import pytest
 import torch
 from vllm.sequence import IntermediateTensors
 
-from vllm_torchtpu.distributed import glm_loop_pp as pp
+from vllm_torchtpu.models.glm_loop.experimental.parallel import pp4_handoff as pp
 
 
 @pytest.fixture

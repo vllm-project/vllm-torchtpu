@@ -50,7 +50,7 @@ def _runner(**attrs):
     runner._pp_intermediate_template = None
     runner._pp_handoff = None
     runner._pp_topk_buffer = None
-    runner._glm_loop_pp = False
+    runner._pipeline_driver = None
     runner._pp_pending_kv_save_nan_check = None
     runner._megakernel = None
     runner._token_lookback = None
@@ -289,7 +289,7 @@ class TestHandOffConstruction:
             _megakernel=None,
             parallel_config=SimpleNamespace(pipeline_parallel_size=4),
             _pp_handoff=None,
-            _glm_loop_pp=False,
+            _pipeline_driver=None,
             _pp_intermediate_template=None,
             _pp_topk_buffer=None,
             max_num_tokens=64,
@@ -748,7 +748,11 @@ class TestGlmLoopPingPongLockstep:
     """DP ranks stay in strict (phase, bucket) lockstep under ping-pong."""
 
     def _make_pending(self, bucket: int, *, is_dummy: bool, gen: int | None, tag: str):
-        return tpu_runner._GlmLoopPendingPhase1(
+        from vllm_torchtpu.models.glm_loop.experimental.parallel.pp4_driver import (
+            _PendingPhase1,
+        )
+
+        return _PendingPhase1(
             num_tokens_padded=bucket,
             is_dummy=is_dummy,
             generation=gen,
@@ -766,25 +770,19 @@ class TestGlmLoopPingPongLockstep:
 
     def test_multi_chunk_asymmetric_busy_vs_dummy_lockstep(self):
         """DP0 has 2 real chunks while DP1 has 1 real + 1 dummy chunk."""
-        logs = {0: [], 1: []}
+        from vllm_torchtpu.models.glm_loop.experimental.parallel.pp4_driver import (
+            FoldedPP4PhaseDriver,
+        )
 
-        def make_runner(rank):
-            r = _runner(_glm_loop_pending=None, _glm_loop_next_step_probe=lambda: False)
+        logs: dict[int, list[tuple[str, int, bool, str]]] = {0: [], 1: []}
+
+        def make_pair(rank: int):
+            driver = FoldedPP4PhaseDriver()
+            driver.set_next_step_probe(lambda: False)
+            r = _runner(_pipeline_driver=driver)
             r._dp_lockstep_enabled = lambda: False
-            r._glm_loop_should_defer_phase1 = (
-                TPUModelRunner._glm_loop_should_defer_phase1.__get__(r)
-            )
-            r._glm_loop_advance_phase = TPUModelRunner._glm_loop_advance_phase.__get__(
-                r
-            )
-            r._glm_loop_drain_pending = TPUModelRunner._glm_loop_drain_pending.__get__(
-                r
-            )
-            r._glm_loop_post_next_recv = (
-                TPUModelRunner._glm_loop_post_next_recv.__get__(r)
-            )
 
-            def run_p1(pending):
+            def run_p1(_runner, pending):
                 logs[rank].append(
                     (
                         "phase1",
@@ -794,35 +792,40 @@ class TestGlmLoopPingPongLockstep:
                     )
                 )
 
-            r._glm_loop_run_phase1 = run_p1
-            return r
+            driver._run_phase1 = run_p1  # type: ignore[method-assign]
+            return r, driver
 
-        r0, r1 = make_runner(0), make_runner(1)
+        r0, d0 = make_pair(0)
+        r1, d1 = make_pair(1)
         # Chunk 0: both real, bucket=1024, more_chunks_in_step=True -> defer.
         logs[0].append(("phase0", 1024, False, "r0-c0"))
-        r0._glm_loop_advance_phase(
+        d0._advance_phase(
+            r0,
             self._make_pending(1024, is_dummy=False, gen=1, tag="r0-c0"),
             more_chunks_in_step=True,
         )
         logs[1].append(("phase0", 1024, False, "r1-c0"))
-        r1._glm_loop_advance_phase(
+        d1._advance_phase(
+            r1,
             self._make_pending(1024, is_dummy=False, gen=1, tag="r1-c0"),
             more_chunks_in_step=True,
         )
-        assert r0._glm_loop_pending is not None and r1._glm_loop_pending is not None
+        assert d0._pending is not None and d1._pending is not None
 
         # Chunk 1: DP0 real bucket=16, DP1 dummy bucket=16, last chunk -> drain.
         logs[0].append(("phase0", 16, False, "r0-c1"))
-        r0._glm_loop_advance_phase(
+        d0._advance_phase(
+            r0,
             self._make_pending(16, is_dummy=False, gen=2, tag="r0-c1"),
             more_chunks_in_step=False,
         )
         logs[1].append(("phase0", 16, True, "r1-dummy"))
-        r1._glm_loop_advance_phase(
+        d1._advance_phase(
+            r1,
             self._make_pending(16, is_dummy=True, gen=None, tag="r1-dummy"),
             more_chunks_in_step=False,
         )
-        assert r0._glm_loop_pending is None and r1._glm_loop_pending is None
+        assert d0._pending is None and d1._pending is None
 
         # Both DP ranks executed identical (phase, bucket) graphs in lockstep.
         seq0 = [(phase, b) for phase, b, _, _ in logs[0]]
@@ -847,29 +850,31 @@ class TestGlmLoopPingPongLockstep:
         ]
 
     def test_idle_pairing_zero_chunks_drains_deferred_phase1(self):
+        from vllm_torchtpu.models.glm_loop.experimental.parallel.pp4_driver import (
+            FoldedPP4PhaseDriver,
+        )
+
         drained = []
+        driver = FoldedPP4PhaseDriver()
+        driver._handoff = SimpleNamespace(depth=2, stage=1, post_next=lambda: None)  # type: ignore[assignment]
+        driver._pending = self._make_pending(1024, is_dummy=False, gen=7, tag="prev")
+        driver._run_phase1 = lambda _r, p: drained.append(p)  # type: ignore[method-assign]
         r = _runner(
-            _glm_loop_pingpong_active=True,
-            _glm_loop_pending=self._make_pending(
-                1024, is_dummy=False, gen=7, tag="prev"
-            ),
+            _pipeline_driver=driver,
             _pp_is_last=False,
             _is_async_drafter=False,
         )
         r._execute_dp_mm_encoder = lambda: None
-        r._glm_loop_drain_pending = TPUModelRunner._glm_loop_drain_pending.__get__(r)
-        r._glm_loop_post_next_recv = TPUModelRunner._glm_loop_post_next_recv.__get__(r)
-        r._glm_loop_run_phase1 = drained.append
         TPUModelRunner._run_dp_idle_pairing(r, bucket=1024, num_chunks=0)
         assert len(drained) == 1 and drained[0].generation == 7
-        assert r._glm_loop_pending is None
+        assert driver._pending is None
 
     def test_simple_namespace_standin_skips_pingpong_without_attribute_error(self):
-        """Bare SimpleNamespace runner stand-ins without _glm_loop_* attrs work."""
+        """Bare SimpleNamespace runner stand-ins without _pipeline_driver work."""
         calls: list[object] = []
         stub = SimpleNamespace(
             _execute_dp_mm_encoder=lambda: calls.append("encoder"),
-            _run_dp_dummy_chunk=lambda bucket: calls.append(("dummy", bucket)),
+            _run_dp_dummy_chunk=lambda bucket, **_kw: calls.append(("dummy", bucket)),
             _pp_is_last=False,
             _is_async_drafter=False,
         )
@@ -877,7 +882,7 @@ class TestGlmLoopPingPongLockstep:
         TPUModelRunner._run_dp_idle_pairing(stub, bucket=16, num_chunks=2)
         assert calls == ["encoder", "encoder", ("dummy", 16), ("dummy", 16)]
 
-        # Bare SimpleNamespace in _dummy_run skips pingpong drain cleanly.
+        # Bare SimpleNamespace in _dummy_run skips driver drain cleanly.
         dummy_stub = SimpleNamespace(
             _wait_input_staging_fence=lambda: calls.append("fence"),
             model_adapter=SimpleNamespace(
@@ -887,32 +892,55 @@ class TestGlmLoopPingPongLockstep:
         assert TPUModelRunner._dummy_run(dummy_stub, 16, 1, 1) == 1.25
         assert calls[-2:] == ["fence", "adapter"]
 
-        # _glm_loop_pingpong_active checks GlmLoopForCausalLM type, not hasattr.
-        from vllm_torchtpu.models.vllm.glm_loop.model import GlmLoopForCausalLM
+        # _pipeline_driver() ignores MagicMock auto-attrs and returns real drivers.
+        from vllm_torchtpu.models.glm_loop.experimental.hooks import GlmLoopModelHooks
+        from vllm_torchtpu.models.glm_loop.experimental.modeling_prefill_pp4 import (
+            GlmLoopPrefillPP4Model,
+        )
+        from vllm_torchtpu.models.glm_loop.experimental.parallel.pp4_driver import (
+            FoldedPP4PhaseDriver,
+        )
+        from vllm_torchtpu.models.glm_loop.experimental.parallel.pp4_handoff import (
+            GlmLoopHandoff,
+        )
 
-        handoff = MagicMock(spec=tpu_runner.GlmLoopHandoff)
+        hooks = GlmLoopModelHooks()
+        non_pp4 = SimpleNamespace(
+            parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+            model=SimpleNamespace(model=MagicMock(spec=GlmLoopPrefillPP4Model)),
+        )
+        assert hooks.get_pipeline_driver(non_pp4) is None
+        wrong_model = SimpleNamespace(
+            parallel_config=SimpleNamespace(pipeline_parallel_size=4),
+            model=SimpleNamespace(model=SimpleNamespace()),
+        )
+        assert hooks.get_pipeline_driver(wrong_model) is None
+        pp4_runner = SimpleNamespace(
+            parallel_config=SimpleNamespace(pipeline_parallel_size=4),
+            model=SimpleNamespace(model=MagicMock(spec=GlmLoopPrefillPP4Model)),
+        )
+        driver = hooks.get_pipeline_driver(pp4_runner)
+        assert isinstance(driver, FoldedPP4PhaseDriver)
+        assert driver.is_active is False
+        handoff = MagicMock(spec=GlmLoopHandoff)
         handoff.depth = 2
         handoff.stage = 1
-        real_runner = TPUModelRunner.__new__(TPUModelRunner)
-        real_runner._glm_loop_pp = True
-        real_runner._pp_handoff = handoff
-        real_runner.model = SimpleNamespace(forward_pp4_phase0=lambda *_a, **_kw: None)
-        assert real_runner._glm_loop_pingpong_active is False
-        assert tpu_runner._is_glm_loop_pingpong_active(real_runner) is False
-        real_runner.model = MagicMock(spec=GlmLoopForCausalLM)
-        assert real_runner._glm_loop_pingpong_active is True
-        assert tpu_runner._is_glm_loop_pingpong_active(real_runner) is True
-        assert tpu_runner._is_glm_loop_pingpong_active(stub) is False
-        assert (
-            tpu_runner._is_glm_loop_pingpong_active(MagicMock(spec=TPUModelRunner))
-            is False
-        )
+        driver._handoff = handoff
+        assert driver.is_active is True
+        assert tpu_runner._pipeline_driver(stub) is None
+        assert tpu_runner._pipeline_driver(MagicMock(spec=TPUModelRunner)) is None
 
     def test_dp_consensus_drains_when_one_rank_is_idle(self, monkeypatch):
         """Partial DP readiness must fall back to drain instead of deadlocking."""
-        r = _runner(_glm_loop_next_step_probe=lambda: True)
+        from vllm_torchtpu.models.glm_loop.experimental.parallel import (
+            pp4_driver as pp4_driver_mod,
+        )
+
+        driver = pp4_driver_mod.FoldedPP4PhaseDriver()
+        driver.set_next_step_probe(lambda: True)
+        r = _runner(_pipeline_driver=driver)
         r._dp_lockstep_enabled = lambda: True
-        monkeypatch.setattr(tpu_runner.time, "sleep", lambda _: None)
+        monkeypatch.setattr(pp4_driver_mod.time, "sleep", lambda _: None)
         fake_dp = SimpleNamespace(world_size=2, cpu_group="dp-cpu")
         with (
             patch("vllm.distributed.parallel_state.get_dp_group", return_value=fake_dp),
@@ -923,12 +951,7 @@ class TestGlmLoopPingPongLockstep:
                 side_effect=lambda buf, **_kw: buf.fill_(1),
             ),
         ):
-            assert (
-                TPUModelRunner._glm_loop_should_defer_phase1(
-                    r, more_chunks_in_step=False
-                )
-                is False
-            )
+            assert driver._should_defer_phase1(r, more_chunks_in_step=False) is False
         with (
             patch("vllm.distributed.parallel_state.get_dp_group", return_value=fake_dp),
             patch.object(
@@ -937,44 +960,52 @@ class TestGlmLoopPingPongLockstep:
                 side_effect=lambda buf, **_kw: buf.fill_(2),
             ),
         ):
-            assert (
-                TPUModelRunner._glm_loop_should_defer_phase1(
-                    r, more_chunks_in_step=False
-                )
-                is True
-            )
+            assert driver._should_defer_phase1(r, more_chunks_in_step=False) is True
 
     def test_stage2_follows_stage1_defer_decision_not_local_probe(self):
         """Stage 2 ignores local probe skew and uses Stage 1's propagated bit."""
+        from vllm_torchtpu.models.glm_loop.experimental.parallel.pp4_driver import (
+            FoldedPP4PhaseDriver,
+        )
+        from vllm_torchtpu.models.glm_loop.experimental.parallel.pp4_handoff import (
+            GlmLoopHandoff,
+        )
+
         sent: list[bool] = []
-        s1_handoff = MagicMock(spec=tpu_runner.GlmLoopHandoff)
+        s1_handoff = MagicMock(spec=GlmLoopHandoff)
         s1_handoff.stage = 1
         s1_handoff.send_defer_decision.side_effect = sent.append
 
-        r1 = _runner(_pp_handoff=s1_handoff, _glm_loop_next_step_probe=lambda: False)
+        d1 = FoldedPP4PhaseDriver()
+        d1._handoff = s1_handoff
+        d1.set_next_step_probe(lambda: False)
+        r1 = _runner(_pipeline_driver=d1)
         r1._dp_lockstep_enabled = lambda: False
-        assert (
-            TPUModelRunner._glm_loop_should_defer_phase1(r1, more_chunks_in_step=False)
-            is False
-        )
+        assert d1._should_defer_phase1(r1, more_chunks_in_step=False) is False
         assert sent == [False]
 
         # Even if Stage 2's local probe would report True, Stage 2 reads Stage 1's bit.
-        s2_handoff = MagicMock(spec=tpu_runner.GlmLoopHandoff)
+        s2_handoff = MagicMock(spec=GlmLoopHandoff)
         s2_handoff.stage = 2
         s2_handoff.recv_defer_decision.return_value = sent[0]
-        r2 = _runner(_pp_handoff=s2_handoff, _glm_loop_next_step_probe=lambda: True)
+        d2 = FoldedPP4PhaseDriver()
+        d2._handoff = s2_handoff
+        d2.set_next_step_probe(lambda: True)
+        r2 = _runner(_pipeline_driver=d2)
         r2._dp_lockstep_enabled = lambda: False
-        assert (
-            TPUModelRunner._glm_loop_should_defer_phase1(r2, more_chunks_in_step=False)
-            is False
-        )
+        assert d2._should_defer_phase1(r2, more_chunks_in_step=False) is False
         s2_handoff.recv_defer_decision.assert_called_once()
 
     def test_pp_handoff_hbm_reserve_accounts_middle_stages_only(self, monkeypatch):
         """Folded PP4 gathered-KV HBM reserve applies only to PP1/PP2 and scales
         with TPU_PP_HANDOFF_DEPTH."""
         from vllm_torchtpu import envs
+        from vllm_torchtpu.models.glm_loop.experimental.parallel.pp4_driver import (
+            FoldedPP4PhaseDriver,
+        )
+        from vllm_torchtpu.models.glm_loop.experimental.parallel.pp4_gkv_pool import (
+            GlmLoopPP4GkvPool,
+        )
 
         hf_cfg = SimpleNamespace(
             kv_lora_rank=512,
@@ -982,7 +1013,13 @@ class TestGlmLoopPingPongLockstep:
             index_topk=2048,
         )
 
-        def make_stage_runner(num_loop_sources: int):
+        def make_stage_runner(num_loop_sources: int, *, enabled: bool = True):
+            pool = GlmLoopPP4GkvPool(
+                source_mlas=list(range(num_loop_sources)),
+                target_mlas=[],
+                index_topk=2048,
+                enabled=enabled,
+            )
             return _runner(
                 parallel_config=SimpleNamespace(pipeline_parallel_size=4),
                 vllm_config=SimpleNamespace(
@@ -994,19 +1031,14 @@ class TestGlmLoopPingPongLockstep:
                 max_num_tokens=1024,
                 num_tokens_paddings=[16, 1024],
                 _pp_intermediate_template=TEMPLATE,
-                _glm_loop_pp=True,
-                model=SimpleNamespace(
-                    model=SimpleNamespace(
-                        _local_loop_source_mlas=tuple(range(num_loop_sources))
-                    )
-                ),
+                _pipeline_driver=FoldedPP4PhaseDriver(),
+                model=SimpleNamespace(model=SimpleNamespace(gkv_pool=pool)),
             )
 
         monkeypatch.setattr(
             "vllm_torchtpu.core.pp_chunk_scheduler.uses_dynamic_chunks",
             lambda _cfg: False,
         )
-        monkeypatch.setattr(envs, "TPU_GLM_LOOP_SHARE_GATHER_KV", True)
         monkeypatch.setattr(envs, "TPU_PP_HANDOFF_DEPTH", 2)
 
         outer_runner = make_stage_runner(0)  # PP0 or PP3
@@ -1022,8 +1054,10 @@ class TestGlmLoopPingPongLockstep:
         mid_depth1 = TPUModelRunner.pp_handoff_hbm_reserve_bytes(middle_runner)
         assert mid_depth1 - base_depth1 == expected_gkv_depth2 // 2
 
-        monkeypatch.setattr(envs, "TPU_GLM_LOOP_SHARE_GATHER_KV", False)
-        assert TPUModelRunner.pp_handoff_hbm_reserve_bytes(middle_runner) == base_depth1
+        disabled_runner = make_stage_runner(14, enabled=False)
+        assert (
+            TPUModelRunner.pp_handoff_hbm_reserve_bytes(disabled_runner) == base_depth1
+        )
 
     def test_dp_num_tokens_across_dp_registers_persistent_cached_host_counts(self):
         from vllm_torchtpu.layers.core.attention_metadata import (
@@ -1050,26 +1084,15 @@ class TestGlmLoopPingPongLockstep:
         assert is_persistent_h2d_source(other) is True
 
     def test_glm_loop_gkv_slot_alternates_across_real_and_dummy_phase0(self):
-        slot0, slot1 = ("slot0",), ("slot1",)
-        glm_model = SimpleNamespace(
-            model=SimpleNamespace(
-                _pp4_gkv_slots=(slot0, slot1),
-                get_pp4_gathered_kv_slot=lambda i: (slot0, slot1)[i % 2],
-            )
+        from vllm_torchtpu.models.glm_loop.experimental.parallel.pp4_gkv_pool import (
+            GlmLoopPP4GkvPool,
         )
-        r = _runner(_glm_loop_gkv_slot_seq=0)
-        seq = [
-            TPUModelRunner._next_glm_loop_gkv_slot(r, glm_model)  # type: ignore[arg-type]
-            for _ in range(4)
-        ]
+
+        pool = GlmLoopPP4GkvPool(source_mlas=[], target_mlas=[], index_topk=32)
+        slot0, slot1 = ("slot0",), ("slot1",)
+        pool._slots = (slot0, slot1)  # type: ignore[assignment]
+        seq = [pool.next_slot() for _ in range(4)]
         assert seq == [(0, slot0), (1, slot1), (0, slot0), (1, slot1)]
 
-        no_slots_model = SimpleNamespace(
-            model=SimpleNamespace(
-                _pp4_gkv_slots=(), get_pp4_gathered_kv_slot=lambda _: None
-            )
-        )
-        assert TPUModelRunner._next_glm_loop_gkv_slot(r, no_slots_model) == (  # type: ignore[arg-type]
-            None,
-            None,
-        )
+        empty_pool = GlmLoopPP4GkvPool(source_mlas=[], target_mlas=[], index_topk=32)
+        assert empty_pool.next_slot() == (None, None)

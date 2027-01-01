@@ -84,7 +84,7 @@ def test_reject_mixed_model_directory(tmp_path: Path) -> None:
 
 def test_route_a_expands_the_generated_config(dummy_model: Path) -> None:
     pytest.importorskip("vllm")
-    from vllm_torchtpu.models.vllm.glm_loop.config import (
+    from vllm_torchtpu.models.glm_loop.config import (
         GlmLoopTextConfig,
         _patched_hf_config_override,
         expand_glm_loop_config,

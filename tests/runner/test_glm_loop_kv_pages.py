@@ -34,8 +34,8 @@ from vllm_torchtpu.layers.adapter.attention import (
     PallasMLAttentionBackend,
     VllmTPUDeepseekV32IndexerBackend,
 )
-from vllm_torchtpu.models.vllm.glm_loop.layout import glm_loop_pp4_phases
-from vllm_torchtpu.models.vllm.glm_loop.model import GlmLoopForCausalLM
+from vllm_torchtpu.models.glm_loop.layout import glm_loop_pp4_phases
+from vllm_torchtpu.models.glm_loop.model import GlmLoopForCausalLM
 from vllm_torchtpu.runner.kv_cache_manager import (
     KVCacheManager,
     _resolve_attention_regions,
@@ -112,10 +112,11 @@ def _manager(
     *,
     layout: KVCacheLayout = KVCacheLayout.BLNHC,
 ):
+    del folded
     return KVCacheManager(
         SimpleNamespace(
             vllm_config=_vllm_config(swa=swa, layout=layout),
-            _glm_loop_pp=folded,
+            _pipeline_driver=None,
         )
     )
 
@@ -255,7 +256,7 @@ def test_pad_native_attention_regions_skips_block_outermost() -> None:
 )
 def test_glm_loop_platform_layout_selection(swa: bool, expected_layout: str) -> None:
     """Default SWA-128 selects BLNHC; --retain-full-kv keeps LBNHC."""
-    from vllm_torchtpu.models.vllm.glm_loop.kv_config import GlmLoopKVCacheOptions
+    from vllm_torchtpu.models.glm_loop.kv_config import GlmLoopKVCacheOptions
 
     opts = GlmLoopKVCacheOptions.from_vllm_config(
         SimpleNamespace(additional_config={"loop_kv_cache_swa": swa})

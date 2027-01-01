@@ -1478,7 +1478,7 @@ class TPUWorker(WorkerBase):
                 # None until init_device builds it.
                 if self.model_runner is not None:
                     try:
-                        self.model_runner.close_glm_loop_handoff()
+                        self.model_runner.close_pipeline_driver()
                     finally:
                         self.model_runner.close_routed_experts()
             finally:

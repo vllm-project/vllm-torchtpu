@@ -41,10 +41,11 @@ the blockwise Pallas kernel path instead.
 
 from __future__ import annotations
 
+import importlib
 from collections.abc import Callable
 from contextlib import nullcontext
 from math import gcd
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import torch
 from jax.experimental.pallas import tpu as pltpu
@@ -83,7 +84,7 @@ from vllm.model_executor.parameter import (
 )
 from vllm.model_executor.utils import replace_parameter, set_weight_attrs
 
-from vllm_torchtpu import envs
+from vllm_torchtpu import envs, model_features
 from vllm_torchtpu.kernels.experimental.adaptive_fused_moe import (
     vllm_adapter as adaptive_moe,
 )
@@ -127,7 +128,6 @@ from vllm_torchtpu.utils import fresh_buffer, synchronize_tensors
 if TYPE_CHECKING:
     from vllm.model_executor.models.utils import WeightsMapper
 
-    from vllm_torchtpu.layers.adapter.paired_moe import PairedMoeOps
     from vllm_torchtpu.layers.adapter.quantization.configs import (
         TpuLinear,
         TpuRoutedExperts,
@@ -856,6 +856,9 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
 
     _use_adaptive_fused_moe: bool = False
     _adaptive_fused_moe_op: torch.library.CustomOpDef | None = None
+    # Set at weight load when a model directory's MoE exchange
+    # (`SharedFeatures.moe_exchange_module`) admits this FP8 layer.
+    _moe_exchange_module: Any = None
 
     def __init__(
         self,
@@ -864,7 +867,7 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         weight_scale_name: Literal["weight_scale", "weight_scale_inv"] | None = None,
     ):
         FusedMoEMethodBase.__init__(self, moe_config)
-        self._paired_moe_ops: PairedMoeOps | None = None
+        self._moe_exchange_module = None
         self.quant_config = quant_config
         self.weight_block_size = quant_config.weight_block_size
         self.block_quant = self.weight_block_size is not None
@@ -919,7 +922,7 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             or fused_moe_ep_supported(self)
             or adaptive_moe.adaptive_fused_moe_supported(self)
             or routing_moe_supported(self)
-            or getattr(self, "_paired_moe_ops", None) is not None
+            or getattr(self, "_moe_exchange_module", None) is not None
             or envs.TPU_MOE_FP8_ALL_GATHER
         )
 
@@ -1232,10 +1235,19 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             ROUTING_MOE_OP_ATTR,
             prebuild_routing_moe(layer, activation=activation_str),
         )
-        if not self._tpu_topk_weights_float32 and not moe_owns_collectives():
-            from vllm_torchtpu.layers.adapter.paired_moe import prebuild_paired_moe
-
-            self._paired_moe_ops = prebuild_paired_moe(layer, activation_str)
+        exchange_name = model_features.current().moe_exchange_module
+        if (
+            exchange_name
+            and not self._tpu_topk_weights_float32
+            and not moe_owns_collectives()
+        ):
+            exchange = importlib.import_module(exchange_name)
+            offer_fp8 = getattr(exchange, "offer_fp8", None)
+            if callable(offer_fp8) and offer_fp8(
+                layer, self, activation=activation_str
+            ):
+                exchange.prebuild(layer, self, activation=activation_str)
+                self._moe_exchange_module = exchange
 
     def apply_monolithic(
         self,
@@ -1323,11 +1335,11 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             # Armed layer: the runner no longer runs the shared expert or the
             # all-reduce, so this returns the reduced shared + routed sum.
             return moe_tp_decode_forward(self, layer, x, router_logits)
-        paired_ops = getattr(self, "_paired_moe_ops", None)
-        if paired_ops is not None:
-            # Gather logits on the same canonical stage mesh as paired_ep_moe
-            # so routed rows stay aligned with the hidden-state gather.
-            router_logits = paired_ops.logits_all_gather(router_logits)
+        exchange = getattr(self, "_moe_exchange_module", None)
+        if exchange is not None:
+            prepare_logits = getattr(exchange, "prepare_router_logits", None)
+            if callable(prepare_logits):
+                router_logits = prepare_logits(layer, self, router_logits)
         # Step 1: Routing
         # Quantization-independent routing decision (simulation override ->
         # custom_routing_function -> select_experts); shared across all TPU MoE
@@ -1339,34 +1351,15 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             topk_weights_float32=self._tpu_topk_weights_float32,
         )
 
-        if paired_ops is not None:
-            assert layer._experts_start is not None
-            if paired_ops.has_shared_experts:
-                from vllm_torchtpu.layers.adapter.paired_moe import (
-                    SHARED_EXPERT_BUFFERS,
-                )
-
-                shared_args = tuple(getattr(layer, n) for n in SHARED_EXPERT_BUFFERS)
-                return paired_ops.moe(
-                    x,
-                    layer.w13_weight,
-                    layer.w2_weight,
-                    layer.w13_weight_scale_inv,
-                    layer.w2_weight_scale_inv,
-                    topk_weights,
-                    topk_ids,
-                    layer._experts_start.reshape(1),
-                    *shared_args,
-                )
-            return paired_ops.moe(
+        if exchange is not None:
+            return exchange.forward(
+                layer,
                 x,
-                layer.w13_weight,
-                layer.w2_weight,
-                layer.w13_weight_scale_inv,
-                layer.w2_weight_scale_inv,
                 topk_weights,
                 topk_ids,
-                layer._experts_start.reshape(1),
+                activation=activation_str,
+                w1_scale=layer.w13_weight_scale_inv,
+                w2_scale=layer.w2_weight_scale_inv,
             )
 
         # Either reason to take the collectives from vLLM leaves the routing

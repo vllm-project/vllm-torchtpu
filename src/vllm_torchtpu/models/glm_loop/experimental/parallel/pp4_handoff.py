@@ -11,7 +11,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""GLM Loop hand-off on one PP4 column of a single TPU host."""
+"""GLM-Loop folded PP4 ICI hand-off on one PP4 column of a single TPU host.
+
+Provenance: moved from ``src/vllm_torchtpu/distributed/glm_loop_pp.py``
+(commit ``b9816568b5``). Zero environment reads.
+"""
+
+from __future__ import annotations
 
 import threading
 from collections import deque
@@ -28,10 +34,6 @@ from vllm_torchtpu.utils import fresh_buffer, synchronize_tensors
 
 _ROUTE = (0, 1, 2, 1, 2, 3)
 _FIELDS = ((), ("boundary_topk",), (), ("cycle_input", "beta"), ())
-# Outbound sender lane per hop. Stage 1 shares one FIFO lane across hops 1 and
-# 3 because both target Stage 2 over the same ICI link, so isend order matches
-# Stage 2's strict irecv order without cross-thread reordering. Stage 2 uses
-# separate lanes for Stage 1 (hop 2) and Stage 3 (hop 4) since peers differ.
 _HOP_LANE = {0: 0, 1: 1, 3: 1, 2: 2, 4: 4, -1: -1}
 _STAGE_LANES = ((0,), (1,), (2, 4), (-1,))
 _LANE_CAPACITY_MULT = {0: 1, 1: 2, 2: 1, 4: 1, -1: 1}
@@ -41,22 +43,14 @@ _DEFER_TAG_SPAN = 1 << 16
 
 
 class GlmLoopHandoff:
-    """Point-to-point hand-off for folded PP4 GLM Loop stages.
+    """Point-to-point hand-off for folded PP4 GLM-Loop stages.
 
     At depth 1, middle stages run both visits of a microbatch synchronously via
     ``start_forward`` / ``exchange`` / ``end_forward``.
 
-    At depth 2, middle stages can decouple Phase 0 (Cycle 0) and Phase 1
-    (Cycle 1) via ``start_phase0`` / ``finish_phase0`` / ``start_phase1`` /
+    At depth 2, middle stages decouple Phase 0 (Cycle 0) and Phase 1 (Cycle 1)
+    via ``start_phase0`` / ``finish_phase0`` / ``start_phase1`` /
     ``finish_phase1`` to ping-pong two in-flight microbatches across PP1 and PP2.
-    Stage 1 serializes hops 1 and 3 onto one FIFO sender lane (matching Stage
-    2's strict receive order on the shared PP1->PP2 ICI link), while Stage 2
-    keeps independent lanes for PP1 (hop 2) and PP3 (hop 4). Stage 1 also
-    propagates its per-step defer decision to Stage 2 over the PP CPU group so
-    both middle stages always execute identical Phase 0/1 schedules. All posted
-    ``irecv`` tensors across a stage are strictly bounded by ``_MAX_RECEIVES``
-    (7), releasing credits as soon as the consuming forward's device fence
-    completes (before the outbound ``isend`` waits on its peer).
     """
 
     def __init__(
@@ -92,9 +86,7 @@ class GlmLoopHandoff:
         self.rows = 0
         self.generation = 0
         self.exchanged = False
-        # Warmup and stage zero run directly, without announcing a step.
         self._plan: deque[int] | None = None
-        # Pre-posted entry receive: (generation, rows, packet).
         self._posted: tuple[int, int, tuple[torch.Tensor, ...]] | None = None
         self._cpu_group = getattr(column, "cpu_group", None)
         self._pp1_rank = int(column.ranks[1])
@@ -119,12 +111,9 @@ class GlmLoopHandoff:
         self._outstanding_recvs = 0
         self._max_observed_recvs = 0
         self._error: BaseException | None = None
-        # Legacy coupled path receive-credit tracking.
         self._active_recv_count = 0
-        # Decoupled phase0 / phase1 receive-credit tracking keyed by generation.
         self._phase0_recv_counts: dict[int, int] = {}
         self._phase1_recv_counts: dict[int, int] = {}
-        # Cached zero residuals per padded row count (matching PPBuffered).
         self._zero_residuals: dict[int, torch.Tensor] = {}
         self._closed = False
 
@@ -312,8 +301,6 @@ class GlmLoopHandoff:
         self._posted = (next_gen, next_rows, packet)
 
     def _tag(self, hop: int, *, generation: int | None = None, ahead: int = 0) -> int:
-        # IciLink multiplies the transfer by the number of tensors. Reserve
-        # six tags per hop (LCM of 1, 2, 3) so both 1 -> 2 packets are unique.
         stride = 6 // len(self.links[hop].specs)
         gen = ((self.generation + ahead) if generation is None else generation) % (
             1 << 24
@@ -329,8 +316,6 @@ class GlmLoopHandoff:
         *,
         release_recvs: int,
     ) -> None:
-        # Flush the graph on the runner thread. Capture the tag and packet
-        # before the runner advances to another generation.
         lane = _HOP_LANE[hop]
         sender = self._senders[lane]
         queue = self._pending_sends[lane]
@@ -349,8 +334,6 @@ class GlmLoopHandoff:
             except BaseException as exc:
                 self._record_error(exc)
                 raise
-            # Release ICI receive flags as soon as the consuming forward's
-            # device work finishes, before blocking on the peer's irecv.
             self._release_recvs(release_recvs)
             if link is not None:
                 try:
@@ -365,8 +348,6 @@ class GlmLoopHandoff:
         self, hop: int, rows: int, tensors: dict[str, torch.Tensor]
     ) -> tuple[torch.Tensor, ...]:
         summed = tensors["hidden_states"] + tensors["residual"]
-        # TPU can tile a compiled [rows, 1] gate in the opposite order
-        # from an irecv allocation. Materialize a vector on both ends.
         packet = (
             summed,
             *(
@@ -534,7 +515,6 @@ class GlmLoopHandoff:
             raise RuntimeError("Invalid GLM Loop forward or unfinished chunk")
         self._consume_plan_rows(rows)
         if self.stage in (1, 2):
-            # Legacy coupled path overwrites the single working Top-K buffer.
             self.drain()
         else:
             for hop in self._pending_sends:

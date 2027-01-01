@@ -88,6 +88,15 @@ class SharedFeatures:
         default=False, metadata=GRAPH_NEUTRAL
     )
 
+    # The module of a model directory's MoE token exchange ("": none; every MoE
+    # layer keeps its main path). The FP8, NVFP4 and unquantized MoE methods
+    # offer their layers to it at weight load and run admitted layers through
+    # it ("MoE exchange module" in docs/developers_guide/model_directories.md).
+    # Off by default: each exchange is validated only on its model's DP + EP
+    # topology. TODO(CarmenDong): remove once a same-rig A/B on a second DP + EP
+    # MoE model validates promoting the exchange into shared layers/.
+    moe_exchange_module: str = ""
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
