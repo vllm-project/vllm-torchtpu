@@ -8153,7 +8153,8 @@ class TPUModelRunner(GPUModelRunner):
                         impl.num_kv_heads,
                         head_width[id(impl)],
                         impl.decode_query_size,
-                        impl.tuned_tiles,
+                        # _build_rpa_kernel binds no tuned tiles for head size 64.
+                        impl.tuned_tiles and impl.head_size != 64,
                     )
                     for impl in batched
                 }

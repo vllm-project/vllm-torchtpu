@@ -433,6 +433,68 @@ def test_a_head_size_64_layer_binds_neither_option(monkeypatch):
     assert (keywords["tuned_tiles"], keywords["skip_empty_mixed"]) == (True, True)
 
 
+@pytest.mark.parametrize(
+    "additional_config, layout, kv_cache_dtype",
+    [
+        ({SKIP: True}, "LBNHC", "bfloat16"),
+        ({TUNED: True, SKIP: True}, "LBHNC", "fp8"),
+    ],
+    ids=["skip-nhd-bf16", "both-hnd-fp8"],
+)
+@pytest.mark.parametrize("hd64_first", [True, False], ids=["hd64-first", "hd64-last"])
+def test_layers_of_both_head_sizes_get_their_own_options_from_one_registry(
+    monkeypatch, additional_config, layout, kv_cache_dtype, hd64_first
+):
+    """Layers of every head size share the kernel registry. A head-size-64
+    layer binds neither option and a layer of another head size binds
+    both, so with an otherwise equal key they get two ops, whichever is
+    built first; two layers of one head size still share one op."""
+    captured = []
+
+    class FakeOp:
+        def register_fake(self, _fake_impl):
+            pass
+
+    def fake_jax_op(_name, wrapped_fn, **_kwargs):
+        captured.append(wrapped_fn.keywords)
+        return FakeOp()
+
+    # One kernel mesh for every layer, as in one worker.
+    selection = (object(), object(), None)
+    monkeypatch.setattr(attention.PallasAttentionBackendImpl, "_kernel_registry", {})
+    monkeypatch.setattr(
+        attention.PallasAttentionBackendImpl,
+        "_select_kernel_mesh",
+        staticmethod(lambda _mesh, _pcp: selection),
+    )
+    monkeypatch.setattr(attention.pallas, "jax_op", fake_jax_op)
+    layers = {
+        head_size: _layer_under(
+            additional_config,
+            layout=layout,
+            kv_cache_dtype=kv_cache_dtype,
+            head_size=head_size,
+        )
+        for head_size in ((64, 256) if hd64_first else (256, 64))
+    }
+    mesh = SimpleNamespace(shape={"attn_dp": 1, "expert": 1, "model": 1})
+    with set_vllm_model_wrapper_context(mesh=mesh, vllm_config=None):
+        ops = {
+            head_size: impl._build_rpa_kernel(None, None, None)
+            for head_size, impl in layers.items()
+        }
+        twin = _layer_under(
+            additional_config, layout=layout, kv_cache_dtype=kv_cache_dtype
+        )._build_rpa_kernel(None, None, None)
+    assert ops[64] is not ops[256]
+    assert twin is ops[256]
+    assert len(captured) == 2
+    bound = dict(zip(layers, captured, strict=True))
+    assert "tuned_tiles" not in bound[64] and "skip_empty_mixed" not in bound[64]
+    assert bound[256]["tuned_tiles"] is (TUNED in additional_config)
+    assert bound[256]["skip_empty_mixed"] is True
+
+
 def test_dcp_kernels_take_the_tuned_tiles(monkeypatch):
     monkeypatch.setattr(cp_attention, "_DCP_KERNEL_REGISTRY", {})
     monkeypatch.setattr(cp_attention, "_build_dcp_kernel_op", lambda name, fn: fn)

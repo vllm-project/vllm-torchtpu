@@ -654,6 +654,35 @@ def test_a_head_size_64_layer_on_a_wider_page_is_checked(monkeypatch, bound):
         assert calls == []
 
 
+def test_a_head_size_64_layer_on_a_wider_page_is_sized_without_tuned_tiles(
+    monkeypatch,
+):
+    """A head-size-64 layer on a head size 128 page runs the batched kernel
+    at width 128, but its entry gets no tuned tiles (_build_rpa_kernel
+    binds none for head size 64), so the runner sizes it without them."""
+    from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
+    from vllm_torchtpu.runner import tpu_runner
+
+    _batched_layer(monkeypatch, shape=(32, 4, 64), tuned_tiles=True)
+    layer = tpu_runner.get_layers_from_vllm_config(None, None)["layer.0"]
+    layer.impl._pool_is_seq_along_lane = False
+    layer.kv_cache = torch.zeros(
+        PallasAttentionBackend.get_kv_cache_shape(2, 16, 4, 128, torch.bfloat16),
+        dtype=torch.bfloat16,
+    )
+    tuned = []
+
+    def schedule_capacity(**kwargs):
+        tuned.append(kwargs["tile_options"].tuned_tiles)
+        return (1, 256, 256)
+
+    monkeypatch.setattr(rpa_batched, "schedule_capacity", schedule_capacity)
+    runner = _capacity_runner()
+    assert TPUModelRunner._attention_schedule_capacity(runner) is not None
+    assert [shape[2:] for shape in runner._attention_layer_shapes] == [(128, 1, False)]
+    assert set(tuned) == {False}
+
+
 def test_schedule_capacity_is_unbounded_when_no_layer_runs_the_batched_kernel(
     monkeypatch,
 ):

@@ -1393,6 +1393,11 @@ class PallasAttentionBackendImpl(AttentionImpl):
         # `skip_kv_update` is part of the key so KV-sharing (read-only) layers
         # get their own kernel variant and never share an op with KV-owning
         # layers of an otherwise-identical config.
+        # A head-size-64 layer runs the hd64 kernel, which takes neither
+        # option, so neither is bound for it. The registry is shared by
+        # layers of every head size, so it is keyed on the bound values.
+        tuned_tiles = self.tuned_tiles and self.head_size != 64
+        skip_empty_mixed = self.skip_empty_mixed and self.head_size != 64
         mesh, op_mesh, input_partition_specs = self._select_kernel_mesh(
             ctx.mesh, use_pcp_streaming
         )
@@ -1423,8 +1428,8 @@ class PallasAttentionBackendImpl(AttentionImpl):
             self.use_causal_mask,
             pcp_kv_layout,
             self.decode_query_size,
-            self.tuned_tiles,
-            self.skip_empty_mixed,
+            tuned_tiles,
+            skip_empty_mixed,
             block_major,
             self._subpage_split,
             chunk_prefill_size,
@@ -1471,12 +1476,10 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 )
             if "decode_query_size" in entry_params:
                 entry_kwargs["decode_query_size"] = self.decode_query_size
-            # A head-size-64 layer runs the hd64 kernel, which takes neither
-            # option, so neither is bound for it.
             if "tuned_tiles" in entry_params and self.head_size != 64:
-                entry_kwargs["tuned_tiles"] = self.tuned_tiles
+                entry_kwargs["tuned_tiles"] = tuned_tiles
             if "skip_empty_mixed" in entry_params and self.head_size != 64:
-                entry_kwargs["skip_empty_mixed"] = self.skip_empty_mixed
+                entry_kwargs["skip_empty_mixed"] = skip_empty_mixed
             if self.kv_run_pages is not None:
                 if "kv_run_pages" not in entry_params:
                     raise NotImplementedError(
