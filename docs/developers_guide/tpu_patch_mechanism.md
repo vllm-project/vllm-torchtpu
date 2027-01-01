@@ -13,7 +13,7 @@ call `apply(stage, model_config=..., vllm_config=...)` to apply them.
 | `pre_register` | `TpuPlatform.pre_register_and_update`, before `EngineArgs` builds the first `VllmConfig` | `VllmConfig` patches whose effect must precede `TpuPlatform.check_and_update_config` in `VllmConfig.__post_init__`. |
 | `platform_activation` | `TpuPlatform.check_and_update_config` | Shared TPU patches and model-specific patches with `vllm_config.model_config` and `vllm_config`. |
 | `engine_core` | `_run_engine_core_with_tpu_patches` | Scheduler, KV-cache, offloading, and multimodal patches before the original engine-core entry point. |
-| `worker_init` | `TPUWorker.__init__`, before `WorkerBase.__init__` | Shared patches in each worker, including spawned workers. |
+| `worker_init` | `TPUWorker.__init__`, before `WorkerBase.__init__` | Shared patches in each worker, including spawned workers; a patch declared with `vllm_config=True` receives the worker's engine config. |
 | `model_load` | `TPUWorker.load_model`, before the model runner loads the model | Model-specific patches with `self.model_config` and `self.vllm_config`. |
 
 Choose stages according to where the patched code runs and when its dependencies

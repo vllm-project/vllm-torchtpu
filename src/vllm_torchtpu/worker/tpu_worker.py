@@ -196,7 +196,7 @@ class TPUWorker(WorkerBase):
     ):
         from vllm_torchtpu import patch_registry
 
-        patch_registry.apply("worker_init")
+        patch_registry.apply("worker_init", vllm_config=vllm_config)
         # This process creates the worker's reply ring to the engine.
         from vllm_torchtpu.distributed.pp_engine import widen_message_rings
 
