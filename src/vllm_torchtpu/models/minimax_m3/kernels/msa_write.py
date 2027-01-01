@@ -1069,8 +1069,10 @@ def write_fp4_runs(
 class _RunSource:
     """`_kernel`'s `source` for `write_fp4_window_runs`: each run copies its
     window of the bf16 keys (head-major ``k`` / ``v`` ``[G, T, C]``, head
-    ``g``'s rows at lanes ``[col, col + D)``, and ``index_k [T, D]``) and
-    rotates and quantizes it into the staging at its merge."""
+    ``g``'s rows at lanes ``[col, col + D)``, or with `token_major` rows
+    ``[T, G * C]``, head ``g`` at lanes ``[g * C + col, g * C + col + D)``,
+    and ``index_k [T, D]``) and rotates and quantizes it into the staging at
+    its merge."""
 
     k_hbm: Any
     v_hbm: Any
@@ -1082,14 +1084,19 @@ class _RunSource:
     v_col: int
     row0: int
     page_size: int
+    token_major: bool = False
 
     def copies(self, start, slot, sem):
         _, heads, window, width = self.k_buf.shape
         rows = pl.ds(start, window)
+
+        def head(src, g, col):
+            if self.token_major:
+                return src.at[rows, pl.ds(g * (src.shape[1] // heads) + col, width)]
+            return src.at[g, rows, pl.ds(col, width)]
+
         copies = [
-            pltpu.make_async_copy(
-                src.at[g, rows, pl.ds(col, width)], dst.at[slot, g], sem
-            )
+            pltpu.make_async_copy(head(src, g, col), dst.at[slot, g], sem)
             for g in range(heads)
             for src, col, dst in (
                 (self.k_hbm, self.k_col, self.k_buf),
@@ -1125,6 +1132,7 @@ def _fp4_window_kernel(
     k_col: int,
     v_col: int,
     row0: int,
+    token_major: bool = False,
     **kw,
 ):
     """`_kernel` over `write_fp4`'s three caches with a `_RunSource`: refs
@@ -1132,7 +1140,17 @@ def _fp4_window_kernel(
     buffers, then `_kernel`'s scratch."""
     caches, (k_buf, v_buf, ik_buf), rest = refs[:6], refs[6:9], refs[9:]
     source = _RunSource(
-        k_hbm, v_hbm, ik_hbm, k_buf, v_buf, ik_buf, k_col, v_col, row0, kw["page_size"]
+        k_hbm,
+        v_hbm,
+        ik_hbm,
+        k_buf,
+        v_buf,
+        ik_buf,
+        k_col,
+        v_col,
+        row0,
+        kw["page_size"],
+        token_major,
     )
     _kernel(
         num_runs_ref,
@@ -1158,13 +1176,17 @@ def fp4_window_fits(
     v_col: int = 0,
     *,
     head_dim: int,
+    token_major: bool = False,
 ) -> bool:
     """Whether `write_fp4_window_runs` takes these writes: head-major bf16
-    ``k`` / ``v`` ``[G, T, C]`` with `head_dim` (128) wide heads at lanes
-    `k_col` / `v_col` (128-aligned), more tokens than `write_fp4_runs` stages
-    (its decode-sized batches keep that kernel), whole row windows, 128-slot
-    pages and the K/V scale rows inside the page."""
+    ``k`` / ``v`` ``[G, T, C]`` (or ``[T, G, C]`` with `token_major`) with
+    `head_dim` (128) wide heads at lanes `k_col` / `v_col` (128-aligned), more
+    tokens than `write_fp4_runs` stages (its decode-sized batches keep that
+    kernel), whole row windows, 128-slot pages and the K/V scale rows inside
+    the page."""
     num_heads, num_tokens, _ = k.shape
+    if token_major:
+        num_tokens, num_heads = num_heads, num_tokens
     page_size = kv_cache.shape[1] * 32 // 4
     return (
         num_tokens > _FP4_MAX_TOKENS
@@ -1710,6 +1732,7 @@ def write_fp4_window_runs(
     max_runs: int,
     k_col: int = 0,
     v_col: int = 0,
+    token_major: bool = False,
     interpret: bool = False,
 ) -> list[jax.Array]:
     """`write_fp4_runs` for prefill-sized batches: each run rotates and
@@ -1717,14 +1740,26 @@ def write_fp4_window_runs(
     reads and quantizes only the tokens it stores, instead of XLA quantizing
     (and relaying out) every token of the group. ``k`` / ``v``: head-major
     ``[G, T, C]``, head ``g``'s rows at lanes ``[col, col + 128)`` (one
-    ``[G, T, 3D]`` group gather can be both: `k_col` 0, `v_col` 128);
-    ``index_k [T, 128]``. The same cache bytes as `msa.write_fp4`'s XLA
-    quantization. For a batch that `fp4_window_fits`."""
+    ``[G, T, 3D]`` group gather can be both: `k_col` 0, `v_col` 128), or
+    with `token_major` ``[T, G, C]`` (strided per-head DMA without pre-kernel
+    transpose); ``index_k [T, 128]``. The same cache bytes as `msa.write_fp4`'s
+    XLA quantization. For a batch that `fp4_window_fits`."""
     num_heads, num_tokens, _ = k.shape
+    if token_major:
+        num_tokens, num_heads = num_heads, num_tokens
     num_pages, rows_per_page = kv_cache.shape[:2]
     page_size = rows_per_page * 32 // 4
     if not fp4_window_fits(
-        kv_cache, scale_pages, row0, k, v, index_k, k_col, v_col, head_dim=_LANES
+        kv_cache,
+        scale_pages,
+        row0,
+        k,
+        v,
+        index_k,
+        k_col,
+        v_col,
+        head_dim=_LANES,
+        token_major=token_major,
     ):
         raise ValueError(
             f"write_fp4_window_runs takes > {_FP4_MAX_TOKENS} tokens (a multiple of "
@@ -1760,6 +1795,7 @@ def write_fp4_window_runs(
         k_col=k_col,
         v_col=v_col,
         row0=row0,
+        token_major=token_major,
         specs=specs,
         page_size=page_size,
         num_tokens=num_tokens,
@@ -1770,6 +1806,8 @@ def write_fp4_window_runs(
         pages, slots, num_pages, max_runs
     )
     scalars = (num_runs[None], run_page, run_lo, run_hi, run_tok0)
+    if token_major:
+        k, v = (x.reshape(num_tokens, -1) for x in (k, v))
     inputs = [k, v, index_k]
     any_spec = pl.BlockSpec(memory_space=pl.ANY)
     first_cache = len(scalars) + len(inputs)

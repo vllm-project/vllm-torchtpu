@@ -24,6 +24,8 @@ writes out in two small fusions of their own; the widening kernel converts
 the weight once per call where the XLA dot fusion converts it inside the dot.
 """
 
+import functools
+
 import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
@@ -158,6 +160,13 @@ _LANES = 128
 # `widen_norm_matmul` normalizes this many rows at a time (bounding its f32
 # temporaries).
 _NORM_ROWS = 32
+_FP8_E4M3_MAX = float(jnp.finfo(jnp.float8_e4m3fn).max)
+# Whole-VMEM ceiling for `w8a8_matmul` before switching to single-call
+# row-tiled streaming (stationary single-buffered VMEM weight).
+_W8A8_WHOLE_VMEM_LIMIT = 28 << 20
+# Cost-estimate MXU factor relative to bf16 (`_WIDEN_EST_MXU_FACTOR`) for
+# FP8 e4m3 x e4m3 contraction.
+_W8A8_EST_MXU_FACTOR = 0.65
 # `widen_matmul`'s duration as XLA should see it, stated as flops at the bf16
 # MXU rate (XLA times a custom call by its flops alone; a call that looks free
 # gets no weight prefetch overlapped with it: kernels/collectives/
@@ -318,3 +327,158 @@ def widen_norm_matmul(
         ),
         name="minimax_m3_widen_norm_e4m3_matmul",
     )(r, inv_rms, weight, w, w_scale)
+
+
+def _w8a8_est_flops(rows: int, k: int, n: int) -> int:
+    return _WIDEN_EST_FIXED_FLOPS + int(_W8A8_EST_MXU_FACTOR * 2 * rows * k * n)
+
+
+def _w8a8_quant_strip(x_ref, x8_ref, rs_ref, rows: int) -> None:
+    """Per-row dynamic FP8 e4m3fn quantization in `_NORM_ROWS`-row strips so f32
+    temporaries stay tiny and `x8` never leaves VMEM."""
+    for r0 in range(0, rows, _NORM_ROWS):
+        rb = min(_NORM_ROWS, rows - r0)
+        rsl = pl.ds(r0, rb)
+        xf = x_ref[rsl, :].astype(jnp.float32)
+        amax = jnp.max(jnp.abs(xf), axis=1, keepdims=True)
+        rs = jnp.where(amax > 0.0, amax / _FP8_E4M3_MAX, 1.0)
+        x8_ref[rsl, :] = (xf * (1.0 / rs)).astype(jnp.float8_e4m3fn)
+        rs_ref[rsl, :] = rs
+
+
+def _w8a8_contract_cols(x8_ref, rs_ref, w_ref, s_ref, o_ref) -> None:
+    """Native 256-column FP8 e4m3fn x e4m3fn MXU contraction."""
+    n = o_ref.shape[1]
+    rs = rs_ref[...]
+    cols = min(_WIDEN_COLS, n)
+    for c0 in range(0, n, cols):
+        width = min(cols, n - c0)
+        csl = pl.ds(c0, width)
+        y = jnp.dot(x8_ref[...], w_ref[:, csl], preferred_element_type=jnp.float32)
+        scale = rs * s_ref[csl].astype(jnp.float32).reshape(1, width)
+        o_ref[:, csl] = (y * scale).astype(o_ref.dtype)
+
+
+def _w8a8_whole_bytes(rows: int, k: int, n: int) -> int:
+    return rows * k * 3 + k * n + rows * n * 2 + (4 << 20)
+
+
+def _w8a8_tiled_scoped(tile_r: int, k: int, n: int) -> int:
+    """Scoped VMEM budget for row-tiled `w8a8_matmul`: double-buffered `x` and
+    `o` row tiles, quantized `x8` scratch, single-buffered stationary `w`,
+    accumulator temporaries, and compiler headroom."""
+    return (
+        2 * tile_r * k * 2
+        + tile_r * k
+        + 2 * tile_r * n * 2
+        + k * n
+        + 2 * tile_r * min(_WIDEN_COLS, n) * 4
+        + (4 << 20)
+    )
+
+
+def _w8a8_row_tile(rows: int, k: int, n: int) -> int:
+    """Pick the largest row tile dividing `rows` (multiple of 32) whose
+    `_w8a8_tiled_scoped` budget fits `MAX_VMEM_LIMIT`; 0 if none."""
+    for tile_r in (256, 192, 128, 64, 32):
+        if (
+            rows % tile_r == 0
+            and tile_r < rows
+            and _w8a8_tiled_scoped(tile_r, k, n) <= MAX_VMEM_LIMIT
+        ):
+            return tile_r
+    return 0
+
+
+def w8a8_matmul_applies(rows: int, k: int, n: int) -> bool:
+    """Whether `w8a8_matmul` takes `[rows, k] x [k, n]` via whole-VMEM or
+    single-call row-tiled FP8 e4m3fn x e4m3fn MXU."""
+    if rows <= 0 or rows % 8 != 0 or k % _LANES != 0 or not _widen_columns_fit(n):
+        return False
+    if k * n > (24 << 20):
+        return False
+    if _w8a8_whole_bytes(rows, k, n) <= _W8A8_WHOLE_VMEM_LIMIT:
+        return True
+    return _w8a8_row_tile(rows, k, n) > 0
+
+
+def _w8a8_whole_scoped(rows: int, k: int, n: int) -> int:
+    need = rows * k + rows * n * 2 + 2 * rows * min(_WIDEN_COLS, n) * 4 + (8 << 20)
+    return min(24 << 20, max(12 << 20, need))
+
+
+@functools.partial(jax.jit, static_argnames=("interpret",))
+def w8a8_matmul(
+    x: jax.Array, w: jax.Array, w_scale: jax.Array, *, interpret: bool = False
+) -> jax.Array:
+    """Per-token dynamic FP8 e4m3fn x e4m3fn VMEM-staged matmul. Quantizes `x`
+    in VMEM in `_NORM_ROWS`-row strips (zero HBM write of `x8`) and sweeps `w`
+    in 256-column FP8 MXU tiles. Automatically uses a single row-tiled Pallas
+    call with stationary single-buffered VMEM weight when the whole footprint
+    exceeds `_W8A8_WHOLE_VMEM_LIMIT`."""
+    rows, k = x.shape
+    n = w.shape[1]
+    if _w8a8_whole_bytes(rows, k, n) <= _W8A8_WHOLE_VMEM_LIMIT:
+
+        def _kern(x_ref, w_ref, s_ref, o_ref, x8_ref, rs_ref):
+            _w8a8_quant_strip(x_ref, x8_ref, rs_ref, rows)
+            _w8a8_contract_cols(x8_ref, rs_ref, w_ref, s_ref, o_ref)
+
+        vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+        return pl.pallas_call(
+            _kern,
+            in_specs=[vmem, vmem, vmem],
+            out_specs=vmem,
+            out_shape=jax.ShapeDtypeStruct((rows, n), x.dtype),
+            scratch_shapes=[
+                pltpu.VMEM((rows, k), jnp.float8_e4m3fn),
+                pltpu.VMEM((rows, 1), jnp.float32),
+            ],
+            compiler_params=pltpu.CompilerParams(
+                vmem_limit_bytes=_w8a8_whole_scoped(rows, k, n),
+                disable_bounds_checks=True,
+            ),
+            cost_estimate=pl.CostEstimate(
+                flops=_w8a8_est_flops(rows, k, n),
+                transcendentals=0,
+                bytes_accessed=k * n + (rows * k + rows * n) * 2,
+            ),
+            interpret=interpret,
+            name="minimax_m3_w8a8_e4m3_matmul",
+        )(x, w, w_scale)
+
+    tile_r = _w8a8_row_tile(rows, k, n)
+    if tile_r <= 0:
+        raise ValueError(f"w8a8_matmul: unsupported shape ({rows}, {k}) x ({k}, {n})")
+
+    def _kern_tiled(x_ref, w_ref, s_ref, o_ref, x8_ref, rs_ref):
+        _w8a8_quant_strip(x_ref, x8_ref, rs_ref, tile_r)
+        _w8a8_contract_cols(x8_ref, rs_ref, w_ref, s_ref, o_ref)
+
+    return pl.pallas_call(
+        _kern_tiled,
+        grid=(rows // tile_r,),
+        in_specs=[
+            pl.BlockSpec((tile_r, k), lambda i: (i, 0)),
+            pl.BlockSpec((k, n), lambda i: (0, 0), pipeline_mode=pl.Buffered(1)),
+            pl.BlockSpec((n,), lambda i: (0,), pipeline_mode=pl.Buffered(1)),
+        ],
+        out_specs=pl.BlockSpec((tile_r, n), lambda i: (i, 0)),
+        out_shape=jax.ShapeDtypeStruct((rows, n), x.dtype),
+        scratch_shapes=[
+            pltpu.VMEM((tile_r, k), jnp.float8_e4m3fn),
+            pltpu.VMEM((tile_r, 1), jnp.float32),
+        ],
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("parallel",),
+            vmem_limit_bytes=max(12 << 20, _w8a8_tiled_scoped(tile_r, k, n)),
+            disable_bounds_checks=True,
+        ),
+        cost_estimate=pl.CostEstimate(
+            flops=_w8a8_est_flops(rows, k, n),
+            transcendentals=0,
+            bytes_accessed=k * n + (rows * k + rows * n) * 2,
+        ),
+        interpret=interpret,
+        name="minimax_m3_w8a8_e4m3_matmul",
+    )(x, w, w_scale)

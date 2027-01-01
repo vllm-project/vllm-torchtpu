@@ -5494,6 +5494,35 @@ def decode_tiles_per_body(num_tokens: int) -> int:
     return _DECODE_TILES_PER_BODY
 
 
+WHOLE_SETS_MIN_ENV = "TPU_MINIMAX_M3_MSA_DECODE_WHOLE_SETS_MIN_TOKENS"
+
+
+def decode_whole_set_tokens(num_tokens: int) -> int:
+    """Rows a paired sending decode call of `num_tokens` runs so every KV head
+    holds whole `decode_tiles_per_body` sets of 8-token tiles, avoiding a
+    short-set tail body (`_pair_loop` ``rest``). Padded rows lie past
+    ``cu_q_lens[-1]`` and select no pages, so real tiles are bit-identical.
+    Returns `num_tokens` unchanged when disabled (0), below threshold, already
+    a whole-set multiple, or when padding would exceed `_DECODE_MAX_TOKENS` or
+    change the set size."""
+    from vllm_torchtpu import envs
+
+    min_tokens = envs.TPU_MINIMAX_M3_MSA_DECODE_WHOLE_SETS_MIN_TOKENS
+    block_q = msa_attention.SMALL_BATCH_BLOCK_Q
+    if (
+        min_tokens <= 0
+        or not decode_pair()
+        or num_tokens % block_q
+        or not (min_tokens <= num_tokens <= _DECODE_MAX_TOKENS)
+    ):
+        return num_tokens
+    unit = decode_tiles_per_body(num_tokens) * block_q
+    padded = -(-num_tokens // unit) * unit
+    if padded > _DECODE_MAX_TOKENS or decode_tiles_per_body(padded) * block_q != unit:
+        return num_tokens
+    return padded
+
+
 def decode_fp8_queries() -> bool:
     """Whether some 4-bit decode calls take fp8 queries (`decode_qk8_min_tokens`)."""
     return 0 < decode_qk8_min_tokens() <= _DECODE_MAX_TOKENS

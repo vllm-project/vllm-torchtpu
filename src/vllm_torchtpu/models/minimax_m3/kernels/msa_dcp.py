@@ -1637,16 +1637,117 @@ def _network_sort(vals: list, cols: list) -> tuple[list, list]:
     return v, c
 
 
+def _local_col_key_bits(num_cols: int) -> int:
+    """Bit width to pack a local column index ``0 .. num_cols - 1`` into the
+    low bits of an f32 `candidate_keys` word (up to 14 bits -> 16,384 local
+    pages), or 0 if unsupported."""
+    if num_cols < 2:
+        return 0
+    bits = (num_cols - 1).bit_length()
+    return bits if bits <= 14 else 0
+
+
+def _pack_local_col_keys(
+    scores: jax.Array, cols: jax.Array, visible: jax.Array, key_bits: int
+) -> jax.Array:
+    """Pack ``(score, local_col)`` via `candidate_keys` ordered by (score
+    descending, local_col ascending) using static per-call `key_bits`.
+    Invisible, NaN, or ``-inf`` entries map to the minimum empty key."""
+    # Clamp visible finite scores into [-1e37, 1e37] so (1) finite negatives
+    # below _NO_SCORE_KEY stay visible and never collide with the empty sentinel,
+    # and (2) candidate_keys' +(1<<23) exponent shift never overflows +inf/1e38.
+    low = (1 << key_bits) - 1
+    valid = visible & (scores > _NEG_INF)
+    safe_s = jnp.where(valid, jnp.clip(scores, -1e37, 1e37), _NO_SCORE_KEY)
+    safe_c = jnp.where(valid, cols, low)
+    return candidate_keys(safe_s, safe_c, key_bits)
+
+
+def _unpack_local_col_keys(
+    keys: jax.Array, key_bits: int, dcp: int, rank: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    """Unpack `_pack_local_col_keys` via `candidate_key_scores` back to
+    ``(scores, global_block_ids)``, restoring exact `_FORCED_INIT_SCORE` /
+    `_FORCED_LOCAL_SCORE` constants."""
+    scores, cols = candidate_key_scores(keys, key_bits)
+    low = (1 << key_bits) - 1
+    code = jax.lax.bitcast_convert_type(keys, jnp.int32) & ~low
+    u_init = jax.lax.bitcast_convert_type(
+        jnp.float32(msa_select._FORCED_INIT_SCORE), jnp.int32
+    )
+    u_local = jax.lax.bitcast_convert_type(
+        jnp.float32(msa_select._FORCED_LOCAL_SCORE), jnp.int32
+    )
+    init_code = (u_init & ~low) + (1 << 23)
+    local_code = (u_local & ~low) + (1 << 23)
+    scores = jnp.where(
+        code == init_code,
+        msa_select._FORCED_INIT_SCORE,
+        jnp.where(code == local_code, msa_select._FORCED_LOCAL_SCORE, scores),
+    )
+    ids = jnp.where(cols >= 0, cols * dcp + rank, -1)
+    return scores, ids
+
+
+def _bitonic_sort_16_desc(v: list[jax.Array]) -> list[jax.Array]:
+    """Sort 16 f32 key vectors descending using pure native vmax/vmin
+    (80 vmax + 80 vmin, zero `_beats` / `vsel`)."""
+    a = list(v)
+    k = 2
+    while k <= 16:
+        j = k // 2
+        while j >= 1:
+            for i in range(16):
+                ixj = i ^ j
+                if ixj > i:
+                    hi = jnp.maximum(a[i], a[ixj])
+                    lo = jnp.minimum(a[i], a[ixj])
+                    if (i & k) == 0:
+                        a[i], a[ixj] = hi, lo
+                    else:
+                        a[i], a[ixj] = lo, hi
+            j //= 2
+        k *= 2
+    return a
+
+
+def _bitonic_merge_top16_desc(
+    a: list[jax.Array], b_sorted_desc: list[jax.Array]
+) -> list[jax.Array]:
+    """Merge two descending sorted 16-element f32 key lists into the top 16
+    descending (16 vmax + 32 vmax + 32 vmin = 80 native VALU ops)."""
+    out = [jnp.maximum(a[i], b_sorted_desc[15 - i]) for i in range(16)]
+    dist = 8
+    while dist >= 1:
+        for i in range(16):
+            if (i & dist) == 0:
+                k = i + dist
+                hi = jnp.maximum(out[i], out[k])
+                lo = jnp.minimum(out[i], out[k])
+                out[i], out[k] = hi, lo
+        dist //= 2
+    return out
+
+
+def _sublane_merge_keys_16(vals: list[jax.Array], d: int) -> list[jax.Array]:
+    """Merge each sublane's 16-key list with the list `d` sublanes on."""
+    ov = [pltpu.roll(v, _STREAMS - d, 0) for v in vals]
+    return _bitonic_merge_top16_desc(vals, ov)
+
+
+# Maximum scores tensor size kept directly in VMEM between `msa_indexer`
+# (`vout`) and `decode_candidates_packed` (stream kernel), avoiding HBM
+# round-trip DMAs on every decode layer.
+_SCORES_VMEM_MAX_BYTES = 28 << 20
+
+
 def _stream_candidates_kernel(
     rank_ref,
     live_ref,
     pos_ref,
     scores_hbm,
     out_ref,
-    raw_ref,
-    sem,
-    chunks_ref,
-    *rows_ref,
+    *rest,
     num_rows,
     block_size,
     topk,
@@ -1656,10 +1757,13 @@ def _stream_candidates_kernel(
     live,
     group,
     token_rows,
+    bit16=False,
+    scores_in_vmem=False,
 ):
     """`_slot_candidates_kernel`'s picks in one pass, with no dependent
     reductions: each block of `_SLOT_ROWS` rows (lanes) copies and masks the
-    128-column chunks its rows see, as there; column ``c`` then streams
+    128-column chunks its rows see, as there (or reads them directly from
+    VMEM when `scores_in_vmem=True`); column ``c`` then streams
     through sublane ``c % 8``, which keeps its stream's `topk` best scores as
     a sorted list, one vreg per level. A chunk's `_CHUNK_STREAM` columns of a
     stream are sorted by a sorting network and merged into the list (a
@@ -1668,12 +1772,19 @@ def _stream_candidates_kernel(
     (columns arrive in increasing order, so a strictly greater score goes
     first). A last chunk whose second half no row of the group sees sorts
     its first half alone. The 8 lists of a row merge in 3 such rounds
-    across sublanes, each against the lists `d` sublanes on. Every step
-    orders by `_beats` (score descending, ties to the lower column): the
-    same picks bit for bit.
+    across sublanes, each against the lists `d` sublanes on. When `bit16=False`,
+    every step orders by `_beats` (score descending, ties to the lower column):
+    the same picks bit for bit. When `bit16=True` and `topk == 16`, keys pack
+    the static-width local column index (`_local_col_key_bits(num_cols)`) into
+    the low mantissa bits via `candidate_keys` so the sort/merge runs via pure
+    native f32 `vmax`/`vmin`; this is rank-invariant and exact for scores with
+    at most ``22 - key_bits`` significant bits (e.g. bf16-derived indexer
+    scores), while truncating the low `key_bits` mantissa bits of arbitrary f32
+    scores.
 
     `group` blocks pick together (their insertion chains interleave), each
-    with its own raw chunks (``raw_ref [group, chunks, rows, columns]``).
+    with its own raw chunks (``raw_ref [group, chunks, rows, columns]``) when
+    streaming from HBM.
     With `live`, only the blocks below ``live_ref[0]`` (a traced count) run;
     the other rows of ``out_ref`` are left unset.
 
@@ -1681,6 +1792,11 @@ def _stream_candidates_kernel(
     `token_rows` G > 1, ``[rows / G, G * 2 * topk]``, the row-major reshape
     of that (G consecutive rows per output row), regrouped through the
     ``rows_ref [rows per block, 128]`` scratch."""
+    if scores_in_vmem:
+        chunks_ref, *rows_ref = rest
+        raw_ref = sem = None
+    else:
+        raw_ref, sem, chunks_ref, *rows_ref = rest
     rank = rank_ref[0]
     num_cols = scores_hbm.shape[1]
     max_chunks = num_cols // _SLOT_CHUNK
@@ -1765,10 +1881,17 @@ def _stream_candidates_kernel(
         oc = [pltpu.roll(c, _STREAMS - d, 0) for c in cols]
         return top_of_both(vals, cols, ov, oc)
 
-    empty = (
-        [jnp.full((_STREAMS, _SLOT_ROWS), _NEG_INF, jnp.float32)] * topk,
-        [jnp.full((_STREAMS, _SLOT_ROWS), _NO_COLUMN, jnp.int32)] * topk,
-    )
+    key_bits = _local_col_key_bits(num_cols) if (bit16 and topk == 16) else 0
+    if key_bits:
+        empty_key = candidate_keys(
+            jnp.float32(_NO_SCORE_KEY), (1 << key_bits) - 1, key_bits
+        )
+        empty = [jnp.full((_STREAMS, _SLOT_ROWS), empty_key, jnp.float32)] * topk
+    else:
+        empty = (
+            [jnp.full((_STREAMS, _SLOT_ROWS), _NEG_INF, jnp.float32)] * topk,
+            [jnp.full((_STREAMS, _SLOT_ROWS), _NO_COLUMN, jnp.int32)] * topk,
+        )
 
     def masked(s, col, nv):
         blocks = col * dcp + rank
@@ -1787,18 +1910,34 @@ def _stream_candidates_kernel(
             pos_ref[:, pl.ds(_block_row(b), _SLOT_ROWS)] // block_size + 1
             for b in blocks
         ]
+        num_halves = chunks_ref[gi]
+        num_chunks = (num_halves + 1) // 2
+        init_lists = (empty,) * group
 
         def chunk_columns(j, width=_SLOT_CHUNK):
             """Each block's chunk ``j``, its first `width` columns: ``width /
             _STREAMS`` masked score vregs and their columns, in column order."""
+            scores = []
+            if scores_in_vmem:
+                base = pl.multiple_of(j * _SLOT_CHUNK, _SLOT_CHUNK)
+                for b in blocks:
+                    scores.append(
+                        scores_hbm[
+                            pl.ds(_block_row(b), _SLOT_ROWS),
+                            pl.ds(base, width),
+                        ].T
+                    )
+            else:
+                assert raw_ref is not None
+                for slot, b in enumerate(blocks):
+                    copy(b, slot, j).wait()
+                    scores.append(raw_ref[slot, j, :, :width].T)  # [columns, rows]
             out = []
-            for slot, b in enumerate(blocks):
-                copy(b, slot, j).wait()
-                scores = raw_ref[slot, j, :, :width].T  # [columns, rows]
+            for slot in range(group):
                 vals, cols = [], []
                 for g in range(width // _STREAMS):
                     col = sub + (j * _SLOT_CHUNK + g * _STREAMS)
-                    s = scores[g * _STREAMS : (g + 1) * _STREAMS]
+                    s = scores[slot][g * _STREAMS : (g + 1) * _STREAMS]
                     vals.append(masked(s, col, nvs[slot]))
                     cols.append(col)
                 out.append((vals, cols))
@@ -1806,6 +1945,46 @@ def _stream_candidates_kernel(
 
         def chunk(j, lists):
             lists = list(lists)
+            if key_bits:
+                scores = []
+                if scores_in_vmem:
+                    base = pl.multiple_of(j * _SLOT_CHUNK, _SLOT_CHUNK)
+                    for b in blocks:
+                        scores.append(
+                            scores_hbm[
+                                pl.ds(_block_row(b), _SLOT_ROWS),
+                                pl.ds(base, _SLOT_CHUNK),
+                            ].T
+                        )
+                else:
+                    assert raw_ref is not None
+                    for slot, b in enumerate(blocks):
+                        copy(b, slot, j).wait()
+                        scores.append(raw_ref[slot, j].T)  # [columns, rows]
+                for slot in range(group):
+                    cks = []
+                    nv_s = nvs[slot]
+                    sc_s = scores[slot]
+                    for g in range(_SLOT_CHUNK // _STREAMS):
+                        col = sub + (j * _SLOT_CHUNK + g * _STREAMS)
+                        blks = col * dcp + rank
+                        vis = blks < nv_s
+                        s = sc_s[g * _STREAMS : (g + 1) * _STREAMS]
+                        s = jnp.where(
+                            vis & (blks >= nv_s - local_blocks),
+                            msa_select._FORCED_LOCAL_SCORE,
+                            s,
+                        )
+                        s = jnp.where(
+                            vis & (blks < init_blocks),
+                            msa_select._FORCED_INIT_SCORE,
+                            s,
+                        )
+                        cks.append(_pack_local_col_keys(s, col, vis, key_bits))
+                    lists[slot] = _bitonic_merge_top16_desc(
+                        lists[slot], _bitonic_sort_16_desc(cks)
+                    )
+                return tuple(lists)
             columns = chunk_columns(j)
             for g in range(_CHUNK_STREAM):  # the blocks' chains interleave
                 for slot, (vals, cols) in enumerate(columns):
@@ -1834,15 +2013,13 @@ def _stream_candidates_kernel(
                 for (vals, cols), (ov, oc) in zip(lists, sorted_chunk(j, width))
             )
 
-        num_halves = chunks_ref[gi]
-        num_chunks = (num_halves + 1) // 2
-        if topk <= _CHUNK_STREAM:
+        if not key_bits and topk <= _CHUNK_STREAM:
             # Whole chunks, then a last chunk whose second half no row sees
             # sorts its first half only. A group whose rows see no column
             # keeps the empty lists.
             whole = num_halves // 2
             lists = jax.lax.fori_loop(
-                0, jnp.minimum(whole, 1), first_chunk, (empty,) * group
+                0, jnp.minimum(whole, 1), first_chunk, init_lists
             )
             lists = jax.lax.fori_loop(1, whole, next_chunk, lists)
             lists = jax.lax.fori_loop(
@@ -1852,21 +2029,32 @@ def _stream_candidates_kernel(
                 lists,
             )
         else:
-            lists = jax.lax.fori_loop(0, num_chunks, chunk, (empty,) * group)
+            lists = jax.lax.fori_loop(0, num_chunks, chunk, init_lists)
         # The raw chunks are all read: copy the next group's meanwhile.
-        if live:
-            pl.when(gi + 1 < live_groups)(functools.partial(start, gi + 1))
-        elif gi + 1 < num_groups:
-            start(gi + 1)
-        for b, (vals, cols) in zip(blocks, lists):
-            d = _STREAMS // 2
-            while d:
-                vals, cols = merge(vals, cols, d)
-                d //= 2
-            # Sublane 0 holds the row's picks.
-            picked = jnp.concatenate([v[:1] for v in vals], axis=0)  # [topk, rows]
-            col = jnp.concatenate([c[:1] for c in cols], axis=0)
-            ids = jnp.where(picked > _NEG_INF, col * dcp + rank, -1)
+        if not scores_in_vmem:
+            if live:
+                pl.when(gi + 1 < live_groups)(functools.partial(start, gi + 1))
+            elif gi + 1 < num_groups:
+                start(gi + 1)
+        for b, item in zip(blocks, lists):
+            if key_bits:
+                vals = item
+                d = _STREAMS // 2
+                while d:
+                    vals = _sublane_merge_keys_16(vals, d)
+                    d //= 2
+                pk = jnp.concatenate([v[:1] for v in vals], axis=0)  # [topk, rows]
+                picked, ids = _unpack_local_col_keys(pk, key_bits, dcp, rank)
+            else:
+                vals, cols = item
+                d = _STREAMS // 2
+                while d:
+                    vals, cols = merge(vals, cols, d)
+                    d //= 2
+                # Sublane 0 holds the row's picks.
+                picked = jnp.concatenate([v[:1] for v in vals], axis=0)  # [topk, rows]
+                col = jnp.concatenate([c[:1] for c in cols], axis=0)
+                ids = jnp.where(picked > _NEG_INF, col * dcp + rank, -1)
             picks = jnp.concatenate(
                 [
                     picked,
@@ -1888,7 +2076,8 @@ def _stream_candidates_kernel(
             out_ref[pl.ds(_block_row(b), rows), :] = picks[:rows, : 2 * topk]
         return carry
 
-    start(0)
+    if not scores_in_vmem:
+        start(0)
     if live:
         jax.lax.fori_loop(0, live_groups, run_group, 0)
     else:  # static groups: the last block may be partial
@@ -1921,9 +2110,12 @@ def slot_candidates_supported(num_cols: int, topk: int, depth: int) -> bool:
         "stream",
         "step_rows",
         "token_rows",
+        "bit16",
+        "scores_vmem_enabled",
+        "tight_vmem_on",
     ),
 )
-def decode_candidates_packed(
+def _decode_candidates_packed_jit(
     scores: jax.Array,
     pos: jax.Array,
     *,
@@ -1934,33 +2126,17 @@ def decode_candidates_packed(
     rank: int | jax.Array,
     dcp: int,
     depth: int,
-    pair: int = 2,
-    live_rows: jax.Array | None = None,
-    static_rows: int = 0,
-    interpret: bool = False,
-    stream: bool | None = None,
-    step_rows: int = 0,
-    token_rows: int = 1,
+    pair: int,
+    live_rows: jax.Array | None,
+    static_rows: int,
+    interpret: bool,
+    stream: bool | None,
+    step_rows: int,
+    token_rows: int,
+    bit16: bool,
+    scores_vmem_enabled: bool,
+    tight_vmem_on: bool,
 ) -> jax.Array:
-    """``pack_candidates(*local_candidates(scores, pos, ...))`` (``[T, 2 *
-    topk]`` f32, bit for bit) for token-major ``scores [T, 1, P]`` of a
-    decode step (`slot_candidates_supported`), by `_stream_candidates_kernel`
-    (`stream`, default `STREAM_CANDIDATES`, for a power-of-2 `topk`), else by
-    `_slot_candidates_kernel` with slot lists `depth` deep
-    (TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS) and `pair` blocks picking together.
-
-    With `live_rows` (a traced count; ``T`` a multiple of `_SLOT_ROWS`),
-    only the row blocks holding rows ``[0, live_rows)`` are picked; the
-    other rows' results are unset. The slot kernel also picks the blocks
-    holding rows ``[0, static_rows)`` whatever `live_rows` is, as
-    straight-line code (the rows a step usually has). `step_rows`: the rows
-    a step picks when the scores are padded past them (0: all), which set
-    how many blocks the stream kernel picks together.
-
-    `token_rows` G > 1 (stream kernel, ``G * 2 * topk == 128``, ``T`` a
-    multiple of `_SLOT_ROWS`): ``[T / G, G * 2 * topk]``, the row-major
-    reshape of the picks, regrouped in the kernel (G index heads' rows of a
-    token as one candidate row) instead of by an XLA relayout."""
     num_rows, num_heads, num_cols = scores.shape
     if num_heads != 1:
         raise NotImplementedError(
@@ -2004,18 +2180,42 @@ def decode_candidates_packed(
             f"{width} == {_SLOT_ROWS} values per row and whole {_SLOT_ROWS}-row "
             f"blocks, got {num_rows} rows"
         )
+    scores_in_vmem = False
     if streams:
         # Blocks the step picks (a padded decode tile has more).
         rows = step_rows or num_rows
         group = _STREAM_GROUP if rows >= _STREAM_GROUP_MIN_BLOCKS * _SLOT_ROWS else 1
-        kernel = functools.partial(
-            _stream_candidates_kernel, group=group, token_rows=token_rows, **common
+        scores_bytes = num_rows * num_cols * 4
+        scores_in_vmem = bool(
+            scores_vmem_enabled
+            and num_rows % _SLOT_ROWS == 0
+            and scores_bytes <= _SCORES_VMEM_MAX_BYTES
         )
-        scratch = [
-            pltpu.VMEM((group, max_chunks, _SLOT_ROWS, _SLOT_CHUNK), jnp.float32),
-            pltpu.SemaphoreType.DMA((group, max_chunks)),
-            pltpu.SMEM((-(-num_blocks // group),), jnp.int32),
-        ]
+        kernel = functools.partial(
+            _stream_candidates_kernel,
+            group=group,
+            token_rows=token_rows,
+            bit16=bit16,
+            scores_in_vmem=scores_in_vmem,
+            **common,
+        )
+        if scores_in_vmem:
+            scratch = [
+                pltpu.SMEM((-(-num_blocks // group),), jnp.int32),
+            ]
+            vmem_limit = 4 << 20
+        else:
+            scratch = [
+                pltpu.VMEM((group, max_chunks, _SLOT_ROWS, _SLOT_CHUNK), jnp.float32),
+                pltpu.SemaphoreType.DMA((group, max_chunks)),
+                pltpu.SMEM((-(-num_blocks // group),), jnp.int32),
+            ]
+            raw_bytes = group * max_chunks * _SLOT_ROWS * _SLOT_CHUNK * 4
+            vmem_limit = (
+                raw_bytes + (6 << 20)
+                if tight_vmem_on
+                else msa_select._VMEM_LIMIT_BYTES
+            )
         if token_rows > 1:
             scratch.append(pltpu.VMEM((_SLOT_ROWS, _SLOT_ROWS), jnp.float32))
     else:
@@ -2035,26 +2235,103 @@ def decode_candidates_packed(
             pltpu.SMEM((num_blocks,), jnp.int32),
             pltpu.SMEM((num_blocks,), jnp.int32),
         ]
+        vmem_limit = msa_select._VMEM_LIMIT_BYTES
     return tight_vmem.pallas_call(
         kernel,
         in_specs=[
             pl.BlockSpec(memory_space=pltpu.SMEM),
             pl.BlockSpec(memory_space=pltpu.SMEM),
             pl.BlockSpec(memory_space=pltpu.VMEM),
-            pl.BlockSpec(memory_space=pl.ANY),
+            pl.BlockSpec(memory_space=pltpu.VMEM if scores_in_vmem else pl.ANY),
         ],
         out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
         out_shape=jax.ShapeDtypeStruct(
             (num_rows // token_rows, token_rows * width), jnp.float32
         ),
         scratch_shapes=scratch,
-        compiler_params=pltpu.CompilerParams(
-            vmem_limit_bytes=msa_select._VMEM_LIMIT_BYTES
-        ),
+        compiler_params=pltpu.CompilerParams(vmem_limit_bytes=vmem_limit),
         interpret=interpret,
         cost_estimate=cost_hint.estimate("cands", num_rows),
         name="minimax_m3_msa_dcp_candidates",
     )(rank_array(rank), live_blocks, p, scores.reshape(num_rows, num_cols))
+
+
+def decode_candidates_packed(
+    scores: jax.Array,
+    pos: jax.Array,
+    *,
+    block_size: int,
+    topk: int,
+    init_blocks: int,
+    local_blocks: int,
+    rank: int | jax.Array,
+    dcp: int,
+    depth: int,
+    pair: int = 2,
+    live_rows: jax.Array | None = None,
+    static_rows: int = 0,
+    interpret: bool = False,
+    stream: bool | None = None,
+    step_rows: int = 0,
+    token_rows: int = 1,
+    bit16: bool | None = None,
+    scores_vmem_enabled: bool | None = None,
+    tight_vmem_on: bool | None = None,
+) -> jax.Array:
+    """``pack_candidates(*local_candidates(scores, pos, ...))`` (``[T, 2 *
+    topk]`` f32; bit for bit when `bit16` is off, and truncated by static
+    `_local_col_key_bits(P)` low mantissa bits when `bit16` is on and
+    ``topk == 16``) for token-major ``scores [T, 1, P]`` of a decode step
+    (`slot_candidates_supported`), by `_stream_candidates_kernel`
+    (`stream`, default `STREAM_CANDIDATES`, for a power-of-2 `topk`), else by
+    `_slot_candidates_kernel` with slot lists `depth` deep
+    (TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS) and `pair` blocks picking together.
+
+    With `live_rows` (a traced count; ``T`` a multiple of `_SLOT_ROWS`),
+    only the row blocks holding rows ``[0, live_rows)`` are picked; the
+    other rows' results are unset. The slot kernel also picks the blocks
+    holding rows ``[0, static_rows)`` whatever `live_rows` is, as
+    straight-line code (the rows a step usually has). `step_rows`: the rows
+    a step picks when the scores are padded past them (0: all), which set
+    how many blocks the stream kernel picks together.
+
+    `token_rows` G > 1 (stream kernel, ``G * 2 * topk == 128``, ``T`` a
+    multiple of `_SLOT_ROWS`): ``[T / G, G * 2 * topk]``, the row-major
+    reshape of the picks, regrouped in the kernel (G index heads' rows of a
+    token as one candidate row) instead of by an XLA relayout."""
+    opt = msa_indexer.decode_opt()
+    resolved_bit16 = opt.bit16 if bit16 is None else bit16
+    resolved_scores_vmem = (
+        envs.TPU_MINIMAX_M3_MSA_DCP_SCORES_VMEM and opt.vmem_out
+        if scores_vmem_enabled is None
+        else scores_vmem_enabled
+    )
+    resolved_tight_vmem = (
+        envs.TPU_MINIMAX_M3_MSA_DCP_TIGHT_VMEM
+        if tight_vmem_on is None
+        else tight_vmem_on
+    )
+    return _decode_candidates_packed_jit(
+        scores,
+        pos,
+        block_size=block_size,
+        topk=topk,
+        init_blocks=init_blocks,
+        local_blocks=local_blocks,
+        rank=rank,
+        dcp=dcp,
+        depth=depth,
+        pair=pair,
+        live_rows=live_rows,
+        static_rows=static_rows,
+        interpret=interpret,
+        stream=stream,
+        step_rows=step_rows,
+        token_rows=token_rows,
+        bit16=resolved_bit16,
+        scores_vmem_enabled=resolved_scores_vmem,
+        tight_vmem_on=resolved_tight_vmem,
+    )
 
 
 def pack_candidates(scores: jax.Array, blocks: jax.Array) -> jax.Array:
@@ -4069,6 +4346,7 @@ def candidates_dcp(
             dcp=dcp,
             depth=depth,
             interpret=interpret,
+            scores_vmem_enabled=False,
         )  # [G * T, 2 * topk]
     else:
         cand_scores, cand_blocks = candidates(scores, jnp.tile(pos, num_heads))
@@ -4373,7 +4651,11 @@ def split_candidates(
         # Copies only the column chunks the rows see (a part's columns span
         # max-model-len): ~1 / 4 of them at a 200k context.
         packed = decode_candidates_packed(
-            scores, jnp.tile(pos, num_heads), depth=depth, **picks
+            scores,
+            jnp.tile(pos, num_heads),
+            depth=depth,
+            scores_vmem_enabled=False,
+            **picks,
         )
     else:
         packed = pack_candidates(

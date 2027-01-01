@@ -576,6 +576,38 @@ def _merge_partials_a2a(
     return merged.reshape(num_tokens, local, head_dim)
 
 
+def _whole_set_rows(
+    num_tokens: int, num_q_heads: int, num_kv_heads: int, head_dim: int, dcp: int
+) -> int:
+    """Rows a sending decode call of `num_tokens` runs
+    (`msa_attention_lse.decode_whole_set_tokens`), or `num_tokens` when the
+    padded count would take a different branch that changes real rows' bits."""
+    rows = msa_attention_lse.decode_whole_set_tokens(num_tokens)
+    if rows == num_tokens:
+        return num_tokens
+
+    def choices(n: int) -> tuple:
+        return (
+            msa_dcp_send_merge.applies(n, num_q_heads, num_kv_heads, head_dim, dcp),
+            msa_dcp_send_merge.pairs_apply(n),
+            msa_dcp_send_merge.tight_vmem_applies(n),
+            msa_dcp_send_merge.pair_defer_applies(n),
+            msa_dcp_send_merge.pair_send_first_applies(n),
+            msa_attention_lse.decode_qk8(n),
+            msa_attention_lse.decode_lean(n),
+            msa_attention_lse.decode_wide_widths(n),
+            n >= msa_dcp._DECODE_OPT_MIN_TOKENS,
+        )
+
+    if choices(rows) != choices(num_tokens):
+        return num_tokens
+    msa_attention_lse._proof(
+        msa_attention_lse.WHOLE_SETS_MIN_ENV,
+        f"MSA sending decode rows padded to whole tile sets: {num_tokens} -> {rows}",
+    )
+    return rows
+
+
 def _dcp_attend(
     q,
     kv_cache,
@@ -623,6 +655,24 @@ def _dcp_attend(
     exchange = cand_exchange and cand_exchange_applies(
         candidates, block_tables, seq_lens, topk=topk, dcp=dcp
     )
+    num_tokens, head_dim = q.shape[0], q.shape[2]
+    num_q_heads = q.shape[1] if q_gathered else dcp * q.shape[1]
+    num_kv_heads = candidates.shape[1] // (2 * topk)
+    send_pre = (
+        not fold
+        and not merge_a2a
+        and scale_cache is not None
+        and msa_dcp_send_merge.applies(
+            num_tokens, num_q_heads, num_kv_heads, head_dim, dcp
+        )
+    )
+    padded_rows = num_tokens
+    if send_pre and exchange:
+        padded_rows = _whole_set_rows(
+            num_tokens, num_q_heads, num_kv_heads, head_dim, dcp
+        )
+        if padded_rows != num_tokens:
+            q = jnp.pad(q, ((0, padded_rows - num_tokens), (0, 0), (0, 0)))
     q_rides = (
         not q_gathered
         and pallas_q_gather
@@ -668,7 +718,6 @@ def _dcp_attend(
         scale_cache=scale_cache,
         interpret=interpret,
     )
-    num_kv_heads = candidates.shape[1] // (2 * topk)
     rows, heads, head_dim = (
         (q.shape[0], dcp * q.shape[1], q.shape[2]) if q_rides else q_all.shape
     )
@@ -709,6 +758,12 @@ def _dcp_attend(
         selected = exchange_selection(
             candidates, rank, axis=axis, dcp=dcp, topk=topk, interpret=interpret
         )
+        if padded_rows != num_tokens:
+            selected = jnp.pad(
+                selected,
+                ((0, padded_rows - num_tokens), (0, 0), (0, 0)),
+                constant_values=-1,
+            )
         out, lse, *sent = msa_dcp.msa_attend_selected_dcp(
             q_all, kv_cache, selected, seq_lens, block_tables, cu, **attend
         )
@@ -744,7 +799,7 @@ def _dcp_attend(
         return msa_dcp_send_merge.finish(
             out, lse, recv, recv_lse, rank, num_kv_heads=num_kv_heads, pairs=pairs,
             interpret=interpret, late=(*late, late_part) if spec.late else None,
-        )
+        )[:num_tokens]
     return merge_partials(
         out,
         lse,
@@ -755,7 +810,7 @@ def _dcp_attend(
         fold=fold,
         rank=rank,
         rh_table=rh_table,
-    )
+    )[:num_tokens]
 
 
 CAND_EXCHANGE_ENV = "TPU_MINIMAX_M3_DCP_CAND_EXCHANGE"

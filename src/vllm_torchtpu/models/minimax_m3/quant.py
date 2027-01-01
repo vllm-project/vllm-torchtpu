@@ -273,6 +273,29 @@ def widen_norm_matmul_kernel(plan: str, rows: int, k: int, n: int) -> bool:
     return plan_holds(plan, rows) and e4m3_dot.widen_norm_matmul_applies(rows, k, n)
 
 
+def _fp8_w8a8_applies(rows: int) -> bool:
+    """Whether `rows` falls inside the opt-in
+    `[TPU_MINIMAX_M3_FP8_W8A8_MIN_ROWS, TPU_MINIMAX_M3_FP8_W8A8_MAX_ROWS]`
+    dynamic FP8 e4m3fn x e4m3fn MXU range (default `max_rows = 0`: off)."""
+    hi = envs.TPU_MINIMAX_M3_FP8_W8A8_MAX_ROWS
+    return hi > 0 and max(1, envs.TPU_MINIMAX_M3_FP8_W8A8_MIN_ROWS) <= rows <= hi
+
+
+def _w8a8_vmem_matmul(x: jax.Array, w: jax.Array, w_scale: jax.Array) -> jax.Array:
+    k, n = w.shape
+    rows = math.prod(x.shape[:-1])
+    out = e4m3_dot.w8a8_matmul(x.reshape(rows, k), w, w_scale.astype(x.dtype))
+    return out.reshape(*x.shape[:-1], n)
+
+
+_w8a8_vmem = pallas.jax_op("pallas::minimax_m3_w8a8_vmem", _w8a8_vmem_matmul)
+_w8a8_vmem.register_fake(
+    lambda x, w, s: torch.empty(
+        (*x.shape[:-1], w.shape[-1]), dtype=x.dtype, device=x.device
+    )
+)
+
+
 def widen_planned_matmul(
     x: jax.Array, w: jax.Array, w_scale: jax.Array, plan: str
 ) -> jax.Array:
@@ -356,11 +379,7 @@ def widen_norm_applies(layer: torch.nn.Module, rows: int) -> bool:
     return (
         widen is not None
         and not _split_takes(layer, rows)
-        and not (
-            max(1, envs.TPU_MINIMAX_M3_FP8_W8A8_MIN_ROWS)
-            <= rows
-            <= envs.TPU_MINIMAX_M3_FP8_W8A8_MAX_ROWS
-        )
+        and not _fp8_w8a8_applies(rows)
         and widen[1] <= rows <= widen[2]
         and not _fp8_cast_applies(layer, rows)
     )
@@ -748,13 +767,19 @@ class MiniMaxM3Mxfp8LinearMethod(LinearMethodBase):
         w8 = sp_o_proj.local_weight(layer)
         w_scale = sp_local_shared.local_scale(layer)
         rows = math.prod(x.shape[:-1])
-        if (
-            max(1, envs.TPU_MINIMAX_M3_FP8_W8A8_MIN_ROWS)
-            <= rows
-            <= envs.TPU_MINIMAX_M3_FP8_W8A8_MAX_ROWS
-            and x.dtype == torch.bfloat16
-        ):
+        if _fp8_w8a8_applies(rows) and x.dtype == torch.bfloat16:
             # Rows are static at trace time, so each bucket picks one path.
+            # Wide linears (N >= 1024: qkv_proj, o_proj, dense MLP, shared down)
+            # and small-batch buckets (rows <= 256) run the VMEM-staged Pallas
+            # FP8 W8A8 kernel; narrow large-batch linears (e.g.
+            # shared_experts.gate_up N=768 at T>=448) stay on XLA's
+            # quantized_matmul so it fuses with SwiGLU-OAI.
+            if (
+                w8.dim() == 2
+                and (w8.shape[1] >= 1024 or rows <= 256)
+                and e4m3_dot.w8a8_matmul_applies(rows, w8.shape[0], w8.shape[1])
+            ):
+                return _w8a8_vmem(x, w8, w_scale)
             return quantized_matmul(x, w8, w_scale)
         if x.dtype == torch.bfloat16 and _split_takes(layer, rows):
             plan = layer.__dict__.get(_PLAN_ATTR) if w8.dim() == 2 else None

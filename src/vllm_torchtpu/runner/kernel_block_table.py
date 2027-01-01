@@ -28,10 +28,13 @@ split.
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Sequence
 
 import numpy as np
 from vllm.v1.worker.block_table import BlockTable, MultiGroupBlockTable
+
+from vllm_torchtpu import envs
 
 
 class KernelBlockTable(BlockTable):
@@ -106,3 +109,50 @@ def install_kernel_block_tables(
             continue
         if kernel_block_size != table.block_size:
             tables[gid] = KernelBlockTable.from_block_table(table, kernel_block_size)
+
+
+_ROW_MUTATORS = (
+    "append_row",
+    "add_row",
+    "clear_row",
+    "move_row",
+    "swap_row",
+    "clear",
+)
+
+
+def block_table_version(table: object) -> int | None:
+    """The table's row version (bumped by every `BlockTable` row mutator once
+    `install_block_table_versions` ran), or None when versions are off or
+    ``table`` is not a `BlockTable`."""
+    if not isinstance(table, BlockTable) or not BlockTable.__dict__.get(
+        "_tpu_rows_versioned", False
+    ):
+        return None
+    return table.__dict__.get("_tpu_rows_version", 0)
+
+
+def install_block_table_versions(enabled: bool | None = None) -> None:
+    """TPU_HOST_PREP_REUSE_VERSION: every BlockTable row mutator bumps a
+    per-table counter, so the staged-upload reuse key is
+    ``(table_id, version, start_index)`` instead of hashing the live rows'
+    bytes. Rows written around the mutators are not seen (vLLM's InputBatch
+    mutates rows exclusively through these methods)."""
+    if enabled is None:
+        enabled = envs.TPU_HOST_PREP_REUSE_VERSION
+    if not enabled or BlockTable.__dict__.get("_tpu_rows_versioned", False):
+        return
+
+    def versioned(fn):
+        @functools.wraps(fn)
+        def wrapper(self, *args, **kwargs):
+            self.__dict__["_tpu_rows_version"] = (
+                self.__dict__.get("_tpu_rows_version", 0) + 1
+            )
+            return fn(self, *args, **kwargs)
+
+        return wrapper
+
+    for name in _ROW_MUTATORS:
+        setattr(BlockTable, name, versioned(BlockTable.__dict__[name]))
+    BlockTable._tpu_rows_versioned = True  # type: ignore[attr-defined]

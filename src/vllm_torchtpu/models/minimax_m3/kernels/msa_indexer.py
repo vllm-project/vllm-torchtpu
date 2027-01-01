@@ -341,6 +341,9 @@ class DecodeOpt(NamedTuple):
     # Classes of at most this many query rows walk 4 chunks per grid step
     # instead of `flat` (0: off).
     flat4_max_rows: int = 0
+    # Bitonic-16 dynamic-width local-column packed candidate keys in
+    # `msa_dcp._stream_candidates_kernel` (pure native f32 vmax/vmin when topk=16).
+    bit16: bool = False
 
 
 _DECODE_OPT_LOGGED = False
@@ -487,6 +490,8 @@ def decode_opt() -> DecodeOpt:
             opt = opt._replace(dyn_slot=True)
         elif item == "spread":
             opt = opt._replace(spread=True)
+        elif item == "bit16":
+            opt = opt._replace(bit16=True)
         elif item.startswith("flat") and item[4:] in ("4", "8"):
             opt = opt._replace(flat=int(item[4:]))
         elif item.startswith("flatmin") and item[7:].isdigit():
@@ -511,7 +516,7 @@ def decode_opt() -> DecodeOpt:
             "TPU_MINIMAX_M3_INDEXER_DECODE_OPT=%s on: MSA indexer decode tiles run "
             "issue=%s slots=%d quad=%s noclamp=%s full=%s tail=%d counts=%s tm=%d "
             "defer=%s lanes=%s ds=%s spread=%s pages=%d even=%s oneclass=%s vout=%s "
-            "half=%s flat=%d flatmin=%d flat4max=%d.",
+            "half=%s flat=%d flatmin=%d flat4max=%d bit16=%s.",
             spec,
             opt.issue,
             opt.slots,
@@ -533,6 +538,7 @@ def decode_opt() -> DecodeOpt:
             opt.flat,
             opt.flat_min_rows,
             opt.flat4_max_rows,
+            opt.bit16,
         )
     return opt
 

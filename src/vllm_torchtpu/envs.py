@@ -326,6 +326,8 @@ if TYPE_CHECKING:
     TPU_HOST_FWD_DIRECT: int = 0
     TPU_HOST_FWD_DIRECT_RECHECK: int = 32
     TPU_HOST_DYNAMO_DIRECT: bool = False
+    TPU_HOST_PREP_REUSE: bool = False
+    TPU_HOST_PREP_REUSE_VERSION: bool = False
     TPU_ASYNC_DRAFT_BEFORE_CONNECTOR_DRAIN: bool = False
     TPU_HOST_DEFER_PREV_RESULTS: bool = False
     TPU_HOST_ASYNC_PARSE_ONCE: bool = False
@@ -593,6 +595,9 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_LEAN: str = ""
     TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_TWO: str = ""
     TPU_MINIMAX_M3_MSA_DECODE_LEAN_FULL_WIDTH: str = ""
+    TPU_MINIMAX_M3_MSA_DECODE_WHOLE_SETS_MIN_TOKENS: int = 0
+    TPU_MINIMAX_M3_MSA_DCP_SCORES_VMEM: bool = False
+    TPU_MINIMAX_M3_MSA_DCP_TIGHT_VMEM: bool = False
     TPU_MINIMAX_M3_MSA_DECODE_Q_IN_HBM: str = "128-512"
     TPU_MINIMAX_M3_MSA_DECODE_QK_AHEAD: str = ""
     TPU_MINIMAX_M3_MSA_INDEX_REUSE_DECODE: str = ""
@@ -2815,6 +2820,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # evaluating the selected entry's full guard manager on every call
     # (runner/dynamo_direct.py). Bitwise identical; False = off.
     "TPU_HOST_DYNAMO_DIRECT": env_bool("TPU_HOST_DYNAMO_DIRECT", default=False),
+    # Reuse the previous staged block-table device upload before zeroing or
+    # packing the CPU staging buffer when the walk's live rows are unchanged
+    # (requires TPU_REUSE_UNCHANGED_BLOCK_TABLES; layers/core/attention_metadata.py).
+    "TPU_HOST_PREP_REUSE": env_bool("TPU_HOST_PREP_REUSE", default=False),
+    # Track per-BlockTable row mutations via a counter so TPU_HOST_PREP_REUSE
+    # checks (table, version) instead of hashing live row bytes
+    # (runner/kernel_block_table.py).
+    "TPU_HOST_PREP_REUSE_VERSION": env_bool(
+        "TPU_HOST_PREP_REUSE_VERSION", default=False
+    ),
     # Pin each worker's host threads near its chip after warmup: "numa" (the
     # CPUs of the chip's NUMA node) or "core" (the step thread alone on one
     # physical core of that node). See worker/cpu_pinning.py.
@@ -4451,6 +4466,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # width only: same bits, ~2-2.6k fewer bundles. "" = off.
     "TPU_MINIMAX_M3_MSA_DECODE_LEAN_FULL_WIDTH": env_str(
         "TPU_MINIMAX_M3_MSA_DECODE_LEAN_FULL_WIDTH", ""
+    ),
+    # Pad sending paired MSA decode calls with >= N tokens to whole tile sets
+    # (multiple of decode_tiles_per_body * SMALL_BATCH_BLOCK_Q) to eliminate
+    # short-set tail bodies (0 = off).
+    "TPU_MINIMAX_M3_MSA_DECODE_WHOLE_SETS_MIN_TOKENS": env_nonnegative_int(
+        "TPU_MINIMAX_M3_MSA_DECODE_WHOLE_SETS_MIN_TOKENS", 0
+    ),
+    # Keep indexer block scores in VMEM between msa_indexer (vout) and
+    # decode_candidates_packed when scores fit <= 28 MiB, avoiding HBM spills.
+    "TPU_MINIMAX_M3_MSA_DCP_SCORES_VMEM": env_bool(
+        "TPU_MINIMAX_M3_MSA_DCP_SCORES_VMEM", default=False
+    ),
+    # Size decode_candidates_packed stream VMEM limit tightly to its raw buffer
+    # plus margin instead of the global fallback ceiling.
+    "TPU_MINIMAX_M3_MSA_DCP_TIGHT_VMEM": env_bool(
+        "TPU_MINIMAX_M3_MSA_DCP_TIGHT_VMEM", default=False
     ),
     # MiniMax M3 MSA decode attention: calls whose token count falls in one of
     # these `<lo>-<hi>` intervals (`,` or `;`) read their query heads from
