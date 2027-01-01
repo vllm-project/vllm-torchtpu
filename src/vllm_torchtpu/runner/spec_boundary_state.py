@@ -35,6 +35,8 @@ import torch
 
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.layers.core.attention_metadata import stage_h2d_upload
+from vllm_torchtpu.runner.spec_seed_rows import expand_pool_split
+from vllm_torchtpu.spec_decode.utils import fit_rows
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
@@ -60,15 +62,22 @@ def _spec_boundary_pairs_impl(
     read_offsets: torch.Tensor,
     block_size: int,
     width: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """`[num_groups, n]` source and destination state blocks of the boundary
-    copies; the null block where a candidate's accepted tokens stop short of
-    its boundary.
+    split: int,
+    group_sets: tuple[int, ...],
+    bucket_lens: tuple[int, ...],
+) -> tuple[tuple[torch.Tensor, torch.Tensor], ...]:
+    """Pool-block source and destination ids of the boundary copies, one
+    `(src, dst)` per pool-buffer set; the null block where a candidate's
+    accepted tokens stop short of its boundary.
 
     `entries` rows are `(row, boundary, num_scheduled, blocks...)`, with
     `width` block ids per mamba group starting at the boundary's own column.
     `seq_lens` and `read_offsets` hold, per batch row, the sequence length
-    this step and the accepted drafts.
+    this step and the accepted drafts. Each manager block fans out to `split`
+    consecutive pool blocks; `group_sets[g]` is the buffer set of mamba group
+    g, a set's pairs are its groups' in group order, and each set's `(src,
+    dst)` is zero-padded to `bucket_lens[key]` on the `8 * 4^k` copy ladder so
+    `_copy_mamba_state_blocks` hits the precompiled quiescent-pool programs.
     """
     rows = entries[:, 0].long()
     seq_lens = seq_lens.index_select(0, rows)
@@ -89,7 +98,23 @@ def _spec_boundary_pairs_impl(
     dst = blocks[:, :, 0]
     copy = reached & (col >= 0) & (col < width) & (src != 0) & (dst != 0) & (src != dst)
     null = torch.zeros_like(src)
-    return torch.where(copy, src, null), torch.where(copy, dst, null)
+    src = torch.where(copy, src, null)
+    dst = torch.where(copy, dst, null)
+    if split > 1:
+        # A null pair fans out to (j, j) self-copies, which move nothing.
+        src = expand_pool_split(src, split)
+        dst = expand_pool_split(dst, split)
+    group_lists = tuple(
+        [g for g, k in enumerate(group_sets) if k == key]
+        for key in range(max(group_sets) + 1)
+    )
+    return tuple(
+        (
+            fit_rows(torch.cat([src[g] for g in groups]), target_len),
+            fit_rows(torch.cat([dst[g] for g in groups]), target_len),
+        )
+        for groups, target_len in zip(group_lists, bucket_lens)
+    )
 
 
 _spec_boundary_pairs_compiled = tpu_compile(_spec_boundary_pairs_impl)
@@ -101,13 +126,25 @@ def _spec_boundary_pairs(
     read_offsets: torch.Tensor,
     block_size: int,
     width: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    split: int,
+    group_sets: tuple[int, ...],
+    bucket_lens: tuple[int, ...],
+) -> tuple[tuple[torch.Tensor, torch.Tensor], ...]:
     fn = (
         _spec_boundary_pairs_compiled
         if entries.device.type == "tpu"
         else _spec_boundary_pairs_impl
     )
-    return fn(entries, seq_lens, read_offsets, block_size, width)
+    return fn(
+        entries,
+        seq_lens,
+        read_offsets,
+        block_size,
+        width,
+        split,
+        group_sets,
+        bucket_lens,
+    )
 
 
 def enabled(runner: TPUModelRunner) -> bool:
@@ -224,25 +261,32 @@ def copy_states(
     if plan is None:
         return
     assert read_offsets is not None
-    src, dst = _spec_boundary_pairs(
+    # Groups whose layers share the same raw buffers are copied by one program.
+    set_of: dict[tuple[int, ...], int] = {}
+    buffer_sets: list[list[torch.Tensor]] = []
+    group_counts: list[int] = []
+    group_sets: list[int] = []
+    for _, raws in runner._mamba_copy_plan:
+        key = set_of.setdefault(tuple(id(raw) for raw in raws), len(set_of))
+        if key == len(buffer_sets):
+            buffer_sets.append(raws)
+            group_counts.append(0)
+        group_counts[key] += 1
+        group_sets.append(key)
+    rows = int(plan.entries.shape[0])
+    split = runner._pool_block_split
+    bucket_lens = tuple(
+        runner._bucket_len(rows * count * split) for count in group_counts
+    )
+    pairs = _spec_boundary_pairs(
         plan.entries,
         plan.seq_lens,
         read_offsets,
         plan.block_size,
         _blocks_per_group(runner),
+        split,
+        tuple(group_sets),
+        bucket_lens,
     )
-    per_raw: dict[
-        tuple[int, ...],
-        tuple[list[torch.Tensor], list[torch.Tensor], list[torch.Tensor]],
-    ] = {}
-    for g, (_, raws) in enumerate(runner._mamba_copy_plan):
-        src_g, dst_g = runner._expand_pool_split(src[g], dst[g])
-        entry = per_raw.setdefault(tuple(id(raw) for raw in raws), (raws, [], []))
-        entry[1].append(src_g)
-        entry[2].append(dst_g)
-    for raws, srcs, dsts in per_raw.values():
-        runner._copy_mamba_state_blocks(
-            raws,
-            runner._pad_dev_to_bucket(torch.cat(srcs)),
-            runner._pad_dev_to_bucket(torch.cat(dsts)),
-        )
+    for raws, (src, dst) in zip(buffer_sets, pairs):
+        runner._copy_mamba_state_blocks(raws, src, dst)

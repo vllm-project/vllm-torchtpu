@@ -430,6 +430,21 @@ def _rollback_offsets_migrate(
     fn(read_offsets, src_t, dst_t)
 
 
+def _pad_plain_chunk_selected_tokens(
+    selected: torch.Tensor,
+    num_speculative_tokens: int,
+) -> torch.Tensor:
+    """Pad a plain chunk's ``[B]``/``[B, 1]`` selections to ``[B, K+1]`` int32."""
+    padded = torch.full(
+        (selected.shape[0], num_speculative_tokens + 1),
+        INVALID_TOKEN_ID,
+        dtype=torch.int32,
+        device=selected.device,
+    )
+    padded[:, 0] = selected.view(-1).to(torch.int32)
+    return padded
+
+
 def _spec_logprob_row_tokens(
     next_tokens: torch.Tensor,
     bonus_logits_indices: torch.Tensor,
@@ -2798,12 +2813,9 @@ class TPUModelRunner(GPUModelRunner):
         `split` consecutive pool blocks.
         """
         split = self._pool_block_split
-        if split <= 1:
-            return src, dst
-        j = torch.arange(split, dtype=src.dtype, device=src.device)
         return (
-            (src.unsqueeze(1) * split + j).reshape(-1),
-            (dst.unsqueeze(1) * split + j).reshape(-1),
+            spec_seed_rows.expand_pool_split(src, split),
+            spec_seed_rows.expand_pool_split(dst, split),
         )
 
     def _spec_seed_sources(
@@ -6684,16 +6696,14 @@ class TPUModelRunner(GPUModelRunner):
                         ),
                     )
                     assert self.speculative_config is not None
-                    padded = torch.full(
-                        (
-                            selected.shape[0],
-                            self.speculative_config.num_speculative_tokens + 1,
-                        ),
-                        INVALID_TOKEN_ID,
-                        dtype=selected.dtype,
-                        device=selected.device,
+                    # Match RejectionSampler output (int32) for every drafter
+                    # so plain (prefill) chunks in mixed spec steps hit the
+                    # precompiled int32 seed/next-token graphs instead of
+                    # recompiling for int64.
+                    padded = _pad_plain_chunk_selected_tokens(
+                        selected,
+                        self.speculative_config.num_speculative_tokens,
                     )
-                    padded[:, 0] = selected.view(-1)
                     combined_selected_tokens.append(padded)
                     combined_selected_tokens_real_lens.append(num_reqs)
                     next_tokens_per_chunk.append(padded)

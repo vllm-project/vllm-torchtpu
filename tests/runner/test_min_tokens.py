@@ -915,6 +915,34 @@ def test_spec_step_draft_less_chunk_logprobs_come_from_the_unmasked_logits():
     assert seen[-1][0, 3] == 4.0  # its logprobs from the raw ones
 
 
+def test_spec_step_plain_chunk_reaches_propose_as_int32():
+    """Plain chunks in mixed spec steps reach propose_draft_token_ids as int32
+    even when sample_from_logits produces int64."""
+    verify_logits, md = _one_request_verify_md()
+    plain = torch.zeros(1, 8)
+    plain[0, 5] = 4.0
+    runner = _spec_step_runner(None, [verify_logits, plain], [md, None], ["r0", "r1"])
+    runner.speculative_config.method = "eagle3"
+    runner.scheduler_config.async_scheduling = False
+    runner._is_async_drafter = True
+    runner._async_drafter = SimpleNamespace(draft_chunks=None)
+    runner._is_dspark_pd_producer = False
+    seen_chunks: list[torch.Tensor] = []
+
+    def record_propose(**kwargs):
+        seen_chunks.extend(kwargs["next_tokens_per_chunk"])
+        return None
+
+    runner.spec_decode_manager = SimpleNamespace(propose_draft_token_ids=record_propose)
+    run_sample_tokens(runner)
+    assert len(seen_chunks) == 2
+    assert seen_chunks[0].dtype == torch.int32
+    assert seen_chunks[1].dtype == torch.int32
+    assert seen_chunks[1].shape == (1, 4)
+    assert seen_chunks[1][0, 0].item() == 5
+    assert torch.all(seen_chunks[1][0, 1:] == -1)
+
+
 def _verify(
     min_toks,
     grammar=False,
