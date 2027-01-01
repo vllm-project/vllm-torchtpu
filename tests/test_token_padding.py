@@ -625,6 +625,23 @@ def test_get_padding_mask_for_tokens_dp_sp_gathered_matches_dp_major_ep_order(
         token_padding.set_padding_state(None)
 
 
+def test_update_on_device_matches_update():
+    """The device copy writes what the host update writes and reuses one upload
+    per (valid, padded) pair."""
+    host = TokenPaddingState.create(16, "cpu")
+    dev = TokenPaddingState.create(16, "cpu")
+    for valid, padded in [(3, 8), (11, 16), (3, 8), (0, 4)]:
+        host.update(valid, padded)
+        dev.update_on_device(valid, padded)
+        assert torch.equal(dev.local_padding_mask, host.local_padding_mask)
+    assert len(dev._device_masks) == 3
+
+
+def test_mark_padding_on_device_without_state_is_a_noop():
+    token_padding.set_padding_state(None)
+    token_padding.mark_padding_on_device(1, 4)
+
+
 def _count_writes(monkeypatch, state):
     writes = []
     real_copy = state.local_padding_mask.copy_
@@ -658,6 +675,27 @@ def test_update_writes_only_changed_padded_rows(monkeypatch):
         state.get_local_padding_mask(8).tolist()
         == [False] * 3 + [True] * 3 + [False] * 2
     )
+
+
+def test_update_after_update_on_device_does_not_skip_stale_written_cache(monkeypatch):
+    """update_on_device clears _written so a subsequent update with the same
+    padded range still clears the draft mask instead of early-returning."""
+    state = TokenPaddingState.create(128, "cpu")
+    writes = _count_writes(monkeypatch, state)
+
+    state.update(128, 128)
+    assert len(writes) == 1
+    assert not state.get_local_padding_mask(128).any()
+
+    state.update_on_device(64, 128)
+    assert len(writes) == 2
+    assert state._written is None
+    assert not state.get_local_padding_mask(64).any()
+    assert state.get_local_padding_mask(128)[64:].all()
+
+    state.update(128, 128)
+    assert len(writes) == 3
+    assert not state.get_local_padding_mask(128).any()
 
 
 def test_mark_padding_describes_a_draft_forward():

@@ -979,6 +979,31 @@ def test_padding_state_switches_keep_the_shared_mask_values(
         )
 
 
+@pytest.mark.parametrize("preflat", ["0", "1"])
+@pytest.mark.parametrize("reuse", ["0", "1"])
+def test_target_update_after_mark_padding_on_device_restores_mask(
+    monkeypatch, preflat, reuse
+):
+    """Draft mark_padding_on_device -> target update must restore target mask
+    under PREFLAT and TOKEN_PADDING_REUSE instead of mutating cached entries."""
+    set_features(
+        monkeypatch,
+        VLLM_TPU_PREFLAT_FWD_ARGS=preflat == "1",
+        VLLM_TPU_TOKEN_PADDING_REUSE=reuse == "1",
+    )
+    state = SkipUnchangedTokenPaddingState.create(64, "cpu")
+    token_padding.set_padding_state(state)
+    try:
+        state.update(28, 32)
+        assert state.get_local_padding_mask(32).tolist() == [False] * 28 + [True] * 4
+        token_padding.mark_padding_on_device(7, 32)
+        assert state.get_local_padding_mask(32).tolist() == [False] * 7 + [True] * 25
+        state.update(28, 32)
+        assert state.get_local_padding_mask(32).tolist() == [False] * 28 + [True] * 4
+    finally:
+        token_padding.set_padding_state(None)
+
+
 # --- VLLM_TPU_MAMBA_TAIL_FOLD: prefill checkpoint units ------------------------
 
 

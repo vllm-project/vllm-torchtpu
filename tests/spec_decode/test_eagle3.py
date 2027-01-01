@@ -293,10 +293,11 @@ def test_draft_propose_token_gathers_shard_pairs_not_logits(monkeypatch):
 
 
 class _MtpPassthroughDraft(_PassthroughDraft):
-    """An MTP draft over a passthrough head whose step `i` adds `i` to its
-    hidden input, so each step picks other tokens."""
+    """An MTP draft over a passthrough head whose step `i` adds `i` and
+    `positions[:, None]` to its hidden input, so each step and position picks
+    distinct tokens."""
 
-    _dynamic_arg_dims = {"input_ids": 0}
+    _dynamic_arg_dims = {"input_ids": 0, "positions": 0, "hidden_states": 0}
 
     def forward(
         self,
@@ -307,7 +308,7 @@ class _MtpPassthroughDraft(_PassthroughDraft):
         inputs_embeds=None,
         spec_step_idx=0,
     ):
-        return hidden_states + spec_step_idx
+        return hidden_states + spec_step_idx + positions[:, None].to(hidden_states)
 
 
 def test_fused_mtp_loop_gathers_shard_pairs_not_logits(monkeypatch):
@@ -326,7 +327,19 @@ def test_fused_mtp_loop_gathers_shard_pairs_not_logits(monkeypatch):
     proposer.draft_model = draft
     proposer._draft_greedy_owner = draft
     proposer.speculative_config.num_speculative_tokens = K
-    proposer.draft_vllm_config = None
+    proposer.draft_vllm_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(
+            compile_sizes=[2, 4, 8, 16, 64],
+            compile_ranges_endpoints=[64],
+            inductor_compile_config={"pre_grad_custom_pass": object(), "keep": 1},
+        )
+    )
+    proposer.runner = SimpleNamespace(
+        mesh=None,
+        num_tokens_paddings=[2, 4, 8, 16, 64],
+        max_num_reqs=7,
+        _dp_lockstep_enabled=lambda: False,
+    )
     monkeypatch.setattr(e3.envs, "VLLM_TPU_FUSED_DRAFT_LOOP", True)
     monkeypatch.setattr(e3, "set_model_tag", lambda _tag: contextlib.nullcontext())
     monkeypatch.setattr(
@@ -355,26 +368,49 @@ def test_fused_mtp_loop_gathers_shard_pairs_not_logits(monkeypatch):
 
     proposer._build_mtp_fused_loop()
     assert proposer._mtp_fused_loop is not None
+    assert proposer._mtp_fused_loop_config.compilation_config.compile_sizes == [
+        2,
+        4,
+        8,
+    ]
+    assert (
+        proposer._mtp_fused_loop_config.compilation_config.compile_ranges_endpoints
+        == []
+    )
+    assert "pre_grad_custom_pass" not in (
+        proposer._mtp_fused_loop_config.compilation_config.inductor_compile_config
+    )
     start = rank * 19
 
     def check(loop, num_rows):
         gathers.clear()
-        hidden = torch.rand(num_rows, 8)
+        last_hidden = torch.rand(num_rows, 8)
+        hidden = torch.rand(num_rows, 8) + 2.0
+        positions = torch.arange(3, 3 + num_rows, dtype=torch.int64)
+        seq_lens = torch.zeros(num_rows, dtype=torch.int32)
+        base_seq_lens = torch.full((num_rows,), 10, dtype=torch.int32)
+        num_rejected = torch.full((num_rows,), 2, dtype=torch.int32)
         tokens = loop(
-            torch.zeros(num_rows, dtype=torch.int32),
-            torch.zeros(num_rows, dtype=torch.int64),
+            last_hidden,
+            positions,
             hidden,
-            torch.ones(num_rows, dtype=torch.int32),
+            seq_lens,
+            base_seq_lens,
+            num_rejected,
         )
-        expected = []
+        expected = [((last_hidden @ weight[start:].T).argmax(dim=-1) + start).int()]
+        step_h = hidden
+        step_pos = positions
         for step in range(1, K):
-            hidden = hidden + step
-            expected.append(((hidden @ weight[start:].T).argmax(dim=-1) + start).int())
-        assert len(tokens) == K - 1
-        for got, want in zip(tokens, expected, strict=True):
-            assert got.dtype == torch.int32
-            assert torch.equal(got, want)
-        assert gathers == [((num_rows, 2), torch.int32)] * (K - 1)
+            step_pos = step_pos + 1
+            step_h = step_h + step + step_pos[:, None].to(step_h)
+            expected.append(((step_h @ weight[start:].T).argmax(dim=-1) + start).int())
+        assert tokens.shape == (num_rows, K)
+        assert tokens.dtype == torch.int32
+        for col, want in enumerate(expected):
+            assert torch.equal(tokens[:, col], want)
+        assert torch.equal(seq_lens, base_seq_lens + 1 - num_rejected + (K - 2))
+        assert gathers == [((num_rows, 2), torch.int32)] * K
 
     check(proposer._mtp_fused_loop, rows)
     torch._dynamo.reset()
@@ -385,6 +421,34 @@ def test_fused_mtp_loop_gathers_shard_pairs_not_logits(monkeypatch):
     for num_rows in (rows, rows + 2):
         check(compiled, num_rows)
     assert counter.frame_count == 1
+
+
+def test_build_mtp_fused_loop_filters_dynamic_arg_dims(monkeypatch):
+    """build_mtp_fused_loop forwards only _MtpFusedLoop.forward parameters and
+    copies hidden_states's dynamic dim onto last_hidden."""
+    captured: list[dict] = []
+
+    def _fake_compile(*, dynamic_arg_dims):
+        captured.append(dict(dynamic_arg_dims))
+        return lambda cls: cls
+
+    monkeypatch.setattr(mtp_fused_loop, "support_torch_compile", _fake_compile)
+    draft = _MtpPassthroughDraft(_ShardHead(torch.randn(16, 8), 0, 1), 16)
+    loop = mtp_fused_loop.build_mtp_fused_loop(
+        vllm_config=None,
+        prefix="mtp_test",
+        mtp=draft,
+        num_steps=2,
+        greedy_owner=None,
+        dynamic_arg_dims={
+            "input_ids": 0,
+            "positions": -1,
+            "hidden_states": 0,
+            "extra": 0,
+        },
+    )
+    assert isinstance(loop, mtp_fused_loop._MtpFusedLoop)
+    assert captured == [{"positions": -1, "hidden_states": 0, "last_hidden": 0}]
 
 
 def test_fused_mtp_loop_registers_the_greedy_owner_once(monkeypatch):
@@ -406,22 +470,33 @@ def test_fused_mtp_loop_registers_the_greedy_owner_once(monkeypatch):
     modules = loop.named_modules(remove_duplicate=False)
     assert {name.split(".")[0] for name, _ in modules} == {"", "mtp"}
 
-    owners = []
+    seen_inputs: list[tuple[object, torch.Tensor]] = []
 
     def greedy(owner, hidden):
-        owners.append(owner)
+        seen_inputs.append((owner, hidden.clone()))
         return torch.zeros(hidden.shape[0], 1, dtype=torch.int64)
 
     monkeypatch.setattr(mtp_fused_loop, "greedy_tokens", greedy)
     rows = 3
+    last_hidden = torch.rand(rows, 8)
+    hidden = torch.rand(rows, 8) + 5.0
+    positions = torch.tensor([2, 4, 6], dtype=torch.int64)
     tokens = loop(
+        last_hidden,
+        positions,
+        hidden,
         torch.zeros(rows, dtype=torch.int32),
-        torch.zeros(rows, dtype=torch.int64),
-        torch.rand(rows, 8),
-        torch.ones(rows, dtype=torch.int32),
+        torch.full((rows,), 5, dtype=torch.int32),
+        torch.zeros(rows, dtype=torch.int32),
     )
-    assert len(tokens) == len(owners) == 2
-    assert all(owner is draft for owner in owners)
+    assert tokens.shape == (rows, 3)
+    assert len(seen_inputs) == 3
+    assert all(owner is draft for owner, _ in seen_inputs)
+    assert torch.equal(seen_inputs[0][1], last_hidden)
+    step1_h = hidden + 1 + (positions + 1)[:, None].to(hidden)
+    step2_h = step1_h + 2 + (positions + 2)[:, None].to(hidden)
+    assert torch.equal(seen_inputs[1][1], step1_h)
+    assert torch.equal(seen_inputs[2][1], step2_h)
 
 
 @pytest.mark.parametrize("draft_tp", [2, 4])
@@ -3285,41 +3360,75 @@ def test_propose_marks_each_draft_forward_s_real_rows():
 
 
 def test_mtp_fused_loop_marks_its_requests_before_it_runs(monkeypatch):
-    """The fused loop's steps run one row per request: it marks the rows past
-    the requests as padding before the program runs."""
+    """The fused loop's steps run one row per request: propose marks the rows
+    past the requests as padding before _call_mtp_fused_loop runs."""
     from vllm_torchtpu.layers.adapter import token_padding
 
-    proposer, _ = _forward_draft_harness(monkeypatch)
-    seq_lens = torch.zeros(16, dtype=torch.int32)
-    proposer._build_draft_attn_metadata = lambda **_kwargs: {
-        "layer": SimpleNamespace(seq_lens=seq_lens)
-    }
-    log = []
-
-    class _State:
-        def update(self, valid, padded):
-            log.append((valid, padded))
-
-    monkeypatch.setattr(token_padding, "_padding_state", _State())
-
-    def fused_loop(*_args):
-        log.append("loop")
-        return (torch.zeros(16, dtype=torch.int32),)
-
-    proposer._mtp_fused_loop = fused_loop
-    proposer._mtp_fused_loop_warm = True
-    chunk = SimpleNamespace(num_reqs=3, pcp_draft_layout=None)
-    proposer._run_mtp_fused_loop(
-        chunk=chunk,
-        input_ids=torch.zeros(16, dtype=torch.int32),
-        positions=torch.zeros(16, dtype=torch.int32),
-        hidden_states=torch.zeros((16, 2)),
-        num_rejected_np=None,
-        num_rejected_dev=None,
-        loop_query_start_loc=None,
-        loop_request_distribution=None,
+    device = torch.device("cpu")
+    proposer = make_proposer(draft_tp=1, method="mtp")
+    proposer.speculative_config.num_speculative_tokens = 2
+    proposer.runner = SimpleNamespace(
+        input_batch=SimpleNamespace(num_reqs=3, req_ids=["r0", "r1", "r2"]),
+        device=device,
+        requests={},
+        num_tokens_paddings=[2, 4, 8],
+        max_num_reqs=4,
+        uses_mrope=False,
+        num_reqs_max_model_len=4,
+        num_reqs_most_model_len=None,
+        _dp_lockstep_enabled=lambda: False,
     )
-    assert log == [(3, 16), "loop"]
+    proposer.draft_model = SimpleNamespace(
+        model=SimpleNamespace(use_aux_hidden_state=False)
+    )
+    proposer._mtp_fused_loop = object()
+    chunk = _make_chunk(
+        input_ids=torch.zeros(3, dtype=torch.int32, device=device),
+        position_ids=torch.zeros(3, dtype=torch.int32, device=device),
+        query_start_loc_np=np.array([0, 1, 2, 3], dtype=np.int32),
+        start_index=0,
+        num_reqs=3,
+        hidden=1,
+        device=device,
+        hidden_states=torch.zeros((3, 1), device=device),
+        attn_ctx=SimpleNamespace(use_max_model_len=True),
+    )
+    proposer.draft_chunks = [chunk]
+    proposer._prepare_draft_inputs = lambda *_a, **_k: (
+        torch.zeros(3, dtype=torch.int32, device=device),
+        torch.zeros(3, dtype=torch.int32, device=device),
+        torch.tensor([0, 1, 2, 2], dtype=torch.int64, device=device),
+        np.zeros(3, dtype=np.int32),
+    )
+    proposer._loop_bucket = lambda _n: 4
+    proposer._forward_draft = lambda **_k: (
+        torch.zeros((4, 1), device=device),
+        torch.zeros((4, 1), device=device),
+    )
+    proposer._draft_gather_rows = lambda h, p, lh, _gi: (h[:4], p[:4], lh[:4])
+    proposer._fused_loop_metadata = lambda *_a, **_k: SimpleNamespace(attn_metadata={})
+    log = []
+    monkeypatch.setattr(
+        "vllm_torchtpu.spec_decode.eagle3.stage_h2d_upload", lambda _r, t: t
+    )
+    monkeypatch.setattr(
+        token_padding,
+        "mark_padding_on_device",
+        lambda valid, padded: log.append((valid, padded)),
+    )
+
+    def fake_fused_loop(*_args):
+        log.append("loop")
+        return torch.zeros((4, 2), dtype=torch.int32, device=device)
+
+    proposer._call_mtp_fused_loop = fake_fused_loop
+    proposer.propose(
+        sampled_token_ids=[[1], [2], [3]],
+        discard_sampled_tokens_req_indices=[],
+        num_rejected_tokens_np=None,
+        scheduler_output=SimpleNamespace(num_scheduled_tokens={}),
+    )
+    assert log == [(3, 4), "loop"]
 
 
 def test_forward_draft_without_index_share_runs_the_draft_at_every_step(monkeypatch):
@@ -3880,6 +3989,44 @@ def test_chunk_loop_inputs(use_max_model_len, rejected):
         assert inputs.rejected_dev.tolist() == [1, 0, 2] + [0] * (knr - 3)
 
 
+def _fused_loop_metadata_non_blocking_scenario(mp):
+    import dataclasses as _dc
+
+    del mp
+    proposer = make_proposer(draft_tp=1, method="mtp")
+    proposer.runner = SimpleNamespace(
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
+        device=torch.device("cpu"),
+        num_reqs_max_model_len=4,
+        num_reqs_most_model_len=None,
+    )
+    base_seq_lens = torch.tensor([5, 6, 0, 0], dtype=torch.int32)
+    qsl = torch.tensor([0, 1, 2, 2, 2], dtype=torch.int32)
+    req_dist = torch.tensor([2, 2, 2], dtype=torch.int32)
+
+    @_dc.dataclass
+    class _Md:
+        seq_lens: torch.Tensor
+        query_start_loc: torch.Tensor
+        request_distribution: torch.Tensor
+
+    proposer._target_draft_attn_metadata = lambda _chunk: {
+        "layer0": _Md(
+            seq_lens=base_seq_lens,
+            query_start_loc=qsl,
+            request_distribution=req_dist,
+        )
+    }
+    chunk = SimpleNamespace(
+        num_reqs=2,
+        attn_ctx=SimpleNamespace(use_max_model_len=True, seq_lens=base_seq_lens),
+    )
+    md = proposer._fused_loop_metadata(chunk, None, None, qsl, req_dist)
+    assert md is not None
+    assert md.num_rejected.tolist() == [0, 0, 0, 0]
+
+
 @pytest.mark.parametrize(
     "scenario",
     [
@@ -3892,8 +4039,16 @@ def test_chunk_loop_inputs(use_max_model_len, rejected):
             "next_tokens_device"
         ),
         lambda mp: test_run_dp_dummy_draft_sharded_replays_propose_trace(mp),
+        _fused_loop_metadata_non_blocking_scenario,
     ],
-    ids=["loop", "loop_metadata", "device_seed", "async_seed", "dp_dummy"],
+    ids=[
+        "loop",
+        "loop_metadata",
+        "device_seed",
+        "async_seed",
+        "dp_dummy",
+        "fused_loop_metadata_none",
+    ],
 )
 def test_draft_inputs_reach_device_without_blocking(scenario, monkeypatch, h2d_copies):
     """The drafter moves its per-step host-built inputs to the device through
@@ -3919,6 +4074,492 @@ def test_max_loop_bucket_clamps_to_largest_token_padding():
     proposer.runner.num_tokens_paddings = [512]
     proposer.runner.max_num_reqs = 1024
     assert proposer._max_loop_bucket() == 512
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["diff_shapes", "same_shapes", "pcp", "kv_shared"],
+)
+def test_propose_marks_loop_padding_once_per_chunk_shape(monkeypatch, case):
+    """Loop steps mark MoE padding on device before the first loop forward of
+    each distinct chunk shape, re-mark on shape switch in step-major order,
+    mark (p, p) for PCP draft layouts, and skip marking for KV-sharing."""
+    from vllm_torchtpu.layers.adapter import token_padding
+
+    device = torch.device("cpu")
+    K = 3
+    proposer = make_proposer(draft_tp=1, method="mtp")
+    proposer.speculative_config.num_speculative_tokens = K
+    proposer._draft_kv_shared = case == "kv_shared"
+    proposer.runner = SimpleNamespace(
+        input_batch=SimpleNamespace(
+            num_reqs=3 if case in ("pcp", "kv_shared") else 5,
+            req_ids=["r0", "r1", "r2", "r3", "r4"],
+        ),
+        device=device,
+        requests={},
+        num_tokens_paddings=[2, 4, 8],
+        max_num_reqs=8,
+        uses_mrope=False,
+        num_reqs_max_model_len=8,
+        num_reqs_most_model_len=None,
+        _dp_lockstep_enabled=lambda: False,
+    )
+    proposer.draft_model = SimpleNamespace(
+        model=SimpleNamespace(use_aux_hidden_state=False)
+    )
+
+    def _chunk(n: int, start: int, *, pcp: bool = False):
+        c = _make_chunk(
+            input_ids=torch.zeros(n, dtype=torch.int32, device=device),
+            position_ids=torch.zeros(n, dtype=torch.int32, device=device),
+            query_start_loc_np=np.arange(n + 1, dtype=np.int32),
+            start_index=start,
+            num_reqs=n,
+            hidden=1,
+            device=device,
+            hidden_states=torch.zeros((n, 1), device=device),
+            attn_ctx=SimpleNamespace(use_max_model_len=True),
+        )
+        if pcp:
+            c.pcp_draft_layout = SimpleNamespace(
+                aggregate_request_aligned_tensor=lambda t, _m: t
+            )
+        return c
+
+    if case == "diff_shapes":
+        proposer.draft_chunks = [_chunk(3, 0), _chunk(2, 3)]
+        sampled = [[1], [2], [3], [4], [5]]
+    elif case == "same_shapes":
+        proposer.draft_chunks = [_chunk(2, 0), _chunk(2, 2)]
+        sampled = [[1], [2], [3], [4]]
+        proposer.runner.input_batch.num_reqs = 4
+    else:
+        proposer.draft_chunks = [_chunk(3, 0, pcp=(case == "pcp"))]
+        sampled = [[1], [2], [3]]
+
+    def _prep(chunk, *_a, **_k):
+        n = chunk.num_reqs
+        return (
+            torch.zeros(n, dtype=torch.int32, device=device),
+            torch.zeros(n, dtype=torch.int32, device=device),
+            torch.arange(n + 1, dtype=torch.int64, device=device).clamp_max(n - 1),
+            np.zeros(n, dtype=np.int32),
+        )
+
+    proposer._prepare_draft_inputs = _prep
+    proposer._loop_bucket = lambda _n: 4
+    events = []
+    monkeypatch.setattr(
+        "vllm_torchtpu.spec_decode.eagle3.stage_h2d_upload",
+        lambda _runner, tensor: tensor,
+    )
+    monkeypatch.setattr(
+        token_padding,
+        "mark_padding_on_device",
+        lambda valid, padded: events.append(("mark", valid, padded)),
+    )
+
+    def fake_forward(*, step_idx, **_k):
+        events.append(("forward", step_idx))
+        return (torch.zeros((4, 1), device=device), torch.zeros((4, 1), device=device))
+
+    proposer._forward_draft = fake_forward
+    proposer._draft_gather_rows = lambda h, p, lh, _gi: (h[:4], p[:4], lh[:4])
+    proposer._draft_propose_token = lambda _lh: torch.zeros(
+        4, dtype=torch.int32, device=device
+    )
+
+    proposer.propose(
+        sampled_token_ids=sampled,
+        discard_sampled_tokens_req_indices=[],
+        num_rejected_tokens_np=None,
+        scheduler_output=SimpleNamespace(num_scheduled_tokens={}),
+    )
+
+    expected = {
+        "diff_shapes": [
+            ("forward", 0),
+            ("forward", 0),
+            ("mark", 3, 4),
+            ("forward", 1),
+            ("mark", 2, 4),
+            ("forward", 1),
+            ("mark", 3, 4),
+            ("forward", 2),
+            ("mark", 2, 4),
+            ("forward", 2),
+        ],
+        "same_shapes": [
+            ("forward", 0),
+            ("forward", 0),
+            ("mark", 2, 4),
+            ("forward", 1),
+            ("forward", 1),
+            ("forward", 2),
+            ("forward", 2),
+        ],
+        "pcp": [
+            ("forward", 0),
+            ("mark", 4, 4),
+            ("forward", 1),
+            ("forward", 2),
+        ],
+        "kv_shared": [
+            ("forward", 0),
+            ("forward", 1),
+            ("forward", 2),
+        ],
+    }[case]
+    assert events == expected
+
+
+def test_fused_loop_metadata_reuses_seq_lens_buffer_for_target_md():
+    """With target metadata available, _fused_loop_metadata reuses one seq_lens
+    buffer per (shape, dtype) instead of allocating each step."""
+    proposer = make_proposer(draft_tp=1, method="mtp")
+    proposer.runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        num_reqs_max_model_len=4,
+        num_reqs_most_model_len=None,
+    )
+    base_seq_lens = torch.tensor([5, 6, 0, 0], dtype=torch.int32)
+    qsl = torch.tensor([0, 1, 2, 2, 2], dtype=torch.int32)
+    req_dist = torch.tensor([2, 2, 2], dtype=torch.int32)
+    rejected = torch.tensor([1, 0, 0, 0], dtype=torch.int32)
+    import dataclasses as _dc
+
+    @_dc.dataclass
+    class _Md:
+        seq_lens: torch.Tensor
+        query_start_loc: torch.Tensor
+        request_distribution: torch.Tensor
+
+    target_md = {
+        "layer0": _Md(
+            seq_lens=base_seq_lens, query_start_loc=qsl, request_distribution=req_dist
+        )
+    }
+    proposer._target_draft_attn_metadata = lambda _chunk: target_md
+    chunk = SimpleNamespace(
+        num_reqs=2,
+        attn_ctx=SimpleNamespace(use_max_model_len=True, seq_lens=base_seq_lens),
+    )
+    md1 = proposer._fused_loop_metadata(chunk, None, rejected, qsl, req_dist)
+    md2 = proposer._fused_loop_metadata(chunk, None, rejected, qsl, req_dist)
+    assert md1 is not None and md2 is not None
+    assert md1.seq_lens is md2.seq_lens
+    assert md1.seq_lens is not base_seq_lens
+    assert md1.base_seq_lens is base_seq_lens
+    assert md1.num_rejected is rejected
+
+
+def test_propose_passes_step0_carries_to_fused_loop(monkeypatch):
+    """propose forwards step 0's un-incremented positions carry and distinct
+    last_hidden / hidden carries to _call_mtp_fused_loop, skipping step 0's
+    separate lm-head."""
+    from vllm_torchtpu.layers.adapter import token_padding
+
+    device = torch.device("cpu")
+    K = 3
+    proposer = make_proposer(draft_tp=1, method="mtp")
+    proposer.speculative_config.num_speculative_tokens = K
+    proposer.runner = SimpleNamespace(
+        input_batch=SimpleNamespace(num_reqs=3, req_ids=["r0", "r1", "r2"]),
+        device=device,
+        requests={},
+        num_tokens_paddings=[2, 4, 8],
+        max_num_reqs=4,
+        uses_mrope=False,
+        num_reqs_max_model_len=4,
+        num_reqs_most_model_len=None,
+        _dp_lockstep_enabled=lambda: False,
+        _mtp_prefill_only=False,
+        pcp_manager=None,
+        most_model_len=None,
+    )
+    monkeypatch.setattr(
+        "vllm_torchtpu.spec_decode.eagle3.stage_h2d_upload", lambda _r, t: t
+    )
+    marks = []
+    monkeypatch.setattr(
+        token_padding, "mark_padding_on_device", lambda v, p: marks.append((v, p))
+    )
+    proposer.draft_model = SimpleNamespace(
+        model=SimpleNamespace(use_aux_hidden_state=False)
+    )
+    proposer._mtp_fused_loop = object()
+    chunk = _make_chunk(
+        input_ids=torch.zeros(3, dtype=torch.int32, device=device),
+        position_ids=torch.tensor([10, 20, 30], dtype=torch.int32, device=device),
+        query_start_loc_np=np.array([0, 1, 2, 3], dtype=np.int32),
+        start_index=0,
+        num_reqs=3,
+        hidden=1,
+        device=device,
+        hidden_states=torch.zeros((3, 1), device=device),
+        attn_ctx=SimpleNamespace(use_max_model_len=True),
+    )
+    proposer.draft_chunks = [chunk]
+    step0_pos = torch.tensor([10, 20, 30, 0], dtype=torch.int32, device=device)
+    step0_lh = torch.tensor([[1.0], [2.0], [3.0], [4.0]], device=device)
+    step0_h = torch.tensor([[10.0], [20.0], [30.0], [40.0]], device=device)
+    proposer._prepare_draft_inputs = lambda *_a, **_k: (
+        torch.zeros(3, dtype=torch.int32, device=device),
+        step0_pos[:3],
+        torch.tensor([0, 1, 2, 2], dtype=torch.int64, device=device),
+        np.zeros(3, dtype=np.int32),
+    )
+    proposer._loop_bucket = lambda _n: 4
+    proposer._forward_draft = lambda **_k: (step0_lh, step0_h)
+    proposer._draft_gather_rows = lambda _h, _p, _lh, _gi: (
+        step0_h,
+        step0_pos,
+        step0_lh,
+    )
+    proposer._draft_propose_token = lambda _lh: pytest.fail(
+        "step-0 lm-head must be folded into the fused loop"
+    )
+    fake_md = SimpleNamespace(attn_metadata={})
+    proposer._fused_loop_metadata = lambda *_a, **_k: fake_md
+    expected = torch.arange(12, dtype=torch.int32, device=device).reshape(4, K)
+    recorded = []
+
+    def _record_call(md, lh, pos, h):
+        recorded.append((md, lh, pos, h))
+        return expected
+
+    proposer._call_mtp_fused_loop = _record_call
+
+    out = proposer.propose(
+        sampled_token_ids=[[1], [2], [3]],
+        discard_sampled_tokens_req_indices=[],
+        num_rejected_tokens_np=None,
+        scheduler_output=SimpleNamespace(num_scheduled_tokens={}),
+        return_device=True,
+    )
+    assert marks == [(3, 4)]
+    assert len(recorded) == 1
+    got_md, got_lh, got_pos, got_h = recorded[0]
+    assert got_md is fake_md
+    assert got_lh is step0_lh
+    assert torch.equal(got_pos, step0_pos)
+    assert got_h is step0_h
+    assert isinstance(out, torch.Tensor)
+    assert torch.equal(out, expected[:3])
+
+
+def test_call_mtp_fused_loop_warms_once_then_calls_once(monkeypatch):
+    """_call_mtp_fused_loop runs the compiled loop twice when cold (without
+    restoring seq_lens) and once when already warm."""
+    import vllm_torchtpu.spec_decode.eagle3 as e3
+
+    proposer = make_proposer(draft_tp=1, method="mtp")
+    proposer.draft_vllm_config = object()
+    proposer._mtp_fused_loop_config = object()
+    proposer._draft_moe_ctx = lambda: contextlib.nullcontext()
+    proposer.runner = SimpleNamespace(
+        mesh=object(), _dp_num_tokens_across_dp=lambda n: n
+    )
+    monkeypatch.setattr(e3, "set_model_tag", lambda _tag: contextlib.nullcontext())
+    monkeypatch.setattr(
+        e3, "set_forward_context", lambda *_a, **_k: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        e3, "set_vllm_model_wrapper_context", lambda **_k: contextlib.nullcontext()
+    )
+    calls = []
+    seq_lens = torch.tensor([3, 5], dtype=torch.int32)
+
+    def _fake_loop(lh, pos, h, sl, base_sl, num_rej):
+        sl.add_(1)
+        calls.append((lh, pos, h, sl.tolist(), base_sl, num_rej))
+        return torch.zeros((2, 3), dtype=torch.int32)
+
+    proposer._mtp_fused_loop = _fake_loop
+    proposer._mtp_fused_loop_warm = False
+    md = e3._FusedLoopMetadata(
+        attn_metadata={},
+        seq_lens=seq_lens,
+        base_seq_lens=torch.tensor([2, 4], dtype=torch.int32),
+        num_rejected=torch.zeros(2, dtype=torch.int32),
+    )
+    lh = torch.zeros((2, 4))
+    pos = torch.tensor([5, 6], dtype=torch.int32)
+    h = torch.ones((2, 4))
+
+    proposer._call_mtp_fused_loop(md, lh, pos, h)
+    assert proposer._mtp_fused_loop_warm is True
+    assert len(calls) == 2
+    assert calls[0][3] == [4, 6]
+    assert calls[1][3] == [5, 7]
+
+    calls.clear()
+    proposer._call_mtp_fused_loop(md, lh, pos, h)
+    assert len(calls) == 1
+    assert calls[0][3] == [6, 8]
+
+
+def test_precompile_mtp_forward_warms_compile_sizes_and_skips(monkeypatch):
+    """_precompile_mtp_forward warms step 0 across sorted compile sizes and
+    skips IndexShare, prefill-only, and PCP runs."""
+    proposer = make_proposer(draft_tp=1, method="mtp")
+    proposer.draft_model = object()
+    proposer.draft_vllm_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(compile_sizes=[16, 8])
+    )
+    proposer._mtp_loop_model = None
+    proposer.runner = SimpleNamespace(
+        _mtp_prefill_only=False,
+        pcp_manager=None,
+        _precompile_timed=lambda _n: contextlib.nullcontext(),
+    )
+    proposer._build_dp_dummy_draft = lambda n: SimpleNamespace(
+        chunk=object(),
+        input_ids=torch.zeros(n, dtype=torch.int32),
+        positions=torch.zeros(n, dtype=torch.int32),
+        target_hidden_states=torch.zeros((n, 4)),
+    )
+    seen = []
+    proposer._forward_draft = lambda **kw: (
+        seen.append((kw["step_idx"], kw["num_tokens_padded"], kw["num_valid_tokens"]))
+        or (torch.zeros(1), torch.zeros(1))
+    )
+    monkeypatch.setattr(
+        "vllm_torchtpu.spec_decode.eagle3.synchronize_tensors", lambda _x: None
+    )
+    monkeypatch.setattr(
+        "vllm_torchtpu.compilation.shape_variants.warmup_pass",
+        lambda _mod, _cfg, sizes, run_bucket: [run_bucket(s) for s in sizes],
+    )
+    proposer._precompile_mtp_forward()
+    assert seen == [(0, 8, 0), (0, 16, 0)]
+
+    for attr, target, val in [
+        ("_mtp_loop_model", proposer, object()),
+        ("_mtp_prefill_only", proposer.runner, True),
+        ("pcp_manager", proposer.runner, object()),
+    ]:
+        seen.clear()
+        orig = getattr(target, attr)
+        setattr(target, attr, val)
+        try:
+            proposer._precompile_mtp_forward()
+        finally:
+            setattr(target, attr, orig)
+        assert seen == []
+
+
+def test_precompile_mtp_fused_loop_uses_distinct_hidden_inputs(monkeypatch):
+    """_precompile_mtp_fused_loop runs warmup_pass over loop buckets with
+    distinct last_hidden and hidden tensors."""
+    proposer = make_proposer(draft_tp=1, method="mtp")
+    proposer._mtp_fused_loop = object()
+    proposer._mtp_fused_loop_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(compile_sizes=[16, 8])
+    )
+    proposer.runner = SimpleNamespace(
+        _mtp_prefill_only=False,
+        pcp_manager=None,
+        _dp_lockstep_enabled=lambda: False,
+        uses_mrope=False,
+        _hidden_states_dtype=torch.bfloat16,
+        device=torch.device("cpu"),
+        _precompile_timed=lambda _name: contextlib.nullcontext(),
+    )
+    proposer._draft_hidden_size = lambda: 4
+    proposer._draft_target_hidden_size = lambda: 8
+    proposer._build_dp_dummy_draft = lambda n: SimpleNamespace(
+        chunk=object(),
+        loop_query_start_loc=torch.zeros(n + 1, dtype=torch.int32),
+        loop_request_distribution=torch.zeros(3, dtype=torch.int32),
+    )
+    proposer._fused_loop_metadata = lambda *_a, **_k: object()
+    seen = []
+    proposer._call_mtp_fused_loop = lambda _md, lh, pos, h: (
+        seen.append((lh.shape, pos.shape[0], h.shape, lh is not h)) or torch.zeros(1)
+    )
+    monkeypatch.setattr(
+        "vllm_torchtpu.spec_decode.eagle3.synchronize_tensors", lambda _x: None
+    )
+    monkeypatch.setattr(
+        "vllm_torchtpu.compilation.shape_variants.warmup_pass",
+        lambda _mod, _cfg, sizes, run_bucket: [run_bucket(s) for s in sizes],
+    )
+    proposer._precompile_mtp_fused_loop()
+    assert proposer._mtp_fused_loop_warm is True
+    assert seen == [
+        ((8, 4), 8, (8, 8), True),
+        ((16, 4), 16, (16, 8), True),
+    ]
+
+    # EP-DP lockstep skips both _precompile_mtp_fused_loop and _build_mtp_fused_loop.
+    seen.clear()
+    proposer._mtp_fused_loop_warm = False
+    proposer.runner._dp_lockstep_enabled = lambda: True
+    proposer._precompile_mtp_fused_loop()
+    assert seen == []
+    assert proposer._mtp_fused_loop_warm is False
+
+    import vllm_torchtpu.spec_decode.eagle3 as e3
+
+    monkeypatch.setattr(e3.envs, "VLLM_TPU_FUSED_DRAFT_LOOP", True)
+    proposer.speculative_config.num_speculative_tokens = 3
+    proposer._share_mtp_indices = False
+    proposer.draft_model = SimpleNamespace(_dynamic_arg_dims={"hidden_states": 0})
+    proposer._mtp_fused_loop = None
+    proposer._build_mtp_fused_loop()
+    assert proposer._mtp_fused_loop is None
+
+
+@pytest.mark.parametrize(
+    ("draft_model", "expected_target_width"),
+    [
+        (
+            SimpleNamespace(
+                config=SimpleNamespace(hidden_size=4),
+                target_hidden_size=12,
+            ),
+            12,
+        ),
+        (
+            SimpleNamespace(
+                config=SimpleNamespace(hidden_size=4, hc_count=4),
+                hc_count=4,
+            ),
+            16,
+        ),
+        (
+            SimpleNamespace(config=SimpleNamespace(hidden_size=4)),
+            4,
+        ),
+    ],
+    ids=["explicit_target_hidden_size", "qwen4_hc_count", "single_stream_fallback"],
+)
+def test_draft_target_hidden_size_and_dp_dummy_width(
+    monkeypatch, draft_model, expected_target_width
+):
+    """Multi-stream drafts resolve target width via target_hidden_size or
+    hc_count * hidden_size; single-stream drafts fall back to _draft_hidden_size()."""
+    proposer = make_proposer(draft_tp=1, method="mtp")
+    proposer.draft_model = draft_model
+    assert proposer._draft_hidden_size() == 4
+    assert proposer._draft_target_hidden_size() == expected_target_width
+    proposer.runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        num_reqs_max_model_len=4,
+        uses_mrope=False,
+        _hidden_states_dtype=torch.bfloat16,
+        pcp_manager=None,
+    )
+    monkeypatch.setattr(
+        "vllm_torchtpu.spec_decode.eagle3.stage_h2d_upload", lambda _r, t: t
+    )
+    proposer._loop_bucket = lambda _n: 8
+    dummy = proposer._build_dp_dummy_draft(bucket=8)
+    assert dummy.target_hidden_states.shape == (8, expected_target_width)
+    assert dummy.loop_hidden.shape == (8, expected_target_width)
+    assert dummy.first_pass_carry.shape == (8, 4)
 
 
 def test_prepare_draft_inputs_async_plain_chunk_uses_int32_num_draft(monkeypatch):
@@ -4078,3 +4719,51 @@ def test_precompile_async_seed_rows_covers_reachable_shapes(monkeypatch, dp_lock
     else:
         expected = expected_base
     assert seen == expected
+
+
+def test_forward_draft_skips_mark_draft_padding_when_keep_padding_mask(monkeypatch):
+    """Loop steps using mark_padding_on_device skip host _mark_draft_padding."""
+    proposer, _ = _forward_draft_harness(monkeypatch)
+    marks: list[tuple[int, int]] = []
+    proposer._mark_draft_padding = lambda _chunk, num_tokens, num_valid: marks.append(
+        (num_tokens, num_valid)
+    )
+    run_calls: list[int] = []
+
+    def _recording_run(**kwargs):
+        run_calls.append(kwargs["step_idx"])
+        return torch.zeros((8, 2)), torch.zeros((8, 2))
+
+    proposer._run_draft_model = _recording_run
+    chunk = SimpleNamespace(num_reqs=2, pcp_draft_layout=None)
+    input_ids = torch.zeros(8, dtype=torch.int32)
+    positions = torch.zeros(8, dtype=torch.int32)
+    hidden = torch.zeros((8, 2))
+
+    proposer._forward_draft(
+        chunk=chunk,
+        input_ids=input_ids,
+        positions=positions,
+        target_hidden_states=hidden,
+        step_idx=1,
+        seq_lens_delta=0,
+        num_rejected_np=None,
+        num_valid_tokens=2,
+        keep_padding_mask=True,
+    )
+    assert marks == []
+    assert run_calls == [1]
+
+    proposer._forward_draft(
+        chunk=chunk,
+        input_ids=input_ids,
+        positions=positions,
+        target_hidden_states=hidden,
+        step_idx=1,
+        seq_lens_delta=0,
+        num_rejected_np=None,
+        num_valid_tokens=2,
+        keep_padding_mask=False,
+    )
+    assert marks == [(8, 2)]
+    assert run_calls == [1, 1]

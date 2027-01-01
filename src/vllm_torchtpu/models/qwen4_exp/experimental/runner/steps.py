@@ -153,6 +153,24 @@ class SkipUnchangedTokenPaddingState(TokenPaddingState):
         if "_preflat_base" in self.__dict__:
             self._preflat_base_key = key
 
+    def update_on_device(
+        self, local_valid_tokens: int, local_padded_tokens: int
+    ) -> None:
+        """`update_from_device` backed by `TokenPaddingState._device_masks` so
+        REUSE and PREFLAT bookkeeping stay accurate across draft/target updates."""
+        key = (local_valid_tokens, local_padded_tokens)
+
+        def _device_mask() -> torch.Tensor:
+            cached = self._device_masks.get(key)
+            if cached is None:
+                base = self.__dict__.get("_preflat_base", self.local_padding_mask)
+                mask = torch.zeros(base.shape[0], dtype=torch.bool)
+                mask[local_valid_tokens:local_padded_tokens] = True
+                cached = self._device_masks[key] = mask.to(base.device)
+            return cached
+
+        self.update_from_device(local_valid_tokens, local_padded_tokens, _device_mask)
+
     def _preflat_swap(self, key: tuple[int, int]) -> bool:
         """VLLM_TPU_PREFLAT_FWD_ARGS: point the mask at an owned device buffer
         built once for `key` (same shape, dtype and values as a write of
