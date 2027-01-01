@@ -75,14 +75,15 @@ from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.distributed.ep_mesh import EP_AXIS_NAME, build_ep_mesh, ep_mesh_index
 from vllm_torchtpu.distributed.row_chunked_all_reduce import row_chunks
 from vllm_torchtpu.kernels.experimental.fused_moe_decode import (
-    fused_moe_decode as _kernel_body,
-)
-from vllm_torchtpu.kernels.experimental.fused_moe_decode import (
+    ROUTED_MAX_ROWS,
     fused_moe_decode_routed,
     plan_weight_ring,
     replica_holder_block,
     replica_source_block,
     vmem_bytes,
+)
+from vllm_torchtpu.kernels.experimental.fused_moe_decode import (
+    fused_moe_decode as _kernel_body,
 )
 from vllm_torchtpu.kernels.megablox.gmm_v2 import SILU_AND_MUL_CLAMP_LIMIT
 from vllm_torchtpu.layers.adapter import moe_routing, token_padding
@@ -135,9 +136,9 @@ _ROUTE_BIAS_BUFFER = "_fmd_bias"
 # token-padding mask, which describes the target's rows (a drafter's forward
 # has its own).
 _PADDING_ATTR = "_fused_moe_decode_reads_padding"
-# Rows the in-kernel router takes (tokens on lanes); larger steps up to the
-# token cap route in XLA.
-_ROUTE_IN_KERNEL_MAX_ROWS = 128
+# Rows the in-kernel router takes; larger steps up to the token cap route in
+# XLA.
+_ROUTE_IN_KERNEL_MAX_ROWS = ROUTED_MAX_ROWS
 
 # One exported program per distinct closure; the mesh never enters a traced
 # frame (ops are built at arming time and only looked up in forward).

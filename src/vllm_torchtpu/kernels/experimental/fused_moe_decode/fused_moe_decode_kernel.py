@@ -278,6 +278,10 @@ def _replica_kernel(
 _ROUTE_NEG = -3.0e38
 
 
+# Rows the in-kernel router takes: it picks the routes 128 tokens at a time.
+ROUTED_MAX_ROWS = 256
+
+
 def _top_k_routes(choice, scores, topk):
     """The routes of moe_routing.select_experts' noaux top-k: per token the
     topk experts with the largest `choice` (ties to the lowest id, a NaN or
@@ -400,24 +404,34 @@ def _routed_kernel(
     def prologue():
         for copy in copies[:3]:
             copy.wait()
-        ids, weights = _top_k_routes(choice_ref[...], scores_ref[...], topk)
-        if renormalize:
-            total = weights[0]
-            for w in weights[1:]:
-                total = total + w
-            total = jnp.maximum(total, 1e-20)
-            weights = [w / total for w in weights]
-        if route_scale != 1.0:
-            weights = [w * f32(route_scale) for w in weights]
-        valid = lax.broadcasted_iota(i32, (1, 128), 1) < tokens
-        weights = [
-            jnp.where(valid, w.astype(x_ref.dtype).astype(f32), 0.0) for w in weights
+        # Up to 128 tokens on the lanes at a time: one pass per 128 rows.
+        id_blocks, w_blocks = [], []
+        for r0 in range(0, m, 128):
+            rows = min(128, m - r0)
+            ids, weights = _top_k_routes(
+                choice_ref[pl.ds(r0, rows), :], scores_ref[pl.ds(r0, rows), :], topk
+            )
+            if renormalize:
+                total = weights[0]
+                for w in weights[1:]:
+                    total = total + w
+                total = jnp.maximum(total, 1e-20)
+                weights = [w / total for w in weights]
+            if route_scale != 1.0:
+                weights = [w * f32(route_scale) for w in weights]
+            valid = lax.broadcasted_iota(i32, (1, 128), 1) < tokens - r0
+            weights = [
+                jnp.where(valid, w.astype(x_ref.dtype).astype(f32), 0.0)
+                for w in weights
+            ]
+            if routed_scale != 1.0:
+                weights = [w * f32(routed_scale) for w in weights]
+            id_blocks.append(_sublane_columns([i.astype(f32) for i in ids], rows))
+            w_blocks.append(_sublane_columns(weights, rows))
+        id_cols = [
+            jnp.concatenate([b[k] for b in id_blocks]).astype(i32) for k in range(topk)
         ]
-        if routed_scale != 1.0:
-            weights = [w * f32(routed_scale) for w in weights]
-        id_cols = _sublane_columns([i.astype(f32) for i in ids], m)
-        id_cols = [c.astype(i32) for c in id_cols]
-        w_cols = _sublane_columns(weights, m)
+        w_cols = [jnp.concatenate([b[k] for b in w_blocks]) for k in range(topk)]
 
         block = rank_ref[1]
         lanes = lax.broadcasted_iota(i32, (1, coeff_ref.shape[1]), 1)
@@ -1557,8 +1571,10 @@ def fused_moe_decode_routed(
     choice = scores if score_bias is None else scores + score_bias.astype(jnp.float32)
     pad = (-tokens) % 16
     m = tokens + pad
-    if m > 128:
-        raise ValueError(f"in-kernel routing takes at most 128 rows; got {m}")
+    if m > ROUTED_MAX_ROWS:
+        raise ValueError(
+            f"in-kernel routing takes at most {ROUTED_MAX_ROWS} rows; got {m}"
+        )
     if pad:
         hidden = jnp.pad(hidden, ((0, pad), (0, 0)))
         choice = jnp.pad(choice, ((0, pad), (0, 0)))

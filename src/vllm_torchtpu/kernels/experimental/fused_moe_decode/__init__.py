@@ -14,6 +14,7 @@
 """Fused MoE decode kernel (routed + shared experts + all-reduce in one call)."""
 
 from .fused_moe_decode_kernel import (
+    ROUTED_MAX_ROWS,
     fused_moe_decode,
     fused_moe_decode_routed,
     plan_weight_ring,
@@ -23,6 +24,7 @@ from .fused_moe_decode_kernel import (
 )
 
 __all__ = [
+    "ROUTED_MAX_ROWS",
     "fused_moe_decode",
     "fused_moe_decode_routed",
     "plan_weight_ring",

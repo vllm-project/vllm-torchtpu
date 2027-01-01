@@ -60,8 +60,8 @@ scoring function's output over every global expert) and the noaux correction
 bias `[n·E]` f32 (None for none) in place of `topk_weights, topk_ids`, plus
 `topk`, `renormalize` and `route_scale` (the routed layer's
 `routed_scaling_factor`). EP experts, TP attention and an ungated shared
-expert only, up to 128 rows. The kernel picks each token's top-k of
-`scores + bias` (ties to the lowest id, as `kernels/router_topk.py`), weighs
+expert only, up to 256 rows (picked 128 rows at a time). The kernel picks
+each token's top-k of `scores + bias` (ties to the lowest id, as `kernels/router_topk.py`), weighs
 the picks by their scores as `moe_routing.select_experts` does, and builds
 the route-weight table, the touched experts and the replica balance itself;
 its small inputs are copied in at entry. The expert ids are XLA's; a route

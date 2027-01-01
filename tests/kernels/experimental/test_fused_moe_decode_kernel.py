@@ -535,8 +535,8 @@ def _xla_routes(scores, bias, renormalize=True):
 
 
 # 20 rows: padded to 32, the padding rows route nowhere; 128: every lane of the
-# in-kernel top-k and the two-hop all-reduce.
-@pytest.mark.parametrize("m", [8, 20, 32, 128])
+# in-kernel top-k and the two-hop all-reduce; 144 and 256: two top-k passes.
+@pytest.mark.parametrize("m", [8, 20, 32, 128, 144, 256])
 @pytest.mark.parametrize("blocked", [False, True])
 @pytest.mark.parametrize("replicas", [0, REPLICAS])
 def test_routed_matches_xla_routing(setup, m, blocked, replicas):
@@ -626,12 +626,10 @@ def test_compact_rows_match_dense_bitwise(setup, monkeypatch, m, hot, mode):
     as in the dense loop, so the output is bit-identical to it. GLM-5.3's
     layer (EP, clamp, routed scale) streamed in blocks ("blocked", with replica
     slots "replicas"), as whole experts ("whole"), and routed in the kernel
-    with replica slots ("routed", up to its 128 rows). hot=True routes every
+    with replica slots ("routed"). hot=True routes every
     token to the same TOPK experts, so each takes every row, in several tiles.
     The output also matches the decomposed layer, and a reference missing one
     routed expert does not (must-fail control)."""
-    if mode == "routed" and m > 128:
-        pytest.skip("in-kernel routing takes at most 128 rows")
     i_block = None if mode == "whole" else 128
     slots = E + (REPLICAS if mode in ("replicas", "routed") else 0)
     run, ids = _inputs(setup, m, ep=True, padded=True, seed=800 + m, hot=hot)

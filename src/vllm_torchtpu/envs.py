@@ -810,7 +810,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "FUSED_MOE_DECODE_REPLICAS": env_nonnegative_int("FUSED_MOE_DECODE_REPLICAS", 0),
     # With FUSED_MOE_DECODE_KERNEL on an EP layer whose op serves every step
     # (FUSED_MOE_DECODE_REPLICAS > 0) and whose routing is a plain top-k over
-    # its scores plus an optional correction bias: decode steps of up to 128
+    # its scores plus an optional correction bias: decode steps of up to 256
     # tokens pick, weigh and balance the routes inside the kernel
     # (fused_moe_decode_routed) instead of in XLA ahead of it. 0 keeps the
     # XLA routing.

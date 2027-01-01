@@ -81,10 +81,11 @@ def test_token_cap_dispatch(monkeypatch, tokens, expert_parallel):
 
 
 @pytest.mark.parametrize("tokens", [1, 128, 129, 256, 257])
-def test_routed_dispatch(monkeypatch, tokens):
-    """With in-kernel routing armed: up to 128 rows the routed kernel (scores
-    and bias, never tw/ti), then the kernel on XLA's routes up to the cap,
-    then the GMM MoE."""
+@pytest.mark.parametrize("max_tokens", [256, 512])
+def test_routed_dispatch(monkeypatch, tokens, max_tokens):
+    """With in-kernel routing armed: up to _ROUTE_IN_KERNEL_MAX_ROWS rows the
+    routed kernel (scores and bias, never tw/ti), then the kernel on XLA's
+    routes up to the cap, then the GMM MoE."""
     calls = []
 
     def routed(rank, x, *args, topk, renormalize, route_scale, **kwargs):
@@ -110,26 +111,26 @@ def test_routed_dispatch(monkeypatch, tokens):
         n_ranks=8,
         topk=2,
         expert_parallel=True,
-        max_tokens=256,
+        max_tokens=max_tokens,
         route=(2, True, 1.0),
         scores=scores,
         score_bias=bias,
     )
     assert len(calls) == 1
-    if tokens <= 128:
+    if tokens + (-tokens) % 16 <= min(max_tokens, bridge._ROUTE_IN_KERNEL_MAX_ROWS):
         assert calls[0][0] == "routed"
         assert calls[0][1] is scores and calls[0][2] is bias
         assert calls[0][3:] == (2, True, 1.0)
     else:
-        assert calls[0] == (("kernel",) if tokens <= 256 else ("gmm",))
+        assert calls[0] == (("kernel",) if tokens <= max_tokens else ("gmm",))
 
 
 @pytest.mark.parametrize("tokens", [16, 128, 256, 512])
 def test_padding_rows_route_nowhere(monkeypatch, tokens):
-    """With the token-padding mask: up to 128 rows the routed kernel sees zero
-    scores (zero route weights) on padding rows, up to the cap the kernel
-    sees zero route weights there; live rows keep theirs. The GMM MoE above
-    the cap is not masked."""
+    """With the token-padding mask: up to _ROUTE_IN_KERNEL_MAX_ROWS rows the
+    routed kernel sees zero scores (zero route weights) on padding rows, up
+    to the cap the kernel sees zero route weights there; live rows keep
+    theirs. The GMM MoE above the cap is not masked."""
     seen = {}
 
     def routed(rank, x, *args, **kwargs):
@@ -169,7 +170,8 @@ def test_padding_rows_route_nowhere(monkeypatch, tokens):
     if tokens > 256:
         assert (seen["tw"] == 0.5).all()
         return
-    masked = seen["scores"] if tokens <= 128 else seen["tw"]
+    routed = tokens <= bridge._ROUTE_IN_KERNEL_MAX_ROWS
+    masked = seen["scores"] if routed else seen["tw"]
     assert (masked[:live] != 0).all() and (masked[live:] == 0).all()
 
 

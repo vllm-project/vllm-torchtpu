@@ -49,9 +49,10 @@ class Layer:
     swiglu_limit: float | None = None
 
 
-# GLM-5.3-Flash EP8 (blocked experts, replica slots, routing in the kernel up
-# to 128 rows), Qwen3.5-397B EP8 (whole experts, gated shared expert) and
-# GLM-5.2 EP16 (blocked experts of hidden 6144).
+# GLM-5.3-Flash EP8 (blocked experts, replica slots, routing in the kernel:
+# its one-hop all-reduce buffers at 16 rows, two top-k passes at 256),
+# Qwen3.5-397B EP8 (whole experts, gated shared expert) and GLM-5.2 EP16
+# (blocked experts of hidden 6144).
 GLM53 = Layer("tpu7x=2x2x1", 8, 4096, 2048, 256, 36, 18, 8, True, False, 10.0)
 QWEN35 = Layer("tpu7x=2x2x1", 8, 4096, 1024, 128, 64, topk=10, gated=True)
 GLM52 = Layer("tpu7x=2x2x2", 16, 6144, 2048, 128, 16)
@@ -69,7 +70,7 @@ def _per_rank(layer, rank, x, *rest):
         replica_weights=replicas,
     )
     shared = (sw1, sw1s.reshape(1, -1), sw2, sw2s.reshape(1, -1))
-    if layer.routed_in_kernel and x.shape[0] <= 128:
+    if layer.routed_in_kernel:
         return fused_moe_decode_routed(
             rank[0, :1], x, w1, w2, w1s, w2s, *shared, scores, bias,
             topk=layer.topk, renormalize=True, route_scale=2.5, **kwargs,
