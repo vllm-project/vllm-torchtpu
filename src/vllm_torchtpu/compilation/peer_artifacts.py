@@ -316,6 +316,7 @@ def peer_failed(
             allowed_dirs=allowed_dirs,
         )
     else:
+        assert allowed_dirs is None
         parsed = parse_cache_dir(cache_dir)
         if parsed is None:
             return None
@@ -323,31 +324,17 @@ def peer_failed(
         assert cache_dir is not None
         own_dir = os.path.normpath(cache_dir)
         filename_pattern = f"{glob.escape(key)}.*{glob.escape(FAILED_SUFFIX)}"
-        if allowed_dirs is not None:
-            raw: list[str] = []
-            for rank_dir in sorted(allowed_dirs):
-                pattern = os.path.join(
-                    glob.escape(cache_hash_dir),
-                    glob.escape(rank_dir),
-                    glob.escape(prefix),
-                    filename_pattern,
-                )
-                raw.extend(glob.glob(pattern))
-            paths = sorted(
-                p for p in raw if os.path.normpath(os.path.dirname(p)) != own_dir
-            )
-        else:
-            pattern = os.path.join(
-                glob.escape(cache_hash_dir),
-                "rank_*_*",
-                glob.escape(prefix),
-                filename_pattern,
-            )
-            paths = sorted(
-                p
-                for p in glob.glob(pattern)
-                if os.path.normpath(os.path.dirname(p)) != own_dir
-            )
+        pattern = os.path.join(
+            glob.escape(cache_hash_dir),
+            "rank_*_*",
+            glob.escape(prefix),
+            filename_pattern,
+        )
+        paths = sorted(
+            p
+            for p in glob.glob(pattern)
+            if os.path.normpath(os.path.dirname(p)) != own_dir
+        )
     for path in paths:
         with contextlib.suppress(OSError):
             if os.path.getmtime(path) < PROCESS_START:
