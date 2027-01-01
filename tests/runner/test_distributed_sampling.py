@@ -1944,10 +1944,11 @@ def test_greedy_tokens_on_tpu_respects_suppress_token_ids(monkeypatch, device):
     vocab, hidden, rows, tp_size = 1001, 16, 8, 2
     h = torch.ones(rows, hidden, dtype=torch.bfloat16)
     weight = torch.zeros((vocab, hidden), dtype=torch.bfloat16)
+    rank1_tok = vocab // 2 + 1  # rank 0 holds [0, 501), rank 1 holds [501, 1001)
     weight[3] = 5.0  # suppressed on rank 0
-    weight[vocab // 2] = 4.0  # suppressed on rank 1
+    weight[rank1_tok] = 4.0  # suppressed on rank 1 (non-zero vocab_start)
     weight[vocab - 1] = 2.0  # highest unsuppressed token
-    suppress_ids = (3, vocab // 2)
+    suppress_ids = (3, rank1_tok)
     owners = []
     for shard in _shards(weight, tp_size, min_shard_rows=1):
         shard.weight = shard.weight.to(device)
