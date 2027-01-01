@@ -32,18 +32,19 @@ def _recombine(x_ref, res_ref, post_ref, comb_ref, newres_ref, *, hc_mult, hidde
     post = post_ref[...]  # (tb, hc_mult) f32
     comb = comb_ref[...]  # (tb, hc_mult * hc_mult) f32, row-major (i, j)
 
-    # Keep the streams (and x) in bf16 and upcast per use: transient f32
-    # values instead of 4 held f32 copies halves the resident working set,
-    # leaving VMEM headroom for the pipeline to prefetch the next block.
-    # bf16 -> f32 casts are exact, so results are unchanged.
-    x_bf = x_ref[...]  # (tb, hidden) bf16
+    # Keep the streams (and x) in their storage dtype and upcast per use:
+    # transient f32 values instead of 4 held f32 copies halves the resident
+    # working set, leaving VMEM headroom for the pipeline to prefetch the next
+    # block. x is bf16, or float8_e5m2 in `fused_post_pre_gated`; both upcast
+    # to f32 exactly, so results are unchanged.
+    x_in = x_ref[...]  # (tb, hidden)
     old_bf = [
         res_ref[:, i * hidden_size : (i + 1) * hidden_size] for i in range(hc_mult)
     ]
 
     streams_bf = []
     for j in range(hc_mult):
-        acc = post[:, j : j + 1] * x_bf.astype(jnp.float32)
+        acc = post[:, j : j + 1] * x_in.astype(jnp.float32)
         for i in range(hc_mult):
             k = i * hc_mult + j
             acc = acc + comb[:, k : k + 1] * old_bf[i].astype(jnp.float32)
@@ -416,6 +417,11 @@ def _out_shape(shape, dtype, in_hbm: bool):
     return jax.ShapeDtypeStruct(shape, dtype)
 
 
+# The sublayer outputs `fused_post_pre_gated` reads as they come: the kernel
+# upcasts x per use.
+GATED_X_DTYPES = (jnp.bfloat16, jnp.float8_e5m2)
+
+
 @functools.partial(
     jax.jit,
     static_argnames=(
@@ -464,7 +470,10 @@ def fused_post_pre_gated(
     ``utils.gate_table``, both once at load).
 
     Args:
-        x2d: (num_tokens, hidden_size), bfloat16 — sublayer output.
+        x2d: (num_tokens, hidden_size), bfloat16 or float8_e5m2 (as a
+            row-chunked all-reduce's FP8 wire leaves it: each value upcasts
+            exactly, so the result is the one of its bf16 cast) — sublayer
+            output.
         res2d: (num_tokens, hc_mult * hidden_size), bfloat16 — old streams.
         post2d: (num_tokens, hc_mult), float32.
         comb2d: (num_tokens, hc_mult * hc_mult), float32, row-major (i, j).
@@ -495,7 +504,7 @@ def fused_post_pre_gated(
         comb_mix: (num_tokens, hc_mult * hc_mult), float32.
         layer2d: (num_tokens, hidden_size), bfloat16 — normalized.
     """
-    assert x2d.dtype == jnp.bfloat16, x2d.dtype
+    assert x2d.dtype in GATED_X_DTYPES, x2d.dtype
     assert res2d.dtype == jnp.bfloat16, res2d.dtype
     assert post2d.dtype == jnp.float32, post2d.dtype
     assert comb2d.dtype == jnp.float32, comb2d.dtype
@@ -511,12 +520,14 @@ def fused_post_pre_gated(
     )
     assert norm_weight.shape == (1, hidden_size), norm_weight.shape
 
+    x_bytes = x2d.dtype.itemsize
+
     def _vmem_need(tb: int) -> int:
-        # Double-buffered bf16 x / streams in and streams / layer out, the
-        # lane-padded f32 post / comb blocks in and out, the resident fn
+        # Double-buffered x / bf16 streams in and streams / bf16 layer out,
+        # the lane-padded f32 post / comb blocks in and out, the resident fn
         # chunks (double-buffered too), and the f32 streams plus two f32
         # (tb, hidden) temporaries of the recombine and collapse.
-        blocks = 2 * tb * (2 * 2 * hidden_size + 2 * 2 * hc_hidden)
+        blocks = 2 * tb * ((x_bytes + 2) * hidden_size + 2 * 2 * hc_hidden)
         gate_blocks = 2 * 4 * tb * 128 * 4
         weights = 2 * fn_stack.size * 2
         temporaries = tb * (4 * hc_hidden + 2 * 4 * hidden_size)
@@ -549,7 +560,7 @@ def fused_post_pre_gated(
         padded_tokens,
         _vmem_need(tb),
         vmem_limit_bytes,
-        bytes_accessed=padded_tokens * (2 * hidden_size + 2 * 2 * hc_hidden)
+        bytes_accessed=padded_tokens * (x_bytes * hidden_size + 2 * 2 * hc_hidden)
         + fn_stack.size * 2,
     )
     compiler_params = pltpu.CompilerParams(
@@ -652,8 +663,9 @@ def mhc_fused_post_pre_gated(
     outer_shape = residual.shape[:-2]
     hc_mult, hidden_size = residual.shape[-2:]
 
+    x2d = x.reshape(-1, hidden_size)
     new_res2d, post_mix, comb_mix, layer2d = fused_post_pre_gated(
-        x.reshape(-1, hidden_size).astype(jnp.bfloat16),
+        x2d if x2d.dtype in GATED_X_DTYPES else x2d.astype(jnp.bfloat16),
         residual.reshape(-1, hc_mult * hidden_size),
         post_layer_mix.reshape(-1, hc_mult),
         comb_res_mix.reshape(-1, hc_mult * hc_mult),

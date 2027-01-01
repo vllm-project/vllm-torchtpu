@@ -165,7 +165,9 @@ def all_reduce_rows_then(
 
     With :func:`fp8_wire`, each chunk goes on the wire as E5M2: every value,
     and every partial sum the reduction forms, must stay below 57344 in
-    magnitude, or it becomes infinite.
+    magnitude, or it becomes infinite. `reduced` then comes as E5M2, for a
+    consumer to read without a cast of its own (the mHC seam kernel), or to
+    upcast.
     """
     n = row_chunks(
         partial.shape[0], partial.size // partial.shape[0] * partial.dtype.itemsize
@@ -183,9 +185,7 @@ def all_reduce_rows_then(
             after = (reduced, *(outs[-1] if outs else ()), carry)
             operand, _ = jax.lax.optimization_barrier((parts[k + 1], after))
             next_reduced = jax.lax.psum(operand, axis_name)
-        out, carry = consumer(
-            k, n, reduced.astype(partial.dtype), *chunk_rows[k], carry
-        )
+        out, carry = consumer(k, n, reduced, *chunk_rows[k], carry)
         outs.append(out)
         if k + 1 < n:
             reduced = next_reduced

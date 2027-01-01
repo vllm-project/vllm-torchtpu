@@ -90,7 +90,9 @@ def test_last_threshold_flag_wins(monkeypatch):
 
 
 def _consumer(x, residual, scale):
-    # Row-wise, two token-major outputs of different widths and dtypes.
+    # Row-wise, two token-major outputs of different widths and dtypes. The
+    # reduced rows come in the wire's dtype (E5M2 with the FP8 wire).
+    x = x.astype(jnp.bfloat16)
     out = x.astype(jnp.float32) * scale + residual
     return out, (x[:, :8] * scale[:, :1].astype(x.dtype)).astype(jnp.bfloat16)
 

@@ -777,6 +777,24 @@ class MhcGatedPallasTest(parameterized.TestCase):
             _to_np(jnp.concatenate(pieces, axis=0)), _to_np(want[3])
         )
 
+    def test_fused_reads_e5m2_sublayer_output_as_its_bf16_cast(self):
+        """An E5M2 x (a row-chunked all-reduce's FP8 wire) gives the outputs
+        of its bf16 cast, bit for bit."""
+        from vllm_torchtpu.kernels.deepseek_v4.mhc import fused_post_pre_kernel
+
+        rng = np.random.default_rng(16)
+        args = _fused_args(rng, 256, 256)
+        weights = _gated_weights(*args[4:7], 256, rng)
+        x8 = args[0].astype(jnp.float8_e5m2)
+
+        def seam(x):
+            return fused_post_pre_kernel.mhc_fused_post_pre_gated(
+                x, *args[1:4], *weights, *args[7:], GLM_NORM_EPS
+            )
+
+        for g, w in zip(seam(x8), seam(x8.astype(jnp.bfloat16))):
+            np.testing.assert_array_equal(_to_np(g), _to_np(w))
+
     def test_padded_zero_rows_are_finite(self):
         """vLLM pads token buckets with all-zero rows; they must not NaN."""
         from vllm_torchtpu.kernels.deepseek_v4.mhc import fused_post_pre_kernel
