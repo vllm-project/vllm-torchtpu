@@ -11,13 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Benchmark: int32 floor division by a power of two in a Pallas TPU kernel,
-`//` against `pow2_div.floor_div`.
+"""Times `//` against `pow2_div.floor_div` in a Pallas TPU kernel.
 
-A kernel runs a loop of dependent scalar divisions whose dividend keeps one
-sign, once negative and once positive. The time per iteration is the slope
-between two loop lengths, so the launch cost cancels. Before it times them,
-the script checks both forms against numpy's floor division.
+The time per division is the slope between two lengths of a loop of dependent
+divisions, with dividends of one sign: negative, then positive.
 
 Run:  python scripts/benchmark_pow2_div.py [--divisor 4]
 """
