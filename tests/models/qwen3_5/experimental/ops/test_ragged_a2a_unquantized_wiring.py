@@ -137,7 +137,12 @@ def test_weight_load_admits_first_and_arms_after_the_experts_start(monkeypatch, 
     method._set_tpu_activation = lambda layer: "silu"
     method.process_weights_after_loading(layer)
     assert layer.w13_weight is not checkpoint_w13
-    opted_out = [line for line in logged if line.startswith("Ragged A2A MoE")]
+    takes = [line for line in logged if line.startswith("Ragged A2A MoE takes ")]
+    opted_out = [
+        line
+        for line in logged
+        if line.startswith("Ragged A2A MoE") and line not in takes
+    ]
     if case != "on":
         assert calls == ["experts_start"]
         assert method._moe_exchange_forward is None
@@ -146,6 +151,7 @@ def test_weight_load_admits_first_and_arms_after_the_experts_start(monkeypatch, 
         assert reason is None or reason in opted_out[0]
         return
     assert opted_out == []
+    assert len(takes) == 1 and takes[0].endswith("torch.bfloat16 experts, unscaled")
     assert calls == ["admit", "experts_start", ("op", False)]
     assert method._moe_exchange_forward is exchange.forward
     assert method.supports_internal_mk is True
