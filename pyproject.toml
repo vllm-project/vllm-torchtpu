@@ -162,6 +162,13 @@ markers = [
     "multichip: tests that need more than 2 TPU chips; CI runs them on an 8-chip agent",
     "spawns_tpu_workers: tests that spawn a torch.distributed.run worker group spanning the TPU slice; must run before any in-process TPU test in the same pytest session",
 ]
+# torch_tpu warns at a process's first `pallas.jax_op` call. In the warnings
+# summary of `pytest --collect-only`, which bktec reads to split test files by
+# example, that warning shows the call's source line, and its "pallas::<op>"
+# name reads as a test id.
+filterwarnings = [
+    "ignore:.*jax_op is experimental:UserWarning",
+]
 
 [tool.ruff]
 # Without this, ruff ignores its `exclude` lists for any path named directly

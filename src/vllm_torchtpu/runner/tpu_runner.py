@@ -20,6 +20,7 @@ import bisect
 import contextlib
 import copy
 import dataclasses
+import importlib
 import itertools
 import math
 import os
@@ -7395,10 +7396,22 @@ class TPUModelRunner(GPUModelRunner):
         device_qsl_mask = additional_config_bool(
             self.vllm_config, MOE_DEVICE_PADDING_MASK_KEY
         )
-        # Routing counts leave padded rows out by the same mask.
+        # Routing counts leave padded rows out by the same mask, and so does a
+        # model directory's MoE exchange whose armed layers, the drafter's too,
+        # leave them unrouted by its own setting (`padding_mask_needed`).
         counts_dir = moe_routing_counts_dir(self.vllm_config)
-        if token_padding.should_create_padding_state(
-            self.vllm_config, uses_mxfp4_moe=uses_mxfp4_moe
+        exchange_name = model_features.current().moe_exchange_module
+        exchange_needs_padding = bool(exchange_name) and importlib.import_module(
+            exchange_name
+        ).padding_mask_needed(
+            self.model,
+            getattr(getattr(self, "drafter", None), "draft_model", None),
+        )
+        if (
+            token_padding.should_create_padding_state(
+                self.vllm_config, uses_mxfp4_moe=uses_mxfp4_moe
+            )
+            or exchange_needs_padding
         ):
             if device_qsl_mask:
                 # TODO: extend device QSL padding mask to PCP steps, MXFP4 MoE,

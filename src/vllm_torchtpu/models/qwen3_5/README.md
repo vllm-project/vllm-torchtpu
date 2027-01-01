@@ -80,8 +80,9 @@ Qwen3.8-2.4T, and so do every other model and the PCP prefills.
 ## Experimental kernel copies
 
 `experimental/kernels/` holds the Qwen3.8-2.4T decode profile's kernels:
-copies of shared kernels with that profile's changes (`router_topk.py` from
-`kernels/router_topk.py`, `gdn/` from `kernels/gdn/v3`, `batched_rpa/` from
+copies of shared kernels with that profile's changes (`gmm_v2.py` from
+`kernels/megablox/gmm_v2.py`, `router_topk.py` from `kernels/router_topk.py`,
+`gdn/` from `kernels/gdn/v3`, `batched_rpa/` from
 `kernels/experimental/batched_rpa`, `barrier.py` from
 `kernels/collectives/util.py`) and the kernels only this folder runs.
 The shared originals keep main's code, and only the profile's shared features
@@ -104,6 +105,40 @@ reach the copies.
   `TODO(yinlin09)` in `model_features.py` names the condition).
 - **Delete.** When a copy equals its source again apart from its header, it is
   deleted together with the shared feature that names it.
+
+## Fused MoE copy
+
+`experimental/ops/fused_moe.py` is a copy of the shared grouped-matmul MoE
+(`fused_moe_func` and `moe_gmm` of `layers/core/fused_moe_gmm.py`) that the
+ragged all-to-all exchange (`experimental/ops/ragged_a2a_core.py`) runs as its
+local MoE. Its expert step runs `experimental/ops/gmm.py`: the fused expert MLP
+and the expert weight lookahead on `experimental/kernels/gmm_v2.py` (decode
+paths `a2a_fused_expert_mlp` and `a2a_weight_lookahead`). The exchange hands
+the copy the settings of `USE_MOE_SPARSE_CORE`, `ONEHOT_MOE_PERMUTE_THRESHOLD`,
+`TPU_MOE_OWNER_OUTPUT_MODE` and `TPU_MOE_DENSE_EXPERT_THRESHOLD` from its own
+section, `tpu_moe_exchange`, not from those environment variables; the
+import-time selectors the copy shares with `fused_moe_gmm.py`
+(`TPU_MOE_SINGLE_SORT`, `TPU_MOE_COUNTING_SORT` and
+`RAGGED_GATHER_REDUCE_VERSION`) still come from the environment. Its
+local-routes step runs `experimental/ops/exchange_gmm.onehot_moe_local_routes`.
+MoE layers outside the exchange run `layers/core/fused_moe_gmm.py`.
+
+- **Copy again.** The header names the main commit the copy was taken at and
+  lists its changes from that source; main's later changes to
+  `fused_moe_gmm.py` are not picked up. Moving the copy to a newer source is a
+  change of its own, with end-to-end TPU results on Qwen3.8-2.4T decode.
+- **Move.** Once Qwen3.5's model code moves into `models/qwen3_5/`, the copy
+  and the exchange move with its MoE method: a MoE method this directory owns
+  (as `models/qwen4_exp` has) runs the exchange itself, without the shared
+  feature `moe_exchange_module`.
+- **Fold back.** If core adopts the fused expert MLP
+  ([#4111](https://github.com/vllm-project/vllm-torchtpu/pull/4111)), the copy
+  folds into `fused_moe_gmm.py` through a review by its owners: the expert
+  step and the local-routes step move there, each gated by shape or keeping
+  every value.
+- **Delete.** When the copy equals `fused_moe_gmm.py` again apart from its
+  header, the exchange runs the shared `fused_moe_func` and the copy is
+  deleted.
 
 ## Production Configs
 
