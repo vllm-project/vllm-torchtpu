@@ -3361,17 +3361,24 @@ class TPUModelRunner(GPUModelRunner):
         pre_next_tokens_cpu = self._pre_async_results.wait_for_copy()
         assert pre_next_tokens_cpu is not None
 
-        pre_next_tokens_cpu = pre_next_tokens_cpu[: len(pre_req_ids)]
-        max_gen_len = pre_next_tokens_cpu.shape[-1]
-
-        if max_gen_len == 1:
-            valid_sampled_token_ids = pre_next_tokens_cpu.tolist()
+        copy_state = self._pre_async_results.copy_state
+        if envs.TPU_HOST_ASYNC_PARSE_ONCE and copy_state is not None:
+            valid_sampled_token_ids, _ = copy_state.parse_valid_token_ids(
+                len(pre_req_ids)
+            )
         else:
-            valid_mask = pre_next_tokens_cpu != INVALID_TOKEN_ID
-            gen_lens = valid_mask.sum(dim=1).tolist()
-            valid_sampled_token_ids = [
-                seq.tolist() for seq in pre_next_tokens_cpu[valid_mask].split(gen_lens)
-            ]
+            pre_next_tokens_cpu = pre_next_tokens_cpu[: len(pre_req_ids)]
+            max_gen_len = pre_next_tokens_cpu.shape[-1]
+
+            if max_gen_len == 1:
+                valid_sampled_token_ids = pre_next_tokens_cpu.tolist()
+            else:
+                valid_mask = pre_next_tokens_cpu != INVALID_TOKEN_ID
+                gen_lens = valid_mask.sum(dim=1).tolist()
+                valid_sampled_token_ids = [
+                    seq.tolist()
+                    for seq in pre_next_tokens_cpu[valid_mask].split(gen_lens)
+                ]
 
         for i in pre_discard_sampled_tokens_req_indices:
             valid_sampled_token_ids[i].clear()
@@ -6761,77 +6768,94 @@ class TPUModelRunner(GPUModelRunner):
                     ),
                 )
 
-        if self.scheduler_config.async_scheduling:
-            # The forward is in flight and the next line blocks on the
-            # device, so connector host work done here is hidden.
-            self.maybe_overlap_kv_connector_drain(scheduler_output)
-            self._modify_prev_results()
-
-        # Unified eagle3 draft propose -- ONE call serving both sync and async
-        # (mirrors the tpu-inference reference, where a single
-        # propose_draft_token_ids call runs every step and an async bool only
-        # picks the return form). Seeds on-device from this step's rejection
-        # output (spec step) or the just-sampled tokens (non-spec / prefill
-        # step), so neither mode waits on a host copy of the sampled tokens.
-        # Async gets the raw [num_reqs, K] device tensor back (consumed by the
-        # substitution assemblers below); sync caches the host list in the
-        # manager for take_draft_token_ids(). ngram has no device path and
-        # keeps proposing from the host-materialized output in the sync block
-        # below.
         is_async = bool(self.scheduler_config.async_scheduling)
-        eagle3_drafts = None
-        if (
+        run_async_drafter = (
             self._is_async_drafter
-            and combined_selected_tokens
+            and bool(combined_selected_tokens)
             and not self._is_dspark_pd_producer
-        ):
+        )
+        # Device-fused DFlash/DSpark drafters read only device tensors and
+        # draft_chunks (no dependency on _modify_prev_results or Stage-3 drain).
+        # Enqueuing draft before maybe_overlap_kv_connector_drain keeps the TPU
+        # executing Forward -> Sampler -> Draft back-to-back while the host
+        # drains Stage-3/offload work.
+        enqueue_draft_early = (
+            is_async
+            and run_async_drafter
+            and envs.TPU_ASYNC_DRAFT_BEFORE_CONNECTOR_DRAIN
+            and isinstance(self._async_drafter, DFlashProposer)
+        )
+
+        def _invoke_async_drafter():
             if is_spec_step:
                 with self._stage_timing.stage("draft_propose"):
-                    eagle3_drafts = self.spec_decode_manager.propose_draft_token_ids(
+                    return self.spec_decode_manager.propose_draft_token_ids(
                         sampled_token_ids=None,
-                        discard_sampled_tokens_req_indices=discard_sampled_tokens_req_indices,
+                        discard_sampled_tokens_req_indices=(
+                            discard_sampled_tokens_req_indices
+                        ),
                         num_rejected_tokens_np=None,
                         scheduler_output=scheduler_output,
                         return_device=is_async,
                         next_tokens_per_chunk=next_tokens_per_chunk,
                     )
+            # Seed = the just-sampled tokens, kept on-device (no D2H):
+            # propose takes the sync seed path but reads the seed from
+            # `device_seed`.
+            device_seed: torch.Tensor | list[torch.Tensor]
+            if (
+                isinstance(self._async_drafter, DFlashProposer)
+                and self._async_drafter.bucketed_drafts
+            ):
+                # One bucketed tensor per chunk; the drafter masks the
+                # padded tail on device (no exact-count slice here).
+                device_seed = [sel.view(-1) for sel in combined_selected_tokens]
             else:
-                # Seed = the just-sampled tokens, kept on-device (no D2H):
-                # propose takes the sync seed path but reads the seed from
-                # `device_seed`.
-                device_seed: torch.Tensor | list[torch.Tensor]
-                if getattr(self._async_drafter, "bucketed_drafts", False):
-                    # One bucketed tensor per chunk; the drafter masks the
-                    # padded tail on device (no exact-count slice here).
-                    device_seed = [sel.view(-1) for sel in combined_selected_tokens]
-                else:
-                    flat_seed = torch.cat(
-                        [
-                            sel.view(-1)[:n]
-                            for sel, n in zip(
-                                combined_selected_tokens,
-                                combined_selected_tokens_real_lens,
-                            )
-                        ]
-                    )
-                    if self._mtp_prefill_only:
-                        # The producer's sample at the prompt boundary is
-                        # thrown away; the draft row there takes the token the
-                        # consumer computes, carried by this step's published
-                        # send.
-                        flat_seed = handoff_seed_tokens(
-                            flat_seed, req_ids, scheduler_output.kv_connector_metadata
+                flat_seed = torch.cat(
+                    [
+                        sel.view(-1)[:n]
+                        for sel, n in zip(
+                            combined_selected_tokens,
+                            combined_selected_tokens_real_lens,
                         )
-                    device_seed = flat_seed
-                with self._stage_timing.stage("draft_propose"):
-                    eagle3_drafts = self.spec_decode_manager.propose_draft_token_ids(
-                        sampled_token_ids=[],
-                        discard_sampled_tokens_req_indices=discard_sampled_tokens_req_indices,
-                        num_rejected_tokens_np=None,
-                        scheduler_output=scheduler_output,
-                        return_device=is_async,
-                        device_seed=device_seed,
+                    ]
+                )
+                if self._mtp_prefill_only:
+                    # The producer's sample at the prompt boundary is
+                    # thrown away; the draft row there takes the token the
+                    # consumer computes, carried by this step's published
+                    # send.
+                    flat_seed = handoff_seed_tokens(
+                        flat_seed, req_ids, scheduler_output.kv_connector_metadata
                     )
+                device_seed = flat_seed
+            with self._stage_timing.stage("draft_propose"):
+                return self.spec_decode_manager.propose_draft_token_ids(
+                    sampled_token_ids=[],
+                    discard_sampled_tokens_req_indices=(
+                        discard_sampled_tokens_req_indices
+                    ),
+                    num_rejected_tokens_np=None,
+                    scheduler_output=scheduler_output,
+                    return_device=is_async,
+                    device_seed=device_seed,
+                )
+
+        defer_prev_results = is_async and envs.TPU_HOST_DEFER_PREV_RESULTS
+        eagle3_drafts = None
+        if enqueue_draft_early:
+            eagle3_drafts = _invoke_async_drafter()
+
+        if is_async:
+            # The forward (and for DFlash/DSpark, the draft) is in flight and
+            # the next line blocks on the device, so connector host work done
+            # here is hidden.
+            self.maybe_overlap_kv_connector_drain(scheduler_output)
+            if not defer_prev_results:
+                self._modify_prev_results()
+
+        if run_async_drafter and not enqueue_draft_early:
+            eagle3_drafts = _invoke_async_drafter()
 
         if self._is_dspark_pd_producer:
             assert isinstance(self.drafter, DFlashProposer)
@@ -6907,6 +6931,12 @@ class TPUModelRunner(GPUModelRunner):
                 kv_connector_stats=kv_connector_stats,
             )
         )
+
+        if defer_prev_results:
+            # TPU_HOST_DEFER_PREV_RESULTS: the propose above and the KV poll
+            # read no host token state; the rollback must still precede this
+            # step's _update_placeholder below.
+            self._modify_prev_results()
 
         if self.scheduler_config.async_scheduling:
             # A replicated (draft_tp=1) drafter proposes independently per TP

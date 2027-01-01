@@ -239,7 +239,11 @@ def test_manifest_preserves_lifecycle_dependencies():
         "_patch_dflash_drafting_slot_budget",
         "_patch_vllm_merge_multimodal_embeddings",
         "install_compact_prompt_tokens",
+        "install_compact_prompt_wire",
+        "install_prompt_hash_reuse",
         "install_compact_sched_output",
+        "set_engine_switch_interval",
+        "install_engine_core",
         "apply_engine_core_pacing",
         "install_arrival_touch",
     ]

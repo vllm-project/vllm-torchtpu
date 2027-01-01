@@ -312,6 +312,14 @@ if TYPE_CHECKING:
     TPU_HOST_SAMPLING_PARAMS_REUSE: bool = False
     TPU_HOST_SKIP_GUARD_EVAL_AFTER_STEPS: int = 0
     TPU_HOST_KEEP_INPUT_MUTATIONS: int = 0
+    TPU_ASYNC_DRAFT_BEFORE_CONNECTOR_DRAIN: bool = False
+    TPU_HOST_DEFER_PREV_RESULTS: bool = False
+    TPU_HOST_ASYNC_PARSE_ONCE: bool = False
+    TPU_HOST_ENVS_FREEZE: bool = False
+    TPU_HOST_DFLASH_CACHES: bool = False
+    TPU_HOST_PIECEWISE_SHAPE_CACHE: bool = False
+    VLLM_TPU_ENGINE_SWITCH_INTERVAL_US: int = 0
+    VLLM_TPU_ENGINE_INTAKE_GATE: bool = False
     VLLM_TPU_CPU_PIN: str = "off"
     VLLM_TPU_CPU_PIN_EXCLUDE_CPUS: str = ""
     VLLM_TPU_TOKEN_COPY_HANDOFF: bool = False
@@ -581,6 +589,8 @@ if TYPE_CHECKING:
     TPU_REUSE_UNCHANGED_BLOCK_TABLES: bool = False
     TPU_COMPACT_NEW_REQ_TOKENS: bool = False
     TPU_COMPACT_NEW_REQ_TOKENS_MIN: int = 4096
+    TPU_COMPACT_PROMPT_WIRE: bool = False
+    TPU_REUSE_PROMPT_BLOCK_HASHES: int = 0
     TPU_COMPACT_SCHED_OUTPUT: bool = False
     TPU_SAMPLER_TOP_P_KERNEL: bool = False
     TPU_MOE_ONEHOT_BOUNDED_SUBLANE_TOKENS: bool = False
@@ -2695,6 +2705,41 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_HOST_SKIP_GUARD_EVAL_AFTER_STEPS": env_nonnegative_int(
         "TPU_HOST_SKIP_GUARD_EVAL_AFTER_STEPS", 0
     ),
+    # Under async scheduling with a device-fused DFlash/DSpark drafter, enqueue
+    # propose_draft_token_ids before maybe_overlap_kv_connector_drain so the TPU
+    # runs Forward -> Sampler -> Draft back-to-back. Default off.
+    "TPU_ASYNC_DRAFT_BEFORE_CONNECTOR_DRAIN": env_bool(
+        "TPU_ASYNC_DRAFT_BEFORE_CONNECTOR_DRAIN", default=False
+    ),
+    # Defer _modify_prev_results past draft propose and KV transfer poll so host
+    # work overlaps the previous step's sampled-token D2H copy. Default off.
+    "TPU_HOST_DEFER_PREV_RESULTS": env_bool(
+        "TPU_HOST_DEFER_PREV_RESULTS", default=False
+    ),
+    # Parse sampled_token_ids_cpu once per step and share between get_output()
+    # and _modify_prev_results(). Default off.
+    "TPU_HOST_ASYNC_PARSE_ONCE": env_bool(
+        "TPU_HOST_ASYNC_PARSE_ONCE", default=False
+    ),
+    # After warm-up, cache immutable env var reads directly on module globals.
+    "TPU_HOST_ENVS_FREEZE": env_bool("TPU_HOST_ENVS_FREEZE", default=False),
+    # Cache DFlash per-step Python lookups/imports and use bisect_left for
+    # draft bucket lookup. Default off.
+    "TPU_HOST_DFLASH_CACHES": env_bool("TPU_HOST_DFLASH_CACHES", default=False),
+    # Cache PiecewiseBackend's range lookup per runtime token count. Default off.
+    "TPU_HOST_PIECEWISE_SHAPE_CACHE": env_bool(
+        "TPU_HOST_PIECEWISE_SHAPE_CACHE", default=False
+    ),
+    # Engine core GIL switch interval in microseconds (0 leaves Python's
+    # default 5 ms unchanged; 500 cuts GIL contention from arriving prompts).
+    "VLLM_TPU_ENGINE_SWITCH_INTERVAL_US": env_nonnegative_int(
+        "VLLM_TPU_ENGINE_SWITCH_INTERVAL_US", 0
+    ),
+    # The engine core's input thread prepares arriving requests only while
+    # the busy loop waits for the workers (core/intake_gate.py). Default off.
+    "VLLM_TPU_ENGINE_INTAKE_GATE": env_bool(
+        "VLLM_TPU_ENGINE_INTAKE_GATE", default=False
+    ),
     # Keep compiled graphs' input mutations (kv/index cache writes) in the
     # graph instead of AOTAutograd's eager copy_ epilogue (120 host copy_ per
     # MiniMax forward). 1 = keep_inference_input_mutations; 2 = also donate
@@ -4416,6 +4461,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_COMPACT_NEW_REQ_TOKENS_MIN": env_nonnegative_int(
         "TPU_COMPACT_NEW_REQ_TOKENS_MIN", 4096
     ),
+    # Send prompts of >= TPU_COMPACT_NEW_REQ_TOKENS_MIN tokens from API server
+    # to engine core as little-endian int32 bytes (core/compact_prompt_tokens.py).
+    "TPU_COMPACT_PROMPT_WIRE": env_bool("TPU_COMPACT_PROMPT_WIRE", default=False),
+    # Reuse prefix-cache block hashes across the N most recent prompts sharing
+    # a prefix (core/prompt_hash_reuse.py). Requires TPU_COMPACT_PROMPT_WIRE.
+    "TPU_REUSE_PROMPT_BLOCK_HASHES": env_nonnegative_int(
+        "TPU_REUSE_PROMPT_BLOCK_HASHES", 0
+    ),
     # A request that the previous step did not schedule sends only its
     # output-token tail in CachedRequestData.all_token_ids, not its whole
     # context (core/compact_sched_output.py). With prefill spacing, every
@@ -4451,6 +4504,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
 }
 
 
+_frozen = False
+_FREEZABLE = (bool, int, float, str, type(None))
+
+
 def __getattr__(name: str) -> Any:
     """
     Gets environment variables lazily.
@@ -4459,8 +4516,27 @@ def __getattr__(name: str) -> Any:
     initialization), all environment variables will be cached.
     """
     if name in environment_variables:
-        return environment_variables[name]()
+        value = environment_variables[name]()
+        if _frozen and isinstance(value, _FREEZABLE):
+            globals()[name] = value
+        return value
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def freeze_envs() -> None:
+    """TPU_HOST_ENVS_FREEZE: from now on, each variable's next read stores its
+    (immutable) value as a module global, which later reads hit directly."""
+    global _frozen
+    _frozen = True
+
+
+def unfreeze_envs() -> None:
+    """Undo `freeze_envs` (tests): drop the stored values."""
+    global _frozen
+    _frozen = False
+    g = globals()
+    for name in environment_variables:
+        g.pop(name, None)
 
 
 def enable_envs_cache() -> None:

@@ -393,6 +393,7 @@ def test_compile_or_warm_up_drops_traced_modules_before_freezing_the_heap():
         model_runner=SimpleNamespace(capture_model=lambda: None),
         compilation_config=SimpleNamespace(compilation_time=0.0),
         parallel_config=SimpleNamespace(numa_bind=False),
+        vllm_config=SimpleNamespace(additional_config={}),
         rank=0,
     )
     calls = []
@@ -652,6 +653,7 @@ def test_warmup_restores_runtime_threads_without_overriding_user_choice(
         compilation_config=SimpleNamespace(compilation_time=0.0),
         speculative_config=object() if speculative else None,
         parallel_config=SimpleNamespace(numa_bind=False),
+        vllm_config=SimpleNamespace(additional_config={}),
         rank=0,
     )
     previous_threads = torch.get_num_threads()
@@ -684,6 +686,7 @@ def test_warmup_freezes_heap_and_reports_compilation_time(monkeypatch):
         model_runner=SimpleNamespace(capture_model=capture_model),
         compilation_config=SimpleNamespace(compilation_time=0.0),
         parallel_config=SimpleNamespace(numa_bind=False),
+        vllm_config=SimpleNamespace(additional_config={}),
         rank=0,
     )
     with (

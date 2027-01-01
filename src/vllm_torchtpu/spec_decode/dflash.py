@@ -13,6 +13,7 @@
 # limitations under the License.
 from __future__ import annotations
 
+import bisect
 import contextlib
 import copy
 import dataclasses
@@ -67,6 +68,32 @@ logger = init_logger(__name__)
 
 # Draft buckets of TPU_DRAFT_BUCKET_STEP start above this many tokens.
 _FINE_DRAFT_BUCKETS_FROM = 64
+
+# Cached imports for TPU_HOST_DFLASH_CACHES.
+_KV_TRANSFER_IMPORTS: tuple | None = None
+_GET_PADDED_NUM_REQS = None
+
+
+def _kv_transfer_imports() -> tuple:
+    """(kv_transfer_state, MultiConnector, OffloadingConnector, TPUConnector),
+    imported per call or, with TPU_HOST_DFLASH_CACHES, once."""
+    global _KV_TRANSFER_IMPORTS
+    if envs.TPU_HOST_DFLASH_CACHES and _KV_TRANSFER_IMPORTS is not None:
+        return _KV_TRANSFER_IMPORTS
+    from vllm.distributed.kv_transfer import kv_transfer_state
+    from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+        MultiConnector,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
+        OffloadingConnector,
+    )
+
+    from vllm_torchtpu.distributed.kv_transfer.tpu_connector import TPUConnector
+
+    imports = (kv_transfer_state, MultiConnector, OffloadingConnector, TPUConnector)
+    if envs.TPU_HOST_DFLASH_CACHES:
+        _KV_TRANSFER_IMPORTS = imports
+    return imports
 
 
 _LAYERWISE_KV_HOOKS = ("wait_for_layer_load", "save_kv_layer")
@@ -135,21 +162,14 @@ def _without_layerwise_kv_connector():
     pinned ``OffloadingConnector``/``TPUConnector`` hooks staying no-ops and
     ``MultiConnector`` hooks only delegating to ``_connectors``.
     """
-    from vllm.distributed.kv_transfer import kv_transfer_state
+    kv_transfer_state, MultiConnector, OffloadingConnector, TPUConnector = (
+        _kv_transfer_imports()
+    )
 
     agent = kv_transfer_state._KV_CONNECTOR_AGENT
     if agent is None:
         yield
         return
-
-    from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
-        MultiConnector,
-    )
-    from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
-        OffloadingConnector,
-    )
-
-    from vllm_torchtpu.distributed.kv_transfer.tpu_connector import TPUConnector
 
     if not _has_noop_layerwise_hooks(
         agent, (OffloadingConnector, TPUConnector), MultiConnector
@@ -531,6 +551,18 @@ class DFlashProposer:
         scheduled fewer than block_size tokens still drafts a full block,
         and a step's draft can outgrow the largest target bucket.
         """
+        cache_on = envs.TPU_HOST_DFLASH_CACHES
+        key: tuple | None = None
+        if cache_on:
+            key = (
+                tuple(self.runner.num_tokens_paddings),
+                self._max_chunk_reqs(),
+                self.block_size,
+                envs.TPU_DRAFT_BUCKET_STEP,
+            )
+            cached = self.__dict__.get("_draft_token_paddings_cache")
+            if cached is not None and cached[0] == key:
+                return cached[1]
         paddings = list(self.runner.num_tokens_paddings)
         max_draft_tokens = self._max_chunk_reqs() * self.block_size
         while paddings[-1] < max_draft_tokens:
@@ -539,6 +571,8 @@ class DFlashProposer:
             # Every row of a padded draft costs: its matmuls, TP all-reduces,
             # LM head and window attention all scale with the bucket.
             paddings = sorted(set(paddings).union(self._fine_draft_buckets()))
+        if cache_on:
+            self._draft_token_paddings_cache = (key, paddings)
         return paddings
 
     def _fine_draft_buckets(self) -> list[int]:
@@ -557,9 +591,14 @@ class DFlashProposer:
 
     def _get_padded_len(self, target_len: int) -> int:
         paddings = self._draft_token_paddings()
-        for p in paddings:
-            if p >= target_len:
-                return p
+        if envs.TPU_HOST_DFLASH_CACHES:
+            idx = bisect.bisect_left(paddings, target_len)
+            if idx < len(paddings):
+                return paddings[idx]
+        else:
+            for p in paddings:
+                if p >= target_len:
+                    return p
         # A chunk never holds more than _max_chunk_reqs requests; an
         # unpadded length would compile a new draft program mid-serving.
         raise RuntimeError(
@@ -716,13 +755,17 @@ class DFlashProposer:
     def _zero_draft_lengths(self, num_reqs: int) -> torch.Tensor:
         """Cached all-zero `draft_lengths` for a chunk without spec
         metadata, padded like the real tensor so both share one program."""
-        from vllm_torchtpu.runner.tpu_runner import (
-            _get_padded_num_reqs_with_upper_limit,
-        )
+        global _GET_PADDED_NUM_REQS
+        padded = _GET_PADDED_NUM_REQS if envs.TPU_HOST_DFLASH_CACHES else None
+        if padded is None:
+            from vllm_torchtpu.runner.tpu_runner import (
+                _get_padded_num_reqs_with_upper_limit as padded,
+            )
 
-        padded_num_reqs = _get_padded_num_reqs_with_upper_limit(
-            num_reqs, self.runner.max_num_reqs
-        )
+            if envs.TPU_HOST_DFLASH_CACHES:
+                _GET_PADDED_NUM_REQS = padded
+
+        padded_num_reqs = padded(num_reqs, self.runner.max_num_reqs)
         zeros = self._zero_draft_lengths_cache.get(padded_num_reqs)
         if zeros is None:
             zeros = torch.zeros(

@@ -38,6 +38,7 @@ from vllm.v1.executor.ray_utils import (
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 
 from vllm_torchtpu import envs as tpu_envs
+from vllm_torchtpu.core import intake_gate
 from vllm_torchtpu.distributed.utils import set_node_kv_ip_port
 from vllm_torchtpu.executors.kv_block_override import reconcile_num_gpu_blocks_override
 from vllm_torchtpu.logger import init_logger
@@ -76,6 +77,15 @@ class RayDistributedExecutorV2(RayExecutorV2):
     MessageQueue-based control plane, while keeping TPU-specific cluster
     initialization and PyTorch TPU/XLA parallelisms.
     """
+
+    # The engine core's waits on these futures open VLLM_TPU_ENGINE_INTAKE_GATE.
+    def execute_model(self, scheduler_output, non_block=False):
+        out = super().execute_model(scheduler_output, non_block=non_block)
+        return intake_gate.watch(out) if non_block else out
+
+    def sample_tokens(self, grammar_output, non_block=False):
+        out = super().sample_tokens(grammar_output, non_block=non_block)
+        return intake_gate.watch(out) if non_block else out
 
     def _get_dp_geometry(self) -> tuple[int, int, int]:
         """Return (dp_size, dp_rank, slice_world_size) for this engine.

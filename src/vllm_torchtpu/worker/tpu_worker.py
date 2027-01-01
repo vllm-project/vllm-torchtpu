@@ -995,6 +995,8 @@ class TPUWorker(WorkerBase):
                     host_heap_report.experiments(self.rank, _release_free_host_heap)
             except Exception as e:  # noqa: BLE001
                 logger.warning("TPU_HOST_HEAP_REPORT diagnostics failed: %r", e)
+        if envs.TPU_HOST_ENVS_FREEZE:
+            envs.freeze_envs()
         if envs.TPU_RELEASE_JAX_CACHES:
             _release_jax_caches()
         # Before freeze_gc_heap(), whose collection then frees the graphs.
@@ -1003,6 +1005,9 @@ class TPUWorker(WorkerBase):
         # executables, KV bookkeeping); freezing it keeps a gen-2 collection
         # from scanning those objects mid-step.
         freeze_gc_heap()
+        from vllm_torchtpu.core.engine_gc import install_worker as install_worker_gc
+
+        install_worker_gc(self.vllm_config, rank=self.rank)
         maybe_attach_gc_debug_callback()
         _release_free_host_heap()
         if getattr(self.parallel_config, "numa_bind", False):

@@ -156,6 +156,10 @@ class AsyncTPUCopyState:
     # that lets get_output() leave the wait to the runner thread.
     handoff: TokenCopyHandoff | None = None
     step: int = 0
+    # TPU_HOST_ASYNC_PARSE_ONCE: (valid rows, gen lens) of the sampled ids,
+    # parsed once after wait() and shared by get_output() and
+    # _modify_prev_results().
+    _parsed_valid_tokens: tuple[list[list[int]], list[int]] | None = None
 
     @classmethod
     def from_device_chunks(
@@ -202,6 +206,11 @@ class AsyncTPUCopyState:
         self.copy_ready_event.synchronize()
         self.chunks_tpu = None
         self._spec_logprobs_tpu = None
+        if envs.TPU_HOST_ASYNC_PARSE_ONCE and self.handoff is not None:
+            # Populate `_parsed_valid_tokens` on the runner thread before
+            # waking the output thread so both threads never race on `.tolist()`
+            # or contend on the GIL right at the start of Phase 1.
+            self._ensure_parsed_valid_tokens()
         self.completed = True
         if self.handoff is not None:
             self.handoff.copy_done()
@@ -220,6 +229,38 @@ class AsyncTPUCopyState:
             else:
                 self._sampled_token_ids_cpu = torch.cat(trimmed, dim=0)
         return self._sampled_token_ids_cpu
+
+    def _ensure_parsed_valid_tokens(self) -> tuple[list[list[int]], list[int]]:
+        parsed = self._parsed_valid_tokens
+        if parsed is None:
+            selected = self.sampled_token_ids_cpu
+            if selected.numel() == 0:
+                parsed = ([], [])
+            else:
+                if selected.dim() == 1:
+                    selected = selected.unsqueeze(-1)
+                raw_rows = selected.tolist()
+                if selected.shape[-1] == 1:
+                    rows = raw_rows
+                    gen_lens = [1] * len(rows)
+                else:
+                    invalid = INVALID_TOKEN_ID
+                    rows = [[t for t in row if t != invalid] for row in raw_rows]
+                    gen_lens = [len(r) for r in rows]
+                parsed = (rows, gen_lens)
+            self._parsed_valid_tokens = parsed
+        return parsed
+
+    def parse_valid_token_ids(
+        self, limit: int | None = None
+    ) -> tuple[list[list[int]], list[int]]:
+        """(valid token rows, gen lens) of `sampled_token_ids_cpu`, cached
+        (TPU_HOST_ASYNC_PARSE_ONCE). Returns fresh row lists (callers clear
+        discarded rows)."""
+        rows, gen_lens = self._ensure_parsed_valid_tokens()
+        if limit is not None and limit < len(rows):
+            rows, gen_lens = rows[:limit], gen_lens[:limit]
+        return [list(r) for r in rows], list(gen_lens)
 
 
 @dataclass
@@ -277,7 +318,15 @@ class AsyncTPUModelRunnerOutput(AsyncModelRunnerOutput):
             selected_token_ids = selected_token_ids.unsqueeze(-1)
 
         max_gen_len = selected_token_ids.shape[-1]
-        if max_gen_len == 1:
+        if envs.TPU_HOST_ASYNC_PARSE_ONCE:
+            valid_sampled_token_ids, gen_lens = self.copy_state.parse_valid_token_ids()
+            if max_gen_len > 1 and self.copy_state.spec_logprobs:
+                self._model_runner_output.logprobs = spec_logprobs_lists(
+                    self.copy_state.spec_logprobs, gen_lens
+                )
+            for i in self.discard_sampled_tokens_req_indices:
+                valid_sampled_token_ids[i].clear()
+        elif max_gen_len == 1:
             valid_sampled_token_ids = selected_token_ids.tolist()
             for i in self.discard_sampled_tokens_req_indices:
                 valid_sampled_token_ids[i].clear()

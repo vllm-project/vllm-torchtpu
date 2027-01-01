@@ -146,10 +146,31 @@ PATCHES = (
         "vllm_torchtpu.core.compact_prompt_tokens:install_compact_prompt_tokens",
         _ENGINE,
     ),
+    # No-op unless TPU_COMPACT_PROMPT_WIRE.
+    Patch(
+        "vllm_torchtpu.core.compact_prompt_tokens:install_compact_prompt_wire",
+        _ENGINE,
+    ),
+    # No-op unless TPU_REUSE_PROMPT_BLOCK_HASHES.
+    Patch(
+        "vllm_torchtpu.core.prompt_hash_reuse:install_prompt_hash_reuse",
+        ("engine_core",),
+    ),
     # No-op unless TPU_COMPACT_SCHED_OUTPUT.
     Patch(
         "vllm_torchtpu.core.compact_sched_output:install_compact_sched_output",
         _ENGINE,
+    ),
+    # No-op unless VLLM_TPU_ENGINE_SWITCH_INTERVAL_US.
+    Patch(
+        "vllm_torchtpu.core.engine_switch_interval:set_engine_switch_interval",
+        ("engine_core",),
+    ),
+    # No-op unless VLLM_TPU_ENGINE_INTAKE_GATE. After the switch interval (its
+    # hand-over period).
+    Patch(
+        "vllm_torchtpu.core.intake_gate:install_engine_core",
+        ("engine_core",),
     ),
     # No-op unless VLLM_TPU_KV_LOAD_STARTS_PER_STEP.
     Patch(
