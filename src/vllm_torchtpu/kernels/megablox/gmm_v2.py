@@ -30,7 +30,6 @@ from vllm_torchtpu import envs
 from vllm_torchtpu.kernels import tight_vmem
 from vllm_torchtpu.kernels.megablox import scale_pairs
 
-
 # Util.
 
 
@@ -509,8 +508,9 @@ def requantize_fp8_colscale(
                 words_ref[:, pl.ds(0, rows // 2, 0), :], work_dtype
             )
         ratio_rows = to_w_order(ratio_rows)
-        w_blocks = w_work.reshape(num_blocks, qbs // rows, rows, tile_n) * (
-            ratio_rows[:, None]
+        w_blocks = (
+            w_work.reshape(num_blocks, qbs // rows, rows, tile_n)
+            * (ratio_rows[:, None])
         )
     return w_blocks.reshape(-1, tile_n).astype(fp8), col_scale
 
@@ -688,9 +688,8 @@ def generate_block_specs(
         )
     if cfgs.rhs_cfgs.has_scale:
         scale_cols = cfgs.tiles.tile_n
-        if cfgs.rhs_cfgs.packed_scale and cfgs.fuse_act is None:
-            if cfgs.scale_half < 0:
-                scale_cols //= 2  # bf16-pair words, one per column pair
+        if cfgs.rhs_cfgs.packed_scale and cfgs.fuse_act is None and cfgs.scale_half < 0:
+            scale_cols //= 2  # bf16-pair words, one per column pair
         rhs_scale_block_spec = pl.BlockSpec(
             (None, cfgs.num_quant_blocks_per_tile_k, 1, scale_cols),
             index_map.rhs_scale_index_map,
@@ -976,9 +975,7 @@ def inner_kernel(
             else:
                 unroll_n = unroll
             if num_pairs > 0:
-                lax.fori_loop(
-                    0, num_pairs, pair, 0, unroll=min(unroll_n, num_pairs)
-                )
+                lax.fori_loop(0, num_pairs, pair, 0, unroll=min(unroll_n, num_pairs))
             if not compact:
                 deq(num_chunks - 1, buf_b)
                 mm(num_chunks - 2, buf_a)
@@ -1075,12 +1072,13 @@ def inner_kernel(
 
         # Step 2: Matmul.
         acc_list = []
-        if chunk_mode is not None and rhs_pre is None and fp8_rhs is None and (
-            col_scale is None
-        ) and (
-            _pipe_bucket(bucket_m)
-        ) and (
-            is_first_k_step and is_last_k_step and valid_k == 0
+        if (
+            chunk_mode is not None
+            and rhs_pre is None
+            and fp8_rhs is None
+            and (col_scale is None)
+            and (_pipe_bucket(bucket_m))
+            and (is_first_k_step and is_last_k_step and valid_k == 0)
         ):
             # Dequantize + matmul one MXU column chunk at a time (rolled loop
             # for "roll", unrolled for "chunk"): the same per-chunk operands
@@ -1091,8 +1089,11 @@ def inner_kernel(
                 chunk_epilogue = "a" not in spec and not cfgs.rhs_cfgs.has_bias
                 iters_override = (pipe_buckets or {}).get(bucket_m)
                 acc = _pipe_matmul(
-                    bucket_m, iters_override or int(digits or 1), chunk_epilogue,
-                    "c" in spec, iters="i" in spec or iters_override is not None,
+                    bucket_m,
+                    iters_override or int(digits or 1),
+                    chunk_epilogue,
+                    "c" in spec,
+                    iters="i" in spec or iters_override is not None,
                     deferred="d" in spec,
                 )
                 if acc is None:
@@ -1267,9 +1268,7 @@ def inner_kernel(
             for b in bucket_sizes
         ]
         if cfgs.tiles.buckets:
-            k1_idx = sum(
-                (m_end_local > b).astype(jnp.int32) for b in bucket_sizes[:-1]
-            )
+            k1_idx = sum((m_end_local > b).astype(jnp.int32) for b in bucket_sizes[:-1])
         else:
             k1_idx = (m_end_local - 1) // cfgs.tiles.bucket_base
         if os.environ.get("TPU_GMM_V2_K1_PROBE") == "dummy":
@@ -1279,8 +1278,11 @@ def inner_kernel(
             # Diagnostic: one extra never-taken full-size body.
             k1_branches.append(
                 functools.partial(
-                    _matmul, is_first_k_step=True, is_last_k_step=True,
-                    bucket_m=bucket_sizes[-1], rhs_pre=rhs_pre,
+                    _matmul,
+                    is_first_k_step=True,
+                    is_last_k_step=True,
+                    bucket_m=bucket_sizes[-1],
+                    rhs_pre=rhs_pre,
                 )
             )
         if len(k1_branches) == 1:
@@ -1329,9 +1331,7 @@ def inner_kernel(
     ]
     # Smallest bucket covering rows [0, m_end_local); m_end_local >= 1.
     if cfgs.tiles.buckets:
-        bucket_idx = sum(
-            (m_end_local > b).astype(jnp.int32) for b in bucket_sizes[:-1]
-        )
+        bucket_idx = sum((m_end_local > b).astype(jnp.int32) for b in bucket_sizes[:-1])
     else:
         bucket_idx = (m_end_local - 1) // cfgs.tiles.bucket_base
     lax.switch(bucket_idx, branches)
@@ -1408,23 +1408,25 @@ def _k1_body_mode(cfgs: "GmmConfigs") -> str | None:
         and all(cfgs.fp8_rhs_dtype(b) is None for b in cfgs.tiles.bucket_sizes)
     ):
         mode = "single"
-    if mode != "single" and any(
-        cfgs.uses_fp8_w8a8(b) for b in cfgs.tiles.bucket_sizes
-    ):
+    if mode != "single" and any(cfgs.uses_fp8_w8a8(b) for b in cfgs.tiles.bucket_sizes):
         # TPU_GMM_FP8_W8A8 takes precedence: hoist / roll / chunk / pipe
         # dequantize the rhs to bf16, which the fp8 x fp8 buckets replace.
         _log_once(
             "w8a8_k1",
             "gmm_v2 TPU_GMM_FP8_W8A8 overrides %s=%s on prefill calls "
             "(size_m=%d): k1 body falls back to single",
-            _K1_BODY_ENV, mode, cfgs.dims.size_m,
+            _K1_BODY_ENV,
+            mode,
+            cfgs.dims.size_m,
         )
         mode = "single"
     if mode not in _k1_body_logged:
         _k1_body_logged.add(mode)
         args = (
             "gmm_v2 %s=%s on: one first_last body per bucket (pipe buckets %s)",
-            _K1_BODY_ENV, mode, _pipe_buckets_env(),
+            _K1_BODY_ENV,
+            mode,
+            _pipe_buckets_env(),
         )
         try:
             from vllm_torchtpu.logger import init_logger
@@ -1723,6 +1725,7 @@ def run_gmm_pipeline(
     (lhs_spec, rhs_spec), out_spec = generate_block_specs(metadata_ref, cfgs)
 
     if cfgs.fuse_act is not None:
+
         def up_half(x):
             return x.at[..., cfgs.out_size_n :]
 
@@ -1987,9 +1990,9 @@ _DECODE_W13_ENV = "TPU_GMM_V2_DECODE_W13"
 
 
 @functools.cache
-def _tile_env() -> (
-    tuple[tuple[int, tuple[int, ...], int | None] | None, tuple[int, int, int] | None]
-):
+def _tile_env() -> tuple[
+    tuple[int, tuple[int, ...], int | None] | None, tuple[int, int, int] | None
+]:
     prefill = decode_w13 = None
     raw = os.environ.get(_PREFILL_TILES_ENV, "").strip()
     if raw:
@@ -2000,7 +2003,9 @@ def _tile_env() -> (
             sorted({int(b) for b in bks.replace("/", ",").split(",") if b.strip()})
         )
         if not buckets or buckets[-1] != int(tm):
-            raise ValueError(f"{_PREFILL_TILES_ENV}={raw!r}: buckets must end at tile_m")
+            raise ValueError(
+                f"{_PREFILL_TILES_ENV}={raw!r}: buckets must end at tile_m"
+            )
         prefill = (int(tm), buckets, int(max_m) if max_m else None)
     raw = os.environ.get(_DECODE_W13_ENV, "").strip()
     if raw:
@@ -2018,7 +2023,12 @@ def _log_tile_env_once(name: str, dims: Dimensions, tiles: TileSizes) -> None:
     _tile_env_logged.add(name)
     args = (
         "gmm_v2 tile override %s=%s applied (size_m=%d k=%d n=%d): %s",
-        name, os.environ.get(name), dims.size_m, dims.size_k, dims.size_n, tiles,
+        name,
+        os.environ.get(name),
+        dims.size_m,
+        dims.size_k,
+        dims.size_n,
+        tiles,
     )
     try:
         from vllm_torchtpu.logger import init_logger
@@ -2482,8 +2492,11 @@ def get_metadata(cfgs: GmmConfigs) -> dict[str, str | int | float]:
             ("w8a8", cfgs.dims.size_k, cfgs.dims.size_n),
             "gmm_v2 TPU_GMM_FP8_W8A8 on: size_m=%d k=%d n=%d tile_m=%d buckets "
             "%s run fp8 x fp8 (rhs e4m3 per-column, lhs e4m3 per-row scales)",
-            cfgs.dims.size_m, cfgs.dims.size_k, cfgs.dims.size_n,
-            cfgs.tiles.tile_m, w8a8,
+            cfgs.dims.size_m,
+            cfgs.dims.size_k,
+            cfgs.dims.size_n,
+            cfgs.tiles.tile_m,
+            w8a8,
         )
     return ret
 
@@ -2891,7 +2904,11 @@ def _log_stream_once(size_m: int, chunk: int, slots: int, max_m: int) -> None:
     args = (
         "TPU_GMM_V2_DECODE_STREAM=%s on: gmm_v2_mlp size_m=%d runs the streamed "
         "decode MLP kernel (chunk rows %d, slots %d, max size_m %d)",
-        os.environ.get("TPU_GMM_V2_DECODE_STREAM"), size_m, chunk, slots, max_m,
+        os.environ.get("TPU_GMM_V2_DECODE_STREAM"),
+        size_m,
+        chunk,
+        slots,
+        max_m,
     )
     try:
         from vllm_torchtpu.logger import init_logger
@@ -2903,9 +2920,33 @@ def _log_stream_once(size_m: int, chunk: int, slots: int, max_m: int) -> None:
         logging.getLogger(__name__).info(*args)
 
 
+def decode_stream_applies(lhs, rhs1, rhs2, rhs1_scale, rhs2_scale, fuse_act) -> bool:
+    """Whether gmm_v2_mlp runs these operands as gmm_decode_stream (static)."""
+    stream = _decode_stream_spec()
+    if stream is None:
+        return False
+    from vllm_torchtpu.kernels.megablox import gmm_decode_stream
+
+    chunk, _, max_m = stream
+    size_m = lhs.shape[0]
+    padded = align_to(size_m, _get_lhs_sublane_size(lhs.dtype, size_m))
+    lhs = jax.ShapeDtypeStruct((padded, lhs.shape[1]), lhs.dtype)
+    return (
+        gmm_decode_stream.eligible(
+            lhs, rhs1, rhs2, rhs1_scale, rhs2_scale, fuse_act, chunk, max_m
+        )
+        is None
+    )
+
+
 @jax.jit(
     static_argnames=[
-        "fuse_act", "preferred_element_type", "maybe_quantize_lhs", "max_group_size"
+        "fuse_act",
+        "preferred_element_type",
+        "maybe_quantize_lhs",
+        "max_group_size",
+        "zero_tail",
+        "row_mask",
     ]
 )
 def gmm_v2_mlp(
@@ -2921,8 +2962,10 @@ def gmm_v2_mlp(
     preferred_element_type: jnp.dtype | None = None,
     maybe_quantize_lhs: bool = True,
     max_group_size: int | None = None,
+    zero_tail: bool = False,
+    row_mask: bool = False,
     lhs_scale: jax.Array | None = None,
-) -> jax.Array:
+) -> jax.Array | tuple[jax.Array, jax.Array]:
     """gmm_v2(gmm_v2(lhs, rhs1, fuse_act), rhs2) for an MoE expert MLP.
 
     For decode-sized tiles the two run in one kernel (kernel_mlp), which loads
@@ -2966,6 +3009,7 @@ def gmm_v2_mlp(
     elif jnp.isscalar(group_offset):
         group_offset = group_offset[None]
     if lhs_scale is not None:
+        assert not row_mask
         if padded_size_m != size_m:
             lhs_scale = jnp.pad(lhs_scale, ((0, padded_size_m - size_m), (0, 0)))
         return two_calls()[:size_m]
@@ -2981,7 +3025,12 @@ def gmm_v2_mlp(
             is None
         ):
             _log_stream_once(padded_size_m, chunk, slots, max_m)
-            return gmm_decode_stream.gmm_decode_stream_mlp(
+            assert (
+                fuse_act is not None
+                and rhs1_scale is not None
+                and rhs2_scale is not None
+            )
+            out = gmm_decode_stream.gmm_decode_stream_mlp(
                 lhs,
                 rhs1,
                 rhs2,
@@ -2994,7 +3043,16 @@ def gmm_v2_mlp(
                 chunk_rows=chunk,
                 slots=slots,
                 max_group_size=max_group_size,
-            )[:size_m]
+                zero_tail=zero_tail,
+                row_mask=row_mask,
+            )
+            if row_mask:
+                assert isinstance(out, tuple)
+                return out[0][:size_m], out[1][:size_m]
+            assert not isinstance(out, tuple)
+            return out[:size_m]
+    if row_mask:
+        raise ValueError("row_mask needs the gmm_decode_stream path")
     vmem_limit_bytes = int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.9)
 
     # kernel_mlp reads the scales as f32; two_calls lets gmm_v2 decide.

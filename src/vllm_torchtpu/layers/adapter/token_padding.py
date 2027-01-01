@@ -61,7 +61,9 @@ class TokenPaddingState:
         if reuse:
             logger.info_once(
                 "TPU_HOST_TOKEN_PADDING_REUSE=1: keeping the device token-padding "
-                "masks of the last %d (valid, padded) splits", cls.REUSED_MASKS)
+                "masks of the last %d (valid, padded) splits",
+                cls.REUSED_MASKS,
+            )
         return cls(local_padding_mask=local_padding_mask, reuse=reuse)
 
     def update(self, local_valid_tokens: int, local_padded_tokens: int) -> None:
@@ -197,6 +199,36 @@ def zero_routing_weights_for_padding(
         is_padding[:, None], torch.zeros_like(topk_weights), topk_weights
     )
     return topk_ids, topk_weights
+
+
+def routing_padding_covered() -> bool:
+    """Whether `routing_padding_mask` covers `zero_routing_weights_for_padding`
+    without touching any traced tensor (True with no padding state or single
+    DP/PCP rank; False under DP/PCP, whose mask is all-gathered)."""
+    if _padding_state is None:
+        return True
+    from vllm.distributed.parallel_state import get_dp_group
+
+    from vllm_torchtpu.distributed.pcp import get_pcp_group
+
+    dp_group = get_dp_group()
+    pcp_group = get_pcp_group()
+    dp_size = int(dp_group.world_size) if dp_group is not None else 1
+    pcp_size = int(pcp_group.world_size) if pcp_group is not None else 1
+    return dp_size <= 1 and pcp_size <= 1
+
+
+def routing_padding_mask(num_tokens: int) -> tuple[torch.Tensor | None, bool]:
+    """``(is_padding, covered)`` for a kernel that zeroes the padded rows'
+    routing weights itself (TPU_MOE_ROUTE_GLUE_KERNEL): the local bool mask
+    ``[num_tokens]`` and whether applying it replaces
+    `zero_routing_weights_for_padding` (True with no padding state: nothing
+    to zero; False under DP/PCP, whose mask is all-gathered there)."""
+    if _padding_state is None:
+        return None, True
+    if not routing_padding_covered():
+        return None, False
+    return _padding_state.get_local_padding_mask(num_tokens), True
 
 
 def mask_router_logits_for_padding(router_logits: torch.Tensor) -> torch.Tensor:

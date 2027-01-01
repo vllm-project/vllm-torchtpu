@@ -153,7 +153,9 @@ def _compile(fn, avals, own_thread: bool) -> None:
         pool.submit(lambda: jax.jit(fn).lower(*avals).compile()).result()
 
 
-def _pick(kernel, kw, compiler_params, args, probe_mesh=None) -> int:
+def _pick(
+    kernel, kw, compiler_params, args, probe_mesh=None, min_vmem_bytes: int = 0
+) -> int:
     limit = compiler_params.vmem_limit_bytes
     avals = jax.tree.map(_aval, args)
     key = (
@@ -167,6 +169,7 @@ def _pick(kernel, kw, compiler_params, args, probe_mesh=None) -> int:
         ),
         limit,
         probe_mesh,
+        min_vmem_bytes,
     )
     if key in _picked:
         return _picked[key]
@@ -175,6 +178,8 @@ def _pick(kernel, kw, compiler_params, args, probe_mesh=None) -> int:
     for cand in _CANDIDATES:
         if cand >= limit:
             break
+        if min_vmem_bytes and cand < min_vmem_bytes:
+            continue
         cp = dataclasses.replace(compiler_params, vmem_limit_bytes=cand)
         try:
             _compile(_probe(kernel, kw, cp, mesh), avals, mesh is not None)
@@ -199,18 +204,27 @@ def _pick(kernel, kw, compiler_params, args, probe_mesh=None) -> int:
     return chosen
 
 
-def pallas_call(kernel, *, compiler_params=None, probe_mesh=None, **kw):
+def pallas_call(
+    kernel,
+    *,
+    compiler_params=None,
+    probe_mesh=None,
+    min_vmem_bytes: int = 0,
+    **kw,
+):
     limit = getattr(compiler_params, "vmem_limit_bytes", None)
     if (
         not _enabled()
+        or compiler_params is None
         or limit is None
         or limit <= _CANDIDATES[0]
         or kw.get("name") in _SKIP
+        or not any(min_vmem_bytes <= cand < limit for cand in _CANDIDATES)
     ):
         return pl.pallas_call(kernel, compiler_params=compiler_params, **kw)
 
     def run(*args):
-        lim = _pick(kernel, kw, compiler_params, args, probe_mesh)
+        lim = _pick(kernel, kw, compiler_params, args, probe_mesh, min_vmem_bytes)
         cp = dataclasses.replace(compiler_params, vmem_limit_bytes=lim)
         return pl.pallas_call(kernel, compiler_params=cp, **kw)(*args)
 

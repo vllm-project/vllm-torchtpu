@@ -47,6 +47,7 @@ from vllm_torchtpu.layers.adapter.custom_ops.optimization_barrier_op import (
 )
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
     combine_col_blocks,
+    route_plan_fold_tokens,
     tc_combine_min_tokens,
 )
 from vllm_torchtpu.logger import init_logger
@@ -97,8 +98,7 @@ class GatherRoute(NamedTuple):
     shared_down: tuple[torch.Tensor, torch.Tensor] | None
     residual: torch.Tensor | None = None
     local_shared: (
-        Callable[[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]
-        | None
+        Callable[[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]] | None
     ) = None
 
     def with_local_shared(
@@ -364,12 +364,16 @@ class MiniMaxM3MoE(nn.Module):
         if self._shared_in_combine(hidden_states.shape[0]):
             return self._forward_shared_in_combine(hidden_states, router_logits, rows)
         if rows is None:
-            return self.experts(hidden_states=hidden_states, router_logits=router_logits)
+            return self.experts(
+                hidden_states=hidden_states, router_logits=router_logits
+            )
         # The shared expert runs inside the MoE runner on hidden_states; hand
         # it the e4m3 rows for the duration of this call.
         self.shared_experts.__dict__["_e4m3_rows"] = rows
         try:
-            return self.experts(hidden_states=hidden_states, router_logits=router_logits)
+            return self.experts(
+                hidden_states=hidden_states, router_logits=router_logits
+            )
         finally:
             self.shared_experts.__dict__.pop("_e4m3_rows", None)
 
@@ -618,21 +622,41 @@ class MiniMaxM3MoE(nn.Module):
         """Hidden-column blocks in which the shared-in-combine combine writes
         this step's output (`combine_col_blocks`), each of which the caller
         may reduce-scatter as soon as it is written; 1 on any other path."""
-        if not self._shared_in_combine(num_tokens):
+        if num_tokens % tc_combine.TOKEN_BLOCK != 0 or not self._shared_in_combine(
+            num_tokens
+        ):
             return 1
         return combine_col_blocks(num_tokens, hidden)
 
     def _shared_in_combine(self, num_tokens: int) -> bool:
         """TPU_MINIMAX_M3_SHARED_IN_COMBINE on a step whose layer reduces the
-        MoE output itself (SP steps: the runner would return shared + routed
-        unreduced), with the plain GMM path, routing weights carrying the
-        routed scale, an e4m3 per-channel shared down_proj, and a token count
-        the TensorCore combine tiles (other steps keep the runner's graph)."""
-        if (
-            num_tokens % tc_combine.TOKEN_BLOCK
-            or num_tokens < envs.TPU_MINIMAX_M3_SHARED_IN_COMBINE_MIN_TOKENS
-        ):
+        MoE output itself (SP steps or ar_norm-armed decode steps: the runner
+        would return shared + routed unreduced), with the plain GMM path,
+        routing weights carrying the routed scale, an e4m3 per-channel shared
+        down_proj, and a token count tiled either by tc_combine (TOKEN_BLOCK)
+        or by the folded decode kernel (`route_plan_fold_tokens`, 16-row align)."""
+        if num_tokens < envs.TPU_MINIMAX_M3_SHARED_IN_COMBINE_MIN_TOKENS:
             return False
+        if num_tokens % tc_combine.TOKEN_BLOCK:
+            if num_tokens % 16:
+                return False
+            routed = self.experts.routed_experts
+            moe_cfg = routed.__dict__.get("moe_config")
+            w13 = (
+                routed._parameters.get("w13_weight")
+                if isinstance(routed, nn.Module)
+                else routed.__dict__.get("w13_weight")
+            )
+            if (
+                moe_cfg is None
+                or w13 is None
+                or not route_plan_fold_tokens(
+                    num_tokens,
+                    moe_cfg.experts_per_token,
+                    int(w13.shape[0]),
+                )
+            ):
+                return False
         return (
             self.experts.moe_config.skip_final_all_reduce
             and self._shared_in_combine_layer()

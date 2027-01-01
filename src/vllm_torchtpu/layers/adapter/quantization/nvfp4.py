@@ -723,13 +723,27 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
                 layer, x, router_logits, want_plan
             )
             return topk_weights, topk_ids, None, plan
+        skip_padded = envs.TPU_MOE_NVFP4_SKIP_PADDED and envs.TPU_MOE_SKIP_PADDED_TOKENS
+        padding_done = False
         if picks is None:
-            topk_weights, topk_ids = moe_routing.route(layer, x, router_logits)
+            assert router_logits is not None
+            if skip_padded and moe_routing.route_glue_taken(
+                layer, router_logits, moe_routing._get_topk_weights_dtype(x.dtype)
+            ):
+                # TPU_MOE_ROUTE_GLUE_KERNEL: the routing kernel zeroes the
+                # padded rows' weights (no [T, top_k] XLA select after it).
+                # Check coverage without touching the mask tensor here so
+                # select_experts reads e_score_correction_bias before
+                # local_padding_mask (matching non-kernel bucket FX order).
+                padding_done = token_padding.routing_padding_covered()
+            topk_weights, topk_ids = moe_routing.route(
+                layer, x, router_logits, apply_padding_mask=padding_done
+            )
         else:
             topk_weights, topk_ids = picks
         if moe_route_trace.ENABLED:
             moe_route_trace.record(layer, topk_ids)
-        if envs.TPU_MOE_NVFP4_SKIP_PADDED and envs.TPU_MOE_SKIP_PADDED_TOKENS:
+        if skip_padded and not padding_done:
             # Padded rows get zero weights, so the grouped matmul skips them
             # (skip_padded_tokens) instead of reading their experts' weights.
             topk_ids, topk_weights = token_padding.zero_routing_weights_for_padding(

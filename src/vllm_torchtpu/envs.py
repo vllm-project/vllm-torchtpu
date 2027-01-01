@@ -232,6 +232,15 @@ if TYPE_CHECKING:
     TPU_MOE_ROUTE_SELECT_MAX_TOKENS: int = 512
     TPU_MOE_ROUTE_SELECT_ROUTER_MAX_TOKENS: int = 512
     TPU_MOE_ROUTE_SELECT_FOLD: bool = True
+    TPU_MOE_DECODE_STREAM_ZERO_TAIL: bool = False
+    TPU_MOE_DECODE_STREAM_ROW_MASK: bool = False
+    TPU_MOE_DECODE_STREAM_FOLD_FAST_PLAN: str = ""
+    TPU_MOE_ROUTE_PREP: bool = False
+    TPU_MOE_ROUTE_GLUE_KERNEL: bool = False
+    TPU_MOE_ROUTE_GLUE_MIN_ROWS: int = 1
+    TPU_MOE_ROUTE_GLUE_MAX_ROWS: int = 0
+    TPU_MOE_ROUTE_GLUE_FLAT_MIN_ROWS: int = 1024
+    TPU_MOE_ROUTE_GLUE_SMALL_MAX_ROWS: int = 0
     TPU_MOE_NVFP4_SKIP_PADDED: bool = False
     TPU_MINIMAX_M3_INDEXER_DECODE_OPT: str = ""
     TPU_MINIMAX_M3_INDEXER_PREFILL_OPT: str = ""
@@ -948,9 +957,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Enable the blockwise Pallas quantized matmul kernel for dense linears.
     "ENABLE_QUANTIZED_MATMUL_KERNEL": env_bool("ENABLE_QUANTIZED_MATMUL_KERNEL"),
     # Runtime block size for dense linear weight requantization.
-    "REQUANTIZE_BLOCK_SIZE": lambda: int(block_size)
-    if (block_size := os.getenv("REQUANTIZE_BLOCK_SIZE")) is not None
-    else None,
+    "REQUANTIZE_BLOCK_SIZE": lambda: (
+        int(block_size)
+        if (block_size := os.getenv("REQUANTIZE_BLOCK_SIZE")) is not None
+        else None
+    ),
     # Runtime dtype for dense linear weight requantization.
     "REQUANTIZE_WEIGHT_DTYPE": lambda: os.getenv(
         "REQUANTIZE_WEIGHT_DTYPE", "float8_e4m3fn"
@@ -977,9 +988,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # MOE_FUSED_EP_ENABLE_W4A8 use the kernel's smallest supported block.
     # Selecting MOE_FUSED_EP_KERNEL_IMPL=adaptive also does this automatically.
     # Other MoE paths retain their default, including explicit requantization.
-    "MOE_REQUANTIZE_BLOCK_SIZE": lambda: int(block_size)
-    if (block_size := os.getenv("MOE_REQUANTIZE_BLOCK_SIZE")) is not None
-    else None,
+    "MOE_REQUANTIZE_BLOCK_SIZE": lambda: (
+        int(block_size)
+        if (block_size := os.getenv("MOE_REQUANTIZE_BLOCK_SIZE")) is not None
+        else None
+    ),
     # Storage dtype of the block scales MOE_REQUANTIZE_BLOCK_SIZE produces for
     # NVFP4 experts on the GMM path. bfloat16 halves the scale bytes every
     # decode step streams per hit expert (two columns per int32 word,
@@ -1159,9 +1172,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # verifies it by one all-to-all under TPU_SPEC_VERIFY_ROW_SPLIT (else an
     # all-gather of the selected rows). Same draws and same q as the gathered
     # path; no full-vocab gather of the draft logits. Default off.
-    "TPU_MINIMAX_M3_DSPARK_VP_Q": env_bool(
-        "TPU_MINIMAX_M3_DSPARK_VP_Q", default=False
-    ),
+    "TPU_MINIMAX_M3_DSPARK_VP_Q": env_bool("TPU_MINIMAX_M3_DSPARK_VP_Q", default=False),
     # A DCP-sharded draft attention layer whose KV head spans two ranks
     # merges the two partials in one Pallas exchange
     # (kernels/collectives/pair_lse_merge.py) instead of cp_lse_ag_out_rs's
@@ -2188,6 +2199,32 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_DECODE_STREAM_FOLD_COMPACT": env_str(
         "TPU_MOE_DECODE_STREAM_FOLD_COMPACT", ""
     ),
+    # Unified decode fold bucket schedule for gmm_decode_stream_fold:
+    # "+"-separated flags anchored by "fp128" (e.g.
+    # "fp128+1acc+rauto3+fw2+rc0+m256+hsc+fcb+w8a8f128"). Empty = legacy plan().
+    "TPU_MOE_DECODE_STREAM_FOLD_FAST_PLAN": env_str(
+        "TPU_MOE_DECODE_STREAM_FOLD_FAST_PLAN", ""
+    ),
+    # Zero tail rows past the computed prefix inside gmm_decode_stream_mlp so
+    # the dense one-hot combine drops its row mask. Default off.
+    "TPU_MOE_DECODE_STREAM_ZERO_TAIL": env_bool("TPU_MOE_DECODE_STREAM_ZERO_TAIL"),
+    # Return the int32 [M, 1] row mask from gmm_decode_stream_mlp in VMEM so
+    # the dense one-hot combine avoids XLA iota + HBM mask. Default off.
+    "TPU_MOE_DECODE_STREAM_ROW_MASK": env_bool("TPU_MOE_DECODE_STREAM_ROW_MASK"),
+    # Run EP decode routing prep (remap, counting sort, group sizes, one-hot
+    # perm/comb matrices) in one Pallas kernel (kernels/megablox/moe_route_prep.py).
+    "TPU_MOE_ROUTE_PREP": env_bool("TPU_MOE_ROUTE_PREP"),
+    # Fuse biased top-k router tail (bias, top-k, gather, renorm, scale, cast,
+    # padding mask) into one Pallas kernel (kernels/moe_route_glue.py). Bit-exact.
+    "TPU_MOE_ROUTE_GLUE_KERNEL": env_bool("TPU_MOE_ROUTE_GLUE_KERNEL", default=False),
+    "TPU_MOE_ROUTE_GLUE_MIN_ROWS": env_int("TPU_MOE_ROUTE_GLUE_MIN_ROWS", 1),
+    "TPU_MOE_ROUTE_GLUE_MAX_ROWS": env_int("TPU_MOE_ROUTE_GLUE_MAX_ROWS", 0),
+    "TPU_MOE_ROUTE_GLUE_FLAT_MIN_ROWS": env_int(
+        "TPU_MOE_ROUTE_GLUE_FLAT_MIN_ROWS", 1024
+    ),
+    "TPU_MOE_ROUTE_GLUE_SMALL_MAX_ROWS": env_int(
+        "TPU_MOE_ROUTE_GLUE_SMALL_MAX_ROWS", 0
+    ),
     # MSA indexer decode (transposed block_q class, folded 4-bit pages)
     # options, comma-separated: "issue" = a full page group starts its page
     # copies without a per-page live check or block-table clamp; "slots<N>" =
@@ -2378,9 +2415,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "TPU_MLA_MASKED_DENSE_MAX_KV_LEN"
     ),
     # Most model length cap for TPU compile bucketing
-    "VLLM_TPU_MOST_MODEL_LEN": lambda: int(val)
-    if (val := os.getenv("VLLM_TPU_MOST_MODEL_LEN")) is not None
-    else None,
+    "VLLM_TPU_MOST_MODEL_LEN": lambda: (
+        int(val) if (val := os.getenv("VLLM_TPU_MOST_MODEL_LEN")) is not None else None
+    ),
     # Skip padded tokens from MoE, otherwise they will route like
     # real tokens and activate experts whose output is thrown away.
     "TPU_MOE_SKIP_PADDED_TOKENS": env_bool("TPU_MOE_SKIP_PADDED_TOKENS"),
@@ -2718,9 +2755,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Parse sampled_token_ids_cpu once per step and share between get_output()
     # and _modify_prev_results(). Default off.
-    "TPU_HOST_ASYNC_PARSE_ONCE": env_bool(
-        "TPU_HOST_ASYNC_PARSE_ONCE", default=False
-    ),
+    "TPU_HOST_ASYNC_PARSE_ONCE": env_bool("TPU_HOST_ASYNC_PARSE_ONCE", default=False),
     # After warm-up, cache immutable env var reads directly on module globals.
     "TPU_HOST_ENVS_FREEZE": env_bool("TPU_HOST_ENVS_FREEZE", default=False),
     # Cache DFlash per-step Python lookups/imports and use bisect_left for
@@ -2904,16 +2939,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 0 = the arithmetic device-order layout (the one every disaggregated
     # Raiden pair was verified with before #587; also the only option on a
     # torch_tpu older than 2026-08-13, which lacks the API).
-    "TPU_PCP_TOPOLOGY_AWARE_MESH": lambda: os.getenv("TPU_PCP_TOPOLOGY_AWARE_MESH", "1")
-    .strip()
-    .lower()
-    not in ("0", "false", "off", "no"),
+    "TPU_PCP_TOPOLOGY_AWARE_MESH": lambda: (
+        os.getenv("TPU_PCP_TOPOLOGY_AWARE_MESH", "1").strip().lower()
+        not in ("0", "false", "off", "no")
+    ),
     # Pipelined double-buffered DMA staging in ragged_kv_cache_update and fused
     # query DMA layout in RPA v3.
-    "USE_RPA_PIPELINED_DMA_STAGING": lambda: env_bool("USE_RPA_PIPELINED_DMA_STAGING")()
-    or env_bool("USE_PIPELINED_DMA_STAGING")(),
-    "USE_PIPELINED_DMA_STAGING": lambda: env_bool("USE_PIPELINED_DMA_STAGING")()
-    or env_bool("USE_RPA_PIPELINED_DMA_STAGING")(),
+    "USE_RPA_PIPELINED_DMA_STAGING": lambda: (
+        env_bool("USE_RPA_PIPELINED_DMA_STAGING")()
+        or env_bool("USE_PIPELINED_DMA_STAGING")()
+    ),
+    "USE_PIPELINED_DMA_STAGING": lambda: (
+        env_bool("USE_PIPELINED_DMA_STAGING")()
+        or env_bool("USE_RPA_PIPELINED_DMA_STAGING")()
+    ),
     # Enables the block-major KV cache layout for Raiden offloading. Bundles all
     # attention layer fragments into a single contiguous array in HBM, collapsing
     # per-block transfers from F independent DMAs into a single hardware DMA.

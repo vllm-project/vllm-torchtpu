@@ -53,9 +53,16 @@ def pack(scale: jax.Array) -> jax.Array:
     return lax.bitcast_convert_type(lo | (hi.astype(jnp.uint32) << 16), PACKED_DTYPE)
 
 
-def unpack_half(words: jax.Array, high: bool) -> jax.Array:
-    """f32 values of the low (columns < N / 2) or high halves of int32 words."""
-    bits = words & jnp.int32(-65536) if high else lax.shift_left(words, jnp.int32(16))
+def unpack_half(words: jax.Array, high: bool | int | jax.Array) -> jax.Array:
+    """f32 values of the low (columns < N / 2) or high halves of int32 words;
+    ``high`` a bool, int 0 / 1, or traced 0 / 1 (the same bits either way)."""
+    if isinstance(high, (bool, int)):
+        bits = (
+            words & jnp.int32(-65536) if high else lax.shift_left(words, jnp.int32(16))
+        )
+    else:
+        low = (1 - high).astype(jnp.int32)
+        bits = lax.shift_left(words, jnp.int32(16) * low) & jnp.int32(-65536)
     return lax.bitcast_convert_type(bits, jnp.float32)
 
 

@@ -57,7 +57,7 @@ def supported(num_tokens: int, topk: int, local_num_experts: int) -> bool:
     return (
         0 < num_tokens <= MAX_TOKENS
         and num_tokens % 16 == 0
-        and 1 <= topk
+        and topk >= 1
         and num_tokens * topk <= MAX_ROUTES
         and local_num_experts + 1 <= _LANES
     )
@@ -112,8 +112,16 @@ def _routes(start_ref, ids_ref, w_ref, *, num_experts, skip_padded):
 
 
 def _kernel(
-    start_ref, ids_ref, w_ref, sizes_ref, dispatch_ref, combine_ref, computed_ref,
-    *, num_experts, skip_padded,
+    start_ref,
+    ids_ref,
+    w_ref,
+    sizes_ref,
+    dispatch_ref,
+    combine_ref,
+    computed_ref,
+    *,
+    num_experts,
+    skip_padded,
 ):
     t, topk = ids_ref.shape
     m = t * topk
@@ -142,8 +150,16 @@ def _kernel(
 
 
 def _fold_kernel(
-    start_ref, ids_ref, w_ref, sizes_ref, revert_t_ref, weights_ref, valid_ref,
-    *, num_experts, skip_padded,
+    start_ref,
+    ids_ref,
+    w_ref,
+    sizes_ref,
+    revert_t_ref,
+    weights_ref,
+    valid_ref,
+    *,
+    num_experts,
+    skip_padded,
 ):
     t, topk = ids_ref.shape
     pos, w, counts = _routes(
@@ -161,14 +177,22 @@ def _fold_kernel(
     revert_t_ref[...] = cols.T[:topk].astype(jnp.int32)
     weights_ref[...] = w.astype(weights_ref.dtype)
     sizes_ref[...] = counts[:, :num_experts].astype(jnp.int32)
-    valid = jnp.sum(jnp.where(lane[:1] < num_experts, counts, 0.0))
-    valid_ref[0] = valid.astype(jnp.int32)
+    valid = jnp.sum(
+        jnp.where(lane[:1] < num_experts, counts, 0.0), axis=1, keepdims=True
+    )
+    # Emit valid_count in VMEM [1, _LANES] matching moe_route_select (avoids
+    # mixed SMEM/HBM output_memory_space_colors and DMA writeback stall).
+    valid_ref[...] = jnp.broadcast_to(valid.astype(jnp.int32), valid_ref.shape)
 
 
 @functools.partial(
     jax.jit,
     static_argnames=(
-        "num_experts", "skip_padded", "dispatch_dtype", "combine_dtype", "interpret",
+        "num_experts",
+        "skip_padded",
+        "dispatch_dtype",
+        "combine_dtype",
+        "interpret",
     ),
 )
 def route_plan(
@@ -214,8 +238,18 @@ def route_plan(
 
 
 # `fold_plan` builds no [T, T * K] matrices: its largest values are the
-# [T, T] prefix operand and a few f32 [T, 128], under 2 MiB at this cap.
-FOLD_MAX_TOKENS = 512
+# [T, T] prefix operand and a few f32 [T, 128] arrays (~4 MiB at T=768).
+FOLD_MAX_TOKENS = 768
+
+
+def _fold_vmem_limit_bytes(t: int) -> int:
+    """Explicit tight scoped VMEM limit for `fold_plan` (matches
+    `moe_route_select`'s 4 MiB floor at small T and scales cleanly to T=768)."""
+    if t <= 256:
+        return 4 << 20
+    if t <= 512:
+        return 8 << 20
+    return 16 << 20
 
 
 def fold_supported(num_tokens: int, topk: int, local_num_experts: int) -> bool:
@@ -229,9 +263,7 @@ def fold_supported(num_tokens: int, topk: int, local_num_experts: int) -> bool:
     )
 
 
-@functools.partial(
-    jax.jit, static_argnames=("num_experts", "skip_padded", "interpret")
-)
+@functools.partial(jax.jit, static_argnames=("num_experts", "skip_padded", "interpret"))
 def fold_plan(
     topk_ids: jax.Array,
     topk_weights: jax.Array,
@@ -259,10 +291,13 @@ def fold_plan(
             jax.ShapeDtypeStruct((1, num_experts), jnp.int32),
             jax.ShapeDtypeStruct((topk, pl.cdiv(t, _LANES) * _LANES), jnp.int32),
             jax.ShapeDtypeStruct((t, topk), topk_weights.dtype),
-            jax.ShapeDtypeStruct((1,), jnp.int32),
+            jax.ShapeDtypeStruct((1, _LANES), jnp.int32),
         ),
         in_specs=[smem, vmem, vmem],
-        out_specs=(vmem, vmem, vmem, smem),
+        out_specs=(vmem, vmem, vmem, vmem),
+        compiler_params=pltpu.CompilerParams(
+            vmem_limit_bytes=_fold_vmem_limit_bytes(t)
+        ),
         interpret=interpret,
         name="moe_route_plan_fold",
     )(
@@ -270,4 +305,4 @@ def fold_plan(
         topk_ids.astype(jnp.int32),
         topk_weights,
     )
-    return sizes.reshape(num_experts), revert_t, weights, valid
+    return sizes.reshape(num_experts), revert_t, weights, valid[0, :1]
