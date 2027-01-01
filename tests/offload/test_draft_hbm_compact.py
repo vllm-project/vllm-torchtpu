@@ -920,6 +920,11 @@ def test_stage_block_table_uploads_and_dflash_ctx_metadata_translate_lut():
     assert out_mds[0] is out_mds[1]
     assert out_mds[0].block_tables.tolist() == [0, 3, 7, 0, 0, 0, 0, 0]
 
+    with pytest.raises(ValueError, match="requires chunk"):
+        DFlashProposer._build_draft_layer_metadata(
+            proposer, chunk.attn_metadata, chunk=None
+        )
+
 
 def test_offload_connector_bind_metadata_applies_slot_updates():
     runner = SimpleNamespace()

@@ -765,6 +765,11 @@ class DFlashProposer:
             draft_md_list.append(md)
 
         lut = self.runner._draft_hbm_slot_lut
+        if lut is not None and chunk is None:
+            raise ValueError(
+                "_build_draft_layer_metadata requires chunk when compact "
+                "draft HBM slot LUT is active."
+            )
         if lut is not None and chunk is not None and draft_md_list:
             # Translate target block IDs to compact draft HBM slot IDs while
             # preserving shared AttentionMetadata identity across draft layers
