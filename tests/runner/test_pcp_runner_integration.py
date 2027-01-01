@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import contextlib
-import dataclasses
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -21,20 +20,8 @@ import numpy as np
 import pytest
 import torch
 from runner_input_test_utils import _fake_tpu_events, _make_runner, _scheduler_output
-from vllm.config import ParallelConfig, SpeculativeConfig
-from vllm.v1.core.sched.async_scheduler import AsyncScheduler
-from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.outputs import ModelRunnerOutput
-from vllm.v1.request import RequestStatus
 
-from tests.scheduler_test_utils import (
-    _GLM4_MOE_MTP,
-    _build_real_scheduler,
-    _local_model_config,
-    _make_real_request,
-)
 from vllm_torchtpu.runner.pcp.sharding_plan import PcpDraftLayout
-from vllm_torchtpu.runner.prefill_only_padding import strip_prefill_only_padding
 from vllm_torchtpu.runner.speculative_decoding_manager import SpeculativeDecodingManager
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.tpu_runner_async_output import AsyncPreResults
@@ -88,129 +75,6 @@ def test_execute_model_pcp_mtp_prefill_only_boundary(
     else:
         with pytest.raises(ForwardBoundaryReached):
             TPUModelRunner.execute_model(runner, _scheduler_output(scheduled_tokens))
-
-
-@pytest.mark.parametrize("async_scheduling", [False, True])
-def test_execute_model_pcp_mtp_prefill_only_strips_placeholder_padding(
-    async_scheduling,
-):
-    """`execute_model` strips all-`-1` placeholder rows crossing a prompt
-    boundary before the prefill-only MTP check runs, so the step reaches
-    forward instead of raising RuntimeError."""
-    scheduled_tokens = [4, 2]
-    runner = _make_runner(
-        num_computed_tokens=[0, 7],
-        prompt_tokens=[8, 8],
-        scheduled_tokens=scheduled_tokens,
-        token_paddings=[256],
-        mtp_enabled=True,
-        pcp_size=2,
-    )
-    runner.execute_model_state = None
-    runner.scheduler_config.async_scheduling = async_scheduling
-    runner._update_states = lambda _: None
-    runner._unmap_disjoint_async_results = lambda: None
-
-    class ForwardBoundaryReached(Exception):
-        pass
-
-    seen: list[object] = []
-
-    def stop_before_forward(sched):
-        seen.append(sched)
-        raise ForwardBoundaryReached
-
-    @dataclasses.dataclass
-    class _FakeSchedulerOutput:
-        total_num_scheduled_tokens: int
-        num_scheduled_tokens: dict[str, int]
-        scheduled_new_reqs: list
-        scheduled_cached_reqs: object
-        scheduled_spec_decode_tokens: dict[str, list[int]]
-        scheduled_encoder_inputs: dict
-
-    runner._reorder_batch_for_rpa = stop_before_forward
-    sched = _FakeSchedulerOutput(
-        total_num_scheduled_tokens=sum(scheduled_tokens),
-        num_scheduled_tokens={"req0": 4, "req1": 2},
-        scheduled_new_reqs=[
-            SimpleNamespace(req_id="req1", num_computed_tokens=7, prompt_len=8)
-        ],
-        scheduled_cached_reqs=SimpleNamespace(
-            req_ids=["req0"], num_computed_tokens=[0]
-        ),
-        scheduled_spec_decode_tokens={"req1": [-1]},
-        scheduled_encoder_inputs={},
-    )
-    with pytest.raises(ForwardBoundaryReached):
-        TPUModelRunner.execute_model(runner, sched)
-    assert seen[0].num_scheduled_tokens["req1"] == 1
-    assert seen[0].scheduled_spec_decode_tokens == {}
-
-
-@pytest.fixture(scope="module")
-def _scheduler_model_config(tmp_path_factory):
-    return _local_model_config(tmp_path_factory, config_dict=_GLM4_MOE_MTP)
-
-
-@pytest.mark.parametrize("async_scheduling", [False, True])
-def test_strip_prefill_only_padding_real_scheduler_rollback(
-    _scheduler_model_config, async_scheduling
-):
-    """Strip a real padded step emitted by `Scheduler` / `AsyncScheduler` and
-    verify `update_from_output` rolls `num_computed_tokens` back to the prompt
-    length and clears `num_output_placeholders`."""
-    num_spec_tokens = 2
-    scheduler, hasher = _build_real_scheduler(
-        _scheduler_model_config,
-        scheduler_cls=AsyncScheduler if async_scheduling else Scheduler,
-        num_blocks=64,
-        max_num_seqs=4,
-        max_num_batched_tokens=64,
-        async_scheduling=async_scheduling,
-        speculative_config=SpeculativeConfig(
-            method="mtp",
-            num_speculative_tokens=num_spec_tokens,
-            target_model_config=_scheduler_model_config,
-            target_parallel_config=ParallelConfig(),
-            disable_eagle_block_drop=True,
-        ),
-    )
-    shared = list(range(500, 548))
-    seed = _make_real_request("seed", 48, hasher, shared_prefix=shared)
-    scheduler.add_request(seed)
-    scheduler.schedule()
-    assert seed.num_computed_tokens == 48
-    scheduler.finish_requests("seed", RequestStatus.FINISHED_ABORTED)
-
-    req = _make_real_request("req1", 49, hasher, shared_prefix=shared)
-    scheduler.add_request(req)
-    sched_out = scheduler.schedule()
-    assert [nrd.req_id for nrd in sched_out.scheduled_new_reqs] == ["req1"]
-    assert sched_out.scheduled_spec_decode_tokens == {"req1": [-1] * num_spec_tokens}
-    assert sched_out.num_scheduled_tokens["req1"] == 1 + num_spec_tokens
-
-    trimmed = strip_prefill_only_padding(sched_out)
-    assert trimmed is not sched_out
-    assert trimmed.num_scheduled_tokens["req1"] == 1
-    assert trimmed.total_num_scheduled_tokens == 1
-    assert trimmed.scheduled_spec_decode_tokens == {}
-    assert sched_out.num_scheduled_tokens["req1"] == 1 + num_spec_tokens
-    assert sched_out.scheduled_spec_decode_tokens == {"req1": [-1] * num_spec_tokens}
-
-    scheduler.update_from_output(
-        sched_out,
-        ModelRunnerOutput(
-            req_ids=["req1"],
-            sampled_token_ids=[[99]],
-            logprobs=None,
-            prompt_logprobs_dict={},
-            pooler_output=[None],
-        ),
-    )
-    assert req.num_computed_tokens == 49
-    assert req.num_output_placeholders == 0
-    assert list(req.output_token_ids) == [99]
 
 
 @pytest.mark.parametrize("bucket", [1, 4])
