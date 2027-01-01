@@ -227,6 +227,51 @@ class _Stage3TransferGroup:
     cache_group_index: int
     page_tokens: int
     window_tokens: int | None = None
+    request_state: bool = False
+    # A request-state group whose block table is indexed by block column
+    # (align-mode Mamba under prefix caching): the running state is the last
+    # of ``ceil(num_tokens / page_tokens)`` entries, and only it moves.
+    positional_state: bool = False
+    # Only the committed state preceding the speculative checkpoints moves.
+    speculative_blocks: int = 0
+
+    def __post_init__(self) -> None:
+        if self.speculative_blocks < 0:
+            raise ValueError("speculative_blocks must be nonnegative")
+        if not self.request_state and (
+            self.positional_state or self.speculative_blocks
+        ):
+            raise ValueError("Positional and speculative state require request_state")
+
+    def page_count(self, num_tokens: int) -> int:
+        if num_tokens < 0:
+            raise ValueError("Stage-3 transfer prefix cannot be negative")
+        if self.request_state:
+            return int(num_tokens > 0)
+        return (num_tokens + self.page_tokens - 1) // self.page_tokens
+
+    def transfer_pages(self, ids: Sequence[int], num_tokens: int) -> list[int] | None:
+        """The pages of this group's table that a transfer of ``num_tokens``
+        moves: the committed state page of a positional or speculative state
+        table (None if the table does not match that layout), or all pages.
+        """
+        speculative = self.speculative_blocks
+        if speculative and not self.positional_state:
+            pages = list(ids)
+            if num_tokens <= 0 or len(pages) != speculative + 1:
+                return None
+            return pages[:1]
+        if not self.positional_state:
+            return list(ids)
+        pages = list(ids)
+        if (
+            num_tokens <= 0
+            or len(pages)
+            != (num_tokens + self.page_tokens - 1) // self.page_tokens + speculative
+        ):
+            return None
+        committed = pages[-(speculative + 1)]
+        return [committed]
 
 
 # vLLM reserves block 0 as the null block and points every freed sliding-window
@@ -478,6 +523,8 @@ class _Stage3RegisteredSend:
     # infinite and the status probe skips the request until
     # finished_req_ids names it.
     finish_pending: bool = False
+    registered_ahead: bool = False
+    group_block_ids: tuple[tuple[int, ...], ...] = ()
 
 
 @dataclass
@@ -521,6 +568,7 @@ class _Stage3LoweredSend:
     # Deferred (lowering_rank, lowering_parallelism) for FA+GDN state spans so
     # duplicate/terminal replays skip state lowering and keep replay errors.
     state_lowering: tuple[int, int] | None = None
+    group_ids: tuple[tuple[int, ...], ...] = ()
 
 
 def _get_extra_config(vllm_config: VllmConfig) -> dict[str, Any]:
@@ -821,7 +869,25 @@ class TPURaidenConnector(KVConnectorBase_V1, SupportsHMA):
         self._stage3_fa_group_index = self._stage3_transfer_groups[0].cache_group_index
         self._stage3_mamba_group_indices: list[int] = []
         speculative_depths: set[int] = set()
+        paged_state_groups = {
+            group.cache_group_index
+            for group in self._stage3_transfer_groups
+            if group.request_state
+        }
+        if paged_state_groups:
+            parallel = vllm_config.parallel_config
+            # TODO: Support sharded state and windowed token tables.
+            if (parallel.prefill_context_parallel_size or 1) != 1 or (
+                parallel.decode_context_parallel_size != 1
+            ):
+                raise NotImplementedError("Stage-3 request state requires PCP=DCP=1")
+            if any(g.window_tokens is not None for g in self._stage3_transfer_groups):
+                raise NotImplementedError(
+                    "Stage-3 request state requires non-windowed groups"
+                )
         for index, group in enumerate(kv_cache_config.kv_cache_groups):
+            if index in paged_state_groups:
+                continue
             depths = {
                 get_mamba_num_speculative_blocks(entry)
                 for entry in group_leaf_entries(group)
@@ -907,10 +973,13 @@ class TPURaidenConnector(KVConnectorBase_V1, SupportsHMA):
                     f"{transfer_group.cache_group_index}, "
                     f"groups={len(block_ids)}"
                 )
+        grouped = len(self._stage3_transfer_groups) > 1 or any(
+            group.request_state for group in self._stage3_transfer_groups
+        )
         group_block_ids = None
-        if len(self._stage3_transfer_groups) > 1:
+        if grouped:
             if not _use_raiden_dsv4_admission():
-                # Only DSv4 admission lowers per-group spans; anything
+                # Only DSv4 admission currently lowers per-group spans; anything
                 # else would silently transfer the first group alone.
                 raise NotImplementedError(
                     "Stage-3 transfers a single KV cache group's pages "
@@ -1106,12 +1175,15 @@ class TPURaidenConnectorScheduler:
                 "prefix hits are ignored and the full producer payload is "
                 "pulled into every destination page"
             )
-        # req_id -> (uuid, global block ids, exact token count, wire params).
+        # req_id -> (uuid, primary block ids, token count, wire params, group ids).
         # This survives build_connector_meta() so a duplicate request_finished
         # callback cannot mint a conflicting UUID or enqueue a second D5
         # registration.
         self._stage3_finished_sends: OrderedDict[
-            str, tuple[int, tuple[int, ...], int, dict[str, Any]]
+            str,
+            tuple[
+                int, tuple[int, ...], int, dict[str, Any], tuple[tuple[int, ...], ...]
+            ],
         ] = OrderedDict()
         self._stage3_fa_group_index = 0
         self._stage3_transfer_groups: tuple[_Stage3TransferGroup, ...] = ()
@@ -1132,10 +1204,7 @@ class TPURaidenConnectorScheduler:
     def _stage3_handoff_prefix(self, request: "Request") -> int:
         """Use a positive decode checkpoint that preserves all multimodal items."""
         fallback = request.num_prompt_tokens - 1
-        if (
-            not self._stage3_mamba_group_indices
-            or not self._destination_hash_block_size
-        ):
+        if not self._stage3_has_state_groups() or not self._destination_hash_block_size:
             return fallback
         keep = get_mamba_prefill_checkpoint_position(
             request.num_prompt_tokens,
@@ -1175,6 +1244,11 @@ class TPURaidenConnectorScheduler:
             next_prompt_token_id
         )
 
+    def _stage3_has_state_groups(self) -> bool:
+        return bool(self._stage3_mamba_group_indices) or any(
+            group.request_state for group in self._stage3_transfer_groups
+        )
+
     def _stage3_truncates_prompt(self) -> bool:
         """Whether P must stop at the handoff prefix instead of the full prompt.
 
@@ -1182,22 +1256,12 @@ class TPURaidenConnectorScheduler:
         actually ran. A model with neither can run to the end of the prompt,
         where the extra token changes nothing anyone reads.
         """
-        return bool(self._stage3_mamba_group_indices) or any(
+        return self._stage3_has_state_groups() or any(
             group.window_tokens for group in self._stage3_transfer_groups
         )
 
     def _stage3_register_ahead_enabled(self) -> bool:
-        """Whether this producer publishes a request's Stage-3 send in the
-        step that completes its prompt.
-
-        Always for a pipeline producer, whose last stage would otherwise
-        register several steps late. By TPU_RAIDEN_STAGE3_REGISTER_AHEAD for
-        PCP, TP and DP producers: their finish-time registration rides the
-        step after the finish response, and under async scheduling that
-        step first waits for the next batch's forward (and, with a drafter,
-        for every KV write) before it registers, so the consumer's load
-        parks on the deferred-submit path for a whole prefill step. GLM,
-        DSv4 and Kimi-K3 producers keep finish-time registration."""
+        """Whether to register sends in the step that completes the prompt."""
         return (
             self.is_producer
             and not _use_raiden_glm_admission()
@@ -1446,40 +1510,110 @@ class TPURaidenConnectorScheduler:
                     f"groups={len(grouped_block_ids)}"
                 )
         local_block_ids = list(grouped_block_ids[self._stage3_fa_group_index])
+        request_state_groups = any(
+            group.request_state for group in self._stage3_transfer_groups
+        )
         multi_group = len(self._stage3_transfer_groups) > 1
-        primary_page_tokens = (
-            self._stage3_transfer_groups[0].page_tokens
-            if multi_group
-            else logical_block_tokens
+        grouped = multi_group or request_state_groups
+        external_tokens = int(num_external_tokens)
+        primary_group = (
+            self._stage3_transfer_groups[0]
+            if grouped
+            else _Stage3TransferGroup(self._stage3_fa_group_index, logical_block_tokens)
+        )
+        primary_logical_tokens = (
+            primary_group.page_tokens * dcp_size
+            if grouped
+            else primary_group.page_tokens
+        )
+        local_prefix_tokens = (
+            num_tokens - external_tokens if 0 < external_tokens < num_tokens else 0
         )
 
-        def _incomplete_pages(ids: list[int], page_tokens: int) -> str | None:
-            want = (num_tokens + page_tokens - 1) // page_tokens
+        def _suffix_local_blocks(ids: list[int]) -> list[int]:
+            # Exclude shared local prefix pages on partial-hit failures so
+            # load-error reporting never invalidates cached prefix blocks.
+            if (
+                local_prefix_tokens > 0
+                and not primary_group.request_state
+                and local_prefix_tokens % primary_logical_tokens == 0
+            ):
+                return ids[local_prefix_tokens // primary_logical_tokens :]
+            return ids
+
+        if request_state_groups and external_tokens != num_tokens:
+            self._fail_load(
+                request,
+                _suffix_local_blocks(local_block_ids),
+                "Stage-3 request state requires a full load",
+            )
+            return
+
+        def _incomplete_pages(
+            ids: list[int], group: _Stage3TransferGroup
+        ) -> str | None:
+            logical_page_tokens = (
+                group.page_tokens * dcp_size
+                if grouped and not group.request_state
+                else group.page_tokens
+            )
+            want = (
+                group.page_count(num_tokens)
+                if group.request_state
+                else (num_tokens + logical_page_tokens - 1) // logical_page_tokens
+            )
+            if request_state_groups and (
+                any(type(page) is not int or page <= 0 for page in ids)
+                or len(set(ids)) != len(ids)
+            ):
+                return "Stage-3 request-state destination has invalid page IDs"
             if len(ids) == want:
                 return None
             return (
                 "Stage-3 FA resharding requires the complete destination "
                 "page set (prefix-suffix pulls are unsupported): "
                 f"blocks={len(ids)}, expected={want}, "
-                f"num_tokens={num_tokens}, page_tokens={page_tokens}"
+                f"num_tokens={num_tokens}, page_tokens={logical_page_tokens}"
             )
 
-        expected_pages = (num_tokens + primary_page_tokens - 1) // primary_page_tokens
-        reason = _incomplete_pages(local_block_ids, primary_page_tokens)
+        def _destination(group: _Stage3TransferGroup) -> list[int] | None:
+            # A positional or speculative state table reduces to its committed
+            # state page; checkpoint entries before/after it never transfer.
+            return group.transfer_pages(
+                list(grouped_block_ids[group.cache_group_index]), num_tokens
+            )
+
+        primary_ids = _destination(primary_group) if grouped else local_block_ids
+        if primary_ids is None:
+            self._fail_load(
+                request,
+                local_block_ids,
+                "Stage-3 request-state table is not a committed prefix of "
+                f"{num_tokens} tokens",
+            )
+            return
+        local_block_ids = primary_ids
+        expected_pages = primary_group.page_count(num_tokens)
+        reason = _incomplete_pages(local_block_ids, primary_group)
         if reason is not None:
             self._fail_load(request, local_block_ids, reason)
             return
         group_block_ids: list[list[int]] | None = None
-        if multi_group:
-            group_block_ids = []
-            for group in self._stage3_transfer_groups:
-                ids = list(grouped_block_ids[group.cache_group_index])
-                reason = _incomplete_pages(ids, group.page_tokens)
+        if grouped:
+            group_block_ids = [primary_ids]
+            for group in self._stage3_transfer_groups[1:]:
+                ids = _destination(group)
+                reason = (
+                    "Stage-3 request-state table is not a committed prefix "
+                    f"of {num_tokens} tokens"
+                    if ids is None
+                    else _incomplete_pages(ids, group)
+                )
                 if reason is not None:
                     self._fail_load(request, local_block_ids, reason)
                     return
+                assert ids is not None
                 group_block_ids.append(ids)
-        external_tokens = int(num_external_tokens)
         if external_tokens > num_tokens:
             self._fail_load(
                 request,
@@ -1493,7 +1627,7 @@ class TPURaidenConnectorScheduler:
         # none of those.
         skip_tokens = (
             num_tokens - external_tokens
-            if (self._stage3_prefix_aware_load_enabled and not multi_group)
+            if (self._stage3_prefix_aware_load_enabled and not grouped)
             else 0
         )
         if skip_tokens:
@@ -1745,12 +1879,27 @@ class TPURaidenConnectorScheduler:
             mamba_block_ids = [
                 table[group_index] for group_index in self._stage3_mamba_group_indices
             ] or None
+            grouped = len(self._stage3_transfer_groups) > 1 or any(
+                group.request_state for group in self._stage3_transfer_groups
+            )
+            group_block_ids = None
+            if grouped:
+                if any(
+                    group.cache_group_index >= len(table)
+                    for group in self._stage3_transfer_groups
+                ):
+                    continue
+                group_block_ids = [
+                    list(table[group.cache_group_index])
+                    for group in self._stage3_transfer_groups
+                ]
             delay_free_blocks, params = self._stage3_publish_send(
                 request,
                 fa_block_ids,
                 mamba_block_ids,
                 num_tokens,
                 computed_tokens=computed_tokens,
+                group_block_ids=group_block_ids,
                 ahead=True,
             )
             if delay_free_blocks:
@@ -1865,6 +2014,20 @@ class TPURaidenConnectorScheduler:
         send published in the prompt-completing step, before the finish."""
         parallel_config = self.vllm_config.parallel_config
         pcp_size = int(parallel_config.prefill_context_parallel_size or 1)
+        request_state_groups = any(
+            group.request_state for group in self._stage3_transfer_groups
+        )
+        if request_state_groups and (
+            computed_tokens != num_tokens or group_block_ids is None
+        ):
+            logger.error(
+                "Stage-3 request-state pages require complete group tables "
+                "at the committed prefix: req_id=%s computed=%d committed=%d",
+                request.request_id,
+                computed_tokens,
+                num_tokens,
+            )
+            return False, {}
         if (
             not _uses_tp_stage3_source(self.vllm_config)
             and not _use_raiden_dsv4_admission()
@@ -1897,14 +2060,40 @@ class TPURaidenConnectorScheduler:
         # Multi-group models page each group at its own size, so the primary
         # block table is trimmed against group 0's page rather than the
         # cache-config default.
-        primary_page_tokens = (
-            self._stage3_transfer_groups[0].page_tokens
+        primary_group = (
+            self._stage3_transfer_groups[0]
             if group_block_ids
-            else self.block_size
+            else _Stage3TransferGroup(self._stage3_fa_group_index, self.block_size)
         )
         cp_size = pcp_size * int(parallel_config.decode_context_parallel_size)
 
-        def _normalize(ids: Sequence[int], page_tokens: int) -> tuple[int, ...] | None:
+        def _normalize(
+            ids: Sequence[int], group: _Stage3TransferGroup
+        ) -> tuple[int, ...] | None:
+            if request_state_groups:
+                # Token tables can include drafter lookahead. State tables
+                # must match the committed layout exactly.
+                selected = (
+                    group.transfer_pages(ids, num_tokens)
+                    if group.request_state
+                    else ids[: group.page_count(num_tokens)]
+                )
+                pages = tuple(ids) if selected is None else tuple(selected)
+                if selected is None or (
+                    len(pages) != group.page_count(num_tokens)
+                    or any(type(page) is not int or page <= 0 for page in pages)
+                    or len(set(pages)) != len(pages)
+                ):
+                    logger.error(
+                        "Stage-3 state-bearing source requires complete valid pages: "
+                        "req_id=%s group=%d pages=%s",
+                        request.request_id,
+                        group.cache_group_index,
+                        pages,
+                    )
+                    return None
+                return pages
+            page_tokens = group.page_tokens
             normalized = self._stage3_normalize_producer_blocks(
                 ids,
                 num_tokens=num_tokens,
@@ -1930,7 +2119,7 @@ class TPURaidenConnectorScheduler:
                 )
             return normalized
 
-        normalized_block_ids = _normalize(block_ids, primary_page_tokens)
+        normalized_block_ids = _normalize(block_ids, primary_group)
         if normalized_block_ids is None:
             return False, {}
         normalized_group_block_ids: list[list[int]] | None = None
@@ -1943,7 +2132,7 @@ class TPURaidenConnectorScheduler:
                 )
             normalized_group_block_ids = []
             for group, ids in zip(self._stage3_transfer_groups, group_block_ids):
-                normalized = _normalize(ids, group.page_tokens)
+                normalized = _normalize(ids, group)
                 if normalized is None:
                     return False, {}
                 normalized_group_block_ids.append(list(normalized))
@@ -2019,19 +2208,26 @@ class TPURaidenConnectorScheduler:
         if src_data_replica_idx < 0:
             raise ValueError("Producer data-parallel rank must be non-negative")
         existing = self._stage3_finished_sends.get(request.request_id)
+        group_ids = tuple(tuple(ids) for ids in (normalized_group_block_ids or ()))
         if (
             existing is not None
             and existing[0] == self._stage3_early_sends.get(request.request_id)
-            and (existing[1] != normalized_ids or existing[2] != num_tokens)
+            and (
+                existing[1] != normalized_ids
+                or existing[2] != num_tokens
+                or (not ahead and existing[4] != group_ids)
+            )
         ):
-            # The finish covers less than the send published ahead of it:
-            # mint a fresh transfer below; request_finished releases the
-            # published uuid.
+            # Mint a fresh send; request_finished releases the ahead UUID.
             del self._stage3_finished_sends[request.request_id]
             existing = None
         if existing is not None:
-            uuid, old_ids, old_num_tokens, params = existing
-            if old_ids != normalized_ids or old_num_tokens != num_tokens:
+            uuid, old_ids, old_num_tokens, params, old_group_ids = existing
+            if (
+                old_ids != normalized_ids
+                or old_num_tokens != num_tokens
+                or old_group_ids != group_ids
+            ):
                 logger.error(
                     "Conflicting duplicate Stage-3 request finish for "
                     "req_id=%s; keeping the first registration uuid=%d",
@@ -2103,6 +2299,7 @@ class TPURaidenConnectorScheduler:
             normalized_ids,
             num_tokens,
             dict(params),
+            group_ids,
         )
         logger.info(
             "TPURaidenConnectorScheduler Stage-3 send req_id=%s uuid=%d "
@@ -4029,22 +4226,25 @@ class TPURaidenConnectorWorker:
             )
             for pool in self._stage3_dsv4_plan
         ]
+        group_ids = tuple(tuple(group.pages) for group in group_blocks)
         owned_spans = sum(len(reg.spans) for reg in pool_spans)
         # The controller keys D5 on one block list per request, so the
         # per-tag pages ride in the span registrations and this list is
         # the primary group's.
-        registered_ids = tuple(group_blocks[0].pages) if owned_spans else ()
+        registered_ids = group_ids[0] if owned_spans else ()
         if not owned_spans:
             pool_spans = []
         return _Stage3LoweredSend(
             registered_ids=registered_ids,
+            group_ids=group_ids,
             pool_spans=tuple(pool_spans),
             event_name="raiden_stage3_dsv4_request_blocks_registered",
             log_fields={
-                "group_pages": [len(group.pages) for group in group_blocks],
+                "group_pages": [len(pages) for pages in group_ids],
                 "declared_bytes": {reg.tag: reg.declared_bytes for reg in pool_spans},
             },
             cancelled_label="DSv4",
+            pipeline_registers_ahead=False,
         )
 
     def _register_stage3_request_blocks(self, metadata: TPUConnectorMetadata) -> None:
@@ -4095,24 +4295,41 @@ class TPURaidenConnectorWorker:
                 pipeline=pipeline,
             )
             registered_ids = lowered.registered_ids
+            group_ids = lowered.group_ids
             terminal = self._stage3_terminal_sends.get(req_id)
             if terminal is not None:
                 if (
                     terminal.uuid != uuid
                     or terminal.local_block_ids != registered_ids
                     or terminal.num_tokens != num_tokens
+                    or terminal.group_block_ids != group_ids
                 ):
                     raise ValueError(
                         "Conflicting replay after terminal Stage-3 producer "
                         f"registration for req_id={req_id}"
                     )
                 continue
+            is_ahead = req_meta.registered_ahead is True
             existing = self._stage3_registered_sends.get(req_id)
+            if (
+                existing is not None
+                and existing.uuid != uuid
+                and existing.registered_ahead
+                and not is_ahead
+            ):
+                # The finish minted a fresh send whose pages differed from the
+                # ahead registration; its reqs_to_release can arrive in the
+                # same or a later step, so retire the ahead uuid here.
+                self._release_stage3_registered_sends(
+                    facade, {req_id: existing.uuid}, transfer_rank
+                )
+                existing = None
             if existing is not None:
                 if (
                     existing.uuid != uuid
                     or existing.local_block_ids != registered_ids
                     or existing.num_tokens != num_tokens
+                    or existing.group_block_ids != group_ids
                 ):
                     raise ValueError(
                         "Conflicting duplicate Stage-3 producer registration "
@@ -4162,6 +4379,7 @@ class TPURaidenConnectorWorker:
                     local_block_ids=registered_ids,
                     num_tokens=num_tokens,
                     expiration_time=tombstone_deadline,
+                    group_block_ids=group_ids,
                 )
                 self._done_sending.add(req_id)
                 logger.warning(
@@ -4176,15 +4394,15 @@ class TPURaidenConnectorWorker:
             # Registered ahead of the scheduler's finish (or a pipeline stage
             # whose mode registers ahead): no TTL and no status probe until
             # finished_req_ids names the request.
-            finish_pending = req_meta.registered_ahead is True or (
-                pipeline and lowered.pipeline_registers_ahead
-            )
+            finish_pending = is_ahead or (pipeline and lowered.pipeline_registers_ahead)
             self._stage3_registered_sends[req_id] = _Stage3RegisteredSend(
                 uuid=uuid,
                 local_block_ids=registered_ids,
                 num_tokens=num_tokens,
                 expiration_time=(float("inf") if finish_pending else expiration_time),
                 finish_pending=finish_pending,
+                registered_ahead=is_ahead,
+                group_block_ids=group_ids,
             )
             if not any(reg.spans for reg in pool_spans):
                 # Ranks owning no bytes still publish an empty D5 entry so
@@ -5091,7 +5309,29 @@ class TPURaidenConnectorWorker:
                         "Conflicting duplicate Stage-3 load submission for "
                         f"req_id={destination_req_id}"
                     )
+                existing_meta = self._stage3_submitted_load_metas[destination_req_id]
+                if (
+                    existing_meta.group_block_ids is not None
+                    or req_meta.group_block_ids is not None
+                ) and existing_meta != req_meta:
+                    raise ValueError(
+                        "Conflicting grouped Stage-3 load replay for "
+                        f"req_id={destination_req_id}"
+                    )
                 continue
+            if req_meta.group_block_ids is not None:
+                # Keep the in-flight destination pages independent of mutable
+                # scheduler metadata, including secondary state groups.
+                req_meta = dataclasses.replace(
+                    req_meta,
+                    local_block_ids=list(req_meta.local_block_ids),
+                    group_block_ids=[list(pages) for pages in req_meta.group_block_ids],
+                    mamba_state_block_ids=(
+                        list(req_meta.mamba_state_block_ids)
+                        if req_meta.mamba_state_block_ids is not None
+                        else None
+                    ),
+                )
             self._stage3_submitted_loads[destination_req_id] = uuid
             self._stage3_submitted_load_tokens[destination_req_id] = num_tokens
             self._stage3_submitted_load_metas[destination_req_id] = req_meta
@@ -6622,6 +6862,7 @@ class TPURaidenConnectorWorker:
                     local_block_ids=registration.local_block_ids,
                     num_tokens=registration.num_tokens,
                     expiration_time=tombstone_deadline,
+                    group_block_ids=registration.group_block_ids,
                 )
                 del self._stage3_registered_sends[req_id]
                 del self._stage3_terminal_cleanup[req_id]
