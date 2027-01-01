@@ -3308,7 +3308,7 @@ class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
     # K/V layer, padded as the TPU backends pad them.
     PAGES = (163840, 32768, 65536)
 
-    def _worker_config(self, draft_layers=1, sliding_window=None):
+    def _worker_config(self, draft_layers=1, sliding_window=None, latent_page=None):
         from vllm.v1.kv_cache_interface import (
             FullAttentionSpec,
             MLAAttentionSpec,
@@ -3324,19 +3324,23 @@ class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
         assert self.NUM_BLOCKS == NUM_BLOCKS
         block, dtype = self.BLOCK_SIZE, self.DTYPE
 
-        def mla(head_size):
-            # Page padded as the TPU runner pads MLA pages.
+        def mla(head_size, page=None):
+            # Page padded as the TPU runner pads MLA pages, unless given.
             return MLAAttentionSpec(
                 block_size=block,
                 num_kv_heads=1,
                 head_size=head_size,
                 dtype=dtype,
-                page_size_padded=PallasMLAttentionBackend.get_kv_cache_page_size_bytes(
+                page_size_padded=page
+                or PallasMLAttentionBackend.get_kv_cache_page_size_bytes(
                     block, 1, head_size, dtype
                 ),
             )
 
-        leaves = {"layers.0.attn": mla(576), "layers.0.indexer": mla(128)}
+        leaves = {
+            "layers.0.attn": mla(576, latent_page),
+            "layers.0.indexer": mla(128),
+        }
         for i in range(draft_layers):
             leaves[f"draft.layers.{i}.attn"] = FullAttentionSpec(
                 block_size=block,
@@ -3350,7 +3354,8 @@ class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
                 ),
             )
         pages = tuple(leaf.page_size_bytes for leaf in leaves.values())
-        assert pages == self.PAGES + self.PAGES[-1:] * (draft_layers - 1)
+        expected = (latent_page or self.PAGES[0], *self.PAGES[1:])
+        assert pages == expected + self.PAGES[-1:] * (draft_layers - 1)
         return _config(
             [
                 (
@@ -3387,6 +3392,21 @@ class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
                 speculative_config=speculative_config,
                 additional_config=additional_config,
             )
+
+    def test_mla_pages_reach_the_namespace(self):
+        """Two deployments whose MLA layers keep the same rows of tokens in
+        other pages (a cache split by token over the ranks, another rope
+        layout) don't share registry keys: the scheduler's and the workers'
+        specs salt their namespace with each MLA layer's page."""
+        from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
+
+        namespaces = {"worker": set(), "scheduler": set()}
+        for page in (self.PAGES[0], 2 * self.PAGES[0]):
+            worker = self._worker_config(latent_page=page)
+            scheduler = generate_scheduler_kv_cache_config([worker])
+            for name, config in (("worker", worker), ("scheduler", scheduler)):
+                namespaces[name].add(self._spec(config, [worker] * 4).key_namespace)
+        self.assertEqual({len(found) for found in namespaces.values()}, {2})
 
     def test_vllm_planned_tensors_hold_every_leaf_page(self):
         from vllm_torchtpu.offload import raiden_store as rs
@@ -4194,10 +4214,11 @@ def _build_spec(
     patch_geometry=True,
     speculative_config=None,
     additional_config=None,
+    geometry=(16, (16, 2, 2, 8), "bfloat16", 64),
 ):
     """A real TPURaidenStoreOffloadingSpec over stub configs. With
-    `patch_geometry`, kernel geometry, the block-major contract, and the
-    namespace are patched out; without it they are resolved from
+    `patch_geometry`, kernel geometry (`geometry`), the block-major contract,
+    and the namespace are patched out; without it they are resolved from
     `kv_cache_config`. Under pipeline parallelism the spec needs the recorded
     all-ranks bytes, so every worker is recorded at the stub's 4096 bytes per
     block."""
@@ -4253,7 +4274,7 @@ def _build_spec(
                 patch.object(
                     rs,
                     "resolve_kernel_geometry",
-                    return_value=(16, (16, 2, 2, 8), "bfloat16", 64),
+                    return_value=geometry,
                 )
             )
             stack.enter_context(
@@ -4352,18 +4373,37 @@ class TestAllRanksKvBytesPerBlock(unittest.TestCase):
         spec = _build_spec({"cpu_bytes_to_use": 1 << 20})
         self.assertEqual(spec.offload_logical_blocks_capacity, (1 << 20) // (4096 * 4))
 
+    # A multi-shape layout: two MLA caches of 64-token pages, registered
+    # array by array.
+    MULTI_SHAPE = (64, {(64, 1, 512), (64, 1, 64)}, {"bfloat16"}, 64)
+
     def test_capacity_counts_the_model_side_buffers(self):
         """Each host block also holds the model's per-block side buffers
         (`connector_side_bytes_per_block`) on every rank, so the blocks stay
         within cpu_bytes_to_use."""
         from vllm_torchtpu.offload import raiden_store as rs
 
-        with patch.object(rs, "connector_side_bytes_per_block", return_value=1024):
-            spec = _build_spec({"cpu_bytes_to_use": 1 << 20})
+        with (
+            patch.object(rs, "connector_side_bytes_per_block", return_value=1024),
+            patch.object(rs, "multi_shapes_kv_leaf_counts", return_value=()),
+            patch.object(rs, "multi_shapes_mla_leaf_counts", return_value=()),
+        ):
+            spec = _build_spec({"cpu_bytes_to_use": 1 << 20}, geometry=self.MULTI_SHAPE)
         self.assertEqual(spec.side_bytes_per_block, 1024)
         self.assertEqual(
             spec.offload_logical_blocks_capacity, (1 << 20) // ((4096 + 1024) * 4)
         )
+
+    def test_side_buffers_on_a_single_shape_layout_stop_construction(self):
+        """The runner registers side buffers array by array, which a layout of
+        one array per block can't take."""
+        from vllm_torchtpu.offload import raiden_store as rs
+
+        with (
+            patch.object(rs, "connector_side_bytes_per_block", return_value=1024),
+            self.assertRaisesRegex(NotImplementedError, "multi-shape KV layout"),
+        ):
+            _build_spec({"cpu_bytes_to_use": 1 << 20})
 
     def test_side_buffers_with_pipeline_parallelism_stop_construction(self):
         from vllm_torchtpu.offload import raiden_store as rs

@@ -182,10 +182,14 @@ class ModelHooks:
         the host KV offload saves and loads with each block, keyed by a name
         no KV cache layer uses; the runner registers them with the KV caches.
 
-        Only `TPURaidenOffloadingConnector` moves them: with any other KV
-        connector (P/D included) a non-empty result raises. A model that
-        returns any registers `connector_side_bytes` with its adapter, so the
-        host store sizes each host block with them within `cpu_bytes_to_use`.
+        Only `TPURaidenOffloadingConnector` moves them, and only for a
+        multi-shape KV layout, which it registers array by array (MLA caches
+        of two geometries, or `SharedFeatures.sparse_mla_kv_arrays_multi_shape`).
+        Any other KV connector (P/D included), a layout of one array per
+        block, pipeline parallelism and `staging_blocks` raise with a
+        non-empty result. A model that returns any registers
+        `connector_side_bytes` with its adapter, so the host store sizes each
+        host block with them within `cpu_bytes_to_use`.
         """
         del runner
         return {}
@@ -387,7 +391,11 @@ def register_model_adapter(
     runner's ``__init__``. `connector_side_bytes(vllm_config,
     kv_cache_config)`, if given, gives the bytes per KV block of the side
     buffers the hooks' `connector_kv_caches` returns
-    (`connector_side_bytes_per_block`).
+    (`connector_side_bytes_per_block`). The scheduler and every worker call
+    it, so it may read only fields that every process sees with the same
+    value, as `SharedFeatures` requires. `cache_config.block_size` isn't
+    one: the engine core may lower it to the smallest prefix-cacheable group
+    block before it builds the scheduler.
 
     Called from a model directory's registration hook. A later registration
     for the same architecture replaces the earlier one. Raises `TypeError`

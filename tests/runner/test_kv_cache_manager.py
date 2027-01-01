@@ -4045,13 +4045,20 @@ def test_initialize_kv_cache_allocates_owned_shape(
     return_value=False,
 )
 @patch("vllm_torchtpu.runner.vllm_v1.worker.gpu_input_batch.InputBatch")
+@pytest.mark.parametrize("engine_block_size", [1024, 128])
 def test_initialize_kv_cache_allocates_split_sparse_mla_pages(
-    mock_input_batch, mock_has_kv_transfer, mock_bind_kv_cache, monkeypatch
+    mock_input_batch,
+    mock_has_kv_transfer,
+    mock_bind_kv_cache,
+    monkeypatch,
+    engine_block_size,
 ):
     """Sparse MLA layers whose caches 8 ranks split by token, one over the
     whole context and one in a 512-token window group, share one KV cache
     tensor: each gets (nope, rope) arrays of 128-token pages, within the
-    region's budget."""
+    region's budget. Also when the engine core has lowered
+    `cache_config.block_size` to the window group's 128-token block before
+    the allocation."""
     monkeypatch.setenv("TPU_SPARSE_MLA_NOPE_LAYOUT", "tensorcore")
     monkeypatch.setenv("TPU_SPARSE_MLA_ROPE_LAYOUT", "tensorcore")
     with patch.object(
@@ -4106,6 +4113,7 @@ def test_initialize_kv_cache_allocates_split_sparse_mla_pages(
     mock_bt.get_cpu_tensor.return_value = torch.zeros((1, 1), dtype=torch.int32)
     mock_input_batch.return_value.block_table = [mock_bt, mock_bt]
     runner.input_batch = mock_input_batch.return_value
+    runner.vllm_config.cache_config.block_size = engine_block_size
 
     runner.initialize_kv_cache(kv_cache_config)
 

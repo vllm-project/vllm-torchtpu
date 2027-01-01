@@ -1196,6 +1196,42 @@ def test_out_of_memory_error_names_the_model_hooks_share(monkeypatch):
         worker.determine_available_memory()
 
 
+def test_kv_cache_budget_hook_is_skipped_without_a_budget(monkeypatch):
+    """With the budget already below zero the hook doesn't run: a hook that
+    clamps to zero would hide the deficit and blame the model's share."""
+    worker = _ep_dp_worker(
+        monkeypatch, dp_size=1, expert_parallel=False, local=0, peer=0
+    )
+    budget = utils.HbmBudget(
+        total_limit=32 * utils.GBYTES,
+        total_used=18 * utils.GBYTES,
+        cap=19 * utils.GBYTES,
+        available=utils.GBYTES,
+    )
+    monkeypatch.setattr(utils, "compute_hbm_budget", lambda *_: budget)
+    worker.model_runner.post_profile_hbm_reserves.return_value = utils.HbmReserves(
+        kv_connector=2 * utils.GBYTES,
+        lora_slot_write=0,
+        pp_handoff=0,
+        routed_experts=0,
+    )
+    seen = []
+
+    class Hooks(ModelHooks):
+        def kv_cache_budget(self, runner, available):
+            seen.append(available)
+            return max(available, 0)
+
+    worker.model_runner.model_hooks = Hooks()
+    with pytest.raises(ValueError) as error:
+        worker.determine_available_memory()
+
+    assert seen == []
+    message = str(error.value)
+    assert "by 1.0GiB" in message
+    assert "kv_cache_budget" not in message
+
+
 def test_out_of_memory_error_shows_the_lora_reserve(monkeypatch):
     """The used HBM is under the cap and only the LoRA reserve pushes the
     budget below zero, so the error must show the reserve and name the LoRA

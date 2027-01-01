@@ -833,11 +833,14 @@ class TPUWorker(WorkerBase):
         # The model's per-block state outside its KV cache spec comes out of
         # the budget here: after the adapter's budget, which replaces the
         # measured one, and before the minimum across EP/DP engines, so
-        # every engine sizes its blocks from what its KV cache may take.
+        # every engine sizes its blocks from what its KV cache may take. With
+        # no budget left the hook doesn't run, so the error below reports the
+        # real deficit.
         before_hook = local_available
-        local_available = model_hooks(self.model_runner).kv_cache_budget(
-            self.model_runner, local_available
-        )
+        if local_available > 0:
+            local_available = model_hooks(self.model_runner).kv_cache_budget(
+                self.model_runner, local_available
+            )
         model_kv_state = before_hook - local_available
         if model_kv_state:
             logger.info(

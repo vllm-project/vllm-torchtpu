@@ -1885,6 +1885,7 @@ def derive_offload_namespace(
     block_major_contract: BlockMajorContract | None = None,
     offloaded_group_ids: tuple[int, ...] | None = None,
     kv_leaf_counts: tuple[tuple[tuple[int, ...], int], ...] = (),
+    mla_leaf_counts: tuple[tuple[tuple[Any, ...], int], ...] = (),
     drafter_model: tuple[str | None, str | None] | None = None,
     skip_draft_kv: bool = False,
     staged_rows: bool = False,
@@ -1904,7 +1905,8 @@ def derive_offload_namespace(
     - Hash scheme: prefix caching algorithm and namespace version salt.
     - Layout contract: block-major layout version, row bytes, and logical fingerprint.
     - Multi-shape layouts: the number of full-attention (K/V) layers of each
-      geometry (`multi_shapes_kv_leaf_counts`), when there are any.
+      geometry (`multi_shapes_kv_leaf_counts`), when there are any, and of
+      MLA-family layers of each page (`multi_shapes_mla_leaf_counts`).
     - Speculative decoding: the drafter model and revision, whose K/V layers
       are stored with the target's.
     - Rotary mode: whether `tpu_rope_in_graph` is on, which changes the
@@ -1966,6 +1968,10 @@ def derive_offload_namespace(
         # The shape set keeps one entry per distinct array; drafters of other
         # depths hold other bytes per block.
         material_fields += ("tpu-raiden-offload-ns4-kv-leaves", kv_leaf_counts)
+    if mla_leaf_counts:
+        # The shape set gives MLA caches rows of tokens; layouts whose pages
+        # differ store different bytes per block.
+        material_fields += ("tpu-raiden-offload-ns8-mla-leaves", mla_leaf_counts)
     if drafter_model is not None:
         # Two drafters of one geometry store different K/V.
         material_fields += ("tpu-raiden-offload-ns5-drafter", drafter_model)
@@ -2193,6 +2199,25 @@ def multi_shapes_kv_leaf_counts(
         shape = multi_shapes_leaf_block_shape(vllm_config, leaf)
         if shape is not None:
             counts[shape] += count
+    return tuple(sorted(counts.items()))
+
+
+def multi_shapes_mla_leaf_counts() -> tuple[tuple[tuple[Any, ...], int], ...]:
+    """How many MLA-family layers of all workers have each spec type and
+    `_attention_geometry_key` (the dtype by name, so the keys sort), sorted.
+
+    `multi_shapes_leaf_block_shape` gives an MLA cache rows of tokens, so two
+    layouts whose pages differ (a cache split by token over the ranks, another
+    rope layout) give the same shape set. The counts key the offload
+    namespace. Read from the recorded per-layer specs, so the scheduler and
+    the workers count alike.
+    """
+    counts: Counter[tuple[Any, ...]] = Counter()
+    for leaf in _require_all_ranks_leaf_kv_cache_specs():
+        if _is_mla_family_leaf(leaf):
+            block, heads, head, dtype, page = _attention_geometry_key(leaf)
+            kind = type(unwrap_layer_spec(leaf)).__name__
+            counts[(kind, block, heads, head, str(dtype), page)] += 1
     return tuple(sorted(counts.items()))
 
 
@@ -3246,6 +3271,14 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                 f"TPURaidenOffloadingConnector: {STAGING_BLOCKS_KEY} doesn't "
                 "stage the model's per-block side buffers"
             )
+        if self.side_bytes_per_block and not is_multi_shapes_geometry(per_block_shape):
+            raise NotImplementedError(
+                "TPURaidenOffloadingConnector: the model's per-block side "
+                "buffers register array by array, which needs a multi-shape "
+                "KV layout (MLA caches of two geometries, or "
+                "SharedFeatures.sparse_mla_kv_arrays_multi_shape); this "
+                "layout registers one array per block"
+            )
         # Host bytes one block takes over all ranks. With staging rows every
         # rank registers its host blocks at its own tile-padded row size
         # (`_init_staging`), so the budget is spent at the sum of each rank's
@@ -3317,6 +3350,11 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             offloaded_group_ids=tuple(group.group_id for group in config.groups),
             kv_leaf_counts=(
                 multi_shapes_kv_leaf_counts(vllm_config)
+                if is_multi_shapes_geometry(per_block_shape)
+                else ()
+            ),
+            mla_leaf_counts=(
+                multi_shapes_mla_leaf_counts()
                 if is_multi_shapes_geometry(per_block_shape)
                 else ()
             ),

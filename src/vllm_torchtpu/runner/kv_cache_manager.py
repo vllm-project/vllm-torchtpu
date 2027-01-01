@@ -311,6 +311,18 @@ def sparse_page_tokens(attn_module: object, block_size: int) -> int:
     return block_size // shards
 
 
+def allocated_page_tokens(attn_module: object, spec_block_size: int) -> int:
+    """Tokens per page of a sparse MLA layer's cache when the runner
+    allocates it: the layer's `kv_shard_page_tokens` when the ranks split its
+    caches by token, else its spec's block. Both are fixed when the specs are
+    built. `cache_config.block_size` isn't: the engine core may lower it to
+    the smallest prefix-cacheable group block before the caches are
+    allocated."""
+    if isinstance(attn_module, SparseMLAKVLayout) and attn_module.kv_token_shards:
+        return attn_module.kv_shard_page_tokens
+    return spec_block_size
+
+
 def sparse_block_tokens(attn_module: object, block_size: int) -> int:
     """Tokens per block of a sparse MLA layer's KV group: one page for a
     sliding-window layer whose caches the ranks split (so its group's pages
@@ -1571,7 +1583,8 @@ class KVCacheManager:
             self.runner.cache_config.resolved_gpu_memory_utilization,
         )
         local = budget.available - sum(self.runner.post_profile_hbm_reserves())
-        local = model_hooks(self.runner).kv_cache_budget(self.runner, local)
+        if local > 0:
+            local = model_hooks(self.runner).kv_cache_budget(self.runner, local)
         return utils.min_across_ep_dp(self.runner.vllm_config.parallel_config, local)
 
     def _maybe_select_compact_mamba_layout(
@@ -2725,16 +2738,9 @@ class KVCacheManager:
                     if getattr(attn_module, "use_sparse", False):
                         assert attn_module is not None
                         # Split (nope, rope) cache; each half's shape and dtype
-                        # come from its own layout spec. A declared layer's
-                        # page comes from the cache's block (its spec's block
-                        # is one page for a window group).
-                        page_tokens = (
-                            sparse_page_tokens(
-                                attn_module,
-                                self.runner.vllm_config.cache_config.block_size,
-                            )
-                            if isinstance(attn_module, SparseMLAKVLayout)
-                            else kv_cache_spec.block_size
+                        # come from its own layout spec.
+                        page_tokens = allocated_page_tokens(
+                            attn_module, kv_cache_spec.block_size
                         )
                         specs = PallasMLAttentionBackend.get_sparse_kv_cache_specs(
                             num_blocks,
