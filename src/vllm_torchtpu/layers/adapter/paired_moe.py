@@ -33,7 +33,17 @@ from vllm_torchtpu.distributed.ep_mesh import (
 from vllm_torchtpu.distributed.mesh_utils import get_pipeline_stage, get_stage_mesh
 from vllm_torchtpu.layers.core.fused_moe_gmm import resolve_onehot_permute_threshold
 from vllm_torchtpu.layers.core.paired_moe import paired_ep_moe
+from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.tpu_info import get_chip_version
+
+logger = init_logger(__name__)
+
+SHARED_EXPERT_BUFFERS = (
+    "_paired_moe_sw13",
+    "_paired_moe_ss13",
+    "_paired_moe_sw2",
+    "_paired_moe_ss2",
+)
 
 
 class PairedMoeOps(NamedTuple):
@@ -41,6 +51,10 @@ class PairedMoeOps(NamedTuple):
 
     logits_all_gather: torch.library.CustomOpDef
     moe: torch.library.CustomOpDef
+    mesh: jax.sharding.Mesh | None = None
+    threshold: int = 0
+    use_paired_rs: bool = False
+    has_shared_experts: bool = False
 
 
 @functools.cache
@@ -109,6 +123,169 @@ def _build_op(
     )
     op.register_fake(lambda x, *args: torch.empty_like(x))
     return op
+
+
+@functools.cache
+def _build_shared_op(
+    mesh: jax.sharding.Mesh,
+    threshold: int,
+    use_paired_rs: bool,
+    routed_scale: float,
+) -> torch.library.CustomOpDef:
+    from torch.tpu.pallas import jax_op
+
+    spec = PartitionSpec(EP_AXIS_NAME)
+    local = functools.partial(
+        paired_ep_moe,
+        axis_name=EP_AXIS_NAME,
+        onehot_threshold=threshold,
+        use_paired_rs=use_paired_rs,
+        routed_scale=routed_scale,
+    )
+    mapped = jax.shard_map(
+        local, mesh=mesh, in_specs=(spec,) * 12, out_specs=spec, check_vma=False
+    )
+
+    def moe_shared(
+        x: jax.Array,
+        w1: jax.Array,
+        w2: jax.Array,
+        s1: jax.Array,
+        s2: jax.Array,
+        weights: jax.Array,
+        ids: jax.Array,
+        experts_start: jax.Array,
+        sw13: jax.Array,
+        ss13: jax.Array,
+        sw2: jax.Array,
+        ss2: jax.Array,
+    ) -> jax.Array:
+        return mapped(
+            x, w1, w2, s1, s2, weights, ids, experts_start, sw13, ss13, sw2, ss2
+        )
+
+    base = (
+        "pallas::paired_ep_moe_shared"
+        if use_paired_rs
+        else "pallas::packed_ep_moe_shared"
+    )
+    suffix = "" if routed_scale == 1.0 else f"_s{routed_scale!r}".replace(".", "_")
+    op = jax_op(
+        f"{base}{suffix}",
+        moe_shared,
+        mesh=mesh,
+        input_partition_specs=(spec,) * 12,
+        output_partition_specs=spec,
+    )
+    op.register_fake(lambda x, *args: torch.empty_like(x))
+    return op
+
+
+def _extract_shared_fp8_weights(
+    runner,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Return this rank's ungated SiLU FP8 shared-expert tensors, or None."""
+    from vllm.model_executor.layers.activation import SiluAndMul
+
+    from vllm_torchtpu.layers.adapter.linear_common import (
+        KEEP_VLLM_LAYOUT_ATTR,
+        WEIGHT_FLIPPED_ATTR,
+    )
+    from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
+
+    shared = getattr(runner, "_shared_experts", None)
+    if shared is None or getattr(runner, "shared_expert_gate", None) is not None:
+        return None
+    if (
+        getattr(runner, "routed_input_transform", None) is not None
+        or getattr(runner, "routed_output_transform", None) is not None
+    ):
+        return None
+    mlp = getattr(shared, "_layer", None)
+    if mlp is None or not isinstance(getattr(mlp, "act_fn", None), SiluAndMul):
+        return None
+    if getattr(mlp, "expert_gate", None) is not None:
+        return None
+    gate_up = getattr(mlp, "gate_up_proj", None)
+    down = getattr(mlp, "down_proj", None)
+    if gate_up is None or down is None or getattr(down, "reduce_results", False):
+        return None
+    for lin in (gate_up, down):
+        if not isinstance(getattr(lin, "quant_method", None), VllmFp8LinearMethodTPU):
+            return None
+        if not getattr(lin, WEIGHT_FLIPPED_ATTR, False) or getattr(
+            lin, KEEP_VLLM_LAYOUT_ATTR, False
+        ):
+            return None
+        if getattr(lin, "bias", None) is not None:
+            return None
+        w = getattr(lin, "weight", None)
+        s = getattr(lin, "weight_scale", None)
+        if w is None or s is None or w.dtype != torch.float8_e4m3fn or s.dim() != 1:
+            return None
+    return (
+        gate_up.weight.data,
+        gate_up.weight_scale.data,
+        down.weight.data,
+        down.weight_scale.data,
+    )
+
+
+def arm_paired_moe_shared_experts(model: torch.nn.Module) -> int:
+    """Fold eligible FP8 shared experts into armed ``paired_ep_moe`` ops.
+
+    Called once after model loading so shared-expert compute overlaps the
+    SparseCore combine wait inside ``paired_ep_moe`` instead of serializing
+    after ``paired_reduce_scatter``.
+    """
+    from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
+
+    armed = 0
+    seen: set[int] = set()
+    for module in model.modules():
+        if not isinstance(module, MoERunner) or id(module) in seen:
+            continue
+        seen.add(id(module))
+        layer = module.routed_experts
+        qm = getattr(layer, "quant_method", None)
+        if qm is None:
+            continue
+        paired_ops = getattr(qm, "_paired_moe_ops", None)
+        if (
+            paired_ops is None
+            or paired_ops.has_shared_experts
+            or paired_ops.mesh is None
+        ):
+            continue
+        shared = _extract_shared_fp8_weights(module)
+        if shared is None:
+            continue
+        routed_scale = float(getattr(module, "routed_scaling_factor", 1.0))
+        for buf_name, tensor in zip(SHARED_EXPERT_BUFFERS, shared, strict=True):
+            layer.register_buffer(buf_name, tensor, persistent=False)
+        qm._paired_moe_ops = PairedMoeOps(
+            logits_all_gather=paired_ops.logits_all_gather,
+            moe=_build_shared_op(
+                paired_ops.mesh,
+                paired_ops.threshold,
+                paired_ops.use_paired_rs,
+                routed_scale,
+            ),
+            mesh=paired_ops.mesh,
+            threshold=paired_ops.threshold,
+            use_paired_rs=paired_ops.use_paired_rs,
+            has_shared_experts=True,
+        )
+        module._shared_experts = None
+        module._forward_entry = module._select_forward()
+        module.routed_scaling_factor = 1.0
+        armed += 1
+    if armed:
+        logger.info(
+            "paired_moe: folded FP8 shared experts into %d armed EP4 MoE layers",
+            armed,
+        )
+    return armed
 
 
 def _paired(ids: tuple[int, ...]) -> bool:
@@ -195,4 +372,7 @@ def prebuild_paired_moe(layer, activation: str) -> PairedMoeOps | None:
     return PairedMoeOps(
         logits_all_gather=_build_logits_ag_op(mesh),
         moe=_build_op(mesh, threshold, use_paired_rs),
+        mesh=mesh,
+        threshold=threshold,
+        use_paired_rs=use_paired_rs,
     )

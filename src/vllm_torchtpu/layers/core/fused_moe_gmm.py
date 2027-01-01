@@ -34,6 +34,7 @@ from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce import (
 )
 from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v2.wrapper import (
     ragged_gather_reduce_v2,
+    ragged_gather_reduce_v2_raw_f32,
 )
 from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v3 import (
     ragged_gather_reduce as ragged_gather_reduce_v3,
@@ -584,7 +585,8 @@ def moe_gmm(
     w1_global_scale: jax.Array | None = None,
     w2_global_scale: jax.Array | None = None,
     lhs_prepacked: bool = False,
-) -> jax.Array:
+    return_raw_sc_f32: bool = False,
+) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Run grouped GEMM for routed tokens and reduce back to tokens.
 
     The valid-mask gating below is a no-op for non-EP runs without
@@ -721,6 +723,14 @@ def moe_gmm(
                 axis=1
             )
             return (combine @ gmm2_res).astype(x.dtype)
+        if return_raw_sc_f32 and ragged_gather_reduce is ragged_gather_reduce_v2:
+            return ragged_gather_reduce_v2_raw_f32(
+                gmm2_res,
+                argsort_revert_indices,
+                topk_weights_flat,
+                valid_mask_flat,
+                reduce_group_size=topk,
+            )
         return ragged_gather_reduce(
             gmm2_res,
             argsort_revert_indices,
@@ -793,22 +803,7 @@ def moe_gmm_rows(
     return rows.reshape(num_tokens, topk, rows.shape[-1])
 
 
-@functools.partial(
-    jax.jit,
-    static_argnames=(
-        "topk",
-        "activation",
-        "use_ep",
-        "use_sparse_core",
-        "onehot_moe_permute_threshold",
-        "rhs_quant_dtype",
-        "skip_padded_tokens",
-        "topk_weights_float32",
-        "return_rows",
-        "lhs_prepacked",
-    ),
-)
-def fused_moe_func(
+def _fused_moe_func_impl(
     hidden_states: jax.Array,
     w1: jax.Array,
     w2: jax.Array,
@@ -832,7 +827,8 @@ def fused_moe_func(
     topk_weights_float32: bool = False,
     return_rows: bool = False,
     lhs_prepacked: bool = False,
-) -> jax.Array:
+    return_raw_sc_f32: bool = False,
+) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Run MoE with precomputed expert ids and weights.
 
     For linear EP placement, ``experts_start`` is the first global expert id
@@ -1013,6 +1009,7 @@ def fused_moe_func(
         token_indices_sorted,
         activation=activation,
         lhs_prepacked=lhs_prepacked,
+        return_raw_sc_f32=return_raw_sc_f32,
         num_tokens=num_tokens,
         topk=topk,
         use_ep=use_ep,
@@ -1022,4 +1019,124 @@ def fused_moe_func(
         w1_global_scale=w1_global_scale,
         w2_global_scale=w2_global_scale,
     )
+    if return_raw_sc_f32 and isinstance(x, tuple):
+        return x
+    assert not isinstance(x, tuple)
     return x[:num_tokens, :hidden_size]
+
+
+@functools.partial(
+    jax.jit,
+    static_argnames=(
+        "topk",
+        "activation",
+        "use_ep",
+        "use_sparse_core",
+        "onehot_moe_permute_threshold",
+        "rhs_quant_dtype",
+        "skip_padded_tokens",
+        "topk_weights_float32",
+        "return_rows",
+        "lhs_prepacked",
+    ),
+)
+def fused_moe_func(
+    hidden_states: jax.Array,
+    w1: jax.Array,
+    w2: jax.Array,
+    w1_scale: jax.Array | None,
+    w2_scale: jax.Array | None,
+    w1_bias: jax.Array | None,
+    w2_bias: jax.Array | None,
+    topk_weights: jax.Array,
+    topk_ids: jax.Array,
+    experts_start: jax.Array | None = None,
+    row_info: jax.Array | None = None,
+    w1_global_scale: jax.Array | None = None,
+    w2_global_scale: jax.Array | None = None,
+    topk: int = 1,
+    activation: str = "silu",
+    use_ep: bool = False,
+    use_sparse_core: bool = True,
+    onehot_moe_permute_threshold: int = 0,
+    rhs_quant_dtype: jnp.dtype | None = None,
+    skip_padded_tokens: bool = False,
+    topk_weights_float32: bool = False,
+    return_rows: bool = False,
+    lhs_prepacked: bool = False,
+) -> jax.Array:
+    """Run MoE with precomputed expert ids and weights."""
+    result = _fused_moe_func_impl(
+        hidden_states,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        w1_bias,
+        w2_bias,
+        topk_weights,
+        topk_ids,
+        experts_start=experts_start,
+        row_info=row_info,
+        w1_global_scale=w1_global_scale,
+        w2_global_scale=w2_global_scale,
+        topk=topk,
+        activation=activation,
+        use_ep=use_ep,
+        use_sparse_core=use_sparse_core,
+        onehot_moe_permute_threshold=onehot_moe_permute_threshold,
+        rhs_quant_dtype=rhs_quant_dtype,
+        skip_padded_tokens=skip_padded_tokens,
+        topk_weights_float32=topk_weights_float32,
+        return_rows=return_rows,
+        lhs_prepacked=lhs_prepacked,
+        return_raw_sc_f32=False,
+    )
+    assert not isinstance(result, tuple)
+    return result
+
+
+def fused_moe_func_raw_sc_f32(
+    hidden_states: jax.Array,
+    w1: jax.Array,
+    w2: jax.Array,
+    w1_scale: jax.Array | None,
+    w2_scale: jax.Array | None,
+    w1_bias: jax.Array | None,
+    w2_bias: jax.Array | None,
+    topk_weights: jax.Array,
+    topk_ids: jax.Array,
+    experts_start: jax.Array | None = None,
+    *,
+    topk: int = 1,
+    activation: str = "silu",
+    use_ep: bool = False,
+    use_sparse_core: bool = True,
+    onehot_moe_permute_threshold: int = 0,
+    lhs_prepacked: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+    """Run SparseCore-combined MoE returning unmasked ``(raw_f32, mask)``."""
+    result = _fused_moe_func_impl(
+        hidden_states,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        w1_bias,
+        w2_bias,
+        topk_weights,
+        topk_ids,
+        experts_start=experts_start,
+        topk=topk,
+        activation=activation,
+        use_ep=use_ep,
+        use_sparse_core=use_sparse_core,
+        onehot_moe_permute_threshold=onehot_moe_permute_threshold,
+        lhs_prepacked=lhs_prepacked,
+        return_raw_sc_f32=True,
+    )
+    if not isinstance(result, tuple):
+        raise ValueError(
+            "fused_moe_func_raw_sc_f32 requires the SparseCore combine path"
+        )
+    return result

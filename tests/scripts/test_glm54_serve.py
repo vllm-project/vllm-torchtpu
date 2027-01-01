@@ -216,13 +216,13 @@ def test_dry_run(
         flags = [a.partition("=")[0] for a in argv if a.startswith("--")]
         assert len(flags) == len(set(flags))
         assert "--enforce-eager" not in argv
-        assert ("--additional-config" in flags) == (mode in ("mtp5", "decode"))
+        assert "--additional-config" in flags
         if mode == "mtp5":
             assert json.loads(argv[argv.index("--additional-config") + 1]) == {
                 "tpu_rope_in_graph": True,
                 "helper_compile_cache": True,
             }
-        elif mode == "decode":
+        else:
             assert json.loads(argv[argv.index("--additional-config") + 1]) == {
                 "tpu_rope_in_graph": True
             }

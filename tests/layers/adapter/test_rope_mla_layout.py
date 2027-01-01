@@ -127,6 +127,9 @@ def test_mla_einsum_matches_bmm_with_and_without_scales(with_scale: bool) -> Non
 @pytest.mark.parametrize(
     "num_tokens,num_heads,head_size,rotary_dim",
     [
+        (48, 1, 64, 64),
+        (1024, 1, 64, 64),
+        (1024, 1, 128, 64),
         (48, 64, 64, 64),
         (1024, 64, 64, 64),
         (48, 32, 128, 64),
@@ -170,3 +173,46 @@ def test_mxu_gptj_rope_bit_exact_on_tpu(
         is_neox_style=False,
     )
     assert torch.equal(got_tpu.cpu(), ref)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("head_size", [64, 128])
+def test_single_head_kpe_bitcast_rope_compiles_bit_exact(head_size: int) -> None:
+    gen = torch.Generator().manual_seed(31 + head_size)
+    num_tokens, rotary_dim = 1024, 64
+    x_cpu = (torch.randn((num_tokens, 1, head_size), generator=gen) * 2.0).to(
+        torch.bfloat16
+    )
+    cos_cpu = torch.randn(
+        (num_tokens, rotary_dim // 2), generator=gen, dtype=torch.bfloat16
+    )
+    sin_cpu = torch.randn(
+        (num_tokens, rotary_dim // 2), generator=gen, dtype=torch.bfloat16
+    )
+    ref_rot = ApplyRotaryEmb.forward_static(
+        x_cpu[..., :rotary_dim],
+        cos_cpu,
+        sin_cpu,
+        is_neox_style=False,
+        enable_fp32_compute=True,
+    )
+    ref = (
+        ref_rot
+        if rotary_dim == head_size
+        else torch.cat((ref_rot, x_cpu[..., rotary_dim:]), dim=-1)
+    )
+
+    def _run(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        return rope_in_graph.rotate_fp32(
+            x,
+            cos,
+            sin,
+            num_tokens=num_tokens,
+            head_size=head_size,
+            rotary_dim=rotary_dim,
+            is_neox_style=False,
+        )
+
+    compiled = torch.compile(_run, backend="tpu", dynamic=False)
+    got = compiled(x_cpu.to("tpu"), cos_cpu.to("tpu"), sin_cpu.to("tpu"))
+    assert torch.equal(got.cpu(), ref)

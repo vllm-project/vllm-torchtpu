@@ -18,10 +18,28 @@ import jax.numpy as jnp
 from jax import lax
 
 from vllm_torchtpu.kernels.collectives.paired_reduce_scatter import (
-    paired_reduce_scatter,
+    paired_reduce_scatter_f32_masked,
 )
 from vllm_torchtpu.kernels.megablox import packed_lhs
-from vllm_torchtpu.layers.core.fused_moe_gmm import fused_moe_func
+from vllm_torchtpu.kernels.quantized_matmul.util import xla_quantized_matmul
+from vllm_torchtpu.layers.core.fused_moe_gmm import (
+    fused_moe_func,
+    fused_moe_func_raw_sc_f32,
+)
+
+
+def _shared_mlp(
+    x: jax.Array,
+    sw13: jax.Array,
+    ss13: jax.Array,
+    sw2: jax.Array,
+    ss2: jax.Array,
+) -> jax.Array:
+    """Compute ungated SiLU FP8 shared expert matching DeepseekV2MLP."""
+    gate_up = xla_quantized_matmul(x, sw13, ss13)
+    fs = sw2.shape[0]
+    act = jax.nn.silu(gate_up[:, :fs].astype(jnp.float32)).astype(x.dtype)
+    return xla_quantized_matmul(act * gate_up[:, fs:], sw2, ss2)
 
 
 def paired_ep_moe(
@@ -33,41 +51,93 @@ def paired_ep_moe(
     weights: jax.Array,
     ids: jax.Array,
     experts_start: jax.Array,
+    sw13: jax.Array | None = None,
+    ss13: jax.Array | None = None,
+    sw2: jax.Array | None = None,
+    ss2: jax.Array | None = None,
     *,
     axis_name: str,
     onehot_threshold: int,
     use_paired_rs: bool,
+    routed_scale: float = 1.0,
 ) -> jax.Array:
     """Per-rank shard with local hidden states and globally routed tokens.
 
     Specialize only on static lowered sizes. Other buckets still need both
     collectives because the layer has already claimed them from the runner.
+    When shared-expert weights are provided, the shared MLP runs inside the
+    same lowering scope before ``paired_reduce_scatter`` so XLA overlaps all
+    three shared-expert matmuls with the SparseCore combine wait window.
     """
+    has_shared = sw13 is not None
     packed = x.shape == (1024, packed_lhs.HIDDEN) and x.dtype == jnp.bfloat16
+    use_fused_rs = packed and use_paired_rs
     gathered = lax.all_gather(
         packed_lhs.pack(x) if packed else x, axis_name, axis=0, tiled=True
     )
-    result = fused_moe_func(
-        gathered,
-        w1,
-        w2,
-        s1,
-        s2,
-        None,
-        None,
-        weights,
-        ids,
-        # An axis_index outside Pallas becomes a partition-id that the
-        # TorchTPU bridge cannot recompile. Consume the same rank-local
-        # expert offset as the stock op.
-        experts_start=experts_start.reshape(()),
-        topk=8,
-        activation="silu",
-        use_ep=True,
-        use_sparse_core=True,
-        onehot_moe_permute_threshold=onehot_threshold,
-        lhs_prepacked=packed,
-    )
-    if packed and use_paired_rs:
-        return paired_reduce_scatter(result, axis_name=axis_name)
-    return lax.psum_scatter(result, axis_name, scatter_dimension=0, tiled=True)
+    if use_fused_rs:
+        raw_f32, mask = fused_moe_func_raw_sc_f32(
+            gathered,
+            w1,
+            w2,
+            s1,
+            s2,
+            None,
+            None,
+            weights,
+            ids,
+            # An axis_index outside Pallas becomes a partition-id that the
+            # TorchTPU bridge cannot recompile. Consume the same rank-local
+            # expert offset as the stock op.
+            experts_start=experts_start.reshape(()),
+            topk=8,
+            activation="silu",
+            use_ep=True,
+            use_sparse_core=True,
+            onehot_moe_permute_threshold=onehot_threshold,
+            lhs_prepacked=True,
+        )
+        shared = (
+            _shared_mlp(x, sw13, ss13, sw2, ss2)
+            if has_shared and ss13 is not None and sw2 is not None and ss2 is not None
+            else None
+        )
+        if shared is not None:
+            # Anchor shared expert completion before paired_reduce_scatter so
+            # XLA schedules gate_up + silu + down_proj inside the SparseCore
+            # combine wait instead of sinking down_proj after the RS barrier.
+            raw_f32, mask, shared = lax.optimization_barrier((raw_f32, mask, shared))
+        routed = paired_reduce_scatter_f32_masked(raw_f32, mask, axis_name=axis_name)
+    else:
+        result = fused_moe_func(
+            gathered,
+            w1,
+            w2,
+            s1,
+            s2,
+            None,
+            None,
+            weights,
+            ids,
+            experts_start=experts_start.reshape(()),
+            topk=8,
+            activation="silu",
+            use_ep=True,
+            use_sparse_core=True,
+            onehot_moe_permute_threshold=onehot_threshold,
+            lhs_prepacked=packed,
+        )
+        shared = (
+            _shared_mlp(x, sw13, ss13, sw2, ss2)
+            if has_shared and ss13 is not None and sw2 is not None and ss2 is not None
+            else None
+        )
+        routed = lax.psum_scatter(result, axis_name, scatter_dimension=0, tiled=True)
+
+    if routed_scale != 1.0:
+        routed = (routed.astype(jnp.float32) * jnp.float32(routed_scale)).astype(
+            x.dtype
+        )
+    if shared is not None:
+        return routed + shared
+    return routed

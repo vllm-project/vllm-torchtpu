@@ -81,10 +81,11 @@ def _fetch_history_fp8(
     words = jnp.where(pos[..., None] >= 0, words, jnp.uint32(0))
 
     def _unpack_fp8(part: jax.Array) -> jax.Array:
-        bands = [(part >> (8 * i)).astype(jnp.uint8) for i in range(4)]
-        return jax.lax.bitcast_convert_type(
-            jnp.concatenate(bands, axis=-1), jnp.float8_e4m3fn
-        )
+        # Unpack 4 packed byte-bands from u32[..., W] directly via bitcast
+        # instead of 4 separate shift+cast+concat loop fusions.
+        u8 = jax.lax.bitcast_convert_type(part, jnp.uint8)
+        u8 = jnp.swapaxes(u8, -1, -2).reshape(*part.shape[:-1], part.shape[-1] * 4)
+        return jax.lax.bitcast_convert_type(u8, jnp.float8_e4m3fn)
 
     return _unpack_fp8(words[..., :128]), _unpack_fp8(words[..., 128:])
 
@@ -180,18 +181,23 @@ def _fused_swa128_pallas(
     # tokens [0..1023], [1151.._PADDED_KEYS-1] = zero tail so [q0 : q0 + 2*W]
     # stays strictly in bounds for every query tile.
     pad_tail = _PADDED_KEYS - (_WINDOW_SIZE - 1 + num_tokens)
+    hist_nope_bf16 = hist_nope[0].astype(jnp.bfloat16)
+    kv_c_bf16 = kv_c_normed.astype(jnp.bfloat16)
+    if has_prior:
+        # Sanitize before concatenate so isfinite fuses into the fp8->bf16 cast
+        # instead of running an extra full-buffer [1280, 512] HBM pass.
+        hist_nope_bf16 = jnp.where(
+            jnp.isfinite(hist_nope_bf16), hist_nope_bf16, jnp.bfloat16(0.0)
+        )
+        kv_c_bf16 = jnp.where(jnp.isfinite(kv_c_bf16), kv_c_bf16, jnp.bfloat16(0.0))
     k_nope_all = jnp.concatenate(
         (
-            hist_nope[0].astype(jnp.bfloat16),
-            kv_c_normed.astype(jnp.bfloat16),
+            hist_nope_bf16,
+            kv_c_bf16,
             jnp.zeros((pad_tail, _NOPE_DIM), dtype=jnp.bfloat16),
         ),
         axis=0,
     )
-    if has_prior:
-        # Sanitize K/V once so empty-window rows (p * inv_denom == 0) always
-        # produce exact 0.0 from PV without a 32x larger per-tile mask on pv.
-        k_nope_all = jnp.where(jnp.isfinite(k_nope_all), k_nope_all, jnp.bfloat16(0.0))
     k_rope_all = jnp.concatenate(
         (
             hist_rope[0].astype(jnp.bfloat16),

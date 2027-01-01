@@ -7881,6 +7881,12 @@ class TPUModelRunner(GPUModelRunner):
 
             draft = self._async_drafter.draft_model if self._is_async_drafter else None
             arm(self.model, draft)
+
+        from vllm_torchtpu.layers.adapter.paired_moe import (
+            arm_paired_moe_shared_experts,
+        )
+
+        arm_paired_moe_shared_experts(self.model)
         # After arming: a layer counts its routes only where route() picks its
         # experts. Before the first trace, which keeps the counting it saw.
         # Under the vLLM config, which expert_placement.layer_index reads.

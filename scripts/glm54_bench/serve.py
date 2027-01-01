@@ -236,7 +236,14 @@ def serve_args(
     if hosts == 1:
         args.extend(["--host=127.0.0.1", "--port=8000", "--api-server-count=1"])
     if prefill:
-        args.extend(["--no-async-scheduling", "--enable-chunked-prefill"])
+        args.extend(
+            [
+                "--no-async-scheduling",
+                "--enable-chunked-prefill",
+                "--additional-config",
+                json.dumps({"tpu_rope_in_graph": True}, separators=(",", ":")),
+            ]
+        )
     else:
         additional_config: dict[str, object] = {"tpu_rope_in_graph": True}
         if hosts == 1:

@@ -237,11 +237,14 @@ def test_decline_mismatched_dp(layer, monkeypatch):
 def test_one_hidden_gather_and_one_reduction(monkeypatch, tokens, paired):
     x = NS(shape=(tokens, 6144), dtype=jnp.bfloat16)
     collectives = Mock()
-    pack, experts, paired_rs = Mock(), Mock(), Mock()
+    pack, experts, experts_raw, paired_rs_f32 = Mock(), Mock(), Mock(), Mock()
+    raw_f32, mask = Mock(), Mock()
+    experts_raw.return_value = (raw_f32, mask)
     monkeypatch.setattr(core, "lax", collectives)
     monkeypatch.setattr(core.packed_lhs, "pack", pack)
     monkeypatch.setattr(core, "fused_moe_func", experts)
-    monkeypatch.setattr(core, "paired_reduce_scatter", paired_rs)
+    monkeypatch.setattr(core, "fused_moe_func_raw_sc_f32", experts_raw)
+    monkeypatch.setattr(core, "paired_reduce_scatter_f32_masked", paired_rs_f32)
     core.paired_ep_moe(
         x,
         *(Mock() for _ in range(7)),
@@ -251,19 +254,63 @@ def test_one_hidden_gather_and_one_reduction(monkeypatch, tokens, paired):
     )
     packed = tokens == 1024
     assert pack.call_count == int(packed)
-    assert experts.call_args.kwargs["lhs_prepacked"] is packed
     collectives.all_gather.assert_called_once_with(
         pack.return_value if packed else x, "ep", axis=0, tiled=True
     )
     collectives.switch.assert_not_called()
     if paired and packed:
-        paired_rs.assert_called_once_with(experts.return_value, axis_name="ep")
+        experts_raw.assert_called_once()
+        assert experts_raw.call_args.kwargs["lhs_prepacked"] is True
+        experts.assert_not_called()
+        paired_rs_f32.assert_called_once_with(raw_f32, mask, axis_name="ep")
         collectives.psum_scatter.assert_not_called()
     else:
-        paired_rs.assert_not_called()
+        experts.assert_called_once()
+        assert experts.call_args.kwargs["lhs_prepacked"] is packed
+        experts_raw.assert_not_called()
+        paired_rs_f32.assert_not_called()
         collectives.psum_scatter.assert_called_once_with(
             experts.return_value, "ep", scatter_dimension=0, tiled=True
         )
+
+
+def test_paired_ep_moe_overlaps_shared_expert_before_rs(monkeypatch):
+    """When shared-expert weights are supplied on packed paired EP4, shared MLP
+    is anchored via optimization_barrier before paired_reduce_scatter_f32_masked."""
+    x = NS(shape=(1024, 6144), dtype=jnp.bfloat16)
+    collectives = Mock()
+    collectives.optimization_barrier.side_effect = lambda val: val
+    pack, experts_raw, paired_rs_f32, shared_fn = Mock(), Mock(), Mock(), Mock()
+    raw_f32, mask = Mock(), Mock()
+    experts_raw.return_value = (raw_f32, mask)
+    routed_arr = MagicMock()
+    shared_arr = MagicMock()
+    paired_rs_f32.return_value = routed_arr
+    shared_fn.return_value = shared_arr
+    monkeypatch.setattr(core, "lax", collectives)
+    monkeypatch.setattr(core.packed_lhs, "pack", pack)
+    monkeypatch.setattr(core, "fused_moe_func_raw_sc_f32", experts_raw)
+    monkeypatch.setattr(core, "paired_reduce_scatter_f32_masked", paired_rs_f32)
+    monkeypatch.setattr(core, "_shared_mlp", shared_fn)
+
+    sw13, ss13, sw2, ss2 = Mock(), Mock(), Mock(), Mock()
+    out = core.paired_ep_moe(
+        x,
+        *(Mock() for _ in range(7)),
+        sw13,
+        ss13,
+        sw2,
+        ss2,
+        axis_name="ep",
+        onehot_threshold=511,
+        use_paired_rs=True,
+    )
+    shared_fn.assert_called_once_with(x, sw13, ss13, sw2, ss2)
+    collectives.optimization_barrier.assert_called_once_with(
+        (raw_f32, mask, shared_arr)
+    )
+    paired_rs_f32.assert_called_once_with(raw_f32, mask, axis_name="ep")
+    assert out == routed_arr.__add__.return_value
 
 
 @pytest.mark.parametrize(
@@ -537,6 +584,91 @@ def test_fp8_apply_monolithic_uses_paired_logits_all_gather(monkeypatch):
     assert call_args[5].shape == (16, 2)
     assert call_args[6].shape == (16, 2)
     assert torch.equal(call_args[7], torch.tensor([64], dtype=torch.int32))
+
+
+def test_arm_paired_moe_shared_experts_folds_and_dispatches(monkeypatch):
+    """arm_paired_moe_shared_experts registers shared weight aliases, upgrades
+    _paired_moe_ops, clears runner._shared_experts, and passes all 12 args."""
+    from vllm.model_executor.layers.activation import SiluAndMul
+    from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
+
+    from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
+    from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
+
+    sw13 = torch.zeros((6144, 4096), dtype=torch.float8_e4m3fn)
+    ss13 = torch.ones((4096,), dtype=torch.float32)
+    sw2 = torch.zeros((2048, 6144), dtype=torch.float8_e4m3fn)
+    ss2 = torch.ones((6144,), dtype=torch.float32)
+
+    def _make_linear(w, s):
+        lin = torch.nn.Module()
+        lin.quant_method = object.__new__(VllmFp8LinearMethodTPU)
+        setattr(lin, WEIGHT_FLIPPED_ATTR, True)
+        lin.bias = None
+        lin.reduce_results = False
+        lin.weight = torch.nn.Parameter(w, requires_grad=False)
+        lin.weight_scale = torch.nn.Parameter(s, requires_grad=False)
+        return lin
+
+    mlp = torch.nn.Module()
+    mlp.act_fn = object.__new__(SiluAndMul)
+    mlp.gate_up_proj = _make_linear(sw13, ss13)
+    mlp.down_proj = _make_linear(sw2, ss2)
+
+    fake_mesh = _stage_mesh((EP_AXIS_NAME,), (4,), None, (4, 5, 2, 3))
+    logits_ag = Mock()
+    shared_op = Mock(return_value=torch.zeros((4, 16), dtype=torch.bfloat16))
+    monkeypatch.setattr(bridge, "_build_shared_op", Mock(return_value=shared_op))
+
+    qm = object.__new__(VllmFp8MoEMethodTPU)
+    qm._use_adaptive_fused_moe = False
+    qm._tpu_activation_str = "silu"
+    qm._tpu_topk_weights_float32 = False
+    qm._paired_moe_ops = bridge.PairedMoeOps(
+        logits_all_gather=logits_ag,
+        moe=Mock(),
+        mesh=fake_mesh,
+        threshold=511,
+        use_paired_rs=True,
+    )
+
+    routed_experts = torch.nn.Module()
+    routed_experts.quant_method = qm
+
+    class _FakeRunner(MoERunner):
+        def __init__(self):
+            torch.nn.Module.__init__(self)
+            self.routed_experts = routed_experts
+            self._shared_experts = NS(_layer=mlp)
+            self.shared_expert_gate = None
+            self.routed_input_transform = None
+            self.routed_output_transform = None
+            self.routed_scaling_factor = 1.0
+            self._forward_entry = "old"
+
+        def _select_forward(self):
+            return "no_shared_entry"
+
+    runner = _FakeRunner()
+    model = torch.nn.Module()
+    model.moe = runner
+
+    armed = bridge.arm_paired_moe_shared_experts(model)
+    assert armed == 1
+    assert runner._shared_experts is None
+    assert runner._forward_entry == "no_shared_entry"
+    assert qm._paired_moe_ops.has_shared_experts is True
+    assert qm._paired_moe_ops.moe is shared_op
+    assert (
+        getattr(routed_experts, bridge.SHARED_EXPERT_BUFFERS[0]).data_ptr()
+        == sw13.data_ptr()
+    )
+    assert (
+        getattr(routed_experts, bridge.SHARED_EXPERT_BUFFERS[2]).data_ptr()
+        == sw2.data_ptr()
+    )
+    # Second call is a no-op (already armed).
+    assert bridge.arm_paired_moe_shared_experts(model) == 0
 
 
 if __name__ == "__main__":

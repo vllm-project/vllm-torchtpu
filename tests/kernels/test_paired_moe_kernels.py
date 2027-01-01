@@ -25,6 +25,7 @@ from jax.sharding import NamedSharding, PartitionSpec
 
 from vllm_torchtpu.kernels.collectives.paired_reduce_scatter import (
     paired_reduce_scatter,
+    paired_reduce_scatter_f32_masked,
 )
 from vllm_torchtpu.kernels.megablox import packed_lhs
 from vllm_torchtpu.kernels.sparse_core import ragged_gather_v2 as dispatch
@@ -243,3 +244,55 @@ def test_reduce_scatter_matches_bf16_tree(v7x):
     for rows, y in zip(src, values, strict=True):
         expected = (rows[0] + rows[1]) + (rows[2] + rows[3])
         np.testing.assert_array_equal(y, np.broadcast_to(expected, (4096, 6144)))
+
+
+@pytest.mark.tpu_test
+@pytest.mark.multichip
+def test_reduce_scatter_f32_masked_matches_bf16_tree(v7x):
+    """Fused mask + FP32->BF16 + paired_reduce_scatter matches masked BF16
+    paired_reduce_scatter bit-for-bit, including NaN-poisoned masked rows."""
+    devices = sorted(
+        jax.local_devices(), key=lambda d: (tuple(d.coords), d.core_on_chip)
+    )
+    if len(devices) < 4:
+        pytest.skip("Requires four local ranks")
+    mesh = jax.sharding.Mesh(
+        np.array(devices[:4]), ("ep",), axis_types=(jax.sharding.AxisType.Auto,)
+    )
+    spec = PartitionSpec("ep")
+    sharding = NamedSharding(mesh, spec)
+    rng = np.random.default_rng(19)
+
+    raw = rng.standard_normal((4, 4097, 6144)).astype(np.float32) * 0.25
+    mask_np = rng.uniform(0, 1, (4, 4096)) < 0.7
+    # Poison masked-out rows and the extra garbage row with NaN to ensure
+    # masking happens before BF16 cast and reduction.
+    for r in range(4):
+        raw[r, :4096][~mask_np[r]] = np.nan
+        raw[r, 4096] = np.nan
+
+    x_sh = jax.device_put(jnp.asarray(raw.reshape(4 * 4097, 6144)), sharding)
+    m_sh = jax.device_put(jnp.asarray(mask_np.reshape(4 * 4096)), sharding)
+
+    def ref_fn(xf, mf):
+        masked = jnp.where(mf[:4096, None], xf[:4096], jnp.float32(0.0)).astype(
+            jnp.bfloat16
+        )
+        return paired_reduce_scatter(masked, axis_name="ep")
+
+    def fused_fn(xf, mf):
+        return paired_reduce_scatter_f32_masked(xf, mf, axis_name="ep")
+
+    j_ref = jax.jit(
+        jax.shard_map(
+            ref_fn, mesh=mesh, in_specs=(spec, spec), out_specs=spec, check_vma=False
+        )
+    )
+    j_fus = jax.jit(
+        jax.shard_map(
+            fused_fn, mesh=mesh, in_specs=(spec, spec), out_specs=spec, check_vma=False
+        )
+    )
+    np.testing.assert_array_equal(
+        np.asarray(j_fus(x_sh, m_sh)), np.asarray(j_ref(x_sh, m_sh))
+    )

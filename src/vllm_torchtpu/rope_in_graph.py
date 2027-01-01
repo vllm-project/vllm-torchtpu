@@ -651,6 +651,71 @@ def extract_rotary_cos_sin(
     return cos, sin, is_neox
 
 
+def _build_gptj_bitcast_rope_op() -> Any:
+    try:
+        import jax
+        import jax.numpy as jnp
+        from torch.tpu import pallas
+    except ImportError:
+        return None
+
+    def _gptj_bitcast_rope(x, cos, sin):
+        """Bit-exact FP32 GPT-J RoPE on BF16 via uint32 even/odd pair unpacking.
+
+        Avoids 2D `[T, 64] @ [64, 64]` permutation matmuls on single-head `k_pe`
+        that XLA lowers to a VPU `kLoop` `multiply_reduce_fusion`.
+        """
+        t, h, d = x.shape
+        x_u32 = jax.lax.bitcast_convert_type(x.reshape(t, h, d // 2, 2), jnp.uint32)
+        x0 = jax.lax.bitcast_convert_type(
+            jnp.left_shift(x_u32, jnp.uint32(16)), jnp.float32
+        )
+        x1 = jax.lax.bitcast_convert_type(
+            jnp.bitwise_and(x_u32, jnp.uint32(0xFFFF0000)), jnp.float32
+        )
+        cf = cos.astype(jnp.float32)[:, None, :]
+        sf = sin.astype(jnp.float32)[:, None, :]
+        y0 = (x0 * cf - x1 * sf).astype(jnp.bfloat16)
+        y1 = (x1 * cf + x0 * sf).astype(jnp.bfloat16)
+        y0_u32 = jax.lax.bitcast_convert_type(y0, jnp.uint16).astype(jnp.uint32)
+        y1_u32 = jax.lax.bitcast_convert_type(y1, jnp.uint16).astype(jnp.uint32)
+        packed = jnp.bitwise_or(y0_u32, jnp.left_shift(y1_u32, jnp.uint32(16)))
+        return jax.lax.bitcast_convert_type(packed, jnp.bfloat16).reshape(t, h, d)
+
+    # Set concrete annotations explicitly because `from __future__ import annotations`
+    # defers annotation strings into module globals where `jax` is not imported.
+    _gptj_bitcast_rope.__annotations__ = {
+        "x": jax.Array,
+        "cos": jax.Array,
+        "sin": jax.Array,
+        "return": jax.Array,
+    }
+    op = pallas.jax_op("pallas::rope_gptj_fp32_bitcast", _gptj_bitcast_rope)
+    op.register_fake(lambda x, cos, sin: torch.empty_like(x))
+    return op
+
+
+# Registered once at import (outside Dynamo) so compiled forwards can call it
+# directly without triggering lock-guarded op registration inside a trace.
+_GPTJ_BITCAST_ROPE_OP = _build_gptj_bitcast_rope_op()
+
+
+def _rotate_gptj_fp32_bitcast(
+    x: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    *,
+    head_size: int,
+    rotary_dim: int,
+) -> torch.Tensor:
+    """Bit-exact FP32 GPT-J RoPE for single-head BF16 `k_pe` on TPU."""
+    assert _GPTJ_BITCAST_ROPE_OP is not None
+    x_rot = _GPTJ_BITCAST_ROPE_OP(x[..., :rotary_dim], cos, sin)
+    if rotary_dim == head_size:
+        return x_rot
+    return torch.cat((x_rot, x[..., rotary_dim:]), dim=-1)
+
+
 def rotate_fp32(
     x: torch.Tensor,
     cos: torch.Tensor,
@@ -674,6 +739,18 @@ def rotate_fp32(
         and rotary_dim % 2 == 0
         and head_size <= 256
     ):
+        if (
+            x.shape[1] == 1
+            and x.dtype == torch.bfloat16
+            and _GPTJ_BITCAST_ROPE_OP is not None
+        ):
+            return _rotate_gptj_fp32_bitcast(
+                x,
+                cos,
+                sin,
+                head_size=head_size,
+                rotary_dim=rotary_dim,
+            ).reshape(shape)
         return _rotate_gptj_fp32_mxu(
             x,
             cos,
