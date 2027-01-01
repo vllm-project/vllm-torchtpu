@@ -59,6 +59,8 @@ def _runner(hooks, greedy_head_owner=None):
         _precompile_rejection_sampler=lambda: stock.append("sweep"),
         _precompile_top_token_verify_sweep=lambda: stock.append("top_tokens"),
         _greedy_head_owner=greedy_head_owner,
+        _candidate_head=None,
+        drafter=None,
     )
     return runner, stock
 
@@ -83,6 +85,26 @@ def test_precompile_verify_runs_the_top_token_sweep_with_a_greedy_head(skip):
     assert stock == (["top_tokens"] if skip else ["sweep", "top_tokens"])
 
 
+@pytest.mark.parametrize("skip", [False, True])
+def test_precompile_verify_runs_the_candidate_sweep_with_a_candidate_head(
+    monkeypatch, skip
+):
+    """The candidate verify program is warmed at the stock
+    sweep's shapes once load_model armed a candidate head, whatever the
+    predicate returns."""
+    from vllm_torchtpu.runner import candidate_sampling
+
+    runner, stock = _runner(_Skip(skip=skip))
+    runner._candidate_head = object()
+    monkeypatch.setattr(
+        candidate_sampling,
+        "precompile_verify",
+        lambda r: stock.append("candidates") if r is runner else None,
+    )
+    TPUModelRunner._precompile_verify(runner)
+    assert stock == (["candidates"] if skip else ["sweep", "candidates"])
+
+
 def test_capture_model_warms_verify_through_the_hook(monkeypatch):
     """capture_model's async-drafter branch warms verify through
     `_precompile_verify` (the hook point), not the stock sweep directly."""
@@ -105,3 +127,33 @@ def test_capture_model_warms_verify_through_the_hook(monkeypatch):
     TPUModelRunner.capture_model(runner)
     runner._precompile_verify.assert_called_once_with()
     runner._precompile_rejection_sampler.assert_not_called()
+
+
+@pytest.mark.parametrize("armed", [False, True])
+def test_capture_model_warms_candidate_verify_for_other_drafters(monkeypatch, armed):
+    """A drafter outside the async path (ngram) warms the candidate verify
+    programs once load_model armed a candidate head, and nothing else of the
+    verify warm-up."""
+    from unittest.mock import MagicMock
+
+    from vllm_torchtpu.runner import candidate_sampling
+
+    monkeypatch.setattr(
+        tpu_runner, "maybe_create_mm_encoder_manager", lambda *_args: None
+    )
+    runner = MagicMock(spec=TPUModelRunner)
+    runner.parallel_config = NS(pipeline_parallel_size=1)
+    runner.enforce_eager = False
+    runner.lora_config = None
+    runner.vllm_config = runner.device = runner.model = None
+    runner.model_adapter = None
+    runner._mtp_prefill_only = False
+    runner._is_async_drafter = False
+    runner._candidate_head = object() if armed else None
+    runner._megakernel = None
+    runner.num_tokens_paddings = [16, 32]
+    warmed = []
+    monkeypatch.setattr(candidate_sampling, "precompile_verify", warmed.append)
+    TPUModelRunner.capture_model(runner)
+    assert warmed == ([runner] if armed else [])
+    runner._precompile_verify.assert_not_called()

@@ -62,6 +62,9 @@ from vllm_torchtpu.layers.adapter.attention import (
     PallasAttentionBackend,
     PallasMLAttentionBackend,
 )
+from vllm_torchtpu.layers.adapter.sample.distributed_sampling import (
+    MAX_DISTRIBUTED_TOPK,
+)
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     apply_top_k_top_p,
     random_sampler_variants,
@@ -78,6 +81,7 @@ from vllm_torchtpu.layers.core.attention_metadata import (
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 from vllm_torchtpu.runner import spec_warmup, tpu_runner
 from vllm_torchtpu.runner import utils as runner_utils_module
+from vllm_torchtpu.runner.candidate_sampling import NARROW_MAX_TOPK
 from vllm_torchtpu.runner.model_adapters import ModelHooks
 from vllm_torchtpu.runner.speculative_decoding_manager import (
     SpeculativeDecodingManager,
@@ -729,15 +733,23 @@ def test_mtp_prefill_warmup_fills_every_bucket():
     ]
 
 
+@pytest.mark.parametrize("bucketed", [False, True])
+@pytest.mark.parametrize("candidates", [False, True])
 @pytest.mark.parametrize("async_scheduling", [True, False])
 def test_spec_decode_warmup_sweeps_batches_at_the_shortest_and_longest_prompt(
-    async_scheduling,
+    async_scheduling, candidates, bucketed
 ):
+    """Every request size and prompt bucket runs greedy and non-greedy
+    requests and, with a candidate head, non-greedy requests at each
+    candidate width's top_k cap (NARROW_MAX_TOPK, MAX_DISTRIBUTED_TOPK). A
+    bucketed-draft proposer runs its bucket grid's request counts at the
+    shortest prompt."""
     one = MagicMock(return_value=True)
     batch = MagicMock()
     runner = SimpleNamespace(
         enforce_eager=False,
         _is_async_drafter=True,
+        _candidate_head=object() if candidates else None,
         input_batch=SimpleNamespace(num_reqs=0),
         num_tokens_paddings=[16, 32, 64, 128, 4096, 8192, 16384],
         num_reqs_paddings=[1, 8, 16, 32],
@@ -750,6 +762,10 @@ def test_spec_decode_warmup_sweeps_batches_at_the_shortest_and_longest_prompt(
         _warmup_one_spec_request=one,
         _warmup_spec_batch=batch,
     )
+    if bucketed:
+        # A drafter with bucketed drafts (DFlash).
+        runner.drafter = SimpleNamespace(bucketed_drafts=True)
+        runner._spec_warmup_bucket_grid = lambda mixed: [2, 5]
     with (
         patch.object(tpu_runner.envs, "SPEC_WARMUP", True),
         patch.object(
@@ -760,18 +776,74 @@ def test_spec_decode_warmup_sweeps_batches_at_the_shortest_and_longest_prompt(
     ):
         TPUModelRunner._warmup_spec_decode(runner)
 
-    # One request per prompt bucket within max_model_len, greedy and not.
-    assert [c.args[0] for c in one.call_args_list] == [
-        P for P in (16, 32, 64, 128, 4096, 8192) for _ in range(2)
+    arms = [{"greedy": True}, {"greedy": False}]
+    if candidates:
+        arms += [
+            {"greedy": False, "top_k": NARROW_MAX_TOPK},
+            {"greedy": False, "top_k": MAX_DISTRIBUTED_TOPK},
+        ]
+    # One request per prompt bucket within max_model_len and sampling arm.
+    assert [(c.args[0], c.kwargs) for c in one.call_args_list] == [
+        (P, {"quiet": True, "idx": i, **arm})
+        for i, P in enumerate((16, 32, 64, 128, 4096, 8192))
+        for arm in arms
     ]
+    if bucketed:
+        # A short decode run with a mixed step per bucket-grid request count.
+        assert batch.call_args_list == [
+            ((R, 16), {"short": True, "mixed": True, **arm})
+            for R in (2, 5)
+            for arm in arms
+        ]
+        return
     # Every request count (async) or the request paddings (sync) at the
     # shortest prompt bucket, then the paddings at the longest one, nr > 1.
     counts = range(2, 33) if async_scheduling else (8, 16, 32)
-    assert batch.call_args_list == [
-        ((R, 16), {"greedy": greedy}) for R in counts for greedy in (True, False)
-    ] + [
-        ((R, 8192), {"greedy": greedy}) for R in (8, 16, 32) for greedy in (True, False)
+    assert batch.call_args_list == [((R, 16), arm) for R in counts for arm in arms] + [
+        ((R, 8192), arm) for R in (8, 16, 32) for arm in arms
     ]
+
+
+@pytest.mark.parametrize("candidates", [False, True])
+def test_adaptive_verification_warmup_runs_every_sampling_arm(candidates):
+    """Each forced (requests, drafts) budget runs greedy and non-greedy
+    requests and, with a candidate head, non-greedy requests at each
+    candidate width's top_k cap (NARROW_MAX_TOPK, MAX_DISTRIBUTED_TOPK)."""
+    manager = SimpleNamespace(forced_budget=None)
+    budgets = []
+    batch = MagicMock(
+        side_effect=lambda *_args, **_kwargs: budgets.append(manager.forced_budget)
+    )
+    runner = SimpleNamespace(
+        _adaptive_verification=manager,
+        _candidate_head=object() if candidates else None,
+        num_tokens_paddings=[16, 32],
+        num_xla_graphs=3,
+        _precompile_timed=lambda _label: contextlib.nullcontext(),
+        _warmup_spec_batch=batch,
+    )
+    plan = [(2, 1), (4, 3)]
+    with (
+        patch.object(tpu_runner.envs, "SPEC_WARMUP", True),
+        patch.object(
+            tpu_runner,
+            "_suspend_kv_transfer_group",
+            return_value=contextlib.nullcontext(),
+        ),
+    ):
+        spec_warmup.warmup_adaptive_verification(runner, plan)
+
+    arms = [{"greedy": True}, {"greedy": False}]
+    if candidates:
+        arms += [
+            {"greedy": False, "top_k": NARROW_MAX_TOPK},
+            {"greedy": False, "top_k": MAX_DISTRIBUTED_TOPK},
+        ]
+    assert batch.call_args_list == [
+        ((R, 16), {"short": True, **arm}) for R, _ in plan for arm in arms
+    ]
+    assert budgets == [budget for _, budget in plan for _ in arms]
+    assert manager.forced_budget is None
 
 
 def _runner(K: int, block: int, max_seqs: int, budget: int, paddings: list[int]):
@@ -897,6 +969,55 @@ def test_spec_batch_warmup_holds_at_most_max_num_seqs_requests(R):
     # Each mixed variant that fits ran: the peak is R decoders plus two
     # prefills, capped at max_num_seqs, so a swallowed failure shows here too.
     assert max(sizes) == min(R + 2, 4)
+
+
+@pytest.mark.parametrize(
+    "greedy,top_k",
+    [(True, 0), (False, 0), (False, NARROW_MAX_TOPK), (False, MAX_DISTRIBUTED_TOPK)],
+)
+def test_spec_warmup_requests_sample_with_their_arm(greedy, top_k):
+    """Every synthetic request of the one-request and batch warmups carries
+    its arm's temperature and top_k, so the arms with top_k <= NARROW_MAX_TOPK
+    and top_k <= MAX_DISTRIBUTED_TOPK reach both candidate widths."""
+    spec = FullAttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+    )
+    new_reqs: list = []
+
+    def execute_model(so):
+        new_reqs.extend(so.scheduled_new_reqs)
+
+    runner = SimpleNamespace(
+        max_model_len=256,
+        max_num_tokens=256,
+        max_num_reqs=tpu_runner.MIN_NUM_SEQS,
+        scheduler_config=SimpleNamespace(max_num_seqs=4),
+        speculative_config=SimpleNamespace(num_speculative_tokens=3),
+        kv_cache_config=SimpleNamespace(
+            num_blocks=4096, kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]
+        ),
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(decode_context_parallel_size=1)
+        ),
+        execute_model=execute_model,
+        sample_tokens=lambda _: None,
+        take_draft_token_ids=lambda: None,
+        _warmup_spec_decode_cleanup=lambda rids: True,
+        requests=_warmup_requests(),
+    )
+
+    assert TPUModelRunner._warmup_one_spec_request(
+        runner, 16, idx=0, greedy=greedy, top_k=top_k
+    )
+    TPUModelRunner._warmup_spec_batch(
+        runner, 2, 16, greedy=greedy, short=True, mixed=True, top_k=top_k
+    )
+
+    # The one request, then two decoders and the mixed prefill extras.
+    assert len(new_reqs) == 1 + 2 + 3
+    for req in new_reqs:
+        assert req.sampling_params.temperature == (0.0 if greedy else 1.0)
+        assert req.sampling_params.top_k == top_k
 
 
 @pytest.mark.parametrize("R", [1, 2])
@@ -5545,17 +5666,16 @@ def test_truncate_rope_caches_suppresses_warning_when_in_graph_enabled(
         is_multimodal_model=False, multimodal_config=None, max_model_len=32
     )
 
-    for additional_config in ({}, {"tpu_rope_in_graph": True}):
-        caplog.clear()
-        runner.vllm_config = SimpleNamespace(additional_config=additional_config)
-        with caplog.at_level(
-            logging.WARNING, logger="vllm.vllm_torchtpu.runner.tpu_runner"
-        ):
-            runner._truncate_rope_caches(model)
-        assert "no position-indexed rope cache" not in caplog.text
+    runner.vllm_config = SimpleNamespace(additional_config={"tpu_rope_in_graph": True})
+    with caplog.at_level(
+        logging.WARNING, logger="vllm.vllm_torchtpu.runner.tpu_runner"
+    ):
+        runner._truncate_rope_caches(model)
+    assert "no position-indexed rope cache" not in caplog.text
 
+    # Off by default: the table path expects a raw cache and warns without one.
     caplog.clear()
-    runner.vllm_config = SimpleNamespace(additional_config={"tpu_rope_in_graph": False})
+    runner.vllm_config = SimpleNamespace(additional_config={})
     with caplog.at_level(
         logging.WARNING, logger="vllm.vllm_torchtpu.runner.tpu_runner"
     ):
@@ -6008,6 +6128,7 @@ def test_spec_warmup_failure_hook_sees_the_retry(monkeypatch, fatal_on):
         _warmup_spec_decode_cleanup=lambda rids: True,
         model_hooks=Hooks(),
         requests=_warmup_requests(),
+        _candidate_head=None,
     )
     runner._warmup_one_spec_request = TPUModelRunner._warmup_one_spec_request.__get__(
         runner
@@ -6145,6 +6266,28 @@ def test_verify_drops_skipped_drafts_before_the_model_hook(skipped):
         assert md.draft_token_ids is drafts
 
 
+def test_candidate_verify_reads_the_dropped_drafts(monkeypatch):
+    """Candidate verify returns before the model hook, so the verify drops
+    the skipped mark before it too."""
+    seen = []
+
+    def sample(runner, logits, md, *args):
+        seen.append(md.draft_token_ids.clone())
+        return torch.zeros(1, 1, dtype=torch.int32)
+
+    monkeypatch.setattr(tpu_runner.candidate_sampling, "sample_verify_chunk", sample)
+    drafter = DFlashProposer.__new__(DFlashProposer)
+    drafter.skipped_draft_token_id = 7
+    runner = SimpleNamespace(drafter=drafter, model_hooks=_DraftsHook())
+    md = SimpleNamespace(draft_token_ids=torch.tensor([7, 9, 8, 7], dtype=torch.int32))
+    logits = tpu_runner.CandidateLogits(torch.zeros(1, 4), 2)
+    TPUModelRunner._sample_spec_verify_chunk(
+        runner, logits, md, None, SimpleNamespace(), 0, 2, False, None
+    )
+    assert seen[0].tolist() == [-1, 9, 8, -1]
+    assert runner.model_hooks.seen == []
+
+
 @pytest.mark.parametrize("skipped", [7, None])
 def test_precompile_verify_warms_the_skipped_drafts_at_each_logits_length(
     monkeypatch, skipped
@@ -6165,12 +6308,10 @@ def test_precompile_verify_warms_the_skipped_drafts_at_each_logits_length(
         drafter=drafter,
         device=torch.device("cpu"),
         _greedy_head_owner=None,
+        _candidate_head=None,
         _precompile_rejection_sampler=lambda: None,
         _precompile_timed=lambda name: contextlib.nullcontext(),
         _verify_logits_paddings=lambda: [16, 32, 64],
-    )
-    runner._precompile_skipped_drafts = (
-        TPUModelRunner._precompile_skipped_drafts.__get__(runner)
     )
     TPUModelRunner._precompile_verify(runner)
     assert warmed == ([(16, 7), (32, 7), (64, 7)] if skipped == 7 else [])

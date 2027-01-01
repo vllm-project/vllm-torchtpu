@@ -251,24 +251,36 @@ def test_rows_exact_needs_every_shard_boundary_below_cutoff():
 
 
 @pytest.mark.cpu_test
-@pytest.mark.parametrize("kind", ["normal", "integers", "flat"])
-def test_shard_candidates_are_the_shard_top_kc(kind):
+@pytest.mark.parametrize("width", [128 * 40, 128 * 40 - 64])
+@pytest.mark.parametrize("kind", ["normal", "integers", "flat", "masked"])
+def test_shard_candidates_are_the_shard_top_kc(kind, width):
     """The candidates are kc of the shard's largest logits (as a multiset),
-    no logit left out exceeds the smallest one, and ids point at them."""
+    no logit left out exceeds the smallest one, and ids point at them; a
+    shard width that is not a multiple of 128 is padded inside. -inf logits
+    are never candidates and stay -inf in the shard the full-vocabulary
+    fallback reads."""
     rng = np.random.default_rng(7)
-    rows, width, kc, start = 6, 128 * 40, 64, 1000
+    rows, kc, start = 6, 64, 1000
     if kind == "normal":
         x = rng.normal(size=(rows, width)) * 3
     elif kind == "integers":  # heavy ties everywhere
         x = rng.integers(-20, 20, size=(rows, width)).astype(np.float64)
+    elif kind == "masked":  # a few -inf logits, each row's maximum among them
+        x = rng.normal(size=(rows, width)) * 3
+        x[:, rng.choice(width - 5, 40, replace=False)] = -np.inf
+        x[np.arange(rows), np.argmax(x[:, : width - 5], axis=-1)] = -np.inf
     else:  # one value
         x = np.zeros((rows, width))
     logits = jnp.asarray(x, jnp.float32).astype(jnp.bfloat16)
     bounds = jnp.asarray([start, start + width - 5], jnp.int32)  # 5 padding columns
-    _, vals, ids, boundary, top, first = jax.jit(
+    masked, vals, ids, boundary, top, first = jax.jit(
         functools.partial(cs.shard_candidates, kc=kc)
     )(logits, bounds)
+    assert masked.shape == (rows, width)
     xs = np.asarray(logits.astype(jnp.float32))[:, : width - 5]
+    if kind == "masked":
+        shard = np.asarray(masked.astype(jnp.float32))[:, : width - 5]
+        np.testing.assert_array_equal(np.isneginf(shard), np.isneginf(xs))
     vals = np.asarray(vals.astype(jnp.float32))
     ids = np.asarray(ids)
     for r in range(rows):
@@ -280,6 +292,78 @@ def test_shard_candidates_are_the_shard_top_kc(kind):
         assert rest.max() <= vals[r].min() == float(boundary[r])
         assert int(first[r]) - start == int(np.argmax(xs[r]))
         assert float(top[r]) == xs[r].max()
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("width", [128 * 72, 128 * 72 - 64])
+def test_a_shard_of_minus_inf_logits_keeps_its_ids_on_its_columns(width):
+    """A row whose logits are -inf across the shard: its maximum is -inf at
+    the shard's first column, not a padding column past the shard's end, and
+    its candidates are shard columns at the floor (finite after the one-hot
+    gathers)."""
+    rows, kc, start = 3, 64, 1000
+    end = start + width - 5  # 5 padding columns
+    logits = jnp.full((rows, width), -jnp.inf, jnp.bfloat16)
+    _, vals, ids, boundary, top, first = jax.jit(
+        functools.partial(cs.shard_candidates, kc=kc)
+    )(logits, jnp.asarray([start, end], jnp.int32))
+    assert np.isneginf(np.asarray(top.astype(jnp.float32))).all()
+    assert np.asarray(first).tolist() == [start] * rows
+    ids = np.asarray(ids)
+    assert ((ids >= start) & (ids < end)).all()
+    floor = float(jnp.finfo(jnp.bfloat16).min)
+    np.testing.assert_array_equal(np.asarray(vals.astype(jnp.float32)), floor)
+    np.testing.assert_array_equal(np.asarray(boundary.astype(jnp.float32)), floor)
+
+
+@pytest.mark.cpu_test
+def test_rows_of_minus_inf_logits_take_ids_in_the_vocabulary():
+    """Greedy rows whose logits are -inf across the padded last shard take
+    their argmax over the vocabulary, token 0 when every logit is -inf (as
+    torch.argmax does), never a padding column past the vocabulary end."""
+    tp, shard, pad, kc = 2, 64 * 128, 5, 64
+    vocab = tp * shard - pad
+    rng = np.random.default_rng(0)
+    x = rng.normal(size=(3, vocab)).astype(np.float32)
+    x[0] = -np.inf  # every logit masked
+    x[1, shard:] = -np.inf  # the last shard's logits
+    logits = jnp.asarray(x).astype(jnp.bfloat16)
+    want = np.argmax(np.asarray(logits.astype(jnp.float32)), axis=-1)
+    assert want[0] == 0 and want[1] < shard
+    n = x.shape[0]
+    idx = jnp.arange(n, dtype=jnp.int32)
+    draft = jnp.zeros((n,), jnp.int32)
+    temps = jnp.zeros((n, 1), jnp.bfloat16)  # greedy
+    top_k = jnp.full((n, 1), 20, jnp.int32)
+    top_p = jnp.ones((n, 1), jnp.float32)
+    u = jnp.full((n, kc * tp), 0.5, jnp.float32)
+    half = jnp.full((n,), 0.5, jnp.float32)
+    seed = jnp.zeros((2,), jnp.int32)
+    replicated = [draft, temps, top_k, top_p, temps, top_k, top_p]
+    replicated += [u, half, u, half, seed]
+    shards = (
+        jnp.pad(logits, ((0, 0), (0, pad))).reshape(n, tp, shard).transpose(1, 0, 2)
+    )
+    bounds = jnp.asarray([[0, shard], [shard, vocab]], jnp.int32)
+    run = jax.jit(
+        jax.vmap(
+            functools.partial(
+                cs.verify_local, axis="tp", kc=kc, vocab_size=vocab, synthetic=False
+            ),
+            axis_name="tp",
+        )
+    )
+
+    def rep(a):
+        return jnp.broadcast_to(a[None], (tp, *a.shape))
+
+    # Every logits row is a bonus row and a verified row.
+    operands = [shards, rep(idx), rep(idx), bounds]
+    operands += [rep(a) for a in replicated]
+    bonus, accepted, recovered, exact, _, _ = (np.asarray(o)[0] for o in run(*operands))
+    assert int(exact) == 1
+    assert bonus.tolist() == recovered.tolist() == want.tolist()
+    assert accepted.tolist() == (want == 0).astype(np.int32).tolist()
 
 
 @pytest.mark.cpu_test
