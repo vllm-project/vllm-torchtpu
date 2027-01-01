@@ -1440,6 +1440,11 @@ class PallasAttentionBackendImpl(AttentionImpl):
         # `skip_kv_update` is part of the key so KV-sharing (read-only) layers
         # get their own kernel variant and never share an op with KV-owning
         # layers of an otherwise-identical config.
+        # A head-size-64 layer runs the hd64 kernel, which takes neither
+        # option, so neither is bound for it. The registry is shared by
+        # layers of every head size, so it is keyed on the bound values.
+        tuned_tiles = self.tuned_tiles and self.head_size != 64
+        skip_empty_mixed = self.skip_empty_mixed and self.head_size != 64
         mesh, op_mesh, input_partition_specs = self._select_kernel_mesh(
             ctx.mesh, use_pcp_streaming
         )
@@ -1470,8 +1475,8 @@ class PallasAttentionBackendImpl(AttentionImpl):
             self.use_causal_mask,
             pcp_kv_layout,
             self.decode_query_size,
-            self.tuned_tiles,
-            self.skip_empty_mixed,
+            tuned_tiles,
+            skip_empty_mixed,
             modes,
             block_major,
             self._subpage_split,
@@ -1519,12 +1524,10 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 )
             if "decode_query_size" in entry_params:
                 entry_kwargs["decode_query_size"] = self.decode_query_size
-            # A head-size-64 layer runs the hd64 kernel, which takes neither
-            # option, so neither is bound for it.
             if "tuned_tiles" in entry_params and self.head_size != 64:
-                entry_kwargs["tuned_tiles"] = self.tuned_tiles
+                entry_kwargs["tuned_tiles"] = tuned_tiles
             if "skip_empty_mixed" in entry_params and self.head_size != 64:
-                entry_kwargs["skip_empty_mixed"] = self.skip_empty_mixed
+                entry_kwargs["skip_empty_mixed"] = skip_empty_mixed
             # Entries without the argument run kernels that have no
             # reduced-precision modes. Bind it whenever the entry takes it,
             # even with every mode off (the entry's default, so nothing
@@ -2043,18 +2046,25 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 kv_update_only=True,
             )
 
-    def runs_batched_rpa_schedule(self) -> bool:
+    def runs_batched_rpa_schedule(self, kv_cache: torch.Tensor | None = None) -> bool:
         """Whether the runner checks this layer's steps against the schedule
         capacity of the shared batched RPA package: one batched pass and no
-        sliding window. A layer on another kernel entry reads nothing else."""
+        sliding window. A layer on another kernel entry reads nothing else.
+        ``kv_cache`` is the layer's bound KV cache, on which forward runs the
+        kernel at kv_page_head_size; without one, at ``head_size``."""
         if self._kernel_entry is not _pallas_rpa_kernel_batched:
             return False
+        # The hd64 kernel runs only a query of width 64; a head-size-64
+        # layer padded to a wider page runs the batched kernel.
+        kernel_head_size = (
+            self.head_size if kv_cache is None else self.kv_page_head_size(kv_cache)
+        )
         other_kernel = (
             self._pcp_streaming
             or self.dcp_world_size > 1
             or self.kv_replicated_over_dcp
             or self.sharded_draft_dcp is not None
-            or self.head_size == 64
+            or kernel_head_size == 64
             or self._batched_rpa_module != SHARED_BATCHED_RPA_PACKAGE
         )
         return not other_kernel and self.sliding_window is None
