@@ -18,7 +18,8 @@ vLLM's `Qwen3LLMModel.forward`, after `install` replaced the real TP
 linears by sequence-parallel ones, against the same layers before: a 1024-token
 bucket takes the sequence-parallel side (eager, compiled and by input ids), a
 64-token one the TP side. Attention is a deterministic stand-in that mixes
-rows, so a row or head out of place shows.
+rows, so a row or head out of place shows. The sequence-parallel vision tower
+runs against upstream's TP tower, built from a small vision config.
 
 Run on one host (4 chips x 2 cores = 8 ranks).
 """
@@ -45,6 +46,10 @@ NUM_LAYERS = 2
 # 1024 // 8 == 128 == dense_sequence_parallel.MIN_TOKENS_PER_RANK.
 SP_TOKENS = 1024
 TP_TOKENS = 64
+# 18 x 22 = 396 patches: not a multiple of TP x the 2 x 2 merge unit.
+VISION_GRID = [[1, 18, 22]]
+PATCHES = 18 * 22
+BUDGET_ROWS = 512
 # Under the per-PR multichip lane's pytest --timeout=600.
 LAUNCH_TIMEOUT_SECONDS = 480
 
@@ -193,6 +198,7 @@ def _check(rank: int) -> dict:
             # A token-count branch takes its bucket's side only in a warmup.
             with shape_variants.warmup():
                 out["compiled/sp"] = check(compiled, *cases["sp"])
+        out.update(_vision_cases(rank))
         return out
 
 
@@ -210,6 +216,98 @@ def _compare(got, want) -> dict:
             )
         ),
     }
+
+
+def _vision_cases(rank: int) -> dict:
+    """The tower on PATCHES rows, not a multiple of TP x the merge unit,
+    against upstream's TP tower, eager and compiled."""
+    import zlib
+
+    import torch
+    import torch.nn.functional as F
+    from transformers.models.qwen3_vl.configuration_qwen3_vl import (
+        Qwen3VLVisionConfig,
+    )
+    from vllm.model_executor.layers.linear import (
+        ColumnParallelLinear,
+        RowParallelLinear,
+    )
+    from vllm.model_executor.models.qwen3_vl import Qwen3_VisionTransformer
+
+    from vllm_torchtpu.models.qwen3_vl import sequence_parallel_vision as spv
+
+    config = Qwen3VLVisionConfig(
+        depth=2,
+        hidden_size=512,
+        intermediate_size=1024,
+        num_heads=8,
+        out_hidden_size=256,
+        num_position_embeddings=256,
+        deepstack_visual_indexes=[0],
+    )
+    tower = Qwen3_VisionTransformer(config, prefix="visual")
+    for module_name, module in tower.named_modules():
+        for name, param in module.named_parameters(recurse=False):
+            # TP shards differ per rank; everything else is the same on all.
+            sharded = isinstance(module, ColumnParallelLinear) or (
+                isinstance(module, RowParallelLinear) and name == "weight"
+            )
+            seed = zlib.crc32(f"{module_name}.{name}".encode()) + rank * sharded
+            noise = torch.randn(
+                param.shape, generator=torch.Generator().manual_seed(seed)
+            )
+            fan_in = param[0].numel() if param.dim() > 1 else 1
+            param.data.copy_(
+                1 + 0.1 * noise if "norm" in module_name else noise / fan_in**0.5
+            )
+    tower.to(torch.bfloat16).to("tpu")
+    for module in tower.modules():
+        if isinstance(module, (ColumnParallelLinear, RowParallelLinear)):
+            assert module.quant_method is not None
+            module.quant_method.process_weights_after_loading(module)
+
+    # As the encoder manager runs it: no autograd, which the Pallas vision
+    # attention has no formula for.
+    with torch.inference_mode():
+        pixels = torch.randn(
+            PATCHES, 3 * 2 * 16 * 16, generator=torch.Generator().manual_seed(7)
+        )
+        pixels = pixels.to(torch.bfloat16).to("tpu")
+        want = tower(pixels, VISION_GRID).cpu().float()
+        spv._UPSTREAM_FORWARD = Qwen3_VisionTransformer.forward
+        spv.install(tower)
+        exchange = tower.sequence_parallel.exchange
+        sp_runs, run = [], exchange.run
+        exchange.run = lambda *args, **kw: sp_runs.append(1) or run(*args, **kw)
+
+        def check(fn, *args, rows=None) -> dict:
+            # The output as returned, but for a budget feed's padding rows.
+            sp_runs.clear()
+            got = _compare(fn(*args)[:rows], want)
+            return {**got, "sp_ran": bool(sp_runs)}
+
+        # Compiled as the encoder manager compiles and feeds a budget: whole
+        # graph, rows padded to the budget's (zero padding rows), `cu_seqlens`
+        # padded by repeating its last entry.
+        budget = tower.prepare_encoder_metadata(VISION_GRID, max_batch_size=2)
+        for key in ("pos_embeds", "rotary_pos_emb_cos", "rotary_pos_emb_sin"):
+            budget[key] = F.pad(budget[key], (0, 0, 0, BUDGET_ROWS - PATCHES))
+        compiled = torch.compile(
+            lambda x: spv._tower_forward(
+                tower, x, VISION_GRID, encoder_metadata=budget
+            ),
+            backend="tpu",
+            fullgraph=True,
+            dynamic=False,
+        )
+        return {
+            "eager/vision": check(spv._tower_forward, tower, pixels, VISION_GRID),
+            "compiled/vision": check(
+                compiled,
+                F.pad(pixels, (0, 0, 0, BUDGET_ROWS - PATCHES)),
+                rows=PATCHES // 4,
+            ),
+        }
 
 
 def test_qwen3_vl_sequence_parallel_prefill_matches_tp(tmp_path) -> None:
@@ -234,9 +332,16 @@ def test_qwen3_vl_sequence_parallel_prefill_matches_tp(tmp_path) -> None:
         assert not check["eager/tp"]["sp_ran"], (r["rank"], check)
         # Only the row-parallel sums round differently: TP adds rounded
         # per-rank partials, sequence parallelism rounds the full-K sum once.
-        for name in ("eager/sp", "eager/ids", "compiled/sp"):
+        sp, vision = [SP_TOKENS, HIDDEN], [PATCHES // 4, 2 * 256]
+        for name, shape in (
+            ("eager/sp", sp),
+            ("eager/ids", sp),
+            ("compiled/sp", sp),
+            ("eager/vision", vision),
+            ("compiled/vision", vision),
+        ):
             case = check[name]
-            assert case["shape"] == [SP_TOKENS, HIDDEN], (r["rank"], name, case)
+            assert case["shape"] == shape, (r["rank"], name, case)
             assert case["sp_ran"], (r["rank"], name, case)
             assert case["cosine_sim"] >= 0.999, (r["rank"], name, case)
             assert case["rel_mean_err"] <= 0.01, (r["rank"], name, case)
