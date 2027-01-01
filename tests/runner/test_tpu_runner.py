@@ -1153,7 +1153,9 @@ def _draft_input_key(runner, n: int, tokens: int) -> tuple[int, int, int]:
     )
 
 
-# Qwen3-4B with a DFlash b16 drafter (scripts/vllm/benchmarking/configs).
+# DFLASH_K15 is Qwen3-4B with a DFlash b16 drafter
+# (scripts/vllm/benchmarking/configs). DFLASH_K5 and DFLASH_K7 are DFlash
+# drafters at other K, with blocks of K + 1.
 DFLASH_K15 = dict(
     K=15, block=16, max_seqs=64, budget=1024, paddings=[16 << i for i in range(7)]
 )
@@ -1168,20 +1170,49 @@ DFLASH_K7 = dict(
     paddings=[16 << i for i in range(10)],
     max_len=8192,
 )
+# Budgets above max_model_len: a bucket's steps may hold only its lower
+# token counts, and at max_model_len 512 a key that 3 prompts reach also
+# takes 1 verify window and 3 prompts.
+LONG_BUDGET = dict(
+    K=15,
+    block=16,
+    max_seqs=4,
+    budget=8192,
+    paddings=[16 << i for i in range(10)],
+    max_len=2048,
+)
+SHORT_MODEL = dict(
+    K=7,
+    block=8,
+    max_seqs=64,
+    budget=2048,
+    paddings=[16 << i for i in range(8)],
+    max_len=512,
+)
 
 
 @pytest.mark.parametrize(
     "cfg",
-    [DFLASH_K15, DFLASH_K5, DFLASH_K7, TIGHT, DSPARK_BS4],
-    ids=["dflash-k15", "dflash-k5", "dflash-k7", "tight", "dspark-bs4"],
+    [DFLASH_K15, DFLASH_K5, DFLASH_K7, TIGHT, DSPARK_BS4, LONG_BUDGET, SHORT_MODEL],
+    ids=[
+        "dflash-k15",
+        "dflash-k5",
+        "dflash-k7",
+        "tight",
+        "dspark-bs4",
+        "long-budget",
+        "short-model",
+    ],
 )
 def test_spec_decode_warmup_reaches_every_draft_input_bucket(cfg):
-    """A served step of n requests that verifies drafts holds K + n to
-    max_num_tokens tokens. The warm-up's verify steps reach every (token
-    bucket, request pad, draft-row bucket) those steps can take, and its
-    single-request sweep every key of one prompt. A step without a verify
-    window builds the seed-path program, so it doesn't count for the verify
-    steps' program."""
+    """A served step of n requests that verifies drafts holds R verify
+    windows and n - R prompts: K + n tokens and up to max_num_tokens, or as
+    many as the windows and prompts of the longest length that drafts hold.
+    The warm-up's verify steps reach every (token bucket, request pad,
+    draft-row bucket) those steps can take. A step without a verify window
+    builds the seed-path program, so it doesn't count for them: the
+    single-request sweep reaches every key of one prompt, and the steps of
+    prompts alone every key of several prompts that no verify step takes."""
     runner = _dispatch_runner(**cfg)
     with (
         patch.object(tpu_runner.envs, "SPEC_WARMUP", True),
@@ -1194,16 +1225,25 @@ def test_spec_decode_warmup_reaches_every_draft_input_bucket(cfg):
         spec_warmup.warmup_spec_decode(runner)
 
     K = cfg["K"]
+    budget = runner.max_num_tokens
+    # A prompt drafts after its prefill, writing up to its length plus K.
+    longest = runner.max_model_len - 1 - K
     verify = {_draft_input_key(runner, n, t) for n, t, v in runner.steps if v}
     seed = {_draft_input_key(runner, n, t) for n, t, v in runner.steps if not v}
-    single = min(runner.max_num_tokens, runner.max_model_len)
+    single = min(budget, runner.max_model_len)
     one_prompt = {_draft_input_key(runner, 1, t) for t in range(1, single + 1)}
     assert one_prompt <= seed, sorted(one_prompt - seed)
     reachable = {_draft_input_key(runner, 1, 1 + K)}
+    prompts_only = set()
     for n in range(2, cfg["max_seqs"] + 1):
-        for t in range(K + n, runner.max_num_tokens + 1):
+        most = max(R * (1 + K) + (n - R) * longest for R in range(1, n + 1))
+        for t in range(K + n, min(budget, most) + 1):
             reachable.add(_draft_input_key(runner, n, t))
+        for t in range(n, min(budget, n * longest) + 1):
+            prompts_only.add(_draft_input_key(runner, n, t))
     assert reachable <= verify, sorted(reachable - verify)
+    seed_only = prompts_only - reachable
+    assert seed_only <= seed, sorted(seed_only - seed)
 
 
 @pytest.mark.parametrize("cfg", [DFLASH_K5, DFLASH_K7], ids=["dflash-k5", "dflash-k7"])
@@ -1245,7 +1285,7 @@ def _many_bucket_warmup_runner(
         max_model_len=max_model_len,
         max_num_tokens=max_num_tokens,
         num_tokens_paddings=paddings or [16 << i for i in range(10)],
-        max_num_reqs=tpu_runner.MIN_NUM_SEQS,
+        max_num_reqs=64,
         num_reqs_max_model_len=64,
         num_reqs_most_model_len=None,
         scheduler_config=SimpleNamespace(max_num_seqs=64),
@@ -1382,9 +1422,35 @@ def test_spec_batch_warmup_skips_mixed_steps_past_max_model_len():
     assert any("mixed steps skipped" in c.args[0] for c in log.warning.call_args_list)
 
 
+def test_spec_batch_warmup_runs_the_mixed_step_that_fits_max_model_len():
+    """With max_model_len 25, P 16 and K 7, one mixed step fits: at nct 16
+    its verify window writes positions 16 to 23, and its decoder commits at
+    most 16 + 1 + 8 = 25 token ids. The warm-up runs it, skips the rest and
+    logs it."""
+    steps: list = []
+
+    def execute_model(so):
+        cached = so.scheduled_cached_reqs
+        if cached.req_ids:
+            steps.append(dict(zip(cached.req_ids, cached.num_computed_tokens)))
+
+    runner = _many_bucket_warmup_runner(
+        execute_model, max_model_len=25, max_num_tokens=64, paddings=[16, 32, 64]
+    )
+    log = MagicMock()
+    with patch.object(spec_warmup, "logger", log):
+        TPUModelRunner._warmup_spec_batch(
+            runner, 1, 16, short=True, mixed=True, extra=[[4]]
+        )
+
+    assert steps == [{"__spec_warmup_b1_0__": 16}]
+    assert any("mixed steps skipped" in c.args[0] for c in log.warning.call_args_list)
+
+
 def test_spec_batch_warmup_stops_the_mixed_steps_at_the_block_budget():
-    """With the pool one block short of the last planned step, the warm-up
-    runs the others, stops, logs it, and every block id stays in the pool."""
+    """With the pool ending at the last planned step's last block, and the
+    warm-up keeping two blocks spare, the warm-up runs the others, stops,
+    logs it, and every block id stays in the pool."""
     reqs: list = []
 
     def record(so):
@@ -1440,6 +1506,33 @@ def test_prompt_steps_finish_each_step_in_the_next():
     ]
     assert len(set(flat)) == len(flat) and min(flat) >= 1
     assert len(torn_down) == 5
+
+
+def test_prompt_steps_stop_at_the_block_budget():
+    """With a pool that holds the first step and the two blocks the warm-up
+    keeps spare, the prompt steps run that step, stop, log it, and every
+    block id stays in the pool."""
+    seen: list = []
+    steps = [[8, 8], [3, 3, 2]]
+    spec_warmup.warmup_spec_prompt_steps(_many_bucket_warmup_runner(seen.append), steps)
+    first = seen[0].scheduled_new_reqs
+    num_blocks = max(i for r in first for ids in r.block_ids for i in ids) + 1 + 2
+    seen.clear()
+    runner = _many_bucket_warmup_runner(seen.append, num_blocks=num_blocks)
+    log = MagicMock()
+    with patch.object(spec_warmup, "logger", log):
+        spec_warmup.warmup_spec_prompt_steps(runner, steps)
+
+    assert [len(so.scheduled_new_reqs) for so in seen] == [2]
+    flat = [
+        i
+        for so in seen
+        for r in so.scheduled_new_reqs
+        for ids in r.block_ids
+        for i in ids
+    ]
+    assert max(flat) < num_blocks
+    assert any("not enough kv blocks" in c.args[0] for c in log.warning.call_args_list)
 
 
 def test_spec_warmup_keeps_optimistic_output_placeholders():

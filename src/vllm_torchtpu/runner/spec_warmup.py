@@ -171,8 +171,9 @@ def warmup_spec_decode(runner: TPUModelRunner) -> None:
             )
             plan = spec_warmup_mixed_plan(runner, sweep, P_small)
             logger.info(
-                "spec-decode warmup: %d extra mixed steps",
+                "spec-decode warmup: %d extra steps, %d of them of prompts alone",
                 sum(len(steps) for steps in plan.values()),
+                len(plan[0]),
             )
             for R in sweep:
                 for sampling in spec_warmup_sampling(runner):
@@ -356,19 +357,24 @@ def spec_warmup_mixed_plan(
                 counts.setdefault(key(n, b), []).append(n)
     plan: dict[int, list[list[int]]] = {R: [] for R in (0, *grid)}
     for k in sorted(counts.keys() - covered):
-        # The step's tokens: the bucket's size, or the budget in the last.
-        tokens = min(k[0], budget)
-        best: tuple[int, int, int] | None = None
+        below = max((p for p in pads if p < k[0]), default=0)
+        best: tuple[bool, int, int, int] | None = None
         for n in counts[k]:
             for R in (0, *grid):
                 if n <= R:
                     break
-                m, room = n - R, tokens - R * (1 + K)
-                if m <= room <= m * longest and (best is None or m < best[0]):
-                    best = (m, R, room)
-        if best is None or (best[1] == 0 and k in prompt_only):
+                m, windows = n - R, R * (1 + K)
+                # The step's tokens land in the bucket: past the bucket
+                # below, up to the bucket's size or the budget, and at most
+                # m prompts of `longest` tokens. It takes the most that fit.
+                lo = max(below + 1, windows + m)
+                hi = min(k[0], budget, windows + m * longest)
+                # A verify step first, then the fewest prompts.
+                if lo <= hi and (best is None or (R == 0, m) < best[:2]):
+                    best = (R == 0, m, R, hi - windows)
+        if best is None or (best[0] and k in prompt_only):
             continue
-        m, R, room = best
+        _, m, R, room = best
         q, r = divmod(room, m)
         plan[R].append([q + (j < r) for j in range(m)])
     return plan
@@ -624,8 +630,16 @@ def warmup_spec_batch(
         variants = spec_warmup_full_budget_prefills(runner, R, P)
         variants += [list(prefills) for prefills in extra]
         # Each mixed step is one more verify step of the R decoders, and a
-        # verify step at nct writes positions nct..nct+K.
-        fits = max(0, runner.max_model_len - K - (P + n_decode))
+        # verify step at nct writes positions nct..nct+K. Each step also
+        # commits up to 1 + K tokens to the decoders' token ids, past the P
+        # prompt tokens and the first sampled one.
+        fits = max(
+            0,
+            min(
+                runner.max_model_len - K - (P + n_decode),
+                (runner.max_model_len - P - 1) // (1 + K) - n_decode,
+            ),
+        )
         if len(variants) > fits:
             logger.warning(
                 "spec-decode warmup R=%d: %d of %d mixed steps skipped: "
