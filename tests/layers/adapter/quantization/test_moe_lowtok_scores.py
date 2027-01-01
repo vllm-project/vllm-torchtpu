@@ -349,6 +349,35 @@ def test_routing_the_kernel_does_not_reproduce_keeps_the_ids_entry(
     assert scores.prebuild(method(), layer, "silu") is None
 
 
+@pytest.mark.parametrize("reader", ["none", "routed_experts", "routing_counts"])
+def test_route_readers_keep_the_ids_entry(enabled, monkeypatch, reader):
+    """Routed-experts capture and routing counts record the experts
+    `moe_routing.route` picks, and the scores op never calls it, so with
+    either on the layer keeps the routed-ids entry, whose grouped path
+    routes through route(); with neither the scores entry arms."""
+    config = SimpleNamespace(
+        aux_output_config=SimpleNamespace(enabled=reader == "routed_experts"),
+        additional_config=(
+            {"tpu_moe_routing_counts_dir": "counts"}
+            if reader == "routing_counts"
+            else {}
+        ),
+    )
+    monkeypatch.setattr(scores, "get_current_vllm_config_or_none", lambda: config)
+    info = Mock()
+    monkeypatch.setattr(scores.logger, "info", info)
+    op = scores.prebuild(method(), make_layer(), "silu")
+    scores.log_summary()
+    line = info.call_args.args[0] % info.call_args.args[1:]
+    if reader == "none":
+        assert op is enabled
+        assert line.startswith("moe_lowtok: 1/1 MoE layers armed (scores 1, ids 0)")
+    else:
+        assert op is None
+        assert line.startswith("moe_lowtok: 1/1 MoE layers armed (scores 0, ids 1)")
+        assert "the experts route() picks" in line
+
+
 @pytest.mark.parametrize("option", ["chunk_pipelining", "fp8_all_gather"])
 def test_rank_local_router_input_keeps_the_ids_entry(enabled, monkeypatch, option):
     """With either option the FP8 method owns the DP exchange, so vLLM leaves
