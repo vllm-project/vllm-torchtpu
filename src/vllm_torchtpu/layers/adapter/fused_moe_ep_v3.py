@@ -565,6 +565,37 @@ def sequence_parallel_rows_per_rank(tp: int, parallel_config: Any = None) -> int
     return _sp.min_rows(parallel_config) // tp
 
 
+def step_gate_reads_rows(tp: int, parallel_config: Any = None) -> bool:
+    """Whether the FP8 method's step gate (``fp8._fused_kernel_takes``)
+    compares a step's traced row count with this kernel's per-rank gate at
+    the layout of ``parallel_config``: always without tensor parallelism, and
+    under it while the sequence-parallel row threshold leaves a sliced step
+    fewer rows per rank than the gate. Dynamo turns that comparison into a
+    guard on the token count, so a graph traced once serves only the buckets
+    on the side of the gate it was traced at."""
+    if tp <= 1:
+        return True
+    return sequence_parallel_rows_per_rank(tp, parallel_config) < step_min_tokens(
+        parallel_config
+    )
+
+
+def _traced_per_bucket_group() -> bool:
+    """Whether the module being loaded is the backbone, the one module the
+    runner re-traces once per bucket group (``_precompile_backbone``), so each
+    side of a token-count branch gets its own graph.
+
+    Read off vLLM's compile model tag. A speculative drafter's load runs
+    under its own tag (``set_model_tag("eagle_head")`` in the Eagle3/MTP
+    proposer, ``"dflash_head"`` in DFlash), around both the model's
+    construction and its weight load, and the same tag keys the drafter's
+    compile cache. The drafter is then compiled once for every bucket. The
+    DCP attention merge reads this tag for the same reason."""
+    from vllm.compilation import backends as vllm_compilation_backends
+
+    return vllm_compilation_backends.model_tag == "backbone"
+
+
 def _kernel_threshold_rule(ep: int, tp: int, cap: int) -> tuple[bool, str]:
     """Whether the few-token kernel at ``cap`` rows meets this kernel's step
     gate, and the rule that names both ranges. Row counts are per MoE call
@@ -626,11 +657,12 @@ def lowtok_cap_gap(layer, cap: int) -> str | None:
     when this kernel would not take the layer's steps by the layout checks
     ``prebuild_fused_moe_ep`` makes first (v3 requested, no prefill context
     parallelism, sequence parallelism under tensor parallelism). Its later
-    checks (expert parallelism, the EP mesh, which is a collective, the
-    layer's weights and routing, the op's contract) are not repeated here: a
-    layer they refuse can still get a rule, which only keeps the few-token
-    kernel off that layer. Without expert parallelism the expert-parallel
-    size is 1, where the Qwen3.5 rule sets no cap, so this is not asked."""
+    checks (a module compiled once, expert parallelism, the EP mesh, which is
+    a collective, the layer's weights and routing, the op's contract) are not
+    repeated here: a layer they refuse can still get a rule, which only keeps
+    the few-token kernel off that layer. Without expert parallelism the
+    expert-parallel size is 1, where the Qwen3.5 rule sets no cap, so this is
+    not asked."""
     if not (envs.USE_MOE_FUSED_EP_KERNEL and envs.MOE_FUSED_EP_KERNEL_IMPL == "v3"):
         return None
     if _pcp_size(layer) > 1:
@@ -732,6 +764,36 @@ def prebuild_fused_moe_ep(layer, topk: int, renormalize: bool, activation: str) 
                 gate * tp,
                 gate * tp,
             )
+
+    # A module compiled once for every token bucket, such as a speculative
+    # drafter, cannot branch on the token count: the backbone is the only
+    # module re-traced per bucket group, and the first bucket on the other
+    # side of such a branch fails to compile (ShapeSpecializationError). So
+    # while the step gate reads the traced row count, the drafter's layers
+    # keep vLLM's dispatch and combine at every size and the backbone keeps
+    # this kernel. Once the sequence-parallel threshold gives every sliced
+    # step the gate's rows per rank (with a drafter, once its proposer
+    # records each draft's form: sequence_parallel.DRAFT_RECORDS_STEP_FORM),
+    # the gate no longer reads the row count and the drafter arms too.
+    if not _traced_per_bucket_group() and step_gate_reads_rows(tp, parallel_config):
+        from vllm.compilation import backends as vllm_compilation_backends
+
+        from vllm_torchtpu.layers.adapter import sequence_parallel as _sp
+
+        logger.warning_once(
+            "Fused EP MoE not engaged on layer %s of the %r module: that "
+            "module is compiled once for every token bucket, and at this "
+            "layout (tp_size=%d, a sequence-parallel row threshold of %d rows) "
+            "the step gate of %d rows per rank compares the traced row count, "
+            "which would tie its graph to one side of the gate. The layer "
+            "takes vLLM's dispatch and combine at every size.",
+            getattr(layer, "layer_name", "<unnamed>"),
+            vllm_compilation_backends.model_tag,
+            tp,
+            _sp.min_rows(parallel_config),
+            step_min_tokens(parallel_config),
+        )
+        return
 
     # The experts have to be expert-parallel, and this is checked before the
     # mesh: vLLM builds an EP group for every MoE model whether or not expert
