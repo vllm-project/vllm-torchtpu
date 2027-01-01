@@ -140,10 +140,13 @@ def _plan(
     local_limit: jax.Array,
     key_bound: int,
     heads: int,
+    pick_major: bool = False,
 ):
     """Each chunk's (page, token) pairs sorted by page, the local pairs (the
     ones some token sees only in part) after all others: ``keys [N, C, K]``
-    (page keys, ``-1`` none), ``local_page`` / ``local_limit [N, C]`` ->
+    (page keys, ``-1`` none; `pick_major`: ``[N, K, C]``, the same pairs in
+    another order, which a one-operand sort cannot observe),
+    ``local_page`` / ``local_limit [N, C]`` ->
     ``info [N, C * K + _COPY_WORDS]`` (each sorted pair's ``token * heads``;
     past the pairs, the dummy token ``C``), ``starts [N, C * K + _COPY_WORDS]``
     (each page segment's first pair, a page's local pairs a segment of their
@@ -152,14 +155,19 @@ def _plan(
     segments) and the visible slots by row (`_limit_rows`). One unsigned sort
     operand: nothing is gathered (an XLA gather of the limits by token cost
     ~0.8 ms a call)."""
-    n, c, k = keys.shape
+    if pick_major:
+        n, k, c = keys.shape
+        tok = jnp.arange(c, dtype=jnp.int32)[None, None, :]
+        local = keys == local_page[:, None, :]
+    else:
+        n, c, k = keys.shape
+        tok = jnp.arange(c, dtype=jnp.int32)[None, :, None]
+        local = keys == local_page[..., None]
     bits = _tok_bits(c)
     key_bits = max(1, (key_bound - 1).bit_length())
     if key_bits + bits + 1 > 31:
         raise ValueError(f"{key_bound} page keys x {c} tokens do not fit a 31-bit pair")
     width = c * k
-    tok = jnp.arange(c, dtype=jnp.int32)[None, :, None]
-    local = keys == local_page[..., None]
     # Local pairs (a token's own page, seen in part) after every other pair:
     # their blocks are the only ones that mask slots.
     packed = (local.astype(jnp.int32) << (key_bits + bits)) | (keys << bits) | tok
@@ -1233,14 +1241,19 @@ def msa_sparse_attention_lse_pairs_heads(
         n = min(per_split, num_chunks - c0)
         rows = slice(c0 * chunk, (c0 + n) * chunk)
         for h0 in range(0, num_kv, heads_per_call):
-            # Plan rows head-major: KV head h0 + i's chunk j at row i * n + j.
-            keys = jnp.swapaxes(selected[rows, h0 : h0 + heads_per_call], 0, 1)
+            # Plan rows head-major: KV head h0 + i's chunk j at row i * n + j,
+            # its pairs pick-major: tokens on lanes, so the head-major
+            # transpose is one XLA pass from the token-major selection.
+            keys = selected[rows, h0 : h0 + heads_per_call].reshape(
+                n, chunk, heads_per_call, topk
+            )
             plan = _plan(
-                keys.reshape(heads_per_call * n, chunk, topk),
+                keys.transpose(2, 0, 3, 1).reshape(heads_per_call * n, topk, chunk),
                 jnp.tile(local_page[rows].reshape(n, chunk), (heads_per_call, 1)),
                 jnp.tile(local_limit[rows].reshape(n, chunk), (heads_per_call, 1)),
                 key_bound,
                 num_heads,
+                pick_major=True,
             )
             prev = _pairs_call(
                 q,

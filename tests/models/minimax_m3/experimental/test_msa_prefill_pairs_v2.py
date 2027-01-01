@@ -403,3 +403,37 @@ def test_page_starts_all_ones_page_word():
     )
     np.testing.assert_array_equal(np.asarray(starts[0, :2]), [3, width - 1])
     np.testing.assert_array_equal(np.asarray(keys[0, :2]), [7, key_bound - 1])
+
+
+def test_plan_pick_major_same_bits():
+    """`_plan` of the keys pick-major (``[N, K, C]``, the heads call's plan
+    rows) equals it of the same keys token-major (``[N, C, K]``), bit for
+    bit: its one-operand sort cannot observe the order of the pairs.
+    Missing picks (-1), local pages and a padding token."""
+    import jax.numpy as jnp
+
+    v2 = msa_prefill_pairs_v2
+    rng = np.random.default_rng(5)
+    n, c, k, bound = 4, 256, 8, 4096
+    keys = np.stack(
+        [rng.permutation(bound)[: c * k].reshape(c, k) for _ in range(n)]
+    ).astype(np.int32)
+    keys[rng.random(keys.shape) < 0.2] = -1
+    local_page = keys[:, :, 0].copy()
+    local_page[:, ::3] = rng.integers(0, bound, local_page[:, ::3].shape)
+    local_page[:, -1] = -1
+    limit = rng.integers(1, 129, (n, c)).astype(np.int32)
+    want = v2._plan(
+        jnp.asarray(keys), jnp.asarray(local_page), jnp.asarray(limit), bound, 16
+    )
+    got = v2._plan(
+        jnp.asarray(keys.transpose(0, 2, 1)),
+        jnp.asarray(local_page),
+        jnp.asarray(limit),
+        bound,
+        16,
+        pick_major=True,
+    )
+    for a, b in zip(want, got):
+        np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+    assert int(np.asarray(want[3])[:, 2].sum()) > 0  # some local segments
