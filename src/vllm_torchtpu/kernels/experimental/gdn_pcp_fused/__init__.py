@@ -13,6 +13,7 @@
 # limitations under the License.
 
 TPU_TILE_ROWS = 8
+TPU_TILE_COLUMNS = 128
 _BF16_ITEMSIZE = 2
 
 
@@ -21,4 +22,15 @@ def fused_qkvz_pcp_dma_row_alignment(hidden_itemsize: int = _BF16_ITEMSIZE) -> i
     return TPU_TILE_ROWS * (4 // hidden_itemsize)
 
 
-__all__ = ["TPU_TILE_ROWS", "fused_qkvz_pcp_dma_row_alignment"]
+def fused_qkvz_z_tile_rows(shard_value_dim: int) -> int:
+    """Sublane extent of the Z output tile for one PCP-local value shard."""
+    tile_elems = TPU_TILE_ROWS * TPU_TILE_COLUMNS
+    return ((shard_value_dim + tile_elems - 1) // tile_elems) * TPU_TILE_ROWS
+
+
+__all__ = [
+    "TPU_TILE_COLUMNS",
+    "TPU_TILE_ROWS",
+    "fused_qkvz_pcp_dma_row_alignment",
+    "fused_qkvz_z_tile_rows",
+]
