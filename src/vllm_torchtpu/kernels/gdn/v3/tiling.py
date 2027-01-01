@@ -35,7 +35,7 @@ _DECODE_STEP_COST_IN_HEAD_TRANSFERS = 16
 # Default TPU sublane count (8 on TPU v6e/v7x) for callers that omit num_sublanes.
 _DEFAULT_NUM_SUBLANES = 8
 # KDA chunked prefill keeps 3 live [chunk_sz, d_k] decay-scaled buffers in
-# compute_kda.chunked_kda_per_seq: k_beta_gating, q_gated, and k_gating_last.
+# compute_kda._chunk_output_and_state: k_beta_gating, q_gated, and k_gating_last.
 _KDA_LIVE_DECAY_TENSORS = 3
 
 

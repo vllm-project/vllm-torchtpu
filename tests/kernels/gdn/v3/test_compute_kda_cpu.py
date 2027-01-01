@@ -14,6 +14,7 @@
 """CPU tests for the chunked KDA solve's building blocks in `compute_kda`."""
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 import pytest
 from jax.experimental import pallas as pl
@@ -38,15 +39,56 @@ def test_chunk_cumsum_matches_cumsum(chunk):
     )
 
 
-def test_forward_substitute_matches_triangular_solve():
-    heads, block, width = 8, 16, 64
-    key_l, key_rhs = jax.random.split(jax.random.key(0))
-    # Only the strict lower triangle is read; the rest must not leak in.
-    L = jax.random.normal(key_l, (heads, block, block)) * 0.3
-    rhs = jax.random.normal(key_rhs, (heads, block, width))
+def _unit_lower(L):
+    """I + StrictTril(L) in float64; only the strict lower triangle is read."""
+    return np.tril(np.asarray(L, np.float64), -1) + np.eye(L.shape[-1])
 
-    x = jax.jit(compute_kda._forward_substitute)(L, rhs)
 
-    unit_lower = np.tril(np.asarray(L, np.float64), -1) + np.eye(block)
-    expected = np.linalg.solve(unit_lower, np.asarray(rhs, np.float64))
-    np.testing.assert_allclose(np.asarray(x), expected, rtol=1e-4, atol=1e-5)
+@pytest.mark.parametrize("heads", [1, 4, 8])
+def test_unit_lower_inverses_match_inverse(heads):
+    block, count = 16, 8
+    keys = jax.random.split(jax.random.key(heads), count)
+    # Only the strict lower triangles are read; the rest must not leak in.
+    ls = [jax.random.normal(key, (heads, block, block)) * 0.3 for key in keys]
+
+    packed = jax.jit(compute_kda._unit_lower_inverses)(ls)
+
+    assert packed.shape == (heads, block, count * block)
+    for i, L in enumerate(ls):
+        expected = np.linalg.inv(_unit_lower(L))
+        np.testing.assert_allclose(
+            np.asarray(packed[..., i * block : (i + 1) * block]),
+            expected,
+            rtol=1e-4,
+            atol=1e-5,
+        )
+
+
+@pytest.mark.parametrize("num_blocks", [1, 2, 3, 4, 8])
+def test_factored_wy_solves_unit_lower_system(num_blocks):
+    heads, block, width = 8, 16, 256
+    chunk = num_blocks * block
+    key_l, key_rhs = jax.random.split(jax.random.key(num_blocks))
+    L = jax.random.normal(key_l, (heads, chunk, chunk)) * (0.3 / np.sqrt(block))
+    rhs = jax.random.normal(key_rhs, (heads, chunk, width))
+    rows = np.arange(chunk)
+    block_lower = (rows[:, None] // block) > (rows[None, :] // block)
+    l_diag = [
+        L[:, b * block : (b + 1) * block, b * block : (b + 1) * block]
+        for b in range(num_blocks)
+    ]
+    # The diagonal blocks' upper parts are garbage the solve must ignore.
+    l_off = jnp.where(block_lower[None], L, 0.0)
+
+    x = jax.jit(compute_kda._factored_wy)(l_diag, l_off, rhs)
+
+    expected = np.linalg.solve(_unit_lower(L), np.asarray(rhs, np.float64))
+    # The block-coupling rounds run at the MXU's default precision (bf16
+    # operands), as the forward substitution's strip updates did before.
+    np.testing.assert_allclose(np.asarray(x), expected, rtol=2e-2, atol=2e-2)
+    if num_blocks > 1:
+        # A solve that drops the off-diagonal blocks must fail the check.
+        only_diag = jax.jit(compute_kda._factored_wy)(
+            l_diag, jnp.zeros_like(l_off), rhs
+        )
+        assert np.max(np.abs(np.asarray(only_diag) - expected)) > 0.1

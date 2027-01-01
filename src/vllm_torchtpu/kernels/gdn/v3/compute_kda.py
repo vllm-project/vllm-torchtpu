@@ -17,7 +17,7 @@ The KDA counterpart of `compute_gdn`, sharing its tiling, state layout and
 helpers. The one structural difference is the gate: KDA's is per-channel,
 so decay is rank-3 over (row, col, channel) rather than a per-head scalar,
 which is what drives the split intra-chunk solve in
-`chunked_kda_per_seq`.
+`_intra_chunk`.
 """
 
 import dataclasses
@@ -63,7 +63,7 @@ def activate_gate(
     the two callers work in different ranks, so they do that themselves.
 
     Both forms return values <= 0, which is what the chunked solve relies on
-    (see `chunked_kda_per_seq`): the cumulative gate must be monotonically
+    (see `_intra_chunk`): the cumulative gate must be monotonically
     decreasing so every causal exponent `g_r - g_t` is non-positive.
     """
     a_f32 = a.astype(jnp.float32)
@@ -117,51 +117,189 @@ def _chunk_cumsum(x: jax.Array) -> jax.Array:
     return jnp.concat(out, axis=1)
 
 
-def _forward_substitute(L: jax.Array, rhs: jax.Array) -> jax.Array:
-    """Solve (I + StrictTril(L)) x = rhs for L [H, B, B], rhs [H, B, C].
+def _unit_lower_inverses(ls: list[jax.Array]) -> jax.Array:
+    """(I + StrictTril(L))^-1 of each L [H, B, B] in ls, as [H, B, len(ls) * B].
 
-    Row by row with the heads on sublanes: x[i] = rhs[i] - sum_{j<i} L[i, j]
-    x[j], where each L[:, i, j] is one lane broadcast shared by all heads.
-    Only the strict lower triangle of L is read.
+    The blocks sit side by side on the lanes and the heads on the sublanes,
+    so each row of the forward substitution serves every block of every
+    head. Only the strict lower triangle of each L is read.
     """
-    L_by_pair = jnp.transpose(L, (1, 2, 0))  # [i, j, H]
-    rhs_by_row = jnp.swapaxes(rhs, 0, 1)  # [B, H, C]
+    heads, block, _ = ls[0].shape
+    # Mosaic lowers the lane gather below only with whole 8-row head groups.
+    pad = -heads % 8
+    packed = jnp.pad(jnp.concat(ls, axis=2), ((0, pad), (0, 0), (0, 0)))
+    by_row = jnp.swapaxes(packed, 0, 1)  # [B, H, len(ls) * B]
+    lane = jax.lax.broadcasted_iota(jnp.int32, by_row.shape[1:], 1)
+    col = lane % block
     rows = []
-    for i in range(rhs.shape[1]):
-        x_i = rhs_by_row[i]
+    for i in range(block):
+        x_i = (col == i).astype(jnp.float32)
         for j in range(i):
-            x_i = x_i - L_by_pair[i, j][:, None] * rows[j]
+            # L[h, i, j] of lane's block, broadcast over that block's lanes.
+            coef = jnp.take_along_axis(by_row[i], lane - col + j, axis=-1)
+            x_i = x_i - coef * rows[j]
         rows.append(x_i)
-    return jnp.swapaxes(jnp.stack(rows), 0, 1)
+    return jnp.swapaxes(jnp.stack(rows), 0, 1)[:heads]
 
 
-def chunked_kda_per_seq(
-    q_large: jax.Array,  # (num_kq_heads, chunk, kq_head_dim)
-    k_large: jax.Array,  # (num_kq_heads, chunk, kq_head_dim)
-    v_large: jax.Array,  # (num_v_heads, chunk, v_head_dim)
-    gating_log: jax.Array,  # KDA specific: (num_v_heads, chunk, kq_head_dim)
-    beta: jax.Array,  # (1, chunk, num_v_heads)
-    state_prev: jax.Array,  # (num_v_heads, kq_head_dim, v_head_dim), or
-    # (num_v_heads, v_head_dim, kq_head_dim) with cfg.transposed_state
-    cfg: config.GDNConfig,
-) -> tuple[jax.Array, jax.Array]:
+def _batched_matmul(a: jax.Array, b: jax.Array) -> jax.Array:
+    return jax.lax.dot_general(
+        a, b, (((2,), (1,)), ((0,), (0,))), preferred_element_type=jnp.float32
+    )
+
+
+def _factored_scores(
+    q: jax.Array,  # [H, C, K]
+    k: jax.Array,  # [H, C, K]
+    beta: jax.Array,  # [H, C, 1]
+    g_cumsum: jax.Array,  # [H, C, K]
+    block_size: int,
+) -> tuple[jax.Array, list[jax.Array], jax.Array]:
+    """Aqk, L's diagonal blocks and L's strictly block-lower part, all as GEMMs.
+
+    Needs a gate bounded as `_factored_diagonal` checks. Returns Aqk [H, C, C]
+    (causal), the diagonal blocks [H, B, B] each, and [H, C, C].
+    """
+    n_v, chunk, _ = q.shape
+    num_blocks = chunk // block_size
+    causal_mask_block = (
+        jnp.arange(block_size)[:, None] >= jnp.arange(block_size)[None, :]
+    )
+
+    # Diagonal blocks, factored through each sub-block's middle row, at full
+    # f32 precision as the exact VPU path they replace.
+    aqk_diag, l_diag = [], []
+    for r_b in range(num_blocks):
+        rows = slice(r_b * block_size, (r_b + 1) * block_size)
+        g_row = g_cumsum[:, rows]
+        g_mid = g_row[:, block_size // 2 : block_size // 2 + 1, :]
+        up = jnp.exp(g_row - g_mid)
+        b_aqk, b_l = jnp.split(
+            jax.lax.dot(
+                jnp.concat(
+                    [q[:, rows] * up, (k[:, rows] * beta[:, rows]) * up], axis=1
+                ),
+                k[:, rows] * jnp.exp(g_mid - g_row),
+                dimension_numbers=(((2,), (2,)), ((0,), (0,))),
+                precision=jax.lax.Precision.HIGHEST,
+                preferred_element_type=jnp.float32,
+            ),
+            2,
+            axis=1,
+        )
+        aqk_diag.append(jnp.where(causal_mask_block[None], b_aqk, 0.0))
+        l_diag.append(b_l)
+
+    # Off-diagonal blocks: each row sub-block against all the columns before
+    # it in one GEMM, factored through the sub-block's first row.
+    aqk_strips, l_strips = [], []
+    for r_b in range(num_blocks):
+        r_start, r_end = r_b * block_size, (r_b + 1) * block_size
+        aqk_blocks, l_blocks = [], []
+        if r_b > 0:
+            g_row = g_cumsum[:, r_start:r_end]
+            g_ref = g_row[:, :1, :]
+            up = jnp.exp(g_row - g_ref)
+            k_row = k[:, r_start:r_end] * beta[:, r_start:r_end]
+            b_aqk, b_l = jnp.split(
+                jax.lax.dot(
+                    jnp.concat([q[:, r_start:r_end] * up, k_row * up], axis=1),
+                    k[:, :r_start] * jnp.exp(g_ref - g_cumsum[:, :r_start]),
+                    dimension_numbers=(((2,), (2,)), ((0,), (0,))),
+                    preferred_element_type=jnp.float32,
+                ),
+                2,
+                axis=1,
+            )
+            aqk_blocks.append(b_aqk)
+            l_blocks.append(b_l)
+        aqk_blocks.append(aqk_diag[r_b])
+        if r_end < chunk:
+            aqk_blocks.append(jnp.zeros((n_v, block_size, chunk - r_end), jnp.float32))
+        l_blocks.append(jnp.zeros((n_v, block_size, chunk - r_start), jnp.float32))
+        aqk_strips.append(jnp.concat(aqk_blocks, axis=2))
+        l_strips.append(jnp.concat(l_blocks, axis=2))
+    return jnp.concat(aqk_strips, axis=1), l_diag, jnp.concat(l_strips, axis=1)
+
+
+def _factored_wy(
+    l_diag: list[jax.Array],  # [H, B, B] each
+    l_off: jax.Array,  # [H, C, C], strictly block lower
+    rhs: jax.Array,  # [H, C, N]
+) -> jax.Array:
+    """(I + StrictTril(L))^-1 @ rhs, from the parts `_factored_scores` returns.
+
+    With D the inverses of the diagonal blocks (exact, `_unit_lower_inverses`)
+    and M = D @ l_off, (I + L)^-1 = (I + M)^-1 D. M is strictly block lower,
+    so M^n = 0 for n blocks and (I + M)^-1 = (I - M)(I + M^2)(I + M^4)...
+    up to the first power of two >= n: log2(n) dependent MXU rounds instead
+    of one forward substitution per block.
+    """
+    num_blocks = len(l_diag)
+    block_size = l_diag[0].shape[1]
+    inverses = _unit_lower_inverses(l_diag)  # [H, B, C]
+    lane = jax.lax.broadcasted_iota(jnp.int32, inverses.shape, 2)
+    d_inv = jnp.concat(
+        [
+            jnp.where(lane // block_size == r_b, inverses, 0.0)
+            for r_b in range(num_blocks)
+        ],
+        axis=1,
+    )
+    if num_blocks == 1:
+        return _batched_matmul(d_inv, rhs)
+    # This issue order (M, D @ rhs, then M's powers) schedules ~5% fewer
+    # bundles than computing every power first.
+    powers = [_batched_matmul(d_inv, l_off)]  # M, M^2, M^4, ...
+    x = _batched_matmul(d_inv, rhs)
+    while 2 ** len(powers) < num_blocks:
+        powers.append(_batched_matmul(powers[-1], powers[-1]))
+    x = x - _batched_matmul(powers[0], x)
+    for m_power in powers[1:]:
+        x = x + _batched_matmul(m_power, x)
+    return x
+
+
+def _triangular_block_size(cfg: config.GDNConfig) -> int:
     block_size = min(cfg.triangular_block_size, cfg.chunk_size)
     assert cfg.chunk_size % block_size == 0, (
         f"chunk_size ({cfg.chunk_size}) must be divisible by "
         f"triangular block_size ({block_size})"
     )
+    return block_size
+
+
+def _solve_operands(
+    q_large: jax.Array,  # (num_kq_heads, chunk, kq_head_dim)
+    k_large: jax.Array,  # (num_kq_heads, chunk, kq_head_dim)
+    gating_log: jax.Array,  # (num_v_heads, chunk, kq_head_dim)
+    beta: jax.Array,  # (1, chunk, num_v_heads)
+    cfg: config.GDNConfig,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """q and k per value head, beta [n_v, chunk, 1] and the gate's cumsum."""
+    _triangular_block_size(cfg)  # Reject a bad chunk before any kernel op.
     q = jnp.repeat(q_large, cfg.v_per_kq_head, axis=0)
     k = jnp.repeat(k_large, cfg.v_per_kq_head, axis=0)
-
     beta = compute_gdn.fused_transpose_broadcast(beta, src_dim=2, dst_dim=0)
-    beta = beta[: cfg.num_v_heads]
+    return q, k, beta[: cfg.num_v_heads], _chunk_cumsum(gating_log)
 
-    g_cumsum = _chunk_cumsum(gating_log)
+
+def _intra_chunk(
+    q: jax.Array,  # [H, C, K]
+    k: jax.Array,  # [H, C, K]
+    beta: jax.Array,  # [H, C, 1]
+    g_cumsum: jax.Array,  # [H, C, K]
+    cfg: config.GDNConfig,
+) -> Callable[[jax.Array], tuple[jax.Array, jax.Array]]:
+    """The state-independent part of a solve.
+
+    Returns `wy(rhs) -> (Aqk, (I + L)^-1 @ rhs)`.
+    """
+    block_size = _triangular_block_size(cfg)
 
     # The chunk is partitioned into sub-blocks of `block_size`. For each row
     # sub-block r_b we compute the attention scores (Aqk) and Householder
-    # transition blocks (L) against every column block, then immediately use
-    # L[r_b, :r_b] to forward-substitute that row strip of T_inv.
+    # transition blocks (L) against every column block.
     #
     # Diagonal and off-diagonal blocks take different paths.
     #
@@ -196,156 +334,30 @@ def chunked_kda_per_seq(
     # negative when given.
     #
     # A bounded gate lets the diagonal take the factored GEMM too (see
-    # `_factored_diagonal`), which replaces the rank-4 [H, BC, BC, K] VPU
-    # contraction and the pairwise decays of the forward substitution.
-    num_blocks = cfg.chunk_size // block_size
-    factored_diag = _factored_diagonal(cfg, block_size)
+    # `_factored_diagonal` and `_factored_wy`), which replaces the rank-4
+    # [H, BC, BC, K] VPU contraction and the pairwise decays of the forward
+    # substitution.
+    if _factored_diagonal(cfg, block_size):
+        aqk, l_diag, l_off = _factored_scores(q, k, beta, g_cumsum, block_size)
+        return lambda rhs: (aqk, _factored_wy(l_diag, l_off, rhs))
+    aqk, t_inv = _unbounded_intra_chunk(q, k, beta, g_cumsum, cfg, block_size)
+    return lambda rhs: (aqk, _batched_matmul(t_inv, rhs))
 
-    identity_chunk = jnp.eye(cfg.chunk_size, dtype=jnp.float32)
-    causal_mask_block = (
-        jnp.arange(block_size)[:, None] >= jnp.arange(block_size)[None, :]
-    )
 
-    aqk_row_strips = []
-    t_inv_row_strips = []
-
-    for r_b in range(num_blocks):
-        r_start, r_end = r_b * block_size, (r_b + 1) * block_size
-
-        q_row = q[:, r_start:r_end]
-        k_row = k[:, r_start:r_end]
-        beta_row = beta[:, r_start:r_end]
-        g_row = g_cumsum[:, r_start:r_end]
-        # Off-diagonal anchor: row 0 of the current sub-block.
-        g_ref = g_row[:, :1, :]
-
-        aqk_col_blocks = []
-
-        if r_b > 0:
-            # Off-diagonal: every column block before r_b at once, factored
-            # through g_ref, GEMM on the MXU. [H, 2*BC, K] @ [H, r_start, K]^T
-            # -> [H, 2*BC, r_start], giving both Aqk[r_b, :r_b] and
-            # L[r_b, :r_b] in one instruction.
-            up = jnp.exp(g_row - g_ref)
-            qk_scaled_merged = jnp.concat([q_row * up, (k_row * beta_row) * up], axis=1)
-            k_past_scaled = k[:, :r_start] * jnp.exp(g_ref - g_cumsum[:, :r_start])
-            gemm_out = jax.lax.dot(
-                qk_scaled_merged,
-                k_past_scaled,
-                dimension_numbers=(((2,), (2,)), ((0,), (0,))),
-                preferred_element_type=jnp.float32,
-            )
-            b_aqk, L_past = jnp.split(gemm_out, 2, axis=1)
-            aqk_col_blocks.append(b_aqk)
-
-        for c_b in range(r_b, num_blocks):
-            c_start, c_end = c_b * block_size, (c_b + 1) * block_size
-            k_col = k[:, c_start:c_end]
-            g_col = g_cumsum[:, c_start:c_end]
-
-            if c_b == r_b and factored_diag:
-                # Diagonal, bounded gate: factored through the sub-block's
-                # middle row (exponents bounded by `_factored_diagonal`), at
-                # full f32 precision as the exact VPU path it replaces.
-                g_mid = g_row[:, block_size // 2 : block_size // 2 + 1, :]
-                up = jnp.exp(g_row - g_mid)
-                qk_scaled_merged = jnp.concat(
-                    [q_row * up, (k_row * beta_row) * up], axis=1
-                )
-                gemm_out = jax.lax.dot(
-                    qk_scaled_merged,
-                    k_row * jnp.exp(g_mid - g_row),
-                    dimension_numbers=(((2,), (2,)), ((0,), (0,))),
-                    precision=jax.lax.Precision.HIGHEST,
-                    preferred_element_type=jnp.float32,
-                )
-                b_aqk, diag_L = jnp.split(gemm_out, 2, axis=1)
-                b_aqk = jnp.where(causal_mask_block[None, :, :], b_aqk, 0.0)
-                aqk_col_blocks.append(b_aqk)
-
-            elif c_b == r_b:
-                # Diagonal: exact pairwise differences on the VPU. [H, BC,
-                # BC, K].
-                delta_g = g_row[:, :, None, :] - g_col[:, None, :, :]
-                decay_diag = jnp.exp(jnp.minimum(delta_g, 0.0))
-                k_col_decayed = k_col[:, None, :, :] * decay_diag
-
-                # Exact channel contraction: sum_k (q[r] * k[c] * decay).
-                b_aqk = jnp.sum(q_row[:, :, None, :] * k_col_decayed, axis=-1)
-                b_aqk = jnp.where(causal_mask_block[None, :, :], b_aqk, 0.0)
-                aqk_col_blocks.append(b_aqk)
-
-            else:
-                b_zero = jnp.zeros(
-                    (cfg.num_v_heads, block_size, block_size), dtype=jnp.float32
-                )
-                aqk_col_blocks.append(b_zero)
-
-        # concat into: [H, BC, chunk_size]
-        aqk_row_strips.append(jnp.concat(aqk_col_blocks, axis=2))
-
-        # Solve T_inv for the Current Row Sub-Block r_b
-        # target to invert: (I + StrictTril(L)) @ T_inv = I
-        # for row block r_b:
-        #   T_inv[r_b, :] = (I[r_b, :] - L[r_b, :r_b] @ T_inv[:r_b, :])
-        target_rhs = jnp.broadcast_to(
-            identity_chunk[None, r_start:r_end, :],
-            (cfg.num_v_heads, block_size, cfg.chunk_size),
-        )
-
-        if r_b > 0:
-            # Subtract the already-solved rows: L_past @ T_inv_past.
-            T_inv_past = jnp.concat(
-                t_inv_row_strips, axis=1
-            )  # [H, r_start, chunk_size]
-            prev_contribution = jax.lax.dot(
-                L_past,
-                T_inv_past,
-                dimension_numbers=(((2,), (1,)), ((0,), (0,))),
-                preferred_element_type=jnp.float32,
-            )
-            target_rhs = target_rhs - prev_contribution
-
-        if factored_diag:
-            t_inv_row_strips.append(_forward_substitute(diag_L, target_rhs))
-            continue
-
-        # Unbounded gate: row-by-row forward substitution, building each L
-        # row from pairwise channel decays against the preceding tokens.
-        x_local_rows = [target_rhs[:, 0, :]]
-        for i in range(1, block_size):
-            delta_g_i = g_row[:, i : i + 1, :] - g_row[:, :i, :]
-            k_decayed_prev = k_row[:, :i, :] * jnp.exp(jnp.minimum(delta_g_i, 0.0))
-
-            # Transition row: beta[i] * k[i] @ (k[:i] * decay)^T
-            L_row_i = jnp.sum(
-                (k_row[:, i : i + 1, :] * beta_row[:, i : i + 1, :]) * k_decayed_prev,
-                axis=-1,
-            )  # [H, i]
-
-            # x[i] = rhs[i] - sum_{j < i} (L[i, j] * x[j])
-            solved_so_far = jnp.stack(x_local_rows, axis=1)  # [H, i, chunk_size]
-            x_local_rows.append(
-                target_rhs[:, i, :]
-                - jnp.sum(L_row_i[..., None] * solved_so_far, axis=1)
-            )
-
-        t_inv_row_strips.append(jnp.stack(x_local_rows, axis=1))
-
-    Aqk = jnp.concat(aqk_row_strips, axis=1)  # [H, chunk_size, chunk_size]
-    T_inv = jnp.concat(t_inv_row_strips, axis=1)  # [H, chunk_size, chunk_size]
-
+def _chunk_output_and_state(
+    wy: Callable[[jax.Array], tuple[jax.Array, jax.Array]],
+    q: jax.Array,
+    k: jax.Array,
+    v_large: jax.Array,
+    beta: jax.Array,
+    g_cumsum: jax.Array,
+    state_prev: jax.Array,
+    cfg: config.GDNConfig,
+) -> tuple[jax.Array, jax.Array]:
+    """A solve's output and the state after it, from its `_intra_chunk`."""
     v_beta = v_large * beta
     k_beta_gating = (k * beta) * jnp.exp(g_cumsum)
-
-    merged_v_k = jnp.concat([v_beta, k_beta_gating], axis=-1)
-    merged_uw = jax.lax.dot(
-        T_inv,
-        merged_v_k,
-        dimension_numbers=(((2,), (1,)), ((0,), (0,))),
-        preferred_element_type=jnp.float32,
-    )
-
+    Aqk, merged_uw = wy(jnp.concat([v_beta, k_beta_gating], axis=-1))
     u, w = jnp.split(merged_uw, [cfg.v_head_dim], axis=-1)
 
     q_gated = q * jnp.exp(g_cumsum)
@@ -373,15 +385,133 @@ def chunked_kda_per_seq(
     decay_last = jnp.exp(g_last if transposed else g_last.swapaxes(1, 2))
     state = state_prev * decay_last + state_new
 
-    out_new = jax.lax.dot(
-        Aqk,
-        u_ws,
-        dimension_numbers=(((2,), (1,)), ((0,), (0,))),
-        preferred_element_type=jnp.float32,
-    )
+    out_new = _batched_matmul(Aqk, u_ws)
     out = (out_updated + out_new).astype(cfg.dtypes.compute)
 
     return out, state
+
+
+def chunked_kda_per_seq(
+    q_large: jax.Array,  # (num_kq_heads, chunk, kq_head_dim)
+    k_large: jax.Array,  # (num_kq_heads, chunk, kq_head_dim)
+    v_large: jax.Array,  # (num_v_heads, chunk, v_head_dim)
+    gating_log: jax.Array,  # KDA specific: (num_v_heads, chunk, kq_head_dim)
+    beta: jax.Array,  # (1, chunk, num_v_heads)
+    state_prev: jax.Array,  # (num_v_heads, kq_head_dim, v_head_dim), or
+    # (num_v_heads, v_head_dim, kq_head_dim) with cfg.transposed_state
+    cfg: config.GDNConfig,
+) -> tuple[jax.Array, jax.Array]:
+    """One solve on its own; `chunked_kda` runs a tile's solves together."""
+    q, k, beta, g_cumsum = _solve_operands(q_large, k_large, gating_log, beta, cfg)
+    wy = _intra_chunk(q, k, beta, g_cumsum, cfg)
+    return _chunk_output_and_state(wy, q, k, v_large, beta, g_cumsum, state_prev, cfg)
+
+
+def _unbounded_intra_chunk(
+    q: jax.Array,  # [H, C, K]
+    k: jax.Array,  # [H, C, K]
+    beta: jax.Array,  # [H, C, 1]
+    g_cumsum: jax.Array,  # [H, C, K]
+    cfg: config.GDNConfig,
+    block_size: int,
+) -> tuple[jax.Array, jax.Array]:
+    """Aqk and T_inv = (I + L)^-1 for an unbounded gate (Kimi-Linear).
+
+    The diagonal blocks take exact pairwise gate differences on the VPU (see
+    `_intra_chunk`); each row sub-block of T_inv is forward-substituted
+    right after the blocks before it.
+    """
+    num_blocks = cfg.chunk_size // block_size
+    identity_chunk = jnp.eye(cfg.chunk_size, dtype=jnp.float32)
+    causal_mask_block = (
+        jnp.arange(block_size)[:, None] >= jnp.arange(block_size)[None, :]
+    )
+
+    aqk_row_strips = []
+    t_inv_row_strips = []
+
+    for r_b in range(num_blocks):
+        r_start, r_end = r_b * block_size, (r_b + 1) * block_size
+
+        q_row = q[:, r_start:r_end]
+        k_row = k[:, r_start:r_end]
+        beta_row = beta[:, r_start:r_end]
+        g_row = g_cumsum[:, r_start:r_end]
+
+        aqk_col_blocks = []
+
+        if r_b > 0:
+            # Off-diagonal: every column block before r_b at once, factored
+            # through row 0 of the sub-block, GEMM on the MXU.
+            # [H, 2*BC, K] @ [H, r_start, K]^T -> [H, 2*BC, r_start], giving
+            # both Aqk[r_b, :r_b] and L[r_b, :r_b] in one instruction.
+            g_ref = g_row[:, :1, :]
+            up = jnp.exp(g_row - g_ref)
+            qk_scaled_merged = jnp.concat([q_row * up, (k_row * beta_row) * up], axis=1)
+            k_past_scaled = k[:, :r_start] * jnp.exp(g_ref - g_cumsum[:, :r_start])
+            gemm_out = jax.lax.dot(
+                qk_scaled_merged,
+                k_past_scaled,
+                dimension_numbers=(((2,), (2,)), ((0,), (0,))),
+                preferred_element_type=jnp.float32,
+            )
+            b_aqk, L_past = jnp.split(gemm_out, 2, axis=1)
+            aqk_col_blocks.append(b_aqk)
+
+        # Diagonal: exact pairwise differences on the VPU. [H, BC, BC, K].
+        delta_g = g_row[:, :, None, :] - g_row[:, None, :, :]
+        decay_diag = jnp.exp(jnp.minimum(delta_g, 0.0))
+        k_col_decayed = k_row[:, None, :, :] * decay_diag
+
+        # Exact channel contraction: sum_k (q[r] * k[c] * decay).
+        b_aqk = jnp.sum(q_row[:, :, None, :] * k_col_decayed, axis=-1)
+        b_aqk = jnp.where(causal_mask_block[None, :, :], b_aqk, 0.0)
+        aqk_col_blocks.append(b_aqk)
+
+        for _ in range(r_b + 1, num_blocks):
+            aqk_col_blocks.append(
+                jnp.zeros((cfg.num_v_heads, block_size, block_size), dtype=jnp.float32)
+            )
+
+        # concat into: [H, BC, chunk_size]
+        aqk_row_strips.append(jnp.concat(aqk_col_blocks, axis=2))
+
+        # Solve T_inv for the current row sub-block r_b:
+        #   T_inv[r_b, :] = (I[r_b, :] - L[r_b, :r_b] @ T_inv[:r_b, :])
+        target_rhs = jnp.broadcast_to(
+            identity_chunk[None, r_start:r_end, :],
+            (cfg.num_v_heads, block_size, cfg.chunk_size),
+        )
+
+        if r_b > 0:
+            T_inv_past = jnp.concat(t_inv_row_strips, axis=1)
+            target_rhs = target_rhs - _batched_matmul(L_past, T_inv_past)
+
+        # Row-by-row forward substitution, building each L row from pairwise
+        # channel decays against the preceding tokens.
+        x_local_rows = [target_rhs[:, 0, :]]
+        for i in range(1, block_size):
+            delta_g_i = g_row[:, i : i + 1, :] - g_row[:, :i, :]
+            k_decayed_prev = k_row[:, :i, :] * jnp.exp(jnp.minimum(delta_g_i, 0.0))
+
+            # Transition row: beta[i] * k[i] @ (k[:i] * decay)^T
+            L_row_i = jnp.sum(
+                (k_row[:, i : i + 1, :] * beta_row[:, i : i + 1, :]) * k_decayed_prev,
+                axis=-1,
+            )  # [H, i]
+
+            # x[i] = rhs[i] - sum_{j < i} (L[i, j] * x[j])
+            solved_so_far = jnp.stack(x_local_rows, axis=1)  # [H, i, chunk_size]
+            x_local_rows.append(
+                target_rhs[:, i, :]
+                - jnp.sum(L_row_i[..., None] * solved_so_far, axis=1)
+            )
+
+        t_inv_row_strips.append(jnp.stack(x_local_rows, axis=1))
+
+    Aqk = jnp.concat(aqk_row_strips, axis=1)  # [H, chunk_size, chunk_size]
+    T_inv = jnp.concat(t_inv_row_strips, axis=1)  # [H, chunk_size, chunk_size]
+    return Aqk, T_inv
 
 
 def chunked_kda(
@@ -433,17 +563,24 @@ def chunked_kda(
     state_list = []
     for idx in range(cfg.seq_tile_size):
         state = state_prev[idx]
-        outs = []
+        # Every solve's state-independent part first, then the state chain:
+        # the later solves' intra-chunk work fills the units while the earlier
+        # ones wait on MXU rounds.
+        solves = []
         for start in range(0, cfg.chunk_size, solve):
             rows = slice(start, start + solve)
-            out, state = chunked_kda_per_seq(
+            operands = _solve_operands(
                 q_large[idx][:, rows],
                 k_large[idx][:, rows],
-                v_large[idx][:, rows],
                 gating_log[idx][:, rows],
                 beta[idx][:, rows],
-                state,
                 solve_cfg,
+            )
+            solves.append((rows, operands, _intra_chunk(*operands, solve_cfg)))
+        outs = []
+        for rows, (q, k, b, g_cumsum), wy in solves:
+            out, state = _chunk_output_and_state(
+                wy, q, k, v_large[idx][:, rows], b, g_cumsum, state, solve_cfg
             )
             outs.append(out)
         out_list.append(jnp.concat(outs, axis=1).swapaxes(0, 1))
