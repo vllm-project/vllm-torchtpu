@@ -47,10 +47,12 @@ def _due_generation() -> int | None:
     t0, t1, t2 = gc.get_threshold()
     if t0 == 0 or c0 < t0 // 2:
         return None
-    if t1 > 0 and c1 + 1 >= t1:
-        # Yield when gen-2 is also due so CPython's next gen-0 overflow
-        # evaluates its native gen-2 heuristic instead of starving it.
-        if t2 > 0 and c2 + 1 >= t2:
+    if c1 + 1 >= t1:
+        # Yield once per gen-1 cycle (c1 + 1 == max(t1, 1)) when gen-2 is also
+        # due so CPython's next gen-0 overflow evaluates its native gen-2
+        # heuristic, while keeping gen-1 passes at waits if CPython defers
+        # gen-2 (e.g. after freeze_gc_heap()).
+        if c2 + 1 >= t2 and c1 + 1 == max(t1, 1):
             return None
         return 1
     return 0

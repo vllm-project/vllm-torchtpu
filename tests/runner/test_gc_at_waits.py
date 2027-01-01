@@ -65,19 +65,39 @@ def test_collects_when_half_the_threshold_is_reached(thresholds, monkeypatch):
 def test_yields_to_cpython_when_gen2_is_due(thresholds, monkeypatch):
     calls = []
     monkeypatch.setattr(gc_at_waits.gc, "collect", lambda g: calls.append(g))
-    # With t2=10 and c2=9, c1+1 >= t1 and c2+1 >= t2 yields to CPython's
+    # With t2=10 and c2=9, c1+1 == max(t1, 1) yields once to CPython's
     # automatic gen-2 heuristic instead of starving gen-2.
     monkeypatch.setattr(gc_at_waits.gc, "get_count", lambda: (350, 9, 9))
     gc_at_waits.collect_due()
     assert calls == []
-    # When gen-2 is disabled (t2=0), gen-1 still runs at waits.
-    monkeypatch.setattr(gc_at_waits.gc, "get_threshold", lambda: (700, 10, 0))
+    # If CPython defers gen-2 (e.g. after freeze_gc_heap()), c1 advances past
+    # t1-1 and the next wait still runs gen-1 instead of falling back forever.
+    monkeypatch.setattr(gc_at_waits.gc, "get_count", lambda: (350, 10, 11))
     gc_at_waits.collect_due()
     assert calls == [1]
-    # When gen-1 is disabled (t1=0), collect_due runs gen-0 instead of gen-1.
-    monkeypatch.setattr(gc_at_waits.gc, "get_threshold", lambda: (700, 0, 10))
+    # In CPython 3.12, t2=0 triggers gen-2 when c2 > 0 (not disabled), so
+    # c1+1 == max(t1, 1) still yields once and then runs gen-1 at waits.
+    calls.clear()
+    monkeypatch.setattr(gc_at_waits.gc, "get_threshold", lambda: (700, 10, 0))
+    monkeypatch.setattr(gc_at_waits.gc, "get_count", lambda: (350, 9, 0))
     gc_at_waits.collect_due()
-    assert calls == [1, 0]
+    assert calls == []
+    monkeypatch.setattr(gc_at_waits.gc, "get_count", lambda: (350, 10, 0))
+    gc_at_waits.collect_due()
+    assert calls == [1]
+    # Likewise t1=0 triggers gen-1 on every gen-0, yielding once when gen-2
+    # is also due.
+    calls.clear()
+    monkeypatch.setattr(gc_at_waits.gc, "get_threshold", lambda: (700, 0, 10))
+    monkeypatch.setattr(gc_at_waits.gc, "get_count", lambda: (350, 0, 3))
+    gc_at_waits.collect_due()
+    assert calls == [1]
+    monkeypatch.setattr(gc_at_waits.gc, "get_count", lambda: (350, 0, 9))
+    gc_at_waits.collect_due()
+    assert calls == [1]
+    monkeypatch.setattr(gc_at_waits.gc, "get_count", lambda: (350, 1, 9))
+    gc_at_waits.collect_due()
+    assert calls == [1, 1]
 
 
 def test_runs_real_collections_and_resets_the_count(thresholds):
