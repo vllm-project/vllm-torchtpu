@@ -691,3 +691,64 @@ def test_glm_loop_compile_prefix_is_set_for_persistent_cache() -> None:
     assert super_stmt_idx is not None and prefix_stmt_idx < super_stmt_idx, (
         "GlmLoopMTP.__init__ must set self.prefix before super().__init__"
     )
+
+
+def test_glm_loop_post_load_precasts_rms_norm_only_for_pp1_and_mtp(monkeypatch):
+    """Target backbone pre-casts RMSNorm weights to fp32 only when PP == 1
+    (protecting PP > 1 prefill throughput); GlmLoopMTP always pre-casts."""
+    from types import SimpleNamespace
+
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.layernorm import RMSNorm
+
+    from vllm_torchtpu.models.vllm.glm_loop import model as glm_model_mod
+    from vllm_torchtpu.models.vllm.glm_loop.model import GlmLoopForCausalLM
+    from vllm_torchtpu.models.vllm.glm_loop.mtp import GlmLoopMTP
+    from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+
+    TpuPlatform.import_ir_kernels()
+    priority = TpuPlatform.get_default_ir_op_priority(vllm_config=None)
+    prebuild_calls: list[int] = []
+    monkeypatch.setattr(
+        glm_model_mod, "prebuild_dcp_mla_ops", lambda r: prebuild_calls.append(r)
+    )
+
+    def _make_target():
+        obj = GlmLoopForCausalLM.__new__(GlmLoopForCausalLM)
+        torch.nn.Module.__init__(obj)
+        with set_current_vllm_config(VllmConfig()):
+            norm = RMSNorm(16, eps=1e-6)
+        norm.weight.data = norm.weight.data.to(torch.bfloat16)
+        obj.norm = norm
+        obj.config = SimpleNamespace(kv_lora_rank=512)
+        obj._loaded_weight_names = None
+        return obj
+
+    with priority.set_priority():
+        # PP == 1 casts RMSNorm weights to fp32.
+        monkeypatch.setattr(
+            glm_model_mod, "get_pp_group", lambda: SimpleNamespace(world_size=1)
+        )
+        t_pp1 = _make_target()
+        t_pp1.process_weights_after_loading()
+        assert t_pp1.norm.weight.dtype == torch.float32
+
+        # PP == 2 leaves RMSNorm weights in bf16.
+        monkeypatch.setattr(
+            glm_model_mod, "get_pp_group", lambda: SimpleNamespace(world_size=2)
+        )
+        t_pp2 = _make_target()
+        t_pp2.process_weights_after_loading()
+        assert t_pp2.norm.weight.dtype == torch.bfloat16
+
+        # GlmLoopMTP casts unconditionally.
+        mtp = GlmLoopMTP.__new__(GlmLoopMTP)
+        torch.nn.Module.__init__(mtp)
+        with set_current_vllm_config(VllmConfig()):
+            mtp.norm = RMSNorm(16, eps=1e-6)
+        mtp.norm.weight.data = mtp.norm.weight.data.to(torch.bfloat16)
+        mtp.config = SimpleNamespace(kv_lora_rank=512)
+        mtp.process_weights_after_loading()
+        assert mtp.norm.weight.dtype == torch.float32
+
+    assert prebuild_calls == [512, 512, 512]

@@ -70,7 +70,9 @@ from vllm.v1.kv_cache_interface import (
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.mla.kv_cache_utils import KVCacheType
+from vllm_torchtpu.layers.adapter.cp_mla_attention import prebuild_dcp_mla_ops
 from vllm_torchtpu.layers.adapter.dp_vocab_parallel import configure_glm_loop_top_tokens
+from vllm_torchtpu.layers.adapter.ir_ops import precast_rms_norm_weights_to_fp32
 from vllm_torchtpu.models.vllm.glm_loop.kv_config import GlmLoopKVCacheOptions
 from vllm_torchtpu.models.vllm.glm_loop.layout import (
     GlmLoopLayout,
@@ -1254,6 +1256,28 @@ class GlmLoopForCausalLM(DeepseekV2ForCausalLM, SupportsKVCacheGrouping):
         if loaded is not None:
             layout = cast(GlmLoopModel, self.model).loop_layout
             check_glm_loop_gate_weights(layout, loaded)
+        # Skip fp32 RMSNorm weight precast under PP > 1 prefill so PP4 keeps
+        # its bf16 norm fusion and throughput; PP == 1 decode eliminates
+        # per-layer runtime weight casts.
+        post_load_decode_optimizations(
+            self,
+            self.config,
+            precast_rms_norm=get_pp_group().world_size == 1,
+        )
+
+
+def post_load_decode_optimizations(
+    module: nn.Module,
+    config: Any,
+    *,
+    precast_rms_norm: bool,
+) -> None:
+    """Install post-load TPU decode optimizations shared by backbone and MTP."""
+    if precast_rms_norm:
+        precast_rms_norm_weights_to_fp32(module)
+    kv_lora_rank = getattr(config, "kv_lora_rank", 512)
+    if kv_lora_rank is not None:
+        prebuild_dcp_mla_ops(int(kv_lora_rank))
 
 
 class GlmLoopForConditionalGeneration(GlmLoopForCausalLM):

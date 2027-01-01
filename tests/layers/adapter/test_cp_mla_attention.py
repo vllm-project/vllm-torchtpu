@@ -1145,3 +1145,36 @@ class SparseMlaLseTest(parameterized.TestCase):
             counts,
         )
         np.testing.assert_allclose(merged, whole, rtol=2e-2, atol=2e-2)
+
+
+def test_merge_received_with_lse_r2_single_pass_matches_fp64():
+    """R=2 fast path matches FP64 reference across normal, single-empty, and
+    both-empty NaN partials without hi/lo split."""
+    rng = np.random.default_rng(20270101)
+    o_recv = torch.from_numpy(rng.standard_normal((2, 8, 4, 16)).astype(np.float32)).to(
+        torch.bfloat16
+    )
+    l_recv = torch.from_numpy((rng.standard_normal((2, 8, 4)) * 3.0).astype(np.float32))
+    # Empty rank 0, empty rank 1, and both empty (with NaNs in empty payloads).
+    l_recv[0, 1] = float("-inf")
+    o_recv[0, 1] = float("nan")
+    l_recv[1, 2] = float("-inf")
+    o_recv[1, 2] = float("nan")
+    l_recv[:, 3] = float("-inf")
+    o_recv[:, 3] = float("nan")
+
+    merged, merged_lse = cp_mla._merge_received_with_lse(o_recv, l_recv)
+    assert torch.isfinite(merged).all()
+    assert torch.isneginf(merged_lse[3]).all()
+    assert torch.equal(merged[3], torch.zeros_like(merged[3]))
+
+    # Compare against FP64 reference on valid tokens.
+    o64 = np.where(np.isfinite(l_recv.numpy())[..., None], o_recv.float().numpy(), 0.0)
+    l64 = l_recv.numpy().astype(np.float64)
+    shift = np.where(np.isfinite(l64), l64, -np.inf).max(axis=0)
+    shift = np.where(np.isfinite(shift), shift, 0.0)
+    w = np.where(np.isfinite(l64), np.exp(l64 - shift[None]), 0.0)
+    denom = w.sum(axis=0)
+    w = w / np.where(denom > 0.0, denom, 1.0)
+    ref = (o64 * w[..., None]).sum(axis=0)
+    np.testing.assert_allclose(merged.numpy(), ref, rtol=1e-5, atol=1e-5)

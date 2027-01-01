@@ -24,6 +24,7 @@ from vllm.config import VllmConfig
 from vllm.model_executor.models.deepseek_mtp import DeepSeekMTP
 
 from vllm_torchtpu.layers.adapter.dp_vocab_parallel import configure_glm_loop_top_tokens
+from vllm_torchtpu.models.vllm.glm_loop.model import post_load_decode_optimizations
 
 
 @support_torch_compile(
@@ -109,3 +110,9 @@ class GlmLoopMTP(DeepSeekMTP):
                 yield self._normalize_weight_name(name), tensor
 
         return super().load_weights(_filtered())
+
+    def process_weights_after_loading(self) -> None:
+        upstream = getattr(super(), "process_weights_after_loading", None)
+        if upstream is not None:
+            upstream()
+        post_load_decode_optimizations(self, self.config, precast_rms_norm=True)

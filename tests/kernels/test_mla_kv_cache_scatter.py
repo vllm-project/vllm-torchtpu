@@ -442,6 +442,45 @@ class SparseMLAScatterTest(parameterized.TestCase):
         # Ownership is a partition: every valid token on exactly one rank.
         self.assertEqual(written, inp["num_tokens"])
 
+    def test_unified_scatter_avoids_tc_to_sc_reshape_bounce(self):
+        """Unified 144-word scatter pads its SC source to 256 words so HLO has
+        zero T(8,128)->T(1024)->T(8) reshape bounce and stays byte-exact."""
+        spec = SparseMLAKVCacheSpec.create(
+            KVCacheType.UNIFIED,
+            KVCacheLayout.SPARSECORE,
+            num_pages=16,
+            page_size=1024,
+            head_dim=LKV_DIM + ROPE_DIM,
+            kv_packing=KV_PACKING,
+            rope_dim=ROPE_DIM,
+        )
+        cache = jnp.zeros(spec.shape, spec.jax_dtype)
+        key = jax.random.PRNGKey(99)
+        k0, k1 = jax.random.split(key, 2)
+        kv_c = jax.lax.bitcast_convert_type(
+            jax.random.randint(k0, (48, LKV_DIM), 0, 256, jnp.uint8),
+            jnp.float8_e4m3fn,
+        )
+        k_pe = jax.lax.bitcast_convert_type(
+            jax.random.randint(k1, (48, ROPE_DIM), 0, 256, jnp.uint8),
+            jnp.float8_e4m3fn,
+        )
+        dst_rows = jnp.arange(48, dtype=jnp.int32) * 19
+
+        fn = jax.jit(
+            lambda c, a, b, d: scatter.scatter_unified(c, a, b, spec, dst_rows=d)
+        )
+        compiled = fn.lower(cache, kv_c, k_pe, dst_rows).compile()
+        hlo = compiled.as_text()
+        self.assertNotIn("u32[9216]", hlo)
+        self.assertNotIn("T(1024)", hlo)
+
+        got = compiled(cache, kv_c, k_pe, dst_rows)
+        page = dst_rows // spec.page_size
+        slot = dst_rows % spec.page_size
+        ref = kv_cache_utils._scatter_unified_rows(cache, spec, kv_c, k_pe, page, slot)
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(ref))
+
 
 class ScatterContractTest(parameterized.TestCase):
     """Host-side argument checks; no device work, so these run anywhere."""

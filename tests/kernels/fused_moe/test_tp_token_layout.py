@@ -87,24 +87,39 @@ def test_unique_rows_and_original_output_on_every_tp_rank(groups, rows, alignmen
         np.arange(8, dtype=np.int32).reshape(8, 1), NamedSharding(mesh, P("d"))
     )
 
-    def local(x_l, rank_l):
+    def local(x_l, rank_l, partial_l):
         piece = layout.split(x_l, rank_l[0, 0])
         out = jnp.sin(piece) + piece * piece
-        return layout.restore(out, "d"), piece
+        reduced_piece = layout.reduce_scatter(partial_l, "d")
+        return layout.restore(out, "d"), piece, layout.restore(reduced_piece, "d")
 
+    partials = np.concatenate(
+        [
+            (np.arange(rows * 4, dtype=np.float32).reshape(rows, 4) + 17 * (r + 1))
+            / 100
+            for r in range(8)
+        ]
+    )
+    p_sharded = jax.device_put(partials, NamedSharding(mesh, P("d")))
     fn = jax.jit(
         jax.shard_map(
             local,
             mesh=mesh,
-            in_specs=(P("d"), P("d")),
-            out_specs=(P("d"), P("d")),
+            in_specs=(P("d"), P("d"), P("d")),
+            out_specs=(P("d"), P("d"), P("d")),
             check_vma=False,
         )
     )
-    restored, pieces = fn(x, rank)
+    restored, pieces, reduced = fn(x, rank, p_sharded)
     np.testing.assert_allclose(
         restored, np.sin(original) + original * original, rtol=1e-6, atol=1e-6
     )
+    expected_reduced = np.empty_like(partials)
+    for group in layout.groups:
+        group_sum = sum(partials[r * rows : (r + 1) * rows] for r in group)
+        for r in group:
+            expected_reduced[r * rows : (r + 1) * rows] = group_sum
+    np.testing.assert_allclose(reduced, expected_reduced, rtol=1e-6, atol=1e-6)
     per_rank = {s.device.id: np.asarray(s.data) for s in pieces.addressable_shards}
     for group in layout.groups:
         recovered = np.concatenate([per_rank[r] for r in group])[:rows]

@@ -53,6 +53,12 @@ class Plan(NamedTuple):
         return self.steps_per_core * self.blocks_per_round * self.lanes_per_block
 
 
+# Maximum token batch size for which non-128-aligned SparseCore word rows
+# (e.g. unified 144-word KV rows) are minor-dim padded to 256 so TC T(8,128)
+# and SC T(8) match without inflating large prefill batches.
+_SMALL_BATCH_SC_COL_PAD_MAX_TOKENS = 128
+
+
 def split_plan(num_tokens: int, num_lanes: int, num_cores: int) -> Plan:
     """Choose the token -> subcore mapping for a step of ``num_tokens``."""
     assert num_tokens > 0, f"num_tokens must be positive (got {num_tokens})"
@@ -82,6 +88,7 @@ def _scatter_kernel(
     subcore_axis_name: str,
     plan: Plan,
     tc_tiled: bool,
+    copy_width: int,
 ) -> None:
     core_index = lax.axis_index((core_axis_name, subcore_axis_name))
 
@@ -92,6 +99,7 @@ def _scatter_kernel(
         src_words = src_ref
         cache_words = cache_ref
     num_rows = cache_words.shape[0]
+    has_col_pad = not tc_tiled and copy_width < src_words.shape[-1]
 
     block_slot = core_index // plan.cores_per_block
     lane_group = lax.rem(core_index, plan.cores_per_block)
@@ -108,8 +116,13 @@ def _scatter_kernel(
             if plan.cores_per_block > 1:
                 write = jnp.logical_and(write, lane_group == i // plan.lanes_per_core)
             row = jnp.clip(dst, 0, num_rows - 1)
+            src_slice = (
+                src_buf.at[pl.ds(i, 1), pl.ds(0, copy_width)]
+                if has_col_pad
+                else src_buf.at[pl.ds(i, 1)]
+            )
             copy = pltpu.make_async_copy(
-                src_buf.at[pl.ds(i, 1)],
+                src_slice,
                 cache_words.at[pl.ds(row, 1)],
                 sem.at[i],
             )
@@ -182,16 +195,33 @@ def scatter_rows(
     num_cores = sc_info.num_cores * sc_info.num_subcores
     plan = split_plan(src.shape[0], sc_info.num_lanes, num_cores)
 
+    # A TC-tiled token is WORD_BYTES uint8 rows the kernel folds back into one.
+    row_width = kv_cache_utils.TILE_LANE_BYTES if tc_tiled else src.shape[-1]
+    # For small-M decode batches with non-128-aligned SparseCore word rows wider
+    # than one TC lane tile (e.g. unified 144-word rows), padding the source
+    # minor dim to a multiple of 128 (256) makes TC T(8,128) and SC T(8)
+    # bit-identical and eliminates XLA's T(8,128)->T(1024)->T(8) reshape bounce
+    # before SC scatter without inflating large prefill batches.
+    src_col_pad = (
+        kv_cache_utils.align_to(row_width, kv_cache_utils.TILE_LANE_BYTES) - row_width
+        if (
+            not tc_tiled
+            and src.shape[0] <= _SMALL_BATCH_SC_COL_PAD_MAX_TOKENS
+            and row_width > kv_cache_utils.TILE_LANE_BYTES
+            and row_width % kv_cache_utils.TILE_LANE_BYTES != 0
+        )
+        else 0
+    )
     pad_tokens = plan.total_tokens - src.shape[0]
     if pad_tokens > 0:
         dst_rows = jnp.pad(
             dst_rows, (0, pad_tokens), constant_values=kv_cache_utils.SKIP_ROW
         )
-        src = jnp.pad(src, ((0, pad_tokens), (0, 0)))
+    if pad_tokens > 0 or src_col_pad > 0:
+        src = jnp.pad(src, ((0, pad_tokens), (0, src_col_pad)))
 
-    # A TC-tiled token is WORD_BYTES uint8 rows the kernel folds back into one.
-    row_width = kv_cache_utils.TILE_LANE_BYTES if tc_tiled else src.shape[-1]
     cache_ref = jax.new_ref(cache.reshape(-1, row_width))
+    src_width = row_width + src_col_pad
 
     vector_mesh = plsc.VectorSubcoreMesh(
         num_cores=sc_info.num_cores,
@@ -206,6 +236,7 @@ def scatter_rows(
             subcore_axis_name=vector_mesh.subcore_axis_name,
             plan=plan,
             tc_tiled=tc_tiled,
+            copy_width=row_width,
         ),
         out_type=(),
         scratch_types=(pltpu.SemaphoreType.DMA((plan.lanes_per_block,)),),
@@ -216,6 +247,6 @@ def scatter_rows(
         ),
         mesh=vector_mesh,
         name=name,
-    )(dst_rows, src.reshape(-1, row_width), cache_ref)
+    )(dst_rows, src.reshape(-1, src_width), cache_ref)
 
     return jax.freeze(cache_ref).reshape(cache.shape)

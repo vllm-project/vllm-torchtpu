@@ -132,3 +132,83 @@ def test_dispatch_selects_tpu_provider_under_platform_priority(bf16_inputs):
             rtol=0,
             atol=0,
         )
+
+
+def test_precast_rms_norm_weights_to_fp32_preserves_bit_exact_numerics(bf16_inputs):
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.layernorm import RMSNorm
+
+    x, residual, weight = bf16_inputs
+    TpuPlatform.import_ir_kernels()
+    priority = TpuPlatform.get_default_ir_op_priority(vllm_config=None)
+
+    with set_current_vllm_config(VllmConfig()):
+        norm = RMSNorm(weight.shape[0], eps=EPS)
+    norm.weight.data = weight.clone()
+
+    with priority.set_priority():
+        ref_out = ir.ops.rms_norm(x, norm.weight, EPS)
+        ref_fused_out, ref_res = ir.ops.fused_add_rms_norm(
+            x, residual, norm.weight, EPS
+        )
+        converted = ir_ops.precast_rms_norm_weights_to_fp32(norm)
+        assert converted == 1
+        assert norm.weight.dtype == torch.float32
+        # Re-running is a no-op.
+        assert ir_ops.precast_rms_norm_weights_to_fp32(norm) == 0
+        got_out = ir.ops.rms_norm(x, norm.weight, EPS)
+        got_fused_out, got_res = ir.ops.fused_add_rms_norm(
+            x, residual, norm.weight, EPS
+        )
+
+    torch.testing.assert_close(got_out, ref_out, rtol=0, atol=0)
+    torch.testing.assert_close(got_fused_out, ref_fused_out, rtol=0, atol=0)
+    torch.testing.assert_close(got_res, ref_res, rtol=0, atol=0)
+
+
+def test_precast_rms_norm_weights_respects_priority_and_skip_guards(bf16_inputs):
+    """Pre-casting must stand down whenever either norm op prioritizes native
+    and skip norms flagged with _tpu_fused_rmsnorm_fp8_skip or weight=None."""
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.config.kernel import IrOpPriorityConfig
+    from vllm.model_executor.layers.layernorm import RMSNorm
+
+    _, _, weight = bf16_inputs
+    TpuPlatform.import_ir_kernels()
+    tpu_priority = TpuPlatform.get_default_ir_op_priority(vllm_config=None)
+
+    with set_current_vllm_config(VllmConfig()):
+        normal = RMSNorm(weight.shape[0], eps=EPS)
+        skipped = RMSNorm(weight.shape[0], eps=EPS)
+        weightless = RMSNorm(weight.shape[0], eps=EPS, has_weight=False)
+        none_weight = RMSNorm(weight.shape[0], eps=EPS)
+    normal.weight.data = weight.clone()
+    skipped.weight.data = weight.clone()
+    skipped._tpu_fused_rmsnorm_fp8_skip = True
+    none_weight.register_parameter("weight", None)
+
+    container = torch.nn.Module()
+    container.add_module("normal", normal)
+    container.add_module("skipped", skipped)
+    container.add_module("weightless", weightless)
+    container.add_module("none_weight", none_weight)
+
+    for cfg in (
+        IrOpPriorityConfig(
+            rms_norm=["native", "tpu"], fused_add_rms_norm=["tpu", "native"]
+        ),
+        IrOpPriorityConfig(
+            rms_norm=["tpu", "native"], fused_add_rms_norm=["native", "tpu"]
+        ),
+    ):
+        with cfg.set_priority():
+            assert ir_ops.precast_rms_norm_weights_to_fp32(container) == 0
+            assert normal.weight.dtype == torch.bfloat16
+            assert skipped.weight.dtype == torch.bfloat16
+
+    with tpu_priority.set_priority():
+        assert ir_ops.precast_rms_norm_weights_to_fp32(container) == 1
+        assert normal.weight.dtype == torch.float32
+        assert skipped.weight.dtype == torch.bfloat16
+        assert not isinstance(weightless.weight, torch.nn.Parameter)
+        assert none_weight.weight is None

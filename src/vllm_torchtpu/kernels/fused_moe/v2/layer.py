@@ -627,6 +627,8 @@ def fused_ep_moe_v2(
     w1_scales_expert_second_minor=False,
     w2_scales_expert_second_minor=False,
     use_route_kernel=False,
+    shared_partial=None,
+    routed_output_scale=1.0,
 ):
     """Run one MoE layer through the fused expert-parallel kernel.
 
@@ -676,6 +678,12 @@ def fused_ep_moe_v2(
     routes and computes a disjoint slice, then gathers the combined outputs
     within its group to restore the input row order. Expert sharding stays
     unchanged. None means singleton groups with no token replication.
+
+    shared_partial, when supplied (stage="fused" only), is an unreduced
+    TP-partial shared-expert output with the same shape as x (`[tokens,
+    hidden]`, sharded on the mesh axis like x). It is reduce-scattered across
+    token_replica_groups and added to each shard's local routed slice (scaled
+    by routed_output_scale when != 1.0) before token_layout.restore.
 
     mesh_ep_ranks names the EP rank at every device-mesh index. A non-identity
     order relabels only the selected expert ids after top-k, keeping the full
@@ -858,6 +866,18 @@ def fused_ep_moe_v2(
     has_w2_bias = w2_bias is not None
     has_score_bias = score_bias is not None
     has_hash_ids = hash_topk_ids is not None
+    has_shared_partial = shared_partial is not None
+    if has_shared_partial:
+        if stage != "fused":
+            raise ValueError(
+                f"shared_partial is only supported for stage='fused'; "
+                f"got stage={stage!r}"
+            )
+        if shared_partial.shape != x.shape:
+            raise ValueError(
+                f"shared_partial must match x shape {tuple(x.shape)}; "
+                f"got {tuple(shared_partial.shape)}"
+            )
     if scoring_fn not in SCORING_FNS:
         raise ValueError(f"scoring_fn must be one of {SCORING_FNS}; got {scoring_fn!r}")
     if has_score_bias and score_bias.shape != (e_total,):
@@ -1136,6 +1156,7 @@ def fused_ep_moe_v2(
         w2s_l,
         bias_it,
         out_dtype,
+        shared_local=None,
     ):
         """The fused expert kernel and the combine, over one shard's routing plan.
 
@@ -1179,6 +1200,12 @@ def fused_ep_moe_v2(
         # A row that routed nowhere read arrival rows nobody wrote; its weight is
         # zero, but zero times an unwritten NaN is not.
         combined = jnp.where(row_routes, combined, jnp.zeros_like(combined))
+        if shared_local is not None:
+            if routed_output_scale != 1.0:
+                combined = combined * jnp.asarray(
+                    routed_output_scale, dtype=combined.dtype
+                )
+            combined = combined + shared_local.astype(combined.dtype)
         return token_layout.restore(combined, ax)
 
     def compute_local(
@@ -1195,6 +1222,7 @@ def fused_ep_moe_v2(
         w2s_l,
         bias_it,
         out_dtype,
+        shared_local=None,
     ):
         """Plan, kernel and combine over the gathered rows and payload."""
         planned, q_g = xla_route_plan(
@@ -1232,10 +1260,16 @@ def fused_ep_moe_v2(
             w2s_l,
             bias_it,
             out_dtype,
+            shared_local=shared_local,
         )
 
     def local_fn(x_l, rank_l, w1_l, w2_l, *scales_gating_biases):
         """One shard's half of the layer: route, dispatch, kernel, combine."""
+        if has_shared_partial:
+            *scales_gating_biases, shared_partial_l = scales_gating_biases
+            shared_local = token_layout.reduce_scatter(shared_partial_l, ax)
+        else:
+            shared_local = None
         w1s_l, w2s_l, gate_l, hash_l, score_bias_l, bias_it = unpack_operands(
             scales_gating_biases
         )
@@ -1268,6 +1302,7 @@ def fused_ep_moe_v2(
                 w2s_l,
                 bias_it,
                 x_l.dtype,
+                shared_local=shared_local,
             )
         exchange = lax.all_gather(packed, ax, axis=0, tiled=True).reshape(
             ep, layout[-1]
@@ -1286,6 +1321,7 @@ def fused_ep_moe_v2(
             w2s_l,
             bias_it,
             x_l.dtype,
+            shared_local=shared_local,
         )
 
     def route_fn(x_l, rank_l, w1_l, w2_l, *scales_gating_biases):
@@ -1362,10 +1398,11 @@ def fused_ep_moe_v2(
     # silently bias the wrong ones.
     score_bias_args = (score_bias,) if has_score_bias else ()
     hash_args = (hash_topk_ids,) if has_hash_ids else ()
+    shared_args = (shared_partial,) if has_shared_partial else ()
     in_specs = (
         (P(ax),) * (5 + len(scale_args) + len(hash_args))
         + (P(),) * len(score_bias_args)
-        + (P(ax),) * len(bias_args)
+        + (P(ax),) * (len(bias_args) + len(shared_args))
     )
     args = (
         (x, rank, w1, w2)
@@ -1374,6 +1411,7 @@ def fused_ep_moe_v2(
         + hash_args
         + score_bias_args
         + bias_args
+        + shared_args
     )
     if routed is not None:
         args += tuple(routed)
@@ -1420,6 +1458,8 @@ def fused_ep_moe_v2(
         tables_by_run_copy,
         agq_min_local_tokens,
         route_kernel,
+        has_shared_partial and shared_partial.dtype,
+        float(routed_output_scale),
     )
     body, out_specs = {
         "fused": (local_fn, P(ax)),

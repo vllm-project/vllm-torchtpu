@@ -266,6 +266,105 @@ def _check(rank, world, group, cp_mla):
                     report[f"control_rotated/{arm}/{how}"] = {"error": repr(exc)[:400]}
     finally:
         cp_mla.all_to_all = real
+
+    # Prebuilt JAX shard_map DCP ops (`pallas::dcp_q_gather` &
+    # `pallas::dcp_a2a_merge`): exercise both the general world=8 mesh (1, 8)
+    # and the production R=2 single-pass mesh (world//2, 2) over real TPU
+    # collectives, including `-inf` LSE rows and Q-gather parity.
+    from vllm.distributed.parallel_state import init_model_parallel_group
+
+    from vllm_torchtpu.distributed import dcp as dcp_mod
+
+    orig_cp_get_dcp = cp_mla.get_dcp_group
+    orig_dcp_get_dcp = dcp_mod.get_dcp_group
+    dcp2_ranks = [[i, i + 1] for i in range(0, world, 2)]
+    dcp2_group = init_model_parallel_group(
+        dcp2_ranks,
+        group.local_rank,
+        torch.distributed.get_backend(group.device_group),
+        group_name="dcp_merge_test_w2",
+    )
+    rope_dim = 64
+    try:
+        for tag, sub_group in (("w8", group), ("w2", dcp2_group)):
+            sub_world = int(sub_group.world_size)
+            sub_rank = int(sub_group.rank_in_group)
+            sub_local = HEADS // sub_world
+            sub_outputs, sub_lses = _global_partials(sub_world, CHECK_TOKENS)
+            if sub_world == 2:
+                # `_global_partials` zeroes out the last rank (`lses[world - 1]`),
+                # which for world=2 would leave rank 1 empty on every token. Keep
+                # tokens 5..N finite on both ranks so the R=2 single-pass blend
+                # (`o0 * w0 + o1 * w1`) is exercised alongside the `-inf` rows.
+                g2 = torch.Generator().manual_seed(20261004)
+                sub_lses[1, 5:] = (
+                    torch.randn(CHECK_TOKENS - 5, HEADS, generator=g2) * 4 + 3
+                )
+                sub_lses[0, 4] = float("-inf")
+                sub_lses[1, 4] = 2.0  # rank 1 owns token 4 alone
+            sub_ref = _reference(sub_outputs, sub_lses)[
+                :, sub_rank * sub_local : (sub_rank + 1) * sub_local
+            ]
+            sub_o_dev = sub_outputs[sub_rank].to("tpu")
+            sub_l_dev = sub_lses[sub_rank].to("tpu")
+
+            cp_mla.get_dcp_group = lambda g=sub_group: g
+            dcp_mod.get_dcp_group = lambda g=sub_group: g
+            cp_mla._DCP_Q_GATHER_OPS.pop((sub_world, VDIM), None)
+            cp_mla._DCP_A2A_MERGE_OPS.pop(sub_world, None)
+            cp_mla.prebuild_dcp_mla_ops(kv_lora_rank=VDIM)
+            _set_arm(cp_mla, "a2a")
+
+            for how in ("eager", "compiled"):
+                try:
+                    fn = merge if how == "eager" else _compile(merge)
+                    got = fn(sub_o_dev, sub_l_dev).cpu()
+                    report[f"prebuilt_{tag}/a2a/{how}"] = {
+                        "shape": list(got.shape),
+                        "dtype": str(got.dtype),
+                        **_error_stats(got, sub_ref),
+                    }
+                except Exception as exc:  # noqa: BLE001 - reported to the parent
+                    traceback.print_exc()
+                    report[f"prebuilt_{tag}/a2a/{how}"] = {"error": repr(exc)[:400]}
+
+            # Q-gather parity: prebuilt `pallas::dcp_q_gather` vs global slice.
+            qg = torch.Generator().manual_seed(20261003 + sub_world)
+            q_nope_all = torch.randn(
+                CHECK_TOKENS, HEADS, VDIM, generator=qg, dtype=torch.bfloat16
+            )
+            q_pe_all = torch.randn(
+                CHECK_TOKENS, HEADS, rope_dim, generator=qg, dtype=torch.bfloat16
+            )
+            qn_dev = q_nope_all[
+                :, sub_rank * sub_local : (sub_rank + 1) * sub_local
+            ].to("tpu")
+            qp_dev = q_pe_all[:, sub_rank * sub_local : (sub_rank + 1) * sub_local].to(
+                "tpu"
+            )
+
+            def _q_gather_call(qn, qp):
+                return cp_mla.all_gather_q_nope_pe_heads(qn, qp, kv_lora_rank=VDIM)
+
+            for how in ("eager", "compiled"):
+                try:
+                    fn = _q_gather_call if how == "eager" else _compile(_q_gather_call)
+                    got_qn, got_qp = fn(qn_dev, qp_dev)
+                    got_qn_cpu, got_qp_cpu = got_qn.cpu(), got_qp.cpu()
+                    report[f"prebuilt_{tag}/q_gather/{how}"] = {
+                        "exact_nope": bool(torch.equal(got_qn_cpu, q_nope_all)),
+                        "exact_pe": bool(torch.equal(got_qp_cpu, q_pe_all)),
+                    }
+                except Exception as exc:  # noqa: BLE001 - reported to the parent
+                    traceback.print_exc()
+                    report[f"prebuilt_{tag}/q_gather/{how}"] = {
+                        "error": repr(exc)[:400]
+                    }
+    finally:
+        cp_mla._DCP_Q_GATHER_OPS.clear()
+        cp_mla._DCP_A2A_MERGE_OPS.clear()
+        cp_mla.get_dcp_group = orig_cp_get_dcp
+        dcp_mod.get_dcp_group = orig_dcp_get_dcp
     return report
 
 
@@ -447,6 +546,16 @@ def assert_merge_results(results: list[dict]) -> None:
                     how,
                     c,
                 )
+        for tag in ("w8", "w2"):
+            for how in ("eager", "compiled"):
+                c = check[f"prebuilt_{tag}/a2a/{how}"]
+                assert "error" not in c, (r["rank"], tag, how, c)
+                assert c["dtype"] == "torch.bfloat16", (r["rank"], tag, how, c)
+                assert c["finite"], (r["rank"], tag, how, c)
+                assert c["within_1ulp"], (r["rank"], tag, how, c)
+                q = check[f"prebuilt_{tag}/q_gather/{how}"]
+                assert "error" not in q, (r["rank"], tag, how, q)
+                assert q["exact_nope"] and q["exact_pe"], (r["rank"], tag, how, q)
 
 
 def test_all_to_all_merge_on_real_collectives(tmp_path):

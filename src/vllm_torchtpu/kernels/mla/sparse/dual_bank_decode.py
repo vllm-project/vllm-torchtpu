@@ -898,6 +898,45 @@ def _dual_bank_decode_jax(
     return out, lse
 
 
+def _split_window_descriptors_for_dcp_half(
+    seq_win_pages: jax.Array,  # i32[max_num_seqs, max_chunks]
+    seq_win_rows: jax.Array,  # i32[max_num_seqs, max_chunks]
+    seq_win_bounds: jax.Array,  # i32[max_num_seqs, 2]
+    tok_win_bounds: jax.Array,  # i32[2, num_tokens]
+    is_first_half: jax.Array,  # bool[] or i32[]
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, int]:
+    """Partition Bank B's aligned 64-token chunks into two disjoint halves.
+
+    Under DCP=2, rank 0 (`is_first_half=True`) attends chunks `[0, half_chunks)`
+    and rank 1 (`is_first_half=False`) attends chunks `[half_chunks, 2*half_chunks)`.
+    Both ranks execute identical chunk counts, DMA shapes, and MXU/VPU ops with
+    zero `jax.lax.cond`, eliminating DCP1 barrier idle and halving Bank B work.
+    """
+    max_chunks = seq_win_pages.shape[1]
+    half_chunks = _cdiv(max_chunks, 2)
+    if max_chunks < 2 * half_chunks:
+        pad = 2 * half_chunks - max_chunks
+        seq_win_pages = jnp.pad(seq_win_pages, ((0, 0), (0, pad)))
+        seq_win_rows = jnp.pad(seq_win_rows, ((0, 0), (0, pad)))
+
+    first = is_first_half.astype(jnp.bool_).reshape(())
+    half_tokens = half_chunks * _CHUNK_TOKENS
+    pages_h = jnp.where(
+        first,
+        seq_win_pages[:, :half_chunks],
+        seq_win_pages[:, half_chunks : 2 * half_chunks],
+    )
+    rows_h = jnp.where(
+        first,
+        seq_win_rows[:, :half_chunks],
+        seq_win_rows[:, half_chunks : 2 * half_chunks],
+    )
+    off_shift = jnp.where(first, jnp.int32(0), jnp.int32(half_tokens))
+    seq_bounds_h = jnp.clip(seq_win_bounds - off_shift, jnp.int32(0), half_tokens)
+    tok_bounds_h = jnp.clip(tok_win_bounds - off_shift, jnp.int32(0), half_tokens)
+    return pages_h, rows_h, seq_bounds_h, tok_bounds_h, half_chunks
+
+
 @functools.partial(
     jax.jit,
     static_argnames=(
@@ -908,6 +947,7 @@ def _dual_bank_decode_jax(
         "attention_kernel_batch_size",
         "use_fast_rows",
         "zero_padding_rows",
+        "dcp_window_split",
         "vmem_limit_bytes",
     ),
 )
@@ -931,13 +971,16 @@ def sparse_dual_bank_decode_attention(
     attention_kernel_batch_size: int = 8,
     use_fast_rows: bool = False,
     zero_padding_rows: bool = True,
+    dcp_window_split: bool = False,
     vmem_limit_bytes: int = _DEFAULT_VMEM_LIMIT_BYTES,
 ) -> tuple[jax.Array, jax.Array]:
     """Single-kernel unified-softmax attention over Bank A (gathered) + Bank B.
 
     Caller must have already updated ``win_kv_cache`` with this step's new KV
     tokens. Runs the fused TPU Pallas kernel on TPU and the exact pure-JAX
-    reference on CPU.
+    reference on CPU. When ``dcp_window_split=True`` (DCP=2), ``include_window``
+    selects Bank B's first chunk half (True / rank 0) vs second chunk half
+    (False / rank 1) so both DCP ranks do symmetric half-size Bank B work.
     """
     num_tokens, num_q_heads, _ = ql_nope.shape
     max_num_seqs = seq_lens.shape[0]
@@ -961,6 +1004,22 @@ def sparse_dual_bank_decode_attention(
         page_size=page_size,
         window_size=window_size,
     )
+    effective_include_window = include_window
+    if dcp_window_split:
+        (
+            seq_win_pages,
+            seq_win_rows,
+            seq_win_bounds,
+            tok_win_bounds,
+            max_chunks,
+        ) = _split_window_descriptors_for_dcp_half(
+            seq_win_pages,
+            seq_win_rows,
+            seq_win_bounds,
+            tok_win_bounds,
+            include_window,
+        )
+        effective_include_window = jnp.asarray(True, dtype=jnp.bool_)
     kv_lens_a = jnp.where(valid_tok, raw_kv_lens.astype(jnp.int32), jnp.int32(0))
 
     if jax.default_backend() != "tpu":
@@ -976,7 +1035,7 @@ def sparse_dual_bank_decode_attention(
             seq_win_bounds,
             tok_seq_id,
             tok_win_bounds,
-            include_window,
+            effective_include_window,
             sm_scale=sm_scale,
             k_scale=k_scale,
         )
@@ -1010,7 +1069,7 @@ def sparse_dual_bank_decode_attention(
         pltpu.SemaphoreType.DMA((6, 2)),
     ]
 
-    inc_i32 = include_window.astype(jnp.int32).reshape(())
+    inc_i32 = effective_include_window.astype(jnp.int32).reshape(())
     num_seqs_i32 = jnp.clip(request_distribution[2].astype(jnp.int32), 0, max_num_seqs)
     control = jnp.array(
         [
@@ -1107,6 +1166,7 @@ def sparse_mla_dual_bank_decode_step(
     attention_kernel_batch_size: int = 8,
     use_fast_rows: bool = False,
     zero_padding_rows: bool = True,
+    dcp_window_split: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Write Bank B's new KV rows in place, then run fused Dual-Bank Decode."""
     if jax.default_backend() == "tpu":
@@ -1148,5 +1208,6 @@ def sparse_mla_dual_bank_decode_step(
         attention_kernel_batch_size=attention_kernel_batch_size,
         use_fast_rows=use_fast_rows,
         zero_padding_rows=zero_padding_rows,
+        dcp_window_split=dcp_window_split,
     )
     return updated_cache, out, lse

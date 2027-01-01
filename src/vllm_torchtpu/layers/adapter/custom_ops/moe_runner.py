@@ -36,7 +36,12 @@ from vllm_torchtpu.layers.adapter.fused_moe_decode import (
     anchor_rank_buffer_for_trace,
     fused_moe_decode_runner_forward,
 )
-from vllm_torchtpu.layers.adapter.fused_moe_ep import fused_moe_ep_supported
+from vllm_torchtpu.layers.adapter.fused_moe_ep import (
+    fused_moe_ep,
+    fused_moe_ep_shared_supported,
+    fused_moe_ep_supported,
+    score_bias_operand,
+)
 from vllm_torchtpu.layers.adapter.moe_tp_decode import moe_tp_decode_supported
 from vllm_torchtpu.layers.adapter.routing_moe import routing_moe_supported
 
@@ -103,6 +108,14 @@ class VllmMoERunner(MoERunner):
         expert_placement.apply(self)
         self.capture_fn = None
         moe_routing_counts.declare(self.routed_experts)
+        # Expose the runner's routed output scale on `routed_experts` so
+        # `prebuild_fused_moe_ep` can bake it into the shared-expert fused op
+        # (matching stock `MoERunner._maybe_apply_routed_scale_to_output`).
+        object.__setattr__(
+            self.routed_experts,
+            "_tpu_runner_routed_scaling_factor",
+            float(getattr(self, "routed_scaling_factor", 1.0)),
+        )
 
     @property
     def capture_fn(self) -> Callable[[torch.Tensor], None] | None:
@@ -202,8 +215,103 @@ class VllmMoERunner(MoERunner):
             or moe_tp_decode_supported(quant_method)
         )
 
+    def _can_fuse_shared_with_ep(self, hidden_states: torch.Tensor) -> bool:
+        """Whether the unreduced TP shared-expert partial can be reduced and
+        combined inside the armed fused-EP MoE op (eliminating a separate TP
+        all-reduce and post-add)."""
+        qm = self._quant_method
+        if not fused_moe_ep_shared_supported(qm):
+            return False
+        if getattr(qm, "_use_adaptive_fused_moe", False):
+            return False
+        shared = self._shared_experts
+        if shared is None:
+            return False
+        mlp = getattr(shared, "_layer", shared)
+        down_proj = getattr(mlp, "down_proj", None)
+        if down_proj is None or getattr(down_proj, "reduce_results", True):
+            return False
+        if self._fse_fuse_gate:
+            return False
+        if (
+            self.shared_expert_gate is not None
+            or getattr(mlp, "expert_gate", None) is not None
+        ):
+            return False
+        runner_scale = float(self.routed_scaling_factor)
+        baked_scale = float(
+            getattr(self.routed_experts, "_tpu_runner_routed_scaling_factor", 1.0)
+        )
+        if runner_scale != baked_scale:
+            return False
+        if runner_scale != 1.0 and hidden_states.dtype == torch.float16:
+            # FP16: stock MoERunner divides shared output instead of scaling routed.
+            return False
+        cfg = self.moe_config
+        # Under EP, `cfg.tp_size` is 1 even when TP > 1 (EP replaces MoE TP
+        # while `shared_experts` stays TP-sharded).
+        # `fused_moe_ep_shared_supported` already proves
+        # `token_replica_groups` has width > 1 (TP > 1).
+        if (
+            cfg.is_sequence_parallel
+            or cfg.pcp_size > 1
+            or cfg.use_deferred_moe_finalize
+            or cfg.skip_final_all_reduce
+            or not self._fused_output_is_reduced
+            or getattr(qm, "has_unpadded_output", False)
+            or self.routed_input_transform is not None
+            or self.routed_output_transform is not None
+        ):
+            return False
+        layer = self.routed_experts
+        if getattr(layer, "hash_indices_table", None) is not None:
+            return False
+        if getattr(layer, "capture_fn", None) is not None:
+            return False
+        if not hasattr(layer, "w13_weight_scale_inv"):
+            return False
+        if hidden_states.shape[-1] != layer.w13_weight.shape[1]:
+            return False
+        expected_hidden = cfg.hidden_dim_unpadded
+        return (
+            expected_hidden in (None, 0) or hidden_states.shape[-1] == expected_hidden
+        )
+
     def forward(self, *args: Any, **kwargs: Any) -> torch.Tensor:
         if not getattr(self, RUNNER_ARMED_ATTR, False):
+            hidden_states = args[0] if args else kwargs["hidden_states"]
+            shared_experts_input = (
+                args[3] if len(args) > 3 else kwargs.get("shared_experts_input")
+            )
+            if self._can_fuse_shared_with_ep(hidden_states):
+                router_logits = args[1] if len(args) > 1 else kwargs["router_logits"]
+                layer = self.routed_experts
+                layer._ensure_moe_quant_config_init()
+                shared = self._shared_experts
+                assert shared is not None
+                shared_mlp = getattr(shared, "_layer", shared)
+                shared_in = (
+                    hidden_states
+                    if shared_experts_input is None
+                    else shared_experts_input
+                )
+                shared_partial = shared_mlp(shared_in)
+                if self.gate is not None:
+                    router_logits, _ = self.gate(hidden_states)
+                router_logits = self.router.prepare_monolithic_logits(router_logits)
+                out = fused_moe_ep(
+                    self._quant_method,
+                    hidden_states,
+                    layer.w13_weight,
+                    layer.w2_weight,
+                    layer.w13_weight_scale_inv,
+                    layer.w2_weight_scale_inv,
+                    router_logits,
+                    score_bias_operand(layer),
+                    is_sequence_parallel=False,
+                    shared_partial=shared_partial,
+                )
+                return self._maybe_add_zero_expert_output(out)
             return super().forward(*args, **kwargs)
         hidden_states = args[0] if args else kwargs["hidden_states"]
         router_logits = args[1] if len(args) > 1 else kwargs["router_logits"]
