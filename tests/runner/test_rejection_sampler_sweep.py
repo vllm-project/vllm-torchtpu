@@ -243,6 +243,7 @@ def test_non_greedy_warmup_gathers_params_by_segment_ids(monkeypatch):
             return func(*args, **(kwargs or {}))
 
     monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
+    monkeypatch.setattr(spec_verify_argmax, "spec_bonus_and_target_argmax", _argmax_ids)
     monkeypatch.delenv(FLAG, raising=False)
     runner, _ = _runner()
     runner._hidden_states_dtype = torch.bfloat16
