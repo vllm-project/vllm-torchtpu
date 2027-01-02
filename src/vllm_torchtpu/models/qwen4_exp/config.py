@@ -33,9 +33,14 @@ from vllm_torchtpu.additional_config_flags import (
     additional_config_bool,
 )
 from vllm_torchtpu.block_major_pool import unified_block_major_enabled
+from vllm_torchtpu.distributed.kv_transfer.connector_names import (
+    has_external_kv_connector,
+    is_decode_bench_connector,
+)
 from vllm_torchtpu.gdn_pool_layout import unified_kv_layout_enabled_for_architecture
 from vllm_torchtpu.layers.adapter.quantization.configs import should_quantize_on_load
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.models.qwen4_exp.qsa_limits import dense_max_model_len
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -78,6 +83,32 @@ def _verify_parallel_config(parallel_config: ParallelConfig) -> None:
     ):
         raise NotImplementedError(
             "Qwen4Exp on TPU does not support context parallelism yet."
+        )
+
+
+def _verify_sparse_qsa_index_pool(vllm_config: VllmConfig) -> None:
+    """Rejects what the sparse QSA index pool does not support yet.
+
+    The index pool is a side tensor next to the KV block pool: its bytes come
+    out of the KV cache budget and its pages follow KV block copies. Hybrid
+    (linear_attention + QSA) models already require the unified KV pool via
+    ``has_hybrid_kv``.
+    """
+    kv_transfer = vllm_config.kv_transfer_config
+    # vLLM turns --kv-offloading-size into a connector only after this check.
+    if (
+        has_external_kv_connector(kv_transfer)
+        or vllm_config.cache_config.kv_offloading_size is not None
+    ):
+        raise NotImplementedError(
+            "Qwen4Exp sparse QSA keeps its index keys outside the KV block "
+            "pool, where KV transfer and offload connectors do not see them; "
+            "remove --kv-transfer-config and --kv-offloading-size."
+        )
+    if is_decode_bench_connector(kv_transfer):
+        logger.warning_once(
+            "Qwen4Exp sparse QSA with DecodeBenchConnector keeps the index "
+            "pool zeroed; outputs are synthetic."
         )
 
 
@@ -409,8 +440,9 @@ class TPUQwen4ExpConfig(Qwen4ExpForCausalLMConfig):
         # The MTP head is one more QSA layer (see _verify_mtp_head_shape).
         has_sparse_qsa = (
             text_config.indexer_budget is not None
-            and model_config.max_model_len > text_config.indexer_budget
+            and text_config.indexer_compress_ratio is not None
             and ("indexed_attention" in layer_types or is_mtp)
+            and model_config.max_model_len > dense_max_model_len(text_config)
         )
         if (
             has_ple or has_hybrid_kv
@@ -441,4 +473,6 @@ class TPUQwen4ExpConfig(Qwen4ExpForCausalLMConfig):
         # Also checked at TpuPlatform startup; kept for direct model-config callers.
         additional_config_bool(vllm_config, ATTN_BATCHED_RPA_KEY)
         _verify_parallel_config(parallel_config)
+        if has_sparse_qsa:
+            _verify_sparse_qsa_index_pool(vllm_config)
         default_qsa_online_fp8(vllm_config)

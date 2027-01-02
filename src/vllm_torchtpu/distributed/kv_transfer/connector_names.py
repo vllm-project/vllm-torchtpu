@@ -25,6 +25,32 @@ MULTI_CONNECTORS = ("MultiConnector", "TPUMultiConnector")
 # "is this the Raiden P/D connector?" must accept both.
 RAIDEN_PD_CONNECTOR_NAMES: tuple[str, ...] = ("TPURaidenConnector", "TPUConnector")
 
+# Synthetic benchmark connector that fills local KV buffers instead of
+# transferring or offloading KV blocks.
+DECODE_BENCH_CONNECTOR_NAME = "DecodeBenchConnector"
+
+
+def is_decode_bench_connector(kv_transfer_config: Any) -> bool:
+    """Whether `kv_transfer_config` names only `DecodeBenchConnector`."""
+    if kv_transfer_config is None:
+        return False
+    names = kv_connector_names(kv_transfer_config)
+    return bool(names) and all(name == DECODE_BENCH_CONNECTOR_NAME for name in names)
+
+
+def has_external_kv_connector(kv_transfer_config: Any) -> bool:
+    """Whether `kv_transfer_config` enables a real KV transfer or offload connector.
+
+    `DecodeBenchConnector` fills local KV buffers with synthetic data instead
+    of transferring or offloading blocks, so it returns False.
+    """
+    if kv_transfer_config is None:
+        return False
+    return any(
+        name != DECODE_BENCH_CONNECTOR_NAME
+        for name in kv_connector_names(kv_transfer_config)
+    )
+
 
 def kv_connector_names(
     kv_transfer_config: Any, multi_connectors: Container[str] = MULTI_CONNECTORS

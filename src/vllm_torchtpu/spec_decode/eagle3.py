@@ -49,6 +49,7 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
 )
 from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
 from vllm_torchtpu.runner import distributed_sampling
+from vllm_torchtpu.runner.kv_cache_qsa import qsa_side_caches
 from vllm_torchtpu.spec_decode.utils import (
     DraftChunkInputs,
     _force_draft_tp1,
@@ -2056,6 +2057,13 @@ class Eagle3Proposer:
             if runner._has_mamba_state
             else None
         )
+        # A draft reuses target slots, never batch row IDs. Dummy chunks
+        # carry NO_RING_SLOT for every row, including the padding.
+        ring_slots = (
+            side_caches.draft_ring_indices(chunk_ctx, kernel_num_reqs)
+            if (side_caches := qsa_side_caches(runner)) is not None
+            else None
+        )
         saved_ctx = runner._attn_metadata_builder_ctx
         runner._attn_metadata_builder_ctx = AttentionMetadataBuilderContext(
             num_reqs=num_reqs,
@@ -2065,6 +2073,7 @@ class Eagle3Proposer:
             query_start_loc=query_start_loc,
             request_distribution=request_distribution,
             mamba_state_indices=mamba_state_indices,
+            qsa_raw_ring_indices=ring_slots,
             # None for real chunks; the EP-DP dummy-run pairing sets fixed
             # positions so the block-table build uses the zeroed-table branch
             # instead of slicing the real (idle-rank) block table.
@@ -2499,6 +2508,11 @@ class Eagle3Proposer:
             # slicing the real block table, which on an idle rank is shorter
             # than num_reqs and would fail to broadcast.
             position_ids_override=token_positions,
+            qsa_raw_ring_indices=(
+                side_caches.build_dummy_ring_indices(runner, num_reqs)
+                if (side_caches := qsa_side_caches(runner)) is not None
+                else None
+            ),
             use_pcp_streaming=(
                 runner.pcp_manager is not None and runner.pcp_manager.uses_pcp_streaming
             ),

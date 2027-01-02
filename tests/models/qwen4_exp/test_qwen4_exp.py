@@ -73,6 +73,7 @@ from vllm_torchtpu.gdn_pool_layout import QWEN_GDN_ARCHITECTURES
 from vllm_torchtpu.kv_cache_materializer import layer_to_pool_index
 from vllm_torchtpu.layers import register_layers
 from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8Config
+from vllm_torchtpu.models.qwen4_exp import config as qwen4_config
 from vllm_torchtpu.models.qwen4_exp import model as qwen4_model
 from vllm_torchtpu.models.qwen4_exp import mtp as qwen4_mtp
 from vllm_torchtpu.models.qwen4_exp.config import TPUQwen4ExpConfig
@@ -198,6 +199,8 @@ def _vllm_config_for_checks(
     use_sequence_parallel_moe: bool = False,
     prefill_context_parallel_size: int = 1,
     decode_context_parallel_size: int = 1,
+    kv_connector: str | None = None,
+    kv_offloading_size: float | None = None,
 ) -> SimpleNamespace:
     return SimpleNamespace(
         model_config=SimpleNamespace(
@@ -211,7 +214,9 @@ def _vllm_config_for_checks(
             max_model_len=max_model_len,
             is_hybrid=True,
         ),
-        cache_config=SimpleNamespace(mamba_ssm_cache_dtype="auto"),
+        cache_config=SimpleNamespace(
+            mamba_ssm_cache_dtype="auto", kv_offloading_size=kv_offloading_size
+        ),
         parallel_config=SimpleNamespace(
             enable_dbo=False,
             enable_eplb=False,
@@ -227,7 +232,11 @@ def _vllm_config_for_checks(
         ),
         speculative_config=speculative_config,
         additional_config={},
-        kv_transfer_config=kv_transfer_config,
+        kv_transfer_config=(
+            kv_transfer_config
+            if kv_transfer_config is not None or kv_connector is None
+            else SimpleNamespace(kv_connector=kv_connector)
+        ),
     )
 
 
@@ -650,6 +659,130 @@ def test_config_reports_the_method_before_the_block_major_pool(
     )
     with pytest.raises(NotImplementedError, match="method='mtp'"):
         TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
+
+
+# 2048 keys plus up to three tokens in the unfinished block still fit.
+_DENSE_LEN = 2051
+_SPARSE_LEN = 2052
+
+
+def test_config_accepts_sparse_qsa_attention_only_without_the_unified_pool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-hybrid sparse QSA still runs without the unified KV pool."""
+    monkeypatch.setattr(
+        "vllm_torchtpu.envs.TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", False, raising=False
+    )
+    vllm_config = _vllm_config_for_checks(
+        _text_config(**_QSA, layer_types=["full_attention", "full_attention"]),
+        max_model_len=_SPARSE_LEN,
+    )
+    TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
+
+
+@pytest.mark.parametrize(
+    ("config_overrides", "max_model_len", "rejected"),
+    [
+        ({"kv_connector": "TPUConnector"}, _SPARSE_LEN, True),
+        ({"kv_connector": "TPURaidenOffloadingConnector"}, _SPARSE_LEN, True),
+        ({"kv_offloading_size": 1.0}, _SPARSE_LEN, True),
+        (
+            {
+                "kv_transfer_config": SimpleNamespace(
+                    kv_connector="TPUMultiConnector",
+                    kv_connector_extra_config={
+                        "connectors": [
+                            {"kv_connector": "DecodeBenchConnector"},
+                            {"kv_connector": "TPURaidenConnector"},
+                        ]
+                    },
+                )
+            },
+            _SPARSE_LEN,
+            True,
+        ),
+        # Empty connector name means no connector is active.
+        (
+            {
+                "kv_transfer_config": SimpleNamespace(
+                    kv_connector="", kv_connector_extra_config={}
+                )
+            },
+            _SPARSE_LEN,
+            False,
+        ),
+        # DecodeBench serves synthetic KV, so its outputs are not meaningful.
+        ({"kv_connector": "DecodeBenchConnector"}, _SPARSE_LEN, False),
+        (
+            {
+                "kv_transfer_config": SimpleNamespace(
+                    kv_connector="TPUMultiConnector",
+                    kv_connector_extra_config={
+                        "connectors": [{"kv_connector": "DecodeBenchConnector"}]
+                    },
+                )
+            },
+            _SPARSE_LEN,
+            False,
+        ),
+        ({"kv_connector": "TPUConnector"}, _DENSE_LEN, False),
+        ({"kv_offloading_size": 1.0}, _DENSE_LEN, False),
+    ],
+    ids=[
+        "sparse_transfer",
+        "sparse_offload",
+        "sparse_offloading_size",
+        "sparse_multi_mixed",
+        "sparse_empty_connector",
+        "sparse_decode_bench",
+        "sparse_multi_decode_bench_only",
+        "dense_transfer",
+        "dense_offloading_size",
+    ],
+)
+def test_config_rejects_kv_connectors_with_sparse_qsa(
+    config_overrides: dict[str, object],
+    max_model_len: int,
+    rejected: bool,
+) -> None:
+    """A connector moves KV blocks but would leave their index keys behind."""
+    vllm_config = _vllm_config_for_checks(
+        _text_config(**_QSA), max_model_len=max_model_len, **config_overrides
+    )
+    if not rejected:
+        TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
+        return
+    with pytest.raises(NotImplementedError, match="KV transfer and offload"):
+        TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
+
+
+def test_config_warns_for_decode_bench_only_when_accepted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DecodeBench warning logs when accepted, never before MTP rejects it."""
+    seen: list[str] = []
+    monkeypatch.setattr(qwen4_config.logger, "warning_once", seen.append)
+    # MTP rejects kv_transfer_config before the sparse-QSA warning runs.
+    mtp_cfg = _vllm_config_for_checks(
+        _text_config(**{**_QSA, **_MTP_HEAD}),
+        max_model_len=_SPARSE_LEN,
+        speculative_config=_mtp_spec_config(),
+        kv_connector="DecodeBenchConnector",
+    )
+    with pytest.raises(NotImplementedError, match="KV transfer"):
+        TPUQwen4ExpConfig.verify_and_update_config(mtp_cfg)
+    assert seen == []
+
+    # Without MTP, DecodeBench is accepted with a synthetic-output warning.
+    sparse_cfg = _vllm_config_for_checks(
+        _text_config(**_QSA),
+        max_model_len=_SPARSE_LEN,
+        kv_connector="DecodeBenchConnector",
+    )
+    TPUQwen4ExpConfig.verify_and_update_config(sparse_cfg)
+    assert len(seen) == 1
+    assert "DecodeBenchConnector" in seen[0]
+    assert "zeroed" in seen[0]
 
 
 # ---------------------------------------------------------------------------
@@ -2358,7 +2491,7 @@ def test_kv_cache_grouping_matches_default_at_k0_and_short_context() -> None:
     assert k0_cfg.num_blocks == 840
     assert k0_tokens == 683853
 
-    # On the released 37M+26A shape at max_model_len=4096 (5 attn blocks/req vs
+    # On a 37M+26A shape at max_model_len=4096 (5 attn blocks/req vs
     # 6 mamba blocks/req), group_size=37 (407 layer-blocks) beats 26 (442).
     short_config = _kv_grouping_vllm_config(max_model_len=4096, num_spec=3)
     short_specs = _hybrid_kv_specs(
@@ -2374,8 +2507,7 @@ def test_kv_cache_grouping_matches_default_at_k0_and_short_context() -> None:
     )
     assert [len(group.layer_names) for group in short_groups] == [37, 26]
 
-    # When attention outnumbers Mamba, QSA still requires one unsplit attention
-    # group so attn and index_cache share a block table.
+    # When attention outnumbers Mamba, keep one unsplit attention group.
     attn_heavy_config = _kv_grouping_vllm_config(max_model_len=262144, num_spec=3)
     attn_heavy_specs = _hybrid_kv_specs(
         num_mamba=2,
@@ -2503,8 +2635,8 @@ def test_kv_cache_grouping_delegates_uniform_and_disabled_modes(
     ) == get_kv_cache_groups(k3_config, dict(unequal_page_size_specs))
 
 
-def test_kv_cache_grouping_keeps_qsa_main_and_index_caches_together() -> None:
-    """QSA addresses a layer's index cache through its main cache's block table."""
+def test_kv_cache_grouping_keeps_distinct_attention_specs_separate() -> None:
+    """Attention specs with equal page sizes may require different groups."""
     config = _kv_grouping_vllm_config(max_model_len=262144, num_spec=3)
     mamba_specs = _hybrid_kv_specs(
         num_mamba=37,
@@ -2520,37 +2652,17 @@ def test_kv_cache_grouping_keeps_qsa_main_and_index_caches_together() -> None:
         dtype=torch.float8_e4m3fn,
         page_size_padded=917504,
     )
-    qsa_layers = [f"model.layers.{i}.self_attn" for i in range(13)]
-    shared_spec: dict[str, KVCacheSpec] = {
-        **mamba_specs,
-        **{f"{layer}.attn": main_spec for layer in qsa_layers},
-        **{f"{layer}.index_cache": main_spec for layer in qsa_layers},
-    }
-    groups = Qwen4ExpForCausalLM.get_kv_cache_groups(config, dict(shared_spec))
-    assert [len(group.layer_names) for group in groups] == [19, 18, 26]
-
-    # A second FullAttentionSpec with the same padded page would give the index
-    # caches a group, and so a block table, of their own.
-    index_spec = FullAttentionSpec(
+    other_spec = FullAttentionSpec(
         block_size=896,
         num_kv_heads=2,
         head_size=128,
         dtype=torch.float8_e4m3fn,
         page_size_padded=917504,
     )
-    split_spec: dict[str, KVCacheSpec] = {
-        **shared_spec,
-        **{f"{layer}.index_cache": index_spec for layer in qsa_layers},
-    }
-    with pytest.raises(ValueError, match="different KV cache groups"):
-        Qwen4ExpForCausalLM.get_kv_cache_groups(config, dict(split_spec))
-
-    # Unrelated attention layers with different same-page specs may occupy
-    # separate FullAttentionSpec groups without triggering the QSA pair guard.
     unrelated_spec: dict[str, KVCacheSpec] = {
         **mamba_specs,
         **{f"model.layers.{i}.self_attn.attn": main_spec for i in range(13)},
-        **{f"model.layers.{i + 13}.self_attn": index_spec for i in range(12)},
+        **{f"model.layers.{i + 13}.self_attn": other_spec for i in range(12)},
     }
     unrelated_groups = Qwen4ExpForCausalLM.get_kv_cache_groups(
         config, dict(unrelated_spec)

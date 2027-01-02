@@ -345,10 +345,12 @@ def test_registered_layer_drives_the_block_size_page(
     assert registered == geometry
     assert layer.attn.num_heads == (2 if folded else 1) * layer.num_heads
     if core is CoreAttn.QSA:
-        # Sparse layers stay unfolded, and the index cache keeps main's spec.
+        # The index pool uses the main layer's pages, not a second KV group.
         assert layer.indexer is not None
-        index_cache = layer.indexer.index_cache
-        assert (index_cache.num_kv_heads, index_cache.head_size) == logical
+        assert layer.indexer.main_attn_layer_name == layer.attn.layer_name
+        assert set(registry.compilation_config.static_forward_context) == {
+            layer.attn.layer_name
+        }
     else:
         assert layer.indexer is None
 
