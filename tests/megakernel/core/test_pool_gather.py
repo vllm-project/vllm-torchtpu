@@ -109,6 +109,32 @@ def _tables(
     return pt, ckpt, roff
 
 
+def _check_gather(
+    lay: PoolLayout, ex: ExecSpec, ckpt_ndim: int, seed: int
+) -> tuple[tuple[jax.Array, ...], jax.Array, jax.Array, jax.Array]:
+    """Gather rank 0's conv window and state; compare with the packed states.
+
+    Returns rank 0's pools, the checkpoint tables and the gathered state."""
+    st = _random_states(lay, ex, seed=seed)
+    pt, ckpt, roff = _tables(lay, ex, ckpt_ndim)
+    raw_pools = pool.states_to_pool(lay, ex, st, pt, ckpt, roff)
+    raw_r0 = tuple(_unfold(r, ex.R)[0] for r in raw_pools)
+
+    conv, rec = pool.gather_gdn_states(lay, ex, raw_r0, ckpt, roff)
+    taps = np.asarray(st["conv"][0])  # (ngdn, NS, 3, QKV)
+    exp = np.zeros(conv.shape, np.float32)
+    if ex.T == 1:
+        exp[:, : 3 * ex.B] = np.swapaxes(taps, 1, 2).reshape(
+            taps.shape[0], 3 * ex.B, -1
+        )
+    else:
+        exp[:, :, :3] = taps
+    np.testing.assert_array_equal(np.asarray(conv), exp)
+    np.testing.assert_array_equal(np.asarray(rec), np.asarray(st["rec"][0]))
+    assert rec.shape[1] == ex.NS * lay.vh_per_rank(ex.R)
+    return raw_r0, ckpt, roff, rec
+
+
 @pytest.mark.parametrize("T", [1, 2])
 @pytest.mark.parametrize(
     "name,ckpt_ndim", [("slots3", 3), ("slots3", 2), ("slots1", 3), ("slots1", 2)]
@@ -116,23 +142,7 @@ def _tables(
 def test_gather_matches_packed_states(name: str, ckpt_ndim: int, T: int):
     lay = _layout(SLOTS[name])
     ex = _exec(R=2, B=2 * T, T=T)
-    st = _random_states(lay, ex, seed=21 + T)
-    pt, ckpt, roff = _tables(lay, ex, ckpt_ndim)
-    raw_pools = pool.states_to_pool(lay, ex, st, pt, ckpt, roff)
-    raw_r0 = tuple(_unfold(r, ex.R)[0] for r in raw_pools)
-
-    conv, rec = pool.gather_gdn_states(lay, ex, raw_r0, ckpt, roff)
-    NS, B = ex.NS, ex.B
-    taps = np.asarray(st["conv"][0])  # (ngdn, NS, 3, QKV)
-    if T == 1:
-        exp = np.zeros(conv.shape, np.float32)
-        exp[:, : 3 * B] = np.swapaxes(taps, 1, 2).reshape(taps.shape[0], 3 * B, -1)
-    else:
-        exp = np.zeros(conv.shape, np.float32)
-        exp[:, :, :3] = taps
-    np.testing.assert_array_equal(np.asarray(conv), exp)
-    np.testing.assert_array_equal(np.asarray(rec), np.asarray(st["rec"][0]))
-    assert rec.shape[1] == NS * lay.vh_per_rank(ex.R)
+    raw_r0, ckpt, roff, rec = _check_gather(lay, ex, ckpt_ndim, 21 + T)
 
     backend = make_pool_backend(lay)
     got = backend.gather_states(ex, raw_r0, ckpt, roff, None)
