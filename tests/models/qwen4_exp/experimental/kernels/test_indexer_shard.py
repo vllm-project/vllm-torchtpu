@@ -275,11 +275,10 @@ def sharded_stand_ins(monkeypatch, rowwise_attention):  # noqa: F811
     )
 
 
-@pytest.mark.parametrize("merged", [False, True])
 @pytest.mark.parametrize(
     "rows", ci_cases([None, [2, 6, -1], [1, 6, 6], [2, 6, 6, 6]], [2, 6, -1])
 )
-def test_shard_steps_compose_to_the_pooled_step(sharded_stand_ins, rows, merged):
+def test_shard_steps_compose_to_the_pooled_step(sharded_stand_ins, rows):
     """select -> gather -> attend equals the replicated step and rows step."""
     head, pool, tail = mtp_rows._inputs(False, mtp_rows.STARTS, mtp_rows.CONTEXT)
     # A budget the stand-in contexts exceed: neither step short-cuts.
@@ -310,26 +309,31 @@ def test_shard_steps_compose_to_the_pooled_step(sharded_stand_ins, rows, merged)
     np.testing.assert_array_equal(
         np.asarray(new_pool).view(np.uint8), np.asarray(want_pool).view(np.uint8)
     )
-    gathered = jnp.stack([result[-1] for result in results])
-    if merged:
-        gathered = pooled_qsa.pooled_qsa_shard_merge(gathered, 4, 256)
+    stacked = jnp.stack([result[-1] for result in results])
     attend_step = (
         pooled_qsa.pooled_qsa_shard_attend_step
         if rows is None
         else pooled_qsa.pooled_qsa_shard_attend_rows_step
     )
-    _, out, selected = jax.jit(
-        lambda *args: attend_step(
-            *args, kv_heads=2, compress_ratio=4, token_topk=256, merged=merged
+    for merged in (False, True):
+        gathered = (
+            pooled_qsa.pooled_qsa_shard_merge(stacked, 4, 256) if merged else stacked
         )
-    )(q, gate, lengths, req, starts, tail[3], tail[1], new_pool, gathered, *extra)
-    np.testing.assert_array_equal(np.asarray(out), np.asarray(want_out))
-    for got, expected in zip(np.asarray(selected), np.asarray(want_selected)):
-        np.testing.assert_array_equal(np.sort(got), np.sort(expected))
+        _, out, selected = jax.jit(
+            lambda *args, m=merged: attend_step(
+                *args, kv_heads=2, compress_ratio=4, token_topk=256, merged=m
+            )
+        )(q, gate, lengths, req, starts, tail[3], tail[1], new_pool, gathered, *extra)
+        np.testing.assert_array_equal(
+            np.asarray(out), np.asarray(want_out), err_msg=f"merged={merged}"
+        )
+        for got, expected in zip(np.asarray(selected), np.asarray(want_selected)):
+            np.testing.assert_array_equal(
+                np.sort(got), np.sort(expected), err_msg=f"merged={merged}"
+            )
 
 
-@pytest.mark.parametrize("merged", [False, True])
-def test_shard_pages_compose_to_the_select_step(sharded_stand_ins, monkeypatch, merged):
+def test_shard_pages_compose_to_the_select_step(sharded_stand_ins, monkeypatch):
     """select -> gather -> pages equals the megakernel's replicated select step."""
     from vllm_torchtpu.kernels.mla.sparse import kernel as sparse_kernel
 
@@ -359,25 +363,32 @@ def test_shard_pages_compose_to_the_select_step(sharded_stand_ins, monkeypatch, 
     np.testing.assert_array_equal(
         np.asarray(new_pool).view(np.uint8), np.asarray(want_pool).view(np.uint8)
     )
-    gathered = jnp.stack([result[-1] for result in results])
-    if merged:
-        gathered = pooled_qsa.pooled_qsa_shard_merge(gathered, 4, 256)
-    got_q, got_gate, got_pages, got_lens = jax.jit(
-        lambda *args: pooled_qsa.pooled_qsa_shard_pages_step(
-            *args,
-            compress_ratio=4,
-            token_topk=256,
-            page_size=pool.shape[1],
-            merged=merged,
+    stacked = jnp.stack([result[-1] for result in results])
+    for merged in (False, True):
+        gathered = (
+            pooled_qsa.pooled_qsa_shard_merge(stacked, 4, 256) if merged else stacked
         )
-    )(q, gate, lengths, req, tail[3], tail[1], gathered)
-    for got, want in ((got_q, want_q), (got_gate, want_gate)):
+        got_q, got_gate, got_pages, got_lens = jax.jit(
+            lambda *args, m=merged: pooled_qsa.pooled_qsa_shard_pages_step(
+                *args,
+                compress_ratio=4,
+                token_topk=256,
+                page_size=pool.shape[1],
+                merged=m,
+            )
+        )(q, gate, lengths, req, tail[3], tail[1], gathered)
+        for got, want in ((got_q, want_q), (got_gate, want_gate)):
+            np.testing.assert_array_equal(
+                np.asarray(got).view(np.uint16),
+                np.asarray(want).view(np.uint16),
+                err_msg=f"merged={merged}",
+            )
         np.testing.assert_array_equal(
-            np.asarray(got).view(np.uint16), np.asarray(want).view(np.uint16)
+            np.asarray(got_lens), np.asarray(want_lens), err_msg=f"merged={merged}"
         )
-    np.testing.assert_array_equal(np.asarray(got_lens), np.asarray(want_lens))
-    # The merge may order a row's pages differently; the MK attends the set.
-    np.testing.assert_array_equal(
-        np.sort(np.asarray(got_pages), axis=1),
-        np.sort(np.asarray(want_pages), axis=1),
-    )
+        # The merge may order a row's pages differently; the MK attends the set.
+        np.testing.assert_array_equal(
+            np.sort(np.asarray(got_pages), axis=1),
+            np.sort(np.asarray(want_pages), axis=1),
+            err_msg=f"merged={merged}",
+        )
