@@ -14,6 +14,7 @@
 import contextlib
 import importlib
 import os
+import re
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from functools import wraps
@@ -71,6 +72,49 @@ def min_over_group(value: int, cpu_group: Any) -> int:
     t = torch.tensor([value], dtype=torch.int64, device="cpu")
     torch.distributed.all_reduce(t, op=torch.distributed.ReduceOp.MIN, group=cpu_group)
     return int(t.item())
+
+
+def world_barrier(what: str = "world barrier") -> None:
+    """Synchronize every rank of this engine on the CPU barrier.
+
+    Uses the rendezvous-store barrier when a sliced pipeline has split the
+    engine across per-slice torch worlds, and vLLM's world CPU group otherwise.
+    """
+    from torch.distributed.constants import default_pg_timeout
+    from vllm.distributed import parallel_state
+
+    from vllm_torchtpu.distributed.pp_slices import EngineQueues
+
+    inner_dp_world = parallel_state._INNER_DP_WORLD
+    if isinstance(inner_dp_world, EngineQueues):
+        if inner_dp_world.world_size <= 1:
+            return
+        barrier_fn = inner_dp_world.barrier
+        timeout = inner_dp_world.timeout
+    else:
+        dist = torch.distributed
+        if not (
+            dist.is_available()
+            and dist.is_initialized()
+            and parallel_state.model_parallel_is_initialized()
+        ):
+            return
+        group = parallel_state.get_world_group()
+        if group.world_size <= 1:
+            return
+        barrier_fn = group.barrier
+        timeout = group.cpu_timeout or default_pg_timeout
+
+    try:
+        barrier_fn()
+    except (RuntimeError, TimeoutError) as exc:
+        raise RuntimeError(
+            f"Not every rank of this engine reached {what} within "
+            f"{timeout.total_seconds():.0f} s (the CPU group timeout): a rank "
+            "failed or stalled before the barrier. Look for its error in the "
+            "logs of every host; if startup is only slow, raise "
+            "--cpu-distributed-timeout-seconds."
+        ) from exc
 
 
 def dp_engines_in_lockstep(parallel_config) -> bool:
@@ -142,6 +186,15 @@ def local_device_kind() -> str:
             "No local JAX devices in this process; can't read the device kind"
         )
     return str(devices[0].device_kind)
+
+
+def get_tpu_version() -> int:
+    """Returns the numeric version of the TPU, or -1 if not on TPU."""
+    kind = local_device_kind()
+    match = re.match(r"^TPU[^\d]*(\d+)", kind)
+    if match is None:
+        return -1
+    return int(match.group(1))
 
 
 def get_device_name(num_devices: int | None = None):
@@ -446,8 +499,9 @@ def record_fence_event() -> torch.Event:
     Callers enqueue the writes they need fenced (for example with
     `synchronize_tensors(..., wait=False)`) before recording.
     """
-    # pyrefly: ignore[missing-attribute]
-    event = torch.tpu.Event()
+    from torch.tpu import Event
+
+    event = Event()
     event.record()
     return event
 

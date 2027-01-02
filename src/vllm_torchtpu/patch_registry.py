@@ -122,6 +122,7 @@ PATCHES = (
         _ENGINE,
     ),
     Patch("vllm_torchtpu:_patch_vllm_mamba_split_scheduler_block_size", _ENGINE),
+    Patch("vllm_torchtpu.core.prefill_only_mtp:patch_prompt_end_cut", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_offloading_config_build", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_offload_all_ranks_kv_bytes", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_offload_fine_prefix_alignment", _ENGINE),
@@ -146,6 +147,22 @@ PATCHES = (
     Patch(
         "vllm_torchtpu.core.spin_wait:patch_spin_until_readable",
         ("engine_core",),
+    ),
+    # TODO(vllm-project/vllm#61281): Remove this patch and
+    # RetainedCheckpointMambaManager once the pinned vLLM keeps a request's
+    # prompt-boundary Mamba state until it is freed and frees it after the
+    # request's attention blocks (vllm-project/vllm#61282).
+    Patch(
+        "vllm_torchtpu.core.mamba_checkpoint_retention:"
+        "patch_mamba_checkpoint_free_order",
+        _ENGINE,
+    ),
+    # TODO(vllm-project/vllm#66131): Remove this patch once the pinned vLLM
+    # bounds the connector local hit by every full-attention group
+    # (vllm-project/vllm#66132).
+    Patch(
+        "vllm_torchtpu.core.divergent_hybrid_hits:patch_divergent_hybrid_hits",
+        _ENGINE,
     ),
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
     # Process setup and runner validation.
@@ -283,6 +300,20 @@ PATCHES = (
         model_config=True,
     ),
     Patch(
+        "vllm_torchtpu.models.qwen3_vl.sequence_parallel_prefill:"
+        "maybe_patch_qwen3_vl_sequence_parallel_prefill",
+        ("platform_activation", "model_load"),
+        model_config=True,
+        vllm_config=True,
+    ),
+    Patch(
+        "vllm_torchtpu.models.qwen3_vl.sequence_parallel_vision:"
+        "maybe_patch_qwen3_vl_sequence_parallel_vision",
+        ("platform_activation", "model_load"),
+        model_config=True,
+        vllm_config=True,
+    ),
+    Patch(
         "vllm_torchtpu.models.vllm.qwen3_next_patch:maybe_patch_qwen3_next",
         ("platform_activation", "model_load"),
     ),
@@ -311,6 +342,18 @@ PATCHES = (
         "vllm_torchtpu.models.bailing_moe_v3.patch:maybe_patch_bailing_moe_v3",
         ("platform_activation", "model_load"),
         model_config=True,
+    ),
+    Patch(
+        "vllm_torchtpu.models.gemma4.patch:maybe_patch_gemma4_rmsnorm_fp8",
+        ("platform_activation", "model_load"),
+        model_config=True,
+        vllm_config=True,
+    ),
+    Patch(
+        "vllm_torchtpu.models.gemma4.patch:maybe_patch_gemma4_gated_mlp_fp8",
+        ("platform_activation", "model_load"),
+        model_config=True,
+        vllm_config=True,
     ),
 )
 

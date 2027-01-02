@@ -36,6 +36,7 @@ from vllm.v1.pool.late_interaction_runner import LateInteractionRunner
 import vllm_torchtpu as plugin
 from vllm_torchtpu import patch_registry, tpu_info, utils
 from vllm_torchtpu.distributed.pp_slices import PipelineSlices
+from vllm_torchtpu.distributed.sequence_parallel import SequenceParallelLinear
 from vllm_torchtpu.runner.model_adapters import ModelAdapter
 from vllm_torchtpu.runner.routed_experts import RoutedExpertsCapture
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
@@ -1926,11 +1927,12 @@ def test_compile_or_warm_up_orders_heap_release_barrier_and_kv_connector_registr
     """Deferred KV connector registration runs after capture_model(),
     post-compile heap release, and a world CPU barrier, and before
     freeze_gc_heap()."""
+    from vllm.distributed import parallel_state
+
     from vllm_torchtpu.worker import tpu_worker
 
     monkeypatch.delenv("VLLM_ELASTIC_EP_SCALE_UP_LAUNCH", raising=False)
     events: list[str] = []
-    cpu_group = object()
     worker = _warmup_worker(
         capture_model=lambda: events.append("capture_model"),
         register_kv_connector_caches=lambda: events.append(
@@ -1960,20 +1962,21 @@ def test_compile_or_warm_up_orders_heap_release_barrier_and_kv_connector_registr
             "vllm_torchtpu.worker.tpu_worker.has_kv_transfer_group",
             return_value=True,
         ),
+        patch.object(parallel_state, "_INNER_DP_WORLD", None),
         patch("torch.distributed.is_available", return_value=True),
         patch("torch.distributed.is_initialized", return_value=True),
-        patch(
-            "vllm_torchtpu.worker.tpu_worker.model_parallel_is_initialized",
+        patch.object(
+            parallel_state,
+            "model_parallel_is_initialized",
             return_value=True,
         ),
-        patch(
-            "vllm_torchtpu.worker.tpu_worker.get_world_group",
-            return_value=SimpleNamespace(world_size=8, cpu_group=cpu_group),
-        ),
-        patch(
-            "torch.distributed.barrier",
-            side_effect=lambda group=None: events.append(
-                f"cpu_barrier:{group is cpu_group}"
+        patch.object(
+            parallel_state,
+            "get_world_group",
+            return_value=SimpleNamespace(
+                world_size=8,
+                cpu_timeout=None,
+                barrier=lambda: events.append("cpu_barrier:True"),
             ),
         ),
         patch(
@@ -2647,6 +2650,19 @@ class TestRaidenRLWeightSync:
         mk_worker.model_runner._megakernel = SimpleNamespace(serving=True)
         with pytest.raises(MegakernelUnsupported, match="weight_update"):
             mk_worker.init_weight_transfer_engine({})
+
+        # Sequence-parallel linears hold load-time replicas of the other
+        # ranks' shards, which an in-place update would leave stale.
+        _, sp_worker = self._make_raiden_worker(tp_size=2)
+        sp_linear = SequenceParallelLinear.__new__(SequenceParallelLinear)
+        torch.nn.Module.__init__(sp_linear)
+        with (
+            patch.object(
+                sp_worker, "get_model", return_value=torch.nn.Sequential(sp_linear)
+            ),
+            pytest.raises(NotImplementedError, match="stale"),
+        ):
+            sp_worker.init_weight_transfer_engine({})
 
         _, worker = self._make_raiden_worker(tp_size=2)
         fake_sync = MagicMock()

@@ -79,7 +79,7 @@ dependencies = [
     "ray[default]==2.60.1",
     "ray[data]==2.60.1",
     # Pinned latest tokamax version.
-    "tokamax==0.0.19.dev20261210",
+    "tokamax==0.0.20.dev20261218",
 ]
 
 [project.optional-dependencies]
@@ -162,6 +162,13 @@ markers = [
     "multichip: tests that need more than 2 TPU chips; CI runs them on an 8-chip agent",
     "spawns_tpu_workers: tests that spawn a torch.distributed.run worker group spanning the TPU slice; must run before any in-process TPU test in the same pytest session",
 ]
+# torch_tpu warns at a process's first `pallas.jax_op` call. In the warnings
+# summary of `pytest --collect-only`, which bktec reads to split test files by
+# example, that warning shows the call's source line, and its "pallas::<op>"
+# name reads as a test id.
+filterwarnings = [
+    "ignore:.*jax_op is experimental:UserWarning",
+]
 
 [tool.ruff]
 # Without this, ruff ignores its `exclude` lists for any path named directly
@@ -189,9 +196,9 @@ ignore = [
     "UP032",  # .format() that could be an f-string
 ]
 
-# Banned in src/vllm_torchtpu/kernels/ and src/vllm_torchtpu/megakernel/core/
-# only (megakernel/adapter is the torch / vLLM side); see per-file-ignores
-# below.
+# Banned in src/vllm_torchtpu/kernels/, src/vllm_torchtpu/megakernel/core/, and
+# src/vllm_torchtpu/models/deepseek_v41/kernels/ only (megakernel/adapter is
+# the torch / vLLM side); see per-file-ignores below.
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
 "torch".msg = "kernels/ is JAX and Pallas only. Put torch code in a vllm_adapter.py."
 "torch_tpu".msg = "kernels/ is JAX and Pallas only. Use it in a vllm_adapter.py."
@@ -202,7 +209,7 @@ ignore = [
 # Kernels must not import torch, torch_tpu or vLLM directly. Adapter files
 # bridge a kernel to torch. The three files listed after them already import
 # torch or vLLM and have not been split yet.
-"!src/vllm_torchtpu/{kernels,megakernel/core}/**" = ["TID251"]
+"!src/vllm_torchtpu/{kernels,megakernel/core,models/deepseek_v41/kernels}/**" = ["TID251"]
 "src/vllm_torchtpu/kernels/**/vllm_adapter.py" = ["TID251"]
 "src/vllm_torchtpu/kernels/mla/kv_cache_utils.py" = ["TID251"]
 "src/vllm_torchtpu/kernels/partial_kv_update.py" = ["TID251"]
