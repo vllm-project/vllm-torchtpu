@@ -617,6 +617,13 @@ def compute_tpu_compilation_hash(
     lowtok_max_tokens = fused_moe_gmm.armed_lowtok_max_tokens()
     if lowtok_max_tokens:
         factors["moe_lowtok_max_tokens"] = lowtok_max_tokens
+    # The grouped matmul schedule of the MoE ops (gmm_v2's rhs_stream and
+    # tuned_fp8_moe): a model rule sets it at load, outside the config, and
+    # the ops are built with it, so a program traced under one schedule must
+    # not be found under another's key. It too enters the key only when on.
+    gmm_schedule = fused_moe_gmm.gmm_fp8_moe_schedule()
+    if any(gmm_schedule):
+        factors["moe_gmm_fp8_schedule"] = gmm_schedule._asdict()
     # Counting routes adds buffers and ops to the forward; the directory does
     # not. Without counting the key is unchanged.
     if moe_routing_counts_dir(vllm_config):

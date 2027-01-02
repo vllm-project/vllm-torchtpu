@@ -26,8 +26,10 @@ from vllm.config import get_current_vllm_config_or_none
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.layers.adapter import expert_placement, moe_routing
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
+    GmmFp8MoeSchedule,
     armed_lowtok_max_tokens,
     fused_moe_func,
+    gmm_fp8_moe_schedule,
     quantize_nmajor_to_packed_fp4_kmajor,
     quantize_to_native_fp4_kmajor,
     requant_unpack_kmajor,
@@ -47,7 +49,8 @@ logger = init_logger(__name__)
 
 _kernel_instance_counter = 0
 _fused_moe_kernel_cache: dict[
-    tuple[int, str, bool, Any, bool, bool, bool, bool, bool, int], Callable
+    tuple[int, str, bool, Any, bool, bool, bool, bool, bool, int, GmmFp8MoeSchedule],
+    Callable,
 ] = {}
 _load_kmajor_fp4_op = None
 _requant_kmajor_fp4_ops: dict[int, Callable] = {}
@@ -295,6 +298,7 @@ def _build_fused_moe_custom_op(
     return_rows: bool = False,
     has_global_scale: bool = False,
     lowtok_max_tokens: int = 0,
+    gmm_schedule: GmmFp8MoeSchedule,
 ) -> Callable:
     kernel_instance_id = _allocate_kernel_instance_id()
     if has_global_scale:
@@ -325,6 +329,8 @@ def _build_fused_moe_custom_op(
         topk_weights_float32=topk_weights_float32,
         return_rows=return_rows,
         lowtok_max_tokens=lowtok_max_tokens,
+        gmm_rhs_stream=gmm_schedule.rhs_stream,
+        gmm_tuned_fp8_moe=gmm_schedule.tuned_fp8_moe,
     )
 
     fused_moe_kernel_impl = pallas.jax_op(op_name, wrapped_fn)
@@ -355,9 +361,11 @@ def _get_fused_moe_custom_op(
 ) -> Callable:
     # A custom op is always called with the same operands, so the variant that
     # takes ``row_info`` (the BF16 row padding mask) is a separate op.
-    # The few-token row cap is baked into the op's program, so it is part of
-    # the key: an op built before a model rule armed the kernel is not reused.
+    # The few-token row cap and the grouped matmul schedule are baked into
+    # the op's program, so they are part of the key: an op built before a
+    # model rule armed the kernel or set the schedule is not reused.
     lowtok_max_tokens = armed_lowtok_max_tokens()
+    gmm_schedule = gmm_fp8_moe_schedule()
     cache_key = (
         topk,
         activation,
@@ -369,6 +377,7 @@ def _get_fused_moe_custom_op(
         return_rows,
         has_global_scale,
         lowtok_max_tokens,
+        gmm_schedule,
     )
     kernel = _fused_moe_kernel_cache.get(cache_key)
     if kernel is None:
@@ -382,6 +391,7 @@ def _get_fused_moe_custom_op(
             return_rows=return_rows,
             has_global_scale=has_global_scale,
             lowtok_max_tokens=lowtok_max_tokens,
+            gmm_schedule=gmm_schedule,
         )
         _fused_moe_kernel_cache[cache_key] = kernel
     return kernel

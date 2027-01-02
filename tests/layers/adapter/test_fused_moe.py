@@ -31,6 +31,7 @@ from vllm_torchtpu.layers.adapter.quantization.mxfp4 import (
     VllmDeepseekV4Mxfp4MoEMethod,
     VllmMxfp4MoEMethod,
 )
+from vllm_torchtpu.layers.core import fused_moe_gmm
 
 
 class _Activation(Enum):
@@ -675,3 +676,46 @@ def test_fused_moe_func_rejects_compact_u8_scale_without_global_scale(missing: s
             use_ep=False,
             use_sparse_core=False,
         )
+
+
+class _Op:
+    """Stands in for the registered custom op; keeps the function it wraps."""
+
+    def __init__(self, name, fn):
+        self.name, self.fn = name, fn
+
+    def register_fake(self, fake):
+        del fake
+
+
+@pytest.mark.parametrize("stream,tuned", [(True, False), (False, True), (True, True)])
+def test_the_op_bakes_the_gmm_schedule_into_the_op_it_builds(
+    monkeypatch, stream, tuned
+):
+    """The fused MoE op takes the grouped matmul schedule set when it is built,
+    each part into its own keyword, and its cache is keyed on it: setting the
+    schedule after an op exists builds a new op, and the op built before keeps
+    the default schedule."""
+    monkeypatch.setattr(fused_moe, "_fused_moe_kernel_cache", {})
+    monkeypatch.setattr(fused_moe.pallas, "jax_op", _Op)
+    monkeypatch.setattr(
+        fused_moe_gmm, "_GMM_FP8_MOE_SCHEDULE", fused_moe_gmm.GmmFp8MoeSchedule()
+    )
+
+    def get():
+        return fused_moe._get_fused_moe_custom_op(
+            topk=4,
+            activation="silu",
+            use_ep=True,
+            skip_padded_tokens=False,
+            has_row_info=False,
+        )
+
+    before = get()
+    fused_moe_gmm.set_gmm_fp8_moe_schedule(rhs_stream=stream, tuned_fp8_moe=tuned)
+    after = get()
+    assert after is not before and get() is after
+    assert before.fn.keywords["gmm_rhs_stream"] is False
+    assert before.fn.keywords["gmm_tuned_fp8_moe"] is False
+    assert after.fn.keywords["gmm_rhs_stream"] is stream
+    assert after.fn.keywords["gmm_tuned_fp8_moe"] is tuned

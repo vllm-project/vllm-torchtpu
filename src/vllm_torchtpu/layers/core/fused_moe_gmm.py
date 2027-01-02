@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import functools
+from typing import NamedTuple
 
 import jax
 from jax import numpy as jnp
@@ -125,6 +126,39 @@ def set_lowtok_max_tokens(rows: int) -> None:
 def armed_lowtok_max_tokens() -> int:
     """The few-token kernel's row cap for routed ids, 0 when it is not armed."""
     return _MOE_LOWTOK_MAX_TOKENS
+
+
+class GmmFp8MoeSchedule(NamedTuple):
+    """The grouped matmul's FP8 MoE schedule: gmm_v2's static ``rhs_stream``
+    and ``tuned_fp8_moe``."""
+
+    rhs_stream: bool = False
+    tuned_fp8_moe: bool = False
+
+
+# The schedule the MoE ops ask gmm_v2 for, off until a model rule sets it at
+# load (set_gmm_fp8_moe_schedule). Every op that runs fused_moe_func's grouped
+# path reads it when the op is built, passes it as fused_moe_func's static
+# `gmm_rhs_stream` and `gmm_tuned_fp8_moe` and keys its cache on it (the fused
+# MoE op in layers/adapter/fused_moe.py, and the GMM paths of the fused MoE
+# decode and TP decode ops, for example). The TPU compilation hash covers it
+# too, so an op or program built under one schedule is never reused under
+# another. gmm_v2's other callers (the linear layers) never pass it.
+_GMM_FP8_MOE_SCHEDULE = GmmFp8MoeSchedule()
+
+
+def set_gmm_fp8_moe_schedule(*, rhs_stream: bool, tuned_fp8_moe: bool) -> None:
+    """Set the grouped matmul schedule for the MoE ops built from then on:
+    whole-expert rhs slabs streamed through emit_pipeline's look-ahead
+    buffers, the first slab's copy started by hand (``rhs_stream``), and the
+    tuned FP8 MoE tiles with the rhs-scale hoist (``tuned_fp8_moe``)."""
+    global _GMM_FP8_MOE_SCHEDULE
+    _GMM_FP8_MOE_SCHEDULE = GmmFp8MoeSchedule(bool(rhs_stream), bool(tuned_fp8_moe))
+
+
+def gmm_fp8_moe_schedule() -> GmmFp8MoeSchedule:
+    """The grouped matmul schedule the MoE ops pass to gmm_v2."""
+    return _GMM_FP8_MOE_SCHEDULE
 
 
 def resolve_onehot_permute_threshold() -> int:
@@ -296,6 +330,8 @@ def gmm_wrapper(
     preferred_element_type=None,
     rhs_quant_dtype=None,
     rhs_global_scale=None,
+    rhs_stream=False,
+    tuned_fp8_moe=False,
 ):
     # fp4 weights: keep bf16 activations. Quantizing activations to fp8 collapses
     # fp4 accuracy (error compounds across MoE layers) with no decode speedup
@@ -317,6 +353,8 @@ def gmm_wrapper(
         maybe_quantize_lhs=not is_fp4_weight,
         rhs_quant_dtype=rhs_quant_dtype,
         rhs_global_scale=rhs_global_scale,
+        rhs_stream=rhs_stream,
+        tuned_fp8_moe=tuned_fp8_moe,
     )
 
 
@@ -616,6 +654,8 @@ def moe_gmm(
     rhs_quant_dtype: jnp.dtype | None = None,
     w1_global_scale: jax.Array | None = None,
     w2_global_scale: jax.Array | None = None,
+    rhs_stream: bool = False,
+    tuned_fp8_moe: bool = False,
 ) -> jax.Array:
     """Run grouped GEMM for routed tokens and reduce back to tokens.
 
@@ -624,6 +664,7 @@ def moe_gmm(
     the contributions of the dropped padded routes. It keeps the single code
     path uniform for both EP and non-EP.
     EP uses SparseCore ragged_gather + ragged_gather_reduce for token movement.
+    ``rhs_stream`` and ``tuned_fp8_moe`` are gmm_v2's, for both projections.
     """
     group_offset = jnp.array([0], dtype=jnp.int32)
 
@@ -638,6 +679,8 @@ def moe_gmm(
         fuse_act=activation,
         rhs_quant_dtype=rhs_quant_dtype,
         rhs_global_scale=w1_global_scale,
+        rhs_stream=rhs_stream,
+        tuned_fp8_moe=tuned_fp8_moe,
     )
     packing_factor = get_packing_factor(w2.dtype, rhs_quant_dtype)
     gmm1_res = gmm1_res[:, : w2.shape[1] * packing_factor]
@@ -656,6 +699,8 @@ def moe_gmm(
         preferred_element_type=x.dtype,
         rhs_quant_dtype=rhs_quant_dtype,
         rhs_global_scale=w2_global_scale,
+        rhs_stream=rhs_stream,
+        tuned_fp8_moe=tuned_fp8_moe,
     )
     # The destination-major kernel packs source indices into 20 bits and
     # processes 16-lane SparseCore tiles.
@@ -837,6 +882,8 @@ def moe_gmm_rows(
         "topk_weights_float32",
         "return_rows",
         "lowtok_max_tokens",
+        "gmm_rhs_stream",
+        "gmm_tuned_fp8_moe",
     ),
 )
 def fused_moe_func(
@@ -863,6 +910,8 @@ def fused_moe_func(
     topk_weights_float32: bool = False,
     return_rows: bool = False,
     lowtok_max_tokens: int = 0,
+    gmm_rhs_stream: bool = False,
+    gmm_tuned_fp8_moe: bool = False,
 ) -> jax.Array:
     """Run MoE with precomputed expert ids and weights.
 
@@ -895,6 +944,11 @@ def fused_moe_func(
     ``lowtok_max_tokens`` (static) arms the few-token kernel for EP calls of at
     most that many rows (0, the default: off); the fused MoE op passes the cap
     armed when it was built (``set_lowtok_max_tokens``).
+
+    ``gmm_rhs_stream`` and ``gmm_tuned_fp8_moe`` (static, default off) are
+    gmm_v2's ``rhs_stream`` and ``tuned_fp8_moe`` for the grouped path; each
+    MoE op that calls it passes the schedule set when the op was built
+    (``set_gmm_fp8_moe_schedule``).
     """
 
     # Compact 3D uint8 E4M3 block scales require their paired FP32 global scales.
@@ -1076,5 +1130,7 @@ def fused_moe_func(
         rhs_quant_dtype=rhs_quant_dtype,
         w1_global_scale=w1_global_scale,
         w2_global_scale=w2_global_scale,
+        rhs_stream=gmm_rhs_stream,
+        tuned_fp8_moe=gmm_tuned_fp8_moe,
     )
     return x[:num_tokens, :hidden_size]

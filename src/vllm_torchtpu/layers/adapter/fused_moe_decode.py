@@ -33,7 +33,8 @@ so ``VllmMoERunner.forward`` dispatches ``m <= max_tokens`` to the fused op
 anchoring ``_RANK_BUFFER`` into the fallback graph so both traces match under
 ``compilation.shape_variants``. Modules compiled outside warmup (such as the
 MTP drafter) skip the trace-time branch and use the op's in-op ``_gmm_layer``
-fallback above the cap.
+fallback above the cap, with the grouped matmul schedule a model rule set
+before arming.
 
 Two shared-expert conventions are served, each as vLLM's MoERunner computes it
 with the kernel off: a shared expert gated by sigmoid(x . w_g) (Qwen3.5,
@@ -80,7 +81,9 @@ from vllm_torchtpu.layers.adapter.linear_common import (
     _quantized_matmul_jax,
 )
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
+    GmmFp8MoeSchedule,
     fused_moe_func,
+    gmm_fp8_moe_schedule,
     resolve_onehot_permute_threshold,
 )
 from vllm_torchtpu.logger import init_logger
@@ -127,6 +130,7 @@ def _gmm_layer(
     topk,
     shared_gated,
     routed_scale,
+    gmm_schedule: GmmFp8MoeSchedule,
 ):
     """In-op fallback above `max_tokens` for modules compiled outside backbone
     warmup (such as MTP drafters and `profile_run`'s throwaway HBM-profiling
@@ -135,7 +139,8 @@ def _gmm_layer(
     inside `shard_map`. Serving target-model steps above the cap take stock
     `MoERunner` at trace time instead, so any minor numerical drift here only
     affects speculative acceptance or discarded profile outputs, not serving
-    target logprobs."""
+    target logprobs. The routed GMM MoE takes the grouped matmul schedule the
+    GMM custom op would (``gmm_schedule``)."""
     routed = fused_moe_func(
         x,
         w1,
@@ -154,6 +159,8 @@ def _gmm_layer(
         onehot_moe_permute_threshold=resolve_onehot_permute_threshold(),
         rhs_quant_dtype=None,
         skip_padded_tokens=envs.TPU_MOE_SKIP_PADDED_TOKENS,
+        gmm_rhs_stream=gmm_schedule.rhs_stream,
+        gmm_tuned_fp8_moe=gmm_schedule.tuned_fp8_moe,
     )
     if routed_scale != 1.0:
         routed = routed * routed_scale
@@ -201,6 +208,7 @@ def _layer(
     topk,
     expert_parallel,
     max_tokens,
+    gmm_schedule: GmmFp8MoeSchedule | None = None,
     shared_gated=True,
     routed_scale=1.0,
 ):
@@ -233,6 +241,8 @@ def _layer(
             topk=topk,
             shared_gated=shared_gated,
             routed_scale=routed_scale,
+            # None: the schedule off, as main's direct callers trace it.
+            gmm_schedule=gmm_schedule or GmmFp8MoeSchedule(),
         )
     # Trace-time, once per token bucket: the evidence that the kernel serves
     # this shape, and in which mode (the kernel's name carries it too).
@@ -305,6 +315,10 @@ def _build_op(
     routed_scale: float = 1.0,
     shared_quantized: bool = True,
 ):
+    # The GMM MoE above the cap runs the grouped matmul schedule set at load,
+    # as the GMM custom op does; it is baked into the program, so it is part
+    # of the key.
+    gmm_schedule = gmm_fp8_moe_schedule()
     key = (
         id(mesh),
         n_ranks,
@@ -314,6 +328,7 @@ def _build_op(
         shared_gated,
         routed_scale,
         shared_quantized,
+        gmm_schedule,
     )
     op = _OPS.get(key)
     if op is not None:
@@ -325,6 +340,7 @@ def _build_op(
         topk=topk,
         expert_parallel=expert_parallel,
         max_tokens=max_tokens,
+        gmm_schedule=gmm_schedule,
         shared_gated=shared_gated,
         routed_scale=routed_scale,
     )
