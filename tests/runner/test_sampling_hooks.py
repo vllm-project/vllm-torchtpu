@@ -130,9 +130,9 @@ def test_capture_model_warms_verify_through_the_hook(monkeypatch):
 
 @pytest.mark.parametrize("armed", [False, True])
 def test_capture_model_warms_candidate_verify_for_other_drafters(monkeypatch, armed):
-    """A drafter outside the async path (ngram) warms the candidate verify
-    programs once load_model armed a candidate head, and nothing else of the
-    verify warm-up."""
+    """A drafter outside the async path (ngram) warms verify through
+    `_precompile_verify` when `rejection_sampler` is present, reaching
+    candidate verify once load_model armed a candidate head."""
     from unittest.mock import MagicMock
 
     from vllm_torchtpu.runner import candidate_sampling
@@ -146,13 +146,19 @@ def test_capture_model_warms_candidate_verify_for_other_drafters(monkeypatch, ar
     runner.lora_config = None
     runner.vllm_config = runner.device = runner.model = None
     runner.model_adapter = None
+    runner.model_hooks = _Skip(skip=True)
     runner._mtp_prefill_only = False
     runner._is_async_drafter = False
+    runner.rejection_sampler = object()
+    runner._greedy_head_owner = None
     runner._candidate_head = object() if armed else None
     runner._megakernel = None
     runner.num_tokens_paddings = [16, 32]
+    runner._precompile_verify.side_effect = lambda: TPUModelRunner._precompile_verify(
+        runner
+    )
     warmed = []
     monkeypatch.setattr(candidate_sampling, "precompile_verify", warmed.append)
     TPUModelRunner.capture_model(runner)
     assert warmed == ([runner] if armed else [])
-    runner._precompile_verify.assert_not_called()
+    runner._precompile_verify.assert_called_once_with()

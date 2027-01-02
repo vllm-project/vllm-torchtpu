@@ -268,12 +268,24 @@ def trim_scheduled_drafts(
             spec_tokens[req_id] = drafts[:num_admitted]
         else:
             del spec_tokens[req_id]
-    return dataclasses.replace(
+    replaced = dataclasses.replace(
         scheduler_output,
         num_scheduled_tokens=num_scheduled_tokens,
         scheduled_spec_decode_tokens=spec_tokens,
         total_num_scheduled_tokens=total,
     )
+    spec_flags = getattr(scheduler_output, "scheduled_spec_decode_flags", None)
+    if spec_flags is not None:
+        trimmed_flags = dict(spec_flags)
+        for req_id, num_admitted in admitted.items():
+            if req_id not in trimmed_flags:
+                continue
+            if num_admitted:
+                trimmed_flags[req_id] = trimmed_flags[req_id][:num_admitted]
+            else:
+                del trimmed_flags[req_id]
+        setattr(replaced, "scheduled_spec_decode_flags", trimmed_flags)  # noqa: B010
+    return replaced
 
 
 @dataclass

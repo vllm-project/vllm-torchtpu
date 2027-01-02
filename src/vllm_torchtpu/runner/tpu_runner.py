@@ -287,7 +287,7 @@ from vllm_torchtpu.spec_decode.utils import (
     fit_rows,
     handoff_seed_tokens,
 )
-from vllm_torchtpu.structured_decoding import StructuredDecodingManager
+from vllm_torchtpu.structured_decoding import StructuredDecodingManager, gaad
 from vllm_torchtpu.tpu_info import get_libtpu_version, get_tpu_library_path
 from vllm_torchtpu.tracing.annotation import TraceAnnotation
 from vllm_torchtpu.tracing.options import resolve_profile_dir_and_opts
@@ -885,6 +885,17 @@ def _chunk_mm_inputs(
 #      and execute_model trace identically.
 #   3. `_dummy_run` exercises every padding bucket so all shapes are AOT-
 #      compiled before the first real request.
+
+
+def _warm_draft_flags(
+    vllm_config: VllmConfig, device: torch.device, num_tokens: int
+) -> torch.Tensor | None:
+    """With GaaD every verify passes flags (a separate graph)."""
+    if not gaad.is_enabled(vllm_config):
+        return None
+    return torch.full((num_tokens,), gaad.DRAFT_FLAG_MODEL, dtype=torch.int32).to(
+        device
+    )
 
 
 class TPUModelRunner(GPUModelRunner):
@@ -1749,7 +1760,10 @@ class TPUModelRunner(GPUModelRunner):
             self.rejection_sampler = RejectionSampler(
                 self.speculative_config, self.device
             )
-            if self.speculative_config.method == "ngram":
+            if gaad.is_standalone(self.speculative_config):
+                # GaaD alone: the scheduler plans every draft from the grammar.
+                self.drafter = None
+            elif self.speculative_config.method == "ngram":
                 self.drafter = NgramProposer(self.vllm_config)
             elif self.speculative_config.method == "dflash":
                 draft_cfg = self.speculative_config.draft_model_config
@@ -1762,9 +1776,12 @@ class TPUModelRunner(GPUModelRunner):
                 # architecture; none registered builds the shared one.
                 self.drafter = build_draft_proposer(self, self.vllm_config)
             else:
+                method = (
+                    self.speculative_config.method
+                    or self.speculative_config.custom_method
+                )
                 raise NotImplementedError(
-                    "Unsupported speculative decoding method: "
-                    f"{self.speculative_config.method}"
+                    f"Unsupported speculative decoding method: {method}"
                 )
 
     def _patch_rope_in_graph(self, *models: torch.nn.Module | None) -> None:
@@ -4203,6 +4220,10 @@ class TPUModelRunner(GPUModelRunner):
                         defer_draft_token_ids=bool(
                             self.scheduler_config.async_scheduling
                         ),
+                        scheduled_spec_decode_flags=getattr(
+                            scheduler_output, "scheduled_spec_decode_flags", None
+                        ),
+                        start_index=start_index,
                     )
                 )
 
@@ -6400,6 +6421,7 @@ class TPUModelRunner(GPUModelRunner):
             target_argmax=target_argmax,
             apply_topk_topp=apply_topk_topp,
             draft_probs=draft_probs,
+            draft_flags=md.draft_flags,
         )
         for proc in processors:
             proc.finish(next_tokens)
@@ -9080,10 +9102,9 @@ class TPUModelRunner(GPUModelRunner):
         chunk ``processors``, so all reachable combinations must be pre-compiled
         here.
         """
-        if not (self._is_async_drafter):
+        if self.rejection_sampler is None or self._mtp_prefill_only:
             return
         assert self.speculative_config is not None
-        assert self.rejection_sampler is not None
         k = self.speculative_config.num_speculative_tokens
         pairs = _rotate_precompile_sweep(
             self._spec_verify_warm_pairs(), "rejection_sampler"
@@ -9123,6 +9144,9 @@ class TPUModelRunner(GPUModelRunner):
                 warm_accept_u = torch.zeros(num_tokens, dtype=torch.float32).to(
                     self.device
                 )
+                warm_draft_flags = _warm_draft_flags(
+                    self.vllm_config, self.device, num_tokens
+                )
                 # --- greedy verify path (do_sampling=False) ---
                 bonus_token_ids, out = spec_verify_argmax.warmup_greedy_verify_argmax(
                     self,
@@ -9135,6 +9159,7 @@ class TPUModelRunner(GPUModelRunner):
                     group_indices,
                     k,
                     warm_accept_u,
+                    warm_draft_flags=warm_draft_flags,
                 )
                 synchronize_tensors(out if out is not None else bonus_token_ids)
                 # --- non-greedy & dense greedy fallback prelude ---
@@ -9155,6 +9180,7 @@ class TPUModelRunner(GPUModelRunner):
                         group_indices,
                         k,
                         warm_accept_u,
+                        warm_draft_flags=warm_draft_flags,
                     )
                 )
                 warm_temps = torch.zeros(
@@ -9204,6 +9230,7 @@ class TPUModelRunner(GPUModelRunner):
                         topk_candidates=topk_candidates,
                         apply_topk_topp=apply_topk_topp,
                         draft_probs=draft_probs,
+                        draft_flags=warm_draft_flags,
                     )
                     synchronize_tensors(out)
                 logger.info(
@@ -9263,6 +9290,9 @@ class TPUModelRunner(GPUModelRunner):
                     draft_lengths=zeros(num_reqs, torch.int32),
                     bonus_logits_indices=zeros(num_reqs, torch.int32),
                     warm_accept_u=zeros(num_tokens, torch.float32),
+                    warm_draft_flags=_warm_draft_flags(
+                        self.vllm_config, self.device, num_tokens
+                    ),
                 )
                 logger.info(
                     "  -- padded_logits_length: %d, num_seqs: %d",
@@ -9280,6 +9310,7 @@ class TPUModelRunner(GPUModelRunner):
         draft_lengths: torch.Tensor,
         bonus_logits_indices: torch.Tensor,
         warm_accept_u: torch.Tensor,
+        warm_draft_flags: torch.Tensor | None = None,
     ) -> None:
         """The greedy verify path on greedy tokens (TPU_GREEDY_TOP_TOKENS)."""
         assert self.rejection_sampler is not None
@@ -9298,6 +9329,7 @@ class TPUModelRunner(GPUModelRunner):
             group_indices=group_indices,
             max_draft_tokens=self.speculative_config.num_speculative_tokens,
             warm_accept_u=warm_accept_u,
+            warm_draft_flags=warm_draft_flags,
         )
         synchronize_tensors(out)
 
@@ -9529,10 +9561,10 @@ class TPUModelRunner(GPUModelRunner):
                 self._warmup_spec_decode()
                 if self._adaptive_verification is not None:
                     spec_warmup.init_adaptive_verification(self)
-            elif self._candidate_head is not None:
-                # A drafter outside the async path (ngram) verifies non-greedy
-                # steps on the candidate programs as well.
-                candidate_sampling.precompile_verify(self)
+            else:
+                if self.rejection_sampler is not None:
+                    self._precompile_verify()
+                    self._precompile_spec_logprobs()
             if not model_precompiled:
                 with self._precompile_timed("model hooks"):
                     model_hooks(self).precompile(self)

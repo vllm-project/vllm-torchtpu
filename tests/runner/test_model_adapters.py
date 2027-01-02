@@ -585,6 +585,7 @@ def test_capture_model_precompiles_the_adapter_inputs(monkeypatch):
     runner.vllm_config = runner.device = runner.model = None
     runner._mtp_prefill_only = False
     runner._is_async_drafter = False
+    runner.rejection_sampler = None
     runner._megakernel = None
     runner.num_tokens_paddings = [16, 32]
     runner.num_reqs_max_model_len, runner.num_reqs_most_model_len = 4, None

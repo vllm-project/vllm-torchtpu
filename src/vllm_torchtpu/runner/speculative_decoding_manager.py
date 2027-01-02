@@ -13,6 +13,7 @@
 # limitations under the License.
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
@@ -23,6 +24,7 @@ from vllm.v1.outputs import DraftTokenIds
 from vllm_torchtpu.layers.core.attention_metadata import stage_h2d_upload
 from vllm_torchtpu.runner.vllm_v1.spec_decode.ngram_proposer import NgramProposer
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
+from vllm_torchtpu.structured_decoding import gaad
 
 if TYPE_CHECKING:
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
@@ -60,6 +62,10 @@ class SpecDecodeMetadata:
     # scheduling execute_model re-sources the drafts from the device and
     # uploads this only for a chunk with nothing substituted.
     deferred_draft_token_ids_cpu: np.ndarray | None = None
+    # [padded_logits_length] GaaD draft flags (DRAFT_FLAG_EMPTY,
+    # DRAFT_FLAG_MODEL, DRAFT_FLAG_GRAMMAR from gaad.py), laid out like
+    # draft_token_ids; None without GaaD.
+    draft_flags: torch.Tensor | None = None
 
     def upload_deferred_draft_token_ids(self, runner: TPUModelRunner) -> torch.Tensor:
         assert self.deferred_draft_token_ids_cpu is not None
@@ -84,10 +90,11 @@ class SpeculativeDecodingManager:
             tuple[list[torch.Tensor], list[int], torch.Event | None, list[str]] | None
         ) = None
         self.spec_token_ids: dict[str, list[int]] = {}
-        # Content-keyed cache for get_spec_decode_metadata: 7 of its 8 device
-        # tensors are pure functions of (num_draft_tokens,
+        # Content-keyed cache for get_spec_decode_metadata: the 6 index and
+        # shape device tensors are pure functions of (num_draft_tokens,
         # cu_num_scheduled_tokens, padded_num_reqs), which repeat every decode
-        # step at steady state. Only draft_token_ids carries per-step values.
+        # step at steady state. Only draft_token_ids and draft_flags carry
+        # per-step values and are rebuilt on every hit.
         self._meta_cache_key: tuple | None = None
         self._meta_cache: SpecDecodeMetadata | None = None
         # (logits_indices, target_logits_indices, padded_logits_length) from
@@ -276,12 +283,47 @@ class SpeculativeDecodingManager:
                 f"'{self.runner.speculative_config.method}' is not supported."
             )
 
+    def _flat_draft_flags(
+        self,
+        num_draft_tokens: np.ndarray,
+        scheduled_spec_decode_flags: Mapping[str, Sequence[int]] | None,
+        start_index: int,
+    ) -> np.ndarray:
+        """Each draft's GaaD flag, in draft order; MODEL where none is given."""
+        flags_by_req = scheduled_spec_decode_flags or {}
+        flat = np.full(int(num_draft_tokens.sum()), gaad.DRAFT_FLAG_MODEL, np.int32)
+        num_reqs = num_draft_tokens.shape[0]
+        req_ids = self.runner.input_batch.req_ids[start_index : start_index + num_reqs]
+        offset = 0
+        for req_id, n in zip(req_ids, num_draft_tokens):
+            n = int(n)
+            flags = flags_by_req.get(req_id) if req_id is not None else None
+            if flags is not None:
+                row = flags[:n]
+                flat[offset : offset + len(row)] = row
+            offset += n
+        return flat
+
+    def _build_draft_flags_tensor(
+        self, flat_flags: np.ndarray, padded_logits_length: int
+    ) -> torch.Tensor:
+        """Lays out each draft's flag like the drafts and stages H2D upload.
+
+        With GaaD every verify step passes flags, a request without them
+        having only MODEL drafts, so the rejection samplers keep one graph.
+        """
+        padded_draft_flags = np.zeros(padded_logits_length, dtype=np.int32)
+        padded_draft_flags[: flat_flags.shape[0]] = flat_flags
+        return stage_h2d_upload(self.runner, torch.from_numpy(padded_draft_flags))
+
     def get_spec_decode_metadata(
         self,
         num_draft_tokens: np.ndarray,
         cu_num_scheduled_tokens: np.ndarray,
         padded_num_reqs: int,
         defer_draft_token_ids: bool = False,
+        scheduled_spec_decode_flags: Mapping[str, Sequence[int]] | None = None,
+        start_index: int = 0,
     ) -> SpecDecodeMetadata:
         """Calculates indices for speculative decoding forward pass and
         rejection sampling.
@@ -298,6 +340,13 @@ class SpeculativeDecodingManager:
           A SpecDecodeMetadata object containing the necessary indices for
           speculative decoding.
         """
+        flat_flags = (
+            self._flat_draft_flags(
+                num_draft_tokens, scheduled_spec_decode_flags, start_index
+            )
+            if gaad.is_enabled(self.runner.vllm_config)
+            else None
+        )
         cache_key = (
             num_draft_tokens.tobytes(),
             cu_num_scheduled_tokens.tobytes(),
@@ -315,6 +364,11 @@ class SpeculativeDecodingManager:
             draft_token_ids = all_token_ids[logits_indices[target_logits_indices + 1]]
             padded_draft_token_ids = np.zeros(padded_logits_length, dtype=np.int32)
             padded_draft_token_ids[: draft_token_ids.shape[0]] = draft_token_ids
+            draft_flags_tensor = (
+                self._build_draft_flags_tensor(flat_flags, padded_logits_length)
+                if flat_flags is not None
+                else None
+            )
             return SpecDecodeMetadata(
                 draft_token_ids=(
                     None
@@ -333,6 +387,7 @@ class SpeculativeDecodingManager:
                 deferred_draft_token_ids_cpu=(
                     padded_draft_token_ids if defer_draft_token_ids else None
                 ),
+                draft_flags=draft_flags_tensor,
             )
 
         # [num_reqs]
@@ -428,6 +483,11 @@ class SpeculativeDecodingManager:
         def upload(host: np.ndarray) -> torch.Tensor:
             return stage_h2d_upload(self.runner, torch.from_numpy(host))
 
+        draft_flags_tensor = (
+            self._build_draft_flags_tensor(flat_flags, padded_logits_length)
+            if flat_flags is not None
+            else None
+        )
         metadata = SpecDecodeMetadata(
             draft_token_ids=(
                 None if defer_draft_token_ids else upload(padded_draft_token_ids)
@@ -442,6 +502,7 @@ class SpeculativeDecodingManager:
             deferred_draft_token_ids_cpu=(
                 padded_draft_token_ids if defer_draft_token_ids else None
             ),
+            draft_flags=draft_flags_tensor,
         )
         # draft_lengths_cpu aliases the caller's array; copy so a later caller
         # mutation can't diverge the cache from its key.
