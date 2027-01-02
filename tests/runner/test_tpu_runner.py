@@ -6316,7 +6316,7 @@ def _glue_runner(
         min(runner.max_num_reqs * (1 + K), num_tokens_paddings[-1]),
     )
     runner.structured_decoding_manager = SimpleNamespace(
-        target_grammar_bitmask_cpu=torch.zeros((max_target_rows, 1))
+        max_target_rows=max_target_rows
     )
     for name in (
         "_chunk_request_capacities",

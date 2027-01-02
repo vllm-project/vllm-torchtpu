@@ -429,10 +429,12 @@ def _staged_walk_products_compiled(
 # 1 target walk + up to (K + 1) draft walks (+ 1 optional DP dummy walk) ~= 8
 # walks (16 buffers). When `SamplingParams.logprob_token_ids` is active,
 # `token_id_logprobs.stage_chunk_inputs` registers 2-3 more buffers per chunk
-# (`target_ids`, `valid_mask`, and optional `use_custom`), up to ~19 buffers
-# per step. Because draft walks run after the step's input-staging fence is
+# (`target_ids`, `valid_mask`, and optional `use_custom`), and structured
+# decoding (`StructuredDecodingManager`) registers 2-4 more per chunk (bonus
+# and optional target require/bitmask pairs), up to ~23 buffers per step.
+# Because sampling and draft walks run after the step's input-staging fence is
 # recorded, two consecutive decode steps can hold buffers in flight or in the
-# free list at once (~38 buffers); 64 still provides comfortable headroom.
+# free list at once (~46 buffers); 64 still provides headroom.
 #
 # TODO: Extract this non-blocking H2D host-buffer staging, fence-lifetime
 # tracking, and recycling pool into a dedicated standalone class/module in a
@@ -445,7 +447,12 @@ def _noop_release() -> None:
     pass
 
 
-def stage_h2d_upload(runner: Any, host: torch.Tensor) -> torch.Tensor:
+def stage_h2d_upload(
+    runner: Any,
+    host: torch.Tensor,
+    *,
+    shape: tuple[int, ...] | None = None,
+) -> torch.Tensor:
     """`host.to(runner.device, non_blocking=True)`, keeping `host` alive until
     the runner's next input-staging fence has been synchronized.
 
@@ -457,8 +464,12 @@ def stage_h2d_upload(runner: Any, host: torch.Tensor) -> torch.Tensor:
     once that fence has been waited on. Only buffers registered on `runner`
     by `zeros_h2d_source` are recycled into `_free_h2d_sources`; one-off
     tensors use a no-op callback and are dropped after synchronization.
+
+    `shape` uploads the CPU view `host.view(shape)` to avoid an eager device
+    view while retaining and recycling `host`.
     """
     assert host.is_contiguous()
+    upload = host if shape is None else host.view(shape)
     recycle = id(host) in runner._registered_h2d_sources
     if recycle:
         key = (host.numel(), host.dtype)
@@ -472,7 +483,7 @@ def stage_h2d_upload(runner: Any, host: torch.Tensor) -> torch.Tensor:
     else:
         release_cb = _noop_release
     runner._unfenced_h2d_sources.append((host, release_cb))
-    return host.to(runner.device, non_blocking=True)
+    return upload.to(runner.device, non_blocking=True)
 
 
 def retain_h2d_source(runner: Any, host: torch.Tensor) -> None:

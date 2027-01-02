@@ -59,11 +59,8 @@ def _runner(seen, speculative=False):
 
     manager = SimpleNamespace(
         structured_decode_arange=torch.arange(32, dtype=torch.int32),
-        require_structured_out_cpu=torch.ones(PADDINGS[-1], 1, dtype=torch.bool),
-        grammar_bitmask_cpu=torch.zeros(PADDINGS[-1], 1, dtype=torch.int32),
-        target_grammar_bitmask_cpu=torch.zeros(
-            VERIFY_PADDINGS[-1], 1, dtype=torch.int32
-        ),
+        num_words=1,
+        max_target_rows=VERIFY_PADDINGS[-1],
         structured_decode=lambda *args: args[2],
     )
     runner = SimpleNamespace(
@@ -186,6 +183,64 @@ def test_thinking_budget_verify_logits_sweep_rotation(monkeypatch, rank):
         + PADDINGS[:req_start]
         + [n for n in rot_ver if n != max_reqs]
     )
+
+
+def test_structured_decoding_precompile_builds_zero_mask_inputs(monkeypatch):
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
+    monkeypatch.delenv(FLAG, raising=False)
+    expected_rows = PADDINGS + VERIFY_PADDINGS
+
+    seen: list[int] = []
+    runner = _runner(seen, speculative=True)
+    runner.structured_decoding_manager.num_words = 2
+    calls: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
+
+    def record(require, bitmask, logits, arange):
+        calls.append((require, bitmask, logits, arange))
+        return logits
+
+    runner.structured_decoding_manager.structured_decode = record
+    with torch.compiler.set_stance("force_eager"):
+        TPUModelRunner._precompile_structured_decoding(runner)
+
+    assert seen == expected_rows
+    assert len(calls) == len(expected_rows)
+    for n, (require, bitmask, logits, arange) in zip(expected_rows, calls, strict=True):
+        assert require.shape == (n, 1)
+        assert require.dtype == torch.bool
+        assert require.device == runner.device
+        assert not require.any()
+        assert bitmask.shape == (n, 2)
+        assert bitmask.dtype == torch.int32
+        assert bitmask.device == runner.device
+        assert torch.equal(
+            bitmask, torch.zeros((n, 2), dtype=torch.int32, device=runner.device)
+        )
+        assert logits.shape == (n, 4)
+        assert arange is runner.structured_decoding_manager.structured_decode_arange
+
+    # Also prove device=self.device is forwarded in both loops (not defaulting to cpu).
+    meta_calls: list[tuple[torch.Tensor, torch.Tensor]] = []
+    meta_runner = _runner([], speculative=True)
+    meta_runner.device = torch.device("meta")
+    meta_runner.structured_decoding_manager.num_words = 2
+    meta_runner.structured_decoding_manager.structured_decode = (
+        lambda require, bitmask, logits, _arange: (
+            meta_calls.append((require, bitmask)),
+            logits,
+        )[1]
+    )
+    with torch.compiler.set_stance("force_eager"):
+        TPUModelRunner._precompile_structured_decoding(meta_runner)
+
+    assert len(meta_calls) == len(expected_rows)
+    for n, (require, bitmask) in zip(expected_rows, meta_calls, strict=True):
+        assert require.shape == (n, 1)
+        assert require.dtype == torch.bool
+        assert require.device == torch.device("meta")
+        assert bitmask.shape == (n, 2)
+        assert bitmask.dtype == torch.int32
+        assert bitmask.device == torch.device("meta")
 
 
 def _trace(fn, *args, **kwargs):
