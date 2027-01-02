@@ -46,15 +46,21 @@ Four variants take less time, with the same adds in the same order:
 The barrier semaphore gets one signal from each rank the call writes to (its
 butterfly partners; for the pair form the pair and the same core on every other
 chip, also for the pair scatter-gather form; every rank for the direct form)
-and from this rank at entry, and is waited for all of them before the first
-remote copy, so every peer's receive buffers are live. Every rank takes the
-same form, so it signals the ranks that wait for it. A rank can only signal its
-next call's entry after it received this rank's data of the current one, which
-this rank sends after its own wait, so signals never cross calls. The same
-holds against the other kernels on collective id 0 in one program (the barrier
-semaphore is the id's): the result depends on every rank, so once a rank has
-it, every rank has passed this call's barrier. Every copy is waited before
-exit, so every semaphore ends at 0."""
+and from this rank, all sent at entry, so every peer's receive buffers are live
+before it is written to. The pair forms wait for the chip pair's signals just
+before the pair round and for the other chips' just before the cross-chip
+round, so the cross-chip signals travel during the pair round; the other
+forms wait for all signals before their first remote copy. A wait compares
+the whole semaphore, so a round's signals weigh more than all later rounds'
+together (`barrier_weights`). Every rank takes the same form, and the relation
+is symmetric, so a rank signals each peer with the weight of the round that
+peer waits for it in. A rank can only signal its next call's entry after it
+received this rank's data of the current one, which this rank sends after its
+last wait, so signals never cross calls. The same holds against the other
+kernels on collective id 0 in one program (the barrier semaphore is the id's):
+every rank's result depends on what this rank sends after its last wait, so
+once a rank has it, this rank has passed this call's barrier. Every copy is
+waited before exit, so every semaphore ends at 0."""
 
 import functools
 
@@ -147,6 +153,19 @@ def _direct(n: int, m: int, w: int) -> bool:
     return n == 4 and m * w * 2 <= DIRECT_MAX_BYTES
 
 
+def barrier_weights(counts: list[int]) -> list[int]:
+    """The barrier signal weight of each round of a call whose round k first
+    writes to counts[k] ranks: each round's weight exceeds what every later
+    round's signals add up to, so the semaphore reaches a round's
+    count x weight only once all of that round's signals are in."""
+    weights = [0] * len(counts)
+    later = 0
+    for k in reversed(range(len(counts))):
+        weights[k] = later + 1
+        later += counts[k] * weights[k]
+    return weights
+
+
 def _remote(src, dst, send_sem, recv_sem, peer):
     copy = pltpu.make_async_remote_copy(
         src, dst, send_sem, recv_sem, device_id=(peer,), device_id_type=_MESH
@@ -189,7 +208,7 @@ def _tree_sum(parts: list):
     return parts[0]
 
 
-def _scatter_gather(src, res, w, recv, part, send_sem, recv_sem, me, n):
+def _scatter_gather(src, res, w, recv, part, send_sem, recv_sem, me, n, ready):
     """src [m, w] -> res, n = 8: the pair form with the cross-chip round as a
     reduce-scatter and an all-gather over the same core of every chip. Core c
     of a chip owns half c; rank (chip j, core c) owns quarter j of half c.
@@ -206,6 +225,7 @@ def _scatter_gather(src, res, w, recv, part, send_sem, recv_sem, me, n):
     other = pl.ds(pl.multiple_of((1 - core) * hw, hw), hw)
     # The pair's half, then this core's half of the chip sum.
     got_pair = recv.at[0, :, pl.ds(0, hw)]
+    ready(0)
     sends = [_remote(src.at[:, other], got_pair, send_sem.at[0], recv_sem.at[0], pair)]
     _wait_recv(got_pair, recv_sem.at[0])
     acc = part.at[0, :, pl.ds(0, hw)]
@@ -213,6 +233,7 @@ def _scatter_gather(src, res, w, recv, part, send_sem, recv_sem, me, n):
     # Slot j of recv[1] holds chip j's sum of the quarter this rank owns.
     slots = recv.at[1, :, pl.ds(0, hw)]
     mine_q = pl.ds(pl.multiple_of(chip * q, q), q)
+    ready(1)
     for j, peer in enumerate(same_core):
         sends.append(
             _remote(
@@ -252,7 +273,7 @@ def _pair_cross_peers(me, n: int) -> list:
     return [lax.bitwise_xor(me, 2 * k) for k in range(1, n // 2)]
 
 
-def _pair_exchange(src, res, w, recv, part, send_sem, recv_sem, me, n):
+def _pair_exchange(src, res, w, recv, part, send_sem, recv_sem, me, n, ready):
     """src [m, w] -> res, n = 4 or 8: pair reduce-scatter, one exchange of
     this core's half of the pair's sum with the same core on every other
     chip, pair all-gather. Core c of a chip owns half c. The cross-chip sums
@@ -266,6 +287,7 @@ def _pair_exchange(src, res, w, recv, part, send_sem, recv_sem, me, n):
     mine = pl.ds(pl.multiple_of(core * hw, hw), hw)
     other = pl.ds(pl.multiple_of((1 - core) * hw, hw), hw)
     got_pair = recv.at[0, :, half]
+    ready(0)
     sends = [_remote(src.at[:, other], got_pair, send_sem.at[0], recv_sem.at[0], pair)]
     _wait_recv(got_pair, recv_sem.at[0])
     acc = part.at[0, :, half]
@@ -274,6 +296,7 @@ def _pair_exchange(src, res, w, recv, part, send_sem, recv_sem, me, n):
     # rank me ^ 2k, which writes it into the same slot here as this rank does
     # there (the relation is symmetric).
     slots = [recv.at[1 + k // 2, :, pl.ds((k % 2) * hw, hw)] for k in range(len(cross))]
+    ready(1)
     for k, peer in enumerate(cross, start=1):
         sends.append(_remote(acc, slots[k - 1], send_sem.at[k], recv_sem.at[k], peer))
     for k in range(1, len(cross) + 1):
@@ -349,36 +372,47 @@ def _kernel(
     barrier = pltpu.get_barrier_semaphore()
 
     def enter(w):
-        """Signal the ranks a call of width w writes to; returns its count."""
+        """Signal the ranks a call of width w writes to, weighted by the round
+        that first writes to them; returns each round's wait."""
         if direct and _direct(n, m, w):
-            peers = [jnp.int32(d) for d in range(n)]
+            rounds = [[jnp.int32(d) for d in range(n)]]
         elif _scatter(n, m, w, lanes) or _pairs(n, m, w, lanes):
-            peers = [me, lax.bitwise_xor(me, 1), *_pair_cross_peers(me, n)]
+            rounds = [[me, lax.bitwise_xor(me, 1)], _pair_cross_peers(me, n)]
         else:
-            peers = [me, *partners]
-        for d in peers:
-            pl.semaphore_signal(barrier, inc=1, device_id=(d,), device_id_type=_MESH)
-        return len(peers)
+            rounds = [[me, *partners]]
+        weights = barrier_weights([len(peers) for peers in rounds])
+        for peers, weight in zip(rounds, weights):
+            for d in peers:
+                pl.semaphore_signal(
+                    barrier, inc=weight, device_id=(d,), device_id_type=_MESH
+                )
+        return [len(peers) * weight for peers, weight in zip(rounds, weights)]
 
-    def reduce(src, res, w, signals):
-        pl.semaphore_wait(barrier, signals)
+    def reduce(src, res, w, waits):
+        def ready(k):
+            """Wait for the signals of round k's peers; the later rounds'
+            signals land meanwhile (`barrier_weights`)."""
+            pl.semaphore_wait(barrier, waits[k])
+
         if direct and _direct(n, m, w):
+            ready(0)
             _direct_exchange(src, res, w, slots, send_sem, recv_sem, me, n)
         elif _scatter(n, m, w, lanes):
-            _scatter_gather(src, res, w, recv, part, send_sem, recv_sem, me, n)
+            _scatter_gather(src, res, w, recv, part, send_sem, recv_sem, me, n, ready)
         elif _pairs(n, m, w, lanes):
-            _pair_exchange(src, res, w, recv, part, send_sem, recv_sem, me, n)
+            _pair_exchange(src, res, w, recv, part, send_sem, recv_sem, me, n, ready)
         else:
+            ready(0)
             _butterfly(src, res, w, recv, part, send_sem, recv_sem, partners)
 
     def folded(b):
         # Row r's column block j (width w) travels as row j * b + r.
         w = h * b // m
-        signals = enter(w)
+        waits = enter(w)
         slab, res = stage.at[0, :, pl.ds(0, w)], stage.at[1, :, pl.ds(0, w)]
         for j in range(m // b):
             slab[j * b : (j + 1) * b, :] = x_ref[:b, j * w : (j + 1) * w]
-        reduce(slab, res, w, signals)
+        reduce(slab, res, w, waits)
         out_ref[...] = jnp.zeros(out_ref.shape, out_ref.dtype)
         for j in range(m // b):
             out_ref[:b, j * w : (j + 1) * w] = res[j * b : (j + 1) * b, :]

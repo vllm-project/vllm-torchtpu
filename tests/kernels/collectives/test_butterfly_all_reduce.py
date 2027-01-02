@@ -194,6 +194,18 @@ def test_live_row_buckets(m, h, live, rows):
     assert bf.bucket_rows(m, h, LANES, live) == rows
 
 
+def test_barrier_weights_separate_the_rounds():
+    # the pair forms at 8 ranks: self and the chip pair, then 3 other chips
+    assert bf.barrier_weights([2, 3]) == [4, 1]
+    for counts in ([2, 3], [2, 1], [2, 1, 1], [5]):
+        weights = bf.barrier_weights(counts)
+        for k, (count, weight) in enumerate(zip(counts, weights)):
+            later = sum(c * w for c, w in zip(counts[k + 1 :], weights[k + 1 :]))
+            # one signal short of the round is below its wait, whatever
+            # later rounds have sent
+            assert (count - 1) * weight + later < count * weight
+
+
 def test_reference_rounds_each_step():
     # 1 + 2^-8 is not a bf16; the butterfly rounds the pair sum before the
     # cross-chip add, which a single f32 sum would not.
