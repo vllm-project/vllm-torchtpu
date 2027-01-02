@@ -633,6 +633,7 @@ def calculate_block_sizes(
         "skip_empty_mixed",
         "cp_group_size",
         "attention_scope",
+        "vpu_diet",
         "return_lse",
         "mask_invalid_v",
         "return_raw_output",
@@ -679,6 +680,7 @@ def ragged_paged_attention(
     cp_group_size: int | None = None,
     cp_rank: jax.Array | None = None,
     attention_scope: configs.AttentionScope = configs.AttentionScope.FULL,
+    vpu_diet: bool = True,
     return_lse: bool = False,
     mask_invalid_v: bool | None = None,
     prepared_inputs: tuple[jax.Array, jax.Array] | None = None,
@@ -758,6 +760,10 @@ def ragged_paged_attention(
         attention_scope: Which KV positions to attend to. FULL attends all
             positions, CACHE_ONLY skips new tokens, NEW_TOKENS_ONLY skips cached
             tokens. Defaults to FULL.
+        vpu_diet: Fold the score scale into q where that is exact, and skip
+            the QK mask on MIXED blocks it would keep whole
+            (`configs.ServingConfigs.vpu_diet`). Both keep the bits of the
+            plain path, which False runs. Defaults to True.
         return_lse: If True, return log-sum-exp (lse) values along with the
             output. Defaults to False.
         mask_invalid_v: If True, zero out invalid V token slices before the pv
@@ -876,6 +882,7 @@ def ragged_paged_attention(
         decode_query_size=decode_query_size,
         cp_group_size=cp_group_size,
         attention_scope=attention_scope,
+        vpu_diet=vpu_diet,
         return_lse=return_lse,
         skip_kv_update=skip_kv_update,
         mask_invalid_v=mask_invalid_v,
