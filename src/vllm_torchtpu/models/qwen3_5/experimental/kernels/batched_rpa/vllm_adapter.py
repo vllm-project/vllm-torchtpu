@@ -12,19 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Entry points of the batched RPA kernel copy for the attention adapter
-(layers/adapter/attention.py), which calls them through the shared feature
-`batched_rpa_kernel_module`:
+(layers/adapter/attention.py) and the MTP proposer (spec_decode/eagle3.py),
+which call them through the shared feature `batched_rpa_kernel_module`:
 
 - `kernel_options(vllm_config)`: the flags of the batched RPA entry that the
   decode switches of `vllm_config` turn on, read when each attention layer is
   built;
 - `build_rpa_func(decode_query_size, kv_run_pages=..., **flags)`: the kernel
   call that the batched RPA entry (`_pallas_rpa_kernel_batched`) runs for a
-  layer's flags and KV page runs.
+  layer's flags and KV page runs;
+- `mark_draft_layers(vllm_config, impls)`: adds the kernel option
+  one_query_steps to the verify-window impls among `impls`, the draft's
+  attention impls built with this copy (path draft_one_query).
 """
 
 import functools
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING
 
 import jax
@@ -35,6 +38,8 @@ from vllm_torchtpu.models.qwen3_5.experimental.kernels.batched_rpa import wrappe
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+
+    from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackendImpl
 
 # The copy's batched RPA kernel, looked up when a kernel call is built.
 ragged_paged_attention_batched = wrapper.ragged_paged_attention
@@ -150,3 +155,35 @@ def kernel_options(vllm_config: "VllmConfig") -> tuple[str, ...]:
         "static_full_block_copies": switches.path("full_block_copies"),
     }
     return tuple(name for name, on in flags.items() if on)
+
+
+def mark_draft_layers(
+    vllm_config: "VllmConfig", impls: Iterable["PallasAttentionBackendImpl"]
+) -> None:
+    """Give the verify-window impls among `impls` (the draft's attention impls
+    built with this copy) the one-query kernel when `vllm_config` turns on the
+    path draft_one_query."""
+    if decode_switches.get(vllm_config).path("draft_one_query"):
+        _mark_one_query_draft_layers(impls)
+
+
+def _mark_one_query_draft_layers(impls: Iterable["PallasAttentionBackendImpl"]) -> None:
+    """Give the draft's verify-window attention layers the one-query kernel.
+
+    Draft steps after the first carry one query per request; these layers
+    then pick the one-query decode kernel on device (`_with_one_query_steps`)
+    through the kernel option one_query_steps (`add_batched_rpa_options`);
+    the attention adapter logs the option where a kernel takes it.
+    """
+    from vllm_torchtpu.layers.adapter.attention import (
+        PallasBatchedRPAAttentionBackendImpl,
+    )
+
+    for impl in impls:
+        # RPA v3 impls carry this copy as their module too, but their kernel
+        # entry takes no kernel options.
+        if (
+            isinstance(impl, PallasBatchedRPAAttentionBackendImpl)
+            and impl.decode_query_size > 1
+        ):
+            impl.add_batched_rpa_options("one_query_steps")

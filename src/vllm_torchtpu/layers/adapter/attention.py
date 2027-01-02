@@ -702,8 +702,9 @@ def batched_rpa_kernel_module(name: str | None = None) -> ModuleType | None:
     shared feature `batched_rpa_kernel_module`, `model_features.SharedFeatures`),
     or None for kernels/experimental/batched_rpa, which the batched RPA entry
     calls directly. A model directory's module is imported only then; it
-    provides `kernel_options(vllm_config)` and
-    `build_rpa_func(decode_query_size, kv_run_pages=..., **flags)`."""
+    provides `kernel_options(vllm_config)`,
+    `build_rpa_func(decode_query_size, kv_run_pages=..., **flags)` and
+    `mark_draft_layers(vllm_config, impls)`."""
     if name is None:
         name = model_features.current().batched_rpa_kernel_module
     if name == SHARED_BATCHED_RPA_PACKAGE:
@@ -1055,8 +1056,8 @@ class PallasAttentionBackendImpl(AttentionImpl):
     decode_query_size: int = 1
     # The batched RPA kernel module this layer's kernel is built with (shared
     # feature `batched_rpa_kernel_module`) and the flags of the batched RPA
-    # entry that module turns on (its `kernel_options`); both set in __init__
-    # from one read, so the kernel never reads the feature while tracing.
+    # entry it turns on (`kernel_options`, `add_batched_rpa_options`); set
+    # before the kernel is built, so it never reads the feature while tracing.
     _batched_rpa_module: str = SHARED_BATCHED_RPA_PACKAGE
     _batched_rpa_options: tuple[str, ...] = ()
     _turboquant_preset: str | None = None
@@ -1242,6 +1243,26 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 "batched_rpa_kv_page_runs needs " + "; ".join(missing)
             )
         self.kv_run_pages = runs
+
+    def add_batched_rpa_options(self, *names: str) -> None:
+        """Add `names` to the flags of the batched RPA entry this layer's
+        kernel is built with (`_batched_rpa_options`, part of the kernel's
+        keys), for the model directory's batched RPA kernel module that built
+        the layer (its `mark_draft_layers`). Refuses a layer of the shared
+        kernel package, which takes no flags, and a layer whose kernel is
+        already built."""
+        if self._batched_rpa_module == SHARED_BATCHED_RPA_PACKAGE:
+            raise ValueError(
+                f"batched RPA options {names} need a model directory's batched "
+                "RPA kernel module (shared feature batched_rpa_kernel_module)"
+            )
+        if self.rpa_kernel is not None or self._kernel_config_cache:
+            raise RuntimeError(
+                f"batched RPA options {names} must be added before the "
+                "layer's kernel is built"
+            )
+        added = dict.fromkeys(n for n in names if n not in self._batched_rpa_options)
+        self._batched_rpa_options = (*self._batched_rpa_options, *added)
 
     @classmethod
     def _allocate_kernel_instance_id(cls) -> int:
