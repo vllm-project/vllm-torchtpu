@@ -49,7 +49,6 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 import torch
 from jax.experimental.pallas import tpu as pltpu
 from vllm.config import get_current_vllm_config_or_none
-from vllm.distributed.communication_op import tensor_model_parallel_all_reduce
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import FusedMoEMethodBase, RoutedExperts
 from vllm.model_executor.layers.linear import (
@@ -1204,7 +1203,6 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             prebuild_fused_moe_ep,
             register_folded_w2_scale_buffer,
             register_score_bias_buffer,
-            set_fused_moe_ep_min_tokens,
         )
 
         _ep_op = prebuild_fused_moe_ep(
@@ -1228,7 +1226,6 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             # sufficient on its own; it has to exist.
             register_score_bias_buffer(layer)
             register_folded_w2_scale_buffer(layer)
-            set_fused_moe_ep_min_tokens(self, layer)
         from vllm_torchtpu.layers.adapter.routing_moe import (
             ROUTING_MOE_OP_ATTR,
             prebuild_routing_moe,
@@ -1288,10 +1285,9 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             fused_moe_ep,
             fused_moe_ep_supported,
             score_bias_operand,
-            should_use_fused_moe_ep,
         )
 
-        if should_use_fused_moe_ep(self, x.shape[0]):
+        if fused_moe_ep_supported(self):
             return fused_moe_ep(
                 self,
                 x,
@@ -1340,11 +1336,8 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         )
 
         # Either reason to take the collectives from vLLM leaves the routing
-        # tensors local here, still holding this rank's own tokens. If
-        # fused_moe_ep is armed (so supports_internal_mk stripped vLLM's
-        # collectives) but gated off for this token bucket, the fallback path
-        # still owns the collectives.
-        owns_collectives = moe_owns_collectives() or fused_moe_ep_supported(self)
+        # tensors local here, still holding this rank's own tokens.
+        owns_collectives = moe_owns_collectives()
 
         if envs.TPU_MOE_SKIP_PADDED_TOKENS:
             topk_ids, topk_weights = token_padding.zero_routing_weights_for_padding(
@@ -1372,22 +1365,10 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             "activation": activation_str,
         }
         if owns_collectives:
-            output = pipelined_fused_moe_gmm(
+            return pipelined_fused_moe_gmm(
                 **kwargs,
                 is_sequence_parallel=layer.moe_config.is_sequence_parallel,
             )
-            # When fused_moe_ep is armed, VllmMoERunner._fused_output_is_reduced
-            # returns True (unless skip_final_all_reduce is set), suppressing
-            # upstream MoERunner's final TP all-reduce. Under non-SP TP > 1,
-            # pipelined_fused_moe_gmm only reduces across DP, so we must reduce
-            # across TP here when fused_moe_ep is gated off for small buckets.
-            if (
-                fused_moe_ep_supported(self)
-                and not layer.moe_config.is_sequence_parallel
-                and not getattr(layer.moe_config, "skip_final_all_reduce", False)
-            ):
-                output = tensor_model_parallel_all_reduce(output)
-            return output
 
         return fused_moe_gmm(**kwargs)
 

@@ -29,12 +29,8 @@ router's full 512-wide sort, both routed-row argsorts, the SparseCore permute,
 both grouped matmuls, the combine, and both collectives.
 
 ``MOE_FUSED_EP_KERNEL_MIN_TOKENS`` decides once, at weight load, against the
-scheduler's largest batch, whether to arm this for the deployment. Armed
-large-hidden layers serve every step, decode included; armed small-hidden/small-
-intermediate layers (whose per-step exchange is too small to amortize the
-kernel's fixed overhead) gate dispatch to padded per-rank token buckets at or
-above ``FUSED_MOE_EP_SMALL_LAYER_MIN_TOKENS`` and fall back to the pipelined
-grouped-matmul path below that threshold.
+scheduler's largest batch, whether to arm this for the deployment. Where it is
+armed it serves every step, decode included.
 
 Upstream's recipe instead picks per step and leaves decode on the grouped-matmul
 path, on the reasoning that decode is weight-bandwidth bound with no transport
@@ -55,7 +51,6 @@ from jax.sharding import PartitionSpec
 from torch.tpu.pallas import jax_op
 
 import vllm_torchtpu.envs as envs
-from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.distributed.ep_mesh import (
     EP_AXIS_NAME,
     build_ep_mesh,
@@ -123,9 +118,6 @@ _RANK_BUFFER: Any = None
 # (`Fp8Config.get_quant_method`), so this is per-layer state without a registry
 # that has to be torn down between models in one process.
 FUSED_MOE_EP_OP_ATTR = "_fused_moe_ep_op"
-# Per-layer minimum padded per-rank token bucket for armed layers (0 means
-# serve every step, decode included). Recorded on the quant method at prebuild.
-FUSED_MOE_EP_MIN_TOKENS_ATTR = "_fused_moe_ep_min_tokens"
 
 
 def _squeeze_channel_scale(
@@ -158,11 +150,17 @@ def fused_moe_ep_supported(owner: Any) -> bool:
     process-wide answer would let a refused layer run through an armed one's
     program.
 
-    Takes no tensor on purpose: it answers whether the layer is armed at all
-    (and therefore whether the plugin took ownership of MoE collectives from
-    vLLM). Per-step token-bucket gating for armed small-expert layers lives in
-    ``should_use_fused_moe_ep``, which relies on ``shape_variants`` to retrace
-    per bucket cleanly during warmup.
+    Takes no tensor on purpose. A per-step choice would have to branch on the
+    token count, and vLLM traces the backbone once with that dimension dynamic,
+    so the first bucket traced freezes the decision for every other bucket:
+    measured, gating that way fused one of eleven buckets and gave back the
+    whole win (30,667 tok/s against 33,304). vllm-torchtpu #474 exists to fix
+    exactly that, by reading Dynamo's shape guards and retracing per bucket. It
+    was tried here and reverted -- its warmup ladder goes out of step with a
+    partition that falls mid-ladder ("artifact_compile_range_8_8 was left to a
+    later trace (s18 >= 128) and never compiled"), and every request failed.
+    Revisit if that PR lands with the ladder issue resolved; the gain on offer
+    is decode steps skipping this kernel's ~180 us per-call fixed cost.
     """
     return getattr(owner, FUSED_MOE_EP_OP_ATTR, None) is not None
 
@@ -742,15 +740,8 @@ FUSED_MOE_EP_SCORE_BIAS_ATTR = "_tpu_fused_score_bias"
 # The buffer `register_folded_w2_scale_buffer` stages the per-expert-scaled
 # `w2_weight_scale_inv` under for layers whose router folds a static
 # `per_expert_scale` into routing weights (e.g. Gemma 4 26B MoE). Keeping the
-# folded copy separate leaves `layer.w2_weight_scale_inv` untouched for
-# small-batch fallback paths that still execute `custom_routing_function`.
+# folded copy separate leaves `layer.w2_weight_scale_inv` untouched.
 FUSED_MOE_EP_FOLDED_W2_SCALE_ATTR = "_tpu_fused_folded_w2_scale"
-# Per-layer minimum padded per-rank token bucket for small-hidden / small-inter
-# layers where the fused-EP kernel's fixed setup overhead outweighs exchange
-# savings at small token counts.
-FUSED_MOE_EP_SMALL_LAYER_MAX_HIDDEN = 2816
-FUSED_MOE_EP_SMALL_LAYER_MAX_INTER = 768
-FUSED_MOE_EP_SMALL_LAYER_MIN_TOKENS = 256
 
 
 def _extract_gemma4_per_expert_scale(layer) -> torch.Tensor | None:
@@ -826,53 +817,6 @@ def folded_w2_scale_operand(layer, w2_scale: torch.Tensor) -> torch.Tensor:
     """Returns the pre-folded ``w2_scale`` buffer if staged, else ``w2_scale``."""
     staged = getattr(layer, FUSED_MOE_EP_FOLDED_W2_SCALE_ATTR, None)
     return w2_scale if staged is None else staged
-
-
-def fused_moe_ep_min_tokens(layer) -> int:
-    """Per-layer minimum padded per-rank token bucket for fused EP dispatch.
-
-    Small-hidden / small-intermediate layers fall back to pipelined GMM below
-    ``FUSED_MOE_EP_SMALL_LAYER_MIN_TOKENS`` unless simultaneous PCP > 1 and
-    DP > 1 is configured (where pipelined GMM does not support the combined
-    collective group, so fused EP must serve every step).
-    """
-    moe_parallel = layer.moe_config.moe_parallel_config
-    pcp_size = int(getattr(moe_parallel, "pcp_size", 1))
-    dp_size = int(getattr(moe_parallel, "dp_size", 1))
-    if pcp_size > 1 and dp_size > 1:
-        return 0
-    w1 = layer.w13_weight
-    hidden = int(w1.shape[1])
-    inter = int(w1.shape[2]) // 2
-    if (
-        hidden <= FUSED_MOE_EP_SMALL_LAYER_MAX_HIDDEN
-        and inter <= FUSED_MOE_EP_SMALL_LAYER_MAX_INTER
-    ):
-        return FUSED_MOE_EP_SMALL_LAYER_MIN_TOKENS
-    return 0
-
-
-def set_fused_moe_ep_min_tokens(owner: Any, layer: Any) -> int:
-    """Compute and record the per-layer min-token threshold on ``owner``."""
-    min_tokens = fused_moe_ep_min_tokens(layer)
-    setattr(owner, FUSED_MOE_EP_MIN_TOKENS_ATTR, min_tokens)
-    return min_tokens
-
-
-def should_use_fused_moe_ep(owner: Any, num_tokens: int | torch.SymInt) -> bool:
-    """Whether this forward call should dispatch to ``fused_moe_ep``.
-
-    ``num_tokens`` is the padded per-rank token bucket (``x.shape[0]``).
-    Armed layers with a non-zero ``FUSED_MOE_EP_MIN_TOKENS_ATTR`` gate fused
-    EP to ``num_tokens >= min_tokens`` during ``shape_variants``-enabled runs,
-    keeping small-batch decode on the lower-overhead fallback path.
-    """
-    if not fused_moe_ep_supported(owner):
-        return False
-    min_tokens = getattr(owner, FUSED_MOE_EP_MIN_TOKENS_ATTR, 0)
-    if min_tokens > 0:
-        return shape_variants.can_branch_on_token_count() and num_tokens >= min_tokens
-    return True
 
 
 def register_score_bias_buffer(layer) -> torch.Tensor | None:
@@ -1100,11 +1044,11 @@ def prebuild_fused_moe_ep(
     )
     mesh_expert_order = _mesh_expert_order(ep)
 
-    # The deployment-wide threshold is applied here against the scheduler's
-    # cap: a deployment whose largest batch is below the threshold never builds
-    # the op at all. Armed layers with small hidden/intermediate sizes may
-    # additionally gate small padded buckets per step via
-    # `should_use_fused_moe_ep`.
+    # The threshold is applied here rather than per step: the op is shape
+    # agnostic, so the only place a token count is known outside the traced
+    # forward is the scheduler's cap. A deployment whose largest batch is below
+    # the threshold never builds the op at all; one above it uses the kernel
+    # for every step, decode included.
     max_node_tokens = _max_node_tokens(ep, pcp)
     if max_node_tokens < envs.MOE_FUSED_EP_KERNEL_MIN_TOKENS:
         logger.info_once(

@@ -1584,44 +1584,7 @@ def test_gemma4_router_refuses_bad_config_and_arbitrary_custom_router():
     assert _prebuild(arbitrary, folds_per_expert_scale=True) is None
 
 
-def test_should_use_fused_moe_ep_keys_on_per_layer_min_tokens():
-    small_layer = _layer(hidden=2816, inter=704)
-    small_layer.moe_config.moe_parallel_config.dp_size = 4
-    large_layer = _layer(hidden=4096, inter=1024)
-    large_layer.moe_config.moe_parallel_config.dp_size = 4
-    pcp_dp_layer = _layer(hidden=2816, inter=704)
-    pcp_dp_layer.moe_config.moe_parallel_config.pcp_size = 2
-    pcp_dp_layer.moe_config.moe_parallel_config.dp_size = 2
-
-    small_owner = SimpleNamespace(**{bridge.FUSED_MOE_EP_OP_ATTR: "op"})
-    large_owner = SimpleNamespace(**{bridge.FUSED_MOE_EP_OP_ATTR: "op"})
-    pcp_dp_owner = SimpleNamespace(**{bridge.FUSED_MOE_EP_OP_ATTR: "op"})
-
-    assert bridge.set_fused_moe_ep_min_tokens(small_owner, small_layer) == 256
-    assert bridge.set_fused_moe_ep_min_tokens(large_owner, large_layer) == 0
-    assert bridge.set_fused_moe_ep_min_tokens(pcp_dp_owner, pcp_dp_layer) == 0
-
-    for n in (16, 64, 128, 255):
-        assert bridge.should_use_fused_moe_ep(small_owner, n) is False
-        assert bridge.should_use_fused_moe_ep(large_owner, n) is True
-        assert bridge.should_use_fused_moe_ep(pcp_dp_owner, n) is True
-    for n in (256, 512, 4096):
-        assert bridge.should_use_fused_moe_ep(small_owner, n) is True
-        assert bridge.should_use_fused_moe_ep(large_owner, n) is True
-        assert bridge.should_use_fused_moe_ep(pcp_dp_owner, n) is True
-
-
-@pytest.mark.parametrize(
-    ("is_sp", "skip_reduce", "expect_tp_reduce"),
-    [
-        (False, False, True),
-        (True, False, False),
-        (False, True, False),
-    ],
-)
-def test_fp8_apply_monolithic_dispatches_gated_fallback_and_folded_scale(
-    monkeypatch, is_sp, skip_reduce, expect_tp_reduce
-):
+def test_fp8_apply_monolithic_passes_folded_w2_scale_to_fused_moe_ep(monkeypatch):
     from vllm_torchtpu.layers.adapter.quantization import fp8
 
     method = object.__new__(fp8.VllmFp8MoEMethodTPU)
@@ -1629,7 +1592,6 @@ def test_fp8_apply_monolithic_dispatches_gated_fallback_and_folded_scale(
     method._use_adaptive_fused_moe = False
     method._tpu_topk_weights_float32 = False
     setattr(method, bridge.FUSED_MOE_EP_OP_ATTR, "op")
-    setattr(method, bridge.FUSED_MOE_EP_MIN_TOKENS_ATTR, 256)
 
     folded_scale = torch.full((4, 1, 1, 8), 3.0)
     unfolded_scale = torch.full((4, 1, 1, 8), 1.0)
@@ -1641,60 +1603,21 @@ def test_fp8_apply_monolithic_dispatches_gated_fallback_and_folded_scale(
         _experts_start=torch.tensor(0, dtype=torch.int32),
         moe_config=SimpleNamespace(
             experts_per_token=2,
-            is_sequence_parallel=is_sp,
-            skip_final_all_reduce=skip_reduce,
+            is_sequence_parallel=False,
+            skip_final_all_reduce=False,
         ),
         **{bridge.FUSED_MOE_EP_FOLDED_W2_SCALE_ATTR: folded_scale},
     )
 
-    calls = []
+    seen_w2_scales = []
 
     def fake_fused_ep(owner, x, w1, w2, w1s, w2s, logits, bias, **kw):
-        calls.append(("fused_moe_ep", w2s))
+        seen_w2_scales.append(w2s)
         return x
 
-    def fake_pipelined(**kw):
-        calls.append(("pipelined_fused_moe_gmm", kw["w2_scale"]))
-        return kw["hidden_states"]
-
-    def fake_gmm(**kw):
-        raise AssertionError("armed fallback must not call local fused_moe_gmm")
-
-    def fake_tp_all_reduce(t):
-        calls.append(("tp_all_reduce", None))
-        return t + 1.0
-
     monkeypatch.setattr(bridge, "fused_moe_ep", fake_fused_ep)
-    monkeypatch.setattr(fp8, "pipelined_fused_moe_gmm", fake_pipelined)
-    monkeypatch.setattr(fp8, "fused_moe_gmm", fake_gmm)
-    monkeypatch.setattr(fp8, "tensor_model_parallel_all_reduce", fake_tp_all_reduce)
-    monkeypatch.setattr(fp8, "moe_owns_collectives", lambda: False)
-    monkeypatch.setattr(
-        fp8.moe_routing,
-        "route",
-        lambda *a, **kw: (
-            torch.ones(a[1].shape[0], 2),
-            torch.zeros(a[1].shape[0], 2, dtype=torch.int32),
-        ),
-    )
 
-    # Below 256: must take pipelined_fused_moe_gmm with unfolded w2_scale
-    # and run TP all-reduce when non-SP and not skip_final_all_reduce.
-    x_small = torch.zeros(255, 8)
-    logits_small = torch.zeros(255, 8)
-    method.apply_monolithic(layer, x_small, logits_small)
-    assert calls[0][0] == "pipelined_fused_moe_gmm"
-    assert calls[0][1] is unfolded_scale
-    if expect_tp_reduce:
-        assert [c[0] for c in calls] == ["pipelined_fused_moe_gmm", "tp_all_reduce"]
-    else:
-        assert [c[0] for c in calls] == ["pipelined_fused_moe_gmm"]
-
-    # At 256: must take fused_moe_ep with the folded w2_scale buffer.
-    calls.clear()
-    x_large = torch.zeros(256, 8)
-    logits_large = torch.zeros(256, 8)
-    method.apply_monolithic(layer, x_large, logits_large)
-    assert len(calls) == 1
-    assert calls[0][0] == "fused_moe_ep"
-    assert calls[0][1] is folded_scale
+    for tokens in (16, 256):
+        method.apply_monolithic(layer, torch.zeros(tokens, 8), torch.zeros(tokens, 8))
+    assert len(seen_w2_scales) == 2
+    assert all(s is folded_scale for s in seen_w2_scales)
