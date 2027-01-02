@@ -190,5 +190,5 @@ def test_unattended_kv_tail_does_not_leak(
     assert np.isfinite(lse_nan).all()
     np.testing.assert_array_equal(out_nan, out_zero)
     np.testing.assert_array_equal(lse_nan, lse_zero)
-    np.testing.assert_allclose(out_zero, ref_out, atol=3e-2, rtol=1e-2)
-    np.testing.assert_allclose(lse_zero, ref_lse, atol=4e-2, rtol=1e-2)
+    np.testing.assert_allclose(out_zero, ref_out, atol=1e-2, rtol=1e-2)
+    np.testing.assert_allclose(lse_zero, ref_lse, atol=1e-2, rtol=1e-2)
