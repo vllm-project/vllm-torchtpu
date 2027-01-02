@@ -15,7 +15,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
 
 import torch
 import vllm.envs as vllm_envs
@@ -49,12 +49,27 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 
 
+@runtime_checkable
+class RoutingMoEQuantMethod(Protocol):
+    """Quant method that can pack weights for Tokamax routing_moe."""
+
+    def enable_routing_moe_weight_carrier(self) -> None: ...
+
+    @property
+    def routing_moe_scale_ndim(self) -> int | None: ...
+
+    @property
+    def routing_moe_weight_quant_dtype(self) -> str | None: ...
+
+
 def _resolve_scale_ndim(quant_method: object) -> int | None:
     """Returns the runtime scale rank for supported MoE quant methods."""
     if isinstance(quant_method, UnquantizedFusedMoEMethod):
         return None
     if isinstance(quant_method, Fp8MoEMethod):
         return 4
+    if isinstance(quant_method, RoutingMoEQuantMethod):
+        return quant_method.routing_moe_scale_ndim
     raise NotImplementedError(
         f"qwen4_exp.moe: unsupported quantization method {type(quant_method).__name__}"
     )
@@ -150,6 +165,11 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
         # Want to avoid build pattern but because the kernel relies on mesh and
         # mesh is built during model loading time, the kernel cannot be
         # registered at module level like other local only kernels.
+        quant_method = experts.quant_method
+        weight_quant_dtype: str | None = None
+        if isinstance(quant_method, RoutingMoEQuantMethod):
+            quant_method.enable_routing_moe_weight_carrier()
+            weight_quant_dtype = quant_method.routing_moe_weight_quant_dtype
         self._moe, self._moe_output_complete = build_moe(
             mesh=mesh,
             ep_axis=ep_axis,
@@ -158,6 +178,7 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
             sequence_parallel=sequence_parallel,
             scale_ndim=self._scale_ndim,
             remote_scatter=remote_scatter,
+            weight_quant_dtype=weight_quant_dtype,
         )
 
     def _unsupported(self, hidden_size: int) -> str:

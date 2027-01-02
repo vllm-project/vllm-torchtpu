@@ -21,8 +21,8 @@ import torch
 import torch.nn.functional as F
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 
-from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a16 import (  # noqa: E501
-    VllmCompressedTensorsW4A16MoEMethod,
+from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_int4 import (  # noqa: E501
+    VllmCompressedTensorsW4ANInt4MoEMethod,
 )
 
 
@@ -168,14 +168,14 @@ class TestW4MoEUpstreamHooks:
     """Inherited hooks must not read state the skipped __init__ never set.
 
     Regression for Kimi-K2.x (compressed-tensors W4A16 MoE) on vLLM 0.29:
-        AttributeError: 'VllmCompressedTensorsW4A16MoEMethod' object has no
+        AttributeError: 'VllmCompressedTensorsW4ANInt4MoEMethod' object has no
         attribute 'wna16_backend'
     """
 
     @staticmethod
     def _make():
         layer = FakeRoutedExperts(experts_per_token=2)
-        layer.quant_method = VllmCompressedTensorsW4A16MoEMethod(
+        layer.quant_method = VllmCompressedTensorsW4ANInt4MoEMethod(
             FakeQuantArgs(), None, layer.moe_config
         )
         layer.w13_weight_scale = torch.nn.Parameter(
@@ -234,7 +234,7 @@ class TestW4MoEWeightPreprocessing:
 
         # 1. Setup parameters using create_weights
         weight_quant = FakeQuantArgs(num_bits=4, strategy="group", group_size=8)
-        method = VllmCompressedTensorsW4A16MoEMethod(
+        method = VllmCompressedTensorsW4ANInt4MoEMethod(
             weight_quant, None, layer.moe_config
         )
 
@@ -254,12 +254,15 @@ class TestW4MoEWeightPreprocessing:
         }
 
         with (
-            patch.object(VllmCompressedTensorsW4A16MoEMethod, "_validate_w4a16_scheme"),
             patch.object(
-                VllmCompressedTensorsW4A16MoEMethod, "_validate_int32_weight_carriers"
+                VllmCompressedTensorsW4ANInt4MoEMethod, "_validate_w4a16_scheme"
+            ),
+            patch.object(
+                VllmCompressedTensorsW4ANInt4MoEMethod,
+                "_validate_int32_weight_carriers",
             ),
             patch(
-                "vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a16.prebuild_fused_moe_kernel"
+                "vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_int4.prebuild_fused_moe_kernel"
             ),
         ):
             method.create_weights(
@@ -330,16 +333,17 @@ class TestW4MoECorrectness:
         layer.custom_routing_function = mock_routing
 
         layer.activation = "silu"
-        method = MagicMock(spec=VllmCompressedTensorsW4A16MoEMethod)
+        method = MagicMock(spec=VllmCompressedTensorsW4ANInt4MoEMethod)
+        method._use_routing_moe_layout = False
         x = torch.randn(4, 64, dtype=torch.bfloat16)
         router_logits = torch.randn(4, 8, dtype=torch.bfloat16)
 
         # Call the real apply_monolithic
         with patch(
-            "vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a16.fused_moe_gmm",
+            "vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_int4.fused_moe_gmm",
             return_value=x,
         ):
-            VllmCompressedTensorsW4A16MoEMethod.apply_monolithic(
+            VllmCompressedTensorsW4ANInt4MoEMethod.apply_monolithic(
                 method, layer, x, router_logits
             )
 
@@ -368,7 +372,7 @@ class TestW4MoECorrectness:
         weight_quant = FakeQuantArgs(
             num_bits=4, strategy="group", group_size=group_size
         )
-        method = VllmCompressedTensorsW4A16MoEMethod(
+        method = VllmCompressedTensorsW4ANInt4MoEMethod(
             weight_quant, None, layer.moe_config
         )
 
@@ -508,7 +512,7 @@ class TestW4MoECorrectness:
         weight_quant = FakeQuantArgs(
             num_bits=4, strategy="group", group_size=group_size
         )
-        method = VllmCompressedTensorsW4A16MoEMethod(
+        method = VllmCompressedTensorsW4ANInt4MoEMethod(
             weight_quant, None, layer.moe_config
         )
         method.moe = MagicMock()
@@ -564,11 +568,11 @@ class TestW4MoECorrectness:
 
         with (
             patch(
-                "vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a16.envs.MOE_REQUANTIZE_WEIGHT_DTYPE",
+                "vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_int4.envs.MOE_REQUANTIZE_WEIGHT_DTYPE",
                 "float4_e2m1fn",
             ),
             patch(
-                "vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a16.envs.MOE_REQUANTIZE_BLOCK_SIZE",
+                "vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_int4.envs.MOE_REQUANTIZE_BLOCK_SIZE",
                 str(requant_block_size),
             ),
         ):
@@ -604,7 +608,9 @@ def test_w4a16_requantize_block():
     layer._map_global_expert_id_to_local_expert_id = lambda x: x
 
     weight_quant = FakeQuantArgs(num_bits=4, strategy="group", group_size=in_group_size)
-    method = VllmCompressedTensorsW4A16MoEMethod(weight_quant, None, layer.moe_config)
+    method = VllmCompressedTensorsW4ANInt4MoEMethod(
+        weight_quant, None, layer.moe_config
+    )
     method.moe = MagicMock()
     method.moe.tp_size = 1
     method.moe.tp_rank = 0
@@ -615,9 +621,9 @@ def test_w4a16_requantize_block():
     }
 
     with (
-        patch.object(VllmCompressedTensorsW4A16MoEMethod, "_validate_w4a16_scheme"),
+        patch.object(VllmCompressedTensorsW4ANInt4MoEMethod, "_validate_w4a16_scheme"),
         patch.object(
-            VllmCompressedTensorsW4A16MoEMethod, "_validate_int32_weight_carriers"
+            VllmCompressedTensorsW4ANInt4MoEMethod, "_validate_int32_weight_carriers"
         ),
     ):
         method.create_weights(
@@ -677,11 +683,11 @@ def test_w4a16_requantize_block():
 
     with (
         patch(
-            "vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a16.envs.MOE_REQUANTIZE_BLOCK_SIZE",
+            "vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_int4.envs.MOE_REQUANTIZE_BLOCK_SIZE",
             str(requant_block_size),
         ),
         patch(
-            "vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a16.prebuild_fused_moe_kernel"
+            "vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_int4.prebuild_fused_moe_kernel"
         ),
     ):
         method.process_weights_after_loading(layer)
@@ -737,7 +743,9 @@ def test_w4a16_requantize_to_fp4():
     layer._map_global_expert_id_to_local_expert_id = lambda x: x
 
     weight_quant = FakeQuantArgs(num_bits=4, strategy="group", group_size=in_group_size)
-    method = VllmCompressedTensorsW4A16MoEMethod(weight_quant, None, layer.moe_config)
+    method = VllmCompressedTensorsW4ANInt4MoEMethod(
+        weight_quant, None, layer.moe_config
+    )
     method.moe = MagicMock()
     method.moe.tp_size = 1
     method.moe.tp_rank = 0
@@ -748,9 +756,9 @@ def test_w4a16_requantize_to_fp4():
     }
 
     with (
-        patch.object(VllmCompressedTensorsW4A16MoEMethod, "_validate_w4a16_scheme"),
+        patch.object(VllmCompressedTensorsW4ANInt4MoEMethod, "_validate_w4a16_scheme"),
         patch.object(
-            VllmCompressedTensorsW4A16MoEMethod, "_validate_int32_weight_carriers"
+            VllmCompressedTensorsW4ANInt4MoEMethod, "_validate_int32_weight_carriers"
         ),
     ):
         method.create_weights(
@@ -803,15 +811,15 @@ def test_w4a16_requantize_to_fp4():
 
     with (
         patch(
-            "vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a16.envs.MOE_REQUANTIZE_WEIGHT_DTYPE",
+            "vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_int4.envs.MOE_REQUANTIZE_WEIGHT_DTYPE",
             "float4_e2m1fn",
         ),
         patch(
-            "vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a16.envs.MOE_REQUANTIZE_BLOCK_SIZE",
+            "vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_int4.envs.MOE_REQUANTIZE_BLOCK_SIZE",
             str(requant_block_size),
         ),
         patch(
-            "vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a16.prebuild_fused_moe_kernel"
+            "vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_int4.prebuild_fused_moe_kernel"
         ),
     ):
         method.process_weights_after_loading(layer)
@@ -846,4 +854,404 @@ def test_w4a16_requantize_to_fp4():
     )
     torch.testing.assert_close(
         layer.w13_weight_scale.cpu(), w13_scale_expected_transposed.cpu()
+    )
+
+
+def _pack_signed_int4_carrier(q_kmajor: torch.Tensor) -> torch.Tensor:
+    u8 = q_kmajor.to(torch.uint8)
+    low = u8[..., 0::2] & 0x0F
+    high = (u8[..., 1::2] & 0x0F) << 4
+    return (low | high).contiguous().view(torch.float4_e2m1fn_x2)
+
+
+def _setup_routing_moe_w4_layer(
+    *,
+    num_experts: int,
+    hidden_size: int,
+    inter_local: int,
+    group_size: int,
+    tp_size: int = 1,
+    tp_rank: int = 0,
+    use_ep: bool = False,
+):
+    moe_config = MagicMock()
+    moe_config.tp_size = tp_size
+    moe_config.tp_rank = tp_rank
+    moe_config.experts_per_token = 2
+    moe_config.activation = FakeActivation("silu")
+    moe_config.moe_parallel_config = MagicMock(use_ep=use_ep)
+    moe_config.is_act_and_mul = True
+
+    layer = FakeRoutedExperts()
+    layer.activation = FakeActivation("silu")
+    layer.moe_config = moe_config
+    layer.renormalize = True
+    layer.expert_placement_strategy = "linear"
+    layer._map_global_expert_id_to_local_expert_id = lambda e: e
+
+    weight_quant = FakeQuantArgs(num_bits=4, strategy="group", group_size=group_size)
+    method = VllmCompressedTensorsW4ANInt4MoEMethod(weight_quant, None, moe_config)
+    method.create_weights(
+        layer,
+        num_experts=num_experts,
+        hidden_size=hidden_size,
+        intermediate_size_per_partition=inter_local,
+        params_dtype=torch.bfloat16,
+    )
+    return method, layer
+
+
+def _load_routing_moe_w4_weights(layer, *, num_experts: int, size: int) -> None:
+    """Stages square INT4 experts with float32 scales through the loader hook."""
+    loader = layer.w13_weight_packed.weight_loader
+    for e in range(num_experts):
+        p1, s1, _ = quantize_and_pack_shard_w4(torch.randn(size, size), group_size=128)
+        p3, s3, _ = quantize_and_pack_shard_w4(torch.randn(size, size), group_size=128)
+        p2, s2, _ = quantize_and_pack_shard_w4(torch.randn(size, size), group_size=128)
+        loader(layer.w13_weight_packed, p1, "w13_weight_packed", "w1", e)
+        loader(layer.w13_weight_packed, p3, "w13_weight_packed", "w3", e)
+        loader(layer.w13_weight_scale, s1.float(), "w13_weight_scale", "w1", e)
+        loader(layer.w13_weight_scale, s3.float(), "w13_weight_scale", "w3", e)
+        loader(layer.w2_weight_packed, p2, "w2_weight_packed", "w2", e)
+        loader(layer.w2_weight_scale, s2.float(), "w2_weight_scale", "w2", e)
+
+
+def test_routing_moe_int4_zero_requant():
+    """Verify zero-requant INT4 packing into Tokamax routing_moe carrier layout."""
+    torch.manual_seed(42)
+    num_experts, hidden_size, group_size = 4, 256, 128
+    inter_global, tp_size, tp_rank = 512, 2, 1
+    inter_local = inter_global // tp_size
+
+    method, layer = _setup_routing_moe_w4_layer(
+        num_experts=num_experts,
+        hidden_size=hidden_size,
+        inter_local=inter_local,
+        group_size=group_size,
+        tp_size=tp_size,
+        tp_rank=tp_rank,
+    )
+    assert method.routing_moe_scale_ndim == 4
+    assert method.routing_moe_weight_quant_dtype is None
+    method.enable_routing_moe_weight_carrier()
+    assert method.routing_moe_weight_quant_dtype == "int4"
+
+    loader = layer.w13_weight_packed.weight_loader
+    ref_w13_q, ref_w13_s, ref_w2_q, ref_w2_s = [], [], [], []
+    n0, n1 = tp_rank * inter_local, (tp_rank + 1) * inter_local
+    g0, g1 = n0 // group_size, n1 // group_size
+
+    for e in range(num_experts):
+        w1_f = torch.randn(inter_global, hidden_size)
+        w3_f = torch.randn(inter_global, hidden_size)
+        w2_f = torch.randn(hidden_size, inter_global)
+
+        p1, s1, _ = quantize_and_pack_shard_w4(w1_f, group_size=group_size)
+        p3, s3, _ = quantize_and_pack_shard_w4(w3_f, group_size=group_size)
+        p2, s2, _ = quantize_and_pack_shard_w4(w2_f, group_size=group_size)
+        s1, s3, s2 = s1.float(), s3.float(), s2.float()
+
+        loader(layer.w13_weight_packed, p1, "w13_weight_packed", "w1", e)
+        loader(layer.w13_weight_packed, p3, "w13_weight_packed", "w3", e)
+        loader(layer.w13_weight_scale, s1, "w13_weight_scale", "w1", e)
+        loader(layer.w13_weight_scale, s3, "w13_weight_scale", "w3", e)
+        loader(layer.w2_weight_packed, p2, "w2_weight_packed", "w2", e)
+        loader(layer.w2_weight_scale, s2, "w2_weight_scale", "w2", e)
+
+        q1 = (
+            torch.round(
+                w1_f[n0:n1].reshape(inter_local, -1, group_size)
+                / s1[n0:n1].unsqueeze(-1)
+            )
+            .clamp(-8, 7)
+            .reshape(inter_local, hidden_size)
+            .to(torch.int8)
+        )
+        q3 = (
+            torch.round(
+                w3_f[n0:n1].reshape(inter_local, -1, group_size)
+                / s3[n0:n1].unsqueeze(-1)
+            )
+            .clamp(-8, 7)
+            .reshape(inter_local, hidden_size)
+            .to(torch.int8)
+        )
+        ref_w13_q.append(torch.cat([q1, q3], dim=0))
+        ref_w13_s.append(torch.cat([s1[n0:n1], s3[n0:n1]], dim=0))
+
+        q2 = (
+            torch.round(
+                w2_f[:, n0:n1].reshape(hidden_size, -1, group_size)
+                / s2[:, g0:g1].unsqueeze(-1)
+            )
+            .clamp(-8, 7)
+            .reshape(hidden_size, inter_local)
+            .to(torch.int8)
+        )
+        ref_w2_q.append(q2)
+        ref_w2_s.append(s2[:, g0:g1])
+
+    method.process_weights_after_loading(layer)
+
+    assert not hasattr(layer, "w13_weight_packed")
+    assert not hasattr(layer, "w2_weight_packed")
+    assert layer.w13_weight.dtype == torch.float4_e2m1fn_x2
+    assert layer.w2_weight.dtype == torch.float4_e2m1fn_x2
+    assert layer.w13_weight.shape == (num_experts, hidden_size, inter_local)
+    assert layer.w2_weight.shape == (num_experts, inter_local, hidden_size // 2)
+    assert layer.w13_weight_scale_inv.dtype == torch.float32
+    assert layer.w2_weight_scale_inv.dtype == torch.float32
+    assert layer.w13_weight_scale_inv.shape == (
+        num_experts,
+        hidden_size // group_size,
+        1,
+        2 * inter_local,
+    )
+    assert layer.w2_weight_scale_inv.shape == (
+        num_experts,
+        inter_local // group_size,
+        1,
+        hidden_size,
+    )
+
+    ref_w13_carrier = _pack_signed_int4_carrier(
+        torch.stack(ref_w13_q, dim=0).transpose(1, 2).contiguous()
+    )
+    ref_w13_scale = (
+        torch.stack(ref_w13_s, dim=0).transpose(1, 2).contiguous().unsqueeze(2)
+    )
+    ref_w2_carrier = _pack_signed_int4_carrier(
+        torch.stack(ref_w2_q, dim=0).transpose(1, 2).contiguous()
+    )
+    ref_w2_scale = (
+        torch.stack(ref_w2_s, dim=0).transpose(1, 2).contiguous().unsqueeze(2)
+    )
+    assert torch.equal(
+        layer.w13_weight.view(torch.uint8), ref_w13_carrier.view(torch.uint8)
+    )
+    assert torch.equal(
+        layer.w2_weight.view(torch.uint8), ref_w2_carrier.view(torch.uint8)
+    )
+    torch.testing.assert_close(
+        layer.w13_weight_scale_inv, ref_w13_scale, atol=0, rtol=0
+    )
+    torch.testing.assert_close(layer.w2_weight_scale_inv, ref_w2_scale, atol=0, rtol=0)
+
+    with pytest.raises(RuntimeError, match="external routing_moe"):
+        method.apply_monolithic(
+            layer,
+            torch.zeros(2, hidden_size, dtype=torch.bfloat16),
+            torch.zeros(2, num_experts),
+        )
+
+
+def test_tpu_use_routing_moe_arms_and_runs_routing_moe():
+    """TPU_USE_ROUTING_MOE=1 runs W4A8 INT4 through routing_moe instead of gmm_v2."""
+    from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa: E501
+        compressed_tensors_moe_w4an_int4 as int4_mod,
+    )
+
+    method, layer = _setup_routing_moe_w4_layer(
+        num_experts=2,
+        hidden_size=256,
+        inter_local=256,
+        group_size=128,
+        use_ep=True,
+    )
+    loader = layer.w13_weight_packed.weight_loader
+    for e in range(2):
+        p1, s1, _ = quantize_and_pack_shard_w4(torch.randn(256, 256), group_size=128)
+        p3, s3, _ = quantize_and_pack_shard_w4(torch.randn(256, 256), group_size=128)
+        p2, s2, _ = quantize_and_pack_shard_w4(torch.randn(256, 256), group_size=128)
+        loader(layer.w13_weight_packed, p1, "w13_weight_packed", "w1", e)
+        loader(layer.w13_weight_packed, p3, "w13_weight_packed", "w3", e)
+        loader(layer.w13_weight_scale, s1.float(), "w13_weight_scale", "w1", e)
+        loader(layer.w13_weight_scale, s3.float(), "w13_weight_scale", "w3", e)
+        loader(layer.w2_weight_packed, p2, "w2_weight_packed", "w2", e)
+        loader(layer.w2_weight_scale, s2.float(), "w2_weight_scale", "w2", e)
+
+    prebuild_calls = []
+    forward_calls = []
+
+    def _fake_prebuild(lyr, *, activation, weight_quant_dtype=None):
+        prebuild_calls.append((lyr, activation, weight_quant_dtype))
+        return "armed_op"
+
+    def _fake_routing_moe(owner, lyr, x, topk_w, topk_ids):
+        forward_calls.append((owner, lyr, x.shape, topk_w.shape, topk_ids.clone()))
+        return x
+
+    with (
+        patch.object(int4_mod.envs, "TPU_USE_ROUTING_MOE", True),
+        patch.object(
+            int4_mod,
+            "check_routing_moe_supported",
+            wraps=int4_mod.check_routing_moe_supported,
+        ) as check_spy,
+        patch.object(int4_mod, "prebuild_routing_moe", side_effect=_fake_prebuild),
+        patch.object(int4_mod, "routing_moe", side_effect=_fake_routing_moe),
+        patch.object(
+            int4_mod,
+            "fused_moe_gmm",
+            side_effect=AssertionError("gmm_v2 should not run"),
+        ),
+    ):
+        layer.moe_config.pcp_size = 1
+        layer.moe_config.skip_final_all_reduce = False
+        method.process_weights_after_loading(layer)
+        check_spy.assert_called_once_with(layer)
+        assert method.supports_internal_mk is True
+        assert prebuild_calls == [(layer, "silu", "int4")]
+
+        layer.hash_indices_table = torch.tensor([[1, 0], [0, 1], [1, 1]])
+        x = torch.zeros(3, 256, dtype=torch.bfloat16)
+        out = method.apply_monolithic(
+            layer, x, torch.zeros(3, 2), input_ids=torch.tensor([2, 0, 1])
+        )
+        assert out is x
+        assert len(forward_calls) == 1
+        assert forward_calls[0][4].tolist() == [[1, 1], [1, 0], [0, 1]]
+
+
+def test_tpu_use_routing_moe_rejects_nonlinear_ep_placement():
+    """TPU_USE_ROUTING_MOE=1 refuses non-linear EP placement before packing."""
+    from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa: E501
+        compressed_tensors_moe_w4an_int4 as int4_mod,
+    )
+
+    method, layer = _setup_routing_moe_w4_layer(
+        num_experts=2,
+        hidden_size=256,
+        inter_local=256,
+        group_size=128,
+        use_ep=True,
+    )
+    layer.moe_config.pcp_size = 1
+    layer.moe_config.skip_final_all_reduce = False
+    layer.expert_placement_strategy = "round_robin"
+
+    with (
+        patch.object(int4_mod.envs, "TPU_USE_ROUTING_MOE", True),
+        pytest.raises(NotImplementedError, match="linear EP placement"),
+    ):
+        method.process_weights_after_loading(layer)
+    assert hasattr(layer, "w13_weight_packed")
+
+
+def test_tpu_use_routing_moe_rejects_fp4_requant():
+    """TPU_USE_ROUTING_MOE=1 refuses MOE_REQUANTIZE_WEIGHT_DTYPE=fp4 like FP8."""
+    from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa: E501
+        compressed_tensors_moe_w4an_int4 as int4_mod,
+    )
+
+    method, layer = _setup_routing_moe_w4_layer(
+        num_experts=2,
+        hidden_size=256,
+        inter_local=256,
+        group_size=128,
+        use_ep=True,
+    )
+    layer.moe_config.pcp_size = 1
+    layer.moe_config.skip_final_all_reduce = False
+    with (
+        patch.object(int4_mod.envs, "TPU_USE_ROUTING_MOE", True),
+        patch.object(int4_mod.envs, "MOE_REQUANTIZE_WEIGHT_DTYPE", "fp4"),
+        pytest.raises(
+            ValueError,
+            match="TPU_USE_ROUTING_MOE does not support MOE_REQUANTIZE_WEIGHT_DTYPE",
+        ),
+    ):
+        method.process_weights_after_loading(layer)
+    assert hasattr(layer, "w13_weight_packed")
+
+
+@pytest.mark.parametrize("env_on", [False, True], ids=["env_unset", "env_set"])
+def test_model_selected_routing_moe_layout_rejects_fp4_requant(env_on):
+    """A layout a model selects refuses FP4 requant without naming the env
+    knob, also when the knob is set: unsetting it would not change the layout."""
+    from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa: E501
+        compressed_tensors_moe_w4an_int4 as int4_mod,
+    )
+
+    method, layer = _setup_routing_moe_w4_layer(
+        num_experts=2, hidden_size=256, inter_local=256, group_size=128
+    )
+    method.enable_routing_moe_weight_carrier()
+    with (
+        patch.object(int4_mod.envs, "TPU_USE_ROUTING_MOE", env_on),
+        patch.object(int4_mod.envs, "MOE_REQUANTIZE_WEIGHT_DTYPE", "fp4"),
+        pytest.raises(
+            ValueError, match="routing_moe does not support MOE_REQUANTIZE_WEIGHT_DTYPE"
+        ) as excinfo,
+    ):
+        method.process_weights_after_loading(layer)
+    assert "TPU_USE_ROUTING_MOE" not in str(excinfo.value)
+    assert hasattr(layer, "w13_weight_packed")
+
+
+@pytest.mark.parametrize(
+    "model_selected, env_on, subject",
+    [
+        (True, False, "routing_moe"),
+        (True, True, "routing_moe"),
+        (False, True, "TPU_USE_ROUTING_MOE"),
+    ],
+    ids=["model", "model_with_env_set", "env"],
+)
+def test_routing_moe_layout_warns_on_ignored_requant_block_size(
+    model_selected, env_on, subject
+):
+    """The routing_moe layout warns that MOE_REQUANTIZE_BLOCK_SIZE is ignored,
+    and names TPU_USE_ROUTING_MOE only when the knob picked the layout."""
+    from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa: E501
+        compressed_tensors_moe_w4an_int4 as int4_mod,
+    )
+
+    method, layer = _setup_routing_moe_w4_layer(
+        num_experts=2, hidden_size=256, inter_local=256, group_size=128, use_ep=True
+    )
+    layer.moe_config.pcp_size = 1
+    layer.moe_config.skip_final_all_reduce = False
+    _load_routing_moe_w4_weights(layer, num_experts=2, size=256)
+    if model_selected:
+        method.enable_routing_moe_weight_carrier()
+    with (
+        patch.object(int4_mod.envs, "TPU_USE_ROUTING_MOE", env_on),
+        patch.object(int4_mod.envs, "MOE_REQUANTIZE_BLOCK_SIZE", 64),
+        patch.object(int4_mod, "prebuild_routing_moe", return_value="op") as prebuild,
+        patch.object(int4_mod.logger, "warning_once") as warn,
+    ):
+        method.process_weights_after_loading(layer)
+    # Only the env knob's path builds the generic routing_moe op.
+    assert prebuild.called is not model_selected
+    warn.assert_called_once()
+    msg, *args = warn.call_args.args
+    assert msg % tuple(args) == (
+        f"{subject} ignores MOE_REQUANTIZE_BLOCK_SIZE=64 for pre-quantized "
+        "compressed-tensors INT4 weights."
+    )
+    assert layer.w13_weight.dtype == torch.float4_e2m1fn_x2
+
+
+def test_gmm_layout_stores_scales_in_the_parameter_dtype():
+    """The gmm_v2 layout casts checkpoint-dtype scales to the parameter dtype."""
+    import jax.numpy as jnp
+
+    method, layer = _setup_routing_moe_w4_layer(
+        num_experts=2, hidden_size=256, inter_local=256, group_size=128
+    )
+    _load_routing_moe_w4_weights(layer, num_experts=2, size=256)
+    loaded = layer.w13_weight_scale._cpu_scratch.data.clone()
+    assert loaded.dtype == torch.float32
+
+    method._process_single_weight_pair(
+        layer.w13_weight_packed, layer.w13_weight_scale, None, 128, jnp.int4
+    )
+
+    assert layer.w13_weight_scale.dtype == torch.bfloat16
+    torch.testing.assert_close(
+        layer.w13_weight_scale.data,
+        loaded.to(torch.bfloat16).transpose(-2, -1),
+        atol=0,
+        rtol=0,
     )

@@ -41,7 +41,7 @@ from vllm_torchtpu.layers.adapter.routing_moe import ROUTING_MOE_OP_ATTR
 class _QuantMethod:
     """Stands in for a TPU MoE method whose inherited hook reads unset state.
 
-    VllmCompressedTensorsW4A16MoEMethod inherits an upstream
+    VllmCompressedTensorsW4ANInt4MoEMethod inherits an upstream
     get_fused_moe_quant_config that reads self.wna16_backend, which only the
     upstream __init__ it skips sets.
     """

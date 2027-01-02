@@ -22,6 +22,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 import pytest
 import torch
@@ -36,6 +37,10 @@ from vllm.model_executor.layers.fused_moe.router.zero_expert_router import (
 from vllm.model_executor.layers.quantization.fp8 import Fp8MoEMethod
 from vllm.model_executor.models.qwen3_next import Qwen3NextSparseMoeBlock
 
+from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_int4 import (  # noqa: E501
+    VllmCompressedTensorsW4ANInt4MoEMethod,
+    _repack_int4_to_fp4_carrier,
+)
 from vllm_torchtpu.models.qwen4_exp.adapter import moe as moe_adapter
 from vllm_torchtpu.models.qwen4_exp.distributed.mesh import build_mesh
 from vllm_torchtpu.models.qwen4_exp.layers import moe as moe_layer
@@ -56,6 +61,29 @@ class _StubFp8Method(Fp8MoEMethod):
 
 class _StubUnsupportedMethod:
     pass
+
+
+class _StubRoutingMoEQuantMethod:
+    def __init__(
+        self,
+        *,
+        scale_ndim: int | None = 4,
+        weight_quant_dtype: str | None = "int4",
+    ) -> None:
+        self.carrier_enabled = False
+        self._scale_ndim = scale_ndim
+        self._weight_quant_dtype = weight_quant_dtype
+
+    def enable_routing_moe_weight_carrier(self) -> None:
+        self.carrier_enabled = True
+
+    @property
+    def routing_moe_scale_ndim(self) -> int | None:
+        return self._scale_ndim
+
+    @property
+    def routing_moe_weight_quant_dtype(self) -> str | None:
+        return self._weight_quant_dtype if self.carrier_enabled else None
 
 
 class _FakeGate(nn.Module):
@@ -760,6 +788,152 @@ def test_build_moe_rejects_plan_and_remote_scatter() -> None:
         )
 
 
+@pytest.mark.usefixtures("cpu_model_tests")
+def test_moe_block_wires_routing_moe_quant_method(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    qm = _StubRoutingMoEQuantMethod(scale_ndim=4, weight_quant_dtype="int4")
+    assert isinstance(qm, moe_layer.RoutingMoEQuantMethod)
+    _, build_calls = _make_stub_block(monkeypatch, quant_method=qm)
+    assert qm.carrier_enabled is True
+    assert len(build_calls) == 1
+    assert build_calls[0]["scale_ndim"] == 4
+    assert build_calls[0]["weight_quant_dtype"] == "int4"
+    # The block asks for no plan of its own: the accumulator dtype stays
+    # tokamax's choice, as for FP8 weights.
+    assert "moe_plan" not in build_calls[0]
+    assert "acc_dtype" not in build_calls[0]
+
+
+@pytest.mark.usefixtures("cpu_model_tests")
+def test_compressed_tensors_w4_method_is_a_routing_moe_quant_method() -> None:
+    method = VllmCompressedTensorsW4ANInt4MoEMethod(
+        SimpleNamespace(
+            num_bits=4, strategy="group", symmetric=True, actorder=None, group_size=128
+        ),
+        None,
+        SimpleNamespace(),
+    )
+    assert isinstance(method, moe_layer.RoutingMoEQuantMethod)
+
+
+@pytest.mark.usefixtures("cpu_model_tests")
+def test_build_moe_wires_logical_dtype_and_distinct_op_names(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registered: list[tuple[str, Callable[..., jnp.ndarray]]] = []
+    modular_calls: list[dict[str, object]] = []
+
+    def _fake_spec(**kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(
+            activation=kwargs["activation"],
+            tp_axis=kwargs["tp_axis"],
+            ep_axis=kwargs["ep_axis"],
+            use_sp=kwargs["sequence_parallel"],
+            reduce_output=kwargs["reduce_output"],
+            act_pspec=None,
+            w1_pspec=None,
+            w2_pspec=None,
+            w1_scale_pspec=None,
+            w2_scale_pspec=None,
+            ep_shard_idx_pspec=None,
+            out_pspec=None,
+        )
+
+    def _fake_jax_op(
+        name: str,
+        fn: Callable[..., jnp.ndarray],
+        **_kwargs: object,
+    ) -> SimpleNamespace:
+        registered.append((name, fn))
+        return SimpleNamespace(register_fake=lambda _f: None)
+
+    def _fake_modular(**kwargs: object) -> jnp.ndarray:
+        modular_calls.append(kwargs)
+        hidden = kwargs["hidden_states"]
+        assert isinstance(hidden, jnp.ndarray)
+        return hidden
+
+    monkeypatch.setattr(moe_adapter, "_representative_spec", _fake_spec)
+    monkeypatch.setattr(moe_adapter.pallas, "jax_op", _fake_jax_op)
+    monkeypatch.setattr(moe_adapter.modular, "routing_moe", _fake_modular)
+
+    mesh = jax.sharding.AbstractMesh((2,), ("ep",))
+    moe_adapter._build_moe_cached.cache_clear()
+    try:
+        moe_adapter.build_moe(
+            mesh=mesh,
+            ep_axis="ep",
+            tp_axis=None,
+            activation="silu",
+            sequence_parallel=False,
+            scale_ndim=4,
+            moe_plan=None,
+        )
+        moe_adapter.build_moe(
+            mesh=mesh,
+            ep_axis="ep",
+            tp_axis=None,
+            activation="silu",
+            sequence_parallel=False,
+            scale_ndim=4,
+            moe_plan=None,
+            weight_quant_dtype="int4",
+        )
+    finally:
+        moe_adapter._build_moe_cached.cache_clear()
+
+    names = [name for name, _ in registered]
+    assert len(set(names)) == 2
+
+    _, int4_fn = registered[1]
+    raw_w1 = jnp.array([[[0, 3], [-5, 7]]], dtype=jnp.int4)
+    raw_w2 = jnp.array([[[-8, 1], [2, -1]]], dtype=jnp.int4)
+    w1_carrier = jax.lax.bitcast_convert_type(raw_w1, jnp.float4_e2m1fn)
+    w2_carrier = jax.lax.bitcast_convert_type(raw_w2, jnp.float4_e2m1fn)
+    int4_fn(
+        jnp.zeros((1, 2), jnp.bfloat16),
+        jnp.ones((1, 1), jnp.bfloat16),
+        jnp.zeros((1, 1), jnp.int32),
+        w1_carrier,
+        w2_carrier,
+        jnp.ones((1, 1, 1, 2), jnp.float32),
+        jnp.ones((1, 1, 1, 2), jnp.float32),
+        jnp.zeros((1,), jnp.int32),
+    )
+
+    assert len(modular_calls) == 1
+    call = modular_calls[0]
+    assert call["w1"] is w1_carrier
+    assert call["w2"] is w2_carrier
+    assert call["logical_weight_dtype"] == jnp.dtype(jnp.int4)
+    # The same plan as for FP8 weights below: the accumulator dtype stays
+    # tokamax's choice.
+    assert call["plan"] is None
+
+    # Unset dtypes stay unset: FP8 weights reach tokamax untouched, with its
+    # own plan. numpy reads None as float64, so these check identity.
+    _, unset_fn = registered[0]
+    w1_fp8 = jnp.zeros((1, 2, 2), jnp.float8_e4m3fn)
+    w2_fp8 = jnp.zeros((1, 2, 2), jnp.float8_e4m3fn)
+    unset_fn(
+        jnp.zeros((1, 2), jnp.bfloat16),
+        jnp.ones((1, 1), jnp.bfloat16),
+        jnp.zeros((1, 1), jnp.int32),
+        w1_fp8,
+        w2_fp8,
+        jnp.ones((1, 1, 1, 2), jnp.float32),
+        jnp.ones((1, 1, 1, 2), jnp.float32),
+        jnp.zeros((1,), jnp.int32),
+    )
+    assert len(modular_calls) == 2
+    unset_call = modular_calls[1]
+    assert unset_call["w1"] is w1_fp8
+    assert unset_call["w2"] is w2_fp8
+    assert unset_call["logical_weight_dtype"] is None
+    assert unset_call["plan"] is None
+
+
 # ---------------------------------------------------------------------------
 # TPU kernel-vs-reference tests
 # ---------------------------------------------------------------------------
@@ -875,6 +1049,125 @@ def test_build_moe_tpu_matches_reference(mode: str) -> None:
         w2=w2_cpu.to(device),
         w1_scale=None if w1_scale_cpu is None else w1_scale_cpu.to(device),
         w2_scale=None if w2_scale_cpu is None else w2_scale_cpu.to(device),
+    )
+    actual = out.cpu().float()
+    rel_l2 = (actual - expected).norm() / expected.norm()
+    assert rel_l2 < max_rel_l2
+    torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
+
+
+def _quantize_4d_int4(
+    weight: torch.Tensor, group_size: int | None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantizes [E, K, N] float32 weights into INT4 with 4D [E, B, 1, N] scales."""
+    e, k, n = weight.shape
+    gs = k if group_size is None else group_size
+    blocked = weight.view(e, k // gs, gs, n)
+    scale = (blocked.abs().amax(dim=2, keepdim=True) / 7.0).clamp(min=1e-12)
+    q = torch.round(blocked / scale).clamp(-8, 7).to(torch.int8).view(e, k, n)
+    return q, scale.to(torch.float32)
+
+
+def _pack_signed_int4_words(q: torch.Tensor) -> torch.Tensor:
+    """Packs [E, K, N] INT4 into [E, N, K / 8] int32 words of signed nibbles.
+
+    That is the checkpoint's layout after the loader's offset-8 XOR, which is
+    what the loader hands to _repack_int4_to_fp4_carrier.
+    """
+    nibbles = q.transpose(1, 2).to(torch.int32) & 0xF
+    e, n, k = nibbles.shape
+    nibbles = nibbles.reshape(e, n, k // 8, 8)
+    words = torch.zeros(e, n, k // 8, dtype=torch.int32)
+    for i in range(8):
+        words |= nibbles[..., i] << (4 * i)
+    return words
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize(
+    ("strategy", "group_size"),
+    [("group", 128), ("channel", None)],
+    ids=["group_128", "per_channel"],
+)
+def test_build_moe_tpu_int4_carrier_matches_reference(
+    strategy: str, group_size: int | None
+) -> None:
+    """INT4 experts in the float4 carrier match a float32 reference.
+
+    The compressed-tensors loader's repack runs on the TPU, and build_moe
+    takes its dtypes from the quant method. The test starts from signed
+    nibbles and builds the 4D scales itself, so the loader's offset-8 XOR and
+    its scale reshape stay with the CPU tests. With groups of 128 inputs
+    tokamax dequantizes the weights; with one scale per output channel it
+    quantizes the activations to FP8 instead.
+    """
+    torch.default_generator.manual_seed(0)
+    num_tokens, hidden, intermediate = 17, 256, 256
+    num_experts, topk = 8, 2
+
+    x_cpu = torch.randn(num_tokens, hidden, dtype=torch.bfloat16) * 0.5
+    scores = torch.randn(num_tokens, num_experts).softmax(dim=-1)
+    topk_w_cpu, topk_ids_cpu = torch.topk(scores, k=topk, dim=-1)
+    topk_w_cpu = (topk_w_cpu / topk_w_cpu.sum(dim=-1, keepdim=True)).to(torch.bfloat16)
+    topk_ids_cpu = topk_ids_cpu.to(torch.int32)
+
+    w1_q, w1_scale_cpu = _quantize_4d_int4(
+        torch.randn(num_experts, hidden, 2 * intermediate) * 0.1, group_size
+    )
+    w2_q, w2_scale_cpu = _quantize_4d_int4(
+        torch.randn(num_experts, intermediate, hidden) * 0.1, group_size
+    )
+    expected = _reference_moe(
+        x_cpu, topk_w_cpu, topk_ids_cpu, w1_q, w2_q, w1_scale_cpu, w2_scale_cpu
+    )
+    # Measured on TPU v8i with tokamax 0.0.20, the same on two runs:
+    # relative L2 of 0.65% for groups of 128 and 3.8% per channel, and a worst
+    # element at 0.56 of its tolerance for both. Each bound is about twice that.
+    if strategy == "group":
+        rtol, atol, max_rel_l2 = 2e-2, 2e-2, 1.5e-2
+    else:
+        rtol, atol, max_rel_l2 = 1e-1, 1e-1, 8e-2
+
+    method = VllmCompressedTensorsW4ANInt4MoEMethod(
+        SimpleNamespace(
+            num_bits=4,
+            strategy=strategy,
+            symmetric=True,
+            actorder=None,
+            group_size=group_size,
+        ),
+        None,
+        SimpleNamespace(),
+    )
+    method.enable_routing_moe_weight_carrier()
+
+    device = torch.device("tpu")
+    w1 = _repack_int4_to_fp4_carrier(_pack_signed_int4_words(w1_q), device)
+    w2 = _repack_int4_to_fp4_carrier(_pack_signed_int4_words(w2_q), device)
+    assert w1.dtype == torch.float4_e2m1fn_x2
+    assert w1.shape == (num_experts, hidden, intermediate)
+
+    mesh = jax.sharding.Mesh(np.array([jax.devices()[0]]), ("ep",))
+    moe_fn, reduce_output = moe_adapter.build_moe(
+        mesh=mesh,
+        ep_axis=None,
+        tp_axis=None,
+        activation="silu",
+        sequence_parallel=False,
+        scale_ndim=method.routing_moe_scale_ndim,
+        moe_plan=None,
+        weight_quant_dtype=method.routing_moe_weight_quant_dtype,
+    )
+    assert reduce_output is True
+
+    out = moe_fn(
+        hidden_states=x_cpu.to(device),
+        topk_weights=topk_w_cpu.to(device),
+        topk_ids=topk_ids_cpu.to(device),
+        w1=w1,
+        w2=w2,
+        w1_scale=w1_scale_cpu.to(device),
+        w2_scale=w2_scale_cpu.to(device),
     )
     actual = out.cpu().float()
     rel_l2 = (actual - expected).norm() / expected.norm()

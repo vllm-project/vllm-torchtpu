@@ -96,6 +96,13 @@ def unsupported_reason(layer) -> str | None:
     return None
 
 
+def check_routing_moe_supported(layer) -> None:
+    """Raises ValueError if routing_moe cannot run this layer."""
+    reason = unsupported_reason(layer)
+    if reason is not None:
+        raise _refusal(reason)
+
+
 def _relabel_table(order: tuple[int, ...], local_experts: int) -> list[int]:
     """Kernel expert id of each global expert id.
 
@@ -123,9 +130,12 @@ def _moe_spec(mesh, activation: str, use_sp: bool):
             out_size=out_size,
             dtype=jnp.dtype(jnp.float8_e4m3fn),
             quant=tk_spec.SubchannelQuantSpec(
-                block_size=size, is_replicated_scale=False
+                block_size=size,
+                is_replicated_scale=False,
+                scale_dtype=jnp.dtype(jnp.float32),
             ),
             has_bias=False,
+            has_global_scale=False,
             fused_gate_up=fused_gate_up,
         )
 
@@ -145,7 +155,13 @@ def _moe_spec(mesh, activation: str, use_sp: bool):
     )
 
 
-def _moe_fn(mesh, spec, moe_plan, mesh_expert_order: tuple[int, ...] | None):
+def _moe_fn(
+    mesh,
+    spec,
+    moe_plan,
+    mesh_expert_order: tuple[int, ...] | None,
+    weight_quant_dtype: jnp.dtype | None = None,
+):
     """The JAX function _build_op exports, on global operands laid out by
     spec's partition specs."""
     ep = mesh.shape[EP_AXIS_NAME]
@@ -183,6 +199,7 @@ def _moe_fn(mesh, spec, moe_plan, mesh_expert_order: tuple[int, ...] | None):
             reduce_output=spec.reduce_output,
             plan=moe_plan,
             ep_shard_idx=ep_shard_idx,
+            logical_weight_dtype=weight_quant_dtype,
         )
 
     return moe
@@ -211,6 +228,7 @@ def _build_op(
     remote_scatter: bool,
     use_sp: bool,
     vmem_fraction: float | None,
+    weight_quant_dtype: jnp.dtype | None = None,
 ):
     moe_plan = _moe_plan(remote_scatter, vmem_fraction)
     spec = _moe_spec(mesh, activation, use_sp)
@@ -225,9 +243,12 @@ def _build_op(
         if vmem_fraction is None
         else "_vmem" + repr(vmem_fraction).replace(".", "p").replace("-", "m")
     )
+    name = f"{ROUTING_MOE_OP_NAME}_{activation}_{scatter}_{tokens}{vmem}"
+    if weight_quant_dtype is not None:
+        name = f"{name}_{weight_quant_dtype.name}"
     op = pallas.jax_op(
-        f"{ROUTING_MOE_OP_NAME}_{activation}_{scatter}_{tokens}{vmem}",
-        _moe_fn(mesh, spec, moe_plan, mesh_expert_order),
+        name,
+        _moe_fn(mesh, spec, moe_plan, mesh_expert_order, weight_quant_dtype),
         mesh=mesh,
         input_partition_specs=(
             spec.act_pspec,  # x
@@ -258,7 +279,12 @@ def _refusal(reason: str) -> ValueError:
     )
 
 
-def prebuild_routing_moe(layer, activation: str) -> Any | None:
+def prebuild_routing_moe(
+    layer,
+    activation: str,
+    *,
+    weight_quant_dtype: str | None = None,
+) -> Any | None:
     """Build the routing MoE op for one layer, or None if TPU_USE_ROUTING_MOE is
     off. Raises for a layer it can't run rather than falling back to another
     backend.
@@ -268,9 +294,7 @@ def prebuild_routing_moe(layer, activation: str) -> Any | None:
     """
     if not envs.TPU_USE_ROUTING_MOE:
         return None
-    reason = unsupported_reason(layer)
-    if reason is not None:
-        raise _refusal(reason)
+    check_routing_moe_supported(layer)
     mesh = build_ep_mesh()
     order = ep_rank_order()
     if mesh is None or order is None:
@@ -321,6 +345,9 @@ def prebuild_routing_moe(layer, activation: str) -> Any | None:
         remote_scatter,
         use_sp,
         vmem_fraction,
+        weight_quant_dtype=(
+            None if weight_quant_dtype is None else jnp.dtype(weight_quant_dtype)
+        ),
     )
 
 

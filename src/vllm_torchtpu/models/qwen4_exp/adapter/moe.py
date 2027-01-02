@@ -61,11 +61,15 @@ def _representative_spec(
             w1_quant = w2_quant = None
         case 3:
             dtype = jnp.dtype(jnp.float8_e4m3fn)
-            w1_quant = w2_quant = tensor_spec.BlockScaledQuantSpec(scale_rows=tp_size)
+            w1_quant = w2_quant = tensor_spec.BlockScaledQuantSpec(
+                scale_rows=tp_size, decontiguize=False
+            )
         case 4:
             dtype = jnp.dtype(jnp.float8_e4m3fn)
             w1_quant = w2_quant = tensor_spec.SubchannelQuantSpec(
-                block_size=block, is_replicated_scale=False
+                block_size=block,
+                is_replicated_scale=False,
+                scale_dtype=jnp.dtype(jnp.float32),
             )
         case _:
             raise ValueError(
@@ -87,6 +91,7 @@ def _representative_spec(
             dtype=dtype,
             quant=quant,
             has_bias=False,
+            has_global_scale=False,
             fused_gate_up=fused_gate_up,
         )
 
@@ -119,6 +124,7 @@ def build_moe(
     scale_ndim: int | None,
     moe_plan: plan.RoutingMoEPlan | None = None,
     remote_scatter: bool = False,
+    weight_quant_dtype: str | None = None,
 ) -> tuple[Callable[..., torch.Tensor], bool]:
     """Builds the routed experts of a model as a function of torch tensors.
 
@@ -134,6 +140,8 @@ def build_moe(
       remote_scatter: Opt-in token-owner scatter
         (`RoutingMoEPlan(remote_scatter=True)`). Mutually exclusive with
         passing a non-None moe_plan.
+      weight_quant_dtype: Optional logical weight dtype name when weights use a
+        same-bitwidth carrier dtype.
 
     Returns:
       A ``(moe, reduce_output)`` pair where ``reduce_output`` reports whether
@@ -164,6 +172,9 @@ def build_moe(
         sequence_parallel=sequence_parallel,
         scale_ndim=scale_ndim,
         moe_plan=moe_plan,
+        weight_quant_dtype=(
+            None if weight_quant_dtype is None else jnp.dtype(weight_quant_dtype)
+        ),
     )
 
 
@@ -177,6 +188,7 @@ def _build_moe_cached(
     sequence_parallel: bool,
     scale_ndim: int | None,
     moe_plan: plan.RoutingMoEPlan | None,
+    weight_quant_dtype: jnp.dtype | None = None,
 ) -> tuple[Callable[..., torch.Tensor], bool]:
     """Caches op registration per routing-MoE plan."""
     remote_scatter = moe_plan is not None and bool(moe_plan.remote_scatter)
@@ -223,11 +235,13 @@ def _build_moe_cached(
             reduce_output=spec.reduce_output,
             plan=moe_plan,
             ep_shard_idx=ep_shard_idx,
+            logical_weight_dtype=weight_quant_dtype,
         )
 
     # Include the plan hash and sharding/scale tags so distinct ops get unique
     # registrations and compile-cache entries.
-    plan_hash = hashlib.sha256(repr(moe_plan).encode()).hexdigest()[:8]
+    plan_key = (moe_plan, weight_quant_dtype)
+    plan_hash = hashlib.sha256(repr(plan_key).encode()).hexdigest()[:8]
     tokens = "sp" if sequence_parallel else "replicated"
     sharding = f"ep_{ep_axis or 'none'}_tp_{tp_axis or 'none'}"
     scales = f"scale{scale_ndim}d" if scale_ndim is not None else "unquant"

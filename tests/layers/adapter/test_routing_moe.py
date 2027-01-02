@@ -37,6 +37,7 @@ from tokamax._src.ops.experimental.routing_moe.common import (
 from tokamax._src.ops.experimental.routing_moe.common import spec as tk_spec
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as tk_gmm_plan
 from tokamax._src.ops.experimental.routing_moe.gmm import spec as tk_gmm_spec
+from tokamax._src.ops.experimental.routing_moe.layer import modular as tk_modular
 from tokamax._src.ops.experimental.routing_moe.layer import plan as tk_plan
 
 import vllm_torchtpu.envs as envs
@@ -205,9 +206,12 @@ def _resolved_gmm_plan(gmm_plan):
             out_size=out_size,
             dtype=jnp.dtype(jnp.float8_e4m3fn),
             quant=tk_spec.SubchannelQuantSpec(
-                block_size=in_size, is_replicated_scale=False
+                block_size=in_size,
+                is_replicated_scale=False,
+                scale_dtype=jnp.dtype(jnp.float32),
             ),
             has_bias=False,
+            has_global_scale=False,
             fused_gate_up=fused_gate_up,
         )
 
@@ -389,6 +393,151 @@ def test_identity_ep_order_needs_no_relabelling():
     assert seen[0][2] is None
 
 
+@pytest.mark.parametrize(
+    "weight_quant_dtype, want",
+    [
+        ("int4", jnp.dtype(jnp.int4)),
+        # What FP8 layers pass: no dtype may be made up for them.
+        (None, None),
+    ],
+    ids=["int4", "unset"],
+)
+def test_prebuild_forwards_weight_quant_dtype(weight_quant_dtype, want):
+    seen_kw = []
+    layer = _layer()
+    mesh = SimpleNamespace(shape={bridge.EP_AXIS_NAME: _STUB_EP})
+    vllm_config = SimpleNamespace(additional_config={})
+    with (
+        patch.object(
+            bridge, "get_current_vllm_config_or_none", return_value=vllm_config
+        ),
+        patch.object(bridge, "build_ep_mesh", return_value=mesh),
+        patch.object(bridge, "ep_mesh_index", return_value=0),
+        patch.object(bridge, "ep_rank_order", return_value=(0, 1)),
+        patch.object(
+            bridge,
+            "_build_op",
+            side_effect=lambda *args, **kw: seen_kw.append(kw) or "op",
+        ),
+    ):
+        assert (
+            bridge.prebuild_routing_moe(
+                layer,
+                activation="silu",
+                weight_quant_dtype=weight_quant_dtype,
+            )
+            == "op"
+        )
+    (kw,) = seen_kw
+    assert kw.keys() == {"weight_quant_dtype"}
+    # numpy reads None as float64, so `==` can't tell an unset dtype from one
+    # made up by jnp.dtype(None).
+    if want is None:
+        assert kw["weight_quant_dtype"] is None
+    else:
+        assert kw["weight_quant_dtype"] is not None
+        assert kw["weight_quant_dtype"] == want
+
+
+@pytest.mark.parametrize("use_sp", [True, False], ids=["distinct", "replicated"])
+def test_moe_spec_is_one_tokamax_accepts(use_sp):
+    """tokamax builds the bridge's representative spec, so a change to its spec
+    fields fails here and not only on a TPU."""
+    mesh = jax.sharding.AbstractMesh((_STUB_EP,), (bridge.EP_AXIS_NAME,))
+    spec = bridge._moe_spec(mesh, "silu", use_sp)
+    assert spec.use_sp is use_sp
+    assert spec.reduce_output is True
+
+
+@pytest.mark.parametrize(
+    "vmem_fraction, vmem_suffix",
+    [(None, ""), (0.6, "_vmem0p6")],
+    ids=["default_vmem", "vmem_0.6"],
+)
+def test_build_op_wires_plan_name_and_logical_weight_dtype(vmem_fraction, vmem_suffix):
+    """_build_op gives an INT4 op its own name and hands the carrier weights to
+    tokamax with their logical dtype. Its plan is the one an FP8 op gets: the
+    accumulator dtype stays tokamax's choice."""
+    mesh = SimpleNamespace(shape={bridge.EP_AXIS_NAME: _STUB_EP})
+    captured = {}
+
+    def _fake_moe_spec(_mesh, activation, use_sp):
+        return SimpleNamespace(
+            activation=activation,
+            tp_axis=None,
+            ep_axis=bridge.EP_AXIS_NAME,
+            use_sp=use_sp,
+            reduce_output=True,
+            act_pspec=None,
+            w1_pspec=None,
+            w2_pspec=None,
+            w1_scale_pspec=None,
+            w2_scale_pspec=None,
+            ep_shard_idx_pspec=None,
+            out_pspec=None,
+        )
+
+    def _fake_jax_op(name, fn, **_kwargs):
+        captured["name"] = name
+        captured["fn"] = fn
+        return SimpleNamespace(register_fake=lambda _f: None)
+
+    modular_calls = []
+
+    def _fake_modular(*args, **kwargs):
+        modular_calls.append((args, kwargs))
+        return args[0]
+
+    with (
+        patch.object(bridge, "_moe_spec", side_effect=_fake_moe_spec),
+        patch.object(bridge.pallas, "jax_op", side_effect=_fake_jax_op),
+        patch.object(tk_modular, "routing_moe", side_effect=_fake_modular),
+    ):
+        bridge._build_op.__wrapped__(
+            mesh,
+            "silu",
+            None,
+            False,
+            False,
+            vmem_fraction,
+            weight_quant_dtype=jnp.dtype(jnp.int4),
+        )
+        raw_w1 = jnp.array([[[0, 3], [-5, 7]]], dtype=jnp.int4)
+        raw_w2 = jnp.array([[[-8, 1], [2, -1]]], dtype=jnp.int4)
+        w1_carrier = jax.lax.bitcast_convert_type(raw_w1, jnp.float4_e2m1fn)
+        w2_carrier = jax.lax.bitcast_convert_type(raw_w2, jnp.float4_e2m1fn)
+        captured["fn"](
+            jnp.zeros((1, 2), jnp.bfloat16),
+            jnp.ones((1, 1), jnp.float32),
+            jnp.zeros((1, 1), jnp.int32),
+            w1_carrier,
+            w2_carrier,
+            jnp.ones((1, 1, 1, 2), jnp.float32),
+            jnp.ones((1, 1, 1, 2), jnp.float32),
+            jnp.zeros((1,), jnp.int32),
+        )
+
+    expected_plan = (
+        None
+        if vmem_fraction is None
+        else tk_plan.RoutingMoEPlan(
+            remote_scatter=None,
+            gmm_plan=tk_gmm_plan.RoutingGmmPlan(vmem_usage_fraction=vmem_fraction),
+        )
+    )
+    assert (
+        captured["name"]
+        == f"pallas::routing_moe_silu_local_replicated{vmem_suffix}_int4"
+    )
+    assert len(modular_calls) == 1
+    args, kwargs = modular_calls[0]
+    assert args[3] is w1_carrier
+    assert args[4] is w2_carrier
+    assert kwargs["logical_weight_dtype"] == jnp.dtype(jnp.int4)
+    assert kwargs["plan"] == expected_plan
+    assert kwargs["plan"] is None or kwargs["plan"].gmm_plan.acc_dtype is None
+
+
 def test_relabel_table():
     """Mesh index m holds EP rank order[m]'s experts, and the kernel reads
     expert e as mesh index e // local_experts."""
@@ -503,3 +652,88 @@ def test_op_body_matches_a_reference(two_devices, use_sp, order, moe_plan, padde
     # of tests/models/qwen4_exp/test_qwen4_exp_moe.py).
     assert np.linalg.norm(got - want) / np.linalg.norm(want) < 5e-2
     np.testing.assert_allclose(got, want, rtol=1e-1, atol=1e-1)
+
+
+def _quantize_int4(w, group):
+    """INT4 [E, K, N] with one scale per `group` inputs of an output channel,
+    [E, K / group, 1, N]."""
+    e, k, n = w.shape
+    blocks = w.reshape(e, k // group, group, n)
+    amax = np.maximum(np.abs(blocks).max(axis=2, keepdims=True), 1e-12)
+    scale = (amax / 7.0).astype(np.float32)
+    q = np.rint(blocks / scale).clip(-8, 7).astype(np.int8).reshape(e, k, n)
+    return q, scale
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("group", [128, 512], ids=["group_128", "group_512"])
+@pytest.mark.parametrize("remote_scatter", [True, False], ids=["remote", "local"])
+@pytest.mark.parametrize("use_sp", [True, False], ids=["distinct", "replicated"])
+def test_op_body_int4_carrier_matches_a_reference(
+    two_devices, use_sp, remote_scatter, group
+):
+    """INT4 experts in the float4 carrier the compressed-tensors loader hands
+    the op, which reads them back as INT4, against a float32 reference with
+    the same INT4 weights, on a 2-device EP mesh. With groups of 128 inputs
+    the kernel dequantizes the weights; with groups of 512 it quantizes the
+    activations to FP8 instead, so the bound is wider. Half of the rows are
+    padded. The plan leaves the accumulator dtype to tokamax, as serving does.
+    remote_scatter=False leaves the plan's field unset, as serving does, and
+    tokamax resolves an unset field to local scatter."""
+    ep, local, hidden, inter, topk, rows = 2, 4, 1024, 512, 2, 16
+    rng = np.random.default_rng(0)
+    w1 = rng.standard_normal((ep * local, hidden, 2 * inter)).astype(np.float32) * 0.1
+    w2 = rng.standard_normal((ep * local, inter, hidden)).astype(np.float32) * 0.1
+    w1_q, w1_scale = _quantize_int4(w1, group)
+    w2_q, w2_scale = _quantize_int4(w2, group)
+    tokens = ep * rows if use_sp else rows
+    x = np.asarray(rng.standard_normal((tokens, hidden)) * 0.5, jnp.bfloat16)
+    gating = rng.standard_normal((tokens, ep * local)).astype(np.float32)
+    weights, ids = _topk(gating, topk)
+    pad = np.arange(tokens) < tokens // 2
+    weights[pad] = 0.0
+
+    mesh = Mesh(np.asarray(two_devices), (bridge.EP_AXIS_NAME,))
+    spec = bridge._moe_spec(mesh, "silu", use_sp)
+
+    def put(a, spec):
+        return jax.device_put(a, NamedSharding(mesh, spec))
+
+    def carrier(q):
+        # The float4 array whose bits are q's two's-complement nibbles.
+        return (q.astype(np.uint8) & 0xF).view(jnp.float4_e2m1fn)
+
+    moe_plan = bridge._moe_plan(remote_scatter, None)
+    moe = bridge._moe_fn(mesh, spec, moe_plan, None, jnp.dtype(jnp.int4))
+    out = jax.jit(moe)(
+        put(x, spec.act_pspec),
+        put(weights, spec.act_pspec),
+        put(ids.astype(np.int32), spec.act_pspec),
+        put(carrier(w1_q), spec.w1_pspec),
+        put(carrier(w2_q), spec.w2_pspec),
+        put(w1_scale, spec.w1_scale_pspec),
+        put(w2_scale, spec.w2_scale_pspec),
+        put(np.arange(ep, dtype=np.int32), spec.ep_shard_idx_pspec),
+    )
+
+    def dequant(q, scale):
+        e, k, n = q.shape
+        blocks = q.reshape(e, k // group, group, n).astype(np.float32)
+        return (blocks * scale).reshape(e, k, n)
+
+    want = _reference_moe(
+        x.astype(np.float32),
+        weights,
+        ids,
+        dequant(w1_q, w1_scale),
+        dequant(w2_q, w2_scale),
+    )
+    got = np.asarray(out, np.float32)
+    np.testing.assert_array_equal(got[pad], 0.0)
+    rel_l2 = np.linalg.norm(got - want) / np.linalg.norm(want)
+    # Measured on TPU v8i with tokamax 0.0.20, the same on two runs:
+    # groups of 128, 0.6% with local scatter and 2.1% with remote scatter, whose
+    # rows travel as FP8; groups of 512, 4.0% to 5.2%. Each bound is about
+    # twice the worst case it covers. Reading the carrier as FP4 gives over 900%.
+    bound = {128: 5e-2 if remote_scatter else 1.5e-2, 512: 1e-1}[group]
+    assert rel_l2 < bound

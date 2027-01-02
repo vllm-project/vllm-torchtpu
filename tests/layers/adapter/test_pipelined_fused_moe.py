@@ -29,8 +29,8 @@ from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
     enable_pipelined_collective_and_compute,
     pipelined_fused_moe_gmm,
 )
-from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a16 import (  # noqa: E501
-    VllmCompressedTensorsW4A16MoEMethod,
+from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_int4 import (  # noqa: E501
+    VllmCompressedTensorsW4ANInt4MoEMethod,
 )
 from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_mxfp4 import (  # noqa: E501
     VllmCompressedTensorsW4ANMxfp4MoEMethod,
@@ -87,7 +87,7 @@ def test_enable_pipelined_collective_allows_pcp():
         VllmUnquantizedFusedMoEMethod,
         VllmMxfp4MoEMethod,
         VllmNvfp4MoEMethod,
-        VllmCompressedTensorsW4A16MoEMethod,
+        VllmCompressedTensorsW4ANInt4MoEMethod,
         VllmCompressedTensorsW4ANMxfp4MoEMethod,
     ],
 )
@@ -332,7 +332,7 @@ def test_fp8_all_gather_alone_claims_the_collectives():
         VllmUnquantizedFusedMoEMethod,
         VllmMxfp4MoEMethod,
         VllmNvfp4MoEMethod,
-        VllmCompressedTensorsW4A16MoEMethod,
+        VllmCompressedTensorsW4ANInt4MoEMethod,
         VllmCompressedTensorsW4ANMxfp4MoEMethod,
     ):
         with (
@@ -965,7 +965,8 @@ class TestMoEForwardPrecisionBranches:
         layer.w13_weight_scale = torch.ones(4, 1, 1, dtype=torch.float32)
         layer.w2_weight_scale = torch.ones(4, 1, 1, dtype=torch.float32)
 
-        method = MagicMock(spec=VllmCompressedTensorsW4A16MoEMethod)
+        method = MagicMock(spec=VllmCompressedTensorsW4ANInt4MoEMethod)
+        method._use_routing_moe_layout = False
         x = torch.randn(4, 64, dtype=torch.bfloat16)
         router_logits = torch.randn(4, 8, dtype=torch.bfloat16)
         topk_weights = torch.ones(4, 8, dtype=torch.bfloat16) * 0.125
@@ -976,23 +977,23 @@ class TestMoEForwardPrecisionBranches:
 
         with (
             patch(
-                "vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a16.moe_routing.route",
+                "vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_int4.moe_routing.route",
                 return_value=(topk_weights, topk_ids),
             ),
             patch(
-                "vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a16.enable_pipelined_collective_and_compute",
+                "vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_int4.enable_pipelined_collective_and_compute",
                 return_value=pipelined,
             ),
             patch(
-                "vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a16.fused_moe_gmm",
+                "vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_int4.fused_moe_gmm",
                 mock_fused,
             ),
             patch(
-                "vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a16.pipelined_fused_moe_gmm",
+                "vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_int4.pipelined_fused_moe_gmm",
                 mock_pipelined,
             ),
         ):
-            out = VllmCompressedTensorsW4A16MoEMethod.apply_monolithic(
+            out = VllmCompressedTensorsW4ANInt4MoEMethod.apply_monolithic(
                 method, layer, x, router_logits
             )
 
