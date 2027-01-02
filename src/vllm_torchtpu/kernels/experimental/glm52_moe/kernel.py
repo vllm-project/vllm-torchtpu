@@ -143,8 +143,9 @@ def _fused_ep_moe_kernel(
     a2a_s_acc_x2_hbm,  # (expert_buffer_count, ...) or (2, expert_buffer_count, ...)
     a2a_g_hbm,  # (num_experts, bt, t_packing, h_per_t)
     tokens_fp8_hbm,  # None | (local_num_tokens, t_packing, h_per_t) fp8
+    shared_partial_hbm,  # None | (2, bt, hidden_size) bf16 TP2 shared partial
     # --- HBM output ---
-    output_hbm,  # (local_num_tokens, hidden_size)
+    output_hbm,  # (local_num_tokens, hidden_size) or (2, bt, hidden_size)
     # --- SMEM scratch ---
     t2e_routing_x2_smem,  # (2, bt, padded_top_k)
     d2e_count_x2_smem,  # (2, num_devices, 1, padded_num_experts)
@@ -195,6 +196,13 @@ def _fused_ep_moe_kernel(
     scatter_stage_vmem,  # (1, t_packing, h_per_t) t_dtype — unused scratch
     scatter_stage_sem,  # DMA(1,) — unused scratch
     scatter_local_prefix_x2_smem,  # (1, 1, 1) int32 — unused scratch
+    b_shared_peer_vmem,  # None | (bt, hidden_size) bf16 — TP2 peer shared partial
+    b_shared_mine_vmem,  # None | (bt, hidden_size) bf16 — TP2 local shared partial
+    shared_send_sem,  # None | DMA — TP2 shared partial send sem
+    shared_recv_sem,  # None | DMA — TP2 shared partial recv sem
+    shared_mine_sem,  # None | DMA — TP2 local shared partial load sem
+    tp2_out_send_sem,  # None | DMA — TP2 direct output push send sem
+    tp2_out_recv_sem,  # None | DMA — TP2 direct output push recv sem
     *,
     # Static params
     decode_prefetch: bool,
@@ -208,9 +216,16 @@ def _fused_ep_moe_kernel(
     btc: int,
     bts: int,
     quant_block_k: int | None = None,
+    routed_output_scale: float = 1.0,
+    tp2_gather_output: bool = False,
 ):
     # ===== Dimension extraction =====
     my_id = rank_ref[0]
+    has_tp2_peer = rank_ref.shape[0] >= 3
+    tp_peer = rank_ref[1] if has_tp2_peer else my_id
+    my_tp_slot = rank_ref[2] if has_tp2_peer else jnp.int32(0)
+    peer_tp_slot = jnp.int32(1) - my_tp_slot
+    has_shared_partial = shared_partial_hbm is not None
     num_devices = lax.axis_size(dp_axis_name)
     local_num_tokens = tokens_hbm.shape[0]
     local_num_experts, intermediate_size, hidden_size = w2_hbm.shape
@@ -1523,9 +1538,40 @@ def _fused_ep_moe_kernel(
                 out_buf_id, pl.ds(out_offset, acc_bt), pl.ds(0, hidden_size)
             ]
             with jax.named_scope("acc_store_vmem"):
-                target[...] = output_tile.reshape(acc_bt, hidden_size).astype(
+                routed_bf16 = output_tile.reshape(acc_bt, hidden_size).astype(
                     output_hbm.dtype
                 )
+                if routed_output_scale != 1.0:
+                    routed_bf16 = (
+                        routed_bf16.astype(jnp.float32)
+                        * jnp.float32(routed_output_scale)
+                    ).astype(output_hbm.dtype)
+                if has_shared_partial:
+                    my_sp = b_shared_mine_vmem[pl.ds(tile_start, acc_bt)].astype(
+                        jnp.float32
+                    )
+                    peer_sp = b_shared_peer_vmem[pl.ds(tile_start, acc_bt)].astype(
+                        jnp.float32
+                    )
+                    shared_sum = (my_sp + peer_sp).astype(output_hbm.dtype)
+                    routed_bf16 = (
+                        routed_bf16.astype(jnp.float32) + shared_sum.astype(jnp.float32)
+                    ).astype(output_hbm.dtype)
+                target[...] = routed_bf16
+
+        if has_shared_partial:
+            # Peer shared partial was pushed at kernel entry (~160 us earlier);
+            # both remote recv and local HBM load have long since completed.
+            pltpu.make_async_copy(
+                src_ref=b_shared_peer_vmem,
+                dst_ref=b_shared_peer_vmem,
+                sem=shared_recv_sem,
+            ).wait()
+            pltpu.make_async_copy(
+                src_ref=b_shared_mine_vmem,
+                dst_ref=b_shared_mine_vmem,
+                sem=shared_mine_sem,
+            ).wait()
 
         # The next buffer starts before this one is waited on. Separate DMA
         # counters prevent its completions from satisfying the current wait.
@@ -1554,6 +1600,24 @@ def _fused_ep_moe_kernel(
     @jax.named_scope("output_store")
     def start_send_bo(*, bt_id, priority=0):
         out_buf_id = a2a_bank_for_bt(bt_id)  # b_output + store sem are K-deep
+        if tp2_gather_output:
+            # Index the untiled batch axis (dim 0 of `(2, bt, hidden_size)`) so
+            # downstream `(16, 128)` HBM tiling cannot break `bt=24` alignment.
+            dst_slice = output_hbm.at[my_tp_slot]
+            pltpu.make_async_copy(
+                src_ref=b_output_x2_vmem.at[out_buf_id],
+                dst_ref=dst_slice,
+                sem=local_sems.at[out_buf_id, 7],
+            ).start(priority=priority)
+            pltpu.make_async_remote_copy(
+                src_ref=b_output_x2_vmem.at[out_buf_id],
+                dst_ref=dst_slice,
+                send_sem=tp2_out_send_sem,
+                recv_sem=tp2_out_recv_sem,
+                device_id=get_mesh_device_id(tp_peer),
+                device_id_type=pl.DeviceIdType.MESH,
+            ).start(priority=priority)
+            return
         bt_start = bt_id * bt
         pltpu.make_async_copy(
             src_ref=b_output_x2_vmem.at[out_buf_id],
@@ -1568,6 +1632,24 @@ def _fused_ep_moe_kernel(
 
         @pl.when(is_valid)
         def _():
+            if tp2_gather_output:
+                ref = b_output_x2_vmem.at[out_buf_id]
+                pltpu.make_async_copy(
+                    src_ref=ref,
+                    dst_ref=ref,
+                    sem=local_sems.at[out_buf_id, 7],
+                ).wait()
+                pltpu.make_async_copy(
+                    src_ref=ref,
+                    dst_ref=ref,
+                    sem=tp2_out_send_sem,
+                ).wait()
+                pltpu.make_async_copy(
+                    src_ref=ref,
+                    dst_ref=ref,
+                    sem=tp2_out_recv_sem,
+                ).wait()
+                return
             bt_start = bt_id * bt
             ref = output_hbm.at[pl.ds(bt_start, bt)]
             pltpu.make_async_copy(
@@ -1816,6 +1898,24 @@ def _fused_ep_moe_kernel(
     # ===== Kernel start =====
     sync_barrier()
 
+    if has_shared_partial:
+        # Overlap TP2 shared-expert peer exchange with the entire ~165 us MoE
+        # routing + expert FFN body: push peer's slice straight into peer VMEM
+        # and prefetch our own slice from HBM.
+        pltpu.make_async_remote_copy(
+            src_ref=shared_partial_hbm.at[peer_tp_slot],
+            dst_ref=b_shared_peer_vmem,
+            send_sem=shared_send_sem,
+            recv_sem=shared_recv_sem,
+            device_id=get_mesh_device_id(tp_peer),
+            device_id_type=pl.DeviceIdType.MESH,
+        ).start()
+        pltpu.make_async_copy(
+            src_ref=shared_partial_hbm.at[my_tp_slot],
+            dst_ref=b_shared_mine_vmem,
+            sem=shared_mine_sem,
+        ).start()
+
     if use_gather_bank and use_fixed_gather_banks:
         # ---- Fixed-K single K-deep software pipeline ----
         # Only K gather banks are live (not num_bt), decoupling gather-overlap
@@ -1930,6 +2030,15 @@ def _fused_ep_moe_kernel(
         wait_store_output(bt_id=jnp.int32(num_bt - 2))
         wait_store_output(bt_id=jnp.int32(num_bt - 1))
 
+    if has_shared_partial:
+        # Drain outbound send semaphore cleanly before kernel exit (transfer
+        # completed during expert FFN).
+        pltpu.make_async_copy(
+            src_ref=b_shared_peer_vmem,
+            dst_ref=b_shared_peer_vmem,
+            sem=shared_send_sem,
+        ).wait()
+
 
 # ---------------------------------------------------------------------------
 # Outer function
@@ -1947,6 +2056,8 @@ def _fused_ep_moe_kernel(
         "quant_block_k",
         "cross_expert_prefetch_mode",
         "fixed_gather_banks",
+        "routed_output_scale",
+        "tp2_gather_output",
     ],
 )
 def fused_ep_moe_v2(
@@ -1974,6 +2085,10 @@ def fused_ep_moe_v2(
     # per-block banking. num_bt <= 1 (decode) => no overlap.
     fixed_gather_banks: int | None = 2,
     dp_axis_name: str = "data",
+    shared_partial: jax.Array | None = None,
+    routed_output_scale: float = 1.0,
+    tp2_peer_info: jax.Array | None = None,
+    tp2_gather_output: bool = False,
 ):
     if cross_expert_prefetch_mode not in ("none", "full"):
         raise ValueError(f"Unsupported {cross_expert_prefetch_mode=}")
@@ -2138,6 +2253,23 @@ def fused_ep_moe_v2(
     use_bt_scatter_bank = enable_bt_scatter_overlap and num_bt > 1
     use_gather_bank = num_bt > 1
     use_bt_banking = use_bt_scatter_bank or use_gather_bank
+    has_shared_partial = shared_partial is not None
+    if (has_shared_partial or tp2_gather_output) and (
+        tp2_peer_info is None or num_bt != 1
+    ):
+        raise ValueError(
+            "In-kernel TP2 shared_partial / tp2_gather_output requires "
+            f"num_bt == 1 and tp2_peer_info (got num_bt={num_bt})"
+        )
+    if shared_partial is not None and shared_partial.shape != (
+        ep_size * 2 * bt,
+        hidden_size,
+    ):
+        raise ValueError(
+            f"shared_partial shape {shared_partial.shape} != "
+            f"({ep_size * 2 * bt}, {hidden_size})"
+        )
+    routed_output_scale = float(routed_output_scale)
     use_fixed_gather_banks = (
         use_gather_bank
         and fixed_gather_banks is not None
@@ -2163,6 +2295,10 @@ def fused_ep_moe_v2(
     if use_gather_bank:
         scope_name += f"-gather_banks_{_gather_bank_count}"
     scope_name += "-act_quant"
+    if has_shared_partial:
+        scope_name += "-tp2_shared"
+    if tp2_gather_output:
+        scope_name += "-tp2_out"
 
     scratch_shapes = (
         # SMEM: routing/metadata
@@ -2261,8 +2397,20 @@ def fused_ep_moe_v2(
             (1, 1, 1),
             jnp.int32,
         ),  # scatter_local_prefix
+        pltpu.VMEM((bt, hidden_size), out_dtype) if has_shared_partial else None,
+        pltpu.VMEM((bt, hidden_size), out_dtype) if has_shared_partial else None,
+        pltpu.SemaphoreType.DMA if has_shared_partial else None,
+        pltpu.SemaphoreType.DMA if has_shared_partial else None,
+        pltpu.SemaphoreType.DMA if has_shared_partial else None,
+        pltpu.SemaphoreType.DMA if tp2_gather_output else None,
+        pltpu.SemaphoreType.DMA if tp2_gather_output else None,
     )
 
+    out_shape = (
+        jax.ShapeDtypeStruct((2, bt, hidden_size), out_dtype)
+        if tp2_gather_output
+        else jax.ShapeDtypeStruct((local_num_tokens, hidden_size), out_dtype)
+    )
     fused_moe = jax.named_scope(scope_name)(
         pl.pallas_call(
             functools.partial(
@@ -2278,8 +2426,10 @@ def fused_ep_moe_v2(
                 btc=btc,
                 bts=bts,
                 quant_block_k=quant_block_k,
+                routed_output_scale=routed_output_scale,
+                tp2_gather_output=tp2_gather_output,
             ),
-            out_shape=jax.ShapeDtypeStruct((local_num_tokens, hidden_size), out_dtype),
+            out_shape=out_shape,
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=1,
                 in_specs=[
@@ -2296,6 +2446,7 @@ def fused_ep_moe_v2(
                     hbm_spec,  # a2a_s_acc
                     hbm_spec,  # a2a_g
                     hbm_spec,  # tokens_fp8
+                    hbm_spec if has_shared_partial else None,  # shared_partial
                 ],
                 out_specs=pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM),
                 scratch_shapes=scratch_shapes,
@@ -2316,7 +2467,7 @@ def fused_ep_moe_v2(
     @jax.shard_map(
         mesh=mesh,
         in_specs=(
-            P(dp_axis_name),  # EP rank
+            P(dp_axis_name),  # EP rank (or [rank, tp_peer, my_slot])
             P(dp_axis_name),  # tokens
             P(dp_axis_name),  # w1
             P(dp_axis_name),  # w2
@@ -2330,6 +2481,7 @@ def fused_ep_moe_v2(
             P(),  # a2a_s_acc
             P(),  # a2a_g
             P(),  # tokens_fp8
+            P(dp_axis_name) if has_shared_partial else None,  # shared_partial
         ),
         out_specs=P(dp_axis_name),
         check_vma=False,
@@ -2349,9 +2501,10 @@ def fused_ep_moe_v2(
         a2a_s_acc_hbm_scratch,
         a2a_g_hbm_scratch,
         tokens_fp8_hbm_scratch,
+        shared_partial_local,
     ):
-        return fused_moe(
-            rank_local.reshape(1),
+        out = fused_moe(
+            rank_local.reshape(-1),
             pltpu.with_memory_space_constraint(tokens, pltpu.HBM),
             pltpu.with_memory_space_constraint(w1, pltpu.HBM),
             pltpu.with_memory_space_constraint(w2, pltpu.HBM),
@@ -2369,7 +2522,16 @@ def fused_ep_moe_v2(
             pltpu.with_memory_space_constraint(a2a_s_acc_hbm_scratch, pltpu.HBM),
             pltpu.with_memory_space_constraint(a2a_g_hbm_scratch, pltpu.HBM),
             pltpu.with_memory_space_constraint(tokens_fp8_hbm_scratch, pltpu.HBM),
+            (
+                None
+                if shared_partial_local is None
+                else pltpu.with_memory_space_constraint(
+                    shared_partial_local.astype(out_dtype).reshape(2, bt, hidden_size),
+                    pltpu.HBM,
+                )
+            ),
         )
+        return out.reshape(2 * bt, hidden_size) if tp2_gather_output else out
 
     a2a_s_shape = (expert_buffer_count, a2a_max_tokens, t_packing, h_per_t)
     if use_bt_banking:
@@ -2385,8 +2547,9 @@ def fused_ep_moe_v2(
     a2a_g_hbm_scratch = pl.empty(a2a_g_shape, out_dtype)
     tokens_fp8_hbm_scratch = pl.empty((local_num_tokens, t_packing, h_per_t), t_dtype)
 
+    rank_arg = rank if tp2_peer_info is None else tp2_peer_info
     return kernel(
-        rank,
+        rank_arg,
         tokens,
         w1,
         w2,
@@ -2400,4 +2563,5 @@ def fused_ep_moe_v2(
         a2a_s_acc_hbm_scratch,
         a2a_g_hbm_scratch,
         tokens_fp8_hbm_scratch,
+        shared_partial,
     )

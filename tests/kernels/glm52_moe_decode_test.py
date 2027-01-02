@@ -252,8 +252,9 @@ def test_decode_buckets_and_nan_padding_mask(tokens_per_rank):
     assert np.isfinite(perm_out.astype(np.float32)).all()
     np.testing.assert_array_equal(perm_out[2:], 0)
 
-    # Fused shared-expert partial reduce-scatter matches external TP2 all-reduce
-    # + post-add bit-for-bit, and HLO emits zero standalone topk HBM pads.
+    # Fused shared-expert partial in-kernel TP2 peer-DMA matches external TP2
+    # all-reduce + routed_output_scale + post-add bit-for-bit, and HLO emits
+    # zero standalone reduce-scatter / all-gather / multiply_add / topk pads.
     sp_arr = jax.device_put(
         jnp.asarray(rng.standard_normal((ep * tokens_per_rank, hidden)), jnp.bfloat16),
         sh,
@@ -287,12 +288,15 @@ def test_decode_buckets_and_nan_padding_mask(tokens_per_rank):
             scale=2.5,
             renormalize=True,
             shared_partial=sp_a,
-            routed_output_scale=1.5,
+            routed_output_scale=2.5,
         )
     )
     compiled = fused_fn.lower(x_in, g_in, sp_arr).compile()
     hlo_text = compiled.as_text()
-    assert "reduce-scatter(" in hlo_text
+    assert "reduce-scatter(" not in hlo_text
+    assert "all-gather(" not in hlo_text
+    assert "multiply_add_fusion" not in hlo_text
+    assert "tp2_shared-tp2_out" in hlo_text
     assert "pad.topk_weights_hbm" not in hlo_text
     assert "pad.topk_ids_hbm" not in hlo_text
 
@@ -307,11 +311,70 @@ def test_decode_buckets_and_nan_padding_mask(tokens_per_rank):
         )
         se_sum[g0] = s
         se_sum[g1] = s
-    scaled_routed = (full.astype(np.float32) * 1.5).astype(full.dtype)
+    scaled_routed = (full.astype(np.float32) * 2.5).astype(full.dtype)
     ref_fused = (scaled_routed.astype(np.float32) + se_sum.astype(np.float32)).astype(
         full.dtype
     )
     np.testing.assert_array_equal(got_fused.view(np.uint16), ref_fused.view(np.uint16))
+
+    # Verify compatibility with a downstream (16, 128)-tiled residual+norm
+    # consumer (mirrors the full decode backbone where bt=24 is not divisible
+    # by 16 on dim 0 if output_hbm were left 2-D).
+    def fused_with_norm(x_a, g_a, sp_a, res_a):
+        y = decode(
+            x_a,
+            w13,
+            w2,
+            s13,
+            s2,
+            g_a,
+            rank,
+            bias,
+            mesh=mesh,
+            groups=groups,
+            scale=2.5,
+            renormalize=True,
+            shared_partial=sp_a,
+            routed_output_scale=2.5,
+        )
+        summed = (y.astype(jnp.float32) + res_a.astype(jnp.float32)).astype(y.dtype)
+        var = jnp.mean(summed.astype(jnp.float32) ** 2, axis=-1, keepdims=True)
+        return (summed.astype(jnp.float32) * jax.lax.rsqrt(var + 1e-6)).astype(y.dtype)
+
+    res_np = rng.standard_normal(x_in.shape).astype(np.float32)
+    res_arr = jax.device_put(jnp.asarray(res_np, dtype=jnp.bfloat16), sh)
+    norm_out = np.asarray(jax.jit(fused_with_norm)(x_in, g_in, sp_arr, res_arr))
+    res_bf16 = np.asarray(res_arr).reshape(ep, tokens_per_rank, hidden)
+    ref_sum = (ref_fused.astype(np.float32) + res_bf16.astype(np.float32)).astype(
+        ref_fused.dtype
+    )
+    ref_var = np.mean(ref_sum.astype(np.float32) ** 2, axis=-1, keepdims=True)
+    ref_norm = (ref_sum.astype(np.float32) / np.sqrt(ref_var + 1e-6)).astype(
+        ref_fused.dtype
+    )
+    assert np.isfinite(norm_out).all()
+    np.testing.assert_allclose(
+        norm_out.reshape(ep, tokens_per_rank, hidden).astype(np.float32),
+        ref_norm.astype(np.float32),
+        rtol=2e-2,
+        atol=2e-2,
+    )
+
+    with pytest.raises(NotImplementedError, match="TP2 token-replica pairs"):
+        decode(
+            x_in,
+            w13,
+            w2,
+            s13,
+            s2,
+            g_in,
+            rank,
+            bias,
+            mesh=mesh,
+            groups=(tuple(range(ep)),),
+            scale=2.5,
+            renormalize=True,
+        )
 
     # Generic fused_ep_moe_v2 shared_partial path + stage/shape guards.
     from vllm_torchtpu.kernels.fused_moe.v2 import WeightFormat, fused_ep_moe_v2

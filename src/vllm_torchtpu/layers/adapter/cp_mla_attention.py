@@ -76,6 +76,8 @@ def prebuild_dcp_mla_ops(kv_lora_rank: int = 512) -> None:
     from jax.sharding import PartitionSpec as P
     from torch.tpu.pallas import jax_op
 
+    from vllm_torchtpu.kernels.collectives import dcp_q_gather
+
     group = get_dcp_group()
     if group is None or int(group.world_size) <= 1:
         return
@@ -99,6 +101,10 @@ def prebuild_dcp_mla_ops(kv_lora_rank: int = 512) -> None:
                 check_vma=False,
             )
             def _local(qn, qp):
+                if dcp_q_gather.can_use_pallas_dcp_q_gather_w2(world, qn, qp):
+                    return dcp_q_gather.pallas_dcp_q_gather_w2(
+                        qn, qp, axis_name=DCP_AXIS_NAME
+                    )
                 q_cat = jnp.concatenate([qn, qp], axis=-1)
                 q_dcp = lax.all_gather(q_cat, DCP_AXIS_NAME, axis=1, tiled=True)
                 return q_dcp[..., :kv_lora_rank], q_dcp[..., kv_lora_rank:]
