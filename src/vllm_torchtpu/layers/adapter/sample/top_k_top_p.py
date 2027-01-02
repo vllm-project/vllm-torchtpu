@@ -257,6 +257,36 @@ def apply_top_k_top_p(
     return torch.where(should_apply_topp, topp_masked, masked_logits)
 
 
+def gather_candidate_blocks(
+    logits: torch.Tensor,
+    select_blocks: Callable[[torch.Tensor], torch.Tensor],
+) -> torch.Tensor:
+    """Gathers the CANDIDATE_BLOCK-wide logit blocks that `select_blocks` picks.
+
+    Args:
+      logits: [batch, vocab_size], vocab_size a multiple of CANDIDATE_BLOCK.
+      select_blocks: Maps the block maxima [batch, vocab_size // CANDIDATE_BLOCK]
+        to block ids [batch, num_blocks].
+
+    Returns:
+      Logits of the picked blocks. [batch, num_blocks * CANDIDATE_BLOCK]
+    """
+    rows, vocab_size = logits.shape
+    # TODO(https://github.com/google-pytorch/torch_tpu/issues/7812): remove the
+    # clamp and -inf restore once compiled TPU topk+gather handles -inf blocks.
+    floor = torch.finfo(logits.dtype).min
+    blocks = logits.reshape(
+        rows, vocab_size // CANDIDATE_BLOCK, CANDIDATE_BLOCK
+    ).clamp_min(floor)
+    block_ids = select_blocks(blocks.amax(dim=-1))
+    candidates = torch.gather(
+        blocks, 1, block_ids.unsqueeze(-1).expand(-1, -1, CANDIDATE_BLOCK)
+    ).reshape(rows, -1)
+    return torch.where(
+        candidates != floor, candidates, torch.full_like(candidates, float("-inf"))
+    )
+
+
 def apply_top_k_top_p_candidates(
     logits: torch.Tensor,
     top_k: torch.Tensor,
@@ -292,20 +322,11 @@ def apply_top_k_top_p_candidates(
             "apply_top_k_top_p_candidates needs top_k >= 1 on every row; "
             "rows with top_k <= 0 would skip top_p. Use apply_top_k_top_p."
         )
-    rows, vocab_size = logits.shape
-    # TODO(https://github.com/google-pytorch/torch_tpu/issues/7812): remove the
-    # clamp and -inf restore once compiled TPU topk+gather handles -inf blocks.
-    floor = torch.finfo(logits.dtype).min
-    blocks = logits.reshape(
-        rows, vocab_size // CANDIDATE_BLOCK, CANDIDATE_BLOCK
-    ).clamp_min(floor)
-    block_max = blocks.amax(dim=-1)
-    block_ids = torch.topk(block_max, num_blocks, dim=-1, sorted=False).indices
-    candidates = torch.gather(
-        blocks, 1, block_ids.unsqueeze(-1).expand(-1, -1, CANDIDATE_BLOCK)
-    ).reshape(rows, num_blocks * CANDIDATE_BLOCK)
-    candidates = torch.where(
-        candidates != floor, candidates, torch.full_like(candidates, float("-inf"))
+    candidates = gather_candidate_blocks(
+        logits,
+        lambda block_max: (
+            torch.topk(block_max, num_blocks, dim=-1, sorted=False).indices
+        ),
     )
     kept = apply_top_k_top_p(candidates, top_k, top_p) > MASKED_LOGIT_VALUE
     inf = torch.full_like(candidates, float("inf"))
