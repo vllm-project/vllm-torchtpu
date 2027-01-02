@@ -22,8 +22,10 @@ from huggingface_hub import snapshot_download
 from transformers import (
     Cosmos3OmniConfig,
     Qwen3_5Config,
+    Qwen3_5MoeConfig,
     Qwen3VLConfig,
     Qwen3VLMoeConfig,
+    Qwen4ExpConfig,
 )
 from vllm.config import ModelConfig
 from vllm.model_executor.models import qwen3_vl
@@ -85,6 +87,8 @@ def _expanded_text(model: str, prompt: str) -> str:
         (Qwen3VLMoeConfig(), None),
         (Cosmos3OmniConfig(), None),
         (Qwen3_5Config(), False),
+        (Qwen3_5MoeConfig(), False),
+        (Qwen4ExpConfig(), False),
     ],
     ids=lambda v: type(v).__name__,
 )
@@ -94,6 +98,26 @@ def test_maybe_patch_qwen3_vl_video_prompt_selects_models(hf_config, expected):
     model_config = SimpleNamespace(hf_config=hf_config)
     assert qwen3_vl_patch.maybe_patch_qwen3_vl_video_prompt(model_config) is expected
     assert (processor_cls._postprocess_prompt is stock) == (expected is False)
+
+
+@pytest.mark.parametrize(
+    ("hf_config", "expected"),
+    [
+        (Qwen3VLConfig(), True),
+        (Qwen3VLMoeConfig(), True),
+        (Cosmos3OmniConfig(), True),
+        (Qwen3_5Config(), True),
+        (Qwen3_5MoeConfig(), True),
+        (Qwen4ExpConfig(), False),
+        (SimpleNamespace(), False),
+    ],
+    ids=lambda v: type(v).__name__,
+)
+def test_has_qwen3_vl_vision_selects_qwen3_vl_family(hf_config, expected):
+    assert (
+        qwen3_vl_patch._has_qwen3_vl_vision(SimpleNamespace(hf_config=hf_config))
+        is expected
+    )
 
 
 @pytest.mark.parametrize(
