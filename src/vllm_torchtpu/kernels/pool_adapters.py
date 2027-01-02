@@ -552,3 +552,254 @@ def _copy_blocks_unchecked(pool, src_indices, dst_indices, in_pool=None):
         out_shape=jax.ShapeDtypeStruct(pool.shape, pool.dtype),
         input_output_aliases={3: 0},
     )(src_indices, dst_indices, in_pool.astype(jnp.int32), pool)
+
+
+_COPY_MULTI_MAX_SLOTS = 64
+
+
+def _copy_multi_slots_and_vmem_limit(
+    block_shape: tuple[int, ...],
+    dtype,
+    vmem_budget_bytes: int | None,
+) -> tuple[int, int]:
+    budget = (
+        pltpu.get_tpu_info().vmem_capacity_bytes // 2
+        if vmem_budget_bytes is None
+        else vmem_budget_bytes
+    )
+    if budget <= 0:
+        raise ValueError(f"vmem_budget_bytes must be positive, got {budget}")
+    block_bytes = math.prod(block_shape) * jnp.dtype(dtype).itemsize
+    pair_bytes = 2 * block_bytes
+    if pair_bytes > budget:
+        raise ValueError(
+            f"a block of {block_bytes} bytes needs {pair_bytes} bytes for one "
+            f"ping-pong slot pair, exceeding the {budget}-byte VMEM staging budget"
+        )
+    # Target up to 1/4 of the staging budget (1/8 of chip VMEM, matching
+    # `_copy_step_budget_bytes`); clamp to 1 slot pair if a block is larger.
+    target_staging_bytes = budget // 4
+    slots = min(_COPY_MULTI_MAX_SLOTS, max(1, target_staging_bytes // pair_bytes))
+    scratch_bytes = slots * pair_bytes
+    return slots, scratch_bytes + budget
+
+
+def copy_blocks_multi(
+    pools, src_indices, dst_indices, *, vmem_budget_bytes: int | None = None
+):
+    """`pool[dst[i]] = pool[src[i]]` on every pool of `pools`, in one kernel.
+
+    Preserves `null_out_of_range_pairs` and `pl.enable_debug_checks`. Pairs
+    with `src == dst` are no-ops and move no blocks, so only live pairs are
+    read and written. For disjoint live pairs, each live block is read into a
+    VMEM slot with every read of a chunk of slots in flight at once, and
+    written out as soon as it lands; pools alternate two slot buffers so one
+    pool's chunk reads overlap the previous pool's pending writes. If any two
+    live pairs overlap (RAW, WAR, or WAW), the kernel falls back to strict
+    sequential one-pair-at-a-time copies matching `copy_blocks` order.
+
+    pools: same-shaped block-major arrays; each output aliases its input.
+    vmem_budget_bytes: staging VMEM byte budget (defaults to half of
+      `pltpu.get_tpu_info().vmem_capacity_bytes`, leaving the other half to
+      the compiler).
+    """
+    pools = tuple(pools)
+    if not pools:
+        return ()
+    num_pairs = src_indices.shape[0]
+    if num_pairs == 0:
+        return pools
+    num_blocks = pools[0].shape[0]
+    dtype = pools[0].dtype
+    assert all(p.shape == pools[0].shape and p.dtype == dtype for p in pools), [
+        (p.shape, p.dtype) for p in pools
+    ]
+    slots, vmem_limit_bytes = _copy_multi_slots_and_vmem_limit(
+        pools[0].shape[1:], dtype, vmem_budget_bytes
+    )
+    in_pool = copy_pairs_in_pool(src_indices, dst_indices, num_blocks)
+    src, dst = null_out_of_range_pairs(
+        src_indices, dst_indices, num_blocks, in_pool=in_pool
+    )
+    if not pl.enable_debug_checks.value:
+        return _copy_blocks_multi_unchecked(
+            pools, src, dst, slots=slots, vmem_limit_bytes=vmem_limit_bytes
+        )
+    checked = lax.platform_dependent(
+        in_pool,
+        src_indices,
+        dst_indices,
+        cpu=functools.partial(_report_on_host, num_blocks),
+        default=lambda *_: jnp.zeros((), jnp.int32),
+    )
+    return _copy_blocks_multi_unchecked(
+        pools,
+        src + checked.astype(src.dtype),
+        dst,
+        in_pool=in_pool,
+        slots=slots,
+        vmem_limit_bytes=vmem_limit_bytes,
+    )
+
+
+def _copy_blocks_multi_unchecked(
+    pools,
+    src_indices,
+    dst_indices,
+    in_pool=None,
+    *,
+    slots: int,
+    vmem_limit_bytes: int,
+):
+    num_pools = len(pools)
+    num_pairs = src_indices.shape[0]
+    block_shape = pools[0].shape[1:]
+    dtype = pools[0].dtype
+    compiler_params = pltpu.CompilerParams(vmem_limit_bytes=vmem_limit_bytes)
+    message = None if in_pool is None else _replaced_pair_message(pools[0].shape[0])
+    prefetch_args = (
+        (src_indices, dst_indices)
+        if in_pool is None
+        else (src_indices, dst_indices, in_pool.astype(jnp.int32))
+    )
+    num_prefetch = len(prefetch_args)
+
+    def _copy_multi_kernel(*all_refs):
+        src_ref = all_refs[0]
+        dst_ref = all_refs[1]
+        ok_ref = all_refs[2] if in_pool is not None else None
+        refs = all_refs[num_prefetch:]
+        pools_in = refs[:num_pools]
+        pools_out = refs[num_pools : 2 * num_pools]
+        live_ref, pending_ref, buf, read_sems, write_sems = refs[2 * num_pools :]
+
+        def _compact(i, carry):
+            count, has_hazard = carry
+            if ok_ref is not None:
+                pl.debug_check(ok_ref[i] != 0, message)
+            s_i = src_ref[i]
+            d_i = dst_ref[i]
+            is_live = s_i != d_i
+
+            def _check_prev(j, haz):
+                prev = live_ref[j]
+                s_p = src_ref[prev]
+                d_p = dst_ref[prev]
+                return haz | ((s_i == d_p) | (d_i == s_p) | (d_i == d_p)).astype(
+                    jnp.int32
+                )
+
+            def _accept():
+                haz = lax.cond(
+                    has_hazard != 0,
+                    lambda: has_hazard,
+                    lambda: lax.fori_loop(0, count, _check_prev, jnp.int32(0)),
+                )
+                live_ref[count] = i
+                return count + jnp.int32(1), haz
+
+            return lax.cond(is_live, _accept, lambda: (count, has_hazard))
+
+        num_live, has_hazard = lax.fori_loop(
+            0, num_pairs, _compact, (jnp.int32(0), jnp.int32(0))
+        )
+        # lax.div: integer `//` lowers through a sign op needing TPU info.
+        num_chunks = lax.div(num_live + (slots - 1), jnp.int32(slots))
+        pending_ref[0] = 0
+        pending_ref[1] = 0
+
+        def _drain(b, p):
+            write = pltpu.make_async_copy(
+                buf.at[b, 0], pools_out[p].at[0], write_sems.at[b]
+            )
+
+            def _wait(i, carry):
+                write.wait()
+                return carry
+
+            lax.fori_loop(0, pending_ref[b], _wait, 0)
+            pending_ref[b] = 0
+
+        def _run_pipelined():
+            for p in range(num_pools):
+                b = p % 2
+
+                def _chunk(c, carry, p=p, b=b):
+                    _drain(b, p)
+                    first = c * slots
+                    n = jnp.minimum(slots, num_live - first)
+
+                    def _read(i):
+                        return pltpu.make_async_copy(
+                            pools_in[p].at[src_ref[live_ref[first + i]]],
+                            buf.at[b, i],
+                            read_sems.at[b, i],
+                        )
+
+                    def _start_read(i, carry):
+                        _read(i).start()
+                        return carry
+
+                    def _write(i, carry):
+                        _read(i).wait()
+                        pltpu.make_async_copy(
+                            buf.at[b, i],
+                            pools_out[p].at[dst_ref[live_ref[first + i]]],
+                            write_sems.at[b],
+                        ).start()
+                        return carry
+
+                    lax.fori_loop(0, n, _start_read, 0)
+                    lax.fori_loop(0, n, _write, 0)
+                    pending_ref[b] = n
+                    return carry
+
+                lax.fori_loop(0, num_chunks, _chunk, 0)
+            for b in range(min(2, num_pools)):
+                _drain(b, b)
+
+        def _run_sequential():
+            for p in range(num_pools):
+
+                def _copy_one(i, carry, p=p):
+                    idx = live_ref[i]
+                    read = pltpu.make_async_copy(
+                        pools_in[p].at[src_ref[idx]],
+                        buf.at[0, 0],
+                        read_sems.at[0, 0],
+                    )
+                    read.start()
+                    read.wait()
+                    write = pltpu.make_async_copy(
+                        buf.at[0, 0],
+                        pools_out[p].at[dst_ref[idx]],
+                        write_sems.at[0],
+                    )
+                    write.start()
+                    write.wait()
+                    return carry
+
+                lax.fori_loop(0, num_live, _copy_one, 0)
+
+        lax.cond(has_hazard != 0, _run_sequential, _run_pipelined)
+
+    any_spec = pl.BlockSpec(memory_space=pl.ANY)
+    return pl.pallas_call(
+        _copy_multi_kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=num_prefetch,
+            grid=(1,),
+            in_specs=[any_spec] * num_pools,
+            out_specs=[any_spec] * num_pools,
+            scratch_shapes=[
+                pltpu.SMEM((num_pairs,), jnp.int32),
+                pltpu.SMEM((2,), jnp.int32),
+                pltpu.VMEM((2, slots) + block_shape, dtype),
+                pltpu.SemaphoreType.DMA((2, slots)),
+                pltpu.SemaphoreType.DMA((2,)),
+            ],
+        ),
+        out_shape=[jax.ShapeDtypeStruct(p.shape, p.dtype) for p in pools],
+        input_output_aliases={num_prefetch + p: p for p in range(num_pools)},
+        compiler_params=compiler_params,
+    )(*prefetch_args, *pools)

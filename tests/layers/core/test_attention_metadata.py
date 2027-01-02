@@ -34,6 +34,7 @@ from vllm_torchtpu.layers.core.attention_metadata import (
     HostScheduleSnapshot,
     _gather_prefill_ckpt_ids,
     _staged_walk_products,
+    _take_along_rows,
     block_table_walk_plan,
     split_staged_walk_products,
     stage_block_table_uploads,
@@ -1348,3 +1349,20 @@ class TestPrefillCheckpointIds:
         leaves = jax.tree_util.tree_leaves(meta)
         assert any(leaf is offsets for leaf in leaves)
         assert any(leaf is ids for leaf in leaves)
+
+
+@pytest.mark.parametrize("cols_per_row", [1, 4])
+def test_take_along_rows_is_gather(cols_per_row):
+    """Bit-identical to torch.gather on int32 block tables, the first and last
+    columns and repeated columns included."""
+    g = torch.Generator().manual_seed(0)
+    table = torch.randint(
+        -(2**31), 2**31 - 1, (93, 413), dtype=torch.int32, generator=g
+    )
+    cols = torch.randint(0, 413, (93, cols_per_row), dtype=torch.int32, generator=g)
+    cols[0] = 0
+    cols[1] = 412
+    cols[2] = cols[2, :1]
+    got = _take_along_rows(table, cols)
+    assert got.dtype == torch.int32
+    assert torch.equal(got, torch.gather(table, 1, cols.to(torch.int64)))

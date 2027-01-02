@@ -238,6 +238,7 @@ Both are off by default; set both (`--additional-config '{"tpu_moe_topk_weights_
 | `TPU_SPARSE_MLA_ROPE_LAYOUT` | `"sparsecore"` | Memory layout for Sparse MLA RoPE KV cache (`"sparsecore"` or `"tc"`). |
 | `TPU_SPARSE_MLA_CHUNK_TOKENS` | `None` | Query-token chunk size for Sparse MLA attention (each chunk gathers its tokens' top-k KV rows into one buffer and attends over it; unset keeps the kernel default of `64`). |
 | `USE_RPA_PIPELINED_DMA_STAGING` | `False` | Enables pipelined DMA staging in Ragged Paged Attention. |
+| `TPU_MAMBA_COPY_BLOCKS_MULTI` | `False` | Opt-in. Routes Mamba/KV state block copies across pools sharing `(shape, dtype)` through `copy_blocks_multi` (SMEM live-pair compaction and double-buffered VMEM slots; overlapping `src`/`dst` pairs fall back in-kernel to sequential pair copies). |
 
 ### Sparse MLA SparseCore gather ring
 

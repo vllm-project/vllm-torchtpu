@@ -286,6 +286,17 @@ def _gather_prefill_ckpt_ids(
     return torch.where(reserved, ids, torch.full_like(ids, -1))
 
 
+def _take_along_rows(table: torch.Tensor, cols: torch.Tensor) -> torch.Tensor:
+    """`torch.gather(table, 1, cols)` for in-range `cols`, as a compare and a
+    sum along each row: exact for an integer table. Replaces elementwise
+    gather lowering by broadcasting `[rows, cols, num_blocks]` (sized for
+    decode block tables; grows with `max_model_len`)."""
+    hit = cols.unsqueeze(-1) == torch.arange(
+        table.shape[1], device=table.device, dtype=cols.dtype
+    )
+    return torch.where(hit, table.unsqueeze(1), 0).sum(-1, dtype=table.dtype)
+
+
 def _two_slot_boundary_plan(
     seq_lens: torch.Tensor,
     query_start_loc: torch.Tensor,
@@ -313,7 +324,7 @@ def _two_slot_ckpt_rows(
     block a boundary inside the window completes (0 if none) and the
     window position whose state it needs (-1 if none)."""
     col, inside, pos = boundary_plan
-    block = torch.gather(tbl, 1, col.unsqueeze(1)) * inside.unsqueeze(1)
+    block = _take_along_rows(tbl, col.unsqueeze(1)) * inside.unsqueeze(1)
     return torch.cat([pair, block, pos.to(pair.dtype).unsqueeze(1)], dim=1)
 
 
@@ -341,18 +352,18 @@ def _staged_walk_products(
         for ti, t, bs, prefill_ckpt_spec_blocks in mamba_geom:
             off, n, _ = table_geom[ti]
             tbl = staged_dev[off : off + n * t].view(n, t)
-            state_offsets = torch.clamp((seq_lens - 1) // bs, min=0, max=t - 1).to(
-                torch.int64
-            )
-            gathered = torch.gather(tbl, 1, state_offsets.unsqueeze(1)).squeeze(1)
-            states.append(torch.where(active, gathered, torch.zeros_like(gathered)))
+            state_offsets = torch.clamp((seq_lens - 1) // bs, min=0, max=t - 1)
             if ckpt_window > 1:
                 ckpt_offsets = state_offsets.unsqueeze(1) + torch.arange(
-                    ckpt_window, device=seq_lens.device, dtype=torch.int64
+                    ckpt_window, device=seq_lens.device, dtype=state_offsets.dtype
                 ).unsqueeze(0)
                 in_row = (ckpt_offsets < t) & active.unsqueeze(1)
                 safe = torch.where(in_row, ckpt_offsets, torch.zeros_like(ckpt_offsets))
-                ckpt = torch.gather(tbl, 1, safe) * in_row
+                ckpt = _take_along_rows(tbl, safe) * in_row
+                # Column 0 sits at state_offsets (< t), so it is the state
+                # slot of an active row and 0 otherwise: the state ids
+                # exactly. A copy, so the output owns its buffer.
+                states.append(ckpt[:, 0].clone())
                 if two_slot:
                     assert query_start_loc is not None
                     plan = _two_slot_boundary_plan(
@@ -362,6 +373,9 @@ def _staged_walk_products(
                     if not window_boundary:
                         window_boundary.append(plan[2])
                 ckpts.append(ckpt)
+            else:
+                gathered = _take_along_rows(tbl, state_offsets.unsqueeze(1)).squeeze(1)
+                states.append(torch.where(active, gathered, torch.zeros_like(gathered)))
             if (
                 prefill_ckpt_offsets is not None
                 and prefill_ckpt_spec_blocks is not None
@@ -369,7 +383,7 @@ def _staged_walk_products(
                 prefill_ckpts.append(
                     _gather_prefill_ckpt_ids(
                         tbl,
-                        state_offsets,
+                        state_offsets.to(torch.int64),
                         prefill_ckpt_offsets,
                         prefill_ckpt_spec_blocks,
                     )

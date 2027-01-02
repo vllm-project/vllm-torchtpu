@@ -13,12 +13,16 @@
 # limitations under the License.
 """TPU roundtrip tests for the unified-pool region adapters."""
 
+import base64
 import contextlib
+import functools
+import re
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax._src.pallas.mosaic.interpret import interpret_pallas_call as ipc
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
@@ -99,6 +103,219 @@ def test_copy_blocks(debug_checks):
     np.testing.assert_array_equal(after[1], before[2])
     np.testing.assert_array_equal(after[0], before[0])
     np.testing.assert_array_equal(after[2], before[2])
+
+
+@pytest.mark.parametrize(
+    "mode", [pytest.param("tpu", marks=pytest.mark.tpu_test), "interpret"]
+)
+def test_copy_blocks_multi_skips_noop_pairs_and_oob(mode, monkeypatch):
+    """Verify copy_blocks_multi compacts live pairs, skips src==dst pads,
+    nulls out-of-range pairs, chunks across staging slots, and copies across
+    multiple pools identically on TPU and in race-checked interpret mode."""
+    monkeypatch.setattr(pool_adapters, "_COPY_MULTI_MAX_SLOTS", 2)
+    interpret = mode == "interpret"
+    vmem_budget = (
+        pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1).vmem_capacity_bytes
+        // 2
+        if interpret
+        else None
+    )
+    with (
+        jax.default_device(jax.devices("cpu")[0])
+        if interpret
+        else contextlib.nullcontext()
+    ):
+        rng = np.random.default_rng(3)
+        nb = 40
+        pools = [
+            jnp.asarray(
+                rng.standard_normal((nb, BS, KH, PACK, LANES)), dtype=jnp.bfloat16
+            )
+            for _ in range(4)
+        ]
+        before = [np.asarray(p) for p in pools]
+        live_src = np.array([2, 5, 11, 20, 7, 13, 19], dtype=np.int32)
+        live_dst = np.array([30, 31, 32, 33, 34, 35, 36], dtype=np.int32)
+        src = jnp.asarray([2, 0, 5, 4, 99, 11, -1, 20, 7, 1, 13, 19], dtype=jnp.int32)
+        dst = jnp.asarray([30, 0, 31, 4, 7, 32, 8, 33, 34, 1, 35, 36], dtype=jnp.int32)
+        with (
+            pltpu.force_tpu_interpret_mode(pltpu.InterpretParams(detect_races=True))
+            if interpret
+            else contextlib.nullcontext()
+        ):
+            out = pool_adapters.copy_blocks_multi(
+                pools, src, dst, vmem_budget_bytes=vmem_budget
+            )
+    for got, want in zip(out, before):
+        want = want.copy()
+        want[live_dst] = want[live_src]
+        np.testing.assert_array_equal(np.asarray(got), want)
+
+
+@pytest.mark.parametrize("debug_checks", [False, True])
+def test_copy_blocks_multi_lowers_for_tpu(debug_checks):
+    pools = [jax.ShapeDtypeStruct((64, 16, 2, 2, 128), jnp.bfloat16) for _ in range(3)]
+    idx = jax.ShapeDtypeStruct((16,), jnp.int32)
+    budget = (
+        pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1).vmem_capacity_bytes
+        // 2
+    )
+    message = pool_adapters._replaced_pair_message(64).encode()
+    fn = functools.partial(pool_adapters.copy_blocks_multi, vmem_budget_bytes=budget)
+    with pl.enable_debug_checks(debug_checks):
+        lowered = jax.jit(fn).trace(pools, idx, idx).lower(lowering_platforms=("tpu",))
+    text = lowered.as_text()
+    assert "callback" not in text
+    kernels = [
+        (
+            name,
+            base64.b64decode(
+                re.search(r"body\\22: \\22([A-Za-z0-9+/=]+)", cfg).group(1)
+            ),
+        )
+        for cfg, name in re.findall(
+            r'backend_config = "(.*?)", kernel_name = "(\w+)"', text
+        )
+    ]
+    assert [name for name, _ in kernels] == ["_copy_multi_kernel"]
+    assert (message in kernels[0][1]) == debug_checks
+
+
+def test_copy_blocks_multi_checks_vmem_budget_and_sets_limit():
+    pools = [jax.ShapeDtypeStruct((16, 16, 2, 2, 128), jnp.bfloat16) for _ in range(2)]
+    idx = jax.ShapeDtypeStruct((4,), jnp.int32)
+    block_bytes = 16 * 2 * 2 * 128 * 2  # 16384 B
+    # Exceeding budget for one ping-pong pair raises with the block size.
+    too_small = functools.partial(
+        pool_adapters.copy_blocks_multi, vmem_budget_bytes=2 * block_bytes - 1
+    )
+    with pytest.raises(ValueError, match=rf"{block_bytes} bytes"):
+        jax.jit(too_small).trace(pools, idx, idx)
+    # Fits 1 pair (2 * block_bytes == budget): vmem_limit_bytes is explicitly set.
+    budget = 2 * block_bytes
+    fn = functools.partial(pool_adapters.copy_blocks_multi, vmem_budget_bytes=budget)
+    closed = jax.make_jaxpr(fn)(pools, idx, idx)
+    limits = [
+        eqn.params["compiler_params"].vmem_limit_bytes
+        for eqn in closed.jaxpr.eqns
+        if "compiler_params" in eqn.params
+    ]
+    assert limits == [2 * budget]
+
+
+@pytest.mark.parametrize(
+    "mode", [pytest.param("tpu", marks=pytest.mark.tpu_test), "interpret"]
+)
+@pytest.mark.parametrize(
+    "pairs",
+    [
+        pytest.param([(10, 11), (11, 20), (0, 0), (12, 13)], id="raw"),
+        pytest.param([(5, 6), (4, 5), (0, 0), (12, 13)], id="war"),
+        pytest.param([(2, 8), (3, 8), (0, 0), (12, 13)], id="waw"),
+        pytest.param([(2, 8), (0, 0), (3, 9), (4, 10)], id="no-overlap"),
+    ],
+)
+def test_copy_blocks_multi_handles_overlapping_pairs(mode, pairs, monkeypatch):
+    """Separate RAW, WAR, WAW, and disjoint live pair sets (each padded with
+    (0, 0) and spanning >1 chunk, with overlapping pairs placed in the same
+    chunk so disabling hazard detection fails raw and waw) copy cleanly with
+    no DMA race, matching sequential copy_blocks semantics."""
+    monkeypatch.setattr(pool_adapters, "_COPY_MULTI_MAX_SLOTS", 2)
+    interpret = mode == "interpret"
+    vmem_budget = (
+        pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1).vmem_capacity_bytes
+        // 2
+        if interpret
+        else None
+    )
+    with (
+        jax.default_device(jax.devices("cpu")[0])
+        if interpret
+        else contextlib.nullcontext()
+    ):
+        rng = np.random.default_rng(11)
+        nb = 24
+        pools = [
+            jnp.asarray(
+                rng.standard_normal((nb, BS, KH, PACK, LANES)), dtype=jnp.bfloat16
+            )
+            for _ in range(3)
+        ]
+        before = [np.asarray(p) for p in pools]
+        src = jnp.asarray([s for s, _ in pairs], dtype=jnp.int32)
+        dst = jnp.asarray([d for _, d in pairs], dtype=jnp.int32)
+        with (
+            pltpu.force_tpu_interpret_mode(pltpu.InterpretParams(detect_races=True))
+            if interpret
+            else contextlib.nullcontext()
+        ):
+            out = pool_adapters.copy_blocks_multi(
+                pools, src, dst, vmem_budget_bytes=vmem_budget
+            )
+            jax.block_until_ready(out)
+    if interpret:
+        assert ipc.races is not None and not ipc.races.races_found
+    for got, orig in zip(out, before):
+        want = orig.copy()
+        for s, d in pairs:
+            want[d] = want[s]
+        np.testing.assert_array_equal(np.asarray(got), want)
+
+
+def test_copy_blocks_multi_debug_check_raises_on_the_host():
+    """With pl.enable_debug_checks(True) in race-checked interpret mode on CPU,
+    valid pairs copy cleanly and out-of-range pairs raise RuntimeError."""
+    budget = (
+        pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1).vmem_capacity_bytes
+        // 2
+    )
+    copy = jax.jit(
+        functools.partial(pool_adapters.copy_blocks_multi, vmem_budget_bytes=budget)
+    )
+    with (
+        jax.default_device(jax.devices("cpu")[0]),
+        pl.enable_debug_checks(True),
+        pltpu.force_tpu_interpret_mode(pltpu.InterpretParams(detect_races=True)),
+    ):
+        pools = [_pool(), _pool()]
+        before = [np.asarray(p) for p in pools]
+        after = copy(
+            pools, jnp.asarray([2, 0], jnp.int32), jnp.asarray([3, 0], jnp.int32)
+        )
+        jax.effects_barrier()
+        for got, orig in zip(after, before):
+            np.testing.assert_array_equal(np.asarray(got)[3], orig[2])
+        with pytest.raises(
+            (RuntimeError, jax.errors.JaxRuntimeError),
+            match=r"outside \[0, 4\) replaced by the \(0, 0\) padding pair",
+        ):
+            copy(
+                pools,
+                jnp.asarray([2, NB], jnp.int32),
+                jnp.asarray([3, 1], jnp.int32),
+            )
+            jax.effects_barrier()
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize(
+    "debug_checks", [False, True], ids=["debug-checks-off", "debug-checks-on"]
+)
+def test_copy_blocks_multi_valid_pairs_on_tpu(debug_checks):
+    """Run copy_blocks_multi with valid pairs on TPU with and without debug
+    checks, matching test_copy_blocks."""
+    pools = [_pool(), _pool(), _pool()]
+    before = [np.asarray(p) for p in pools]
+    src = jnp.asarray([0, 2], dtype=jnp.int32)
+    dst = jnp.asarray([3, 1], dtype=jnp.int32)
+    with pl.enable_debug_checks(debug_checks):
+        after = pool_adapters.copy_blocks_multi(pools, src, dst)
+    for got, orig in zip(after, before):
+        arr = np.asarray(got)
+        np.testing.assert_array_equal(arr[3], orig[0])
+        np.testing.assert_array_equal(arr[1], orig[2])
+        np.testing.assert_array_equal(arr[0], orig[0])
+        np.testing.assert_array_equal(arr[2], orig[2])
 
 
 @pytest.mark.parametrize(

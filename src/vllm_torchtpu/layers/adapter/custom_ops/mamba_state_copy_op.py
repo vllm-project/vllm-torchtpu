@@ -21,6 +21,7 @@ import torch
 from jax.experimental.pallas import tpu as pltpu
 from torch.tpu import pallas
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.kernels import pool_adapters
 
@@ -51,6 +52,34 @@ def _fake_copy(pool: torch.Tensor, src: torch.Tensor, dst: torch.Tensor):
 _copy_op.register_fake(_fake_copy)
 
 
+def _copy_multi_vmem_budget_bytes() -> int:
+    """Returns the staging VMEM byte budget for `copy_blocks_multi`.
+
+    Half of the core's VMEM is left to the compiler and the rest is available
+    for the two ping-pong staging buffers. Evaluated at trace time:
+    `get_tpu_info()` initializes the PJRT runtime.
+    """
+    return pltpu.get_tpu_info().vmem_capacity_bytes // 2
+
+
+def _copy_multi_fn(
+    pools: list[jax.Array], src: jax.Array, dst: jax.Array
+) -> list[jax.Array]:
+    return list(
+        pool_adapters.copy_blocks_multi(
+            pools, src, dst, vmem_budget_bytes=_copy_multi_vmem_budget_bytes()
+        )
+    )
+
+
+_copy_multi_op = pallas.jax_op(
+    "pallas::mamba_state_block_copy_multi", _copy_multi_fn, donate_argnums=(0,)
+)
+_copy_multi_op.register_fake(
+    lambda pools, src, dst: [torch.empty_like(pool) for pool in pools]
+)
+
+
 @tpu_compile
 def copy_mamba_state_blocks(
     pools: list[torch.Tensor], src: torch.Tensor, dst: torch.Tensor
@@ -66,7 +95,19 @@ def copy_mamba_state_blocks(
     each pool. A pair with either index outside that range is replaced by the
     ``(0, 0)`` padding pair, which copies the null block onto itself, so it
     changes no block (``pool_adapters.copy_blocks``).
+
+    When ``TPU_MAMBA_COPY_BLOCKS_MULTI=1``, pools sharing ``(shape, dtype)``
+    are copied inside one multi-pool Pallas kernel with ping-pong VMEM slots
+    (falling back in-kernel to sequential pair copies when live pairs overlap).
     """
+    if envs.TPU_MAMBA_COPY_BLOCKS_MULTI:
+        by_shape: dict[tuple, list[torch.Tensor]] = {}
+        for pool in pools:
+            by_shape.setdefault((tuple(pool.shape), pool.dtype), []).append(pool)
+        for same_shape in by_shape.values():
+            for pool, new_pool in zip(same_shape, _copy_multi_op(same_shape, src, dst)):
+                pool.copy_(new_pool)
+        return None
     marker = None
     for pool in pools:
         # Plain donation + copy_ writeback (aliased in-place by XLA).
