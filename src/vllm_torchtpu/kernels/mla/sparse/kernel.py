@@ -23,6 +23,7 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels import pow2_div
 from vllm_torchtpu.kernels.mla import kv_cache_utils
 from vllm_torchtpu.kernels.mla.ragged_addressing import token_seq_ids
 from vllm_torchtpu.kernels.mla.sparse import dsa_gather, native_sc_gather
@@ -162,8 +163,7 @@ def _floor_divmod_const(x: jax.Array, d: int) -> tuple[jax.Array, jax.Array]:
     """
     # Fast path: powers of 2 (e.g., page_size = 256) use bitwise operations.
     if d & (d - 1) == 0:
-        shift = d.bit_length() - 1
-        return lax.shift_right_arithmetic(x, jnp.int32(shift)), x & jnp.int32(d - 1)
+        return pow2_div.floor_div(x, d), pow2_div.floor_mod(x, d)
 
     # General path: reciprocal float32 multiplication.
     inv = np.float32(1.0 / d)
