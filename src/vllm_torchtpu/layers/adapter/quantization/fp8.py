@@ -1195,6 +1195,16 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         if is_fp4:
             fp4_moe_requant.log_fp4_gmm(requant_block_size)
             return
+        # Offer to a model directory's MoE exchange first so monolithic
+        # exchanges (which route and exchange inside one program) skip
+        # building redundant generic fused-EP / routing-MoE ops.
+        self._offer_moe_exchange(layer, activation_str)
+        exchange = getattr(self, "_moe_exchange_module", None)
+        is_monolithic_exchange = (
+            exchange is not None
+            and callable(getattr(exchange, "is_monolithic_exchange", None))
+            and exchange.is_monolithic_exchange(self)
+        )
         # Resolve the EP mesh here, not on the first forward: it maps ranks to
         # TPU device ids with an all_gather_object, and Dynamo cannot trace a
         # collective inside the compiled graph. The result is recorded on this
@@ -1205,6 +1215,15 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             prebuild_fused_moe_ep,
             register_score_bias_buffer,
         )
+        from vllm_torchtpu.layers.adapter.routing_moe import (
+            ROUTING_MOE_OP_ATTR,
+            prebuild_routing_moe,
+        )
+
+        if is_monolithic_exchange:
+            setattr(self, FUSED_MOE_EP_OP_ATTR, None)
+            setattr(self, ROUTING_MOE_OP_ATTR, None)
+            return
 
         _ep_op = prebuild_fused_moe_ep(
             layer,
@@ -1225,17 +1244,12 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             # 'score_bias'`. Passing the operand at the call site is not
             # sufficient on its own; it has to exist.
             register_score_bias_buffer(layer)
-        from vllm_torchtpu.layers.adapter.routing_moe import (
-            ROUTING_MOE_OP_ATTR,
-            prebuild_routing_moe,
-        )
 
         setattr(
             self,
             ROUTING_MOE_OP_ATTR,
             prebuild_routing_moe(layer, activation=activation_str),
         )
-        self._offer_moe_exchange(layer, activation_str)
 
     def _offer_moe_exchange(self, layer: Any, activation_str: str) -> None:
         """Offer an FP8 MoE layer to ``SharedFeatures.moe_exchange_module``."""
@@ -1296,6 +1310,20 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         # survived here for as long as this path served only such models; a
         # `noaux_tc` router carries the bias and does not. The nvfp4 and mxfp4
         # methods already pass it.
+        exchange = getattr(self, "_moe_exchange_module", None)
+        if (
+            exchange is not None
+            and callable(getattr(exchange, "is_monolithic_exchange", None))
+            and exchange.is_monolithic_exchange(self)
+        ):
+            return exchange.forward_monolithic(
+                self,
+                layer,
+                x,
+                router_logits,
+                is_sequence_parallel=layer.moe_config.is_sequence_parallel,
+            )
+
         from vllm_torchtpu.layers.adapter.fused_moe_ep import (
             fused_moe_ep,
             fused_moe_ep_supported,

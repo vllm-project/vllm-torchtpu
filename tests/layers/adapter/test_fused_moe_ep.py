@@ -1395,17 +1395,29 @@ def test_the_built_op_lets_the_kernel_pick_the_tile(monkeypatch):
 def test_glm52_sgl_decode_dispatch_shapes(
     monkeypatch, tokens_per_rank, flag, expects_decode
 ):
-    """EP32 TP2 decode buckets T=16/32/48 hit glm52_moe.decode; others stay native."""
+    """Generic fused_moe_ep stays free of GLM-5.4 predicates; GLM-Loop's
+    moe_exchange._build_decode_ep32_op routes T=16/32/48 to glm52_moe.decode."""
     from unittest.mock import Mock
 
     from vllm_torchtpu.kernels.experimental.glm52_moe import decode as glm52_decode
     from vllm_torchtpu.kernels.fused_moe import v2
+    from vllm_torchtpu.models.glm_loop.experimental.parallel import moe_exchange
 
     monkeypatch.setattr(bridge, "_OPS", {})
+    monkeypatch.setattr(moe_exchange, "_DECODE_EP32_OPS", {})
     monkeypatch.setattr(envs, "TPU_GLM52_SGL_MOE_DECODE", flag)
-    closures = []
+
+    generic_closures = []
     monkeypatch.setattr(
-        bridge, "jax_op", lambda name, fn, **kwargs: closures.append(fn) or Mock()
+        bridge,
+        "jax_op",
+        lambda name, fn, **kwargs: generic_closures.append(fn) or Mock(),
+    )
+    exchange_closures = []
+    monkeypatch.setattr(
+        moe_exchange,
+        "jax_op",
+        lambda name, fn, **kwargs: exchange_closures.append(fn) or Mock(),
     )
     native = Mock(side_effect=lambda x, *args, **kwargs: x)
     sgl_decode = Mock(side_effect=lambda x, *args, **kwargs: x)
@@ -1414,6 +1426,12 @@ def test_glm52_sgl_decode_dispatch_shapes(
 
     mesh = SimpleNamespace(size=32)
     groups = tuple((2 * i, 2 * i + 1) for i in range(16))
+    x = SimpleNamespace(shape=(tokens_per_rank * 32, 6144))
+    w1 = SimpleNamespace(shape=(256, 6144, 4096))
+    gating = SimpleNamespace(astype=lambda dtype: "gating_f32")
+    bias = SimpleNamespace(astype=lambda dtype: "bias_f32")
+
+    # 1. Generic fused_moe_ep always dispatches to fused_ep_moe_v2 (no GLM-5.4 check).
     bridge._build_op(
         mesh,
         8,
@@ -1427,14 +1445,26 @@ def test_glm52_sgl_decode_dispatch_shapes(
         routed_scaling_factor=2.5,
         token_replica_groups=groups,
     )
-    x = SimpleNamespace(shape=(tokens_per_rank * 32, 6144))
-    w1 = SimpleNamespace(shape=(256, 6144, 4096))
-    gating = SimpleNamespace(astype=lambda dtype: "gating_f32")
-    bias = SimpleNamespace(astype=lambda dtype: "bias_f32")
-    out = closures[0](x, w1, None, None, None, gating, None, bias)
-    assert out is x
-    assert sgl_decode.called is expects_decode
-    assert native.called is (not expects_decode)
+    assert generic_closures[0](x, w1, None, None, None, gating, None, bias) is x
+    assert not sgl_decode.called
+    assert native.called
+
+    # 2. GLM-Loop moe_exchange routes T=16/32/48 to glm52_moe.decode, else native.
+    native.reset_mock()
+    sgl_decode.reset_mock()
+    if flag:
+        moe_exchange._build_decode_ep32_op(
+            mesh,
+            renormalize=True,
+            mesh_expert_order=None,
+            sharded_plan=False,
+            routed_scaling_factor=2.5,
+            token_replica_groups=groups,
+            agq_min_local_tokens=1024,
+        )
+        assert exchange_closures[0](x, w1, None, None, None, gating, None, bias) is x
+        assert sgl_decode.called is expects_decode
+        assert native.called is (not expects_decode)
 
 
 @pytest.mark.parametrize(

@@ -1454,76 +1454,6 @@ class VllmTPUMLAAttention(MLAAttention):
     def process_weights_after_loading(self) -> None:
         if getattr(self, "_tpu_mla_weights_processed", False):
             return
-        source_mla = self.__dict__.get("loop_source_mla_attn")
-        if source_mla is not None:
-            # Later-cycle MLA shares kv_b_proj with its Cycle 0 pair, which
-            # extracts W_UK_T/W_UV and frees kv_b_proj's parameter buffers.
-            # Ensure Cycle 0 runs first, then alias its processed weights.
-            if not getattr(source_mla, "_tpu_mla_weights_processed", False):
-                source_mla.process_weights_after_loading()
-            self.W_UK_T = source_mla.W_UK_T
-            self.W_UV = source_mla.W_UV
-            for attr in (
-                "W_UK_T_scale",
-                "W_UV_scale",
-                "W_UK_T_dcp_qrep",
-                "W_UK_T_dcp_qrep_scale",
-                "_q_scale",
-                "_q_scale_float",
-                "_k_scale",
-                "_k_scale_float",
-                "_v_scale",
-                "_v_scale_float",
-            ):
-                if hasattr(source_mla, attr):
-                    setattr(self, attr, getattr(source_mla, attr))
-            impl = cast(PallasMLAttentionBackendImpl, self.impl)
-            self.sparse_mla_prefix_read_lse_op = (
-                impl._build_sparse_mla_prefix_read_lse_op(self)
-            )
-            self.sparse_mla_gathered_prefix_lse_op = (
-                impl._build_sparse_mla_gathered_prefix_lse_op(self)
-            )
-            self.sparse_mla_window_lse_op = impl._build_sparse_mla_window_lse_op(
-                self, int(self.loop_swa_window or 128)
-            )
-            window_size = int(self.loop_swa_window or 128)
-            dcp_size = getattr(impl, "dcp_size", 1)
-            self.sparse_mla_dual_bank_decode_op = (
-                impl._build_sparse_mla_dual_bank_decode_op(self, window_size)
-            )
-            self.sparse_mla_dual_bank_decode_slots_op = (
-                impl._build_sparse_mla_dual_bank_decode_slots_op(self, window_size)
-            )
-            self.register_buffer(
-                "_always_include_window",
-                torch.tensor(True, dtype=torch.bool, device=self.W_UK_T.device),
-                persistent=False,
-            )
-            self.sparse_mla_dcp_prefix_read_lse_op = None
-            self.sparse_mla_dcp_gathered_prefix_lse_op = None
-            if dcp_size > 1:
-                self.sparse_mla_dcp_prefix_read_lse_op = (
-                    impl._build_sparse_mla_dcp_prefix_read_lse_op(
-                        self, dcp_size, impl.dcp_interleave_size
-                    )
-                )
-                self.sparse_mla_dcp_gathered_prefix_lse_op = (
-                    impl._build_sparse_mla_dcp_gathered_prefix_lse_op(
-                        self, dcp_size, impl.dcp_interleave_size
-                    )
-                )
-                dcp_group = get_dcp_group()
-                is_rank0 = (
-                    int(dcp_group.rank_in_group) == 0 if dcp_group is not None else True
-                )
-                self.register_buffer(
-                    "_dcp_is_rank0",
-                    torch.tensor(is_rank0, dtype=torch.bool, device=self.W_UK_T.device),
-                    persistent=False,
-                )
-            self._tpu_mla_weights_processed = True
-            return
 
         # Upstream `MLAAttention.process_weights_after_loading` reads this
         # weight raw -- `get_and_maybe_dequant_weights(kv_b_proj).T` -- and
@@ -1610,24 +1540,13 @@ class VllmTPUMLAAttention(MLAAttention):
             self, q_scale=q_scale, k_scale=k_scale, v_scale=v_scale
         )
         self.sparse_mla_op = impl._build_sparse_mla_op(self)
-        is_loop_source = bool(getattr(self, "is_loop_source_mla_attn", False))
-        self.sparse_mla_export_gathered_op = (
-            impl._build_sparse_mla_export_gathered_op(self) if is_loop_source else None
-        )
 
         dcp_size = getattr(impl, "dcp_size", 1)
         self.sparse_mla_dcp_op = None
-        self.sparse_mla_dcp_export_gathered_op = None
         if dcp_size > 1:
             self.sparse_mla_dcp_op = impl._build_sparse_mla_dcp_op(
                 self, dcp_size, impl.dcp_interleave_size
             )
-            if is_loop_source:
-                self.sparse_mla_dcp_export_gathered_op = (
-                    impl._build_sparse_mla_dcp_export_gathered_op(
-                        self, dcp_size, impl.dcp_interleave_size
-                    )
-                )
         self.pcp_write_split_op = None
         self.pcp_prefill_op = None
         if getattr(impl, "pcp_kv_gather", False):

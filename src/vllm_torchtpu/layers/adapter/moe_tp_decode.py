@@ -198,7 +198,11 @@ def _admit(runner, n_ranks: int) -> _Admitted | str:
     if qm._tpu_topk_weights_float32:
         # The kernel's routing rounds the top-k weights to bfloat16.
         return "tpu_moe_topk_weights_float32 is set"
-    if qm._use_adaptive_fused_moe or fused_moe_ep_supported(qm):
+    if (
+        qm._use_adaptive_fused_moe
+        or fused_moe_ep_supported(qm)
+        or getattr(qm, "_moe_exchange_module", None) is not None
+    ):
         return "a fused EP MoE kernel serves this layer"
     if envs.FUSED_MOE_DECODE_KERNEL:
         return "FUSED_MOE_DECODE_KERNEL is set; moe_tp_decode stands down"

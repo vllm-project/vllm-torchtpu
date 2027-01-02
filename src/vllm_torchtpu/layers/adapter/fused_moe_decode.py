@@ -526,6 +526,7 @@ def _admit(runner, n_ranks: int) -> tuple[tuple, bool, float] | None:
         qm._use_adaptive_fused_moe
         or fused_moe_ep_supported(qm)
         or routing_moe_supported(qm)
+        or getattr(qm, "_moe_exchange_module", None) is not None
     ):
         logger.info_once(
             "FUSED_MOE_DECODE_KERNEL: a fused EP or routing MoE kernel serves "

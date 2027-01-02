@@ -217,14 +217,19 @@ def test_dry_run(
         assert len(flags) == len(set(flags))
         assert "--enforce-eager" not in argv
         assert "--additional-config" in flags
+        expected_profile = (
+            "prefill-pp4-dp4" if mode in ("pp4", "prefill") else "decode-dcp2-dp16-mtp5"
+        )
         if mode == "mtp5":
             assert json.loads(argv[argv.index("--additional-config") + 1]) == {
                 "tpu_rope_in_graph": True,
+                "model_plan": {"profile": expected_profile},
                 "helper_compile_cache": True,
             }
         else:
             assert json.loads(argv[argv.index("--additional-config") + 1]) == {
-                "tpu_rope_in_graph": True
+                "tpu_rope_in_graph": True,
+                "model_plan": {"profile": expected_profile},
             }
         assert {
             "--served-model-name=glm54",

@@ -53,6 +53,9 @@ DEFAULTS: dict[str, Any] = {
     "share_gather_kv": False,
     "use_slot_gkv": False,
     "compact_swa128": False,
+    "fused_decode_dual_bank": False,
+    "dcp_window_split": False,
+    "decode_gkv_max_tokens": 160,
     "moe_exchange": "off",
     "moe_exchange_target": "",
     "paired_moe_fold_shared_experts": False,
@@ -77,11 +80,15 @@ VARIANTS: dict[str, dict[str, Variant]] = {
             },
             eligible=_is_pp4,
         ),
-        "decode_legacy": Variant(
+        "decode_dcp": Variant(
             features={
                 "backbone_target": (
-                    "vllm_torchtpu.models.vllm.glm_loop.model:GlmLoopModel"
+                    "vllm_torchtpu.models.glm_loop.experimental."
+                    "modeling_decode_dcp:GlmLoopDecodeDCPModel"
                 ),
+                "fused_decode_dual_bank": True,
+                "dcp_window_split": True,
+                "decode_gkv_max_tokens": 160,
             },
             eligible=_is_pp1,
         ),
@@ -122,6 +129,16 @@ VARIANTS: dict[str, dict[str, Variant]] = {
                     "parallel.moe_exchange:forward"
                 ),
                 "paired_moe_fold_shared_experts": True,
+            },
+        ),
+        "decode_ep32": Variant(
+            features={
+                "moe_exchange": "decode_ep32",
+                "moe_exchange_target": (
+                    "vllm_torchtpu.models.glm_loop.experimental."
+                    "parallel.moe_exchange:forward_monolithic"
+                ),
+                "paired_moe_fold_shared_experts": False,
             },
         ),
     },

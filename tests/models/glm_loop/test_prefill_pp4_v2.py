@@ -98,7 +98,16 @@ def test_plan_auto_selection_overrides_and_shared_features() -> None:
     decode_cfg = _vllm_cfg(pp=1, dp=4, dcp=2, spec=SimpleNamespace(method="mtp"))
     p_dec = glm_plan.resolve_glm_loop_plan(decode_cfg)
     assert p_dec.profile == "decode-dcp2-dp16-mtp5"
-    assert shared_features(decode_cfg) == {}
+    assert p_dec.share_gather_kv is True
+    assert p_dec.use_slot_gkv is False
+    assert p_dec.fused_decode_dual_bank is True
+    assert p_dec.dcp_window_split is True
+    assert p_dec.moe_exchange == "decode_ep32"
+    assert shared_features(decode_cfg) == {
+        "moe_exchange_module": (
+            "vllm_torchtpu.models.glm_loop.experimental.parallel.moe_exchange"
+        )
+    }
 
     base_cfg = _vllm_cfg(pp=1, dp=1, dcp=1)
     assert glm_plan.resolve_glm_loop_plan(base_cfg).profile == "baseline"
@@ -115,6 +124,11 @@ def test_plan_auto_selection_overrides_and_shared_features() -> None:
         )
         model_features.reset()
         model_features.configure(decode_cfg)
+        assert model_features.current().moe_exchange_module.endswith(
+            "glm_loop.experimental.parallel.moe_exchange"
+        )
+        model_features.reset()
+        model_features.configure(base_cfg)
         assert model_features.current().moe_exchange_module == ""
     finally:
         model_features.reset()
