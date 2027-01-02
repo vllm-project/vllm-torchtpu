@@ -37,6 +37,32 @@ pytestmark = pytest.mark.tpu_test
 jax.config.parse_flags_with_absl()
 
 
+_FOUR_WINDOWS = [(4, 260), (4, 100), (4, 300), (4, 37)]
+# skip_empty_mixed cases: (sequences as (q_len, kv_len), distribution). The
+# 16-token calls exceed decode_query_size=4, so MIXED runs under its lax.cond
+# (true branch unless its range [d0, d2) is empty); d0..d1 is where the runner
+# puts static verify windows. The 4-token calls run DECODE alone with the skip.
+_SKIP_CASES = {
+    "mixed_runs": ([(4, 260), (4, 100), (8, 300)], (2, 2, 3)),
+    "mixed_empty": (_FOUR_WINDOWS, (4, 4, 4)),
+    "decode_alone": ([(1, 260), (3, 100)], (1, 1, 2)),
+    "verify_only": (_FOUR_WINDOWS, (0, 4, 4)),
+    "decode_and_verify": (_FOUR_WINDOWS, (2, 4, 4)),
+    "all_segments": ([(4, 260), (4, 100), (8, 300)], (1, 2, 3)),
+    "one_decode": ([(4, 260)], (1, 1, 1)),
+    "one_mixed": ([(4, 260)], (0, 0, 1)),
+}
+_SKIP_COND_CASES = {
+    "mixed_runs",
+    "mixed_empty",
+    "verify_only",
+    "decode_and_verify",
+    "all_segments",
+}
+# DECODE alone computes, with the skip, a chunk MIXED computes without it.
+_SKIP_DECODE_FOR_MIXED = {"decode_alone", "one_mixed"}
+
+
 @jax.jit
 def _assert_cache_equal(actual: jax.Array, expected: jax.Array) -> jax.Array:
     return jnp.all(jnp.logical_or(jnp.isnan(expected), actual == expected))
@@ -1111,6 +1137,131 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
             num_pages,
             soft_cap=soft_cap,
         )
+
+    def _check_skip_empty_mixed(self, case, return_lse, skip_empty_mixed, fp8_lane):
+        """Runs one skip_empty_mixed case (see _SKIP_CASES) against the
+        reference: outputs, KV cache and, with the skip, the LSE against the
+        call without it. fp8_lane: an fp8 SEQ_ALONG_LANE cache instead of a
+        bf16 HEAD_ALONG_SUBLANE one."""
+        if not jtu.is_device_tpu_at_least(version=4):
+            self.skipTest("Expect TPUv4+")
+        rng = np.random.default_rng(1234)
+        dtype = jnp.bfloat16
+        kv_dtype = jnp.float8_e4m3fn if fp8_lane else dtype
+        num_q_heads, num_kv_heads = 8, 1
+        head_dim = 128
+        page_size = 128
+        num_pages = 32
+        max_num_seq = 8
+        pages_per_seq = 4
+        seqs, dist = _SKIP_CASES[case]
+        tokens = sum(q for q, _ in seqs)
+        assert tokens == (16 if case in _SKIP_COND_CASES else 4)
+
+        def rand(shape, dt=dtype):
+            return jnp.array(rng.random(shape, dtype=np.float32), dtype=dt)
+
+        q = rand((tokens, num_q_heads, head_dim))
+        k = rand((tokens, num_kv_heads, head_dim), kv_dtype)
+        v = rand((tokens, num_kv_heads, head_dim), kv_dtype)
+        kv_packing = utils.get_dtype_packing(kv_dtype)
+        num_kv_heads_x2 = utils.align_to(num_kv_heads * 2, kv_packing)
+        kv_cache = rand(
+            (num_pages, page_size, num_kv_heads_x2 // kv_packing, kv_packing, head_dim),
+            kv_dtype,
+        )
+        kv_lens = np.zeros(max_num_seq, np.int32)
+        kv_lens[: len(seqs)] = [kv for _, kv in seqs]
+        cu_q_lens = np.full(max_num_seq + 1, tokens, np.int32)
+        cu_q_lens[: len(seqs) + 1] = np.cumsum([0] + [q_len for q_len, _ in seqs])
+        args = (
+            q,
+            k,
+            v,
+            kv_cache,
+            jnp.asarray(kv_lens),
+            jnp.arange(max_num_seq * pages_per_seq, dtype=jnp.int32),
+            jnp.asarray(cu_q_lens),
+            jnp.array(dist, dtype=jnp.int32),
+        )
+        expected, expected_kvc = ref_ragged_paged_attention(
+            *jax.tree.map(lambda x: x.copy(), args)
+        )
+        kv_layout = configs.KVLayout.HEAD_ALONG_SUBLANE
+
+        def to_layout(cache):
+            if not fp8_lane:
+                return cache
+            # [pages, page, heads x2 // packing, packing, head_dim] ->
+            # [pages, real K/V heads, head_dim // packing, packing, page].
+            return cache.reshape(
+                num_pages,
+                page_size,
+                num_kv_heads_x2,
+                head_dim // kv_packing,
+                kv_packing,
+            ).transpose(0, 2, 3, 4, 1)[:, : num_kv_heads * 2]
+
+        if fp8_lane:
+            kv_layout = configs.KVLayout.SEQ_ALONG_LANE
+            args = args[:3] + (to_layout(kv_cache),) + args[4:]
+
+        def run(skip):
+            return wrapper.ragged_paged_attention(
+                *jax.tree.map(lambda x: x.copy(), args),
+                kv_layout=kv_layout,
+                decode_query_size=4,
+                skip_empty_mixed=skip,
+                return_lse=return_lse,
+            )
+
+        result = run(skip_empty_mixed)
+        actual, actual_kvc = result[0], result[1]
+        self.assertAllClose(actual, expected, atol=0.2, rtol=0.2)
+        cache_ok = actual_kvc == to_layout(expected_kvc)
+        if fp8_lane:
+            # SEQ_ALONG_LANE writes back whole 128-token columns, with the
+            # lanes past a sequence's last token zeroed (stitch_utils.py),
+            # where the reference leaves the old values: those slots of each
+            # sequence's last page may hold either.
+            tail = np.zeros((num_pages, 1, 1, 1, page_size), bool)
+            for s, (_, kv_len) in enumerate(seqs):
+                if kv_len % page_size:
+                    page = s * pages_per_seq + kv_len // page_size
+                    tail[page, ..., kv_len % page_size :] = True
+            cache_ok |= jnp.logical_and(tail, actual_kvc == 0)
+        self.assertTrue(jnp.all(cache_ok).item())
+        if return_lse and skip_empty_mixed:
+            lse = np.asarray(result[2], np.float32)
+            lse_without_skip = np.asarray(run(False)[2], np.float32)
+            if case in _SKIP_DECODE_FOR_MIXED:
+                np.testing.assert_allclose(lse, lse_without_skip, rtol=2e-2, atol=2e-2)
+            else:
+                np.testing.assert_array_equal(lse, lse_without_skip)
+
+    @parameterized.product(
+        case=list(_SKIP_CASES),
+        return_lse=[False, True],
+        skip_empty_mixed=[False, True],
+    )
+    def test_ragged_paged_attention_skip_empty_mixed_cond(
+        self, case, return_lse, skip_empty_mixed
+    ):
+        """With and without skip_empty_mixed, each case's outputs and cache
+        match the reference, and with the skip the LSE matches the call
+        without it (bit for bit where both run the same kernels)."""
+        self._check_skip_empty_mixed(case, return_lse, skip_empty_mixed, False)
+
+    @parameterized.product(
+        case=["mixed_runs", "mixed_empty", "decode_alone"],
+        return_lse=[False, True],
+        skip_empty_mixed=[False, True],
+    )
+    def test_ragged_paged_attention_skip_empty_mixed_fp8_seq_along_lane(
+        self, case, return_lse, skip_empty_mixed
+    ):
+        """The same on an fp8 SEQ_ALONG_LANE cache, the served one."""
+        self._check_skip_empty_mixed(case, return_lse, skip_empty_mixed, True)
 
     @parameterized.product(tuned_tiles=[False, True])
     def test_ragged_paged_attention_tuned_tiles(self, tuned_tiles):
