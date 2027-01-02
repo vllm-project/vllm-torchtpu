@@ -136,6 +136,10 @@ def _make_runner(
         TPUModelRunner._prompt_logprob_rows_per_call,
         runner,
     )
+    runner._verify_logits_paddings = types.MethodType(
+        TPUModelRunner._verify_logits_paddings,
+        runner,
+    )
     runner.vllm_config = SimpleNamespace(
         parallel_config=runner.parallel_config,
         scheduler_config=runner.scheduler_config,
@@ -446,7 +450,9 @@ def _make_sample_runner(
     is_eagle3 = spec_k is not None and spec_method == "eagle3"
     runner = SimpleNamespace(
         device=torch.device("cpu"),
-        model_config=SimpleNamespace(max_logprobs=2, seed=7),
+        model_config=SimpleNamespace(
+            max_logprobs=2, seed=7, logprobs_mode="raw_logprobs"
+        ),
         execute_model_state=None,
         input_batch=SimpleNamespace(
             max_num_logprobs=None,
@@ -549,11 +555,11 @@ def _make_sample_runner(
         TPUModelRunner._plain_chunk_processors,
         TPUModelRunner._sample_spec_verify_chunk,
         TPUModelRunner._gather_spec_draft_probs,
-        TPUModelRunner.spec_bonus_and_target_logits,
         TPUModelRunner.spec_bonus_and_target_tokens,
         TPUModelRunner.spec_gather_bonus_and_target_logits,
         TPUModelRunner.spec_logprob_row_tokens,
         TPUModelRunner.gather_logprobs,
+        TPUModelRunner.gather_sampled_token_logprobs,
         TPUModelRunner.gather_logprobs_for_token_ids,
         TPUModelRunner.gather_logprobs_with_token_ids,
         TPUModelRunner.maybe_wait_for_kv_save,

@@ -251,6 +251,8 @@ def test_manifest_preserves_lifecycle_dependencies():
         "patch_scheduler",
         "patch_newreq_blkarr",
         "patch_spin_until_readable",
+        "patch_mamba_checkpoint_free_order",
+        "patch_divergent_hybrid_hits",
         "_patch_vllm_merge_multimodal_embeddings",
         "patch_mm_host_copies",
     ]
@@ -271,6 +273,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "maybe_patch_gemma4_mm_dp_encoder",
         "maybe_patch_bailing_moe_v3",
         "maybe_patch_gemma4_rmsnorm_fp8",
+        "maybe_patch_gemma4_gated_mlp_fp8",
         "maybe_install_fused_qk_norm_rope",
         "maybe_install_fused_gdn_norm_quant",
     ]
@@ -295,6 +298,12 @@ def test_manifest_preserves_lifecycle_dependencies():
     )
     assert gemma4_rmsnorm_entry.model_config is True
     assert gemma4_rmsnorm_entry.vllm_config is True
+    gemma4_gated_mlp_entry = next(
+        p for p in reg.PATCHES if p.target.endswith(":maybe_patch_gemma4_gated_mlp_fp8")
+    )
+    assert gemma4_gated_mlp_entry.target.startswith("vllm_torchtpu.models.gemma4.")
+    assert gemma4_gated_mlp_entry.model_config is True
+    assert gemma4_gated_mlp_entry.vllm_config is True
     for name in ("sequence_parallel_prefill", "sequence_parallel_vision"):
         sp_entry = next(p for p in reg.PATCHES if p.target.endswith(name))
         assert sp_entry.model_config is True and sp_entry.vllm_config is True

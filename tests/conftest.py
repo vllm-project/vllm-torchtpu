@@ -190,11 +190,32 @@ def _reset_ep_device_placement():
 
 
 @pytest.fixture(autouse=True)
+def _reset_model_all_reduce():
+    """`install_model_all_reduce` keeps the installed all-reduce for the rest
+    of the process, and the TPU compile cache key names it. Start and end
+    every test with none installed.
+
+    Resets directly instead of through `monkeypatch`, for the reason given in
+    `_reset_ep_device_placement`."""
+
+    def reset():
+        comm = sys.modules.get("vllm_torchtpu.distributed.tpu_communicator")
+        if comm is not None:
+            comm._model_all_reduce = None
+
+    reset()
+    yield
+    reset()
+
+
+@pytest.fixture(autouse=True)
 def _reset_model_features():
     """`model_features.configure` keeps the first config with a model for the
     rest of the process, and `TpuPlatform.check_and_update_config` and
     `TPUWorker.__init__` call it. Start and end every test with no features
-    collected, so one test's config does not set another's features.
+    collected and no router top-k bound (`moe_routing.bind_router_topk`, which
+    each MoE runner calls), so one test's config does not set another's
+    features.
 
     Resets directly instead of through `monkeypatch`, for the reason given in
     `_reset_ep_device_placement`."""
@@ -203,6 +224,9 @@ def _reset_model_features():
         features = sys.modules.get("vllm_torchtpu.model_features")
         if features is not None:
             features.reset()
+        routing = sys.modules.get("vllm_torchtpu.layers.adapter.moe_routing")
+        if routing is not None:
+            routing._softmax_select = None
 
     reset()
     yield

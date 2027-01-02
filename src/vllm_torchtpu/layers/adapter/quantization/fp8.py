@@ -176,6 +176,10 @@ ATTN_OUT_FENCE_OP_ATTR = "_tpu_attn_out_fence_op"
 # `norm.forward_native` + `quantized_matmul` on non-TPU / non-bf16 inputs).
 FUSED_RMSNORM_FP8_ATTR = "_tpu_fused_rmsnorm_fp8"
 
+# Marks an FP8 `down_proj` paired by `layers/adapter/gated_mlp_fp8.arm_mlp` to
+# fuse the gated activation and dynamic FP8 quant when input width is `2 * K`.
+FUSED_GATED_MLP_FP8_ATTR = "_tpu_fused_gated_mlp_fp8"
+
 
 def _dequantize_fp8_linear(
     weight: torch.Tensor,
@@ -1888,8 +1892,13 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod, PrequantLinearMethod):
             out = torch.matmul(x, weight.to(x.dtype)) * layer.weight_scale.to(x.dtype)
         else:
             fused_rmsnorm = getattr(layer, FUSED_RMSNORM_FP8_ATTR, None)
+            fused_gated_mlp = getattr(layer, FUSED_GATED_MLP_FP8_ATTR, None)
             if fused_rmsnorm is not None:
                 out = fused_rmsnorm(x, weight, layer.weight_scale, self.w8a16_max_rows)
+            elif fused_gated_mlp is not None and x.shape[-1] == 2 * weight.shape[0]:
+                out = fused_gated_mlp(
+                    x, weight, layer.weight_scale, self.w8a16_max_rows
+                )
             else:
                 fence = getattr(layer, ATTN_OUT_FENCE_OP_ATTR, None)
                 if fence is not None:
@@ -1934,6 +1943,42 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod, PrequantLinearMethod):
             layer, VocabParallelEmbedding
         ):
             return "requires canonical (k, n) runtime weight layout"
+        return None
+
+    def post_load_fp8_matmul_rejection_reason(self, layer: LinearBase) -> str | None:
+        """Returns a reason if `layer` is not ready for fused FP8 Pallas matmul."""
+        quant_err = self.canonical_fp8_xla_rejection_reason(layer)
+        if quant_err is not None:
+            return quant_err
+        if not getattr(layer, WEIGHT_FLIPPED_ATTR, False):
+            return "weight is not in flipped (k, n) runtime layout"
+        weight = layer.weight
+        weight_scale = getattr(layer, "weight_scale", None)
+        if (
+            weight is None
+            or not isinstance(weight, torch.Tensor)
+            or weight_scale is None
+            or not isinstance(weight_scale, torch.Tensor)
+            or weight.ndim != 2
+            or weight.dtype != torch.float8_e4m3fn
+            or weight_scale.ndim != 1
+            or weight_scale.shape[0] not in (1, weight.shape[1])
+            or not weight_scale.is_floating_point()
+        ):
+            weight_desc = (
+                "missing"
+                if weight is None or not isinstance(weight, torch.Tensor)
+                else f"shape={tuple(weight.shape)}, dtype={weight.dtype}"
+            )
+            scale_desc = (
+                "missing"
+                if weight_scale is None or not isinstance(weight_scale, torch.Tensor)
+                else f"shape={tuple(weight_scale.shape)}, dtype={weight_scale.dtype}"
+            )
+            return (
+                "unsupported post-load weight/scale layout "
+                f"(weight {weight_desc}; scale {scale_desc})"
+            )
         return None
 
     def validate_prequantized_config(self, layer: LinearBase) -> None:
