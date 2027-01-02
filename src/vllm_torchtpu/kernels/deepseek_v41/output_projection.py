@@ -11,15 +11,17 @@ Arithmetic and rounding match the two buffered kernels: wo_a quantizes each
 group row of 4096 to FP8 with a BF16 scale; wo_b quantizes each full row of
 8192 with an FP32 scale, whose amax the wo_a epilogues collect.
 
-One kernel step holds at most MAX_TILE tokens in VMEM, or PREFILL_TILE with
-fewer wo_b windows in flight. Longer inputs (prefill) run equal token tiles as
-grid steps of one kernel, then a shorter last tile as a second, static call,
-each writing its rows of one shared output. Every quantization is per row, so
-tiling does not change any bits.
+Up to MAX_TILE tokens (decode) are one tile, _tile. More (prefill) run as
+_prefill_tile tiles of up to PREFILL_TILE: equal ones as grid steps of one
+kernel, then a shorter last tile as a second, static call, each writing its
+rows of one shared output. Every quantization is per row, so tiling does not
+change any bits.
 """
 
 import functools
+import itertools
 import math
+from collections.abc import Callable
 from typing import NamedTuple
 
 import jax
@@ -33,8 +35,10 @@ from vllm_torchtpu.kernels.quantized_matmul.tuned_block_sizes import get_tpu_ver
 from vllm_torchtpu.layers.core.quantization import FP8_E4M3_MAX
 
 HEADS_PER_GROUP = 8
-# wo_b output columns per weight window.
+# wo_b output columns per weight window, in a tile of up to MAX_TILE rows and
+# in a prefill tile.
 WINDOW = 1024
+PREFILL_WINDOW = 512
 
 
 class Depths(NamedTuple):
@@ -60,7 +64,7 @@ DEPTHS = Depths(group=3, window=3, b_issue=(5, 6, 7))
 # Weight streams yield to activation and scale copies.
 WEIGHT_PRIORITY = 1
 # All of v7's VMEM: it holds a MAX_TILE tile with DEPTHS, or a PREFILL_TILE
-# tile with PREFILL_DEPTHS.
+# tile (56 MiB).
 VMEM_LIMIT_BYTES = 64 * 1024**2
 # A single tile of up to DECODE_TILE rows (decode, or a short prefill
 # remainder) needs ~40 MiB (wo_b weight windows and wo_a groups dominate).
@@ -70,13 +74,11 @@ VMEM_LIMIT_BYTES = 64 * 1024**2
 DECODE_TILE = 64
 DECODE_VMEM_LIMIT_BYTES = 48 * 1024**2
 MAX_TILE = 352
-# Every tile re-reads all 75.5 MB of weights, so a 2,048-row prefill chunk
-# takes 4 weight passes at PREFILL_TILE instead of 6 at MAX_TILE. Above
-# MAX_TILE, two wo_b windows in flight: each window's matmul still outlasts
-# the next window's weight copy, while two wo_a groups in flight starve wo_a
-# (v7, 4,096 rows: 420 -> 526 us).
-PREFILL_TILE = 512
-PREFILL_DEPTHS = Depths(group=3, window=2, b_issue=(6, 7))
+# Every tile re-reads all 75.5 MB of weights, so a prefill tile is as many rows
+# as an MXU's accumulators hold, in two passes for wo_a.
+PREFILL_TILE = 1024
+# A prefill tile's x half and weight block are copied in this many parts.
+COPY_PARTS = 4
 # Token counts in (MAX_TILE, TWO_TILE_MIN) take the two-kernel chain, measured
 # when they ran as two fused tiles that each read the full weights (v7, 50
 # calls each, fused vs chain: T384 64.3 vs 63.3 us, T416 65.3 vs 69.9 us).
@@ -88,20 +90,6 @@ STORE_ROWS = 16
 
 
 _LANES = 128
-
-
-class _Copies(NamedTuple):
-    """Copies sharing one semaphore, started and waited together."""
-
-    copies: tuple
-
-    def start(self, **kwargs):
-        for copy in self.copies:
-            copy.start(**kwargs)
-
-    def wait(self):
-        for copy in self.copies:
-            copy.wait()
 
 
 def is_supported(
@@ -135,36 +123,20 @@ def _kernel(
     wb,  # [8192, 5120] fp8
     sb,  # [5120] f32
     *refs,
+    tile: Callable,
     tokens: int,
     start: int | None,
-    b_issue: tuple[int, ...],
     x_base: int,
 ):
     # start None: grid step i covers rows i * tokens, found at run time, so
     # the full tiles share one body for any token count. A static start > 0
     # is the shorter remainder tile, which takes the full tiles' output as
     # an input aliased to its own; their rows pass through.
-    first = last = True
     if start is None:
-        step, steps = pl.program_id(0), pl.num_programs(0)
-        start = pl.multiple_of(step * tokens, QUANT_ROWS)
-        first, last = step == 0, step == steps - 1
+        start = pl.multiple_of(pl.program_id(0) * tokens, QUANT_ROWS)
     elif start:
         refs = refs[1:]
-    _tile(
-        x,
-        wa,
-        sa,
-        wb,
-        sb,
-        *refs,
-        start=start,
-        tokens=tokens,
-        b_issue=b_issue,
-        first=first,
-        last=last,
-        x_base=x_base,
-    )
+    tile(x, wa, sa, wb, sb, *refs, start=start, tokens=tokens, x_base=x_base)
 
 
 def _aligned(start, size):
@@ -267,6 +239,14 @@ def _mxu_matmul(accs, lhs, rhs, k_tiles, epilogue, quant=None, rhs_ready=None):
         pop(p)
 
 
+def _succ(slot, depth):
+    # Next ring slot. Loops carry the slot instead of computing i % depth,
+    # a scalar division.
+    if isinstance(slot, int):
+        return (slot + 1) % depth
+    return jnp.where(slot == depth - 1, 0, slot + 1)
+
+
 def _tile(
     x,
     wa,
@@ -276,9 +256,7 @@ def _tile(
     out,  # [T, 5120] bf16
     # VMEM scratch; P is tokens rounded up to QUANT_ROWS. Padding rows of xb
     # stay zero, so they quantize and project to zeros.
-    # [group depth, P, 8, 512] bf16, or for prefill tiles x by 128-lane column
-    # block, [group depth, 512 / 128, P, 8, 128] (see quantize_a)
-    xb,
+    xb,  # [group depth, P, 8, 512] bf16
     wab,  # [group depth, 4096, 1024] fp8
     # Quantized wo_a input of groups g and g + 1; once wo_a is done, the
     # quantized wo_b input, columns slot * 4096 .. (slot + 1) * 4096.
@@ -297,17 +275,10 @@ def _tile(
     osem,
     ssem,
     *,
-    start: int | jax.Array,
+    start: int,
     tokens: int,
-    b_issue: tuple[int, ...],
-    first: bool | jax.Array,
-    last: bool | jax.Array,
     x_base: int,
 ):
-    # first / last: whether this is the call's first / last grid step. The
-    # scales load once per call, and each step but the last loads the next
-    # step's first wo_a groups behind its own wo_b weight windows, so the next
-    # step does not start on an empty pipeline (v7, 4,096 rows: 420 -> 410 us).
     rows_p = y.shape[0]
     groups = x.shape[1] // HEADS_PER_GROUP
     width = wa.shape[1] // groups
@@ -315,40 +286,15 @@ def _tile(
     chunks = rows_p // QUANT_ROWS
     half = qa.shape[2]
     group_depth, window_depth = xb.shape[0], wbb.shape[0]
-    strided = xb.ndim == 5
 
-    def succ(slot, depth):
-        # Next ring slot. Loops carry the slot instead of computing i % depth,
-        # a scalar division.
-        if isinstance(slot, int):
-            return (slot + 1) % depth
-        return jnp.where(slot == depth - 1, 0, slot + 1)
-
-    def when(cond, body):
-        if isinstance(cond, bool):
-            if cond:
-                body()
-        else:
-            pl.when(cond)(body)
-
-    def x_copy(g, slot, at=None):
-        at = start if at is None else at
-        heads = pl.ds(g * HEADS_PER_GROUP, HEADS_PER_GROUP)
-        if not strided:
-            return pltpu.make_async_copy(
-                x.at[pl.ds(x_base + at, tokens), heads],
-                xb.at[slot, pl.ds(0, tokens)],
-                xsem.at[slot],
-            )
-        return _Copies(
-            tuple(
-                pltpu.make_async_copy(
-                    x.at[pl.ds(x_base + at, tokens), heads, pl.ds(c * _LANES, _LANES)],
-                    xb.at[slot, c, pl.ds(0, tokens)],
-                    xsem.at[slot],
-                )
-                for c in range(xb.shape[1])
-            )
+    def x_copy(g, slot):
+        return pltpu.make_async_copy(
+            x.at[
+                pl.ds(x_base + start, tokens),
+                pl.ds(g * HEADS_PER_GROUP, HEADS_PER_GROUP),
+            ],
+            xb.at[slot, pl.ds(0, tokens)],
+            xsem.at[slot],
         )
 
     def wa_copy(g, slot):
@@ -387,39 +333,12 @@ def _tile(
         # Same operations as wo_a_projection's quantized _kernel body. Rows
         # are independent, so a row chunk gives the same bits as the whole.
         rows = pl.ds(0, rows_p) if rows is None else rows
-        if strided:
-            # Head h's rows of column block c, read by a strided load: no
-            # [rows, 8, 512] -> [rows, 4096] relayout. Columns of qa keep the
-            # head-major order h * 512 + c * 128 + lane.
-            parts = {}
-            for c in range(xb.shape[1]):
-                flat = xb.at[xslot, c].reshape(rows_p * HEADS_PER_GROUP, _LANES)
-                for h in range(HEADS_PER_GROUP):
-                    parts[h, c] = flat[
-                        pl.ds(
-                            rows.start * HEADS_PER_GROUP + h,
-                            rows.size,
-                            stride=HEADS_PER_GROUP,
-                        ),
-                        :,
-                    ]
-            amax = jnp.max(
-                functools.reduce(jnp.maximum, [jnp.abs(v) for v in parts.values()]),
-                axis=1,
-                keepdims=True,
-            )
-        else:
-            v = xb[xslot, rows].reshape(rows.size, -1)
-            amax = jnp.max(jnp.abs(v), axis=1, keepdims=True)
+        v = xb[xslot, rows].reshape(rows.size, -1)
+        amax = jnp.max(jnp.abs(v), axis=1, keepdims=True)
         inv = (FP8_E4M3_MAX / jnp.maximum(amax, jnp.bfloat16(1e-30))).astype(
             jnp.bfloat16
         )
-        if strided:
-            for (h, c), v in parts.items():
-                cols = pl.ds(h * xb.shape[1] * _LANES + c * _LANES, _LANES)
-                qa[slot, rows, cols] = (v * inv).astype(qa.dtype)
-        else:
-            qa[slot, rows] = (v * inv).astype(qa.dtype)
+        qa[slot, rows] = (v * inv).astype(qa.dtype)
         ia[slot, rows] = inv.astype(jnp.float32)
 
     aligned = _aligned
@@ -451,7 +370,7 @@ def _tile(
         )
 
     def issue_b(g):
-        for i, at in enumerate(b_issue):
+        for i, at in enumerate(DEPTHS.b_issue):
             if isinstance(g, int):
                 if g == at:
                     wb_copy(i, i).start(priority=WEIGHT_PRIORITY)
@@ -461,7 +380,7 @@ def _tile(
                 def _(i=i):
                     wb_copy(i, i).start(priority=WEIGHT_PRIORITY)
 
-    def start_groups():
+    with jax.named_scope("op_start"):
         sa_copy.start()
         # Group 0's matmul needs both x0 and wa0; queue wa0 right behind x0
         # instead of behind every activation copy.
@@ -472,22 +391,13 @@ def _tile(
         sb_copy.start()
         for g in range(1, group_depth):
             wa_copy(g, g).start(priority=WEIGHT_PRIORITY)
-
-    def prefetch_group(g):
-        # Group g of the next step, queued behind this step's wo_b weight
-        # windows; its slot is free once wo_a is done.
-        x_copy(g, g, start + tokens).start(priority=WEIGHT_PRIORITY)
-        wa_copy(g, g).start(priority=WEIGHT_PRIORITY)
-
-    with jax.named_scope("op_start"):
-        when(first, start_groups)
         ya[...] = jnp.zeros(ya.shape, ya.dtype)
         if rows_p > tokens:
-            pad = xb.at[:, :, tokens:] if strided else xb.at[:, tokens:]
+            pad = xb.at[:, tokens:]
             pad[...] = jnp.zeros(pad.shape, xb.dtype)
         x_copy(0, 0).wait()
         quantize_a(0, 0)
-        when(first, sa_copy.wait)
+        sa_copy.wait()
 
     # Step g quantizes group g + 1 and multiplies group g; the two are
     # independent, so the quantize's row chunks run between the matmul's
@@ -495,7 +405,7 @@ def _tile(
     # ring slot, which group g + group_depth reuses once g's matmul is done.
     # Returns g + 1's slot.
     def step(g, slot, cur):
-        nxt = succ(cur, group_depth)
+        nxt = _succ(cur, group_depth)
         with jax.named_scope("op_a_group"):
             # Both waits first: the scheduler does not move vector work
             # across a DMA wait, so a wait between the two would serialize them.
@@ -586,7 +496,7 @@ def _tile(
     with jax.named_scope("op_b_quant"):
         s = ya[...] * jnp.float32(1.0 / 448.0)
         xs[...] = jnp.where(s == 0, 1.0, s)
-        when(first, sb_copy.wait)
+        sb_copy.wait()
         for r in range(0, rows_p, QUANT_ROWS):
             rows = pl.ds(r, QUANT_ROWS)
             scale = xs[rows]
@@ -609,20 +519,490 @@ def _tile(
             project_b(i, slot)
 
         refill_and_store(i, slot)
-        if not isinstance(last, bool):
-            # One next-step group behind each of the windows refilled so far.
-            for g in range(group_depth):
-                when(
-                    jnp.logical_and(i == g + 1, jnp.logical_not(last)),
-                    functools.partial(prefetch_group, g),
-                )
-        return succ(slot, window_depth)
+        return _succ(slot, window_depth)
 
     jax.lax.fori_loop(0, windows, window, jnp.int32(0))
 
     with jax.named_scope("op_drain"):
         out_copy(windows - 2).wait()
         out_copy(windows - 1).wait()
+
+
+def _spread(count: int, blocks: range) -> dict[int, list[int]]:
+    """Items 0 .. count - 1 in order, evenly over ``blocks``: block -> its items."""
+    out: dict[int, list[int]] = {}
+    for i in range(count):
+        out.setdefault(blocks[i * len(blocks) // count], []).append(i)
+    return out
+
+
+def _prefill_tile(
+    x,
+    wa,
+    sa,
+    wb,
+    sb,
+    tick,  # SMEM [1] i32, always 0: see block below
+    out,  # [T, 5120] bf16
+    # VMEM scratch. H is a row half: half of tokens, rounded up to QUANT_ROWS.
+    xb,  # [3, 512 / 128, H, 8, 128] bf16, x by 128-lane column block
+    wab,  # [2, 4096, 1024] fp8
+    # Quantized inputs: wo_a's row half h in slot h; wo_b's row half h, K half k
+    # in slot 2 * (1 - h) + k, so its first rows do not wait for wo_a's last.
+    qa,  # [4, H, 4096] fp8
+    iq,  # [H, 128] bf16, wo_a's inverse scales of the half being quantized
+    ia,  # [2, H, 128] f32, 1 / inverse scale of each half
+    ib,  # [H, 128] f32, ia of the half whose bank 1 is still to pop
+    y,  # [2H, 8192] bf16, wo_a output
+    ya,  # [2H, 128] bf16, running row amax of y, by lane
+    xs,  # [2H, 128] f32, wo_b's row scales
+    rs,  # [2H, 128] f32, 1 / xs
+    wbb,  # [2, 8192, PREFILL_WINDOW] fp8
+    sav,  # [8, 1024] f32
+    sbv,  # [5120] f32
+    ob,  # [2, 2H, PREFILL_WINDOW] bf16
+    xsem,
+    wsem,
+    bsem,
+    osem,
+    ssem,
+    *,
+    start: int | jax.Array,
+    tokens: int,
+    x_base: int,
+):
+    """The fused projection of one tile of more than MAX_TILE rows.
+
+    A pass fills an MXU's 32 row-chunk accumulators as two banks of 16:
+    wo_a's pass (g, h) is row half h of group g, a bank per half of the group's
+    columns; wo_b's pass i is window i, a bank per row half. Each weight thus
+    streams once for all rows.
+
+    The MXUs are the limit in wo_b and close to it in wo_a, and their queue is
+    shallow, so all other work (quantizing the next pass's input, popping the
+    last results, starting copies) is cut into scheduling blocks and dealt out
+    evenly beside the matmuls. v7, 1,024 rows: 78 us, of which wo_a's 101 MB
+    take 34 from HBM and wo_b's matmuls 38.
+    """
+    half = y.shape[0] // 2
+    chunks = half // QUANT_ROWS
+    groups, width = sa.shape
+    windows = wb.shape[1] // PREFILL_WINDOW
+    columns = xb.shape[1]
+    pairs = HEADS_PER_GROUP // 2
+    tiles_a, tiles_b = wa.shape[0] // MXU_TILE, wb.shape[0] // MXU_TILE
+    # K tiles a block: at most 256 cycles of matmuls. Shorter ones do not hide the
+    # quantize's cross-lane max, which takes 150 (v7, 2 x 1,024 rows: 205 us in
+    # blocks of 64 cycles, 177 of 128); in longer ones the MXUs run dry.
+    span = 4 if chunks <= 8 else 2
+    # A bank's results pop beside the first tiles_a K tiles of the bank after it.
+    pop_blocks = range(1, tiles_a // span)
+    a_blocks = range(2 * tiles_a // span)
+    accs = _accumulators(chunks)
+
+    def when(cond, body):
+        if isinstance(cond, bool):
+            if cond:
+                body()
+        else:
+            pl.when(cond)(body)
+
+    def block(n, body):
+        # A scheduling block: always true, but the compiler moves no work across a
+        # condition it cannot decide, and cannot merge two that differ. In one block
+        # a pass it puts 400 bundles of quantize between two matmuls (v7, 2 x 1,024
+        # rows: 368 us against 257 with blocks).
+        pl.when(tick[0] >= n - 1024)(body)
+
+    def chunk_rows(c, h=0):
+        return pl.ds(h * half + c * QUANT_ROWS, QUANT_ROWS)
+
+    # Copies come in COPY_PARTS, rows or K tiles in the order of their use, so a
+    # pass starts on the first part. Their starts are dealt over the blocks: each
+    # is 16 bundles without a matmul.
+    all_parts = range(COPY_PARTS)
+    x_parts = [
+        range(q * chunks // COPY_PARTS, (q + 1) * chunks // COPY_PARTS)
+        for q in all_parts
+    ]
+
+    def x_rows(h, q):
+        lo, hi = (
+            h * half + c * QUANT_ROWS for c in (x_parts[q].start, x_parts[q].stop)
+        )
+        return lo, max(min(hi, tokens) - lo, 0), hi
+
+    def x_copies(g, h, slot, parts=all_parts):
+        """The copies of half (g, h) into slot, in the order of use."""
+        copies = []
+        for q in parts:
+            lo, size, _ = x_rows(h, q)
+            for c in range(columns if size else 0):
+                src = x.at[
+                    pl.ds(x_base + start + lo, size),
+                    pl.ds(g * HEADS_PER_GROUP, HEADS_PER_GROUP),
+                    pl.ds(c * _LANES, _LANES),
+                ]
+                dst = xb.at[slot, c, pl.ds(lo - h * half, size)]
+                copies.append(pltpu.make_async_copy(src, dst, xsem.at[slot, q]))
+        return copies
+
+    def x_wait(g, h, slot, q):
+        for copy in x_copies(g, h, slot, (q,)):
+            copy.wait()
+        lo, size, hi = x_rows(h, q)
+        if lo + size < hi:
+            # Rows past the last token quantize and project to zeros.
+            pad = xb.at[slot, :, pl.ds(lo - h * half + size, hi - lo - size)]
+            pad[...] = jnp.zeros(pad.shape, pad.dtype)
+
+    def wa_copy(g, slot, q):
+        ks = pl.ds(q * wa.shape[0] // COPY_PARTS, wa.shape[0] // COPY_PARTS)
+        return pltpu.make_async_copy(
+            wa.at[ks, pl.ds(g * width, width)], wab.at[slot, ks], wsem.at[slot, q]
+        )
+
+    def wb_copy(i, slot, q):
+        ks = pl.ds(q * wb.shape[0] // COPY_PARTS, wb.shape[0] // COPY_PARTS)
+        cols = pl.ds(i * PREFILL_WINDOW, PREFILL_WINDOW)
+        return pltpu.make_async_copy(
+            wb.at[ks, cols], wbb.at[slot, ks], bsem.at[slot, q]
+        )
+
+    stored = -(-tokens // STORE_ROWS) * STORE_ROWS
+
+    def out_copy(i, h):
+        size = min(half, stored - h * half)
+        cols = pl.ds(i * PREFILL_WINDOW, PREFILL_WINDOW)
+        return pltpu.make_async_copy(
+            ob.at[i % 2, pl.ds(h * half, size)],
+            out.at[pl.ds(start + h * half, size), cols],
+            osem.at[i % 2, h],
+        )
+
+    sa_copy = pltpu.make_async_copy(sa, sav, ssem.at[0])
+    sb_copy = pltpu.make_async_copy(sb, sbv, ssem.at[1])
+
+    def x_words(slot, c, pair, column):
+        # Heads 2 * pair and 2 * pair + 1 of a row chunk in the low and high half
+        # of each 32-bit lane: one strided load for 8 rows of both, where bf16
+        # loads take four.
+        flat = xb.at[slot, column].bitcast(jnp.int32).reshape(half * pairs, _LANES)
+        return flat[pl.ds(c * QUANT_ROWS * pairs + pair, QUANT_ROWS, stride=pairs), :]
+
+    def scale_a(h, slot, c):
+        """Row chunk c's BF16 inverse scales, as wo_a_projection's."""
+        amax = None
+        for pair, column in itertools.product(range(pairs), range(columns)):
+            words = x_words(slot, c, pair, column)
+            v = jnp.abs(pltpu.bitcast(words, jnp.bfloat16))
+            amax = v if amax is None else jnp.maximum(amax, v)
+        words = pltpu.bitcast(amax, jnp.int32)
+        low, high = (
+            jax.lax.bitcast_convert_type(w, jnp.float32)
+            for w in (words << 16, words & -65536)
+        )
+        amax = jnp.max(jnp.maximum(low, high), axis=1, keepdims=True)
+        amax = jnp.maximum(amax.astype(jnp.bfloat16), jnp.bfloat16(1e-30))
+        inv = (FP8_E4M3_MAX / amax).astype(jnp.bfloat16)
+        rows, shape = chunk_rows(c), (QUANT_ROWS, _LANES)
+        iq[rows] = jnp.broadcast_to(inv, shape)
+        ia[h, rows] = jnp.broadcast_to(1.0 / inv.astype(jnp.float32), shape)
+
+    def quantize_a(h, slot, c):
+        rows = chunk_rows(c)
+        inv = iq[rows]
+        for pair, column in itertools.product(range(pairs), range(columns)):
+            words = x_words(slot, c, pair, column)
+            for head, bits in ((2 * pair, words), (2 * pair + 1, words >> 16)):
+                v = jax.lax.bitcast_convert_type(bits.astype(jnp.int16), x.dtype)
+                lanes = pl.ds((head * columns + column) * _LANES, _LANES)
+                qa[h, rows, lanes] = (v * inv).astype(qa.dtype)
+
+    def prepare_a(h, slot, n):
+        """Block n of quantizing a half: row chunk n, scaled a block ahead, where
+        the cross-lane max has time to land."""
+        for c in range(chunks):
+            if max(c - 1, 0) == n:
+                scale_a(h, slot, c)
+        for c in range(chunks):
+            if max(c, 1) == n:
+                quantize_a(h, slot, c)
+
+    # The block of prepare_a that first reads row part q.
+    x_first = [max(part.start - 1, 0) for part in x_parts]
+
+    def run_pass(lhs, rhs, tiles, columns_of, epilogue, trailing, beside, before):
+        """Two banks of ``tiles`` K tiles: bank p of MXU mx accumulates
+        lhs(p, rows, kb) @ rhs(ks, 256-column block columns_of(mx, p)).
+
+        K tile t + 1 is staged half way through tile t. epilogue(p, mx, m, v)
+        takes bank 0's results beside bank 1's matmuls; bank 1's are left to the
+        next pass, which gets them as ``trailing``(mx, m). beside(n) is block n's
+        other work, before(n) what it waits for.
+        """
+
+        def push(t):
+            p, kb = divmod(t, tiles)
+            ks = pl.ds(kb * MXU_TILE, MXU_TILE)
+            for mx in range(2):
+                cols = pl.ds(columns_of(mx, p) * MXU_TILE, MXU_TILE)
+                pltpu.matmul_push_rhs(rhs(ks, cols), t % 2, mx)
+
+        pops = _spread(2 * chunks, pop_blocks)
+
+        def body(n):
+            for t in range(n * span, (n + 1) * span):
+                p, kb = divmod(t, tiles)
+                for m in range(chunks):
+                    if m == chunks // 2 and t + 1 < 2 * tiles:
+                        push(t + 1)
+                    rows = lhs(p, chunk_rows(m), kb)
+                    for mx in range(2):
+                        pltpu.matmul_acc_lhs(
+                            accs[mx][p][m], rows, load_staged_rhs=None if m else t % 2
+                        )
+            p, n_bank = divmod(n, tiles // span)
+            pop = bank_pop(epilogue, 0) if p else trailing
+            for i in pops.get(n_bank, ()) if pop else ():
+                pop(i % 2, i // 2)
+            beside(n)
+
+        for n in range(2 * tiles // span):
+            before(n)
+            if n == 0:
+                push(0)
+            block(n, functools.partial(body, n))
+
+    def bank_pop(epilogue, p):
+        return lambda mx, m: epilogue(p, mx, m, pltpu.matmul_pop(accs[mx][p][m]))
+
+    def staged(kb):
+        """The block that stages a pass's K tile kb."""
+        return max(kb - 1, 0) // span
+
+    def epilogue_a(g, h):
+        def epilogue(p, mx, m, r):
+            rows, half_rows = chunk_rows(m, h), chunk_rows(m)
+            # The next pass overwrites ia[h] before it pops bank 1.
+            inv = ib[half_rows] if p else ia[h, half_rows]
+            if not p and not mx:
+                ib[half_rows] = inv
+            first = (2 * mx + p) * MXU_TILE
+            scale = sav[pl.ds(g, 1), pl.ds(first, MXU_TILE)]
+            amax = ya[rows]
+            for c in range(0, MXU_TILE, _LANES):
+                lanes = slice(c, c + _LANES)
+                v = ((r[:, lanes] * inv) * scale[:, lanes]).astype(y.dtype)
+                y[rows, _aligned(g * width + first + c, _LANES)] = v
+                amax = jnp.maximum(amax, jnp.abs(v))
+            ya[rows] = amax
+
+        return epilogue
+
+    def epilogue_b(i):
+        def epilogue(p, mx, m, z):
+            rows = chunk_rows(m, p)
+            row_scale = xs[rows]
+            cols = _aligned(i * PREFILL_WINDOW + mx * MXU_TILE, MXU_TILE)
+            scale = sbv[cols][None, :]
+            for c in range(0, MXU_TILE, _LANES):
+                lanes = slice(c, c + _LANES)
+                v = ((z[:, lanes] * row_scale) * scale[:, lanes]).astype(out.dtype)
+                ob[i % 2, rows, pl.ds(mx * MXU_TILE + c, _LANES)] = v
+
+        return epilogue
+
+    def project_a(g, h, slot, trailing, beside, before=lambda n: None):
+        run_pass(
+            lambda p, rows, kb: qa[h, rows, pl.ds(kb * MXU_TILE, MXU_TILE)],
+            lambda ks, cols: wab[slot, ks, cols],
+            tiles_a,
+            lambda mx, p: 2 * mx + p,
+            epilogue_a(g, h),
+            trailing,
+            beside,
+            before,
+        )
+
+    def step(g, h, xslot, wslot, trailing):
+        """wo_a's pass (g, h), quantizing the half after it from the next x slot
+        and refilling the slots the pass before this one freed. Returns that slot."""
+        nxt = _succ(xslot, xb.shape[0])
+
+        def before(n):
+            for q in all_parts:
+                if n == x_first[q]:
+                    x_wait(g + h, 1 - h, nxt, q)
+                if h == 0 and n == staged(q * tiles_a // COPY_PARTS):
+                    wa_copy(g, wslot, q).wait()
+
+        refills = x_copies(g + 1 + h, 1 - h, xslot)
+        refill_at = _spread(len(refills), a_blocks)
+
+        def beside(n):
+            prepare_a(1 - h, nxt, n)
+
+            def refill():
+                for i in refill_at.get(n, ()):
+                    refills[i].start(priority=WEIGHT_PRIORITY)
+
+            when(g + 1 + h < groups, refill)
+            if h == 0 and not isinstance(g, int) and n < COPY_PARTS:
+                copy = wa_copy(g + 1, _succ(wslot, wab.shape[0]), n)
+                when(g + 1 < groups, lambda: copy.start(priority=WEIGHT_PRIORITY))
+            if h == 1 and n < 2 * COPY_PARTS:
+                # No activation is left to copy: wo_b's first two windows.
+                i, q = divmod(n, COPY_PARTS)
+                copy = wb_copy(i, i, q)
+                when(g == groups - 2, lambda: copy.start(priority=WEIGHT_PRIORITY))
+
+        with jax.named_scope("op_a_step"):
+            project_a(g, h, wslot, trailing, beside, before)
+        return nxt
+
+    with jax.named_scope("op_start"):
+        # The first half alone in the fast queue, since everything waits for it.
+        # The rest in the order of use, a few a block: copies under way share the
+        # bandwidth (v7, 2 x 1,024 rows, all at once: 2 us more).
+        sa_copy.start()
+        for copy in x_copies(0, 0, 0):
+            copy.start()
+        ya[...] = jnp.zeros(ya.shape, ya.dtype)
+        copies = [wa_copy(0, 0, q) for q in all_parts]
+        copies += x_copies(0, 1, 1) + x_copies(1, 0, 2)
+        copies += [wa_copy(1, 1, q) for q in all_parts] + [sb_copy]
+        copies_at = _spread(len(copies), range(chunks))
+
+        def quantize_first(n):
+            prepare_a(0, 0, n)
+            for i in copies_at.get(n, ()):
+                copies[i].start(priority=WEIGHT_PRIORITY)
+
+        for n in range(chunks):
+            for q in all_parts:
+                if n == x_first[q]:
+                    x_wait(0, 0, 0, q)
+            block(n, functools.partial(quantize_first, n))
+        sa_copy.wait()
+
+    # A pass pops the last one's bank 1, so the loop's body is (g, 1), (g + 1, 0).
+    xslot = step(0, 0, 0, 0, None)
+
+    def two_steps(g, slots):
+        xslot, wslot = slots
+        xslot = step(g, 1, xslot, wslot, bank_pop(epilogue_a(g, 0), 1))
+        wslot = _succ(wslot, wab.shape[0])
+        xslot = step(g + 1, 0, xslot, wslot, bank_pop(epilogue_a(g, 1), 1))
+        return xslot, wslot
+
+    jax.lax.fori_loop(0, groups - 1, two_steps, (jnp.int32(xslot), jnp.int32(0)))
+
+    # wo_b's input is quantized beside wo_a's last pass and window 0, which are
+    # short of VALU: its pieces (row half, eighth of K, row chunk) are dealt out
+    # evenly, in the order window 0 multiplies them, from the block after the
+    # first row scale to the last piece's use.
+    popped = {
+        i // 2: n for n, pops in _spread(2 * chunks, pop_blocks).items() for i in pops
+    }
+    eighth = y.shape[1] // 8
+    pieces = list(itertools.product(range(2), range(8), range(chunks)))
+    dealt = {}
+    last_block = len(a_blocks) + tiles_b * 15 // 8 // span
+    for n in range(popped[0] + 2, last_block):
+        ready = [p for p in pieces if n >= p[0] * len(a_blocks) + popped[p[2]] + 2]
+        dealt[n] = ready[: -(-len(pieces) // (last_block - n))]
+        pieces = [p for p in pieces if p not in dealt[n]]
+        assert all(
+            n < len(a_blocks) + (p[0] * tiles_b + p[1] * tiles_b // 8) // span
+            for p in dealt[n]
+        ), "window 0 reads a piece before its block"
+
+    def prepare_b(h, n):
+        """Block n of pass h of the two, which pops row half h's last results."""
+        for c in range(chunks):
+            if n == popped[c] + 1:
+                rows, shape = chunk_rows(c, h), (QUANT_ROWS, _LANES)
+                s = jnp.max(ya[rows], axis=1, keepdims=True).astype(jnp.float32)
+                s = s * jnp.float32(1.0 / 448.0)
+                scale = jnp.where(s == 0, 1.0, s)
+                xs[rows] = jnp.broadcast_to(scale, shape)
+                rs[rows] = jnp.broadcast_to(1.0 / scale, shape)
+        for half_b, e, c in dealt.get(h * len(a_blocks) + n, ()):
+            rows = chunk_rows(c, half_b)
+            for k in range(e * eighth, (e + 1) * eighth, _LANES):
+                # No clip: |a / scale| exceeds 448 by rounding at most, which the
+                # conversion to FP8 takes back.
+                a = y[rows, pl.ds(k, _LANES)].astype(jnp.float32)
+                k_half, k = divmod(k, qa.shape[2])
+                slot = 2 * (1 - half_b) + k_half
+                v = (a * rs[rows]).astype(qa.dtype)
+                qa[slot, chunk_rows(c), pl.ds(k, _LANES)] = v
+
+    with jax.named_scope("op_a_last"):
+        g = groups - 1
+        trailing = bank_pop(epilogue_a(g, 0), 1)
+        project_a(g, 1, g % wab.shape[0], trailing, functools.partial(prepare_b, 0))
+        sb_copy.wait()
+
+    def window(i, slot, trailing, vector=lambda n: None):
+        nxt = _succ(slot, wbb.shape[0])
+        popped_at = pop_blocks.stop
+
+        def before(n):
+            if n == 0:
+
+                @pl.when(i >= 2)
+                def _():
+                    for h in range(2):
+                        out_copy(i - 2, h).wait()
+
+            for q in all_parts:
+                if n == staged(q * tiles_b // COPY_PARTS):
+                    wb_copy(i, slot, q).wait()
+
+        def beside(n):
+            vector(n)
+            if not isinstance(i, int) and n < COPY_PARTS:
+                copy = wb_copy(i + 1, nxt, n)
+                when(i + 1 < windows, lambda: copy.start(priority=WEIGHT_PRIORITY))
+            if n == popped_at:
+                when(i >= 1, lambda: out_copy(i - 1, 1).start())
+            if n == popped_at + tiles_b // span:
+                out_copy(i, 0).start()
+
+        with jax.named_scope("op_b_window"):
+            run_pass(
+                lambda p, rows, kb: qa[
+                    2 * (1 - p) + kb // tiles_a,
+                    rows,
+                    pl.ds(kb % tiles_a * MXU_TILE, MXU_TILE),
+                ],
+                lambda ks, cols: wbb[slot, ks, cols],
+                tiles_b,
+                lambda mx, p: mx,
+                epilogue_b(i),
+                trailing,
+                beside,
+                before,
+            )
+        return nxt
+
+    trailing = bank_pop(epilogue_a(groups - 1, 1), 1)
+    window(0, 0, trailing, functools.partial(prepare_b, 1))
+    jax.lax.fori_loop(
+        1,
+        windows,
+        lambda i, slot: window(i, slot, bank_pop(epilogue_b(i - 1), 1)),
+        jnp.int32(1),
+    )
+
+    with jax.named_scope("op_drain"):
+        for m, mx in itertools.product(range(chunks), range(2)):
+            bank_pop(epilogue_b(windows - 1), 1)(mx, m)
+        out_copy(windows - 1, 1).start()
+        for i, h in itertools.product((windows - 2, windows - 1), range(2)):
+            out_copy(i, h).wait()
 
 
 # Headroom over the scratch buffers for Mosaic's internal scratch.
@@ -670,40 +1050,61 @@ def _call(
     # The output DMA moves whole bf16 row tiles, so the output has
     # STORE_ROWS-aligned rows; the caller's rows are sliced back out.
     padded = -(-total // STORE_ROWS) * STORE_ROWS
-    rows = -(-tokens // QUANT_ROWS) * QUANT_ROWS
-    prefill = rows > MAX_TILE
-    depths = PREFILL_DEPTHS if prefill else DEPTHS
-    group_depth, window_depth = depths.group, depths.window
-    # Prefill tiles land x by 128-lane column block for quantize_a's strided
-    # loads; at decode sizes they measured no faster, so decode keeps x whole.
-    assert head_dim % _LANES == 0
-    xb_shape = (
-        (group_depth, head_dim // _LANES, rows, HEADS_PER_GROUP, _LANES)
-        if prefill
-        else (group_depth, rows, HEADS_PER_GROUP, head_dim)
-    )
     hbm = pltpu.HBM
     inputs = (x, wa, sa, wb, sb) + (() if out is None else (out,))
     inputs = tuple(pltpu.with_memory_space_constraint(a, hbm) for a in inputs)
-    f32, fp8 = jnp.float32, wa.dtype
-    scratch = (
-        pltpu.VMEM(xb_shape, x.dtype),
-        pltpu.VMEM((group_depth, reduction, width), fp8),
-        pltpu.VMEM((2, rows, reduction), fp8),
-        pltpu.VMEM((2, rows, 1), f32),
-        pltpu.VMEM((rows, features), x.dtype),
-        pltpu.VMEM((rows, 1), f32),
-        pltpu.VMEM((rows, 1), f32),
-        pltpu.VMEM((window_depth, k, WINDOW), fp8),
-        pltpu.VMEM(sa.shape, f32),
-        pltpu.VMEM((n,), f32),
-        pltpu.VMEM((2, rows, WINDOW), x.dtype),
-        pltpu.SemaphoreType.DMA((group_depth,)),
-        pltpu.SemaphoreType.DMA((group_depth,)),
-        pltpu.SemaphoreType.DMA((window_depth,)),
-        pltpu.SemaphoreType.DMA((2,)),
-        pltpu.SemaphoreType.DMA((2,)),
-    )
+    in_specs = (pl.BlockSpec(memory_space=hbm),) * len(inputs)
+    f32, bf16, fp8 = jnp.float32, x.dtype, wa.dtype
+    if tokens > MAX_TILE:
+        assert head_dim % _LANES == 0
+        tile = _prefill_tile
+        inputs += (jnp.zeros((1,), jnp.int32),)
+        in_specs += (pl.BlockSpec(memory_space=pltpu.SMEM),)
+        half = -(-tokens // (2 * QUANT_ROWS)) * QUANT_ROWS
+        xb_shape = (3, head_dim // _LANES, half, HEADS_PER_GROUP, _LANES)
+        scratch = (
+            pltpu.VMEM(xb_shape, bf16),
+            pltpu.VMEM((2, reduction, width), fp8),
+            pltpu.VMEM((4, half, reduction), fp8),
+            pltpu.VMEM((half, _LANES), bf16),
+            pltpu.VMEM((2, half, _LANES), f32),
+            pltpu.VMEM((half, _LANES), f32),
+            pltpu.VMEM((2 * half, features), bf16),
+            pltpu.VMEM((2 * half, _LANES), bf16),
+            pltpu.VMEM((2 * half, _LANES), f32),
+            pltpu.VMEM((2 * half, _LANES), f32),
+            pltpu.VMEM((2, k, PREFILL_WINDOW), fp8),
+            pltpu.VMEM(sa.shape, f32),
+            pltpu.VMEM((n,), f32),
+            pltpu.VMEM((2, 2 * half, PREFILL_WINDOW), bf16),
+            pltpu.SemaphoreType.DMA((3, COPY_PARTS)),
+            pltpu.SemaphoreType.DMA((2, COPY_PARTS)),
+            pltpu.SemaphoreType.DMA((2, COPY_PARTS)),
+            pltpu.SemaphoreType.DMA((2, 2)),
+            pltpu.SemaphoreType.DMA((2,)),
+        )
+    else:
+        tile = _tile
+        rows = -(-tokens // QUANT_ROWS) * QUANT_ROWS
+        group_depth, window_depth = DEPTHS.group, DEPTHS.window
+        scratch = (
+            pltpu.VMEM((group_depth, rows, HEADS_PER_GROUP, head_dim), bf16),
+            pltpu.VMEM((group_depth, reduction, width), fp8),
+            pltpu.VMEM((2, rows, reduction), fp8),
+            pltpu.VMEM((2, rows, 1), f32),
+            pltpu.VMEM((rows, features), bf16),
+            pltpu.VMEM((rows, 1), f32),
+            pltpu.VMEM((rows, 1), f32),
+            pltpu.VMEM((window_depth, k, WINDOW), fp8),
+            pltpu.VMEM(sa.shape, f32),
+            pltpu.VMEM((n,), f32),
+            pltpu.VMEM((2, rows, WINDOW), bf16),
+            pltpu.SemaphoreType.DMA((group_depth,)),
+            pltpu.SemaphoreType.DMA((group_depth,)),
+            pltpu.SemaphoreType.DMA((window_depth,)),
+            pltpu.SemaphoreType.DMA((2,)),
+            pltpu.SemaphoreType.DMA((2,)),
+        )
     vmem_limit = (
         DECODE_VMEM_LIMIT_BYTES
         if count == 1 and tokens <= DECODE_TILE
@@ -716,14 +1117,14 @@ def _call(
     return pl.pallas_call(
         functools.partial(
             _kernel,
+            tile=tile,
             tokens=tokens,
             start=start,
-            b_issue=depths.b_issue,
             x_base=x_base,
         ),
         out_shape=jax.ShapeDtypeStruct((padded, n), x.dtype),
         grid=(count,),
-        in_specs=(pl.BlockSpec(memory_space=hbm),) * len(inputs),
+        in_specs=in_specs,
         out_specs=pl.BlockSpec(memory_space=hbm),
         scratch_shapes=scratch,
         input_output_aliases={} if out is None else {5: 0},
@@ -756,12 +1157,9 @@ def fused_output_projection(
     if row_start < 0 or total <= 0 or row_start + total > x.shape[0]:
         raise ValueError(f"rows [{row_start}, +{total}) outside {x.shape[0]} tokens")
     groups = x.shape[1] // HEADS_PER_GROUP
-    for depths in (DEPTHS, PREFILL_DEPTHS):
-        assert len(depths.b_issue) == depths.window
-        assert all(0 <= at < groups for at in depths.b_issue)
-        assert groups > depths.group
-        # A grid step prefetches the next step's group g behind window g + 1.
-        assert wb.shape[1] // WINDOW > depths.group
+    assert len(DEPTHS.b_issue) == DEPTHS.window
+    assert all(0 <= at < groups for at in DEPTHS.b_issue)
+    assert groups > DEPTHS.group
     # Ordinary JAX primitives cannot consume Pallas memory-space annotations.
     # Reshape before constraining the array at the custom-call boundary. One
     # row per wo_a group: whole (8, 128) tiles, which one DMA block copies; as
