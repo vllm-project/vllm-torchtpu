@@ -197,9 +197,11 @@ def test_subspace_rpa_prefill_decode_and_mixed_parity(
         subspace_k_rot_dim=_ROT_DIM,
     )
     canary_bytes = rng.integers(1, 100, size=cache_shape[1:], dtype=np.uint8)
-    # Fill unused cache slots with finite non-zero bytes (0x38 = 1.0 in fp8_e4m3fn)
-    # so out-of-bounds reads or missing causal masks cannot hide behind zeros.
-    init_u8 = np.full(cache_shape, 0x38, dtype=np.uint8)
+    # Fill unused cache slots with fp8_e4m3fn NaN (0x7f) on SEQ_ALONG_LANE
+    # (where mask_invalid_v=True by default) to exercise the 0 * NaN guard, and
+    # finite non-zero 0x38 (1.0) on HEAD_ALONG_SUBLANE (mask_invalid_v=False).
+    unused_fill = 0x7F if kv_layout == configs.KVLayout.SEQ_ALONG_LANE else 0x38
+    init_u8 = np.full(cache_shape, unused_fill, dtype=np.uint8)
     init_u8[canary_page] = canary_bytes
     cache = jax.lax.bitcast_convert_type(jnp.asarray(init_u8), jnp.float8_e4m3fn)
 
@@ -470,3 +472,78 @@ def test_subspace_rpa_default_block_sizes_parity(kv_layout: configs.KVLayout) ->
     np.testing.assert_allclose(
         np.asarray(out_dec.astype(jnp.float32)), ref_dec, atol=2.5e-2, rtol=2e-2
     )
+
+
+def test_subspace_rpa_head_along_sublane_mask_invalid_v_nan_guard() -> None:
+    """Verify HEAD_ALONG_SUBLANE mask_invalid_v=True zeros NaN (0x7f) V slots."""
+    rng = np.random.default_rng(91)
+    kv_layout = configs.KVLayout.HEAD_ALONG_SUBLANE
+    num_q_heads = 4
+    num_kv_heads = 1
+    sm_scale = _HEAD_DIM**-0.5
+    pages_per_seq = 2
+    num_seqs = 2
+    total_pages = num_seqs * pages_per_seq
+    page_indices = jnp.asarray([2, 0, 3, 1], dtype=jnp.int32)
+
+    max_len = pages_per_seq * _PAGE_SIZE
+    full_k_rot = [
+        (rng.standard_normal((max_len, num_kv_heads, _ROT_DIM)) * 0.5).astype(
+            np.float32
+        )
+        for _ in range(num_seqs)
+    ]
+    full_v = [
+        (rng.standard_normal((max_len, num_kv_heads, _HEAD_DIM)) * 0.5).astype(
+            np.float32
+        )
+        for _ in range(num_seqs)
+    ]
+    cache_shape = wrapper.get_kv_cache_shape(
+        total_pages,
+        _PAGE_SIZE,
+        num_kv_heads,
+        _HEAD_DIM,
+        jnp.float8_e4m3fn,
+        kv_layout=kv_layout,
+        subspace_k_rot_dim=_ROT_DIM,
+    )
+    # 0x7f is NaN in fp8_e4m3fn; without mask_invalid_v, 0.0 * NaN poisons PV.
+    cache = jax.lax.bitcast_convert_type(
+        jnp.full(cache_shape, 0x7F, dtype=jnp.uint8), jnp.float8_e4m3fn
+    )
+
+    prefill_lens = (160, 140)
+    q_pre = (
+        rng.standard_normal((sum(prefill_lens), num_q_heads, _HEAD_DIM)) * 0.5
+    ).astype(np.float32)
+    k_pre = np.concatenate(
+        [full_k_rot[i][: prefill_lens[i]] for i in range(num_seqs)], axis=0
+    )
+    v_pre = np.concatenate(
+        [full_v[i][: prefill_lens[i]] for i in range(num_seqs)], axis=0
+    )
+    q_j, k_j, v_j = _prepare_step_inputs(q_pre, k_pre, v_pre, kv_layout)
+    out_pre, _ = wrapper.ragged_paged_attention(
+        q_j,
+        k_j,
+        v_j,
+        cache,
+        jnp.asarray(prefill_lens, jnp.int32),
+        page_indices,
+        jnp.array([0, prefill_lens[0], sum(prefill_lens)], jnp.int32),
+        jnp.array([0, 0, num_seqs], jnp.int32),
+        sm_scale=sm_scale,
+        k_scale=_K_SCALE,
+        v_scale=_V_SCALE,
+        decode_block_sizes=_DECODE_BLOCKS,
+        prefill_block_sizes=_PREFILL_BLOCKS,
+        kv_layout=kv_layout,
+        mask_invalid_v=True,
+    )
+    out_np = np.asarray(out_pre.astype(jnp.float32))
+    assert np.all(np.isfinite(out_np))
+    ref_pre = _reference_subspace_attention(
+        q_pre, full_k_rot, full_v, prefill_lens, prefill_lens, kv_layout, sm_scale
+    )
+    np.testing.assert_allclose(out_np, ref_pre, atol=2.5e-2, rtol=2e-2)
