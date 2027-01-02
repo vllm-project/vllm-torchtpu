@@ -165,37 +165,97 @@ def mhc_pre_gates(
     return pre_mix, post_mix, comb_mix
 
 
+def _hc_mult(hc_mult3: int) -> int:
+    return next(m for m in range(1, 64) if m * (m + 2) == hc_mult3)
+
+
 def stack_fn3(fn: jax.Array) -> jax.Array:
-    """``split_fn3``'s chunks as one (3 * hc_mult3, K) bf16 weight, rows
-    [hi; mid; lo]: the gated kernels' mix GEMM weight (``mixes_from_stack``).
+    """``split_fn3``'s chunks as one (3 * hc_mult3, K) bf16 weight: the gated
+    kernels' mix GEMM weight (``mixes_from_stack``). Rows [hi; mid; lo] of
+    the comb columns, then [hi; mid; lo] of the pre and post columns, so a
+    decode seam can run the comb rows' GEMM first (``stack_products_t``).
     """
-    return jnp.concatenate(split_fn3(fn), axis=0)
+    m = _hc_mult(fn.shape[0])
+    chunks = split_fn3(fn)
+    return jnp.concatenate(
+        [c[2 * m :] for c in chunks] + [c[: 2 * m] for c in chunks], axis=0
+    )
+
+
+def stack_comb_rows(fn_stack: jax.Array) -> int:
+    """Rows of the ``stack_fn3`` weight ahead of its pre and post rows."""
+    m = _hc_mult(fn_stack.shape[0] // 3)
+    return 3 * m * m
+
+
+def _add_chunk_rows(r: jax.Array) -> jax.Array:
+    """The three chunk products stacked in `r`'s rows, added as (hi + mid) + lo."""
+    n = r.shape[0] // 3
+    return r[:n] + r[n : 2 * n] + r[2 * n :]
 
 
 def mixes_from_stack(x_bf16: jax.Array, fn_stack: jax.Array) -> jax.Array:
-    """``x @ fn.T`` (tb, hc_mult3) f32 from the ``stack_fn3`` weight.
+    """``x @ fn.T`` from the ``stack_fn3`` weight, as ``mhc_gate_logits_in_block``
+    reads it: (tb, 128) f32, the comb mixes at lanes [0, M * M) and the pre
+    and post mixes at lanes [3 * M * M, 3 * M * M + 2M), each group summed
+    where its hi chunk's product lies (other lanes: don't care).
 
     One MXU pass over all three chunks: hc_mult3 columns per chunk fill a
     small part of the MXU's width, so three chunks cost what one did. Each
-    chunk's product accumulates on its own and they add as (hi + mid) + lo.
+    chunk's product accumulates on its own and they add as (hi + mid) + lo,
+    three lane rotations of the product in all (hc_mult = 4).
     """
-    m3 = fn_stack.shape[0] // 3
+    split = stack_comb_rows(fn_stack)
+    n, q = split // 3, (fn_stack.shape[0] - split) // 3
+    lanes = GATE_TABLE_SHAPE[1]
+    assert fn_stack.shape[0] <= lanes, fn_stack.shape
     dn = (((1,), (1,)), ((), ()))
     r = jax.lax.dot_general(x_bf16, fn_stack, dn, preferred_element_type=jnp.float32)
-    return r[:, :m3] + r[:, m3 : 2 * m3] + r[:, 2 * m3 :]
+    r = jnp.pad(r, ((0, 0), (0, lanes - r.shape[1])))
+    left = {k: _lanes_left(r, k) for k in {n, 2 * n, q, 2 * q}}
+    comb = r + left[n] + left[2 * n]
+    pre_post = r + left[q] + left[2 * q]
+    lane = jax.lax.broadcasted_iota(jnp.int32, r.shape, 1)
+    return jnp.where(lane < split, comb, pre_post)
 
 
-def mixes_from_stack_t(x_bf16: jax.Array, fn_stack: jax.Array) -> jax.Array:
-    """``mixes_from_stack`` transposed: (hc_mult3, tb) f32, the tokens on lanes.
+def _lanes_left(x: jax.Array, k: int) -> jax.Array:
+    """`x` with lane j + k moved to lane j (lanes wrap)."""
+    return pltpu.roll(x, x.shape[1] - k, 1)
 
-    hc_mult3 is a multiple of the f32 sublane tile, so each chunk's product is
-    whole vregs here and the chunks add without the lane rotations
-    ``mixes_from_stack`` pays. The same sums, bitwise.
+
+def stack_products_t(
+    x_bf16: jax.Array, fn_stack, *, split_k: bool
+) -> tuple[jax.Array, jax.Array]:
+    """``mixes_from_stack`` transposed, the tokens on lanes: (the pre and post
+    mixes (2M, tb), the comb mixes (M * M, tb)) f32, the same sums.
+
+    With the tokens on lanes each chunk's product is whole sublane tiles for
+    hc_mult = 4, so the chunks add without lane rotations. `fn_stack` may be
+    a ref. `split_k` runs the GEMM as four dots, a half of K of the comb rows
+    or of the pre/post rows each: the MXUs then push the comb rows' weight
+    first, one half each, and the comb mixes are ready after 3/5 of the
+    pushes instead of all of them. Its halves add after the MXU; on tpu7x
+    that gave the single dot's sums bit for bit (checked at 16/32/64 rows),
+    another chip may round them differently.
     """
-    m3 = fn_stack.shape[0] // 3
+    split = stack_comb_rows(fn_stack)
     dn = (((1,), (1,)), ((), ()))
-    r = jax.lax.dot_general(x_bf16, fn_stack, dn, preferred_element_type=jnp.float32).T
-    return r[:m3] + r[m3 : 2 * m3] + r[2 * m3 :]
+
+    def product_t(x, w):
+        return jax.lax.dot_general(x, w, dn, preferred_element_type=jnp.float32).T
+
+    if split_k:
+        kh = x_bf16.shape[1] // 2
+        comb_t, pre_post_t = (
+            product_t(x_bf16[:, :kh], fn_stack[rows, :kh])
+            + product_t(x_bf16[:, kh:], fn_stack[rows, kh:])
+            for rows in (slice(None, split), slice(split, None))
+        )
+    else:
+        r = product_t(x_bf16, fn_stack[...])
+        comb_t, pre_post_t = r[:split], r[split:]
+    return _add_chunk_rows(pre_post_t), _add_chunk_rows(comb_t)
 
 
 # Rows of the lane-dense gate table the in-block gates read.
@@ -314,7 +374,8 @@ def mhc_gates_in_block(
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """``mhc_pre_gates`` inside a Pallas kernel, on one token block.
 
-    ``mixes`` (tb, hc_mult3) f32 raw mix logits, ``sqrsum`` (tb, 1) f32,
+    ``mixes`` the raw mix logits as ``mixes_from_stack`` lays them out,
+    ``sqrsum`` (tb, 1) f32,
     ``gate_table_block`` the (8, 128) ``gate_table`` value. Returns
     (pre_mix (tb, M), post_mix (tb, M), comb_mix (tb, M * M) row-major).
     """
@@ -345,24 +406,33 @@ def mhc_gate_logits_in_block(
     hc_pre_eps: float,
     hc_post_mult_value: float,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """``mhc_gates_in_block`` up to the Sinkhorn: (pre_mix (tb, M),
-    post_mix (tb, M), the comb logits (tb, M * M)), for
-    ``comb_sinkhorn_in_block``."""
+    """``mhc_gates_in_block`` up to the Sinkhorn, on ``mixes_from_stack``'s
+    lanes: (pre_mix (tb, M), post_mix (tb, M), the comb logits (tb, M * M)),
+    for ``comb_sinkhorn_in_block``."""
     m = hc_mult
-    hc_mult3 = mixes.shape[1]
-    scaled = mixes * jax.lax.rsqrt(sqrsum / (m * hidden_size) + rms_eps)
-    logits = (
-        scaled
-        * gate_table_block[GATE_TABLE_SCALE_ROW : GATE_TABLE_SCALE_ROW + 1, :hc_mult3]
-        + gate_table_block[GATE_TABLE_BASE_ROW : GATE_TABLE_BASE_ROW + 1, :hc_mult3]
+    n = m * m
+    split = 3 * n
+    # The table's columns moved to the mixes' lanes: comb to lane 0, pre and
+    # post to lane `split`.
+    lane = jax.lax.broadcasted_iota(jnp.int32, gate_table_block.shape, 1)
+    table = jnp.where(
+        lane < split,
+        _lanes_left(gate_table_block, 2 * m),
+        pltpu.roll(gate_table_block, split, 1),
     )
-    pre_mix = jax.nn.sigmoid(logits[:, :m]) + hc_pre_eps
-    post_mix = jax.nn.sigmoid(logits[:, m : 2 * m]) * hc_post_mult_value
-    return pre_mix, post_mix, logits[:, 2 * m :]
+    inv_rms = jax.lax.rsqrt(sqrsum / (m * hidden_size) + rms_eps)
+    logits = (
+        mixes * inv_rms * table[GATE_TABLE_SCALE_ROW : GATE_TABLE_SCALE_ROW + 1]
+        + table[GATE_TABLE_BASE_ROW : GATE_TABLE_BASE_ROW + 1]
+    )
+    gates = jax.nn.sigmoid(logits)
+    pre_mix = (gates + hc_pre_eps)[:, split : split + m]
+    post_mix = (gates * hc_post_mult_value)[:, split + m : split + 2 * m]
+    return pre_mix, post_mix, logits[:, :n]
 
 
 def mhc_gate_logits_t(
-    mixes_t: jax.Array,
+    mixes_t: tuple[jax.Array, jax.Array],
     sqrsum: jax.Array,
     gate_table_block: jax.Array,
     hc_mult: int,
@@ -371,25 +441,31 @@ def mhc_gate_logits_t(
     hc_pre_eps: float,
     hc_post_mult_value: float,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """``mhc_gate_logits_in_block`` on ``mixes_from_stack_t``'s (hc_mult3, tb)
-    mixes: (pre_mix (tb, M), post_mix (tb, M), the comb logits (M * M, tb)
-    with the tokens on lanes, for ``comb_sinkhorn_t``). The same ops per
-    element, so bitwise the same values."""
+    """``mhc_gate_logits_in_block`` on ``stack_products_t``'s mixes: (pre_mix
+    (tb, M), post_mix (tb, M), the comb logits (M * M, tb) with the tokens on
+    lanes, for ``comb_sinkhorn_t``). The same ops per element, so bitwise the
+    same values."""
     m = hc_mult
-    hc_mult3, tokens = mixes_t.shape
+    pre_post_mixes_t, comb_mixes_t = mixes_t
+    tokens = comb_mixes_t.shape[1]
     inv_rms = jax.lax.rsqrt(sqrsum / (m * hidden_size) + rms_eps)
     inv_rms_t = jnp.broadcast_to(inv_rms, (tokens, GATE_TABLE_SHAPE[1])).T[:1]
     table_t = gate_table_block.T
-    scale_t = table_t[:hc_mult3, GATE_TABLE_SCALE_ROW : GATE_TABLE_SCALE_ROW + 1]
-    base_t = table_t[:hc_mult3, GATE_TABLE_BASE_ROW : GATE_TABLE_BASE_ROW + 1]
-    logits_t = mixes_t * inv_rms_t * scale_t + base_t
+
+    def logits_t(mx_t, cols):
+        scale = table_t[cols, GATE_TABLE_SCALE_ROW : GATE_TABLE_SCALE_ROW + 1]
+        base = table_t[cols, GATE_TABLE_BASE_ROW : GATE_TABLE_BASE_ROW + 1]
+        return mx_t * inv_rms_t * scale + base
+
+    pre_post = logits_t(pre_post_mixes_t, slice(None, 2 * m))
     gates = jnp.concatenate(
         [
-            jax.nn.sigmoid(logits_t[:m]) + hc_pre_eps,
-            jax.nn.sigmoid(logits_t[m : 2 * m]) * hc_post_mult_value,
+            jax.nn.sigmoid(pre_post[:m]) + hc_pre_eps,
+            jax.nn.sigmoid(pre_post[m:]) * hc_post_mult_value,
         ]
     ).T
-    return gates[:, :m], gates[:, m:], logits_t[2 * m :]
+    comb = logits_t(comb_mixes_t, slice(2 * m, 2 * m + m * m))
+    return gates[:, :m], gates[:, m:], comb
 
 
 def comb_sinkhorn_t(

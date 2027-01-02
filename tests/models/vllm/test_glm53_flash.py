@@ -476,9 +476,10 @@ def test_layer_input_comes_in_the_reduce_seams_row_chunks_before_attention(
 
 
 def test_hyper_connection_prepares_its_weights_once_at_load():
-    """`process_weights_after_loading` splits `fn` into three stacked bf16
-    chunks that sum back to it and packs `scale` / `base` into the gate table; a forward
-    before it refuses to run on the uninitialized buffers."""
+    """`process_weights_after_loading` splits `fn` into three bf16 chunks,
+    stacked comb rows first (`stack_fn3`), that sum back to it and packs
+    `scale` / `base` into the gate table; a forward before it refuses to run
+    on the uninitialized buffers."""
     hc = _hc_site()
     with torch.no_grad():
         hc.fn.copy_(torch.randn_like(hc.fn) * 0.01)
@@ -489,7 +490,14 @@ def test_hyper_connection_prepares_its_weights_once_at_load():
 
     hc.process_weights_after_loading()
     assert hc.fn_stack.dtype == torch.bfloat16
-    chunks = hc.fn_stack.double().chunk(3)
+    stack = hc.fn_stack.double()
+    comb_rows = 3 * 4 * 4  # hc_mult = 4
+    chunks = [
+        torch.cat((pre_post, comb))
+        for pre_post, comb in zip(
+            stack[comb_rows:].chunk(3), stack[:comb_rows].chunk(3), strict=True
+        )
+    ]
     for chunk in chunks:
         assert chunk.shape == hc.fn.shape
     total = chunks[0] + chunks[1] + chunks[2]

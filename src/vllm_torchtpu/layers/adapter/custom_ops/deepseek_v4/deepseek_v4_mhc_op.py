@@ -481,7 +481,10 @@ def prepare_mhc_weights(
     table[mhc_utils.GATE_TABLE_BASE_ROW, :hc_mult3] = hc_base.detach().to(
         "cpu", torch.float32
     )
-    fn_stack = torch.cat((fn_hi, fn_mid, fn_lo), dim=0)
+    chunks = (fn_hi, fn_mid, fn_lo)
+    fn_stack = torch.cat(
+        [c[2 * hc_mult :] for c in chunks] + [c[: 2 * hc_mult] for c in chunks], dim=0
+    )
     return MHCPreparedWeights(*(t.contiguous().to(device) for t in (fn_stack, table)))
 
 

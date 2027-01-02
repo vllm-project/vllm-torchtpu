@@ -191,13 +191,22 @@ def _gated_kernel(
     sinkhorn_repeat,
     norm_eps,
     piece_rows,
+    decode_split_k=None,
 ):
     """One token block of the whole seam, in pieces of `piece_rows` rows:
     each piece's recombine, mix GEMM on the ``utils.stack_fn3`` weight,
     gates, collapse and the next sublayer's input RMSNorm, then the Sinkhorn
     of the whole block. Its mixes add the three weight chunks' products in
     f32 after the MXU, where ``_fused_kernel``'s chained dots accumulate
-    them in one chain: not bitwise the same."""
+    them in one chain: not bitwise the same.
+
+    A decode block (`decode_split_k` set; one piece) is a latency chain: the
+    GEMM, pushed one weight chunk at a time, then the gates and the Sinkhorn.
+    It takes its mixes with the tokens on lanes (``utils.stack_products_t``,
+    split over K as `decode_split_k` says), the Sinkhorn's layout, where its
+    gates need no lane rotations. The same outputs, bitwise.
+    """
+    decode = decode_split_k is not None
     comb_logits = []
     for start in range(0, x_ref.shape[0], piece_rows):
         rows = slice(start, start + piece_rows)
@@ -211,10 +220,15 @@ def _gated_kernel(
             hidden_size=hidden_size,
             rows=rows,
         )
-        acc = utils.mixes_from_stack(g_bf, fn_ref[...])
+        if decode:
+            mixes = utils.stack_products_t(g_bf, fn_ref, split_k=decode_split_k)
+            gate_logits = utils.mhc_gate_logits_t
+        else:
+            mixes = utils.mixes_from_stack(g_bf, fn_ref[...])
+            gate_logits = utils.mhc_gate_logits_in_block
         sqr, gf = _sqrsum_f32(g_bf)
-        pre_mix, post_mix, logits = utils.mhc_gate_logits_in_block(
-            acc,
+        pre_mix, post_mix, logits = gate_logits(
+            mixes,
             sqr,
             gate_ref[...],
             hc_mult,
@@ -229,70 +243,25 @@ def _gated_kernel(
         layer_ref[rows, :] = utils.rms_norm_in_block(
             collapsed, norm_w_ref[...], norm_eps
         )
-    comb_out_ref[...] = utils.comb_sinkhorn_in_block(
-        jnp.concatenate(comb_logits, axis=0), hc_mult, hc_sinkhorn_eps, sinkhorn_repeat
-    )
+    if decode:
+        (comb_logits_t,) = comb_logits
+        comb_out_ref[...] = utils.comb_sinkhorn_t(
+            comb_logits_t, hc_mult, hc_sinkhorn_eps, sinkhorn_repeat
+        )
+    else:
+        comb_out_ref[...] = utils.comb_sinkhorn_in_block(
+            jnp.concatenate(comb_logits, axis=0),
+            hc_mult,
+            hc_sinkhorn_eps,
+            sinkhorn_repeat,
+        )
 
 
-def _decode_gated_kernel(
-    x_ref,
-    res_ref,
-    post_ref,
-    comb_ref,
-    fn_ref,
-    gate_ref,
-    norm_w_ref,
-    newres_ref,
-    post_out_ref,
-    comb_out_ref,
-    layer_ref,
-    *,
-    hc_mult,
-    hidden_size,
-    rms_eps,
-    hc_pre_eps,
-    hc_sinkhorn_eps,
-    hc_post_mult_value,
-    sinkhorn_repeat,
-    norm_eps,
-):
-    """``_gated_kernel`` on a decode block, which is one piece.
-
-    The gates, the Sinkhorn and the chain that feeds it run after the mix
-    GEMM, so they set most of a decode call's length. Here the mixes are
-    transposed once, to the Sinkhorn's layout with the tokens on lanes,
-    before the chunks add and the gates apply: that drops the lane rotations
-    of the row layout from the chain (tpu7x, 16 rows: 3678 -> 3404 cycles
-    static, 2.00 -> 1.85 us per call). The same ops per element, so the
-    outputs are bitwise ``_gated_kernel``'s.
-    """
-    g_bf = _recombine(
-        x_ref,
-        res_ref,
-        post_ref,
-        comb_ref,
-        newres_ref,
-        hc_mult=hc_mult,
-        hidden_size=hidden_size,
-    )
-    mixes_t = utils.mixes_from_stack_t(g_bf, fn_ref[...])
-    sqr, gf = _sqrsum_f32(g_bf)
-    pre_mix, post_mix, comb_logits_t = utils.mhc_gate_logits_t(
-        mixes_t,
-        sqr,
-        gate_ref[...],
-        hc_mult,
-        hidden_size,
-        rms_eps,
-        hc_pre_eps,
-        hc_post_mult_value,
-    )
-    post_out_ref[...] = post_mix
-    collapsed = _collapse(pre_mix, gf, hc_mult, hidden_size).astype(jnp.bfloat16)
-    layer_ref[...] = utils.rms_norm_in_block(collapsed, norm_w_ref[...], norm_eps)
-    comb_out_ref[...] = utils.comb_sinkhorn_t(
-        comb_logits_t, hc_mult, hc_sinkhorn_eps, sinkhorn_repeat
-    )
+# Decode blocks of at most this many rows run the mix GEMM split over K
+# (``utils.stack_products_t``): their MXU time is the weight pushes, the same
+# either way. Larger blocks stream their rows once per dot, which the split
+# would double (tpu7x, one seam call, 64 rows: 3.65 -> 3.81 us).
+_SPLIT_K_MAX_ROWS = 32
 
 
 _PIECE_ROWS = 64
@@ -676,10 +645,15 @@ def fused_post_pre_gated(
         sinkhorn_repeat=sinkhorn_repeat,
         norm_eps=norm_eps,
     )
-    if tb <= utils.DECODE_SEAM_TOKENS:
-        kernel = functools.partial(_decode_gated_kernel, **consts)
-    else:
-        kernel = functools.partial(_gated_kernel, **consts, piece_rows=_piece_rows(tb))
+    # A decode bucket is one block of one piece (_piece_rows).
+    decode = tb <= utils.DECODE_SEAM_TOKENS
+    decode_split_k = (tb <= _SPLIT_K_MAX_ROWS) if decode else None
+    kernel = functools.partial(
+        _gated_kernel,
+        **consts,
+        piece_rows=_piece_rows(tb),
+        decode_split_k=decode_split_k,
+    )
     aliased: tuple[jax.Array, ...] = ()
     if layer_out is not None:
         aliased = (layer_out,)

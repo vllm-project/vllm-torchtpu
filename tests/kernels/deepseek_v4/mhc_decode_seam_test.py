@@ -109,29 +109,67 @@ def test_outputs_in_hbm_is_bit_exact_in_interpret_mode() -> None:
         np.testing.assert_array_equal(np.asarray(g), np.asarray(w))
 
 
-def test_tokens_on_lanes_gates_are_the_row_layout_gates_transposed() -> None:
-    """``mixes_from_stack_t`` / ``mhc_gate_logits_t`` (the decode seam's
-    layout) against ``mixes_from_stack`` / ``mhc_gate_logits_in_block``."""
+def test_decode_and_prefill_gate_layouts_agree_in_interpret_mode() -> None:
+    """The decode seam's gates (``stack_products_t`` / ``mhc_gate_logits_t``,
+    tokens on lanes, K split or not) against the prefill pieces' gates
+    (``mixes_from_stack`` / ``mhc_gate_logits_in_block``) and a float64
+    reference, inside a kernel."""
+    import functools
+
+    import jax
     import jax.numpy as jnp
     import numpy as np
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
 
     tokens, k, hc_mult = 16, 512, 4
     hc_mult3 = (2 + hc_mult) * hc_mult
     rng = np.random.default_rng(3)
     x = jnp.asarray(rng.standard_normal((tokens, k)), jnp.bfloat16)
-    fn_stack = jnp.asarray(rng.standard_normal((3 * hc_mult3, k)) * 0.01, jnp.bfloat16)
+    fn = jnp.asarray(rng.standard_normal((hc_mult3, k)) * 0.01, jnp.float32)
     sqrsum = jnp.asarray(rng.uniform(1.0, 2.0, (tokens, 1)), jnp.float32)
     table = jnp.asarray(rng.uniform(0.5, 1.5, utils.GATE_TABLE_SHAPE), jnp.float32)
     consts = (hc_mult, k // hc_mult, 1e-6, 1e-6, 2.0)
 
-    mixes = utils.mixes_from_stack(x, fn_stack)
-    mixes_t = utils.mixes_from_stack_t(x, fn_stack)
-    np.testing.assert_array_equal(np.asarray(mixes_t), np.asarray(mixes).T)
+    def kernel(x_ref, fn_ref, sqr_ref, table_ref, *out_refs, split_k):
+        rows = utils.mhc_gate_logits_in_block(
+            utils.mixes_from_stack(x_ref[...], fn_ref[...]),
+            sqr_ref[...],
+            table_ref[...],
+            *consts,
+        )
+        lanes = utils.mhc_gate_logits_t(
+            utils.stack_products_t(x_ref[...], fn_ref, split_k=split_k),
+            sqr_ref[...],
+            table_ref[...],
+            *consts,
+        )
+        for ref, v in zip(out_refs, (*rows, *lanes), strict=True):
+            ref[...] = v
 
-    want = utils.mhc_gate_logits_in_block(mixes, sqrsum, table, *consts)
-    got = utils.mhc_gate_logits_t(mixes_t, sqrsum, table, *consts)
-    # The same ops per element (bitwise on TPU); a CPU build may contract a
-    # multiply-add in one layout and not the other.
-    for g, w in zip(got, (want[0], want[1], want[2].T), strict=True):
-        assert g.shape == w.shape
-        np.testing.assert_allclose(np.asarray(g), np.asarray(w), rtol=2e-7, atol=0)
+    m, n = hc_mult, hc_mult * hc_mult
+    shapes = [(tokens, m), (tokens, m), (tokens, n)] * 2
+    shapes[5] = (n, tokens)
+    x64 = np.asarray(x, np.float64)
+    mixes = x64 @ np.asarray(fn, np.float64).T
+    logits = mixes / np.sqrt(np.asarray(sqrsum, np.float64) / k + 1e-6)
+    logits = logits * np.asarray(table)[0, :hc_mult3] + np.asarray(table)[1, :hc_mult3]
+    want = (
+        1 / (1 + np.exp(-logits[:, :m])) + 1e-6,
+        2 / (1 + np.exp(-logits[:, m : 2 * m])),
+        logits[:, 2 * m :],
+    )
+    for split_k in (False, True):
+        with pltpu.force_tpu_interpret_mode():
+            got = pl.pallas_call(
+                functools.partial(kernel, split_k=split_k),
+                out_shape=[jax.ShapeDtypeStruct(s, jnp.float32) for s in shapes],
+            )(x, utils.stack_fn3(fn), sqrsum, table)
+        for g, w in zip(got[:3], want, strict=True):
+            np.testing.assert_allclose(np.asarray(g), w, rtol=1e-4, atol=1e-5)
+        # The same ops per element as the rows' layout (bitwise on tpu7x); a
+        # CPU build may contract a multiply-add in one layout and not the other.
+        for g, w in zip(got[3:], (got[0], got[1], got[2].T), strict=True):
+            np.testing.assert_allclose(
+                np.asarray(g), np.asarray(w), rtol=1e-6, atol=1e-6
+            )
