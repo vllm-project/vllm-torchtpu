@@ -316,6 +316,9 @@ def apply_kernel_numerics(model_config) -> bool:
     in the process still takes them."""
     if not is_measured_target(model_config):
         return False
+    # Imported where the rule applies, not at the module top: every vLLM
+    # process imports this module through the general plugin
+    # (register_models), and only the measured target needs these kernels.
     from vllm_torchtpu.kernels.quantized_matmul import util
     from vllm_torchtpu.layers.core import fused_moe_gmm
 

@@ -285,7 +285,7 @@ def _routing_unsupported_reason(layer: RoutedExperts) -> str | None:
     return None
 
 
-def _moe_scores_fn(
+def moe_scores_fn(
     x: jax.Array,
     scores: jax.Array,
     w13: jax.Array,
@@ -420,7 +420,7 @@ def _build_op(topk: int, num_primary_experts: int | None) -> torch.library.Custo
     if op is not None:
         return op
     body = functools.partial(
-        _moe_scores_fn,
+        moe_scores_fn,
         topk=topk,
         num_primary_experts=num_primary_experts,
         **statics._asdict(),
@@ -459,7 +459,7 @@ def _build_copies_op(topk: int, ranks: int, owned: int) -> torch.library.CustomO
     if op is not None:
         return op
     body = functools.partial(
-        _moe_scores_fn,
+        moe_scores_fn,
         topk=topk,
         ranks=ranks,
         owned=owned,
@@ -639,13 +639,7 @@ def apply(
 ) -> torch.Tensor:
     logits = router_logits
     if envs.TPU_MOE_SKIP_PADDED_TOKENS:
-        is_padding = token_padding.padding_mask_for(logits.shape[0])
-        if is_padding is not None:
-            logits = torch.where(
-                is_padding[:, None],
-                torch.full_like(logits, float("-inf")),
-                logits,
-            )
+        logits = token_padding.mask_padded_router_logits(logits)
     if layer._lowtok_has_copies:
         return op(
             x,

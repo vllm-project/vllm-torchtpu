@@ -62,6 +62,7 @@ if TYPE_CHECKING:
         _lowtok_prim: torch.Tensor
         _lowtok_copy: torch.Tensor
         _lowtok_hot1h: torch.Tensor
+        _lowtok_fused_op: torch.library.CustomOpDef | None
 
     class TpuLinear(LinearBase):
         """Typing-only view of a LinearBase layer with the parameters and

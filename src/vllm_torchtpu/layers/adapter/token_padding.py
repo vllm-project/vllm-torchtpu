@@ -448,6 +448,22 @@ def zero_routing_weights_for_padding(
     return topk_ids, topk_weights
 
 
+def mask_padded_router_logits(
+    router_logits: torch.Tensor, is_local_tensor: bool = False
+) -> torch.Tensor:
+    """``router_logits`` with each padded row (``padding_mask_for``) at -inf,
+    so the few-token MoE ops' top-k gives it no expert; unchanged without a
+    padding state."""
+    is_padding = padding_mask_for(router_logits.shape[0], is_local_tensor)
+    if is_padding is None:
+        return router_logits
+    return torch.where(
+        is_padding[:, None],
+        torch.full_like(router_logits, float("-inf")),
+        router_logits,
+    )
+
+
 def mask_router_logits_for_padding(
     router_logits: torch.Tensor, is_sequence_parallel: bool = False
 ) -> torch.Tensor:

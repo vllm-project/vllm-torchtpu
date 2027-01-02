@@ -584,6 +584,13 @@ def prepare_routed_gmm_inputs(
         and (argsort_revert_indices is None or not packable)
         else None
     )
+    # The non-EP path without the counting sort or the single packed sort
+    # (above the single-sort cap, or with both turned off): one argsort for
+    # the forward permutation and one for its inverse. token_indices_flat
+    # repeats each token id topk times, so the token ids in sorted order
+    # are the forward permutation divided by topk, with no packed sort.
+    if not use_ep and sorted_indices is not None and argsort_revert_indices is None:
+        token_indices_sorted = sorted_indices // topk
 
     if argsort_revert_indices is not None:
         group_sizes_local = bucket_counts[:local_num_experts]

@@ -1677,8 +1677,9 @@ def _count_primitive(jaxpr, name: str) -> int:
         # 2,048 rows: last shape inside the single-sort envelope, so the
         # counting sort still replaces it; only the packed value sort remains.
         (128, False, False, 0, 1),
-        # 2,560 rows: outside it, the three-sort form is untouched.
-        (160, False, False, 0, 3),
+        # 2,560 rows: outside it, the forward permutation and its inverse;
+        # the token ids are the permutation divided by top-k.
+        (160, False, False, 0, 2),
     ],
 )
 @pytest.mark.usefixtures("plain_ragged_gather")

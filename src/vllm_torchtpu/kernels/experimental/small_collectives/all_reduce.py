@@ -20,6 +20,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.experimental.small_collectives.common import (
+    ALL_REDUCE_COLLECTIVE_ID,
     LANES,
     barrier,
     call,
@@ -49,7 +50,9 @@ HIER_2STAGE_MIN_ROWS = 24
 # reduce-scatter. test_collective_ids.py collects the ids outside the small
 # collectives and checks that 10 is not one of them and that the two small
 # collectives' ids differ.
-COLLECTIVE_ID = 10
+# The id is common.py's ALL_REDUCE_COLLECTIVE_ID, which keeps the small
+# collectives' ids apart.
+COLLECTIVE_ID = ALL_REDUCE_COLLECTIVE_ID
 
 
 def dispatch_form_for(rows, hidden, itemsize, num_cores=8):
