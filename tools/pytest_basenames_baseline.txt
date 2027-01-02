@@ -1,0 +1,9 @@
+# Pre-existing duplicate pytest basenames under tests/.
+# New collisions are rejected by tools/check_pytest_basenames.py;
+# remove entries as files are renamed so this list only shrinks.
+tests/entrypoints/llm/test_thinking_budget.py
+tests/kernels/experimental/adaptive_fused_moe/test_tp_token_layout.py
+tests/kernels/fused_moe/test_tp_token_layout.py
+tests/runner/test_thinking_budget.py
+tests/runner/test_utils.py
+tests/spec_decode/test_utils.py
