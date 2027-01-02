@@ -14,12 +14,13 @@
 from vllm_torchtpu import patch_registry
 
 # Imported for their registration side effects; the out-of-tree
-# RowParallelLinear in `linear` and GateLinear in `gate_linear` only affect
-# layers built after the import, so this module must be imported before any
-# model is constructed.
+# RowParallelLinear in `linear`, GateLinear in `gate_linear` and
+# FusedMMInputNorm in `mm_input_norm` only affect layers built after the
+# import, so this module must be imported before any model is constructed.
 from vllm_torchtpu.layers.adapter import attention as attention
 from vllm_torchtpu.layers.adapter import gate_linear as gate_linear
 from vllm_torchtpu.layers.adapter import linear as linear
+from vllm_torchtpu.layers.adapter import mm_input_norm as mm_input_norm
 from vllm_torchtpu.models import register_model_directories
 from vllm_torchtpu.models.vllm import register_models
 from vllm_torchtpu.tokenizers import register_tokenizers
