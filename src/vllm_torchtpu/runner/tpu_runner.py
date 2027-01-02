@@ -87,7 +87,11 @@ from vllm.v1.outputs import (
 )
 
 from vllm_torchtpu import envs, model_features, rope_in_graph_flag, rope_patch, utils
-from vllm_torchtpu.additional_config_flags import moe_routing_counts_dir
+from vllm_torchtpu.additional_config_flags import (
+    LM_HEAD_HIDDEN_MAJOR_KEY,
+    additional_config_bool,
+    moe_routing_counts_dir,
+)
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.compilation.decorators import tpu_compile
@@ -1803,6 +1807,12 @@ class TPUModelRunner(GPUModelRunner):
             runner_utils.relayout_rope_caches(model)
         if envs.TPU_MOE_HASH_TABLE_ROW_MAJOR:
             runner_utils.relayout_hash_tables(model)
+
+    def _relayout_lm_head(self) -> None:
+        """Store the LM head [hidden, vocab shard] on the last pipeline stage
+        of a generative model (the only ones with a head)."""
+        if self._pp_is_last and not self.is_pooling_model:
+            runner_utils.relayout_lm_head(self.model)
 
     def _truncate_rope_caches(self, model: torch.nn.Module) -> None:
         """Slice rotary cos_sin caches to max_model_len (plus speculative slack)
@@ -7323,6 +7333,11 @@ class TPUModelRunner(GPUModelRunner):
                     f"over the TP group); this {type(drafter).__name__} draft is "
                     "not one. Unset TPU_DP_VOCAB_PARALLEL for this draft."
                 )
+
+        # After the drafter: a draft that copies the target's LM head instead
+        # of sharing it gathers the [vocab, hidden] layout.
+        if additional_config_bool(self.vllm_config, LM_HEAD_HIDDEN_MAJOR_KEY):
+            self._relayout_lm_head()
 
         if rope_in_graph_flag.in_graph_enabled(self.vllm_config):
             # After any draft loads, so the sweep also covers the draft model.

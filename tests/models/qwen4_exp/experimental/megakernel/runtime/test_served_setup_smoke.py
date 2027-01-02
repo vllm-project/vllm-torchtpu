@@ -67,7 +67,7 @@ VLLM_CONTRACT = [
     ),
     (
         "vllm.model_executor.layers.vocab_parallel_embedding.ParallelLMHead",
-        {"tp_size", "shard_indices", "quant_method"},
+        {"tp_size", "shard_indices", "quant_method", "num_embeddings_per_partition"},
         "megakernel_runtime/qwen38_draft.py MkDraft (lm_head; org_vocab_size via getattr)",
     ),
     (

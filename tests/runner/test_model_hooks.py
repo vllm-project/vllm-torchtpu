@@ -582,13 +582,18 @@ def patch_load_model_deps(
     )
 
 
+@pytest.mark.parametrize("hidden_major", [False, True])
 @pytest.mark.parametrize("counting", [False, True])
-def test_load_model_ends_with_on_load(monkeypatch, tmp_path, counting):
+def test_load_model_ends_with_on_load(monkeypatch, tmp_path, counting, hidden_major):
     """A registered `on_load` runs through `TPUModelRunner.load_model`, once
     the model is loaded and every later step of `load_model` has run. With a
     routing counts directory, the MoE layers get their counts once the padding
-    mask exists and the MoE kernels are armed."""
-    from vllm_torchtpu.additional_config_flags import MOE_ROUTING_COUNTS_DIR_KEY
+    mask exists and the MoE kernels are armed. The LM head is relayouted only
+    under `tpu_lm_head_hidden_major`."""
+    from vllm_torchtpu.additional_config_flags import (
+        LM_HEAD_HIDDEN_MAJOR_KEY,
+        MOE_ROUTING_COUNTS_DIR_KEY,
+    )
     from vllm_torchtpu.layers.adapter import (
         moe_routing_counts,
         moe_tp_decode,
@@ -625,7 +630,10 @@ def test_load_model_ends_with_on_load(monkeypatch, tmp_path, counting):
         device_config=NS(),
         vllm_config=NS(
             parallel_config=NS(use_sequence_parallel_moe=False),
-            additional_config={MOE_ROUTING_COUNTS_DIR_KEY: counts_dir},
+            additional_config={
+                MOE_ROUTING_COUNTS_DIR_KEY: counts_dir,
+                LM_HEAD_HIDDEN_MAJOR_KEY: hidden_major,
+            },
         ),
         load_config=None,
         mesh=None,
@@ -646,12 +654,15 @@ def test_load_model_ends_with_on_load(monkeypatch, tmp_path, counting):
         _arm_hier_reduce_scatter=lambda: events.append("hier_rs"),
         _update_num_xla_graphs=lambda case: events.append(case),
     )
+    if hidden_major:
+        runner._relayout_lm_head = lambda: events.append("lm_head")
     TPUModelRunner.load_model(runner)
     assert isinstance(runner.model_hooks, _LoadRecorder)
     assert runner.model is model
     assert events == [
         "load",
         "pooler",
+        *(["lm_head"] if hidden_major else []),
         "kernels",
         *(["arm"] if counting else []),
         ("routing_counts", counting),
