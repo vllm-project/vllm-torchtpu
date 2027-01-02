@@ -387,15 +387,20 @@ def test_startup_accepts_the_served_config(monkeypatch):
 
 
 def test_kernel_entry_binds_page_runs(monkeypatch):
+    import jax
+    import jax.numpy as jnp
+
     seen = {}
 
     def capture(*args, rpa_func, **kwargs):
         seen["rpa_func"] = rpa_func
 
     monkeypatch.setattr(adapter, "_pallas_rpa_kernel_impl", capture)
+    kv_stub = jax.ShapeDtypeStruct((4, 2, 128), jnp.bfloat16)
+    pos_args = [None, None, kv_stub, kv_stub, *([None] * 8)]
     call = functools.partial(
         adapter._pallas_rpa_kernel_batched,
-        *([None] * 12),
+        *pos_args,
         mesh=None,
         sliding_window=None,
         skip_kv_update=False,
