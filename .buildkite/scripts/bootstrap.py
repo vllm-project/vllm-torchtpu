@@ -827,6 +827,59 @@ def records_diff_aware(ctx: BuildContext) -> bool:
     )
 
 
+# The step that builds diff-aware selection's step -> code map from a build's
+# recordings and publishes it (scripts/diff_aware/publish_map.sh), and where it
+# publishes: <dir>/<commit>.json, and <dir>/latest.json only for a commit on
+# main and unless that already names a newer commit (never back to an older
+# one). Milestone 3's selector reads latest.json.
+_DIFF_AWARE_MAP_STEP_KEY = "diff_aware_map"
+DIFF_AWARE_MAP_GCS_DIR = "gs://tpu-commons-ci/diff-aware/maps"
+# One map step at a time across builds, so two of them never race on reading
+# and writing latest.json (as the promote step's concurrency_group does).
+_DIFF_AWARE_MAP_CONCURRENCY_GROUP = "vllm-torchtpu-diff-aware-map"
+
+
+def diff_aware_map_step(recorded_keys: Collection[str]) -> dict[str, Any]:
+    """The map step: it runs once every step in `recorded_keys` has ended,
+    whatever their outcome, and only warns if it fails.
+
+    It waits on exactly the steps that recorded and will run (_recorded_keys
+    leaves out a step whose `if` is plainly false), so nothing here lists them.
+    """
+    return {
+        "label": ":world_map: Diff-aware step -> code map",
+        "key": _DIFF_AWARE_MAP_STEP_KEY,
+        "depends_on": sorted(set(recorded_keys)),
+        "allow_dependency_failure": True,
+        "soft_fail": True,
+        "agents": {"queue": "cpu"},
+        "timeout_in_minutes": 30,
+        "concurrency": 1,
+        "concurrency_group": _DIFF_AWARE_MAP_CONCURRENCY_GROUP,
+        # Whichever build's map step is ready runs first: an earlier build's
+        # step still waiting on its tests never holds up a later one, and
+        # publish_map.sh never moves latest.json back to an older commit.
+        "concurrency_method": "eager",
+        # A lost agent (exit -1) retries, as the stage uploader does. A job
+        # that timed out or was cancelled also ends with exit -1, but with
+        # signal_reason cancel; that rule comes first, so it never retries.
+        "retry": {
+            "automatic": [
+                {"exit_status": -1, "signal_reason": "cancel", "limit": 0},
+                {"exit_status": -1, "limit": 2},
+            ]
+        },
+        "env": {"DIFF_AWARE_MAP_GCS_DIR": DIFF_AWARE_MAP_GCS_DIR},
+        # The script's own limit, below timeout_in_minutes: a hung download
+        # or build ends with timeout's exit status, a failure soft_fail
+        # covers, rather than a Buildkite timeout.
+        "command": (
+            "timeout --kill-after=1m 25m bash "
+            ".buildkite/scripts/diff_aware/publish_map.sh"
+        ),
+    }
+
+
 # Commit-message, merged-PR, release, and vLLM-pin patterns. Which files count
 # as docs is select_pr_tests.DOCS_RE, which diff-aware selection also reads.
 _SKIP_CI_RE = re.compile(r"\[(skip\sci|ci\sskip)\]")
@@ -1329,6 +1382,45 @@ def _add_record_env(steps: Sequence[Any]) -> int:
     return count
 
 
+# One `if` term that compares two string literals, such as '"1" != "1"' once
+# prepare_upload_yaml has substituted build.env("NIGHTLY"). A `$` means a
+# variable the upload has not interpolated, so that term is not a literal.
+_LITERAL_COMPARISON_RE = re.compile(r'"([^"$]*)"\s*(==|!=)\s*"([^"$]*)"')
+
+
+def _if_is_false(condition: Any) -> bool:
+    """Whether a step's `if` is plainly false: `&&`-joined terms, one of
+    them a comparison of two string literals that does not hold. Any other
+    condition may be true, so it is not."""
+    if not isinstance(condition, str) or "||" in condition or "(" in condition:
+        return False
+    for term in condition.split("&&"):
+        match = _LITERAL_COMPARISON_RE.fullmatch(term.strip())
+        if match and (match[1] == match[3]) != (match[2] == "=="):
+            return True
+    return False
+
+
+def _recorded_keys(steps: Sequence[Any]) -> list[str]:
+    """The keys of a parsed pipeline's steps that record (_add_record_env)
+    and will run: a step (or group) whose `if` is plainly false, such as a
+    `*_pr` step in a Nightly, is left out, so the map step never waits on a
+    step Buildkite drops."""
+    keys = []
+    for step in steps:
+        if not isinstance(step, dict) or _if_is_false(step.get("if")):
+            continue
+        if isinstance(step.get("steps"), list):
+            keys += _recorded_keys(step["steps"])
+        elif (
+            isinstance(step.get("key"), str)
+            and isinstance(step.get("env"), dict)
+            and step["env"].get(_DIFF_AWARE_RECORD_ENV) == "1"
+        ):
+            keys.append(step["key"])
+    return keys
+
+
 def _diff_aware_skips(env: Mapping[str, str]) -> dict[str, str]:
     """Step key -> skip reason, from this build's `diff-aware` meta-data.
 
@@ -1399,7 +1491,7 @@ def upload_with_priority(
     diff_aware_skips: Mapping[str, str] | None = None,
     diff_aware_record: bool = False,
     upload_test_results: bool = True,
-) -> None:
+) -> list[str]:
     """Upload one pipeline YAML file with priority, diff-aware skips, and
     optional PR TPU capping.
 
@@ -1414,6 +1506,11 @@ def upload_with_priority(
     `diff_aware_record` makes the steps record which code they run
     (_add_record_env). `upload_test_results=False` sets `upload-results: false`
     on every `tests` plugin step (_disable_test_engine_uploads).
+
+    Returns the keys of the steps that went up recording and will run (as
+    uploaded, with any TPU generation prefix; a step or group whose `if` is
+    plainly false is left out, _recorded_keys), for the map step that waits on
+    them (diff_aware_map_step); empty when none did.
     """
     upload = yaml_file
     if tpu_generation is not None:
@@ -1435,7 +1532,7 @@ def upload_with_priority(
         and upload_test_results
     ):
         _agent("pipeline", "upload", input_text=payload, env=env)
-        return
+        return []
 
     # The file is read once by the agent via --dry-run (anchors and
     # interpolation resolved), edited, and the result is uploaded as is.
@@ -1488,10 +1585,12 @@ def upload_with_priority(
 
     # A Nightly of main's steps record which code they run. If that fails the
     # file goes up unrecorded rather than failing the build.
+    recording = False
     if diff_aware_record:
         recorded, count, error = _edited_copy(pipeline, _add_record_env)
         if recorded is not None:
             pipeline = recorded
+            recording = True
             print(f"Diff-aware recording on for {count} step(s) of {upload}")
         elif tpu_generation is None or pipeline is not None:
             print(
@@ -1567,7 +1666,7 @@ def upload_with_priority(
 
     if pipeline is None:
         _agent("pipeline", "upload", input_text=payload, env=env)
-        return
+        return []
     _agent(
         "pipeline",
         "upload",
@@ -1575,6 +1674,7 @@ def upload_with_priority(
         input_text=json.dumps(pipeline) + "\n",
         env=env,
     )
+    return _recorded_keys(pipeline.get("steps") or []) if recording else []
 
 
 def upload_generations(
@@ -1614,7 +1714,9 @@ def upload_stages(
     steps stop once the build fails (_add_fail_fast). The steps of
     `record_lanes` record which code they run (_add_record_env); only this
     call's stage, as no later stage's uploader is passed them, which is enough
-    for the single-stage suites of a Nightly of main.
+    for the single-stage suites of a Nightly of main. Once they are up, the
+    map step that waits on the steps that record goes up too
+    (_upload_diff_aware_map).
     """
     for stage in stages:
         for lane in stage:
@@ -1710,6 +1812,9 @@ def upload_stages(
             env=child_env,
         )
 
+    recorded_keys: list[str] = []
+    # Every recording upload whose steps are known, this run or an earlier one.
+    recorded_known = True
     for lane in reversed(stages[0]):
         lane_file = f".buildkite/pipeline_{lane}.yml"
         # A file in TPU_GENERATION_FILES goes up once per generation, each with
@@ -1718,6 +1823,9 @@ def upload_stages(
         for generation in upload_generations(lane_file, extras):
             upload = f"{lane}:{generation.name}" if generation else lane
             meta_key = f"upload-stages:{stage_key}:{upload}"
+            # The keys of this upload's steps that record, kept so a retried
+            # uploader that skips the upload still knows what the map waits on.
+            recorded_meta = f"upload-stages:{stage_key}:recorded:{upload}"
             if (
                 _agent(
                     "meta-data", "exists", meta_key, check=False, env=child_env
@@ -1725,8 +1833,14 @@ def upload_stages(
                 == 0
             ):
                 print(f"Skipping {upload} (already uploaded for {stage_key})")
+                if lane in record_lanes:
+                    restored = _restored_keys(recorded_meta, child_env)
+                    if restored is None:
+                        recorded_known = False
+                    else:
+                        recorded_keys += restored
                 continue
-            upload_with_priority(
+            keys = upload_with_priority(
                 lane_file,
                 repo_root=repo_root,
                 job_priority=job_priority,
@@ -1740,8 +1854,115 @@ def upload_stages(
                 diff_aware_record=lane in record_lanes,
                 upload_test_results=upload_test_results,
             )
+            if lane in record_lanes:
+                # Before meta_key, so an upload marked done always has its keys.
+                try:
+                    _agent(
+                        "meta-data",
+                        "set",
+                        recorded_meta,
+                        json.dumps(keys),
+                        env=child_env,
+                    )
+                except (OSError, subprocess.CalledProcessError) as exc:
+                    # This attempt still knows the keys; only a retry that
+                    # skips the upload cannot read them, and adds no map step.
+                    print(
+                        f"WARNING: could not record {upload}'s recording steps in "
+                        f"meta-data {recorded_meta} ({exc})",
+                        file=sys.stderr,
+                    )
+            recorded_keys += keys
             _agent("meta-data", "set", meta_key, "1", env=child_env)
+    # Only a build with NIGHTLY=1 gets the map step: there every
+    # build.env("NIGHTLY") in an `if` is substituted (prepare_upload_yaml), so
+    # _recorded_keys can leave out each step Buildkite will drop.
+    if (recorded_keys or not recorded_known) and nightly:
+        _upload_diff_aware_map(
+            recorded_keys,
+            complete=recorded_known,
+            stage_key=stage_key,
+            job_priority=job_priority,
+            env=child_env,
+        )
     return 0
+
+
+def _restored_keys(meta_key: str, env: Mapping[str, str]) -> list[str] | None:
+    """The step keys an earlier attempt of this uploader stored in `meta_key`
+    (upload_stages), or None if they cannot be read."""
+    got = _agent("meta-data", "get", meta_key, check=False, env=env)
+    if got.returncode != 0:
+        return None
+    try:
+        keys = json.loads((got.stdout or "").strip())
+    except ValueError:
+        return None
+    if not isinstance(keys, list) or not all(isinstance(k, str) for k in keys):
+        return None
+    return keys
+
+
+def _upload_diff_aware_map(
+    recorded_keys: Collection[str],
+    *,
+    complete: bool = True,
+    stage_key: str,
+    job_priority: int,
+    env: Mapping[str, str],
+) -> None:
+    """Upload the map step (diff_aware_map_step) after the steps that record.
+
+    Once per stage, like the lanes, so a retried uploader does not send it up
+    twice. A retry that skipped lanes it had already uploaded still waits on
+    their steps: upload_stages reads their keys back from meta-data, and
+    passes `complete=False` when it could not, so no map step goes up rather
+    than one that misses steps. A failed upload only warns: the tests are
+    already up.
+    """
+    meta_key = f"upload-stages:{stage_key}:{_DIFF_AWARE_MAP_STEP_KEY}"
+    if _agent("meta-data", "exists", meta_key, check=False, env=env).returncode == 0:
+        print("Skipping the diff-aware map step (already uploaded)")
+        return
+    if not complete:
+        print(
+            "WARNING: could not read which steps an earlier attempt of this "
+            "uploader set to record; not uploading the diff-aware map step, so "
+            "this build publishes no map",
+            file=sys.stderr,
+        )
+        return
+    step = diff_aware_map_step(recorded_keys)
+    print(
+        f"--- :pipeline: Uploading the diff-aware map step after "
+        f"{len(step['depends_on'])} recorded step(s)"
+    )
+    try:
+        _agent(
+            "pipeline",
+            "upload",
+            input_text=json.dumps({"priority": job_priority, "steps": [step]}) + "\n",
+            env=env,
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        print(
+            f"WARNING: could not upload the diff-aware map step ({exc}); "
+            "unless an earlier attempt of this uploader sent it up, this build "
+            "publishes no map",
+            file=sys.stderr,
+        )
+        return
+    try:
+        _agent("meta-data", "set", meta_key, "1", env=env)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        # The step is up; only the record of that is missing. A retried
+        # uploader would send it up again, which Buildkite refuses (the key is
+        # taken), and that only warns above.
+        print(
+            f"WARNING: uploaded the diff-aware map step but could not record "
+            f"that in meta-data {meta_key} ({exc})",
+            file=sys.stderr,
+        )
 
 
 # ---------------------------------------------------------------------------

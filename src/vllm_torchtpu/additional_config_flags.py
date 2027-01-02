@@ -65,6 +65,12 @@ SEQUENCE_PARALLEL_VISION_ARCHITECTURES = (
 # an override.
 MOE_REMOTE_SCATTER_KEY = "tpu_moe_remote_scatter"
 
+# Opt-in packed MoE dispatch: gather hidden states and router logits in one
+# all-gather when both are 2-D with the same dtype. Off by default.
+# TODO: Drop this switch once HLO and a prefill/decode A/B justify packing by
+# default.
+MOE_PACKED_DISPATCH_KEY = "tpu_moe_packed_dispatch"
+
 # Fraction of the VMEM limit, in (0, 1], that the routing_gmm tile plan of
 # `TPU_USE_ROUTING_MOE=1` layers may use (tokamax
 # `RoutingGmmPlan.vmem_usage_fraction`). Unset keeps tokamax's default (0.9).
@@ -74,6 +80,14 @@ ROUTING_MOE_GMM_VMEM_FRACTION_KEY = "tpu_routing_moe_gmm_vmem_fraction"
 
 # Opt-in tokamax Batched RPA for dense Qwen4Exp attention layers. Off by default.
 ATTN_BATCHED_RPA_KEY = "tpu_attn_batched_rpa"
+
+# Opt-in fused Pallas gated-MLP activation + dynamic FP8 quantization ahead of
+# per-channel or per-tensor FP8 down_proj on TPU v7x (Gemma 4). Off by default:
+# the fused kernel is not bit-identical to the unfused path.
+# TODO(#5221): flip the default on TPU v7x once throughput, HBM, and eval
+# parity are validated across supported Gemma 4 TP configs and nightly CI is
+# clean, or remove this key once FP8 MLP fusion paths are consolidated.
+FUSED_GATED_MLP_FP8_KEY = "tpu_fused_gated_mlp_fp8"
 
 # PrefixAwareScheduler also counts the prompt tokens an `ExternalPrefixProbe`
 # KV connector (host offload) could load as warm. Off by default because host

@@ -38,10 +38,10 @@ def _rope_cache_kinds(worker) -> list[str]:
 @pytest.mark.parametrize(
     ("additional_config", "expected_cache_kind"),
     [
-        ({}, "InGraphCosSinCache"),
-        ({"tpu_rope_in_graph": False}, "Tensor"),
+        ({}, "Tensor"),
+        ({"tpu_rope_in_graph": True}, "InGraphCosSinCache"),
     ],
-    ids=["default_in_graph", "opt_out_table"],
+    ids=["default_table", "opt_in_in_graph"],
 )
 def test_generate_with_in_graph_rope(
     monkeypatch: pytest.MonkeyPatch,
