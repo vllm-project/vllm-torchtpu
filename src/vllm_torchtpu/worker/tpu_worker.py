@@ -346,7 +346,6 @@ class TPUWorker(WorkerBase):
         # The worker's index and count on this host, for one data-parallel
         # engine (`_serving_core` leaves out DP > 1).
         self._host_worker_slot = (binding.local_rank, binding.local_world_size)
-        self._dp_rank = int(binding.dp_rank)
         self._dp_size = int(binding.dp_size)
         if dp_size > 1:
             per_engine_world = pc.world_size
@@ -1031,8 +1030,12 @@ class TPUWorker(WorkerBase):
         # workers) start busy helper threads from the serving thread on first
         # use; they would share its core until the guard moves them. Several
         # data-parallel engines on a host would number their workers from 0
-        # each. Only the TP-only multiproc setup is measured.
+        # each. The uni and external_launcher executors run the worker in the
+        # caller's process, whose thread would keep the core after the engine
+        # is done. Only the TP-only multiproc setup is measured.
+        backend = self.parallel_config.distributed_executor_backend
         for skip, why in (
+            (backend in ("uni", "external_launcher"), f"the {backend} executor"),
             (self.parallel_config.pipeline_parallel_size > 1, "pipeline parallel"),
             (self.vllm_config.kv_transfer_config is not None, "a KV connector"),
             (self._dp_size > 1, "data parallel"),

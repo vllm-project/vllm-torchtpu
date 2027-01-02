@@ -641,22 +641,26 @@ def test_compile_or_warm_up_drops_traced_modules_before_freezing_the_heap():
 
 
 @pytest.mark.parametrize(
-    ("serving_core", "pp", "kv", "dp", "expected"),
+    ("serving_core", "pp", "kv", "dp", "backend", "expected"),
     [
-        (False, 1, None, 1, None),
-        (True, 1, None, 1, (3, 8)),
-        (True, 2, None, 1, None),
-        (True, 1, object(), 1, None),
-        (True, 1, None, 2, None),
+        (False, 1, None, 1, "mp", None),
+        (True, 1, None, 1, "mp", (3, 8)),
+        (True, 2, None, 1, "mp", None),
+        (True, 1, object(), 1, "mp", None),
+        (True, 1, None, 2, "mp", None),
+        (True, 1, None, 1, "uni", None),
+        (True, 1, None, 1, "external_launcher", None),
     ],
 )
-def test_serving_core_slot(serving_core, pp, kv, dp, expected):
+def test_serving_core_slot(serving_core, pp, kv, dp, backend, expected):
     worker = TPUWorker.__new__(TPUWorker)
     worker.vllm_config = SimpleNamespace(
         additional_config={cpu_pinning.SERVING_CORE_KEY: serving_core},
         kv_transfer_config=kv,
     )
-    worker.parallel_config = SimpleNamespace(pipeline_parallel_size=pp)
+    worker.parallel_config = SimpleNamespace(
+        pipeline_parallel_size=pp, distributed_executor_backend=backend
+    )
     worker._dp_size = dp
     worker._host_worker_slot = (3, 8)
     assert worker._serving_core() == expected
@@ -1055,8 +1059,13 @@ def test_warmup_pins_cpus_only_when_the_config_turns_it_on(monkeypatch):
 
     def worker(pin, numa_bind=False):
         return SimpleNamespace(
-            model_runner=SimpleNamespace(capture_model=lambda: None),
-            compilation_config=SimpleNamespace(compilation_time=0.0),
+            model_runner=SimpleNamespace(
+                capture_model=lambda: None, model=torch.nn.Module()
+            ),
+            compilation_config=SimpleNamespace(
+                compilation_time=0.0,
+                dynamic_shapes_config=SimpleNamespace(evaluate_guards=False),
+            ),
             speculative_config=None,
             vllm_config=SimpleNamespace(additional_config={cpu_pinning.KEY: pin}),
             parallel_config=SimpleNamespace(numa_bind=numa_bind),
@@ -1068,6 +1077,7 @@ def test_warmup_pins_cpus_only_when_the_config_turns_it_on(monkeypatch):
     with (
         patch("vllm_torchtpu.worker.tpu_worker.freeze_gc_heap"),
         patch("vllm_torchtpu.worker.tpu_worker.maybe_attach_gc_debug_callback"),
+        patch("vllm_torchtpu.worker.tpu_worker._drop_traced_module_refs"),
     ):
         TPUWorker.compile_or_warm_up_model(worker(False))
         assert applied == []

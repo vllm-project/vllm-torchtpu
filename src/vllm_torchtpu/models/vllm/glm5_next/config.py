@@ -84,8 +84,7 @@ def glm53_latent_mla(impl: str | None = None, text_config: Any | None = None) ->
 
 def apply_host_dispatch_defaults(vllm_config: VllmConfig) -> None:
     """Turn on the host-side dispatch options of ``compile_options`` (the lean
-    model forward and direct calls of single-partition programs) and pin each
-    worker's serving thread to a core of its own (``cpu_pinning``) unless the
+    model forward and direct calls of single-partition programs) unless the
     user set them: at one concurrent request the decode step's serial host
     loop, not the device, sets the step period."""
     additional = vllm_config.additional_config
@@ -96,6 +95,14 @@ def apply_host_dispatch_defaults(vllm_config: VllmConfig) -> None:
     if isinstance(section, dict):
         section.setdefault("lean_aot_forward", True)
         section.setdefault("direct_split_call", True)
+
+
+def apply_cpu_pinning_defaults(vllm_config: VllmConfig) -> None:
+    """Pin each worker's serving thread to a core of its own (``cpu_pinning``)
+    unless the user set the keys."""
+    additional = vllm_config.additional_config
+    if not isinstance(additional, dict):
+        return
     # Every TP worker's host loop sits on the decode step's dispatch chain, and
     # each step waits for the slowest of the eight. Unpinned, a worker's
     # serving thread moved between a fast and a ~25% slower placement (far
@@ -132,6 +139,7 @@ class TPUGlm5NextConfig(Glm5NextModelConfig):
     def verify_and_update_config(vllm_config: VllmConfig) -> None:
         Glm5NextModelConfig.verify_and_update_config(vllm_config)
         apply_host_dispatch_defaults(vllm_config)
+        apply_cpu_pinning_defaults(vllm_config)
         model_config = vllm_config.model_config
         text_config = model_config.hf_text_config
         tp_size = vllm_config.parallel_config.tensor_parallel_size
