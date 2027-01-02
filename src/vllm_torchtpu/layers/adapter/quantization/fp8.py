@@ -2120,7 +2120,12 @@ def resolve_online_fp8(
         activation_scheme="dynamic",
         weight_block_size=None,
     )
-    method = VllmFp8LinearMethodTPU(online_config, prefix=prefix)
+    linear_config = config.get_linear_config(layer)
+    if policy.weight_scheme == "per_block":
+        linear_config.w8a16_max_rows = 0
+    elif policy.w8a16_max_rows is not None:
+        linear_config.w8a16_max_rows = policy.w8a16_max_rows
+    method = VllmFp8LinearMethodTPU(online_config, linear_config, prefix=prefix)
     method.online_fp8 = True
     method.online_fp8_policy = policy
     policy.selected[prefix] = aliases

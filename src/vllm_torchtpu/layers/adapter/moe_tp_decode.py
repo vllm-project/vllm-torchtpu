@@ -158,6 +158,11 @@ def _shared_slice(runner) -> tuple[torch.Tensor, ...] | str:
     for lin in (gate_up, down):
         if not isinstance(lin.quant_method, VllmFp8LinearMethodTPU):
             return "a shared-expert linear is not VllmFp8LinearMethodTPU"
+        if lin.quant_method.online_fp8 and lin.quant_method.w8a16_max_rows > 0:
+            return (
+                "an online-FP8 shared-expert linear has "
+                f"w8a16_max_rows={lin.quant_method.w8a16_max_rows}"
+            )
         flipped = getattr(lin, WEIGHT_FLIPPED_ATTR, False)
         if not flipped or getattr(lin, KEEP_VLLM_LAYOUT_ATTR, False):
             return "a shared-expert weight is not K-major"

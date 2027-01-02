@@ -46,6 +46,7 @@ from vllm_torchtpu.distributed.pcp import (
 from vllm_torchtpu.gdn_pool_layout import (
     gdn_two_slot_ckpts,
     prefill_checkpoint_enabled,
+    unified_kv_layout_enabled_for_architecture,
 )
 from vllm_torchtpu.kernels.experimental.gdn_pcp_fused import projection_scale
 from vllm_torchtpu.kernels.gdn.head_geometry import (
@@ -60,7 +61,10 @@ from vllm_torchtpu.layers.adapter.gdn_linear import (
     GdnColumnParallelLinear,
     GdnInterleavedColumnParallelLinear,
 )
-from vllm_torchtpu.layers.adapter.linear_common import KEEP_VLLM_LAYOUT_ATTR
+from vllm_torchtpu.layers.adapter.linear_common import (
+    FUSED_W8A8_CONSUMER_ATTR,
+    KEEP_VLLM_LAYOUT_ATTR,
+)
 from vllm_torchtpu.layers.core.gdn_attention import (
     GdnKernelOptions,
     gdn_kernel_wrapper,
@@ -431,6 +435,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         pcp_enabled = self._pcp_streaming_enabled()
         self._pcp_streaming_configured = pcp_enabled
         self._keep_qkvz_layout(pcp_enabled)
+        self._configure_pooled_pcp_qkvz_w8a8(pcp_enabled, vllm_config)
         self.gdn_pcp_op = (
             self._build_gdn_op(pcp_streaming=True) if pcp_enabled else None
         )
@@ -460,6 +465,51 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             )
         if pcp_enabled or not kernel_layout:
             setattr(self.in_proj_qkvz, KEEP_VLLM_LAYOUT_ATTR, True)
+
+    def _configure_pooled_pcp_qkvz_w8a8(
+        self, pcp_enabled: bool, vllm_config: VllmConfig | None
+    ) -> None:
+        """Mark pooled-PCP `in_proj_qkvz` as a fused W8A8 consumer.
+
+        `_forward_fused_pooled_pcp` hands `in_proj_qkvz.weight` and
+        `weight_scale` straight to `gdn_pooled_pcp_op`, bypassing
+        `VllmFp8LinearMethodTPU.apply` and always quantizing activations.
+        Because this marker is attached after `resolve_online_fp8`, this method
+        rejects positive `policy.w8a16_max_rows` and zeroes both
+        `method.w8a16_max_rows` and `method.linear_config.w8a16_max_rows` for
+        online-FP8 `in_proj_qkvz`; `validate_online_fp8` verifies that invariant
+        after load so startup validation and logs match execution.
+        """
+        if (
+            not pcp_enabled
+            or vllm_config is None
+            or hasattr(self, "in_proj_qkv")
+            or not hasattr(self, "in_proj_qkvz")
+        ):
+            return
+        if not unified_kv_layout_enabled_for_architecture(
+            vllm_config.model_config.architecture
+        ):
+            return
+        setattr(self.in_proj_qkvz, FUSED_W8A8_CONSUMER_ATTR, True)
+        # Function-local import avoids a cycle: quantization/fp8.py imports
+        # custom_ops/fp8_linear_op.py, whose package __init__ imports this file.
+        from vllm_torchtpu.layers.adapter.quantization.fp8 import (
+            VllmFp8LinearMethodTPU,
+        )
+
+        method = self.in_proj_qkvz.quant_method
+        if not (isinstance(method, VllmFp8LinearMethodTPU) and method.online_fp8):
+            return
+        policy = method.online_fp8_policy
+        if policy is not None and (policy.w8a16_max_rows or 0) > 0:
+            raise ValueError(
+                f"tpu_online_fp8.w8a16_max_rows must be 0 or omitted for "
+                f"{method.prefix}: pooled PCP fused QKVZ projection always runs W8A8"
+            )
+        method.w8a16_max_rows = 0
+        if method.linear_config is not None:
+            method.linear_config.w8a16_max_rows = 0
 
     def _prefill_ckpt_operands(
         self, attn_metadata: "_GdnAttentionMetadata"

@@ -55,6 +55,8 @@ class _Fp8Linear(torch.nn.Module):
         self.quant_method = fp8_mod.VllmFp8LinearMethodTPU.__new__(
             fp8_mod.VllmFp8LinearMethodTPU
         )
+        self.quant_method.online_fp8 = False
+        self.quant_method.w8a16_max_rows = 0
 
 
 class _SharedMLP(torch.nn.Module):
@@ -345,6 +347,79 @@ def test_refuses_topk_weights_float32(harness):
     assert moe_tp_decode.arm(model) == 0
     assert not _armed(model.layers[0])
     assert "tpu_moe_topk_weights_float32 is set" in harness.logs[-1]
+
+
+@pytest.mark.parametrize("proj_name", ["gate_up_proj", "down_proj"])
+@pytest.mark.parametrize(
+    ("env_max_rows", "online", "policy_max_rows", "expected_rows", "admitted"),
+    [
+        (0, True, 64, 64, False),
+        (64, True, None, 64, False),
+        (64, True, 0, 0, True),
+        (64, False, None, 64, True),
+    ],
+)
+def test_online_fp8_shared_expert_w8a16_max_rows(
+    harness,
+    monkeypatch,
+    proj_name,
+    env_max_rows,
+    online,
+    policy_max_rows,
+    expected_rows,
+    admitted,
+):
+    from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+
+    from vllm_torchtpu.layers.adapter.quantization.online_fp8 import attach_online_fp8
+
+    monkeypatch.delitem(vars(envs), "TPU_FP8_LINEAR_W8A16_MAX_ROWS", raising=False)
+    monkeypatch.setenv("TPU_FP8_LINEAR_W8A16_MAX_ROWS", str(env_max_rows))
+
+    prefix = f"model.layers.0.mlp.shared_experts.{proj_name}"
+    stub = LinearBase.__new__(LinearBase)
+    torch.nn.Module.__init__(stub)
+    stub.output_size = 2 * FS if proj_name == "gate_up_proj" else H
+    if online:
+        cfg = fp8_mod.VllmFp8Config(
+            is_checkpoint_fp8_serialized=True,
+            activation_scheme="dynamic",
+            ignored_layers=[prefix],
+        )
+        opts = {} if policy_max_rows is None else {"w8a16_max_rows": policy_max_rows}
+        attach_online_fp8(
+            cfg,
+            SimpleNamespace(
+                additional_config={
+                    "tpu_online_fp8": {"enabled": True, "targets": [prefix], **opts}
+                }
+            ),
+        )
+        method = fp8_mod.resolve_online_fp8(
+            cfg, stub, prefix, UnquantizedLinearMethod()
+        )
+        assert isinstance(method, fp8_mod.VllmFp8LinearMethodTPU)
+    else:
+        cfg = fp8_mod.VllmFp8Config(
+            is_checkpoint_fp8_serialized=True, activation_scheme="dynamic"
+        )
+        method = fp8_mod.VllmFp8LinearMethodTPU(
+            cfg, cfg.get_linear_config(stub), prefix=prefix
+        )
+    assert method.online_fp8 is online
+    assert method.w8a16_max_rows == expected_rows
+
+    model = harness.model({})
+    runner = model.layers[0]
+    getattr(runner.shared_experts._layer, proj_name).quant_method = method
+    if admitted:
+        assert moe_tp_decode.arm(model) == 1
+        assert _armed(runner)
+    else:
+        assert moe_tp_decode.arm(model) == 0
+        assert not _armed(runner)
+        assert runner.shared_experts is not None
+        assert f"w8a16_max_rows={expected_rows}" in harness.logs[-1]
 
 
 def test_refuses_without_the_padding_mask(harness, monkeypatch):

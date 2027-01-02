@@ -13,6 +13,8 @@
 # limitations under the License.
 """CPU tests for actual BF16 loading and TPU online FP8 dispatch."""
 
+import json
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -27,7 +29,11 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.model_loader.utils import process_weights_after_loading
 from vllm.model_executor.models.utils import WeightsMapper
 
-from vllm_torchtpu.layers.adapter.linear_common import KEEP_VLLM_LAYOUT_ATTR
+from vllm_torchtpu.layers.adapter.linear_common import (
+    FUSED_W8A8_CONSUMER_ATTR,
+    KEEP_VLLM_LAYOUT_ATTR,
+)
+from vllm_torchtpu.layers.adapter.quantization import online_fp8
 from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8Config
 from vllm_torchtpu.layers.adapter.quantization.nvfp4 import VllmNvfp4Config
 from vllm_torchtpu.layers.adapter.quantization.online_fp8 import (
@@ -104,12 +110,258 @@ def test_disabled(value):
         {"enabled": True, "targets": [""]},
         {"enabled": True, "targets": ["re:.*"]},
         {"enabled": True, "targets": ["proj"], "weight_scheme": "per_block"},
+        {"enabled": True, "targets": ["proj"], "w8a16_max_rows": -1},
+        {"enabled": True, "targets": ["proj"], "w8a16_max_rows": True},
+        {"enabled": True, "targets": ["proj"], "w8a16_max_rows": "256"},
+        {"enabled": True, "targets": ["proj"], "w8a16_max_rows": None},
+        {
+            "enabled": True,
+            "targets": ["proj"],
+            "weight_scheme": "per_block",
+            "weight_block_size": [128, 128],
+            "w8a16_max_rows": 64,
+        },
         {"enabled": True, "targets": ["proj"], "typo": True},
     ],
 )
 def test_invalid_config(value):
     with pytest.raises(ValueError):
         OnlineFp8Policy.from_dict(value)
+
+
+def _capture_audit_payloads(model, config) -> list[dict]:
+    records: list[str] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record.getMessage())
+
+    handler = _Capture(logging.INFO)
+    audit_logger = logging.getLogger(online_fp8.logger.name)
+    old_level, old_disable = audit_logger.level, logging.root.manager.disable
+    audit_logger.addHandler(handler)
+    audit_logger.setLevel(logging.INFO)
+    logging.disable(logging.NOTSET)
+    try:
+        validate_online_fp8(model, config)
+    finally:
+        audit_logger.removeHandler(handler)
+        audit_logger.setLevel(old_level)
+        logging.disable(old_disable)
+
+    prefix = "TPU online FP8: "
+    return [json.loads(m[len(prefix) :]) for m in records if m.startswith(prefix)]
+
+
+@pytest.mark.parametrize("configured", [None, 0])
+def test_per_block_normalizes_w8a16_max_rows_to_zero(monkeypatch, configured):
+    monkeypatch.setenv("TPU_FP8_LINEAR_W8A16_MAX_ROWS", "256")
+    config = make_config(
+        weight_scheme="per_block",
+        weight_block_size=[128, 128],
+        **({} if configured is None else {"w8a16_max_rows": configured}),
+    )
+    assert config.online_fp8_policy is not None
+    assert config.online_fp8_policy.w8a16_max_rows == configured
+    layer = ReplicatedLinear(
+        128,
+        128,
+        bias=False,
+        params_dtype=torch.bfloat16,
+        quant_config=config,
+        prefix="proj",
+        disable_tp=True,
+    )
+    assert layer.quant_method.linear_config is not None
+    assert layer.quant_method.linear_config.w8a16_max_rows == 0
+    assert layer.quant_method.w8a16_max_rows == 0
+    layer.weight.data.fill_(1)
+    layer.quant_method.process_weights_after_loading(layer)
+    model = torch.nn.Module()
+    model.add_module("proj", layer)
+
+    payloads = _capture_audit_payloads(model, config)
+    assert len(payloads) == 1 and payloads[0]["w8a16_max_rows"] == 0
+
+    layer.quant_method.w8a16_max_rows = 256
+    with pytest.raises(ValueError, match="Invalid online FP8 w8a16_max_rows"):
+        validate_online_fp8(model, config)
+
+    default_layer = linear(make_config())
+    assert default_layer.quant_method.linear_config is not None
+    assert default_layer.quant_method.linear_config.w8a16_max_rows == 256
+    assert default_layer.quant_method.w8a16_max_rows == 256
+
+
+@pytest.mark.parametrize("kind", ["fp8", "nvfp4"])
+def test_w8a16_max_rows_policy_and_linear_config_owner(monkeypatch, kind):
+    monkeypatch.setenv("TPU_FP8_LINEAR_W8A16_MAX_ROWS", "32")
+    for option, expected in ((None, 32), (256, 256), (0, 0)):
+        config = make_config(
+            kind, **({} if option is None else {"w8a16_max_rows": option})
+        )
+        layer = linear(config)
+        method = layer.quant_method
+        assert method.linear_config is not None
+        assert method.linear_config.w8a16_max_rows == expected
+        assert method.w8a16_max_rows == expected
+        layer.weight.data.fill_(1)
+        method.process_weights_after_loading(layer)
+        model = torch.nn.Module()
+        model.add_module("proj", layer)
+        payloads = _capture_audit_payloads(model, config)
+        assert len(payloads) == 1 and payloads[0]["w8a16_max_rows"] == expected
+        if option is not None:
+            method.w8a16_max_rows = expected + 1
+            with pytest.raises(ValueError, match="Invalid online FP8 w8a16_max_rows"):
+                validate_online_fp8(model, config)
+
+
+@pytest.mark.parametrize("scheme", ["per_channel", "per_tensor"])
+@pytest.mark.parametrize(
+    ("max_rows", "rows", "expect_quantized"),
+    [(8, 8, False), (8, 9, True), (0, 8, True)],
+)
+def test_online_fp8_apply_w8a16_threshold(
+    monkeypatch, scheme, max_rows, rows, expect_quantized
+):
+    import jax.numpy as jnp
+    import numpy as np
+
+    from vllm_torchtpu.layers.adapter import linear_common
+    from vllm_torchtpu.layers.adapter.quantization import fp8
+
+    seen: dict[str, bool] = {}
+    real_matmul = linear_common.xla_quantized_matmul
+
+    def spy(x, w_q, w_s, quantize_activation=True):
+        seen["quantize_activation"] = quantize_activation
+        return real_matmul(x, w_q, w_s, quantize_activation=quantize_activation)
+
+    def cpu_bridge(x, w, scale, w8a16_max_rows=0):
+        out = linear_common._quantized_matmul_jax(
+            jnp.asarray(x.float().numpy(), dtype=jnp.bfloat16),
+            jnp.asarray(w.float().numpy(), dtype=jnp.float8_e4m3fn),
+            jnp.asarray(scale.numpy()),
+            w8a16_max_rows=w8a16_max_rows,
+        )
+        return torch.from_numpy(np.asarray(out.astype(jnp.float32)).copy()).to(x.dtype)
+
+    monkeypatch.setattr(linear_common, "xla_quantized_matmul", spy)
+    monkeypatch.setattr(fp8, "quantized_matmul", cpu_bridge)
+
+    layer = linear(make_config(weight_scheme=scheme, w8a16_max_rows=max_rows))
+    assert layer.quant_method.linear_config.w8a16_max_rows == max_rows
+    assert layer.quant_method.w8a16_max_rows == max_rows
+
+    gen = torch.Generator().manual_seed(23)
+    weight = torch.randn(16, 32, generator=gen).to(torch.bfloat16)
+    x = torch.randn(rows, 32, generator=gen).to(torch.bfloat16)
+    layer.weight.weight_loader(layer.weight, weight)
+    layer.quant_method.process_weights_after_loading(layer)
+    assert layer.weight_scale.shape == ((16,) if scheme == "per_channel" else (1,))
+
+    result = layer.quant_method.apply(layer, x)
+    assert seen["quantize_activation"] is expect_quantized
+    reference = x.float() @ weight.float().t()
+    assert (result.float() - reference).norm() / reference.norm() < 0.06
+
+
+def test_pooled_pcp_qkvz_w8a16_max_rows(monkeypatch):
+    from unittest.mock import MagicMock
+
+    from vllm_torchtpu.layers.adapter.custom_ops import gdn_attention_op
+    from vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op import (
+        VllmGatedDeltaNetAttention,
+    )
+    from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
+        set_vllm_model_wrapper_context,
+    )
+
+    def build_gdn(config, *, pcp_size: int):
+        vllm_config = SimpleNamespace(
+            parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size),
+            model_config=SimpleNamespace(
+                architecture="Qwen3_5MoeForCausalLM", is_hybrid=True
+            ),
+        )
+
+        def fake_super_init(self):
+            torch.nn.Module.__init__(self)
+            self.in_proj_qkvz = linear(config, "proj")
+            self.out_proj = linear(config, "gate")
+
+        monkeypatch.setattr(
+            gdn_attention_op.QwenGatedDeltaNetAttention, "__init__", fake_super_init
+        )
+        for attr in (
+            "_create_conv1d",
+            "_build_gdn_op",
+            "_build_pooled_gdn_op",
+            "_build_pooled_pcp_gdn_op",
+        ):
+            monkeypatch.setattr(
+                VllmGatedDeltaNetAttention, attr, lambda *_a, **_kw: MagicMock()
+            )
+        with set_vllm_model_wrapper_context(
+            mesh=SimpleNamespace(shape={"model": 1}), vllm_config=vllm_config
+        ):
+            return VllmGatedDeltaNetAttention()
+
+    monkeypatch.delenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", raising=False)
+    monkeypatch.setenv("TPU_FP8_LINEAR_W8A16_MAX_ROWS", "256")
+
+    # Pooled PCP rejects positive w8a16_max_rows on in_proj_qkvz at init and audit.
+    with pytest.raises(ValueError, match="pooled PCP fused QKVZ"):
+        build_gdn(make_config(targets=["proj"], w8a16_max_rows=64), pcp_size=2)
+
+    marked_cfg = make_config(targets=["proj"], w8a16_max_rows=64)
+    marked_layer = linear(marked_cfg, "proj")
+    setattr(marked_layer, FUSED_W8A8_CONSUMER_ATTR, True)
+    marked_layer.weight.data.fill_(1)
+    marked_layer.quant_method.process_weights_after_loading(marked_layer)
+    marked_model = torch.nn.Module()
+    marked_model.add_module("proj", marked_layer)
+    with pytest.raises(ValueError, match="always runs W8A8"):
+        validate_online_fp8(marked_model, marked_cfg)
+
+    # Pooled PCP normalizes omitted / 0 w8a16_max_rows to 0 (ignoring env var).
+    for option in (None, 0):
+        cfg = make_config(
+            targets=["proj"], **({} if option is None else {"w8a16_max_rows": option})
+        )
+        attn = build_gdn(cfg, pcp_size=2)
+        qkvz = attn.in_proj_qkvz
+        assert getattr(qkvz, FUSED_W8A8_CONSUMER_ATTR, False) is True
+        assert qkvz.quant_method.linear_config.w8a16_max_rows == 0
+        assert qkvz.quant_method.w8a16_max_rows == 0
+        qkvz.weight.data.fill_(1)
+        qkvz.quant_method.process_weights_after_loading(qkvz)
+        payloads = _capture_audit_payloads(attn, cfg)
+        assert len(payloads) == 1 and payloads[0]["w8a16_max_rows"] == 0
+        qkvz.quant_method.w8a16_max_rows = 256
+        with pytest.raises(ValueError, match="Invalid online FP8 w8a16_max_rows"):
+            validate_online_fp8(attn, cfg)
+
+    # Non-PCP, out_proj-only, and non-pooled PCP still allow positive w8a16_max_rows.
+    non_pcp = build_gdn(make_config(targets=["proj"], w8a16_max_rows=64), pcp_size=1)
+    assert not getattr(non_pcp.in_proj_qkvz, FUSED_W8A8_CONSUMER_ATTR, False)
+    assert non_pcp.in_proj_qkvz.quant_method.w8a16_max_rows == 64
+
+    out_only = build_gdn(make_config(targets=["gate"], w8a16_max_rows=64), pcp_size=2)
+    assert isinstance(out_only.in_proj_qkvz.quant_method, UnquantizedLinearMethod)
+    assert out_only.out_proj.quant_method.w8a16_max_rows == 64
+
+    monkeypatch.setenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", "0")
+    non_pooled_cfg = make_config(targets=["proj"], w8a16_max_rows=64)
+    non_pooled = build_gdn(non_pooled_cfg, pcp_size=2)
+    assert not getattr(non_pooled.in_proj_qkvz, FUSED_W8A8_CONSUMER_ATTR, False)
+    assert non_pooled.in_proj_qkvz.quant_method.w8a16_max_rows == 64
+    non_pooled.in_proj_qkvz.weight.data.fill_(1)
+    non_pooled.in_proj_qkvz.quant_method.process_weights_after_loading(
+        non_pooled.in_proj_qkvz
+    )
+    validate_online_fp8(non_pooled, non_pooled_cfg)
 
 
 @pytest.mark.parametrize("kind", ["fp8", "nvfp4"])

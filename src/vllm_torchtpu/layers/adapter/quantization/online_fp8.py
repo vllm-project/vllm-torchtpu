@@ -24,7 +24,10 @@ import torch
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
-from vllm_torchtpu.layers.adapter.linear_common import KEEP_VLLM_LAYOUT_ATTR
+from vllm_torchtpu.layers.adapter.linear_common import (
+    FUSED_W8A8_CONSUMER_ATTR,
+    KEEP_VLLM_LAYOUT_ATTR,
+)
 from vllm_torchtpu.layers.adapter.quantization.configs import VllmQuantConfig
 from vllm_torchtpu.layers.core.quantization import _safe_inverse_scale, quantize_tensor
 from vllm_torchtpu.logger import init_logger
@@ -33,9 +36,16 @@ if TYPE_CHECKING:
     from vllm.model_executor.models.utils import WeightsMapper
 
     from vllm_torchtpu.layers.adapter.quantization.configs import TpuLinear
+    from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
 
 
 logger = init_logger(__name__)
+
+
+def _validate_w8a16_max_rows(value: object, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{field_name} must be a non-negative integer")
+    return value
 
 
 @dataclass
@@ -44,6 +54,7 @@ class OnlineFp8Policy:
     exclude: list[str]
     weight_scheme: str = "per_channel"
     weight_block_size: tuple[int, int] | None = None
+    w8a16_max_rows: int | None = None
     matched: set[str] = field(default_factory=set)
     selected: dict[str, list[str]] = field(default_factory=dict)
 
@@ -57,6 +68,7 @@ class OnlineFp8Policy:
             "enabled",
             "weight_scheme",
             "weight_block_size",
+            "w8a16_max_rows",
             "targets",
             "exclude",
         }
@@ -92,6 +104,18 @@ class OnlineFp8Policy:
             block = tuple(block)
         elif "weight_block_size" in value:
             raise ValueError("weight_block_size is only valid for per_block")
+        w8a16_max_rows = (
+            _validate_w8a16_max_rows(
+                value["w8a16_max_rows"], "tpu_online_fp8.w8a16_max_rows"
+            )
+            if "w8a16_max_rows" in value
+            else None
+        )
+        if scheme == "per_block" and (w8a16_max_rows or 0) > 0:
+            raise ValueError(
+                "tpu_online_fp8.w8a16_max_rows must be 0 or omitted for "
+                "per_block: blockwise FP8 weights always run W8A8"
+            )
         targets = value.get("targets", [])
         exclude = value.get("exclude", [])
         for name, patterns in (("targets", targets), ("exclude", exclude)):
@@ -105,7 +129,11 @@ class OnlineFp8Policy:
         if not targets:
             raise ValueError("tpu_online_fp8.targets must not be empty")
         return cls(
-            list(dict.fromkeys(targets)), list(dict.fromkeys(exclude)), scheme, block
+            list(dict.fromkeys(targets)),
+            list(dict.fromkeys(exclude)),
+            scheme,
+            block,
+            w8a16_max_rows=w8a16_max_rows,
         )
 
     def apply_mapper(self, mapper: WeightsMapper) -> None:
@@ -186,6 +214,7 @@ def validate_online_fp8(
         if not getattr(layer, "_tpu_online_fp8_processed", False):
             raise ValueError(f"Online FP8 target {prefix} was not processed")
         layer = cast("TpuLinear", layer)
+        method = cast("VllmFp8LinearMethodTPU", method)
         weight, scale = layer.weight, layer.weight_scale
         keep_layout = getattr(layer, KEEP_VLLM_LAYOUT_ATTR, False)
         n_out = weight.shape[0] if keep_layout else weight.shape[1]
@@ -210,6 +239,21 @@ def validate_online_fp8(
             or layer.weight_block_size != expected_block
         ):
             raise ValueError(f"Invalid online FP8 runtime format for {prefix}")
+        forces_w8a8 = policy.weight_scheme == "per_block" or getattr(
+            layer, FUSED_W8A8_CONSUMER_ATTR, False
+        )
+        if forces_w8a8 and (policy.w8a16_max_rows or 0) > 0:
+            raise ValueError(
+                f"tpu_online_fp8.w8a16_max_rows must be 0 or omitted for "
+                f"{prefix}: this layer always runs W8A8"
+            )
+        expected_w8a16 = 0 if forces_w8a8 else policy.w8a16_max_rows
+        actual_w8a16 = method.w8a16_max_rows
+        if expected_w8a16 is not None and actual_w8a16 != expected_w8a16:
+            raise ValueError(
+                f"Invalid online FP8 w8a16_max_rows for {prefix}: "
+                f"expected {expected_w8a16}, got {actual_w8a16}"
+            )
         validated.add(prefix)
         logger.info(
             "TPU online FP8: %s",
@@ -223,6 +267,7 @@ def validate_online_fp8(
                     "scale_shape": list(scale.shape),
                     "weight_scheme": policy.weight_scheme,
                     "weight_block_size": list(expected_block),
+                    "w8a16_max_rows": actual_w8a16,
                     "converted": True,
                 }
             ),

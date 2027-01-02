@@ -52,6 +52,17 @@ KEEP_VLLM_LAYOUT_ATTR = "_tpu_keep_vllm_weight_layout"
 # back and silently corrupt the values.
 WEIGHT_FLIPPED_ATTR = "_tpu_weight_flipped"
 
+# Marks a linear layer whose raw `.weight` / `.weight_scale` are consumed by a
+# fused W8A8 kernel bypassing `VllmFp8LinearMethodTPU.apply` (such as pooled-PCP
+# GDN `in_proj_qkvz`). Because consumers set this attribute in their own
+# `__init__` (after `resolve_online_fp8` runs), `fp8.py` and `online_fp8.py` do
+# not automatically rewrite `w8a16_max_rows`: each consumer must reject positive
+# `policy.w8a16_max_rows` (to fail fast at init) and zero both
+# `method.w8a16_max_rows` and `method.linear_config.w8a16_max_rows` for
+# online-FP8 layers. `validate_online_fp8` enforces that invariant after load so
+# startup validation and logs match execution.
+FUSED_W8A8_CONSUMER_ATTR = "_tpu_fused_w8a8_consumer"
+
 
 def _get_x_q_dtype(w_q_dtype: jnp.dtype) -> jax.typing.DTypeLike:
     """Return the activation quant dtype paired with a given weight dtype.
