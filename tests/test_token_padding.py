@@ -45,6 +45,136 @@ def test_local_suffix_update():
     assert len(retained) == 2 and retained[-1].sum().item() == 0
 
 
+def test_a_repeated_count_pair_skips_the_valid_count_copy():
+    """The tracked count's synchronous copy runs only when the (valid,
+    padded) counts change, including when only the padded count does."""
+    state = TokenPaddingState.create(8, device="cpu", track_valid_tokens=True)
+    copies = []
+    real_copy = state.local_valid_tokens.copy_
+
+    def counting_copy(src, **kwargs):
+        copies.append(int(src[0]))
+        return real_copy(src, **kwargs)
+
+    state.local_valid_tokens.copy_ = counting_copy
+    # decode steps, an MTP rejection that shrinks the valid count, padding
+    # bucket growth with the same valid count, then an earlier pair
+    steps = [(3, 4), (3, 4), (2, 4), (2, 4), (2, 8), (3, 4), (3, 4)]
+    for valid, padded in steps:
+        state.update(valid, padded)
+        assert state.local_valid_tokens.tolist() == [valid]
+    assert copies == [3, 2, 2, 3]
+
+
+def test_the_valid_count_is_kept_for_the_step():
+    state = TokenPaddingState.create(8, device="cpu", track_valid_tokens=True)
+    assert token_padding.get_local_valid_tokens() is None
+    with token_padding.use_padding_state(state):
+        state.update(3, 8)
+        assert token_padding.get_local_valid_tokens() is state.local_valid_tokens
+        assert token_padding.get_local_valid_tokens().tolist() == [3]
+        state.update(5, 8)
+        assert state.get_local_valid_tokens().tolist() == [5]
+
+
+def test_valid_tokens_allocation_is_gated_by_track_valid_tokens():
+    state_off = TokenPaddingState.create(8, "cpu")
+    assert state_off.local_valid_tokens is None
+    token_padding.set_padding_state(state_off)
+    try:
+        state_off.update(3, 8)
+        assert state_off.local_valid_tokens is None
+        assert token_padding.get_local_valid_tokens() is None
+    finally:
+        token_padding.set_padding_state(None)
+
+    state_on = TokenPaddingState.create(8, "cpu", track_valid_tokens=True)
+    assert state_on.local_valid_tokens is not None
+    assert state_on.local_valid_tokens.shape == (1,)
+    assert state_on.local_valid_tokens.dtype == torch.int32
+    token_padding.set_padding_state(state_on)
+    try:
+        state_on.update(5, 8)
+        count = token_padding.get_local_valid_tokens()
+        assert count is state_on.local_valid_tokens
+        assert count is not None and count.tolist() == [5]
+        state_on.update(0, 8)
+        assert count.tolist() == [0]
+    finally:
+        token_padding.set_padding_state(None)
+    assert token_padding.get_local_valid_tokens() is None
+
+
+def test_use_padding_state_binds_and_restores():
+    outer = TokenPaddingState.create(4, device="cpu")
+    inner = TokenPaddingState.create(4, device="cpu")
+    token_padding.set_padding_state(outer)
+    try:
+        with token_padding.use_padding_state(inner):
+            assert token_padding._padding_state is inner
+            with token_padding.use_padding_state(None):
+                assert token_padding._padding_state is None
+            assert token_padding._padding_state is inner
+        assert token_padding._padding_state is outer
+        try:
+            with token_padding.use_padding_state(inner):
+                raise RuntimeError("loop graph failed")
+        except RuntimeError:
+            pass
+        assert token_padding._padding_state is outer
+    finally:
+        token_padding.set_padding_state(None)
+
+
+def test_retain_padding_graph_input_reads_the_mask_and_keeps_the_values():
+    """With a padding state bound, the traced graph takes the state's mask
+    buffer as an input and its output depends on it, so every compiled MoE
+    graph keeps the buffer; the values are the output's, even where the
+    mask is True. Without a state the output is returned as it is."""
+    out = torch.arange(6, dtype=torch.float32).reshape(3, 2)
+    assert token_padding.retain_padding_graph_input(out) is out
+    state = TokenPaddingState.create(4, device="cpu")
+    graphs = []
+
+    def capture(gm, example_inputs):
+        graphs.append((gm, list(example_inputs)))
+        return gm.forward
+
+    compiled = torch.compile(
+        token_padding.retain_padding_graph_input,
+        backend=capture,
+        fullgraph=True,
+        dynamic=False,
+    )
+    torch._dynamo.reset()
+    try:
+        with token_padding.use_padding_state(state):
+            # Every row is padding, so the mask's first element is True.
+            state.update(0, 4)
+            assert state.local_padding_mask[0]
+            eager = token_padding.retain_padding_graph_input(out)
+            kept = compiled(out)
+    finally:
+        torch._dynamo.reset()
+    assert eager is not out and kept is not out
+    assert torch.equal(eager, out) and torch.equal(kept, out)
+    ((gm, inputs),) = graphs
+    placeholders = [node for node in gm.graph.nodes if node.op == "placeholder"]
+    (mask,) = [
+        node
+        for node, value in zip(placeholders, inputs)
+        if value is state.local_padding_mask
+    ]
+    (output,) = [node for node in gm.graph.nodes if node.op == "output"]
+    reached, pending = set(), [output]
+    while pending:
+        node = pending.pop()
+        if node not in reached:
+            reached.add(node)
+            pending.extend(node.all_input_nodes)
+    assert mask in reached
+
+
 def test_dummy_batch_is_all_padding():
     state = TokenPaddingState(local_padding_mask=torch.zeros(8, dtype=torch.bool))
     state.update(0, 6)
@@ -333,6 +463,21 @@ def test_sequence_parallel_masks_this_rank_shard(rank, padded):
     assert torch.isnan(logits).all(dim=1).tolist() == padded
 
 
+def test_padding_mask_for_passes_both_flags_on():
+    """padding_mask_for is get_padding_mask_for_tokens with positional flags:
+    a sequence-parallel local tensor gets this TP rank's shard, a plain local
+    one the step's rows."""
+    assert token_padding.padding_mask_for(3, True, True) is None
+    token_padding.set_padding_state(_sequence_parallel_state(2))
+    try:
+        shard = token_padding.padding_mask_for(3, True, True)
+        step = token_padding.padding_mask_for(12, True)
+    finally:
+        token_padding.set_padding_state(None)
+    assert shard.tolist() == [False, True, True]
+    assert step.tolist() == [False] * 7 + [True] * 5
+
+
 def test_sequence_parallel_mask_is_one_graph_for_every_rank():
     """The rank is tensor data, so each TP rank compiles the same graph and
     graph fingerprint (a Python-int rank would bake a different slice into each)."""
@@ -430,6 +575,27 @@ def test_padding_of_rows_returns_selected_padding_mask():
             mask = token_padding.get_padding_mask_for_tokens(4, is_local_tensor=True)
             assert mask is not None
             assert mask.tolist() == [True, False, True, False]
+    finally:
+        token_padding.set_padding_state(None)
+
+
+@pytest.mark.parametrize("track_valid_tokens", [False, True])
+def test_padding_of_rows_has_no_valid_row_count(track_valid_tokens):
+    """A valid-row count is a prefix of the step's rows; a selection has none:
+    untracked stays None, a tracked count raises instead of dropping rows."""
+    state = token_padding.TokenPaddingState.create(
+        8, "cpu", track_valid_tokens=track_valid_tokens
+    )
+    token_padding.set_padding_state(state)
+    try:
+        state.update(3, 8)
+        rows = torch.tensor([7, 0, 6, 1])
+        with token_padding.padding_of_rows(lambda mask: mask[rows]):
+            if track_valid_tokens:
+                with pytest.raises(NotImplementedError, match="valid-row count"):
+                    token_padding.get_local_valid_tokens()
+            else:
+                assert token_padding.get_local_valid_tokens() is None
     finally:
         token_padding.set_padding_state(None)
 
@@ -696,3 +862,22 @@ def test_local_valid_count_counts_unpadded_prefix():
         token_padding.set_padding_state(None)
     with pytest.raises(AssertionError, match="padding state"):
         token_padding.local_valid_count(4)
+
+
+def test_the_valid_count_is_written_when_only_the_mask_write_is_skipped(
+    monkeypatch,
+):
+    """With no padded row the mask repeats whatever the counts, so its write
+    is skipped, but a tracked valid count still follows every change."""
+    state = TokenPaddingState.create(8, device="cpu", track_valid_tokens=True)
+    writes = _count_writes(monkeypatch, state)
+    state.update(5, 5)
+    assert len(writes) == 1
+    assert state.local_valid_tokens.tolist() == [5]
+    state.update(8, 8)
+    assert len(writes) == 1
+    assert state.local_valid_tokens.tolist() == [8]
+    state.update(8, 8)
+    state.update(3, 6)
+    assert len(writes) == 2
+    assert state.local_valid_tokens.tolist() == [3]

@@ -42,6 +42,7 @@ from vllm_torchtpu import (
 )
 from vllm_torchtpu.compilation import compile_options
 from vllm_torchtpu.core.eagle_block_drop import apply_eagle_block_drop_override
+from vllm_torchtpu.distributed import collectives_options
 from vllm_torchtpu.distributed.kv_transfer.connector_names import (
     RAIDEN_PD_CONNECTOR_NAMES,
     kv_connector_names,
@@ -1239,6 +1240,7 @@ class TpuPlatform(Platform):
         _validate_model_kv_cache_dtype(cls, vllm_config)
         _validate_phased_profiling_config(vllm_config)
         _validate_peer_replay_config(vllm_config)
+        collectives_options.validate(vllm_config)
         helper_cache.helper_compile_cache_enabled(vllm_config)
         _validate_artifact_store_config(vllm_config)
         # A malformed tpu_compile section fails here, where the config is first

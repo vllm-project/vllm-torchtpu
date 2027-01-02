@@ -134,6 +134,7 @@ from vllm_torchtpu.layers.adapter import (
     expert_placement,
     moe_routing_counts,
     moe_skip_policy,
+    small_all_reduce_op,
     token_padding,
 )
 from vllm_torchtpu.layers.adapter.attention import (
@@ -7425,6 +7426,8 @@ class TPUModelRunner(GPUModelRunner):
             self._token_padding_state = token_padding.TokenPaddingState.create(
                 max_padded_tokens,
                 self.device,
+                # The valid-row count is opt-in; nothing armed here reads it.
+                track_valid_tokens=False,
                 retain_host=lambda host: retain_h2d_source(self, host),
                 **sequence_parallel,
             )
@@ -7583,6 +7586,7 @@ class TPUModelRunner(GPUModelRunner):
     def _initialize_pallas_kernels(self):
         self._initialize_attention_kernels()
         self._initialize_quantization_kernels()
+        small_all_reduce_op.prebuild(self.vllm_config)
 
     def _initialize_quantization_kernels(self):
         from vllm_torchtpu.layers.adapter.linear_common import (
@@ -8015,13 +8019,11 @@ class TPUModelRunner(GPUModelRunner):
                 layer_name: attn_metadata for layer_name in self._attn_layer_names
             }
 
-        padding_state = getattr(self, "_token_padding_state", None)
-        if padding_state is not None:
-            # Every row of a warmup step is padding; a profile step's real
-            # tokens are its requests' query tokens.
-            padding_state.update(
-                sum(profile_query_lens) if profiling else 0, num_tokens
-            )
+        # Every row of a warmup step is padding; a profile step's real
+        # tokens are its requests' query tokens.
+        self._token_padding_update(
+            num_tokens, sum(profile_query_lens) if profiling else 0
+        )
         if self._token_lookback is not None:
             self._token_lookback.prepare_dummy()
         self._record_input_staging_fence()
@@ -10258,18 +10260,33 @@ class TPUModelRunner(GPUModelRunner):
                 )
         self._refresh_smem_request_caps(kv_cache_config)
 
-    def _token_padding_update(self, num_tokens_padded: int) -> None:
-        """Record which of this step's token rows are padding."""
+    def _token_padding_update(
+        self,
+        num_tokens_padded: int,
+        num_valid_tokens: int | None = None,
+    ) -> None:
+        """Record which of this step's token rows are padding.
+
+        `num_valid_tokens` is the step's real token count; None takes it from
+        the step's token count on a non-PCP step (else no row is padding).
+        Every step writes the whole step's mask and count, on every TP rank:
+        a sequence-parallel MoE layer selects TP rank r's rows
+        [r * n, (r + 1) * n) of the whole mask itself
+        (`token_padding._local_padding_mask`).
+        """
         padding_state = getattr(self, "_token_padding_state", None)
         if padding_state is None:
             return
-        local_num_tokens = self._last_non_pcp_local_num_tokens
-        if self.pcp_manager is None and local_num_tokens is not None:
-            num_valid_tokens = min(local_num_tokens, num_tokens_padded)
+        if num_valid_tokens is not None:
+            valid_tokens = min(num_valid_tokens, num_tokens_padded)
         else:
-            # Padding-mask support is currently limited to non-PCP steps.
-            num_valid_tokens = num_tokens_padded
-        padding_state.update(num_valid_tokens, num_tokens_padded)
+            local_num_tokens = self._last_non_pcp_local_num_tokens
+            if self.pcp_manager is None and local_num_tokens is not None:
+                valid_tokens = min(local_num_tokens, num_tokens_padded)
+            else:
+                # Padding-mask support is currently limited to non-PCP steps.
+                valid_tokens = num_tokens_padded
+        padding_state.update(valid_tokens, num_tokens_padded)
 
     @property
     def megakernel_forward(self) -> bool:

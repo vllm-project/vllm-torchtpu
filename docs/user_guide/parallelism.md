@@ -72,6 +72,34 @@ vllm serve Qwen/Qwen3.5-35B-A3B-FP8 \
 
 ## 3. Hierarchical Expert Parallelism & MoE Kernel Tuning
 
+### Small ICI collectives (`tpu_collectives.small_all_reduce`)
+
+```bash
+--additional-config '{"tpu_collectives": {"small_all_reduce": true}}'
+```
+
+Off by default. When on, the engine builds two Pallas kernels over ICI on the expert-parallel mesh and uses them for small bf16 blocks in place of XLA's collectives:
+
+- a TP all-reduce (the row-parallel projections' outputs, the MoE layers' `reduce_results`) of at most 128 rows, when the TP group is the expert-parallel group, that is without data or prefill-context parallelism;
+- the reduce-scatter of the DP MoE combine, of at most 40 rows per engine, when the DP group is the expert-parallel group (`TP=1` and no prefill-context parallelism).
+
+Both need a MoE model on more than one rank (the platform refuses the option on a dense model or a single rank at startup), 2-D bf16 blocks whose width is a whole number of 128-lane tiles (on each core, for the all-reduce), and steps compiled inside the token-bucket warmup; a graph compiled outside it (the MTP drafter's) keeps XLA's collectives. On any other layout, for example `DP>1` with `TP>1`, the option changes nothing. The row caps are the largest timed sizes at which the kernels beat XLA on one TPU v7x host: 128 rows for the all-reduce (on its 8 cores, at hidden 4096) and 40 rows per engine for the reduce-scatter.
+
+The all-reduce picks a form from the block's size:
+
+| Form | Blocks | Exchange |
+| :--- | :--- | :--- |
+| one-shot | up to 32 KiB per core | every core sends its block to every other core and adds the arrivals |
+| hier-halves | 8 cores, 8 rows, above 32 KiB | half-width reduce-scatter between a chip's two cores, all-reduce of the halves across the 4 chips, all-gather back within the chip |
+| two-shot | above 32 KiB: fewer than 24 rows (not 8) on 8 cores, or any size on other core counts | core `j` sums column slice `j` from every core and sends the sum back to all |
+| hier-2stage | 8 cores, 24 rows or more, above 32 KiB | reduce-scatter within the chip, then across the 4 chips, then the two all-gathers |
+
+The reduce-scatter is hierarchical on 8 cores (within the chip, then across the 4 chips) and flat on other core counts.
+
+Rounding: the flat forms add in float32 and round to bf16 once; the hierarchical forms also round each chip's partial sum to bf16 before the inter-chip stage. Every core computes each all-reduce sum from the same terms in the same tree, so all TP ranks get the same bits, but a result can differ from XLA's collective in its last bits.
+
+### MoE environment variables
+
 On multi-chip and multi-host slices, `vllm-torchtpu` provides specialized MoE execution paths controlled via environment variables:
 
 | Environment Variable | Default | Description |

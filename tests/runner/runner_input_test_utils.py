@@ -243,6 +243,7 @@ def _make_runner(
     runner._collect_mamba_state_seed_copies = (
         TPUModelRunner._collect_mamba_state_seed_copies.__get__(runner)
     )
+    runner._token_padding_update = TPUModelRunner._token_padding_update.__get__(runner)
     runner._stage_seq_lens_positions = TPUModelRunner._stage_seq_lens_positions.__get__(
         runner
     )
