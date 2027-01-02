@@ -559,9 +559,8 @@ def calculate_block_sizes(
 
     def fits_mixed_schedule(block: configs.BlockSizes) -> bool:
         """Whether the MIXED schedule holds the (query block, KV block) pairs
-        of one `total_q_tokens` sequence ending at `max_seq_len`: every query
-        block reads the KV blocks up to its last token, or all of them without
-        causal masking."""
+        of one `total_q_tokens` sequence ending at `max_seq_len`, with the KV
+        blocks each query block reads as the schedule's q_loop bounds them."""
         cfgs = configs.RpaConfigs(
             block=block,
             model=model_cfgs,
@@ -574,15 +573,28 @@ def calculate_block_sizes(
         )
         q_len = min(serve_cfgs.total_q_tokens, max_seq_len)
         prefix = max_seq_len - q_len
-        pairs = sum(
-            pl.cdiv(
-                max_seq_len
-                if not model_cfgs.causal
-                else prefix + min(start + block.bq_sz, q_len),
-                block.bkv_sz,
-            )
-            for start in range(0, q_len, block.bq_sz)
-        )
+        # CACHE_ONLY reads the cached prefix alone.
+        k_len = prefix
+        if serve_cfgs.attention_scope != configs.AttentionScope.CACHE_ONLY:
+            k_len = max_seq_len
+        num_k = pl.cdiv(k_len, block.bkv_sz)
+        pairs = 0
+        for start in range(0, q_len, block.bq_sz):
+            end_k = num_k
+            if model_cfgs.causal:
+                end_k = min(
+                    num_k,
+                    pl.cdiv(prefix + min(start + block.bq_sz, q_len), block.bkv_sz),
+                )
+            start_k = 0
+            if model_cfgs.sliding_window is not None:
+                start_k = (
+                    max(0, prefix + start - model_cfgs.sliding_window + 1)
+                    // block.bkv_sz
+                )
+            if serve_cfgs.attention_scope == configs.AttentionScope.NEW_TOKENS_ONLY:
+                start_k = max(start_k, prefix // block.bkv_sz)
+            pairs += max(0, end_k - start_k)
         return pairs <= capacity
 
     # The allocated widths only shrink tiles: a lower batch_size must not let

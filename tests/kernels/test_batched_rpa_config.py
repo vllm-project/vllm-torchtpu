@@ -305,28 +305,53 @@ def test_vmem_accounting_picks_tiles_the_kernel_fits(
 
 
 @pytest.mark.parametrize(
-    "total_q_tokens,max_seq_len,causal,prefill_tile",
+    "num_q_heads,num_kv_heads,total_q_tokens,max_seq_len,causal,sliding_window,"
+    "attention_scope,prefill_tile,prefill_batch_size",
     [
         # At 32,768 tokens ending a 131,072-token prompt, 256x256 needs 57,408
         # (query block, KV block) pairs against a 40,960-pair schedule; main's
         # 512x512 needs 14,368 of 24,576.
-        (32768, 131072, True, 512),
+        (16, 2, 32768, 131072, True, None, "FULL", 512, 2),
         # Short contexts fit the schedule at the smaller tile.
-        (2048, 8192, True, 256),
+        (16, 2, 2048, 8192, True, None, "FULL", 256, 2),
         # Without causal masking every query block reads all KV blocks: 98,304
         # pairs against 81,920 at 256x256, where the causal count (79,968)
         # would fit.
-        (49152, 131072, False, 512),
+        (16, 2, 49152, 131072, False, None, "FULL", 512, 2),
+        # A 4096-token window reads about 17 KV blocks per query block, 2,176
+        # pairs, so the shrunk tile fits.
+        (16, 2, 32768, 131072, True, 4096, "FULL", 256, 2),
+        # Attending only the new tokens skips the cached KV blocks: 8,256 pairs.
+        (16, 2, 32768, 131072, True, None, "NEW_TOKENS_ONLY", 256, 2),
+        # Attending only the 76,800 cached tokens needs 38,400 pairs against
+        # 40,960, where counting the new tokens too (46,656) would overrun.
+        (16, 2, 32768, 109568, True, None, "CACHE_ONLY", 256, 2),
+        # main's 256x256 b=2 overruns too (57,408 pairs against 40,960), so the
+        # v7x 256x256 b=1 is kept rather than a batch over the VMEM cap.
+        (32, 8, 32768, 131072, True, None, "FULL", 256, 1),
     ],
 )
 def test_vmem_accounting_keeps_main_tile_when_the_shrunk_one_overruns_schedule(
-    total_q_tokens, max_seq_len, causal, prefill_tile
+    num_q_heads,
+    num_kv_heads,
+    total_q_tokens,
+    max_seq_len,
+    causal,
+    sliding_window,
+    attention_scope,
+    prefill_tile,
+    prefill_batch_size,
 ):
     """On v7x, a prefill tile the allocated widths shrink is kept at main's
     when only the shrunk tile overruns the MIXED schedule, whose overrun the
     runner does not refuse."""
     model_cfg = configs.ModelConfigs(
-        num_q_heads=16, num_kv_heads=2, head_dim=128, mask_value=-1e9, causal=causal
+        num_q_heads=num_q_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=128,
+        mask_value=-1e9,
+        causal=causal,
+        sliding_window=sliding_window,
     )
     serve_cfg = configs.ServingConfigs(
         num_seqs=1,
@@ -337,6 +362,7 @@ def test_vmem_accounting_keeps_main_tile_when_the_shrunk_one_overruns_schedule(
         dtype_kv=jnp.bfloat16,
         dtype_out=jnp.bfloat16,
         kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+        attention_scope=getattr(configs.AttentionScope, attention_scope),
     )
     vmem_limit = 64 * 1024 * 1024
     with patch(
@@ -347,7 +373,7 @@ def test_vmem_accounting_keeps_main_tile_when_the_shrunk_one_overruns_schedule(
             model_cfg, serve_cfg, vmem_limit
         )
     assert (prefill_blocks.bq_sz, prefill_blocks.bkv_sz) == (prefill_tile, prefill_tile)
-    assert prefill_blocks.batch_size == 2
+    assert prefill_blocks.batch_size == prefill_batch_size
 
 
 def test_vmem_accounting_does_not_grow_bkv_when_batch_size_drops():
