@@ -592,7 +592,10 @@ def pcp_streaming_hbm_reserve_bytes(
         prefill_checkpoint_enabled,
         unified_kv_layout_enabled_for_architecture,
     )
-    from vllm_torchtpu.kernels.experimental.gdn_pcp_fused import TPU_TILE_ROWS
+    from vllm_torchtpu.kernels.experimental.gdn_pcp_fused import (
+        TPU_TILE_COLUMNS,
+        fused_qkvz_z_tile_rows,
+    )
     from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.kernel import (
         ONLINE_STATE_PADDED_LANES,
     )
@@ -659,7 +662,10 @@ def pcp_streaming_hbm_reserve_bytes(
         # projected_qkv + packed_out + gdn_out (+ fused pooled Z tile output).
         layer_width = pcp_size * pcp_conv_dim + 2 * tp_v_dim
         if unified:
-            layer_width += pcp_size * TPU_TILE_ROWS * 128
+            shard_v_dim = pcp_geom.local_num_v_heads * d_v
+            layer_width += (
+                pcp_size * fused_qkvz_z_tile_rows(shard_v_dim) * TPU_TILE_COLUMNS
+            )
         layer_bytes = local_num_tokens * layer_width * act_bytes
         if unified and max_num_seqs > 0:
             rec_dtype = layer.get_state_dtype()[1]

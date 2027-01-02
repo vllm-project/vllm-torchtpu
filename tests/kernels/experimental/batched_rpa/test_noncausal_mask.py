@@ -186,6 +186,39 @@ def test_noncausal_mask_drops_stale_tile_tail():
     assert not mask[:, :, 11:].any()
 
 
+def test_cache_only_mask_stops_at_the_cached_keys():
+    # Decode context parallelism's CACHE_ONLY pass: queries sit past the cache
+    # and no new token is fetched. (q_base, k_id, cached length): a tile wholly
+    # cached, and two whose cache ends inside the tile, before keys that every
+    # query's causal test would admit.
+    seqs = [(64, 32, 64), (107, 96, 107), (165, 160, 165)]
+    cfgs = _make_cfgs(True, attention_scope=configs.AttentionScope.CACHE_ONLY)
+    heads = cfgs.aligned_num_q_heads_per_kv_head
+    rows = BQ_SZ * heads
+    counts = [min(max(cached - k_id, 0), BKV_SZ) for _, k_id, cached in seqs]
+    masks = kernel.generate_mask(
+        (len(seqs), NUM_KV_HEADS, rows, BKV_SZ),
+        bq_start=0,
+        step_meta=kernel.ComputeMetadata(
+            causal_offset=[jnp.int32(k_id - q_base) for q_base, k_id, _ in seqs],
+            local_k_end=[jnp.int32(cached - k_id) for _, k_id, cached in seqs],
+        ),
+        stitch_meta=kernel.StitchMetadata(
+            bkv_sz_frm_cache=[jnp.int32(n) for n in counts],
+            bkv_sz_frm_new=[jnp.int32(0) for _ in counts],
+            new_kv_len_start=[jnp.int32(0) for _ in counts],
+        ),
+        cfgs=cfgs,
+    )
+    for (q_base, k_id, cached), mask in zip(seqs, masks):
+        q_pos = q_base + np.arange(rows)[:, None] // heads
+        k_pos = k_id + np.arange(BKV_SZ)[None, :]
+        want = (k_pos < cached) & (q_pos >= k_pos)
+        np.testing.assert_array_equal(
+            np.asarray(mask), np.broadcast_to(want, (NUM_KV_HEADS, rows, BKV_SZ))
+        )
+
+
 @pytest.mark.parametrize(
     "q_offset,q_idx,q_sz_task,num_k",
     [
