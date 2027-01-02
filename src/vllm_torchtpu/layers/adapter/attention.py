@@ -354,10 +354,12 @@ def _batched_rpa_kernel_pages(
 def _block_size_not_rounded_to_the_page(vllm_config: VllmConfig) -> int | None:
     """The KV cache block, in tokens, that this engine keeps whatever page
     ``tpu_kv_transfer`` pins, or None when the platform makes its block follow
-    the page. ``update_block_size_for_backend`` raises a kept block only to
-    ``get_tpu_min_page_size``. Only an engine on the unified KV pool applies
-    the page (``_kv_transfer_page_unused_reason``), so this is asked only of
-    such an engine, or of a config without a model."""
+    the page. Only an engine on the unified KV pool applies the page
+    (``_kv_transfer_page_unused_reason``), so this is asked only of such an
+    engine, or of a config without a model. On that pool the platform keeps
+    a --block-size as it is (``update_tpu_block_size_and_slot_config``), and
+    a block below ``get_tpu_min_page_size`` fails there at startup whatever
+    the page, so the kept block is the --block-size itself."""
     model_config = vllm_config.model_config
     cache_config = vllm_config.cache_config
     # vLLM's CacheConfig sets a block when it is built (its default when
@@ -368,7 +370,7 @@ def _block_size_not_rounded_to_the_page(vllm_config: VllmConfig) -> int | None:
     # --block-size vLLM prefers a block the backend supports.
     if model_config.is_hybrid or not cache_config.user_specified_block_size:
         return None
-    return max(cache_config.block_size, get_tpu_min_page_size(vllm_config))
+    return cache_config.block_size
 
 
 def _raiden_pd_producer(transfer: KVTransferConfig | None) -> bool:

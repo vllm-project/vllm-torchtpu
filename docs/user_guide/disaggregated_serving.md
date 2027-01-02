@@ -144,9 +144,9 @@ that keep their GDN or KDA state in it, such as Qwen3.5 and Qwen3-Next);
 any other engine logs a warning and keeps vLLM's page. Per-layer KV caches are
 paged by the block itself, and only the unified pool splits a block into
 kernel pages. An engine that applies it refuses at startup a
-page outside its list, a page that does not divide the `--block-size`
-(raised to the minimum page) of a model that is not hybrid (the platform
-rounds a hybrid model's block up to the page), any page on a block-major KV
+page outside its list, a page that does not divide the `--block-size` of a
+model that is not hybrid (the platform rounds a hybrid model's block up to
+the page), any page on a block-major KV
 cache layout (`BLHNC`) and,
 with prefill context parallelism, a page that
 `--cp-kv-cache-interleave-size` does not divide; an engine with prefill
