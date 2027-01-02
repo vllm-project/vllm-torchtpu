@@ -44,7 +44,7 @@ from vllm_torchtpu.models.qwen3_5.experimental.kernels.tp4_all_reduce import (
 from vllm_torchtpu.runner.model_adapters import ModelHooks
 
 if TYPE_CHECKING:
-    from vllm.config import ParallelConfig, VllmConfig
+    from vllm.config import VllmConfig
 
 logger = init_logger(__name__)
 
@@ -81,19 +81,23 @@ def _tp_group_placement(dp_size: int, tp_size: int):
     return [place[d * tp_size : (d + 1) * tp_size] for d in range(dp_size)]
 
 
-def _layout_reason(parallel_config: "ParallelConfig") -> str | None:
-    """Why this rank's DP x TP layout does not take the kernel, or None."""
+def _layout_reason(vllm_config: "VllmConfig") -> str | None:
+    """Why this rank's DP x TP layout, or the model it serves, does not take
+    the kernel, or None."""
     import torch.distributed as dist
     from vllm.distributed.parallel_state import get_dp_group, get_tp_group
 
     from vllm_torchtpu import utils
+    from vllm_torchtpu.distributed import ep_mesh
     from vllm_torchtpu.distributed.mesh_utils import get_pipeline_stage
 
+    parallel_config = vllm_config.parallel_config
     dp, tp = get_dp_group(), get_tp_group()
     dp_size, tp_size = int(dp.world_size), int(tp.world_size)
     rank, world = int(dist.get_rank()), int(dist.get_world_size())
     _, stages = get_pipeline_stage()
     dp_rank, tp_rank = int(dp.rank_in_group), int(tp.rank_in_group)
+    ep = ep_mesh.get_ep_group()
     expected = {
         "tp size": (tp_size, 4),
         "world": (world, dp_size * tp_size),
@@ -103,6 +107,17 @@ def _layout_reason(parallel_config: "ParallelConfig") -> str | None:
         "dp engines in lockstep": (
             dp_size == 1 or utils.dp_engines_in_lockstep(parallel_config),
             True,
+        ),
+        # The compile cache key records the op mesh's device placement with the
+        # EP group's (`ep_mesh.ep_mesh_order_reason`), at DP 1 too: vLLM
+        # builds that group over every rank for a MoE model.
+        "ep group over every rank": (0 if ep is None else int(ep.world_size), world),
+        # Multimodal inputs embed outside the compiled forward, around
+        # rank-local merges, where one DP engine may all-reduce without the
+        # others (`dp_vocab_parallel._ineligible_reason`).
+        "multimodal inputs at dp > 1": (
+            dp_size > 1 and bool(vllm_config.model_config.supports_multimodal_inputs),
+            False,
         ),
         "rank": (rank, dp_rank * tp_size + tp_rank),
         "tp group": (
@@ -227,7 +242,7 @@ class Tp4HierAllReduce:
         dp_size = int(get_dp_group().world_size)
         # Agreed in two rounds: the placement and the EP mesh order gather
         # device ids from every rank, so every rank checks both.
-        reason = agreed_refusal_reason(_layout_reason(vllm_config.parallel_config))
+        reason = agreed_refusal_reason(_layout_reason(vllm_config))
         if reason is None:
             placement, order = _placement_reason(dp_size), _mesh_order_reason()
             reason = agreed_refusal_reason(placement or order)
