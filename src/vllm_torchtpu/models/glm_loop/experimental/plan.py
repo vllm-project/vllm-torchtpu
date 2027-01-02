@@ -44,6 +44,9 @@ class GlmLoopPlan:
     share_gather_kv: bool
     use_slot_gkv: bool
     compact_swa128: bool
+    fused_decode_dual_bank: bool
+    dcp_window_split: bool
+    decode_gkv_max_tokens: int
     moe_exchange: str
     moe_exchange_target: str
     paired_moe_fold_shared_experts: bool
@@ -134,6 +137,9 @@ def resolve_glm_loop_plan(vllm_config: Any) -> GlmLoopPlan:
         share_gather_kv=bool(feats["share_gather_kv"]),
         use_slot_gkv=bool(feats["use_slot_gkv"]),
         compact_swa128=bool(feats["compact_swa128"]),
+        fused_decode_dual_bank=bool(feats["fused_decode_dual_bank"]),
+        dcp_window_split=bool(feats["dcp_window_split"]),
+        decode_gkv_max_tokens=int(feats["decode_gkv_max_tokens"]),
         moe_exchange=str(feats["moe_exchange"]),
         moe_exchange_target=str(feats["moe_exchange_target"]),
         paired_moe_fold_shared_experts=bool(feats["paired_moe_fold_shared_experts"]),

@@ -17,7 +17,7 @@
 Selects the decoder backbone once at ``__init__`` via the declarative
 ``models/glm_loop/experimental/`` model plan:
 * ``prefill-pp4-dp4`` -> ``GlmLoopPrefillPP4Model`` (Folded PP4xDP4/EP4)
-* ``decode-dcp2-dp16-mtp5`` -> temporary legacy Decode bridge (Phase 1)
+* ``decode-dcp2-dp16-mtp5`` -> ``GlmLoopDecodeDCPModel`` (TP2/DCP2xDP16/EP32)
 * ``baseline`` -> ``GlmLoopGenericModel`` (clean linear bring-up backbone)
 """
 
@@ -136,7 +136,6 @@ class GlmLoopForCausalLM(DeepseekV2ForCausalLM, SupportsKVCacheGrouping, Support
             ["hidden_states", "residual"], config.hidden_size
         )
         self._loaded_weights = None
-        self._is_pp1_decode = getattr(get_pp_group(), "world_size", 1) == 1
         self.set_moe_parameters()
 
     def forward(
@@ -194,11 +193,11 @@ class GlmLoopForCausalLM(DeepseekV2ForCausalLM, SupportsKVCacheGrouping, Support
             validate_glm_loop_loaded_weights(layout, loaded)
         # Keep PP4 prefill bf16 norm fusion untouched; PP1 decode precasts
         # RMSNorm weights to fp32 and prebuilds DCP MLA ops.
-        if getattr(self, "_is_pp1_decode", False):
+        if get_pp_group().world_size == 1:
             precast_rms_norm_weights_to_fp32(self)
-            kv_lora_rank = getattr(self.config, "kv_lora_rank", 512)
-            if kv_lora_rank is not None:
-                prebuild_dcp_mla_ops(int(kv_lora_rank))
+        kv_lora_rank = getattr(self.config, "kv_lora_rank", None)
+        if kv_lora_rank is not None:
+            prebuild_dcp_mla_ops(int(kv_lora_rank))
 
 
 class GlmLoopForConditionalGeneration(GlmLoopForCausalLM):

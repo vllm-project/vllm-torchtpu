@@ -76,6 +76,20 @@ def check_upstream_forward_signature(forward_fn: Callable | None = None) -> None
         )
 
 
+def _moe_exchange_is_monolithic(owner: Any) -> bool:
+    """Whether ``owner`` is armed with a monolithic ``moe_exchange_module``."""
+    exchange = getattr(owner, "_moe_exchange_module", None)
+    fn = getattr(exchange, "is_monolithic_exchange", None)
+    return bool(callable(fn) and fn(owner))
+
+
+def _moe_exchange_shared_supported(owner: Any) -> bool:
+    """Whether ``owner``'s monolithic ``moe_exchange_module`` fuses shared partials."""
+    exchange = getattr(owner, "_moe_exchange_module", None)
+    fn = getattr(exchange, "supports_shared_partial", None)
+    return bool(callable(fn) and fn(owner))
+
+
 # The switches of the fused kernels that pick a MoE layer's experts inside the
 # kernel instead of in `route()` (`VllmMoERunner.picks_experts_in_route`).
 FUSED_ROUTING_KERNEL_SWITCHES = (
@@ -181,10 +195,12 @@ class VllmMoERunner(MoERunner):
         # Not super()._fused_output_is_reduced: under torch.compile dynamo
         # reads that as truthy, and the routed output then skips its TP
         # all-reduce.
-        # A layer armed by moe_tp_decode reduces shared + routed in its op.
-        if moe_tp_decode_supported(self._quant_method) and not getattr(
-            self.moe_config, "skip_final_all_reduce", False
-        ):
+        # A layer armed by moe_tp_decode or a monolithic moe_exchange_module
+        # reduces shared + routed in its op.
+        owner = self._quant_method
+        if (
+            moe_tp_decode_supported(owner) or _moe_exchange_is_monolithic(owner)
+        ) and not getattr(self.moe_config, "skip_final_all_reduce", False):
             return True
         if not (envs.USE_MOE_FUSED_EP_KERNEL or envs.TPU_USE_ROUTING_MOE) or getattr(
             self.moe_config, "skip_final_all_reduce", False
@@ -194,7 +210,6 @@ class VllmMoERunner(MoERunner):
         # model whose layers do not all qualify must not have one armed layer
         # answer for the rest. routing_moe, too, returns this rank's tokens
         # combined over all experts.
-        owner = self._quant_method
         return (
             fused_moe_ep_supported(owner)
             or adaptive_fused_moe_supported(owner)
@@ -213,14 +228,17 @@ class VllmMoERunner(MoERunner):
             fused_moe_ep_supported(quant_method)
             or adaptive_fused_moe_supported(quant_method)
             or moe_tp_decode_supported(quant_method)
+            or _moe_exchange_is_monolithic(quant_method)
         )
 
     def _can_fuse_shared_with_ep(self, hidden_states: torch.Tensor) -> bool:
         """Whether the unreduced TP shared-expert partial can be reduced and
         combined inside the armed fused-EP MoE op (eliminating a separate TP
         all-reduce and post-add)."""
-        qm = self._quant_method
-        if not fused_moe_ep_shared_supported(qm):
+        qm = getattr(self, "_quant_method", None)
+        if qm is None or not (
+            fused_moe_ep_shared_supported(qm) or _moe_exchange_shared_supported(qm)
+        ):
             return False
         if getattr(qm, "_use_adaptive_fused_moe", False):
             return False
@@ -299,18 +317,28 @@ class VllmMoERunner(MoERunner):
                 if self.gate is not None:
                     router_logits, _ = self.gate(hidden_states)
                 router_logits = self.router.prepare_monolithic_logits(router_logits)
-                out = fused_moe_ep(
-                    self._quant_method,
-                    hidden_states,
-                    layer.w13_weight,
-                    layer.w2_weight,
-                    layer.w13_weight_scale_inv,
-                    layer.w2_weight_scale_inv,
-                    router_logits,
-                    score_bias_operand(layer),
-                    is_sequence_parallel=False,
-                    shared_partial=shared_partial,
-                )
+                if _moe_exchange_shared_supported(self._quant_method):
+                    out = self._quant_method._moe_exchange_module.forward_monolithic(
+                        self._quant_method,
+                        layer,
+                        hidden_states,
+                        router_logits,
+                        is_sequence_parallel=False,
+                        shared_partial=shared_partial,
+                    )
+                else:
+                    out = fused_moe_ep(
+                        self._quant_method,
+                        hidden_states,
+                        layer.w13_weight,
+                        layer.w2_weight,
+                        layer.w13_weight_scale_inv,
+                        layer.w2_weight_scale_inv,
+                        router_logits,
+                        score_bias_operand(layer),
+                        is_sequence_parallel=False,
+                        shared_partial=shared_partial,
+                    )
                 return self._maybe_add_zero_expert_output(out)
             return super().forward(*args, **kwargs)
         hidden_states = args[0] if args else kwargs["hidden_states"]
@@ -344,7 +372,11 @@ class VllmMoERunner(MoERunner):
         if self.moe_config.pcp_size <= 1:
             return False
         owner = self._quant_method
-        return fused_moe_ep_supported(owner) or adaptive_fused_moe_supported(owner)
+        return (
+            fused_moe_ep_supported(owner)
+            or adaptive_fused_moe_supported(owner)
+            or _moe_exchange_is_monolithic(owner)
+        )
 
     def _maybe_dispatch(self, hidden_states, router_logits):
         if self._fused_ep_owns_pcp_collectives():

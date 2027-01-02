@@ -1170,7 +1170,9 @@ def test_glm_loop_later_cycle_decoder_layer_and_mla_forward(
     torch.testing.assert_close(mla_out, x * 3.0)
 
 
-def test_glm_loop_remap_checkpoint_weights_and_gate_check() -> None:
+def test_glm_loop_remap_checkpoint_weights_and_gate_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Verify weights.py remapping and GlmLoopForCausalLM gate validation."""
     cfg = glm_cfg.GlmLoopTextConfig(
         num_hidden_layers=78,
@@ -1196,8 +1198,14 @@ def test_glm_loop_remap_checkpoint_weights_and_gate_check() -> None:
         "model.loop_damp_gates.0.weight",
     ]
 
+    monkeypatch.setattr(
+        glm_model, "get_pp_group", lambda: SimpleNamespace(world_size=1)
+    )
+    monkeypatch.setattr(glm_model, "prebuild_dcp_mla_ops", lambda _rank: None)
+
     stub = object.__new__(glm_model.GlmLoopForCausalLM)
     nn.Module.__init__(stub)
+    stub.config = cfg
     stub.model = SimpleNamespace(loop_layout=layout)
     stub._loaded_weights = {"model.loop_damp_gates.0.weight"}
     with pytest.raises(RuntimeError, match="missing damp gates"):

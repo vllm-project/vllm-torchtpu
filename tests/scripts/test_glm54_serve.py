@@ -217,14 +217,19 @@ def test_dry_run(
         assert len(flags) == len(set(flags))
         assert "--enforce-eager" not in argv
         assert "--additional-config" in flags
+        expected_profile = (
+            "prefill-pp4-dp4" if mode in ("pp4", "prefill") else "decode-dcp2-dp16-mtp5"
+        )
         if mode == "mtp5":
             assert json.loads(argv[argv.index("--additional-config") + 1]) == {
                 "tpu_rope_in_graph": True,
+                "model_plan": {"profile": expected_profile},
                 "helper_compile_cache": True,
             }
         else:
             assert json.loads(argv[argv.index("--additional-config") + 1]) == {
-                "tpu_rope_in_graph": True
+                "tpu_rope_in_graph": True,
+                "model_plan": {"profile": expected_profile},
             }
         assert {
             "--served-model-name=glm54",
@@ -295,7 +300,6 @@ def test_dry_run(
             assert env["MOE_FUSED_EP_KERNEL_MIN_TOKENS"] == "0"
             assert env["TPU_GLM52_SGL_MOE_DECODE"] == "1"
             assert env["TPU_GLM_DENSE_INDEXER_DECODE_SELECTOR"] == "fused"
-            assert env["TPU_GLM_LOOP_LOCAL_HEAD_SWA"] == "0"
             for key in (
                 "TPU_PRECOMPILE_BIGGEST_FIRST",
                 "TPU_PARALLEL_PRECOMPILE",
@@ -339,7 +343,6 @@ def test_dummy_text_model_exec(model: Path, monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setenv("TPU_GLM_DENSE_INDEXER_DECODE_SELECTOR", "auto")
     monkeypatch.setenv("TPU_DCP_WEIGHT_IN_OUT_DTYPE", "0")
     monkeypatch.setenv("TPU_DCP_LSE_MERGE_A2A", "0")
-    monkeypatch.setenv("TPU_GLM_LOOP_LOCAL_HEAD_SWA", "1")
     args = _argv(model, "decode") + [
         "--load-format=dummy",
         "--gpu-memory-utilization=0.75",
@@ -360,7 +363,6 @@ def test_dummy_text_model_exec(model: Path, monkeypatch: pytest.MonkeyPatch) -> 
     assert env["TPU_GLM_DENSE_INDEXER_DECODE_SELECTOR"] == "auto"
     assert env["TPU_DCP_WEIGHT_IN_OUT_DTYPE"] == "0"
     assert env["TPU_DCP_LSE_MERGE_A2A"] == "0"
-    assert env["TPU_GLM_LOOP_LOCAL_HEAD_SWA"] == "1"
     root = Path(serve.__file__).resolve().parents[2]
     assert env["PYTHONPATH"].split(os.pathsep)[:2] == [str(root / "src"), str(root)]
 

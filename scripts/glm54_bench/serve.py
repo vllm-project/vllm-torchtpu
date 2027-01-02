@@ -71,7 +71,6 @@ def launch_env(mode: str | None, *, multihost: bool = False) -> dict[str, str]:
             TPU_GLM_DENSE_INDEXER_DECODE_SELECTOR="fused",
             TPU_DCP_WEIGHT_IN_OUT_DTYPE="1",
             TPU_DCP_LSE_MERGE_A2A="1",
-            TPU_GLM_LOOP_LOCAL_HEAD_SWA="0",
         )
     for key, default in env.items():
         env[key] = os.environ.get(key) or default
@@ -236,16 +235,23 @@ def serve_args(
     if hosts == 1:
         args.extend(["--host=127.0.0.1", "--port=8000", "--api-server-count=1"])
     if prefill:
+        prefill_additional_config: dict[str, object] = {
+            "tpu_rope_in_graph": True,
+            "model_plan": {"profile": "prefill-pp4-dp4"},
+        }
         args.extend(
             [
                 "--no-async-scheduling",
                 "--enable-chunked-prefill",
                 "--additional-config",
-                json.dumps({"tpu_rope_in_graph": True}, separators=(",", ":")),
+                json.dumps(prefill_additional_config, separators=(",", ":")),
             ]
         )
     else:
-        additional_config: dict[str, object] = {"tpu_rope_in_graph": True}
+        additional_config: dict[str, object] = {
+            "tpu_rope_in_graph": True,
+            "model_plan": {"profile": "decode-dcp2-dp16-mtp5"},
+        }
         if hosts == 1:
             additional_config["helper_compile_cache"] = True
         args.extend(

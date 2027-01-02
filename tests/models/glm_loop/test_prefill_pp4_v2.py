@@ -18,7 +18,7 @@ PipelinePhaseDriver, and FP8 SharedFeatures.moe_exchange_module."""
 from __future__ import annotations
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
@@ -98,7 +98,16 @@ def test_plan_auto_selection_overrides_and_shared_features() -> None:
     decode_cfg = _vllm_cfg(pp=1, dp=4, dcp=2, spec=SimpleNamespace(method="mtp"))
     p_dec = glm_plan.resolve_glm_loop_plan(decode_cfg)
     assert p_dec.profile == "decode-dcp2-dp16-mtp5"
-    assert shared_features(decode_cfg) == {}
+    assert p_dec.share_gather_kv is True
+    assert p_dec.use_slot_gkv is False
+    assert p_dec.fused_decode_dual_bank is True
+    assert p_dec.dcp_window_split is True
+    assert p_dec.moe_exchange == "decode_ep32"
+    assert shared_features(decode_cfg) == {
+        "moe_exchange_module": (
+            "vllm_torchtpu.models.glm_loop.experimental.parallel.moe_exchange"
+        )
+    }
 
     base_cfg = _vllm_cfg(pp=1, dp=1, dcp=1)
     assert glm_plan.resolve_glm_loop_plan(base_cfg).profile == "baseline"
@@ -115,6 +124,11 @@ def test_plan_auto_selection_overrides_and_shared_features() -> None:
         )
         model_features.reset()
         model_features.configure(decode_cfg)
+        assert model_features.current().moe_exchange_module.endswith(
+            "glm_loop.experimental.parallel.moe_exchange"
+        )
+        model_features.reset()
+        model_features.configure(base_cfg)
         assert model_features.current().moe_exchange_module == ""
     finally:
         model_features.reset()
@@ -634,6 +648,93 @@ def test_fp8_moe_exchange_module_seam_dispatch() -> None:
         torch.zeros((4, 4), dtype=torch.float32),
     )
     assert out is expected
+
+    # Monolithic exchange path (Decode EP32): preempts FUSED_MOE_EP_OP_ATTR and
+    # never invokes prepare_router_logits or paired forward.
+    from vllm_torchtpu.layers.adapter import fused_moe_ep, routing_moe
+
+    monolithic_sentinel = torch.ones((4, 8), dtype=torch.bfloat16)
+    mono_calls: list[bool] = []
+
+    class _FakeMonolithicExchange:
+        @staticmethod
+        def offer_fp8(layer, method, *, activation):
+            return True
+
+        @staticmethod
+        def prebuild(layer, method, *, activation, scaled=True):
+            return None
+
+        @staticmethod
+        def is_monolithic_exchange(_method) -> bool:
+            return True
+
+        @staticmethod
+        def prepare_router_logits(*_a, **_kw):
+            raise AssertionError("prepare_router_logits must not run for monolithic")
+
+        @staticmethod
+        def forward(*_a, **_kw):
+            raise AssertionError("paired forward must not run for monolithic")
+
+        @staticmethod
+        def forward_monolithic(
+            _method,
+            _layer,
+            _x,
+            _logits,
+            *,
+            is_sequence_parallel: bool = False,
+            shared_partial=None,
+        ):
+            mono_calls.append(is_sequence_parallel)
+            return monolithic_sentinel
+
+    mono_method = object.__new__(VllmFp8MoEMethodTPU)
+    mono_method._use_adaptive_fused_moe = False
+    mono_method._tpu_activation_str = "silu"
+    mono_method._tpu_topk_weights_float32 = False
+    mono_method._moe_exchange_module = _FakeMonolithicExchange
+    setattr(mono_method, fused_moe_ep.FUSED_MOE_EP_OP_ATTR, object())
+    layer.moe_config.is_sequence_parallel = False
+
+    out_mono = VllmFp8MoEMethodTPU.apply_monolithic(
+        mono_method,
+        layer,
+        torch.zeros((4, 8), dtype=torch.bfloat16),
+        torch.zeros((4, 4), dtype=torch.float32),
+    )
+    assert out_mono is monolithic_sentinel
+    assert mono_calls == [False]
+
+    # Tail of process_weights_after_loading must skip generic fused-EP and
+    # routing-MoE prebuilds and leave both attrs None once a monolithic
+    # exchange is armed.
+    load_method = object.__new__(VllmFp8MoEMethodTPU)
+    load_method._tpu_topk_weights_float32 = False
+    load_method._moe_exchange_module = None
+    with (
+        patch.object(
+            load_method,
+            "_offer_moe_exchange",
+            side_effect=lambda *_a, **_kw: setattr(
+                load_method, "_moe_exchange_module", _FakeMonolithicExchange
+            ),
+        ),
+        patch.object(
+            fused_moe_ep,
+            "prebuild_fused_moe_ep",
+            side_effect=AssertionError("prebuild_fused_moe_ep must not run"),
+        ),
+        patch.object(
+            routing_moe,
+            "prebuild_routing_moe",
+            side_effect=AssertionError("prebuild_routing_moe must not run"),
+        ),
+    ):
+        load_method._prebuild_ep_and_exchange_ops(layer, "silu")
+    assert getattr(load_method, fused_moe_ep.FUSED_MOE_EP_OP_ATTR) is None
+    assert getattr(load_method, routing_moe.ROUTING_MOE_OP_ATTR) is None
     assert calls == ["prepare_logits", "forward:silu"]
 
 

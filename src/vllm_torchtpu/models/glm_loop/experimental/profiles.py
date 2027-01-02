@@ -33,8 +33,8 @@ PROFILES: dict[str, dict[str, tuple[str, ...]]] = {
         "moe_exchange": ("paired_ep4",),
     },
     "decode-dcp2-dp16-mtp5": {
-        "backbone": ("decode_legacy", "generic"),
-        "gkv_sharing": ("off",),
-        "moe_exchange": ("off",),
+        "backbone": ("decode_dcp", "generic"),
+        "gkv_sharing": ("ephemeral",),
+        "moe_exchange": ("decode_ep32",),
     },
 }

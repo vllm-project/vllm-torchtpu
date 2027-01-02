@@ -31,8 +31,8 @@ from vllm_torchtpu.layers.adapter.cp_mla_attention import (
     merge_attn_lse_pair,
     merge_rank0_window_lse,
 )
-from vllm_torchtpu.models.vllm.glm_loop.kv_config import GlmLoopKVCacheOptions
-from vllm_torchtpu.models.vllm.glm_loop.layout import (
+from vllm_torchtpu.models.glm_loop.kv_config import GlmLoopKVCacheOptions
+from vllm_torchtpu.models.glm_loop.layout import (
     check_glm_loop_gate_weights,
     compute_glm_loop_damp_beta,
     expand_glm_loop_config,
@@ -124,7 +124,7 @@ def test_glm54_cropped_slot_buffers_and_aliases(
 ) -> None:
     """Check actual Top-K storage and Cycle 1 source links without allocating MoE."""
     from scripts.glm54_bench.prepare import build_config
-    from vllm_torchtpu.models.vllm.glm_loop import model
+    from vllm_torchtpu.models.glm_loop import layers as glm_layers
 
     cfg = SimpleNamespace(**build_config())
     layout = expand_glm_loop_config(cfg)
@@ -141,10 +141,10 @@ def test_glm54_cropped_slot_buffers_and_aliases(
         )
 
     # Keep the real later-cycle decoder so it binds the source modules itself.
-    monkeypatch.setattr(model, "DeepseekV2DecoderLayer", make_source)
-    monkeypatch.setattr(model, "DeepseekV2MLAAttention", SimpleNamespace)
-    monkeypatch.setattr(model, "GlmLoopLaterCycleMLAAttention", SimpleNamespace)
-    builder = model._GlmLoopSlotBuilder(sentinel.vllm_config, cfg, layout, shared)
+    monkeypatch.setattr(glm_layers, "DeepseekV2DecoderLayer", make_source)
+    monkeypatch.setattr(glm_layers, "DeepseekV2MLAAttention", SimpleNamespace)
+    monkeypatch.setattr(glm_layers, "GlmLoopLaterCycleMLAAttention", SimpleNamespace)
+    builder = glm_layers.GlmLoopSlotBuilder(sentinel.vllm_config, cfg, layout, shared)
     layers = [builder.build(f"model.layers.{i}") for i in range(cfg.num_hidden_layers)]
     assert len(layers) == 18
     buffers = [layer.self_attn.topk_indices_buffer for layer in layers]
@@ -606,7 +606,7 @@ def test_glm_loop_control_plane_hooks_are_picklable(
 
 
 def test_glm_loop_compile_prefix_is_set_for_persistent_cache() -> None:
-    """GlmLoopModel and GlmLoopMTP set deterministic self.prefix for compile cache."""
+    """GLM-Loop backbones and GlmLoopMTP set deterministic self.prefix for cache."""
     import ast
     from pathlib import Path
 
@@ -615,35 +615,38 @@ def test_glm_loop_compile_prefix_is_set_for_persistent_cache() -> None:
         / "src"
         / "vllm_torchtpu"
         / "models"
-        / "vllm"
         / "glm_loop"
     )
-    model_src = (root / "model.py").read_text()
-    mtp_src = (root / "mtp.py").read_text()
-
-    model_tree = ast.parse(model_src)
-    model_cls = next(
-        n
-        for n in ast.walk(model_tree)
-        if isinstance(n, ast.ClassDef) and n.name == "GlmLoopModel"
-    )
-    model_init = next(
-        n
-        for n in model_cls.body
-        if isinstance(n, ast.FunctionDef) and n.name == "__init__"
-    )
-    model_assigns_prefix = any(
-        isinstance(n, ast.Assign)
-        and any(
-            isinstance(t, ast.Attribute)
-            and isinstance(t.value, ast.Name)
-            and t.value.id == "self"
-            and t.attr == "prefix"
-            for t in n.targets
+    for rel, cls_name in (
+        ("modeling_generic.py", "GlmLoopModel"),
+        ("experimental/modeling_prefill_pp4.py", "GlmLoopPrefillPP4Model"),
+        ("experimental/modeling_decode_dcp.py", "GlmLoopDecodeDCPModel"),
+    ):
+        tree = ast.parse((root / rel).read_text())
+        cls = next(
+            n
+            for n in ast.walk(tree)
+            if isinstance(n, ast.ClassDef) and n.name == cls_name
         )
-        for n in ast.walk(model_init)
-    )
-    assert model_assigns_prefix, "GlmLoopModel.__init__ must set self.prefix"
+        init = next(
+            n
+            for n in cls.body
+            if isinstance(n, ast.FunctionDef) and n.name == "__init__"
+        )
+        assigns_prefix = any(
+            isinstance(n, ast.Assign)
+            and any(
+                isinstance(t, ast.Attribute)
+                and isinstance(t.value, ast.Name)
+                and t.value.id == "self"
+                and t.attr == "prefix"
+                for t in n.targets
+            )
+            for n in ast.walk(init)
+        )
+        assert assigns_prefix, f"{cls_name}.__init__ must set self.prefix"
+
+    mtp_src = (root / "mtp.py").read_text()
 
     mtp_tree = ast.parse(mtp_src)
     mtp_cls = next(
@@ -701,9 +704,10 @@ def test_glm_loop_post_load_precasts_rms_norm_only_for_pp1_and_mtp(monkeypatch):
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.model_executor.layers.layernorm import RMSNorm
 
-    from vllm_torchtpu.models.vllm.glm_loop import model as glm_model_mod
-    from vllm_torchtpu.models.vllm.glm_loop.model import GlmLoopForCausalLM
-    from vllm_torchtpu.models.vllm.glm_loop.mtp import GlmLoopMTP
+    from vllm_torchtpu.models.glm_loop import model as glm_model_mod
+    from vllm_torchtpu.models.glm_loop import mtp as glm_mtp_mod
+    from vllm_torchtpu.models.glm_loop.model import GlmLoopForCausalLM
+    from vllm_torchtpu.models.glm_loop.mtp import GlmLoopMTP
     from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 
     TpuPlatform.import_ir_kernels()
@@ -711,6 +715,9 @@ def test_glm_loop_post_load_precasts_rms_norm_only_for_pp1_and_mtp(monkeypatch):
     prebuild_calls: list[int] = []
     monkeypatch.setattr(
         glm_model_mod, "prebuild_dcp_mla_ops", lambda r: prebuild_calls.append(r)
+    )
+    monkeypatch.setattr(
+        glm_mtp_mod, "prebuild_dcp_mla_ops", lambda r: prebuild_calls.append(r)
     )
 
     def _make_target():
@@ -721,7 +728,7 @@ def test_glm_loop_post_load_precasts_rms_norm_only_for_pp1_and_mtp(monkeypatch):
         norm.weight.data = norm.weight.data.to(torch.bfloat16)
         obj.norm = norm
         obj.config = SimpleNamespace(kv_lora_rank=512)
-        obj._loaded_weight_names = None
+        obj._loaded_weights = None
         return obj
 
     with priority.set_priority():

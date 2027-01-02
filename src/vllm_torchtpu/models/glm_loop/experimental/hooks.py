@@ -69,9 +69,13 @@ def register_runtime() -> None:
         paths=(
             "vllm_torchtpu/models/glm_loop/experimental/ops/gkv_slots.py",
             "vllm_torchtpu/models/glm_loop/experimental/ops/swa_compact.py",
+            "vllm_torchtpu/models/glm_loop/experimental/ops/dual_bank_decode.py",
             "vllm_torchtpu/models/glm_loop/experimental/ops/paired_moe.py",
             "vllm_torchtpu/models/glm_loop/experimental/adapter/paired_moe_ops.py",
+            "vllm_torchtpu/models/glm_loop/experimental/adapter/decode_ep32_moe_ops.py",
             "vllm_torchtpu/models/glm_loop/experimental/adapter/prefill_pp4_mla.py",
+            "vllm_torchtpu/models/glm_loop/experimental/adapter/decode_dcp_mla.py",
+            "vllm_torchtpu/models/glm_loop/experimental/parallel/dcp_decode.py",
             "vllm_torchtpu/models/glm_loop/experimental/parallel/moe_exchange.py",
         ),
         env_factors=plan.compile_key_factors,

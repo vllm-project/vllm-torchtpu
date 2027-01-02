@@ -72,6 +72,21 @@ class GkvSlotHandle:
         )
 
 
+@dataclass(frozen=True)
+class EphemeralGkv:
+    """In-graph SSA gathered KV handed from a Cycle-0 layer to its Cycle-1 twin.
+
+    For ``dcp_size > 1``, ``nope`` and ``rope`` are single rank-local tensors
+    (``[T, topk, 128]`` and ``[T, topk // 4, 128]``). For ``dcp_size == 1``,
+    ``nope`` and ``rope`` are 8-slot tuples packed for zero-copy chunk alignment
+    (``[T, topk // 8, 128]`` and ``[T, topk // 32, 128]``).
+    """
+
+    nope: torch.Tensor | tuple[torch.Tensor, ...]
+    rope: torch.Tensor | tuple[torch.Tensor, ...]
+    kv_lens: torch.Tensor
+
+
 def empty_cache_probe_output(
     layer: Any,
     q_nope: torch.Tensor,

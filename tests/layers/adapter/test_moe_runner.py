@@ -358,3 +358,65 @@ def test_can_fuse_shared_with_ep_admits_ep_mode_and_rejects_gated_shared():
         # Reject when down_proj already reduces its own output.
         mlp.down_proj.reduce_results = True
         assert runner._can_fuse_shared_with_ep(x) is False
+        mlp.down_proj.reduce_results = False
+
+    # Monolithic MoE exchange path (e.g. GLM-Loop Decode EP32): FUSED_MOE_EP_OP_ATTR
+    # is None on the quant method; runner dispatches to exchange.forward_monolithic
+    # with shared_partial and never calls generic fused_moe_ep.
+    ex_calls: list[dict] = []
+
+    class _FakeMonolithicExchange:
+        @staticmethod
+        def is_monolithic_exchange(_qm) -> bool:
+            return True
+
+        @staticmethod
+        def supports_shared_partial(_qm) -> bool:
+            return True
+
+        @staticmethod
+        def forward_monolithic(
+            method,
+            layer,
+            hidden_states,
+            router_logits,
+            *,
+            is_sequence_parallel: bool = False,
+            shared_partial=None,
+        ):
+            ex_calls.append(
+                {
+                    "method": method,
+                    "layer": layer,
+                    "is_sequence_parallel": is_sequence_parallel,
+                    "shared_partial": shared_partial,
+                }
+            )
+            return 5.0 * 2.5 + shared_partial
+
+    setattr(quant_method, FUSED_MOE_EP_OP_ATTR, None)
+    quant_method._moe_exchange_module = _FakeMonolithicExchange
+    runner.routed_experts.moe_config = runner.moe_config
+    with (
+        patch.object(envs, "USE_MOE_FUSED_EP_KERNEL", True),
+        patch(
+            "vllm_torchtpu.layers.adapter.custom_ops.moe_runner."
+            "fused_moe_ep_shared_supported",
+            return_value=False,
+        ),
+        patch(
+            "vllm_torchtpu.layers.adapter.custom_ops.moe_runner.fused_moe_ep",
+            side_effect=AssertionError("generic fused_moe_ep must not be called"),
+        ),
+    ):
+        assert runner._can_fuse_shared_with_ep(x) is True
+        assert runner._fused_output_is_reduced is True
+        assert runner.picks_experts_in_route is False
+        runner.moe_config.pcp_size = 2
+        assert runner._fused_ep_owns_pcp_collectives() is True
+        runner.moe_config.pcp_size = 1
+        out_ex = runner.forward(x, logits)
+        torch.testing.assert_close(out_ex, 5.0 * 2.5 + x * 3.0)
+        assert len(ex_calls) == 1
+        assert ex_calls[0]["method"] is quant_method
+        torch.testing.assert_close(ex_calls[0]["shared_partial"], x * 3.0)
