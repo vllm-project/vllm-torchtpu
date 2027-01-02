@@ -38,6 +38,9 @@ from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_attention_o
     VllmDeepseekSparseSWABackend,
     VllmDeepseekV4SWACache,
 )
+from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_compressor import (
+    VllmDeepseekCompressor,
+)
 from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_indexer import (
     VllmDeepseekV4Indexer,
 )
@@ -93,6 +96,53 @@ def test_weight_loader_drops_mtp_after_mapping_and_keeps_plain_weights():
     torch.testing.assert_close(model.model.mtp_adapter.weight, adapter)
     with pytest.raises(ValueError, match="not_in_model"):
         model.load_weights([("not_in_model.weight", head)])
+
+
+def _make_stub_compressor(
+    in_features: int = 8, out_features: int = 12
+) -> VllmDeepseekCompressor:
+    compressor = VllmDeepseekCompressor.__new__(VllmDeepseekCompressor)
+    nn.Module.__init__(compressor)
+    compressor._wkv_wgate_transposed = False
+    compressor.fused_wkv_wgate = nn.Linear(in_features, out_features, bias=False)
+    with torch.no_grad():
+        compressor.fused_wkv_wgate.weight.copy_(
+            torch.arange(
+                out_features * in_features, dtype=torch.float32
+            ).reshape(out_features, in_features)
+        )
+    return compressor
+
+
+def test_process_weights_after_loading_transposes_compressor_once():
+    """Dummy-load path transposes compressor weights once and stays idempotent."""
+    model = DeepseekV4ForCausalLM.__new__(DeepseekV4ForCausalLM)
+    nn.Module.__init__(model)
+    model.model = nn.Module()
+    model.model.layers = nn.ModuleList(
+        [_make_stub_compressor(8, 12), _make_stub_compressor(8, 16)]
+    )
+    originals = [
+        layer.fused_wkv_wgate.weight.detach().clone() for layer in model.model.layers
+    ]
+
+    # Simulates load_format="dummy": load_weights() is skipped, only
+    # process_weights_after_loading() runs before warmup.
+    model.process_weights_after_loading(torch.bfloat16)
+
+    for layer, orig in zip(model.model.layers, originals):
+        assert layer._wkv_wgate_transposed is True
+        assert layer.fused_wkv_wgate.weight.shape == (orig.shape[1], orig.shape[0])
+        assert not layer.fused_wkv_wgate.weight.requires_grad
+        torch.testing.assert_close(layer.fused_wkv_wgate.weight, orig.t())
+
+    # Normal-load path calls load_weights() (which transposes) and then
+    # process_weights_after_loading(); calling again must not double-transpose.
+    model.process_weights_after_loading(torch.bfloat16)
+    for layer, orig in zip(model.model.layers, originals):
+        assert layer._wkv_wgate_transposed is True
+        assert layer.fused_wkv_wgate.weight.shape == (orig.shape[1], orig.shape[0])
+        torch.testing.assert_close(layer.fused_wkv_wgate.weight, orig.t())
 
 
 # --------------------------------------------------------------------------
