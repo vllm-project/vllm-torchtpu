@@ -953,10 +953,14 @@ def test_fp8_experts_real_load_is_eager(
 
 @pytest.mark.parametrize("make_config, expected_eager_dtype", _FP8_EXPERTS_CONFIGS)
 def test_fp8_experts_load_eagerly_with_expert_placement(
-    make_fp8_experts, monkeypatch, make_config, expected_eager_dtype
+    make_fp8_experts, monkeypatch, tmp_path, make_config, expected_eager_dtype
 ):
     """TPU_EXPERT_PLACEMENT needs the whole checkpoint before any processing."""
-    monkeypatch.setenv("TPU_EXPERT_PLACEMENT", "placement.json")
+    # The experts read the table when they are built (copy slots); this one
+    # places no layer.
+    table = tmp_path / "placement.json"
+    table.write_text('{"experts": 8, "shards": 1, "layers": {}}')
+    monkeypatch.setenv("TPU_EXPERT_PLACEMENT", str(table))
     layer = make_fp8_experts(
         make_config(),
         256,

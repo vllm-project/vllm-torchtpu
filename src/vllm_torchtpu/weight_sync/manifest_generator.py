@@ -68,7 +68,9 @@ _MERGED_COL_CLASSES = frozenset({"MergedColumnParallelLinear"})
 _QKV_CLASSES = frozenset({"QKVParallelLinear"})
 _GDN_INTERLEAVED_CLASSES = frozenset({"GdnInterleavedColumnParallelLinear"})
 _GDN_SEG_CLASSES = frozenset({"GdnColumnParallelLinear"})
-_ROUTED_EXPERTS_CLASSES = frozenset({"RoutedExperts"})
+# VllmRoutedExperts: the out-of-tree RoutedExperts that sizes copy slots
+# (layers/adapter/custom_ops/routed_experts.py).
+_ROUTED_EXPERTS_CLASSES = frozenset({"RoutedExperts", "VllmRoutedExperts"})
 _NORM_CLASSES = frozenset(
     {
         "RMSNorm",

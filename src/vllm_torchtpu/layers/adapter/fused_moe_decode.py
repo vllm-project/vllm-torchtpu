@@ -75,6 +75,7 @@ from vllm_torchtpu.kernels.experimental.fused_moe_decode import (
 from vllm_torchtpu.kernels.experimental.fused_moe_decode import (
     fused_moe_decode as _kernel_body,
 )
+from vllm_torchtpu.layers.adapter import expert_placement
 from vllm_torchtpu.layers.adapter.linear_common import (
     KEEP_VLLM_LAYOUT_ATTR,
     WEIGHT_FLIPPED_ATTR,
@@ -529,6 +530,11 @@ def _admit(runner, n_ranks: int) -> tuple[tuple, bool, float] | None:
     # shared-expert slice, and MoERunner runs no DP/PCP collective after the op.
     sharded_ok = sharded_ok and get_tensor_model_parallel_world_size() == n_ranks
     if not isinstance(qm, VllmFp8MoEMethodTPU) or not sharded_ok:
+        return None
+    slots = cast(torch.Tensor, layer.w13_weight).shape[0]
+    if expert_placement.primary_experts(layer) not in (None, slots):
+        # The layer holds copy slots after its primaries (an expert placement
+        # with copies); the kernel would serve every slot as a primary.
         return None
     if qm._tpu_activation_str != "silu":
         return None

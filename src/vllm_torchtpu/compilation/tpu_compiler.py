@@ -240,8 +240,11 @@ _TPU_COMPILE_ENV_IGNORED = {
     # Only changes LIBTPU_INIT_ARGS, which is hashed on its own.
     "SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES",
     # A static expert placement permutes expert weights and router tables at
-    # load (layers/adapter/expert_placement.py); shared programs are the unplaced
-    # model's (a model directory with others adds its own compile key factor).
+    # load (layers/adapter/expert_placement.py); with a permutation table the
+    # shared programs are the unplaced model's (a model directory with others
+    # adds its own compile key factor), so a placed server reuses its compile
+    # cache. A table with copy slots changes programs and is hashed on its own
+    # (_expert_placement_copy_factors).
     "TPU_EXPERT_PLACEMENT",
     # Pooling: the static pooler is a separate backend="tpu" helper outside the
     # backbone graph, and the KV cap reaches the hash through num_gpu_blocks.
@@ -529,6 +532,26 @@ def _tpu_compile_env_factors() -> dict[str, Any]:
     return factors
 
 
+def _expert_placement_copy_factors() -> dict[str, Any] | None:
+    """What a placement table with copy slots changes in the programs: the
+    layers it places hold primaries plus copies, and the grouped MoE path is
+    bounded to the primaries (a static argument). None without copies, so a
+    permutation table, or none, keeps the key it had."""
+    # Deferred: importing it loads the vllm_torchtpu.layers package (its
+    # attention and linear layers and the model registry), which this module
+    # does not otherwise import.
+    from vllm_torchtpu.layers.adapter import expert_placement
+
+    placement = expert_placement.current()
+    if placement is None or not placement.copies_per_rank:
+        return None
+    return {
+        "primaries_per_rank": placement.per_rank,
+        "slots_per_rank": placement.slots_per_rank,
+        "placed_layers": sorted(placement.layers),
+    }
+
+
 def _model_env_factors(vllm_config: VllmConfig) -> dict[str, Any]:
     """Settings that registered model directories derive from `vllm_config`,
     keyed `model:<owner>` (empty when no directory registered)."""
@@ -624,6 +647,9 @@ def compute_tpu_compilation_hash(
     gmm_schedule = fused_moe_gmm.gmm_fp8_moe_schedule()
     if any(gmm_schedule):
         factors["moe_gmm_fp8_schedule"] = gmm_schedule._asdict()
+    copy_factors = _expert_placement_copy_factors()
+    if copy_factors is not None:
+        factors["expert_placement_copies"] = copy_factors
     # Counting routes adds buffers and ops to the forward; the directory does
     # not. Without counting the key is unchanged.
     if moe_routing_counts_dir(vllm_config):

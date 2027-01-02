@@ -232,6 +232,7 @@ def pipelined_fused_moe_gmm(
     is_sequence_parallel: bool = False,
     w1_global_scale: torch.Tensor | None = None,
     w2_global_scale: torch.Tensor | None = None,
+    num_primary_experts: int | None = None,
 ) -> torch.Tensor:
     """Wrapper around fused_moe_gmm to pipeline DP/PCP/EP collectives and compute.
 
@@ -277,6 +278,9 @@ def pipelined_fused_moe_gmm(
             ``[E, 1, 2*I]`` used with compact 3D ``uint8`` E4M3 block scales.
         w2_global_scale: Optional FP32 per-channel global scale for w2
             ``[E, 1, H]`` used with compact 3D ``uint8`` E4M3 block scales.
+        num_primary_experts: Optional bound on the shard's local experts when
+            the weights hold copy slots after its primaries (expert
+            placement); None serves every local slot.
 
     Returns:
         torch.Tensor: Reduced local output activations [S, H].
@@ -372,6 +376,7 @@ def pipelined_fused_moe_gmm(
             row_info=ag_row_info,
             w1_global_scale=w1_global_scale,
             w2_global_scale=w2_global_scale,
+            num_primary_experts=num_primary_experts,
         )
 
         if parallel_size > 1:
@@ -475,6 +480,7 @@ def pipelined_fused_moe_gmm(
             row_info=chunk_row_info,
             w1_global_scale=w1_global_scale,
             w2_global_scale=w2_global_scale,
+            num_primary_experts=num_primary_experts,
         )
 
         # Reduce-scatter partial output for current chunk. The group's

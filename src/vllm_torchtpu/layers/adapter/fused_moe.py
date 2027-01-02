@@ -11,7 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Torch bridge for fused MoE based on fused_moe_func in fused_moe_gmm."""
+"""Torch bridge for fused MoE based on fused_moe_func in fused_moe_gmm.
+
+Under an expert placement with copy slots (`expert_placement`), the ops take
+`num_primary_experts`, so the grouped path serves a rank's primaries and never
+its copy slots.
+"""
 
 import enum
 import functools
@@ -49,7 +54,20 @@ logger = init_logger(__name__)
 
 _kernel_instance_counter = 0
 _fused_moe_kernel_cache: dict[
-    tuple[int, str, bool, Any, bool, bool, bool, bool, bool, int, GmmFp8MoeSchedule],
+    tuple[
+        int,
+        str,
+        bool,
+        Any,
+        bool,
+        bool,
+        bool,
+        bool,
+        bool,
+        int,
+        int | None,
+        GmmFp8MoeSchedule,
+    ],
     Callable,
 ] = {}
 _load_kmajor_fp4_op = None
@@ -298,6 +316,7 @@ def _build_fused_moe_custom_op(
     return_rows: bool = False,
     has_global_scale: bool = False,
     lowtok_max_tokens: int = 0,
+    num_primary_experts: int | None = None,
     gmm_schedule: GmmFp8MoeSchedule,
 ) -> Callable:
     kernel_instance_id = _allocate_kernel_instance_id()
@@ -329,6 +348,7 @@ def _build_fused_moe_custom_op(
         topk_weights_float32=topk_weights_float32,
         return_rows=return_rows,
         lowtok_max_tokens=lowtok_max_tokens,
+        num_primary_experts=num_primary_experts,
         gmm_rhs_stream=gmm_schedule.rhs_stream,
         gmm_tuned_fp8_moe=gmm_schedule.tuned_fp8_moe,
     )
@@ -358,6 +378,7 @@ def _get_fused_moe_custom_op(
     topk_weights_float32: bool = False,
     return_rows: bool = False,
     has_global_scale: bool = False,
+    num_primary_experts: int | None = None,
 ) -> Callable:
     # A custom op is always called with the same operands, so the variant that
     # takes ``row_info`` (the BF16 row padding mask) is a separate op.
@@ -377,10 +398,20 @@ def _get_fused_moe_custom_op(
         return_rows,
         has_global_scale,
         lowtok_max_tokens,
+        num_primary_experts,
         gmm_schedule,
     )
     kernel = _fused_moe_kernel_cache.get(cache_key)
     if kernel is None:
+        # Checked when an op is built (at weight load, by prebuild), not on every
+        # lookup the compiled forward makes: no op without the bound is built
+        # under a table with copies, so no later lookup finds one.
+        if use_ep and num_primary_experts is None and expert_placement.has_copies():
+            raise ValueError(
+                "this expert placement holds copies: the grouped path needs "
+                "num_primary_experts, which this quantization method does not "
+                "supply"
+            )
         kernel = _build_fused_moe_custom_op(
             topk=topk,
             activation=activation,
@@ -391,6 +422,7 @@ def _get_fused_moe_custom_op(
             return_rows=return_rows,
             has_global_scale=has_global_scale,
             lowtok_max_tokens=lowtok_max_tokens,
+            num_primary_experts=num_primary_experts,
             gmm_schedule=gmm_schedule,
         )
         _fused_moe_kernel_cache[cache_key] = kernel
@@ -408,6 +440,7 @@ def prebuild_fused_moe_kernel(
     has_row_info: bool = False,
     return_rows: bool = False,
     has_global_scale: bool = False,
+    num_primary_experts: int | None = None,
 ) -> None:
     """Prebuild and cache fused MoE custom op outside compile-time tracing.
 
@@ -426,6 +459,7 @@ def prebuild_fused_moe_kernel(
         topk_weights_float32=topk_weights_float32,
         return_rows=return_rows,
         has_global_scale=has_global_scale,
+        num_primary_experts=num_primary_experts,
     )
 
 
@@ -449,6 +483,7 @@ def fused_moe_gmm(
     return_rows: bool = False,
     w1_global_scale: torch.Tensor | None = None,
     w2_global_scale: torch.Tensor | None = None,
+    num_primary_experts: int | None = None,
 ) -> torch.Tensor:
     """Fused MoE forward pass with precomputed routing.
 
@@ -469,6 +504,10 @@ def fused_moe_gmm(
 
     With ``return_rows`` the result is the unweighted expert rows
     [num_tokens, topk, hidden].
+
+    ``num_primary_experts`` bounds the local interval when the weights hold
+    copy slots after the primaries (``expert_placement``); ``None`` is the
+    full slot count.
     """
     if skip_padded_tokens is None:
         skip_padded_tokens = envs.TPU_MOE_SKIP_PADDED_TOKENS
@@ -489,6 +528,7 @@ def fused_moe_gmm(
         topk_weights_float32=topk_weights_float32,
         return_rows=return_rows,
         has_global_scale=has_global_scale,
+        num_primary_experts=num_primary_experts,
     )
     if experts_start is None:
         # The compiled program for use_ep=False never reads this operand
