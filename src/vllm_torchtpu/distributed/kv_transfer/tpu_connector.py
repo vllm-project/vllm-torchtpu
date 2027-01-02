@@ -52,6 +52,7 @@ from vllm.distributed.parallel_state import (
     get_tensor_model_parallel_world_size,
     get_tp_group,
 )
+from vllm.utils.network_utils import join_host_port
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
@@ -699,12 +700,14 @@ def _reshard_service_port(dp_rank: int) -> int:
 
 
 def _reshard_service_address(dp_rank: int) -> str:
-    return f"{_reshard_advertise_host(dp_rank)}:{_reshard_service_port(dp_rank)}"
+    return join_host_port(
+        _reshard_advertise_host(dp_rank), _reshard_service_port(dp_rank)
+    )
 
 
 def _reshard_dispatch_address(dp_rank: int) -> str:
     port = int(tpu_envs.TPU_RAIDEN_STORE_DISPATCH_PORT_BASE) + int(dp_rank)
-    return f"{_reshard_advertise_host(dp_rank)}:{port}"
+    return join_host_port(_reshard_advertise_host(dp_rank), port)
 
 
 def _resolved_reshard_controller_address(dp_rank: int) -> str:
@@ -6768,6 +6771,7 @@ class TPURaidenConnectorWorker:
         import socket
 
         host, port_str = address.rsplit(":", 1)
+        host = host.strip("[]")
         port = int(port_str)
         deadline = time.time() + timeout_s
         while True:
