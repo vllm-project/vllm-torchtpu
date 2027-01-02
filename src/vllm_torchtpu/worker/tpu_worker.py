@@ -19,6 +19,7 @@ import vllm_torchtpu.env_override  # noqa: F401  # isort: skip
 import ctypes
 import gc
 import os
+import sys
 import time
 import types
 from typing import Any, cast
@@ -203,6 +204,8 @@ def _arm_serving_host_runtime() -> None:
     gc_policy.arm_after_warmup()
     if envs.VLLM_TPU_FREEZE_ENV_READS:
         envs.freeze_reads()
+    if envs.VLLM_TPU_WORKER_GIL_SWITCH_INTERVAL_US:
+        sys.setswitchinterval(envs.VLLM_TPU_WORKER_GIL_SWITCH_INTERVAL_US / 1e6)
 
 
 class TPUWorker(WorkerBase):

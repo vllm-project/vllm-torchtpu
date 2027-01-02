@@ -48,9 +48,10 @@ from vllm_torchtpu.worker.tpu_worker import (
 @pytest.fixture(autouse=True)
 def _keep_test_process_host_runtime(monkeypatch):
     """compile_or_warm_up_model arms the serving host runtime (gc policy, env
-    reads kept); keep this test process's as it is."""
+    reads kept, GIL switch interval); keep this test process's as it is."""
     monkeypatch.setenv("TPU_GC_POLICY", "default")
     monkeypatch.setenv("VLLM_TPU_FREEZE_ENV_READS", "0")
+    monkeypatch.setenv("VLLM_TPU_WORKER_GIL_SWITCH_INTERVAL_US", "0")
 
 
 # A bare-metal device plugin lists one VFIO path per chip (four on a tpu7x host).
@@ -1102,17 +1103,26 @@ def test_warmup_freezes_heap_and_reports_compilation_time():
 
 
 @pytest.mark.parametrize(
-    "policy, freeze, expected",
-    [("freeze", "1", ["arm", "freeze_reads"]), ("default", "0", ["arm"])],
+    "policy, freeze, interval_us, expected",
+    [
+        ("freeze", "1", "200", ["arm", "freeze_reads", 0.0002]),
+        ("default", "0", "0", ["arm"]),
+    ],
 )
-def test_serving_host_runtime_follows_its_knobs(monkeypatch, policy, freeze, expected):
+def test_serving_host_runtime_follows_its_knobs(
+    monkeypatch, policy, freeze, interval_us, expected
+):
+    import sys
+
     from vllm_torchtpu import envs, gc_policy
 
     monkeypatch.setenv("TPU_GC_POLICY", policy)
     monkeypatch.setenv("VLLM_TPU_FREEZE_ENV_READS", freeze)
+    monkeypatch.setenv("VLLM_TPU_WORKER_GIL_SWITCH_INTERVAL_US", interval_us)
     calls = []
     monkeypatch.setattr(gc_policy, "arm_after_warmup", lambda: calls.append("arm"))
     monkeypatch.setattr(envs, "freeze_reads", lambda: calls.append("freeze_reads"))
+    monkeypatch.setattr(sys, "setswitchinterval", calls.append)
 
     tpu_worker._arm_serving_host_runtime()
 

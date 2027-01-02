@@ -168,7 +168,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     # Host-side garbage-collection cadence while serving (gc_policy.py).
     "TPU_GC_POLICY",
     "TPU_GC_COLLECT_EVERY",
-    # Host-side worker runtime after warmup (env reads kept).
+    # Host-side worker runtime after warmup (thread switching, env reads kept).
+    "VLLM_TPU_WORKER_GIL_SWITCH_INTERVAL_US",
     "VLLM_TPU_FREEZE_ENV_READS",
     # Rust native runtime launcher and binary path; intercepted at CLI startup
     # before runtime and compilation.

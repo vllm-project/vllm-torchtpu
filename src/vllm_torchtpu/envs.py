@@ -219,6 +219,7 @@ if TYPE_CHECKING:
     VLLM_TPU_FIRST_TOKEN_HOLD_TOKENS: int = 0
     TPU_GC_POLICY: str = "freeze"
     TPU_GC_COLLECT_EVERY: int = 500
+    VLLM_TPU_WORKER_GIL_SWITCH_INTERVAL_US: int = 200
     VLLM_TPU_FREEZE_ENV_READS: bool = True
     VLLM_TPU_MEGAKERNEL: str = ""
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
@@ -1430,6 +1431,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # together; 0 never collects. 'default' leaves CPython's own cadence.
     "TPU_GC_POLICY": env_with_choices("TPU_GC_POLICY", "freeze", ["default", "freeze"]),
     "TPU_GC_COLLECT_EVERY": env_nonnegative_int("TPU_GC_COLLECT_EVERY", 500),
+    # Workers: sys.setswitchinterval after warmup, in microseconds; 0 keeps
+    # Python's 5000. The step thread shares the GIL with vLLM's async output
+    # thread, which waits for a step's sampled-token copy and then builds and
+    # serializes that step's output while the next step is prepared; a thread
+    # that wants the GIL waits up to the interval for the holder to drop it.
+    "VLLM_TPU_WORKER_GIL_SWITCH_INTERVAL_US": env_nonnegative_int(
+        "VLLM_TPU_WORKER_GIL_SWITCH_INTERVAL_US", 200
+    ),
     # Workers: once warmup is done, keep each variable of this module as a
     # module attribute from its first read on (`freeze_reads`), so hot host
     # paths stop re-parsing os.environ on every step. Nothing changes the
