@@ -106,6 +106,15 @@ OP_F32_CASES = {
     "op_below_cap_13": (13, True, False),
     "op_above_cap_33": (33, False, False),
 }
+# Float32 router logits (the kernel keeps them, as moe_lowtok's scores entry
+# does): CASES' forms. Each row's top-k is decided by logits closer than one
+# bf16 step, so logits read as bf16 route the row elsewhere.
+F32_LOGITS_CASES = {
+    "served_32": (32, True),
+    "padded_13": (13, False),
+}
+# Below half a bf16 step at the logit 6 (2 ** -6): 6 + 2 * gap rounds to 6.
+F32_LOGIT_GAP = 2.0**-10
 # With paired experts, the share of output elements whose bits differ between
 # two paths: at most this when they use the same routing weights, at least the
 # second when one rounds them through bf16 and the other keeps float32.
@@ -470,6 +479,34 @@ def _op_runner(
     return run
 
 
+def _f32_logits_summary(run, rows, fp8, base=None):
+    """The kernel with float32 router logits: rows whose top-k is decided
+    below bf16 precision (experts a < b < c of each row at 6, 6 + gap and
+    6 + 2 * gap, the rest 8 lower: c and b win in float32, a and b if read as
+    bf16) against the reference on the same logits, and float32 logits that
+    hold the bf16 logits' values against the bf16 call's bits (``base``, as
+    uint16, or run here)."""
+    import jax.numpy as jnp
+    import numpy as np
+
+    def near_ties(x, logits):
+        lg = np.asarray(logits.astype(jnp.float32)) - 8.0
+        r = np.random.default_rng(rows + 17)
+        for row in range(lg.shape[0]):
+            a, b, c = np.sort(r.choice(lg.shape[1], 3, replace=False))
+            lg[row, [a, b, c]] = [6.0, 6.0 + F32_LOGIT_GAP, 6.0 + 2 * F32_LOGIT_GAP]
+        return x, jnp.asarray(lg, jnp.float32)
+
+    if base is None:
+        base = run(rows, fp8, with_reference=False)[0].view(np.uint16)
+    same, _ = run(
+        rows, fp8, lambda x, lg: (x, lg.astype(jnp.float32)), with_reference=False
+    )
+    _, summary = _summary(*run(rows, fp8, near_ties))
+    summary["same_values_differ"] = float(np.mean(base != same.view(np.uint16)))
+    return summary
+
+
 def _engines(cores):
     """The engines' rows of a ``_case_runner`` output: TP core 0 of each DP
     engine, as float64."""
@@ -778,6 +815,12 @@ def _worker():
     result["fp8_dispatch_bit_identical"] = bool(
         np.array_equal(bits["served_32"], bits["bf16_dispatch_32"])
     )
+    result["f32_logits_cases"] = {}
+    for name, case in F32_LOGITS_CASES.items():
+        pltpu.reset_tpu_interpret_mode_state()
+        summary = _f32_logits_summary(run, *case, base=bits[name])
+        summary["races_found"] = bool(interpret_pallas_call.races.races_found)
+        result["f32_logits_cases"][name] = summary
     result["junk_cases"] = {}
     for name, case in JUNK_CASES.items():
         pltpu.reset_tpu_interpret_mode_state()
@@ -939,6 +982,19 @@ def test_op_program_built_with_float32_top_k_weights(on_8_devices, name):
     _check_op(case, *OP_F32_CASES[name][1:])
     assert case["vs_above_cap_ref_f32"]["differ"] <= SAME_WEIGHTS_DIFFER, case
     assert case["vs_above_cap_ref_bf16"]["differ"] >= OTHER_WEIGHTS_DIFFER, case
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("name", sorted(F32_LOGITS_CASES))
+def test_float32_router_logits_reach_the_fused_kernel(on_8_devices, name):
+    """Float32 router logits stay float32 in the kernel (its VMEM buffer, DMA
+    wait and -inf lane padding follow the dtype): rows whose top-k only
+    float32 resolves match the reference, and float32 logits holding bf16
+    values give the bf16 call's bits."""
+    case = on_8_devices["f32_logits_cases"][name]
+    assert not case["races_found"], case
+    _check(case)
+    assert case["same_values_differ"] == 0, case
 
 
 @pytest.mark.cpu_test
@@ -1164,6 +1220,50 @@ def test_compiled_kernel_keeps_junk_rows_out_of_the_gather_at_the_qwen3_5_shapes
     _check_junk(_junk_summary(run, *Q35_JUNK_CASES[name], geometry=Q35_GEOMETRY))
 
 
+@pytest.mark.multichip
+@pytest.mark.parametrize("name", sorted(F32_CASES))
+def test_compiled_kernel_with_float32_top_k_weights_on_tpu(tpu_mesh, name):
+    """The compiled kernel with float32 top-k weights: the usual checks, and on
+    paired experts its rows are closer to the paths with float32 weights than
+    to those with bf16-rounded ones (and the reverse with bf16 weights)."""
+    import jax.numpy as jnp
+
+    rows, fp8 = F32_CASES[name]
+    run = _case_runner(tpu_mesh)
+    _, case = _summary(*run(rows, fp8, topk_weights_dtype=jnp.float32))
+    _check(case)
+    paired = _weights_summary(tpu_mesh, rows, fp8)
+    assert paired["pairs_identical"], paired
+    assert paired["nan"] == 0, paired
+    for k, w in (("f32", "bf16"), ("bf16", "f32")):
+        for path in ("unfused", "above_cap_ref"):
+            same = paired[f"{k}_vs_{path}_{k}"]["rel_l2"]
+            assert same < paired[f"{k}_vs_{path}_{w}"]["rel_l2"], paired
+
+
+@pytest.mark.multichip
+def test_compiled_kernel_with_float32_top_k_weights_at_the_qwen3_5_shapes_on_tpu(
+    tpu_mesh,
+):
+    """The served form with float32 top-k weights at the Qwen3.5-397B MoE
+    layer's shapes."""
+    import jax.numpy as jnp
+
+    rows, fp8 = Q35_CASES["q35_served_64"]
+    run = _case_runner(tpu_mesh, Q35_GEOMETRY)
+    _, case = _summary(*run(rows, fp8, topk_weights_dtype=jnp.float32))
+    _check(case)
+
+
+@pytest.mark.multichip
+@pytest.mark.parametrize("name", sorted(F32_LOGITS_CASES))
+def test_compiled_kernel_with_float32_router_logits_on_tpu(tpu_mesh, name):
+    """The interpret check's float32 router logits on the compiled kernel."""
+    case = _f32_logits_summary(_case_runner(tpu_mesh), *F32_LOGITS_CASES[name])
+    _check(case)
+    assert case["same_values_differ"] <= SAME_WEIGHTS_DIFFER, case
+
+
 @pytest.fixture
 def armed_scores_cap(monkeypatch):
     """Padded-row skipping on, as on the DP4 x TP2 decode leg."""
@@ -1198,6 +1298,36 @@ def test_compiled_op_program_at_the_qwen3_5_decode_shapes_on_tpu(
     grouped matmul above it (128)."""
     rows = Q35_OP_CASES[name][0]
     run = _op_runner(tpu_mesh, Q35_OP_CAP, Q35_GEOMETRY)
+    case = _op_summary(*run(rows), rows)
+    _check_op(case, *Q35_OP_CASES[name][1:], served_path_has_kernel_roundings=False)
+
+
+@pytest.mark.multichip
+@pytest.mark.parametrize("name", sorted(OP_F32_CASES))
+def test_compiled_op_program_with_float32_top_k_weights_on_tpu(
+    tpu_mesh, armed_scores_cap, name
+):
+    """The op's program built with float32 top-k weights and traced under
+    tpu_moe_topk_weights_float32, compiled, at the interpret checks' cases."""
+    from vllm_torchtpu.kernels.experimental.moe_lowtok import kernel
+
+    rows = OP_F32_CASES[name][0]
+    run = _op_runner(
+        tpu_mesh, OP_CAP, scores_cap=kernel.MOE_LOWTOK_MAX_TOKENS, weights_f32=True
+    )
+    case = _op_summary(*run(rows), rows)
+    _check_op(case, *OP_F32_CASES[name][1:])
+
+
+@pytest.mark.multichip
+@pytest.mark.parametrize("name", sorted(Q35_OP_CASES))
+def test_compiled_op_program_with_float32_top_k_weights_at_the_qwen3_5_shapes_on_tpu(
+    tpu_mesh, armed_scores_cap, name
+):
+    """The same at the Qwen3.5-397B MoE layer's shapes and the served cap,
+    where the path above the cap is the grouped matmul with float32 weights."""
+    rows = Q35_OP_CASES[name][0]
+    run = _op_runner(tpu_mesh, Q35_OP_CAP, Q35_GEOMETRY, weights_f32=True)
     case = _op_summary(*run(rows), rows)
     _check_op(case, *Q35_OP_CASES[name][1:], served_path_has_kernel_roundings=False)
 
