@@ -61,8 +61,12 @@ def _stitch_decode_lane(
             pl.ds(src_tok_idx // num_lanes, outer_dim, lanes_per_col)
         ]
         rolled = pltpu.roll(src_vreg, dst_rel - src_tok_idx % num_lanes, axis=1)
+        # A block without the new token (CACHE_ONLY, or a lane with no
+        # sequence) leaves `dst_rel` zero like the lanes after it: the source
+        # lane is unfetched VMEM there.
+        new_tok = jnp.logical_and(lane_idx == dst_rel, bkv_sz_new > 0)
         merged_dst_vreg = lax.select(
-            lane_idx == dst_rel, rolled, jnp.where(lane_idx < dst_rel, dst_vreg, 0)
+            new_tok, rolled, jnp.where(lane_idx < dst_rel, dst_vreg, 0)
         )
         return [dst_chunk_idx], outer_dim, lanes_per_col, [merged_dst_vreg]
 
@@ -100,11 +104,16 @@ def _stitch_prefill_lane(
     bkv_sz_cache: jax.Array,
     cache_end: jax.Array,
     new_tok_offset: jax.Array,
+    bkv_sz_new: jax.Array,
     v_len: int,
     *,
     cfgs: configs.RpaConfigs,
 ):
-    """O(N) Prefill Path: Roll the entire new tokens buffer into place."""
+    """O(N) Prefill Path: Roll the entire new tokens buffer into place.
+
+    Keeps the cached lanes and the new tokens and zeroes every lane after the
+    last valid one, so no undefined lane reaches P @ V or the KV writeback.
+    """
     total_head_words = (
         cfgs.model.num_kv_heads * 2 * cfgs.aligned_kv_head_dim // cfgs.serve.packing_kv
     )
@@ -118,10 +127,12 @@ def _stitch_prefill_lane(
     lane_idx = jax.lax.broadcasted_iota(
         jnp.int32, rolled_u32[..., : cfgs.bkv_sz].shape, 2
     )
+    valid_end = bkv_sz_cache + bkv_sz_new
+    cached_valid_end = jnp.minimum(bkv_sz_cache, valid_end)
     merged_cache_u32 = jax.lax.select(
-        lane_idx >= bkv_sz_cache,
-        rolled_u32[..., : cfgs.bkv_sz],
+        lane_idx < cached_valid_end,
         vmem_u32_reshaped[..., : cfgs.bkv_sz],
+        jnp.where(lane_idx < valid_end, rolled_u32[..., : cfgs.bkv_sz], 0),
     )
 
     return merged_cache_u32
@@ -200,6 +211,7 @@ def stitch_new_kv_lane(
             bkv_sz_cache,
             cache_end,
             new_tok_offset,
+            bkv_sz_frm_new.astype(jnp.int32),
             cfgs.kv_vmem_lanes,
             cfgs=cfgs,
         )
