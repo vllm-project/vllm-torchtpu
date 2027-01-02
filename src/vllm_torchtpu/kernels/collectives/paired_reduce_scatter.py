@@ -162,7 +162,6 @@ def paired_reduce_scatter_f32_masked(
         buf,
         send_buf,
         stage_f32,
-        local_bf16,
         load_sem,
         send,
         recv,
@@ -191,98 +190,122 @@ def paired_reduce_scatter_f32_masked(
                 v = jnp.where(m, v_f32[s, :], jnp.float32(0.0))
                 dst_bf16[s, :] = v.astype(jnp.bfloat16)
 
-        def merge(a, b):
+        def merge_masked_f32(a, v_f32, index, k):
+            base = index * rows + k * tile
             for offset in range(0, tile, 16):
                 s = pl.ds(offset, 16)
-                a[s, :] = a[s, :] + b[s, :]
+                m = mask_ref[pl.ds(base + offset, 16), 0:1] != 0
+                v = jnp.where(m, v_f32[s, :], jnp.float32(0.0)).astype(jnp.bfloat16)
+                a[s, :] = a[s, :] + v
 
-        def start_send_load(k):
-            for j in (1, 0):
-                load_tile_f32(
-                    rank ^ (2 * j + 1),
-                    k,
-                    stage_f32.at[k % 2, j],
-                    load_sem.at[k % 2, j],
-                )
+        def merge_masked_f32_and_remote(a, v_f32, b_remote, index, k):
+            base = index * rows + k * tile
+            for offset in range(0, tile, 16):
+                s = pl.ds(offset, 16)
+                m = mask_ref[pl.ds(base + offset, 16), 0:1] != 0
+                v = jnp.where(m, v_f32[s, :], jnp.float32(0.0)).astype(jnp.bfloat16)
+                # Preserve the exact BF16 tree order: (recv_local + local) + remote.
+                a[s, :] = (a[s, :] + v) + b_remote[s, :]
 
-        start_send_load(0)
+        def start_pair_load(j_val, k, slot):
+            load_tile_f32(
+                rank ^ (2 * j_val + 1),
+                k,
+                stage_f32.at[slot, 0],
+                load_sem.at[slot, 0],
+            )
+            load_tile_f32(
+                rank ^ (2 * j_val),
+                k,
+                stage_f32.at[slot, 1],
+                load_sem.at[slot, 1],
+            )
+
+        # Phase 1: j=1 tiles (destined for rank^2 across remote ICI).
+        # Fusing mask+cast into the local merge avoids a VMEM bf16 round-trip,
+        # and running j=1 first launches remote ICI transfers tile-by-tile so
+        # Phase 2's local-half work overlaps cross-chip/cross-host ICI flight.
+        start_pair_load(1, 0, 0)
 
         @pl.loop(0, count)
-        def exchange_local(k):
-            @pl.when(k + 1 < count)
-            def prefetch_send():
-                start_send_load(k + 1)
-
+        def phase_remote_half(k):
             slot = k % 2
+            next_slot = (k + 1) % 2
 
-            def send_one(j):
-                sb = send_buf.at[slot, j]
-
-                @pl.when(k >= 2)
-                def wait_prev_send():
-                    wait(sb, send.at[slot, j])
-
-                sf = stage_f32.at[slot, j]
-                wait(sf, load_sem.at[slot, j])
-                mask_and_cast(sf, sb, rank ^ (2 * j + 1), k)
-                pltpu.make_async_remote_copy(
-                    sb,
-                    block(buf, j, k),
-                    send.at[slot, j],
-                    recv.at[j, k],
-                    device_id={axis_name: rank ^ 1},
-                ).start()
-
-            send_one(1)
-            send_one(0)
-
-        def start_local_load(k):
-            for j in (1, 0):
-                load_tile_f32(
-                    rank ^ (2 * j),
-                    k,
-                    stage_f32.at[k % 2, j],
-                    load_sem.at[k % 2, j],
-                )
-
-        start_local_load(0)
-
-        @pl.loop(0, count)
-        def reduce_local(k):
             @pl.when(k + 1 < count)
-            def prefetch_local():
-                start_local_load(k + 1)
+            def prefetch_next():
+                start_pair_load(1, k + 1, next_slot)
 
-            for j in (1, 0):
-                lf = stage_f32.at[k % 2, j]
-                wait(lf, load_sem.at[k % 2, j])
-                lb = local_bf16.at[j]
-                mask_and_cast(lf, lb, rank ^ (2 * j), k)
-                a = block(buf, j, k)
-                wait(a, recv.at[j, k])
-                merge(a, lb)
-                if j == 1:
-                    pltpu.make_async_remote_copy(
-                        a,
-                        block(buf, 2, k),
-                        send.at[2, 0],
-                        recv.at[2, k],
-                        device_id={axis_name: rank ^ 2},
-                    ).start()
+            @pl.when(k + 1 == count)
+            def prefetch_local_half():
+                start_pair_load(0, 0, next_slot)
 
+            sb = send_buf.at[slot]
+
+            @pl.when(k >= 2)
+            def wait_prev_send():
+                wait(sb, send.at[slot])
+
+            sf_send = stage_f32.at[slot, 0]
+            wait(sf_send, load_sem.at[slot, 0])
+            mask_and_cast(sf_send, sb, rank ^ 3, k)
+            pltpu.make_async_remote_copy(
+                sb,
+                block(buf, 1, k),
+                send.at[slot],
+                recv.at[1, k],
+                device_id={axis_name: rank ^ 1},
+            ).start()
+
+            sf_loc = stage_f32.at[slot, 1]
+            wait(sf_loc, load_sem.at[slot, 1])
+            a = block(buf, 1, k)
+            wait(a, recv.at[1, k])
+            merge_masked_f32(a, sf_loc, rank ^ 2, k)
+            pltpu.make_async_remote_copy(
+                a,
+                block(buf, 2, k),
+                send.at[2],
+                recv.at[2, k],
+                device_id={axis_name: rank ^ 2},
+            ).start()
+
+        # Phase 2: j=0 local half + fused remote merge and async HBM store.
         @pl.loop(0, count)
-        def reduce_remote(k):
+        def phase_local_and_store(k):
+            slot = (count + k) % 2
+            next_slot = (count + k + 1) % 2
+
+            @pl.when(k + 1 < count)
+            def prefetch_next():
+                start_pair_load(0, k + 1, next_slot)
+
+            sb = send_buf.at[slot]
+            wait(sb, send.at[slot])
+            sf_send = stage_f32.at[slot, 0]
+            wait(sf_send, load_sem.at[slot, 0])
+            mask_and_cast(sf_send, sb, rank ^ 1, k)
+            pltpu.make_async_remote_copy(
+                sb,
+                block(buf, 0, k),
+                send.at[slot],
+                recv.at[0, k],
+                device_id={axis_name: rank ^ 1},
+            ).start()
+
+            sf_loc = stage_f32.at[slot, 1]
+            wait(sf_loc, load_sem.at[slot, 1])
             a = block(buf, 0, k)
             b = block(buf, 2, k)
+            wait(a, recv.at[0, k])
             wait(b, recv.at[2, k])
-            merge(a, b)
+            merge_masked_f32_and_remote(a, sf_loc, b, rank, k)
             pltpu.make_async_copy(a, block(dst, 0, k), write).start()
 
         wait(dst, write)
-        for slot in (0, 1):
-            for j in (0, 1):
-                wait(send_buf.at[slot, j], send.at[slot, j])
-        wait(dst, send.at[2, 0])
+        wait(send_buf.at[0], send.at[0])
+        wait(send_buf.at[1], send.at[1])
+        wait(dst, send.at[2])
 
     dma = pltpu.SemaphoreType.DMA
     return pl.pallas_call(
@@ -297,11 +320,10 @@ def paired_reduce_scatter_f32_masked(
             out_specs=pl.BlockSpec(memory_space=pl.ANY),
             scratch_shapes=[
                 pltpu.VMEM((3 * rows, width), jnp.bfloat16),
-                pltpu.VMEM((2, 2, tile, width), jnp.bfloat16),
-                pltpu.VMEM((2, 2, tile, width), jnp.float32),
                 pltpu.VMEM((2, tile, width), jnp.bfloat16),
+                pltpu.VMEM((2, 2, tile, width), jnp.float32),
                 dma((2, 2)),
-                dma((3, 2)),
+                dma((3,)),
                 dma((3, count)),
                 dma,
             ],

@@ -67,6 +67,9 @@ from vllm_torchtpu.models.glm_loop.experimental.adapter.paired_moe_ops import (
     build_paired_moe_op as _build_op,
 )
 from vllm_torchtpu.models.glm_loop.experimental.adapter.paired_moe_ops import (
+    build_routed_shared_paired_moe_op as _build_routed_shared_op,
+)
+from vllm_torchtpu.models.glm_loop.experimental.adapter.paired_moe_ops import (
     build_shared_paired_moe_op as _build_shared_op,
 )
 from vllm_torchtpu.tpu_info import get_chip_version
@@ -79,6 +82,8 @@ SHARED_EXPERT_BUFFERS = (
     "_paired_moe_sw2",
     "_paired_moe_ss2",
 )
+GATE_WEIGHT_BUFFER = "_paired_moe_gate_weight"
+SCORE_BIAS_BUFFER = "_paired_moe_score_bias"
 _OPS_ATTR = "_glm_loop_paired_moe_ops"
 
 # Decode EP32 monolithic op state (keyed by closure configuration so one
@@ -97,6 +102,8 @@ class PairedMoeOps(NamedTuple):
     threshold: int = 0
     use_paired_rs: bool = False
     has_shared_experts: bool = False
+    has_folded_router: bool = False
+    has_score_bias: bool = False
 
 
 def _paired(ids: tuple[int, ...]) -> bool:
@@ -243,11 +250,137 @@ def _extract_shared_fp8_weights(
     )
 
 
+def _extract_gate_router(
+    runner: Any, layer: Any
+) -> tuple[torch.Tensor, torch.Tensor | None, str, bool, float, bool, bool] | None:
+    """Return folded router config for ``runner.gate`` if bit-exact eligible."""
+    from vllm.model_executor.layers.fused_moe.router.routing_simulator_router import (
+        RoutingSimulatorRouter,
+    )
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+
+    from vllm_torchtpu.layers.adapter import moe_routing
+    from vllm_torchtpu.layers.adapter.gate_linear import BF16X3_WEIGHT_BUFFER
+    from vllm_torchtpu.layers.adapter.linear_common import (
+        KEEP_VLLM_LAYOUT_ATTR,
+        WEIGHT_FLIPPED_ATTR,
+    )
+
+    if moe_routing._ROUTER_TOPK != "rowmax":
+        return None
+    gate = getattr(runner, "gate", None)
+    if gate is None or getattr(runner, "_fse_fuse_gate", False):
+        return None
+    if isinstance(getattr(runner, "router", None), RoutingSimulatorRouter):
+        return None
+    if getattr(gate, "bias", None) is not None:
+        return None
+    if getattr(
+        getattr(layer, "quant_method", None), "_tpu_topk_weights_float32", False
+    ):
+        return None
+    gate_qm = getattr(gate, "quant_method", None)
+    if gate_qm is not None and not isinstance(gate_qm, UnquantizedLinearMethod):
+        return None
+    if (
+        getattr(gate, "weight_scale", None) is not None
+        or getattr(gate, "weight_scale_inv", None) is not None
+    ):
+        return None
+    global_experts = getattr(layer, "global_num_experts", None)
+    if global_experts is None:
+        return None
+    out_dtype = getattr(gate, "out_dtype", None)
+    if out_dtype not in (None, torch.bfloat16, torch.float32):
+        return None
+
+    w13: Any = getattr(layer, "w13_weight", None)
+    hidden_size = (
+        w13.shape[1] if isinstance(w13, torch.Tensor) and w13.ndim >= 2 else None
+    )
+
+    if getattr(gate, "allow_tpu_bf16x3_router_gemm", False):
+        split_w: Any = getattr(gate, BF16X3_WEIGHT_BUFFER, None)
+        if (
+            not isinstance(split_w, torch.Tensor)
+            or split_w.ndim != 3
+            or split_w.shape[0] != 3
+            or split_w.shape[1] != global_experts
+            or (hidden_size is not None and split_w.shape[2] != hidden_size)
+            or split_w.dtype != torch.bfloat16
+        ):
+            return None
+        gate_tensor = split_w.detach()
+        gate_weight_transposed = False
+        truncate_logits_bf16 = out_dtype == torch.bfloat16
+    else:
+        weight_flipped = bool(getattr(gate, WEIGHT_FLIPPED_ATTR, False))
+        keep_vllm_layout = bool(getattr(gate, KEEP_VLLM_LAYOUT_ATTR, False))
+        if weight_flipped and keep_vllm_layout:
+            return None
+        gate_w: Any = getattr(gate, "weight", None)
+        if (
+            not isinstance(gate_w, torch.Tensor)
+            or gate_w.ndim != 2
+            or gate_w.dtype not in (torch.bfloat16, torch.float32)
+        ):
+            return None
+        if hidden_size is not None:
+            expected_shape = (
+                (hidden_size, global_experts)
+                if weight_flipped
+                else (global_experts, hidden_size)
+            )
+            if tuple(gate_w.shape) != expected_shape:
+                return None
+        elif gate_w.shape[1 if weight_flipped else 0] != global_experts:
+            return None
+        gate_tensor = gate_w.detach()
+        gate_weight_transposed = weight_flipped
+        truncate_logits_bf16 = (
+            gate_w.dtype == torch.bfloat16 or out_dtype == torch.bfloat16
+        )
+
+    scoring_fn = getattr(layer, "scoring_func", "softmax")
+    if scoring_fn not in ("sigmoid", "softmax"):
+        return None
+    if (
+        getattr(layer, "custom_routing_function", None) is not None
+        or getattr(layer, "hash_indices_table", None) is not None
+        or getattr(layer, "capture_fn", None) is not None
+        or getattr(layer, "_tpu_routing_counts", None) is not None
+    ):
+        return None
+    if (
+        getattr(layer, "use_grouped_topk", False)
+        and getattr(layer, "num_expert_group", 1) > 1
+        and getattr(layer, "topk_group", 1) < getattr(layer, "num_expert_group", 1)
+    ):
+        return None
+    score_bias = getattr(layer, "e_score_correction_bias", None)
+    if score_bias is not None and (
+        not isinstance(score_bias, torch.Tensor)
+        or score_bias.ndim != 1
+        or score_bias.shape[0] != global_experts
+    ):
+        return None
+    return (
+        gate_tensor,
+        score_bias.data if score_bias is not None else None,
+        scoring_fn,
+        bool(getattr(layer, "renormalize", False)),
+        float(getattr(layer, "routed_scaling_factor", 1.0)),
+        truncate_logits_bf16,
+        gate_weight_transposed,
+    )
+
+
 def arm_shared_experts(model: torch.nn.Module) -> int:
-    """Fold eligible FP8 shared experts into armed paired EP4 MoE ops."""
+    """Fold eligible FP8 shared experts (and gate router) into paired EP4 ops."""
     from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 
     armed = 0
+    armed_routed = 0
     seen: set[int] = set()
     for module in model.modules():
         if not isinstance(module, MoERunner) or id(module) in seen:
@@ -270,31 +403,77 @@ def arm_shared_experts(model: torch.nn.Module) -> int:
         routed_scale = float(getattr(module, "routed_scaling_factor", 1.0))
         for buf_name, tensor in zip(SHARED_EXPERT_BUFFERS, shared, strict=True):
             layer.register_buffer(buf_name, tensor, persistent=False)
-        setattr(
-            qm,
-            _OPS_ATTR,
-            PairedMoeOps(
-                logits_all_gather=paired_ops.logits_all_gather,
-                moe=_build_shared_op(
-                    paired_ops.mesh,
-                    paired_ops.threshold,
-                    paired_ops.use_paired_rs,
-                    routed_scale,
+        router_cfg = _extract_gate_router(module, layer)
+        if router_cfg is not None:
+            (
+                gate_weight,
+                score_bias,
+                scoring_fn,
+                renormalize,
+                weight_scale,
+                truncate_logits_bf16,
+                gate_weight_transposed,
+            ) = router_cfg
+            layer.register_buffer(GATE_WEIGHT_BUFFER, gate_weight, persistent=False)
+            has_score_bias = score_bias is not None
+            if score_bias is not None:
+                layer.register_buffer(SCORE_BIAS_BUFFER, score_bias, persistent=False)
+            moe_op = _build_routed_shared_op(
+                paired_ops.mesh,
+                paired_ops.threshold,
+                paired_ops.use_paired_rs,
+                routed_scale,
+                scoring_fn,
+                renormalize,
+                weight_scale,
+                truncate_logits_bf16,
+                has_score_bias,
+                gate_weight_transposed,
+            )
+            setattr(
+                qm,
+                _OPS_ATTR,
+                PairedMoeOps(
+                    logits_all_gather=paired_ops.logits_all_gather,
+                    moe=moe_op,
+                    mesh=paired_ops.mesh,
+                    threshold=paired_ops.threshold,
+                    use_paired_rs=paired_ops.use_paired_rs,
+                    has_shared_experts=True,
+                    has_folded_router=True,
+                    has_score_bias=has_score_bias,
                 ),
-                mesh=paired_ops.mesh,
-                threshold=paired_ops.threshold,
-                use_paired_rs=paired_ops.use_paired_rs,
-                has_shared_experts=True,
-            ),
-        )
+            )
+            module.gate = None
+            armed_routed += 1
+        else:
+            setattr(
+                qm,
+                _OPS_ATTR,
+                PairedMoeOps(
+                    logits_all_gather=paired_ops.logits_all_gather,
+                    moe=_build_shared_op(
+                        paired_ops.mesh,
+                        paired_ops.threshold,
+                        paired_ops.use_paired_rs,
+                        routed_scale,
+                    ),
+                    mesh=paired_ops.mesh,
+                    threshold=paired_ops.threshold,
+                    use_paired_rs=paired_ops.use_paired_rs,
+                    has_shared_experts=True,
+                ),
+            )
         module._shared_experts = None
         module._forward_entry = module._select_forward()
         module.routed_scaling_factor = 1.0
         armed += 1
     if armed:
         logger.info(
-            "glm_loop paired_moe: folded FP8 shared experts into %d EP4 MoE layers",
+            "glm_loop paired_moe: folded FP8 shared experts into %d EP4 MoE "
+            "layers (%d with overlapped monolithic routing)",
             armed,
+            armed_routed,
         )
     return armed
 
@@ -492,8 +671,11 @@ def prebuild(layer: Any, method: Any, *, activation: str, scaled: bool = True) -
 
 
 def is_monolithic_exchange(method: Any) -> bool:
-    """Whether ``method`` is armed with Decode EP32 monolithic routing+exchange."""
-    return getattr(method, _DECODE_EP32_ATTR, None) is not None
+    """Whether ``method`` is armed with monolithic routing+exchange."""
+    if getattr(method, _DECODE_EP32_ATTR, None) is not None:
+        return True
+    ops: PairedMoeOps | None = getattr(method, _OPS_ATTR, None)
+    return ops is not None and ops.has_folded_router
 
 
 def supports_shared_partial(method: Any) -> bool:
@@ -511,8 +693,41 @@ def forward_monolithic(
     is_sequence_parallel: bool = False,
     shared_partial: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Run an armed Decode EP32 monolithic MoE op (with optional TP2 shared partial)."""
-    base_op = getattr(method, _DECODE_EP32_ATTR)
+    """Run an armed monolithic MoE op (Decode EP32 or Prefill Paired EP4)."""
+    base_op = getattr(method, _DECODE_EP32_ATTR, None)
+    if base_op is None:
+        ops: PairedMoeOps | None = getattr(method, _OPS_ATTR, None)
+        assert ops is not None and ops.has_folded_router and ops.has_shared_experts, (
+            "forward_monolithic called on unarmed FP8 MoE layer"
+        )
+        assert shared_partial is None and not is_sequence_parallel
+        assert layer._experts_start is not None
+        shared_args = tuple(getattr(layer, n) for n in SHARED_EXPERT_BUFFERS)
+        gate_weight = getattr(layer, GATE_WEIGHT_BUFFER)
+        if ops.has_score_bias:
+            score_bias = getattr(layer, SCORE_BIAS_BUFFER)
+            return ops.moe(
+                hidden_states,
+                layer.w13_weight,
+                layer.w2_weight,
+                layer.w13_weight_scale_inv,
+                layer.w2_weight_scale_inv,
+                layer._experts_start.reshape(1),
+                *shared_args,
+                gate_weight,
+                score_bias,
+            )
+        return ops.moe(
+            hidden_states,
+            layer.w13_weight,
+            layer.w2_weight,
+            layer.w13_weight_scale_inv,
+            layer.w2_weight_scale_inv,
+            layer._experts_start.reshape(1),
+            *shared_args,
+            gate_weight,
+        )
+
     op = _DECODE_EP32_SHARED_OPS[id(base_op)] if shared_partial is not None else base_op
     w1_scale = _fused_moe_ep_mod._squeeze_channel_scale_checked(
         layer.w13_weight_scale_inv
@@ -630,6 +845,8 @@ class GlmLoopPrefillPairedMoEExchange:
 
     offer_fp8 = staticmethod(offer_fp8)
     prebuild = staticmethod(prebuild)
+    is_monolithic_exchange = staticmethod(is_monolithic_exchange)
+    forward_monolithic = staticmethod(forward_monolithic)
     prepare_router_logits = staticmethod(prepare_router_logits)
     forward = staticmethod(forward)
     arm_shared_experts = staticmethod(arm_shared_experts)

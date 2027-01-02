@@ -35,6 +35,7 @@ import torch
 from torch.tpu import pallas
 from vllm.model_executor.layers.attention.attention import get_attention_context
 
+from vllm_torchtpu.kernels.mla.kv_cache_utils import KVCacheType
 from vllm_torchtpu.layers.adapter.attention import (
     PallasMLAttentionBackendImpl,
     _use_glm52_sparse_mla,
@@ -49,8 +50,10 @@ from vllm_torchtpu.models.glm_loop.experimental.adapter.mla_common import (
     project_q_nope,
 )
 from vllm_torchtpu.models.glm_loop.experimental.ops.gkv_slots import (
+    sparse_mla_attend_from_chunk0_into_slot,
     sparse_mla_attention_unified_into_slot,
     sparse_mla_from_gathered_kv_slot,
+    sparse_mla_prepare_chunk0_into_slot,
 )
 from vllm_torchtpu.models.glm_loop.experimental.ops.swa_compact import (
     dual_bank_window_compact_unified,
@@ -59,6 +62,7 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     get_vllm_model_wrapper_context,
 )
 from vllm_torchtpu.pcp_sharding_plan import PcpShardingPlanName
+from vllm_torchtpu.rope_in_graph import extract_rotary_cos_sin, rotate_fp32
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -294,6 +298,321 @@ def _build_export_slot_op(
         return outputs
 
     return export_slot_impl
+
+
+def _build_c0_prepare_slot_op(
+    layer: VllmTPUMLAAttention,
+    *,
+    num_slot_chunks: int,
+    layer_idx: int,
+    chunk_cap: int,
+):
+    """Build early KV-scatter + Chunk-0 SC gather op into persistent slot 0."""
+    vllm_context = get_vllm_model_wrapper_context()
+    config = cast("VllmConfig | None", vllm_context.vllm_config)
+    gather_ring = sparse_mla_sc_gather_ring(config)
+    tune_glm52 = _use_glm52_sparse_mla(config)
+    (unified_spec,) = layer.mla_kv_spec
+    num_heads = layer.num_heads
+    lkv_dim = layer.kv_lora_rank
+    rope_dim = layer.qk_rope_head_dim
+
+    def c0_prepare_core(
+        kv_cache_u: jax.Array,
+        kv_c_normed: jax.Array,
+        k_pe: jax.Array,
+        topk_indices: jax.Array,
+        seq_lens: jax.Array,
+        block_tables: jax.Array,
+        query_start_loc: jax.Array,
+        request_distribution: jax.Array,
+        gn0: jax.Array,
+        gr0: jax.Array,
+        slot_lens: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+        return sparse_mla_prepare_chunk0_into_slot(
+            kv_c_normed,
+            k_pe,
+            kv_cache_u,
+            topk_indices,
+            seq_lens,
+            block_tables,
+            query_start_loc,
+            request_distribution,
+            gn0,
+            gr0,
+            slot_lens,
+            num_heads=num_heads,
+            lkv_dim=lkv_dim,
+            rope_dim=rope_dim,
+            num_slot_chunks=num_slot_chunks,
+            layer_idx=layer_idx,
+            chunk_cap=chunk_cap,
+            mesh=vllm_context.mesh,
+            spec=unified_spec,
+            sparsecore_gather_ring=gather_ring,
+            tune_glm52=tune_glm52,
+        )
+
+    layer_id = layer.layer_name.replace(".", "_")
+    op_name = (
+        f"pallas::glm_loop_pp4_c0_prepare_slot{num_slot_chunks}_c{chunk_cap}_{layer_id}"
+    )
+    prep_op = pallas.jax_op(
+        op_name,
+        c0_prepare_core,
+        donate_argnums=(0, 8, 9, 10),
+    )
+
+    def _fake_c0_prepare(
+        kv_cache_u,
+        kv_c_normed,
+        k_pe,
+        topk_indices,
+        seq_lens,
+        block_tables,
+        query_start_loc,
+        request_distribution,
+        gn0,
+        gr0,
+        slot_lens,
+    ):
+        del kv_c_normed, k_pe, seq_lens, block_tables, query_start_loc
+        del request_distribution
+        return (
+            torch.empty_like(kv_cache_u),
+            torch.empty_like(gn0),
+            torch.empty_like(gr0),
+            torch.empty_like(slot_lens),
+            topk_indices.new_empty((topk_indices.size(0),), dtype=torch.int32),
+            torch.empty_like(topk_indices),
+        )
+
+    prep_op.register_fake(_fake_c0_prepare)
+
+    def c0_prepare_impl(
+        unified_cache: torch.Tensor,
+        kv_c_normed: torch.Tensor,
+        k_pe: torch.Tensor,
+        topk_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        block_tables: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        request_distribution: torch.Tensor,
+        slot_nope_0: torch.Tensor,
+        slot_rope_0: torch.Tensor,
+        slot_lens_buf: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        (
+            new_unified,
+            c0_nope,
+            c0_rope,
+            new_lens,
+            kv_lens,
+            phys_idx,
+        ) = prep_op(
+            unified_cache,
+            kv_c_normed,
+            k_pe,
+            topk_indices,
+            seq_lens,
+            block_tables,
+            query_start_loc,
+            request_distribution,
+            slot_nope_0,
+            slot_rope_0,
+            slot_lens_buf,
+        )
+        unified_cache.copy_(new_unified)
+        slot_lens_buf.copy_(new_lens)
+        return c0_nope, c0_rope, kv_lens, phys_idx
+
+    return c0_prepare_impl
+
+
+def _build_c0_attend_slot_op(
+    layer: VllmTPUMLAAttention,
+    *,
+    num_slot_chunks: int,
+    layer_idx: int,
+    chunk_cap: int,
+):
+    """Build Cycle-0 attention op consuming pre-gathered Chunk 0 in slot 0."""
+    vllm_context = get_vllm_model_wrapper_context()
+    config = cast("VllmConfig | None", vllm_context.vllm_config)
+    gather_ring = sparse_mla_sc_gather_ring(config)
+    tune_glm52 = _use_glm52_sparse_mla(config)
+    impl = cast(PallasMLAttentionBackendImpl, layer.impl)
+    k_scale = None
+    if layer.kv_cache_quantized_dtype is not None:
+        _, k_scale, _ = impl._get_kv_scales(layer)
+
+    def _run_attend(
+        kv_cache_u: jax.Array,
+        ql_nope: jax.Array,
+        q_pe: jax.Array,
+        kv_lens: jax.Array,
+        physical_indices: jax.Array,
+        query_start_loc: jax.Array,
+        request_distribution: jax.Array,
+        slot_nope_bufs: tuple[jax.Array, ...],
+        slot_rope_bufs: tuple[jax.Array, ...],
+    ) -> tuple[jax.Array, ...]:
+        out, new_nope, new_rope = sparse_mla_attend_from_chunk0_into_slot(
+            ql_nope,
+            q_pe,
+            kv_cache_u,
+            kv_lens,
+            physical_indices,
+            query_start_loc,
+            request_distribution,
+            slot_nope_bufs,
+            slot_rope_bufs,
+            layer_idx,
+            chunk_cap,
+            vllm_context.mesh,
+            sm_scale=layer.scale,
+            k_scale=k_scale,
+            sparsecore_gather_ring=gather_ring,
+            tune_glm52=tune_glm52,
+        )
+        return out, *new_nope, *new_rope
+
+    if num_slot_chunks == 1:
+
+        def attend_core_1(
+            kv_cache_u: jax.Array,
+            ql_nope: jax.Array,
+            q_pe: jax.Array,
+            kv_lens: jax.Array,
+            physical_indices: jax.Array,
+            query_start_loc: jax.Array,
+            request_distribution: jax.Array,
+            gn0: jax.Array,
+            gr0: jax.Array,
+        ) -> tuple[jax.Array, ...]:
+            return _run_attend(
+                kv_cache_u,
+                ql_nope,
+                q_pe,
+                kv_lens,
+                physical_indices,
+                query_start_loc,
+                request_distribution,
+                (gn0,),
+                (gr0,),
+            )
+
+        core_fn: Any = attend_core_1
+        donate_argnums: tuple[int, ...] = (7, 8)
+    elif num_slot_chunks == 8:
+
+        def attend_core_8(
+            kv_cache_u: jax.Array,
+            ql_nope: jax.Array,
+            q_pe: jax.Array,
+            kv_lens: jax.Array,
+            physical_indices: jax.Array,
+            query_start_loc: jax.Array,
+            request_distribution: jax.Array,
+            gn0: jax.Array,
+            gn1: jax.Array,
+            gn2: jax.Array,
+            gn3: jax.Array,
+            gn4: jax.Array,
+            gn5: jax.Array,
+            gn6: jax.Array,
+            gn7: jax.Array,
+            gr0: jax.Array,
+            gr1: jax.Array,
+            gr2: jax.Array,
+            gr3: jax.Array,
+            gr4: jax.Array,
+            gr5: jax.Array,
+            gr6: jax.Array,
+            gr7: jax.Array,
+        ) -> tuple[jax.Array, ...]:
+            return _run_attend(
+                kv_cache_u,
+                ql_nope,
+                q_pe,
+                kv_lens,
+                physical_indices,
+                query_start_loc,
+                request_distribution,
+                (gn0, gn1, gn2, gn3, gn4, gn5, gn6, gn7),
+                (gr0, gr1, gr2, gr3, gr4, gr5, gr6, gr7),
+            )
+
+        core_fn = attend_core_8
+        donate_argnums = tuple(range(7, 23))
+    else:
+        raise ValueError(
+            f"Unsupported persistent gathered-KV slot chunk count: {num_slot_chunks}"
+        )
+
+    layer_id = layer.layer_name.replace(".", "_")
+    op_name = (
+        f"pallas::glm_loop_pp4_c0_attend_slot{num_slot_chunks}_c{chunk_cap}_{layer_id}"
+    )
+    attend_op = pallas.jax_op(op_name, core_fn, donate_argnums=donate_argnums)
+
+    def _fake_c0_attend(
+        kv_cache_u,
+        ql_nope,
+        q_pe,
+        kv_lens,
+        physical_indices,
+        query_start_loc,
+        request_distribution,
+        *slot_tensors,
+    ):
+        del kv_cache_u, q_pe, kv_lens, physical_indices
+        del query_start_loc, request_distribution
+        out_shape = (ql_nope.size(0), layer.num_heads, layer.kv_lora_rank)
+        return (
+            ql_nope.new_empty(out_shape),
+            *(torch.empty_like(t) for t in slot_tensors),
+        )
+
+    attend_op.register_fake(_fake_c0_attend)
+
+    def c0_attend_impl(
+        unified_cache: torch.Tensor,
+        ql_nope: torch.Tensor,
+        q_pe: torch.Tensor,
+        kv_lens: torch.Tensor,
+        physical_indices: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        request_distribution: torch.Tensor,
+        c0_nope: torch.Tensor,
+        c0_rope: torch.Tensor,
+        slot_nope_bufs: tuple[torch.Tensor, ...],
+        slot_rope_bufs: tuple[torch.Tensor, ...],
+    ) -> torch.Tensor:
+        res = attend_op(
+            unified_cache,
+            ql_nope,
+            q_pe,
+            kv_lens,
+            physical_indices,
+            query_start_loc,
+            request_distribution,
+            c0_nope,
+            *slot_nope_bufs[1:],
+            c0_rope,
+            *slot_rope_bufs[1:],
+        )
+        outputs = res[0]
+        new_nope = res[1 : 1 + num_slot_chunks]
+        new_rope = res[1 + num_slot_chunks : 1 + 2 * num_slot_chunks]
+        for i in range(num_slot_chunks):
+            slot_nope_bufs[i].copy_(new_nope[i])
+        for i in range(num_slot_chunks):
+            slot_rope_bufs[i].copy_(new_rope[i])
+        return outputs
+
+    return c0_attend_impl
 
 
 def _build_prefix_slot_op(
@@ -628,6 +947,8 @@ class PrefillPP4Cycle0MLAAttention(VllmTPUMLAAttention):
     supported_pcp_sharding_plans: ClassVar[frozenset[PcpShardingPlanName]] = frozenset()
     _pp4_slot_layer_idx: int
     _pp4_export_slot_ops: dict[int, Any]
+    _pp4_c0_prepare_ops: dict[int, Any]
+    _pp4_c0_attend_ops: dict[int, Any]
 
     @classmethod
     def bind(
@@ -640,6 +961,8 @@ class PrefillPP4Cycle0MLAAttention(VllmTPUMLAAttention):
         bound = cast(PrefillPP4Cycle0MLAAttention, mla_attn)
         bound._pp4_slot_layer_idx = slot_layer_idx
         bound._pp4_export_slot_ops = {}
+        bound._pp4_c0_prepare_ops = {}
+        bound._pp4_c0_attend_ops = {}
         return bound
 
     def prebuild_slot_export_op(
@@ -652,6 +975,100 @@ class PrefillPP4Cycle0MLAAttention(VllmTPUMLAAttention):
             layer_idx=layer_idx,
             chunk_cap=chunk_cap,
         )
+        if (
+            len(self.mla_kv_spec) == 1
+            and self.mla_kv_spec[0].cache_type is KVCacheType.UNIFIED
+        ):
+            self._pp4_c0_prepare_ops[num_slot_chunks] = _build_c0_prepare_slot_op(
+                self,
+                num_slot_chunks=num_slot_chunks,
+                layer_idx=layer_idx,
+                chunk_cap=chunk_cap,
+            )
+            self._pp4_c0_attend_ops[num_slot_chunks] = _build_c0_attend_slot_op(
+                self,
+                num_slot_chunks=num_slot_chunks,
+                layer_idx=layer_idx,
+                chunk_cap=chunk_cap,
+            )
+
+    def prepare_chunk0(
+        self,
+        unified_cache: torch.Tensor,
+        kv_c_normed: torch.Tensor,
+        k_pe: torch.Tensor,
+        topk_indices: torch.Tensor,
+        attn_metadata: Any,
+        gkv_slot: GkvSlotHandle,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        impl = cast(PallasMLAttentionBackendImpl, self.impl)
+        kv_c_normed_flat, k_pe_flat = impl._quantized_kv_latents(
+            self, kv_c_normed, k_pe
+        )
+        prep_op = self._pp4_c0_prepare_ops.get(gkv_slot.num_chunks)
+        if prep_op is None:
+            prep_op = _build_c0_prepare_slot_op(
+                self,
+                num_slot_chunks=gkv_slot.num_chunks,
+                layer_idx=self._pp4_slot_layer_idx,
+                chunk_cap=gkv_slot.chunk_cap,
+            )
+            self._pp4_c0_prepare_ops[gkv_slot.num_chunks] = prep_op
+        return prep_op(
+            unified_cache,
+            kv_c_normed_flat,
+            k_pe_flat,
+            topk_indices,
+            attn_metadata.seq_lens,
+            attn_metadata.block_tables,
+            attn_metadata.query_start_loc,
+            attn_metadata.request_distribution,
+            gkv_slot.nope_chunks[0],
+            gkv_slot.rope_chunks[0],
+            gkv_slot.kv_lens,
+        )
+
+    def attend_from_chunk0(
+        self,
+        unified_cache: torch.Tensor,
+        q: tuple[torch.Tensor, torch.Tensor],
+        c0_nope: torch.Tensor,
+        c0_rope: torch.Tensor,
+        kv_lens: torch.Tensor,
+        physical_indices: torch.Tensor,
+        attn_metadata: Any,
+        gkv_slot: GkvSlotHandle,
+        output: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        q_nope, q_pe = q
+        input_dtype = q_nope.dtype
+        attn_heads = q_nope.shape[-2]
+        ql_nope = project_q_nope(self, q_nope)
+        ql_nope_flat = ql_nope.view(-1, attn_heads, self.kv_lora_rank)
+        q_pe_flat = q_pe.view(-1, attn_heads, self.qk_rope_head_dim)
+        attend_op = self._pp4_c0_attend_ops.get(gkv_slot.num_chunks)
+        if attend_op is None:
+            attend_op = _build_c0_attend_slot_op(
+                self,
+                num_slot_chunks=gkv_slot.num_chunks,
+                layer_idx=self._pp4_slot_layer_idx,
+                chunk_cap=gkv_slot.chunk_cap,
+            )
+            self._pp4_c0_attend_ops[gkv_slot.num_chunks] = attend_op
+        outputs = attend_op(
+            unified_cache,
+            ql_nope_flat,
+            q_pe_flat,
+            kv_lens,
+            physical_indices,
+            attn_metadata.query_start_loc,
+            attn_metadata.request_distribution,
+            c0_nope,
+            c0_rope,
+            gkv_slot.nope_chunks,
+            gkv_slot.rope_chunks,
+        )
+        return project_out(self, outputs, input_dtype, output)
 
     def forward(
         self,
@@ -938,6 +1355,35 @@ class PrefillPP4Cycle1MLAAttention(VllmTPUMLAAttention):
         return project_out(self, outputs, input_dtype, output)
 
 
+def _project_and_split_q(
+    wrapper: Any,
+    q_c: torch.Tensor | None,
+    hidden_states: torch.Tensor,
+) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]:
+    """Run q_a_layernorm + q_b_proj (or q_proj) and split into (q_nope, q_pe)."""
+    if q_c is not None:
+        q_c = wrapper.q_a_layernorm(q_c)
+        q = wrapper.q_b_proj(q_c)[0]
+    else:
+        q = wrapper.q_proj(hidden_states)[0]
+    q = q.view(-1, wrapper.num_heads * wrapper.dcp_group_size, wrapper.qk_head_dim)
+    q_nope, q_pe = q.split([wrapper.qk_nope_head_dim, wrapper.qk_rope_head_dim], dim=-1)
+    return q_c, q_nope, q_pe
+
+
+def _finalize_mla_output(
+    wrapper: Any,
+    attn_out: torch.Tensor,
+    hidden_states: torch.Tensor,
+    output_gate: torch.Tensor | None,
+) -> torch.Tensor:
+    if output_gate is not None:
+        attn_out *= output_gate.sigmoid()
+    elif wrapper.g_proj is not None:
+        attn_out *= wrapper.g_proj(hidden_states)[0].sigmoid()
+    return wrapper.o_proj(attn_out)[0]
+
+
 def forward_pp4_mla_wrapper(
     wrapper: Any,
     positions: torch.Tensor,
@@ -947,15 +1393,90 @@ def forward_pp4_mla_wrapper(
 ) -> torch.Tensor:
     """Run ``VllmTPUMultiHeadLatentAttentionWrapper`` with explicit ``gkv_slot``."""
     q_c, kv_lora, output_gate = wrapper._project_qkv_a(hidden_states)
-    if q_c is not None:
-        q_c = wrapper.q_a_layernorm(q_c)
-        q = wrapper.q_b_proj(q_c)[0]
-    else:
-        q = wrapper.q_proj(hidden_states)[0]
-    kv_c_normed, k_pe = wrapper._split_kv_lora(kv_lora)
 
-    q = q.view(-1, wrapper.num_heads * wrapper.dcp_group_size, wrapper.qk_head_dim)
-    q_nope, q_pe = q.split([wrapper.qk_nope_head_dim, wrapper.qk_rope_head_dim], dim=-1)
+    # Shared-Indexer Cycle-0 early Chunk-0 SC gather:
+    # topk_indices is already available at layer entry, so write this layer's
+    # KV cache first (preserving strict KV-write causality), launch Chunk-0
+    # SparseCore gather immediately into GKV slot 0, and overlap it with
+    # q_a_layernorm -> q_b_proj -> q_pe RoPE before W_UK_T transposes.
+    mla_attn = wrapper.mla_attn
+    if (
+        gkv_slot is not None
+        and isinstance(mla_attn, PrefillPP4Cycle0MLAAttention)
+        and wrapper.is_sparse
+        and (wrapper.indexer is None or wrapper.skip_topk)
+        and q_c is not None
+        and kv_lora.dtype == torch.bfloat16
+    ):
+        attn_metadata, _, kv_cache, _ = get_attention_context(mla_attn.layer_name)
+        is_unified_kv = (
+            isinstance(kv_cache, (tuple, list))
+            and len(kv_cache) == 1
+            and len(mla_attn.mla_kv_spec) == 1
+            and mla_attn.mla_kv_spec[0].cache_type is KVCacheType.UNIFIED
+        )
+        rotary_emb = wrapper.rotary_emb
+        rotary_params = (
+            extract_rotary_cos_sin(rotary_emb, positions, kv_lora)
+            if rotary_emb is not None
+            else None
+        )
+        if is_unified_kv and (rotary_emb is None or rotary_params is not None):
+            kv_c_normed, k_pe = wrapper._split_kv_lora(kv_lora)
+            k_pe = k_pe.unsqueeze(1)
+            if rotary_params is not None and rotary_emb is not None:
+                cos, sin, is_neox = rotary_params
+                k_pe_dtype = k_pe.dtype
+                k_pe = rotate_fp32(
+                    k_pe,
+                    cos,
+                    sin,
+                    num_tokens=k_pe.shape[0],
+                    head_size=rotary_emb.head_size,
+                    rotary_dim=rotary_emb.rotary_dim,
+                    is_neox_style=is_neox,
+                ).to(dtype=k_pe_dtype)
+            topk_index = wrapper.topk_indices_buffer
+            assert topk_index is not None
+            topk_indices = topk_index[: hidden_states.shape[0]]
+            c0_nope, c0_rope, kv_lens, phys_idx = mla_attn.prepare_chunk0(
+                kv_cache[0],
+                kv_c_normed,
+                k_pe,
+                topk_indices,
+                attn_metadata,
+                gkv_slot,
+            )
+            _, q_nope, q_pe = _project_and_split_q(wrapper, q_c, hidden_states)
+            if rotary_params is not None and rotary_emb is not None:
+                cos, sin, is_neox = rotary_params
+                q_pe_dtype = q_pe.dtype
+                q_pe = rotate_fp32(
+                    q_pe,
+                    cos,
+                    sin,
+                    num_tokens=q_pe.shape[0],
+                    head_size=rotary_emb.head_size,
+                    rotary_dim=rotary_emb.rotary_dim,
+                    is_neox_style=is_neox,
+                ).to(dtype=q_pe_dtype)
+            # Let Chunk-0 SC gather overlap both q_b_proj + q_pe RoPE and
+            # W_UK_T (project_q_nope inside attend_from_chunk0) before attend_op
+            # consumes c0_nope/c0_rope.
+            attn_out = mla_attn.attend_from_chunk0(
+                kv_cache[0],
+                (q_nope, q_pe),
+                c0_nope,
+                c0_rope,
+                kv_lens,
+                phys_idx,
+                attn_metadata,
+                gkv_slot,
+            )
+            return _finalize_mla_output(wrapper, attn_out, hidden_states, output_gate)
+
+    q_c, q_nope, q_pe = _project_and_split_q(wrapper, q_c, hidden_states)
+    kv_c_normed, k_pe = wrapper._split_kv_lora(kv_lora)
     k_pe = k_pe.unsqueeze(1)
 
     if wrapper.rotary_emb is not None:
@@ -980,13 +1501,9 @@ def forward_pp4_mla_wrapper(
         (q_nope, q_pe),
         kv_c_normed,
         k_pe,
-        output_shape=(q.shape[0], wrapper.num_heads * wrapper.v_head_dim),
+        output_shape=(q_nope.shape[0], wrapper.num_heads * wrapper.v_head_dim),
         topk_indices=topk_indices,
         q_dcp_replicated=None,
         gkv_slot=gkv_slot,
     )
-    if output_gate is not None:
-        attn_out *= output_gate.sigmoid()
-    elif wrapper.g_proj is not None:
-        attn_out *= wrapper.g_proj(hidden_states)[0].sigmoid()
-    return wrapper.o_proj(attn_out)[0]
+    return _finalize_mla_output(wrapper, attn_out, hidden_states, output_gate)
