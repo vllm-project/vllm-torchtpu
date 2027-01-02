@@ -514,6 +514,7 @@ def _make_sample_runner(
         _tp_rank0_mask=None,
         _fence_spec_kv_under_token_copy=False,
         _is_dspark_pd_producer=False,
+        _serialize_copy_wait=False,
         is_pooling_model=False,
         max_num_reqs=max_num_reqs,
         num_tokens_paddings=[16, 32, 64, 128],

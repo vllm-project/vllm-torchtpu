@@ -2078,6 +2078,54 @@ class TestTPURunner:
         assert self.runner.mrope_positions.np.dtype == np.int32
 
     @pytest.mark.parametrize(
+        ("additional_config", "expected_mode", "expected_serialize"),
+        [
+            ({}, "full", False),
+            (
+                {"tpu_stage_timing_mode": "cpu", "tpu_serialize_copy_wait": True},
+                "cpu",
+                True,
+            ),
+        ],
+    )
+    def test_init_reads_stage_timing_mode_and_serialize_copy_wait(
+        self,
+        additional_config: dict[str, object],
+        expected_mode: str,
+        expected_serialize: bool,
+    ):
+        """TPUModelRunner.__init__ wires tpu_stage_timing_mode and
+        tpu_serialize_copy_wait from vllm_config.additional_config."""
+        self.runner.vllm_config.additional_config = additional_config
+        self.runner.dtype = torch.bfloat16
+        self.runner.parallel_config = self.runner.vllm_config.parallel_config
+        self.runner.uses_mrope = False
+        self.runner.supports_mm_inputs = False
+        self.runner.input_batch = SimpleNamespace()
+
+        with (
+            patch.object(GPUModelRunner, "__init__", return_value=None),
+            patch(
+                "vllm_torchtpu.runner.tpu_runner._torch_tpu_wrapper",
+                side_effect=lambda: contextlib.nullcontext(),
+            ),
+            patch("vllm_torchtpu.runner.tpu_runner._validate_libtpu_version"),
+            patch.object(
+                TPUModelRunner, "_create_mesh_for_parallelism", return_value=MagicMock()
+            ),
+        ):
+            TPUModelRunner.__init__(
+                self.runner,
+                self.runner.vllm_config,
+                self.mock_device,
+                profiler_rank=0,
+                profiler_world_size=1,
+            )
+
+        assert self.runner._stage_timing._mode == expected_mode
+        assert self.runner._serialize_copy_wait is expected_serialize
+
+    @pytest.mark.parametrize(
         ("pp_is_last", "runner_type", "expect_tracker"),
         [
             (True, "generate", True),

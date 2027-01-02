@@ -23,6 +23,11 @@ from dataclasses import dataclass
 
 from torch_tpu._internal.stream.streams import TpuEvent
 
+from vllm_torchtpu.additional_config_flags import STAGE_TIMING_MODE_VALUES
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
+
 
 @dataclass
 class _PendingTiming:
@@ -37,21 +42,35 @@ class RunnerStageTiming:
 
     MAX_IN_FLIGHT_DEVICE_TIMINGS = 1024
 
-    def __init__(self, rank: int):
+    def __init__(self, rank: int, mode: str = "full"):
         self._rank = str(rank)
         self._cpu_samples: list[tuple[str, str, float]] = []
         # Includes active stages; saturation keeps CPU samples only.
         self._pending: deque[_PendingTiming] = deque()
+        if mode not in STAGE_TIMING_MODE_VALUES:
+            raise ValueError(f"Unsupported stage timing mode: {mode!r}")
+        self._mode = mode
+        if mode != "full":
+            logger.info("Runner stage timing mode=%s rank=%s", mode, self._rank)
 
     @contextlib.contextmanager
     def host_stage(self, stage: str) -> Iterator[None]:
+        if self._mode == "off":
+            yield
+            return
         cpu_start = time.perf_counter()
         yield
         self._cpu_samples.append((self._rank, stage, time.perf_counter() - cpu_start))
 
     @contextlib.contextmanager
     def stage(self, stage: str) -> Iterator[None]:
-        if len(self._pending) >= self.MAX_IN_FLIGHT_DEVICE_TIMINGS:
+        if self._mode == "off":
+            yield
+            return
+        if (
+            self._mode == "cpu"
+            or len(self._pending) >= self.MAX_IN_FLIGHT_DEVICE_TIMINGS
+        ):
             with self.host_stage(stage):
                 yield
             return
@@ -76,6 +95,8 @@ class RunnerStageTiming:
         self,
     ) -> tuple[list[tuple[str, str, float]], list[tuple[str, str, float]]]:
         cpu, self._cpu_samples = self._cpu_samples, []
+        if self._mode != "full":
+            return cpu, []
         device = []
         while self._pending:
             pending = self._pending[0]

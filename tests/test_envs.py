@@ -119,6 +119,8 @@ def test_startup_rejects_use_tpu_pcp_manager_env(monkeypatch, vllm_config, value
         "tpu_moe_remote_scatter",
         "tpu_attn_batched_rpa",
         "tpu_emit_placement",
+        "tpu_gc_worker",
+        "tpu_serialize_copy_wait",
         "tpu_stage3_park_send_registration",
         "tpu_newreq_blkarr",
     ],
@@ -130,6 +132,17 @@ def test_startup_rejects_non_bool_additional_config(monkeypatch, vllm_config, ke
     vllm_config.additional_config = {key: "true"}
 
     with pytest.raises(ValueError, match=key):
+        TpuPlatform.check_and_update_config(vllm_config)
+
+
+@pytest.mark.parametrize("value", ["invalid", True, 0, None])
+def test_startup_rejects_invalid_stage_timing_mode(monkeypatch, vllm_config, value):
+    monkeypatch.delenv(REMOVED, raising=False)
+    monkeypatch.delenv("TPU_MOE_TOPK_WEIGHTS_FLOAT32", raising=False)
+    monkeypatch.delenv("USE_TPU_PCP_MANAGER", raising=False)
+    vllm_config.additional_config = {"tpu_stage_timing_mode": value}
+
+    with pytest.raises(ValueError, match="tpu_stage_timing_mode"):
         TpuPlatform.check_and_update_config(vllm_config)
 
 

@@ -122,6 +122,21 @@ STAGE3_PARK_SEND_REGISTRATION_KEY = "tpu_stage3_park_send_registration"
 # HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
 NEWREQ_BLKARR_KEY = "tpu_newreq_blkarr"
 
+# Opt-in lockstep generation-2 GC scheduling on TPU workers
+# (runner/gc_worker.py). Host-only; listed in
+# HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
+GC_WORKER_KEY = "tpu_gc_worker"
+
+# Opt-in serialization of concurrent AsyncTPUCopyState.wait() calls across the
+# worker main thread and async-output thread. Host-only; listed in
+# HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
+SERIALIZE_COPY_WAIT_KEY = "tpu_serialize_copy_wait"
+
+# Runner stage timing mode ("full"|"cpu"|"off", default "full"). Host-only;
+# listed in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
+STAGE_TIMING_MODE_KEY = "tpu_stage_timing_mode"
+STAGE_TIMING_MODE_VALUES = frozenset({"full", "cpu", "off"})
+
 
 def _additional_config(vllm_config: "VllmConfig | None") -> dict[str, Any] | None:
     if vllm_config is None:
@@ -201,6 +216,20 @@ def defer_kv_connector_init_enabled(vllm_config: "VllmConfig | None") -> bool:
     return additional_config_bool(
         vllm_config, DEFER_KV_CONNECTOR_INIT_KEY, default=True
     )
+
+
+def stage_timing_mode(vllm_config: "VllmConfig | None") -> str:
+    """Returns `additional_config['tpu_stage_timing_mode']` (`full|cpu|off`)."""
+    additional_config = _additional_config(vllm_config)
+    if additional_config is None:
+        return "full"
+    value = additional_config.get(STAGE_TIMING_MODE_KEY, "full")
+    if not isinstance(value, str) or value not in STAGE_TIMING_MODE_VALUES:
+        raise ValueError(
+            f"additional_config[{STAGE_TIMING_MODE_KEY!r}] must be one of "
+            f"{sorted(STAGE_TIMING_MODE_VALUES)}, got {value!r}"
+        )
+    return value
 
 
 # The local directory MoE routing counts are written to (moe_routing_counts.py);

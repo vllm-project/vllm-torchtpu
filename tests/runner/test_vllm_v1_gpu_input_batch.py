@@ -406,6 +406,11 @@ def test_swap_states_in_input_batch(device: str, batch_size: int, swap_list: lis
 
     input_batch.refresh_metadata()
     ref_input_batch.refresh_metadata()
+    # Non-pooling TPU refresh_metadata skips rebuilding sampling_metadata;
+    # populate it explicitly here so _compare_objs still checks SamplingMetadata
+    # and the device sampling buffers after swap_states().
+    input_batch.sampling_metadata = input_batch._make_sampling_metadata()
+    ref_input_batch.sampling_metadata = ref_input_batch._make_sampling_metadata()
 
     _compare_objs(input_batch, ref_input_batch)
 

@@ -87,7 +87,12 @@ from vllm.v1.outputs import (
 )
 
 from vllm_torchtpu import envs, model_features, rope_in_graph_flag, rope_patch, utils
-from vllm_torchtpu.additional_config_flags import moe_routing_counts_dir
+from vllm_torchtpu.additional_config_flags import (
+    SERIALIZE_COPY_WAIT_KEY,
+    additional_config_bool,
+    moe_routing_counts_dir,
+    stage_timing_mode,
+)
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.compilation.decorators import tpu_compile
@@ -200,6 +205,7 @@ from vllm_torchtpu.runner import (
     candidate_sampling,
     chunk_processors,
     distributed_sampling,
+    gc_worker,
     gdn_two_slot,
     greedy_top_tokens,
     mm_encoder_rows,
@@ -300,6 +306,16 @@ from vllm_torchtpu.utils import fresh_buffer, synchronize_device, synchronize_te
 if TYPE_CHECKING:
     from vllm.model_executor.models.interfaces import SupportsPP
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
+
+
+def _reqvec_batched_arange(
+    num_scheduled_tokens_per_req: np.ndarray, dtype: np.dtype
+) -> np.ndarray:
+    """Vectorized batched arange: e.g. [2, 5, 3] -> [0, 1, 0, 1, 2, 3, 4, 0, 1, 2]."""
+    n64 = num_scheduled_tokens_per_req.astype(np.int64)
+    return np.arange(int(n64.sum()), dtype=dtype) - np.repeat(
+        np.cumsum(n64) - n64, n64
+    ).astype(dtype)
 
 
 @dataclass
@@ -1439,7 +1455,12 @@ class TPUModelRunner(GPUModelRunner):
         self._distributed_sampling_owner: torch.nn.Module | None = None
 
         self._init_phased_profiling()
-        self._stage_timing = RunnerStageTiming(profiler_rank)
+        self._stage_timing = RunnerStageTiming(
+            profiler_rank, mode=stage_timing_mode(vllm_config)
+        )
+        self._serialize_copy_wait = additional_config_bool(
+            vllm_config, SERIALIZE_COPY_WAIT_KEY
+        )
 
     def _init_token_buckets_and_host_buffers(self, vllm_config: VllmConfig) -> None:
         """Resolves per-rank and global token buckets and pre-sizes CPU staging
@@ -3077,12 +3098,10 @@ class TPUModelRunner(GPUModelRunner):
     def _prepare_async_token_substitution_indices(
         self, start_index: int, num_reqs: int, num_scheduled_tokens_per_req: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray]:
-        if self._pre_async_results is None:
+        pre = self._pre_async_results
+        if pre is None or num_reqs == 0:
             return np.array([], dtype=np.int32), np.array([], dtype=np.int32)
 
-        token_in_tpu_cur_input_indices_list = []
-        token_in_tpu_pre_next_tokens_indices_list = []
-        acc_cur_len = 0
         pcp_manager = self.pcp_manager
         pcp_plan = None if pcp_manager is None else pcp_manager.sharding_plan
 
@@ -3091,41 +3110,45 @@ class TPUModelRunner(GPUModelRunner):
         stride = 1
         if (
             self.speculative_config is not None
-            and self._pre_async_results.spec_decode_num_rejected_tokens is not None
+            and pre.spec_decode_num_rejected_tokens is not None
         ):
             stride = 1 + self.speculative_config.num_speculative_tokens
 
-        for i in range(num_reqs):
-            req_id = self.input_batch.req_ids[start_index + i]
-            n_sched = int(num_scheduled_tokens_per_req[i])
-            acc_cur_len += n_sched
-            assert req_id is not None
-            if req_id not in self._pre_async_results.req_id_to_index_copy:
-                continue
-
-            # Map this request's last `n_sched` input slots to its source span
-            # `[position*stride .. +n_sched-1]`. Non-spec (stride 1, n_sched 1)
-            # reduces to the original single-slot mapping.
-            src_start = self._pre_async_results.req_id_to_index_copy[req_id] * stride
-            for j in range(n_sched):
-                request_major_index = acc_cur_len - n_sched + j
-                cur_input_index = (
-                    pcp_plan.local_index_for_request_major_token(request_major_index)
-                    if pcp_plan is not None
-                    else request_major_index
-                )
-                if cur_input_index is None:
-                    continue
-                token_in_tpu_cur_input_indices_list.append(cur_input_index)
-                token_in_tpu_pre_next_tokens_indices_list.append(src_start + j)
-
-        if len(token_in_tpu_cur_input_indices_list) > 0:
-            return (
-                np.array(token_in_tpu_cur_input_indices_list, dtype=np.int32),
-                np.array(token_in_tpu_pre_next_tokens_indices_list, dtype=np.int32),
-            )
-        else:
+        ids = self.input_batch.req_ids[start_index : start_index + num_reqs]
+        assert all(r is not None for r in ids)
+        copy_map = pre.req_id_to_index_copy
+        n = np.asarray(num_scheduled_tokens_per_req[:num_reqs], dtype=np.int64)
+        keep = np.fromiter((r in copy_map for r in ids), dtype=bool, count=num_reqs)
+        rep_n = n[keep]
+        total = int(rep_n.sum())
+        if total == 0:
             return np.array([], dtype=np.int32), np.array([], dtype=np.int32)
+
+        starts = np.cumsum(n) - n
+        src_pos = np.fromiter(
+            (copy_map[r] for r in ids if r in copy_map),
+            dtype=np.int64,
+            count=int(keep.sum()),
+        )
+        offs = np.arange(total, dtype=np.int64) - np.repeat(
+            np.cumsum(rep_n) - rep_n, rep_n
+        )
+        request_major = np.repeat(starts[keep], rep_n) + offs
+        src = np.repeat(src_pos * stride, rep_n) + offs
+        if pcp_plan is not None:
+            mapped_cur: list[int] = []
+            mapped_src: list[int] = []
+            for rm_idx, src_idx in zip(request_major.tolist(), src.tolist()):
+                local_idx = pcp_plan.local_index_for_request_major_token(rm_idx)
+                if local_idx is not None:
+                    mapped_cur.append(local_idx)
+                    mapped_src.append(src_idx)
+            if not mapped_cur:
+                return np.array([], dtype=np.int32), np.array([], dtype=np.int32)
+            return np.array(mapped_cur, dtype=np.int32), np.array(
+                mapped_src, dtype=np.int32
+            )
+        return request_major.astype(np.int32), src.astype(np.int32)
 
     def _apply_async_token_substitution(
         self,
@@ -3372,6 +3395,8 @@ class TPUModelRunner(GPUModelRunner):
             else scheduler_output
         )
         result = super()._update_states(base_output)
+        if gc_worker.is_policy_on():
+            gc_worker.untrack_new(self.requests, scheduler_output)
         self._min_tokens.discard(scheduler_output.finished_req_ids)
         for new_req in scheduler_output.scheduled_new_reqs:
             self._min_tokens.add(new_req.req_id, new_req.sampling_params)
@@ -3419,11 +3444,15 @@ class TPUModelRunner(GPUModelRunner):
         if max_gen_len == 1:
             valid_sampled_token_ids = pre_next_tokens_cpu.tolist()
         else:
-            valid_mask = pre_next_tokens_cpu != INVALID_TOKEN_ID
-            gen_lens = valid_mask.sum(dim=1).tolist()
-            valid_sampled_token_ids = [
-                seq.tolist() for seq in pre_next_tokens_cpu[valid_mask].split(gen_lens)
-            ]
+            arr = pre_next_tokens_cpu.numpy()
+            valid_np = arr != INVALID_TOKEN_ID
+            gen_lens = valid_np.sum(axis=1).tolist()
+            flat = arr[valid_np].tolist()
+            valid_sampled_token_ids = []
+            off = 0
+            for n_ in gen_lens:
+                valid_sampled_token_ids.append(flat[off : off + n_])
+                off += n_
 
         for i in pre_discard_sampled_tokens_req_indices:
             valid_sampled_token_ids[i].clear()
@@ -3945,8 +3974,8 @@ class TPUModelRunner(GPUModelRunner):
 
             # Get batched arange.
             # E.g., [2, 5, 3] -> [0, 1, 0, 1, 2, 3, 4, 0, 1, 2]
-            arange = np.concatenate(
-                [self.arange_np[:n] for n in num_scheduled_tokens_per_req]
+            arange = _reqvec_batched_arange(
+                num_scheduled_tokens_per_req, self.arange_np.dtype
             )
 
             # Get positions.
@@ -4131,15 +4160,16 @@ class TPUModelRunner(GPUModelRunner):
             assert self._pre_async_results is not None
             seq_idx_np = np.full(target_num_reqs, -1, dtype=np.int32)
             pos_idx_np = np.full(padded_total_num_scheduled_tokens, -1, dtype=np.int32)
-            acc = 0
-            for i in range(num_reqs):
-                req_id = self.input_batch.req_ids[start_index + i]
-                n_sched = int(num_scheduled_tokens_per_req[i])
-                pos = self._pre_async_results.req_id_to_index_copy.get(req_id)
-                if pos is not None:
-                    seq_idx_np[i] = pos
-                    pos_idx_np[acc : acc + n_sched] = pos
-                acc += n_sched
+            if num_reqs > 0:
+                copy_map = self._pre_async_results.req_id_to_index_copy
+                ids = self.input_batch.req_ids[start_index : start_index + num_reqs]
+                pos = np.fromiter(
+                    (copy_map.get(r, -1) for r in ids), dtype=np.int32, count=num_reqs
+                )
+                seq_idx_np[:num_reqs] = pos
+                rep = np.repeat(pos, num_scheduled_tokens_per_req[:num_reqs])
+                m = min(rep.shape[0], pos_idx_np.shape[0])
+                pos_idx_np[:m] = rep[:m]
             rejected_seq_idx = self._upload_unless_unchanged(
                 "rejected_seq_idx", torch.from_numpy(seq_idx_np)
             )
@@ -6820,6 +6850,7 @@ class TPUModelRunner(GPUModelRunner):
                     combined_selected_tokens_real_lens,
                     logprobs=logprobs_chunks,
                     logprobs_max_cols=logprob_plan.max_cols,
+                    serialize_wait=self._serialize_copy_wait,
                 )
         routed_experts_output = None
         if self._routed_experts is not None:
@@ -6831,6 +6862,7 @@ class TPUModelRunner(GPUModelRunner):
             )
 
         if self.scheduler_config.async_scheduling:
+            gc_worker.step_wait()
             self._modify_prev_results()
 
         # Unified eagle3 draft propose -- ONE call serving both sync and async
@@ -10443,6 +10475,7 @@ class TPUModelRunner(GPUModelRunner):
         self._pp_pending_kv_save_nan_check = None
         if scheduler_output is None:
             return EMPTY_MODEL_RUNNER_OUTPUT
+        gc_worker.step_wait()
         self.maybe_wait_for_kv_save(nan_check)
         kv_connector_output = self._build_kv_connector_output(scheduler_output)
         if kv_connector_output is None:

@@ -37,6 +37,7 @@ import vllm_torchtpu as plugin
 from vllm_torchtpu import patch_registry, tpu_info, utils
 from vllm_torchtpu.distributed.pp_slices import PipelineSlices
 from vllm_torchtpu.distributed.sequence_parallel import SequenceParallelLinear
+from vllm_torchtpu.runner import gc_worker
 from vllm_torchtpu.runner.model_adapters import ModelAdapter
 from vllm_torchtpu.runner.routed_experts import RoutedExpertsCapture
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
@@ -1984,6 +1985,10 @@ def test_compile_or_warm_up_orders_heap_release_barrier_and_kv_connector_registr
             side_effect=lambda: events.append("freeze_gc_heap"),
         ),
         patch(
+            "vllm_torchtpu.worker.tpu_worker.gc_worker.start",
+            side_effect=lambda _w: events.append("gc_worker_start"),
+        ),
+        patch(
             "vllm_torchtpu.worker.tpu_worker.maybe_attach_gc_debug_callback",
             side_effect=lambda: events.append("gc_debug_callback"),
         ),
@@ -1999,9 +2004,33 @@ def test_compile_or_warm_up_orders_heap_release_barrier_and_kv_connector_registr
         "cpu_barrier:True",
         "register_kv_connector_caches",
         "freeze_gc_heap",
+        "gc_worker_start",
         "gc_debug_callback",
         "release_free_host_heap",
     ]
+
+
+def test_compile_or_warm_up_starts_gc_worker_when_enabled():
+    saved_thresh = gc.get_threshold()
+    gc_worker._reset_for_tests()
+    worker = _warmup_worker(
+        additional_config={"tpu_gc_worker": True},
+        scheduler_config=SimpleNamespace(async_scheduling=True),
+        rank=0,
+        local_rank=0,
+    )
+    try:
+        with (
+            patch("vllm_torchtpu.worker.tpu_worker.freeze_gc_heap"),
+            patch("vllm_torchtpu.worker.tpu_worker._drop_traced_module_refs"),
+            patch("vllm_torchtpu.worker.tpu_worker.maybe_attach_gc_debug_callback"),
+        ):
+            TPUWorker.compile_or_warm_up_model(worker)
+        assert gc_worker._W.started is True
+        assert gc_worker.is_policy_on() is True
+    finally:
+        gc_worker._reset_for_tests()
+        gc.set_threshold(*saved_thresh)
 
 
 @pytest.mark.parametrize(
