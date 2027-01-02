@@ -404,6 +404,7 @@ class DsV4KVCacheAllocator:
             )
             runner.num_blocks_per_most_len_req = pages
         runner._attention_capacity.clear()
+        runner._draft_attention_capacity.clear()
         runner._decode_device_cache_key = None
         logger.info(
             "DeepSeek-V4 requests per forward: %d (max_model_len), %s "

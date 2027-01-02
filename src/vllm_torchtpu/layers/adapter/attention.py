@@ -1921,8 +1921,53 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 kv_update_only=True,
             )
 
-    def runs_batched_rpa_schedule(self) -> bool:
-        return False
+    def runs_batched_rpa_schedule(self, kv_cache: torch.Tensor | None = None) -> bool:
+        """Whether the runner checks this layer's steps against the schedule
+        capacity of the shared batched RPA package: one batched pass and no
+        sliding window. A layer on another kernel entry reads nothing else.
+        ``kv_cache`` is the layer's bound KV cache, on which forward runs the
+        kernel at kv_page_head_size; without one, at ``head_size``."""
+        if self._kernel_entry is not _pallas_rpa_kernel_batched:
+            return False
+        # The hd64 kernel runs only a query of width 64; a head-size-64
+        # layer padded to a wider page runs the batched kernel.
+        kernel_head_size = (
+            self.head_size if kv_cache is None else self.kv_page_head_size(kv_cache)
+        )
+        other_kernel = (
+            self._pcp_streaming
+            or self.dcp_world_size > 1
+            or self.kv_replicated_over_dcp
+            or self.sharded_draft_dcp is not None
+            or kernel_head_size == 64
+            or self._batched_rpa_module != SHARED_BATCHED_RPA_PACKAGE
+        )
+        return not other_kernel and self.sliding_window is None
+
+    def kv_page_head_size(self, kv_cache: torch.Tensor) -> int:
+        """The head width forward runs the kernel at on ``kv_cache``: the
+        page's when another spec defines a wider page, else ``head_size``."""
+        if self._turboquant_preset is not None:
+            # A TurboQuant layer's per-token FP4 page is never padded.
+            return self.head_size
+        # SEQ_ALONG_LANE places `page_size` on the last axis and the packed
+        # `head_dim` axes at `[-3, -2]` (indexed from the end so both 5D
+        # layer-major and 6D block-major pools resolve identically).
+        if kv_cache.ndim == 4:
+            pool_head_dim = self.head_size
+        elif self._pool_is_seq_along_lane:
+            pool_head_dim = kv_cache.shape[-3] * kv_cache.shape[-2]
+        else:
+            pool_head_dim = kv_cache.shape[-1]
+        # A layer writing its own native page is never padded, even when the
+        # page is wider than head_size (the head_dim=64 page packs K and V along
+        # its last axis). Only a page defined by another spec is padded.
+        native_page = PallasAttentionBackend.get_kv_cache_shape(
+            1, 1, self.num_kv_heads, self.head_size, kv_cache.dtype
+        )[2:]
+        return self.head_size + kv_page_head_padding(
+            tuple(kv_cache.shape[-3:]), native_page, pool_head_dim, self.head_size
+        )
 
     def process_weights_after_loading(self, act_dtype: torch.dtype):
         """Process sinks after model loading - convert to float32 as required
@@ -2054,28 +2099,9 @@ class PallasAttentionBackendImpl(AttentionImpl):
         #
         # Only the head dim is reconciled. A layer whose `num_kv_heads`
         # disagrees with the pool's would write the wrong slots and padding
-        # cannot fix that, so the two must already agree.
-        # SEQ_ALONG_LANE places `page_size` on the last axis and the packed
-        # `head_dim` axes at `[-3, -2]` (indexed from the end so both 5D
-        # layer-major and 6D block-major pools resolve identically).
-        if kv_cache.ndim == 4:
-            pool_head_dim = self.head_size
-        elif self._pool_is_seq_along_lane:
-            pool_head_dim = kv_cache.shape[-3] * kv_cache.shape[-2]
-        else:
-            pool_head_dim = kv_cache.shape[-1]
-        # A layer writing its own native page is never padded, even when the
-        # page is wider than head_size (the head_dim=64 page packs K and V along
-        # its last axis). Only a page defined by another spec is padded.
-        if self._turboquant_preset is not None:
-            pad_size = 0
-        else:
-            native_page = PallasAttentionBackend.get_kv_cache_shape(
-                1, 1, self.num_kv_heads, self.head_size, kv_cache.dtype
-            )[2:]
-            pad_size = kv_page_head_padding(
-                tuple(kv_cache.shape[-3:]), native_page, pool_head_dim, self.head_size
-            )
+        # cannot fix that, so the two must already agree. The runner sizes a
+        # batched layer's schedule at the same width (kv_page_head_size).
+        pad_size = self.kv_page_head_size(kv_cache) - self.head_size
         if pad_size:
             query = torch.nn.functional.pad(query, (0, pad_size))
             key = torch.nn.functional.pad(key, (0, pad_size))

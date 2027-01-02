@@ -27,6 +27,9 @@ from vllm_torchtpu.kernels.experimental.batched_rpa import (
     schedule_cp,
     utils,
 )
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
 
 
 def prepare_inputs(
@@ -886,6 +889,21 @@ def ragged_paged_attention(
             cu_q_lens=cu_q_lens,
             distribution=distribution,
         )
+        need = configs.worst_case_schedule_chunks(cfgs)
+        if need > configs.MAX_SCHEDULE_CHUNKS:
+            logger.warning_once(
+                "Batched RPA %s: the worst-case batch for this shape needs %d "
+                "schedule chunks of %d steps, but the HBM schedule holds %d. A "
+                "step whose schedule runs past it drops the steps beyond the "
+                "cap: the sequences they cover get no attention output, and "
+                "(unless skip_kv_update is set) the new tokens of those steps "
+                "are not written to the KV cache, so their later steps are "
+                "wrong too.",
+                mode,
+                need,
+                cfgs.max_steps_ub,
+                configs.MAX_SCHEDULE_CHUNKS,
+            )
         # Select metadata computer class.
         if cp_group_size is not None:
             computer_cls = schedule_cp.CPMetadataComputer
@@ -957,3 +975,55 @@ def ragged_paged_attention(
     lse = lse.swapaxes(0, 1).reshape(max_tokens, num_q_heads)
 
     return o_hbm, kv_cache, lse
+
+
+def schedule_capacity(
+    *,
+    mode: configs.RpaCase,
+    num_q_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    num_seqs: int,
+    pages_per_seq: int,
+    page_size: int,
+    dtype_q: jnp.dtype,
+    dtype_kv: jnp.dtype,
+    kv_layout: configs.KVLayout = configs.KVLayout.HEAD_ALONG_SUBLANE,
+    vmem_limit_bytes: int | None = None,
+    decode_query_size: int = 1,
+) -> tuple[int, int, int]:
+    """(pairs, bq, bkv): the (query block, KV block) pairs one ``mode`` call
+    of this shape schedules without dropping a step, and the query and KV tiles
+    it plans for DECODE queries of up to ``decode_query_size`` tokens."""
+    if vmem_limit_bytes is None:
+        vmem_limit_bytes = cast(int, pltpu.get_tpu_info().vmem_capacity_bytes)
+    model_cfgs = configs.ModelConfigs(
+        num_q_heads=num_q_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        mask_value=0.0,
+    )
+    serve_cfgs = configs.ServingConfigs(
+        num_seqs=num_seqs,
+        page_size=page_size,
+        total_q_tokens=0,
+        num_page_indices=num_seqs * pages_per_seq,
+        dtype_q=jnp.dtype(dtype_q),
+        dtype_kv=jnp.dtype(dtype_kv),
+        dtype_out=jnp.dtype(dtype_q),
+        kv_layout=kv_layout,
+        decode_query_size=decode_query_size,
+    )
+    decode, mixed = calculate_block_sizes(
+        model_cfgs, serve_cfgs, vmem_limit_bytes, decode_query_size=decode_query_size
+    )
+    block = decode if mode == configs.RpaCase.DECODE else mixed
+    cfgs = configs.RpaConfigs(
+        block=block,
+        model=model_cfgs,
+        serve=serve_cfgs,
+        mode=mode,
+        vmem_limit_bytes=vmem_limit_bytes,
+    )
+    chunks = max(serve_cfgs.max_schedule_size_multiplier, configs.MAX_SCHEDULE_CHUNKS)
+    return chunks * cfgs.max_steps_ub * block.batch_size, block.bq_sz, block.bkv_sz
