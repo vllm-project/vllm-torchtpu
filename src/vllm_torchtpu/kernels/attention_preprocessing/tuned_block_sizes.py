@@ -119,11 +119,13 @@ COMPRESS_ROPE_TUNING = {
 # 26.20). T=96 8-head windows did not reproduce a gain, so T=96 keeps the default.
 # Mixed-step sweep, bitwise equal to the default: T=1024 63.64 -> 61.29 us,
 # T=512 33.70 -> 32.16 with 8-head windows, whole-tile quantization and
-# 128-row epilogue fragments; T=256 found nothing beyond noise.
+# 128-row epilogue fragments; T=256 found nothing beyond noise. T=1024 as one
+# 1024-row tile (half the weight pushes and grid steps), bitwise equal: 63.7 ->
+# 56.9 us with served-like weights and rows, 54.9 -> 51.9 with zero rows.
 QB_ROPE_TUNING = {
     (7, 2048, 1280, 32768): QBRopeConfig(token_block=512),
     (7, 1024, 1280, 32768): QBRopeConfig(
-        token_block=512,
+        token_block=1024,
         head_block=8,
         output_slots=4,
         quant_fragment=512,
