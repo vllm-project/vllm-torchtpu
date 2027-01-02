@@ -572,15 +572,19 @@ def test_get_kv_cache_spec_emits_sliding_window_mla_spec(
     assert len(groups) == (2 if layout == "BLNHC" else 3)
 
 
-def test_get_kv_cache_spec_hma_off_preserves_native_indexer_page_size() -> None:
-    """With HMA off and uniform dcp_sharded under LBNHC, indexer pages stay
-    native instead of padding to MLA's 1024-token page size."""
+@pytest.mark.parametrize("disable_hma", [True, False])
+def test_get_kv_cache_spec_uniform_dcp_sharded_lbnhc_indexer_padding(
+    disable_hma: bool,
+) -> None:
+    """With uniform dcp_sharded=True under LBNHC, indexer pages stay native
+    when HMA is off, and pad uniformly with MLA pages when HMA is on with
+    SlidingWindowMLASpec."""
     from tests.runner.test_kv_cache_manager import _build_mock_cpu_runner
 
     runner = _build_mock_cpu_runner(
         block_size=1024, kv_cache_dtype=torch.float8_e4m3fn, kv_cache_layout="LBNHC"
     )
-    runner.scheduler_config.disable_hybrid_kv_cache_manager = True
+    runner.scheduler_config.disable_hybrid_kv_cache_manager = disable_hma
 
     full_mla = MagicMock(spec=MLAAttention)
     full_mla.head_size = 576
@@ -614,12 +618,22 @@ def test_get_kv_cache_spec_hma_off_preserves_native_indexer_page_size() -> None:
         1024, 1, 129, torch.uint8
     )
     assert idx_native < mla_native
-    assert specs["layers.0.mla"].page_size_bytes == mla_native
-    assert specs["layers.1.mla"].page_size_bytes == mla_native
-    assert specs["layers.0.indexer"].page_size_bytes == idx_native
+    assert all(s.dcp_sharded is True for s in specs.values())
+    assert isinstance(specs["layers.1.mla"], SlidingWindowMLASpec)
 
     groups = get_kv_cache_groups(runner.vllm_config, specs.copy())
-    assert len(groups) == 1
+    if disable_hma:
+        assert specs["layers.0.mla"].page_size_bytes == mla_native
+        assert specs["layers.1.mla"].page_size_bytes == mla_native
+        assert specs["layers.0.indexer"].page_size_bytes == idx_native
+        assert len(groups) == 1
+    else:
+        expected_lbnhc = mla_native + idx_native
+        for name in ("layers.0.mla", "layers.1.mla", "layers.0.indexer"):
+            assert specs[name].page_size_bytes == expected_lbnhc
+            assert specs[name].block_size == 1024
+        assert len(groups) == 3
+        assert all(g.kv_cache_spec.block_size == 1024 for g in groups)
 
 
 @pytest.mark.parametrize("layout", ["LBNHC", "BLNHC"])
@@ -1030,7 +1044,7 @@ def test_mla_with_sliding_window_and_plain_drafter_pads_uniformly() -> None:
     swa_mla.head_size = 576
     swa_mla.use_sparse = False
     swa_mla.sliding_window = 128
-    swa_mla.dcp_sharded = False
+    swa_mla.dcp_sharded = True
 
     non_sharded_full_mla = MagicMock(spec=MLAAttention)
     non_sharded_full_mla.head_size = 576
@@ -1079,7 +1093,9 @@ def test_mla_with_sliding_window_and_plain_drafter_pads_uniformly() -> None:
     assert runner._hybrid_uniform_page_size_bytes is not None
     assert len({s.page_size_bytes for s in specs.values()}) == 1
     assert isinstance(specs["target.swa"], SlidingWindowMLASpec)
+    assert specs["target.swa"].dcp_sharded is True
     assert isinstance(specs["draft.attn"], FullAttentionSpec)
+    assert specs["draft.attn"].dcp_sharded is True
     assert len(get_kv_cache_groups(runner.vllm_config, specs.copy())) >= 2
     assert specs["draft.attn"].block_size == 16
 
