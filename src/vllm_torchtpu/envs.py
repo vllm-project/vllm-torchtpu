@@ -215,6 +215,22 @@ if TYPE_CHECKING:
     VLLM_TPU_MEGAKERNEL: str = ""
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
+    TPU_PALLAS_3D_REAL_COORDS: bool = False
+    TPU_PALLAS_3D_DISABLE_SEM_CHECKS: bool = False
+    TPU_PALLAS_AG3D_ROW_UNIT: int = 0
+    TPU_PALLAS_AG3D_NUM_MB: int = 0
+    TPU_PALLAS_AG3D_WORK_HBM: bool = False
+    TPU_PALLAS_AG3D_WORK_VMEM: bool = False
+    TPU_PALLAS_AG3D_16CH_3C: bool = False
+    TPU_PALLAS_AG3D_EXIT_BARRIER: bool = False
+    TPU_PALLAS_AG3D_DISTINCT_CID: bool = False
+    TPU_PALLAS_AG3D_WAVE_ACK: bool = False
+    TPU_PALLAS_AG3D_WAVE_ACK_RD: int = 1
+    TPU_PALLAS_AG3D_WAVE_ACK_DB: bool = False
+    TPU_PALLAS_AG3D_WAVE_ACK_EARLY_STORE: bool = False
+    TPU_PALLAS_AG3D_WAVE_ACK_DIRECT_VMEM: bool = False
+    TPU_PALLAS_AG3D_WAVE_ACK_NEIGHBOR_SYNC: bool = False
+    TPU_PALLAS_AG3D_WAVE_ACK_MB128: bool = False
 
 
 def env_with_choices(
@@ -310,6 +326,24 @@ def env_int(env_name: str, default: int) -> Callable[[], int]:
             ) from exc
 
     return _get_int_env
+
+
+def env_int_range(
+    env_name: str, default: int, min_value: int, max_value: int
+) -> Callable[[], int]:
+    """Integer knob constrained to ``[min_value, max_value]`` inclusive."""
+    parse = env_int(env_name, default)
+
+    def _get_ranged_int_env() -> int:
+        value = parse()
+        if not (min_value <= value <= max_value):
+            raise ValueError(
+                f"Invalid value '{value}' for {env_name}: "
+                f"must be between {min_value} and {max_value}."
+            )
+        return value
+
+    return _get_ranged_int_env
 
 
 def env_nonnegative_int(env_name: str, default: int) -> Callable[[], int]:
@@ -1394,6 +1428,51 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # When unset, rvllm is looked up on PATH.
     "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY": env_str(
         "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY", default=""
+    ),
+    # Opt-in physical PJRT device coordinate lookup for 3D Pallas collectives / AG2D
+    # when _PallasDevice mesh entries lack `.coords`.
+    "TPU_PALLAS_3D_REAL_COORDS": env_bool("TPU_PALLAS_3D_REAL_COORDS", default=False),
+    # Opt-in disable_semaphore_checks=True on 3D Pallas all-gather kernels.
+    "TPU_PALLAS_3D_DISABLE_SEM_CHECKS": env_bool(
+        "TPU_PALLAS_3D_DISABLE_SEM_CHECKS", default=False
+    ),
+    # Optional overrides for pallas_3d AG row_unit and micro-batch count (0=auto).
+    "TPU_PALLAS_AG3D_ROW_UNIT": env_int("TPU_PALLAS_AG3D_ROW_UNIT", default=0),
+    "TPU_PALLAS_AG3D_NUM_MB": env_int("TPU_PALLAS_AG3D_NUM_MB", default=0),
+    # Optional per-color order-indexed HBM scratch for pallas_3d AG.
+    "TPU_PALLAS_AG3D_WORK_HBM": env_bool("TPU_PALLAS_AG3D_WORK_HBM", default=False),
+    # Optional VMEM staging buffer for pallas_3d AG (eliminates HBM scratch).
+    "TPU_PALLAS_AG3D_WORK_VMEM": env_bool("TPU_PALLAS_AG3D_WORK_VMEM", default=False),
+    # Opt-in 3-color link-balanced schedule on 16ch 2x2x4 for pallas_3d AG.
+    "TPU_PALLAS_AG3D_16CH_3C": env_bool("TPU_PALLAS_AG3D_16CH_3C", default=False),
+    # Opt-in kernel exit barrier for pallas_3d AG.
+    "TPU_PALLAS_AG3D_EXIT_BARRIER": env_bool(
+        "TPU_PALLAS_AG3D_EXIT_BARRIER", default=False
+    ),
+    # Opt-in collective_id separation for pallas_3d AG (selects 19/21/22/23 by
+    # direct vs scratch path and 1-byte vs multi-byte dtype).
+    "TPU_PALLAS_AG3D_DISTINCT_CID": env_bool(
+        "TPU_PALLAS_AG3D_DISTINCT_CID", default=False
+    ),
+    # Opt-in wave-looped VMEM pallas_3d AG with per-op ack semaphores.
+    "TPU_PALLAS_AG3D_WAVE_ACK": env_bool("TPU_PALLAS_AG3D_WAVE_ACK", default=False),
+    "TPU_PALLAS_AG3D_WAVE_ACK_RD": env_int_range(
+        "TPU_PALLAS_AG3D_WAVE_ACK_RD", default=1, min_value=1, max_value=2
+    ),
+    "TPU_PALLAS_AG3D_WAVE_ACK_DB": env_bool(
+        "TPU_PALLAS_AG3D_WAVE_ACK_DB", default=False
+    ),
+    "TPU_PALLAS_AG3D_WAVE_ACK_EARLY_STORE": env_bool(
+        "TPU_PALLAS_AG3D_WAVE_ACK_EARLY_STORE", default=False
+    ),
+    "TPU_PALLAS_AG3D_WAVE_ACK_DIRECT_VMEM": env_bool(
+        "TPU_PALLAS_AG3D_WAVE_ACK_DIRECT_VMEM", default=False
+    ),
+    "TPU_PALLAS_AG3D_WAVE_ACK_NEIGHBOR_SYNC": env_bool(
+        "TPU_PALLAS_AG3D_WAVE_ACK_NEIGHBOR_SYNC", default=False
+    ),
+    "TPU_PALLAS_AG3D_WAVE_ACK_MB128": env_bool(
+        "TPU_PALLAS_AG3D_WAVE_ACK_MB128", default=False
     ),
 }
 
