@@ -270,9 +270,9 @@ def calculate_block_sizes(
         aligned_kv_head_dim_val = utils.align_to(model_cfgs.head_dim, num_lanes)
 
     # Widths the compute estimate counts: (Q heads, loaded K/V width per token,
-    # m/l scratch lanes, acc scratch head dim). Other generations count
-    # unaligned Q heads, K only, and the scratch without its lane and head-dim
-    # widths.
+    # m/l scratch lanes, acc scratch head dim). main's widths, which every
+    # generation's first search uses: unaligned Q heads, K only, and the
+    # scratch without its lane and head-dim widths.
     previous_widths = (
         model_cfgs.num_q_heads,
         model_cfgs.num_kv_heads * aligned_head_dim,
