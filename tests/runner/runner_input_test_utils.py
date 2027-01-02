@@ -136,6 +136,10 @@ def _make_runner(
         TPUModelRunner._prompt_logprob_rows_per_call,
         runner,
     )
+    runner._verify_logits_paddings = types.MethodType(
+        TPUModelRunner._verify_logits_paddings,
+        runner,
+    )
     runner.vllm_config = SimpleNamespace(
         parallel_config=runner.parallel_config,
         scheduler_config=runner.scheduler_config,

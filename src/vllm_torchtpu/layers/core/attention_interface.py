@@ -446,6 +446,7 @@ def sharded_ragged_paged_attention(
     kv_layout: batched_rpa_configs.KVLayout | None = None,
     chunk_prefill_size: int | None = None,
     kv_update_only: bool = False,
+    turboquant_preset: str | None = None,
 ):
     """Shards along KV heads.
 
@@ -549,19 +550,41 @@ def sharded_ragged_paged_attention(
         block_kwargs["kv_update_only"] = True
 
     def _ragged_paged_attention(*args):
-        return func(
+        h_bf16 = None
+        scale_kwargs: dict[str, Any] = {
+            "q_scale": q_scale,
+            "k_scale": k_scale,
+            "v_scale": v_scale,
+        }
+        if turboquant_preset is not None:
+            q_in, k_in, v_in, kv_cache_in, *rest = args
+            h_bf16 = jnp.asarray(tq.hadamard_matrix(q_in.shape[-1]), dtype=jnp.bfloat16)
+            q_rot = tq.rotate(q_in.astype(jnp.bfloat16), h_bf16).astype(q_in.dtype)
+            h_kv = k_in.shape[1]
+            kv_u8, kv_sc = tq.quantize_fp4_hadamard_per_token(
+                jnp.concatenate([k_in, v_in], axis=1), h_bf16
+            )
+            args = (q_rot, kv_u8[:, :h_kv], kv_u8[:, h_kv:], kv_cache_in, *rest)
+            scale_kwargs = {
+                "use_per_token_scale": True,
+                "per_token_scale_dtype": jnp.dtype(jnp.bfloat16),
+                "dynamic_k_scale": kv_sc[:, :h_kv],
+                "dynamic_v_scale": kv_sc[:, h_kv:],
+            }
+        out, new_kv_cache = func(
             *args,
             sm_scale=sm_scale,
             sliding_window=attention_chunk_size,
-            q_scale=q_scale,
-            k_scale=k_scale,
-            v_scale=v_scale,
             soft_cap=soft_cap,
             skip_kv_update=skip_kv_update,
             use_causal_mask=use_causal_mask,
+            **scale_kwargs,
             **layout_kwargs,
             **block_kwargs,
         )
+        if h_bf16 is not None:
+            out = tq.rotate(out.astype(jnp.bfloat16), h_bf16).astype(out.dtype)
+        return out, new_kv_cache
 
     if not shard:
         # Local per-worker path: run the kernel directly on the worker's device.
@@ -730,6 +753,7 @@ def attention(
     kv_layout: batched_rpa_configs.KVLayout | None = None,
     chunk_prefill_size: int | None = None,
     kv_update_only: bool = False,
+    turboquant_preset: str | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     # T: seq_len
     # N: num_heads
@@ -777,6 +801,7 @@ def attention(
         use_causal_mask=use_causal_mask,
         chunk_prefill_size=chunk_prefill_size,
         kv_update_only=kv_update_only,
+        turboquant_preset=turboquant_preset,
     )
 
     return kv_cache, output
@@ -1332,6 +1357,8 @@ def sparse_mla_attention_dcp(
     interleave_size: int,
     dcp_axis_name: str = streamindex_topk.DCP_AXIS_NAME,
     sparsecore_gather_ring: bool = True,
+    tq_tables: tq.TQTables | None = None,
+    tq_prerotated: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Sparse MLA attention over a DCP position-sharded latent cache.
 
@@ -1349,6 +1376,10 @@ def sparse_mla_attention_dcp(
         ordinals, resolved per rank exactly as on the indexer side.
       dcp_size, interleave_size: the shard layout.
       sparsecore_gather_ring: as in `sparse_mla_attention`.
+      tq_tables: optional 4-bit TurboQuant rotation/codebook tables; must match
+        whether `nope_spec` uses the narrow TurboQuant NoPE layout.
+      tq_prerotated: if True, `ql_nope` is already rotated by `H_512` (via
+        folded `W_UK_T`/`W_UV` weights), so query/output rotations are skipped.
 
     Returns:
       `(kv_cache_nope, kv_cache_rope, output, lse)`. `output` is
@@ -1414,11 +1445,17 @@ def sparse_mla_attention_dcp(
         P(dcp_axis_name, None),  # partial lse
     )
     dequant_scale = float(k_scale) if k_scale is not None else 1.0
-    if (
-        nope_spec.token_bytes
-        != kv_cache_utils.WORD_BYTES * kv_cache_utils.TILE_LANE_BYTES
-    ):
-        raise NotImplementedError("TurboQuant sparse MLA does not support DCP yet.")
+    use_tq = tq_tables is not None
+    if use_tq != (nope_spec.token_bytes == tq.MLA_TQ_NOPE_BYTES):
+        raise ValueError(
+            "TurboQuant sparse_mla_attention_dcp requires matching tq_tables "
+            "and narrow NoPE cache spec."
+        )
+    if use_tq and rope_spec.tokens_per_row != 4:
+        raise NotImplementedError(
+            "TurboQuant sparse_mla_attention_dcp requires 4 tokens/row FP8 RoPE "
+            f"(128 B/token); got {rope_spec.tokens_per_row} tokens/row."
+        )
     # One cache_layout below governs both caches, so they must agree.
     if nope_spec.layout is not rope_spec.layout:
         raise ValueError(
@@ -1442,6 +1479,10 @@ def sparse_mla_attention_dcp(
         query_start_loc_,
         request_distribution_,
     ):
+        if tq_tables is not None:
+            kv_c_normed, k_pe = _tq_pack_sparse_mla_latent(kv_c_normed, k_pe, tq_tables)
+            if not tq_prerotated:
+                ql_nope = _tq_rotate(ql_nope, tq_tables)
         kv_cache_nope, kv_cache_rope = sparse_mla_write_kv_shard(
             kv_cache_nope,
             kv_cache_rope,
@@ -1469,7 +1510,10 @@ def sparse_mla_attention_dcp(
         # Split q: the kernel joins q_nope and q_pe in VMEM (no padded
         # [T, H, 640] concat). The merge below needs the lse, so it also comes
         # out lane-dense as f32[T, H] rather than f32[T, H, 1].
-        if split_q:
+        use_split_q = split_q or (
+            use_tq and sparse_mla_kernel.supports_split_q(ql_nope, q_pe)
+        )
+        if use_split_q:
             q, split_kwargs = ql_nope, {"q_pe": q_pe, "lse_lane_dense": True}
         else:
             q, split_kwargs = jnp.concatenate([ql_nope, q_pe], axis=-1), {}
@@ -1506,13 +1550,17 @@ def sparse_mla_attention_dcp(
             # Ranks own ~topk/dcp of each row: a static top-k width with an
             # exact in-kernel overflow pass for the rows that need more.
             topk_cap=topk_cap,
+            turboquant=use_tq,
             **chunk_kwargs,
             **gather_kwargs,
             **split_kwargs,
         )
         lse = jnp.where(owns[:, None], lse, -jnp.inf)
         # Drop the rope tail: only the nope part is the MLA value (P @ latent).
-        return (kv_cache_nope, kv_cache_rope, output[..., : ql_nope.shape[-1]], lse)
+        output = output[..., : ql_nope.shape[-1]]
+        if tq_tables is not None and not tq_prerotated:
+            output = _tq_rotate(output, tq_tables)
+        return (kv_cache_nope, kv_cache_rope, output, lse)
 
     return jax.jit(
         shard_map.shard_map(

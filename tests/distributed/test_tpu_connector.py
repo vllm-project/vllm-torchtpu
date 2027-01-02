@@ -7139,6 +7139,37 @@ def test_block_major_layout_reaches_the_qwen35_manifest(monkeypatch):
     assert seen["raw_tensors"] == tuple(runner.kv_cache_raw_tensors)
 
 
+@pytest.mark.parametrize(
+    ("cache_dtype", "expected"),
+    [("fp8", 1), ("turboquant_4bit_nc", 2)],
+)
+def test_glm_admission_passes_expected_nope_tokens_per_row(
+    monkeypatch, cache_dtype, expected
+):
+    from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
+
+    monkeypatch.setattr(
+        tpu_envs, "TPU_RAIDEN_CONTROLLER_ADDRESS", "controller.test:27000"
+    )
+    worker = _make_raiden_worker(tp_rank=0, tp_size=8, is_producer=False)
+    worker.vllm_config.cache_config.cache_dtype = cache_dtype
+    worker.vllm_config.cache_config.block_size = 1024
+    worker.named_kv_caches = {"model.layers.0.self_attn.mla_attn": (object(), object())}
+    monkeypatch.setattr(worker, "_raiden_glm_admission_topology", lambda: "tp8_decode")
+    runner = SimpleNamespace(kv_cache_raw_tensors=())
+    seen = {}
+
+    def fake_build(**kwargs):
+        seen.update(kwargs)
+        raise _ManifestBuilt
+
+    monkeypatch.setattr(rpm, "build_glm_mla_pool_manifest", fake_build)
+    with pytest.raises(_ManifestBuilt):
+        worker._admit_raiden_glm_kv_cache(runner)
+
+    assert seen["expected_nope_tokens_per_row"] == expected
+
+
 def test_hybrid_admission_numbers_mamba_groups_under_the_wrapper(monkeypatch):
     monkeypatch.setattr(
         tpu_envs, "TPU_RAIDEN_CONTROLLER_ADDRESS", "controller.test:27000"

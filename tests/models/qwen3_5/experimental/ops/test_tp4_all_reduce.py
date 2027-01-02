@@ -132,6 +132,13 @@ def test_placement_refuses_ranks_split_across_chips(monkeypatch):
         pytest.param({"tp_ranks": (0, 1, 2, 3)}, "tp group", id="tp_group"),
         pytest.param({"ep": False}, "dp engines in lockstep", id="dp2_without_ep"),
         pytest.param(
+            {"dp_size": 1, "world": 4, "rank": 1, "tp_ranks": (0, 1, 2, 3)},
+            None,
+            id="dp1_with_ep",
+        ),
+        # vLLM builds the EP group over every rank of a MoE model, with or
+        # without --enable-expert-parallel.
+        pytest.param(
             {
                 "ep": False,
                 "dp_size": 1,
@@ -140,22 +147,62 @@ def test_placement_refuses_ranks_split_across_chips(monkeypatch):
                 "tp_ranks": (0, 1, 2, 3),
             },
             None,
-            id="dp1_without_ep",
+            id="dp1_moe_without_ep_flag",
+        ),
+        pytest.param(
+            {
+                "ep_world": None,
+                "dp_size": 1,
+                "world": 4,
+                "rank": 1,
+                "tp_ranks": (0, 1, 2, 3),
+            },
+            "ep group over every rank",
+            id="dp1_no_ep_group",
+        ),
+        pytest.param({"ep_world": 4}, "ep group over every rank", id="ep_group_short"),
+        pytest.param(
+            {"multimodal": True}, "multimodal inputs at dp > 1", id="dp2_multimodal"
+        ),
+        pytest.param(
+            {
+                "multimodal": True,
+                "dp_size": 1,
+                "world": 4,
+                "rank": 1,
+                "tp_ranks": (0, 1, 2, 3),
+            },
+            None,
+            id="dp1_multimodal",
         ),
     ],
 )
 def test_layout_reason(monkeypatch, overrides, bad):
     """TP rank 1 of DP rank `dp_size - 1` in DP x TP 4: global rank 5 in TP
-    group 4-7 at DP 2. DP engines that run apart (no EP) are refused."""
+    group 4-7 at DP 2. DP engines that run apart (no EP) are refused, and so
+    is a layout without an EP group over every rank, whose op mesh placement
+    no EP group records for the compile cache key, and a multimodal model at
+    DP > 1."""
     import torch.distributed as dist
     from vllm.distributed import parallel_state
 
-    from vllm_torchtpu.distributed import mesh_utils
+    from vllm_torchtpu.distributed import ep_mesh, mesh_utils
 
     v = dict(
-        tp_size=4, world=8, stages=1, rank=5, tp_ranks=(4, 5, 6, 7), dp_size=2, ep=True
+        tp_size=4,
+        world=8,
+        stages=1,
+        rank=5,
+        tp_ranks=(4, 5, 6, 7),
+        dp_size=2,
+        ep=True,
+        multimodal=False,
+        ep_world="world",
     )
     v.update(overrides)
+    ep_world = v["world"] if v["ep_world"] == "world" else v["ep_world"]
+    ep_group = None if ep_world is None else SimpleNamespace(world_size=ep_world)
+    monkeypatch.setattr(ep_mesh, "get_ep_group", lambda: ep_group)
     dp = SimpleNamespace(world_size=v["dp_size"], rank_in_group=v["dp_size"] - 1)
     tp = SimpleNamespace(
         world_size=v["tp_size"], rank_in_group=1, ranks=list(v["tp_ranks"])
@@ -166,10 +213,13 @@ def test_layout_reason(monkeypatch, overrides, bad):
     monkeypatch.setattr(dist, "get_world_size", lambda: v["world"])
     monkeypatch.setattr(mesh_utils, "get_pipeline_stage", lambda: (0, v["stages"]))
     monkeypatch.delenv("TORCH_TPU_DP_SIZE", raising=False)
-    parallel_config = SimpleNamespace(
-        data_parallel_size=v["dp_size"], enable_expert_parallel=v["ep"]
+    vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            data_parallel_size=v["dp_size"], enable_expert_parallel=v["ep"]
+        ),
+        model_config=SimpleNamespace(supports_multimodal_inputs=v["multimodal"]),
     )
-    reason = tp4_all_reduce._layout_reason(parallel_config)
+    reason = tp4_all_reduce._layout_reason(vllm_config)
     if bad is None:
         assert reason is None
     else:
@@ -228,11 +278,11 @@ def test_setup_agrees_on_every_rank(monkeypatch, reasons, others, armed):
     from vllm_torchtpu.distributed import hier_reduce_scatter as hrs
 
     layout, placement, order = reasons
-    parallel_config = SimpleNamespace(data_parallel_size=2)
+    vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(data_parallel_size=2))
     monkeypatch.setattr(
         tp4_all_reduce,
         "_layout_reason",
-        lambda pc: layout if pc is parallel_config else "wrong config",
+        lambda config: layout if config is vllm_config else "wrong config",
     )
     monkeypatch.setattr(tp4_all_reduce, "_placement_reason", lambda dp: placement)
     monkeypatch.setattr(tp4_all_reduce, "_mesh_order_reason", lambda: order)
@@ -249,7 +299,6 @@ def test_setup_agrees_on_every_rank(monkeypatch, reasons, others, armed):
         parallel_state, "get_tp_group", lambda: SimpleNamespace(ranks=[4, 5, 6, 7])
     )
     impl = tp4_all_reduce.Tp4HierAllReduce()
-    vllm_config = SimpleNamespace(parallel_config=parallel_config)
     ranks = impl.setup(torch.nn.Module(), vllm_config, "cpu")
     assert ranks == ((4, 5, 6, 7) if armed else None)
     assert built == ([2] if armed else [])
