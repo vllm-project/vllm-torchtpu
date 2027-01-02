@@ -45,15 +45,16 @@ def _extract(completion: str) -> tuple[str | None, str | None]:
 
 
 def run(args: argparse.Namespace) -> None:
-    train, test = _load("train", args.cache), _load("test", args.cache)
+    train = _load("train", args.cache)
+    items = train[SHOTS:] if args.split == "train" else _load("test", args.cache)
     if args.limit:
-        test = test[: args.limit]
+        items = items[: args.limit]
     shots = "".join(
         f"Question: {e['question']}\nAnswer: {e['answer']}\n\n" for e in train[:SHOTS]
     )
 
     def ask(index: int) -> dict:
-        item = test[index]
+        item = items[index]
         response = requests.post(
             f"{args.base_url}/v1/completions",
             json={
@@ -78,7 +79,7 @@ def run(args: argparse.Namespace) -> None:
         }
 
     with ThreadPoolExecutor(args.concurrency) as pool:
-        records = list(pool.map(ask, range(len(test))))
+        records = list(pool.map(ask, range(len(items))))
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "gsm8k.jsonl").write_text(
         "".join(json.dumps(r) + "\n" for r in records)
@@ -125,7 +126,13 @@ def main() -> None:
     p.add_argument("--model", default="deepseek-v41")
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--cache", type=Path, default=Path("/tmp/gsm8k"))
-    p.add_argument("--limit", type=int, default=0, help="0 = all 1,319")
+    p.add_argument(
+        "--split",
+        choices=["test", "train"],
+        default="test",
+        help="train: 7,468 questions, for pairing two trees to about 0.1 points",
+    )
+    p.add_argument("--limit", type=int, default=0, help="0 = the whole split")
     p.add_argument("--concurrency", type=int, default=64)
     p.add_argument("--max-tokens", type=int, default=384)
     p.set_defaults(func=run)

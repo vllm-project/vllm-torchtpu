@@ -13,7 +13,8 @@
 #   1b     DCN: D prefix cache salted, 147K-token bases + 1K new tokens, concurrency ramp: GB/s
 #   2      system point: AgentX SYS_USERS users (default 570), n <= SYS_SLOTS (default 11) per D
 #          rank, full output; scored on SYS_CHIPS (default 12: one P host, D v7x-16) (not gated)
-#   gsm8k  accuracy through P, KV transfer and D: ten passes over the test set, with more requests in flight than D
+#   gsm8k  accuracy through P, KV transfer and D: GSM_PASSES passes (10) over GSM_SPLIT (test; train has 7,468
+#          questions, enough to pair two trees to about 0.1 points), with more requests in flight than D
 #          has rows, so early pulls run too. pd_run.sh starts the servers with real draft rejection for it.
 # D_ADDR_GLOB may list several D's globs (3 P hosts for 2 D). Each D then gets its own proxy, client and
 # equal share of the P ranks, and its phases run side by side in $OUT/d<i>. SYS_USERS, SYS_SLOTS and SYS_CHIPS are per D. SYS_USERS="A B" gives each D its own count.
@@ -224,8 +225,8 @@ run_phases() {  # run_phases <i>: every phase on D <i>, through a proxy on port 
       gsm8k)
         proxy_up gsm8k "${SYS_SLOTS:-11}" 0 0
         n=$(( D_DP * (${SYS_SLOTS:-11} + 8) ))
-        for r in $(seq 10); do
-          python3 "$B/server_steps/gsm8k.py" run --base-url "http://127.0.0.1:$PORT" --concurrency "$n" \
+        for r in $(seq ${GSM_PASSES:-10}); do
+          python3 "$B/server_steps/gsm8k.py" run --base-url "http://127.0.0.1:$PORT" --concurrency "$n" --split "${GSM_SPLIT:-test}" \
             --out "$OUT/gsm8k/$r" 2>&1 | tee -a "$OUT/verdict"
           (( PIPESTATUS[0] == 0 )) || { log "STOP: GSM8K pass $r failed"; exit 7; }
         done ;;
