@@ -7445,6 +7445,7 @@ class TPUModelRunner(GPUModelRunner):
             moe_routing_counts.setup(self.model, self.device, counts_dir)
         self._install_model_all_reduce()
         self._arm_hier_reduce_scatter()
+        self._arm_narrow_tp_all_gather()
         # Loading builds programs of its own, and which ones differs from run
         # to run. Report them here, so that the next report holds only what a
         # precompile case read.
@@ -7474,6 +7475,15 @@ class TPUModelRunner(GPUModelRunner):
         prebuild_hier_reduce_scatter(
             draft_model=spec is not None and spec.method != "ngram"
         )
+
+    def _arm_narrow_tp_all_gather(self) -> None:
+        """Arms TPU_PALLAS_NARROW_TP_AG once, outside Dynamo: its self-test
+        runs collectives."""
+        from vllm_torchtpu.distributed.narrow_tp_all_gather import (
+            prebuild_narrow_tp_all_gather,
+        )
+
+        prebuild_narrow_tp_all_gather(self.device)
 
     def load_lora_model(
         self,

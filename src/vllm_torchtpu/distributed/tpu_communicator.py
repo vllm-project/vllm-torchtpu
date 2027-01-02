@@ -35,6 +35,7 @@ from vllm_torchtpu.additional_config_flags import (
     MOE_PACKED_DISPATCH_KEY,
     additional_config_bool,
 )
+from vllm_torchtpu.distributed import narrow_tp_all_gather
 from vllm_torchtpu.distributed.hier_reduce_scatter import (
     agreed_refusal_reason,
     moe_combine_reduce_scatter,
@@ -191,10 +192,15 @@ class TpuDeviceCommunicator(DeviceCommunicatorBase):
             out = installed.impl.all_reduce(self.ranks, input_)
         return super().all_reduce(input_) if out is None else out
 
+    def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
+        out = narrow_tp_all_gather.narrow_tp_all_gather(self.ranks, input_, dim)
+        return super().all_gather(input_, dim) if out is None else out
+
     def destroy(self) -> None:
         # The installed implementation holds the old engine's setup() state.
         global _model_all_reduce
         _model_all_reduce = None
+        narrow_tp_all_gather.reset()
         super().destroy()
 
     def dispatch_router_logits(

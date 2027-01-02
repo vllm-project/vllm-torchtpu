@@ -6634,6 +6634,7 @@ def test_load_model_checks_the_draft_replays_dp_embedding_lookups(
         _initialize_pallas_kernels=lambda: None,
         _install_model_all_reduce=lambda: None,
         _arm_hier_reduce_scatter=lambda: None,
+        _arm_narrow_tp_all_gather=lambda: None,
         _update_num_xla_graphs=lambda case: events.append(case),
     )
 
