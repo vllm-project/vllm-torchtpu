@@ -395,6 +395,8 @@ class DFlashProposer:
                 attn_impl.layer_idx = i
                 attn_impl.use_causal_mask = layer_causal_list[i]
                 attn_impl.chunk_prefill_size = prefill_stage_size
+                # Draft attention keeps full precision (native_fp8_scope).
+                attn_impl.is_attention_draft = True
                 attn_impl.kv_replicated_over_dcp = dcp > 1
                 attn_impl.kv_update_only_requested = True
                 sharded = (

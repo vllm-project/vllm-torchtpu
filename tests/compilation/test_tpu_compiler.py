@@ -581,6 +581,20 @@ class TestTpuCompilerCache:
             "vllm_torchtpu/models/vllm/kimi_k3/layers.py",
         } <= hashed
 
+    def test_runtime_hash_covers_the_batched_rpa_argument_modules(self):
+        """The batched RPA and DCP kernel entries, behind jax_op, pick the
+        kernel's reduced-precision modes from native_fp8_scope, which does not
+        call jax_op itself; an edit to it changes the built kernel, so it must
+        change the cache key."""
+        from vllm_torchtpu.compilation import tpu_compiler
+
+        source_root = Path(tpu_compiler.__file__).resolve().parents[2]
+        hashed = {
+            path.relative_to(source_root).as_posix()
+            for path in tpu_compiler._iter_runtime_cache_key_files(source_root)
+        }
+        assert "vllm_torchtpu/layers/adapter/native_fp8_scope.py" in hashed
+
     @staticmethod
     def _graph_neutral_reads(source_root: Path) -> list[str]:
         """``file:line: field`` for each attribute read of a graph-neutral

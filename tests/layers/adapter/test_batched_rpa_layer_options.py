@@ -29,7 +29,7 @@ from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 
 from vllm_torchtpu import additional_config_flags, model_features
 from vllm_torchtpu.kernels.experimental.batched_rpa import configs
-from vllm_torchtpu.layers.adapter import attention, cp_attention
+from vllm_torchtpu.layers.adapter import attention, cp_attention, native_fp8_scope
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
@@ -321,6 +321,18 @@ def test_a_model_kernel_module_refuses_the_options_it_would_drop(monkeypatch):
     ):
         with pytest.raises(NotImplementedError, match=argument):
             run(**{option: True})
+    # A target layer's reduced-precision modes, which the call would drop too.
+    pv_static = configs.NativeFp8(pv=configs.Fp8Operand.STATIC)
+    for modes, argument in (
+        (native_fp8_scope.AttentionModes(native_fp8=pv_static), "native_fp8"),
+        (
+            native_fp8_scope.AttentionModes(native_fp8_prefill=pv_static),
+            "native_fp8_prefill",
+        ),
+        (native_fp8_scope.AttentionModes(decode_exp2=True), "decode_exp2"),
+    ):
+        with pytest.raises(NotImplementedError, match=argument):
+            run(attention_modes=modes)
     assert built == []
     assert run() == "stub kernel call"
     assert built == [(4, {"kv_run_pages": None})]
