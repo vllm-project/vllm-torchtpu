@@ -246,11 +246,11 @@ def test_pool_alias_dynamic_ring_and_control_flow_lowering():
 
 @pytest.mark.parametrize(
     "bad_dtype",
-    [jnp.int4, jnp.uint4, jnp.float4_e2m1fn, jnp.bool_, jnp.float64, jnp.complex64],
+    [jnp.int4, jnp.uint4, jnp.bool_, jnp.float64, jnp.complex64],
 )
 def test_pool_alias_rejects_unsupported_dtypes(bad_dtype):
-    """Sub-byte, >32-bit, and non-numeric dtypes raise ValueError explicitly."""
-    with pytest.raises(ValueError, match="8-, 16-, or 32-bit numeric dtypes"):
+    """Unsupported sub-byte, >32-bit, and non-numeric dtypes raise ValueError."""
+    with pytest.raises(ValueError, match="4-, 8-, 16-, or 32-bit numeric dtypes"):
         pool_alias.storage_size((32, 128), bad_dtype)
 
     def kernel(o_ref, pool_ref):
@@ -263,7 +263,7 @@ def test_pool_alias_rejects_unsupported_dtypes(bad_dtype):
         scratch_shapes=[pltpu.VMEM((32, 128), jnp.uint8)],
         interpret=True,
     )
-    with pytest.raises(ValueError, match="8-, 16-, or 32-bit numeric dtypes"):
+    with pytest.raises(ValueError, match="4-, 8-, 16-, or 32-bit numeric dtypes"):
         jax.make_jaxpr(call)()
 
 
@@ -281,7 +281,7 @@ def test_pool_alias_view_rejects_unsupported_source_dtypes(bad_dtype):
         scratch_shapes=[pltpu.VMEM((32, 128), bad_dtype)],
         interpret=True,
     )
-    with pytest.raises(ValueError, match="8-, 16-, or 32-bit numeric dtypes"):
+    with pytest.raises(ValueError, match="4-, 8-, 16-, or 32-bit numeric dtypes"):
         jax.make_jaxpr(call)()
 
 

@@ -230,6 +230,11 @@ class MoEModule(Module):
         sh2_dt = FP8 if self.weight_dtypes["sh2"] == "fp8" else BF16
         e13_dt = FP8 if self.weight_dtypes["e13"] == "fp8" else BF16
         e2_dt = FP8 if self.weight_dtypes["e2"] == "fp8" else BF16
+        tt = ex.resolved_tiles.module(self.name)
+        if tt.fp4_experts or self.weight_dtypes["e13"] == "fp4":
+            e13_dt = jnp.float4_e2m1fn
+        if tt.fp4_experts or self.weight_dtypes["e2"] == "fp4":
+            e2_dt = jnp.float4_e2m1fn
         w_list = [
             WeightDecl("router", K=g.H, N=g.E, dtype=BF16, stream_ring="static"),
             WeightDecl("sh13", K=g.H, N=2 * isr, dtype=sh13_dt, stream_ring="static"),

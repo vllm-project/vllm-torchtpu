@@ -73,22 +73,31 @@ def _reinterpret_cast_abstract_eval(
     return out_aval, {state.ReadEffect(0), state.WriteEffect(0)}
 
 
-def _dtype_bits(dt: jnp.dtype[Any]) -> int:
-    """Return bitwidth for supported 8-, 16-, or 32-bit numeric dtypes."""
+def dtype_bits(dtype: Any) -> int:
+    """Return bitwidth for supported 4-, 8-, 16-, or 32-bit numeric dtypes.
+
+    `jnp.float4_e2m1fn` is 4 bits (numpy reports `itemsize == 1`).
+    """
+    dt = jnp.dtype(dtype)
+    if dt == jnp.dtype(jnp.float4_e2m1fn):
+        return 4
     if jnp.issubdtype(dt, jnp.integer):
         bits = jnp.iinfo(dt).bits
     elif jnp.issubdtype(dt, jnp.floating):
         bits = jnp.finfo(dt).bits
     else:
         raise ValueError(
-            f"pool_alias supports 8-, 16-, or 32-bit numeric dtypes, got {dt.name}"
+            f"pool_alias supports 4-, 8-, 16-, or 32-bit numeric dtypes, got {dt.name}"
         )
     if bits not in (8, 16, 32):
         raise ValueError(
-            f"pool_alias supports 8-, 16-, or 32-bit numeric dtypes, "
+            f"pool_alias supports 4-, 8-, 16-, or 32-bit numeric dtypes, "
             f"got {dt.name} ({bits}-bit)"
         )
     return bits
+
+
+_dtype_bits = dtype_bits
 
 
 def _tiled_layout_attr(shape: tuple[int, ...], dtype: jnp.dtype[Any]) -> ir.Attribute:
@@ -180,7 +189,7 @@ def view(ref: Any, shape: Sequence[int], dtype: Any) -> Any:
     bits = _dtype_bits(dt)
     num_sublanes, num_lanes = pltpu.Tiling.COMPACT.shape
     tile_rows = num_sublanes * (32 // bits)
-    nbytes = math.prod(target_shape) * (bits // 8)
+    nbytes = math.prod(target_shape) * bits // 8
     tiled_bytes = storage_size(target_shape, dt)
     if tiled_bytes != nbytes:
         raise ValueError(
@@ -197,7 +206,7 @@ def view(ref: Any, shape: Sequence[int], dtype: Any) -> Any:
         )
     ref_dtype = jnp.dtype(ref.dtype)
     ref_bits = _dtype_bits(ref_dtype)
-    ref_nbytes = math.prod(ref_shape) * (ref_bits // 8)
+    ref_nbytes = math.prod(ref_shape) * ref_bits // 8
     ref_tiled_bytes = storage_size(ref_shape, ref_dtype)
     if ref_nbytes != nbytes or ref_tiled_bytes != nbytes:
         raise ValueError(
