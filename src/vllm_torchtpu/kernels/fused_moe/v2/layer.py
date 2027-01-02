@@ -83,7 +83,11 @@ from vllm_torchtpu.kernels.fused_moe.v2.token_parallel import (
     TokenReplicaLayout,
     replica_wire_rows,
 )
-from vllm_torchtpu.kernels.quantized_matmul.shared_expert import fp8_swiglu_mlp
+from vllm_torchtpu.kernels.quantized_matmul.shared_expert import (
+    fp8_swiglu_mlp,
+    fused_shared_expert,
+    is_supported,
+)
 
 # The scoring functions the router can apply to the gate logits. These
 # mirror `layers/adapter/moe_routing._apply_scoring_fn` exactly.
@@ -1471,7 +1475,17 @@ def fused_ep_moe_v2(
         shared_out = None
         if shared_l is not None:
             with jax.named_scope("moe_shared_expert"):
-                shared_out = fp8_swiglu_mlp(x_l, *shared_l, limit=shared_limit)
+                wire_rows = (q_l, row_scale_l)
+                if (
+                    dispatch_chunks > 1
+                    and form.quantized_activations
+                    and is_supported(x_l, *shared_l, wire_rows)
+                ):
+                    shared_out = fused_shared_expert(
+                        x_l, *shared_l, limit=shared_limit, wire_rows=wire_rows
+                    )
+                else:
+                    shared_out = fp8_swiglu_mlp(x_l, *shared_l, limit=shared_limit)
         if use_split_sc:
             from jax.experimental.compute_on import compute_on
 

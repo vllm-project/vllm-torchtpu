@@ -38,13 +38,28 @@ def _abstract(tokens=288, hidden=HIDDEN, inter=INTER):
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
-    "tokens,expected",
-    [(288, True), (512, True), (1024, True), (240, False), (2048, False)],
+    "tokens,chunks,expected",
+    [
+        (288, 0, True),
+        (512, 0, True),
+        (1024, 0, True),
+        (240, 0, False),
+        (2048, 0, False),
+        (2048, 2, True),
+    ],
 )
 @pytest.mark.parametrize("generation", [-1, 6, 7])
-def test_envelope(monkeypatch, tokens, expected, generation):
+def test_envelope(monkeypatch, tokens, chunks, expected, generation):
     monkeypatch.setattr(se, "get_tpu_version", lambda: generation)
-    assert se.is_supported(*_abstract(tokens)) is (expected and generation == 7)
+    wire_rows = None
+    if chunks:
+        rows = (tokens // chunks, HIDDEN // 128, 128)
+        wire_rows = (
+            [jax.ShapeDtypeStruct(rows, jnp.float8_e4m3fn)] * chunks,
+            jax.ShapeDtypeStruct((tokens, 1), jnp.float32),
+        )
+    supported = se.is_supported(*_abstract(tokens), wire_rows)
+    assert supported is (expected and generation == 7)
 
 
 @pytest.mark.cpu_test

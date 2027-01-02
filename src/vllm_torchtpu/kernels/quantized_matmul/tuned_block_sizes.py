@@ -637,4 +637,7 @@ SHARED_EXPERT_TUNING = {
     # slower than unfused (84-110 / 77 us at T1024).
     (7, 512, 5120, 2304): (256, 1024, 3, 2, 32, 56 * 1024**2),
     (7, 1024, 5120, 2304): (256, 512, 3, 2, 64, 60 * 1024**2),
+    # 2,048 tokens as the expert dispatch's two wire chunks. v7x-8, in the
+    # layer: 88.5 us against about 145 us of XLA ops (which also quantize x).
+    (7, (1024, 1024), 5120, 2304): (256, 512, 3, 2, 64, 62 * 1024**2),
 }

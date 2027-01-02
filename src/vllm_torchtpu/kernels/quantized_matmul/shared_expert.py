@@ -22,9 +22,12 @@ products). Both weights stream through VMEM in column windows; the
 intermediate never leaves VMEM. The output is bitwise equal to the unfused
 path at the decode shape (T=288); at the prefill buckets (T=512, 1024) the
 GEMMs accumulate in another order, so it agrees within FP8 quantization noise.
+At T=2048 it takes the expert dispatch's FP8 rows instead of quantizing x
+again; given those rows it is bitwise equal to the unfused path.
 """
 
 import functools
+from collections.abc import Sequence
 
 import jax
 import jax.numpy as jnp
@@ -38,6 +41,11 @@ from vllm_torchtpu.kernels.quantized_matmul.tuned_block_sizes import (
 from vllm_torchtpu.kernels.quantized_matmul.util import xla_quantized_matmul
 
 _FP8_MAX = 448.0
+_LANES = 128
+
+# x as the expert dispatch sends it, rowquant_fp8's rows: FP8 chunks
+# [rows, k / 128, 128], and the f32 row scales [tokens, 1] of all of them.
+WireRows = tuple[Sequence[jax.Array], jax.Array]
 
 
 def is_supported(
@@ -46,11 +54,12 @@ def is_supported(
     s13: jax.Array,
     w2: jax.Array,
     s2: jax.Array,
+    wire_rows: WireRows | None = None,
 ) -> bool:
     """Whether concrete lowering inputs match a measured specialization."""
     if x.ndim != 2 or w13.ndim != 2 or w2.ndim != 2:
         return False
-    t, k = x.shape
+    k = x.shape[1]
     inter = w2.shape[0]
     return (
         w13.shape == (k, 2 * inter)
@@ -62,8 +71,16 @@ def is_supported(
         and w2.dtype == jnp.float8_e4m3fn
         and s13.dtype == jnp.float32
         and s2.dtype == jnp.float32
-        and (get_tpu_version(), t, k, inter) in SHARED_EXPERT_TUNING
+        and (get_tpu_version(), _row_tiles(x, wire_rows), k, inter)
+        in SHARED_EXPERT_TUNING
     )
+
+
+def _row_tiles(x, wire_rows):
+    """SHARED_EXPERT_TUNING's tokens: x's rows, or those of each wire chunk."""
+    if wire_rows is None:
+        return x.shape[0]
+    return tuple(chunk.shape[0] for chunk in wire_rows[0])
 
 
 def _row_scale(maximum):
@@ -137,14 +154,23 @@ def _kernel(
     n_up = inter // width
     n_down = w2.shape[1] // down_width
     n_stream = n_up + n_down
+    # Every wire chunk is a row tile. The tiles share each weight window, so
+    # the weights stream once, and what follows a tile's dots (its epilogue,
+    # its rows' quantization) overlaps the next tile's.
+    wired = isinstance(x, tuple)
+    tiles = len(x[0]) if wired else 1
+    rows = q.shape[0] // tiles
+
+    def part(ref, tile):
+        return ref if tiles == 1 else ref.at[pl.ds(tile * rows, rows)]
 
     # One weight stream, gate/up windows then down windows, `depth` deep; each
     # window moves as `split` row-chunk DMAs so more descriptors are in flight.
     def chunks(src, dst, sem):
-        rows = src.shape[0] // split
+        size = src.shape[0] // split
         return tuple(
             pltpu.make_async_copy(
-                src.at[pl.ds(c * rows, rows)], dst.at[pl.ds(c * rows, rows)], sem
+                src.at[pl.ds(c * size, size)], dst.at[pl.ds(c * size, size)], sem
             )
             for c in range(split)
         )
@@ -172,25 +198,56 @@ def _kernel(
         for c in stream(i):
             c.wait()
 
-    def output(j):
+    def output(j, tile):
+        slot = j % 2 * tiles + tile
         return pltpu.make_async_copy(
-            ob.at[j % 2], out.at[:, pl.ds(j * down_width, down_width)], osem.at[j % 2]
+            ob.at[slot],
+            part(out, tile).at[:, pl.ds(j * down_width, down_width)],
+            osem.at[slot],
         )
+
+    def row_copies(tile):
+        if not wired:
+            return (pltpu.make_async_copy(x, xb, xsem),)
+        (chunks, scale), (staged, scale_b) = x, xb
+        words = chunks[tile].bitcast(jnp.uint32).reshape(staged.shape[1:])
+        copies = (pltpu.make_async_copy(words, staged.at[tile], xsem.at[tile]),)
+        if tile == 0:
+            copies += (pltpu.make_async_copy(scale, scale_b, xsem.at[0]),)
+        return copies
+
+    def quantized_rows(tile):
+        """Fill a tile's rows of q and xs."""
+        if not wired:
+            quantize_rows(xb, q, xs, rows=quant_rows)
+            return
+        # Imported here because fused_moe imports this module.
+        from vllm_torchtpu.kernels.fused_moe.v2.kernel import _relayout_staged_rows
+
+        staged, scale_b = xb
+        _relayout_staged_rows(
+            staged.at[tile], q.bitcast(jnp.uint32), 0, tile * rows // 4, rows
+        )
+        lanes = scale_b[pl.ds(tile * rows // _LANES, rows // _LANES), :]
+        part(xs, tile)[...] = lanes.reshape(rows, 1)
 
     scales = (
         pltpu.make_async_copy(s13, s13b, ssem.at[0]),
         pltpu.make_async_copy(s2, s2b, ssem.at[1]),
     )
     with jax.named_scope("se_input_issue"):
-        pltpu.make_async_copy(x, xb, xsem).start()
+        for tile in range(tiles):
+            for c in row_copies(tile):
+                c.start()
         for i in range(depth):
             start(i)
         for c in scales:
             c.start()
     with jax.named_scope("se_input_wait"):
-        pltpu.make_async_copy(x, xb, xsem).wait()
+        for c in row_copies(0):
+            c.wait()
     with jax.named_scope("se_quant_x"):
-        quantize_rows(xb, q, xs, rows=quant_rows)
+        quantized_rows(0)
     for c in scales:
         c.wait()
 
@@ -199,63 +256,95 @@ def _kernel(
             a, b, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
         )
 
-    # Software-pipelined: window i + 1's matmuls are issued before window i's
-    # epilogue, in one basic block, so the scheduler overlaps MXU and VPU work.
-    # The raw f32 products park in VMEM between the two (exact).
-    def gate_up_dots(i):
-        wait(i)
-        zb[i % 2, 0] = dot(q[...], gb[i % depth])
-        zb[i % 2, 1] = dot(q[...], ub[i % depth])
-        start(i + depth)
+    # Software-pipelined: a step's matmuls (one window, one tile) are issued
+    # before the last step's epilogue, in one basic block, so the scheduler
+    # overlaps MXU and VPU work. The raw f32 products park in VMEM between the
+    # two (exact).
+    def gate_up_dots(step):
+        i, tile = divmod(step, tiles)
+        if tile == 0:
+            wait(i)
+        zb[step % 2, 0] = dot(part(q, tile)[...], gb[i % depth])
+        zb[step % 2, 1] = dot(part(q, tile)[...], ub[i % depth])
+        if tile == tiles - 1:
+            start(i + depth)
 
-    def gate_up_epilogue(i):
+    def gate_up_epilogue(step):
+        i, tile = divmod(step, tiles)
         zs = [
-            ((zb[i % 2, c] * xs[...]) * s13b[pl.ds(col, width)][None, :]).astype(
-                x.dtype
-            )
+            (
+                (zb[step % 2, c] * part(xs, tile)[...])
+                * s13b[pl.ds(col, width)][None, :]
+            ).astype(out.dtype)
             for c, col in enumerate((i * width, inter + i * width))
         ]
         a = silu_and_mul_with_clamp(zs[0], zs[1], limit)
-        h[:, pl.ds(i * width, width)] = a
+        part(h, tile)[:, pl.ds(i * width, width)] = a
         m = jnp.max(jnp.abs(a.astype(jnp.float32)), axis=1, keepdims=True)
-        hmax[...] = m if i == 0 else jnp.maximum(hmax[...], m)
+        top = part(hmax, tile)
+        top[...] = m if i == 0 else jnp.maximum(top[...], m)
 
-    def down_dot(j):
-        wait(n_up + j)
-        zd[j % 2] = dot(hq[...], w2b[j % depth])
-        start(n_up + j + depth)
+    def quantize_h(tile):
+        s = _row_scale(part(hmax, tile)[...])
+        part(hs, tile)[...] = s
+        part(hq, tile)[...] = jnp.clip(
+            part(h, tile)[...].astype(jnp.float32) / s, -_FP8_MAX, _FP8_MAX
+        ).astype(hq.dtype)
 
-    def down_epilogue(j):
-        if j >= 2:
-            output(j - 2).wait()
-        z = (zd[j % 2] * hs[...]) * s2b[pl.ds(j * down_width, down_width)][None, :]
-        ob[j % 2] = z.astype(out.dtype)
-        output(j).start()
+    def down_dot(step):
+        j, tile = divmod(step, tiles)
+        if tile == 0:
+            wait(n_up + j)
+            # Every wait drains the MXU, so the tiles' output waits join the
+            # window's: in the epilogue, as one tile has them, they cost 5 us.
+            if tiles > 1 and j >= 2:
+                for c in range(tiles):
+                    output(j - 2, c).wait()
+        zd[step % 2] = dot(part(hq, tile)[...], w2b[j % depth])
+        if tile == tiles - 1:
+            start(n_up + j + depth)
 
+    def down_epilogue(step):
+        j, tile = divmod(step, tiles)
+        if tiles == 1 and j >= 2:
+            output(j - 2, tile).wait()
+        z = (zd[step % 2] * part(hs, tile)[...]) * s2b[
+            pl.ds(j * down_width, down_width)
+        ][None, :]
+        ob[j % 2 * tiles + tile] = z.astype(out.dtype)
+        output(j, tile).start()
+
+    up_steps, down_steps = n_up * tiles, n_down * tiles
     with jax.named_scope("se_gate_up"):
         gate_up_dots(0)
-        for i in range(n_up):
-            if i + 1 < n_up:
-                gate_up_dots(i + 1)
-            gate_up_epilogue(i)
+        for tile in range(1, tiles):
+            for c in row_copies(tile):
+                c.wait()
+            quantized_rows(tile)
+        for step in range(up_steps):
+            if step + 1 < up_steps:
+                gate_up_dots(step + 1)
+            elif tiles > 1:
+                down_dot(0)  # its tile's rows are quantized already
+            gate_up_epilogue(step)
+            if tiles > 1 and step >= up_steps - tiles:
+                quantize_h(step % tiles)
 
-    with jax.named_scope("se_quant_h"):
-        s = _row_scale(hmax[...])
-        hs[...] = s
-        hq[...] = jnp.clip(h[...].astype(jnp.float32) / s, -_FP8_MAX, _FP8_MAX).astype(
-            hq.dtype
-        )
+    if tiles == 1:
+        with jax.named_scope("se_quant_h"):
+            quantize_h(0)
 
     with jax.named_scope("se_down"):
-        down_dot(0)
-        for j in range(n_down):
-            if j + 1 < n_down:
-                down_dot(j + 1)
-            down_epilogue(j)
+        if tiles == 1:
+            down_dot(0)
+        for step in range(down_steps):
+            if step + 1 < down_steps:
+                down_dot(step + 1)
+            down_epilogue(step)
 
     with jax.named_scope("se_drain"):
-        for j in range(max(n_down - 2, 0), n_down):
-            output(j).wait()
+        for step in range(max(n_down - 2, 0) * tiles, down_steps):
+            output(*divmod(step, tiles)).wait()
 
 
 def fused_shared_expert(
@@ -266,21 +355,25 @@ def fused_shared_expert(
     s2: jax.Array,
     *,
     limit: float,
+    wire_rows: WireRows | None = None,
     tuning: tuple[int, int, int, int, int, int] | None = None,
 ) -> jax.Array:
     """``down(silu_and_mul_with_clamp(gate_up(x)))`` for per-channel FP8 weights.
 
     `w13` is the merged gate/up weight `[k, 2 * inter]` (gate columns first),
     `w2` the down weight `[inter, k]`, both (k, n) with per-output-channel f32
-    scales. `tuning` = (width, down_width, depth, split, quant_rows,
-    vmem_bytes) overrides the table (for measurement only).
+    scales. `wire_rows` are `x` quantized, read in its place. `tuning` =
+    (width, down_width, depth, split, quant_rows, vmem_bytes) overrides the
+    table (for measurement only).
     """
-    if not is_supported(x, w13, s13, w2, s2):
+    if not is_supported(x, w13, s13, w2, s2, wire_rows):
         raise ValueError("Fused shared expert requires qualified v7 inputs")
     t, k = x.shape
     inter = w2.shape[0]
     if tuning is None:
-        tuning = SHARED_EXPERT_TUNING[(get_tpu_version(), t, k, inter)]
+        tuning = SHARED_EXPERT_TUNING[
+            (get_tpu_version(), _row_tiles(x, wire_rows), k, inter)
+        ]
     width, down_width, depth, split, quant_rows, vmem_budget = tuning
     if inter % width or k % down_width or inter % split or k % split:
         raise ValueError(f"{tuning=} does not tile {inter=} / {k=}")
@@ -290,6 +383,17 @@ def fused_shared_expert(
     w13, s13, w2, s2 = (
         pltpu.with_memory_space_constraint(a, pltpu.HBM) for a in (w13, s13, w2, s2)
     )
+    rows, tiles, activations = t, 1, x
+    x_buffer, x_sem = pltpu.VMEM((t, k), x.dtype), pltpu.SemaphoreType.DMA
+    if wire_rows is not None:
+        chunks, scale = wire_rows
+        rows, tiles = chunks[0].shape[0], len(chunks)
+        activations = (tuple(chunks), scale.reshape(t // _LANES, _LANES))
+        x_buffer = (
+            pltpu.VMEM((tiles, rows * k // (4 * _LANES), _LANES), jnp.uint32),
+            pltpu.VMEM((t // _LANES, _LANES), jnp.float32),
+        )
+        x_sem = pltpu.SemaphoreType.DMA((tiles,))
     return pl.pallas_call(
         functools.partial(
             _kernel,
@@ -301,11 +405,13 @@ def fused_shared_expert(
             limit=limit,
         ),
         out_shape=jax.ShapeDtypeStruct((t, k), x.dtype),
-        in_specs=(pl.BlockSpec(memory_space=pl.ANY),)
+        in_specs=(
+            jax.tree.map(lambda _: pl.BlockSpec(memory_space=pl.ANY), activations),
+        )
         + (pl.BlockSpec(memory_space=pltpu.HBM),) * 4,
         out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
         scratch_shapes=(
-            pltpu.VMEM((t, k), x.dtype),  # xb
+            x_buffer,  # xb
             pltpu.VMEM((t, k), w13.dtype),  # q
             pltpu.VMEM((t, 1), jnp.float32),  # xs
             pltpu.VMEM((t, inter), x.dtype),  # h
@@ -317,15 +423,15 @@ def fused_shared_expert(
             pltpu.VMEM((2 * inter,), jnp.float32),  # s13b
             pltpu.VMEM((depth, inter, down_width), w2.dtype),  # w2b
             pltpu.VMEM((k,), jnp.float32),  # s2b
-            pltpu.VMEM((2, t, down_width), x.dtype),  # ob
-            pltpu.VMEM((2, 2, t, width), jnp.float32),  # zb
-            pltpu.VMEM((2, t, down_width), jnp.float32),  # zd
-            pltpu.SemaphoreType.DMA,
+            pltpu.VMEM((2 * tiles, rows, down_width), x.dtype),  # ob
+            pltpu.VMEM((2, 2, rows, width), jnp.float32),  # zb
+            pltpu.VMEM((2, rows, down_width), jnp.float32),  # zd
+            x_sem,
             pltpu.SemaphoreType.DMA((2,)),
             pltpu.SemaphoreType.DMA((depth,)),
             pltpu.SemaphoreType.DMA((depth,)),
             pltpu.SemaphoreType.DMA((depth,)),
-            pltpu.SemaphoreType.DMA((2,)),
+            pltpu.SemaphoreType.DMA((2 * tiles,)),
         ),
         compiler_params=pltpu.CompilerParams(vmem_limit_bytes=vmem_budget),
         # Without a cost the scheduler treats the call as free and placed it
@@ -343,7 +449,7 @@ def fused_shared_expert(
             ),
         ),
         name="fused_shared_expert_fp8",
-    )(x, w13, s13, w2, s2)
+    )(activations, w13, s13, w2, s2)
 
 
 def fp8_swiglu_mlp(
