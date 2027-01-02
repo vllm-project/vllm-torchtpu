@@ -84,6 +84,7 @@ th { color: var(--muted); font-weight: 600; background: var(--th-bg); font-size:
 .badge-per_op, .badge-baseline { background: #0c4a6e; color: #7dd3fc; }
 .badge-measured { background: #4c1d95; color: #ddd6fe; }
 .badge-assumed { background: #7c2d12; color: #fed7aa; }
+.badge-bind-pcie { background: #7c2d12; color: #fed7aa; }
 .verdict-tag { display: inline-block; padding: 2px 8px; border-radius: 4px; font-weight: 700; font-size: 11px; }
 .verdict-tie { background: #713f12; color: #fef08a; }
 .verdict-fusion { background: #14532d; color: #86efac; }

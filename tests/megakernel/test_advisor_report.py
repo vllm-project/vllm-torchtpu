@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import ast
 import dataclasses
 import html
 import itertools
@@ -24,25 +25,50 @@ import re
 import sys
 import typing
 from html.parser import HTMLParser
-from typing import TYPE_CHECKING
+from pathlib import Path
+from types import MappingProxyType
 from xml.parsers import expat
 
 import pytest
 
-from tests.megakernel.advisor_test_helpers import find_regime_by_label_prefix
+from tests.megakernel.advisor_test_helpers import (
+    assert_table_column_parity,
+    assert_zero_js_and_valid_svgs,
+    build_engram_host_table,
+    build_host_table_profile,
+    build_override_sweep_pair,
+    build_tp_flip_profiles,
+    find_regime_by_label_prefix,
+    make_profile,
+    make_sparse_spec,
+)
 from vllm_torchtpu.megakernel import advisor
-from vllm_torchtpu.megakernel.advisor import assets, cli, constants
+from vllm_torchtpu.megakernel.advisor import (
+    assets,
+    cli,
+    constants,
+    models,
+    regimes,
+    roofline,
+    verdict,
+    vmem,
+    workbench,
+)
 from vllm_torchtpu.megakernel.advisor import report as advisor_report_mod
 from vllm_torchtpu.megakernel.advisor import specs as advisor_specs
+from vllm_torchtpu.megakernel.advisor import text_format as advisor_text_format
 from vllm_torchtpu.megakernel.advisor.__main__ import _run_cli_entrypoint
 from vllm_torchtpu.megakernel.advisor.cli import _explicit_flags_in_argv
-from vllm_torchtpu.megakernel.advisor.report import _vmem_tick_series
+from vllm_torchtpu.megakernel.advisor.report import (
+    _binding_unit_html,
+    _render_facts_ledger_card,
+    _render_layer_group_search_card,
+    _render_vmem_svg,
+    _vmem_tick_series,
+)
 from vllm_torchtpu.megakernel.core import errors
 
-if TYPE_CHECKING:
-    from pathlib import Path
-
-WHISKER_RE = re.compile(r'<line\s+class="uncertainty-whisker"\s+([^/>]+)/>')
+WHISKER_RE = re.compile(r'<line\b([^>]*class="uncertainty-whisker"[^>]*)>')
 ATTR_RE = re.compile(r'([a-zA-Z0-9_-]+)="([^"]*)"')
 BAR_LABEL_RE = re.compile(r"^([0-9.]+)M \((\d+)(?: pass|p cap)")
 BAR_LABEL_Y_RE = re.compile(
@@ -95,6 +121,7 @@ SLOW_BUCKET_STEP_US = 900.0
 FAST_BUCKET_STEP_US = 400.0
 FLOAT_TOLERANCE = 1e-6
 MISSING_METRIC_VALUE = object()
+MISSING_VALUE_KEY = object()
 REQUIRED_METRIC_KEYS: tuple[str, ...] = (
     "compute_bound_at",
     "throughput_tok_s_per_chip",
@@ -1463,6 +1490,7 @@ def test_facts_card_aggregates_measured_across_all_regimes() -> None:
     "bad_value",
     [
         pytest.param(MISSING_METRIC_VALUE, id="missing"),
+        pytest.param(MISSING_VALUE_KEY, id="missing_value_key"),
         pytest.param("not_a_number", id="str"),
         pytest.param(None, id="none"),
     ],
@@ -1479,6 +1507,16 @@ def test_report_fails_closed_on_missing_or_invalid_metrics(
             if key != metric_key
         }
         error_pattern = re.escape(metric_key)
+    elif bad_value is MISSING_VALUE_KEY:
+        patched_metrics = dict(sweep.regimes[0].metrics)
+        corrupted_entry = typing.cast(
+            "advisor_specs.ProvenanceMetric",
+            {k: v for k, v in patched_metrics[metric_key].items() if k != "value"},
+        )
+        patched_metrics[metric_key] = corrupted_entry
+        error_pattern = (
+            rf"(?:{re.escape(metric_key)}.*missing a numeric value entry|value)"
+        )
     else:
         patched_metrics = dict(sweep.regimes[0].metrics)
         corrupted_entry = typing.cast(
@@ -2146,7 +2184,7 @@ def test_html_sweep_annotates_pp_rows_with_stage_and_e2e_pipeline() -> None:
     assert "VMEM" not in pp_svgs[0]
     assert "VMEM" not in pp_svgs[1]
     assert 'fill="#131722" fill-opacity="0.88" rx="3"' in pp_svgs[0]
-    assert "whole_step scratchpad ceiling" in pp_svgs[1]
+    assert "whole_step scratchpad ceiling" not in pp_svgs[1]
     assert "single_layer scratchpad ceiling" in pp_svgs[1]
     assert "past the scratchpad ceiling" in pp_svgs[1]
     assert (
@@ -2503,10 +2541,11 @@ def _assert_cli_output_exclusivity_and_explicit_flags(
 
 
 def _assert_report_vmem_tick_series_reconciles_kv_split() -> None:
-    """Verify `_vmem_tick_series` reconciles `kv_split` via `with_layout`."""
+    """Verify L2 `_compute_vmem_tick_bars` reconciles `kv_split` via `with_layout`."""
     css_text = assets.load_report_css()
     profile = advisor.resolve_model_profile("qwen3.5-397b")
     chip_spec = advisor.resolve_chip_spec("tpu7x")
+    target = regimes._EvalTarget(profile=profile, chip_spec=chip_spec)
     mismatched_kv_split = 8
     preserved_kv_split = 4
     tp_two = 2
@@ -2520,6 +2559,20 @@ def _assert_report_vmem_tick_series_reconciles_kv_split() -> None:
     )
     ref_tp2 = advisor_report_mod.find_reference_regime(sweep_tp2.regimes)
     assert ref_tp2 is not None
+    mismatched_wl_tp2 = advisor_specs.workload_spec_from_serialized(
+        {**ref_tp2.workload, "kv_split": mismatched_kv_split}
+    )
+    bars_tp2 = list(
+        regimes._compute_vmem_tick_bars(
+            target,
+            mismatched_wl_tp2,
+            sweep_tp2.parallelism,
+            sweep_tp2.vmem_reference_scope,
+            None,
+        )
+    )
+    assert len(bars_tp2) == len(advisor_report_mod.VMEM_TOKEN_TICKS)
+    assert bars_tp2 == _vmem_tick_series(sweep_tp2)
     mismatched_tp2 = dataclasses.replace(
         sweep_tp2,
         regimes=(
@@ -2529,9 +2582,6 @@ def _assert_report_vmem_tick_series_reconciles_kv_split() -> None:
             ),
         ),
     )
-    bars_tp2 = _vmem_tick_series(mismatched_tp2, profile, chip_spec)
-    assert len(bars_tp2) == len(advisor_report_mod.VMEM_TOKEN_TICKS)
-    assert bars_tp2 == _vmem_tick_series(sweep_tp2, profile, chip_spec)
     _assert_zero_js_and_valid_svgs(
         advisor.render_advisor_html(mismatched_tp2), css_text
     )
@@ -2545,6 +2595,32 @@ def _assert_report_vmem_tick_series_reconciles_kv_split() -> None:
     )
     ref_dcp4 = advisor_report_mod.find_reference_regime(sweep_dcp4.regimes)
     assert ref_dcp4 is not None
+    mismatched_wl_dcp4 = advisor_specs.workload_spec_from_serialized(
+        {**ref_dcp4.workload, "kv_split": mismatched_kv_split}
+    )
+    expected_wl_dcp4 = advisor_specs.workload_spec_from_serialized(
+        {**ref_dcp4.workload, "kv_split": CALIBRATED_DCP_4}
+    )
+    bars_dcp4 = list(
+        regimes._compute_vmem_tick_bars(
+            target,
+            mismatched_wl_dcp4,
+            sweep_dcp4.parallelism,
+            sweep_dcp4.vmem_reference_scope,
+            None,
+        )
+    )
+    expected_bars_dcp4 = list(
+        regimes._compute_vmem_tick_bars(
+            target,
+            expected_wl_dcp4,
+            sweep_dcp4.parallelism,
+            sweep_dcp4.vmem_reference_scope,
+            None,
+        )
+    )
+    assert len(bars_dcp4) == len(advisor_report_mod.VMEM_TOKEN_TICKS)
+    assert bars_dcp4 == expected_bars_dcp4
     mismatched_dcp4 = dataclasses.replace(
         sweep_dcp4,
         regimes=(
@@ -2554,18 +2630,6 @@ def _assert_report_vmem_tick_series_reconciles_kv_split() -> None:
             ),
         ),
     )
-    expected_dcp4 = dataclasses.replace(
-        sweep_dcp4,
-        regimes=(
-            dataclasses.replace(
-                ref_dcp4,
-                workload={**ref_dcp4.workload, "kv_split": CALIBRATED_DCP_4},
-            ),
-        ),
-    )
-    bars_dcp4 = _vmem_tick_series(mismatched_dcp4, profile, chip_spec)
-    assert len(bars_dcp4) == len(advisor_report_mod.VMEM_TOKEN_TICKS)
-    assert bars_dcp4 == _vmem_tick_series(expected_dcp4, profile, chip_spec)
     _assert_zero_js_and_valid_svgs(
         advisor.render_advisor_html(mismatched_dcp4), css_text
     )
@@ -2580,7 +2644,7 @@ def _assert_report_vmem_tick_series_reconciles_kv_split() -> None:
             base_workload=advisor.WorkloadSpec(kv_split=preserved_kv_split),
         ),
     )
-    bars_tp8_explicit = _vmem_tick_series(sweep_tp8_explicit, profile, chip_spec)
+    bars_tp8_explicit = _vmem_tick_series(sweep_tp8_explicit)
     assert len(bars_tp8_explicit) == len(advisor_report_mod.VMEM_TOKEN_TICKS)
 
 
@@ -2748,7 +2812,7 @@ def test_vmem_tick_series_uses_sweep_recommended_moe_mode() -> None:
     ref_entry = advisor_report_mod.find_reference_regime(sweep.regimes)
     assert ref_entry is not None
     assert ref_entry.recommended_moe_mode == "grouped_on_chip"
-    bars = _vmem_tick_series(sweep, profile, chip_spec)
+    bars = _vmem_tick_series(sweep)
     assert bars[0].raw_max_vmem_tokens == sweep.max_vmem_tokens
 
 
@@ -2874,7 +2938,7 @@ def test_vmem_tick_series_matches_grouped_moe_when_per_op_wins() -> None:
     ref_entry = advisor_report_mod.find_reference_regime(sweep.regimes)
     assert ref_entry is not None
     assert ref_entry.recommended_moe_mode == "grouped_in_hbm"
-    bars = _vmem_tick_series(sweep, profile, chip_spec)
+    bars = _vmem_tick_series(sweep)
     grouped_raw_max = 775
     assert sweep.max_vmem_tokens == grouped_raw_max
     assert bars[0].raw_max_vmem_tokens == grouped_raw_max
@@ -2898,7 +2962,7 @@ def test_vmem_tick_series_matches_grouped_moe_when_per_op_wins() -> None:
             base_workload=advisor.WorkloadSpec(vmem_budget_mib=budget_mib),
         ),
     )
-    budget_bars = _vmem_tick_series(budget_sweep, profile, chip_spec)
+    budget_bars = _vmem_tick_series(budget_sweep)
     t256_tok = 256
     t256_idx = advisor_report_mod.VMEM_TOKEN_TICKS.index(t256_tok)
     expected_t256_static_mib = 26.0
@@ -3018,3 +3082,650 @@ def test_bucket_schedule_emits_hbm_pool_overflow_in_json(tmp_path: Path) -> None
     }
     assert ("decode", decode_overflow_tokens, decode_overflow_tokens) in overflow_keys
     assert ("verify", verify_overflow_tokens, verify_overflow_tokens) in overflow_keys
+
+
+# --- Phase 3 Functional Tests ---
+
+ROW_CAP_32 = 32
+ROW_CAP_KIMI = 750
+RAW_MAX_KIMI_V6E = 775
+TP_2 = 2
+TP_64 = 64
+BUDGET_60 = 60.0
+BUDGET_62 = 62.0
+BUDGET_40 = 40.0
+BUDGET_2 = 2.0
+EXP_T256_MIB = 26.0
+T_128, T_256, T_512 = 128, 256, 512
+SPLIT_1 = 1
+B16, TP8, TP32, DCP4, PP8, MB4 = 16, 8, 32, 4, 8, 4
+KV_PAGE_16 = 16
+BYTES_2G = 2_000_000_000
+LAYERS_8, CED_4, W_BPT = 8, 4, 1024.0
+QWEN = "qwen3.5-397b"
+KIMI = "kimi-k3"
+
+
+def _sw(
+    model: str | advisor.ModelProfile,
+    chip: str | advisor.ChipSpec = "tpu7x",
+    *,
+    measurements: dict[str, object] | None = None,
+    **opts: object,
+) -> advisor.RegimeSweepReport:
+    """Compute a regime sweep with concise `RegimeSweepOptions`."""
+    opt_obj = advisor.RegimeSweepOptions(**opts) if opts else None
+    return advisor.advise_regimes(
+        model, chip, options=opt_obj, measurements=measurements
+    )
+
+
+def _adv(
+    model: str | advisor.ModelProfile,
+    chip: str | advisor.ChipSpec = "tpu7x",
+    *,
+    measurements: dict[str, object] | None = None,
+    **wl_kwargs: object,
+) -> advisor.AdvisorReport:
+    """Compute a single `AdvisorReport` with concise `WorkloadSpec`."""
+    return advisor.advise(
+        model, advisor.WorkloadSpec(**wl_kwargs), chip, measurements=measurements
+    )
+
+
+def _html(rep: advisor.AdvisorReport | advisor.RegimeSweepReport) -> str:
+    """Render an advisor report or sweep to HTML."""
+    return advisor.render_advisor_html(rep)
+
+
+def _wl(**kw: object) -> advisor.WorkloadSpec:
+    """Build a `WorkloadSpec` concisely."""
+    return advisor.WorkloadSpec(**kw)
+
+
+def _rep[ReportT](obj: ReportT, **kw: object) -> ReportT:
+    """Return `dataclasses.replace(obj, **kw)` concisely."""
+    return dataclasses.replace(obj, **kw)
+
+
+@pytest.fixture(scope="module")
+def css_text() -> str:
+    """Return the embedded report stylesheet text once per module."""
+    return assets.load_report_css()
+
+
+@pytest.fixture(scope="module")
+def sweep_cache() -> dict[tuple[str, str], advisor.RegimeSweepReport]:
+    """Memoize `(model_slug, chip_name)` regime sweeps across tests."""
+    return {}
+
+
+def _cached_sweep(
+    cache: dict[tuple[str, str], advisor.RegimeSweepReport],
+    slug: str,
+    chip: str = "tpu7x",
+) -> advisor.RegimeSweepReport:
+    """Fetch or compute one cached regime sweep."""
+    if (slug, chip) not in cache:
+        cache[(slug, chip)] = _sw(slug, chip)
+    return cache[(slug, chip)]
+
+
+@pytest.fixture(scope="module")
+def qwen_sweep(
+    sweep_cache: dict[tuple[str, str], advisor.RegimeSweepReport],
+) -> advisor.RegimeSweepReport:
+    """Return cached default `qwen3.5-397b` on `tpu7x` sweep."""
+    return _cached_sweep(sweep_cache, QWEN)
+
+
+@pytest.fixture(scope="module")
+def kimi_sweep(
+    sweep_cache: dict[tuple[str, str], advisor.RegimeSweepReport],
+) -> advisor.RegimeSweepReport:
+    """Return cached default `kimi-k3` on `tpu7x` sweep."""
+    return _cached_sweep(sweep_cache, KIMI)
+
+
+@pytest.fixture(scope="module")
+def qwen_html(qwen_sweep: advisor.RegimeSweepReport) -> str:
+    """Return rendered HTML for the default `qwen3.5-397b` sweep."""
+    return _html(qwen_sweep)
+
+
+@pytest.fixture(scope="module")
+def qwen_single() -> advisor.AdvisorReport:
+    """Return single-workload decode B=16 report for `qwen3.5-397b`."""
+    return _adv(QWEN, phase="decode", batch=B16, tp=TP8, ep=TP8)
+
+
+def test_report_render_runs_zero_evaluate_scopes(
+    monkeypatch: pytest.MonkeyPatch,
+    qwen_sweep: advisor.RegimeSweepReport,
+    kimi_sweep: advisor.RegimeSweepReport,
+    css_text: str,
+) -> None:
+    """Verify report HTML rendering imports zero L1 symbols and runs zero physics."""
+    tree = ast.parse(Path(advisor_report_mod.__file__).read_text(encoding="utf-8"))
+    assert [
+        n.module
+        for n in ast.walk(tree)
+        if isinstance(n, ast.ImportFrom) and n.module in ("roofline", "vmem")
+    ] == []
+
+    def _forbid(*_args: object, **_kwargs: object) -> object:
+        """Fail if report rendering calls L1 functions."""
+        msg = "report.py must not call L1 roofline/vmem functions during rendering"
+        raise AssertionError(msg)
+
+    for target_mod, attr in (
+        (roofline, "evaluate_scopes"),
+        (verdict, "evaluate_scopes"),
+        (regimes, "evaluate_scopes"),
+        (regimes, "advise_regimes"),
+        (vmem, "compute_per_token_vmem_bytes"),
+        (vmem, "effective_moe_mode_for_scope"),
+        (vmem, "resolve_effective_mesh"),
+        (vmem, "effective_host_table_hbm_resident"),
+    ):
+        monkeypatch.setattr(target_mod, attr, _forbid)
+
+    assert_zero_js_and_valid_svgs(_html(qwen_sweep), css_text)
+    assert_zero_js_and_valid_svgs(_html(kimi_sweep), css_text)
+
+
+def test_advise_regimes_reconciles_vmem_tick_bars_kv_split(
+    qwen_sweep: advisor.RegimeSweepReport,
+) -> None:
+    """Verify `advise_regimes` precomputes reconciled `vmem_tick_bars` across splits."""
+    mismatch = _sw(QWEN, dcp=DCP4, base_workload=_wl(kv_split=TP_2))
+    reconciled = _sw(QWEN, dcp=DCP4, base_workload=_wl(kv_split=DCP4))
+    assert len(mismatch.vmem_tick_bars) == len(advisor_report_mod.VMEM_TOKEN_TICKS)
+    assert mismatch.vmem_tick_bars == reconciled.vmem_tick_bars
+    assert mismatch.vmem_tick_bars[0].raw_max_vmem_tokens == mismatch.max_vmem_tokens
+    tp2_bars = _sw(QWEN, tp=TP_2, ep=TP_2, dcp=SPLIT_1).vmem_tick_bars
+    assert len(tp2_bars) == len(advisor_report_mod.VMEM_TOKEN_TICKS)
+    assert (
+        qwen_sweep.vmem_tick_bars[0].raw_max_vmem_tokens == qwen_sweep.max_vmem_tokens
+    )
+
+
+def test_vmem_ticks_execution_overrides_moe_and_dot_plot(css_text: str) -> None:
+    """Verify VMEM ticks, MoE modes, layer-group row cap, and Chart 2 SVGs."""
+    ovr_prof, chip_spec, ced_par, _, _ = build_override_sweep_pair("vmem-tick-ovr")
+    ced_hbm_sw = advisor.advise_regimes(
+        ovr_prof, chip_spec, options=advisor.RegimeSweepOptions(layout=ced_par)
+    )
+    tomb_sw = advisor.advise_regimes(
+        ovr_prof,
+        chip_spec,
+        options=advisor.RegimeSweepOptions(
+            layout=dataclasses.replace(ced_par, host_table_hbm_overrides=())
+        ),
+    )
+    assert len(ced_hbm_sw.vmem_tick_bars) == len(advisor_report_mod.VMEM_TOKEN_TICKS)
+    assert len(tomb_sw.vmem_tick_bars) == len(advisor_report_mod.VMEM_TOKEN_TICKS)
+    assert ced_hbm_sw.vmem_reference_scope == "whole_step"
+    assert ced_hbm_sw.host_table_residency == (("engram_l1", True),)
+    assert tomb_sw.vmem_reference_scope == "layer_group"
+    assert tomb_sw.host_table_residency == (("engram_l1", False),)
+
+    dp32 = _sw(QWEN, chip_spec, deployment_preset=False, tp=1, dp=TP32, ep=TP32)
+    ref_e = advisor_specs.find_reference_regime(dp32.regimes)
+    assert ref_e is not None
+    assert ref_e.recommended_moe_mode == "grouped_on_chip"
+    assert _vmem_tick_series(dp32)[0].raw_max_vmem_tokens == dp32.max_vmem_tokens
+
+    v6e, kimi_prof = (
+        advisor.resolve_chip_spec("v6e"),
+        advisor.resolve_model_profile(KIMI),
+    )
+    kimi_v6e = _sw(kimi_prof, v6e)
+    ref_v6e = advisor_specs.find_reference_regime(kimi_v6e.regimes)
+    assert ref_v6e is not None
+    assert ref_v6e.recommended_moe_mode == "grouped_in_hbm"
+    assert kimi_v6e.max_vmem_tokens == RAW_MAX_KIMI_V6E
+    assert kimi_v6e.vmem_tick_bars[0].raw_max_vmem_tokens == RAW_MAX_KIMI_V6E
+    assert f", row cap &lt; {RAW_MAX_KIMI_V6E} scratchpad" in _html(
+        _sw(kimi_prof, v6e, base_workload=_wl(max_rows_per_call=ROW_CAP_KIMI))
+    )
+    b60 = _sw(kimi_prof, v6e, base_workload=_wl(vmem_budget_mib=BUDGET_60))
+    assert b60.vmem_tick_bars[
+        advisor_report_mod.VMEM_TOKEN_TICKS.index(T_256)
+    ].static_mib == pytest.approx(EXP_T256_MIB)
+
+    lg_prof = build_host_table_profile(
+        "lg-rowcap", host_tables=(build_engram_host_table(shard_axis="tp"),)
+    )
+    lg_uncapped = _sw(lg_prof, chip_spec, tp=TP8, dp=1)
+    lg_cap = _sw(
+        lg_prof,
+        chip_spec,
+        tp=TP8,
+        dp=1,
+        base_workload=_wl(max_rows_per_call=ROW_CAP_32),
+    )
+    assert lg_cap.vmem_reference_scope == "layer_group"
+    assert lg_cap.max_vmem_tokens <= ROW_CAP_32
+    assert lg_uncapped.max_vmem_tokens > lg_cap.max_vmem_tokens
+    lg_html = _html(lg_cap)
+    assert_zero_js_and_valid_svgs(lg_html, css_text)
+    svgs = SVG_BLOCK_RE.findall(lg_html)
+    assert f"row cap &lt; {lg_uncapped.max_vmem_tokens} scratchpad" in svgs[0]
+    assert 'fill="#F59E0B"' in svgs[0]
+    assert "layer_group scratchpad ceiling" in svgs[1]
+    assert f'stroke="{advisor_report_mod.SCOPE_MARKS["layer_group"][0]}"' in svgs[1]
+
+
+def test_vmem_tick_bar_boundary_keeps_adaptive_static() -> None:
+    """Verify VMEM tick bar at tok == max_vmem_tokens keeps adaptive static VMEM."""
+    boundary_prof = make_profile(
+        "vmem-tick-boundary",
+        num_layers=2,
+        num_moe_layers=0,
+        hidden_size=65536,
+        num_attention_heads=512,
+        num_kv_heads=64,
+        head_dim=512,
+        intermediate_size=131072,
+    )
+    budget_mib = 17.0
+    sw = _sw(
+        boundary_prof,
+        deployment_preset=False,
+        tp=1,
+        ep=1,
+        base_workload=_wl(vmem_budget_mib=budget_mib),
+    )
+    t4_bar = sw.vmem_tick_bars[0]
+    t8_bar = sw.vmem_tick_bars[1]
+    assert (
+        t4_bar.token_count
+        == t4_bar.raw_max_vmem_tokens
+        == advisor_report_mod.VMEM_TOKEN_TICKS[0]
+    )
+    tick_wl = _wl(
+        vmem_budget_mib=budget_mib,
+        batch=t4_bar.token_count,
+        tp=1,
+        ep=1,
+        dp=1,
+        pp=1,
+        dcp=1,
+        pcp=1,
+        context=0,
+        spec_tokens=0,
+    )
+    ref_est = verdict.find_scope_estimate(
+        advisor.evaluate_scopes(
+            boundary_prof, tick_wl, advisor.resolve_chip_spec("tpu7x")
+        ),
+        sw.vmem_reference_scope,
+    )
+    assert ref_est.vmem_min_static_mib is not None
+    assert ref_est.vmem_static_mib > ref_est.vmem_min_static_mib
+    assert ref_est.selected_dense_slots > tick_wl.dma_buffers
+    assert t4_bar.static_mib == pytest.approx(ref_est.vmem_static_mib)
+    assert t4_bar.dense_slots == ref_est.selected_dense_slots
+    assert t8_bar.static_mib == pytest.approx(ref_est.vmem_min_static_mib)
+    assert t8_bar.dense_slots == tick_wl.dma_buffers
+
+
+def test_facts_ledger_pcie_host_tables_page_size_and_malformed_exec(
+    css_text: str,
+) -> None:
+    """Verify Phase-3 host tables, PCIe badges, `kv_page_size`, and exec validation."""
+    heavy = build_engram_host_table(
+        name="pcie_engram", table_bytes_total=BYTES_2G, hbm_resident=False
+    )
+    prof = build_host_table_profile(
+        "pcie-p3",
+        num_layers=LAYERS_8,
+        ced_boundary=CED_4,
+        sparse_attn=make_sparse_spec(
+            kind="csa",
+            window_tokens=T_128,
+            window_bytes_per_token=W_BPT,
+            select_tokens=T_512,
+        ),
+        host_tables=(heavy,),
+    )
+    prep = _adv(
+        prof,
+        phase="decode",
+        batch=B16,
+        tp=TP8,
+        ep=1,
+        dp=1,
+        execution="ced",
+        host_table_hbm_overrides=(("pcie_engram", True),),
+    )
+    rh = _html(_rep(prep, binding_unit="pcie"))
+    assert_zero_js_and_valid_svgs(rh, css_text)
+    for tok in (
+        "badge-bind-pcie",
+        "pcie (PCIe H2D)",
+        "Execution: <code>ced</code>",
+        "pcie_engram=hbm",
+    ):
+        assert tok in rh
+
+    tq_prof = build_tp_flip_profiles()[1]
+    tqc = _adv(
+        tq_prof, phase="decode", batch=B16, tp=TP8, ep=TP8, kv_page_size=KV_PAGE_16
+    )
+    assert tqc.to_dict()["kv_page_size"] == KV_PAGE_16
+    assert f"{KV_PAGE_16} tokens" in _html(tqc)
+    assert f"KV Cache Page Size: {KV_PAGE_16} tokens" in (
+        advisor_text_format.format_advisor_summary(tqc)
+    )
+    assert (
+        "kv_page_size"
+        not in _adv(QWEN, phase="decode", batch=B16, tp=TP8, ep=TP8).to_dict()
+    )
+
+    with pytest.raises(errors.MegakernelConfigError, match="execution"):
+        advisor_specs.workload_spec_from_mapping({"execution": "not_an_execution_mode"})
+
+
+def test_report_extreme_edge_fixtures_and_closures(
+    css_text: str,
+    qwen_sweep: advisor.RegimeSweepReport,
+    qwen_single: advisor.AdvisorReport,
+) -> None:
+    """Verify extreme edge sweeps, empty-regime ledger, SVG width, and phase grid."""
+    all_oom = _rep(
+        qwen_sweep,
+        regimes=tuple(
+            _rep(e, hbm_fits=False, recommended_scope="per_op")
+            for e in qwen_sweep.regimes
+        ),
+    )
+    all_inv = _sw(QWEN, tp=TP_64, ep=TP_64)
+    tiny_v = _sw(QWEN, base_workload=_wl(vmem_budget_mib=BUDGET_2))
+    for edge in (all_oom, all_inv, tiny_v):
+        assert_zero_js_and_valid_svgs(_html(edge), css_text)
+        assert isinstance(
+            advisor.build_bucket_schedule(edge).to_dict()["buckets"], list
+        )
+
+    crossover_tok = 32
+    assert crossover_tok in regimes.PHASE_TOKEN_GRID
+    assert crossover_tok in regimes.PHASE_MIXED_TOKEN_GRID
+
+    profile, chip_spec, _, _, tomb_sw = build_override_sweep_pair("empty-ledger-ovr")
+    empty_tomb_sw = dataclasses.replace(
+        tomb_sw,
+        regimes=(),
+        parallelism=dataclasses.replace(
+            tomb_sw.parallelism,
+            host_table_hbm_overrides=(("engram_l1", False),),
+        ),
+        base_host_table_hbm_overrides=(),
+        host_table_residency=(("engram_l1", True),),
+    )
+    facts_html = _render_facts_ledger_card(empty_tomb_sw, profile, chip_spec)
+    assert "engram_l1 (hbm" in facts_html
+    assert "engram_l1 (cpu" not in facts_html
+
+    ten_bar_sw = dataclasses.replace(
+        qwen_sweep,
+        vmem_tick_bars=qwen_sweep.vmem_tick_bars + qwen_sweep.vmem_tick_bars[:3],
+    )
+    svg_10 = _render_vmem_svg(ten_bar_sw)
+    max_svg_viewbox_x = 960.0
+    xs = [float(x) for x in re.findall(r'x="(-?[0-9.]+)"', svg_10)]
+    assert xs
+    assert max(xs) <= max_svg_viewbox_x
+
+    dot_oom = _rep(
+        qwen_sweep,
+        regimes=(
+            _rep(
+                qwen_sweep.regimes[0],
+                hbm_fits=True,
+                max_vmem_tokens=0,
+                hbm_pool_overflow=False,
+                recommended_scope="whole_step",
+                verdict="separate_likely",
+            ),
+        ),
+    )
+    assert "[Scratchpad OOM]" in advisor_report_mod.render_regime_dot_plot_svg(dot_oom)
+
+    ktiny = _sw(KIMI, base_workload=_wl(vmem_budget_mib=BUDGET_2))
+    assert_zero_js_and_valid_svgs(
+        _html(_rep(ktiny, vmem_reference_moe_mode="")), css_text
+    )
+    assert _render_layer_group_search_card(None) == ""
+    assert _binding_unit_html("") == "<code></code>"
+    assert "pcie (PCIe H2D)" in _binding_unit_html("pcie")
+
+    zeros = {
+        "feasible": False,
+        "step_bound_us": 0.0,
+        "step_upper_us": 0.0,
+        "step_achievable_us": 0.0,
+        "step_floor_strict_us": 0.0,
+    }
+    ih = _html(
+        _rep(
+            qwen_single,
+            layout="",
+            verdict="infeasible",
+            scopes=tuple(_rep(sc, **zeros) for sc in qwen_single.scopes),
+        )
+    )
+    assert "INFEASIBLE" in ih
+    assert "Layout:" not in ih
+    assert assert_zero_js_and_valid_svgs(ih, css_text)
+
+    pp_sw = _sw(QWEN, tp=1, ep=1, pp=PP8)
+    mb_sw = _sw(QWEN, tp=TP8, ep=TP8, base_workload=_wl(microbatches=MB4))
+    no_src = (
+        _rep(pp_sw.prefill_parallelism, source="")
+        if pp_sw.prefill_parallelism
+        else None
+    )
+    mh = _html(
+        _rep(
+            pp_sw,
+            regimes=(
+                find_regime_by_label_prefix(pp_sw),
+                find_regime_by_label_prefix(mb_sw, "Long Prefill"),
+            ),
+            prefill_parallelism=no_src,
+        )
+    )
+    assert "<code>PP &gt; 1</code>" in mh
+    assert "<code>microbatches &gt; 1</code>" in mh
+    assert "(from )" not in mh
+
+    tq_prof_cfg = build_tp_flip_profiles()[1]
+    tq_empty = _rep(_sw(tq_prof_cfg), regimes=())
+    assert (
+        f"KV Cache Page Size: {advisor_text_format.TURBOQUANT_DEFAULT_PAGE_SIZE} tokens"
+        in advisor_text_format.format_regime_table(tq_empty)
+    )
+    tq_16 = _sw(tq_prof_cfg, base_workload=_wl(kv_page_size=KV_PAGE_16))
+    assert f"KV Cache Page Size: {KV_PAGE_16} tokens" in (
+        advisor_text_format.format_regime_table(tq_16)
+    )
+
+    edge_prof, edge_chip, edge_par, _, _ = build_override_sweep_pair(
+        "edge-override-pair"
+    )
+    hbm_ov = advisor.advise_regimes(
+        edge_prof, edge_chip, options=advisor.RegimeSweepOptions(layout=edge_par)
+    )
+    tomb = advisor.advise_regimes(
+        edge_prof,
+        edge_chip,
+        options=advisor.RegimeSweepOptions(
+            layout=dataclasses.replace(edge_par, host_table_hbm_overrides=())
+        ),
+    )
+    assert hbm_ov.vmem_reference_scope == "whole_step"
+    assert tomb.vmem_reference_scope == "layer_group"
+    th = _html(tomb)
+    assert_zero_js_and_valid_svgs(th, css_text)
+    assert "engram_l1 (cpu," in th
+    assert "engram_l1 (hbm," in _html(hbm_ov)
+
+
+def test_report_empty_regimes_and_vmem_override_badge(css_text: str) -> None:
+    """Verify empty-regime ledger defaults, Chart 1 Fit badge, and export cleanup."""
+    assert not hasattr(advisor_report_mod, "MOE_MODE_MAP")
+    assert "build_bucket_schedule" not in advisor_report_mod.__all__
+    assert "find_reference_regime" not in advisor_report_mod.__all__
+
+    ht_prof = build_host_table_profile(
+        "empty-default-residency",
+        host_tables=(build_engram_host_table(name="engram_l1", hbm_resident=False),),
+    )
+    ht_chip = advisor.resolve_chip_spec("tpu7x")
+    base_sw = _sw(ht_prof, ht_chip, deployment_preset=False, tp=TP8, ep=1)
+    empty_default_sw = _rep(
+        base_sw,
+        regimes=(),
+        parallelism=_rep(
+            base_sw.parallelism, execution="full", host_table_hbm_overrides=()
+        ),
+        base_execution=None,
+        base_host_table_hbm_overrides=None,
+    )
+    empty_html = _html(empty_default_sw)
+    assert_zero_js_and_valid_svgs(empty_html, css_text)
+    assert "No regime rows evaluated." in empty_html
+    assert "engram_l1 (cpu" in empty_html
+
+    ovr_sw = _sw(QWEN, "tpu7x", base_workload=_wl(vmem_budget_mib=BUDGET_62))
+    ovr_html = _html(ovr_sw)
+    assert_zero_js_and_valid_svgs(ovr_html, css_text)
+    chart1_svg = SVG_BLOCK_RE.findall(ovr_html)[0]
+    assert "Usable Scratchpad Ceiling: 62.0 MiB | Fit: 62.0 MiB" in chart1_svg
+    fit_row = ovr_html.split("Scratchpad Fit Budget / Core", 1)[1].split("</tr>", 1)[0]
+    assert "56.0 MiB" not in fit_row
+    assert "override" in fit_row.lower()
+    assert "above safe core fit" in fit_row
+
+    below_sw = _sw(QWEN, "tpu7x", base_workload=_wl(vmem_budget_mib=BUDGET_40))
+    below_html = _html(below_sw)
+    assert_zero_js_and_valid_svgs(below_html, css_text)
+    below_fit_row = below_html.split("Scratchpad Fit Budget / Core", 1)[1].split(
+        "</tr>", 1
+    )[0]
+    assert "override" in below_fit_row.lower()
+    assert "above safe core fit" not in below_fit_row
+
+
+def test_chart1_vmem_bar_overflow_uses_single_pass_min_static(
+    qwen_sweep: advisor.RegimeSweepReport,
+    qwen_html: str,
+    css_text: str,
+) -> None:
+    """Verify Chart 1 overflow bars use 1-pass min static floor, not 2-pass ring."""
+    assert_zero_js_and_valid_svgs(qwen_html, css_text)
+    t512_bar = next(b for b in qwen_sweep.vmem_tick_bars if b.token_count == T_512)
+    assert t512_bar.token_count > t512_bar.raw_max_vmem_tokens
+    assert qwen_sweep.vmem_min_static_mib is not None
+    assert t512_bar.static_mib == pytest.approx(qwen_sweep.vmem_min_static_mib)
+    assert t512_bar.dense_slots == qwen_sweep.dma_buffers
+    assert t512_bar.expert_slots == qwen_sweep.dma_buffers
+    chart1_svg = SVG_BLOCK_RE.findall(qwen_html)[0]
+    assert "67.5M (2 passes)" in chart1_svg
+    assert "85.5M" not in chart1_svg
+    assert "Adaptive Weight Ring (2,2) &amp; Scratch = 7.00 MiB" in chart1_svg
+
+
+def test_report_and_text_table_surface_per_row_ple_and_ced(
+    monkeypatch: pytest.MonkeyPatch,
+    css_text: str,
+) -> None:
+    """Verify Facts Ledger, Decision Table, text sweep, and glossary surface CED/PLE."""
+    ple_tbl = build_engram_host_table(name="ple", hbm_resident=True)
+    prof = build_host_table_profile(
+        "ple-ced-surface-test",
+        num_layers=LAYERS_8,
+        ced_boundary=CED_4,
+        sparse_attn=make_sparse_spec(
+            kind="csa",
+            window_tokens=T_128,
+            window_bytes_per_token=W_BPT,
+            select_tokens=T_512,
+        ),
+        host_tables=(ple_tbl,),
+    )
+    preset = models.DeploymentPreset(
+        decode=models.ParallelLayout(tp=TP8, ep=TP8, dp=1),
+        prefill=models.ParallelLayout(
+            tp=1,
+            ep=1,
+            pp=PP8,
+            execution="ced",
+            host_table_hbm_overrides=(("ple", False),),
+        ),
+    )
+    monkeypatch.setattr(
+        models,
+        "DEPLOYMENT_PRESETS",
+        MappingProxyType({**models.DEPLOYMENT_PRESETS, prof.name: preset}),
+    )
+    sw = _sw(prof, "tpu7x")
+    html_out = _html(sw)
+    assert_zero_js_and_valid_svgs(html_out, css_text)
+    assert assert_table_column_parity(html_out)
+    assert "ple (hbm, prefill=cpu, layers=" in html_out
+
+    prefill_row = html_out.split("<strong>Long Prefill", 1)[1].split(
+        '<tr class="ledger-row">', 1
+    )[0]
+    decode_row = html_out.split("<strong>Decode Med", 1)[1].split(
+        '<tr class="ledger-row">', 1
+    )[0]
+    assert "execution=<code>ced</code>" in prefill_row
+    assert "ple=cpu" in prefill_row
+    assert "execution=<code>ced</code>" not in decode_row
+    assert "ple=cpu" not in decode_row
+
+    table_txt = advisor_text_format.format_regime_table(sw)
+    assert "Overrides" in table_txt
+    prefill_line = next(
+        line
+        for line in table_txt.splitlines()
+        if line.startswith("Long Prefill") and "|" in line
+    )
+    decode_line = next(
+        line
+        for line in table_txt.splitlines()
+        if line.startswith("Decode Med") and "|" in line
+    )
+    assert "execution=ced" in prefill_line
+    assert "ple=cpu" in prefill_line
+    assert "execution=ced" not in decode_line
+    assert "ple=cpu" not in decode_line
+
+    for term in (
+        "TPOT",
+        "T_max",
+        "T_ridge",
+        "AI",
+        "H2D",
+        "CED",
+        "PLE",
+        "TP",
+        "DP",
+        "EP",
+        "PP",
+        "DCP",
+        "PCP",
+    ):
+        assert term in html_out
+    wb_html = workbench.render_workbench_html(
+        prof, advisor.resolve_chip_spec("tpu7x"), sw
+    )
+    assert "Time Per Output Token" in wb_html
+    assert "Chunked Encoder-Decoder" in wb_html
+    help_txt = cli.build_parser().format_help()
+    assert "time per output token" in help_txt.lower()
+    assert "chunked encoder-decoder" in help_txt.lower()

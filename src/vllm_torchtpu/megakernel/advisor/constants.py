@@ -350,6 +350,8 @@ CORE_SUPPORTED_STATE_DTYPES: frozenset[str] = frozenset(CORE_STATE_DTYPE_ALIASES
 # Match measured all-reduce latency within 1 octave [0.5x, 2.0x] of analytical bytes.
 AR_BYTE_MATCH_MIN_RATIO: float = 0.5
 AR_BYTE_MATCH_MAX_RATIO: float = 2.0
+# Minimum latency delta (us) distinguishing E2E scaled step floors from per-unit bounds.
+E2E_DELTA_THRESHOLD_US: float = 0.01
 # Recurrent step reads and writes state once each (2x resident bytes).
 RECURRENT_STATE_RW_PASSES: float = 2.0
 # XLA per-op collectives stage one HBM read and one HBM write around ICI transfer.
@@ -539,6 +541,7 @@ INFEASIBLE_DIMMED_COLOR = "#64748B"
 INVALID_STATUS_COLOR = "#EF4444"
 INVALID_STATUS_TEXT_COLOR = "#FCA5A5"
 OVERFLOW_STATUS_COLOR = "#F59E0B"
+VMEM_TOKEN_TICKS: tuple[int, ...] = (4, 8, 16, 64, 128, 256, 512)
 SCOPE_HINTS: Mapping[str, str] = MappingProxyType(
     {
         "whole_step": "one call for the whole step; [T, H] stays in VMEM. Rows past "
