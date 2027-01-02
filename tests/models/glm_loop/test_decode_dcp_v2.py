@@ -492,6 +492,7 @@ def test_decode_cycle0_export_gkv_and_wrappers(
             qk_rope_head_dim = qk_rope
             kv_lora_rank = kv_lora
             qk_head_dim = qk_nope + qk_rope
+            v_head_dim = v_dim
             is_sparse = True
             skip_topk = False
             dcp_q_replicate = False
@@ -522,16 +523,21 @@ def test_decode_cycle0_export_gkv_and_wrappers(
         assert c0_gkv is gkv_sentinel
 
         seen_gkv: list[EphemeralGkv | None] = []
-        wrapper.mla_attn = (
-            lambda q,
+
+        def _fake_c1_attn(
+            q,
             kv,
             kp,
+            output_shape=None,
             topk_indices=None,
             q_dcp_replicated=None,
-            prefix_gkv=None: (
-                seen_gkv.append(prefix_gkv) or torch.zeros((tokens, h_loc * v_dim))
-            )
-        )
+            prefix_gkv=None,
+        ):
+            del q, kv, kp, topk_indices, q_dcp_replicated
+            seen_gkv.append(prefix_gkv)
+            return torch.zeros(output_shape or (tokens, h_loc * v_dim))
+
+        wrapper.mla_attn = _fake_c1_attn
         c1_out = decode_mla_mod.forward_decode_cycle1_mla_wrapper(
             wrapper, pos, hs, prefix_gkv=c0_gkv
         )
