@@ -425,6 +425,8 @@ def generate_mask(
         #   offset = causal_offset - bq_start
         offset = step_meta.causal_offset[b_idx] - bq_start
         if cfgs.model.causal:
+            # The tile's cached plus new tokens; on the CACHE_ONLY pass, whose
+            # new tokens count 0, this is also where the cache ends.
             n_valid = (
                 stitch_meta.bkv_sz_frm_cache[b_idx] + stitch_meta.bkv_sz_frm_new[b_idx]
             )
@@ -439,8 +441,6 @@ def generate_mask(
 
         if step_meta.local_k_start is not None:
             mask_b = jnp.logical_and(mask_b, kv_iota >= step_meta.local_k_start[b_idx])
-        if step_meta.local_k_end is not None:
-            mask_b = jnp.logical_and(mask_b, kv_iota < step_meta.local_k_end[b_idx])
 
         masks.append(mask_b)
 
