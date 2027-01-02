@@ -20,13 +20,15 @@
 """Runtime metadata for ragged PCP GDN communication stages.
 
 The arrays returned here have compile-time capacities, but their active
-prefixes are built with runtime-bounded loops.  In particular, ``num_stages``
-and ``metadata.num_tiles`` depend only on the live request metadata.  A short
-request compiled in a large token/request bucket therefore does not acquire
-the bucket's padded communication or compute work.
+prefixes are built with cumulative counts and scatters over the whole capacity
+(or, with ``vectorized=False``, with runtime-bounded loops).  In particular,
+``num_stages`` and ``metadata.num_tiles`` depend only on the live request
+metadata.  A short request compiled in a large token/request bucket therefore
+does not acquire the bucket's padded communication or compute work.
 """
 
 import dataclasses
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -180,6 +182,7 @@ def compute_pcp_stage_metadata(
     num_qkv_out_blocks: int,
     num_projection_out_blocks: int,
     prefill_ckpt_offsets: jax.Array | None = None,
+    vectorized: bool = True,
 ) -> tuple[memory_ref.MetadataRef, PcpStageMetadata]:
     """Build PCP metadata from the current public request metadata.
 
@@ -190,6 +193,10 @@ def compute_pcp_stage_metadata(
     prefill_ckpt_offsets ([max_num_seqs], 0 for none) specifies per-request
     query offsets for internal prefill checkpoints and populates
     PcpStageMetadata.tile_ckpt_mode.
+
+    The arrays are built without while loops (``_build_vectorized_metadata``);
+    vectorized=False builds the same arrays with the loop builder, which stays
+    as the tests' reference.
     """
     if seq_lens.size != state_indices.size:
         raise ValueError("state_indices and seq_lens must have equal size.")
@@ -212,6 +219,7 @@ def compute_pcp_stage_metadata(
         num_qkv_out_blocks=num_qkv_out_blocks,
         num_projection_out_blocks=num_projection_out_blocks,
         prefill_ckpt_offsets=prefill_ckpt_offsets,
+        vectorized=vectorized,
     )
 
 
@@ -230,6 +238,7 @@ def _compute_pcp_stage_metadata_from_coordinates(
     num_qkv_out_blocks: int,
     num_projection_out_blocks: int,
     prefill_ckpt_offsets: jax.Array | None = None,
+    vectorized: bool = True,
 ) -> tuple[memory_ref.MetadataRef, PcpStageMetadata]:
     """Build live PCP stages and GDN tiles from independent coordinates.
 
@@ -239,9 +248,15 @@ def _compute_pcp_stage_metadata_from_coordinates(
     independent: it controls only request state/conv semantics such as whether
     the first current tile has an initial state.
 
-    The output shapes depend only on the compile bucket.  All loops stop at
+    The output shapes depend only on the compile bucket.  Both builders stop at
     ``end_seq`` and at each request's real final token; the active stage and
     tile counts therefore never include padded request slots or padded tokens.
+
+    Stage storage (``_schedule_capacities``) assumes batch-flat owner starts,
+    as ``compute_pcp_stage_metadata`` passes them: n live requests of T rows
+    in all then overlap at most cdiv(T, pcp_size * comm_chunk_size) + n owner
+    rounds. Owner starts that overlap more rounds overflow it, and neither
+    builder then returns a usable plan.
 
     Because tiles step from each rank slot's start rather than the request
     start, a checkpoint row R can fall mid-tile. When R falls strictly inside a
@@ -289,6 +304,24 @@ def _compute_pcp_stage_metadata_from_coordinates(
     end_seq = end_seq.astype(int_dtype)
     if prefill_ckpt_offsets is not None:
         prefill_ckpt_offsets = prefill_ckpt_offsets.astype(int_dtype)
+    if vectorized:
+        return _build_vectorized_metadata(
+            cfg,
+            query_start_loc,
+            state_indices,
+            start_seq,
+            end_seq,
+            token_owner_starts=token_owner_starts,
+            request_absolute_starts=request_absolute_starts,
+            pcp_size=pcp_size,
+            comm_chunk_size=comm_chunk_size,
+            projection_token_block_size=projection_token_block_size,
+            num_qkv_out_blocks=num_qkv_out_blocks,
+            num_projection_out_blocks=num_projection_out_blocks,
+            prefill_ckpt_offsets=prefill_ckpt_offsets,
+            max_stages=max_stages,
+            max_tiles=max_tiles,
+        )
     round_size = pcp_size * comm_chunk_size
 
     initial = _BuilderState(
@@ -699,3 +732,299 @@ def _compute_pcp_stage_metadata_from_coordinates(
         tile_ckpt_mode=result.tile_ckpt_mode,
     )
     return gdn_metadata, stage_metadata
+
+
+def _build_vectorized_metadata(
+    cfg: config.GDNConfig,
+    query_start_loc: jax.Array,
+    state_indices: jax.Array,
+    start_seq: jax.Array,
+    end_seq: jax.Array,
+    *,
+    token_owner_starts: jax.Array,
+    request_absolute_starts: jax.Array,
+    pcp_size: int,
+    comm_chunk_size: int,
+    projection_token_block_size: int,
+    num_qkv_out_blocks: int,
+    num_projection_out_blocks: int,
+    prefill_ckpt_offsets: jax.Array | None,
+    max_stages: int,
+    max_tiles: int,
+) -> tuple[memory_ref.MetadataRef, PcpStageMetadata]:
+    """Build the loop builder's arrays with no while loops.
+
+    Stage ``s`` belongs to the first request whose running window count
+    exceeds ``s``. A compare-all search finds it: the default scan search
+    lowers to a while loop. Rank rows are differences of
+    ``_rank_token_count_before``. A rank slot holds at most
+    ``cdiv(comm_chunk_size, tile_size)`` tiles plus one checkpoint shadow, so
+    one drop-mode scatter writes every tile: a tile goes to its slot's first
+    tile plus its index in the slot, shifted past the shadow; candidates past
+    the slot's tiles target ``max_tiles`` and are dropped. The projection
+    catch-up carry is a running maximum of each stage's deficit. Entries past
+    the active prefixes stay zero, as in the loop builder.
+    """
+    int_dtype = jnp.int32
+    max_num_seqs = state_indices.size
+    round_size = pcp_size * comm_chunk_size
+    tile_size = cfg.tile_size
+    ranks = jnp.arange(pcp_size, dtype=int_dtype)
+
+    def rank_rows_before(position: jax.Array) -> jax.Array:
+        return _rank_token_count_before(
+            position[..., None],
+            ranks,
+            pcp_size=pcp_size,
+            comm_chunk_size=comm_chunk_size,
+        )
+
+    # Requests [0, end_seq) own rank rows in order; the live ones from
+    # start_seq on own one stage per owner round they overlap.
+    seq = jnp.arange(max_num_seqs, dtype=int_dtype)
+    query_begin = query_start_loc[:-1]
+    query_end = query_start_loc[1:]
+    query_len = query_end - query_begin
+    owner_end = token_owner_starts + query_len
+    emits = (seq >= start_seq) & (seq < end_seq) & (query_len > 0)
+    rank_counts = rank_rows_before(owner_end) - rank_rows_before(token_owner_starts)
+    request_rank_starts = jnp.cumsum(rank_counts, axis=0, dtype=int_dtype) - rank_counts
+    first_round = token_owner_starts // round_size
+    num_windows = jnp.where(emits, pl.cdiv(owner_end, round_size) - first_round, 0)
+    windows_through = jnp.cumsum(num_windows, dtype=int_dtype)
+    num_stages = windows_through[-1]
+
+    stage_ids = jnp.arange(max_stages, dtype=int_dtype)
+    stage_valid = stage_ids < num_stages
+    live = stage_valid[:, None]
+    req = jnp.minimum(
+        jnp.searchsorted(
+            windows_through, stage_ids, side="right", method="compare_all"
+        ),
+        max_num_seqs - 1,
+    ).astype(int_dtype)
+    # Each stage's request fields, read with one row gather.
+    request_fields = [
+        query_begin,
+        query_end,
+        token_owner_starts,
+        owner_end,
+        first_round + num_windows - windows_through,
+    ]
+    if prefill_ckpt_offsets is not None:
+        request_fields.append(prefill_ckpt_offsets)
+    num_fields = len(request_fields)
+    stage_fields = jnp.concatenate(
+        [jnp.stack(request_fields, axis=1), request_rank_starts], axis=1
+    )[req]
+    req_query_begin, req_query_end, req_owner_begin, req_owner_end = (
+        stage_fields[:, field] for field in range(4)
+    )
+    window = (stage_fields[:, 4] + stage_ids) * round_size
+    segment_begin = jnp.maximum(window, req_owner_begin)
+    segment_end = jnp.minimum(window + round_size, req_owner_end)
+    rows_before_segment = rank_rows_before(segment_begin)
+    valid_rows = jnp.where(live, rank_rows_before(segment_end) - rows_before_segment, 0)
+    rank_row_start = jnp.where(
+        live,
+        stage_fields[:, num_fields:]
+        + rows_before_segment
+        - rank_rows_before(req_owner_begin),
+        0,
+    )
+    stage_query_begin = jnp.where(
+        stage_valid, req_query_begin + segment_begin - req_owner_begin, 0
+    )
+    slot_query_row = (
+        stage_query_begin[:, None]
+        + jnp.cumsum(valid_rows, axis=1, dtype=int_dtype)
+        - valid_rows
+    )
+    num_real_tiles = pl.cdiv(valid_rows, tile_size)
+
+    ckpt = None
+    shadow_shift = jnp.zeros_like(valid_rows)
+    if prefill_ckpt_offsets is not None:
+        ckpt = _slot_checkpoints(
+            stage_fields[:, num_fields - 1],
+            req_query_begin,
+            req_query_end,
+            slot_query_row,
+            valid_rows,
+            tile_size=tile_size,
+        )
+        shadow_shift = ckpt.needs_shadow.astype(int_dtype)
+
+    slot_tiles = (num_real_tiles + shadow_shift).reshape(-1)
+    slot_first_tile = (jnp.cumsum(slot_tiles, dtype=int_dtype) - slot_tiles).reshape(
+        max_stages, pcp_size
+    )
+    stage_num_tiles = jnp.sum(
+        slot_tiles.reshape(max_stages, pcp_size), axis=1, dtype=int_dtype
+    )
+    first_tile = jnp.where(stage_valid, slot_first_tile[:, 0], 0)
+
+    # One row per tile: stage, row in stage, request, query row, tokens,
+    # first, last and, with checkpoints, the checkpoint action.
+    tile_in_rank = jnp.arange(pl.cdiv(comm_chunk_size, tile_size), dtype=int_dtype)
+    source_offset = tile_in_rank * tile_size
+    real_tile = slot_first_tile[..., None] + tile_in_rank
+    real_query_row = slot_query_row[..., None] + source_offset
+    real_num_tokens = jnp.minimum(valid_rows[..., None] - source_offset, tile_size)
+    real_columns = [
+        stage_ids[:, None, None],
+        (ranks * comm_chunk_size)[:, None] + source_offset,
+        req[:, None, None],
+        real_query_row,
+        real_num_tokens,
+        real_query_row == req_query_begin[:, None, None],
+        real_query_row + real_num_tokens == req_query_end[:, None, None],
+    ]
+    if ckpt is not None:
+        ckpt_tile = ckpt.tile_in_rank[..., None]
+        real_tile += jnp.where(tile_in_rank >= ckpt_tile, shadow_shift[..., None], 0)
+        exports = jnp.logical_and(
+            ckpt.needs_export[..., None], tile_in_rank == ckpt_tile
+        )
+        real_columns.append(jnp.where(exports, PREFILL_CKPT_EXPORT, PREFILL_CKPT_NONE))
+    real_tile = jnp.where(
+        tile_in_rank < num_real_tiles[..., None], real_tile, max_tiles
+    )
+    tile_ids = [real_tile.reshape(-1)]
+    tile_rows = [_stack_columns(real_columns, real_tile.shape)]
+    if ckpt is not None:
+        shadow_tile = jnp.where(
+            ckpt.needs_shadow, slot_first_tile + ckpt.tile_in_rank, max_tiles
+        )
+        shadow_num_tokens = ckpt.row - ckpt.query_row
+        shadow_columns = [
+            stage_ids[:, None],
+            ranks * comm_chunk_size + ckpt.tile_in_rank * tile_size,
+            req[:, None],
+            ckpt.query_row,
+            shadow_num_tokens,
+            ckpt.query_row == req_query_begin[:, None],
+            ckpt.query_row + shadow_num_tokens == req_query_end[:, None],
+            PREFILL_CKPT_SHADOW,
+        ]
+        tile_ids.append(shadow_tile.reshape(-1))
+        tile_rows.append(_stack_columns(shadow_columns, shadow_tile.shape))
+    tile_table = (
+        jnp.zeros((max_tiles, tile_rows[0].shape[1]), dtype=int_dtype)
+        .at[jnp.concatenate(tile_ids)]
+        .set(jnp.concatenate(tile_rows), mode="drop")
+    )
+
+    # Catch-up carry: C_s = max(C_{s-1}, required_s - launch_s), C_{-1} = 0.
+    stage_row_end = rank_row_start + valid_rows
+    required_token_blocks = pl.cdiv(stage_row_end, projection_token_block_size)
+    num_z_out_blocks = num_projection_out_blocks - num_qkv_out_blocks
+    required_work = jnp.where(
+        required_token_blocks <= 1,
+        0,
+        num_z_out_blocks
+        + (required_token_blocks - 2) * num_projection_out_blocks
+        + num_qkv_out_blocks,
+    )
+    launch_tile = jnp.concatenate([jnp.zeros((1,), int_dtype), first_tile[:-1]])
+    catchup_through = jnp.where(
+        live,
+        jnp.maximum(jax.lax.cummax(required_work - launch_tile[:, None], axis=0), 0),
+        0,
+    )
+    catchup_before = jnp.concatenate(
+        [jnp.zeros((1, pcp_size), int_dtype), catchup_through[:-1]], axis=0
+    )
+    latest_launched = jnp.where(
+        (stage_ids + 1 < num_stages)[:, None],
+        jnp.concatenate([catchup_through[1:], catchup_through[-1:]], axis=0),
+        catchup_through,
+    )
+
+    gdn_metadata = memory_ref.MetadataRef.create(
+        cfgs=cfg,
+        num_tiles=jnp.sum(stage_num_tiles, dtype=int_dtype),
+        p_id_to_s_idx=tile_table[:, 2],
+        p_id_to_r_base=tile_table[:, 3],
+        p_id_to_r_size=tile_table[:, 4],
+        p_id_is_first_tile=tile_table[:, 5].astype(jnp.bool_),
+        p_id_is_last_tile=tile_table[:, 6].astype(jnp.bool_),
+        s_idx_has_initial_state=request_absolute_starts > 0,
+        s_idx_to_state_indices=state_indices,
+        s_idx_to_read_offset=jnp.zeros_like(state_indices),
+    )
+    stage_metadata = PcpStageMetadata(
+        num_stages=num_stages,
+        rank_active_row_end=jnp.max(stage_row_end, axis=0, initial=0),
+        request_id=jnp.where(stage_valid, req, 0),
+        query_row_start=stage_query_begin,
+        num_tokens=jnp.sum(valid_rows, axis=1, dtype=int_dtype),
+        rank_row_start=rank_row_start,
+        rank_valid_rows=valid_rows,
+        rank_recv_start=jnp.where(live, ranks * comm_chunk_size, 0),
+        first_tile=first_tile,
+        num_tiles=stage_num_tiles,
+        tile_stage=tile_table[:, 0],
+        tile_row_in_stage=tile_table[:, 1],
+        projection_catchup_start=jnp.where(
+            live, launch_tile[:, None] + catchup_before, 0
+        ),
+        projection_catchup_count=jnp.where(live, catchup_through - catchup_before, 0),
+        projection_work_offset=jnp.where(live, latest_launched, 0),
+        projection_work_offset_end=jnp.max(catchup_through, axis=0),
+        tile_ckpt_mode=None if ckpt is None else tile_table[:, 7],
+    )
+    return gdn_metadata, stage_metadata
+
+
+class _SlotCheckpoints(NamedTuple):
+    """Where each stage's checkpoint row falls in its [stage, rank] slots."""
+
+    row: jax.Array
+    tile_in_rank: jax.Array
+    query_row: jax.Array
+    needs_shadow: jax.Array
+    needs_export: jax.Array
+
+
+def _slot_checkpoints(
+    offsets: jax.Array,
+    query_begin: jax.Array,
+    query_end: jax.Array,
+    slot_query_row: jax.Array,
+    valid_rows: jax.Array,
+    *,
+    tile_size: int,
+) -> _SlotCheckpoints:
+    """The loop builder's per-slot checkpoint tests, for all slots at once.
+
+    A slot holds checkpoint row R when R - 1 is one of its rows. R splits
+    the tile holding R - 1 with a shadow unless that tile ends at R, in
+    which case the tile exports the checkpoint.
+    """
+    row = jnp.where(
+        prefill_ckpt_offset_is_valid(offsets, query_end - query_begin),
+        query_begin + offsets,
+        -1,
+    )[:, None]
+    holds = jnp.logical_and(slot_query_row < row, row <= slot_query_row + valid_rows)
+    tile_in_rank = (row - 1 - slot_query_row) // tile_size
+    source_offset = tile_in_rank * tile_size
+    ends_at_row = (
+        slot_query_row + jnp.minimum(source_offset + tile_size, valid_rows) == row
+    )
+    return _SlotCheckpoints(
+        row=row,
+        tile_in_rank=tile_in_rank,
+        query_row=slot_query_row + source_offset,
+        needs_shadow=jnp.logical_and(holds, jnp.logical_not(ends_at_row)),
+        needs_export=jnp.logical_and(holds, ends_at_row),
+    )
+
+
+def _stack_columns(columns: list, shape: tuple[int, ...]) -> jax.Array:
+    """Broadcast each column to ``shape`` and stack them as int32 rows."""
+    return jnp.stack(
+        [jnp.broadcast_to(column, shape).astype(jnp.int32) for column in columns],
+        axis=-1,
+    ).reshape(-1, len(columns))
