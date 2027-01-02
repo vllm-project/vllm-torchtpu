@@ -47,8 +47,9 @@ class ExternalPrefixProbe(Protocol):
         Must not pin, touch (reorder eviction), start transfers or change any
         per-request state. Must not block either (no waiting on I/O, locks or
         a remote tier): it runs inside the engine's `schedule()` call, and the
-        scheduler can make up to `PrefixAwareScheduler.WINDOW` calls in one
-        step. An estimate is fine: callers use it for ordering only. Return 0
-        when unknown.
+        scheduler can make one call per request in its window (vLLM's
+        `--cache-aware-admission-window`, else `PrefixAwareScheduler.WINDOW`)
+        in one step. An estimate is fine: callers use it for ordering only.
+        Return 0 when unknown.
         """
         ...
