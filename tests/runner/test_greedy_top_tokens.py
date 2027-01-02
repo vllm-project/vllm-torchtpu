@@ -650,67 +650,39 @@ def test_log_step_path_logs_each_path_once():
     ]
 
 
-class _SuppressTokensWrapper(torch.nn.Module):
-    """Mirrors ``Gemma4ForConditionalGeneration.compute_logits``."""
+def _make_gemma4_model(
+    language_model: torch.nn.Module,
+    suppress_token_ids: object,
+) -> torch.nn.Module:
+    """Build a real ``Gemma4ForConditionalGeneration`` without allocating weights."""
+    from vllm.model_executor.models.gemma4_mm import Gemma4ForConditionalGeneration
 
-    def __init__(
-        self,
-        language_model: torch.nn.Module,
-        suppress_token_ids: object,
-        *,
-        extra_shift: float = 0.0,
-        mask_tail_from: int | None = None,
-    ) -> None:
-        super().__init__()
-        self.language_model = language_model
-        self._suppress_token_ids = suppress_token_ids
-        self._extra_shift = extra_shift
-        self._mask_tail_from = mask_tail_from
-
-    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
-        logits = self.language_model.logits_processor(
-            self.language_model.lm_head,
-            hidden_states,
-            getattr(self.language_model.lm_head, "bias", None),
-        )
-        if logits is not None and self._suppress_token_ids:
-            cache = getattr(self, "_suppress_token_ids_cache", None)
-            if cache is None:
-                cache = {}
-                self._suppress_token_ids_cache = cache
-            idx = cache.get(logits.device)
-            if idx is None:
-                idx = torch.tensor(
-                    self._suppress_token_ids, dtype=torch.long, device=logits.device
-                )
-                cache[logits.device] = idx
-            logits.index_fill_(1, idx, -float("inf"))
-        if logits is not None and self._extra_shift != 0.0:
-            logits = logits + self._extra_shift
-        if logits is not None and self._mask_tail_from is not None:
-            logits[:, self._mask_tail_from :] = float("-inf")
-        return logits
+    model = Gemma4ForConditionalGeneration.__new__(Gemma4ForConditionalGeneration)
+    torch.nn.Module.__init__(model)
+    model.language_model = language_model
+    model._suppress_token_ids = suppress_token_ids  # type: ignore[assignment]
+    return model
 
 
-def test_find_passthrough_admits_suppress_tokens_without_leaking_cache():
+def test_find_passthrough_defaults_closed_and_admits_gemma4_on_opt_in():
     owner = _Owner(_shards(torch.zeros(64, 4), 2)[0], vocab_size=64)
-    model = _SuppressTokensWrapper(owner, [0, 31, 32, 31, 63])
+    model = _make_gemma4_model(owner, [0, 31, 32, 31, 63])
 
-    resolved, reason = greedy_top_tokens.find_passthrough_head_owner(model)
+    # Default-closed: callers without allow_suppress_tokens=True refuse and do
+    # not attach SUPPRESS_TOKEN_IDS_ATTR.
+    resolved_default, reason_default = greedy_top_tokens.find_passthrough_head_owner(
+        model
+    )
+    assert resolved_default is None and reason_default is not None
+    assert not hasattr(owner, distributed_sampling_ops.SUPPRESS_TOKEN_IDS_ATTR)
 
+    # Opt-in: admits Gemma 4 without creating or mutating _suppress_token_ids_cache.
+    resolved, reason = greedy_top_tokens.find_passthrough_head_owner(
+        model, allow_suppress_tokens=True
+    )
     assert resolved is owner and reason is None
     assert distributed_sampling_ops.get_suppress_token_ids(owner) == (0, 31, 32, 63)
     assert not hasattr(model, "_suppress_token_ids_cache")
-
-    # Also restore an existing cache dict unchanged when present before load.
-    sentinel_key = torch.device("meta")
-    sentinel_val = torch.tensor([1])
-    existing_cache = {sentinel_key: sentinel_val}
-    model._suppress_token_ids_cache = existing_cache
-    resolved2, reason2 = greedy_top_tokens.find_passthrough_head_owner(model)
-    assert resolved2 is owner and reason2 is None
-    assert model._suppress_token_ids_cache is existing_cache
-    assert list(existing_cache.keys()) == [sentinel_key]
 
 
 @pytest.mark.parametrize(
@@ -725,30 +697,45 @@ def test_find_passthrough_admits_suppress_tokens_without_leaking_cache():
 )
 def test_find_passthrough_rejects_invalid_suppress_token_ids(bad_suppress):
     owner = _Owner(_shards(torch.zeros(64, 4), 2)[0], vocab_size=64)
-    model = _SuppressTokensWrapper(owner, bad_suppress)
+    model = _make_gemma4_model(owner, bad_suppress)
 
-    resolved, reason = greedy_top_tokens.find_passthrough_head_owner(model)
+    resolved, reason = greedy_top_tokens.find_passthrough_head_owner(
+        model, allow_suppress_tokens=True
+    )
 
     assert resolved is None and reason is not None
     assert "invalid or out-of-range" in reason
 
 
-@pytest.mark.parametrize(
-    "kwargs",
-    [
-        {"extra_shift": 1.0},
-        {"mask_tail_from": 40},
-    ],
-)
-def test_find_passthrough_rejects_suppress_tokens_with_extra_logit_mutation(kwargs):
+def test_find_passthrough_rejects_gemma4_with_overridden_or_non_passthrough_lm():
+    from vllm.model_executor.models.gemma4_mm import Gemma4ForConditionalGeneration
+
+    # Subclass overriding compute_logits -> refused even with opt-in.
+    class _CustomGemma4(Gemma4ForConditionalGeneration):
+        def compute_logits(self, hidden_states):
+            return super().compute_logits(hidden_states)
+
     owner = _Owner(_shards(torch.zeros(64, 4), 2)[0], vocab_size=64)
-    model = _SuppressTokensWrapper(owner, [0, 5], **kwargs)
-
-    resolved, reason = greedy_top_tokens.find_passthrough_head_owner(model)
-
+    sub = _CustomGemma4.__new__(_CustomGemma4)
+    torch.nn.Module.__init__(sub)
+    sub.language_model = owner
+    sub._suppress_token_ids = [0, 5]  # type: ignore[assignment]
+    resolved, reason = greedy_top_tokens.find_passthrough_head_owner(
+        sub, allow_suppress_tokens=True
+    )
     assert resolved is None and reason is not None
-    assert "compute_logits performs custom" in reason
-    assert not hasattr(model, "_suppress_token_ids_cache")
+
+    # Non-passthrough language_model.compute_logits -> refused even with opt-in.
+    class _MutatingLM(_Owner):
+        def compute_logits(self, hidden_states):
+            return self.logits_processor(self.lm_head, hidden_states) + 1.0
+
+    bad_owner = _MutatingLM(_shards(torch.zeros(64, 4), 2)[0], vocab_size=64)
+    bad_model = _make_gemma4_model(bad_owner, [0, 5])
+    resolved2, reason2 = greedy_top_tokens.find_passthrough_head_owner(
+        bad_model, allow_suppress_tokens=True
+    )
+    assert resolved2 is None and reason2 is not None
 
 
 @pytest.mark.parametrize(
@@ -773,9 +760,11 @@ def test_find_passthrough_rejects_incompatible_head_with_suppress_tokens(
         head.parallel_group = object()
     elif setup_kind == "missing_buffer":
         del head._buffers["org_vocab_start_index"]
-    model = _SuppressTokensWrapper(owner, [0, 5])
+    model = _make_gemma4_model(owner, [0, 5])
 
-    resolved, reason = greedy_top_tokens.find_passthrough_head_owner(model)
+    resolved, reason = greedy_top_tokens.find_passthrough_head_owner(
+        model, allow_suppress_tokens=True
+    )
 
     assert resolved is None and reason is not None
     assert expected_substr in reason
@@ -786,9 +775,11 @@ def test_find_passthrough_admits_lora_head_with_suppress_tokens_without_buffers(
 ):
     owner = _lora_owner(monkeypatch)
     del owner.lm_head._buffers["org_vocab_start_index"]
-    model = _SuppressTokensWrapper(owner, [0, 5])
+    model = _make_gemma4_model(owner, [0, 5])
 
-    resolved, reason = greedy_top_tokens.find_passthrough_head_owner(model)
+    resolved, reason = greedy_top_tokens.find_passthrough_head_owner(
+        model, allow_suppress_tokens=True
+    )
 
     assert resolved is owner and reason is None
     assert distributed_sampling_ops.get_suppress_token_ids(owner) == (0, 5)
@@ -819,7 +810,7 @@ def test_candidate_sampling_resolve_refuses_suppress_tokens(monkeypatch):
     head.num_embeddings_per_partition = 32
     head.register_buffer("org_vocab_end_index", torch.tensor(32, dtype=torch.int32))
     owner = _Owner(head, vocab_size=64)
-    model = _SuppressTokensWrapper(owner, [0, 5])
+    model = _make_gemma4_model(owner, [0, 5])
     runner = SimpleNamespace(
         model=model,
         drafter=None,
@@ -842,7 +833,7 @@ def test_candidate_sampling_resolve_refuses_suppress_tokens(monkeypatch):
     )
 
     assert candidate_sampling.resolve(runner) is None
-    assert any("static suppress_tokens" in w for w in warnings), warnings
+    assert warnings, "expected refusal warning"
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])

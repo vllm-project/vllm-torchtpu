@@ -87,12 +87,17 @@ def get_vocab_parallel_sampling_config(
 
 
 def vocab_shard_head_owner(
-    model: torch.nn.Module, dp_lockstep: bool
+    model: torch.nn.Module,
+    dp_lockstep: bool,
+    *,
+    allow_suppress_tokens: bool = False,
 ) -> tuple[torch.nn.Module | None, str | None]:
     """``(owner, None)`` for the module holding an LM head whose TP ranks can
     each sample from their own logits shard (``skip_gather=True``), or
     ``(None, reason)``. Also called from ``runner/candidate_sampling.py``."""
-    owner, reason = find_passthrough_head_owner(model)
+    owner, reason = find_passthrough_head_owner(
+        model, allow_suppress_tokens=allow_suppress_tokens
+    )
     if owner is None:
         return None, reason
     processor = owner.logits_processor
@@ -137,7 +142,9 @@ def resolve_head_owner(
 ) -> torch.nn.Module | None:
     """Returns the module holding ``lm_head`` and ``logits_processor``, or
     ``None`` (with one ``warning_once``) when the config is ineligible."""
-    owner, reason = vocab_shard_head_owner(model, dp_lockstep)
+    owner, reason = vocab_shard_head_owner(
+        model, dp_lockstep, allow_suppress_tokens=True
+    )
     if reason is not None:
         logger.warning_once(
             "Ignoring %s=%s for non-greedy sampling: %s. Falling back to "
@@ -158,7 +165,7 @@ def resolve_greedy_head_owner(
     """Resolves the greedy vocab-parallel owner for ``additional_config``
     (``"greedy"`` or ``"all"``), returning ``None`` with one ``warning_once``
     when ineligible."""
-    owner, reason = find_passthrough_head_owner(model)
+    owner, reason = find_passthrough_head_owner(model, allow_suppress_tokens=True)
     if owner is not None:
         head = cast("VocabParallelEmbedding", owner.lm_head)
         if getattr(head, dp_vocab_parallel.DP_VOCAB_ATTR, False):

@@ -333,3 +333,41 @@ def arm_gemma4_gated_mlp_fp8(
             armed,
         )
     return armed
+
+
+def get_gemma4_suppress_token_ids(
+    model: nn.Module,
+    owner: nn.Module,
+    org_vocab_size: int,
+) -> tuple[bool, tuple[int, ...] | None]:
+    """Extracts Gemma 4's static ``_suppress_token_ids`` when ``model`` is
+    ``Gemma4ForConditionalGeneration`` using its standard ``compute_logits``.
+
+    Returns ``(False, None)`` for non-Gemma 4 models or overridden
+    ``compute_logits``, ``(True, None)`` when ``_suppress_token_ids`` is
+    invalid/out-of-range, and ``(True, ids)`` when valid.
+    """
+    from vllm.model_executor.models.gemma4_mm import Gemma4ForConditionalGeneration
+
+    if (
+        not isinstance(model, Gemma4ForConditionalGeneration)
+        or (
+            type(model).compute_logits
+            is not Gemma4ForConditionalGeneration.compute_logits
+        )
+        or getattr(model, "language_model", None) is not owner
+    ):
+        return False, None
+    raw = getattr(model, "_suppress_token_ids", None)
+    if raw is None:
+        return True, ()
+    if not isinstance(raw, list | tuple):
+        return True, None
+    cleaned: list[int] = []
+    for tid in raw:
+        if isinstance(tid, bool) or not isinstance(tid, int):
+            return True, None
+        if tid < 0 or tid >= org_vocab_size:
+            return True, None
+        cleaned.append(tid)
+    return True, tuple(dict.fromkeys(cleaned))
