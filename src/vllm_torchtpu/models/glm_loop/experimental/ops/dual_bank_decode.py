@@ -19,6 +19,7 @@ Provenance: extracted from ``src/vllm_torchtpu/layers/core/attention_interface.p
 
 from __future__ import annotations
 
+import functools
 from typing import Any, cast
 
 import jax
@@ -51,6 +52,7 @@ from vllm_torchtpu.layers.core.attention_interface import (
     sparse_mla_write_unified_kv_shard,
 )
 from vllm_torchtpu.models.glm_loop.experimental.ops.gkv_slots import GATHERED_KV_SLOTS
+from vllm_torchtpu.utils import local_device_kind
 
 _DECODE_DCP2_TUNED_BUCKETS = (32, 48)
 
@@ -1073,6 +1075,12 @@ def sparse_mla_dual_bank_decode_from_gathered_kv(
 _HBM_FP8_MAX_TOKENS = 128
 _HBM_FP8_BLOCK_N = 512
 _HBM_FP8_VMEM_LIMIT_BYTES = 4 * 1024 * 1024
+_HBM_FP8_TUNED_DEVICE_KINDS = frozenset({"TPU7x"})
+
+
+@functools.cache
+def _on_hbm_fp8_tuned_generation() -> bool:
+    return local_device_kind() in _HBM_FP8_TUNED_DEVICE_KINDS
 
 
 def prequantized_fp8_matmul_hbm(
@@ -1083,15 +1091,22 @@ def prequantized_fp8_matmul_hbm(
 ) -> jax.Array:
     """Bit-exact HBM-streaming FP8 matmul for hoisted Decode ``q_a_proj``.
 
-    Streams ``w_q`` ``[K, N]`` from HBM in small ``[bk, 512]`` VMEM tiles
-    (``< 2 MiB`` total VMEM) instead of letting XLA Memory Space Assignment
-    prefetch the full ``12.6 MiB`` ``w_q_a`` into VMEM right before
-    ``q_b_proj`` (``16.8 MiB``). Keeping ``w_q_a`` off XLA's async-copy DMA
+    Streams ``w_q`` ``[K, N]`` from HBM in ``[bk, 512]`` VMEM tiles (``~2.3 MiB``
+    VMEM at ``M=128``) instead of letting XLA Memory Space Assignment prefetch
+    the full ``12.0 MiB`` (``12.6 MB``) ``w_q_a`` into VMEM right before
+    ``q_b_proj`` (``16.0 MiB``). Keeping ``w_q_a`` off XLA's async-copy DMA
     stream preserves VMEM ``S(1)`` residency for ``q_b_proj`` while ``q_a_proj``
     streams in parallel with the hoisted ``sc_native_sc_gather``.
 
-    Falls back to ``xla_prequantized_matmul`` for prefill buckets
-    (``M > 128``) or unaligned shapes.
+    This is separate from ``kernels/quantized_matmul/fp8_skinny.py``, which
+    targets ``M <= 16`` bf16 activations with online quantization; here ``x_q``
+    is already pre-quantized (shared with ``project_kv``) and decode buckets
+    reach ``M = 128``.
+
+    Limited to ``_HBM_FP8_TUNED_DEVICE_KINDS`` (TPU v7x) where float32-accum
+    ``fp8 x fp8`` matches ``xla_prequantized_matmul`` bit-for-bit; falls back
+    to ``xla_prequantized_matmul`` on other generations, prefill buckets
+    (``M > 128``), or unaligned shapes.
     """
     x_q_fp8 = jax.lax.bitcast_convert_type(x_q, jnp.float8_e4m3fn)
     m, k_dim = x_q_fp8.shape
@@ -1099,7 +1114,8 @@ def prequantized_fp8_matmul_hbm(
     bk = 1024 if k_dim % 1024 == 0 else (512 if k_dim % 512 == 0 else 0)
     bn = _HBM_FP8_BLOCK_N
     if (
-        w_q.dtype != jnp.float8_e4m3fn
+        not _on_hbm_fp8_tuned_generation()
+        or w_q.dtype != jnp.float8_e4m3fn
         or not (0 < m <= _HBM_FP8_MAX_TOKENS and m % 8 == 0)
         or bk == 0
         or n_dim % bn != 0

@@ -1289,6 +1289,14 @@ def dsa_gather_native_sc(
                 vmem_budget is not None
                 and _bulk_vmem_bytes(small_ring_slots) > vmem_budget
             ):
+                logger.debug(
+                    "Disabling small-M bulk-index SC gather: estimated VMEM %d B "
+                    "exceeds budget %d B (ring_slots=%d, batches_per_owner=%d).",
+                    _bulk_vmem_bytes(small_ring_slots),
+                    vmem_budget,
+                    small_ring_slots,
+                    batches_per_owner,
+                )
                 use_bulkidx_small = False
 
         if use_bulkidx_small:

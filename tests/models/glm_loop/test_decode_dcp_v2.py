@@ -1391,6 +1391,10 @@ def test_split_qkv_a_cycle0_and_bound_cycle1_wrappers_never_call_fused(
     core0.forward = lambda *_a, **_kw: torch.ones(
         (tokens, h_loc * v_dim), dtype=torch.bfloat16
     )
+    core0.forward_export_gkv = lambda *_a, **_kw: (
+        torch.ones((tokens, h_loc * v_dim), dtype=torch.bfloat16),
+        gkv,
+    )
 
     core1 = VllmTPUMLAAttention.__new__(VllmTPUMLAAttention)
     nn.Module.__init__(core1)
@@ -1448,6 +1452,13 @@ def test_split_qkv_a_cycle0_and_bound_cycle1_wrappers_never_call_fused(
     )
 
     decode_mla_mod.forward_decode_standard_mla_wrapper(_make_wrapper(core0), pos, hs)
+    assert calls == ["kv", "q"]
+
+    calls.clear()
+    _out_c0, got_gkv = decode_mla_mod.forward_decode_cycle0_mla_wrapper(
+        _make_wrapper(core0), pos, hs
+    )
+    assert got_gkv is gkv
     assert calls == ["kv", "q"]
 
     calls.clear()
@@ -1545,9 +1556,11 @@ def test_single_tensor_rotator_matches_real_rope_modules_bit_exact(
         assert torch.equal(rotator_ds(k_pe), ref_k_ds)
 
 
-def test_split_fp8_qkv_a_proj_matches_fused_on_tpu() -> None:
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("m", [4, 8, 16, 48, 128])
+def test_split_fp8_qkv_a_proj_matches_fused_on_tpu(m: int) -> None:
     """On live TPU, _SplitFp8QkvAProj produces bit-exact outputs compared to
-    VllmFp8LinearMethodTPU.apply on the original fused weight."""
+    VllmFp8LinearMethodTPU.apply across decode buckets and fallback sizes."""
     import jax
 
     if jax.devices()[0].platform != "tpu":
@@ -1563,8 +1576,8 @@ def test_split_fp8_qkv_a_proj_matches_fused_on_tpu() -> None:
     )
 
     device = torch.device("tpu")
-    torch.manual_seed(11)
-    m, k_dim, q_lora, kv_dim = 48, 6144, 2048, 576
+    torch.manual_seed(11 + m)
+    k_dim, q_lora, kv_dim = 6144, 2048, 576
     n_total = q_lora + kv_dim
     x = (torch.randn((m, k_dim), dtype=torch.bfloat16) * 0.25).to(device)
     w_tpu = (
@@ -1600,42 +1613,47 @@ def test_split_fp8_qkv_a_proj_matches_fused_on_tpu() -> None:
 
     got_q = split_mod.project_q(x_q, x_scale)
     got_kv = split_mod.project_kv(x_q, x_scale)
+    assert torch.equal(got_q.cpu(), ref_preq[:, :q_lora])
     got_out = torch.cat([got_q, got_kv], dim=-1).cpu()
     assert torch.equal(got_out, ref_preq)
     assert torch.equal(got_out, ref_out)
 
-    # Verify the HBM-streaming Pallas kernel is selected for M <= 128 decode
-    # buckets and falls back cleanly to XLA for M = 1024 prefill.
+    # Verify the HBM-streaming Pallas kernel is selected on tuned TPU7x for
+    # aligned M <= 128 decode buckets and falls back cleanly to XLA for
+    # unaligned M=4 or M=1024 prefill.
     import jax.numpy as jnp
 
     from vllm_torchtpu.models.glm_loop.experimental.ops.dual_bank_decode import (
+        _on_hbm_fp8_tuned_generation,
         prequantized_fp8_matmul_hbm,
     )
 
     w_j = jax.ShapeDtypeStruct((k_dim, q_lora), jnp.float8_e4m3fn)
     ws_j = jax.ShapeDtypeStruct((q_lora,), jnp.float32)
-    ir_48 = str(
+    ir_m = str(
         jax.jit(prequantized_fp8_matmul_hbm)
         .lower(
-            jax.ShapeDtypeStruct((48, k_dim), jnp.uint8),
-            jax.ShapeDtypeStruct((48, 1), jnp.float32),
+            jax.ShapeDtypeStruct((m, k_dim), jnp.uint8),
+            jax.ShapeDtypeStruct((m, 1), jnp.float32),
             w_j,
             ws_j,
         )
         .compiler_ir()
     )
-    assert "tpu_custom_call" in ir_48
-    ir_1024 = str(
-        jax.jit(prequantized_fp8_matmul_hbm)
-        .lower(
-            jax.ShapeDtypeStruct((1024, k_dim), jnp.uint8),
-            jax.ShapeDtypeStruct((1024, 1), jnp.float32),
-            w_j,
-            ws_j,
+    expect_pallas = _on_hbm_fp8_tuned_generation() and m % 8 == 0
+    assert ("tpu_custom_call" in ir_m) == expect_pallas
+    if m == 48:
+        ir_1024 = str(
+            jax.jit(prequantized_fp8_matmul_hbm)
+            .lower(
+                jax.ShapeDtypeStruct((1024, k_dim), jnp.uint8),
+                jax.ShapeDtypeStruct((1024, 1), jnp.float32),
+                w_j,
+                ws_j,
+            )
+            .compiler_ir()
         )
-        .compiler_ir()
-    )
-    assert "tpu_custom_call" not in ir_1024
+        assert "tpu_custom_call" not in ir_1024
 
 
 @pytest.mark.multichip
@@ -1807,6 +1825,16 @@ def test_dcp2_standard_and_export_t32_t48_parity_on_tpu(num_tokens: int) -> None
             )
         )
         np.testing.assert_array_equal(np.asarray(exp_cache), np.asarray(ref_cache))
+        np.testing.assert_allclose(
+            np.asarray(exp_out, dtype=np.float32)[owned],
+            np.asarray(ref_out, dtype=np.float32)[owned],
+            atol=2e-2,
+            rtol=2e-2,
+        )
+        np.testing.assert_allclose(
+            np.asarray(exp_lse)[owned], np.asarray(ref_lse)[owned], atol=2e-2, rtol=2e-2
+        )
+        assert np.all(np.isneginf(np.asarray(exp_lse)[~owned]))
         c1_out, c1_lse = db_ops.sparse_mla_dcp_from_gathered_kv(
             ql_nope,
             q_pe,
