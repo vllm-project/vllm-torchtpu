@@ -188,9 +188,9 @@ class GlmLoopDecodeDCPModel(DeepseekV2Model):
             bind_later_cycle_mla=_bind_decode_cycle1,
         )
 
-        def _build_decode_slot(layer_prefix: str) -> nn.Module:
-            slot = int(layer_prefix.rsplit(".", 1)[-1])
-            layer = slot_builder.build(layer_prefix)
+        def _build_decode_slot(prefix: str) -> nn.Module:
+            slot = int(prefix.rsplit(".", 1)[-1])
+            layer = slot_builder.build(prefix)
             if layout.is_cycle0_slot(slot):
                 core = _mla_core_of(layer)
                 if isinstance(core, VllmTPUMLAAttention):

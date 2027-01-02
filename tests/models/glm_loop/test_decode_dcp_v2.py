@@ -502,11 +502,15 @@ def test_decode_ep32_moe_exchange_wiring_and_shared_partial(
     """SharedFeatures.moe_exchange_module arms Decode EP32 with
     routed_output_scale=2.5 + shared_partial (glm52_moe.decode on T=16/32/48,
     fused_ep_moe_v2 on T=1024) and declines EP8 / non-GLM shapes."""
+    from vllm_torchtpu.distributed.ep_mesh import EP_AXIS_NAME
     from vllm_torchtpu.kernels.experimental.glm52_moe import decode as glm52_decode
     from vllm_torchtpu.kernels.fused_moe import v2
     from vllm_torchtpu.layers.adapter import fused_moe_ep as ep_bridge
+    from vllm_torchtpu.models.glm_loop.experimental.adapter import (
+        decode_ep32_moe_ops,
+    )
 
-    monkeypatch.setattr(moe_exchange, "_DECODE_EP32_OPS", {})
+    monkeypatch.setattr(decode_ep32_moe_ops, "_DECODE_EP32_OPS", {})
     monkeypatch.setattr(moe_exchange, "_DECODE_EP32_SHARED_OPS", {})
     monkeypatch.setattr(envs, "USE_MOE_FUSED_EP_KERNEL", True)
     monkeypatch.setattr(envs, "TPU_GLM52_SGL_MOE_DECODE", True)
@@ -522,11 +526,11 @@ def test_decode_ep32_moe_exchange_wiring_and_shared_partial(
         built_ops.append((name, fn, kwargs["input_partition_specs"]))
         return op
 
-    monkeypatch.setattr(moe_exchange, "jax_op", fake_jax_op)
+    monkeypatch.setattr(decode_ep32_moe_ops, "jax_op", fake_jax_op)
     monkeypatch.setattr(
         moe_exchange,
         "build_ep_mesh",
-        lambda: SimpleNamespace(shape={moe_exchange.EP_AXIS_NAME: 32}, size=32),
+        lambda: SimpleNamespace(shape={EP_AXIS_NAME: 32}, size=32),
     )
     monkeypatch.setattr(moe_exchange, "ep_mesh_index", lambda: 0)
     monkeypatch.setattr(
@@ -638,7 +642,7 @@ def test_decode_ep32_moe_exchange_wiring_and_shared_partial(
         monkeypatch.setattr(
             moe_exchange,
             "build_ep_mesh",
-            lambda: SimpleNamespace(shape={moe_exchange.EP_AXIS_NAME: 8}, size=8),
+            lambda: SimpleNamespace(shape={EP_AXIS_NAME: 8}, size=8),
         )
         ep8_method = SimpleNamespace()
         assert moe_exchange.offer_fp8(layer, ep8_method, activation="silu") is False

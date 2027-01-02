@@ -235,8 +235,8 @@ class VllmMoERunner(MoERunner):
         """Whether the unreduced TP shared-expert partial can be reduced and
         combined inside the armed fused-EP MoE op (eliminating a separate TP
         all-reduce and post-add)."""
-        qm = self._quant_method
-        if not (
+        qm = getattr(self, "_quant_method", None)
+        if qm is None or not (
             fused_moe_ep_shared_supported(qm) or _moe_exchange_shared_supported(qm)
         ):
             return False

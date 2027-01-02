@@ -194,7 +194,11 @@ class GlmLoopForCausalLM(DeepseekV2ForCausalLM, SupportsKVCacheGrouping, Support
             validate_glm_loop_loaded_weights(layout, loaded)
         # Keep PP4 prefill bf16 norm fusion untouched; PP1 decode precasts
         # RMSNorm weights to fp32 and prebuilds DCP MLA ops.
-        if getattr(get_pp_group(), "world_size", 1) == 1:
+        try:
+            is_pp1 = getattr(get_pp_group(), "world_size", 1) == 1
+        except AssertionError:
+            is_pp1 = True
+        if is_pp1:
             precast_rms_norm_weights_to_fp32(self)
         kv_lora_rank = getattr(self.config, "kv_lora_rank", 512)
         if kv_lora_rank is not None:

@@ -606,7 +606,7 @@ def test_glm_loop_control_plane_hooks_are_picklable(
 
 
 def test_glm_loop_compile_prefix_is_set_for_persistent_cache() -> None:
-    """GlmLoopModel and GlmLoopMTP set deterministic self.prefix for compile cache."""
+    """GLM-Loop backbones and GlmLoopMTP set deterministic self.prefix for cache."""
     import ast
     from pathlib import Path
 
@@ -615,35 +615,38 @@ def test_glm_loop_compile_prefix_is_set_for_persistent_cache() -> None:
         / "src"
         / "vllm_torchtpu"
         / "models"
-        / "vllm"
         / "glm_loop"
     )
-    model_src = (root / "model.py").read_text()
-    mtp_src = (root / "mtp.py").read_text()
-
-    model_tree = ast.parse(model_src)
-    model_cls = next(
-        n
-        for n in ast.walk(model_tree)
-        if isinstance(n, ast.ClassDef) and n.name == "GlmLoopModel"
-    )
-    model_init = next(
-        n
-        for n in model_cls.body
-        if isinstance(n, ast.FunctionDef) and n.name == "__init__"
-    )
-    model_assigns_prefix = any(
-        isinstance(n, ast.Assign)
-        and any(
-            isinstance(t, ast.Attribute)
-            and isinstance(t.value, ast.Name)
-            and t.value.id == "self"
-            and t.attr == "prefix"
-            for t in n.targets
+    for rel, cls_name in (
+        ("modeling_generic.py", "GlmLoopGenericModel"),
+        ("experimental/modeling_prefill_pp4.py", "GlmLoopPrefillPP4Model"),
+        ("experimental/modeling_decode_dcp.py", "GlmLoopDecodeDCPModel"),
+    ):
+        tree = ast.parse((root / rel).read_text())
+        cls = next(
+            n
+            for n in ast.walk(tree)
+            if isinstance(n, ast.ClassDef) and n.name == cls_name
         )
-        for n in ast.walk(model_init)
-    )
-    assert model_assigns_prefix, "GlmLoopModel.__init__ must set self.prefix"
+        init = next(
+            n
+            for n in cls.body
+            if isinstance(n, ast.FunctionDef) and n.name == "__init__"
+        )
+        assigns_prefix = any(
+            isinstance(n, ast.Assign)
+            and any(
+                isinstance(t, ast.Attribute)
+                and isinstance(t.value, ast.Name)
+                and t.value.id == "self"
+                and t.attr == "prefix"
+                for t in n.targets
+            )
+            for n in ast.walk(init)
+        )
+        assert assigns_prefix, f"{cls_name}.__init__ must set self.prefix"
+
+    mtp_src = (root / "mtp.py").read_text()
 
     mtp_tree = ast.parse(mtp_src)
     mtp_cls = next(
