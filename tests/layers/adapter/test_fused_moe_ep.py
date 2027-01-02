@@ -1636,3 +1636,78 @@ def test_fp8_apply_monolithic_passes_folded_w2_scale_to_fused_moe_ep(monkeypatch
         method.apply_monolithic(layer, torch.zeros(tokens, 8), torch.zeros(tokens, 8))
     assert len(seen_w2_scales) == 2
     assert all(s is folded_scale for s in seen_w2_scales)
+
+
+def test_fp8_process_weights_after_loading_folds_gemma4_scale(monkeypatch):
+    from vllm_torchtpu.layers.adapter import routing_moe
+    from vllm_torchtpu.layers.adapter.quantization import fp8
+
+    global_experts, local_experts, hidden, inter = 8, 4, 8, 16
+    per_expert_scale = torch.linspace(0.5, 1.9, global_experts, dtype=torch.float32)
+    router = _make_gemma4_router(per_expert_scale)
+
+    layer = torch.nn.Module()
+    base = _layer(
+        experts=local_experts,
+        hidden=hidden,
+        inter=inter,
+        global_num_experts=global_experts,
+        custom_routing_function=router.routing_function,
+        renormalize=True,
+    )
+    for k, v in vars(base).items():
+        setattr(layer, k, v)
+    layer.moe_config.ep_size = 2
+    layer.moe_config.ep_rank = 1
+    layer.activation = "gelu_tanh"
+
+    w13 = torch.zeros(local_experts, hidden, 2 * inter, dtype=torch.float8_e4m3fn)
+    w2 = torch.zeros(local_experts, inter, hidden, dtype=torch.float8_e4m3fn)
+    w13_scale = torch.ones(local_experts, 1, 1, 2 * inter)
+    w2_scale = torch.rand(local_experts, 1, 1, hidden) + 0.1
+
+    method = object.__new__(fp8.VllmFp8MoEMethodTPU)
+    method.moe = SimpleNamespace(has_bias=False)
+    method.quant_config = SimpleNamespace(is_checkpoint_fp8_serialized=True)
+    method.weight_block_size = None
+    method.weight_scale_name = "weight_scale_inv"
+    method._tpu_topk_weights_float32 = False
+    method._dummy_load = False
+
+    seen_kwargs = []
+    original_prebuild = bridge.prebuild_fused_moe_ep
+
+    def spy_prebuild(candidate, **kw):
+        seen_kwargs.append(kw)
+        with patch.object(bridge, "prebuild_fused_moe_ep", original_prebuild):
+            return _prebuild(candidate, **kw)
+
+    monkeypatch.setattr(envs, "USE_MOE_FUSED_EP_KERNEL", True)
+    monkeypatch.setattr(fp8, "RoutedExperts", torch.nn.Module)
+    monkeypatch.setattr(
+        fp8,
+        "_process_fp8_moe_weights",
+        lambda *a, **kw: (w13, w13_scale, w2, w2_scale.clone(), "fp8", None),
+    )
+    monkeypatch.setattr(
+        fp8.moe_routing, "validate_linear_ep_placement", lambda *a: None
+    )
+    monkeypatch.setattr(
+        fp8.moe_routing, "register_experts_start_buffer", lambda *a, **kw: None
+    )
+    monkeypatch.setattr(fp8, "prebuild_fused_moe_kernel", lambda **kw: None)
+    monkeypatch.setattr(bridge, "prebuild_fused_moe_ep", spy_prebuild)
+    monkeypatch.setattr(routing_moe, "prebuild_routing_moe", lambda *a, **kw: None)
+
+    method.process_weights_after_loading(layer)
+
+    assert seen_kwargs and seen_kwargs[0]["folds_per_expert_scale"] is True
+    assert bridge.fused_moe_ep_supported(method)
+    expected_slice = per_expert_scale[local_experts : 2 * local_experts].reshape(
+        local_experts, 1, 1, 1
+    )
+    folded = getattr(layer, bridge.FUSED_MOE_EP_FOLDED_W2_SCALE_ATTR)
+    torch.testing.assert_close(folded, w2_scale * expected_slice, rtol=1e-6, atol=1e-6)
+    assert bridge.folded_w2_scale_operand(layer, layer.w2_weight_scale_inv) is folded
+    # Unstaged layer returns w2_scale unchanged.
+    assert bridge.folded_w2_scale_operand(SimpleNamespace(), w2_scale) is w2_scale
