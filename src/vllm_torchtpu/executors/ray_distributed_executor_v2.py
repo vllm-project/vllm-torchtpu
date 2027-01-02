@@ -54,6 +54,7 @@ from vllm_torchtpu.distributed.slicebuilder_hosts import (
     is_loopback_address,
     make_node_identity_probe,
     resolve_local_slicebuilder_host,
+    validate_preset_slicebuilder_addresses,
     validate_slicebuilder_hosts,
 )
 from vllm_torchtpu.executors import ray_rendezvous
@@ -855,16 +856,11 @@ class RayDistributedExecutorV2(RayExecutorV2):
         base_port = tpu_envs.TORCH_TPU_BASE_PORT
         preset_sb = (os.environ.get("TORCH_TPU_SLICEBUILDER_ADDRESSES") or "").strip()
         if preset_sb:
-            expected_sb_count = sum(chips_per_host.values())
-            sb_entries = [entry.strip() for entry in preset_sb.split(",")]
-            if len(sb_entries) != expected_sb_count or any(not e for e in sb_entries):
-                raise ValueError(
-                    "Pre-set TORCH_TPU_SLICEBUILDER_ADDRESSES must contain "
-                    f"{expected_sb_count} non-empty comma-separated entries "
-                    f"(one per TPU device across {len(host_order)} host(s)), "
-                    f"got {preset_sb!r}."
-                )
-            slicebuilder_addresses = ",".join(sb_entries)
+            slicebuilder_addresses = validate_preset_slicebuilder_addresses(
+                preset_sb,
+                sum(chips_per_host.values()),
+                len(host_order),
+            )
             logger.info(
                 "RayDistributedExecutorV2 | "
                 "Preserving pre-set TORCH_TPU_SLICEBUILDER_ADDRESSES: %s",
