@@ -21,14 +21,13 @@ module-scoped fixture conflicts with single-device tests.
 Run with: pytest tests/entrypoints/llm/test_generate_tp_moe.py -v
 """
 
-import os
-
 import numpy as np
 import pytest
 from jax.experimental.pallas import tpu as pltpu
 from vllm import LLM, SamplingParams
 from vllm.distributed import cleanup_dist_env_and_memory
 
+from tests.distributed.tpu_test_utils import isolated_tpu_launch_env
 from vllm_torchtpu import tpu_info
 from vllm_torchtpu.models.vllm.qwen3_5_patch import _overlap_min_tokens
 
@@ -40,17 +39,6 @@ QWEN35_MOE_MODEL_NAME = "Qwen/Qwen3.5-35B-A3B-FP8"
 # The FP8 all-gather threshold grows with TP, so TP2 keeps the bucket above it
 # at 4096 tokens, the smallest at TP > 1.
 QWEN35_OVERLAP_TP_SIZE = 2
-
-# TPU launch env that TpuPlatform sets for the first LLM in a process and
-# reuses after, so a test at a different TP must clear and restore it.
-_TPU_LAUNCH_ENV_KEYS = (
-    "TORCH_TPU_TOPOLOGY",
-    "TORCH_TPU_SLICEBUILDER_ADDRESSES",
-    "TORCH_TPU_XPROF_SESSION_ID",
-    "MASTER_ADDR",
-    "MASTER_PORT",
-    "WORLD_SIZE",
-)
 
 MOE_PROMPTS = [
     "The capital of France is",
@@ -252,40 +240,33 @@ def test_qwen35_moe_generate_with_fp8_overlap_across_threshold(
     # The TP8 tests earlier in this file leave an 8-device TORCH_TPU_TOPOLOGY
     # set; clear it for this TP2 engine and restore it after, so neither side
     # sees the other's topology.
-    saved_env = {k: os.environ.get(k) for k in _TPU_LAUNCH_ENV_KEYS}
-    for k in ("TORCH_TPU_TOPOLOGY", "TORCH_TPU_SLICEBUILDER_ADDRESSES"):
-        os.environ.pop(k, None)
     llm = None
-    try:
-        llm = LLM(
-            model=QWEN35_MOE_MODEL_NAME,
-            tensor_parallel_size=tp_size,
-            max_num_batched_tokens=min_tokens,
-            max_num_seqs=max_num_seqs,
-            max_model_len=min_tokens // max_num_seqs,
-            compilation_config={"compile_sizes": [16, min_tokens]},
-            # Qwen3.5 declares a vision modality; serve the text model only.
-            language_model_only=True,
-            limit_mm_per_prompt={"image": 0, "video": 0},
-            gpu_memory_utilization=0.6,
-            seed=0,
-        )
-        thresholds = llm.collective_rpc(_sharded_residual_min_tokens)
-        outputs = llm.generate(
-            MOE_PROMPTS,
-            sampling_params=SamplingParams(
-                temperature=0.0, max_tokens=8, ignore_eos=True
-            ),
-        )
-    finally:
-        if llm is not None:
-            del llm
-        cleanup_dist_env_and_memory()
-        for k, val in saved_env.items():
-            if val is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = val
+    with isolated_tpu_launch_env():
+        try:
+            llm = LLM(
+                model=QWEN35_MOE_MODEL_NAME,
+                tensor_parallel_size=tp_size,
+                max_num_batched_tokens=min_tokens,
+                max_num_seqs=max_num_seqs,
+                max_model_len=min_tokens // max_num_seqs,
+                compilation_config={"compile_sizes": [16, min_tokens]},
+                # Qwen3.5 declares a vision modality; serve the text model only.
+                language_model_only=True,
+                limit_mm_per_prompt={"image": 0, "video": 0},
+                gpu_memory_utilization=0.6,
+                seed=0,
+            )
+            thresholds = llm.collective_rpc(_sharded_residual_min_tokens)
+            outputs = llm.generate(
+                MOE_PROMPTS,
+                sampling_params=SamplingParams(
+                    temperature=0.0, max_tokens=8, ignore_eos=True
+                ),
+            )
+        finally:
+            if llm is not None:
+                del llm
+            cleanup_dist_env_and_memory()
     _print_generation_outputs("Qwen3.5 MoE FP8 overlap", outputs)
 
     # Both flags reached the workers, with the threshold the sizes straddle.

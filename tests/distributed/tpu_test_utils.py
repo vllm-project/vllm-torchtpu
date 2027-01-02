@@ -13,12 +13,14 @@
 # limitations under the License.
 """Helpers for tests that must not retain TPU runtime state in pytest."""
 
+import contextlib
 import gc
 import multiprocessing
+import os
 import queue
 import sys
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import pytest
@@ -100,6 +102,34 @@ _LAUNCH_ENV_KEYS = (
     "TORCH_TPU_SLICEBUILDER_ADDRESSES",
     "TORCH_TPU_TOPOLOGY",
 )
+
+_TPU_LAUNCH_ENV_KEYS = _LAUNCH_ENV_KEYS + (
+    "MASTER_ADDR",
+    "MASTER_PORT",
+    "WORLD_SIZE",
+)
+
+
+@contextlib.contextmanager
+def isolated_tpu_launch_env() -> Iterator[None]:
+    """Save, clear, and restore TPU bootstrap env vars around an engine run.
+
+    ``TpuPlatform`` writes ``TORCH_TPU_TOPOLOGY`` and
+    ``TORCH_TPU_SLICEBUILDER_ADDRESSES`` for the engine's world size and keeps
+    an existing ``TORCH_TPU_TOPOLOGY`` (for multi-host DP children), so a test
+    at one TP size breaks a later test at another TP size in the same process.
+    """
+    saved = {k: os.environ.get(k) for k in _TPU_LAUNCH_ENV_KEYS}
+    try:
+        for k in _TPU_LAUNCH_ENV_KEYS:
+            os.environ.pop(k, None)
+        yield
+    finally:
+        for k, val in saved.items():
+            if val is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = val
 
 
 def torchrun_worker_env(world_size: int) -> dict[str, str]:
