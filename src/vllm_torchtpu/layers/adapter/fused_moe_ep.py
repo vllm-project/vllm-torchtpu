@@ -778,7 +778,7 @@ def _extract_gemma4_per_expert_scale(layer) -> torch.Tensor | None:
     if getattr(layer, "e_score_correction_bias", None) is not None:
         return None
     raw_scale = getattr(router, "per_expert_scale", None)
-    if not isinstance(raw_scale, torch.Tensor):
+    if raw_scale is None or not isinstance(raw_scale, torch.Tensor):
         return None
     if raw_scale.ndim != 1 or raw_scale.shape[0] != layer.global_num_experts:
         return None
