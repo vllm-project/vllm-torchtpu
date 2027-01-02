@@ -1127,6 +1127,8 @@ def run_jax_gdn_attention_pooled_pcp_prefill_projection(
     prefill_ckpt_offsets: jnp.ndarray | None = None,
     prefill_ckpt_indices: jnp.ndarray | None = None,
     token_major_output: bool = False,
+    norm_weight: jnp.ndarray | None = None,
+    norm_eps: float | None = None,
 ) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
     """Fused QKVZ projection, PCP exchange, and GDN over the unified pool.
 
@@ -1135,7 +1137,10 @@ def run_jax_gdn_attention_pooled_pcp_prefill_projection(
     checkpoint into its own pool.
 
     The output and z are [tokens, n_v, d_v], or [tokens, n_v * d_v] with
-    token_major_output (see fused_qkvz_projection_pcp_gdn).
+    token_major_output (see fused_qkvz_projection_pcp_gdn). With norm_weight
+    (the replicated [d_v] gated-norm weight) and norm_eps, the op returns
+    out_proj's per-token FP8 input [tokens, n_v * d_v] and its float32
+    [tokens, 1] scales in their place.
     """
     assert (prefill_ckpt_offsets is None) == (prefill_ckpt_indices is None)
     pcp_axis = "pcp"
@@ -1184,6 +1189,12 @@ def run_jax_gdn_attention_pooled_pcp_prefill_projection(
         P(pcp_axis, tp_axis) if token_major_output else P(pcp_axis, tp_axis, None)
     )
     out_specs = (pool_spec, output_spec, output_spec)
+    norm_quant = norm_weight is not None
+    if norm_quant:
+        in_specs = (*in_specs, replicated_spec)  # gated-norm weight
+        # One scale per token row over its whole width: a TP axis would split
+        # the row, so the op builder admits TP size 1 only.
+        out_specs = (pool_spec, output_spec, P(pcp_axis, None))
 
     def _pooled_pcp_prefill_fn(
         local_hidden_states,
@@ -1202,6 +1213,7 @@ def run_jax_gdn_attention_pooled_pcp_prefill_projection(
         seq_lens_,
         prefill_ckpt_offsets_,
         prefill_ckpt_indices_,
+        norm_weight_=None,
     ):
         # BA is small enough to exchange outside the fused kernel. Restore it
         # to request-major order before the GDN schedule consumes it.
@@ -1299,6 +1311,8 @@ def run_jax_gdn_attention_pooled_pcp_prefill_projection(
             vectorized_metadata=vectorized_metadata,
             token_major_output=token_major_output,
             projection_token_rows=projection_token_rows,
+            norm_weight=norm_weight_,
+            norm_eps=norm_eps if norm_quant else None,
         )
         return pool.reshape(pool_shape), output, z
 
@@ -1326,6 +1340,7 @@ def run_jax_gdn_attention_pooled_pcp_prefill_projection(
         seq_lens,
         prefill_ckpt_offsets,
         prefill_ckpt_indices,
+        *((norm_weight,) if norm_quant else ()),
     )
 
 

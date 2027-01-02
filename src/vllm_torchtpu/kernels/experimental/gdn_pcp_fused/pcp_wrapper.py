@@ -54,6 +54,7 @@ from vllm_torchtpu.kernels.experimental.gdn_pcp_fused import (
     fused_qkvz_pcp_dma_row_alignment,
     kernel,
     memory_ref,
+    norm_quant,
     pcp_metadata,
 )
 from vllm_torchtpu.kernels.experimental.gdn_pcp_fused.projection_scale import (
@@ -1572,6 +1573,7 @@ def _scatter_state_updates(
         "vectorized_metadata",
         "token_major_output",
         "projection_token_rows",
+        "norm_eps",
     ),
 )
 def fused_qkvz_projection_pcp_gdn(
@@ -1607,6 +1609,8 @@ def fused_qkvz_projection_pcp_gdn(
     vectorized_metadata: bool = False,
     token_major_output: bool = False,
     projection_token_rows: int = 0,
+    norm_weight: jax.Array | None = None,
+    norm_eps: float | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Run ragged PCP prefill with fused QKVZ projection and communication.
 
@@ -1639,7 +1643,19 @@ def fused_qkvz_projection_pcp_gdn(
     projection_token_rows, when nonzero, sets the rank-local rows each
     in-kernel QKVZ projection step covers (``_projection_token_block_size``);
     0 keeps one or two communication chunks. The values are the same.
+
+    With norm_weight ([d_v], needs token_major_output) and norm_eps, the gated
+    RMSNorm and out_proj's per-token FP8 quantize run here as one Pallas
+    kernel (norm_quant.gated_norm_fp8_quantize), which masks z's unwritten rows
+    itself, and the op returns (pool, FP8 [local tokens, n_v * d_v], float32
+    [local tokens, 1] row scales) in place of the output and z.
     """
+    if (norm_weight is None) != (norm_eps is None):
+        raise ValueError("norm_weight and norm_eps come together or not at all.")
+    if norm_weight is not None and not token_major_output:
+        raise ValueError(
+            "The fused gated norm + FP8 quantize needs token_major_output."
+        )
     if pcp_size <= 1:
         raise ValueError("The PCP fused GDN kernel requires pcp_size > 1.")
     if pcp_axis_name not in mesh_axis_names:
@@ -2236,6 +2252,22 @@ def fused_qkvz_projection_pcp_gdn(
         num_written_seqs,
     )
 
+    if token_major_output and norm_weight is not None and norm_eps is not None:
+        # The relayout of the token-major branch below, then the gated norm
+        # and out_proj's FP8 quantize in one kernel. z's rows at or past
+        # active_rows are unwritten; the kernel reads them as 0, as the masked
+        # z below.
+        packed_out = lax.optimization_barrier(
+            packed_out.reshape(local_num_tokens, n_v * d_v)
+        )
+        x_q, x_scale = norm_quant.gated_norm_fp8_quantize(
+            packed_out,
+            z,
+            norm_weight.astype(jnp.float32),
+            active_rows,
+            eps=norm_eps,
+        )
+        return state_source, x_q, x_scale
     if token_major_output:
         # As in the per-token layout below, z's rows past the live projection
         # blocks are unwritten; zero them.

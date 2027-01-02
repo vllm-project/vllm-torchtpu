@@ -2835,3 +2835,151 @@ def test_fused_pooled_pcp_forward_picks_the_output_projection_for_the_layout(
     attn._forward_fused_pooled_pcp(torch.zeros(8, 8), torch.zeros(4, 12, 2), metadata)
 
     assert calls == [("token_major" if token_major else "heads", 8)]
+
+
+def test_norm_quant_switch_admits_the_fused_kernel(monkeypatch):
+    from vllm_torchtpu import envs
+
+    monkeypatch.setenv("TPU_GDN_NORM_QUANT_FUSED", "kernel")
+    assert envs.environment_variables["TPU_GDN_NORM_QUANT_FUSED"]() == "kernel"
+
+
+class _PrequantizedOutProjMethod:
+    """Stands in for VllmFp8LinearMethodTPU's pre-quantized FP8 entry points."""
+
+    def __init__(self, reason: str | None = None):
+        self.reason = reason
+        self.validated = []
+        self.applied = []
+
+    def validate_prequantized_config(self, layer):
+        self.validated.append(layer)
+        if self.reason is not None:
+            raise NotImplementedError(self.reason)
+
+    def apply_prequantized(self, layer, x_q, x_scale):
+        self.applied.append((layer, x_q, x_scale))
+        return torch.zeros(x_q.shape[0], 8)
+
+
+def _build_kernel_mode_op(attn, mock_get_pcp_mesh, fake_jax_op):
+    mock_get_pcp_mesh.return_value = SimpleNamespace(shape={"pcp": 8, "tp": 1})
+    with (
+        set_vllm_model_wrapper_context(
+            mesh=_mesh(), vllm_config=_vllm_config(pcp_size=8)
+        ),
+        patch(
+            "vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op.pallas.jax_op",
+            return_value=fake_jax_op,
+        ) as mock_pcp_jax_op,
+        patch(
+            "vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op."
+            "run_jax_gdn_attention_pooled_pcp_prefill_projection",
+        ) as mock_run,
+        patch(
+            "vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op."
+            "fp8_linear_op.register_fp8_linear_ops"
+        ) as mock_register,
+    ):
+        x_q = jnp.zeros((16, 64 * 128), jnp.float8_e4m3fn)
+        mock_run.return_value = (jnp.zeros((4, 8)), x_q, jnp.ones((16, 1)))
+        gdn_impl = attn._build_pooled_pcp_gdn_op()
+        ops = {c.args[0]: c for c in mock_pcp_jax_op.call_args_list}
+        gdn_op = ops.pop("pallas::gdn_attention_pooled_pcp_fused_kernel_test_layer")
+        norm_weight = MagicMock()
+        wrapped_result = gdn_op.args[1](*([MagicMock()] * 14), norm_weight=norm_weight)
+    return gdn_impl, gdn_op, ops, mock_run, mock_register, norm_weight, wrapped_result
+
+
+@patch(
+    "vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op.get_pcp_world_size",
+    return_value=8,
+)
+@patch(
+    "vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op.get_or_create_pcp_mesh"
+)
+def test_pooled_pcp_op_hands_out_proj_fp8_input_with_the_kernel_switch(
+    mock_get_pcp_mesh, _mock_get_pcp_world_size, cpu_vllm_config_context, monkeypatch
+):
+    monkeypatch.setenv("TPU_GDN_NORM_QUANT_FUSED", "kernel")
+    attn = _qwen35_397b_gdn_attn("kernel_test_layer")
+    attn.norm = _qwen38_gated_norm()
+    method = _PrequantizedOutProjMethod()
+    torch.nn.Module.__init__(attn)
+    attn.out_proj = SimpleNamespace(quant_method=method)
+    fake_jax_op = MagicMock()
+    gdn_impl, gdn_op, ops, mock_run, mock_register, norm_weight, result = (
+        _build_kernel_mode_op(attn, mock_get_pcp_mesh, fake_jax_op)
+    )
+
+    assert attn._pcp_token_major_output and attn._pcp_fused_norm_quant
+    assert method.validated == [attn.out_proj]
+    mock_register.assert_called_once()
+    # No separate norm op: the gated norm and the quantize run inside the op.
+    assert ops == {}
+    kwargs = mock_run.call_args.kwargs
+    assert kwargs["token_major_output"] is True
+    assert kwargs["norm_weight"] is norm_weight
+    assert kwargs["norm_eps"] == attn.norm.eps
+    # FP8 bits leave the op as uint8, as fp8_linear_op carries them.
+    _, x_q, x_scale = result
+    assert x_q.dtype == jnp.uint8 and x_q.shape == (16, 64 * 128)
+    assert x_scale.shape == (16, 1)
+    input_specs = gdn_op.kwargs["input_partition_specs"]
+    assert len(input_specs) == 17 and input_specs[-1] == PartitionSpec()
+    _, q_spec, scale_spec = gdn_op.kwargs["output_partition_specs"]
+    assert q_spec == PartitionSpec("pcp", "tp")
+    assert scale_spec == PartitionSpec("pcp", None)
+    gdn_fake = fake_jax_op.register_fake.call_args_list[-1].args[0]
+    _, fake_q, fake_scale = gdn_fake(
+        torch.zeros((16, 64)), None, None, None, torch.zeros((4, 8))
+    )
+    assert fake_q.dtype == torch.uint8 and fake_q.shape == (16, 64 * 128)
+    assert fake_scale.dtype == torch.float32 and fake_scale.shape == (16, 1)
+
+    # The impl passes the norm weight last and out_proj takes its output.
+    fake_jax_op.return_value = (torch.zeros(1), fake_q, fake_scale)
+    args = [torch.zeros(1)] * 14
+    with pytest.raises(ValueError, match="norm weight"):
+        gdn_impl(*args)
+    x_q_out, scale_out = gdn_impl(*args, norm_weight=attn.norm.weight)
+    assert fake_jax_op.call_args.args[-1] is attn.norm.weight
+    out = attn._apply_prequantized_output_projection(x_q_out, scale_out)
+    assert out.shape == (16, 8)
+    assert method.applied == [(attn.out_proj, fake_q, fake_scale)]
+
+
+@pytest.mark.parametrize("case", ["tp2", "no_prequantized", "refused"])
+@patch(
+    "vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op.get_pcp_world_size",
+    return_value=8,
+)
+@patch(
+    "vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op.get_or_create_pcp_mesh"
+)
+def test_kernel_switch_refuses_layers_it_cannot_serve(
+    mock_get_pcp_mesh,
+    _mock_get_pcp_world_size,
+    case,
+    cpu_vllm_config_context,
+    monkeypatch,
+):
+    monkeypatch.setenv("TPU_GDN_NORM_QUANT_FUSED", "kernel")
+    attn = _qwen35_397b_gdn_attn("kernel_test_layer")
+    attn.norm = _qwen38_gated_norm()
+    if case == "tp2":
+        quant_method, match = _PrequantizedOutProjMethod(), "TP size 1"
+    elif case == "no_prequantized":
+        quant_method, match = SimpleNamespace(), "TPU FP8 linear method"
+    else:
+        quant_method = _PrequantizedOutProjMethod("requires w8a16_max_rows=0")
+        match = "w8a16_max_rows"
+    torch.nn.Module.__init__(attn)
+    attn.out_proj = SimpleNamespace(quant_method=quant_method)
+    if case == "tp2":
+        attn.tp_size = 2
+        with pytest.raises(NotImplementedError, match=match):
+            attn._check_fused_norm_quant()
+        return
+    with pytest.raises(NotImplementedError, match=match):
+        _build_kernel_mode_op(attn, mock_get_pcp_mesh, MagicMock())

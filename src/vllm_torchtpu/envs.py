@@ -536,9 +536,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # input), relayouts the GDN output once as a standalone copy, and runs the
     # norm as a JAX op on 8-token tiles of the token-major tensors, so the
     # quantize reads the norm's output without a copy. Same math; only
-    # reduction orders may change.
+    # reduction orders may change. "kernel" is "layout" with the norm and the
+    # per-token FP8 quantize in one Pallas kernel inside the op
+    # (gdn_pcp_fused/norm_quant.py), which reads the output and z once and
+    # hands out_proj its FP8 input and row scales (TP size 1, out_proj on the
+    # per-channel FP8 linear method); same math, Mosaic's exp/rsqrt/division.
     "TPU_GDN_NORM_QUANT_FUSED": env_with_choices(
-        "TPU_GDN_NORM_QUANT_FUSED", "0", ["0", "layout"]
+        "TPU_GDN_NORM_QUANT_FUSED", "0", ["0", "layout", "kernel"]
     ),
     # Size GDN v3 decode tiles and prefill chunks from per-rank heads, active
     # sequences and the VMEM estimate (kernels/gdn/v3/tiling.py) instead of

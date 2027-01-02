@@ -52,6 +52,7 @@ from vllm_torchtpu.kernels.gdn.head_geometry import (
     GdnHeadGeometry,
     derive_gdn_head_geometry,
 )
+from vllm_torchtpu.layers.adapter.custom_ops import fp8_linear_op
 from vllm_torchtpu.layers.adapter.custom_ops.mamba_op_utils import (
     extract_mamba_step_metadata,
     get_shared_mamba_jax_op,
@@ -412,10 +413,12 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
     # _checkpoint_alignment, for a layer built without that __init__.
     disable_tp_for_ba_proj: bool = False
     # Whether the pooled PCP op returns the GDN output and z as
-    # [tokens, heads * head_dim] (TPU_GDN_NORM_QUANT_FUSED=layout).
-    # _build_pooled_pcp_gdn_op sets it with the op it builds, so the op and
+    # [tokens, heads * head_dim] (TPU_GDN_NORM_QUANT_FUSED=layout), or
+    # out_proj's FP8 input and row scales (=kernel).
+    # _build_pooled_pcp_gdn_op sets them with the op it builds, so the op and
     # its consumer agree on the layout.
     _pcp_token_major_output: bool = False
+    _pcp_fused_norm_quant: bool = False
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -952,10 +955,14 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         d_v = self.head_v_dim
         kernel_size = self.conv_kernel_size
         recurrent_state_dtype = _to_jax_ssm_state_dtype(self.get_state_dtype()[1])
-        token_major_output = envs.TPU_GDN_NORM_QUANT_FUSED == "layout"
+        norm_quant_mode = envs.TPU_GDN_NORM_QUANT_FUSED
+        token_major_output = norm_quant_mode in ("layout", "kernel")
+        fused_norm_quant = norm_quant_mode == "kernel"
         self._pcp_token_major_output = token_major_output
-        if token_major_output:
+        self._pcp_fused_norm_quant = fused_norm_quant
+        if norm_quant_mode == "layout":
             self.gdn_token_major_norm_op = self._build_token_major_norm_op(pcp_mesh)
+        norm_eps = self._check_fused_norm_quant() if fused_norm_quant else None
 
         def wrapped_fn(
             hidden_states: jax.Array,
@@ -974,6 +981,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             qkvz_weight_scale: jax.Array | None,
             prefill_ckpt_offsets: jax.Array | None = None,
             prefill_ckpt_indices: jax.Array | None = None,
+            norm_weight: jax.Array | None = None,
         ) -> tuple[jax.Array, jax.Array, jax.Array]:
             pool = kernel_view(recurrent_state) if block_major else recurrent_state
             result = run_jax_gdn_attention_pooled_pcp_prefill_projection(
@@ -1004,11 +1012,16 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 prefill_ckpt_offsets=prefill_ckpt_offsets,
                 prefill_ckpt_indices=prefill_ckpt_indices,
                 token_major_output=token_major_output,
+                norm_weight=norm_weight if fused_norm_quant else None,
+                norm_eps=norm_eps,
             )
-            if not block_major:
-                return result
             new_pool, output, z = result
-            return new_pool.reshape(recurrent_state.shape), output, z
+            if fused_norm_quant:
+                # (FP8 input, row scales); fp8_linear_op carries FP8 as uint8.
+                output = jax.lax.bitcast_convert_type(output, jnp.uint8)
+            if block_major:
+                new_pool = new_pool.reshape(recurrent_state.shape)
+            return new_pool, output, z
 
         op_name = (
             "pallas::gdn_attention_pooled_pcp_fused_"
@@ -1033,6 +1046,8 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             PartitionSpec(),  # optional prefill checkpoint offsets
             PartitionSpec(),  # optional prefill checkpoint block ids
         )
+        if fused_norm_quant:
+            input_partition_specs += (PartitionSpec(),)  # gated-norm weight
         # [tokens, heads, head_dim], or [tokens, heads * head_dim] token-major.
         output_spec = (
             PartitionSpec(_GDN_PCP_AXIS_NAME, _GDN_TP_AXIS_NAME)
@@ -1041,8 +1056,11 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         )
         output_partition_specs = (
             PartitionSpec(_GDN_PCP_TP_STATE_AXIS),  # new pool
-            output_spec,  # output
-            output_spec,  # z
+            output_spec,  # output (with =kernel: out_proj's FP8 input)
+            # z, or with =kernel the [tokens, 1] FP8 row scales
+            PartitionSpec(_GDN_PCP_AXIS_NAME, None)
+            if fused_norm_quant
+            else output_spec,
         )
         # Torchtpu native jax_op. The pcp_streaming wrapper adds only
         # kernel_reload's dispatcher, which GDN does not use.
@@ -1059,6 +1077,17 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
 
         def _fake_gdn(hidden_states, _weight, _b, _a, recurrent_state, *args, **kwargs):
             num_tokens = hidden_states.size(0)
+            if fused_norm_quant:
+                device = hidden_states.device
+                return (
+                    torch.empty_like(recurrent_state),
+                    torch.empty(
+                        (num_tokens, local_num_v_heads * self.head_v_dim),
+                        dtype=torch.uint8,
+                        device=device,
+                    ),
+                    torch.empty((num_tokens, 1), dtype=torch.float32, device=device),
+                )
             out_shape = (
                 (num_tokens, local_num_v_heads * self.head_v_dim)
                 if token_major_output
@@ -1088,7 +1117,13 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             seq_lens: torch.Tensor,
             prefill_ckpt_offsets: torch.Tensor | None = None,
             prefill_ckpt_indices: torch.Tensor | None = None,
+            norm_weight: torch.Tensor | None = None,
         ) -> tuple[torch.Tensor, torch.Tensor]:
+            if fused_norm_quant and norm_weight is None:
+                raise ValueError(
+                    "TPU_GDN_NORM_QUANT_FUSED=kernel passes the norm weight."
+                )
+            norm_args = (norm_weight,) if fused_norm_quant else ()
             new_rec, outputs, z = gdn_jax_op(
                 hidden_states,
                 qkvz_weight,
@@ -1106,6 +1141,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 qkvz_weight_scale,
                 prefill_ckpt_offsets,
                 prefill_ckpt_indices,
+                *norm_args,
             )
             # Match the non-PCP pooled path: donation aliases the Pallas
             # result to the input pool, while copy_ exposes the mutation to
@@ -1180,26 +1216,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         any other.
         """
         norm = self.norm
-        if (
-            norm.group_size not in (None, self.head_v_dim)
-            or not norm.norm_before_gate
-            or norm.activation not in ("silu", "swish")
-            or tuple(norm.weight.shape) != (self.head_v_dim,)
-        ):
-            raise NotImplementedError(
-                "TPU_GDN_NORM_QUANT_FUSED=layout supports the per-head gated "
-                "RMSNorm with the SiLU gate after the norm and one "
-                "head_v_dim-wide weight; this layer has "
-                f"group_size={norm.group_size}, "
-                f"norm_before_gate={norm.norm_before_gate}, "
-                f"activation={norm.activation}, "
-                f"weight shape={tuple(norm.weight.shape)}."
-            )
-        if self.head_v_dim % 128:
-            raise NotImplementedError(
-                "TPU_GDN_NORM_QUANT_FUSED=layout needs head_v_dim to be a "
-                f"multiple of 128, got {self.head_v_dim}."
-            )
+        self._check_token_major_norm("layout")
         token_spec = PartitionSpec(_GDN_PCP_AXIS_NAME, _GDN_TP_AXIS_NAME)
         norm_op = pallas.jax_op(
             f"pallas::gdn_token_major_gated_norm_{self.prefix.replace('.', '_')}",
@@ -1215,6 +1232,67 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         )
         norm_op.register_fake(lambda x, _z, _weight: torch.empty_like(x))
         return norm_op
+
+    def _check_token_major_norm(self, mode: str) -> None:
+        """Refuse a norm the token-major paths do not compute (their ops are
+        vLLM's per-head RMSNormGated with the SiLU gate after the norm)."""
+        norm = self.norm
+        if (
+            norm.group_size not in (None, self.head_v_dim)
+            or not norm.norm_before_gate
+            or norm.activation not in ("silu", "swish")
+            or tuple(norm.weight.shape) != (self.head_v_dim,)
+        ):
+            raise NotImplementedError(
+                f"TPU_GDN_NORM_QUANT_FUSED={mode} supports the per-head gated "
+                "RMSNorm with the SiLU gate after the norm and one "
+                "head_v_dim-wide weight; this layer has "
+                f"group_size={norm.group_size}, "
+                f"norm_before_gate={norm.norm_before_gate}, "
+                f"activation={norm.activation}, "
+                f"weight shape={tuple(norm.weight.shape)}."
+            )
+        if self.head_v_dim % 128:
+            raise NotImplementedError(
+                f"TPU_GDN_NORM_QUANT_FUSED={mode} needs head_v_dim to be a "
+                f"multiple of 128, got {self.head_v_dim}."
+            )
+
+    def _check_fused_norm_quant(self) -> float:
+        """Admit TPU_GDN_NORM_QUANT_FUSED=kernel for this layer; return the
+        norm's eps.
+
+        The pooled PCP op then ends in the gated norm + per-token FP8 quantize
+        kernel, whose output out_proj takes through its linear method's
+        pre-quantized FP8 matmul: the math of `quantized_matmul` after
+        `quantize_tensor`. That needs out_proj on the per-channel FP8 method
+        without W8A16 rows or bias (`validate_prequantized_config`), and one
+        TP rank: each token row's scale spans all its heads.
+        """
+        self._check_token_major_norm("kernel")
+        if self.tp_size != 1:
+            raise NotImplementedError(
+                "TPU_GDN_NORM_QUANT_FUSED=kernel quantizes whole token rows and "
+                f"supports TP size 1, got {self.tp_size}."
+            )
+        quant_method = getattr(self.out_proj, "quant_method", None)
+        validate = getattr(quant_method, "validate_prequantized_config", None)
+        if validate is None or not hasattr(quant_method, "apply_prequantized"):
+            raise NotImplementedError(
+                "TPU_GDN_NORM_QUANT_FUSED=kernel needs out_proj on the TPU FP8 "
+                f"linear method, got {type(quant_method).__name__}."
+            )
+        validate(self.out_proj)
+        fp8_linear_op.register_fp8_linear_ops()
+        return float(self.norm.eps)
+
+    def _apply_prequantized_output_projection(
+        self, x_q: torch.Tensor, x_scale: torch.Tensor
+    ) -> torch.Tensor:
+        """out_proj on the pooled PCP op's FP8 input (uint8 bits) and
+        float32 row scales (TPU_GDN_NORM_QUANT_FUSED=kernel)."""
+        quant_method = cast(Any, self.out_proj.quant_method)
+        return quant_method.apply_prequantized(self.out_proj, x_q, x_scale)
 
     def _apply_token_major_output_projection(
         self, core_attn_out: torch.Tensor, z: torch.Tensor
@@ -1273,10 +1351,13 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             attn_metadata.seq_lens,
             prefill_ckpt_offsets,
             prefill_ckpt_indices,
+            **({"norm_weight": self.norm.weight} if self._pcp_fused_norm_quant else {}),
         )
         num_tokens = hidden_states.size(0)
         if core_attn_out.shape[0] != num_tokens:
             raise RuntimeError("GDN op returned an incompatible output shape.")
+        if self._pcp_fused_norm_quant:
+            return self._apply_prequantized_output_projection(core_attn_out, z)
         if self._pcp_token_major_output:
             return self._apply_token_major_output_projection(core_attn_out, z)
         return self._apply_output_projection(core_attn_out, z, num_tokens)
