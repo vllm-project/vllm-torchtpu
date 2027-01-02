@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import dataclasses
+import itertools
 from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager
 from typing import Any, Protocol, cast, runtime_checkable
@@ -40,7 +41,12 @@ from vllm_torchtpu.runner.mm_video_chunking import (
     get_video_chunk_patch_size,
 )
 from vllm_torchtpu.runner.vllm_v1.worker import gpu_model_runner
-from vllm_torchtpu.utils import align_to, override_attribute, synchronize_tensors
+from vllm_torchtpu.utils import (
+    align_to,
+    dp_engines_in_lockstep,
+    override_attribute,
+    synchronize_tensors,
+)
 
 logger = init_logger(__name__)
 
@@ -221,6 +227,17 @@ def host_encoder_batches(runner: Any) -> Iterator[None]:
         manager.host_batches = False
 
 
+def _row_tokens(axis_keys: CaptureAxisKeys) -> int | None:
+    """The tokens per row (an image or a video frame) that a single positive
+    integer axis key gives, as Gemma 4's; None for other keys."""
+    if len(axis_keys) != 1:
+        return None
+    (key,) = axis_keys
+    if isinstance(key, int) and not isinstance(key, bool) and key > 0:
+        return key
+    return None
+
+
 def _group_encoder_items(
     tokens: list[tuple[int, ...]], limits: tuple[int, ...], max_items: int
 ) -> list[list[int]]:
@@ -284,11 +301,14 @@ class MMEncoderManager(EncoderCudaGraphManager):
     How it is used:
         1. Initialization: Created by ``maybe_create_mm_encoder_manager`` during
            runner setup. It pre-allocates dummy CPU input templates for each token
-           budget and compiles the model's ``encoder_cudagraph_forward`` via
+           budget (a model with capture axes builds them per axis key, on first
+           use) and compiles the model's ``encoder_cudagraph_forward`` via
            ``torch.compile(backend="tpu", fullgraph=True, dynamic=False)``.
         2. Warmup: During ``capture_model()``, ``precompile_vision_encoder()``
            runs a dummy forward pass for every budget in ``self.token_budgets``
-           to prime the XLA binary cache before serving traffic begins.
+           (for a model with capture axes, for each axis key and the budgets
+           its batches reach) to prime the XLA binary cache before serving
+           traffic begins.
         3. Runtime: During request execution, incoming multimodal items are
            greedily packed into the smallest fitting token budget. Dynamic inputs
            are zero-padded to the static budget template via ``_pad_to_template``,
@@ -316,8 +336,16 @@ class MMEncoderManager(EncoderCudaGraphManager):
             # maybe_create_mm_encoder_manager checks supports_encoder_cudagraph.
             model=cast(SupportsEncoderCudaGraph, vllm_model),
         )
-        if self._capture_axes:
-            raise ValueError("TPU encoder budget templates do not support capture axes")
+        # A model with capture axes has a graph per budget and axis keys (one
+        # key per axis), so its templates are per (path, axis keys), each
+        # budget's built on first use. `budget_templates[path]` points at one
+        # set while a graph of it is captured or replayed.
+        self.axis_templates: dict[
+            tuple[str, CaptureAxisKeys], dict[int, dict[str, torch.Tensor]]
+        ] = {}
+        # The (path, budget, axis keys) graphs whose warm-up failed, which
+        # serving retries on first use.
+        self._failed_axis_warmups: set[tuple[str, int, CaptureAxisKeys]] = set()
 
         self.use_dp = encodes_data_parallel(vllm_config, vllm_model)
 
@@ -333,24 +361,9 @@ class MMEncoderManager(EncoderCudaGraphManager):
             for path, budgets in self.path_token_budgets.items():
                 templates: dict[int, dict[str, torch.Tensor]] = {}
                 for budget in budgets:
-                    if budget <= 0:
+                    if budget <= 0 or self._capture_axes:
                         continue
-                    capture = self.model.prepare_encoder_cudagraph_capture_inputs(
-                        budget,
-                        self.max_batch_size,
-                        self.max_frames_per_batch,
-                        self.device,
-                        self.dtype,
-                        path=path,
-                    )
-                    templates[budget] = {
-                        key: (
-                            val.detach()
-                            if isinstance(val, torch.Tensor) and val.requires_grad
-                            else val
-                        )
-                        for key, val in capture.values.items()
-                    }
+                    templates[budget] = self._budget_template(budget, path)
                 self.budget_templates[path] = templates
         self.budget_inputs = (
             self.model
@@ -372,8 +385,9 @@ class MMEncoderManager(EncoderCudaGraphManager):
         # Whether outputs are row handles (`runner.mm_encoder_rows`), which
         # the runner decides and reserves HBM for; else vLLM's per-item outputs.
         self.row_handles = False
-        # Each warmed budget's output rows: the sources row handles index.
-        self.output_rows: dict[int, int] = {}
+        # Each warmed budget's output rows: the sources row handles index. A
+        # model with capture axes keys them by budget and axis keys.
+        self.output_rows: dict[int | tuple[int, CaptureAxisKeys], int] = {}
         # CUDA graph metadata owns CUDA replay buffers. Track XLA warmup
         # separately rather than storing template dicts in that upstream map.
         self.compiled_budgets: dict[str, set[int]] = {
@@ -395,6 +409,50 @@ class MMEncoderManager(EncoderCudaGraphManager):
             self.path_token_budgets,
             self.max_batch_size,
         )
+
+    @property
+    def _video_frames_enabled(self) -> bool:
+        """Whether video frames can arrive. Upstream sets max_frames_per_batch
+        to 0 when video is disabled, but keeps it positive for a model
+        without video (vLLM allows 999 items of a modality the limits leave
+        out)."""
+        return "video" in self.config.modalities and self.max_frames_per_batch > 0
+
+    @torch.no_grad()
+    def _budget_template(
+        self, token_budget: int, path: str, axis_keys: CaptureAxisKeys = ()
+    ) -> dict[str, torch.Tensor]:
+        """The model's capture inputs for one budget graph, detached."""
+        max_frames = self.max_frames_per_batch
+        # `encoder_replay_reason` admits only row-width keys; `_row_tokens`
+        # guards direct unit-test callers against bools and non-positive keys.
+        row_tokens = _row_tokens(axis_keys)
+        if row_tokens and self._video_frames_enabled:
+            # Batches are grouped by items and tokens, not frames (upstream's
+            # `_execute_local`, `_group_encoder_items`), so videos that fit
+            # the budget may bring as many frame rows as it fits: more than
+            # encoder_cudagraph_max_frames_per_batch. Clamp to >= 1 so custom
+            # budgets smaller than `row_tokens` never pass 0 frames to capture.
+            max_frames = max(1, token_budget // row_tokens)
+        capture = self.model.prepare_encoder_cudagraph_capture_inputs(
+            token_budget,
+            self.max_batch_size,
+            max_frames,
+            self.device,
+            self.dtype,
+            path=path,
+            # The protocol's optional axis keys, given only to models with
+            # capture axes.
+            **({"axis_keys": axis_keys} if axis_keys else {}),
+        )
+        return {
+            key: (
+                val.detach()
+                if isinstance(val, torch.Tensor) and val.requires_grad
+                else val
+            )
+            for key, val in capture.values.items()
+        }
 
     @staticmethod
     def _generate_budgets(
@@ -485,13 +543,20 @@ class MMEncoderManager(EncoderCudaGraphManager):
         axis_keys: CaptureAxisKeys = (),
     ) -> None:
         """Primes the XLA cache for a specific budget bucket."""
+        outer: dict[int, dict[str, torch.Tensor]] | None = None
+        had_template = False
         if axis_keys:
-            raise ValueError("TPU encoder budget templates do not support capture axes")
-        template = self.budget_templates[path][token_budget]
-
-        # Pass a copy of template so models calling values.pop() don't mutate
-        # the stored template.
+            had_template = token_budget in self.axis_templates.get(
+                (path, axis_keys), {}
+            )
         try:
+            if axis_keys:
+                # Inside the try: a template that fails to build is skipped
+                # like a failed compile.
+                outer = self._swap_axis_templates(path, token_budget, axis_keys)
+            template = self.budget_templates[path][token_budget]
+            # Pass a copy of template so models calling values.pop() don't mutate
+            # the stored template.
             inputs: Mapping[str, torch.Tensor] = template
             if self.budget_inputs is not None:
                 # The inputs `_run_budget_graph` builds, from a stand-in that
@@ -513,16 +578,74 @@ class MMEncoderManager(EncoderCudaGraphManager):
                 )
             out = self._compiled_budget_forward(dict(inputs), path=path)
             synchronize_tensors(out, wait=True)
-            self.output_rows[token_budget] = out.shape[0]
+            key = (token_budget, axis_keys) if axis_keys else token_budget
+            self.output_rows[key] = out.shape[0]
             self.compiled_budgets[path].add(token_budget)
         except Exception as e:
-            logger.warning(
-                "[mm_encoder_manager] Failed to precompile vision encoder "
-                "for budget=%d, path='%s': %s",
-                token_budget,
-                path,
-                e,
+            # As for every model, a failed warm-up is logged and skipped so that
+            # a transient failure does not stop startup. A capture-axes graph
+            # is retried on first use, and a replay that fails again raises (no
+            # eager fallback), so nothing silently runs eagerly.
+            if axis_keys and not had_template:
+                self.axis_templates.get((path, axis_keys), {}).pop(token_budget, None)
+                # Serving rebuilds only a dropped template, and names it then.
+                self._failed_axis_warmups.add((path, token_budget, axis_keys))
+            if axis_keys:
+                logger.warning(
+                    "[mm_encoder_manager] Failed to precompile vision encoder "
+                    "for budget=%d, path='%s', axis_keys=%s: %s",
+                    token_budget,
+                    path,
+                    axis_keys,
+                    e,
+                )
+            else:
+                logger.warning(
+                    "[mm_encoder_manager] Failed to precompile vision encoder "
+                    "for budget=%d, path='%s': %s",
+                    token_budget,
+                    path,
+                    e,
+                )
+        finally:
+            if outer is not None:
+                self.budget_templates[path] = outer
+
+    def _swap_axis_templates(
+        self,
+        path: str,
+        token_budget: int,
+        axis_keys: CaptureAxisKeys,
+        serving: bool = False,
+    ) -> dict[int, dict[str, torch.Tensor]]:
+        """Point `budget_templates[path]` at the templates of `axis_keys`, and
+        return the ones it pointed at. A budget's template is built on first
+        use, which while `serving` means its graph compiles now."""
+        templates = self.axis_templates.get((path, axis_keys), {})
+        configured = token_budget > 0 and token_budget in self.path_token_budgets.get(
+            path, ()
+        )
+        if configured and token_budget not in templates:
+            graph = (path, token_budget, axis_keys)
+            if serving:
+                logger.warning(
+                    "[mm_encoder_manager] Compiling budget=%d path='%s' "
+                    "axis_keys=%s while serving: %s",
+                    token_budget,
+                    path,
+                    axis_keys,
+                    "its warm-up failed, retrying"
+                    if graph in self._failed_axis_warmups
+                    else "warm-up skipped it",
+                )
+            templates[token_budget] = self._budget_template(
+                token_budget, path, axis_keys
             )
+            self.axis_templates[path, axis_keys] = templates
+            self._failed_axis_warmups.discard(graph)
+        outer = self.budget_templates.get(path, {})
+        self.budget_templates[path] = templates
+        return outer
 
     @torch.no_grad()
     def _run_budget_graph(
@@ -535,8 +658,37 @@ class MMEncoderManager(EncoderCudaGraphManager):
         allow_eager_fallback: bool = True,
     ) -> torch.Tensor | None:
         """Pads actual inputs and runs the compiled XLA graph."""
-        if axis_keys:
-            raise ValueError("TPU encoder budget templates do not support capture axes")
+        if not self._capture_axes:
+            return self._replay_budget_graph(
+                mm_kwargs, token_budget, path, allow_eager_fallback
+            )
+        if not axis_keys:
+            # Upstream's `_select_items` reads every batch's keys from the
+            # model's `select_encoder_cudagraph_items`, on one group or many.
+            raise ValueError(
+                "[mm_encoder_manager] A batch of a model with encoder capture "
+                "axes has no encoder_cudagraph_axis_keys"
+            )
+        outer = self._swap_axis_templates(path, token_budget, axis_keys, serving=True)
+        try:
+            # Post-processing slices each item's rows as its item spec counts
+            # them, which the graph keeps but a capture-axes model's eager
+            # forward need not (Gemma 4's drops padding rows), so a failed
+            # replay raises instead of falling back.
+            return self._replay_budget_graph(
+                mm_kwargs, token_budget, path, allow_eager_fallback=False
+            )
+        finally:
+            self.budget_templates[path] = outer
+
+    def _replay_budget_graph(
+        self,
+        mm_kwargs: dict[str, Any],
+        token_budget: int,
+        path: str,
+        allow_eager_fallback: bool,
+    ) -> torch.Tensor | None:
+        """Replay `budget_templates[path]`'s graph for `token_budget`."""
         num_items = len(self._get_item_specs(mm_kwargs))
         if (
             path not in self.budget_templates
@@ -740,6 +892,11 @@ class MMEncoderManager(EncoderCudaGraphManager):
             raise ValueError(
                 "Coordinated encoding requires a single default encoder path"
             )
+        if self._capture_axes:
+            # Lockstep ranks would also have to agree on each step's axis keys.
+            raise NotImplementedError(
+                "Coordinated encoding does not support encoder capture axes yet"
+            )
         all_tokens: list[int] = []
         assignment: list[int] = []
         images_per_rank: list[int] = []
@@ -882,7 +1039,9 @@ class MMEncoderManager(EncoderCudaGraphManager):
         return align_to(max_tokens, self.token_budgets[-1])
 
     def precompile_vision_encoder(self, max_step_tokens: int = 0) -> None:
-        """Prime the XLA compilation cache for all configured token budgets.
+        """Prime the XLA compilation cache for all configured token budgets,
+        or, for a model with capture axes, for the graphs
+        ``_axis_warmup_plan`` lists.
 
         Under encoder data parallelism, also warms the all-gather for every
         token budget and, when ``max_step_tokens`` exceeds the largest budget,
@@ -891,6 +1050,14 @@ class MMEncoderManager(EncoderCudaGraphManager):
         for path, templates in self.budget_templates.items():
             for budget in templates:
                 self._capture_budget_graph(budget, path=path)
+        axis_plan = self._axis_warmup_plan()
+        if axis_plan:
+            logger.info(
+                "[mm_encoder_manager] Warming up (budget, axis_keys) graphs %s",
+                [(budget, axis_keys) for _, budget, axis_keys in axis_plan],
+            )
+        for path, budget, axis_keys in axis_plan:
+            self._capture_budget_graph(budget, path=path, axis_keys=axis_keys)
         if self.use_dp:
             largest = self.token_budgets[-1]
             slots = list(self.token_budgets)
@@ -904,6 +1071,55 @@ class MMEncoderManager(EncoderCudaGraphManager):
                 )
             for slot in slots:
                 self._gather_dp_outputs([], [], [], [], slot)
+
+    def _axis_warmup_plan(self) -> list[tuple[str, int, CaptureAxisKeys]]:
+        """The (path, budget, axis keys) graphs to warm up for capture axes.
+
+        Prunes keys whose single positive integer is tokens per row (an image
+        or video frame, which ``encoder_replay_reason`` requires today, as
+        Gemma 4):
+        - An image batch has at most max_batch_size rows, so without video
+          the key gets only the budgets that 1 to max_batch_size rows reach.
+        - Video frames are bounded only by the budget (batches are grouped
+          by items and tokens, and `_budget_template` holds every frame row
+          the budget fits), so with video the key gets every budget one row fits.
+        Uses ``_row_tokens`` without a smallest-budget floor (matching
+        ``_budget_template``) so user budgets starting above a row width (e.g.
+        128 > Gemma 4's 70) still prune unreachable graphs. Non-row-width keys
+        (such as tuples, bools, ``<= 0`` or several axes passed directly) warm
+        every positive budget; any graph left out compiles on first use.
+        """
+        if not self._capture_axes:
+            return []
+        combinations: list[CaptureAxisKeys] = [()]
+        for axis in self._capture_axes:
+            combinations = [keys + (key,) for keys in combinations for key in axis]
+        plan: list[tuple[str, int, CaptureAxisKeys]] = []
+        for path, budgets in self.path_token_budgets.items():
+            for axis_keys in combinations:
+                row_tokens = _row_tokens(axis_keys)
+                reached: set[int | None] = set(budgets)
+                if row_tokens:
+                    if self._video_frames_enabled:
+                        one_row = self._find_smallest_fitting_budget_given_tokens(
+                            row_tokens, budgets
+                        )
+                        reached = {
+                            b for b in budgets if one_row is not None and b >= one_row
+                        }
+                    else:
+                        reached = {
+                            self._find_smallest_fitting_budget_given_tokens(
+                                rows * row_tokens, budgets
+                            )
+                            for rows in range(1, self.max_batch_size + 1)
+                        }
+                plan += [
+                    (path, budget, axis_keys)
+                    for budget in budgets
+                    if budget > 0 and budget in reached
+                ]
+        return plan
 
 
 def maybe_create_mm_encoder_manager(
@@ -928,9 +1144,24 @@ def maybe_create_mm_encoder_manager(
     reason = encoder_replay_reason(vllm_config, vllm_model)
     if reason is None:
         return MMEncoderManager(vllm_config, device, vllm_model)
-    if vllm_config.compilation_config.cudagraph_mm_encoder:
+    if reason == _CAPTURE_AXES_IN_LOCKSTEP:
+        logger.warning(
+            "No encoder replay: %s, so this model's image and video requests "
+            "fail under this parallel config.",
+            reason,
+        )
+    elif vllm_config.compilation_config.cudagraph_mm_encoder:
         logger.info("Multimodal encoder runs eagerly: %s.", reason)
     return None
+
+
+_CAPTURE_AXES_IN_LOCKSTEP = (
+    "coordinated attention DP with EP does not support encoder capture axes yet"
+)
+_CAPTURE_AXES_NOT_ROW_WIDTHS = (
+    "only capture axes of tokens per row (such as Gemma 4's) replay budget "
+    "graphs so far"
+)
 
 
 def encoder_replay_reason(vllm_config: VllmConfig, model: Any) -> str | None:
@@ -945,13 +1176,20 @@ def encoder_replay_reason(vllm_config: VllmConfig, model: Any) -> str | None:
     if not supports_encoder_cudagraph(model):
         return "the model has no encoder replay"
     config = model.get_encoder_cudagraph_config()
-    if config.capture_axes:
-        return "the encoder has capture axes"
     # With every replayed modality disabled (--limit-mm-per-prompt 0 or
     # --language-model-only), the model may not have built that encoder.
     mm_config = vllm_config.model_config.get_multimodal_config()
     if all(mm_config.get_limit_per_prompt(m) == 0 for m in config.modalities):
         return f"its modalities {config.modalities} are disabled"
+    if config.capture_axes and not all(
+        _row_tokens(keys) is not None
+        for keys in itertools.product(*config.capture_axes)
+    ):
+        # Validated for row-width keys (Gemma 4's tokens per image or video
+        # frame) only; others, such as MiniCPM-V's patch grids, stay eager.
+        return _CAPTURE_AXES_NOT_ROW_WIDTHS
+    if config.capture_axes and dp_engines_in_lockstep(vllm_config.parallel_config):
+        return _CAPTURE_AXES_IN_LOCKSTEP
     return None
 
 
