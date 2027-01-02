@@ -62,21 +62,21 @@ git clone https://github.com/vllm-project/vllm-torchtpu.git && cd vllm-torchtpu
 git checkout yinlin/q38-max-baseline
 
 # 1. The map-dir (about 285 MB): overlay, gate list, tools, models, wheels.
-docs/qwen38-prefill-baseline/make_mapdir.sh ~/q38pb-map
+docs/qwen38-baseline/prefill/make_mapdir.sh ~/q38pb-map
 
 # 2. The recipes, into your cdk-recipes checkout (once), then a render to check it.
 R=~/cloud-devkit-recipes
 mkdir -p "$R/recipes/experimental/torchtpu-vllm"
-cp -r docs/qwen38-prefill-baseline/cdk-recipes/recipes/experimental/torchtpu-vllm/q38pb \
+cp -r docs/qwen38-baseline/prefill/cdk-recipes/recipes/experimental/torchtpu-vllm/q38pb \
   "$R/recipes/experimental/torchtpu-vllm/"
 sed -e '/^#/d' -e '/^$/d' -e "s/your-cdk-user/$USER/" \
-  docs/qwen38-prefill-baseline/cdk-recipes/recipes.yml >> "$R/recipes.yml"
+  docs/qwen38-baseline/prefill/cdk-recipes/recipes-entries.yml >> "$R/recipes.yml"
 CDK_ROOT_DIR=$R cdk recipe render --cluster cdk-tpu-exos q38-prefill-fp8 > /dev/null && echo "recipes ok"
 
 # 3. One job per format, after launch.sh's local checks.
 export Q38PB_MAPDIR=~/q38pb-map Q38PB_RECIPES=$R
-docs/qwen38-prefill-baseline/launch.sh q38-prefill-nvfp4
-docs/qwen38-prefill-baseline/launch.sh q38-prefill-fp8
+docs/qwen38-baseline/prefill/launch.sh q38-prefill-nvfp4
+docs/qwen38-baseline/prefill/launch.sh q38-prefill-fp8
 ```
 
 - `launch.sh PRESET` renders the preset, checks that the map-dir holds every
@@ -119,7 +119,7 @@ docs/qwen38-prefill-baseline/launch.sh q38-prefill-fp8
   mkdir -p ~/q38pb-wheels
   gcloud storage cat gs://cloud-devkit/jobs/j-32dc54e8-c071-4aff-9548/mapped-dirs/00-q38pb-map-r4g.tar.gz \
     | tar -xzf - -C ~/q38pb-wheels wheel
-  docs/qwen38-prefill-baseline/make_mapdir.sh --wheel-dir ~/q38pb-wheels/wheel ~/q38pb-map
+  docs/qwen38-baseline/prefill/make_mapdir.sh --wheel-dir ~/q38pb-wheels/wheel ~/q38pb-map
   ```
 
   `--hf-dir` likewise takes local tokenizer files, and `--repo CLONE` runs a
@@ -134,8 +134,8 @@ PyYAML:
 
 ```bash
 export Q38PB_MAPDIR=~/q38pb-map Q38PB_RECIPES=~/cloud-devkit-recipes
-MOCK_RECIPE=q38-prefill-nvfp4 docs/qwen38-prefill-baseline/test/mockrun.sh nv
-MOCK_RECIPE=q38-prefill-fp8 docs/qwen38-prefill-baseline/test/mockrun.sh fp8
+MOCK_RECIPE=q38-prefill-nvfp4 docs/qwen38-baseline/prefill/test/mockrun.sh nv
+MOCK_RECIPE=q38-prefill-fp8 docs/qwen38-baseline/prefill/test/mockrun.sh fp8
 ```
 
 Each takes about 20 min and ends with `cells=22 gate_ok=22 all_arms_done=1`
@@ -204,7 +204,7 @@ FP8, 32 chips (`j-7b8dcfb8-2865-43bf-863e`):
 Host 0's server log holds one `RESULT` line per cell (`steady_new_tok_s` is
 the whole slice's; `gate=ok` means every request succeeded, with a steady
 window and the workload's prefix-hit share). From
-`docs/qwen38-prefill-baseline`, for a job of yours (`JOB`):
+`docs/qwen38-baseline/prefill`, for a job of yours (`JOB`):
 
 ```bash
 mkdir -p logs && ./getlog.sh JOB 0 logs/nv-h0.log
@@ -276,7 +276,7 @@ payload.
 
 ```bash
 export Q38PB_MAPDIR=~/q38pb-map Q38PB_RECIPES=~/cloud-devkit-recipes
-docs/qwen38-prefill-baseline/launch.sh 4x4 \
+docs/qwen38-baseline/prefill/launch.sh 4x4 \
   ARMS='pp4pcp8@fl@TPU_PP_STEP_FLOOR=1@CONCS=8,16 pp4pcp8@base@CONCS=8,16'
 ```
 
@@ -288,7 +288,7 @@ overlay only `launch.sh SLICE` runs.
 | File | Role |
 | --- | --- |
 | `make_mapdir.sh` | Builds the map-dir: overlay, gate list, tools, models, wheels (sha256-checked) |
-| `cdk-recipes/recipes.yml` | The four recipes' entries for a cdk-recipes `recipes.yml` |
+| `cdk-recipes/recipes-entries.yml` | The four recipes' entries for a cdk-recipes `recipes.yml` |
 | `cdk-recipes/.../q38pb/q38pb-prefill.libsonnet`, `q38pb-prefill.exos.sh` | The recipe and its container script |
 | `cdk-recipes/.../q38pb/q38pb-prefill.exos.jsonnet` | `q38pb-prefill`: every value from the job |
 | `cdk-recipes/.../q38pb/q38-prefill-nvfp4.exos.jsonnet`, `q38-prefill-fp8.exos.jsonnet`, `q38pb-measured.libsonnet` | The presets and the values they fix |

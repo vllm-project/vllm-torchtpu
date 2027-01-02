@@ -18,7 +18,7 @@
 //   arms R26ho, R26ho2 real weights (the Qwen3.8-2.4T-A95B-FP8 checkpoint from gs://, held-out MMLU prompts, EP64
 //                      expert placement); the row is their mean, and R26ho adds a greedy token-id check.
 // WEIGHTS=all (default) runs all three, WEIGHTS=dummy only F26, WEIGHTS=real only R26ho and R26ho2. Any value of
-// q38-decode.libsonnet can still be given as KEY=VALUE. Usage (docs/native-vllm-decode-20261030/README.md):
+// q38-decode.libsonnet can still be given as KEY=VALUE. Usage (docs/qwen38-baseline/decode/README.md):
 //   CDK_ROOT_DIR=<cdk-recipes> cdk job create --cluster cdk-tpu-exos --map-dir <dir>:server:/root/inputs q38-decode-fp8 [WEIGHTS=dummy|real]
 
 local cdk = import 'cdk.common';

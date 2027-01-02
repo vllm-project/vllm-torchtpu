@@ -18,8 +18,9 @@
 # Builds the map dir of q38-decode-nvfp4 and q38-decode-fp8 (--map-dir OUT_DIR:server:/root/inputs):
 #   model/, debs/, wheels/, prompts/  dummy model directories, FP8 tokenizer, numactl .debs, libtpu wheel and MMLU
 #                                     prompts, from the map dir cdk archived with the baseline job (ARCHIVE)
-#   placement-ep64-q38fp8.json        COMMIT's docs/native-vllm-decode-20261030/placements/ copy
-#   overlays/overlay-$OV.tgz          src/vllm_torchtpu of SRC and docs/native-vllm-decode-20261030 of COMMIT
+#   placement-ep64-q38fp8.json        COMMIT's docs/qwen38-baseline/decode/placements/ copy
+#   overlays/overlay-$OV.tgz          src/vllm_torchtpu of SRC, and docs/qwen38-baseline/decode of COMMIT at
+#                                     docs/native-vllm-decode-20261030 (the path q38-decode.sh reads in the job)
 # COMMIT defaults to HEAD. SRC (environment) defaults to 35fa2fb85, the code the README rows ran. OV (environment,
 # default q38-branch) names the overlay; another name also needs OV=<name> on the cdk command line. Needs git, gcloud with read access to gs://cloud-devkit, tar, gzip and sha256sum.
 set -euo pipefail
@@ -28,7 +29,8 @@ ARCHIVE=gs://cloud-devkit/jobs/j-178b083a-3af1-431e-8d3c/mapped-dirs/00-rb-e2e-f
 ARCHIVE_SHA256=5cc9385a200997dd6f8084344795434189b61368e912193da556553d3f3c762e
 WHEEL=libtpu-0.0.56.dev20261229-cp312-abi3-manylinux_2_31_x86_64.whl
 MEMBERS=(model/dummy-92L-nvfp4 model/dummy-92L-fp8 model/fp8-tokenizer debs "wheels/$WHEEL" prompts)
-BUNDLE=docs/native-vllm-decode-20261030
+BUNDLE=docs/qwen38-baseline/decode
+OV_BUNDLE=docs/native-vllm-decode-20261030
 
 case $# in
   1) COMMIT=HEAD OUT=$1 ;;
@@ -66,7 +68,7 @@ git -C "$REPO" show "$SHA:$BUNDLE/placements/placement-ep64-q38fp8.json" > "$OUT
 # order and times are fixed, so the same commit gives the same bytes under any umask.
 mkdir -p "$T/ov"
 git -C "$REPO" archive "$SRC_SHA" src/vllm_torchtpu | tar -xf - -C "$T/ov"
-git -C "$REPO" archive "$SHA" "$BUNDLE" | tar -xf - -C "$T/ov"
+git -C "$REPO" archive --prefix="$OV_BUNDLE/" "$SHA:$BUNDLE" | tar -xf - -C "$T/ov"
 find "$T/ov" -name __pycache__ -type d -prune -exec rm -rf {} +
 echo "src=$SRC_SHA docs=branch-$SHORT" > "$T/ov/OVERLAY_VERSION"
 mtime=$(git -C "$REPO" log -1 --format=%ct "$SHA")

@@ -15,7 +15,7 @@
 // q38-decode-nvfp4: the NVFP4 dummy-weight rows of the decode baseline in src/vllm_torchtpu/models/qwen3_5/README.md.
 //   CHIPS=16 (default)  SLICE=4x4, DP8xTP4, 208 requests: arm R208.
 //   CHIPS=32            SLICE=2x4x4, DP16xTP4, 416 requests: arm N26.
-// Any value of q38-decode.libsonnet can still be given as KEY=VALUE. Usage (docs/native-vllm-decode-20261030/README.md):
+// Any value of q38-decode.libsonnet can still be given as KEY=VALUE. Usage (docs/qwen38-baseline/decode/README.md):
 //   CDK_ROOT_DIR=<cdk-recipes> cdk job create --cluster cdk-tpu-exos --map-dir <dir>:server:/root/inputs q38-decode-nvfp4 [CHIPS=32]
 
 local cdk = import 'cdk.common';

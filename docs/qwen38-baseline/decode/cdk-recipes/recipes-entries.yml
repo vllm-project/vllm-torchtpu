@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Entries for the recipes.yml of a cloud-devkit-recipes checkout (docs/native-vllm-decode-20261030/README.md).
+# Entries for the recipes.yml of a cloud-devkit-recipes checkout (docs/qwen38-baseline/decode/README.md).
 - name: q38-decode-nvfp4
   description: "Qwen3.8-2.4T decode baseline, NVFP4 dummy weights, on Exos tpu7x: CHIPS=16 (default, 4x4 slice) or CHIPS=32 (2x4x4 slice)"
   k8s_file: recipes/experimental/torchtpu-vllm/q38-decode/q38-decode-nvfp4.jsonnet

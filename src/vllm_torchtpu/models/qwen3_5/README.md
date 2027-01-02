@@ -254,16 +254,16 @@ Measured on this branch (`src/` at 35fa2fb85) with libtpu 0.0.56.dev20261229.
   accepted, so only the step applies.
 - Real weights (Qwen3.8-2.4T-A95B-FP8): 129,025-token MMLU prompts with a
   cached prefix, 4,096 output tokens, the EP64 expert placement in
-  `docs/native-vllm-decode-20261030/placements/`; 3.27 tokens per step, mean
+  `docs/qwen38-baseline/decode/placements/`; 3.27 tokens per step, mean
   of two runs.
 - Step: time between a request's successive outputs. tok/s/chip, 1
   token/step: requests / step / chips. TPOT: step / tokens per step.
 
-To reproduce (the harness without cdk: `docs/native-vllm-decode-20261030/README.md`):
+To reproduce (the harness without cdk: `docs/qwen38-baseline/decode/README.md`):
 
 ```text
-docs/native-vllm-decode-20261030/cdk-recipes/make_mapdir.sh HEAD <dir>
-(<cdk-recipes>: a cloud-devkit-recipes checkout from 2026-12-17 or later; copy docs/native-vllm-decode-20261030/cdk-recipes/q38-decode* into <cdk-recipes>/recipes/experimental/torchtpu-vllm/q38-decode/ and append docs/native-vllm-decode-20261030/cdk-recipes/recipes-entries.yml to its recipes.yml)
+docs/qwen38-baseline/decode/make_mapdir.sh HEAD <dir>
+(<cdk-recipes>: a cloud-devkit-recipes checkout from 2026-12-17 or later; copy docs/qwen38-baseline/decode/cdk-recipes/recipes/experimental/torchtpu-vllm/q38-decode into <cdk-recipes>/recipes/experimental/torchtpu-vllm/ and append docs/qwen38-baseline/decode/cdk-recipes/recipes-entries.yml to its recipes.yml)
 cd <cdk-recipes>; CDK_ROOT_DIR=$PWD cdk job create --cluster cdk-tpu-exos --pending-timeout-seconds 3600 --map-dir <dir>:server:/root/inputs q38-decode-nvfp4
 cd <cdk-recipes>; CDK_ROOT_DIR=$PWD cdk job create --cluster cdk-tpu-exos --pending-timeout-seconds 3600 --map-dir <dir>:server:/root/inputs q38-decode-nvfp4 CHIPS=32
 cd <cdk-recipes>; CDK_ROOT_DIR=$PWD cdk job create --cluster cdk-tpu-exos --pending-timeout-seconds 3600 --map-dir <dir>:server:/root/inputs q38-decode-fp8
@@ -298,11 +298,11 @@ Measured on this branch (`src/` at 430ba8770) with torch_tpu
   `tpu_pcp_attn_kv_pages: 4`; FP8 adds `MOE_FUSED_EP_V2_FP8_STREAM=4` and
   `VLLM_MOE_ROUTING_SIMULATION_STRATEGY=uniform_random`.
 
-To reproduce (every cell and the local checks: `docs/qwen38-prefill-baseline/README.md`):
+To reproduce (every cell and the local checks: `docs/qwen38-baseline/prefill/README.md`):
 
 ```text
-docs/qwen38-prefill-baseline/make_mapdir.sh <dir>
-(copy docs/qwen38-prefill-baseline/cdk-recipes/recipes/experimental/torchtpu-vllm/q38pb into <cdk-recipes>/recipes/experimental/torchtpu-vllm/ and append docs/qwen38-prefill-baseline/cdk-recipes/recipes.yml to its recipes.yml, with owner set to your cdk user)
+docs/qwen38-baseline/prefill/make_mapdir.sh <dir>
+(copy docs/qwen38-baseline/prefill/cdk-recipes/recipes/experimental/torchtpu-vllm/q38pb into <cdk-recipes>/recipes/experimental/torchtpu-vllm/ and append docs/qwen38-baseline/prefill/cdk-recipes/recipes-entries.yml to its recipes.yml, with owner set to your cdk user)
 cd <cdk-recipes>; CDK_ROOT_DIR=$PWD cdk job create --cluster cdk-tpu-exos --pending-timeout-seconds 21600 --map-dir <dir>:server:/root/inputs q38-prefill-nvfp4
 cd <cdk-recipes>; CDK_ROOT_DIR=$PWD cdk job create --cluster cdk-tpu-exos --pending-timeout-seconds 21600 --map-dir <dir>:server:/root/inputs q38-prefill-fp8
 ```

@@ -5,7 +5,7 @@
 //   cdk job create q38pb-publish POINT=<key> -t <series tag> -l 900 --active-deadline-seconds 600
 //
 // Nothing is measured here. The points come from q38pb-points.json beside this file, written by
-// analysis/mk_points.py (docs/qwen38-prefill-baseline in vllm-torchtpu, branch yinlin/q38-max-baseline)
+// analysis/mk_points.py (docs/qwen38-baseline/prefill in vllm-torchtpu, branch yinlin/q38-max-baseline)
 // from the measurement jobs' RESULT lines; each payload names its source job and arm under provenance.
 // The q38pb-points.json committed next to this file holds the 16 published dashboard points.
 //

@@ -24,7 +24,8 @@ they are counted, are in `src/vllm_torchtpu/models/qwen3_5/README.md`, section
 | `make_prompts.py` | once | Substitute token-id prompts for `NATIVE_BENCH_DATASET` |
 | `hillclimb/build_mmlu_prompts.py` | once | MMLU token-id prompts for `BENCH_PROMPTS_NPZ` (real weights) |
 | `placements/placement-ep64-q38fp8.json` | every host | Expert placement for `TPU_EXPERT_PLACEMENT` (real FP8 weights, EP64 only) |
-| `cdk-recipes/` | cdk | The cdk recipes of the baseline rows, and `make_mapdir.sh`, which builds their map dir |
+| `make_mapdir.sh` | once | Builds the map dir of the cdk recipes |
+| `cdk-recipes/` | cdk | The cdk recipes of the baseline rows (`recipes/`, laid out as in a cdk-recipes checkout) and their `recipes.yml` entries |
 
 ## Reproduce with cdk
 
@@ -32,11 +33,11 @@ On Exos tpu7x slices, from the root of this repository, with `R` the path of a
 cloud-devkit-recipes checkout from 2026-12-17 or later:
 
 ```bash
-C=docs/native-vllm-decode-20261030/cdk-recipes
-mkdir -p "$R/recipes/experimental/torchtpu-vllm/q38-decode"
-cp "$C"/q38-decode* "$R/recipes/experimental/torchtpu-vllm/q38-decode/"
+C=docs/qwen38-baseline/decode/cdk-recipes
+mkdir -p "$R/recipes/experimental/torchtpu-vllm"
+cp -r "$C/recipes/experimental/torchtpu-vllm/q38-decode" "$R/recipes/experimental/torchtpu-vllm/"
 sed '/^#/d' "$C/recipes-entries.yml" >> "$R/recipes.yml"
-"$C/make_mapdir.sh" HEAD ~/q38-decode-map  # about 250 MB, read from gs://cloud-devkit
+docs/qwen38-baseline/decode/make_mapdir.sh HEAD ~/q38-decode-map  # about 250 MB, read from gs://cloud-devkit
 cd "$R" && CDK_ROOT_DIR=$R cdk job create --cluster cdk-tpu-exos --pending-timeout-seconds 3600 \
   --map-dir ~/q38-decode-map:server:/root/inputs <recipe and values>
 ```

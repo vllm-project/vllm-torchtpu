@@ -15,13 +15,13 @@
 // q38-decode.libsonnet: the base recipe of q38-decode-nvfp4 and q38-decode-fp8, a function of the preset's defaults.
 // Every value is cdk.var(KEY, preset default, else the default below), so KEY=VALUE on the command line overrides it.
 // q38-decode.sh runs the arms of ARMS in turn on one Exos ghostfish slice (--cluster cdk-tpu-exos; two TP4 engines
-// per host) with the harness of docs/native-vllm-decode-20261030; host 0 logs one RESULT line per arm, and the job
+// per host) with the harness of docs/qwen38-baseline/decode; host 0 logs one RESULT line per arm, and the job
 // outputs hold each arm's logs and bench summary under <arm>/.
 //
 // Values:
 //   ARMS          space-separated arms NAME:OVERLAY:GLOBAL_SEQS:KV_BYTES:ENV; GLOBAL_SEQS counts all engines,
 //                 KV_BYTES is per TensorCore, ENV is KEY=VALUE pairs joined by '+'. No single quotes.
-//   OVDIR         directory with overlay-<OVERLAY>.tgz (src/vllm_torchtpu and docs/native-vllm-decode-20261030).
+//   OVDIR         directory with overlay-<OVERLAY>.tgz (src/vllm_torchtpu, and this harness at docs/native-vllm-decode-20261030).
 //   MODEL_URL     model directory for make_prompts.py and the servers; an arm's MODEL_PATH overrides the latter.
 //   WHEEL_URL     space-separated wheels installed over the image's.
 //   NUMACTL_DEBS  directory with the numactl .deb; empty = no NUMA interleave.
