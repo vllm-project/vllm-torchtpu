@@ -16,6 +16,11 @@
 from __future__ import annotations
 
 
+def align_to(value: int, alignment: int) -> int:
+    """Round ``value`` up to a multiple of ``alignment``."""
+    return ((value + alignment - 1) // alignment) * alignment
+
+
 def largest_divisor(x: int, cap: int) -> int:
     """Largest divisor of `x` that is <= `cap`."""
     for candidate in range(min(x, cap), 0, -1):
