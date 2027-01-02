@@ -861,7 +861,8 @@ class TestTpuPlatform:
         """A page the engine's batched-RPA kernel does not list fails in
         check_and_update_config, before any worker loads the model. The check
         that follows the page check is stubbed to stop the test if the page
-        check lets the page through."""
+        check lets the page through. The engine is on the unified KV pool,
+        where the page applies."""
 
         class Checked(Exception):
             pass
@@ -869,6 +870,7 @@ class TestTpuPlatform:
         from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
         monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", "HND")
+        monkeypatch.setenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", "1")
         vllm_config.attention_config.backend = AttentionBackendEnum.CUSTOM
         vllm_config.kv_transfer_config = KVTransferConfig(
             kv_connector="TPURaidenConnector", kv_role="kv_producer"
@@ -883,6 +885,48 @@ class TestTpuPlatform:
             pytest.raises(ValueError, match=r"supported pages: \[128, 256\]"),
         ):
             TpuPlatform.check_and_update_config(vllm_config)
+
+    @patch("vllm_torchtpu.layers.adapter.attention.logger")
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_kv_transfer_page_on_per_layer_kv_caches_is_logged_at_startup(
+        self,
+        mock_prepare_env,
+        mock_apply_patches,
+        mock_logger,
+        vllm_config,
+        monkeypatch,
+    ):
+        """An engine on per-layer KV caches (the unified KV pool turned off)
+        pages each cache by its block, so the page, even one outside the
+        engine's list, is logged as ignored rather than refused. Stopped at the
+        check that follows the page check."""
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        class Checked(Exception):
+            pass
+
+        monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", "HND")
+        monkeypatch.setenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", "0")
+        vllm_config.attention_config.backend = AttentionBackendEnum.CUSTOM
+        vllm_config.kv_transfer_config = KVTransferConfig(
+            kv_connector="TPURaidenConnector", kv_role="kv_producer"
+        )
+        vllm_config.additional_config = {"tpu_kv_transfer": {"kernel_page_tokens": 512}}
+        with (
+            patch.object(
+                tpu_platform.PcpStaticSupportValidator,
+                "validate_platform_config",
+                side_effect=Checked,
+            ),
+            pytest.raises(Checked),
+        ):
+            TpuPlatform.check_and_update_config(vllm_config)
+        (call,) = mock_logger.warning_once.call_args_list
+        assert call.args[2] == 512
+        assert call.args[3].startswith("the engine runs per-layer KV caches")
 
     @patch("vllm_torchtpu.layers.adapter.attention.logger")
     @patch("vllm_torchtpu.patch_registry.apply")

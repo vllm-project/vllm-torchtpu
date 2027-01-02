@@ -286,7 +286,10 @@ def kv_transfer_kernel_page(vllm_config: VllmConfig) -> int | None:
     engine config carrying that child's own role (``kv_both`` for an
     offloading connector inside a prefill engine), and the child must resolve
     the page the runner allocated. The head-along-sublane layout keeps vLLM's
-    choice: its pages are not part of the transferred bytes.
+    choice: its pages are not part of the transferred bytes. So does an
+    engine on per-layer KV caches (a model not on the unified KV pool): its
+    runner pages each cache by the block, and only the unified pool splits a
+    block into kernel pages.
     """
     if vllm_config.kv_transfer_config is None:
         return None
@@ -319,6 +322,18 @@ def _kv_transfer_page_unused_reason(
             f"the {layout.name} KV cache layout is not seq-along-lane, so its "
             "pages are not part of the transferred bytes"
         )
+    # Only the unified KV pool splits a block into kernel pages
+    # (prepare_kernel_block_sizes). Per-layer KV caches are allocated, and
+    # run by the attention kernel, in pages of one block, while a connector
+    # that resolved a smaller page would view each block as several pages.
+    model_config = vllm_config.model_config
+    if model_config is not None and not unified_kv_layout_enabled_for_architecture(
+        model_config.architecture
+    ):
+        return (
+            "the engine runs per-layer KV caches, whose kernel page is the KV "
+            "cache block; only the unified KV pool splits a block into pages"
+        )
     return None
 
 
@@ -340,17 +355,18 @@ def _block_size_not_rounded_to_the_page(vllm_config: VllmConfig) -> int | None:
     """The KV cache block, in tokens, that this engine keeps whatever page
     ``tpu_kv_transfer`` pins, or None when the platform makes its block follow
     the page. ``update_block_size_for_backend`` raises a kept block only to
-    ``get_tpu_min_page_size``."""
+    ``get_tpu_min_page_size``. Only an engine on the unified KV pool applies
+    the page (``_kv_transfer_page_unused_reason``), so this is asked only of
+    such an engine, or of a config without a model."""
     model_config = vllm_config.model_config
     cache_config = vllm_config.cache_config
     # vLLM's CacheConfig sets a block when it is built (its default when
     # --block-size is unset); a config without one has nothing to check.
     if model_config is None or cache_config.block_size is None:
         return None
-    if model_config.is_hybrid:
-        if unified_kv_layout_enabled_for_architecture(model_config.architecture):
-            return None
-    elif not cache_config.user_specified_block_size:
+    # The unified pool rounds a hybrid model's block up to the page; without
+    # --block-size vLLM prefers a block the backend supports.
+    if model_config.is_hybrid or not cache_config.user_specified_block_size:
         return None
     return max(cache_config.block_size, get_tpu_min_page_size(vllm_config))
 
@@ -411,8 +427,8 @@ def check_kv_transfer_page(
     parallel = vllm_config.parallel_config
     pcp_size = parallel.prefill_context_parallel_size
     setting = f"additional_config[{KV_TRANSFER_SECTION!r}]['kernel_page_tokens']"
-    # The block rule below is the per-layer layouts' rule: the kernel page
-    # splits a block. The batched-RPA backend lists no block-major layout
+    # The block rule below is the layer-outermost layouts' rule: the kernel
+    # page splits a block. The batched-RPA backend lists no block-major layout
     # (supported_kv_cache_layouts), so no engine has run a pinned page on
     # one; refuse it rather than apply that rule to a cache never paged so.
     if layout.is_block_outermost:

@@ -138,13 +138,16 @@ attention kernel page, and vLLM picks the largest supported page that divides
 each engine's block size: 128 or 256 tokens, or up to 4096 tokens on an engine
 with prefill context parallelism. The setting below applies only to an engine
 with a KV transfer config (`--kv-transfer-config`, or the one vLLM builds from
-`--kv-offloading-size`), this backend and this layout; any other engine logs a
-warning and keeps vLLM's page. An engine that applies it refuses at startup a
-page outside its list, a page that does not divide the block of any model but
-a hybrid model on the unified KV pool (whose block the platform rounds up to
-the page; any other block is the `--block-size`, or vLLM's default of 64
-tokens for a hybrid model on per-layer KV caches run without it, raised to
-the minimum page), any page on a block-major KV cache layout (`BLHNC`) and,
+`--kv-offloading-size`), this backend, this layout and the unified KV pool
+(`TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL`; unset, it is on for the hybrid models
+that keep their GDN or KDA state in it, such as Qwen3.5 and Qwen3-Next);
+any other engine logs a warning and keeps vLLM's page. Per-layer KV caches are
+paged by the block itself, and only the unified pool splits a block into
+kernel pages. An engine that applies it refuses at startup a
+page outside its list, a page that does not divide the `--block-size`
+(raised to the minimum page) of a model that is not hybrid (the platform
+rounds a hybrid model's block up to the page), any page on a block-major KV
+cache layout (`BLHNC`) and,
 with prefill context parallelism, a page that
 `--cp-kv-cache-interleave-size` does not divide; an engine with prefill
 context parallelism whose Raiden connector is a producer (`kv_producer` or
