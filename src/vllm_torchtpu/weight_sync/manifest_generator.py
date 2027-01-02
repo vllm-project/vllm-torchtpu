@@ -39,6 +39,7 @@ from vllm_torchtpu.weight_sync.weight_conversion import (
     OpSpec,
     validate_manifest,
 )
+from vllm_torchtpu.weight_sync.weight_installer import reject_pre_folded_norms
 
 # Mirrored from layers/adapter/linear_common.py and dp_vocab_parallel.py to avoid
 # importing torch_tpu / JAX on CPU-only hosts.
@@ -73,6 +74,7 @@ _NORM_CLASSES = frozenset(
     {
         "RMSNorm",
         "GemmaRMSNorm",
+        "TpuGemmaRMSNorm",
         "RMSNormGated",
         "LayerNorm",
         "TpuFusedRMSNorm",
@@ -1062,6 +1064,7 @@ def generate_manifest_dict(
     if model_config is None and vllm_config is not None:
         model_config = getattr(vllm_config, "model_config", None)
     _check_supported(model, parallel_config, model_config, vllm_config=vllm_config)
+    reject_pre_folded_norms(model)
     tp, _, ep = _resolve_parallel(model, parallel_config, tp_size, dp_size, ep_size)
     packed = _collect_packed_mapping(model)
     to_hf = _make_to_hf_key(model, packed)
