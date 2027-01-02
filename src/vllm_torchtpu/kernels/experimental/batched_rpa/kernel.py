@@ -116,6 +116,60 @@ def calculate_and_store_out(
     def _stage_lse(b_idx: int, batch_m: jax.Array, batch_l: jax.Array):
         assert lse_o_vref is not None
         lse_val = batch_m + jnp.log(jnp.maximum(batch_l, 1e-9))
+        if cfgs.serve.compact_lse:
+            num_lanes = pltpu.get_tpu_info().num_lanes
+            max_blks = lse_o_vref.shape[0]
+            kv_h = cfgs.model.num_kv_heads
+            aq = cfgs.aligned_num_q_heads_per_kv_head
+            q_src, q_sz = schedule_ref.get_dma_q(step_idx, b_idx)
+            blk0 = q_src // num_lanes
+            off0 = q_src % num_lanes
+            if cfgs.bq_sz == 1:
+                lse_out = lse_val.astype(cfgs.serve.dtype_out)
+                lse_3d = lse_out.reshape(1, kv_h * aq, num_lanes)
+                cols_2d = jax.lax.broadcasted_iota(jnp.int32, (kv_h * aq, num_lanes), 1)
+                mask = cols_2d == off0
+
+                @pl.when((q_sz > 0) & (blk0 < max_blks))
+                def _store_one():
+                    cur = lse_o_vref[blk0, :, :]
+                    lse_o_vref[blk0, :, :] = jnp.where(mask, lse_3d[0], cur)
+
+            else:
+                lse_f32 = lse_val.astype(jnp.float32)
+                if kv_h == 1:
+                    lse_3d = lse_f32.reshape(cfgs.bq_sz, aq, num_lanes)
+                else:
+                    lse_3d = (
+                        lse_f32.reshape(kv_h, cfgs.bq_sz, aq, num_lanes)
+                        .transpose(1, 0, 2, 3)
+                        .reshape(cfgs.bq_sz, kv_h * aq, num_lanes)
+                    )
+                rows = jax.lax.broadcasted_iota(jnp.int32, (cfgs.bq_sz, num_lanes), 0)
+                cols = jax.lax.broadcasted_iota(jnp.int32, (cfgs.bq_sz, num_lanes), 1)
+                valid = rows < q_sz
+                pos = off0 + rows
+                num_spans = (cfgs.bq_sz + num_lanes - 1) // num_lanes + 1
+                for s_i in range(num_spans):
+                    shift = s_i * num_lanes
+                    blk = blk0 + s_i
+                    m_b = valid & (pos == cols + shift)
+
+                    def _store_span(blk=blk, m_b=m_b):
+                        hit = jnp.any(m_b, axis=0)
+                        hit_2d = jnp.broadcast_to(hit[None, :], (kv_h * aq, num_lanes))
+                        val = jnp.sum(
+                            jnp.where(m_b[:, None, :], lse_3d, jnp.float32(0.0)),
+                            axis=0,
+                        ).astype(cfgs.serve.dtype_out)
+                        cur = lse_o_vref[blk, :, :]
+                        lse_o_vref[blk, :, :] = jnp.where(hit_2d, val, cur)
+
+                    @pl.when((q_sz > 0) & (off0 + q_sz > shift) & (blk < max_blks))
+                    def _(fn=_store_span):
+                        fn()
+
+            return
         lse_u32 = lse_o_vref.at[b_idx].bitcast(jnp.uint32)
         lse_ref = lse_u32.reshape(-1, lse_o_vref.shape[-1])
         lse_val = pltpu.bitcast(
@@ -811,7 +865,7 @@ def create_allocs(
     )
 
     lse_alloc = None
-    if cfgs.serve.return_lse:
+    if cfgs.serve.return_lse and not cfgs.serve.compact_lse:
         lse_spec = pl.BlockSpec(
             block_shape=cfgs.lse_vmem_shape,
             memory_space=pltpu.VMEM,
@@ -897,6 +951,7 @@ def rpa_kernel(
         lse_out: [max_num_tokens, num_q_heads] LSE values, or None.
     """
     return_lse = cfgs.serve.return_lse
+    compact_lse = return_lse and cfgs.serve.compact_lse
 
     def ragged_paged_attention_pipeline(
         # Scalar prefetch.
@@ -926,24 +981,31 @@ def rpa_kernel(
         actual_steps = schedule_hbm_ref.actual_steps[0]
         num_safe_step_iterations = pl.cdiv(actual_steps, cfgs.max_steps_ub)
 
+        scratches_spec = (
+            pltpu.VMEM(
+                cfgs.lm_scratch_shape,
+                dtype=cfgs.serve.dtype_out,
+            ),  # m
+            pltpu.VMEM(
+                cfgs.lm_scratch_shape,
+                dtype=cfgs.serve.dtype_out,
+            ),  # l
+            pltpu.VMEM(
+                cfgs.acc_scratch_shape,
+                dtype=cfgs.serve.dtype_out,
+            ),  # acc
+        )
+        if compact_lse:
+            scratches_spec = (
+                *scratches_spec,
+                pltpu.VMEM(cfgs.lse_compact_shape, dtype=cfgs.serve.dtype_out),
+            )
+
         @pl.with_scoped(
             final_allocs=(q_alloc, kv_cache_alloc, o_alloc, lse_alloc),
             schedule_ref=computer_cls.get_rpa_schedule(cfgs).scratch_shapes(),
             dma_sem=pltpu.SemaphoreType.DMA((1,)),
-            scratches=(
-                pltpu.VMEM(
-                    cfgs.lm_scratch_shape,
-                    dtype=cfgs.serve.dtype_out,
-                ),  # m
-                pltpu.VMEM(
-                    cfgs.lm_scratch_shape,
-                    dtype=cfgs.serve.dtype_out,
-                ),  # l
-                pltpu.VMEM(
-                    cfgs.acc_scratch_shape,
-                    dtype=cfgs.serve.dtype_out,
-                ),  # acc
-            ),
+            scratches=scratches_spec,
         )
         def _run(final_allocs, schedule_ref, dma_sem, scratches):
             q_alloc, kv_cache_alloc, o_alloc, lse_alloc = final_allocs
@@ -1022,9 +1084,10 @@ def rpa_kernel(
                 o_bound = o_alloc.bind(dst_ref=(o_hbm_ref, schedule_ref))
                 lse_bound = (
                     lse_alloc.bind(dst_ref=(lse_hbm_ref, schedule_ref))
-                    if return_lse
+                    if (return_lse and not compact_lse)
                     else None
                 )
+                lse_compact_vmem = scratches[3] if compact_lse else None
 
                 def compute_fn(
                     step,
@@ -1041,7 +1104,15 @@ def rpa_kernel(
                         q_alloc.window_ref.at[slot],
                         kv_cache_alloc.window_ref.at[slot],
                         o_alloc.window_ref.at[out_slot],
-                        lse_alloc.window_ref.at[out_slot] if return_lse else None,
+                        (
+                            lse_compact_vmem
+                            if compact_lse
+                            else (
+                                lse_alloc.window_ref.at[out_slot]
+                                if return_lse
+                                else None
+                            )
+                        ),
                         schedule_ref,
                         scratches[0],
                         scratches[1],
@@ -1064,6 +1135,15 @@ def rpa_kernel(
                     lse_bref=lse_bound,
                 )
 
+            if compact_lse:
+                assert lse_hbm_ref is not None
+
+                @pl.when(actual_steps > 0)
+                def _load_compact_lse():
+                    cp = pltpu.make_async_copy(lse_hbm_ref, scratches[3], dma_sem.at[0])
+                    cp.start()
+                    cp.wait()
+
             @pl.loop(0, num_safe_step_iterations)
             def loop_body(step_idx):
                 start = step_idx * cfgs.max_steps_ub
@@ -1073,6 +1153,15 @@ def rpa_kernel(
                 size = jnp.where(is_last_step, last_step_size, cfgs.max_steps_ub)
 
                 execute_schedule_chunk(start, size)
+
+            if compact_lse:
+                assert lse_hbm_ref is not None
+
+                @pl.when(actual_steps > 0)
+                def _store_compact_lse():
+                    cp = pltpu.make_async_copy(scratches[3], lse_hbm_ref, dma_sem.at[0])
+                    cp.start()
+                    cp.wait()
 
         _run()
 

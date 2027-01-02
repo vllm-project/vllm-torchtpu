@@ -177,6 +177,7 @@ class ServingConfigs:
     cp_group_size: int | None = None
     attention_scope: AttentionScope = AttentionScope.FULL
     return_lse: bool = False
+    compact_lse: bool = False
     skip_kv_update: bool = False
     mask_invalid_v: bool | None = None
 
@@ -220,6 +221,21 @@ class ServingConfigs:
             kv_bits = jax.dtypes.itemsize_bits(self.dtype_kv)
             return max(1, scale_bits // kv_bits)
         return 0
+
+
+def get_lse_compact_shape(
+    total_q_tokens: int,
+    num_kv_heads: int,
+    aligned_num_q_heads_per_kv_head: int,
+    num_lanes: int,
+) -> tuple[int, int, int]:
+    """Return the compact 3D LSE buffer shape `(max_blks, kv_h * aq, num_lanes)`."""
+    max_blks = pl.cdiv(total_q_tokens, num_lanes)
+    return (
+        max_blks,
+        num_kv_heads * aligned_num_q_heads_per_kv_head,
+        num_lanes,
+    )
 
 
 @dataclasses.dataclass(frozen=True, eq=True)
@@ -519,6 +535,15 @@ class RpaConfigs:
             self.model.num_kv_heads,
             self.block.bq_sz * self.aligned_num_q_heads_per_kv_head,
             num_lanes,
+        )
+
+    @property
+    def lse_compact_shape(self) -> tuple[int, int, int]:
+        return get_lse_compact_shape(
+            self.serve.total_q_tokens,
+            self.model.num_kv_heads,
+            self.aligned_num_q_heads_per_kv_head,
+            pltpu.get_tpu_info().num_lanes,
         )
 
     @property

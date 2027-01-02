@@ -13,7 +13,8 @@
 # limitations under the License.
 """Wrapper for RPA kernel to match expected interface."""
 
-from typing import cast
+import math
+from typing import Literal, cast
 
 import jax
 import jax.numpy as jnp
@@ -27,6 +28,14 @@ from vllm_torchtpu.kernels.experimental.batched_rpa import (
     schedule_cp,
     utils,
 )
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
+
+# compact_lse="auto" skips decode/small buckets up to 512 tokens
+# and falls back above 2 MiB so a single kernel-wide VMEM scratch fits budget.
+_COMPACT_LSE_AUTO_MIN_TOKENS = 512
+_COMPACT_LSE_MAX_BYTES = 2 * 1024 * 1024
 
 
 def prepare_inputs(
@@ -300,7 +309,7 @@ def calculate_block_sizes(
         # Sum up all buffer memory usage (scales are co-located inside bkv_bytes).
         buffer_bytes = bq_bytes + bkv_bytes + bo_bytes
 
-        if serve_cfgs.return_lse:
+        if serve_cfgs.return_lse and not serve_cfgs.compact_lse:
             lse_array_size = bq_sz * aligned_num_q_heads * num_lanes
             lse_bytes = lse_array_size * out_bytes * 2
             buffer_bytes += lse_bytes
@@ -353,6 +362,15 @@ def calculate_block_sizes(
         )
         # m and l scratches share the same shape.
         scratch_bytes = (2 * lm_array_size + acc_array_size) * out_bytes
+        if serve_cfgs.return_lse and serve_cfgs.compact_lse:
+            # Kernel-wide single compact LSE buffer (not scaled by batch_size).
+            compact_shape = configs.get_lse_compact_shape(
+                serve_cfgs.total_q_tokens,
+                model_cfgs.num_kv_heads,
+                aligned_num_q_heads_per_kv_head,
+                num_lanes,
+            )
+            scratch_bytes += math.prod(compact_shape) * out_bytes
         total_bytes += scratch_bytes
 
         return total_bytes
@@ -533,6 +551,7 @@ def calculate_block_sizes(
         "cp_group_size",
         "attention_scope",
         "return_lse",
+        "compact_lse",
         "mask_invalid_v",
         "return_raw_output",
     ),
@@ -577,6 +596,7 @@ def ragged_paged_attention(
     cp_rank: jax.Array | None = None,
     attention_scope: configs.AttentionScope = configs.AttentionScope.FULL,
     return_lse: bool = False,
+    compact_lse: bool | Literal["auto"] = False,
     mask_invalid_v: bool | None = None,
     prepared_inputs: tuple[jax.Array, jax.Array] | None = None,
     return_raw_output: bool = False,
@@ -642,6 +662,13 @@ def ragged_paged_attention(
             tokens. Defaults to FULL.
         return_lse: If True, return log-sum-exp (lse) values along with the
             output. Defaults to False.
+        compact_lse: Controls compact 3D `[blks, kv_h * aq, num_lanes]` LSE
+            storage when `return_lse=True`. `False` uses the padded 5D LSE
+            layout; `"auto"` enables compact LSE for buckets with more than
+            `_COMPACT_LSE_AUTO_MIN_TOKENS` tokens when the buffer fits within
+            `_COMPACT_LSE_MAX_BYTES` (falling back with a warning if exceeded);
+            `True` forces compact LSE and raises `ValueError` if it exceeds
+            `_COMPACT_LSE_MAX_BYTES`.
         mask_invalid_v: If True, zero out invalid V token slices before the pv
             matmul so NaNs in unused VMEM or shared new-KV pages cannot propagate via
             0.0 * NaN. Defaults to None (True for SEQ_ALONG_LANE, False for
@@ -705,6 +732,7 @@ def ragged_paged_attention(
     else:
         page_size = kv_cache.shape[1]
 
+    total_q_tokens = queries.shape[0]
     num_q_heads = queries.shape[1]
     head_dim = queries.shape[2]
     num_kv_heads = keys.shape[1]
@@ -737,10 +765,49 @@ def ragged_paged_attention(
     k_scale_tensor = dynamic_k_scale
     v_scale_tensor = dynamic_v_scale
 
+    num_lanes = pltpu.get_tpu_info().num_lanes
+    q_packing = utils.get_dtype_packing(queries.dtype)
+    num_q_heads_per_kv_head = num_q_heads // num_kv_heads
+    aligned_num_q_heads_per_kv_head = utils.align_to(num_q_heads_per_kv_head, q_packing)
+    resolved_compact_lse = False
+    compact_lse_shape: tuple[int, int, int] | None = None
+    if return_lse:
+        compact_lse_shape = configs.get_lse_compact_shape(
+            total_q_tokens,
+            num_kv_heads,
+            aligned_num_q_heads_per_kv_head,
+            num_lanes,
+        )
+        compact_lse_bytes = math.prod(compact_lse_shape) * jnp.dtype(out_dtype).itemsize
+        if compact_lse == "auto":
+            if total_q_tokens > _COMPACT_LSE_AUTO_MIN_TOKENS:
+                if compact_lse_bytes <= _COMPACT_LSE_MAX_BYTES:
+                    resolved_compact_lse = True
+                else:
+                    logger.warning_once(
+                        "Skipping compact LSE in batched RPA: compact buffer "
+                        "size %d bytes exceeds %d-byte VMEM cap; falling back "
+                        "to padded LSE.",
+                        compact_lse_bytes,
+                        _COMPACT_LSE_MAX_BYTES,
+                    )
+        elif compact_lse is True:
+            if compact_lse_bytes > _COMPACT_LSE_MAX_BYTES:
+                raise ValueError(
+                    f"compact_lse=True requested for batched RPA, but compact "
+                    f"LSE buffer size {compact_lse_bytes} bytes exceeds "
+                    f"{_COMPACT_LSE_MAX_BYTES}-byte limit."
+                )
+            resolved_compact_lse = True
+        elif compact_lse is not False:
+            raise ValueError(
+                f"compact_lse must be bool or 'auto', got {compact_lse!r}."
+            )
+
     serve_cfgs = configs.ServingConfigs(
         num_seqs=max_num_seqs,
         num_page_indices=num_page_indices,
-        total_q_tokens=queries.shape[0],
+        total_q_tokens=total_q_tokens,
         dtype_q=queries.dtype,
         dtype_kv=kv_cache.dtype,
         dtype_out=out_dtype,
@@ -755,6 +822,7 @@ def ragged_paged_attention(
         cp_group_size=cp_group_size,
         attention_scope=attention_scope,
         return_lse=return_lse,
+        compact_lse=resolved_compact_lse,
         skip_kv_update=skip_kv_update,
         mask_invalid_v=mask_invalid_v,
     )
@@ -816,24 +884,26 @@ def ragged_paged_attention(
     # Pre-allocate LSE buffer.
     lse_hbm_init: jax.Array | None = None
     if return_lse:
-        num_lanes = pltpu.get_tpu_info().num_lanes
-        q_packing = utils.get_dtype_packing(queries.dtype)
-        num_q_heads_per_kv_head = num_q_heads // num_kv_heads
-        aligned_num_q_heads_per_kv_head = utils.align_to(
-            num_q_heads_per_kv_head, q_packing
-        )
         max_tokens = queries.shape[0]
-        lse_hbm_init = jnp.full(
-            [
-                num_kv_heads,
-                max_tokens,
-                aligned_num_q_heads_per_kv_head // q_packing,
-                q_packing,
-                num_lanes,
-            ],
-            -jnp.inf,
-            dtype=out_dtype,
-        )
+        if resolved_compact_lse:
+            assert compact_lse_shape is not None
+            lse_hbm_init = jnp.full(
+                compact_lse_shape,
+                -jnp.inf,
+                dtype=out_dtype,
+            )
+        else:
+            lse_hbm_init = jnp.full(
+                [
+                    num_kv_heads,
+                    max_tokens,
+                    aligned_num_q_heads_per_kv_head // q_packing,
+                    q_packing,
+                    num_lanes,
+                ],
+                -jnp.inf,
+                dtype=out_dtype,
+            )
 
     # Compute per-sequence length parameters for the kernel.
     q_lens = cu_q_lens[1:] - cu_q_lens[:-1]
@@ -932,7 +1002,6 @@ def ragged_paged_attention(
         configs.RpaCase.MIXED, o_hbm_alias_q_hbm, kv_cache, lse_hbm
     )
 
-    num_q_heads_per_kv_head = num_q_heads // num_kv_heads
     if return_raw_output:
         o_hbm = o_hbm_alias_q_hbm
     else:
@@ -947,13 +1016,32 @@ def ragged_paged_attention(
     if not return_lse:
         return o_hbm, kv_cache
 
-    # Reshape LSE from [num_kv_heads, max_tokens, q_per_kv // q_packing, q_packing
-    # , num_lanes] to [max_tokens, num_q_heads].
+    # Reshape LSE from 3D compact `[max_blks, kv_h * aq, num_lanes]` or 5D
+    # padded `[num_kv_heads, max_tokens, q_per_kv // q_packing, q_packing,
+    # num_lanes]` to `[max_tokens, num_q_heads]`.
     max_tokens = queries.shape[0]
-    # Extract first lane (scalar LSE value per token-head pair).
-    lse = cast(jax.Array, lse_hbm).reshape(
-        num_kv_heads, max_tokens, aligned_num_q_heads_per_kv_head, num_lanes
-    )[:, :max_tokens, :num_q_heads_per_kv_head, 0]
-    lse = lse.swapaxes(0, 1).reshape(max_tokens, num_q_heads)
+    if resolved_compact_lse:
+        assert compact_lse_shape is not None
+        max_blks, _, _ = compact_lse_shape
+        max_tokens_pad = max_blks * num_lanes
+        # [max_blks, kv_h * aq, num_lanes] -> [max_tokens, num_q_heads]
+        lse = (
+            cast(jax.Array, lse_hbm)
+            .reshape(
+                max_blks,
+                num_kv_heads,
+                aligned_num_q_heads_per_kv_head,
+                num_lanes,
+            )
+            .transpose(1, 2, 0, 3)[:, :num_q_heads_per_kv_head, :, :]
+            .reshape(num_q_heads, max_tokens_pad)[:, :max_tokens]
+            .swapaxes(0, 1)
+        )
+    else:
+        # Extract first lane (scalar LSE value per token-head pair).
+        lse = cast(jax.Array, lse_hbm).reshape(
+            num_kv_heads, max_tokens, aligned_num_q_heads_per_kv_head, num_lanes
+        )[:, :max_tokens, :num_q_heads_per_kv_head, 0]
+        lse = lse.swapaxes(0, 1).reshape(max_tokens, num_q_heads)
 
     return o_hbm, kv_cache, lse

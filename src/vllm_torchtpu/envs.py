@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     TPU_DCP_LSE_MERGE_A2A: bool = False
     TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS: int = 64
     TPU_DCP_RS_OUT_PRECISION: bool = True
+    TPU_BATCHED_RPA_COMPACT_LSE: bool = False
     TPU_MLA_SPARSE_SPLIT_Q: bool = False
     TPU_PCP_KV_WORKSPACE_TOKENS: int = 1048576
     TPU_PCP_KV_CHUNK_TOKENS: int = 65536
@@ -490,6 +491,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Backbone MLA merge: reduce-scatter the weighted outputs in the output's
     # precision (bf16), half f32's bytes. MTP drafter stays f32; 0 = f32.
     "TPU_DCP_RS_OUT_PRECISION": env_bool("TPU_DCP_RS_OUT_PRECISION", default=True),
+    # Opt-in compact [blks, kv_h * aq, 128] LSE VMEM/HBM buffer (default off).
+    # Active only for buckets > 512 tokens whose compact buffer fits within the
+    # 2 MiB single-scratch VMEM cap; smaller or oversized buckets use padded LSE.
+    "TPU_BATCHED_RPA_COMPACT_LSE": env_bool(
+        "TPU_BATCHED_RPA_COMPACT_LSE", default=False
+    ),
     # Sparse MLA split q (`sparse_ragged_paged_attention(q_pe=...)`): hand
     # q_nope and q_pe to the kernel as separate operands. The kernel joins
     # them in VMEM and its output aliases q_nope (512 wide), instead of the
