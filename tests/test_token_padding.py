@@ -532,6 +532,22 @@ def test_sequence_parallel_mask_rejects_a_short_mask_and_a_missing_rank():
         token_padding.set_padding_state(None)
 
 
+def test_a_sequence_parallel_valid_count_needs_the_rank():
+    """`valid_tokens_for` counts this rank's shard under sequence-parallel
+    MoE, so a state created without sequence_parallel_rank raises; the
+    step's count without sequence parallelism is still read."""
+    token_padding.set_padding_state(
+        TokenPaddingState.create(128, "cpu", track_valid_tokens=True)
+    )
+    try:
+        token_padding.mark_padding(80, 128)
+        with pytest.raises(ValueError, match="sequence_parallel_rank"):
+            token_padding.valid_tokens_for(64, is_sequence_parallel=True)
+        assert token_padding.valid_tokens_for(64).tolist() == [80]
+    finally:
+        token_padding.set_padding_state(None)
+
+
 def test_padding_of_rows_sees_the_selected_rows():
     state = token_padding.TokenPaddingState.create(8, "cpu")
     token_padding.set_padding_state(state)
