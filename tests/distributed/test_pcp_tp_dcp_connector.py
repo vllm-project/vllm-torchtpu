@@ -18,6 +18,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.request import RequestStatus
 
 from vllm_torchtpu.distributed.kv_transfer import tpu_connector as tc
@@ -292,6 +293,8 @@ def test_consumer_prefix_clip_uses_local_heads_and_dcp_tokens(
     [
         (True, 4, 2, 1, "pcp4tp2_prefill"),
         (True, 16, 2, 1, "pcp16tp2_prefill"),
+        (True, 1, 8, 2, "tp8dcp2_prefill"),
+        (True, 1, 8, 4, "tp8dcp4_prefill"),
         (False, 1, 8, 8, "tp8dcp8_decode"),
         (False, 1, 32, 8, "tp32dcp8_decode"),
     ],
@@ -302,6 +305,10 @@ def test_hnd_pd_topology_admission(monkeypatch, producer, pcp, tp, dcp, name):
         is_producer=producer, pcp_size=pcp, tp_size=tp, tp_rank=0, dp_size=1
     )
     worker.vllm_config.parallel_config.decode_context_parallel_size = dcp
+    if producer and dcp > 1:
+        worker.vllm_config.kv_transfer_config.kv_connector_extra_config = {
+            "destination_decode_context_parallel_size": dcp
+        }
     assert worker._raiden_qwen35_admission_topology() == name
     # Ports remain distinct even when PCP peers share the same TP rank.
     ranks = set()
@@ -313,6 +320,251 @@ def test_hnd_pd_topology_admission(monkeypatch, producer, pcp, tp, dcp, name):
         endpoint, _ = worker._raiden_endpoint_identity()
         ranks.add(worker._rank_control_port(9100, rank=endpoint))
     assert len(ranks) == pcp * tp
+
+
+@pytest.mark.parametrize(
+    "pcp,tp,src_dcp,dst_dcp,match",
+    [
+        (1, 8, 2, 1, "matching destination DCP size"),
+        (4, 2, 2, 2, "cannot combine PCP and DCP"),
+    ],
+)
+def test_hnd_dcp_producer_rejects_invalid_geometry(
+    monkeypatch, pcp, tp, src_dcp, dst_dcp, match
+):
+    _environment(monkeypatch)
+    worker = _make_raiden_worker(
+        is_producer=True, pcp_size=pcp, tp_size=tp, tp_rank=0, dp_size=1
+    )
+    worker.vllm_config.parallel_config.decode_context_parallel_size = src_dcp
+    worker.vllm_config.kv_transfer_config.kv_connector_extra_config = {
+        "destination_decode_context_parallel_size": dst_dcp
+    }
+    with pytest.raises(ValueError, match=match):
+        worker._raiden_qwen35_admission_topology()
+
+
+@pytest.mark.parametrize("tokens", [127, 8193])
+def test_dcp_producer_registers_owned_blocks_and_spans(monkeypatch, tokens):
+    pcp, tp, dtp, dcp, heads = 1, 8, 8, 2, 4
+    _environment(monkeypatch, pcp, tp, dtp)
+    pages = math.ceil(tokens / 128)
+    for t in range(tp):
+        worker = _make_raiden_worker(
+            tp_rank=t, tp_size=tp, pcp_size=pcp, block_size=384, interleave_size=128
+        )
+        worker.vllm_config.parallel_config.decode_context_parallel_size = dcp
+        worker.vllm_config.kv_transfer_config.kv_connector_extra_config = {
+            "destination_decode_context_parallel_size": dcp
+        }
+        worker.vllm_config.model_config.hf_config.num_key_value_heads = heads
+        worker._raiden_manifest = _manifest(max(1, heads // tp))
+        worker._raiden_layout_fingerprint_payload = {
+            "minor_to_major": [4, 3, 2, 1, 0],
+            "tiles": [[4, 128], [4, 1]],
+            "element_size_in_bits": 8,
+            "fa_kv_layout": sol.SOL_LAYOUT_TOKEN,
+            "fa_kernel_page_tokens": 128,
+        }
+        worker._stage3_state_group_count = 0
+        facade = _FakeRaidenControllerFacade()
+        worker._raiden_controller_facade = facade
+        worker._raiden_controller_address = "localhost:27000"
+        worker._raiden_work_unit = SimpleNamespace(job_name="prefill", rank=t)
+        monkeypatch.setattr(worker, "_local_raiden_transfer_rank", lambda t=t: t)
+        monkeypatch.setattr(
+            "vllm_torchtpu.distributed.dcp.get_dcp_rank", lambda t=t: t % dcp
+        )
+
+        ids = [5 + i * 3 for i in range(math.ceil(tokens / (384 * dcp)))]
+        meta = tc.TPUConnectorMetadata()
+        meta.reqs_to_send["request"] = tc.SendMeta(
+            uuid=456,
+            local_block_ids=ids,
+            num_tokens=tokens,
+            expiration_time=1e20,
+        )
+        worker._validate_stage3_transfer_parallelism(pcp * tp)
+        assert worker._raiden_qwen35_admission_topology() == f"tp{tp}dcp{dcp}_prefill"
+        worker._register_stage3_request_blocks(meta)
+        reg = facade.register_request_blocks_calls[0]
+        owned_kps = len(range(t % dcp, pages, dcp))
+        expected_blocks = math.ceil(owned_kps / 3)
+        assert reg["block_ids"] == ids[:expected_blocks]
+        fa = [s for s in reg["pool_spans"] if s.tag == "fa"]
+        assert bool(fa) == (owned_kps > 0)
+        for r in fa:
+            for s in r.spans:
+                local_page = s.dst_offset_bytes // (2 * 256 * 128)
+                global_page = local_page * dcp + s.dst_unit_ordinal % dcp
+                assert global_page < math.ceil(pages / dcp) * dcp
+                if global_page < pages:
+                    assert global_page % dcp == t % dcp
+                else:
+                    assert (pages - 1) % dcp == t % dcp
+
+
+def test_dcp_producer_registration_rejects_bad_configs(monkeypatch):
+    _environment(monkeypatch, pcp=1, tp=8, dtp=8)
+    worker = _make_raiden_worker(
+        tp_rank=0, tp_size=8, pcp_size=1, block_size=384, interleave_size=128
+    )
+    worker.vllm_config.parallel_config.decode_context_parallel_size = 2
+    worker.vllm_config.kv_transfer_config.kv_connector_extra_config = {
+        "destination_decode_context_parallel_size": 2
+    }
+    worker.vllm_config.model_config.hf_config.num_key_value_heads = 4
+    worker._raiden_manifest = _manifest(1)
+    worker._raiden_controller_facade = _FakeRaidenControllerFacade()
+    worker._raiden_controller_address = "localhost:27000"
+    worker._raiden_work_unit = SimpleNamespace(job_name="prefill", rank=0)
+    worker._stage3_state_group_count = 0
+    monkeypatch.setattr(worker, "_local_raiden_transfer_rank", lambda: 0)
+
+    # Wrong scheduler block count reports dcp_size in error.
+    bad_blocks_meta = tc.TPUConnectorMetadata()
+    bad_blocks_meta.reqs_to_send["request"] = tc.SendMeta(
+        uuid=1,
+        local_block_ids=[1, 2],
+        num_tokens=384,
+        expiration_time=1e20,
+    )
+    with pytest.raises(ValueError, match="dcp_size=2"):
+        worker._register_stage3_request_blocks(bad_blocks_meta)
+
+    valid_meta = tc.TPUConnectorMetadata()
+    valid_meta.reqs_to_send["request"] = tc.SendMeta(
+        uuid=1,
+        local_block_ids=[1],
+        num_tokens=384,
+        expiration_time=1e20,
+    )
+
+    # Token-major layout rejects src_dcp_size > 1 even when tp_size=1 and
+    # dst_shards=1 (so the check cannot rely on the older tp_size != 1 guard).
+    monkeypatch.setattr(
+        tc, "_raiden_seq_on_lane_layout", lambda *_args, **_kwargs: False
+    )
+    monkeypatch.setenv("TPU_RAIDEN_TRANSFER_PARALLELISM", "1")
+    monkeypatch.setenv("TPU_RAIDEN_DST_SHARDS", "1")
+    worker.tp_size = 1
+    with pytest.raises(ValueError, match="seq-along-lane FA layout"):
+        worker._register_stage3_request_blocks(valid_meta)
+    worker.tp_size = 8
+    monkeypatch.setenv("TPU_RAIDEN_TRANSFER_PARALLELISM", "8")
+    monkeypatch.setenv("TPU_RAIDEN_DST_SHARDS", "8")
+
+    # Non-contiguous DCP rank rejects mismatch against tp_rank % dcp_size at admission.
+    monkeypatch.setattr(
+        tc, "_raiden_seq_on_lane_layout", lambda *_args, **_kwargs: True
+    )
+    monkeypatch.setattr("vllm_torchtpu.distributed.dcp.get_dcp_rank", lambda: 1)
+    with pytest.raises(ValueError, match="tp_rank % src_dcp_size"):
+        worker._raiden_qwen35_admission_topology()
+
+
+@pytest.mark.parametrize("multi_connector", ["TPUMultiConnector", "MultiConnector"])
+def test_raiden_qwen35_admission_topology_multi_connector_dcp(
+    monkeypatch, multi_connector
+):
+    from vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation import (
+        destination_dcp_size,
+        raiden_qwen35_admission_topology,
+    )
+
+    monkeypatch.setattr(
+        "vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation._raiden_seq_on_lane_layout",
+        lambda *_args, **_kwargs: True,
+    )
+
+    def _cfg(connectors, **outer_extra):
+        return SimpleNamespace(
+            parallel_config=SimpleNamespace(
+                prefill_context_parallel_size=1,
+                tensor_parallel_size=8,
+                data_parallel_size=1,
+                pipeline_parallel_size=1,
+                decode_context_parallel_size=2,
+            ),
+            cache_config=SimpleNamespace(
+                kv_cache_layout="LBHNC",
+                get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBHNC,
+            ),
+            kv_transfer_config=SimpleNamespace(
+                kv_connector=multi_connector,
+                kv_connector_extra_config={"connectors": connectors, **outer_extra},
+            ),
+        )
+
+    matching = _cfg(
+        [
+            {
+                "kv_connector": "TPURaidenConnector",
+                "kv_connector_extra_config": {
+                    "destination_decode_context_parallel_size": 2
+                },
+            },
+            {"kv_connector": "TPURaidenOffloadingConnector"},
+        ]
+    )
+    assert destination_dcp_size(matching) == 2
+    assert (
+        raiden_qwen35_admission_topology(matching, is_producer=True)
+        == "tp8dcp2_prefill"
+    )
+
+    mismatch = _cfg(
+        [
+            {
+                "kv_connector": "TPURaidenConnector",
+                "kv_connector_extra_config": {
+                    "destination_decode_context_parallel_size": 4
+                },
+            }
+        ]
+    )
+    with pytest.raises(ValueError, match="requires matching destination DCP size"):
+        raiden_qwen35_admission_topology(mismatch, is_producer=True)
+
+    missing = _cfg([{"kv_connector": "TPURaidenConnector"}])
+    with pytest.raises(ValueError, match="requires matching destination DCP size"):
+        raiden_qwen35_admission_topology(missing, is_producer=True)
+
+    # Outer keys are dropped by MultiConnector when building child configs, so
+    # destination_dcp_size ignores both outer keys and non-Raiden children.
+    outer_only = _cfg(
+        [{"kv_connector": "TPURaidenConnector"}],
+        destination_decode_context_parallel_size=2,
+    )
+    assert destination_dcp_size(outer_only) == 1
+    with pytest.raises(ValueError, match="requires matching destination DCP size"):
+        raiden_qwen35_admission_topology(outer_only, is_producer=True)
+
+    outer_and_child = _cfg(
+        [
+            {
+                "kv_connector": "TPURaidenConnector",
+                "kv_connector_extra_config": {
+                    "destination_decode_context_parallel_size": 2
+                },
+            }
+        ],
+        destination_decode_context_parallel_size=4,
+    )
+    assert destination_dcp_size(outer_and_child) == 2
+
+    non_raiden_child = _cfg(
+        [
+            {"kv_connector": "TPURaidenConnector"},
+            {
+                "kv_connector": "TPURaidenOffloadingConnector",
+                "kv_connector_extra_config": {
+                    "destination_decode_context_parallel_size": 2
+                },
+            },
+        ]
+    )
+    assert destination_dcp_size(non_raiden_child) == 1
 
 
 @pytest.mark.parametrize("layout,dcp", [("NHD", 8), ("HND", 3)])
