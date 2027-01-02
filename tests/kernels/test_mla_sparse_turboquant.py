@@ -373,6 +373,7 @@ def test_check_turboquant_sparse_mla_config_and_specs(monkeypatch) -> None:
         )
     )
     assert active_mla_turboquant_preset("turboquant_4bit_nc") == "turboquant_4bit_nc"
+    assert active_mla_turboquant_preset("turboquant_3bit_nc") is None
     assert active_mla_turboquant_preset("fp8") is None
     monkeypatch.setattr(tq_cfg_mod, "get_current_vllm_config_or_none", lambda: _cfg())
     assert active_mla_turboquant_preset("auto") == "turboquant_4bit_nc"
@@ -391,6 +392,7 @@ def test_check_turboquant_sparse_mla_config_and_specs(monkeypatch) -> None:
     for bad_kw, match in [
         (dict(use_mla=False), "sparse"),
         (dict(cache_dtype="turboquant_k8v4"), "supports"),
+        (dict(cache_dtype="turboquant_3bit_nc"), "supports"),
         (dict(index_topk=None), "index_topk"),
         (dict(kv_lora_rank=256), "kv_lora_rank"),
         (dict(pcp=2), "PCP"),

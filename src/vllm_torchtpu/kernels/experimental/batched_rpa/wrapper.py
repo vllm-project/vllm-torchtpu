@@ -39,6 +39,8 @@ def prepare_inputs(
     v_scale: jax.Array | None = None,
     kv_layout: configs.KVLayout = configs.KVLayout.HEAD_ALONG_SUBLANE,
     page_size: int = 128,
+    packed_k4v3: bool = False,
+    packed_k4v4: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     total_q_tokens, actual_num_q_heads, actual_q_head_dim = q.shape
     _, actual_num_kv_heads, actual_kv_head_dim = k.shape
@@ -54,8 +56,18 @@ def prepare_inputs(
 
     # Compute aligned kv head dimension, accounting for per-token scale if
     # present.
+    unified_packed = packed_k4v3 or packed_k4v4
     if kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
-        if k_scale is not None and v_scale is not None:
+        if unified_packed:
+            assert k_scale is not None and v_scale is not None
+            scale_bits = jax.dtypes.itemsize_bits(k_scale.dtype)
+            kv_bits = jax.dtypes.itemsize_bits(kv_dtype)
+            num_scale_channels = max(1, scale_bits // kv_bits)
+            aligned_kv_head_dim = utils.align_to(
+                k.shape[2] + v.shape[2] + 2 * num_scale_channels,
+                num_sublanes * kv_packing,
+            )
+        elif k_scale is not None and v_scale is not None:
             scale_bits = jax.dtypes.itemsize_bits(k_scale.dtype)
             kv_bits = jax.dtypes.itemsize_bits(kv_dtype)
             num_scale_channels = max(1, scale_bits // kv_bits)
@@ -95,6 +107,42 @@ def prepare_inputs(
         )
         .swapaxes(0, 1)
     )
+
+    if unified_packed:
+        assert k_scale is not None and v_scale is not None
+        k_scale = k_scale.reshape(total_q_tokens, actual_num_kv_heads)
+        v_scale = v_scale.reshape(total_q_tokens, actual_num_kv_heads)
+        scale_bits = jax.dtypes.itemsize_bits(k_scale.dtype)
+        kv_bits = jax.dtypes.itemsize_bits(k.dtype)
+        num_scale_channels = max(1, scale_bits // kv_bits)
+        k_scale_split = jax.lax.bitcast_convert_type(k_scale, k.dtype).reshape(
+            total_q_tokens, actual_num_kv_heads, num_scale_channels
+        )
+        v_scale_split = jax.lax.bitcast_convert_type(v_scale, v.dtype).reshape(
+            total_q_tokens, actual_num_kv_heads, num_scale_channels
+        )
+        kv_packed = jnp.concatenate([k, v, k_scale_split, v_scale_split], axis=-1)
+        align_tokens = max(num_lanes, page_size)
+        padded_total_tokens = utils.align_to(total_q_tokens, align_tokens)
+        new_kv_hbm = (
+            jnp.pad(
+                kv_packed,
+                (
+                    (0, padded_total_tokens - total_q_tokens),
+                    (0, 0),
+                    (0, aligned_kv_head_dim - kv_packed.shape[-1]),
+                ),
+                constant_values=0,
+            )
+            .reshape(
+                padded_total_tokens,
+                actual_num_kv_heads,
+                aligned_kv_head_dim // kv_packing,
+                kv_packing,
+            )
+            .transpose(1, 2, 3, 0)
+        )
+        return o_hbm_alias_q_hbm, new_kv_hbm
 
     # Pad keys and values head_dim
     actual_num_kv_heads_x2 = actual_num_kv_heads * 2
@@ -182,6 +230,8 @@ def get_kv_cache_shape(
     chip_version: pltpu.ChipVersion = pltpu.ChipVersion.TPU_7X,
     use_per_token_scale: bool = False,
     scale_dtype: jnp.dtype | None = None,
+    packed_k4v3: bool = False,
+    packed_k4v4: bool = False,
 ):
     chip_info = pltpu.get_tpu_info_for_chip(chip_version, 1)
     num_lanes, num_sublanes = chip_info.num_lanes, chip_info.num_sublanes
@@ -193,10 +243,22 @@ def get_kv_cache_shape(
             kv_bits = jax.dtypes.itemsize_bits(kv_dtype)
             scale_bits = jax.dtypes.itemsize_bits(scale_dtype)
             num_scale_channels = max(1, scale_bits // kv_bits)
-        base_dim = actual_head_dim + num_scale_channels
+        if packed_k4v3:
+            base_dim = (
+                actual_head_dim // 2
+                + (3 * actual_head_dim) // 8
+                + 2 * num_scale_channels
+            )
+            head_slots = actual_num_kv_heads
+        elif packed_k4v4:
+            base_dim = actual_head_dim + 2 * num_scale_channels
+            head_slots = actual_num_kv_heads
+        else:
+            base_dim = actual_head_dim + num_scale_channels
+            head_slots = actual_num_kv_heads * 2
         return (
             total_num_pages,
-            actual_num_kv_heads * 2,
+            head_slots,
             utils.align_to(base_dim, num_sublanes * kv_packing) // kv_packing,
             kv_packing,
             page_size,
@@ -242,8 +304,11 @@ def calculate_block_sizes(
     )
     aligned_num_q_heads = aligned_num_q_heads_per_kv_head * model_cfgs.num_kv_heads
 
+    unified_packed = serve_cfgs.packed_k4v3 or serve_cfgs.packed_k4v4
     if serve_cfgs.kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
-        aligned_num_kv_heads_x2 = model_cfgs.num_kv_heads * 2
+        aligned_num_kv_heads_x2 = (
+            model_cfgs.num_kv_heads if unified_packed else model_cfgs.num_kv_heads * 2
+        )
     else:
         bkv_stride = pl.cdiv(model_cfgs.num_kv_heads * 2, serve_cfgs.packing_kv)
         if utils.has_bank_conflicts(bkv_stride):
@@ -256,14 +321,22 @@ def calculate_block_sizes(
 
     is_packed_fp4 = serve_cfgs.dtype_kv == jnp.uint8
     physical_kv_head_dim = model_cfgs.head_dim
-    if is_packed_fp4:
+    if serve_cfgs.packed_k4v3:
+        physical_kv_head_dim = model_cfgs.head_dim // 2 + (3 * model_cfgs.head_dim) // 8
+    elif serve_cfgs.packed_k4v4:
+        physical_kv_head_dim = model_cfgs.head_dim
+    elif is_packed_fp4:
         physical_kv_head_dim = physical_kv_head_dim // 2
 
     num_sublanes = tpu_info.num_sublanes
     packing_kv = serve_cfgs.packing_kv
 
     if serve_cfgs.kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
-        num_scale_channels = serve_cfgs.scale_channels
+        num_scale_channels = (
+            2 * serve_cfgs.scale_channels
+            if unified_packed
+            else serve_cfgs.scale_channels
+        )
         base_dim = physical_kv_head_dim + num_scale_channels
         aligned_kv_head_dim_val = utils.align_to(base_dim, num_sublanes * packing_kv)
     else:
@@ -316,8 +389,7 @@ def calculate_block_sizes(
 
         # Convert to bytes.
         loaded_bq_bytes = loaded_bq_size * q_bytes
-        compute_kv_bytes = kv_bytes
-        loaded_bkv_bytes = loaded_bkv_size * compute_kv_bytes
+        loaded_bkv_bytes = loaded_bkv_size * kv_bytes
         qk_bytes = qk_size * out_bytes
 
         # Calculate VMEM contribution of active unpacked scale arrays during
@@ -411,10 +483,12 @@ def calculate_block_sizes(
 
         # Step 2: Increase block sizes until the kernel is unable to fit into VMEM.
         max_seq_len = serve_cfgs.pages_per_seq * serve_cfgs.page_size
+        unified_v7 = unified_packed and tpu_info.generation == 7
+        bkv_cap = 8192 if (unified_v7 and fixed_bq_sz is not None) else 4096
         while (
             calculate_vmem_usage(batch_size, bq_sz, bkv_sz) < capped_vmem_limit_bytes
             and bkv_sz <= max_seq_len
-            and bkv_sz <= 4096  # TEMP PATCH
+            and bkv_sz <= bkv_cap  # TEMP PATCH
         ):
             # Unless bq is a fixed value, we want to ensure bq size is the same as bkv
             # size. When using causal masking, if bq size is larger than bkv size,
@@ -429,6 +503,39 @@ def calculate_block_sizes(
             bkv_sz -= bkv_stride
             if fixed_bq_sz is None:
                 bq_sz -= bq_stride
+
+        # For unified FP4 on TPU v7x, snap bkv_sz (and bq_sz in prefill) to a
+        # power of 2 to avoid non-pow2 tail padding (e.g. 1280/2304/2816) and
+        # poor bq_c_sz divisors. In decode, prefer (batch_size // 2, 4096) over
+        # (batch_size, 2048) when 4096 fits, and for packed_k4v3 upgrade
+        # 4096 -> 8192 when its smaller KV footprint fits within the 80% VMEM
+        # budget.
+        if unified_v7 and bkv_sz >= bkv_stride:
+            pow2_bkv = 1 << (bkv_sz.bit_length() - 1)
+            if pow2_bkv >= bkv_stride and pow2_bkv % bkv_stride == 0:
+                bkv_sz = pow2_bkv
+                if fixed_bq_sz is None:
+                    bq_sz = pow2_bkv
+            if fixed_bq_sz is not None:
+                if (
+                    bkv_sz == 2048
+                    and batch_size >= 8
+                    and max_seq_len >= 4096
+                    and (max_bkv_sz is None or max_bkv_sz >= 4096)
+                    and calculate_vmem_usage(batch_size // 2, bq_sz, 4096)
+                    < capped_vmem_limit_bytes
+                ):
+                    batch_size = batch_size // 2
+                    bkv_sz = 4096
+                if (
+                    serve_cfgs.packed_k4v3
+                    and bkv_sz == 4096
+                    and max_seq_len >= 8192
+                    and (max_bkv_sz is None or max_bkv_sz >= 8192)
+                    and calculate_vmem_usage(batch_size, bq_sz, 8192)
+                    < capped_vmem_limit_bytes
+                ):
+                    bkv_sz = 8192
 
         # Apply the caller's cap after rollback (a multiple of bkv_stride).
         if max_bkv_sz is not None and bkv_sz > max_bkv_sz:
@@ -516,6 +623,8 @@ def calculate_block_sizes(
         "mask_value",
         "use_per_token_scale",
         "per_token_scale_dtype",
+        "packed_k4v3",
+        "packed_k4v4",
         "q_scale",
         "k_scale",
         "v_scale",
@@ -557,6 +666,8 @@ def ragged_paged_attention(
     mask_value: float | None = None,
     use_per_token_scale: bool = False,
     per_token_scale_dtype: jnp.dtype | None = None,
+    packed_k4v3: bool = False,
+    packed_k4v4: bool = False,
     q_scale: float | None = None,
     k_scale: float | None = None,
     v_scale: float | None = None,
@@ -747,6 +858,8 @@ def ragged_paged_attention(
         page_size=page_size,
         per_token_scale=use_per_token_scale,
         per_token_scale_dtype=per_token_scale_dtype,
+        packed_k4v3=packed_k4v3,
+        packed_k4v4=packed_k4v4,
         scale_q=q_scale,
         scale_k=k_scale_config,
         scale_v=v_scale_config,
@@ -770,6 +883,8 @@ def ragged_paged_attention(
             v_scale_tensor,
             kv_layout=kv_layout,
             page_size=page_size,
+            packed_k4v3=packed_k4v3,
+            packed_k4v4=packed_k4v4,
         )
     else:
         # Same shapes and dtypes as prepare_inputs would return for this call;
@@ -791,6 +906,8 @@ def ragged_paged_attention(
                 vs,
                 kv_layout=kv_layout,
                 page_size=page_size,
+                packed_k4v3=packed_k4v3,
+                packed_k4v4=packed_k4v4,
             ),
             queries,
             keys,

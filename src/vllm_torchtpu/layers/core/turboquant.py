@@ -919,6 +919,7 @@ def dequant_mla_latent_ref(
 # GQA Batched RPA TurboQuant (bf16 Hadamard + per-token native float4_e2m1fn)
 # ======================================================================================
 
+MLA_TURBOQUANT_PRESETS = ("turboquant_4bit_nc",)
 GQA_TURBOQUANT_PRESETS = TURBOQUANT_KV_CACHE_DTYPES
 
 _FP4_MAX = 6.0
@@ -956,5 +957,116 @@ def dequant_fp4_hadamard_per_token_ref(
     )
     return rotate(
         vals.astype(jnp.float32) * scale[..., jnp.newaxis].astype(jnp.float32),
+        h_bf16.astype(jnp.float32),
+    )
+
+
+# Scalar minimizer (`scipy.optimize.minimize_scalar` via quadrature) of
+# E[(x - s * q(x / s))^2] for x ~ N(0, 1) with symmetric 3-bit levels
+# c = +/-{0.5, 1.5, 3.0, 4.0} and midpoint thresholds 0.5 * s * (c_i + c_{i+1})
+# (exact optimum: 0.512519).
+_V3_FP4_SWAR_SCALE = 0.5125
+
+
+def quantize_v_3bit_hadamard_per_token(
+    x: jax.Array,  # [..., D]
+    h_bf16: jax.Array,  # [D, D] bfloat16
+) -> tuple[jax.Array, jax.Array]:
+    """`x` -> (`u8[..., 3*D // 8]` 2+1 bit-plane 3-bit codes, `bf16[...]` scale).
+
+    Encodes 3-bit symmetric levels `{+-0.5, +-1.5, +-3.0, +-4.0}` into two
+    power-of-2 planes with zero cross-word bit straddling:
+    - Plane 0 (`D // 4` bytes): top 2 bits `(sign << 1) | m1`, 4 codes/byte.
+    - Plane 1 (`D // 8` bytes): bottom bit `m0`, 8 bits/byte grouped by
+      `(lo_even, hi_even, lo_odd, hi_odd)` per nibble.
+    """
+    rot = rotate(x.astype(jnp.bfloat16), h_bf16)
+    head_dim = rot.shape[-1]
+    rot_sq_sum = jnp.sum(rot * rot, axis=-1, keepdims=True)
+    inv_thresh = jax.lax.rsqrt(
+        jnp.maximum(
+            rot_sq_sum * jnp.float32(1.0 / head_dim),
+            jnp.float32((_FP4_SCALE_EPS / _V3_FP4_SWAR_SCALE) ** 2),
+        )
+    ) * jnp.float32(1.0 / _V3_FP4_SWAR_SCALE)
+    scaled = rot * inv_thresh
+    sign = (scaled < 0).astype(jnp.uint8)
+    abs_s = jnp.abs(scaled)
+    m1_b = abs_s >= jnp.float32(2.25)
+    m0_b = jnp.where(m1_b, abs_s >= jnp.float32(3.5), abs_s >= jnp.float32(1.0))
+    # Norm-corrected per-token scale: ||rot|| / ||q||.
+    q_sq = jnp.where(
+        m1_b,
+        jnp.where(m0_b, jnp.float32(16.0), jnp.float32(9.0)),
+        jnp.where(m0_b, jnp.float32(2.25), jnp.float32(0.25)),
+    )
+    # q_sq_sum >= 0.25 * D > 0 always, so zero rows map cleanly to scale=0.
+    q_sq_sum = jnp.sum(q_sq, axis=-1, keepdims=True)
+    scale = (jnp.sqrt(rot_sq_sum) * jax.lax.rsqrt(q_sq_sum)).astype(jnp.bfloat16)
+
+    top2 = (sign << jnp.uint8(1)) | m1_b.astype(jnp.uint8)
+    m0 = m0_b.astype(jnp.uint8)
+    half = top2.shape[-1] // 2
+    quarter = half // 2
+    lo2 = top2[..., :half].reshape(*top2.shape[:-1], half // 2, 2)
+    hi2 = top2[..., half:].reshape(*top2.shape[:-1], half // 2, 2)
+    p0 = (
+        lo2[..., 0]
+        | (hi2[..., 0] << jnp.uint8(2))
+        | (lo2[..., 1] << jnp.uint8(4))
+        | (hi2[..., 1] << jnp.uint8(6))
+    )
+    m0_lo_e = m0[..., :quarter].reshape(*m0.shape[:-1], quarter // 2, 2)
+    m0_lo_o = m0[..., quarter:half].reshape(*m0.shape[:-1], quarter // 2, 2)
+    m0_hi_e = m0[..., half : half + quarter].reshape(*m0.shape[:-1], quarter // 2, 2)
+    m0_hi_o = m0[..., half + quarter :].reshape(*m0.shape[:-1], quarter // 2, 2)
+    p1 = (
+        m0_lo_e[..., 0]
+        | (m0_hi_e[..., 0] << jnp.uint8(1))
+        | (m0_lo_o[..., 0] << jnp.uint8(2))
+        | (m0_hi_o[..., 0] << jnp.uint8(3))
+        | (m0_lo_e[..., 1] << jnp.uint8(4))
+        | (m0_hi_e[..., 1] << jnp.uint8(5))
+        | (m0_lo_o[..., 1] << jnp.uint8(6))
+        | (m0_hi_o[..., 1] << jnp.uint8(7))
+    )
+    return jnp.concatenate([p0, p1], axis=-1), scale[..., 0]
+
+
+def dequant_v_3bit_hadamard_per_token_ref(
+    packed: jax.Array,  # [..., 3*D // 8] uint8
+    scale: jax.Array,  # [...] bfloat16
+    h_bf16: jax.Array,  # [D, D] bfloat16
+) -> jax.Array:
+    """Pure-jnp reference: original-basis `f32[..., D]` reconstruction."""
+    p0_bytes = (packed.shape[-1] * 2) // 3
+    p0 = packed[..., :p0_bytes]
+    p1 = packed[..., p0_bytes:]
+    c0 = p0 & jnp.uint8(3)
+    c1 = (p0 >> jnp.uint8(2)) & jnp.uint8(3)
+    c2 = (p0 >> jnp.uint8(4)) & jnp.uint8(3)
+    c3 = (p0 >> jnp.uint8(6)) & jnp.uint8(3)
+    lo2 = jnp.stack([c0, c2], axis=-1).reshape(*p0.shape[:-1], p0_bytes * 2)
+    hi2 = jnp.stack([c1, c3], axis=-1).reshape(*p0.shape[:-1], p0_bytes * 2)
+    top2 = jnp.concatenate([lo2, hi2], axis=-1)
+
+    b0 = p1 & jnp.uint8(1)
+    b1 = (p1 >> jnp.uint8(1)) & jnp.uint8(1)
+    b2 = (p1 >> jnp.uint8(2)) & jnp.uint8(1)
+    b3 = (p1 >> jnp.uint8(3)) & jnp.uint8(1)
+    b4 = (p1 >> jnp.uint8(4)) & jnp.uint8(1)
+    b5 = (p1 >> jnp.uint8(5)) & jnp.uint8(1)
+    b6 = (p1 >> jnp.uint8(6)) & jnp.uint8(1)
+    b7 = (p1 >> jnp.uint8(7)) & jnp.uint8(1)
+    m0_lo_e = jnp.stack([b0, b4], axis=-1).reshape(*p1.shape[:-1], p1.shape[-1] * 2)
+    m0_hi_e = jnp.stack([b1, b5], axis=-1).reshape(*p1.shape[:-1], p1.shape[-1] * 2)
+    m0_lo_o = jnp.stack([b2, b6], axis=-1).reshape(*p1.shape[:-1], p1.shape[-1] * 2)
+    m0_hi_o = jnp.stack([b3, b7], axis=-1).reshape(*p1.shape[:-1], p1.shape[-1] * 2)
+    m0 = jnp.concatenate([m0_lo_e, m0_lo_o, m0_hi_e, m0_hi_o], axis=-1)
+    codes = (top2 << jnp.uint8(1)) | m0
+    lut = jnp.array([0.5, 1.5, 3.0, 4.0, -0.5, -1.5, -3.0, -4.0], dtype=jnp.float32)
+    vals = lut[codes]
+    return rotate(
+        vals * scale[..., jnp.newaxis].astype(jnp.float32),
         h_bf16.astype(jnp.float32),
     )

@@ -121,11 +121,35 @@ def test_fp4_hadamard_roundtrip(head_dim: int) -> None:
     assert rel_l2 < 0.15, f"head_dim={head_dim}: rel_l2={rel_l2:.6f}"
 
 
+@pytest.mark.parametrize("head_dim", [128, 256])
+def test_v_3bit_hadamard_roundtrip(head_dim: int) -> None:
+    """bf16 Hadamard + 2+1 bit-plane 3-bit V preserves outlier-heavy and zero rows."""
+    rng = np.random.default_rng(142 + head_dim)
+    x = rng.standard_normal((64, 4, head_dim)).astype(np.float32)
+    x[:, :, 0] *= 25.0
+    x[:, :, head_dim // 2] *= 18.0
+    x[0] = 0.0
+    h_bf16 = jnp.asarray(tq.hadamard_matrix(head_dim), dtype=jnp.bfloat16)
+    packed, scale = tq.quantize_v_3bit_hadamard_per_token(jnp.asarray(x), h_bf16)
+    assert packed.dtype == jnp.uint8
+    assert packed.shape == (64, 4, (3 * head_dim) // 8)
+    assert scale.dtype == jnp.bfloat16
+    assert scale.shape == (64, 4)
+
+    recon = np.asarray(tq.dequant_v_3bit_hadamard_per_token_ref(packed, scale, h_bf16))
+    assert np.isfinite(recon).all()
+    assert np.allclose(recon[0], 0.0)
+    cos, rel_l2 = _cosine_and_rel_l2(recon, x)
+    assert cos > 0.97, f"head_dim={head_dim}: cos={cos:.6f}"
+    assert rel_l2 < 0.25, f"head_dim={head_dim}: rel_l2={rel_l2:.6f}"
+
+
 def test_check_turboquant_config_gqa() -> None:
     """Validate GQA TurboQuant config gating and CUSTOM backend auto-selection."""
-    cfg = _fake_gqa_vllm_config()
-    check_turboquant_config(cfg)
-    assert cfg.attention_config.backend == AttentionBackendEnum.CUSTOM
+    for preset in ("turboquant_4bit_nc", "turboquant_3bit_nc"):
+        cfg = _fake_gqa_vllm_config(cache_dtype=preset)
+        check_turboquant_config(cfg)
+        assert cfg.attention_config.backend == AttentionBackendEnum.CUSTOM
 
     with pytest.raises(NotImplementedError, match="CUSTOM"):
         check_turboquant_config(
@@ -170,22 +194,48 @@ def test_batched_rpa_kv_cache_shape_uint8_guard(monkeypatch) -> None:
     tq_cfg = _fake_gqa_vllm_config(cache_dtype="turboquant_4bit_nc")
     monkeypatch.setattr(attn_adapter, "get_current_vllm_config_or_none", lambda: tq_cfg)
     monkeypatch.setattr(attn_adapter, "get_current_vllm_config", lambda: tq_cfg)
-    # TPU v7x, H_kv=4, D=128 -> packed D=64 + 2 bf16 scale bytes -> align_to(66, 32)=96.
-    literal_tq_shape = (4, 8, 24, 4, 128)
+    # TPU v7x, H_kv=4, D=128, unified K4V4: K(64B)+V(64B)+scales(4B)=132B -> align 160B.
+    literal_k4v4_shape = (4, 4, 40, 4, 128)
     expected = attn_adapter.PallasBatchedRPAAttentionBackend.get_kv_cache_shape(
         4, 128, 4, 128, "turboquant_4bit_nc"
     )
     got_u8 = attn_adapter.PallasBatchedRPAAttentionBackend.get_kv_cache_shape(
         4, 128, 4, 128, torch.uint8
     )
-    assert expected == literal_tq_shape
-    assert got_u8 == literal_tq_shape
+    assert expected == literal_k4v4_shape
+    assert got_u8 == literal_k4v4_shape
     assert (
         attn_adapter.PallasBatchedRPAAttentionBackend.get_kv_cache_page_size_bytes(
             128, 4, 128, "turboquant_4bit_nc"
         )
-        == 8 * 24 * 4 * 128
+        == 4 * 40 * 4 * 128
     )
+    assert attn_adapter.PallasBatchedRPAAttentionBackend.get_kv_cache_shape(
+        4, 128, 4, 256, "turboquant_4bit_nc"
+    ) == (4, 4, 72, 4, 128)
+
+    # Unified K4V3: K(64B)+V(48B)+scales(4B)=116B -> align 128B (2.0x FP8).
+    tq3_cfg = _fake_gqa_vllm_config(cache_dtype="turboquant_3bit_nc")
+    monkeypatch.setattr(
+        attn_adapter, "get_current_vllm_config_or_none", lambda: tq3_cfg
+    )
+    monkeypatch.setattr(attn_adapter, "get_current_vllm_config", lambda: tq3_cfg)
+    literal_k4v3_shape = (4, 4, 32, 4, 128)
+    assert (
+        attn_adapter.PallasBatchedRPAAttentionBackend.get_kv_cache_shape(
+            4, 128, 4, 128, "turboquant_3bit_nc"
+        )
+        == literal_k4v3_shape
+    )
+    assert (
+        attn_adapter.PallasBatchedRPAAttentionBackend.get_kv_cache_shape(
+            4, 128, 4, 128, torch.uint8
+        )
+        == literal_k4v3_shape
+    )
+    assert attn_adapter.PallasBatchedRPAAttentionBackend.get_kv_cache_shape(
+        4, 128, 4, 256, "turboquant_3bit_nc"
+    ) == (4, 4, 64, 4, 128)
 
     fp8_cfg = _fake_gqa_vllm_config(cache_dtype="fp8")
     monkeypatch.setattr(
@@ -200,18 +250,21 @@ def test_batched_rpa_kv_cache_shape_uint8_guard(monkeypatch) -> None:
 
 @pytest.mark.tpu_test
 @pytest.mark.parametrize(
-    ("num_q_heads", "num_kv_heads", "head_dim"),
+    ("num_q_heads", "num_kv_heads", "head_dim", "packed_k4v3"),
     [
-        (32, 4, 128),  # Qwen3-30B shape
-        (4, 1, 256),  # D=256 shape
+        (32, 4, 128, False),  # Qwen3-30B Unified K4V4
+        (32, 4, 128, True),  # Qwen3-30B Unified K4V3
+        (4, 1, 256, False),  # D=256 Unified K4V4
+        (4, 1, 256, True),  # D=256 Unified K4V3
     ],
 )
 def test_batched_rpa_turboquant_prefill_then_decode(
     num_q_heads: int,
     num_kv_heads: int,
     head_dim: int,
+    packed_k4v3: bool,
 ) -> None:
-    """Prefill then decode with Hadamard + native FP4 matches exact dequant ref."""
+    """Prefill then decode with unified K4V4/K4V3 matches exact dequant ref."""
     page_size, prefill_len, num_seqs, pages_per_seq = 256, 300, 2, 4
     total_pages = num_seqs * pages_per_seq
     sm_scale = 1.0 / math.sqrt(head_dim)
@@ -237,19 +290,28 @@ def test_batched_rpa_turboquant_prefill_then_decode(
         total_num_pages=total_pages,
         page_size=page_size,
         actual_num_kv_heads=num_kv_heads,
-        actual_head_dim=head_dim // 2,
+        actual_head_dim=head_dim,
         kv_dtype=jnp.uint8,
         kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
         use_per_token_scale=True,
         scale_dtype=jnp.dtype(jnp.bfloat16),
+        packed_k4v3=packed_k4v3,
+        packed_k4v4=not packed_k4v3,
     )
-    kv_cache = jnp.zeros(kv_cache_shape, dtype=jnp.uint8)
+    kv_cache = jnp.full(kv_cache_shape, 0xFF, dtype=jnp.uint8)
     page_indices = jnp.arange(total_pages, dtype=jnp.int32)
 
     def _run_step(q_arr, k_arr, v_arr, cache, kv_lens, cu_q_lens, dist):
         q_j = jnp.asarray(q_arr, dtype=jnp.bfloat16)
         k_u8, k_sc = tq.quantize_fp4_hadamard_per_token(jnp.asarray(k_arr), h_bf16)
-        v_u8, v_sc = tq.quantize_fp4_hadamard_per_token(jnp.asarray(v_arr), h_bf16)
+        if packed_k4v3:
+            v_u8, v_sc = tq.quantize_v_3bit_hadamard_per_token(
+                jnp.asarray(v_arr), h_bf16
+            )
+            v_dq = tq.dequant_v_3bit_hadamard_per_token_ref(v_u8, v_sc, h_bf16)
+        else:
+            v_u8, v_sc = tq.quantize_fp4_hadamard_per_token(jnp.asarray(v_arr), h_bf16)
+            v_dq = tq.dequant_fp4_hadamard_per_token_ref(v_u8, v_sc, h_bf16)
         q_rot = tq.rotate(q_j, h_bf16).astype(jnp.bfloat16)
         out_rot, new_cache = rpa_batched.ragged_paged_attention(
             q_rot,
@@ -263,6 +325,8 @@ def test_batched_rpa_turboquant_prefill_then_decode(
             sm_scale=sm_scale,
             use_per_token_scale=True,
             per_token_scale_dtype=jnp.dtype(jnp.bfloat16),
+            packed_k4v3=packed_k4v3,
+            packed_k4v4=not packed_k4v3,
             dynamic_k_scale=k_sc,
             dynamic_v_scale=v_sc,
             kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
@@ -271,7 +335,6 @@ def test_batched_rpa_turboquant_prefill_then_decode(
             tq.rotate(out_rot.astype(jnp.bfloat16), h_bf16).astype(jnp.float32)
         )
         k_dq = tq.dequant_fp4_hadamard_per_token_ref(k_u8, k_sc, h_bf16)
-        v_dq = tq.dequant_fp4_hadamard_per_token_ref(v_u8, v_sc, h_bf16)
         return out, new_cache, q_j, k_dq, v_dq
 
     out_pre, kv_cache, q_pre_j, k_pre_dq, v_pre_dq = _run_step(
@@ -333,7 +396,8 @@ def test_batched_rpa_turboquant_prefill_then_decode(
 
 
 @pytest.mark.tpu_test
-def test_pallas_rpa_kernel_batched_turboquant_wiring() -> None:
+@pytest.mark.parametrize("preset", ["turboquant_4bit_nc", "turboquant_3bit_nc"])
+def test_pallas_rpa_kernel_batched_turboquant_wiring(preset: str) -> None:
     """Exercise `_pallas_rpa_kernel_batched(..., turboquant_preset=...)` wiring."""
     from jax.sharding import Mesh
 
@@ -351,9 +415,9 @@ def test_pallas_rpa_kernel_batched_turboquant_wiring() -> None:
         rng.standard_normal((seq_len, num_kv_heads, head_dim)), dtype=jnp.bfloat16
     )
     kv_shape = attn_adapter.PallasBatchedRPAAttentionBackend.get_kv_cache_shape(
-        total_pages, page_size, num_kv_heads, head_dim, "turboquant_4bit_nc"
+        total_pages, page_size, num_kv_heads, head_dim, preset
     )
-    kv_cache = jnp.zeros(kv_shape, dtype=jnp.uint8)
+    kv_cache = jnp.full(kv_shape, 0xFF, dtype=jnp.uint8)
     mesh = Mesh(np.asarray(jax.devices()[:1]).reshape(1, 1), ("data", "model"))
     _, out = attn_adapter._pallas_rpa_kernel_batched(
         kv_cache,
@@ -373,19 +437,32 @@ def test_pallas_rpa_kernel_batched_turboquant_wiring() -> None:
         sm_scale=sm_scale,
         skip_kv_update=False,
         kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
-        turboquant_preset="turboquant_4bit_nc",
+        turboquant_preset=preset,
     )
     h_bf16 = jnp.asarray(tq.hadamard_matrix(head_dim), dtype=jnp.bfloat16)
     k_u8, k_sc = tq.quantize_fp4_hadamard_per_token(k, h_bf16)
-    v_u8, v_sc = tq.quantize_fp4_hadamard_per_token(v, h_bf16)
     k_dq = tq.dequant_fp4_hadamard_per_token_ref(k_u8, k_sc, h_bf16)
-    v_dq = tq.dequant_fp4_hadamard_per_token_ref(v_u8, v_sc, h_bf16)
+    if preset == "turboquant_3bit_nc":
+        v_u8, v_sc = tq.quantize_v_3bit_hadamard_per_token(v, h_bf16)
+        v_dq = tq.dequant_v_3bit_hadamard_per_token_ref(v_u8, v_sc, h_bf16)
+    else:
+        v_u8, v_sc = tq.quantize_fp4_hadamard_per_token(v, h_bf16)
+        v_dq = tq.dequant_fp4_hadamard_per_token_ref(v_u8, v_sc, h_bf16)
     ref = np.asarray(_causal_gqa_ref(q, k_dq, v_dq, 0, sm_scale))
     cos, rel_l2 = _cosine_and_rel_l2(np.asarray(out), ref)
     assert cos > 0.999 and rel_l2 < 0.04, f"cos={cos:.6f}, rel_l2={rel_l2:.6f}"
 
 
-def test_pallas_rpa_kernel_impl_4d_shared_pool_turboquant(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("preset", "expected_words_per_tok"),
+    [
+        ("turboquant_4bit_nc", 160),
+        ("turboquant_3bit_nc", 128),
+    ],
+)
+def test_pallas_rpa_kernel_impl_4d_shared_pool_turboquant(
+    monkeypatch, preset: str, expected_words_per_tok: int
+) -> None:
     """4-D shared SEQ_ALONG_LANE pool (non-hybrid HMA) re-views cleanly for TQ."""
     from jax.experimental.pallas import tpu as pltpu
     from jax.sharding import Mesh
@@ -396,15 +473,22 @@ def test_pallas_rpa_kernel_impl_4d_shared_pool_turboquant(monkeypatch) -> None:
         attn_adapter, "get_chip_version", lambda: pltpu.ChipVersion.TPU_7X
     )
     num_blocks, page_size, head_dim = 4, 128, 128
-    # SWA Hkv=4 (98,304 B/page) and Full Hkv=2 (49,152 B/page) share a 4-D pool.
-    pool_shape = (num_blocks, 192, 4, page_size)
+    # SWA Hkv=4 and Full Hkv=2 share a 4-D pool sized for the Hkv=4 layer.
+    pool_shape = (num_blocks, expected_words_per_tok, 4, page_size)
     mesh = Mesh(np.asarray(jax.devices()[:1]).reshape(1, 1), ("data", "model"))
     for num_kv_heads in (4, 2):
         expected_native = attn_adapter._per_token_fp4_kv_cache_shape(
-            1, page_size, num_kv_heads, head_dim
+            1, page_size, num_kv_heads, head_dim, preset=preset
+        )
+        assert expected_native == (
+            1,
+            num_kv_heads,
+            expected_words_per_tok // 4,
+            4,
+            page_size,
         )
         pages_per_pool = int(np.prod(pool_shape[1:])) // int(np.prod(expected_native))
-        assert pages_per_pool >= 1
+        assert pages_per_pool == (4 // num_kv_heads)
         seen: list[tuple[int, ...]] = []
 
         def _fake_rpa(q, k, v, kv_cache, *args, _seen=seen, **kwargs):
@@ -434,8 +518,60 @@ def test_pallas_rpa_kernel_impl_4d_shared_pool_turboquant(monkeypatch) -> None:
             rpa_func=_fake_rpa,
             shard=False,
             kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
-            turboquant_preset="turboquant_4bit_nc",
+            turboquant_preset=preset,
         )
         assert seen == [(num_blocks * pages_per_pool, *expected_native[1:])]
         assert tuple(new_pool.shape) == pool_shape
         assert tuple(out.shape) == tuple(q.shape)
+
+
+def test_validate_inputs_packed_k4v4_k4v3_errors() -> None:
+    """validate_inputs rejects mutually exclusive flags and unaligned head_dims."""
+    base_serve = dict(
+        num_seqs=1,
+        page_size=128,
+        total_q_tokens=4,
+        num_page_indices=1,
+        dtype_q=jnp.bfloat16,
+        dtype_kv=jnp.uint8,
+        dtype_out=jnp.bfloat16,
+        per_token_scale=True,
+        per_token_scale_dtype=jnp.dtype(jnp.bfloat16),
+        kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+    )
+    kv_lens = jnp.array([4], dtype=jnp.int32)
+    page_indices = jnp.array([0], dtype=jnp.int32)
+    cu_q_lens = jnp.array([0, 4], dtype=jnp.int32)
+    distribution = jnp.array([0, 0, 1], dtype=jnp.int32)
+
+    def _run_validate(head_dim: int, *, packed_k4v3: bool, packed_k4v4: bool) -> None:
+        serve = configs.ServingConfigs(
+            **base_serve, packed_k4v3=packed_k4v3, packed_k4v4=packed_k4v4
+        )
+        model = configs.ModelConfigs(
+            num_q_heads=4, num_kv_heads=2, head_dim=head_dim, mask_value=-1e30
+        )
+        cfg = configs.RpaConfigs(
+            block=configs.BlockSizes(bq_sz=128, bq_c_sz=128, bkv_sz=128, batch_size=1),
+            model=model,
+            serve=serve,
+            mode=configs.RpaCase.MIXED,
+            vmem_limit_bytes=32 * 1024 * 1024,
+        )
+        q = jnp.zeros((4, 4, head_dim), dtype=jnp.bfloat16)
+        k = jnp.zeros((4, 2, head_dim // 2), dtype=jnp.uint8)
+        v_dim = (3 * head_dim) // 8 if packed_k4v3 else head_dim // 2
+        v = jnp.zeros((4, 2, v_dim), dtype=jnp.uint8)
+        kv_cache = jnp.zeros((1, 2, 32, 4, 128), dtype=jnp.uint8)
+        cfg.validate_inputs(
+            q, k, v, kv_cache, kv_lens, page_indices, cu_q_lens, distribution
+        )
+
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        _run_validate(128, packed_k4v3=True, packed_k4v4=True)
+
+    with pytest.raises(ValueError, match="head_dim % 128 == 0"):
+        _run_validate(64, packed_k4v3=True, packed_k4v4=False)
+
+    with pytest.raises(ValueError, match="head_dim % 64 == 0"):
+        _run_validate(32, packed_k4v3=False, packed_k4v4=True)

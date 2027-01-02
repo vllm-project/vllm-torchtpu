@@ -166,6 +166,8 @@ class ServingConfigs:
     dtype_out: jnp.dtype
     per_token_scale: bool | None = None
     per_token_scale_dtype: jnp.dtype | None = None
+    packed_k4v3: bool = False
+    packed_k4v4: bool = False
     scale_q: int | None = None
     scale_k: int | None = None
     scale_v: int | None = None
@@ -368,6 +370,16 @@ class RpaConfigs:
             return utils.align_to(self.model.head_dim, num_sublanes * kv_packing)
         return utils.align_to(self.model.head_dim, num_lanes)
 
+    @property
+    def is_unified_packed_fp4(self) -> bool:
+        return self.serve.packed_k4v3 or self.serve.packed_k4v4
+
+    @property
+    def kv_head_slots(self) -> int:
+        if self.is_unified_packed_fp4:
+            return self.model.num_kv_heads
+        return self.model.num_kv_heads * 2
+
     # Head dimension used for storing kv in VMEM, includes scale factors if
     # per_token_scale is enabled.
     @property
@@ -377,13 +389,24 @@ class RpaConfigs:
         kv_packing = utils.get_dtype_packing(self.serve.dtype_kv)
 
         if self.serve.kv_layout == KVLayout.SEQ_ALONG_LANE:
-            total_head_dim = self.model.head_dim
-            if self.serve.dtype_kv == jnp.uint8:
-                total_head_dim = total_head_dim // 2
-            # If per-token scale is enabled, we need to add num_scale_channels to the
-            # head dimension to account for the scale factor. Note that if per-token
-            # scale is not enabled, self.serve.scale_channels is 0.
-            total_head_dim += self.serve.scale_channels
+            if self.serve.packed_k4v3:
+                # One unified slot per KV head: K (D//2 bytes, 4-bit) + V (3*D//8
+                # bytes, 2-bit + 1-bit planes) + k_scale + v_scale.
+                total_head_dim = (
+                    self.model.head_dim // 2
+                    + (3 * self.model.head_dim) // 8
+                    + 2 * self.serve.scale_channels
+                )
+            elif self.serve.packed_k4v4:
+                # One unified slot per KV head: K (D//2 bytes, 4-bit) + V (D//2
+                # bytes, 4-bit) + k_scale + v_scale (2 * scale_channels bytes).
+                total_head_dim = self.model.head_dim + 2 * self.serve.scale_channels
+            else:
+                total_head_dim = self.model.head_dim
+                if self.serve.dtype_kv == jnp.uint8:
+                    total_head_dim = total_head_dim // 2
+                # Add num_scale_channels for per-token scale (0 when disabled).
+                total_head_dim += self.serve.scale_channels
 
             return utils.align_to(total_head_dim, num_sublanes * kv_packing)
 
@@ -392,7 +415,7 @@ class RpaConfigs:
     @property
     def aligned_num_kv_heads_x2(self) -> int:
         if self.serve.kv_layout == KVLayout.SEQ_ALONG_LANE:
-            return self.model.num_kv_heads * 2
+            return self.kv_head_slots
         packing_kv = self.serve.packing_kv
         return utils.align_to(self.model.num_kv_heads * 2, packing_kv)
 
@@ -404,7 +427,7 @@ class RpaConfigs:
     @property
     def kv_hbm_stride(self) -> int:
         if self.serve.kv_layout == KVLayout.SEQ_ALONG_LANE:
-            return self.model.num_kv_heads * 2
+            return self.kv_head_slots
         kv_packing = utils.get_dtype_packing(self.serve.dtype_kv)
         return utils.align_to(self.model.num_kv_heads * 2, kv_packing) // kv_packing
 
@@ -415,7 +438,7 @@ class RpaConfigs:
     @property
     def kv_bytes_per_token(self) -> int:
         if self.serve.kv_layout == KVLayout.SEQ_ALONG_LANE:
-            num_elements = self.model.num_kv_heads * 2 * self.aligned_kv_head_dim
+            num_elements = self.kv_head_slots * self.aligned_kv_head_dim
         else:
             num_elements = self.aligned_num_kv_heads_x2 * self.aligned_kv_head_dim
         # Calculate byte size using bits to account for subbyte dtypes like fp4.
@@ -488,7 +511,7 @@ class RpaConfigs:
         if self.serve.kv_layout == KVLayout.SEQ_ALONG_LANE:
             return (
                 self.block.batch_size,
-                self.model.num_kv_heads * 2,
+                self.kv_head_slots,
                 self.aligned_kv_head_dim // self.serve.packing_kv,
                 self.serve.packing_kv,
                 self.kv_vmem_lanes,
@@ -570,24 +593,69 @@ class RpaConfigs:
             raise ValueError(
                 f"Expected 3D array for {q.shape=}, {k.shape=}, {v.shape=}"
             )
-        if k.shape != v.shape:
+        asymmetric_v = self.serve.packed_k4v3
+        if not asymmetric_v and k.shape != v.shape:
             raise ValueError(f"Expected {k.shape=} to be equal to {v.shape=}")
+        if asymmetric_v and k.shape[:2] != v.shape[:2]:
+            raise ValueError(f"Expected {k.shape[:2]=} to be equal to {v.shape[:2]=}")
         if not (q.shape[0] == k.shape[0] == v.shape[0]):
             raise ValueError(
                 "Expected number of sequences in Q, K, and V to be the same, but got"
                 f" {q.shape[0]=}, {k.shape[0]=}, and {v.shape[0]=}"
             )
-        expected_kv_head_dim = q.shape[2]
-        if self.serve.dtype_kv == jnp.uint8:
-            expected_kv_head_dim = q.shape[2] // 2
+        if self.serve.packed_k4v3 and self.serve.packed_k4v4:
+            raise ValueError("packed_k4v3 and packed_k4v4 are mutually exclusive.")
+        if self.serve.packed_k4v4:
+            if (
+                self.serve.kv_layout != KVLayout.SEQ_ALONG_LANE
+                or not self.serve.per_token_scale
+                or self.serve.per_token_scale_dtype != jnp.dtype(jnp.bfloat16)
+                or self.serve.dtype_kv != jnp.uint8
+                or q.shape[2] % 64 != 0
+            ):
+                raise ValueError(
+                    "packed_k4v4 requires kv_layout=SEQ_ALONG_LANE, "
+                    "per_token_scale=True, per_token_scale_dtype=bfloat16, "
+                    "dtype_kv=uint8, and head_dim % 64 == 0."
+                )
+            if not (k.shape[2] == v.shape[2] == q.shape[2] // 2):
+                raise ValueError(
+                    f"packed_k4v4 expects k.shape[2]==v.shape[2]=={q.shape[2] // 2}, "
+                    f"got {k.shape[2]=}, {v.shape[2]=}"
+                )
+        elif self.serve.packed_k4v3:
+            if (
+                self.serve.kv_layout != KVLayout.SEQ_ALONG_LANE
+                or not self.serve.per_token_scale
+                or self.serve.per_token_scale_dtype != jnp.dtype(jnp.bfloat16)
+                or self.serve.dtype_kv != jnp.uint8
+                or q.shape[2] % 128 != 0
+            ):
+                raise ValueError(
+                    "packed_k4v3 requires kv_layout=SEQ_ALONG_LANE, "
+                    "per_token_scale=True, per_token_scale_dtype=bfloat16, "
+                    "dtype_kv=uint8, and head_dim % 128 == 0."
+                )
+            if not (
+                k.shape[2] == q.shape[2] // 2 and v.shape[2] == (3 * q.shape[2]) // 8
+            ):
+                raise ValueError(
+                    f"packed_k4v3 expects k.shape[2]=={q.shape[2] // 2} and "
+                    f"v.shape[2]=={(3 * q.shape[2]) // 8}, got {k.shape[2]=}, "
+                    f"{v.shape[2]=}"
+                )
+        else:
+            expected_kv_head_dim = q.shape[2]
+            if self.serve.dtype_kv == jnp.uint8:
+                expected_kv_head_dim = q.shape[2] // 2
 
-        if not (k.shape[2] == v.shape[2] == expected_kv_head_dim):
-            raise ValueError(
-                "Expected number of head dimensions in K and V to be"
-                f" {expected_kv_head_dim} (matching Q shape {q.shape[2]} with"
-                f" packing for {self.serve.dtype_kv}), but got {k.shape[2]=} and"
-                f" {v.shape[2]=}"
-            )
+            if not (k.shape[2] == v.shape[2] == expected_kv_head_dim):
+                raise ValueError(
+                    "Expected number of head dimensions in K and V to be"
+                    f" {expected_kv_head_dim} (matching Q shape {q.shape[2]} with"
+                    f" packing for {self.serve.dtype_kv}), but got {k.shape[2]=} and"
+                    f" {v.shape[2]=}"
+                )
 
         if self.serve.kv_layout == KVLayout.SEQ_ALONG_LANE:
             if self.serve.page_size % 128 != 0:
@@ -597,7 +665,7 @@ class RpaConfigs:
                 )
             expected_kv_cache_shape = (
                 kv_cache.shape[0],
-                self.model.num_kv_heads * 2,
+                self.kv_head_slots,
                 self.aligned_kv_head_dim // self.serve.packing_kv,
                 self.serve.packing_kv,
                 self.serve.page_size,

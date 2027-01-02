@@ -33,6 +33,39 @@ from vllm_torchtpu.kernels.experimental.batched_rpa import (
 )
 
 
+def _unpack_v_k4v3(v_u32: jax.Array, head_dim: int) -> jax.Array:
+    """Unpacks 2+1 bit-plane 3-bit V (`3*D//32` u32 rows) into `float4_e2m1fn`.
+
+    Duplicates the 1-bit plane (`p1_words = D // 32`) to match `p0_words = D // 16`
+    so every bitwise op executes on full 8-sublane TPU VREGs using a single
+    vector shift instead of four half-VREG shifts and two concatenations.
+    """
+    p0_words = head_dim // 16
+    p1_words = head_dim // 32
+    v_p0 = v_u32[:p0_words]
+    v_p1 = v_u32[p0_words:]
+    v_p1_dup = jnp.concatenate([v_p1, v_p1], axis=0)
+    shift_02 = jnp.concatenate(
+        [
+            jnp.zeros((p1_words, 1), dtype=jnp.uint32),
+            jnp.full((p1_words, 1), 2, dtype=jnp.uint32),
+        ],
+        axis=0,
+    )
+    t = v_p1_dup >> shift_02
+    m0_lo = t & jnp.uint32(0x11111111)
+    m0_hi_b1 = t & jnp.uint32(0x22222222)
+    hi2_lo = (v_p0 & jnp.uint32(0x33333333)) << jnp.uint32(2)
+    hi2_hi = v_p0 & jnp.uint32(0xCCCCCCCC)
+    lsb_lo = jnp.uint32(0x11111111) ^ (v_p0 & m0_lo)
+    lsb_hi = jnp.uint32(0x11111111) ^ (
+        ((v_p0 >> jnp.uint32(1)) & m0_hi_b1) >> jnp.uint32(1)
+    )
+    v_lo = hi2_lo | (m0_lo << jnp.uint32(1)) | lsb_lo
+    v_hi = hi2_hi | m0_hi_b1 | lsb_hi
+    return pltpu.bitcast(jnp.concatenate([v_lo, v_hi], axis=0), jnp.float4_e2m1fn)
+
+
 def strided_load_bkv(
     kv_in_vref: jax.Ref,
     b_idx: int,
@@ -555,58 +588,128 @@ def rpa_body(
     # We use strided_load to avoid the expensive transpose.
     k_b = []
     v_b = []
+    k_scale_b = []
+    v_scale_b = []
 
     if cfgs.serve.kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
         pack_dim = cfgs.aligned_kv_head_dim // cfgs.serve.packing_kv
-        token = (
-            lax.broadcasted_iota(jnp.int32, (pack_dim, cfgs.bkv_sz), 1)
-            if cfgs.serve.mask_invalid_v
-            else None
-        )
-        for b_idx in range(cfgs.batch_size):
-            valid = (
-                _compute_valid_kv_mask(token, b_idx, stitch_meta, step_meta)
-                if token is not None
+        if cfgs.is_unified_packed_fp4:
+            # Unified FP4 slot per KV head:
+            #   rows 0..k_words-1: K (4-bit float4_e2m1fn, 8 dims / u32)
+            #   rows k_words..k_words+v_words-1: V (4-bit or 3-bit 2+1 bit-plane)
+            #   row k_words+v_words: [k_scale (bf16 lo16), v_scale (bf16 hi16)]
+            k_words = cfgs.model.head_dim // 8
+            if cfgs.serve.packed_k4v3:
+                v_words = (3 * cfgs.model.head_dim) // 32
+            else:
+                v_words = cfgs.model.head_dim // 8
+            sc_vreg_start = pack_dim - 8
+            sc_row_in_vreg = (k_words + v_words) - sc_vreg_start
+            # float4_e2m1fn has no NaN/Inf (and 3-bit SWAR emits finite fp4),
+            # and invalid QK logits are overwritten via jnp.where(mask_b, ...).
+            # Only v_scale (bf16) needs invalid-token zeroing before PV, so mask
+            # the stacked (num_kv_heads, bkv_sz) v_scale tensor once per batch item
+            # instead of masking an 8-sublane u32 VREG per KV head.
+            token_sc = (
+                lax.broadcasted_iota(
+                    jnp.int32, (cfgs.model.num_kv_heads, cfgs.bkv_sz), 1
+                )
+                if cfgs.serve.mask_invalid_v
                 else None
             )
-            ks = []
-            vs = []
-            for kv_head in range(cfgs.model.num_kv_heads):
-                k_slice = kv_in_vref.at[b_idx, kv_head * 2].bitcast(jnp.uint32)
-                v_slice = kv_in_vref.at[b_idx, kv_head * 2 + 1].bitcast(jnp.uint32)
+            for b_idx in range(cfgs.batch_size):
+                valid_sc = (
+                    _compute_valid_kv_mask(token_sc, b_idx, stitch_meta, step_meta)
+                    if token_sc is not None
+                    else None
+                )
+                ks = []
+                vs = []
+                k_scs = []
+                v_scs = []
+                for kv_head in range(cfgs.model.num_kv_heads):
+                    kv_slice = kv_in_vref.at[b_idx, kv_head].bitcast(jnp.uint32)
+                    kv_head_ref = kv_slice.reshape((-1, cfgs.kv_vmem_lanes))
+                    kv_u32 = utils.strided_load(kv_head_ref, 0, pack_dim, 1)[
+                        :, : cfgs.bkv_sz
+                    ]
+                    k_u32 = kv_u32[:k_words]
+                    v_u32 = kv_u32[k_words : k_words + v_words]
+                    sc_u32 = kv_u32[sc_vreg_start:pack_dim]
 
-                target_shape = (-1, cfgs.kv_vmem_lanes)
-                k_head_ref = k_slice.reshape(target_shape)
-                v_head_ref = v_slice.reshape(target_shape)
-
-                # Load as uint32 to avoid dtype conversion during strided load
-                k_head_u32 = utils.strided_load(k_head_ref, 0, pack_dim, 1)
-                v_head_u32 = utils.strided_load(v_head_ref, 0, pack_dim, 1)
-                if valid is not None:
-                    # HND packs channels of one token together. Mask the words
-                    # before unpacking, including any co-located V scale channels.
-                    v_head_u32 = jnp.where(
-                        valid,
-                        v_head_u32[:, : cfgs.bkv_sz],
-                        jnp.zeros_like(v_head_u32[:, : cfgs.bkv_sz]),
+                    k_head = pltpu.bitcast(k_u32, jnp.float4_e2m1fn)
+                    if cfgs.serve.packed_k4v3:
+                        v_head = _unpack_v_k4v3(v_u32, cfgs.model.head_dim)
+                    else:
+                        v_head = pltpu.bitcast(v_u32, jnp.float4_e2m1fn)
+                    sc_bf16 = pltpu.bitcast(sc_u32, jnp.bfloat16)
+                    k_sc = sc_bf16[2 * sc_row_in_vreg : 2 * sc_row_in_vreg + 1].astype(
+                        jnp.float32
                     )
-
-                if cfgs.serve.dtype_kv == jnp.uint8:
-                    fp4 = jnp.float4_e2m1fn
-                    k_head = pltpu.bitcast(k_head_u32, fp4)[:, : cfgs.bkv_sz]
-                    v_head = pltpu.bitcast(v_head_u32, fp4)[:, : cfgs.bkv_sz]
+                    v_sc = sc_bf16[2 * sc_row_in_vreg + 1 : 2 * sc_row_in_vreg + 2]
                     ks.append(k_head)
                     vs.append(v_head)
-                else:
-                    k_head_loaded = pltpu.bitcast(k_head_u32, cfgs.serve.dtype_kv)
-                    v_head_loaded = pltpu.bitcast(v_head_u32, cfgs.serve.dtype_kv)
-                    k_head = k_head_loaded[:, : cfgs.bkv_sz]
-                    v_head = v_head_loaded[:, : cfgs.bkv_sz]
-                    ks.append(k_head.reshape(cfgs.aligned_kv_head_dim, cfgs.bkv_sz))
-                    vs.append(v_head.reshape(cfgs.aligned_kv_head_dim, cfgs.bkv_sz))
+                    k_scs.append(k_sc)
+                    v_scs.append(v_sc)
+                k_b.append(jnp.stack(ks, axis=0))
+                v_b.append(jnp.stack(vs, axis=0))
+                k_scale_b.append(jnp.stack(k_scs, axis=0))
+                v_sc_stacked = jnp.concatenate(v_scs, axis=0)
+                if valid_sc is not None:
+                    v_sc_stacked = jnp.where(
+                        valid_sc, v_sc_stacked, jnp.zeros_like(v_sc_stacked)
+                    )
+                v_scale_b.append(v_sc_stacked)
+        else:
+            token = (
+                lax.broadcasted_iota(jnp.int32, (pack_dim, cfgs.bkv_sz), 1)
+                if cfgs.serve.mask_invalid_v
+                else None
+            )
+            for b_idx in range(cfgs.batch_size):
+                valid = (
+                    _compute_valid_kv_mask(token, b_idx, stitch_meta, step_meta)
+                    if token is not None
+                    else None
+                )
+                ks = []
+                vs = []
+                for kv_head in range(cfgs.model.num_kv_heads):
+                    k_slice = kv_in_vref.at[b_idx, kv_head * 2].bitcast(jnp.uint32)
+                    v_slice = kv_in_vref.at[b_idx, kv_head * 2 + 1].bitcast(jnp.uint32)
 
-            k_b.append(jnp.stack(ks, axis=0))
-            v_b.append(jnp.stack(vs, axis=0))
+                    target_shape = (-1, cfgs.kv_vmem_lanes)
+                    k_head_ref = k_slice.reshape(target_shape)
+                    v_head_ref = v_slice.reshape(target_shape)
+
+                    # Load as uint32 to avoid dtype conversion during strided load
+                    k_head_u32 = utils.strided_load(k_head_ref, 0, pack_dim, 1)
+                    v_head_u32 = utils.strided_load(v_head_ref, 0, pack_dim, 1)
+                    if valid is not None:
+                        # HND packs channels of one token together. Mask the words
+                        # before unpacking, including any co-located V scale channels.
+                        v_head_u32 = jnp.where(
+                            valid,
+                            v_head_u32[:, : cfgs.bkv_sz],
+                            jnp.zeros_like(v_head_u32[:, : cfgs.bkv_sz]),
+                        )
+
+                    if cfgs.serve.dtype_kv == jnp.uint8:
+                        fp4 = jnp.float4_e2m1fn
+                        k_head = pltpu.bitcast(k_head_u32, fp4)[:, : cfgs.bkv_sz]
+                        v_head = pltpu.bitcast(v_head_u32, fp4)[:, : cfgs.bkv_sz]
+                        ks.append(k_head)
+                        vs.append(v_head)
+                    else:
+                        k_head_loaded = pltpu.bitcast(k_head_u32, cfgs.serve.dtype_kv)
+                        v_head_loaded = pltpu.bitcast(v_head_u32, cfgs.serve.dtype_kv)
+                        k_head = k_head_loaded[:, : cfgs.bkv_sz]
+                        v_head = v_head_loaded[:, : cfgs.bkv_sz]
+                        ks.append(k_head.reshape(cfgs.aligned_kv_head_dim, cfgs.bkv_sz))
+                        vs.append(v_head.reshape(cfgs.aligned_kv_head_dim, cfgs.bkv_sz))
+
+                k_b.append(jnp.stack(ks, axis=0))
+                v_b.append(jnp.stack(vs, axis=0))
     else:
         token = None
         if cfgs.serve.mask_invalid_v:
@@ -645,7 +748,13 @@ def rpa_body(
     k = jnp.stack(k_b, axis=0)
     v = jnp.stack(v_b, axis=0)
 
-    k, v, k_scale, v_scale = get_scale_factors(k, v, cfgs=cfgs)
+    if cfgs.is_unified_packed_fp4:
+        k_scale = jnp.stack(k_scale_b, axis=0)
+        v_scale = jnp.stack(v_scale_b, axis=0).reshape(
+            cfgs.batch_size, cfgs.model.num_kv_heads, cfgs.bkv_sz
+        )
+    else:
+        k, v, k_scale, v_scale = get_scale_factors(k, v, cfgs=cfgs)
 
     # Step 3: Perform compute.
     m_val = m_scratch_ref[...]

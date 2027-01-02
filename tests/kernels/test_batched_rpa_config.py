@@ -91,6 +91,147 @@ def test_calculate_block_sizes_generation(
         assert prefill_blocks.bq_sz >= prefill_blocks.bq_c_sz >= expected_bq_c_min
 
 
+def test_unified_packed_block_sizes_v7x_only():
+    """Unified K4V4/K4V3 tile rules (8192 cap, pow2 snap, decode halving, K4V3
+    4096->8192 upgrade within 80% VMEM) apply on TPU v7x and leave other
+    generations on default block sizes."""
+    vmem_limit = 64 * 1024 * 1024
+
+    def _serve_cfg(*, packed_k4v3: bool, packed_k4v4: bool) -> configs.ServingConfigs:
+        return configs.ServingConfigs(
+            num_seqs=8,
+            page_size=256,
+            total_q_tokens=2048,
+            num_page_indices=64 * 8,
+            dtype_q=jnp.bfloat16,
+            dtype_kv=jnp.uint8,
+            dtype_out=jnp.bfloat16,
+            kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+            per_token_scale=True,
+            per_token_scale_dtype=jnp.bfloat16,
+            packed_k4v3=packed_k4v3,
+            packed_k4v4=packed_k4v4,
+        )
+
+    k4v4_serve = _serve_cfg(packed_k4v3=False, packed_k4v4=True)
+    k4v3_serve = _serve_cfg(packed_k4v3=True, packed_k4v4=False)
+    v7x_info = _create_mock_tpu_info(7, chip_version="v7x", mxu_column_size=256)
+    v6e_info = _create_mock_tpu_info(6, chip_version="v6e", mxu_column_size=256)
+
+    # 1) 8192 decode cap and prefill power-of-2 snap (1280 -> 1024) on v7x only.
+    small_model = configs.ModelConfigs(
+        num_q_heads=4, num_kv_heads=1, head_dim=128, mask_value=-1e9
+    )
+    with patch("jax.experimental.pallas.tpu.get_tpu_info", return_value=v7x_info):
+        v7_dec, v7_pre = wrapper.calculate_block_sizes(
+            small_model, k4v4_serve, vmem_limit
+        )
+    with patch("jax.experimental.pallas.tpu.get_tpu_info", return_value=v6e_info):
+        v6_dec, v6_pre = wrapper.calculate_block_sizes(
+            small_model, k4v4_serve, vmem_limit
+        )
+    assert (v7_dec.batch_size, v7_dec.bkv_sz) == (8, 8192)
+    assert (v7_pre.batch_size, v7_pre.bq_sz, v7_pre.bkv_sz) == (2, 1024, 1024)
+    assert (v6_dec.batch_size, v6_dec.bkv_sz) == (8, 4096)
+    assert (v6_pre.batch_size, v6_pre.bq_sz, v6_pre.bkv_sz) == (2, 1280, 1280)
+
+    # 2) Decode batch halving: (8, 2304) snaps to 2048 then halves to (4, 4096).
+    wide_model = configs.ModelConfigs(
+        num_q_heads=32, num_kv_heads=4, head_dim=128, mask_value=-1e9
+    )
+    with patch("jax.experimental.pallas.tpu.get_tpu_info", return_value=v7x_info):
+        v7_halved_dec, _ = wrapper.calculate_block_sizes(
+            wide_model, k4v4_serve, vmem_limit
+        )
+    with patch("jax.experimental.pallas.tpu.get_tpu_info", return_value=v6e_info):
+        v6_unhalved_dec, _ = wrapper.calculate_block_sizes(
+            wide_model, k4v4_serve, vmem_limit
+        )
+    assert (v7_halved_dec.batch_size, v7_halved_dec.bkv_sz) == (4, 4096)
+    assert (v6_unhalved_dec.batch_size, v6_unhalved_dec.bkv_sz) == (8, 2304)
+
+    # 3) K4V3 4096 -> 8192 decode upgrade when it fits within the 80% VMEM cap.
+    upgrade_model = configs.ModelConfigs(
+        num_q_heads=32, num_kv_heads=2, head_dim=128, mask_value=-1e9
+    )
+    with patch("jax.experimental.pallas.tpu.get_tpu_info", return_value=v7x_info):
+        k4v4_dec, _ = wrapper.calculate_block_sizes(
+            upgrade_model, k4v4_serve, vmem_limit, decode_query_size=8
+        )
+        k4v3_dec, _ = wrapper.calculate_block_sizes(
+            upgrade_model, k4v3_serve, vmem_limit, decode_query_size=8
+        )
+    assert (k4v4_dec.batch_size, k4v4_dec.bkv_sz) == (4, 4096)
+    assert (k4v3_dec.batch_size, k4v3_dec.bkv_sz) == (4, 8192)
+
+
+@pytest.mark.parametrize(
+    ("packed_k4v3", "packed_k4v4"),
+    [(False, True), (True, False)],
+    ids=["k4v4", "k4v3"],
+)
+def test_prepared_inputs_accepts_unified_packed_layouts(packed_k4v3, packed_k4v4):
+    """prepared_inputs shape validation forwards packed_k4v3/packed_k4v4."""
+    q = jnp.zeros((8, 4, 128), jnp.bfloat16)
+    k = jnp.zeros((8, 1, 64), jnp.uint8)
+    v = jnp.zeros((8, 1, 48 if packed_k4v3 else 64), jnp.uint8)
+    scale = jnp.ones((8, 1), jnp.bfloat16)
+    tpu_info = _create_mock_tpu_info(7, chip_version="v7x", mxu_column_size=256)
+    with patch("jax.experimental.pallas.tpu.get_tpu_info", return_value=tpu_info):
+        prepared = wrapper.prepare_inputs(
+            q,
+            k,
+            v,
+            q.dtype,
+            jnp.uint8,
+            scale,
+            scale,
+            kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+            page_size=128,
+            packed_k4v3=packed_k4v3,
+            packed_k4v4=packed_k4v4,
+        )
+        cache = jnp.zeros(
+            wrapper.get_kv_cache_shape(
+                1,
+                128,
+                1,
+                128,
+                jnp.uint8,
+                kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+                use_per_token_scale=True,
+                scale_dtype=jnp.dtype(jnp.bfloat16),
+                packed_k4v3=packed_k4v3,
+                packed_k4v4=packed_k4v4,
+            ),
+            jnp.uint8,
+        )
+        with (
+            patch.object(
+                wrapper,
+                "calculate_block_sizes",
+                side_effect=RuntimeError("passed_prepared_inputs_validation"),
+            ),
+            pytest.raises(RuntimeError, match="passed_prepared_inputs_validation"),
+        ):
+            wrapper.ragged_paged_attention(
+                q,
+                k,
+                v,
+                cache,
+                jnp.array([8], jnp.int32),
+                jnp.array([0], jnp.int32),
+                jnp.array([0, 8], jnp.int32),
+                jnp.array([0, 0, 1], jnp.int32),
+                use_per_token_scale=True,
+                per_token_scale_dtype=jnp.dtype(jnp.bfloat16),
+                kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+                packed_k4v3=packed_k4v3,
+                packed_k4v4=packed_k4v4,
+                prepared_inputs=prepared,
+            )
+
+
 @pytest.mark.parametrize("scale", ["dynamic_k_scale", "dynamic_v_scale"])
 def test_prepared_inputs_rejects_dynamic_scales(scale):
     """Dynamic KV scales are applied by prepare_inputs, not alongside it."""
