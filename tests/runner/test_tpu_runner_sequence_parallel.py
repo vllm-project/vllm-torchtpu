@@ -57,10 +57,14 @@ def admission(monkeypatch):
     _patch_sequence_parallel_moe_admission()
 
 
+@pytest.mark.parametrize("mrope", [False, True], ids=["1d", "mrope"])
 @pytest.mark.parametrize("rows,sliced", [(8, False), (511, False), (512, True)])
-def test_forward_model_records_the_form_of_each_step(sp_on, monkeypatch, rows, sliced):
+def test_forward_model_records_the_form_of_each_step(
+    sp_on, monkeypatch, rows, sliced, mrope
+):
     """The model runs with `is_active()` equal to the step's form, whatever
-    the previous step left behind."""
+    the previous step left behind. The form follows the token count, which is
+    the last dimension of MRoPE's (3, num_tokens) positions."""
     monkeypatch.setattr(sequence_parallel, "_ACTIVE", not sliced)
     seen = []
 
@@ -69,8 +73,9 @@ def test_forward_model_records_the_form_of_each_step(sp_on, monkeypatch, rows, s
         return torch.zeros(rows, 4)
 
     runner = SimpleNamespace(model=model, _megakernel=None, _token_lookback=None)
-    positions = torch.arange(rows)
-    out, aux = TPUModelRunner.forward_model(runner, positions, positions)
+    input_ids = torch.arange(rows)
+    positions = input_ids.expand(3, rows) if mrope else input_ids
+    out, aux = TPUModelRunner.forward_model(runner, input_ids, positions)
     assert seen == [sliced]
     assert out.shape == (rows, 4) and aux is None
 
