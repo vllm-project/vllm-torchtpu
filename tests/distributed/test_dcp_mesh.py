@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The DCP-side accessors and the full-world `(lane, DCP)` Pallas mesh.
+"""The DCP-side accessors and the `(lane, DCP)` Pallas mesh over the stage.
 
 The failure mode these guard is silent. A mesh built over the wrong group,
 or with its two axes transposed, still builds and still runs -- it just
@@ -29,7 +29,7 @@ import jax
 import pytest
 import torch
 
-from vllm_torchtpu.distributed import dcp, mesh_utils, pcp
+from vllm_torchtpu.distributed import dcp, mesh_utils, pcp, pipeline_stage
 
 # The real function, captured before any test patches it, so the fakes below
 # reject a call that its signature would reject.
@@ -138,6 +138,21 @@ def test_mesh_rejects_a_dcp_size_that_does_not_divide_the_world(monkeypatch):
     with pytest.raises(NotImplementedError, match="must divide"):
         dcp.get_or_create_dcp_mesh()
     native.assert_not_called()
+
+
+def test_rank_alignment_counts_positions_within_the_stage():
+    """Under a pipeline the DCP groups are runs of the stage's ranks, and a
+    worker's lane and DCP rank come from its position in the stage: stage 1
+    of PP2 x TP4 with DCP2 holds ranks (4, 5, 6, 7), so the worker at position
+    3 (rank 7) is DCP rank 1 of the group (6, 7)."""
+    stage = pipeline_stage.PipelineStage(1, 2, (4, 5, 6, 7), 3, object())
+
+    dcp._validate_dcp_rank_alignment(_FakeGroup([6, 7], rank_in_group=1), 2, stage)
+    with pytest.raises(
+        RuntimeError,
+        match=r"global rank 7 with dcp_size=2 expects ranks \(6, 7\) at position 1",
+    ):
+        dcp._validate_dcp_rank_alignment(_FakeGroup([2, 3], rank_in_group=1), 2, stage)
 
 
 def test_layout_describes_the_group_it_is_given(monkeypatch):

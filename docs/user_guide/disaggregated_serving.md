@@ -132,6 +132,8 @@ vllm serve Qwen/Qwen3.5-35B-A3B-FP8 \
   }'
 ```
 
+For a pipeline-parallel prefill engine (`--pipeline-parallel-size > 1`), set `TPU_RAIDEN_POOL_TAGS_PER_LAYER=1` and `TPU_RAIDEN_TRANSFER_PARALLELISM` equal to the prefill engine's worker count (`PP * TP`). If the decode engine runs `TP > 1`, also set `TPU_RAIDEN_DST_SHARDS` to its TP size: the prefill engine sends each decode TP worker its own KV heads, and a decode engine whose TP size differs from that value ignores the transfer and prefills the request itself. Set `VLLM_KV_CACHE_LAYOUT=HND` when the prefill stages hold several devices (`TP > 1`) or `TPU_RAIDEN_DST_SHARDS > 1`, so only a `pp{N}_prefill` engine paired with a `TP = 1` decode engine needs no HND. Set the same values on the decode engine: it rejects a source count that differs from its own, and its per-layer pool tags and KV layout must match the producer's.
+
 ### Step 3: Launch Decode Instance (`kv_consumer`)
 
 ```bash

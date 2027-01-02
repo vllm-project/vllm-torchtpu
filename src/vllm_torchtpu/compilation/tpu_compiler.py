@@ -296,6 +296,11 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/distributed/pcp.py",
     # Same reason: dcp.py owns the DCP kernels' mesh shape and device order.
     "vllm_torchtpu/distributed/dcp.py",
+    # The rank/device layouts and stage meshes those builders take
+    # (`get_cp_group_layout`, `get_stage_mesh`), and the pipeline stage's
+    # ranks, whose order becomes the mesh's device order.
+    "vllm_torchtpu/distributed/mesh_utils.py",
+    "vllm_torchtpu/distributed/pipeline_stage.py",
     "vllm_torchtpu/distributed/pallas_shapes.py",
     # Builds the hierrs_tc reduce-scatter op for the EP MoE combine.
     "vllm_torchtpu/distributed/hier_reduce_scatter.py",

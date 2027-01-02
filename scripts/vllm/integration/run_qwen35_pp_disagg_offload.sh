@@ -14,15 +14,21 @@
 # limitations under the License.
 #
 # PP P/D disaggregation with the Raiden host offload tier, in one job on one
-# v7x host: PP4/TP1 prefill and DP4/TP1 decode through
-# examples/disagg/launch_qwen35_p4d2_v2_baseline.sh, TPUMultiConnector with
-# TPURaidenConnector and TPURaidenOffloadingConnector on both engines, toy
-# proxy in front. Speculative decoding and async scheduling are off: pipeline
-# parallelism refuses both.
+# v7x host, through examples/disagg/launch_qwen35_p4d2_v2_baseline.sh:
+# TPUMultiConnector with TPURaidenConnector and TPURaidenOffloadingConnector on
+# both engines, toy proxy in front. Speculative decoding and async scheduling
+# are off: pipeline parallelism refuses both. Each leg brings up a P/D pair of
+# its own, one after the other:
+#   * pp4: PP4/TP1 prefill and DP4/TP1 decode;
+#   * pp2tp2: PP2 x TP2 prefill and DP2 x TP2 decode. A stage is two devices
+#     of tensor parallelism, so both engines run the HND KV layout and tell
+#     the producer the decode engine's TP shards (TPU_RAIDEN_DST_SHARDS).
+# PP_DISAGG_LEGS picks the legs, in order (default "pp4 pp2tp2"). Each leg
+# writes its logs under ${RUN_DIR:-${RUN_ROOT}}/<leg>.
 #
-# Gates, all functional:
+# Gates of every leg, all functional:
 #   * every engine log carries the Raiden store line, and the prefill engine
-#     admits the pp4 producer topology;
+#     admits the leg's producer topology (pp4_prefill, pp2tp2_prefill);
 #   * disagg: the known-answer prefix-cache smokes through the proxy, so a
 #     stage that transfers the wrong layers fails on the first tokens;
 #   * offload: smoke_block_major_offload.py through the proxy, gated on the
@@ -40,11 +46,24 @@ fail() {
   exit 1
 }
 
+# Each leg runs in a process of its own, whose exit tears its pair down; a
+# failed leg does not stop the legs after it.
+if [[ -z "${PP_DISAGG_LEG:-}" ]]; then
+  failed=()
+  for leg in ${PP_DISAGG_LEGS:-pp4 pp2tp2}; do
+    echo "===== leg ${leg} ====="
+    PP_DISAGG_LEG="${leg}" bash "${BASH_SOURCE[0]}" "$@" || failed+=("${leg}")
+  done
+  [[ "${#failed[@]}" -eq 0 ]] || fail "failed legs: ${failed[*]}"
+  echo "PP_DISAGG_OFFLOAD_OK"
+  exit 0
+fi
+
 # The launcher reads MODEL_PATH; the pipelines hand over MODEL.
 MODEL_PATH="${MODEL_PATH:-${MODEL:-Qwen/Qwen3.5-35B-A3B-FP8}}"
 SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-Qwen3.5-35B-A3B-FP8}"
 RUN_ROOT="${RUN_ROOT:-/tmp/qwen35_pp_disagg_offload_ci}"
-RUN_DIR="${RUN_DIR:-${RUN_ROOT}/run}"
+RUN_DIR="${RUN_DIR:-${RUN_ROOT}}/${PP_DISAGG_LEG}"
 P4D2_BIND_HOST="${P4D2_BIND_HOST:-127.0.0.1}"
 PREFILL_PORT="${PREFILL_PORT:-8400}"
 DECODE_PORT="${DECODE_PORT:-9400}"
@@ -57,14 +76,35 @@ export TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=1
 export ASYNC_SCHEDULING=0
 export PREFILL_SPECULATIVE_CONFIG=""
 export DECODE_SPECULATIVE_CONFIG=""
-export PREFILL_PP="${PREFILL_PP:-4}"
 # A pipeline producer registers each stage's own layers, so both peers pair
-# their pools by layer.
+# their pools by layer. Its transfer units are its workers, PP x TP, which is
+# the TPU_RAIDEN_TRANSFER_PARALLELISM=4 the launcher gives both engines.
 export TPU_RAIDEN_POOL_TAGS_PER_LAYER=1
-export PREFILL_TP=1
 export PREFILL_PCP=1
-export DECODE_TP="${DECODE_TP:-1}"
-export DECODE_DP="${DECODE_DP:-4}"
+case "${PP_DISAGG_LEG}" in
+  pp4)
+    export PREFILL_PP="${PREFILL_PP:-4}"
+    export PREFILL_TP=1
+    export DECODE_TP="${DECODE_TP:-1}"
+    export DECODE_DP="${DECODE_DP:-4}"
+    prefill_topology="pp${PREFILL_PP}_prefill"
+    ;;
+  pp2tp2)
+    export PREFILL_PP=2
+    export PREFILL_TP=2
+    export DECODE_TP=2
+    export DECODE_DP=2
+    # A tensor-parallel stage hands over its own KV head shard, which needs
+    # the HND layout on both engines, and routes it to the decode TP worker
+    # that holds it.
+    export VLLM_KV_CACHE_LAYOUT=HND
+    export TPU_RAIDEN_DST_SHARDS="${DECODE_TP}"
+    prefill_topology="pp${PREFILL_PP}tp${PREFILL_TP}_prefill"
+    ;;
+  *)
+    fail "unknown leg ${PP_DISAGG_LEG}; the legs are pp4 and pp2tp2"
+    ;;
+esac
 export PREFILL_BLOCK_SIZE="${PREFILL_BLOCK_SIZE:-1024}"
 export DECODE_BLOCK_SIZE="${DECODE_BLOCK_SIZE:-1536}"
 export ENABLE_PREFIX_CACHING=1
@@ -101,6 +141,17 @@ cleanup() {
     [[ "${pid}" =~ ^[0-9]+$ ]] || continue
     kill -KILL -- "-${pid}" 2>/dev/null || kill -KILL "${pid}" 2>/dev/null || true
   done
+  # The next leg's engines open the same devices: wait, up to a minute per
+  # process group, until every process of this pair has exited.
+  for pid_file in "${RUN_DIR}/proxy.pid" "${RUN_DIR}/prefill.pid" "${RUN_DIR}/decode.pid"; do
+    [[ -f "${pid_file}" ]] || continue
+    pid="$(cat "${pid_file}" 2>/dev/null || true)"
+    [[ "${pid}" =~ ^[0-9]+$ ]] || continue
+    for _ in $(seq 1 60); do
+      kill -0 -- "-${pid}" 2>/dev/null || break
+      sleep 1
+    done
+  done
 }
 trap cleanup EXIT
 
@@ -114,8 +165,8 @@ for role in prefill decode; do
   grep -m1 "KVCacheStore up" "${RUN_DIR}/logs/${role}.log" \
     || fail "no Raiden store came up on the ${role} engine"
 done
-grep -m1 "topology=pp${PREFILL_PP}_prefill" "${RUN_DIR}/logs/prefill.log" \
-  || fail "prefill did not admit the pp${PREFILL_PP} producer topology"
+grep -m1 "topology=${prefill_topology}" "${RUN_DIR}/logs/prefill.log" \
+  || fail "prefill did not admit the ${prefill_topology} producer topology"
 prefill_block="$(grep -oE "Using KV cache block size: [0-9]+" "${RUN_DIR}/logs/prefill.log" | head -1 | grep -oE "[0-9]+$")"
 [[ -n "${prefill_block}" ]] || fail "prefill did not log its KV cache block size"
 
@@ -135,7 +186,7 @@ smoke_lengths() {
 # Requests go through the proxy: the producer pins a request's blocks until
 # decode has pulled them. The counters and the reset address the prefill
 # engine.
-echo "===== offload: seed and restore on the prefill engine (PP${PREFILL_PP}) ====="
+echo "===== offload: seed and restore on the prefill engine (PP${PREFILL_PP} x TP${PREFILL_TP}) ====="
 python3 "${script_dir}/smoke_block_major_offload.py" \
   --base "http://${P4D2_BIND_HOST}:${PROXY_PORT}" \
   --metrics-base "http://${P4D2_BIND_HOST}:${PREFILL_PORT}" \
@@ -145,4 +196,4 @@ python3 "${script_dir}/smoke_block_major_offload.py" \
   2>&1 | tee "${RUN_DIR}/logs/offload_prefill.log"
 [[ "${PIPESTATUS[0]}" -eq 0 ]] || fail "offload smoke on the prefill engine failed"
 
-echo "PP_DISAGG_OFFLOAD_OK"
+echo "PP_DISAGG_OFFLOAD_LEG_OK: ${PP_DISAGG_LEG}"

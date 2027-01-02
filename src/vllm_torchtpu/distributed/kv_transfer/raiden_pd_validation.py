@@ -172,27 +172,29 @@ def raiden_qwen35_admission_topology(
             return f"tp{tp_size}dcp{dcp_size}_prefill"
         if not is_producer and pcp_size == 1 and tp_size > 1:
             return f"tp{tp_size}dcp{dcp_size}_decode"
-    if is_producer and pp_size > 1 and pcp_size > 1:
-        # PP x PCP prefill: every stage-local PCP rank is a source unit
-        # (TPU_RAIDEN_TRANSFER_PARALLELISM = PP * PCP) lowering its own
-        # tokens and GDN heads of its stage's layers.
-        # TODO: reachable once pp_validation admits context-parallel
-        # stages, i.e. once the pinned torch_tpu builds a stage group's meshes
-        # (google-pytorch/torch_tpu#4387, for a group made standalone).
+    if is_producer and pp_size > 1 and (pcp_size > 1 or tp_size > 1):
+        # PP x PCP or PP x TP prefill: every worker of a stage is a source
+        # unit (TPU_RAIDEN_TRANSFER_PARALLELISM = PP * stage size) lowering
+        # its own tokens and KV and GDN heads of its stage's layers.
+        # TODO: PP x PCP is reachable once pp_validation admits
+        # context-parallel stages.
         dcp_size = int(parallel_config.decode_context_parallel_size or 1)
         if (
             use_seq_on_lane
-            and tp_size == 1
+            and (tp_size == 1 or pcp_size == 1)
             and dp_size == 1
             and dcp_size == 1
             and pp_size in (2, 4, 8)
         ):
+            if tp_size > 1:
+                return f"pp{pp_size}tp{tp_size}_prefill"
             return f"pp{pp_size}pcp{pcp_size}_prefill"
         raise ValueError(
             "Raiden Qwen3.5 admission topology pp{2,4,8}pcp{N}_prefill "
-            "requires the seq-along-lane FA layout "
-            "(VLLM_KV_CACHE_LAYOUT=HND) and kv_producer with "
-            "tensor_parallel_size=1, data_parallel_size=1, "
+            "or pp{2,4,8}tp{N}_prefill requires the seq-along-lane FA "
+            "layout (VLLM_KV_CACHE_LAYOUT=HND) and kv_producer with "
+            "tensor_parallel_size=1 or prefill_context_parallel_size=1, "
+            "data_parallel_size=1, "
             "decode_context_parallel_size=1, pipeline_parallel_size in "
             f"(2, 4, 8); got prefill_context_parallel_size={pcp_size}, "
             f"tensor_parallel_size={tp_size}, "
@@ -224,15 +226,23 @@ def raiden_qwen35_admission_topology(
         )
     if tp_size == 1 and pcp_size == 1 and dp_size == 1 and pp_size in (2, 4, 8):
         return f"pp{pp_size}_decode"
-    if pcp_size != 1 or tp_size not in (1, 2, 4) or dp_size not in (2, 4, 8, 16):
+    if (
+        pp_size != 1
+        or pcp_size != 1
+        or tp_size not in (1, 2, 4)
+        or dp_size not in (2, 4, 8, 16)
+    ):
         raise ValueError(
-            "Raiden Qwen3.5 admission topology dp{N}_decode or "
-            "dp{N}tp{2,4}_decode requires kv_consumer with "
-            "prefill_context_parallel_size=1, tensor_parallel_size in "
-            "(1, 2, 4), data_parallel_size in (2, 4, 8, 16); got "
+            "Raiden Qwen3.5 admission topology pp{2,4,8}_decode, "
+            "dp{N}_decode, or dp{N}tp{2,4}_decode requires "
+            "kv_consumer with prefill_context_parallel_size=1 and either "
+            "pipeline_parallel_size=1, tensor_parallel_size in (1, 2, 4), "
+            "data_parallel_size in (2, 4, 8, 16); or "
+            "pipeline_parallel_size in (2, 4, 8) alone; got "
             f"prefill_context_parallel_size={pcp_size}, "
             f"tensor_parallel_size={tp_size}, "
-            f"data_parallel_size={dp_size}"
+            f"data_parallel_size={dp_size}, "
+            f"pipeline_parallel_size={pp_size}"
         )
     if tp_size > 1:
         # Head-sharded decode engine: every TP worker is its own

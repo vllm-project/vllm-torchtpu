@@ -171,6 +171,7 @@ def _init_device_patches():
             side_effect=lambda *_, **__: nullcontext(),
         ),
         patch("vllm_torchtpu.worker.tpu_worker.ensure_model_parallel_initialized"),
+        patch("vllm_torchtpu.worker.tpu_worker.init_pipeline_stage"),
         patch(
             "vllm_torchtpu.worker.tpu_worker.get_pp_group",
             return_value=SimpleNamespace(is_first_rank=True, is_last_rank=True),
@@ -319,6 +320,7 @@ def test_init_device_brings_a_worker_of_a_later_slice_up_in_its_slices_world(
             side_effect=lambda *_, init_model_parallel, **__: init_model_parallel(2),
         ) as init_slice,
         patch("vllm_torchtpu.worker.tpu_worker.rendezvous_store", return_value="store"),
+        patch("vllm_torchtpu.worker.tpu_worker.init_pipeline_stage") as init_stage,
     ):
         worker.init_device()
 
@@ -334,6 +336,8 @@ def test_init_device_brings_a_worker_of_a_later_slice_up_in_its_slices_world(
     init_distributed_environment.assert_not_called()
     # vLLM's groups span the slice's stages, not the whole pipeline's.
     assert ensure_initialized.call_args.kwargs["pipeline_model_parallel_size"] == 2
+    # Each stage of the slice's world then forms its process group.
+    init_stage.assert_called_once_with()
 
 
 @pytest.mark.parametrize(("local_rank", "chip"), [(0, 7), (1, 5), (2, 6), (3, 4)])

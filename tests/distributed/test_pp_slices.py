@@ -27,7 +27,7 @@ from vllm.distributed import parallel_state
 from vllm.distributed.device_communicators import shm_broadcast
 from vllm.distributed.parallel_state import GroupCoordinator
 
-from vllm_torchtpu.distributed import mesh_utils, pp_slices
+from vllm_torchtpu.distributed import pp_slices
 from vllm_torchtpu.distributed.pp_slices import PipelineSlices
 
 TIMEOUT = 20
@@ -379,8 +379,6 @@ def test_code_inside_the_torch_world_keeps_the_slice_pipeline(monkeypatch):
     # A second install would wrap the stand-in itself.
     with pytest.raises(RuntimeError, match="already has a sliced pipeline group"):
         pp_slices.install_sliced_pipeline_group(layout, 7, store)
-    # the meshes of PCP and EP are built inside the slice's torch world
-    assert mesh_utils.get_pipeline_stage() == (1, 2)
 
 
 @pytest.mark.parametrize(
