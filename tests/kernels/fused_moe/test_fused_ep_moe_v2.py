@@ -2251,3 +2251,78 @@ def test_fp4_two_rung_ladder_matches_the_default_ladder(
     assert error < FP8_RELATIVE_BOUND, f"relative L2 {error:.4f} past the band"
     worst = _worst_token_relative_l2(two_rung, want)
     assert worst < FP8_TOKEN_BOUND, f"worst token {worst:.4f} past the band"
+
+
+def test_gelu_tanh_matches_independent_numpy_reference():
+    """Run ``fused_ep_moe_v2(..., act_fn="gelu_tanh")`` on TPU and compare
+    against an independent float64 NumPy GeGLU reference."""
+    mesh = _mesh()
+    cfg = SMALL
+    w1, w2, w1_scale, w2_scale = _make_weights(
+        mesh,
+        61,
+        hidden=cfg["hidden"],
+        inter=cfg["inter"],
+        e_total=cfg["e_total"],
+        weight_format=WeightFormat.FP8,
+    )
+    x, gating = _make_inputs(
+        mesh,
+        62,
+        tokens=cfg["tokens"],
+        hidden=cfg["hidden"],
+        e_total=cfg["e_total"],
+    )
+    actual = np.asarray(
+        fused_ep_moe_v2(
+            x,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            gating,
+            topk=cfg["topk"],
+            renormalize=True,
+            mesh=mesh,
+            capacity=CAPACITY,
+            weight_format=WeightFormat.FP8,
+            act_fn="gelu_tanh",
+        )
+    )
+
+    # Independent NumPy reference using the explicit tanh GELU formula.
+    x_np = np.asarray(x, dtype=np.float64)
+    g_np = np.asarray(gating, dtype=np.float64)
+    g_shift = g_np - np.max(g_np, axis=-1, keepdims=True)
+    probs = np.exp(g_shift)
+    probs /= np.sum(probs, axis=-1, keepdims=True)
+    topk_idx = np.argsort(-probs, axis=-1)[:, : cfg["topk"]]
+    topk_w = np.take_along_axis(probs, topk_idx, axis=-1)
+    topk_w /= np.sum(topk_w, axis=-1, keepdims=True)
+
+    w1_np = (
+        np.asarray(w1, dtype=np.float64)
+        * np.asarray(w1_scale, dtype=np.float64)[:, None, :]
+    )
+    w2_np = (
+        np.asarray(w2, dtype=np.float64)
+        * np.asarray(w2_scale, dtype=np.float64)[:, None, :]
+    )
+    inter = cfg["inter"]
+    sqrt_2_over_pi = np.sqrt(2.0 / np.pi)
+    want = np.zeros_like(x_np)
+    for e in range(cfg["e_total"]):
+        mask = np.sum(np.where(topk_idx == e, topk_w, 0.0), axis=-1)[:, None]
+        if not np.any(mask):
+            continue
+        acc1 = x_np @ w1_np[e]
+        gate, up = acc1[:, :inter], acc1[:, inter:]
+        gelu_gate = (
+            0.5 * gate * (1.0 + np.tanh(sqrt_2_over_pi * (gate + 0.044715 * gate**3)))
+        )
+        want += mask * ((gelu_gate * up) @ w2_np[e])
+
+    error = _relative_l2(actual, want)
+    assert error < FP8_RELATIVE_BOUND, f"relative L2 {error:.4f} past the band"
+    worst = _worst_token_relative_l2(actual, want)
+    assert worst < FP8_TOKEN_BOUND, f"worst token {worst:.4f} past the band"

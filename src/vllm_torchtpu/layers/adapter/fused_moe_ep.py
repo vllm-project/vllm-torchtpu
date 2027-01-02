@@ -29,8 +29,12 @@ router's full 512-wide sort, both routed-row argsorts, the SparseCore permute,
 both grouped matmuls, the combine, and both collectives.
 
 ``MOE_FUSED_EP_KERNEL_MIN_TOKENS`` decides once, at weight load, against the
-scheduler's largest batch, whether to arm this for the deployment. Where it is
-armed it serves every step, decode included.
+scheduler's largest batch, whether to arm this for the deployment. Armed
+large-hidden layers serve every step, decode included; armed small-hidden/small-
+intermediate layers (whose per-step exchange is too small to amortize the
+kernel's fixed overhead) gate dispatch to padded per-rank token buckets at or
+above ``FUSED_MOE_EP_SMALL_LAYER_MIN_TOKENS`` and fall back to the pipelined
+grouped-matmul path below that threshold.
 
 Upstream's recipe instead picks per step and leaves decode on the grouped-matmul
 path, on the reasoning that decode is weight-bandwidth bound with no transport
@@ -42,7 +46,7 @@ even at decode. The 35B proxy predicts the opposite (TPOT +3.9%), which is the
 usual story for anything that scales with hidden size.
 """
 
-from typing import Any, cast
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -51,6 +55,7 @@ from jax.sharding import PartitionSpec
 from torch.tpu.pallas import jax_op
 
 import vllm_torchtpu.envs as envs
+from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.distributed.ep_mesh import (
     EP_AXIS_NAME,
     build_ep_mesh,
@@ -118,6 +123,9 @@ _RANK_BUFFER: Any = None
 # (`Fp8Config.get_quant_method`), so this is per-layer state without a registry
 # that has to be torn down between models in one process.
 FUSED_MOE_EP_OP_ATTR = "_fused_moe_ep_op"
+# Per-layer minimum padded per-rank token bucket for armed layers (0 means
+# serve every step, decode included). Recorded on the quant method at prebuild.
+FUSED_MOE_EP_MIN_TOKENS_ATTR = "_fused_moe_ep_min_tokens"
 
 
 def _squeeze_channel_scale(
@@ -150,17 +158,11 @@ def fused_moe_ep_supported(owner: Any) -> bool:
     process-wide answer would let a refused layer run through an armed one's
     program.
 
-    Takes no tensor on purpose. A per-step choice would have to branch on the
-    token count, and vLLM traces the backbone once with that dimension dynamic,
-    so the first bucket traced freezes the decision for every other bucket:
-    measured, gating that way fused one of eleven buckets and gave back the
-    whole win (30,667 tok/s against 33,304). vllm-torchtpu #474 exists to fix
-    exactly that, by reading Dynamo's shape guards and retracing per bucket. It
-    was tried here and reverted -- its warmup ladder goes out of step with a
-    partition that falls mid-ladder ("artifact_compile_range_8_8 was left to a
-    later trace (s18 >= 128) and never compiled"), and every request failed.
-    Revisit if that PR lands with the ladder issue resolved; the gain on offer
-    is decode steps skipping this kernel's ~180 us per-call fixed cost.
+    Takes no tensor on purpose: it answers whether the layer is armed at all
+    (and therefore whether the plugin took ownership of MoE collectives from
+    vLLM). Per-step token-bucket gating for armed small-expert layers lives in
+    ``should_use_fused_moe_ep``, which relies on ``shape_variants`` to retrace
+    per bucket cleanly during warmup.
     """
     return getattr(owner, FUSED_MOE_EP_OP_ATTR, None) is not None
 
@@ -743,10 +745,12 @@ FUSED_MOE_EP_SCORE_BIAS_ATTR = "_tpu_fused_score_bias"
 # folded copy separate leaves `layer.w2_weight_scale_inv` untouched for
 # small-batch fallback paths that still execute `custom_routing_function`.
 FUSED_MOE_EP_FOLDED_W2_SCALE_ATTR = "_tpu_fused_folded_w2_scale"
-# Minimum token count for fused EP on per-expert-scaled layers: below 256
-# tokens, the fixed fused-EP kernel setup overhead outweighs wire savings,
-# while T >= 256 wins clearly on both TPU v6e and TPU v7x.
-FUSED_MOE_EP_PER_EXPERT_SCALE_MIN_TOKENS = 256
+# Per-layer minimum padded per-rank token bucket for small-hidden / small-inter
+# layers where the fused-EP kernel's fixed setup overhead outweighs exchange
+# savings at small token counts.
+FUSED_MOE_EP_SMALL_LAYER_MAX_HIDDEN = 2816
+FUSED_MOE_EP_SMALL_LAYER_MAX_INTER = 768
+FUSED_MOE_EP_SMALL_LAYER_MIN_TOKENS = 256
 
 
 def _extract_gemma4_per_expert_scale(layer) -> torch.Tensor | None:
@@ -757,38 +761,31 @@ def _extract_gemma4_per_expert_scale(layer) -> torch.Tensor | None:
     Returns ``None`` for all other custom routing functions so unsupported
     routers still fail closed.
     """
+    from vllm.model_executor.models.gemma4 import Gemma4Router
+
     fn = getattr(layer, "custom_routing_function", None)
-    if fn is None or getattr(fn, "__name__", None) != "routing_function":
+    if getattr(fn, "__func__", None) is not Gemma4Router.routing_function:
         return None
     router = getattr(fn, "__self__", None)
-    if router is None or type(router).__name__ != "Gemma4Router":
+    if not isinstance(router, Gemma4Router):
         return None
     if not getattr(layer, "renormalize", False):
         return None
     if getattr(layer, "scoring_func", None) != "softmax":
         return None
+    if float(getattr(layer, "routed_scaling_factor", 1.0)) != 1.0:
+        return None
+    if getattr(layer, "e_score_correction_bias", None) is not None:
+        return None
     raw_scale = getattr(router, "per_expert_scale", None)
     if not isinstance(raw_scale, torch.Tensor):
         return None
-    scale = cast(torch.Tensor, raw_scale)
-    if scale.ndim != 1 or scale.shape[0] != layer.global_num_experts:
+    if raw_scale.ndim != 1 or raw_scale.shape[0] != layer.global_num_experts:
         return None
-    return scale
+    return raw_scale
 
 
-def _layer_ep_rank(layer, ep_rank: int | None = None) -> int:
-    if ep_rank is not None:
-        return int(ep_rank)
-    moe_cfg = getattr(layer, "moe_config", None)
-    rank = getattr(moe_cfg, "ep_rank", None)
-    if rank is not None:
-        return int(rank)
-    return 0
-
-
-def register_folded_w2_scale_buffer(
-    layer, *, ep_rank: int | None = None
-) -> torch.Tensor | None:
+def register_folded_w2_scale_buffer(layer) -> torch.Tensor | None:
     """Pre-fold Gemma 4's ``router.per_expert_scale`` into a staged copy of
     ``layer.w2_weight_scale_inv`` for this rank's local experts.
 
@@ -797,24 +794,31 @@ def register_folded_w2_scale_buffer(
     to multiplying the top-k routing weight by ``per_expert_scale[e]`` at every
     step, while leaving ``layer.w2_weight_scale_inv`` intact for fallback paths.
     """
+    from vllm_torchtpu.layers.adapter import moe_routing
+
     per_expert_scale = _extract_gemma4_per_expert_scale(layer)
     if per_expert_scale is None:
         return None
+    start = moe_routing.get_experts_start(layer)
+    if start is None:
+        raise ValueError(
+            "cannot fold per_expert_scale without an expert-parallel shard offset"
+        )
     w2_scale = layer.w2_weight_scale_inv
     local_experts = w2_scale.shape[0]
-    rank = _layer_ep_rank(layer, ep_rank)
-    start = rank * local_experts
     end = start + local_experts
     local_scale = per_expert_scale.detach()[start:end].to(
         device=w2_scale.device, dtype=torch.float32
     )
     broadcast_shape = (local_experts, *([1] * (w2_scale.ndim - 1)))
     folded = (
-        w2_scale.detach().to(torch.float32) * local_scale.reshape(broadcast_shape)
-    ).to(w2_scale.dtype)
-    layer.register_buffer(
-        FUSED_MOE_EP_FOLDED_W2_SCALE_ATTR, folded.contiguous(), persistent=False
+        (w2_scale.detach().to(torch.float32) * local_scale.reshape(broadcast_shape))
+        .to(w2_scale.dtype)
+        .contiguous()
     )
+    layer.register_buffer(FUSED_MOE_EP_FOLDED_W2_SCALE_ATTR, folded, persistent=False)
+    if folded.device.type == "tpu":
+        synchronize_tensors([folded])
     return folded
 
 
@@ -824,24 +828,50 @@ def folded_w2_scale_operand(layer, w2_scale: torch.Tensor) -> torch.Tensor:
     return w2_scale if staged is None else staged
 
 
-def should_use_fused_moe_ep(
-    owner: Any, layer: Any, num_tokens: int | torch.SymInt
-) -> bool:
+def fused_moe_ep_min_tokens(layer) -> int:
+    """Per-layer minimum padded per-rank token bucket for fused EP dispatch.
+
+    Small-hidden / small-intermediate layers fall back to pipelined GMM below
+    ``FUSED_MOE_EP_SMALL_LAYER_MIN_TOKENS`` unless simultaneous PCP > 1 and
+    DP > 1 is configured (where pipelined GMM does not support the combined
+    collective group, so fused EP must serve every step).
+    """
+    moe_parallel = layer.moe_config.moe_parallel_config
+    pcp_size = int(getattr(moe_parallel, "pcp_size", 1))
+    dp_size = int(getattr(moe_parallel, "dp_size", 1))
+    if pcp_size > 1 and dp_size > 1:
+        return 0
+    w1 = layer.w13_weight
+    hidden = int(w1.shape[1])
+    inter = int(w1.shape[2]) // 2
+    if (
+        hidden <= FUSED_MOE_EP_SMALL_LAYER_MAX_HIDDEN
+        and inter <= FUSED_MOE_EP_SMALL_LAYER_MAX_INTER
+    ):
+        return FUSED_MOE_EP_SMALL_LAYER_MIN_TOKENS
+    return 0
+
+
+def set_fused_moe_ep_min_tokens(owner: Any, layer: Any) -> int:
+    """Compute and record the per-layer min-token threshold on ``owner``."""
+    min_tokens = fused_moe_ep_min_tokens(layer)
+    setattr(owner, FUSED_MOE_EP_MIN_TOKENS_ATTR, min_tokens)
+    return min_tokens
+
+
+def should_use_fused_moe_ep(owner: Any, num_tokens: int | torch.SymInt) -> bool:
     """Whether this forward call should dispatch to ``fused_moe_ep``.
 
-    Layers with a folded ``per_expert_scale`` buffer gate fused EP to
-    ``num_tokens >= FUSED_MOE_EP_PER_EXPERT_SCALE_MIN_TOKENS`` (``256``),
+    ``num_tokens`` is the padded per-rank token bucket (``x.shape[0]``).
+    Armed layers with a non-zero ``FUSED_MOE_EP_MIN_TOKENS_ATTR`` gate fused
+    EP to ``num_tokens >= min_tokens`` during ``shape_variants``-enabled runs,
     keeping small-batch decode on the lower-overhead fallback path.
     """
     if not fused_moe_ep_supported(owner):
         return False
-    if getattr(layer, FUSED_MOE_EP_FOLDED_W2_SCALE_ATTR, None) is not None:
-        from vllm_torchtpu.compilation import shape_variants
-
-        return (
-            shape_variants.can_branch_on_token_count()
-            and num_tokens >= FUSED_MOE_EP_PER_EXPERT_SCALE_MIN_TOKENS
-        )
+    min_tokens = getattr(owner, FUSED_MOE_EP_MIN_TOKENS_ATTR, 0)
+    if min_tokens > 0:
+        return shape_variants.can_branch_on_token_count() and num_tokens >= min_tokens
     return True
 
 
@@ -942,6 +972,7 @@ def prebuild_fused_moe_ep(
     rhs_qb=None,
     weights=None,
     supplies_hash_ids=False,
+    folds_per_expert_scale=False,
 ) -> Any | None:
     """Resolve the mesh and build the fused-EP op for one layer.
 
@@ -960,6 +991,12 @@ def prebuild_fused_moe_ep(
     layer under a method that is not would route every token by top-k instead,
     silently. So the layer's table alone does not admit it; the caller's
     promise does.
+
+    `folds_per_expert_scale` says the caller folds a static per-expert routing
+    scale (such as Gemma 4's ``per_expert_scale``) into its staged ``w2`` scale
+    operand and passes that folded operand to ``fused_moe_ep``. Callers that do
+    not (such as NVFP4 and MXFP4) leave this False so such layers are refused
+    rather than silently dropping the per-expert scale.
 
     For FP4, each scale table is read in the layout torch_tpu will stage it
     in (`_scales_expert_second_minor`), so no caller has to predict it.
@@ -1063,11 +1100,11 @@ def prebuild_fused_moe_ep(
     )
     mesh_expert_order = _mesh_expert_order(ep)
 
-    # The threshold is applied here rather than per step: the op is shape
-    # agnostic, so the only place a token count is known outside the traced
-    # forward is the scheduler's cap. A deployment whose largest batch is below
-    # the threshold never builds the op at all; one above it uses the kernel
-    # for every step, decode included.
+    # The deployment-wide threshold is applied here against the scheduler's
+    # cap: a deployment whose largest batch is below the threshold never builds
+    # the op at all. Armed layers with small hidden/intermediate sizes may
+    # additionally gate small padded buckets per step via
+    # `should_use_fused_moe_ep`.
     max_node_tokens = _max_node_tokens(ep, pcp)
     if max_node_tokens < envs.MOE_FUSED_EP_KERNEL_MIN_TOKENS:
         logger.info_once(
@@ -1105,6 +1142,7 @@ def prebuild_fused_moe_ep(
         weight_format=weight_format,
         rhs_qb=rhs_qb,
         supplies_hash_ids=supplies_hash_ids,
+        folds_per_expert_scale=folds_per_expert_scale,
     )
     if reason is not None:
         logger.warning_once("Fused EP MoE not engaged: %s", reason)
@@ -1182,6 +1220,7 @@ def fused_moe_ep_unsupported_reason(
     weight_format="fp8",
     rhs_qb=None,
     supplies_hash_ids=False,
+    folds_per_expert_scale=False,
 ) -> str | None:
     """Validate prepared (or meta) weights and routing before installation."""
     w1, w2, w1_scale, w2_scale = weights
@@ -1244,7 +1283,11 @@ def fused_moe_ep_unsupported_reason(
         or getattr(layer, "w2_bias", None) is not None
     ):
         return "expert biases are not wired through the fused EP op"
-    return _unsupported_routing_reason(layer, supplies_hash_ids=supplies_hash_ids)
+    return _unsupported_routing_reason(
+        layer,
+        supplies_hash_ids=supplies_hash_ids,
+        folds_per_expert_scale=folds_per_expert_scale,
+    )
 
 
 def _routing_config(layer) -> tuple[str, bool, float]:
@@ -1261,29 +1304,35 @@ def _routing_config(layer) -> tuple[str, bool, float]:
     return scoring_fn, has_bias, scale
 
 
-def _unsupported_routing_reason(layer, *, supplies_hash_ids=False) -> str | None:
+def _unsupported_routing_reason(
+    layer,
+    *,
+    supplies_hash_ids=False,
+    folds_per_expert_scale=False,
+) -> str | None:
     """Why this layer's ROUTING cannot go through the kernel, or None.
 
     The fused path never calls `moe_routing.route`: the kernel scores with a
     plain softmax and selects top-k itself, with `renormalize` as its only
     option. Everything else `select_experts` can do -- a different scoring
-    function, an expert-score correction bias, expert grouping, a supplied
+    function, an expert-score correction bias, expert grouping, an arbitrary
     `custom_routing_function` -- is not that, and taking the fused path anyway
     routes tokens to a DIFFERENT set of experts with different gate weights,
     with nothing raised and nothing logged. Each of these is a refusal rather
     than a silent divergence.
 
-    Hash routing is the one that is now served rather than refused: the
-    caller looks the ids up and hands them to the kernel in place of its own
-    selection. It is still refused for a caller that did not promise to supply
-    them -- see `supplies_hash_ids` on `prebuild_fused_moe_ep`.
+    Two narrow exceptions require caller opt-in:
+    - Hash routing (`supplies_hash_ids=True`): the caller looks the ids up and
+      hands them to the kernel in place of its own selection.
+    - Gemma 4's ``Gemma4Router.routing_function``
+      (`folds_per_expert_scale=True`): softmax + top-k + renormalize with a
+      static ``per_expert_scale`` that the caller folds into ``w2_scale``.
     """
     from vllm_torchtpu.kernels.fused_moe.v2.layer import SCORING_FNS
     from vllm_torchtpu.layers.adapter import moe_routing
 
-    if (
-        layer.custom_routing_function is not None
-        and _extract_gemma4_per_expert_scale(layer) is None
+    if layer.custom_routing_function is not None and (
+        not folds_per_expert_scale or _extract_gemma4_per_expert_scale(layer) is None
     ):
         return (
             "the layer supplies a custom_routing_function; the kernel "
