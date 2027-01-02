@@ -26,7 +26,7 @@ Changes from the shared impl:
 
 Subclasses ``VllmTPUMLAAttention`` so ``KVCacheManager`` recognizes later-cycle
 layers natively as ``MLAAttention`` (emitting ``SlidingWindowMLASpec`` and
-validating HMA region non-aliasing via ``loop_source_layer_name``) while keeping
+honoring ``dcp_sharded`` via ``DcpShardedAttentionLayer``) while keeping
 all Dual-Bank LSE merge and Pallas custom-op wiring contained inside
 ``models/glm_loop/``.
 """
@@ -140,7 +140,7 @@ def merge_attn_lse_pair(
 
 
 def merge_rank0_window_lse(
-    dcp_rank: int | torch.Tensor,
+    is_rank0: torch.Tensor,
     prefix_out: torch.Tensor,
     prefix_lse: torch.Tensor,
     window_out: torch.Tensor,
@@ -148,19 +148,14 @@ def merge_rank0_window_lse(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Merge the replicated window bank on DCP rank 0 before cross-rank combine.
 
-    When ``dcp_rank`` is a Python ``int``, ranks != 0 skip the merge directly.
-    When ``dcp_rank`` is a 0-d boolean device tensor (``is_rank0``), both ranks
-    trace an identical graph by masking ``window_lse`` to ``-inf`` on non-zero
-    ranks, keeping compiled graphs identical across DCP peers for precompile
-    peer replay.
+    ``is_rank0`` is a 0-d boolean device tensor so every DCP rank traces an
+    identical graph by masking ``window_lse`` to ``-inf`` on non-zero ranks,
+    keeping compiled graphs identical across DCP peers for precompile peer
+    replay.
     """
-    if isinstance(dcp_rank, torch.Tensor):
-        neg_inf = torch.full_like(window_lse, float("-inf"))
-        eff_window_lse = torch.where(dcp_rank, window_lse, neg_inf)
-        return merge_attn_lse_pair(prefix_out, prefix_lse, window_out, eff_window_lse)
-    if dcp_rank != 0:
-        return prefix_out, prefix_lse
-    return merge_attn_lse_pair(prefix_out, prefix_lse, window_out, window_lse)
+    neg_inf = torch.full_like(window_lse, float("-inf"))
+    eff_window_lse = torch.where(is_rank0, window_lse, neg_inf)
+    return merge_attn_lse_pair(prefix_out, prefix_lse, window_out, eff_window_lse)
 
 
 @dataclass(frozen=True)

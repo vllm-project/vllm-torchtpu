@@ -739,6 +739,57 @@ def test_sparse_mla_op_passes_the_gather_ring_setting(additional_config, expecte
     assert core.call_args.kwargs["sparsecore_gather_ring"] is expected
 
 
+@pytest.mark.parametrize("use_tq", [True, False])
+def test_sparse_mla_dcp_op_passes_turboquant_params(use_tq):
+    """`_build_sparse_mla_dcp_op` forwards TurboQuant tables, prerotated flag,
+    and k_scale to `sparse_mla_attention_dcp`."""
+    impl, layer, _, _ = _make_impl_and_layer()
+    impl._dcp_mesh = "dcp_mesh"
+    layer.layer_name = "model.layers.0.self_attn.attn"
+    layer.scale = 0.125
+    layer.kv_cache_quantized_dtype = None
+    if use_tq:
+        layer.kv_cache_dtype = "turboquant_4bit_nc"
+        layer._k_scale_float = 0.75
+        layer._q_scale_float = 1.0
+        layer._v_scale_float = 1.0
+        layer._tq_weights_rotated = True
+    else:
+        layer.kv_cache_dtype = "auto"
+    captured = {}
+
+    def jax_op(name, fn, **kwargs):
+        captured["core"] = fn
+        return MagicMock()
+
+    with (
+        patch.object(attention_adapter, "pcp_streaming_jax_op", side_effect=jax_op),
+        patch.object(
+            attention_adapter,
+            "get_vllm_model_wrapper_context",
+            return_value=SimpleNamespace(
+                mesh="mesh", vllm_config=SimpleNamespace(additional_config={})
+            ),
+        ),
+        patch(
+            "vllm_torchtpu.layers.core.attention_interface.sparse_mla_attention_dcp"
+        ) as core,
+    ):
+        impl._build_sparse_mla_dcp_op(layer, dcp_size=2, interleave_size=4)
+        layer.mla_kv_spec = ("nope_spec", "rope_spec")
+        captured["core"](*range(11))
+
+    kwargs = core.call_args.kwargs
+    if use_tq:
+        assert kwargs["k_scale"] == pytest.approx(0.75)
+        assert kwargs["tq_tables"] is not None
+        assert kwargs["tq_prerotated"] is True
+    else:
+        assert kwargs["k_scale"] is None
+        assert kwargs["tq_tables"] is None
+        assert kwargs["tq_prerotated"] is False
+
+
 def test_gather_ring_setting_defaults_on_and_rejects_non_bool():
     assert attention_adapter.sparse_mla_sc_gather_ring(None) is True
     with pytest.raises(ValueError, match="tpu_sparse_mla_sc_gather_ring"):

@@ -29,7 +29,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 from vllm.model_executor.models.interfaces import SupportsKVCacheGrouping, supports_pp
 from vllm.v1.kv_cache_interface import (
-    KVCacheTensor,
     MLAAttentionSpec,
     SlidingWindowMLASpec,
 )
@@ -57,11 +56,7 @@ from vllm_torchtpu.models.glm_loop.layout import (
     resolve_glm_loop_layout,
 )
 from vllm_torchtpu.platforms.tpu_platform import _override_supported_kv_cache_layouts
-from vllm_torchtpu.runner.kv_cache_manager import (
-    DcpShardedAttentionLayer,
-    LoopSourceAttentionLayer,
-    _resolve_attention_regions,
-)
+from vllm_torchtpu.runner.kv_cache_manager import DcpShardedAttentionLayer
 
 
 def _build_cropped_text_config() -> glm_cfg.GlmLoopTextConfig:
@@ -652,13 +647,12 @@ def test_glm_loop_compile_prefix_is_set_for_persistent_cache(
 
 
 @pytest.mark.parametrize("dcp", [1, 2])
-def test_dual_bank_mla_satisfies_loop_source_protocol_and_validates_regions(
+def test_later_cycle_mla_binds_dual_bank_and_sets_dcp_sharded(
     monkeypatch: pytest.MonkeyPatch, dcp: int
 ) -> None:
     """Real GlmLoopLaterCycleMLAAttention construction (with real MLAModules)
-    binds GlmLoopDualBankMLAAttention, satisfies LoopSourceAttentionLayer,
-    sets dcp_sharded=(dcp == 1), rejects non-VllmTPUMLAAttention cores, and
-    integrates with KVCacheManager's fail-fast _resolve_attention_regions."""
+    binds GlmLoopDualBankMLAAttention, satisfies DcpShardedAttentionLayer,
+    sets dcp_sharded=(dcp == 1), and rejects non-VllmTPUMLAAttention cores."""
 
     def _make_stub_tpu_mla(layer_name: str) -> VllmTPUMLAAttention:
         inst = object.__new__(VllmTPUMLAAttention)
@@ -667,8 +661,6 @@ def test_dual_bank_mla_satisfies_loop_source_protocol_and_validates_regions(
         inst.use_sparse = True
         return inst
 
-    prelude_core = _make_stub_tpu_mla("model.layers.0.self_attn.mla_attn")
-    prelude_core2 = _make_stub_tpu_mla("model.layers.1.self_attn.mla_attn")
     src_core = _make_stub_tpu_mla("model.layers.4.self_attn.mla_attn")
     dst_core = _make_stub_tpu_mla("model.layers.10.self_attn.mla_attn")
     captured_mla_modules = []
@@ -724,80 +716,14 @@ def test_dual_bank_mla_satisfies_loop_source_protocol_and_validates_regions(
 
     bound = later.mla_attn.mla_attn
     assert isinstance(bound, GlmLoopDualBankMLAAttention)
-    assert isinstance(bound, LoopSourceAttentionLayer)
     assert isinstance(bound, DcpShardedAttentionLayer)
-    assert not isinstance(src_core, LoopSourceAttentionLayer)
+    assert isinstance(src_core, DcpShardedAttentionLayer)
+    assert src_core.dcp_sharded is True
     assert bound.loop_source_layer_name == "model.layers.4.self_attn.mla_attn"
     assert bound.source_mla is src_core
     assert src_core not in list(bound.modules())
     assert bound.sliding_window == 128
     assert bound.dcp_sharded is (dcp == 1)
-
-    # Verify KVCacheManager's fail-fast region validation recognizes the real class:
-    # non-colliding prelude layout passes; same-offset aliasing raises ValueError.
-    src_core2 = _make_stub_tpu_mla("model.layers.5.self_attn.mla_attn")
-    dst_core2 = _make_stub_tpu_mla("model.layers.11.self_attn.mla_attn")
-    GlmLoopDualBankMLAAttention.bind(
-        dst_core2,
-        source_mla=src_core2,
-        window_size=128,
-        swa_kv_cache=True,
-        dcp_sharded=True,
-    )
-    mla_page = 16 * 576
-    ctx = {
-        prelude_core.layer_name: prelude_core,
-        prelude_core2.layer_name: prelude_core2,
-        src_core.layer_name: src_core,
-        src_core2.layer_name: src_core2,
-        bound.layer_name: bound,
-        dst_core2.layer_name: dst_core2,
-    }
-    full_stride = 4 * mla_page
-    non_colliding_tensors = [
-        KVCacheTensor(
-            2 * full_stride,
-            [
-                prelude_core.layer_name,
-                prelude_core2.layer_name,
-                src_core.layer_name,
-                src_core2.layer_name,
-            ],
-            mla_page,
-            full_stride,
-            0,
-        ),
-        KVCacheTensor(
-            2 * full_stride,
-            [bound.layer_name, dst_core2.layer_name],
-            mla_page,
-            full_stride,
-            0,
-        ),
-    ]
-    resolved = _resolve_attention_regions(non_colliding_tensors, ctx)
-    assert resolved[bound.layer_name] != resolved[src_core.layer_name]
-    assert resolved[dst_core2.layer_name] != resolved[src_core2.layer_name]
-
-    colliding_stride = 2 * mla_page
-    colliding_tensors = [
-        KVCacheTensor(
-            2 * colliding_stride,
-            [src_core.layer_name, src_core2.layer_name],
-            mla_page,
-            colliding_stride,
-            0,
-        ),
-        KVCacheTensor(
-            2 * colliding_stride,
-            [bound.layer_name, dst_core2.layer_name],
-            mla_page,
-            colliding_stride,
-            0,
-        ),
-    ]
-    with pytest.raises(ValueError, match="aliases its loop source layer"):
-        _resolve_attention_regions(colliding_tensors, ctx)
 
     # Non-VllmTPUMLAAttention cores must fail loudly instead of silently skipping bind.
     bad_source = SimpleNamespace(
