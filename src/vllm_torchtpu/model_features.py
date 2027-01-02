@@ -152,6 +152,22 @@ class SharedFeatures:
     # softmax-scored MoE model shows no slower step with it.
     moe_router_topk_module: str = ""
 
+    # KV offload (`raiden_store.has_multi_shapes_kv_caches`): a KV cache
+    # whose MLA-family layers share one geometry is registered array by array
+    # all the same, because the runner splits each sparse-MLA layer's cache
+    # into (nope, rope) arrays of different shapes (a model that keeps its
+    # indexer state outside the KV cache spec shows one geometry in its specs).
+    # Off by default: the recorded specs of a dense MLA model with one
+    # geometry (DeepSeek-V3) look the same, and that model tiles one common
+    # row. TODO(OswaldHe): remove once the recorded leaf specs say which
+    # layers keep split (nope, rope) arrays, so the store decides from them
+    # for every model.
+    # Graph-neutral: only the host KV offload's registration reads it; no
+    # traced program does.
+    sparse_mla_kv_arrays_multi_shape: bool = dataclasses.field(
+        default=False, metadata=GRAPH_NEUTRAL
+    )
+
     # Engine core (hybrid models, Mamba "align" prefix caching): "own" holds
     # the checkpoints a request publishes until it is freed, "own_and_hit"
     # also the one it resumed from (`core/mamba_checkpoint_retention.py`).

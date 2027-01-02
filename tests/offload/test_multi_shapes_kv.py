@@ -27,6 +27,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from model_features_test_utils import turn_on
 from vllm.config import CacheConfig
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
 from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
@@ -420,6 +421,25 @@ def test_resolve_attention_geometry_rejects_heterogeneous_hybrid_attention_group
         raiden_store.resolve_attention_geometry(SimpleNamespace(), cfg)
 
 
+@pytest.mark.parametrize("declared", [False, True])
+def test_one_sparse_mla_geometry_is_multi_shape_where_declared(monkeypatch, declared):
+    # A sparse-MLA model whose layers share one geometry (Hy4-Flash keeps its
+    # indexer state outside the KV cache spec) still splits each layer's
+    # cache into (nope, rope) arrays of different shapes, which its model
+    # directory declares.
+    raiden_store.record_all_ranks_leaf_kv_cache_specs([_LAYOUTS["deepseek_v3"]] * 8)
+    assert raiden_store.has_multi_shapes_kv_caches() is False
+    turn_on(monkeypatch, sparse_mla_kv_arrays_multi_shape=declared)
+    assert raiden_store.has_multi_shapes_kv_caches() is declared
+
+
+def test_a_layout_without_mla_layers_ignores_the_declaration(monkeypatch):
+    # The declaration only covers one MLA geometry: a dense model has none.
+    raiden_store.record_all_ranks_leaf_kv_cache_specs([_LAYOUTS["llama"]] * 8)
+    turn_on(monkeypatch, sparse_mla_kv_arrays_multi_shape=True)
+    assert raiden_store.has_multi_shapes_kv_caches() is False
+
+
 @pytest.mark.parametrize("layout", _MULTI_SHAPES_LAYOUTS)
 def test_geometry_on_worker_and_flattened_scheduler_config(layout):
     worker = _LAYOUTS[layout]
@@ -546,3 +566,29 @@ def test_skip_draft_kv_salts_the_namespace():
     skipped = raiden_store.derive_offload_namespace(cfg, **kwargs, skip_draft_kv=True)
     assert base != skipped
     assert base == raiden_store.derive_offload_namespace(cfg, **kwargs)
+
+
+def test_side_bytes_salt_the_namespace():
+    cfg = MagicMock()
+    cfg.model_config.model = "m"
+    cfg.model_config.revision = "r"
+    cfg.model_config.quantization = None
+    cfg.cache_config.prefix_caching_hash_algo = "sha256"
+    kwargs = dict(
+        kernel_block_size=128,
+        per_block_shape=(128, 1, 512),
+        kv_dtype="uint8",
+        device_block_size=128,
+        world_size=8,
+        num_kv_cache_groups=1,
+        num_kv_cache_tensors=8,
+        rope_in_graph=False,
+    )
+
+    def namespace(side_bytes):
+        return raiden_store.derive_offload_namespace(
+            cfg, **kwargs, side_bytes_per_block=side_bytes
+        )
+
+    assert namespace(0) == raiden_store.derive_offload_namespace(cfg, **kwargs)
+    assert len({namespace(0), namespace(1024), namespace(2048)}) == 3

@@ -295,6 +295,7 @@ def _make_manager_runner(
         may_reinitialize_input_batch=_may_reinit,
         precompile_seed_spy=precompile_seed_spy,
         _precompile_dense_kv_cache_block_copies=MagicMock(),
+        _precompile_side_buffer_block_copies=MagicMock(),
         _initialize_attention_kernels=MagicMock(),
         _precompile_substitute_placeholder_token=MagicMock(),
         _precompile_mamba_state_seed_copies=precompile_seed_spy,

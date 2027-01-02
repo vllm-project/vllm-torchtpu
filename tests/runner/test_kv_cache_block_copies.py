@@ -13,7 +13,7 @@
 # limitations under the License.
 """Tests for page-local prefix-cache copy-on-write block copies."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -24,6 +24,7 @@ from vllm.v1.core.sched.output import SchedulerOutput
 import vllm_torchtpu
 import vllm_torchtpu.runner.tpu_runner as runner_mod
 from vllm_torchtpu.runner.min_tokens import MinTokensTracker
+from vllm_torchtpu.runner.model_adapters import ModelHooks
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.vllm_v1.worker.gpu_model_runner import GPUModelRunner
 from vllm_torchtpu.utils import tpu_bind_kv_cache
@@ -499,3 +500,181 @@ def test_dense_copy_fans_out_per_split_dedupes_and_pads(monkeypatch):
     torch.testing.assert_close(latent[4], before_latent[4])
     torch.testing.assert_close(indexer[10:12], before_indexer[4:6])
     torch.testing.assert_close(indexer[12], before_indexer[12])
+
+
+class _SideBufferHooks(ModelHooks):
+    """Hooks whose model keeps per-block side buffers outside the KV cache."""
+
+    def __init__(self, side):
+        self.side = side
+
+    def connector_kv_caches(self, runner):
+        del runner
+        return self.side
+
+
+@pytest.mark.parametrize("path", ["pool", "dense", "generic"])
+def test_update_states_copies_side_buffers_on_every_copy_path(monkeypatch, path):
+    """A partial prefix-cache hit copies the shared tail block. The model's
+    per-block side buffers get the same row copies after the KV copy, on the
+    unified-pool, dense and generic KV copy paths."""
+    events = []
+    monkeypatch.setattr(
+        GPUModelRunner, "_update_states", lambda _r, _o: events.append("base")
+    )
+    num_blocks = 8
+    runner = _dense_runner(
+        monkeypatch,
+        [torch.zeros(num_blocks, 4)],
+        num_blocks=num_blocks,
+        fine_unit=256 if path == "dense" else None,
+    )
+    if path == "pool":
+        runner.kv_cache_raw_tensors = [torch.empty(1)]
+    runner._apply_kv_cache_block_copies = lambda _c: events.append("pool")
+    runner._apply_dense_kv_cache_block_copies = lambda _c: events.append("dense")
+    tail = torch.arange(num_blocks * 6, dtype=torch.float32).reshape(num_blocks, 2, 3)
+    pool = torch.arange(num_blocks * 4, dtype=torch.int32).reshape(num_blocks, 4)
+    before = [tail.clone(), pool.clone()]
+    runner.model_hooks = _SideBufferHooks({"m.tail": tail, "m.pool": pool})
+
+    def cpu_pool_copy(pools, src, dst):
+        events.append("side")
+        for p in pools:
+            p[dst.long()] = p[src.long()]
+
+    monkeypatch.setattr(runner_mod, "copy_pool_blocks", cpu_pool_copy)
+    scheduler_output = SchedulerOutput.make_empty()
+    scheduler_output.kv_cache_block_copies = [
+        KVCacheBlockCopy(src_block_id=2, dst_block_id=5)
+    ]
+
+    TPUModelRunner._update_states(runner, scheduler_output)
+
+    kv_copy = {"pool": ["pool"], "dense": ["dense"], "generic": []}[path]
+    assert events == ["base", *kv_copy, "side"]
+    rest = [i for i in range(num_blocks) if i != 5]
+    for now, old in zip((tail, pool), before):
+        torch.testing.assert_close(now[5], old[2])
+        torch.testing.assert_close(now[rest], old[rest])
+
+
+def test_update_states_skips_the_side_copy_without_side_buffers(monkeypatch):
+    monkeypatch.setattr(GPUModelRunner, "_update_states", lambda _r, _o: None)
+    runner = _dense_runner(
+        monkeypatch, [torch.zeros(8, 4)], num_blocks=8, fine_unit=None
+    )
+    monkeypatch.setattr(runner_mod, "copy_pool_blocks", pytest.fail)
+    scheduler_output = SchedulerOutput.make_empty()
+    scheduler_output.kv_cache_block_copies = [
+        KVCacheBlockCopy(src_block_id=2, dst_block_id=5)
+    ]
+
+    TPUModelRunner._update_states(runner, scheduler_output)
+
+
+def test_side_buffer_copy_pads_pairs_and_stages_uploads(monkeypatch):
+    """The pairs are padded to the copy bucket ladder with (0, 0) no-ops, and
+    both index uploads are staged (see
+    `test_page_local_copy_stages_every_index_upload`)."""
+    runner = _dense_runner(monkeypatch, [], num_blocks=8, fine_unit=None)
+    runner.model_hooks = _SideBufferHooks({"m.pool": torch.zeros(8, 4)})
+    received = []
+    monkeypatch.setattr(
+        runner_mod, "copy_pool_blocks", lambda _p, s, d: received.extend((s, d))
+    )
+
+    TPUModelRunner._apply_side_buffer_block_copies(
+        runner,
+        [
+            KVCacheBlockCopy(src_block_id=2, dst_block_id=5),
+            KVCacheBlockCopy(src_block_id=3, dst_block_id=6),
+        ],
+    )
+
+    staged = _staged_hosts(runner)
+    assert len(received) == len(staged) == 2
+    assert _ids(received) == _ids(staged)
+    assert [t.tolist() for t in received] == [[2, 3] + [0] * 6, [5, 6] + [0] * 6]
+
+
+def _side_precompile_runner(monkeypatch, side, caching=True):
+    runner = _dense_runner(monkeypatch, [], num_blocks=8, fine_unit=None)
+    runner.vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(enable_prefix_caching=caching)
+    )
+    runner.model_hooks = _SideBufferHooks(side)
+    runner.max_num_reqs = 20
+    runner._precompile_timed = lambda _name: nullcontext()
+    monkeypatch.setattr(runner_mod, "synchronize_tensors", lambda *_: None)
+    return runner
+
+
+@pytest.mark.parametrize("caching", [True, False])
+def test_side_buffers_need_one_row_per_block(monkeypatch, caching):
+    runner = _side_precompile_runner(
+        monkeypatch, {"m.pool": torch.zeros(16, 4)}, caching=caching
+    )
+    monkeypatch.setattr(runner_mod, "copy_pool_blocks", pytest.fail)
+    config = SimpleNamespace(num_blocks=8, kv_cache_groups=[object()])
+
+    with pytest.raises(ValueError, match="one row per KV block"):
+        TPUModelRunner._precompile_side_buffer_block_copies(runner, config)
+
+
+@pytest.mark.parametrize(
+    "caching,has_side,groups,lengths",
+    [
+        (True, True, 1, [8, 32]),
+        (True, True, 2, [8, 32, 128]),
+        (False, True, 1, []),
+        (True, False, 1, []),
+    ],
+)
+def test_precompile_side_buffer_copies_covers_every_group(
+    monkeypatch, caching, has_side, groups, lengths
+):
+    """With prefix caching on, the warm-up compiles the side copy at every
+    bucket length up to one pair per request and KV cache group (each group's
+    manager can copy one block per request in a step)."""
+    side = {"m.pool": torch.zeros(8, 4)} if has_side else {}
+    runner = _side_precompile_runner(monkeypatch, side, caching=caching)
+    compiled = []
+    monkeypatch.setattr(
+        runner_mod, "copy_pool_blocks", lambda _p, s, _d: compiled.append(len(s))
+    )
+    config = SimpleNamespace(num_blocks=8, kv_cache_groups=[object()] * groups)
+
+    TPUModelRunner._precompile_side_buffer_block_copies(runner, config)
+
+    assert compiled == lengths
+
+
+@pytest.mark.tpu_test
+def test_side_buffer_copy_moves_rows_on_tpu(monkeypatch):
+    import torch_tpu  # noqa: F401
+
+    device = torch.device("tpu")
+    num_blocks = 8
+    tail = torch.randn(num_blocks, 16, 128).to(torch.bfloat16)
+    pool = torch.randint(0, 256, (num_blocks, 32, 128), dtype=torch.uint8)
+    before = [tail.clone(), pool.clone()]
+    side = {"m.tail": tail.to(device), "m.pool": pool.to(device)}
+    runner = _dense_runner(monkeypatch, [], num_blocks=num_blocks, fine_unit=None)
+    runner.device = device
+    runner._free_h2d_sources = {}
+    runner.model_hooks = _SideBufferHooks(side)
+
+    TPUModelRunner._apply_side_buffer_block_copies(
+        runner,
+        [
+            KVCacheBlockCopy(src_block_id=2, dst_block_id=5),
+            KVCacheBlockCopy(src_block_id=7, dst_block_id=1),
+        ],
+    )
+
+    for got, old in zip(side.values(), before):
+        want = old.clone()
+        want[5] = old[2]
+        want[1] = old[7]
+        assert torch.equal(got.cpu(), want)

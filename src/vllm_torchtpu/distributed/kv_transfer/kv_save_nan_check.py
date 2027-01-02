@@ -135,10 +135,11 @@ class SupportsKVSaveNanCheck(Protocol):
     def wait_for_save(self, nan_check: KVSaveNanCheck | None = None) -> None: ...
 
 
-def _leaf_connectors(connector: KVConnectorBase_V1) -> Iterator[KVConnectorBase_V1]:
+def leaf_connectors(connector: KVConnectorBase_V1) -> Iterator[KVConnectorBase_V1]:
+    """The connector, or every connector a `MultiConnector` wraps."""
     if isinstance(connector, MultiConnector):
         for child in connector._connectors:
-            yield from _leaf_connectors(child)
+            yield from leaf_connectors(child)
     else:
         yield connector
 
@@ -146,7 +147,7 @@ def _leaf_connectors(connector: KVConnectorBase_V1) -> Iterator[KVConnectorBase_
 def begin_kv_save_nan_check(connector: KVConnectorBase_V1) -> KVSaveNanCheck | None:
     if any(
         isinstance(child, SupportsKVSaveNanCheck) and child.needs_kv_save_nan_check
-        for child in _leaf_connectors(connector)
+        for child in leaf_connectors(connector)
     ):
         return KVSaveNanCheck()
     return None
@@ -155,7 +156,7 @@ def begin_kv_save_nan_check(connector: KVConnectorBase_V1) -> KVSaveNanCheck | N
 def wait_for_save_with_nan_check(
     connector: KVConnectorBase_V1, nan_check: KVSaveNanCheck
 ) -> None:
-    for child in _leaf_connectors(connector):
+    for child in leaf_connectors(connector):
         if isinstance(child, SupportsKVSaveNanCheck) and child.needs_kv_save_nan_check:
             child.wait_for_save(nan_check=nan_check)
         else:

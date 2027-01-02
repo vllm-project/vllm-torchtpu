@@ -297,6 +297,7 @@ class RunnerTestHarness(TPUModelRunner):
         self.position_ids = torch.zeros(16, dtype=torch.int32, device=device)
         self.input_batch = SimpleNamespace(block_table=[])
         self._precompile_dense_kv_cache_block_copies = MagicMock()
+        self._precompile_side_buffer_block_copies = MagicMock()
         self._initialize_attention_kernels = MagicMock()
         self._precompile_substitute_placeholder_token = MagicMock()
         self._precompile_mamba_state_seed_copies = MagicMock()

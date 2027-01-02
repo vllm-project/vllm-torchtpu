@@ -23,6 +23,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
+    SlidingWindowMLASpec,
     UniformTypeKVCacheSpecs,
 )
 from vllm.v1.worker.utils import AttentionGroup
@@ -31,6 +32,7 @@ from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
 from vllm_torchtpu.kv_cache_materializer import (
     _can_allocate_attention_cache_directly,
     _pool_attention_geometry,
+    can_share_attention_cache,
     compresses_rows,
     format_kv_cache_layout_summary,
     materialize_kv_cache_tensors,
@@ -714,6 +716,35 @@ def test_unsplit_first_group_keeps_its_geometry():
         _mamba_only_config(), [[_group(0, plain)]], {0: 128}
     )
     assert spec is plain and kernel == 128
+
+
+def test_mla_window_specs_never_share_a_packed_region():
+    """A sparse MLA window spec allocates its own (nope, rope) arrays, as an
+    MLA spec does, so it never shares a packed attention region, even with a
+    plain spec of the same geometry, page and dtype."""
+    # The plain spec's native page (a 384-lane row of 4 packed fp8 slots per
+    # token); the window spec's 81,920-byte page is padded to it.
+    page = 128 * 4 * 384
+    plain = FullAttentionSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=320,
+        dtype=torch.float8_e4m3fn,
+        page_size_padded=page,
+    )
+    window = SlidingWindowMLASpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=320,
+        dtype=torch.float8_e4m3fn,
+        page_size_padded=page,
+        num_head_slots=1,
+        state_content_bytes=640,
+        sliding_window=512,
+    )
+    assert can_share_attention_cache([plain, plain], PallasAttentionBackend)
+    assert not can_share_attention_cache([plain, window], PallasAttentionBackend)
+    assert not can_share_attention_cache([window, window], PallasAttentionBackend)
 
 
 def test_compressed_mla_spec_is_not_token_split():

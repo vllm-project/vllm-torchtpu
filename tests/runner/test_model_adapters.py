@@ -341,8 +341,12 @@ def test_kv_cache_manager_delegates_spec_and_cache(monkeypatch, connector):
     assert manager.get_kv_cache_spec() == {"layer.0": "spec"}
     # The ordinary path would assert on num_blocks.
     config = NS(num_blocks=None, kv_cache_groups=["g0", "g1"])
+    manager.runner._precompile_side_buffer_block_copies = (
+        lambda c: adapter.calls.append(("side", c))
+    )
     manager.initialize_kv_cache(config)
-    assert adapter.calls == [("init", config)]
+    # The side-buffer check and warm-up run after the adapter allocates.
+    assert adapter.calls == [("init", config), ("side", config)]
     # The manager keeps the bookkeeping the adapter does not own.
     assert {
         gid: tuple(t.shape) for gid, t in manager.runner.empty_slot_mappings.items()
@@ -389,6 +393,7 @@ def _fresh_runner(enforce_eager=False):
     runner._precompile_substitute_placeholder_token = lambda: runner.precompiled.append(
         "substitute"
     )
+    runner._precompile_side_buffer_block_copies = lambda _config: None
     return runner
 
 

@@ -20,9 +20,10 @@ selection returns None and the ordinary runner and cache paths are unchanged.
 `ModelHooks` holds the runner's generic hook points, each a no-op by default
 and named for where it runs, never for a model: `on_load`,
 `profile_in_warmup`, `before_capture`,
-`after_warmup`, `try_forward`, `on_kv_cache_config`,
-`warmup_failure_is_fatal`, `sample_verify_chunk`, `verify_logits`,
-`skip_verify_precompile`, `precompile` and `get_model_all_reduce`. A factory may
+`after_warmup`, `try_forward`, `on_kv_cache_config`, `kv_cache_budget`,
+`connector_kv_caches`, `warmup_failure_is_fatal`, `sample_verify_chunk`,
+`verify_logits`, `skip_verify_precompile`, `precompile` and
+`get_model_all_reduce`. A factory may
 return a bare `ModelHooks` (the runner keeps its own inputs and cache; only
 the hooks apply) or a `ModelAdapter`, which subclasses it. `runner.model_hooks` is
 always set (`ModelHooks()` with no registration), so call sites do not branch.
@@ -36,6 +37,10 @@ receives explicit kwargs rather than consulting runner state. The optional
 hooks (`bind_draft`, `precompile_fused_inputs`, `kv_cache_memory_budget`,
 `build_attention_metadata`) are declared here with no-op defaults, so the
 runner calls them directly.
+
+`SparseMLAKVLayout` is a layer-side declaration: a model's sparse MLA layer
+class lists it as a base to tell the KV cache manager how its cache is laid
+out.
 
 The module imports no framework at load time (torch and vLLM only for type
 checking), so a model directory's import-free `register()` can call
@@ -108,6 +113,28 @@ class VerifyChunk:
     draft_chunk: Any = None
 
 
+class SparseMLAKVLayout:
+    """A sparse MLA layer that declares how its KV cache differs from pages
+    of whole blocks over the whole context.
+
+    The layer class lists this as a base and sets the attributes; the KV cache
+    manager reads them from layers of this type
+    (`kv_cache_manager.sparse_page_tokens`, `sparse_block_tokens`). A sparse
+    MLA layer of any other type keeps both defaults.
+    """
+
+    # The TP ranks that split the layer's cache by token: a rank's page holds
+    # 1/n of a block. 0: every rank keeps pages of whole blocks.
+    kv_token_shards: int = 0
+    # With `kv_token_shards`, the tokens a rank's page must hold (the layer's
+    # kernels keep the keys of a unit, such as one word of a selection mask,
+    # on one rank), so a block holds `kv_token_shards` such pages.
+    kv_shard_page_tokens: int = 0
+    # The tokens the layer's KV group keeps (vLLM gives it a sliding-window
+    # group), or None for a cache over the whole context.
+    kv_sliding_window: int | None = None
+
+
 class ModelHooks:
     """Generic runner hook points; every default leaves the runner's own
     path unchanged. Subclass and override the ones a model needs."""
@@ -138,6 +165,36 @@ class ModelHooks:
     def on_kv_cache_config(self, runner: Any, kv_cache_config: Any) -> None:
         """`initialize_kv_cache`, after the runner set its prefill checkpoint
         units and before the cache is allocated."""
+
+    def kv_cache_budget(self, runner: Any, available: int) -> int:
+        """The part of the measured KV budget (`available` bytes) the KV
+        cache may take.
+
+        A model that keeps per-block state outside its KV cache spec (side
+        buffers addressed by the block table) returns less, so the blocks
+        vLLM sizes from the budget leave room for that state.
+        """
+        del runner
+        return available
+
+    def connector_kv_caches(self, runner: Any) -> dict[str, torch.Tensor]:
+        """Per-block side buffers (first dimension: the KV block count) that
+        the host KV offload saves and loads with each block, keyed by a name
+        no KV cache layer uses; the runner registers them with the KV caches.
+        The runner also copies their rows with the KV blocks that the
+        scheduler copies (copy-on-write of a partial prefix-cache hit).
+
+        Only `TPURaidenOffloadingConnector` moves them, and only for a
+        multi-shape KV layout, which it registers array by array (MLA caches
+        of two geometries, or `SharedFeatures.sparse_mla_kv_arrays_multi_shape`).
+        Any other KV connector (P/D included), a layout of one array per
+        block, pipeline parallelism and `staging_blocks` raise with a
+        non-empty result. A model that returns any registers
+        `connector_side_bytes` with its adapter, so the host store sizes each
+        host block with them within `cpu_bytes_to_use`.
+        """
+        del runner
+        return {}
 
     def sample_verify_chunk(self, runner: Any, chunk: VerifyChunk) -> Any | None:
         """Top of `_sample_spec_verify_chunk`: the chunk's
@@ -317,24 +374,36 @@ class ModelAdapter(ModelHooks, abc.ABC):
 
 ModelAdapterFactory = Callable[[Any], ModelHooks | None]
 ModelSetup = Callable[[Any], None]
+ConnectorSideBytes = Callable[[Any, Any], int]
 
 _FACTORIES: dict[str, ModelAdapterFactory] = {}
 _SETUPS: dict[str, ModelSetup] = {}
+_SIDE_BYTES: dict[str, ConnectorSideBytes] = {}
 
 
 def register_model_adapter(
     architectures: Iterable[str],
     factory: ModelAdapterFactory,
     setup: ModelSetup | None = None,
+    *,
+    connector_side_bytes: ConnectorSideBytes | None = None,
 ) -> None:
     """Serve `architectures` with the hooks or adapter `factory(runner)`
     returns; `setup(vllm_config)`, if given, runs at the start of the
-    runner's ``__init__``.
+    runner's ``__init__``. `connector_side_bytes(vllm_config,
+    kv_cache_config)`, if given, gives the bytes per KV block of the side
+    buffers the hooks' `connector_kv_caches` returns
+    (`connector_side_bytes_per_block`). The scheduler and every worker call
+    it, so it may read only fields that every process sees with the same
+    value, as `SharedFeatures` requires. `cache_config.block_size` isn't
+    one: the engine core may lower it to the smallest prefix-cacheable group
+    block before it builds the scheduler.
 
     Called from a model directory's registration hook. A later registration
     for the same architecture replaces the earlier one. Raises `TypeError`
-    for a bare string, a non-string architecture or a non-callable `factory`
-    or `setup`, and `ValueError` for no architectures or an empty name.
+    for a bare string, a non-string architecture or a non-callable `factory`,
+    `setup` or `connector_side_bytes`, and `ValueError` for no architectures
+    or an empty name.
     """
     if isinstance(architectures, str):
         raise TypeError(
@@ -353,6 +422,10 @@ def register_model_adapter(
         raise TypeError(f"model adapter factory {factory!r} is not callable")
     if setup is not None and not callable(setup):
         raise TypeError(f"model setup {setup!r} is not callable")
+    if connector_side_bytes is not None and not callable(connector_side_bytes):
+        raise TypeError(
+            f"connector_side_bytes {connector_side_bytes!r} is not callable"
+        )
     for arch in architectures:
         previous = _FACTORIES.get(arch)
         if previous is not None and previous is not factory:
@@ -364,6 +437,10 @@ def register_model_adapter(
             _SETUPS.pop(arch, None)
         else:
             _SETUPS[arch] = setup
+        if connector_side_bytes is None:
+            _SIDE_BYTES.pop(arch, None)
+        else:
+            _SIDE_BYTES[arch] = connector_side_bytes
 
 
 def run_model_setup(vllm_config: Any) -> None:
@@ -372,6 +449,24 @@ def run_model_setup(vllm_config: Any) -> None:
     setup = _SETUPS.get(str(getattr(model_config, "architecture", "")))
     if setup is not None:
         setup(vllm_config)
+
+
+def connector_side_bytes_per_block(vllm_config: Any, kv_cache_config: Any) -> int:
+    """Bytes per KV block, on each rank, of the side buffers that the model's
+    `ModelHooks.connector_kv_caches` returns, from the `connector_side_bytes`
+    its registration gave; 0 without one.
+
+    The host KV store sizes its blocks from it in the scheduler and in every
+    worker, before the model allocates the buffers. The runner checks the
+    buffers it registers against it.
+    """
+    side_bytes = _SIDE_BYTES.get(vllm_config.model_config.architecture)
+    if side_bytes is None:
+        return 0
+    value = int(side_bytes(vllm_config, kv_cache_config))
+    if value < 0:
+        raise ValueError(f"connector_side_bytes gave {value} bytes per block")
+    return value
 
 
 def select_model_adapter(runner: Any) -> ModelHooks | None:

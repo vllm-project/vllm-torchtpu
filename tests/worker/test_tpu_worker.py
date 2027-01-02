@@ -37,7 +37,7 @@ import vllm_torchtpu as plugin
 from vllm_torchtpu import patch_registry, tpu_info, utils
 from vllm_torchtpu.distributed.pp_slices import PipelineSlices
 from vllm_torchtpu.distributed.sequence_parallel import SequenceParallelLinear
-from vllm_torchtpu.runner.model_adapters import ModelAdapter
+from vllm_torchtpu.runner.model_adapters import ModelAdapter, ModelHooks
 from vllm_torchtpu.runner.routed_experts import RoutedExpertsCapture
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.worker import cpu_pinning, tpu_worker
@@ -1122,6 +1122,116 @@ def test_determine_available_memory_takes_the_model_adapter_budget(
     assert worker.determine_available_memory() == expected * utils.GBYTES
 
 
+@pytest.mark.parametrize(
+    "dp_size, expert_parallel, peer_gb, sized_gb, seen_gb, expected_gb",
+    [
+        # The measured 6 GiB (7 GiB minus the 1 GiB reserve); a third stays.
+        (1, False, 0, None, 6, 2),
+        # Before the minimum across EP/DP engines: a peer with 1.5 GiB wins.
+        (2, True, 1.5, None, 6, 1.5),
+        # After the adapter's budget, which replaces the measured one.
+        (1, False, 0, 9, 9, 3),
+    ],
+)
+def test_determine_available_memory_leaves_the_model_hooks_share(
+    monkeypatch, dp_size, expert_parallel, peer_gb, sized_gb, seen_gb, expected_gb
+):
+    """A model that keeps per-block state outside its KV cache spec takes its
+    share out of the budget before the KV blocks are sized from it: after the
+    adapter's budget and before the minimum across EP/DP engines. The worker
+    logs the lowered budget."""
+    worker = _ep_dp_worker(
+        monkeypatch,
+        dp_size=dp_size,
+        expert_parallel=expert_parallel,
+        local=7 * utils.GBYTES,
+        peer=int(peer_gb * utils.GBYTES),
+    )
+    worker.model_runner.post_profile_hbm_reserves.return_value = utils.HbmReserves(
+        kv_connector=utils.GBYTES,
+        lora_slot_write=0,
+        pp_handoff=0,
+        routed_experts=0,
+    )
+    seen = []
+
+    class Hooks(ModelHooks):
+        def kv_cache_budget(self, runner, available):
+            seen.append((runner, available))
+            return available // 3
+
+    class Adapter(ModelAdapter):
+        bind_model = begin_step = prepare_inputs = dummy_run = None
+        get_kv_cache_spec = initialize_kv_cache = None
+
+        def kv_cache_memory_budget(self):
+            return sized_gb * utils.GBYTES
+
+    worker.model_runner.model_hooks = Hooks()
+    if sized_gb is not None:
+        worker.model_runner.model_adapter = Adapter()
+    log = MagicMock()
+    monkeypatch.setattr(tpu_worker, "logger", log)
+
+    assert worker.determine_available_memory() == int(expected_gb * utils.GBYTES)
+    assert seen == [(worker.model_runner, seen_gb * utils.GBYTES)]
+    hook_logs = [
+        c for c in log.info.call_args_list if "kv_cache_budget hook" in c.args[0]
+    ]
+    assert len(hook_logs) == 1
+
+
+def test_out_of_memory_error_names_the_model_hooks_share(monkeypatch):
+    """When the hook's share leaves nothing, the error shows that share."""
+    worker = _ep_dp_worker(
+        monkeypatch, dp_size=1, expert_parallel=False, local=2 * utils.GBYTES, peer=0
+    )
+
+    class Hooks(ModelHooks):
+        def kv_cache_budget(self, runner, available):
+            return 0
+
+    worker.model_runner.model_hooks = Hooks()
+    with pytest.raises(ValueError, match=r"model_kv_state_gb=2\.0GiB"):
+        worker.determine_available_memory()
+
+
+def test_kv_cache_budget_hook_is_skipped_without_a_budget(monkeypatch):
+    """With the budget already below zero the hook doesn't run: a hook that
+    clamps to zero would hide the deficit and blame the model's share."""
+    worker = _ep_dp_worker(
+        monkeypatch, dp_size=1, expert_parallel=False, local=0, peer=0
+    )
+    budget = utils.HbmBudget(
+        total_limit=32 * utils.GBYTES,
+        total_used=18 * utils.GBYTES,
+        cap=19 * utils.GBYTES,
+        available=utils.GBYTES,
+    )
+    monkeypatch.setattr(utils, "compute_hbm_budget", lambda *_: budget)
+    worker.model_runner.post_profile_hbm_reserves.return_value = utils.HbmReserves(
+        kv_connector=2 * utils.GBYTES,
+        lora_slot_write=0,
+        pp_handoff=0,
+        routed_experts=0,
+    )
+    seen = []
+
+    class Hooks(ModelHooks):
+        def kv_cache_budget(self, runner, available):
+            seen.append(available)
+            return max(available, 0)
+
+    worker.model_runner.model_hooks = Hooks()
+    with pytest.raises(ValueError) as error:
+        worker.determine_available_memory()
+
+    assert seen == []
+    message = str(error.value)
+    assert "by 1.0GiB" in message
+    assert "kv_cache_budget" not in message
+
+
 def test_out_of_memory_error_shows_the_lora_reserve(monkeypatch):
     """The used HBM is under the cap and only the LoRA reserve pushes the
     budget below zero, so the error must show the reserve and name the LoRA
@@ -1154,6 +1264,8 @@ def test_out_of_memory_error_shows_the_lora_reserve(monkeypatch):
     assert "by 1.0GiB" in message
     assert "--max-loras" in message
     assert "--max-num-seqs" not in message
+    # The model takes no share through its kv_cache_budget hook.
+    assert "kv_cache_budget" not in message
 
 
 def test_out_of_memory_error_shows_the_routed_experts_reserve(monkeypatch):

@@ -1227,6 +1227,7 @@ class TestStagedNamespaceAndSpec(unittest.TestCase):
             ),
             patch.object(store, "resolve_block_major_contract", return_value=None),
             patch.object(store, "multi_shapes_kv_leaf_counts", return_value=()),
+            patch.object(store, "multi_shapes_mla_leaf_counts", return_value=()),
             patch.object(store, "derive_offload_namespace", return_value=b"\0" * 16),
         ):
 
@@ -1270,6 +1271,7 @@ class TestStagedNamespaceAndSpec(unittest.TestCase):
             ),
             patch.object(store, "resolve_block_major_contract", return_value=None),
             patch.object(store, "multi_shapes_kv_leaf_counts", return_value=()),
+            patch.object(store, "multi_shapes_mla_leaf_counts", return_value=()),
             patch.object(store, "derive_offload_namespace", return_value=b"\0" * 16),
         ):
             store.record_all_ranks_kv_bytes_per_block(worker_cfgs)

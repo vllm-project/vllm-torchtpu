@@ -12,17 +12,26 @@ hooks for its opt-in features. The CPU tests in
 
 ## Registration
 
-A model directory calls
-`register_model_adapter(architectures, factory, setup=None)` from its
-registration hook. `architectures` is a collection of architecture names (a
-bare string, an empty collection, an empty name or a non-callable `factory` or
-`setup` raises). If a different factory is registered for the same
-architecture, it replaces the earlier one with a warning.
+A model directory calls `register_model_adapter(architectures, factory,
+setup=None, *, connector_side_bytes=None)` from its registration hook.
+`architectures` is a collection of architecture names (a bare string, an empty
+collection, an empty name or a non-callable `factory`, `setup` or
+`connector_side_bytes` raises). If a different factory is registered for the
+same architecture, it replaces the earlier one with a warning.
 
 - `setup(vllm_config)`, if given, runs first thing in
   `TPUModelRunner.__init__` for that architecture, for what the model needs
   registered before the runner builds (its proposer, compile key or shared
   feature plan).
+- `connector_side_bytes(vllm_config, kv_cache_config)`, if given, returns the
+  bytes per KV block, on each rank, of the buffers that `connector_kv_caches`
+  returns. The host KV store sizes its blocks from it in the scheduler and in
+  every worker, before the model allocates the buffers. The runner raises
+  `ValueError` when the buffers it registers take other bytes per block. It
+  may read only fields that every process sees with the same value, as
+  `SharedFeatures` requires. `cache_config.block_size` isn't one: the engine
+  core may lower it to the smallest prefix-cacheable group block before it
+  builds the scheduler.
 - `TPUModelRunner.load_model` calls `factory(runner)` for
   `model_config.architecture`, before weight loading. The factory returns one
   of:
@@ -70,6 +79,8 @@ path unchanged. A model overrides only the hooks it needs, in its
 | `after_warmup(runner)` | End of `capture_model`; every later step serves real requests. | No-op. | Also runs with `enforce_eager`. |
 | `try_forward(runner, inputs)` | Start of `forward_model`, with its arguments as `ForwardInputs`. | `None`: the stock model forward. | A result `(hidden_states, aux_hidden_states)` replaces the forward, so it must have the stock shapes and layout. |
 | `on_kv_cache_config(runner, kv_cache_config)` | `initialize_kv_cache`, after the prefill checkpoint units are set, before the cache is allocated. | No-op. | Must not allocate the cache; a `ModelAdapter` does that in `initialize_kv_cache`. |
+| `kv_cache_budget(runner, available)` | `TPUWorker.determine_available_memory`, after the HBM reserves and an adapter's `kv_cache_memory_budget`, before the minimum across EP/DP engines; also `KVCacheManager._available_kv_cache_hbm` for the block-count override paths. | `available`: the whole measured budget. | Returns the bytes the KV cache may take. A model that keeps per-block state outside its KV cache spec (buffers addressed by the block table, which it allocates itself, for example in `on_kv_cache_config`) returns less, so the blocks sized from the budget leave room for that state. The worker logs a budget the hook lowers. |
+| `connector_kv_caches(runner)` | `KVCacheManager._register_kv_connector`, when a KV connector is configured; `TPUModelRunner._update_states`, when the scheduler copies KV blocks; `KVCacheManager.initialize_kv_cache`, which checks one row per KV block and, with prefix caching on, warms the copy. | `{}`. | Per-block side buffers (first dimension: the KV block count), keyed by names no KV cache layer uses. The runner copies their rows with the KV blocks that the scheduler copies (copy-on-write of a partial prefix-cache hit). Only `TPURaidenOffloadingConnector` saves and loads them with their blocks, and only for a multi-shape KV layout (MLA caches of two geometries, or `SharedFeatures.sparse_mla_kv_arrays_multi_shape`), which it registers array by array. Any other connector (P/D included), a layout of one array per block, pipeline parallelism and `staging_blocks` raise. A model that returns any registers `connector_side_bytes`, so the host store sizes its blocks with them within `cpu_bytes_to_use`. |
 | `sample_verify_chunk(runner, chunk)` | Top of `_sample_spec_verify_chunk`, with its arguments as `VerifyChunk`. | `None`: the stock rejection sampler. | A result is the chunk's `[num_reqs, 1 + K]` selected tokens. When `chunk.mamba_indices` is set (the verify loop of `sample_tokens`), a result may instead be `(tokens, read_offsets)`, when the model's verify program also wrote the chunk's post-verify mamba read offsets: `sample_tokens` then uses these offsets and skips its own read-offset update (`_update_mamba_slot_read_offsets`). A model that samples a non-greedy chunk itself takes the runner's sampling parameters and random draws, in the runner's order, from `runner/spec_verify_inputs.py` (`verify_inputs`; `warm_verify_inputs` for its `precompile`), so its tokens match the stock verify for the same seed. |
 | `verify_logits(runner, scheduler_output, hidden_states, logits_indices, md=None, cur_start_idx=0, cur_end_idx=0)` | `execute_model`, for each spec-verify chunk, with the chunk's spec-decode metadata `md` and its input-batch rows `[cur_start_idx, cur_end_idx)`. | `None`: the stock logits. | Not called for top-tokens or distributed-sampling chunks, nor in a step where a request asks for logprobs (`gather_logprobs` reads the stock logits). A result that is not stock logits needs a `sample_verify_chunk` that reads it. Under data-parallel lockstep, an idle engine's `_dummy_run` issues `compute_selected_logits` for the step, so a result must come from the same TP collective as `compute_selected_logits`, or the busy and idle engines wait on different collectives. |
 | `precompile(runner)` | `capture_model`, after the stock spec-decode precompiles (after the stock passes without an async drafter), inside `_precompile_timed` (no_grad). | No-op. | Not called with `enforce_eager`. Runs after the KV cache is sized: programs warmed here keep HBM that the KV budget does not subtract, so measure HBM after `capture_model` when a model adds programs here. |
@@ -97,6 +108,26 @@ by subclassing `TpuOwnedKVCache`
   must be `num_blocks`, the spec's page size must match `kv_cache_shape(1)`,
   and all layers sharing a KV cache group must return the same shape.
   `TpuOwnedKVCache` is not supported in models with Mamba layers.
+
+## Sparse MLA KV layouts (`SparseMLAKVLayout`)
+
+A sparse MLA layer can declare how its KV cache differs from pages of whole
+blocks over the whole context. Its class lists `SparseMLAKVLayout`
+(`src/vllm_torchtpu/runner/model_adapters.py`) as a base and sets three
+attributes:
+
+- `kv_token_shards`: the TP ranks that split the layer's cache by token. A
+  rank's page then holds 1/n of a block. 0 keeps pages of whole blocks.
+- `kv_shard_page_tokens`: with `kv_token_shards`, the tokens a rank's page
+  holds. A block must be `kv_token_shards x kv_shard_page_tokens` tokens,
+  else the spec pass raises.
+- `kv_sliding_window`: the tokens the layer keeps. vLLM gives the layer a
+  sliding-window group, which needs the hybrid KV cache manager. None keeps
+  the whole context.
+
+The runner publishes the page the layer allocates. It raises when it would
+pin one page size for every attention layer, because that page would drop
+the declared split or window.
 
 ## Supported configurations and limits
 
@@ -130,7 +161,8 @@ unless `supports_pipeline_parallel = True`.
   (`_warmup_spec_batch`) and the retry in `_warmup_spec_decode`.
   `tests/runner/test_kv_save_nan_check.py` runs `execute_model` through the
   adapter path over two chunks, and `tests/worker/test_tpu_worker.py` covers
-  the adapter KV budget.
+  the adapter KV budget and `kv_cache_budget`; `tests/runner/test_kv_cache_manager.py`
+  and `tests/runner/test_kv_cache_block_copies.py` cover `connector_kv_caches`.
 - TPU CI: the first in-tree adapter lands in its model directory
   (`src/vllm_torchtpu/models/<model>/experimental/`) together with an
   end-to-end TPU CI test of that model, which runs every hook above on a TPU

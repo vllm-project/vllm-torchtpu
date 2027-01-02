@@ -119,7 +119,7 @@ from vllm.v1.kv_offload.base import (
 from vllm.v1.kv_offload.config import OffloadingConfig
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
-from vllm_torchtpu import envs, rope_in_graph_flag
+from vllm_torchtpu import envs, model_features, rope_in_graph_flag
 from vllm_torchtpu.block_major_pool import unified_block_major_enabled
 from vllm_torchtpu.core.kv_cache_compat import (
     KVCacheLayerEntry,
@@ -146,6 +146,7 @@ from vllm_torchtpu.offload.raiden_staging import (
     STAGING_BLOCKS_KEY,
     parse_staging_blocks,
 )
+from vllm_torchtpu.runner.model_adapters import connector_side_bytes_per_block
 
 if TYPE_CHECKING:
     import torch
@@ -480,8 +481,14 @@ def has_multi_shapes_kv_caches() -> bool:
     drafter's full-attention K/V layers (DeepSeek-V3 with an EAGLE drafter)
     is not multi-shape: it goes down the single-shape path of
     `resolve_kernel_geometry`, which rejects it, as on main. The per-array
-    path takes full-attention leaves only next to MLA-family layers of two
-    or more geometries (MiniMax M3 with its DSpark drafter).
+    path takes full-attention leaves next to MLA-family layers of two or
+    more geometries (MiniMax M3 with its DSpark drafter), or of one geometry
+    when the model declares its cache multi-shape (below).
+
+    A model directory whose runner splits each sparse-MLA layer's cache into
+    (nope, rope) arrays of different shapes declares its cache multi-shape
+    with one geometry too (`SharedFeatures.sparse_mla_kv_arrays_multi_shape`),
+    so the path then takes full-attention leaves next to one geometry.
 
     Raises RuntimeError when nothing was recorded.
     """
@@ -489,7 +496,9 @@ def has_multi_shapes_kv_caches() -> bool:
     geometries = {
         _attention_geometry_key(leaf) for leaf in leaves if _is_mla_family_leaf(leaf)
     }
-    return len(geometries) > 1
+    if len(geometries) != 1:
+        return len(geometries) > 1
+    return model_features.current().sparse_mla_kv_arrays_multi_shape
 
 
 def _ignore_evictions(evicted_hashes: list[bytes]) -> None:
@@ -1876,9 +1885,11 @@ def derive_offload_namespace(
     block_major_contract: BlockMajorContract | None = None,
     offloaded_group_ids: tuple[int, ...] | None = None,
     kv_leaf_counts: tuple[tuple[tuple[int, ...], int], ...] = (),
+    mla_leaf_counts: tuple[tuple[tuple[Any, ...], int], ...] = (),
     drafter_model: tuple[str | None, str | None] | None = None,
     skip_draft_kv: bool = False,
     staged_rows: bool = False,
+    side_bytes_per_block: int = 0,
 ) -> bytes:
     """Derive a deterministic compatibility namespace prefixed to every store and
     registry key.
@@ -1894,11 +1905,14 @@ def derive_offload_namespace(
     - Hash scheme: prefix caching algorithm and namespace version salt.
     - Layout contract: block-major layout version, row bytes, and logical fingerprint.
     - Multi-shape layouts: the number of full-attention (K/V) layers of each
-      geometry (`multi_shapes_kv_leaf_counts`), when there are any.
+      geometry (`multi_shapes_kv_leaf_counts`), when there are any, and of
+      MLA-family layers of each page (`multi_shapes_mla_leaf_counts`).
     - Speculative decoding: the drafter model and revision, whose K/V layers
       are stored with the target's.
     - Rotary mode: whether `tpu_rope_in_graph` is on, which changes the
       cos/sin values that rotate K before it is stored.
+    - Side buffers: the bytes per block of the model's per-block side buffers
+      (`connector_side_bytes_per_block`), when it has any.
 
     Returns:
         A 16-byte SHA-256 digest unique to this engine and layout configuration.
@@ -1954,6 +1968,10 @@ def derive_offload_namespace(
         # The shape set keeps one entry per distinct array; drafters of other
         # depths hold other bytes per block.
         material_fields += ("tpu-raiden-offload-ns4-kv-leaves", kv_leaf_counts)
+    if mla_leaf_counts:
+        # The shape set gives MLA caches rows of tokens; layouts whose pages
+        # differ store different bytes per block.
+        material_fields += ("tpu-raiden-offload-ns8-mla-leaves", mla_leaf_counts)
     if drafter_model is not None:
         # Two drafters of one geometry store different K/V.
         material_fields += ("tpu-raiden-offload-ns5-drafter", drafter_model)
@@ -1968,6 +1986,8 @@ def derive_offload_namespace(
         # Staged multi-shape offload (`raiden_staging`): a host block is one
         # row of every page back to back, not one slot per array.
         material_fields += ("tpu-raiden-offload-ns5-staged-rows",)
+    if side_bytes_per_block:
+        material_fields += ("tpu-raiden-offload-ns7-side-buffers", side_bytes_per_block)
     material = repr(material_fields)
     return hashlib.sha256(material.encode()).digest()[:16]
 
@@ -2110,8 +2130,9 @@ def _resolve_multi_shapes_kv_geometry(
     leaf per group (#3688).
 
     `resolve_kernel_geometry` calls it only when `has_multi_shapes_kv_caches`
-    holds, so full-attention leaves come here only next to MLA-family
-    layers of two or more geometries.
+    holds, so full-attention leaves come here next to MLA-family layers of
+    two or more geometries, or of one geometry when the model declares its
+    cache multi-shape (`SharedFeatures.sparse_mla_kv_arrays_multi_shape`).
     """
     leaves = [
         leaf
@@ -2178,6 +2199,25 @@ def multi_shapes_kv_leaf_counts(
         shape = multi_shapes_leaf_block_shape(vllm_config, leaf)
         if shape is not None:
             counts[shape] += count
+    return tuple(sorted(counts.items()))
+
+
+def multi_shapes_mla_leaf_counts() -> tuple[tuple[tuple[Any, ...], int], ...]:
+    """How many MLA-family layers of all workers have each spec type and
+    `_attention_geometry_key` (the dtype by name, so the keys sort), sorted.
+
+    `multi_shapes_leaf_block_shape` gives an MLA cache rows of tokens, so two
+    layouts whose pages differ (a cache split by token over the ranks, another
+    rope layout) give the same shape set. The counts key the offload
+    namespace. Read from the recorded per-layer specs, so the scheduler and
+    the workers count alike.
+    """
+    counts: Counter[tuple[Any, ...]] = Counter()
+    for leaf in _require_all_ranks_leaf_kv_cache_specs():
+        if _is_mla_family_leaf(leaf):
+            block, heads, head, dtype, page = _attention_geometry_key(leaf)
+            kind = type(unwrap_layer_spec(leaf)).__name__
+            counts[(kind, block, heads, head, str(dtype), page)] += 1
     return tuple(sorted(counts.items()))
 
 
@@ -3209,11 +3249,36 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                 )
             else:
                 per_rank_payloads = None
+        # The model's per-block side buffers (`ModelHooks.connector_kv_caches`)
+        # travel with their blocks, so each host block holds them too.
+        self.side_bytes_per_block = connector_side_bytes_per_block(
+            vllm_config, kv_cache_config
+        )
+        if self.side_bytes_per_block and parallel.pp_size > 1:
+            raise NotImplementedError(
+                "TPURaidenOffloadingConnector: the model's per-block side "
+                "buffers are sized for one pipeline stage; pipeline "
+                "parallelism isn't supported with them"
+            )
+        bytes_per_block_all_ranks += self.side_bytes_per_block * self.world_size
         assert bytes_per_block_all_ranks > 0
         self.bytes_per_block_all_ranks = bytes_per_block_all_ranks
         # Block-major HBM staging for multi-shape KV (`raiden_staging`): each
         # block moves as one DMA of a staging row instead of one per array.
         self.staging_blocks = parse_staging_blocks(self.extra_config)
+        if self.staging_blocks and self.side_bytes_per_block:
+            raise NotImplementedError(
+                f"TPURaidenOffloadingConnector: {STAGING_BLOCKS_KEY} doesn't "
+                "stage the model's per-block side buffers"
+            )
+        if self.side_bytes_per_block and not is_multi_shapes_geometry(per_block_shape):
+            raise NotImplementedError(
+                "TPURaidenOffloadingConnector: the model's per-block side "
+                "buffers register array by array, which needs a multi-shape "
+                "KV layout (MLA caches of two geometries, or "
+                "SharedFeatures.sparse_mla_kv_arrays_multi_shape); this "
+                "layout registers one array per block"
+            )
         # Host bytes one block takes over all ranks. With staging rows every
         # rank registers its host blocks at its own tile-padded row size
         # (`_init_staging`), so the budget is spent at the sum of each rank's
@@ -3288,6 +3353,11 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                 if is_multi_shapes_geometry(per_block_shape)
                 else ()
             ),
+            mla_leaf_counts=(
+                multi_shapes_mla_leaf_counts()
+                if is_multi_shapes_geometry(per_block_shape)
+                else ()
+            ),
             drafter_model=(
                 None
                 if speculative_config is None
@@ -3296,6 +3366,7 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             rope_in_graph=rope_in_graph_flag.in_graph_enabled(vllm_config),
             skip_draft_kv=self.skip_draft_kv,
             staged_rows=self.staging_blocks > 0,
+            side_bytes_per_block=self.side_bytes_per_block,
         )
 
         # Shared-memory host pools (RAIDEN_SHM_KEY) are currently unsupported.
