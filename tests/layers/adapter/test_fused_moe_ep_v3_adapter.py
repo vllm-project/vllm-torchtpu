@@ -35,6 +35,7 @@ from vllm_torchtpu.kernels.fused_moe.v3 import layout as kernel_layout
 from vllm_torchtpu.layers.adapter import (
     expert_placement,
     moe_routing,
+    sequence_parallel,
     token_padding,
 )
 from vllm_torchtpu.layers.adapter import fused_moe_ep_v3 as v3
@@ -63,6 +64,9 @@ def _mesh(ep=EP, platform="tpu", device_kind="TPU7x"):
 
 @pytest.fixture
 def groups(monkeypatch):
+    # An engine without a drafter: the row threshold follows the model alone.
+    monkeypatch.setattr(sequence_parallel, "_HAS_DRAFTER", False)
+
     def set_layout(dp, tp):
         monkeypatch.setattr(
             parallel_state, "model_parallel_is_initialized", lambda: True
@@ -112,13 +116,47 @@ def test_few_token_cap_must_reach_the_fused_gate_across_the_node(groups, cap, me
             v3.check_kernel_threshold(ep=8, tp=1, lowtok_cap=cap)
 
 
-def test_tensor_parallel_gate_refuses_a_first_sliced_bucket_below_it(groups):
-    """TP8 (gate 33): every sequence-parallel step is sliced, so the first
-    sliced bucket is one row, below the gate, and a few-token cap is
-    refused."""
+@pytest.mark.parametrize("threshold", [0, 256])
+def test_tensor_parallel_gate_refuses_a_first_sliced_bucket_below_it(
+    groups, monkeypatch, threshold
+):
+    """TP8 (gate 33) at a sequence-parallel threshold of 0 (the default: every
+    sequence-parallel step is sliced, so the first sliced bucket is one row)
+    or 256 (32 rows per rank): the first sliced bucket is below the gate, so
+    a few-token cap is refused."""
+    monkeypatch.setattr(sequence_parallel, "DEFAULT_MIN_ROWS", threshold)
     groups(1, 8)
     with pytest.raises(ValueError, match="leave steps between the two kernels"):
         v3.check_kernel_threshold(ep=8, tp=8, lowtok_cap=448)
+
+
+def test_tensor_parallel_gate_is_checked_at_the_first_sliced_bucket(
+    groups, monkeypatch
+):
+    """TP8 at a 512-row sequence-parallel threshold (the value the TP8 decode
+    legs ran; the threshold defaults to 0 until a model follows each step's
+    form): 64 rows per rank at the first sliced bucket, which meets the TP8
+    gate of 33."""
+    monkeypatch.setattr(sequence_parallel, "DEFAULT_MIN_ROWS", 512)
+    groups(1, 8)
+    v3.check_kernel_threshold(ep=8, tp=8, lowtok_cap=448)
+
+
+@pytest.mark.parametrize("layout", [(1, 8), (4, 2)])
+def test_a_model_that_follows_the_step_form_meets_the_few_token_kernel(
+    groups, monkeypatch, layout
+):
+    """With the threshold at 0 (no model follows each step's form) the fused
+    kernel and the few-token kernel (448-row cap) leave rows to neither under
+    TP; once the Qwen3.5 model patch follows the form, the per-layout
+    thresholds (512 at TP8, 64 at DP4 x TP2) meet the step gates (33, 32)."""
+    groups(*layout)
+    dp, tp = layout
+    monkeypatch.setattr(sequence_parallel, "_FOLLOWS_STEP_FORM", False)
+    with pytest.raises(ValueError, match="leave steps between the two kernels"):
+        v3.check_kernel_threshold(ep=dp * tp, tp=tp, lowtok_cap=448)
+    sequence_parallel.follow_step_form()
+    v3.check_kernel_threshold(ep=dp * tp, tp=tp, lowtok_cap=448)
 
 
 def _layer(slots, primaries=None, hidden=128, inter=256):
@@ -645,6 +683,46 @@ def test_the_kernel_threshold_is_checked_for_armed_layers_only(armed, monkeypatc
     assert checked == []
     assert _prebuild(_layer(slots=4))
     assert checked == [(EP, 1)]
+
+
+def test_a_draft_load_checks_the_threshold_for_the_configs_layout(groups, monkeypatch):
+    """A replicated draft loads with the TP group collapsed to width 1, while
+    the config in context keeps the deployment's TP8. The check reads the
+    gate and the sequence-parallel threshold for TP8 (33 per rank, 64 rows
+    per rank from a 512-row threshold), as the TP width it is given is.
+    The collapsed layout (1, 1) has no table entry, so its threshold is
+    STEP_FORM_MIN_ROWS, set to 0 here: read off the collapsed group, the
+    first sliced bucket is one row, below either gate (33, or (1, 1)'s 64),
+    and the check refuses the cap."""
+    monkeypatch.setattr(sequence_parallel, "_FOLLOWS_STEP_FORM", True)
+    monkeypatch.setattr(sequence_parallel, "STEP_FORM_MIN_ROWS", 0)
+    monkeypatch.setitem(sequence_parallel._MIN_ROWS_BY_LAYOUT, (1, 8), 512)
+    groups(1, 1)
+    monkeypatch.setattr("vllm.config.vllm._current_vllm_config", _config(1, 8))
+    v3.check_kernel_threshold(ep=8, tp=8, lowtok_cap=448)
+    # Without a config in context the groups decide, as before: the collapsed
+    # group refuses the cap and TP8's groups meet it.
+    monkeypatch.setattr("vllm.config.vllm._current_vllm_config", None)
+    with pytest.raises(ValueError, match="leave steps between the two kernels"):
+        v3.check_kernel_threshold(ep=8, tp=8, lowtok_cap=448)
+    groups(1, 8)
+    v3.check_kernel_threshold(ep=8, tp=8, lowtok_cap=448)
+
+
+def test_a_draft_load_checks_the_cap_against_the_configs_step_gate(groups, monkeypatch):
+    """The gate half of the same read. The config in context says DP4xTP2
+    (gate 32) while the draft's TP group is collapsed to (4, 1) (gate 64).
+    Both layouts get a 64-row threshold, so the first sliced bucket is 32 rows
+    per rank either way and only the gate differs: it meets the config's gate
+    and is below the collapsed group's."""
+    monkeypatch.setattr(sequence_parallel, "DEFAULT_MIN_ROWS", 64)
+    groups(4, 1)
+    monkeypatch.setattr("vllm.config.vllm._current_vllm_config", _config(4, 2))
+    v3.check_kernel_threshold(ep=8, tp=2, lowtok_cap=64)
+    # Without a config in context the groups decide, and their gate refuses.
+    monkeypatch.setattr("vllm.config.vllm._current_vllm_config", None)
+    with pytest.raises(ValueError, match="leave steps between the two kernels"):
+        v3.check_kernel_threshold(ep=8, tp=2, lowtok_cap=64)
 
 
 def test_a_draft_load_logs_the_configs_step_gate(armed, groups, monkeypatch):

@@ -44,13 +44,32 @@ def configure_sp_moe():
         yield _configure_sequence_parallel_moe
 
 
+@pytest.fixture(autouse=True)
+def _restore_the_drafter_record(monkeypatch):
+    """_configure_sequence_parallel_moe records whether a drafter runs; keep
+    that record from leaking into later tests."""
+    from vllm_torchtpu.layers.adapter import sequence_parallel
+
+    monkeypatch.setattr(sequence_parallel, "_HAS_DRAFTER", False)
+
+
+@pytest.fixture
+def all_buckets_sequence_parallel(monkeypatch):
+    """A threshold of 1 row: no bucket runs replicated, so every one must split."""
+    from vllm_torchtpu.layers.adapter import sequence_parallel
+
+    monkeypatch.setattr(sequence_parallel, "DEFAULT_MIN_ROWS", 1)
+
+
+@pytest.mark.usefixtures("all_buckets_sequence_parallel")
 @pytest.mark.parametrize(
     ("tp", "dp", "original", "expected"),
     [
         (8, 1, [8, 16, 24, 32, 48, 64, 128, 256], [16, 32, 64, 128, 256]),
         (4, 1, [4, 8, 16, 24, 32, 64], [8, 16, 32, 64]),
         (2, 1, [2, 4, 8, 16, 32], [4, 8, 16, 32]),
-        # _configure_sequence_parallel_moe does not read data_parallel_size;
+        # With every bucket split (all_buckets_sequence_parallel) the sizes
+        # do not depend on data_parallel_size;
         # `dp` only labels the DP > 1 topologies retaining TP compile-size filtering.
         (4, 2, [4, 8, 16, 24, 32, 8192], [8, 16, 32, 8192]),
         (8, 2, [8, 16, 32, 48, 64, 8192], [16, 32, 64, 8192]),
@@ -77,9 +96,99 @@ def test_sequence_parallel_compile_sizes(configure_sp_moe, tp, dp, original, exp
     assert compilation_config.compile_sizes == expected
 
 
+def test_default_threshold_keeps_only_tp_aligned_buckets(configure_sp_moe):
+    """Until a model follows each step's form, no step runs replicated, so
+    every compile size must split over TP as on main."""
+    parallel_config = SimpleNamespace(
+        use_sequence_parallel_moe=True,
+        data_parallel_size=1,
+        tensor_parallel_size=8,
+        pipeline_parallel_size=1,
+        prefill_context_parallel_size=1,
+    )
+    model_config = SimpleNamespace(architectures=["Qwen3_5MoeForCausalLM"])
+    compilation_config = SimpleNamespace(
+        compile_sizes=[4, 8, 16, 24, 32, 64, 96, 512, 1024]
+    )
+    vllm_config = SimpleNamespace(
+        parallel_config=parallel_config,
+        model_config=model_config,
+        compilation_config=compilation_config,
+        speculative_config=None,
+    )
+    configure_sp_moe(vllm_config)
+    assert compilation_config.compile_sizes == [16, 32, 64, 512, 1024]
+
+
+@pytest.mark.parametrize(
+    "original,expected",
+    [
+        # Below a threshold of 512 rows a step runs replicated, so its bucket
+        # need not split over TP.
+        ([4, 8, 24, 48, 96, 512, 1024], [4, 8, 24, 48, 96, 512, 1024]),
+        # From the threshold on it must: 520 // 8 = 65 rows per rank.
+        ([24, 48, 520, 1024], [24, 48, 1024]),
+    ],
+)
+def test_sequence_parallel_keeps_buckets_below_min_rows(
+    configure_sp_moe, monkeypatch, original, expected
+):
+    from vllm_torchtpu.layers.adapter import sequence_parallel
+
+    monkeypatch.setattr(sequence_parallel, "DEFAULT_MIN_ROWS", 512)
+    parallel_config = SimpleNamespace(
+        use_sequence_parallel_moe=True,
+        data_parallel_size=1,
+        tensor_parallel_size=8,
+        pipeline_parallel_size=1,
+        prefill_context_parallel_size=1,
+    )
+    model_config = SimpleNamespace(architectures=["Qwen3_5MoeForCausalLM"])
+    compilation_config = SimpleNamespace(compile_sizes=list(original))
+    vllm_config = SimpleNamespace(
+        parallel_config=parallel_config,
+        model_config=model_config,
+        compilation_config=compilation_config,
+        speculative_config=None,
+    )
+    configure_sp_moe(vllm_config)
+    assert compilation_config.compile_sizes == expected
+
+
+def test_sequence_parallel_buckets_follow_the_engines_layout(
+    configure_sp_moe, monkeypatch
+):
+    """The threshold comes from the engine's own layout: the platform runs
+    before any model-parallel group exists, so it must pass its config."""
+    from vllm_torchtpu.layers.adapter import sequence_parallel
+
+    monkeypatch.setattr(sequence_parallel, "_FOLLOWS_STEP_FORM", True)
+    monkeypatch.setitem(sequence_parallel._MIN_ROWS_BY_LAYOUT, (4, 2), 64)
+    parallel_config = SimpleNamespace(
+        use_sequence_parallel_moe=True,
+        data_parallel_size=4,
+        tensor_parallel_size=2,
+        pipeline_parallel_size=1,
+        prefill_context_parallel_size=1,
+    )
+    model_config = SimpleNamespace(architectures=["Qwen3_5MoeForCausalLM"])
+    # 72 rows split as 36 per rank: unaligned, so dropped once 72 >= 64.
+    compilation_config = SimpleNamespace(compile_sizes=[8, 24, 48, 72, 96, 1024])
+    vllm_config = SimpleNamespace(
+        parallel_config=parallel_config,
+        model_config=model_config,
+        compilation_config=compilation_config,
+        speculative_config=None,
+    )
+    configure_sp_moe(vllm_config)
+    assert compilation_config.compile_sizes == [8, 24, 48, 96, 1024]
+
+
+@pytest.mark.usefixtures("all_buckets_sequence_parallel")
 def test_sequence_parallel_rejects_empty_compile_sizes(configure_sp_moe):
     parallel_config = SimpleNamespace(
         use_sequence_parallel_moe=True,
+        data_parallel_size=1,
         tensor_parallel_size=8,
         pipeline_parallel_size=1,
         prefill_context_parallel_size=1,
@@ -96,9 +205,11 @@ def test_sequence_parallel_rejects_empty_compile_sizes(configure_sp_moe):
         configure_sp_moe(vllm_config)
 
 
+@pytest.mark.usefixtures("all_buckets_sequence_parallel")
 def test_sequence_parallel_rejects_largest_size_dropped(configure_sp_moe):
     parallel_config = SimpleNamespace(
         use_sequence_parallel_moe=True,
+        data_parallel_size=1,
         tensor_parallel_size=8,
         pipeline_parallel_size=1,
         prefill_context_parallel_size=1,
@@ -120,6 +231,7 @@ def test_sequence_parallel_rejects_largest_size_dropped(configure_sp_moe):
 def test_sequence_parallel_rejects_unvalidated_arch(configure_sp_moe, arch):
     parallel_config = SimpleNamespace(
         use_sequence_parallel_moe=True,
+        data_parallel_size=1,
         tensor_parallel_size=8,
         pipeline_parallel_size=1,
         prefill_context_parallel_size=1,
@@ -141,6 +253,7 @@ def test_sequence_parallel_rejects_unvalidated_arch(configure_sp_moe, arch):
 def test_sequence_parallel_admits_mtp(configure_sp_moe):
     parallel_config = SimpleNamespace(
         use_sequence_parallel_moe=True,
+        data_parallel_size=1,
         tensor_parallel_size=8,
         pipeline_parallel_size=1,
         prefill_context_parallel_size=1,
@@ -156,10 +269,43 @@ def test_sequence_parallel_admits_mtp(configure_sp_moe):
     assert vllm_config.compilation_config.compile_sizes == [16, 32, 64]
 
 
+def test_with_an_mtp_drafter_buckets_keep_mains_rule_until_the_draft_form_is_recorded(
+    configure_sp_moe, monkeypatch
+):
+    """With an MTP drafter and no record of each draft forward's form, every
+    bucket must split as on main (threshold 0); with the record the layout's
+    threshold keeps the small replicated buckets."""
+    from vllm_torchtpu.layers.adapter import sequence_parallel
+
+    monkeypatch.setattr(sequence_parallel, "_FOLLOWS_STEP_FORM", True)
+    monkeypatch.setitem(sequence_parallel._MIN_ROWS_BY_LAYOUT, (4, 2), 64)
+
+    def configure(records):
+        monkeypatch.setattr(sequence_parallel, "DRAFT_RECORDS_STEP_FORM", records)
+        vllm_config = SimpleNamespace(
+            parallel_config=SimpleNamespace(
+                use_sequence_parallel_moe=True,
+                data_parallel_size=4,
+                tensor_parallel_size=2,
+                pipeline_parallel_size=1,
+                prefill_context_parallel_size=1,
+            ),
+            model_config=SimpleNamespace(architectures=["Qwen3_5MoeForCausalLM"]),
+            compilation_config=SimpleNamespace(compile_sizes=[8, 24, 48, 72, 96, 1024]),
+            speculative_config=SimpleNamespace(method="mtp"),
+        )
+        configure_sp_moe(vllm_config)
+        return vllm_config.compilation_config.compile_sizes
+
+    assert configure(records=False) == [8, 48, 96, 1024]
+    assert configure(records=True) == [8, 24, 48, 96, 1024]
+
+
 @pytest.mark.parametrize("method", ["eagle", "ngram"])
 def test_sequence_parallel_rejects_non_mtp_speculative(configure_sp_moe, method):
     parallel_config = SimpleNamespace(
         use_sequence_parallel_moe=True,
+        data_parallel_size=1,
         tensor_parallel_size=8,
         pipeline_parallel_size=1,
         prefill_context_parallel_size=1,
@@ -178,6 +324,7 @@ def test_sequence_parallel_rejects_non_mtp_speculative(configure_sp_moe, method)
 def test_sequence_parallel_rejects_pipeline_parallel(configure_sp_moe):
     parallel_config = SimpleNamespace(
         use_sequence_parallel_moe=True,
+        data_parallel_size=1,
         tensor_parallel_size=8,
         pipeline_parallel_size=2,
     )
