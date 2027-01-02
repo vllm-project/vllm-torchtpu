@@ -161,7 +161,8 @@ per rank, for an external load balancer such as llm-d), add
 `--data-parallel-multi-port-external-lb --data-parallel-size-local 4` and
 `--additional-config '{"tpu_multiport_dp": {"enabled": true}}'`. Rank `r`
 then serves on `--port + r`. All ranks must run on one host: the server refuses
-the option with `--nnodes > 1` or `TPU_MULTIHOST_BACKEND=ray`, and
+the option with `--nnodes > 1`, `TPU_MULTIHOST_BACKEND=ray`, or
+`--data-parallel-backend ray`, and
 `--data-parallel-size-local` must equal `--data-parallel-size`. Each rank sets
 up the TPU slice of all `--data-parallel-size` ranks, so with a smaller local
 size that slice includes ranks this host never starts; the server cannot check

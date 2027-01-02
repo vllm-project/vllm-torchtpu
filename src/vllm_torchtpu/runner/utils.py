@@ -35,6 +35,7 @@ from vllm_torchtpu.additional_config_flags import (
     NEWREQ_BLKARR_KEY,
     PAW_CONNECTOR_WARMTH_KEY,
     STAGE3_PARK_SEND_REGISTRATION_KEY,
+    TPU_EP_DEVICE_CONTROL_KEY,
 )
 from vllm_torchtpu.distributed import tpu_multiport_dp
 from vllm_torchtpu.executors import ray_rendezvous
@@ -105,6 +106,8 @@ HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
         NEWREQ_BLKARR_KEY,
         PAW_CONNECTOR_WARMTH_KEY,
         STAGE3_PARK_SEND_REGISTRATION_KEY,
+        # EP device control only selects the environment variable for chip binding.
+        TPU_EP_DEVICE_CONTROL_KEY,
         cpu_pinning.KEY,
         tpu_info.TPU_NUM_CHIPS_KEY,
         RAIDEN_RL_AUTO_H2D_KEY,
