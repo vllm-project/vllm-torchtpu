@@ -864,13 +864,58 @@ def test_parse_policy_rejects_malformed_block(policy, message):
         ({**_TASK, "_policy": _FROZEN}, None, _FROZEN_DELETED),
         # Freezing a development baseline needs no approval.
         (_TASK, {**_RAISED, "_policy": _FROZEN}, None),
-        # A frozen baseline may change metadata, but not gated values.
+        # A frozen baseline may change informational metadata (_source), but not
+        # gated values or _meta.
         (
             {**_TASK, "_policy": _FROZEN},
             {
                 **_TASK,
                 "_policy": _FROZEN,
                 "_source": {"url": "https://example.invalid"},
+            },
+            None,
+        ),
+        (
+            {
+                **_TASK,
+                "_policy": _FROZEN,
+                "_meta": {"schema_version": 1, "params": {"limit": 100}},
+            },
+            {
+                **_TASK,
+                "_policy": _FROZEN,
+                "_meta": {"schema_version": 1, "params": {"limit": 50}},
+            },
+            _NO_APPROVAL,
+        ),
+        (
+            {**_TASK, "_policy": _FROZEN},
+            {
+                **_TASK,
+                "_policy": _FROZEN,
+                "_meta": {"schema_version": 1, "params": {"limit": 100}},
+            },
+            _NO_APPROVAL,
+        ),
+        (
+            {
+                **_TASK,
+                "_policy": _FROZEN,
+                "_meta": {"schema_version": 1, "params": {"limit": 100}},
+            },
+            {**_TASK, "_policy": _FROZEN},
+            _NO_APPROVAL,
+        ),
+        (
+            {
+                **_TASK,
+                "_policy": _FROZEN,
+                "_meta": {"schema_version": 1, "params": {"limit": 100}},
+            },
+            {
+                **_TASK,
+                "_policy": {**_FROZEN, "approval": _APPROVAL_1},
+                "_meta": {"schema_version": 1, "params": {"limit": 50}},
             },
             None,
         ),

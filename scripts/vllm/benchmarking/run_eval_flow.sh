@@ -17,11 +17,23 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 
 PORT="${PORT:-8000}"
 HOST=""
 HOST_PORT_CLI=0
 CONFIG_NAME=""
+EVAL_MANIFEST_CLI=""
+EVAL_MANIFEST_FILE=""
+EVAL_MANIFEST_ACCELERATOR=""
+EVAL_HAS_ACTIVE_PERF_CHECK=0
+EVAL_LOAD_PARAMS_JSON="{}"
+EVAL_RESOLVED_EVAL_SUITES=""
+EVAL_RESOLVED_PERF_SUITES=""
+DETECTED_CHIP=""
+EVAL_ERROR_MESSAGE=""
+SERVER_CLEANUP_ARMED=0
+EXIT_TRAP_RAN=0
 RESULTS_DIR=""
 RUN_LM_EVAL=0
 RUN_CODE_EVAL=0
@@ -40,11 +52,37 @@ PERF_SUITES_CLI_SET=0
 SERVED_MODEL_NAME_CLI=""
 SERVED_MODEL_NAME_CLI_SET=0
 
+# Detect --eval and any --results-dir before parsing so parse failures always
+# exit 2 under --eval and clear any stale gate_result.json first.
+EVAL_MODE_REQUESTED=0
+PRESCAN_RESULTS_DIR=""
+_prev_arg=""
+for _arg in "$@"; do
+    if [ "$_prev_arg" = "--results-dir" ] && [[ "$_arg" != --* ]]; then
+        PRESCAN_RESULTS_DIR="$_arg"
+    fi
+    if [ "$_arg" = "--eval" ]; then
+        EVAL_MODE_REQUESTED=1
+    fi
+    _prev_arg="$_arg"
+done
+
+parse_fail() {
+    if [ "$EVAL_MODE_REQUESTED" = "1" ] || [ -n "$EVAL_MANIFEST_CLI" ]; then
+        local stale_dir="${RESULTS_DIR:-$PRESCAN_RESULTS_DIR}"
+        if [ -n "$stale_dir" ]; then
+            rm -f "$stale_dir/gate_result.json"
+        fi
+        exit 2
+    fi
+    exit 1
+}
+
 # A value never starts with "--", so "--config --dry-run" is a missing value.
 require_arg() {
     if [ "$#" -lt 2 ] || [[ "$2" == --* ]]; then
         echo "ERROR: $1 requires a value"
-        exit 1
+        parse_fail
     fi
 }
 
@@ -54,6 +92,11 @@ while [[ $# -gt 0 ]]; do
         --config)
             require_arg "$@"
             CONFIG_NAME="$2"
+            shift 2
+            ;;
+        --eval)
+            require_arg "$@"
+            EVAL_MANIFEST_CLI="$2"
             shift 2
             ;;
         --results-dir)
@@ -138,13 +181,92 @@ while [[ $# -gt 0 ]]; do
 
         *)
             echo "Unknown argument: $1"
-            echo "Usage: $0 --config CONFIG_NAME [--base-url URL] [--served-model-name NAME] [--eval-suites LIST] [--perf-suites LIST] [--results-dir DIR] [--run-lm-eval] [--run-code-eval] [--run-mm-eval] [--host HOST] [--port PORT] [--skip-db-upload] [--skip-perf-check] [--skip-benchmark] [--baseline-config CONFIG_NAME]"
+            echo "Usage: $0 (--config CONFIG_NAME | --eval EVAL_ID_OR_PATH) [--base-url URL] [--served-model-name NAME] [--eval-suites LIST] [--perf-suites LIST] [--results-dir DIR] [--run-lm-eval] [--run-code-eval] [--run-mm-eval] [--host HOST] [--port PORT] [--skip-db-upload] [--skip-perf-check] [--skip-benchmark] [--baseline-config CONFIG_NAME]"
             # shellcheck disable=SC2016
             echo '  --results-dir defaults to $ARTIFACTS_DIR/$CONFIG_NAME when ARTIFACTS_DIR is set, else /tmp/perf_eval_$CONFIG_NAME'
-            exit 1
+            parse_fail
             ;;
     esac
 done
+
+if [ "$EVAL_MODE_REQUESTED" = "1" ] && [ -z "${EVAL_MANIFEST_CLI//[[:space:]]/}" ]; then
+    echo "ERROR: --eval cannot be empty"
+    parse_fail
+fi
+
+# Under --eval only, determine any known results directory (explicit
+# --results-dir or the validated default results directory) and clear stale
+# gate_result.json immediately so early validation errors never leave an
+# earlier PASS behind. Legacy --config runs are untouched.
+EARLY_EVAL_RESULTS_DIR=""
+if [ -n "$EVAL_MANIFEST_CLI" ]; then
+    if [ -n "$RESULTS_DIR" ]; then
+        EARLY_EVAL_RESULTS_DIR="$RESULTS_DIR"
+    else
+        _early_engine=$(python3 - "$SCRIPT_DIR" "$EVAL_MANIFEST_CLI" <<'EOF' 2>/dev/null || true
+import pathlib, re, sys
+sys.path.insert(0, sys.argv[1])
+import validate_evals
+
+ref = sys.argv[2]
+contract = validate_evals.load_contract()
+name = None
+try:
+    path = validate_evals.resolve_eval_path(ref, contract)
+    data = validate_evals.load_yaml_mapping(path)
+    eng = data.get("engine")
+    if isinstance(eng, str) and validate_evals.SAFE_ID_RE.match(eng):
+        name = eng
+except Exception:
+    pass
+if name is None:
+    stem = pathlib.Path(ref).name
+    if stem.endswith(".yaml"):
+        stem = stem[:-5]
+    if validate_evals.SAFE_ID_RE.match(stem) and "/" not in ref and ".." not in pathlib.Path(ref).parts:
+        name = stem
+if name:
+    print(name)
+EOF
+        )
+        if [ -n "$_early_engine" ]; then
+            if [ -n "${ARTIFACTS_DIR:-}" ]; then
+                EARLY_EVAL_RESULTS_DIR="$ARTIFACTS_DIR/$_early_engine"
+            else
+                EARLY_EVAL_RESULTS_DIR="/tmp/perf_eval_$_early_engine"
+            fi
+        fi
+    fi
+    if [ -n "$EARLY_EVAL_RESULTS_DIR" ]; then
+        rm -f "$EARLY_EVAL_RESULTS_DIR/gate_result.json"
+    fi
+fi
+
+write_early_eval_error() {
+    local msg="$1"
+    local target_dir=""
+    if [ -n "$RESULTS_DIR" ]; then
+        target_dir="$RESULTS_DIR"
+    elif [ -n "$EARLY_EVAL_RESULTS_DIR" ] && [ -d "$EARLY_EVAL_RESULTS_DIR" ]; then
+        target_dir="$EARLY_EVAL_RESULTS_DIR"
+    fi
+    if [ -n "$EVAL_MANIFEST_CLI" ] && [ -n "$target_dir" ]; then
+        rm -f "$target_dir/gate_result.json"
+        python3 "$SCRIPT_DIR/check_regression.py" \
+            --eval "$EVAL_MANIFEST_CLI" \
+            --write-error-json "$target_dir/gate_result.json" \
+            --error-message "$msg" 2>/dev/null || true
+    fi
+}
+
+early_fail() {
+    local msg="$1"
+    write_early_eval_error "$msg"
+    if [ -n "$EVAL_MANIFEST_CLI" ]; then
+        exit 2
+    fi
+    exit 1
+}
 
 # BASE_URL is the one API root every client below is given. --base-url keeps
 # its scheme and any path prefix, since a gateway may serve the API over https
@@ -153,13 +275,15 @@ done
 if [ "$BASE_URL_CLI_SET" = "1" ]; then
     if [ -z "$BASE_URL_CLI" ]; then
         echo "ERROR: --base-url cannot be empty"
-        exit 1
+        early_fail "--base-url cannot be empty"
     fi
     if [ "$HOST_PORT_CLI" = "1" ]; then
         echo "ERROR: --base-url cannot be combined with --host or --port"
-        exit 1
+        early_fail "--base-url cannot be combined with --host or --port"
     fi
-    BASE_URL=$(python3 "$SCRIPT_DIR/endpoint_url.py" normalize "$BASE_URL_CLI")
+    if ! BASE_URL=$(python3 "$SCRIPT_DIR/endpoint_url.py" normalize "$BASE_URL_CLI"); then
+        early_fail "invalid --base-url"
+    fi
     START_SERVER=0
 else
     if [ -z "$HOST" ]; then
@@ -170,21 +294,80 @@ fi
 
 if [ "$SERVED_MODEL_NAME_CLI_SET" = "1" ] && [ -z "$SERVED_MODEL_NAME_CLI" ]; then
     echo "ERROR: --served-model-name cannot be empty"
-    exit 1
+    early_fail "--served-model-name cannot be empty"
 fi
 
 if [ "$EVAL_SUITES_CLI_SET" = "1" ] && [ -z "${EVAL_SUITES_CLI// /}" ]; then
     echo "ERROR: --eval-suites cannot be empty (use 'none' to run no accuracy suites)"
-    exit 1
+    early_fail "--eval-suites cannot be empty"
 fi
 
 if [ "$PERF_SUITES_CLI_SET" = "1" ] && [ -z "${PERF_SUITES_CLI// /}" ]; then
     echo "ERROR: --perf-suites cannot be empty (use 'none' to run no performance suites)"
-    exit 1
+    early_fail "--perf-suites cannot be empty"
+fi
+
+if [ -n "$EVAL_MANIFEST_CLI" ]; then
+    if [ -n "$CONFIG_NAME" ]; then
+        echo "ERROR: --eval cannot be combined with --config"
+        early_fail "--eval cannot be combined with --config"
+    fi
+    if [ "$SKIP_PERF_CHECK" = "1" ]; then
+        echo "ERROR: --skip-perf-check cannot be combined with --eval"
+        early_fail "--skip-perf-check cannot be combined with --eval"
+    fi
+    if [ "$EVAL_SUITES_CLI_SET" = "1" ]; then
+        echo "ERROR: --eval-suites cannot be combined with --eval"
+        early_fail "--eval-suites cannot be combined with --eval"
+    fi
+    if [ "$PERF_SUITES_CLI_SET" = "1" ]; then
+        echo "ERROR: --perf-suites cannot be combined with --eval"
+        early_fail "--perf-suites cannot be combined with --eval"
+    fi
+    if [ "$RUN_LM_EVAL" = "1" ] || [ "$RUN_CODE_EVAL" = "1" ] || [ "$RUN_MM_EVAL" = "1" ]; then
+        echo "ERROR: --run-*-eval flags cannot be combined with --eval"
+        early_fail "--run-*-eval flags cannot be combined with --eval"
+    fi
+    if [ "$SKIP_BENCHMARK" = "1" ]; then
+        echo "ERROR: --skip-benchmark cannot be combined with --eval"
+        early_fail "--skip-benchmark cannot be combined with --eval"
+    fi
+    if [ -n "$BASELINE_CONFIG" ]; then
+        echo "ERROR: --baseline-config cannot be combined with --eval"
+        early_fail "--baseline-config cannot be combined with --eval"
+    fi
+    if ! _resolved_eval_json=$(python3 "$SCRIPT_DIR/validate_evals.py" resolve --eval "$EVAL_MANIFEST_CLI"); then
+        early_fail "failed to resolve evaluation manifest"
+    fi
+    _eval_vars=$(python3 -c '
+import json, shlex, sys
+data = json.loads(sys.argv[1])
+print("CONFIG_NAME=" + shlex.quote(data["engine"]))
+print("EVAL_MANIFEST_FILE=" + shlex.quote(data["manifest_path"]))
+print("EVAL_MANIFEST_ACCELERATOR=" + shlex.quote(data.get("accelerator") or ""))
+print("EVAL_HAS_ACTIVE_PERF_CHECK=" + ("1" if data.get("has_active_perf_check") else "0"))
+print("EVAL_RESOLVED_EVAL_SUITES=" + shlex.quote(data["eval_suites"]))
+print("EVAL_RESOLVED_PERF_SUITES=" + shlex.quote(data["perf_suites"]))
+print("EVAL_LOAD_PARAMS_JSON=" + shlex.quote(json.dumps(data.get("load_params") or {}, sort_keys=True)))
+' "$_resolved_eval_json") || early_fail "failed to parse resolved evaluation manifest"
+    eval "$_eval_vars"
+    EVAL_SUITES_CLI="$EVAL_RESOLVED_EVAL_SUITES"
+    EVAL_SUITES_CLI_SET=1
+    PERF_SUITES_CLI="$EVAL_RESOLVED_PERF_SUITES"
+    PERF_SUITES_CLI_SET=1
+    # Prevent ambient caller environment variables from hijacking the declared
+    # benchmark or eval protocol. Assignments inside legacy configs/<id>.sh still apply.
+    unset DATASET_NAME DATASET_PATH BENCHMARK_TEMPERATURE BENCHMARK_WARMUP_RUNS \
+        EXTRA_BENCH_ARGS BENCHMARK_EXTRA_BODY EXTRA_LM_EVAL_MODEL_ARGS \
+        LM_EVAL_GEN_KWARGS BENCHMARK_MODE MM_EVAL_LIMIT MM_EVAL_BATCH_SIZE
+    _eval_warmup_runs=$(python3 -c 'import json, sys; v = json.loads(sys.argv[1]).get("bench_serve", {}).get("warmup_runs"); print("" if v is None else v)' "$EVAL_LOAD_PARAMS_JSON")
+    if [ -n "$_eval_warmup_runs" ]; then
+        export BENCHMARK_WARMUP_RUNS="$_eval_warmup_runs"
+    fi
 fi
 
 if [ -z "$CONFIG_NAME" ]; then
-    echo "ERROR: --config is required"
+    echo "ERROR: --config or --eval is required"
     exit 1
 fi
 
@@ -222,6 +405,43 @@ if [ -z "$RESULTS_DIR" ]; then
 fi
 mkdir -p "$RESULTS_DIR"
 
+# Single combined EXIT handler so server cleanup and --eval ERROR gate_result.json
+# emission never overwrite each other.
+# shellcheck disable=SC2317  # Invoked indirectly via EXIT trap
+on_flow_exit() {
+    local exit_status=$?
+    if [ "$EXIT_TRAP_RAN" = "1" ]; then
+        return 0
+    fi
+    EXIT_TRAP_RAN=1
+    if [ "$SERVER_CLEANUP_ARMED" = "1" ]; then
+        echo "Executing cleanup..."
+        bash "$SCRIPT_DIR/cleanup_server.sh" || true
+    fi
+    if [ -n "$EVAL_MANIFEST_FILE" ] && [ -n "$RESULTS_DIR" ] && [ ! -f "$RESULTS_DIR/gate_result.json" ]; then
+        local err_args=(
+            --eval "$EVAL_MANIFEST_FILE"
+            --write-error-json "$RESULTS_DIR/gate_result.json"
+            --error-message "${EVAL_ERROR_MESSAGE:-evaluation flow exited unexpectedly (exit code $exit_status)}"
+        )
+        if [ -n "$DETECTED_CHIP" ]; then
+            err_args+=(--accelerator "$DETECTED_CHIP")
+        fi
+        python3 "$SCRIPT_DIR/check_regression.py" "${err_args[@]}" || true
+        if [ "$exit_status" -ne 130 ] && [ "$exit_status" -ne 143 ]; then
+            exit 2
+        fi
+    fi
+}
+
+if [ -n "$EVAL_MANIFEST_FILE" ]; then
+    rm -f "$RESULTS_DIR/gate_result.json"
+    find "$RESULTS_DIR" -type f \( -name 'results_*.json' -o -name 'isl*_osl*_c*.json' \) -delete
+    trap on_flow_exit EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+fi
+
 BASELINE_CONFIG="${BASELINE_CONFIG:-$CONFIG_NAME}"
 
 PERF_LOG="$RESULTS_DIR/regression_check.md"
@@ -232,16 +452,34 @@ run_lm_eval() {
     local baseline="scripts/vllm/benchmarking/baselines/eval/${BASELINE_CONFIG}.${task}.baseline.json"
     local eval_log="${RESULTS_DIR}/eval_check_${task}.md"
 
+    local load_num_concurrent="128"
+    local load_seed="0,1234,None,1234"
+    local load_limit=""
+    if [ -n "$EVAL_MANIFEST_FILE" ]; then
+        local _task_params
+        _task_params=$(python3 -c '
+import json, shlex, sys
+params = json.loads(sys.argv[1]).get(sys.argv[2], {})
+if "num_concurrent" in params:
+    print("load_num_concurrent=" + shlex.quote(str(params["num_concurrent"])))
+if "seed" in params:
+    print("load_seed=" + shlex.quote(str(params["seed"])))
+if "limit" in params:
+    print("load_limit=" + shlex.quote(str(params["limit"])))
+' "$EVAL_LOAD_PARAMS_JSON" "$task")
+        eval "$_task_params"
+    fi
+
     # --model_args is one comma-separated string, not a repeatable flag, so
     # config extras merge in here. Last-wins per key: an extra can override.
-    local model_args="model=$MODEL,base_url=$BASE_URL/v1/chat/completions,num_concurrent=128"
+    local model_args="model=$MODEL,base_url=$BASE_URL/v1/chat/completions,num_concurrent=$load_num_concurrent"
     if [ -n "$EXTRA_LM_EVAL_MODEL_ARGS" ]; then
         model_args="$model_args,$EXTRA_LM_EVAL_MODEL_ARGS"
     fi
 
     local lm_eval_args=(
         --tasks "$task"
-        --seed "0,1234,None,1234"
+        --seed "$load_seed"
         --output_path "$RESULTS_DIR"
     )
 
@@ -252,6 +490,9 @@ run_lm_eval() {
             # full EvalPlus datasets (164 + 378 problems), like the evalplus
             # CLI ran them.
             export HF_ALLOW_CODE_EVAL=1
+            if [ -n "$load_limit" ]; then
+                lm_eval_args+=(--limit "$load_limit")
+            fi
             lm_eval_args+=(
                 --include_path "$SCRIPT_DIR/lm_eval_tasks"
                 --model local-chat-completions
@@ -263,7 +504,7 @@ run_lm_eval() {
             ;;
         *)
             lm_eval_args+=(
-                --limit 100
+                --limit "${load_limit:-100}"
                 --model local-chat-completions
                 --model_args "$model_args"
                 --apply_chat_template
@@ -347,6 +588,9 @@ run_lm_eval() {
     # lm_eval's exit status.
     TORCH_DEVICE_BACKEND_AUTOLOAD=0 LM_HARNESS_CACHE_PATH="$request_cache" lm_eval "${lm_eval_args[@]}" 2>&1 | stdbuf -oL tr '\r' '\n'
 
+    if [ -n "$EVAL_MANIFEST_FILE" ]; then
+        return 0
+    fi
     if [ -f "$baseline" ]; then
         echo "=== Checking Eval Regression for $task ==="
         python3 scripts/vllm/benchmarking/check_regression.py \
@@ -371,6 +615,18 @@ run_mm_eval() {
     local mm_workdir="${RESULTS_DIR}/${task}_evalscope"
     local mm_limit="${MM_EVAL_LIMIT:-4}"
     local mm_batch_size="${MM_EVAL_BATCH_SIZE:-128}"
+    if [ -n "$EVAL_MANIFEST_FILE" ]; then
+        local _mm_params
+        _mm_params=$(python3 -c '
+import json, shlex, sys
+params = json.loads(sys.argv[1]).get(sys.argv[2], {})
+if "limit" in params:
+    print("mm_limit=" + shlex.quote(str(params["limit"])))
+if "num_concurrent" in params:
+    print("mm_batch_size=" + shlex.quote(str(params["num_concurrent"])))
+' "$EVAL_LOAD_PARAMS_JSON" "$task")
+        eval "$_mm_params"
+    fi
 
     echo "Running evalscope for task: $task (limit=$mm_limit/subset, eval-batch-size=$mm_batch_size)..."
     rm -rf "$mm_workdir"
@@ -404,6 +660,9 @@ json.dump(out, open('$RESULTS_DIR/results_${task}.json', 'w'), indent=2)
 print('$task: score=' + str(report['score']) + ' (num=' + str(report['num']) + ')')
 "
 
+    if [ -n "$EVAL_MANIFEST_FILE" ]; then
+        return 0
+    fi
     if [ -f "$baseline" ]; then
         echo "=== Checking Eval Regression for $task ==="
         python3 scripts/vllm/benchmarking/check_regression.py \
@@ -439,6 +698,9 @@ run_json_schema_eval() {
         return
     fi
 
+    if [ -n "$EVAL_MANIFEST_FILE" ]; then
+        return 0
+    fi
     echo "=== Checking Eval Regression for $task ==="
     python3 scripts/vllm/benchmarking/check_regression.py \
       --mode eval \
@@ -513,18 +775,95 @@ _config_vars=$(
         JSON_SCHEMA_TASK_CONFIG="$SCRIPT_DIR/task_configs/json_schema_default.yaml"
         MODEL=""
         BENCHMARK_MODE="${BENCHMARK_MODE:-serving}"
+        ISL_OSL_CONFIGS="512:512"
+        CONCURRENCY_OPTIONS="1"
+        NUM_PROMPTS=""
+        RANDOM_RANGE_RATIO=""
+        BENCHMARK_TEMPERATURE="${BENCHMARK_TEMPERATURE:-}"
+        BENCHMARK_WARMUP_RUNS="${BENCHMARK_WARMUP_RUNS:-0}"
         source "$1" >/dev/null
         for var in LM_EVAL_TASKS EVAL_SUITES PERF_SUITES JSON_SCHEMA_TASK_CONFIG; do
             printf "%s=%q\n" "$var" "${!var}"
         done
         printf "CONFIG_MODEL=%q\n" "$MODEL"
         printf "CONFIG_BENCHMARK_MODE=%q\n" "$BENCHMARK_MODE"
+        printf "CONFIG_ISL_OSL_CONFIGS=%q\n" "$ISL_OSL_CONFIGS"
+        printf "CONFIG_CONCURRENCY_OPTIONS=%q\n" "$CONCURRENCY_OPTIONS"
+        printf "CONFIG_NUM_PROMPTS=%q\n" "$NUM_PROMPTS"
+        printf "CONFIG_RANDOM_RANGE_RATIO=%q\n" "$RANDOM_RANGE_RATIO"
+        printf "CONFIG_BENCHMARK_TEMPERATURE=%q\n" "$BENCHMARK_TEMPERATURE"
+        printf "CONFIG_BENCHMARK_WARMUP_RUNS=%q\n" "$BENCHMARK_WARMUP_RUNS"
     ' _ "$CONFIG_FILE"
 ) || {
     echo "ERROR: Failed to read config defaults from $CONFIG_FILE" >&2
     exit 1
 }
 eval "$_config_vars"
+
+if [ -n "$EVAL_MANIFEST_FILE" ]; then
+    _bench_drift=$(
+        python3 - "$SCRIPT_DIR" "$EVAL_LOAD_PARAMS_JSON" \
+            "$CONFIG_ISL_OSL_CONFIGS" "$CONFIG_CONCURRENCY_OPTIONS" \
+            "$CONFIG_NUM_PROMPTS" "$CONFIG_RANDOM_RANGE_RATIO" \
+            "$CONFIG_BENCHMARK_TEMPERATURE" "$CONFIG_BENCHMARK_WARMUP_RUNS" <<'EOF'
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import validate_evals
+
+bench_params = json.loads(sys.argv[2]).get("bench_serve") or {}
+if not bench_params:
+    sys.exit(0)
+
+def _parse_int(raw, default=None):
+    if raw == "":
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return raw
+
+def _parse_float(raw):
+    if raw == "":
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        return raw
+
+cfg = {
+    "isl_osl_configs": sys.argv[3],
+    "concurrency_options": sys.argv[4],
+    "num_prompts": _parse_int(sys.argv[5], default=320),
+    "random_range_ratio": _parse_float(sys.argv[6]),
+    "benchmark_temperature": _parse_float(sys.argv[7]),
+    "benchmark_warmup_runs": _parse_int(sys.argv[8], default=0),
+}
+mismatches = validate_evals.validate_bench_serve_params(bench_params, cfg)
+if mismatches:
+    print("; ".join(mismatches))
+EOF
+    ) || {
+        EVAL_ERROR_MESSAGE="failed to validate bench_serve config parameters for $CONFIG_NAME before server boot"
+        echo "ERROR: $EVAL_ERROR_MESSAGE" >&2
+        exit 2
+    }
+    if [ -n "$_bench_drift" ]; then
+        EVAL_ERROR_MESSAGE="load params mismatch config $CONFIG_NAME before server boot: $_bench_drift"
+        echo "ERROR: $EVAL_ERROR_MESSAGE" >&2
+        exit 2
+    fi
+fi
+
+if [ -n "$EVAL_MANIFEST_FILE" ]; then
+    _js_task_cfg=$(python3 -c 'import json, sys; print(json.loads(sys.argv[1]).get("json_schema", {}).get("task_config", ""))' "$EVAL_LOAD_PARAMS_JSON")
+    if [ -n "$_js_task_cfg" ]; then
+        if [ -f "$_js_task_cfg" ]; then
+            JSON_SCHEMA_TASK_CONFIG="$_js_task_cfg"
+        else
+            JSON_SCHEMA_TASK_CONFIG="$REPO_DIR/$_js_task_cfg"
+        fi
+    fi
+fi
 
 # Resolve selected performance suites.
 # Precedence (same as eval suites below):
@@ -653,7 +992,7 @@ fi
 # the cleanup below kills whatever is serving.
 PERF_BASELINE=""
 ROOFLINE_TARGETS=""
-if [ "$SKIP_PERF_CHECK" = "0" ]; then
+if [ -z "$EVAL_MANIFEST_FILE" ] && [ "$SKIP_PERF_CHECK" = "0" ]; then
     # The marker keeps whatever else the import prints out of the chip's name.
     TPU_CHIP=$(python3 -c 'from vllm_torchtpu import tpu_info; print("TPU_CHIP=" + tpu_info.parse_chip_version(tpu_info.get_tpu_type() or "").value)' | sed -n 's/^TPU_CHIP=//p' | tail -n 1) || TPU_CHIP=""
     if [ -z "$TPU_CHIP" ]; then
@@ -672,6 +1011,25 @@ if [ "$SKIP_PERF_CHECK" = "0" ]; then
     ROOFLINE_TARGETS="scripts/vllm/benchmarking/baselines/perf/$TPU_CHIP/roofline_targets.json"
     if [ -f "$ROOFLINE_TARGETS" ]; then
         echo "Roofline targets for $TPU_CHIP: $ROOFLINE_TARGETS"
+    fi
+fi
+
+if [ -n "$EVAL_MANIFEST_FILE" ]; then
+    if _chip_raw=$(python3 "$SCRIPT_DIR/validate_evals.py" detect-chip); then
+        DETECTED_CHIP=$(printf '%s\n' "$_chip_raw" | sed -n 's/^TPU_CHIP=//p' | tail -n 1)
+    else
+        EVAL_ERROR_MESSAGE="failed to detect or recognize TPU accelerator type"
+        exit 2
+    fi
+    if [ "$EVAL_HAS_ACTIVE_PERF_CHECK" = "1" ] && [ -z "$DETECTED_CHIP" ]; then
+        echo "ERROR: could not read the TPU chip for eval manifest $EVAL_MANIFEST_FILE; set TPU_ACCELERATOR_TYPE" >&2
+        EVAL_ERROR_MESSAGE="could not detect TPU accelerator"
+        exit 2
+    fi
+    if [ -n "$DETECTED_CHIP" ] && [ -n "$EVAL_MANIFEST_ACCELERATOR" ] && [ "$DETECTED_CHIP" != "$EVAL_MANIFEST_ACCELERATOR" ]; then
+        echo "ERROR: hardware accelerator mismatch for $EVAL_MANIFEST_FILE: detected '$DETECTED_CHIP', manifest requires '$EVAL_MANIFEST_ACCELERATOR'" >&2
+        EVAL_ERROR_MESSAGE="hardware accelerator mismatch: detected '$DETECTED_CHIP', manifest requires '$EVAL_MANIFEST_ACCELERATOR'"
+        exit 2
     fi
 fi
 
@@ -698,7 +1056,10 @@ fi
 # 1. Initial Cleanup (only when this run boots a server)
 # ========================================================
 if [ "$BOOT_SERVER" = "1" ]; then
-    trap 'echo "Executing cleanup..."; bash "$SCRIPT_DIR/cleanup_server.sh"' EXIT INT TERM
+    SERVER_CLEANUP_ARMED=1
+    trap on_flow_exit EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     echo "=== Initial Cleanup ==="
     bash "$SCRIPT_DIR/cleanup_server.sh"
 fi
@@ -761,13 +1122,19 @@ if isinstance(max_seqs, int) and not isinstance(max_seqs, bool) and max_seqs > 0
 else:
     print(16)
 ' "$RESULTS_DIR/config.json")
+if [ -n "$EVAL_MANIFEST_FILE" ]; then
+    _js_conc=$(python3 -c 'import json, sys; v = json.loads(sys.argv[1]).get("json_schema", {}).get("num_concurrent"); print("" if v is None else v)' "$EVAL_LOAD_PARAMS_JSON")
+    if [ -n "$_js_conc" ]; then
+        JSON_SCHEMA_CONCURRENCY="$_js_conc"
+    fi
+fi
 
 fail=0
 
 # ========================================================
 # 3. Check Perf Regression (and advisory roofline report)
 # ========================================================
-if [ "$SKIP_PERF_CHECK" = "0" ] && [ -f "$PERF_BASELINE" ]; then
+if [ -z "$EVAL_MANIFEST_FILE" ] && [ "$SKIP_PERF_CHECK" = "0" ] && [ -f "$PERF_BASELINE" ]; then
     echo "=== Checking Perf Regression ==="
     python3 scripts/vllm/benchmarking/check_regression.py \
       --mode perf \
@@ -778,7 +1145,7 @@ fi
 
 # Run advisory roofline reporting in a separate call so a targets schema error
 # or missing chip count never skips the baseline gate or fails the step.
-if [ "$SKIP_PERF_CHECK" = "0" ] && [ -f "$ROOFLINE_TARGETS" ]; then
+if [ -z "$EVAL_MANIFEST_FILE" ] && [ "$SKIP_PERF_CHECK" = "0" ] && [ -f "$ROOFLINE_TARGETS" ]; then
     echo "=== Checking Advisory Roofline ==="
     python3 scripts/vllm/benchmarking/check_regression.py \
       --mode perf \
@@ -811,6 +1178,69 @@ for suite in "${SELECTED_EVAL_SUITES[@]}"; do
             ;;
     esac
 done
+
+# ========================================================
+# 4b. Unified Manifest Gate (when invoked with --eval)
+# ========================================================
+if [ -n "$EVAL_MANIFEST_FILE" ]; then
+    echo "=== Checking Unified Eval Manifest Gate ($EVAL_MANIFEST_FILE) ==="
+    GATE_RESULT_JSON="$RESULTS_DIR/gate_result.json"
+    GATE_LOG="$RESULTS_DIR/gate_check.md"
+    if [ "$fail" -ne 0 ]; then
+        EVAL_ERROR_MESSAGE="one or more evaluation suites failed before manifest gating (exit $fail)"
+        echo "::error::$EVAL_ERROR_MESSAGE"
+        ERR_GATE_ARGS=(
+            --eval "$EVAL_MANIFEST_FILE"
+            --write-error-json "$GATE_RESULT_JSON"
+            --error-message "$EVAL_ERROR_MESSAGE"
+        )
+        if [ -n "$DETECTED_CHIP" ]; then
+            ERR_GATE_ARGS+=(--accelerator "$DETECTED_CHIP")
+        fi
+        python3 "$SCRIPT_DIR/check_regression.py" "${ERR_GATE_ARGS[@]}" || true
+        fail=2
+    else
+        GATE_ARGS=(
+            --eval "$EVAL_MANIFEST_FILE"
+            --results-dir "$RESULTS_DIR"
+            --output-json "$GATE_RESULT_JSON"
+        )
+        if [ -n "$DETECTED_CHIP" ]; then
+            GATE_ARGS+=(--accelerator "$DETECTED_CHIP")
+        fi
+        set +e
+        python3 "$SCRIPT_DIR/check_regression.py" "${GATE_ARGS[@]}" 2>&1 | tee "$GATE_LOG"
+        gate_rc=${PIPESTATUS[0]}
+        set -e
+        if [ "$gate_rc" -ne 0 ]; then
+            if [ "$gate_rc" -eq 1 ] && [ "$EVAL_SOFT_FAIL" = "1" ] && [ -f "$GATE_RESULT_JSON" ] && python3 -c '
+import json, sys
+payload = json.load(open(sys.argv[1], encoding="utf-8"))
+if payload.get("verdict") != "FAIL":
+    sys.exit(1)
+failing_req = [
+    c for c in payload.get("checks", [])
+    if c.get("gate") == "required" and c.get("status") != "PASS"
+]
+ok = bool(failing_req) and all(
+    c.get("kind") == "accuracy" and c.get("status") == "FAIL"
+    for c in failing_req
+)
+sys.exit(0 if ok else 1)
+' "$GATE_RESULT_JSON"; then
+                echo "::warning::Manifest accuracy gate failed for $EVAL_MANIFEST_FILE (EVAL_SOFT_FAIL=1, not failing the step). See $GATE_RESULT_JSON."
+            else
+                echo "::error::Manifest gate failed for $EVAL_MANIFEST_FILE (exit $gate_rc)! See $GATE_RESULT_JSON."
+                if [ "$gate_rc" -eq 2 ]; then
+                    EVAL_ERROR_MESSAGE="manifest gate failed with configuration or hardware error (exit 2)"
+                    fail=2
+                elif [ "$fail" -eq 0 ]; then
+                    fail=1
+                fi
+            fi
+        fi
+    fi
+fi
 
 # ========================================================
 # 5. Upload results to BigQuery (and Spanner, if asked)

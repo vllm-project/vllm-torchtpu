@@ -33,6 +33,14 @@ _BASELINE_REL = "scripts/vllm/benchmarking/baselines/eval/demo.mmlu_pro.baseline
 _RENAMED_REL = (
     "scripts/vllm/benchmarking/baselines/eval/demo_renamed.mmlu_pro.baseline.json"
 )
+_COLOCATED_BASELINE_REL = (
+    "src/vllm_torchtpu/models/qwen3_5/validation/baselines/"
+    "qwen3.5-35b-fp8-tp4-ep.mmlu_pro.baseline.json"
+)
+_COLOCATED_RENAMED_REL = (
+    "src/vllm_torchtpu/models/qwen3_5/validation/baselines/"
+    "qwen3.5-35b-fp8-tp4-ep_renamed.mmlu_pro.baseline.json"
+)
 _TASK = {"mmlu_pro": {"acc,none": 0.90}}
 _RAISED = {"mmlu_pro": {"acc,none": 0.93}}
 _FROZEN = {"state": "frozen", "owner": "alice"}
@@ -320,7 +328,132 @@ def test_bad_git_ref_exits_2(tmp_path: Path):
                 )
             ],
         ),
+        (
+            f"R100\0{_COLOCATED_BASELINE_REL}\0{_COLOCATED_RENAMED_REL}\0",
+            [
+                check_baseline_updates.BaselineChange(
+                    _COLOCATED_BASELINE_REL, "D", _COLOCATED_BASELINE_REL, None
+                ),
+                check_baseline_updates.BaselineChange(
+                    _COLOCATED_RENAMED_REL, "A", None, _COLOCATED_RENAMED_REL
+                ),
+            ],
+        ),
     ],
 )
 def test_parse_diff_name_status_z_renames(raw: str, expected: list):
     assert check_baseline_updates.parse_diff_name_status_z(raw) == expected
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        (_BASELINE_REL, True),
+        (_COLOCATED_BASELINE_REL, True),
+        (
+            "scripts/vllm/benchmarking/upstream/llama-3/validation/baselines/"
+            "llama-3-8b.baseline.json",
+            True,
+        ),
+        ("anywhere/custom.baseline.json", True),
+        (".baseline.json", False),
+        ("src/vllm_torchtpu/models/qwen3_5/validation/baselines/.baseline.json", False),
+        ("src/vllm_torchtpu/models/qwen3_5/validation/plan_snapshot.json", False),
+    ],
+)
+def test_is_baseline_path_matches_any_baseline_json(path: str, expected: bool):
+    assert check_baseline_updates.is_baseline_path(path) is expected
+
+
+def test_colocated_frozen_baseline_modify_delete_and_rename(tmp_path: Path):
+    repo = _init_repo(tmp_path)
+    base = _write_and_commit(
+        repo,
+        _COLOCATED_BASELINE_REL,
+        json.dumps({**_TASK, "_policy": _FROZEN}),
+        "add frozen co-located baseline",
+    )
+
+    # Unapproved modify fails.
+    mod_head = _write_and_commit(
+        repo,
+        _COLOCATED_BASELINE_REL,
+        json.dumps({**_RAISED, "_policy": _FROZEN}),
+        "modify co-located frozen baseline without approval",
+    )
+    proc_mod = _run_checker(repo, "--base-ref", base, "--head-ref", mod_head)
+    assert proc_mod.returncode == 1
+    assert f"FAIL [M] {_COLOCATED_BASELINE_REL}" in proc_mod.stderr
+
+    # Rename of frozen co-located baseline fails as an unapproved delete.
+    _git(repo, "checkout", "-q", base)
+    _git(repo, "mv", _COLOCATED_BASELINE_REL, _COLOCATED_RENAMED_REL)
+    _git(repo, "commit", "-m", "rename co-located frozen baseline")
+    rename_head = _git(repo, "rev-parse", "HEAD")
+    proc_rename = _run_checker(repo, "--base-ref", base, "--head-ref", rename_head)
+    assert proc_rename.returncode == 1
+    assert f"FAIL [D] {_COLOCATED_BASELINE_REL}" in proc_rename.stderr
+    assert "frozen baseline cannot be deleted" in proc_rename.stderr
+
+    # Delete of frozen co-located baseline fails.
+    _git(repo, "checkout", "-q", base)
+    _git(repo, "rm", _COLOCATED_BASELINE_REL)
+    _git(repo, "commit", "-m", "delete co-located frozen baseline")
+    del_head = _git(repo, "rev-parse", "HEAD")
+    proc_del = _run_checker(repo, "--base-ref", base, "--head-ref", del_head)
+    assert proc_del.returncode == 1
+    assert f"FAIL [D] {_COLOCATED_BASELINE_REL}" in proc_del.stderr
+    assert "frozen baseline cannot be deleted" in proc_del.stderr
+
+
+def test_modify_frozen_baseline_meta_requires_owner_approval(tmp_path: Path):
+    repo = _init_repo(tmp_path)
+    meta_v1 = {
+        "schema_version": 1,
+        "engine": "demo",
+        "load": "mmlu_pro",
+        "params": {"limit": 100},
+    }
+    meta_v2 = {
+        "schema_version": 1,
+        "engine": "demo",
+        "load": "mmlu_pro",
+        "params": {"limit": 50},
+    }
+    base = _write_and_commit(
+        repo,
+        _BASELINE_REL,
+        json.dumps({**_TASK, "_policy": _FROZEN, "_meta": meta_v1}),
+        "add frozen baseline with _meta",
+    )
+    unapproved = _write_and_commit(
+        repo,
+        _BASELINE_REL,
+        json.dumps({**_TASK, "_policy": _FROZEN, "_meta": meta_v2}),
+        "change _meta.params without approval",
+    )
+    proc_fail = _run_checker(repo, "--base-ref", base, "--head-ref", unapproved)
+    assert proc_fail.returncode == 1
+    assert f"FAIL [M] {_BASELINE_REL}" in proc_fail.stderr
+
+    approved = _write_and_commit(
+        repo,
+        _BASELINE_REL,
+        json.dumps(
+            {
+                **_TASK,
+                "_policy": {
+                    **_FROZEN,
+                    "approval": {
+                        "approver": "alice",
+                        "reference": "https://example.invalid/pull/99",
+                    },
+                },
+                "_meta": meta_v2,
+            }
+        ),
+        "change _meta.params with owner approval",
+    )
+    proc_pass = _run_checker(repo, "--base-ref", base, "--head-ref", approved)
+    assert proc_pass.returncode == 0
+    assert f"PASS [M] {_BASELINE_REL}" in proc_pass.stdout

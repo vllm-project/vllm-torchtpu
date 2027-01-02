@@ -20,6 +20,9 @@ gates ignore them. The update policy lives under "_policy":
     "owner": "<handle>",                 (required when frozen)
     "approval": {"approver": "<handle>", "reference": "<PR or issue URL>"}
   }
+When present, "_meta" binds the baseline to its engine, load, and parameters,
+so the freeze check covers "_meta" alongside gated entries and "_policy".
+Other "_"-prefixed notes (such as "_source") may change without approval.
 """
 
 from __future__ import annotations
@@ -38,6 +41,7 @@ FLOAT_EPSILON = 1e-9
 COMPLETION_FLOOR_RATIO = 0.95
 
 POLICY_KEY = "_policy"
+META_KEY = "_meta"
 DEVELOPMENT = "development"
 FROZEN = "frozen"
 
@@ -205,9 +209,9 @@ def check_baseline_update(
 
     A development baseline (or a new file, `old` None) changes freely. A deleted
     file (`new` None) is allowed unless `old` is frozen. A frozen baseline
-    changes its gated values, state, owner, or approval record only when `new`
-    carries a new approval record whose approver is the owner named in the old
-    file.
+    changes its gated values, `_meta`, state, owner, or approval record only
+    when `new` carries a new approval record whose approver is the owner named
+    in the old file.
     """
     if old is None and new is None:
         raise ValueError("at least one of old or new baseline is required")
@@ -226,7 +230,14 @@ def check_baseline_update(
     old_policy = parse_policy(old, label=old_label)
     if old_policy.state != FROZEN:
         return None
-    if _json_equal(gated_entries(old), gated_entries(new)) and new_policy == old_policy:
+    same_meta = (META_KEY in old) == (META_KEY in new) and _json_equal(
+        old.get(META_KEY), new.get(META_KEY)
+    )
+    if (
+        _json_equal(gated_entries(old), gated_entries(new))
+        and same_meta
+        and new_policy == old_policy
+    ):
         return None
     approval = new_policy.approval
     if approval is None or approval == old_policy.approval:

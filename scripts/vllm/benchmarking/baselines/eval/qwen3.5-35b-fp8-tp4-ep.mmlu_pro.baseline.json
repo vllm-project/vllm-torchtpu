@@ -1,4 +1,16 @@
 {
+  "_meta": {
+    "accelerator": "v7x",
+    "engine": "qwen3.5-35b-fp8-tp4-ep",
+    "load": "mmlu_pro",
+    "params": {
+      "limit": 100,
+      "num_concurrent": 128,
+      "seed": "0,1234,None,1234",
+      "task": "mmlu_pro"
+    },
+    "schema_version": 1
+  },
   "mmlu_pro": {
     "exact_match,custom-extract": 0.7657142857142857,
     "exact_match_stderr,custom-extract": 0.011050753389388981

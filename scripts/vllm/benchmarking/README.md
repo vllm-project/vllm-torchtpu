@@ -292,10 +292,10 @@ block. A file without the block, or with a block that has no `state`, is in
 
 - `development`: the setup is still below its target. Anyone may update the
   baseline.
-- `frozen`: the setup met its target. The gated values, the state, the owner,
-  and the existing `approval` record change only when the same change adds a
-  new `approval` record whose `approver` is the `owner` named in the file
-  before the change.
+- `frozen`: the setup met its target. The gated values, `_meta`, the state,
+  the owner, and the existing `approval` record change only when the same
+  change adds a new `approval` record whose `approver` is the `owner` named in
+  the file before the change.
 
 ```json
 {
@@ -314,8 +314,10 @@ block. A file without the block, or with a block that has no `state`, is in
 The rule in detail:
 
 - The gated values are all top-level keys that do not start with `_`, compared
-  with JSON type equality (`1` and `true` are distinct). Other `_` keys, such
-  as `_source`, change freely.
+  with JSON type equality (`1` and `true` are distinct). When present, `_meta`
+  is also covered by the freeze check so changing load parameters on a frozen
+  golden requires owner approval. Other `_` keys, such as `_source`, change
+  freely.
 - A `frozen` block must name an `owner`. `approval` is optional and needs both
   `approver` and `reference`. Each of the three is a non-empty string with
   leading and trailing whitespace stripped before comparison; `owner` and
@@ -339,7 +341,9 @@ the approval there.
 
 GitHub Actions (`.github/workflows/baseline-freeze.yml`) runs
 `check_baseline_updates.py` on pull requests and merge groups to check every
-added, modified, deleted, or renamed `baselines/**/*.baseline.json` file. Run
+added, modified, deleted, or renamed `*.baseline.json` file (both under
+`scripts/vllm/benchmarking/baselines/` and co-located under
+`validation/baselines/`). Run
 it locally against `origin/main` before pushing:
 
 ```bash
@@ -613,7 +617,10 @@ storage rather than posting them back to GitHub.
 ### External runner contract for `run_eval_flow.sh`
 
 External evaluation runners such as uBench invoke `run_eval_flow.sh` against a
-managed vLLM server using this narrow interface:
+managed vLLM server using either the legacy `--config` interface or the unified
+`--eval` manifest interface.
+
+In legacy `--config` mode:
 
 - Inputs: `--config <config_name>`, `--base-url <server_url>` (plus optional
   `--baseline-config <name>` and `--served-model-name <name>`),
@@ -625,3 +632,36 @@ managed vLLM server using this narrow interface:
   (`isl<N>_osl<N>_c<N>.json`), accuracy result files (`results_*.json`), and
   regression check reports (`eval_check_<task>.md`, `regression_check.md`, and
   `roofline_check.md`).
+
+In manifest `--eval` mode:
+
+- Inputs: `--eval <eval_id_or_path>` (cannot be combined with `--config`,
+  `--skip-perf-check`, `--eval-suites`, `--perf-suites`, `--run-*-eval`,
+  `--skip-benchmark`, or `--baseline-config`), `--base-url <server_url>` (or
+  local server boot), `--results-dir <dir>` (must be a dedicated per-run
+  directory, because `--eval` removes `gate_result.json` and recursively deletes
+  all `results_*.json` and `isl*_osl*_c*.json` files under `--results-dir`,
+  including subfolders, before running; do not pass a shared parent folder such
+  as `$ARTIFACTS_DIR`), `--skip-db-upload`,
+  `TPU_ACCELERATOR_TYPE` (required when the manifest has an active perf check
+  and local TPU metadata is unavailable), and optional `EVAL_SOFT_FAIL=1`
+  (softens exit code `1` only when at least one required accuracy check fails
+  with status `FAIL` and no perf check, missing result, missing golden, or
+  hardware/configuration error occurred).
+- Outputs under `--results-dir`: per-cell serving benchmark files
+  (`isl<N>_osl<N>_c<N>.json`), accuracy result files (`results_*.json`),
+  `config.json`, `gate_check.md`, and the schema-validated `gate_result.json`
+  (`PASS`, `FAIL`, or `ERROR` on unexpected exit, hardware mismatch,
+  unreadable chip, or load parameter mismatch). Eval
+  manifests live co-located under
+  `src/vllm_torchtpu/models/<model>/validation/evals/` (and
+  `src/vllm_torchtpu/models/vllm/<model>/validation/evals/` or
+  `scripts/vllm/benchmarking/upstream/<family>/validation/evals/`), require at
+  least one `required` check, and cap tolerances at `0.03` (accuracy), `0.20`
+  (perf), and `0.0` (`json_schema`). Early `--eval` setup, flag-conflict, and
+  manifest resolution errors exit `2`. If the manifest itself cannot
+  be parsed or has no `required` checks, any stale `gate_result.json` is
+  removed, the script exits `2` without writing a file, and external
+  runners must treat a missing `gate_result.json` as `ERROR`. Manifest mode
+  skips writing legacy per-check Markdown files (`eval_check_<task>.md`,
+  `regression_check.md`, and `roofline_check.md`).

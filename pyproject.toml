@@ -107,6 +107,7 @@ benchmarking = [
     "rouge-score",
     "scikit-learn",
     "pandas",
+    "jsonschema",
     "lm-eval[api]==0.5.0.dev1",
     "evalscope==1.10.0",
     # Stream gs:// checkpoints via --load-format runai_streamer (multihost
@@ -325,6 +326,15 @@ py-modules = ["sitecustomize"]
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["vllm_torchtpu*"]
+exclude = [
+    "vllm_torchtpu.models.*.validation",
+    "vllm_torchtpu.models.*.validation.*",
+    "vllm_torchtpu.models.vllm.*.validation",
+    "vllm_torchtpu.models.vllm.*.validation.*",
+]
+
+[tool.setuptools.exclude-package-data]
+"*" = ["validation/*", "*/validation/*"]
 
 [tool.setuptools_scm]
 
