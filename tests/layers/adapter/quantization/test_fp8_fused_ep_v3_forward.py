@@ -251,6 +251,8 @@ def dp4_tp2_leg(monkeypatch):
     monkeypatch.setattr(tpu_communicator, "get_dp_group", lambda: dp)
     monkeypatch.setattr(tpu_communicator, "get_tp_group", lambda: tp)
     communicator = object.__new__(tpu_communicator.TpuDeviceCommunicator)
+    # __init__ reads tpu_moe_packed_dispatch from the config; unset, it is off.
+    communicator._packed_dispatch = False
     coordinator = SimpleNamespace(
         dispatch_router_logits=communicator.dispatch_router_logits,
         combine=communicator.combine,

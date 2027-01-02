@@ -78,6 +78,7 @@ def _fake_runner(method, is_async, verify, propose, fence=False):
         num_prompt_logprobs={},
         _thinking_budget=None,
         _trace_replay=None,
+        model_config=SimpleNamespace(max_logprobs=5),
         execute_model_state=SimpleNamespace(
             scheduler_output=scheduler_output,
             draft_chunks=[],

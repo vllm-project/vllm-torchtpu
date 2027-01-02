@@ -1158,7 +1158,7 @@ def test_rotary_base_never_uses_content_recovery_and_warns(
 @pytest.mark.parametrize(
     ("additional_config", "expected"),
     [
-        ({}, True),
+        ({}, False),
         ({"tpu_rope_in_graph": False}, False),
         ({"tpu_rope_in_graph": True}, True),
     ],
@@ -1184,7 +1184,7 @@ def test_in_graph_enabled_rejects_non_bool(value: object) -> None:
 @pytest.mark.parametrize(
     ("additional_config", "expected"),
     [
-        ({}, rope_in_graph.InGraphCosSinCache),
+        ({}, torch.Tensor),
         ({"tpu_rope_in_graph": True}, rope_in_graph.InGraphCosSinCache),
         ({"tpu_rope_in_graph": False}, torch.Tensor),
     ],

@@ -98,16 +98,54 @@ def round_topk_weights(weights: jax.Array, topk_weights_dtype) -> jax.Array:
     return weights
 
 
-def _select_kernel(x_ref, w_ref, i_ref, *, topk: int):
+def _select_kernel(*refs, topk: int):
     """One block of rows: top ``topk`` by ``topk_passes``, values and
-    columns in pick order. Ties go to the lowest id."""
+    columns in pick order. Ties go to the lowest id.
+
+    An optional second input holds the weights to read at the chosen
+    columns, so a biased router skips a separate HBM gather.
+    """
+    x_ref, *g_ref, w_ref, i_ref = refs
+    assert len(g_ref) <= 1
     picks, _ = topk_passes(x_ref[...], topk)
+    if g_ref:
+        # Bitcast to int32 so the one-hot masked sum moves raw IEEE-754 bits
+        # (keeping -0.0, NaN, -inf, and subnormals with a single reduction).
+        g_bits = jax.lax.bitcast_convert_type(g_ref[0][...], jnp.int32)
+        lane = jax.lax.broadcasted_iota(jnp.int32, g_bits.shape, 1)
+        for j, (_, idx) in enumerate(picks):
+            bits = jnp.sum(jnp.where(lane == idx, g_bits, jnp.int32(0)), axis=1)
+            w_ref[:, j] = jax.lax.bitcast_convert_type(bits, jnp.float32)
+            i_ref[:, j] = idx[:, 0]
+        return
     for j, (m, idx) in enumerate(picks):
         w_ref[:, j] = m[:, 0]
         i_ref[:, j] = idx[:, 0]
     # No score above the sentinel means no real maximum: keep the row
     # poisonous rather than letting renormalization make it plausible.
     w_ref[...] = jnp.where(w_ref[:, :1] <= NEG, jnp.nan, w_ref[...])
+
+
+def _call(
+    inputs: tuple[jax.Array, ...], topk: int, interpret: bool
+) -> tuple[jax.Array, jax.Array]:
+    rows, n = inputs[0].shape
+    block = min(MAX_BLOCK_ROWS, rows)
+    in_spec = pl.BlockSpec((block, n), lambda i: (i, 0))
+    return pl.pallas_call(
+        functools.partial(_select_kernel, topk=topk),
+        grid=(pl.cdiv(rows, block),),
+        in_specs=[in_spec] * len(inputs),
+        out_specs=[
+            pl.BlockSpec((block, topk), lambda i: (i, 0)),
+            pl.BlockSpec((block, topk), lambda i: (i, 0)),
+        ],
+        out_shape=[
+            jax.ShapeDtypeStruct((rows, topk), jnp.float32),
+            jax.ShapeDtypeStruct((rows, topk), jnp.int32),
+        ],
+        interpret=interpret,
+    )(*inputs)
 
 
 def select(
@@ -124,24 +162,26 @@ def select(
     reduction is along the expert axis, so surplus rows cannot perturb a real
     one.
     """
-    rows, n = scores.shape
-    block = min(MAX_BLOCK_ROWS, rows)
-    return pl.pallas_call(
-        functools.partial(_select_kernel, topk=topk),
-        grid=(pl.cdiv(rows, block),),
-        in_specs=[pl.BlockSpec((block, n), lambda i: (i, 0))],
-        out_specs=[
-            pl.BlockSpec((block, topk), lambda i: (i, 0)),
-            pl.BlockSpec((block, topk), lambda i: (i, 0)),
-        ],
-        out_shape=[
-            jax.ShapeDtypeStruct((rows, topk), jnp.float32),
-            jax.ShapeDtypeStruct((rows, topk), jnp.int32),
-        ],
-        interpret=interpret,
-    )(scores)
+    return _call((scores,), topk, interpret)
+
+
+def select_with_weights(
+    choice: jax.Array, weights: jax.Array, topk: int, interpret: bool = False
+) -> tuple[jax.Array, jax.Array]:
+    """Top-k ids by ``choice`` with ``weights`` read at those ids.
+
+    Bit-identical to ``take_along_axis(weights, select(choice)[1], -1)``.
+    """
+    return _call((choice, weights), topk, interpret)
 
 
 def router_topk(scores: jax.Array, topk: int) -> tuple[jax.Array, jax.Array]:
     """``select`` with a jax_op-compatible signature (arrays, then statics)."""
     return select(scores, topk)
+
+
+def router_topk_with_weights(
+    choice: jax.Array, weights: jax.Array, topk: int
+) -> tuple[jax.Array, jax.Array]:
+    """``select_with_weights`` with a jax_op-compatible signature."""
+    return select_with_weights(choice, weights, topk)
