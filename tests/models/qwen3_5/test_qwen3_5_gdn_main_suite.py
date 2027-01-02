@@ -29,12 +29,13 @@ import inspect
 import pathlib
 
 import pytest
-from kernels import (
+
+from tests.kernels import (
     test_gdn_attention_v3,
     test_gdn_pooled_prefill_parity,
     test_v3_pool_state_seam,
 )
-from kernels.gdn.v3 import kernel_package, test_prefill_ckpt_metadata
+from tests.kernels.gdn.v3 import kernel_package, test_prefill_ckpt_metadata
 
 COPY_PACKAGE = "vllm_torchtpu.models.qwen3_5.kernels.gdn"
 COPY = kernel_package.GdnKernel(COPY_PACKAGE, has_kda=False)
@@ -150,7 +151,7 @@ def _caller_name(node):
     return None
 
 
-# tests/, which is on sys.path: `kernels.gdn.v3.x` is tests/kernels/gdn/v3/x.py.
+# tests/, holding `tests.kernels.gdn.v3.x` at tests/kernels/gdn/v3/x.py.
 _TESTS = pathlib.Path(kernel_package.__file__).resolve().parents[3]
 _KERNEL_PACKAGE = pathlib.Path(kernel_package.__file__).resolve()
 # What a scanned module may take from kernel_package.py.
@@ -170,11 +171,14 @@ def _import_targets(node):
 def _local_module(name, level, importer):
     """The file under tests/ that importing `name` from `importer` loads, or
     None."""
-    base = _TESTS if level == 0 else importer.parents[level - 1]
-    path = base.joinpath(*name.split(".")) if name else base
-    for candidate in (path.with_suffix(".py"), path / "__init__.py"):
-        if candidate.is_file():
-            return candidate.resolve()
+    bases = (_TESTS.parent, _TESTS) if level == 0 else (importer.parents[level - 1],)
+    for base in bases:
+        path = base.joinpath(*name.split(".")) if name else base
+        for candidate in (path.with_suffix(".py"), path / "__init__.py"):
+            if candidate.is_file():
+                resolved = candidate.resolve()
+                if resolved.is_relative_to(_TESTS):
+                    return resolved
     return None
 
 
