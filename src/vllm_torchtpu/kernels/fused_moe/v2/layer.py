@@ -74,6 +74,7 @@ from vllm_torchtpu.kernels.fused_moe.v2.kernel import (
     combine_misfit_reason,
     combine_step_tokens,
     combine_uses_kernel,
+    fp8_stream_chunks_setting,
     rowquant_fp8,
     scale_slab_fits,
     slab_run_copy_pays,
@@ -886,6 +887,9 @@ def fused_ep_moe_v2(
                 "hash_topk_ids are expert ids and must be an integer dtype; "
                 f"got {jnp.dtype(hash_topk_ids.dtype).name}"
             )
+    # Passed only when on, so a build without it keeps its cache key.
+    fp8_stream_chunks = fp8_stream_chunks_setting(weight_format)
+    stream_kw = {"fp8_stream_chunks": fp8_stream_chunks} if fp8_stream_chunks else {}
     kfn = build_fused_ep_moe_kernel(
         g_local=g_local,
         capacity=capacity,
@@ -900,6 +904,7 @@ def fused_ep_moe_v2(
         has_w2_bias=has_w2_bias,
         w1s_expert_second_minor=w1_scales_expert_second_minor,
         w2s_expert_second_minor=w2_scales_expert_second_minor,
+        **stream_kw,
     )
     # How the two slab tables are built, read off the same device record as
     # the kernel's VMEM budget: on a chip whose small SparseCore does not take
@@ -1428,6 +1433,7 @@ def fused_ep_moe_v2(
         tables_by_run_copy,
         agq_min_local_tokens,
         route_kernel,
+        fp8_stream_chunks,
     )
     body, out_specs = {
         "fused": (local_fn, P(ax)),

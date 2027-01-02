@@ -2300,6 +2300,120 @@ def test_fp4_chunked_stream_holds_a_multi_tile_expert(
     np.testing.assert_array_equal(outs[0], outs[2])
 
 
+# Streamed FP8 weights (MOE_FUSED_EP_V2_FP8_STREAM) at weight-prefetch depth
+# zero. Per local expert: no rows (skipped by the visit list), four tiles (a
+# first, two middle and a last tile: the build emits its plain middle-tile
+# body, since 1280 tokens * 4 routes overflow 8 shards * 4 experts * 128 rows),
+# two tiles and one tile. Then the one-tile-expected batch of MIXED_CASES,
+# which builds height rungs and no middle-tile body. Hidden 1024 / inter 512
+# split into whole lane blocks at 4 gate/up chunks (2 down); 3 does not and
+# falls back to one chunk per slab.
+FP8_STREAM_SHAPE = dict(hidden=1024, inter=512, e_total=32, topk=4)
+FP8_STREAM_CASES = [((0, 456, 176, 8), 1280), (MIXED_EXPERT_ROWS, MIXED_TOKENS)]
+
+
+@pytest.mark.parametrize("chunks,built", [(4, 4), (1, 1), (3, 1)])
+@pytest.mark.parametrize("rows_per_local,tokens", FP8_STREAM_CASES)
+def test_fp8_stream_agrees_with_whole_slab_waits(
+    at_prefetch_depth, monkeypatch, chunks, built, rows_per_local, tokens
+):
+    """Streaming FP8 slabs in column chunks through the one weight slot moves
+    only where each weight DMA starts and is waited, and splits each matmul
+    along its output columns, which leaves every output element one
+    contraction over the whole of K: the outputs match the whole-slab head
+    waits of depth zero and the prefetch schedule of depth two bit for bit.
+    The streamed build carries `_st<chunks>` in its kernel name; the other
+    two do not (depth two has a runway and keeps its schedule)."""
+    mesh = _mesh()
+    shape = FP8_STREAM_SHAPE
+    w1, w2, w1s, w2s = _make_weights(
+        mesh,
+        52,
+        hidden=shape["hidden"],
+        inter=shape["inter"],
+        e_total=shape["e_total"],
+        weight_format=WeightFormat.FP8,
+    )
+    x, gating = _make_inputs(
+        mesh, 53, tokens=tokens, hidden=shape["hidden"], e_total=shape["e_total"]
+    )
+    hash_ids = _make_ids_with_expert_rows(
+        mesh,
+        54,
+        rows_per_local=rows_per_local,
+        tokens=tokens,
+        topk=shape["topk"],
+        e_total=shape["e_total"],
+    )
+    common = dict(
+        hash_topk_ids=hash_ids,
+        topk=shape["topk"],
+        renormalize=True,
+        mesh=mesh,
+        capacity=CAPACITY,
+        weight_format=WeightFormat.FP8,
+        sharded_plan=True,
+    )
+    names = record_pallas_names(monkeypatch)
+    outs = {}
+    for label, depth, env in (
+        ("streamed", 0, str(chunks)),
+        ("head waits", 0, "0"),
+        ("prefetch", 2, str(chunks)),
+    ):
+        monkeypatch.setenv("MOE_FUSED_EP_V2_FP8_STREAM", env)
+        observed = at_prefetch_depth(depth)
+        names.clear()
+        outs[label] = np.asarray(fused_ep_moe_v2(x, w1, w2, w1s, w2s, gating, **common))
+        assert [s.distance for s in observed] == [depth] * len(observed)
+        expert = [n for n in names if n.startswith("fused_ep_moe_v2")]
+        assert expert, names
+        streamed = [n.endswith(f"_st{built}") for n in expert]
+        assert all(streamed) if label == "streamed" else not any(streamed), (
+            label,
+            expert,
+        )
+    ref = _dense_reference(
+        mesh,
+        x,
+        w1,
+        w2,
+        w1s,
+        w2s,
+        gating,
+        topk=shape["topk"],
+        hash_ids=hash_ids,
+    )
+    assert _relative_l2(outs["streamed"], ref) < FP8_RELATIVE_BOUND
+    assert _worst_token_relative_l2(outs["streamed"], ref) < FP8_TOKEN_BOUND
+    np.testing.assert_array_equal(outs["streamed"], outs["head waits"])
+    np.testing.assert_array_equal(outs["streamed"], outs["prefetch"])
+
+
+def test_fp8_stream_setting_reads_the_knob_for_fp8_only(monkeypatch):
+    """The knob reaches FP8 builds only; a build of another format refuses a
+    chunk count rather than ignoring it."""
+    monkeypatch.setenv("MOE_FUSED_EP_V2_FP8_STREAM", "4")
+    assert kernel.fp8_stream_chunks_setting(WeightFormat.FP8) == 4
+    assert kernel.fp8_stream_chunks_setting("fp8") == 4
+    assert kernel.fp8_stream_chunks_setting(WeightFormat.FP4) == 0
+    assert kernel.fp8_stream_chunks_setting(WeightFormat.BF16) == 0
+    monkeypatch.delenv("MOE_FUSED_EP_V2_FP8_STREAM")
+    assert kernel.fp8_stream_chunks_setting(WeightFormat.FP8) == 0
+    with pytest.raises(ValueError, match="fp8_stream_chunks=2"):
+        kernel._build_fused_ep_moe_kernel(
+            g_local=4,
+            capacity=CAPACITY,
+            hidden=1024,
+            inter=512,
+            ep=EP,
+            weight_format=WeightFormat.FP4,
+            rhs_qb=STREAM_QB,
+            ragged_rows_alloc=4096,
+            fp8_stream_chunks=2,
+        )
+
+
 # --------------------------------------------------------------------------- #
 # The tile-height ladder.
 #

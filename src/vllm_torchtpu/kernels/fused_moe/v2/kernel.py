@@ -342,6 +342,36 @@ def expert_ffn_fp8(act_q, act_scale, w1, w2, w1s, act_fn="silu", w1b=None):
     return acc2, mid_scale
 
 
+def expert_ffn_fp8_chunked(
+    act_q, act_scale, part, w1s, *, n_w1, n_w2, act_fn="silu", w1b=None
+):
+    """expert_ffn_fp8 with each matmul taken in output-column chunks, for
+    weights that stream through one VMEM slot a chunk at a time.
+
+    part(which, c, contract) returns contract(rhs) for column chunk c of
+    weight `which` (1 = gate/up, n_w1 chunks; 2 = down, n_w2 chunks), and is
+    where the caller lands a chunk before it is read and refills it after.
+    Splitting the OUTPUT columns leaves every output element one contraction
+    over the whole of K, so the chunks concatenate to expert_ffn_fp8's
+    accumulators and everything after them is that body's.
+    """
+    inter = w1s.shape[-1] // 2
+
+    def contract_all(lhs, which, n):
+        def contract(rhs):
+            return lax.dot_general(lhs, rhs, DN, preferred_element_type=jnp.float32)
+
+        parts = [part(which, c, contract) for c in range(n)]
+        return parts[0] if n == 1 else jnp.concatenate(parts, axis=-1)
+
+    acc1 = contract_all(act_q, 1, n_w1)
+    mid_q, mid_scale = _intermediate_rows(
+        acc1, act_scale, inter, w1s=w1s, act_fn=act_fn, w1b=w1b
+    )
+    acc2 = contract_all(mid_q, 2, n_w2)
+    return acc2, mid_scale
+
+
 def expert_ffn_blockscale(
     act_q,
     act_scale,
@@ -539,12 +569,17 @@ def _build_fused_ep_moe_kernel(
     has_w2_bias=False,
     w1s_expert_second_minor=False,
     w2s_expert_second_minor=False,
+    fp8_stream_chunks=0,
 ):
     """Build the pallas_call and the function that invokes it.
 
     `w1s_expert_second_minor` / `w2s_expert_second_minor` take that
     per-contraction-block scale table as [blocks, G, N] rather than
     [G, blocks, N]; an expert's table is then a strided slice.
+
+    `fp8_stream_chunks` (FP8 weights only, see fp8_stream_chunks_setting)
+    streams each weight slab through the single slot of a distance-zero
+    build in that many output-column chunks; 0 keeps the whole-slab waits.
     """
     if act_fn not in ACT_FNS:
         raise NotImplementedError(
@@ -718,12 +753,43 @@ def _build_fused_ep_moe_kernel(
     # WHERE the start happens -- a visit ahead, or at the visit's own head.
     prefetches = prefetch_distance > 0
 
+    if fp8_stream_chunks and weight_format != host.WeightFormat.FP8:
+        raise ValueError(
+            f"fp8_stream_chunks={fp8_stream_chunks} streams eight-bit float "
+            f"weights; this build's weights are {weight_format!r}"
+        )
+    # FP8 weights streamed through the one slot of a distance-zero build, in
+    # output-column chunks (expert_ffn_fp8_chunked): a visit waits for each
+    # chunk at its first read instead of for both whole slabs at its head, and
+    # an expert's last tile starts the next expert's chunk as soon as it has
+    # contracted its own. A build with a prefetch runway already overlaps the
+    # refill with a whole visit, so it keeps its schedule.
+    fp8_streams = bool(fp8_stream_chunks) and not prefetches
+    # fp8_stream_chunks splits the gate/up slab; the down slab, half its bytes,
+    # takes half as many chunks (at least one), so every chunk is one size.
+    fp8_chunks = (fp8_stream_chunks, max(1, fp8_stream_chunks // 2))
+    if fp8_streams:
+        widths = (2 * inter, hidden)
+        if any(
+            width % n or (width // n) % HIDDEN_LANE_BLOCK
+            for width, n in zip(widths, fp8_chunks)
+        ):
+            logger.warning(
+                "fused EP MoE: %s FP8 weight-stream chunks do not split the "
+                "%d-wide gate/up and %d-wide down slabs into whole %d-lane "
+                "blocks; streaming each slab as one chunk",
+                fp8_chunks,
+                2 * inter,
+                hidden,
+                HIDDEN_LANE_BLOCK,
+            )
+            fp8_stream_chunks, fp8_chunks = 1, (1, 1)
+    else:
+        fp8_stream_chunks = 0
     # Whether each expert's weights are waited by the block that first reads
-    # it rather than waiting at the beginning of each expert's visit.
-    # fp4, fp8 expert FFN are running different code paths. This flag can
-    # be activated only for fp4 expert FFN now. But the idea should be
-    # applicable to fp8 expert FFN as well.
-    streams_weights = rhs_packed4
+    # it rather than waiting at the beginning of each expert's visit: the
+    # four-bit readers, and eight-bit float weights where they stream.
+    streams_weights = rhs_packed4 or fp8_streams
     # Whether issue async copy the NEXT expert's weights as soon as we finish
     # reading the current expert's weights, instead of at the beginning of the
     # next expert's visit.
@@ -747,21 +813,45 @@ def _build_fused_ep_moe_kernel(
     # per-chunk predicates then cost more than the refill overlap buys.
     w1_chunk, w2_chunk = stream_chunk(2 * inter), stream_chunk(hidden)
     chunk_of = {1: w1_chunk, 2: w2_chunk}
+    # These are the four-bit readers' block hooks; streamed FP8 weights take
+    # their chunks through expert_ffn_fp8_chunked instead (below).
     chunked_stream = (
         starts_next_weights
+        and rhs_packed4
         and ragged_rows_alloc <= ep * g_local * capacity
         and w1_chunk > 0
         and w2_chunk > 0
     )
     n_w1_chunks = 2 * inter // w1_chunk if chunked_stream else 0
     n_w2_chunks = hidden // w2_chunk if chunked_stream else 0
+    if fp8_streams:
+        # Every FP8 matmul reads its slab a chunk at a time, on every tile: a
+        # visit's first tile waits each chunk at its read and its last tile
+        # refills it, so an expert of any tile count streams. The chunk's
+        # matmul is a whole MXU pass on its own, which is why the four-bit
+        # rule above (one tile per expert, or the predicates cost more than
+        # they buy) does not carry over.
+        n_w1_chunks, n_w2_chunks = fp8_chunks
+        w1_chunk, w2_chunk = 2 * inter // n_w1_chunks, hidden // n_w2_chunks
+        chunk_of = {1: w1_chunk, 2: w2_chunk}
+    # Where an expert is expected to take more than one tile (the bound the
+    # height rungs use), a streamed visit's middle tiles neither land nor
+    # refill anything, so they get a second FFN body with whole-slab reads and
+    # no chunk branches; every branch is a scheduling fence in the matmul chain.
+    fp8_plain_middle = (
+        fp8_streams
+        and ragged_rows_alloc is not None
+        and ragged_rows_alloc > ep * g_local * capacity
+    )
+    # Whether the weight slabs move as column-chunk copies on per-chunk sems.
+    chunk_copies = chunked_stream or fp8_streams
     # A chunk-streamed visit's head waits only for its scale tables, which
     # otherwise start after the previous visit's tile loop, behind that
     # visit's down-slab chunks. A second scale slot lets them go out at the
     # head of the previous visit instead -- where VMEM has room for it.
     scale_slots = nbuf
     if (
-        chunked_stream
+        chunk_copies
         and has_scales
         and host.vmem_estimate_bytes(
             g_local,
@@ -802,6 +892,18 @@ def _build_fused_ep_moe_kernel(
             f"slabs). Nothing further is bought by shortening the runway; "
             f"the remaining levers are the tile height, the expert shape and "
             f"the number of local experts"
+        )
+    if fp8_streams:
+        logger.info(
+            "fused EP MoE: FP8 weights stream through the one weight slot in "
+            "%d gate/up chunks of %d columns and %d down chunks of %d columns "
+            "(%d scale slots; plain middle tiles: %s)",
+            n_w1_chunks,
+            w1_chunk,
+            n_w2_chunks,
+            w2_chunk,
+            scale_slots,
+            fp8_plain_middle,
         )
     if prefetch_distance < host.MAX_WEIGHT_PREFETCH_DISTANCE:
         logger.info(
@@ -1016,7 +1118,7 @@ def _build_fused_ep_moe_kernel(
             # Never cp_sem: its start+wait users must not consume these.
             mehop_sem = next(it)
             mehop_scl_sem = next(it)
-        w1c_sems, w2c_sems = (next(it), next(it)) if chunked_stream else (None, None)
+        w1c_sems, w2c_sems = (next(it), next(it)) if chunk_copies else (None, None)
 
         me = rank_sm[0, 0]
 
@@ -1076,7 +1178,7 @@ def _build_fused_ep_moe_kernel(
                 scale_slot = slot if scale_slot is None else scale_slot
                 w1s_copy(expert, scale_slot).start(priority=WEIGHT_DMA_PRIORITY)
                 w2s_copy(expert, scale_slot).start(priority=WEIGHT_DMA_PRIORITY)
-            if chunked_stream:
+            if chunk_copies:
                 for c in range(n_w1_chunks):
                     w1_chunk_copy(expert, slot, c).start(priority=WEIGHT_DMA_PRIORITY)
                 for c in range(n_w2_chunks):
@@ -1188,6 +1290,42 @@ def _build_fused_ep_moe_kernel(
                     )
 
             return before, after
+
+        def _fp8_chunk_parts(expert, visit_i, slot, first_tile, last_tile):
+            """`part(which, c, contract)` for expert_ffn_fp8_chunked on a
+            streamed FP8 visit.
+
+            Lands chunk `c` of slab `which` (1 gate/up, 2 down) on the
+            expert's first tile, before its first read; contracts it; and on
+            the expert's last tile starts the next visit's chunk `c` into the
+            columns just contracted, which nothing reads again. The start
+            follows the contraction in program order, so the refill cannot
+            overwrite columns the matmul has yet to read. A later tile of the
+            same expert reads a chunk that is already whole, which is why both
+            are predicated rather than issued per tile.
+            """
+            copies = {1: w1_chunk_copy, 2: w2_chunk_copy}
+            slabs = {1: w1_vm, 2: w2_vm}
+
+            def part(which, c, contract):
+                copy = copies[which]
+
+                @pl.when(first_tile)
+                def _():
+                    copy(expert, slot, c).wait()
+
+                cols = pl.ds(c * chunk_of[which], chunk_of[which])
+                out = contract(slabs[which][slot, :, cols])
+
+                @pl.when(jnp.logical_and(last_tile, visit_i + 1 < n_visit))
+                def _():
+                    copy(visit_sm[visit_i + 1], slot, c).start(
+                        priority=WEIGHT_DMA_PRIORITY
+                    )
+
+                return out
+
+            return part
 
         def _slab_waiter(expert, slot, first_tile):
             """`(copy, block) -> ()`: land the slab that block `block` opens,
@@ -1908,12 +2046,14 @@ def _build_fused_ep_moe_kernel(
 
                 lhs_ready_tile(parity, pair if pair_steps else None)
 
-                def compute_tile(height):
+                def compute_tile(height, streamed=True):
                     """Run the FFN on the tile's leading `height` rows.
 
                     Rows past the tile's live rows are never committed, so a
                     height above them is pure waste; `height` is the smallest
-                    rung that still covers them.
+                    rung that still covers them. `streamed` False is a
+                    streamed FP8 visit's middle tile, which neither lands nor
+                    refills a chunk and so reads its slabs whole.
                     """
                     full = height == stage_rows
                     act_rows = (
@@ -1985,6 +2125,20 @@ def _build_fused_ep_moe_kernel(
                             act_fn=act_fn,
                             w1b=w1b_row,
                         )
+                    elif fp8_streams and streamed:
+                        assert w1s_vm is not None
+                        acc2, mid_scale = expert_ffn_fp8_chunked(
+                            act_rows,
+                            act_scales,
+                            _fp8_chunk_parts(
+                                e, visit_i, slot, t == 0, t == n_steps - 1
+                            ),
+                            w1s_vm[pl.ds(scale_slot, 1), :],
+                            n_w1=n_w1_chunks,
+                            n_w2=n_w2_chunks,
+                            act_fn=act_fn,
+                            w1b=w1b_row,
+                        )
                     else:
                         assert w1s_vm is not None
                         acc2, mid_scale = expert_ffn_fp8(
@@ -1992,7 +2146,7 @@ def _build_fused_ep_moe_kernel(
                             act_scales,
                             w1_vm[slot],
                             w2_vm[slot],
-                            w1s_vm[pl.ds(slot, 1), :],
+                            w1s_vm[pl.ds(scale_slot if fp8_streams else slot, 1), :],
                             act_fn=act_fn,
                             w1b=w1b_row,
                         )
@@ -2013,7 +2167,9 @@ def _build_fused_ep_moe_kernel(
                         acc2,
                         mid_scale,
                         w2s=(
-                            cast(jax.Ref, w2s_vm)[pl.ds(slot, 1), :]
+                            cast(jax.Ref, w2s_vm)[
+                                pl.ds(scale_slot if fp8_streams else slot, 1), :
+                            ]
                             if (has_scales and not rhs_packed4)
                             else None
                         ),
@@ -2062,17 +2218,30 @@ def _build_fused_ep_moe_kernel(
                     def _():
                         store_parity(1)
 
-                # Exactly one rung runs: live_rows is a whole number of
-                # ROWBLK in [ROWBLK, tile_m], and the rungs partition that.
-                if len(height_rungs) == 1:
-                    compute_tile(tile_m)
-                else:
-                    for rung_i, rung in enumerate(height_rungs):
-                        below = height_rungs[rung_i - 1] if rung_i else 0
+                def compute_rungs(streamed=True):
+                    # Exactly one rung runs: live_rows is a whole number of
+                    # ROWBLK in [ROWBLK, tile_m], and the rungs partition that.
+                    if len(height_rungs) == 1:
+                        compute_tile(tile_m, streamed)
+                    else:
+                        for rung_i, rung in enumerate(height_rungs):
+                            below = height_rungs[rung_i - 1] if rung_i else 0
 
-                        @pl.when(jnp.logical_and(live_rows > below, live_rows <= rung))
-                        def _(rung=rung):
-                            compute_tile(rung)
+                            @pl.when(
+                                jnp.logical_and(live_rows > below, live_rows <= rung)
+                            )
+                            def _(rung=rung):
+                                compute_tile(rung, streamed)
+
+                if fp8_plain_middle:
+                    # Only a visit's first tile lands chunks and only its last
+                    # refills them; every other tile reads whole slabs, in an
+                    # FFN body with no branch between its matmul chunks.
+                    hooked = jnp.logical_or(t == 0, t == n_steps - 1)
+                    pl.when(hooked)(compute_rungs)
+                    pl.when(jnp.logical_not(hooked))(lambda: compute_rungs(False))
+                else:
+                    compute_rungs()
 
                 if push_from_vmem:
                     rows_out, subs_out = ship_tile(
@@ -2112,7 +2281,7 @@ def _build_fused_ep_moe_kernel(
                     if has_scales and not scales_ahead:
                         w1s_copy(nxt, slot).start(priority=WEIGHT_DMA_PRIORITY)
                         w2s_copy(nxt, slot).start(priority=WEIGHT_DMA_PRIORITY)
-                    if not chunked_stream:
+                    if not chunk_copies:
                         w2_copy(nxt, slot).start(priority=WEIGHT_DMA_PRIORITY)
 
             return carry[:-1] + (next_wslot,)
@@ -2344,7 +2513,7 @@ def _build_fused_ep_moe_kernel(
                 pltpu.SemaphoreType.DMA((n_w1_chunks,)),  # w1c_sems
                 pltpu.SemaphoreType.DMA((n_w2_chunks,)),  # w2c_sems
             ]
-            if chunked_stream
+            if chunk_copies
             else []
         )
     )
@@ -2420,6 +2589,8 @@ def _build_fused_ep_moe_kernel(
             f"{bias_tag}"
             f"{scale_tag}"
             f"_g{g_local}_c{capacity}_nb{nbuf}"
+            # Streamed FP8 weights, in this many chunks per slab.
+            f"{f'_st{fp8_stream_chunks}' if fp8_streams else ''}"
         )
         return pl.pallas_call(
             kernel,
@@ -2534,6 +2705,15 @@ def _build_fused_ep_moe_kernel(
         return recv, rscl
 
     return fn
+
+
+def fp8_stream_chunks_setting(weight_format):
+    """The `fp8_stream_chunks` a build of this weight format takes from
+    MOE_FUSED_EP_V2_FP8_STREAM: its chunk count for FP8 weights, 0 for every
+    other format (and when the knob is off)."""
+    if host.WeightFormat(weight_format) != host.WeightFormat.FP8:
+        return 0
+    return envs.MOE_FUSED_EP_V2_FP8_STREAM
 
 
 # Pallas keys its kernel-to-jaxpr cache on the `kernel` object itself, so

@@ -127,6 +127,7 @@ if TYPE_CHECKING:
     MOE_FUSED_EP_V2_HEIGHT_RUNGS_OVERRIDE: int = 0
     MOE_FUSED_EP_V2_AGQ_MIN_LOCAL_TOKENS: int = 1024
     MOE_FUSED_EP_V2_PAIR_STEPS: bool = True
+    MOE_FUSED_EP_V2_FP8_STREAM: int = 0
     TPU_EXPERT_PLACEMENT: str = ""
     TPU_LATENT_PROJ_INTRA_CHIP_TP: bool = False
     TPU_DSV4_ATTN_INTRA_CHIP_TP: bool = False
@@ -1026,6 +1027,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # instead of a full tile plus a short one that re-widens every weight.
     # Only builds that expect experts near a tile emit it. 0 turns it off.
     "MOE_FUSED_EP_V2_PAIR_STEPS": env_bool("MOE_FUSED_EP_V2_PAIR_STEPS", default=True),
+    # Stream fused EP MoE v2's FP8 expert weights through its single weight
+    # slot in this many output-column chunks of the gate/up slab (the down
+    # slab, half its bytes, takes half as many): a visit waits for each chunk
+    # where its matmul first reads it, and the last tile of a visit starts the
+    # next expert's chunk as soon as it has read its own, so the per-expert
+    # weight read overlaps the matmuls instead of preceding them. Applies only
+    # to FP8 builds at weight-prefetch distance zero (one slot); 4 measured
+    # best for Qwen3.8's 8192 x 2048 experts. Same numerics: each output
+    # column is still one full contraction. 0 (default) keeps the whole-slab
+    # wait at the head of each visit.
+    "MOE_FUSED_EP_V2_FP8_STREAM": env_nonnegative_int("MOE_FUSED_EP_V2_FP8_STREAM", 0),
     # Shard Kimi K3's latent-MoE down/up projections across the cores of a
     # chip instead of replicating them. They are unquantized [7168, 3584] and
     # [3584, 7168] matmuls run at full HBM bandwidth, ~22% of decode device

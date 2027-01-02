@@ -1673,8 +1673,8 @@ def vmem_scratch_arrays(
         ]
         if form.has_scales:
             weights += [
-                ("w1s_vm", (nbuf, 2 * inter), jnp.float32),
-                ("w2s_vm", (nbuf, hidden), jnp.float32),
+                ("w1s_vm", (scale_slots or nbuf, 2 * inter), jnp.float32),
+                ("w2s_vm", (scale_slots or nbuf, hidden), jnp.float32),
             ]
     # The optional expert biases are resident for every local expert, one
     # row per expert on each matmul's output channels. They carry no block
