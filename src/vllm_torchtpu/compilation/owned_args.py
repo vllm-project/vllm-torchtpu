@@ -21,8 +21,9 @@ launch fails with ``RuntimeProgramInputMismatch ... expected s32[n] got
 s32[N]``. An explicit argument that is a view costs an ``execute_as_strided``
 program instead.
 
-TODO: drop the owned copies here and in `fresh_buffer` once the
-pinned torch_tpu has the fix for
+TODO: drop the owned copies here, in `vllm_torchtpu.utils.fresh_buffer`, and
+in `vllm_torchtpu.megakernel.adapter.weight_source` (`_fresh_buffer` /
+`_is_owned_buffer`) once the pinned torch_tpu has the fix for
 https://github.com/google-pytorch/torch_tpu/issues/7425.
 
 `static_shape_args_owned` strips dynamo's ``mark_dynamic`` stamp from the
