@@ -122,6 +122,10 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
 )
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 from vllm_torchtpu.runner.kv_cache_dsv4 import DsV4KVCacheAllocator
+from vllm_torchtpu.runner.kv_cache_qsa import (
+    qsa_side_caches,
+    reserve_qsa_side_cache_hbm,
+)
 from vllm_torchtpu.runner.kv_group_size import (
     kv_cache_group_size,
     kv_cache_layer_buckets,
@@ -435,6 +439,9 @@ class KVCacheManager:
         self.ds_v4 = DsV4KVCacheAllocator(runner)
         # Set when get_kv_cache_spec selects the compact-mamba layout.
         self._compact_mamba_sizing: _CompactMambaSizing | None = None
+        # Snapshot of the most recent get_kv_cache_spec() return value so
+        # finalize_kv_cache_budget() never re-enters get_kv_cache_spec().
+        self._last_kv_cache_spec: dict[str, KVCacheLayerEntry] | None = None
         # Saved during initialize_kv_cache so TPUWorker can register KV caches
         # with the active connector after compilation and heap release.
         self._pending_kv_caches: dict[str, LayerKVCache] | None = None
@@ -455,7 +462,9 @@ class KVCacheManager:
             Layers that do not need KV cache are not included.
         """
         if self.model_adapter is not None:
-            return self.model_adapter.get_kv_cache_spec()
+            kv_cache_spec = self.model_adapter.get_kv_cache_spec()
+            self._last_kv_cache_spec = dict(kv_cache_spec)
+            return kv_cache_spec
         layers = get_layers_from_vllm_config(
             self.runner.vllm_config,
             (AttentionLayerBase, MambaBase),  # type: ignore[type-abstract]
@@ -908,6 +917,7 @@ class KVCacheManager:
                 cast("type[_TpuKVCacheBackend]", backend_cls),
                 owned_block_shapes,
             )
+        self._last_kv_cache_spec = dict(kv_cache_spec)
         return kv_cache_spec
 
     def _checked_owned_shape(
@@ -1682,6 +1692,25 @@ class KVCacheManager:
         self.runner._mamba_num_blocks = sizing.mamba_num_blocks
         self._compact_mamba_sizing = sizing
 
+    def finalize_kv_cache_budget(self, available: int) -> int:
+        """Reserve side caches and size the compact Mamba pool against ``available``.
+
+        Returns the KV block pool budget (in bytes) that the worker hands to vLLM.
+        """
+        if (
+            self._compact_mamba_sizing is not None
+            and qsa_side_caches(self.runner) is not None
+        ):
+            raise NotImplementedError(
+                "Sparse QSA side caches are not supported with the compact "
+                "Mamba KV layout; use the unified KV pool."
+            )
+        available = reserve_qsa_side_cache_hbm(
+            self.runner, available, kv_cache_spec=self._last_kv_cache_spec
+        )
+        self.size_compact_mamba_kv_cache(available)
+        return available
+
     def size_compact_mamba_kv_cache(self, avail: int) -> None:
         """Set `cache_config.num_gpu_blocks_override` to the compact-mamba
         block count that fits in `avail`.
@@ -1989,6 +2018,8 @@ class KVCacheManager:
             logger.debug("%s reuses KV cache of %s", layer_name, target_layer_name)
             kv_caches[layer_name] = kv_caches[target_layer_name]
 
+        self._initialize_qsa_side_caches(kv_cache_config, kv_caches)
+
         if self.runner._unified_kv_layout:
             # Flush the pool zero-fill before any compiled execution. PJRT
             # only donates quiescent buffers: a pending write at enqueue time
@@ -2169,6 +2200,23 @@ class KVCacheManager:
         if hasattr(kv_connector, "register_runner"):
             kv_connector.register_runner(self.runner)
         return True
+
+    def _initialize_qsa_side_caches(
+        self, kv_cache_config: KVCacheConfig, kv_caches: Mapping[str, LayerKVCache]
+    ) -> None:
+        """Allocate and bind the indexer caches of sparse QSA layers, if any.
+
+        Runs with the KV caches, before any compiled forward can see them.
+        `kv_caches` are the per-layer KV pools about to be bound: each layer's
+        index pool is sized from its own.
+        """
+        side_caches = qsa_side_caches(self.runner)
+        if side_caches is None:
+            return
+        side_caches.check_cache_hit_alignment(
+            kv_cache_config.cache_hit_alignment_tokens
+        )
+        side_caches.allocate_and_bind(kv_caches, self.runner.device)
 
     def _set_empty_slot_mappings(self, kv_cache_config: KVCacheConfig) -> None:
         """Dummy slot mapping, not used anywhere in the TPU code flow. But
@@ -2745,6 +2793,8 @@ class KVCacheManager:
                 kv_cache_config.num_blocks,
                 layer_name_to_spec.__getitem__,
             )
+
+        self._initialize_qsa_side_caches(kv_cache_config, kv_caches)
 
         # Use tpu_bind_kv_cache to bind KV caches to attention layers using layer names
         # This is the native vLLM pattern and avoids the 'layer_id' attribute error

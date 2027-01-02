@@ -11,7 +11,21 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Pure JAX kernel for Qwen4Exp QSA (query-selected sparse attention)."""
+"""Pure JAX kernel for Qwen4Exp QSA (query-selected sparse attention).
+
+The indexer cache has the two parts of the experimental QSA op in ``tokamax``:
+
+* ``index_pool``: compressed keys, ``bfloat16[num_index_pages,
+  blocks_per_index_page // 2, 2, index_head_dim]``. Block ``b`` of a page lives
+  at ``[page, b // 2, b % 2]``. Pages are addressed through the main
+  ``block_tables`` (one index page per KV page, with
+  ``blocks_per_index_page == page_size // compress_ratio``).
+* ``raw_ring``: recent raw keys, ``bfloat16[num_ring_slots, ring_size,
+  index_head_dim]``. Each request owns one ring slot and keeps the raw key of
+  position ``p`` at ``p % ring_size``. Only the raw keys of a still-open block
+  are read back, so ``ring_size`` is a multiple of ``compress_ratio`` that
+  covers the open block plus any speculative tokens that may be rejected.
+"""
 
 from __future__ import annotations
 
@@ -25,12 +39,13 @@ SPARSE_TOKEN_BATCH = 64
 _SPARSE_ATTN_BATCH = 8
 SPARSE_BLOCK_TILE = 4096
 
-_FP8_MAX = float(jnp.finfo(jnp.float8_e4m3fn).max)
-_RAW_KEY_HEAD = 0
-_POOLED_KEY_HEAD = 1
 _Q_NDIM = 3
 _COS_SIN_NDIM = 2
-_POOL_NDIM = 5
+_MAIN_POOL_NDIM = 5
+_INDEX_POOL_NDIM = 4
+_RAW_RING_NDIM = 3
+# Compressed keys of an index page are packed in pairs along the sublane axis.
+INDEX_POOL_PACKING = 2
 
 
 def qsa_attention(
@@ -45,10 +60,12 @@ def qsa_attention(
     block_tables: jax.Array,
     main_pool: jax.Array,
     index_pool: jax.Array,
+    raw_ring: jax.Array,
     index_cos_sin: jax.Array,
     pooled_cos_sin: jax.Array,
     k_norm_weight: jax.Array,
     kv_scales: jax.Array,
+    raw_ring_indices: jax.Array,
     num_kv_heads: int,
     compress_ratio: int,
     topk_blocks: int,
@@ -56,8 +73,13 @@ def qsa_attention(
     norm_eps: float,
     token_batch: int = SPARSE_TOKEN_BATCH,
     block_tile: int = SPARSE_BLOCK_TILE,
-) -> tuple[jax.Array, jax.Array]:
-    """Plain-XLA QSA math; returns (output, updated index_pool)."""
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Plain-XLA QSA math; returns (output, updated index_pool, updated raw_ring).
+
+    ``raw_ring_indices`` is the ``int32[num_reqs]`` ring slot of each request;
+    negative or out-of-range slots drop ring writes. ``index_pool`` shares
+    ``block_tables`` with ``main_pool`` (one index page per KV page).
+    """
     num_tokens, num_heads, head_dim, index_head_dim = _validate_qsa_inputs(
         q,
         index_q,
@@ -69,12 +91,17 @@ def qsa_attention(
         num_kv_heads=num_kv_heads,
     )
     num_reqs = seq_lens.shape[0]
+    main_rows = _PagedRows(main_pool, block_tables, num_reqs)
+    _validate_index_pool(index_pool, index_head_dim)
+    _validate_raw_ring(raw_ring, index_head_dim, compress_ratio)
+    _validate_raw_ring_indices(raw_ring_indices, num_reqs=num_reqs)
+    _validate_shared_index_tables(index_pool, main_pool, compress_ratio)
     index_q = _rope(index_q, index_cos_sin)
     request, chunk_pos, valid = _token_requests(query_start_loc, num_tokens)
-    index_pool = _update_index_pool(
-        index_pool,
-        block_tables,
-        num_reqs=num_reqs,
+    index_pool, raw_ring = _update_index_cache(
+        _IndexPages(index_pool, block_tables, num_reqs),
+        raw_ring,
+        raw_ring_indices,
         request=request,
         chunk_pos=chunk_pos,
         valid=valid,
@@ -82,9 +109,7 @@ def qsa_attention(
         raw_keys=raw_keys,
         pooled_cos_sin=pooled_cos_sin,
         k_norm_weight=k_norm_weight,
-        num_kv_heads=num_kv_heads,
         ratio=compress_ratio,
-        index_head_dim=index_head_dim,
         norm_eps=norm_eps,
     )
     sparse = valid & (((positions + 1) // compress_ratio) > topk_blocks)
@@ -97,11 +122,9 @@ def qsa_attention(
             request=request,
             positions=positions,
             sparse=sparse,
-            block_tables=block_tables,
-            main_pool=main_pool,
-            index_pool=index_pool,
+            main_rows=main_rows,
+            updated_index=_IndexPages(index_pool, block_tables, num_reqs),
             kv_scales=kv_scales,
-            num_reqs=num_reqs,
             num_tokens=num_tokens,
             num_heads=num_heads,
             num_kv_heads=num_kv_heads,
@@ -115,7 +138,7 @@ def qsa_attention(
         ),
         lambda: dense_out,
     )
-    return out, index_pool
+    return out, index_pool, raw_ring
 
 
 def _validate_qsa_inputs(
@@ -166,11 +189,83 @@ def _validate_qsa_inputs(
     return num_tokens, num_heads, head_dim, index_head_dim
 
 
-def _update_index_pool(
-    index_pool: jax.Array,
-    block_tables: jax.Array,
+def _validate_index_pool(index_pool: jax.Array, index_head_dim: int) -> None:
+    """Requires a non-empty bfloat16 [pages, blocks // 2, 2, index_D] pool."""
+    if (
+        index_pool.ndim != _INDEX_POOL_NDIM
+        or index_pool.shape[2:] != (INDEX_POOL_PACKING, index_head_dim)
+        or index_pool.shape[0] <= 0
+        or index_pool.shape[1] <= 0
+    ):
+        raise ValueError(
+            "index_pool must be a non-empty [num_index_pages, "
+            f"blocks_per_index_page // {INDEX_POOL_PACKING}, "
+            f"{INDEX_POOL_PACKING}, {index_head_dim}], got {index_pool.shape}."
+        )
+    if index_pool.dtype != jnp.bfloat16:
+        raise ValueError(f"index_pool must be bfloat16, got {index_pool.dtype}.")
+
+
+def _validate_shared_index_tables(
+    index_pool: jax.Array, main_pool: jax.Array, ratio: int
+) -> None:
+    """Requires one index page per main page since block tables are shared."""
+    num_pages, page_size = main_pool.shape[:2]
+    if page_size % (ratio * INDEX_POOL_PACKING):
+        raise ValueError(
+            "index_pool shares block_tables with main_pool, so the main page "
+            f"size ({page_size}) must hold a multiple of {INDEX_POOL_PACKING} "
+            f"compressed blocks of compress_ratio={ratio} tokens."
+        )
+    if index_pool.shape[0] < num_pages:
+        raise ValueError(
+            "index_pool shares block_tables with main_pool, so it needs at "
+            f"least {num_pages} pages, got {index_pool.shape[0]}."
+        )
+    blocks_per_page = page_size // ratio
+    if INDEX_POOL_PACKING * index_pool.shape[1] != blocks_per_page:
+        raise ValueError(
+            "index_pool shares block_tables with main_pool, so "
+            f"blocks_per_index_page must be {blocks_per_page} (page_size // "
+            f"compress_ratio), got {INDEX_POOL_PACKING * index_pool.shape[1]}."
+        )
+
+
+def _validate_raw_ring(raw_ring: jax.Array, index_head_dim: int, ratio: int) -> None:
+    """Requires a bfloat16 [slots, ring_size, index_D] ring, ring_size % ratio == 0."""
+    if raw_ring.ndim != _RAW_RING_NDIM or raw_ring.shape[2] != index_head_dim:
+        raise ValueError(
+            f"raw_ring must be [num_ring_slots, ring_size, {index_head_dim}], "
+            f"got {raw_ring.shape}."
+        )
+    if raw_ring.dtype != jnp.bfloat16:
+        raise ValueError(f"raw_ring must be bfloat16, got {raw_ring.dtype}.")
+    num_ring_slots, ring_size = raw_ring.shape[:2]
+    if num_ring_slots <= 0 or ring_size <= 0 or ring_size % ratio:
+        raise ValueError(
+            "raw_ring needs num_ring_slots > 0 and ring_size a positive multiple "
+            f"of compress_ratio={ratio}, got {raw_ring.shape}."
+        )
+
+
+def _validate_raw_ring_indices(
+    raw_ring_indices: jax.Array,
     *,
     num_reqs: int,
+) -> None:
+    """Requires per-request int32 ring slot indices of shape ``[num_reqs]``."""
+    if raw_ring_indices.shape != (num_reqs,) or raw_ring_indices.dtype != jnp.int32:
+        raise ValueError(
+            f"raw_ring_indices must be int32 [{num_reqs}], got "
+            f"{raw_ring_indices.dtype}{list(raw_ring_indices.shape)}."
+        )
+
+
+def _update_index_cache(
+    index: _IndexPages,
+    raw_ring: jax.Array,
+    raw_ring_indices: jax.Array,
+    *,
     request: jax.Array,
     chunk_pos: jax.Array,
     valid: jax.Array,
@@ -178,45 +273,132 @@ def _update_index_pool(
     raw_keys: jax.Array,
     pooled_cos_sin: jax.Array,
     k_norm_weight: jax.Array,
-    num_kv_heads: int,
     ratio: int,
-    index_head_dim: int,
     norm_eps: float,
-) -> jax.Array:
-    """Computes pooled block keys and writes raw + pooled rows into index_pool."""
-    index_rows = _PagedRows(index_pool, block_tables, num_reqs)
-    # Pooled key of the block ending at each position: earlier raw keys come
-    # from this chunk or from the cache if the block started in an earlier step.
-    cached = index_rows.read(
-        index_rows.slots(request[:, None], positions[:, None] - jnp.arange(1, ratio)),
-        _RAW_KEY_HEAD,
-        index_head_dim,
-    ).astype(raw_keys.dtype)
-    shifted = jnp.stack(
-        [jnp.roll(raw_keys, shift, axis=0) for shift in range(1, ratio)], axis=1
+) -> tuple[jax.Array, jax.Array]:
+    """Writes this step's completed compressed keys, then its recent raw keys.
+
+    A valid token that completes a block (``(pos + 1) % ratio == 0``) pools the
+    block's raw keys, which come from this step or, for positions written in
+    earlier steps, from its ring slot. The ring is read before it is written.
+    A block that needs earlier keys from a slot outside the ring is not
+    written, rather than pooling another slot's keys.
+
+    Returns:
+        ``(index_pool, raw_ring)``, updated.
+    """
+    raw_k = raw_keys.astype(jnp.bfloat16)
+    num_ring_slots = raw_ring.shape[0]
+    ring_slots = _ring_slots(raw_ring_indices, request, num_ring_slots)
+    groups, needs_ring = _raw_groups(
+        raw_k,
+        raw_ring,
+        ring_slots,
+        chunk_pos=chunk_pos,
+        positions=positions,
+        ratio=ratio,
     )
-    in_chunk = (chunk_pos[:, None] >= jnp.arange(1, ratio))[..., None]
-    block = jnp.concatenate(
-        [raw_keys[:, None], jnp.where(in_chunk, shifted, cached)], axis=1
-    )
-    pooled = block.astype(jnp.float32).mean(axis=1).astype(raw_keys.dtype)
     pooled = _rope(
-        _rms_norm(pooled, k_norm_weight, norm_eps),
+        _rms_norm(groups.astype(jnp.float32).mean(axis=1), k_norm_weight, norm_eps),
         pooled_cos_sin,
     )
-    pooled = jnp.where(((positions + 1) % ratio == 0)[:, None], pooled, 0)
-    # Padding tokens write into slot 0, the null block.
-    write_slots = jnp.where(valid, index_rows.slots(request, positions), 0)
-    return _write_index_rows(index_pool, write_slots, raw_keys, pooled, num_kv_heads)
+    closes = (
+        valid
+        & ((positions + 1) % ratio == 0)
+        # Blocks that straddle steps need a valid ring slot for earlier keys.
+        & ((ring_slots < num_ring_slots) | ~needs_ring)
+    )
+    index_pool = index.write(
+        request, positions // ratio, pooled.astype(jnp.bfloat16), closes
+    )
+    raw_ring = _write_ring(
+        raw_ring, raw_k, ring_slots, request=request, valid=valid, positions=positions
+    )
+    return index_pool, raw_ring
+
+
+def _ring_slots(
+    raw_ring_indices: jax.Array, request: jax.Array, num_ring_slots: int
+) -> jax.Array:
+    """Each token's ring slot, or ``num_ring_slots`` if its request has none.
+
+    Scatters with ``mode="drop"`` skip that out-of-range slot.
+    """
+    slots = raw_ring_indices[request]
+    return jnp.where((slots >= 0) & (slots < num_ring_slots), slots, num_ring_slots)
+
+
+def _raw_groups(
+    raw_k: jax.Array,
+    raw_ring: jax.Array,
+    ring_slots: jax.Array,
+    *,
+    chunk_pos: jax.Array,
+    positions: jax.Array,
+    ratio: int,
+) -> tuple[jax.Array, jax.Array]:
+    """Collects the ``ratio`` raw keys ending at each token.
+
+    Keys of earlier tokens of this step are taken from ``raw_k``; older keys
+    from the token's ring slot, which still holds them because the ring is
+    only written after this read.
+
+    Returns:
+        ``(groups, needs_ring)``: bfloat16 ``[T, ratio, index_D]`` raw keys of
+        positions ``pos - ratio + 1 .. pos`` (unspecified for incomplete
+        groups), and ``bool[T]`` whether any of them comes from the ring.
+    """
+    num_ring_slots, ring_size = raw_ring.shape[:2]
+    # The token's own key always comes from ``raw_k``; only the ``ratio - 1``
+    # earlier positions (oldest first) may come from the ring.
+    back = jnp.arange(ratio - 1, 0, -1, dtype=jnp.int32)
+    in_step = chunk_pos[:, None] >= back
+    token = jnp.arange(raw_k.shape[0], dtype=jnp.int32)[:, None]
+    step_rows = raw_k[jnp.maximum(token - back, 0)]
+    ring_rows = raw_ring[
+        jnp.minimum(ring_slots, num_ring_slots - 1)[:, None],
+        (positions[:, None] - back) % ring_size,
+    ]
+    earlier = jnp.where(in_step[..., None], step_rows, ring_rows)
+    groups = jnp.concatenate([earlier, raw_k[:, None]], axis=1)
+    return groups, ~jnp.all(in_step, axis=1)
+
+
+def _write_ring(
+    raw_ring: jax.Array,
+    raw_k: jax.Array,
+    ring_slots: jax.Array,
+    *,
+    request: jax.Array,
+    valid: jax.Array,
+    positions: jax.Array,
+) -> jax.Array:
+    """Writes the last ``ring_size`` raw keys of each request to its ring slot.
+
+    Only a request's last ``ring_size`` tokens of this step are written, so the
+    writes never collide. Writes to slots outside the ring are dropped.
+    """
+    num_ring_slots, ring_size = raw_ring.shape[:2]
+    num_tokens = raw_k.shape[0]
+    if ring_size >= num_tokens:
+        in_tail = jnp.ones((num_tokens,), jnp.bool_)
+    else:
+        # Token ``t + ring_size`` (static shift) ends ``t``'s tail unless it
+        # is a real token of the same request.
+        next_valid = jnp.pad(valid[ring_size:], (0, ring_size))
+        next_request = jnp.pad(request[ring_size:], (0, ring_size))
+        in_tail = ~(next_valid & (next_request == request))
+    write = valid & (positions >= 0) & in_tail
+    slots = jnp.where(write, ring_slots, num_ring_slots)
+    return raw_ring.at[slots, positions % ring_size].set(raw_k, mode="drop")
 
 
 def _topk_for_req(
-    updated_index: _PagedRows,
+    updated_index: _IndexPages,
     req: jax.Array,
     visible: jax.Array,
     iq: jax.Array,
     *,
-    ratio: int,
     topk_blocks: int,
     tile_size: int,
     num_tiles: int,
@@ -241,12 +423,10 @@ def _topk_for_req(
 
         def score_tile() -> tuple[jax.Array, jax.Array]:
             bids = tile_start + tile_offsets
-            keys = updated_index.read(
-                updated_index.slots(req, bids * ratio + ratio - 1),
-                _POOLED_KEY_HEAD,
-                index_head_dim,
-            ).astype(matmul_dtype)
-            keys = jnp.where((bids < max_visible)[:, None], keys, 0)
+            keys, mapped = updated_index.read(req, bids)
+            keys = jnp.where((mapped & (bids < max_visible))[:, None], keys, 0).astype(
+                matmul_dtype
+            )
             dots = jnp.einsum(
                 "mhd,bd->mhb",
                 iq_m,
@@ -254,7 +434,8 @@ def _topk_for_req(
                 preferred_element_type=jnp.float32,
             )
             scores = jnp.maximum(dots, 0.0).sum(axis=1) * inv_sqrt_d
-            scores = jnp.where(bids[None, :] < visible[:, None], scores, -jnp.inf)
+            eligible = mapped[None, :] & (bids[None, :] < visible[:, None])
+            scores = jnp.where(eligible, scores, -jnp.inf)
             t_scores, t_local = jax.lax.top_k(scores, topk_blocks)
             all_scores = jnp.concatenate([best_scores, t_scores], axis=-1)
             all_ids = jnp.concatenate([best_ids, tile_start + t_local], axis=-1)
@@ -267,8 +448,12 @@ def _topk_for_req(
             None,
         )
 
-    (_, top), _ = jax.lax.scan(scan_tile, init, jnp.arange(num_tiles, dtype=jnp.int32))
-    return top
+    (scores, top), _ = jax.lax.scan(
+        scan_tile, init, jnp.arange(num_tiles, dtype=jnp.int32)
+    )
+    # A missing page can leave fewer than topk_blocks candidates. An empty
+    # slot must not turn into a second copy of block zero.
+    return jnp.where(scores == -jnp.inf, -1, top)
 
 
 def _attend_one(
@@ -290,8 +475,9 @@ def _attend_one(
     visible_blocks = (pos + 1) // ratio
     selected = (top[:, None] * ratio + jnp.arange(ratio)).reshape(-1)
     tail = visible_blocks * ratio + jnp.arange(ratio - 1)
-    keep = jnp.concatenate([jnp.ones(selected.shape, bool), tail <= pos])
-    slots = main_rows.slots(req, jnp.concatenate([selected, tail]))
+    keep = jnp.concatenate([selected >= 0, tail <= pos])
+    slots, mapped = main_rows.slots(req, jnp.concatenate([selected, tail]))
+    keep = keep & mapped
     k = main_rows.read(slots, k_heads, head_dim)
     v = main_rows.read(slots, k_heads + 1, head_dim)
     # Zero masked tail slots so uninitialized fp8 NaNs cannot poison 0 * NaN.
@@ -306,12 +492,8 @@ def _attend_one(
         0,
     )
     qg = qh.astype(matmul_dtype).reshape(num_kv_heads, group, head_dim)
-    logits = jnp.where(
-        keep,
-        jnp.einsum("kgd,skd->kgs", qg, k, preferred_element_type=jnp.float32) * scale,
-        -jnp.inf,
-    )
-    probs = jax.nn.softmax(logits, axis=-1).astype(matmul_dtype)
+    logits = jnp.einsum("kgd,skd->kgs", qg, k, preferred_element_type=jnp.float32)
+    probs = jax.nn.softmax(logits * scale, axis=-1, where=keep).astype(matmul_dtype)
     return jnp.einsum(
         "kgs,skd->kgd", probs, v, preferred_element_type=jnp.float32
     ).reshape(num_heads, head_dim)
@@ -331,11 +513,9 @@ def _run_sparse_attention(
     request: jax.Array,
     positions: jax.Array,
     sparse: jax.Array,
-    block_tables: jax.Array,
-    main_pool: jax.Array,
-    index_pool: jax.Array,
+    main_rows: _PagedRows,
+    updated_index: _IndexPages,
     kv_scales: jax.Array,
-    num_reqs: int,
     num_tokens: int,
     num_heads: int,
     num_kv_heads: int,
@@ -348,10 +528,8 @@ def _run_sparse_attention(
     block_tile: int,
 ) -> jax.Array:
     """Chunked tiled sparse attention replacing dense_out where sparse is True."""
-    updated_index = _PagedRows(index_pool, block_tables, num_reqs)
-    main_rows = _PagedRows(main_pool, block_tables, num_reqs)
-    total_blocks = updated_index.max_tokens // ratio
-    tile_size = min(max(block_tile, topk_blocks), total_blocks)
+    total_blocks = updated_index.total_blocks
+    tile_size = max(topk_blocks, min(block_tile, total_blocks))
     num_tiles = math.ceil(total_blocks / tile_size)
     matmul_dtype = q.dtype
     chunk_size = min(num_tokens, token_batch)
@@ -363,7 +541,6 @@ def _run_sparse_attention(
             req,
             visible,
             iq,
-            ratio=ratio,
             topk_blocks=topk_blocks,
             tile_size=tile_size,
             num_tiles=num_tiles,
@@ -405,7 +582,7 @@ def _run_sparse_attention(
         c_req, c_pos, c_iq, c_q, c_sp, c_dout = chunk
 
         def single_req() -> jax.Array:
-            top = topk(c_req[0], (c_pos + 1) // ratio, c_iq)
+            top = topk(c_req[0], jnp.where(c_sp, (c_pos + 1) // ratio, 0), c_iq)
             c_out = jax.lax.map(
                 attend,
                 (c_req, c_pos, top, c_q),
@@ -453,23 +630,43 @@ def _token_requests(
     return request, chunk_pos, valid
 
 
+def _lookup_pages(
+    tables: jax.Array,
+    num_pages: int,
+    items_per_page: int,
+    request: jax.Array,
+    logical_idx: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Map logical item indices to ``(pages, offsets, valid)`` without OOB reads."""
+    max_items = tables.shape[1] * items_per_page
+    valid = (logical_idx >= 0) & (logical_idx < max_items)
+    safe_idx = jnp.clip(logical_idx, 0, max_items - 1)
+    pages = tables[request, safe_idx // items_per_page]
+    valid = valid & (pages >= 0) & (pages < num_pages)
+    return pages, safe_idx % items_per_page, valid
+
+
 class _PagedRows:
-    """Token rows of an attention-shaped pool [pages, page, h2/pack, pack, D]."""
+    """Token rows of the main KV pool [pages, page, h2/pack, pack, D]."""
 
     def __init__(self, pool: jax.Array, block_tables: jax.Array, num_reqs: int) -> None:
-        if pool.ndim != _POOL_NDIM:
+        if pool.ndim != _MAIN_POOL_NDIM:
             raise NotImplementedError(
                 f"Qwen4Exp QSA requires a 5-D NHD KV pool, got {pool.shape}."
             )
         self.pool = pool
         self.page_tokens = pool.shape[1]
         self.tables = block_tables.reshape(num_reqs, -1)
-        self.max_tokens = self.tables.shape[1] * self.page_tokens
 
-    def slots(self, request: jax.Array, position: jax.Array) -> jax.Array:
-        position = jnp.clip(position, 0, self.max_tokens - 1)
-        page = self.tables[request, position // self.page_tokens]
-        return page * self.page_tokens + position % self.page_tokens
+    def slots(
+        self, request: jax.Array, position: jax.Array
+    ) -> tuple[jax.Array, jax.Array]:
+        """Return safe gather offsets and a mask for mapped KV rows."""
+        pages, offsets, valid = _lookup_pages(
+            self.tables, self.pool.shape[0], self.page_tokens, request, position
+        )
+        slots = pages * self.page_tokens + offsets
+        return jnp.where(valid, slots, 0), valid
 
     def read(self, slots: jax.Array, heads: int | jax.Array, dim: int) -> jax.Array:
         """Rows [..., (heads,) dim] at ``slots``; K of kv head h is 2h, V is 2h + 1."""
@@ -480,27 +677,47 @@ class _PagedRows:
         return rows[..., heads // pack, heads % pack, :dim]
 
 
-def _write_index_rows(
-    pool: jax.Array,
-    slots: jax.Array,
-    keys: jax.Array,
-    values: jax.Array,
-    num_kv_heads: int,
-) -> jax.Array:
-    """Write K = keys (head 0), V = values (head 1) to every kv head at slots."""
-    num_tokens, dim = keys.shape
-    groups, pack, width = pool.shape[2:]
-    kv = jnp.stack([keys, values], axis=1)
-    kv = jnp.tile(kv, (1, num_kv_heads, 1))
-    kv = jnp.pad(kv, ((0, 0), (0, groups * pack - 2 * num_kv_heads), (0, width - dim)))
-    # TODO(QSA): normalize_kv_cache_specs_for_tpu forces Attention caches to the
-    # global kv_cache_dtype, so index_pool inherits unscaled fp8 under fp8 KV.
-    # Keep index keys natively bf16 once a dedicated compact index spec lands.
-    if pool.dtype == jnp.float8_e4m3fn:
-        kv = jnp.clip(kv, -_FP8_MAX, _FP8_MAX)
-    kv = kv.astype(pool.dtype).reshape(num_tokens, groups, pack, width)
-    flat = pool.reshape(-1, groups, pack, width)
-    return flat.at[slots].set(kv).reshape(pool.shape)
+class _IndexPages:
+    """Compressed keys of an index pool [pages, blocks // 2, 2, index_D]."""
+
+    def __init__(self, pool: jax.Array, tables: jax.Array, num_reqs: int) -> None:
+        self.pool = pool
+        self.blocks_per_page = INDEX_POOL_PACKING * pool.shape[1]
+        self.tables = tables.reshape(num_reqs, -1)
+        self.total_blocks = self.tables.shape[1] * self.blocks_per_page
+
+    def read(
+        self, request: jax.Array, blocks: jax.Array
+    ) -> tuple[jax.Array, jax.Array]:
+        """Return compressed keys and the mask of blocks eligible for top-k."""
+        pages, offsets, valid = _lookup_pages(
+            self.tables, self.pool.shape[0], self.blocks_per_page, request, blocks
+        )
+        index = self._key_index(jnp.where(valid, pages, 0), offsets)
+        return self.pool[index], valid
+
+    def write(
+        self, request: jax.Array, blocks: jax.Array, keys: jax.Array, mask: jax.Array
+    ) -> jax.Array:
+        """The pool with ``keys`` written at ``blocks`` where ``mask`` is set.
+
+        Negative blocks, blocks past the page table and page IDs outside the
+        pool are dropped.
+        """
+        pages, offsets, valid = _lookup_pages(
+            self.tables, self.pool.shape[0], self.blocks_per_page, request, blocks
+        )
+        # Page ``num_pages`` is out of range, so ``mode="drop"`` skips it.
+        pages = jnp.where(mask & valid, pages, self.pool.shape[0])
+        index = self._key_index(pages, offsets)
+        return self.pool.at[index].set(keys, mode="drop")
+
+    @staticmethod
+    def _key_index(
+        pages: jax.Array, offsets: jax.Array
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        """Pool index of in-page ``offsets``: block ``b`` is at ``[b // 2, b % 2]``."""
+        return pages, offsets // INDEX_POOL_PACKING, offsets % INDEX_POOL_PACKING
 
 
 def _rms_norm(x: jax.Array, weight: jax.Array, eps: float) -> jax.Array:

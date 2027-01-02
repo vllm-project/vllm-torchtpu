@@ -777,10 +777,9 @@ class TPUWorker(WorkerBase):
                 "correspondingly."
             )
             logger.info(msg)
-            self.model_runner.kv_cache_manager.size_compact_mamba_kv_cache(
+            return self.model_runner.kv_cache_manager.finalize_kv_cache_budget(
                 kv_cache_memory_bytes
             )
-            return kv_cache_memory_bytes
 
         profile_skipped = self._kv_cache_size_pinned()
         if profile_skipped:
@@ -919,8 +918,11 @@ class TPUWorker(WorkerBase):
                 f"{-total_hbm_avail_gb}GiB. Please consider {fix}."
             )
 
-        # From the post-profile budget, so the pool leaves room for activations.
-        self.model_runner.kv_cache_manager.size_compact_mamba_kv_cache(available)
+        # Reserve side caches and size the compact Mamba pool against the
+        # post-profile budget so the pool leaves room for activations.
+        available = self.model_runner.kv_cache_manager.finalize_kv_cache_budget(
+            available
+        )
 
         cap = self._pooling_kv_cache_cap_bytes()
         if cap is not None and cap < available:

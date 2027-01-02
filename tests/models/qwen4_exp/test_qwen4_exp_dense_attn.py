@@ -697,6 +697,7 @@ def _mock_config_verify_vllm_cfg(
     text_cfg = SimpleNamespace(
         ple_layer_ids=[],
         indexer_budget=16,
+        indexer_compress_ratio=4,
         layer_types=["indexed_attention"],
     )
     return cast(

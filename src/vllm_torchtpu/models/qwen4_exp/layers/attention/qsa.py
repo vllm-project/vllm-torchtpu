@@ -14,10 +14,10 @@
 """QSA (query-selected sparse attention) core module for Qwen4Exp.
 
 Owns the checkpoint indexer weights (``index_qk_proj``, ``q_layernorm``,
-``k_layernorm``) and ``index_cache`` pool registration; all RoPE and sparse
-compute live in ``kernels/qsa.py`` behind ``adapter/qsa.py``. Attached as
-``self.indexer`` on ``Qwen4ExpAttention`` so checkpoint paths
-``self_attn.indexer.*`` match HF.
+``k_layernorm``) and holds the indexer cache the runner binds (``index_pool``,
+``raw_ring``); all RoPE and sparse compute live in ``kernels/qsa.py`` behind
+``adapter/qsa.py``. Attached as ``self.indexer`` on ``Qwen4ExpAttention`` so
+checkpoint paths ``self_attn.indexer.*`` match HF.
 """
 
 from __future__ import annotations
@@ -26,12 +26,15 @@ from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
-from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.utils.math_utils import round_up
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_torchtpu.models.qwen4_exp.adapter.qsa import qsa_attention
+from vllm_torchtpu.models.qwen4_exp.adapter.qsa import (
+    INDEX_POOL_PACKING,
+    qsa_attention,
+)
 from vllm_torchtpu.models.qwen4_exp.layers.attention.layout import (
     QKVLayout,
     TensorLayout,
@@ -43,7 +46,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from transformers import Qwen4ExpTextConfig
-    from vllm.config import CacheConfig
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
     from vllm_torchtpu.models.qwen4_exp.layers.attention.metadata import (
@@ -51,13 +53,20 @@ if TYPE_CHECKING:
     )
 
 
-def dense_max_model_len(config: Qwen4ExpTextConfig) -> int:
-    """Longest sequence where every token fits in topk_blocks + open tail."""
-    ratio = config.indexer_compress_ratio
-    budget = config.indexer_budget
-    assert ratio is not None and budget is not None
-    topk_blocks = budget // ratio
-    return (topk_blocks + 1) * ratio - 1
+_SIDE_CACHE_DTYPE = torch.bfloat16
+_INDEX_POOL_NDIM = 4
+_RAW_RING_NDIM = 3
+_MIN_MAIN_POOL_NDIM = 2
+
+
+def qsa_ring_size(compress_ratio: int, num_speculative_tokens: int) -> int:
+    """Raw keys a ring keeps per request.
+
+    The smallest multiple of ``compress_ratio`` that holds an open block plus
+    the speculative tokens of one step, so keys of rejected tokens never
+    overwrite the open block's and are rewritten before they are read.
+    """
+    return round_up(compress_ratio + num_speculative_tokens, compress_ratio)
 
 
 def qsa_input_layouts(
@@ -79,7 +88,18 @@ def qsa_output_layouts(
 
 
 class Qwen4ExpQSA(nn.Module):
-    """Sparse QSA core: indexer projections, index KV pool, and op dispatch."""
+    """Sparse QSA core: indexer projections, indexer cache, and op dispatch.
+
+    The indexer cache is two plain tensors (not parameters or buffers, so they
+    stay out of ``state_dict()``) that the runner allocates and binds with
+    ``bind_side_caches``:
+
+    * ``index_pool``: compressed keys, ``bfloat16[num_index_pages,
+      blocks_per_index_page // 2, 2, index_head_dim]``, with one index page
+      per page of the main attention layer's KV pool.
+    * ``raw_ring``: recent raw keys, ``bfloat16[num_ring_slots, ring_size,
+      index_head_dim]``, one slot per request.
+    """
 
     def __init__(
         self,
@@ -90,7 +110,7 @@ class Qwen4ExpQSA(nn.Module):
         head_dim: int,
         scaling: float,
         qkv_layout: QKVLayout,
-        cache_config: CacheConfig | None,
+        main_attn_layer_name: str,
         quant_config: QuantizationConfig | None,
         prefix: str,
     ) -> None:
@@ -108,16 +128,14 @@ class Qwen4ExpQSA(nn.Module):
             and ratio is not None
             and budget is not None
         )
-        if index_head_dim > head_dim:
-            raise NotImplementedError(
-                f"QSA stores index keys in a head_dim={head_dim} cache; "
-                f"indexer_head_dim={index_head_dim} does not fit."
-            )
         self.num_heads = num_heads
         self.num_kv_heads = num_kv_heads
         self.head_dim = head_dim
         self.scaling = scaling
         self.qkv_layout = qkv_layout
+        # The attention layer whose KV pool this layer indexes. The runner
+        # sizes `index_pool` from that pool.
+        self.main_attn_layer_name = main_attn_layer_name
         self.index_num_heads: int = config.indexer_n_heads
         self.index_head_dim: int = index_head_dim
         self.compress_ratio: int = ratio
@@ -133,17 +151,121 @@ class Qwen4ExpQSA(nn.Module):
         )
         self.q_layernorm = GemmaRMSNorm(self.index_head_dim, eps=config.rms_norm_eps)
         self.k_layernorm = GemmaRMSNorm(self.index_head_dim, eps=config.rms_norm_eps)
-        # Same spec as main_attn so index keys share its cache group and block
-        # table. Its forward is never called: adapter/qsa.py writes it directly.
-        self.index_cache = Attention(
-            num_heads,
-            head_dim,
-            scaling,
-            num_kv_heads=num_kv_heads,
-            cache_config=cache_config,
-            quant_config=quant_config,
-            prefix=f"{prefix}.index_cache",
+        # Empty until the runner binds them; see `bind_side_caches`.
+        self.index_pool = torch.empty(0, dtype=_SIDE_CACHE_DTYPE)
+        self.raw_ring = torch.empty(0, dtype=_SIDE_CACHE_DTYPE)
+
+    @property
+    def cache_hit_alignment_divisor(self) -> int:
+        """Prefix-cache hits must end on a compressed-block boundary."""
+        return self.compress_ratio
+
+    def index_pool_spec(
+        self, main_pool_shape: tuple[int, ...]
+    ) -> tuple[tuple[int, int, int, int], torch.dtype]:
+        """Shape and dtype of the index pool sharing block tables with `main_pool`."""
+        tokens_per_pair = self.compress_ratio * INDEX_POOL_PACKING
+        if len(main_pool_shape) < _MIN_MAIN_POOL_NDIM:
+            raise ValueError(
+                f"The QSA index pool of {self.main_attn_layer_name} needs a KV pool "
+                f"[num_pages, page_size, ...], got {main_pool_shape}."
+            )
+        num_pages, page_size = main_pool_shape[:2]
+        if num_pages <= 0 or page_size <= 0 or page_size % tokens_per_pair:
+            raise ValueError(
+                f"The QSA index pool of {self.main_attn_layer_name} needs a KV pool "
+                "[num_pages, page_size, ...] whose page_size is a multiple of "
+                f"{tokens_per_pair} tokens ({INDEX_POOL_PACKING} compressed keys of "
+                f"compress_ratio={self.compress_ratio}), got {main_pool_shape}."
+            )
+        return (
+            (
+                num_pages,
+                page_size // tokens_per_pair,
+                INDEX_POOL_PACKING,
+                self.index_head_dim,
+            ),
+            _SIDE_CACHE_DTYPE,
         )
+
+    def index_bytes_per_block(self, block_size: int) -> int:
+        """Index-pool bytes required for one scheduler block of `block_size` tokens."""
+        tokens_per_pair = self.compress_ratio * INDEX_POOL_PACKING
+        if block_size <= 0 or block_size % tokens_per_pair:
+            raise ValueError(
+                f"The QSA index pool of {self.main_attn_layer_name} needs a "
+                f"block_size that is a positive multiple of {tokens_per_pair} "
+                f"tokens ({INDEX_POOL_PACKING} compressed keys of "
+                f"compress_ratio={self.compress_ratio}), got {block_size}."
+            )
+        return (
+            (block_size // self.compress_ratio)
+            * self.index_head_dim
+            * _SIDE_CACHE_DTYPE.itemsize
+        )
+
+    def raw_ring_spec(
+        self, num_slots: int, num_speculative_tokens: int
+    ) -> tuple[tuple[int, int, int], torch.dtype]:
+        """Shape and dtype of this layer's raw-key ring for `num_slots` requests."""
+        if num_slots <= 0:
+            raise ValueError(f"QSA raw_ring needs num_slots > 0, got {num_slots}.")
+        return (
+            (
+                num_slots,
+                qsa_ring_size(self.compress_ratio, num_speculative_tokens),
+                self.index_head_dim,
+            ),
+            _SIDE_CACHE_DTYPE,
+        )
+
+    def bind_side_caches(
+        self,
+        *,
+        index_pool: torch.Tensor | None = None,
+        raw_ring: torch.Tensor | None = None,
+    ) -> None:
+        """Binds the runner-allocated indexer cache; ``None`` keeps a tensor."""
+        if index_pool is not None and (
+            index_pool.dtype != _SIDE_CACHE_DTYPE
+            or index_pool.ndim != _INDEX_POOL_NDIM
+            or index_pool.shape[0] <= 0
+            or index_pool.shape[1] <= 0
+            or index_pool.shape[2:] != (INDEX_POOL_PACKING, self.index_head_dim)
+        ):
+            raise ValueError(
+                "index_pool must be a non-empty bfloat16 "
+                f"[num_pages, blocks // {INDEX_POOL_PACKING}, "
+                f"{INDEX_POOL_PACKING}, {self.index_head_dim}], got "
+                f"{index_pool.dtype}{list(index_pool.shape)}."
+            )
+        if raw_ring is not None and (
+            raw_ring.dtype != _SIDE_CACHE_DTYPE
+            or raw_ring.ndim != _RAW_RING_NDIM
+            or raw_ring.shape[0] <= 0
+            or raw_ring.shape[1] <= 0
+            or raw_ring.shape[1] % self.compress_ratio != 0
+            or raw_ring.shape[2] != self.index_head_dim
+        ):
+            raise ValueError(
+                "raw_ring must be bfloat16 [num_slots, ring_size, "
+                f"{self.index_head_dim}] with ring_size a positive multiple "
+                f"of compress_ratio={self.compress_ratio}, got "
+                f"{raw_ring.dtype}{list(raw_ring.shape)}."
+            )
+        if index_pool is not None:
+            self.index_pool = index_pool
+        if raw_ring is not None:
+            self.raw_ring = raw_ring
+
+    def unbind_side_caches(
+        self, *, index_pool: bool = False, raw_ring: bool = False
+    ) -> None:
+        """Resets the requested side-cache tensor(s) to their empty unbound state."""
+        if index_pool:
+            self.index_pool = torch.empty(0, dtype=_SIDE_CACHE_DTYPE)
+        if raw_ring:
+            self.raw_ring = torch.empty(0, dtype=_SIDE_CACHE_DTYPE)
 
     def forward(
         self,
@@ -176,6 +298,13 @@ class Qwen4ExpQSA(nn.Module):
         if main_pool.numel() == 0:
             return dense_out
         assert metadata is not None and kv_scales is not None
+        assert self.index_pool.numel() > 0 and self.raw_ring.numel() > 0, (
+            "Qwen4ExpQSA.bind_side_caches must bind index_pool and raw_ring "
+            "before a forward with a bound main pool."
+        )
+        # A request's ring slot must outlive the step, so only the runner can
+        # assign it; the op's row-index default would not survive reordering.
+        assert metadata.qsa_raw_ring_indices is not None
         qk, _ = self.index_qk_proj(hidden_states)
         index_q, raw_keys = qk.split(
             [self.index_num_heads * self.index_head_dim, self.index_head_dim], -1
@@ -200,7 +329,8 @@ class Qwen4ExpQSA(nn.Module):
             seq_lens=metadata.seq_lens,
             block_tables=metadata.block_tables,
             main_pool=main_pool,
-            index_pool=self.index_cache.kv_cache,
+            index_pool=self.index_pool,
+            raw_ring=self.raw_ring,
             index_cos_sin=index_cos_sin,
             pooled_cos_sin=pooled_cos_sin,
             k_norm_weight=self.k_layernorm.weight,
@@ -210,4 +340,5 @@ class Qwen4ExpQSA(nn.Module):
             topk_blocks=self.topk_blocks,
             scale=self.scaling,
             norm_eps=self.norm_eps,
+            raw_ring_indices=metadata.qsa_raw_ring_indices,
         )

@@ -33,6 +33,7 @@ from vllm_torchtpu.compilation.owned_args import static_shape_args_owned
 from vllm_torchtpu.layers.adapter.sample import (
     distributed_sampling as distributed_sampling_ops,
 )
+from vllm_torchtpu.runner.kv_cache_qsa import NO_RING_SLOT, QsaSideCaches
 from vllm_torchtpu.runner.pcp.sharding_plan import PcpDraftLayout
 from vllm_torchtpu.spec_decode import mtp_fused_loop
 from vllm_torchtpu.spec_decode import utils as spec_decode_utils
@@ -2035,6 +2036,17 @@ def test_run_dp_dummy_draft_positions_match_draft_graph_rank(
     # The attn-metadata override stays 1-D either way and mirrors PCP streaming.
     assert first["chunk"].attn_ctx.position_ids_override.shape == (64,)
     assert first["chunk"].attn_ctx.use_pcp_streaming is use_pcp_streaming
+    assert first["chunk"].attn_ctx.qsa_raw_ring_indices is None
+
+    proposer.runner._qsa_side_caches = QsaSideCaches(
+        [SimpleNamespace(main_attn_layer_name="draft.attn.0")],
+        max_num_reqs=16,
+        num_speculative_tokens=3,
+    )
+    dummy = proposer._build_dp_dummy_draft()
+    slots = dummy.chunk.attn_ctx.qsa_raw_ring_indices
+    assert slots.dtype == torch.int32
+    assert slots.tolist() == [NO_RING_SLOT] * 16
 
 
 @pytest.mark.tpu_test
@@ -2229,6 +2241,64 @@ def _md_reuse_runner(device):
         empty_slot_mappings={},
         _build_attention_metadata=no_rebuild,
     )
+
+
+@pytest.mark.parametrize("reuse_target", [True, False])
+def test_mtp_preserves_qsa_slots_across_draft_steps(reuse_target):
+    from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
+
+    proposer = make_proposer(method="mtp")
+    name = "draft.attn.0"
+    non_qsa = "draft.dense.0"
+    proposer._draft_attn_layer_names = {name, non_qsa}
+    runner = _md_reuse_runner(torch.device("cpu"))
+    proposer.runner = runner
+    runner._has_mamba_state = False
+    qsa_caches = QsaSideCaches(
+        [SimpleNamespace(main_attn_layer_name=name)],
+        max_num_reqs=8,
+        num_speculative_tokens=3,
+    )
+    runner._qsa_side_caches = qsa_caches
+    slots = torch.tensor([4, 1] + [NO_RING_SLOT] * 6, dtype=torch.int32)
+    md_qsa = AttentionMetadata(input_positions=None, qsa_raw_ring_indices=slots)
+    md_dense = AttentionMetadata(input_positions=None, qsa_raw_ring_indices=None)
+    chunk = _target_md_chunk(
+        runner.device, {name: md_qsa, non_qsa: md_dense} if reuse_target else None
+    )
+    chunk.attn_ctx.qsa_raw_ring_indices = slots
+
+    def rebuild(**kwargs):
+        ctx = runner._attn_metadata_builder_ctx
+        return {
+            layer_name: AttentionMetadata(
+                input_positions=None,
+                qsa_raw_ring_indices=(
+                    ctx.qsa_raw_ring_indices
+                    if qsa_caches.owns_any_layer((layer_name,))
+                    else None
+                ),
+            )
+            for layer_name in (name, non_qsa)
+        }, None
+
+    if not reuse_target:
+        runner._build_attention_metadata = rebuild
+        for bad_slots in (slots[:2], slots.to(torch.int64)):
+            chunk.attn_ctx.qsa_raw_ring_indices = bad_slots
+            with pytest.raises(ValueError, match="ring slot per padded row"):
+                proposer._build_draft_attn_metadata(chunk, 0, 0, None)
+        chunk.attn_ctx.qsa_raw_ring_indices = slots
+    for step in range(3):
+        result = proposer._build_draft_attn_metadata(
+            chunk,
+            step_idx=step,
+            seq_lens_delta=step,
+            num_rejected_np=None,
+            num_rejected_dev=torch.zeros_like(slots),
+        )
+        assert result[name].qsa_raw_ring_indices is slots
+        assert result[non_qsa].qsa_raw_ring_indices is None
 
 
 @pytest.mark.tpu_test
