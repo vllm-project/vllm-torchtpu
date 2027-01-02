@@ -56,14 +56,24 @@ bash "${SCRIPT_DIR}/cleanup_docker.sh"
 
 cd "${REPO_ROOT}"
 
+# Build ci first with --no-cache so base/deps-builder/router-build/ci are fresh,
+# then let dev and prod reuse those just-built parent layers.
 ROWS=""
 for target in ci dev prod; do
   image="${REGISTRY}/vllm-torchtpu-${target}:${CANDIDATE_TAG}"
-  echo "--- :docker: Building ${image}"
-  ./docker/build_image.sh --target "${target}" -t "${image}" -c "${VLLM_REF}" \
-    --label "$(image_revision_label "${COMMIT}")" \
-    --label "org.opencontainers.image.source=https://github.com/vllm-project/vllm-torchtpu" \
+  build_args=(
+    --target "${target}"
+    -t "${image}"
+    -c "${VLLM_REF}"
+    --label "$(image_revision_label "${COMMIT}")"
+    --label "org.opencontainers.image.source=https://github.com/vllm-project/vllm-torchtpu"
     --label "io.vllm.torchtpu.vllm-ref=${VLLM_REF}"
+  )
+  if [[ "${target}" == "ci" ]]; then
+    build_args+=(--no-cache)
+  fi
+  echo "--- :docker: Building ${image}"
+  ./docker/build_image.sh "${build_args[@]}"
 
   if [[ "${target}" == "prod" ]]; then
     # A fast check that the image users run can import the package, before

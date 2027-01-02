@@ -100,7 +100,9 @@ REGISTRY="${NIGHTLY_REGISTRY:-us-central1-docker.pkg.dev/cloud-ullm-inference-ci
 
 cd "${REPO_ROOT}"
 
-# Build and push variants in order of dependency (ci -> dev, prod) so BuildKit layer cache is reused
+# Build and push variants in order of dependency (ci -> dev, prod). Pass
+# --no-cache on the first target (ci) only so base/deps-builder/router-build/ci
+# are built fresh, and dev/prod reuse those just-built parent layers.
 TARGETS=("ci" "dev" "prod")
 
 for TARGET in "${TARGETS[@]}"; do
@@ -108,9 +110,17 @@ for TARGET in "${TARGETS[@]}"; do
   DATE_IMAGE="${IMAGE_NAME}:${DATE_TAG}"
   LATEST_IMAGE="${IMAGE_NAME}:${LATEST_TAG}"
 
-  echo "--- :docker: Building Nightly Image (${TARGET}): ${DATE_IMAGE}"
-  ./docker/build_image.sh --target "${TARGET}" -t "${DATE_IMAGE}" \
+  BUILD_ARGS=(
+    --target "${TARGET}"
+    -t "${DATE_IMAGE}"
     --label "$(image_revision_label "${REVISION}")"
+  )
+  if [[ "${TARGET}" == "ci" ]]; then
+    BUILD_ARGS+=(--no-cache)
+  fi
+
+  echo "--- :docker: Building Nightly Image (${TARGET}): ${DATE_IMAGE}"
+  ./docker/build_image.sh "${BUILD_ARGS[@]}"
 
   echo "--- :docker: Tagging as ${LATEST_IMAGE}"
   docker tag "${DATE_IMAGE}" "${LATEST_IMAGE}"

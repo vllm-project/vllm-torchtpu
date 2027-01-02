@@ -29,6 +29,10 @@ RELEASE_DOCKERHUB_USERNAME="${RELEASE_DOCKERHUB_USERNAME:-vllm}"
 # and setuptools normalizes away leading zeros.
 _N="(0|[1-9][0-9]*)"
 RELEASE_BRANCH_REGEX="^releases/v(${_N}\.${_N}\.${_N})$"
+# Keep in sync with _RELEASE_TAG_RE in .buildkite/scripts/bootstrap.py and
+# .buildkite/pipeline_verify.yml.
+# shellcheck disable=SC2034 # Used by callers that source lib.sh.
+RELEASE_TAG_REGEX='^v?[0-9]+(\.[a-zA-Z0-9]+)*([a-zA-Z]+[0-9]*)?$'
 PEP440_PUBLIC_REGEX="^${_N}\.${_N}\.${_N}((a|b|rc)${_N})?(\.post${_N})?(\.dev${_N})?$"
 
 die() {

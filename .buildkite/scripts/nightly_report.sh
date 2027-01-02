@@ -26,6 +26,8 @@
 set -euo pipefail
 
 SCRIPTS="$(dirname "${BASH_SOURCE[0]}")"
+# shellcheck source=/dev/null
+source "${SCRIPTS}/../release/lib.sh" # RELEASE_TAG_REGEX
 # The key prefix of the nightly tests-lane steps a verified pair needs passed:
 # pipeline_tests.yml names no generation in its keys, bootstrap.py puts each
 # generation's prefix before them, and a pair needs v7x's. Asked here and not
@@ -121,7 +123,7 @@ if [[ "${NIGHTLY:-0}" == "1" && "${BUILDKITE_BRANCH:-}" == "main" ]]; then
   main_nightly=true
 fi
 release_tag=false
-if [[ "${BUILDKITE_TAG:-}" =~ ^v?[0-9]+(\.[a-zA-Z0-9]+)*([a-zA-Z]+[0-9]*)?$ ]]; then
+if [[ "${BUILDKITE_TAG:-}" =~ ${RELEASE_TAG_REGEX} ]]; then
   release_tag=true
 fi
 

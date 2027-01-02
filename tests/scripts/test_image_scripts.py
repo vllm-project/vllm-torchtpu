@@ -15,7 +15,8 @@
 
 Covers .buildkite/scripts/publish_nightly_images.sh,
 .buildkite/release/build_images.sh, the commit .buildkite/release/preflight.sh
-gates a release on, and the `--label` option of docker/build_image.sh. Each
+gates a release on, and the `--label`, `--cache-from`, `--cache-to`,
+`--no-cache`, and `--push` options of docker/build_image.sh. Each
 script runs for real, in a throwaway git repository holding copies of the
 scripts it calls, with `docker`, `buildkite-agent`, `curl` and `date` replaced
 on PATH by stubs. The docker stub records every invocation, so the tests read
@@ -555,3 +556,43 @@ def test_build_image_rejects_empty_cache_spec(nightly, flag):
     assert completed.returncode == 1
     assert f"{flag} expects a cache spec" in completed.stderr
     assert calls == []
+
+
+def test_build_image_passes_no_cache_only_when_requested(nightly):
+    cached_proc, cached_calls = nightly.run(_BUILD_IMAGE_SCRIPT, "-t", "img:tag")
+    assert cached_proc.returncode == 0, cached_proc.stderr
+    (cached_build,) = _builds(cached_calls)
+    assert "--no-cache" not in cached_build
+
+    nocache_proc, nocache_calls = nightly.run(
+        _BUILD_IMAGE_SCRIPT, "--no-cache", "-t", "img:tag"
+    )
+    assert nocache_proc.returncode == 0, nocache_proc.stderr
+    (nocache_build,) = _builds(nocache_calls)
+    assert "--no-cache" in nocache_build
+
+
+def test_build_image_help_documents_no_cache(nightly):
+    completed, calls = nightly.run(_BUILD_IMAGE_SCRIPT, "--help")
+
+    assert completed.returncode == 0, completed.stderr
+    assert "--no-cache" in completed.stdout
+    assert calls == []
+
+
+def test_nightly_images_pass_no_cache_only_for_first_target(nightly):
+    completed, calls = nightly.run(_NIGHTLY_SCRIPT, BUILDKITE_COMMIT=nightly.head)
+
+    assert completed.returncode == 0, completed.stderr
+    assert [
+        (_option(build, "--target"), "--no-cache" in build) for build in _builds(calls)
+    ] == [("ci", True), ("dev", False), ("prod", False)]
+
+
+def test_release_images_pass_no_cache_only_for_first_target(release):
+    completed, calls = release.run(_RELEASE_SCRIPT, BUILDKITE_COMMIT="HEAD")
+
+    assert completed.returncode == 0, completed.stderr
+    assert [
+        (_option(build, "--target"), "--no-cache" in build) for build in _builds(calls)
+    ] == [("ci", True), ("dev", False), ("prod", False)]

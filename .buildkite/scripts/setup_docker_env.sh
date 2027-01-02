@@ -17,7 +17,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=/dev/null
-source "${SCRIPT_DIR}/../release/lib.sh" # image_revision_label, registry_digest
+source "${SCRIPT_DIR}/../release/lib.sh" # RELEASE_BRANCH_REGEX, RELEASE_TAG_REGEX, image_revision_label, registry_digest
 echo "--- Cleaning up old Docker images and cache"
 bash "${SCRIPT_DIR}/cleanup_docker.sh"
 
@@ -200,15 +200,38 @@ publish_ci_marker_tag() {
   fi
 }
 
+# Nightly and release builds bypass BuildKit layer cache (and, for non-canary
+# builds, registry image reuse) so published/gated builds pick up fresh
+# upstream base/package updates, while PR, merge-queue, and post-merge main
+# builds reuse the retained local and registry BuildKit cache. Canary builds
+# intentionally pull a prebuilt base image when available to isolate the wheel
+# delta, passing --no-cache only when building the base image from scratch.
+# RELEASE_BRANCH_REGEX and RELEASE_TAG_REGEX come from release/lib.sh.
+USE_NO_CACHE=false
+IS_PR_OR_MQ=false
+if [[ "${BUILDKITE_PULL_REQUEST:-false}" != "false" || -n "${BUILDKITE_MERGE_QUEUE_BASE_BRANCH:-}" ]]; then
+  IS_PR_OR_MQ=true
+fi
+if [[ "${NIGHTLY:-0}" == "1" ]]; then
+  USE_NO_CACHE=true
+elif [[ "${IS_PR_OR_MQ}" == false ]] && {
+  [[ "${BUILDKITE_BRANCH:-}" =~ ${RELEASE_BRANCH_REGEX} ]] \
+    || [[ "${BUILDKITE_TAG:-}" =~ ${RELEASE_TAG_REGEX} ]]
+}; then
+  USE_NO_CACHE=true
+fi
+
 # A rerun of a commit - a retried build, or a second build of the same commit -
 # finds its image in the registry already: publish it and skip the build, as
 # build_k3_engine_image.sh does for the engine image. The tag names this commit
 # and the vLLM ref the image is built from, and the steps pull it by that tag
 # either way. Skipping also keeps the rerun off the builder's disk and off the
 # package registries, either of which can fail a build with nothing new to
-# build. CI_IMAGE_REBUILD=1 builds anyway. The nightly canary below layers
-# fresh wheels over the base image, so it always builds.
-if [[ -z "${CANARY_LEG}" && "${CI_IMAGE_REBUILD:-0}" != "1" ]] \
+# build. CI_IMAGE_REBUILD=1 builds anyway. Non-canary nightly and release
+# builds (USE_NO_CACHE=true) always rebuild fresh instead of reusing a cached
+# PR/main image, and the nightly canary below layers fresh wheels over the base
+# image.
+if [[ -z "${CANARY_LEG}" && "${CI_IMAGE_REBUILD:-0}" != "1" && "${USE_NO_CACHE}" == false ]] \
     && docker manifest inspect "${BASE_IMAGE_TAG}" >/dev/null 2>&1; then
   echo "--- ${BASE_IMAGE_TAG} is already in the registry; reusing it"
   publish_ci_marker_tag
@@ -217,11 +240,19 @@ if [[ -z "${CANARY_LEG}" && "${CI_IMAGE_REBUILD:-0}" != "1" ]] \
   exit 0
 fi
 
-# Shared BuildKit registry cache per Dockerfile target. Every build reads from
-# it; only trusted non-PR builds (main, releases/vX.Y.Z, or GitHub merge queue)
-# write back to it so untrusted PRs and feature branches cannot poison it.
+# Shared BuildKit registry cache per Dockerfile target. Cached builds read from
+# it; no-cache nightly/release builds skip --cache-from and pass --no-cache so
+# upstream base/package updates are picked up. Only trusted non-PR builds
+# (main, releases/vX.Y.Z, or GitHub merge queue) write back to it so untrusted
+# PRs and feature branches cannot poison it (and fresh nightly/release builds
+# refresh the shared cache).
 CACHE_REF="${IMAGE_REPO}:buildcache-${TARGET}"
-CACHE_ARGS=(--cache-from "type=registry,ref=${CACHE_REF}")
+CACHE_ARGS=()
+if [[ "${USE_NO_CACHE}" == true ]]; then
+  CACHE_ARGS+=(--no-cache)
+else
+  CACHE_ARGS+=(--cache-from "type=registry,ref=${CACHE_REF}")
+fi
 if [[ "${BUILDKITE_PULL_REQUEST:-}" == "false" ]] && {
   [[ "${BUILDKITE_BRANCH:-}" == "main" ]] \
     || [[ "${BUILDKITE_BRANCH:-}" =~ ${RELEASE_BRANCH_REGEX} ]] \
