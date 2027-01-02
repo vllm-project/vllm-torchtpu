@@ -251,6 +251,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "patch_scheduler",
         "patch_newreq_blkarr",
         "patch_spin_until_readable",
+        "patch_engine_core_for_pp_admission",
         "patch_mamba_checkpoint_free_order",
         "patch_divergent_hybrid_hits",
         "_patch_vllm_merge_multimodal_embeddings",
