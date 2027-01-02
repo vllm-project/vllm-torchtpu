@@ -255,6 +255,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "patch_divergent_hybrid_hits",
         "_patch_vllm_merge_multimodal_embeddings",
         "patch_mm_host_copies",
+        "install_patches",
     ]
     assert stages["platform_activation"] == (
         stages["worker_init"] + stages["model_load"]

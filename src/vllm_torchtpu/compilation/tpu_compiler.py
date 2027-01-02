@@ -232,6 +232,10 @@ _TPU_COMPILE_ENV_IGNORED = {
     # Scheduler block accounting for GDN/KDA groups only: block-table shapes and
     # num_gpu_blocks are the same either way, only the block ids differ.
     "TPU_SKIP_MAMBA_SCHEDULER_BLOCKS",
+    # Scheduler/diagnostics hooks for prompt-checkpoint pinning and cache logs;
+    # compiled graphs and tensor shapes are identical either way.
+    "VLLM_TPU_LOG_PREFIX_CACHE_EVENTS",
+    "VLLM_TPU_PIN_PROMPT_MAMBA_CKPT",
     "TORCH_TPU_TIER2_COMPILATION_CACHE",
     "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT",
     # Reloads newly compiled executables from their serialized artifact to drop
