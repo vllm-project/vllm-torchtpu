@@ -306,6 +306,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         sp_entry = next(p for p in reg.PATCHES if p.target.endswith(name))
         assert sp_entry.model_config is True and sp_entry.vllm_config is True
     assert "patch_moe_expert_write_staging" in stages["worker_init"]
+    assert "patch_default_loader_sync_weight_writes" in stages["worker_init"]
     assert "patch_runai_file_streamer_memory_limit" in stages["worker_init"]
     assert "patch_opencv_one_pass_decode" in stages["worker_init"]
     assert "patch_mm_host_copies" in stages["worker_init"]
