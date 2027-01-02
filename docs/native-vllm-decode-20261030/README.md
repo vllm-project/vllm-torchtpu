@@ -8,10 +8,8 @@ they are counted, are in `src/vllm_torchtpu/models/qwen3_5/README.md`, section
 ## Requirements
 
 - libtpu 0.0.56.dev20261229 or newer; the branch pins it in `pyproject.toml`.
-  On libtpu 0.0.50 the SparseCore MoE dispatch hangs in warmup at 16 EP
-  members (DP16 x TP4).
-- The same tree, Python environment and model directory on every host, and
-  `numactl` (the server runs under `numactl --interleave=all`).
+- The measured stack: vLLM 0.34.0, torch 2.13.0, torch_tpu 0.3.0, jax 0.12.0
+  (the image the recipes name).
 
 ## Files
 
@@ -26,11 +24,52 @@ they are counted, are in `src/vllm_torchtpu/models/qwen3_5/README.md`, section
 | `make_prompts.py` | once | Substitute token-id prompts for `NATIVE_BENCH_DATASET` |
 | `hillclimb/build_mmlu_prompts.py` | once | MMLU token-id prompts for `BENCH_PROMPTS_NPZ` (real weights) |
 | `placements/placement-ep64-q38fp8.json` | every host | Expert placement for `TPU_EXPERT_PLACEMENT` (real FP8 weights, EP64 only) |
+| `cdk-recipes/` | cdk | The cdk recipes of the baseline rows, and `make_mapdir.sh`, which builds their map dir |
 
-## Run
+## Reproduce with cdk
 
-On every host, with the same values (`<host-rank>` is the host's index in
-`NATIVE_HOST_IPS`):
+On Exos tpu7x slices, from the root of this repository, with `R` the path of a
+cloud-devkit-recipes checkout from 2026-12-17 or later:
+
+```bash
+C=docs/native-vllm-decode-20261030/cdk-recipes
+mkdir -p "$R/recipes/experimental/torchtpu-vllm/q38-decode"
+cp "$C"/q38-decode* "$R/recipes/experimental/torchtpu-vllm/q38-decode/"
+sed '/^#/d' "$C/recipes-entries.yml" >> "$R/recipes.yml"
+"$C/make_mapdir.sh" HEAD ~/q38-decode-map  # about 250 MB, read from gs://cloud-devkit
+cd "$R" && CDK_ROOT_DIR=$R cdk job create --cluster cdk-tpu-exos --pending-timeout-seconds 3600 \
+  --map-dir ~/q38-decode-map:server:/root/inputs <recipe and values>
+```
+
+| README row | Recipe and values | Arms (arms of the README's job) |
+| --- | --- | --- |
+| NVFP4, dummy weights, 16 chips | `q38-decode-nvfp4` | R208 (R208h) |
+| NVFP4, dummy weights, 32 chips | `q38-decode-nvfp4 CHIPS=32` | N26 (N26h) |
+| FP8, dummy weights, 32 chips | `q38-decode-fp8` | F26 (F26h) |
+| FP8, real weights, 32 chips | `q38-decode-fp8` | R26ho, R26ho2 (R26hho, R26hho2); the row is their mean |
+
+The two NVFP4 rows run on different slices, so they take two jobs; `WEIGHTS=dummy`
+or `WEIGHTS=real` after `q38-decode-fp8` runs one FP8 row. Host 0's pod log has
+one `RESULT` line per arm. Dummy weights: `tok_s_chip` is the "1 token/step"
+column and `tpot_ms` the Step column. Real weights: `tok_s_chip` is the
+committed tok/s/chip column and the TPOT column is `steady.amortized_tpot_ms`
+in the arm's `<arm>.summary.json`; over the same steady window (`first` + 2 s
+to `last` - 2 s of the request files under `benchmarks/`), Step = window x
+requests / stream events, and "1 token/step" = requests / Step / chips.
+
+`q38-decode-fp8` streams the real checkpoint from
+`gs://cloud-devkit/ckpt/hf/Qwen/Qwen3.8-2.4T-A95B-FP8` (a copy of Hugging Face
+`Qwen/Qwen3.8-2.4T-A95B-FP8`) with the Exos runner's credentials.
+
+## Run without cdk
+
+On every host, with the same tree, Python environment, model directory and
+values (`numactl` installed; `<host-rank>` is the host's index in
+`NATIVE_HOST_IPS`). `make_mapdir.sh` provides the inputs: `model/dummy-92L-nvfp4`
+and `model/dummy-92L-fp8` (`MODEL_PATH` for dummy weights), `model/fp8-tokenizer`
+(`TOKENIZER`) and `prompts/*.npz` (`BENCH_PROMPTS_NPZ`). For real weights,
+`MODEL_PATH` is the `gs://` path above (`LOAD_FORMAT=runai_streamer`) or a local
+copy of the Hugging Face repository.
 
 ```bash
 export NATIVE_HOST_IPS=<host0>,<host1>,...  # in rank order
@@ -50,28 +89,25 @@ python3 hillclimb/arm_result.py --arm arm --chips 32 \
   --summary out/arm.summary.json --log server-h0.log
 ```
 
-`bench_sweep.py` reads `NATIVE_BENCH_DATASET` (from `make_prompts.py`) even
-when `BENCH_PROMPTS_NPZ` replaces the prompts.
+The 16-chip row runs on 4 hosts with `LAYOUT=dp8tp4 GLOBAL_SEQS=208` and
+`--chips 16`. `bench_sweep.py` needs `NATIVE_BENCH_DATASET` (from
+`make_prompts.py`) also when `BENCH_PROMPTS_NPZ` supplies the prompts.
 
-## Measured arms
+## Arm environment
 
-32 chips on 8 hosts (`LAYOUT=dp16tp4`: DP16 x TP4, EP64), 26 requests per
-engine, MTP with 3 draft tokens. The arm env with dummy weights (FP8 or NVFP4,
-as the config at `MODEL_PATH` says):
+DP16 x TP4 (EP64) on 32 chips or DP8 x TP4 (EP32) on 16 chips, 26 requests per
+engine, MTP with 3 draft tokens. With dummy weights (FP8 or NVFP4, as the
+config at `MODEL_PATH` says):
 
 ```text
 EXPERT_BLOCK=256 TPU_MOE_SKIP_PADDED_TOKENS=1 EXCH_CFG=1 A2A_SC_OFFLOAD=1 DFP=1
 TPU_GDN_TWO_SLOT_CKPT=1 EMBED_SHARD=ep LM_HEAD_HIDDEN_MAJOR=cfg VP_SAMPLING=all
 EXTRA_LIBTPU_ARGS=--xla_mosaic_unsafe_allow_multicore_remote_dma=true
 EMBED_ROWS=cfg MODEL_PLAN=qwen3.8-2.4t-decode MNBT=104
-BENCH_TEMPERATURE=0.7 BENCH_TOP_P=0.8 BENCH_TOP_K=20
+BENCH_TEMPERATURE=0.7 BENCH_TOP_P=0.8 BENCH_TOP_K=20 VLLM_ENGINE_READY_TIMEOUT_S=5400
 ```
 
-- `MNBT` is 4 x the requests per engine (a verify token and 3 drafts each).
-- This tree reads no `TPU_GDN_TWO_SLOT_CKPT`: the `qwen3.8-2.4t-decode`
-  profile turns on two-slot GDN checkpoints (feature `gdn_two_slot_ckpts`).
-- The runs also set `VLLM_ENGINE_READY_TIMEOUT_S=5400` for the first boot's
-  compiles (`env.sh` defaults to 1800).
+`MNBT` is 4 x the requests per engine (a verify token and 3 drafts each).
 
 The real FP8 checkpoint adds:
 
@@ -82,12 +118,13 @@ BENCH_PROMPTS_NPZ=<npz> BENCH_WARM=1 BENCH_INPUT=129025 BENCH_OUTPUT=4096
 ```
 
 - `LOAD_FORMAT=runai_streamer` streams a `gs://` checkpoint at `MODEL_PATH`;
-  `TOKENIZER` then names a local copy of its tokenizer.
-- `BENCH_PROMPTS_NPZ` comes from `build_mmlu_prompts.py` (`PROMPT_SEED=7`: the
-  held-out set). `BENCH_WARM=1` fills the prefix cache before the timed pass;
-  129,025 tokens are 336 blocks of 384 plus the one token a warm prompt
-  recomputes.
-- The placement was built with `python -m
-  vllm_torchtpu.tools.build_expert_placement --ep-size 64` from the routing
-  counts that `MOE_COUNTS=1` records on the counted MMLU set
-  (`build_mmlu_prompts.py` without `PROMPT_SEED`) at 26 requests per engine.
+  `TOKENIZER` names a local copy of its tokenizer.
+- `BENCH_PROMPTS_NPZ` comes from `build_mmlu_prompts.py` with `PROMPT_SEED=7`
+  (a second random draw of MMLU items) over MMLU's original `data.tar`
+  (https://people.eecs.berkeley.edu/~hendrycks/data.tar, sha256
+  `bec563ba4bac1d6aaf04141cd7d1605d7a5ca833e38f994051e818489592989b`);
+  `BENCH_WARM=1` fills the prefix cache before the timed pass.
+- The placement comes from `python -m vllm_torchtpu.tools.build_expert_placement
+  --ep-size 64` over the routing counts that `MOE_COUNTS=1` records on the
+  counted MMLU set (`build_mmlu_prompts.py` without `PROMPT_SEED`) at 26
+  requests per engine.
