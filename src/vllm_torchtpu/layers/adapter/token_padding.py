@@ -39,7 +39,8 @@ class TokenPaddingState:
     # step and TP rank r owns rows [r * n, (r + 1) * n) of it.
     sequence_parallel_rank: torch.Tensor | None = None
     sequence_parallel_size: int = 1
-    # (valid, padded) counts the mask was last written for.
+    # (valid, padded) counts of the last update: a repeat skips the tracked
+    # valid count's copy.
     _last_counts: tuple[int, int] | None = field(default=None, init=False)
     retain_host: Callable[[torch.Tensor], None] | None = None
     # The padded row range last written (None: not written yet): only
@@ -81,22 +82,21 @@ class TokenPaddingState:
         )
 
     def update(self, local_valid_tokens: int, local_padded_tokens: int) -> None:
-        """Write this rank's token padding mask without blocking the stream
-        (and its valid count if tracked) if its counts changed.
+        """Write this rank's token padding mask without blocking the stream,
+        and its valid count if tracked.
 
-        Consecutive decode steps usually repeat the counts; skipping them
-        saves a host-to-device copy per step. With no padded row the mask is
-        the same whatever the counts, so then only the valid count is written.
+        The mask is written only when its padded row range changes (with no
+        padded row it is the same whatever the counts). The tracked count is
+        copied only when the (valid, padded) counts change: consecutive decode
+        steps usually repeat them, and the copy is synchronous.
         """
         counts = (int(local_valid_tokens), int(local_padded_tokens))
-        if counts == self._last_counts:
-            return
-        self._last_counts = counts
-        if self.local_valid_tokens is not None:
+        if self.local_valid_tokens is not None and counts != self._last_counts:
             # Synchronous copy since the host tensor is temporary.
             self.local_valid_tokens.copy_(
                 torch.tensor([local_valid_tokens], dtype=torch.int32)
             )
+        self._last_counts = counts
         padded_rows = (local_valid_tokens, local_padded_tokens)
         if local_valid_tokens >= local_padded_tokens:
             padded_rows = (0, 0)
