@@ -638,6 +638,27 @@ def _build_fused_ep_moe_kernel(
     lane_blocks = host.row_lane_blocks(hidden)
     has_scales = form.has_scales
     has_act_scale = form.quantized_activations
+    # Pair steps. An expert whose rows overflow one tile by at most half a
+    # tile would otherwise take a full tile plus a short one, and the short
+    # one pays the whole per-tile weight cost (every fp4 block widened and
+    # pushed again) for a few dozen rows. Such an expert runs ONE FFN pass of
+    # up to pair_rows rows instead, and ships its result as the two logical
+    # tiles it spans, so every transport offset and mirror sublane is the one
+    # the two tiles would have had. Only the four-bit, ship-from-VMEM build
+    # takes it, and only where an expert is expected to hold at least half a
+    # tile, which is where overflowing one is common; elsewhere the extra FFN
+    # body would only cost program size.
+    pair_rows = capacity + capacity // 2
+    pair_steps = bool(
+        envs.MOE_FUSED_EP_V2_PAIR_STEPS
+        and rhs_packed4
+        and ragged_rows_alloc is not None
+        and ragged_rows_alloc <= ep * g_local * capacity
+        and 2 * ragged_rows_alloc >= ep * g_local * capacity
+        and capacity % (2 * ROWBLK) == 0
+        and host.TOKEN_GATHER_TILES_PER_WINDOW >= 2
+    )
+    stage_rows = pair_rows if pair_steps else capacity
     # The prefetch schedule this build can afford: the deepest runway whose
     # nbuf copies of one expert still leave the rest of the buffers inside
     # the budget, walked down from the ceiling one slot at a time. Every
@@ -652,7 +673,33 @@ def _build_fused_ep_moe_kernel(
         rhs_qb=rhs_qb,
         has_w1_bias=has_w1_bias,
         has_w2_bias=has_w2_bias,
+        stage_rows=stage_rows,
     )
+    if pair_steps and not slots.fits:
+        # A pair step stages pair_rows rows. Where that misses the budget even
+        # at distance zero, build one-tile steps, as without pair steps,
+        # rather than refuse the shape.
+        logger.info(
+            "fused EP MoE: pair steps of %d rows need %.1fMiB of VMEM, over "
+            "the %.1fMiB budget; building one-tile steps of %d rows",
+            pair_rows,
+            slots.vmem_bytes / 2**20,
+            slots.limit / 2**20,
+            capacity,
+        )
+        pair_steps = False
+        stage_rows = capacity
+        slots = host.fit_weight_slots(
+            g_local,
+            capacity,
+            hidden,
+            inter,
+            weight_format=weight_format,
+            rhs_qb=rhs_qb,
+            has_w1_bias=has_w1_bias,
+            has_w2_bias=has_w2_bias,
+            stage_rows=stage_rows,
+        )
     prefetch_distance = slots.distance
     nbuf = slots.nbuf
     # The relation the whole schedule rests on: a refill writes its slot
@@ -726,6 +773,7 @@ def _build_fused_ep_moe_kernel(
             has_w1_bias=has_w1_bias,
             has_w2_bias=has_w2_bias,
             scale_slots=2,
+            stage_rows=stage_rows,
         )
         <= slots.limit
     ):
@@ -793,6 +841,18 @@ def _build_fused_ep_moe_kernel(
     mirror_rows = host.mirror_rows_per_tile(tile_m)
     mirror_lanes = tile_m // mirror_rows
     height_rungs = tile_height_rungs(tile_m, ragged_rows_alloc, g_local, ep)
+    if pair_steps:
+        # A pair step's live rows are in (tile_m, pair_rows], so the pair
+        # body is the top rung. The short rungs go: in a build whose experts
+        # expect most of a tile, a short tile was almost only an overflow
+        # tail, which the pair step now takes, and every FFN body is
+        # instruction memory the hot loop pays for at every branch (with
+        # rungs 64/128/192 the program is 59k bundles and each step stalls
+        # ~1.8 us at its control-flow transitions; with 128/192 it is 45k).
+        height_rungs = (tile_m, pair_rows)
+    pair_extra = pair_rows - tile_m
+    # Mirror sublanes one step stages: one per logical tile it spans.
+    stage_tiles = -(-stage_rows // tile_m)
     # The contribution slab exists for one reason: to give the push an HBM
     # source. A tile is computed into `out_vm`, copied to `contrib_hbm`, then
     # read straight back out of it by the push that ships it -- two local
@@ -810,6 +870,11 @@ def _build_fused_ep_moe_kernel(
     # deferring a wait one visit is worth nothing once the wait is gone.
     push_from_vmem = ragged_rows_alloc <= ep * g_local * tile_m
     ls_window_rows = host.act_scale_window_rows(tile_m)
+    # (first, count) of the scale sublanes a pair step's extra rows add.
+    ls_pair_window = (
+        ls_window_rows,
+        host.act_scale_window_rows(stage_rows) - ls_window_rows,
+    )
     gather_tiles = host.TOKEN_GATHER_TILES_PER_WINDOW
     gather_payload_rows = gather_tiles * tile_m
     gather_window_rows = host.token_gather_window_rows(tile_m)
@@ -905,10 +970,14 @@ def _build_fused_ep_moe_kernel(
         # for their row geometry, which the send waits count bytes against.
         contrib_hbm = next(it)
         cscl_hbm = next(it)
-        # Two independent refs (rather than a leading slot dimension) let the
-        # scalar core branch once per activation tile and then use static SMEM
-        # indexing for all of that tile's token rows.
-        token_gather_sm0, token_gather_sm1 = (next(it) for _ in range(2))
+        # The two index windows, back to back in one ref: window `slot` is
+        # rows [slot * gather_window_rows, +gather_window_rows). The row issue
+        # folds the slot into its offset, so a token read is one load.
+        token_gather_sm = next(it)
+        token_gather_sm0 = token_gather_sm.at[pl.ds(0, gather_window_rows)]
+        token_gather_sm1 = token_gather_sm.at[
+            pl.ds(gather_window_rows, gather_window_rows)
+        ]
         # In vmem_scratch_arrays order, which is what the scratch list is
         # built from: staging, weights, scale tables where they exist, the
         # bias tables each build asked for, the activation row scale where
@@ -1047,8 +1116,21 @@ def _build_fused_ep_moe_kernel(
                 def _(b=b):
                     weight_starts(visit_sm[b], b)
 
-        prologue()
-        _all_pairs_barrier(ep)
+            if starts_next_weights:
+                # The first visit has nobody to start its weights for it.
+                # They are local HBM reads, so they go out before the entry
+                # barrier and land under it and under the first tile's row
+                # gather instead of after both.
+                @pl.when(n_visit > 0)
+                def _():
+                    weight_starts(visit_sm[0], 0, 0)
+
+            # The first visit's index window is a local read too; only its
+            # wait stays after the barrier, so this shard's barrier signal
+            # is not held back by it.
+            @pl.when(n_visit > 0)
+            def _():
+                issue_gather_window(expert_base_sm[visit_sm[0]], jnp.int32(0))
 
         def _start_next_gate_up(visit_i, slot, last_tile):
             """`() -> ()`: start the NEXT expert's gate/up slab, called from
@@ -1267,56 +1349,62 @@ def _build_fused_ep_moe_kernel(
                     token_gather_sem1,
                 ).wait()
 
-        def lhs_issue_tile(row_base, live_blocks, slot, gather_slot, gather_offset):
-            """Issue one tile's activations using a resident index window."""
+        def lhs_issue_rows(rows, slot, gather_slot, gather_offset, row_base):
+            """Issue rows `rows` (a static range) of one activation tile.
 
-            def issue_from(gather_smem):
-                def issue_block(i, _):
-                    """Fetch eight token rows of block i by their numbers."""
-                    for r in range(ROWBLK):
-                        token = gather_smem[gather_offset + i * ROWBLK + r]
-                        pltpu.make_async_copy(
-                            lhs_hbm.at[token],
-                            lhs_vm.at[slot, i * ROWBLK + r],
-                            lhs_sems.at[slot],
-                        ).start()
-                    return _
-
-                lax.fori_loop(0, live_blocks, issue_block, jnp.int32(0))
-
-            @pl.when(gather_slot == 0)
-            def _():
-                issue_from(token_gather_sm0)
-
-            @pl.when(gather_slot == 1)
-            def _():
-                issue_from(token_gather_sm1)
-
-            if has_act_scale:
+            Unrolled and branch-free, so its scalar chain pipelines instead of
+            running a loop, at one SMEM load and the address arithmetic per
+            row. Every one of a tile's tile_m rows is fetched, so the tile's
+            wait counts tile_m rows whatever its height. A row past the live
+            ones reads the window's next entry: the next expert's token, or
+            the clipped padding every plan builder fills the table with, so
+            it is always a valid row, and nothing reads what it fetches. The
+            window covers a whole tile past any in-window offset, so the
+            reads stay inside it.
+            """
+            base = gather_slot * gather_window_rows + gather_offset
+            for j in rows:
+                token = token_gather_sm[base + j]
+                pltpu.make_async_copy(
+                    lhs_hbm.at[token], lhs_vm.at[slot, j], lhs_sems.at[slot]
+                ).start()
+            if has_act_scale and (0 in rows or tile_m in rows):
                 # ls rides along on the same sem. The slab is the dense
                 # lane-block view of one f32 per row, so a tile's window is
-                # the sublanes its rows fall in, not a row range.
+                # the sublanes its rows fall in, not a row range. A pair
+                # step's extra rows reach the sublanes after that window.
                 assert ls_hbm is not None and ls_vm is not None
+                lo, n = (0, ls_window_rows) if 0 in rows else ls_pair_window
                 pltpu.make_async_copy(
-                    ls_hbm.at[pl.ds(row_base // HIDDEN_LANE_BLOCK, ls_window_rows)],
-                    ls_vm.at[slot],
+                    ls_hbm.at[pl.ds(row_base // HIDDEN_LANE_BLOCK + lo, n)],
+                    ls_vm.at[slot, pl.ds(lo, n)],
                     lhs_sems.at[slot],
                 ).start()
 
-        def lhs_ready_tile(live_rows, slot):
-            """Wait the token rows and the scale window of one tile."""
+        def lhs_ready_tile(slot, pair=None):
+            """Wait the token rows and the scale window of one tile, and on a
+            pair step (`pair` true) the extra rows and sublanes too."""
+
             # Sems count bytes, so the split wait is exact under any landing
-            # order.
-            pltpu.make_async_copy(
-                lhs_vm.at[slot, pl.ds(0, live_rows)],
-                lhs_vm.at[slot, pl.ds(0, live_rows)],
-                lhs_sems.at[slot],
-            ).wait()
-            if has_act_scale:
-                assert ls_vm is not None
+            # order. lhs_issue_rows always fetches all tile_m rows.
+            def wait(rows, sublanes):
                 pltpu.make_async_copy(
-                    ls_vm.at[slot], ls_vm.at[slot], lhs_sems.at[slot]
+                    lhs_vm.at[slot, rows], lhs_vm.at[slot, rows], lhs_sems.at[slot]
                 ).wait()
+                if has_act_scale:
+                    assert ls_vm is not None
+                    pltpu.make_async_copy(
+                        ls_vm.at[slot, sublanes],
+                        ls_vm.at[slot, sublanes],
+                        lhs_sems.at[slot],
+                    ).wait()
+
+            wait(pl.ds(0, tile_m), pl.ds(0, ls_window_rows))
+            if pair is not None:
+
+                @pl.when(pair)
+                def _():
+                    wait(pl.ds(tile_m, pair_extra), pl.ds(*ls_pair_window))
 
         def _mirror_base(e):
             """Sublane expert e's tiles start at in the contribution mirror.
@@ -1381,6 +1469,12 @@ def _build_fused_ep_moe_kernel(
             def _():
                 _rows_wait(send_scl_sems.at[parity], cscl_hbm, _mirror_count(subs))
 
+        def is_pair(rows):
+            """Whether an expert of `rows` routed rows runs as one pair step."""
+            if not pair_steps:
+                return jnp.bool_(False)
+            return jnp.logical_and(rows > tile_m, rows <= pair_rows)
+
         def n_groups_of(e):
             """Index-window groups expert ``e``'s routed rows span."""
             tiles = -(-expert_rows_sm[e] // tile_m)
@@ -1413,19 +1507,20 @@ def _build_fused_ep_moe_kernel(
             issued under the previous expert's compute instead; this is the
             one arrival with nothing in front of it.
             """
-            rows = expert_rows_sm[e]
             slab_base = expert_base_sm[e]
             wslot = jnp.int32(0)
-            issue_gather_window(slab_base, wslot)
+            # The prologue issued this window before the entry barrier.
             wait_gather_window(slab_base, wslot)
             _, shift = gather_dma_coords(slab_base)
-            lhs_issue_tile(
-                slab_base,
-                jnp.minimum(rows, tile_m) // ROWBLK,
-                jnp.int32(0),
-                wslot,
-                shift,
-            )
+            lhs_issue_rows(range(tile_m), jnp.int32(0), wslot, shift, slab_base)
+            if pair_steps:
+
+                @pl.when(is_pair(expert_rows_sm[e]))
+                def _():
+                    lhs_issue_rows(
+                        range(tile_m, pair_rows), jnp.int32(0), wslot, shift, slab_base
+                    )
+
             # Keep group one (or the next visit's window) in flight while tile
             # zero computes. Later group boundaries refill the just-retired
             # alternate slot in the same way, so at most two fixed windows are
@@ -1452,15 +1547,8 @@ def _build_fused_ep_moe_kernel(
                 # they have all retired by the loop's back edge, which is
                 # before this.
                 weight_starts(e, slot)
-            if starts_next_weights:
-                # Every later visit had its weights started by the one before,
-                # which is the whole point; the first has nobody to start them
-                # for it.
-
-                @pl.when(visit_i == 0)
-                def _():
-                    weight_starts(e, slot, scale_slot)
-
+            # Every later visit had its weights started by the one before;
+            # the first visit's were started by the prologue.
             weight_waits(e, slot, scale_slot)
             if scales_ahead:
                 # The other scale slot was last read by the previous visit.
@@ -1487,6 +1575,9 @@ def _build_fused_ep_moe_kernel(
             rows = expert_rows_sm[e]
             slab_base = expert_base_sm[e]
             n_tiles = -(-rows // tile_m)
+            # A pair expert's two logical tiles are one compute step.
+            pair = is_pair(rows)
+            n_steps = jnp.where(pair, 1, n_tiles)
             wslot = carry[-1]
             # Index windows alternate slots across the WHOLE visit list, so
             # the slot after this expert's last group is the one its
@@ -1555,6 +1646,9 @@ def _build_fused_ep_moe_kernel(
                 """
                 rows_out = jnp.int32(0)
                 subs_out = jnp.int32(0)
+                # (logical tile, dest, is_me, overlap, mirror sublane) of every
+                # scale send, issued after the row sends below.
+                scale_sends = []
                 for d in range(ep):
                     run_start = commit_start_sm[e, d]
                     run_len = commit_len_sm[e, d]
@@ -1574,14 +1668,6 @@ def _build_fused_ep_moe_kernel(
                         true_rows_sm[e, d] - into_run, 0, overlap * ROWBLK
                     )
                     is_me = jnp.int32(d) == me
-                    # One sublane per tile a run spans, at the destination
-                    # base that run's own arrival rows give it.
-                    dst_sub = (
-                        jnp.right_shift(push_dst_sm[e, d], tile_block_shift)
-                        + 2 * (me * g_local + e)
-                        + t
-                        - jnp.right_shift(run_start, tile_block_shift)
-                    )
 
                     @pl.when(_and_nonempty(jnp.logical_not(is_me), true_here))
                     def _(
@@ -1614,10 +1700,42 @@ def _build_fused_ep_moe_kernel(
                             send_sems.at[parity],
                         ).start()
 
-                    @pl.when(_and_nonempty(jnp.logical_not(is_me), overlap))
-                    def _(dst_sub=dst_sub, parity=parity, d=d):
+                    rows_out = rows_out + jnp.where(is_me, overlap * ROWBLK, true_here)
+
+                    # The scales go one mirror sublane per LOGICAL tile the
+                    # run meets, whatever the step: a pair step stages its two
+                    # tiles' scales as two sublanes and sends each where the
+                    # two-tile schedule would have.
+                    for k in range(stage_tiles):
+                        k_base = tile_block_base + k * tile_blocks
+                        k_end = jnp.minimum(
+                            k_base + tile_blocks, tile_block_base + live_blocks
+                        )
+                        k_overlap = jnp.maximum(
+                            jnp.minimum(run_start + run_len, k_end)
+                            - jnp.maximum(run_start, k_base),
+                            0,
+                        )
+                        # One sublane per tile a run spans, at the destination
+                        # base that run's own arrival rows give it.
+                        dst_sub = (
+                            jnp.right_shift(push_dst_sm[e, d], tile_block_shift)
+                            + 2 * (me * g_local + e)
+                            + t
+                            + k
+                            - jnp.right_shift(run_start, tile_block_shift)
+                        )
+                        subs_out = subs_out + jnp.where(k_overlap > 0, 1, 0)
+                        scale_sends.append((k, d, is_me, k_overlap, dst_sub))
+
+                def send_scales(k, d, is_me, k_overlap, dst_sub):
+                    # Logical tile k's sublane: its mirror_rows rows of oscl_vm.
+                    src = oscl_vm.at[parity, pl.ds(k * mirror_rows, mirror_rows)]
+
+                    @pl.when(_and_nonempty(jnp.logical_not(is_me), k_overlap))
+                    def _():
                         pltpu.make_async_remote_copy(
-                            src_ref=oscl_vm.at[parity],
+                            src_ref=src,
                             dst_ref=_mirror_at(rscl_hbm, dst_sub, 1),
                             send_sem=send_scl_sems.at[parity],
                             recv_sem=recv_scl_sem,
@@ -1625,113 +1743,169 @@ def _build_fused_ep_moe_kernel(
                             device_id_type=pl.DeviceIdType.MESH,
                         ).start()
 
-                    @pl.when(_and_nonempty(is_me, overlap))
-                    def _(dst_sub=dst_sub, parity=parity):
+                    @pl.when(_and_nonempty(is_me, k_overlap))
+                    def _():
                         pltpu.make_async_copy(
-                            oscl_vm.at[parity],
+                            src,
                             _mirror_at(rscl_hbm, dst_sub, 1),
                             send_scl_sems.at[parity],
                         ).start()
 
-                    rows_out = rows_out + jnp.where(is_me, overlap * ROWBLK, true_here)
-                    subs_out = subs_out + jnp.where(overlap > 0, 1, 0)
+                for args in scale_sends:
+                    if args[0] == 0:
+                        send_scales(*args)
+                if stage_tiles > 1:
+                    # Only a pair step has rows past its first logical tile,
+                    # so the later tiles' sends sit behind one branch instead
+                    # of costing every step a predicate per destination.
+                    @pl.when(pair)
+                    def _():
+                        for args in scale_sends:
+                            if args[0] > 0:
+                                send_scales(*args)
+
                 return rows_out, subs_out
 
             def tile_body(t, carried):
-                """Compute tile t, stage it for the wire and ship it."""
+                """Compute step t, stage it for the wire and ship it.
+
+                A step is logical tile t, or on a pair expert (one step) its
+                logical tiles 0 and 1 at once.
+                """
                 tile_count = carried[0]
                 row_base = slab_base + t * tile_m
-                live_rows = jnp.minimum(rows - t * tile_m, tile_m)
+                live_rows = jnp.minimum(
+                    rows - t * tile_m, jnp.where(pair, pair_rows, tile_m)
+                )
                 live_blocks = live_rows // ROWBLK
                 tile_block_base = t * tile_blocks  # expert-local block base
                 parity = lax.rem(tile_count, jnp.int32(OUT_PARITIES))
 
-                # out_vm[parity] reuse guard. Predicated on the outstanding
-                # count rather than on the tile count, because the drain
-                # zeroes them.
-                if push_from_vmem:
-                    wait_shipped(
-                        parity,
-                        jnp.where(parity == 0, carried[1], carried[2]),
-                        jnp.where(parity == 0, carried[3], carried[4]),
-                    )
-                else:
-                    pending = jnp.where(parity == 0, carried[1], carried[2])
+                def guard_out_parity():
+                    """out_vm[parity] reuse guard: wait until the tile that
+                    last staged this parity (two tiles back) has been read.
 
-                    @pl.when(pending > 0)
-                    def _():
-                        wait_commits(parity, pending)
-
-                # Wait this tile's stream, then issue tile t+1's into the other
-                # slot before compute, so the fetch runs under the MXU window.
-                lhs_ready_tile(live_rows, parity)
-                other_parity = jnp.int32(1) - parity
-
-                @pl.when(t + 1 < n_tiles)
-                def _():
-                    next_t = t + 1
-                    next_group = next_t // gather_tiles
-                    next_within = lax.rem(next_t, jnp.int32(gather_tiles))
-                    next_group_slot = lax.rem(wslot + next_group, jnp.int32(2))
-                    next_group_base = slab_base + next_group * gather_payload_rows
-
-                    # The next group's window was issued when the previous
-                    # group became current. Wait only at the boundary, then
-                    # reuse the retired slot for the following group -- or,
-                    # once the last group is current, for the next visit's
-                    # first -- before issuing this activation tile.
-                    @pl.when(next_within == 0)
-                    def _():
-                        wait_gather_window(next_group_base, next_group_slot)
-                        following = next_group + 1
-                        has_following = following * gather_tiles < n_tiles
-
-                        @pl.when(has_following)
-                        def _():
-                            issue_gather_window(
-                                slab_base + following * gather_payload_rows,
-                                jnp.int32(1) - next_group_slot,
-                            )
-
-                        @pl.when(
-                            jnp.logical_and(
-                                jnp.logical_not(has_following), visit_i + 1 < n_visit
-                            )
+                    Called just before this tile's store rather than at its
+                    head: nothing writes out_vm[parity] or oscl_vm[parity]
+                    earlier, so the wire also gets this tile's matmuls as
+                    runway. Predicated on the outstanding count rather than
+                    on the tile count, because the drain zeroes them.
+                    """
+                    if push_from_vmem:
+                        wait_shipped(
+                            parity,
+                            jnp.where(parity == 0, carried[1], carried[2]),
+                            jnp.where(parity == 0, carried[3], carried[4]),
                         )
-                        def _():
-                            issue_gather_window(
-                                expert_base_sm[visit_sm[visit_i + 1]],
-                                jnp.int32(1) - next_group_slot,
-                            )
+                    else:
+                        pending = jnp.where(parity == 0, carried[1], carried[2])
 
-                    _, next_shift = gather_dma_coords(next_group_base)
-                    next_rows = jnp.minimum(rows - next_t * tile_m, tile_m)
-                    lhs_issue_tile(
-                        slab_base + next_t * tile_m,
-                        next_rows // ROWBLK,
-                        other_parity,
-                        next_group_slot,
-                        next_shift + next_within * tile_m,
+                        @pl.when(pending > 0)
+                        def _():
+                            wait_commits(parity, pending)
+
+                # Issue tile t+1's rows into the other slot, then wait this
+                # tile's. The row issue goes first because the wait is a DMA
+                # wait: it pins the issue at the tile head, so the next tile
+                # gets this whole tile as runway; placed after it, the
+                # scheduler sinks the issue to the next DMA wait inside the
+                # FFN, which can leave the next tile only the down matmul.
+                other_parity = jnp.int32(1) - parity
+                has_same = t + 1 < n_steps
+                has_visit = jnp.logical_and(t + 1 == n_steps, visit_i + 1 < n_visit)
+                # Clamped: read unconditionally, and visit_i + 1 can be
+                # g_local on the last visit.
+                nxt = visit_sm[jnp.minimum(visit_i + 1, g_local - 1)]
+                nbase = expert_base_sm[nxt]
+                next_t = t + 1
+                next_group = next_t // gather_tiles
+                next_within = lax.rem(next_t, jnp.int32(gather_tiles))
+                next_group_slot = lax.rem(wslot + next_group, jnp.int32(2))
+                next_group_base = slab_base + next_group * gather_payload_rows
+
+                # The next group's window was issued when the previous
+                # group became current. Wait only at the boundary, then
+                # reuse the retired slot for the following group -- or,
+                # once the last group is current, for the next visit's
+                # first. The retired slot is the one this tile's rows came
+                # from, and they were all issued during the tile before.
+                @pl.when(jnp.logical_and(has_same, next_within == 0))
+                def _():
+                    wait_gather_window(next_group_base, next_group_slot)
+                    following = next_group + 1
+                    has_following = following * gather_tiles < n_tiles
+
+                    @pl.when(has_following)
+                    def _():
+                        issue_gather_window(
+                            slab_base + following * gather_payload_rows,
+                            jnp.int32(1) - next_group_slot,
+                        )
+
+                    @pl.when(
+                        jnp.logical_and(
+                            jnp.logical_not(has_following), visit_i + 1 < n_visit
+                        )
                     )
+                    def _():
+                        issue_gather_window(nbase, jnp.int32(1) - next_group_slot)
 
                 # The next visit's index window went out when this expert's
                 # last group became current, so the next visit's first tile
-                # is issued here, under this tile's compute, rather than at
-                # the visit boundary with nothing to hide it behind.
-                @pl.when(jnp.logical_and(t + 1 == n_tiles, visit_i + 1 < n_visit))
+                # is issued under this tile's compute, rather than at the
+                # visit boundary with nothing to hide it behind. The window
+                # issue_rows_ahead refills is the other scalar slot, not the
+                # one that first tile is issued from.
+                @pl.when(has_visit)
                 def _():
-                    nxt = visit_sm[visit_i + 1]
-                    nbase = expert_base_sm[nxt]
                     wait_gather_window(nbase, next_wslot)
-                    _, nshift = gather_dma_coords(nbase)
-                    lhs_issue_tile(
-                        nbase,
-                        jnp.minimum(expert_rows_sm[nxt], tile_m) // ROWBLK,
-                        other_parity,
-                        next_wslot,
-                        nshift,
-                    )
                     issue_rows_ahead(nxt, visit_i + 1, next_wslot)
+
+                # What the row issue below fetches, as scalars, so that it
+                # has no branch: the next tile of this expert, else the
+                # next visit's first tile, else (the very last tile) this
+                # tile's own rows again, from a window that is certainly
+                # written, into a slot only the final drain reads.
+                cur_group = t // gather_tiles
+                cur_within = lax.rem(t, jnp.int32(gather_tiles))
+                cur_slot = lax.rem(wslot + cur_group, jnp.int32(2))
+                _, cur_shift = gather_dma_coords(
+                    slab_base + cur_group * gather_payload_rows
+                )
+                _, next_shift = gather_dma_coords(next_group_base)
+                _, nshift = gather_dma_coords(nbase)
+                iss_slot = jnp.where(
+                    has_same,
+                    next_group_slot,
+                    jnp.where(has_visit, next_wslot, cur_slot),
+                )
+                iss_offset = jnp.where(
+                    has_same,
+                    next_shift + next_within * tile_m,
+                    jnp.where(has_visit, nshift, cur_shift + cur_within * tile_m),
+                )
+                iss_base = jnp.where(
+                    has_same,
+                    slab_base + next_t * tile_m,
+                    jnp.where(has_visit, nbase, row_base),
+                )
+                lhs_issue_rows(
+                    range(tile_m), other_parity, iss_slot, iss_offset, iss_base
+                )
+                if pair_steps:
+                    # Only a next visit can be a pair: a pair expert is
+                    # one step, so its own next step never exists.
+                    @pl.when(jnp.logical_and(has_visit, is_pair(expert_rows_sm[nxt])))
+                    def _():
+                        lhs_issue_rows(
+                            range(tile_m, pair_rows),
+                            other_parity,
+                            iss_slot,
+                            iss_offset,
+                            iss_base,
+                        )
+
+                lhs_ready_tile(parity, pair if pair_steps else None)
 
                 def compute_tile(height):
                     """Run the FFN on the tile's leading `height` rows.
@@ -1740,7 +1914,7 @@ def _build_fused_ep_moe_kernel(
                     height above them is pure waste; `height` is the smallest
                     rung that still covers them.
                     """
-                    full = height == tile_m
+                    full = height == stage_rows
                     act_rows = (
                         lhs_vm[parity] if full else lhs_vm[parity, pl.ds(0, height)]
                     ).reshape(height, hidden)
@@ -1759,7 +1933,7 @@ def _build_fused_ep_moe_kernel(
                         assert w1s_vm is not None and w2s_vm is not None
                         w1s_blocks = w1s_vm[scale_slot]  # [nb1, 2*inter] f32
                         w2s_blocks = w2s_vm[scale_slot]  # [nb2, hidden] f32
-                        first_tile, last_tile = t == 0, t == n_tiles - 1
+                        first_tile, last_tile = t == 0, t == n_steps - 1
                         w1_block, w2_block = _fp4_block_readers(
                             slot,
                             wait_slab=(
@@ -1830,6 +2004,10 @@ def _build_fused_ep_moe_kernel(
                     # placement of each of these -- and the down bias's
                     # add-once property in particular -- has a host-side
                     # witness rather than only a device-marked one.
+                    # The wire quantization needs the whole of acc2 (its row
+                    # amax spans every column), so the down matmul has
+                    # finished here and nothing is held across the wait.
+                    guard_out_parity()
                     wire_rows, wire_scales = wire_row_and_scale(
                         acc2,
                         mid_scale,
@@ -1853,31 +2031,25 @@ def _build_fused_ep_moe_kernel(
 
                     def store_parity(static_parity):
                         """Stage the tile's rows and scales in one out_vm
-                        slot."""
+                        slot: the scales one mirror sublane per logical
+                        tile the step spans."""
                         if full:
                             out_vm[static_parity] = wire_rows_staged
                         else:
                             out_vm[static_parity, pl.ds(0, height)] = wire_rows_staged
-                        if mirror_rows == 1 and full:
-                            oscl_vm[static_parity] = wire_scales_staged
-                        elif mirror_rows == 1:
-                            oscl_vm[static_parity, :, pl.ds(0, height)] = (
-                                wire_scales_staged
-                            )
-                        else:
-                            # The sublane as rows of mirror_lanes: whole rows,
-                            # then the part of the next one the height covers.
-                            whole, part = divmod(height, mirror_lanes)
-                            for r in range(whole):
-                                oscl_vm[static_parity, r : r + 1, :] = (
-                                    wire_scales_staged[
-                                        :, r * mirror_lanes : (r + 1) * mirror_lanes
-                                    ]
+                        for k in range(-(-height // tile_m)):
+                            # Logical tile k's sublane, at rows k * mirror_rows,
+                            # as rows of mirror_lanes: whole rows, then the
+                            # part of the next one its rows cover.
+                            lo = k * tile_m
+                            whole, part = divmod(min(height - lo, tile_m), mirror_lanes)
+                            for r in range(whole + bool(part)):
+                                row = k * mirror_rows + r
+                                first = lo + r * mirror_lanes
+                                n = mirror_lanes if r < whole else part
+                                oscl_vm[static_parity, row : row + 1, pl.ds(0, n)] = (
+                                    wire_scales_staged[:, first : first + n]
                                 )
-                            if part:
-                                oscl_vm[
-                                    static_parity, whole : whole + 1, pl.ds(0, part)
-                                ] = wire_scales_staged[:, whole * mirror_lanes :]
 
                     # Store slots must be static, so these branches stay
                     # static.
@@ -1923,7 +2095,7 @@ def _build_fused_ep_moe_kernel(
                     wslot,
                 )
 
-            carry = lax.fori_loop(0, n_tiles, tile_body, carry)
+            carry = lax.fori_loop(0, n_steps, tile_body, carry)
 
             if starts_next_weights:
                 # What the tile loop was still reading to its last block: the
@@ -1968,6 +2140,10 @@ def _build_fused_ep_moe_kernel(
             """
             for p in range(host.OUT_PARITIES):
                 wait_shipped(p, carried[1 + p], carried[3 + p])
+
+        # Everything above is definitions; the program starts here.
+        prologue()
+        _all_pairs_barrier(ep)
 
         @pl.when(n_visit > 0)
         def _():
@@ -2050,6 +2226,12 @@ def _build_fused_ep_moe_kernel(
         carry0 = tuple(jnp.int32(0) for _ in range(6 if push_from_vmem else 4))
         carry_end = lax.fori_loop(0, n_visit, visit_step, carry0)
 
+        # The last tile's row issue had no next tile and fetched a dummy tile
+        # into the slot after it; consume it so no semaphore is left owing.
+        @pl.when(n_visit > 0)
+        def _():
+            lhs_ready_tile(lax.rem(carry_end[0], jnp.int32(OUT_PARITIES)))
+
         def drain_transport():
             """Consume the pushes and the commits the per-tile waits left."""
             if push_from_vmem:
@@ -2095,11 +2277,9 @@ def _build_fused_ep_moe_kernel(
     # ls_vm where the activations are quantized, out_vm, oscl_vm.
     scratch = (
         [
-            # Two independent scalar-memory windows keep dynamic slot selection
-            # out of the per-token loop. Their total is fixed at 5 KiB for the
-            # 128-row, four-tile schedule, regardless of request size.
-            pltpu.SMEM((gather_window_rows,), jnp.int32),
-            pltpu.SMEM((gather_window_rows,), jnp.int32),
+            # The two scalar-memory index windows, back to back. Their total
+            # is fixed by the tile schedule, regardless of request size.
+            pltpu.SMEM((2 * gather_window_rows,), jnp.int32),
         ]
         + [
             pltpu.VMEM(shape, dtype)
@@ -2114,6 +2294,7 @@ def _build_fused_ep_moe_kernel(
                 has_w1_bias=has_w1_bias,
                 has_w2_bias=has_w2_bias,
                 scale_slots=scale_slots,
+                stage_rows=stage_rows,
             )
         ]
         + [
