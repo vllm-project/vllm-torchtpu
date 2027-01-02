@@ -44,7 +44,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextlib import nullcontext
 from math import gcd
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import torch
 from jax.experimental.pallas import tpu as pltpu
@@ -169,6 +169,10 @@ ATTN_OUT_FENCE_OP_ATTR = "_tpu_attn_out_fence_op"
 # runs `pallas::fused_rmsnorm_fp8_matmul` (falling back to unfused
 # `norm.forward_native` + `quantized_matmul` on non-TPU / non-bf16 inputs).
 FUSED_RMSNORM_FP8_ATTR = "_tpu_fused_rmsnorm_fp8"
+
+# Marks an FP8 `down_proj` paired by `layers/adapter/gated_mlp_fp8.arm_mlp` to
+# fuse the gated activation and dynamic FP8 quant when input width is `2 * K`.
+FUSED_GATED_MLP_FP8_ATTR = "_tpu_fused_gated_mlp_fp8"
 
 
 def _dequantize_fp8_linear(
@@ -1491,6 +1495,33 @@ def _wrap_block_scale_weight_loader(weight_loader: Callable) -> Callable:
     return _wrapped
 
 
+class _NullInputQuantKernel:
+    """Placeholder kernel so upstream create_weights' expose_input_quant_key
+    is a no-op; TPU FP8/NVFP4 quantize or handle activations on their own
+    kernels rather than advertising an upstream input_quant_key."""
+
+    @staticmethod
+    def input_quant_key() -> str | None:
+        return None
+
+    @classmethod
+    def is_supported(
+        cls, compute_capability: int | None = None
+    ) -> tuple[bool, str | None]:
+        return True, None
+
+    @classmethod
+    def can_implement(cls, *args: Any, **kwargs: Any) -> bool:
+        return True
+
+    def __getattr__(self, name: str) -> Any:
+        return None
+
+
+def _null_input_quant_kernel(*args: Any, **kwargs: Any) -> Any:
+    return _NullInputQuantKernel()
+
+
 @register_weight_loader_v2_supported_method
 class VllmFp8LinearMethodTPU(Fp8LinearMethod):
     """
@@ -1536,7 +1567,7 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
         self.weight_quant_key = None
         self.input_dtype = torch.get_default_dtype()
         self.out_dtype = torch.get_default_dtype()
-        vllm_fp8.init_fp8_linear_kernel = lambda *args, **kwargs: None
+
         self.linear_config = linear_config
         self.w8a16_max_rows = (
             linear_config.w8a16_max_rows
@@ -1600,7 +1631,12 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
                 refine_n = block_n // eff_block_n
                 refine_k = block_k // eff_block_k
                 self.weight_block_size = [eff_block_n, eff_block_k]
+            # TODO(https://github.com/vllm-project/vllm/issues/76456): Register
+            # an OOT FP8 linear kernel via register_linear_kernel and remove
+            # this temporary stub around Fp8LinearMethod.create_weights.
+            orig_init_fp8_linear_kernel = vllm_fp8.init_fp8_linear_kernel
             try:
+                cast(Any, vllm_fp8).init_fp8_linear_kernel = _null_input_quant_kernel
                 Fp8LinearMethod.create_weights(
                     self,
                     layer,
@@ -1612,6 +1648,7 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
                     **extra_weight_attrs,
                 )
             finally:
+                cast(Any, vllm_fp8).init_fp8_linear_kernel = orig_init_fp8_linear_kernel
                 self.weight_block_size = orig_weight_block_size
             if getattr(self.quant_config, "is_channel_quant", False) or getattr(
                 self, "is_channel_quant", False
@@ -1838,8 +1875,13 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
             out = torch.matmul(x, weight.to(x.dtype)) * layer.weight_scale.to(x.dtype)
         else:
             fused_rmsnorm = getattr(layer, FUSED_RMSNORM_FP8_ATTR, None)
+            fused_gated_mlp = getattr(layer, FUSED_GATED_MLP_FP8_ATTR, None)
             if fused_rmsnorm is not None:
                 out = fused_rmsnorm(x, weight, layer.weight_scale, self.w8a16_max_rows)
+            elif fused_gated_mlp is not None and x.shape[-1] == 2 * weight.shape[0]:
+                out = fused_gated_mlp(
+                    x, weight, layer.weight_scale, self.w8a16_max_rows
+                )
             else:
                 fence = getattr(layer, ATTN_OUT_FENCE_OP_ATTR, None)
                 if fence is not None:
@@ -1884,6 +1926,42 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
             layer, VocabParallelEmbedding
         ):
             return "requires canonical (k, n) runtime weight layout"
+        return None
+
+    def post_load_fp8_matmul_rejection_reason(self, layer: LinearBase) -> str | None:
+        """Returns a reason if `layer` is not ready for fused FP8 Pallas matmul."""
+        quant_err = self.canonical_fp8_xla_rejection_reason(layer)
+        if quant_err is not None:
+            return quant_err
+        if not getattr(layer, WEIGHT_FLIPPED_ATTR, False):
+            return "weight is not in flipped (k, n) runtime layout"
+        weight = layer.weight
+        weight_scale = getattr(layer, "weight_scale", None)
+        if (
+            weight is None
+            or not isinstance(weight, torch.Tensor)
+            or weight_scale is None
+            or not isinstance(weight_scale, torch.Tensor)
+            or weight.ndim != 2
+            or weight.dtype != torch.float8_e4m3fn
+            or weight_scale.ndim != 1
+            or weight_scale.shape[0] not in (1, weight.shape[1])
+            or not weight_scale.is_floating_point()
+        ):
+            weight_desc = (
+                "missing"
+                if weight is None or not isinstance(weight, torch.Tensor)
+                else f"shape={tuple(weight.shape)}, dtype={weight.dtype}"
+            )
+            scale_desc = (
+                "missing"
+                if weight_scale is None or not isinstance(weight_scale, torch.Tensor)
+                else f"shape={tuple(weight_scale.shape)}, dtype={weight_scale.dtype}"
+            )
+            return (
+                "unsupported post-load weight/scale layout "
+                f"(weight {weight_desc}; scale {scale_desc})"
+            )
         return None
 
     def validate_prequantized_config(self, layer: LinearBase) -> None:
