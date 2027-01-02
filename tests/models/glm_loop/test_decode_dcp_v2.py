@@ -1465,12 +1465,12 @@ def test_split_qkv_a_cycle0_and_bound_cycle1_wrappers_never_call_fused(
 
 @pytest.mark.parametrize("is_neox_style", [False, True])
 def test_single_tensor_rotator_matches_real_rope_modules_bit_exact(
-    default_vllm_config,
     is_neox_style: bool,
 ) -> None:
     """_make_single_tensor_rotator matches real TpuRotaryEmbedding (table and
     in-graph spec) and VllmDeepseekScalingRotaryEmbedding bit-for-bit."""
-    del default_vllm_config
+    from vllm.config import VllmConfig, set_current_vllm_config
+
     from vllm_torchtpu import rope_in_graph
     from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import (
         VllmDeepseekScalingRotaryEmbedding,
@@ -1483,63 +1483,66 @@ def test_single_tensor_rotator_matches_real_rope_modules_bit_exact(
     q_pe = torch.randn((tokens, num_heads, head_size), dtype=torch.bfloat16)
     k_pe = torch.randn((tokens, 1, head_size), dtype=torch.bfloat16)
 
-    # 1. TpuRotaryEmbedding (table cache)
-    tpu_rope = TpuRotaryEmbedding(
-        head_size=head_size,
-        rotary_dim=head_size,
-        max_position_embeddings=1024,
-        base=10000.0,
-        is_neox_style=is_neox_style,
-        dtype=torch.bfloat16,
-    )
-    ref_q, ref_k = tpu_rope(positions, q_pe, k_pe)
-    rotator = decode_mla_mod._make_single_tensor_rotator(tpu_rope, positions, k_pe)
-    assert rotator is not None
-    assert ref_k is not None
-    assert torch.equal(rotator(q_pe), ref_q)
-    assert torch.equal(rotator(k_pe), ref_k)
+    with set_current_vllm_config(VllmConfig()):
+        # 1. TpuRotaryEmbedding (table cache)
+        tpu_rope = TpuRotaryEmbedding(
+            head_size=head_size,
+            rotary_dim=head_size,
+            max_position_embeddings=1024,
+            base=10000.0,
+            is_neox_style=is_neox_style,
+            dtype=torch.bfloat16,
+        )
+        ref_q, ref_k = tpu_rope(positions, q_pe, k_pe)
+        rotator = decode_mla_mod._make_single_tensor_rotator(tpu_rope, positions, k_pe)
+        assert rotator is not None
+        assert ref_k is not None
+        assert torch.equal(rotator(q_pe), ref_q)
+        assert torch.equal(rotator(k_pe), ref_k)
 
-    # 2. TpuRotaryEmbedding (Tier-1 in-graph spec)
-    tpu_rope_ig = TpuRotaryEmbedding(
-        head_size=head_size,
-        rotary_dim=head_size,
-        max_position_embeddings=1024,
-        base=10000.0,
-        is_neox_style=is_neox_style,
-        dtype=torch.bfloat16,
-    )
-    spec = rope_in_graph.spec_from_rope(tpu_rope_ig)
-    assert spec is not None
-    tpu_rope_ig._in_graph_spec = spec
-    ref_q_ig, ref_k_ig = tpu_rope_ig(positions, q_pe, k_pe)
-    rotator_ig = decode_mla_mod._make_single_tensor_rotator(
-        tpu_rope_ig, positions, k_pe
-    )
-    assert rotator_ig is not None
-    assert ref_k_ig is not None
-    assert torch.equal(rotator_ig(q_pe), ref_q_ig)
-    assert torch.equal(rotator_ig(k_pe), ref_k_ig)
+        # 2. TpuRotaryEmbedding (Tier-1 in-graph spec)
+        tpu_rope_ig = TpuRotaryEmbedding(
+            head_size=head_size,
+            rotary_dim=head_size,
+            max_position_embeddings=1024,
+            base=10000.0,
+            is_neox_style=is_neox_style,
+            dtype=torch.bfloat16,
+        )
+        spec = rope_in_graph.spec_from_rope(tpu_rope_ig)
+        assert spec is not None
+        tpu_rope_ig._in_graph_spec = spec
+        ref_q_ig, ref_k_ig = tpu_rope_ig(positions, q_pe, k_pe)
+        rotator_ig = decode_mla_mod._make_single_tensor_rotator(
+            tpu_rope_ig, positions, k_pe
+        )
+        assert rotator_ig is not None
+        assert ref_k_ig is not None
+        assert torch.equal(rotator_ig(q_pe), ref_q_ig)
+        assert torch.equal(rotator_ig(k_pe), ref_k_ig)
 
-    # 3. VllmDeepseekScalingRotaryEmbedding
-    ds_rope = VllmDeepseekScalingRotaryEmbedding(
-        head_size=head_size,
-        rotary_dim=head_size,
-        max_position_embeddings=1024,
-        base=10000,
-        is_neox_style=is_neox_style,
-        scaling_factor=4.0,
-        dtype=torch.bfloat16,
-        beta_fast=32,
-        beta_slow=1,
-        mscale=1.0,
-        mscale_all_dim=0.0,
-    )
-    ref_q_ds, ref_k_ds = ds_rope.forward_native(positions, q_pe, k_pe)
-    rotator_ds = decode_mla_mod._make_single_tensor_rotator(ds_rope, positions, k_pe)
-    assert rotator_ds is not None
-    assert ref_k_ds is not None
-    assert torch.equal(rotator_ds(q_pe), ref_q_ds)
-    assert torch.equal(rotator_ds(k_pe), ref_k_ds)
+        # 3. VllmDeepseekScalingRotaryEmbedding
+        ds_rope = VllmDeepseekScalingRotaryEmbedding(
+            head_size=head_size,
+            rotary_dim=head_size,
+            max_position_embeddings=1024,
+            base=10000,
+            is_neox_style=is_neox_style,
+            scaling_factor=4.0,
+            dtype=torch.bfloat16,
+            beta_fast=32,
+            beta_slow=1,
+            mscale=1.0,
+            mscale_all_dim=0.0,
+        )
+        ref_q_ds, ref_k_ds = ds_rope.forward_native(positions, q_pe, k_pe)
+        rotator_ds = decode_mla_mod._make_single_tensor_rotator(
+            ds_rope, positions, k_pe
+        )
+        assert rotator_ds is not None
+        assert ref_k_ds is not None
+        assert torch.equal(rotator_ds(q_pe), ref_q_ds)
+        assert torch.equal(rotator_ds(k_pe), ref_k_ds)
 
 
 def test_split_fp8_qkv_a_proj_matches_fused_on_tpu() -> None:
@@ -1561,7 +1564,7 @@ def test_split_fp8_qkv_a_proj_matches_fused_on_tpu() -> None:
 
     device = torch.device("tpu")
     torch.manual_seed(11)
-    m, k_dim, q_lora, kv_dim = 48, 256, 128, 128
+    m, k_dim, q_lora, kv_dim = 48, 6144, 2048, 576
     n_total = q_lora + kv_dim
     x = (torch.randn((m, k_dim), dtype=torch.bfloat16) * 0.25).to(device)
     w_tpu = (
@@ -1599,7 +1602,7 @@ def test_split_fp8_qkv_a_proj_matches_fused_on_tpu() -> None:
     got_kv = split_mod.project_kv(x_q, x_scale)
     got_out = torch.cat([got_q, got_kv], dim=-1).cpu()
     assert torch.equal(got_out, ref_preq)
-    torch.testing.assert_close(got_out, ref_out, atol=1e-2, rtol=1e-2)
+    assert torch.equal(got_out, ref_out)
 
 
 @pytest.mark.multichip
