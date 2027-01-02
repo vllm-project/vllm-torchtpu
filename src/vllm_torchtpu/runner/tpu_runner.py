@@ -69,7 +69,7 @@ from vllm.model_executor.models import supports_lora
 from vllm.model_executor.models.interfaces_base import VllmModelForPooling
 from vllm.multimodal.utils import group_and_batch_mm_kwargs
 from vllm.sequence import IntermediateTensors
-from vllm.utils.math_utils import cdiv
+from vllm.utils.math_utils import cdiv, next_power_of_2
 from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.attention.backend import AttentionLayer
 from vllm.v1.kv_cache_interface import (
@@ -8419,18 +8419,8 @@ class TPUModelRunner(GPUModelRunner):
         return prev_num_reqs < num_tokens and prev_num_tokens < max_positions
 
     def _max_spec_verify_len(self) -> int:
-        """The longest verify chunk's padded_logits_length.
-
-        A verify chunk samples at most num_reqs * (K + 1) positions, which can
-        exceed max_num_batched_tokens (the largest bucket); logits rows never
-        do, hence the min.
-        """
-        assert self.speculative_config is not None
-        k = self.speculative_config.num_speculative_tokens
-        return _get_padded_token_len(
-            self.num_tokens_paddings,
-            min(self.max_num_reqs * (k + 1), self.num_tokens_paddings[-1]),
-        )
+        """The longest verify chunk's padded_logits_length."""
+        return _spec_verify_paddings(self)[-1]
 
     @contextlib.contextmanager
     def _precompile_timed(self, name: str):
@@ -8636,10 +8626,7 @@ class TPUModelRunner(GPUModelRunner):
         _precompile_rejection_sampler(), so it has none either."""
         if self.speculative_config is None or self._mtp_prefill_only:
             return []
-        max_target_rows = (
-            self.structured_decoding_manager.target_grammar_bitmask_cpu.shape[0]
-        )
-        return [n for n in self.num_tokens_paddings if n <= max_target_rows]
+        return _spec_verify_paddings(self)
 
     def _precompile_thinking_budget(self) -> None:
         if self._thinking_budget is None or not self._thinking_budget.enabled:
@@ -8971,11 +8958,8 @@ class TPUModelRunner(GPUModelRunner):
         assert self.speculative_config is not None
         k = self.speculative_config.num_speculative_tokens
         widths = token_id_logprobs.static_widths(self.model_config.max_logprobs)
-        max_logits_len = self._max_spec_verify_len()
         with self._precompile_timed("spec_logprobs"):
-            for num_tokens in self.num_tokens_paddings:
-                if num_tokens > max_logits_len:
-                    break
+            for num_tokens in _spec_verify_paddings(self):
                 final_logits_indices = torch.zeros(
                     num_tokens, dtype=torch.int32, device=self.device
                 )
@@ -9215,11 +9199,8 @@ class TPUModelRunner(GPUModelRunner):
     def _spec_verify_warm_pairs(self) -> list[tuple[int, int]]:
         """The (padded_logits_length, padded_num_reqs) shapes the verify
         warm-up sweeps, in the order the runtime buckets follow."""
-        max_logits_len = self._max_spec_verify_len()
         pairs = []
-        for num_tokens in self.num_tokens_paddings:
-            if num_tokens > max_logits_len:
-                break
+        for num_tokens in _spec_verify_paddings(self):
             for num_reqs in self.num_reqs_paddings:
                 if not self._spec_verify_bucket_reachable(num_tokens, num_reqs):
                     continue
@@ -10944,6 +10925,22 @@ def _get_req_paddings(min_req_size: int, max_req_size: int) -> list[int]:
 def _get_padded_num_reqs_with_upper_limit(x: int, upper_limit: int) -> int:
     res = MIN_NUM_SEQS if x <= MIN_NUM_SEQS else 1 << (x - 1).bit_length()
     return min(res, upper_limit)
+
+
+def _spec_verify_paddings(runner: TPUModelRunner) -> list[int]:
+    """Keep token buckets up to the last reachable verify shape.
+
+    Each request contributes at most K drafts and one bonus row. A sparse
+    compile_sizes list can round that small bound up to a full prefill.
+    Cap only the last bucket at the next power of two, retaining any
+    tighter configured bucket and all earlier bucket boundaries.
+    """
+    assert runner.speculative_config is not None
+    k = runner.speculative_config.num_speculative_tokens
+    pads = runner.num_tokens_paddings
+    rows = min(runner.max_num_reqs * (k + 1), pads[-1])
+    last = bisect.bisect_left(pads, rows)
+    return [*pads[:last], min(pads[last], next_power_of_2(rows))]
 
 
 def _get_padded_token_len(paddings: list[int], x: int) -> int:

@@ -380,10 +380,13 @@ class SpeculativeDecodingManager:
         draft_token_ids = all_token_ids[logits_indices[target_logits_indices + 1]]
 
         # Padding
-        from vllm_torchtpu.runner.tpu_runner import _get_padded_token_len
+        from vllm_torchtpu.runner.tpu_runner import (
+            _get_padded_token_len,
+            _spec_verify_paddings,
+        )
 
         padded_logits_length = _get_padded_token_len(
-            self.runner.num_tokens_paddings, logits_indices.shape[0]
+            _spec_verify_paddings(self.runner), logits_indices.shape[0]
         )
 
         padded_logits_indices = np.zeros(padded_logits_length, dtype=np.int32)

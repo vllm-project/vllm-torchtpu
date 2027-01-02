@@ -6304,20 +6304,13 @@ def _glue_runner(
         most_model_len=None,
         num_tokens_paddings=num_tokens_paddings,
         uses_mrope=False,
+        vocab_size=32,
         device=torch.device("cpu"),
         _precompile_timed=lambda name: contextlib.nullcontext(),
         _mtp_prefill_only=False,
         _token_lookback=None,
     )
-    # StructuredDecodingManager's verify target rows: max_num_reqs * (1 + K)
-    # padded to a token bucket.
-    max_target_rows = tpu_runner._get_padded_token_len(
-        num_tokens_paddings,
-        min(runner.max_num_reqs * (1 + K), num_tokens_paddings[-1]),
-    )
-    runner.structured_decoding_manager = SimpleNamespace(
-        target_grammar_bitmask_cpu=torch.zeros((max_target_rows, 1))
-    )
+    runner.structured_decoding_manager = tpu_runner.StructuredDecodingManager(runner)
     for name in (
         "_chunk_request_capacities",
         "_async_spec_source_rows",
@@ -6327,6 +6320,102 @@ def _glue_runner(
     ):
         setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
     return runner
+
+
+def test_ngram_sparse_verify_structured_decode(monkeypatch):
+    runner = _glue_runner(
+        chunk_reqs=64, max_seqs=64, K=5, num_tokens_paddings=[256, 16384]
+    )
+    runner.speculative_config.method = "ngram"
+    runner.scheduler_config.async_scheduling = False
+    runner._is_async_drafter = False
+    runner.num_reqs_paddings = [8, 16, 32, 64]
+    runner._hidden_states_dtype = torch.bfloat16
+    runner._dummy_logits = TPUModelRunner._dummy_logits.__get__(runner)
+    rows = []
+
+    def record(required, mask, logits, arange):
+        assert required.shape[0] == mask.shape[0] == logits.shape[0]
+        rows.append(logits.shape[0])
+        return logits
+
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda *a: None)
+    monkeypatch.setattr(runner.structured_decoding_manager, "structured_decode", record)
+    TPUModelRunner._precompile_structured_decoding(runner)
+    assert sorted(rows) == [8, 16, 32, 64, 256, 512]
+
+
+@pytest.mark.parametrize(
+    "k,pads,expected",
+    [
+        (5, [256, 16384], [256, 512]),
+        (5, [16384], [512]),
+        (5, [256, 400, 16384], [256, 400]),
+        (3, [256, 16384], [256]),
+        (5, [256, 384, 16384], [256, 384]),
+        (5, [128, 256], [128, 256]),
+    ],
+)
+def test_sparse_verify_precompile_shapes(k, pads, expected):
+    runner = _glue_runner(chunk_reqs=64, max_seqs=64, K=k, num_tokens_paddings=pads)
+    runner.num_reqs_paddings = [8, 16, 32, 64]
+    runner._spec_verify_bucket_reachable = (
+        TPUModelRunner._spec_verify_bucket_reachable.__get__(runner)
+    )
+    runner._max_spec_verify_len = TPUModelRunner._max_spec_verify_len.__get__(runner)
+    assert runner._verify_logits_paddings() == expected
+    assert runner._max_spec_verify_len() == expected[-1]
+    masks = runner.structured_decoding_manager
+    assert masks.target_grammar_bitmask_cpu.shape == (expected[-1], 1)
+    assert masks.require_structured_out_target_cpu.shape == (expected[-1], 1)
+    pairs = TPUModelRunner._spec_verify_warm_pairs(runner)
+    assert {rows for rows, _ in pairs} == set(expected)
+    assert (pads[-1], expected[-1]) in runner._async_spec_glue_shapes()[1]
+
+
+@pytest.mark.parametrize(
+    "drafts,expected",
+    [
+        ([3] * 64, 256),
+        ([4] + [3] * 63, 512),
+        ([5] * 64, 512),
+        ([5] * 63 + [0], 512),
+    ],
+)
+def test_sparse_verify_runtime_rows(drafts, expected):
+    runner = _glue_runner(
+        chunk_reqs=64, max_seqs=64, K=5, num_tokens_paddings=[256, 16384]
+    )
+    runner.arange_np = np.arange(16384, dtype=np.int32)
+    runner.input_ids_cpu = torch.arange(16384, dtype=torch.int32)
+    runner._unfenced_h2d_sources = []
+    runner._registered_h2d_sources = set()
+    lengths = np.array(drafts, dtype=np.int32)
+    scheduled = lengths + 1
+    if drafts[-1] == 0:
+        scheduled[-1] += 8192  # A long prefill adds only its final logits row.
+    cu = np.cumsum(scheduled)
+    manager = SpeculativeDecodingManager(runner)
+    md = manager.get_spec_decode_metadata(lengths, cu, 64)
+    assert md.final_logits_indices.shape == (expected,)
+    assert md.target_logits_indices.shape == (expected,)
+    assert md.draft_token_ids is not None
+    assert md.draft_token_ids.shape == (expected,)
+    assert md.final_logits_indices[sum(drafts) + len(drafts) - 1].item() == cu[-1] - 1
+    assert runner.num_tokens_paddings == [256, 16384]
+
+    deferred = manager.get_spec_decode_metadata(
+        lengths, cu, 64, defer_draft_token_ids=True
+    )
+    assert deferred.draft_token_ids is None
+    gathered = tpu_runner.compiled_extract_draft_token_ids(
+        runner.input_ids_cpu,
+        deferred.final_logits_indices,
+        deferred.target_logits_indices,
+    )
+    assert gathered.shape == (expected,)
+    n = sum(drafts)
+    torch.testing.assert_close(gathered[:n], md.draft_token_ids[:n])
 
 
 def _shapes(*tensors: torch.Tensor) -> tuple[tuple[tuple[int, ...], torch.dtype], ...]:
