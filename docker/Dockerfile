@@ -25,16 +25,17 @@ ARG BUILD_TOOLCHAIN_PKGS="build-essential cmake git ninja-build"
 FROM python:3.12-slim-trixie AS router-build
 
 # pkg-config and libssl-dev: hf-hub links the system OpenSSL.
+# protobuf-compiler: vllm-proto / prost-build codegen.
 RUN apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get upgrade -y && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      curl git build-essential pkg-config libssl-dev && \
+      curl git build-essential pkg-config libssl-dev protobuf-compiler && \
     rm -rf /var/lib/apt/lists/*
 
 ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin:$PATH
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --default-toolchain 1.95
 
-ARG VLLM_ROUTER_COMMIT=5d3c3af9a41dec2d5ecff412024b7a743763472d
+ARG VLLM_ROUTER_COMMIT=a4f465132e493e906beef5a36cf5c6e249f5d05f
 WORKDIR /build/router
 RUN git clone --quiet --filter=blob:none https://github.com/vllm-project/router.git . && \
     git checkout --quiet "${VLLM_ROUTER_COMMIT}"
