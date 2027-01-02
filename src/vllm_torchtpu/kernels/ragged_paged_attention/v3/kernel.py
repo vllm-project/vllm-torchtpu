@@ -303,20 +303,25 @@ def _select_span_int_dtype(
     q_dtype: jax.typing.DTypeLike,
     max_kv_len: int,
     sliding_window: int | None,
-    tpu_version: int,
+    bkv_csz: int,
+    *,
+    tpu_version: int | None = None,
 ) -> jax.typing.DTypeLike:
     """Select int16 or int32 for q/k/v span index arithmetic.
 
-    When ``sliding_window`` is set, the mask evaluates ``k_span + sliding_window``,
-    which reaches ``max_kv_len - 1 + sliding_window``. We check
-    ``max_kv_len + (sliding_window or 0) <= int16.max`` (conservative by one,
-    matching the original ``max_kv_len <= int16.max`` bound).
+    The last KV tile's ``k_span``/``v_span`` reaches
+    ``align_to(max_kv_len, bkv_csz) - 1``, and when ``sliding_window`` is set,
+    ``k_span + sliding_window`` reaches
+    ``align_to(max_kv_len, bkv_csz) - 1 + sliding_window``. Guard both
+    ``effective_kv_len`` (up to ``max_kv_len``) and that maximum against signed
+    ``int16`` overflow (``<= 32767``).
     """
-    max_span_val = max_kv_len + (sliding_window or 0)
+    ver = get_tpu_version() if tpu_version is None else tpu_version
+    max_k_span = align_to(max_kv_len, bkv_csz) - 1 + (sliding_window or 0)
     if (
         get_dtype_packing(q_dtype) != 1
-        and tpu_version >= 6
-        and max_span_val <= jnp.iinfo(jnp.int16).max
+        and ver >= 6
+        and max(max_kv_len, max_k_span) <= jnp.iinfo(jnp.int16).max
     ):
         return jnp.int16
     return jnp.int32
@@ -529,9 +534,7 @@ def _ragged_paged_attention_kernel_loop(
             s = soft_cap * jnp.tanh(s / soft_cap)
 
         max_kv_len = pages_per_seq * page_size
-        int_ty = _select_span_int_dtype(
-            q_dtype, max_kv_len, sliding_window, get_tpu_version()
-        )
+        int_ty = _select_span_int_dtype(q_dtype, max_kv_len, sliding_window, bkv_csz)
         processed_q_len_int = processed_q_len.astype(int_ty)
         processed_kv_len_int = processed_kv_len.astype(int_ty)
         effective_kv_len_int = effective_kv_len.astype(int_ty)

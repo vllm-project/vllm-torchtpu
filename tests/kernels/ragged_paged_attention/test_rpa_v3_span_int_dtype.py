@@ -30,32 +30,42 @@ def _require_tpu() -> None:
 
 
 @pytest.mark.parametrize(
-    ("max_kv_len", "sliding_window", "expected"),
+    ("max_kv_len", "sliding_window", "bkv_csz", "expected"),
     [
-        # Global attention (no sliding window): int16 safe up to 32767.
-        (32767, None, jnp.int16),
-        (32768, None, jnp.int32),
-        # Sliding window: k_span + sliding_window must fit in int16.
-        (32255, 512, jnp.int16),
-        (32256, 512, jnp.int32),
-        # Gemma 4 SWA case (kv_len=32500, sw=512): int16(k_span + 512) wraps.
-        (32500, 512, jnp.int32),
-        (32000, 1024, jnp.int32),
-        (16384, 1024, jnp.int16),
+        # Global attention (no sliding window): int16 safe up to 32767 when aligned.
+        (32767, None, 1, jnp.int16),
+        (32768, None, 1, jnp.int32),
+        # Last-tile alignment overflow: align_to(30720, 16640) - 1 = 33279 > 32767.
+        (30720, None, 16640, jnp.int32),
+        (30720, None, 512, jnp.int16),
+        # Sliding window: align_to(max_kv_len, bkv_csz) - 1 + sliding_window <= 32767.
+        (32256, 512, 512, jnp.int16),  # 32256 - 1 + 512 = 32767
+        (32257, 512, 512, jnp.int32),  # align_to(32257, 512) - 1 + 512 = 33279
+        # Gemma 4 SWA case (kv_len=32500, max_kv_len=32512, sw=512): int16 wraps.
+        (32512, 512, 512, jnp.int32),
+        (32000, 1024, 512, jnp.int32),
+        (16384, 1024, 512, jnp.int16),
     ],
 )
 def test_select_span_int_dtype_guards_sliding_window_overflow(
-    max_kv_len: int, sliding_window: int | None, expected: jax.typing.DTypeLike
+    max_kv_len: int,
+    sliding_window: int | None,
+    bkv_csz: int,
+    expected: jax.typing.DTypeLike,
 ) -> None:
     got = _select_span_int_dtype(
-        jnp.bfloat16, max_kv_len, sliding_window, tpu_version=7
+        jnp.bfloat16, max_kv_len, sliding_window, bkv_csz, tpu_version=7
     )
     assert got == expected
 
 
 def test_select_span_int_dtype_falls_back_on_fp32_and_pre_v6() -> None:
-    assert _select_span_int_dtype(jnp.float32, 1024, 512, tpu_version=7) == jnp.int32
-    assert _select_span_int_dtype(jnp.bfloat16, 1024, 512, tpu_version=5) == jnp.int32
+    assert (
+        _select_span_int_dtype(jnp.float32, 1024, 512, 512, tpu_version=7) == jnp.int32
+    )
+    assert (
+        _select_span_int_dtype(jnp.bfloat16, 1024, 512, 512, tpu_version=5) == jnp.int32
+    )
 
 
 @pytest.mark.tpu_test
