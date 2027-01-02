@@ -13,7 +13,12 @@
 # limitations under the License.
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec, MLAAttentionSpec
+from vllm.v1.kv_cache_interface import (
+    FullAttentionSpec,
+    MambaSpec,
+    MLAAttentionSpec,
+    SlidingWindowMLASpec,
+)
 
 from vllm_torchtpu.kv_cache_spec_normalizer import normalize_kv_cache_specs_for_tpu
 from vllm_torchtpu.layers.adapter.attention import (
@@ -80,6 +85,53 @@ def test_mla_attention_spec_with_bf16_normalizes_to_fp8_without_inflation():
     assert spec.dtype == torch.float8_e4m3fn
     assert spec.page_size_padded == pallas_mla_page_size
     assert spec.page_size_padded < mla_bf16_spec.real_page_size_bytes
+
+
+def test_sliding_window_mla_spec_normalizes_with_mla_backend():
+    swa_bf16 = SlidingWindowMLASpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=576,
+        dtype=torch.bfloat16,
+        sliding_window=128,
+    )
+    normalized = normalize_kv_cache_specs_for_tpu(
+        {"swa": swa_bf16},
+        torch.bfloat16,
+        attention_backend=PallasAttentionBackend,
+    )
+    spec = normalized["swa"]
+    expected_page_size = PallasMLAttentionBackend.get_kv_cache_page_size_bytes(
+        16, 1, 576, torch.bfloat16
+    )
+    expected_customized = PallasMLAttentionBackend.customize_spec(swa_bf16)
+
+    assert isinstance(spec, SlidingWindowMLASpec)
+    assert spec.page_size_bytes == expected_page_size
+    assert spec.state_content_bytes == expected_customized.state_content_bytes
+
+    swa_uint8 = SlidingWindowMLASpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=576,
+        dtype=torch.uint8,
+        sliding_window=128,
+    )
+    normalized_uint8 = normalize_kv_cache_specs_for_tpu(
+        {"swa": swa_uint8},
+        torch.bfloat16,
+        attention_backend=PallasAttentionBackend,
+    )
+    spec_uint8 = normalized_uint8["swa"]
+    assert isinstance(spec_uint8, SlidingWindowMLASpec)
+    assert spec_uint8.dtype == torch.uint8
+    assert spec_uint8.page_size_bytes == (
+        PallasMLAttentionBackend.get_kv_cache_page_size_bytes(16, 1, 576, torch.uint8)
+    )
+    assert (
+        spec_uint8.state_content_bytes
+        == PallasMLAttentionBackend.customize_spec(swa_uint8).state_content_bytes
+    )
 
 
 def test_attention_spec_uses_tpu_dtype_for_fp8_page_size():

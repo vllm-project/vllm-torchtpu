@@ -51,6 +51,7 @@ from vllm.v1.kv_cache_interface import (
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
+from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.utils import AttentionGroup
 
 from tests.runner.runner_input_test_utils import (
@@ -243,9 +244,11 @@ def test_get_kv_cache_spec_sparse_mla(monkeypatch, layout):
     runner.cache_config = runner.vllm_config.cache_config = CacheConfig(
         block_size=16, gpu_memory_utilization=0.9, cache_dtype="auto"
     )
+    runner.cache_config.kv_cache_layout = "LBNHC"
     runner.scheduler_config = runner.vllm_config.scheduler_config = SimpleNamespace(
         disable_hybrid_kv_cache_manager=False
     )
+    runner.vllm_config.model_config.supports_kv_cache_grouping = False
     runner.vllm_config.attention_config = None  # no HiSparse
     runner.use_spmd = False
     runner._hybrid_uniform_page_size_bytes = None
@@ -264,6 +267,7 @@ def test_get_kv_cache_spec_sparse_mla(monkeypatch, layout):
     mock_mla.num_kv_heads = 1
     mock_mla.head_size = 576
     mock_mla.use_sparse = True
+    mock_mla.sliding_window = None
     with (
         patch.object(
             TpuPlatform, "_find_non_ssm_backend", return_value=PallasMLAttentionBackend
@@ -434,7 +438,9 @@ def test_gemma_hma_native_geometries_fit_scheduler_budget(
     )
     budget = num_blocks * 2 * page_bytes
     config = get_kv_cache_config_from_groups(runner.vllm_config, groups, budget)
-    runner.vllm_config.compilation_config.static_forward_context = {}
+    runner.vllm_config.compilation_config.static_forward_context = {
+        name: SimpleNamespace() for name in layers
+    }
     runner.block_table_cpu = torch.zeros((1, 1), dtype=torch.int32)
     runner.input_batch = SimpleNamespace(
         block_table=[
@@ -1021,7 +1027,9 @@ class TestKVCacheManager:
             kv_cache_groups=kv_cache_groups,
         )
 
-        self.runner.vllm_config.compilation_config.static_forward_context = {}
+        self.runner.vllm_config.compilation_config.static_forward_context = {
+            name: SimpleNamespace() for name in layer_names
+        }
         self.runner.block_table_cpu = torch.zeros((1, 1), dtype=torch.int32)
 
         # One block table per kv_cache_group (the per-group dtype check
@@ -1134,7 +1142,9 @@ class TestKVCacheManager:
             kv_cache_groups=kv_cache_groups,
         )
 
-        self.runner.vllm_config.compilation_config.static_forward_context = {}
+        self.runner.vllm_config.compilation_config.static_forward_context = {
+            name: SimpleNamespace() for name in layer_names
+        }
         self.runner.block_table_cpu = torch.zeros((1, 1), dtype=torch.int32)
         mock_block_tables = []
         for _ in kv_cache_groups:
@@ -1617,6 +1627,7 @@ class TestKVCacheManager:
         mock_mla = MagicMock(spec=MLAAttention)
         mock_mla.num_kv_heads = 1
         mock_mla.head_size = 576
+        mock_mla.sliding_window = None
         layers = {"mla_0": mock_mla}
         for i in range(3):
             layers[f"mamba_{i}"] = DummyMamba()
@@ -1824,7 +1835,9 @@ class TestKVCacheManager:
         )
 
         self.runner.shared_kv_cache_layers = {"layer.1": "layer.0"}
-        self.runner.vllm_config.compilation_config.static_forward_context = {}
+        self.runner.vllm_config.compilation_config.static_forward_context = {
+            "layer.0": SimpleNamespace()
+        }
         self.runner.block_table_cpu = torch.zeros((1, 1), dtype=torch.int32)
         self.runner.kv_caches = []
         mock_bt = MagicMock()
@@ -2326,6 +2339,7 @@ class TestKVCacheManager:
     ):
         mla = MagicMock(spec=MLAAttention)
         mla.head_size = 576
+        mla.sliding_window = None
         layers = {
             "target.mla": mla,
             "draft.attn": _attention_layer_mock(num_kv_heads=8, head_size=128),
@@ -2405,6 +2419,7 @@ class TestKVCacheManager:
             mla = MagicMock(spec=MLAAttention)
             mla.head_size = 576
             mla.use_sparse = False
+            mla.sliding_window = None
             mla.get_attn_backend.return_value = PallasMLAttentionBackend
             layers[f"target.mla.{i}"] = mla
         drafter = _attention_layer_mock(num_kv_heads=8, head_size=128)
@@ -2568,7 +2583,9 @@ class TestKVCacheManager:
             kv_cache_groups=kv_cache_groups,
         )
 
-        self.runner.vllm_config.compilation_config.static_forward_context = {}
+        self.runner.vllm_config.compilation_config.static_forward_context = {
+            "attn.0": SimpleNamespace()
+        }
         self.runner.block_table_cpu = torch.zeros((1, 1), dtype=torch.int32)
         self.runner.kv_caches = []
 
@@ -2625,7 +2642,9 @@ class TestKVCacheManager:
             kv_cache_groups=kv_cache_groups,
         )
 
-        self.runner.vllm_config.compilation_config.static_forward_context = {}
+        self.runner.vllm_config.compilation_config.static_forward_context = {
+            "attn.0": SimpleNamespace()
+        }
         self.runner.block_table_cpu = torch.zeros((1, 1), dtype=torch.int32)
         self.runner.kv_caches = []
 
@@ -3894,18 +3913,31 @@ def _pad_owned_regions(groups, owned_block_shapes):
     with the pool unshareable, so every group's native geometry is budgeted."""
     from vllm.v1.kv_cache_interface import KVCacheGroupSpec
 
-    manager = object.__new__(KVCacheManager)
-    manager.runner = SimpleNamespace(vllm_config=None)
     specs = {name: spec for names, spec in groups for name in names}
     kv_groups = [KVCacheGroupSpec(list(names), spec) for names, spec in groups]
+    vllm_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(
+            static_forward_context={name: SimpleNamespace() for name in specs}
+        ),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+    )
+    manager = object.__new__(KVCacheManager)
+    manager.runner = SimpleNamespace(
+        vllm_config=vllm_config,
+        cache_config=SimpleNamespace(
+            get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC
+        ),
+    )
     with (
         patch(
             "vllm_torchtpu.runner.kv_cache_manager.can_share_attention_cache",
             return_value=False,
         ),
         patch(
-            "vllm_torchtpu.runner.kv_cache_manager.get_kv_cache_groups",
-            return_value=kv_groups,
+            "vllm_torchtpu.runner.kv_cache_manager.get_kv_cache_config_builder",
+            return_value=SimpleNamespace(
+                get_kv_cache_groups=lambda _cfg, _specs: kv_groups
+            ),
         ),
     ):
         return manager._pad_native_attention_regions(
@@ -4010,15 +4042,27 @@ def test_pad_native_attention_regions_budgets_every_leaf_in_mixed_group():
         KVCacheGroupSpec(layer_names=["layer.2.swa"], kv_cache_spec=swa),
     ]
     manager = object.__new__(KVCacheManager)
-    manager.runner = SimpleNamespace(vllm_config=None)
+    manager.runner = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            compilation_config=SimpleNamespace(
+                static_forward_context={name: SimpleNamespace() for name in specs}
+            ),
+            parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        ),
+        cache_config=SimpleNamespace(
+            get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC
+        ),
+    )
     with (
         patch(
             "vllm_torchtpu.runner.kv_cache_manager.can_share_attention_cache",
             return_value=False,
         ),
         patch(
-            "vllm_torchtpu.runner.kv_cache_manager.get_kv_cache_groups",
-            return_value=kv_groups,
+            "vllm_torchtpu.runner.kv_cache_manager.get_kv_cache_config_builder",
+            return_value=SimpleNamespace(
+                get_kv_cache_groups=lambda _cfg, _specs: kv_groups
+            ),
         ),
     ):
         out = manager._pad_native_attention_regions(specs, PallasAttentionBackend, {})
@@ -4453,7 +4497,9 @@ def test_initialize_kv_cache_defers_connector_registration(unified):
     runner = _build_mock_cpu_runner(block_size=block_size)
     runner._unified_kv_layout = unified
     runner._resolve_tpu_group_backend.return_value = PallasAttentionBackend
-    runner.vllm_config.compilation_config.static_forward_context = {}
+    runner.vllm_config.compilation_config.static_forward_context = {
+        name: SimpleNamespace() for name in layer_names
+    }
     runner.block_table_cpu = torch.zeros((1, 1), dtype=torch.int32)
     runner.input_batch = SimpleNamespace(
         block_table=[

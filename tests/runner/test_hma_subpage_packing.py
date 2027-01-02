@@ -148,7 +148,11 @@ def _build_vllm_cfg(
     vllm_cfg.speculative_config = speculative_config
     vllm_cfg.model_config = cast(
         Any,
-        SimpleNamespace(max_model_len=max_model_len, get_head_size=lambda: 256),
+        SimpleNamespace(
+            max_model_len=max_model_len,
+            get_head_size=lambda: 256,
+            supports_kv_cache_grouping=False,
+        ),
     )
     assert vllm_cfg.cache_config.get_resolved_kv_cache_layout() == kv_layout
     return vllm_cfg
