@@ -715,34 +715,34 @@ def _sring_kernel(
 def _sring_bulkidx_unified_kernel(
     kv_hbm_ref: Any,  # u32[num_tokens, 144]
     indices_hbm_ref: Any,  # i32[num_batches, 512]
-    owner_batches_hbm_ref: Any,  # i32[num_owners, padded_bpo]
-    owner_bsteps_hbm_ref: Any,  # i32[num_owners, padded_bpo]
-    owner_nbatch_hbm_ref: Any,  # i32[num_owners, 16]
+    b_live_steps_hbm_ref: Any,  # i32[num_batches]
     nope_out_hbm_ref: Any,  # u32[out_size, 128]
     rope_out_hbm_ref: Any,  # u32[out_size // 4, 128]
     *,
     core_axis_name: str,
     subcore_axis_name: str,
+    num_owners: int,
+    batches_per_owner: int,
     step_rows: int,
     steps_per_batch: int,
-    padded_bpo: int,
     ring_slots: int,
     **scratch: Any,
 ):
-    """Small-M unified 576B SparseCore gather with bulk live-quarter index prefetch.
+    """Small-M unified 576B SparseCore gather with on-SC live-quarter packing.
 
     For Decode shapes (`T <= 64`, `topk = 2048`, `batches_per_owner <= 8`), all
     live 512-row index quarters for a subcore fit in <= 16 KiB of subcore VMEM.
-    Preloading only the live quarters upfront eliminates dead-batch index DMAs,
-    dead-quarter loop iterations, and per-batch ring drains, while allowing a
-    deeper `ring_slots = 8` gather ring without `steps_per_batch > ring_slots`.
+    Each subcore packs its <= 8 quarters locally on SparseCore (zero TensorCore
+    `argsort`/`take_along_axis` overhead) and preloads only the live quarters
+    upfront, eliminating dead-batch index DMAs, dead-quarter loop iterations,
+    and per-batch ring drains while enabling `ring_slots = 8`.
     """
     kv_buf = scratch["kv_buf"]
     rope_out_buf = scratch["rope_out_buf"]
     idx_buf = scratch["idx_buf"]
+    bs_all_vmem = scratch["bs_all_vmem"]
     lb_vmem = scratch["lb_vmem"]
     bs_vmem = scratch["bs_vmem"]
-    nb_vmem = scratch["nb_vmem"]
     g_sem = scratch["g_sem"]
     np_sem = scratch["np_sem"]
     rp_sem = scratch["rp_sem"]
@@ -753,22 +753,15 @@ def _sring_bulkidx_unified_kernel(
     r_rows_step = step_rows // ROPE_PACKING
     batch_rows = steps_per_batch * step_rows
     log_spb = steps_per_batch.bit_length() - 1
+    num_batches = batches_per_owner * num_owners
 
-    c0 = pltpu.make_async_copy(owner_nbatch_hbm_ref.at[owner], nb_vmem, meta_sem.at[0])
-    c1 = pltpu.make_async_copy(
-        owner_batches_hbm_ref.at[owner],
-        lb_vmem.at[pl.ds(0, padded_bpo)],
-        meta_sem.at[1],
-    )
-    c2 = pltpu.make_async_copy(
-        owner_bsteps_hbm_ref.at[owner],
-        bs_vmem.at[pl.ds(0, padded_bpo)],
-        meta_sem.at[2],
+    c0 = pltpu.make_async_copy(
+        b_live_steps_hbm_ref,
+        bs_all_vmem.at[pl.ds(0, num_batches)],
+        meta_sem.at[0],
     )
     c0.start()
-    c1.start()
-    c2.start()
-    # Zero unused ROPE tail bands once upfront while tiny metadata DMAs arrive.
+    # Zero unused ROPE tail bands once upfront while the tiny metadata DMA arrives.
     z = jnp.zeros((16, UNIFIED_ROPE_WORDS), jnp.uint32)
     for h in range(2):
         for rr in range(r_rows_step // 16):
@@ -779,21 +772,34 @@ def _sring_bulkidx_unified_kernel(
                     pl.ds(band * UNIFIED_ROPE_WORDS, UNIFIED_ROPE_WORDS),
                 ] = z
     c0.wait()
-    c1.wait()
-    c2.wait()
-    n_live_batches = nb_vmem[pl.ds(0, NUM_LANES)][0]
 
-    def _start_idx(b, _):
-        lb = lb_vmem[pl.ds(b, NUM_LANES)][0]
-        pltpu.make_async_copy(
-            indices_hbm_ref.at[lb],
-            idx_buf.at[pl.ds(b * batch_rows, batch_rows)],
-            idx_sem.at[b],
-        ).start()
-        return 0
+    def _pack_and_start_idx(b, n_live):
+        lb = _rotate_owner(owner, b) + b * num_owners
+        steps = bs_all_vmem[pl.ds(lb, NUM_LANES)][0]
+        is_live_b = steps > 0
+
+        @pl.when(is_live_b)
+        def _():
+            lb_vmem[pl.ds(n_live * NUM_LANES, NUM_LANES)] = jnp.full(
+                (NUM_LANES,), lb, jnp.int32
+            )
+            bs_vmem[pl.ds(n_live * NUM_LANES, NUM_LANES)] = jnp.full(
+                (NUM_LANES,), steps, jnp.int32
+            )
+            pltpu.make_async_copy(
+                indices_hbm_ref.at[lb],
+                idx_buf.at[pl.ds(n_live * batch_rows, batch_rows)],
+                idx_sem.at[n_live],
+            ).start()
+
+        return n_live + is_live_b.astype(jnp.int32)
+
+    n_live_batches = lax.fori_loop(
+        0, batches_per_owner, _pack_and_start_idx, jnp.int32(0)
+    )
 
     def _wait_idx(b, _):
-        lb = lb_vmem[pl.ds(b, NUM_LANES)][0]
+        lb = lb_vmem[pl.ds(b * NUM_LANES, NUM_LANES)][0]
         pltpu.make_async_copy(
             indices_hbm_ref.at[lb],
             idx_buf.at[pl.ds(b * batch_rows, batch_rows)],
@@ -803,7 +809,6 @@ def _sring_bulkidx_unified_kernel(
 
     @pl.when(n_live_batches > 0)
     def _run():
-        lax.fori_loop(0, n_live_batches, _start_idx, 0)
         lax.fori_loop(0, n_live_batches, _wait_idx, 0)
         total_steps = n_live_batches * steps_per_batch
 
@@ -818,12 +823,12 @@ def _sring_bulkidx_unified_kernel(
 
         def gstep(j):
             b = batch_of(j)
-            lb = lb_vmem[pl.ds(b, NUM_LANES)][0]
+            lb = lb_vmem[pl.ds(b * NUM_LANES, NUM_LANES)][0]
             return lb * steps_per_batch + step_in_b(j)
 
         def is_live(j):
             b = batch_of(j)
-            return step_in_b(j) < bs_vmem[pl.ds(b, NUM_LANES)][0]
+            return step_in_b(j) < bs_vmem[pl.ds(b * NUM_LANES, NUM_LANES)][0]
 
         def gath_cp(j):
             s = slot(j)
@@ -1260,14 +1265,13 @@ def dsa_gather_native_sc(
         )
         if use_bulkidx_small:
             assert live_row_counts is not None
-            padded_bpo = ((batches_per_owner + NUM_LANES - 1) // NUM_LANES) * NUM_LANES
             small_ring_slots = 8
             bulk_vmem_bytes = 4 * (
                 small_ring_slots * step_rows * UNIFIED_TOKEN_WORDS
                 + 2 * r_rows_step * 128
                 + batches_per_owner * occurrences_per_batch
-                + 2 * (padded_bpo + NUM_LANES)
-                + NUM_LANES
+                + (num_batches + NUM_LANES)
+                + 2 * batches_per_owner * NUM_LANES
             )
             if vmem_budget is not None and bulk_vmem_bytes > vmem_budget:
                 small_ring_slots = ring_slots
@@ -1286,22 +1290,6 @@ def dsa_gather_native_sc(
                 eff_live_counts[:, None] - q_starts[None, :], 0, occurrences_per_batch
             )
             b_live_steps = ((rem + step_rows - 1) // step_rows).reshape(-1)
-            owner_idx = jnp.arange(num_owners, dtype=jnp.int32)[:, None]
-            b_idx = jnp.arange(batches_per_owner, dtype=jnp.int32)[None, :]
-            lb_table = _rotate_owner(owner_idx, b_idx) + b_idx * num_owners
-            bs_table = b_live_steps[lb_table]
-            is_live_b = bs_table > 0
-            order = jnp.argsort(~is_live_b, axis=1, stable=True)
-            packed_lb = jnp.take_along_axis(lb_table, order, axis=1)
-            packed_bs = jnp.take_along_axis(bs_table, order, axis=1)
-            if padded_bpo > batches_per_owner:
-                pad_cols = padded_bpo - batches_per_owner
-                packed_lb = jnp.pad(packed_lb, ((0, 0), (0, pad_cols)))
-                packed_bs = jnp.pad(packed_bs, ((0, 0), (0, pad_cols)))
-            nb_vec = jnp.broadcast_to(
-                jnp.sum(is_live_b, axis=1, dtype=jnp.int32)[:, None],
-                (num_owners, NUM_LANES),
-            )
             logger.info_once(
                 "dsa_gather_native_sc: small-M bulkidx sring gather "
                 "(unified, step_rows=%d, ring_slots=%d, bpo=%d).",
@@ -1317,22 +1305,23 @@ def dsa_gather_native_sc(
                 "idx_buf": pltpu.VMEM(
                     (batches_per_owner * occurrences_per_batch,), jnp.int32
                 ),
-                "lb_vmem": pltpu.VMEM((padded_bpo + NUM_LANES,), jnp.int32),
-                "bs_vmem": pltpu.VMEM((padded_bpo + NUM_LANES,), jnp.int32),
-                "nb_vmem": pltpu.VMEM((NUM_LANES,), jnp.int32),
+                "bs_all_vmem": pltpu.VMEM((num_batches + NUM_LANES,), jnp.int32),
+                "lb_vmem": pltpu.VMEM((batches_per_owner * NUM_LANES,), jnp.int32),
+                "bs_vmem": pltpu.VMEM((batches_per_owner * NUM_LANES,), jnp.int32),
                 "g_sem": pltpu.SemaphoreType.DMA((small_ring_slots,)),
                 "np_sem": pltpu.SemaphoreType.DMA((small_ring_slots,)),
                 "rp_sem": pltpu.SemaphoreType.DMA((2,)),
                 "idx_sem": pltpu.SemaphoreType.DMA((batches_per_owner,)),
-                "meta_sem": pltpu.SemaphoreType.DMA((3,)),
+                "meta_sem": pltpu.SemaphoreType.DMA((1,)),
             }
             small_body: Any = functools.partial(
                 _sring_bulkidx_unified_kernel,
                 core_axis_name=mesh.core_axis_name,
                 subcore_axis_name=mesh.subcore_axis_name,
+                num_owners=num_owners,
+                batches_per_owner=batches_per_owner,
                 step_rows=step_rows,
                 steps_per_batch=steps_per_batch,
-                padded_bpo=padded_bpo,
                 ring_slots=small_ring_slots,
             )
             small_name = (
@@ -1357,9 +1346,7 @@ def dsa_gather_native_sc(
             )(
                 nope_rows_view,
                 indices.reshape(num_batches, occurrences_per_batch),
-                packed_lb,
-                packed_bs,
-                nb_vec,
+                b_live_steps,
             )
         logger.info_once(
             "dsa_gather_native_sc: sring gather (%s, step_rows=%d, ring_slots=%d, "
