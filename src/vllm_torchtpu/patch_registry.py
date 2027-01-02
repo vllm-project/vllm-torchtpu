@@ -164,6 +164,14 @@ PATCHES = (
         "vllm_torchtpu.core.divergent_hybrid_hits:patch_divergent_hybrid_hits",
         _ENGINE,
     ),
+    # TODO(https://github.com/vllm-project/vllm/pull/77079): Remove this patch
+    # once the pinned vLLM runs due young-generation collections at wait
+    # boundaries in SpinCondition.wait and FutureWrapper.wait_briefly.
+    Patch(
+        "vllm_torchtpu.runner.gc_at_waits:patch_gc_at_waits",
+        _ENGINE,
+        vllm_config=True,
+    ),
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
     # Process setup and runner validation.
     Patch("vllm_torchtpu:_patch_multiproc_worker_global_rank_env", _ACTIVE),

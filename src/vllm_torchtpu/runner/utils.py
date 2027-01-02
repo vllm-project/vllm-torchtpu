@@ -34,6 +34,7 @@ from vllm_torchtpu.additional_config_flags import (
 )
 from vllm_torchtpu.additional_config_sections import (
     EMIT_PLACEMENT_KEY,
+    GC_AT_WAITS_KEY,
     MOE_ROUTING_COUNTS_DIR_KEY,
     NEWREQ_BLKARR_KEY,
     RAIDEN_RL_AUTO_H2D_KEY,
@@ -106,6 +107,7 @@ HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
         NEWREQ_BLKARR_KEY,
         PAW_CONNECTOR_WARMTH_KEY,
         STAGE3_PARK_SEND_REGISTRATION_KEY,
+        GC_AT_WAITS_KEY,
         TPU_CPU_PINNING_KEY,
         tpu_info.TPU_NUM_CHIPS_KEY,
         RAIDEN_RL_AUTO_H2D_KEY,

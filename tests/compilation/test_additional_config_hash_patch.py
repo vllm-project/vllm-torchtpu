@@ -36,6 +36,7 @@ from vllm_torchtpu.additional_config_flags import (
 )
 from vllm_torchtpu.additional_config_sections import (
     EMIT_PLACEMENT_KEY,
+    GC_AT_WAITS_KEY,
     MOE_PACKED_DISPATCH_KEY,
     MOE_ROUTING_COUNTS_DIR_KEY,
     NEWREQ_BLKARR_KEY,
@@ -248,6 +249,7 @@ def test_ignored_keys_match_the_keys_the_runner_reads(patched_compile_factors):
         DEFER_KV_CONNECTOR_INIT_KEY,
         EMIT_PLACEMENT_KEY,
         NEWREQ_BLKARR_KEY,
+        GC_AT_WAITS_KEY,
         PAW_CONNECTOR_WARMTH_KEY,
         STAGE3_PARK_SEND_REGISTRATION_KEY,
         cpu_pinning.KEY,
@@ -346,3 +348,8 @@ def test_rope_in_graph_key_reuses_compile_cache(patched_compile_factors):
             patched_compile_factors(_StubVllmConfig({rope_in_graph_flag.KEY: val}))
             == baseline
         )
+
+
+def test_gc_at_waits_setting_reuses_compile_cache(patched_compile_factors):
+    baseline = patched_compile_factors(_StubVllmConfig())
+    assert patched_compile_factors(_StubVllmConfig({GC_AT_WAITS_KEY: True})) == baseline
