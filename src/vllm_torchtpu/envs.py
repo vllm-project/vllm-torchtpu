@@ -114,6 +114,9 @@ if TYPE_CHECKING:
     TPU_MOE_EP_HIER_RS_FP8_STATIC_SCALE: float | None = None
     USE_MOE_FUSED_EP_KERNEL: bool = False
     TPU_USE_ROUTING_MOE: bool = False
+    TPU_MOE_SP_LOCAL_EXPERT_COUNTS: bool = False
+    TPU_RMOE_GMM_SMALL_ROW_BUCKETS: bool = False
+    TPU_ROUTING_MOE_EXPERT_SPLIT: int = 1
     MOE_FUSED_EP_KERNEL_IMPL: str | None = None
     MOE_FUSED_EP_ENABLE_W4A8: bool = False
     MOE_FUSED_EP_KERNEL_MIN_TOKENS: int = 1024
@@ -914,6 +917,25 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Run expert-parallel MoE layers with tokamax's routing_moe kernel
     # (layers/adapter/routing_moe.py). Exclusive with USE_MOE_FUSED_EP_KERNEL.
     "TPU_USE_ROUTING_MOE": env_bool("TPU_USE_ROUTING_MOE"),
+    # Opt-in per-rank MoE expert-group counts gathered alongside picks in SP
+    # remote-scatter routing_moe when rows*topk >= num_experts. Default False.
+    "TPU_MOE_SP_LOCAL_EXPERT_COUNTS": env_bool(
+        "TPU_MOE_SP_LOCAL_EXPERT_COUNTS", default=False
+    ),
+    # Opt-in routing_gmm small-row decode buckets (32/64 when
+    # rows_per_expert < 16, 64/128 when rows_per_expert < 64, floored at
+    # tile_m=16) and remote-scatter decode tile_k2=256 (tile_m < 128,
+    # intermediate_size >= 2048 or >= 1024 with TPU_ROUTING_MOE_EXPERT_SPLIT > 1,
+    # divisible by 256). Default False.
+    "TPU_RMOE_GMM_SMALL_ROW_BUCKETS": env_bool(
+        "TPU_RMOE_GMM_SMALL_ROW_BUCKETS", default=False
+    ),
+    # Under TPU_USE_ROUTING_MOE, serve each expert as this many slices of its
+    # intermediate width spread over neighbouring EP devices (1 keeps whole
+    # experts).
+    "TPU_ROUTING_MOE_EXPERT_SPLIT": env_nonnegative_int(
+        "TPU_ROUTING_MOE_EXPERT_SPLIT", default=1
+    ),
     # Explicit implementation selection also enables fused EP. When unset,
     # preserve the legacy enable flag and v2 behavior. Adaptive owns its
     # admission, automatically supports FP4 and never falls back to GMM.
