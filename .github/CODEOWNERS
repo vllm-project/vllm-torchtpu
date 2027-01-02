@@ -176,11 +176,17 @@
 /tests/kernels/test_dsv4_streamindex_topk*.py @gxd3 @patemotter @annyan09023 @gpolovets1 @jrplatin @pritha90 @m-liu @aaronndx
 
 # Kernels & Models: DeepSeek v4.1
+# TODO(fro11o): Remove the six legacy deepseek_v41 rules (kernels/experimental,
+# layers/adapter/custom_ops, and models/vllm under /src and /tests) once #4990
+# completes moving all files into /src/vllm_torchtpu/models/deepseek_v41/ and
+# /tests/models/deepseek_v41/.
 /src/vllm_torchtpu/kernels/experimental/deepseek_v41/ @yuyanpeng-google @fro11o @wenqini
 /src/vllm_torchtpu/layers/adapter/custom_ops/deepseek_v41/ @yuyanpeng-google @fro11o @wenqini
+/src/vllm_torchtpu/models/deepseek_v41/ @yuyanpeng-google @fro11o @wenqini
 /src/vllm_torchtpu/models/vllm/deepseek_v41/ @yuyanpeng-google @fro11o @wenqini
 /tests/kernels/experimental/deepseek_v41/ @yuyanpeng-google @fro11o @wenqini
 /tests/layers/adapter/custom_ops/deepseek_v41/ @yuyanpeng-google @fro11o @wenqini
+/tests/models/deepseek_v41/ @yuyanpeng-google @fro11o @wenqini
 /tests/models/vllm/deepseek_v41/ @yuyanpeng-google @fro11o @wenqini
 
 # Models: MiniMax M3
@@ -222,6 +228,10 @@
 # Models: Muse Spark
 /src/vllm_torchtpu/models/muse_spark/ @majunze2001 @Nanfang-Li @yiw-wang
 /tests/models/muse_spark/ @majunze2001 @Nanfang-Li @yiw-wang
+
+# Models: GLM Loop
+/src/vllm_torchtpu/models/glm_loop/ @CarmenDong @cjx0709 @qizzzh @Nanfang-Li
+/tests/models/glm_loop/ @CarmenDong @cjx0709 @qizzzh @Nanfang-Li
 
 # Megakernel (root package and shared test setup)
 /src/vllm_torchtpu/megakernel/ @caojx-google @annyan09023 @weinan1997 @hhb @brianseung-google @mshrihari3
