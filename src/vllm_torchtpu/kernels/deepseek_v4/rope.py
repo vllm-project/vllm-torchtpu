@@ -30,7 +30,7 @@ logger = init_logger(__name__)
 LANE = 128
 SUBLANE = 8
 
-DEFAULT_VMEM_LIMIT_BYTES = 100 * 1024 * 1024
+DEFAULT_VMEM_LIMIT_BYTES = 60 * 1024 * 1024
 
 
 def _lane_gather(operand: jax.Array, indices: jax.Array) -> jax.Array:
