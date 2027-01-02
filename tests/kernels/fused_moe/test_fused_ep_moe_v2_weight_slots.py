@@ -150,8 +150,9 @@ LADDER_ARGS = (TILE_M, ROWS_ALLOC, 8, 8)
 @pytest.mark.parametrize(
     "override,want",
     [
-        (None, tuple(range(128, 513, 128))),
-        ("0", tuple(range(128, 513, 128))),
+        (None, (128, 512)),
+        ("0", (128, 512)),
+        ("4", tuple(range(128, 513, 128))),
         ("2", (256, 512)),
         ("8", tuple(range(64, 513, 64))),
         ("1", (TILE_M,)),
@@ -163,7 +164,9 @@ LADDER_ARGS = (TILE_M, ROWS_ALLOC, 8, 8)
 def test_the_height_ladder_override(monkeypatch, override, want):
     """The override is a request the ladder still has to be able to honour.
 
-    Unset and zero leave the built-in count. One is the ladder off, by the same
+    Unset and zero leave the built-in ladder: for these small routed counts,
+    the lowest of HEIGHT_RUNGS equal rungs and the full height. One is the
+    ladder off, by the same
     path a count that cannot be built takes: a step that is not whole row
     blocks, or that does not divide the tile height into equal rungs, or a
     nonsense count. All of them fall back to the single full height rather than
@@ -409,6 +412,17 @@ def test_multi_tile_index_window_disables_input3_without_disabling_cache(monkeyp
 def test_input_scratch_refuses_invalid_geometry(options, message):
     with pytest.raises(ValueError, match=message):
         host.vmem_scratch_arrays(**TUNED, nbuf=2, **options)
+
+
+def test_default_keeps_every_rung_where_experts_fill_the_middle_ones(monkeypatch):
+    """Experts averaging more than the lowest rung's rows keep the equal
+    ladder: their tails land on the middle rungs."""
+    monkeypatch.delenv("MOE_FUSED_EP_V2_HEIGHT_RUNGS_OVERRIDE", raising=False)
+    rows_alloc = 8 * 8 * (TILE_M // 2)  # ~TILE_M / 2 routed rows per expert
+
+    assert kernel.tile_height_rungs(TILE_M, rows_alloc, 8, 8) == tuple(
+        range(128, 513, 128)
+    )
 
 
 @pytest.mark.parametrize(

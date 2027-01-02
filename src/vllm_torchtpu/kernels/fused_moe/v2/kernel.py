@@ -58,13 +58,17 @@ AXIS = "d"
 QCHUNK = 512
 # Output columns the four-bit FFN contracts at a time.
 FP4_OUTPUT_CHUNK = 256
-# How many tile heights the FFN body is emitted at, where it is emitted at
-# more than one. A tile runs the smallest rung that covers its live rows, so
-# an expert's short tail tile stops computing a full tile_m of rows nothing
-# will commit. Every rung is another copy of the body in the program text --
-# which is why this is a handful of heights and not one per ROWBLK -- and the
-# top rung is always tile_m, so a full tile is unchanged. Overridable per
-# process by MOE_FUSED_EP_V2_HEIGHT_RUNGS_OVERRIDE, read at BUILD time.
+# The equal tile-height steps the FFN body's ladder is cut into, where it is
+# emitted at more than one height. A tile runs the smallest rung that covers
+# its live rows, so an expert's short tail tile stops computing a full tile_m
+# of rows nothing will commit. Every rung is another copy of the body in the
+# program text -- which is why this is a handful of heights and not one per
+# ROWBLK -- and the top rung is always tile_m, so a full tile is unchanged.
+# MOE_FUSED_EP_V2_HEIGHT_RUNGS_OVERRIDE (read at BUILD time) asks for that
+# many equal heights. Without it, a build whose experts average at most the
+# lowest rung's rows emits only the lowest rung and tile_m: its tails rarely
+# reach the middle ones, and each rung costs program text (the DSv4.1
+# decode build stalled at its visit loop's exit with all four).
 HEIGHT_RUNGS = 4
 # How many tile heights a build gets whose slab is over the one-tile-per-
 # expert bound while its routed rows are not: the 1,024-token build, whose
@@ -210,10 +214,13 @@ def routed_rows_bound(tile_m, rows_alloc, g_local, ep):
 def tile_height_rungs(tile_m, rows_alloc, g_local, ep):
     """The ascending static tile heights a build emits, ending at tile_m.
 
-    Equally spaced so that a tail tile's rounding-up waste is bounded by one
-    step. A tile height must be a whole number of ROWBLK -- it is the unit
-    every commit offset is in -- so a tile_m that does not divide into whole
-    ROWBLK steps keeps the single full height it had.
+    HEIGHT_RUNGS equal steps, or an override count of them, bound a tail
+    tile's rounding-up waste by one step; without the override, a build whose
+    experts average at most one step of rows keeps only the lowest rung and
+    tile_m (see HEIGHT_RUNGS). A tile height must be a whole
+    number of ROWBLK -- it is the unit every commit offset is in -- so a
+    tile_m that does not divide into whole ROWBLK steps keeps the single full
+    height it had.
 
     Only a TAIL tile is short, so the rungs pay in proportion to the share of
     tiles that are tails, while their cost -- a copy of the FFN body in the
@@ -237,6 +244,9 @@ def tile_height_rungs(tile_m, rows_alloc, g_local, ep):
     step = tile_m // rungs
     if rungs < 2 or step % ROWBLK or step * rungs != tile_m:
         return (tile_m,)
+    mean_rows = routed_rows_bound(tile_m, rows_alloc, g_local, ep) // (ep * g_local)
+    if not envs.MOE_FUSED_EP_V2_HEIGHT_RUNGS_OVERRIDE and mean_rows <= step:
+        return (step, tile_m)
     return tuple(range(step, tile_m + 1, step))
 
 

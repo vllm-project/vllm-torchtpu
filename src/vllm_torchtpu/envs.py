@@ -1072,10 +1072,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "MOE_FUSED_EP_V2_RAGGED_DISPATCH": env_bool(
         "MOE_FUSED_EP_V2_RAGGED_DISPATCH", default=True
     ),
-    # How many copies of the FFN body fused EP MoE v2 emits, standing in for
-    # kernel.HEIGHT_RUNGS. A tile runs the shortest of them that covers its
-    # live rows, so one is the ladder off. Zero leaves the choice to the
-    # kernel.
+    # Fused EP MoE v2 emits the FFN body at this many equal tile heights. A
+    # tile runs the shortest of them that covers its live rows, so one is the
+    # ladder off. Zero leaves the kernel's default, which depends on the
+    # build (kernel.tile_height_rungs).
     "MOE_FUSED_EP_V2_HEIGHT_RUNGS_OVERRIDE": lambda: int(
         os.getenv("MOE_FUSED_EP_V2_HEIGHT_RUNGS_OVERRIDE", "0") or 0
     ),
