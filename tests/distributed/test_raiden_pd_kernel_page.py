@@ -29,6 +29,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import torch
 from vllm.config import CacheConfig
 from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 from vllm.v1.worker.utils import select_common_block_size
@@ -466,66 +467,76 @@ def test_malformed_setting_is_refused(section, match):
 
 _POOLED_HYBRID = "Qwen3_5MoeForConditionalGeneration"
 _SPLIT_HYBRID = "NemotronHForCausalLM"
+_DENSE = "OPTForCausalLM"
+
+
+def _set_model(
+    monkeypatch, config, *, hybrid, architecture, pool, block, max_model_len
+):
+    """Give ``config`` a model, an explicit unified KV pool choice
+    (``TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL``; None: unset, the architecture
+    decides), 256 sequences and ``block`` as its --block-size (None: unset)."""
+    if pool is None:
+        monkeypatch.delenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", raising=False)
+    else:
+        monkeypatch.setenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", pool)
+    config.model_config = SimpleNamespace(
+        is_hybrid=hybrid,
+        architecture=architecture,
+        architectures=[architecture],
+        max_model_len=max_model_len,
+        dtype=torch.bfloat16,
+    )
+    config.scheduler_config.max_num_seqs = 256
+    if block is not None:
+        config.cache_config.block_size = block
+        config.cache_config.user_specified_block_size = True
+    else:
+        assert not config.cache_config.user_specified_block_size
+        assert config.cache_config.block_size == CacheConfig.DEFAULT_BLOCK_SIZE
 
 
 @pytest.mark.parametrize(
     "hybrid,architecture,pool,block,max_model_len,refused",
     [
-        (False, "OPTForCausalLM", None, 128, 4096, True),
-        (False, "OPTForCausalLM", None, 256, 4096, False),
-        (False, "OPTForCausalLM", None, 512, 4096, False),
+        # A model that is not hybrid keeps its --block-size on the unified KV
+        # pool, raised at most to the minimum page.
+        (False, _DENSE, "1", 128, 4096, True),
+        (False, _DENSE, "1", 256, 4096, False),
+        (False, _DENSE, "1", 512, 4096, False),
         # Without --block-size vLLM prefers a block the backend supports.
-        (False, "OPTForCausalLM", None, None, 4096, False),
+        (False, _DENSE, "1", None, 4096, False),
         # The minimum page (512 tokens at 256 sequences) raises the block.
-        (False, "OPTForCausalLM", None, 128, 262144, False),
+        (False, _DENSE, "1", 128, 262144, False),
         # A hybrid block on the unified KV pool is rounded up to the page
-        # (the Qwen3.5 decode-leg block size tests in tests/models/qwen3_5).
+        # (the Qwen3.5 decode-leg block size tests in tests/models/qwen3_5),
+        # with --block-size or without it.
         (True, _POOLED_HYBRID, None, 128, 4096, False),
-        # A hybrid model on per-layer KV caches keeps its block: an
-        # architecture outside the pooled set, or a pooled one with the pool
-        # turned off.
-        (True, _SPLIT_HYBRID, None, 128, 4096, True),
-        (True, _POOLED_HYBRID, "0", 128, 4096, True),
-        (True, _SPLIT_HYBRID, None, 256, 4096, False),
-        (True, _POOLED_HYBRID, "0", 512, 4096, False),
-        # Without --block-size the platform neither rounds the block of a
-        # hybrid model on per-layer KV caches nor asks the backend for one:
-        # it keeps vLLM's default block, raised to the minimum page (128
-        # tokens at 65536, 256 at 131072).
-        (True, _SPLIT_HYBRID, None, None, 65536, True),
-        (True, _POOLED_HYBRID, "0", None, 65536, True),
-        (True, _SPLIT_HYBRID, None, None, 131072, False),
-        # On the unified pool it is rounded up to the page.
+        (True, _SPLIT_HYBRID, "1", 128, 4096, False),
         (True, _POOLED_HYBRID, None, None, 65536, False),
     ],
 )
 def test_a_page_that_does_not_divide_the_block_size_is_refused(
     monkeypatch, hybrid, architecture, pool, block, max_model_len, refused
 ):
-    """An engine keeps its --block-size, raised at most to the minimum page,
-    unless its model is a hybrid model on the unified KV pool, whose block
-    the platform rounds up to the page. A hybrid model on per-layer KV
-    caches run without --block-size keeps vLLM's default block the same way.
-    A page that does not divide a kept block would leave vLLM's kernel block
-    selection with no size ("No common block size" in each worker after
-    load_model()). The startup check refuses that page; every block it
-    admits is one the selection pages at the pinned page."""
+    """An engine on the unified KV pool keeps its --block-size, raised at
+    most to the minimum page, unless its model is hybrid, whose block the
+    platform rounds up to the page. A page that does not divide a kept block
+    would leave vLLM's kernel block selection with no size ("No common block
+    size" in each worker after load_model()). The startup check refuses that
+    page; every block it admits is one the selection pages at the pinned
+    page."""
     section = {"kernel_page_tokens": 256}
     with _engine(monkeypatch, kv_role="kv_consumer", section=section) as config:
-        if pool is None:
-            monkeypatch.delenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", raising=False)
-        else:
-            monkeypatch.setenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", pool)
-        config.model_config = SimpleNamespace(
-            is_hybrid=hybrid, architecture=architecture, max_model_len=max_model_len
+        _set_model(
+            monkeypatch,
+            config,
+            hybrid=hybrid,
+            architecture=architecture,
+            pool=pool,
+            block=block,
+            max_model_len=max_model_len,
         )
-        config.scheduler_config.max_num_seqs = 256
-        if block is not None:
-            config.cache_config.block_size = block
-            config.cache_config.user_specified_block_size = True
-        else:
-            assert not config.cache_config.user_specified_block_size
-            assert config.cache_config.block_size == CacheConfig.DEFAULT_BLOCK_SIZE
         layout = config.cache_config.get_resolved_kv_cache_layout()
         min_page = attention.get_tpu_min_page_size(config)
         if hybrid or block is not None:
@@ -534,6 +545,8 @@ def test_a_page_that_does_not_divide_the_block_size_is_refused(
             final = max(config.cache_config.block_size, min_page)
         else:
             final = BATCHED.get_preferred_block_size(BATCHED.get_page_size(config))
+        logger = Mock()
+        monkeypatch.setattr(attention, "logger", logger)
         if refused:
             match = rf"=256 does not divide this engine's KV cache block of {final} "
             with pytest.raises(ValueError, match=match):
@@ -542,9 +555,116 @@ def test_a_page_that_does_not_divide_the_block_size_is_refused(
                 select_common_block_size(final, [BATCHED])
             return
         attention.check_kv_transfer_page(config, layout, BATCHED)
-        if hybrid and pool is None and architecture == _POOLED_HYBRID:
+        logger.warning_once.assert_not_called()
+        assert BATCHED.get_supported_kernel_block_sizes() == [256]
+        if hybrid:
             return
         assert select_common_block_size(final, [BATCHED]) == 256
+
+
+PER_LAYER = "the engine runs per-layer KV caches"
+
+
+@pytest.mark.parametrize(
+    "hybrid,architecture,pool,block,max_model_len",
+    [
+        # A model that is not hybrid runs per-layer KV caches unless the pool
+        # is turned on; a block the page divides and one it does not.
+        (False, _DENSE, None, 256, 4096),
+        (False, _DENSE, None, 128, 4096),
+        (False, _DENSE, "0", 512, 4096),
+        # A hybrid model outside the pooled architectures, or a pooled one
+        # with the pool turned off, with --block-size or without it.
+        (True, _SPLIT_HYBRID, None, 128, 4096),
+        (True, _POOLED_HYBRID, "0", 256, 4096),
+        (True, _SPLIT_HYBRID, None, None, 65536),
+        (True, _POOLED_HYBRID, "0", None, 65536),
+    ],
+)
+def test_a_page_on_per_layer_kv_caches_is_logged_and_not_applied(
+    monkeypatch, hybrid, architecture, pool, block, max_model_len
+):
+    """Only the unified KV pool splits a block into kernel pages
+    (prepare_kernel_block_sizes); the runner allocates per-layer KV caches,
+    and the attention kernel runs them, in pages of one block. So an engine
+    on per-layer KV caches logs the setting as ignored at startup, whatever
+    its block, and keeps vLLM's page list, which a connector resolving the
+    page reads too."""
+    section = {"kernel_page_tokens": 128}
+    with _engine(monkeypatch, kv_role="kv_consumer", section=section) as config:
+        _set_model(
+            monkeypatch,
+            config,
+            hybrid=hybrid,
+            architecture=architecture,
+            pool=pool,
+            block=block,
+            max_model_len=max_model_len,
+        )
+        logger = Mock()
+        monkeypatch.setattr(attention, "logger", logger)
+        layout = config.cache_config.get_resolved_kv_cache_layout()
+        attention.check_kv_transfer_page(config, layout, BATCHED)
+        (call,) = logger.warning_once.call_args_list
+        assert call.args[2] == 128 and call.args[3].startswith(PER_LAYER)
+        assert attention.kv_transfer_kernel_page(config) is None
+        assert BATCHED.get_supported_kernel_block_sizes() == [128, 256]
+
+
+@pytest.mark.parametrize("pool,kernel_page", [(None, 256), ("1", 128)])
+def test_the_offloading_store_pages_a_dense_cache_as_the_runner_does(
+    monkeypatch, pool, kernel_page
+):
+    """A dense engine with --block-size 256, the seq-along-lane layout, the
+    Raiden offloading connector and a pinned page of 128. On per-layer KV
+    caches the runner allocates the attention cache in 256-token pages (one
+    page per block), so the offloading store must view each block as one
+    256-token page: as two 128-token pages its view would cut the page's
+    leading axes, not its tokens, which lie on the last axis. On the unified
+    KV pool (turned on here) the runner splits each block into the pinned
+    128-token pages, and the store views it so."""
+    from unittest.mock import patch
+
+    from vllm.config import KVTransferConfig
+    from vllm.v1.kv_cache_interface import FullAttentionSpec
+
+    from vllm_torchtpu.offload import raiden_store
+
+    section = {"kernel_page_tokens": 128}
+    with _engine(monkeypatch, kv_role="kv_both", section=section) as config:
+        config.kv_transfer_config = KVTransferConfig(
+            kv_connector=OFFLOAD, kv_role="kv_both"
+        )
+        _set_model(
+            monkeypatch,
+            config,
+            hybrid=False,
+            architecture=_DENSE,
+            pool=pool,
+            block=256,
+            max_model_len=4096,
+        )
+        spec = FullAttentionSpec(
+            block_size=256, num_kv_heads=2, head_size=128, dtype=torch.bfloat16
+        )
+        with patch(
+            "vllm_torchtpu.platforms.tpu_platform.TpuPlatform."
+            "_find_dense_attention_backend",
+            return_value=BATCHED,
+        ):
+            block, page_shape = raiden_store._attention_backend_page(
+                config,
+                spec,
+                selector_head_size=128,
+                use_mla=False,
+                has_sliding_window=False,
+            )
+        assert block == kernel_page
+        runner_page = BATCHED.get_kv_cache_shape(
+            1, kernel_page, 2, 128, torch.bfloat16
+        )[1:]
+        assert page_shape == tuple(runner_page)
+        assert page_shape[-1] == kernel_page
 
 
 @pytest.mark.parametrize("pcp", [1, 2])
@@ -568,7 +688,9 @@ def test_the_page_list_and_the_setting_share_the_seq_along_lane_condition(layout
     else:
         assert pages == [128, 256]
     transfer = SimpleNamespace(
-        kv_transfer_config=Mock(), cache_config=SimpleNamespace(kv_offloading_size=None)
+        kv_transfer_config=Mock(),
+        cache_config=SimpleNamespace(kv_offloading_size=None),
+        model_config=None,
     )
     reason = attention._kv_transfer_page_unused_reason(transfer, layout)
     assert (reason is None) is seq_along_lane
@@ -613,7 +735,9 @@ def test_a_layout_without_a_kernel_page_layout_fails_closed(layout):
     with pytest.raises(KeyError):
         attention._batched_rpa_kernel_pages(layout, 2)
     transfer = SimpleNamespace(
-        kv_transfer_config=Mock(), cache_config=SimpleNamespace(kv_offloading_size=None)
+        kv_transfer_config=Mock(),
+        cache_config=SimpleNamespace(kv_offloading_size=None),
+        model_config=None,
     )
     with pytest.raises(KeyError):
         attention._kv_transfer_page_unused_reason(transfer, layout)
