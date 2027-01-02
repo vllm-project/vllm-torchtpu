@@ -71,6 +71,12 @@ from vllm_torchtpu.kernels.index_selection.fp8.dense_logits import (
 # when `score_width > 16384`).
 _PREFILL_QUERY_CHUNK = 256
 _PREFILL_MAX_CHUNKS = 16
+# Scorer query tiles of a prefill step's first chunk and of the later ones
+# (see glm53_dsa_indexer_select).
+_PREFILL_QUERY_TILE = 16
+_PREFILL_LATER_QUERY_TILE = 32
+# Rows per block a prefill step deals round-robin to the TP shards.
+_PREFILL_DEAL_ROWS = 8
 # Rows up to which a [rows, rows] compare finds query-group starts faster than a sort.
 _COMPARE_ALL_ROWS = 1024
 
@@ -366,25 +372,31 @@ def glm53_dsa_indexer_select(
     if sharded:
         assert row_index is not None, "a row-sharded select needs its row_index"
         shard = row_index[0].astype(jnp.int32)
-    # Prefill rows score in query tiles of up to 8; paged_mqa_query_tile
-    # picks the chip's tile (on tpu7x 8 queries x 32 heads fill 256 columns).
-    # A step that can be all one-row requests (a decode bucket) keeps one query
-    # per tile: a lone row in a tile of 8 costs ~1.3x a tile of its own, while
-    # prefill rows need tiles of 8 (one-query tiles measured 4x slower on two
-    # 128-row requests). Measured up to 256 rows; larger steps keep tiles of 8.
+    # A step that can be all one-row requests (a decode bucket) scores one
+    # query per tile: a lone row in a tile of 8 costs ~1.3x a tile of its own,
+    # while prefill rows need larger tiles (one-query tiles measured 4x slower
+    # on two 128-row requests). Measured up to 256 rows. Larger steps score in
+    # tiles of _PREFILL_QUERY_TILE, and their chunks after the first, which
+    # the one-row requests a step leads with never reach, in tiles of
+    # _PREFILL_LATER_QUERY_TILE: the scorer's cost per tile is mostly fixed,
+    # but a one-row request still costs a whole tile.
     decode_bucket = tokens <= max(64, min(num_seqs_cap, 256))
-    scorer_query_size = spec.query_size if decode_bucket else max(spec.query_size, 8)
-    # Prefill steps deal the rows to the shards in blocks of one query tile,
+    scorer_query_size = (
+        spec.query_size if decode_bucket else max(spec.query_size, _PREFILL_QUERY_TILE)
+    )
+    # Prefill steps deal the rows to the shards in blocks of _PREFILL_DEAL_ROWS,
     # round-robin (shard s holds blocks s, s + row_shards, ...), so the one-row
-    # requests a step leads with (decode rows) spread over the shards. Decode
+    # requests a step leads with (decode rows) spread over the shards (a block
+    # of a larger query tile would put twice as many on each of half as many
+    # shards: the first chunk's scorer measured 64.8 vs ~52 us). Decode
     # buckets keep one contiguous block per shard, as does a consumer of only
     # this device's rows: a dealt block's bookkeeping depends on the row index,
     # a per-layer input, so XLA repeats it in every layer (measured slower at
     # c4 than the ~1 us of balance it buys there).
     block = local
     dealt = sharded and not keep_local_rows and not decode_bucket
-    if dealt and local % scorer_query_size == 0:
-        block = scorer_query_size
+    if dealt and local % _PREFILL_DEAL_ROWS == 0:
+        block = _PREFILL_DEAL_ROWS
     row_start = shard * local
 
     def local_rows(x: jax.Array) -> jax.Array:
@@ -495,6 +507,9 @@ def glm53_dsa_indexer_select(
         chunk = -(-chunk // 16) * 16
 
         def chunk_scores(q8: jax.Array, start: int, count: int) -> jax.Array:
+            query_size = scorer_query_size
+            if not decode_bucket and start > 0:
+                query_size = max(query_size, _PREFILL_LATER_QUERY_TILE)
             return fp8_paged_mqa_logits(
                 q8,
                 banks,
@@ -504,7 +519,7 @@ def glm53_dsa_indexer_select(
                 query_start_loc=scorer_offsets,
                 max_model_len=score_width,
                 q_scale=ones,
-                query_size=scorer_query_size,
+                query_size=query_size,
                 cache_layout=ik_layout,
                 query_start=first_row + start,
                 query_count=count,

@@ -508,9 +508,10 @@ def test_row_sharded_select_matches_unsharded(shards):
     "shards, query_size, tokens, block, end",
     # A decode bucket: contiguous shards, the second starting inside a
     # request's query tile (query size 4, a request of rows [3, end)). Prefill
-    # sized steps: rows dealt to the shards in 8-row query tiles; the last
-    # scored in two chunks per shard, its long request holding several of a
-    # shard's blocks (one scorer group across them).
+    # sized steps: rows dealt to the shards in 8-row blocks, scored in 16-row
+    # query tiles; the last scored in two chunks per shard (the second in
+    # 32-row tiles), its long request holding several of a shard's blocks (one
+    # scorer group across them).
     ((16, 4, 32, 2, 25), (8, 1, 128, 8, 25), (8, 1, 512, 8, 203)),
 )
 def test_row_shard_pallas_scorer_matches_unsharded(

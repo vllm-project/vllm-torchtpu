@@ -59,7 +59,17 @@ def paged_mqa_key_tile(width: int, page_size: int, cap: int) -> int:
     return max(min(cap, PACKED_FP8_DENSE_MIN_KEY_TILE), tile)
 
 
-def paged_mqa_query_tile(query_size: int, heads: int) -> int:
-    """Bound queries by the MXU footprint and head-reduction sublanes."""
+# Most queries per tile of the FP32 head reduction, which sums each query's
+# heads on its own rather than packing the tile's heads into sublanes.
+PAGED_MQA_FP32_MAX_QUERY_TILE = 32
+
+
+def paged_mqa_query_tile(
+    query_size: int, heads: int, fp32_head_reduce: bool = False
+) -> int:
+    """Bound queries by the MXU footprint and head-reduction sublanes (the
+    packed BF16 head reduction), or by `PAGED_MQA_FP32_MAX_QUERY_TILE`."""
+    if fp32_head_reduce:
+        return min(query_size, PAGED_MQA_FP32_MAX_QUERY_TILE)
     info = pltpu.get_tpu_info()
     return min(query_size, info.num_sublanes, max(1, info.mxu_column_size // heads))

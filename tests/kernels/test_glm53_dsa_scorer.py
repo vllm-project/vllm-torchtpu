@@ -258,7 +258,7 @@ def test_end_to_end_short_sequence_selects_every_token():
     )
 
 
-@pytest.mark.parametrize("query_size", [4, 8])
+@pytest.mark.parametrize("query_size", [4, 8, 16, 32])
 @pytest.mark.parametrize("bank_dtype", [jnp.int32, jnp.uint32])
 def test_dense_logits_fp32_head_reduce_interpret(monkeypatch, bank_dtype, query_size):
     """The packed FP8 MQA kernel's FP32 path in Pallas interpret mode on CPU.

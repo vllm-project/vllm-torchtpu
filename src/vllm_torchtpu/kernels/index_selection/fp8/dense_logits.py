@@ -204,10 +204,12 @@ def _kernel(
         limit = reduce(jnp.maximum, group_row_lengths(query), jnp.int32(0))
         return pl.cdiv(jnp.minimum(limit, out.shape[1]), key_tile)
 
-    owners = _head_order(
-        jnp.repeat(jnp.arange(q_tile), heads)[:, None], q_tile, sublanes
-    )[:, 0]
-    selector = (jnp.arange(q_tile)[:, None] == owners[None, :]).astype(jnp.bfloat16)
+    if not fp32_head_reduce:
+        # The packed BF16 head reduction's query of each head-ordered row.
+        owners = _head_order(
+            jnp.repeat(jnp.arange(q_tile), heads)[:, None], q_tile, sublanes
+        )[:, 0]
+        selector = (jnp.arange(q_tile)[:, None] == owners[None, :]).astype(jnp.bfloat16)
 
     def query_block(state):
         query, following, lookahead, tile_counts, step, tile_base, ready = state
@@ -755,7 +757,7 @@ def fp8_paged_mqa_logits(
             "Fused publication requires a positive block size "
             "dividing the packed record width"
         )
-    tile = paged_mqa_query_tile(query_size, heads)
+    tile = paged_mqa_query_tile(query_size, heads, fp32_head_reduce)
     config = PACKED_FP8_MQA_CONFIG
     config = replace(
         config,
