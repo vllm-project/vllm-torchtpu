@@ -21,6 +21,7 @@ import itertools
 
 import pytest
 
+from tests.megakernel.advisor_test_helpers import scope_by_name
 from vllm_torchtpu.megakernel import advisor
 from vllm_torchtpu.megakernel.advisor import constants
 from vllm_torchtpu.megakernel.core import errors
@@ -63,13 +64,6 @@ KIMI_MIXED_CHUNK = 256
 MAX_SHOWN_VIOLATIONS = 5
 
 
-def _scope_by_name(
-    report: advisor.AdvisorReport, name: advisor.FusionScope
-) -> advisor.ScopeEstimate:
-    """Return the `ScopeEstimate` entry matching `name` from `report`."""
-    return next(scope_est for scope_est in report.scopes if scope_est.scope == name)
-
-
 @pytest.mark.parametrize(
     ("phase", "batch", "spec_tokens"),
     [
@@ -101,8 +95,8 @@ def test_qwen35_default_decode_and_verify_recommend_whole_step_within_core_limit
         ep=TP_EP_8,
     )
     report = advisor.advise(profile, workload, "tpu7x")
-    whole_step = _scope_by_name(report, "whole_step")
-    per_op = _scope_by_name(report, "per_op")
+    whole_step = scope_by_name(report, "whole_step")
+    per_op = scope_by_name(report, "per_op")
     assert report.recommended_scope == "whole_step"
     assert report.core_support == "within_core_limits"
     assert report.core_ready is True
@@ -129,8 +123,8 @@ def test_qwen35_fp32_state_keeps_physics_winner_and_flags_core_blocker() -> None
         ep=TP_EP_8,
     )
     report = advisor.advise(profile, workload, "tpu7x")
-    whole_step = _scope_by_name(report, "whole_step")
-    per_op = _scope_by_name(report, "per_op")
+    whole_step = scope_by_name(report, "whole_step")
+    per_op = scope_by_name(report, "per_op")
     assert report.recommended_scope == "whole_step"
     assert report.core_support == "outside_core_limits"
     assert report.core_ready is False
@@ -168,8 +162,8 @@ def test_kimi_k3_and_glm52_physics_winner_separated_from_core_readiness(
         ep=ep,
     )
     report = advisor.advise(model_slug, workload, "tpu7x")
-    whole_step = _scope_by_name(report, "whole_step")
-    per_op = _scope_by_name(report, "per_op")
+    whole_step = scope_by_name(report, "whole_step")
+    per_op = scope_by_name(report, "per_op")
     assert report.hbm_fits is True, model_slug
     assert report.recommended_scope == "whole_step", model_slug
     assert report.core_support == "outside_core_limits", model_slug
@@ -263,14 +257,7 @@ def _build_grid_workloads(
                     phase="prefill",
                     batch=layout.dp,
                     isl=isl,
-                    tp=layout.tp,
-                    ep=layout.ep,
-                    dp=layout.dp,
-                    pp=layout.pp,
-                    dcp=layout.dcp,
-                    pcp=layout.pcp,
-                    layer_groups=layout.layer_groups,
-                )
+                ).with_layout(layout)
                 cells.append((layout_name, _apply_moe_setting(workload, moe_setting)))
             continue
         spec_tokens = layout.spec_tokens or VERIFY_SPEC_TOKENS
@@ -290,14 +277,7 @@ def _build_grid_workloads(
                         batch=batch,
                         context=ctx,
                         spec_tokens=cell_spec_tokens,
-                        tp=layout.tp,
-                        ep=layout.ep,
-                        dp=layout.dp,
-                        pp=layout.pp,
-                        dcp=layout.dcp,
-                        pcp=layout.pcp,
-                        layer_groups=layout.layer_groups,
-                    )
+                    ).with_layout(layout)
                     cells.append(
                         (layout_name, _apply_moe_setting(workload, moe_setting))
                     )
@@ -311,7 +291,7 @@ def _check_scope_envelope_invariants(
     violations: list[str],
 ) -> None:
     """Append scope feasibility and bound-ordering violations for one report."""
-    rec = _scope_by_name(report, report.recommended_scope)
+    rec = scope_by_name(report, report.recommended_scope)
     if not rec.feasible:
         violations.append(f"{tag} | rec_feasible | rec={rec.scope}")
     for scope_est in report.scopes:
@@ -338,8 +318,8 @@ def _check_verdict_and_core_invariants(
     violations: list[str],
 ) -> None:
     """Append verdict, estimate-guard, core-readiness, and HBM OOM violations."""
-    rec = _scope_by_name(report, report.recommended_scope)
-    per_op = _scope_by_name(report, "per_op")
+    rec = scope_by_name(report, report.recommended_scope)
+    per_op = scope_by_name(report, "per_op")
     fused = report.recommended_scope != "per_op"
     per_op_step_metric = report.metrics.get("per_op_step_us")
     measured_per_op_us = (
@@ -426,8 +406,8 @@ def _check_measured_decode_variants(
     violations: list[str],
 ) -> int:
     """Evaluate a decode cell at midpoint and modeled per_op measured baselines."""
-    base_rec = _scope_by_name(base_report, base_report.recommended_scope)
-    base_per_op = _scope_by_name(base_report, "per_op")
+    base_rec = scope_by_name(base_report, base_report.recommended_scope)
+    base_per_op = scope_by_name(base_report, "per_op")
     midpoint_us = (base_rec.step_bound_us + base_rec.step_achievable_us) / HALF_DIVISOR
     ran = 0
     for label, step_us in (
@@ -551,8 +531,8 @@ def test_unpinned_moe_mode_picks_best_admissible_mode() -> None:
     assert unpinned_report.recommended_scope == "whole_step"
     assert unpinned_report.recommended_moe_mode == "grouped_on_chip"
     assert (
-        _scope_by_name(unpinned_report, "whole_step").step_achievable_us
-        <= _scope_by_name(unpinned_report, "per_op").step_achievable_us
+        scope_by_name(unpinned_report, "whole_step").step_achievable_us
+        <= scope_by_name(unpinned_report, "per_op").step_achievable_us
     )
     assert unpinned_report.build_megakernel is True
 
@@ -564,12 +544,12 @@ def test_unpinned_moe_mode_picks_best_admissible_mode() -> None:
         "tpu7x",
     )
     assert masked_report.recommended_scope == "per_op"
-    assert _scope_by_name(masked_report, "whole_step").moe_flop_factor == pytest.approx(
+    assert scope_by_name(masked_report, "whole_step").moe_flop_factor == pytest.approx(
         51.882, abs=1e-3
     )
     assert (
-        _scope_by_name(masked_report, "whole_step").step_achievable_us
-        > _scope_by_name(masked_report, "per_op").step_achievable_us
+        scope_by_name(masked_report, "whole_step").step_achievable_us
+        > scope_by_name(masked_report, "per_op").step_achievable_us
     )
     assert masked_report.build_megakernel is False
 
@@ -617,21 +597,21 @@ def test_unpinned_moe_mode_picks_best_admissible_mode() -> None:
         ),
         "tpu7x",
     )
-    cross_per_op = _scope_by_name(cross_slice_report, "per_op")
+    cross_per_op = scope_by_name(cross_slice_report, "per_op")
     assert cross_slice_report.recommended_scope == "single_layer"
     assert (
-        _scope_by_name(cross_slice_report, "single_layer").step_achievable_us
+        scope_by_name(cross_slice_report, "single_layer").step_achievable_us
         <= cross_per_op.step_achievable_us
     )
     assert (
-        _scope_by_name(cross_slice_report, "whole_step").step_achievable_us
+        scope_by_name(cross_slice_report, "whole_step").step_achievable_us
         > cross_per_op.step_achievable_us
     )
     assert cross_slice_report.build_megakernel is False
     assert cross_slice_report.recommended_moe_mode == "grouped_on_chip"
     assert (
-        _scope_by_name(cross_slice_report, "whole_step").moe_flop_factor
-        > _scope_by_name(cross_slice_report, "single_layer").moe_flop_factor
+        scope_by_name(cross_slice_report, "whole_step").moe_flop_factor
+        > scope_by_name(cross_slice_report, "single_layer").moe_flop_factor
     )
 
     grouped_report = advisor.advise(
@@ -658,7 +638,7 @@ def test_exact_floor_tie_breaks_on_estimate() -> None:
         pp=prefill_layout.pp,
     )
     report = advisor.advise("qwen3.5-397b", workload, "tpu7x")
-    per_op = _scope_by_name(report, "per_op")
+    per_op = scope_by_name(report, "per_op")
     feasible_scopes = [scope_est for scope_est in report.scopes if scope_est.feasible]
     assert feasible_scopes
     assert all(
@@ -679,10 +659,10 @@ def test_measured_per_op_step_gates_fused_recommendation() -> None:
         ep=SAT_EP,
     )
     unmeasured_report = advisor.advise("qwen3.5-397b", base_workload, "tpu7x")
-    unmeasured_rec = _scope_by_name(
+    unmeasured_rec = scope_by_name(
         unmeasured_report, unmeasured_report.recommended_scope
     )
-    modeled_per_op = _scope_by_name(unmeasured_report, "per_op")
+    modeled_per_op = scope_by_name(unmeasured_report, "per_op")
     midpoint_us = (
         unmeasured_rec.step_bound_us + unmeasured_rec.step_achievable_us
     ) / HALF_DIVISOR
@@ -694,7 +674,7 @@ def test_measured_per_op_step_gates_fused_recommendation() -> None:
     )
     assert fast_report.metrics["per_op_step_us"]["tag"] == "MEASURED"
     measured_fast_us = float(fast_report.metrics["per_op_step_us"]["value"])
-    fast_rec = _scope_by_name(fast_report, fast_report.recommended_scope)
+    fast_rec = scope_by_name(fast_report, fast_report.recommended_scope)
     if fast_report.recommended_scope != "per_op":
         assert fast_rec.step_achievable_us <= measured_fast_us
     assert not fast_report.build_megakernel or (
@@ -748,9 +728,9 @@ def test_rank_key_breaks_floor_upper_ops_tie_on_estimate() -> None:
         efficiency=eff,
     )
     report = advisor.advise("glm-5.2", workload, "tpu7x")
-    per_op = _scope_by_name(report, "per_op")
-    single_layer = _scope_by_name(report, "single_layer")
-    layer_group = _scope_by_name(report, "layer_group")
+    per_op = scope_by_name(report, "per_op")
+    single_layer = scope_by_name(report, "single_layer")
+    layer_group = scope_by_name(report, "layer_group")
     assert single_layer.feasible
     assert layer_group.feasible
     assert (

@@ -31,6 +31,7 @@ from .constants import (
     COLLECTIVE_PATH_XLA,
     CORE_LIMITS,
     DCP_COLLECTIVES_PER_ATTN_LAYER,
+    DCP_ELIGIBLE_PHASES,
     DECODER_COVERAGE_STATEMENT,
     DEFAULT_CHIP,
     FUSED_ELIGIBLE_PHASES,
@@ -91,11 +92,13 @@ from .specs import (
     resolve_scoped_measurements,
 )
 from .vmem import (
+    CoreLegalityContext,
     can_group_moe_in_scope,
     effective_dcp,
     effective_moe_mode_for_scope,
     effective_pcp,
     effective_tp,
+    evaluate_core_legality,
     exceeds_default_buckets,
     format_effective_layout_label,
     max_ici_slice_cores,
@@ -698,14 +701,20 @@ def _select_scopes(
     hbm_used_bytes = scope_context.hbm_used
     hbm_fits = hbm_used_bytes <= chip_spec.hbm_capacity_bytes
     hbm_pool_overflow = is_hbm_pool_overflow(
-        hbm_used_bytes, chip_spec.hbm_capacity_bytes, workload.hbm_utilization_cap
+        hbm_used_bytes,
+        chip_spec.hbm_capacity_bytes,
+        workload.hbm_utilization_cap,
     )
     divisibility_reasons = tuple(
         mesh_divisibility_reasons(inputs.profile, workload, chip_spec)
     )
     mesh_ok = hbm_fits and not divisibility_reasons
     per_op_estimate = estimates[0]
-    gap = inputs.eval_workload.op_overhead_us
+    gap = (
+        0.0
+        if inputs.eval_workload.op_overhead_us is None
+        else inputs.eval_workload.op_overhead_us
+    )
     views = {
         e.scope: (
             _ScopeTotalsView.from_totals(pp_totals[e.scope], gap)
@@ -872,7 +881,11 @@ def _resolve_per_op_baseline(
         inputs.measurements_data,
         inputs.estimates[0],
     )
-    gap_floor = inputs.eval_workload.op_overhead_us
+    gap_floor = (
+        0.0
+        if inputs.eval_workload.op_overhead_us is None
+        else inputs.eval_workload.op_overhead_us
+    )
     base_per_op_us = (
         per_op_estimate.step_bound_us
         - per_op_estimate.ops_per_step * gap_floor
@@ -928,12 +941,15 @@ def _resolve_per_op_baseline(
             if raw_step is not None:
                 raw_e2e_us = raw_step * scale if per_stage else raw_step
                 e2e_us = round(raw_e2e_us, ROUND_US_DECIMALS)
+                tag: ProvenanceTag = (
+                    "DERIVED" if (per_stage and scale > 1.0) else "MEASURED"
+                )
                 return _ResolvedPerOpBaseline(
                     base_per_op_us,
                     raw_step if per_stage else raw_step / max(1.0, scale),
                     raw_e2e_us,
                     (e2e_us,) * 3,
-                    "MEASURED",
+                    tag,
                     source,
                     is_per_stage_trace=per_stage,
                 )
@@ -1209,7 +1225,11 @@ def _compute_gains_and_throughput(
 ) -> _GainSummary:
     """Compute zero-hop device gains, boundary savings, and chip throughput."""
     per_op_estimate, fastest = inputs.estimates[0], selection.fastest
-    gap_floor = inputs.eval_workload.op_overhead_us
+    gap_floor = (
+        0.0
+        if inputs.eval_workload.op_overhead_us is None
+        else inputs.eval_workload.op_overhead_us
+    )
     base_po = per_op_baseline.base_per_op_us
     raw_diff_us = base_po - (
         fastest.step_bound_us - fastest.ops_per_step * gap_floor - fastest.host_head_us
@@ -1363,7 +1383,11 @@ def _build_e2e_provenance_terms(
         gains.pp_totals,
     )
     lat_mult, _ = _pp_e2e_factors(workload)
-    gap_floor = inputs.eval_workload.op_overhead_us
+    gap_floor = (
+        0.0
+        if inputs.eval_workload.op_overhead_us is None
+        else inputs.eval_workload.op_overhead_us
+    )
     is_scaled = pp_totals is not None or lat_mult > 1
     if pp_totals is not None:
         per_op_view = _ScopeTotalsView.from_totals(pp_totals["per_op"], gap_floor)
@@ -1698,7 +1722,7 @@ def _scope_sync_boundaries(
             scope_context.local_attn_layers > 0
             and dcp_ranks > 1
             and (dcp_ranks & (dcp_ranks - 1)) == 0
-            and workload.phase in FUSED_ELIGIBLE_PHASES
+            and workload.phase in DCP_ELIGIBLE_PHASES
         )
     )
     if not has_any_collectives:
@@ -1748,7 +1772,7 @@ def _collective_hop_counts(
         scope_context.local_attn_layers > 0
         and dcp_ranks > 1
         and (dcp_ranks & (dcp_ranks - 1)) == 0
-        and workload.phase in FUSED_ELIGIBLE_PHASES
+        and workload.phase in DCP_ELIGIBLE_PHASES
     ):
         dcp_total_hops = (
             scope_context.local_attn_layers
@@ -2063,12 +2087,21 @@ def _resolve_flags(inputs: _EvalInputs, selection: _ScopeSelection) -> tuple[str
         estimate.scope == "whole_step" and estimate.feasible
         for estimate in inputs.estimates
     )
+    default_fit_mib = max(
+        0, inputs.chip_spec.vmem_usable_bytes - inputs.chip_spec.vmem_fit_headroom_bytes
+    ) / (1 << MIB_BIT_SHIFT)
+    effective_fit_mib = scope_context.vmem_budget / (1 << MIB_BIT_SHIFT)
+    effective_or_requested_mib = max(workload.vmem_budget_mib or 0.0, effective_fit_mib)
     candidates = (
         (selection.fastest.num_vmem_splits > summed_calls, "multi_call_unmodeled"),
         (microbatched and whole_step_ok, "microbatch_rerun"),
         (
             whole_step_ok and exceeds_default_buckets(workload, rows_per_call),
             "above_default_buckets",
+        ),
+        (
+            effective_or_requested_mib > default_fit_mib + 1e-6,
+            "vmem_budget_above_core_fit",
         ),
         (selection.hbm_pool_overflow, "hbm_pool_overflow"),
         (
@@ -2160,7 +2193,11 @@ def _append_rationale_detail_clauses(
 ) -> None:
     """Append compute-bound, upper-flip, skipped-scope, and core-limit clauses."""
     fastest = selection.fastest
-    if fastest.scope == "per_op":
+    if (
+        fastest.scope == "per_op"
+        and fastest.binding_unit in ("matmul", "vector")
+        and inputs.scope_context.active_tokens >= ridge_tokens
+    ):
         parts.append(f"; compute-bound at T={ridge_tokens}")
     if selection.upper_winner.scope != fastest.scope:
         upper_bound = _upper_us(selection.upper_winner, pp_totals)
@@ -2194,13 +2231,25 @@ def _format_advise_rationale(
     pp_totals: dict[FusionScope, PipelineScopeTotals] | None = None,
 ) -> str:
     """Format concise rationale comparing best scope, runner-up, and upper flip."""
-    if selection.divisibility_reasons:
-        reasons = ", ".join(selection.divisibility_reasons)
-        return f"Invalid mesh configuration: {reasons}"
     used_gb = inputs.scope_context.hbm_used / BYTES_PER_GB
     cap_gb = inputs.chip_spec.hbm_capacity_bytes / BYTES_PER_GB
+    oom_msg = f"Model+cache ({used_gb:.2f} GB) > HBM ({cap_gb:.2f} GB)"
+    if selection.divisibility_reasons:
+        base_msg = (
+            f"Invalid mesh configuration: {', '.join(selection.divisibility_reasons)}"
+        )
+        return base_msg if selection.hbm_fits else f"{base_msg}; {oom_msg}"
     if not selection.hbm_fits:
-        return f"Model+cache ({used_gb:.2f} GB) > HBM ({cap_gb:.2f} GB)"
+        return oom_msg
+    if not selection.fastest.feasible and not inputs.estimates[0].feasible:
+        per_op_estimate = inputs.estimates[0]
+        vmem_mib = inputs.scope_context.vmem_budget / (1 << MIB_BIT_SHIFT)
+        po_bound = _bound_us(per_op_estimate, pp_totals)
+        return (
+            f"VMEM capacity ({vmem_mib:.1f} MiB) exhausted across all scopes "
+            f"(per_op static {per_op_estimate.vmem_static_mib:.1f} MiB); "
+            f"per_op ({po_bound:.1f} us)"
+        )
     fastest = selection.fastest
     fastest_bound = _bound_us(fastest, pp_totals)
     parts = [f"{fastest.scope} ({fastest_bound:.1f} us)"]
@@ -2296,15 +2345,20 @@ def _apply_throughput_and_divisibility(
     flags = _resolve_flags(inputs, selection)
     measurements_data = inputs.measurements_data
     is_cal = is_calibrated_trace(measurements_data)
+    lat_mult, _ = _pp_e2e_factors(inputs.effective_workload)
+    per_stage_scaled = lat_mult > 1 or inputs.effective_workload.pp > 1
     has_measured_e2e_per_op = (
-        gains.per_op_tag == "MEASURED" and not gains.per_op_is_per_stage
+        is_cal
+        and gains.per_op_tag == "MEASURED"
+        and inputs.effective_workload.per_op_step_us is None
+        and not (per_stage_scaled and gains.per_op_is_per_stage)
     )
     has_e2e = (
         measurements_data is not None
         and is_cal
         and measurements_data.step_time_us is not None
         and _is_per_op_source_scope(measurements_data)
-        and not _is_per_stage_measurements(measurements_data)
+        and not (per_stage_scaled and _is_per_stage_measurements(measurements_data))
     )
     confidence = (
         "validated_end_to_end"
@@ -2345,14 +2399,20 @@ def _apply_throughput_and_divisibility(
         and selection.upper_winner.scope != selection.fastest.scope
         and bool(scope_assumptions)
     )
-    verdict_str = (
-        f"tie(measure: {scope_assumptions[0]['name']})"
-        if has_upper_flip
-        else SCOPE_VERDICT_MAP[
+    if not selection.hbm_fits:
+        verdict_str = "hbm_oom"
+    elif not selection.fastest.feasible and not inputs.estimates[0].feasible:
+        verdict_str = "vmem_oom"
+    elif has_upper_flip:
+        verdict_str = f"tie(measure: {scope_assumptions[0]['name']})"
+    else:
+        verdict_str = SCOPE_VERDICT_MAP[
             recommended_scope if selection.fastest.feasible else "per_op"
         ]
-    )
-    if inputs.effective_workload.objective in ("throughput", "both"):
+    if selection.hbm_fits and inputs.effective_workload.objective in (
+        "throughput",
+        "both",
+    ):
         tp_val = float(metrics["throughput_tok_s_per_chip"]["value"])
         rationale = f"{rationale}; throughput={tp_val:.1f} tok/s/chip"
         outcome = _apply_saturation_comparison(
@@ -2380,12 +2440,61 @@ def _apply_throughput_and_divisibility(
     )
 
 
-def _recommended_rank_key(report: AdvisorReport) -> tuple[float, float]:
-    """Return `(step_bound_us, step_achievable_us)` of the recommended scope."""
-    for scope_est in report.scopes:
-        if scope_est.scope == report.recommended_scope:
-            return (scope_est.step_bound_us, scope_est.step_achievable_us)
-    return (report.scopes[0].step_bound_us, report.scopes[0].step_achievable_us)
+def _recommended_rank_key(
+    report: AdvisorReport,
+    pp_totals: dict[FusionScope, PipelineScopeTotals] | None = None,
+) -> tuple[float, float]:
+    """Return E2E `(step_floor_us, step_achievable_us)` for the recommended scope."""
+    recommended_estimate = next(
+        (est for est in report.scopes if est.scope == report.recommended_scope),
+        report.scopes[0],
+    )
+    floor_metric = report.metrics.get("step_floor_us")
+    e2e_floor_us = (
+        float(str(floor_metric["value"]))
+        if floor_metric is not None
+        else recommended_estimate.step_bound_us
+    )
+    if pp_totals is not None and recommended_estimate.scope in pp_totals:
+        return (e2e_floor_us, pp_totals[recommended_estimate.scope].e2e_achievable_us)
+    scale = (
+        e2e_floor_us / recommended_estimate.step_bound_us
+        if recommended_estimate.step_bound_us > STEP_DENOM_FLOOR_US
+        else 1.0
+    )
+    return (
+        e2e_floor_us,
+        round(recommended_estimate.step_achievable_us * scale, ROUND_US_DECIMALS),
+    )
+
+
+def _attach_core_legality(
+    estimates: Sequence[ScopeEstimate],
+    scope_context: ScopeContext,
+    profile_obj: ModelProfile,
+    workload: WorkloadSpec,
+    chip_spec: ChipSpec,
+) -> tuple[ScopeEstimate, ...]:
+    """Attach hardware core-limit support status and blockers to each estimate."""
+    is_microbatched = 0 < scope_context.single_call_rows < scope_context.active_tokens
+    updated: list[ScopeEstimate] = []
+    for est in estimates:
+        rows = (
+            min(scope_context.active_tokens, scope_context.single_call_rows)
+            if est.scope in MULTI_LAYER_FUSED_SCOPES and is_microbatched
+            else scope_context.active_tokens
+        )
+        ctx = CoreLegalityContext(
+            active_tokens=rows,
+            eff_tp=scope_context.eff_tp,
+            ep_dp=scope_context.ep_dp,
+            plan_error=scope_context.plan_error,
+        )
+        support_status, blockers = evaluate_core_legality(
+            est.scope, profile_obj, workload, chip_spec, ctx
+        )
+        updated.append(replace(est, support=support_status, blockers=blockers))
+    return tuple(updated)
 
 
 def evaluate_scopes(
@@ -2417,17 +2526,23 @@ def evaluate_scopes(
         resolved_chip,
         options=ScopeEvalOptions(measurements=scoped_measurements, priors=priors),
     )
-    return evaluated.estimates
+    return _attach_core_legality(
+        evaluated.estimates,
+        evaluated.scope_context,
+        resolved_profile,
+        evaluated.eval_workload,
+        resolved_chip,
+    )
 
 
-def _advise_single(
+def _advise_single_with_totals(
     profile_obj: ModelProfile,
     workload: WorkloadSpec,
     chip_spec: ChipSpec,
     *,
     options: ScopeEvalOptions | None = None,
-) -> AdvisorReport:
-    """Evaluate fusion scopes and assemble one report for a single workload."""
+) -> tuple[AdvisorReport, dict[FusionScope, PipelineScopeTotals] | None]:
+    """Evaluate fusion scopes and assemble one report plus optional PP totals."""
     resolved_opts = options or ScopeEvalOptions()
     evaluated = evaluate_scopes_with_context(
         profile_obj,
@@ -2435,7 +2550,13 @@ def _advise_single(
         chip_spec,
         options=resolved_opts,
     )
-    estimates_with_legality = evaluated.estimates
+    estimates_with_legality = _attach_core_legality(
+        evaluated.estimates,
+        evaluated.scope_context,
+        profile_obj,
+        evaluated.eval_workload,
+        chip_spec,
+    )
     inputs = _EvalInputs(
         profile=profile_obj,
         effective_workload=evaluated.effective_workload,
@@ -2452,7 +2573,7 @@ def _advise_single(
         estimates=estimates_with_legality,
         raw_step_map=evaluated.raw_step_map,
     )
-    return _assemble_advisor_report(inputs)
+    return _assemble_advisor_report_with_totals(inputs)
 
 
 def _prefers_grouped_moe_tie(
@@ -2502,7 +2623,9 @@ def advise(
     eval_opts = ScopeEvalOptions(
         plan_error=plan_error, measurements=scoped_measurements, priors=priors
     )
-    first = _advise_single(profile_obj, workload, chip_spec, options=eval_opts)
+    first, first_totals = _advise_single_with_totals(
+        profile_obj, workload, chip_spec, options=eval_opts
+    )
     if (
         not workload.moe_mode_explicit
         and profile_obj.num_moe_layers > 0
@@ -2514,15 +2637,15 @@ def advise(
             if workload.moe_mode == "masked_on_chip"
             else "masked_on_chip"
         )
-        second = _advise_single(
+        second, second_totals = _advise_single_with_totals(
             profile_obj,
             replace(workload, moe_mode=other_mode),
             chip_spec,
             options=eval_opts,
         )
         first_key, second_key = (
-            _recommended_rank_key(first),
-            _recommended_rank_key(second),
+            _recommended_rank_key(first, first_totals),
+            _recommended_rank_key(second, second_totals),
         )
         grouped_report = second if other_mode == "grouped_on_chip" else first
         tie_scope: FusionScope = (
@@ -2550,8 +2673,10 @@ def advise(
     return first
 
 
-def _assemble_advisor_report(inputs: _EvalInputs) -> AdvisorReport:
-    """Assemble final `AdvisorReport` from evaluated scope bounds and priors."""
+def _assemble_advisor_report_with_totals(
+    inputs: _EvalInputs,
+) -> tuple[AdvisorReport, dict[FusionScope, PipelineScopeTotals] | None]:
+    """Assemble final `AdvisorReport` plus optional PP totals from scope bounds."""
     pp_totals = _resolve_pp_totals(inputs)
     per_op_baseline = _resolve_per_op_baseline(inputs, pp_totals=pp_totals)
     measured_per_op_us = (
@@ -2610,6 +2735,11 @@ def _assemble_advisor_report(inputs: _EvalInputs) -> AdvisorReport:
         ),
     )
     recommended_moe_mode = _select_recommended_moe_mode(inputs, fastest)
+    eval_moe_mode = (
+        inputs.eval_workload.moe_mode
+        if scope_context.local_moe_layers > 0
+        else "dense_mlp"
+    )
 
     gains = _compute_gains_and_throughput(
         inputs, selection, per_op_baseline, pp_totals=pp_totals
@@ -2620,7 +2750,7 @@ def _assemble_advisor_report(inputs: _EvalInputs) -> AdvisorReport:
     core_ready = core_support == "within_core_limits"
     lat_mult, _ = _pp_e2e_factors(inputs.effective_workload)
     step_floor_kind = _step_floor_kind(inputs.effective_workload, lat_mult)
-    return AdvisorReport(
+    report = AdvisorReport(
         model=inputs.profile.name,
         chip=inputs.chip_spec.name,
         phase=inputs.effective_workload.phase,
@@ -2674,7 +2804,10 @@ def _assemble_advisor_report(inputs: _EvalInputs) -> AdvisorReport:
         step_floor_kind=step_floor_kind,
         microbatches=inputs.effective_workload.microbatches,
         measurements_source=format_measurements_source(inputs.measurements_data),
+        eval_moe_mode=eval_moe_mode,
+        pp=inputs.effective_workload.pp,
     )
+    return report, pp_totals
 
 
 def _evaluate_layout_row(
@@ -2787,10 +2920,11 @@ def compare_parallelism_candidates(
     ]
     feasible = [row for row in rows if row["hbm_fits"] and row["valid"]]
     if not feasible:
+        all_oom = all(row["valid"] for row in rows) and not any(
+            row["hbm_fits"] for row in rows
+        )
         verdict = (
-            "no_valid_feasible_layout"
-            if any(row["hbm_fits"] for row in rows)
-            else "no_feasible_layout_hbm_oom"
+            "no_feasible_layout_hbm_oom" if all_oom else "no_valid_feasible_layout"
         )
         return _comparison_dict(
             profile_obj.name, chip_spec.name, objective, ("", "", verdict), rows

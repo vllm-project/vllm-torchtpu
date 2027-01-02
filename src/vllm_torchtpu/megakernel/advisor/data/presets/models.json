@@ -55,7 +55,8 @@
       "expert_dtype": "mxfp4",
       "kv_dtype": "fp8",
       "state_dtype": "fp32",
-      "weight_block_k": 32,
+      "weight_block_k": 0,
+      "expert_weight_block_k": 32,
       "model_type": "kimi_linear",
       "dtype_basis": "config",
       "source": "HuggingFace moonshotai/Kimi-K3 config.json"

@@ -77,11 +77,14 @@ from .constants import (
     STRUCTURAL_LAYER_TAGS,
     SUPPORTED_ONCHIP_FAMILIES,
     TP_CANDIDATE_DEGREES,
+    TURBOQUANT_DEFAULT_PAGE_SIZE,
     UNFUSED_EAGER_GAP_US,
     VALID_COLLECTIVE_PATHS,
     VALID_DMA_BUFFERS,
+    DcpSpan,
     FusionScope,
     GainBasis,
+    HyperConnectionKind,
 )
 
 if TYPE_CHECKING:
@@ -115,6 +118,7 @@ MEASUREMENTS_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
         "host_head_us",
         "dcn_bw_gbps",
         "ring_plan",
+        "warnings",
     }
 )
 MEASUREMENTS_SOURCE_KEYS: frozenset[str] = frozenset(
@@ -183,11 +187,14 @@ __all__ = [
     "BucketScheduleReport",
     "CollectiveCall",
     "CostModelPriors",
+    "DcpSpan",
     "DisaggHandoffSpec",
     "DispatchRegime",
     "EfficiencySpec",
     "FusionScope",
     "GainBasis",
+    "HyperConnectionKind",
+    "HyperConnectionSpec",
     "LayerGroupCandidate",
     "LayerGroupSearchReport",
     "MeasurementsData",
@@ -389,7 +396,10 @@ def as_sequence(val: object) -> tuple[object, ...] | None:
 def as_scalar_number(val: object) -> float | None:
     """Return finite float for numeric scalars while rejecting bools and strings."""
     if isinstance(val, (int, float)) and not isinstance(val, bool):
-        num = float(val)
+        try:
+            num = float(val)
+        except OverflowError:
+            return None
         return num if math.isfinite(num) else None
     return None
 
@@ -399,7 +409,11 @@ def scalar_float(val: object, field_name: str) -> float:
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         msg = f"{field_name} must be numeric, got {type(val).__name__}"
         raise errors.MegakernelConfigError(msg)
-    num = float(val)
+    try:
+        num = float(val)
+    except OverflowError as exc:
+        msg = f"{field_name} overflows float: {val!r}"
+        raise errors.MegakernelConfigError(msg) from exc
     if not math.isfinite(num):
         msg = f"{field_name} must be finite, got {val!r}"
         raise errors.MegakernelConfigError(msg)
@@ -538,14 +552,15 @@ class RingPlan:
 
     def __post_init__(self) -> None:
         """Validate positive VMEM ring slot counts and byte widths."""
-        for name, lo in (
-            ("dense_slots", 1),
-            ("expert_slots", 0),
-            ("dense_slot_bytes", 1),
-            ("expert_slot_bytes", 0),
-            ("compiler_spill_reserve_bytes", 0),
-        ):
-            checked_int(getattr(self, name), f"RingPlan.{name}", lo=lo)
+        bounds = (
+            ("dense_slots", 1, 10**6),
+            ("expert_slots", 0, 10**6),
+            ("dense_slot_bytes", 1, 1 << 40),
+            ("expert_slot_bytes", 0, 1 << 40),
+            ("compiler_spill_reserve_bytes", 0, 1 << 40),
+        )
+        for name, lo, hi in bounds:
+            checked_int(getattr(self, name), f"RingPlan.{name}", lo=lo, hi=hi)
 
 
 def default_double_buffer_ring_plan(dma_buffers: int = 2) -> RingPlan:
@@ -959,7 +974,9 @@ def workload_dim_mismatches(
         reasons.append("dp")
     if measurements.source_pp != workload.pp:
         reasons.append("pp")
-    elif workload.pp > 1 and measurements.step_unit == "":
+    elif (workload.pp > 1 and measurements.step_unit == "") or (
+        workload.pp == 1 and measurements.step_unit == "per_stage"
+    ):
         reasons.append("step_unit")
     if _optional_axis_mismatches(
         measurements.source_pcp,
@@ -1086,6 +1103,21 @@ def measurements_for_workload(
         return None
     scoped = measurements
     if _chip_mismatch(scoped.source_chip, chip_name):
+        dropped = tuple(
+            k
+            for k, v in (
+                ("launch_gap_us", scoped.launch_gap_p50_us),
+                ("collectives", scoped.collective_calls or None),
+                ("dcn_bw_gbps", scoped.dcn_bw_gbps),
+                ("ring_plan", scoped.ring_plan),
+            )
+            if v is not None
+        )
+        cflags = scoped.workload_scope_flags
+        if dropped:
+            flag = f"chip_measurements_dropped({','.join(dropped)};mismatch=chip)"
+            if flag not in cflags:
+                cflags = (*cflags, flag)
         scoped = replace(
             scoped,
             source_chip="",
@@ -1095,6 +1127,7 @@ def measurements_for_workload(
             collective_calls=(),
             dcn_bw_gbps=None,
             ring_plan=None,
+            workload_scope_flags=cflags,
         )
     if _model_mismatch(scoped.source_model, profile, model_canonicalizer):
         scoped = replace(_clear_step_timings(scoped), source_model="")
@@ -1346,6 +1379,15 @@ def load_measurements(
         return target
     payload, file_label = _load_measurements_payload(target, chip_name)
     reject_unknown_keys(payload, MEASUREMENTS_TOP_LEVEL_KEYS, "measurements")
+    if "warnings" in payload:
+        raw_warnings = payload["warnings"]
+        if not isinstance(raw_warnings, (list, tuple)) or not all(
+            isinstance(item, str) for item in raw_warnings
+        ):
+            msg = (
+                f"measurements.warnings must be a list of strings, got {raw_warnings!r}"
+            )
+            raise errors.MegakernelConfigError(msg)
     if payload.get("schema") != MEASUREMENTS_SCHEMA:
         msg = (
             f"Unsupported measurements schema {payload.get('schema')!r}; "
@@ -1485,6 +1527,7 @@ class SearchPolicy:
     saturation_base_batch: int = SATURATION_BASE_BATCH
     saturation_batch_cap: int = SATURATION_BATCH_CAP
     equal_split_group_counts: tuple[int, ...] = EQUAL_SPLIT_GROUP_COUNTS
+    allow_layer_group_fallback: bool = True
 
     def __post_init__(self) -> None:
         """Validate positive integer search limits and non-empty grids."""
@@ -1501,6 +1544,10 @@ class SearchPolicy:
             "saturation_batch_cap",
         ):
             checked_int(getattr(self, name), f"SearchPolicy.{name}", lo=1)
+        scalar_bool(
+            self.allow_layer_group_fallback,
+            "SearchPolicy.allow_layer_group_fallback",
+        )
 
 
 DEFAULT_SEARCH_POLICY = SearchPolicy()
@@ -1525,7 +1572,64 @@ class EfficiencySpec:
             )
 
 
-# Consumed by _regime_dedup_key in #4121.
+@dataclass(frozen=True, slots=True)
+class HyperConnectionSpec:
+    """Multi-stream residual hyper-connection specification.
+
+    Covers low-rank projections (`lowrank`) and Sinkhorn
+    Manifold-Constrained Hyper-Connections (`mhc`).
+    """
+
+    kind: HyperConnectionKind
+    num_streams: int = 4
+    lowrank_dim: int = 0
+    sinkhorn_iters: int = 0
+    has_final_mixer: bool = False
+
+    def __post_init__(self) -> None:
+        """Validate hyper-connection kind, stream count, and Sinkhorn parameters."""
+        allowed_kinds = get_args(HyperConnectionKind)
+        if type(self.kind) is not str or self.kind not in allowed_kinds:
+            msg = (
+                "HyperConnectionSpec.kind must be one of "
+                f"{list(allowed_kinds)}, got {self.kind!r}"
+            )
+            raise errors.MegakernelConfigError(msg)
+        checked_int(self.num_streams, "HyperConnectionSpec.num_streams", lo=1)
+        checked_int(self.lowrank_dim, "HyperConnectionSpec.lowrank_dim", lo=0)
+        checked_int(self.sinkhorn_iters, "HyperConnectionSpec.sinkhorn_iters", lo=0)
+        scalar_bool(self.has_final_mixer, "HyperConnectionSpec.has_final_mixer")
+        if self.kind == "lowrank":
+            if self.lowrank_dim <= 0:
+                msg = (
+                    "HyperConnectionSpec.lowrank_dim must be >= 1 for kind='lowrank', "
+                    f"got {self.lowrank_dim}"
+                )
+                raise errors.MegakernelConfigError(msg)
+            if self.sinkhorn_iters > 0:
+                msg = (
+                    "HyperConnectionSpec(kind='lowrank') does not support "
+                    "sinkhorn_iters > 0"
+                )
+                raise errors.MegakernelConfigError(msg)
+        if self.kind == "mhc":
+            if self.sinkhorn_iters <= 0:
+                msg = (
+                    "HyperConnectionSpec.sinkhorn_iters must be >= 1 for kind='mhc', "
+                    f"got {self.sinkhorn_iters}"
+                )
+                raise errors.MegakernelConfigError(msg)
+            if self.lowrank_dim > 0:
+                msg = "HyperConnectionSpec(kind='mhc') does not support lowrank_dim > 0"
+                raise errors.MegakernelConfigError(msg)
+            if self.has_final_mixer:
+                msg = (
+                    "HyperConnectionSpec(kind='mhc') does not support "
+                    "has_final_mixer=True"
+                )
+                raise errors.MegakernelConfigError(msg)
+
+
 @dataclass(frozen=True, slots=True)
 class WorkloadMeshView:
     """Read-only 8-field mesh parallelism sub-view of `WorkloadSpec`."""
@@ -1566,7 +1670,7 @@ class WorkloadSpec:
     vmem_alias: bool = True
     vmem_fit_headroom: bool = False
     tiles: Tiles | None = None
-    op_overhead_us: float = 0.0
+    op_overhead_us: float | None = None
     vmem_budget_mib: float | None = None
     dma_buffers: int = 2
     ring_plan: RingPlan | None = None
@@ -1587,6 +1691,7 @@ class WorkloadSpec:
     # True when the caller explicitly fixed moe_mode rather than leaving it unpinned.
     moe_mode_explicit: bool = False
     latent_proj_tp: int = 0
+    kv_page_size: int = TURBOQUANT_DEFAULT_PAGE_SIZE
 
     def _validate_literals_and_bools(self) -> None:
         """Enforce exact string literals and strict boolean flags."""
@@ -1613,7 +1718,17 @@ class WorkloadSpec:
     def __post_init__(self) -> None:
         """Enforce single-field literal, bool, integer, and finite float invariants."""
         self._validate_literals_and_bools()
-        pos_ints = ("batch", "tp", "pp", "dp", "ep", "kv_split", "dcp", "pcp")
+        pos_ints = (
+            "batch",
+            "tp",
+            "pp",
+            "dp",
+            "ep",
+            "kv_split",
+            "dcp",
+            "pcp",
+            "kv_page_size",
+        )
         nonneg_ints = (
             "isl",
             "osl",
@@ -1627,9 +1742,11 @@ class WorkloadSpec:
         )
         for lo, names in ((1, pos_ints), (0, nonneg_ints)):
             for name in names:
-                checked_int(getattr(self, name), f"WorkloadSpec.{name}", lo=lo)
+                checked_int(
+                    getattr(self, name), f"WorkloadSpec.{name}", lo=lo, hi=10**9
+                )
         for idx, count in enumerate(self.layer_groups):
-            checked_int(count, f"WorkloadSpec.layer_groups[{idx}]", lo=1)
+            checked_int(count, f"WorkloadSpec.layer_groups[{idx}]", lo=1, hi=10**9)
         if (
             type(self.dma_buffers) is not int
             or self.dma_buffers not in VALID_DMA_BUFFERS
@@ -1648,11 +1765,11 @@ class WorkloadSpec:
             raise errors.MegakernelConfigError(msg)
         for name, lo, hi, strict_lo in (
             ("hbm_utilization_cap", 0.0, 1.0, True),
-            ("vmem_budget_mib", float(MIN_VMEM_MIB), None, False),
-            ("op_overhead_us", 0.0, None, False),
-            ("host_head_per_op_us", 0.0, None, False),
-            ("host_head_fused_us", 0.0, None, False),
-            ("per_op_step_us", 0.0, None, True),
+            ("vmem_budget_mib", float(MIN_VMEM_MIB), 1e12, False),
+            ("op_overhead_us", 0.0, 1e12, False),
+            ("host_head_per_op_us", 0.0, 1e12, False),
+            ("host_head_fused_us", 0.0, 1e12, False),
+            ("per_op_step_us", 0.0, 1e12, True),
             ("step_coverage", 0.0, 1.0, True),
         ):
             if (val := getattr(self, name)) is not None:
@@ -1699,6 +1816,11 @@ class WorkloadSpec:
                 kv_split = 1
         else:
             kv_split = self.kv_split
+        preserved_spec_tokens = (
+            self.spec_tokens or layout.spec_tokens
+            if self.phase in ("verify", "mixed")
+            else self.spec_tokens
+        )
         layer_groups = (
             layout.layer_groups
             if override_layer_groups
@@ -1709,6 +1831,7 @@ class WorkloadSpec:
             batch=(
                 align_batch_to_dp(self.batch, layout.dp) if align_batch else self.batch
             ),
+            spec_tokens=preserved_spec_tokens,
             tp=layout.tp,
             ep=layout.ep,
             dp=layout.dp,
@@ -1757,10 +1880,8 @@ class ScopeEstimate:
     blockers: tuple[str, ...] = ()
     step_weight_strict_gb: float = 0.0
     step_floor_strict_us: float = 0.0
-    # Dense compute plus the routed-expert stage, max(routed HBM, MoE compute).
-    # The core is max(hbm_us, chain_us + comm_us) when collectives overlap
-    # inside one fused call (num_vmem_splits == 1), else
-    # max(hbm_us, chain_us) + comm_us.
+    # Dense + routed-expert stage max(routed HBM, MoE compute); core is
+    # max(hbm_us, chain_us + comm_us) when collectives overlap (splits == 1).
     chain_us: float = 0.0
     expert_mode: str = "none"
     host_head_us: float = 0.0
@@ -1849,11 +1970,13 @@ class AdvisorReport:
     layout: str = ""
     step_floor_kind: StepFloorKind = "single"
     microbatches: int = 0
+    pp: int = 1
     measurements_source: str = field(default="", repr=False)
+    eval_moe_mode: str = field(default="", repr=False)
 
     def to_dict(self) -> dict[str, object]:
         """Serialize `AdvisorReport` to a JSON-compatible dictionary."""
-        return _to_plain_report(self, "measurements_source")
+        return _to_plain_report(self, "measurements_source", "eval_moe_mode")
 
 
 @dataclass(frozen=True)
@@ -1940,6 +2063,7 @@ class ParallelismRecommendation:
     pcp: int = 1
     source: str = ""
     layer_groups: tuple[int, ...] = ()
+    spec_tokens: int = 0
 
     def label(self) -> str:
         """Return the layout as `TP8 x EP8 x DCP4`, omitting degree-1 axes."""
@@ -2089,7 +2213,7 @@ def scope_ui_status(
     max_vmem_tokens: int | None = None,
 ) -> ScopeUiStatus:
     """Return canonical status (`ok`, `infeasible`, `invalid_config`, `overflow`)."""
-    if is_invalid_config_verdict(verdict):
+    if verdict.startswith("invalid_config("):
         return "invalid_config"
     if not feasible:
         return "infeasible"

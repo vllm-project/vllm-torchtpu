@@ -49,7 +49,10 @@ from .constants import (
     MIN_VMEM_MIB,
     PUBLIC_MEASUREMENT_ALIASES,
     RECOMMEND_DEFAULT_BATCH,
+    TURBOQUANT_DEFAULT_PAGE_SIZE,
+    TURBOQUANT_SUPPORTED_PAGE_SIZES,
     VALID_DMA_BUFFERS,
+    canonical_kv_dtype,
 )
 from .models import (
     DTYPE_BASIS_PHRASES,
@@ -87,6 +90,7 @@ from .specs import (
     ObjectiveMode,
     Phase,
     WorkloadSpec,
+    align_batch_to_dp,
     is_invalid_config_verdict,
     load_measurements,
 )
@@ -438,6 +442,7 @@ def _add_mesh_and_tuning_args(parser: argparse.ArgumentParser) -> None:
             ("--ep", "Expert-parallel degree."),
             ("--dcp", "Decode context parallelism degree."),
             ("--kv-split", "KV head split factor."),
+            ("--kv-page-size", "KV cache page size in tokens (TurboQuant 4-bit)."),
         ),
     )
     _add_int_flags(
@@ -480,7 +485,7 @@ def _add_mesh_and_tuning_args(parser: argparse.ArgumentParser) -> None:
         (
             ("--vmem-budget-mib", float(MIN_VMEM_MIB), None, "[)", None, "VMEM MiB."),
             ("--hbm-utilization-cap", 0.0, 1.0, "(]", HBM_UTILIZATION_CAP, "HBM cap."),
-            ("--op-overhead-us", 0.0, None, "[)", 0.0, "Per-op overhead (us)."),
+            ("--op-overhead-us", 0.0, None, "[)", None, "Per-op overhead (us)."),
             (
                 "--per-op-step-us",
                 0.0,
@@ -683,6 +688,7 @@ CLI_VALUE_FLAGS: frozenset[str] = frozenset(
         "--ep",
         "--dcp",
         "--kv-split",
+        "--kv-page-size",
         "--dp",
         "--pp",
         "--pcp",
@@ -739,8 +745,6 @@ FLAG_APPLICABILITY_TABLE: Mapping[str, tuple[str, ...]] = MappingProxyType(
             "--step-coverage",
             "--hbm-utilization-cap",
             "--segment-layers",
-            "--microbatches",
-            "--spec-tokens",
         ),
         "single_decode": (
             "--microbatches",
@@ -756,7 +760,7 @@ FLAG_APPLICABILITY_TABLE: Mapping[str, tuple[str, ...]] = MappingProxyType(
             "--spec-tokens",
             "--max-rows-per-call",
         ),
-        "single_mixed": ("--microbatches",),
+        "single_mixed": ("--microbatches", "--max-rows-per-call"),
         "list_models": (),
         "calibrate": (
             "--regime-sweep",
@@ -776,6 +780,7 @@ FLAG_APPLICABILITY_TABLE: Mapping[str, tuple[str, ...]] = MappingProxyType(
             "--spec-tokens",
             "--layer-groups",
             "--kv-split",
+            "--kv-page-size",
             "--dma-buffers",
             "--moe-mode",
             "--measurements",
@@ -914,6 +919,22 @@ def _validate_single_mode_flags(
     ):
         msg = f"{', '.join(bad)} is not valid with --phase {phase}"
         raise errors.MegakernelConfigError(msg)
+    if phase == "prefill" and args.dcp is not None and args.dcp > 1:
+        msg = "--dcp > 1 is not valid with --phase prefill"
+        raise errors.MegakernelConfigError(msg)
+    if phase in ("decode", "verify") and args.pcp is not None and args.pcp > 1:
+        msg = f"--pcp > 1 is not valid with --phase {phase}"
+        raise errors.MegakernelConfigError(msg)
+    if (
+        phase != "prefill"
+        and args.dcp is not None
+        and args.dcp > 1
+        and args.kv_split is not None
+        and args.kv_split > 1
+        and args.kv_split != args.dcp
+    ):
+        msg = f"kv_split ({args.kv_split}) must match dcp ({args.dcp}) when both > 1"
+        raise errors.MegakernelConfigError(msg)
     if (
         args.segment_layers is not None or "--segment-layers" in (explicit_flags or ())
     ) and args.layer_groups is not None:
@@ -1045,7 +1066,9 @@ def _resolve_cli_batch(args: argparse.Namespace) -> tuple[int, bool]:
     if args.output_tok_s is not None and args.mean_tpot_ms is not None:
         return derive_decoding_sequences(args.output_tok_s, args.mean_tpot_ms)[1], True
     phase = args.phase or DEFAULT_PHASE
-    return (1 if phase == "prefill" else RECOMMEND_DEFAULT_BATCH), False
+    default_batch = 1 if phase == "prefill" else RECOMMEND_DEFAULT_BATCH
+    dp = 1 if args.dp is None else args.dp
+    return align_batch_to_dp(default_batch, dp), False
 
 
 def _build_base_workload(args: argparse.Namespace) -> WorkloadSpec:
@@ -1066,6 +1089,11 @@ def _build_base_workload(args: argparse.Namespace) -> WorkloadSpec:
         hbm_utilization_cap=args.hbm_utilization_cap,
         dispatch_regime=args.dispatch_regime,
         objective=args.objective,
+        kv_page_size=(
+            TURBOQUANT_DEFAULT_PAGE_SIZE
+            if args.kv_page_size is None
+            else args.kv_page_size
+        ),
     )
 
 
@@ -1147,14 +1175,25 @@ def _resolve_cli_model_and_chip(
         kv_dtype=args.kv_dtype,
         state_dtype=args.state_dtype,
     )
-    if (
-        args.config is not None
-        and (preset := match_preset_by_geometry(profile)) is not None
-    ):
-        sys.stderr.write(
-            f"Config matched validated preset {preset}: "
-            "its 6-axis reference topologies apply.\n"
+    if args.kv_page_size is not None:
+        if canonical_kv_dtype(profile.kv_dtype) != "turboquant_4bit_nc":
+            msg = (
+                "--kv-page-size requires a turboquant_4bit_nc KV dtype, "
+                f"got kv_dtype={profile.kv_dtype!r}"
+            )
+            raise errors.MegakernelConfigError(msg)
+        if args.kv_page_size not in TURBOQUANT_SUPPORTED_PAGE_SIZES:
+            msg = (
+                "--kv-page-size must be in "
+                f"{TURBOQUANT_SUPPORTED_PAGE_SIZES}, got {args.kv_page_size}"
+            )
+            raise errors.MegakernelConfigError(msg)
+    if args.state_dtype is not None and profile.num_linear_layers == 0:
+        msg = (
+            "--state-dtype requires a model with linear attention layers, "
+            f"but {profile.name} has num_linear_layers=0"
         )
+        raise errors.MegakernelConfigError(msg)
     return profile, resolve_chip_spec(args.chip)
 
 
@@ -1201,6 +1240,22 @@ def _run_sweep_command(
         measurements=measurements_path,
     )
     sweep = advise_regimes(profile, chip_spec, options=sweep_options)
+    explicit_mesh = (
+        any(v is not None for v in (args.tp, args.ep, args.dcp))
+        or args.dp != 1
+        or args.pp != 1
+        or args.pcp != 1
+    )
+    if (
+        args.config is not None
+        and sweep_options.deployment_preset
+        and not explicit_mesh
+        and (preset := match_preset_by_geometry(profile)) is not None
+    ):
+        sys.stderr.write(
+            f"Config matched validated preset {preset}: "
+            "its 6-axis reference topologies apply.\n"
+        )
     invalid = any(is_invalid_config_verdict(entry.verdict) for entry in sweep.regimes)
     exit_code = INVALID_CONFIG_EXIT_CODE if invalid else 0
     if args.html is not None:
@@ -1305,6 +1360,8 @@ def _run_single_command(
             ep=ep_degree,
             phase=phase,
             base_workload=base_workload,
+            kv_page_size=args.kv_page_size,
+            measurements=measurements_path,
         )
         recommendation = recommend_parallelism(profile, chip_spec, options=search_opts)
         tp_degree, dcp_degree, ep_degree = (
@@ -1312,6 +1369,8 @@ def _run_single_command(
             recommendation.dcp,
             recommendation.ep,
         )
+        if phase != "prefill" and dcp_degree > 1:
+            base_workload = replace(base_workload, kv_split=dcp_degree)
     else:
         eff_pcp = effective_pcp(base_workload)
         eff_tp_degree = effective_tp(

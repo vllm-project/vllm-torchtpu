@@ -15,6 +15,8 @@
 
 from __future__ import annotations
 
+import math
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, cast
@@ -27,17 +29,22 @@ from vllm_torchtpu.megakernel.core import errors
 from vllm_torchtpu.megakernel.core.decls import FrozenDict
 
 from .constants import (
+    BYTES_PER_MIB,
     CHIP_ALIASES,
     CORE_LIMITS,
     DEFAULT_COLLECTIVE_LATENCY_US_BRACKET,
     DEFAULT_SOURCES_7X,
     DEFAULT_SOURCES_PUBLIC,
+    FP4_WEIGHT_DTYPES,
     FP8_DTYPES,
     FP32_TO_BF16_FLOPS_RATIO,
+    INT_QUANT_DTYPES,
     MEGACORE_CORES,
+    SUB_BYTE_EXPERT_DTYPES,
     TPU6E_TOPOLOGIES,
     TPU7X_TOPOLOGIES,
     USABLE_VMEM_RESERVE_BYTES,
+    VALID_ACT_DTYPES,
     UnsupportedChipError,
 )
 from .specs import public_calibration_path
@@ -58,8 +65,14 @@ if TYPE_CHECKING:
 
 BF16_FAMILY_DTYPES: frozenset[str] = frozenset({"bf16", "bfloat16", "fp16", "float16"})
 FP32_FAMILY_DTYPES: frozenset[str] = frozenset({"fp32", "float32"})
-FP4_FAMILY_DTYPES: frozenset[str] = frozenset({"nvfp4", "mxfp4", "fp4"})
-INT_QUANT_DTYPES: frozenset[str] = frozenset({"int8", "int4"})
+FP4_FAMILY_DTYPES: frozenset[str] = FP4_WEIGHT_DTYPES
+DTYPE_LONG_ALIASES: Mapping[str, str] = MappingProxyType(
+    {
+        "bfloat16": "bf16",
+        "float16": "fp16",
+        "float32": "fp32",
+    }
+)
 ALL_PEAK_FLOP_DTYPES: frozenset[str] = (
     FP8_DTYPES
     | FP4_FAMILY_DTYPES
@@ -102,7 +115,7 @@ class ChipSpec:
     clock_hz: float = 0.0
 
     def __post_init__(self) -> None:
-        """Freeze mapping fields so `ChipSpec` stays deeply immutable."""
+        """Freeze mapping fields and validate hardware rates and capacities."""
         for attr_name in ("matmul_row_tile_by_dtype", "topologies", "sources"):
             raw_val = getattr(self, attr_name)
             if raw_val is not None and not isinstance(raw_val, FrozenDict):
@@ -111,6 +124,7 @@ class ChipSpec:
                     attr_name,
                     FrozenDict(cast("Mapping[str, Any]", raw_val)),
                 )
+        _validate_chip_spec(self)
 
     @property
     def vector_load_cap_bytes_per_s(self) -> float:
@@ -121,10 +135,12 @@ class ChipSpec:
 
     def peak_flops(self, dtype: str, act_dtype: str | None = None) -> float:
         """Return peak dense matrix FLOP/s for `dtype` and `act_dtype`."""
-        weight_dtype = dtype.strip().lower()
-        normalized_act_dtype = (act_dtype or "").strip().lower()
+        raw_weight_dtype = dtype.strip().lower()
+        weight_dtype = DTYPE_LONG_ALIASES.get(raw_weight_dtype, raw_weight_dtype)
+        raw_act_dtype = (act_dtype or "").strip().lower()
+        normalized_act_dtype = DTYPE_LONG_ALIASES.get(raw_act_dtype, raw_act_dtype)
         if weight_dtype not in ALL_PEAK_FLOP_DTYPES or (
-            normalized_act_dtype and normalized_act_dtype not in ALL_PEAK_FLOP_DTYPES
+            normalized_act_dtype and normalized_act_dtype not in VALID_ACT_DTYPES
         ):
             msg = (
                 f"Unsupported dtype={dtype!r} or act_dtype={act_dtype!r} for peak_flops"
@@ -137,15 +153,21 @@ class ChipSpec:
             return FP32_TO_BF16_FLOPS_RATIO * self.bf16_flops_per_s
         if normalized_act_dtype in BF16_FAMILY_DTYPES:
             return self.bf16_flops_per_s
-        if weight_dtype in FP8_DTYPES | FP4_FAMILY_DTYPES:
+        if weight_dtype == "int4" and normalized_act_dtype in FP8_DTYPES:
             return self.fp8_flops_per_s
-        if weight_dtype in INT_QUANT_DTYPES:
-            return (
-                self.fp8_flops_per_s
-                if normalized_act_dtype in FP8_DTYPES
+        if weight_dtype in FP8_DTYPES | FP4_FAMILY_DTYPES:
+            weight_flops = self.fp8_flops_per_s
+        elif weight_dtype in INT_QUANT_DTYPES:
+            weight_flops = (
+                min(self.fp8_flops_per_s, self.int8_flops_per_s)
+                if weight_dtype == "int8" and normalized_act_dtype in FP8_DTYPES
                 else self.int8_flops_per_s
             )
-        return self.bf16_flops_per_s
+        else:
+            weight_flops = self.bf16_flops_per_s
+        if normalized_act_dtype in INT_QUANT_DTYPES:
+            return min(weight_flops, self.int8_flops_per_s)
+        return weight_flops
 
     def matmul_row_tile(self, dtype: str) -> int:
         """Return the minimum unpadded LHS row tile height for `dtype`."""
@@ -160,6 +182,77 @@ class ChipSpec:
         raise UnsupportedChipError(msg)
 
 
+def _validate_chip_brackets(chip: ChipSpec) -> None:
+    """Validate ordered finite latency and DCN bandwidth prior brackets on `chip`."""
+    expected_len = 2
+    for field_name, bracket, strict_positive in (
+        ("collective_latency_us_bracket", chip.collective_latency_us_bracket, False),
+        ("dcn_bw_gbps_bracket", chip.dcn_bw_gbps_bracket, True),
+    ):
+        if (
+            not isinstance(bracket, Sequence)
+            or isinstance(bracket, (str, bytes, bytearray))
+            or len(bracket) != expected_len
+            or any(
+                isinstance(v, bool) or not isinstance(v, (int, float)) for v in bracket
+            )
+        ):
+            msg = f"ChipSpec.{field_name} must be 2 finite floats, got {bracket!r}"
+            raise errors.MegakernelConfigError(msg)
+        lo, hi = float(bracket[0]), float(bracket[1])
+        if not (
+            math.isfinite(lo)
+            and math.isfinite(hi)
+            and (lo > 0.0 if strict_positive else lo >= 0.0)
+            and lo <= hi
+        ):
+            msg = f"ChipSpec.{field_name} must be ordered bounds, got {bracket!r}"
+            raise errors.MegakernelConfigError(msg)
+
+
+def _validate_chip_spec(chip: ChipSpec) -> None:
+    """Validate hardware rates, capacities, counts, and latency bounds on `chip`."""
+    if not chip.name.strip():
+        msg = "ChipSpec requires non-empty name"
+        raise errors.MegakernelConfigError(msg)
+    for name, lo in (
+        ("cores_per_device", 1),
+        ("vmem_capacity_bytes", 1),
+        ("vmem_usable_bytes", 1),
+        ("hbm_capacity_bytes", 1),
+        ("min_slice_cores", 1),
+        ("devices_per_chip", 1),
+        ("vmem_fit_headroom_bytes", 0),
+        ("vector_register_bytes", 0),
+        ("vector_loads_per_cycle", 0),
+    ):
+        val = getattr(chip, name)
+        if isinstance(val, bool) or not isinstance(val, int) or val < lo:
+            msg = f"ChipSpec requires {name} >= {lo}, got {val!r}"
+            raise errors.MegakernelConfigError(msg)
+    for name, strict_pos in (
+        ("hbm_bw_bytes_per_s", True),
+        ("bf16_flops_per_s", True),
+        ("fp8_flops_per_s", True),
+        ("int8_flops_per_s", True),
+        ("ici_egress_bw_bytes_per_s", True),
+        ("ici_link_bw_bytes_per_s", True),
+        ("dcn_bw_gbps", True),
+        ("vector_f32_ops_per_s", True),
+        ("collective_latency_s", False),
+        ("clock_hz", False),
+    ):
+        val = getattr(chip, name)
+        fval = float(val) if isinstance(val, (int, float)) else math.nan
+        if isinstance(val, bool) or not (
+            math.isfinite(fval) and (fval > 0.0 if strict_pos else fval >= 0.0)
+        ):
+            bound = "> 0" if strict_pos else ">= 0"
+            msg = f"ChipSpec requires finite {name} {bound}, got {val!r}"
+            raise errors.MegakernelConfigError(msg)
+    _validate_chip_brackets(chip)
+
+
 JAX_ROW_TILE_DTYPES: Mapping[str, jnp.dtype] = MappingProxyType(
     {
         "bf16": jnp.dtype(jnp.bfloat16),
@@ -172,7 +265,7 @@ JAX_ROW_TILE_DTYPES: Mapping[str, jnp.dtype] = MappingProxyType(
         "fp32": jnp.dtype(jnp.float32),
     }
 )
-ASSUMED_FP4_DTYPES: tuple[str, ...] = ("int4", "mxfp4", "nvfp4", "fp4")
+ASSUMED_FP4_DTYPES: tuple[str, ...] = tuple(sorted(SUB_BYTE_EXPERT_DTYPES))
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,6 +284,30 @@ class _BuiltinChipParams:
     vector_register_bytes: int = 0
     vector_loads_per_cycle: int = 0
     clock_hz: float = 0.0
+
+
+def _derive_v6e_vmem_fit_headroom_bytes() -> int:
+    """Derive v6e VMEM fit headroom from the tpu7x fit-to-capacity ratio."""
+    mib_bytes = int(BYTES_PER_MIB)
+    reserve_mib = USABLE_VMEM_RESERVE_BYTES // mib_bytes
+    tpu7x_cap_mib = (
+        int(
+            pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1).vmem_capacity_bytes
+        )
+        // mib_bytes
+    )
+    v6e_cap_mib = (
+        int(
+            pltpu.get_tpu_info_for_chip(
+                pltpu.ChipVersion.TPU_V6E, 1
+            ).vmem_capacity_bytes
+        )
+        // mib_bytes
+    )
+    tpu7x_fit_ratio = (
+        tpu7x_cap_mib - reserve_mib - CORE_LIMITS.fit_vmem_headroom_mib
+    ) / tpu7x_cap_mib
+    return round(v6e_cap_mib * (1.0 - tpu7x_fit_ratio) - reserve_mib) * mib_bytes
 
 
 BUILTIN_CHIP_PARAMS: Mapping[
@@ -226,6 +343,7 @@ BUILTIN_CHIP_PARAMS: Mapping[
                 dcn_bw_gbps=100.0,
                 dcn_bw_gbps_bracket=(50.0, 200.0),
                 min_slice_cores=1,
+                vmem_fit_headroom_bytes=_derive_v6e_vmem_fit_headroom_bytes(),
                 topologies=TPU6E_TOPOLOGIES,
             ),
         ),
@@ -393,12 +511,6 @@ def resolve_chip_spec(
 ) -> ChipSpec:
     """Resolve hardware ceiling parameters from sourced built-in tables."""
     if type(chip) is ChipSpec:
-        if chip.vector_f32_ops_per_s <= 0.0:
-            msg = (
-                "Custom ChipSpec requires positive vector_f32_ops_per_s, "
-                f"got {chip.vector_f32_ops_per_s}"
-            )
-            raise errors.MegakernelConfigError(msg)
         base = chip
     else:
         raw = _detect_auto_chip(str(chip).strip().lower().removeprefix("tpu_"))
