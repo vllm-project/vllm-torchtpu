@@ -222,7 +222,11 @@ op = pallas.jax_op("pallas::quantized_matmul_kernel",
   A model that needs to specialize a shared layer, op or kernel for itself may
   copy it into its model directory (`models/<model>/`, or
   `models/<model>/experimental/` while it is still being measured) and change
-  the copy there. A model directory is defined in [Model
+  the copy there. This copy-on-write rule does not cover shared-core
+  infrastructure: `distributed/` (collectives and P/D KV transfer), `offload/`,
+  synchronization and remote-DMA helpers, and transfer/offload KV-layout
+  definitions stay shared without per-model connectors or hooks (see
+  [Model directories](model_directories.md#what-stays-in-the-shared-core)). A model directory is defined in [Model
   directories](model_directories.md); the legacy `models/vllm/` package is not
   one and takes no copies. Each copy that runs behind a `jax_op` (a kernel, op
   or layer copy) goes under a `kernels/`, `ops/` or `adapter/` folder there

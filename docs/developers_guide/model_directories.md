@@ -36,6 +36,27 @@ imported.
   `vllm_torchtpu.kv_cache_dtypes.register_model_kv_cache_dtype(name,
   storage_dtype, *architectures)` (see [KV cache dtypes](#kv-cache-dtypes)).
 
+### What stays in the shared core
+
+`distributed/` (collectives and P/D KV transfer), `offload/`, synchronization
+and remote-DMA helpers, and KV-layout definitions required by transfer and
+offload stay strictly shared:
+
+- Do not register model-owned KV connectors, offload connectors, or TP
+  collectives from a model directory, and do not subclass `KVConnectorBase_V1`
+  or `TPURaidenConnector` inside `models/`. Add new capabilities in shared code
+  behind a default-off option instead.
+- Keep copy-on-write copies in `models/<model>/` (including `experimental/`)
+  scoped to model-specific code and kernels (see `R-3.2` in
+  [coding guidance](coding_guidance.md)), not shared transport, offload, or
+  collective subsystems.
+- Keep `ModelAdapter` and `ModelHooks` aligned with upstream vLLM's `ModelState`
+  design instead of adding bespoke runner-loop methods.
+- Do not add new `SharedFeatures` `*_module` fields outside temporary kernel
+  swaps; put shared dispatch, exchange, and connector logic in shared code.
+- When splitting a default-off shared-core hook or registry ahead of a model PR,
+  link the open caller PR in the description (see `R-7.5`).
+
 ```python
 def register() -> None:
     from vllm.model_executor.models import ModelRegistry

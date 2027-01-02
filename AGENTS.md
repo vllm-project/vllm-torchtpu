@@ -7,10 +7,32 @@ check PRs against them.
 
 - `docs/developers_guide/coding_guidance.md` (R-1.x through R-8.x coding style
   and hygiene)
+- `docs/developers_guide/model_directories.md` (model directories,
+  `SharedFeatures`, and the shared-core boundary)
 - `docs/developers_guide/optimization_best_practices.md` (TPU performance and
   memory invariants)
 - `docs/developers_guide/type_checking.md` (pyrefly and ruff checks: running
   them locally before a PR, fixing new errors, baseline rules)
+
+### Shared-core boundary
+
+- Keep `distributed/` (collectives and P/D KV transfer), `offload/`,
+  synchronization and remote-DMA helpers, and transfer/offload KV-layout
+  definitions in shared code. Do not add per-model hooks, registries, or
+  subclasses for KV connectors, offload connectors, or collectives; add shared
+  capabilities behind a default-off option instead.
+- Limit copy-on-write under `models/<model>/` (including `experimental/`) to
+  model-specific code and kernels per `R-3.2` and `model_directories.md`, not
+  shared transport, offload, or collective subsystems.
+- Merge work in progress directly to `main` under `models/<model>/experimental/`
+  instead of opening long-lived integration branches. Prefer per-model
+  variant/plan dispatch inside the model directory over new global
+  `SharedFeatures` `*_module` swaps outside kernels.
+- Keep `ModelAdapter` and `ModelHooks` aligned with upstream vLLM's `ModelState`
+  design instead of adding bespoke runner-loop methods.
+- Follow `R-7.5` for every new hook, registry, or `SharedFeatures` field: land
+  its first production caller, or when splitting a default-off shared-core
+  prerequisite ahead of a model PR, link the open caller PR in the description.
 
 ## Duplicate-work checks
 
@@ -47,7 +69,9 @@ git diff --stat origin/main...HEAD
     changes (`R-7.2`), and omit unrelated cleanups or drive-by edits (`R-7.3`).
   - Break larger end-to-end work into independently testable, reviewable steps
     (for example, landing a self-contained building block with its tests before
-    broader integration), unless `R-7.1`'s carve-outs apply.
+    broader integration), unless `R-7.1`'s carve-outs apply. For a new hook,
+    registry, or `SharedFeatures` field, link the open caller PR per the
+    shared-core boundary above.
 - **Stacked PRs workflow**: Each PR in a stack must build and pass tests on its
   own without relying on code added in later PRs, and link the other PRs in the
   stack.
