@@ -22,7 +22,7 @@ import torch
 from vllm import SamplingParams
 
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import RejectionSampler
-from vllm_torchtpu.runner import min_tokens, spec_verify_argmax
+from vllm_torchtpu.runner import min_tokens, spec_verify_argmax, tpu_runner
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.spec_decode.dspark import DSparkProposer
 
@@ -50,6 +50,7 @@ def _runner(
         )
     )
     runner = SimpleNamespace(
+        vllm_config=None,
         input_batch=SimpleNamespace(
             req_ids=["r0"], all_greedy=all_greedy, no_top_k=True, no_top_p=True
         ),
@@ -385,6 +386,107 @@ def test_all_greedy_spec_verify_chunk_gathers_no_draft_probs() -> None:
     assert out[:2].tolist() == [[30, 50], [31, 51]]
 
 
+def test_spec_verify_chunk_skips_fused_verify_for_probabilistic_drafter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With ``tpu_verify_fused=True``, a probabilistic DSpark drafter skips
+    ``_sample_spec_verify_chunk_fused`` and uses the separate path that gathers
+    ``draft_probs``; a non-probabilistic drafter still takes the fused path."""
+    from vllm_torchtpu.additional_config_flags import VERIFY_FUSED_KEY
+
+    warn = MagicMock()
+    monkeypatch.setattr(tpu_runner.logger, "warning_once", warn)
+
+    fake_tpu_device = SimpleNamespace(type="tpu")
+    real_rand = torch.rand
+
+    def _cpu_rand(*args, **kwargs):
+        if kwargs.get("device") is fake_tpu_device:
+            kwargs = {**kwargs, "device": torch.device("cpu")}
+        return real_rand(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "rand", _cpu_rand)
+
+    class _FakeTpuLogits(torch.Tensor):
+        @property
+        def device(self) -> SimpleNamespace:  # type: ignore[override]
+            return fake_tpu_device
+
+    def _make_runner(probabilistic: bool, *, fused: bool = True):
+        runner = _runner(all_greedy=False, spec_k=1)
+        runner.vllm_config = SimpleNamespace(
+            additional_config={VERIFY_FUSED_KEY: fused}
+        )
+        runner.input_batch.req_ids = ["r0", "r1"]
+        sampler = runner.rejection_sampler
+        runner.rejection_sampler = MagicMock(side_effect=lambda **kw: sampler(**kw))
+        runner.rejection_sampler.synthetic_mode = False
+        runner._sample_spec_verify_chunk_fused = MagicMock(
+            return_value=torch.tensor([[99, 98], [97, 96]], dtype=torch.int32)
+        )
+        drafter = object.__new__(DSparkProposer)
+        drafter.probabilistic = probabilistic
+        drafter.gather_draft_probs = MagicMock(return_value=torch.full((4, 128), 0.25))
+        runner.drafter = drafter
+        return runner
+
+    # Probabilistic drafter: must NOT take fused verify; must gather draft_probs.
+    prob_runner = _make_runner(probabilistic=True)
+    logits_prob = torch.full((4, 128), -20.0)
+    logits_prob[0, 30] = logits_prob[1, 50] = 10.0
+    logits_prob[2, 31] = logits_prob[3, 51] = 10.0
+    _verify(
+        prob_runner,
+        logits_prob.as_subclass(_FakeTpuLogits),
+        _two_request_verify_md((30, 31)),
+        0,
+        2,
+        all_greedy=False,
+    )
+    prob_runner._sample_spec_verify_chunk_fused.assert_not_called()
+    prob_runner.drafter.gather_draft_probs.assert_called_once()
+    assert prob_runner.rejection_sampler.call_args.kwargs["draft_probs"] is not None
+    warn.assert_called_once()
+    warn_msg = warn.call_args.args[0] % warn.call_args.args[1:]
+    assert VERIFY_FUSED_KEY in warn_msg
+    assert "probabilistic" in warn_msg
+    warn.reset_mock()
+
+    # Flag off on TPU with a non-probabilistic drafter: must NOT take fused verify
+    # and must NOT warn.
+    off_runner = _make_runner(probabilistic=False, fused=False)
+    _verify(
+        off_runner,
+        logits_prob.as_subclass(_FakeTpuLogits),
+        _two_request_verify_md((30, 31)),
+        0,
+        2,
+        all_greedy=False,
+    )
+    off_runner._sample_spec_verify_chunk_fused.assert_not_called()
+    assert not tpu_runner._verify_fused_enabled(
+        SimpleNamespace(additional_config={VERIFY_FUSED_KEY: False}),
+        prob_runner.drafter,
+    )
+    warn.assert_not_called()
+
+    # Non-probabilistic drafter with flag on: takes the fused verify path on TPU
+    # without warning.
+    det_runner = _make_runner(probabilistic=False)
+    out = _verify(
+        det_runner,
+        logits_prob.as_subclass(_FakeTpuLogits),
+        _two_request_verify_md((30, 31)),
+        0,
+        2,
+        all_greedy=False,
+    )
+    det_runner._sample_spec_verify_chunk_fused.assert_called_once()
+    det_runner.drafter.gather_draft_probs.assert_not_called()
+    warn.assert_not_called()
+    assert out.tolist() == [[99, 98], [97, 96]]
+
+
 # Per-chunk processor hooks (``chunk_processors``).
 
 
@@ -643,7 +745,10 @@ def test_spec_verify_chunk_processors_run_after_grammar_and_min_tokens(
     assert out[0].tolist() == [30, 31, 35]
 
 
-def test_padded_sampling_params_uploads_are_staged() -> None:
+@pytest.mark.parametrize("logits_dtype", [torch.float32, torch.bfloat16])
+def test_padded_sampling_params_uploads_are_staged(
+    logits_dtype: torch.dtype,
+) -> None:
     """`_build_padded_sampling_params` fills three host tensors for the chunk
     and uploads each through `stage_h2d_upload`, which keeps it alive until a
     fence recorded after the upload has been waited on. On CPU an upload
@@ -662,7 +767,7 @@ def test_padded_sampling_params_uploads_are_staged() -> None:
     )
 
     params = TPUModelRunner._build_padded_sampling_params(
-        runner, 1, 3, torch.zeros((4, 100))
+        runner, 1, 3, torch.zeros((4, 100), dtype=logits_dtype)
     )
 
     assert [id(t) for t in params] == [
@@ -670,6 +775,9 @@ def test_padded_sampling_params_uploads_are_staged() -> None:
     ]
     # Batch rows 1-2, padded to the chunk's 4 rows with neutral values; a
     # top-k at or above the vocabulary size means no top-k (0).
+    temps_tensor = params[0]
+    assert temps_tensor.dtype == torch.float32
+    assert torch.equal(temps_tensor[0, 0], torch.tensor(0.7, dtype=torch.float32))
     temperatures, top_k, top_p = (t[:, 0].tolist() for t in params)
     assert temperatures == pytest.approx([0.7, 0.9, 1.0, 1.0])
     assert top_k == [0, 7, 0, 0]

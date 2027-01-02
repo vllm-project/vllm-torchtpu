@@ -320,9 +320,11 @@ vocabulary-parallel LM-head sampling (off by default, `"off"`):
     mixture of row kinds, such as `top_k <= 100` rows next to pure-temperature
     rows) finds the global `top_k` / `top_p` cutoffs by quaternary search
     over the sharded logits and draws via two-level Gumbel-max. Temperature
-    scaling and probabilities are `float32` on this path, so on a `bfloat16`
-    head the kept set can differ from full-logits sampling, which scales and
-    normalizes in `bfloat16`.
+    scaling and probabilities are `float32` on this path, matching full-logits
+    sampling's `float32` scaling and normalization (on a `bfloat16` head the
+    kept set can still differ slightly at ties or rounding boundaries because
+    the sharded path searches keys of the unscaled `bfloat16` logits and
+    reduces across shards).
   - Speculative decoding verification (`runner/candidate_sampling.py`): with
     speculative decoding, the non-greedy chunks `"all"` serves are the verify
     chunks of steps whose requests are all greedy or keep `1 <= top_k <= 100`
@@ -360,6 +362,23 @@ configs (`TP == 1`, LoRA LM heads, `TPU_DP_VOCAB_PARALLEL`, EP lockstep
 outside speculative verification, added vocab, an LM head vocabulary other
 than the logits', or custom `compute_logits`) log one warning at load and fall
 back to full logits.
+
+### Fused non-greedy speculative verification
+
+`--additional-config '{"tpu_verify_fused": true}'` (default `false`) runs
+non-greedy speculative verification as a single compiled helper program
+(`tpu_runner._verify_fused_impl`), fusing bonus/target logit gathers, bonus
+sampling, per-position sampling-parameter gathers, and rejection sampling. A
+non-bool value fails at startup. The setting only affects standalone verify
+helper subgraphs, so it is excluded from the compile cache key. Chunks with
+non-TPU logits, all-greedy or `top_tokens` verify, structured-output grammars,
+chunk processors (such as thinking budget), or probabilistic DSpark drafters
+(which log one warning and need `draft_probs`) fall back to the separate verify
+path; precompilation warms `_verify_fused_compiled` only for async drafters.
+Off by default until same-rig TPU A/B benchmarks confirm a latency win with
+parity and zero post-warmup recompilation under
+`VLLM_XLA_CHECK_RECOMPILATION=1`, at which point it becomes the default and the
+key is removed.
 
 ---
 

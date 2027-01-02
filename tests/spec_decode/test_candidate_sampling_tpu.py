@@ -104,7 +104,7 @@ def _inputs(seed, kind, temp, top_k, top_p, greedy_frac=0.0):
         bonus_idx=jnp.asarray(bonus_idx),
         target_idx=jnp.asarray(target_idx),
         draft=jnp.asarray(draft),
-        temps_b=jnp.asarray(temps).astype(jnp.bfloat16),
+        temps_b=jnp.asarray(temps),
         top_k=top_k,
         top_p_b=jnp.asarray(top_p_r),
         segment=segment,
@@ -420,7 +420,7 @@ def _assert_served_torch_sampler(x, bonus, accepted, recovered):
         return (t.to(dtype) if dtype else t).to("tpu")
 
     logits = to_torch(x["logits"], torch.bfloat16)
-    temps = to_torch(x["temps_b"], torch.bfloat16)
+    temps = to_torch(x["temps_b"], torch.float32)
     top_k_r = to_torch(np.asarray(_top_k(x, pad=0)))  # as the served path pads
     top_p_r = to_torch(x["top_p_b"])
     seg = to_torch(np.asarray(x["segment"], np.int64))

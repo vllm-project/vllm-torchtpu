@@ -1214,7 +1214,7 @@ def _candidate_op_mismatch(self) -> str | None:
     ).to(torch.int32)
     # Odd requests keep top_k=1 at temperature 1, even ones are greedy.
     sampled = (torch.arange(num_bonus) % 2 == 1)[:, None]
-    temps = sampled.to(torch.bfloat16)
+    temps = sampled.to(torch.float32)
     top_k = sampled.to(torch.int32)
     top_p = torch.ones((num_bonus, 1), dtype=torch.float32)
     segment = torch.arange(num_targets) % num_bonus

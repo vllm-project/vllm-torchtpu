@@ -207,7 +207,7 @@ def _case(
             )
         masked_rows = torch.isneginf(logits).any(-1).nonzero().view(-1).tolist()
         assert masked_rows == [*range(K + 1), K + 1, K + 2]
-    temps = torch.full((num_reqs, 1), temp, dtype=torch.bfloat16)
+    temps = torch.full((num_reqs, 1), temp, dtype=torch.float32)
     temps[torch.from_numpy(rng.random(num_reqs) < greedy_frac)] = 0.0
     top_k_r = torch.full((num_reqs, 1), top_k, dtype=torch.int32)
     top_p_r = torch.full((num_reqs, 1), top_p, dtype=torch.float32)
@@ -394,9 +394,10 @@ def _parity_cases(kc, cap):
         (dict(tp=2, shard=128 * kc - 64), 1),
         (dict(tp=8), 1),
         (dict(force_full=True, bonus_u_dtype=torch.bfloat16), 0),
-        # The bf16 probabilities of a bonus row's top 12 sum to 0.996 < top_p
-        # in any summation order: no top-p threshold is one of its values.
-        (dict(temp=1.0, top_k=12, top_p=0.999, peak=(1.125, 11)), 0),
+        # With float32 bonus scaling, the top-12 probabilities sum to 1.0 >=
+        # top_p (unlike bf16 where they rounded down to 0.996), so the row
+        # stays exact on the candidate path.
+        (dict(temp=1.0, top_k=12, top_p=0.999, peak=(1.125, 11)), 1),
     ]
 
 
@@ -1714,7 +1715,7 @@ def test_sample_verify_chunk_forwards_its_draws_and_sampling_params(
     recover_u = torch.rand((rows, kc), generator=ref)
     seed = (torch.rand(2, generator=ref) * (1 << 24)).to(torch.int32)
     # The padding request: temperature 0, top_k 0, top_p 1.
-    temps = torch.tensor([[0.5], [0.0], [1.5], [0.0]], dtype=torch.bfloat16)
+    temps = torch.tensor([[0.5], [0.0], [1.5], [0.0]], dtype=torch.float32)
     top_k = torch.tensor([[3], [0], [7], [0]], dtype=torch.int32)
     top_p = torch.tensor([[0.75], [1.0], [0.5], [1.0]])
     temps, top_k, top_p = temps[:num_bonus], top_k[:num_bonus], top_p[:num_bonus]
@@ -1722,7 +1723,7 @@ def test_sample_verify_chunk_forwards_its_draws_and_sampling_params(
     slots = [0, 0, 1, 1, 2, 2, num_bonus - 1, num_bonus - 1]
     slot_temps = torch.tensor(
         [[0.5], [0.5], [0.0], [0.0], [1.5], [1.5], [0.0], [0.0]],
-        dtype=torch.bfloat16,
+        dtype=torch.float32,
     )
     expected = (
         md.draft_token_ids,
@@ -1896,7 +1897,7 @@ def test_padding_rows_take_pad_temperature(monkeypatch):
     )
     # Padding rows take temperature 0; an unset top_k (the vocabulary size)
     # stays 0.
-    assert temps.dtype == torch.bfloat16 and temps.shape == (4, 1)
+    assert temps.dtype == torch.float32 and temps.shape == (4, 1)
     assert temps.view(-1).tolist()[1:] == [0.0, 0.0, 0.0]
     assert top_k.view(-1).tolist() == [20, 0, 0, 0]
     assert top_p.view(-1).tolist()[2:] == [1.0, 1.0]

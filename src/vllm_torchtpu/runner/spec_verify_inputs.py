@@ -11,19 +11,16 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The runner's non-greedy spec-verify inputs, for a model's
+"""The runner's non-greedy spec-verify inputs, shared by
+`TPUModelRunner._sample_spec_verify_chunk_fused` / `_precompile_spec_verify_fused`
+(when `tpu_verify_fused` is enabled) and a model's
 `ModelHooks.sample_verify_chunk`.
 
-A model that samples the non-greedy verify of a chunk itself (for example as
-one fused program) must use the runner's per-request sampling parameters and
-its random draws, in the order the runner's own branch of
-`TPUModelRunner._sample_spec_verify_chunk` takes them, or its tokens differ
-from the runner's for the same seed. `verify_inputs` builds them from the
-hook's `VerifyChunk`; `warm_verify_inputs` builds zero inputs of the same
-shapes and dtypes for the model's `ModelHooks.precompile`.
-
-Nothing in the runner calls this module: with no model hook (every model on
-main) the runner's verify is unchanged.
+A fused verify path must use the runner's per-request sampling parameters and
+its random draws, in the order `TPUModelRunner._sample_spec_verify_chunk`'s
+separate branch takes them, or its tokens differ for the same seed.
+`verify_inputs` builds them from a `VerifyChunk`; `warm_verify_inputs` builds
+zero inputs of the same shapes and dtypes for precompilation.
 """
 
 from __future__ import annotations
@@ -193,7 +190,7 @@ def warm_verify_inputs(
         num_draft_tokens=zeros((num_reqs,), torch.int32),
         segment_ids=zeros((num_tokens,), torch.int64),
         group_indices=zeros((num_tokens,), torch.int32),
-        temperatures=torch.ones((num_reqs, 1), dtype=logits_dtype).to(device),
+        temperatures=torch.ones((num_reqs, 1), dtype=torch.float32).to(device),
         top_k=zeros((num_reqs, 1), torch.int32),
         top_p=torch.ones((num_reqs, 1), dtype=torch.float32).to(device),
         bonus_u=zeros((num_reqs, vocab), torch.float32),
