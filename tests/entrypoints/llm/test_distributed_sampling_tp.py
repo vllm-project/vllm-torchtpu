@@ -22,6 +22,7 @@ import pytest
 from vllm import LLM, SamplingParams
 from vllm.distributed import cleanup_dist_env_and_memory
 
+from tests.distributed.tpu_test_utils import multichip_test_world_size
 from vllm_torchtpu.layers.adapter.sample.distributed_sampling import (
     DistributedSamplingMode,
 )
@@ -94,13 +95,20 @@ def _first_token_logprob(output) -> tuple[float, int]:
 
 def test_distributed_sampling_tp_runs_topk_pure_temp_mixed_and_greedy(monkeypatch):
     num_chips = _get_local_tpu_chip_count()
+    # Before the chip lookup, which reports TPU7x when it cannot tell.
     if num_chips < 2:
         pytest.skip(f"Distributed sampling TP test needs >= 2 chips, found {num_chips}")
+    tp_size = multichip_test_world_size()
+    if num_chips < tp_size:
+        pytest.skip(
+            f"Distributed sampling TP test needs >= {tp_size} chips, found {num_chips}"
+        )
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
 
     # Save/restore TPU distributed bootstrap env vars mutated by TpuPlatform so
-    # this TP=2 test does not leak a 2-chip TORCH_TPU_TOPOLOGY into subsequent
-    # TP=8 tests running in the same pytest process.
+    # this test's TP size (two, except on v6e) does not leak its
+    # TORCH_TPU_TOPOLOGY into subsequent TP=8 tests running in the same pytest
+    # process.
     saved_env = {k: os.environ.get(k) for k in _TPU_LAUNCH_ENV_KEYS}
     llm = None
     try:
@@ -111,7 +119,7 @@ def test_distributed_sampling_tp_runs_topk_pure_temp_mixed_and_greedy(monkeypatc
             max_num_batched_tokens=32,
             max_num_seqs=8,
             max_model_len=64,
-            tensor_parallel_size=2,
+            tensor_parallel_size=tp_size,
             async_scheduling=True,
             gpu_memory_utilization=0.6,
             enforce_eager=False,
