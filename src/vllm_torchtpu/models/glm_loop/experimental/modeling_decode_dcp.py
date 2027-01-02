@@ -35,7 +35,10 @@ from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
 import vllm_torchtpu.envs as envs  # experimental-env-read: GKV sharing toggle
-from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import VllmTPUMLAAttention
+from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import (
+    VllmTPUMLAAttention,
+    VllmTPUMultiHeadLatentAttentionWrapper,
+)
 from vllm_torchtpu.models.glm_loop.experimental.adapter.decode_dcp_mla import (
     DecodeDCPCycle0MLAAttention,
     DecodeDCPCycle1MLAAttention,
@@ -222,21 +225,23 @@ class GlmLoopDecodeDCPModel(DeepseekV2Model):
             slot = int(prefix.rsplit(".", 1)[-1])
             layer = slot_builder.build(prefix)
             wrapper = _mla_wrapper_of(layer)
-            core = getattr(wrapper, "mla_attn", None)
+            core = _mla_core_of(layer)
             if isinstance(core, VllmTPUMLAAttention) and not isinstance(
                 core, DecodeDCPCycle1MLAAttention
             ):
-                is_shared_indexer = bool(
-                    getattr(wrapper, "is_sparse", False)
-                    and (
-                        getattr(wrapper, "indexer", None) is None
-                        or getattr(wrapper, "skip_topk", False)
+                if isinstance(wrapper, VllmTPUMultiHeadLatentAttentionWrapper):
+                    is_shared_indexer = bool(
+                        wrapper.is_sparse
+                        and (wrapper.indexer is None or wrapper.skip_topk)
+                        and not wrapper.gate_is_fused
+                        and wrapper.kimi_preprocess is None
                     )
-                    and not getattr(wrapper, "gate_is_fused", False)
-                    and getattr(wrapper, "kimi_preprocess", None) is None
-                )
-                fused_qkv_a_proj = getattr(wrapper, "fused_qkv_a_proj", None)
-                q_lora_rank = getattr(wrapper, "q_lora_rank", None)
+                    fused_qkv_a_proj = wrapper.fused_qkv_a_proj
+                    q_lora_rank = wrapper.q_lora_rank
+                else:
+                    is_shared_indexer = False
+                    fused_qkv_a_proj = None
+                    q_lora_rank = None
                 if layout.is_cycle0_slot(slot):
                     DecodeDCPCycle0MLAAttention.bind(
                         core,

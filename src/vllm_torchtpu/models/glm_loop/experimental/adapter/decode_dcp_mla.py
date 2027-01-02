@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Dedicated Decode Cycle-0 & Cycle-1 MLA adapters with explicit EphemeralGkv.
+"""Dedicated Decode Standard (Prelude/Coda), Cycle-0 & Cycle-1 MLA adapters.
 
 Provenance: model-owned specializations extracted at commit ``98c1cb1732`` from
 ``src/vllm_torchtpu/layers/adapter/attention.py`` and
@@ -21,8 +21,9 @@ Changes from source:
   SSA ``EphemeralGkv`` passed directly into Cycle 1's ``forward()``.
 * All custom ops namespaced under ``pallas::glm_loop_decode_*``.
 * Drops unused ``local_head_swa`` and PP4 slot-GKV branches.
-* Separates ``_prepare_decode_qkv_and_topk`` from attention dispatch so a
-  follow-up PR can hoist ``sc_native_sc_gather`` on shared-indexer layers.
+* Adds ``DecodeDCPStandardMLAAttention`` for Prelude/Coda Decode slots with
+  ``T in {32, 48}`` DCP=2 live-row tuning and pre-split FP8 ``qkv_a_proj``
+  plus shared single-RoPE KV hoisting on Shared-Indexer Decode layers.
 * Kept without ``from __future__ import annotations`` so ``torch_tpu``'s
   ``jax_op`` signature verifier sees real ``jax.Array`` annotations.
 """
@@ -63,7 +64,6 @@ from vllm_torchtpu.layers.adapter.cp_mla_attention import (
 )
 from vllm_torchtpu.layers.adapter.custom_ops import fp8_linear_op
 from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import (
-    VllmDeepseekScalingRotaryEmbedding,
     VllmTPUMLAAttention,
 )
 from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
@@ -215,42 +215,53 @@ class _SplitFp8QkvAProj(nn.Module):
         self.s_kv_a = nn.Parameter(s_kv_a, requires_grad=False)
 
     @classmethod
-    def try_build_from_fused(
+    def try_build_from_fused_with_reason(
         cls,
         fused_linear: Any,
         q_lora_rank: int,
         *,
         require_tpu: bool = True,
-    ) -> "_SplitFp8QkvAProj | None":
-        """Build from a canonical per-channel FP8 ``fused_qkv_a_proj``, else None."""
+    ) -> tuple["_SplitFp8QkvAProj | None", str | None]:
+        """Build from a canonical per-channel FP8 ``fused_qkv_a_proj``, else
+        return ``(None, reason)`` so callers log why hoisting stayed off."""
         quant_method = getattr(fused_linear, "quant_method", None)
         if not isinstance(quant_method, VllmFp8LinearMethodTPU):
-            return None
+            return None, f"quant_method is {type(quant_method).__name__}"
+        if getattr(quant_method, "online_fp8", False):
+            return (
+                None,
+                "online_fp8 requires fused weight to stay intact for validation",
+            )
         raw_weight: Any = getattr(fused_linear, "weight", None)
         if (
             raw_weight is None
             or not isinstance(raw_weight, torch.Tensor)
             or raw_weight.numel() == 0
         ):
-            return None
+            return None, "fused weight missing or empty"
         if require_tpu and raw_weight.device.type != "tpu":
-            return None
+            return None, f"fused weight is on {raw_weight.device.type}, expected tpu"
         if not getattr(fused_linear, WEIGHT_FLIPPED_ATTR, False):
-            return None
+            return None, f"fused weight not transposed ({WEIGHT_FLIPPED_ATTR}=False)"
         try:
             quant_method.validate_prequantized_config(fused_linear)
-        except NotImplementedError:
-            return None
+        except NotImplementedError as exc:
+            return None, str(exc)
         raw_scale: Any = getattr(fused_linear, "weight_scale", None)
         if (
             raw_scale is None
             or not isinstance(raw_scale, torch.Tensor)
+            or raw_weight.dtype != torch.float8_e4m3fn
+            or raw_scale.dtype != torch.float32
             or raw_weight.ndim != 2
             or raw_scale.ndim != 1
             or raw_weight.shape[1] != raw_scale.shape[0]
             or raw_weight.shape[1] <= q_lora_rank
         ):
-            return None
+            return (
+                None,
+                "incompatible canonical FP8 weight/scale dtype or shape",
+            )
         fp8_linear_op.register_fp8_linear_ops()
         w_q_a = fresh_buffer(raw_weight[:, :q_lora_rank])
         s_q_a = fresh_buffer(raw_scale[:q_lora_rank])
@@ -265,7 +276,21 @@ class _SplitFp8QkvAProj(nn.Module):
         fused_linear.weight_scale.data = torch.empty(
             0, dtype=raw_scale.dtype, device=raw_scale.device
         )
-        return cls(w_q_a=w_q_a, s_q_a=s_q_a, w_kv_a=w_kv_a, s_kv_a=s_kv_a)
+        return cls(w_q_a=w_q_a, s_q_a=s_q_a, w_kv_a=w_kv_a, s_kv_a=s_kv_a), None
+
+    @classmethod
+    def try_build_from_fused(
+        cls,
+        fused_linear: Any,
+        q_lora_rank: int,
+        *,
+        require_tpu: bool = True,
+    ) -> "_SplitFp8QkvAProj | None":
+        """Build from a canonical per-channel FP8 ``fused_qkv_a_proj``, else None."""
+        split_mod, _ = cls.try_build_from_fused_with_reason(
+            fused_linear, q_lora_rank, require_tpu=require_tpu
+        )
+        return split_mod
 
     def project_kv(self, x_q: torch.Tensor, x_scale: torch.Tensor) -> torch.Tensor:
         return fp8_linear_op.prequantized_fp8_matmul(
@@ -305,9 +330,7 @@ def _make_single_tensor_rotator(
     extra ``pallas::rope_gptj_fp32_bitcast`` kernels. Returns ``None`` for
     unrecognized RoPE modules so callers fall back to ``rotary_emb`` cleanly.
     """
-    if isinstance(
-        rotary_emb, (VllmDeepseekScalingRotaryEmbedding, DeepseekScalingRotaryEmbedding)
-    ):
+    if isinstance(rotary_emb, DeepseekScalingRotaryEmbedding):
         spec = getattr(rotary_emb, "_in_graph_spec", None)
         if spec is not None:
             cos_sin = rope_in_graph.eval_spec_cos_sin(
@@ -1742,17 +1765,24 @@ class DecodeDCPStandardMLAAttention(VllmTPUMLAAttention):
         return bound
 
     def _init_split_qkv_a_proj(self) -> None:
-        ref = getattr(self, "_fused_qkv_a_ref", None)
-        if ref is None or getattr(self, "_split_qkv_a_proj", None) is not None:
+        ref = self._fused_qkv_a_ref
+        if ref is None or self._split_qkv_a_proj is not None:
             return
-        self._split_qkv_a_proj = _SplitFp8QkvAProj.try_build_from_fused(
+        split_mod, reason = _SplitFp8QkvAProj.try_build_from_fused_with_reason(
             ref.linear, ref.q_lora_rank
         )
-        if self._split_qkv_a_proj is not None:
+        self._split_qkv_a_proj = split_mod
+        if split_mod is not None:
             logger.info_once(
                 "Pre-split FP8 fused_qkv_a_proj for Shared-Indexer Decode SC "
                 "gather hoisting (q_lora=%d).",
                 ref.q_lora_rank,
+            )
+        else:
+            logger.warning_once(
+                "Shared-Indexer Decode SC gather hoisting skipped on %s: %s",
+                self.layer_name,
+                reason,
             )
 
     def process_weights_after_loading(self) -> None:
@@ -2451,11 +2481,16 @@ def forward_decode_standard_mla_wrapper(
     hidden_states: torch.Tensor,
 ) -> torch.Tensor:
     """Run Prelude/Coda (or non-exporting Cycle-0) Decode MLA wrapper."""
-    split_qkv_a = getattr(wrapper.mla_attn, "_split_qkv_a_proj", None)
+    core = wrapper.mla_attn
+    split_qkv_a = (
+        core._split_qkv_a_proj
+        if isinstance(core, DecodeDCPStandardMLAAttention)
+        else None
+    )
     prep = _prepare_decode_qkv_and_topk(
         wrapper, positions, hidden_states, split_qkv_a=split_qkv_a
     )
-    attn_out = wrapper.mla_attn(
+    attn_out = core(
         (prep.q_nope, prep.q_pe),
         prep.kv_c_normed,
         prep.k_pe,
@@ -2472,11 +2507,16 @@ def forward_decode_cycle0_mla_wrapper(
     hidden_states: torch.Tensor,
 ) -> tuple[torch.Tensor, EphemeralGkv | None]:
     """Run Cycle-0 MLA wrapper and return ``(o_proj_out, EphemeralGkv | None)``."""
-    split_qkv_a = getattr(wrapper.mla_attn, "_split_qkv_a_proj", None)
+    core = wrapper.mla_attn
+    split_qkv_a = (
+        core._split_qkv_a_proj
+        if isinstance(core, DecodeDCPStandardMLAAttention)
+        else None
+    )
     prep = _prepare_decode_qkv_and_topk(
         wrapper, positions, hidden_states, split_qkv_a=split_qkv_a
     )
-    attn_out, ephemeral_gkv = wrapper.mla_attn.forward_export_gkv(
+    attn_out, ephemeral_gkv = core.forward_export_gkv(
         (prep.q_nope, prep.q_pe),
         prep.kv_c_normed,
         prep.k_pe,
@@ -2495,8 +2535,12 @@ def forward_decode_cycle1_mla_wrapper(
     prefix_gkv: EphemeralGkv | None,
 ) -> torch.Tensor:
     """Run Cycle-1 MLA wrapper with explicit SSA ``prefix_gkv``."""
-    source_mla = getattr(wrapper.mla_attn, "source_mla", None)
-    split_qkv_a = getattr(source_mla, "_split_qkv_a_proj", None)
+    core = wrapper.mla_attn
+    split_qkv_a = None
+    if isinstance(core, DecodeDCPCycle1MLAAttention):
+        source_mla = core.source_mla
+        if isinstance(source_mla, DecodeDCPStandardMLAAttention):
+            split_qkv_a = source_mla._split_qkv_a_proj
     prep = _prepare_decode_qkv_and_topk(
         wrapper,
         positions,
@@ -2504,7 +2548,7 @@ def forward_decode_cycle1_mla_wrapper(
         split_qkv_a=split_qkv_a,
         hoist_kv=prefix_gkv is None,
     )
-    attn_out = wrapper.mla_attn(
+    attn_out = core(
         (prep.q_nope, prep.q_pe),
         prep.kv_c_normed,
         prep.k_pe,

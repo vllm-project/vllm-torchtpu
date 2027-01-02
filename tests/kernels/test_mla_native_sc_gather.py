@@ -430,7 +430,8 @@ class NativeScGatherTest(absltest.TestCase):
 
     def test_unified_small_m_bulkidx_ring_is_byte_exact(self):
         """Unified 576B small-M bulk-index ring (T in {16, 32, 48, 64})
-        matches the reference gather byte-for-byte across zero-live, ragged
+        lowers to _ring8_bulkidx_src_*_atoms on TPU and matches an independent
+        NumPy reference byte-for-byte across zero-live, ragged/None
         num_live_indices, and partial-quarter live_row_counts."""
         if jax.devices()[0].platform != "tpu":
             self.skipTest("native-SC gather requires a TPU SparseCore")
@@ -439,13 +440,54 @@ class NativeScGatherTest(absltest.TestCase):
         num_pages, page_size, topk = 8, 256, 2048
         phys_rows = page_size * 9 // 8
         cache_tokens = num_pages * page_size
-        unified_cache = jnp.asarray(
-            rng.integers(0, 2**31, (num_pages, phys_rows, 128), dtype=np.uint32)
+        unified_np = rng.integers(
+            0, 2**32, (num_pages, phys_rows, 128), dtype=np.uint32
         )
+        unified_cache = jnp.asarray(unified_np)
+        flat_tokens = unified_np.reshape(cache_tokens, 144)
+        flat_nope = flat_tokens[:, :128]
+        flat_rope = flat_tokens[:, 128:]
         edges = [0, 1, 63, 64, 65, 511, 512, 513, 1024, 1025, 1536, 2048]
         for rows in (16, 32, 48, 64):
             lengths = np.resize(np.array(edges, np.int32), rows)
-            for live in (0, 5 * topk + 173, rows * topk):
+            sample_idx = jnp.zeros((rows, topk), jnp.int32)
+            sample_cnt = jnp.asarray(lengths)
+
+            lowered_live = jax.jit(
+                lambda u, i, c, lv, _r=rows: native_sc_gather.dsa_gather_native_sc(
+                    u,
+                    None,
+                    i,
+                    out_size=_r * topk,
+                    atoms_per_batch=8,
+                    num_live_indices=lv,
+                    live_row_counts=c,
+                    ring_slots=4,
+                )
+            ).lower(unified_cache, sample_idx, sample_cnt, jnp.int32(rows * topk))
+            self.assertIn(
+                "_ring8_bulkidx_src_live_atoms",
+                str(lowered_live.compiler_ir()),
+            )
+
+            lowered_nolive = jax.jit(
+                lambda u, i, c, _r=rows: native_sc_gather.dsa_gather_native_sc(
+                    u,
+                    None,
+                    i,
+                    out_size=_r * topk,
+                    atoms_per_batch=8,
+                    num_live_indices=None,
+                    live_row_counts=c,
+                    ring_slots=4,
+                )
+            ).lower(unified_cache, sample_idx, sample_cnt)
+            self.assertIn(
+                "_ring8_bulkidx_src_atoms",
+                str(lowered_nolive.compiler_ir()),
+            )
+
+            for live in (None, 0, 5 * topk + 173, rows * topk):
                 for counts in (np.zeros_like(lengths), lengths, lengths[::-1]):
                     idx = rng.integers(0, cache_tokens, (rows, topk), np.int32)
                     got_n, got_r = jax.block_until_ready(
@@ -455,34 +497,35 @@ class NativeScGatherTest(absltest.TestCase):
                             jnp.asarray(idx),
                             out_size=idx.size,
                             atoms_per_batch=8,
-                            num_live_indices=jnp.int32(live),
+                            num_live_indices=(
+                                None if live is None else jnp.int32(live)
+                            ),
                             live_row_counts=jnp.asarray(counts),
                             ring_slots=4,
                         )
                     )
-                    ref_n, ref_r = jax.block_until_ready(
-                        native_sc_gather.dsa_gather_native_sc(
-                            unified_cache,
-                            None,
-                            jnp.asarray(idx),
-                            out_size=idx.size,
-                            atoms_per_batch=8,
-                            num_live_indices=jnp.int32(live),
-                            ring_slots=0,
-                        )
-                    )
-                    left = np.maximum(0, live - np.arange(rows) * topk)
-                    eff = np.minimum(counts, left)
+                    if live is None:
+                        eff = counts
+                    else:
+                        left = np.maximum(0, live - np.arange(rows) * topk)
+                        eff = np.minimum(counts, left)
                     valid = np.arange(topk) < eff[:, None]
-                    np.testing.assert_array_equal(
-                        np.asarray(got_n)[valid.ravel()],
-                        np.asarray(ref_n)[valid.ravel()],
-                    )
+                    if valid.any():
+                        np.testing.assert_array_equal(
+                            np.asarray(got_n)[valid.ravel()],
+                            flat_nope[idx[valid]],
+                        )
                     groups = np.arange(topk // 4) < (eff[:, None] // 4)
                     if groups.any():
+                        selected = idx.reshape(rows, -1, 4)[groups].ravel()
+                        expected_rope = (
+                            native_sc_cache_layout.pack_selected_rope_for_tc(
+                                flat_rope[selected]
+                            )
+                        )
                         np.testing.assert_array_equal(
                             np.asarray(got_r)[groups.ravel()],
-                            np.asarray(ref_r)[groups.ravel()],
+                            expected_rope,
                         )
 
 
@@ -582,7 +625,12 @@ class NativeScGatherCpuTest(absltest.TestCase):
         unified = jax.ShapeDtypeStruct((4, 288, 128), jnp.uint32)
         live = jax.ShapeDtypeStruct((), jnp.int32)
 
-        for rows, expect_bulkidx in ((32, True), (48, True), (128, False)):
+        for rows, expect_bulkidx in (
+            (32, True),
+            (48, True),
+            (128, False),
+            (1024, False),
+        ):
             idx = jax.ShapeDtypeStruct((rows, 2048), jnp.int32)
             counts = jax.ShapeDtypeStruct((rows,), jnp.int32)
 

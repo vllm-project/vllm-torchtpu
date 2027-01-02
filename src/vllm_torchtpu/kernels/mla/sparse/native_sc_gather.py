@@ -30,7 +30,10 @@ On generation-7 TPUs (v7x), the DMA-ring path (`_sring_kernel`, `ring_slots >=
     entries;
   - Zero VMEM NOPE copy and a compact `lax.fori_loop` ROPE transpose;
   - Double-buffered index staging (`2 * batch_rows`) so subcore VMEM stays
-    compact even for large query chunks.
+    compact for large query chunks, and a small-M unified bulk-index path
+    (`_sring_bulkidx_unified_kernel`, `batches_per_owner <= 8`) that packs
+    live 512-row index quarters directly on SparseCore and upgrades ring depth
+    to 8 when VMEM fits.
 """
 
 import functools
@@ -1263,18 +1266,33 @@ def dsa_gather_native_sc(
             and batches_per_owner <= 8
             and occurrences_per_batch == 512
         )
+        small_ring_slots = ring_slots
         if use_bulkidx_small:
             assert live_row_counts is not None
+
+            def _bulk_vmem_bytes(slots: int) -> int:
+                return 4 * (
+                    slots * step_rows * UNIFIED_TOKEN_WORDS
+                    + 2 * r_rows_step * 128
+                    + batches_per_owner * occurrences_per_batch
+                    + (num_batches + NUM_LANES)
+                    + 2 * batches_per_owner * NUM_LANES
+                )
+
             small_ring_slots = 8
-            bulk_vmem_bytes = 4 * (
-                small_ring_slots * step_rows * UNIFIED_TOKEN_WORDS
-                + 2 * r_rows_step * 128
-                + batches_per_owner * occurrences_per_batch
-                + (num_batches + NUM_LANES)
-                + 2 * batches_per_owner * NUM_LANES
-            )
-            if vmem_budget is not None and bulk_vmem_bytes > vmem_budget:
+            if (
+                vmem_budget is not None
+                and _bulk_vmem_bytes(small_ring_slots) > vmem_budget
+            ):
                 small_ring_slots = ring_slots
+            if (
+                vmem_budget is not None
+                and _bulk_vmem_bytes(small_ring_slots) > vmem_budget
+            ):
+                use_bulkidx_small = False
+
+        if use_bulkidx_small:
+            assert live_row_counts is not None
             eff_live_counts = jnp.asarray(live_row_counts, jnp.int32)
             if live:
                 row_starts = (
