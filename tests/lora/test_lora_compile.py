@@ -107,6 +107,7 @@ def _setup(cache_root):
         VLLM_DISABLE_COMPILE_CACHE="1",
         VLLM_USE_AOT_COMPILE="1",
         VLLM_USE_MEGA_AOT_ARTIFACT="0",
+        TPU_PRECOMPILE_PEER_REPLAY="0",
     )
     # The cache key hashes a ModelConfig that this test does not build.
     tpu_compiler.compute_tpu_compilation_hash = lambda config: "lora"

@@ -62,6 +62,14 @@ x-tests-plugin-defaults: &tests_plugin_defaults
 x-shape-single: &shape_single "${KUBE_SHAPE_SINGLE:-tpu7x-standard-1t/1x1x1}"
 x-shape-multi: &shape_multi "${KUBE_SHAPE_MULTI:-tpu7x-standard-4t/2x2x1}"
 
+# Split shape-bucket XLA compilations across TP ranks on the same host (2 ranks
+# on v7x 1t, 8 ranks on v7x 4t) so peers replay instead of compiling in lockstep.
+x-peer-replay-env: &peer_replay_env
+  TPU_PARALLEL_PRECOMPILE: "1"
+  TPU_PRECOMPILE_BIGGEST_FIRST: "1"
+  TPU_PRECOMPILE_PEER_REPLAY: "1"
+  TPU_PRECOMPILE_TRACE_FIRST: "1"
+
 # The `if` of the experimental model-folder PR steps; bootstrap.py sets the
 # variable. .buildkite/README.md ("Lanes, labels, and scheduling") has the rules.
 x-pr-experimental-models: &pr_experimental_models 'build.env("NIGHTLY") != "1" && "${CI_EXPERIMENTAL_MODEL_TESTS:-1}" == "1"'
@@ -83,6 +91,7 @@ steps:
         if: 'build.env("NIGHTLY") != "1"'
         parallelism: 8
         env:
+          <<: *peer_replay_env
           SHAPE: *shape_single
         plugins:
           - *kube_plugin
@@ -98,6 +107,7 @@ steps:
         if: 'build.env("NIGHTLY") != "1"'
         parallelism: 6
         env:
+          <<: *peer_replay_env
           SHAPE: *shape_multi
           # bktec splits over a plain `pytest --collect-only`; PYTEST_ADDOPTS
           # ensures only PR multichip examples are planned across shards.
@@ -123,6 +133,7 @@ steps:
         if: 'build.env("NIGHTLY") != "1"'
         parallelism: 4
         env:
+          <<: *peer_replay_env
           SHAPE: *shape_single
           # bktec splits over a plain `pytest --collect-only`, which does not
           # see the `-m` filter in test-cmd, so without this the nightly-only
@@ -144,6 +155,7 @@ steps:
         if: 'build.env("NIGHTLY") != "1"'
         parallelism: 2
         env:
+          <<: *peer_replay_env
           SHAPE: *shape_multi
           PYTEST_ADDOPTS: "-m 'not nightly and multichip'"
         plugins:
