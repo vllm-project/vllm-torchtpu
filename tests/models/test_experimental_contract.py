@@ -271,20 +271,23 @@ def test_experimental_import_boundaries() -> None:
     assert not bad, "\n".join(bad)
 
 
-def _env_reads(tree: ast.AST, package: str = "") -> list[int]:
-    """Lines that read the process environment: imports of `os.environ`,
-    `os.getenv` or an `envs` module, and every use of a name bound to one
-    (``os.environ[...]``, ``vllm_envs.X``, ``from vllm_torchtpu.envs import X``
-    then ``X``), so a marker on the import line does not cover the reads.
-    `package` is the module's package, for relative imports (``from ....
-    import envs``)."""
+def env_reads(tree: ast.AST, package: str = "") -> list[tuple[int, str, str | None]]:
+    """Each read of the process environment, as (line, name, key): imports of
+    `os.environ`, `os.getenv` or an `envs` module, and every use of a name
+    bound to one (``os.environ[...]``, ``vllm_envs.X``, ``from
+    vllm_torchtpu.envs import X`` then ``X``), so a marker on the import line
+    does not cover the reads. ``name`` is the dotted name read, its root
+    resolved to the module it is bound to (``vllm_torchtpu.envs.X``); ``key``
+    is the literal variable name handed to ``os.environ[...]``,
+    ``os.environ.get`` or ``os.getenv``, else None. `package` is the module's
+    package, for relative imports (``from .... import envs``)."""
     aliases: dict[str, str] = {"os": "os"}  # local name -> module it binds
-    lines = set()
+    reads: set[tuple[int, str, str | None]] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for a in node.names:
                 if a.name in _ENV_MODULES:
-                    lines.add(node.lineno)
+                    reads.add((node.lineno, a.name, None))
                 if a.asname:
                     aliases[a.asname] = a.name
                 else:
@@ -294,20 +297,40 @@ def _env_reads(tree: ast.AST, package: str = "") -> list[int]:
             for a in node.names:
                 full = f"{module}.{a.name}"
                 if full in _ENV_MODULES or module in _ENV_MODULES:
-                    lines.add(node.lineno)
+                    reads.add((node.lineno, full, None))
                     aliases[a.asname or a.name] = full
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute):
             dotted = _dotted(node, aliases)
-            if dotted and any(
-                dotted == m or dotted.startswith(f"{m}.") for m in _ENV_MODULES
-            ):
-                lines.add(node.lineno)
+            if dotted and _names_env(dotted):
+                reads.add((node.lineno, dotted, None))
         elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
             bound = aliases.get(node.id, "")
-            if any(bound == m or bound.startswith(f"{m}.") for m in _ENV_MODULES):
-                lines.add(node.lineno)
-    return sorted(lines)
+            if _names_env(bound):
+                reads.add((node.lineno, bound, None))
+        literal = name = None
+        if isinstance(node, ast.Subscript):
+            name, literal = _dotted(node.value, aliases), node.slice
+        elif isinstance(node, ast.Call) and node.args:
+            name, literal = _dotted(node.func, aliases), node.args[0]
+        if (
+            name in ("os.environ", "os.getenv", "os.environ.get")
+            and (name == "os.environ") == isinstance(node, ast.Subscript)
+            and isinstance(literal, ast.Constant)
+            and isinstance(literal.value, str)
+        ):
+            reads.add((node.lineno, name, literal.value))
+    return sorted(reads, key=lambda r: (r[0], r[1], r[2] or ""))
+
+
+def _names_env(dotted: str) -> bool:
+    """Whether the dotted name ``dotted`` is one of `_ENV_MODULES` or in one."""
+    return any(dotted == m or dotted.startswith(f"{m}.") for m in _ENV_MODULES)
+
+
+def _env_reads(tree: ast.AST, package: str = "") -> list[int]:
+    """The lines of `env_reads`."""
+    return sorted({line for line, _, _ in env_reads(tree, package)})
 
 
 def _dotted(node: ast.AST, aliases: dict[str, str]) -> str | None:
@@ -818,6 +841,37 @@ _EXP_PKG = f"{_PKG}.experimental"
 )
 def test_env_reads_controls(src, want, package) -> None:
     assert _env_reads(ast.parse(src), package) == want
+
+
+@pytest.mark.parametrize(
+    ("src", "want", "package"),
+    [
+        ('import os\nx = os.environ["X"]\n', {"X"}, ""),
+        ('import os\nx = os.environ.get("X", "")\n', {"X"}, ""),
+        ('from os import getenv\nx = getenv("X")\n', {"X"}, ""),
+        ("import os\nx = os.environ[name]\n", set(), ""),
+        ('import os\nx = os.path.join("X")\n', set(), ""),
+    ],
+)
+def test_env_reads_keys_controls(src, want, package) -> None:
+    keys = {key for _, _, key in env_reads(ast.parse(src), package) if key}
+    assert keys == want
+
+
+@pytest.mark.parametrize(
+    ("src", "want", "package"),
+    [
+        (
+            "import vllm_torchtpu\nx = vllm_torchtpu.envs.X\n",
+            "vllm_torchtpu.envs.X",
+            "",
+        ),
+        ("from vllm_torchtpu.envs import X\ny = X\n", "vllm_torchtpu.envs.X", ""),
+        ("from .... import envs\nx = envs.X\n", "vllm_torchtpu.envs.X", _EXP_PKG),
+    ],
+)
+def test_env_reads_names_controls(src, want, package) -> None:
+    assert want in {name for _, name, _ in env_reads(ast.parse(src), package)}
 
 
 @pytest.mark.parametrize(

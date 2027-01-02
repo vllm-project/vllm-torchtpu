@@ -323,7 +323,7 @@ def test_draft_forward_samples_and_records_q_per_chunk():
     # Each chunk's temperature upload, then its q's start row, holds its
     # host source until the runner's next input-staging fence.
     staged = [host.tolist() for host, _ in p.runner._unfenced_h2d_sources]
-    assert staged == [[[0.5], [0.0], [0.0], [0.0]], [0], [[1.5], [0.0]], [2]]
+    assert staged == [[0.5, 0.0, 0.0, 0.0], [0], [1.5, 0.0], [2]]
 
     # Live rows carry the request temperature, padding rows draft greedily;
     # the noise is [K, rows, V] so every Markov step reads a contiguous slice.
@@ -515,7 +515,9 @@ def test_draft_buckets_sample_up_to_the_reserved_rows(monkeypatch, bucket, sampl
     p._dflash_forward_and_sample = forward
     p._markov_sample_probs = sample
     rows = bucket // p.block_size
-    p._dummy_draft_forward(num_tokens=bucket, use_max_model_len=True, sync=True)
+    p._dummy_draft_forward(
+        num_tokens=bucket, use_max_model_len=True, sync=True, warmup=True
+    )
     precompile = ["greedy", "logits-only", "sample"] if sampled else ["greedy"]
     assert calls == precompile
     assert writes == ([(rows, [0])] if sampled else [])
@@ -565,24 +567,26 @@ def test_warmup_draft_probs_runs_the_verify_gather(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "sync,lockstep,graphs",
+    "sync,warmup,lockstep,graphs",
     [
-        (True, False, ["greedy", "logits-only", "sample"]),
+        (True, True, False, ["greedy", "logits-only", "sample"]),
         # Under lockstep no live forward runs the greedy graph, and the
         # sampling forward keeps the greedy chain a padding replay runs.
-        (True, True, ["logits", "sample"]),
-        (False, False, ["greedy"]),
-        (False, True, ["logits"]),
+        (True, True, True, ["logits", "sample"]),
+        # Syncing without warmup (profile_draft_ms) runs one graph.
+        (True, False, False, ["greedy"]),
+        (False, False, False, ["greedy"]),
+        (False, False, True, ["logits"]),
     ],
 )
 def test_dummy_draft_forward_precompiles_the_probabilistic_programs(
-    monkeypatch, sync, lockstep, graphs
+    monkeypatch, sync, warmup, lockstep, graphs
 ):
-    # Precompile (sync) runs the greedy graph, its logits variant and the
+    # Precompile (warmup) runs the greedy graph, its logits variant and the
     # sampling program, or the first sampled step compiles while serving.
-    # A padding replay (not sync) runs the greedy graph, or under EP-DP
-    # lockstep the logits variant a sampling rank runs, so the ranks'
-    # programs match.
+    # A non-warmup forward (profile_draft_ms or padding replay) runs the greedy
+    # graph, or under EP-DP lockstep the logits variant a sampling rank runs,
+    # so the ranks' programs match.
     K, V = 3, 5
     p = _probabilistic_proposer(num_reqs=1, K=K, V=V)
     p._dp_lockstep_sharded = lambda: lockstep
@@ -618,12 +622,15 @@ def test_dummy_draft_forward_precompiles_the_probabilistic_programs(
     p._dflash_forward_and_sample = forward
     p._markov_sample_probs = sample
     p._dummy_draft_forward(
-        num_tokens=2 * p.block_size, use_max_model_len=True, sync=sync
+        num_tokens=2 * p.block_size,
+        use_max_model_len=True,
+        sync=sync,
+        warmup=warmup,
     )
     assert calls == graphs
     # Precompile also writes the bucket's q to the buffer, which compiles
     # that write; it records no q for any request.
-    assert writes == ([(2, [0])] if sync else [])
+    assert writes == ([(2, [0])] if warmup else [])
     assert p._draft_probs_rows == {}
 
 
@@ -969,7 +976,12 @@ def test_replicated_drafter_under_tp_drafts_greedily(
     # Each rank of a replicated drafter keeps its own q while the runner pins
     # the draft tokens to rank 0's, so it drafts greedily (and then keeps
     # adaptive verification); a sharded drafter samples.
-    with mock.patch("vllm_torchtpu.spec_decode.dspark.logger") as log:
+    target_logger = (
+        "vllm_torchtpu.spec_decode.dflash.logger"
+        if warning == "sharded drafter"
+        else "vllm_torchtpu.spec_decode.dspark.logger"
+    )
+    with mock.patch(target_logger) as log:
         p = _make_proposer(
             {"dspark_noise_token_id": 7, **_LAYER_IDS},
             enable_adaptive_verification=True,

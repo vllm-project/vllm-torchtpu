@@ -486,6 +486,91 @@ def test_tp8_dcp4_decode_legs_need_the_hnd_layout(monkeypatch):
             validate_raiden_pd_config(_raiden_view(entry["legs"]["decode"]))
 
 
+# Linux's default ephemeral port range, pinned so that the check below does
+# not depend on the test host's sysctls.
+EPHEMERAL_PORT_RANGE = (32768, 60999)
+
+
+def _legs_as_launched(path: pathlib.Path):
+    """(label, serve_args, env) of every leg an entry launches: a point's
+    legs, and a gate's base point legs with the gate's serve argument
+    overrides, once per arm."""
+    if path in POINTS:
+        for name, leg in _load(path)["legs"].items():
+            yield name, leg["serve_args"], leg["env"]
+        return
+    gate = entries.load(path)
+    base = entries.point(entries.point_path(gate["base_point"]))
+    for arm, arm_override in gate["arm_serve_args_override"].items():
+        for name, leg in base["legs"].items():
+            args = entries.override_serve_args(
+                leg["serve_args"],
+                gate["legs"][name].get("serve_args_override", {}),
+            )
+            present = {k: v for k, v in arm_override.items() if k in args}
+            args = entries.override_serve_args(args, present)
+            yield f"{arm}/{name}", args, leg["env"]
+
+
+def _connectors(transfer: dict):
+    """A --kv-transfer-config and the connectors a TPUMultiConnector nests."""
+    yield transfer
+    for sub in transfer.get("kv_connector_extra_config", {}).get("connectors", []):
+        yield from _connectors(sub)
+
+
+@pytest.mark.parametrize("path", POINTS + GATES, ids=lambda p: p.stem)
+def test_offload_controller_ports_start_on_this_tree(path, monkeypatch):
+    """The Raiden offloading connector binds its controller on
+    raiden_controller_port plus the engine's local DP rank, and refuses to
+    start when that port is in the host's ephemeral range and not reserved
+    (raiden_store.refuse_ephemeral_ports). Every offloading leg's controller
+    ports must pass that check on an unreserved host with Linux's default
+    range, and must not be a port the leg already listens on (its API port,
+    its KV port, or its reshard and dispatch ports, one per local DP rank)."""
+    from vllm_torchtpu.offload import raiden_store
+
+    monkeypatch.setattr(
+        raiden_store, "_get_ephemeral_port_range", lambda *_: EPHEMERAL_PORT_RANGE
+    )
+    monkeypatch.setattr(raiden_store, "_get_reserved_port_ranges", lambda *_: ())
+    offloading_legs = 0
+    for label, args, env in _legs_as_launched(path):
+        connectors = list(_connectors(json.loads(_arg(args, "--kv-transfer-config"))))
+        ranks = range(int(_flag(args, "--data-parallel-size-local", "1")))
+        with monkeypatch.context() as m:
+            for name in (
+                "TPU_RAIDEN_RESHARD_PORT_BASE",
+                "TPU_RAIDEN_STORE_DISPATCH_PORT_BASE",
+            ):
+                m.delenv(name, raising=False)
+                if name in env:
+                    m.setenv(name, env[name])
+            reshard = int(envs.TPU_RAIDEN_RESHARD_PORT_BASE)
+            dispatch = int(envs.TPU_RAIDEN_STORE_DISPATCH_PORT_BASE)
+        others = {int(_arg(args, "--port"))}
+        others |= {int(c["kv_port"]) for c in connectors if "kv_port" in c}
+        others |= {reshard + r for r in ranks} | {dispatch + r for r in ranks}
+        for c in connectors:
+            if c["kv_connector"] != "TPURaidenOffloadingConnector":
+                continue
+            offloading_legs += 1
+            base = int(
+                c.get("kv_connector_extra_config", {}).get(
+                    "raiden_controller_port", raiden_store._DEFAULT_CONTROLLER_PORT
+                )
+            )
+            ports = [base + r for r in ranks]
+            try:
+                raiden_store.refuse_ephemeral_ports(ports)
+            except ValueError as e:
+                pytest.fail(f"{label}: the leg would not start: {e}")
+            assert not set(ports) & others, (label, ports, sorted(others))
+    # Every entry runs at least one offloading prefill leg, so the check above
+    # is never vacuous.
+    assert offloading_legs > 0
+
+
 @pytest.mark.parametrize("path", POINTS, ids=lambda p: p.stem)
 def test_point_legs_host_the_reshard_store_in_process(path, monkeypatch):
     """Every leg sets TPU_RAIDEN_RESHARD_IMPL=store: the engine serves its
