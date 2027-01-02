@@ -165,6 +165,7 @@ def _env_float(name: str, default: float) -> float:
 _PRE_SEND_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 _MAX_ATTEMPTS = max(1, _env_int("PROXY_MAX_ATTEMPTS", 5))
 _RETRY_BASE_DELAY_S = _env_float("PROXY_RETRY_BASE_DELAY_S", 0.5)
+_WARNED_PROMPT_TOKEN_IDS_FALLBACK = False
 
 
 def _log_unsafe_transport_failure(
@@ -260,6 +261,117 @@ def _replace_prompt_with_rendered_token_ids(req_data: dict, rendered: Any) -> di
     return req_data
 
 
+def _is_valid_token_id_list(token_ids: Any) -> bool:
+    return (
+        isinstance(token_ids, list)
+        and bool(token_ids)
+        and all(type(tid) is int and tid >= 0 for tid in token_ids)
+    )
+
+
+def _should_reuse_chat_prompt_token_ids(
+    api: str,
+    req_data: dict,
+    *,
+    enabled: bool = False,
+) -> bool:
+    if not enabled or api != "/v1/chat/completions":
+        return False
+    if req_data.get("echo") or req_data.get("return_prompt_text"):
+        return False
+    from vllm.renderers.chat_utils import has_non_text_content
+
+    return not has_non_text_content(req_data.get("messages"))
+
+
+def _compact_messages_for_token_reuse(req_data: dict) -> list[dict[str, Any]] | None:
+    """Return a minimal schema-valid placeholder messages list for Decode.
+
+    When Decode reuses ``kv_transfer_params["prompt_token_ids"]``, vLLM skips
+    chat templating and tokenization completely; compacting the large text
+    ``messages`` payload avoids redundant JSON serialization, TCP copy, and
+    Pydantic validation of multi-turn histories on the Decode hop.
+
+    Returns ``None`` when Decode still needs the message history (for example,
+    assistant turns carrying ``tool_calls`` counted by
+    ``count_history_tool_calls``) or when the final role cannot be represented
+    by a minimal placeholder.
+    """
+    messages = req_data.get("messages")
+    if isinstance(messages, list) and any(
+        isinstance(msg, dict)
+        and msg.get("role") == "assistant"
+        and msg.get("tool_calls")
+        for msg in messages
+    ):
+        return None
+    if req_data.get("add_generation_prompt", True) and not req_data.get(
+        "continue_final_message", False
+    ):
+        return [{"role": "user", "content": ""}]
+    if isinstance(messages, list) and messages:
+        last_msg = messages[-1]
+        if isinstance(last_msg, dict):
+            last_role = last_msg.get("role")
+            if last_role in ("user", "assistant", "system", "developer"):
+                return [{"role": last_role, "content": ""}]
+    return None
+
+
+def _warn_prompt_token_ids_fallback_once(prefill_response_json: dict) -> None:
+    """Log a one-shot warning when Prefill omits or returns bad prompt_token_ids."""
+    global _WARNED_PROMPT_TOKEN_IDS_FALLBACK
+    if _WARNED_PROMPT_TOKEN_IDS_FALLBACK:
+        return
+    _WARNED_PROMPT_TOKEN_IDS_FALLBACK = True
+    if "prompt_token_ids" not in prefill_response_json:
+        detail = "key 'prompt_token_ids' missing from Prefill response"
+    else:
+        raw = prefill_response_json.get("prompt_token_ids")
+        detail = f"unexpected prompt_token_ids type={type(raw).__name__}"
+        if isinstance(raw, list):
+            detail = f"{detail} len={len(raw)}"
+    logger.warning(
+        "--reuse-prompt-token-ids is enabled, but %s; falling back to "
+        "forwarding full messages to Decode (logged once).",
+        detail,
+    )
+
+
+def _prepare_decode_request(
+    req_data: dict,
+    kv_transfer_params: dict | None,
+    prefill_response_json: dict,
+    *,
+    reuse_prompt_token_ids: bool = False,
+    compact_messages: bool = False,
+) -> tuple[dict, int | None]:
+    """Build the Decode request payload, forwarding prefill prompt_token_ids.
+
+    ``reuse_prompt_token_ids`` is the precomputed per-request eligibility
+    decision from ``_should_reuse_chat_prompt_token_ids``.
+    """
+    decode_req_data = req_data.copy()
+    kv_params = dict(kv_transfer_params) if kv_transfer_params else {}
+    reused_count: int | None = None
+
+    if kv_params and reuse_prompt_token_ids:
+        prompt_token_ids = prefill_response_json.get("prompt_token_ids")
+        if _is_valid_token_id_list(prompt_token_ids):
+            kv_params["prompt_token_ids"] = prompt_token_ids
+            reused_count = len(prompt_token_ids)
+            if compact_messages:
+                compacted = _compact_messages_for_token_reuse(req_data)
+                if compacted is not None:
+                    decode_req_data["messages"] = compacted
+        else:
+            _warn_prompt_token_ids_fallback_once(prefill_response_json)
+
+    if kv_params:
+        decode_req_data["kv_transfer_params"] = kv_params
+    return decode_req_data, reused_count
+
+
 def _json_escape_non_ascii(text: str) -> bytes:
     """Encode text as ASCII bytes while preserving JSON string semantics."""
     if text.isascii():
@@ -352,11 +464,15 @@ async def lifespan(app: FastAPI):
         global_args.decode_routing,
         _proxy_latency_interval(),
     )
+    app.state.reuse_prompt_token_ids = global_args.reuse_prompt_token_ids
+    app.state.compact_decode_messages = global_args.compact_decode_messages
 
     print(
         f"Initialized {len(app.state.prefill_clients)} prefill clients "
         f"and {len(app.state.decode_clients)} decode clients "
-        f"(decode routing: {global_args.decode_routing})."
+        f"(decode routing: {global_args.decode_routing}, "
+        f"reuse_prompt_token_ids: {global_args.reuse_prompt_token_ids}, "
+        f"compact_decode_messages: {global_args.compact_decode_messages})."
     )
 
     yield
@@ -373,7 +489,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(lifespan=lifespan)
 
 
-def parse_args():
+def parse_args(argv: list[str] | None = None):
     parser = argparse.ArgumentParser()
 
     parser.add_argument("--port", type=int, default=8000)
@@ -405,8 +521,24 @@ def parse_args():
         help="How a request picks its decode instance once prefill returns: "
         "round_robin, or least_loaded (fewest requests in flight here).",
     )
+    parser.add_argument(
+        "--reuse-prompt-token-ids",
+        action="store_true",
+        default=False,
+        help="For plain-text /v1/chat/completions requests, ask Prefill for "
+        "prompt_token_ids and forward them to Decode in kv_transfer_params so "
+        "Decode skips chat templating and retokenization.",
+    )
+    parser.add_argument(
+        "--compact-decode-messages",
+        action="store_true",
+        default=False,
+        help="When --reuse-prompt-token-ids forwards prompt_token_ids, replace "
+        "Decode's messages payload with a minimal placeholder when safe (no "
+        "assistant tool_calls history and a standard final role).",
+    )
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     # Validate and pair hosts with ports
     if len(args.prefiller_hosts) != len(args.prefiller_ports):
@@ -448,6 +580,8 @@ async def send_request_to_prefill(
     req_data: dict,
     request_id: str,
     forwarded: dict | None = None,
+    *,
+    return_token_ids: bool = False,
 ):
     """
     Send a request to a service using a client from the pool.
@@ -456,6 +590,8 @@ async def send_request_to_prefill(
     # Must overwrite these for prefill workers.
     req_data["stream"] = False
     req_data["max_tokens"] = 1
+    if return_token_ids:
+        req_data["return_token_ids"] = True
     if "max_completion_tokens" in req_data:
         req_data["max_completion_tokens"] = 1
     if "stream_options" in req_data:
@@ -591,8 +727,18 @@ async def _handle_completions(api: str, request: Request):
             f"PERF PROXY prefill_send req_id={request_id} ts={t_prefill_send:.6f}",
             flush=True,
         )
+        reuse_enabled = request.app.state.reuse_prompt_token_ids
+        compact_enabled = request.app.state.compact_decode_messages
+        reuse_token_ids = _should_reuse_chat_prompt_token_ids(
+            api, req_data, enabled=reuse_enabled
+        )
         response = await send_request_to_prefill(
-            prefill_client_info, api, req_data, request_id, forwarded
+            prefill_client_info,
+            api,
+            req_data,
+            request_id,
+            forwarded,
+            return_token_ids=reuse_token_ids,
         )
         t_prefill_recv = time.time()
         t_prefill_recv_perf = time.perf_counter()
@@ -613,8 +759,18 @@ async def _handle_completions(api: str, request: Request):
             flush=True,
         )
 
-        if kv_transfer_params:
-            req_data["kv_transfer_params"] = kv_transfer_params
+        decode_req_data, reused_prompt_tokens = _prepare_decode_request(
+            req_data,
+            kv_transfer_params,
+            response_json,
+            reuse_prompt_token_ids=reuse_token_ids,
+            compact_messages=compact_enabled,
+        )
+        reused_log = (
+            f" reused_prompt_tokens={reused_prompt_tokens}"
+            if reused_prompt_tokens is not None
+            else ""
+        )
 
         # Pick the decode instance: the next in turn, or the least loaded.
         router = request.app.state.decode_router
@@ -639,12 +795,13 @@ async def _handle_completions(api: str, request: Request):
                 t_decode_send_perf = time.perf_counter()
                 print(
                     f"PERF PROXY decode_send req_id={request_id} "
-                    f"decode={decode_idx} ts={t_decode_send:.6f}{kv_uuid_log}",
+                    f"decode={decode_idx} ts={t_decode_send:.6f}"
+                    f"{kv_uuid_log}{reused_log}",
                     flush=True,
                 )
                 first = True
                 async for chunk in stream_from_decode(
-                    decode_client_info, api, req_data, request_id, forwarded
+                    decode_client_info, api, decode_req_data, request_id, forwarded
                 ):
                     if first:
                         t_first = time.time()
