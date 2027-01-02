@@ -522,12 +522,17 @@ def test_init_sets_the_window_vllm_calls_the_reorder_hook_with(monkeypatch, role
     assert s.cache_aware_window == PrefixAwareScheduler.WINDOW
 
 
-@pytest.mark.parametrize("vllm_window", [0, 64, 128])
-def test_init_warns_that_a_set_cache_aware_window_has_no_effect(
-    monkeypatch, vllm_window
+@pytest.mark.parametrize(
+    ("vllm_window", "window", "threshold"),
+    [(0, 64, 0.0), (16, 16, 0.5), (128, 128, 0.5)],
+)
+def test_init_reads_the_cache_aware_options_as_vllms_reorder_does(
+    monkeypatch, vllm_window, window, threshold
 ):
-    """A window vLLM set from --cache-aware-admission-window is replaced by
-    the promotion's, and __init__ says so; with none set it says nothing."""
+    """--cache-aware-admission-window sizes the promotion and
+    --cache-aware-admission-threshold (0.5 here) gates it, as they do vLLM's
+    reorder, so nothing warns that they are ignored; with the window unset
+    the promotion scores WINDOW requests on every step."""
     warnings = []
     monkeypatch.setattr(
         prefix_aware_scheduler.logger,
@@ -535,16 +540,50 @@ def test_init_warns_that_a_set_cache_aware_window_has_no_effect(
         lambda msg, *args, **kwargs: warnings.append(msg % args),
     )
     s = _init_with(monkeypatch, None, cache_aware_window=vllm_window)
-    assert s.cache_aware_window == PrefixAwareScheduler.WINDOW
-    if not vllm_window:
-        assert warnings == []
-        return
-    assert warnings == [
-        "PrefixAwareScheduler replaces vLLM's cache-aware reorder, so "
-        f"--cache-aware-admission-window {vllm_window} and "
-        "--cache-aware-admission-threshold 0.5 have no effect (its warmest-first "
-        "promotion uses a window of 64)."
+    assert (s.WINDOW, s._paw_threshold, s.cache_aware_window) == (
+        window,
+        threshold,
+        window,
+    )
+    assert PrefixAwareScheduler.WINDOW == 64
+    assert warnings == []
+
+
+@pytest.mark.parametrize(
+    ("usage", "threshold", "promoted"),
+    [(0.4, 0.5, False), (0.5, 0.5, True), (0.9, 0.5, True), (0.0, 0.0, True)],
+)
+def test_the_cache_aware_threshold_gates_the_promotion(usage, threshold, promoted):
+    """Below the threshold no queue is promoted, as vLLM's reorder does not
+    run below it; at or above it, or with no threshold, the warmest goes first."""
+    now = time.time()
+    holding = [
+        _make_request("hold_cold", arrival_time=now - 10),
+        _make_request("hold_warm", arrival_time=now - 5),
     ]
+    queued = [
+        _make_request("cold", arrival_time=now - 10),
+        _make_request("warm", arrival_time=now - 5),
+    ]
+    s = _make_scheduler(holding + queued, {"hold_warm": 900, "warm": 900}, window=16)
+    s.waiting = FCFSRequestQueue()
+    for r in queued:
+        s.waiting.add_request(r)
+    for r in holding:
+        s.kv_holding_waiting.add_request(r)
+    s._is_kv_consumer = True
+    s._paw_threshold = threshold
+    s.kv_cache_manager.usage = usage
+
+    s._reorder_waiting_by_cached_prefix()
+    order = (
+        [r.request_id for r in s.kv_holding_waiting],
+        [r.request_id for r in s.waiting],
+    )
+    if promoted:
+        assert order == (["hold_warm", "hold_cold"], ["warm", "cold"])
+    else:
+        assert order == (["hold_cold", "hold_warm"], ["cold", "warm"])
 
 
 @pytest.mark.parametrize("role", [None, "kv_producer", "kv_both"])
