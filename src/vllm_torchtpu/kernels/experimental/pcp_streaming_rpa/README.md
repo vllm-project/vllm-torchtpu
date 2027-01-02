@@ -128,7 +128,13 @@ The production path is intentionally narrow:
   block is at most 256 tokens of a `SEQ_ALONG_LANE` cache, else one). The
   kernel logs the block it picks
   ("PCP streaming attention history block: ...") and names the history
-  kernel after it (`_kv{N}`, `_lean`).
+  kernel after it (`_kv{N}`, `_lean`). `TPU_PCP_ATTN_DENSE_STATE=1` keeps
+  the history pass's running softmax sum lane-dense (bit-identical, `_dl`),
+  which frees the VMEM for 4-page blocks as one 256-row Q step; a request's
+  last, partial block then runs as half-block updates. 4 pages are meant for
+  long-context prefill (large steps over long histories, `auto` stays at 2):
+  at small steps with short histories (2 x 2048 new tokens, 1024-3072 cached
+  tokens) their history pass is x1.05-1.14 of the 2-page block's.
 - `head_dim == 64` and attention sinks are not supported.
 - The current pass captures fresh KV while attention consumes the ring; the
   cache writeback completes before the history pass begins.

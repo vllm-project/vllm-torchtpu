@@ -56,6 +56,10 @@ TPU_HBM_ROW_TILE = 16
 ONLINE_STATE_PADDED_LANES = 128
 # KV pages each attention pass keeps in VMEM; the ring rotates through them.
 KV_RING_SLOTS = 3
+# Q rows per slab of a lane-dense online-softmax state: row r sits in lane
+# r % 128 of slab r // 128, so one vreg holds 128 rows x 8 heads instead of
+# one row's 8 heads replicated over the lanes.
+DENSE_STATE_ROWS = 128
 TPU_KV_DMA_ALIGNMENT = 128
 KVLayout = batched_rpa_configs.KVLayout
 
@@ -434,6 +438,9 @@ def _consume_scheduled_kv_page_multi_head(
     causal_sub_blocks=1,
     causal_unmasked=False,
     causal_full_block=False,
+    dense_l=False,
+    kv_tokens=None,
+    kv_token_offset=0,
 ):
     """Fold one scheduled KV block into the online softmax state of all heads.
 
@@ -455,6 +462,13 @@ def _consume_scheduled_kv_page_multi_head(
     causal_full_block: causal pass only; the caller checked that the Q tile
         is full and every token slot of the block holds valid KV, so only the
         causal position mask remains (bit-identical to the full masks).
+    dense_l: l_scratch_ref holds the running sum lane-dense (see
+        _pack_rows_to_lanes): the same values and arithmetic, 1/128 of the
+        padded state's loads and stores.
+    kv_tokens: SEQ_ALONG_LANE non-causal blocks only; fold just kv_tokens
+        token slots of the block from slot kv_token_offset (a multiple of
+        kv_tokens, may be traced), so a tail block with few valid pages costs
+        narrower updates. None: the whole block.
     """
     masked_causal = causal and not causal_unmasked
     # The causal position mask alone: validity masks select everything.
@@ -504,8 +518,10 @@ def _consume_scheduled_kv_page_multi_head(
             consumer_rank, lane, RuntimeScheduleField.KV_VALID_LEN
         ]
     q_per_kv = q_vmem_ref.shape[2]
+    if kv_tokens is not None and (causal or kv_layout != KVLayout.SEQ_ALONG_LANE):
+        raise ValueError("kv_tokens applies to SEQ_ALONG_LANE history blocks only.")
     if kv_layout == KVLayout.SEQ_ALONG_LANE:
-        kv_block_tokens = kv_vmem_ref.shape[-1]
+        kv_block_tokens = kv_vmem_ref.shape[-1] if kv_tokens is None else kv_tokens
     else:
         page_size = kv_vmem_ref.shape[2]
         kv_block_tokens = kv_vmem_ref.shape[1] * page_size
@@ -556,12 +572,25 @@ def _consume_scheduled_kv_page_multi_head(
                 :,
                 :,
             ][...]
-            l_head = l_scratch_ref.at[
-                kv_head_idx,
-                pl.ds(q_start, q_compute_size),
-                :,
-                :,
-            ][...]
+            dense_start = None
+            if dense_l:
+                dense_start = pl.multiple_of(
+                    q_compute_idx * (q_compute_size // DENSE_STATE_ROWS),
+                    q_compute_size // DENSE_STATE_ROWS,
+                )
+                l_head = l_scratch_ref.at[
+                    kv_head_idx,
+                    pl.ds(dense_start, q_compute_size // DENSE_STATE_ROWS),
+                    :,
+                    :,
+                ][...]
+            else:
+                l_head = l_scratch_ref.at[
+                    kv_head_idx,
+                    pl.ds(q_start, q_compute_size),
+                    :,
+                    :,
+                ][...]
             acc_head = acc_scratch_ref.at[
                 kv_head_idx,
                 pl.ds(q_start, q_compute_size),
@@ -681,7 +710,13 @@ def _consume_scheduled_kv_page_multi_head(
             if masked_causal and not position_mask_only:
                 p = jnp.where(row_active, p, 0.0)
                 alpha = jnp.where(row_active, alpha, 1.0)
-            l_next = alpha * l_head + jnp.sum(p, axis=2, keepdims=True)
+            if dense_l:
+                # Same per-row arithmetic (alpha * l + sum) on the packed rows.
+                l_next = _pack_rows_to_lanes(alpha) * l_head + _pack_rows_to_lanes(
+                    jnp.sum(p, axis=2, keepdims=True)
+                )
+            else:
+                l_next = alpha * l_head + jnp.sum(p, axis=2, keepdims=True)
             if kv_layout == KVLayout.SEQ_ALONG_LANE:
                 pv_dimensions = (((2,), (1,)), ((), ()))
             else:
@@ -701,12 +736,20 @@ def _consume_scheduled_kv_page_multi_head(
                 :,
                 :,
             ][...] = m_next
-            l_scratch_ref.at[
-                kv_head_idx,
-                pl.ds(q_start, q_compute_size),
-                :,
-                :,
-            ][...] = l_next
+            if dense_l:
+                l_scratch_ref.at[
+                    kv_head_idx,
+                    pl.ds(dense_start, q_compute_size // DENSE_STATE_ROWS),
+                    :,
+                    :,
+                ][...] = l_next
+            else:
+                l_scratch_ref.at[
+                    kv_head_idx,
+                    pl.ds(q_start, q_compute_size),
+                    :,
+                    :,
+                ][...] = l_next
             acc_scratch_ref.at[
                 kv_head_idx,
                 pl.ds(q_start, q_compute_size),
@@ -726,12 +769,21 @@ def _consume_scheduled_kv_page_multi_head(
     if kv_layout == KVLayout.SEQ_ALONG_LANE:
         head_dim = kv_vmem_ref.shape[3] * kv_vmem_ref.shape[4]
         for kv_head_idx in range(q_vmem_ref.shape[1]):
-            k = kv_vmem_ref[slot, 0, 2 * kv_head_idx, :, :, :].reshape(
-                head_dim, kv_block_tokens
-            )
-            v = kv_vmem_ref[slot, 0, 2 * kv_head_idx + 1, :, :, :].reshape(
-                head_dim, kv_block_tokens
-            )
+            if kv_tokens is None:
+                k = kv_vmem_ref[slot, 0, 2 * kv_head_idx, :, :, :].reshape(
+                    head_dim, kv_block_tokens
+                )
+                v = kv_vmem_ref[slot, 0, 2 * kv_head_idx + 1, :, :, :].reshape(
+                    head_dim, kv_block_tokens
+                )
+            else:
+                tokens = pl.ds(pl.multiple_of(kv_token_offset, kv_tokens), kv_tokens)
+                k = kv_vmem_ref[slot, 0, 2 * kv_head_idx, :, :, tokens].reshape(
+                    head_dim, kv_block_tokens
+                )
+                v = kv_vmem_ref[slot, 0, 2 * kv_head_idx + 1, :, :, tokens].reshape(
+                    head_dim, kv_block_tokens
+                )
             _consume_kv_head(k, v, kv_head_idx)
     else:
         heads_per_group = kv_vmem_ref.shape[4] // 2
@@ -746,6 +798,27 @@ def _consume_scheduled_kv_page_multi_head(
                 _consume_kv_head(k, v, kv_head_idx)
 
 
+def _pack_rows_to_lanes(values):
+    """Lane-replicated per-row values -> the lane-dense state layout.
+
+    values: [rows, q_per_kv, lanes] with every lane of a row equal (lanes 1 or
+    128, as an online-softmax reduction or the padded state gives them), rows
+    a multiple of DENSE_STATE_ROWS. Returns [rows // DENSE_STATE_ROWS,
+    q_per_kv, DENSE_STATE_ROWS] holding row r in lane r % DENSE_STATE_ROWS of
+    slab r // DENSE_STATE_ROWS. One select per row vreg; values unchanged.
+    """
+    rows, q_per_kv = values.shape[0], values.shape[1]
+    lane = lax.broadcasted_iota(jnp.int32, (q_per_kv, DENSE_STATE_ROWS), 1)
+    slabs = []
+    for slab in range(rows // DENSE_STATE_ROWS):
+        base = slab * DENSE_STATE_ROWS
+        packed = jnp.broadcast_to(values[base], (q_per_kv, DENSE_STATE_ROWS))
+        for row in range(1, DENSE_STATE_ROWS):
+            packed = jnp.where(lane == row, values[base + row], packed)
+        slabs.append(packed)
+    return jnp.stack(slabs)
+
+
 def _reset_multi_head_online_state(m_scratch_ref, l_scratch_ref, acc_scratch_ref):
     # Keep the hot online-softmax loop identical to origin/main while making
     # an all-masked first ring page well-defined: max(finite_min, -inf) stays
@@ -758,7 +831,63 @@ def _reset_multi_head_online_state(m_scratch_ref, l_scratch_ref, acc_scratch_ref
     acc_scratch_ref[...] = jnp.zeros(acc_scratch_ref.shape, dtype=jnp.float32)
 
 
-def _write_multi_head_output_from_state(o_vmem_ref, l_scratch_ref, acc_scratch_ref):
+def _write_multi_head_output_from_dense_state(
+    o_vmem_ref, l_scratch_ref, acc_scratch_ref
+):
+    """_write_multi_head_output_from_state for a lane-dense l scratch: each
+    row's l broadcast from its lane, the same division per element."""
+    kv_heads, slabs, q_per_kv, _ = l_scratch_ref.shape
+    head_dim = acc_scratch_ref.shape[-1]
+
+    def _write_slab(idx, carry):
+        kv_head_idx = idx // slabs
+        slab = idx % slabs
+        l_slab = l_scratch_ref[kv_head_idx, slab]
+        for row in range(DENSE_STATE_ROWS):
+            q_row = slab * DENSE_STATE_ROWS + row
+            l_row = jnp.broadcast_to(l_slab[:, row : row + 1], (q_per_kv, head_dim))
+            acc_row = acc_scratch_ref[kv_head_idx, q_row]
+            o_vmem_ref[q_row, kv_head_idx] = jnp.where(
+                l_row > 0, acc_row / l_row, 0.0
+            ).astype(o_vmem_ref.dtype)
+        return carry
+
+    lax.fori_loop(0, kv_heads * slabs, _write_slab, jnp.array(0, dtype=jnp.int32))
+
+
+def _pack_state_rows_into(dense_ref, padded_ref):
+    """Pack padded per-row state (lane-replicated, the first
+    ONLINE_STATE_PADDED_LANES lanes of padded_ref [kv_heads, rows, q_per_kv,
+    >= 128]) into the lane-dense dense_ref [kv_heads, rows // 128, q_per_kv,
+    128]."""
+    kv_heads, slabs = dense_ref.shape[0], dense_ref.shape[1]
+
+    def _pack_slab(idx, carry):
+        kv_head_idx = idx // slabs
+        slab = idx % slabs
+        rows = padded_ref.at[
+            kv_head_idx,
+            pl.ds(
+                pl.multiple_of(slab * DENSE_STATE_ROWS, DENSE_STATE_ROWS),
+                DENSE_STATE_ROWS,
+            ),
+            :,
+            pl.ds(0, ONLINE_STATE_PADDED_LANES),
+        ][...]
+        dense_ref[kv_head_idx, slab] = _pack_rows_to_lanes(rows)[0]
+        return carry
+
+    lax.fori_loop(0, kv_heads * slabs, _pack_slab, jnp.array(0, dtype=jnp.int32))
+
+
+def _write_multi_head_output_from_state(
+    o_vmem_ref, l_scratch_ref, acc_scratch_ref, dense_l=False
+):
+    if dense_l:
+        _write_multi_head_output_from_dense_state(
+            o_vmem_ref, l_scratch_ref, acc_scratch_ref
+        )
+        return
     l_state = l_scratch_ref.at[:, :, :, 0][...]
     l_values = jnp.transpose(l_state, (1, 0, 2))[..., None]
     acc = jnp.transpose(acc_scratch_ref[...], (1, 0, 2, 3))
@@ -844,7 +973,14 @@ def _load_multi_head_online_state_tile(
     acc_scratch_ref,
     q_hbm_offset,
     q_tile_size,
+    dense_l=False,
 ):
+    """Reset the state scratch, then load the tile's rows from HBM.
+
+    dense_l: l_scratch_ref is lane-dense. The padded l rows are staged in the
+    acc scratch's first lanes (zero past the tile after the reset), packed,
+    and then overwritten by the acc load.
+    """
     _reset_multi_head_online_state(m_scratch_ref, l_scratch_ref, acc_scratch_ref)
 
     @pl.when(q_tile_size > 0)
@@ -866,6 +1002,20 @@ def _load_multi_head_online_state_tile(
         )
         m_load.start()
         m_load.wait()
+        if dense_l:
+            l_dst = acc_scratch_ref.at[
+                :,
+                pl.ds(0, q_tile_size),
+                :,
+                pl.ds(0, ONLINE_STATE_PADDED_LANES),
+            ]
+        else:
+            l_dst = l_scratch_ref.at[
+                :,
+                pl.ds(0, q_tile_size),
+                :,
+                :,
+            ]
         l_load = pltpu.make_async_copy(
             src_ref=l_ref.at[
                 :,
@@ -873,16 +1023,13 @@ def _load_multi_head_online_state_tile(
                 :,
                 :,
             ],
-            dst_ref=l_scratch_ref.at[
-                :,
-                pl.ds(0, q_tile_size),
-                :,
-                :,
-            ],
+            dst_ref=l_dst,
             sem=local_dma_sem,
         )
         l_load.start()
         l_load.wait()
+        if dense_l:
+            _pack_state_rows_into(l_scratch_ref, acc_scratch_ref)
         acc_load = pltpu.make_async_copy(
             src_ref=acc_ref.at[
                 :,
@@ -1591,6 +1738,34 @@ def _load_local_history_kv_block_packed(
         copy.wait()
 
 
+class _EitherRemoteCopy:
+    """One of two remote copies on the same semaphores, picked by a traced
+    flag that is equal on both ends of each copy."""
+
+    def __init__(self, use_first, first, second):
+        self._use_first = use_first
+        self._first = first
+        self._second = second
+
+    def _either(self, method):
+        @pl.when(self._use_first)
+        def _first():
+            getattr(self._first, method)()
+
+        @pl.when(jnp.logical_not(self._use_first))
+        def _second():
+            getattr(self._second, method)()
+
+    def start(self):
+        self._either("start")
+
+    def wait_send(self):
+        self._either("wait_send")
+
+    def wait_recv(self):
+        self._either("wait_recv")
+
+
 def _mesh_device_id(mesh_axis_names, pcp_axis_name, pcp_rank):
     return tuple(
         pcp_rank if axis_name == pcp_axis_name else lax.axis_index(axis_name)
@@ -1652,6 +1827,7 @@ def _run_pcp_page_groups_multi_head(
     lean=False,
     causal_kv_groups=1,
     causal_fast_blocks=False,
+    dense_l=False,
 ):
     """Run every active page group of one pass.
 
@@ -1669,6 +1845,9 @@ def _run_pcp_page_groups_multi_head(
     causal_fast_blocks (causal pass): update blocks that every Q row of the
     tile fully sees without masks, and blocks of a full Q tile whose token
     slots are all valid with the causal position mask only (bit-identical).
+    dense_l (history pass): the running sum l lives lane-dense in
+    l_scratch_ref (same values; see _pack_rows_to_lanes), and blocks of an
+    even 4+ pages fold a tail block's valid pages in half-block updates.
     """
     if state_mode not in ("current", "history"):
         raise ValueError(f"Unsupported PCP state mode: {state_mode}")
@@ -1690,8 +1869,18 @@ def _run_pcp_page_groups_multi_head(
         )
     if causal_fast_blocks and not causal:
         raise ValueError("causal_fast_blocks applies to the causal pass only.")
+    if dense_l and causal:
+        raise ValueError("dense_l applies to the history pass only.")
     causal_groups = causal_kv_groups if causal else 1
     history_blocks = state_mode == "history" and (kv_pages_per_block > 1 or lean)
+    # With the lane-dense sum, blocks of an even 4+ pages fold a tail block
+    # in half-block updates (SEQ_ALONG_LANE).
+    half_tail_blocks = (
+        dense_l
+        and kv_pages_per_block >= 4
+        and kv_pages_per_block % 2 == 0
+        and kv_layout == KVLayout.SEQ_ALONG_LANE
+    )
     q_steps = q_vmem_ref.shape[0] // q_compute_size
     unroll_q_steps = True if q_unroll is None or q_unroll >= q_steps else q_unroll
     my_id = lax.axis_index(pcp_axis_name)
@@ -1798,6 +1987,7 @@ def _run_pcp_page_groups_multi_head(
                     acc_scratch_ref,
                     q_hbm_offset,
                     q_tile_size,
+                    dense_l=dense_l,
                 )
 
         @pl.when(group_load_q)
@@ -1945,10 +2135,29 @@ def _run_pcp_page_groups_multi_head(
                 device_id=next_device_id,
                 device_id_type=pl.DeviceIdType.MESH,
             )
+            ring_op = remote_op
+            if half_tail_blocks:
+                # A tail block with at most half its pages valid (the same
+                # group, so the same count, on every rank) passes only that
+                # half of the slot on: the half-block updates read no more.
+                assert history_valid_pages is not None
+                ring_tokens = pl.ds(0, (kv_pages_per_block // 2) * page_size)
+                ring_op = _EitherRemoteCopy(
+                    history_valid_pages <= kv_pages_per_block // 2,
+                    pltpu.make_async_remote_copy(
+                        src_ref=kv_group_ref.at[curr_slot, :, :, :, :, ring_tokens],
+                        dst_ref=kv_group_ref.at[next_slot, :, :, :, :, ring_tokens],
+                        send_sem=remote_send_sems.at[lane, safe_round_idx],
+                        recv_sem=remote_recv_sems.at[lane, safe_round_idx],
+                        device_id=next_device_id,
+                        device_id_type=pl.DeviceIdType.MESH,
+                    ),
+                    remote_op,
+                )
 
             @pl.when(round_idx < pcp_size - 1)
             def _start_remote_copy():
-                remote_op.start()
+                ring_op.start()
 
             if causal_groups > 1:
                 # Each group captures its own rows from its token range of
@@ -2063,6 +2272,8 @@ def _run_pcp_page_groups_multi_head(
                 lean_masks=lean and causal,
                 unroll_q_steps=unroll_q_steps,
             )
+            if dense_l:
+                consume = functools.partial(consume, dense_l=True)
             if causal_groups > 1:
                 consume = functools.partial(consume, causal_sub_blocks=causal_groups)
             if causal_fast_blocks:
@@ -2088,6 +2299,42 @@ def _run_pcp_page_groups_multi_head(
                 def _consume_masked_block():
                     consume()
 
+            elif history_blocks and kv_pages_per_block > 1 and half_tail_blocks:
+                # A tail block folds its valid pages in half-block updates (a
+                # rolled loop: one more copy of the update code, not two), so
+                # it costs about what the half-size block's updates cost. Each
+                # half masks its missing pages, even a half with none missing
+                # (the half-size block's full block runs unmasked): an unmasked
+                # copy of the update for such halves adds program size that
+                # costs every call more than the mask costs the halves.
+                assert history_valid_pages is not None
+                half_pages = kv_pages_per_block // 2
+                full_block = history_valid_pages == kv_pages_per_block
+
+                @pl.when(full_block)
+                def _consume_full_block():
+                    consume()
+
+                @pl.when(jnp.logical_not(full_block))
+                def _consume_tail_block():
+                    def _consume_half(half, carry):
+                        half_valid_pages = jnp.clip(
+                            history_valid_pages - half * half_pages, 0, half_pages
+                        )
+                        consume(
+                            kv_valid_tokens=half_valid_pages * page_size,
+                            kv_tokens=half_pages * page_size,
+                            kv_token_offset=half * (half_pages * page_size),
+                        )
+                        return carry
+
+                    lax.fori_loop(
+                        0,
+                        (history_valid_pages + half_pages - 1) // half_pages,
+                        _consume_half,
+                        jnp.array(0, dtype=jnp.int32),
+                    )
+
             elif history_blocks and kv_pages_per_block > 1:
                 full_block = history_valid_pages == kv_pages_per_block
 
@@ -2110,7 +2357,7 @@ def _run_pcp_page_groups_multi_head(
 
             @pl.when(round_idx < pcp_size - 1)
             def _finish_remote_copy():
-                remote_op.wait_send()
+                ring_op.wait_send()
 
                 @pl.when(round_idx < pcp_size - 3)
                 def _signal_prev_device():
@@ -2121,7 +2368,7 @@ def _run_pcp_page_groups_multi_head(
                         device_id_type=pl.DeviceIdType.MESH,
                     )
 
-                remote_op.wait_recv()
+                ring_op.wait_recv()
 
             return jnp.array(0, dtype=jnp.int32)
 
@@ -2172,7 +2419,7 @@ def _run_pcp_page_groups_multi_head(
             @pl.when(store_q_tile_size > 0)
             def _write_and_store_history_output():
                 _write_multi_head_output_from_state(
-                    q_vmem_ref, l_scratch_ref, acc_scratch_ref
+                    q_vmem_ref, l_scratch_ref, acc_scratch_ref, dense_l=dense_l
                 )
                 _store_compact_output_tile_multi_head(
                     o_ref,
@@ -2352,6 +2599,7 @@ def _pcp_streaming_attention_history_output_page_groups_multi_head_kernel(
     fp8_k=False,
     fp8_v=False,
     lean=False,
+    dense_l=False,
 ):
     """History no-causal PCP body initialized from current state.
 
@@ -2414,6 +2662,7 @@ def _pcp_streaming_attention_history_output_page_groups_multi_head_kernel(
             fp8_k=fp8_k,
             fp8_v=fp8_v,
             lean=lean,
+            dense_l=dense_l,
         )
 
 
@@ -2716,13 +2965,17 @@ def current_kernel_name(causal_kv_groups: int, fast_blocks: bool, lean: bool) ->
     )
 
 
-def history_kernel_name(kv_pages_per_block: int, lean: bool) -> str:
-    """Name of the history pass's Pallas kernel: its KV pages per block and
-    lean show as the suffixes ``_kv{N}`` (N > 1) and ``_lean``."""
+def history_kernel_name(
+    kv_pages_per_block: int, lean: bool, dense_l: bool = False
+) -> str:
+    """Name of the history pass's Pallas kernel: its KV pages per block,
+    lean and a lane-dense running sum show as the suffixes ``_kv{N}``
+    (N > 1), ``_lean`` and ``_dl``."""
     return (
         "pcp_streaming_attention_history_output_page_groups_multi_head"
         + (f"_kv{kv_pages_per_block}" if kv_pages_per_block > 1 else "")
         + ("_lean" if lean else "")
+        + ("_dl" if dense_l else "")
     )
 
 
@@ -2754,6 +3007,7 @@ def _pcp_streaming_attention_history_output_page_groups_multi_head_pallas_call(
     fp8_k: bool = False,
     fp8_v: bool = False,
     lean: bool = False,
+    dense_l: bool = False,
 ):
     kv_heads = q_multi_head.shape[1]
     q_per_kv = q_multi_head.shape[2]
@@ -2793,6 +3047,22 @@ def _pcp_streaming_attention_history_output_page_groups_multi_head_pallas_call(
         q_per_kv,
         ONLINE_STATE_PADDED_LANES,
     )
+    if dense_l and (
+        q_block_size % DENSE_STATE_ROWS
+        or q_compute_size % DENSE_STATE_ROWS
+        or head_dim < ONLINE_STATE_PADDED_LANES
+    ):
+        raise ValueError(
+            "A lane-dense history state needs Q tiles and steps of whole "
+            f"{DENSE_STATE_ROWS}-row slabs and head_dim >= "
+            f"{ONLINE_STATE_PADDED_LANES}: {q_block_size=} {q_compute_size=} "
+            f"{head_dim=}."
+        )
+    state_l_scratch_shape = (
+        (kv_heads, q_block_size // DENSE_STATE_ROWS, q_per_kv, DENSE_STATE_ROWS)
+        if dense_l
+        else state_lm_scratch_shape
+    )
     state_acc_scratch_shape = (kv_heads, q_block_size, q_per_kv, head_dim)
     return pl.pallas_call(
         functools.partial(
@@ -2817,6 +3087,7 @@ def _pcp_streaming_attention_history_output_page_groups_multi_head_pallas_call(
             fp8_k=fp8_k,
             fp8_v=fp8_v,
             lean=lean,
+            dense_l=dense_l,
         ),
         out_shape=jax.ShapeDtypeStruct(q_multi_head.shape, q_multi_head.dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -2853,7 +3124,7 @@ def _pcp_streaming_attention_history_output_page_groups_multi_head_pallas_call(
                 ),
                 pltpu.VMEM(kv_vmem_shape, kv_cache_local.dtype),
                 pltpu.VMEM(state_lm_scratch_shape, jnp.float32),
-                pltpu.VMEM(state_lm_scratch_shape, jnp.float32),
+                pltpu.VMEM(state_l_scratch_shape, jnp.float32),
                 pltpu.VMEM(state_acc_scratch_shape, jnp.float32),
             ),
             grid=(1,),
@@ -2862,7 +3133,7 @@ def _pcp_streaming_attention_history_output_page_groups_multi_head_pallas_call(
             vmem_limit_bytes=pltpu.get_tpu_info().vmem_capacity_bytes
         ),
         input_output_aliases={1: 0},
-        name=history_kernel_name(kv_pages_per_block, lean),
+        name=history_kernel_name(kv_pages_per_block, lean, dense_l),
     )(
         pass_meta,
         q_multi_head,
@@ -3011,18 +3282,21 @@ def history_kv_block_vmem_bytes(
     page_size: int,
     kv_page_bytes: int,
     q_itemsize: int,
+    dense_l: bool = False,
 ) -> int:
     """Estimated VMEM of the history pass: scratch plus score spills.
 
     unrolled_q_rows is the Q rows of the steps unrolled together (q_unroll x
     q_compute_size); their score tiles spill to VMEM at the same time.
+    dense_l: the running sum is lane-dense (one f32 per row and head).
     """
     q_tile = q_block_size * kv_heads * q_per_kv * head_dim * q_itemsize
+    l_lanes = 1 if dense_l else ONLINE_STATE_PADDED_LANES
     state = (
         kv_heads
         * q_block_size
         * q_per_kv
-        * (2 * ONLINE_STATE_PADDED_LANES + head_dim)
+        * (ONLINE_STATE_PADDED_LANES + l_lanes + head_dim)
         * 4
     )
     kv_slots = KV_RING_SLOTS * kv_pages * kv_page_bytes
@@ -3047,6 +3321,7 @@ def select_history_kv_block(
     vmem_capacity_bytes: int,
     one_page_q_compute_size: int | None = None,
     auto_kv_pages: int = PCP_HISTORY_AUTO_KV_PAGES,
+    dense_l: bool = False,
 ) -> HistoryKvBlock:
     """Pick the history-pass block.
 
@@ -3073,6 +3348,7 @@ def select_history_kv_block(
                 page_size=page_size,
                 kv_page_bytes=kv_page_bytes,
                 q_itemsize=q_itemsize,
+                dense_l=dense_l,
             )
             <= budget
         )
@@ -3133,6 +3409,7 @@ def pcp_streaming_attention_page_groups_packed_local_from_metadata(
     lean: bool = False,
     causal_kv_groups: int = 1,
     causal_fast_blocks: bool = False,
+    dense_state: bool = False,
 ):
     """Generate the narrow metadata schedule and run split PCP RPA.
 
@@ -3203,6 +3480,26 @@ def pcp_streaming_attention_page_groups_packed_local_from_metadata(
             row of the tile fully sees without causal masks, and fully valid
             blocks of a full Q tile with the position mask only.
             Bit-identical.
+        dense_state: keep the history pass's running softmax sum lane-dense
+            (128 Q rows across the lanes instead of one row replicated over
+            128 lanes): the same values and arithmetic, so bit-identical
+            outputs for the same history block, with 1/128 of the padded
+            sum's VMEM, loads and stores. The freed VMEM admits larger
+            history blocks as full Q steps (history_kv_pages=4 at the PP4xPCP8
+            stage's 256-row tile); blocks of an even 4+ pages then fold a
+            request's last, partial block in half-block updates and pass
+            only the valid half of it around the ring. Needs Q tiles and
+            history steps of whole 128-row slabs and head_dim >= 128, else
+            the padded state is used. 4 pages are meant for long-context
+            prefill, large steps over long histories ("auto" stays at 2
+            pages): on a PCP8 Qwen3.8 layer with 8192-token requests they
+            took the history pass to x0.90 of the 2-page kernel's at 122880
+            cached tokens and x0.92-0.96 at 4096-10240, but at small steps
+            with short histories they cost more. At 2 requests x 2048 new
+            tokens: x1.06 / 1.06 / 1.14 / 1.05 / 1.00 at 1024 / 1920 /
+            2048 / 3072 / 6144 cached tokens (up to 25.5 us per call),
+            x0.98 only at 4096-5000; the lane-dense sum alone (2 pages) ran
+            x0.97-1.005 there.
 
     Returns:
         A pair of local attention output and updated local KV cache.
@@ -3234,23 +3531,40 @@ def pcp_streaming_attention_page_groups_packed_local_from_metadata(
     kv_page_bytes = math.prod(kv_cache_local.shape[1:]) * kv_cache_local.dtype.itemsize
     history_block_request = history_kv_pages
     tpu_info = pltpu.get_tpu_info()
-    history_block = select_history_kv_block(
-        kv_pages=history_kv_pages,
-        q_compute_size=history_q_compute_size,
-        q_unroll=history_q_unroll,
-        q_block_size=q_block_size,
-        kv_heads=q_local.shape[1],
-        q_per_kv=q_local.shape[2],
-        head_dim=q_local.shape[3],
-        page_size=page_size,
-        kv_page_bytes=kv_page_bytes,
-        q_itemsize=q_local.dtype.itemsize,
-        vmem_capacity_bytes=tpu_info.vmem_capacity_bytes,
-        one_page_q_compute_size=q_compute_size,
-        auto_kv_pages=history_auto_kv_pages(
-            kv_layout, page_size, tpu_info.chip_version
-        ),
+
+    def _history_block(dense_l):
+        return select_history_kv_block(
+            kv_pages=history_kv_pages,
+            q_compute_size=history_q_compute_size,
+            q_unroll=history_q_unroll,
+            q_block_size=q_block_size,
+            kv_heads=q_local.shape[1],
+            q_per_kv=q_local.shape[2],
+            head_dim=q_local.shape[3],
+            page_size=page_size,
+            kv_page_bytes=kv_page_bytes,
+            q_itemsize=q_local.dtype.itemsize,
+            vmem_capacity_bytes=tpu_info.vmem_capacity_bytes,
+            one_page_q_compute_size=q_compute_size,
+            auto_kv_pages=history_auto_kv_pages(
+                kv_layout, page_size, tpu_info.chip_version
+            ),
+            dense_l=dense_l,
+        )
+
+    # A lane-dense sum packs whole 128-row slabs of the Q tile and its steps.
+    dense_l = (
+        bool(dense_state)
+        and q_block_size % DENSE_STATE_ROWS == 0
+        and q_local.shape[3] >= ONLINE_STATE_PADDED_LANES
     )
+    history_block = _history_block(dense_l)
+    if dense_l and (
+        _normalize_q_compute_size(q_block_size, history_block.q_compute_size)
+        % DENSE_STATE_ROWS
+    ):
+        dense_l = False
+        history_block = _history_block(False)
     history_kv_pages = history_block.kv_pages
     history_q_compute_size = _normalize_q_compute_size(
         q_block_size, history_block.q_compute_size
@@ -3287,6 +3601,14 @@ def pcp_streaming_attention_page_groups_packed_local_from_metadata(
             "on" if causal_fast_blocks else "off",
             current_kernel_name(causal_kv_groups, causal_fast_blocks, lean),
         )
+    if dense_state:
+        logger.info_once(
+            "PCP streaming attention history state: lane-dense running sum %s "
+            "(requested on)",
+            "on"
+            if dense_l
+            else "off (Q tile or steps not whole 128-row slabs, or head_dim < 128)",
+        )
     # Once per block this process traces: what the history pass runs with.
     logger.info_once(
         "PCP streaming attention history block: %d KV pages of %d tokens "
@@ -3302,7 +3624,7 @@ def pcp_streaming_attention_page_groups_packed_local_from_metadata(
         "on" if q_prescale is not None else "off",
         "on" if fp8_k else "off",
         "on" if fp8_v else "off",
-        history_kernel_name(history_kv_pages, lean),
+        history_kernel_name(history_kv_pages, lean, dense_l),
     )
     (
         tile_plan,
@@ -3390,6 +3712,7 @@ def pcp_streaming_attention_page_groups_packed_local_from_metadata(
             fp8_k=fp8_k,
             fp8_v=fp8_v,
             lean=lean,
+            dense_l=dense_l,
         )
     )
     output = _pcp_streaming_attention_zero_history_output_multi_head_pallas_call(

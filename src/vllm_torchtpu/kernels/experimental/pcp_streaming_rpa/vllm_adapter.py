@@ -203,6 +203,7 @@ def make_pcp_streaming_rpa_kernel(
     lean: bool = False,
     causal_kv_groups: int = 1,
     causal_fast_blocks: bool = False,
+    dense_state: bool = False,
 ) -> Callable[..., tuple[jax.Array, jax.Array]]:
     """Build a PCP streaming RPA entry with only tensor args in its signature.
 
@@ -253,6 +254,7 @@ def make_pcp_streaming_rpa_kernel(
             lean=lean,
             causal_kv_groups=causal_kv_groups,
             causal_fast_blocks=causal_fast_blocks,
+            dense_state=dense_state,
         )
         if block_major:
             new_pool = new_pool.reshape(kv_cache.shape)

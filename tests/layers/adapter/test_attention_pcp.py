@@ -627,6 +627,53 @@ def _build_pcp_streaming_with_config(monkeypatch, additional_config):
     return captured
 
 
+def _pcp_streaming_wrapper_kwargs(monkeypatch, additional_config):
+    """Build the PCP streaming kernel under `additional_config` with the real
+    adapter entry, call the entry the build registers as its op, and return
+    the arguments that reach the wrapper (sharded_pcp_ragged_paged_attention).
+    """
+    impl = _impl()
+    entries = []
+    wrapper_kwargs = {}
+
+    monkeypatch.setattr(PallasAttentionBackendImpl, "_kernel_registry", {})
+    monkeypatch.setattr(
+        PallasAttentionBackendImpl,
+        "_select_kernel_mesh",
+        staticmethod(lambda _mesh, _pcp: (object(), object(), None)),
+    )
+
+    class FakeOp:
+        def register_fake(self, _fake_impl):
+            pass
+
+    def fake_jax_op(_name, fn, **_kwargs):
+        entries.append(fn)
+        return FakeOp()
+
+    def fake_wrapper(**kwargs):
+        wrapper_kwargs.update(kwargs)
+        return None, None
+
+    monkeypatch.setattr(
+        "vllm_torchtpu.layers.adapter.attention.pcp_streaming_jax_op", fake_jax_op
+    )
+    monkeypatch.setattr(pcp_adapter, "sharded_pcp_ragged_paged_attention", fake_wrapper)
+
+    vllm_config = _vllm_config(additional_config=additional_config)
+    with set_vllm_model_wrapper_context(mesh=_mesh(), vllm_config=vllm_config):
+        impl._build_rpa_kernel(
+            None,
+            None,
+            None,
+            use_pcp_streaming=True,
+            cp_kv_cache_interleave_size=4,
+        )
+    (entry,) = entries
+    entry(*(object() for _ in range(8)))
+    return wrapper_kwargs
+
+
 @pytest.mark.tpu_test
 @pytest.mark.parametrize(
     ("additional_config", "expected"),
@@ -714,6 +761,66 @@ def test_pcp_causal_kv_groups_refuses_other_counts(monkeypatch):
     monkeypatch.setenv("TPU_PCP_ATTN_CAUSAL_KV_GROUPS", "4")
     with pytest.raises(ValueError, match="TPU_PCP_ATTN_CAUSAL_KV_GROUPS"):
         envs.environment_variables["TPU_PCP_ATTN_CAUSAL_KV_GROUPS"]()
+
+
+@pytest.mark.parametrize(
+    ("env", "additional_config", "expected"),
+    [
+        pytest.param({}, {}, ("auto", None), id="unset"),
+        pytest.param(
+            {"TPU_PCP_ATTN_DENSE_STATE": "1"},
+            {"tpu_pcp_attn_kv_pages": 4},
+            (4, True),
+            id="dense_four_pages",
+        ),
+        pytest.param({"TPU_PCP_ATTN_DENSE_STATE": "1"}, {}, ("auto", True), id="dense"),
+        # Set to the default: the build is the unset one.
+        pytest.param({"TPU_PCP_ATTN_DENSE_STATE": "0"}, {}, ("auto", None), id="off"),
+    ],
+)
+def test_pcp_dense_state_switch_reaches_the_streaming_kernel(
+    monkeypatch, cpu_vllm_config_context, env, additional_config, expected
+):
+    """TPU_PCP_ATTN_DENSE_STATE reaches the kernel build only when set, next
+    to additional_config's history block, so a default build gets exactly
+    today's arguments."""
+    monkeypatch.delenv("TPU_PCP_ATTN_DENSE_STATE", raising=False)
+    assert envs.environment_variables["TPU_PCP_ATTN_DENSE_STATE"]() is False
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    captured = _build_pcp_streaming_with_config(monkeypatch, additional_config)
+    assert (captured["history_kv_pages"], captured.get("dense_state")) == expected
+
+
+@pytest.mark.parametrize(
+    ("env", "additional_config", "expected"),
+    [
+        pytest.param({}, {}, ("auto", False), id="unset"),
+        pytest.param(
+            {"TPU_PCP_ATTN_DENSE_STATE": "1"},
+            {"tpu_pcp_attn_kv_pages": 4},
+            (4, True),
+            id="dense_four_pages",
+        ),
+        pytest.param({"TPU_PCP_ATTN_DENSE_STATE": "1"}, {}, ("auto", True), id="dense"),
+    ],
+)
+def test_pcp_dense_state_switch_reaches_the_wrapper(
+    monkeypatch, cpu_vllm_config_context, env, additional_config, expected
+):
+    """TPU_PCP_ATTN_DENSE_STATE reaches the wrapper call through the adapter
+    entry (make_pcp_streaming_rpa_kernel) the build registers, not only the
+    entry's arguments: an entry that dropped dense_state would run the padded
+    sum, and with 4 pages two 128-row Q steps, with the switch set."""
+    monkeypatch.delenv("TPU_PCP_ATTN_DENSE_STATE", raising=False)
+    assert envs.environment_variables["TPU_PCP_ATTN_DENSE_STATE"]() is False
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    wrapper_kwargs = _pcp_streaming_wrapper_kwargs(monkeypatch, additional_config)
+    assert (
+        wrapper_kwargs["history_kv_pages"],
+        wrapper_kwargs.get("dense_state"),
+    ) == expected
 
 
 @pytest.mark.tpu_test
@@ -1442,3 +1549,48 @@ def test_streaming_passes_q_tile_selection_to_wrapper(monkeypatch, q_block_size)
     )
     kernel(*(object() for _ in range(8)))
     assert captured["q_block_size"] == q_block_size
+
+
+@pytest.mark.parametrize(
+    "switches",
+    [
+        pytest.param({}, id="defaults"),
+        pytest.param({"dense_state": True}, id="dense_state"),
+        pytest.param(
+            {"causal_kv_groups": 2, "causal_fast_blocks": True}, id="causal_blocks"
+        ),
+    ],
+)
+def test_streaming_passes_pass_switches_to_wrapper(monkeypatch, switches):
+    """The entry hands each pass's switches to the wrapper as given (defaults
+    when not given): an entry that dropped one would run the default kernel
+    with the switch set."""
+    captured = {}
+
+    def fake_wrapper(**kwargs):
+        captured.update(kwargs)
+        return None, None
+
+    monkeypatch.setattr(pcp_adapter, "sharded_pcp_ragged_paged_attention", fake_wrapper)
+    kernel = pcp_adapter.make_pcp_streaming_rpa_kernel(
+        q_scale=None,
+        k_scale=None,
+        v_scale=None,
+        mesh=object(),
+        sliding_window=None,
+        skip_kv_update=False,
+        cp_kv_cache_interleave_size=128,
+        history_kv_pages=4,
+        lean=True,
+        **switches,
+    )
+    kernel(*(object() for _ in range(8)))
+    expected = {
+        "history_kv_pages": 4,
+        "lean": True,
+        "dense_state": False,
+        "causal_kv_groups": 1,
+        "causal_fast_blocks": False,
+        **switches,
+    }
+    assert {key: captured.get(key) for key in expected} == expected

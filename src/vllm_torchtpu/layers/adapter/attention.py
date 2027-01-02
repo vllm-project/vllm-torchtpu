@@ -1338,6 +1338,8 @@ class PallasAttentionBackendImpl(AttentionImpl):
             if use_pcp_streaming
             else None
         )
+        # The PCP streaming history pass's lane-dense running sum.
+        pcp_dense_state = envs.TPU_PCP_ATTN_DENSE_STATE if use_pcp_streaming else None
         registry_key = (
             self._kernel_op_prefix,
             self.sliding_window,
@@ -1351,6 +1353,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             use_pcp_streaming,
             pcp_history,
             pcp_causal,
+            pcp_dense_state,
             cp_kv_cache_interleave_size,
             max_model_len,
             self.use_causal_mask,
@@ -1408,6 +1411,10 @@ class PallasAttentionBackendImpl(AttentionImpl):
                     causal_kv_groups=causal_kv_groups,
                     causal_fast_blocks=causal_fast_blocks,
                 )
+            if pcp_dense_state:
+                # The kernel logs whether the state is packed ("PCP streaming
+                # attention history state: ...").
+                pcp_make_kwargs.update(dense_state=True)
             wrapped_fn = make_pcp_streaming_rpa_kernel(**pcp_make_kwargs)
         else:
             entry_kwargs: dict[str, Any] = {}

@@ -112,6 +112,7 @@ if TYPE_CHECKING:
     TPU_GDN_PCP_PROJECTION_TOKENS: int = 0
     TPU_PCP_ATTN_CAUSAL_KV_GROUPS: str = "1"
     TPU_PCP_ATTN_CAUSAL_FAST_BLOCKS: bool = False
+    TPU_PCP_ATTN_DENSE_STATE: bool = False
     TPU_MOE_SKIP_PADDED_TOKENS: bool = False
     TPU_MOE_HIERARCHICAL_EP: bool = False
     TPU_MOE_ROUTER_TOPK: str = "rowmax"
@@ -596,6 +597,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_PCP_ATTN_CAUSAL_FAST_BLOCKS": env_bool(
         "TPU_PCP_ATTN_CAUSAL_FAST_BLOCKS", default=False
     ),
+    # Same attention, history pass over cached tokens: keep the online-softmax
+    # running sum lane-dense (128 query rows per 128 lanes) instead of one row
+    # replicated over 128 lanes. Same values and arithmetic (bit-identical
+    # outputs at the same history block), 8 MiB less VMEM at the Qwen3.8
+    # PP4xPCP8 stage's 256-row Q tile, which admits 4-page history blocks as
+    # full Q steps (additional_config tpu_pcp_attn_kv_pages: 4, rounding like
+    # the 2-page block); such blocks fold a request's last, partial block in
+    # half-block updates. 4 pages are meant for long-context prefill, large
+    # steps over long histories ("auto" stays at 2 pages): at 2 x 2048-token
+    # steps with 1024-3072 cached tokens they took the history pass to
+    # x1.05-1.14 of the 2-page kernel's.
+    "TPU_PCP_ATTN_DENSE_STATE": env_bool("TPU_PCP_ATTN_DENSE_STATE", default=False),
     # Register the DeepSeek-V4 / V4.1 tokenizers that honor continue_final_message.
     # Off by default so tokenizer behavior matches stock vLLM; set it to 1 for
     # evals that use prefilled assistant turns (e.g. the DSv4 benchmark configs).
