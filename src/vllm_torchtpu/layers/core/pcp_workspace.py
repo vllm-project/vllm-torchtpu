@@ -291,6 +291,7 @@ def pcp_prefill_topk(
                 rank,
                 cp_size=dcp_size,
                 interleave_size=interleave_size,
+                num_seqs=num_split_reqs[0],
             )
             pages = workspace_pages(
                 split_page_indices,

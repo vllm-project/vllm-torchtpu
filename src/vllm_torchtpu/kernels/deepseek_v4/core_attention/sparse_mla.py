@@ -22,6 +22,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.deepseek_v4.core_attention import csa_gather
+from vllm_torchtpu.kernels.mla.ragged_addressing import token_seq_ids
 
 DEFAULT_VMEM_LIMIT_BYTES = 100 * 1024 * 1024
 
@@ -843,10 +844,7 @@ def sparse_ragged_paged_attention(
             swa_m,
         )
 
-    tokens_per_seq = cu_q_lens[1:] - cu_q_lens[:-1]
-    seq_ids_segment = jnp.repeat(
-        jnp.arange(max_num_seqs), tokens_per_seq, total_repeat_length=q.shape[0]
-    )
+    seq_ids_segment = token_seq_ids(cu_q_lens, q.shape[0], num_seqs=distribution[2])
     assert topk_indices is not None
     kv_lens = jnp.sum(topk_indices != -1, axis=-1)
 

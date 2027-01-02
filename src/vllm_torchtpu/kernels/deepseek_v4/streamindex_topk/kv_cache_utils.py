@@ -38,6 +38,8 @@ Both boxes drop (map to `OOB_PAGE`) any token that:
 import jax
 import jax.numpy as jnp
 
+from vllm_torchtpu.kernels.mla.ragged_addressing import _row_positions
+
 # Page id that marks a token as "do not write". Any value >= num_pages works;
 # a large constant keeps it recognizable when debugging.
 OOB_PAGE = 2**30
@@ -51,43 +53,6 @@ __all__ = [
     "get_dst_rows",
     "get_page_and_slot",
 ]
-
-
-def _row_positions(
-    num_tokens: int,
-    seq_lens: jax.Array,
-    query_start_loc: jax.Array,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Per-token `(sequence, global KV position, in_batch)`.
-
-    `pos` counts back from `seq_lens`, which already includes this step's tokens,
-    so a chunked-prefill continuation resumes at the right offset. Padding tokens
-    belong to no sequence: they get `seq_id = 0` and `in_batch = False`, so every
-    caller masks them the same way.
-
-    The sequence of each token comes from a `[T, S]` membership mask rather than
-    `jnp.searchsorted`: on TPU the latter lowers to a while loop of gathers that
-    cost ~0.7 ms for `T = 1024, S = 64`, while the mask is a few vector ops.
-
-    Args:
-      num_tokens: Number of token rows this step (`T`, possibly padded).
-      seq_lens: `[num_seqs]` KV lengths including this step's tokens.
-      query_start_loc: `[num_seqs + 1]` cumulative new-token counts.
-
-    Returns:
-      `(seq_id, pos, in_batch)`, each `[num_tokens]`.
-    """
-    num_seqs = seq_lens.shape[0]
-    tok = jnp.arange(num_tokens, dtype=jnp.int32)[:, None]
-    member = (tok >= query_start_loc[None, :-1]) & (tok < query_start_loc[None, 1:])
-    seq_id = jnp.sum(
-        jnp.where(member, jnp.arange(num_seqs, dtype=jnp.int32)[None, :], 0),
-        axis=1,
-    )
-    # pos = seq_lens[s] - q_len[s] + (tok - query_start_loc[s]).
-    pos_offset = seq_lens - query_start_loc[1:]
-    pos = tok[:, 0] + jnp.sum(jnp.where(member, pos_offset[None, :], 0), axis=1)
-    return seq_id, pos, jnp.any(member, axis=1)
 
 
 def _lookup_page(
@@ -112,6 +77,7 @@ def get_page_and_slot(
     *,
     page_size: int,
     num_pages: int,
+    num_seqs: jax.Array | int | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Target `(page, slot)` of every token in an unsharded paged cache.
 
@@ -122,12 +88,16 @@ def get_page_and_slot(
       query_start_loc: `[num_seqs + 1]` cumulative new-token counts.
       page_size: Tokens per page.
       num_pages: Physical pages in the cache.
+      num_seqs: Optional active sequence count; ignores trailing
+        `query_start_loc` slots `>= num_seqs` when provided.
 
     Returns:
       `(page, slot)`, each `[num_tokens]` int32; `page == OOB_PAGE` for tokens
       that must not be written.
     """
-    seq_id, pos, in_batch = _row_positions(num_tokens, seq_lens, query_start_loc)
+    _, seq_id, pos, in_batch = _row_positions(
+        num_tokens, seq_lens, query_start_loc, num_seqs=num_seqs
+    )
     safe_pos = jnp.maximum(pos, 0)
     raw_page, ordinal_valid = _lookup_page(
         block_tables, seq_lens.shape[0], seq_id, safe_pos // page_size
@@ -151,6 +121,7 @@ def get_dcp_page_and_slot(
     num_pages: int,
     dcp_size: int,
     interleave_size: int,
+    num_seqs: jax.Array | int | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Target `(page, slot)` of every token in this rank's DCP cache shard.
 
@@ -176,6 +147,8 @@ def get_dcp_page_and_slot(
       num_pages: Physical pages in this rank's shard.
       dcp_size: Number of DCP ranks.
       interleave_size: Consecutive positions per rank per round-robin step.
+      num_seqs: Optional active sequence count; ignores trailing
+        `query_start_loc` slots `>= num_seqs` when provided.
 
     Returns:
       `(page, slot)`, each `[num_tokens]` int32; `page == OOB_PAGE` for tokens
@@ -192,7 +165,9 @@ def get_dcp_page_and_slot(
             " local slot a reader derives from the global position disagrees with"
             " the one written here."
         )
-    seq_id, pos, in_batch = _row_positions(num_tokens, seq_lens, query_start_loc)
+    _, seq_id, pos, in_batch = _row_positions(
+        num_tokens, seq_lens, query_start_loc, num_seqs=num_seqs
+    )
     safe_pos = jnp.maximum(pos, 0)
     virtual_page_size = page_size * dcp_size
     cycle = dcp_size * interleave_size
