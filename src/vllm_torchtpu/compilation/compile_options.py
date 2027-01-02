@@ -22,9 +22,10 @@ diagnostics-only does. Dispatch options act on the functions compiled with
 code-layout options are read by ``TpuCompilerAdaptor.compile_factors``.
 """
 
-import dataclasses
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
+
+from vllm_torchtpu import config_section
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -48,32 +49,11 @@ class CompileOptions:
 def parse(raw: Any) -> CompileOptions:
     """The ``tpu_compile`` section as options; None gives the defaults.
 
-    Strict: an unknown key, or a value whose type is not exactly the field's
-    (``1`` for a bool, say), raises ``ValueError``.
+    Strict, through ``config_section.parse``: an unknown key, or a value whose
+    type is not exactly the field's (``1`` for a bool, say), raises
+    ``ValueError``.
     """
-    if raw is None:
-        return CompileOptions()
-    if not isinstance(raw, dict):
-        raise ValueError(
-            f"additional_config.{SECTION} must be a JSON object, "
-            f"got {type(raw).__name__}"
-        )
-    fields = {f.name: f.type for f in dataclasses.fields(CompileOptions)}
-    unknown = sorted(set(raw) - set(fields))
-    if unknown:
-        raise ValueError(
-            f"additional_config.{SECTION} has unknown keys {unknown}; "
-            f"valid keys: {sorted(fields)}"
-        )
-    for name, value in raw.items():
-        want = fields[name]
-        assert isinstance(want, type)  # the annotations are classes, not strings
-        if type(value) is not want:
-            raise ValueError(
-                f"additional_config.{SECTION}.{name} must be a "
-                f"{want.__name__}, got {value!r}"
-            )
-    options = CompileOptions(**raw)
+    options = config_section.parse(CompileOptions, SECTION, raw)
     if options.disable_deduplicated_calls_max_tokens < 0:
         raise ValueError(
             f"additional_config.{SECTION}.disable_deduplicated_calls_max_tokens "
