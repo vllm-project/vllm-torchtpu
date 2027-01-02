@@ -21,6 +21,7 @@ from typing import Any
 
 from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.distributed.kv_transfer.connector_names import (
+    MULTI_CONNECTORS,
     RAIDEN_PD_CONNECTOR_NAMES,
 )
 
@@ -103,6 +104,35 @@ def _raiden_seq_on_lane_layout() -> bool:
     return vllm_envs.VLLM_KV_CACHE_LAYOUT == "HND"
 
 
+def _raiden_connector_extra_configs(
+    vllm_config: Any, *, include_outer: bool = True
+) -> list[Mapping[str, Any]]:
+    """Return Raiden P/D connector extra dicts at top level or inside MultiConnector."""
+    kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+    if kv_transfer_config is None:
+        return []
+    extra = getattr(kv_transfer_config, "kv_connector_extra_config", None)
+    if not isinstance(extra, Mapping):
+        return []
+    is_multi = getattr(kv_transfer_config, "kv_connector", None) in MULTI_CONNECTORS
+    extras = [extra] if (include_outer or not is_multi) else []
+    for child in extra.get("connectors", []):
+        if (
+            isinstance(child, Mapping)
+            and child.get("kv_connector") in RAIDEN_PD_CONNECTOR_NAMES
+            and isinstance(child.get("kv_connector_extra_config"), Mapping)
+        ):
+            extras.append(child["kv_connector_extra_config"])
+    return extras
+
+
+def destination_dcp_size(vllm_config: Any) -> int:
+    for extra in _raiden_connector_extra_configs(vllm_config, include_outer=False):
+        if "destination_decode_context_parallel_size" in extra:
+            return int(extra["destination_decode_context_parallel_size"])
+    return 1
+
+
 def raiden_qwen35_admission_topology(
     vllm_config: Any,
     *,
@@ -125,6 +155,21 @@ def raiden_qwen35_admission_topology(
             raise ValueError("DCP size must divide TP size")
         if is_producer and tp_size > 1 and dcp_size == 1:
             return f"pcp{pcp_size}tp{tp_size}_prefill"
+        if is_producer and pcp_size > 1 and dcp_size > 1:
+            raise ValueError(
+                "Raiden Qwen3.5 HND producer cannot combine PCP and DCP: "
+                f"got prefill_context_parallel_size={pcp_size}, "
+                f"decode_context_parallel_size={dcp_size}"
+            )
+        if is_producer and pcp_size == 1 and tp_size > 1 and dcp_size > 1:
+            dst_dcp_size = destination_dcp_size(vllm_config)
+            if dst_dcp_size != dcp_size:
+                raise ValueError(
+                    "Raiden Qwen3.5 DCP producer requires matching destination "
+                    f"DCP size: set destination_decode_context_parallel_size="
+                    f"{dcp_size}, got {dst_dcp_size}"
+                )
+            return f"tp{tp_size}dcp{dcp_size}_prefill"
         if not is_producer and pcp_size == 1 and tp_size > 1:
             return f"tp{tp_size}dcp{dcp_size}_decode"
     if is_producer and pp_size > 1 and pcp_size > 1:
@@ -242,19 +287,9 @@ def validate_raiden_pd_config(
             raise ValueError(f"{name} has been removed; {remedy}")
 
     kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
-    if kv_transfer_config is not None:
-        extra = getattr(kv_transfer_config, "kv_connector_extra_config", None)
-        extras = [extra] if isinstance(extra, Mapping) else []
-        if isinstance(extra, Mapping):
-            for child in extra.get("connectors", []):
-                if (
-                    isinstance(child, Mapping)
-                    and child.get("kv_connector") in RAIDEN_PD_CONNECTOR_NAMES
-                    and isinstance(child.get("kv_connector_extra_config"), Mapping)
-                ):
-                    extras.append(child["kv_connector_extra_config"])
-        if any("use_raiden_connector" in e for e in extras):
-            raise ValueError(USE_RAIDEN_CONNECTOR_REMOVED_MESSAGE)
+    extras = _raiden_connector_extra_configs(vllm_config)
+    if any("use_raiden_connector" in e for e in extras):
+        raise ValueError(USE_RAIDEN_CONNECTOR_REMOVED_MESSAGE)
 
     # env_with_choices raises ValueError on anything but "raiden".
     _ = tpu_envs.TPU_KV_RESHARD_TRANSPORT

@@ -38,12 +38,15 @@ def monotonic_int_keys(x: torch.Tensor) -> torch.Tensor:
     ``-0.0`` and ``+0.0`` share one key. ``bfloat16`` maps to ``int16``; every
     other dtype is converted to ``float32`` and maps to ``int32``.
     """
-    zero = torch.zeros((), dtype=x.dtype, device=x.device)
-    canonical = torch.where(x == 0.0, zero, x)
     if x.dtype == torch.bfloat16:
-        bits = canonical.view(torch.int16)
+        bits = x.contiguous().view(torch.int16)
+        neg_zero = -(1 << 15)
     else:
-        bits = canonical.to(torch.float32).view(torch.int32)
+        bits = x.to(torch.float32).contiguous().view(torch.int32)
+        neg_zero = -(1 << 31)
+    # Canonicalize -0.0 in integer space so OpenXLA AlgebraicSimplifier cannot
+    # fold away float canonicalization.
+    bits = torch.where(bits == neg_zero, 0, bits)
     # IEEE-754 is sign-magnitude: flipping the magnitude bits of negative
     # values makes two's-complement order match float order.
     magnitude_mask = torch.iinfo(bits.dtype).max
@@ -120,6 +123,20 @@ def _kth_largest_key(keys: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
     return quaternary_search(keys.dtype, keys.device, count_passing)
 
 
+def _kth_largest_key_sorted(keys: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
+    """Largest ``theta`` per row with ``count(keys >= theta) >= k`` via ``torch.topk``.
+
+    Bitwise identical to ``_kth_largest_key`` on every boundary (``k <= 0``, ``k > w``).
+    """
+    w = keys.shape[-1]
+    desc = torch.topk(keys.to(torch.int32), w, dim=-1, largest=True, sorted=True).values
+    idx = (k.to(torch.int64) - 1).clamp(min=0, max=w - 1).unsqueeze(-1)
+    v = torch.gather(desc, -1, idx).squeeze(-1).to(keys.dtype)
+    hi = torch.iinfo(keys.dtype).max
+    lo = torch.iinfo(keys.dtype).min
+    return torch.where(k <= 0, hi, torch.where(k > w, lo, v))
+
+
 def _nucleus_threshold(probs: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
     """Largest ``theta`` per row with ``sum(probs[probs >= theta]) >= p``.
 
@@ -153,7 +170,11 @@ def _nucleus_threshold(probs: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
 
 
 def topk_mask(
-    logits: torch.Tensor, k: torch.Tensor, replace_val: float = MASKED_LOGIT_VALUE
+    logits: torch.Tensor,
+    k: torch.Tensor,
+    replace_val: float = MASKED_LOGIT_VALUE,
+    *,
+    sorted_cutoff: bool = False,
 ) -> torch.Tensor:
     """Sets everything to replace_val, except the top k values per batch element.
 
@@ -166,6 +187,8 @@ def topk_mask(
       k: Number of values to keep per batch element. In presence of ties, more
         than k values might be returned. [batch..., 1]
       replace_val: For the masked values of logits, what to overwrite them with.
+      sorted_cutoff: When True, compute the k-th key via a single descending
+        ``torch.topk`` instead of quaternary search (bitwise identical).
 
     Returns:
       masked version of logits. [batch..., vocab_size]
@@ -174,7 +197,11 @@ def topk_mask(
     # -inf and NaN never count towards k and are always masked.
     valid = logits > float("-inf")
     keys = torch.where(valid, keys, torch.iinfo(keys.dtype).min)
-    theta = _kth_largest_key(keys, k.squeeze(-1).to(torch.int32)).unsqueeze(-1)
+    k_i32 = k.squeeze(-1).to(torch.int32)
+    if sorted_cutoff:
+        theta = _kth_largest_key_sorted(keys, k_i32).unsqueeze(-1)
+    else:
+        theta = _kth_largest_key(keys, k_i32).unsqueeze(-1)
     replace_tensor = torch.full(
         (), replace_val, dtype=logits.dtype, device=logits.device
     )
@@ -214,11 +241,15 @@ def apply_top_k_top_p(
     top_k: torch.Tensor,
     top_p: torch.Tensor,
     topk_candidates: int = 0,
+    *,
+    sorted_cutoff: bool = False,
 ) -> torch.Tensor:
     if topk_candidates > 0:
         return apply_top_k_top_p_candidates(logits, top_k, top_p, topk_candidates)
     should_apply_topk = (top_k > 0).expand(-1, logits.shape[-1])
-    topk_masked = topk_mask(logits, top_k, MASKED_LOGIT_VALUE)
+    topk_masked = topk_mask(
+        logits, top_k, MASKED_LOGIT_VALUE, sorted_cutoff=sorted_cutoff
+    )
     masked_logits = torch.where(should_apply_topk, topk_masked, logits)
 
     should_apply_topp = (top_p < 1.0).expand(-1, masked_logits.shape[-1])
