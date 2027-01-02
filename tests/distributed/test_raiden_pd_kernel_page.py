@@ -486,6 +486,8 @@ def _set_model(
         architectures=[architecture],
         max_model_len=max_model_len,
         dtype=torch.bfloat16,
+        get_num_kv_heads=lambda parallel_config: 2,
+        get_head_size=lambda: 128,
     )
     config.scheduler_config.max_num_seqs = 256
     if block is not None:
@@ -500,14 +502,16 @@ def _set_model(
     "hybrid,architecture,pool,block,max_model_len,refused",
     [
         # A model that is not hybrid keeps its --block-size on the unified KV
-        # pool, raised at most to the minimum page.
+        # pool.
         (False, _DENSE, "1", 128, 4096, True),
         (False, _DENSE, "1", 256, 4096, False),
         (False, _DENSE, "1", 512, 4096, False),
         # Without --block-size vLLM prefers a block the backend supports.
         (False, _DENSE, "1", None, 4096, False),
-        # The minimum page (512 tokens at 256 sequences) raises the block.
-        (False, _DENSE, "1", 128, 262144, False),
+        # A block below the minimum page (512 tokens at 256 sequences) is not
+        # raised on the unified KV pool: the platform refuses it whatever the
+        # page, and the check judges the --block-size itself.
+        (False, _DENSE, "1", 128, 262144, True),
         # A hybrid block on the unified KV pool is rounded up to the page
         # (the Qwen3.5 decode-leg block size tests in tests/models/qwen3_5),
         # with --block-size or without it.
@@ -519,13 +523,14 @@ def _set_model(
 def test_a_page_that_does_not_divide_the_block_size_is_refused(
     monkeypatch, hybrid, architecture, pool, block, max_model_len, refused
 ):
-    """An engine on the unified KV pool keeps its --block-size, raised at
-    most to the minimum page, unless its model is hybrid, whose block the
-    platform rounds up to the page. A page that does not divide a kept block
-    would leave vLLM's kernel block selection with no size ("No common block
-    size" in each worker after load_model()). The startup check refuses that
-    page; every block it admits is one the selection pages at the pinned
-    page."""
+    """An engine on the unified KV pool keeps its --block-size unless its
+    model is hybrid, whose block the platform rounds up to the page. A page
+    that does not divide a kept block would leave vLLM's kernel block
+    selection with no size ("No common block size" in each worker after
+    load_model()). The startup check refuses that page; every block it
+    admits is one the selection pages at the pinned page. For a model that
+    is not hybrid the block is the one the platform's own update
+    (``update_block_size_for_backend``) leaves after the check."""
     section = {"kernel_page_tokens": 256}
     with _engine(monkeypatch, kv_role="kv_consumer", section=section) as config:
         _set_model(
@@ -538,28 +543,38 @@ def test_a_page_that_does_not_divide_the_block_size_is_refused(
             max_model_len=max_model_len,
         )
         layout = config.cache_config.get_resolved_kv_cache_layout()
-        min_page = attention.get_tpu_min_page_size(config)
-        if hybrid or block is not None:
-            # The block update_block_size_for_backend leaves when it does not
-            # round it up to the page.
-            final = max(config.cache_config.block_size, min_page)
-        else:
-            final = BATCHED.get_preferred_block_size(BATCHED.get_page_size(config))
         logger = Mock()
         monkeypatch.setattr(attention, "logger", logger)
         if refused:
-            match = rf"=256 does not divide this engine's KV cache block of {final} "
+            match = rf"=256 does not divide this engine's KV cache block of {block} "
             with pytest.raises(ValueError, match=match):
                 attention.check_kv_transfer_page(config, layout, BATCHED)
-            with pytest.raises(ValueError, match="No common block size"):
-                select_common_block_size(final, [BATCHED])
-            return
-        attention.check_kv_transfer_page(config, layout, BATCHED)
-        logger.warning_once.assert_not_called()
-        assert BATCHED.get_supported_kernel_block_sizes() == [256]
+        else:
+            attention.check_kv_transfer_page(config, layout, BATCHED)
+            logger.warning_once.assert_not_called()
+            assert BATCHED.get_supported_kernel_block_sizes() == [256]
         if hybrid:
             return
-        assert select_common_block_size(final, [BATCHED]) == 256
+        # The platform's block update after load_model(), on this engine.
+        from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+
+        monkeypatch.setattr(
+            TpuPlatform, "_find_non_ssm_backend", classmethod(lambda cls, c: BATCHED)
+        )
+        if block is not None and attention.get_tpu_min_page_size(config) > block:
+            assert refused
+            with pytest.raises(ValueError, match="would violate min_page_size"):
+                TpuPlatform.update_block_size_for_backend(config)
+            return
+        TpuPlatform.update_block_size_for_backend(config)
+        final = config.cache_config.block_size
+        if block is not None:
+            assert final == block
+        if refused:
+            with pytest.raises(ValueError, match="No common block size"):
+                select_common_block_size(final, [BATCHED])
+        else:
+            assert select_common_block_size(final, [BATCHED]) == 256
 
 
 PER_LAYER = "the engine runs per-layer KV caches"
