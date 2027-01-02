@@ -475,22 +475,27 @@ def test_subspace_rpa_default_block_sizes_parity(kv_layout: configs.KVLayout) ->
 
 
 @pytest.mark.parametrize(
-    ("kv_layout", "mask_invalid_v"),
+    ("kv_layout", "mask_invalid_v", "expect_seq2_nan"),
     [
-        (configs.KVLayout.SEQ_ALONG_LANE, None),
-        (configs.KVLayout.HEAD_ALONG_SUBLANE, True),
+        (configs.KVLayout.SEQ_ALONG_LANE, None, False),
+        (configs.KVLayout.SEQ_ALONG_LANE, False, True),
+        (configs.KVLayout.HEAD_ALONG_SUBLANE, True, False),
+        (configs.KVLayout.HEAD_ALONG_SUBLANE, False, True),
     ],
 )
 def test_subspace_rpa_nan_cached_kv_does_not_poison_partial_tiles(
     kv_layout: configs.KVLayout,
     mask_invalid_v: bool | None,
+    expect_seq2_nan: bool,
 ) -> None:
     """Verify Subspace-RPA mask_invalid_v guards zero NaN V rows on partial tiles.
 
     Sequences 0 and 1 have full-tile (bkv_sz=256) NaN-filled caches so every
     double-buffered VMEM slot holds FP8 NaN (0x7f) across all 256 rows;
     sequence 2 decodes into a partial tile (kv_len=135 < 256) whose unused HBM
-    tail is also 0x7f. Without mask_invalid_v, 0.0 * NaN poisons sequence 2.
+    tail is also 0x7f. The ``mask_invalid_v=False`` control cases assert NaNs
+    reach sequence 2's PV without the guard, while the masked cases assert
+    sequence 2 stays finite and matches the reference.
     """
     rng = np.random.default_rng(91)
     num_q_heads = 4
@@ -617,6 +622,9 @@ def test_subspace_rpa_nan_cached_kv_does_not_poison_partial_tiles(
     )
     out_np = np.asarray(out_dec.astype(jnp.float32))
     assert np.all(np.isnan(out_np[:2]))
+    if expect_seq2_nan:
+        assert np.isnan(out_np[2]).any()
+        return
     assert np.all(np.isfinite(out_np[2]))
     ref_seq2 = _reference_subspace_attention(
         q_dec[2:3],
