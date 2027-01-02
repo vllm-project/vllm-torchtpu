@@ -1030,6 +1030,8 @@ def test_chip_fields_without_jax_source_are_enumerated() -> None:
         "dcn_bw_gbps",
         "dcn_bw_gbps_bracket",
         "min_slice_cores",
+        "pcie_h2d_bw_bytes_per_s",
+        "pcie_h2d_bw_bracket",
         "vector_register_bytes",
         "vector_loads_per_cycle",
         "clock_hz",
@@ -1421,6 +1423,10 @@ def test_chip_spec_rejects_non_positive_and_non_finite_fields() -> None:
         ("dcn_bw_gbps_bracket", (200.0, 50.0)),
         ("dcn_bw_gbps_bracket", (0.0, 100.0)),
         ("dcn_bw_gbps_bracket", (50.0,)),
+        ("pcie_h2d_bw_bytes_per_s", 0.0),
+        ("pcie_h2d_bw_bytes_per_s", float("nan")),
+        ("pcie_h2d_bw_bracket", (100.0, 50.0)),
+        ("pcie_h2d_bw_bracket", (0.0, 50.0)),
     )
     for field_name, bad_value in bad_fields:
         with pytest.raises(errors.MegakernelConfigError):
@@ -1499,6 +1505,7 @@ def test_chip_spec_loader_and_overrides_fail_closed() -> None:
     single_mc = dataclasses.replace(t7, name="custom_mc", supports_megacore=True)
     dual_mc, exp_mc_cores = chips.resolve_chip_spec(single_mc, megacore=True), 2
     assert dual_mc.cores_per_device == exp_mc_cores
+    assert dual_mc.cores_per_host == constants.CHIPS_PER_HOST * dual_mc.devices_per_chip
     exp_lk = single_mc.ici_link_bw_bytes_per_s
     exp_vc = single_mc.vector_load_cap_bytes_per_s * 2
     assert dual_mc.ici_link_bw_bytes_per_s == pytest.approx(exp_lk)
@@ -2489,3 +2496,41 @@ def test_efficiency_from_mapping_accepts_explicit_none_defaults() -> None:
         specs.workload_spec_from_mapping({"efficiency": {"eta_ici": None}}).efficiency
         == default_eff
     )
+
+
+def test_workload_spec_from_mapping_host_table_overrides() -> None:
+    """Verify host-table override parsing for non-empty, clear, null, and bad inputs."""
+    parsed = specs.workload_spec_from_mapping(
+        {
+            "host_table_hbm_overrides": {"ple": False},
+            "layout_host_table_hbm_overrides": {"engram_l1": True},
+        }
+    )
+    assert parsed.host_table_hbm_overrides == (("ple", False),)
+    assert parsed.layout_host_table_hbm_overrides == (("engram_l1", True),)
+    assert parsed.effective_host_table_hbm_overrides == (
+        ("engram_l1", True),
+        ("ple", False),
+    )
+
+    cleared = specs.workload_spec_from_mapping(
+        {
+            "host_table_hbm_overrides": [],
+            "layout_host_table_hbm_overrides": [["ple", True]],
+        }
+    )
+    assert cleared.host_table_hbm_overrides == ()
+    assert cleared.layout_host_table_hbm_overrides == (("ple", True),)
+    assert cleared.effective_host_table_hbm_overrides == ()
+
+    inherited = specs.workload_spec_from_mapping(
+        {
+            "host_table_hbm_overrides": None,
+            "layout_host_table_hbm_overrides": None,
+        }
+    )
+    assert inherited.host_table_hbm_overrides is None
+    assert inherited.layout_host_table_hbm_overrides == ()
+
+    with pytest.raises(errors.MegakernelConfigError):
+        specs.workload_spec_from_mapping({"host_table_hbm_overrides": [["ple"]]})
