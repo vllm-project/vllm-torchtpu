@@ -17,10 +17,10 @@ K_P=3 K_D=2 CLIENT_POD=1 D_TOPO=dp16 PHASES='smoke 2' SYS_USERS=1536 SYS_SLOTS=2
 The last line says whether to use the score:
 
 ```text
-PASS pd-best: 2,006 M tok/$ at x 204.6
+PASS pd-best: 2,027 M tok/$ at x 226.1
 ```
 
-Expect 2,006 and x 204.6, both within 1%. `FAIL` names the check that failed; do not use that score, run again.
+Expect 2,027 and x 226.1, both within 1%. `FAIL` names the check that failed; do not use that score, run again.
 `pd_run.sh` takes a new name each time, creates its own machines and gives them back at the end.
 
 | Message | What to do |
@@ -38,8 +38,8 @@ Accuracy through the same servers (GSM8K, ten passes, real draft rejection; 12 c
 K_P=1 K_D=1 D_TOPO=dp16 PHASES='smoke gsm8k' SYS_SLOTS=4 bash scripts/dsv41_bench/cdk/pd_run.sh acc
 ```
 
-Expect a mean of 90.0% to 90.6% strict (90.21% on this tree). Four slots keep the D ranks full, so 95% of the
-requests take the early KV pull; with 21 slots none does.
+Expect a mean of 90.0% to 90.6% strict (90.21% on 50aa892d8d; nothing since touches the numerics). Four slots keep the
+D ranks full, so 95% of the requests take the early KV pull; with 21 slots none does.
 
 ## Measured results
 
@@ -48,6 +48,8 @@ chips (`d0/`, `d1/`). 3600 s each:
 
 | Tree | Users | M tok/$, 28 chips | x | `d0` | `d1` | errors |
 |---|---|---|---|---|---|---|
+| 72c6ed8d59 | 1,536 | 2,026 | 226.0 | 2,024 at 226.1 | 2,027 at 225.9 | 0.00% |
+| 72c6ed8d59, repeat | 1,536 | 2,029 | 226.1 | 2,032 at 226.2 | 2,026 at 226.0 | 0.00% |
 | 50aa892d8d | 1,536 | 2,008 | 205.2 | 2,004 at 204.5 | 2,012 at 205.8 | 0.00% |
 | 50aa892d8d, repeat | 1,536 | 2,004 | 204.1 | 2,003 at 203.4 | 2,005 at 204.7 | 0.00% |
 | 50aa892d8d | 1,472 | 1,957 | 204.2 | 1,957 at 202.8 | 1,957 at 205.6 | 0.00% |
@@ -61,9 +63,12 @@ chips (`d0/`, `d1/`). 3600 s each:
 | 8b2e0d4306 | 1,280 | 1,474 | 173.6 | 1,467 at 173.0 | 1,482 at 174.3 | 0.00% |
 | 0d80ae8260 | 1,280 | 1,482 | 177.2 | 1,484 at 177.5 | 1,481 at 177.0 | 0.27%, 0.30% |
 
+72c6ed8d59 keeps the workers off the 16 CPUs that serve the network card's interrupts, where one late rank held up the
+other 15. A decode step takes 14.84 ms instead of 15.48. Its two runs average 2,027 at x 226.1: 1.38x the GB300 NVL72
+Dynamo vLLM curve of 2026-12-23 and 1.19x its Dynamo SGLang curve.
+
 50aa892d8d shortens a prefill step from 66 to 60 ms: the prefill ranks share one host Engram table, and the copies from
-the host cache run in slices. Its two runs at 1,536 users average 2,006 at x 204.6: 1.25x the GB300 NVL72 Dynamo vLLM
-curve of 2026-12-23 and 1.11x its Dynamo SGLang curve.
+the host cache run in slices.
 
 52f372560c pulls the KV of the next two requests of each D rank while its rows are busy (`D_PRELOAD`, default 2).
 
