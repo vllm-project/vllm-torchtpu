@@ -2110,33 +2110,33 @@ def _patch_vllm_vocab_parallel_embedding() -> None:
             self.register_buffer(
                 "org_vocab_start_index",
                 torch.tensor(
-                    self.shard_indices.org_vocab_start_index, dtype=torch.int64
+                    self.shard_indices.org_vocab_start_index, dtype=torch.int32
                 ),
                 persistent=False,
             )
             self.register_buffer(
                 "org_vocab_end_index",
-                torch.tensor(self.shard_indices.org_vocab_end_index, dtype=torch.int64),
+                torch.tensor(self.shard_indices.org_vocab_end_index, dtype=torch.int32),
                 persistent=False,
             )
             self.register_buffer(
                 "num_org_vocab_padding",
                 torch.tensor(
-                    self.shard_indices.num_org_vocab_padding, dtype=torch.int64
+                    self.shard_indices.num_org_vocab_padding, dtype=torch.int32
                 ),
                 persistent=False,
             )
             self.register_buffer(
                 "added_vocab_start_index",
                 torch.tensor(
-                    self.shard_indices.added_vocab_start_index, dtype=torch.int64
+                    self.shard_indices.added_vocab_start_index, dtype=torch.int32
                 ),
                 persistent=False,
             )
             self.register_buffer(
                 "added_vocab_end_index",
                 torch.tensor(
-                    self.shard_indices.added_vocab_end_index, dtype=torch.int64
+                    self.shard_indices.added_vocab_end_index, dtype=torch.int32
                 ),
                 persistent=False,
             )
@@ -2178,9 +2178,10 @@ def _patch_vllm_vocab_parallel_embedding() -> None:
         if self.tp_size > 1:
             assert input_mask is not None
             output_parallel.masked_fill_(input_mask.unsqueeze(-1), 0)
-            from vllm.distributed import tensor_model_parallel_all_reduce
+            if self.reduce_results:
+                from vllm.distributed import tensor_model_parallel_all_reduce
 
-            return tensor_model_parallel_all_reduce(output_parallel)
+                return tensor_model_parallel_all_reduce(output_parallel)
         return output_parallel
 
     def patched_get_masked_input_and_mask(
