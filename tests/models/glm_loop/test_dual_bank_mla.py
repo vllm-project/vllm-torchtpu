@@ -260,7 +260,8 @@ def test_dual_bank_mla_bind_protocol_and_non_submodule() -> None:
 
     assert isinstance(bound0, DcpShardedAttentionLayer)
     assert isinstance(bound1, DcpShardedAttentionLayer)
-    assert not isinstance(src0, DcpShardedAttentionLayer)
+    assert isinstance(src0, DcpShardedAttentionLayer)
+    assert src0.dcp_sharded is True
     assert bound0.loop_source_layer_name == src0.layer_name
     assert bound0.source_mla is src0
     assert src0 not in list(bound0.modules())
