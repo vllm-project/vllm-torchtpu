@@ -33,6 +33,7 @@ def _create_mock_tpu_info(
     num_sublanes: int = 8,
     mxu_column_size: int = 128,
     vmem_capacity_bytes: int = 64 * 1024 * 1024,
+    smem_capacity_bytes: int = 1024 * 1024,
     fp8_ops_per_second: int = 2,
     bf16_ops_per_second: int = 1,
 ):
@@ -43,6 +44,7 @@ def _create_mock_tpu_info(
     mock.num_sublanes = num_sublanes
     mock.mxu_column_size = mxu_column_size
     mock.vmem_capacity_bytes = vmem_capacity_bytes
+    mock.smem_capacity_bytes = smem_capacity_bytes
     mock.fp8_ops_per_second = fp8_ops_per_second
     mock.bf16_ops_per_second = bf16_ops_per_second
     return mock
@@ -300,6 +302,80 @@ def test_vmem_accounting_picks_tiles_the_kernel_fits(
     assert (decode_blocks.bkv_sz, decode_blocks.batch_size) == (decode_bkv_sz, 8)
     assert (prefill_blocks.bq_sz, prefill_blocks.bkv_sz) == (prefill_tile, prefill_tile)
     assert prefill_blocks.batch_size == 2
+
+
+@pytest.mark.parametrize(
+    "total_q_tokens,max_seq_len,causal,prefill_tile",
+    [
+        # At 32,768 tokens ending a 131,072-token prompt, 256x256 needs 57,408
+        # (query block, KV block) pairs against a 40,960-pair schedule; main's
+        # 512x512 needs 14,368 of 24,576.
+        (32768, 131072, True, 512),
+        # Short contexts fit the schedule at the smaller tile.
+        (2048, 8192, True, 256),
+        # Without causal masking every query block reads all KV blocks: 98,304
+        # pairs against 81,920 at 256x256, where the causal count (79,968)
+        # would fit.
+        (49152, 131072, False, 512),
+    ],
+)
+def test_vmem_accounting_keeps_main_tile_when_the_shrunk_one_overruns_schedule(
+    total_q_tokens, max_seq_len, causal, prefill_tile
+):
+    """On v7x, a prefill tile the allocated widths shrink is kept at main's
+    when only the shrunk tile overruns the MIXED schedule, whose overrun the
+    runner does not refuse."""
+    model_cfg = configs.ModelConfigs(
+        num_q_heads=16, num_kv_heads=2, head_dim=128, mask_value=-1e9, causal=causal
+    )
+    serve_cfg = configs.ServingConfigs(
+        num_seqs=1,
+        page_size=128,
+        total_q_tokens=total_q_tokens,
+        num_page_indices=max_seq_len // 128,
+        dtype_q=jnp.bfloat16,
+        dtype_kv=jnp.bfloat16,
+        dtype_out=jnp.bfloat16,
+        kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+    )
+    vmem_limit = 64 * 1024 * 1024
+    with patch(
+        "jax.experimental.pallas.tpu.get_tpu_info",
+        return_value=_create_mock_tpu_info(7, chip_version="v7x", mxu_column_size=256),
+    ):
+        _, prefill_blocks = wrapper.calculate_block_sizes(
+            model_cfg, serve_cfg, vmem_limit
+        )
+    assert (prefill_blocks.bq_sz, prefill_blocks.bkv_sz) == (prefill_tile, prefill_tile)
+    assert prefill_blocks.batch_size == 2
+
+
+def test_vmem_accounting_does_not_grow_bkv_when_batch_size_drops():
+    """On v7x, the allocated widths lower speculative decode's batch_size from
+    2 to 1 for 24 Q / 24 KV heads at head_dim 192; the freed VMEM must not grow
+    bkv_sz past main's 256 (it reached 512)."""
+    model_cfg = configs.ModelConfigs(
+        num_q_heads=24, num_kv_heads=24, head_dim=192, mask_value=-1e9
+    )
+    serve_cfg = configs.ServingConfigs(
+        num_seqs=8,
+        page_size=256,
+        total_q_tokens=2048,
+        num_page_indices=512,
+        dtype_q=jnp.bfloat16,
+        dtype_kv=jnp.bfloat16,
+        dtype_out=jnp.bfloat16,
+        kv_layout=configs.KVLayout.HEAD_ALONG_SUBLANE,
+    )
+    vmem_limit = 64 * 1024 * 1024
+    with patch(
+        "jax.experimental.pallas.tpu.get_tpu_info",
+        return_value=_create_mock_tpu_info(7, chip_version="v7x", mxu_column_size=256),
+    ):
+        decode_blocks, _ = wrapper.calculate_block_sizes(
+            model_cfg, serve_cfg, vmem_limit, decode_query_size=5
+        )
+    assert (decode_blocks.bkv_sz, decode_blocks.batch_size) == (256, 1)
 
 
 @pytest.mark.parametrize("generation,chip_version", [(6, "v6e"), (8, "v8i")])
