@@ -10,10 +10,10 @@ Prefill/Decode (P/D) disaggregation separates compute-bound **Prefill** (`kv_pro
 
 A production Raiden P/D deployment consists of four components:
 
-1. **Raiden Controller (`examples/disagg/run_raiden_controller.py`)**: Coordinates KV transfer metadata and pool registration across Prefill and Decode workers.
+1. **Raiden Controller (`tools/disagg/run_raiden_controller.py`)**: Coordinates KV transfer metadata and pool registration across Prefill and Decode workers.
 2. **Prefill Engine Pool (`kv_role="kv_producer"`)**: Computes prompt prefill, writes KV blocks into the unified/Raiden block pool, and streams KV blocks to the Decode pool.
 3. **Decode Engine Pool (`kv_role="kv_consumer"`)**: Receives KV blocks into its local HBM KV cache (resharding on the fly if P and D meshes differ) and generates output tokens.
-4. **Disaggregated Proxy Router (`examples/disagg/toy_proxy_server.py`)**: Accepts client OpenAI HTTP requests, routes a `max_tokens=1` prefill request to a Prefill instance, and forwards the request with KV transfer parameters to a Decode instance.
+4. **Disaggregated Proxy Router (`tools/disagg/toy_proxy_server.py`)**: Accepts client OpenAI HTTP requests, routes a `max_tokens=1` prefill request to a Prefill instance, and forwards the request with KV transfer parameters to a Decode instance.
 
 ---
 
@@ -79,12 +79,12 @@ the producer keeps the one-token handoff. Sliding-window-only models do not alig
 ### Single-Host Disaggregated Serving
 
 To run Prefill and Decode on a single 8-chip TPU host, use
-`examples/disagg/launch_qwen35_p4d2_v2_baseline.sh` with the TPU-verified
+`tools/disagg/launch_qwen35_p4d2_v2_baseline.sh` with the TPU-verified
 overrides used in CI (`scripts/vllm/integration/run_qwen35_p4d2_disagg_correctness.sh`):
 
 ```bash
 PREFILL_TP=1 PREFILL_PCP=4 DECODE_TP=1 DECODE_DP=4 USE_CURRENT_PY_ENV=1 \
-  bash examples/disagg/launch_qwen35_p4d2_v2_baseline.sh
+  bash tools/disagg/launch_qwen35_p4d2_v2_baseline.sh
 ```
 
 `PREFILL_TP=1 PREFILL_PCP=4` and `DECODE_TP=1 DECODE_DP=4` override the
@@ -101,7 +101,7 @@ Prefill/Decode pair on one host with `TPU_USE_RAIDEN_KV_CACHE_MANAGER=1` and
 Run the Raiden controller on a reachable host/port (default `50055`):
 
 ```bash
-python examples/disagg/run_raiden_controller.py \
+python tools/disagg/run_raiden_controller.py \
   --host 0.0.0.0 \
   --port 50055
 ```
@@ -184,7 +184,7 @@ To spread requests over the ranks with the proxy below, list each rank in it:
 ### Step 4: Launch the Disaggregated Proxy Server
 
 ```bash
-python examples/disagg/toy_proxy_server.py \
+python tools/disagg/toy_proxy_server.py \
   --host 0.0.0.0 \
   --port 8000 \
   --prefiller-hosts <PREFILL_HOST_IP> \
@@ -237,10 +237,10 @@ Capacity-preemption abort follows `kv_load_failure_policy` by default (`"fail"` 
 
 | Script / Manifest | Description |
 | :--- | :--- |
-| `examples/disagg/launch_qwen35_p4d2_v2_baseline.sh` | Single-host Qwen3.5 P/D launcher (Prefill and Decode on one host, `TPURaidenConnector` + offloading via `TPUMultiConnector`). |
-| `examples/disagg/launch_qwen35_disagg_multihost.sh` | Turnkey launcher for Qwen3.5 P/D disaggregation supporting `ROLE=controller\|prefill\|decode\|proxy\|all`. |
-| `examples/disagg/launch_dsv4_disagg_multihost.sh` | Turnkey launcher for DeepSeek-V4 multi-host P/D disaggregation. |
-| `examples/disagg/run_qwen35_raiden_pcp8_dp8_live_pair.sh` | Live pair script demonstrating heterogeneous resharding from Prefill (`PCP=8`) to Decode (`DP=8`). |
+| `tools/disagg/launch_qwen35_p4d2_v2_baseline.sh` | Single-host Qwen3.5 P/D launcher (Prefill and Decode on one host, `TPURaidenConnector` + offloading via `TPUMultiConnector`). |
+| `tools/disagg/launch_qwen35_disagg_multihost.sh` | Turnkey launcher for Qwen3.5 P/D disaggregation supporting `ROLE=controller\|prefill\|decode\|proxy\|all`. |
+| `tools/disagg/launch_dsv4_disagg_multihost.sh` | Turnkey launcher for DeepSeek-V4 multi-host P/D disaggregation. |
+| `tools/disagg/run_qwen35_raiden_pcp8_dp8_live_pair.sh` | Live pair script demonstrating heterogeneous resharding from Prefill (`PCP=8`) to Decode (`DP=8`). |
 | `.buildkite/kubernetes/manifests/workloads/qwen3.5-397b-1p1d.yaml` | GKE JobSet manifest for `Qwen3.5-397B-A17B` 1P1D disaggregated serving. |
 | `.buildkite/kubernetes/manifests/workloads/kimi-k3-1p1d-4dp8tp.yaml` | GKE JobSet manifest for `Kimi-K3` 1P1D disaggregated serving. |
 
