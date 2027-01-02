@@ -1250,6 +1250,7 @@ def test_post_profile_hbm_reserves_counts_each_draft_reserve_for_its_proposer(
             _raiden_staging_hbm_reserve_bytes=lambda: 0,
             pp_handoff_hbm_reserve_bytes=lambda: 0,
             megakernel_hbm_reserve_bytes=lambda: 0,
+            spec_verify_hbm_reserve_bytes=lambda: 0,
             pcp_streaming_hbm_reserve_bytes=lambda: pcp_streaming,
             drafter=drafter,
         )

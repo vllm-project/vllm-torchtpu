@@ -806,14 +806,7 @@ class TPUWorker(WorkerBase):
         gpu_memory_utilization = self.cache_config.resolved_gpu_memory_utilization
         budget = utils.compute_hbm_budget(self.devices, gpu_memory_utilization)
 
-        # Some KV connectors allocate HBM AFTER profile_run completes — e.g.,
-        # an offload spec with a host<->device transfer staging buffer, or a
-        # P/D disagg connector with NCCL receive buffers. An adapter swap
-        # holds HBM only while it runs, and the buffered pipeline hand-off,
-        # the megakernel, DFlash2 draft-step transients, encoder outputs held
-        # as row handles, and interleaved PCP streaming scratch allocate HBM
-        # after profile_run too. vLLM's normal accounting misses those bytes,
-        # so subtract them from the KV-cache budget.
+        # HBM allocated after profile_run (utils.HbmReserves), left out of KV.
         reserves = self.model_runner.post_profile_hbm_reserves()
         local_available = budget.available - sum(reserves)
         # A model adapter that owns its cache can report the bytes that cache
@@ -842,6 +835,7 @@ class TPUWorker(WorkerBase):
         draft_step_hbm_reserve_gb = round(reserves.draft_step / utils.GBYTES, 2)
         draft_probs_hbm_reserve_gb = round(reserves.draft_probs / utils.GBYTES, 2)
         encoder_rows_hbm_reserve_gb = round(reserves.encoder_rows / utils.GBYTES, 2)
+        spec_verify_hbm_reserve_gb = round(reserves.spec_verify / utils.GBYTES, 2)
         pcp_streaming_hbm_reserve_gb = round(reserves.pcp_streaming / utils.GBYTES, 2)
         total_hbm_avail_gb = round(available / utils.GBYTES, 2)
         logger.info(
@@ -857,6 +851,7 @@ class TPUWorker(WorkerBase):
             "draft_step_hbm_reserve_gb=%rGiB | "
             "draft_probs_hbm_reserve_gb=%rGiB | "
             "encoder_rows_hbm_reserve_gb=%rGiB | "
+            "spec_verify_hbm_reserve_gb=%rGiB | "
             "pcp_streaming_hbm_reserve_gb=%rGiB | "
             "total_hbm_avail_gb=%rGiB | "
             "profile_run=%s",
@@ -871,6 +866,7 @@ class TPUWorker(WorkerBase):
             draft_step_hbm_reserve_gb,
             draft_probs_hbm_reserve_gb,
             encoder_rows_hbm_reserve_gb,
+            spec_verify_hbm_reserve_gb,
             pcp_streaming_hbm_reserve_gb,
             total_hbm_avail_gb,
             "skipped" if profile_skipped else "ran",
@@ -890,7 +886,12 @@ class TPUWorker(WorkerBase):
                 )
             if reserves.megakernel > 0:
                 fix += ", or turning the megakernel off"
-            if reserves.draft_step > 0:
+            if reserves.spec_verify > 0:
+                fix += (
+                    ", or lowering --max-num-seqs, --max-num-batched-tokens or "
+                    "num_speculative_tokens"
+                )
+            elif reserves.draft_step > 0:
                 fix += ", or lowering num_speculative_tokens or --max-num-seqs"
             if reserves.draft_probs > 0:
                 fix += (
@@ -914,6 +915,7 @@ class TPUWorker(WorkerBase):
                 f"{draft_step_hbm_reserve_gb=}GiB, "
                 f"{draft_probs_hbm_reserve_gb=}GiB, "
                 f"{encoder_rows_hbm_reserve_gb=}GiB, "
+                f"{spec_verify_hbm_reserve_gb=}GiB, "
                 f"{pcp_streaming_hbm_reserve_gb=}GiB) exceeds "
                 f"{total_hbm_limit_cap_gb=}GiB by "
                 f"{-total_hbm_avail_gb}GiB. Please consider {fix}."
