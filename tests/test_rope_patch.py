@@ -1564,3 +1564,253 @@ def test_in_graph_spec_get_cos_sin_device_routing_and_compile(
     )()
     assert torch.equal(c_cos, ref_cos)
     assert torch.equal(c_sin, ref_sin)
+
+
+def test_in_graph_tensors_avoid_scalar_fx_blowup_and_survive_apply() -> None:
+    """Compiled in-graph RoPE reads pre-materialized tensors with zero buffers."""
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.layers.rotary_embedding import (
+        MRotaryEmbedding,
+        RotaryEmbedding,
+    )
+
+    from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import (
+        VllmDeepseekScalingRotaryEmbedding,
+    )
+
+    cfg = _vllm_config(2048, in_graph=False)
+    with set_current_vllm_config(cfg):
+        ref_rope = RotaryEmbedding(
+            head_size=128,
+            rotary_dim=128,
+            max_position_embeddings=2048,
+            base=10000.0,
+            is_neox_style=True,
+            dtype=torch.bfloat16,
+        )
+        ref_mrope = MRotaryEmbedding(
+            head_size=128,
+            rotary_dim=128,
+            max_position_embeddings=2048,
+            base=10000.0,
+            is_neox_style=True,
+            dtype=torch.bfloat16,
+            mrope_section=[16, 24, 24],
+        )
+        tier2_rope = RotaryEmbedding(
+            head_size=128,
+            rotary_dim=128,
+            max_position_embeddings=2048,
+            base=10000.0,
+            is_neox_style=True,
+            dtype=torch.bfloat16,
+        )
+        cfg.additional_config[rope_in_graph_flag.KEY] = True
+        # Start in float32 so `.to(dtype=torch.bfloat16)` is a real dtype cast
+        # (not a no-op) that must preserve fp32 inv_freq and bool masks.
+        uut_rope = RotaryEmbedding(
+            head_size=128,
+            rotary_dim=128,
+            max_position_embeddings=2048,
+            base=10000.0,
+            is_neox_style=True,
+            dtype=torch.float32,
+        )
+        uut_mrope = MRotaryEmbedding(
+            head_size=128,
+            rotary_dim=128,
+            max_position_embeddings=2048,
+            base=10000.0,
+            is_neox_style=True,
+            dtype=torch.float32,
+            mrope_section=[16, 24, 24],
+        )
+        with torch.device("meta"):
+            meta_init_rope = RotaryEmbedding(
+                head_size=128,
+                rotary_dim=128,
+                max_position_embeddings=2048,
+                base=10000.0,
+                is_neox_style=True,
+                dtype=torch.bfloat16,
+            )
+        ds_rope = VllmDeepseekScalingRotaryEmbedding(
+            head_size=64,
+            rotary_dim=64,
+            max_position_embeddings=2048,
+            base=10000.0,
+            is_neox_style=True,
+            scaling_factor=4.0,
+            dtype=torch.bfloat16,
+        )
+        dsv4_rope = tpu_rope_mod.TpuDeepseekV4ScalingRotaryEmbedding(
+            head_size=128,
+            rotary_dim=64,
+            max_position_embeddings=256,
+            base=10000.0,
+            is_neox_style=False,
+            scaling_factor=4.0,
+            dtype=torch.bfloat16,
+            beta_fast=32,
+            beta_slow=1,
+            mscale=1.0,
+            mscale_all_dim=0.0,
+        )
+
+    assert sum(b.numel() for b in uut_rope.buffers()) == 0
+    assert sum(b.numel() for b in uut_mrope.buffers()) == 0
+
+    # Real float32 -> bfloat16 cast keeps inv_freq in fp32 and M-RoPE masks in
+    # bool; moving through meta updates tensor device to meta, then to_empty
+    # re-materializes exact values on cpu.
+    uut_rope = uut_rope.to(dtype=torch.bfloat16)
+    rope_spec = uut_rope._in_graph_spec
+    assert rope_spec is not None
+    assert uut_rope.cos_sin_cache.dtype == torch.bfloat16
+    inv_tensors = rope_in_graph.module_inv_freq_tensors(uut_rope, rope_spec)
+    assert inv_tensors is not None and inv_tensors[0].dtype == torch.float32
+    expected_inv = inv_tensors[0].clone()
+
+    uut_rope = uut_rope.to("meta")
+    meta_inv = rope_in_graph.module_inv_freq_tensors(uut_rope, rope_spec)
+    assert meta_inv is not None and meta_inv[0].device.type == "meta"
+    uut_rope = uut_rope.to_empty(device="cpu")
+    restored = rope_in_graph.module_inv_freq_tensors(uut_rope, rope_spec)
+    assert restored is not None and restored[0].device == torch.device("cpu")
+    assert restored[0].dtype == torch.float32
+    assert torch.equal(restored[0], expected_inv)
+    assert sum(b.numel() for b in uut_rope.buffers()) == 0
+
+    # Meta-constructed module transitions cleanly via to_empty(device="cpu").
+    meta_spec = meta_init_rope._in_graph_spec
+    assert meta_spec is not None
+    init_meta_inv = rope_in_graph.module_inv_freq_tensors(meta_init_rope, meta_spec)
+    assert init_meta_inv is not None and init_meta_inv[0].device.type == "meta"
+    meta_init_rope = meta_init_rope.to_empty(device="cpu")
+    init_cpu_inv = rope_in_graph.module_inv_freq_tensors(meta_init_rope, meta_spec)
+    assert init_cpu_inv is not None and init_cpu_inv[0].device == torch.device("cpu")
+    assert torch.equal(init_cpu_inv[0], expected_inv)
+
+    uut_mrope = uut_mrope.to(dtype=torch.bfloat16).to("meta")
+    meta_masks = rope_in_graph.module_mrope_masks(uut_mrope)
+    assert meta_masks is not None and meta_masks[0].device.type == "meta"
+    uut_mrope = uut_mrope.to_empty(device="cpu")
+    masks = rope_in_graph.module_mrope_masks(uut_mrope)
+    assert masks is not None
+    h_mask, w_mask = masks
+    assert h_mask.device == torch.device("cpu") and w_mask.device == torch.device("cpu")
+    assert h_mask.dtype == torch.bool and w_mask.dtype == torch.bool
+    assert int(h_mask.sum()) == 24 and int(w_mask.sum()) == 24
+    assert sum(b.numel() for b in uut_mrope.buffers()) == 0
+
+    # Tier-2 patched module (no cos_sin_cache attr) hits the spec-only branch
+    # in apply_in_graph_cache_transform across meta -> cpu.
+    assert (
+        rope_patch.patch_in_graph_rotary_embedding(
+            tier2_rope, allow_table_recovery=False
+        )
+        == 1
+    )
+    assert "cos_sin_cache" not in tier2_rope.__dict__
+    t2_spec = tier2_rope._in_graph_spec
+    assert t2_spec is not None
+    tier2_rope = tier2_rope.to("meta")
+    t2_meta = rope_in_graph.module_inv_freq_tensors(tier2_rope, t2_spec)
+    assert t2_meta is not None and t2_meta[0].device.type == "meta"
+    tier2_rope = tier2_rope.to_empty(device="cpu")
+    t2_cpu = rope_in_graph.module_inv_freq_tensors(tier2_rope, t2_spec)
+    assert t2_cpu is not None and t2_cpu[0].device == torch.device("cpu")
+    assert torch.equal(t2_cpu[0], expected_inv)
+
+    # Export sweep (`allow_table_recovery=True`) clears concrete tensors so
+    # export lowering does not see unexpected non-argument tensor leaves.
+    export_copy = copy.deepcopy(uut_rope)
+    rope_patch.patch_in_graph_rotary_embedding(export_copy, allow_table_recovery=True)
+    assert rope_in_graph.module_inv_freq_tensors(export_copy, rope_spec) is None
+    assert isinstance(export_copy.cos_sin_cache, rope_in_graph.InGraphCosSinCache)
+    assert export_copy.cos_sin_cache._inv_freq_tensors is None
+
+    # Compiling a multi-layer RoPE forward emits zero `full` / `stack` nodes.
+    class _MultiLayerRope(nn.Module):
+        def __init__(self, rope: nn.Module, num_layers: int = 8) -> None:
+            super().__init__()
+            self.rope = rope
+            self.num_layers = num_layers
+
+        def forward(
+            self, positions: torch.Tensor, q: torch.Tensor, k: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            for _ in range(self.num_layers):
+                q, k = self.rope(positions, q, k)
+            return q, k
+
+    def _compile_and_capture(fn: Any, *args: Any) -> tuple[Any, list[str]]:
+        ops: list[str] = []
+
+        def _capture(gm: torch.fx.GraphModule, _inputs: Any) -> Any:
+            ops.extend(str(n.target) for n in gm.graph.nodes if n.op == "call_function")
+            return gm.forward
+
+        torch._dynamo.reset()
+        out = torch.compile(fn, backend=_capture, fullgraph=True)(*args)
+        return out, ops
+
+    g = torch.Generator().manual_seed(0)
+    pos = torch.arange(8, dtype=torch.int64)
+    q = torch.randn(8, 2 * 128, generator=g, dtype=torch.bfloat16)
+    k = torch.randn(8, 2 * 128, generator=g, dtype=torch.bfloat16)
+    ref_q1, ref_k1 = ref_rope(pos, q.clone(), k.clone())
+    uut_q1, uut_k1 = uut_rope(pos, q.clone(), k.clone())
+    torch.testing.assert_close(uut_q1, ref_q1, rtol=0, atol=1.6e-2)
+    torch.testing.assert_close(uut_k1, ref_k1, rtol=0, atol=1.6e-2)
+
+    eager_q, eager_k = _MultiLayerRope(uut_rope)(pos, q.clone(), k.clone())
+    (out_q, out_k), captured = _compile_and_capture(
+        _MultiLayerRope(uut_rope), pos, q.clone(), k.clone()
+    )
+    assert torch.equal(out_q, eager_q)
+    assert torch.equal(out_k, eager_k)
+    assert not any("full" in t or "stack" in t for t in captured), captured
+
+    # Compiled M-RoPE emits zero `full`, `stack`, or `or_` mask-loop nodes.
+    mpos = torch.stack([pos, pos + 1, pos + 2], dim=0)
+    ref_mq, ref_mk = ref_mrope(mpos, q.clone(), k.clone())
+    eager_mq, eager_mk = uut_mrope(mpos, q.clone(), k.clone())
+    torch.testing.assert_close(eager_mq, ref_mq, rtol=0, atol=1.6e-2)
+    torch.testing.assert_close(eager_mk, ref_mk, rtol=0, atol=1.6e-2)
+    (out_mq, out_mk), mrope_captured = _compile_and_capture(
+        uut_mrope, mpos, q.clone(), k.clone()
+    )
+    assert torch.equal(out_mq, eager_mq)
+    assert torch.equal(out_mk, eager_mk)
+    assert not any("full" in t or "stack" in t or "or_" in t for t in mrope_captured), (
+        mrope_captured
+    )
+
+    # All other call sites (DeepSeek MLA forward_native, InGraphCosSinCache
+    # index_select, and get_cos_sin) also emit zero `full` / `stack` nodes.
+    ds_q = torch.randn(8, 2, 64, generator=g, dtype=torch.bfloat16)
+    ds_k = torch.randn(8, 2, 64, generator=g, dtype=torch.bfloat16)
+    eager_ds_q, eager_ds_k = ds_rope.forward_native(pos, ds_q.clone(), ds_k.clone())
+    (comp_ds_q, comp_ds_k), ds_ops = _compile_and_capture(
+        ds_rope.forward_native, pos, ds_q.clone(), ds_k.clone()
+    )
+    assert torch.equal(comp_ds_q, eager_ds_q)
+    assert eager_ds_k is not None and comp_ds_k is not None
+    assert torch.equal(comp_ds_k, eager_ds_k)
+    assert not any("full" in t or "stack" in t for t in ds_ops), ds_ops
+
+    eager_idx = dsv4_rope.cos_sin_cache.index_select(0, pos)
+    comp_idx, idx_ops = _compile_and_capture(
+        lambda p: dsv4_rope.cos_sin_cache.index_select(0, p), pos
+    )
+    assert torch.equal(comp_idx, eager_idx)
+    assert not any("full" in t or "stack" in t for t in idx_ops), idx_ops
+
+    eager_cos, eager_sin = uut_rope.get_cos_sin(16)
+    (comp_cos, comp_sin), gcs_ops = _compile_and_capture(
+        lambda: uut_rope.get_cos_sin(16)
+    )
+    assert torch.equal(comp_cos, eager_cos)
+    assert torch.equal(comp_sin, eager_sin)
+    assert not any("full" in t or "stack" in t for t in gcs_ops), gcs_ops

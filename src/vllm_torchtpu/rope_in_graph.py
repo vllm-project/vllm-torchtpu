@@ -31,6 +31,7 @@ from typing import Any, Literal, cast
 
 import torch
 import torch.nn as nn
+from torch._subclasses.fake_tensor import FakeTensor
 from vllm.config import get_current_vllm_config_or_none
 from vllm.model_executor.custom_op import op_registry_oot
 from vllm.model_executor.layers import rotary_embedding as upstream
@@ -459,13 +460,194 @@ def spec_from_module(module: nn.Module) -> RopeInGraphSpec | None:
         return entry.build_spec(module)
 
 
+_IN_GRAPH_TENSORS_ATTR = "_in_graph_tensors"
+
+
+def _can_materialize_on_device(device: torch.device) -> bool:
+    """Returns True if `device` can allocate a tensor right now."""
+    if torch.compiler.is_compiling():
+        return False
+    if device.type in ("cpu", "meta"):
+        return True
+    # Inside FakeTensorMode (e.g. CPU tests simulating an accelerator), a probe
+    # CPU tensor is a FakeTensor so `.to(device)` never touches a real driver.
+    if isinstance(torch.empty(0, device="cpu"), FakeTensor):
+        return True
+    if not torch.accelerator.is_available():
+        return False
+    cur = torch.accelerator.current_accelerator()
+    if cur is None or cur.type != device.type:
+        return False
+    if device.index is not None:
+        return 0 <= device.index < torch.accelerator.device_count()
+    return True
+
+
+def _resolve_inv_freq_tensors(
+    segments: tuple[CosSinSegment, ...],
+    device: torch.device,
+    inv_freq_tensors: tuple[torch.Tensor, ...] | None = None,
+    *,
+    materialize: bool = True,
+) -> tuple[torch.Tensor, ...] | None:
+    """Returns matching fp32 `inv_freq` tensors on `device`, or `None`."""
+    if not materialize:
+        return None
+    if (
+        inv_freq_tensors is not None
+        and len(inv_freq_tensors) == len(segments)
+        and all(
+            t.device == device and t.dtype == torch.float32 for t in inv_freq_tensors
+        )
+    ):
+        return inv_freq_tensors
+    if _can_materialize_on_device(device):
+        return tuple(_materialize_f32_vector(seg.inv_freq, device) for seg in segments)
+    return None
+
+
+def _materialize_f32_vector(
+    values: tuple[float, ...],
+    device: torch.device,
+) -> torch.Tensor:
+    """Materializes a 1-D fp32 tensor on `device` (empty on `meta`)."""
+    if device.type == "meta":
+        return torch.empty((len(values),), dtype=torch.float32, device="meta")
+    # Build on CPU then transfer via `.to(device)` so FakeTensorMode tests using
+    # a simulated accelerator device never invoke a real driver allocator.
+    vec = torch.tensor(values, dtype=torch.float32, device="cpu")
+    return vec if device.type == "cpu" else vec.to(device=device)
+
+
+def _materialize_mrope_masks(
+    dim_modalities: tuple[int, ...],
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Materializes `(1, half)` bool masks selecting H (1) and W (2) axes."""
+    half = len(dim_modalities)
+    if device.type == "meta":
+        return (
+            torch.empty((1, half), dtype=torch.bool, device="meta"),
+            torch.empty((1, half), dtype=torch.bool, device="meta"),
+        )
+    is_h = torch.tensor(
+        [[mod == 1 for mod in dim_modalities]], dtype=torch.bool, device="cpu"
+    )
+    is_w = torch.tensor(
+        [[mod == 2 for mod in dim_modalities]], dtype=torch.bool, device="cpu"
+    )
+    if device.type != "cpu":
+        is_h = is_h.to(device=device)
+        is_w = is_w.to(device=device)
+    return is_h, is_w
+
+
+class _InGraphTensorCache:
+    """Holds pre-materialized fp32 `inv_freq` and bool M-RoPE mask tensors.
+
+    Stored as a plain attribute (not an `nn.Module` buffer) so `module.buffers()`
+    stays empty. Custom `__deepcopy__` re-materializes from `spec` so copying a
+    CPU module inside `FakeTensorMode` never calls `torch.Tensor.__deepcopy__`.
+    """
+
+    def __init__(
+        self,
+        spec: RopeInGraphSpec,
+        device: torch.device,
+        *,
+        inv_freq_tensors: tuple[torch.Tensor, ...] | None = None,
+    ) -> None:
+        self.spec = spec
+        self.device = _normalize_device(device)
+        self.inv_freq_tensors = _resolve_inv_freq_tensors(
+            spec.segments, self.device, inv_freq_tensors
+        )
+        self.mrope_masks: tuple[torch.Tensor, torch.Tensor] | None = None
+        if self.inv_freq_tensors is not None and spec.dim_modalities is not None:
+            self.mrope_masks = _materialize_mrope_masks(
+                spec.dim_modalities, self.device
+            )
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> _InGraphTensorCache:
+        copied = _InGraphTensorCache(self.spec, self.device)
+        memo[id(self)] = copied
+        return copied
+
+
+def install_in_graph_tensors(
+    module: nn.Module,
+    spec: RopeInGraphSpec,
+    device: torch.device,
+    *,
+    inv_freq_tensors: tuple[torch.Tensor, ...] | None = None,
+) -> tuple[torch.Tensor, ...] | None:
+    """Attaches small fp32 `inv_freq` (and bool M-RoPE mask) tensors to `module`.
+
+    Stored as a plain attribute in `module.__dict__` (not registered buffers) so
+    `module.buffers()` stays empty while compiled traces read one pre-materialized
+    1-D tensor per segment (~256 B for rotary_dim=128) instead of rebuilding
+    `inv_freq` via `torch.stack([torch.full(...)])` in every layer.
+    """
+    cache = _InGraphTensorCache(spec, device, inv_freq_tensors=inv_freq_tensors)
+    if cache.inv_freq_tensors is None:
+        if not torch.compiler.is_compiling():
+            logger.warning_once(
+                "[rope_in_graph] Skipping pre-materialized inv_freq tensors on "
+                "unavailable device %s; falling back to constant stack.",
+                cache.device,
+            )
+        clear_in_graph_tensors(module)
+        return None
+    module.__dict__[_IN_GRAPH_TENSORS_ATTR] = cache
+    return cache.inv_freq_tensors
+
+
+def clear_in_graph_tensors(
+    module: nn.Module, *, disable_materialize: bool = False
+) -> None:
+    """Removes pre-materialized in-graph RoPE tensors from `module` and caches."""
+    module.__dict__.pop(_IN_GRAPH_TENSORS_ATTR, None)
+    for val in module.__dict__.values():
+        if isinstance(val, InGraphCosSinCache):
+            val._inv_freq_tensors = None
+            if disable_materialize:
+                val._materialize = False
+
+
+def module_inv_freq_tensors(
+    module: nn.Module, spec: RopeInGraphSpec
+) -> tuple[torch.Tensor, ...] | None:
+    """Returns pre-materialized per-segment `inv_freq` tensors on `module`."""
+    cache = getattr(module, _IN_GRAPH_TENSORS_ATTR, None)
+    if (
+        isinstance(cache, _InGraphTensorCache)
+        and cache.inv_freq_tensors is not None
+        and len(cache.inv_freq_tensors) == len(spec.segments)
+    ):
+        return cache.inv_freq_tensors
+    return None
+
+
+def module_mrope_masks(
+    module: nn.Module,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Returns pre-materialized `(is_h, is_w)` M-RoPE masks on `module`."""
+    cache = getattr(module, _IN_GRAPH_TENSORS_ATTR, None)
+    if isinstance(cache, _InGraphTensorCache):
+        return cache.mrope_masks
+    return None
+
+
 def _build_device_vector_f32(
     values: tuple[float, ...],
     device: torch.device,
 ) -> torch.Tensor:
-    """Materializes host-computed fp32 `inv_freq` values as constants.
+    """Fallback materializing host-computed fp32 `inv_freq` values as constants.
 
-    Compiled traces need stacked scalar constants so host values stay exact.
+    Used when no pre-materialized fp32 tensor is available on `device` (e.g.
+    export lowering without concrete TPU tensors, direct `eval_spec_cos_sin`
+    calls, or device mismatches). Stacking scalar constants avoids host-to-device
+    data-dependent `torch.tensor` ops during tracing.
     """
     if not torch.compiler.is_compiling() and device.type == "cpu":
         return torch.tensor(values, dtype=torch.float32, device=device)
@@ -477,22 +659,33 @@ def _build_device_vector_f32(
 def _select_mrope_positions(
     pos_2d: torch.Tensor,
     dim_modalities: tuple[int, ...],
+    *,
+    mrope_masks: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Selects per-frequency positions `[N, D/2]` from `pos_2d[3, N]` in pure HLO."""
     half = len(dim_modalities)
     dev = pos_2d.device
-    ch = torch.arange(half, dtype=torch.int32, device=dev).unsqueeze(0)
     t_pos = pos_2d[0].unsqueeze(1).expand(-1, half)
     h_pos = pos_2d[1].unsqueeze(1).expand(-1, half)
     w_pos = pos_2d[2].unsqueeze(1).expand(-1, half)
 
-    is_h = torch.zeros((1, half), dtype=torch.bool, device=dev)
-    is_w = torch.zeros((1, half), dtype=torch.bool, device=dev)
-    for idx, mod in enumerate(dim_modalities):
-        if mod == 1:
-            is_h = is_h | (ch == idx)
-        elif mod == 2:
-            is_w = is_w | (ch == idx)
+    if (
+        mrope_masks is not None
+        and mrope_masks[0].device == dev
+        and mrope_masks[1].device == dev
+        and mrope_masks[0].dtype == torch.bool
+        and mrope_masks[1].dtype == torch.bool
+    ):
+        is_h, is_w = mrope_masks
+    else:
+        ch = torch.arange(half, dtype=torch.int32, device=dev).unsqueeze(0)
+        is_h = torch.zeros((1, half), dtype=torch.bool, device=dev)
+        is_w = torch.zeros((1, half), dtype=torch.bool, device=dev)
+        for idx, mod in enumerate(dim_modalities):
+            if mod == 1:
+                is_h = is_h | (ch == idx)
+            elif mod == 2:
+                is_w = is_w | (ch == idx)
     return torch.where(is_w, w_pos, torch.where(is_h, h_pos, t_pos))
 
 
@@ -513,14 +706,23 @@ def eval_spec_cos_sin(
     target_dtype: torch.dtype,
     *,
     half: Literal["cos", "sin"] | None = None,
+    inv_freq_tensors: Sequence[torch.Tensor | None] | None = None,
 ) -> torch.Tensor:
     """Evaluates `[cos | sin]` (or one `half`) rows for 1-D or 2-D positions."""
     dev = pos_for_freq.device
     pos_2d = pos_for_freq.unsqueeze(-1) if pos_for_freq.ndim == 1 else pos_for_freq
     out: torch.Tensor | None = None
-    for seg in spec.segments:
+    for idx, seg in enumerate(spec.segments):
         rel = pos_2d - seg.start if seg.start else pos_2d
-        inv = _build_device_vector_f32(seg.inv_freq, dev)
+        pre = (
+            inv_freq_tensors[idx]
+            if inv_freq_tensors is not None and idx < len(inv_freq_tensors)
+            else None
+        )
+        if pre is not None and pre.device == dev and pre.dtype == torch.float32:
+            inv = pre
+        else:
+            inv = _build_device_vector_f32(seg.inv_freq, dev)
         freqs = rel.to(torch.float32) * inv
         seg_rows = _trig_rows(freqs, half)
         if seg.mscale != 1.0:
@@ -571,6 +773,7 @@ def _prepare_in_graph_positions(
     dim_modalities: tuple[int, ...] | None,
     *,
     is_mrope: bool = False,
+    mrope_masks: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, int]:
     """Returns `(pos_for_freq, num_tokens)` for 1-D or 3-axis M-RoPE positions."""
     if positions.ndim >= 2:
@@ -581,7 +784,12 @@ def _prepare_in_graph_positions(
                     f"(T/H/W), got shape {tuple(positions.shape)}"
                 )
             pos_2d = positions.reshape(3, -1)
-            return _select_mrope_positions(pos_2d, dim_modalities), pos_2d.shape[-1]
+            return (
+                _select_mrope_positions(
+                    pos_2d, dim_modalities, mrope_masks=mrope_masks
+                ),
+                pos_2d.shape[-1],
+            )
         if is_mrope:
             raise ValueError(
                 "In-graph M-RoPE requires mrope_section for multi-dimensional "
@@ -605,11 +813,19 @@ def in_graph_spec_forward(
         positions = positions + offsets
 
     pos_for_freq, num_tokens = _prepare_in_graph_positions(
-        positions, spec.dim_modalities, is_mrope=spec.is_mrope
+        positions,
+        spec.dim_modalities,
+        is_mrope=spec.is_mrope,
+        mrope_masks=module_mrope_masks(self),
     )
 
     target_dtype = query.dtype if spec.match_query_dtype else spec.cache_dtype
-    cos_sin = eval_spec_cos_sin(spec, pos_for_freq, target_dtype)
+    cos_sin = eval_spec_cos_sin(
+        spec,
+        pos_for_freq,
+        target_dtype,
+        inv_freq_tensors=module_inv_freq_tensors(self, spec),
+    )
     cos, sin = cos_sin.chunk(2, dim=-1)
     query = rotate_fp32(
         query,
@@ -656,7 +872,12 @@ def in_graph_spec_get_cos_sin(
     # on CPU so eager calls never trigger TPU compilations.
     eval_device = torch.device("cpu") if eager_accel else device
     positions = torch.arange(seqlen, dtype=torch.int32, device=eval_device)
-    cos_sin = eval_spec_cos_sin(spec, positions, target_dtype)
+    cos_sin = eval_spec_cos_sin(
+        spec,
+        positions,
+        target_dtype,
+        inv_freq_tensors=module_inv_freq_tensors(self, spec),
+    )
     cos, sin = cos_sin.chunk(2, dim=-1)
     if eager_accel:
         return cos.to(device), sin.to(device)
@@ -695,6 +916,8 @@ class InGraphCosSinCache:
         *,
         device: torch.device | None = None,
         cache_dtype: torch.dtype | None = None,
+        inv_freq_tensors: tuple[torch.Tensor, ...] | None = None,
+        materialize: bool = True,
     ) -> None:
         self.segments = tuple(segments)
         # "cos" or "sin" for a table holding only that half, else `[cos | sin]`.
@@ -712,9 +935,29 @@ class InGraphCosSinCache:
             rotary_dim=width * (2 if half else 1),
             cache_dtype=self.cache_dtype,
         )
+        self._materialize = materialize
+        self._inv_freq_tensors = _resolve_inv_freq_tensors(
+            self.segments,
+            self.device,
+            inv_freq_tensors,
+            materialize=materialize,
+        )
 
     def size(self, dim: int | None = None) -> Any:
         return self.shape if dim is None else self.shape[dim]
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> InGraphCosSinCache:
+        copied = InGraphCosSinCache(
+            self.segments,
+            self.dtype,
+            *self.shape,
+            half=self._half,
+            device=self.device,
+            cache_dtype=self.cache_dtype,
+            materialize=self._materialize,
+        )
+        memo[id(self)] = copied
+        return copied
 
     def to(self, *args: Any, **kwargs: Any) -> InGraphCosSinCache:
         device: torch.device | str | None = kwargs.get("device")
@@ -746,6 +989,10 @@ class InGraphCosSinCache:
             half=self._half,
             device=resolved_device,
             cache_dtype=self.cache_dtype,
+            inv_freq_tensors=(
+                self._inv_freq_tensors if resolved_device == self.device else None
+            ),
+            materialize=self._materialize,
         )
 
     def index_select(self, dim: int, index: torch.Tensor) -> torch.Tensor:
@@ -785,10 +1032,20 @@ class InGraphCosSinCache:
 
     def _rows(self, index: torch.Tensor) -> torch.Tensor:
         if index.ndim == 1:
-            return eval_spec_cos_sin(self._spec, index, self.dtype, half=self._half)
+            return eval_spec_cos_sin(
+                self._spec,
+                index,
+                self.dtype,
+                half=self._half,
+                inv_freq_tensors=self._inv_freq_tensors,
+            )
         # eval_spec_cos_sin reads a 2-D input as per-frequency positions.
         rows = eval_spec_cos_sin(
-            self._spec, index.reshape(-1), self.dtype, half=self._half
+            self._spec,
+            index.reshape(-1),
+            self.dtype,
+            half=self._half,
+            inv_freq_tensors=self._inv_freq_tensors,
         )
         return rows.reshape(*index.shape, rows.shape[-1])
 
@@ -828,6 +1085,7 @@ def install_tier1_in_graph_rope(module: nn.Module) -> RopeInGraphSpec | None:
     rope._in_graph_spec = spec
     rope._in_graph_rope_device = resolved_device
     rope._tpu_in_graph_tier1 = True
+    inv_tensors = install_in_graph_tensors(module, spec, resolved_device)
     if had_cache:
         rope.cos_sin_cache = InGraphCosSinCache(
             spec.segments,
@@ -836,11 +1094,13 @@ def install_tier1_in_graph_rope(module: nn.Module) -> RopeInGraphSpec | None:
             spec.rotary_dim,
             device=resolved_device,
             cache_dtype=spec.cache_dtype,
+            inv_freq_tensors=inv_tensors,
         )
     return spec
 
 
 def _restore_upstream_table(rope: Any) -> None:
+    clear_in_graph_tensors(rope)
     for attr in (
         "cos_sin_cache",
         "_in_graph_spec",
@@ -907,10 +1167,39 @@ class Tier1InGraphRopeMixin:
 
 
 def apply_in_graph_cache_transform(module: nn.Module, fn: Any) -> None:
-    """Propagates `nn.Module._apply` (`to` / `to_empty`) to `InGraphCosSinCache`."""
+    """Propagates `nn.Module._apply` (`to` / `to_empty`) to in-graph RoPE state.
+
+    Re-materializes the small fp32 `inv_freq` and bool M-RoPE mask tensors on
+    device changes so `.to(bfloat16)` preserves fp32 frequency precision and
+    `.to("meta").to_empty(device=...)` restores exact values.
+    """
     cache = module.__dict__.get("cos_sin_cache")
+    spec = getattr(module, "_in_graph_spec", None)
+    prev_device: torch.device | None = None
+    new_device: torch.device | None = None
+    shared_inv: tuple[torch.Tensor, ...] | None = None
     if isinstance(cache, InGraphCosSinCache):
+        prev_device = cache.device
         probe = fn(torch.empty(0, dtype=cache.dtype, device=cache.device))
         new_cache = cache.to(device=probe.device, dtype=probe.dtype)
         module.__dict__["cos_sin_cache"] = new_cache
         module.__dict__["_in_graph_rope_device"] = new_cache.device
+        new_device = new_cache.device
+        shared_inv = new_cache._inv_freq_tensors
+    elif isinstance(spec, RopeInGraphSpec):
+        cur_dev = module.__dict__["_in_graph_rope_device"]
+        prev_device = _normalize_device(cur_dev)
+        probe = fn(torch.empty(0, dtype=torch.float32, device=cur_dev))
+        new_device = _normalize_device(probe.device)
+        module.__dict__["_in_graph_rope_device"] = new_device
+    if isinstance(spec, RopeInGraphSpec) and new_device is not None:
+        cur_cache = module.__dict__.get(_IN_GRAPH_TENSORS_ATTR)
+        needs_install = (
+            new_device != prev_device
+            or not isinstance(cur_cache, _InGraphTensorCache)
+            or cur_cache.device != new_device
+        )
+        if needs_install:
+            install_in_graph_tensors(
+                module, spec, new_device, inv_freq_tensors=shared_inv
+            )

@@ -237,25 +237,55 @@ def test_in_graph_cos_sin_matches_cpu_reference_table_on_tpu(
     )
 
     spec: rope_in_graph.RopeInGraphSpec = rope._in_graph_spec
+    inv_tensors = rope_in_graph.module_inv_freq_tensors(rope, spec)
+    assert inv_tensors is not None and all(t.device.type == "tpu" for t in inv_tensors)
 
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
-    def eval_chunk(pos: torch.Tensor) -> torch.Tensor:
+    def eval_chunk_fallback(pos: torch.Tensor) -> torch.Tensor:
         return rope_in_graph.eval_spec_cos_sin(spec, pos, torch.bfloat16)
 
-    outs = [
-        eval_chunk(
-            torch.arange(s, s + _CHUNK_SIZE, dtype=torch.int32, device=dev)
-        ).cpu()
-        for s in range(0, ref_table.shape[0], _CHUNK_SIZE)
-    ]
-    ingraph_bf16 = torch.cat(outs, dim=0)
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def eval_chunk_tensors(pos: torch.Tensor) -> torch.Tensor:
+        return rope_in_graph.eval_spec_cos_sin(
+            spec, pos, torch.bfloat16, inv_freq_tensors=inv_tensors
+        )
 
-    mismatch = float((ingraph_bf16 != ref_table.to(torch.bfloat16)).float().mean())
-    max_abs = float((ingraph_bf16.float() - ref_table).abs().max())
+    fallback_bf16 = torch.cat(
+        [
+            eval_chunk_fallback(
+                torch.arange(s, s + _CHUNK_SIZE, dtype=torch.int32, device=dev)
+            ).cpu()
+            for s in range(0, ref_table.shape[0], _CHUNK_SIZE)
+        ],
+        dim=0,
+    )
+    tensor_bf16 = torch.cat(
+        [
+            eval_chunk_tensors(
+                torch.arange(s, s + _CHUNK_SIZE, dtype=torch.int32, device=dev)
+            ).cpu()
+            for s in range(0, ref_table.shape[0], _CHUNK_SIZE)
+        ],
+        dim=0,
+    )
+
+    assert torch.equal(tensor_bf16, fallback_bf16), (
+        f"{name}: pre-materialized inv_freq path diverged from constant fallback"
+    )
     half_bf16_ulp = 2**-8 if float(ref_table.abs().max()) > 1.0 else 2**-9
     bound = half_bf16_ulp + 1e-5
-    assert mismatch < 1e-4, f"{name}: bf16 mismatch {mismatch:.6g} >= 1e-4"
-    assert max_abs <= bound, f"{name}: max abs diff {max_abs:.6g} > {bound:.6g}"
+    for label, ingraph_bf16 in (
+        ("fallback", fallback_bf16),
+        ("prematerialized", tensor_bf16),
+    ):
+        mismatch = float((ingraph_bf16 != ref_table.to(torch.bfloat16)).float().mean())
+        max_abs = float((ingraph_bf16.float() - ref_table).abs().max())
+        assert mismatch < 1e-4, (
+            f"{name} ({label}): bf16 mismatch {mismatch:.6g} >= 1e-4"
+        )
+        assert max_abs <= bound, (
+            f"{name} ({label}): max abs diff {max_abs:.6g} > {bound:.6g}"
+        )
 
 
 @pytest.mark.parametrize(

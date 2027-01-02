@@ -145,6 +145,10 @@ def patch_in_graph_rotary_embedding(
     drop_unused_rope_cache_aliases(model)
     num_patched = 0
     for _, module in model.named_modules():
+        if allow_table_recovery:
+            # Export lowering (`traverse_and_compile`) traces over placeholder
+            # args; drop concrete device tensors so `@main` stays unchanged.
+            rope_in_graph.clear_in_graph_tensors(module, disable_materialize=True)
         if getattr(module, "_in_graph_spec", None) is not None:
             continue
         if not is_in_graph_rope_eligible(module):
@@ -162,6 +166,8 @@ def patch_in_graph_rotary_embedding(
 
         rope._in_graph_spec = spec
         rope._in_graph_rope_device = cache_device
+        if not allow_table_recovery:
+            rope_in_graph.install_in_graph_tensors(module, spec, cache_device)
         bound = types.MethodType(rope_in_graph.in_graph_spec_forward, rope)
         rope.forward_native = bound
         rope.forward_oot = bound
@@ -481,6 +487,7 @@ def patch_cos_sin_cache_buffers(
                     buf.shape[1],
                     device=buf.device,
                     cache_dtype=buf.dtype,
+                    materialize=not allow_table_recovery,
                 ),
             )
             patched = True
@@ -519,6 +526,7 @@ def patch_cos_sin_table_pairs(model: nn.Module) -> int:
                     half=half,
                     device=buf.device,
                     cache_dtype=buf.dtype,
+                    materialize=False,
                 ),
             )
         num_patched += 1
