@@ -207,6 +207,7 @@ def test_model_all_reduce_off_by_default(communicator, base_all_reduce):
     """Model hooks that give no all-reduce keep vLLM's."""
     communicator.ranks = [0, 1]
     assert not comm.install_model_all_reduce(Mock(), None, "cpu", None)
+    assert comm.model_all_reduce_impl() is None
     x = torch.ones(8, 128, dtype=torch.bfloat16)
     assert torch.equal(communicator.all_reduce(x), x * 2)
     assert base_all_reduce == [(8, 128)]
@@ -217,6 +218,7 @@ def test_model_all_reduce_dispatch(communicator, base_all_reduce):
     model = torch.nn.Linear(1, 1)
     assert comm.install_model_all_reduce(model, "cfg", "dev", impl)
     assert impl.setups == [(model, "cfg", "dev")]
+    assert comm.model_all_reduce_impl() is impl
     x = torch.ones(8, 128, dtype=torch.bfloat16)
     communicator.ranks = [0, 1]
     assert torch.equal(communicator.all_reduce(x), x + 1)
@@ -243,6 +245,7 @@ def test_model_all_reduce_not_installed_when_setup_declines(
 ):
     impl = _FakeAllReduce(ranks=None)
     assert not comm.install_model_all_reduce(Mock(), None, "cpu", impl)
+    assert comm.model_all_reduce_impl() is None
     communicator.ranks = [0, 1]
     x = torch.ones(8, 128, dtype=torch.bfloat16)
     assert torch.equal(communicator.all_reduce(x), x * 2)

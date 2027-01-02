@@ -923,3 +923,35 @@ def test_profile_run_is_in_a_warmup_only_for_sequence_parallel_prefill(
 
     assert seen == [(32, tag)]
     assert not shape_variants.in_warmup()
+
+
+def test_static_token_count_lets_compiled_calls_branch():
+    """Compiled calls branch on the token count only under
+    `static_token_count`, and flipping it re-traces."""
+
+    def branch(x):
+        if shape_variants.can_branch_on_token_count():
+            return x + 1
+        return x
+
+    compiled = torch.compile(branch, backend="eager", fullgraph=True, dynamic=False)
+    x = torch.zeros(4)
+    assert compiled(x).sum() == 0
+    with shape_variants.static_token_count():
+        assert compiled(x).sum() == 4
+    assert compiled(x).sum() == 0
+    assert shape_variants.can_branch_on_token_count()  # eagerly
+
+
+def test_static_token_count_nests_and_restores_after_an_error():
+    """An inner `static_token_count` leaves the outer one on, and an error
+    inside turns it off again."""
+    assert not shape_variants._static_token_count
+    with shape_variants.static_token_count():
+        with shape_variants.static_token_count():
+            assert shape_variants._static_token_count
+        assert shape_variants._static_token_count
+    assert not shape_variants._static_token_count
+    with pytest.raises(RuntimeError), shape_variants.static_token_count():
+        raise RuntimeError("inside")
+    assert not shape_variants._static_token_count

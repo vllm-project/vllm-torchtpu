@@ -900,6 +900,14 @@ class TPUModelRunner(GPUModelRunner):
     _bounded_replay: bounded_replay.BoundedReplayTracker | None = None
     _needs_host_schedule: bool = False
     _token_lookback: token_lookback.TokenLookbackBuffer | None = None
+    # Input-batch row of the current chunk's first request, set in
+    # `_prepare_inputs`, for model hooks that read the chunk's host inputs
+    # (`ModelHooks.try_forward`); None before the first chunk and in a dummy
+    # run, which has no chunk.
+    chunk_start_index: int | None = None
+    # The spec decode metadata of the chunk being run, for the same hooks;
+    # None as above, and for a chunk without spec decode.
+    chunk_spec_decode_metadata: SpecDecodeMetadata | None = None
     _adaptive_verification: AdaptiveVerificationManager | None = None
     _mtp_prefill_only: bool = False
     _thinking_budget: thinking_budget_tracker.ThinkingBudgetTracker | None = None
@@ -3842,6 +3850,7 @@ class TPUModelRunner(GPUModelRunner):
         assert num_reqs > 0
         assert start_index < num_reqs
         self._wait_input_staging_fence()
+        self.chunk_start_index = start_index
 
         # Get the number of scheduled tokens for each request.
         use_max_model_len = self.most_model_len is None
@@ -5233,6 +5242,8 @@ class TPUModelRunner(GPUModelRunner):
                         src_key, "UNKNOWN" if src_key == "phase" else 0
                     )
 
+            # For a hook that owns the forward (`try_forward`).
+            self.chunk_spec_decode_metadata = spec_decode_metadata
             model_kwargs = None
             if self.model_adapter is not None:
                 assert step_token_store is not None
@@ -7801,6 +7812,10 @@ class TPUModelRunner(GPUModelRunner):
         # Same fence discipline as a serving chunk: release the previous
         # chunk's host sources, then fence this one's before its forward.
         self._wait_input_staging_fence()
+        # A dummy run has no chunk: a `try_forward` hook must not read the
+        # last serving chunk's inputs here (DP dummy chunks, idle pairing).
+        self.chunk_start_index = None
+        self.chunk_spec_decode_metadata = None
         if self.model_adapter is not None:
             # The adapter owns its dummy-run geometry, so num_blocks and
             # use_max_model_len (which only size the runner's block tables)
@@ -10312,6 +10327,26 @@ class TPUModelRunner(GPUModelRunner):
         )
         if owned is not None:
             return owned
+        return TPUModelRunner._run_model(
+            self,
+            input_ids,
+            positions,
+            inputs_embeds,
+            intermediate_tensors,
+            model_kwargs,
+        )
+
+    def _run_model(
+        self,
+        input_ids,
+        positions,
+        inputs_embeds,
+        intermediate_tensors,
+        model_kwargs: dict[str, Any] | None,
+    ):
+        """The model's forward (or the megakernel's) on these inputs, as
+        `(hidden_states, aux_hidden_states)`: what `forward_model` returns
+        for a step no hook owns, and what a hook that owns one may call."""
         hit, out = False, None
         if self._megakernel is not None:
             # A megakernel step returns what the stock model would; both go

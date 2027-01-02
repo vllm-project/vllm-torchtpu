@@ -241,6 +241,98 @@ def test_try_forward_runs_first_and_can_take_the_forward():
     assert declined.model_hooks.calls == [("try_forward", ids)]
 
 
+def test_chunk_start_index_is_unset_before_the_first_chunk():
+    # `try_forward` hooks read the chunk's input-batch row from the runner;
+    # before `_prepare_inputs` has run there is none.
+    runner = object.__new__(TPUModelRunner)
+    assert runner.chunk_start_index is None
+    assert runner.chunk_spec_decode_metadata is None
+
+
+def test_prepare_inputs_sets_the_chunk_start_index():
+    """A second chunk, from input-batch row 1, gives its own start."""
+    from runner_input_test_utils import _make_runner, _scheduler_output
+
+    runner = _make_runner(
+        num_computed_tokens=[2, 3, 6],
+        prompt_tokens=[10, 20, 30],
+        scheduled_tokens=[1, 1, 1],
+        token_paddings=[16],
+        pcp_size=1,
+        max_num_reqs=4,
+    )
+    TPUModelRunner._prepare_inputs(runner, _scheduler_output([1, 1, 1]), 1, 3, 3)
+    assert runner.chunk_start_index == 1
+
+
+def test_try_forward_reads_each_chunks_spec_metadata():
+    """Inside each chunk's forward, where `try_forward` runs, the runner
+    holds that chunk's spec decode metadata. (This harness stubs
+    `_prepare_inputs`, which sets the chunk's start row:
+    `test_prepare_inputs_sets_the_chunk_start_index` covers that.)"""
+    seen = []
+
+    def setup(runner):
+        forward = runner.forward_model
+
+        def record(*args, **kwargs):
+            seen.append(runner.chunk_spec_decode_metadata)
+            return forward(*args, **kwargs)
+
+        runner.forward_model = record
+
+    _, _, mds = _verify_step(_VerifyLogitsRecorder(None), setup=setup)
+    assert seen == [mds[0], mds[1]]
+
+
+def test_dummy_run_clears_the_chunk_state(monkeypatch):
+    """A dummy run after a serving chunk (a DP dummy chunk, an idle pairing
+    step) shows `try_forward` no chunk, as before the first one."""
+    import contextlib
+
+    from runner_input_test_utils import _make_runner, _scheduler_output
+
+    runner = _make_runner(
+        num_computed_tokens=[4, 0],
+        prompt_tokens=[8, 6],
+        scheduled_tokens=[2, 6],
+        token_paddings=[16],
+        pcp_size=1,
+        max_num_reqs=4,
+    )
+    TPUModelRunner._prepare_inputs(runner, _scheduler_output([2, 6]), 0, 0, 0)
+    runner.chunk_start_index = 1
+    runner.chunk_spec_decode_metadata = object()
+    for name in ("set_forward_context", "set_vllm_model_wrapper_context"):
+        monkeypatch.setattr(
+            f"vllm_torchtpu.runner.tpu_runner.{name}",
+            lambda *_a, **_kw: contextlib.nullcontext(),
+        )
+    monkeypatch.setattr(
+        "vllm_torchtpu.runner.tpu_runner.synchronize_tensors", lambda *_a, **_kw: None
+    )
+    runner.dp_size = 1
+    runner._dp_vocab_logits = False
+    runner.parallel_config.data_parallel_size = 1
+    runner.parallel_config.enable_expert_parallel = False
+    runner.vllm_config.compilation_config.fast_moe_cold_start = False
+    runner.maybe_select_dummy_loras = lambda *_a, **_kw: contextlib.nullcontext()
+    runner._record_input_staging_fence = lambda: None
+    runner._dp_lockstep_enabled = lambda: False
+    runner._dp_num_tokens_across_dp = lambda _n: None
+    runner.compute_selected_logits = lambda out, _idx: out
+    runner._pp_topk_buffer = None
+    seen = []
+
+    def forward(*, positions, **_kw):
+        seen.append((runner.chunk_start_index, runner.chunk_spec_decode_metadata))
+        return torch.zeros((positions.shape[-1], 4), dtype=torch.float32), None
+
+    runner.forward_model = forward
+    TPUModelRunner._dummy_run(runner, 8, 4, 2, use_max_model_len=True)
+    assert seen == [(None, None)]
+
+
 def test_sample_verify_chunk_can_own_the_chunk():
     owned = torch.zeros(2, 3)
     runner = NS(model_hooks=_Recorder(owned=owned))

@@ -152,6 +152,16 @@ class SharedFeatures:
     # softmax-scored MoE model shows no slower step with it.
     moe_router_topk_module: str = ""
 
+    # Spec decode (`deepseek_v4_indexer.static_verify_q_len`): the runner
+    # leads the verify segment with the full windows of 1 + K queries and
+    # writes their count into `request_distribution[1]`, for a model whose
+    # attention ops score that segment as verify windows in a static
+    # query-length pass. Off by default: every other attention backend reads
+    # that segment as the prefill-only bucket. TODO(OswaldHe): remove once
+    # the attention layers the runner built declare the pass, so the runner
+    # decides from them for every model.
+    static_verify_windows: bool = False
+
     # Engine core (hybrid models, Mamba "align" prefix caching): "own" holds
     # the checkpoints a request publishes until it is freed, "own_and_hit"
     # also the one it resumed from (`core/mamba_checkpoint_retention.py`).
