@@ -672,7 +672,13 @@ class Eagle3Proposer:
         self._draft_md_cache.pop(id(chunk), None)
 
         num_tokens = input_ids.shape[0]
-        self._mark_draft_padding(chunk, num_tokens, chunk.num_reqs)
+        is_padding = token_padding.build_device_padding_mask(
+            attn_metadata,
+            num_tokens,
+            state=self.runner._token_padding_state,
+        )
+        if is_padding is None:
+            self._mark_draft_padding(chunk, num_tokens, chunk.num_reqs)
         with (
             set_model_tag("eagle_head"),
             set_forward_context(
@@ -680,6 +686,7 @@ class Eagle3Proposer:
                 self.draft_vllm_config,
                 num_tokens=num_tokens,
                 num_tokens_across_dp=self.runner._dp_num_tokens_across_dp(num_tokens),
+                is_padding=is_padding,
             ),
             set_vllm_model_wrapper_context(
                 mesh=self.runner.mesh, vllm_config=self.draft_vllm_config
@@ -2167,6 +2174,7 @@ class Eagle3Proposer:
         num_rejected_dev: torch.Tensor | None = None,
         loop_query_start_loc: torch.Tensor | None = None,
         loop_request_distribution: torch.Tensor | None = None,
+        all_padded: bool = False,
         *,
         num_valid_tokens: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -2188,6 +2196,7 @@ class Eagle3Proposer:
             target_hidden_states=target_hidden_states,
             step_idx=step_idx,
             attn_metadata=attn_metadata,
+            all_padded=all_padded,
         )
 
     def _run_draft_model(
@@ -2197,6 +2206,7 @@ class Eagle3Proposer:
         target_hidden_states: torch.Tensor,
         step_idx: int,
         attn_metadata: dict,
+        all_padded: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run draft step `step_idx`'s program under `attn_metadata`; returns
         `(last_hidden, hidden)`."""
@@ -2211,6 +2221,12 @@ class Eagle3Proposer:
             kwargs["spec_step_idx"] = step_idx
 
         model = self._draft_model_for_step(step_idx)
+        is_padding = token_padding.build_device_padding_mask(
+            attn_metadata,
+            num_tokens,
+            state=self.runner._token_padding_state,
+            all_padded=all_padded,
+        )
         with (
             set_model_tag("eagle_head"),
             set_forward_context(
@@ -2218,6 +2234,7 @@ class Eagle3Proposer:
                 self.draft_vllm_config,
                 num_tokens=num_tokens,
                 num_tokens_across_dp=self.runner._dp_num_tokens_across_dp(num_tokens),
+                is_padding=is_padding,
             ),
             set_vllm_model_wrapper_context(
                 mesh=self.runner.mesh, vllm_config=self.draft_vllm_config
@@ -2593,6 +2610,7 @@ class Eagle3Proposer:
                 seq_lens_delta=0,
                 num_rejected_np=None,
                 num_tokens_padded=dummy.bucket,
+                all_padded=True,
                 num_valid_tokens=0,
             )
             lm_head_input = dummy.first_pass_carry
@@ -2616,6 +2634,7 @@ class Eagle3Proposer:
                 num_tokens_padded=dummy.loop_bucket,
                 loop_query_start_loc=dummy.loop_query_start_loc,
                 loop_request_distribution=dummy.loop_request_distribution,
+                all_padded=True,
                 num_valid_tokens=0,
             )
         with set_model_tag("eagle_head"):

@@ -27,6 +27,7 @@ from vllm.forward_context import set_forward_context
 
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.kv_cache_materializer import LayerKVCache
+from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadata,
     stage_h2d_upload,
@@ -869,12 +870,19 @@ class Qwen4ExpAdapter(RunnerSteps, ModelAdapter):
             if self.pooled
             else {name: metadata for name in self.cache.specs}
         )
+        is_padding = token_padding.build_device_padding_mask(
+            per_layer,
+            num_tokens,
+            state=getattr(runner, "_token_padding_state", None),
+            query_start_loc=metadata.query_start_loc,
+        )
         with (
             set_forward_context(
                 per_layer,
                 runner.vllm_config,
                 num_tokens=num_tokens,
                 num_tokens_across_dp=runner._dp_num_tokens_across_dp(num_tokens),
+                is_padding=is_padding,
             ),
             set_vllm_model_wrapper_context(
                 mesh=runner.mesh, vllm_config=runner.vllm_config

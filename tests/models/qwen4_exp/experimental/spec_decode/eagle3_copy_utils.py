@@ -25,7 +25,10 @@ from vllm_torchtpu.models.qwen4_exp.experimental.spec_decode.eagle3 import (
 
 
 def make_proposer(
-    draft_tp: int | None = 1, target_tp: int = 1, method: str = "mtp"
+    draft_tp: int | None = 1,
+    target_tp: int = 1,
+    method: str = "mtp",
+    additional_config: dict | None = None,
 ) -> Eagle3Proposer:
     speculative_config = SimpleNamespace(
         draft_tensor_parallel_size=draft_tp, method=method, draft_model_config=None
@@ -34,7 +37,9 @@ def make_proposer(
         tensor_parallel_size=target_tp, pipeline_parallel_size=1
     )
     vllm_config = SimpleNamespace(
-        speculative_config=speculative_config, parallel_config=parallel_config
+        speculative_config=speculative_config,
+        parallel_config=parallel_config,
+        additional_config=additional_config,
     )
     return Eagle3Proposer(
         runner=mock.MagicMock(
