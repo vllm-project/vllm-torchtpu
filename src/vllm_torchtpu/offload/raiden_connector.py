@@ -120,6 +120,7 @@ from vllm_torchtpu.offload.raiden_staging import (
 from vllm_torchtpu.offload.raiden_store import (
     AdmissionOp,
     FinishedJob,
+    PeerReadHook,
     RaidenLoadStoreSpec,
     RaidenOffloadingManager,
     TPURaidenStoreOffloadingSpec,
@@ -761,6 +762,11 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         return self.connector_scheduler.peek_external_prefix_tokens(
             request, num_local_tokens
         )
+
+    def set_peer_read_hook(self, hook: PeerReadHook | None = None) -> None:
+        """Register a scheduler-side peer-read policy hook (no-op on workers)."""
+        if self.connector_scheduler is not None:
+            self.connector_scheduler._raiden_manager.set_peer_read_hook(hook)
 
     # -- worker-side hooks -------------------------------------------------
     def register_kv_caches(

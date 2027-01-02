@@ -42,6 +42,7 @@ import torch
 from tests.offload import test_raiden_store_offload as base
 from tests.offload.test_raiden_store_offload import (
     FakeKVCacheStore,
+    _ctx,
     _key,
     make_manager,
     seed_host_entries,
@@ -702,11 +703,11 @@ class TestStagedLoads(unittest.TestCase):
         seed_host_entries(store, keys[1], 1)
         (remote_h,) = sub_hashes(keys[2], 1)
         store.storage_entries.add(remote_h)
-        req = SimpleNamespace(req_id="r")
+        req = _ctx("r")
         for k in keys:
             manager.lookup(k, req)
         spec = manager.prepare_load(keys, req)
-        self.assertIn(remote_h, manager._pending_remote_slices)
+        self.assertIn(remote_h, manager._pending_remote_slices["r"])
         staged.add_load_job(1, keys, [10, 11, 12], "r", pinned=spec.pinned)
         _step(staged)
         loads = store.calls_named("load")
@@ -717,10 +718,70 @@ class TestStagedLoads(unittest.TestCase):
         self.assertEqual(out.finished_load_jobs, {1: "r"})
         self.assertEqual(out.failed_load_req_ids, {"r"})
         self.assertEqual(manager._pending_remote_slices, {})
+        self.assertEqual(manager._pending_remote_owner, {})
         released = [h for c in store.calls_named("release") for h in c.args[0]]
         self.assertNotIn(remote_h, released)
         self.assertEqual(store.pinned_hashes(), {})
         self.assertEqual(staged.rows.num_free, 2)
+
+    def test_on_request_finished_preserves_queued_staged_remote_slices(self):
+        from vllm.v1.kv_offload.base import LookupResult
+
+        for fail_first_part in (False, True):
+            with self.subTest(fail_first_part=fail_first_part):
+                store, manager, staged = _staged(rows=2)  # parts of 1
+                keys = [_key(i) for i in range(3)]
+                seed_host_entries(store, keys[0], 1)
+                seed_host_entries(store, keys[1], 1)
+                (remote_h,) = sub_hashes(keys[2], 1)
+                store.storage_entries.add(remote_h)
+                req = _ctx("r")
+                other = _ctx("r2")
+                for k in keys:
+                    manager.lookup(k, req)
+                spec = manager.prepare_load(keys, req)
+                staged.add_load_job(1, keys, [10, 11, 12], "r", pinned=spec.pinned)
+                _step(staged)
+                loads = store.calls_named("load")
+                self.assertEqual(len(loads), 2)
+
+                # Request finishes while part 3 (remote) is still queued.
+                manager.on_request_finished(req)
+                self.assertIn(remote_h, manager._pending_remote_slices["r"])
+                self.assertEqual(
+                    manager.lookup(keys[2], other), LookupResult.HIT_PENDING
+                )
+
+                store.complete_load(loads[0].args[0], success=not fail_first_part)
+                store.complete_load(loads[1].args[0])
+                out = _step(staged)
+                if fail_first_part:
+                    self.assertEqual(out.finished_load_jobs, {1: "r"})
+                    self.assertEqual(out.failed_load_req_ids, {"r"})
+                    self.assertEqual(store.calls_named("read_remote"), [])
+                    released = [
+                        h for c in store.calls_named("release") for h in c.args[0]
+                    ]
+                    self.assertNotIn(remote_h, released)
+                else:
+                    # Workers ack unpack for parts 1 & 2, freeing staging rows
+                    # so part 3 launches via read_remote (not local load()).
+                    for pid in out.unpacks:
+                        staged.on_unpacked({pid: 2})
+                    _step(staged)
+                    self.assertEqual(len(store.calls_named("load")), 2)
+                    (rr,) = store.calls_named("read_remote")
+                    self.assertEqual(rr.args[0], [remote_h])
+                    store.complete_remote_read([remote_h])
+                    out = _step(staged)
+                    self.assertEqual(out.finished_load_jobs, {1: "r"})
+                    self.assertEqual(out.failed_load_req_ids, set())
+                    for pid in out.unpacks:
+                        staged.on_unpacked({pid: 2})
+                self.assertEqual(manager._pending_remote_slices, {})
+                self.assertEqual(manager._pending_remote_owner, {})
+                self.assertEqual(manager.lookup(keys[2], other), LookupResult.HIT)
+                self.assertEqual(store.pinned_hashes(), {})
 
     def test_unpinned_load_fails_without_rows(self):
         store, manager, staged = _staged(rows=2)
@@ -736,8 +797,8 @@ class TestStagedLoads(unittest.TestCase):
         key = _key(5)
         (h,) = sub_hashes(key, 1)
         store.storage_entries.add(h)
-        manager.lookup(key, SimpleNamespace(req_id="r"))
-        spec = manager.prepare_load([key], SimpleNamespace(req_id="r"))
+        manager.lookup(key, _ctx("r"))
+        spec = manager.prepare_load([key], _ctx("r"))
         staged.add_load_job(2, [key], [20], "r", pinned=spec.pinned)
         _step(staged)
         (read,) = store.calls_named("read_remote")

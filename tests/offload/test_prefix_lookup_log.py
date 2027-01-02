@@ -142,13 +142,14 @@ def test_log_lookup_writes_one_line_per_request(monkeypatch):
     ]
     keys = {"s": [f"s{k}" for k in range(6)], "a": [f"a{k}" for k in range(6)]}
     in_tier = {"a4", "a5", "s5"}  # split chain: tail and newest checkpoint in the tier
-    manager = NS(is_key_resident=lambda k: k in in_tier)
+    manager = NS(is_key_resident=lambda k, _ctx=None: k in in_tier)
     sched = NS(
         config=NS(kv_group_configs=configs),
         _raiden_manager=manager,
         _req_status={
             "r": NS(
-                group_states=(NS(offload_keys=keys["s"]), NS(offload_keys=keys["a"]))
+                req_context=None,
+                group_states=(NS(offload_keys=keys["s"]), NS(offload_keys=keys["a"])),
             )
         },
     )
@@ -495,10 +496,11 @@ def test_per_key_probe_survives_gaps_and_zero_pins(monkeypatch):
         _raiden_manager=mgr,
         _req_status={
             "r": NS(
+                req_context=None,
                 group_states=(
                     NS(offload_keys=s_keys),
                     NS(offload_keys=a_keys),
-                )
+                ),
             )
         },
     )
@@ -599,6 +601,84 @@ def test_real_scheduler_logs_peer_remote_tier_hits(monkeypatch):
     assert data["tier_tokens"] == BS
     assert data["tier_attn"] == 2
     assert data["tier_ckpts"] == [2]
+
+
+def test_is_key_resident_respects_peer_read_hook_and_storage_fallback(monkeypatch):
+    from tests.offload.test_raiden_store_offload import (
+        FakeKVCacheStore,
+        FakeRaidenId,
+        _ctx,
+        _key,
+        _make_hashed_request,
+        _make_real_scheduler,
+        make_global_manager,
+        make_offload_key,
+        seed_global_entries,
+        seed_storage_entries,
+    )
+
+    store = FakeKVCacheStore()
+    manager = make_global_manager(store, secondary_backend_configs=[object()])
+    peer_allowed = FakeRaidenId("10.0.0.1")
+    peer_denied = FakeRaidenId("10.0.0.3")
+    seed_global_entries(store, _key(1), raiden_id=peer_allowed)
+    seed_global_entries(store, _key(2), raiden_id=peer_denied)
+    seed_global_entries(store, _key(3), raiden_id=peer_denied)
+    seed_storage_entries(store, _key(3))
+
+    policies = {
+        "r-empty": set(),
+        "r-peer-a": {"10.0.0.1"},
+    }
+    manager.set_peer_read_hook(lambda ctx: policies[ctx.req_id])
+
+    ctx_empty = _ctx("r-empty")
+    manager.on_new_request(ctx_empty)
+    store.calls.clear()
+    assert not manager.is_key_resident(_key(1), ctx_empty)
+    assert [c.args[1] for c in store.calls_named("lookup")] == [False]
+
+    ctx_a = _ctx("r-peer-a")
+    manager.on_new_request(ctx_a)
+    assert manager.is_key_resident(_key(1), ctx_a)
+
+    store.calls.clear()
+    assert not manager.is_key_resident(_key(2), ctx_a)
+    assert [c.args[1] for c in store.calls_named("lookup")] == [True, False]
+
+    store.calls.clear()
+    assert manager.is_key_resident(_key(3), ctx_a)
+    assert [c.args[1] for c in store.calls_named("lookup")] == [True, False]
+    assert not manager._remote_slices
+
+    # End-to-end: prefix-lookup tier_attn agrees with tier_tokens when peer is denied.
+    lines: list[str] = []
+    monkeypatch.setattr(
+        lookup_log, "logger", NS(info=lambda fmt, *a: lines.append(fmt % a))
+    )
+    sched_store = FakeKVCacheStore()
+    sched_mgr = make_global_manager(sched_store)
+    sched_mgr.set_peer_read_hook(lambda _ctx: set())
+    sched = _make_real_scheduler(
+        sched_mgr, block_size=BS, hybrid=True, prefix_lookup_log=True
+    )
+    req = _make_hashed_request("denied-peer-req", 3 * BS + 1, block_size=BS)
+    sched.on_new_request(req)
+    for g in (0, 1):
+        seed_global_entries(
+            sched_store, make_offload_key(req.block_hashes[1], g), raiden_id=peer_denied
+        )
+    sched_store.calls.clear()
+    matched, _ = sched.get_num_new_matched_tokens(req, BS)
+    assert matched == 0
+    assert all(c.args[1] is False for c in sched_store.calls_named("lookup"))
+    prefix_lines = [
+        json.loads(x.split(" ", 1)[1]) for x in lines if x.startswith("prefix-lookup ")
+    ]
+    assert len(prefix_lines) == 1
+    assert prefix_lines[0]["tier_tokens"] == 0
+    assert prefix_lines[0]["tier_attn"] == 1
+    assert prefix_lines[0]["tier_attn_any"] == 0
 
 
 def test_connector_records_hbm_via_bound_kv_cache_manager(monkeypatch):
@@ -792,13 +872,14 @@ def test_wrapped_mamba_spec_classified_as_state_in_record_hbm_and_log_lookup(
                 NS(tokens_per_chunk=BS, kv_cache_spec=state_spec),
             ]
         ),
-        _raiden_manager=NS(is_key_resident=lambda k: k in in_tier),
+        _raiden_manager=NS(is_key_resident=lambda k, _ctx=None: k in in_tier),
         _req_status={
             "r-wrap": NS(
+                req_context=None,
                 group_states=(
                     NS(offload_keys=[f"a{i}" for i in range(3)]),
                     NS(offload_keys=[f"s{i}" for i in range(3)]),
-                )
+                ),
             )
         },
     )

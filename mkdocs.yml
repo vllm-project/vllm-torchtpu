@@ -90,6 +90,7 @@ nav:
     - 'Optimization Best Practices': developers_guide/optimization_best_practices.md
     - 'TPU Patch Mechanism': developers_guide/tpu_patch_mechanism.md
     - 'Packed NewRequestData.block_ids': developers_guide/newreq_blkarr.md
+    - 'KV Offload Peer-Read Hook': developers_guide/kv_offload_peer_read_hook.md
     - 'Eager Collectives on TPU': developers_guide/eager_collectives.md
     - 'Hybrid Prefix Caching': developers_guide/hybrid_prefix_caching.md
     - 'Model Directories': developers_guide/model_directories.md

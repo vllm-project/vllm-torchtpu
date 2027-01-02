@@ -691,6 +691,7 @@ class StagedTransferScheduler:
 
     def _abandon_queued(self, job: _BaseJob) -> None:
         """A failed load's parts that never launched: give back their pins."""
+        assert job.req_id is not None
         for part_id in list(job.outstanding):
             part = self._parts[part_id]
             if part.state != "queued":
@@ -698,7 +699,7 @@ class StagedTransferScheduler:
             self._load_queue.remove(part_id)
             job.outstanding.discard(part_id)
             del self._parts[part_id]
-            self._manager.abandon_load(part.keys)
+            self._manager.abandon_load(part.keys, job.req_id)
 
     def _maybe_finish(self, job: _BaseJob, out: StagedStepOutput) -> None:
         if job.outstanding:
