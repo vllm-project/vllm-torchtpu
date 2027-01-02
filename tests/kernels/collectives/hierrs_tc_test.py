@@ -28,6 +28,8 @@ from vllm_torchtpu.kernels.collectives.hierrs_tc import (
     dispatch,
     kernel_oneshot_rs_ag,
     kernel_stream,
+    kernel_stream_16,
+    topology,
 )
 from vllm_torchtpu.kernels.collectives.hierrs_tc import wrapper as hrs
 from vllm_torchtpu.kernels.fp8_wire import FP8_E4M3_MAX
@@ -1205,6 +1207,218 @@ class HierarchicalReduceScatterPlanningTest(jtu.JaxTestCase):
                 if enabled:
                     self.assertGreater(frac, 0.0)
                     self.assertLess(frac, 1.0)
+
+    def test_16_device_stream_planning_and_vmem_budget(self):
+        self.assertTrue(hrs.supports_num_devices(8))
+        self.assertTrue(hrs.supports_num_devices(16))
+        self.assertFalse(hrs.supports_num_devices(32))
+        self.assertTrue(hrs.supports_chip_topology(4, 2))
+        self.assertTrue(hrs.supports_chip_topology(8, 2))
+        self.assertFalse(hrs.supports_chip_topology(8, 1))
+
+        self.assertEqual(
+            kernel_stream_16.col_splits_16(4096), ((0, 1408, 2816), (1408, 1408, 1280))
+        )
+        self.assertEqual(
+            kernel_stream_16.col_splits_16(8192), ((0, 2816, 5504), (2816, 2688, 2688))
+        )
+        self.assertEqual(
+            kernel_stream_16.col_splits_16(8448), ((0, 2816, 5632), (2816, 2816, 2816))
+        )
+        with self.assertRaises(ValueError):
+            kernel_stream_16.col_splits_16(256)
+        with self.assertRaises(ValueError):
+            kernel_stream_16.col_splits_16(8190)
+
+        budget = (
+            kernel_stream_16._VMEM_LIMIT_BYTES - kernel_stream_16._VMEM_HEADROOM_BYTES
+        )
+        for br in (8, 16, 32):
+            for fp8_comm in (False, True):
+                self.assertLessEqual(
+                    kernel_stream_16.scratch_bytes_16(8192, 2, br, fp8_comm=fp8_comm),
+                    budget,
+                )
+        # Tile-padded FP8 scratch at hidden=16384 exceeds the 54 MiB budget
+        # (32-row FP8 tile packing), while BF16 still fits.
+        self.assertTrue(hrs.supports_hidden(16, 16384))
+        self.assertTrue(
+            kernel_stream_16.supports_stream_16_hidden(16384, 2, fp8_comm=False)
+        )
+        self.assertFalse(
+            kernel_stream_16.supports_stream_16_hidden(16384, 2, fp8_comm=True)
+        )
+        # BF16 mode emits None for the 9 unused FP8 send scratch slots.
+        bf16_bufs = kernel_stream_16._vmem_buffers_16(8192, 16, fp8_comm=False)
+        fp8_bufs = kernel_stream_16._vmem_buffers_16(8192, 16, fp8_comm=True)
+        self.assertEqual(sum(b is None for b in bf16_bufs), 9)
+        self.assertEqual(sum(b is None for b in fp8_bufs), 0)
+
+        self.assertEqual(kernel_stream_16.pick_block_rows_16(128, 8192, 2), 8)
+        self.assertEqual(kernel_stream_16.pick_block_rows_16(256, 8192, 2), 8)
+        self.assertEqual(kernel_stream_16.pick_block_rows_16(512, 8192, 2), 16)
+        self.assertEqual(kernel_stream_16.pick_block_rows_16(1024, 8192, 2), 32)
+        self.assertEqual(kernel_stream_16.pick_block_rows_16(4096, 8192, 2), 32)
+        self.assertEqual(kernel_stream_16.pick_block_rows_16(2048, 4096, 2), 64)
+        self.assertEqual(kernel_stream_16.pick_block_rows_16(4096, 16384, 2), 16)
+        self.assertTrue(
+            kernel_stream_16.supports_stream_16(16 * 24, 8192, 2, block_rows=24)
+        )
+        for br in (8, 16, 24, 32, 40, 48):
+            st = kernel_stream_16._sub_tile_rows(br)
+            self.assertIn(st, (8, 16))
+            self.assertEqual(br % st, 0)
+        for rows in (128, 512, 1024, 2048, 4096):
+            self.assertTrue(hrs.is_supported_by_hierrs_tc(16, rows, 8192))
+        self.assertFalse(hrs.is_supported_by_hierrs_tc(16, 64, 8192))
+        self.assertFalse(hrs.is_supported_by_hierrs_tc(16, 144, 8192))
+        self.assertFalse(hrs.is_supported_by_hierrs_tc(16, 1024, 256))
+        self.assertFalse(hrs.is_supported_by_hierrs_tc(16, 1024, 8190))
+
+    @parameterized.parameters(False, True)
+    def test_16_device_stream_jaxpr_traces_without_pad(self, fp8_comm):
+        ep_order = (8, 9, 14, 15, 10, 11, 12, 13, 0, 1, 6, 7, 2, 3, 4, 5)
+        abs_dev = jax.sharding.AbstractDevice("TPU7x", 2, "tpu")
+        abs_mesh = jax.sharding.AbstractMesh((16,), ("x",), abstract_device=abs_dev)
+        spec = P("x", None)
+        sharding = jax.sharding.NamedSharding(abs_mesh, spec)
+        with jax.sharding.use_abstract_mesh(abs_mesh):
+            for seq_len in (128, 512, 1024, 2048, 4096):
+                x_spec = jax.ShapeDtypeStruct(
+                    (seq_len * 16, 8192), jnp.bfloat16, sharding=sharding
+                )
+                rs_fn = dispatch.make_reduce_scatter_fn(
+                    abs_mesh,
+                    ep_order,
+                    axis_name="x",
+                    fp8_comm=fp8_comm,
+                    fp8_static_scale=16.0 if fp8_comm else None,
+                )
+                jaxpr = jax.make_jaxpr(rs_fn)(x_spec)
+                self.assertEqual(len(jaxpr.out_avals), 1)
+                self.assertEqual(jaxpr.out_avals[0].shape, (seq_len, 8192))
+                self.assertEqual(jaxpr.out_avals[0].dtype, jnp.bfloat16)
+                jaxpr_str = str(jaxpr)
+                self.assertNotIn("pad", jaxpr_str)
+                want_fp8 = fp8_comm and seq_len * 8192 * 2 >= dispatch.FP8_MIN_BYTES
+                br = kernel_stream_16.pick_block_rows_16(
+                    seq_len, 8192, 2, fp8_comm=want_fp8
+                )
+                self.assertIsNotNone(br)
+                self.assertEqual(f"hier_rs_stream16_r{br}_fp8" in jaxpr_str, want_fp8)
+            if fp8_comm:
+                # hidden=16384 exceeds the 54 MiB FP8 VMEM budget, so both below
+                # (256x16384 = 8 MiB) and above (1024x16384 = 32 MiB) FP8_MIN_BYTES
+                # stay on the BF16 wire.
+                rs_fn = dispatch.make_reduce_scatter_fn(
+                    abs_mesh,
+                    ep_order,
+                    axis_name="x",
+                    fp8_comm=True,
+                    fp8_static_scale=16.0,
+                )
+                for seq_len in (256, 1024):
+                    wide_spec = jax.ShapeDtypeStruct(
+                        (seq_len * 16, 16384), jnp.bfloat16, sharding=sharding
+                    )
+                    wide_jaxpr = jax.make_jaxpr(rs_fn)(wide_spec)
+                    self.assertEqual(wide_jaxpr.out_avals[0].shape, (seq_len, 16384))
+                    self.assertNotIn("_fp8", str(wide_jaxpr))
+
+    def test_16_device_stream_fp8_static_scale_validation(self):
+        abs_dev = jax.sharding.AbstractDevice("TPU7x", 2, "tpu")
+        abs_mesh = jax.sharding.AbstractMesh((16,), ("x",), abstract_device=abs_dev)
+        spec = P("x", None)
+        x_local = jax.ShapeDtypeStruct((128, 512), jnp.bfloat16)
+        x_global = jax.ShapeDtypeStruct(
+            (128 * 16, 512),
+            jnp.bfloat16,
+            sharding=jax.sharding.NamedSharding(abs_mesh, spec),
+        )
+        reduce_scatter = kernel_stream_16.reduce_scatter_stream_16_local
+        with jax.sharding.use_abstract_mesh(abs_mesh):
+            for bad in (0.0, -1.0):
+                with self.assertRaisesRegex(ValueError, "fp8_static_scale must be > 0"):
+                    jax.make_jaxpr(
+                        lambda x, s=bad: reduce_scatter(
+                            x, fp8_comm=True, fp8_static_scale=s
+                        )
+                    )(x_local)
+            # fp8_static_scale=0.0 is ignored when fp8_comm=False.
+            jaxpr = jax.make_jaxpr(
+                jax.shard_map(
+                    lambda x: reduce_scatter(x, fp8_comm=False, fp8_static_scale=0.0),
+                    mesh=abs_mesh,
+                    in_specs=spec,
+                    out_specs=spec,
+                    check_vma=False,
+                )
+            )(x_global)
+            self.assertEqual(jaxpr.out_avals[0].shape, (128, 512))
+
+    def test_hcube_step_chips_matches_2d_and_3d(self):
+        for chip in range(4):
+            b0, b1 = chip & 1, (chip >> 1) & 1
+            for h in range(2):
+                self.assertEqual(
+                    topology.step0_send_chips(b0, b1, h),
+                    [
+                        (1 - b0) + 2 * j if h == 0 else 2 * (1 - b1) + j
+                        for j in range(2)
+                    ],
+                )
+                self.assertEqual(
+                    topology.step0_keep_chips(b0, b1, h),
+                    [b0 + 2 * j if h == 0 else 2 * b1 + j for j in range(2)],
+                )
+                self.assertEqual(
+                    topology.step1_send_chip(b0, b1, h),
+                    b0 + 2 * (1 - b1) if h == 0 else 2 * b1 + (1 - b0),
+                )
+        for chip in range(8):
+            bits = (chip & 1, (chip >> 1) & 1, (chip >> 2) & 1)
+            for h in range(3):
+                d0, d1, d2 = h, (h + 1) % 3, (h + 2) % 3
+                self.assertEqual(
+                    topology.hcube_step_chips(chip, 3, h, 0, send=True),
+                    [
+                        (1 - bits[d0]) * (1 << d0) + j1 * (1 << d1) + j2 * (1 << d2)
+                        for j2 in range(2)
+                        for j1 in range(2)
+                    ],
+                )
+                self.assertEqual(
+                    topology.hcube_step_chips(chip, 3, h, 0, send=False),
+                    [
+                        bits[d0] * (1 << d0) + j1 * (1 << d1) + j2 * (1 << d2)
+                        for j2 in range(2)
+                        for j1 in range(2)
+                    ],
+                )
+                self.assertEqual(
+                    topology.hcube_step_chips(chip, 3, h, 1, send=True),
+                    [
+                        bits[d0] * (1 << d0)
+                        + (1 - bits[d1]) * (1 << d1)
+                        + j * (1 << d2)
+                        for j in range(2)
+                    ],
+                )
+                self.assertEqual(
+                    topology.hcube_step_chips(chip, 3, h, 1, send=False),
+                    [
+                        bits[d0] * (1 << d0) + bits[d1] * (1 << d1) + j * (1 << d2)
+                        for j in range(2)
+                    ],
+                )
+                self.assertEqual(
+                    topology.hcube_step_chips(chip, 3, h, 2, send=True),
+                    [
+                        bits[d0] * (1 << d0)
+                        + bits[d1] * (1 << d1)
+                        + (1 - bits[d2]) * (1 << d2)
+                    ],
+                )
 
 
 if __name__ == "__main__":

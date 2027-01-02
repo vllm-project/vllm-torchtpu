@@ -43,27 +43,57 @@ class Topology:
         return self.get_device_id(self.get_neighbor_chip_id(dim), self.cur_chiplet_bit)
 
 
+def _hcube_chunk_idx(
+    chip_id: Any,
+    chunk_group_idx: int,
+    future_dims: list[int],
+    prev_dims: list[int],
+    target_dim: int,
+    dim_val: Any,
+) -> Any:
+    # Reduced dims take this chip's bits, pending dims take
+    # chunk_group_idx's bits, and target_dim takes dim_val.
+    base = dim_val << target_dim
+    for d in prev_dims:
+        base = base | (((chip_id >> d) & 1) << d)
+    for bit_pos, d in enumerate(future_dims):
+        base = base | (((chunk_group_idx >> bit_pos) & 1) << d)
+    return base
+
+
+def hcube_step_chips(
+    chip_id: Any,
+    num_dims: int,
+    strip: int,
+    step: int,
+    *,
+    send: bool,
+) -> list[Any]:
+    """Chip IDs sent or kept for cyclic hypercube `strip` at `step`."""
+    dim = (strip + step) % num_dims
+    prev_dims = [(strip + j) % num_dims for j in range(step)]
+    future_dims = [(strip + j) % num_dims for j in range(step + 1, num_dims)]
+    my_bit = (chip_id >> dim) & 1
+    target_val = 1 - my_bit if send else my_bit
+    return [
+        _hcube_chunk_idx(chip_id, g, future_dims, prev_dims, dim, target_val)
+        for g in range(1 << len(future_dims))
+    ]
+
+
 # Half `h` reduces along 2x2 hypercube dim `h`, then dim `1 - h`. After phase 1
 # each device holds one chunk per chip: step 0 keeps chunks matching on dim `h`,
 # and step 1 keeps only its own chip's chunk.
 def step0_send_chips(dim0_bit: Any, dim1_bit: Any, h: int) -> list[Any]:
-    return (
-        [(1 - dim0_bit) + 2 * j for j in range(2)]
-        if h == 0
-        else [2 * (1 - dim1_bit) + j for j in range(2)]
-    )
+    return hcube_step_chips(dim0_bit | (dim1_bit << 1), 2, h, 0, send=True)
 
 
 def step0_keep_chips(dim0_bit: Any, dim1_bit: Any, h: int) -> list[Any]:
-    return (
-        [dim0_bit + 2 * j for j in range(2)]
-        if h == 0
-        else [2 * dim1_bit + j for j in range(2)]
-    )
+    return hcube_step_chips(dim0_bit | (dim1_bit << 1), 2, h, 0, send=False)
 
 
 def step1_send_chip(dim0_bit: Any, dim1_bit: Any, h: int) -> Any:
-    return dim0_bit + 2 * (1 - dim1_bit) if h == 0 else 2 * dim1_bit + (1 - dim0_bit)
+    return hcube_step_chips(dim0_bit | (dim1_bit << 1), 2, h, 1, send=True)[0]
 
 
 def tpu_info() -> Any:
@@ -179,18 +209,9 @@ class ChunkLocator:
         target_dim,
         dim_val,
     ):
-        # Reduced dims take this chip's bits, pending dims take
-        # chunk_group_idx's bits, and target_dim takes dim_val.
-        chip_id = device_id // 2
-        base = 0
-        for d in prev_dims:
-            bit = (chip_id >> d) & 1
-            base |= bit << d
-        for bit_pos, d in enumerate(future_dims):
-            bit = (chunk_group_idx >> bit_pos) & 1
-            base |= bit << d
-        base |= dim_val << target_dim
-        return base
+        return _hcube_chunk_idx(
+            device_id // 2, chunk_group_idx, future_dims, prev_dims, target_dim, dim_val
+        )
 
     def make_phase1_index_fn(self, mb_idx):
         def phase1_index_fn(chip_idx):

@@ -63,9 +63,9 @@ def unsupported_chip_version_reason() -> str | None:
 
 
 def unsupported_tpu7x_4x2_chip_topology_reason(
-    *, require_paired_chips: bool = False
+    *, num_chips: int = 4, require_paired_chips: bool = False
 ) -> str | None:
-    """Returns why the host is not a 4-chip dual-core tpu7x slice, or `None`."""
+    """Returns why the host is not a `num_chips`x2-core tpu7x slice, or `None`."""
     from vllm_torchtpu.distributed.chip_topology import get_chip_topology
     from vllm_torchtpu.kernels.collectives.hierrs_tc.wrapper import (
         supports_chip_topology,
@@ -74,10 +74,12 @@ def unsupported_tpu7x_4x2_chip_topology_reason(
     topology = get_chip_topology()
     if topology is None:
         return "the chip topology is unknown"
-    if not supports_chip_topology(topology.num_chips, topology.cores_per_chip):
+    if topology.num_chips != num_chips or not supports_chip_topology(
+        topology.num_chips, topology.cores_per_chip
+    ):
         return (
-            f"the kernel needs 4 chips of 2 TensorCores, not {topology.num_chips} "
-            f"of {topology.cores_per_chip}"
+            f"the kernel needs {num_chips} chips of 2 TensorCores, not "
+            f"{topology.num_chips} of {topology.cores_per_chip}"
         )
     if require_paired_chips:
         expected_chips = [[2 * c, 2 * c + 1] for c in range(topology.num_chips)]
@@ -106,7 +108,7 @@ def _unsupported_world_reason(draft_model: bool) -> str | None:
         return "the EP group does not span the whole torch.distributed world"
     if list(get_dp_group().ranks) != list(ep.ranks):
         return "the DP group's ranks differ from the EP group's"
-    return unsupported_tpu7x_4x2_chip_topology_reason()
+    return unsupported_tpu7x_4x2_chip_topology_reason(num_chips=int(ep.world_size) // 2)
 
 
 def _unordered_mesh_reason(mesh: Any) -> str | None:
@@ -278,6 +280,11 @@ def _ineligible_reason(num_devices: int, x: torch.Tensor) -> str | None:
     if not supports_hidden(num_devices, hidden):
         return f"hidden size {hidden} does not split over {num_devices} devices"
     if not is_supported_by_hierrs_tc(num_devices, x.shape[0], hidden):
+        if num_devices == 16:
+            return (
+                "the row count must be a positive multiple of 128 "
+                "(8+ rows per device, 8-row aligned) for 16 devices"
+            )
         return f"the row count does not give {num_devices} devices 8 rows or more each"
     return None
 

@@ -898,7 +898,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_EP_HIER_RS": env_with_choices(
         "TPU_MOE_EP_HIER_RS", "off", ["off", "bf16", "fp8"]
     ),
-    # Required with fp8; see docs/reference/env_vars.md.
+    # Required with fp8; multiplies partial sums before clipping to +-448
+    # (effective clip bound 448 / scale; shifts the E4M3 window without
+    # changing normal-range relative precision). Calibrate per model (e.g. 16
+    # for Qwen3.5-397B-A17B-FP8; 1.0 avoids clipping on 16-device Qwen3-235B).
+    # See docs/reference/env_vars.md.
     "TPU_MOE_EP_HIER_RS_FP8_STATIC_SCALE": lambda: (
         float(v) if (v := os.getenv("TPU_MOE_EP_HIER_RS_FP8_STATIC_SCALE")) else None
     ),
