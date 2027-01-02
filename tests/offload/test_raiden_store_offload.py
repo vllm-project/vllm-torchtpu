@@ -708,6 +708,17 @@ class TestLookup(unittest.TestCase):
         self.assertFalse(self.manager._hash_to_admission)
         self.assertEqual(self.manager.lookup(_key(0), _ctx()), LookupResult.MISS)
 
+    def test_host_status_with_live_job_is_hit_pending(self):
+        for status in (FakeBlockStatus.HOST, FakeBlockStatus.HOST_AND_HBM):
+            with self.subTest(status=status):
+                for h in sub_hashes(_key(0)):
+                    self.store.entries[h] = _Entry(status=status)
+                    self.manager._hash_to_admission[h] = object()
+                self.assertEqual(
+                    self.manager.lookup(_key(0), _ctx()), LookupResult.HIT_PENDING
+                )
+                self.manager._hash_to_admission.clear()
+
     def test_remote_status_is_miss_without_registry(self):
         for h in sub_hashes(_key(0)):
             self.store.entries[h] = _Entry(status=FakeBlockStatus.REMOTE)
@@ -1016,6 +1027,47 @@ class TestLoadJobLifecycle(unittest.TestCase):
         self.assertEqual(self.manager.lookup(other, _ctx("r1")), LookupResult.HIT)
         self.assertEqual(self.manager._unloadable, {"r1": {lead, *window}})
         self.assertEqual(self.store.pinned_hashes(), {})
+
+    def test_concurrent_host_load_is_pending_and_preserves_owner(self):
+        key = _key(0)
+        self.manager.on_new_request(_ctx("r1"))
+        self.manager.on_new_request(_ctx("r2"))
+        spec1 = self.manager.prepare_load([key], _ctx("r1"))
+        self.assertTrue(spec1.pinned)
+        self.assertEqual(self.manager.lookup(key, _ctx("r2")), LookupResult.HIT_PENDING)
+        spec2 = self.manager.prepare_load([key], _ctx("r2"))
+        self.assertFalse(spec2.pinned)
+        self.assertEqual(self.manager._unloadable, {})
+
+        self.manager.submit_load_job(3, [key], [10], "r1", pinned=spec1.pinned)
+        self.assertEqual(self.manager.lookup(key, _ctx("r2")), LookupResult.HIT_PENDING)
+        self.manager.submit_load_job(4, [key], [11], "r2", pinned=spec2.pinned)
+        # Defense-in-depth: a direct pinned submit while r1 owns the hashes
+        # fails cleanly, releases only its own pin, and never pops r1.
+        for h in sub_hashes(key):
+            self.store.entries[h].pin_count += 1
+        self.manager.submit_load_job(5, [key], [12], "r2", pinned=True)
+        self.assertEqual(len(self.store.calls_named("load")), 1)
+        self.assertEqual(self.store.pinned_hashes(), {h: 1 for h in sub_hashes(key)})
+        self.assertEqual(self.manager._unloadable, {})
+
+        self.store.complete_load(sub_hashes(key))
+        finished = {job.job_id: job for job in self.manager.poll_finished_jobs()}
+        self.assertEqual(sorted(finished), [3, 4, 5])
+        self.assertTrue(finished[3].success)
+        self.assertFalse(finished[4].success)
+        self.assertFalse(finished[5].success)
+        self.assertEqual(self.store.pinned_hashes(), {})
+        self.assertEqual(self.manager._hash_to_admission, {})
+
+    def test_abandon_load_clears_prepared_reservation(self):
+        key = _key(0)
+        self.assertTrue(self.manager.prepare_load([key], _ctx("r1")).pinned)
+        self.assertEqual(self.manager.lookup(key, _ctx("r2")), LookupResult.HIT_PENDING)
+        self.manager.abandon_load([key])
+        self.assertEqual(self.manager._prepared_load_hashes, set())
+        self.assertEqual(self.store.pinned_hashes(), {})
+        self.assertEqual(self.manager.lookup(key, _ctx("r2")), LookupResult.HIT)
 
     def test_load_failing_after_its_request_finished_records_nothing(self):
         # vLLM signals on_request_finished while a load may still be in
@@ -1795,6 +1847,28 @@ class TestMixedBatchesAndRecovery(unittest.TestCase):
         self.assertEqual(self.store.pinned_hashes(), {})
         self.assertEqual(self.manager.lookup(_key(0), _ctx()), LookupResult.HIT)
 
+    def test_mixed_store_finalize_keeps_concurrent_load_in_map(self):
+        # k0 is already HOST when the store submits, so only k1 is saved. A
+        # concurrent load owning k0 must survive the store's _finalize().
+        k0, k1 = _key(0), _key(1)
+        out = self.manager.prepare_store([k0, k1], _ctx("writer"))
+        self.assertEqual(out.keys_to_store, [k0, k1])
+        seed_host_entries(self.store, k0)
+        self.manager.submit_store_job(7, [k0, k1], [5, 6])
+        self.manager.prepare_load([k0], _ctx("reader"))
+        self.manager.submit_load_job(8, [k0], [10], "reader")
+
+        self.store.complete_save(sub_hashes(k1))
+        (store_job,) = self.manager.poll_finished_jobs()
+        self.assertEqual((store_job.job_id, store_job.success), (7, True))
+        self.assertEqual(self.store.pinned_hashes(), {h: 1 for h in sub_hashes(k0)})
+
+        self.store.complete_load(sub_hashes(k0))
+        (load_job,) = self.manager.poll_finished_jobs()
+        self.assertEqual((load_job.job_id, load_job.success), (8, True))
+        self.assertEqual(self.store.pinned_hashes(), {})
+        self.assertEqual(self.manager._hash_to_admission, {})
+
     def test_all_host_batch_finishes_without_save(self):
         out = self.manager.prepare_store([_key(0)], _ctx())
         self.assertEqual(out.keys_to_store, [_key(0)])
@@ -2224,16 +2298,18 @@ class TestRemoteReadFlow(unittest.TestCase):
         self.assertEqual(self.manager.lookup(remote_key, _ctx("r1")), LookupResult.MISS)
 
     def _store_during_peer_read(self, read_first):
-        # Request B reads `key` from a peer. Request A then stores the same
-        # key: a peer read leaves no local entry, so A's prepare_store offers
-        # it. Whatever order the two transfers land in, B's load must finish.
+        # Request B reads `key` from a peer. prepare_store skips `key` while
+        # the read is in flight, and a fence-parked store reaching
+        # submit_store_job must also leave `key` to B.
         key, other = _key(1), _key(2)
         seed_global_entries(self.store, key)
         self.assertEqual(self.manager.lookup(key, _ctx("B")), LookupResult.HIT)
         self.manager.prepare_load([key], _ctx("B"))
         self.manager.submit_load_job(7, [key], [5], "B")
         out = self.manager.prepare_store([key, other], _ctx("A"))
-        self.assertEqual(out.keys_to_store, [key, other])
+        self.assertEqual(out.keys_to_store, [other])
+        # Cover a store already parked on a fence before B launched.
+        self.manager._inflight_store_keys.add(key)
         self.manager.submit_store_job(8, [key, other], [6, 9])
         # Only the key no load holds is admitted and saved.
         (save,) = self.store.calls_named("save")
@@ -2270,7 +2346,9 @@ class TestRemoteReadFlow(unittest.TestCase):
         self.manager.lookup(key, _ctx("B"))
         self.manager.prepare_load([key], _ctx("B"))
         self.manager.submit_load_job(7, [key], [5], "B")
-        self.manager.prepare_store([key], _ctx("A"))
+        out = self.manager.prepare_store([key], _ctx("A"))
+        self.assertEqual(out.keys_to_store, [])
+        self.manager._inflight_store_keys.add(key)
         self.manager.submit_store_job(8, [key], [6])
         self.assertEqual(self.store.calls_named("insert"), [])
         self.assertEqual(self.store.calls_named("save"), [])
@@ -2279,6 +2357,28 @@ class TestRemoteReadFlow(unittest.TestCase):
         self.store.complete_remote_read(sub_hashes(key))
         (load_job,) = self.manager.poll_finished_jobs()
         self.assertEqual((load_job.job_id, load_job.success), (7, True))
+
+    def test_prepared_remote_load_blocks_duplicate_and_store(self):
+        key, other = _key(1), _key(2)
+        seed_global_entries(self.store, key)
+        self.assertEqual(self.manager.lookup(key, _ctx("B")), LookupResult.HIT)
+        self.assertTrue(self.manager.prepare_load([key], _ctx("B")).pinned)
+        saved_slices = dict(self.manager._pending_remote_slices)
+        self.assertEqual(self.manager.lookup(key, _ctx("C")), LookupResult.HIT_PENDING)
+        self.assertFalse(self.manager.prepare_load([key], _ctx("C")).pinned)
+        self.assertEqual(self.manager._pending_remote_slices, saved_slices)
+        self.assertEqual(
+            self.manager.prepare_store([key, other], _ctx("A")).keys_to_store, [other]
+        )
+        self.manager.submit_store_job(8, [key], [6])
+        self.assertEqual(self.store.calls_named("save"), [])
+
+        self.manager.submit_load_job(7, [key], [5], "B")
+        self.store.complete_remote_read(sub_hashes(key))
+        finished = {job.job_id: job for job in self.manager.poll_finished_jobs()}
+        self.assertTrue(finished[7].success)
+        self.assertTrue(finished[8].success)
+        self.assertEqual(self.manager._prepared_load_hashes, set())
 
     def test_stale_stash_degenerates_to_local_load(self):
         # Keys promoted to local before prepare_load are routed to load() instead of
@@ -2407,16 +2507,18 @@ class TestStorageTierLookups(unittest.TestCase):
         self.assertEqual(self.manager.lookup(key, _ctx()), LookupResult.HIT)
 
     def test_store_of_key_under_storage_read_is_left_to_the_read(self):
-        # prepare_store re-offers a storage-only key on purpose, so a store can
-        # reach a key whose storage read is still in flight. The read keeps its
-        # completions, and on landing publishes the key into the host pool.
+        # prepare_store skips a storage-only key while its storage read is in
+        # flight, and a fence-parked store reaching submit_store_job leaves it
+        # to the read as well.
         key, other = _key(0), _key(1)
         seed_storage_entries(self.store, key)
         self.assertEqual(self.manager.lookup(key, _ctx("B")), LookupResult.HIT)
         self.manager.prepare_load([key], _ctx("B"))
         self.manager.submit_load_job(7, [key], [5], "B")
         out = self.manager.prepare_store([key, other], _ctx("A"))
-        self.assertEqual(out.keys_to_store, [key, other])
+        self.assertEqual(out.keys_to_store, [other])
+        # Cover a store already parked on a fence before B launched.
+        self.manager._inflight_store_keys.add(key)
         self.manager.submit_store_job(8, [key, other], [6, 9])
         (save,) = self.store.calls_named("save")
         self.assertEqual(save.args[0], sub_hashes(other))
@@ -5935,6 +6037,10 @@ class TestExternalPrefixProbe(unittest.TestCase):
         seed_host_entries(self.store, _key(2))
         keys = [_key(0), _key(1), _key(2)]
         self.assertEqual(self.manager.count_resident_prefix(keys), 1)
+        seed_host_entries(self.store, _key(3))
+        for h in sub_hashes(_key(3)):
+            self.manager._hash_to_admission[h] = object()
+        self.assertEqual(self.manager.count_resident_prefix([_key(3)]), 1)
 
     def test_partial_key_is_not_counted(self):
         seed_host_entries(self.store, _key(0))

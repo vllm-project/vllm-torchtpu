@@ -780,6 +780,10 @@ class RaidenOffloadingManager(OffloadingManager):
         # its read and recomputes.
         self._pending_remote_slices: dict[bytes, object] = {}
 
+        # Sub-hashes accepted by `prepare_load` and awaiting `submit_load_job`
+        # or `abandon_load` (including parts queued in staged transfer).
+        self._prepared_load_hashes: set[bytes] = set()
+
         self._admissions: dict[int, Admission] = {}
         self._hash_to_admission: dict[bytes, Admission] = {}
         self._finished: list[FinishedJob] = []
@@ -799,6 +803,12 @@ class RaidenOffloadingManager(OffloadingManager):
         for key in keys:
             out.extend(self._sub_hashes(key))
         return out
+
+    def _is_sub_hash_busy(self, sub_hash: bytes) -> bool:
+        return (
+            sub_hash in self._hash_to_admission
+            or sub_hash in self._prepared_load_hashes
+        )
 
     def _expand_device_blocks(self, device_block_ids: list[int]) -> list[int]:
         f = self._device_block_size_factor
@@ -959,9 +969,9 @@ class RaidenOffloadingManager(OffloadingManager):
             if (
                 status == self._block_status.REMOTE and allow_remote
             ) or status == self._block_status.SHARED_STORAGE:
-                if sub_hash in self._hash_to_admission:
-                    # A read_remote for this sub-hash is already in flight;
-                    # a second launch on the same hash must not race it.
+                if self._is_sub_hash_busy(sub_hash):
+                    # A read_remote or load for this sub-hash is already
+                    # prepared or in flight; a second launch must not race it.
                     return LookupResult.HIT_PENDING
                 all_local = False
                 remote_slices[sub_hash] = block
@@ -975,11 +985,14 @@ class RaidenOffloadingManager(OffloadingManager):
         """How a local (host or HBM) block answers a lookup; None for a peer's
         or a storage tier's block, which the caller handles.
 
-        HIT: the bytes are on host. HIT_PENDING: on HBM, with a save in flight.
+        HIT: the bytes are on host and free to load. HIT_PENDING: on host with
+        a transfer prepared or in flight, or on HBM with a save in flight.
         MISS: on HBM with no job behind it, the residue of a failed save.
         """
         status = block.status
         if status in (self._block_status.HOST, self._block_status.HOST_AND_HBM):
+            if self._is_sub_hash_busy(sub_hash):
+                return LookupResult.HIT_PENDING
             return LookupResult.HIT
         if status == self._block_status.HBM:
             if sub_hash in self._hash_to_admission:
@@ -1071,6 +1084,17 @@ class RaidenOffloadingManager(OffloadingManager):
     def prepare_load(self, keys, req_context: ReqContext) -> LoadStoreSpec:
         keys = list(keys)
         sub_hashes = self._expand_keys(keys)
+        if any(self._is_sub_hash_busy(sh) for sh in sub_hashes):
+            # KVCacheStore rejects concurrent loads of the same hash; fail
+            # unpinned without altering the active reservation or `_unloadable`.
+            logger.warning(
+                "TPURaidenOffloadingConnector: prepare_load for request %s "
+                "declined %d keys because a sub-block is already prepared or "
+                "owned by a live admission",
+                req_context.req_id,
+                len(keys),
+            )
+            return RaidenLoadStoreSpec(keys, pinned=False)
         # Split the batch by where the bytes are. A local sub-hash is pinned
         # here so it survives until the load runs; a peer or storage sub-hash
         # carries its slice forward to submit_load_job instead, because such a
@@ -1153,6 +1177,7 @@ class RaidenOffloadingManager(OffloadingManager):
                 return RaidenLoadStoreSpec(keys, pinned=False)
             idx = resolved_to
         self._pending_remote_slices.update(remote_slices)
+        self._prepared_load_hashes.update(sub_hashes)
         return RaidenLoadStoreSpec(
             keys, key_sources=self._key_sources(keys, sub_hashes, remote_slices)
         )
@@ -1212,6 +1237,8 @@ class RaidenOffloadingManager(OffloadingManager):
             if key in self._inflight_store_keys:
                 continue
             sub_hashes = self._sub_hashes(key)
+            if any(self._is_sub_hash_busy(sh) for sh in sub_hashes):
+                continue
             matches = self._probe(sub_hashes)
             if len(matches) == len(sub_hashes) and all(
                 block.status in resident_statuses for _, block in matches
@@ -1334,14 +1361,13 @@ class RaidenOffloadingManager(OffloadingManager):
         account for fails the job closed (rollback + recompute).
         """
         assert len(keys) == len(device_block_ids), (len(keys), len(device_block_ids))
-        # A live load (a peer or storage-tier read) owns these sub-hashes in
-        # `_hash_to_admission`; admitting them would steal its completions.
+        # A live or prepared load owns these sub-hashes; admitting them would
+        # steal its completions.
         held_keys = {
             key
             for key in keys
             if any(
-                sub_hash in self._hash_to_admission
-                for sub_hash in self._sub_hashes(key)
+                self._is_sub_hash_busy(sub_hash) for sub_hash in self._sub_hashes(key)
             )
         }
         if held_keys:
@@ -1436,7 +1462,7 @@ class RaidenOffloadingManager(OffloadingManager):
         )
         self._admissions[job_id] = admission
         for sub_hash in to_save:
-            self._hash_to_admission[sub_hash] = admission
+            self._hash_to_admission.setdefault(sub_hash, admission)
 
     def submit_load_job(
         self,
@@ -1463,6 +1489,7 @@ class RaidenOffloadingManager(OffloadingManager):
             return
         sub_hashes = self._expand_keys(keys)
         device_ids = self._expand_device_blocks(device_block_ids)
+        self._prepared_load_hashes.difference_update(sub_hashes)
         # Partition by where prepare_load found each sub-hash: one that came
         # with a peer or storage slice is read from there, everything else is
         # pinned in the local host pool. The slice is the only record of a peer
@@ -1495,6 +1522,27 @@ class RaidenOffloadingManager(OffloadingManager):
             else:
                 remote_batches.append(storage_batch)
         remote_hashes = [h for batch in remote_batches for h in batch.hashes]
+        if any(sh in self._hash_to_admission for sh in sub_hashes):
+            logger.warning(
+                "TPURaidenOffloadingConnector: load job %d (req %s): skipped "
+                "launch because a sub-block is already owned by a live admission",
+                job_id,
+                req_id,
+            )
+            self._finalize(
+                Admission(
+                    job_id=job_id,
+                    op=AdmissionOp.LOAD,
+                    keys=keys,
+                    sub_hashes=sub_hashes,
+                    pending=set(),
+                    failed=True,
+                    req_id=req_id,
+                    dst_device_block_ids=list(device_block_ids),
+                    remote_sub_hashes=set(remote_hashes),
+                )
+            )
+            return
 
         def _fail_launch(
             what: str, failed_hashes: list[bytes], in_flight: list[bytes]
@@ -1529,7 +1577,7 @@ class RaidenOffloadingManager(OffloadingManager):
                 # so no other job admits one in the meantime.
                 self._admissions[job_id] = admission
                 for sub_hash in sub_hashes:
-                    self._hash_to_admission[sub_hash] = admission
+                    self._hash_to_admission.setdefault(sub_hash, admission)
                 return
             # Nothing in flight: immediately terminal. The finalizer keeps
             # HOST entries intact, deletes freshly installed REMOTE entries
@@ -1568,7 +1616,7 @@ class RaidenOffloadingManager(OffloadingManager):
         )
         self._admissions[job_id] = admission
         for sub_hash in sub_hashes:
-            self._hash_to_admission[sub_hash] = admission
+            self._hash_to_admission.setdefault(sub_hash, admission)
 
     def abandon_load(self, keys: list[OffloadKey]) -> None:
         """Give back what `prepare_load` took for keys that will never load.
@@ -1579,7 +1627,9 @@ class RaidenOffloadingManager(OffloadingManager):
         stashed slices: release the one, forget the other.
         """
         local: list[bytes] = []
-        for sub_hash in self._expand_keys(list(keys)):
+        sub_hashes = self._expand_keys(list(keys))
+        self._prepared_load_hashes.difference_update(sub_hashes)
+        for sub_hash in sub_hashes:
             if self._pending_remote_slices.pop(sub_hash, None) is None:
                 local.append(sub_hash)
         if local:
@@ -1601,7 +1651,8 @@ class RaidenOffloadingManager(OffloadingManager):
         # transition (cleanup, finished-job report).
         self._admissions.pop(admission.job_id, None)
         for sub_hash in admission.sub_hashes:
-            self._hash_to_admission.pop(sub_hash, None)
+            if self._hash_to_admission.get(sub_hash) is admission:
+                self._hash_to_admission.pop(sub_hash, None)
         success = not (admission.failed or admission.poisoned)
         # Give back only what the job still holds. A transfer that landed
         # already spent its pin and a peer read never took one, so the release
