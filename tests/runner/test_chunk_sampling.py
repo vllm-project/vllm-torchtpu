@@ -83,6 +83,7 @@ def _runner(
         TPUModelRunner._sampler_applies_topk_topp,
         TPUModelRunner.spec_bonus_and_target_tokens,
         TPUModelRunner.spec_gather_bonus_and_target_logits,
+        TPUModelRunner.spec_gather_sampling_params,
     ):
         setattr(runner, fn.__name__, fn.__get__(runner))
     runner.sample_from_logits_func = TPUModelRunner.sample_from_logits.__get__(runner)
@@ -94,6 +95,20 @@ def _below_min_tokens(stop_token: int) -> min_tokens.MinTokensState:
     tracker = min_tokens.MinTokensTracker()
     tracker.add("r0", SamplingParams(min_tokens=10, stop_token_ids=[stop_token]))
     return tracker.batch_state({"r0": 0}, lambda _req_id: 0)
+
+
+def test_spec_gather_sampling_params_clamps_full_bucket_padding() -> None:
+    temperatures = torch.tensor([[0.5], [0.8]])
+    top_k = torch.tensor([[2], [5]], dtype=torch.int32)
+    top_p = torch.tensor([[0.9], [0.7]])
+    segment_ids = torch.tensor([0, 0, 1, 2, 2])
+
+    gathered = _runner().spec_gather_sampling_params(
+        temperatures, top_k, top_p, segment_ids
+    )
+
+    for actual, params in zip(gathered, (temperatures, top_k, top_p), strict=True):
+        torch.testing.assert_close(actual, params[[0, 0, 1, 1, 1]])
 
 
 @pytest.mark.parametrize("all_greedy", [True, False], ids=["greedy", "sampled"])
@@ -194,7 +209,9 @@ def _verify_md(drafts: list[int], pad_tokens: int = 4, pad_reqs: int = 4):
 def test_spec_verify_chunk_accepts_drafts_and_samples_the_bonus(mode: str) -> None:
     runner = _runner(all_greedy=mode != "random", spec_k=2)
     gathered = MagicMock(side_effect=runner.spec_gather_bonus_and_target_logits)
+    params_gathered = MagicMock(side_effect=runner.spec_gather_sampling_params)
     runner.spec_gather_bonus_and_target_logits = gathered
+    runner.spec_gather_sampling_params = params_gathered
     # The target rows prefer the drafts 30 and 31 and the bonus row 32, far above
     # every other logit, so sampling at temperature 0.7 agrees with greedy.
     logits = torch.full((4, 128), -20.0)
@@ -224,6 +241,13 @@ def test_spec_verify_chunk_accepts_drafts_and_samples_the_bonus(mode: str) -> No
     # Only an all-greedy chunk on the full logits takes the fused verify prelude.
     expected_preludes = {"greedy": (1, 0), "top_tokens": (0, 0), "random": (0, 1)}
     assert (fused.call_count, gathered.call_count) == expected_preludes[mode]
+    # The sampling-params gather the sweep warms runs only on the sampled
+    # path, expanding [num_reqs, 1] params by the chunk's segment_ids.
+    assert params_gathered.call_count == (1 if mode == "random" else 0)
+    if mode == "random":
+        temperatures, top_k, top_p, segment_ids = params_gathered.call_args.args
+        assert temperatures.shape == top_k.shape == top_p.shape == (4, 1)
+        assert segment_ids.tolist() == [0, 0, 1, 1]
 
 
 @pytest.mark.parametrize("all_greedy", [True, False], ids=["greedy", "random"])
