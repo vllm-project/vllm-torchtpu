@@ -13,12 +13,22 @@
 # limitations under the License.
 """Pallas TPU kernels for Mamba-2 and Mamba-3 Selective State Space (SSD) scan."""
 
+from vllm_torchtpu.kernels.ssd_scan.ssd3_fused_pallas import (
+    TPU_SSD3_BLOCK_LEN,
+    PackedSSD3Prefill,
+    is_supported_by_ssd3_prefill_pallas,
+    ssd3_fused_ragged_prefill_pallas,
+)
 from vllm_torchtpu.kernels.ssd_scan.ssd_scan import (
     chunk_scan_pallas,
     chunk_state_pallas,
 )
 
 __all__ = [
+    "PackedSSD3Prefill",
+    "TPU_SSD3_BLOCK_LEN",
     "chunk_scan_pallas",
     "chunk_state_pallas",
+    "is_supported_by_ssd3_prefill_pallas",
+    "ssd3_fused_ragged_prefill_pallas",
 ]
