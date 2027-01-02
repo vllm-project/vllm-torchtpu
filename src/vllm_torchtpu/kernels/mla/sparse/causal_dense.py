@@ -88,14 +88,17 @@ def _causal_dense_kernel(
 ):
     if masked:
         bitmap_hbm_ref, o_hbm_ref, *scratch = refs
-        q_vmem, o_vmem, kv_vmem, sems, m_ref, l_ref, acc_ref, bits_vmem = scratch
+        q_vmem, o_vmem, kv_vmem, sems, m_ref, l_ref, acc_ref, bits_vmem, keep_vmem = (
+            scratch
+        )
     else:
         o_hbm_ref, q_vmem, o_vmem, kv_vmem, sems, m_ref, l_ref, acc_ref = refs
     # q_vmem: [2, tq, num_heads, head_dim]; o_vmem: [tq, num_heads, head_dim];
     # kv_vmem: u32[2, BLOCK_KEYS, 128]; sems: DMA[4, 2] (q, kv, o, bitmap; q, kv
     # and bitmap double-buffered, o in slot 0);
     # m_ref, l_ref: f32[tq * num_heads, 128];
-    # acc_ref: f32[tq * num_heads, head_dim]; bits_vmem: i32[2, tq, words].
+    # acc_ref: f32[tq * num_heads, head_dim]; bits_vmem: i32[2, tq, words];
+    # keep_vmem: i32[2, tq, BLOCK_KEYS], the decoded bitmap of a block.
     # A tile's queries (and bitmap rows) load while the tile before it runs,
     # the first key block of the next tile loads during a tile's last block,
     # and a tile's output is stored while the next one runs.
@@ -230,7 +233,12 @@ def _causal_dense_kernel(
             if k_scale != 1.0:
                 s *= k_scale
             if masked:  # a row's bitmap holds only keys below its bound
-                keep = selected(t % 2, p)[:, None, :]
+                keep = (keep_vmem[p % 2] != 0)[:, None, :]
+                # The next block's bits decode here, off this block's matmul
+                # chain (the bitmap's lane gathers otherwise lengthen it); the
+                # last block decodes itself again rather than branch.
+                following = jnp.minimum(p + 1, num_blocks - 1)
+                keep_vmem[(p + 1) % 2] = selected(t % 2, following).astype(jnp.int32)
             else:
                 key_pos = p * BLOCK_KEYS + lax.broadcasted_iota(
                     jnp.int32, (tq, 1, BLOCK_KEYS), 2
@@ -252,6 +260,8 @@ def _causal_dense_kernel(
             acc_ref[...] = alpha[:, :1] * acc_ref[...] + pv
             return carry
 
+        if masked:
+            keep_vmem[0] = selected(t % 2, 0).astype(jnp.int32)
         lax.fori_loop(0, num_blocks, block_step, 0)
         denom = l_ref[...][:, :1]
         if o_vmem.dtype == jnp.float32:
@@ -364,6 +374,7 @@ def causal_dense_nope_attention(
     ]
     if masked:
         scratch.append(pltpu.VMEM((2, tq, bitmap.shape[1]), jnp.int32))
+        scratch.append(pltpu.VMEM((2, tq, BLOCK_KEYS), jnp.int32))
     operands = [out, cache_kv_nope.reshape(total_pages * page_size, 128)]
     if masked:
         operands.append(bitmap)
