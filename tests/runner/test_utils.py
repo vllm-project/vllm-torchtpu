@@ -11,7 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import datetime
 import gc
+import itertools
+import json
 import weakref
 from unittest.mock import MagicMock, mock_open, patch
 
@@ -25,6 +28,8 @@ from vllm_torchtpu.runner.utils import (
     determine_phase_from_batch_composition_stats,
 )
 
+PROFILE_START = datetime.datetime(2024, 1, 1, 12)
+
 
 @pytest.fixture
 def profiler_fixture(tmp_path):
@@ -32,7 +37,6 @@ def profiler_fixture(tmp_path):
     target_module = "vllm_torchtpu.runner.utils"
     with (
         patch("torch.profiler.profile") as mock_profile,
-        patch("builtins.open", mock_open()) as mock_file,
         patch(f"{target_module}.datetime") as mock_datetime,
         patch(
             f"{target_module}.determine_phase_from_batch_composition_stats"
@@ -40,13 +44,14 @@ def profiler_fixture(tmp_path):
         patch.object(
             PhaseBasedProfiler,
             "_resolve_canonical_dst_ts",
-            return_value="2024_01_01_12_00_00",
+            return_value=PROFILE_START.strftime(profiler_trace.CANONICAL_TS_FORMAT),
         ),
         patch.object(PhaseBasedProfiler, "_merge_profile_directories"),
     ):
-        mock_now = MagicMock()
-        mock_now.strftime.return_value = "2024_01_01_12_00_00"
-        mock_datetime.datetime.now.return_value = mock_now
+        mock_datetime.datetime.now.side_effect = (
+            PROFILE_START + datetime.timedelta(microseconds=i)
+            for i in itertools.count()
+        )
 
         # Set up mock for the context manager returned by profile()
         mock_context = MagicMock()
@@ -71,18 +76,24 @@ def profiler_fixture(tmp_path):
             "profiler": profiler,
             "mock_profile": mock_profile,
             "mock_context": mock_context,
-            "mock_file": mock_file,
+            "now": mock_datetime.datetime.now,
             "mock_determine_phase": mock_determine_phase,
         }
 
 
-def test_phased_profiler_full_cycle(profiler_fixture):
+def test_phased_profiler_full_cycle(profiler_fixture, tmp_path):
     """Tests a full start-step-stop profiling cycle for one phase."""
     profiler = profiler_fixture["profiler"]
     mock_profile = profiler_fixture["mock_profile"]
     mock_context = profiler_fixture["mock_context"]
-    mock_file = profiler_fixture["mock_file"]
     mock_determine_phase = profiler_fixture["mock_determine_phase"]
+    rank_dir = tmp_path / "prefill_heavy" / "rank_0"
+    files_at_exit = []
+
+    def record_files_at_exit(*args):
+        files_at_exit.extend(rank_dir.glob("batch_composition_stats_*.json"))
+
+    mock_context.__exit__.side_effect = record_files_at_exit
 
     stats = {"num_reqs": 2, "total_num_scheduled_tokens": 100}
 
@@ -94,7 +105,6 @@ def test_phased_profiler_full_cycle(profiler_fixture):
     assert profiler.profiling_n_steps_left == PHASED_PROFILER_NUM_STEPS_TO_PROFILE_FOR
     assert profiler.current_phase == "prefill_heavy"
     assert profiler.inference_phase_seen[InferencePhase.PREFILL_HEAVY]
-    assert mock_file().write.call_count == 1  # Wrote stats on start
 
     # 2. Step profiling (N-1 steps)
     for i in range(PHASED_PROFILER_NUM_STEPS_TO_PROFILE_FOR - 1):
@@ -111,10 +121,13 @@ def test_phased_profiler_full_cycle(profiler_fixture):
     mock_context.__exit__.assert_called_once_with(None, None, None)
     assert profiler.profiling_n_steps_left == 0
     assert profiler.current_phase == ""
-    assert mock_file().write.call_count == PHASED_PROFILER_NUM_STEPS_TO_PROFILE_FOR + 1
+    assert not files_at_exit
+    files = list(rank_dir.glob("batch_composition_stats_*.json"))
+    assert len(files) == PHASED_PROFILER_NUM_STEPS_TO_PROFILE_FOR + 1
+    assert all(json.loads(path.read_text()) == stats for path in files)
 
 
-def test_phased_profiler_finish_stops_a_phase_mid_capture(profiler_fixture):
+def test_phased_profiler_finish_stops_a_phase_mid_capture(profiler_fixture, tmp_path):
     """finish() force-closes a phase before its step budget runs out; this is
     what stop_phased_profiling() calls when /stop_profile arrives early."""
     profiler = profiler_fixture["profiler"]
@@ -122,17 +135,73 @@ def test_phased_profiler_finish_stops_a_phase_mid_capture(profiler_fixture):
     mock_determine_phase = profiler_fixture["mock_determine_phase"]
 
     mock_determine_phase.return_value = InferencePhase.PREFILL_HEAVY
-    profiler.step({"num_reqs": 2, "total_num_scheduled_tokens": 100})
+    stats = {"num_reqs": 2, "total_num_scheduled_tokens": 100}
+    profiler.step(stats)
+    stats["num_reqs"] = 3
+    profiler.step(stats)
     assert profiler.current_phase == "prefill_heavy"
     mock_context.__exit__.assert_not_called()
 
+    # Finish an hour later. Filenames should still reflect the step times.
+    finish_time = PROFILE_START + datetime.timedelta(hours=1)
+    profiler_fixture["now"].side_effect = itertools.repeat(finish_time)
     profiler.finish()
 
+    rank_dir = tmp_path / "prefill_heavy" / "rank_0"
+    files = sorted(rank_dir.glob("batch_composition_stats_*.json"))
+    assert all(PROFILE_START.strftime("%Y_%m_%d_%H") in path.name for path in files)
+    assert [json.loads(path.read_text())["num_reqs"] for path in files] == [2, 3]
     mock_context.__exit__.assert_called_once_with(None, None, None)
     assert profiler.current_phase == ""
     # Otherwise a reused profiler never starts a new phase: step() only calls
     # _start_profiling when profiling_n_steps_left <= 0.
     assert profiler.profiling_n_steps_left == 0
+
+
+def test_phased_profiler_finish_after_mkdir_failure(profiler_fixture, tmp_path):
+    """Tests that finish() resets the phase after directory creation fails."""
+    profiler = profiler_fixture["profiler"]
+    profiler_fixture["mock_determine_phase"].return_value = InferencePhase.DECODE_ONLY
+    (tmp_path / "decode_only").touch()
+
+    with pytest.raises(FileExistsError):
+        profiler.step({"total_num_scheduled_tokens": 1})
+
+    profiler.finish()
+
+    assert profiler.current_phase == ""
+    assert profiler.profiling_n_steps_left == 0
+
+
+def test_phased_profiler_keeps_stats_on_start_failure(profiler_fixture, tmp_path):
+    """Tests that the profiler saves batch stats even if it fails to start."""
+    profiler = profiler_fixture["profiler"]
+    profiler_fixture["mock_determine_phase"].return_value = InferencePhase.DECODE_ONLY
+    profiler_fixture["mock_context"].__enter__.side_effect = RuntimeError(
+        "start failed"
+    )
+    stats = {"total_num_scheduled_tokens": 1}
+
+    profiler.step(stats)
+
+    rank_dir = tmp_path / "decode_only" / "rank_0"
+    (path,) = rank_dir.glob("batch_composition_stats_*.json")
+    assert json.loads(path.read_text()) == stats
+
+
+def test_phased_profiler_continues_after_failed_stats_write(profiler_fixture):
+    """Tests that the profiler continues writing stats after a write failure."""
+    profiler = profiler_fixture["profiler"]
+    profiler_fixture["mock_determine_phase"].return_value = InferencePhase.DECODE_ONLY
+    profiler.step({"total_num_scheduled_tokens": 1})
+    second = {"total_num_scheduled_tokens": 2}
+    profiler.step(second)
+
+    output = mock_open().return_value
+    with patch("builtins.open", side_effect=[OSError("write failed"), output]):
+        profiler.finish()
+
+    output.write.assert_called_once_with(json.dumps(second) + "\n")
 
 
 def test_phased_profiler_finishing_a_phase_frees_results_left_in_cycles(
@@ -249,7 +318,7 @@ def test_phased_profiler_full_cycle_at_batch_size_one(profiler_fixture):
     assert profiler.profiling_n_steps_left == 0
 
 
-def test_phased_profiler_handles_all_phases(profiler_fixture):
+def test_phased_profiler_handles_all_phases(profiler_fixture, tmp_path):
     """Tests that the profiler can profile all defined phases sequentially."""
     profiler = profiler_fixture["profiler"]
     mock_profile = profiler_fixture["mock_profile"]
@@ -279,6 +348,9 @@ def test_phased_profiler_handles_all_phases(profiler_fixture):
 
         assert mock_context.__exit__.call_count == i + 1
         assert profiler.current_phase == ""
+        rank_dir = tmp_path / phase.name.lower() / "rank_0"
+        files = list(rank_dir.glob("batch_composition_stats_*.json"))
+        assert len(files) == PHASED_PROFILER_NUM_STEPS_TO_PROFILE_FOR + 1
 
     # After all phases seen, should not start again
     mock_determine_phase.return_value = InferencePhase.PREFILL_HEAVY
@@ -529,9 +601,7 @@ def test_resolve_canonical_dst_ts_non_zero_rank_falls_back_on_timeout(
     ts = profiler._resolve_canonical_dst_ts(str(phase_dir))
 
     # Format check: looks like a strftime("%Y_%m_%d_%H_%M_%S") string.
-    import datetime as _dt
-
-    _dt.datetime.strptime(ts, "%Y_%m_%d_%H_%M_%S")
+    datetime.datetime.strptime(ts, "%Y_%m_%d_%H_%M_%S")
 
 
 def test_merge_profile_directories_single_rank(tmp_path):
@@ -548,7 +618,7 @@ def test_merge_profile_directories_single_rank(tmp_path):
     _stage_rank_capture(
         rank_dir, "2026_05_06_04_47_36_pt", "t1v-n-host-w-0.xplane.pb", "data_0"
     )
-    # A phase always writes stats into the sandbox before it captures.
+    # Stats files stay in the rank directory when traces are merged.
     (rank_dir / "batch_composition_stats_1.json").write_text("{}")
 
     profiler._merge_profile_directories()
