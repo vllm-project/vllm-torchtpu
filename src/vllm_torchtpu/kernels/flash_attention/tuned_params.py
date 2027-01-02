@@ -47,10 +47,12 @@ class TunableParams:
     block_b: int
 
 
-def _vision_tuning_key(*, num_heads: int, seq_len: int, head_dim: int) -> TuningKey:
+def _vision_tuning_key(
+    *, num_heads: int, seq_len: int, head_dim: int, batch_size: int = 1
+) -> TuningKey:
     return TuningKey(
         device_kind="TPU7x",
-        batch_size=1,
+        batch_size=batch_size,
         num_heads=num_heads,
         q_seq_len=seq_len,
         kv_seq_len=seq_len,
@@ -127,6 +129,55 @@ tuned_params_mapping: dict[TuningKey, TunableParams] = {
     _vision_tuning_key(num_heads=16, seq_len=65_536, head_dim=80): TunableParams(
         512, 16_384, 512, 1
     ),
+    # Batched vision attention, 16 heads of 72: B sequences of 640, 1,280 or
+    # 2,560 tokens (for example B images of 630, 1,260 or 2,520 patches,
+    # padded to a multiple of 128). Fastest of the block sizes swept on TPU7x
+    # for each (sequence length, batch size), 1.74-2.10x faster than the
+    # fallback without an entry. At 2,560 tokens and batch 8: 2.01 ms per call
+    # vs 3.57 ms for the fallback (128, 2560, 2560, 1) and 2.13 ms for
+    # tpu-inference's (640, 2560, 512, 1).
+    _vision_tuning_key(
+        num_heads=16, seq_len=2_560, head_dim=72, batch_size=1
+    ): TunableParams(2_560, 2_560, 512, 1),
+    _vision_tuning_key(
+        num_heads=16, seq_len=2_560, head_dim=72, batch_size=2
+    ): TunableParams(640, 2_560, 512, 2),
+    _vision_tuning_key(
+        num_heads=16, seq_len=2_560, head_dim=72, batch_size=3
+    ): TunableParams(2_560, 2_560, 512, 1),
+    _vision_tuning_key(
+        num_heads=16, seq_len=2_560, head_dim=72, batch_size=4
+    ): TunableParams(640, 2_560, 512, 4),
+    _vision_tuning_key(
+        num_heads=16, seq_len=2_560, head_dim=72, batch_size=6
+    ): TunableParams(1_280, 2_560, 512, 2),
+    _vision_tuning_key(
+        num_heads=16, seq_len=2_560, head_dim=72, batch_size=8
+    ): TunableParams(1_280, 2_560, 512, 2),
+    _vision_tuning_key(
+        num_heads=16, seq_len=1_280, head_dim=72, batch_size=1
+    ): TunableParams(1_280, 1_280, 256, 1),
+    _vision_tuning_key(
+        num_heads=16, seq_len=1_280, head_dim=72, batch_size=2
+    ): TunableParams(1_280, 1_280, 256, 2),
+    _vision_tuning_key(
+        num_heads=16, seq_len=1_280, head_dim=72, batch_size=4
+    ): TunableParams(1_280, 1_280, 256, 4),
+    _vision_tuning_key(
+        num_heads=16, seq_len=1_280, head_dim=72, batch_size=8
+    ): TunableParams(1_280, 1_280, 256, 8),
+    _vision_tuning_key(
+        num_heads=16, seq_len=640, head_dim=72, batch_size=1
+    ): TunableParams(640, 640, 128, 1),
+    _vision_tuning_key(
+        num_heads=16, seq_len=640, head_dim=72, batch_size=2
+    ): TunableParams(640, 640, 128, 2),
+    _vision_tuning_key(
+        num_heads=16, seq_len=640, head_dim=72, batch_size=4
+    ): TunableParams(640, 640, 128, 4),
+    _vision_tuning_key(
+        num_heads=16, seq_len=640, head_dim=72, batch_size=8
+    ): TunableParams(640, 640, 128, 8),
 }
 
 
