@@ -1569,6 +1569,21 @@ def test_gemma4_router_refuses_bad_config_and_arbitrary_custom_router():
     )
     assert _prebuild(bad_bias, folds_per_expert_scale=True) is None
 
+    # Wrong scoring_func -> refused.
+    bad_scoring = _layer(
+        custom_routing_function=_make_gemma4_router(per_expert_scale).routing_function,
+        renormalize=True,
+        scoring_func="sigmoid",
+    )
+    assert _prebuild(bad_scoring, folds_per_expert_scale=True) is None
+
+    # 2-D per_expert_scale -> refused.
+    bad_ndim = _layer(
+        custom_routing_function=_make_gemma4_router(torch.ones(8, 1)).routing_function,
+        renormalize=True,
+    )
+    assert _prebuild(bad_ndim, folds_per_expert_scale=True) is None
+
     # Wrong per_expert_scale length -> refused.
     bad_len = _layer(
         custom_routing_function=_make_gemma4_router(torch.ones(5)).routing_function,
