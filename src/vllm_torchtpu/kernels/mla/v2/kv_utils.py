@@ -20,13 +20,11 @@ import jax.numpy as jnp
 from jax import lax
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels import pow2_div
+
 
 def unsigned_mod(a, b):
-    exponent = int(math.log2(b))
-    if b == int(math.pow(2, exponent)):
-        # Use bitmask instead of modulo for efficiency.
-        return a & (b - 1)
-    return a % b
+    return pow2_div.floor_mod(a, b)
 
 
 def unsigned_cdiv(a, b):
@@ -38,11 +36,7 @@ def unsigned_cdiv(a, b):
 
 
 def unsigned_floor_div(a, b):
-    exponent = int(math.log2(b))
-    if b == int(math.pow(2, exponent)):
-        # Use bit shift instead of division for efficiency.
-        return a >> exponent
-    return a // b
+    return pow2_div.floor_div(a, b)
 
 
 def unsigned_align_to(a, b):
