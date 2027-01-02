@@ -26,7 +26,7 @@ from vllm_torchtpu.kernels import pool_adapters
 from vllm_torchtpu.layers.adapter.custom_ops import mamba_state_copy_op
 
 
-def row_copy_program(num_pools, split, step_rows):
+def row_copy_program(num_pools, split, step_rows, *, vmem_budget_bytes=None):
     """The row copy's JAX program for one geometry, without registering an op."""
     captured = {}
 
@@ -35,11 +35,13 @@ def row_copy_program(num_pools, split, step_rows):
         return fn
 
     with patch.object(mamba_state_copy_op.pallas, "jax_op", fake_jax_op):
-        mamba_state_copy_op._row_copy_fn.__wrapped__(num_pools, split, step_rows)
+        mamba_state_copy_op._row_copy_fn.__wrapped__(
+            num_pools, split, step_rows, vmem_budget_bytes=vmem_budget_bytes
+        )
     return captured["fn"]
 
 
-def numpy_copy_blocks(pool, src, dst, in_pool=None):
+def numpy_copy_blocks(pool, src, dst, in_pool=None, *, vmem_budget_bytes=None):
     """`pool[dst[i]] = pool[src[i]]` in NumPy, for indices inside the pool.
 
     One pair at a time, in order, each reading the pool as the pairs before

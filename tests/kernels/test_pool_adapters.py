@@ -19,6 +19,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax._src.pallas.mosaic.interpret import interpret_pallas_call as ipc
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
@@ -132,6 +133,355 @@ def test_copy_blocks_replaces_a_pair_outside_the_pool_by_the_null_pair(mode):
     np.testing.assert_array_equal(after[3], before[2])
     for block in (0, 1, 2):
         np.testing.assert_array_equal(after[block], before[block])
+
+
+def _configure_copy_slots(monkeypatch, pool, target_slots: int) -> None:
+    monkeypatch.setattr(pool_adapters, "_COPY_RING_MAX_SLOTS", target_slots)
+    assert pool_adapters._copy_ring_slots(pool, 8) == target_slots
+
+
+@pytest.mark.parametrize(
+    "mode", [pytest.param("tpu", marks=pytest.mark.tpu_test), "interpret"]
+)
+@pytest.mark.parametrize(
+    "debug_checks", [False, True], ids=["debug-checks-off", "debug-checks-on"]
+)
+@pytest.mark.parametrize(
+    "target_slots", [8, 4, 2, 1], ids=["ring-8", "ring-4", "ring-2", "single"]
+)
+def test_copy_blocks_skips_noop_pairs_and_preserves_chain_order(
+    monkeypatch, mode, debug_checks, target_slots
+):
+    """Run the real copy kernel (TPU or CPU interpret mode) across padded
+    src == dst pairs, overlapping chains, duplicate dst entries, and empty
+    inputs across N-slot ring (8, 4, 2) and single-slot paths."""
+    interpret = mode == "interpret"
+    with (
+        jax.default_device(jax.devices("cpu")[0])
+        if interpret
+        else contextlib.nullcontext()
+    ):
+        pool = _pool()
+        _configure_copy_slots(monkeypatch, pool, target_slots)
+        before = np.asarray(pool)
+        with (
+            pl.enable_debug_checks(debug_checks),
+            pltpu.force_tpu_interpret_mode(pltpu.InterpretParams(detect_races=True))
+            if interpret
+            else contextlib.nullcontext(),
+        ):
+            # All padded (0, 0) no-ops leave the pool unchanged.
+            noop_idx = jnp.zeros((8,), dtype=jnp.int32)
+            out_noop = pool_adapters.copy_blocks(pool, noop_idx, noop_idx)
+            np.testing.assert_array_equal(np.asarray(out_noop), before)
+            if interpret:
+                assert ipc.races is not None and not ipc.races.races_found
+
+            # Mixed no-ops + overlapping chain: pool[1]=pool[0], pool[2]=pool[1].
+            src = jnp.asarray([0, 0, 1, 3, 2], dtype=jnp.int32)
+            dst = jnp.asarray([0, 1, 2, 3, 2], dtype=jnp.int32)
+            out = pool_adapters.copy_blocks(pool, src, dst)
+            expected = before.copy()
+            for s, d in zip(np.asarray(src), np.asarray(dst)):
+                expected[d] = expected[s]
+            np.testing.assert_array_equal(np.asarray(out), expected)
+            if interpret:
+                assert ipc.races is not None and not ipc.races.races_found
+
+            # Duplicate dst where later pair is a no-op (2 -> 2) preserves pool[2].
+            src_dup = jnp.asarray([0, 2, 2], dtype=jnp.int32)
+            dst_dup = jnp.asarray([2, 2, 1], dtype=jnp.int32)
+            out_dup = pool_adapters.copy_blocks(pool, src_dup, dst_dup)
+            expected_dup = before.copy()
+            expected_dup[2] = before[0]
+            expected_dup[1] = before[0]
+            np.testing.assert_array_equal(np.asarray(out_dup), expected_dup)
+            if interpret:
+                assert ipc.races is not None and not ipc.races.races_found
+
+            # Empty pair list returns pool untouched (omits pallas_call).
+            empty = jnp.zeros((0,), dtype=jnp.int32)
+            out_empty = pool_adapters.copy_blocks(pool, empty, empty)
+            np.testing.assert_array_equal(np.asarray(out_empty), before)
+
+
+def _collect_unconditional_prims(jaxpr):
+    """Collect primitive names executed unconditionally (including loop bodies,
+    excluding conditional `cond` branches)."""
+    prims = []
+    for eqn in jaxpr.eqns:
+        name = eqn.primitive.name
+        prims.append(name)
+        if name == "scan":
+            prims.extend(_collect_unconditional_prims(eqn.params["jaxpr"].jaxpr))
+        elif name == "while":
+            prims.extend(_collect_unconditional_prims(eqn.params["body_jaxpr"].jaxpr))
+    return prims
+
+
+def _collect_all_prims(jaxpr):
+    """Collect all primitive names recursively across sub-jaxprs."""
+    prims = []
+    for eqn in jaxpr.eqns:
+        name = eqn.primitive.name
+        prims.append(name)
+        if name == "cond":
+            for br in eqn.params["branches"]:
+                prims.extend(_collect_all_prims(br.jaxpr))
+        elif name == "scan":
+            prims.extend(_collect_all_prims(eqn.params["jaxpr"].jaxpr))
+        elif name == "while":
+            for k in ("cond_jaxpr", "body_jaxpr"):
+                prims.extend(_collect_all_prims(eqn.params[k].jaxpr))
+    return prims
+
+
+@pytest.mark.parametrize("with_in_pool", [False, True])
+@pytest.mark.parametrize(
+    ("pool_shape", "expected_slots"),
+    [
+        ((NB, BS, KH, PACK, LANES), 8),  # 64 KiB -> ring-8
+        ((NB, 128, 64, 2, 2, LANES), 4),  # 8 MiB -> ring-4 (32 MiB / 8 MiB)
+        ((NB, 128, 128, 4, 2, LANES), 1),  # 32 MiB -> single
+    ],
+    ids=["small-block", "medium-block", "large-block"],
+)
+def test_copy_blocks_gates_dmas_on_src_ne_dst_and_skips_empty_launch(
+    with_in_pool, pool_shape, expected_slots
+):
+    """Verify _copy_blocks_unchecked gates all HBM DMAs behind conditionals,
+    keeps pl.debug_check unconditional when in_pool is passed, and omits
+    pallas_call when na == 0."""
+    na = 8
+    pool = jax.ShapeDtypeStruct(pool_shape, jnp.bfloat16)
+    assert pool_adapters._copy_ring_slots(pool, na) == expected_slots
+    src = jnp.zeros((na,), dtype=jnp.int32)
+    dst = jnp.zeros((na,), dtype=jnp.int32)
+    in_pool = jnp.ones((na,), dtype=jnp.bool_) if with_in_pool else None
+
+    jaxpr = jax.make_jaxpr(pool_adapters._copy_blocks_unchecked)(
+        pool, src, dst, in_pool=in_pool
+    )
+    pallas_eqns = [e for e in jaxpr.jaxpr.eqns if e.primitive.name == "pallas_call"]
+    assert len(pallas_eqns) == 1
+
+    kernel_jaxpr = pallas_eqns[0].params["jaxpr"]
+    grid = pallas_eqns[0].params["grid_mapping"].grid
+    uncond_prims = _collect_unconditional_prims(kernel_jaxpr)
+    all_prims = _collect_all_prims(kernel_jaxpr)
+    if expected_slots > 1:
+        assert grid == (1,)
+        assert any(p in uncond_prims for p in ("scan", "while"))
+        assert "select_n" not in uncond_prims
+        assert all_prims.count("dma_start") > 2
+    else:
+        assert grid == (na,)
+        assert all_prims.count("dma_start") == 2
+        assert all_prims.count("dma_wait") == 2
+    assert "dma_start" not in uncond_prims
+    assert "dma_wait" not in uncond_prims
+    assert "dma_start" in all_prims
+    assert "dma_wait" in all_prims
+
+    if with_in_pool:
+        assert "check" in uncond_prims
+    else:
+        assert "check" not in all_prims
+
+    empty = jnp.zeros((0,), dtype=jnp.int32)
+    empty_in_pool = jnp.zeros((0,), dtype=jnp.bool_) if with_in_pool else None
+    empty_jaxpr = jax.make_jaxpr(pool_adapters._copy_blocks_unchecked)(
+        pool, empty, empty, in_pool=empty_in_pool
+    )
+    assert not any(e.primitive.name == "pallas_call" for e in empty_jaxpr.jaxpr.eqns)
+
+
+@pytest.mark.parametrize("na", [1, 2, 4], ids=["single-slot", "ring-2", "ring-4"])
+def test_copy_blocks_unchecked_interpret_skips_oob_noop_and_catches_oob_copy(na):
+    """Prove dynamically in CPU interpret mode that src == dst skips the HBM
+    DMAs (out-of-range [NB] -> [NB] is untouched and does not raise) while
+    src != dst executes the HBM DMA (out-of-range [NB] -> [0] raises)."""
+    with (
+        jax.default_device(jax.devices("cpu")[0]),
+        pltpu.force_tpu_interpret_mode(pltpu.InterpretParams(detect_races=True)),
+    ):
+        pool = _pool()
+        assert pool_adapters._copy_ring_slots(pool, na) == na
+        before = np.asarray(pool)
+        oob_noop = jnp.full((na,), NB, dtype=jnp.int32)
+        out = pool_adapters._copy_blocks_unchecked(pool, oob_noop, oob_noop)
+        np.testing.assert_array_equal(np.asarray(out), before)
+
+        oob_src = jnp.asarray([NB] + [0] * (na - 1), dtype=jnp.int32)
+        oob_dst = jnp.asarray([0] * na, dtype=jnp.int32)
+        with pytest.raises((IndexError, jax.errors.JaxRuntimeError)):
+            pool_adapters._copy_blocks_unchecked(pool, oob_src, oob_dst)
+
+
+@pytest.mark.parametrize(
+    "mode", [pytest.param("tpu", marks=pytest.mark.tpu_test), "interpret"]
+)
+@pytest.mark.parametrize(
+    "debug_checks", [False, True], ids=["debug-checks-off", "debug-checks-on"]
+)
+@pytest.mark.parametrize(
+    "target_slots", [8, 4, 2, 1], ids=["ring-8", "ring-4", "ring-2", "single"]
+)
+def test_copy_blocks_hazards_and_multibatch(
+    monkeypatch, mode, debug_checks, target_slots
+):
+    """Verify exact sequential semantics across ring wrap-around (>8 pairs),
+    RAW chains, WAW overwrites, WAR shifts/swaps, RAR broadcasts, and mixed
+    random fuzz sequences on N-slot ring (8, 4, 2) and single-slot paths (TPU +
+    CPU interpret with detect_races)."""
+    interpret = mode == "interpret"
+    nb_big = 16
+    with (
+        jax.default_device(jax.devices("cpu")[0])
+        if interpret
+        else contextlib.nullcontext()
+    ):
+        rng = np.random.default_rng(2026)
+        pool = jnp.asarray(
+            rng.standard_normal((nb_big, BS, KH, PACK, LANES)), dtype=jnp.bfloat16
+        )
+        _configure_copy_slots(monkeypatch, pool, target_slots)
+        before = np.asarray(pool)
+
+        cases = [
+            # Multi-batch disjoint + partial tail + interspersed no-ops (> 8 pairs)
+            (
+                [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 2, 3, 4, 5, 6, 7, 8, 9],
+                [15, 14, 13, 12, 11, 10, 9, 8, 8, 9, 7, 6, 2, 5, 4, 3, 2, 1, 0, 9],
+            ),
+            # Long RAW chain (forces flush on every step)
+            (list(range(0, 12)), list(range(1, 13))),
+            # WAW overwrites with and without intervening no-ops
+            ([0, 1, 2, 3, 4, 5, 6, 7, 8], [2, 2, 2, 2, 5, 2, 5, 2, 5]),
+            # WAR reverse shift (every block must receive the OLD neighbor)
+            (list(range(1, 14)), list(range(0, 13))),
+            # RAR broadcast (same source copied to 10 distinct destinations)
+            ([3] * 10, [0, 1, 2, 4, 5, 6, 7, 8, 9, 10]),
+            # 3-way swap via temp slot (WAR + RAW within same batch)
+            ([0, 1, 3], [3, 0, 1]),
+            # Random fuzz with dense hazards and ~1/16 (~6%) no-ops
+            (
+                rng.integers(0, nb_big, size=36).tolist(),
+                rng.integers(0, nb_big, size=36).tolist(),
+            ),
+        ]
+
+        with (
+            pl.enable_debug_checks(debug_checks),
+            pltpu.force_tpu_interpret_mode(pltpu.InterpretParams(detect_races=True))
+            if interpret
+            else contextlib.nullcontext(),
+        ):
+            for src_list, dst_list in cases:
+                src = jnp.asarray(src_list, dtype=jnp.int32)
+                dst = jnp.asarray(dst_list, dtype=jnp.int32)
+                out = pool_adapters.copy_blocks(pool, src, dst)
+                expected = before.copy()
+                for s, d in zip(src_list, dst_list):
+                    expected[d] = expected[s]
+                np.testing.assert_array_equal(np.asarray(out), expected)
+                if interpret:
+                    assert ipc.races is not None and not ipc.races.races_found
+
+
+@pytest.mark.parametrize(
+    ("shape", "na", "budget", "expected"),
+    [
+        ((NB, 64, 2, 2, 128), 128, None, 8),  # 64 KiB -> 8
+        ((NB, 128, 4, 2, 128), 128, None, 8),  # 256 KiB -> 8
+        ((NB, 128, 16, 2, 128), 128, None, 8),  # 1 MiB -> 8
+        ((NB, 64, 64, 2, 2, 128), 128, None, 8),  # 4 MiB -> 8 (within 32 MiB)
+        ((NB, 128, 64, 2, 2, 128), 128, None, 4),  # 8 MiB -> 4
+        ((NB, 64, 128, 4, 2, 128), 128, None, 2),  # 16 MiB -> 2
+        ((NB, 128, 128, 4, 2, 128), 128, None, 1),  # 32 MiB -> 1 (single-slot)
+        ((NB, 128, 128, 4, 2, 128), 128, 64 << 20, 2),  # 32 MiB w/ 64 MiB -> 2
+        ((NB, 64, 2, 2, 128), 3, None, 3),  # capped by na
+        ((NB, 64, 2, 2, 128), 2, None, 2),  # 2 pairs -> ring-2
+        ((NB, 64, 2, 2, 128), 1, None, 1),  # 1 pair -> single-slot
+    ],
+)
+def test_copy_ring_slots_respects_budget_and_na(shape, na, budget, expected):
+    """Verify static ring slot selection across VMEM budget and na."""
+    pool = jax.ShapeDtypeStruct(shape, jnp.bfloat16)
+    assert (
+        pool_adapters._copy_ring_slots(pool, na, vmem_budget_bytes=budget) == expected
+    )
+
+
+@pytest.mark.parametrize(
+    "debug_checks", [False, True], ids=["debug-checks-off", "debug-checks-on"]
+)
+@pytest.mark.parametrize(
+    ("pool_shape", "budget", "expected_slots", "expected_vmem_limit"),
+    [
+        ((NB, 64, 16, 2, 2, LANES), None, 8, None),  # 1 MiB * 8 = 8 MiB
+        ((NB, BS, KH, PACK, LANES), 64 << 20, 8, None),  # 64 KiB -> 512 KiB
+        ((NB, 64, 32, 2, 2, LANES), None, 8, 64 << 20),  # 2 MiB * 8 = 16 MiB
+        ((NB, 48, 64, 2, 2, LANES), None, 8, 64 << 20),  # 3 MiB * 8 = 24 MiB
+        ((NB, 64, 64, 2, 2, LANES), None, 8, 64 << 20),  # 4 MiB * 8 = 32 MiB
+        ((NB, 128, 64, 2, 2, LANES), 32 << 20, 4, 64 << 20),  # 8 MiB * 4 = 32 MiB
+        ((NB, 128, 64, 2, 2, LANES), 64 << 20, 8, 128 << 20),  # 8 MiB * 8 = 64 MiB
+        ((NB, 64, 128, 4, 2, LANES), 64 << 20, 4, 128 << 20),  # 16 MiB * 4 = 64 MiB
+        ((NB, 128, 128, 4, 2, LANES), 64 << 20, 2, 128 << 20),  # 32 MiB * 2 = 64 MiB
+    ],
+    ids=[
+        "1mib-below-16mib",
+        "small-block-64mib-budget",
+        "2mib-at-16mib-boundary",
+        "3mib-24mib-between-16-and-32",
+        "default-32mib-scratch",
+        "explicit-32mib-budget",
+        "8mib-block-64mib-budget",
+        "16mib-block-64mib-budget",
+        "32mib-block-64mib-budget",
+    ],
+)
+def test_copy_blocks_sets_compiler_vmem_limit_at_or_above_16mib(
+    debug_checks, pool_shape, budget, expected_slots, expected_vmem_limit
+):
+    """Verify `copy_blocks` forwards `vmem_budget_bytes` (with debug checks off
+    and on), allocates `expected_slots` VMEM scratch slots, raises
+    CompilerParams.vmem_limit_bytes when ring scratch is at least 16 MiB, and
+    lowers cleanly for TPU."""
+    pool = jax.ShapeDtypeStruct(pool_shape, jnp.bfloat16)
+    src = jnp.zeros((8,), dtype=jnp.int32)
+    dst = jnp.zeros((8,), dtype=jnp.int32)
+    assert (
+        pool_adapters._copy_ring_slots(pool, 8, vmem_budget_bytes=budget)
+        == expected_slots
+    )
+    extra = {} if budget is None else {"vmem_budget_bytes": budget}
+    with pl.enable_debug_checks(debug_checks):
+        jaxpr = jax.make_jaxpr(
+            lambda p, s, d: pool_adapters.copy_blocks(p, s, d, **extra)
+        )(pool, src, dst)
+        pallas_eqns = [e for e in jaxpr.jaxpr.eqns if e.primitive.name == "pallas_call"]
+        assert len(pallas_eqns) == 1
+        cp = pallas_eqns[0].params.get("compiler_params")
+        actual_limit = cp.vmem_limit_bytes if cp is not None else None
+        assert actual_limit == expected_vmem_limit
+        vmem_refs = [
+            iv
+            for iv in pallas_eqns[0].params["jaxpr"].invars
+            if getattr(iv.aval, "memory_space", None) == pltpu.VMEM
+        ]
+        assert len(vmem_refs) == 1
+        assert vmem_refs[0].aval.shape == (expected_slots, *pool_shape[1:])
+        assert pallas_eqns[0].params["grid_mapping"].grid == (
+            (1,) if expected_slots > 1 else (8,)
+        )
+
+        lowered = (
+            jax.jit(lambda p, s, d: pool_adapters.copy_blocks(p, s, d, **extra))
+            .trace(pool, src, dst)
+            .lower(lowering_platforms=("tpu",))
+        )
+        assert "_copy_kernel" in lowered.as_text()
 
 
 def test_copy_blocks_debug_check_raises_on_the_host():
