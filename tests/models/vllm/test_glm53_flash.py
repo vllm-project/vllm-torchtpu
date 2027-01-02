@@ -199,6 +199,35 @@ def test_tpu_glm5_next_config_turns_on_host_dispatch(monkeypatch, user_section, 
     assert (options.lean_aot_forward, options.direct_split_call) == want
 
 
+@pytest.mark.parametrize(
+    "user, want",
+    [
+        ({}, (True, True)),
+        ({"tpu_cpu_pinning": False}, (False, True)),
+        ({"tpu_serving_core": False}, (True, False)),
+    ],
+)
+def test_tpu_glm5_next_config_pins_serving_threads(monkeypatch, user, want):
+    from vllm.model_executor.models.config import Glm5NextModelConfig
+
+    from vllm_torchtpu.worker import cpu_pinning
+
+    monkeypatch.setattr(
+        Glm5NextModelConfig,
+        "verify_and_update_config",
+        staticmethod(lambda vc: None),
+    )
+    monkeypatch.setattr(envs, "VLLM_TPU_GLM53_MLA_IMPL", "absorbed", raising=False)
+    vcfg = _make_fake_vllm_config(additional_config=dict(user))
+
+    glm5_next_config.TPUGlm5NextConfig.verify_and_update_config(vcfg)
+
+    assert (
+        cpu_pinning.enabled(vcfg),
+        cpu_pinning.serving_core_enabled(vcfg),
+    ) == want
+
+
 def test_checkpoint_name_normalization_and_layer_helpers():
     norm = glm5_next_model.normalize_glm53_checkpoint_name
     assert norm("model.visual.patch_embed.weight", 45) is None
