@@ -86,6 +86,7 @@ def test_should_export_dsv41_cache_ops_with_single_bank_signatures() -> None:
         "dsv41_write_sub_rows_in_place",
         "get_kv_rope_op",
         "get_mhc_post_op",
+        "get_o_proj_op",
     ]
     assert dsv41_ops.__all__ == expected_exports
     for name in expected_exports:

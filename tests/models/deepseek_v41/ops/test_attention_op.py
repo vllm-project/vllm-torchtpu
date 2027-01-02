@@ -541,6 +541,56 @@ def test_should_forward_attention_jax_wrappers(
             "page_size": 16,
         }
     ]
+
+    # Verify root-pool folding inside the JAX bridge for both folded 3D and 2D
+    # root pools, and fail-fast validation on non-divisible pools.
+    folded_kv = jnp.arange(4 * 32 * ROW_WORDS, dtype=jnp.int32).reshape(
+        4, 32, ROW_WORDS
+    )
+    folded_rope = jnp.arange(4 * 8 * ROW_WORDS, dtype=jnp.int32).reshape(
+        4, 8, ROW_WORDS
+    )
+    gather_calls.clear()
+    attention_op._gather_sparse_fp8_kv_jax(  # noqa: SLF001 -- test JAX-side root-pool reshape
+        folded_kv, folded_rope, topk_idx, bt, cu, 16
+    )
+    assert cast(jax.Array, gather_calls[-1]["kv_pool"]).shape == (8, 16, ROW_WORDS)
+    assert cast(jax.Array, gather_calls[-1]["rope_pool"]).shape == (8, 4, ROW_WORDS)
+    np.testing.assert_array_equal(
+        np.asarray(gather_calls[-1]["kv_pool"]),
+        np.asarray(folded_kv).reshape(8, 16, ROW_WORDS),
+    )
+    np.testing.assert_array_equal(
+        np.asarray(gather_calls[-1]["rope_pool"]),
+        np.asarray(folded_rope).reshape(8, 4, ROW_WORDS),
+    )
+
+    flat_kv = jnp.zeros((32, ROW_WORDS), dtype=jnp.int32)
+    flat_rope = jnp.zeros((8, ROW_WORDS), dtype=jnp.int32)
+    attention_op._gather_sparse_fp8_kv_jax(  # noqa: SLF001 -- test 2D pool reshape
+        flat_kv, flat_rope, topk_idx, bt, cu, 16
+    )
+    assert cast(jax.Array, gather_calls[-1]["kv_pool"]).shape == (2, 16, ROW_WORDS)
+    assert cast(jax.Array, gather_calls[-1]["rope_pool"]).shape == (2, 4, ROW_WORDS)
+
+    with pytest.raises(ValueError, match="kv_pool total rows"):
+        attention_op._gather_sparse_fp8_kv_jax(  # noqa: SLF001 -- test page_size divisibility check
+            jnp.zeros((3, 10, ROW_WORDS), dtype=jnp.int32),
+            rope_pool,
+            topk_idx,
+            bt,
+            cu,
+            16,
+        )
+    with pytest.raises(ValueError, match="rope_pool total rows"):
+        attention_op._gather_sparse_fp8_kv_jax(  # noqa: SLF001 -- test rope_pool divisibility check
+            kv_pool,
+            jnp.zeros((3, 3, ROW_WORDS), dtype=jnp.int32),
+            topk_idx,
+            bt,
+            cu,
+            16,
+        )
     assert attn_calls == [
         {
             "q": q,
