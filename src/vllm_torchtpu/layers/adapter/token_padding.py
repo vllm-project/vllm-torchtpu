@@ -42,6 +42,9 @@ class TokenPaddingState:
     # (valid, padded) counts the mask was last written for.
     _last_counts: tuple[int, int] | None = field(default=None, init=False)
     retain_host: Callable[[torch.Tensor], None] | None = None
+    # The padded row range last written (None: not written yet): only
+    # `update` writes the mask, so a repeat of that range writes nothing.
+    _written: tuple[int, int] | None = field(default=None, init=False, repr=False)
 
     @classmethod
     def create(
@@ -82,22 +85,29 @@ class TokenPaddingState:
         (and its valid count if tracked) if its counts changed.
 
         Consecutive decode steps usually repeat the counts; skipping them
-        saves a host-to-device copy per step.
+        saves a host-to-device copy per step. With no padded row the mask is
+        the same whatever the counts, so then only the valid count is written.
         """
         counts = (int(local_valid_tokens), int(local_padded_tokens))
         if counts == self._last_counts:
             return
         self._last_counts = counts
-        host = torch.zeros(self.local_padding_mask.shape[0], dtype=torch.bool)
-        host[local_valid_tokens:local_padded_tokens] = True
-        if self.retain_host is not None:
-            self.retain_host(host)
-        self.local_padding_mask.copy_(host, non_blocking=True)
         if self.local_valid_tokens is not None:
             # Synchronous copy since the host tensor is temporary.
             self.local_valid_tokens.copy_(
                 torch.tensor([local_valid_tokens], dtype=torch.int32)
             )
+        padded_rows = (local_valid_tokens, local_padded_tokens)
+        if local_valid_tokens >= local_padded_tokens:
+            padded_rows = (0, 0)
+        if self._written == padded_rows:
+            return
+        self._written = padded_rows
+        host = torch.zeros(self.local_padding_mask.shape[0], dtype=torch.bool)
+        host[local_valid_tokens:local_padded_tokens] = True
+        if self.retain_host is not None:
+            self.retain_host(host)
+        self.local_padding_mask.copy_(host, non_blocking=True)
 
     def get_local_padding_mask(self, num_tokens: int) -> torch.Tensor:
         return self.local_padding_mask[:num_tokens]
@@ -190,6 +200,40 @@ def mark_padding(num_valid_tokens: int, num_padded_tokens: int) -> None:
     """
     if _padding_state is not None:
         _padding_state.update(num_valid_tokens, num_padded_tokens)
+
+
+def require_prefix_padding_state(caller: str) -> TokenPaddingState:
+    """Return the active ``TokenPaddingState`` for a reader that treats the
+    padding mask as an unpadded prefix (followed by a padded suffix).
+
+    Raises ``AssertionError`` when no padding state is active and
+    ``NotImplementedError`` inside ``padding_of_rows`` (a row selection is not
+    a prefix).
+    """
+    state = _padding_state
+    assert state is not None, f"{caller} needs a padding state"
+    if not isinstance(state, TokenPaddingState):
+        raise NotImplementedError(f"{caller} inside padding_of_rows is not supported.")
+    return state
+
+
+def local_valid_count(num_tokens: int) -> torch.Tensor:
+    """The rows before this rank's padding among its first ``num_tokens``, as
+    int32 [1]: the mask marks a suffix of the rows (``TokenPaddingState.update``).
+
+    Limits:
+      - Needs an active ``TokenPaddingState`` (raises ``AssertionError`` when
+        unset and ``NotImplementedError`` inside ``padding_of_rows``).
+      - The result is a prefix length only when ``num_tokens`` does not exceed
+        the ``local_padded_tokens`` passed to the last ``update()`` (rows past
+        that are False, so e.g. after ``update(5, 8)``, ``local_valid_count(12)``
+        returns 9).
+      - Not for sequence-parallel shards: the mask covers the whole step, so
+        every TP rank would get rank 0's count.
+    """
+    state = require_prefix_padding_state("local_valid_count")
+    padding = state.get_local_padding_mask(num_tokens)
+    return (num_tokens - padding.sum(dtype=torch.int32)).reshape(1)
 
 
 def _retain_rank(state: TokenPaddingState, mask: torch.Tensor) -> torch.Tensor:

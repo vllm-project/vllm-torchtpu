@@ -183,22 +183,7 @@ class DSparkProposer(DFlashProposer):
                     vocab_size,
                 )
                 self.probabilistic = False
-            elif self._draft_replicated and not self._draft_tp_matches_target:
-                # Each TP rank of a replicated drafter keeps its own q, while
-                # the runner pins every rank's draft tokens to rank 0's, so
-                # the ranks would verify with different q and diverge.
-                # TODO: lift this by pinning the verified next_tokens to
-                # rank 0 (_tpu_pin_drafts_to_rank0), or by syncing draft_probs
-                # from rank 0.
-                logger.warning(
-                    "DSpark: probabilistic drafting needs a sharded drafter "
-                    "(draft_tensor_parallel_size=%s < tensor_parallel_size=%s); "
-                    "drafting greedily.",
-                    self.speculative_config.draft_tensor_parallel_size,
-                    self.vllm_config.parallel_config.tensor_parallel_size,
-                )
-                self.probabilistic = False
-            else:
+            elif not self._fallback_to_greedy_if_replicated("DSpark"):
                 logger.info("DSpark: probabilistic drafting enabled.")
         if self.speculative_config.enable_adaptive_verification:
             assert self.draft_model is not None
@@ -384,23 +369,12 @@ class DSparkProposer(DFlashProposer):
         """Per-row temperatures `[rows, 1]` (0 on padding rows: greedy) and
         uniform draws `[K, rows, vocab]`, K leading so each Markov step reads
         a contiguous `[rows, vocab]` slice."""
-        runner = self.runner
         K = self.speculative_config.num_speculative_tokens
         vocab_size = self.vllm_config.model_config.get_vocab_size()
-        temps_cpu = torch.zeros(rows, dtype=torch.float32)
-        if chunk is not None:
-            start, n = chunk.start_index, chunk.num_reqs
-            temps_cpu[:n] = runner.input_batch.temperature_cpu_tensor[
-                start : start + n
-            ].to(torch.float32)
-        temperatures = stage_h2d_upload(runner, temps_cpu.unsqueeze(1))
-        uniform = torch.rand(
-            (K, rows, vocab_size),
-            dtype=torch.float32,
-            device=runner.device,
-            generator=runner._get_sampling_generator(),
+        temperatures, uniform = super()._make_draft_sampling_inputs(
+            rows, chunk, (K, rows, vocab_size)
         )
-        return temperatures, uniform
+        return temperatures.unsqueeze(1), uniform
 
     def _record_draft_probs(
         self, chunk: DraftChunkInputs, draft_probs: torch.Tensor

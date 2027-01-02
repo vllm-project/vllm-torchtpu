@@ -21,7 +21,7 @@ elsewhere as the identical plain-torch algorithm in
 import torch
 from torch.tpu import pallas
 
-from vllm_torchtpu.kernels.router_topk import router_topk
+from vllm_torchtpu.kernels.router_topk import router_topk, router_topk_with_weights
 from vllm_torchtpu.layers.core.rowmax_topk import rowmax_topk
 
 
@@ -33,10 +33,20 @@ def _fake_router_topk(scores: torch.Tensor, topk: int):
     )
 
 
+def _fake_router_topk_with_weights(
+    choice: torch.Tensor, weights: torch.Tensor, topk: int
+):
+    return _fake_router_topk(choice, topk)
+
+
 # Registered at import, not lazily: this op is called from inside the MoE
 # forward, and Dynamo cannot trace a lock-guarded registration there.
 _op = pallas.jax_op("pallas::moe_router_topk", router_topk)
 _op.register_fake(_fake_router_topk)
+_op_with_weights = pallas.jax_op(
+    "pallas::moe_router_topk_with_weights", router_topk_with_weights
+)
+_op_with_weights.register_fake(_fake_router_topk_with_weights)
 
 
 def rowmax_select(scores: torch.Tensor, topk: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -48,3 +58,18 @@ def rowmax_select(scores: torch.Tensor, topk: int) -> tuple[torch.Tensor, torch.
             f"router top-k kernel expects [rows, experts], got {scores.shape}"
         )
     return _op(scores.float(), topk)
+
+
+def rowmax_select_with_weights(
+    choice: torch.Tensor, weights: torch.Tensor, topk: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Ids of the ``topk`` largest ``choice`` scores, with ``weights`` there."""
+    if choice.device.type != "tpu":
+        _, ids = rowmax_topk(choice, topk)
+        return weights.gather(-1, ids.long()), ids
+    if choice.dim() != 2 or choice.shape != weights.shape:
+        raise ValueError(
+            "router top-k kernel expects matching [rows, experts] inputs, "
+            f"got {choice.shape} and {weights.shape}"
+        )
+    return _op_with_weights(choice.float(), weights.float(), topk)

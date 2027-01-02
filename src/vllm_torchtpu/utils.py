@@ -14,6 +14,7 @@
 import contextlib
 import importlib
 import os
+import re
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from functools import wraps
@@ -185,6 +186,15 @@ def local_device_kind() -> str:
             "No local JAX devices in this process; can't read the device kind"
         )
     return str(devices[0].device_kind)
+
+
+def get_tpu_version() -> int:
+    """Returns the numeric version of the TPU, or -1 if not on TPU."""
+    kind = local_device_kind()
+    match = re.match(r"^TPU[^\d]*(\d+)", kind)
+    if match is None:
+        return -1
+    return int(match.group(1))
 
 
 def get_device_name(num_devices: int | None = None):
@@ -489,8 +499,9 @@ def record_fence_event() -> torch.Event:
     Callers enqueue the writes they need fenced (for example with
     `synchronize_tensors(..., wait=False)`) before recording.
     """
-    # pyrefly: ignore[missing-attribute]
-    event = torch.tpu.Event()
+    from torch.tpu import Event
+
+    event = Event()
     event.record()
     return event
 
