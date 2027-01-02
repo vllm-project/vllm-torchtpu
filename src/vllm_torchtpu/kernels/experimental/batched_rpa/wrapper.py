@@ -483,7 +483,8 @@ def calculate_block_sizes(
 
         # Step 2: Increase block sizes until the kernel is unable to fit into VMEM.
         max_seq_len = serve_cfgs.pages_per_seq * serve_cfgs.page_size
-        bkv_cap = 8192 if (unified_packed and fixed_bq_sz is not None) else 4096
+        unified_v7 = unified_packed and tpu_info.generation == 7
+        bkv_cap = 8192 if (unified_v7 and fixed_bq_sz is not None) else 4096
         while (
             calculate_vmem_usage(batch_size, bq_sz, bkv_sz) < capped_vmem_limit_bytes
             and bkv_sz <= max_seq_len
@@ -503,12 +504,13 @@ def calculate_block_sizes(
             if fixed_bq_sz is None:
                 bq_sz -= bq_stride
 
-        # For unified FP4, snap bkv_sz (and bq_sz in prefill) to a power of 2
-        # to avoid non-pow2 tail padding (e.g. 1280/2304/2816) and poor bq_c_sz
-        # divisors. In decode, prefer (batch_size // 2, 4096) over (batch_size,
-        # 2048) when 4096 fits, and for packed_k4v3 upgrade 4096 -> 8192 when
-        # its 20% smaller KV footprint fits within 85% of VMEM.
-        if unified_packed and bkv_sz >= bkv_stride:
+        # For unified FP4 on TPU v7x, snap bkv_sz (and bq_sz in prefill) to a
+        # power of 2 to avoid non-pow2 tail padding (e.g. 1280/2304/2816) and
+        # poor bq_c_sz divisors. In decode, prefer (batch_size // 2, 4096) over
+        # (batch_size, 2048) when 4096 fits, and for packed_k4v3 upgrade
+        # 4096 -> 8192 when its smaller KV footprint fits within the 80% VMEM
+        # budget.
+        if unified_v7 and bkv_sz >= bkv_stride:
             pow2_bkv = 1 << (bkv_sz.bit_length() - 1)
             if pow2_bkv >= bkv_stride and pow2_bkv % bkv_stride == 0:
                 bkv_sz = pow2_bkv
@@ -531,7 +533,7 @@ def calculate_block_sizes(
                     and max_seq_len >= 8192
                     and (max_bkv_sz is None or max_bkv_sz >= 8192)
                     and calculate_vmem_usage(batch_size, bq_sz, 8192)
-                    < vmem_limit_bytes * 0.85
+                    < capped_vmem_limit_bytes
                 ):
                     bkv_sz = 8192
 
@@ -904,6 +906,8 @@ def ragged_paged_attention(
                 vs,
                 kv_layout=kv_layout,
                 page_size=page_size,
+                packed_k4v3=packed_k4v3,
+                packed_k4v4=packed_k4v4,
             ),
             queries,
             keys,

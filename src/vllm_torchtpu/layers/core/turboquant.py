@@ -919,6 +919,7 @@ def dequant_mla_latent_ref(
 # GQA Batched RPA TurboQuant (bf16 Hadamard + per-token native float4_e2m1fn)
 # ======================================================================================
 
+MLA_TURBOQUANT_PRESETS = ("turboquant_4bit_nc",)
 GQA_TURBOQUANT_PRESETS = TURBOQUANT_KV_CACHE_DTYPES
 
 _FP4_MAX = 6.0

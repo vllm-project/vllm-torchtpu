@@ -298,7 +298,7 @@ def test_batched_rpa_turboquant_prefill_then_decode(
         packed_k4v3=packed_k4v3,
         packed_k4v4=not packed_k4v3,
     )
-    kv_cache = jnp.zeros(kv_cache_shape, dtype=jnp.uint8)
+    kv_cache = jnp.full(kv_cache_shape, 0xFF, dtype=jnp.uint8)
     page_indices = jnp.arange(total_pages, dtype=jnp.int32)
 
     def _run_step(q_arr, k_arr, v_arr, cache, kv_lens, cu_q_lens, dist):
@@ -417,7 +417,7 @@ def test_pallas_rpa_kernel_batched_turboquant_wiring(preset: str) -> None:
     kv_shape = attn_adapter.PallasBatchedRPAAttentionBackend.get_kv_cache_shape(
         total_pages, page_size, num_kv_heads, head_dim, preset
     )
-    kv_cache = jnp.zeros(kv_shape, dtype=jnp.uint8)
+    kv_cache = jnp.full(kv_shape, 0xFF, dtype=jnp.uint8)
     mesh = Mesh(np.asarray(jax.devices()[:1]).reshape(1, 1), ("data", "model"))
     _, out = attn_adapter._pallas_rpa_kernel_batched(
         kv_cache,

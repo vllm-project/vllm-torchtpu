@@ -995,19 +995,28 @@ class PallasBatchedRPAAttentionBackend(PallasAttentionBackend):
             return PallasAttentionBackend.get_kv_cache_shape(
                 num_blocks, block_size, num_kv_heads, head_size, cache_dtype_str
             )
+        if isinstance(cache_dtype_str, str) and is_turboquant_kv_cache_dtype(
+            cache_dtype_str
+        ):
+            return _per_token_fp4_kv_cache_shape(
+                num_blocks,
+                block_size,
+                num_kv_heads,
+                head_size,
+                preset=cache_dtype_str.lower().strip(),
+            )
         vllm_cfg = get_current_vllm_config_or_none()
-        if is_turboquant_kv_cache_dtype(cache_dtype_str) or (
+        if (
             cache_dtype_str is torch.uint8
             and vllm_cfg is not None
             and is_turboquant_kv_cache_dtype(vllm_cfg.cache_config.cache_dtype)
         ):
-            preset = (
-                cache_dtype_str.lower().strip()
-                if isinstance(cache_dtype_str, str)
-                else vllm_cfg.cache_config.cache_dtype.lower().strip()
-            )
             return _per_token_fp4_kv_cache_shape(
-                num_blocks, block_size, num_kv_heads, head_size, preset=preset
+                num_blocks,
+                block_size,
+                num_kv_heads,
+                head_size,
+                preset=vllm_cfg.cache_config.cache_dtype.lower().strip(),
             )
         kv_layout = KV_LAYOUT_BY_VLLM_LAYOUT[
             get_current_vllm_config().cache_config.get_resolved_kv_cache_layout()
