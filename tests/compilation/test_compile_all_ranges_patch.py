@@ -387,7 +387,9 @@ def _compile_deferred(
                     _tpu_serves=None if routed is None else routed[trace_idx][0],
                     vllm_backend=SimpleNamespace(
                         compiler_manager=SimpleNamespace(
-                            compile=compile, disable_cache=disable_cache
+                            compile=compile,
+                            disable_cache=disable_cache,
+                            cache_file_path=None,
                         ),
                         inductor_config={},
                         is_encoder=False,
@@ -757,6 +759,7 @@ def test_peer_replay_claims_real_compilers_two_ranks_and_deferred_subgraphs(
                     compile=cm_compile,
                     disable_cache=False,
                     compiler=adaptor,
+                    cache_file_path=None,
                 ),
                 inductor_config={},
                 is_encoder=False,
@@ -1165,3 +1168,76 @@ def test_agree_all_ranks_returns_the_min_over_the_ranks(monkeypatch, peer_vote):
     assert tpu_compiler.agree_all_ranks(True) is bool(peer_vote)
     assert tpu_compiler.agree_all_ranks(False) is False
     assert ops == [dist.ReduceOp.MIN, dist.ReduceOp.MIN]
+
+
+def test_deferred_skip_uses_backend_metadata_for_slotted_range_entries(
+    compile_all_ranges, monkeypatch
+):
+    """defer() + compile_deferred store skip mode/tag on backend, not RangeEntry."""
+    _host(monkeypatch, 1)
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setenv("TPU_PRECOMPILE_PEER_REPLAY", "0")
+    monkeypatch.setattr(
+        shape_variants, "_placeholder_runnable", lambda _g, _i: lambda _s: lambda *a: 0
+    )
+
+    class _SlottedEntry:
+        __slots__ = ("compile_range", "compiled", "runnable")
+
+        def __init__(self, compile_range: Range) -> None:
+            self.compile_range = compile_range
+            self.compiled = False
+            self.runnable = None
+
+    compiled_sizes: list[int] = []
+
+    def compile_fn(graph, args, *rest, compile_range, **kwargs):
+        compiled_sizes.append(compile_range.start)
+        return lambda *a: ("compiled", compile_range.start)
+
+    r16, r64 = Range(16, 16), Range(64, 64)
+    e16, e64 = _SlottedEntry(r16), _SlottedEntry(r64)
+    backend = SimpleNamespace(
+        graph=_GRAPH,
+        sym_shape_indices=[],
+        vllm_config=None,
+        range_entries={r16: e16, r64: e64},
+        vllm_backend=SimpleNamespace(
+            compiler_manager=SimpleNamespace(
+                compile=compile_fn,
+                disable_cache=False,
+                cache_file_path=None,
+            ),
+            inductor_config={},
+            is_encoder=False,
+        ),
+        compilation_config=None,
+        piecewise_compile_index=0,
+        total_piecewise_compiles=1,
+        _log_compile_start=lambda compile_range: None,
+    )
+
+    with shape_variants.warmup(
+        allowed_sizes=frozenset({16}), cache_tag="decode_only"
+    ) as session:
+        with shape_variants.trace_only() as deferred:
+            shape_variants.defer(backend)
+            assert session.refused == set()
+            assert backend._tpu_deferred == {r16: "compile", r64: "skip"}
+            assert backend._tpu_skip_tag == "decode_only"
+            assert e64.compiled is True
+        deferred.compile()
+
+    assert compiled_sizes == [16]
+    assert not hasattr(backend, "_tpu_deferred")
+    assert not hasattr(backend, "_tpu_skip_tag")
+    assert e16.compiled is True
+    assert e16.runnable is not None
+    assert e16.runnable() == ("compiled", 16)
+    assert e64.compiled is True
+    assert e64.runnable is not None
+    with pytest.raises(
+        shape_variants.ShapeSpecializationError,
+        match="skipped by variant 'decode_only'",
+    ):
+        e64.runnable()

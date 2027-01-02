@@ -29,10 +29,13 @@ to build only the buckets its guards accept, and a bucket it refuses is compiled
 by a later trace and handed back through :class:`BucketExecutables`. The graph
 that stays live therefore ends up with one executable per bucket.
 
-Nothing here runs at serving time: dispatch stays vLLM's own
-(``PiecewiseBackend.__call__`` picks ``range_entries[Range(n, n)].runnable``),
-and each bucket is still compiled exactly once, so the number of TPU programs --
-each holding an HBM program region for the life of the process -- is unchanged.
+Standard shape specialization does no serving-time dispatch: vLLM's own
+``PiecewiseBackend.__call__`` picks ``range_entries[Range(n, n)].runnable``,
+and each bucket is compiled once. When the opt-in decode-only overlay
+(``TPU_RPA_DECODE_ONLY_GRAPH=1``) is attached to decode-sized buckets,
+:func:`decode_only_runnable` checks at serving dispatch whether the active
+wrapper context requests the decode-only executable for that bucket, adding
+one TPU program region per covered decode bucket.
 Only the Dynamo traces multiply, by one per structurally distinct group.
 
 The partition follows from the guards alone, so every DP/TP rank derives the
@@ -47,9 +50,10 @@ from __future__ import annotations
 import contextlib
 import operator
 import time
+import weakref
 from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import sympy
 import torch
@@ -57,6 +61,9 @@ import torch.fx as fx
 
 from vllm_torchtpu.compilation import bucket_filter
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
+    is_rpa_decode_only_active,
+)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -69,7 +76,7 @@ class ShapeSpecializationError(RuntimeError):
 
 
 class _UncompiledRunnable:
-    """Placeholder for a bucket refused by a trace; never executed."""
+    """Placeholder for a bucket refused or skipped by a trace; never executed."""
 
     def __init__(self, message: str) -> None:
         self._message = message
@@ -386,6 +393,121 @@ def graph_signature(graph: fx.GraphModule) -> tuple:
 # ---------------------------------------------------------------------------
 
 
+class VariantRunnable(NamedTuple):
+    """Compiled bucket runnable and the FX input metadata needed to adapt it."""
+
+    runnable: Callable[..., Any]
+    signature: tuple
+    sources: tuple
+    exprs: tuple
+    inputs: tuple
+
+    @classmethod
+    def from_graph(
+        cls, graph: fx.GraphModule, runnable: Callable[..., Any]
+    ) -> VariantRunnable:
+        return cls(
+            runnable=runnable,
+            signature=_signature(graph),
+            sources=_symint_sources(graph),
+            exprs=_symint_exprs(graph),
+            inputs=_inputs(graph),
+        )
+
+
+def _signature_diff(
+    old_sig: tuple, old_sources: tuple, new_sig: tuple, new_sources: tuple
+) -> str:
+    if old_sig == new_sig:
+        return f"{old_sig} vs {new_sig}, sources {old_sources} vs {new_sources}"
+    return f"{old_sig} vs {new_sig}"
+
+
+def _adapt_runnable(
+    entry: VariantRunnable,
+    graph: fx.GraphModule,
+    *,
+    size: int | None,
+    key: str,
+    target_label: str,
+) -> tuple[Callable[..., Any] | None, tuple, tuple]:
+    """Adapt ``entry.runnable`` to ``graph``'s placeholders, or return ``None``.
+
+    Returns ``(adapted_or_none, new_signature, new_sources)`` so callers can
+    format mismatch diagnostics without recomputing graph metadata.
+    """
+    runnable, signature, sources, exprs, inputs = entry
+    new_signature = _signature(graph)
+    new_sources = _symint_sources(graph)
+    if signature == new_signature and sources == new_sources:
+        return runnable, new_signature, new_sources
+    perm = symint_permutation((signature, sources), (new_signature, new_sources))
+    if perm is not None:
+        moved = [
+            (o, n, sources[o]) if sources[o] is not None else (o, n)
+            for o, n in enumerate(perm)
+            if o != n
+        ]
+        logger.info(
+            "[shape-variants] %s adopted by %s with SymInt placeholders "
+            "permuted (old index <- new index[, source]): %s",
+            key,
+            target_label,
+            moved,
+        )
+
+        resolved_perm = perm
+
+        def adopted(*args: Any, **kwargs: Any) -> Any:
+            return runnable(*[args[n] for n in resolved_perm], **kwargs)
+
+        return adopted, new_signature, new_sources
+    if size is not None:
+        plan = _symint_bucket_plan(
+            (signature, sources),
+            (new_signature, new_sources),
+            size,
+            old_exprs=exprs,
+        )
+        if plan is not None:
+            logger.info(
+                "[shape-variants] %s adopted by %s with %d->%d SymInt "
+                "placeholders bound for bucket %d",
+                key,
+                target_label,
+                sum(1 for v in signature if v == "SymInt"),
+                sum(1 for v in new_signature if v == "SymInt"),
+                size,
+            )
+
+            bound_plan = plan
+
+            def adapted(*args: Any, **kwargs: Any) -> Any:
+                return runnable(
+                    *[args[v] if is_arg else v for is_arg, v in bound_plan],
+                    **kwargs,
+                )
+
+            return adapted, new_signature, new_sources
+    # A variant that uses more of the model (a sequence-parallel bucket's
+    # weight replicas) lifts more inputs: pick the handed graph's by name.
+    # Lists of one length that the checks above refused differ for real.
+    picks = (
+        _pick_inputs(inputs, _inputs(graph))
+        if len(new_signature) > len(signature)
+        else None
+    )
+    if picks is not None:
+        if not picks:
+            return (lambda *_args: runnable()), new_signature, new_sources
+        if len(picks) == 1:
+            (index,) = picks
+            return (lambda *args: runnable(args[index])), new_signature, new_sources
+        pick = operator.itemgetter(*picks)
+        return (lambda *args: runnable(*pick(args))), new_signature, new_sources
+    return None, new_signature, new_sources
+
+
 class BucketExecutables:
     """What earlier traces of the model being warmed up already compiled.
 
@@ -398,13 +520,18 @@ class BucketExecutables:
     executable, and so one HBM program region, per bucket.
     """
 
-    def __init__(self) -> None:
-        self._runnables: dict[
-            tuple[str | None, str],
-            tuple[Callable[..., Any], tuple, tuple, tuple, tuple],
-        ] = {}
+    def __init__(
+        self,
+        *,
+        allowed_sizes: frozenset[int] | None = None,
+        cache_tag: str | None = None,
+    ) -> None:
+        self._runnables: dict[tuple[str | None, str], VariantRunnable] = {}
         self.refused: set[int] = set()
         self.traces = 0
+        self.allowed_sizes = allowed_sizes
+        self.cache_tag = cache_tag
+        self.backends: list[tuple[int, object, Any]] = []
 
     def get(
         self,
@@ -416,77 +543,17 @@ class BucketExecutables:
         found = self._runnables.get((cache_dir, key))
         if found is None:
             return None
-        runnable, signature, sources, exprs, inputs = found
-        new_signature = _signature(graph)
-        new_sources = _symint_sources(graph)
-        if signature == new_signature and sources == new_sources:
-            return runnable
-        perm = symint_permutation((signature, sources), (new_signature, new_sources))
-        if perm is not None:
-            moved = [
-                (o, n, sources[o]) if sources[o] is not None else (o, n)
-                for o, n in enumerate(perm)
-                if o != n
-            ]
-            logger.info(
-                "[shape-variants] %s adopted by trace %d with SymInt placeholders "
-                "permuted (old index <- new index[, source]): %s",
-                key,
-                self.traces,
-                moved,
-            )
-
-            resolved_perm = perm
-
-            def adopted(*args: Any, **kwargs: Any) -> Any:
-                return runnable(*[args[n] for n in resolved_perm], **kwargs)
-
-            return adopted
-        if size is not None:
-            plan = _symint_bucket_plan(
-                (signature, sources),
-                (new_signature, new_sources),
-                size,
-                old_exprs=exprs,
-            )
-            if plan is not None:
-                logger.info(
-                    "[shape-variants] %s adopted by trace %d with %d->%d SymInt "
-                    "placeholders bound for bucket %d",
-                    key,
-                    self.traces,
-                    sum(1 for v in signature if v == "SymInt"),
-                    sum(1 for v in new_signature if v == "SymInt"),
-                    size,
-                )
-
-                bound_plan = plan
-
-                def adapted(*args: Any, **kwargs: Any) -> Any:
-                    return runnable(
-                        *[args[v] if is_arg else v for is_arg, v in bound_plan],
-                        **kwargs,
-                    )
-
-                return adapted
-        # A variant that uses more of the model (a sequence-parallel bucket's
-        # weight replicas) lifts more inputs: pick the handed graph's by name.
-        # Lists of one length that the checks above refused differ for real.
-        picks = (
-            _pick_inputs(inputs, _inputs(graph))
-            if len(new_signature) > len(signature)
-            else None
+        adapted, new_signature, new_sources = _adapt_runnable(
+            found,
+            graph,
+            size=size,
+            key=key,
+            target_label=f"trace {self.traces}",
         )
-        if picks is not None:
-            if len(picks) == 1:
-                (index,) = picks
-                return lambda *args: runnable(args[index])
-            pick = operator.itemgetter(*picks)
-            return lambda *args: runnable(*pick(args))
-        diff = (
-            f"{signature} vs {new_signature}, sources {sources} vs {new_sources}"
-            if signature == new_signature
-            else f"{signature} vs {new_signature}"
+        if adapted is not None:
+            return adapted
+        diff = _signature_diff(
+            found.signature, found.sources, new_signature, new_sources
         )
         raise ShapeSpecializationError(
             f"{key} was compiled by another trace of this model whose "
@@ -507,13 +574,7 @@ class BucketExecutables:
         graph: fx.GraphModule,
         runnable: Callable[..., Any],
     ) -> None:
-        self._runnables[(cache_dir, key)] = (
-            runnable,
-            _signature(graph),
-            _symint_sources(graph),
-            _symint_exprs(graph),
-            _inputs(graph),
-        )
+        self._runnables[(cache_dir, key)] = VariantRunnable.from_graph(graph, runnable)
 
     def needs_retrace(self, size: int) -> bool:
         """Whether a graph refused this bucket and no trace has built it yet.
@@ -532,11 +593,15 @@ _session: BucketExecutables | None = None
 
 
 @contextlib.contextmanager
-def warmup() -> Iterator[BucketExecutables]:
+def warmup(
+    *,
+    allowed_sizes: frozenset[int] | None = None,
+    cache_tag: str | None = None,
+) -> Iterator[BucketExecutables]:
     """Scope in which traces of one model may hand buckets to one another."""
     global _session
     assert _session is None, "nested shape-specialization warmups"
-    _session = BucketExecutables()
+    _session = BucketExecutables(allowed_sizes=allowed_sizes, cache_tag=cache_tag)
     try:
         yield _session
     finally:
@@ -546,6 +611,130 @@ def warmup() -> Iterator[BucketExecutables]:
 def in_warmup() -> bool:
     """Whether execution is currently inside a :func:`warmup` scope."""
     return _session is not None
+
+
+def skipped_runnable(key: str, size: int | None, tag: str | None) -> Callable[..., Any]:
+    """Placeholder for a bucket excluded by a variant's allowed_sizes."""
+    return _UncompiledRunnable(f"{key} (bucket {size}) was skipped by variant {tag!r}")
+
+
+def register_backend(backend: Any) -> None:
+    """Record a PiecewiseBackend instantiated during an active warmup session."""
+    if _session is not None:
+        _session.backends.append((_session.traces, bucket_filter.current(), backend))
+
+
+def collect_variant_runnables(
+    session: BucketExecutables,
+    *,
+    prefix_suffix: str = "",
+) -> dict[tuple[str, int, int], VariantRunnable]:
+    """Collect compiled `(base_prefix, subgraph_idx, size)` variant entries."""
+    collected: dict[tuple[str, int, int], VariantRunnable] = {}
+    for _, _, backend in session.backends:
+        assert backend.graph is not None, (
+            "collect_variant_runnables requires an FX graph (mega-AOT is unsupported)"
+        )
+        prefix = backend.vllm_backend.prefix
+        base_prefix = prefix.removesuffix(prefix_suffix) if prefix_suffix else prefix
+        sig = _signature(backend.graph)
+        sources = _symint_sources(backend.graph)
+        exprs = _symint_exprs(backend.graph)
+        inputs = _inputs(backend.graph)
+        for entry in backend.range_entries.values():
+            if not entry.compiled or not entry.compile_range.is_single_size():
+                continue
+            runnable = entry.runnable
+            if runnable is None or isinstance(runnable, _UncompiledRunnable):
+                continue
+            size = entry.compile_range.start
+            if session.allowed_sizes is not None and size not in session.allowed_sizes:
+                continue
+            collected[(base_prefix, backend.piecewise_compile_index, size)] = (
+                VariantRunnable(runnable, sig, sources, exprs, inputs)
+            )
+    return collected
+
+
+def attach_decode_only_runnables(
+    session: BucketExecutables,
+    decode_runnables: dict[tuple[str, int, int], VariantRunnable],
+) -> int:
+    """Attach decode-only runnables onto live PiecewiseBackends with input checks."""
+    # Track the latest trace per routed compiled module (bucket_filter.current();
+    # None when unrouted) so a partial retrace keeps other modules' live
+    # backends eligible, matching compile_deferred.
+    live_trace: dict[object, int] = {}
+    for trace_idx, module, _backend in session.backends:
+        live_trace[module] = max(live_trace.get(module, -1), trace_idx)
+
+    attached = 0
+    for trace_idx, module, backend in session.backends:
+        if trace_idx != live_trace[module]:
+            continue
+        assert backend.graph is not None, (
+            "attach_decode_only_runnables requires an FX graph "
+            "(mega-AOT is unsupported)"
+        )
+        prefix = backend.vllm_backend.prefix
+        per_size: dict[int, Callable[..., Any]] = {}
+        for entry in backend.range_entries.values():
+            if not entry.compile_range.is_single_size():
+                continue
+            size = entry.compile_range.start
+            found = decode_runnables.get(
+                (prefix, backend.piecewise_compile_index, size)
+            )
+            if found is None:
+                continue
+            adapted, live_sig, live_sources = _adapt_runnable(
+                found,
+                backend.graph,
+                size=size,
+                key=(
+                    f"decode-only subgraph {backend.piecewise_compile_index} "
+                    f"bucket {size}"
+                ),
+                target_label=f"live trace {trace_idx}",
+            )
+            if adapted is None:
+                diff = _signature_diff(
+                    found.signature, found.sources, live_sig, live_sources
+                )
+                raise ShapeSpecializationError(
+                    f"decode-only graph for subgraph {backend.piecewise_compile_index} "
+                    f"bucket {size} has mismatched inputs ({diff})"
+                )
+            per_size[size] = adapted
+            attached += 1
+        if per_size:
+            _decode_only_runnables[backend] = per_size
+    if attached != len(decode_runnables):
+        raise ShapeSpecializationError(
+            f"attached {attached} decode-only entries out of "
+            f"{len(decode_runnables)} compiled"
+        )
+    return attached
+
+
+_decode_only_runnables: weakref.WeakKeyDictionary[
+    Any, dict[int, Callable[..., Any]]
+] = weakref.WeakKeyDictionary()
+_base_compile_prefixes: weakref.WeakKeyDictionary[Any, str] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def decode_only_runnable(
+    backend: Any, runtime_shape: int | None
+) -> Callable[..., Any] | None:
+    """Return `backend`'s decode-only runnable for `runtime_shape` when active."""
+    if runtime_shape is None or not _decode_only_runnables:
+        return None
+    decode_runnables = _decode_only_runnables.get(backend)
+    if decode_runnables is None or not is_rpa_decode_only_active():
+        return None
+    return decode_runnables.get(runtime_shape)
 
 
 def runnable_for(
@@ -560,6 +749,14 @@ def runnable_for(
     Refusing here leaves the bucket to the trace that owns it, which is the
     only one that can rebuild a wrapper matching the executable.
     """
+    if (
+        _session is not None
+        and _session.allowed_sizes is not None
+        and size is not None
+        and size not in _session.allowed_sizes
+    ):
+        return skipped_runnable(key, size, _session.cache_tag)
+
     ready = _session.get(cache_dir, key, graph, size=size) if _session else None
     if ready is not None:
         logger.info("[shape-variants] %s handed over by an earlier trace", key)
@@ -607,7 +804,11 @@ def aot_cache_tag() -> str | None:
     warm start. None outside a warmup, which keeps the key of every other
     compiled module exactly as it was.
     """
-    return f"trace{_session.traces}" if _session is not None else None
+    if _session is None:
+        return None
+    if _session.cache_tag:
+        return f"{_session.cache_tag}_trace{_session.traces}"
+    return f"trace{_session.traces}"
 
 
 def can_branch_on_token_count() -> bool:
@@ -621,7 +822,11 @@ def can_branch_on_token_count() -> bool:
 
 
 def retrace(
-    model: torch.nn.Module, vllm_config: VllmConfig, size: int | None = None
+    model: torch.nn.Module,
+    vllm_config: VllmConfig,
+    size: int | None = None,
+    *,
+    prefix_suffix: str = "",
 ) -> None:
     """Give the model's compiled modules a fresh, untraced torch.compile wrapper.
 
@@ -641,6 +846,7 @@ def retrace(
     retraces one without dropping the other's graph, which the ladder may
     already be past.
     """
+    from vllm.compilation import backends as vllm_backends
     from vllm.compilation.wrapper import (
         TorchCompileWithNoGuardsWrapper,
         reset_compile_wrapper,
@@ -689,6 +895,19 @@ def retrace(
 
     for wrapper in wrappers:
         wrapper.cleanup()  # drop its bytecode hook before replacing it
+        if prefix_suffix or wrapper in _base_compile_prefixes:
+            wrapper_any = cast(Any, wrapper)
+            # Match VllmBackend.__init__ (`self.prefix = prefix or model_tag`):
+            # when `_compile_prefix` is empty, suffixing `""` directly would
+            # yield `"_decode_only"` while restoring `""` yields `model_tag`,
+            # breaking prefix matching between variant and base passes.
+            base_prefix = _base_compile_prefixes.setdefault(
+                wrapper,
+                cast(str, wrapper_any._compile_prefix) or vllm_backends.model_tag,
+            )
+            wrapper_any._compile_prefix = (
+                f"{base_prefix}{prefix_suffix}" if prefix_suffix else base_prefix
+            )
 
     # reset_compile_wrapper blanks the cache dirs, which the next backend call
     # recomputes from the files Dynamo inlined -- a trace that inlines a
@@ -787,6 +1006,15 @@ def defer(backend: Any) -> None:
         size = (
             entry.compile_range.start if entry.compile_range.is_single_size() else None
         )
+        if (
+            _session.allowed_sizes is not None
+            and size is not None
+            and size not in _session.allowed_sizes
+        ):
+            deferred_modes[entry.compile_range] = "skip"
+            entry.runnable = placeholder(size)
+            entry.compiled = True
+            continue
         subgraph_bucket = (
             (backend.piecewise_compile_index, size) if size is not None else None
         )
@@ -803,6 +1031,7 @@ def defer(backend: Any) -> None:
         entry.runnable = placeholder(size)
         entry.compiled = True
     backend._tpu_deferred = deferred_modes
+    backend._tpu_skip_tag = _session.cache_tag
     backend._tpu_trace = _session.traces
     # Which compiled module this trace belongs to, when the model routes
     # buckets to several (compilation/bucket_filter); None otherwise.
@@ -824,6 +1053,9 @@ def warmup_pass(
     run_bucket: Callable[[int], Any],
     *,
     trace_first: bool = False,
+    allowed_sizes: frozenset[int] | None = None,
+    cache_tag: str | None = None,
+    prefix_suffix: str = "",
 ) -> BucketExecutables:
     """Run one warmup pass over ``token_paddings`` and return its session.
 
@@ -834,12 +1066,21 @@ def warmup_pass(
     is captured, compiled together, and then ``run_bucket`` runs a second pass
     over ``token_paddings`` against the compiled executables.
     """
-    with warmup() as buckets:
+    with warmup(allowed_sizes=allowed_sizes, cache_tag=cache_tag) as buckets:
         with trace_only() if trace_first else contextlib.nullcontext() as deferred:
             for num_tokens in token_paddings:
-                logger.info("  -- num_tokens: %d", num_tokens)
+                logger.info(
+                    "  -- num_tokens: %d%s",
+                    num_tokens,
+                    f" ({cache_tag})" if cache_tag else "",
+                )
                 if buckets.needs_retrace(num_tokens):
-                    retrace(model, vllm_config, num_tokens)
+                    retrace(
+                        model,
+                        vllm_config,
+                        num_tokens,
+                        prefix_suffix=prefix_suffix,
+                    )
                 run_bucket(num_tokens)
             if buckets.refused:
                 # A refusal that no trace picked up leaves an
