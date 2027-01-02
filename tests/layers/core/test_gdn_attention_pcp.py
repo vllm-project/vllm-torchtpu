@@ -32,6 +32,7 @@ from tests.kernels.gdn.v3.gdn_pool_state_utils import (
     recurrent_granules,
     write_states,
 )
+from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.kernels.experimental.gdn_pcp_fused import pcp_wrapper
 from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.pcp_layout import (
     build_pcp_rank_major_token_order as _build_pcp_rank_major_token_order,
@@ -548,14 +549,21 @@ def test_pooled_pcp_prefill_projection_rejects_unvalidated_tpu_chip(monkeypatch,
 
 
 @pytest.mark.parametrize(
-    ("projection_tokens", "step"),
+    ("projection_tokens", "weight_slots", "suffix"),
     # 256 rows per rank in 16-row communication chunks: a set step is its
-    # largest common divisor with the rank's rows (48 -> 16).
-    [(None, None), ("32", 32), ("48", 16)],
+    # largest common divisor with the rank's rows (48 -> 16). A rank's QKV
+    # (768 rows) and Z (512 rows) output blocks share 256-row weight pieces.
+    [
+        (None, None, ""),
+        ("32", None, "_pb32"),
+        ("48", None, "_pb16"),
+        (None, "3", "_wr3x256"),
+        ("32", "2", "_pb32_wr2x256"),
+    ],
 )
 @pytest.mark.parametrize("token_major_output", [False, True])
 def test_pooled_pcp_prefill_projection_lowers_the_output_layout(
-    monkeypatch, token_major_output, projection_tokens, step
+    monkeypatch, token_major_output, projection_tokens, weight_slots, suffix
 ):
     """On CPU, trace and lower the Qwen3.8 PCP8 fused op for a TPU 7x mesh.
 
@@ -563,11 +571,18 @@ def test_pooled_pcp_prefill_projection_lowers_the_output_layout(
     token_major_output, whose kernel (name suffix `_ztm`) writes z token-major.
     With TPU_GDN_PCP_PROJECTION_TOKENS set, the kernel (suffix `_pb<rows>`)
     projects that many rank rows per step, staging them one chunk at a time.
+    With TPU_GDN_PCP_PROJECTION_WEIGHT_SLOTS set, the layer hands it to the
+    kernel (suffix `_wr<slots>x<rows>`), which streams the QKVZ weight
+    through that many ring slots of <rows>-row pieces.
     """
-    if projection_tokens is None:
-        monkeypatch.delenv("TPU_GDN_PCP_PROJECTION_TOKENS", raising=False)
-    else:
-        monkeypatch.setenv("TPU_GDN_PCP_PROJECTION_TOKENS", projection_tokens)
+    for name, value in (
+        ("TPU_GDN_PCP_PROJECTION_TOKENS", projection_tokens),
+        ("TPU_GDN_PCP_PROJECTION_WEIGHT_SLOTS", weight_slots),
+    ):
+        monkeypatch.delenv(name, raising=False)
+        assert tpu_envs.environment_variables[name]() == 0
+        if value is not None:
+            monkeypatch.setenv(name, value)
     monkeypatch.setattr(
         "vllm_torchtpu.layers.core.gdn_attention.pltpu.get_tpu_info",
         lambda: pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1),
@@ -625,7 +640,7 @@ def test_pooled_pcp_prefill_projection_lowers_the_output_layout(
     assert output.shape == z.shape == expected
     assert output.dtype == z.dtype == jnp.bfloat16
     kernel = "fused_pcp_qkvz_projection_gdn_per_seq_compact_qkv_c16_p8_pooled"
-    suffix = ("_ztm" if token_major_output else "") + (f"_pb{step}" if step else "")
+    suffix = ("_ztm" if token_major_output else "") + suffix
     assert set(re.findall(kernel + r"\w*", text)) == {kernel + suffix}
 
 
@@ -1901,6 +1916,35 @@ def test_pooled_pcp_prefill_fused_projection_writes_prefill_checkpoint(
         assert (vector.dtype, vector.shape) == (loop.dtype, loop.shape)
         np.testing.assert_array_equal(
             np.asarray(vector).view(np.uint8), np.asarray(loop).view(np.uint8)
+        )
+
+    # So does streaming the projection weight through two ring slots of
+    # 128-row pieces: every block has more pieces than slots, so later pieces
+    # refill slots the earlier pieces' matmuls have read.
+    monkeypatch.setattr(
+        pcp_wrapper,
+        "_PROJECTION_WEIGHT_PIECE_BYTES",
+        128 * hidden_size * qkvz_weight.dtype.itemsize,
+    )
+    monkeypatch.setenv("TPU_GDN_PCP_PROJECTION_WEIGHT_SLOTS", "2")
+    names = []
+    pallas_call = pl.pallas_call
+
+    def recording_pallas_call(*args, **kwargs):
+        names.append(kwargs.get("name", ""))
+        return pallas_call(*args, **kwargs)
+
+    monkeypatch.setattr(pl, "pallas_call", recording_pallas_call)
+    # Trace the ring here, not from another case's jit cache entry (the piece
+    # size is not a jit argument), and check that its kernel ran rather than
+    # the one-buffer program compared with itself.
+    pcp_wrapper.fused_qkvz_projection_pcp_gdn.clear_cache()
+    ring_outputs = run_pcp(vectorized_metadata=True)
+    assert any(name.endswith("_wr2x128") for name in names), names
+    for ring, loop in zip(ring_outputs, (new_pool, pcp_output, pcp_z), strict=True):
+        assert (ring.dtype, ring.shape) == (loop.dtype, loop.shape)
+        np.testing.assert_array_equal(
+            np.asarray(ring).view(np.uint8), np.asarray(loop).view(np.uint8)
         )
 
 

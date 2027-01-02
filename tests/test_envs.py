@@ -197,6 +197,27 @@ def test_startup_rejects_routing_moe_with_fused_ep(
 
 @patch("vllm_torchtpu.patch_registry.apply")
 @patch("vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env")
+@pytest.mark.parametrize("value", [None, "0", "1", "2", "3"])
+def test_startup_rejects_a_one_slot_gdn_projection_weight_ring(
+    mock_prepare_env, mock_apply_patches, monkeypatch, vllm_config, value
+):
+    """0 keeps one block-wide weight buffer and a ring takes two slots or more:
+    1 fails at startup, not at the first prefill trace of a GDN layer."""
+    monkeypatch.delenv(REMOVED, raising=False)
+    monkeypatch.delenv("TPU_MOE_TOPK_WEIGHTS_FLOAT32", raising=False)
+    monkeypatch.delenv("TPU_GDN_PCP_PROJECTION_WEIGHT_SLOTS", raising=False)
+    if value is not None:
+        monkeypatch.setenv("TPU_GDN_PCP_PROJECTION_WEIGHT_SLOTS", value)
+
+    if value == "1":
+        with pytest.raises(ValueError, match="TPU_GDN_PCP_PROJECTION_WEIGHT_SLOTS=1"):
+            TpuPlatform.check_and_update_config(vllm_config)
+    else:
+        TpuPlatform.check_and_update_config(vllm_config)
+
+
+@patch("vllm_torchtpu.patch_registry.apply")
+@patch("vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env")
 @pytest.mark.parametrize("weight_transfer", [False, True])
 @pytest.mark.parametrize("hidden_major", [False, True])
 def test_startup_rejects_hidden_major_lm_head_with_weight_transfer(

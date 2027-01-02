@@ -1271,6 +1271,13 @@ class TpuPlatform(Platform):
                 "TPU_USE_ROUTING_MOE is exclusive with USE_MOE_FUSED_EP_KERNEL "
                 "and MOE_FUSED_EP_KERNEL_IMPL. Set only one of them."
             )
+        # The pooled PCP GDN kernel reads the weight ring's slot count at its
+        # first prefill trace; a count it refuses fails here instead.
+        if envs.TPU_GDN_PCP_PROJECTION_WEIGHT_SLOTS == 1:
+            raise ValueError(
+                "TPU_GDN_PCP_PROJECTION_WEIGHT_SLOTS=1 is not a weight ring: set 0 "
+                "(one block-wide weight buffer, the default) or 2 or more slots."
+            )
         if (
             additional_config_flags.additional_config_bool(
                 vllm_config, additional_config_flags.LM_HEAD_HIDDEN_MAJOR_KEY

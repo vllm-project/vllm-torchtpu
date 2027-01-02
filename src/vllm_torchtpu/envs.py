@@ -110,6 +110,7 @@ if TYPE_CHECKING:
     TPU_GDN_PREFILL_CHECKPOINT: bool = True
     TPU_GDN_VECTOR_METADATA: bool = False
     TPU_GDN_PCP_PROJECTION_TOKENS: int = 0
+    TPU_GDN_PCP_PROJECTION_WEIGHT_SLOTS: int = 0
     TPU_PCP_ATTN_CAUSAL_KV_GROUPS: str = "1"
     TPU_PCP_ATTN_CAUSAL_FAST_BLOCKS: bool = False
     TPU_PCP_ATTN_DENSE_STATE: bool = False
@@ -579,6 +580,25 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # output element is the same K reduction.
     "TPU_GDN_PCP_PROJECTION_TOKENS": env_nonnegative_int(
         "TPU_GDN_PCP_PROJECTION_TOKENS", 0
+    ),
+    # Pooled PCP GDN prefill (gdn_pcp_fused): VMEM slots the in-kernel QKVZ
+    # projection streams its weight through. 0 (the default) keeps one buffer
+    # as wide as the widest output block (2560 FP8 rows x hidden for Qwen3.8
+    # at PCP8, 20 MiB), filled whole before the block's matmul starts. Two or
+    # more cut each block into pieces of the largest multiple of 128 rows that
+    # divides the QKV and Z block widths within 4 MiB (512 rows there) and
+    # cycle them through that many slots: all but one piece are fetched while
+    # the GDN tile computes, the rest under the block's matmuls, and each
+    # piece's matmul waits only for its own DMA. Three slots take 12 MiB,
+    # which also leaves room for TPU_GDN_PCP_PROJECTION_TOKENS=512. Same
+    # values: each output element is the same K reduction. BF16 weights and
+    # FP8 weights with per-tensor or per-channel scales only: K-blocked FP8
+    # scales keep the one buffer (logged once). Measured, not derived: with
+    # 512-row pieces (Qwen3.8 FP8, BF16 at hidden 4096) the kernel took
+    # x0.88-0.89 of the one buffer's time, with pieces forced to 256 or 128
+    # rows x1.13-2.75. 1 is refused at startup.
+    "TPU_GDN_PCP_PROJECTION_WEIGHT_SLOTS": env_nonnegative_int(
+        "TPU_GDN_PCP_PROJECTION_WEIGHT_SLOTS", 0
     ),
     # PCP streaming prefill attention (pcp_streaming_rpa), causal pass over
     # the step's fresh tokens: how many consecutive 128-token groups of each

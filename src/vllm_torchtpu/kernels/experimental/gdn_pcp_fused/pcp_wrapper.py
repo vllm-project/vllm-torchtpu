@@ -61,6 +61,9 @@ from vllm_torchtpu.kernels.experimental.gdn_pcp_fused.projection_scale import (
     normalize_projection_scale,
 )
 from vllm_torchtpu.kernels.gdn.head_geometry import derive_gdn_head_geometry
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -76,6 +79,15 @@ class _ProjectionConfig:
     # quantize is row-wise, so staging a step in pieces gives the same values
     # in less VMEM.
     x_stage_rows: int = 0
+    # Weight ring: 0 keeps one VMEM buffer as wide as the widest output block,
+    # filled by the block's DMAs and waited whole before its matmul. A value
+    # of two or more streams each block through that many slots of
+    # weight_piece_rows output rows: weight_slots - 1 pieces are fetched
+    # while the GDN tile runs, the last slot is filled when the block's
+    # matmuls start, each piece's matmul starts once its own DMA lands, and
+    # a slot is refilled as soon as its piece has been read.
+    weight_slots: int = 0
+    weight_piece_rows: int = 0
 
     @property
     def x_stage_rows_or_block(self) -> int:
@@ -84,6 +96,74 @@ class _ProjectionConfig:
 
 _TPU_TILE_ROWS = TPU_TILE_ROWS
 _TPU_TILE_COLUMNS = 128
+# Upper bound on one weight ring slot (TPU_GDN_PCP_PROJECTION_WEIGHT_SLOTS):
+# large enough that each piece is one long DMA and a full-width MXU pass,
+# small enough that a few slots cost far less VMEM than a whole block. The
+# ring was measured faster than the one buffer with the 512-row pieces this
+# gives Qwen3.8's FP8 weights and BF16 weights at hidden 4096, and slower with
+# pieces forced to 256 or 128 rows (_projection_weight_slots).
+_PROJECTION_WEIGHT_PIECE_BYTES = 4 * 1024 * 1024
+
+
+def _projection_weight_piece_rows(
+    qkv_block_rows: int,
+    z_block_rows: int,
+    hidden_size: int,
+    itemsize: int,
+) -> int:
+    """Output rows of one weight ring slot.
+
+    The largest multiple of 128 rows that divides both output block widths
+    (the QKV block and the Z block) and keeps one [rows, hidden] weight piece
+    within _PROJECTION_WEIGHT_PIECE_BYTES; 128 when no larger one does. The
+    piece size decides whether the ring pays: see _projection_weight_slots.
+    """
+    common = math.gcd(qkv_block_rows, z_block_rows)
+    rows = _TPU_TILE_COLUMNS
+    for candidate in range(_TPU_TILE_COLUMNS, common + 1, _TPU_TILE_COLUMNS):
+        if (
+            common % candidate == 0
+            and candidate * hidden_size * itemsize <= _PROJECTION_WEIGHT_PIECE_BYTES
+        ):
+            rows = candidate
+    return rows
+
+
+def _projection_weight_slots(
+    requested: int, weight_scale_shape: tuple[int, ...] | None
+) -> int:
+    """The weight ring slots the kernel uses for a requested count.
+
+    weight_scale_shape is the normalized FP8 weight scale's (None for BF16
+    weights). With BF16 weights or a per-tensor or per-channel FP8 scale
+    (normalized to [N]) the ring runs each piece as one full-K MXU pass and
+    one scale multiply per output column. That the ring then wins is
+    measured, at the piece size _projection_weight_piece_rows picks, not
+    implied by the equal work: on one PCP8 GDN layer (two 8K-token requests,
+    256-row projection steps, three slots), its 512-row pieces took the
+    kernel to x0.887 of the block-wide buffer's time with Qwen3.8's
+    per-channel FP8 weights and to x0.882 with BF16 weights at hidden 4096.
+    Pieces forced smaller on the same shapes lost: 256 / 128 rows x1.13 /
+    x2.75 with the FP8 weights (128 rows x1.31 at 128-row steps), 128 rows
+    x1.68 with the BF16 ones. Shapes whose pieces come out smaller need
+    their own measurement, unless the block-wide buffer does not fit VMEM:
+    with BF16 weights at hidden 8192 (256-row pieces) the kernel with its
+    40 MiB buffer needed 76.0 / 72.9 MiB of 63.9 MiB at 256- / 128-row
+    steps and did not compile, while the ring ran.
+    K-blocked FP8 scales ([K blocks, N]) split every piece's matmul into one
+    pass and one scale multiply per K block; there the ring measured 1.7x
+    slower than the block-wide buffer at 256-row projection steps (Qwen3.8
+    shapes), so those weights keep the block-wide buffer (0).
+    """
+    if requested and weight_scale_shape is not None and len(weight_scale_shape) == 2:
+        logger.info_once(
+            "GDN PCP projection weight ring: %d slots requested, off for "
+            "K-blocked FP8 weight scales (%s): one block-wide weight buffer",
+            requested,
+            "x".join(map(str, weight_scale_shape)),
+        )
+        return 0
+    return requested
 
 
 def _qkv_receive_group_stride(
@@ -558,6 +638,135 @@ def _pcp_qkvz_projection_gdn_outer_kernel(
         z_group = out_block - num_qkv_out_blocks
         return is_qkv, destination, z_group
 
+    weight_slots = projection_cfg.weight_slots
+    weight_piece_rows = projection_cfg.weight_piece_rows
+
+    def _qkv_weight_segments(destination):
+        """(row in the block, source weight row, rows) of Q, K and V."""
+        kq_destination = destination // projection_cfg.kq_replication_factor
+        return (
+            (0, kq_destination * shard_key_dim, shard_key_dim),
+            (
+                shard_key_dim,
+                full_key_dim + kq_destination * shard_key_dim,
+                shard_key_dim,
+            ),
+            (
+                2 * shard_key_dim,
+                2 * full_key_dim + destination * shard_value_dim,
+                shard_value_dim,
+            ),
+        )
+
+    def _z_weight_segments(z_group):
+        return (
+            (
+                0,
+                projection_cfg.qkv_dim + z_group * shard_value_dim,
+                shard_value_dim,
+            ),
+        )
+
+    def _start_weight_scales(segments) -> None:
+        """Start the block's weight scale DMAs (one wait covers the block).
+
+        The ring's FP8 scales are full-K ([N]): _projection_weight_slots keeps
+        K-blocked ones on the block-wide buffer.
+        """
+        if not is_fp8_projection:
+            return
+        assert projection_weight_scale_ref is not None
+        assert projection_weight_scale_vmem_ref is not None
+        assert projection_weight_scale_ref.ndim == 1
+        for block_row, source_row, width in segments:
+            pltpu.make_async_copy(
+                src_ref=projection_weight_scale_ref.at[pl.ds(source_row, width)],
+                dst_ref=projection_weight_scale_vmem_ref.at[pl.ds(block_row, width)],
+                sem=projection_scale_sem,
+            ).start()
+
+    def _start_weight_ring_piece(segments, piece: int) -> None:
+        """Start the DMAs that fill ring slot piece % weight_slots with the
+        block's output rows [piece, piece + 1) * weight_piece_rows."""
+        slot = piece % weight_slots
+        piece_start = piece * weight_piece_rows
+        piece_end = piece_start + weight_piece_rows
+        for block_row, source_row, width in segments:
+            low = max(piece_start, block_row)
+            high = min(piece_end, block_row + width)
+            if low >= high:
+                continue
+            pltpu.make_async_copy(
+                src_ref=projection_weight_ref.at[
+                    pl.ds(source_row + (low - block_row), high - low),
+                    :,
+                ],
+                dst_ref=projection_weight_vmem_ref.at[
+                    slot,
+                    pl.ds(low - piece_start, high - low),
+                    :,
+                ],
+                sem=projection_weight_sem.at[slot],
+            ).start()
+
+    def _start_weight_ring(segments, width: int) -> None:
+        _start_weight_scales(segments)
+        for piece in range(min(weight_slots - 1, width // weight_piece_rows)):
+            _start_weight_ring_piece(segments, piece)
+
+    def _weight_ring_piece_matmul(slot: int, column: int) -> jax.Array:
+        """The block's output columns [column, column + weight_piece_rows),
+        projected with the weight piece in ring slot ``slot``: one full-K MXU
+        pass, then on FP8 weights the row and output-column scales."""
+        weight_ref = projection_weight_vmem_ref.at[slot]
+        acc = jax.lax.dot_general(
+            projection_x_prepared_ref[...],
+            weight_ref[...],
+            dimension_numbers=(((1,), (1,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        )
+        if is_fp8_projection:
+            assert projection_weight_scale_vmem_ref is not None
+            assert projection_x_scale_ref is not None
+            acc *= projection_x_scale_ref[...][:, None]
+            acc *= projection_weight_scale_vmem_ref[pl.ds(column, weight_piece_rows)][
+                None, :
+            ]
+        return acc.astype(hidden_ref.dtype)
+
+    def _finish_weight_ring(segments, width: int, store_piece) -> None:
+        """Project one block piece by piece through the weight ring.
+
+        Before each piece, the DMAs of every later piece whose slot has been
+        read start, so the block's remaining weight streams in under the
+        matmuls before it; each piece waits only for its own slot.
+        """
+        num_pieces = width // weight_piece_rows
+        issued = min(weight_slots - 1, num_pieces)
+        if is_fp8_projection:
+            assert projection_weight_scale_vmem_ref is not None
+            scale_ref = projection_weight_scale_vmem_ref.at[pl.ds(0, width)]
+            pltpu.make_async_copy(
+                src_ref=scale_ref,
+                dst_ref=scale_ref,
+                sem=projection_scale_sem,
+            ).wait()
+        for piece in range(num_pieces):
+            while issued < min(piece + weight_slots, num_pieces):
+                _start_weight_ring_piece(segments, issued)
+                issued += 1
+            slot = piece % weight_slots
+            slot_ref = projection_weight_vmem_ref.at[slot]
+            pltpu.make_async_copy(
+                src_ref=slot_ref,
+                dst_ref=slot_ref,
+                sem=projection_weight_sem.at[slot],
+            ).wait()
+            store_piece(
+                piece,
+                _weight_ring_piece_matmul(slot, piece * weight_piece_rows),
+            )
+
     def _start_packed_qkv_copy(
         stage,
         slot,
@@ -696,6 +905,18 @@ def _pcp_qkvz_projection_gdn_outer_kernel(
                 dst_ref=projection_x_ref,
                 sem=projection_x_sem,
             ).start()
+
+        if weight_slots:
+
+            @pl.when(is_qkv)
+            def _start_qkv_weight_ring() -> None:
+                _start_weight_ring(_qkv_weight_segments(destination), qkv_width)
+
+            @pl.when(jnp.logical_not(is_qkv))
+            def _start_z_weight_ring() -> None:
+                _start_weight_ring(_z_weight_segments(z_group), shard_value_dim)
+
+            return
 
         def _start_weight_piece(
             source_row,
@@ -870,8 +1091,60 @@ def _pcp_qkvz_projection_gdn_outer_kernel(
                     acc *= projection_weight_scale_vmem_ref[pl.ds(0, width)][None, :]
             return acc.astype(hidden_ref.dtype)
 
+        def _finish_qkv_weight_ring() -> None:
+            def _store_qkv_piece(piece: int, values: jax.Array) -> None:
+                tiles = weight_piece_rows // _TPU_TILE_COLUMNS
+                projection_out_ref[:, pl.ds(piece * tiles, tiles), :, :] = (
+                    pltpu.einshape(
+                        "(ab)(cd)->acbd",
+                        values,
+                        b=_TPU_TILE_ROWS,
+                        d=_TPU_TILE_COLUMNS,
+                        assert_is_tile_preserving=True,
+                    )
+                )
+
+            _finish_weight_ring(
+                _qkv_weight_segments(destination), qkv_width, _store_qkv_piece
+            )
+
+        def _finish_z_weight_ring() -> None:
+            segments = _z_weight_segments(z_group)
+            if token_major_z:
+
+                def _store_z_piece(piece: int, values: jax.Array) -> None:
+                    projection_z_out_ref[
+                        :, pl.ds(piece * weight_piece_rows, weight_piece_rows)
+                    ] = values
+
+                _finish_weight_ring(segments, shard_value_dim, _store_z_piece)
+                return
+            pieces: list[jax.Array] = []
+            _finish_weight_ring(
+                segments,
+                shard_value_dim,
+                lambda _piece, values: pieces.append(values),
+            )
+            lanes = shard_value_dim // _TPU_TILE_COLUMNS
+            values = jnp.concatenate(pieces, axis=1).reshape(
+                projection_token_block_size,
+                lanes,
+                _TPU_TILE_COLUMNS,
+            )
+            projection_z_out_ref[...] = jnp.pad(
+                values,
+                (
+                    (0, 0),
+                    (0, projection_z_out_ref.shape[-2] - lanes),
+                    (0, 0),
+                ),
+            )
+
         @pl.when(is_qkv)
         def _finish_qkv() -> None:
+            if weight_slots:
+                _finish_qkv_weight_ring()
+                return
             projection_out_ref[...] = pltpu.einshape(
                 "(ab)(cd)->acbd",
                 _finish_matmul(qkv_width),
@@ -882,6 +1155,9 @@ def _pcp_qkvz_projection_gdn_outer_kernel(
 
         @pl.when(jnp.logical_not(is_qkv))
         def _finish_z() -> None:
+            if weight_slots:
+                _finish_z_weight_ring()
+                return
             if token_major_z:
                 projection_z_out_ref[...] = _finish_matmul(shard_value_dim)
                 return
@@ -1573,6 +1849,7 @@ def _scatter_state_updates(
         "vectorized_metadata",
         "token_major_output",
         "projection_token_rows",
+        "projection_weight_slots",
         "norm_eps",
     ),
 )
@@ -1611,6 +1888,7 @@ def fused_qkvz_projection_pcp_gdn(
     projection_token_rows: int = 0,
     norm_weight: jax.Array | None = None,
     norm_eps: float | None = None,
+    projection_weight_slots: int = 0,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Run ragged PCP prefill with fused QKVZ projection and communication.
 
@@ -1644,6 +1922,16 @@ def fused_qkvz_projection_pcp_gdn(
     in-kernel QKVZ projection step covers (``_projection_token_block_size``);
     0 keeps one or two communication chunks. The values are the same.
 
+    projection_weight_slots, when nonzero (two or more), streams each QKVZ
+    output block's weight through that many VMEM slots of
+    ``_projection_weight_piece_rows`` output rows instead of one buffer as
+    wide as the block, so each piece's matmul overlaps the DMAs of the pieces
+    after it and the buffer shrinks. Each output element is the same K
+    reduction and scale multiplies, so the values are the same. It was
+    measured faster than the one buffer with 512-row pieces and slower with
+    pieces forced to 256 or 128 rows. K-blocked FP8 weight scales keep the
+    block-wide buffer (``_projection_weight_slots``).
+
     With norm_weight ([d_v], needs token_major_output) and norm_eps, the gated
     RMSNorm and out_proj's per-token FP8 quantize run here as one Pallas
     kernel (norm_quant.gated_norm_fp8_quantize), which masks z's unwritten rows
@@ -1658,6 +1946,11 @@ def fused_qkvz_projection_pcp_gdn(
         )
     if pcp_size <= 1:
         raise ValueError("The PCP fused GDN kernel requires pcp_size > 1.")
+    if projection_weight_slots < 0 or projection_weight_slots == 1:
+        raise ValueError(
+            "projection_weight_slots must be 0 (one block-wide weight buffer) "
+            f"or at least 2, got {projection_weight_slots}."
+        )
     if pcp_axis_name not in mesh_axis_names:
         raise ValueError(
             f"PCP axis {pcp_axis_name!r} is absent from mesh axes {mesh_axis_names!r}."
@@ -1796,6 +2089,10 @@ def fused_qkvz_projection_pcp_gdn(
             f"{shard_key_dim=} {shard_value_dim=} "
             f"{projection_out_block_size=}."
         )
+    weight_slots = _projection_weight_slots(
+        projection_weight_slots,
+        None if qkvz_weight_scale is None else qkvz_weight_scale.shape,
+    )
     projection_cfg = _ProjectionConfig(
         token_block_size=projection_token_block_size,
         out_block_size=projection_out_block_size,
@@ -1805,6 +2102,17 @@ def fused_qkvz_projection_pcp_gdn(
         # A requested step stages its hidden rows one communication chunk at
         # a time, so the larger step adds only its FP8 copy to VMEM.
         x_stage_rows=comm_chunk_size if projection_token_rows else 0,
+        weight_slots=weight_slots,
+        weight_piece_rows=(
+            _projection_weight_piece_rows(
+                local_dim,
+                shard_value_dim,
+                hidden_states.shape[1],
+                qkvz_weight.dtype.itemsize,
+            )
+            if weight_slots
+            else 0
+        ),
     )
 
     if b.shape[1] != local_n_v:
@@ -2016,7 +2324,11 @@ def fused_qkvz_projection_pcp_gdn(
     )
     projection_scratch_shapes = (
         pltpu.SemaphoreType.DMA,
-        pltpu.SemaphoreType.DMA,
+        (
+            pltpu.SemaphoreType.DMA((projection_cfg.weight_slots,))
+            if projection_cfg.weight_slots
+            else pltpu.SemaphoreType.DMA
+        ),
         pltpu.SemaphoreType.DMA if is_fp8_projection else None,
         pltpu.SemaphoreType.DMA,
         pltpu.VMEM(
@@ -2034,7 +2346,15 @@ def fused_qkvz_projection_pcp_gdn(
         if is_fp8_projection
         else None,
         pltpu.VMEM(
-            (projection_cfg.out_block_size, hidden_states.shape[1]),
+            (
+                (
+                    projection_cfg.weight_slots,
+                    projection_cfg.weight_piece_rows,
+                    hidden_states.shape[1],
+                )
+                if projection_cfg.weight_slots
+                else (projection_cfg.out_block_size, hidden_states.shape[1])
+            ),
             qkvz_weight.dtype,
         ),
         pltpu.VMEM(
@@ -2118,6 +2438,11 @@ def fused_qkvz_projection_pcp_gdn(
         f"_c{comm_chunk_size}_p{pcp_size}_pooled"
         f"{'_ztm' if token_major_output else ''}"
         f"{f'_pb{projection_token_block_size}' if projection_token_rows else ''}"
+        + (
+            f"_wr{projection_cfg.weight_slots}x{projection_cfg.weight_piece_rows}"
+            if projection_cfg.weight_slots
+            else ""
+        )
     )
     # The compiler may retain more transient tiles as this limit rises. Use
     # the same 90% hardware budget as the production GMM kernels.
