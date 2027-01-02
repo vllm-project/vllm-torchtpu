@@ -112,6 +112,11 @@ DEFER_KV_CONNECTOR_INIT_KEY = "tpu_defer_kv_connector_init"
 # HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
 EMIT_PLACEMENT_KEY = "tpu_emit_placement"
 
+# Shared-stop min_tokens in greedy verify instead of 2D
+# logits.scatter(1, index, values). Off by default to skip extra helper graphs;
+# hash-ignored (@helper_compile). Exit: default on/drop after spec-decode A/B.
+MIN_TOKENS_SHARED_STOP_WHERE_KEY = "tpu_min_tokens_shared_stop_where"
+
 # Opt-in event-gated Stage-3 send registration on pipeline KV producers
 # (distributed/kv_transfer/tpu_connector.py). Off by default. Host-side only,
 # so listed in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.

@@ -100,6 +100,7 @@ def _sample_tokens_runner(logits_list, num_reqs_list, **overrides):
         _thinking_budget=None,
         _trace_replay=None,
         _routed_experts=None,
+        _min_tokens_shared_stop_where=False,
         is_pooling_model=False,
         drafter=SimpleNamespace(),
         spec_decode_manager=SimpleNamespace(
@@ -300,6 +301,7 @@ def step_runner(
         _distributed_sampling_step_eligible=lambda: False,
         _candidate_sampling_step_width=lambda: None,
         _candidate_head=None,
+        _min_tokens_shared_stop_where=False,
         _min_tokens_batch_state=lambda: {},
         _repetition_penalty=SimpleNamespace(begin_step=lambda _batch: False),
         vllm_config=SimpleNamespace(),

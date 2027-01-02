@@ -45,6 +45,8 @@ it writes is a stop), an unmasked row is all -1.
 
 from __future__ import annotations
 
+import functools
+import operator
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -53,6 +55,7 @@ import numpy as np
 import torch
 
 from vllm_torchtpu.compilation.decorators import tpu_compile
+from vllm_torchtpu.compilation.helper_cache import helper_compile
 from vllm_torchtpu.layers.core.attention_metadata import stage_h2d_upload
 
 if TYPE_CHECKING:
@@ -218,6 +221,33 @@ def verify_logits_rows(
     }
 
 
+def extract_shared_stop_set(
+    stop_ids: np.ndarray,
+    restore: np.ndarray,
+    vocab_size: int,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Return ``(active_rows [rows] bool, shared_stop_ids [STOP_IDS_WIDTH]
+    int32)`` when every masked row shares one valid width-8 stop-id set with no
+    structured-output restore; otherwise return None to use ``apply_stop_table``.
+    """
+    if stop_ids.shape[1] != STOP_IDS_WIDTH or restore.any():
+        return None
+    inactive = (stop_ids == -1).all(axis=1)
+    active = ~inactive
+    if not active.any():
+        return None
+    active_rows = stop_ids[active]
+    if (active_rows < 0).any() or (active_rows >= vocab_size).any():
+        return None
+    shared = active_rows[0]
+    if not (active_rows == shared).all():
+        return None
+    return (
+        np.ascontiguousarray(active, dtype=np.bool_),
+        np.ascontiguousarray(shared, dtype=np.int32),
+    )
+
+
 def apply_stop_table(
     runner: Any, logits: torch.Tensor, stop_ids: np.ndarray, restore: np.ndarray
 ) -> torch.Tensor:
@@ -234,6 +264,99 @@ def apply_stop_table(
             logits, masked, stage_h2d_upload(runner, torch.from_numpy(restore))
         )
     return masked
+
+
+def prepare_verify_stop_mask(
+    runner: Any,
+    logits: torch.Tensor,
+    rows: StateRows,
+    min_toks: MinTokensState,
+    *,
+    use_shared_where: bool,
+) -> tuple[torch.Tensor, tuple[np.ndarray, np.ndarray] | None]:
+    """Prepare ``min_tokens`` masking before greedy/random spec verification.
+
+    When ``use_shared_where`` is true and ``extract_shared_stop_set`` succeeds,
+    defers masking to ``verify_shared_stop_argmax_masked`` without scattering into
+    ``logits``. Otherwise applies ``apply_stop_table`` upfront and returns
+    ``(masked_logits, None)``.
+    """
+    if not rows:
+        return logits, None
+    table = build_stop_table(min_toks, rows, logits.shape[0])
+    if table is None:
+        return logits, None
+    if use_shared_where:
+        shared = extract_shared_stop_set(*table, logits.shape[-1])
+        if shared is not None:
+            return logits, shared
+    return apply_stop_table(runner, logits, *table), None
+
+
+def verify_shared_stop_argmax_masked(
+    runner: Any,
+    logits: torch.Tensor,
+    bonus_logits_indices: torch.Tensor,
+    target_logits_indices: torch.Tensor,
+    shared_stop_mask: tuple[np.ndarray, np.ndarray],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Stage host shared-stop mask arrays and run the fused masked argmax helper."""
+    active_np, shared_ids_np = shared_stop_mask
+    active_dev = stage_h2d_upload(runner, torch.from_numpy(active_np))
+    shared_ids_dev = stage_h2d_upload(runner, torch.from_numpy(shared_ids_np))
+    return spec_bonus_and_target_argmax_masked(
+        logits,
+        bonus_logits_indices,
+        target_logits_indices,
+        active_dev,
+        shared_ids_dev,
+    )
+
+
+def warmup_shared_stop_argmax_masked(
+    runner: Any,
+    dummy_logits: torch.Tensor,
+    bonus_logits_indices: torch.Tensor,
+    target_logits_indices: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Precompile the shared-stop masked argmax verify prelude."""
+    warm_active = torch.zeros(dummy_logits.shape[0], dtype=torch.bool).to(runner.device)
+    warm_stop_ids = torch.zeros(STOP_IDS_WIDTH, dtype=torch.int32).to(runner.device)
+    return spec_bonus_and_target_argmax_masked(
+        dummy_logits,
+        bonus_logits_indices,
+        target_logits_indices,
+        warm_active,
+        warm_stop_ids,
+    )
+
+
+@helper_compile("spec_bonus_and_target_argmax_masked")
+def spec_bonus_and_target_argmax_masked(
+    logits: torch.Tensor,
+    bonus_logits_indices: torch.Tensor,
+    target_logits_indices: torch.Tensor,
+    active_rows: torch.Tensor,
+    shared_stop_ids: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused shared-stop-set ``min_tokens`` mask + argmax + 1D row gathers.
+
+    Builds a 1D ``[vocab]`` boolean mask from ``STOP_IDS_WIDTH`` scalar
+    comparisons instead of a 2D ``logits.scatter(1, index, values)`` copy.
+    """
+    vocab_ids = torch.arange(
+        logits.shape[-1], dtype=shared_stop_ids.dtype, device=logits.device
+    )
+    stop_vocab = functools.reduce(
+        operator.or_,
+        (vocab_ids == shared_stop_ids[i] for i in range(STOP_IDS_WIDTH)),
+    )
+    neg_inf = torch.tensor(float("-inf"), dtype=logits.dtype, device=logits.device)
+    masked = torch.where(active_rows[:, None] & stop_vocab[None, :], neg_inf, logits)
+    row_tokens = torch.argmax(masked, dim=-1)
+    bonus_token_ids = torch.index_select(row_tokens, 0, bonus_logits_indices)
+    target_argmax = torch.index_select(row_tokens, 0, target_logits_indices)
+    return bonus_token_ids, target_argmax
 
 
 @tpu_compile

@@ -417,6 +417,7 @@ def _make_sample_runner(
     top_tokens: bool = False,
     spec_k: int | None = None,
     spec_method: str = "ngram",
+    min_tokens_shared_stop_where: bool = False,
 ) -> SimpleNamespace:
     """Stand-in ``TPUModelRunner`` for ``sample_tokens`` and its chunk samplers.
 
@@ -489,6 +490,7 @@ def _make_sample_runner(
             speculative_decoding=spec_k is not None,
         ),
         _routed_experts=None,
+        _min_tokens_shared_stop_where=min_tokens_shared_stop_where,
         _greedy_head_owner=object() if top_tokens else None,
         _distributed_sampling_owner=None,
         speculative_config=spec_cfg,
