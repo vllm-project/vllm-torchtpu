@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Regression tests for RPA v3 sliding-window int16 span overflow."""
+"""Regression tests for RPA v3 int16 span overflow (sliding_window & bkv_csz)."""
 
 import jax
 import jax.numpy as jnp
@@ -47,7 +47,7 @@ def _require_tpu() -> None:
         (16384, 1024, 512, jnp.int16),
     ],
 )
-def test_select_span_int_dtype_guards_sliding_window_overflow(
+def test_select_span_int_dtype_guards_int16_overflow(
     max_kv_len: int,
     sliding_window: int | None,
     bkv_csz: int,
@@ -139,3 +139,64 @@ def test_rpa_v3_sliding_window_near_32k_matches_reference() -> None:
     got = np.asarray(out[0], np.float32)
     rel_err = float(np.linalg.norm(got - want) / np.linalg.norm(want))
     assert rel_err < 2e-2, f"rel_err={rel_err:.4e} (sliding-window int16 wraparound?)"
+
+
+@pytest.mark.tpu_test
+def test_rpa_v3_bkv_csz_last_tile_near_32k_matches_reference() -> None:
+    """Runs RPA v3 at max_kv_len=32000, bkv_csz=3072 (align_to=33792 > int16.max)."""
+    _require_tpu()
+
+    kv_len = 31900
+    page_size = 128
+    pages_per_seq = 250  # max_kv_len = 32000 <= 32767, align_to(32000, 3072) = 33792
+    num_q_heads, num_kv_heads, head_dim = 2, 1, 128
+    dtype = jnp.bfloat16
+    sm_scale = head_dim**-0.5
+
+    rng = np.random.default_rng(1)
+    q = jnp.asarray(
+        rng.standard_normal((1, num_q_heads, head_dim), dtype=np.float32), dtype
+    )
+    all_k = jnp.asarray(
+        rng.standard_normal((kv_len, num_kv_heads, head_dim), dtype=np.float32), dtype
+    )
+    all_v = jnp.asarray(
+        rng.standard_normal((kv_len, num_kv_heads, head_dim), dtype=np.float32), dtype
+    )
+
+    cache_shape = rpa_v3.get_kv_cache_shape(
+        pages_per_seq, page_size, num_kv_heads, head_dim, dtype
+    )
+    merged = rpa_v3.merge_kv(all_k[:-1], all_v[:-1])
+    kv_cache = jnp.full(cache_shape, 10.0, dtype)  # poison unused tail slots
+    flat_cache = kv_cache.reshape(pages_per_seq * page_size, *cache_shape[2:])
+    flat_cache = flat_cache.at[: kv_len - 1].set(merged)
+    kv_cache = flat_cache.reshape(cache_shape)
+
+    q_f32 = np.asarray(q[0], np.float32)
+    k_f32 = np.asarray(all_k[:, 0], np.float32)
+    v_f32 = np.asarray(all_v[:, 0], np.float32)
+
+    out, _ = rpa_v3.ragged_paged_attention(
+        q,
+        all_k[-1:],
+        all_v[-1:],
+        kv_cache,
+        jnp.asarray([kv_len], jnp.int32),
+        jnp.arange(pages_per_seq, dtype=jnp.int32),
+        jnp.asarray([0, 1], jnp.int32),
+        jnp.asarray([1, 1, 1], jnp.int32),
+        sm_scale=sm_scale,
+        sliding_window=None,
+        d_block_sizes=(1, 3072, 1, 3072),
+    )
+
+    logits = (q_f32 @ k_f32.T) * sm_scale
+    logits -= np.max(logits, axis=-1, keepdims=True)
+    probs = np.exp(logits)
+    probs /= np.sum(probs, axis=-1, keepdims=True)
+    want = probs @ v_f32
+
+    got = np.asarray(out[0], np.float32)
+    rel_err = float(np.linalg.norm(got - want) / np.linalg.norm(want))
+    assert rel_err < 2e-2, f"rel_err={rel_err:.4e} (bkv_csz last-tile int16 wraparound?)"
