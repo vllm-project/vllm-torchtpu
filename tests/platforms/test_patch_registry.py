@@ -248,6 +248,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "_patch_vllm_abort_on_preemption",
         "_patch_vllm_raiden_pd_completion",
         "_patch_vllm_same_step_prefix_hits",
+        "install",
         "patch_scheduler",
         "patch_newreq_blkarr",
         "patch_spin_until_readable",
@@ -256,6 +257,10 @@ def test_manifest_preserves_lifecycle_dependencies():
         "_patch_vllm_merge_multimodal_embeddings",
         "patch_mm_host_copies",
     ]
+    # install is a generic name: check it in full.
+    change_log = stages["engine_core"].index("install")
+    engine_core = [p.target for p in reg.PATCHES if "engine_core" in p.stages]
+    assert engine_core[change_log] == "vllm_torchtpu.core.prefix_change_log:install"
     assert stages["platform_activation"] == (
         stages["worker_init"] + stages["model_load"]
     )

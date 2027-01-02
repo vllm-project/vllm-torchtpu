@@ -239,12 +239,33 @@ Capacity-preemption abort follows `kv_load_failure_policy` by default (`"fail"` 
 
 * **Runs decoding requests before partial prefills.** Each step moves the decoding requests (those vLLM does not mark `is_prefill_chunk`) ahead of the prefilling ones in `running`, keeping their order, so a prefill chunk cannot take the step's token budget first. vLLM's FCFS preemption takes the last running request, so under KV cache pressure a request that is still prefilling is preempted (or, under section 3, aborted) before any decoding one.
 * **Promotes in each waiting queue.** Once per step, just before vLLM's waiting scan, the warmest request of `kv_holding_waiting`, of `waiting` and of `async_kv_waiting` (vLLM's `--max-num-inflight-kv-loads`) moves to the head of its queue. vLLM still picks between the heads of `waiting` and `async_kv_waiting` by arrival time, and starts loads from `async_kv_waiting` alone while no running slot is free.
+* **Memoises prefix-cache lookups across steps.** A `find_longest_cache_hit` result is reused while none of the block hashes it probed has changed. The patch registry's `prefix_change_log` entry keeps the epoch and the change log on the scheduler's block pool only. The first 64 reuses are checked against a fresh lookup, and a mismatch turns the memo off. The memo stays off when a KV cache manager has a block pool of its own.
+* **Logs telemetry** once a minute (below).
 
 Any other engine (no KV transfer, `kv_producer` or `kv_both`) keeps the warmest-first admission alone.
 
 The promotion runs where vLLM runs its cache-aware reorder (`_reorder_waiting_by_cached_prefix`), which it replaces: after vLLM's `new_step_starts()` and the running requests, so a prefix the previous step computed counts as cached, as it does for the waiting scan's own lookup. It reads vLLM's two options for that reorder the same way: `--cache-aware-admission-window` is how many requests at the head of each waiting queue it scores (64 when unset), and `--cache-aware-admission-threshold` (vLLM's default 0.5) is the KV cache usage below which it does not promote; with the window unset it promotes on every step. vLLM skips that call on a step that preempted a request, while all requests are paused, and on a step that defers prefills (DP prefill balancing or `--prefill-schedule-interval` above 1); no promotion runs on those steps.
 
 Do not set this scheduler on a pipeline-parallel (PP > 1) instance: the platform then keeps the configured class and turns its pipeline chunk sizing off. Leave `--scheduler-cls` unset there, so that the platform installs its pipeline chunk scheduler.
+
+### Telemetry
+
+On a decode instance the scheduler logs one line a minute:
+
+```text
+prefix-scheduler telemetry: decoding=<n> prefilling=<n> sched_tokens=<n> stop=<reason> min_steps=<n> min_small_steps_waiting=<n> min_stops=<reason>:<count>,...
+```
+
+| Field | Meaning |
+| :--- | :--- |
+| `decoding`, `prefilling` | Running requests that decode, or still prefill, after the sampled step. |
+| `sched_tokens` | Tokens scheduled in the sampled step. |
+| `stop` | What ended vLLM's waiting scan in the sampled step: `align0` (the head request's Mamba block-aligned chunk came out 0 tokens), `idle` (nothing waited), `preempted`, `max_running`, `budget` (no token budget left), `drained` (every waiting request was admitted or deferred) or `other`. |
+| `min_steps` | Steps since the previous line. |
+| `min_small_steps_waiting` | Steps that started with requests waiting, scheduled at most two KV cache blocks of tokens, and left a request that vLLM has not deferred waiting. |
+| `min_stops` | The `stop` of each step that started with requests waiting, counted by reason. |
+
+A second line, `paw-memo telemetry: xstep=<on> xstep_hits=<n> computes=<n> verified=<n>`, reports the memo's counters. Running and waiting request counts and KV cache usage are in vLLM's own stats log.
 
 ---
 
