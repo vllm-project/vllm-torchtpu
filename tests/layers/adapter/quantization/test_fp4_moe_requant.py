@@ -195,24 +195,71 @@ def test_fp4_online_experts_refuse_adaptive_fused_moe(make_fp8_experts, monkeypa
 
 
 @pytest.mark.cpu_test
-def test_fp4_online_experts_refuse_routing_moe(make_fp8_experts, monkeypatch):
-    """TPU_USE_ROUTING_MOE fails a layer it can't run instead of falling back,
-    and its kernel takes FP8 experts only: refused before any requant."""
+def test_fp4_online_experts_arm_routing_moe(make_fp8_experts, monkeypatch):
+    """TPU_USE_ROUTING_MOE serves FP4 experts: they are requantized to the
+    GMM layout as usual, and routing_moe is prebuilt on exactly those
+    parameters (no copy or relayout, so Raiden's bound buffers stay put)."""
     monkeypatch.setenv("MOE_REQUANTIZE_WEIGHT_DTYPE", "fp4")
+    monkeypatch.setenv("MOE_REQUANTIZE_BLOCK_SIZE", "128")
     monkeypatch.setenv("TPU_USE_ROUTING_MOE", "1")
     monkeypatch.delenv("MOE_FUSED_EP_KERNEL_IMPL", raising=False)
+    monkeypatch.delenv("USE_MOE_FUSED_EP_KERNEL", raising=False)
     calls = []
     _stub_fp4_ops(monkeypatch, calls)
     _stub_moe_kernel_setup(monkeypatch)
+    from vllm_torchtpu.layers.adapter import routing_moe
+
+    seen = []
+
+    def fake_prebuild(layer, activation):
+        seen.append(
+            (
+                layer.w13_weight,
+                layer.w2_weight,
+                layer.w13_weight_scale_inv,
+                layer.w2_weight_scale_inv,
+                activation,
+            )
+        )
+        return "op"
+
+    monkeypatch.setattr(routing_moe, "prebuild_routing_moe", fake_prebuild)
 
     layer = make_fp8_experts(
         VllmFp8Config(is_checkpoint_fp8_serialized=False), 256, tp_size=1, tp_rank=0
     )
-    w13_before = layer.w13_weight
-    with pytest.raises(ValueError, match="TPU_USE_ROUTING_MOE"):
-        layer.quant_method.process_weights_after_loading(layer)
-    assert calls == []
-    assert layer.w13_weight is w13_before and layer.w13_weight.dtype != FP4
+    layer.quant_method.process_weights_after_loading(layer)
+    assert len(calls) == 2  # w13 and w2 requantized to FP4
+    assert layer.w13_weight.dtype == FP4 and layer.w2_weight.dtype == FP4
+    (got,) = seen
+    assert got[0] is layer.w13_weight and got[1] is layer.w2_weight
+    assert got[2] is layer.w13_weight_scale_inv
+    assert got[3] is layer.w2_weight_scale_inv
+    assert getattr(layer.quant_method, routing_moe.ROUTING_MOE_OP_ATTR) == "op"
+    assert routing_moe.routing_moe_supported(layer.quant_method)
+
+
+@pytest.mark.cpu_test
+def test_fp4_online_experts_stay_on_gmm_without_routing_moe(
+    make_fp8_experts, monkeypatch
+):
+    """Without TPU_USE_ROUTING_MOE, FP4 layers are not armed for routing_moe."""
+    monkeypatch.setenv("MOE_REQUANTIZE_WEIGHT_DTYPE", "fp4")
+    monkeypatch.delenv("TPU_USE_ROUTING_MOE", raising=False)
+    monkeypatch.delenv("MOE_FUSED_EP_KERNEL_IMPL", raising=False)
+    _stub_fp4_ops(monkeypatch)
+    _stub_moe_kernel_setup(monkeypatch)
+    from vllm_torchtpu.layers.adapter import routing_moe
+
+    def no_routing_moe(*args, **kwargs):
+        raise AssertionError("routing_moe must not be prebuilt when unset")
+
+    monkeypatch.setattr(routing_moe, "prebuild_routing_moe", no_routing_moe)
+    layer = make_fp8_experts(
+        VllmFp8Config(is_checkpoint_fp8_serialized=False), 256, tp_size=1, tp_rank=0
+    )
+    layer.quant_method.process_weights_after_loading(layer)
+    assert not routing_moe.routing_moe_supported(layer.quant_method)
 
 
 @pytest.mark.cpu_test

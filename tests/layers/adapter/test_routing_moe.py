@@ -18,6 +18,8 @@ any op is built, `_build_op` is stubbed where prebuild would reach it, and the
 expert relabelling is plain Python.
 """
 
+import functools
+import inspect
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -383,6 +385,140 @@ def test_fp8_forward_hands_the_router_output_to_the_op(fp8_moe_runner_kit):
     assert args[2].tolist() == [[0, 3], [5, 1], [2, 7]]
 
 
+def _fp4_layer(experts=4, hidden=512, inter=256, block=256, **overrides):
+    """An FP4 layer as MOE_REQUANTIZE_WEIGHT_DTYPE=fp4 installs it: packed
+    float4_e2m1fn_x2 [E, K, N // 2] with fp32 [E, K // block, 1, N] scales."""
+    fp4 = torch.float4_e2m1fn_x2
+    w13 = torch.zeros(experts, hidden, inter, dtype=torch.uint8).view(fp4)
+    w2 = torch.zeros(experts, inter, hidden // 2, dtype=torch.uint8).view(fp4)
+    fields = dict(
+        w13_weight=w13,
+        w2_weight=w2,
+        w13_weight_scale_inv=torch.ones(experts, hidden // block, 1, 2 * inter),
+        w2_weight_scale_inv=torch.ones(experts, inter // block, 1, hidden),
+    )
+    fields.update(overrides)
+    return _layer(experts=experts, hidden=hidden, inter=inter, **fields)
+
+
+def _build_args(layer, monkeypatch=None, **env):
+    seen = []
+    if monkeypatch is not None:
+        for key, value in env.items():
+            if key == "MOE_FP4_QUANTIZE_LHS":
+                monkeypatch.setattr(envs, key, value == "1")
+            else:
+                monkeypatch.setattr(envs, key, int(value or 0))
+    _prebuild(layer, build_op=lambda *args, **kw: seen.append(args) or "op")
+    (args,) = seen
+    return args
+
+
+def test_fp8_build_args_are_unchanged(monkeypatch):
+    """FP8 layers build with the FP8 spec and the kernel's default plan."""
+    args = _build_args(_layer(), monkeypatch, TPU_ROUTING_MOE_X_QUANT_BLOCK_SIZE=None)
+    weight_dtype, block, x_quant, w4a16 = args[6:10]
+    assert weight_dtype == bridge.FP8_WEIGHT_DTYPE
+    assert block == 128  # per-channel scales keep the default spec block
+    assert x_quant is None and w4a16 is False
+
+
+def test_fp8_block_scales_set_the_spec_block():
+    layer = _layer(
+        hidden=256,
+        inter=256,
+        w13_weight=torch.zeros(4, 256, 512, dtype=torch.float8_e4m3fn),
+        w2_weight=torch.zeros(4, 256, 256, dtype=torch.float8_e4m3fn),
+        w13_weight_scale_inv=torch.ones(4, 2, 1, 512),
+        w2_weight_scale_inv=torch.ones(4, 2, 1, 256),
+    )
+    assert _build_args(layer)[7] == 128
+
+
+@pytest.mark.parametrize(
+    "quantize_lhs, override, want_x_quant, want_w4a16",
+    [
+        ("1", None, 256, False),  # W4A8 like gmm_v2: min(512, block 256)
+        ("1", "512", 512, False),
+        ("1", "0", 256, False),
+        ("0", None, None, True),  # W4A16 like gmm_v2 without the flag
+        (None, None, None, True),
+    ],
+)
+def test_fp4_arms_with_the_gmm_activation_numerics(
+    monkeypatch, quantize_lhs, override, want_x_quant, want_w4a16
+):
+    """FP4 layers arm routing_moe with the layer's dtype and K block, and
+    the activation numerics of the GMM path they replace."""
+    args = _build_args(
+        _fp4_layer(),
+        monkeypatch,
+        MOE_FP4_QUANTIZE_LHS=quantize_lhs,
+        TPU_ROUTING_MOE_X_QUANT_BLOCK_SIZE=override,
+    )
+    weight_dtype, block, x_quant, w4a16 = args[6:10]
+    assert weight_dtype == bridge.FP4_WEIGHT_DTYPE
+    assert block == 256
+    assert x_quant == want_x_quant and w4a16 is want_w4a16
+
+
+@pytest.mark.parametrize(
+    "overrides, want",
+    [
+        (
+            dict(w2_weight=torch.zeros(4, 256, 512, dtype=torch.float8_e4m3fn)),
+            "mix dtypes",
+        ),
+        (dict(w13_weight_scale_inv=torch.ones(4, 2, 512)), "scales"),
+        (
+            dict(w13_weight_scale_inv=torch.ones(4, 2, 1, 512, dtype=torch.bfloat16)),
+            "not float32",
+        ),
+        (dict(w13_weight_scale_inv=torch.ones(4, 3, 1, 512)), "doesn't split"),
+        (dict(w2_weight_scale_inv=torch.ones(4, 2, 1, 512)), "different scale"),
+    ],
+)
+def test_fp4_refuses_a_malformed_layer(overrides, want):
+    with pytest.raises(ValueError, match=want):
+        _prebuild(_fp4_layer(**overrides))
+
+
+def test_refuses_unsupported_expert_dtype():
+    layer = _layer(
+        w13_weight=torch.zeros(4, 8, 32, dtype=torch.bfloat16),
+        w2_weight=torch.zeros(4, 16, 8, dtype=torch.bfloat16),
+    )
+    with pytest.raises(ValueError, match="aren't FP8 or FP4"):
+        _prebuild(layer)
+
+
+@pytest.mark.parametrize(
+    "dtype, block, want",
+    [(jnp.float8_e4m3fn, 128, "float8_e4m3fn"), (jnp.float4_e2m1fn, 256, "float4")],
+)
+def test_moe_spec_takes_the_weight_format(dtype, block, want):
+    mesh = SimpleNamespace(
+        shape={bridge.EP_AXIS_NAME: 2},
+        abstract_mesh=jax.sharding.AbstractMesh((2,), (bridge.EP_AXIS_NAME,)),
+    )
+    spec = bridge._moe_spec(mesh, "silu", False, jnp.dtype(dtype), block)
+    assert want in spec.w1.dtype.name and spec.w2.dtype == spec.w1.dtype
+    assert spec.w1.quant.block_size == block and spec.w1.in_size == block
+    # One K block per spec weight: the w2 scale is never split over TP.
+    assert spec.w2_scale_pspec[1] is None
+
+
+def test_moe_plan():
+    assert bridge._moe_plan(False, None, None, False) is None
+    plan = bridge._moe_plan(True, None, 256, False)
+    assert plan.remote_scatter is True and plan.gmm_plan.x_quant_block_size == 256
+    plan = bridge._moe_plan(False, 0.8, 256, True)
+    assert plan.gmm_plan.vmem_usage_fraction == 0.8
+    assert plan.remote_scatter is None
+    assert plan.gmm_plan.x_quant_block_size is None
+    assert jnp.dtype(plan.gmm_plan.matmul_dtype) == jnp.bfloat16
+
+
 def test_identity_ep_order_needs_no_relabelling():
     seen = []
     _prebuild(_layer(), build_op=lambda *args, **kw: seen.append(args) or "op")
@@ -503,3 +639,137 @@ def test_op_body_matches_a_reference(two_devices, use_sp, order, moe_plan, padde
     # of tests/models/qwen4_exp/test_qwen4_exp_moe.py).
     assert np.linalg.norm(got - want) / np.linalg.norm(want) < 5e-2
     np.testing.assert_allclose(got, want, rtol=1e-1, atol=1e-1)
+
+
+def _fake_quant_lhs_fp8(x, block):
+    """Per-row FP8 absmax fake-quant of x [T, K] in K blocks (the kernels'
+    dynamic activation quantization), returned as float32."""
+    t, k = x.shape
+    xb = x.reshape(t, k // block, block)
+    amax = np.maximum(np.abs(xb).max(-1, keepdims=True), 1e-12)
+    scale = amax / float(jnp.finfo(jnp.float8_e4m3fn).max)
+    q = np.asarray(xb / scale, jnp.float8_e4m3fn).astype(np.float32)
+    return (q * scale).reshape(t, k)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("quantize_lhs", [True, False], ids=["w4a8", "w4a16"])
+def test_fp4_op_body_matches_gmm_v2(two_devices, monkeypatch, quantize_lhs):
+    """FP4 experts (block 256) through the exported routing_moe function on a
+    2-device EP mesh (replicated tokens, as at DP=1 without SP) against the
+    gmm_v2 FP4 path (fused_moe_func on all experts) on the same weights, and
+    both against a float32 reference."""
+    from vllm_torchtpu.layers.core import fused_moe_gmm as gmm
+
+    monkeypatch.setenv("MOE_FP4_QUANTIZE_LHS", "1" if quantize_lhs else "0")
+    monkeypatch.setattr(envs, "MOE_FP4_QUANTIZE_LHS", quantize_lhs)
+    ep, local, hidden, inter, topk, rows, block = 2, 4, 512, 512, 2, 32, 256
+    rng = np.random.default_rng(1)
+    w1 = rng.standard_normal((ep * local, hidden, 2 * inter)).astype(np.float32) * 0.1
+    w2 = rng.standard_normal((ep * local, inter, hidden)).astype(np.float32) * 0.1
+    w1_q, w1_s = gmm.quantize_to_native_fp4_kmajor(jnp.asarray(w1), block, pack=False)
+    w2_q, w2_s = gmm.quantize_to_native_fp4_kmajor(jnp.asarray(w2), block, pack=False)
+    assert w1_q.dtype == jnp.float4_e2m1fn and w1_s.shape == (8, 2, 1, 2 * inter)
+    x = np.asarray(rng.standard_normal((rows, hidden)) * 0.5, jnp.bfloat16)
+    gating = rng.standard_normal((rows, ep * local)).astype(np.float32)
+    weights, ids = _topk(gating, topk)
+
+    mesh = Mesh(np.asarray(two_devices), (bridge.EP_AXIS_NAME,))
+    x_quant, w4a16 = bridge._fp4_lhs_settings(block)
+    assert (x_quant, w4a16) == ((256, False) if quantize_lhs else (None, True))
+    moe_plan = bridge._moe_plan(False, None, x_quant, w4a16)
+    spec = bridge._moe_spec(mesh, "silu", False, bridge.FP4_WEIGHT_DTYPE, block)
+
+    def put(a, pspec):
+        return jax.device_put(jnp.asarray(a), NamedSharding(mesh, pspec))
+
+    moe = bridge._moe_fn(mesh, spec, moe_plan, None)
+    got = jax.jit(moe)(
+        put(x, spec.act_pspec),
+        put(weights, spec.act_pspec),
+        put(ids.astype(np.int32), spec.act_pspec),
+        put(w1_q, spec.w1_pspec),
+        put(w2_q, spec.w2_pspec),
+        put(w1_s, spec.w1_scale_pspec),
+        put(w2_s, spec.w2_scale_pspec),
+        put(np.arange(ep, dtype=np.int32), spec.ep_shard_idx_pspec),
+    )
+    got = np.asarray(got, np.float32)
+
+    dev = two_devices[0]
+    on = functools.partial(jax.device_put, device=dev)
+    gmm_out = jax.jit(
+        functools.partial(
+            gmm.fused_moe_func,
+            topk=topk,
+            activation="silu",
+            use_ep=False,
+            use_sparse_core=False,
+        )
+    )(
+        on(jnp.asarray(x)),
+        on(w1_q),
+        on(w2_q),
+        on(w1_s),
+        on(w2_s),
+        None,
+        None,
+        on(jnp.asarray(weights)),
+        on(jnp.asarray(ids.astype(np.int32))),
+    )
+    gmm_out = np.asarray(gmm_out, np.float32)
+
+    def deq(q, s):
+        q = np.asarray(q.astype(jnp.float32))
+        e, k, n = q.shape
+        s = np.asarray(s)[:, :, 0, :]  # [E, K // block, N]
+        return (q.reshape(e, k // block, block, n) * s[:, :, None, :]).reshape(e, k, n)
+
+    xf = x.astype(np.float32)
+    if quantize_lhs:
+        xf = _fake_quant_lhs_fp8(xf, block)
+    want = _reference_moe(xf, weights, ids, deq(w1_q, w1_s), deq(w2_q, w2_s))
+
+    def rel(a, b):
+        return float(np.linalg.norm(a - b) / np.linalg.norm(b))
+
+    print(
+        f"[fp4 parity {'w4a8' if quantize_lhs else 'w4a16'}] "
+        f"routing_moe-vs-gmm_v2={rel(got, gmm_out):.4e} "
+        f"routing_moe-vs-ref={rel(got, want):.4e} "
+        f"gmm_v2-vs-ref={rel(gmm_out, want):.4e}"
+    )
+    assert np.isfinite(got).all()
+    if quantize_lhs:
+        # W4A8: same FP4 weights and FP8 activation blocks; the kernels differ
+        # only in accumulation order and the intermediate's rounding (on v7x:
+        # 1.97e-2 between them, 3.64e-2 each against the reference, which
+        # does not quantize the intermediate).
+        assert rel(got, want) < 5e-2
+        # gmm_v2 quantizes FP4 activations only where it reads
+        # MOE_FP4_QUANTIZE_LHS; otherwise it is W4A16 and not comparable.
+        if "MOE_FP4_QUANTIZE_LHS" in inspect.getsource(gmm.gmm_wrapper):
+            assert rel(gmm_out, want) < 5e-2
+            assert rel(got, gmm_out) < 3e-2
+    else:
+        # W4A16: routing_moe keeps bf16 activations (7.3e-3 on v7x). gmm_v2's
+        # bf16-LHS FP4 form is looser (4.6e-2), so the kernels are each held
+        # to the reference rather than to each other.
+        assert rel(got, want) < 2e-2
+        assert rel(gmm_out, want) < 8e-2
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "TPU_USE_ROUTING_MOE",
+        "MOE_FP4_QUANTIZE_LHS",
+        "TPU_ROUTING_MOE_X_QUANT_BLOCK_SIZE",
+    ],
+)
+def test_routing_moe_settings_reach_ray_workers(name):
+    """Arming and the FP4 activation numerics are decided on every rank at
+    weight load, so the driver's settings are forwarded to Ray workers."""
+    from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+
+    assert name in TpuPlatform.additional_env_vars

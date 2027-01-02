@@ -101,16 +101,6 @@ def refuse_adaptive_fused_moe(requant_dtype_name: str) -> None:
     )
 
 
-def refuse_routing_moe(requant_dtype_name: str) -> None:
-    """Raise: TPU_USE_ROUTING_MOE fails a layer it can't run rather than
-    falling back, and its kernel takes FP8 experts only."""
-    raise ValueError(
-        f"TPU_USE_ROUTING_MOE does not support MOE_REQUANTIZE_WEIGHT_DTYPE="
-        f"{requant_dtype_name} experts; unset TPU_USE_ROUTING_MOE to run these "
-        "layers W4A16 on GMM."
-    )
-
-
 def refuse_fused_ep(requant_dtype_name: str) -> None:
     """Raise: the fused EP kernel's FP4 form is W4A8 and admitted through the
     NVFP4/MXFP4 methods only, so it does not serve FP4 layers on the FP8

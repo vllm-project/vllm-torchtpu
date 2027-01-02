@@ -31,6 +31,16 @@ results, and remote scatter is refused.
 The experts are picked before the op by the shared router
 (moe_routing.route). The whole layer is one op over the EP mesh that takes
 this rank's tokens and returns this rank's tokens, built at weight load.
+
+The experts may be FP8 (`float8_e4m3fn`) or FP4 (`float4_e2m1fn`, from
+`MOE_REQUANTIZE_WEIGHT_DTYPE=fp4`), both K-major [E, K, N] with fp32 K-block
+scales [E, K // block, 1, N]: the layout the GMM path already stores, so the
+layer's parameters (and the buffers Raiden weight sync writes into) are
+handed to the kernel unchanged. torch carries FP4 as `float4_e2m1fn_x2`
+[E, K, N // 2]; the torch_tpu bridge hands JAX the logical `float4_e2m1fn`
+[E, K, N]. On TPU v7+ the kernel feeds FP4 weights FP8 activations (W4A8);
+for FP4 the activation quantization block defaults to the GMM path's
+`min(512, block)` so both kernels round the activations the same way.
 """
 
 import functools
@@ -75,6 +85,19 @@ ROUTING_MOE_OP_ATTR = "_routing_moe_op"
 # jax.export bridge rejects.
 ROUTING_MOE_EP_SHARD_IDX_ATTR = "routing_moe_ep_shard_idx"
 
+FP8_WEIGHT_DTYPE = jnp.dtype(jnp.float8_e4m3fn)
+FP4_WEIGHT_DTYPE = jnp.dtype(jnp.float4_e2m1fn)
+
+# The kernel's weight dtype for each torch expert-weight dtype it serves.
+_KERNEL_WEIGHT_DTYPES = {
+    torch.float8_e4m3fn: FP8_WEIGHT_DTYPE,
+    torch.float4_e2m1fn_x2: FP4_WEIGHT_DTYPE,
+}
+
+# The block size _moe_spec assumes when the caller does not say (the FP8
+# requantization default).
+_DEFAULT_SPEC_BLOCK_SIZE = 128
+
 
 def routing_moe_supported(owner: Any) -> bool:
     """Whether prebuild_routing_moe armed this layer's quant method."""
@@ -109,19 +132,31 @@ def _relabel_table(order: tuple[int, ...], local_experts: int) -> list[int]:
     ]
 
 
-def _moe_spec(mesh, activation: str, use_sp: bool):
-    """tokamax's layer spec, which fixes the operands' partition specs."""
+def _moe_spec(
+    mesh,
+    activation: str,
+    use_sp: bool,
+    weight_dtype: jnp.dtype = FP8_WEIGHT_DTYPE,
+    block_size: int = _DEFAULT_SPEC_BLOCK_SIZE,
+):
+    """tokamax's layer spec, which fixes the operands' partition specs.
+
+    Only the partition specs are read, and they depend on the mesh, the token
+    layout and the scales' rank (one K block per spec weight, so a w2 scale
+    is never split over a TP axis); the weight dtype and K block are the
+    layer's own so the spec describes the operands it is built for.
+    """
 
     # Workaround until routing moe is exposed as torch-tpu op in tokamax.
     ep = mesh.shape[EP_AXIS_NAME]
-    size = 128
+    size = block_size
 
     def weight(out_size: int, *, fused_gate_up: bool):
         return tk_spec.WeightSpec(
             group_size=ep,
             in_size=size,
             out_size=out_size,
-            dtype=jnp.dtype(jnp.float8_e4m3fn),
+            dtype=jnp.dtype(weight_dtype),
             quant=tk_spec.SubchannelQuantSpec(
                 block_size=size, is_replicated_scale=False
             ),
@@ -188,14 +223,24 @@ def _moe_fn(mesh, spec, moe_plan, mesh_expert_order: tuple[int, ...] | None):
     return moe
 
 
-def _moe_plan(remote_scatter: bool, vmem_fraction: float | None):
-    """The kernel's plan: remote scatter and the routing_gmm VMEM budget when
-    asked for, None to leave every choice to tokamax."""
-    gmm_plan = (
-        None
-        if vmem_fraction is None
-        else tk_gmm_plan.RoutingGmmPlan(vmem_usage_fraction=vmem_fraction)
-    )
+def _moe_plan(
+    remote_scatter: bool,
+    vmem_fraction: float | None,
+    x_quant_block_size: int | None = None,
+    w4a16: bool = False,
+):
+    """The kernel's plan: remote scatter, the routing_gmm VMEM budget and the
+    activation numerics when asked for, None to leave every choice to
+    tokamax."""
+    gmm_fields: dict[str, Any] = {}
+    if vmem_fraction is not None:
+        gmm_fields.update(vmem_usage_fraction=vmem_fraction)
+    if w4a16:
+        # bf16 into the MXU for both projections: no activation quantization.
+        gmm_fields.update(matmul_dtype=jnp.bfloat16, w2_matmul_dtype=jnp.bfloat16)
+    elif x_quant_block_size is not None:
+        gmm_fields.update(x_quant_block_size=x_quant_block_size)
+    gmm_plan = tk_gmm_plan.RoutingGmmPlan(**gmm_fields) if gmm_fields else None
     if not remote_scatter and gmm_plan is None:
         return None
     return tk_plan.RoutingMoEPlan(
@@ -211,9 +256,13 @@ def _build_op(
     remote_scatter: bool,
     use_sp: bool,
     vmem_fraction: float | None,
+    weight_dtype: jnp.dtype = FP8_WEIGHT_DTYPE,
+    block_size: int = _DEFAULT_SPEC_BLOCK_SIZE,
+    x_quant_block_size: int | None = None,
+    w4a16: bool = False,
 ):
-    moe_plan = _moe_plan(remote_scatter, vmem_fraction)
-    spec = _moe_spec(mesh, activation, use_sp)
+    moe_plan = _moe_plan(remote_scatter, vmem_fraction, x_quant_block_size, w4a16)
+    spec = _moe_spec(mesh, activation, use_sp, weight_dtype, block_size)
     # A distinct name per configuration (the mesh and the expert order are the
     # process's EP group's): ops registered under one name share a dispatch
     # entry.
@@ -225,8 +274,12 @@ def _build_op(
         if vmem_fraction is None
         else "_vmem" + repr(vmem_fraction).replace(".", "p").replace("-", "m")
     )
+    name = f"{ROUTING_MOE_OP_NAME}_{activation}_{scatter}_{tokens}{vmem}"
+    if weight_dtype != FP8_WEIGHT_DTYPE:
+        lhs = "a16" if w4a16 else f"xq{x_quant_block_size or 0}"
+        name += f"_{jnp.dtype(weight_dtype).name}_b{block_size}_{lhs}"
     op = pallas.jax_op(
-        f"{ROUTING_MOE_OP_NAME}_{activation}_{scatter}_{tokens}{vmem}",
+        name,
         _moe_fn(mesh, spec, moe_plan, mesh_expert_order),
         mesh=mesh,
         input_partition_specs=(
@@ -256,6 +309,61 @@ def _refusal(reason: str) -> ValueError:
         f"routing_moe can't run this MoE layer: {reason}. "
         "Unset TPU_USE_ROUTING_MOE to use another MoE kernel."
     )
+
+
+def _weight_format(layer) -> tuple[jnp.dtype, int]:
+    """The kernel weight dtype and the K block of the layer's scales.
+
+    Both experts must share the dtype and the block, with fp32 scales
+    [E, K // block, 1, N] (K is the second axis of both the FP8 and the
+    packed-FP4 torch weight).
+    """
+    dtypes = {layer.w13_weight.dtype, layer.w2_weight.dtype}
+    if len(dtypes) != 1:
+        raise _refusal(f"the experts mix dtypes {sorted(map(str, dtypes))}")
+    (torch_dtype,) = dtypes
+    weight_dtype = _KERNEL_WEIGHT_DTYPES.get(torch_dtype)
+    if weight_dtype is None:
+        raise _refusal(f"its {torch_dtype} experts aren't FP8 or FP4")
+    blocks = set()
+    for name in ("w13", "w2"):
+        weight = getattr(layer, f"{name}_weight")
+        scale = getattr(layer, f"{name}_weight_scale_inv", None)
+        if scale is None or scale.ndim != 4 or scale.shape[2] != 1:
+            raise _refusal(
+                f"{name} needs [E, K // block, 1, N] scales, got "
+                f"{None if scale is None else tuple(scale.shape)}"
+            )
+        if scale.dtype != torch.float32:
+            raise _refusal(f"{name} scales are {scale.dtype}, not float32")
+        size_k, num_blocks = weight.shape[1], scale.shape[1]
+        if num_blocks <= 0 or size_k % num_blocks:
+            raise _refusal(
+                f"{name} K={size_k} doesn't split into {num_blocks} scale blocks"
+            )
+        if num_blocks > 1:
+            blocks.add(size_k // num_blocks)
+    if len(blocks) > 1:
+        raise _refusal(f"w13 and w2 use different scale blocks {sorted(blocks)}")
+    # Per-channel scales (one block per row) have no K block of their own; the
+    # spec then keeps the FP8 default.
+    block = blocks.pop() if blocks else _DEFAULT_SPEC_BLOCK_SIZE
+    return weight_dtype, block
+
+
+def _fp4_lhs_settings(block_size: int) -> tuple[int | None, bool]:
+    """(activation quantization block, W4A16) for FP4 experts.
+
+    Mirrors the GMM path: MOE_FP4_QUANTIZE_LHS=1 quantizes the activations to
+    FP8 in min(512, weight block) blocks (W4A8); otherwise they stay bf16.
+    """
+    if not envs.MOE_FP4_QUANTIZE_LHS:
+        return None, True
+    return _x_quant_block_override() or min(512, block_size), False
+
+
+def _x_quant_block_override() -> int | None:
+    return envs.TPU_ROUTING_MOE_X_QUANT_BLOCK_SIZE or None
 
 
 def prebuild_routing_moe(layer, activation: str) -> Any | None:
@@ -297,6 +405,12 @@ def prebuild_routing_moe(layer, activation: str) -> Any | None:
             "hold its own tokens (TPU_MOE_SEQUENCE_PARALLEL or DP > 1)"
         )
 
+    weight_dtype, block_size = _weight_format(layer)
+    if weight_dtype == FP4_WEIGHT_DTYPE:
+        x_quant_block_size, w4a16 = _fp4_lhs_settings(block_size)
+    else:
+        x_quant_block_size, w4a16 = _x_quant_block_override(), False
+
     layer.register_buffer(
         ROUTING_MOE_EP_SHARD_IDX_ATTR,
         torch.tensor(
@@ -307,12 +421,17 @@ def prebuild_routing_moe(layer, activation: str) -> Any | None:
     order = tuple(order)
     logger.info_once(
         "[MoE]: routing_moe over %d devices, %d experts each, %s tokens; %s "
-        "scatter; routing_gmm VMEM fraction %s.",
+        "scatter; routing_gmm VMEM fraction %s; %s experts, block %d, %s.",
         ep,
         local_experts,
         "per-device" if use_sp else "replicated",
         "remote" if remote_scatter else "default",
         "default" if vmem_fraction is None else vmem_fraction,
+        weight_dtype.name,
+        block_size,
+        "bf16 activations"
+        if w4a16
+        else f"activation quant block {x_quant_block_size or 'default'}",
     )
     return _build_op(
         mesh,
@@ -321,6 +440,10 @@ def prebuild_routing_moe(layer, activation: str) -> Any | None:
         remote_scatter,
         use_sp,
         vmem_fraction,
+        weight_dtype,
+        block_size,
+        x_quant_block_size,
+        w4a16,
     )
 
 
