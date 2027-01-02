@@ -2208,6 +2208,22 @@ def _configure_sequence_parallel_moe(vllm_config: VllmConfig) -> None:
             "parallelism (prefill_context_parallel_size="
             f"{parallel_config.prefill_context_parallel_size})."
         )
+    if envs.TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS and not envs.TPU_USE_ROUTING_MOE:
+        # Only the routing MoE op is built for both token layouts.
+        raise ValueError(
+            "TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS needs TPU_USE_ROUTING_MOE=1."
+        )
+    if (
+        envs.TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS
+        and parallel_config.data_parallel_size > 1
+    ):
+        raise ValueError(
+            "TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS needs data_parallel_size=1 "
+            f"(got {parallel_config.data_parallel_size}): its small buckets give "
+            "every rank of the EP group the same tokens, but DP ranks hold "
+            "different requests. Unset TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS to "
+            "serve DP > 1."
+        )
     if not envs.USE_MOE_FUSED_EP_KERNEL:
         logger.warning(
             "TPU_MOE_SEQUENCE_PARALLEL=1 without USE_MOE_FUSED_EP_KERNEL=1 "

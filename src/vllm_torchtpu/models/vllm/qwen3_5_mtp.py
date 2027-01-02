@@ -21,6 +21,8 @@ from vllm.model_executor.models import qwen3_5_mtp as upstream
 from vllm.model_executor.models.utils import sequence_parallel_chunk
 from vllm.sequence import IntermediateTensors
 
+from vllm_torchtpu.models.vllm.qwen3_next_patch import shards_tokens
+
 # Upstream's forward, kept for the drift pin in test_qwen3_next_patch.py.
 UPSTREAM_PREDICTOR_FORWARD = upstream.Qwen3_5MultiTokenPredictor.forward
 
@@ -57,7 +59,10 @@ def _predictor_forward(
 
     current_step_idx = spec_step_idx % self.num_mtp_layers
     mtp_layer = self.layers[current_step_idx]
-    if mtp_layer.use_attn_reduce_scatter_for_moe:
+    sharded = mtp_layer.use_attn_reduce_scatter_for_moe and shards_tokens(
+        positions.shape[-1]
+    )
+    if sharded:
         assert hidden_states.shape[0] == positions.shape[-1]
         hidden_states = sequence_parallel_chunk(hidden_states)
         assert residual is None
@@ -73,7 +78,7 @@ def _predictor_forward(
         )
 
     hidden_states, _ = self.norm(hidden_states, residual)
-    if mtp_layer.use_attn_reduce_scatter_for_moe:
+    if sharded:
         hidden_states = tensor_model_parallel_all_gather(hidden_states, 0)
         hidden_states = hidden_states[: positions.shape[-1]]
     return hidden_states

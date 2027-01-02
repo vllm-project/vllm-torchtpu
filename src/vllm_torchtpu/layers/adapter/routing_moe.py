@@ -26,14 +26,20 @@ default plan picks otherwise:
 
 That is for devices holding their own tokens. When every device holds the
 same tokens (DP = 1 without MoE SP), local mode all-reduces the partial
-results, and remote scatter is refused.
+results, and remote scatter is refused. Under MoE SP, buckets that keep every
+token on every rank (TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS) run a second op
+built for replicated tokens, inside `replicated_tokens()`: remote scatter then
+sends each row to the rank that owns its token's shard, and the op all-gathers
+the shards.
 
 The experts are picked before the op by the shared router
 (moe_routing.route). The whole layer is one op over the EP mesh that takes
 this rank's tokens and returns this rank's tokens, built at weight load.
 """
 
+import contextlib
 import functools
+from collections.abc import Iterator
 from typing import Any
 
 import jax
@@ -75,10 +81,55 @@ ROUTING_MOE_OP_ATTR = "_routing_moe_op"
 # jax.export bridge rejects.
 ROUTING_MOE_EP_SHARD_IDX_ATTR = "routing_moe_ep_shard_idx"
 
+# The layer attribute holding the op for replicated tokens under MoE SP, or
+# None when TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS is 0.
+ROUTING_MOE_REPLICATED_OP_ATTR = "_routing_moe_replicated_op"
+
+# Set while tracing a layer whose tokens are on every rank (see module doc).
+_replicated_tokens = False
+
+
+@contextlib.contextmanager
+def replicated_tokens() -> Iterator[None]:
+    """Inside, MoE SP layers take and return every token of the step."""
+    global _replicated_tokens
+    saved = _replicated_tokens
+    _replicated_tokens = True
+    try:
+        yield
+    finally:
+        _replicated_tokens = saved
+
 
 def routing_moe_supported(owner: Any) -> bool:
     """Whether prebuild_routing_moe armed this layer's quant method."""
     return getattr(owner, ROUTING_MOE_OP_ATTR, None) is not None
+
+
+def check_replicated_tokens_supported(layer) -> None:
+    """Raise if TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS would hand this MoE SP
+    layer replicated tokens that no routing MoE op serves.
+
+    Call once the layer's quant method has processed its weights. Without the
+    op, the layer's kernel would take every rank's copy of the tokens as that
+    rank's own shard.
+    """
+    if not (
+        envs.TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS
+        and layer.moe_config.is_sequence_parallel
+    ):
+        return
+    if routing_moe_supported(layer.quant_method):
+        return
+    raise ValueError(
+        f"MoE layer {layer.layer_name} has no routing MoE op: only the FP8 MoE "
+        "method (fp8 checkpoints, QUANTIZE_ON_LOAD_PREFIXES experts) builds one, "
+        f"and this layer runs {type(layer.quant_method).__name__}. "
+        "TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS="
+        f"{envs.TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS} needs the op to serve the "
+        "buckets that keep every token on every TP rank. Unset "
+        "TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS, or serve an FP8 checkpoint."
+    )
 
 
 def unsupported_reason(layer) -> str | None:
@@ -252,9 +303,13 @@ def _build_op(
 
 
 def _refusal(reason: str) -> ValueError:
+    # Startup refuses MIN_TOKENS without routing MoE, so name both.
+    unset = "TPU_USE_ROUTING_MOE"
+    if envs.TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS:
+        unset += " and TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS"
     return ValueError(
         f"routing_moe can't run this MoE layer: {reason}. "
-        "Unset TPU_USE_ROUTING_MOE to use another MoE kernel."
+        f"Unset {unset} to use another MoE kernel."
     )
 
 
@@ -291,11 +346,24 @@ def prebuild_routing_moe(layer, activation: str) -> Any | None:
     vllm_config = get_current_vllm_config_or_none()
     remote_scatter = additional_config_bool(vllm_config, MOE_REMOTE_SCATTER_KEY)
     vmem_fraction = routing_moe_gmm_vmem_fraction(vllm_config)
+    # This guards the main op's token layout only: the replicated-token op
+    # below runs remote scatter with use_sp=False, which tokamax supports by
+    # slicing each shard's routing weights and all-gathering the output.
     if remote_scatter and not use_sp:
         raise _refusal(
             f"additional_config[{MOE_REMOTE_SCATTER_KEY!r}] needs each device to "
             "hold its own tokens (TPU_MOE_SEQUENCE_PARALLEL or DP > 1)"
         )
+
+    order = None if tuple(order) == tuple(range(ep)) else tuple(order)
+    replicated_op = None
+    # Startup refuses the knob at DP > 1 (_configure_sequence_parallel_moe), so
+    # every rank of the EP group can hold the same tokens.
+    if moe_config.is_sequence_parallel and envs.TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS:
+        replicated_op = _build_op(
+            mesh, activation, order, remote_scatter, False, vmem_fraction
+        )
+    setattr(layer, ROUTING_MOE_REPLICATED_OP_ATTR, replicated_op)
 
     layer.register_buffer(
         ROUTING_MOE_EP_SHARD_IDX_ATTR,
@@ -304,7 +372,6 @@ def prebuild_routing_moe(layer, activation: str) -> Any | None:
         ),
         persistent=False,
     )
-    order = tuple(order)
     logger.info_once(
         "[MoE]: routing_moe over %d devices, %d experts each, %s tokens; %s "
         "scatter; routing_gmm VMEM fraction %s.",
@@ -314,14 +381,7 @@ def prebuild_routing_moe(layer, activation: str) -> Any | None:
         "remote" if remote_scatter else "default",
         "default" if vmem_fraction is None else vmem_fraction,
     )
-    return _build_op(
-        mesh,
-        activation,
-        None if order == tuple(range(ep)) else order,
-        remote_scatter,
-        use_sp,
-        vmem_fraction,
-    )
+    return _build_op(mesh, activation, order, remote_scatter, use_sp, vmem_fraction)
 
 
 def routing_moe(
@@ -340,15 +400,25 @@ def routing_moe(
     scales [E, blocks, 1, N]. Returns this rank's [tokens, hidden].
     """
 
+    if _replicated_tokens:
+        op = getattr(layer, ROUTING_MOE_REPLICATED_OP_ATTR)
+        if op is None:
+            raise RuntimeError(
+                "routing_moe: replicated tokens need "
+                "TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS at weight load"
+            )
+        sharded_tokens = False
+    else:
+        op = getattr(owner, ROUTING_MOE_OP_ATTR)
+        sharded_tokens = layer.moe_config.is_sequence_parallel
     # Zero out the weights of padded tokens so the kernel can skip them.
     if envs.TPU_MOE_SKIP_PADDED_TOKENS:
         topk_ids, topk_weights = token_padding.zero_routing_weights_for_padding(
             topk_ids,
             topk_weights,
             is_local_tensor=True,
-            is_sequence_parallel=layer.moe_config.is_sequence_parallel,
+            is_sequence_parallel=sharded_tokens,
         )
-    op = getattr(owner, ROUTING_MOE_OP_ATTR)
     return op(
         hidden_states,
         topk_weights,

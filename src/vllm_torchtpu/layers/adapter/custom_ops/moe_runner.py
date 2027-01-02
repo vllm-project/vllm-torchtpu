@@ -44,7 +44,10 @@ from vllm_torchtpu.layers.adapter.fused_moe_decode import (
 )
 from vllm_torchtpu.layers.adapter.fused_moe_ep import fused_moe_ep_supported
 from vllm_torchtpu.layers.adapter.moe_tp_decode import moe_tp_decode_supported
-from vllm_torchtpu.layers.adapter.routing_moe import routing_moe_supported
+from vllm_torchtpu.layers.adapter.routing_moe import (
+    check_replicated_tokens_supported,
+    routing_moe_supported,
+)
 
 # Taken once at import, outside any trace: the MoE forward is traced by
 # torch.compile, and reading the upstream property from inside the trace does
@@ -190,6 +193,12 @@ class VllmMoERunner(MoERunner):
             upstream_init()
 
         routed_experts._ensure_moe_quant_config_init = ensure_moe_quant_config_init
+
+    def process_weights_after_loading(self) -> None:
+        super().process_weights_after_loading()
+        # vLLM runs this after every quant method's pass, the drafter's too,
+        # so the routing MoE op is built by now if this layer will have one.
+        check_replicated_tokens_supported(self.routed_experts)
 
     def _select_forward(self) -> Callable:
         # Upstream takes the direct path only when is_tpu(), which is False
