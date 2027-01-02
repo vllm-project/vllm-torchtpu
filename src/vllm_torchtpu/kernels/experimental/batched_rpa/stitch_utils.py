@@ -111,16 +111,8 @@ def _stitch_prefill_lane(
 ):
     """O(N) Prefill Path: Roll the entire new tokens buffer into place.
 
-    Every lane past the last valid token (``bkv_sz_cache + bkv_sz_new``) is
-    zeroed. Otherwise the roll fills those lanes from the rest of the window:
-    the rows fetched next to the new tokens, which can be undefined (rows that
-    pad the bucket), or lanes nothing was fetched into (all of them on a
-    CACHE_ONLY pass). The writeback copies whole 128-lane columns, so the
-    lanes past the last valid token in its column reach the KV cache, with or
-    without `mask_invalid_v`; and when V is not masked on load, score masking
-    does not neutralize such lanes, because 0 * NaN = NaN in the P @ V matmul.
-    (`_stitch_decode_lane` writes only the columns that hold the stitch
-    boundary.)
+    Keeps the cached lanes and the new tokens and zeroes every lane after the
+    last valid one, so no undefined lane reaches P @ V or the KV writeback.
     """
     total_head_words = (
         cfgs.model.num_kv_heads * 2 * cfgs.aligned_kv_head_dim // cfgs.serve.packing_kv
