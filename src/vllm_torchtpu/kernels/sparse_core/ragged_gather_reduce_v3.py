@@ -55,43 +55,65 @@ def _fallback_implementation(
     return jnp.sum(out, axis=1).astype(x.dtype)
 
 
+def _max_column_size(sc_info) -> int:
+    """Widest column whose column-sized buffers fit one subcore's VMEM. The
+    route metadata blocks (a few KiB) and compiler scratch are not counted."""
+    words_per_column = (
+        _TOKEN_BLOCK  # FP32 accumulator scratch, (_TOKEN_BLOCK, col).
+        + 2 * (_TOKEN_SUBCHUNK // 2)  # Packed BF16 output tiles, (2, 8, col).
+        + 2 * _TOKEN_SUBCHUNK  # Double-buffered indirect gather, (16, col).
+    )
+    return sc_info.vmem_capacity_bytes // (4 * words_per_column)
+
+
 def _calculate_num_column_partitions(
-    hidden_size: int, num_cores: int, num_lanes: int
+    hidden_size: int, num_cores: int, num_lanes: int, max_col_size: int
 ) -> int:
     preferred_num_stages = 4
     num_column_partitions = 1
     while (
         num_cores % (num_column_partitions * 2) == 0
         and hidden_size % (num_lanes * num_column_partitions * 2) == 0
-        and hidden_size // (num_column_partitions * 2 * num_lanes)
-        >= preferred_num_stages
+        and (
+            hidden_size // (num_column_partitions * 2 * num_lanes)
+            >= preferred_num_stages
+            or hidden_size // num_column_partitions > max_col_size
+        )
     ):
         num_column_partitions *= 2
     # Destination-major accumulation keeps a dense FP32 token block in VMEM.
     # For columns up to 1024, using one fewer column partition amortizes the
-    # per-block metadata, clear, and output-DMA overhead while still leaving
-    # enough room for the double-buffered indirect gather.  Wider columns stay
-    # with the conservative partitioning selected above.
-    if num_column_partitions >= 2 and hidden_size <= 1024 * (
-        num_column_partitions // 2
+    # per-block metadata, clear, and output-DMA overhead, if the wider column
+    # still fits VMEM with the double-buffered indirect gather.  Wider columns
+    # stay with the conservative partitioning selected above.
+    if (
+        num_column_partitions >= 2
+        and hidden_size <= 1024 * (num_column_partitions // 2)
+        and hidden_size // (num_column_partitions // 2) <= max_col_size
     ):
         num_column_partitions //= 2
     return num_column_partitions
 
 
-def partition_counts(hidden_size: int, tpu_info) -> tuple[int, int]:
-    """Column and row partition counts of the SparseCore subcores for a width."""
+def partition_counts(hidden_size: int, tpu_info) -> tuple[int, int] | None:
+    """Column and row partition counts of the SparseCore subcores for a width,
+    or None when no column split fits a subcore's VMEM."""
     sc_info = tpu_info.sparse_core
     num_cores = sc_info.num_cores * sc_info.num_subcores
+    max_col_size = _max_column_size(sc_info)
     num_column_partitions = _calculate_num_column_partitions(
-        hidden_size, num_cores, tpu_info.num_lanes
+        hidden_size, num_cores, tpu_info.num_lanes, max_col_size
     )
+    if hidden_size // num_column_partitions > max_col_size:
+        return None
     return num_column_partitions, num_cores // num_column_partitions
 
 
-def token_block_alignment(hidden_size: int, tpu_info) -> int:
-    """Destination-token granularity: one 64-token block per row partition."""
-    return partition_counts(hidden_size, tpu_info)[1] * _TOKEN_BLOCK
+def token_block_alignment(hidden_size: int, tpu_info) -> int | None:
+    """Destination-token granularity: one 64-token block per row partition,
+    or None when no column split fits a subcore's VMEM."""
+    counts = partition_counts(hidden_size, tpu_info)
+    return None if counts is None else counts[1] * _TOKEN_BLOCK
 
 
 def _main_kernel(
@@ -352,7 +374,11 @@ def ragged_gather_reduce(
             reduce_group_size,
         )
     dtype_bytes = jax.dtypes.itemsize_bits(x.dtype) // 8
-    if jnp.size(x) * dtype_bytes * 2 < pltpu.get_tpu_info().vmem_capacity_bytes * 0.6:
+    counts = partition_counts(x.shape[-1], pltpu.get_tpu_info())
+    if (
+        jnp.size(x) * dtype_bytes * 2 < pltpu.get_tpu_info().vmem_capacity_bytes * 0.6
+        or counts is None
+    ):
         return _fallback_implementation(
             x,
             indices,
@@ -374,9 +400,7 @@ def ragged_gather_reduce(
             f"destination-major prototype supports at most "
             f"{1 << _ROUTE_INDEX_BITS} source rows, got {x.shape[0]}"
         )
-    num_column_partitions, num_row_partitions = partition_counts(
-        hidden_size, pltpu.get_tpu_info()
-    )
+    num_column_partitions, num_row_partitions = counts
 
     token_alignment = num_row_partitions * _TOKEN_BLOCK
     padded_num_tokens = _align_to(num_tokens, token_alignment)
