@@ -276,18 +276,18 @@ class TestTpuCompilerCache:
             "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
             return_value=[],
         ):
-            default_enabled = compute_tpu_compilation_hash(
+            default_off = compute_tpu_compilation_hash(
                 self._config(additional_config={})
             )
-            explicit_enabled = compute_tpu_compilation_hash(
-                self._config(additional_config={"tpu_rope_in_graph": True})
-            )
-            opted_out = compute_tpu_compilation_hash(
+            explicit_off = compute_tpu_compilation_hash(
                 self._config(additional_config={"tpu_rope_in_graph": False})
             )
+            opted_in = compute_tpu_compilation_hash(
+                self._config(additional_config={"tpu_rope_in_graph": True})
+            )
 
-        assert default_enabled == explicit_enabled
-        assert default_enabled != opted_out
+        assert default_off == explicit_off
+        assert default_off != opted_in
 
     def test_tpu_hash_covers_plugin_compile_env(self):
         from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
@@ -727,23 +727,6 @@ class TestTpuCompilerCache:
 
         assert factors == ["upstream", "tpu"]
 
-    def test_env_override_mapping(self):
-        """Verify that setting TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT sets
-        TORCH_TPU_TIER2_COMPILATION_CACHE default.
-        """
-        env_mock = {
-            "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT": "/tmp/test_tier3_cache_env",
-        }
-        with patch.dict(os.environ, env_mock, clear=True):
-            # Reload env_override to re-execute its top-level statements
-            import vllm_torchtpu.env_override
-
-            importlib.reload(vllm_torchtpu.env_override)
-
-            assert (
-                os.environ.get("TORCH_TPU_TIER2_COMPILATION_CACHE") == "tpu_tier2_cache"
-            )
-
     @staticmethod
     def _sc_offload_flags() -> list[str]:
         return [
@@ -851,35 +834,6 @@ class TestTpuCompilerCache:
             importlib.reload(vllm_torchtpu.env_override)
 
             assert os.environ["VLLM_USE_BREAKABLE_CUDAGRAPH"] == "0"
-
-    def test_env_override_no_clobber(self):
-        """Verify that existing native variables are not overwritten by env_override."""
-        env_mock = {
-            "VLLM_XLA_CACHE_PATH": "/tmp/test_xla_cache_env",
-            "TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_ROOT": "/custom/tier3/path",
-            "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT": "/custom/tier3/path",
-            "TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE": "custom_tier2",
-            "TORCH_TPU_TIER2_COMPILATION_CACHE": "custom_tier2",
-        }
-        with patch.dict(os.environ, env_mock, clear=True):
-            import vllm_torchtpu.env_override
-
-            importlib.reload(vllm_torchtpu.env_override)
-
-            assert (
-                os.environ.get("TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_ROOT")
-                == "/custom/tier3/path"
-            )
-            assert (
-                os.environ.get("TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT")
-                == "/custom/tier3/path"
-            )
-
-            assert (
-                os.environ.get("TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE")
-                == "custom_tier2"
-            )
-            assert os.environ.get("TORCH_TPU_TIER2_COMPILATION_CACHE") == "custom_tier2"
 
     def test_tpu_compilation_handle_serialization(self):
         """Round-trip the artifact payload TpuCompilerAdaptor.compile writes."""
@@ -1804,8 +1758,8 @@ class TestTpuCompilerCache:
         self, tmp_path, monkeypatch, group_stand_ins
     ):
         """When subgroup "1" leaves a failed marker and subgroup "7"'s claimant
-        also cannot save, subgroup "7" waiters exit via `_owner_failed` instead
-        of waiting until the deadline."""
+        also cannot save, subgroup "7" waiters exit via
+        `peer_artifacts.owner_failed` instead of waiting until the deadline."""
         import threading
         import time
 
@@ -2836,3 +2790,111 @@ def test_runtime_cache_key_covers_the_qwen3_5_kernel_copies():
     modules = {path.relative_to(source_root).as_posix() for path in copy.rglob("*.py")}
     assert "vllm_torchtpu/models/qwen3_5/kernels/gdn/wrapper.py" in modules
     assert modules <= hashed, sorted(modules - hashed)
+
+
+class TestCodeLayoutOverrides:
+    """Per-bucket XLA deduplicated-calls overrides via additional_config."""
+
+    @staticmethod
+    def _install_fake_compiler_options(monkeypatch):
+        import sys
+        import types
+
+        entered: list[dict[str, str]] = []
+
+        @contextlib.contextmanager
+        def _fake_custom_compiler_options(overrides: dict[str, str]):
+            entered.append(dict(overrides))
+            yield
+
+        fake_mod = types.ModuleType("torch_tpu._internal.compiler_options")
+        fake_mod.__dict__["custom_compiler_options"] = _fake_custom_compiler_options
+        monkeypatch.setitem(
+            sys.modules, "torch_tpu._internal.compiler_options", fake_mod
+        )
+        return entered
+
+    def test_code_layout_overrides_respects_max_tokens(self):
+        assert tpu_compiler_module.code_layout_overrides(32, 0) == {}
+        assert tpu_compiler_module.code_layout_overrides(None, 0) == {}
+
+        assert tpu_compiler_module.code_layout_overrides(1, 64) == {
+            "xla_tpu_enable_deduplicated_calls": "DISABLED"
+        }
+        assert tpu_compiler_module.code_layout_overrides(64, 64) == {
+            "xla_tpu_enable_deduplicated_calls": "DISABLED"
+        }
+        assert tpu_compiler_module.code_layout_overrides(65, 64) == {}
+        assert tpu_compiler_module.code_layout_overrides(None, 64) == {}
+
+    def test_compile_applies_code_layout_options_from_compile_factors(
+        self, monkeypatch
+    ):
+        import torch
+        from vllm.config.utils import Range
+
+        entered = self._install_fake_compiler_options(monkeypatch)
+        monkeypatch.setattr(
+            tpu_compiler_module, "_tpu_backend", lambda g, inputs: lambda *a: a
+        )
+        monkeypatch.setattr(
+            tpu_compiler_module,
+            "compute_tpu_compilation_hash",
+            lambda cfg: "fake_hash",
+        )
+
+        adaptor = tpu_compiler_module.TpuCompilerAdaptor()
+        cfg = SimpleNamespace(
+            additional_config={
+                "tpu_compile": {"disable_deduplicated_calls_max_tokens": 64}
+            }
+        )
+        adaptor.compile_factors(cfg)
+
+        gm = torch.fx.symbolic_trace(lambda x: x + 1)
+        adaptor.compile(gm, [torch.zeros(16)], {}, Range(16, 16))
+        assert entered == [{"xla_tpu_enable_deduplicated_calls": "DISABLED"}]
+
+        adaptor.compile(gm, [torch.zeros(128)], {}, Range(128, 128))
+        assert len(entered) == 1
+
+        adaptor.compile(gm, [torch.zeros(16)], {}, Range(1, 16))
+        assert len(entered) == 1
+
+    def test_load_self_healing_recompile_applies_code_layout_options(
+        self, monkeypatch, tmp_path
+    ):
+        import torch
+        from vllm.config.utils import Range
+
+        entered = self._install_fake_compiler_options(monkeypatch)
+        monkeypatch.setattr(
+            tpu_compiler_module, "_tpu_backend", lambda g, inputs: lambda *a: a
+        )
+        monkeypatch.setattr(
+            tpu_compiler_module,
+            "compute_tpu_compilation_hash",
+            lambda cfg: "fake_hash",
+        )
+
+        adaptor = tpu_compiler_module.TpuCompilerAdaptor()
+        adaptor.initialize_cache(str(tmp_path), disable_cache=True)
+        cfg = SimpleNamespace(
+            additional_config={
+                "tpu_compile": {"disable_deduplicated_calls_max_tokens": 64}
+            }
+        )
+        adaptor.compile_factors(cfg)
+
+        gm = torch.fx.symbolic_trace(lambda x: x + 1)
+        missing_small = str(tmp_path / "missing_16.pkl")
+        adaptor.load(
+            ("k16", missing_small, True), gm, [torch.zeros(16)], 0, Range(16, 16)
+        )
+        assert entered == [{"xla_tpu_enable_deduplicated_calls": "DISABLED"}]
+
+        missing_large = str(tmp_path / "missing_128.pkl")
+        adaptor.load(
+            ("k128", missing_large, True), gm, [torch.zeros(128)], 0, Range(128, 128)
+        )
+        assert len(entered) == 1

@@ -17,12 +17,12 @@
 `kernel.generate_mask` would keep every score of the block, for the first q
 chunk and so for every later one, on every lane. This checks the two against
 each other on the boundary of each term: the causal offset (the block's last
-key against the first query row), the lane's valid keys, and the DCP scopes'
-`local_k_start` (NEW_TOKENS_ONLY) and `local_k_end` (CACHE_ONLY); without
-causality, only the valid keys count. It also checks that each static guard
-alone (a sliding window, DECODE, `ServingConfigs.vpu_diet` off) turns the skip
-off for a block every term passes, and that the wrapper's `vpu_diet` reaches
-the MIXED kernel.
+key against the first query row), the lane's valid keys, and NEW_TOKENS_ONLY's
+`local_k_start`; a CACHE_ONLY lane's valid keys end at its `local_k_end`, as
+the kernel builds them. Without causality, only the valid keys count. It also
+checks that each static guard alone (a sliding window, DECODE,
+`ServingConfigs.vpu_diet` off) turns the skip off for a block every term
+passes, and that the wrapper's `vpu_diet` reaches the MIXED kernel.
 """
 
 import itertools
@@ -97,9 +97,11 @@ def _metadata(scope, lanes):
         return [jnp.int32(v) for v in values]
 
     causal, n_valid, start, end = zip(*lanes)
+    # The CACHE_ONLY pass fetches no new token.
+    new = [0 if scope == _CACHE else n - n // 2 for n in n_valid]
     stitch = kernel.StitchMetadata(
-        bkv_sz_frm_cache=ints(n // 2 for n in n_valid),
-        bkv_sz_frm_new=ints(n - n // 2 for n in n_valid),
+        bkv_sz_frm_cache=ints(n - k for n, k in zip(n_valid, new)),
+        bkv_sz_frm_new=ints(new),
         new_kv_len_start=ints(0 for _ in lanes),
     )
     step = kernel.ComputeMetadata(
@@ -116,6 +118,9 @@ def _check_against_the_mask(cfgs, scope, batch_size):
     ends = _LOCAL_K_END if scope == _CACHE else (_BKV,)
     outcomes = set()
     for lane in itertools.product(_CAUSAL, _N_VALID, starts, ends):
+        if scope == _CACHE:
+            # Its valid keys are its cached ones: local_k_end, clamped.
+            lane = (lane[0], min(max(lane[3], 0), _BKV), lane[2], lane[3])
         # With two lanes, the lane under test sits next to a fully visible
         # lane, first and second.
         orders = [[lane]] if batch_size == 1 else [[lane, _VISIBLE], [_VISIBLE, lane]]
