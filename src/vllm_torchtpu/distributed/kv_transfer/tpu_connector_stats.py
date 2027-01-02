@@ -154,6 +154,7 @@ class TpuKVConnectorPromMetrics(KVConnectorPromMetrics):
             name="vllm:tpu_prefill_kv_queue_length",
             documentation="Current length of the TPU KV transfer prefill queue.",
             labelnames=labelnames,
+            multiprocess_mode="mostrecent",
         )
         self.gauge_tpu_prefill_queue_length = create_metric_per_engine(
             gauge_tpu_prefill_queue_length, self.per_engine_labelvalues
@@ -163,6 +164,7 @@ class TpuKVConnectorPromMetrics(KVConnectorPromMetrics):
             name="vllm:tpu_decode_kv_queue_length",
             documentation="Current length of the TPU KV transfer decode queue.",
             labelnames=labelnames,
+            multiprocess_mode="mostrecent",
         )
         self.gauge_tpu_decode_queue_length = create_metric_per_engine(
             gauge_tpu_decode_queue_length, self.per_engine_labelvalues
