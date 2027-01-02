@@ -259,6 +259,14 @@ Measured on this branch (`src/` at 35fa2fb85) with libtpu 0.0.56.dev20261229.
 - Step: time between a request's successive outputs. tok/s/chip, 1
   token/step: requests / step / chips. TPOT: step / tokens per step.
 
+With 8,192-token inputs and 1,024 output tokens (`WORKLOAD=8k1k`), same setup:
+
+| Checkpoint | Chips, layout | Requests | Step (ms) | tok/s/chip, 1 token/step | cdk job |
+| --- | --- | --- | --- | --- | --- |
+| NVFP4, dummy weights | 16, DP8xTP4 | 208 | 43.01 | 302.24 | `j-916162b1-7fe2-44b0-a599` |
+| NVFP4, dummy weights | 32, DP16xTP4 | 416 | 40.65 | 319.79 | `j-e1e251f1-a595-40a0-9fea` |
+| FP8, dummy weights | 32, DP16xTP4 | 416 | 44.88 | 289.69 | `j-628767e9-6656-4bc7-96ef` |
+
 To reproduce (the harness without cdk: `docs/qwen38-baseline/decode/README.md`):
 
 ```text
@@ -270,8 +278,8 @@ cd <cdk-recipes>; CDK_ROOT_DIR=$PWD cdk job create --cluster cdk-tpu-exos --pend
 ```
 
 `q38-decode-nvfp4` runs the 16-chip NVFP4 row (`CHIPS=32`: the 32-chip row);
-`q38-decode-fp8` runs both FP8 rows. Or rerun a row's job as it ran: `cdk job
-retry <cdk job>`.
+`q38-decode-fp8` runs both FP8 rows; `WORKLOAD=8k1k` runs the 8k/1k rows. Or
+rerun a row's job as it ran: `cdk job retry <cdk job>`.
 
 ### Prefill baseline
 

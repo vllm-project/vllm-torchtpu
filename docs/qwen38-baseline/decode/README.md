@@ -50,7 +50,8 @@ cd "$R" && CDK_ROOT_DIR=$R cdk job create --cluster cdk-tpu-exos --pending-timeo
 | FP8, real weights, 32 chips | `q38-decode-fp8` | R26ho, R26ho2 (R26hho, R26hho2); the row is their mean |
 
 The two NVFP4 rows run on different slices, so they take two jobs; `WEIGHTS=dummy`
-or `WEIGHTS=real` after `q38-decode-fp8` runs one FP8 row. Host 0's pod log has
+or `WEIGHTS=real` after `q38-decode-fp8` runs one FP8 row. `WORKLOAD=8k1k` runs
+the dummy-weight rows with 8,192-token inputs (arms R208k8, N26k8, F26k8). Host 0's pod log has
 one `RESULT` line per arm. Dummy weights: `tok_s_chip` is the "1 token/step"
 column and `tpot_ms` the Step column. Real weights: `tok_s_chip` is the
 committed tok/s/chip column and the TPOT column is `steady.amortized_tpot_ms`

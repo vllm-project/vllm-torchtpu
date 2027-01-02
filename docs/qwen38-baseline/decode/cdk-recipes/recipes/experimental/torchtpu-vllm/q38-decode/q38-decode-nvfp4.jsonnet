@@ -15,12 +15,16 @@
 // q38-decode-nvfp4: the NVFP4 dummy-weight rows of the decode baseline in src/vllm_torchtpu/models/qwen3_5/README.md.
 //   CHIPS=16 (default)  SLICE=4x4, DP8xTP4, 208 requests: arm R208.
 //   CHIPS=32            SLICE=2x4x4, DP16xTP4, 416 requests: arm N26.
+//   WORKLOAD=8k1k       8,192-token inputs instead of 131,072 (1,024 output tokens either way): arms R208k8 / N26k8.
 // Any value of q38-decode.libsonnet can still be given as KEY=VALUE. Usage (docs/qwen38-baseline/decode/README.md):
-//   CDK_ROOT_DIR=<cdk-recipes> cdk job create --cluster cdk-tpu-exos --map-dir <dir>:server:/root/inputs q38-decode-nvfp4 [CHIPS=32]
+//   CDK_ROOT_DIR=<cdk-recipes> cdk job create --cluster cdk-tpu-exos --map-dir <dir>:server:/root/inputs q38-decode-nvfp4 [CHIPS=32] [WORKLOAD=8k1k]
 
 local cdk = import 'cdk.common';
 
 local chips = cdk.var('CHIPS', '16');
+local workload = cdk.var('WORKLOAD', '128k1k');
+assert std.member(['128k1k', '8k1k'], workload) : 'q38-decode-nvfp4 runs WORKLOAD=128k1k or 8k1k, got %s' % workload;
+local wl = if workload == '8k1k' then { suffix: 'k8', env: ['BENCH_INPUT=8192'] } else { suffix: '', env: [] };
 local ov = cdk.var('OV', 'q38-branch');
 assert std.length(std.findSubstr(':', ov) + std.findSubstr('+', ov) + std.findSubstr(' ', ov)) == 0 :
        'OV is an overlay name (overlays/overlay-<OV>.tgz) without ":", "+" or spaces, got %s' % ov;
@@ -44,7 +48,7 @@ local switches = std.join('+', [
 local run = 'MNBT=104+BENCH_TEMPERATURE=0.7+BENCH_TOP_P=0.8+BENCH_TOP_K=20+VLLM_ENGINE_READY_TIMEOUT_S=5400';
 // NAME:OVERLAY:GLOBAL_SEQS:KV_BYTES:ENV; KV_BYTES = (64 blocks x 26 requests + 2) x 28,311,552 B per TensorCore.
 local arm(name, seqs, extra) =
-  std.join(':', [name, ov, std.toString(seqs), '47167045632', std.join('+', [switches] + extra + [run])]);
+  std.join(':', [name + wl.suffix, ov, std.toString(seqs), '47167045632', std.join('+', [switches] + extra + wl.env + [run])]);
 
 local presets = {
   '16': { SLICE: '4x4', ARMS: arm('R208', 208, []) },

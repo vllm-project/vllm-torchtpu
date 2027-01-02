@@ -15,15 +15,20 @@
 // q38-decode-fp8: the FP8 rows of the decode baseline in src/vllm_torchtpu/models/qwen3_5/README.md, on SLICE=2x4x4
 // (32 chips, DP16xTP4, 416 requests):
 //   arm F26            dummy weights;
-//   arms R26ho, R26ho2 real weights (the Qwen3.8-2.4T-A95B-FP8 checkpoint from gs://, held-out MMLU prompts, EP64
+//   arms R26ho, R26ho2 real weights (the Qwen3.8-2.4T-A95B-FP8 checkpoint from gs://, a second random draw of MMLU prompts, EP64
 //                      expert placement); the row is their mean, and R26ho adds a greedy token-id check.
-// WEIGHTS=all (default) runs all three, WEIGHTS=dummy only F26, WEIGHTS=real only R26ho and R26ho2. Any value of
+// WEIGHTS=all (default) runs all three, WEIGHTS=dummy only F26, WEIGHTS=real only R26ho and R26ho2.
+// WORKLOAD=8k1k: 8,192-token inputs instead of 131,072 (1,024 output tokens either way), dummy weights only (F26k8). Any value of
 // q38-decode.libsonnet can still be given as KEY=VALUE. Usage (docs/qwen38-baseline/decode/README.md):
-//   CDK_ROOT_DIR=<cdk-recipes> cdk job create --cluster cdk-tpu-exos --map-dir <dir>:server:/root/inputs q38-decode-fp8 [WEIGHTS=dummy|real]
+//   CDK_ROOT_DIR=<cdk-recipes> cdk job create --cluster cdk-tpu-exos --map-dir <dir>:server:/root/inputs q38-decode-fp8 [WEIGHTS=dummy|real] [WORKLOAD=8k1k]
 
 local cdk = import 'cdk.common';
 
-local weights = cdk.var('WEIGHTS', 'all');
+local workload = cdk.var('WORKLOAD', '128k1k');
+assert std.member(['128k1k', '8k1k'], workload) : 'q38-decode-fp8 runs WORKLOAD=128k1k or 8k1k, got %s' % workload;
+local wl = if workload == '8k1k' then { suffix: 'k8', env: ['BENCH_INPUT=8192'] } else { suffix: '', env: [] };
+local weights = cdk.var('WEIGHTS', if workload == '8k1k' then 'dummy' else 'all');
+assert workload == '128k1k' || weights == 'dummy' : 'q38-decode-fp8 WORKLOAD=8k1k runs dummy weights only, got WEIGHTS=%s' % weights;
 local ov = cdk.var('OV', 'q38-branch');
 assert std.length(std.findSubstr(':', ov) + std.findSubstr('+', ov) + std.findSubstr(' ', ov)) == 0 :
        'OV is an overlay name (overlays/overlay-<OV>.tgz) without ":", "+" or spaces, got %s' % ov;
@@ -48,7 +53,7 @@ local switches = std.join('+', [
 local run = 'MNBT=104+BENCH_TEMPERATURE=0.7+BENCH_TOP_P=0.8+BENCH_TOP_K=20+VLLM_ENGINE_READY_TIMEOUT_S=5400';
 // NAME:OVERLAY:GLOBAL_SEQS:KV_BYTES:ENV; KV_BYTES = (64 blocks x 26 requests + 2) x 28,311,552 B per TensorCore.
 local arm(name, extra) =
-  std.join(':', [name, ov, '416', '47167045632', std.join('+', [switches] + extra + [run])]);
+  std.join(':', [name + wl.suffix, ov, '416', '47167045632', std.join('+', [switches] + extra + wl.env + [run])]);
 
 local dummy = ['MODEL_PATH=' + inputs + '/model/dummy-92L-fp8', 'ARM_BOOT_TIMEOUT=1500'];
 // The last BENCH_PROMPTS_NPZ (the held-out prompts) is the one used.
