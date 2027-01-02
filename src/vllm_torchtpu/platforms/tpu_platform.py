@@ -874,6 +874,9 @@ class TpuPlatform(Platform):
         "TPU_PCP_KV_WORKSPACE_TOKENS",
         "TPU_PCP_KV_CHUNK_TOKENS",
         "TPU_RAIDEN_DATA_NICS",
+        "TPU_DECODE_FAST_PATHS",
+        "TPU_DECODE_FAST_PATHS_OFF",
+        "TPU_LOGITS_AG_CHUNK_ROWS",
     ]
 
     @classmethod

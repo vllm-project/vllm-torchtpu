@@ -259,6 +259,10 @@ PATCHES = (
         _ACTIVE,
         vllm_config=True,
     ),
+    Patch(
+        "vllm_torchtpu.logits_ag_chunk:install_patch",
+        _ACTIVE,
+    ),
     # Model-specific patches.
     # Append patches for new models here with
     # stages=("platform_activation", "model_load") and model_config=True.

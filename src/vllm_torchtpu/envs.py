@@ -107,6 +107,9 @@ if TYPE_CHECKING:
     TPU_GDN_QKVZ_KERNEL_LAYOUT: bool = False
     TPU_ENABLE_GDN_DYNAMIC_TILING: bool = False
     TPU_GDN_PREFILL_CHECKPOINT: bool = True
+    TPU_DECODE_FAST_PATHS: bool = False
+    TPU_DECODE_FAST_PATHS_OFF: str = ""
+    TPU_LOGITS_AG_CHUNK_ROWS: int = 0
     TPU_MOE_SKIP_PADDED_TOKENS: bool = False
     TPU_MOE_HIERARCHICAL_EP: bool = False
     TPU_MOE_ROUTER_TOPK: str = "rowmax"
@@ -1332,6 +1335,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     #   - EP-DP lockstep: run_dp_dummy_draft only replays the per-step
     #     collective trace.
     "VLLM_TPU_FUSED_DRAFT_LOOP": env_bool("VLLM_TPU_FUSED_DRAFT_LOOP"),
+    # Opt-in bitwise decode fast paths (decode_switches.PATHS); default off.
+    "TPU_DECODE_FAST_PATHS": env_bool("TPU_DECODE_FAST_PATHS", default=False),
+    # Comma-separated paths of decode_switches.PATHS to disable individually.
+    "TPU_DECODE_FAST_PATHS_OFF": env_str("TPU_DECODE_FAST_PATHS_OFF", ""),
+    # Opt-in row chunking for LogitsProcessor._gather_logits bf16 all-gather
+    # (0 = off; e.g. 64 splits [128, V_shard] into two [64, V_shard] gathers
+    # after the lm_head matmul to keep XLA's faster minor-dim layout).
+    "TPU_LOGITS_AG_CHUNK_ROWS": env_nonnegative_int("TPU_LOGITS_AG_CHUNK_ROWS", 0),
     # Non-greedy sampling filters the vocab to this many 128-logit blocks,
     # ranked by block max, before running top-k (and any subsequent top-p).
     # 0 searches the full vocab. Used only when every active request has

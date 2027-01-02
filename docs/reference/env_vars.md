@@ -238,6 +238,8 @@ Both are off by default; set both (`--additional-config '{"tpu_moe_topk_weights_
 | `TPU_SPARSE_MLA_ROPE_LAYOUT` | `"sparsecore"` | Memory layout for Sparse MLA RoPE KV cache (`"sparsecore"` or `"tc"`). |
 | `TPU_SPARSE_MLA_CHUNK_TOKENS` | `None` | Query-token chunk size for Sparse MLA attention (each chunk gathers its tokens' top-k KV rows into one buffer and attends over it; unset keeps the kernel default of `64`). |
 | `USE_RPA_PIPELINED_DMA_STAGING` | `False` | Enables pipelined DMA staging in Ragged Paged Attention. |
+| `TPU_DECODE_FAST_PATHS` | `False` | Opt-in umbrella switch for bitwise-preserving decode fast paths defined in `decode_switches.PATHS` (`skip_empty_modes`, `skip_interior_masks`, `defer_v_load`). |
+| `TPU_DECODE_FAST_PATHS_OFF` | `""` | Comma-separated path names from `decode_switches.PATHS` to turn off individually even when their parent switch (`TPU_DECODE_FAST_PATHS` or `TPU_BATCHED_RPA_VERIFY_BLOCK`) is set; unknown names raise `ValueError`. |
 
 ### Sparse MLA SparseCore gather ring
 
@@ -298,6 +300,10 @@ The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated be
 ---
 
 ## 7. Sampling & Logits
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `TPU_LOGITS_AG_CHUNK_ROWS` | `0` | Opt-in row chunk size for `LogitsProcessor._gather_logits` `bfloat16` all-gather (`0` = disabled). When positive and `logits.shape[0] > TPU_LOGITS_AG_CHUNK_ROWS`, splits the post-projection `bfloat16` all-gather into contiguous row chunks of at most `TPU_LOGITS_AG_CHUNK_ROWS` rows. |
 
 ### Vocab-parallel sampling
 
