@@ -25,6 +25,7 @@ from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
 import torch
+from model_features_test_utils import turn_on
 from vllm.config import (
     CacheConfig,
     DeviceConfig,
@@ -56,7 +57,14 @@ from tests.runner.runner_input_test_utils import (
     attention_layer_mock as _attention_layer_mock,
 )
 from vllm_torchtpu import utils
+from vllm_torchtpu.core.mamba_checkpoint_retention import (
+    OFF,
+    OWN,
+    OWN_AND_HIT,
+    RetainedCheckpointMambaSpec,
+)
 from vllm_torchtpu.core.runner_slot_mamba import RunnerSlotMambaSpec
+from vllm_torchtpu.kv_cache_materializer import MaterializedKVCache
 from vllm_torchtpu.layers.adapter.attention import (
     PallasAttentionBackend,
     PallasAttentionBackendImpl,
@@ -340,6 +348,7 @@ def _build_mock_cpu_runner(
     runner._pp_is_first = True
     runner._encoder_outside_budget_graphs.return_value = "no encoder"
     runner.pcp_streaming_hbm_reserve_bytes.return_value = 0
+    runner._raiden_staging_hbm_reserve_bytes.return_value = 0
     # Dummy values. post_profile_hbm_reserves reads them to size the
     # routed-experts reserve, which is 0 because capture is off.
     runner.num_tokens_paddings = []
@@ -635,6 +644,61 @@ def test_available_kv_cache_hbm_leaves_room_for_encoder_rows(monkeypatch):
     assert runner.kv_cache_manager._available_kv_cache_hbm() == 6 * utils.GBYTES
 
 
+@pytest.mark.parametrize("page_runs", [False, True])
+def test_unified_kv_cache_binds_page_runs_with_the_flag(monkeypatch, page_runs):
+    """The shared feature batched_rpa_kv_page_runs hands the unified pool and
+    each group's kernel page to `bind_kv_page_runs`; off, the pool setup never
+    calls it."""
+    runner = _build_mock_cpu_runner(block_size=256)
+    # Set after the config is built: its platform check wants the served layout.
+    if page_runs:
+        turn_on(monkeypatch, batched_rpa_kv_page_runs=True)
+    runner._unified_kv_layout = True
+    runner._resolve_tpu_group_backend.return_value = PallasBatchedRPAAttentionBackend
+    runner.block_table_cpu = torch.zeros((1, 1), dtype=torch.int32)
+    runner.input_batch = SimpleNamespace(
+        block_table=[SimpleNamespace(get_cpu_tensor=lambda: runner.block_table_cpu)]
+    )
+    spec = FullAttentionSpec(
+        block_size=256, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+    )
+    page = spec.page_size_bytes
+    config = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=4 * page,
+                layers=["attn.0"],
+                layer_stride=4 * page,
+                block_stride=page,
+            )
+        ],
+        kv_cache_groups=[KVCacheGroupSpec(layer_names=["attn.0"], kv_cache_spec=spec)],
+    )
+    pool = torch.zeros((4, page), dtype=torch.uint8)
+    materialized = MaterializedKVCache(kv_caches={"attn.0": pool}, raw_tensors=[pool])
+    bind = MagicMock()
+    manager = "vllm_torchtpu.runner.kv_cache_manager"
+    # 128-token kernel pages split the group's 256-token manager blocks.
+    monkeypatch.setattr(f"{manager}.prepare_kernel_block_sizes", lambda *_: [128])
+    monkeypatch.setattr(
+        f"{manager}.materialize_kv_cache_tensors", lambda **_: materialized
+    )
+    monkeypatch.setattr(f"{manager}.synchronize_tensors", lambda *_: None)
+    monkeypatch.setattr(f"{manager}.has_kv_transfer_group", lambda: False)
+    monkeypatch.setattr(f"{manager}.bind_kv_page_runs", bind)
+    monkeypatch.setattr(utils, "tpu_bind_kv_cache", lambda *_: None)
+
+    runner.kv_cache_manager.initialize_kv_cache(config)
+
+    if page_runs:
+        bind.assert_called_once_with(
+            runner, runner.kv_cache_config, {0: 128}, materialized
+        )
+    else:
+        bind.assert_not_called()
+
+
 @pytest.mark.tpu_test
 class TestKVCacheManager:
     def setup_method(self):
@@ -659,9 +723,7 @@ class TestKVCacheManager:
     def test_update_mamba_page_size_padded(self, mock_mem_info, mock_get_page_size):
         layers = {}
         for i in range(1):
-            mock_attn = _attention_layer_mock()
-            mock_attn.num_kv_heads = 2
-            mock_attn.head_size = 128
+            mock_attn = _attention_layer_mock(num_kv_heads=2, head_size=128)
             layers[f"attn_{i}"] = mock_attn
 
         for i in range(3):
@@ -713,9 +775,7 @@ class TestKVCacheManager:
         self.runner.vllm_config.cache_config.block_size = 264
 
         layers = {}
-        mock_attn = _attention_layer_mock()
-        mock_attn.num_kv_heads = 2
-        mock_attn.head_size = 128
+        mock_attn = _attention_layer_mock(num_kv_heads=2, head_size=128)
         layers["attn_0"] = mock_attn
         for i in range(3):
             layers[f"mamba_{i}"] = DummyMamba()
@@ -758,9 +818,7 @@ class TestKVCacheManager:
         silently shrinks the block pool ~50x, and raise in get_kv_cache_spec,
         before the profile run: the budget after it is no larger."""
         layers = {}
-        mock_attn = _attention_layer_mock()
-        mock_attn.num_kv_heads = 2
-        mock_attn.head_size = 128
+        mock_attn = _attention_layer_mock(num_kv_heads=2, head_size=128)
         layers["attn_0"] = mock_attn
         for i in range(3):
             layers[f"mamba_{i}"] = DummyMamba()
@@ -780,9 +838,7 @@ class TestKVCacheManager:
         from the budget the worker measures after it, so the count does not
         overshoot the gpu_memory_utilization cap by the profile residue."""
         gib = 1024**3
-        layers = {"attn_0": _attention_layer_mock()}
-        layers["attn_0"].num_kv_heads = 2
-        layers["attn_0"].head_size = 128
+        layers = {"attn_0": _attention_layer_mock(num_kv_heads=2, head_size=128)}
         layers.update({f"mamba_{i}": DummyMamba() for i in range(3)})
         mem = "vllm_torchtpu.utils.torch.accelerator.get_memory_info"
 
@@ -816,9 +872,7 @@ class TestKVCacheManager:
         padded to the mamba page), and nothing is resized after the profile
         run. A pin above the measured budget warns."""
         gib = 1024**3
-        layers = {"attn_0": _attention_layer_mock()}
-        layers["attn_0"].num_kv_heads = 2
-        layers["attn_0"].head_size = 128
+        layers = {"attn_0": _attention_layer_mock(num_kv_heads=2, head_size=128)}
         layers.update({f"mamba_{i}": DummyMamba() for i in range(3)})
         self.runner.cache_config.num_gpu_blocks_override = 100_000
         mem = "vllm_torchtpu.utils.torch.accelerator.get_memory_info"
@@ -858,9 +912,7 @@ class TestKVCacheManager:
         self.runner.vllm_config.kv_transfer_config = kv_tc
 
         layers = {}
-        mock_attn = _attention_layer_mock()
-        mock_attn.num_kv_heads = 2
-        mock_attn.head_size = 128
+        mock_attn = _attention_layer_mock(num_kv_heads=2, head_size=128)
         layers["attn_0"] = mock_attn
         for i in range(3):
             layers[f"mamba_{i}"] = DummyMamba()
@@ -893,9 +945,7 @@ class TestKVCacheManager:
         self.runner.lora_slot_write_hbm_bytes.return_value = utils.GBYTES
 
         layers = {}
-        mock_attn = _attention_layer_mock()
-        mock_attn.num_kv_heads = 2
-        mock_attn.head_size = 128
+        mock_attn = _attention_layer_mock(num_kv_heads=2, head_size=128)
         layers["attn_0"] = mock_attn
         for i in range(3):
             layers[f"mamba_{i}"] = DummyMamba()
@@ -1279,6 +1329,63 @@ class TestKVCacheManager:
             spec = kv_cache_specs[f"mamba_{i}"]
             expected = RunnerSlotMambaSpec if expect_runner_slot else MambaSpec
             assert type(spec) is expected
+            assert spec.page_size_padded == 203776
+
+    @pytest.mark.parametrize(
+        "retention_mode, expected_spec_cls",
+        [
+            (OFF, MambaSpec),
+            (OWN, RetainedCheckpointMambaSpec),
+            (OWN_AND_HIT, RetainedCheckpointMambaSpec),
+        ],
+        ids=["retention_off", "retention_own", "retention_own_and_hit"],
+    )
+    @patch("vllm_torchtpu.runner.kv_cache_manager.get_layers_from_vllm_config")
+    @patch(
+        "vllm_torchtpu.runner.tpu_runner.PallasAttentionBackend.get_kv_cache_page_size_bytes",
+        return_value=4096,
+    )
+    @patch(
+        "vllm_torchtpu.utils.torch.accelerator.get_memory_info",
+        return_value=(10 * 1024 * 1024 * 1024, 10 * 1024 * 1024 * 1024),
+    )
+    def test_get_kv_cache_spec_mamba_checkpoint_retention(
+        self,
+        mock_mem_info,
+        mock_get_page_size,
+        mock_get_layers,
+        monkeypatch,
+        retention_mode,
+        expected_spec_cls,
+    ):
+        """Align-mode MambaBase layers reach vLLM as RetainedCheckpointMambaSpec
+        when mamba_checkpoint_retention is turned on, and stay MambaSpec when off."""
+        turn_on(monkeypatch, mamba_checkpoint_retention=retention_mode)
+        self.runner.cache_config.mamba_cache_mode = "align"
+
+        class _DummyAlignGdn(DummyGdn):
+            def get_kv_cache_spec(self, vllm_config):
+                return dataclasses.replace(
+                    super().get_kv_cache_spec(vllm_config),
+                    mamba_cache_mode="align",
+                )
+
+        mock_attn = _attention_layer_mock()
+        mock_attn.attn_type = AttentionType.DECODER
+        mock_attn.num_kv_heads = 2
+        mock_attn.head_size = 128
+        mock_attn.kv_sharing_target_layer_name = None
+        mock_attn.sliding_window = None
+        layers = {"attn_0": mock_attn}
+        layers.update({f"mamba_{i}": _DummyAlignGdn() for i in range(3)})
+        mock_get_layers.return_value = layers
+
+        kv_cache_specs = self.runner.get_kv_cache_spec()
+
+        assert type(kv_cache_specs["attn_0"]) is FullAttentionSpec
+        for i in range(3):
+            spec = kv_cache_specs[f"mamba_{i}"]
+            assert type(spec) is expected_spec_cls
             assert spec.page_size_padded == 203776
 
     @patch.object(
@@ -3322,6 +3429,8 @@ class TestUpdateAttentionPageSizePadded:
         layer = MagicMock(spec=Attention)
         layer.num_kv_heads = num_kv_heads
         layer.head_size = head_size
+        layer.attn_type = AttentionType.DECODER
+        layer.kv_sharing_target_layer_name = None
         return layer
 
     @staticmethod

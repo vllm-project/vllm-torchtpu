@@ -118,7 +118,7 @@ import math
 import threading
 from collections import deque
 from concurrent.futures import Future
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import torch
 from vllm.sequence import IntermediateTensors
@@ -132,9 +132,7 @@ from vllm_torchtpu.distributed.pp_slices import (
 )
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.tracing.annotation import TraceAnnotation
-
-if TYPE_CHECKING:
-    from torch_tpu._internal.stream.streams import TpuEvent
+from vllm_torchtpu.utils import record_fence_event
 
 logger = init_logger(__name__)
 
@@ -173,15 +171,6 @@ def _flush(tensors: tuple[torch.Tensor, ...]) -> None:
     from torch_tpu._internal.sync import sync
 
     sync.synchronize(list(tensors), wait=False)
-
-
-def _fence() -> "TpuEvent":
-    """Records a device event for all work submitted so far."""
-    from torch_tpu._internal.stream.streams import TpuEvent
-
-    event = TpuEvent()
-    event.record()
-    return event
 
 
 def buffered_receives_posted(stages: int, depth: int, carried: int = 1) -> int:
@@ -431,7 +420,7 @@ class PPBuffered:
         # Sends queued for the helper thread, the one in progress first:
         # (transfer, tensors, fence); the last stage queues no tensors.
         self._cv = threading.Condition()
-        self._sends: deque[tuple[int, tuple[torch.Tensor, ...], TpuEvent]] = deque()
+        self._sends: deque[tuple[int, tuple[torch.Tensor, ...], torch.Event]] = deque()
         self._closing = False
         # The first failure of a helper thread: the thread and its error. A
         # failure closes the links, so the other thread may fail after it on
@@ -546,7 +535,7 @@ class PPBuffered:
                 # The send reads what staging queued on the device, so the
                 # device must be done with it: at warm-up this waits for the
                 # whole device, once.
-                _fence().synchronize()
+                record_fence_event().synchronize()
                 self._outbound.send(self.transfers, staged)
             active = self._inbound
             got = [_first_and_last(x) for x in received]
@@ -721,7 +710,7 @@ class PPBuffered:
         if self.rank == self.last:
             # The send thread only waits for the forward to complete, which
             # frees the receives it read.
-            self._queue_send(self._current, (), _fence())
+            self._queue_send(self._current, (), record_fence_event())
             return
         assert tensors is not None
         missing = [key for key in self.carried if key not in tensors]
@@ -756,10 +745,10 @@ class PPBuffered:
             # The link a failed helper thread closed; its failure is the cause.
             self._raise_failure()
             raise
-        self._queue_send(self._current, staged, _fence())
+        self._queue_send(self._current, staged, record_fence_event())
 
     def _queue_send(
-        self, transfer: int, outgoing: tuple[torch.Tensor, ...], fence: "TpuEvent"
+        self, transfer: int, outgoing: tuple[torch.Tensor, ...], fence: torch.Event
     ) -> None:
         if self._thread is None:
             self._thread = threading.Thread(
@@ -779,7 +768,7 @@ class PPBuffered:
             self._cv.notify_all()
 
     def _send(
-        self, transfer: int, outgoing: tuple[torch.Tensor, ...], fence: "TpuEvent"
+        self, transfer: int, outgoing: tuple[torch.Tensor, ...], fence: torch.Event
     ) -> None:
         """Sends one transfer once its tensors are computed and returns when
         the copies are done; runs on the send thread. Once the fence shows
