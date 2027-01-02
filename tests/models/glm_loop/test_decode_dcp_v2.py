@@ -1618,9 +1618,9 @@ def test_split_fp8_qkv_a_proj_matches_fused_on_tpu(m: int) -> None:
     assert torch.equal(got_out, ref_preq)
     assert torch.equal(got_out, ref_out)
 
-    # Verify the HBM-streaming Pallas kernel is selected on tuned TPU7x for
-    # aligned M <= 128 decode buckets and falls back cleanly to XLA for
-    # unaligned M=4 or M=1024 prefill.
+    # Verify _project_q_b_hbm_or_default (HBM-streaming Pallas DMA ring) matches
+    # VllmFp8LinearMethodTPU.apply bit-for-bit across decode buckets and fallback
+    # sizes, and lowers to tpu_custom_call iff tuned TPU7x and aligned M <= 128.
     import jax.numpy as jnp
 
     from vllm_torchtpu.models.glm_loop.experimental.ops.dual_bank_decode import (
@@ -1628,12 +1628,34 @@ def test_split_fp8_qkv_a_proj_matches_fused_on_tpu(m: int) -> None:
         prequantized_fp8_matmul_hbm,
     )
 
-    w_j = jax.ShapeDtypeStruct((k_dim, q_lora), jnp.float8_e4m3fn)
-    ws_j = jax.ShapeDtypeStruct((q_lora,), jnp.float32)
+    qb_n = 8192
+    w_qb_tpu = (
+        (torch.randn((q_lora, qb_n), dtype=torch.float32) * 0.1)
+        .to(torch.float8_e4m3fn)
+        .to(device)
+    )
+    s_qb_tpu = (torch.rand((qb_n,), dtype=torch.float32) * 0.5 + 0.5).to(device)
+    qb_layer = nn.Module()
+    qb_layer.prefix = "model.layers.3.self_attn.q_b_proj"
+    qb_layer.quant_method = method
+    qb_layer.weight = nn.Parameter(w_qb_tpu, requires_grad=False)
+    qb_layer.weight_scale = nn.Parameter(s_qb_tpu, requires_grad=False)
+    qb_layer.bias = None
+    qb_layer.input_scale = None
+    qb_layer.gather_output = False
+    qb_layer.forward = lambda inp: (method.apply(qb_layer, inp), None)
+    setattr(qb_layer, WEIGHT_FLIPPED_ATTR, True)
+
+    ref_qb = method.apply(qb_layer, got_q).cpu()
+    got_qb = decode_mla_mod._project_q_b_hbm_or_default(qb_layer, got_q).cpu()
+    assert torch.equal(got_qb, ref_qb)
+
+    w_j = jax.ShapeDtypeStruct((q_lora, qb_n), jnp.float8_e4m3fn)
+    ws_j = jax.ShapeDtypeStruct((qb_n,), jnp.float32)
     ir_m = str(
         jax.jit(prequantized_fp8_matmul_hbm)
         .lower(
-            jax.ShapeDtypeStruct((m, k_dim), jnp.uint8),
+            jax.ShapeDtypeStruct((m, q_lora), jnp.uint8),
             jax.ShapeDtypeStruct((m, 1), jnp.float32),
             w_j,
             ws_j,
@@ -1646,7 +1668,7 @@ def test_split_fp8_qkv_a_proj_matches_fused_on_tpu(m: int) -> None:
         ir_1024 = str(
             jax.jit(prequantized_fp8_matmul_hbm)
             .lower(
-                jax.ShapeDtypeStruct((1024, k_dim), jnp.uint8),
+                jax.ShapeDtypeStruct((1024, q_lora), jnp.uint8),
                 jax.ShapeDtypeStruct((1024, 1), jnp.float32),
                 w_j,
                 ws_j,

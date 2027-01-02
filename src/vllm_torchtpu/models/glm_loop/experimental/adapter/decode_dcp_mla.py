@@ -191,16 +191,16 @@ class _FusedQkvARef:
     q_lora_rank: int
 
 
-_decode_fp8_q_a_op: Any = None
+_decode_fp8_hbm_op: Any = None
 
 
-def _get_decode_fp8_q_a_op() -> Any:
-    """Return cached ``pallas::glm_loop_decode_fp8_q_a_proj`` custom op."""
-    global _decode_fp8_q_a_op
-    if _decode_fp8_q_a_op is not None:
-        return _decode_fp8_q_a_op
+def _get_decode_fp8_hbm_op() -> Any:
+    """Return cached ``pallas::glm_loop_decode_fp8_hbm_matmul`` custom op."""
+    global _decode_fp8_hbm_op
+    if _decode_fp8_hbm_op is not None:
+        return _decode_fp8_hbm_op
     op = pallas.jax_op(
-        "pallas::glm_loop_decode_fp8_q_a_proj", prequantized_fp8_matmul_hbm
+        "pallas::glm_loop_decode_fp8_hbm_matmul", prequantized_fp8_matmul_hbm
     )
 
     def _fake(
@@ -213,8 +213,44 @@ def _get_decode_fp8_q_a_op() -> Any:
         return x_q.new_empty((x_q.shape[0], w_q.shape[-1]), dtype=torch.bfloat16)
 
     op.register_fake(_fake)
-    _decode_fp8_q_a_op = op
+    _decode_fp8_hbm_op = op
     return op
+
+
+def _project_q_b_hbm_or_default(q_b_proj: Any, q_c: torch.Tensor) -> torch.Tensor:
+    """Run hoisted Decode ``q_b_proj`` through the HBM DMA ring when eligible.
+
+    Only invoked on Shared-Indexer layers with pre-split ``fused_qkv_a_proj``,
+    where XLA MSA prefetches ``w_q_a`` into VMEM right before ``q_b_proj`` and
+    leaves ``q_b_proj`` in HBM. Falls back to ``q_b_proj(q_c)[0]`` for non-TPU,
+    non-FP8, online-FP8, biased, or gathered projections.
+    """
+    quant_method = getattr(q_b_proj, "quant_method", None)
+    raw_weight: Any = getattr(q_b_proj, "weight", None)
+    raw_scale: Any = getattr(q_b_proj, "weight_scale", None)
+    if (
+        q_c.device.type == "tpu"
+        and isinstance(quant_method, VllmFp8LinearMethodTPU)
+        and not getattr(quant_method, "online_fp8", False)
+        and not getattr(q_b_proj, "gather_output", False)
+        and getattr(q_b_proj, "bias", None) is None
+        and getattr(q_b_proj, WEIGHT_FLIPPED_ATTR, False)
+        and isinstance(raw_weight, torch.Tensor)
+        and isinstance(raw_scale, torch.Tensor)
+        and raw_weight.device.type == "tpu"
+        and raw_weight.dtype == torch.float8_e4m3fn
+        and raw_scale.dtype == torch.float32
+        and raw_weight.ndim == 2
+        and raw_scale.ndim == 1
+        and raw_weight.shape[1] == raw_scale.shape[0]
+    ):
+        try:
+            quant_method.validate_prequantized_config(q_b_proj)
+        except NotImplementedError:
+            return q_b_proj(q_c)[0]
+        q_c_q, q_c_scale = fp8_linear_op.quantize_fp8_activations(q_c)
+        return _get_decode_fp8_hbm_op()(q_c_q, q_c_scale, raw_weight, raw_scale)
+    return q_b_proj(q_c)[0]
 
 
 class _SplitFp8QkvAProj(nn.Module):
@@ -290,7 +326,7 @@ class _SplitFp8QkvAProj(nn.Module):
                 "incompatible canonical FP8 weight/scale dtype or shape",
             )
         fp8_linear_op.register_fp8_linear_ops()
-        _get_decode_fp8_q_a_op()
+        _get_decode_fp8_hbm_op()
         w_q_a = fresh_buffer(raw_weight[:, :q_lora_rank])
         s_q_a = fresh_buffer(raw_scale[:q_lora_rank])
         w_kv_a = fresh_buffer(raw_weight[:, q_lora_rank:])
@@ -326,8 +362,6 @@ class _SplitFp8QkvAProj(nn.Module):
         )
 
     def project_q(self, x_q: torch.Tensor, x_scale: torch.Tensor) -> torch.Tensor:
-        if x_q.device.type == "tpu":
-            return _get_decode_fp8_q_a_op()(x_q, x_scale, self.w_q_a, self.s_q_a)
         return fp8_linear_op.prequantized_fp8_matmul(
             x_q, x_scale, self.w_q_a, self.s_q_a
         )
@@ -487,7 +521,7 @@ def _prepare_decode_qkv_and_topk(
 
         q_c = split_qkv_a.project_q(x_q, x_scale)
         q_c = wrapper.q_a_layernorm(q_c)
-        q = wrapper.q_b_proj(q_c)[0]
+        q = _project_q_b_hbm_or_default(wrapper.q_b_proj, q_c)
         output_gate = None
 
         q = q.view(-1, wrapper.num_heads * wrapper.dcp_group_size, wrapper.qk_head_dim)

@@ -1073,14 +1073,29 @@ def sparse_mla_dual_bank_decode_from_gathered_kv(
 
 
 _HBM_FP8_MAX_TOKENS = 128
-_HBM_FP8_BLOCK_N = 512
-_HBM_FP8_VMEM_LIMIT_BYTES = 4 * 1024 * 1024
+_HBM_FP8_N_ALIGN = 128
+_HBM_FP8_NBUF = 2
+_HBM_FP8_MAX_VMEM_BYTES = 16 * 1024 * 1024
 _HBM_FP8_TUNED_DEVICE_KINDS = frozenset({"TPU7x"})
+_HBM_FP8_NN = (((1,), (0,)), ((), ()))
 
 
 @functools.cache
 def _on_hbm_fp8_tuned_generation() -> bool:
     return local_device_kind() in _HBM_FP8_TUNED_DEVICE_KINDS
+
+
+def _select_hbm_fp8_bk(m: int, k_dim: int, n_dim: int) -> int:
+    """Choose contiguous K-tile extent fitting within ``_HBM_FP8_MAX_VMEM_BYTES``."""
+    candidates = (512, 256) if m <= 64 else (256,)
+    act_out_bytes = m * k_dim + m * n_dim * 6 + n_dim * 4
+    for bk in candidates:
+        if k_dim % bk != 0:
+            continue
+        wbuf_bytes = min(_HBM_FP8_NBUF, k_dim // bk) * bk * n_dim
+        if act_out_bytes + wbuf_bytes <= _HBM_FP8_MAX_VMEM_BYTES:
+            return bk
+    return 0
 
 
 def prequantized_fp8_matmul_hbm(
@@ -1089,19 +1104,19 @@ def prequantized_fp8_matmul_hbm(
     w_q: jax.Array,
     w_scale: jax.Array,
 ) -> jax.Array:
-    """Bit-exact HBM-streaming FP8 matmul for hoisted Decode ``q_a_proj``.
+    """Bit-exact HBM-streaming FP8 matmul for hoisted Decode ``q_b_proj``.
 
-    Streams ``w_q`` ``[K, N]`` from HBM in ``[bk, 512]`` VMEM tiles (``~2.3 MiB``
-    VMEM at ``M=128``) instead of letting XLA Memory Space Assignment prefetch
-    the full ``12.0 MiB`` (``12.6 MB``) ``w_q_a`` into VMEM right before
-    ``q_b_proj`` (``16.0 MiB``). Keeping ``w_q_a`` off XLA's async-copy DMA
-    stream preserves VMEM ``S(1)`` residency for ``q_b_proj`` while ``q_a_proj``
-    streams in parallel with the hoisted ``sc_native_sc_gather``.
+    On Shared-Indexer Decode layers where ``fused_qkv_a_proj`` is pre-split,
+    XLA Memory Space Assignment prefetches ``w_q_a`` (``12.0 MiB``) into VMEM
+    right before ``q_b_proj`` (``16.0 MiB``), leaving ``q_b_proj`` in HBM where
+    XLA's default HBM matmul stalls against the concurrent ``sc_native_sc_gather``
+    (``~22 us``). Streaming contiguous K-major weight rows ``[bk, N]`` through a
+    double-buffered DMA ring cuts ``q_b_proj`` to ``~10 us`` (~10.3 MiB VMEM)
+    while staying bit-exact with ``xla_prequantized_matmul``.
 
     This is separate from ``kernels/quantized_matmul/fp8_skinny.py``, which
     targets ``M <= 16`` bf16 activations with online quantization; here ``x_q``
-    is already pre-quantized (shared with ``project_kv``) and decode buckets
-    reach ``M = 128``.
+    is already pre-quantized FP8 and decode buckets reach ``M = 128``.
 
     Limited to ``_HBM_FP8_TUNED_DEVICE_KINDS`` (TPU v7x) where float32-accum
     ``fp8 x fp8`` matches ``xla_prequantized_matmul`` bit-for-bit; falls back
@@ -1111,62 +1126,70 @@ def prequantized_fp8_matmul_hbm(
     x_q_fp8 = jax.lax.bitcast_convert_type(x_q, jnp.float8_e4m3fn)
     m, k_dim = x_q_fp8.shape
     _, n_dim = w_q.shape
-    bk = 1024 if k_dim % 1024 == 0 else (512 if k_dim % 512 == 0 else 0)
-    bn = _HBM_FP8_BLOCK_N
-    if (
-        not _on_hbm_fp8_tuned_generation()
-        or w_q.dtype != jnp.float8_e4m3fn
-        or not (0 < m <= _HBM_FP8_MAX_TOKENS and m % 8 == 0)
-        or bk == 0
-        or n_dim % bn != 0
-    ):
+    bk = (
+        _select_hbm_fp8_bk(m, k_dim, n_dim)
+        if _on_hbm_fp8_tuned_generation()
+        and w_q.dtype == jnp.float8_e4m3fn
+        and 0 < m <= _HBM_FP8_MAX_TOKENS
+        and m % 8 == 0
+        and n_dim % _HBM_FP8_N_ALIGN == 0
+        else 0
+    )
+    if bk == 0:
         return xla_prequantized_matmul(
             x_q_fp8, x_scale, w_q, w_scale, out_dtype=jnp.bfloat16
         )
 
-    n_out = n_dim // bn
-    n_in = k_dim // bk
-    x_scale_2d = jnp.broadcast_to(x_scale, (m, bn))
+    n_tiles = k_dim // bk
+    eff_nbuf = min(_HBM_FP8_NBUF, n_tiles)
     w_scale_2d = jnp.expand_dims(w_scale, axis=0)
 
-    def _kernel(x_ref, xs_ref, w_ref, ws_ref, out_ref, acc_ref):
-        ki = pl.program_id(1)
-
-        @pl.when(ki == 0)
-        def _init():
-            acc_ref[...] = jnp.zeros((m, bn), dtype=jnp.float32)
-
-        acc_ref[...] += jax.lax.dot_general(
-            x_ref[...],
-            w_ref[...],
-            dimension_numbers=(((1,), (0,)), ((), ())),
-            preferred_element_type=jnp.float32,
-        )
-
-        @pl.when(ki == n_in - 1)
-        def _finish():
-            out_ref[...] = ((acc_ref[...] * xs_ref[...]) * ws_ref[...]).astype(
-                jnp.bfloat16
+    def _kernel(x_ref, xs_ref, ws_ref, w_hbm, out_ref, wbuf, sem, acc_ref):
+        def copy(j):
+            return pltpu.make_async_copy(
+                w_hbm.at[pl.ds(j * bk, bk), :],
+                wbuf.at[j % eff_nbuf],
+                sem.at[j % eff_nbuf],
             )
 
-    with jax.named_scope("glm_loop_decode_fp8_q_a_proj"):
+        for j in range(eff_nbuf):
+            copy(j).start()
+        for j in range(n_tiles):
+            copy(j).wait()
+            y = jax.lax.dot_general(
+                x_ref[:, j * bk : (j + 1) * bk],
+                wbuf[j % eff_nbuf],
+                _HBM_FP8_NN,
+                preferred_element_type=jnp.float32,
+            )
+            if j == 0:
+                acc_ref[...] = y
+            else:
+                acc_ref[...] += y
+            if j + eff_nbuf < n_tiles:
+                copy(j + eff_nbuf).start()
+        out_ref[...] = ((acc_ref[...] * xs_ref[...]) * ws_ref[...]).astype(jnp.bfloat16)
+
+    with jax.named_scope("glm_loop_decode_fp8_hbm_matmul"):
         return pl.pallas_call(
             _kernel,
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=0,
+                grid=(1,),
                 in_specs=[
-                    pl.BlockSpec((m, bk), lambda o, i: (0, i)),
-                    pl.BlockSpec((m, bn), lambda o, i: (0, 0)),
-                    pl.BlockSpec((bk, bn), lambda o, i: (i, o)),
-                    pl.BlockSpec((1, bn), lambda o, i: (0, o)),
+                    pl.BlockSpec((m, k_dim), lambda g: (0, 0)),
+                    pl.BlockSpec((m, 1), lambda g: (0, 0)),
+                    pl.BlockSpec((1, n_dim), lambda g: (0, 0)),
+                    pl.BlockSpec(memory_space=pltpu.HBM),
                 ],
-                out_specs=pl.BlockSpec((m, bn), lambda o, i: (0, o)),
-                scratch_shapes=[pltpu.VMEM((m, bn), jnp.float32)],
-                grid=(n_out, n_in),
+                out_specs=pl.BlockSpec((m, n_dim), lambda g: (0, 0)),
+                scratch_shapes=[
+                    pltpu.VMEM((eff_nbuf, bk, n_dim), jnp.float8_e4m3fn),
+                    pltpu.SemaphoreType.DMA((eff_nbuf,)),
+                    pltpu.VMEM((m, n_dim), jnp.float32),
+                ],
             ),
             out_shape=jax.ShapeDtypeStruct((m, n_dim), jnp.bfloat16),
-            compiler_params=pltpu.CompilerParams(
-                dimension_semantics=("parallel", "arbitrary"),
-                vmem_limit_bytes=_HBM_FP8_VMEM_LIMIT_BYTES,
-            ),
-        )(x_q_fp8, x_scale_2d, w_q, w_scale_2d)
+            compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",)),
+            name=f"glm_loop_decode_fp8_hbm_k{bk}_b{eff_nbuf}",
+        )(x_q_fp8, x_scale, w_scale_2d, w_q)
