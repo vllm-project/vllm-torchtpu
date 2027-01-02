@@ -205,20 +205,13 @@ def _moe_fn(
     return moe
 
 
-def _moe_plan(
-    remote_scatter: bool,
-    vmem_fraction: float | None,
-    acc_dtype: jnp.dtype | None = None,
-):
-    """The kernel's plan: remote scatter, the routing_gmm VMEM budget, and the
-    accumulator dtype when asked for, None to leave every choice to tokamax."""
+def _moe_plan(remote_scatter: bool, vmem_fraction: float | None):
+    """The kernel's plan: remote scatter and the routing_gmm VMEM budget when
+    asked for, None to leave every choice to tokamax."""
     gmm_plan = (
         None
-        if vmem_fraction is None and acc_dtype is None
-        else tk_gmm_plan.RoutingGmmPlan(
-            vmem_usage_fraction=vmem_fraction,
-            acc_dtype=acc_dtype,
-        )
+        if vmem_fraction is None
+        else tk_gmm_plan.RoutingGmmPlan(vmem_usage_fraction=vmem_fraction)
     )
     if not remote_scatter and gmm_plan is None:
         return None
@@ -236,9 +229,8 @@ def _build_op(
     use_sp: bool,
     vmem_fraction: float | None,
     weight_quant_dtype: jnp.dtype | None = None,
-    acc_dtype: jnp.dtype | None = None,
 ):
-    moe_plan = _moe_plan(remote_scatter, vmem_fraction, acc_dtype)
+    moe_plan = _moe_plan(remote_scatter, vmem_fraction)
     spec = _moe_spec(mesh, activation, use_sp)
     # A distinct name per configuration (the mesh and the expert order are the
     # process's EP group's): ops registered under one name share a dispatch
@@ -254,8 +246,6 @@ def _build_op(
     name = f"{ROUTING_MOE_OP_NAME}_{activation}_{scatter}_{tokens}{vmem}"
     if weight_quant_dtype is not None:
         name = f"{name}_{weight_quant_dtype.name}"
-    if acc_dtype is not None:
-        name = f"{name}_acc_{acc_dtype.name}"
     op = pallas.jax_op(
         name,
         _moe_fn(mesh, spec, moe_plan, mesh_expert_order, weight_quant_dtype),
@@ -294,7 +284,6 @@ def prebuild_routing_moe(
     activation: str,
     *,
     weight_quant_dtype: str | None = None,
-    acc_dtype: str | None = None,
 ) -> Any | None:
     """Build the routing MoE op for one layer, or None if TPU_USE_ROUTING_MOE is
     off. Raises for a layer it can't run rather than falling back to another
@@ -359,7 +348,6 @@ def prebuild_routing_moe(
         weight_quant_dtype=(
             None if weight_quant_dtype is None else jnp.dtype(weight_quant_dtype)
         ),
-        acc_dtype=None if acc_dtype is None else jnp.dtype(acc_dtype),
     )
 
 

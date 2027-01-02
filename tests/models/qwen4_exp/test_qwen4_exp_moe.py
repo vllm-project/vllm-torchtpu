@@ -28,8 +28,6 @@ import pytest
 import torch
 import torch.nn.functional as F
 from jax.sharding import PartitionSpec as P
-from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan_lib
-from tokamax._src.ops.experimental.routing_moe.layer import plan as moe_plan_lib
 from tokamax._src.ops.experimental.routing_moe.layer.plan import RoutingMoEPlan
 from torch import nn
 from vllm.model_executor.layers.fused_moe import UnquantizedFusedMoEMethod
@@ -71,12 +69,10 @@ class _StubRoutingMoEQuantMethod:
         *,
         scale_ndim: int | None = 4,
         weight_quant_dtype: str | None = "int4",
-        acc_dtype: str | None = "float32",
     ) -> None:
         self.carrier_enabled = False
         self._scale_ndim = scale_ndim
         self._weight_quant_dtype = weight_quant_dtype
-        self._acc_dtype = acc_dtype
 
     def enable_routing_moe_weight_carrier(self) -> None:
         self.carrier_enabled = True
@@ -88,10 +84,6 @@ class _StubRoutingMoEQuantMethod:
     @property
     def routing_moe_weight_quant_dtype(self) -> str | None:
         return self._weight_quant_dtype if self.carrier_enabled else None
-
-    @property
-    def routing_moe_acc_dtype(self) -> str | None:
-        return self._acc_dtype if self.carrier_enabled else None
 
 
 class _FakeGate(nn.Module):
@@ -800,16 +792,17 @@ def test_build_moe_rejects_plan_and_remote_scatter() -> None:
 def test_moe_block_wires_routing_moe_quant_method(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    qm = _StubRoutingMoEQuantMethod(
-        scale_ndim=4, weight_quant_dtype="int4", acc_dtype="float32"
-    )
+    qm = _StubRoutingMoEQuantMethod(scale_ndim=4, weight_quant_dtype="int4")
     assert isinstance(qm, moe_layer.RoutingMoEQuantMethod)
     _, build_calls = _make_stub_block(monkeypatch, quant_method=qm)
     assert qm.carrier_enabled is True
     assert len(build_calls) == 1
     assert build_calls[0]["scale_ndim"] == 4
     assert build_calls[0]["weight_quant_dtype"] == "int4"
-    assert build_calls[0]["acc_dtype"] == "float32"
+    # The block asks for no plan of its own: the accumulator dtype stays
+    # tokamax's choice, as for FP8 weights.
+    assert "moe_plan" not in build_calls[0]
+    assert "acc_dtype" not in build_calls[0]
 
 
 @pytest.mark.usefixtures("cpu_model_tests")
@@ -825,41 +818,7 @@ def test_compressed_tensors_w4_method_is_a_routing_moe_quant_method() -> None:
 
 
 @pytest.mark.usefixtures("cpu_model_tests")
-def test_merge_acc_dtype_preserves_existing_plan_fields() -> None:
-    f32 = jnp.dtype(jnp.float32)
-    bf16 = jnp.dtype(jnp.bfloat16)
-
-    assert moe_adapter._merge_acc_dtype(None, None) is None
-    assert moe_adapter._merge_acc_dtype(None, f32) == moe_plan_lib.RoutingMoEPlan(
-        gmm_plan=gmm_plan_lib.RoutingGmmPlan(acc_dtype=f32)
-    )
-
-    existing = moe_plan_lib.RoutingMoEPlan(
-        remote_scatter=True,
-        gmm_plan=gmm_plan_lib.RoutingGmmPlan(tile_m=128),
-    )
-    merged = moe_adapter._merge_acc_dtype(existing, f32)
-    assert merged == moe_plan_lib.RoutingMoEPlan(
-        remote_scatter=True,
-        gmm_plan=gmm_plan_lib.RoutingGmmPlan(tile_m=128, acc_dtype=f32),
-    )
-
-    explicit = moe_plan_lib.RoutingMoEPlan(
-        gmm_plan=gmm_plan_lib.RoutingGmmPlan(tile_m=128, acc_dtype=bf16)
-    )
-    assert moe_adapter._merge_acc_dtype(explicit, f32) == explicit
-
-    scatter_only = moe_plan_lib.RoutingMoEPlan(remote_scatter=True)
-    assert moe_adapter._merge_acc_dtype(
-        scatter_only, f32
-    ) == moe_plan_lib.RoutingMoEPlan(
-        remote_scatter=True,
-        gmm_plan=gmm_plan_lib.RoutingGmmPlan(acc_dtype=f32),
-    )
-
-
-@pytest.mark.usefixtures("cpu_model_tests")
-def test_build_moe_wires_effective_plan_logical_dtype_and_distinct_op_names(
+def test_build_moe_wires_logical_dtype_and_distinct_op_names(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     registered: list[tuple[str, Callable[..., jnp.ndarray]]] = []
@@ -920,42 +879,19 @@ def test_build_moe_wires_effective_plan_logical_dtype_and_distinct_op_names(
             scale_ndim=4,
             moe_plan=None,
             weight_quant_dtype="int4",
-            acc_dtype="float32",
-        )
-        moe_adapter.build_moe(
-            mesh=mesh,
-            ep_axis="ep",
-            tp_axis=None,
-            activation="silu",
-            sequence_parallel=False,
-            scale_ndim=4,
-            moe_plan=None,
-            weight_quant_dtype="int4",
-            acc_dtype="bfloat16",
-        )
-        moe_adapter.build_moe(
-            mesh=mesh,
-            ep_axis="ep",
-            tp_axis=None,
-            activation="silu",
-            sequence_parallel=False,
-            scale_ndim=4,
-            moe_plan=None,
-            weight_quant_dtype=None,
-            acc_dtype="float32",
         )
     finally:
         moe_adapter._build_moe_cached.cache_clear()
 
     names = [name for name, _ in registered]
-    assert len(set(names)) == 4
+    assert len(set(names)) == 2
 
-    _, int4_f32_fn = registered[1]
+    _, int4_fn = registered[1]
     raw_w1 = jnp.array([[[0, 3], [-5, 7]]], dtype=jnp.int4)
     raw_w2 = jnp.array([[[-8, 1], [2, -1]]], dtype=jnp.int4)
     w1_carrier = jax.lax.bitcast_convert_type(raw_w1, jnp.float4_e2m1fn)
     w2_carrier = jax.lax.bitcast_convert_type(raw_w2, jnp.float4_e2m1fn)
-    int4_f32_fn(
+    int4_fn(
         jnp.zeros((1, 2), jnp.bfloat16),
         jnp.ones((1, 1), jnp.bfloat16),
         jnp.zeros((1, 1), jnp.int32),
@@ -971,9 +907,9 @@ def test_build_moe_wires_effective_plan_logical_dtype_and_distinct_op_names(
     assert call["w1"] is w1_carrier
     assert call["w2"] is w2_carrier
     assert call["logical_weight_dtype"] == jnp.dtype(jnp.int4)
-    assert call["plan"] == moe_plan_lib.RoutingMoEPlan(
-        gmm_plan=gmm_plan_lib.RoutingGmmPlan(acc_dtype=jnp.dtype(jnp.float32))
-    )
+    # The same plan as for FP8 weights below: the accumulator dtype stays
+    # tokamax's choice.
+    assert call["plan"] is None
 
     # Unset dtypes stay unset: FP8 weights reach tokamax untouched, with its
     # own plan. numpy reads None as float64, so these check identity.
@@ -1185,10 +1121,10 @@ def test_build_moe_tpu_int4_carrier_matches_reference(
         x_cpu, topk_w_cpu, topk_ids_cpu, w1_q, w2_q, w1_scale_cpu, w2_scale_cpu
     )
     # Measured on TPU v8i with tokamax 0.0.20, the same on two runs:
-    # relative L2 of 0.53% for groups of 128 and 3.7% per channel, and a worst
-    # element at 0.40 and 0.52 of its tolerance. Each bound is about twice that.
+    # relative L2 of 0.65% for groups of 128 and 3.8% per channel, and a worst
+    # element at 0.56 of its tolerance for both. Each bound is about twice that.
     if strategy == "group":
-        rtol, atol, max_rel_l2 = 2e-2, 2e-2, 1e-2
+        rtol, atol, max_rel_l2 = 2e-2, 2e-2, 1.5e-2
     else:
         rtol, atol, max_rel_l2 = 1e-1, 1e-1, 8e-2
 
@@ -1221,7 +1157,6 @@ def test_build_moe_tpu_int4_carrier_matches_reference(
         scale_ndim=method.routing_moe_scale_ndim,
         moe_plan=None,
         weight_quant_dtype=method.routing_moe_weight_quant_dtype,
-        acc_dtype=method.routing_moe_acc_dtype,
     )
     assert reduce_output is True
 

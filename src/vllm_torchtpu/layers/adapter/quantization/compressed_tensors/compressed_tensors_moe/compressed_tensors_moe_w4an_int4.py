@@ -178,10 +178,6 @@ class VllmCompressedTensorsW4ANInt4MoEMethod(
         return "int4" if self._use_routing_moe_layout else None
 
     @property
-    def routing_moe_acc_dtype(self) -> str | None:
-        return "float32" if self._use_routing_moe_layout else None
-
-    @property
     def is_monolithic(self) -> bool:
         return True
 
@@ -491,7 +487,6 @@ class VllmCompressedTensorsW4ANInt4MoEMethod(
                     layer,
                     activation=activation_str,
                     weight_quant_dtype=self.routing_moe_weight_quant_dtype,
-                    acc_dtype=self.routing_moe_acc_dtype,
                 ),
             )
             return

@@ -180,14 +180,6 @@ def test_plan_leaves_unset_choices_to_tokamax(remote_scatter, fraction, want):
     assert bridge._moe_plan(remote_scatter, fraction) == want
 
 
-def test_plan_combines_vmem_fraction_and_acc_dtype():
-    f32 = jnp.dtype(jnp.float32)
-    assert bridge._moe_plan(True, 0.6, f32) == tk_plan.RoutingMoEPlan(
-        remote_scatter=True,
-        gmm_plan=tk_gmm_plan.RoutingGmmPlan(vmem_usage_fraction=0.6, acc_dtype=f32),
-    )
-
-
 @pytest.mark.parametrize("fraction", [None, 0.6], ids=["unset", "set"])
 def test_prebuild_hands_the_vmem_fraction_to_the_op(fraction):
     seen = []
@@ -402,24 +394,15 @@ def test_identity_ep_order_needs_no_relabelling():
 
 
 @pytest.mark.parametrize(
-    "weight_quant_dtype, acc_dtype, want",
+    "weight_quant_dtype, want",
     [
-        (
-            "int4",
-            "float32",
-            {
-                "weight_quant_dtype": jnp.dtype(jnp.int4),
-                "acc_dtype": jnp.dtype(jnp.float32),
-            },
-        ),
+        ("int4", jnp.dtype(jnp.int4)),
         # What FP8 layers pass: no dtype may be made up for them.
-        (None, None, {"weight_quant_dtype": None, "acc_dtype": None}),
+        (None, None),
     ],
-    ids=["int4_float32", "unset"],
+    ids=["int4", "unset"],
 )
-def test_prebuild_forwards_weight_quant_and_acc_dtypes(
-    weight_quant_dtype, acc_dtype, want
-):
+def test_prebuild_forwards_weight_quant_dtype(weight_quant_dtype, want):
     seen_kw = []
     layer = _layer()
     mesh = SimpleNamespace(shape={bridge.EP_AXIS_NAME: _STUB_EP})
@@ -442,20 +425,18 @@ def test_prebuild_forwards_weight_quant_and_acc_dtypes(
                 layer,
                 activation="silu",
                 weight_quant_dtype=weight_quant_dtype,
-                acc_dtype=acc_dtype,
             )
             == "op"
         )
     (kw,) = seen_kw
-    assert kw.keys() == want.keys()
-    for key, value in want.items():
-        # numpy reads None as float64, so `==` can't tell an unset dtype from
-        # one made up by jnp.dtype(None).
-        if value is None:
-            assert kw[key] is None
-        else:
-            assert kw[key] is not None
-            assert kw[key] == value
+    assert kw.keys() == {"weight_quant_dtype"}
+    # numpy reads None as float64, so `==` can't tell an unset dtype from one
+    # made up by jnp.dtype(None).
+    if want is None:
+        assert kw["weight_quant_dtype"] is None
+    else:
+        assert kw["weight_quant_dtype"] is not None
+        assert kw["weight_quant_dtype"] == want
 
 
 @pytest.mark.parametrize("use_sp", [True, False], ids=["distinct", "replicated"])
@@ -474,8 +455,9 @@ def test_moe_spec_is_one_tokamax_accepts(use_sp):
     ids=["default_vmem", "vmem_0.6"],
 )
 def test_build_op_wires_plan_name_and_logical_weight_dtype(vmem_fraction, vmem_suffix):
-    """_build_op builds RoutingGmmPlan(acc_dtype) and a distinct op name, and
-    hands the carrier weights to tokamax with their logical dtype."""
+    """_build_op gives an INT4 op its own name and hands the carrier weights to
+    tokamax with their logical dtype. Its plan is the one an FP8 op gets: the
+    accumulator dtype stays tokamax's choice."""
     mesh = SimpleNamespace(shape={bridge.EP_AXIS_NAME: _STUB_EP})
     captured = {}
 
@@ -519,7 +501,6 @@ def test_build_op_wires_plan_name_and_logical_weight_dtype(vmem_fraction, vmem_s
             False,
             vmem_fraction,
             weight_quant_dtype=jnp.dtype(jnp.int4),
-            acc_dtype=jnp.dtype(jnp.float32),
         )
         raw_w1 = jnp.array([[[0, 3], [-5, 7]]], dtype=jnp.int4)
         raw_w2 = jnp.array([[[-8, 1], [2, -1]]], dtype=jnp.int4)
@@ -536,16 +517,17 @@ def test_build_op_wires_plan_name_and_logical_weight_dtype(vmem_fraction, vmem_s
             jnp.zeros((1,), jnp.int32),
         )
 
-    expected_plan = tk_plan.RoutingMoEPlan(
-        remote_scatter=None,
-        gmm_plan=tk_gmm_plan.RoutingGmmPlan(
-            vmem_usage_fraction=vmem_fraction,
-            acc_dtype=jnp.dtype(jnp.float32),
-        ),
+    expected_plan = (
+        None
+        if vmem_fraction is None
+        else tk_plan.RoutingMoEPlan(
+            remote_scatter=None,
+            gmm_plan=tk_gmm_plan.RoutingGmmPlan(vmem_usage_fraction=vmem_fraction),
+        )
     )
     assert (
         captured["name"]
-        == f"pallas::routing_moe_silu_local_replicated{vmem_suffix}_int4_acc_float32"
+        == f"pallas::routing_moe_silu_local_replicated{vmem_suffix}_int4"
     )
     assert len(modular_calls) == 1
     args, kwargs = modular_calls[0]
@@ -553,6 +535,7 @@ def test_build_op_wires_plan_name_and_logical_weight_dtype(vmem_fraction, vmem_s
     assert args[4] is w2_carrier
     assert kwargs["logical_weight_dtype"] == jnp.dtype(jnp.int4)
     assert kwargs["plan"] == expected_plan
+    assert kwargs["plan"] is None or kwargs["plan"].gmm_plan.acc_dtype is None
 
 
 def test_relabel_table():
@@ -694,7 +677,7 @@ def test_op_body_int4_carrier_matches_a_reference(
     the same INT4 weights, on a 2-device EP mesh. With groups of 128 inputs
     the kernel dequantizes the weights; with groups of 512 it quantizes the
     activations to FP8 instead, so the bound is wider. Half of the rows are
-    padded and accumulation is float32, as the quant method asks for.
+    padded. The plan leaves the accumulator dtype to tokamax, as serving does.
     remote_scatter=False leaves the plan's field unset, as serving does, and
     tokamax resolves an unset field to local scatter."""
     ep, local, hidden, inter, topk, rows = 2, 4, 1024, 512, 2, 16
@@ -720,7 +703,7 @@ def test_op_body_int4_carrier_matches_a_reference(
         # The float4 array whose bits are q's two's-complement nibbles.
         return (q.astype(np.uint8) & 0xF).view(jnp.float4_e2m1fn)
 
-    moe_plan = bridge._moe_plan(remote_scatter, None, jnp.dtype(jnp.float32))
+    moe_plan = bridge._moe_plan(remote_scatter, None)
     moe = bridge._moe_fn(mesh, spec, moe_plan, None, jnp.dtype(jnp.int4))
     out = jax.jit(moe)(
         put(x, spec.act_pspec),
@@ -749,8 +732,8 @@ def test_op_body_int4_carrier_matches_a_reference(
     np.testing.assert_array_equal(got[pad], 0.0)
     rel_l2 = np.linalg.norm(got - want) / np.linalg.norm(want)
     # Measured on TPU v8i with tokamax 0.0.20, the same on two runs:
-    # groups of 128, 0.5% with local scatter and 2.1% with remote scatter, whose
-    # rows travel as FP8; groups of 512, 4.0% to 5.1%. Each bound is about
+    # groups of 128, 0.6% with local scatter and 2.1% with remote scatter, whose
+    # rows travel as FP8; groups of 512, 4.0% to 5.2%. Each bound is about
     # twice the worst case it covers. Reading the carrier as FP4 gives over 900%.
     bound = {128: 5e-2 if remote_scatter else 1.5e-2, 512: 1e-1}[group]
     assert rel_l2 < bound

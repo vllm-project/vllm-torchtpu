@@ -933,10 +933,8 @@ def test_routing_moe_int4_zero_requant():
     )
     assert method.routing_moe_scale_ndim == 4
     assert method.routing_moe_weight_quant_dtype is None
-    assert method.routing_moe_acc_dtype is None
     method.enable_routing_moe_weight_carrier()
     assert method.routing_moe_weight_quant_dtype == "int4"
-    assert method.routing_moe_acc_dtype == "float32"
 
     loader = layer.w13_weight_packed.weight_loader
     ref_w13_q, ref_w13_s, ref_w2_q, ref_w2_s = [], [], [], []
@@ -1075,8 +1073,8 @@ def test_tpu_use_routing_moe_arms_and_runs_routing_moe():
     prebuild_calls = []
     forward_calls = []
 
-    def _fake_prebuild(lyr, *, activation, weight_quant_dtype=None, acc_dtype=None):
-        prebuild_calls.append((lyr, activation, weight_quant_dtype, acc_dtype))
+    def _fake_prebuild(lyr, *, activation, weight_quant_dtype=None):
+        prebuild_calls.append((lyr, activation, weight_quant_dtype))
         return "armed_op"
 
     def _fake_routing_moe(owner, lyr, x, topk_w, topk_ids):
@@ -1103,7 +1101,7 @@ def test_tpu_use_routing_moe_arms_and_runs_routing_moe():
         method.process_weights_after_loading(layer)
         check_spy.assert_called_once_with(layer)
         assert method.supports_internal_mk is True
-        assert prebuild_calls == [(layer, "silu", "int4", "float32")]
+        assert prebuild_calls == [(layer, "silu", "int4")]
 
         layer.hash_indices_table = torch.tensor([[1, 0], [0, 1], [1, 1]])
         x = torch.zeros(3, 256, dtype=torch.bfloat16)

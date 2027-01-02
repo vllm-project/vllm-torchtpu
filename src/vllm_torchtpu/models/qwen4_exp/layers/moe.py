@@ -61,9 +61,6 @@ class RoutingMoEQuantMethod(Protocol):
     @property
     def routing_moe_weight_quant_dtype(self) -> str | None: ...
 
-    @property
-    def routing_moe_acc_dtype(self) -> str | None: ...
-
 
 def _resolve_scale_ndim(quant_method: object) -> int | None:
     """Returns the runtime scale rank for supported MoE quant methods."""
@@ -170,11 +167,9 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
         # registered at module level like other local only kernels.
         quant_method = experts.quant_method
         weight_quant_dtype: str | None = None
-        acc_dtype: str | None = None
         if isinstance(quant_method, RoutingMoEQuantMethod):
             quant_method.enable_routing_moe_weight_carrier()
             weight_quant_dtype = quant_method.routing_moe_weight_quant_dtype
-            acc_dtype = quant_method.routing_moe_acc_dtype
         self._moe, self._moe_output_complete = build_moe(
             mesh=mesh,
             ep_axis=ep_axis,
@@ -184,7 +179,6 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
             scale_ndim=self._scale_ndim,
             remote_scatter=remote_scatter,
             weight_quant_dtype=weight_quant_dtype,
-            acc_dtype=acc_dtype,
         )
 
     def _unsupported(self, hidden_size: int) -> str:

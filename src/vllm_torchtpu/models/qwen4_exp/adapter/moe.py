@@ -15,7 +15,6 @@
 
 from __future__ import annotations
 
-import dataclasses
 import functools
 import hashlib
 import logging
@@ -25,7 +24,6 @@ from typing import TYPE_CHECKING
 import jax.numpy as jnp
 import torch
 from tokamax._src.ops.experimental.routing_moe.common import spec as tensor_spec
-from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan_lib
 from tokamax._src.ops.experimental.routing_moe.layer import modular, plan
 from tokamax._src.ops.experimental.routing_moe.layer import spec as moe_spec
 from torch.tpu import pallas
@@ -36,26 +34,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from jax.sharding import Mesh
-
-
-def _merge_acc_dtype(
-    moe_plan: plan.RoutingMoEPlan | None,
-    acc_dtype: jnp.dtype | None,
-) -> plan.RoutingMoEPlan | None:
-    """Applies ``acc_dtype`` to ``moe_plan.gmm_plan`` when unset."""
-    if acc_dtype is None:
-        return moe_plan
-    base_gmm = None if moe_plan is None else moe_plan.gmm_plan
-    if base_gmm is not None and base_gmm.acc_dtype is not None:
-        return moe_plan
-    gmm_plan = (
-        gmm_plan_lib.RoutingGmmPlan(acc_dtype=acc_dtype)
-        if base_gmm is None
-        else dataclasses.replace(base_gmm, acc_dtype=acc_dtype)
-    )
-    if moe_plan is None:
-        return plan.RoutingMoEPlan(gmm_plan=gmm_plan)
-    return dataclasses.replace(moe_plan, gmm_plan=gmm_plan)
 
 
 def _representative_spec(
@@ -147,7 +125,6 @@ def build_moe(
     moe_plan: plan.RoutingMoEPlan | None = None,
     remote_scatter: bool = False,
     weight_quant_dtype: str | None = None,
-    acc_dtype: str | None = None,
 ) -> tuple[Callable[..., torch.Tensor], bool]:
     """Builds the routed experts of a model as a function of torch tensors.
 
@@ -165,8 +142,6 @@ def build_moe(
         passing a non-None moe_plan.
       weight_quant_dtype: Optional logical weight dtype name when weights use a
         same-bitwidth carrier dtype.
-      acc_dtype: Optional GMM accumulator dtype name (``"bfloat16"`` or
-        ``"float32"``).
 
     Returns:
       A ``(moe, reduce_output)`` pair where ``reduce_output`` reports whether
@@ -189,9 +164,6 @@ def build_moe(
         if moe_plan is not None:
             raise ValueError("Pass moe_plan or remote_scatter, not both.")
         moe_plan = plan.RoutingMoEPlan(remote_scatter=True)
-    effective_plan = _merge_acc_dtype(
-        moe_plan, None if acc_dtype is None else jnp.dtype(acc_dtype)
-    )
     return _build_moe_cached(
         mesh=mesh,
         ep_axis=ep_axis,
@@ -199,7 +171,7 @@ def build_moe(
         activation=activation,
         sequence_parallel=sequence_parallel,
         scale_ndim=scale_ndim,
-        moe_plan=effective_plan,
+        moe_plan=moe_plan,
         weight_quant_dtype=(
             None if weight_quant_dtype is None else jnp.dtype(weight_quant_dtype)
         ),
