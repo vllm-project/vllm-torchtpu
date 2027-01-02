@@ -63,10 +63,12 @@ from vllm_torchtpu.kernels.index_selection.fp8.dense_logits import (
 )
 
 # Queries per scorer call during prefill: bounds the [rows, pools] fp32 score
-# block (256 x 50K pools at 200K context is 51 MB). Unroll at most 16 chunks in
-# Python (widening the chunk above 4096 tokens) so `streaming_topk` never sits
-# inside an HLO `while` loop (`sparse_core/lowering_emitter` requires top-level
-# `block_order` buffers when `score_width > 16384`).
+# blocks, two of them live at once (256 x 50K pools at 200K context is 51 MB
+# each, proportionally more for a widened chunk). Unroll at most 16 chunks in
+# Python (widening the chunk to local / 16 rows above 4096 tokens) so
+# `streaming_topk` never sits inside an HLO `while` loop
+# (`sparse_core/lowering_emitter` requires top-level `block_order` buffers
+# when `score_width > 16384`).
 _PREFILL_QUERY_CHUNK = 256
 _PREFILL_MAX_CHUNKS = 16
 # Rows up to which a [rows, rows] compare finds query-group starts faster than a sort.
@@ -492,8 +494,8 @@ def glm53_dsa_indexer_select(
         chunk = max(_PREFILL_QUERY_CHUNK, -(-local // _PREFILL_MAX_CHUNKS))
         chunk = -(-chunk // 16) * 16
 
-        def packed_rows(q8: jax.Array, start: int, count: int) -> jax.Array:
-            scores = fp8_paged_mqa_logits(
+        def chunk_scores(q8: jax.Array, start: int, count: int) -> jax.Array:
+            return fp8_paged_mqa_logits(
                 q8,
                 banks,
                 w,
@@ -510,6 +512,8 @@ def glm53_dsa_indexer_select(
                 fill_dead_tiles=fill_dead_tiles,
                 interpret=scorer_interpret,
             )
+
+        def chunk_rows(scores: jax.Array, start: int, count: int) -> jax.Array:
             ids = selection.select_pools(
                 scores,
                 local_clipped[start : start + count],
@@ -525,14 +529,26 @@ def glm53_dsa_indexer_select(
             return kpool.pack_pools(ids, row_pos, kpool=kp)
 
         if local <= chunk:
-            return packed_rows(q8, 0, local)
+            return chunk_rows(chunk_scores(q8, 0, local), 0, local)
+        # Chunk i's scorer waits on chunk i - 2's selection, not chunk i - 1's:
+        # the SparseCore top-k of chunk i - 1 runs beside it, and at most two
+        # score blocks are live.
         out = jnp.full((local, selected), kpool.PACKED_POOL_NONE, jnp.int32)
+
+        def write(out, scores, start, count):
+            return out.at[start : start + count].set(chunk_rows(scores, start, count))
+
+        pending = None
         for begin in range(0, local, chunk):
-            if begin > 0:
+            if begin > chunk:
                 out, q8 = jax.lax.optimization_barrier((out, q8))
             cur = min(chunk, local - begin)
-            out = out.at[begin : begin + cur].set(packed_rows(q8, begin, cur))
-        return out
+            scores = chunk_scores(q8, begin, cur)
+            if pending is not None:
+                out = write(out, *pending)
+            pending = (scores, begin, cur)
+        assert pending is not None
+        return write(out, *pending)
 
     # No short-context branch: a row with at most `selected` visible pools
     # selects all of them either way, and a conditional would wall the scorer

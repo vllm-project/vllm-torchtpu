@@ -348,7 +348,7 @@ def test_indexer_core_donates_aux():
     assert "(0, {}" in alias
 
 
-@pytest.mark.parametrize("tokens", (48, 512))
+@pytest.mark.parametrize("tokens", (48, 512, 768))
 def test_multi_chunk_200k_lowers_without_while_around_streaming_topk(tokens):
     """At 200K context (`score_width=50000 > 16384`), `streaming_topk` must not
     sit inside an HLO `while` (`fori_loop`), which fails SparseCore lowering.
@@ -417,9 +417,9 @@ def test_multi_chunk_200k_lowers_without_while_around_streaming_topk(tokens):
         while_block = mlir[idx : end + 1]
         assert "streaming_topk" not in while_block
         pos_idx = end + 1
-    expected_calls = 1 if tokens <= 256 else 2
-    assert mlir.count("call @streaming_topk") == expected_calls
-    if tokens > 256:
+    assert mlir.count("call @streaming_topk") == -(-tokens // 256)
+    # A chunk's scorer waits on the selection two chunks back.
+    if tokens > 2 * 256:
         assert "stablehlo.optimization_barrier" in mlir
 
 
