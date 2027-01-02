@@ -185,6 +185,19 @@ def mixes_from_stack(x_bf16: jax.Array, fn_stack: jax.Array) -> jax.Array:
     return r[:, :m3] + r[:, m3 : 2 * m3] + r[:, 2 * m3 :]
 
 
+def mixes_from_stack_t(x_bf16: jax.Array, fn_stack: jax.Array) -> jax.Array:
+    """``mixes_from_stack`` transposed: (hc_mult3, tb) f32, the tokens on lanes.
+
+    hc_mult3 is a multiple of the f32 sublane tile, so each chunk's product is
+    whole vregs here and the chunks add without the lane rotations
+    ``mixes_from_stack`` pays. The same sums, bitwise.
+    """
+    m3 = fn_stack.shape[0] // 3
+    dn = (((1,), (1,)), ((), ()))
+    r = jax.lax.dot_general(x_bf16, fn_stack, dn, preferred_element_type=jnp.float32).T
+    return r[:m3] + r[m3 : 2 * m3] + r[2 * m3 :]
+
+
 # Rows of the lane-dense gate table the in-block gates read.
 GATE_TABLE_SCALE_ROW = 0
 GATE_TABLE_BASE_ROW = 1
@@ -348,15 +361,55 @@ def mhc_gate_logits_in_block(
     return pre_mix, post_mix, logits[:, 2 * m :]
 
 
+def mhc_gate_logits_t(
+    mixes_t: jax.Array,
+    sqrsum: jax.Array,
+    gate_table_block: jax.Array,
+    hc_mult: int,
+    hidden_size: int,
+    rms_eps: float,
+    hc_pre_eps: float,
+    hc_post_mult_value: float,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """``mhc_gate_logits_in_block`` on ``mixes_from_stack_t``'s (hc_mult3, tb)
+    mixes: (pre_mix (tb, M), post_mix (tb, M), the comb logits (M * M, tb)
+    with the tokens on lanes, for ``comb_sinkhorn_t``). The same ops per
+    element, so bitwise the same values."""
+    m = hc_mult
+    hc_mult3, tokens = mixes_t.shape
+    inv_rms = jax.lax.rsqrt(sqrsum / (m * hidden_size) + rms_eps)
+    inv_rms_t = jnp.broadcast_to(inv_rms, (tokens, GATE_TABLE_SHAPE[1])).T[:1]
+    table_t = gate_table_block.T
+    scale_t = table_t[:hc_mult3, GATE_TABLE_SCALE_ROW : GATE_TABLE_SCALE_ROW + 1]
+    base_t = table_t[:hc_mult3, GATE_TABLE_BASE_ROW : GATE_TABLE_BASE_ROW + 1]
+    logits_t = mixes_t * inv_rms_t * scale_t + base_t
+    gates = jnp.concatenate(
+        [
+            jax.nn.sigmoid(logits_t[:m]) + hc_pre_eps,
+            jax.nn.sigmoid(logits_t[m : 2 * m]) * hc_post_mult_value,
+        ]
+    ).T
+    return gates[:, :m], gates[:, m:], logits_t[2 * m :]
+
+
+def comb_sinkhorn_t(
+    comb_logits_t: jax.Array,
+    hc_mult: int,
+    hc_sinkhorn_eps: float,
+    sinkhorn_repeat: int,
+) -> jax.Array:
+    """The comb mix (tb, M * M) row-major from its (M * M, tb) logits."""
+    return _sinkhorn_tokens_on_lanes(
+        comb_logits_t, hc_mult, hc_sinkhorn_eps, sinkhorn_repeat
+    ).T
+
+
 def comb_sinkhorn_in_block(
     comb_logits: jax.Array, hc_mult: int, hc_sinkhorn_eps: float, sinkhorn_repeat: int
 ) -> jax.Array:
     """The comb mix (tb, M * M) row-major from its logits, the Sinkhorn
     with the tokens on lanes."""
-    comb_t = _sinkhorn_tokens_on_lanes(
-        comb_logits.T, hc_mult, hc_sinkhorn_eps, sinkhorn_repeat
-    )
-    return comb_t.T
+    return comb_sinkhorn_t(comb_logits.T, hc_mult, hc_sinkhorn_eps, sinkhorn_repeat)
 
 
 def rms_norm_in_block(x_bf16: jax.Array, weight: jax.Array, eps: float) -> jax.Array:

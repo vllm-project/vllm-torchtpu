@@ -107,3 +107,31 @@ def test_outputs_in_hbm_is_bit_exact_in_interpret_mode() -> None:
         got = fpp.fused_post_pre_gated(*args, *consts, streams_in_hbm=True)
     for g, w in zip(jax.tree.leaves(got), jax.tree.leaves(want), strict=True):
         np.testing.assert_array_equal(np.asarray(g), np.asarray(w))
+
+
+def test_tokens_on_lanes_gates_are_the_row_layout_gates_transposed() -> None:
+    """``mixes_from_stack_t`` / ``mhc_gate_logits_t`` (the decode seam's
+    layout) against ``mixes_from_stack`` / ``mhc_gate_logits_in_block``."""
+    import jax.numpy as jnp
+    import numpy as np
+
+    tokens, k, hc_mult = 16, 512, 4
+    hc_mult3 = (2 + hc_mult) * hc_mult
+    rng = np.random.default_rng(3)
+    x = jnp.asarray(rng.standard_normal((tokens, k)), jnp.bfloat16)
+    fn_stack = jnp.asarray(rng.standard_normal((3 * hc_mult3, k)) * 0.01, jnp.bfloat16)
+    sqrsum = jnp.asarray(rng.uniform(1.0, 2.0, (tokens, 1)), jnp.float32)
+    table = jnp.asarray(rng.uniform(0.5, 1.5, utils.GATE_TABLE_SHAPE), jnp.float32)
+    consts = (hc_mult, k // hc_mult, 1e-6, 1e-6, 2.0)
+
+    mixes = utils.mixes_from_stack(x, fn_stack)
+    mixes_t = utils.mixes_from_stack_t(x, fn_stack)
+    np.testing.assert_array_equal(np.asarray(mixes_t), np.asarray(mixes).T)
+
+    want = utils.mhc_gate_logits_in_block(mixes, sqrsum, table, *consts)
+    got = utils.mhc_gate_logits_t(mixes_t, sqrsum, table, *consts)
+    # The same ops per element (bitwise on TPU); a CPU build may contract a
+    # multiply-add in one layout and not the other.
+    for g, w in zip(got, (want[0], want[1], want[2].T), strict=True):
+        assert g.shape == w.shape
+        np.testing.assert_allclose(np.asarray(g), np.asarray(w), rtol=2e-7, atol=0)

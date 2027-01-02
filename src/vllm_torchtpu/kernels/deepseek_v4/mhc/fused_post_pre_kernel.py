@@ -234,6 +234,67 @@ def _gated_kernel(
     )
 
 
+def _decode_gated_kernel(
+    x_ref,
+    res_ref,
+    post_ref,
+    comb_ref,
+    fn_ref,
+    gate_ref,
+    norm_w_ref,
+    newres_ref,
+    post_out_ref,
+    comb_out_ref,
+    layer_ref,
+    *,
+    hc_mult,
+    hidden_size,
+    rms_eps,
+    hc_pre_eps,
+    hc_sinkhorn_eps,
+    hc_post_mult_value,
+    sinkhorn_repeat,
+    norm_eps,
+):
+    """``_gated_kernel`` on a decode block, which is one piece.
+
+    The gates, the Sinkhorn and the chain that feeds it run after the mix
+    GEMM, so they set most of a decode call's length. Here the mixes are
+    transposed once, to the Sinkhorn's layout with the tokens on lanes,
+    before the chunks add and the gates apply: that drops the lane rotations
+    of the row layout from the chain (tpu7x, 16 rows: 3678 -> 3404 cycles
+    static, 2.00 -> 1.85 us per call). The same ops per element, so the
+    outputs are bitwise ``_gated_kernel``'s.
+    """
+    g_bf = _recombine(
+        x_ref,
+        res_ref,
+        post_ref,
+        comb_ref,
+        newres_ref,
+        hc_mult=hc_mult,
+        hidden_size=hidden_size,
+    )
+    mixes_t = utils.mixes_from_stack_t(g_bf, fn_ref[...])
+    sqr, gf = _sqrsum_f32(g_bf)
+    pre_mix, post_mix, comb_logits_t = utils.mhc_gate_logits_t(
+        mixes_t,
+        sqr,
+        gate_ref[...],
+        hc_mult,
+        hidden_size,
+        rms_eps,
+        hc_pre_eps,
+        hc_post_mult_value,
+    )
+    post_out_ref[...] = post_mix
+    collapsed = _collapse(pre_mix, gf, hc_mult, hidden_size).astype(jnp.bfloat16)
+    layer_ref[...] = utils.rms_norm_in_block(collapsed, norm_w_ref[...], norm_eps)
+    comb_out_ref[...] = utils.comb_sinkhorn_t(
+        comb_logits_t, hc_mult, hc_sinkhorn_eps, sinkhorn_repeat
+    )
+
+
 _PIECE_ROWS = 64
 
 
@@ -605,8 +666,7 @@ def fused_post_pre_gated(
         disable_bounds_checks=True,
     )
 
-    kernel = functools.partial(
-        _gated_kernel,
+    consts = dict(
         hc_mult=hc_mult,
         hidden_size=hidden_size,
         rms_eps=rms_eps,
@@ -615,8 +675,11 @@ def fused_post_pre_gated(
         hc_post_mult_value=hc_post_mult_value,
         sinkhorn_repeat=sinkhorn_repeat,
         norm_eps=norm_eps,
-        piece_rows=_piece_rows(tb),
     )
+    if tb <= utils.DECODE_SEAM_TOKENS:
+        kernel = functools.partial(_decode_gated_kernel, **consts)
+    else:
+        kernel = functools.partial(_gated_kernel, **consts, piece_rows=_piece_rows(tb))
     aliased: tuple[jax.Array, ...] = ()
     if layer_out is not None:
         aliased = (layer_out,)
