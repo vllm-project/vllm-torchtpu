@@ -225,11 +225,8 @@ def step_eligible(
     Of the logprobs requests, only ``logprobs=0`` in ``raw_logprobs`` mode
     (the sampled token alone) is served from the shards.
     """
-    if (
-        input_batch.all_greedy
-        or input_batch.max_num_logprobs not in (None, 0)
-        or (input_batch.max_num_logprobs == 0 and logprobs_mode != "raw_logprobs")
-        or token_id_logprobs.has_active(input_batch.logprob_token_ids)
+    if input_batch.all_greedy or token_id_logprobs.step_reports_logprobs(
+        input_batch, allow_sampled_raw=True, logprobs_mode=logprobs_mode
     ):
         return False
     if _has_structured_output(input_batch, requests):

@@ -3841,6 +3841,18 @@ class TPUModelRunner(GPUModelRunner):
             return self.pcp_manager.maybe_select_logits_hidden_states(hidden_states)
         return None
 
+    def _can_skip_grammar_rows(self) -> bool:
+        """Whether GRAMMAR drafts can skip the LM head this step.
+
+        Logprobs (top-k or logprob_token_ids) and min_tokens read every verify
+        row by position, so GRAMMAR rows stay in logits when any is active.
+        """
+        return (
+            gaad.is_enabled(self.vllm_config)
+            and not token_id_logprobs.step_reports_logprobs(self.input_batch)
+            and not self._min_tokens
+        )
+
     def _prepare_inputs(
         self,
         scheduler_output: "SchedulerOutput",
@@ -4224,6 +4236,7 @@ class TPUModelRunner(GPUModelRunner):
                             scheduler_output, "scheduled_spec_decode_flags", None
                         ),
                         start_index=start_index,
+                        skip_grammar_rows=self._can_skip_grammar_rows(),
                     )
                 )
 
@@ -9183,6 +9196,24 @@ class TPUModelRunner(GPUModelRunner):
                         warm_draft_flags=warm_draft_flags,
                     )
                 )
+                if gaad.is_enabled(self.vllm_config):
+                    idx = bisect.bisect_left(self.num_reqs_paddings, num_reqs)
+                    prev_num_reqs = self.num_reqs_paddings[idx - 1] if idx > 0 else 0
+                    # GaaD computes logits only for MODEL and bonus rows, so the
+                    # gather also reads from fewer rows: every smaller bucket that
+                    # still holds more than prev_num_reqs rows.
+                    for num_rows in self.num_tokens_paddings:
+                        if num_rows >= num_tokens:
+                            break
+                        if num_rows <= prev_num_reqs:
+                            continue
+                        synchronize_tensors(
+                            self.spec_gather_bonus_and_target_logits(
+                                self._dummy_logits(num_rows),
+                                bonus_logits_indices,
+                                target_logits_indices,
+                            )
+                        )
                 warm_temps = torch.zeros(
                     (num_tokens, 1),
                     dtype=self._hidden_states_dtype,
@@ -11026,9 +11057,13 @@ def _precompile_row_indexed_logits(
 ) -> None:
     """Warm a row-indexed logits or top-tokens subgraph over token and row buckets."""
     hsize = runner.model_config.get_hidden_size()
-    # A verify chunk has at least one draft plus its bonus (>= 2 rows); skip
-    # bucket 1 if compile_sizes holds it (matching _async_spec_glue_shapes).
-    verify_paddings = [t for t in runner._verify_logits_paddings() if t >= 2]
+    # A verify chunk has at least one draft plus its bonus (>= 2 rows), or
+    # only the 1 bonus row when GaaD skips every GRAMMAR draft row; skip
+    # bucket 1 otherwise (matching _async_spec_glue_shapes).
+    min_verify_rows = 1 if gaad.is_enabled(runner.vllm_config) else 2
+    verify_paddings = [
+        t for t in runner._verify_logits_paddings() if t >= min_verify_rows
+    ]
     with runner._precompile_timed(name):
         for num_tokens in runner.num_tokens_paddings:
             dummy_hidden = torch.zeros(

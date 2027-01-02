@@ -1878,6 +1878,108 @@ def test_structured_output_spec_decode_correctness_greedy(
             wait_for_tpu_release()
 
 
+def _count_skipped_grammar_rows(worker) -> None:
+    """Count _skip_grammar_rows calls and dropped GRAMMAR rows in generate."""
+    manager = worker.model_runner.spec_decode_manager
+    orig = manager._skip_grammar_rows
+    manager.num_skip_grammar_calls = 0
+    manager.num_skipped_grammar_rows = 0
+
+    def counted(
+        num_draft_tokens,
+        flat_flags,
+        logits_indices,
+        bonus_logits_indices,
+        target_logits_indices,
+    ):
+        kept, bonus, target = orig(
+            num_draft_tokens,
+            flat_flags,
+            logits_indices,
+            bonus_logits_indices,
+            target_logits_indices,
+        )
+        manager.num_skip_grammar_calls += 1
+        manager.num_skipped_grammar_rows += int(logits_indices.shape[0] - kept.shape[0])
+        return kept, bonus, target
+
+    manager._skip_grammar_rows = counted
+
+
+def _skip_grammar_stats(worker) -> tuple[int, int]:
+    manager = worker.model_runner.spec_decode_manager
+    return manager.num_skip_grammar_calls, manager.num_skipped_grammar_rows
+
+
+@pytest.mark.timeout(1800)
+def test_structured_output_gaad_skip_rows_greedy(
+    monkeypatch: pytest.MonkeyPatch, model_name: str
+):
+    """Compare GaaD structured outputs with GRAMMAR LM-head skip against GaaD off.
+
+    Schedules 8 requests with num_speculative_tokens=3 under an EBNF with
+    forced spans so skipping GRAMMAR rows shrinks the padded LM-head batch and
+    exercises the smaller-row verify path on TPU.
+    """
+    ebnf = r'root ::= "RESULT=" ("10" | "20") ";DONE"'
+    prompts = ["Repeat exactly: RESULT=10;DONE\nAnswer: " for _ in range(8)]
+    params = SamplingParams(
+        temperature=0,
+        max_tokens=24,
+        structured_outputs=StructuredOutputsParams(grammar=ebnf),
+    )
+    common_kwargs = dict(
+        model=model_name,
+        speculative_config=_structured_spec_ngram_config(),
+        max_model_len=256,
+        max_num_batched_tokens=MAX_NUM_BATCHED_TOKENS,
+        max_num_seqs=8,
+        tensor_parallel_size=_get_tensor_parallel_size(),
+        async_scheduling=False,
+        disable_log_stats=False,
+    )
+
+    with monkeypatch.context() as mp:
+        # collective_rpc ships a Python function to the TPU workers.
+        mp.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+        ref_llm = LLM(**common_kwargs)
+        try:
+            ref_outputs = ref_llm.generate(prompts, params)
+        finally:
+            ref_llm.llm_engine.engine_core.shutdown()
+            del ref_llm
+            cleanup_dist_env_and_memory()
+            wait_for_tpu_release()
+
+        gaad_llm = LLM(**common_kwargs, additional_config={"gaad": {}})
+        try:
+            gaad_llm.llm_engine.collective_rpc(_count_skipped_grammar_rows)
+            gaad_outputs = gaad_llm.generate(prompts, params)
+            skip_stats = gaad_llm.llm_engine.collective_rpc(_skip_grammar_stats)
+            accepted = sum(
+                m.value
+                for m in gaad_llm.get_metrics()
+                if m.name == SPEC_ACCEPTED_METRIC and isinstance(m, Counter)
+            )
+            assert accepted > 0, "no draft tokens accepted under GaaD"
+            assert skip_stats and all(
+                calls > 0 and skipped > 0 for calls, skipped in skip_stats
+            ), f"expected GRAMMAR row skip to fire on every worker, got {skip_stats}"
+        finally:
+            gaad_llm.llm_engine.engine_core.shutdown()
+            del gaad_llm
+            cleanup_dist_env_and_memory()
+            wait_for_tpu_release()
+
+    for out in gaad_outputs:
+        assert re.fullmatch(r"RESULT=(10|20);DONE", out.outputs[0].text), out.outputs[
+            0
+        ].text
+    ref_tokens = [str(list(o.outputs[0].token_ids)) for o in ref_outputs]
+    gaad_tokens = [str(list(o.outputs[0].token_ids)) for o in gaad_outputs]
+    _assert_no_spec_divergence(prompts, ref_tokens, gaad_tokens)
+
+
 @pytest.mark.timeout(1800)
 def test_structured_output_spec_decode_non_greedy(
     monkeypatch: pytest.MonkeyPatch,

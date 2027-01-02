@@ -1423,6 +1423,8 @@ def test_prepare_inputs_and_verify_forward_gaad_draft_flags_across_cache_hit(
         pcp_size=1,
     )
     runner.vllm_config.additional_config = {"gaad": {}}
+    # Keep skip_grammar_rows off so step 2 exercises the _meta_cache hit path.
+    runner.input_batch.max_num_logprobs = 1
     runner.speculative_config = SimpleNamespace(num_speculative_tokens=2)
     runner.spec_decode_manager = SpeculativeDecodingManager(runner)
 
@@ -1483,6 +1485,85 @@ def test_prepare_inputs_and_verify_forward_gaad_draft_flags_across_cache_hit(
     assert seen_flags[-1] is md2.draft_flags
     assert md2.draft_flags is not None
     assert md2.draft_flags.tolist() == [M, G, M, M, E, E, E, E]
+
+
+def test_prepare_inputs_skips_grammar_rows_when_gate_on(monkeypatch):
+    """_prepare_inputs forwards _can_skip_grammar_rows() so GRAMMAR rows shrink
+    final_logits_indices when kept rows pad to a smaller bucket."""
+    from vllm_torchtpu.runner import spec_verify_argmax
+    from vllm_torchtpu.runner.speculative_decoding_manager import (
+        SpeculativeDecodingManager,
+    )
+    from vllm_torchtpu.structured_decoding.gaad import (
+        DRAFT_FLAG_GRAMMAR as G,
+    )
+    from vllm_torchtpu.structured_decoding.gaad import (
+        DRAFT_FLAG_MODEL as M,
+    )
+
+    scheduled = [1, 3, 3]
+    runner = _make_runner(
+        num_computed_tokens=[8, 8, 8],
+        prompt_tokens=[8, 8, 8],
+        scheduled_tokens=scheduled,
+        token_paddings=[4, 8, 16],
+        pcp_size=1,
+    )
+    runner.vllm_config.additional_config = {"gaad": {}}
+    runner.speculative_config = SimpleNamespace(num_speculative_tokens=2)
+    runner.spec_decode_manager = SpeculativeDecodingManager(runner)
+    monkeypatch.setattr(
+        spec_verify_argmax,
+        "spec_bonus_and_target_argmax",
+        spec_verify_argmax.spec_bonus_and_target_argmax.__wrapped__,
+    )
+
+    sched = _scheduler_output(scheduled)
+    sched.scheduled_spec_decode_tokens = {"req1": [10, 11], "req2": [12, 13]}
+    sched.scheduled_spec_decode_flags = {"req0": [G, G], "req1": [G, M], "req2": [G, G]}
+    assert runner._can_skip_grammar_rows() is True
+    prepared = TPUModelRunner._prepare_inputs(
+        runner,
+        sched,
+        start_index=1,
+        num_decode_reqs=1,
+        num_windowed_reqs=3,
+    )
+    md = prepared[7]
+    assert md is not None
+    # 6 verify rows (pad 8) drop 3 GRAMMAR rows -> 3 kept rows (pad 4).
+    assert md.final_logits_indices.shape == (4,)
+    assert md.target_logits_indices.shape == (8,)
+
+
+def test_skip_grammar_rows_gate_disables_for_logprob_token_ids_and_min_tokens():
+    base = dict(
+        vllm_config=SimpleNamespace(additional_config={"gaad": {}}),
+        input_batch=SimpleNamespace(max_num_logprobs=None, logprob_token_ids={}),
+        _min_tokens={},
+    )
+    assert TPUModelRunner._can_skip_grammar_rows(SimpleNamespace(**base)) is True
+
+    with_token_id_lp = SimpleNamespace(
+        **{
+            **base,
+            "input_batch": SimpleNamespace(
+                max_num_logprobs=None, logprob_token_ids={"r0": [7]}
+            ),
+        }
+    )
+    assert TPUModelRunner._can_skip_grammar_rows(with_token_id_lp) is False
+
+    with_topk_lp = SimpleNamespace(
+        **{
+            **base,
+            "input_batch": SimpleNamespace(max_num_logprobs=1, logprob_token_ids={}),
+        }
+    )
+    assert TPUModelRunner._can_skip_grammar_rows(with_topk_lp) is False
+
+    with_min_tokens = SimpleNamespace(**{**base, "_min_tokens": {"r0": object()}})
+    assert TPUModelRunner._can_skip_grammar_rows(with_min_tokens) is False
 
 
 def test_dp_idle_pairing_replays_the_draft_only_where_a_drafter_lives():
@@ -5677,6 +5758,7 @@ def test_precompile_selected_logits_includes_spec_verify_rows(
             return torch.zeros((idx.shape[0], 4), dtype=h.dtype)
 
         runner = SimpleNamespace(
+            vllm_config=SimpleNamespace(additional_config={}),
             model_config=SimpleNamespace(get_hidden_size=lambda: 16),
             speculative_config=(
                 SimpleNamespace(num_speculative_tokens=num_spec_tokens)
@@ -6501,6 +6583,7 @@ def _glue_runner(
     num_tokens_paddings: list[int] = SERVED_PADDINGS,
 ):
     runner = SimpleNamespace(
+        vllm_config=SimpleNamespace(additional_config={}),
         speculative_config=SimpleNamespace(num_speculative_tokens=K),
         scheduler_config=SimpleNamespace(max_num_seqs=max_seqs, async_scheduling=True),
         _is_async_drafter=True,

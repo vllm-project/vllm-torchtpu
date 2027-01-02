@@ -35,6 +35,29 @@ def test_has_active_and_static_widths():
     assert not token_id_logprobs.has_active({"r0": [], "r1": []})
     assert token_id_logprobs.has_active({"r0": [], "r1": [7]})
 
+    def batch(max_num_logprobs=None, logprob_token_ids=None):
+        return SimpleNamespace(
+            max_num_logprobs=max_num_logprobs,
+            logprob_token_ids={} if logprob_token_ids is None else logprob_token_ids,
+        )
+
+    assert not token_id_logprobs.step_reports_logprobs(batch())
+    assert token_id_logprobs.step_reports_logprobs(batch(max_num_logprobs=0))
+    assert not token_id_logprobs.step_reports_logprobs(
+        batch(max_num_logprobs=0), allow_sampled_raw=True
+    )
+    assert token_id_logprobs.step_reports_logprobs(
+        batch(max_num_logprobs=0),
+        allow_sampled_raw=True,
+        logprobs_mode="raw_logits",
+    )
+    assert token_id_logprobs.step_reports_logprobs(
+        batch(max_num_logprobs=1), allow_sampled_raw=True
+    )
+    assert token_id_logprobs.step_reports_logprobs(
+        batch(logprob_token_ids={"r0": [7]}), allow_sampled_raw=True
+    )
+
     widths = list(token_id_logprobs.static_widths(20))
     assert widths == [32, max(MAX_LOGPROB_TOKEN_IDS, 20)]
     assert _get_padded_token_len(widths, 2) == 32
