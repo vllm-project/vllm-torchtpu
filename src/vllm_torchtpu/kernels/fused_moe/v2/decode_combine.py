@@ -32,6 +32,7 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.deepseek_v41.cost_estimates import latency_cost_estimate
 from vllm_torchtpu.kernels.fused_moe.v2.host import HIDDEN_LANE_BLOCK, pow2_shift
 from vllm_torchtpu.kernels.fused_moe.v2.plan_kernel import (
     PAIR_MIRROR,
@@ -146,6 +147,9 @@ def _build(
             grid=(),
         ),
         out_shape=jax.ShapeDtypeStruct((t_local, hidden), out_dtype),
+        # v7: 2.3 us at 16 tokens, 2.8 at 32, bound by its row-DMA issue with
+        # HBM left idle, so the next layer's weight prefetches can start here.
+        cost_estimate=latency_cost_estimate(1.7 + 0.035 * t_local),
         compiler_params=pltpu.CompilerParams(disable_bounds_checks=True),
         interpret=interpret,
         name=f"moe_v2_decode_combine_t{t_local}_k{topk}",

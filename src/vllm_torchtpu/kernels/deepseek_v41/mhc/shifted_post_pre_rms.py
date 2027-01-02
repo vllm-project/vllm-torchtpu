@@ -14,8 +14,9 @@ from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.deepseek_v41.cost_estimates import latency_cost_estimate
 
-# Measured call time of the seam: fixed part and per-row part (us).
-_US_FIXED = 3.5
+# Measured call time of the seam (us), less the ~1.5 us its own 5.2 MB weight
+# stream holds HBM: a prefetch it overlaps only moves in the rest.
+_US_FIXED = 3.5 - 1.5
 _US_PER_ROW = 0.04
 
 
