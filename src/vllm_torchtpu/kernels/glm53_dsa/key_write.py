@@ -73,6 +73,10 @@ _DECODE_UNROLL = 8
 _DENSE_RECORDS = 16
 _VMEM_LIMIT = 64 * 1024 * 1024
 _VMEM_BUDGET = 48 * 1024 * 1024  # scratch; the rest is Mosaic's
+# Declared on top of a call's scratch (counted unpadded) for the scratch's tile
+# padding, the VMEM-resident ape input and Mosaic's own buffers. A call declares
+# no more than it uses, so XLA can keep prefetched weights in VMEM across it.
+_VMEM_MARGIN = 16 * 1024 * 1024
 # Half of the 1 MiB SMEM for prefetched rows + scratch, counted unpadded: the
 # other half absorbs Mosaic's tile padding of the 2-D scratch.
 _SMEM_BUDGET = 512 * 1024
@@ -963,7 +967,9 @@ def write_pool_keys(
             ],
         ),
         input_output_aliases={7: 0},
-        compiler_params=pltpu.CompilerParams(vmem_limit_bytes=_VMEM_LIMIT),
+        compiler_params=pltpu.CompilerParams(
+            vmem_limit_bytes=min(_VMEM_LIMIT, plan.vmem_bytes + _VMEM_MARGIN)
+        ),
         interpret=pltpu.InterpretParams() if interpret else False,
         name="glm53_dsa_key_write",
     )(pos, block, query_start_loc, num_seqs, k, gate, ape.astype(jnp.float32), aux)
