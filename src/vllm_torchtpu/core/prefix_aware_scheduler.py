@@ -20,10 +20,11 @@ prefix-cache lookups across steps and logs telemetry; see
 docs/user_guide/disaggregated_serving.md. Enable with ``--scheduler-cls
 vllm_torchtpu.core.prefix_aware_scheduler.PrefixAwareScheduler``; not on a
 pipeline-parallel (PP > 1) leg, where it turns pipeline chunk sizing off. The
-promotion takes the place of vLLM's cache-aware reorder, so
-``--cache-aware-admission-window`` and ``--cache-aware-admission-threshold``
-have no effect with this scheduler, which logs a warning when the window is
-set.
+promotion takes the place of vLLM's cache-aware reorder and reads that
+reorder's options the same way: ``--cache-aware-admission-window`` is how many
+waiting requests it scores and ``--cache-aware-admission-threshold`` the KV
+cache usage below which it does not run. With the window unset it scores
+``WINDOW`` requests on every step.
 
 Cached means resident in HBM or, with ``--additional-config
 '{"paw_connector_warmth": true}'`` and a KV connector that implements
@@ -105,12 +106,15 @@ def format_counts(counts: dict[str, int]) -> str:
 class PrefixAwareScheduler(AsyncScheduler):
     """Admit ready requests prioritizing fewest uncached prompt tokens."""
 
-    #: Lookahead window of ready requests to evaluate for cached prefix length.
+    #: Lookahead window of waiting requests to evaluate for cached prefix
+    #: length when --cache-aware-admission-window is unset; __init__ sets the
+    #: instance's window.
     WINDOW = 64
 
     # Class-level defaults so partially constructed instances (tests) work.
     _paw_probe: ExternalPrefixProbe | None = None
     _paw_external_cache: dict[str, tuple[int, int, int, int]] | None = None
+    _paw_threshold = 0.0
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -140,19 +144,13 @@ class PrefixAwareScheduler(AsyncScheduler):
         )
         self._paw_external_cache = {}
         # vLLM set cache_aware_window from --cache-aware-admission-window (0
-        # unless it is set with the FCFS policy and prefix caching). The
-        # promotion replaces that reorder, so the window and its threshold
-        # have no effect; say so.
+        # unless it is set with the FCFS policy and prefix caching) and
+        # cache_aware_threshold from --cache-aware-admission-threshold. As in
+        # vLLM's reorder, the window sizes the promotion and the threshold
+        # gates it; unset, the promotion scores WINDOW requests every step.
         if self.cache_aware_window:
-            logger.warning_once(
-                "PrefixAwareScheduler replaces vLLM's cache-aware reorder, so "
-                "--cache-aware-admission-window %d and "
-                "--cache-aware-admission-threshold %s have no effect (its "
-                "warmest-first promotion uses a window of %d).",
-                self.cache_aware_window,
-                self.cache_aware_threshold,
-                self.WINDOW,
-            )
+            self.WINDOW = self.cache_aware_window
+            self._paw_threshold = self.cache_aware_threshold
         # vLLM calls _reorder_waiting_by_cached_prefix, which runs the
         # promotion here, only while cache_aware_window is set.
         self.cache_aware_window = self.WINDOW
@@ -535,8 +533,12 @@ class PrefixAwareScheduler(AsyncScheduler):
         return self.kv_holding_waiting or self.waiting
 
     def _promote_warmest(self, queue: RequestQueue) -> None:
-        """Promote the request with the fewest uncached tokens within WINDOW."""
+        """Promote the request with the fewest uncached tokens within WINDOW,
+        unless KV cache usage is below --cache-aware-admission-threshold
+        (applied only with --cache-aware-admission-window set)."""
         if len(queue) < 2 or self.policy != SchedulingPolicy.FCFS:
+            return
+        if self._paw_threshold and self.kv_cache_manager.usage < self._paw_threshold:
             return
 
         window = list(islice(queue, self.WINDOW))
