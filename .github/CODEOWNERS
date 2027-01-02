@@ -197,6 +197,10 @@
 /src/vllm_torchtpu/models/kimi_k3/ @yiw-wang @QiliangCui @qizzzh @Nanfang-Li
 /tests/models/kimi_k3/ @yiw-wang @QiliangCui @qizzzh @Nanfang-Li
 
+# Models: Hy4-Flash
+/src/vllm_torchtpu/models/hy_v4_flash/ @OswaldHe @qizzzh @Nanfang-Li
+/tests/models/hy_v4_flash/ @OswaldHe @qizzzh @Nanfang-Li
+
 # Models: OLMo 3.5
 /src/vllm_torchtpu/models/olmo35/ @sierraisland @wenxindongwork
 /tests/models/olmo35/ @sierraisland @wenxindongwork

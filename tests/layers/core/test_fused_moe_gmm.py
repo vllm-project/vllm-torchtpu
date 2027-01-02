@@ -1488,6 +1488,232 @@ def test_moe_gmm_onehot_combine_matches_plain_reduce(monkeypatch):
     )
 
 
+def test_prepare_routed_ep_without_sparse_core_permutes_on_tensorcore(monkeypatch):
+    """Past the one-hot threshold, EP without SparseCore gathers the valid
+    local prefix with the TensorCore blockwise permute, from the same rows
+    and count SparseCore's ragged gather gets."""
+    num_tokens, topk, hidden = 64, 2, 128
+    hidden_states = jax.random.normal(
+        jax.random.key(0), (num_tokens, hidden), dtype=jnp.bfloat16
+    )
+    # Ids -1..3 over 4 local experts: some routes are not local.
+    topk_indices = (jnp.arange(num_tokens * topk, dtype=jnp.int32) * 3 % 5 - 1).reshape(
+        num_tokens, topk
+    )
+    topk_weights = jnp.full((num_tokens, topk), 0.5, dtype=jnp.float32)
+    calls = {}
+
+    def recorder(name):
+        def gather(x, indices, *args):
+            calls[name] = (np.asarray(indices), np.asarray(args[-1]))
+            return x[indices]
+
+        return gather
+
+    monkeypatch.setattr(fused_moe_gmm, "ragged_gather_v2", recorder("sparse_core"))
+    monkeypatch.setattr(
+        fused_moe_gmm, "blockwise_onehot_permute", recorder("tensorcore")
+    )
+    monkeypatch.setattr(
+        fused_moe_gmm, "can_use_blockwise_onehot_permute", lambda *args: True
+    )
+    common = dict(
+        local_num_experts=4, topk=topk, use_ep=True, onehot_moe_permute_threshold=0
+    )
+    tensorcore = fused_moe_gmm.prepare_routed_gmm_inputs(
+        hidden_states, topk_indices, topk_weights, use_sparse_core=False, **common
+    )
+    sparse_core = fused_moe_gmm.prepare_routed_gmm_inputs(
+        hidden_states, topk_indices, topk_weights, use_sparse_core=True, **common
+    )
+
+    for got, want in zip(calls["tensorcore"], calls["sparse_core"]):
+        np.testing.assert_array_equal(got, want)
+    np.testing.assert_array_equal(
+        calls["tensorcore"][1], [int((topk_indices >= 0).sum())]
+    )
+    for got, want in zip(tensorcore, sparse_core):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+
+def test_moe_gmm_ep_without_sparse_core_combines_on_tensorcore(monkeypatch):
+    """Past the one-hot threshold, EP without SparseCore combines with the
+    TensorCore blockwise unpermute: route weights in sorted order and the
+    valid prefix length."""
+    num_tokens, topk, hidden = 64, 2, 128
+    rows = num_tokens * topk
+    revert = jnp.asarray(np.random.default_rng(0).permutation(rows), dtype=jnp.int32)
+    weights = jnp.linspace(0.1, 0.9, rows).astype(jnp.bfloat16)
+    tokens_sorted = (
+        jnp.zeros((rows,), jnp.int32)
+        .at[revert]
+        .set(jnp.arange(rows, dtype=jnp.int32) // topk)
+    )
+    outputs = iter([jnp.ones((rows, hidden), jnp.bfloat16)] * 2)
+    monkeypatch.setattr(fused_moe_gmm, "gmm_wrapper", lambda *a, **k: next(outputs))
+    monkeypatch.setattr(fused_moe_gmm, "get_packing_factor", lambda *a, **k: 1)
+    monkeypatch.setattr(
+        fused_moe_gmm, "can_use_blockwise_onehot_unpermute", lambda *a, **k: True
+    )
+    monkeypatch.setattr(pltpu, "is_tpu_device", lambda: True)
+    calls = []
+
+    def unpermute(route_output, token_ids, weights_sorted, valid_count, *, num_tokens):
+        calls.append((token_ids, weights_sorted, valid_count, num_tokens))
+        return jnp.full((num_tokens, route_output.shape[1]), 7, route_output.dtype)
+
+    monkeypatch.setattr(fused_moe_gmm, "blockwise_onehot_unpermute", unpermute)
+    out = fused_moe_gmm.moe_gmm(
+        x=jnp.ones((rows, hidden), dtype=jnp.bfloat16),
+        w1=jnp.ones((1, hidden, hidden), dtype=jnp.bfloat16),
+        w1_scale=None,
+        w1_bias=None,
+        w2=jnp.ones((1, hidden, hidden), dtype=jnp.bfloat16),
+        w2_scale=None,
+        w2_bias=None,
+        group_sizes=jnp.array([100], dtype=jnp.int32),
+        argsort_revert_indices=revert,
+        topk_weights_flat=weights,
+        valid_mask_flat=jnp.ones((rows,), jnp.bool_),
+        token_indices_sorted=tokens_sorted,
+        activation="silu",
+        num_tokens=num_tokens,
+        topk=topk,
+        use_ep=True,
+        use_sparse_core=False,
+        onehot_moe_permute_threshold=0,
+    )
+
+    assert (np.asarray(out, dtype=np.float32) == 7).all()
+    ((token_ids, weights_sorted, valid_count, tokens),) = calls
+    np.testing.assert_array_equal(token_ids, tokens_sorted)
+    np.testing.assert_array_equal(
+        np.asarray(weights_sorted)[np.asarray(revert)], weights
+    )
+    np.testing.assert_array_equal(valid_count, [100])
+    assert tokens == num_tokens
+
+
+def test_prepare_routed_ep_without_sparse_core_warns_on_the_plain_gather(monkeypatch):
+    """Routes the blockwise permute can't take get the plain gather of
+    every route, with one warning that names the shapes. On a TPU the 12
+    routes (not a multiple of its 128-route block) refuse it; on a host with
+    no TPU it refuses every shape."""
+    num_tokens, topk, hidden = 6, 2, 128
+    hidden_states = jax.random.normal(
+        jax.random.key(0), (num_tokens, hidden), dtype=jnp.bfloat16
+    )
+    # Ids -1..3 over 4 local experts: some routes are not local.
+    topk_indices = (jnp.arange(num_tokens * topk, dtype=jnp.int32) * 3 % 5 - 1).reshape(
+        num_tokens, topk
+    )
+    topk_weights = jnp.full((num_tokens, topk), 0.5, dtype=jnp.float32)
+    warnings = []
+    monkeypatch.setattr(
+        fused_moe_gmm.logger, "warning_once", lambda msg, *a: warnings.append(msg % a)
+    )
+
+    out = prepare_routed_gmm_inputs(
+        hidden_states,
+        topk_indices,
+        topk_weights,
+        local_num_experts=4,
+        topk=topk,
+        use_ep=True,
+        use_sparse_core=False,
+        onehot_moe_permute_threshold=0,
+    )
+
+    x, token_indices_sorted = out[0], np.asarray(out[5])
+    np.testing.assert_array_equal(
+        np.asarray(x.astype(jnp.float32)),
+        np.asarray(hidden_states.astype(jnp.float32))[token_indices_sorted],
+    )
+    (warning,) = warnings
+    assert "blockwise_onehot_permute" in warning
+    assert "(6, 128) bfloat16 with 12 routes" in warning
+
+
+def test_moe_gmm_ep_without_sparse_core_warns_on_the_plain_combine(monkeypatch):
+    """Route weights the blockwise unpermute can't take get the plain
+    gather and sum, with one warning that names the shapes. On a TPU the f32
+    weights refuse it (it takes bf16); on a host with no TPU it refuses
+    every shape."""
+    kwargs = _small_moe_gmm_kwargs()
+    rows = kwargs["argsort_revert_indices"].size
+    kwargs["topk_weights_flat"] = jnp.full((rows,), 0.5, dtype=jnp.float32)
+    kwargs["use_sparse_core"] = False
+    monkeypatch.setattr(fused_moe_gmm, "get_packing_factor", lambda *a, **k: 1)
+    outputs = iter([jnp.ones((rows, 8), dtype=jnp.bfloat16)] * 2)
+    monkeypatch.setattr(fused_moe_gmm, "gmm_wrapper", lambda *a, **k: next(outputs))
+    warnings = []
+    monkeypatch.setattr(
+        fused_moe_gmm.logger, "warning_once", lambda msg, *a: warnings.append(msg % a)
+    )
+
+    out = fused_moe_gmm.moe_gmm(**kwargs, onehot_moe_permute_threshold=0)
+
+    # Each token sums its 2 routes of ones at weight 0.5.
+    assert out.shape == (kwargs["num_tokens"], 8) and out.dtype == jnp.bfloat16
+    np.testing.assert_array_equal(np.asarray(out.astype(jnp.float32)), 1.0)
+    (warning,) = warnings
+    assert "blockwise_onehot_unpermute" in warning
+    assert "(8, 8) bfloat16 with float32 route weights for 4 tokens" in warning
+
+
+def test_prepare_routed_ep_without_sparse_core_gathers_on_a_host_with_no_tpu():
+    """A shape the blockwise permute takes on a TPU (bf16, 128 routes, 256
+    wide): a host with no TPU has no chip to size the kernel for, so the
+    plain gather runs."""
+    if pltpu.is_tpu_device():
+        pytest.skip("needs a host with no TPU")
+    num_tokens, topk, hidden = 64, 2, 256
+    hidden_states = jax.random.normal(
+        jax.random.key(0), (num_tokens, hidden), dtype=jnp.bfloat16
+    )
+    topk_indices = (jnp.arange(num_tokens * topk, dtype=jnp.int32) * 3 % 5 - 1).reshape(
+        num_tokens, topk
+    )
+    topk_weights = jnp.full((num_tokens, topk), 0.5, dtype=jnp.float32)
+
+    out = prepare_routed_gmm_inputs(
+        hidden_states,
+        topk_indices,
+        topk_weights,
+        local_num_experts=4,
+        topk=topk,
+        use_ep=True,
+        use_sparse_core=False,
+        onehot_moe_permute_threshold=0,
+    )
+
+    x, token_indices_sorted = out[0], np.asarray(out[5])
+    np.testing.assert_array_equal(
+        np.asarray(x.astype(jnp.float32)),
+        np.asarray(hidden_states.astype(jnp.float32))[token_indices_sorted],
+    )
+
+
+def test_moe_gmm_ep_without_sparse_core_combines_on_a_host_with_no_tpu(monkeypatch):
+    """bf16 expert outputs and route weights, which the blockwise unpermute's
+    support check sizes against the chip: a host with no TPU has none, so
+    the plain gather and sum runs."""
+    if pltpu.is_tpu_device():
+        pytest.skip("needs a host with no TPU")
+    kwargs = _small_moe_gmm_kwargs()
+    rows = kwargs["argsort_revert_indices"].size
+    kwargs["use_sparse_core"] = False
+    monkeypatch.setattr(fused_moe_gmm, "get_packing_factor", lambda *a, **k: 1)
+    outputs = iter([jnp.ones((rows, 8), dtype=jnp.bfloat16)] * 2)
+    monkeypatch.setattr(fused_moe_gmm, "gmm_wrapper", lambda *a, **k: next(outputs))
+
+    out = fused_moe_gmm.moe_gmm(**kwargs, onehot_moe_permute_threshold=0)
+
+    # Each token sums its 2 routes of ones at weight 0.5.
+    assert out.shape == (kwargs["num_tokens"], 8) and out.dtype == jnp.bfloat16
+    np.testing.assert_array_equal(np.asarray(out.astype(jnp.float32)), 1.0)
+
+
 def _small_moe_gmm_kwargs(num_tokens=4, topk=2, hidden=8):
     """Kwargs for a moe_gmm call whose gmm stages are monkeypatched away."""
     rows = num_tokens * topk
@@ -1897,3 +2123,97 @@ def test_prepare_routed_row_info_rejects_mismatched_length():
             skip_padded_tokens=True,
             row_info=jnp.zeros((8,), dtype=jnp.bool_),
         )
+
+
+def _ep_shard_inputs(num_tokens, *, seed=0):
+    """One EP shard's MoE at a size the blockwise kernels admit: bf16, a
+    2048-wide hidden state (a multiple of the MXU width), 16 local experts of
+    32, top-8, so `num_tokens * 8` routes in blocks of 128 when `num_tokens`
+    is a multiple of 16."""
+    hidden, inter, local, topk = 2048, 768, 16, 8
+    keys = jax.random.split(jax.random.key(seed), 4)
+    hidden_states = (
+        jax.random.normal(keys[0], (num_tokens, hidden), jnp.float32) / 10
+    ).astype(jnp.bfloat16)
+    w1 = (
+        jax.random.normal(keys[1], (local, hidden, 2 * inter), jnp.float32) / 10
+    ).astype(jnp.bfloat16)
+    w2 = (jax.random.normal(keys[2], (local, inter, hidden), jnp.float32) / 10).astype(
+        jnp.bfloat16
+    )
+    # Distinct global ids in [0, 32): about half of each token's routes are
+    # this shard's.
+    ids = jax.vmap(lambda k: jax.random.permutation(k, 2 * local)[:topk])(
+        jax.random.split(keys[3], num_tokens)
+    ).astype(jnp.int32)
+    weights = jax.nn.softmax(
+        jax.random.normal(jax.random.key(seed + 1), (num_tokens, topk)), axis=-1
+    )
+    return hidden_states, w1, w2, ids, weights, topk
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("threshold", [0, 1024])
+@pytest.mark.parametrize("topk_weights_float32", [False, True])
+@pytest.mark.parametrize("nan_token", [False, True])
+def test_ep_without_sparse_core_matches_the_plain_path(
+    monkeypatch, threshold, topk_weights_float32, nan_token
+):
+    """EP with SparseCore off (USE_MOE_SPARSE_CORE=0) moves the routed rows
+    on the TensorCore: the blockwise one-hot kernels above the threshold (0
+    here) and one-hot matmuls at or below it (1024 > 64 tokens x top-8).
+    Against the plain gather and sum, at a shape both kernels admit, with
+    bf16 and f32 route weights: the rows move exactly, and the combine sums
+    the weighted rows in f32 where the plain sum rounds each of the 8 to
+    bf16 first, so they differ by at most 8 bf16 roundings of the largest
+    output. With a NaN token (its router weights NaN too), the other
+    tokens' outputs stay finite and match."""
+    _require_tpu()
+    hidden_states, w1, w2, ids, weights, topk = _ep_shard_inputs(64)
+    if nan_token:
+        hidden_states = hidden_states.at[5].set(jnp.nan)
+        weights = weights.at[5].set(jnp.nan)
+    kwargs = dict(
+        w1=w1,
+        w2=w2,
+        w1_scale=None,
+        w2_scale=None,
+        w1_bias=None,
+        w2_bias=None,
+        topk_ids=ids,
+        experts_start=jnp.asarray(0, jnp.int32),
+        topk=topk,
+        activation="silu",
+        use_ep=True,
+        use_sparse_core=False,
+        topk_weights_float32=topk_weights_float32,
+    )
+
+    def run(threshold):
+        jax.clear_caches()  # the kernels' admission runs at trace time
+        out = fused_moe_func(
+            hidden_states=hidden_states,
+            topk_weights=weights,
+            onehot_moe_permute_threshold=threshold,
+            **kwargs,
+        )
+        return np.asarray(out.astype(jnp.float32))
+
+    tensorcore = run(threshold)
+    with monkeypatch.context() as plain:
+        for name in (
+            "can_use_blockwise_onehot_permute",
+            "can_use_blockwise_onehot_unpermute",
+        ):
+            plain.setattr(fused_moe_gmm, name, lambda *a, **k: False)
+        reference = run(0)
+    jax.clear_caches()
+
+    rows = np.arange(64) != 5 if nan_token else np.ones(64, bool)
+    assert np.isfinite(tensorcore[rows]).all()
+    np.testing.assert_allclose(
+        tensorcore[rows],
+        reference[rows],
+        rtol=0,
+        atol=topk * 2.0**-8 * np.abs(reference[rows]).max(),
+    )

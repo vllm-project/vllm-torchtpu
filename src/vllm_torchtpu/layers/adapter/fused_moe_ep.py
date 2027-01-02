@@ -1078,6 +1078,12 @@ def fused_moe_ep_unsupported_reason(
     supplies_hash_ids=False,
 ) -> str | None:
     """Validate prepared (or meta) weights and routing before installation."""
+    # The kernel combines every expert over EP and returns rows reduced over
+    # the TP ranks. A model that all-reduces the MoE output itself
+    # (`skip_final_all_reduce`, as `LatentMoE(caller_combines=True)` sets)
+    # would sum those rows a second time.
+    if getattr(layer.moe_config, "skip_final_all_reduce", False):
+        return "the model reduces the MoE output itself (skip_final_all_reduce)"
     w1, w2, w1_scale, w2_scale = weights
     if w1.ndim != 3 or w2.ndim != 3 or w2.shape[0] != w1.shape[0]:
         return f"weight rank/expert mismatch {tuple(w1.shape)} {tuple(w2.shape)}"

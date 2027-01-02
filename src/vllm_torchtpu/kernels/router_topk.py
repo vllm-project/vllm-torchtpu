@@ -35,31 +35,40 @@ NEG = -3.0e38
 MAX_BLOCK_ROWS = 512
 
 
-def _select_kernel(*refs, topk: int, n: int):
-    """One block of rows: top ``topk`` by repeated max-and-mask.
+def select_rows(
+    x: jax.Array, weights: jax.Array | None, w_ref, i_ref, topk: int
+) -> jax.Array:
+    """Top ``topk`` of each row of ``x`` by repeated max-and-mask, into
+    ``w_ref`` (the scores, or ``weights`` at the chosen columns) and
+    ``i_ref``; returns the rows' maxima. Inside a kernel, on a block that
+    holds every expert.
 
     Scores at or below ``NEG`` are clamped up to it first, so every row has a
     maximum some column equals and every index written is a real expert. Ties
-    go to the lowest id.
+    go to the lowest id. A maximum at or below ``NEG`` marks a row with no
+    real score.
 
     The clamp tests ``x > NEG`` rather than ``isnan(x)`` to catch all three
     spellings of the hazard -- NaN, ``-inf``, ``-FLT_MAX`` -- any of which a
     whole row can be made of. Without it such a row would stay tied with the
     ``finfo.min`` mask and every pass would return column 0.
 
-    An optional second input holds the weights to read at the chosen
-    columns, so a biased router skips a separate HBM gather.
+    ``weights`` lets a biased router read the weights at the chosen columns
+    without a separate HBM gather.
     """
-    x_ref, *g_ref, w_ref, i_ref = refs
-    assert len(g_ref) <= 1
     # Bitcast to int32 so the one-hot masked sum moves raw IEEE-754 bits
     # (keeping -0.0, NaN, -inf, and subnormals with a single reduction).
-    g_bits = jax.lax.bitcast_convert_type(g_ref[0][...], jnp.int32) if g_ref else None
-    x = jnp.where(x_ref[...] > NEG, x_ref[...], NEG)
+    g_bits = (
+        None if weights is None else jax.lax.bitcast_convert_type(weights, jnp.int32)
+    )
+    x = jnp.where(x > NEG, x, NEG)
     masked = jnp.finfo(x.dtype).min
+    n = x.shape[1]
     iota = jax.lax.broadcasted_iota(jnp.int32, x.shape, 1)
+    top = None
     for j in range(topk):
         m = jnp.max(x, axis=1, keepdims=True)
+        top = m if top is None else top
         # Lowest column attaining the max; the rest fill with the last expert
         # so the min never selects a phantom.
         idx = jnp.min(jnp.where(x == m, iota, n - 1), axis=1)
@@ -71,10 +80,20 @@ def _select_kernel(*refs, topk: int, n: int):
             w_ref[:, j] = m[:, 0]
         i_ref[:, j] = idx.astype(jnp.int32)
         x = jnp.where(hit, masked, x)
-    if g_bits is None:
+    assert top is not None  # topk >= 1
+    return top
+
+
+def _select_kernel(*refs, topk: int):
+    """One block of rows: top ``topk`` (`select_rows`), with the weights
+    read at the chosen columns when a second input holds them."""
+    x_ref, *g_ref, w_ref, i_ref = refs
+    assert len(g_ref) <= 1
+    top = select_rows(x_ref[...], g_ref[0][...] if g_ref else None, w_ref, i_ref, topk)
+    if not g_ref:
         # No score above the sentinel means no real maximum: keep the row
         # poisonous rather than letting renormalization make it plausible.
-        w_ref[...] = jnp.where(w_ref[:, :1] <= NEG, jnp.nan, w_ref[...])
+        w_ref[...] = jnp.where(top <= NEG, jnp.nan, w_ref[...])
 
 
 def _call(
@@ -84,7 +103,7 @@ def _call(
     block = min(MAX_BLOCK_ROWS, rows)
     in_spec = pl.BlockSpec((block, n), lambda i: (i, 0))
     return pl.pallas_call(
-        functools.partial(_select_kernel, topk=topk, n=n),
+        functools.partial(_select_kernel, topk=topk),
         grid=(pl.cdiv(rows, block),),
         in_specs=[in_spec] * len(inputs),
         out_specs=[

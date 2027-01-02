@@ -742,17 +742,23 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # installed client lacks dst_skip_bytes support, local hits are ignored
     # and the full payload is pulled into every destination page.
     "TPU_RAIDEN_PREFIX_AWARE_LOAD": env_bool("TPU_RAIDEN_PREFIX_AWARE_LOAD", False),
-    # Selects the #193 SparseCore MoE token-movement path. When 0, the EP
-    # ragged gather + gather-reduce fall back to the pre-#193 plain-JAX
-    # path (functionally equivalent; valid-mask gating unchanged). Mirrors
+    # Selects the SparseCore MoE token-movement path. When 0, EP moves the
+    # routed rows on the TensorCore: one-hot matmuls up to
+    # ONEHOT_MOE_PERMUTE_THRESHOLD routes and the blockwise one-hot kernels
+    # (kernels/megablox/moe_onehot_*permute.py) above it, or the plain-JAX
+    # gather and sum where their shape constraints don't hold. The combine
+    # sums the weighted rows in float32 where the plain sum rounds each to
+    # bfloat16 first. Valid-mask gating is unchanged. Mirrors
     # upstream vLLM's VLLM_USE_FLASHINFER_MOE_* style of env-gated MoE kernel
     # selection (vLLM 0.19.0 has no --moe-backend; see fused_moe.py TODO).
     "USE_MOE_SPARSE_CORE": lambda: bool(int(os.getenv("USE_MOE_SPARSE_CORE") or "1")),
     # Use one-hot matmuls for MoE permute and unpermute when the routed row
     # count (num_tokens * topk) is <= this threshold. Unset or empty means
     # auto: fused_moe_gmm.resolve_onehot_permute_threshold derives the value
-    # from SparseCore geometry (0 on hosts without SparseCore). 0 keeps every
-    # size on the SparseCore path; a positive value forces that
+    # from SparseCore geometry (0 on hosts without SparseCore). With
+    # SparseCore, 0 keeps every size on the SparseCore path; without it
+    # (USE_MOE_SPARSE_CORE=0), the threshold picks between the one-hot
+    # matmuls and the blockwise kernels. A positive value forces that
     # threshold. The knob and its row-count semantics come from
     # tpu-inference PR #2674.
     "ONEHOT_MOE_PERMUTE_THRESHOLD": env_optional_int("ONEHOT_MOE_PERMUTE_THRESHOLD"),
