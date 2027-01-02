@@ -2241,6 +2241,23 @@ class TPUModelRunner(GPUModelRunner):
                 metadata[name] = built
         return metadata
 
+    def get_draft_model(self) -> torch.nn.Module | None:
+        if isinstance(self.drafter, (DFlashProposer, Eagle3Proposer)):
+            return self.drafter.draft_model
+        return None
+
+    def get_kv_cache_tensors(self) -> list[torch.Tensor]:
+        """Return deduplicated live KV cache tensors, including any bundle root."""
+        bundle = (self._kv_cache_bundle,) if self._kv_cache_bundle is not None else ()
+        return list(
+            {
+                id(tensor): tensor
+                for tensor in itertools.chain(
+                    bundle, self.kv_cache_raw_tensors, self.kv_caches
+                )
+            }.values()
+        )
+
     # KV-cache spec derivation, sizing and allocation live on
     # `self.kv_cache_manager` now; these forward the runner's existing callers.
     def get_kv_cache_spec(self) -> dict[str, KVCacheLayerEntry]:

@@ -2829,6 +2829,418 @@ class TestRaidenRLWeightSync:
         assert shapes["model.layers.0.input_layernorm.weight"] == [1]
 
 
+class _SleepTestModel(torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.proj = torch.nn.Linear(4, 2, bias=False)
+        self.head = torch.nn.Parameter(torch.arange(4, dtype=torch.float32))
+        self.register_buffer("rotary", torch.ones(6, dtype=torch.float32))
+
+
+def _make_sleep_worker(
+    *,
+    enable_sleep_mode: bool = True,
+    preserve_patterns: list[str] | None = None,
+    enable_nccl_comm_suspend: bool = False,
+    draft_model: torch.nn.Module | None = None,
+    kv_caches: list[torch.Tensor] | None = None,
+) -> tuple[TPUWorker, _SleepTestModel, list[torch.Tensor]]:
+    model = _SleepTestModel()
+    caches = [torch.ones((2, 4))] if kv_caches is None else kv_caches
+
+    worker = TPUWorker.__new__(TPUWorker)
+    worker._sleep_state = None
+    worker.model_config = SimpleNamespace(
+        enable_sleep_mode=enable_sleep_mode,
+        sleep_preserve_parameter_names=list(preserve_patterns or []),
+        enable_nccl_comm_suspend=enable_nccl_comm_suspend,
+    )
+    worker.model_runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        get_model=lambda: model,
+        get_draft_model=lambda: draft_model,
+        get_kv_cache_tensors=lambda: list(caches),
+    )
+    return worker, model, caches
+
+
+@pytest.fixture
+def fake_accelerator():
+    """Patch torch.accelerator for CPU-host worker sleep tests."""
+    gib = 2**30
+    readings_iter = iter([(10 * gib, 16 * gib), (14 * gib, 16 * gib)])
+
+    def _set_readings(readings: list[tuple[int, int]]) -> None:
+        nonlocal readings_iter
+        readings_iter = iter(readings)
+
+    with (
+        patch.object(torch.accelerator, "synchronize") as mock_sync,
+        patch.object(
+            torch.accelerator,
+            "get_memory_info",
+            side_effect=lambda: next(readings_iter),
+        ) as mock_mem,
+    ):
+        yield SimpleNamespace(
+            synchronize=mock_sync,
+            get_memory_info=mock_mem,
+            set_readings=_set_readings,
+        )
+
+
+class TestRunnerSleepAccessors:
+    def test_get_draft_model_accepts_dflash_eagle3_and_subclasses(self) -> None:
+        from vllm_torchtpu.runner.vllm_v1.spec_decode.ngram_proposer import (
+            NgramProposer,
+        )
+        from vllm_torchtpu.spec_decode.dflash import DFlashProposer
+        from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
+
+        class _CustomEagle(Eagle3Proposer):
+            pass
+
+        draft = torch.nn.Linear(2, 2)
+        runner = TPUModelRunner.__new__(TPUModelRunner)
+
+        runner.drafter = None
+        assert runner.get_draft_model() is None
+
+        ngram = NgramProposer.__new__(NgramProposer)
+        runner.drafter = ngram
+        assert runner.get_draft_model() is None
+
+        for cls in (DFlashProposer, Eagle3Proposer, _CustomEagle):
+            proposer = cls.__new__(cls)
+            proposer.draft_model = None
+            runner.drafter = proposer
+            assert runner.get_draft_model() is None
+
+            proposer.draft_model = draft
+            assert runner.get_draft_model() is draft
+
+    def test_get_kv_cache_tensors_includes_bundle_raw_and_deduplicates(self) -> None:
+        bundle = torch.zeros((2, 2, 4))
+        view0 = bundle[:, 0]
+        view1 = bundle[:, 1]
+        raw = torch.zeros((2, 4))
+        extra = torch.zeros((2, 4))
+
+        runner = TPUModelRunner.__new__(TPUModelRunner)
+        runner._kv_cache_bundle = bundle
+        runner.kv_cache_raw_tensors = [raw]
+        runner.kv_caches = [view0, view1, raw, extra, view0]
+
+        assert [id(t) for t in runner.get_kv_cache_tensors()] == [
+            id(bundle),
+            id(raw),
+            id(view0),
+            id(view1),
+            id(extra),
+        ]
+
+        runner._kv_cache_bundle = None
+        assert [id(t) for t in runner.get_kv_cache_tensors()] == [
+            id(raw),
+            id(view0),
+            id(view1),
+            id(extra),
+        ]
+
+
+class TestTPUWorkerSleep:
+    def test_flag_off_sleep_and_wake_up_are_noops(self, fake_accelerator) -> None:
+        worker, model, caches = _make_sleep_worker(enable_sleep_mode=False)
+        before_proj = model.proj.weight.detach().clone()
+
+        with patch.object(tpu_worker.logger, "warning_once") as mock_warn:
+            worker.sleep(level=1)
+            worker.wake_up()
+            worker.wake_up(tags=["weights"])
+
+        mock_warn.assert_called_once()
+        fake_accelerator.synchronize.assert_not_called()
+        fake_accelerator.get_memory_info.assert_not_called()
+        assert worker._sleep_state is None
+        assert torch.equal(model.proj.weight, before_proj)
+        assert caches[0].numel() == 8
+
+    def test_level1_sleep_releases_and_logs(self, fake_accelerator) -> None:
+        draft = _SleepTestModel()
+        worker, model, caches = _make_sleep_worker(draft_model=draft)
+
+        with patch.object(tpu_worker.logger, "info") as mock_info:
+            worker.sleep(level=1)
+
+        assert worker._sleep_state is not None
+        assert fake_accelerator.synchronize.call_count == 2
+        assert model.proj.weight.numel() == 0
+        assert model.rotary.numel() == 0
+        assert draft.proj.weight.numel() == 0
+        assert caches[0].numel() == 0
+        assert mock_info.call_args_list == [
+            call(
+                "TPU sleep swapped out %s GiB of weights (%s GiB backed up in CPU, "
+                "%s GiB discarded).",
+                "0.0",
+                "0.0",
+                "0.0",
+            ),
+            call(
+                "Sleep mode freed %s GiB memory, %s GiB memory is still in use.",
+                "4.0",
+                "2.0",
+            ),
+        ]
+
+    def test_level2_logs_distinct_total_backup_and_discarded_bytes(
+        self, fake_accelerator
+    ) -> None:
+        worker, _, _ = _make_sleep_worker()
+        # proj: 32 B + head: 16 B discarded = 48 B; rotary buffer: 24 B backed up.
+        with (
+            patch.object(tpu_worker, "format_gib", side_effect=lambda b: f"{b}B"),
+            patch.object(tpu_worker.logger, "info") as mock_info,
+        ):
+            worker.sleep(level=2)
+
+        assert mock_info.call_args_list[0] == call(
+            "TPU sleep swapped out %s GiB of weights (%s GiB backed up in CPU, "
+            "%s GiB discarded).",
+            "72B",
+            "24B",
+            "48B",
+        )
+
+    def test_sleep_is_idempotent_while_asleep(self, fake_accelerator) -> None:
+        worker, _, _ = _make_sleep_worker()
+        worker.sleep(level=1)
+        recorded_state = worker._sleep_state
+
+        with patch.object(tpu_worker.logger, "warning") as mock_warn:
+            worker.sleep(level=2)
+        mock_warn.assert_called_once()
+        assert fake_accelerator.synchronize.call_count == 2
+        assert worker._sleep_state is recorded_state
+
+    def test_wake_up_raises_not_implemented_while_asleep(
+        self, fake_accelerator
+    ) -> None:
+        worker, _, _ = _make_sleep_worker()
+        worker.sleep(level=1)
+
+        with pytest.raises(NotImplementedError, match="wake_up"):
+            worker.wake_up()
+
+    def test_wake_up_while_awake_with_flag_on_is_noop_and_shutdown_clears_state(
+        self, fake_accelerator
+    ) -> None:
+        worker, _, _ = _make_sleep_worker(enable_sleep_mode=True)
+        worker.wake_up()
+        worker.sleep(level=1)
+        assert worker._sleep_state is not None
+
+        worker.weight_transfer_engine = None
+        worker.model_runner = None
+        with patch.object(tpu_worker.WorkerBase, "shutdown"):
+            worker.shutdown()
+        assert worker._sleep_state is None
+
+    def test_id_shared_target_and_draft_parameter_is_not_prefixed_with_draft(
+        self, fake_accelerator
+    ) -> None:
+        draft = torch.nn.Module()
+        worker, model, _ = _make_sleep_worker(
+            preserve_patterns=["draft.*"], draft_model=draft
+        )
+        # Reusing the exact same nn.Parameter object deduplicates by id(), so
+        # draft.* neither matches it nor triggers the draft discard warning.
+        draft.register_parameter("shared_head", model.head)
+
+        with patch.object(tpu_worker.logger, "warning_once") as mock_warn:
+            worker.sleep(level=2)
+
+        mock_warn.assert_not_called()
+        assert worker._sleep_state is not None
+        by_id = {
+            id(v.tensor): rec for rec in worker._sleep_state.weights for v in rec.views
+        }
+        assert by_id[id(model.head)].host_backup is None
+
+    def test_multi_region_storage_alias_fails_atomically(
+        self, fake_accelerator
+    ) -> None:
+        worker, model, caches = _make_sleep_worker()
+        base = torch.arange(8.0)
+        model.register_parameter(
+            "s0", torch.nn.Parameter(base[:4], requires_grad=False)
+        )
+        model.register_parameter(
+            "s1", torch.nn.Parameter(base[4:], requires_grad=False)
+        )
+        before_proj = model.proj.weight.detach().clone()
+
+        with pytest.raises(
+            NotImplementedError, match="different regions, layouts, or dtypes"
+        ):
+            worker.sleep(level=1)
+
+        assert worker._sleep_state is None
+        assert torch.equal(model.proj.weight, before_proj)
+        assert caches[0].numel() == 8
+
+    @pytest.mark.parametrize("level", [0, 3])
+    def test_non_level2_offloads_like_level1(
+        self, fake_accelerator, level: int
+    ) -> None:
+        worker, _, _ = _make_sleep_worker()
+        worker.sleep(level=level)
+
+        assert worker._sleep_state is not None
+        assert all(rec.host_backup is not None for rec in worker._sleep_state.weights)
+
+    def test_level2_preserves_matched_globs_and_shared_storage(
+        self, fake_accelerator
+    ) -> None:
+        draft = torch.nn.Module()
+        worker, model, _ = _make_sleep_worker(
+            preserve_patterns=["draft.*"], draft_model=draft
+        )
+        # Share storage with target head via a separate Parameter wrapper (MTP).
+        draft.register_parameter(
+            "shared_head", torch.nn.Parameter(model.head.data, requires_grad=False)
+        )
+        expected_head = model.head.detach().clone()
+
+        with patch.object(tpu_worker.logger, "warning_once") as mock_warn:
+            worker.sleep(level=2)
+
+        mock_warn.assert_not_called()
+        assert worker._sleep_state is not None
+        by_id = {
+            id(v.tensor): rec for rec in worker._sleep_state.weights for v in rec.views
+        }
+        assert by_id[id(model.proj.weight)].host_backup is None
+        assert by_id[id(model.head)] is by_id[id(draft.shared_head)]
+        assert by_id[id(model.head)].host_backup is not None
+        assert torch.equal(by_id[id(model.head)].host_backup, expected_head)
+        assert by_id[id(model.rotary)].host_backup is not None
+
+    def test_level2_leaves_meta_and_empty_parameters_untouched(
+        self, fake_accelerator
+    ) -> None:
+        worker, model, _ = _make_sleep_worker(preserve_patterns=["head", "meta_keep"])
+        model.register_parameter(
+            "meta_keep",
+            torch.nn.Parameter(torch.empty(4, device="meta"), requires_grad=False),
+        )
+        model.register_parameter(
+            "meta_drop",
+            torch.nn.Parameter(torch.empty(4, device="meta"), requires_grad=False),
+        )
+        model.register_parameter(
+            "empty_p",
+            torch.nn.Parameter(torch.empty(0), requires_grad=False),
+        )
+        expected_head = model.head.detach().clone()
+
+        worker.sleep(level=2)
+
+        assert worker._sleep_state is not None
+        by_id = {
+            id(v.tensor): rec for rec in worker._sleep_state.weights for v in rec.views
+        }
+        assert model.proj.weight.numel() == 0
+        assert by_id[id(model.proj.weight)].host_backup is None
+        assert model.head.numel() == 0
+        assert by_id[id(model.head)].host_backup is not None
+        assert torch.equal(by_id[id(model.head)].host_backup, expected_head)
+        assert model.meta_keep.device.type == "meta"
+        assert model.meta_keep.shape == (4,)
+        assert model.meta_drop.device.type == "meta"
+        assert model.meta_drop.shape == (4,)
+        assert model.empty_p.device.type == "cpu"
+        assert model.empty_p.numel() == 0
+        assert id(model.meta_keep) not in by_id
+        assert id(model.meta_drop) not in by_id
+        assert id(model.empty_p) not in by_id
+
+    def test_level2_unmatched_glob_raises_atomically(self, fake_accelerator) -> None:
+        worker, model, caches = _make_sleep_worker(preserve_patterns=["missing.*"])
+        before = model.proj.weight.detach().clone()
+
+        with pytest.raises(ValueError, match="No parameter matches sleep retention"):
+            worker.sleep(level=2)
+
+        assert worker._sleep_state is None
+        assert torch.equal(model.proj.weight, before)
+        assert caches[0].numel() == 8
+
+    def test_level2_draft_glob_exempt_without_draft_model(
+        self, fake_accelerator
+    ) -> None:
+        # "draft.*" is exempt when there is no draft model (matches gpu_worker.Worker).
+        worker, model, _ = _make_sleep_worker(preserve_patterns=["draft.*"])
+        worker.sleep(level=2)
+        assert worker._sleep_state is not None
+        by_id = {
+            id(v.tensor): rec for rec in worker._sleep_state.weights for v in rec.views
+        }
+        assert by_id[id(model.proj.weight)].host_backup is None
+        assert by_id[id(model.head)].host_backup is None
+        assert by_id[id(model.rotary)].host_backup is not None
+
+    def test_level2_warns_only_when_no_pattern_matches_draft(
+        self, fake_accelerator
+    ) -> None:
+        draft = _SleepTestModel()
+        worker, _, _ = _make_sleep_worker(preserve_patterns=["head"], draft_model=draft)
+        with patch.object(tpu_worker.logger, "warning_once") as mock_warn:
+            worker.sleep(level=2)
+        mock_warn.assert_called_once()
+        assert "draft model weights" in mock_warn.call_args[0][0]
+
+        # When at least one draft parameter matches, gpu_worker.Worker does not warn.
+        draft2 = _SleepTestModel()
+        worker2, _, _ = _make_sleep_worker(
+            preserve_patterns=["draft.head"], draft_model=draft2
+        )
+        gib = 2**30
+        fake_accelerator.set_readings([(10 * gib, 16 * gib), (14 * gib, 16 * gib)])
+        with patch.object(tpu_worker.logger, "warning_once") as mock_warn2:
+            worker2.sleep(level=2)
+        mock_warn2.assert_not_called()
+
+    def test_nccl_comm_suspend_warns_once_and_sleeps(self, fake_accelerator) -> None:
+        worker, model, _ = _make_sleep_worker(enable_nccl_comm_suspend=True)
+        with patch.object(tpu_worker.logger, "warning_once") as mock_warn:
+            worker.sleep(level=1)
+
+        mock_warn.assert_called_once()
+        assert "enable_nccl_comm_suspend" in mock_warn.call_args[0][0]
+        assert worker._sleep_state is not None
+        assert model.proj.weight.numel() == 0
+
+    def test_negative_freed_bytes_warns_instead_of_raising(
+        self, fake_accelerator
+    ) -> None:
+        gib = 2**30
+        fake_accelerator.set_readings([(12 * gib, 16 * gib), (10 * gib, 16 * gib)])
+        worker, model, _ = _make_sleep_worker()
+
+        with patch.object(tpu_worker.logger, "warning") as mock_warn:
+            worker.sleep(level=1)
+
+        assert worker._sleep_state is not None
+        assert model.proj.weight.numel() == 0
+        mock_warn.assert_called_once_with(
+            "Sleep mode observed negative freed memory (%s GiB); "
+            "%s GiB memory is still in use.",
+            "-2.0",
+            "6.0",
+        )
+
+
 def _run_spawn_probes():
     patch_registry.apply("platform_activation")
     patch_registry._applied.add(_PARENT_MARKER)
