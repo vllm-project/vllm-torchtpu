@@ -20,6 +20,12 @@ import pytest
 import torch
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.kv_cache_interface import (
+    FullAttentionSpec,
+    KVCacheConfig,
+    KVCacheGroupSpec,
+    SlidingWindowSpec,
+)
 
 import vllm_torchtpu
 import vllm_torchtpu.runner.tpu_runner as runner_mod
@@ -499,3 +505,56 @@ def test_dense_copy_fans_out_per_split_dedupes_and_pads(monkeypatch):
     torch.testing.assert_close(latent[4], before_latent[4])
     torch.testing.assert_close(indexer[10:12], before_indexer[4:6])
     torch.testing.assert_close(indexer[12], before_indexer[12])
+
+
+@pytest.mark.parametrize(
+    ("num_full_groups", "expected_lens"),
+    [(1, [8, 32, 128]), (2, [8, 32, 128, 512])],
+)
+def test_precompile_dense_kv_copy_scales_by_cow_eligible_groups(
+    monkeypatch, num_full_groups, expected_lens
+):
+    """Precompile warms buckets up to max_num_reqs * num_cow_groups * split."""
+    full = FullAttentionSpec(
+        block_size=512, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+    )
+    swa = SlidingWindowSpec(
+        block_size=512,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.bfloat16,
+        sliding_window=512,
+        dcp_sharded=False,
+    )
+    specs = [full] * num_full_groups + [swa, swa]
+    runner = _dense_runner(
+        monkeypatch, [torch.zeros(8, 4)], num_blocks=8, fine_unit=512
+    )
+    runner.kv_cache_config = KVCacheConfig(
+        num_blocks=8,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec([f"layer{i}"], spec) for i, spec in enumerate(specs)
+        ],
+    )
+    runner.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(decode_context_parallel_size=2)
+    )
+    runner.max_num_reqs = 128
+
+    @contextmanager
+    def mock_timed(_name):
+        yield
+
+    runner._precompile_timed = mock_timed
+    compiled_lens = []
+    monkeypatch.setattr(
+        runner_mod,
+        "copy_pool_blocks",
+        lambda _pools, src, _dst: compiled_lens.append(len(src)),
+    )
+    monkeypatch.setattr(runner_mod, "synchronize_tensors", lambda *_args: None)
+
+    TPUModelRunner._precompile_dense_kv_cache_block_copies(runner)
+
+    assert compiled_lens == expected_lens
