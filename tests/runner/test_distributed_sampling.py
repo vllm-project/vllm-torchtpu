@@ -2015,6 +2015,371 @@ def test_cutoff_search_and_payload_compiled_matches_cpu(monkeypatch, dtype, use_
     assert torch.equal(tpu_tok.cpu(), cpu_tok)
 
 
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("tp_size", [2, 4])
+@torch.inference_mode()
+def test_pick_shard_winner_and_cutoff_search_compiled_matches_cpu(
+    monkeypatch, tp_size: int
+):
+    """Compiled `_pick_shard_winner` and `sample_by_cutoff_search` on TPU match CPU.
+
+    Covers the `.contiguous().view(torch.float32)` slices on gathered `[B, tp, 2]`
+    int32 tensors in both `_pick_shard_winner` and `_global_greedy`.
+    """
+    torch._dynamo.reset()
+    gen = torch.Generator().manual_seed(7)
+    rows, shard_vocab = 4, 256
+    vocab = tp_size * shard_vocab - 17
+    lse = torch.randn((rows, tp_size), generator=gen, dtype=torch.float32) * 3.0
+    lse[1, 0] = float("-inf")
+    lse[2, :] = float("-inf")
+    toks = torch.randint(0, vocab, (rows, tp_size), generator=gen, dtype=torch.int32)
+    gathered = torch.stack([lse.view(torch.int32), toks], dim=-1)
+    u_cross = torch.rand((rows, tp_size), generator=gen, dtype=torch.float32).clamp(
+        1e-4, 1.0 - 1e-4
+    )
+    greedy = torch.randint(0, vocab, (rows, 1), generator=gen, dtype=torch.int64)
+    temps = _column([0.0, 0.8, 1.0, 1.5])
+
+    cpu_winner = distributed_sampling_ops._pick_shard_winner(
+        gathered, u_cross, greedy, temps
+    )
+    compiled_winner = torch.compile(
+        distributed_sampling_ops._pick_shard_winner,
+        backend="tpu",
+        fullgraph=True,
+        dynamic=False,
+    )
+    tpu_winner = compiled_winner(
+        gathered.to("tpu"), u_cross.to("tpu"), greedy.to("tpu"), temps.to("tpu")
+    )
+    assert torch.equal(tpu_winner.cpu(), cpu_winner)
+
+    cpu_decoded = distributed_sampling_ops._decode_greedy(gathered)
+    compiled_decode = torch.compile(
+        distributed_sampling_ops._decode_greedy,
+        backend="tpu",
+        fullgraph=True,
+        dynamic=False,
+    )
+    assert torch.equal(compiled_decode(gathered.to("tpu")).cpu(), cpu_decoded)
+    padded_gathered = torch.cat(
+        [torch.zeros((rows, tp_size, 3), dtype=torch.int32), gathered], dim=-1
+    )
+    assert torch.equal(compiled_decode(padded_gathered.to("tpu")).cpu(), cpu_decoded)
+
+    monkeypatch.setattr(
+        distributed_sampling_ops,
+        "tensor_model_parallel_all_gather",
+        lambda t, dim=-1: torch.cat([t] * tp_size, dim=dim),
+    )
+    monkeypatch.setattr(
+        distributed_sampling_ops,
+        "tensor_model_parallel_all_reduce",
+        lambda t: t * tp_size,
+    )
+    full_logits = (torch.randn((rows, vocab), generator=gen) * 3.0).to(torch.bfloat16)
+
+    def make_owner(dev: str) -> _Owner:
+        shard = _shards(
+            full_logits.T.contiguous(), tp_size, min_shard_rows=shard_vocab
+        )[0]
+        shard.weight = shard.weight.to(dev)
+        shard.quant_method = SimpleNamespace(
+            apply=lambda layer, _hidden, bias=None: layer.weight.T
+        )
+        return _Owner(shard, vocab).to(dev)
+
+    cpu_owner = make_owner("cpu")
+    tpu_owner = make_owner("tpu")
+    h = torch.zeros((rows, 1), dtype=torch.bfloat16)
+    top_k = _column([0, 120, 0, 150], torch.int32)
+    top_p = _column([1.0, 0.9, 0.85, 0.95])
+    u = torch.rand(
+        (
+            rows,
+            distributed_sampling_ops.rng_width(
+                Mode.SEARCH_TOPK_TOPP, tp_size, shard_vocab
+            ),
+        ),
+        generator=gen,
+        dtype=torch.float32,
+    ).clamp(1e-4, 1.0 - 1e-4)
+
+    cpu_out = distributed_sampling_ops.sample_by_cutoff_search(
+        cpu_owner, h, temps, top_k, top_p, u
+    )
+    compiled_search = torch.compile(
+        distributed_sampling_ops.sample_by_cutoff_search,
+        backend="tpu",
+        fullgraph=True,
+        dynamic=False,
+    )
+    tpu_out = compiled_search(
+        tpu_owner,
+        h.to("tpu"),
+        temps.to("tpu"),
+        top_k.to("tpu"),
+        top_p.to("tpu"),
+        u.to("tpu"),
+    )
+    assert torch.equal(tpu_out.cpu(), cpu_out)
+
+
+def _one_hot_gather(src: torch.Tensor, dim: int, index: torch.Tensor) -> torch.Tensor:
+    """Simulates TPU float torch.gather where -inf anywhere in a row yields NaN."""
+    assert dim == 1 and src.dim() == 3
+    one_hot = index[..., 0].unsqueeze(-1) == torch.arange(src.shape[1])
+    return torch.einsum("bkn,bnc->bkc", one_hot.to(src.dtype), src)
+
+
+def test_two_stage_extraction_keeps_inf_out_of_block_gather_tp32(monkeypatch):
+    """TP32 shard (248320 / 32 = 7760 columns, 7760 % 32 == 16) with vocab
+    padding stays exact and NaN-free under a gather that turns -inf into NaN."""
+    shard_vocab, num_pad = 7760, 40
+    gen = torch.Generator().manual_seed(0)
+    logits = (3 * torch.randn((4, shard_vocab), generator=gen)).to(torch.bfloat16)
+    logits = distributed_sampling_ops._mask_shard_padding(
+        logits, torch.tensor(num_pad, dtype=torch.int32)
+    )
+    float_gather = torch.gather
+
+    def gather(src, dim, index):
+        if src.is_floating_point():
+            return _one_hot_gather(src, dim, index)
+        return float_gather(src, dim, index)
+
+    monkeypatch.setattr(distributed_sampling_ops.torch, "gather", gather)
+    vals, ids = distributed_sampling_ops._extract_candidates(
+        logits, torch.tensor(0, dtype=torch.int32)
+    )
+    k = distributed_sampling_ops.CANDIDATES_PER_SHARD
+    ref_vals = torch.topk(logits.float(), k, dim=-1).values
+    assert torch.isfinite(vals.float()).all()
+    assert torch.equal(torch.sort(vals.float(), dim=-1).values, ref_vals.flip(-1))
+    assert torch.equal(logits.float().gather(1, ids.long()), vals.float())
+    assert (ids < shard_vocab - num_pad).all()
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_sample_topk_topp_packed_ag_matches_unpacked(monkeypatch, dtype):
+    """1-word packed candidate AG on 16-bit shards matches unpacked full-vocab
+    candidate extraction across positive, all-negative, and -inf logits."""
+    gen = torch.Generator().manual_seed(17)
+    tp_size, shard_vocab, hidden, rows = 4, 256, 4, 6
+    # Leave < CANDIDATES_PER_SHARD (128) finite tokens on the last shard (56) so
+    # torch.topk packs and unpacks -inf 16-bit bit patterns.
+    vocab = tp_size * shard_vocab - 200
+    # Small dyadic values make 16-bit and float32 matmuls exact for bitwise parity.
+    weight = torch.empty((vocab, hidden), dtype=dtype)
+    weight[:, :-1] = (
+        torch.randint(-2, 3, (vocab, hidden - 1), generator=gen) / 2.0
+    ).to(dtype)
+    weight[:, -1] = 1.0
+
+    hidden_states = torch.empty((rows, hidden), dtype=dtype)
+    hidden_states[:-1, :-1] = (
+        torch.randint(-2, 3, (rows - 1, hidden - 1), generator=gen) / 2.0
+    ).to(dtype)
+    hidden_states[:-1, -1] = 0.0
+    # All-negative row: max partial sum over the first 3 dims is 1.5, so every
+    # logit in row -1 lies in [-3.5, -0.5] and exercises negative 16-bit packing.
+    hidden_states[-1, :-1] = (
+        torch.randint(-1, 2, (hidden - 1,), generator=gen) / 2.0
+    ).to(dtype)
+    hidden_states[-1, -1] = -2.0
+
+    full_logits = hidden_states.float() @ weight.float().T
+    assert (full_logits[-1] < 0).all()
+
+    shards = _shards(weight, tp_size, min_shard_rows=shard_vocab)
+    owners = [_Owner(s, vocab) for s in shards]
+
+    temps = torch.tensor(
+        [[0.0], [0.7], [1.0], [1.3], [0.8], [0.9]], dtype=torch.float32
+    )
+    top_k = torch.tensor([[0], [16], [32], [64], [8], [16]], dtype=torch.int32)
+    top_p = torch.tensor(
+        [[1.0], [0.95], [1.0], [0.8], [0.9], [0.9]], dtype=torch.float32
+    )
+    u = torch.rand(
+        (
+            rows,
+            distributed_sampling_ops.rng_width(Mode.TOPK_TOPP, tp_size, shard_vocab),
+        ),
+        generator=gen,
+        dtype=torch.float32,
+    )
+
+    packed_widths: list[int] = []
+    saw_packed_neginf = [False]
+    orig_ag = distributed_sampling_ops._gather_with_greedy
+
+    def record_ag(payload, greedy_pair, tp):
+        packed_widths.append(payload.shape[-1])
+        packed_logits = (payload[:, :-1] >> 16).to(torch.int16).view(dtype)
+        if torch.isneginf(packed_logits).any():
+            saw_packed_neginf[0] = True
+        return orig_ag(payload, greedy_pair, tp)
+
+    with monkeypatch.context() as m:
+        m.setattr(distributed_sampling_ops, "_gather_with_greedy", record_ag)
+        packed_outs = _run_across_ranks(
+            lambda r: distributed_sampling_ops.sample_topk_topp(
+                owners[r], hidden_states, temps, top_k, top_p, u
+            ),
+            tp_size,
+            m,
+        )
+    assert all(
+        w == distributed_sampling_ops.CANDIDATES_PER_SHARD + 1 for w in packed_widths
+    )
+    assert saw_packed_neginf[0]
+
+    # Compare against unpacked float32 path using the exact same logits.
+    f32_shards = _shards(weight.float(), tp_size, min_shard_rows=shard_vocab)
+    f32_owners = [_Owner(s, vocab) for s in f32_shards]
+    unpacked_widths: list[int] = []
+
+    def record_unpacked_ag(payload, greedy_pair, tp):
+        unpacked_widths.append(payload.shape[-1])
+        return orig_ag(payload, greedy_pair, tp)
+
+    with monkeypatch.context() as m:
+        m.setattr(distributed_sampling_ops, "_gather_with_greedy", record_unpacked_ag)
+        unpacked_outs = _run_across_ranks(
+            lambda r: distributed_sampling_ops.sample_topk_topp(
+                f32_owners[r], hidden_states.float(), temps, top_k, top_p, u
+            ),
+            tp_size,
+            m,
+        )
+    assert all(
+        w == 2 * distributed_sampling_ops.CANDIDATES_PER_SHARD for w in unpacked_widths
+    )
+    for out in packed_outs:
+        assert torch.equal(out, packed_outs[0])
+    assert torch.equal(packed_outs[0], unpacked_outs[0])
+    assert float(full_logits[-1, int(packed_outs[0][-1].item())]) < 0.0
+    assert int(packed_outs[0].max().item()) < vocab
+
+
+@pytest.mark.parametrize(
+    "shard_vocab,use_packed",
+    [(65536, True), (65537, False)],
+    ids=["packed_65536", "fallback_65537"],
+)
+def test_sample_topk_topp_packed_ag_boundary_65536_and_fallback(
+    monkeypatch, shard_vocab: int, use_packed: bool
+):
+    """shard_vocab == 65536 decodes boundary local ids (65535 / 131071) using
+    1-word packing; shard_vocab == 65537 falls back to unpacked."""
+    gen = torch.Generator().manual_seed(23)
+    hidden, tp_size, rows = 4, 2, 3
+    orig_ag = distributed_sampling_ops._gather_with_greedy
+    expected_payload_cols = (
+        distributed_sampling_ops.CANDIDATES_PER_SHARD + 1
+        if use_packed
+        else 2 * distributed_sampling_ops.CANDIDATES_PER_SHARD
+    )
+    vocab = tp_size * shard_vocab
+    # Dyadic weights ensure exact parity against the float32 unpacked reference.
+    weight = torch.full((vocab, hidden), -2.0, dtype=torch.bfloat16)
+    weight[:, 2:] = (torch.randint(-2, 3, (vocab, hidden - 2), generator=gen) / 2.0).to(
+        torch.bfloat16
+    )
+    # Put clear winners at local ID shard_vocab - 1 on rank 0 and rank 1 so a
+    # truncated local-ID mask (e.g., 0x7FFF instead of 0xFFFF) fails.
+    weight[shard_vocab - 1, 0] = 16.0
+    weight[2 * shard_vocab - 1, 1] = 16.0
+
+    hidden_states = torch.tensor(
+        [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.5, 0.25],
+        ],
+        dtype=torch.bfloat16,
+    )
+    shards = _shards(weight, tp_size, min_shard_rows=shard_vocab)
+    owners = [_Owner(s, vocab) for s in shards]
+    temps = torch.full((rows, 1), 1.0, dtype=torch.float32)
+    top_k = torch.full((rows, 1), 16, dtype=torch.int32)
+    top_p = torch.full((rows, 1), 0.9, dtype=torch.float32)
+    u = torch.rand(
+        (
+            rows,
+            distributed_sampling_ops.rng_width(Mode.TOPK_TOPP, tp_size, shard_vocab),
+        ),
+        generator=gen,
+        dtype=torch.float32,
+    )
+    seen_cols: list[int] = []
+
+    def capture(payload, greedy_pair, tp):
+        seen_cols.append(payload.shape[-1])
+        return orig_ag(payload, greedy_pair, tp)
+
+    with monkeypatch.context() as m:
+        m.setattr(distributed_sampling_ops, "_gather_with_greedy", capture)
+        outs = _run_across_ranks(
+            lambda r: distributed_sampling_ops.sample_topk_topp(
+                owners[r], hidden_states, temps, top_k, top_p, u
+            ),
+            tp_size,
+            m,
+        )
+
+    f32_shards = _shards(weight.float(), tp_size, min_shard_rows=shard_vocab)
+    f32_owners = [_Owner(s, vocab) for s in f32_shards]
+    with monkeypatch.context() as m:
+        ref_outs = _run_across_ranks(
+            lambda r: distributed_sampling_ops.sample_topk_topp(
+                f32_owners[r], hidden_states.float(), temps, top_k, top_p, u
+            ),
+            tp_size,
+            m,
+        )
+
+    assert seen_cols == [expected_payload_cols] * tp_size
+    assert torch.equal(outs[0], outs[1])
+    assert torch.equal(outs[0], ref_outs[0])
+    assert outs[0][:2].squeeze(-1).tolist() == [shard_vocab - 1, 2 * shard_vocab - 1]
+    assert int(outs[0].max().item()) < vocab
+
+
+def test_decode_greedy_handles_strided_gathered_pairs():
+    """`_decode_greedy` works on strided [B, tp, 2] and [B, tp, W] views."""
+    vals = torch.tensor(
+        [
+            [1.5, 3.25, 2.0, -4.0],
+            [-3.5, -1.25, -2.0, -1.25],
+            [0.0, 0.0, 0.0, 0.0],
+        ],
+        dtype=torch.float32,
+    )
+    ids = torch.tensor(
+        [
+            [10, 110, 210, 310],
+            [20, 120, 220, 320],
+            [30, 130, 230, 330],
+        ],
+        dtype=torch.int32,
+    )
+    pair = torch.stack([vals.view(torch.int32), ids], dim=-1)
+    assert not pair[:, :, -2].is_contiguous()
+    assert not pair[:, :, -1].is_contiguous()
+
+    expected = torch.tensor([[110], [120], [30]], dtype=torch.int64)
+    assert torch.equal(distributed_sampling_ops._decode_greedy(pair), expected)
+
+    payload = torch.arange(3 * 4 * 3, dtype=torch.int32).reshape(3, 4, 3)
+    wide = torch.cat([payload, pair], dim=-1)
+    assert not wide[:, :, -2].is_contiguous()
+    assert not wide[:, :, -1].is_contiguous()
+    assert torch.equal(distributed_sampling_ops._decode_greedy(wide), expected)
+
+
 @_DTYPES
 @pytest.mark.parametrize("tp_size", [2, 8])
 def test_sampled_token_logprobs_match_full_logits(monkeypatch, dtype, tp_size):
