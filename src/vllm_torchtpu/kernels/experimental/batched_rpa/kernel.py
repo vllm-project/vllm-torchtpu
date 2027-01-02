@@ -476,6 +476,8 @@ def generate_mask(
             masks.append(q_kv_diff >= offset)
             continue
         if cfgs.model.causal:
+            # The tile's cached plus new tokens; on the CACHE_ONLY pass, whose
+            # new tokens count 0, this is also where the cache ends.
             n_valid = (
                 stitch_meta.bkv_sz_frm_cache[b_idx] + stitch_meta.bkv_sz_frm_new[b_idx]
             )
@@ -490,8 +492,6 @@ def generate_mask(
 
         if step_meta.local_k_start is not None:
             mask_b = jnp.logical_and(mask_b, kv_iota >= step_meta.local_k_start[b_idx])
-        if step_meta.local_k_end is not None:
-            mask_b = jnp.logical_and(mask_b, kv_iota < step_meta.local_k_end[b_idx])
 
         masks.append(mask_b)
 
@@ -520,10 +520,6 @@ def block_fully_visible(
             )
         if step_meta.local_k_start is not None:
             full_b = jnp.logical_and(full_b, step_meta.local_k_start[b_idx] <= 0)
-        if step_meta.local_k_end is not None:
-            full_b = jnp.logical_and(
-                full_b, step_meta.local_k_end[b_idx] >= cfgs.bkv_sz
-            )
         full = full_b if full is None else jnp.logical_and(full, full_b)
     return full
 
