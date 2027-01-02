@@ -16,8 +16,9 @@
 Why not upstream's ``--numa-bind``: it binds workers at process start (before
 libtpu opens the chip) and during warmup compiles, and forces memory binding.
 Pinning here runs after warmup so parallel compiles keep every host CPU; when
-``--numa-bind`` is set, worker pinning is skipped. See
-``docs/user_guide/parallelism.md`` (section 6) for modes and options.
+``--numa-bind`` or ``tpu_worker.numa_bind``
+(``vllm_torchtpu.worker.worker_options``) is set, worker pinning is skipped.
+See ``docs/user_guide/parallelism.md`` (section 6) for modes and options.
 
 TODO: default ``tpu_cpu_pinning`` on for every architecture once A/Bs on the
 other served models show no regression.
