@@ -672,6 +672,50 @@ def _single_size(compile_range: Range) -> int | None:
     return compile_range.start if compile_range.is_single_size() else None
 
 
+# TODO(https://github.com/google-pytorch/torch_tpu/issues/7934): remove this
+# function and its call in _backend_graph once the pinned torch_tpu keeps a
+# single-size compile's int inputs concrete, by passing ignore_shape_env=True
+# to aot_autograd as torch's standalone_compile does for
+# dynamic_shapes="from_example_inputs".
+def _inline_int_placeholders(graph: fx.GraphModule, example_inputs: list[Any]) -> None:
+    """Bake a single-size compile's concrete ints into `graph` in place.
+
+    aot_autograd turns every int input back into a SymInt while a ShapeEnv is
+    live, so size arithmetic on the token count (`s // tp * tp` from the
+    sequence-parallel chunk and all-gather) reaches `torch.empty` symbolic and
+    fx_to_mlir rejects it. The placeholders stay, so the calling convention
+    and graph_signature are unchanged; only their uses see the constant.
+    """
+    inlined = False
+    for node, value in zip(graph.graph.find_nodes(op="placeholder"), example_inputs):
+        if type(value) is int and node.users:
+            # torch.fx annotates replace_with as a Node, but any argument
+            # value is substituted into the users' args; here it is the int.
+            node.replace_all_uses_with(value)
+            inlined = True
+    if inlined:
+        graph.recompile()
+
+
+def _backend_graph(
+    graph: fx.GraphModule, example_inputs: list[Any], size: int | None
+) -> tuple[fx.GraphModule, bool]:
+    """The copy of `graph` that TpuBackend compiles, and whether its output
+    was wrapped in a tuple.
+
+    aot_autograd (inside TpuBackend) requires tuple outputs. Deep-copied first
+    because _ensure_tuple_output rewrites the output node in place, a
+    single-size compile (`size` set) gets its int placeholders' concrete values
+    inlined into their uses, and vLLM keeps its own reference to `graph`.
+    Neither rewrite adds, drops or reorders a placeholder, so the placeholder
+    signature is unaffected.
+    """
+    graph = copy.deepcopy(graph)
+    if size is not None:
+        _inline_int_placeholders(graph, example_inputs)
+    return _ensure_tuple_output(graph)
+
+
 def artifact_store_enabled(vllm_config: VllmConfig) -> bool:
     """Whether `additional_config["tpu_artifact_store"]` turns the store on.
 
@@ -1021,8 +1065,8 @@ class TpuCompilerAdaptor(CompilerInterface):
         example_inputs: list[Any],
         was_wrapped: bool,
         fingerprint: str | None,
+        size: int | None,
         replay_after_save: bool = True,
-        size: int | None = None,
     ) -> tuple[Callable[..., Any], bool]:
         """Compile `graph`, save its entry to `save_path`, and optionally rebuild.
 
@@ -1030,7 +1074,8 @@ class TpuCompilerAdaptor(CompilerInterface):
         its runnable, so no caller frame keeps the CompileAndLoad executable
         alive while `_reload_compiled` (or `_replay` when `replay_after_save`
         is True) loads the replacement. `orig_graph` is the caller's untouched
-        graph, copied again only if a fallback recompile is needed.
+        graph, copied again only if a fallback recompile is needed; `size`
+        shapes that copy as `graph` was (see `_backend_graph`).
         """
         with executable_reload.track_compilation() as compile_tracker:
             compiled_fn, entry = self._run_backend(graph, example_inputs, size=size)
@@ -1113,7 +1158,7 @@ class TpuCompilerAdaptor(CompilerInterface):
 
         # Recompile from the caller's graph: TpuBackend mutates the graph it
         # compiles, so `graph` is no longer a pristine input.
-        fallback_graph, _ = _ensure_tuple_output(copy.deepcopy(orig_graph))
+        fallback_graph, _ = _backend_graph(orig_graph, example_inputs, size)
         compiled_fn, entry = self._run_backend(
             fallback_graph, example_inputs, size=size
         )
@@ -1364,17 +1409,16 @@ class TpuCompilerAdaptor(CompilerInterface):
         *,
         label: str,
         try_local: bool = False,
-        replay_after_save: bool = True,
         size: int | None = None,
+        replay_after_save: bool = True,
     ) -> tuple[Callable[..., Any], tuple[str, str, bool] | None]:
-        """Compile `graph` or replay a local/peer artifact when `save_path` is set."""
-        # aot_autograd (inside TpuBackend) requires tuple outputs. Deep-copied
-        # first because _ensure_tuple_output rewrites the output node in place
-        # and vLLM keeps its own reference to `graph`. Only the output node
-        # moves, so the placeholder signature is unaffected.
+        """Compile `graph` or replay a local/peer artifact when `save_path` is set.
+
+        `size` is the bucket of a single-size compile, None for a size range
+        (see `_backend_graph`).
+        """
         orig_graph = graph
-        graph = copy.deepcopy(orig_graph)
-        graph, was_wrapped = _ensure_tuple_output(graph)
+        graph, was_wrapped = _backend_graph(orig_graph, example_inputs, size)
 
         compiled_fn: Callable[..., Any] | None = None
         handle: tuple[str, str, bool] | None = None
@@ -1467,8 +1511,8 @@ class TpuCompilerAdaptor(CompilerInterface):
                 example_inputs=example_inputs,
                 was_wrapped=was_wrapped,
                 fingerprint=fingerprint,
-                replay_after_save=replay_after_save,
                 size=size,
+                replay_after_save=replay_after_save,
             )
             handle = (
                 (key, save_path, was_wrapped)
@@ -1530,11 +1574,11 @@ class TpuCompilerAdaptor(CompilerInterface):
 
         logger.info("[TpuCompilerAdaptor] Loading compiled artifact from %s", path)
 
-        # Same deepcopy + output-tuple rewrite as `compile`, so the graph the
-        # artifact is checked against is shaped the way it was when saved.
+        # Shaped as `compile` shapes it, so the graph the artifact is checked
+        # against is the one it was saved from, and the fallback compile below
+        # sees static sizes too.
         orig_graph = graph
-        graph = copy.deepcopy(orig_graph)
-        graph, was_wrapped = _ensure_tuple_output(graph)
+        graph, was_wrapped = _backend_graph(orig_graph, example_inputs, size)
 
         # A rank-dependent graph's artifact must carry this rank's salted
         # fingerprint. Caches written before the salt existed may hold a
