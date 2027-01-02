@@ -93,7 +93,9 @@ logger = init_logger(__name__)
 
 _DONE_SENTINEL = "_TORCH_TPU_MP_MULTIHOST_ENV_PREPARED"
 _DP_DONE_SENTINEL = "_TORCH_TPU_MP_MULTIHOST_DP_ENV_PREPARED"
-_RENDEZVOUS_TIMEOUT_S = 300
+# How long a host waits for the other hosts at the rendezvous when vLLM's
+# --cpu-distributed-timeout-seconds is unset.
+_RENDEZVOUS_TIMEOUT = timedelta(seconds=300)
 
 # The master's TCPStore server thread stops as soon as the TCPStore object is
 # garbage-collected. Other hosts may still be reading keys from it after this
@@ -128,6 +130,18 @@ def _read_preset_sb() -> str:
     )
 
 
+def _rendezvous_timeout(parallel_config) -> timedelta:
+    """How long a host waits for the other hosts of its slice: vLLM's CPU
+    distributed timeout when --cpu-distributed-timeout-seconds sets one, the
+    bound on every other CPU-side wait, else 300 s.
+
+    The hosts of a slice can reach the rendezvous minutes apart (one may start
+    later or take longer to fetch the model config); a host that has waited
+    this long gives up.
+    """
+    return parallel_config.cpu_distributed_timeout or _RENDEZVOUS_TIMEOUT
+
+
 def _rendezvous_hosts(
     *,
     num_peers: int,
@@ -135,6 +149,7 @@ def _rendezvous_hosts(
     master_addr: str,
     port: int,
     key_prefix: str,
+    timeout: timedelta,
     slices: list[int] | None = None,
     check_host_ips: Callable[[list[str]], None] | None = None,
     preset_sb: str | None = None,
@@ -163,7 +178,7 @@ def _rendezvous_hosts(
         port=port,
         world_size=num_peers,
         is_master=is_master,
-        timeout=timedelta(seconds=_RENDEZVOUS_TIMEOUT_S),
+        timeout=timeout,
     )
     if is_master:
         # Keep the server thread alive; see module-level comment.
@@ -201,7 +216,7 @@ def _rendezvous_hosts(
     )
     wait_keys = ip_keys + sb_host_keys + slice_keys + preset_sb_keys
     wait_keys.append(f"{key_prefix}_xprof_session_id")
-    store.wait(wait_keys, timedelta(seconds=_RENDEZVOUS_TIMEOUT_S))
+    store.wait(wait_keys, timeout)
     if slices is not None:
         _check_slices(peer_index, [store.get(key).decode() for key in slice_keys])
     if published_preset is not None:
@@ -434,6 +449,7 @@ def prepare_mp_multihost_env(
         master_addr=master_addr,
         port=rendezvous_port,
         key_prefix=_NNODES_KEY_PREFIX,
+        timeout=_rendezvous_timeout(parallel_config),
         slices=describe(layout),
         preset_sb=preset_sb,
     )
@@ -558,6 +574,7 @@ def prepare_mp_multihost_dp_env(parallel_config, total_chips: int) -> bool:
         master_addr=master_addr,
         port=rendezvous_port,
         key_prefix="tpu_mp_dp",
+        timeout=_rendezvous_timeout(parallel_config),
         check_host_ips=refuse_repeated_hosts,
         preset_sb=preset_sb,
     )
