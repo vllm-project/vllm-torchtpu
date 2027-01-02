@@ -1092,6 +1092,13 @@ def calculate_tiling(
         _gmm_vmem_estimate(tile_m, tile_n, tile_k) > vmem_limit_bytes
         and tile_n > tile_n_limit
     ):
+        if tile_n <= num_lanes:
+            raise ValueError(
+                f"gmm_v2 tiling unsupported for {dims}: at one {num_lanes}-column N "
+                f"tile, {tile_m} rows and the whole K need "
+                f"{_gmm_vmem_estimate(tile_m, tile_n, tile_k)} B of VMEM, above "
+                f"the {vmem_limit_bytes} B limit"
+            )
         num_n_tiles += 1
         tile_n = align_to(size_n_per_rhs, num_n_tiles * num_lanes) // num_n_tiles
 
