@@ -469,10 +469,6 @@ def block_fully_visible(
             )
         if step_meta.local_k_start is not None:
             full_b = jnp.logical_and(full_b, step_meta.local_k_start[b_idx] <= 0)
-        if step_meta.local_k_end is not None:
-            full_b = jnp.logical_and(
-                full_b, step_meta.local_k_end[b_idx] >= cfgs.bkv_sz
-            )
         full = full_b if full is None else jnp.logical_and(full, full_b)
     return full
 
