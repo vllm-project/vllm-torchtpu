@@ -18,8 +18,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 import vllm.compilation.wrapper as wrapper_mod
+from vllm.compilation.backends import set_model_tag
 from vllm.compilation.piecewise_backend import PiecewiseBackend
 from vllm.compilation.wrapper import TorchCompileWithNoGuardsWrapper
+from vllm.model_executor.layers.linear import ReplicatedLinear
 
 from vllm_torchtpu import (
     _patch_vllm_compile_prefix_isolation,
@@ -181,3 +183,60 @@ class TestCompilePrefixIsolation:
     def test_encoder_keeps_the_shared_prefix(self, prefixes):
         TorchCompileWithNoGuardsWrapper.__init__(_Wrapped(), is_encoder=True)
         assert prefixes == [""]
+
+    def test_infers_prefix_from_child_and_isolates_draft_from_backbone(self, prefixes):
+        def _make_model() -> torch.nn.Module:
+            model = torch.nn.Module()
+            embed = torch.nn.Module()
+            embed.prefix = "model.embed_tokens"
+            model.embed_tokens = embed
+            return model
+
+        TorchCompileWithNoGuardsWrapper.__init__(_make_model())
+        with set_model_tag("eagle_head"):
+            TorchCompileWithNoGuardsWrapper.__init__(_make_model())
+        assert prefixes == ["model", "eagle_head.model"]
+
+    def test_skips_unprefixed_and_mismatched_children_before_match(self, prefixes):
+        model = torch.nn.Module()
+        model.embed_tokens = torch.nn.Module()
+        mismatched = torch.nn.Module()
+        mismatched.prefix = "model.layers.92"
+        matched = torch.nn.Module()
+        matched.prefix = "model.layers.3"
+        model.layers = torch.nn.ModuleDict({"0": mismatched, "3": matched})
+
+        TorchCompileWithNoGuardsWrapper.__init__(model)
+        assert prefixes == ["model"]
+
+    def test_non_matching_child_prefix_falls_back_to_counter(self, prefixes):
+        # Child with empty parent prefix ("embed_tokens") cannot match ".embed_tokens".
+        bare = torch.nn.Module()
+        bare_embed = torch.nn.Module()
+        bare_embed.prefix = "embed_tokens"
+        bare.embed_tokens = bare_embed
+
+        # Child prefix does not end with ".<rel_path>" (ModuleList index mismatch).
+        mismatched = torch.nn.Module()
+        layer = torch.nn.Module()
+        layer.prefix = "model.layers.92"
+        mismatched.layers = torch.nn.ModuleList([layer])
+
+        for module in (bare, mismatched):
+            TorchCompileWithNoGuardsWrapper.__init__(module)
+        assert all(p.startswith("_tpu_instance_") for p in prefixes)
+        assert len(set(prefixes)) == 2
+
+    def test_infers_prefix_from_real_vllm_linear(self, prefixes):
+        model = torch.nn.Module()
+        model.proj = ReplicatedLinear(
+            4,
+            4,
+            bias=False,
+            params_dtype=torch.float32,
+            prefix="model.proj",
+            disable_tp=True,
+        )
+
+        TorchCompileWithNoGuardsWrapper.__init__(model)
+        assert prefixes == ["model"]
