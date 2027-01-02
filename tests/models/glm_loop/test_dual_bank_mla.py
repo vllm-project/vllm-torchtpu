@@ -29,9 +29,9 @@ import torch
 import torch.nn as nn
 from jax.experimental import shard_map
 from jax.sharding import PartitionSpec as P
-from vllm.v1.kv_cache_interface import KVCacheTensor
 
 from vllm_torchtpu.distributed.dcp import DCP_AXIS_NAME
+from vllm_torchtpu.kernels.mla import kv_cache_utils
 from vllm_torchtpu.kernels.mla.kv_cache_utils import (
     KVCacheLayout as SparseKVCacheLayout,
 )
@@ -57,10 +57,7 @@ from vllm_torchtpu.models.glm_loop.ops.dual_bank_mla import (
     dual_bank_prefix_read_lse,
     dual_bank_window_lse,
 )
-from vllm_torchtpu.runner.kv_cache_manager import (
-    LoopSourceAttentionLayer,
-    _resolve_attention_regions,
-)
+from vllm_torchtpu.runner.kv_cache_manager import DcpShardedAttentionLayer
 
 
 def _glm_loop_imports(path: Path, package: str) -> set[str]:
@@ -172,30 +169,23 @@ def test_dual_bank_lse_merge_and_dcp2_rank0_equivalence() -> None:
     o_p1, l_p1 = _bank_attn(q, k_p1, v_p1)
     o_win, l_win = _bank_attn(q, k_win, v_win)
 
-    for use_tensor_flag in (False, True):
-        flag0: int | torch.Tensor = (
-            torch.tensor(True, dtype=torch.bool) if use_tensor_flag else 0
-        )
-        flag1: int | torch.Tensor = (
-            torch.tensor(False, dtype=torch.bool) if use_tensor_flag else 1
-        )
-        r0_o, r0_l = merge_rank0_window_lse(
-            flag0,
-            torch.from_numpy(o_p0),
-            torch.from_numpy(l_p0),
-            torch.from_numpy(o_win),
-            torch.from_numpy(l_win),
-        )
-        r1_o, r1_l = merge_rank0_window_lse(
-            flag1,
-            torch.from_numpy(o_p1),
-            torch.from_numpy(l_p1),
-            torch.from_numpy(o_win),
-            torch.from_numpy(l_win),
-        )
-        combined_o, combined_l = merge_attn_lse_pair(r0_o, r0_l, r1_o, r1_l)
-        np.testing.assert_allclose(combined_o.numpy(), exact_out, atol=1e-5, rtol=1e-5)
-        np.testing.assert_allclose(combined_l.numpy(), exact_lse, atol=1e-5, rtol=1e-5)
+    r0_o, r0_l = merge_rank0_window_lse(
+        torch.tensor(True, dtype=torch.bool),
+        torch.from_numpy(o_p0),
+        torch.from_numpy(l_p0),
+        torch.from_numpy(o_win),
+        torch.from_numpy(l_win),
+    )
+    r1_o, r1_l = merge_rank0_window_lse(
+        torch.tensor(False, dtype=torch.bool),
+        torch.from_numpy(o_p1),
+        torch.from_numpy(l_p1),
+        torch.from_numpy(o_win),
+        torch.from_numpy(l_win),
+    )
+    combined_o, combined_l = merge_attn_lse_pair(r0_o, r0_l, r1_o, r1_l)
+    np.testing.assert_allclose(combined_o.numpy(), exact_out, atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(combined_l.numpy(), exact_lse, atol=1e-5, rtol=1e-5)
 
     l_p0_empty = np.full_like(l_p0, -np.inf)
     exact_no_p0, lse_no_p0 = _bank_attn(
@@ -245,9 +235,9 @@ def test_dual_bank_empty_heads_return_zero_and_negative_infinity() -> None:
     torch.testing.assert_close(lse_ext, expected_lse, atol=1e-5, rtol=1e-5)
 
 
-def test_dual_bank_mla_bind_protocol_non_submodule_and_region_validation() -> None:
-    """Verify bind() keeps source_mla out of _modules, satisfies
-    LoopSourceAttentionLayer, and works with fail-fast _resolve_attention_regions."""
+def test_dual_bank_mla_bind_protocol_and_non_submodule() -> None:
+    """Verify bind() keeps source_mla out of _modules and satisfies
+    DcpShardedAttentionLayer."""
 
     def _make_stub_tpu_mla(layer_name: str) -> VllmTPUMLAAttention:
         inst = object.__new__(VllmTPUMLAAttention)
@@ -256,8 +246,6 @@ def test_dual_bank_mla_bind_protocol_non_submodule_and_region_validation() -> No
         inst.use_sparse = True
         return inst
 
-    prelude0 = _make_stub_tpu_mla("model.layers.0.self_attn.mla_attn")
-    prelude1 = _make_stub_tpu_mla("model.layers.1.self_attn.mla_attn")
     src0 = _make_stub_tpu_mla("model.layers.2.self_attn.mla_attn")
     src1 = _make_stub_tpu_mla("model.layers.3.self_attn.mla_attn")
     dst0 = _make_stub_tpu_mla("model.layers.4.self_attn.mla_attn")
@@ -270,8 +258,9 @@ def test_dual_bank_mla_bind_protocol_non_submodule_and_region_validation() -> No
         dst1, source_mla=src1, window_size=128, swa_kv_cache=False, dcp_sharded=False
     )
 
-    assert isinstance(bound0, LoopSourceAttentionLayer)
-    assert not isinstance(src0, LoopSourceAttentionLayer)
+    assert isinstance(bound0, DcpShardedAttentionLayer)
+    assert isinstance(bound1, DcpShardedAttentionLayer)
+    assert not isinstance(src0, DcpShardedAttentionLayer)
     assert bound0.loop_source_layer_name == src0.layer_name
     assert bound0.source_mla is src0
     assert src0 not in list(bound0.modules())
@@ -280,64 +269,6 @@ def test_dual_bank_mla_bind_protocol_non_submodule_and_region_validation() -> No
     assert bound0.dcp_sharded is True
     assert bound1.dcp_sharded is False
     assert GlmLoopDualBankMLAAttention.supported_pcp_sharding_plans == frozenset()
-
-    mla_page = 16 * 576
-    ctx = {
-        prelude0.layer_name: prelude0,
-        prelude1.layer_name: prelude1,
-        src0.layer_name: src0,
-        src1.layer_name: src1,
-        bound0.layer_name: bound0,
-        bound1.layer_name: bound1,
-    }
-    # Non-colliding BLNHC topology: SWA overlays prelude layers (0, mla_page)
-    # while Cycle 0 sources sit at 2*mla_page and 3*mla_page.
-    block_stride = 4 * mla_page
-    non_colliding = [
-        KVCacheTensor(
-            2 * block_stride,
-            [
-                prelude0.layer_name,
-                prelude1.layer_name,
-                src0.layer_name,
-                src1.layer_name,
-            ],
-            mla_page,
-            block_stride,
-            0,
-        ),
-        KVCacheTensor(
-            2 * block_stride,
-            [bound0.layer_name, bound1.layer_name],
-            mla_page,
-            block_stride,
-            0,
-        ),
-    ]
-    resolved = _resolve_attention_regions(non_colliding, ctx)
-    assert resolved[bound0.layer_name] != resolved[src0.layer_name]
-    assert resolved[bound1.layer_name] != resolved[src1.layer_name]
-
-    # Colliding topology (no prelude): SWA overlays its Cycle 0 source -> ValueError.
-    colliding_stride = 2 * mla_page
-    colliding = [
-        KVCacheTensor(
-            2 * colliding_stride,
-            [src0.layer_name, src1.layer_name],
-            mla_page,
-            colliding_stride,
-            0,
-        ),
-        KVCacheTensor(
-            2 * colliding_stride,
-            [bound0.layer_name, bound1.layer_name],
-            mla_page,
-            colliding_stride,
-            0,
-        ),
-    ]
-    with pytest.raises(ValueError, match="aliases its loop source layer"):
-        _resolve_attention_regions(colliding, ctx)
 
 
 @pytest.mark.parametrize("shared_bank", [False, True])
@@ -805,7 +736,6 @@ def test_dual_bank_mla_process_weights_and_dcp2_forward(
     layer.v_head_dim = v_dim
     layer.impl = SimpleNamespace(
         dcp_size=2,
-        pcp_kv_gather=False,
         _quantized_kv_latents=lambda _self, kv_c, k_pe: (kv_c, k_pe),
     )
     bound = GlmLoopDualBankMLAAttention.bind(
@@ -932,14 +862,23 @@ def test_dual_bank_mla_process_weights_and_dcp2_forward(
     assert prefix_seen[0][0] is src_nope and prefix_seen[0][1] is src_rope
     assert prefix_seen[0][4] is topk_in
     assert prefix_seen[0][5] is src_meta.block_tables
+    assert prefix_seen[0][6] is src_meta.query_start_loc
+    assert prefix_seen[0][7] is src_meta.request_distribution
     assert window_seen[0][0] is win_nope and window_seen[0][1] is win_rope
     assert window_seen[0][4] is kv_c_in and window_seen[0][5] is k_pe_in
+    assert window_seen[0][6] is win_meta.seq_lens
     assert window_seen[0][7] is win_meta.block_tables
+    assert window_seen[0][8] is win_meta.query_start_loc
+    assert window_seen[0][9] is win_meta.request_distribution
     torch.testing.assert_close(win_nope, updated_nope)
     torch.testing.assert_close(win_rope, updated_rope)
 
     exp_partial, exp_lse = merge_rank0_window_lse(
-        rank_in_group, prefix_out, prefix_lse, window_out, window_lse
+        torch.tensor(rank_in_group == 0, dtype=torch.bool),
+        prefix_out,
+        prefix_lse,
+        window_out,
+        window_lse,
     )
     torch.testing.assert_close(scatter_seen["partial"], exp_partial)
     torch.testing.assert_close(scatter_seen["lse"], exp_lse)
@@ -1490,6 +1429,8 @@ def test_dual_bank_prefix_read_lse_dcp2_real_kernel_tpu() -> None:
     qsl_prefill_j = jnp.asarray([0, seq_len], dtype=jnp.int32)
     rd_prefill_j = jnp.asarray([0, 1, 1], dtype=jnp.int32)
 
+    interleave_size = kv_cache_utils.WORD_BYTES
+
     def _write_local(n_, r_, kc_, kp_, sl_, bt_, qsl_, rd_):
         return sparse_mla_write_kv_shard(
             n_,
@@ -1502,6 +1443,7 @@ def test_dual_bank_prefix_read_lse_dcp2_real_kernel_tpu() -> None:
             nope_spec=nope_spec,
             rope_spec=rope_spec,
             dcp_size=dcp_size,
+            interleave_size=interleave_size,
             num_seqs=rd_[2],
         )
 
@@ -1533,8 +1475,9 @@ def test_dual_bank_prefix_read_lse_dcp2_real_kernel_tpu() -> None:
         rd_prefill_j,
     )
 
-    # Query 2 tokens: token 0 attends across both ranks; token 1 attends only even
-    # global positions (rank 0 only, so rank 1 owns 0 entries and gets lse=-inf).
+    # Query 2 tokens: token 0 attends across both ranks; token 1 attends only
+    # rank-0 interleave chunks (0..3 and 8..11), so rank 1 owns 0 entries and
+    # gets lse=-inf.
     ql = jnp.asarray(
         rng.standard_normal((token_pad, num_heads, lkv_dim)).astype(np.float32),
         dtype=jnp.bfloat16,
@@ -1545,13 +1488,23 @@ def test_dual_bank_prefix_read_lse_dcp2_real_kernel_tpu() -> None:
     )
     global_sel = [
         np.array([0, 1, 4, 5, 10, 11, 20, 21], dtype=np.int32),
-        np.array([0, 2, 4, 6, 8, 10], dtype=np.int32),
+        np.array([0, 1, 2, 3, 8, 9, 10, 11], dtype=np.int32),
     ]
+    virtual_page_size = page_size * dcp_size
+    cycle = dcp_size * interleave_size
     topk_dcp = np.full((dcp_size * token_pad, topk), -1, dtype=np.int32)
     for t, sel in enumerate(global_sel):
+        vpage = sel // virtual_page_size
+        offset = sel % virtual_page_size
+        owner = (offset % cycle) // interleave_size
+        local_pos = (
+            vpage * page_size
+            + (offset // cycle) * interleave_size
+            + (offset % interleave_size)
+        )
         for r in range(dcp_size):
-            local_pos = sel[sel % dcp_size == r] // dcp_size
-            topk_dcp[r * token_pad + t, : len(local_pos)] = local_pos
+            rank_local = local_pos[owner == r]
+            topk_dcp[r * token_pad + t, : len(rank_local)] = rank_local
 
     qsl_q = jnp.asarray([0, 2], dtype=jnp.int32)
     rd_q = jnp.asarray([0, 1, 1], dtype=jnp.int32)
