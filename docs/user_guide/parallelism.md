@@ -83,6 +83,7 @@ On multi-chip and multi-host slices, `vllm-torchtpu` provides specialized MoE ex
 | `TPU_EXPERT_PLACEMENT` | `""` | Static expert placement: a JSON table (local path or `gs://` URI) giving, per MoE layer, which experts each EP rank holds, as a permutation that evens out their load. Applied at weight load; works with every MoE kernel. |
 | `TPU_MOE_SEQUENCE_PARALLEL` | `0` | Keeps activations sequence-parallel entering MoE layers to replace all-reduce with reduce-scatter + all-gather. |
 | `TPU_LATENT_PROJ_INTRA_CHIP_TP` | `0` | Shards MLA latent projections across the 2 cores of each physical TPU v7x chip even when `TP=1`. |
+| `TPU_LATENT_PROJ_TP` | `0` | Column-shards latent MoE projections across the full TP group with `all_gather(dim=-1)` to reduce per-rank HBM on memory-constrained or single-core TPUs. |
 
 To build a `TPU_EXPERT_PLACEMENT` table from your own traffic, serve representative requests for a while with `--additional-config '{"tpu_moe_routing_counts_dir": "<dir>"}'`, a local directory: each DP engine and pipeline stage writes its routes per expert to `<dir>/routing-counts-*.npz`. Copy every host's files into one directory per model version and serving role (prefill, decode: each routes its own traffic and may serve its own EP size), then balance them for the EP size that will serve the table:
 

@@ -25,6 +25,9 @@ from vllm_torchtpu import envs
 from vllm_torchtpu.distributed.intra_chip import get_intra_chip_group
 from vllm_torchtpu.layers.adapter import moe_routing
 from vllm_torchtpu.layers.adapter.latent_moe import LatentMoE
+from vllm_torchtpu.layers.adapter.latent_proj_intra_chip import (
+    IntraChipColumnParallelLinear,
+)
 
 from .collective_ops import FusedPrefillCollectives
 from .layers import KimiMLP
@@ -103,6 +106,19 @@ class KimiMoE(LatentMoE):
             self.experts.routed_experts.quant_method, "apply_with_routing"
         ):
             raise ValueError("K3 SP prefill requires the native MXFP4 MoE backend")
+        self._validate_latent_projection_sp_compat()
+
+    def _validate_latent_projection_sp_compat(self) -> None:
+        if envs.TPU_K3_SP_PREFILL and (
+            isinstance(self.routed_expert_down_proj, IntraChipColumnParallelLinear)
+            or isinstance(self.routed_expert_up_proj, IntraChipColumnParallelLinear)
+        ):
+            raise ValueError(
+                "Column-sharded latent MoE projections "
+                "(TPU_LATENT_PROJ_TP / TPU_LATENT_PROJ_INTRA_CHIP_TP) "
+                "require replicated token inputs and are incompatible with "
+                "sequence-parallel MoE (TPU_K3_SP_PREFILL)."
+            )
 
     def forward(
         self, hidden_states: torch.Tensor, sequence_parallel: bool = False
