@@ -19,16 +19,17 @@ These classes provide the foundation for all TPU-specific quantization configs.
 
 from typing import TYPE_CHECKING, Any
 
+import torch
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.linear import LinearBase
+from vllm.model_executor.utils import set_weight_attrs
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
 
 if TYPE_CHECKING:
-    import torch
     from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
         CompressedTensorsScheme,
     )
@@ -80,6 +81,35 @@ def should_quantize_on_load(prefix: str) -> bool:
     QUANTIZE_ON_LOAD_PREFIXES."""
     padded = f".{prefix}."
     return any(f".{p.strip('.')}." in padded for p in envs.QUANTIZE_ON_LOAD_PREFIXES)
+
+
+def set_kv_cache_dummy_scales(layer: torch.nn.Module, value: float = 1.0) -> None:
+    """Pin dummy-loader KV-cache scale/zero-point tensors to default values.
+
+    TODO(https://github.com/vllm-project/vllm/pull/65562): Remove this helper
+    and ``VllmFp8KVCacheMethod`` once the ``vllm`` pin includes it (keep
+    ``VllmCompressedTensorsKVCacheMethod`` for the ``attn_head`` check and
+    0-D scale buffer reshape).
+    """
+    defaults = {
+        "q_scale": value,
+        "k_scale": value,
+        "v_scale": value,
+        "prob_scale": value,
+        "_q_scale": 1.0,
+        "_k_scale": 1.0,
+        "_v_scale": 1.0,
+        "_prob_scale": 1.0,
+        "q_zero_point": 0.0,
+        "k_zero_point": 0.0,
+        "v_zero_point": 0.0,
+    }
+    for name, default in defaults.items():
+        tensor = getattr(layer, name, None)
+        if isinstance(tensor, torch.Tensor) and not hasattr(
+            tensor, "dummy_weight_value"
+        ):
+            set_weight_attrs(tensor, {"dummy_weight_value": default})
 
 
 class VllmQuantLinearConfig:

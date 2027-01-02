@@ -38,6 +38,7 @@ from vllm.forward_context import create_forward_context, override_forward_contex
 from vllm.model_executor import parameter as vllm_parameter
 from vllm.model_executor.layers import linear as vllm_linear
 from vllm.model_executor.layers import vocab_parallel_embedding as vpe
+from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     is_layer_skipped,
@@ -2054,6 +2055,31 @@ def test_mtp_draft_loads_only_the_mtp_subtree(
     }
     with pytest.raises(ValueError, match=r"model\.fc_hidden\.weight"):
         draft.load_weights(iter(partial_weights.items()))
+
+
+@pytest.mark.usefixtures("fake_mtp_sublayers")
+def test_mtp_draft_skips_missing_kv_cache_scales() -> None:
+    draft = qwen4_mtp.Qwen4ExpMTP(
+        vllm_config=_model_vllm_config(_text_config(), _mtp_spec_config())
+    )
+    attn = Attention.__new__(Attention)
+    nn.Module.__init__(attn)
+    attn.kv_cache_dtype = "fp8_e4m3"
+    quant_method = VllmFp8Config(is_checkpoint_fp8_serialized=True).get_quant_method(
+        attn, "model.layers.0.self_attn.attn"
+    )
+    assert quant_method is not None
+    attn.quant_method = quant_method
+    quant_method.create_weights(attn)
+    draft.model.layers[0].self_attn.attn = attn
+    assert any(n.endswith(".attn.k_scale") for n, _ in draft.model.named_parameters())
+    weights = {
+        f"mtp.{name}": torch.zeros_like(param)
+        for name, param in draft.model.named_parameters()
+        if not name.startswith("embed_tokens.") and ".attn." not in name
+    }
+    loaded = draft.load_weights(iter(weights.items()))
+    assert loaded == {f"model.{k.removeprefix('mtp.')}" for k in weights}
 
 
 def test_mtp_parameter_storage_key_distinguishes_zero_data_ptr_tensors() -> None:

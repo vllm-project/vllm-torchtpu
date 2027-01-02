@@ -149,6 +149,7 @@ class TestTpuCompilerCache:
             ),
             speculative_config=None,
             additional_config={} if additional_config is None else additional_config,
+            compilation_config=SimpleNamespace(static_forward_context={}),
         )
 
     def test_tpu_hash_covers_derived_shapes(self):
@@ -192,6 +193,42 @@ class TestTpuCompilerCache:
         ):
             hashes = {layout_hash(v) for v in (None, "HND", "LBHNC")}
         assert len(hashes) == 3
+
+    def test_tpu_hash_covers_kv_cache_scales(self):
+        import torch
+        from vllm.model_executor.layers.attention import Attention
+        from vllm.model_executor.layers.attention.attention import (
+            set_default_quant_scales,
+        )
+
+        from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
+
+        def hash_with_scales(q: float = 1.0, k: float = 1.0, v: float = 1.0) -> str:
+            attn = Attention.__new__(Attention)
+            torch.nn.Module.__init__(attn)
+            set_default_quant_scales(attn, register_buffer=True)
+            attn._q_scale_float, attn._k_scale_float, attn._v_scale_float = q, k, v
+            cfg = self._config()
+            cfg.compilation_config.static_forward_context[
+                "model.layers.0.self_attn.attn"
+            ] = attn
+            return compute_tpu_compilation_hash(cfg)
+
+        with patch(
+            "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
+            return_value=[],
+        ):
+            base = compute_tpu_compilation_hash(self._config())
+            assert hash_with_scales() == base
+            hashes = {
+                base,
+                hash_with_scales(k=0.05),
+                hash_with_scales(k=0.1),
+                hash_with_scales(q=0.5),
+                hash_with_scales(v=0.25),
+            }
+
+        assert len(hashes) == 5
 
     def test_tpu_hash_covers_gdn_prefill_checkpoint_gate_only(self):
         """The hash follows prefill_checkpoint_enabled, not its raw inputs."""
