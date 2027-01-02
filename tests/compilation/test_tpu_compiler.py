@@ -538,6 +538,7 @@ class TestTpuCompilerCache:
             "LWS_LEADER_ADDRESS",
             "TPU_GC_POLICY",
             "TPU_GC_COLLECT_EVERY",
+            "VLLM_TPU_FREEZE_ENV_READS",
         }
 
         assert serving_only <= _TPU_COMPILE_ENV_IGNORED

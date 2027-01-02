@@ -96,3 +96,27 @@ def test_startup_rejects_non_bool_additional_config(monkeypatch, vllm_config, ke
 
     with pytest.raises(ValueError, match=key):
         TpuPlatform.check_and_update_config(vllm_config)
+
+
+def test_freeze_reads_keeps_first_reads(monkeypatch):
+    from vllm_torchtpu import envs
+
+    name = "TPU_GC_COLLECT_EVERY"
+    original = envs.__dict__["__getattr__"]
+    try:
+        monkeypatch.setenv(name, "7")
+        assert envs.TPU_GC_COLLECT_EVERY == 7
+        assert name not in envs.__dict__  # parsed on every read before the freeze
+        envs.freeze_reads()
+        frozen = envs.__dict__["__getattr__"]
+        envs.freeze_reads()  # idempotent
+        assert envs.__dict__["__getattr__"] is frozen
+        assert name not in envs.__dict__  # nothing parsed at freeze time
+        assert envs.TPU_GC_COLLECT_EVERY == 7
+        monkeypatch.setenv(name, "9")
+        assert envs.TPU_GC_COLLECT_EVERY == 7  # the first read is kept
+        with pytest.raises(AttributeError):
+            _ = envs.NOT_AN_ENV_VARIABLE
+    finally:
+        envs.__getattr__ = original
+        envs.__dict__.pop(name, None)

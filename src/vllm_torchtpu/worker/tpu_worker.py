@@ -201,6 +201,8 @@ def _drop_traced_module_refs() -> None:
 def _arm_serving_host_runtime() -> None:
     """Host-side runtime for serving, set once warmup is done."""
     gc_policy.arm_after_warmup()
+    if envs.VLLM_TPU_FREEZE_ENV_READS:
+        envs.freeze_reads()
 
 
 class TPUWorker(WorkerBase):

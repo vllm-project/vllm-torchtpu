@@ -219,6 +219,7 @@ if TYPE_CHECKING:
     VLLM_TPU_FIRST_TOKEN_HOLD_TOKENS: int = 0
     TPU_GC_POLICY: str = "freeze"
     TPU_GC_COLLECT_EVERY: int = 500
+    VLLM_TPU_FREEZE_ENV_READS: bool = True
     VLLM_TPU_MEGAKERNEL: str = ""
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
@@ -1429,6 +1430,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # together; 0 never collects. 'default' leaves CPython's own cadence.
     "TPU_GC_POLICY": env_with_choices("TPU_GC_POLICY", "freeze", ["default", "freeze"]),
     "TPU_GC_COLLECT_EVERY": env_nonnegative_int("TPU_GC_COLLECT_EVERY", 500),
+    # Workers: once warmup is done, keep each variable of this module as a
+    # module attribute from its first read on (`freeze_reads`), so hot host
+    # paths stop re-parsing os.environ on every step. Nothing changes the
+    # environment after warmup.
+    "VLLM_TPU_FREEZE_ENV_READS": env_bool("VLLM_TPU_FREEZE_ENV_READS", True),
     # Enable and configure the fused Pallas megakernel ("1"/"true" for defaults,
     # "ep"/"tp" for mode, or "mode=tp,buckets=8:16:32,verify_buckets=4:8:16,ab=1").
     "VLLM_TPU_MEGAKERNEL": env_str("VLLM_TPU_MEGAKERNEL", ""),
@@ -1451,7 +1457,9 @@ def __getattr__(name: str) -> Any:
     Gets environment variables lazily.
 
     NOTE: After enable_envs_cache() invocation (which triggered after service
-    initialization), all environment variables will be cached.
+    initialization), all environment variables will be cached. Workers call
+    freeze_reads() after warmup, which replaces this function with one that
+    keeps each first read as a module attribute.
     """
     if name in environment_variables:
         return environment_variables[name]()
@@ -1475,6 +1483,29 @@ def enable_envs_cache() -> None:
     # Cache all environment variables
     for key in environment_variables:
         __getattr__(key)
+
+
+def freeze_reads() -> None:
+    """From now on keep each variable's first read as a module attribute.
+
+    Later reads are plain attribute lookups that never reach `__getattr__`.
+    Values stay lazy: a variable is parsed on its first read after the call,
+    as before, so one never read is never parsed and a malformed one raises
+    where it did. For a process that has finished setting its environment.
+    """
+    module = sys.modules[__name__]
+    if getattr(module.__dict__.get("__getattr__"), "_keeps_reads", False):
+        return
+
+    def _read_and_keep(name: str) -> Any:
+        if name in environment_variables:
+            value = environment_variables[name]()
+            setattr(module, name, value)
+            return value
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+    _read_and_keep._keeps_reads = True  # type: ignore[attr-defined]
+    module.__getattr__ = _read_and_keep  # type: ignore[attr-defined]
 
 
 def __dir__() -> list[str]:
