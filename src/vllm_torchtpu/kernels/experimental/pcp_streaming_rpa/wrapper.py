@@ -30,8 +30,10 @@ from vllm_torchtpu.kernels.experimental.batched_rpa import (
 )
 from vllm_torchtpu.kernels.experimental.batched_rpa.utils import get_dtype_packing
 from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.kernel import (
+    KV_RING_SLOTS,
     ONLINE_STATE_PADDED_LANES,
     PCP_STREAMING_RPA_LOCAL_COMPILE_TOKEN_MULTIPLE,
+    TPU_HBM_ROW_TILE,
     pcp_streaming_attention_page_groups_packed_local_from_metadata,
 )
 from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.schedule import (
@@ -43,8 +45,19 @@ TP_AXIS_NAME = "tp"
 
 KVLayout = batched_rpa_configs.KVLayout
 
-_Q_TILE_VMEM_FRACTION = 0.5
-_VMEM_USABLE_FRACTION = 0.9
+# VMEM upper bounds from v7x compile reports of the attention pass over the
+# current tokens, the larger of the two passes: compiler spill per score (Q
+# row x KV page token x Q head, heads rounded up to a full vreg and pages
+# counted as at least 256 tokens) for head dims up to 128 and above, each for
+# pages of up to 256 tokens and longer pages, plus a part that does not grow
+# with the Q tile.
+_SHORT_PAGE_TOKENS = 256
+_HEAD_DIM_128_SPILL_BYTES_PER_SCORE = (2.5, 4.8)
+_WIDE_HEAD_SPILL_BYTES_PER_SCORE = (3.3, 6.1)
+_FIXED_VMEM_BYTES = 3 << 20
+# 16- and 32-bit VMEM buffers pad their second-minor dimension to whole
+# 8-row tiles, or to the next power of two below 8 rows.
+_VREG_SUBLANES = 8
 
 
 class _PCPQueryRowMapping(NamedTuple):
@@ -628,33 +641,77 @@ def _select_replicated_query_row_mapping_for_pcp_rank(
     )
 
 
+def _vmem_sublanes(rows: int) -> int:
+    """Second-minor extent `rows` takes in a 16- or 32-bit VMEM buffer."""
+    tile = min(1 << (rows - 1).bit_length(), _VREG_SUBLANES)
+    return math.ceil(rows / tile) * tile
+
+
+def _q_tile_vmem_bytes(
+    q: jax.Array, kv_cache: jax.Array, *, page_size: int
+) -> tuple[int, float, int]:
+    """VMEM of one Q row's scratch, one Q row's estimated spill and the ring."""
+    _, kv_heads, q_per_kv, head_dim = q.shape
+    f32_bytes = jnp.dtype(jnp.float32).itemsize
+    # The Q DMA buffer, the FP32 accumulator and both padded FP32 softmax
+    # states, as the kernel allocates them.
+    scratch_per_row = (
+        kv_heads
+        * _vmem_sublanes(q_per_kv)
+        * (
+            head_dim * q.dtype.itemsize
+            + (head_dim + 2 * ONLINE_STATE_PADDED_LANES) * f32_bytes
+        )
+    )
+    short_page_spill, long_page_spill = (
+        _HEAD_DIM_128_SPILL_BYTES_PER_SCORE
+        if head_dim <= 128
+        else _WIDE_HEAD_SPILL_BYTES_PER_SCORE
+    )
+    spill_per_score = (
+        short_page_spill if page_size <= _SHORT_PAGE_TOKENS else long_page_spill
+    )
+    score_rows = math.ceil(q_per_kv / _VREG_SUBLANES) * _VREG_SUBLANES
+    score_tokens = max(page_size, _SHORT_PAGE_TOKENS)
+    spill_per_row = kv_heads * score_rows * score_tokens * spill_per_score
+    ring_bytes = KV_RING_SLOTS * math.prod(kv_cache.shape[1:]) * kv_cache.dtype.itemsize
+    return scratch_per_row, spill_per_row, ring_bytes
+
+
 def _default_q_block_size(
-    q: jax.Array, kv_cache: jax.Array, interleave_size: int
+    q: jax.Array, kv_cache: jax.Array, *, page_size: int, interleave_size: int
 ) -> int:
-    """Size the padded, rank-local Q tile against the device VMEM budget."""
-    heads = q.shape[1] * q.shape[2]
-    head_dim = q.shape[-1]
-    # Q DMA, FP32 accumulator, and both padded FP32 softmax states.
-    bytes_per_row = heads * (
-        head_dim * (q.dtype.itemsize + jnp.dtype(jnp.float32).itemsize)
-        + 2 * ONLINE_STATE_PADDED_LANES * jnp.dtype(jnp.float32).itemsize
+    """Largest Q tile, up to the compile multiple, that fits device VMEM."""
+    scratch_per_row, spill_per_row, ring_bytes = _q_tile_vmem_bytes(
+        q, kv_cache, page_size=page_size
     )
     capacity = pltpu.get_tpu_info().vmem_capacity_bytes
-    # Reserve half for metadata and scoped compute temporaries, and always
-    # leave room for the two KV page buffers plus 10% compiler headroom.
-    kv_buffer_bytes = 2 * math.prod(kv_cache.shape[1:]) * kv_cache.dtype.itemsize
-    q_budget = min(
-        int(_Q_TILE_VMEM_FRACTION * capacity),
-        int(_VMEM_USABLE_FRACTION * capacity) - kv_buffer_bytes,
-    )
-    block_size = PCP_STREAMING_RPA_LOCAL_COMPILE_TOKEN_MULTIPLE
-    while block_size * bytes_per_row > q_budget and block_size // 2 >= interleave_size:
-        block_size //= 2
-    if block_size < interleave_size or block_size * bytes_per_row > q_budget:
+    if ring_bytes >= capacity:
         raise ValueError(
-            "PCP attention Q tile does not fit VMEM at the interleave floor; "
-            "reduce cp_kv_cache_interleave_size or increase tensor parallelism: "
-            f"{interleave_size=} {bytes_per_row=} {q_budget=}."
+            "PCP attention KV ring slots exceed VMEM; reduce the KV cache page "
+            f"size: {page_size=} {ring_bytes=} {capacity=}."
+        )
+    q_budget = capacity - _FIXED_VMEM_BYTES - ring_bytes
+    # A Q tile holds whole interleave chunks and whole 16-row HBM tiles.
+    min_block_size = max(interleave_size, TPU_HBM_ROW_TILE)
+    block_size = PCP_STREAMING_RPA_LOCAL_COMPILE_TOKEN_MULTIPLE
+    while (
+        block_size * (scratch_per_row + spill_per_row) > q_budget
+        and block_size // 2 >= min_block_size
+    ):
+        block_size //= 2
+    # The spill estimate is an upper bound, so at the smallest tile only the
+    # allocated scratch has to fit; the compiler decides the rest.
+    if (
+        block_size < min_block_size
+        or block_size * scratch_per_row + ring_bytes > capacity
+    ):
+        raise ValueError(
+            "PCP attention Q tile does not fit VMEM at its smallest size, the "
+            "larger of cp_kv_cache_interleave_size and 16 rows; reduce the "
+            "interleave size or the KV cache page size, or increase tensor "
+            f"parallelism: {min_block_size=} {page_size=} {scratch_per_row=} "
+            f"{ring_bytes=} {capacity=}."
         )
     return block_size
 
@@ -830,7 +887,10 @@ def sharded_pcp_ragged_paged_attention(
         local_q_block_size = q_block_size
         if local_q_block_size is None:
             local_q_block_size = _default_q_block_size(
-                q_streaming, attention_kv_cache, cp_kv_cache_interleave_size
+                q_streaming,
+                attention_kv_cache,
+                page_size=page_size,
+                interleave_size=cp_kv_cache_interleave_size,
             )
         segment_descriptors, num_segments = _build_writeback_segment_descriptors(
             compact_slot_ids,
