@@ -9565,10 +9565,6 @@ class TPUModelRunner(GPUModelRunner):
                 if self.rejection_sampler is not None:
                     self._precompile_verify()
                     self._precompile_spec_logprobs()
-                if self._candidate_head is not None:
-                    # A drafter outside the async path (ngram) verifies non-greedy
-                    # steps on the candidate programs as well.
-                    candidate_sampling.precompile_verify(self)
             if not model_precompiled:
                 with self._precompile_timed("model hooks"):
                     model_hooks(self).precompile(self)

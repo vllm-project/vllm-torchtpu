@@ -22,7 +22,11 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 import torch
+from vllm.config import SpeculativeConfig
 
+from vllm_torchtpu.runner.speculative_decoding_manager import (
+    SpeculativeDecodingManager,
+)
 from vllm_torchtpu.structured_decoding import gaad
 from vllm_torchtpu.structured_decoding.gaad import (
     DRAFT_FLAG_GRAMMAR as G,
@@ -309,8 +313,6 @@ def test_check_config_leaves_other_configs_alone():
 
 
 def test_register_speculative_method_accepts_standalone_gaad():
-    from vllm.config import SpeculativeConfig
-
     gaad.register_speculative_method()
     target_mc = MagicMock()
     target_mc.max_model_len = 2048
@@ -331,10 +333,6 @@ def test_register_speculative_method_accepts_standalone_gaad():
 
 
 def _manager_for(req_ids, enabled):
-    from vllm_torchtpu.runner.speculative_decoding_manager import (
-        SpeculativeDecodingManager,
-    )
-
     manager = SpeculativeDecodingManager.__new__(SpeculativeDecodingManager)
     manager.runner = SimpleNamespace(
         device=torch.device("cpu"),
@@ -448,7 +446,6 @@ def test_draft_limit_is_the_row_without_draft_tokens():
 def test_patch_scheduler_plans_real_scheduler_with_xgrammar(
     monkeypatch, tmp_path, gaad_enabled
 ):
-    import torch
     import xgrammar
     from transformers import LlamaConfig
     from vllm.config import (
@@ -457,7 +454,6 @@ def test_patch_scheduler_plans_real_scheduler_with_xgrammar(
         ModelConfig,
         ParallelConfig,
         SchedulerConfig,
-        SpeculativeConfig,
         VllmConfig,
     )
     from vllm.sampling_params import SamplingParams, StructuredOutputsParams
