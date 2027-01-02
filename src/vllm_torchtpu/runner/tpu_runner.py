@@ -208,6 +208,7 @@ from vllm_torchtpu.runner import (
     routed_experts,
     spec_boundary_state,
     spec_seed_rows,
+    spec_step_glue,
     spec_verify_argmax,
     spec_warmup,
     thinking_budget_tracker,
@@ -3686,10 +3687,15 @@ class TPUModelRunner(GPUModelRunner):
             "async spec substitution requires the eagle3 drafts proposed "
             "earlier in sample_tokens"
         )
-        drafts_per_chunk = self._drafts_per_chunk(drafts, state.num_reqs_list)
+        tail = spec_step_glue.assemble_spec_tail(
+            self, drafts, next_tokens_per_chunk, state
+        )
+        if tail is not None:
+            return tail
         # Bucketed drafters keep the sampler's padded rows (an exact-count slice
         # would compile a program per request count); others keep exact rows.
         bucketed = getattr(getattr(self, "drafter", None), "bucketed_drafts", False)
+        drafts_per_chunk = self._drafts_per_chunk(drafts, state.num_reqs_list)
         next_tokens_tpu_chunks: list[torch.Tensor] = []
         next_token_indices: dict[int, int] = {}
         num_rejected_chunks: list[torch.Tensor] = []
@@ -9462,6 +9468,8 @@ class TPUModelRunner(GPUModelRunner):
                         self.num_tokens_paddings,
                         (self.num_reqs_max_model_len, self.num_reqs_most_model_len),
                     )
+            if model_features.current().spec_tail_compiled:
+                spec_step_glue.precompile_spec_tail(self)
 
             # Precompile multimodal vision encoder graphs
             self.encoder_cudagraph_manager = maybe_create_mm_encoder_manager(
