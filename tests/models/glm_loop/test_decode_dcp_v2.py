@@ -486,20 +486,27 @@ def test_decode_cycle0_export_gkv_and_wrappers(
         kv_total = kv_lora + qk_rope
 
         class _FakeWrapper:
-            num_local_heads = h_loc
+            num_heads = h_loc
+            dcp_group_size = 1
             qk_nope_head_dim = qk_nope
             qk_rope_head_dim = qk_rope
             kv_lora_rank = kv_lora
             qk_head_dim = qk_nope + qk_rope
-            q_lora_rank = 32
+            is_sparse = True
+            skip_topk = False
+            dcp_q_replicate = False
+            indexer_rope_emb = None
+            g_proj = None
             q_a_layernorm = staticmethod(lambda x: x)
-            kv_a_layernorm = staticmethod(lambda x: x)
-            fused_qkv_a_proj = None
-            q_a_proj = staticmethod(lambda x: (torch.ones(x.shape[0], 32), None))
-            q_b_proj = staticmethod(lambda x: (torch.ones(x.shape[0], q_total), None))
-            kv_a_proj_with_mqa = staticmethod(
-                lambda x: (torch.ones(x.shape[0], kv_total), None)
+            _project_qkv_a = staticmethod(
+                lambda x: (
+                    torch.ones(x.shape[0], 32),
+                    torch.ones(x.shape[0], kv_total),
+                    None,
+                )
             )
+            _split_kv_lora = staticmethod(lambda kv: (kv[:, :kv_lora], kv[:, kv_lora:]))
+            q_b_proj = staticmethod(lambda x: (torch.ones(x.shape[0], q_total), None))
             rotary_emb = staticmethod(lambda _pos, qp, kp: (qp, kp))
             indexer = staticmethod(lambda _hs, _qc, _pos, _i: topk_idx)
             o_proj = staticmethod(lambda x: (x[:, :h_dim], None))
@@ -935,7 +942,7 @@ def test_decode_ep32_moe_exchange_wiring_and_shared_partial(
         moe_exchange.forward_monolithic(
             method, layer, x_in, logits_in, shared_partial=None
         )
-        mask_mock.assert_called_once_with(logits_in, is_sequence_parallel=False)
+        mask_mock.assert_called_once_with(logits_in, False)
         base_op.assert_called_once()
         assert base_op.call_args.args[5] is masked_logits
         monkeypatch.setattr(envs, "TPU_MOE_SKIP_PADDED_TOKENS", False)
