@@ -20,7 +20,9 @@ import numpy as np
 import torch
 from vllm.v1.outputs import DraftTokenIds
 
+from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.layers.core.attention_metadata import stage_h2d_upload
+from vllm_torchtpu.runner.tpu_runner_async_output import INVALID_TOKEN_ID
 from vllm_torchtpu.runner.vllm_v1.spec_decode.ngram_proposer import NgramProposer
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 
@@ -66,6 +68,49 @@ class SpecDecodeMetadata:
         return stage_h2d_upload(
             runner, torch.from_numpy(self.deferred_draft_token_ids_cpu)
         )
+
+
+def skipped_draft_token_id(runner: TPUModelRunner) -> int | None:
+    """The token the runner's drafter writes in place of a draft it doesn't
+    want verified, or None. `drop_skipped_drafts` turns it into no draft
+    (-1). Only a `DFlashProposer` declares one."""
+    drafter = runner.drafter
+    if isinstance(drafter, DFlashProposer):
+        return drafter.skipped_draft_token_id
+    return None
+
+
+def skipped_drafts_to_invalid(drafts: torch.Tensor, skipped_id: int) -> torch.Tensor:
+    """``drafts`` with each ``skipped_id`` as -1, which the rejection samplers
+    read as no draft."""
+    return torch.where(drafts == skipped_id, INVALID_TOKEN_ID, drafts)
+
+
+# One program per drafts length and per mark (a static argument), warmed by
+# `TPUModelRunner._precompile_verify`.
+_skipped_drafts_to_invalid_tpu = tpu_compile(skipped_drafts_to_invalid)
+
+
+def compiled_skipped_drafts_to_invalid(
+    drafts: torch.Tensor, skipped_id: int
+) -> torch.Tensor:
+    """`skipped_drafts_to_invalid`, as one compiled program on TPU."""
+    fn = (
+        _skipped_drafts_to_invalid_tpu
+        if drafts.device.type == "tpu"
+        else skipped_drafts_to_invalid
+    )
+    return fn(drafts, skipped_id)
+
+
+def drop_skipped_drafts(runner: TPUModelRunner, md: SpecDecodeMetadata) -> None:
+    """Turn the drafter's skipped mark in ``md.draft_token_ids`` into -1.
+    The verify calls it once per chunk, before a model's verify hook, so
+    every draft source and every verify path see the same drafts."""
+    skipped = skipped_draft_token_id(runner)
+    if skipped is None or md.draft_token_ids is None:
+        return
+    md.draft_token_ids = compiled_skipped_drafts_to_invalid(md.draft_token_ids, skipped)
 
 
 class SpeculativeDecodingManager:

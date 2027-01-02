@@ -296,6 +296,7 @@ def step_runner(
         supports_mm_inputs=False,
         phase_based_profiler=None,
         _is_async_drafter=False,
+        drafter=None,
         _greedy_top_tokens_this_step=lambda: False,
         _distributed_sampling_step_eligible=lambda: False,
         _candidate_sampling_step_width=lambda: None,

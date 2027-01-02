@@ -98,6 +98,7 @@ from vllm_torchtpu.runner.model_adapters import ModelHooks
 from vllm_torchtpu.runner.prefill_only_padding import strip_prefill_only_padding
 from vllm_torchtpu.runner.speculative_decoding_manager import (
     SpeculativeDecodingManager,
+    skipped_draft_token_id,
 )
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner, _dflash_proposer_cls
 from vllm_torchtpu.runner.tpu_runner_async_output import (
@@ -5142,6 +5143,7 @@ def test_runner_sampling_paths_draw_float32_uniform_noise(monkeypatch):
         return torch.zeros((2, 2), dtype=torch.int32)
 
     spec_runner = SimpleNamespace(
+        drafter=None,
         spec_gather_bonus_and_target_logits=lambda logits, b_idx, t_idx: (
             bf16_logits,
             bf16_logits,
@@ -6358,6 +6360,104 @@ def _record_glue(monkeypatch) -> tuple[set, set]:
     monkeypatch.setattr(tpu_runner, "compiled_subtract_rejected_packed", record_packed)
     monkeypatch.setattr(tpu_runner, "compiled_extract_draft_token_ids", record_extract)
     return warmed_subtract, warmed_extract
+
+
+def test_skipped_draft_token_id_is_the_dflash_drafters():
+    """Only a `DFlashProposer` declares a token for the drafts it skips: the
+    runner reads it there, and reads none without one."""
+    drafter = DFlashProposer.__new__(DFlashProposer)
+    runner = SimpleNamespace(drafter=drafter)
+    assert skipped_draft_token_id(runner) is None
+    drafter.skipped_draft_token_id = 7
+    assert skipped_draft_token_id(runner) == 7
+    for other in (None, Eagle3Proposer.__new__(Eagle3Proposer)):
+        runner = SimpleNamespace(drafter=other)
+        assert skipped_draft_token_id(runner) is None
+
+
+class _DraftsHook(ModelHooks):
+    """Records the drafts a model's verify hook sees, and takes the chunk."""
+
+    def __init__(self):
+        self.seen = []
+
+    def sample_verify_chunk(self, runner, chunk):
+        self.seen.append(chunk.md.draft_token_ids.clone())
+        return torch.zeros(1, 1, dtype=torch.int32)
+
+
+@pytest.mark.parametrize("skipped", [7, None])
+def test_verify_drops_skipped_drafts_before_the_model_hook(skipped):
+    """The verify turns the drafter's skipped mark into -1 once per chunk,
+    before a model's hook and the runner's own samplers read
+    `md.draft_token_ids`. Without a mark the drafts stay as they are."""
+    drafter = DFlashProposer.__new__(DFlashProposer)
+    drafter.skipped_draft_token_id = skipped
+    hook = _DraftsHook()
+    runner = SimpleNamespace(drafter=drafter, model_hooks=hook)
+    drafts = torch.tensor([7, 9, 8, 7], dtype=torch.int32)
+    md = SimpleNamespace(draft_token_ids=drafts)
+    TPUModelRunner._sample_spec_verify_chunk(
+        runner, torch.zeros(6, 8), md, None, SimpleNamespace(), 0, 2, False, None
+    )
+    expected = [-1, 9, 8, -1] if skipped == 7 else [7, 9, 8, 7]
+    assert hook.seen[0].tolist() == expected
+    assert md.draft_token_ids.tolist() == expected
+    if skipped is None:
+        assert md.draft_token_ids is drafts
+
+
+def test_candidate_verify_reads_the_dropped_drafts(monkeypatch):
+    """Candidate verify returns before the model hook, so the verify drops
+    the skipped mark before it too."""
+    seen = []
+
+    def sample(runner, logits, md, *args):
+        seen.append(md.draft_token_ids.clone())
+        return torch.zeros(1, 1, dtype=torch.int32)
+
+    monkeypatch.setattr(tpu_runner.candidate_sampling, "sample_verify_chunk", sample)
+    drafter = DFlashProposer.__new__(DFlashProposer)
+    drafter.skipped_draft_token_id = 7
+    runner = SimpleNamespace(drafter=drafter, model_hooks=_DraftsHook())
+    md = SimpleNamespace(draft_token_ids=torch.tensor([7, 9, 8, 7], dtype=torch.int32))
+    logits = tpu_runner.CandidateLogits(torch.zeros(1, 4), 2)
+    TPUModelRunner._sample_spec_verify_chunk(
+        runner, logits, md, None, SimpleNamespace(), 0, 2, False, None
+    )
+    assert seen[0].tolist() == [-1, 9, 8, -1]
+    assert runner.model_hooks.seen == []
+
+
+@pytest.mark.parametrize("skipped", [7, None])
+def test_precompile_verify_warms_the_skipped_drafts_at_each_logits_length(
+    monkeypatch, skipped
+):
+    """The skipped-mark program compiles per drafts length and per mark, so
+    the verify warm-up runs it at every verify logits length with the
+    drafter's mark, and not at all without one."""
+    warmed = []
+
+    def record(drafts, skipped_id):
+        warmed.append((drafts.shape[0], drafts.dtype, skipped_id))
+        return drafts
+
+    monkeypatch.setattr(tpu_runner, "compiled_skipped_drafts_to_invalid", record)
+    drafter = DFlashProposer.__new__(DFlashProposer)
+    drafter.skipped_draft_token_id = skipped
+    runner = SimpleNamespace(
+        drafter=drafter,
+        device=torch.device("cpu"),
+        _greedy_head_owner=None,
+        _candidate_head=None,
+        _precompile_rejection_sampler=lambda: None,
+        _precompile_timed=lambda name: contextlib.nullcontext(),
+        _verify_logits_paddings=lambda: [16, 32, 64],
+    )
+    TPUModelRunner._precompile_verify(runner)
+    # Serving's drafts are int32, from the host path and the device extract.
+    expected = [(n, torch.int32, 7) for n in (16, 32, 64)] if skipped == 7 else []
+    assert warmed == expected
 
 
 def test_async_spec_glue_precompile_covers_every_step(monkeypatch):

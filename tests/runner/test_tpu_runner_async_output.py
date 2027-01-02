@@ -25,6 +25,10 @@ from runner_output_test_utils import (
 from vllm.v1.outputs import LogprobsTensors, ModelRunnerOutput
 
 from vllm_torchtpu.runner.routed_experts import PendingRoutedExperts
+from vllm_torchtpu.runner.speculative_decoding_manager import (
+    compiled_skipped_drafts_to_invalid,
+    skipped_drafts_to_invalid,
+)
 from vllm_torchtpu.runner.tpu_runner import _spec_logprob_row_tokens
 from vllm_torchtpu.runner.tpu_runner_async_output import (
     INVALID_TOKEN_ID,
@@ -155,6 +159,22 @@ def test_extract_draft_token_ids(device, extract_draft_token_ids):
     # (target + 1) -> [12, 13, 16].
     expected = torch.tensor([12, 13, 16], dtype=torch.int32, device=device)
     assert torch.equal(out, expected)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize(
+    "skipped_drafts_to_invalid",
+    [skipped_drafts_to_invalid, compiled_skipped_drafts_to_invalid],
+    ids=["eager", "compiled"],
+)
+def test_skipped_drafts_to_invalid(device, skipped_drafts_to_invalid):
+    # Drafts above and below the mark stay as they are.
+    drafts = torch.tensor([7, 12, 7, 10, 3], dtype=torch.int32, device=device)
+
+    out = skipped_drafts_to_invalid(drafts, 7)
+
+    expected = torch.tensor([-1, 12, -1, 10, 3], dtype=torch.int32)
+    assert torch.equal(out.cpu(), expected)
 
 
 @pytest.mark.tpu_test

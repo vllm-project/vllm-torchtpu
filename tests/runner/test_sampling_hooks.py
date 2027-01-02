@@ -60,6 +60,7 @@ def _runner(hooks, greedy_head_owner=None):
         _precompile_top_token_verify_sweep=lambda: stock.append("top_tokens"),
         _greedy_head_owner=greedy_head_owner,
         _candidate_head=None,
+        drafter=None,
     )
     return runner, stock
 

@@ -246,6 +246,9 @@ from vllm_torchtpu.runner.pcp.interleaved_sharding_plan import (
 from vllm_torchtpu.runner.speculative_decoding_manager import (
     SpecDecodeMetadata,
     SpeculativeDecodingManager,
+    compiled_skipped_drafts_to_invalid,
+    drop_skipped_drafts,
+    skipped_draft_token_id,
 )
 from vllm_torchtpu.runner.stage_timing import RunnerStageTiming
 from vllm_torchtpu.runner.tpu_pooling import (
@@ -6230,6 +6233,7 @@ class TPUModelRunner(GPUModelRunner):
         ``CandidateLogits`` (steps `_candidate_sampling_step_width`
         admits) verify from per-shard candidates, before the hook.
         """
+        drop_skipped_drafts(self, md)
         if isinstance(logits, CandidateLogits):
             assert not processors, "candidate verify takes no chunk processors"
             return candidate_sampling.sample_verify_chunk(
@@ -9230,14 +9234,24 @@ class TPUModelRunner(GPUModelRunner):
         """The verify warm-up: the stock rejection-sampler sweep unless the
         model's `ModelHooks.skip_verify_precompile` skips it (the model then
         warms its verify programs in `ModelHooks.precompile`), the top-tokens
-        verify sweep whenever `_greedy_head_owner` is set, and the candidate
-        verify sweep whenever `_candidate_head` is set."""
+        verify sweep whenever `_greedy_head_owner` is set, the candidate
+        verify sweep whenever `_candidate_head` is set, and
+        `drop_skipped_drafts`' program at every verify logits length whenever
+        the drafter declares a skipped mark."""
         if not model_hooks(self).skip_verify_precompile(self):
             self._precompile_rejection_sampler()
         if self._greedy_head_owner is not None:
             self._precompile_top_token_verify_sweep()
         if self._candidate_head is not None:
             candidate_sampling.precompile_verify(self)
+        skipped = skipped_draft_token_id(self)
+        if skipped is not None:
+            with self._precompile_timed("skipped drafts"):
+                for length in self._verify_logits_paddings():
+                    drafts = torch.zeros(length, dtype=torch.int32).to(self.device)
+                    synchronize_tensors(
+                        compiled_skipped_drafts_to_invalid(drafts, skipped)
+                    )
 
     def _precompile_top_token_verify_sweep(self) -> None:
         """The greedy verify path on greedy tokens (TPU_GREEDY_TOP_TOKENS) at

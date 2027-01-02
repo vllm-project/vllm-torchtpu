@@ -1104,7 +1104,7 @@ def test_candidate_logits_take_the_candidate_verify(monkeypatch):
         "sample_verify_chunk",
         lambda *args: calls.append(args) or "tokens",
     )
-    runner, md, gen = object(), object(), object()
+    runner, md, gen = types.SimpleNamespace(drafter=None), object(), object()
     chunk = CandidateLogits(torch.zeros(2, 3), NARROW_CANDIDATES)
     min_toks = {1: (4, 0, (2,), False)}
     out = TPUModelRunner._sample_spec_verify_chunk(
@@ -1301,6 +1301,7 @@ def test_gathered_verify_masks_min_tokens_as_the_full_path(monkeypatch):
         )
     )
     runner = types.SimpleNamespace(
+        drafter=None,
         _candidate_head=candidate_sampling.CandidateHead(
             owner=owner, bounds=torch.zeros(2), gathered_logits=True
         ),
