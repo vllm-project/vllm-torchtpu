@@ -230,6 +230,42 @@ def _pool_from_block_words(words, pool_shape):
     )
 
 
+def _float_steps(values):
+    """Each value's place on its float format's number line (+0 and -0 both
+    at 0), so that neighbouring values are one apart."""
+    values = np.asarray(values)
+    bits = values.view(f"u{values.dtype.itemsize}").astype(np.int64)
+    sign = 1 << (8 * values.dtype.itemsize - 1)
+    return np.where(bits < sign, bits, sign - bits)
+
+
+def _assert_within_one_ulp(*pairs, max_fraction):
+    """Each (actual, desired) pair has one float dtype and shape. Every value
+    is within one ulp of its counterpart, and at most max_fraction of all the
+    pairs' values differ."""
+    differing = total = 0
+    for actual, desired in pairs:
+        actual, desired = np.asarray(actual), np.asarray(desired)
+        assert (actual.dtype, actual.shape) == (desired.dtype, desired.shape)
+        steps = np.abs(_float_steps(actual) - _float_steps(desired))
+        assert steps.max(initial=0) <= 1, f"values {steps.max()} ulps apart"
+        differing += np.count_nonzero(steps)
+        total += steps.size
+    assert differing <= max_fraction * total, f"{differing} of {total} values differ"
+
+
+def _assert_within_bf16_ulp_of_largest(actual, desired):
+    """Every actual value differs from its desired value by at most one BF16
+    ulp at desired's largest magnitude."""
+    actual = np.asarray(actual, np.float32)
+    desired = np.asarray(desired, np.float32)
+    assert actual.shape == desired.shape
+    largest = float(np.abs(desired).max())
+    assert largest > 0
+    ulp = 2.0 ** (np.floor(np.log2(largest)) - 7)
+    np.testing.assert_allclose(actual, desired, rtol=0, atol=ulp)
+
+
 def test_pcp_gdn_helpers_are_available():
     assert callable(_exchange_pcp_token_shards_for_head_shards)
     assert callable(run_jax_gdn_attention_pcp_tp_prefill)
@@ -1918,9 +1954,16 @@ def test_pooled_pcp_prefill_fused_projection_writes_prefill_checkpoint(
             np.asarray(vector).view(np.uint8), np.asarray(loop).view(np.uint8)
         )
 
-    # So does streaming the projection weight through two ring slots of
-    # 128-row pieces: every block has more pieces than slots, so later pieces
-    # refill slots the earlier pieces' matmuls have read.
+    # Streaming the BF16 projection weight through two ring slots of 128-row
+    # pieces (every block has more pieces than slots, so later pieces refill
+    # slots the earlier pieces' matmuls have read) may change the last bit of
+    # a few projected values. A piece's matmul sums the same BF16 products,
+    # exact in float32, but as a narrower matmul it may add them in another
+    # order, so a sum next to a BF16 rounding boundary can round the other
+    # way: on TPU v7 with libtpu 0.0.50, 6 or 7 of the 1,048,576 z values came
+    # out one BF16 ulp apart, and in one case one pool byte, as a conv state
+    # value one ulp off would. A misplaced or dropped piece changes a whole
+    # 128-column piece of every row.
     monkeypatch.setattr(
         pcp_wrapper,
         "_PROJECTION_WEIGHT_PIECE_BYTES",
@@ -1939,13 +1982,36 @@ def test_pooled_pcp_prefill_fused_projection_writes_prefill_checkpoint(
     # size is not a jit argument), and check that its kernel ran rather than
     # the one-buffer program compared with itself.
     pcp_wrapper.fused_qkvz_projection_pcp_gdn.clear_cache()
-    ring_outputs = run_pcp(vectorized_metadata=True)
+    ring_pool, ring_output, ring_z = run_pcp(vectorized_metadata=True)
     assert any(name.endswith("_wr2x128") for name in names), names
-    for ring, loop in zip(ring_outputs, (new_pool, pcp_output, pcp_z), strict=True):
-        assert (ring.dtype, ring.shape) == (loop.dtype, loop.shape)
+    assert (ring_pool.dtype, ring_pool.shape) == (new_pool.dtype, new_pool.shape)
+    ring_pool_bytes = np.asarray(ring_pool).view(np.uint8)
+    # Every pool byte outside the written states stays as it was.
+    np.testing.assert_array_equal(
+        ring_pool_bytes[~touched_rows], new_pool_bytes[~touched_rows]
+    )
+    for ring_rank_pool, rank_pool in zip(
+        rank_pools(ring_pool_bytes), rank_pools(new_pool_bytes), strict=True
+    ):
         np.testing.assert_array_equal(
-            np.asarray(ring).view(np.uint8), np.asarray(loop).view(np.uint8)
+            _pool_block_words(ring_rank_pool, num_blocks)[written_blocks, state_words:],
+            _pool_block_words(rank_pool, num_blocks)[written_blocks, state_words:],
         )
+    ring_conv, ring_recurrent = read_rank_states(ring_pool_bytes, written_blocks)
+    conv, recurrent = read_rank_states(new_pool_bytes, written_blocks)
+    # z and the conv states (the projected Q, K and V of each written state's
+    # last rows, kept as float32) are the pieces' own values: each within one
+    # BF16 ulp, and at most 1e-4 of them apart.
+    _assert_within_one_ulp(
+        (ring_z, pcp_z),
+        (ring_conv.astype(jnp.bfloat16), conv.astype(jnp.bfloat16)),
+        max_fraction=1e-4,
+    )
+    # The output and the recurrent states follow from all projected values,
+    # and one of those a BF16 ulp off can move a value near zero by many of
+    # its own ulps, so they may differ by one BF16 ulp of their largest value.
+    _assert_within_bf16_ulp_of_largest(ring_output, pcp_output)
+    _assert_within_bf16_ulp_of_largest(ring_recurrent, recurrent)
 
 
 @pytest.mark.parametrize("token_major_output", [False, True])
@@ -1960,7 +2026,8 @@ def test_pooled_pcp_prefill_fused_projection_writes_prefill_checkpoint(
 def test_pooled_pcp_prefill_projection_step_keeps_the_default_bytes(
     projection_dtype, token_major_output, monkeypatch
 ):
-    """TPU_GDN_PCP_PROJECTION_TOKENS=256 gives the default step's bytes.
+    """TPU_GDN_PCP_PROJECTION_TOKENS=256 gives the default step's bytes, and
+    so does streaming per-channel FP8 weights through the weight ring there.
 
     Qwen3.8's GDN heads at PCP8 (16 KQ and 128 V heads of 128): each rank
     holds a 2048-wide Z shard, two VMEM tiles, so the default step projects
@@ -2184,5 +2251,18 @@ def test_pooled_pcp_prefill_projection_step_keeps_the_default_bytes(
         for block in written:
             assert not np.array_equal(new_words[block], initial_words[block])
     for got, want in zip(wide, default, strict=True):
+        assert (got.dtype, got.shape) == (want.dtype, want.shape)
+        np.testing.assert_array_equal(got, want)
+    if projection_dtype == jnp.bfloat16:
+        return
+    # TPU_GDN_PCP_PROJECTION_WEIGHT_SLOTS=3 streams the FP8 weight through
+    # three slots of 512-row pieces, the pieces Qwen3.8's FP8 weights get:
+    # the 2560-row QKV and 2048-row Z blocks refill slots. Each piece is one
+    # full-K matmul and the scale multiplies of its output columns.
+    monkeypatch.setenv("TPU_GDN_PCP_PROJECTION_WEIGHT_SLOTS", "3")
+    ring, ring_steps, ring_kernels = run_pcp("256")
+    assert ring_steps == [(256, 128)]
+    assert ring_kernels == [kernel + "_pb256_wr3x512"]
+    for got, want in zip(ring, wide, strict=True):
         assert (got.dtype, got.shape) == (want.dtype, want.shape)
         np.testing.assert_array_equal(got, want)
