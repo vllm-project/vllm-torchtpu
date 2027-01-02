@@ -428,6 +428,63 @@ class NativeScGatherTest(absltest.TestCase):
                     np.asarray(got_rope)[groups.ravel()], expected
                 )
 
+    def test_unified_small_m_bulkidx_ring_is_byte_exact(self):
+        """Unified 576B small-M bulk-index ring (T in {16, 32, 48, 64})
+        matches the reference gather byte-for-byte across zero-live, ragged
+        num_live_indices, and partial-quarter live_row_counts."""
+        if jax.devices()[0].platform != "tpu":
+            self.skipTest("native-SC gather requires a TPU SparseCore")
+
+        rng = np.random.default_rng(20270102)
+        num_pages, page_size, topk = 8, 256, 2048
+        phys_rows = page_size * 9 // 8
+        cache_tokens = num_pages * page_size
+        unified_cache = jnp.asarray(
+            rng.integers(0, 2**31, (num_pages, phys_rows, 128), dtype=np.uint32)
+        )
+        edges = [0, 1, 63, 64, 65, 511, 512, 513, 1024, 1025, 1536, 2048]
+        for rows in (16, 32, 48, 64):
+            lengths = np.resize(np.array(edges, np.int32), rows)
+            for live in (0, 5 * topk + 173, rows * topk):
+                for counts in (np.zeros_like(lengths), lengths, lengths[::-1]):
+                    idx = rng.integers(0, cache_tokens, (rows, topk), np.int32)
+                    got_n, got_r = jax.block_until_ready(
+                        native_sc_gather.dsa_gather_native_sc(
+                            unified_cache,
+                            None,
+                            jnp.asarray(idx),
+                            out_size=idx.size,
+                            atoms_per_batch=8,
+                            num_live_indices=jnp.int32(live),
+                            live_row_counts=jnp.asarray(counts),
+                            ring_slots=4,
+                        )
+                    )
+                    ref_n, ref_r = jax.block_until_ready(
+                        native_sc_gather.dsa_gather_native_sc(
+                            unified_cache,
+                            None,
+                            jnp.asarray(idx),
+                            out_size=idx.size,
+                            atoms_per_batch=8,
+                            num_live_indices=jnp.int32(live),
+                            ring_slots=0,
+                        )
+                    )
+                    left = np.maximum(0, live - np.arange(rows) * topk)
+                    eff = np.minimum(counts, left)
+                    valid = np.arange(topk) < eff[:, None]
+                    np.testing.assert_array_equal(
+                        np.asarray(got_n)[valid.ravel()],
+                        np.asarray(ref_n)[valid.ravel()],
+                    )
+                    groups = np.arange(topk // 4) < (eff[:, None] // 4)
+                    if groups.any():
+                        np.testing.assert_array_equal(
+                            np.asarray(got_r)[groups.ravel()],
+                            np.asarray(ref_r)[groups.ravel()],
+                        )
+
 
 class NativeScGatherCpuTest(absltest.TestCase):
     def test_rotated_owners_cover_ragged_rounds(self):
@@ -510,6 +567,56 @@ class NativeScGatherCpuTest(absltest.TestCase):
                 else:
                     self.assertIn("_overlap_rope_pipe", mlir_str)
                     self.assertNotIn("_ring4", mlir_str)
+
+    def test_unified_small_m_bulkidx_mlir_export_and_prefill_invariance(self):
+        """Unified small-M (T=48, T=32) emits _ring8_bulkidx_src_live_atoms
+        without AllocateBuffer while T=128/T=1024 keeps standard sring."""
+        from unittest import mock
+
+        from jax._src import tpu_info as src_tpu_info
+        from jax._src.pallas.mosaic import tpu_info
+        from jax.experimental import pallas as pl
+        from jax.experimental.pallas import tpu as pltpu
+
+        info = src_tpu_info.get_tpu_info_for_chip(src_tpu_info.ChipVersion.TPU_7X, 1)
+        unified = jax.ShapeDtypeStruct((4, 288, 128), jnp.uint32)
+        live = jax.ShapeDtypeStruct((), jnp.int32)
+
+        for rows, expect_bulkidx in ((32, True), (48, True), (128, False)):
+            idx = jax.ShapeDtypeStruct((rows, 2048), jnp.int32)
+            counts = jax.ShapeDtypeStruct((rows,), jnp.int32)
+
+            def fn(u, i, c, lv, _r=rows):
+                return native_sc_gather.dsa_gather_native_sc(
+                    u,
+                    None,
+                    i,
+                    out_size=_r * 2048,
+                    atoms_per_batch=8,
+                    num_live_indices=lv,
+                    live_row_counts=c,
+                    ring_slots=4,
+                )
+
+            with (
+                self.subTest(rows=rows),
+                mock.patch.object(src_tpu_info, "get_tpu_info", return_value=info),
+                mock.patch.object(src_tpu_info, "is_tpu_device", return_value=True),
+                mock.patch.object(tpu_info, "get_tpu_info", return_value=info),
+                mock.patch.object(tpu_info, "is_tpu_device", return_value=True),
+                mock.patch.object(pltpu, "get_tpu_info", return_value=info),
+                pl.pallas_export_experimental(dynamic_shapes=False),
+            ):
+                exported = jax.export.export(jax.jit(fn), platforms=["tpu"])(
+                    unified, idx, counts, live
+                )
+                mlir_str = str(exported.mlir_module())
+            self.assertNotIn("AllocateBuffer", mlir_str)
+            if expect_bulkidx:
+                self.assertIn("_ring8_bulkidx_src_live_atoms", mlir_str)
+            else:
+                self.assertNotIn("_bulkidx_", mlir_str)
+                self.assertIn("_ring4_src_live_atoms", mlir_str)
 
     def test_ring_fallback_warns_and_rejects_non_16_lane_sc(self):
         """Verify 16-lane check and warning_once when ring falls back."""

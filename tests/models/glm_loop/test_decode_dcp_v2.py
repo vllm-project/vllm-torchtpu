@@ -50,6 +50,8 @@ from vllm_torchtpu.models.glm_loop.experimental.adapter import (
 from vllm_torchtpu.models.glm_loop.experimental.adapter.decode_dcp_mla import (
     DecodeDCPCycle0MLAAttention,
     DecodeDCPCycle1MLAAttention,
+    DecodeDCPStandardMLAAttention,
+    _SplitFp8QkvAProj,
 )
 from vllm_torchtpu.models.glm_loop.experimental.adapter.mla_common import EphemeralGkv
 from vllm_torchtpu.models.glm_loop.experimental.parallel import (
@@ -158,6 +160,14 @@ def _make_decode_v2_builder(monkeypatch: pytest.MonkeyPatch):
         ssa_trace.append(("consume", wrapper.slot, prefix_gkv))
         return out
 
+    def fake_standard_wrapper(wrapper, positions, hidden_states):
+        out = wrapper(positions, hidden_states)
+        ssa_trace.append(("standard", wrapper.slot, None))
+        return out
+
+    monkeypatch.setattr(
+        decode_mod, "forward_decode_standard_mla_wrapper", fake_standard_wrapper
+    )
     monkeypatch.setattr(
         decode_mod, "forward_decode_cycle0_mla_wrapper", fake_cycle0_wrapper
     )
@@ -289,7 +299,11 @@ def test_decode_dcp_ssa_ephemeral_gkv_and_zero_dict_mutations(
     generic_lm = build(profile="baseline", max_tokens=tokens)
     assert isinstance(decode_lm.model, decode_mod.GlmLoopDecodeDCPModel)
 
-    # Verify Cycle-0 and Cycle-1 layers bound cleanly to Decode V2 adapters.
+    # Verify Prelude/Coda, Cycle-0, and Cycle-1 slots bind to Decode V2 adapters.
+    for slot in (*range(0, 4), 16, 17):
+        core_std = decode_mod._mla_core_of(decode_lm.model.layers[slot])
+        assert isinstance(core_std, DecodeDCPStandardMLAAttention)
+        assert not isinstance(core_std, DecodeDCPCycle0MLAAttention)
     for slot in range(4, 10):
         core0 = decode_mod._mla_core_of(decode_lm.model.layers[slot])
         assert isinstance(core0, DecodeDCPCycle0MLAAttention)
@@ -1075,3 +1089,231 @@ def test_legacy_vllm_glm_loop_deleted_and_shared_files_clean() -> None:
         additional_config={},
     )
     assert resolve_glm_loop_backbone_cls(decode_cfg) is decode_mod.GlmLoopDecodeDCPModel
+
+
+def test_split_fp8_qkv_a_proj_build_frees_fused_and_preserves_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_SplitFp8QkvAProj slices canonical per-channel FP8 fused_qkv_a_proj into
+    w_q_a / w_kv_a, frees the original fused buffers (zero duplicate HBM), and
+    _prepare_decode_qkv_and_topk emits kv_a_proj + k_pe RoPE before q_a_proj
+    + q_pe RoPE with a single shared activation quantization call."""
+    from vllm_torchtpu.layers.adapter.custom_ops import fp8_linear_op
+    from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
+    from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
+
+    q_lora, kv_dim, k_dim = 16, 12, 8
+    fake_qm = VllmFp8LinearMethodTPU.__new__(VllmFp8LinearMethodTPU)
+    fake_qm.validate_prequantized_config = lambda _layer: None
+
+    w_fused = torch.randn(k_dim, q_lora + kv_dim, dtype=torch.bfloat16)
+    s_fused = torch.arange(1, q_lora + kv_dim + 1, dtype=torch.float32)
+    w_q_ref = w_fused[:, :q_lora].clone()
+    w_kv_ref = w_fused[:, q_lora:].clone()
+    s_q_ref = s_fused[:q_lora].clone()
+    s_kv_ref = s_fused[q_lora:].clone()
+
+    fused_linear = nn.Module()
+    fused_linear.quant_method = fake_qm
+    fused_linear.weight = nn.Parameter(w_fused, requires_grad=False)
+    fused_linear.weight_scale = nn.Parameter(s_fused, requires_grad=False)
+
+    # Unflipped weight is safely declined without touching tensors.
+    assert (
+        _SplitFp8QkvAProj.try_build_from_fused(fused_linear, q_lora, require_tpu=False)
+        is None
+    )
+    assert fused_linear.weight.numel() == k_dim * (q_lora + kv_dim)
+
+    setattr(fused_linear, WEIGHT_FLIPPED_ATTR, True)
+    monkeypatch.setattr(fp8_linear_op, "register_fp8_linear_ops", lambda: None)
+    split_mod = _SplitFp8QkvAProj.try_build_from_fused(
+        fused_linear, q_lora, require_tpu=False
+    )
+    assert split_mod is not None
+    torch.testing.assert_close(split_mod.w_q_a, w_q_ref)
+    torch.testing.assert_close(split_mod.w_kv_a, w_kv_ref)
+    torch.testing.assert_close(split_mod.s_q_a, s_q_ref)
+    torch.testing.assert_close(split_mod.s_kv_a, s_kv_ref)
+    # Original fused weight & scale buffers are freed (0 duplicate HBM).
+    assert fused_linear.weight.numel() == 0
+    assert fused_linear.weight_scale.numel() == 0
+
+    # Verify execution order inside _prepare_decode_qkv_and_topk:
+    # quantize -> project_kv -> kv_norm -> k_pe RoPE -> project_q -> q_b -> q_pe RoPE.
+    events: list[str] = []
+
+    def fake_quant(x: torch.Tensor):
+        events.append("quantize")
+        return x.to(torch.uint8), torch.ones((x.shape[0], 1), dtype=torch.float32)
+
+    def fake_matmul(x_q, _x_s, w, _s):
+        tag = "kv_a" if w is split_mod.w_kv_a else "q_a"
+        events.append(tag)
+        return torch.ones((x_q.shape[0], w.shape[1]), dtype=torch.bfloat16)
+
+    monkeypatch.setattr(fp8_linear_op, "quantize_fp8_activations", fake_quant)
+    monkeypatch.setattr(fp8_linear_op, "prequantized_fp8_matmul", fake_matmul)
+
+    tokens, h_loc, qk_nope, qk_rope, kv_lora = 4, 2, 4, 4, 8
+    topk_buf = torch.zeros((tokens, 8), dtype=torch.int32)
+
+    class _FakeSharedWrapper:
+        num_heads = h_loc
+        dcp_group_size = 1
+        qk_nope_head_dim = qk_nope
+        qk_rope_head_dim = qk_rope
+        kv_lora_rank = kv_lora
+        qk_head_dim = qk_nope + qk_rope
+        v_head_dim = 4
+        is_sparse = True
+        indexer = None
+        skip_topk = True
+        dcp_q_replicate = False
+        topk_indices_buffer = topk_buf
+        indexer_rope_emb = None
+        g_proj = None
+
+        @staticmethod
+        def _split_kv_lora(kv):
+            events.append("kv_norm")
+            return kv[:, :kv_lora], kv[:, kv_lora:]
+
+        @staticmethod
+        def q_a_layernorm(qc):
+            events.append("q_norm")
+            return qc
+
+        @staticmethod
+        def q_b_proj(qc):
+            events.append("q_b")
+            return (
+                torch.ones(
+                    (qc.shape[0], h_loc * (qk_nope + qk_rope)), dtype=torch.bfloat16
+                ),
+                None,
+            )
+
+        @staticmethod
+        def rotary_emb(_pos, q, k=None):
+            assert k is not None
+            events.append("k_rope" if q.shape[1] == 1 else "q_rope")
+            return q, k
+
+    hs = torch.ones((tokens, k_dim), dtype=torch.bfloat16)
+    pos = torch.arange(tokens, dtype=torch.int32)
+    prep = decode_mla_mod._prepare_decode_qkv_and_topk(
+        _FakeSharedWrapper(), pos, hs, split_qkv_a=split_mod
+    )
+    assert events == [
+        "quantize",
+        "kv_a",
+        "kv_norm",
+        "k_rope",
+        "q_a",
+        "q_norm",
+        "q_b",
+        "q_rope",
+    ]
+    assert prep.num_tokens == tokens
+    assert prep.output_gate is None
+
+
+def test_decode_dcp2_bucket_matcher_covers_t32_and_t48(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_matches_decode_dcp2_bucket admits T=32 (256K C64) and T=48 (90K C128)
+    while excluding T=16, T=64, and T=1024."""
+    import jax.numpy as jnp
+
+    from vllm_torchtpu.kernels.mla.sparse import native_sc_gather
+    from vllm_torchtpu.models.glm_loop.experimental.ops import (
+        dual_bank_decode as db_ops,
+    )
+
+    monkeypatch.setattr(
+        native_sc_gather, "supports_quarter_batches", lambda n: (4 * n) % 32 == 0
+    )
+    for t, want in ((16, False), (32, True), (48, True), (64, False), (1024, False)):
+        qn = jnp.zeros((t, 64, 512), dtype=jnp.bfloat16)
+        qp = jnp.zeros((t, 64, 64), dtype=jnp.bfloat16)
+        tk = jnp.zeros((t, 2048), dtype=jnp.int32)
+        assert db_ops._matches_decode_dcp2_bucket(qn, qp, tk) is want
+
+
+def test_decode_standard_mla_dcp2_dispatch_and_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DecodeDCPStandardMLAAttention routes DCP>1 unified caches through
+    _decode_dcp_attn_op and falls back to super().forward on DCP=1."""
+    tokens, h_loc, qk_nope, qk_rope, kv_lora, v_dim = 32, 8, 128, 64, 512, 128
+    dcp_size = 2
+    impl = SimpleNamespace(
+        dcp_size=dcp_size,
+        dcp_interleave_size=4,
+        pcp_kv_gather=False,
+        _quantized_kv_latents=lambda _layer, kc, kr: (kc, kr),
+    )
+
+    mla = VllmTPUMLAAttention.__new__(VllmTPUMLAAttention)
+    nn.Module.__init__(mla)
+    mla.layer_name = "model.layers.3.self_attn.attn"
+    mla.num_heads = h_loc
+    mla.kv_lora_rank = kv_lora
+    mla.qk_rope_head_dim = qk_rope
+    mla.v_head_dim = v_dim
+    mla.impl = impl
+    mla.W_UK_T = torch.randn(h_loc, qk_nope, kv_lora) * 0.02
+    mla.W_UV = torch.randn(h_loc, kv_lora, v_dim) * 0.02
+    DecodeDCPStandardMLAAttention.bind(mla)
+
+    unified_cache = (torch.zeros((2, 288, 128), dtype=torch.int32),)
+    meta = SimpleNamespace(
+        seq_lens=torch.zeros((8,), dtype=torch.int32),
+        block_tables=torch.zeros((8,), dtype=torch.int32),
+        query_start_loc=torch.tensor([0, tokens], dtype=torch.int32),
+        request_distribution=torch.tensor([0, 1, 1], dtype=torch.int32),
+    )
+    monkeypatch.setattr(
+        decode_mla_mod,
+        "get_attention_context",
+        lambda _name: (meta, None, unified_cache, None),
+    )
+    attn_mock = MagicMock(
+        return_value=(
+            torch.randn(tokens, h_loc * dcp_size, kv_lora),
+            torch.zeros((tokens, h_loc * dcp_size), dtype=torch.float32),
+        )
+    )
+    mla._decode_dcp_attn_op = attn_mock
+    monkeypatch.setattr(
+        decode_mla_mod,
+        "gather_dcp_queries",
+        lambda qn, qp, *_a, **_kw: (
+            qn.repeat(1, dcp_size, 1),
+            qp.repeat(1, dcp_size, 1),
+        ),
+    )
+    monkeypatch.setattr(
+        decode_mla_mod,
+        "merge_dcp_decode_outputs",
+        lambda *_a, **_kw: torch.randn(tokens, h_loc, kv_lora),
+    )
+    fallback_mock = MagicMock(return_value=torch.zeros((tokens, h_loc * v_dim)))
+    monkeypatch.setattr(VllmTPUMLAAttention, "forward", fallback_mock)
+
+    q_nope = torch.randn(tokens, h_loc, qk_nope)
+    q_pe = torch.randn(tokens, h_loc, qk_rope)
+    kv_c = torch.randn(tokens, kv_lora)
+    k_pe = torch.randn(tokens, qk_rope)
+    topk = torch.zeros((tokens, 2048), dtype=torch.int32)
+
+    out = mla((q_nope, q_pe), kv_c, k_pe, topk_indices=topk)
+    assert out.shape == (tokens, h_loc * v_dim)
+    attn_mock.assert_called_once()
+    fallback_mock.assert_not_called()
+
+    # DCP=1 falls back to super().forward.
+    impl.dcp_size = 1
+    mla((q_nope, q_pe), kv_c, k_pe, topk_indices=topk)
+    fallback_mock.assert_called_once()

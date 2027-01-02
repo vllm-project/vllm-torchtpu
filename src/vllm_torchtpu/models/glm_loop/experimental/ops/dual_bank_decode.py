@@ -32,7 +32,12 @@ import vllm_torchtpu.kernels.mla.sparse.tuned_block_sizes as sparse_mla_tuning
 from vllm_torchtpu.distributed.dcp import DCP_AXIS_NAME
 from vllm_torchtpu.kernels.mla import kv_cache_utils
 from vllm_torchtpu.kernels.mla.kv_cache_utils import KVCacheType, SparseMLAKVCacheSpec
-from vllm_torchtpu.kernels.mla.sparse import kernel as sparse_mla_kernel
+from vllm_torchtpu.kernels.mla.sparse import (
+    kernel as sparse_mla_kernel,
+)
+from vllm_torchtpu.kernels.mla.sparse import (
+    native_sc_gather,
+)
 from vllm_torchtpu.kernels.mla.sparse.kernel import (
     sparse_ragged_paged_attention as sparse_mla_ragged_paged_attention,
 )
@@ -43,6 +48,23 @@ from vllm_torchtpu.layers.core.attention_interface import (
     sparse_mla_write_unified_kv_shard,
 )
 from vllm_torchtpu.models.glm_loop.experimental.ops.gkv_slots import GATHERED_KV_SLOTS
+
+_DECODE_DCP2_TUNED_BUCKETS = (32, 48)
+
+
+def _matches_decode_dcp2_bucket(
+    ql_nope: jax.Array,
+    q_pe: jax.Array,
+    topk_indices: jax.Array,
+) -> bool:
+    """Match GLM-5.4 DCP=2 Decode buckets (T in {32, 48}) eligible for
+    quarter-batch live-row SC gather and fast-row bz=8 split-Q MLA."""
+    tokens = int(ql_nope.shape[0])
+    return (
+        tokens in _DECODE_DCP2_TUNED_BUCKETS
+        and _matches_glm52_mla_bucket(ql_nope, q_pe, topk_indices, tokens=tokens)
+        and native_sc_gather.supports_quarter_batches(tokens)
+    )
 
 
 def _chunk_kwargs_from_override(chunk_tokens_override: int | None) -> dict[str, int]:
@@ -411,7 +433,7 @@ def sparse_mla_dcp_export_gathered_unified(
             and chunk_tokens_override is None
             and dcp_size == 2
             and interleave_size == 4
-            and _matches_glm52_mla_bucket(q_n, q_r, topk_idx, tokens=48)
+            and _matches_decode_dcp2_bucket(q_n, q_r, topk_idx)
         )
         if use_split_q or tune_decode:
             q, split_kwargs = q_n, {"q_pe": q_r, "lse_lane_dense": True}
@@ -466,6 +488,172 @@ def sparse_mla_dcp_export_gathered_unified(
             gathered_nope,
             gathered_rope,
             raw_kv_lens,
+        )
+
+    return jax.jit(
+        shard_map.shard_map(
+            _local, mesh=mesh, in_specs=in_specs, out_specs=out_specs, check_rep=False
+        )
+    )(
+        ql_nope,
+        q_pe,
+        kv_c_normed,
+        k_pe,
+        kv_cache,
+        local_topk_indices,
+        seq_lens,
+        block_tables,
+        query_start_loc,
+        request_distribution,
+    )
+
+
+def sparse_mla_dcp_standard_unified(
+    ql_nope: jax.Array,
+    q_pe: jax.Array,
+    kv_c_normed: jax.Array,
+    k_pe: jax.Array,
+    kv_cache: jax.Array,
+    local_topk_indices: jax.Array,
+    seq_lens: jax.Array,
+    block_tables: jax.Array,
+    query_start_loc: jax.Array,
+    request_distribution: jax.Array,
+    mesh: Mesh,
+    spec: SparseMLAKVCacheSpec,
+    sm_scale: float | None = None,
+    k_scale: float | None = None,
+    *,
+    dcp_size: int,
+    interleave_size: int,
+    dcp_axis_name: str = DCP_AXIS_NAME,
+    sparsecore_gather_ring: bool = True,
+    tune_glm52: bool = False,
+    topk_cap: int | None = None,
+    topk_cap_chunk: int | None = None,
+    chunk_tokens_override: int | None = None,
+    split_q: bool | None = None,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Prelude/Coda DCP>1 unified sparse MLA with T in {32, 48} decode tuning."""
+    assert spec.cache_type is KVCacheType.UNIFIED
+    if dcp_size <= 1:
+        raise ValueError(
+            f"sparse_mla_dcp_standard_unified requires dcp_size > 1, got {dcp_size}"
+        )
+    if dcp_axis_name not in mesh.axis_names or mesh.shape[dcp_axis_name] != dcp_size:
+        raise ValueError(
+            f"dcp_size={dcp_size} does not match mesh axis {dcp_axis_name!r} "
+            f"in {mesh.shape}"
+        )
+    num_tokens = ql_nope.shape[0]
+    if local_topk_indices.shape[0] != dcp_size * num_tokens:
+        raise ValueError(
+            f"expected {dcp_size * num_tokens} local_topk_indices rows, got "
+            f"{local_topk_indices.shape[0]}"
+        )
+
+    replicated_3d = P(None, None, None)
+    cache_spec = sparse_mla_cache_partition_spec(dcp_size, dcp_axis_name)
+    in_specs = (
+        replicated_3d,
+        replicated_3d,
+        P(None, None),
+        P(None, None),
+        cache_spec,
+        P(dcp_axis_name, None),
+        P(None),
+        P(None),
+        P(None),
+        P(None),
+    )
+    out_specs = (
+        cache_spec,
+        P(dcp_axis_name, None, None),
+        P(dcp_axis_name, None),
+    )
+    dequant_scale = float(k_scale) if k_scale is not None else 1.0
+    cache_layout = sparse_mla_kernel.SPARSECORE_UNIFIED_CACHE_LAYOUT
+    use_split_q = _resolve_split_q(ql_nope, q_pe, split_q)
+    gather_kwargs = _sparse_mla_gather_kwargs(sparsecore_gather_ring)
+    default_chunk_kwargs = _chunk_kwargs_from_override(chunk_tokens_override)
+    effective_sm_scale = sm_scale or 1.0
+    has_topk_cap = bool(topk_cap)
+
+    def _local(
+        q_n,
+        q_r,
+        k_c,
+        k_r,
+        c,
+        topk_idx,
+        s_len,
+        b_tab,
+        q_loc,
+        r_dist,
+    ):
+        updated_cache = sparse_mla_write_unified_kv_shard(
+            c,
+            k_c,
+            k_r,
+            s_len,
+            b_tab,
+            q_loc,
+            spec=spec,
+            dcp_size=dcp_size,
+            interleave_size=interleave_size,
+            dcp_axis_name=dcp_axis_name,
+        )
+        owns = jnp.any(topk_idx >= 0, axis=-1)
+        topk_idx = topk_idx.at[:, 0].set(jnp.where(owns, topk_idx[:, 0], jnp.int32(0)))
+        tune_decode = (
+            tune_glm52
+            and sparsecore_gather_ring
+            and not has_topk_cap
+            and chunk_tokens_override is None
+            and dcp_size == 2
+            and interleave_size == 4
+            and _matches_decode_dcp2_bucket(q_n, q_r, topk_idx)
+        )
+        if use_split_q or tune_decode:
+            q, split_kwargs = q_n, {"q_pe": q_r, "lse_lane_dense": True}
+        else:
+            q, split_kwargs = jnp.concatenate([q_n, q_r], axis=-1), {}
+        eff_topk_cap = (
+            topk_cap if (topk_cap and topk_idx.shape[-1] > topk_cap) else None
+        )
+        if tune_decode:
+            chunk_kwargs: dict[str, Any] = {"attention_kernel_batch_size": 8}
+        elif eff_topk_cap and topk_cap_chunk is not None:
+            chunk_kwargs = {"gather_and_attention_chunk_size": int(topk_cap_chunk)}
+        else:
+            chunk_kwargs = default_chunk_kwargs
+        local_block_tables = jnp.mod(b_tab, jnp.int32(spec.num_pages))
+        output, lse = cast(
+            tuple[jax.Array, jax.Array],
+            sparse_mla_kernel.sparse_ragged_paged_attention(
+                q,
+                updated_cache,
+                None,
+                topk_idx,
+                local_block_tables,
+                q_loc,
+                r_dist,
+                sm_scale=effective_sm_scale,
+                k_scale=dequant_scale,
+                return_lse=True,
+                cache_layout=cache_layout,
+                topk_cap=eff_topk_cap,
+                use_live_rows=tune_decode,
+                **chunk_kwargs,
+                **gather_kwargs,
+                **split_kwargs,
+            ),
+        )
+        lse = jnp.where(owns[:, None], lse, -jnp.inf)
+        return (
+            updated_cache,
+            output[..., : q_n.shape[-1]],
+            lse,
         )
 
     return jax.jit(
@@ -689,11 +877,13 @@ def sparse_mla_dcp_from_gathered_kv(
             and chunk_tokens_override is None
             and dcp_size == 2
             and interleave_size == 4
-            and g_nope.shape[:2] == (48, 2048)
-            and q_n.shape == (48, 64, 512)
-            and q_r.shape == (48, 64, 64)
+            and g_nope.shape[0] in _DECODE_DCP2_TUNED_BUCKETS
+            and g_nope.shape[1] == 2048
+            and q_n.shape == (g_nope.shape[0], 64, 512)
+            and q_r.shape == (g_nope.shape[0], 64, 64)
             and q_n.dtype == q_r.dtype == jnp.bfloat16
             and sparse_mla_kernel.supports_split_q(q_n, q_r)
+            and native_sc_gather.supports_quarter_batches(int(g_nope.shape[0]))
         )
         if use_split_q or tune_decode:
             q, split_kwargs = q_n, {"q_pe": q_r, "lse_lane_dense": True}
