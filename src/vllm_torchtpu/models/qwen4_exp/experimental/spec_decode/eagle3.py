@@ -406,6 +406,8 @@ class Eagle3Proposer(_SharedEagle3Proposer):
       sharded across the TP group.
     """
 
+    bucketed_drafts = False
+
     def __init__(
         self,
         runner: TPUModelRunner,

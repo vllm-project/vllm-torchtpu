@@ -248,6 +248,7 @@ def test_str_keeps_an_explicit_empty_value_distinct_from_unset(monkeypatch):
         ("VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S", 30.0),
         ("VLLM_TPU_OFFLOAD_SAVE_RETRIES", 1),
         ("TPU_SHARDED_LOAD_SYNC_EVERY", 512),
+        ("TPU_SPEC_WARMUP_BUCKET_GRID", False),
         ("VLLM_TPU_DEBUG_PCP_LAYOUT", False),
         ("TPU_LOCAL_RANK_OFFSET", 0),
         ("DEBUG_TPU_LOCAL_RANK_OFFSET", 0),
@@ -352,6 +353,22 @@ def test_spec_warmup_off_spellings(monkeypatch):
     monkeypatch.setenv("SPEC_WARMUP", "nope")
     with pytest.raises(ValueError, match="SPEC_WARMUP"):
         _ = envs.SPEC_WARMUP
+
+
+def test_tpu_spec_warmup_bucket_grid_spellings(monkeypatch):
+    """TPU_SPEC_WARMUP_BUCKET_GRID defaults off and accepts standard bool
+    spellings, raising on unknown values."""
+    monkeypatch.delenv("TPU_SPEC_WARMUP_BUCKET_GRID", raising=False)
+    assert envs.TPU_SPEC_WARMUP_BUCKET_GRID is False
+    for value in ("1", "true", "on"):
+        monkeypatch.setenv("TPU_SPEC_WARMUP_BUCKET_GRID", value)
+        assert envs.TPU_SPEC_WARMUP_BUCKET_GRID is True
+    for value in ("0", "false", "off"):
+        monkeypatch.setenv("TPU_SPEC_WARMUP_BUCKET_GRID", value)
+        assert envs.TPU_SPEC_WARMUP_BUCKET_GRID is False
+    monkeypatch.setenv("TPU_SPEC_WARMUP_BUCKET_GRID", "nope")
+    with pytest.raises(ValueError, match="TPU_SPEC_WARMUP_BUCKET_GRID"):
+        _ = envs.TPU_SPEC_WARMUP_BUCKET_GRID
 
 
 def test_optional_nonnegative_int_unset_and_empty_read_none(monkeypatch):

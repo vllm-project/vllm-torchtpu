@@ -22,7 +22,7 @@ import pytest
 import torch
 from vllm.v1.kv_cache_interface import FullAttentionSpec
 
-from vllm_torchtpu.runner import model_adapters, tpu_runner
+from vllm_torchtpu.runner import model_adapters, spec_warmup, tpu_runner
 from vllm_torchtpu.runner.model_adapters import (
     NO_HOOKS,
     ModelHooks,
@@ -187,7 +187,7 @@ def test_registered_warmup_failure_hook_runs_at_its_call_site(
     monkeypatch, error, fatal
 ):
     """An override registered through `register_model_adapter` and selected
-    by `load_model` decides whether `_warmup_one_spec_request` re-raises."""
+    by `load_model` decides whether `spec_warmup.warmup_one_spec_request` re-raises."""
     hooks = _select(_FatalWarmup, monkeypatch).model_hooks
     assert isinstance(hooks, _FatalWarmup)
     cleaned = []
@@ -212,9 +212,9 @@ def test_registered_warmup_failure_hook_runs_at_its_call_site(
     )
     if fatal:
         with pytest.raises(error):
-            TPUModelRunner._warmup_one_spec_request(runner, 256, idx=0)
+            spec_warmup.warmup_one_spec_request(runner, 256, idx=0)
     else:
-        assert not TPUModelRunner._warmup_one_spec_request(runner, 256, idx=0)
+        assert not spec_warmup.warmup_one_spec_request(runner, 256, idx=0)
     assert hooks.seen == [(error, False)]
     assert len(cleaned) == 1  # torn down either way
 

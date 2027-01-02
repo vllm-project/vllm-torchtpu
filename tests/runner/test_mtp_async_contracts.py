@@ -67,6 +67,7 @@ def request_state(req_id, block, output=()):
 
 def make_runner(device, monkeypatch, k):
     runner = object.__new__(TPUModelRunner)
+    runner.drafter = None
     runner._min_tokens = MinTokensTracker()
     runner.device = device
     runner.speculative_config = (
@@ -333,6 +334,7 @@ def test_bootstrap_commits_once_after_upstream_update(device, monkeypatch, k):
 
 def substitution_runner(device, k):
     runner = object.__new__(TPUModelRunner)
+    runner.drafter = None
     runner.device = device
     runner.speculative_config = SimpleNamespace(num_speculative_tokens=k)
     runner.pcp_manager = None

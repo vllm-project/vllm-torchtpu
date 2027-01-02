@@ -167,7 +167,7 @@ def test_spec_warmup_request_counts_blocks_in_block_table_units(
         requests=_warmup_requests(),
     )
 
-    assert TPUModelRunner._warmup_one_spec_request(runner, 8192, idx=0)
+    assert spec_warmup.warmup_one_spec_request(runner, 8192, idx=0)
 
     (block_ids,) = captured[0].scheduled_new_reqs[0].block_ids
     # Five decode steps of 1 + K tokens follow the 8192-token prefill, so the
@@ -184,6 +184,7 @@ def test_spec_warmup_request_verifies_k_drafts_under_dynamic_schedule():
         block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
     )
     drafter = MagicMock(spec=Eagle3Proposer)
+    drafter.bucketed_drafts = False
     drafter.propose.return_value = [[7, 8, 9]]
     captured = []
     runner = SimpleNamespace(
@@ -214,7 +215,7 @@ def test_spec_warmup_request_verifies_k_drafts_under_dynamic_schedule():
     )
     runner.take_draft_token_ids = manager.take_draft_token_ids
 
-    assert TPUModelRunner._warmup_one_spec_request(runner, 128, idx=0)
+    assert spec_warmup.warmup_one_spec_request(runner, 128, idx=0)
 
     decode_steps = captured[1:]
     assert decode_steps
@@ -261,7 +262,7 @@ def test_spec_warmup_request_gives_groups_disjoint_blocks():
         requests=_warmup_requests(),
     )
 
-    assert TPUModelRunner._warmup_one_spec_request(runner, 4096, idx=0)
+    assert spec_warmup.warmup_one_spec_request(runner, 4096, idx=0)
 
     groups = captured[0].scheduled_new_reqs[0].block_ids
     # 4096 + 5 verify steps of 4 tokens reach position 4120.
@@ -760,6 +761,7 @@ def test_spec_decode_warmup_sweeps_batches_at_the_shortest_and_longest_prompt(
     runner = SimpleNamespace(
         enforce_eager=False,
         _is_async_drafter=True,
+        _bucketed_drafts=bucketed,
         _candidate_head=object() if candidates else None,
         input_batch=SimpleNamespace(num_reqs=0),
         num_tokens_paddings=[16, 32, 64, 128, 4096, 8192, 16384],
@@ -770,13 +772,10 @@ def test_spec_decode_warmup_sweeps_batches_at_the_shortest_and_longest_prompt(
         ),
         num_xla_graphs=3,
         _precompile_timed=lambda _label: contextlib.nullcontext(),
-        _warmup_one_spec_request=one,
-        _warmup_spec_batch=batch,
     )
     if bucketed:
         # A drafter with bucketed drafts (DFlash).
         runner.drafter = SimpleNamespace(bucketed_drafts=True)
-        runner._spec_warmup_bucket_grid = lambda mixed: [2, 5]
     with (
         patch.object(tpu_runner.envs, "SPEC_WARMUP", True),
         patch.object(
@@ -784,6 +783,9 @@ def test_spec_decode_warmup_sweeps_batches_at_the_shortest_and_longest_prompt(
             "_suspend_kv_transfer_group",
             return_value=contextlib.nullcontext(),
         ),
+        patch.object(spec_warmup, "warmup_one_spec_request", one),
+        patch.object(spec_warmup, "warmup_spec_batch", batch),
+        patch.object(spec_warmup, "spec_warmup_bucket_grid", lambda _r, mixed: [2, 5]),
     ):
         TPUModelRunner._warmup_spec_decode(runner)
 
@@ -794,15 +796,16 @@ def test_spec_decode_warmup_sweeps_batches_at_the_shortest_and_longest_prompt(
             {"greedy": False, "top_k": MAX_DISTRIBUTED_TOPK},
         ]
     # One request per prompt bucket within max_model_len and sampling arm.
-    assert [(c.args[0], c.kwargs) for c in one.call_args_list] == [
+    assert [(c.args[1], c.kwargs) for c in one.call_args_list] == [
         (P, {"quiet": True, "idx": i, **arm})
         for i, P in enumerate((16, 32, 64, 128, 4096, 8192))
         for arm in arms
     ]
+    assert all(c.args[0] is runner for c in one.call_args_list)
     if bucketed:
         # A short decode run with a mixed step per bucket-grid request count.
         assert batch.call_args_list == [
-            ((R, 16), {"short": True, "mixed": True, **arm})
+            ((runner, R, 16), {"short": True, "mixed": True, **arm})
             for R in (2, 5)
             for arm in arms
         ]
@@ -810,9 +813,9 @@ def test_spec_decode_warmup_sweeps_batches_at_the_shortest_and_longest_prompt(
     # Every request count (async) or the request paddings (sync) at the
     # shortest prompt bucket, then the paddings at the longest one, nr > 1.
     counts = range(2, 33) if async_scheduling else (8, 16, 32)
-    assert batch.call_args_list == [((R, 16), arm) for R in counts for arm in arms] + [
-        ((R, 8192), arm) for R in (8, 16, 32) for arm in arms
-    ]
+    assert batch.call_args_list == [
+        ((runner, R, 16), arm) for R in counts for arm in arms
+    ] + [((runner, R, 8192), arm) for R in (8, 16, 32) for arm in arms]
 
 
 @pytest.mark.parametrize("candidates", [False, True])
@@ -831,7 +834,6 @@ def test_adaptive_verification_warmup_runs_every_sampling_arm(candidates):
         num_tokens_paddings=[16, 32],
         num_xla_graphs=3,
         _precompile_timed=lambda _label: contextlib.nullcontext(),
-        _warmup_spec_batch=batch,
     )
     plan = [(2, 1), (4, 3)]
     with (
@@ -841,6 +843,7 @@ def test_adaptive_verification_warmup_runs_every_sampling_arm(candidates):
             "_suspend_kv_transfer_group",
             return_value=contextlib.nullcontext(),
         ),
+        patch.object(spec_warmup, "warmup_spec_batch", batch),
     ):
         spec_warmup.warmup_adaptive_verification(runner, plan)
 
@@ -851,16 +854,18 @@ def test_adaptive_verification_warmup_runs_every_sampling_arm(candidates):
             {"greedy": False, "top_k": MAX_DISTRIBUTED_TOPK},
         ]
     assert batch.call_args_list == [
-        ((R, 16), {"short": True, **arm}) for R, _ in plan for arm in arms
+        ((runner, R, 16), {"short": True, **arm}) for R, _ in plan for arm in arms
     ]
     assert budgets == [budget for _, budget in plan for _ in arms]
     assert manager.forced_budget is None
 
 
 def _runner(K: int, block: int, max_seqs: int, budget: int, paddings: list[int]):
+    drafter = MagicMock(spec=DFlashProposer)
+    drafter.block_size = block
     return SimpleNamespace(
         speculative_config=SimpleNamespace(num_speculative_tokens=K),
-        drafter=SimpleNamespace(block_size=block),
+        drafter=drafter,
         scheduler_config=SimpleNamespace(max_num_seqs=max_seqs),
         # As in TPUModelRunner.__init__: raised to MIN_NUM_SEQS for padding.
         max_num_reqs=max(max_seqs, tpu_runner.MIN_NUM_SEQS),
@@ -922,7 +927,7 @@ DSPARK_BS4 = dict(K=7, block=7, max_seqs=4, budget=256, paddings=[16, 32, 64, 12
 @pytest.mark.parametrize("mixed", [False, True])
 def test_grid_covers_every_bucket_combination_once(cfg, mixed):
     runner = _runner(**cfg)
-    grid = TPUModelRunner._spec_warmup_bucket_grid(runner, mixed=mixed)
+    grid = spec_warmup.spec_warmup_bucket_grid(runner, mixed=mixed)
 
     assert grid == sorted(set(grid))
     assert all(1 <= R <= cfg["max_seqs"] for R in grid)
@@ -938,6 +943,313 @@ def test_grid_covers_every_bucket_combination_once(cfg, mixed):
         keys = _step_keys(runner, R, mixed)
         assert keys - seen, f"count {R} adds no new bucket"
         seen |= keys
+
+
+def test_eagle3_bucket_grid_uses_block_size_1_and_covers_hybrid_mtp_grids():
+    """Eagle3/MTP loop steps run at tok_bucket(R) (block=1), not
+    tok_bucket(R*(K+1)); verify both non-power-of-2 loop transitions and exact
+    large and small hybrid MTP grids."""
+    from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
+
+    drafter = object.__new__(Eagle3Proposer)
+    # Non-power-of-2 padding (24): R=17..24 vs R=25 changes loop bucket 24->32
+    # while R*(1+3) already sits in 128 for both R=24 (96) and R=25 (100).
+    non_pow2 = SimpleNamespace(
+        speculative_config=SimpleNamespace(num_speculative_tokens=3),
+        drafter=drafter,
+        scheduler_config=SimpleNamespace(max_num_seqs=32),
+        max_num_reqs=32,
+        max_num_tokens=256,
+        num_tokens_paddings=[16, 24, 32, 64, 128, 256],
+    )
+    grid_np2 = spec_warmup.spec_warmup_bucket_grid(non_pow2, mixed=True)
+    # Must include a count where decode loop_bucket jumps 24 -> 32 (R=25).
+    assert 25 in grid_np2
+
+    # Large hybrid MTP geometry (max_num_seqs=128, K=3, 16 token buckets).
+    large_hybrid = SimpleNamespace(
+        speculative_config=SimpleNamespace(num_speculative_tokens=3),
+        drafter=drafter,
+        scheduler_config=SimpleNamespace(max_num_seqs=128),
+        max_num_reqs=128,
+        max_num_tokens=8192,
+        num_tokens_paddings=[
+            16,
+            32,
+            64,
+            128,
+            256,
+            512,
+            1024,
+            1536,
+            2048,
+            2560,
+            3072,
+            4096,
+            6144,
+            6656,
+            7168,
+            8192,
+        ],
+    )
+    assert spec_warmup.spec_warmup_bucket_grid(large_hybrid, mixed=True) == [
+        1,
+        4,
+        5,
+        8,
+        9,
+        16,
+        17,
+        32,
+        33,
+        64,
+        65,
+    ]
+
+    # Small hybrid MTP geometry (max_num_seqs=64, K=3, 6 token buckets).
+    small_hybrid = SimpleNamespace(
+        speculative_config=SimpleNamespace(num_speculative_tokens=3),
+        drafter=drafter,
+        scheduler_config=SimpleNamespace(max_num_seqs=64),
+        max_num_reqs=64,
+        max_num_tokens=8192,
+        num_tokens_paddings=[16, 64, 128, 256, 512, 8192],
+    )
+    assert spec_warmup.spec_warmup_bucket_grid(small_hybrid, mixed=True) == [
+        1,
+        4,
+        5,
+        8,
+        9,
+        16,
+        17,
+        32,
+        33,
+    ]
+
+
+def test_offdiag_spec_warmup_plans_cover_remaining_verify_pairs():
+    """`spec_warmup.offdiag_spec_warmup_plans` emits valid mixed-draft-length plans for
+    every reachable verify (num_tokens, num_reqs) pair not hit by uniform 1+K
+    decode."""
+    from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
+
+    drafter = object.__new__(Eagle3Proposer)
+    pads = [
+        16,
+        32,
+        64,
+        128,
+        256,
+        512,
+        1024,
+        1536,
+        2048,
+        2560,
+        3072,
+        4096,
+        6144,
+        6656,
+        7168,
+        8192,
+    ]
+    runner = SimpleNamespace(
+        speculative_config=SimpleNamespace(num_speculative_tokens=3),
+        drafter=drafter,
+        scheduler_config=SimpleNamespace(max_num_seqs=128),
+        max_num_reqs=128,
+        max_num_tokens=8192,
+        num_tokens_paddings=pads,
+        num_reqs_paddings=[8, 16, 32, 64, 128],
+    )
+    for method in (
+        "_verify_logits_paddings",
+        "_spec_verify_warm_pairs",
+        "_max_spec_verify_len",
+        "_spec_verify_bucket_reachable",
+    ):
+        setattr(runner, method, getattr(TPUModelRunner, method).__get__(runner))
+    grid = spec_warmup.spec_warmup_bucket_grid(runner, mixed=True)
+    plans = spec_warmup.offdiag_spec_warmup_plans(runner, grid)
+
+    assert [(t, r) for t, r, _ in plans] == [
+        (16, 16),
+        (32, 16),
+        (32, 32),
+        (64, 32),
+        (64, 64),
+        (128, 64),
+        (128, 128),
+        (256, 128),
+    ]
+    for num_tokens, num_reqs, draft_lens in plans:
+        assert all(0 <= d <= 3 for d in draft_lens)
+        assert sum(draft_lens) > 0
+        assert (
+            tpu_runner._get_padded_token_len(pads, sum(1 + d for d in draft_lens))
+            == num_tokens
+        )
+        assert (
+            tpu_runner._get_padded_num_reqs_with_upper_limit(len(draft_lens), 128)
+            == num_reqs
+        )
+
+    runner.num_tokens_paddings = [2, 8, 16, 32]
+    runner.num_reqs_paddings = [8, 16]
+    small_grid = spec_warmup.spec_warmup_bucket_grid(runner, mixed=True)
+    small_plans = spec_warmup.offdiag_spec_warmup_plans(runner, small_grid)
+    assert {(t, r): dl for t, r, dl in small_plans}.get((2, 8)) == [1]
+
+
+@pytest.mark.parametrize("candidates", [False, True])
+@pytest.mark.parametrize("bucket_grid_on", [False, True])
+def test_warmup_spec_decode_eagle3_bucket_grid_batch_reduction(
+    monkeypatch, bucket_grid_on, candidates
+):
+    """On a 128-seq hybrid MTP geometry (max_num_seqs=128, K=3),
+    TPU_SPEC_WARMUP_BUCKET_GRID=1 cuts Phase-2 warmup batches from 132
+    (127 at P=16 + 5 at P=8192) per sampling arm to 19 tiny P=16 batches
+    (11 grid + 8 off-diagonal) per sampling arm with zero P=8192 prefills,
+    including candidate-sampling arms when `_candidate_head` is set."""
+    from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
+
+    monkeypatch.setenv("TPU_SPEC_WARMUP_BUCKET_GRID", "1" if bucket_grid_on else "0")
+    monkeypatch.setattr(tpu_runner.envs, "SPEC_WARMUP", True)
+    pads = [
+        16,
+        32,
+        64,
+        128,
+        256,
+        512,
+        1024,
+        1536,
+        2048,
+        2560,
+        3072,
+        4096,
+        6144,
+        6656,
+        7168,
+        8192,
+    ]
+    one = MagicMock(return_value=True)
+    batch = MagicMock()
+    drafter = object.__new__(Eagle3Proposer)
+    runner = SimpleNamespace(
+        enforce_eager=False,
+        _is_async_drafter=True,
+        _mtp_prefill_only=False,
+        _candidate_head=object() if candidates else None,
+        pcp_manager=None,
+        most_model_len=None,
+        drafter=drafter,
+        speculative_config=SimpleNamespace(num_speculative_tokens=3),
+        input_batch=SimpleNamespace(num_reqs=0),
+        num_tokens_paddings=pads,
+        num_reqs_paddings=[8, 16, 32, 64, 128],
+        max_num_reqs=128,
+        max_num_tokens=8192,
+        max_model_len=8192,
+        scheduler_config=SimpleNamespace(max_num_seqs=128, async_scheduling=True),
+        num_xla_graphs=0,
+        _precompile_timed=lambda _label: contextlib.nullcontext(),
+    )
+    drafter.runner = runner
+    runner._bucketed_drafts = TPUModelRunner._bucketed_drafts.fget(runner)
+    for method in (
+        "_verify_logits_paddings",
+        "_spec_verify_warm_pairs",
+        "_max_spec_verify_len",
+        "_spec_verify_bucket_reachable",
+    ):
+        setattr(runner, method, getattr(TPUModelRunner, method).__get__(runner))
+
+    with (
+        patch.object(
+            tpu_runner,
+            "_suspend_kv_transfer_group",
+            return_value=contextlib.nullcontext(),
+        ),
+        patch.object(spec_warmup, "warmup_one_spec_request", one),
+        patch.object(spec_warmup, "warmup_spec_batch", batch),
+    ):
+        TPUModelRunner._warmup_spec_decode(runner)
+
+    arms = [{"greedy": True}, {"greedy": False}]
+    if candidates:
+        arms += [
+            {"greedy": False, "top_k": NARROW_MAX_TOPK},
+            {"greedy": False, "top_k": MAX_DISTRIBUTED_TOPK},
+        ]
+    n_arms = len(arms)
+    if not bucket_grid_on:
+        # 127 counts (R=2..128) at P=16 + 5 paddings at P=8192, x n_arms.
+        assert len(batch.call_args_list) == (127 + 5) * n_arms
+        assert sum(1 for c in batch.call_args_list if c.args[2] == 8192) == 5 * n_arms
+    else:
+        # (11 bucket-grid + 8 off-diagonal) x n_arms, all P=16.
+        assert len(batch.call_args_list) == (11 + 8) * n_arms
+        assert all(
+            c.args[0] is runner and c.args[2] == 16 for c in batch.call_args_list
+        )
+        mixed_calls = [c for c in batch.call_args_list if c.kwargs.get("mixed")]
+        offdiag_calls = [
+            c for c in batch.call_args_list if c.kwargs.get("draft_lens") is not None
+        ]
+        assert len(mixed_calls) == 11 * n_arms
+        assert len(offdiag_calls) == 8 * n_arms
+        for i in range(0, len(offdiag_calls), n_arms):
+            chunk = offdiag_calls[i : i + n_arms]
+            assert [
+                {k: v for k, v in c.kwargs.items() if k in ("greedy", "top_k")}
+                for c in chunk
+            ] == arms
+
+
+def test_warmup_spec_batch_honors_custom_draft_lens():
+    """`spec_warmup.warmup_spec_batch(..., draft_lens=...)` schedules `1 + d` tokens per
+    request and omits zero-draft requests from `scheduled_spec_decode_tokens`."""
+    spec = FullAttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+    )
+    decode_steps = []
+
+    def execute_model(so):
+        if so.scheduled_cached_reqs.req_ids:
+            decode_steps.append(so)
+        return None
+
+    runner = SimpleNamespace(
+        speculative_config=SimpleNamespace(num_speculative_tokens=3),
+        scheduler_config=SimpleNamespace(max_num_seqs=16),
+        kv_cache_config=SimpleNamespace(
+            num_blocks=4096, kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]
+        ),
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(decode_context_parallel_size=1)
+        ),
+        max_model_len=1024,
+        max_num_tokens=256,
+        requests=_warmup_requests(),
+        execute_model=execute_model,
+        sample_tokens=lambda _: None,
+        take_draft_token_ids=lambda: None,
+        _warmup_spec_decode_cleanup=lambda _rids: True,
+        model_hooks=ModelHooks(),
+    )
+    draft_lens = [3, 2, 0, 0]
+    spec_warmup.warmup_spec_batch(runner, 4, 16, short=True, draft_lens=draft_lens)
+
+    assert len(decode_steps) == 3
+    for so in decode_steps:
+        rids = so.scheduled_cached_reqs.req_ids
+        assert [so.num_scheduled_tokens[r] for r in rids] == [4, 3, 1, 1]
+        assert so.total_num_scheduled_tokens == 9
+        assert so.scheduled_spec_decode_tokens == {
+            rids[0]: [0, 0, 0],
+            rids[1]: [0, 0],
+        }
 
 
 @pytest.mark.parametrize("R", [1, 2, 3])
@@ -975,7 +1287,7 @@ def test_spec_batch_warmup_holds_at_most_max_num_seqs_requests(R):
         requests=_warmup_requests(),
     )
 
-    TPUModelRunner._warmup_spec_batch(runner, R, 16, short=True, mixed=True)
+    spec_warmup.warmup_spec_batch(runner, R, 16, short=True, mixed=True)
 
     # Each mixed variant that fits ran: the peak is R decoders plus two
     # prefills, capped at max_num_seqs, so a swallowed failure shows here too.
@@ -1017,10 +1329,10 @@ def test_spec_warmup_requests_sample_with_their_arm(greedy, top_k):
         requests=_warmup_requests(),
     )
 
-    assert TPUModelRunner._warmup_one_spec_request(
+    assert spec_warmup.warmup_one_spec_request(
         runner, 16, idx=0, greedy=greedy, top_k=top_k
     )
-    TPUModelRunner._warmup_spec_batch(
+    spec_warmup.warmup_spec_batch(
         runner, 2, 16, greedy=greedy, short=True, mixed=True, top_k=top_k
     )
 
@@ -1070,7 +1382,7 @@ def test_spec_batch_warmup_gives_groups_and_requests_disjoint_blocks(R):
         requests=_warmup_requests(),
     )
 
-    TPUModelRunner._warmup_spec_batch(runner, R, 16, short=True, mixed=True)
+    spec_warmup.warmup_spec_batch(runner, R, 16, short=True, mixed=True)
 
     # R decoders plus the mixed extras (one, then two prefill requests).
     assert len(new_reqs) == R + 3
@@ -1104,7 +1416,7 @@ def test_spec_warmup_keeps_optimistic_output_placeholders():
         requests=requests,
     )
 
-    assert TPUModelRunner._warmup_one_spec_request(runner, 1, idx=0)
+    assert spec_warmup.warmup_one_spec_request(runner, 1, idx=0)
 
     assert captured == [[8 * (t + 1)] for t in range(9)]
 
@@ -1398,11 +1710,11 @@ def test_one_spec_warmup_request_skips_below_every_groups_blocks():
     21 runs it."""
     kwargs = dict(max_model_len=262144, block_sizes=(1024, 512, 1024), k=3)
     runner = _spec_warmup_runner(20, **kwargs)
-    assert TPUModelRunner._warmup_one_spec_request(runner, 4096, idx=0) is False
+    assert spec_warmup.warmup_one_spec_request(runner, 4096, idx=0) is False
     runner.execute_model.assert_not_called()
 
     runner = _spec_warmup_runner(21, **kwargs)
-    assert TPUModelRunner._warmup_one_spec_request(runner, 4096, idx=0) is True
+    assert spec_warmup.warmup_one_spec_request(runner, 4096, idx=0) is True
     runner.execute_model.assert_called()
 
 
@@ -1412,11 +1724,11 @@ def test_spec_batch_warmup_skips_below_every_groups_blocks():
     with no forward, a pool of 9 runs it."""
     kwargs = dict(max_model_len=256, block_sizes=(32, 16, 32), k=7)
     runner = _spec_warmup_runner(8, **kwargs)
-    TPUModelRunner._warmup_spec_batch(runner, 1, 16, short=True, mixed=False)
+    spec_warmup.warmup_spec_batch(runner, 1, 16, short=True, mixed=False)
     runner.execute_model.assert_not_called()
 
     runner = _spec_warmup_runner(9, **kwargs)
-    TPUModelRunner._warmup_spec_batch(runner, 1, 16, short=True, mixed=False)
+    spec_warmup.warmup_spec_batch(runner, 1, 16, short=True, mixed=False)
     runner.execute_model.assert_called()
 
 
@@ -3232,6 +3544,8 @@ class TestMambaSlotReadOffsets:
 
     def _make_runner(self, num_blocks=8):
         runner = MagicMock(spec=TPUModelRunner)
+        runner.drafter = SimpleNamespace(bucketed_drafts=False)
+        runner._bucketed_drafts = False
         runner.mamba_slot_read_offsets = torch.zeros(num_blocks, dtype=torch.int32)
         runner._update_mamba_slot_read_offsets = (
             TPUModelRunner._update_mamba_slot_read_offsets.__get__(runner)
@@ -3305,6 +3619,134 @@ class TestMambaSlotReadOffsets:
         runner = self._make_runner(num_blocks=8)
         runner._update_mamba_slot_read_offsets([], torch.tensor([[1, 2]]), 1)
         assert int(runner.mamba_slot_read_offsets.sum()) == 0
+
+    @pytest.mark.parametrize("num_groups", [1, 2])
+    @pytest.mark.parametrize(
+        "next_rows,width,num_reqs",
+        [(8, 8, 2), (8, 8, 5), (8, 8, 8), (4, 8, 3), (8, 4, 3)],
+    )
+    def test_bucketed_update_matches_unbucketed_and_ignores_num_reqs_shape(
+        self, monkeypatch, num_groups, next_rows, width, num_reqs
+    ):
+        """With bucketed_drafts=True, _update_mamba_slot_read_offsets matches
+        unbucketed values across partial/full/padded buckets, and dispatches
+        the identical op sequence + tensor shapes regardless of num_reqs."""
+        from torch.utils._python_dispatch import TorchDispatchMode
+
+        monkeypatch.setenv("TPU_SPEC_WARMUP_BUCKET_GRID", "1")
+
+        class _RecordOps(TorchDispatchMode):
+            def __init__(self):
+                super().__init__()
+                self.ops = []
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                out = func(*args, **(kwargs or {}))
+                shapes = [
+                    (tuple(t.shape), t.dtype)
+                    for t in torch.utils._pytree.tree_leaves((args, kwargs, out))
+                    if isinstance(t, torch.Tensor)
+                ]
+                self.ops.append((str(func.overloadpacket), shapes))
+                return out
+
+        def make_groups(n_live):
+            groups = []
+            for g in range(num_groups):
+                base = 1 + g * width
+                vals = [base + i if i < n_live else 0 for i in range(width)]
+                groups.append(torch.tensor(vals, dtype=torch.int32))
+            return groups
+
+        # Varying accepted counts (1..4 valid tokens) plus garbage in padded tail.
+        nt = torch.full((next_rows, 4), INVALID_TOKEN_ID, dtype=torch.int32)
+        for r in range(next_rows):
+            n_valid = (r % 4) + 1
+            nt[r, :n_valid] = 100 + r
+
+        r_unb = self._make_runner(num_blocks=32)
+        r_unb.drafter = SimpleNamespace(bucketed_drafts=False)
+        r_unb._bucketed_drafts = False
+        r_bkt = self._make_runner(num_blocks=32)
+        r_bkt.drafter = SimpleNamespace(bucketed_drafts=True)
+        r_bkt._bucketed_drafts = True
+        groups = make_groups(num_reqs)
+
+        out_unb = r_unb._update_mamba_slot_read_offsets(groups, nt, num_reqs)
+        out_bkt = r_bkt._update_mamba_slot_read_offsets(groups, nt, num_reqs)
+        assert torch.equal(out_bkt, out_unb)
+        assert torch.equal(r_bkt.mamba_slot_read_offsets, r_unb.mamba_slot_read_offsets)
+        assert int(r_bkt.mamba_slot_read_offsets[0]) == 0
+
+        # Shape-invariance check across different num_reqs inside the same bucket.
+        def record_ops(n_live):
+            r = self._make_runner(num_blocks=32)
+            r.drafter = SimpleNamespace(bucketed_drafts=True)
+            r._bucketed_drafts = True
+            g = make_groups(n_live)
+            with _RecordOps() as rec:
+                r._update_mamba_slot_read_offsets(g, nt, n_live)
+            return rec.ops
+
+        ops_a = record_ops(min(2, next_rows))
+        ops_b = record_ops(min(next_rows, width))
+        assert ops_a == ops_b
+
+    def test_bucketed_update_read_offsets_impl_compiles_single_graph(self):
+        """With 0-d num_reqs passed as a value tensor, torch.compile traces a
+        single graph with no breaks or recompilations across distinct counts
+        within the same width bucket."""
+        from torch._dynamo.testing import CompileCounter
+
+        cnt = CompileCounter()
+        compiled = torch.compile(
+            tpu_runner._update_read_offsets_impl,
+            backend=cnt,
+            fullgraph=True,
+            dynamic=False,
+        )
+        nt = torch.full((8, 4), INVALID_TOKEN_ID, dtype=torch.int32)
+        for r in range(8):
+            nt[r, : (r % 4) + 1] = 100 + r
+        stacked_groups = torch.tensor(
+            [[1, 2, 3, 4, 5, 6, 7, 8], [9, 10, 11, 12, 13, 14, 15, 16]],
+            dtype=torch.int32,
+        )
+        ro_a = torch.zeros(32, dtype=torch.int32)
+        ro_b = torch.zeros(32, dtype=torch.int32)
+
+        compiled(ro_a, stacked_groups, nt, torch.tensor(2, dtype=torch.int32))
+        compiled(ro_b, stacked_groups, nt, torch.tensor(5, dtype=torch.int32))
+        assert cnt.frame_count == 1
+        assert ro_a[1:9].tolist() == [0, 1, 0, 0, 0, 0, 0, 0]
+        assert ro_a[9:17].tolist() == [0, 1, 0, 0, 0, 0, 0, 0]
+        assert ro_b[1:9].tolist() == [0, 1, 2, 3, 0, 0, 0, 0]
+        assert ro_b[9:17].tolist() == [0, 1, 2, 3, 0, 0, 0, 0]
+
+    def test_bucketed_drafter_stays_on_eager_path_when_flag_unset(self, monkeypatch):
+        """With TPU_SPEC_WARMUP_BUCKET_GRID unset, a bucketed drafter
+        (such as DFlash/DSpark) stays on the eager read-offset path."""
+        monkeypatch.setenv("TPU_SPEC_WARMUP_BUCKET_GRID", "0")
+        runner = self._make_runner(num_blocks=16)
+        runner._bucketed_drafts = True
+        indices = [torch.tensor([1, 4, 0, 0], dtype=torch.int32)]
+        next_tokens = torch.tensor(
+            [
+                [10, 11, 12],
+                [20, INVALID_TOKEN_ID, INVALID_TOKEN_ID],
+                [INVALID_TOKEN_ID, INVALID_TOKEN_ID, INVALID_TOKEN_ID],
+                [INVALID_TOKEN_ID, INVALID_TOKEN_ID, INVALID_TOKEN_ID],
+            ],
+            dtype=torch.int32,
+        )
+        spy = MagicMock()
+        monkeypatch.setattr(tpu_runner, "_update_read_offsets", spy)
+        out = runner._update_mamba_slot_read_offsets(indices, next_tokens, 2)
+        spy.assert_not_called()
+        assert out.tolist() == [2, 0, 0, 0]
+        assert runner.mamba_slot_read_offsets[1] == 2
+        assert runner.mamba_slot_read_offsets[4] == 0
+        assert runner.mamba_slot_read_offsets[0] == 0
 
 
 class TestReadOffsetsClearedOnReallocation:
@@ -5630,6 +6072,89 @@ def test_precompile_substitute_placeholder_token_matches_2d_sampled_tokens(monke
     assert int(out[5].item()) == 202
 
 
+@pytest.mark.parametrize(
+    ("is_eagle3", "expected_dtype"),
+    [(True, torch.int32), (False, torch.int64)],
+    ids=["eagle3-int32", "dflash-int64"],
+)
+def test_precompile_substitute_placeholder_token_covers_all_buckets_for_async_spec(
+    monkeypatch, is_eagle3, expected_dtype
+):
+    """_precompile_substitute_placeholder_token warms the 1D parked async-spec
+    source across every num_tokens_paddings bucket (including intermediate
+    prefill buckets 1024, 2048, 4096) with the drafter's actual dtype
+    (int32 for Eagle3/MTP, int64 for DFlash/DSpark), so serving hits zero
+    Dynamo recompiles."""
+    from torch._dynamo.testing import CompileCounter
+
+    from vllm_torchtpu.runner import tpu_runner as tpu_runner_mod
+    from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
+
+    counter = CompileCounter()
+    torch._dynamo.reset()
+    orig_fn = tpu_runner_mod._substitute_placeholder_token._torchdynamo_orig_callable
+    compiled_sub = torch.compile(
+        orig_fn, backend=counter, fullgraph=True, dynamic=False
+    )
+    monkeypatch.setattr(tpu_runner_mod, "_substitute_placeholder_token", compiled_sub)
+    monkeypatch.setattr(tpu_runner_mod, "synchronize_tensors", lambda _out: None)
+
+    pads = [16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192]
+    req_pads = [8, 16, 32, 64, 128]
+    drafter = object.__new__(Eagle3Proposer) if is_eagle3 else SimpleNamespace()
+    runner = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=128, async_scheduling=True),
+        speculative_config=SimpleNamespace(num_speculative_tokens=3),
+        num_reqs_paddings=req_pads,
+        num_tokens_paddings=pads,
+        _is_async_drafter=True,
+        drafter=drafter,
+        max_num_reqs=128,
+        num_reqs_max_model_len=128,
+        num_reqs_most_model_len=None,
+        most_model_len=None,
+        device=torch.device("cpu"),
+        _fast_token_substitution=False,
+        _update_num_xla_graphs=lambda _name: None,
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
+    )
+    for method in (
+        "_precompile_timed",
+        "_chunk_request_capacities",
+        "_async_spec_source_rows",
+    ):
+        setattr(runner, method, getattr(TPUModelRunner, method).__get__(runner))
+
+    with torch._dynamo.config.patch(
+        recompile_limit=128, accumulated_recompile_limit=128
+    ):
+        with torch.enable_grad():
+            TPUModelRunner._precompile_substitute_placeholder_token(runner)
+        precompiled_frames = counter.frame_count
+        assert precompiled_frames == len(pads) * (len(req_pads) + 1)
+
+        # Parked 1D async-spec source (128 * 4 = 512) with the drafter's dtype
+        # must hit the precompiled entry on EVERY token bucket, including 1024,
+        # 2048, and 4096, with zero additional Dynamo compiles.
+        spec_source = torch.arange(512, dtype=expected_dtype) + 700
+        runner._pre_async_results = SimpleNamespace(next_tokens_tpu=spec_source)
+        with torch.no_grad():
+            for num_tokens in pads:
+                input_ids = torch.zeros(num_tokens, dtype=torch.int32)
+                input_ids[0] = -1
+                input_ids[num_tokens - 1] = -1
+                out = TPUModelRunner._apply_async_token_substitution(
+                    runner,
+                    input_ids,
+                    np.array([0, num_tokens - 1], dtype=np.int32),
+                    np.array([0, 7], dtype=np.int32),
+                )
+                assert int(out[0].item()) == 700
+                assert int(out[num_tokens - 1].item()) == 707
+        assert counter.frame_count == precompiled_frames
+
+
 def test_load_model_eagerly_initializes_sampling_generator_before_transfers(
     monkeypatch,
 ):
@@ -6169,9 +6694,9 @@ def test_spec_warmup_failure_hook_decides_whether_to_raise(fatal):
     )
     if fatal:
         with pytest.raises(RuntimeError, match="warmup step failed"):
-            TPUModelRunner._warmup_one_spec_request(runner, 256, idx=0)
+            spec_warmup.warmup_one_spec_request(runner, 256, idx=0)
     else:
-        assert not TPUModelRunner._warmup_one_spec_request(runner, 256, idx=0)
+        assert not spec_warmup.warmup_one_spec_request(runner, 256, idx=0)
     assert len(seen) == 1 and isinstance(seen[0], RuntimeError)
     assert len(cleaned) == 1  # torn down either way
 
@@ -6213,9 +6738,9 @@ def test_spec_batch_warmup_failure_hook_decides_whether_to_raise(fatal):
     )
     if fatal:
         with pytest.raises(RuntimeError, match="batched warmup step failed"):
-            TPUModelRunner._warmup_spec_batch(runner, 2, 16, short=True, mixed=True)
+            spec_warmup.warmup_spec_batch(runner, 2, 16, short=True, mixed=True)
     else:
-        TPUModelRunner._warmup_spec_batch(runner, 2, 16, short=True, mixed=True)
+        spec_warmup.warmup_spec_batch(runner, 2, 16, short=True, mixed=True)
     assert len(seen) == 1 and isinstance(seen[0], RuntimeError)
     assert len(cleaned) == 1  # torn down either way
 
@@ -6248,6 +6773,7 @@ def test_spec_warmup_failure_hook_sees_the_retry(monkeypatch, fatal_on):
     runner = SimpleNamespace(
         enforce_eager=False,
         _is_async_drafter=True,
+        _bucketed_drafts=False,
         input_batch=SimpleNamespace(num_reqs=0),
         num_xla_graphs=0,
         _precompile_timed=lambda name: contextlib.nullcontext(),
@@ -6268,9 +6794,6 @@ def test_spec_warmup_failure_hook_sees_the_retry(monkeypatch, fatal_on):
         model_hooks=Hooks(),
         requests=_warmup_requests(),
         _candidate_head=None,
-    )
-    runner._warmup_one_spec_request = TPUModelRunner._warmup_one_spec_request.__get__(
-        runner
     )
     if fatal_on == "never":
         TPUModelRunner._warmup_spec_decode(runner)

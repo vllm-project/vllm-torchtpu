@@ -23,7 +23,7 @@ import pytest
 import torch
 from vllm.v1.core.sched.output import SchedulerOutput
 
-from vllm_torchtpu.runner import tpu_runner
+from vllm_torchtpu.runner import spec_warmup, tpu_runner
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.tpu_runner_async_output import INVALID_TOKEN_ID
 from vllm_torchtpu.spec_decode.adaptive_verification import (
@@ -37,6 +37,7 @@ K = 3
 
 def _runner(device, req_ids, step_trimmed):
     runner = object.__new__(TPUModelRunner)
+    runner.drafter = None
     runner.device = device
     runner.speculative_config = SimpleNamespace(num_speculative_tokens=K)
     runner.input_batch = SimpleNamespace(req_ids=req_ids)
@@ -256,7 +257,7 @@ def _key(cfg, runner, num_reqs, budget):
 @pytest.mark.parametrize("cfg", CONFIGS, ids=CONFIG_IDS)
 def test_warmup_plan_covers_every_trimmed_step_once(cfg):
     K, runner = cfg["K"], _planning_runner(**cfg)
-    plan, max_num_reqs = TPUModelRunner._adaptive_verification_warmup_plan(runner)
+    plan, max_num_reqs = spec_warmup.adaptive_verification_warmup_plan(runner)
     max_window = min(cfg["paddings"][-1], cfg["budget"])
     counts = [n for n in range(1, cfg["max_seqs"] + 1) if n * (1 + K) <= max_window]
     full = {_key(cfg, runner, n, n * K) for n in counts}
@@ -293,7 +294,7 @@ def test_warmup_plan_covers_every_trimmed_step_once(cfg):
 )
 def test_trimming_stops_at_the_first_request_count_warmup_leaves_cold(K, max_num_reqs):
     runner = _planning_runner(**{**SATURATED, "K": K, "block": K})
-    _, limit = TPUModelRunner._adaptive_verification_warmup_plan(runner)
+    _, limit = spec_warmup.adaptive_verification_warmup_plan(runner)
     assert limit == max_num_reqs
 
 
@@ -301,8 +302,8 @@ def test_trimming_stops_at_the_first_request_count_warmup_leaves_cold(K, max_num
 def test_profile_plan_samples_both_sides_of_every_bucket_edge(cfg):
     K, pads = cfg["K"], cfg["paddings"]
     runner = _planning_runner(**cfg)
-    _, max_num_reqs = TPUModelRunner._adaptive_verification_warmup_plan(runner)
-    plan = TPUModelRunner._adaptive_verification_profile_plan(runner, max_num_reqs)
+    _, max_num_reqs = spec_warmup.adaptive_verification_warmup_plan(runner)
+    plan = spec_warmup.adaptive_verification_profile_plan(runner, max_num_reqs)
     max_window = min(pads[-1], cfg["budget"])
     grid = sorted({n for n, _, _ in plan})
     # The profile covers exactly the steps trimming may run.

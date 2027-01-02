@@ -15,6 +15,8 @@
 
 from __future__ import annotations
 
+import bisect
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -143,8 +145,8 @@ def warmup_spec_decode(runner: TPUModelRunner) -> None:
             # Greedy and non-greedy (do_sampling=True) verify+sample are
             # DISTINCT fused programs, so sweep each at every prompt bucket.
             for sampling in spec_warmup_sampling(runner):
-                if not runner._warmup_one_spec_request(
-                    int(P), idx=i, quiet=True, **sampling
+                if not warmup_one_spec_request(
+                    runner, int(P), idx=i, quiet=True, **sampling
                 ):
                     # First attempt cold-compiles the draft forward; a
                     # SymInt from that cold compile can leak into the
@@ -152,17 +154,15 @@ def warmup_spec_decode(runner: TPUModelRunner) -> None:
                     # once now that the forward is compiled and returns
                     # concrete-shaped tensors (this attempt logs loudly if it
                     # also fails).
-                    runner._warmup_one_spec_request(int(P), idx=i, **sampling)
+                    warmup_one_spec_request(runner, int(P), idx=i, **sampling)
         # (2) Batched spec steps. A bucketed-draft proposer depends on no
         # exact request count, so one count per program-bucket combination
         # (`spec_warmup_bucket_grid`), each with a short decode run and a
         # mixed verify+prefill step, covers every count serving visits.
         # Other drafters keep the full count sweep below.
-        if runner.scheduler_config.max_num_seqs > 1 and getattr(
-            getattr(runner, "drafter", None), "bucketed_drafts", False
-        ):
+        if runner.scheduler_config.max_num_seqs > 1 and runner._bucketed_drafts:
             P_small = int(runner.num_tokens_paddings[0])
-            sweep = runner._spec_warmup_bucket_grid(mixed=True)
+            sweep = spec_warmup_bucket_grid(runner, mixed=True)
             logger.info(
                 "spec-decode warmup: bucket grid of %d request counts %s",
                 len(sweep),
@@ -170,9 +170,27 @@ def warmup_spec_decode(runner: TPUModelRunner) -> None:
             )
             for R in sweep:
                 for sampling in spec_warmup_sampling(runner):
-                    runner._warmup_spec_batch(
-                        int(R), P_small, short=True, mixed=True, **sampling
+                    warmup_spec_batch(
+                        runner, int(R), P_small, short=True, mixed=True, **sampling
                     )
+            if isinstance(runner.drafter, Eagle3Proposer):
+                offdiag = offdiag_spec_warmup_plans(runner, sweep)
+                if offdiag:
+                    logger.info(
+                        "spec-decode warmup: %d off-diagonal verify pairs %s",
+                        len(offdiag),
+                        [(t, r) for t, r, _ in offdiag],
+                    )
+                for _, _, draft_lens in offdiag:
+                    for sampling in spec_warmup_sampling(runner):
+                        warmup_spec_batch(
+                            runner,
+                            len(draft_lens),
+                            P_small,
+                            short=True,
+                            draft_lens=draft_lens,
+                            **sampling,
+                        )
         elif runner.scheduler_config.max_num_seqs > 1:
             max_reqs = int(runner.scheduler_config.max_num_seqs)
             prompt_buckets = [
@@ -190,12 +208,61 @@ def warmup_spec_decode(runner: TPUModelRunner) -> None:
             )
             for R in counts:
                 for sampling in spec_warmup_sampling(runner):
-                    runner._warmup_spec_batch(R, prompt_buckets[0], **sampling)
+                    warmup_spec_batch(runner, R, prompt_buckets[0], **sampling)
             if prompt_buckets[-1] != prompt_buckets[0]:
                 for R in paddings:
                     for sampling in spec_warmup_sampling(runner):
-                        runner._warmup_spec_batch(R, prompt_buckets[-1], **sampling)
+                        warmup_spec_batch(runner, R, prompt_buckets[-1], **sampling)
     logger.info("spec-decode warmup compiled %d graphs", runner.num_xla_graphs - n0)
+
+
+def offdiag_spec_warmup_plans(
+    runner: TPUModelRunner, covered_counts: Sequence[int]
+) -> list[tuple[int, int, list[int]]]:
+    """Reachable ``(padded_logits_length, padded_num_reqs, draft_lens)``
+    verify shapes not hit by uniform ``1 + K`` decode steps."""
+    from vllm_torchtpu.runner import tpu_runner
+
+    assert runner.speculative_config is not None
+    K = runner.speculative_config.num_speculative_tokens
+    max_seqs = int(runner.scheduler_config.max_num_seqs)
+    tokens_paddings = sorted(runner.num_tokens_paddings)
+    reqs_paddings = sorted(runner.num_reqs_paddings)
+    covered: set[tuple[int, int]] = set()
+    for R in (1, *covered_counts):
+        total = int(R) * (1 + K)
+        if total > tokens_paddings[-1]:
+            continue
+        t_pad = tpu_runner._get_padded_token_len(tokens_paddings, total)
+        r_pad = tpu_runner._get_padded_num_reqs_with_upper_limit(
+            int(R), runner.max_num_reqs
+        )
+        covered.add((t_pad, r_pad))
+
+    plans: list[tuple[int, int, list[int]]] = []
+    for num_tokens, num_reqs in runner._spec_verify_warm_pairs():
+        if (num_tokens, num_reqs) in covered:
+            continue
+        t_idx = bisect.bisect_left(tokens_paddings, num_tokens)
+        prev_t = tokens_paddings[t_idx - 1] if t_idx > 0 else 0
+        r_idx = bisect.bisect_left(reqs_paddings, num_reqs)
+        prev_r = reqs_paddings[r_idx - 1] if r_idx > 0 else 0
+        r_start = prev_r + 1
+        r_end = min(num_reqs, max_seqs, num_tokens)
+        chosen: tuple[int, int] | None = None
+        for R in range(r_start, r_end + 1):
+            lo = max(R, prev_t + 1)
+            hi = min(num_tokens, R * (1 + K))
+            if lo <= hi and hi > R:
+                chosen = (R, hi)
+                break
+        if chosen is None:
+            continue
+        R, target_len = chosen
+        extra = target_len - R
+        draft_lens = [min(K, max(0, extra - i * K)) for i in range(R)]
+        plans.append((num_tokens, num_reqs, draft_lens))
+    return plans
 
 
 def spec_warmup_bucket_grid(runner: TPUModelRunner, mixed: bool) -> list[int]:
@@ -210,7 +277,7 @@ def spec_warmup_bucket_grid(runner: TPUModelRunner, mixed: bool) -> list[int]:
     assert runner.speculative_config is not None
     K = runner.speculative_config.num_speculative_tokens
     drafter = runner.drafter
-    block = int(getattr(drafter, "block_size", K + 1))
+    block = int(drafter.block_size) if isinstance(drafter, DFlashProposer) else 1
     # A step holds at most max_num_seqs requests, and the input batch may
     # hold no more. runner.max_num_reqs is raised to MIN_NUM_SEQS for request
     # padding, so it caps the pad, as in serving, but not the count.
@@ -256,7 +323,7 @@ def init_adaptive_verification(runner: TPUModelRunner) -> None:
     warm the trimmed verify steps it can schedule."""
     manager = runner._adaptive_verification
     assert manager is not None
-    warmup_plan, max_num_reqs = runner._adaptive_verification_warmup_plan()
+    warmup_plan, max_num_reqs = adaptive_verification_warmup_plan(runner)
     manager.max_num_reqs = max_num_reqs
     manager.cost_table = profile_adaptive_verification_costs(runner, max_num_reqs)
     warmup_adaptive_verification(runner, warmup_plan)
@@ -267,7 +334,7 @@ def profile_adaptive_verification_costs(
     runner: TPUModelRunner, max_num_reqs: int
 ) -> StepCostTable:
     """Time the decode-shaped verify steps of
-    `_adaptive_verification_profile_plan` and the draft forward at every
+    `adaptive_verification_profile_plan` and the draft forward at every
     draft bucket.
 
     Every TP rank must choose the same budget, so the ranks agree on the
@@ -287,7 +354,7 @@ def profile_adaptive_verification_costs(
     # model length leaves room for a full window.
     context_len = vllm_envs.VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN
     prefix = max(0, min(context_len, runner.max_model_len - (1 + K)))
-    plan = runner._adaptive_verification_profile_plan(max_num_reqs)
+    plan = adaptive_verification_profile_plan(runner, max_num_reqs)
     draft_buckets = drafter.draft_forward_buckets()
     timings: list[float] = []
     with runner._precompile_timed("adaptive verification cost profile"):
@@ -432,7 +499,7 @@ def adaptive_verification_warmup_plan(
 def warmup_adaptive_verification(
     runner: TPUModelRunner, plan: list[tuple[int, int]]
 ) -> None:
-    """Run `_adaptive_verification_warmup_plan`'s pairs through the real
+    """Run `adaptive_verification_warmup_plan`'s pairs through the real
     spec-decode path, the manager forced to each pair's budget."""
     # Avoids a top-level import cycle with tpu_runner.py.
     from vllm_torchtpu.runner import tpu_runner
@@ -456,7 +523,7 @@ def warmup_adaptive_verification(
             manager.forced_budget = budget
             try:
                 for sampling in spec_warmup_sampling(runner):
-                    runner._warmup_spec_batch(R, P, short=True, **sampling)
+                    warmup_spec_batch(runner, R, P, short=True, **sampling)
             finally:
                 manager.forced_budget = None
     logger.info(
@@ -473,6 +540,7 @@ def warmup_spec_batch(
     *,
     short: bool = False,
     mixed: bool = False,
+    draft_lens: Sequence[int] | None = None,
     top_k: int = 0,
 ) -> None:
     """Warm an nr=R decode batch: prefill R synthetic requests then decode
@@ -491,14 +559,14 @@ def warmup_spec_batch(
     assert runner.speculative_config is not None
     assert runner.kv_cache_config is not None
     K = runner.speculative_config.num_speculative_tokens
-    # The most requests one step may hold (see _spec_warmup_bucket_grid).
+    # The most requests one step may hold (see spec_warmup_bucket_grid).
     max_seqs = int(runner.scheduler_config.max_num_seqs)
     room = runner.max_model_len - P
     n_decode = min(3 if short else max(5, K + 2), max(0, room // (1 + K) - 1))
     max_pos = min(runner.max_model_len, P + n_decode * (1 + K))
     # Per-group block counts in the group's own block-table units (see
-    # _warmup_one_spec_request); a request's groups take back-to-back
-    # ranges (_spec_warmup_block_ids), so ids stay disjoint across groups
+    # warmup_one_spec_request); a request's groups take back-to-back
+    # ranges (spec_warmup_block_ids), so ids stay disjoint across groups
     # and requests.
     group_nblks = [
         group_max_num_blocks_per_req(group, runner.vllm_config, max_pos)
@@ -568,9 +636,18 @@ def warmup_spec_batch(
             )
             so = SchedulerOutput.make_empty()
             so.scheduled_cached_reqs = creq
-            so.num_scheduled_tokens = {rid: 1 + K for rid in rids}
-            so.total_num_scheduled_tokens = R * (1 + K)
-            so.scheduled_spec_decode_tokens = {rid: [0] * K for rid in rids}
+            if draft_lens is None:
+                so.num_scheduled_tokens = {rid: 1 + K for rid in rids}
+                so.total_num_scheduled_tokens = R * (1 + K)
+                so.scheduled_spec_decode_tokens = {rid: [0] * K for rid in rids}
+            else:
+                so.num_scheduled_tokens = {
+                    rid: 1 + d for rid, d in zip(rids, draft_lens)
+                }
+                so.total_num_scheduled_tokens = sum(1 + d for d in draft_lens)
+                so.scheduled_spec_decode_tokens = {
+                    rid: [0] * d for rid, d in zip(rids, draft_lens) if d > 0
+                }
             assert runner.execute_model(so) is None
             runner.sample_tokens(None)
             runner.take_draft_token_ids()
@@ -684,7 +761,7 @@ def warmup_one_spec_request(
     room = runner.max_model_len - P
     n_dec = min(max(5, K + 2), max(0, room // (1 + K) - 1))
     decode_ncts = [P + t for t in range(n_dec)]
-    # Reuse low physical block ids, as in _warmup_spec_batch and vLLM's
+    # Reuse low physical block ids, as in warmup_spec_batch and vLLM's
     # LIFO reuse of freed blocks, rather than exercising the SC2-sensitive end
     # of the pool. Warmup runs before serving and tears down each request;
     # real requests overwrite their valid KV positions on first prefill.

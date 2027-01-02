@@ -233,7 +233,7 @@ class SpeculativeDecodingManager:
             )
             discard = discard_sampled_tokens_req_indices or []
             if isinstance(drafter, DFlashProposer):
-                # Bucketed drafters take one seed tensor per chunk.
+                # DFlash is always bucketed and takes one seed tensor per chunk.
                 assert device_seed is None or isinstance(device_seed, list)
                 result = drafter.propose(
                     sampled,
@@ -245,7 +245,10 @@ class SpeculativeDecodingManager:
                     device_seed=device_seed,
                 )
             else:
-                assert device_seed is None or isinstance(device_seed, torch.Tensor)
+                if drafter.bucketed_drafts:
+                    assert device_seed is None or isinstance(device_seed, list)
+                else:
+                    assert device_seed is None or isinstance(device_seed, torch.Tensor)
                 result = drafter.propose(
                     sampled,
                     discard,
