@@ -35,14 +35,17 @@ NEG = -3.0e38  # below any real softmax score (>=0); avoids inf
 
 def _select_kernel(x_ref, w_ref, i_ref, *, topk, n, v_ref=None):
     """One block of rows: take the top `topk` by repeated max-and-mask."""
-    # NaN is flushed to the sentinel so every row has a maximum some
-    # column equals; an all-NaN row selects expert 0 with weight NEG.
+    # NaN is flushed to the sentinel so every row has a maximum some column
+    # equals. Track `available` separately from the score value so already-
+    # picked experts can never collide with masked `-inf` or sentinel experts.
     x = jnp.where(jnp.isnan(x_ref[...]), NEG, x_ref[...])  # [R, n] f32
     v = None if v_ref is None else v_ref[...]
     iota = jax.lax.broadcasted_iota(jnp.int32, x.shape, 1)
+    available = jnp.ones(x.shape, dtype=jnp.bool_)
     for j in range(topk):
-        m = jnp.max(x, axis=1, keepdims=True)  # [R,1] rowmax
-        ismax = x == m
+        masked_x = jnp.where(available, x, -jnp.inf)
+        m = jnp.max(masked_x, axis=1, keepdims=True)  # [R,1] rowmax
+        ismax = (masked_x == m) & available
         # Lowest matching column; non-matching columns fill with the last
         # expert so every index returned is a real expert.
         idx = jnp.min(jnp.where(ismax, iota, n - 1), axis=1)
@@ -53,7 +56,7 @@ def _select_kernel(x_ref, w_ref, i_ref, *, topk, n, v_ref=None):
             m[:, 0] if v is None else jnp.sum(jnp.where(picked, v, 0.0), axis=1)
         )
         i_ref[:, j] = idx.astype(jnp.int32)
-        x = jnp.where(picked, NEG, x)
+        available = available & ~picked
 
 
 def _select_kernel_split(x_ref, v_ref, w_ref, i_ref, *, topk, n):

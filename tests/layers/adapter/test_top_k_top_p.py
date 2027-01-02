@@ -439,3 +439,12 @@ def test_candidate_blocks_with_masked_logits_compiled(dtype):
     )
     result = compiled(logits.to("tpu"), top_k.to("tpu"), top_p.to("tpu")).cpu()
     torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+
+def test_topp_mask_p_zero_keeps_argmax_instead_of_uniform_collapse():
+    logits = torch.tensor([[10.0, 1.0, 0.0, -5.0, -10.0]], dtype=torch.float32)
+    out = sampling.topp_mask(logits, torch.tensor([[0.0]], dtype=torch.float32))
+    assert float(out[0, 0]) == 10.0
+    assert (out[0, 1:] == sampling.MASKED_LOGIT_VALUE).all()
+    probs = torch.softmax(out, dim=-1)
+    assert float(probs[0, 0]) == pytest.approx(1.0, abs=1e-5)

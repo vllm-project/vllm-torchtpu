@@ -83,15 +83,15 @@ def static_per_tensor_quantize_tensor(
     scale: float,
 ) -> torch.Tensor:
     """Quantize tensor with a fixed scalar scale and clamp to dtype range."""
-    if scale == 0.0:
-        raise ValueError("Quantization scale must be non-zero.")
+    if scale <= 0.0:
+        raise ValueError(f"Quantization scale must be positive, got {scale}.")
+    scaled = tensor.to(torch.float32) / scale
     if is_floating_dtype(quant_dtype):
         dtype_info = torch.finfo(quant_dtype)
     else:
         dtype_info = torch.iinfo(quant_dtype)
-    quantized = torch.clamp(
-        tensor.to(torch.float32) / scale, dtype_info.min, dtype_info.max
-    )
+        scaled = torch.round(scaled)
+    quantized = torch.clamp(scaled, dtype_info.min, dtype_info.max)
     return quantized.to(quant_dtype)
 
 

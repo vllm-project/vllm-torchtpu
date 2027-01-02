@@ -233,7 +233,10 @@ def topp_mask(
     replace_tensor = torch.full(
         (), replace_val, dtype=logits.dtype, device=logits.device
     )
-    return torch.where(probs >= threshold, logits, replace_tensor)
+    # Always keep the argmax token(s) so p=0.0 never masks 100% of the vocab
+    # to replace_val (which would collapse softmax to uniform).
+    keep = (probs >= threshold) | (probs >= probs.amax(dim=-1, keepdim=True))
+    return torch.where(keep, logits, replace_tensor)
 
 
 def apply_top_k_top_p(
