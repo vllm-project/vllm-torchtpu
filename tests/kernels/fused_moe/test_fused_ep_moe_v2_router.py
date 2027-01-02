@@ -82,7 +82,8 @@ def _scores(rows, seed, scale=1.0):
 
 
 @pytest.mark.parametrize(
-    "rows,block_rows", [(8, 8), (256, 256), (512, 256), (1024, 256)]
+    "rows,block_rows",
+    [(8, 8), (256, 256), (512, 256), (512, 512), (1024, 256), (1024, 512)],
 )
 def test_one_table_mode_is_unchanged(rows, block_rows):
     """The default path still returns the selected scores as the weights.
@@ -99,7 +100,8 @@ def test_one_table_mode_is_unchanged(rows, block_rows):
 
 
 @pytest.mark.parametrize(
-    "rows,block_rows", [(8, 8), (256, 256), (512, 256), (1024, 256)]
+    "rows,block_rows",
+    [(8, 8), (256, 256), (512, 256), (512, 512), (1024, 256), (1024, 512)],
 )
 def test_weights_come_from_the_second_table(rows, block_rows):
     """Indices from `scores`, weights from `weight_scores`, exactly."""
