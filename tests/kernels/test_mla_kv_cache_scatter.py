@@ -384,7 +384,39 @@ class SparseMLAScatterTest(parameterized.TestCase):
         Each rank writes only the rows it owns; the rest, and the padded tail,
         become `SKIP_ROW` and must not reach any rank's shard.
         """
-        inp = self._generate_inputs(8, 16, 512, 64)
+        self._check_dcp_update(
+            self._generate_inputs(8, 16, 512, 64), dcp_size, interleave_size, layout
+        )
+
+    @parameterized.named_parameters(
+        # 8192 rows takes the two-level search; the 24-row padded tail makes
+        # the second a non-multiple of its block and takes the flat one.
+        dict(testcase_name="d8_i16", dcp_size=8, interleave_size=16, num_pad=0),
+        dict(testcase_name="d16_i4_padded", dcp_size=16, interleave_size=4, num_pad=24),
+    )
+    def test_dcp_update_of_a_compacted_step_matches_the_jnp_writer(
+        self, dcp_size, interleave_size, num_pad
+    ):
+        """A step large enough to compact still writes what its jnp twin does.
+
+        From `_DCP_COMPACT_MIN_TOKENS` rows the SPARSECORE writer scatters only
+        the rows a rank owns; the jnp twin never compacts.
+        """
+        inp = self._generate_inputs(2, 4096, 8192, 64)
+        num_rows = inp["num_tokens"] + num_pad
+        self.assertGreaterEqual(num_rows, kv_cache_utils._DCP_COMPACT_MIN_TOKENS)
+        self.assertLess(
+            kv_cache_utils._dcp_owned_rows_bound(
+                num_rows, num_seqs=2, dcp_size=dcp_size, interleave_size=interleave_size
+            ),
+            num_rows,
+        )
+        self._check_dcp_update(
+            inp, dcp_size, interleave_size, KVCacheLayout.SPARSECORE, num_pad=num_pad
+        )
+
+    def _check_dcp_update(self, inp, dcp_size, interleave_size, layout, num_pad=24):
+        """Every rank's DCP write equals the jnp writer's, and they partition."""
         specs = {
             "nope_spec": SparseMLAKVCacheSpec.create(
                 KVCacheType.NOPE,
@@ -403,7 +435,6 @@ class SparseMLAScatterTest(parameterized.TestCase):
                 KV_PACKING,
             ),
         }
-        num_pad = 24
 
         def _pad(values):
             # On the uint8 view: a float8 concatenate canonicalizes NaN bytes.
