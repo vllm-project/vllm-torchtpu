@@ -140,6 +140,27 @@ def _empty_shared_mamba_ops():
 
 
 @pytest.fixture(autouse=True)
+def _init_jax_compilation_cache():
+    """Materialize JAX's persistent compilation cache before `JaxTestCase`
+    snapshots `compilation_cache._cache`.
+
+    When `JAX_COMPILATION_CACHE_DIR` is set, JAX lazily creates `_cache` on the
+    first `jax.jit` compile (and `is_initialized()` only checks whether caching
+    is enabled, not whether `_cache` is populated); if that lazy init happens
+    inside a `JaxTestCase`, its `assert_global_configs_unchanged` check fails
+    because `_cache` transitioned from `None` to an `LRUCache`. Looked up via
+    `sys.modules` so tests that never import JAX (or spawn TPU worker
+    subprocesses first) do not pay for or lock PJRT.
+    """
+    cc = sys.modules.get("jax._src.compilation_cache")
+    if cc is None or cc._cache is not None:
+        return
+    if not cc.config.compilation_cache_dir.value:
+        return
+    cc._initialize_cache()
+
+
+@pytest.fixture(autouse=True)
 def _reset_ep_device_placement():
     """Any compile hash marks the EP placement key as read for the rest of the
     process, and `ep_device_ids` then raises on a placement it has not seen.
