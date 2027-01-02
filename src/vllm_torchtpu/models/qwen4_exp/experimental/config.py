@@ -30,7 +30,7 @@ from vllm.v1.kv_cache_interface import KVCacheSpec
 from vllm_torchtpu.gdn_pool_layout import unified_kv_layout_enabled_for_architecture
 from vllm_torchtpu.worker import cpu_pinning
 
-from . import plan
+from . import ARCHITECTURES, plan
 from .ple_host import host_available_memory
 
 # Not set by any served agentx config: the reference default.
@@ -41,8 +41,11 @@ logger = init_logger(__name__)
 
 
 def use_unified_pool() -> bool:
-    """Use the shared architecture policy, including an explicit global override."""
-    return unified_kv_layout_enabled_for_architecture("Qwen4ExpForCausalLM")
+    """Use the shared architecture policy, including an explicit global override.
+
+    Asks about the tier's own architecture, the name the runner, the platform
+    and block size read the KV layout by."""
+    return unified_kv_layout_enabled_for_architecture(ARCHITECTURES[0])
 
 
 def num_speculative_tokens(cfg) -> int:

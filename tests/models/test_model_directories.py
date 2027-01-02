@@ -100,11 +100,17 @@ if shared_features is not None:
         os.environ = environ
     assert asked == {{}}, f"shared_features() asks {{asked!r}} for an unrelated model"
 # An import inside register() or shared_features() still runs in every
-# process, so neither may pull in the package's experimental code.
-experimental = f"{{package.__name__}}.experimental"
-loaded = [
-    m for m in sys.modules if m == experimental or m.startswith(experimental + ".")
-]
+# process, so neither may pull in the package's experimental code. A tier
+# listed as a directory of its own (`<model>.experimental`) is that code, so
+# none of its submodules may load.
+if package.__name__.rsplit(".", 1)[-1] == "experimental":
+    experimental = package.__name__
+    loaded = [m for m in sys.modules if m.startswith(experimental + ".")]
+else:
+    experimental = f"{{package.__name__}}.experimental"
+    loaded = [
+        m for m in sys.modules if m == experimental or m.startswith(experimental + ".")
+    ]
 assert not loaded, (
     f"register() or shared_features() imported experimental code: {{loaded}}"
 )
@@ -282,6 +288,23 @@ def test_import_free_check_fails_when_register_imports_experimental(
     res = _check_import_free("_test_exp", str(tmp_path))
     assert res.returncode != 0, res.stdout
     assert "imported experimental code" in res.stderr, res.stderr[-3000:]
+
+
+def test_import_free_check_fails_when_a_tier_imports_its_own_code(
+    tmp_path,
+) -> None:
+    # A tier listed as `<model>.experimental`: its submodules are the
+    # experimental code.
+    tier = tmp_path / "_test_tier" / "experimental"
+    tier.mkdir(parents=True)
+    (tmp_path / "_test_tier" / "__init__.py").write_text("")
+    (tier / "plan.py").write_text("X = 1\n")
+    (tier / "__init__.py").write_text("def register():\n    from . import plan\n")
+
+    res = _check_import_free("_test_tier.experimental", str(tmp_path))
+    assert res.returncode != 0, res.stdout
+    assert "imported experimental code" in res.stderr, res.stderr[-3000:]
+    assert "_test_tier.experimental.plan" in res.stderr, res.stderr[-3000:]
 
 
 _SHARED_FEATURES = (

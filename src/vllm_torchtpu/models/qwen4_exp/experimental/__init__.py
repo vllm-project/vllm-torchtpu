@@ -12,10 +12,138 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # pyrefly: ignore-errors
-"""Experimental-tier Qwen3.8-Flash-Next model-owned kernels and ops.
+"""Experimental-tier Qwen3.8-Flash-Next: a model directory of its own.
 
-Model-owned kernels, ops and layers for the Qwen4Exp architectures. The
-tier's `register()` and `shared_features()` (the model directory entry
-points) come with its registration; the runner registers the rest
-(`hooks.register_runtime`).
+The tier only adds registry entries under its own names; it never replaces
+core's. A config selects it with
+``--hf-overrides '{"architectures": ["Qwen4ExpExperimentalForCausalLM"]}'``
+and a model plan (``--additional-config '{"model_plan": {...}}'``, see `plan`).
+
+`register()` and `shared_features()` import nothing from the tier: models are
+named by "module:Class" path and the hooks import the tier on first use.
 """
+
+from vllm_torchtpu.models.qwen4_exp import QWEN4_MOE_ARCHITECTURES
+
+# Core's architectures (`models/vllm.register_models()`), whose checkpoints
+# the tier serves under its own name.
+CORE_ARCHITECTURES = (
+    "Qwen4ExpForCausalLM",
+    "Qwen4ExpForConditionalGeneration",
+    *QWEN4_MOE_ARCHITECTURES,
+)
+ARCHITECTURES = ("Qwen4ExpExperimentalForCausalLM",)
+
+_PACKAGE = "vllm_torchtpu.models.qwen4_exp.experimental"
+_MODEL = f"{_PACKAGE}.model:Qwen4ExpForCausalLM"
+# `plan.PLAN_KEY`, named here so that register() imports nothing.
+_PLAN_KEY = "model_plan"
+_SELECT = (
+    f'--hf-overrides \'{{"architectures": ["{ARCHITECTURES[0]}"]}}\' '
+    f'--additional-config \'{{"{_PLAN_KEY}": {{"profile": "<name>"}}}}\''
+)
+
+
+def _has_plan(vllm_config) -> bool:
+    additional = vllm_config.additional_config
+    return isinstance(additional, dict) and additional.get(_PLAN_KEY) is not None
+
+
+def serves(vllm_config) -> bool:
+    """The tier's architecture with a model plan. False for a VllmConfig with
+    no model (`patch_registry` platform activation can pass one)."""
+    model_config = vllm_config.model_config
+    return (
+        model_config is not None
+        and model_config.architecture in ARCHITECTURES
+        and _has_plan(vllm_config)
+    )
+
+
+def _verify_and_update_config(vllm_config) -> None:
+    if not serves(vllm_config):
+        raise ValueError(
+            f"{ARCHITECTURES[0]} needs a model plan: {_SELECT}. Drop the "
+            "architecture override to serve core qwen4_exp."
+        )
+    if vllm_config.speculative_config is not None:
+        # The tier's MTP draft reads the target's hc_count * H wide hidden
+        # state, which the shared Eagle3Proposer does not hand it.
+        raise NotImplementedError(
+            "Qwen4Exp with a model plan does not support speculative decoding "
+            "yet: its MTP draft needs this model directory's draft proposer. "
+            "Drop the speculative config or the model plan."
+        )
+    from vllm_torchtpu.models.qwen4_exp.experimental.config import (
+        TPUQwen4ExpConfig,
+    )
+
+    TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
+
+
+def _make_adapter(runner):
+    from vllm_torchtpu.models.qwen4_exp.experimental.hooks import make_adapter
+
+    return make_adapter(runner)
+
+
+def _setup_runner(vllm_config) -> None:
+    from vllm_torchtpu.models.qwen4_exp.experimental.hooks import setup_runner
+
+    setup_runner(vllm_config)
+
+
+def register() -> None:
+    """Add the tier's architecture, config hook and model adapter; core's
+    entries stay as they are."""
+    from vllm.model_executor.models import ModelRegistry
+    from vllm.model_executor.models.config import (
+        MODELS_CONFIG_MAP,
+        VerifyAndUpdateConfig,
+    )
+
+    from vllm_torchtpu import patch_registry
+    from vllm_torchtpu.runner.model_adapters import register_model_adapter
+
+    class TPUQwen4ExpExperimentalConfigHook(VerifyAndUpdateConfig):
+        @staticmethod
+        def verify_and_update_config(vllm_config) -> None:
+            _verify_and_update_config(vllm_config)
+
+    for arch in ARCHITECTURES:
+        ModelRegistry.register_model(arch, _MODEL)
+        MODELS_CONFIG_MAP[arch] = TPUQwen4ExpExperimentalConfigHook
+    register_model_adapter(ARCHITECTURES, _make_adapter, setup=_setup_runner)
+    # Wraps six BlockTable mutators to count changes, only for a config the
+    # tier serves.
+    # TODO(https://github.com/vllm-project/vllm-torchtpu/issues/5150): remove
+    # once the in-tree BlockTable (runner/vllm_v1/worker/block_table.py) keeps
+    # a per-table version.
+    patch_registry.register_patch(
+        patch_registry.Patch(
+            f"{_PACKAGE}.patch:maybe_patch_block_table_version",
+            ("platform_activation", "model_load"),
+            vllm_config=True,
+        )
+    )
+
+
+def shared_features(vllm_config) -> dict:
+    """The default-off shared features (`vllm_torchtpu.model_features`) the
+    plan's profile turns on, for a config the tier serves.
+
+    `model_features.configure` calls it for every served config, so it also
+    rejects a model plan on core's architecture, which core would ignore."""
+    arch = vllm_config.model_config.architecture
+    if arch in CORE_ARCHITECTURES and _has_plan(vllm_config):
+        raise ValueError(
+            f"{arch} ignores {_PLAN_KEY}: core qwen4_exp serves it. Select the "
+            f"experimental tier with {_SELECT}."
+        )
+    if not serves(vllm_config):
+        return {}
+    from vllm_torchtpu.models.qwen4_exp.experimental.plan import (
+        shared_features as plan_shared_features,
+    )
+
+    return plan_shared_features(vllm_config)
