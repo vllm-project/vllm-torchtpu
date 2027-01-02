@@ -39,7 +39,10 @@ from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.experimental import moe_tp_decode as kernel
 from vllm_torchtpu.kernels.experimental.moe_tp_decode import all_reduce
-from vllm_torchtpu.kernels.experimental.moe_tp_decode.kernel import _quantize_blocks
+from vllm_torchtpu.kernels.experimental.moe_tp_decode.kernel import (
+    _quantize_blocks,
+    _route,
+)
 from vllm_torchtpu.kernels.quantized_matmul.util import xla_quantized_matmul
 
 F8, BF16, F32 = jnp.float8_e4m3fn, jnp.bfloat16, jnp.float32
@@ -211,6 +214,32 @@ def test_routed_x_scales_per_512_column_block_as_gmm_v2():
     assert np.array_equal(scales_out[:, :, 0].T != scales[:, :, 0].T, changed)
     q_changed = (q_out != q).reshape(rows, h // Q_BLOCK, Q_BLOCK).any(axis=2)
     assert np.array_equal(q_changed, changed)
+
+
+@pytest.mark.parametrize("dtype", [BF16, F32], ids=["bf16", "f32"])
+def test_route_rounds_the_weights_only_when_they_are_bf16(dtype):
+    """The routing weights are the picked unbiased scores over their sum,
+    rounded through bf16 for bf16 top-k weights and kept for float32; rows at
+    or past n_valid get none."""
+    rng = np.random.default_rng(11)
+    rows, experts, topk, n_valid = 16, 256, 8, 12
+    scores = jax.nn.sigmoid(jnp.asarray(rng.standard_normal((rows, experts)), F32))
+    bias = jnp.asarray(rng.standard_normal(experts) * 0.1, F32)
+    got = np.asarray(_route(scores, bias, n_valid, topk=topk, topk_weights_dtype=dtype))
+    s = np.asarray(scores)
+    ids = np.argsort(-(s + np.asarray(bias)), axis=1, kind="stable")[:, :topk]
+    picked = np.take_along_axis(s, ids, axis=1)
+    want = np.zeros_like(s)
+    np.put_along_axis(want, ids, picked / picked.sum(axis=1, keepdims=True), axis=1)
+    want[n_valid:] = 0
+    assert np.array_equal(got != 0, want != 0)
+    in_bf16 = np.asarray(jnp.asarray(got).astype(BF16).astype(F32))
+    if dtype == BF16:
+        assert np.array_equal(got, in_bf16)
+        np.testing.assert_allclose(got, want, rtol=2**-8, atol=0)
+    else:
+        assert not np.array_equal(got, in_bf16)
+        np.testing.assert_allclose(got, want, rtol=1e-6, atol=0)
 
 
 def _run_worker(part):

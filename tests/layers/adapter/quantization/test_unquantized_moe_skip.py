@@ -366,7 +366,9 @@ def test_process_weights_after_loading_prebuilds_expected_kernels(
         moe_config=_moe_cfg(use_ep=use_ep),
     )
     method.process_weights_after_loading(layer)
-    assert cache.lookups == expected_keys
+    # Main's nine entries; the few-token row cap and the entries after it have
+    # their own tests.
+    assert [key[:9] for key in cache.lookups] == expected_keys
 
 
 def _top_logits(hidden_states, gating_output, topk, renormalize):

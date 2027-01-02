@@ -544,9 +544,10 @@ def compute_tpu_compilation_hash(
     """Hash TPU-specific factors used by both AOT and piecewise caches."""
     global _COMPILE_HASH_COMPUTED
     _COMPILE_HASH_COMPUTED = True
-    # Deferred: tpu_info imports Pallas and the quantize helpers import JAX,
-    # which this module otherwise avoids.
+    # Deferred: tpu_info imports Pallas, and the quantize helpers and the
+    # grouped MoE import JAX, which this module otherwise avoids.
     from vllm_torchtpu.kernels.quantized_matmul import util as quantized_matmul_util
+    from vllm_torchtpu.layers.core import fused_moe_gmm
     from vllm_torchtpu.tpu_info import get_libtpu_cache_key
 
     cache_config = vllm_config.cache_config
@@ -609,6 +610,13 @@ def compute_tpu_compilation_hash(
     # that leaves it off keeps the key it has without the flag.
     if quantized_matmul_util.RECIPROCAL_SCALE:
         factors["quantize_reciprocal_scale"] = True
+    # The few-token MoE kernel's row cap: a model rule arms it at weight load,
+    # outside the config, and the fused MoE op is built with it, so a program
+    # traced under one cap must not be found under another's key. Like the
+    # flag above, it enters the key only when armed.
+    lowtok_max_tokens = fused_moe_gmm.armed_lowtok_max_tokens()
+    if lowtok_max_tokens:
+        factors["moe_lowtok_max_tokens"] = lowtok_max_tokens
     # Counting routes adds buffers and ops to the forward; the directory does
     # not. Without counting the key is unchanged.
     if moe_routing_counts_dir(vllm_config):
