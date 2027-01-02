@@ -227,14 +227,10 @@ def test_group_page_sizes_and_raiden_helpers(monkeypatch):
 
 
 def test_runner_slot_mamba_layer_config():
-    assert (
-        kcc.get_manager_cls(
-            kcc.make_full_attention_entry(
-                block_size=16, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
-            )
-        )
-        is _managers.FullAttentionManager
+    fa_entry = kcc.make_full_attention_entry(
+        block_size=16, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
     )
+    assert kcc.get_manager_cls(fa_entry) is _managers.FullAttentionManager
     mamba_spec = MambaSpec(
         shapes=((4, 16), (4, 16, 16)),
         dtypes=(torch.float32, torch.float32),
@@ -249,6 +245,9 @@ def test_runner_slot_mamba_layer_config():
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         model_config=SimpleNamespace(max_model_len=128),
     )
+    grp_fa = _make_kv_cache_group(["l0"], fa_entry)
+    assert kcc.group_max_num_blocks_per_req(fa_entry, dummy_vcfg) == 8
+    assert kcc.group_max_num_blocks_per_req(grp_fa, dummy_vcfg) == 8
     rs_entry = maybe_runner_slot_mamba_spec(entry, dummy_vcfg, runner_owns_slots=True)
     assert kcc.get_manager_cls(rs_entry) is RunnerSlotMambaManager
     grp_rs = _make_kv_cache_group(["g0"], rs_entry)

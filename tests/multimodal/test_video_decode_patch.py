@@ -49,6 +49,9 @@ PINNED_SOURCE_HASHES = {
     "_read_frames_no_recovery": (
         "43166692aa75a2c3441a5747f569a531bde17eb04854a69e0a0a5982df5bb974"
     ),
+    "charge_sampled_frames": (
+        "87018afa13a6d916ddea6cdce4c2b4970d56d20257343c02a4d486fe15da8080"
+    ),
 }
 
 
@@ -62,6 +65,7 @@ PINNED_SOURCE_HASHES = {
             "_read_frames_no_recovery",
             video_decode_patch.UPSTREAM_READ_FRAMES_NO_RECOVERY,
         ),
+        ("charge_sampled_frames", video_decode_patch.UPSTREAM_CHARGE_SAMPLED_FRAMES),
     ],
 )
 def test_upstream_sources_unchanged(name, fn):

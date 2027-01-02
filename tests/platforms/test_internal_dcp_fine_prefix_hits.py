@@ -432,22 +432,28 @@ def test_sequence_tail_skips_upstream_partial_hits(patched, monkeypatch):
     assert manager.block_pool.get_cached_block(a.block_hashes[2], [1]) is None
 
 
-def test_sequence_tail_with_lookahead_skips_uncomputed_boundary(patched, monkeypatch):
-    # With 1-token hash lookahead (MTP), a request finishing at 7B computed
-    # tokens with one newly sampled (uncomputed) token has 7 block hashes,
-    # including 7B, but the lookahead token past 7B was never computed.
-    # Sequence-tail registration must subtract lookahead and register 6B only.
+@pytest.mark.parametrize(("decode", "expect_seventh"), [(0, False), (1, True)])
+def test_sequence_tail_with_lookahead_skips_uncomputed_boundary(
+    patched, monkeypatch, decode, expect_seventh
+):
+    # With 1-token hash lookahead (MTP), block_hashes[6] depends on token 7B:
+    # - decode=0 (7B computed + 1 uncomputed sampled token): 7B is uncomputed,
+    #   so sequence-tail registration must subtract lookahead=1 and stop at 6B.
+    # - decode=1 (7B + 1 computed): token 7B is computed, so subtracting
+    #   lookahead=1 still registers 7B (block_hashes[6]).
     _flags(monkeypatch, fine=True, seq_tail=True)
     manager = _manager(4, lookahead=1, retention_interval=None)
     a = _request("a", list(range(7 * B)), lookahead=1)
-    _run(manager, a, decode=0)
-    assert a.num_computed_tokens == 7 * B
-    a.append_output_token_ids(10_000)
+    _run(manager, a, decode=decode)
+    assert a.num_computed_tokens == 7 * B + decode
+    if decode == 0:
+        a.append_output_token_ids(10_000)
     assert len(a.block_hashes) == 7
     manager.free(a)
     manager.new_step_starts()
     assert manager.block_pool.get_cached_block(a.block_hashes[5], [1]) is not None
-    assert manager.block_pool.get_cached_block(a.block_hashes[6], [1]) is None
+    cached_seventh = manager.block_pool.get_cached_block(a.block_hashes[6], [1])
+    assert (cached_seventh is not None) is expect_seventh
 
 
 @pytest.mark.parametrize("allow", [True, False])

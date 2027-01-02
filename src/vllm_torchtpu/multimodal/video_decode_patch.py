@@ -57,6 +57,7 @@ UPSTREAM_GET_VIDEO_METADATA = opencv.OpenCVVideoBackendMixin.get_video_metadata
 UPSTREAM_READ_FRAMES_NO_RECOVERY = (
     opencv.OpenCVVideoBackendMixin._read_frames_no_recovery
 )
+UPSTREAM_CHARGE_SAMPLED_FRAMES = charge_sampled_frames
 
 
 class _TimedCapture:
