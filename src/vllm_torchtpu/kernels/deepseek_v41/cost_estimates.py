@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Cost estimates for latency-bound DeepSeek-V4.1 decode kernels.
+"""Cost estimates for latency-bound decode kernels, first DeepSeek-V4.1's.
+
+The fused-MoE v2 decode combine declares its time here too.
 
 XLA's memory-space assignment hides HBM -> VMEM weight prefetches behind the
 ops it expects to run longest, and it reads a Pallas call's length from the

@@ -42,6 +42,10 @@ from vllm_torchtpu.kernels.fused_moe.v2.plan_kernel import (
 
 # Tokens one output relayout covers: the sublane count of a bf16 tile.
 GROUP = 16
+# Measured call time (us) on v7 at DeepSeek-V4.1's hidden 5120 and top-6: a
+# fixed part and one per gathered row (2.3 us at 16 tokens, 2.8 at 32).
+_US_FIXED = 1.7
+_US_PER_PAIR = 0.035 / 6
 
 
 def decode_combine_fits(t_local):
@@ -147,9 +151,9 @@ def _build(
             grid=(),
         ),
         out_shape=jax.ShapeDtypeStruct((t_local, hidden), out_dtype),
-        # v7: 2.3 us at 16 tokens, 2.8 at 32, bound by its row-DMA issue with
-        # HBM left idle, so the next layer's weight prefetches can start here.
-        cost_estimate=latency_cost_estimate(1.7 + 0.035 * t_local),
+        # Bound by its row-DMA issue with HBM left idle, so the next layer's
+        # weight prefetches can start here (see cost_estimates).
+        cost_estimate=latency_cost_estimate(_US_FIXED + _US_PER_PAIR * pairs),
         compiler_params=pltpu.CompilerParams(disable_bounds_checks=True),
         interpret=interpret,
         name=f"moe_v2_decode_combine_t{t_local}_k{topk}",
