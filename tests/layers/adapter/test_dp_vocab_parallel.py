@@ -34,10 +34,12 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 
 from vllm_torchtpu import _patch_vllm_vocab_parallel_embedding
+from vllm_torchtpu.additional_config_flags import DP_VOCAB_EMBED_ROWS_KEY
 from vllm_torchtpu.layers.adapter import dp_vocab_parallel
 
 VOCAB = 250  # pads to 256 = 8 shards of 32 at DP 4 x TP 2
 HIDDEN = 16
+EMBED_ROWS_ON = {DP_VOCAB_EMBED_ROWS_KEY: True}
 
 
 class _Exchange:
@@ -143,15 +145,15 @@ def _patched():
 
 
 def _build(cls, ranks, table):
-    """Stock layers built through the TPU vocab patch, one per rank, each handed
-    its rank's EP group."""
+    """Stock layers over the `table`'s rows, built through the TPU vocab patch,
+    one per rank, each handed its rank's EP group."""
     layers = []
     for r in ranks:
         with (
             patch.dict(os.environ, {"TPU_DP_VOCAB_PARALLEL": "1"}),
             patch.object(dp_vocab_parallel, "group_for_new_layer", return_value=r.ep),
         ):
-            layer = cls(VOCAB, HIDDEN, params_dtype=torch.float32)
+            layer = cls(table.shape[0], HIDDEN, params_dtype=torch.float32)
         assert getattr(layer, dp_vocab_parallel.DP_VOCAB_ATTR, False)
         layer.weight_loader(layer.weight, table)
         layers.append(layer)
@@ -233,6 +235,19 @@ def _over_tp():
     return VocabParallelEmbedding(
         VOCAB, HIDDEN, params_dtype=torch.float32, disable_tp=True
     )
+
+
+class _OtherEmbeddingMethod:
+    """A quantized table's method: not UnquantizedEmbeddingMethod, which the
+    owned-row lookup needs; looks up the stored rows as they are."""
+
+    def embedding(self, layer, ids):
+        return torch.nn.functional.embedding(ids, layer.weight)
+
+
+def _quantized(layer):
+    layer.quant_method = _OtherEmbeddingMethod()
+    return layer
 
 
 def _fp8_layout(head):
@@ -562,3 +577,317 @@ def test_shards_lm_head_only_without_speculative_decoding():
     be built."""
     assert dp_vocab_parallel.shards_lm_head(_config())
     assert not dp_vocab_parallel.shards_lm_head(_config(spec=_spec()))
+
+
+def test_embed_rows_op_gets_the_rank_local_operands(monkeypatch):
+    """With the owned-row op built, an unquantized embedding over the text
+    vocabulary hands it this engine's ids, this rank's table and its first row
+    as [1, 1, ...] operands; only such tables take it."""
+    (layer,) = _build(
+        VocabParallelEmbedding, _layout(4, 2)[3:4], torch.randn(VOCAB, HIDDEN)
+    )
+    calls = []
+
+    def rows(ids, dtype):
+        """Distinct per id and column, so a wrong reshape or row order shows."""
+        return ids[..., None].to(dtype) * HIDDEN + torch.arange(HIDDEN, dtype=dtype)
+
+    def op(ids, table, start):
+        calls.append((ids, table, start))
+        return rows(ids, table.dtype)
+
+    monkeypatch.setattr(dp_vocab_parallel, "_EMBED_ROWS", (op, VOCAB))
+    ids = torch.randint(0, VOCAB, (2, 3))
+    out = dp_vocab_parallel.embedding_forward(layer, ids)
+
+    assert torch.equal(out, rows(ids, torch.float32))
+    ((got_ids, table, start),) = calls
+    assert got_ids.dtype == torch.int32 and torch.equal(got_ids, ids.reshape(1, 1, 6))
+    assert table.shape == (1, 1, 32, HIDDEN)
+    assert torch.equal(table[0, 0], layer.weight)
+    assert start.dtype == torch.int32 and start.tolist() == [[[3 * 32]]]
+
+    reason = dp_vocab_parallel._embed_rows_skip_reason
+    assert reason(layer, VOCAB) is None
+    assert dp_vocab_parallel._takes_embed_rows(layer, VOCAB)
+    other_vocab = f"{VOCAB} rows, not the {VOCAB + 1}-row text vocabulary"
+    assert reason(layer, VOCAB + 1) == other_vocab
+    assert not dp_vocab_parallel._takes_embed_rows(layer, VOCAB + 1)
+    layer.num_added_embeddings = 1
+    assert reason(layer, VOCAB) == "1 added rows"
+    assert not dp_vocab_parallel._takes_embed_rows(layer, VOCAB)
+    layer.num_added_embeddings = 0
+    _quantized(layer)
+    assert reason(layer, VOCAB) == "quant_method _OtherEmbeddingMethod"
+    assert not dp_vocab_parallel._takes_embed_rows(layer, VOCAB)
+
+
+def test_embed_rows_op_gets_padded_starts_on_a_tail_shard(monkeypatch):
+    """200 rows pad to 256 (padding_size 64), 32 per rank at DP 4 x TP 2, so
+    rank 7 holds only padding rows and vLLM clamps its org_vocab_start_index
+    to 200. The op still gets rank * 32 as every rank's first row: it derives
+    the rank, and so the DP position and TP column whose rows the ragged
+    exchange sends and receives, as start // rows."""
+    vocab, dp, tp = 200, 4, 2
+    ranks = _layout(dp, tp)
+    layers = _build(VocabParallelEmbedding, ranks, torch.randn(vocab, HIDDEN))
+    rows = 256 // (dp * tp)
+    assert {layer.weight.shape[0] for layer in layers} == {rows}
+    assert int(layers[-1].org_vocab_start_index) == vocab
+    starts = []
+
+    def op(ids, table, start):
+        starts.append(int(start))
+        return table.new_zeros((*ids.shape, table.shape[-1]))
+
+    monkeypatch.setattr(dp_vocab_parallel, "_EMBED_ROWS", (op, vocab))
+    for layer in layers:
+        # The op serves no collective here, so the ranks run one at a time.
+        dp_vocab_parallel.embedding_forward(layer, torch.tensor([0, vocab - 1]))
+
+    assert starts == [r * rows for r in range(dp * tp)]
+
+
+@pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
+@pytest.mark.parametrize("table_kind", ["quantized", "added_vocab", "other_vocab"])
+def test_embedding_forward_keeps_the_lookup_for_tables_the_op_skips(
+    monkeypatch, table_kind, compiled
+):
+    """With the owned-row op built, a table it does not take skips the op and
+    gets the reduce-scatter lookup's rows, also in one graph under
+    torch.compile(fullgraph=True)."""
+    torch.manual_seed(0)
+    table = torch.randn(VOCAB, HIDDEN)
+    (rank,) = _layout(1, 1)
+    (layer,) = _build(VocabParallelEmbedding, [rank], table)
+    vocab = VOCAB
+    if table_kind == "quantized":
+        _quantized(layer)
+    elif table_kind == "added_vocab":
+        layer.num_added_embeddings = 1
+    else:
+        vocab = VOCAB + 1
+    calls = []
+
+    def op(ids, table, start):
+        calls.append(ids)
+        return table.new_zeros((*ids.shape, table.shape[-1]))
+
+    monkeypatch.setattr(dp_vocab_parallel, "_EMBED_ROWS", (op, vocab))
+    monkeypatch.setattr(dp_vocab_parallel, "_groups", lambda: (rank.dp, rank.tp))
+    forward = dp_vocab_parallel.embedding_forward
+    if compiled:
+        torch._dynamo.reset()
+        forward = torch.compile(forward, backend="eager", fullgraph=True)
+    ids = torch.randint(0, VOCAB, (2, 3))
+
+    out = forward(layer, ids)
+
+    assert calls == []
+    torch.testing.assert_close(out, table[ids], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "build, additional_config, orders, built",
+    [
+        pytest.param(
+            lambda: [_over_dp(VocabParallelEmbedding)],
+            EMBED_ROWS_ON,
+            (),
+            True,
+            id="built",
+        ),
+        pytest.param(
+            lambda: [_over_dp(VocabParallelEmbedding)],
+            {DP_VOCAB_EMBED_ROWS_KEY: False},
+            (),
+            False,
+            id="key_off",
+        ),
+        # TPU_DP_VOCAB_PARALLEL alone keeps its reduce-scatter lookup.
+        pytest.param(
+            lambda: [_over_dp(VocabParallelEmbedding)], {}, (), False, id="key_unset"
+        ),
+        pytest.param(
+            lambda: [_over_tp()], EMBED_ROWS_ON, (), False, id="no_layer_over_dp"
+        ),
+        pytest.param(
+            lambda: [_quantized(_over_dp(VocabParallelEmbedding))],
+            EMBED_ROWS_ON,
+            (),
+            False,
+            id="only_a_table_it_skips",
+        ),
+        pytest.param(
+            lambda: [
+                _quantized(_over_dp(VocabParallelEmbedding)),
+                _over_dp(VocabParallelEmbedding),
+            ],
+            EMBED_ROWS_ON,
+            (),
+            True,
+            id="one_table_it_takes",
+        ),
+        pytest.param(
+            lambda: [_over_dp(ParallelLMHead)],
+            EMBED_ROWS_ON,
+            (),
+            False,
+            id="lm_head_only",
+        ),
+        pytest.param(
+            lambda: [_over_dp(VocabParallelEmbedding)],
+            EMBED_ROWS_ON,
+            ((0, 1, 2, 3, 4, 5, 6, 7),),
+            False,
+            id="ep_mesh_in_device_id_order",
+        ),
+        pytest.param(
+            lambda: [_over_dp(VocabParallelEmbedding)],
+            EMBED_ROWS_ON,
+            ((0, 1, 4, 5, 6, 7, 2, 3),),
+            True,
+            id="ep_mesh_in_rank_order",
+        ),
+    ],
+)
+def test_prebuild_embed_rows(monkeypatch, build, additional_config, orders, built):
+    """The owned-row op is built, for buckets of up to `max_tokens`
+    ids, with the key on and an embedding over DP that it takes, unless an EP
+    mesh orders the devices other than by rank: every JAX op of one compiled
+    program shares one device order."""
+    from vllm.distributed import parallel_state
+
+    from vllm_torchtpu.distributed import ep_mesh, mesh_utils
+
+    model = torch.nn.ModuleList(build())
+    monkeypatch.setenv("TPU_DP_VOCAB_PARALLEL", "1")
+    config = SimpleNamespace(additional_config=additional_config)
+    monkeypatch.setattr(dp_vocab_parallel, "_EMBED_ROWS", None)
+    monkeypatch.setattr(
+        dp_vocab_parallel,
+        "_build_embed_rows_op",
+        lambda vocab_size, max_tokens: ("op", vocab_size, max_tokens),
+    )
+    # Rank r on device ids[r], as on a tpu7x host.
+    layout = SimpleNamespace(device_ids=(0, 1, 4, 5, 6, 7, 2, 3))
+    monkeypatch.setattr(parallel_state, "get_world_group", lambda: "world")
+    monkeypatch.setattr(mesh_utils, "get_cp_group_layout", lambda group: layout)
+    monkeypatch.setattr(ep_mesh, "ep_device_ids", lambda: layout.device_ids)
+    monkeypatch.setattr(ep_mesh, "_MESH_CACHE", {})
+    for i, order in enumerate(orders):
+        ep_mesh._MESH_CACHE[(f"ep{i}", order)] = object()
+    warnings = []
+    monkeypatch.setattr(
+        dp_vocab_parallel.logger,
+        "warning_once",
+        lambda msg, *args: warnings.append(msg % args),
+    )
+
+    dp_vocab_parallel.prebuild_embed_rows(model, max_tokens=128, vllm_config=config)
+
+    armed = dp_vocab_parallel._EMBED_ROWS
+    assert armed == ((("op", VOCAB, 128), VOCAB) if built else None)
+    # An EP mesh out of rank order: the warning names the switch that keeps
+    # EP meshes in rank order.
+    named = any("MOE_FUSED_EP_SORTED_GATHER=1" in w for w in warnings)
+    assert named is (bool(orders) and not built)
+    # A quantized table is skipped with a warning that says why.
+    skipped = [w for w in warnings if "skips an embedding" in w]
+    quantized = any(isinstance(m.quant_method, _OtherEmbeddingMethod) for m in model)
+    assert skipped == (
+        [
+            f"TPU_DP_VOCAB_PARALLEL: {DP_VOCAB_EMBED_ROWS_KEY} skips an embedding "
+            "with quant_method _OtherEmbeddingMethod; it reduce-scatters over DP."
+        ]
+        if quantized
+        else []
+    )
+
+
+@pytest.mark.parametrize("dp_vocab", [False, True])
+def test_prebuild_embed_rows_warns_with_nothing_over_dp(monkeypatch, dp_vocab):
+    """The key on with no embedding sharded over DP logs that it does nothing,
+    naming the key and TPU_DP_VOCAB_PARALLEL."""
+    model = torch.nn.ModuleList([_over_tp()])
+    monkeypatch.setenv("TPU_DP_VOCAB_PARALLEL", str(int(dp_vocab)))
+    monkeypatch.setattr(dp_vocab_parallel, "_EMBED_ROWS", None)
+    warnings = []
+    monkeypatch.setattr(
+        dp_vocab_parallel.logger,
+        "warning_once",
+        lambda msg, *args: warnings.append(msg % args),
+    )
+
+    dp_vocab_parallel.prebuild_embed_rows(
+        model,
+        max_tokens=128,
+        vllm_config=SimpleNamespace(additional_config=EMBED_ROWS_ON),
+    )
+
+    assert dp_vocab_parallel._EMBED_ROWS is None
+    assert len(warnings) == 1
+    assert DP_VOCAB_EMBED_ROWS_KEY in warnings[0]
+    assert f"TPU_DP_VOCAB_PARALLEL={int(dp_vocab)}" in warnings[0]
+
+
+@pytest.mark.parametrize("value", ["true", 1, None])
+def test_prebuild_embed_rows_refuses_a_non_bool_key(monkeypatch, value):
+    """A non-bool value of the key fails at load like at startup."""
+    config = SimpleNamespace(additional_config={DP_VOCAB_EMBED_ROWS_KEY: value})
+    monkeypatch.setattr(dp_vocab_parallel, "_EMBED_ROWS", None)
+
+    with pytest.raises(ValueError, match=DP_VOCAB_EMBED_ROWS_KEY):
+        dp_vocab_parallel.prebuild_embed_rows(
+            torch.nn.ModuleList([_over_dp(VocabParallelEmbedding)]),
+            max_tokens=128,
+            vllm_config=config,
+        )
+
+
+def test_embed_rows_ops_of_two_configs_keep_their_own_bodies(monkeypatch):
+    """Each (vocab_size, max_tokens) build registers an op of its own name: a
+    torch custom op registered under a taken name replaces the earlier one,
+    which would then run the later build's body."""
+    from torch.tpu import pallas
+
+    from vllm_torchtpu.layers.core import dp_vocab_embedding
+
+    names = []
+
+    def jax_op(name, fn, **_kwargs):
+        """torch_tpu's registration, torch.library.custom_op, of `fn` run on
+        the CPU tensors."""
+
+        def body(
+            ids: torch.Tensor, table: torch.Tensor, start: torch.Tensor
+        ) -> torch.Tensor:
+            return fn(ids, table, start)
+
+        names.append(name)
+        return torch.library.custom_op(name, mutates_args=())(body)
+
+    def lookup(ids, table, start, *, mesh, vocab_size, max_tokens):
+        """The build's config as every output row."""
+        return torch.tensor([vocab_size, max_tokens]).repeat(*ids.shape, 1)
+
+    monkeypatch.setattr(pallas, "jax_op", jax_op)
+    monkeypatch.setattr(pallas, "get_pallas_mesh", lambda **_kwargs: None)
+    monkeypatch.setattr(dp_vocab_embedding, "owned_rows_lookup", lookup)
+    groups = (SimpleNamespace(world_size=4), SimpleNamespace(world_size=2))
+    monkeypatch.setattr(dp_vocab_parallel, "_groups", lambda: groups)
+    # Through __wrapped__, so the builder's cache keeps no stand-in op.
+    build = dp_vocab_parallel._build_embed_rows_op.__wrapped__
+    first, second = build(VOCAB, 8), build(2 * VOCAB, 16)
+    operands = (
+        torch.zeros(1, 1, 3, dtype=torch.int32),
+        torch.zeros(1, 1, 32, HIDDEN),
+        torch.zeros(1, 1, 1, dtype=torch.int32),
+    )
+
+    assert first(*operands).reshape(-1, 2).tolist() == [[VOCAB, 8]] * 3
+    assert second(*operands).reshape(-1, 2).tolist() == [[2 * VOCAB, 16]] * 3
+    assert names == [
+        f"pallas::dp_vocab_embed_rows_v{VOCAB}_t8",
+        f"pallas::dp_vocab_embed_rows_v{2 * VOCAB}_t16",
+    ]

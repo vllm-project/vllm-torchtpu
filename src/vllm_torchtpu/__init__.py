@@ -2114,6 +2114,17 @@ def _patch_vllm_vocab_parallel_embedding() -> None:
                 ),
                 persistent=False,
             )
+            # Unlike org_vocab_start_index, not clamped to the vocabulary size
+            # on a shard of padding rows only: the owned-row lookup derives the
+            # rank from it (dp_vocab_parallel._embed_rows_forward).
+            self.register_buffer(
+                "padded_org_vocab_start_index",
+                torch.tensor(
+                    self.shard_indices.padded_org_vocab_start_index,
+                    dtype=torch.int64,
+                ),
+                persistent=False,
+            )
             self.register_buffer(
                 "org_vocab_end_index",
                 torch.tensor(self.shard_indices.org_vocab_end_index, dtype=torch.int64),

@@ -237,6 +237,9 @@ def _probabilistic_proposer(num_reqs, K=3, V=5, all_greedy=False, max_num_reqs=1
     p.vllm_config.model_config.dtype = torch.bfloat16
     p.runner.device = torch.device("cpu")
     p.runner.speculative_config = p.speculative_config
+    p.runner._max_decode_tokens = functools.partial(
+        TPUModelRunner._max_decode_tokens, p.runner
+    )
     p.runner._max_spec_verify_len = functools.partial(
         TPUModelRunner._max_spec_verify_len, p.runner
     )

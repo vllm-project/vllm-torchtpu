@@ -129,6 +129,7 @@ def _load_model_runner(monkeypatch, *, skip_padded_tokens: bool):
     runner._initialize_pallas_kernels = lambda: None
     runner._install_model_all_reduce = lambda: None
     runner._arm_hier_reduce_scatter = lambda: None
+    runner._max_decode_tokens = lambda: 1
     runner._update_num_xla_graphs = lambda case: None
     return runner
 
