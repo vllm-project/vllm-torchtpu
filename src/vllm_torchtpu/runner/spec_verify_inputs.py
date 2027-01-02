@@ -56,7 +56,7 @@ class SpecVerifyInputs:
     rejection sampler as `draft_probs`. None otherwise, which the sampler
     verifies as one-hot: under greedy drafting, and for a sampling
     drafter's chunk with a request that has no q row
-    (`DSparkProposer.gather_draft_probs`).
+    (`SamplingDrafter.gather_draft_probs`).
     `topk_candidates` and `apply_topk_topp` are the runner's per-step sampler
     choices; `any_top_k` is False when no running request sets top-k.
 
@@ -172,7 +172,7 @@ def warm_verify_inputs(
     dtypes of `get_spec_decode_metadata` and `verify_inputs`, at
     ``topk_candidates=0``, ``apply_topk_topp=True`` and ``any_top_k=True``.
     `with_draft_probs` gives a zero q, else `draft_probs` is None. A drafter
-    that samples its drafts (`dspark.sampling_drafter`) verifies a chunk with
+    that samples its drafts (`draft_probs_store.sampling_drafter`) verifies a chunk with
     or without q (see `SpecVerifyInputs`), so a model warms both for one, as
     the runner's own verify warmup does.
     """
