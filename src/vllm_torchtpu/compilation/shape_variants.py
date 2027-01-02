@@ -29,7 +29,8 @@ to build only the buckets its guards accept, and a bucket it refuses is compiled
 by a later trace and handed back through :class:`BucketExecutables`. The graph
 that stays live therefore ends up with one executable per bucket.
 
-Nothing here runs at serving time: dispatch stays vLLM's own
+Nothing here runs at serving time beyond a positional reorder of a handed-over
+bucket's arguments: dispatch stays vLLM's own
 (``PiecewiseBackend.__call__`` picks ``range_entries[Range(n, n)].runnable``),
 and each bucket is still compiled exactly once, so the number of TPU programs --
 each holding an HBM program region for the life of the process -- is unchanged.
@@ -45,10 +46,11 @@ ShapeEnv, vLLM drops that guard, and nothing here can see it.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import operator
 import time
 from collections import Counter
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any
 
 import sympy
@@ -83,6 +85,15 @@ class _UncompiledRunnable:
 # ---------------------------------------------------------------------------
 
 
+def _placeholder_nodes(graph: fx.GraphModule) -> list[fx.Node]:
+    nodes = []
+    for node in graph.graph.nodes:
+        if node.op != "placeholder":
+            break
+        nodes.append(node)
+    return nodes
+
+
 def _placeholder_value(node: fx.Node) -> Any:
     return node.meta.get("example_value", node.meta.get("val"))
 
@@ -96,13 +107,23 @@ def _placeholder_values(graph: fx.GraphModule) -> list[Any]:
     return values
 
 
+def _shape_env(values: Iterable[Any]) -> Any | None:
+    """The ShapeEnv of the trace these placeholder values came from, if any:
+    a fake tensor's mode holds it, and so does a SymInt's node."""
+    for value in values:
+        if isinstance(value, torch.SymInt):
+            shape_env = value.node.shape_env
+        else:
+            mode = getattr(value, "fake_mode", None)
+            shape_env = None if mode is None else mode.shape_env
+        if shape_env is not None:
+            return shape_env
+    return None
+
+
 def trace_shape_env(graph: fx.GraphModule) -> Any | None:
     """The ShapeEnv of the trace this graph came from, if it has one."""
-    for value in _placeholder_values(graph):
-        mode = getattr(value, "fake_mode", None)
-        if mode is not None and mode.shape_env is not None:
-            return mode.shape_env
-    return None
+    return _shape_env(_placeholder_values(graph))
 
 
 def _finite(value: Any) -> int | None:
@@ -169,14 +190,85 @@ def _input_signature(value: Any) -> Any:
     return (str(value.dtype), dims)
 
 
-def _signature(graph: fx.GraphModule) -> tuple:
+@dataclasses.dataclass(frozen=True)
+class _Input:
+    """A placeholder as a handover compares and names it, without its graph.
+
+    A stored bucket's inputs live until the warmup ends. The fx.Node itself
+    would keep its whole GraphModule -- the compiler's deep copy, with every
+    intermediate's metadata -- alive through ``node.graph`` for that long, one
+    per subgraph and bucket. The example value and Dynamo's source do not.
+    """
+
+    name: str
+    value: Any
+    source: Any  # torch._dynamo.source.Source, when the graph still has it
+    graph_input: bool  # one of Dynamo's graph inputs, named after its source
+
+
+def _graph_input_source(node: fx.Node) -> Any:
+    """The Dynamo source recorded on a graph input, or None.
+
+    Only a graph vLLM compiles without AOT compile (``VLLM_USE_AOT_COMPILE=0``)
+    records it: Dynamo reads each placeholder's GraphArg right before it calls
+    the backend and deletes it afterwards, and ``split_module`` copies it into
+    every subgraph that takes the input. AOT compile calls the backend after
+    the deletion, so its graphs carry none.
+    """
+    grapharg = node.meta.get("grapharg")
+    return grapharg.source if grapharg is not None else None
+
+
+def _is_graph_input(node: fx.Node) -> bool:
+    """Whether a placeholder is one of Dynamo's graph inputs, which Dynamo
+    names after their source (``l_self_..._weight_``, the size symbol
+    ``s77``), rather than a split subgraph's intermediate, which is named
+    after the parent graph's node that computed it.
+
+    A placeholder that still has its GraphArg is one (see
+    _graph_input_source). Under AOT compile no placeholder has one, so a
+    graph input is recognised by what else Dynamo leaves on it. torch's
+    ``split_module`` copies a parent placeholder's meta into every subgraph
+    that takes it, and an intermediate gets the meta of the node that
+    computed it. Dynamo records a tensor input's attributes under
+    ``meta["tensor_dict"]`` and nothing computed in the graph has them; an
+    int input is the bare size symbol it is named after.
+    """
+    if node.meta.get("grapharg") is not None:
+        return True
+    value = _placeholder_value(node)
+    if isinstance(value, torch.Tensor):
+        return "tensor_dict" in node.meta
+    if isinstance(value, torch.SymInt):
+        expr = value.node.expr
+        return isinstance(expr, sympy.Symbol) and str(expr) == node.name
+    return False
+
+
+def _input_records(graph: fx.GraphModule) -> list[_Input]:
+    """Every placeholder as an :class:`_Input`, for the match by name
+    (:func:`_input_permutation`); :func:`_inputs` is main's identity and
+    signature view of the same placeholders, for :func:`_pick_inputs`."""
+    return [
+        _Input(
+            node.name,
+            _placeholder_value(node),
+            _graph_input_source(node),
+            _is_graph_input(node),
+        )
+        for node in _placeholder_nodes(graph)
+    ]
+
+
+def _signature(graph: fx.GraphModule | Sequence[_Input]) -> tuple:
     """The submodule input list a handed-over runnable has to match.
 
     Symbolic dims compare as "?", so the token dimension matches across traces
     but a structural difference -- a split graph whose subgraph takes one chunk
     in one variant and two in another -- does not.
     """
-    return tuple(_input_signature(value) for value in _placeholder_values(graph))
+    inputs = _input_records(graph) if isinstance(graph, fx.GraphModule) else graph
+    return tuple(_input_signature(i.value) for i in inputs)
 
 
 def _inputs(graph: fx.GraphModule) -> tuple:
@@ -243,6 +335,303 @@ def _pick_inputs(handed: tuple, live: tuple) -> tuple[int, ...] | None:
             return None
         picks.append(index)
     return tuple(picks) if next(positional, None) is None else None
+
+
+def _handover_inputs(inputs: Sequence[_Input]) -> tuple[tuple[str, Any], ...]:
+    """The submodule's arguments in call order, by name, dtype and shape.
+
+    A handed-over runnable takes its arguments positionally, and two traces of
+    one model may lift the same buffers in a different order, so the named
+    graph inputs among them are matched by name (see :func:`_input_permutation`).
+    """
+    return tuple((i.name, _input_signature(i.value)) for i in inputs)
+
+
+def _named_positions(
+    stored: Sequence[_Input], current: Sequence[_Input]
+) -> dict[int, int]:
+    """Where each stored named graph input sits in the current call, matched
+    by name, dtype and shape; -1 for one no current named input matches."""
+    current_keys = _handover_inputs(current)
+    position = {
+        current_keys[j]: j
+        for j, graph_input in enumerate(current)
+        if graph_input.graph_input
+    }
+    stored_keys = _handover_inputs(stored)
+    return {
+        i: position.get(stored_keys[i], -1)
+        for i, graph_input in enumerate(stored)
+        if graph_input.graph_input
+    }
+
+
+def _intermediate_pairs(
+    stored: Sequence[_Input], current: Sequence[_Input], named: dict[int, int]
+) -> tuple[dict[int, int] | None, list[Any]]:
+    """Which current intermediate each stored one is, by their positions, or
+    None; and the dtype-and-shape classes that leave the pairing ambiguous.
+
+    A split subgraph's intermediates are named after the parent graph's node
+    in creation order (``getitem_7``), so in another trace the same name can
+    stand for a different value, and only dtype, shape and order tell them
+    apart. They are paired in their relative order and must keep their dtype
+    and shape. When nothing around them moved (``named``, the named inputs'
+    positions, is the identity) that is main's positional match. When named
+    inputs moved, two intermediates of the same dtype and shape could have
+    swapped as well without a trace of it, and main, which matches by
+    position, would refuse such a handover or call it as it stands; so a
+    class with more than one member is returned instead of a pairing.
+    """
+    stored_at = [
+        i for i, graph_input in enumerate(stored) if not graph_input.graph_input
+    ]
+    current_at = [
+        j for j, graph_input in enumerate(current) if not graph_input.graph_input
+    ]
+    if len(stored_at) != len(current_at):
+        return None, []
+    if any(j != i for i, j in named.items()):
+        sizes = Counter(_input_signature(stored[i].value) for i in stored_at)
+        ambiguous = [meta for meta, size in sizes.items() if size > 1]
+        if ambiguous:
+            return None, ambiguous
+    for i, j in zip(stored_at, current_at):
+        if _input_signature(stored[i].value) != _input_signature(current[j].value):
+            return None, []
+    return dict(zip(stored_at, current_at)), []
+
+
+def _input_permutation(
+    stored: Sequence[_Input], current: Sequence[_Input]
+) -> list[int] | None:
+    """Where each stored argument sits in the current call, or None when the
+    two traces' inputs differ beyond that.
+
+    Only named graph inputs -- placeholders Dynamo read from a source and named
+    after it (``l_self_..._weight_``) -- are matched by name, dtype and shape,
+    wherever they sit: two traces of one model may lift the same buffers in a
+    different order, and ``split_module`` orders a subgraph's placeholders by
+    first use, so a lifted input can also move past an intermediate. The
+    intermediates are paired by :func:`_intermediate_pairs`. When an input is
+    left unmatched, every input is matched by position, dtype and shape, as on
+    main, unless that would hand the executable an input that moved: a named
+    input found by name at another position, or a named input where the other
+    trace has an intermediate. A pairing that cannot be told from another is
+    refused rather than guessed: a refusal stops the warmup, a wrong guess
+    serves wrong results.
+    """
+    if len(stored) != len(current):
+        return None
+    identity = list(range(len(stored)))
+    stored_named = [i for i in identity if stored[i].graph_input]
+    current_named = [j for j in identity if current[j].graph_input]
+    if len(stored_named) == len(current_named):
+        named = _named_positions(stored, current)
+        pairs, _ = _intermediate_pairs(stored, current, named)
+        if pairs is not None and -1 not in named.values():
+            # Names are unique within a graph and the two groups take disjoint
+            # positions, so this is a permutation.
+            return [named[i] if i in named else pairs[i] for i in identity]
+    if stored_named != current_named:
+        return None
+    current_position = {current[j].name: j for j in current_named}
+    if any(current_position.get(stored[i].name, i) != i for i in stored_named):
+        return None
+    return identity if _signature(stored) == _signature(current) else None
+
+
+def _is_int_input(value: Any) -> bool:
+    return isinstance(value, (int, torch.SymInt))
+
+
+def _input_source(graph_input: _Input) -> str | None:
+    """Where Dynamo read a graph input from (``L['positions'].size()[0]``),
+    when the graph records it (see _graph_input_source), else None: always
+    for a split subgraph's intermediate, and for every input of a graph vLLM
+    compiles ahead of time, whose GraphArgs Dynamo has deleted (an int
+    input's symbol still names its sources, see _symbol_source_names)."""
+    source = graph_input.source
+    return None if source is None else source.name
+
+
+def _symbol_source_names(value: Any) -> list[str]:
+    """Where a SymInt's symbol was read from (``L['positions'].size()[0]``),
+    one name per source, from its own trace's ShapeEnv, which keeps them
+    after Dynamo has deleted the graph's GraphArgs. Empty for anything else."""
+    if not isinstance(value, torch.SymInt):
+        return []
+    try:
+        expr = value.node.expr
+        sources = value.node.shape_env.var_to_sources.get(expr)
+    except AttributeError:
+        return []
+    return [s.name for s in sources or ()]
+
+
+def _symbol_sources(value: Any) -> str | None:
+    """The guard sources of a SymInt's symbol, from its trace's ShapeEnv."""
+    return ", ".join(_symbol_source_names(value)) or None
+
+
+def _int_input_sources(graph_input: _Input) -> list[str]:
+    """Where an int input was read from: its GraphArg's source when the graph
+    still records one, else its symbol's sources."""
+    source = _input_source(graph_input)
+    if source is not None:
+        return [source]
+    return _symbol_source_names(graph_input.value)
+
+
+def _describe_input(graph_input: _Input) -> str:
+    value = graph_input.value
+    parts = [f"{graph_input.name} {_input_signature(value)}"]
+    if isinstance(value, torch.SymInt):
+        parts.append(f"expr={value.node.expr}")
+    source = _input_source(graph_input) or _symbol_sources(value)
+    if source:
+        parts.append(f"from {source}")
+    return " ".join(parts)
+
+
+def _symbol_fate(
+    inputs: Sequence[_Input], sources: Sequence[str], trace: str
+) -> str | None:
+    """What the ShapeEnv of the trace ``inputs`` came from concluded about the
+    symbol read from any of ``sources``: its replacement when it was
+    specialized, else its value range. ``trace`` names that trace in the
+    text."""
+    if not sources:
+        return None
+    shape_env = _shape_env(graph_input.value for graph_input in inputs)
+    if shape_env is None:
+        return None
+    for symbol, symbol_sources in shape_env.var_to_sources.items():
+        if any(s.name in sources for s in symbol_sources):
+            replacement = shape_env.replacements.get(symbol)
+            if replacement is not None:
+                return f"{symbol} = {replacement} in {trace}"
+            value_range = shape_env.var_to_range.get(symbol)
+            return f"{symbol} in {value_range} in {trace}"
+    return f"no symbol of {trace} reads {', '.join(sources)}"
+
+
+def _signature_delta(stored: Sequence[Any], current: Sequence[Any]) -> str:
+    """The inputs only one of two traces takes, most frequent first."""
+
+    def render(counts: Counter) -> str:
+        if not counts:
+            return "nothing"
+        by_count = sorted(counts.items(), key=lambda kv: (-kv[1], str(kv[0])))
+        return ", ".join(f"{count}x {item}" for item, count in by_count)
+
+    return (
+        f"{len(stored)} inputs vs {len(current)}. "
+        f"Only in the earlier trace: {render(Counter(stored) - Counter(current))}. "
+        f"Only in this one: {render(Counter(current) - Counter(stored))}"
+    )
+
+
+_NAMED_INPUTS_SHOWN = 8
+
+
+def _input_delta(stored: Sequence[_Input], current: Sequence[_Input]) -> str:
+    """:func:`_signature_delta` of two traces' inputs, naming the inputs that
+    account for it: placeholder, dtype and shape, and the source Dynamo read it
+    from, so the model code that lifts one and not the other can be found.
+    When both take the same dtypes and shapes, in another order or under other
+    names, it names the first positions where the two lists differ."""
+    stored_entries = _signature(stored)
+    current_entries = _signature(current)
+    delta = _signature_delta(stored_entries, current_entries)
+
+    def unmatched(side: Sequence[_Input], other: Sequence[_Input]) -> list[_Input]:
+        extra = Counter(_signature(side)) - Counter(_signature(other))
+        other_keys = set(_handover_inputs(other))
+        inputs = []
+        for graph_input, key in zip(side, _handover_inputs(side)):
+            if key not in other_keys and extra[key[1]] > 0:
+                extra[key[1]] -= 1
+                inputs.append(graph_input)
+        return inputs
+
+    def render(inputs: list[_Input], other: Sequence[_Input], other_trace: str) -> str:
+        shown = []
+        for graph_input in inputs[:_NAMED_INPUTS_SHOWN]:
+            text = _describe_input(graph_input)
+            if _is_int_input(graph_input.value):
+                fate = _symbol_fate(other, _int_input_sources(graph_input), other_trace)
+                if fate:
+                    text += f" ({fate})"
+            shown.append(text)
+        if len(inputs) > _NAMED_INPUTS_SHOWN:
+            shown.append(f"... {len(inputs) - _NAMED_INPUTS_SHOWN} more")
+        return "; ".join(shown)
+
+    only_stored = unmatched(stored, current)
+    only_current = unmatched(current, stored)
+    if only_stored:
+        named = render(only_stored, current, "this trace")
+        delta += f". Named, earlier trace: {named}"
+    if only_current:
+        named = render(only_current, stored, "the earlier trace")
+        delta += f". Named, this trace: {named}"
+    positions = _named_positions(stored, current)
+    _, ambiguous = (
+        _intermediate_pairs(stored, current, positions)
+        if len(stored) == len(current) and -1 not in positions.values()
+        else (None, [])
+    )
+    for meta in ambiguous:
+        names = [
+            i.name
+            for i in stored
+            if not i.graph_input and _input_signature(i.value) == meta
+        ]
+        more = len(names) - _NAMED_INPUTS_SHOWN
+        delta += (
+            f". Named inputs moved, and {len(names)} intermediates share dtype "
+            f"and shape {meta}, so they cannot be told apart: "
+            f"{', '.join(names[:_NAMED_INPUTS_SHOWN])}"
+            f"{f' ... {more} more' if more > 0 else ''} in the earlier trace"
+        )
+    if not only_stored and not only_current:
+        pairs = zip(_handover_inputs(stored), _handover_inputs(current))
+        differ = [i for i, (a, b) in enumerate(pairs) if a != b]
+        shown = [
+            f"{i}: {_describe_input(stored[i])} vs {_describe_input(current[i])}"
+            for i in differ[:_NAMED_INPUTS_SHOWN]
+        ]
+        if len(differ) > _NAMED_INPUTS_SHOWN:
+            shown.append(f"... {len(differ) - _NAMED_INPUTS_SHOWN} more")
+        if shown:
+            delta += (
+                ". Same dtypes and shapes, first positions that differ "
+                f"(earlier trace vs this one): {'; '.join(shown)}"
+            )
+    return delta
+
+
+def _handover_error(key: str, delta: str) -> ShapeSpecializationError:
+    return ShapeSpecializationError(
+        f"{key} was compiled by another trace of this model whose inputs "
+        f"differ from this trace's and cannot be matched to them ({delta}): "
+        "named graph inputs are matched by name and intermediates in their "
+        "order by dtype and shape, unless named inputs moved while "
+        "intermediates share both, and failing that every input by position "
+        "unless an input moved; SymInts are also matched by the source of "
+        "their root symbol, ones this trace dropped are bound to the bucket "
+        "size, and a live graph with more inputs is picked from by name. "
+        "The live graph may take more inputs than the handed one, but not "
+        "fewer. Either the graph is split, so its subgraph boundaries move "
+        "with the specialization, or the two sides of a token-count branch "
+        "lift buffers the live one lacks; a bucket cannot be handed between "
+        "such traces. A split comes from "
+        "compilation_config.splitting_ops (boundaries declared by the model's "
+        "config hook or the caller, or the RPA boundaries TPU_KERNEL_ITER_MODE "
+        "adds): drop those boundaries, or give both sides of the branch the "
+        "same inputs, to serve this model."
+    )
 
 
 def _symint_sources(graph: fx.GraphModule) -> tuple:
@@ -371,6 +760,74 @@ def _symint_bucket_plan(
     return plan
 
 
+def _symints_agree(perm: Sequence[int], sources: tuple, new_sources: tuple) -> bool:
+    """Whether every pair :func:`_input_permutation` made reads the same root
+    source in both traces (see :func:`_symint_sources`), as main requires.
+
+    Two sizes read from different sources take different values at run time,
+    however the two placeholders are named or wherever they sit. A SymInt
+    with a source paired with one without (unbacked, or with no single
+    sourced root) is no match either: main refuses that pair, and so does
+    this. Inputs other than SymInts have no source on either side.
+    """
+    return all(sources[i] == new_sources[j] for i, j in enumerate(perm))
+
+
+def _other_inputs_keep_their_order(
+    stored: Sequence[_Input], current: Sequence[_Input]
+) -> bool:
+    """Whether the inputs other than SymInts keep their relative order.
+
+    :func:`symint_permutation` and :func:`_symint_bucket_plan` match those
+    inputs by position, dtype and shape, which is a wrong call when named
+    graph inputs of the same dtype and shape swapped. So, as in the positional
+    fallback of :func:`_input_permutation`, they apply only when no named
+    input is found by name at another position or where the other trace has
+    an intermediate.
+    """
+
+    def others(inputs: Sequence[_Input]) -> list[_Input]:
+        return [i for i in inputs if not isinstance(i.value, torch.SymInt)]
+
+    old, new = others(stored), others(current)
+    if len(old) != len(new):
+        return False
+    new_names = {i.name for i in new if i.graph_input}
+    for a, b in zip(old, new):
+        if a.graph_input != b.graph_input:
+            return False
+        if a.graph_input and a.name != b.name and a.name in new_names:
+            return False
+    return True
+
+
+def _picks_keep_named_inputs(
+    stored: Sequence[_Input] | None,
+    current: Sequence[_Input] | None,
+    picks: Sequence[int],
+) -> bool:
+    """Whether :func:`_pick_inputs` gave every input other than a SymInt the
+    input of the same kind in the live graph: a named graph input the live
+    input of the same name, an intermediate an intermediate.
+
+    _pick_inputs names only a tensor Dynamo marked ``tensor_dict`` and takes
+    every other tensor by position, as the positional fallback of
+    :func:`_input_permutation` does; this refuses a pick that would pass a
+    named input another one's argument, which that fallback refuses too.
+    Without the records (a graph that is not a GraphModule) it stands aside.
+    """
+    if stored is None or current is None:
+        return True
+    for old, new in ((stored[h], current[i]) for h, i in enumerate(picks)):
+        if isinstance(old.value, torch.SymInt):
+            continue
+        if old.graph_input != new.graph_input:
+            return False
+        if old.graph_input and old.name != new.name:
+            return False
+    return True
+
+
 def graph_signature(graph: fx.GraphModule) -> tuple:
     """:func:`_signature`, for callers outside this module.
 
@@ -401,7 +858,7 @@ class BucketExecutables:
     def __init__(self) -> None:
         self._runnables: dict[
             tuple[str | None, str],
-            tuple[Callable[..., Any], tuple, tuple, tuple, tuple],
+            tuple[Callable[..., Any], tuple, tuple, tuple, tuple, list[_Input] | None],
         ] = {}
         self.refused: set[int] = set()
         self.traces = 0
@@ -416,12 +873,73 @@ class BucketExecutables:
         found = self._runnables.get((cache_dir, key))
         if found is None:
             return None
-        runnable, signature, sources, exprs, inputs = found
+        runnable, _, sources, _, _, stored_inputs = found
+        current_inputs = (
+            _input_records(graph)
+            if stored_inputs is not None and isinstance(graph, fx.GraphModule)
+            else None
+        )
+        if (
+            stored_inputs is None
+            or current_inputs is None
+            or (perm := _input_permutation(stored_inputs, current_inputs)) is None
+            or not _symints_agree(perm, sources, _symint_sources(graph))
+        ):
+            return self._adopt_by_symint_source(key, graph, size, found, current_inputs)
+        if perm == list(range(len(perm))):
+            return runnable
+        moved = [stored_inputs[i].name for i, j in enumerate(perm) if j != i]
+        logger.info(
+            "[shape-variants] %s handed over with %d of %d inputs reordered: %s%s",
+            key,
+            len(moved),
+            len(perm),
+            ", ".join(moved[:_NAMED_INPUTS_SHOWN]),
+            " ..." if len(moved) > _NAMED_INPUTS_SHOWN else "",
+        )
+        # len(perm) >= 2 here, so itemgetter returns a tuple.
+        to_stored_order = operator.itemgetter(*perm)
+
+        def reordered(*args: Any) -> Any:
+            return runnable(*to_stored_order(args))
+
+        return reordered
+
+    def _adopt_by_symint_source(
+        self,
+        key: str,
+        graph: fx.GraphModule,
+        size: int | None,
+        found: tuple,
+        current_inputs: list[_Input] | None,
+    ) -> Callable[..., Any]:
+        """Main's handover, when the match by name and position
+        (:func:`_input_permutation`) cannot hand the bucket over: identical
+        inputs, SymInts that only moved (permuted by their root sources), with
+        a fixed bucket size the SymInts this trace dropped (bound to their
+        value at that size), and a live graph with more inputs (the handed
+        graph's picked by name, :func:`_pick_inputs`). The first three match
+        every other input by position, dtype and shape, so they apply only
+        while those keep their order (:func:`_other_inputs_keep_their_order`);
+        the pick must give each named input its own name
+        (:func:`_picks_keep_named_inputs`). Raises the handover refusal when
+        nothing applies.
+        """
+        runnable, signature, sources, exprs, inputs, stored_inputs = found
+        keep = (
+            stored_inputs is None
+            or current_inputs is None
+            or _other_inputs_keep_their_order(stored_inputs, current_inputs)
+        )
         new_signature = _signature(graph)
         new_sources = _symint_sources(graph)
-        if signature == new_signature and sources == new_sources:
+        if keep and signature == new_signature and sources == new_sources:
             return runnable
-        perm = symint_permutation((signature, sources), (new_signature, new_sources))
+        perm = (
+            symint_permutation((signature, sources), (new_signature, new_sources))
+            if keep
+            else None
+        )
         if perm is not None:
             moved = [
                 (o, n, sources[o]) if sources[o] is not None else (o, n)
@@ -442,7 +960,7 @@ class BucketExecutables:
                 return runnable(*[args[n] for n in resolved_perm], **kwargs)
 
             return adopted
-        if size is not None:
+        if keep and size is not None:
             plan = _symint_bucket_plan(
                 (signature, sources),
                 (new_signature, new_sources),
@@ -477,28 +995,20 @@ class BucketExecutables:
             if len(new_signature) > len(signature)
             else None
         )
-        if picks is not None:
+        if picks is not None and _picks_keep_named_inputs(
+            stored_inputs, current_inputs, picks
+        ):
             if len(picks) == 1:
                 (index,) = picks
                 return lambda *args: runnable(args[index])
             pick = operator.itemgetter(*picks)
             return lambda *args: runnable(*pick(args))
-        diff = (
-            f"{signature} vs {new_signature}, sources {sources} vs {new_sources}"
-            if signature == new_signature
-            else f"{signature} vs {new_signature}"
+        delta = (
+            f"{signature} vs {new_signature}"
+            if stored_inputs is None or current_inputs is None
+            else _input_delta(stored_inputs, current_inputs)
         )
-        raise ShapeSpecializationError(
-            f"{key} was compiled by another trace of this model whose "
-            f"inputs differ ({diff}). The live graph may take more inputs "
-            "than the handed one, but not fewer. If the graph is split, its "
-            "subgraph boundaries move with the specialization and a bucket "
-            "cannot be handed between traces. "
-            "The split comes from compilation_config.splitting_ops "
-            "(boundaries declared by the model's config hook or the "
-            "caller, or the RPA boundaries TPU_KERNEL_ITER_MODE adds); "
-            "drop those boundaries to serve this model."
-        )
+        raise _handover_error(key, delta)
 
     def put(
         self,
@@ -507,12 +1017,18 @@ class BucketExecutables:
         graph: fx.GraphModule,
         runnable: Callable[..., Any],
     ) -> None:
+        # The inputs' names, values and sources are kept, not just their dtypes
+        # and shapes, so a refused handover can name the inputs that differ and
+        # where Dynamo read them from; each SymInt's root source and expression
+        # are kept so a SymInt can be matched by source or bound to a bucket.
         self._runnables[(cache_dir, key)] = (
             runnable,
             _signature(graph),
             _symint_sources(graph),
             _symint_exprs(graph),
             _inputs(graph),
+            # Only a GraphModule has the placeholders the records read.
+            _input_records(graph) if isinstance(graph, fx.GraphModule) else None,
         )
 
     def needs_retrace(self, size: int) -> bool:
