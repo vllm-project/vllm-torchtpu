@@ -1176,6 +1176,10 @@ class TPUWorker(WorkerBase):
         # under the runtime GLOBAL_STATE guard.
         set_torch_threads_for_runtime()
 
+    def reload_weights(self, *args, **kwargs) -> None:
+        with set_current_vllm_config(self.vllm_config):
+            self.model_runner.reload_weights(*args, **kwargs)
+
     def compile_or_warm_up_model(self) -> CompilationTimes:
         start = time.perf_counter()
         self.model_runner.capture_model()
