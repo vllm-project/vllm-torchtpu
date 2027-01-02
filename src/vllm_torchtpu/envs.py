@@ -113,6 +113,7 @@ if TYPE_CHECKING:
     TPU_MOE_EP_HIER_RS: str = "off"
     TPU_MOE_EP_HIER_RS_FP8_STATIC_SCALE: float | None = None
     USE_MOE_FUSED_EP_KERNEL: bool = False
+    TPU_FUSED_QK_NORM_ROPE: bool = False
     TPU_USE_ROUTING_MOE: bool = False
     MOE_FUSED_EP_KERNEL_IMPL: str | None = None
     MOE_FUSED_EP_ENABLE_W4A8: bool = False
@@ -914,6 +915,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Run expert-parallel MoE layers with tokamax's routing_moe kernel
     # (layers/adapter/routing_moe.py). Exclusive with USE_MOE_FUSED_EP_KERNEL.
     "TPU_USE_ROUTING_MOE": env_bool("TPU_USE_ROUTING_MOE"),
+    # Opt-in fused Pallas q/k RMSNorm + partial NeoX RoPE + gate split (+ FP8
+    # KV quantization on Pallas backend) for Qwen3-Next / Qwen3.5 gated
+    # attention (in-graph NeoX RoPE including mRoPE, or full-table NeoX RoPE).
+    # Off by default pending TPU prefill/decode/mixed benchmarks and xprof
+    # verification across admitted Hq (2, 4, 6, 8).
+    "TPU_FUSED_QK_NORM_ROPE": env_bool("TPU_FUSED_QK_NORM_ROPE", default=False),
     # Explicit implementation selection also enables fused EP. When unset,
     # preserve the legacy enable flag and v2 behavior. Adaptive owns its
     # admission, automatically supports FP4 and never falls back to GMM.
