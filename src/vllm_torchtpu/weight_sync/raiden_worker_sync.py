@@ -217,6 +217,16 @@ class BoundVariable:
         )
 
 
+def _wire_name(name: str) -> str:
+    """Canonical Raiden wire name for a bound parameter.
+
+    Strips VllmMoERunner's internal `.routed_experts.` wrapper segment so
+    published variable names match MaxText VllmTorchWeightConverter / FusedMoE
+    keys while BoundVariable.name stays equal to the real model parameter key.
+    """
+    return name.replace(".mlp.experts.routed_experts.", ".mlp.experts.")
+
+
 def collect_variables_from_manifest(
     model: torch.nn.Module,
     manifest: Mapping[str, Any] | str | None = None,
@@ -367,7 +377,10 @@ def collect_variables_from_manifest(
             seen_ptrs[ptr] = var.name
         out.append(var)
 
-    out.sort(key=lambda v: v.name)
+    # Sort by canonical wire name without the leading "model." prefix so
+    # layer_idx matches trainers/coordinators (e.g. Tunix) that strip "model."
+    # before sorting; otherwise "lm_head.weight" sorts before "model.embed_*".
+    out.sort(key=lambda v: _wire_name(v.name).removeprefix("model."))
     return out
 
 
@@ -1079,7 +1092,7 @@ class RaidenWorkerSync:
                 )
             out.append(
                 {
-                    "name": v.name,
+                    "name": _wire_name(v.name),
                     "shape": list(v.global_shape),
                     "mesh_shape": mesh_shape,
                     # XLA minor-to-major layout order expected by tpu_sync.
@@ -1184,6 +1197,7 @@ class RaidenWorkerSync:
             if self.dp_size > 1
             else [self.tp_size],
             "mesh_axes": [_DP_AXIS, _TP_AXIS] if self.dp_size > 1 else [_TP_AXIS],
+            "auto_h2d": self._auto_h2d,
             "variables": variables,
         }
 

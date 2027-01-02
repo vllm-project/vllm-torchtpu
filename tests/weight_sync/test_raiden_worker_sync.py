@@ -415,7 +415,7 @@ def test_dp_metadata_mesh_shape_listener_port_zero_and_parallel_h2h() -> None:
         assert meta["shards"] == ["10.0.0.7:19500"]
 
         vars_by_name = {v["name"]: v for v in meta["variables"]}
-        ep_var = vars_by_name["model.layers.0.mlp.experts.routed_experts.w13_weight"]
+        ep_var = vars_by_name["model.layers.0.mlp.experts.w13_weight"]
         assert ep_var["sharding_spec"] == ["dp,tp", "", ""]
         assert ep_var["global_shard_indices"] == [3]  # dp_rank*tp_size + tp_rank
 
@@ -1334,3 +1334,60 @@ def test_raiden_collect_variables_and_mesh_shapes_with_dcp() -> None:
         model, coords=coords, parallel_config=pc_dcp4
     )
     assert shapes_dcp4 == shapes_dcp1
+
+
+def test_collect_variables_sorts_by_model_stripped_name() -> None:
+    """Canonical sort ignores leading 'model.' so lm_head.weight sorts after
+    model.layers.* and matches Tunix's stripped-name layer_idx order."""
+    model = Qwen2ForCausalLM(tp_size=1, tie_word_embeddings=False)
+    variables = raiden_worker_sync.collect_variables_from_manifest(model, tp_size=1)
+    names = [v.name for v in variables]
+
+    assert names == sorted(names, key=lambda n: n.removeprefix("model."))
+    assert names.index("model.embed_tokens.weight") < names.index("lm_head.weight")
+    assert names.index("model.layers.0.input_layernorm.weight") < names.index(
+        "lm_head.weight"
+    )
+    assert names.index("lm_head.weight") < names.index("model.norm.weight")
+
+
+@pytest.mark.parametrize("auto_h2d", [False, True])
+def test_metadata_dict_publishes_auto_h2d(auto_h2d: bool) -> None:
+    """RaidenWorkerSync.metadata_dict() exposes auto_h2d for coordinator preflight."""
+    model = Qwen2ForCausalLM(tp_size=1, tie_word_embeddings=True)
+    with _patched_ws():
+        sync = raiden_worker_sync.RaidenWorkerSync(
+            "replica_rollout-0",
+            tp_size=1,
+            auto_h2d=auto_h2d,
+        )
+        sync.bind(model)
+        meta = sync.metadata_dict()
+    assert meta["auto_h2d"] is auto_h2d
+
+
+def test_routed_experts_name_normalized_and_ptr_check_passes() -> None:
+    """VllmMoERunner '.mlp.experts.routed_experts.' is normalized to '.mlp.experts.'
+    only in published wire names (variable_dicts / metadata_dict), while
+    BoundVariable.name stays equal to the real model parameter key so
+    check_bound_ptrs_unchanged() resolves it cleanly."""
+    model = Qwen3_5MoeForCausalLM(tp_size=2, ep_size=2, moe_tp_size=1)
+    coords = ShardingCoords(
+        tp_rank=0, tp_size=2, dp_rank=0, dp_size=1, ep_rank=0, ep_size=2, moe_tp_size=1
+    )
+    with _patched_ws():
+        sync = raiden_worker_sync.RaidenWorkerSync("replica_rollout-0", coords=coords)
+        sync.bind(model)
+        var_dicts = sync.variable_dicts()
+        meta = sync.metadata_dict()
+        sync.check_bound_ptrs_unchanged()
+
+    bound_names = {v.name for v in sync.variables}
+    assert "model.layers.0.mlp.experts.routed_experts.w13_weight" in bound_names
+    assert "model.layers.0.mlp.experts.routed_experts.w2_weight" in bound_names
+
+    wire_names = [v["name"] for v in var_dicts]
+    assert "model.layers.0.mlp.experts.w13_weight" in wire_names
+    assert "model.layers.0.mlp.experts.w2_weight" in wire_names
+    assert not any(".routed_experts." in n for n in wire_names)
+    assert [v["name"] for v in meta["variables"]] == wire_names
