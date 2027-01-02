@@ -610,6 +610,15 @@ def _patch_vllm_compile_all_ranges() -> None:
                 compile_rotated(pairs, local_rank)
             return
 
+        if envs.TPU_PRECOMPILE_REPLICA_SHARE:
+            from vllm_torchtpu.compilation import replica_share
+
+            # One owner per bucket across every host, artifacts sent over
+            # gloo; False if the layout is not recognized.
+            run_id = get_peer_replay_run_id(pairs[0][0].vllm_config if pairs else None)
+            if replica_share.compile_ranges(pairs, compile_entry, run_id=run_id):
+                return
+
         host = host_slot()
         if host is None:
             # Layout not recognized: never wait on an owner that may not
