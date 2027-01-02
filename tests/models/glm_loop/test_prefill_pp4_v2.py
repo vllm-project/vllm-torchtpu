@@ -1045,11 +1045,6 @@ def test_forward_pp4_mla_wrapper_early_chunk0_ordering(
     c0_rope = torch.zeros(8, 1, 2)
     kv_lens = torch.zeros(T, dtype=torch.int32)
     phys_idx = torch.zeros(T, 4, dtype=torch.int32)
-    bar_qn = torch.full((T, H, qk_nope_dim), 11.0, dtype=torch.bfloat16)
-    bar_qp = torch.full((T, H, rope_dim), 12.0, dtype=torch.bfloat16)
-    bar_cn = torch.full_like(c0_nope, 13.0)
-    bar_cr = torch.full_like(c0_rope, 14.0)
-    seen_barrier: list[tuple[torch.Tensor, ...]] = []
     seen_attend: list[tuple[torch.Tensor, ...]] = []
 
     def _prepare_chunk0(*_a, **_kw):
@@ -1074,13 +1069,6 @@ def test_forward_pp4_mla_wrapper_early_chunk0_ordering(
         "get_attention_context",
         lambda _n: (SimpleNamespace(), None, (torch.zeros(2, 4),), None),
     )
-
-    def _fake_barrier(qn, qp, cn, cr):
-        events.append("c0_barrier")
-        seen_barrier.append((qn, qp, cn, cr))
-        return bar_qn, bar_qp, bar_cn, bar_cr
-
-    monkeypatch.setattr(mla_mod, "_C0_BARRIER_OP", _fake_barrier)
 
     wrapper = SimpleNamespace(
         mla_attn=c0,
@@ -1131,13 +1119,11 @@ def test_forward_pp4_mla_wrapper_early_chunk0_ordering(
             "prepare_chunk0",
             "q_a_layernorm",
             "q_b_proj",
-            "c0_barrier",
             "attend_from_chunk0",
             "o_proj",
         ]
-        assert seen_barrier[0][2] is c0_nope
-        assert seen_barrier[0][3] is c0_rope
-        assert seen_attend[0] == (bar_qn, bar_qp, bar_cn, bar_cr)
+        assert seen_attend[0][2] is c0_nope
+        assert seen_attend[0][3] is c0_rope
     else:
         assert events == ["q_a_layernorm", "q_b_proj", "std_forward", "o_proj"]
 
@@ -1222,7 +1208,8 @@ def test_forward_pp4_mla_wrapper_early_chunk0_rope_and_fallback(
             torch.zeros(T, 4, dtype=torch.int32),
         )
 
-    def _attend_from_chunk0(*_a, **_kw):
+    def _attend_from_chunk0(_cache, q, *_a, **_kw):
+        got_q_pe.append(q[1].clone())
         return torch.zeros(T, H * v_dim, dtype=torch.bfloat16)
 
     def _std_forward(*_a, **_kw):
@@ -1238,12 +1225,6 @@ def test_forward_pp4_mla_wrapper_early_chunk0_rope_and_fallback(
         "get_attention_context",
         lambda _n: (SimpleNamespace(), None, (torch.zeros(2, 4),), None),
     )
-
-    def _capture_barrier(qn, qp, cn, cr):
-        got_q_pe.append(qp.clone())
-        return qn, qp, cn, cr
-
-    monkeypatch.setattr(mla_mod, "_C0_BARRIER_OP", _capture_barrier)
 
     wrapper = SimpleNamespace(
         mla_attn=c0,

@@ -300,38 +300,6 @@ def _build_export_slot_op(
     return export_slot_impl
 
 
-def _build_c0_barrier_op() -> Any:
-    """Scheduling barrier anchoring Chunk-0 SC gather before W_UK_T transposes."""
-
-    def c0_barrier_core(
-        q_nope: jax.Array,
-        q_pe: jax.Array,
-        c0_nope: jax.Array,
-        c0_rope: jax.Array,
-    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-        return jax.lax.optimization_barrier((q_nope, q_pe, c0_nope, c0_rope))
-
-    op = pallas.jax_op(
-        "pallas::glm_loop_pp4_c0_barrier",
-        c0_barrier_core,
-        donate_argnums=(2, 3),
-    )
-    op.register_fake(
-        lambda qn, qp, c0n, c0r: (
-            torch.empty_like(qn),
-            torch.empty_like(qp),
-            torch.empty_like(c0n),
-            torch.empty_like(c0r),
-        )
-    )
-    return op
-
-
-# Registered once at import (outside Dynamo) so compiled forwards emit the
-# scheduling barrier op directly without tracing into pallas.jax_op.
-_C0_BARRIER_OP = _build_c0_barrier_op()
-
-
 def _build_c0_prepare_slot_op(
     layer: VllmTPUMLAAttention,
     *,
@@ -1492,11 +1460,9 @@ def forward_pp4_mla_wrapper(
                     rotary_dim=rotary_emb.rotary_dim,
                     is_neox_style=is_neox,
                 ).to(dtype=q_pe_dtype)
-            # Anchor Chunk-0 SC gather completion alongside q_b_proj + q_pe RoPE
-            # so XLA schedules it ahead of W_UK_T's SparseCore data formatting.
-            q_nope, q_pe, c0_nope, c0_rope = _C0_BARRIER_OP(
-                q_nope, q_pe, c0_nope, c0_rope
-            )
+            # Let Chunk-0 SC gather overlap both q_b_proj + q_pe RoPE and
+            # W_UK_T (project_q_nope inside attend_from_chunk0) before attend_op
+            # consumes c0_nope/c0_rope.
             attn_out = mla_attn.attend_from_chunk0(
                 kv_cache[0],
                 (q_nope, q_pe),
