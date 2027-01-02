@@ -409,6 +409,18 @@ def calculate_block_sizes(
         if batch_size == 0:
             raise ValueError("Cannot find batch size that fits within VMEM limit.")
 
+        # Page-aligned tile may not fit VMEM at batch_size=1: set bq to mxu^2 / bkv.
+        # HEAD_ALONG_SUBLANE only (SEQ_ALONG_LANE needs bq > num_lanes); v7x only,
+        # TODO(https://github.com/vllm-project/vllm-torchtpu/issues/5158).
+        if (
+            fixed_bq_sz is None
+            and tpu_info.generation == 7
+            and serve_cfgs.kv_layout == configs.KVLayout.HEAD_ALONG_SUBLANE
+            and calculate_vmem_usage(batch_size, bq_sz, bkv_sz)
+            > capped_vmem_limit_bytes
+        ):
+            bq_sz = max(1, mxu_column_size * mxu_column_size // bkv_default)
+
         # Step 2: Increase block sizes until the kernel is unable to fit into VMEM.
         max_seq_len = serve_cfgs.pages_per_seq * serve_cfgs.page_size
         while (
