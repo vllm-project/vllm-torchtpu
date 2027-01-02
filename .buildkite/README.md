@@ -238,7 +238,7 @@ file's v7x-only `if` (`*v7x_only` or `*nightly_v7x_only` in
 The sharded steps of `pipeline_cpu.yml` and `pipeline_tests.yml` report to one
 Test Engine suite, `tpu-ci`. Each step sets a distinct `location-prefix`
 (`cpu-pr/`, `cpu-nightly/`, and `${TPU_GENERATION}/<lane>/` such as
-`v7x/general-pr/` and `v7x/multichip-pr/`), so the suite records each lane's
+`v7x/general-pr/`, `v7x/llm-pr/`, and `v7x/multichip-pr/`), so the suite records each lane's
 and generation's test durations under its own paths (`v7x/general-pr/tests/...`,
 `cpu-pr/tests/...`) and bktec balances every step's shards on its own
 durations. A new generation gets its prefix from `TPU_GENERATION`. Only
@@ -475,8 +475,12 @@ choice from the PR's changed files, using the rules in `ci_paths.yaml`:
 - A docs file (`select_pr_tests.DOCS_RE`, the same pattern that makes
   `bootstrap.py` skip CI for a docs-only change) or a path under `cpu_only`
   needs no TPU step.
-- A test file under `tests/` needs the two PR unit-test steps that collect it
-  (`unit_tests_general_pr` and `unit_tests_multichip_pr`;
+- A test file under `tests/` needs the PR unit-test steps that collect it
+  (`unit_tests_general_pr` and `unit_tests_multichip_pr`; shared-engine E2E
+  files under `tests/entrypoints/llm/`,
+  `tests/models/qwen4_exp/test_qwen4_exp_tiny_e2e.py`, and
+  `tests/models/qwen4_exp/test_qwen4_exp_mtp_tiny_e2e.py` map to
+  `unit_tests_llm_pr` and `unit_tests_multichip_pr`;
   `test_speculative_decoding.py` maps to its own two steps). A test file under
   `tests/models/<model>/experimental/` needs no selectable step: those steps
   leave it out, and the experimental model-folder steps that run it are not
