@@ -438,15 +438,15 @@ class NativeScGatherTest(absltest.TestCase):
 
         rng = np.random.default_rng(20270102)
         num_pages, page_size, topk = 8, 256, 2048
-        phys_rows = page_size * 9 // 8
         cache_tokens = num_pages * page_size
-        unified_np = rng.integers(
-            0, 2**32, (num_pages, phys_rows, 128), dtype=np.uint32
+        nope_u8 = rng.integers(0, 256, (num_pages, page_size, 4, 128), dtype=np.uint8)
+        rope_u8 = rng.integers(0, 256, (num_pages, page_size, 64), dtype=np.uint8)
+        unified_np = native_sc_cache_layout.pack_unified_cache(
+            nope_u8, rope_u8, page_size=page_size
         )
         unified_cache = jnp.asarray(unified_np)
-        flat_tokens = unified_np.reshape(cache_tokens, 144)
-        flat_nope = flat_tokens[:, :128]
-        flat_rope_u8 = np.pad(flat_tokens[:, 128:].view(np.uint8), ((0, 0), (0, 64)))
+        flat_nope = native_sc_cache_layout.pack_nope(nope_u8).reshape(cache_tokens, 128)
+        flat_rope_u8 = np.pad(rope_u8.reshape(cache_tokens, 64), ((0, 0), (0, 64)))
         edges = [0, 1, 63, 64, 65, 511, 512, 513, 1024, 1025, 1536, 2048]
         for rows in (16, 32, 48, 64):
             lengths = np.resize(np.array(edges, np.int32), rows)
