@@ -29,8 +29,10 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, cast
 
 import torch
+from vllm.distributed import tensor_model_parallel_all_gather
 from vllm.lora.layers import LogitsProcessorWithLoRA
 
+from vllm_torchtpu.layers.adapter import lm_head_top1
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner import token_id_logprobs
 
@@ -177,8 +179,40 @@ def top_tokens(owner: torch.nn.Module, hidden_states: torch.Tensor) -> torch.Ten
         # base layer and drop the lm_head LoRA delta. Take the argmax of the
         # wrapper's logits, which include the delta.
         return torch.argmax(processor(head, hidden_states, bias), dim=-1, keepdim=True)
+    if lm_head_top1.supports(processor, head, hidden_states, with_logits=False):
+        return _kernel_top_tokens(processor, head, hidden_states)
     tokens = processor.get_top_tokens(head, hidden_states, bias)
     return tokens.to(torch.int64).view(-1, 1)
+
+
+def _kernel_top_tokens(
+    processor: LogitsProcessor,
+    head: VocabParallelEmbedding,
+    hidden_states: torch.Tensor,
+) -> torch.Tensor:
+    """``LogitsProcessor.get_top_tokens`` with the shard's projection and
+    local max fused in one kernel: the same columns masked, the same
+    first-index ties and the same cross-rank reduction of (value, id) pairs."""
+    shard = head.num_embeddings_per_partition
+    vocab_start = cast(torch.Tensor, head.org_vocab_start_index)
+    num_padding = cast(torch.Tensor, head.num_org_vocab_padding)
+    valid = torch.clamp(
+        torch.minimum(shard - num_padding, processor.org_vocab_size - vocab_start),
+        0,
+        shard,
+    )
+    local_max, local_idx = lm_head_top1.shard_top1(
+        head, hidden_states, valid, with_logits=False
+    )
+    global_idx = local_idx.to(torch.int64) + vocab_start
+    if head.tp_size == 1:
+        return global_idx
+    pair = torch.cat([local_max, global_idx.float()], dim=-1)
+    gathered = tensor_model_parallel_all_gather(pair, dim=-1).view(
+        hidden_states.shape[0], head.tp_size, 2
+    )
+    rank = gathered[:, :, 0].argmax(dim=-1, keepdim=True)
+    return gathered[:, :, 1].gather(dim=-1, index=rank).to(torch.int64)
 
 
 def log_step_path(is_spec_step: bool, req_ids: Sequence[str | None]) -> None:

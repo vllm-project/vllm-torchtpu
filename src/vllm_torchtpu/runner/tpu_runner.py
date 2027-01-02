@@ -87,7 +87,11 @@ from vllm.v1.outputs import (
 )
 
 from vllm_torchtpu import envs, model_features, rope_in_graph_flag, rope_patch, utils
-from vllm_torchtpu.additional_config_flags import moe_routing_counts_dir
+from vllm_torchtpu.additional_config_flags import (
+    LM_HEAD_HIDDEN_MAJOR_KEY,
+    additional_config_bool,
+    moe_routing_counts_dir,
+)
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.compilation.decorators import tpu_compile
@@ -7323,6 +7327,30 @@ class TPUModelRunner(GPUModelRunner):
                     f"over the TP group); this {type(drafter).__name__} draft is "
                     "not one. Unset TPU_DP_VOCAB_PARALLEL for this draft."
                 )
+
+        if (
+            self._pp_is_last
+            and not self.is_pooling_model
+            and additional_config_bool(self.vllm_config, LM_HEAD_HIDDEN_MAJOR_KEY)
+        ):
+            # After the drafter loads, so a draft head sharing the target's
+            # weight is relayouted with it.
+            drafter = self.drafter
+            draft_model = (
+                drafter.draft_model
+                if isinstance(drafter, (DFlashProposer, Eagle3Proposer))
+                else None
+            )
+            runner_utils.relayout_lm_heads(
+                self.model,
+                draft_model,
+                draft_model=draft_model,
+                draft_top1_rows=(
+                    drafter._max_loop_bucket()
+                    if isinstance(drafter, Eagle3Proposer)
+                    else 0
+                ),
+            )
 
         if rope_in_graph_flag.in_graph_enabled(self.vllm_config):
             # After any draft loads, so the sweep also covers the draft model.

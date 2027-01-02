@@ -113,6 +113,7 @@ if TYPE_CHECKING:
     TPU_MOE_EP_HIER_RS: str = "off"
     TPU_MOE_EP_HIER_RS_FP8_STATIC_SCALE: float | None = None
     USE_MOE_FUSED_EP_KERNEL: bool = False
+    TPU_GATE_LINEAR_BF16_K_MAJOR: bool = False
     TPU_USE_ROUTING_MOE: bool = False
     MOE_FUSED_EP_KERNEL_IMPL: str | None = None
     MOE_FUSED_EP_ENABLE_W4A8: bool = False
@@ -914,6 +915,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Run expert-parallel MoE layers with tokamax's routing_moe kernel
     # (layers/adapter/routing_moe.py). Exclusive with USE_MOE_FUSED_EP_KERNEL.
     "TPU_USE_ROUTING_MOE": env_bool("TPU_USE_ROUTING_MOE"),
+    # Opt-in K-major [H, E] weight storage for bias-free bf16 MoE router gates
+    # via VllmUnquantizedLinearMethod. Reduction order can differ from [E, H]
+    # (not yet covered by a tpu_test). Default False.
+    "TPU_GATE_LINEAR_BF16_K_MAJOR": env_bool(
+        "TPU_GATE_LINEAR_BF16_K_MAJOR", default=False
+    ),
     # Explicit implementation selection also enables fused EP. When unset,
     # preserve the legacy enable flag and v2 behavior. Adaptive owns its
     # admission, automatically supports FP4 and never falls back to GMM.
