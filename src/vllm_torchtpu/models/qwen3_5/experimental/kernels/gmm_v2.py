@@ -1711,6 +1711,12 @@ DEFAULT_MLP_TILE_ROWS = 64
 MLP_WEIGHT_DTYPES = tuple(
     jnp.dtype(d) for d in (jnp.float4_e2m1fn, jnp.float8_e4m3fn, jnp.int8)
 )
+# Most gate/up weight bytes per column part of an expert when the caller of
+# gmm_v2_mlp or gmm_v2_mlp_scatter passes no part count: a part's matmul starts
+# once its copy has landed, while the copies of the parts after it stream.
+# Timed on v7x with fp8 experts at the Qwen3.8 decode shape, where fp4
+# experts keep 2 parts; other generations take the same size.
+MLP_PART_BYTES = 8 * 1024 * 1024
 # gmm_v2_mlp's and gmm_v2_mlp_scatter's VMEM limit when the caller passes none,
 # as a fraction of capacity. Above gmm_v2's default: the slots hold one
 # expert's whole gate/up and down weights next to the row tiles and the matmul
@@ -1824,6 +1830,43 @@ def mlp_vmem_bytes(cfgs: MlpConfigs, stage: ScatterStage | None = None) -> int:
     return weights + scales + rows + accumulators
 
 
+def _mlp_part_reason(
+    size_inter: int, num_parts: int, num_lanes: int, mxu_size: int
+) -> str | None:
+    """Why the fused kernel cannot split ``size_inter`` gate/up columns into
+    ``num_parts`` parts, or None."""
+    if size_inter % num_parts:
+        return f"intermediate size {size_inter} splits unevenly in {num_parts}"
+    part = size_inter // num_parts
+    # Each part holds whole MXU-wide column blocks (interleaved gate/up).
+    if (2 * part) % mxu_size or part % num_lanes:
+        return (
+            f"gate/up part of {part} columns holds partial "
+            f"{mxu_size}-wide interleaved blocks or {num_lanes}-lane tiles"
+        )
+    return None
+
+
+def default_mlp_parts(up: GmmConfigs) -> int:
+    """Gate/up parts when the caller passes none: the fewest valid parts that
+    hold at most MLP_PART_BYTES of gate and up weights each, else the most
+    valid parts (1 if no count is valid, which `make_mlp_configs` refuses)."""
+    tpu_info = pltpu.get_tpu_info()
+    lanes, mxu_size = tpu_info.num_lanes, tpu_info.mxu_column_size
+    size_inter = up.out_size_n
+    bits = jax.dtypes.itemsize_bits(up.rhs_cfgs.quant_dtype or up.rhs_cfgs.dtype)
+    weight_bytes = up.dims.size_k * up.dims.size_n * bits // 8
+    valid = [
+        p
+        for p in range(1, size_inter + 1)
+        if _mlp_part_reason(size_inter, p, lanes, mxu_size) is None
+    ]
+    if not valid:
+        return 1
+    target = pl.cdiv(weight_bytes, MLP_PART_BYTES)
+    return next((p for p in valid if p >= target), valid[-1])
+
+
 def _mlp_argument_reason(
     w1_scale: jax.Array | None, w2_scale: jax.Array | None, fuse_act: str | None
 ) -> str | None:
@@ -1850,7 +1893,7 @@ def make_mlp_configs(
     group_offset: jax.Array,
     *,
     fuse_act: str | None,
-    num_parts: int,
+    num_parts: int | None,
     down_parts: int,
     buckets: tuple[int, ...] | None = None,
     tile_rows: int | None = None,
@@ -1862,8 +1905,11 @@ def make_mlp_configs(
     """Configs of the fused gate/up + down kernel, or why it does not apply.
 
     The two projections keep the tiles `gmm_v2` picks for them; the fused
-    kernel's row tile is at most either projection's. It requires a fused
-    activation, one k and one n tile for each projection, FP32 scales of shape
+    kernel's row tile is at most either projection's. ``num_parts`` None takes
+    `default_mlp_parts`. It requires a fused activation, one k tile for each
+    projection (so every column sums its k blocks in `gmm_v2`'s order; the
+    kernel splits the columns into its own parts, whatever n tiles `gmm_v2`
+    picks, except that fp4 weights need one n tile as well), FP32 scales of shape
     [size_group, num_blocks, 1, n] applied after the matmul (blocks of at least
     the MXU column size), unquantized activations, unpacked weights of a dtype
     in MLP_WEIGHT_DTYPES, a w2 that takes every gate/up output column, and
@@ -1876,10 +1922,9 @@ def make_mlp_configs(
     if reason is not None:
         return reason
 
-    # Tiles as gmm_v2 picks them with its default VMEM limit. Its tile budget
-    # counts three buffers of each projection's weight tile, so with one weight
-    # tile per projection, the one copy of both projections' weights this
-    # kernel holds stays within two thirds of that limit.
+    # Tiles as gmm_v2 picks them with its default VMEM limit: the row tiles
+    # and the k tiling of the two-kernel path this kernel reproduces, and the
+    # n tiling fp4 weights need (below).
     tiling_limit_bytes = int(
         pltpu.get_tpu_info().vmem_capacity_bytes * DEFAULT_VMEM_LIMIT_FRACTION
     )
@@ -1935,6 +1980,8 @@ def make_mlp_configs(
         buckets = DEFAULT_MLP_BUCKETS
     # Buckets of the row tile or larger collapse into the tile.
     buckets = tuple(sorted({b for b in buckets if b < tile_m})) + (tile_m,)
+    if num_parts is None:
+        num_parts = default_mlp_parts(up)
     cfgs = MlpConfigs(
         up=up,
         down=down,
@@ -1961,18 +2008,21 @@ def make_mlp_configs(
             return f"{name} activations quantize to {c.lhs_cfgs.quant_dtype}"
         if c.tiles.tile_k != c.dims.size_k:
             return f"{name} tile_k={c.tiles.tile_k} splits size_k={c.dims.size_k}"
-        if c.tiles.tile_n * (2 if c.fuse_act else 1) != c.dims.size_n:
-            return f"{name} tile_n={c.tiles.tile_n} splits size_n={c.dims.size_n}"
-    if up.out_size_n % num_parts:
-        return f"intermediate size {up.out_size_n} splits unevenly in {num_parts}"
+        # mlp_vmem_bytes counts fp4 weights at 4 bits per element, while the
+        # compiled kernel holds about as much VMEM for them as for fp8 weights
+        # of the same shape (measured on v7x), so fp4 experts also need one n
+        # tile per projection.
+        split_n = c.tiles.tile_n * (2 if c.fuse_act else 1) != c.dims.size_n
+        if split_n and jax.dtypes.itemsize_bits(c.rhs_cfgs.dtype) < 8:
+            return (
+                f"{name} tile_n={c.tiles.tile_n} splits size_n={c.dims.size_n} "
+                f"of {c.rhs_cfgs.dtype} weights"
+            )
+    reason = _mlp_part_reason(up.out_size_n, num_parts, num_lanes, mxu_size)
+    if reason is not None:
+        return reason
     if down.dims.size_n % down_parts:
         return f"output size {down.dims.size_n} splits unevenly in {down_parts}"
-    # Each part holds whole MXU-wide column blocks (interleaved gate/up).
-    if (2 * cfgs.part_size) % mxu_size or cfgs.part_size % num_lanes:
-        return (
-            f"gate/up part of {cfgs.part_size} columns holds partial "
-            f"{mxu_size}-wide interleaved blocks or {num_lanes}-lane tiles"
-        )
     if cfgs.down_part_size % mxu_size:
         return (
             f"down part of {cfgs.down_part_size} columns is not a multiple of "
@@ -3295,7 +3345,7 @@ def mlp_unsupported_reason(
     group_sizes: jax.Array,
     *,
     fuse_act: str | None,
-    num_parts: int = 2,
+    num_parts: int | None = None,
     down_parts: int = 1,
     buckets: tuple[int, ...] | None = None,
     tile_rows: int | None = None,
@@ -3438,7 +3488,7 @@ def gmm_v2_mlp(
     group_offset: jax.Array | None = None,  # int32[1]
     *,
     fuse_act: str,
-    num_parts: int = 2,
+    num_parts: int | None = None,
     down_parts: int = 1,
     buckets: tuple[int, ...] | None = None,
     tile_rows: int | None = None,
@@ -3449,9 +3499,10 @@ def gmm_v2_mlp(
     """`gmm_v2(gmm_v2(lhs, w1, fuse_act), w2)` in one kernel, same results.
 
     Rows past the routed rows are not written, as in `gmm_v2` without zero
-    initialization. Takes no bias and no global scale. Raises ValueError naming
-    the input it does not support (see `make_mlp_configs`);
-    `mlp_unsupported_reason` tells beforehand.
+    initialization. ``num_parts``: the gate/up weights' column parts per
+    expert (None: `default_mlp_parts`). Takes no bias and no global scale.
+    Raises ValueError naming the input it does not support (see
+    `make_mlp_configs`); `mlp_unsupported_reason` tells beforehand.
     """
 
     size_m = lhs.shape[0]
@@ -3492,6 +3543,7 @@ def gmm_v2_mlp(
     up, down = cfgs.up, cfgs.down
     dims = up.dims
     sub = dims.size_lhs_sublane
+    num_parts = cfgs.num_parts
     part = cfgs.part_size
     down_part = cfgs.down_part_size
     size_n = down.dims.size_n
@@ -3867,7 +3919,7 @@ def gmm_v2_mlp_scatter(
     num_members: int | tuple[int, ...],
     collective_id: int,
     fuse_act: str,
-    num_parts: int = 2,
+    num_parts: int | None = None,
     buckets: tuple[int, ...] | None = None,
     tile_rows: int | None = None,
     vmem_limit_bytes: int | None = None,
@@ -3942,6 +3994,7 @@ def gmm_v2_mlp_scatter(
     `gm % stage_slots` (a tile of rows each); a tile first waits until the
     rows staged in its slot `stage_slots` tiles earlier have left. More
     slots let the sends fall further behind the compute (same result).
+    `num_parts`: as `gmm_v2_mlp`'s (the down weights stay one part).
     """
 
     reason = _mlp_argument_reason(w1_scale, w2_scale, fuse_act)
@@ -4041,6 +4094,7 @@ def gmm_v2_mlp_scatter(
         raise ValueError(reason)
     if wave and (reason := _wave_lhs_reason(cfgs)) is not None:
         raise ValueError(reason)
+    num_parts = cfgs.num_parts
     part = cfgs.part_size
     size_n = down.dims.size_n
     row_sub = SCATTER_ROW_SUBLANES

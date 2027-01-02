@@ -225,10 +225,25 @@ def row_errors(got, base):
     return rows.mean(), rows.max(), whole
 
 
-def expert_weights(key, groups, hidden, inter):
+def fp8_block_weights(w, block=256):
+    """w [g, k, n] as fp8 e4m3 with one f32 scale per `block` rows of each
+    column: (weights, scales [g, k / block, 1, n])."""
+    g, k, n = w.shape
+    blocks = w.reshape(g, k // block, block, n)
+    scale = jnp.max(jnp.abs(blocks), axis=2, keepdims=True) / 448.0
+    scale = jnp.where(scale > 0, scale, 1.0)
+    q = (blocks / scale).astype(jnp.float8_e4m3fn).reshape(g, k, n)
+    return q, scale.astype(jnp.float32)
+
+
+def expert_weights(key, groups, hidden, inter, weight_dtype=jnp.float4_e2m1fn):
     k1, k2 = jax.random.split(key)
     w1 = jax.random.normal(k1, (groups, hidden, 2 * inter)) / 8
     w2 = jax.random.normal(k2, (groups, inter, hidden)) / 8
+    if weight_dtype == jnp.float8_e4m3fn:
+        w1, s1 = fp8_block_weights(w1)
+        w2, s2 = fp8_block_weights(w2)
+        return w1, w2, s1, s2
     w1, s1 = quantize_to_native_fp4_kmajor(w1, 256, pack=False)
     w2, s2 = quantize_to_native_fp4_kmajor(w2, 256, pack=False)
     return w1, w2, s1, s2
@@ -323,23 +338,30 @@ def _route_order_runs(sizes):
     return runs
 
 
+FP4, FP8 = jnp.float4_e2m1fn, jnp.float8_e4m3fn
+
+
 @pytest.mark.timeout(900, method="thread")
 @pytest.mark.multichip
 @pytest.mark.parametrize(
-    "layout, num_rows, regions, hidden",
+    "layout, num_rows, regions, hidden, weight_dtype",
     [
-        ("single", NUM_ROWS, 0, HIDDEN),
+        ("single", NUM_ROWS, 0, HIDDEN, FP4),
         # Two blocks of fp8 row words per row, as at the decode shapes.
-        ("single", NUM_ROWS, 0, 2 * HIDDEN),
-        ("members", NUM_ROWS, 0, HIDDEN),
-        ("tail", NUM_ROWS, 0, HIDDEN),
-        ("tail", WHOLE_GROUP_ROWS, 0, HIDDEN),
-        ("members", NUM_ROWS, 8, HIDDEN),
-        ("tail", NUM_ROWS, 8, HIDDEN),
-        ("members", NUM_ROWS, RUN_SLOTS, HIDDEN),
+        ("single", NUM_ROWS, 0, 2 * HIDDEN, FP4),
+        ("members", NUM_ROWS, 0, HIDDEN, FP4),
+        ("tail", NUM_ROWS, 0, HIDDEN, FP4),
+        ("tail", WHOLE_GROUP_ROWS, 0, HIDDEN, FP4),
+        ("members", NUM_ROWS, 8, HIDDEN, FP4),
+        ("tail", NUM_ROWS, 8, HIDDEN, FP4),
+        ("members", NUM_ROWS, RUN_SLOTS, HIDDEN, FP4),
+        ("members", NUM_ROWS, 8, HIDDEN, FP8),
+        ("tail", NUM_ROWS, 0, HIDDEN, FP8),
     ],
 )
-def test_wave_lhs_matches_gathered_rows(layout, num_rows, regions, hidden):
+def test_wave_lhs_matches_gathered_rows(
+    layout, num_rows, regions, hidden, weight_dtype
+):
     """Every output row close to the gathered-rows kernel's, over three back
     to back calls (a wave semaphore left unbalanced corrupts or hangs the
     next one): one member, eight members, and (2 DP x 4 TP) members with the
@@ -351,7 +373,8 @@ def test_wave_lhs_matches_gathered_rows(layout, num_rows, regions, hidden):
     land in route order, given to the kernel as one sender's runs. With
     ``regions`` senders (8, or one per run table slot: RUN_SLOTS), the same
     rows also land in their sender regions and the kernel gathers each tile
-    from its runs: bitwise the route-order rows' results."""
+    from its runs: bitwise the route-order rows' results. With fp4 experts,
+    and with fp8 experts (block-256 scales)."""
     devices = require_tpu_sc()
     n = N_DEV
     if layout == "tail":
@@ -365,7 +388,9 @@ def test_wave_lhs_matches_gathered_rows(layout, num_rows, regions, hidden):
         layout, rng, num_rows
     )
     groups = len(SIZES)
-    w1, w2, s1, s2 = expert_weights(jax.random.key(5), groups, hidden, INTER)
+    w1, w2, s1, s2 = expert_weights(
+        jax.random.key(5), groups, hidden, INTER, weight_dtype
+    )
     words = np.stack([fp8_words(rng, TOKENS, hidden) for _ in range(n)])
     if tail is None:
         # One token's rows all NaNs: only its routes' rows may differ. Its rows
@@ -520,7 +545,9 @@ DECODE_TOPK = 10
 DECODE_OWNED = 32
 
 
-def decode_kernel_program(stage_slots, vmem_limit_bytes=None):
+def decode_kernel_program(
+    stage_slots, vmem_limit_bytes=None, weight_dtype=jnp.float4_e2m1fn
+):
     """The 2 DP x 4 TP program of one expert kernel call at the decode shape
     on landing rows, and its abstract operands (nothing is allocated)."""
     devices = require_tpu_sc()
@@ -538,8 +565,8 @@ def decode_kernel_program(stage_slots, vmem_limit_bytes=None):
         ((WHOLE_GROUP_ROWS,), i32),  # dest_row
         ((1,), i32),  # me
         ((1,), i32),  # expected
-        ((groups, hidden, 2 * inter), jnp.float4_e2m1fn),  # w1
-        ((groups, inter, hidden), jnp.float4_e2m1fn),  # w2
+        ((groups, hidden, 2 * inter), weight_dtype),  # w1
+        ((groups, inter, hidden), weight_dtype),  # w2
         ((groups, hidden // 256, 1, 2 * inter), f32),  # s1
         ((groups, inter // 256, 1, hidden), f32),  # s2
         ((tp * blk, 16, hidden // 16), jnp.bfloat16),  # shared partials
@@ -609,12 +636,14 @@ def decode_kernel_program(stage_slots, vmem_limit_bytes=None):
 
 
 @pytest.mark.multichip
+@pytest.mark.parametrize("weight_dtype", [jnp.float4_e2m1fn, jnp.float8_e4m3fn])
 @pytest.mark.parametrize("stage_slots", [2, 3, 4])
-def test_wave_lhs_compiles_at_the_decode_shape(stage_slots):
+def test_wave_lhs_compiles_at_the_decode_shape(stage_slots, weight_dtype):
     """The expert kernel with the owner tail, the shared partials and fp8
     combine rows fits VMEM at the DP 16 x TP 4 decode's per-member shape, with 2,
-    3 and 4 row stage slots (compiled only)."""
-    prog, args = decode_kernel_program(stage_slots)
+    3 and 4 row stage slots, with fp4 experts and with fp8 experts, whose
+    48 MiB of weights per expert leave the least room (compiled only)."""
+    prog, args = decode_kernel_program(stage_slots, weight_dtype=weight_dtype)
     lowered = prog.lower(*args)
     assert f"-s{stage_slots}-c0" in lowered.as_text()
     lowered.compile()
