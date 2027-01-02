@@ -51,6 +51,10 @@ Configs are shell files in `configs/`. Add your own by copying an existing one.
 
 ## Regression Checks
 
+By default, performance CI runs each workload once (`BENCHMARK_WARMUP_RUNS=0`).
+For `qwen3-32b-tp8-offload-prefix`, CI explicitly sets `BENCHMARK_WARMUP_RUNS=1`
+to populate the prefix cache before measuring KV offload and reuse.
+
 CI (`.buildkite/pipeline_perf.yml`) runs `check_regression.py` against the same
 live server: once for performance, and once for each accuracy task.
 

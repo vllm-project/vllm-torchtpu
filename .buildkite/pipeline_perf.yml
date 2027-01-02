@@ -79,7 +79,6 @@ x-general-suite-env: &general_suite_env
   SHAPE: *shape_multi
   TPU_ACCELERATOR_TYPE: "${TPU_ACCELERATOR_TYPE:-tpu7x}"
   VLLM_ENGINE_READY_TIMEOUT_S: "7200"
-  BENCHMARK_WARMUP_RUNS: "1"
 
 steps:
   - group: "Perf and Eval on TPU"
@@ -122,7 +121,6 @@ steps:
           # run_eval_flow.sh picks the chip's perf baselines with it, and stops
           # when it cannot read the chip.
           TPU_ACCELERATOR_TYPE: "${TPU_ACCELERATOR_TYPE:-tpu7x}"
-          BENCHMARK_WARMUP_RUNS: "1"
         plugins:
           - *kube_plugin
         commands:
@@ -137,7 +135,6 @@ steps:
         env:
           SHAPE: *shape_single
           TPU_ACCELERATOR_TYPE: "${TPU_ACCELERATOR_TYPE:-tpu7x}"
-          BENCHMARK_WARMUP_RUNS: "1"
         plugins:
           - *kube_plugin
         commands:
@@ -186,7 +183,6 @@ steps:
           SHAPE: *shape_multi
           TPU_ACCELERATOR_TYPE: "${TPU_ACCELERATOR_TYPE:-tpu7x}"
           VLLM_ENGINE_READY_TIMEOUT_S: "7200"
-          BENCHMARK_WARMUP_RUNS: "1"
           TPU_MAX_RUNTIME_SECONDS: *eval_runtime
         plugins:
           - *kube_plugin
@@ -202,7 +198,6 @@ steps:
           SHAPE: *shape_multi
           TPU_ACCELERATOR_TYPE: "${TPU_ACCELERATOR_TYPE:-tpu7x}"
           VLLM_ENGINE_READY_TIMEOUT_S: "7200"
-          BENCHMARK_WARMUP_RUNS: "1"
         plugins:
           - *kube_plugin
         commands:
@@ -218,6 +213,7 @@ steps:
           SHAPE: *shape_multi
           TPU_ACCELERATOR_TYPE: "${TPU_ACCELERATOR_TYPE:-tpu7x}"
           VLLM_ENGINE_READY_TIMEOUT_S: "7200"
+          # Populate the prefix cache before measuring KV offload and reuse.
           BENCHMARK_WARMUP_RUNS: "1"
         plugins:
           - *kube_plugin
@@ -234,7 +230,6 @@ steps:
           SHAPE: *shape_multi
           TPU_ACCELERATOR_TYPE: "${TPU_ACCELERATOR_TYPE:-tpu7x}"
           VLLM_ENGINE_READY_TIMEOUT_S: "7200"
-          BENCHMARK_WARMUP_RUNS: "1"
           TPU_MAX_RUNTIME_SECONDS: *eval_runtime
         plugins:
           - *kube_plugin
@@ -249,7 +244,6 @@ steps:
           SHAPE: *shape_multi
           TPU_ACCELERATOR_TYPE: "${TPU_ACCELERATOR_TYPE:-tpu7x}"
           VLLM_ENGINE_READY_TIMEOUT_S: "7200"
-          BENCHMARK_WARMUP_RUNS: "1"
         plugins:
           - *kube_plugin
         commands:
@@ -280,7 +274,6 @@ steps:
           SHAPE: *shape_multi
           TPU_ACCELERATOR_TYPE: "${TPU_ACCELERATOR_TYPE:-tpu7x}"
           VLLM_ENGINE_READY_TIMEOUT_S: "7200"
-          BENCHMARK_WARMUP_RUNS: "1"
         plugins:
           - *kube_plugin
         commands:
@@ -293,7 +286,6 @@ steps:
           SHAPE: *shape_multi
           TPU_ACCELERATOR_TYPE: "${TPU_ACCELERATOR_TYPE:-tpu7x}"
           VLLM_ENGINE_READY_TIMEOUT_S: "7200"
-          BENCHMARK_WARMUP_RUNS: "1"
           # The eval reports rather than gates. Named in
           # common.sh's forward list, or the pod would never see it.
           EVAL_SOFT_FAIL: "1"
@@ -309,7 +301,6 @@ steps:
           SHAPE: *shape_multi
           TPU_ACCELERATOR_TYPE: "${TPU_ACCELERATOR_TYPE:-tpu7x}"
           VLLM_ENGINE_READY_TIMEOUT_S: "7200"
-          BENCHMARK_WARMUP_RUNS: "1"
           TPU_MAX_RUNTIME_SECONDS: *eval_runtime
           EVAL_SOFT_FAIL: "1"
         plugins:
@@ -330,7 +321,6 @@ steps:
         env:
           TPU_ACCELERATOR_TYPE: "${TPU_ACCELERATOR_TYPE:-tpu7x}"
           VLLM_ENGINE_READY_TIMEOUT_S: "14400"
-          BENCHMARK_WARMUP_RUNS: "1"
           # See common.sh: the compile and the capture together outgrow the pod's
           # ephemeral storage, and dshm is 128Gi.
           TMPDIR: "/dev/shm"
