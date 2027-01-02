@@ -136,6 +136,10 @@ def _make_runner(
         TPUModelRunner._prompt_logprob_rows_per_call,
         runner,
     )
+    runner._verify_logits_paddings = types.MethodType(
+        TPUModelRunner._verify_logits_paddings,
+        runner,
+    )
     runner.vllm_config = SimpleNamespace(
         parallel_config=runner.parallel_config,
         scheduler_config=runner.scheduler_config,
@@ -556,7 +560,6 @@ def _make_sample_runner(
         TPUModelRunner._plain_chunk_processors,
         TPUModelRunner._sample_spec_verify_chunk,
         TPUModelRunner._gather_spec_draft_probs,
-        TPUModelRunner.spec_bonus_and_target_logits,
         TPUModelRunner.spec_bonus_and_target_tokens,
         TPUModelRunner.spec_gather_bonus_and_target_logits,
         TPUModelRunner.spec_logprob_row_tokens,
