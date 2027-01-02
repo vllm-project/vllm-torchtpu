@@ -349,17 +349,34 @@ vocabulary-parallel LM-head sampling (off by default, `"off"`):
     runner logs how many sampled 64 candidates, 128 candidates and the full
     logits; at `DEBUG`, also how many verify chunks fell back to the
     vocabulary inside the program.
+- `"flash_nucleus"` enables `"greedy"` and, with `TP == 1`, samples other
+  requests with FlashNucleus (`layers/adapter/sample/flash_nucleus.py`). It
+  draws each token from the request's exact `top_k` / `top_p` distribution in
+  one pass over the LM head, without building the `[batch, vocab]` logits. It
+  is opt-in.
+  - With `TP > 1` it behaves like `"all"` (for non-speculative steps) and logs
+    one info line at load.
+  - Serves chunks of greedy, `top_k`, and `top_p` requests, also under
+    expert-parallel data parallelism.
+  - Chunks with a pure-temperature request or a `top_k` above 80 fall back to
+    full logits, which is faster for them.
+  - Needs an unquantized LM head without bias, whose weights and hidden states
+    are `bfloat16`, a hidden size that is a multiple of 128, and no
+    `head_dtype` override.
 
-Without speculative decoding, non-greedy steps that request `logprobs=0` (the
-sampled token's logprob and rank) stay on this path: each rank reduces its
-shard to the token's logit, a `logsumexp`, and a rank count. All-greedy steps
+Without speculative decoding, under `"all"` (or `"flash_nucleus"` at `TP > 1`),
+non-greedy steps that request `logprobs=0` (the sampled token's logprob and
+rank) stay on the sharded path: each rank reduces its shard to the token's
+logit, a `logsumexp`, and a rank count. At `TP == 1`, `"flash_nucleus"` keeps
+all logprobs steps (including `logprobs=0`) on full logits. All-greedy steps
 with `logprobs=0`, and steps with `logprobs > 0`, `logprob_token_ids`,
 structured outputs, `min_tokens`, `repetition_penalty`, or
 `thinking_token_budget`, fall back to full logits. Ineligible model/parallelism
-configs (`TP == 1`, LoRA LM heads, `TPU_DP_VOCAB_PARALLEL`, EP lockstep
-outside speculative verification, added vocab, an LM head vocabulary other
-than the logits', or custom `compute_logits`) log one warning at load and fall
-back to full logits.
+configs (`TP == 1` under `"all"`, speculative decoding under `"flash_nucleus"`,
+LoRA LM heads, `TPU_DP_VOCAB_PARALLEL`, EP lockstep with `TP > 1` outside
+speculative verification, added vocab, an LM head vocabulary other than the
+logits', or custom `compute_logits`) and LM heads `"flash_nucleus"` cannot
+serve log one warning at load and fall back to full logits.
 
 ---
 
