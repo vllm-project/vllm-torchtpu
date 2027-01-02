@@ -1336,7 +1336,8 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         )
 
         # Either reason to take the collectives from vLLM leaves the routing
-        # tensors local here, still holding this rank's own tokens.
+        # tensors local here, still holding this rank's own tokens. (The third
+        # reason, the fused EP kernel, returned above.)
         owns_collectives = moe_owns_collectives()
 
         if envs.TPU_MOE_SKIP_PADDED_TOKENS:

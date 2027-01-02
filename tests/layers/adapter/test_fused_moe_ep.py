@@ -1504,7 +1504,7 @@ def test_gemma4_router_admitted_only_with_caller_opt_in_and_folded_per_ep_rank()
         layer.moe_config.ep_rank = ep_rank
         folded = bridge.register_folded_w2_scale_buffer(layer)
         assert folded is not None
-        # Original scale must remain unmodified for small-batch fallback paths.
+        # Original scale parameter must remain unmodified.
         assert torch.equal(layer.w2_weight_scale_inv, orig_scale)
         expected_slice = per_expert_scale[
             ep_rank * local_experts : (ep_rank + 1) * local_experts

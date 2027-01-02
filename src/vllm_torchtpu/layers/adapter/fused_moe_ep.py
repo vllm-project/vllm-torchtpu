@@ -783,7 +783,8 @@ def register_folded_w2_scale_buffer(layer) -> torch.Tensor | None:
     Because ``w2`` is linear in its output channels, multiplying ``w2_scale[e]``
     by ``per_expert_scale[e]`` at weight-load time is algebraically equivalent
     to multiplying the top-k routing weight by ``per_expert_scale[e]`` at every
-    step, while leaving ``layer.w2_weight_scale_inv`` intact for fallback paths.
+    step, while leaving the checkpoint ``layer.w2_weight_scale_inv`` parameter
+    unmodified.
     """
     from vllm_torchtpu.layers.adapter import moe_routing
 
