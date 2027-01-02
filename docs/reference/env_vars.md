@@ -238,6 +238,7 @@ Both are off by default; set both (`--additional-config '{"tpu_moe_topk_weights_
 | `TPU_SPARSE_MLA_ROPE_LAYOUT` | `"sparsecore"` | Memory layout for Sparse MLA RoPE KV cache (`"sparsecore"` or `"tc"`). |
 | `TPU_SPARSE_MLA_CHUNK_TOKENS` | `None` | Query-token chunk size for Sparse MLA attention (each chunk gathers its tokens' top-k KV rows into one buffer and attends over it; unset keeps the kernel default of `64`). |
 | `USE_RPA_PIPELINED_DMA_STAGING` | `False` | Enables pipelined DMA staging in Ragged Paged Attention. |
+| `VLLM_TPU_RPA_TRANSPOSED_PV` | `False` | Enables the transposed P @ V path in RPA v3 for eligible prefill and mixed stages on TPU v6e+ (padded `head_dim` 128 or 256; bf16/bf16, bf16/fp8_e4m3fn, or fp32/fp32). Decode, `kv_update_only`, `head_dim=64`, batched RPA, and ineligible shapes stay on the baseline path. Temporary opt-in flag pending model accuracy evals and serving benchmarks; will be removed once enabled by default. |
 
 ### Sparse MLA SparseCore gather ring
 

@@ -154,6 +154,7 @@ if TYPE_CHECKING:
     TPU_PCP_TOPOLOGY_AWARE_MESH: bool = True
     USE_RPA_PIPELINED_DMA_STAGING: bool = False
     USE_PIPELINED_DMA_STAGING: bool = False
+    VLLM_TPU_RPA_TRANSPOSED_PV: bool = False
     VLLM_TPU_BLOCK_MAJOR_KV: bool = False
     TPU_EVICT_WEIGHTS_PAGE_CACHE: bool = False
     RUNAI_STREAMER_MEMORY_LIMIT: int | None = None
@@ -1135,6 +1136,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     or env_bool("USE_PIPELINED_DMA_STAGING")(),
     "USE_PIPELINED_DMA_STAGING": lambda: env_bool("USE_PIPELINED_DMA_STAGING")()
     or env_bool("USE_RPA_PIPELINED_DMA_STAGING")(),
+    # Enables the transposed P @ V path (S^T = K @ Q^T, O^T = V^T @ P^T) in
+    # RPA v3 for eligible prefill and mixed stages on TPU v6e+ (decode,
+    # kv_update_only, head_dim=64, batched RPA, and ineligible shapes/dtypes
+    # stay on the baseline path). Default off during migration pending
+    # before/after model accuracy evals (bf16 KV, fp8 KV, MTP acceptance
+    # length) and end-to-end serving benchmarks on v6e and TPU7x; remove once
+    # validated and enabled by default.
+    "VLLM_TPU_RPA_TRANSPOSED_PV": env_bool("VLLM_TPU_RPA_TRANSPOSED_PV", default=False),
     # Enables the block-major KV cache layout for Raiden offloading. Bundles all
     # attention layer fragments into a single contiguous array in HBM, collapsing
     # per-block transfers from F independent DMAs into a single hardware DMA.
