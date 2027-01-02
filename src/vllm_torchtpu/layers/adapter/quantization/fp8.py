@@ -1201,6 +1201,7 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         from vllm_torchtpu.layers.adapter.fused_moe_ep import (
             FUSED_MOE_EP_OP_ATTR,
             prebuild_fused_moe_ep,
+            register_folded_w2_scale_buffer,
             register_score_bias_buffer,
         )
 
@@ -1209,6 +1210,7 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             topk=layer.moe_config.experts_per_token,
             renormalize=layer.renormalize,
             activation=activation_str,
+            folds_per_expert_scale=True,
         )
         setattr(self, FUSED_MOE_EP_OP_ATTR, _ep_op)
         if _ep_op is not None:
@@ -1223,6 +1225,7 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             # 'score_bias'`. Passing the operand at the call site is not
             # sufficient on its own; it has to exist.
             register_score_bias_buffer(layer)
+            register_folded_w2_scale_buffer(layer)
         from vllm_torchtpu.layers.adapter.routing_moe import (
             ROUTING_MOE_OP_ATTR,
             prebuild_routing_moe,
@@ -1278,6 +1281,7 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         # `noaux_tc` router carries the bias and does not. The nvfp4 and mxfp4
         # methods already pass it.
         from vllm_torchtpu.layers.adapter.fused_moe_ep import (
+            folded_w2_scale_operand,
             fused_moe_ep,
             fused_moe_ep_supported,
             score_bias_operand,
@@ -1290,7 +1294,7 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
                 layer.w13_weight,
                 layer.w2_weight,
                 layer.w13_weight_scale_inv,
-                layer.w2_weight_scale_inv,
+                folded_w2_scale_operand(layer, layer.w2_weight_scale_inv),
                 router_logits,
                 score_bias_operand(layer),
                 is_sequence_parallel=layer.moe_config.is_sequence_parallel,

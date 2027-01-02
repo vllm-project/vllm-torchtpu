@@ -737,6 +737,87 @@ def _check_staged_scale_layouts(tables) -> None:
 # The buffer `register_score_bias_buffer` stages the bias operand under, and
 # the name callers read back to hand to `fused_moe_ep`.
 FUSED_MOE_EP_SCORE_BIAS_ATTR = "_tpu_fused_score_bias"
+# The buffer `register_folded_w2_scale_buffer` stages the per-expert-scaled
+# `w2_weight_scale_inv` under for layers whose router folds a static
+# `per_expert_scale` into routing weights (e.g. Gemma 4 26B MoE). Keeping the
+# folded copy separate leaves `layer.w2_weight_scale_inv` untouched.
+FUSED_MOE_EP_FOLDED_W2_SCALE_ATTR = "_tpu_fused_folded_w2_scale"
+
+
+def _extract_gemma4_per_expert_scale(layer) -> torch.Tensor | None:
+    """Returns Gemma 4's static ``[global_num_experts]`` ``per_expert_scale``
+    when ``layer.custom_routing_function`` is ``Gemma4Router.routing_function``
+    and the layer otherwise matches standard softmax+renormalize routing.
+
+    Returns ``None`` for all other custom routing functions so unsupported
+    routers still fail closed.
+    """
+    from vllm.model_executor.models.gemma4 import Gemma4Router
+
+    fn = getattr(layer, "custom_routing_function", None)
+    if getattr(fn, "__func__", None) is not Gemma4Router.routing_function:
+        return None
+    router = getattr(fn, "__self__", None)
+    if not isinstance(router, Gemma4Router):
+        return None
+    if not getattr(layer, "renormalize", False):
+        return None
+    if getattr(layer, "scoring_func", None) != "softmax":
+        return None
+    if float(getattr(layer, "routed_scaling_factor", 1.0)) != 1.0:
+        return None
+    if getattr(layer, "e_score_correction_bias", None) is not None:
+        return None
+    raw_scale = getattr(router, "per_expert_scale", None)
+    if raw_scale is None or not isinstance(raw_scale, torch.Tensor):
+        return None
+    if raw_scale.ndim != 1 or raw_scale.shape[0] != layer.global_num_experts:
+        return None
+    return raw_scale
+
+
+def register_folded_w2_scale_buffer(layer) -> torch.Tensor | None:
+    """Pre-fold Gemma 4's ``router.per_expert_scale`` into a staged copy of
+    ``layer.w2_weight_scale_inv`` for this rank's local experts.
+
+    Because ``w2`` is linear in its output channels, multiplying ``w2_scale[e]``
+    by ``per_expert_scale[e]`` at weight-load time is algebraically equivalent
+    to multiplying the top-k routing weight by ``per_expert_scale[e]`` at every
+    step, while leaving the checkpoint ``layer.w2_weight_scale_inv`` parameter
+    unmodified.
+    """
+    from vllm_torchtpu.layers.adapter import moe_routing
+
+    per_expert_scale = _extract_gemma4_per_expert_scale(layer)
+    if per_expert_scale is None:
+        return None
+    start = moe_routing.get_experts_start(layer)
+    if start is None:
+        raise ValueError(
+            "cannot fold per_expert_scale without an expert-parallel shard offset"
+        )
+    w2_scale = layer.w2_weight_scale_inv
+    local_experts = w2_scale.shape[0]
+    end = start + local_experts
+    local_scale = per_expert_scale.detach()[start:end].to(
+        device=w2_scale.device, dtype=torch.float32
+    )
+    broadcast_shape = (local_experts, *([1] * (w2_scale.ndim - 1)))
+    folded = (
+        (w2_scale.detach().to(torch.float32) * local_scale.reshape(broadcast_shape))
+        .to(w2_scale.dtype)
+        .contiguous()
+    )
+    layer.register_buffer(FUSED_MOE_EP_FOLDED_W2_SCALE_ATTR, folded, persistent=False)
+    if folded.device.type == "tpu":
+        synchronize_tensors([folded])
+    return folded
+
+
+def folded_w2_scale_operand(layer, w2_scale: torch.Tensor) -> torch.Tensor:
+    """Returns the pre-folded ``w2_scale`` buffer if staged, else ``w2_scale``."""
+    staged = getattr(layer, FUSED_MOE_EP_FOLDED_W2_SCALE_ATTR, None)
+    return w2_scale if staged is None else staged
 
 
 def register_score_bias_buffer(layer) -> torch.Tensor | None:
@@ -836,6 +917,7 @@ def prebuild_fused_moe_ep(
     rhs_qb=None,
     weights=None,
     supplies_hash_ids=False,
+    folds_per_expert_scale=False,
 ) -> Any | None:
     """Resolve the mesh and build the fused-EP op for one layer.
 
@@ -854,6 +936,12 @@ def prebuild_fused_moe_ep(
     layer under a method that is not would route every token by top-k instead,
     silently. So the layer's table alone does not admit it; the caller's
     promise does.
+
+    `folds_per_expert_scale` says the caller folds a static per-expert routing
+    scale (such as Gemma 4's ``per_expert_scale``) into its staged ``w2`` scale
+    operand and passes that folded operand to ``fused_moe_ep``. Callers that do
+    not (such as NVFP4 and MXFP4) leave this False so such layers are refused
+    rather than silently dropping the per-expert scale.
 
     For FP4, each scale table is read in the layout torch_tpu will stage it
     in (`_scales_expert_second_minor`), so no caller has to predict it.
@@ -999,6 +1087,7 @@ def prebuild_fused_moe_ep(
         weight_format=weight_format,
         rhs_qb=rhs_qb,
         supplies_hash_ids=supplies_hash_ids,
+        folds_per_expert_scale=folds_per_expert_scale,
     )
     if reason is not None:
         logger.warning_once("Fused EP MoE not engaged: %s", reason)
@@ -1076,6 +1165,7 @@ def fused_moe_ep_unsupported_reason(
     weight_format="fp8",
     rhs_qb=None,
     supplies_hash_ids=False,
+    folds_per_expert_scale=False,
 ) -> str | None:
     """Validate prepared (or meta) weights and routing before installation."""
     w1, w2, w1_scale, w2_scale = weights
@@ -1138,7 +1228,11 @@ def fused_moe_ep_unsupported_reason(
         or getattr(layer, "w2_bias", None) is not None
     ):
         return "expert biases are not wired through the fused EP op"
-    return _unsupported_routing_reason(layer, supplies_hash_ids=supplies_hash_ids)
+    return _unsupported_routing_reason(
+        layer,
+        supplies_hash_ids=supplies_hash_ids,
+        folds_per_expert_scale=folds_per_expert_scale,
+    )
 
 
 def _routing_config(layer) -> tuple[str, bool, float]:
@@ -1155,27 +1249,36 @@ def _routing_config(layer) -> tuple[str, bool, float]:
     return scoring_fn, has_bias, scale
 
 
-def _unsupported_routing_reason(layer, *, supplies_hash_ids=False) -> str | None:
+def _unsupported_routing_reason(
+    layer,
+    *,
+    supplies_hash_ids=False,
+    folds_per_expert_scale=False,
+) -> str | None:
     """Why this layer's ROUTING cannot go through the kernel, or None.
 
     The fused path never calls `moe_routing.route`: the kernel scores with a
     plain softmax and selects top-k itself, with `renormalize` as its only
     option. Everything else `select_experts` can do -- a different scoring
-    function, an expert-score correction bias, expert grouping, a supplied
+    function, an expert-score correction bias, expert grouping, an arbitrary
     `custom_routing_function` -- is not that, and taking the fused path anyway
     routes tokens to a DIFFERENT set of experts with different gate weights,
     with nothing raised and nothing logged. Each of these is a refusal rather
     than a silent divergence.
 
-    Hash routing is the one that is now served rather than refused: the
-    caller looks the ids up and hands them to the kernel in place of its own
-    selection. It is still refused for a caller that did not promise to supply
-    them -- see `supplies_hash_ids` on `prebuild_fused_moe_ep`.
+    Two narrow exceptions require caller opt-in:
+    - Hash routing (`supplies_hash_ids=True`): the caller looks the ids up and
+      hands them to the kernel in place of its own selection.
+    - Gemma 4's ``Gemma4Router.routing_function``
+      (`folds_per_expert_scale=True`): softmax + top-k + renormalize with a
+      static ``per_expert_scale`` that the caller folds into ``w2_scale``.
     """
     from vllm_torchtpu.kernels.fused_moe.v2.layer import SCORING_FNS
     from vllm_torchtpu.layers.adapter import moe_routing
 
-    if layer.custom_routing_function is not None:
+    if layer.custom_routing_function is not None and (
+        not folds_per_expert_scale or _extract_gemma4_per_expert_scale(layer) is None
+    ):
         return (
             "the layer supplies a custom_routing_function; the kernel "
             "routes with its own top-k"

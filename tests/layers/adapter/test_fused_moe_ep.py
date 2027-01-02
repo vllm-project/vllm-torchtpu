@@ -1442,3 +1442,272 @@ def test_the_built_op_lets_the_kernel_pick_the_tile(monkeypatch):
     rank = jnp.zeros((1, 1), dtype=jnp.int32)
     closures[0](x, None, None, None, None, jnp.zeros((8, 4)), rank)
     assert kernel.call_args.kwargs["capacity"] is None
+
+
+def _make_gemma4_router(per_expert_scale: torch.Tensor):
+    """Build a real ``Gemma4Router`` instance without weight allocation."""
+    from vllm.model_executor.models.gemma4 import Gemma4Router
+
+    router = Gemma4Router.__new__(Gemma4Router)
+    torch.nn.Module.__init__(router)
+    router.per_expert_scale = torch.nn.Parameter(per_expert_scale, requires_grad=False)
+    return router
+
+
+def test_gelu_tanh_activation_in_kernel_and_bridge():
+    from vllm_torchtpu.kernels.fused_moe.v2.kernel import ACT_FNS, _apply_act
+
+    assert "gelu_tanh" in ACT_FNS
+    gate = jnp.linspace(-3.0, 3.0, 16, dtype=jnp.float32)
+    up = jnp.linspace(-1.5, 2.5, 16, dtype=jnp.float32)
+    got = _apply_act(gate, up, "gelu_tanh")
+    gate_np = np.asarray(gate, dtype=np.float64)
+    up_np = np.asarray(up, dtype=np.float64)
+    expected = (
+        0.5
+        * gate_np
+        * (1.0 + np.tanh(np.sqrt(2.0 / np.pi) * (gate_np + 0.044715 * gate_np**3)))
+        * up_np
+    )
+    np.testing.assert_allclose(np.asarray(got), expected, atol=1e-6)
+
+    layer = _layer()
+    assert _prebuild(layer, activation="gelu_tanh") == "op"
+
+
+def test_gemma4_router_admitted_only_with_caller_opt_in_and_folded_per_ep_rank():
+    global_experts, local_experts, hidden, inter = 8, 4, 8, 16
+    per_expert_scale = torch.linspace(0.5, 1.9, global_experts, dtype=torch.float32)
+    router = _make_gemma4_router(per_expert_scale)
+
+    layer = torch.nn.Module()
+    base = _layer(
+        experts=local_experts,
+        hidden=hidden,
+        inter=inter,
+        global_num_experts=global_experts,
+        custom_routing_function=router.routing_function,
+        renormalize=True,
+    )
+    for k, v in vars(base).items():
+        setattr(layer, k, v)
+    layer.moe_config.ep_size = 2
+    layer.moe_config.ep_rank = 0
+    layer.w2_weight_scale_inv = torch.rand(local_experts, 1, 1, hidden) + 0.1
+    orig_scale = layer.w2_weight_scale_inv.clone()
+
+    # Without caller opt-in (e.g. NVFP4/MXFP4), Gemma 4 router must be refused.
+    assert _prebuild(layer, activation="gelu_tanh") is None
+    assert _prebuild(layer, activation="gelu_tanh", folds_per_expert_scale=True) == "op"
+
+    for ep_rank in (0, 1):
+        layer.moe_config.ep_rank = ep_rank
+        folded = bridge.register_folded_w2_scale_buffer(layer)
+        assert folded is not None
+        # Original scale parameter must remain unmodified.
+        assert torch.equal(layer.w2_weight_scale_inv, orig_scale)
+        expected_slice = per_expert_scale[
+            ep_rank * local_experts : (ep_rank + 1) * local_experts
+        ].reshape(local_experts, 1, 1, 1)
+        torch.testing.assert_close(
+            bridge.folded_w2_scale_operand(layer, layer.w2_weight_scale_inv),
+            orig_scale * expected_slice,
+            rtol=1e-6,
+            atol=1e-6,
+        )
+
+    # Non-EP layer must raise rather than silently falling back to rank 0.
+    layer.moe_config.moe_parallel_config.use_ep = False
+    with pytest.raises(ValueError, match="expert-parallel shard offset"):
+        bridge.register_folded_w2_scale_buffer(layer)
+
+
+def test_nvfp4_refuses_gemma4_router(monkeypatch):
+    from vllm_torchtpu.layers.adapter.quantization import nvfp4
+
+    layer = _nvfp4_checkpoint_layer()
+    router = _make_gemma4_router(torch.ones(layer.global_num_experts))
+    layer.custom_routing_function = router.routing_function
+    layer.activation = "gelu_tanh"
+    layer.renormalize = True
+
+    monkeypatch.setattr(envs, "USE_MOE_FUSED_EP_KERNEL", True)
+    monkeypatch.setattr(envs, "MOE_FUSED_EP_ENABLE_W4A8", True)
+    original_prebuild = bridge.prebuild_fused_moe_ep
+
+    def fake_prebuild(candidate, **kw):
+        with patch.object(bridge, "prebuild_fused_moe_ep", original_prebuild):
+            return _prebuild(candidate, **kw)
+
+    monkeypatch.setattr(bridge, "prebuild_fused_moe_ep", fake_prebuild)
+    op, _ = nvfp4._prebuild_w4a8(layer, activation="gelu_tanh", configured_block=None)
+    assert op is None
+
+
+def test_gemma4_router_refuses_bad_config_and_arbitrary_custom_router():
+    per_expert_scale = torch.ones(8, dtype=torch.float32)
+    # Wrong renormalize=False -> refused.
+    bad_renorm = _layer(
+        custom_routing_function=_make_gemma4_router(per_expert_scale).routing_function,
+        renormalize=False,
+    )
+    assert _prebuild(bad_renorm, renormalize=False, folds_per_expert_scale=True) is None
+
+    # Non-unit routed_scaling_factor -> refused.
+    bad_scale_factor = _layer(
+        custom_routing_function=_make_gemma4_router(per_expert_scale).routing_function,
+        renormalize=True,
+        routed_scaling_factor=2.0,
+    )
+    assert _prebuild(bad_scale_factor, folds_per_expert_scale=True) is None
+
+    # Non-None score bias -> refused.
+    bad_bias = _layer(
+        custom_routing_function=_make_gemma4_router(per_expert_scale).routing_function,
+        renormalize=True,
+        e_score_correction_bias=torch.zeros(8),
+    )
+    assert _prebuild(bad_bias, folds_per_expert_scale=True) is None
+
+    # Wrong scoring_func -> refused.
+    bad_scoring = _layer(
+        custom_routing_function=_make_gemma4_router(per_expert_scale).routing_function,
+        renormalize=True,
+        scoring_func="sigmoid",
+    )
+    assert _prebuild(bad_scoring, folds_per_expert_scale=True) is None
+
+    # 2-D per_expert_scale -> refused.
+    bad_ndim = _layer(
+        custom_routing_function=_make_gemma4_router(torch.ones(8, 1)).routing_function,
+        renormalize=True,
+    )
+    assert _prebuild(bad_ndim, folds_per_expert_scale=True) is None
+
+    # Wrong per_expert_scale length -> refused.
+    bad_len = _layer(
+        custom_routing_function=_make_gemma4_router(torch.ones(5)).routing_function,
+        renormalize=True,
+    )
+    assert _prebuild(bad_len, folds_per_expert_scale=True) is None
+
+    # Arbitrary non-Gemma4 custom router -> still refused even with opt-in.
+    arbitrary = _layer(
+        custom_routing_function=lambda *args, **kwargs: None,
+        renormalize=True,
+    )
+    assert _prebuild(arbitrary, folds_per_expert_scale=True) is None
+
+
+def test_fp8_apply_monolithic_passes_folded_w2_scale_to_fused_moe_ep(monkeypatch):
+    from vllm_torchtpu.layers.adapter.quantization import fp8
+
+    method = object.__new__(fp8.VllmFp8MoEMethodTPU)
+    method._tpu_activation_str = "gelu_tanh"
+    method._use_adaptive_fused_moe = False
+    method._tpu_topk_weights_float32 = False
+    setattr(method, bridge.FUSED_MOE_EP_OP_ATTR, "op")
+
+    folded_scale = torch.full((4, 1, 1, 8), 3.0)
+    unfolded_scale = torch.full((4, 1, 1, 8), 1.0)
+    layer = SimpleNamespace(
+        w13_weight=torch.zeros(4, 8, 32, dtype=torch.float8_e4m3fn),
+        w2_weight=torch.zeros(4, 16, 8, dtype=torch.float8_e4m3fn),
+        w13_weight_scale_inv=torch.ones(4, 1, 1, 32),
+        w2_weight_scale_inv=unfolded_scale,
+        _experts_start=torch.tensor(0, dtype=torch.int32),
+        moe_config=SimpleNamespace(
+            experts_per_token=2,
+            is_sequence_parallel=False,
+            skip_final_all_reduce=False,
+        ),
+        **{bridge.FUSED_MOE_EP_FOLDED_W2_SCALE_ATTR: folded_scale},
+    )
+
+    seen_w2_scales = []
+
+    def fake_fused_ep(owner, x, w1, w2, w1s, w2s, logits, bias, **kw):
+        seen_w2_scales.append(w2s)
+        return x
+
+    monkeypatch.setattr(bridge, "fused_moe_ep", fake_fused_ep)
+
+    for tokens in (16, 256):
+        method.apply_monolithic(layer, torch.zeros(tokens, 8), torch.zeros(tokens, 8))
+    assert len(seen_w2_scales) == 2
+    assert all(s is folded_scale for s in seen_w2_scales)
+
+
+def test_fp8_process_weights_after_loading_folds_gemma4_scale(monkeypatch):
+    from vllm_torchtpu.layers.adapter import routing_moe
+    from vllm_torchtpu.layers.adapter.quantization import fp8
+
+    global_experts, local_experts, hidden, inter = 8, 4, 8, 16
+    per_expert_scale = torch.linspace(0.5, 1.9, global_experts, dtype=torch.float32)
+    router = _make_gemma4_router(per_expert_scale)
+
+    layer = torch.nn.Module()
+    base = _layer(
+        experts=local_experts,
+        hidden=hidden,
+        inter=inter,
+        global_num_experts=global_experts,
+        custom_routing_function=router.routing_function,
+        renormalize=True,
+    )
+    for k, v in vars(base).items():
+        setattr(layer, k, v)
+    layer.moe_config.ep_size = 2
+    layer.moe_config.ep_rank = 1
+    layer.activation = "gelu_tanh"
+
+    w13 = torch.zeros(local_experts, hidden, 2 * inter, dtype=torch.float8_e4m3fn)
+    w2 = torch.zeros(local_experts, inter, hidden, dtype=torch.float8_e4m3fn)
+    w13_scale = torch.ones(local_experts, 1, 1, 2 * inter)
+    w2_scale = torch.rand(local_experts, 1, 1, hidden) + 0.1
+
+    method = object.__new__(fp8.VllmFp8MoEMethodTPU)
+    method.moe = SimpleNamespace(has_bias=False)
+    method.quant_config = SimpleNamespace(is_checkpoint_fp8_serialized=True)
+    method.weight_block_size = None
+    method.weight_scale_name = "weight_scale_inv"
+    method._tpu_topk_weights_float32 = False
+    method._dummy_load = False
+
+    seen_kwargs = []
+    original_prebuild = bridge.prebuild_fused_moe_ep
+
+    def spy_prebuild(candidate, **kw):
+        seen_kwargs.append(kw)
+        with patch.object(bridge, "prebuild_fused_moe_ep", original_prebuild):
+            return _prebuild(candidate, **kw)
+
+    monkeypatch.setattr(envs, "USE_MOE_FUSED_EP_KERNEL", True)
+    monkeypatch.setattr(fp8, "RoutedExperts", torch.nn.Module)
+    monkeypatch.setattr(
+        fp8,
+        "_process_fp8_moe_weights",
+        lambda *a, **kw: (w13, w13_scale, w2, w2_scale.clone(), "fp8", None),
+    )
+    monkeypatch.setattr(
+        fp8.moe_routing, "validate_linear_ep_placement", lambda *a: None
+    )
+    monkeypatch.setattr(
+        fp8.moe_routing, "register_experts_start_buffer", lambda *a, **kw: None
+    )
+    monkeypatch.setattr(fp8, "prebuild_fused_moe_kernel", lambda **kw: None)
+    monkeypatch.setattr(bridge, "prebuild_fused_moe_ep", spy_prebuild)
+    monkeypatch.setattr(routing_moe, "prebuild_routing_moe", lambda *a, **kw: None)
+
+    method.process_weights_after_loading(layer)
+
+    assert seen_kwargs and seen_kwargs[0]["folds_per_expert_scale"] is True
+    assert bridge.fused_moe_ep_supported(method)
+    expected_slice = per_expert_scale[local_experts : 2 * local_experts].reshape(
+        local_experts, 1, 1, 1
+    )
+    folded = getattr(layer, bridge.FUSED_MOE_EP_FOLDED_W2_SCALE_ATTR)
+    torch.testing.assert_close(folded, w2_scale * expected_slice, rtol=1e-6, atol=1e-6)
+    assert bridge.folded_w2_scale_operand(layer, layer.w2_weight_scale_inv) is folded
+    # Unstaged layer returns w2_scale unchanged.
+    assert bridge.folded_w2_scale_operand(SimpleNamespace(), w2_scale) is w2_scale
