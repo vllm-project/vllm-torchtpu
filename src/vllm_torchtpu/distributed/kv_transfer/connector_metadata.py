@@ -104,3 +104,6 @@ class TPUConnectorMetadata(KVConnectorMetadata):
     # Producer request id -> transfer uuid whose ahead-of-finish request-block
     # registration every pipeline stage retires.
     reqs_to_release: dict[ReqId, int] = field(default_factory=dict)
+    # Sampled request IDs whose transfer summaries workers should report once
+    # settled (None on unsampled steps so there is zero IPC overhead).
+    sampled_req_ids: set[ReqId] | None = None

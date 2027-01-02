@@ -42,6 +42,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroupSpec,
     MambaSpec,
 )
+from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import RequestStatus
 
 from vllm_torchtpu import envs as tpu_envs
@@ -1188,6 +1189,7 @@ class TestTPURaidenConnectorScheduler:
             num_prompt_tokens=prompt_tokens,
             kv_transfer_params=None,
             status=RequestStatus.FINISHED_LENGTH_CAPPED,
+            trace_headers=None,
         )
         with (
             patch(
@@ -1449,6 +1451,7 @@ class TestTPURaidenConnectorScheduler:
             num_computed_tokens=prompt_tokens,
             status=status,
             kv_transfer_params=None,
+            trace_headers=None,
         )
         num_tokens = prompt_tokens - 1
         block_ids = list(range(100, 100 + (num_tokens + 6143) // 6144))
@@ -1504,7 +1507,7 @@ class TestTPURaidenConnectorScheduler:
             assert producer.request_finished(requests[2], [0]) == (False, {})
             assert "bounded-2" not in producer.reqs_to_send
             producer.update_connector_output(
-                SimpleNamespace(finished_sending={"bounded-0"})
+                KVConnectorOutput(finished_sending={"bounded-0"})
             )
             producer.request_finished(requests[2], [0])
 
@@ -6395,6 +6398,7 @@ def test_glm_dcp_producer_publishes_whole_scheduler_blocks():
         num_computed_tokens=10_000,
         status=RequestStatus.FINISHED_LENGTH_CAPPED,
         kv_transfer_params=None,
+        trace_headers=None,
     )
     with (
         patch(f"{_MOD}._use_raiden_glm_admission", return_value=True),
@@ -10106,3 +10110,169 @@ def test_unified_stage3_registration_handles_release_for_row_spans_and_dsv4(mode
     assert "req-u" not in worker._stage3_draining_sends
     assert "req-u" not in worker._stage3_terminal_cleanup
     assert facade.release_request_blocks_calls == [{"req_id": "req-u", "uuid": 701}]
+
+
+def test_kv_transfer_tracer_scheduler_marks_only_sampled_requests(monkeypatch):
+    from opentelemetry import trace as otel_trace
+    from opentelemetry.sdk.trace import TracerProvider
+
+    from tests.tracing.otel_test_utils import SAMPLED_HEADERS, UNSAMPLED_HEADERS
+
+    provider = TracerProvider()
+    monkeypatch.setattr(otel_trace, "get_tracer_provider", lambda: provider)
+    producer = _make_raiden_scheduler(is_producer=True, block_size=16, tp_size=1)
+    sampled_req = SimpleNamespace(
+        request_id="sampled-send",
+        num_prompt_tokens=64,
+        num_computed_tokens=64,
+        status=RequestStatus.FINISHED_LENGTH_CAPPED,
+        kv_transfer_params=None,
+        trace_headers=SAMPLED_HEADERS,
+    )
+    unsampled_req = SimpleNamespace(
+        request_id="unsampled-send",
+        num_prompt_tokens=64,
+        num_computed_tokens=64,
+        status=RequestStatus.FINISHED_LENGTH_CAPPED,
+        kv_transfer_params=None,
+        trace_headers=UNSAMPLED_HEADERS,
+    )
+    with (
+        patch(f"{_MOD}._use_raiden_glm_admission", return_value=False),
+        patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_CONTROLLER_ADDRESS", "p:27000"),
+        patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_ENGINE_ID", "producer"),
+        patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 1),
+        patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_MAX_TRANSFER_TOKENS", None),
+        patch(f"{_MOD}._raiden_dst_shards", return_value=1),
+        patch(f"{_MOD}.get_uuid", side_effect=(101, 102)),
+    ):
+        assert producer.request_finished(sampled_req, [1, 2, 3, 4])[0] is True
+        assert producer.request_finished(unsampled_req, [5, 6, 7, 8])[0] is True
+
+    meta = producer.build_connector_meta()
+    assert meta.sampled_req_ids == {"sampled-send"}
+    assert set(meta.reqs_to_send) == {"sampled-send", "unsampled-send"}
+    assert producer.build_connector_meta().sampled_req_ids is None
+
+
+def test_kv_transfer_tracer_consumer_worker_maps_source_details_to_dest_id():
+    from vllm_torchtpu.tracing.kv_transfer_tracer import (
+        TPUConnectorWorkerMetadata,
+        TransferSummaryStatus,
+    )
+
+    class _DetailedRecvEngine(_FakeRaidenEngine):
+        def poll_stats_with_details(self):
+            self.calls.append(("poll_stats_with_details",))
+            return SimpleNamespace(
+                sent=[],
+                received=[
+                    SimpleNamespace(
+                        req_id="src-1",
+                        elapsed_ns=4_200_000,
+                        code=None,
+                        reason=None,
+                        phases={
+                            "receive": (0, 2_500_000),
+                            "h2d": (2_000_000, 4_200_000),
+                        },
+                    )
+                ],
+                failed=[],
+            )
+
+    worker = _make_raiden_worker(tp_rank=0, tp_size=1, is_producer=False)
+    engine = _DetailedRecvEngine()
+    worker._raiden_transfer_engine = engine
+    load_meta = LoadMeta(
+        uuid=77,
+        source_req_id="src-1",
+        local_block_ids=[1, 2],
+        num_tokens=32,
+        src_controller_address="prefill:27000",
+        src_job_name="prefill",
+        src_engine_id="p0",
+        src_data_replica_idx=0,
+        src_parallelism=1,
+    )
+    worker._kv_tracer.record_metadata(
+        TPUConnectorMetadata(
+            reqs_to_load={"dst-1": load_meta},
+            sampled_req_ids={"dst-1"},
+        ),
+        is_producer=False,
+    )
+    worker._stage3_submitted_loads["dst-1"] = 77
+    worker._stage3_submitted_load_tokens["dst-1"] = 32
+    worker._stage3_submitted_load_metas["dst-1"] = load_meta
+    worker._stage3_source_req_ids["dst-1"] = "src-1"
+    worker._stage3_destination_req_ids["src-1"] = "dst-1"
+    worker._stage3_controller_accepted.add("dst-1")
+    worker._stage3_receive_waits["dst-1"] = _Stage3ReceiveWait(
+        deadline=time.monotonic() + 60.0,
+        uncertain=False,
+    )
+    worker._stage3_finish_destination = lambda req_id, ok: None
+
+    connector = TPURaidenConnector.__new__(TPURaidenConnector)
+    connector.connector_worker = worker
+    results = connector.get_transfer_results(set())
+    assert results.finished_recving == {"dst-1"}
+    assert results.failed_recving == set()
+    assert ("poll_stats_with_details",) in engine.calls
+
+    wmeta = connector.build_connector_worker_meta()
+    assert isinstance(wmeta, TPUConnectorWorkerMetadata)
+    assert len(wmeta.summaries) == 1
+    summary = next(iter(wmeta.summaries.values()))
+    assert summary.req_id == "dst-1"
+    assert summary.uuid == 77
+    assert summary.is_send is False
+    assert summary.status == TransferSummaryStatus.RECEIVED
+    assert summary.elapsed_ns == 4_200_000
+    assert summary.phases == {"receive": (0, 2_500_000), "h2d": (2_000_000, 4_200_000)}
+
+
+def test_kv_transfer_tracer_producer_releases_sampled_send_on_cancelled_registration():
+    worker = _make_raiden_worker(
+        tp_rank=0,
+        tp_size=1,
+        is_producer=True,
+        dp_size=1,
+        pcp_size=8,
+        block_size=4096,
+    )
+    engine = _FakeRaidenEngine()
+    engine.poll_results = [([], [], [])]
+    facade = _FakeRaidenControllerFacade()
+    facade.register_request_blocks = MagicMock(
+        side_effect=RuntimeError(
+            "Remote Controller Server execution failed: Request block "
+            "registration was cancelled for req_id=late-rank, uuid=2468"
+        )
+    )
+    worker._raiden_transfer_engine = engine
+    worker._raiden_controller_facade = facade
+    worker._raiden_controller_address = "prefill-controller.test:27000"
+    worker._raiden_work_unit = SimpleNamespace(job_name="prefill")
+    worker._local_raiden_transfer_rank = MagicMock(return_value=7)
+    worker._stage3_fa_token_bytes = lambda _page_tokens: 128
+    meta = TPUConnectorMetadata(
+        reqs_to_send={
+            "late-rank": SendMeta(
+                uuid=2468,
+                local_block_ids=[90, 91],
+                num_tokens=65_023,
+                expiration_time=time.time() + 60.0,
+            )
+        },
+        sampled_req_ids={"late-rank"},
+    )
+    with (
+        patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 8, create=True),
+        patch(f"{_MOD}.dist_utils.get_p2p_wait_pull_timeout", return_value=30.0),
+    ):
+        worker.process_send_load(meta)
+
+    assert "late-rank" in worker._done_sending
+    assert worker._kv_tracer.has_sampled() is False
