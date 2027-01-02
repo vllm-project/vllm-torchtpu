@@ -17,6 +17,7 @@ import contextlib
 from types import SimpleNamespace
 
 import pytest
+from vllm.config import AuxOutputConfig
 
 import vllm_torchtpu.models.qwen4_exp.experimental.spec_decode.eagle3 as e3
 from tests.models.qwen4_exp.experimental.spec_decode.eagle3_copy_utils import (
@@ -24,19 +25,10 @@ from tests.models.qwen4_exp.experimental.spec_decode.eagle3_copy_utils import (
 )
 
 
-@pytest.mark.parametrize(
-    "draft_tp, target_tp, draft_filter",
-    [(1, 8, False), (8, 8, True), (1, 1, True)],
-)
-def test_replicated_draft_load_disables_ep_weight_filter(
-    monkeypatch, draft_tp, target_tp, draft_filter
-):
-    """`_force_draft_tp1` collapses only the TP group, so a draft replicated
-    below target TP must load with `enable_ep_weight_filter` off on its own
-    config copy (else every rank keeps TP rank 0's experts). The target config
-    keeps the filter; sharded and target-TP1 drafts keep it too."""
-    proposer = make_proposer(draft_tp=draft_tp, target_tp=target_tp, method="mtp")
-    proposer.vllm_config.parallel_config.enable_ep_weight_filter = True
+def _load_draft(monkeypatch, proposer):
+    """Runs `_load_draft_model` with a stub loader. Returns what the loader
+    saw: the current vLLM config, the config passed to it, and whether
+    routed-experts capture was on."""
     proposer.runner = SimpleNamespace(mesh=object())
     proposer.vllm_config.load_config = object()
     proposer.vllm_config.compilation_config = SimpleNamespace(
@@ -58,6 +50,8 @@ def test_replicated_draft_load_disables_ep_weight_filter(
         def load_model(self, *, vllm_config, model_config):
             observed["current"] = active[0]
             observed["arg"] = vllm_config
+            # Read here, as the fused EP op reads the flag during the load.
+            observed["capture"] = active[0].aux_output_config.enabled
             return object()
 
     monkeypatch.setattr(e3, "get_model_loader", lambda _cfg: Loader())
@@ -69,7 +63,39 @@ def test_replicated_draft_load_disables_ep_weight_filter(
     monkeypatch.setattr(e3, "_force_draft_tp1", lambda: contextlib.nullcontext())
 
     proposer._load_draft_model()
+    return SimpleNamespace(**observed)
 
-    assert observed["current"] is observed["arg"] is proposer.draft_vllm_config
-    assert observed["current"].parallel_config.enable_ep_weight_filter is draft_filter
+
+@pytest.mark.parametrize(
+    "draft_tp, target_tp, draft_filter",
+    [(1, 8, False), (8, 8, True), (1, 1, True)],
+)
+def test_replicated_draft_load_disables_ep_weight_filter(
+    monkeypatch, draft_tp, target_tp, draft_filter
+):
+    """`_force_draft_tp1` collapses only the TP group, so a draft replicated
+    below target TP must load with `enable_ep_weight_filter` off on its own
+    config copy (else every rank keeps TP rank 0's experts). The target config
+    keeps the filter; sharded and target-TP1 drafts keep it too."""
+    proposer = make_proposer(draft_tp=draft_tp, target_tp=target_tp, method="mtp")
+    proposer.vllm_config.parallel_config.enable_ep_weight_filter = True
+
+    observed = _load_draft(monkeypatch, proposer)
+
+    assert observed.current is observed.arg is proposer.draft_vllm_config
+    assert observed.current.parallel_config.enable_ep_weight_filter is draft_filter
     assert proposer.vllm_config.parallel_config.enable_ep_weight_filter is True
+
+
+def test_draft_loads_with_routed_experts_off(monkeypatch):
+    """The draft loads with routed-experts capture off, so its fused EP layers
+    do not compute expert ids that nothing reads. The target keeps it on."""
+    proposer = make_proposer(draft_tp=1, target_tp=8, method="mtp")
+    proposer.vllm_config.aux_output_config = AuxOutputConfig(
+        enable_return_routed_experts=True
+    )
+
+    observed = _load_draft(monkeypatch, proposer)
+
+    assert observed.capture is False
+    assert proposer.vllm_config.aux_output_config.enabled

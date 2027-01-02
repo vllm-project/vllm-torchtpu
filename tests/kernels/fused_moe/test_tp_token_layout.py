@@ -15,13 +15,15 @@
 
 Runs on an eight-device CPU mesh with
 XLA_FLAGS=--xla_force_host_platform_device_count=8; the fused FP8/FP4 TPU comparison is
-in test_fused_ep_moe_v2_tp_tokens.py.
+in test_fused_ep_moe_v2_tp_tokens.py. The `restore_from_gathered` test needs
+only one device.
 """
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax import lax
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
@@ -30,9 +32,8 @@ from vllm_torchtpu.kernels.fused_moe.v2.token_parallel import (
     replica_wire_rows,
 )
 
-pytestmark = pytest.mark.nightly
 
-
+@pytest.mark.nightly
 @pytest.mark.parametrize("groups", [None, tuple((i,) for i in range(8))])
 @pytest.mark.parametrize("rows", [1, 7, 17, 257])
 def test_singleton_preserves_unaligned_inputs_without_traced_operations(groups, rows):
@@ -52,6 +53,7 @@ def test_singleton_preserves_unaligned_inputs_without_traced_operations(groups, 
     assert layout.local_rows == rows
 
 
+@pytest.mark.nightly
 @pytest.mark.multichip
 @pytest.mark.parametrize(
     "groups",
@@ -90,21 +92,29 @@ def test_unique_rows_and_original_output_on_every_tp_rank(groups, rows, alignmen
     def local(x_l, rank_l):
         piece = layout.split(x_l, rank_l[0, 0])
         out = jnp.sin(piece) + piece * piece
-        return layout.restore(out, "d"), piece
+        # The fused layer's routing exchange gives each rank every rank's
+        # rows, one rank after another. This all-gather builds the same array.
+        gathered = lax.all_gather(out, "d", axis=0, tiled=True)
+        return (
+            layout.restore(out, "d"),
+            layout.restore_from_gathered(gathered, rank_l[0, 0]),
+            piece,
+        )
 
     fn = jax.jit(
         jax.shard_map(
             local,
             mesh=mesh,
             in_specs=(P("d"), P("d")),
-            out_specs=(P("d"), P("d")),
+            out_specs=(P("d"), P("d"), P("d")),
             check_vma=False,
         )
     )
-    restored, pieces = fn(x, rank)
+    restored, restored_from_gathered, pieces = fn(x, rank)
     np.testing.assert_allclose(
         restored, np.sin(original) + original * original, rtol=1e-6, atol=1e-6
     )
+    np.testing.assert_array_equal(restored_from_gathered, restored)
     per_rank = {s.device.id: np.asarray(s.data) for s in pieces.addressable_shards}
     for group in layout.groups:
         recovered = np.concatenate([per_rank[r] for r in group])[:rows]
@@ -118,6 +128,40 @@ def test_unique_rows_and_original_output_on_every_tp_rank(groups, rows, alignmen
 
 
 @pytest.mark.parametrize(
+    "groups,rows",
+    [
+        pytest.param(((0, 1), (2, 3), (4, 5), (6, 7)), 256, id="tp2-aligned"),
+        pytest.param(((6, 1), (4, 3), (0, 7), (2, 5)), 24, id="tp2-permuted-padding"),
+        pytest.param(((7, 1, 4, 2), (6, 0, 5, 3)), 7, id="tp4-permuted-tail"),
+        pytest.param(((7, 1, 4, 2), (6, 0, 5, 3)), 1, id="tp4-empty-members"),
+    ],
+)
+def test_restore_from_gathered_returns_each_ranks_input_rows(groups, rows):
+    """Every rank's split rows, one rank after another in mesh order, give
+    each rank back the rows it was given. `restore_from_gathered` runs no
+    collective, so this runs on one device."""
+    ep = 8
+    layout = TokenReplicaLayout.create(
+        ep=ep, input_rows=rows, groups=groups, row_alignment=8
+    )
+    group_ids = {rank: i for i, group in enumerate(layout.groups) for rank in group}
+    # The members of a group are given the same rows, and each group different
+    # rows.
+    rows_by_rank = [
+        np.arange(rows * 4, dtype=np.float32).reshape(rows, 4) + 1000 * group_ids[r]
+        for r in range(ep)
+    ]
+    gathered = jnp.concatenate(
+        [layout.split(jnp.asarray(rows_by_rank[r]), jnp.int32(r)) for r in range(ep)]
+    )
+    for r in range(ep):
+        np.testing.assert_array_equal(
+            layout.restore_from_gathered(gathered, jnp.int32(r)), rows_by_rank[r]
+        )
+
+
+@pytest.mark.nightly
+@pytest.mark.parametrize(
     "groups", [(), ((0, 1),), ((0, 0), (2, 3)), ((0,), (1, 2, 3)), ((0, 1), (2, 4))]
 )
 def test_invalid_replica_groups_are_rejected(groups):
@@ -125,6 +169,7 @@ def test_invalid_replica_groups_are_rejected(groups):
         TokenReplicaLayout.create(ep=4, input_rows=16, groups=groups)
 
 
+@pytest.mark.nightly
 @pytest.mark.parametrize("width", [1, 2, 3, 4, 8, 16])
 @pytest.mark.parametrize("alignment", [1, 2, 8, 16])
 def test_wire_rows_bound_the_layout_and_match_it_from_one_block(width, alignment):
@@ -144,6 +189,7 @@ def test_wire_rows_bound_the_layout_and_match_it_from_one_block(width, alignment
             assert wire == local
 
 
+@pytest.mark.nightly
 def test_wire_rows_leave_a_symbolic_row_count_unguarded():
     """One graph serves every token count, as vLLM's MTP drafter requires.
 
