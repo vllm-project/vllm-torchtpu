@@ -1106,7 +1106,9 @@ def test_split_fp8_qkv_a_proj_build_frees_fused_and_preserves_order(
     fake_qm = VllmFp8LinearMethodTPU.__new__(VllmFp8LinearMethodTPU)
     fake_qm.validate_prequantized_config = lambda _layer: None
 
-    w_fused = torch.randn(k_dim, q_lora + kv_dim, dtype=torch.bfloat16)
+    w_fused = torch.randn(k_dim, q_lora + kv_dim, dtype=torch.float32).to(
+        torch.float8_e4m3fn
+    )
     s_fused = torch.arange(1, q_lora + kv_dim + 1, dtype=torch.float32)
     w_q_ref = w_fused[:, :q_lora].clone()
     w_kv_ref = w_fused[:, q_lora:].clone()
@@ -1131,8 +1133,8 @@ def test_split_fp8_qkv_a_proj_build_frees_fused_and_preserves_order(
         fused_linear, q_lora, require_tpu=False
     )
     assert split_mod is not None
-    torch.testing.assert_close(split_mod.w_q_a, w_q_ref)
-    torch.testing.assert_close(split_mod.w_kv_a, w_kv_ref)
+    assert torch.equal(split_mod.w_q_a.view(torch.uint8), w_q_ref.view(torch.uint8))
+    assert torch.equal(split_mod.w_kv_a.view(torch.uint8), w_kv_ref.view(torch.uint8))
     torch.testing.assert_close(split_mod.s_q_a, s_q_ref)
     torch.testing.assert_close(split_mod.s_kv_a, s_kv_ref)
     # Original fused weight & scale buffers are freed (0 duplicate HBM).
@@ -1463,10 +1465,12 @@ def test_split_qkv_a_cycle0_and_bound_cycle1_wrappers_never_call_fused(
 
 @pytest.mark.parametrize("is_neox_style", [False, True])
 def test_single_tensor_rotator_matches_real_rope_modules_bit_exact(
+    default_vllm_config,
     is_neox_style: bool,
 ) -> None:
     """_make_single_tensor_rotator matches real TpuRotaryEmbedding (table and
     in-graph spec) and VllmDeepseekScalingRotaryEmbedding bit-for-bit."""
+    del default_vllm_config
     from vllm_torchtpu import rope_in_graph
     from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import (
         VllmDeepseekScalingRotaryEmbedding,
@@ -1577,16 +1581,25 @@ def test_split_fp8_qkv_a_proj_matches_fused_on_tpu() -> None:
     fused_layer.input_scale = None
     setattr(fused_layer, WEIGHT_FLIPPED_ATTR, True)
 
+    fp8_linear_op.register_fp8_linear_ops()
+    w_cpu_bytes = w_tpu.cpu().view(torch.uint8)
     ref_out = method.apply(fused_layer, x).cpu()
+    x_q, x_scale = fp8_linear_op.quantize_fp8_activations(x)
+    ref_preq = method.apply_prequantized(fused_layer, x_q, x_scale).cpu()
+
     split_mod = _SplitFp8QkvAProj.try_build_from_fused(fused_layer, q_lora)
     assert split_mod is not None
     assert fused_layer.weight.numel() == 0
+    assert torch.equal(split_mod.w_q_a.cpu().view(torch.uint8), w_cpu_bytes[:, :q_lora])
+    assert torch.equal(
+        split_mod.w_kv_a.cpu().view(torch.uint8), w_cpu_bytes[:, q_lora:]
+    )
 
-    x_q, x_scale = fp8_linear_op.quantize_fp8_activations(x)
     got_q = split_mod.project_q(x_q, x_scale)
     got_kv = split_mod.project_kv(x_q, x_scale)
     got_out = torch.cat([got_q, got_kv], dim=-1).cpu()
-    assert torch.equal(got_out, ref_out)
+    assert torch.equal(got_out, ref_preq)
+    torch.testing.assert_close(got_out, ref_out, atol=1e-2, rtol=1e-2)
 
 
 @pytest.mark.multichip
