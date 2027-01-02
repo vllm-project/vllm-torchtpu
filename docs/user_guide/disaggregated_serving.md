@@ -219,6 +219,16 @@ Aborted victims emit a single terminal `EngineCoreOutput` once the preemption st
 
 Preemption metrics (`vllm:num_preemptions`, `vllm:request_num_preemptions`, and `EngineCoreEventType.PREEMPTED`) are still recorded alongside `vllm:request_success{finished_reason="error"}` so capacity evictions remain observable in engine logs and dashboards.
 
+### Proxy HTTP Status
+
+`examples/disagg/toy_proxy_server.py` sends the response headers only when the Decode instance returns its first chunk, so that an earlier error can still set the HTTP status:
+
+* **4xx from Prefill or Decode** (for example a bad parameter or a prompt that is too long): the client gets the same status, body, and content type.
+* **5xx or connection failure before the first chunk**: the client gets HTTP 500, without the backend's error body.
+* **Failure after the first chunk**: HTTP 200 has already been sent, so the response ends early.
+
+A client's response-header timeout must therefore cover prefill, the decode queue wait, and the first token. With `stream=false` it must cover the whole generation, because Decode sends its response only at the end.
+
 ### Configuration & Override
 
 Capacity-preemption abort follows `kv_load_failure_policy` by default (`"fail"` enables abort; `"recompute"` keeps local recomputation). To override this behavior independently of `kv_load_failure_policy`, set `additional_config.abort_on_preemption` (`bool`) on the `kv_consumer` instance:
