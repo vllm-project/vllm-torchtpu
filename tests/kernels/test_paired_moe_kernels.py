@@ -271,7 +271,6 @@ def test_reduce_scatter_f32_masked_matches_bf16_tree(v7x):
         raw[r, :4096][~mask_np[r]] = np.nan
         raw[r, 4096] = np.nan
 
-    x_sh = jax.device_put(jnp.asarray(raw.reshape(4 * 4097, 6144)), sharding)
     m_sh = jax.device_put(jnp.asarray(mask_np.reshape(4 * 4096)), sharding)
 
     def ref_fn(xf, mf):
@@ -293,6 +292,276 @@ def test_reduce_scatter_f32_masked_matches_bf16_tree(v7x):
             fused_fn, mesh=mesh, in_specs=(spec, spec), out_specs=spec, check_vma=False
         )
     )
-    np.testing.assert_array_equal(
-        np.asarray(j_fus(x_sh, m_sh)), np.asarray(j_ref(x_sh, m_sh))
+    # Queue multiple rounds back-to-back to exercise ping-pong semaphore reuse
+    # and early remote ICI launch without stale remote reads.
+    for step in range(4):
+        raw_step = raw.copy()
+        raw_step[:, :4096:1024, 0] = np.where(
+            mask_np[:, ::1024], float(4 * step + 1), np.nan
+        )
+        xs = jax.device_put(jnp.asarray(raw_step.reshape(4 * 4097, 6144)), sharding)
+        np.testing.assert_array_equal(
+            np.asarray(j_fus(xs, m_sh)), np.asarray(j_ref(xs, m_sh))
+        )
+
+
+@pytest.mark.tpu_test
+@pytest.mark.multichip
+@pytest.mark.parametrize(
+    "gw_dtype,scoring_fn,use_bias,renormalize,weight_scale,truncate_bf16",
+    [
+        (jnp.bfloat16, "sigmoid", True, True, 2.5, True),
+        (jnp.float32, "sigmoid", True, True, 2.5, False),
+        (jnp.bfloat16, "softmax", False, False, 1.0, True),
+    ],
+)
+def test_paired_ep_moe_local_routing_matches_global(
+    v7x, gw_dtype, scoring_fn, use_bias, renormalize, weight_scale, truncate_bf16
+):
+    """Rank-local _route_local + packed _gather_routing matches global
+    all_gather(logits) + route bit-for-bit across bf16/fp32 and sigmoid/softmax."""
+    from vllm_torchtpu.kernels.router_topk import select as router_topk_select
+    from vllm_torchtpu.models.glm_loop.experimental.ops.paired_moe import (
+        _gather_routing,
+        _route_local,
     )
+
+    devices = sorted(
+        jax.local_devices(), key=lambda d: (tuple(d.coords), d.core_on_chip)
+    )
+    if len(devices) < 4:
+        pytest.skip("Requires four local ranks")
+    mesh = jax.sharding.Mesh(
+        np.array(devices[:4]), ("ep",), axis_types=(jax.sharding.AxisType.Auto,)
+    )
+    spec = PartitionSpec("ep")
+    sharding = NamedSharding(mesh, spec)
+    rng = np.random.default_rng(29)
+
+    x_sh = jax.device_put(
+        jnp.asarray(
+            rng.standard_normal((4096, 6144)).astype(np.float32) * 0.1, jnp.bfloat16
+        ),
+        sharding,
+    )
+    gw_np = rng.standard_normal((6144, 256)).astype(np.float32) * 0.05
+    gw_sh = jax.device_put(jnp.asarray(np.tile(gw_np, (4, 1)), gw_dtype), sharding)
+    sb_np = rng.standard_normal((256,)).astype(np.float32) * 0.01
+    sb_sh = jax.device_put(jnp.asarray(np.tile(sb_np, (4,)), jnp.float32), sharding)
+
+    def ref_route(x, gw, sb):
+        x_in = x.astype(gw.dtype) if x.dtype != gw.dtype else x
+        logits = jax.lax.dot_general(
+            x_in,
+            gw,
+            dimension_numbers=(((1,), (0,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        )
+        if truncate_bf16:
+            logits = logits.astype(jnp.bfloat16)
+        all_logits = jax.lax.all_gather(logits, "ep", axis=0, tiled=True)
+        lf = all_logits.astype(jnp.float32)
+        scores = (
+            jax.nn.sigmoid(lf) if scoring_fn == "sigmoid" else jax.nn.softmax(lf, -1)
+        )
+        if use_bias:
+            _, ids = router_topk_select(scores + sb[None, :], 8)
+            w = jnp.take_along_axis(scores, ids, axis=-1)
+        else:
+            w, ids = router_topk_select(scores, 8)
+        if renormalize:
+            w = w / jnp.maximum(jnp.sum(w, axis=-1, keepdims=True), jnp.float32(1e-20))
+        if weight_scale != 1.0:
+            w = w * jnp.float32(weight_scale)
+        return w.astype(x.dtype), ids.astype(jnp.int32)
+
+    def fused_route(x, gw, sb):
+        lw, li = _route_local(
+            x,
+            gw,
+            sb if use_bias else None,
+            scoring_fn=scoring_fn,
+            renormalize=renormalize,
+            weight_scale=weight_scale,
+            truncate_logits_bf16=truncate_bf16,
+        )
+        return _gather_routing(lw, li, axis_name="ep")
+
+    j_ref = jax.jit(
+        jax.shard_map(
+            ref_route,
+            mesh=mesh,
+            in_specs=(spec, spec, spec),
+            out_specs=(spec, spec),
+            check_vma=False,
+        )
+    )
+    j_fus = jax.jit(
+        jax.shard_map(
+            fused_route,
+            mesh=mesh,
+            in_specs=(spec, spec, spec),
+            out_specs=(spec, spec),
+            check_vma=False,
+        )
+    )
+    rw, ri = j_ref(x_sh, gw_sh, sb_sh)
+    fw, fi = j_fus(x_sh, gw_sh, sb_sh)
+    np.testing.assert_array_equal(np.asarray(fi), np.asarray(ri))
+    np.testing.assert_array_equal(np.asarray(fw), np.asarray(rw))
+
+
+@pytest.mark.tpu_test
+@pytest.mark.multichip
+def test_paired_ep_moe_routed_matches_unfolded(v7x):
+    """Monolithic paired_ep_moe_routed matches separate gate + logits AG + route
+    + paired_ep_moe bit-for-bit on TPU v7x."""
+    from vllm_torchtpu.kernels.router_topk import select as router_topk_select
+    from vllm_torchtpu.models.glm_loop.experimental.ops.paired_moe import (
+        paired_ep_moe,
+        paired_ep_moe_routed,
+    )
+
+    devices = sorted(
+        jax.local_devices(), key=lambda d: (tuple(d.coords), d.core_on_chip)
+    )
+    if len(devices) < 4:
+        pytest.skip("Requires four local ranks")
+    mesh = jax.sharding.Mesh(
+        np.array(devices[:4]), ("ep",), axis_types=(jax.sharding.AxisType.Auto,)
+    )
+    spec = PartitionSpec("ep")
+    sharding = NamedSharding(mesh, spec)
+    rng = np.random.default_rng(23)
+
+    x_sh = jax.device_put(
+        jnp.asarray(
+            rng.standard_normal((4096, 6144)).astype(np.float32) * 0.1, jnp.bfloat16
+        ),
+        sharding,
+    )
+    w1_sh = jax.device_put(
+        jnp.asarray(
+            rng.standard_normal((256, 6144, 4096)).astype(np.float32) * 0.02,
+            jnp.float8_e4m3fn,
+        ),
+        sharding,
+    )
+    w2_sh = jax.device_put(
+        jnp.asarray(
+            rng.standard_normal((256, 2048, 6144)).astype(np.float32) * 0.02,
+            jnp.float8_e4m3fn,
+        ),
+        sharding,
+    )
+    s1_sh = jax.device_put(jnp.ones((256, 1, 1, 4096), jnp.float32) * 0.05, sharding)
+    s2_sh = jax.device_put(jnp.ones((256, 1, 1, 6144), jnp.float32) * 0.05, sharding)
+    es_sh = jax.device_put(jnp.array([0, 64, 128, 192], jnp.int32), sharding)
+    sw13_sh = jax.device_put(
+        jnp.asarray(
+            np.tile(
+                rng.standard_normal((6144, 4096)).astype(np.float32) * 0.02, (4, 1)
+            ),
+            jnp.float8_e4m3fn,
+        ),
+        sharding,
+    )
+    ss13_sh = jax.device_put(jnp.ones((4 * 4096,), jnp.float32) * 0.05, sharding)
+    sw2_sh = jax.device_put(
+        jnp.asarray(
+            np.tile(
+                rng.standard_normal((2048, 6144)).astype(np.float32) * 0.02, (4, 1)
+            ),
+            jnp.float8_e4m3fn,
+        ),
+        sharding,
+    )
+    ss2_sh = jax.device_put(jnp.ones((4 * 6144,), jnp.float32) * 0.05, sharding)
+    gw_np = rng.standard_normal((6144, 256)).astype(np.float32) * 0.05
+    gw_sh = jax.device_put(jnp.asarray(np.tile(gw_np, (4, 1)), jnp.bfloat16), sharding)
+    sb_np = rng.standard_normal((256,)).astype(np.float32) * 0.01
+    sb_sh = jax.device_put(jnp.asarray(np.tile(sb_np, (4,)), jnp.float32), sharding)
+
+    def ref_fn(x, w1, w2, s1, s2, es, sw13, ss13, sw2, ss2, gw, sb):
+        logits = jax.lax.dot_general(
+            x,
+            gw,
+            dimension_numbers=(((1,), (0,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        ).astype(jnp.bfloat16)
+        all_logits = jax.lax.all_gather(logits, "ep", axis=0, tiled=True)
+        scores = jax.nn.sigmoid(all_logits.astype(jnp.float32))
+        _, ids = router_topk_select(scores + sb[None, :], 8)
+        w = jnp.take_along_axis(scores, ids, axis=-1)
+        w = w / jnp.maximum(jnp.sum(w, axis=-1, keepdims=True), jnp.float32(1e-20))
+        w = w * jnp.float32(2.5)
+        # Match the standalone jax_op BF16 boundary between select_experts and MoE.
+        x, w_bf16, ids_i32 = jax.lax.optimization_barrier(
+            (x, w.astype(x.dtype), ids.astype(jnp.int32))
+        )
+        return paired_ep_moe(
+            x,
+            w1,
+            w2,
+            s1,
+            s2,
+            w_bf16,
+            ids_i32,
+            es,
+            sw13,
+            ss13,
+            sw2,
+            ss2,
+            axis_name="ep",
+            onehot_threshold=511,
+            use_paired_rs=True,
+        )
+
+    def fused_fn(x, w1, w2, s1, s2, es, sw13, ss13, sw2, ss2, gw, sb):
+        return paired_ep_moe_routed(
+            x,
+            w1,
+            w2,
+            s1,
+            s2,
+            es,
+            sw13,
+            ss13,
+            sw2,
+            ss2,
+            gw,
+            sb,
+            axis_name="ep",
+            onehot_threshold=511,
+            use_paired_rs=True,
+            scoring_fn="sigmoid",
+            renormalize=True,
+            weight_scale=2.5,
+            truncate_logits_bf16=True,
+        )
+
+    j_ref = jax.jit(
+        jax.shard_map(
+            ref_fn, mesh=mesh, in_specs=(spec,) * 12, out_specs=spec, check_vma=False
+        )
+    )
+    j_fus = jax.jit(
+        jax.shard_map(
+            fused_fn, mesh=mesh, in_specs=(spec,) * 12, out_specs=spec, check_vma=False
+        )
+    )
+    args = (
+        x_sh,
+        w1_sh,
+        w2_sh,
+        s1_sh,
+        s2_sh,
+        es_sh,
+        sw13_sh,
+        ss13_sh,
+        sw2_sh,
+        ss2_sh,
+        gw_sh,
+        sb_sh,
+    )
+    np.testing.assert_array_equal(np.asarray(j_fus(*args)), np.asarray(j_ref(*args)))

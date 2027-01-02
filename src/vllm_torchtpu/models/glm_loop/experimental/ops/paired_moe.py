@@ -30,6 +30,7 @@ from vllm_torchtpu.kernels.collectives.paired_reduce_scatter import (
 )
 from vllm_torchtpu.kernels.megablox import packed_lhs
 from vllm_torchtpu.kernels.quantized_matmul.util import xla_quantized_matmul
+from vllm_torchtpu.kernels.router_topk import select as router_topk_select
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
     fused_moe_func,
     fused_moe_func_raw_sc_f32,
@@ -50,8 +51,84 @@ def _shared_mlp(
     return xla_quantized_matmul(act * gate_up[:, fs:], sw2, ss2)
 
 
-def paired_ep_moe(
+def _route_local(
     x: jax.Array,
+    gate_weight: jax.Array,
+    score_bias: jax.Array | None,
+    *,
+    scoring_fn: str,
+    renormalize: bool,
+    weight_scale: float,
+    truncate_logits_bf16: bool,
+) -> tuple[jax.Array, jax.Array]:
+    """Compute rank-local top-8 expert weights and ids matching GateLinear+route.
+
+    ``gate_weight`` uses the TPU-flipped ``[hidden, num_experts]`` layout.
+    """
+    x_in = x.astype(gate_weight.dtype) if x.dtype != gate_weight.dtype else x
+    logits = lax.dot_general(
+        x_in,
+        gate_weight,
+        dimension_numbers=(((1,), (0,)), ((), ())),
+        preferred_element_type=jnp.float32,
+    )
+    # Preserve the exact standalone GateLinear -> all_gather boundary so XLA
+    # cannot cancel `.astype(bf16).astype(f32)` or fuse dot_general into
+    # sigmoid/softmax differently and perturb near-tied top-k scores.
+    logits = lax.optimization_barrier(
+        logits.astype(jnp.bfloat16) if truncate_logits_bf16 else logits
+    )
+    logits_f32 = logits.astype(jnp.float32)
+    if scoring_fn == "sigmoid":
+        scores = jax.nn.sigmoid(logits_f32)
+    elif scoring_fn == "softmax":
+        scores = jax.nn.softmax(logits_f32, axis=-1)
+    else:
+        raise ValueError(f"Unsupported paired_ep_moe scoring_fn: {scoring_fn!r}")
+
+    if score_bias is not None:
+        scores_for_choice = scores + score_bias.astype(jnp.float32)[None, :]
+        _, topk_ids = router_topk_select(scores_for_choice, 8)
+        topk_weights = jnp.take_along_axis(scores, topk_ids, axis=-1)
+    else:
+        topk_weights, topk_ids = router_topk_select(scores, 8)
+
+    if renormalize:
+        denom = jnp.maximum(
+            jnp.sum(topk_weights, axis=-1, keepdims=True), jnp.float32(1e-20)
+        )
+        topk_weights = topk_weights / denom
+    if weight_scale != 1.0:
+        topk_weights = topk_weights * jnp.float32(weight_scale)
+    return topk_weights.astype(x.dtype), topk_ids.astype(jnp.int32)
+
+
+def _gather_routing(
+    local_weights: jax.Array,
+    local_ids: jax.Array,
+    *,
+    axis_name: str,
+) -> tuple[jax.Array, jax.Array]:
+    """All-gather local top-8 routing decisions across EP4 in one small collective."""
+    if local_weights.dtype == jnp.bfloat16 and local_weights.shape[-1] == 8:
+        w_u32 = lax.bitcast_convert_type(
+            local_weights.reshape(local_weights.shape[0], 4, 2), jnp.uint32
+        )
+        packed_route = jnp.concatenate([local_ids.astype(jnp.uint32), w_u32], axis=-1)
+        all_route = lax.all_gather(packed_route, axis_name, axis=0, tiled=True)
+        ids = all_route[:, :8].astype(jnp.int32)
+        weights = lax.bitcast_convert_type(all_route[:, 8:], jnp.bfloat16).reshape(
+            all_route.shape[0], 8
+        )
+        return weights, ids
+    weights = lax.all_gather(local_weights, axis_name, axis=0, tiled=True)
+    ids = lax.all_gather(local_ids, axis_name, axis=0, tiled=True)
+    return weights, ids
+
+
+def _run_paired_moe_core(
+    x: jax.Array,
+    gathered: jax.Array,
     w1: jax.Array,
     w2: jax.Array,
     s1: jax.Array,
@@ -59,28 +136,20 @@ def paired_ep_moe(
     weights: jax.Array,
     ids: jax.Array,
     experts_start: jax.Array,
-    sw13: jax.Array | None = None,
-    ss13: jax.Array | None = None,
-    sw2: jax.Array | None = None,
-    ss2: jax.Array | None = None,
+    sw13: jax.Array | None,
+    ss13: jax.Array | None,
+    sw2: jax.Array | None,
+    ss2: jax.Array | None,
     *,
     axis_name: str,
     onehot_threshold: int,
     use_paired_rs: bool,
-    routed_scale: float = 1.0,
+    packed: bool,
+    routed_scale: float,
 ) -> jax.Array:
-    """Per-rank shard with local hidden states and globally routed tokens.
-
-    When shared-expert weights are provided, the shared MLP runs inside the
-    same lowering scope before ``paired_reduce_scatter_f32_masked`` so XLA
-    overlaps all three shared-expert matmuls with the SparseCore combine wait.
-    """
+    """Shared GMM + shared-expert overlap + paired/standard RS body."""
     has_shared = sw13 is not None
-    packed = x.shape == (1024, packed_lhs.HIDDEN) and x.dtype == jnp.bfloat16
     use_fused_rs = packed and use_paired_rs
-    gathered = lax.all_gather(
-        packed_lhs.pack(x) if packed else x, axis_name, axis=0, tiled=True
-    )
     if use_fused_rs:
         raw_f32, mask = fused_moe_func_raw_sc_f32(
             gathered,
@@ -147,3 +216,120 @@ def paired_ep_moe(
     if shared is not None:
         return routed + shared
     return routed
+
+
+def paired_ep_moe(
+    x: jax.Array,
+    w1: jax.Array,
+    w2: jax.Array,
+    s1: jax.Array,
+    s2: jax.Array,
+    weights: jax.Array,
+    ids: jax.Array,
+    experts_start: jax.Array,
+    sw13: jax.Array | None = None,
+    ss13: jax.Array | None = None,
+    sw2: jax.Array | None = None,
+    ss2: jax.Array | None = None,
+    *,
+    axis_name: str,
+    onehot_threshold: int,
+    use_paired_rs: bool,
+    routed_scale: float = 1.0,
+) -> jax.Array:
+    """Per-rank shard with local hidden states and globally routed tokens.
+
+    When shared-expert weights are provided, the shared MLP runs inside the
+    same lowering scope before ``paired_reduce_scatter_f32_masked`` so XLA
+    overlaps all three shared-expert matmuls with the SparseCore combine wait.
+    """
+    packed = x.shape == (1024, packed_lhs.HIDDEN) and x.dtype == jnp.bfloat16
+    gathered = lax.all_gather(
+        packed_lhs.pack(x) if packed else x, axis_name, axis=0, tiled=True
+    )
+    return _run_paired_moe_core(
+        x,
+        gathered,
+        w1,
+        w2,
+        s1,
+        s2,
+        weights,
+        ids,
+        experts_start,
+        sw13,
+        ss13,
+        sw2,
+        ss2,
+        axis_name=axis_name,
+        onehot_threshold=onehot_threshold,
+        use_paired_rs=use_paired_rs,
+        packed=packed,
+        routed_scale=routed_scale,
+    )
+
+
+def paired_ep_moe_routed(
+    x: jax.Array,
+    w1: jax.Array,
+    w2: jax.Array,
+    s1: jax.Array,
+    s2: jax.Array,
+    experts_start: jax.Array,
+    sw13: jax.Array,
+    ss13: jax.Array,
+    sw2: jax.Array,
+    ss2: jax.Array,
+    gate_weight: jax.Array,
+    score_bias: jax.Array | None = None,
+    *,
+    axis_name: str,
+    onehot_threshold: int,
+    use_paired_rs: bool,
+    routed_scale: float = 1.0,
+    scoring_fn: str = "sigmoid",
+    renormalize: bool = True,
+    weight_scale: float = 1.0,
+    truncate_logits_bf16: bool = True,
+) -> jax.Array:
+    """Monolithic EP4 MoE overlapping activation ``all_gather`` with routing.
+
+    Issues the packed-hidden ``all_gather`` alongside rank-local ``gate(x)``,
+    top-8 selection, and a single packed 48 KB ``(ids, weights)`` ``all_gather``
+    on the canonical EP4 stage mesh, avoiding a separate logits ``all_gather``
+    and serial host-graph routing before dispatch.
+    """
+    packed = x.shape == (1024, packed_lhs.HIDDEN) and x.dtype == jnp.bfloat16
+    gathered = lax.all_gather(
+        packed_lhs.pack(x) if packed else x, axis_name, axis=0, tiled=True
+    )
+    local_weights, local_ids = _route_local(
+        x,
+        gate_weight,
+        score_bias,
+        scoring_fn=scoring_fn,
+        renormalize=renormalize,
+        weight_scale=weight_scale,
+        truncate_logits_bf16=truncate_logits_bf16,
+    )
+    weights, ids = _gather_routing(local_weights, local_ids, axis_name=axis_name)
+    return _run_paired_moe_core(
+        x,
+        gathered,
+        w1,
+        w2,
+        s1,
+        s2,
+        weights,
+        ids,
+        experts_start,
+        sw13,
+        ss13,
+        sw2,
+        ss2,
+        axis_name=axis_name,
+        onehot_threshold=onehot_threshold,
+        use_paired_rs=use_paired_rs,
+        packed=packed,
+        routed_scale=routed_scale,
+    )

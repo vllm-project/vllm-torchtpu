@@ -1013,3 +1013,258 @@ def test_prefill_pp4_mla_adapters_forward_slot_and_fallbacks(
         assert calls == ["c1_prefix_read", "c1_win_prior"]
     else:
         assert calls == ["c1_win_lse", "c1_prefix_read"]
+
+
+@pytest.mark.parametrize("shared_indexer", [True, False])
+@torch.no_grad()
+def test_forward_pp4_mla_wrapper_early_chunk0_ordering(
+    monkeypatch: pytest.MonkeyPatch, shared_indexer: bool
+) -> None:
+    """Shared-Indexer Cycle-0 layers launch KV scatter + Chunk-0 SC gather
+    before q_a_layernorm / q_b_proj and anchor before attend_from_chunk0;
+    non-shared Indexer layers keep the standard path."""
+    from vllm_torchtpu.kernels.mla.kv_cache_utils import KVCacheType
+    from vllm_torchtpu.models.glm_loop.experimental.adapter import (
+        prefill_pp4_mla as mla_mod,
+    )
+
+    T, H, qk_nope_dim, rope_dim, lkv_dim, v_dim = 8, 2, 4, 2, 6, 5
+    events: list[str] = []
+
+    core = object.__new__(VllmTPUMLAAttention)
+    nn.Module.__init__(core)
+    core.layer_name = "layers.27.mla"
+    core.num_heads = H
+    core.kv_lora_rank = lkv_dim
+    core.qk_rope_head_dim = rope_dim
+    core.v_head_dim = v_dim
+    core.mla_kv_spec = (SimpleNamespace(cache_type=KVCacheType.UNIFIED),)
+    c0 = PrefillPP4Cycle0MLAAttention.bind(core, slot_layer_idx=1)
+
+    c0_nope = torch.zeros(8, 2, 2)
+    c0_rope = torch.zeros(8, 1, 2)
+    kv_lens = torch.zeros(T, dtype=torch.int32)
+    phys_idx = torch.zeros(T, 4, dtype=torch.int32)
+
+    def _prepare_chunk0(*_a, **_kw):
+        events.append("prepare_chunk0")
+        return c0_nope, c0_rope, kv_lens, phys_idx
+
+    def _attend_from_chunk0(*_a, **_kw):
+        events.append("attend_from_chunk0")
+        return torch.zeros(T, H * v_dim)
+
+    def _std_forward(*_a, **_kw):
+        events.append("std_forward")
+        return torch.zeros(T, H * v_dim)
+
+    c0.prepare_chunk0 = _prepare_chunk0  # type: ignore[method-assign]
+    c0.attend_from_chunk0 = _attend_from_chunk0  # type: ignore[method-assign]
+    c0.forward = _std_forward  # type: ignore[method-assign]
+
+    monkeypatch.setattr(
+        mla_mod,
+        "get_attention_context",
+        lambda _n: (SimpleNamespace(), None, (torch.zeros(2, 4),), None),
+    )
+    monkeypatch.setattr(
+        mla_mod,
+        "_C0_BARRIER_OP",
+        lambda qn, qp, cn, cr: (events.append("c0_barrier"), (qn, qp, cn, cr))[1],
+    )
+
+    wrapper = SimpleNamespace(
+        mla_attn=c0,
+        is_sparse=True,
+        indexer=None
+        if shared_indexer
+        else (lambda *_a: torch.zeros(T, 4, dtype=torch.int32)),
+        indexer_rope_emb=None,
+        skip_topk=shared_indexer,
+        topk_indices_buffer=torch.zeros(T, 4, dtype=torch.int32),
+        num_heads=H,
+        dcp_group_size=1,
+        qk_head_dim=qk_nope_dim + rope_dim,
+        qk_nope_head_dim=qk_nope_dim,
+        qk_rope_head_dim=rope_dim,
+        v_head_dim=v_dim,
+        rotary_emb=None,
+        g_proj=None,
+        _project_qkv_a=lambda x: (
+            torch.zeros(T, 8),
+            torch.zeros(T, lkv_dim + rope_dim),
+            None,
+        ),
+        _split_kv_lora=lambda kv: (kv[:, :lkv_dim], kv[:, lkv_dim:]),
+        q_a_layernorm=lambda q_c: (events.append("q_a_layernorm"), q_c)[1],
+        q_b_proj=lambda q_c: (
+            events.append("q_b_proj"),
+            (torch.zeros(T, H * (qk_nope_dim + rope_dim)), None),
+        )[1],
+        o_proj=lambda out: (events.append("o_proj"), (out, None))[1],
+    )
+
+    slot = GkvSlotHandle(
+        nope_chunks=(torch.zeros(8, 2, 2),),
+        rope_chunks=(torch.zeros(8, 1, 2),),
+        kv_lens=torch.zeros(2, T, dtype=torch.int32),
+        chunk_cap=8,
+    )
+    out = mla_mod.forward_pp4_mla_wrapper(
+        wrapper,
+        torch.arange(T, dtype=torch.int32),
+        torch.zeros(T, 16),
+        gkv_slot=slot,
+    )
+    assert out.shape == (T, H * v_dim)
+    if shared_indexer:
+        assert events == [
+            "prepare_chunk0",
+            "q_a_layernorm",
+            "q_b_proj",
+            "c0_barrier",
+            "attend_from_chunk0",
+            "o_proj",
+        ]
+    else:
+        assert events == ["q_a_layernorm", "q_b_proj", "std_forward", "o_proj"]
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize(
+    "num_tokens,cu_q,dist,num_chunks,chunk_cap,layer_idx",
+    [
+        (1024, [0, 1024], [0, 1, 1], 8, 128, 2),
+        (1024, [0, 300, 750, 1024], [0, 3, 3], 8, 128, 1),
+        (64, [0, 40, 64], [0, 2, 2], 1, 64, 0),
+    ],
+)
+def test_prepare_chunk0_and_attend_bit_exact_tpu(
+    num_tokens: int,
+    cu_q: list[int],
+    dist: list[int],
+    num_chunks: int,
+    chunk_cap: int,
+    layer_idx: int,
+) -> None:
+    """Split prepare_chunk0_gathered_kv + sparse_ragged_paged_attention_from_chunk0
+    matches monolithic sparse_ragged_paged_attention bit-for-bit across full,
+    packed multi-request, and single-chunk batches with non-zero slot offsets."""
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+
+    from vllm_torchtpu.kernels.mla.kv_cache_utils import (
+        KVCacheLayout,
+        KVCacheType,
+        SparseMLAKVCacheSpec,
+    )
+    from vllm_torchtpu.kernels.mla.sparse import kernel as sparse_mla_kernel
+
+    if jax.default_backend() != "tpu":
+        pytest.skip("Requires TPU")
+
+    rng = np.random.default_rng(31 + layer_idx)
+    num_pages, page_size, topk = 60, 256, 2048
+    spec = SparseMLAKVCacheSpec(
+        cache_type=KVCacheType.UNIFIED,
+        layout=KVCacheLayout.SPARSECORE,
+        num_pages=num_pages,
+        page_size=page_size,
+        head_dim=576,
+        kv_packing=4,
+        rope_dim=64,
+    )
+    # Keep FP8 bytes strictly finite (< 0x60).
+    kv_bytes = rng.integers(0, 0x60, size=(*spec.shape, 4), dtype=np.uint8)
+    kv_cache = jnp.asarray(kv_bytes.view(np.uint32).reshape(spec.shape))
+    q_nope = jnp.asarray(
+        rng.standard_normal((num_tokens, 64, 512)).astype(np.float32) * 0.1,
+        jnp.bfloat16,
+    )
+    q_pe = jnp.asarray(
+        rng.standard_normal((num_tokens, 64, 64)).astype(np.float32) * 0.1,
+        jnp.bfloat16,
+    )
+    num_seqs = len(cu_q) - 1
+    max_seq_tokens = (num_pages // num_seqs) * page_size
+    topk_np = rng.integers(
+        0, max_seq_tokens - 1, size=(num_tokens, topk), dtype=np.int32
+    )
+    # Exercise valid-length masking with -1 tail entries.
+    topk_np[:, 1500:] = -1
+    topk_idx = jnp.asarray(topk_np)
+    page_indices = jnp.arange(num_pages, dtype=jnp.int32)
+    cu_q_lens = jnp.asarray(cu_q, dtype=jnp.int32)
+    r_dist = jnp.asarray(dist, dtype=jnp.int32)
+    num_layers = 4
+    slot_rows = num_layers * chunk_cap
+    nope_bufs = tuple(
+        jnp.zeros((slot_rows, topk, 128), jnp.uint32) for _ in range(num_chunks)
+    )
+    rope_bufs = tuple(
+        jnp.zeros((slot_rows, topk // 4, 128), jnp.uint32) for _ in range(num_chunks)
+    )
+    kv_off = jnp.int32(layer_idx * chunk_cap)
+    chunk_sz = 128 if num_chunks > 1 else num_tokens
+
+    ref_out, ref_n, ref_r = sparse_mla_kernel.sparse_ragged_paged_attention(
+        q_nope,
+        kv_cache,
+        None,
+        topk_idx,
+        page_indices,
+        cu_q_lens,
+        r_dist,
+        sm_scale=0.0625,
+        k_scale=1.0,
+        return_lse=False,
+        cache_layout=sparse_mla_kernel.SPARSECORE_UNIFIED_CACHE_LAYOUT,
+        return_gathered_kv=True,
+        out_nope_bufs=nope_bufs,
+        out_rope_bufs=rope_bufs,
+        kv_token_offset=kv_off,
+        gather_and_attention_chunk_size=chunk_sz,
+        attention_kernel_batch_size=8,
+        sparsecore_gather_ring_slots=4,
+        q_pe=q_pe,
+    )
+
+    c0_n, c0_r, kv_lens, phys_idx = sparse_mla_kernel.prepare_chunk0_gathered_kv(
+        kv_cache,
+        topk_idx,
+        page_indices,
+        cu_q_lens,
+        r_dist,
+        out_nope_buf=nope_bufs[0],
+        out_rope_buf=rope_bufs[0],
+        kv_token_offset=kv_off,
+        gather_and_attention_chunk_size=chunk_sz,
+        attention_kernel_batch_size=8,
+        cache_layout=sparse_mla_kernel.SPARSECORE_UNIFIED_CACHE_LAYOUT,
+        sparsecore_gather_ring_slots=4,
+    )
+    split_out, split_n, split_r = (
+        sparse_mla_kernel.sparse_ragged_paged_attention_from_chunk0(
+            q_nope,
+            kv_cache,
+            kv_lens,
+            phys_idx,
+            cu_q_lens,
+            r_dist,
+            out_nope_bufs=(c0_n, *nope_bufs[1:]),
+            out_rope_bufs=(c0_r, *rope_bufs[1:]),
+            kv_token_offset=kv_off,
+            sm_scale=0.0625,
+            k_scale=1.0,
+            gather_and_attention_chunk_size=chunk_sz,
+            attention_kernel_batch_size=8,
+            cache_layout=sparse_mla_kernel.SPARSECORE_UNIFIED_CACHE_LAYOUT,
+            sparsecore_gather_ring_slots=4,
+            q_pe=q_pe,
+        )
+    )
+    np.testing.assert_array_equal(np.asarray(split_out), np.asarray(ref_out))
+    for i in range(num_chunks):
+        np.testing.assert_array_equal(np.asarray(split_n[i]), np.asarray(ref_n[i]))
+        np.testing.assert_array_equal(np.asarray(split_r[i]), np.asarray(ref_r[i]))

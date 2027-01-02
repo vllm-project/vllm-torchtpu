@@ -25,7 +25,10 @@ import torch
 from jax.sharding import PartitionSpec
 
 from vllm_torchtpu.distributed.ep_mesh import EP_AXIS_NAME
-from vllm_torchtpu.models.glm_loop.experimental.ops.paired_moe import paired_ep_moe
+from vllm_torchtpu.models.glm_loop.experimental.ops.paired_moe import (
+    paired_ep_moe,
+    paired_ep_moe_routed,
+)
 
 
 @functools.cache
@@ -143,5 +146,130 @@ def build_shared_paired_moe_op(
         input_partition_specs=(spec,) * 12,
         output_partition_specs=spec,
     )
+    op.register_fake(lambda x, *args: torch.empty_like(x))
+    return op
+
+
+def _scale_tag(name: str, value: float) -> str:
+    if value == 1.0:
+        return ""
+    return f"_{name}{value!r}".replace(".", "_").replace("-", "m")
+
+
+@functools.cache
+def build_routed_shared_paired_moe_op(
+    mesh: jax.sharding.Mesh,
+    threshold: int,
+    use_paired_rs: bool,
+    routed_scale: float,
+    scoring_fn: str,
+    renormalize: bool,
+    weight_scale: float,
+    truncate_logits_bf16: bool,
+    has_score_bias: bool,
+):
+    from torch.tpu.pallas import jax_op
+
+    spec = PartitionSpec(EP_AXIS_NAME)
+    local = functools.partial(
+        paired_ep_moe_routed,
+        axis_name=EP_AXIS_NAME,
+        onehot_threshold=threshold,
+        use_paired_rs=use_paired_rs,
+        routed_scale=routed_scale,
+        scoring_fn=scoring_fn,
+        renormalize=renormalize,
+        weight_scale=weight_scale,
+        truncate_logits_bf16=truncate_logits_bf16,
+    )
+    mode = "paired" if use_paired_rs else "packed"
+    suffix = (
+        f"_{scoring_fn}_r{int(renormalize)}_t{int(truncate_logits_bf16)}"
+        f"_b{int(has_score_bias)}"
+        f"{_scale_tag('s', routed_scale)}"
+        f"{_scale_tag('w', weight_scale)}"
+    )
+    op_name = f"pallas::glm_loop_{mode}_ep_moe_routed_shared{suffix}"
+
+    if has_score_bias:
+        mapped = jax.shard_map(
+            local, mesh=mesh, in_specs=(spec,) * 12, out_specs=spec, check_vma=False
+        )
+
+        def moe_routed_bias(
+            x: jax.Array,
+            w1: jax.Array,
+            w2: jax.Array,
+            s1: jax.Array,
+            s2: jax.Array,
+            experts_start: jax.Array,
+            sw13: jax.Array,
+            ss13: jax.Array,
+            sw2: jax.Array,
+            ss2: jax.Array,
+            gate_weight: jax.Array,
+            score_bias: jax.Array,
+        ) -> jax.Array:
+            return mapped(
+                x,
+                w1,
+                w2,
+                s1,
+                s2,
+                experts_start,
+                sw13,
+                ss13,
+                sw2,
+                ss2,
+                gate_weight,
+                score_bias,
+            )
+
+        op = jax_op(
+            op_name,
+            moe_routed_bias,
+            mesh=mesh,
+            input_partition_specs=(spec,) * 12,
+            output_partition_specs=spec,
+        )
+    else:
+        mapped = jax.shard_map(
+            local, mesh=mesh, in_specs=(spec,) * 11, out_specs=spec, check_vma=False
+        )
+
+        def moe_routed_nobias(
+            x: jax.Array,
+            w1: jax.Array,
+            w2: jax.Array,
+            s1: jax.Array,
+            s2: jax.Array,
+            experts_start: jax.Array,
+            sw13: jax.Array,
+            ss13: jax.Array,
+            sw2: jax.Array,
+            ss2: jax.Array,
+            gate_weight: jax.Array,
+        ) -> jax.Array:
+            return mapped(
+                x,
+                w1,
+                w2,
+                s1,
+                s2,
+                experts_start,
+                sw13,
+                ss13,
+                sw2,
+                ss2,
+                gate_weight,
+            )
+
+        op = jax_op(
+            op_name,
+            moe_routed_nobias,
+            mesh=mesh,
+            input_partition_specs=(spec,) * 11,
+            output_partition_specs=spec,
+        )
     op.register_fake(lambda x, *args: torch.empty_like(x))
     return op
