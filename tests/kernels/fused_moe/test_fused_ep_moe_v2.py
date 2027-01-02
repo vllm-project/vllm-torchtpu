@@ -32,6 +32,7 @@ test's choosing; ``test_the_mesh_axis_name_is_the_one_the_kernel_reads`` pins
 that constraint, which the layer's own signature does not state.
 """
 
+import dataclasses
 import re
 
 import jax
@@ -39,9 +40,11 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from jax import lax
+from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
+from tests.kernels.fused_moe.fused_moe_test_utils import record_pallas_names
 from vllm_torchtpu.kernels.fused_moe.v2 import (
     AXIS,
     WeightFormat,
@@ -1226,14 +1229,7 @@ def test_pallas_combine_landed_matches_row_dma_path_on_chip(
             wire_dtype=wire_dtype,
             out_dtype=jnp.bfloat16,
         )
-        names = []
-        pallas_call = kernel.pl.pallas_call
-
-        def recording_pallas_call(*a, **kw):
-            names.append(kw.get("name", ""))
-            return pallas_call(*a, **kw)
-
-        monkeypatch.setattr(kernel.pl, "pallas_call", recording_pallas_call)
+        names = record_pallas_names(monkeypatch)
         default_fn = kernel._build_combine_kernel(**args)
         landed_fn = kernel._build_combine_kernel(**args, landed=True)
         default = np.asarray(default_fn(arrivals, coef, pos), dtype=np.float32)
@@ -1311,20 +1307,26 @@ def test_pallas_combine_kernel_isolates_nan_arrivals_on_unrouted_padded_tokens(
 
 
 @pytest.mark.parametrize(
-    "t_local,uses_kernel",
-    [(12288, True), (16384, False)],
-    ids=["t12288_kernel", "t16384_xla"],
+    "t_local,topk,combine",
+    [
+        (12288, 10, "moe_v2_combine_t"),
+        (16384, 10, "moe_v2_combine_windowed_t"),
+        (32768, 10, "moe_v2_combine_windowed_t"),
+        (16384, 9, None),
+    ],
+    ids=["t12288_prefetch", "t16384_windowed", "t32768_windowed", "t16384_k9_xla"],
 )
 def test_combine_arrivals_at_prefill_buckets_compiles_and_matches_reference(
-    t_local, uses_kernel
+    monkeypatch, t_local, topk, combine
 ):
-    """The #3694 prefill buckets on the chip (top-10, hidden 4096).
+    """The #3694 prefill buckets on the chip (hidden 4096).
 
-    12288 x 10 (960 KiB of pos and coef tables) stays on the Pallas combine
-    kernel and must compile in this chip's SMEM; 16384 x 10 (1,280 KiB) takes
-    the XLA epilogue. Both must match a reference on sampled tokens.
+    12288 x 10 (960 KiB of pos and coef tables) keeps them in this chip's
+    SMEM; 16384 x 10 and 32768 x 10 (1,280 and 2,560 KiB) stream them through
+    SMEM windows; 16384 x 9 has no whole-tile window and takes the XLA
+    epilogue. Every token must match a reference.
     """
-    topk, lane_blocks, lanes, tile_m = 10, 32, 128, 128
+    lane_blocks, lanes, tile_m = 32, 128, 128
     hidden = lane_blocks * lanes
     recv_rows, scale_sublanes = 8192, 64
     rng = np.random.default_rng(0)
@@ -1333,9 +1335,14 @@ def test_combine_arrivals_at_prefill_buckets_compiles_and_matches_reference(
     pos = rng.integers(0, recv_rows, (t_local, topk), dtype=np.int32)
     mirror_pos = rng.integers(0, scale_sublanes * tile_m, (t_local, topk), np.int32)
     weights = rng.uniform(0.0, 1.0, (t_local, topk)).astype(np.float32)
+    names = record_pallas_names(monkeypatch)
+    monkeypatch.setattr(kernel, "_COMBINE_CACHE", {})
 
     with jax.default_device(jax.devices()[0]):
-        assert kernel.combine_uses_kernel(t_local, topk) is uses_kernel
+        row_bytes = hidden * jnp.dtype(FP8).itemsize
+        assert kernel.combine_uses_kernel(t_local, topk, row_bytes) is (
+            combine is not None
+        )
         arrivals = jnp.asarray(arrivals_f32).astype(FP8)
         combined = layer._combine_arrivals(
             arrivals,
@@ -1346,13 +1353,71 @@ def test_combine_arrivals_at_prefill_buckets_compiles_and_matches_reference(
             jnp.bfloat16,
         )
         out = np.asarray(combined.astype(jnp.float32))
-        rows_f32 = np.asarray(arrivals.astype(jnp.float32)).reshape(recv_rows, hidden)
+        rows = arrivals.astype(jnp.float32).reshape(recv_rows, hidden)
+        coef = jnp.asarray(weights * scales.reshape(-1)[mirror_pos])
+        expected = np.asarray(
+            sum(coef[:, k, None] * rows[pos[:, k]] for k in range(topk))
+        )
 
+    combines = [n for n in names if n.startswith("moe_v2_combine")]
+    assert combines == ([] if combine is None else [f"{combine}{t_local}_k{topk}_b64"])
     assert out.shape == (t_local, hidden)
-    sample = rng.choice(t_local, size=64, replace=False)
-    coef = weights[sample] * scales.reshape(-1)[mirror_pos[sample]]
-    expected = np.einsum("sk,skh->sh", coef, rows_f32[pos[sample]])
-    np.testing.assert_allclose(out[sample], expected, rtol=2e-2, atol=2e-2)
+    np.testing.assert_allclose(out, expected, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.parametrize("wire_dtype", [FP8, jnp.bfloat16], ids=["fp8", "bf16"])
+@pytest.mark.parametrize(
+    "t_local,landed",
+    [(512, False), (512, True), (8192, False)],
+    ids=["t512", "t512_landed", "t8192"],
+)
+def test_pallas_combine_windowed_tables_match_prefetch_on_chip(
+    monkeypatch, t_local, landed, wire_dtype
+):
+    """With SMEM one byte short of the whole tables, the combine streams them
+    through windows, compiles, and gives the scalar-prefetch build's output
+    bit for bit (top-10, hidden 4096, FP8 and bf16 wire), with ``landed``
+    either way: a windowed build never takes the landed kernel."""
+    topk, lane_blocks = 10, 32
+    hidden = lane_blocks * 128
+    recv_rows = t_local * topk + 256
+    rng = np.random.default_rng(0)
+    names = record_pallas_names(monkeypatch)
+    with jax.default_device(jax.devices()[0]):
+        arrivals = jnp.asarray(
+            rng.standard_normal((recv_rows, lane_blocks, 128)), dtype=jnp.float32
+        ).astype(wire_dtype)
+        pos = jnp.asarray(rng.permutation(recv_rows)[: t_local * topk], jnp.int32)
+        pos = pos.reshape(t_local, topk)
+        coef = jnp.asarray(rng.standard_normal((t_local, topk)), dtype=jnp.float32)
+        args = dict(
+            t_local=t_local,
+            topk=topk,
+            hidden=hidden,
+            lane_blocks=lane_blocks,
+            wire_dtype=wire_dtype,
+            out_dtype=jnp.bfloat16,
+            landed=landed,
+        )
+        prefetch_fn = kernel._build_combine_kernel(**args)
+        prefetch = np.asarray(prefetch_fn(arrivals, coef, pos), dtype=np.float32)
+        landed_builds = [n for n in names if n.startswith("moe_v2_combine_landed_")]
+        info = dataclasses.replace(
+            pltpu.get_tpu_info(),
+            smem_capacity_bytes=host.SMEM_HEADROOM_BYTES
+            + kernel.combine_prefetch_bytes(t_local, topk)
+            - 1,
+        )
+        monkeypatch.setattr(pltpu, "get_tpu_info", lambda: info)
+        windowed_fn = kernel._build_combine_kernel(**args)
+        windowed = np.asarray(windowed_fn(arrivals, coef, pos), dtype=np.float32)
+    assert any(n.startswith("moe_v2_combine_windowed_") for n in names), names
+    # The prefetch build lands the arrivals at 512 tokens.
+    assert bool(landed_builds) is landed
+    assert [n for n in names if n.startswith("moe_v2_combine_landed_")] == (
+        landed_builds
+    )
+    np.testing.assert_array_equal(windowed, prefetch)
 
 
 @pytest.mark.parametrize("sharded_plan", [False, True], ids=["replicated", "sharded"])

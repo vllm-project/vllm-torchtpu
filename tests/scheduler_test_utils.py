@@ -26,6 +26,7 @@ from vllm.config import (
     ModelConfig,
     ParallelConfig,
     SchedulerConfig,
+    SpeculativeConfig,
     VllmConfig,
 )
 from vllm.utils.hashing import sha256
@@ -51,13 +52,34 @@ _TINY_OPT_CONFIG = {
     "max_position_embeddings": 2048,
     "vocab_size": 1000,
 }
+# A 2-layer GLM-4-MoE config with one MTP layer, for vLLM's MTP draft.
+_GLM4_MOE_MTP = {
+    "architectures": ["Glm4MoeForCausalLM"],
+    "model_type": "glm4_moe",
+    "hidden_size": 64,
+    "intermediate_size": 128,
+    "moe_intermediate_size": 32,
+    "num_hidden_layers": 2,
+    "num_attention_heads": 2,
+    "num_key_value_heads": 2,
+    "head_dim": 32,
+    "n_routed_experts": 4,
+    "n_shared_experts": 1,
+    "num_experts_per_tok": 2,
+    "first_k_dense_replace": 1,
+    "num_nextn_predict_layers": 1,
+    "max_position_embeddings": 2048,
+    "vocab_size": 1000,
+}
 
 
-def _local_model_config(tmp_path_factory: pytest.TempPathFactory) -> ModelConfig:
-    """A two-layer OPT model config from a ``config.json`` in a new temporary
-    directory."""
-    model_dir = tmp_path_factory.mktemp("opt_config")
-    (model_dir / "config.json").write_text(json.dumps(_TINY_OPT_CONFIG))
+def _local_model_config(
+    tmp_path_factory: pytest.TempPathFactory,
+    config_dict: dict | None = None,
+) -> ModelConfig:
+    """A tiny model config from a ``config.json`` in a new temporary directory."""
+    model_dir = tmp_path_factory.mktemp("tiny_model_config")
+    (model_dir / "config.json").write_text(json.dumps(config_dict or _TINY_OPT_CONFIG))
     return ModelConfig(
         model=str(model_dir),
         tokenizer=str(model_dir),
@@ -78,6 +100,8 @@ def _build_real_scheduler(
     long_prefill_token_threshold: int = 0,
     scheduler_reserve_full_isl: bool = False,
     policy: str = "fcfs",
+    async_scheduling: bool = True,
+    speculative_config: SpeculativeConfig | None = None,
 ):
     vllm_config = VllmConfig(
         scheduler_config=SchedulerConfig(
@@ -89,7 +113,7 @@ def _build_real_scheduler(
             scheduler_reserve_full_isl=scheduler_reserve_full_isl,
             is_encoder_decoder=False,
             watermark=0.0,
-            async_scheduling=True,
+            async_scheduling=async_scheduling,
             policy=policy,
         ),
         model_config=model_config,
@@ -101,6 +125,7 @@ def _build_real_scheduler(
         ),
         parallel_config=ParallelConfig(),
         device_config=DeviceConfig(device="cpu"),
+        speculative_config=speculative_config,
     )
     kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
