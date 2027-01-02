@@ -28,6 +28,7 @@ import importlib
 MODEL_DIRECTORIES: tuple[str, ...] = (
     "beam",
     "bailing_moe_v3",
+    "glm_loop",
     "mamba",
     "muse_spark",
     "qwen3_5",
