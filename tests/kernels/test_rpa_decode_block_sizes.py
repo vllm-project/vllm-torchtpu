@@ -1,0 +1,336 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""RPA v3 default decode block sizes and chunked decode.
+
+On v6 the decode compute block stays small even when the fetch block grows to
+max-model-len, and the sizes still satisfy the kernel's own checks
+(``bkv_sz % bkv_csz == 0``, ``bkv_csz % page_size == 0``). v5 keeps one compute
+chunk per fetch block. The TPU tests run decode with explicit chunked block
+sizes against the one-chunk kernel and the reference, without and with a
+sliding window, with one or several fetch blocks per request. With a window,
+decode skips the chunks and pages before the window; KV there is NaN, so
+reading it shows up. MIXED with a window keeps its old path and is only
+checked against the reference.
+"""
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from vllm_torchtpu.kernels.ragged_paged_attention.v3 import kernel as K
+
+KV_DTYPES = [jnp.bfloat16, jnp.float8_e4m3fn]
+
+
+def _decode_sizes(monkeypatch, tpu_version, page_size, pages_per_seq, kv_dtype):
+    monkeypatch.setattr(K, "get_tpu_version", lambda: tpu_version)
+    return K.get_default_block_sizes(
+        jnp.bfloat16,
+        kv_dtype,
+        16,  # actual_num_q_heads
+        2,  # actual_num_kv_heads
+        256,  # head_dim
+        page_size,
+        64,  # max_num_tokens
+        64,  # max_num_seqs
+        pages_per_seq,
+        case=K.RpaCase.DECODE,
+    )
+
+
+@pytest.mark.parametrize("kv_dtype", KV_DTYPES)
+@pytest.mark.parametrize(
+    "page_size, pages_per_seq",
+    # 640 and 8208 tokens are page-aligned but not a multiple of the chunk.
+    [
+        (16, 512),
+        (128, 64),
+        (256, 32),
+        (392, 21),
+        (1024, 8),
+        (16, 8),
+        (128, 5),
+        (16, 513),
+    ],
+)
+def test_v6_decode_compute_block_is_small_and_valid(
+    monkeypatch, kv_dtype, page_size, pages_per_seq
+):
+    bs = _decode_sizes(monkeypatch, 6, page_size, pages_per_seq, kv_dtype)
+    bkv_sz, bkv_csz = bs["bkv_sz"], bs["bkv_csz"]
+    assert bkv_sz % bkv_csz == 0
+    assert bkv_csz % page_size == 0
+    max_csz = K._DECODE_BKV_CSZ * min(max(1, K.get_dtype_packing(kv_dtype) // 2), 2)
+    assert bkv_csz <= max(page_size, max_csz)
+    # The fetch block still covers up to the whole sequence (and at least one
+    # compute chunk).
+    assert bkv_csz <= bkv_sz <= pages_per_seq * page_size
+
+
+@pytest.mark.parametrize(
+    "page_size, pages_per_seq, expected_bkv_sz",
+    [(128, 5, 512), (16, 513, 8192), (200, 3, 400)],
+)
+def test_v6_decode_fetch_block_rounds_down_to_whole_chunks(
+    monkeypatch, page_size, pages_per_seq, expected_bkv_sz
+):
+    bs = _decode_sizes(monkeypatch, 6, page_size, pages_per_seq, jnp.bfloat16)
+    assert bs["bkv_sz"] == expected_bkv_sz
+    assert bs["bkv_sz"] % bs["bkv_csz"] == 0
+
+
+def test_v6_decode_fetch_block_stays_large(monkeypatch):
+    """Only the compute chunk shrinks: an 8192-token sequence is still fetched
+    in one block when VMEM allows it."""
+    bs = _decode_sizes(monkeypatch, 6, 16, 512, jnp.float8_e4m3fn)
+    assert bs["bkv_sz"] == 8192
+    assert bs["bkv_csz"] == 2 * K._DECODE_BKV_CSZ  # 8-bit KV: twice the chunk
+    bs = _decode_sizes(monkeypatch, 6, 16, 512, jnp.bfloat16)
+    assert bs["bkv_csz"] == K._DECODE_BKV_CSZ
+
+
+@pytest.mark.parametrize(
+    "kv_packing, expected_csz",
+    # 16-bit and wider: 512; 8-bit: 1024; 4-bit (untimed) stays at 1024.
+    [(1, 512), (2, 512), (4, 1024), (8, 1024)],
+)
+def test_v6_decode_chunk_scales_with_kv_packing_up_to_8_bit(kv_packing, expected_csz):
+    bkv_csz, bkv_sz = K._decode_compute_block(8192, 16, kv_packing)
+    assert (bkv_csz, bkv_sz) == (expected_csz, 8192)
+
+
+@pytest.mark.parametrize("kv_dtype", KV_DTYPES)
+def test_v5_decode_keeps_one_chunk_per_fetch_block(monkeypatch, kv_dtype):
+    bs = _decode_sizes(monkeypatch, 5, 16, 512, kv_dtype)
+    assert bs["bkv_csz"] == bs["bkv_sz"]
+
+
+@pytest.mark.parametrize(
+    "bkv_sz, bkv_csz, cap_tokens, expected",
+    [
+        # Page size 200: chunk 400, draft cap 1000 -> fetch 800, not 1000.
+        (8000, 400, 1000, (800, 400)),
+        (8192, 512, 1024, (1024, 512)),
+        # Cap below one chunk: the chunk shrinks to the cap.
+        (8192, 512, 256, (256, 256)),
+        # One chunk per fetch block (v5, v7): unchanged by rounding.
+        (8192, 8192, 1024, (1024, 1024)),
+    ],
+)
+def test_cap_kv_block_keeps_fetch_block_a_multiple_of_chunk(
+    bkv_sz, bkv_csz, cap_tokens, expected
+):
+    bs = {"bq_sz": 1, "bkv_sz": bkv_sz, "bq_csz": 1, "bkv_csz": bkv_csz}
+    _, bkv, _, csz = K._cap_kv_block(bs, cap_tokens)
+    assert (bkv, csz) == expected
+    assert bkv % csz == 0
+
+
+def _require_tpu() -> None:
+    try:
+        backend = jax.default_backend()
+    except Exception as exc:  # pragma: no cover - environment dependent
+        pytest.fail(f"JAX TPU backend failed to initialize: {exc}")
+    if backend != "tpu":
+        pytest.skip(f"Requires TPU backend, found {backend!r}.")
+
+
+_WINDOW, _PAGE_SIZE, _PAGES_PER_SEQ, _CSZ = 1024, 16, 512, 512
+# (q_len, kv_len) per request: below one chunk, exactly one chunk (512 for
+# 16-bit KV, 1024 for 8-bit KV), across chunks, near max_kv (8192).
+_DECODE = ((1, 37), (1, 512), (1, 1024), (1, 1300), (1, 8000))
+# The window of a request's first query starts at kv_len - q_len - window + 1,
+# its first visible KV position: 3072 puts that exactly on the 2048-token fetch
+# block boundary (the whole first fetch block is skipped), 37, 900 and 1024 are
+# inside the window, and the rest skip part of a fetch block.
+_SW_DECODE = (
+    (1, 3072),
+    (1, 5000),
+    (1, 8000),
+    (1, 900),
+    (1, 1024),
+    (1, 1300),
+    (1, 2049),
+    (1, 37),
+)
+# Multi-token rows; those longer than 64 tokens span several query blocks.
+_SW_MIXED = (
+    (300, 4900),
+    (40, 3111),
+    (64, 1500),
+    (17, 900),
+    (128, 8000),
+    (200, 6700),
+    (100, 2200),
+)
+
+
+def _run_rpa(
+    seqs,
+    case,
+    block_sizes,
+    kv_dtype,
+    *,
+    sliding_window=_WINDOW,
+    skip_kv_update=False,
+    nan_before_window=False,
+):
+    """Output rows of the kernel with ``block_sizes`` (bq_sz, bkv_sz, bq_csz,
+    bkv_csz), with the default sizes ("default"), or of the reference (None)."""
+    rng = np.random.default_rng(2)
+    num_kv_heads, num_q_heads, head_dim = 2, 8, 128
+    num_seqs = len(seqs)
+    max_num_seqs = num_seqs + 2  # with padding rows
+    num_tokens = sum(q for q, _ in seqs) + 5  # with padding tokens
+    num_pages = max_num_seqs * _PAGES_PER_SEQ + 3
+    pages = rng.permutation(num_pages)[: max_num_seqs * _PAGES_PER_SEQ]
+
+    def r(*shape):
+        return (rng.standard_normal(shape) * 0.5).astype(np.float32)
+
+    def merged(k, v):
+        return np.array(
+            K.merge_kv(jnp.asarray(k, kv_dtype), jnp.asarray(v, kv_dtype)).astype(
+                jnp.float32
+            )
+        )
+
+    def slot(i, pos):  # row of request i's KV position pos in the flat cache
+        return pages[i * _PAGES_PER_SEQ + pos // _PAGE_SIZE] * _PAGE_SIZE + (
+            pos % _PAGE_SIZE
+        )
+
+    flat = merged(
+        r(num_pages * _PAGE_SIZE, num_kv_heads, head_dim),
+        r(num_pages * _PAGE_SIZE, num_kv_heads, head_dim),
+    )
+    query = r(num_tokens, num_q_heads, head_dim)
+    keys = r(num_tokens, num_kv_heads, head_dim)
+    values = r(num_tokens, num_kv_heads, head_dim)
+    cu_q_lens = np.cumsum([0] + [q for q, _ in seqs]).tolist()
+    if skip_kv_update:
+        # KV-sharing layer: the new tokens are already in the cache.
+        new_kv = merged(keys, values)
+        for i, (q_len, kv_len) in enumerate(seqs):
+            for j in range(q_len):
+                flat[slot(i, kv_len - q_len + j)] = new_kv[cu_q_lens[i] + j]
+    if nan_before_window:
+        # The chunks before the window of a request's first query are never
+        # read: fill them with NaN, so reading one shows up. Only BF16 KV
+        # catches a read: with FP8 KV a NaN page read and masked leaves the
+        # output unchanged.
+        for i, (q_len, kv_len) in enumerate(seqs):
+            unread = max(kv_len - q_len - sliding_window + 1, 0) // _CSZ * _CSZ
+            for pos in range(unread):
+                flat[slot(i, pos)] = np.nan
+    cache = flat.reshape(
+        K.get_kv_cache_shape(num_pages, _PAGE_SIZE, num_kv_heads, head_dim, kv_dtype)
+    )
+    kv_lens = [kv for _, kv in seqs] + [0] * (max_num_seqs - num_seqs)
+    cu_q_lens += [cu_q_lens[-1]] * (max_num_seqs + 1 - len(cu_q_lens))
+    distribution = [num_seqs] * 3 if case == "decode" else [0, 0, num_seqs]
+
+    kwargs = {}
+    if block_sizes is None:
+        fn = K.ref_ragged_paged_attention
+    else:
+        fn = K.ragged_paged_attention
+        if block_sizes != "default":
+            _, bkv_sz, _, bkv_csz = block_sizes
+            kwargs = dict(
+                d_block_sizes=(1, bkv_sz, 1, bkv_csz),
+                m_block_sizes=block_sizes,
+            )
+    out, _ = fn(
+        jnp.asarray(query, jnp.bfloat16),
+        jnp.asarray(keys, kv_dtype),
+        jnp.asarray(values, kv_dtype),
+        jnp.asarray(cache, kv_dtype),
+        jnp.asarray(kv_lens, jnp.int32),
+        jnp.asarray(pages, jnp.int32),
+        jnp.asarray(cu_q_lens, jnp.int32),
+        jnp.asarray(distribution, jnp.int32),
+        sm_scale=head_dim**-0.5,
+        sliding_window=sliding_window,
+        skip_kv_update=skip_kv_update,
+        **kwargs,
+    )
+    return np.asarray(out.astype(jnp.float32))[: sum(q for q, _ in seqs)]
+
+
+# With q_scale None the reference casts only the softmax weights to the KV
+# dtype (not q), so with an fp8 cache it is coarser than the kernel; over the
+# ~870k MIXED outputs a few fp8 elements land just past 6e-2.
+def _ref_atol(kv_dtype):
+    return 1e-1 if kv_dtype == jnp.float8_e4m3fn else 2e-2
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("kv_dtype", KV_DTYPES)
+def test_chunked_decode_matches_reference_with_long_fetch_block(kv_dtype):
+    """Runs the v6 chunk loop with explicit block sizes, so it covers the
+    chunked path on any TPU generation (the default sizes only chunk on v6)."""
+    _require_tpu()
+    bkv_csz, bkv_sz = K._decode_compute_block(
+        _PAGES_PER_SEQ * _PAGE_SIZE, _PAGE_SIZE, K.get_dtype_packing(kv_dtype)
+    )
+    assert bkv_sz == 8192 and bkv_csz < bkv_sz
+
+    def run(block_sizes):
+        return _run_rpa(_DECODE, "decode", block_sizes, kv_dtype, sliding_window=None)
+
+    chunked = run((1, bkv_sz, 1, bkv_csz))
+    np.testing.assert_allclose(chunked, run((1, bkv_sz, 1, bkv_sz)), atol=1e-2)
+    np.testing.assert_allclose(chunked, run(None), atol=_ref_atol(kv_dtype))
+    # The default sizes take the same path on v6.
+    if K.get_tpu_version() == 6:
+        np.testing.assert_allclose(run("default"), chunked, atol=1e-6)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("kv_dtype", KV_DTYPES)
+@pytest.mark.parametrize("skip_kv_update", [False, True])
+@pytest.mark.parametrize("bkv_sz", [2048, 8192])
+@pytest.mark.parametrize("case", ["decode", "mixed"])
+def test_sliding_window_skips_only_unread_kv(case, bkv_sz, skip_kv_update, kv_dtype):
+    """Sliding-window attention with several compute chunks per fetch block and
+    one or several fetch blocks per request. Decode skips the KV before the
+    window, which is NaN: the output must equal the output on a clean cache bit
+    for bit. MIXED keeps its old path (it reads that KV, so no NaN there). Both
+    must match the one-chunk kernel and the reference."""
+    _require_tpu()
+    seqs = _SW_DECODE if case == "decode" else _SW_MIXED
+    bq_sz = 1 if case == "decode" else 64
+    bq_csz = 1 if case == "decode" else 32
+    chunked_sizes = (bq_sz, bkv_sz, bq_csz, _CSZ)
+    one_chunk_sizes = (bq_sz, bkv_sz, bq_csz, bkv_sz)
+
+    def run(block_sizes, nan_before_window=False):
+        return _run_rpa(
+            seqs,
+            case,
+            block_sizes,
+            kv_dtype,
+            skip_kv_update=skip_kv_update,
+            nan_before_window=nan_before_window,
+        )
+
+    chunked = run(chunked_sizes)
+    if case == "decode":
+        chunked_nan = run(chunked_sizes, nan_before_window=True)
+        assert np.isfinite(chunked_nan).all()
+        np.testing.assert_array_equal(chunked_nan, chunked)
+    np.testing.assert_allclose(chunked, run(one_chunk_sizes), atol=1e-2)
+    np.testing.assert_allclose(chunked, run(None), atol=_ref_atol(kv_dtype))
