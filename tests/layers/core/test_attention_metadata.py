@@ -93,7 +93,7 @@ class TestAttentionMetadataBuilderPlumbing:
         )
         return runner
 
-    def _make_builder(self, runner, kv_cache_group_id=0):
+    def _make_builder(self, runner, kv_cache_group_id=0, layer_names=None):
         spec = FullAttentionSpec(
             block_size=16,
             num_kv_heads=2,
@@ -101,12 +101,13 @@ class TestAttentionMetadataBuilderPlumbing:
             dtype=torch.bfloat16,
             page_size_padded=16384,
         )
+        layer_names = ["attn.0"] if layer_names is None else layer_names
         runner.kv_cache_config.kv_cache_groups[kv_cache_group_id] = KVCacheGroupSpec(
-            layer_names=["attn.0"], kv_cache_spec=spec
+            layer_names=layer_names, kv_cache_spec=spec
         )
         return AttentionMetadataBuilder(
             kv_cache_spec=spec,
-            layer_names=["attn.0"],
+            layer_names=layer_names,
             vllm_config=MagicMock(),
             device=runner.device,
             runner=runner,
@@ -247,6 +248,71 @@ class TestAttentionMetadataBuilderPlumbing:
             query_start_loc=torch.tensor([0, 1, 2, 2, 2], dtype=torch.int32),
         )
         assert replaced.host_schedule is None
+
+    def test_build_carries_qsa_raw_ring_indices_on_sparse_qsa_groups_only(self):
+        from vllm_torchtpu.runner.kv_cache_qsa import QsaSideCaches
+
+        runner = self._make_runner_mock()
+        ring_indices = torch.tensor([2, 1, -1, -1], dtype=torch.int32)
+
+        def build(builder, qsa_raw_ring_indices):
+            runner._attn_metadata_builder_ctx = AttentionMetadataBuilderContext(
+                num_reqs=2,
+                start_index=0,
+                use_max_model_len=True,
+                seq_lens=torch.tensor([25, 17, 0, 0], dtype=torch.int32),
+                query_start_loc=torch.tensor([0, 1, 2, 2, 2], dtype=torch.int32),
+                request_distribution=torch.tensor([2, 2, 2], dtype=torch.int32),
+                qsa_raw_ring_indices=qsa_raw_ring_indices,
+            )
+            return builder.build(
+                common_prefix_len=0, common_attn_metadata=self._make_cm(4)
+            )
+
+        # Models without sparse QSA carry no ring slots.
+        assert (
+            build(self._make_builder(runner), ring_indices).qsa_raw_ring_indices is None
+        )
+        assert build(self._make_builder(runner), None).qsa_raw_ring_indices is None
+
+        runner._qsa_side_caches = QsaSideCaches(
+            [SimpleNamespace(main_attn_layer_name="attn.0")],
+            max_num_reqs=4,
+            num_speculative_tokens=0,
+        )
+        sparse_qsa = build(
+            self._make_builder(runner, layer_names=["attn.0"]), ring_indices
+        )
+        assert sparse_qsa.qsa_raw_ring_indices is ring_indices
+        # Non-QSA attention and Mamba groups do not receive QSA ring slots.
+        dense_attn = build(
+            self._make_builder(runner, layer_names=["dense.0"]), ring_indices
+        )
+        assert dense_attn.qsa_raw_ring_indices is None
+        mamba = build(self._make_mamba_builder(runner), ring_indices)
+        assert mamba.qsa_raw_ring_indices is None
+        # A Mamba group cannot claim a sparse QSA layer.
+        runner._qsa_side_caches = QsaSideCaches(
+            [SimpleNamespace(main_attn_layer_name="gdn.0")],
+            max_num_reqs=4,
+            num_speculative_tokens=0,
+        )
+        with pytest.raises(ValueError, match="Mamba group"):
+            self._make_mamba_builder(runner)
+
+    def test_qsa_raw_ring_indices_round_trip_through_the_pytree(self):
+        ring_indices = jnp.array([2, 1, -1, -1], dtype=jnp.int32)
+        meta = AttentionMetadata(
+            input_positions=jnp.zeros(4, dtype=jnp.int32),
+            qsa_raw_ring_indices=ring_indices,
+        )
+        leaves, treedef = jax.tree_util.tree_flatten(meta)
+        assert any(leaf is ring_indices for leaf in leaves)
+        restored = jax.tree_util.tree_unflatten(treedef, leaves)
+        assert restored.qsa_raw_ring_indices is ring_indices
+        # Without sparse QSA the field adds no leaf.
+        without = AttentionMetadata(input_positions=jnp.zeros(4, dtype=jnp.int32))
+        assert len(jax.tree_util.tree_leaves(without)) == len(leaves) - 1
 
     def test_build_mamba_state_indices_from_current_block_table_entry(self):
         runner = self._make_runner_mock(max_num_blocks_per_req=4)
