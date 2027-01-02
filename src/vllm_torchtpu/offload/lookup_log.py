@@ -156,12 +156,13 @@ def log_lookup(sched, request, local_tokens: int, tier_tokens: int | None) -> No
         keys = list(gs.offload_keys[:cap])
         (state_keys if is_mamba_entry(g.kv_cache_spec) else attn_keys).append(keys)
     manager = sched._raiden_manager
+    req_context = req_status.req_context
     cache: dict[object, bool] = {}
 
     def key_resident(k) -> bool:
         hit = cache.get(k)
         if hit is None:
-            hit = manager.is_key_resident(k)
+            hit = manager.is_key_resident(k, req_context)
             cache[k] = hit
         return hit
 
