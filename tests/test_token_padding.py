@@ -45,25 +45,25 @@ def test_local_suffix_update():
     assert len(retained) == 2 and retained[-1].sum().item() == 0
 
 
-def test_update_skips_the_copy_only_when_counts_repeat():
-    state = TokenPaddingState(local_padding_mask=torch.zeros(8, dtype=torch.bool))
+def test_a_repeated_count_pair_skips_the_valid_count_copy():
+    """The tracked count's synchronous copy runs only when the (valid,
+    padded) counts change, including when only the padded count does."""
+    state = TokenPaddingState.create(8, device="cpu", track_valid_tokens=True)
     copies = []
-    real_copy = state.local_padding_mask.copy_
+    real_copy = state.local_valid_tokens.copy_
 
     def counting_copy(src, **kwargs):
-        copies.append(src.clone())
+        copies.append(int(src[0]))
         return real_copy(src, **kwargs)
 
-    state.local_padding_mask.copy_ = counting_copy
+    state.local_valid_tokens.copy_ = counting_copy
     # decode steps, an MTP rejection that shrinks the valid count, padding
-    # bucket growth, then back to an earlier count pair
-    steps = [(3, 4), (3, 4), (2, 4), (2, 4), (2, 8), (3, 4)]
+    # bucket growth with the same valid count, then an earlier pair
+    steps = [(3, 4), (3, 4), (2, 4), (2, 4), (2, 8), (3, 4), (3, 4)]
     for valid, padded in steps:
         state.update(valid, padded)
-        expected = torch.zeros(8, dtype=torch.bool)
-        expected[valid:padded] = True
-        assert torch.equal(state.local_padding_mask, expected)
-    assert len(copies) == 4
+        assert state.local_valid_tokens.tolist() == [valid]
+    assert copies == [3, 2, 2, 3]
 
 
 def test_the_valid_count_is_kept_for_the_step():

@@ -230,23 +230,17 @@ def test_layer_a_fused_path_owns_is_declined_not_refused(enabled, monkeypatch):
     assert "1 x the fused EP kernel owns the layer" in line
 
 
-@pytest.mark.parametrize("impl", [None, "v3", "adaptive"])
-def test_fp8_weight_processing_prebuilds_the_entry_except_under_adaptive(
-    monkeypatch, impl
-):
-    """process_weights_after_loading prebuilds the few-token scores entry for a
-    layer the grouped path or fused EP serves, but not under adaptive fused
-    MoE, which serves every step: arming there would set the cap and allocate
-    copy tables that nothing reads. It does not build the small collectives
-    either; the runner builds them once after the models load."""
+def _weight_processing(monkeypatch, v3_eligible=False):
+    """VllmFp8MoEMethodTPU.process_weights_after_loading's collaborators
+    stubbed: the weight processing, the entry's prebuild, adaptive fused MoE,
+    fused EP v2's and v3's prebuild (v3 marks the layer ``v3_eligible``) and
+    the small collectives. Returns the method, the layer and the stubs."""
     from vllm_torchtpu.layers.adapter import (
         fused_moe_ep,
         fused_moe_ep_v3,
         small_all_reduce_op,
     )
 
-    if impl is not None:
-        monkeypatch.setenv("MOE_FUSED_EP_KERNEL_IMPL", impl)
     w13 = torch.zeros(4, 128, 512, dtype=torch.float8_e4m3fn)
     w2 = torch.zeros(4, 256, 128, dtype=torch.float8_e4m3fn)
     s13, s2 = torch.ones(4, 1, 1, 512), torch.ones(4, 1, 1, 128)
@@ -267,12 +261,16 @@ def test_fp8_weight_processing_prebuilds_the_entry_except_under_adaptive(
     monkeypatch.setattr(fp8.adaptive_moe, "prebuild_adaptive_fused_moe", adaptive)
     entry = Mock(name="moe_lowtok_scores.prebuild", return_value=None)
     monkeypatch.setattr(fp8.moe_lowtok_scores, "prebuild", entry)
-    monkeypatch.setattr(fused_moe_ep, "prebuild_fused_moe_ep", Mock(return_value=None))
+    v2 = Mock(name="fused_moe_ep.prebuild_fused_moe_ep", return_value=None)
+    monkeypatch.setattr(fused_moe_ep, "prebuild_fused_moe_ep", v2)
+    register_bias = Mock(name="fused_moe_ep.register_score_bias_buffer")
+    monkeypatch.setattr(fused_moe_ep, "register_score_bias_buffer", register_bias)
 
     def v3_prebuild(layer, **kw):
-        layer._tpu_fused_ep_eligible = False
+        layer._tpu_fused_ep_eligible = v3_eligible
 
-    monkeypatch.setattr(fused_moe_ep_v3, "prebuild_fused_moe_ep", v3_prebuild)
+    v3 = Mock(name="fused_moe_ep_v3.prebuild_fused_moe_ep", side_effect=v3_prebuild)
+    monkeypatch.setattr(fused_moe_ep_v3, "prebuild_fused_moe_ep", v3)
     method = object.__new__(fp8.VllmFp8MoEMethodTPU)
     method.moe = SimpleNamespace(has_bias=False)
     method.quant_config = SimpleNamespace(is_checkpoint_fp8_serialized=True)
@@ -286,8 +284,33 @@ def test_fp8_weight_processing_prebuilds_the_entry_except_under_adaptive(
     layer.moe_config = SimpleNamespace(
         experts_per_token=2, moe_parallel_config=SimpleNamespace(use_ep=True)
     )
+    return SimpleNamespace(
+        method=method,
+        layer=layer,
+        small_ar=small_ar,
+        adaptive=adaptive,
+        entry=entry,
+        v2=v2,
+        v3=v3,
+        register_bias=register_bias,
+    )
+
+
+@pytest.mark.parametrize("impl", [None, "v3", "adaptive"])
+def test_fp8_weight_processing_prebuilds_the_entry_except_under_adaptive(
+    monkeypatch, impl
+):
+    """process_weights_after_loading prebuilds the few-token scores entry for a
+    layer the grouped path or fused EP serves, but not under adaptive fused
+    MoE, which serves every step: arming there would set the cap and allocate
+    copy tables that nothing reads. It does not build the small collectives
+    either; the runner builds them once after the models load."""
+    if impl is not None:
+        monkeypatch.setenv("MOE_FUSED_EP_KERNEL_IMPL", impl)
+    h = _weight_processing(monkeypatch)
+    method, layer, adaptive, entry = h.method, h.layer, h.adaptive, h.entry
     method.process_weights_after_loading(layer)
-    small_ar.assert_not_called()
+    h.small_ar.assert_not_called()
     if impl == "adaptive":
         adaptive.assert_called_once()
         entry.assert_not_called()
@@ -297,6 +320,58 @@ def test_fp8_weight_processing_prebuilds_the_entry_except_under_adaptive(
         adaptive.assert_not_called()
         entry.assert_called_once_with(method, layer, "silu")
         method._prebuild_grouped_path.assert_called_once_with(layer, "silu")
+
+
+@pytest.mark.parametrize("eligible", [False, True], ids=["refused", "eligible"])
+def test_fp8_weight_processing_arms_fused_ep_v3_and_not_v2(monkeypatch, eligible):
+    """Under MOE_FUSED_EP_KERNEL_IMPL=v3, process_weights_after_loading builds
+    v3's op for the layer, copies the layer's eligibility mark onto the method
+    (fused_moe_ep_supported and supports_internal_mk ask the method), clears
+    v2's op and neither prebuilds v2 nor stages v2's score bias."""
+    from vllm_torchtpu.layers.adapter import fused_moe_ep
+
+    monkeypatch.setenv("MOE_FUSED_EP_KERNEL_IMPL", "v3")
+    monkeypatch.setattr(fp8, "enable_pipelined_collective_and_compute", lambda: False)
+    h = _weight_processing(monkeypatch, v3_eligible=eligible)
+    setattr(h.method, fused_moe_ep.FUSED_MOE_EP_OP_ATTR, "stale")
+    h.method.process_weights_after_loading(h.layer)
+    h.v3.assert_called_once_with(h.layer, topk=2, renormalize=True, activation="silu")
+    assert h.method._tpu_fused_ep_eligible is eligible
+    assert getattr(h.method, fused_moe_ep.FUSED_MOE_EP_OP_ATTR) is None
+    h.v2.assert_not_called()
+    h.register_bias.assert_not_called()
+
+
+def test_fp8_weight_processing_refuses_fused_ep_v3_with_chunk_pipelining(
+    monkeypatch,
+):
+    """Fused EP v3 and MoE chunk pipelining both own the expert-parallel
+    exchange, so the load refuses the pair before v3 is built."""
+    monkeypatch.setenv("MOE_FUSED_EP_KERNEL_IMPL", "v3")
+    monkeypatch.setattr(fp8, "enable_pipelined_collective_and_compute", lambda: True)
+    h = _weight_processing(monkeypatch)
+    with pytest.raises(ValueError, match="both claim the expert-parallel exchange"):
+        h.method.process_weights_after_loading(h.layer)
+    h.v3.assert_not_called()
+
+
+def test_routing_moe_arms_neither_entry(enabled, monkeypatch):
+    """Under TPU_USE_ROUTING_MOE routing_moe serves every step of the layer
+    before either entry is reached (apply_monolithic), so prebuild arms
+    nothing: no op, no row cap (it enters the compile key) and no summary
+    line counting the layer as armed."""
+    monkeypatch.setenv("TPU_USE_ROUTING_MOE", "1")
+    logs = _logs(monkeypatch)
+    layer = make_layer()
+    del layer._lowtok_has_copies
+    assert scores.prebuild(method(), layer, "silu") is None
+    assert layer._lowtok_has_copies is False
+    scores._build_op.assert_not_called()
+    assert scores.armed_max_tokens() == 0
+    assert scores._LAYERS == []
+    scores.log_summary()
+    logs.info.assert_not_called()
+    logs.warning.assert_not_called()
 
 
 @pytest.mark.parametrize(

@@ -84,11 +84,12 @@ def _reference(x, ids, weights, w13, s13, w2, s2):
     return out.astype(x.dtype)
 
 
-def _router(scores, topk):
-    """The served router: top-k, ties to the lowest id, renormalized, bf16."""
+def _router(scores, topk, weights_dtype=jnp.bfloat16):
+    """The served router: top-k, ties to the lowest id, renormalized, bf16
+    (or `weights_dtype`)."""
     weights, ids = jax.lax.top_k(scores, topk)
     weights = weights / jnp.sum(weights, axis=1, keepdims=True)
-    return weights.astype(jnp.bfloat16), ids.astype(jnp.int32)
+    return weights.astype(weights_dtype), ids.astype(jnp.int32)
 
 
 def _weights(rng, experts, hidden, inter):
@@ -189,10 +190,12 @@ def test_scores_entry_matches_router_then_ids_entry(tokens, shape):
 
 
 @pytest.mark.tpu_test
-def test_scores_entry_zero_score_rows_select_nothing():
-    """A padded row's scores are zeroed; it adds no hit and outputs zero."""
+@pytest.mark.parametrize("start", [16, 0])
+def test_scores_entry_zero_score_rows_select_nothing(start):
+    """A padded row's scores are zeroed; it adds no hit and outputs zero, also
+    on the shard whose experts are the ids a tied pass picks first."""
     _needs("tpu")
-    experts, hidden, inter, topk, start = 8, 512, 256, 4, 16
+    experts, hidden, inter, topk = 8, 512, 256, 4
     x, scores, weights = _scores_operands(23, 5, experts, hidden, inter, start)
     scores = scores.at[2].set(0.0)
     got = np.asarray(
@@ -252,9 +255,13 @@ def test_interpreted_nonfinite_expert_adds_nothing_to_rows_that_skip_it(interpre
     _assert_close(got[:8], np.asarray(want, np.float32)[:8], 2.5e-2)
 
 
+@pytest.mark.parametrize("start", [16, 0])
 @pytest.mark.parametrize("n_global", [512, 160])
-def test_interpreted_scores_entry_matches_router_then_reference(interpret, n_global):
-    experts, hidden, inter, topk, start = 8, 512, 256, 4, 16
+def test_interpreted_scores_entry_matches_router_then_reference(
+    interpret, n_global, start
+):
+    """With start 0, the zero-score row's tied picks are local experts."""
+    experts, hidden, inter, topk = 8, 512, 256, 4
     x, scores, weights = _scores_operands(9, 6, experts, hidden, inter, start, n_global)
     scores = scores.at[2].set(0.0)
     got = np.asarray(
@@ -273,16 +280,19 @@ def test_interpreted_scores_entry_matches_router_then_reference(interpret, n_glo
 SERVED = dict(experts=64, hidden=4096, inter=1024, topk=10, start=128, n_global=512)
 
 
-def _logits_case(dtype, tokens=5, n_global=100, served=False):
+def _logits_case(dtype, tokens=5, n_global=100, served=False, start=None):
     """Router logits for the logits entry: a row count that is not a multiple
     of 8 and fewer experts than one 128-lane tile, so the wrapper pads rows and
     lanes; a padded engine row (all -inf) routes nowhere, and a row with two
     finite logits, both below zero, keeps its top-k on those two (a padded lane
     that could win would take the other slots and their weight). With
-    `served`, the served shape (SERVED) over 512 router lanes."""
-    experts, hidden, inter, topk, start = 8, 512, 256, 4, 16
+    `served`, the served shape (SERVED) over 512 router lanes. `start`
+    overrides the shard's first expert (0: the padded row's tied picks are
+    local experts)."""
+    experts, hidden, inter, topk, first = 8, 512, 256, 4, 16
     if served:
-        experts, hidden, inter, topk, start, n_global = SERVED.values()
+        experts, hidden, inter, topk, first, n_global = SERVED.values()
+    start = first if start is None else start
     rng = np.random.default_rng(31 + n_global)
     x = jnp.asarray(rng.standard_normal((tokens, hidden)), jnp.bfloat16)
     logits = rng.standard_normal((tokens, n_global)) * 2
@@ -295,12 +305,12 @@ def _logits_case(dtype, tokens=5, n_global=100, served=False):
     return x, logits, weights, topk, start, experts
 
 
-def _logits_want(x, logits, weights, topk, start, experts):
+def _logits_want(x, logits, weights, topk, start, experts, weights_dtype=jnp.bfloat16):
     """The served router on the softmax of the same logits, then the ids
     entry's reference; the padded row adds nothing."""
     scores = jax.nn.softmax(logits.astype(jnp.float32), axis=-1)
     scores = jnp.where(jnp.isnan(scores), 0.0, scores)
-    w, ids = _router(scores, topk)
+    w, ids = _router(scores, topk, weights_dtype)
     local = jnp.where((ids >= start) & (ids < start + experts), ids - start, -1)
     local = local.at[2].set(-1)
     return _reference(x, local, w, *weights)
@@ -315,12 +325,16 @@ def _logits_got(x, logits, weights, topk, start):
     )
 
 
+@pytest.mark.parametrize("start", [None, 0], ids=["start16", "start0"])
 @pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float32], ids=["bf16", "f32"])
-def test_interpreted_logits_entry_matches_router_then_reference(interpret, dtype):
+def test_interpreted_logits_entry_matches_router_then_reference(
+    interpret, dtype, start
+):
     """The logits entry pads rows and lanes with a value that never wins (-inf
     for bf16, the kernel's floor for f32) and matches the router on the softmax
-    of the same logits."""
-    x, logits, weights, topk, start, experts = _logits_case(dtype)
+    of the same logits. With start 0 the all -inf row's tied picks are local
+    experts, and it still outputs zero."""
+    x, logits, weights, topk, start, experts = _logits_case(dtype, start=start)
     got = _logits_got(x, logits, weights, topk, start)
     assert np.all(got[2] == 0)
     _assert_close(got, _logits_want(x, logits, weights, topk, start, experts), 2.5e-2)
@@ -328,19 +342,65 @@ def test_interpreted_logits_entry_matches_router_then_reference(interpret, dtype
 
 @pytest.mark.tpu_test
 @pytest.mark.parametrize(
-    "tokens, served",
-    [(5, False), (448, False), (448, True)],
-    ids=["5", "448", "448_served_shape"],
+    "tokens, served, first",
+    [(5, False, None), (5, False, 0), (448, False, None), (448, True, None)],
+    ids=["5", "5_start0", "448", "448_served_shape"],
 )
 @pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float32], ids=["bf16", "f32"])
-def test_logits_entry_matches_router_then_reference(dtype, tokens, served):
+def test_logits_entry_matches_router_then_reference(dtype, tokens, served, first):
     _needs("tpu")
     x, logits, weights, topk, start, experts = _logits_case(
-        dtype, tokens, served=served
+        dtype, tokens, served=served, start=first
     )
     got = _logits_got(x, logits, weights, topk, start)
     assert np.all(got[2] == 0)
     _assert_close(got, _logits_want(x, logits, weights, topk, start, experts))
+
+
+@pytest.mark.parametrize(
+    "interpreted",
+    [
+        pytest.param(True, id="interpret"),
+        pytest.param(False, id="tpu", marks=pytest.mark.tpu_test),
+    ],
+)
+@pytest.mark.parametrize("entry", ["scores", "logits"])
+def test_router_entries_with_float32_weights_match_the_unrounded_router(
+    request, entry, interpreted
+):
+    """With float32 top-k weights (tpu_moe_topk_weights_float32) the kernel,
+    compiled as well, routes with the router's renormalized float32 weights,
+    not rounded through bf16."""
+    if interpreted:
+        request.getfixturevalue("interpret")
+    else:
+        _needs("tpu")
+    f32 = jnp.float32
+    if entry == "scores":
+        experts, hidden, inter, topk, start = 8, 512, 256, 4, 16
+        x, scores, weights = _scores_operands(57, 13, experts, hidden, inter, start)
+        got = kernel.moe_lowtok(
+            x, scores, *weights, jnp.int32(start), topk=topk, topk_weights_dtype=f32
+        )
+        w, ids = _router(scores, topk, f32)
+        local = jnp.where((ids >= start) & (ids < start + experts), ids - start, -1)
+        want = _reference(x, local, w, *weights)
+    else:
+        x, logits, weights, topk, start, experts = _logits_case(jnp.bfloat16)
+        got = kernel.moe_lowtok(
+            x,
+            logits,
+            *weights,
+            jnp.int32(start),
+            topk=topk,
+            from_logits=True,
+            topk_weights_dtype=f32,
+        )
+        want = _logits_want(x, logits, weights, topk, start, experts, f32)
+    got = np.asarray(got, np.float32)
+    if entry == "logits":
+        assert np.all(got[2] == 0)
+    _assert_close(got, want, 2.5e-2)
 
 
 ROUTER_EXPERTS = 512
@@ -439,16 +499,27 @@ def test_select_topk_ties_go_to_the_lowest_id(rows, from_logits, interpreted):
     np.testing.assert_allclose(got, want, rtol=1e-2, atol=0)
 
 
+@pytest.mark.parametrize(
+    "interpreted",
+    [
+        pytest.param(True, id="interpret"),
+        pytest.param(False, id="tpu", marks=pytest.mark.tpu_test),
+    ],
+)
 @pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float32], ids=["bf16", "f32"])
 @pytest.mark.parametrize("from_logits", [False, True], ids=["scores", "logits"])
-def test_select_topk_rounds_the_weights_only_when_they_are_bf16(from_logits, dtype):
-    """The in-kernel router rounds its weights through bf16 for bf16 top-k
-    weights and keeps the renormalized float32 values for float32
-    (tpu_moe_topk_weights_float32), as fused_moe_func does with routed ids."""
-    _needs("cpu")
+def test_select_topk_rounds_the_weights_only_when_they_are_bf16(
+    from_logits, dtype, interpreted
+):
+    """The in-kernel router, compiled as well, rounds its weights through bf16
+    for bf16 top-k weights and keeps the renormalized float32 values for
+    float32 (tpu_moe_topk_weights_float32), as fused_moe_func does with routed
+    ids. Compiled, exp and the division may differ from the host by a few
+    float32 ulps, still far below a bf16 rounding step."""
+    _needs("cpu" if interpreted else "tpu")
     x = _tied_router_input(8, from_logits, seed=77 + from_logits)
     _, want = _lowest_id_table(x, from_logits, round_bf16=dtype == jnp.bfloat16)
-    got = np.asarray(_select_topk_call(x, from_logits, True, dtype))
+    got = np.asarray(_select_topk_call(x, from_logits, interpreted, dtype))
     in_bf16 = np.asarray(jnp.asarray(got).astype(jnp.bfloat16).astype(jnp.float32))
     np.testing.assert_array_equal(got != 0, want != 0)
     if dtype == jnp.bfloat16:
@@ -456,7 +527,36 @@ def test_select_topk_rounds_the_weights_only_when_they_are_bf16(from_logits, dty
         np.testing.assert_allclose(got, want, rtol=1e-2, atol=0)
     else:
         assert not np.array_equal(got, in_bf16)
-        np.testing.assert_allclose(got, want, rtol=2e-6, atol=0)
+        np.testing.assert_allclose(
+            got, want, rtol=2e-6 if interpreted else 1e-5, atol=0
+        )
+
+
+@pytest.mark.parametrize(
+    "interpreted",
+    [
+        pytest.param(True, id="interpret"),
+        pytest.param(False, id="tpu", marks=pytest.mark.tpu_test),
+    ],
+)
+@pytest.mark.parametrize("from_logits", [False, True], ids=["scores", "logits"])
+def test_select_topk_a_row_with_nothing_to_route_selects_nothing(
+    from_logits, interpreted
+):
+    """A padded row (all-zero scores, or all -inf logits) gets no weight: its
+    tied passes pick the lowest ids, which on the shard holding experts
+    0..topk-1 are local, so a NaN or 1 / topk weight there would route it."""
+    _needs("cpu" if interpreted else "tpu")
+    x = _tied_router_input(8, from_logits, seed=91 + from_logits)
+    _, want = _lowest_id_table(x, from_logits)
+    want = np.array(want)
+    want[1] = 0
+    x = x.at[1].set(-jnp.inf if from_logits else 0.0)
+    got = np.asarray(_select_topk_call(x, from_logits, interpreted))
+    assert np.isfinite(got).all()
+    assert np.all(got[1] == 0)
+    np.testing.assert_array_equal(got != 0, want != 0)
+    np.testing.assert_allclose(got, want, rtol=1e-2, atol=0)
 
 
 @pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float32], ids=["bf16", "f32"])
