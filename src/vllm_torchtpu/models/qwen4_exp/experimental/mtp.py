@@ -57,6 +57,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import AutoWeightsLoader
 
+from vllm_torchtpu import model_features
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 
 from . import plan
@@ -74,9 +75,6 @@ from .model import (
     moe_weights_mapper,
     verify_moe_checkpoint,
 )
-
-# Not set by any served agentx config: the reference default.
-VLLM_TPU_MTP_DRAFT_DECODE_ROWS = False
 
 _CHECKPOINT_LAYER = re.compile(r"^mtp\.layers\.(\d+)\.")
 
@@ -439,10 +437,10 @@ class Qwen4ExpMTP(nn.Module):
             return False
         target = layers[-1].self_attn
         width = target.max_selected_tokens
-        # VLLM_TPU_MTP_DRAFT_DECODE_ROWS: one row past the budget. The draft
+        # mtp_draft_decode_rows: one row past the budget. The draft
         # slices the carried rows by its token count, and a bound at the largest
         # bucket can pin that bucket's trace (compilation/shape_variants.py).
-        if VLLM_TPU_MTP_DRAFT_DECODE_ROWS:
+        if model_features.current().mtp_draft_decode_rows:
             max_tokens += 1
         sink = torch.full(
             (max_tokens, width), -1, dtype=torch.int32, device=target.rope_cache.device

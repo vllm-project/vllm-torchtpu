@@ -15,6 +15,7 @@
 model-owned EAGLE/MTP proposer."""
 
 from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 import pytest
@@ -24,6 +25,7 @@ from tests.models.qwen4_exp.experimental.spec_decode.eagle3_copy_utils import (
     make_chunk,
     make_proposer,
 )
+from vllm_torchtpu.spec_decode.utils import fit_rows
 
 
 def _draft_rows_proposer(monkeypatch, **runner):
@@ -32,6 +34,7 @@ def _draft_rows_proposer(monkeypatch, **runner):
     proposer.runner = SimpleNamespace(
         _pcp_enabled=runner.get("pcp", False),
         _dp_lockstep_enabled=lambda: runner.get("lockstep", False),
+        most_model_len=runner.get("most_model_len"),
     )
     proposer._share_mtp_indices = runner.get("share", False)
     return proposer
@@ -45,6 +48,7 @@ def _draft_rows_proposer(monkeypatch, **runner):
         (True, {"share": True}, False),
         (True, {"pcp": True}, False),
         (True, {"lockstep": True}, False),
+        (True, {"most_model_len": 1024}, False),
     ],
 )
 def test_resolve_draft_rows(monkeypatch, supported, runner, expected):
@@ -153,32 +157,81 @@ def test_propose_with_draft_rows_uses_row_outputs_as_carries():
     assert stacked.tolist() == [[11, 6], [22, 6]]
 
 
-@pytest.mark.parametrize(
-    "use_max_model_len, capacity, p", [(True, 16, 4), (False, 8, 16), (True, 4, 4)]
-)
-def test_draft_rows_fixed_length_per_chunk(use_max_model_len, capacity, p):
+@pytest.mark.parametrize("capacity, p", [(16, 4), (8, 16), (4, 4)])
+def test_draft_rows_fixed_length_per_chunk(capacity, p):
     """draft_rows always has the chunk's request capacity as its length
     (whatever the padded request count p), so every token bucket's compiled
     draft program sees one static draft_rows shape; outputs go back to p."""
     proposer = make_proposer(draft_tp=1, method="mtp")
     proposer.runner = SimpleNamespace(
         max_num_reqs=32,
-        num_reqs_max_model_len=capacity if use_max_model_len else 32,
-        num_reqs_most_model_len=32 if use_max_model_len else capacity,
+        num_reqs_max_model_len=capacity,
     )
-    chunk = SimpleNamespace(
-        attn_ctx=SimpleNamespace(use_max_model_len=use_max_model_len)
-    )
+    chunk = SimpleNamespace(attn_ctx=SimpleNamespace(use_max_model_len=True))
     num_rows = proposer._draft_rows_len(chunk)
     assert num_rows == capacity
     last = torch.arange(p, dtype=torch.int64) * 3
-    rows = proposer._padded_draft_rows(last, num_rows)
+    rows = fit_rows(last, num_rows, value=-1)
     assert rows.shape == (capacity,)
     n = min(p, capacity)
     assert torch.equal(rows[:n], last[:n])
     assert (rows[n:] == -1).all()
     out = torch.arange(capacity * 2, dtype=torch.float32).view(capacity, 2)
-    fitted = proposer._fit_draft_rows_output(out, p)
+    fitted = fit_rows(out, p)
     assert fitted.shape == (p, 2)
     assert torch.equal(fitted[:n], out[:n])
     assert (fitted[n:] == 0).all()
+
+
+@pytest.mark.parametrize(
+    "share, pcp, lockstep, expect_bound",
+    [
+        (False, False, False, True),
+        (True, False, False, False),
+        (False, True, False, False),
+        (False, False, True, False),
+    ],
+)
+def test_load_model_binds_shared_selection_only_when_draft_rows_on(
+    share, pcp, lockstep, expect_bound
+):
+    """`load_model` binds shared QSA selection only when `_resolve_draft_rows()`
+    returns True (not under IndexShare, PCP, or EP-DP lockstep)."""
+    proposer = make_proposer(draft_tp=1, target_tp=1, method="mtp")
+    proposer.vllm_config.scheduler_config = SimpleNamespace(max_num_batched_tokens=512)
+    proposer.runner._pcp_enabled = pcp
+    proposer.runner._dp_lockstep_enabled = lambda: lockstep
+    proposer.runner.most_model_len = None
+
+    target = SimpleNamespace(model=SimpleNamespace(embed_tokens=None), lm_head=None)
+    bound: list[tuple[object, int]] = []
+
+    def bind_shared_selection(target_model, max_tokens):
+        bound.append((target_model, max_tokens))
+        return True
+
+    draft = SimpleNamespace(
+        supports_draft_rows=True,
+        bind_shared_selection=bind_shared_selection,
+        has_own_embed_tokens=True,
+        has_own_lm_head=True,
+    )
+    proposer._load_draft_model = lambda _target: setattr(proposer, "draft_model", draft)
+    proposer._init_mtp_index_sharing = lambda: setattr(
+        proposer, "_share_mtp_indices", share
+    )
+    proposer._build_mtp_loop_model = lambda: None
+    proposer._build_mtp_fused_loop = lambda: None
+
+    mod = "vllm_torchtpu.models.qwen4_exp.experimental.spec_decode.eagle3"
+    with (
+        mock.patch(f"{mod}.get_layers_from_vllm_config", return_value={}),
+        mock.patch(f"{mod}.maybe_share_embeddings"),
+        mock.patch(f"{mod}.maybe_share_lm_head"),
+    ):
+        proposer.load_model(target)
+
+    if expect_bound:
+        assert bound == [(target, 512)]
+    else:
+        assert bound == []
