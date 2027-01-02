@@ -1128,6 +1128,12 @@ class TPURaidenConnectorScheduler:
         self._stage3_block_tables: dict[str, list[list[int]]] = {}
         self._stage3_early_sends: dict[str, int] = {}
         self.reqs_to_release: dict[ReqId, int] = {}
+        # Producer: req_id -> the prompt token dropped at the handoff prefix,
+        # for requests _maybe_truncate_prompt_for_handoff shortened. It lives
+        # here, not in kv_transfer_params, which the client sends, and stays
+        # as long as the request's _stage3_finished_sends record so that a
+        # duplicate finish computes the same transfer.
+        self._p_side_next_prompt_token_ids: dict[ReqId, int] = {}
 
     def _stage3_handoff_prefix(self, request: "Request") -> int:
         """Use a positive decode checkpoint that preserves all multimodal items."""
@@ -1152,12 +1158,9 @@ class TPURaidenConnectorScheduler:
 
     def _maybe_truncate_prompt_for_handoff(self, request: "Request") -> None:
         """Stop the producer at the published prefix, at least one token short."""
-        if request.num_prompt_tokens <= 1:
+        if request.num_prompt_tokens <= 1 or request.prompt_token_ids is None:
             return
-        params = request.kv_transfer_params
-        if params is not None and params.get("_p_side_truncated"):
-            return
-        if request.prompt_token_ids is None:
+        if request.request_id in self._p_side_next_prompt_token_ids:
             return
         keep = self._stage3_handoff_prefix(request)
         next_prompt_token_id = request.prompt_token_ids[keep]
@@ -1168,12 +1171,7 @@ class TPURaidenConnectorScheduler:
         request.truncate_block_hashes(
             self._hash_block_size, self.vllm_config.num_hash_lookahead_tokens
         )
-        if request.kv_transfer_params is None:
-            request.kv_transfer_params = {}
-        request.kv_transfer_params["_p_side_truncated"] = True
-        request.kv_transfer_params["_p_side_next_prompt_token_id"] = (
-            next_prompt_token_id
-        )
+        self._p_side_next_prompt_token_ids[request.request_id] = next_prompt_token_id
 
     def _stage3_truncates_prompt(self) -> bool:
         """Whether P must stop at the handoff prefix instead of the full prompt.
@@ -1771,6 +1769,8 @@ class TPURaidenConnectorScheduler:
             request, block_ids, mamba_block_ids, group_block_ids
         )
         self._stage3_early_sends.pop(req_id, None)
+        if not delay_free_blocks:
+            self._p_side_next_prompt_token_ids.pop(req_id, None)
         if early_uuid is not None and (params or {}).get("uuid") != early_uuid:
             # The finish did not adopt the send published ahead of it: drop
             # that dedup record and have every stage release the uuid.
@@ -1832,15 +1832,11 @@ class TPURaidenConnectorScheduler:
             group_block_ids=group_block_ids,
         )
 
-    @staticmethod
-    def _stage3_transfer_tokens(request: "Request", computed_tokens: int) -> int:
+    def _stage3_transfer_tokens(self, request: "Request", computed_tokens: int) -> int:
         """Transfer extent of a producer request whose first
         computed_tokens prompt tokens are computed."""
         prompt_tokens = int(request.num_prompt_tokens)
-        finish_params = request.kv_transfer_params
-        if isinstance(finish_params, dict) and bool(
-            finish_params.get("_p_side_truncated")
-        ):
+        if request.request_id in self._p_side_next_prompt_token_ids:
             # The producer already stopped at the published handoff prefix.
             # It also makes num_tokens equal computed_tokens, which the
             # sliding-window skip needs: the allocator freed against
@@ -2075,8 +2071,8 @@ class TPURaidenConnectorScheduler:
             num_tokens=num_tokens,
             mamba_state_block_ids=mamba_state_block_ids,
             group_block_ids=normalized_group_block_ids,
-            next_prompt_token_id=(request.kv_transfer_params or {}).get(
-                "_p_side_next_prompt_token_id"
+            next_prompt_token_id=self._p_side_next_prompt_token_ids.get(
+                request.request_id
             ),
             registered_ahead=ahead,
         )
@@ -2118,6 +2114,7 @@ class TPURaidenConnectorScheduler:
     def update_connector_output(self, connector_output: Any) -> None:
         for req_id in connector_output.finished_sending or ():
             self._stage3_finished_sends.pop(req_id, None)
+            self._p_side_next_prompt_token_ids.pop(req_id, None)
 
     def get_finished_count(self) -> int:
         parallel_config = self.vllm_config.parallel_config

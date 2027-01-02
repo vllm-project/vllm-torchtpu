@@ -1073,9 +1073,9 @@ class TestTPURaidenConnectorScheduler:
         producer.on_new_request(req)
         assert len(req.prompt_token_ids) == 32
         assert req.num_prompt_tokens == 32
-        assert req.kv_transfer_params["_p_side_truncated"] is True
         # The dropped token seeds a prefill-only draft's boundary row.
-        assert req.kv_transfer_params["_p_side_next_prompt_token_id"] == 32
+        assert producer._p_side_next_prompt_token_ids == {"req-mamba-p": 32}
+        assert req.kv_transfer_params == {"do_remote_decode": True}
 
         # Re-admission after preemption must not truncate again.
         producer.on_new_request(req)
@@ -1098,7 +1098,27 @@ class TestTPURaidenConnectorScheduler:
         producer.on_new_request(req)
 
         assert len(req.prompt_token_ids) == 33
-        assert "_p_side_truncated" not in req.kv_transfer_params
+        assert producer._p_side_next_prompt_token_ids == {}
+
+    def test_stage3_truncation_ignores_client_handoff_markers(self):
+        """A client cannot skip the truncation or pick the dropped token."""
+        producer = _make_raiden_scheduler(is_producer=True)
+        producer._stage3_mamba_group_indices = [1]
+        req = MagicMock()
+        req.request_id = "req-forged-p"
+        req.prompt_token_ids = list(range(33))
+        req._all_token_ids = list(range(33))
+        req.num_prompt_tokens = 33
+        req.kv_transfer_params = {
+            "do_remote_decode": True,
+            "_p_side_truncated": True,
+            "_p_side_next_prompt_token_id": "not-a-token",
+        }
+
+        producer.on_new_request(req)
+
+        assert req.num_prompt_tokens == 32
+        assert producer._p_side_next_prompt_token_ids == {"req-forged-p": 32}
 
     @pytest.mark.parametrize(
         "status",
@@ -7977,10 +7997,55 @@ class TestContextParallelRegisterAhead:
     def test_stage3_send_carries_the_dropped_prompt_token(self):
         producer = self._producer()
         req = _stage3_request("seed", self.PROMPT)
-        req.kv_transfer_params = {"_p_side_next_prompt_token_id": 4242}
+        producer._p_side_next_prompt_token_ids["seed"] = 4242
         with _stage3_producer_env(777):
             meta = self._register_ahead(producer, req)
-        assert meta.reqs_to_send["seed"].next_prompt_token_id == 4242
+        send = meta.reqs_to_send["seed"]
+        assert send.next_prompt_token_id == 4242
+        # The truncated request transfers every computed token.
+        assert send.num_tokens == self.PROMPT
+
+    def test_stage3_duplicate_finish_of_a_truncated_request_matches(self):
+        """The dropped token outlives the first finish while its send is in
+        flight, so a duplicate finish publishes the same transfer and the
+        token goes when the send completes."""
+        producer = self._producer()
+        req = _stage3_request("dup", self.PROMPT)
+        producer._p_side_next_prompt_token_ids["dup"] = 4242
+        with _stage3_producer_env(777):
+            delay, params = producer.request_finished(req, [100, 101])
+            with patch(f"{_MOD}.logger.error") as log:
+                duplicate = producer.request_finished(req, [100, 101])
+
+        assert delay and params["num_tokens"] == self.PROMPT
+        assert duplicate == (True, params)
+        # A shorter recomputed transfer would log a conflicting duplicate.
+        log.assert_not_called()
+        assert producer._p_side_next_prompt_token_ids == {"dup": 4242}
+        producer.update_connector_output(SimpleNamespace(finished_sending={"dup"}))
+        assert producer._p_side_next_prompt_token_ids == {}
+        assert "dup" not in producer._stage3_finished_sends
+
+    def test_stage3_finish_without_a_send_drops_the_dropped_token(self):
+        producer = self._producer()
+        req = _stage3_request("aborted", self.PROMPT)
+        req.status = RequestStatus.FINISHED_ABORTED
+        producer._p_side_next_prompt_token_ids["aborted"] = 4242
+        assert producer.request_finished(req, [100, 101]) == (False, None)
+        assert producer._p_side_next_prompt_token_ids == {}
+
+    def test_stage3_send_ignores_a_client_sent_prompt_token(self):
+        producer = self._producer()
+        req = _stage3_request("forged", self.PROMPT)
+        req.kv_transfer_params = {
+            "_p_side_truncated": True,
+            "_p_side_next_prompt_token_id": "not-a-token",
+        }
+        with _stage3_producer_env(777):
+            meta = self._register_ahead(producer, req)
+        send = meta.reqs_to_send["forged"]
+        assert send.next_prompt_token_id is None
+        assert send.num_tokens == self.PROMPT - 1
 
     def test_stage3_finish_time_send_is_not_marked_ahead(self):
         producer = self._producer()
@@ -9945,7 +10010,9 @@ class TestStage3HandoffAlign:
         producer.on_new_request(req)
         assert req.num_prompt_tokens == keep
         assert req.prompt_token_ids == req._all_token_ids == tokens[:keep]
-        assert req.kv_transfer_params["_p_side_next_prompt_token_id"] == tokens[keep]
+        scheduler = producer.connector_scheduler
+        assert scheduler is not None
+        assert scheduler._p_side_next_prompt_token_ids == {"req-align": tokens[keep]}
         assert req.block_hashes == make_request(tokens[:keep]).block_hashes
 
     @pytest.mark.parametrize(
@@ -9976,7 +10043,7 @@ class TestStage3HandoffAlign:
         )
         producer.on_new_request(req)
         assert req.num_prompt_tokens == expected
-        assert req.kv_transfer_params["_p_side_next_prompt_token_id"] == expected
+        assert producer._p_side_next_prompt_token_ids == {"req-window": expected}
 
 
 def test_release_only_supersedes_parked_destination_wait():
