@@ -71,12 +71,12 @@ def test_section_must_be_an_object(raw):
 
 
 def test_unknown_key_is_rejected_with_the_known_keys():
-    with pytest.raises(ValueError, match=r"Unknown Qwen3.5 setting\(s\) \['typo'\]"):
+    with pytest.raises(ValueError, match=r"qwen3_5 has unknown keys \['typo'\]"):
         settings.parse({"typo": True})
 
 
 def test_unknown_key_lists_the_schema(schema):
-    with pytest.raises(ValueError, match="known settings: a_bool, a_float"):
+    with pytest.raises(ValueError, match=r"valid keys: \['a_bool', 'a_float'"):
         settings.parse({"a_boll": True})
 
 
@@ -84,7 +84,7 @@ def test_valid_values_are_accepted(schema):
     parsed = settings.parse(
         {
             "a_bool": True,
-            "a_float": 2,
+            "a_float": 2.0,
             "a_int": 3,
             "a_mode": "pvs",
             "a_str": "x",
@@ -94,7 +94,7 @@ def test_valid_values_are_accepted(schema):
     )
     assert parsed == _Schema(
         a_bool=True,
-        a_float=2,
+        a_float=2.0,
         a_int=3,
         a_mode="pvs",
         a_str="x",
@@ -116,6 +116,7 @@ def test_valid_values_are_accepted(schema):
         ("a_int", 1.5),
         ("a_int", "3"),
         ("a_float", False),
+        ("a_float", 2),
         ("a_float", "1.0"),
         ("a_str", 3),
         ("a_mode", "qk"),
@@ -128,7 +129,7 @@ def test_valid_values_are_accepted(schema):
     ],
 )
 def test_wrongly_typed_value_is_rejected(schema, key, value):
-    with pytest.raises(ValueError, match=f"\\['{key}'\\]"):
+    with pytest.raises(ValueError, match=f"\\.qwen3_5\\.{key} must be"):
         settings.parse({key: value})
 
 
@@ -177,7 +178,7 @@ def test_get_parses_the_section_for_qwen3_5(schema):
 
 
 def test_get_validates_the_section_for_qwen3_5():
-    with pytest.raises(ValueError, match="Unknown Qwen3.5 setting"):
+    with pytest.raises(ValueError, match="qwen3_5 has unknown keys"):
         settings.get(_vllm_config(QWEN35, {"qwen3_5": {"typo": 1}}))
 
 

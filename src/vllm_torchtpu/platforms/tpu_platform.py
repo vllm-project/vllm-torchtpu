@@ -1350,6 +1350,8 @@ class TpuPlatform(Platform):
         from vllm_torchtpu.layers.adapter.attention import (
             PallasAttentionBackend,
             PallasBatchedRPAAttentionBackend,
+            PallasMLAttentionBackend,
+            check_kv_transfer_page,
         )
 
         # Lazy: importing vllm_torchtpu.layers loads the model layers, which need
@@ -1400,6 +1402,19 @@ class TpuPlatform(Platform):
                 seq_along_lane=layout is VllmKVCacheLayout.LBHNC,
             )
         kv_cache_layout = get_flashinfer_layout_string(layout)
+        # A malformed tpu_kv_transfer section fails here, and so does a page this
+        # engine applies but its kernel does not run; a page this engine will not
+        # apply is logged. The check gets the backend the layers will run: an MLA
+        # model runs FLASH_ATTN_MLA whatever --attention-backend names
+        # (get_attn_backend_cls).
+        model_config = vllm_config.model_config
+        check_kv_transfer_page(
+            vllm_config,
+            layout,
+            PallasMLAttentionBackend
+            if model_config is not None and model_config.use_mla
+            else backend,
+        )
         pcp_config = PcpStaticSupportValidator.validate_platform_config(
             vllm_config,
             kv_cache_layout=kv_cache_layout,

@@ -29,6 +29,7 @@ import torch
 from vllm.config import get_current_vllm_config
 from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
 
+from tests.layers.adapter.kv_cache_layout_test_utils import kv_layout_vllm_config
 from vllm_torchtpu.kernels.experimental.batched_rpa import (
     configs as batched_rpa_configs,
 )
@@ -58,30 +59,8 @@ HEAD_CASES_CORE = [(1, 128), (2, 128), (8, 256)]
 @contextlib.contextmanager
 def _layout_env(monkeypatch, value):
     """Resolve legacy env aliases through the native config API."""
-    from vllm import envs as vllm_envs
-    from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
-    from vllm.config.attention import AttentionConfig
-    from vllm.v1.attention.backends.registry import AttentionBackendEnum
-    from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
-
-    was_cached = vllm_envs._is_envs_cache_enabled()
-    vllm_envs.disable_envs_cache()
-    if value is None:
-        monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
-    else:
-        monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", value)
-    config = VllmConfig(
-        device_config=DeviceConfig(device="cpu"),
-        attention_config=AttentionConfig(backend=AttentionBackendEnum.CUSTOM),
-    )
-    resolve_kv_cache_layout(config, [["LBNHC", "LBHNC"]])
-    try:
-        with set_current_vllm_config(config):
-            yield
-    finally:
-        monkeypatch.undo()
-        if was_cached:
-            vllm_envs.enable_envs_cache()
+    with kv_layout_vllm_config(monkeypatch, value):
+        yield
 
 
 @pytest.fixture
