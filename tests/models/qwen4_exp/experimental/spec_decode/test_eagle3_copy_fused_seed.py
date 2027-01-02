@@ -158,3 +158,20 @@ def test_seed_override_matches_eager_overrides(rows):
     want = _async_draft_seed_eager(nt, num_draft, qsl, num_reqs, overrides)
     for a, b in zip(got, want):
         assert torch.equal(a, b)
+
+
+def test_use_fused_async_draft_seed_requires_int32(monkeypatch):
+    """`_use_fused_async_draft_seed` accepts int32 TPU verify outputs and
+    rejects int64 plain-chunk outputs."""
+    from types import SimpleNamespace
+
+    from vllm_torchtpu.models.qwen4_exp.experimental.spec_decode import eagle3 as e3
+
+    monkeypatch.setattr(e3, "VLLM_TPU_FUSED_ASYNC_DRAFT_SEED", True)
+    monkeypatch.setattr(
+        e3.plan, "value", lambda name: name == "VLLM_TPU_DRAFT_SEED_FUSED"
+    )
+    tpu_i32 = SimpleNamespace(device=SimpleNamespace(type="tpu"), dtype=torch.int32)
+    tpu_i64 = SimpleNamespace(device=SimpleNamespace(type="tpu"), dtype=torch.int64)
+    assert e3._use_fused_async_draft_seed(tpu_i32, {}) is True
+    assert e3._use_fused_async_draft_seed(tpu_i64, {}) is False
