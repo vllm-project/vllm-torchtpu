@@ -86,14 +86,12 @@ def get_vocab_parallel_sampling_config(
         ) from None
 
 
-def _ineligible_reason(
-    model: torch.nn.Module,
-    dp_lockstep: bool,
-    *,
-    speculative: bool,
+def vocab_shard_head_owner(
+    model: torch.nn.Module, dp_lockstep: bool
 ) -> tuple[torch.nn.Module | None, str | None]:
-    if speculative:
-        return None, "speculative decoding uses the full-logits rejection sampler"
+    """``(owner, None)`` for the module holding an LM head whose TP ranks can
+    each sample from their own logits shard (``skip_gather=True``), or
+    ``(None, reason)``. Also called from ``runner/candidate_sampling.py``."""
     owner, reason = find_passthrough_head_owner(model)
     if owner is None:
         return None, reason
@@ -137,14 +135,11 @@ def _ineligible_reason(
 
 
 def resolve_head_owner(
-    model: torch.nn.Module,
-    dp_lockstep: bool,
-    *,
-    speculative: bool = False,
+    model: torch.nn.Module, dp_lockstep: bool
 ) -> torch.nn.Module | None:
     """Returns the module holding ``lm_head`` and ``logits_processor``, or
     ``None`` (with one ``warning_once``) when the config is ineligible."""
-    owner, reason = _ineligible_reason(model, dp_lockstep, speculative=speculative)
+    owner, reason = vocab_shard_head_owner(model, dp_lockstep)
     if reason is not None:
         logger.warning_once(
             "Ignoring %s=%s for non-greedy sampling: %s. Falling back to "
@@ -193,7 +188,7 @@ def draft_greedy_head_owner(
     """``(owner, None)`` when a draft's greedy tokens can come from the shard pairs
     (``greedy_tokens``), else ``(None, reason)``. EP-DP does not refuse it: idle
     engines run each draft step's LM head through the same call."""
-    return _ineligible_reason(draft_model, dp_lockstep=False, speculative=False)
+    return vocab_shard_head_owner(draft_model, dp_lockstep=False)
 
 
 def head_tp_and_shard_vocab(owner: torch.nn.Module) -> tuple[int, int]:
@@ -215,12 +210,20 @@ def _has_structured_output(
 
 
 def step_eligible(
-    input_batch: InputBatch, requests: Mapping[str, CachedRequestState]
+    input_batch: InputBatch,
+    requests: Mapping[str, CachedRequestState],
+    *,
+    logprobs_mode: str = "raw_logprobs",
 ) -> bool:
-    """Whether a step may use distributed non-greedy sampling."""
+    """Whether a step may use distributed non-greedy sampling.
+
+    Of the logprobs requests, only ``logprobs=0`` in ``raw_logprobs`` mode
+    (the sampled token alone) is served from the shards.
+    """
     if (
         input_batch.all_greedy
-        or input_batch.max_num_logprobs is not None
+        or input_batch.max_num_logprobs not in (None, 0)
+        or (input_batch.max_num_logprobs == 0 and logprobs_mode != "raw_logprobs")
         or token_id_logprobs.has_active(input_batch.logprob_token_ids)
     ):
         return False

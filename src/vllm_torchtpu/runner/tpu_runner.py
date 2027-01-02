@@ -20,6 +20,7 @@ import bisect
 import contextlib
 import copy
 import dataclasses
+import importlib
 import itertools
 import math
 import os
@@ -46,7 +47,7 @@ from vllm.config import (
     get_layers_from_vllm_config,
     set_current_vllm_config,
 )
-from vllm.distributed import get_pcp_group, get_tensor_model_parallel_rank
+from vllm.distributed import get_pcp_group
 from vllm.distributed.kv_transfer import (
     get_kv_transfer_group,
     has_kv_transfer_group,
@@ -160,6 +161,7 @@ from vllm_torchtpu.layers.adapter.quantization.unquantized import VllmUnquantize
 from vllm_torchtpu.layers.adapter.sample import (
     distributed_sampling as distributed_sampling_ops,
 )
+from vllm_torchtpu.layers.adapter.sample.candidate_sampling import CandidateLogits
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import RejectionSampler
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     CANDIDATE_BLOCK,
@@ -196,15 +198,19 @@ from vllm_torchtpu.platforms.pcp_validation import (
 from vllm_torchtpu.platforms.tpu_block_size_utils import unified_kv_layout_enabled
 from vllm_torchtpu.runner import (
     bounded_replay,
+    candidate_sampling,
     chunk_processors,
     distributed_sampling,
     gdn_two_slot,
     greedy_top_tokens,
     mm_encoder_rows,
+    prefill_only_padding,
     prompt_logprobs,
     routed_experts,
     spec_boundary_state,
     spec_seed_rows,
+    spec_verify_argmax,
+    spec_warmup,
     thinking_budget_tracker,
     token_id_logprobs,
     token_lookback,
@@ -267,10 +273,7 @@ from vllm_torchtpu.runner.tpu_runner_async_output import (
 )
 from vllm_torchtpu.runner.vllm_v1.spec_decode.ngram_proposer import NgramProposer
 from vllm_torchtpu.runner.vllm_v1.worker.gpu_model_runner import GPUModelRunner
-from vllm_torchtpu.spec_decode.adaptive_verification import (
-    AdaptiveVerificationManager,
-    StepCostTable,
-)
+from vllm_torchtpu.spec_decode.adaptive_verification import AdaptiveVerificationManager
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.dflash2 import DFlash2Proposer
 from vllm_torchtpu.spec_decode.dflash2_architectures import (
@@ -303,7 +306,7 @@ if TYPE_CHECKING:
 @dataclass
 class ExecuteModelState:
     scheduler_output: "SchedulerOutput"
-    logits_list: list[torch.Tensor]
+    logits_list: list[torch.Tensor | CandidateLogits]
     pooler_output_list: list[Any]
     num_reqs_list: list[int]
     spec_decode_metadata_list: list["SpecDecodeMetadata | None"]
@@ -590,31 +593,6 @@ def _rotate_precompile_sweep(items: Collection[Any], sweep: str) -> list[Any]:
     return items[start:] + items[:start]
 
 
-def _spec_warmup_num_output_tokens(requests: Any, req_ids: list[str]) -> list[int]:
-    """Report each synthetic request's current output length.
-
-    A smaller count truncates the request back to it, which under async
-    scheduling drops the optimistic placeholders the next rollback expects.
-    """
-    return [len(requests[req_id].output_token_ids) for req_id in req_ids]
-
-
-def _spec_warmup_block_ids(group_nblks: list[int], first: int) -> tuple[list[int], ...]:
-    """Disjoint block ids for one synthetic warmup request, one range per
-    kv-cache group, laid out back to back from ``first``.
-
-    Ids must not repeat across groups, as serving's block pool never repeats
-    them: in a unified pool (one memory pool behind every group) a block id is
-    one pool page for every group, so a shared id makes the warmup request's
-    groups (e.g. attention KV and GDN state) overwrite each other's pages.
-    """
-    ids, lo = [], first
-    for g_nblk in group_nblks:
-        ids.append(list(range(lo, lo + g_nblk)))
-        lo += g_nblk
-    return tuple(ids)
-
-
 @contextmanager
 def _suspend_kv_transfer_group() -> Iterator[None]:
     """Hide the process-global connector during worker-local warmup."""
@@ -672,6 +650,31 @@ def _step_has_min_tokens_or_rep_pen(runner: Any) -> bool:
     return runner._min_tokens.any_in(
         runner.input_batch.req_id_to_index
     ) or runner._repetition_penalty.active(runner.input_batch)
+
+
+def _step_reads_full_logits(runner: Any, *, masks_min_tokens: bool = False) -> bool:
+    """True when an active request's min_tokens, penalties, thinking budget or
+    trace replay reads the full logits, which shard-local sampling skips.
+    ``masks_min_tokens``: the caller masks min_tokens' stop tokens on the full
+    path's logits itself, so min_tokens does not count."""
+    return (
+        (
+            not masks_min_tokens
+            and runner._min_tokens.any_in(runner.input_batch.req_id_to_index)
+        )
+        or runner._repetition_penalty.active(runner.input_batch)
+        or bool(
+            runner._thinking_budget
+            and any(
+                req_id in runner._thinking_budget.requests
+                for req_id in runner.input_batch.req_id_to_index
+            )
+        )
+        or (
+            runner._trace_replay is not None
+            and runner._trace_replay.active_in(runner.input_batch.req_id_to_index)
+        )
+    )
 
 
 def _compute_num_reqs_in_chunk(
@@ -899,9 +902,15 @@ class TPUModelRunner(GPUModelRunner):
     _needs_host_schedule: bool = False
     _token_lookback: token_lookback.TokenLookbackBuffer | None = None
     _adaptive_verification: AdaptiveVerificationManager | None = None
+    _mtp_prefill_only: bool = False
     _thinking_budget: thinking_budget_tracker.ThinkingBudgetTracker | None = None
     _trace_replay: trace_replay.TraceReplayTracker | None = None
     _routed_experts: routed_experts.RoutedExpertsCapture | None = None
+    # The per-layer specs the last get_kv_cache_spec() returned.
+    _kv_cache_spec: dict[str, KVCacheSpec] | None = None
+    # Set at load when tpu_vocab_parallel_sampling="all" arms candidate verify
+    # sampling under speculative decoding.
+    _candidate_head: candidate_sampling.CandidateHead | None = None
     # 1.0 on TP rank 0, else 0.0; set when TP > 1. Kept apart from the draft
     # pin's mask, whose dtype follows the draft tokens.
     _tp_rank0_confidence_mask: torch.Tensor | None = None
@@ -2244,7 +2253,8 @@ class TPUModelRunner(GPUModelRunner):
             )
         self._refresh_smem_request_caps()
         with set_current_vllm_config(self.vllm_config):
-            return self.kv_cache_manager.get_kv_cache_spec()
+            self._kv_cache_spec = self.kv_cache_manager.get_kv_cache_spec()
+        return self._kv_cache_spec
 
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
         self._init_prefill_checkpoint_units(kv_cache_config)
@@ -3522,7 +3532,10 @@ class TPUModelRunner(GPUModelRunner):
             or self.speculative_config.draft_tensor_parallel_size != 1
         ):
             return drafts
-        from vllm.distributed import get_tensor_model_parallel_world_size
+        from vllm.distributed import (
+            get_tensor_model_parallel_rank,
+            get_tensor_model_parallel_world_size,
+        )
 
         if get_tensor_model_parallel_world_size() <= 1:
             return drafts
@@ -4884,6 +4897,10 @@ class TPUModelRunner(GPUModelRunner):
             # Before anything reads the step layout, the DP token sync
             # included: the rest of the step runs on the trimmed copy.
             scheduler_output = self._adaptive_verification.trim(scheduler_output)
+        if self._mtp_prefill_only:
+            scheduler_output = prefill_only_padding.strip_prefill_only_padding(
+                scheduler_output
+            )
         # Update cached state
         self._update_states(scheduler_output)
         if self._routed_experts is not None:
@@ -5072,6 +5089,7 @@ class TPUModelRunner(GPUModelRunner):
         can_use_distributed = (
             not top_tokens and self._distributed_sampling_step_eligible()
         )
+        candidate_width = self._candidate_sampling_step_width()
         distributed_sampling_modes: list[
             distributed_sampling_ops.DistributedSamplingMode | None
         ] = []
@@ -5373,6 +5391,16 @@ class TPUModelRunner(GPUModelRunner):
                                 cur_start_idx=start_index,
                                 cur_end_idx=end_index,
                             )
+                        if (
+                            logits is None
+                            and candidate_width is not None
+                            and spec_decode_metadata is not None
+                        ):
+                            # This rank's vocab shard (or, under DP, the full
+                            # logits); the verify takes per-shard candidates.
+                            logits = candidate_sampling.chunk_logits(
+                                self, hidden_states, logits_indices, candidate_width
+                            )
                         if logits is None:
                             logits = self._logits_at_dp_vocab_rows(
                                 hidden_states, logits_indices
@@ -5472,6 +5500,10 @@ class TPUModelRunner(GPUModelRunner):
             kv_save_nan_check=nan_check,
             prompt_logprobs_chunks=[chunk for chunk, _ in prompt_logprobs_chunks],
         )
+        if self._candidate_head is not None and any(
+            md is not None for md in spec_decode_metadata_list
+        ):
+            candidate_sampling.count_step(self, candidate_width)
 
         if self.is_pooling_model:
             return self.sample_tokens(None)
@@ -5551,10 +5583,10 @@ class TPUModelRunner(GPUModelRunner):
                 target_ids = np.zeros((padded, 1), dtype=np.int64)
                 target_ids[:n, 0] = targets[lo : lo + n]
                 logits = self.compute_selected_logits(
-                    hidden_states, torch.from_numpy(indices).to(self.device)
+                    hidden_states, stage_h2d_upload(self, torch.from_numpy(indices))
                 )
                 tensors = self.gather_logprobs(
-                    logits, torch.from_numpy(target_ids).to(self.device)
+                    logits, stage_h2d_upload(self, torch.from_numpy(target_ids))
                 )
                 chunk.slices.append((tensors, n))
                 num_calls += 1
@@ -6171,7 +6203,7 @@ class TPUModelRunner(GPUModelRunner):
 
     def _sample_spec_verify_chunk(
         self,
-        logits: torch.Tensor,
+        logits: torch.Tensor | CandidateLogits,
         md: SpecDecodeMetadata,
         grammar_output: "GrammarOutput | None",
         scheduler_output: "SchedulerOutput",
@@ -6195,8 +6227,21 @@ class TPUModelRunner(GPUModelRunner):
         `ModelHooks.sample_verify_chunk` may sample the chunk itself.
         ``chunk_context`` (sample_tokens' verify loop): the chunk's
         (mamba_indices, num_reqs, draft_chunk) for that hook; with it the hook
-        may return (tokens, read_offsets).
+        may return (tokens, read_offsets). ``logits`` held as
+        ``CandidateLogits`` (steps `_candidate_sampling_step_width`
+        admits) verify from per-shard candidates, before the hook.
         """
+        if isinstance(logits, CandidateLogits):
+            assert not processors, "candidate verify takes no chunk processors"
+            return candidate_sampling.sample_verify_chunk(
+                self,
+                logits,
+                md,
+                cur_start_idx,
+                cur_end_idx,
+                sampling_generator,
+                min_toks,
+            )
         mamba_indices, chunk_num_reqs, draft_chunk = chunk_context or (None, 0, None)
         owned = model_hooks(self).sample_verify_chunk(
             self,
@@ -6262,8 +6307,10 @@ class TPUModelRunner(GPUModelRunner):
                         min_toks, cur_start_idx, draft_lengths.tolist()
                     )
             if all_greedy and grammar_output is None and not processors:
-                bonus_token_ids, target_logits = self.spec_bonus_and_target_logits(
-                    logits, md.bonus_logits_indices, md.target_logits_indices
+                bonus_token_ids, target_argmax = (
+                    spec_verify_argmax.spec_bonus_and_target_argmax(
+                        logits, md.bonus_logits_indices, md.target_logits_indices
+                    )
                 )
             else:
                 bonus_logits, target_logits = self.spec_gather_bonus_and_target_logits(
@@ -6407,14 +6454,10 @@ class TPUModelRunner(GPUModelRunner):
                 "TPU runner does not support full logprobs (`logprobs=-1`) "
                 "with the merged vLLM v1 sampler path yet."
             )
-        logprob_plan = (
-            token_id_logprobs.plan_step(
-                self.input_batch,
-                self.model_config.max_logprobs,
-                _get_padded_token_len,
-            )
-            if token_id_logprobs.has_active(self.input_batch.logprob_token_ids)
-            else token_id_logprobs.StepPlan()
+        logprob_plan = token_id_logprobs.plan_step(
+            self.input_batch,
+            self.model_config.max_logprobs,
+            _get_padded_token_len,
         )
         needs_logprobs = (max_num_logprobs is not None) or (logprob_plan.width > 0)
         # step_eligible keeps grammar and logprobs steps on the full logits.
@@ -6431,12 +6474,13 @@ class TPUModelRunner(GPUModelRunner):
         has_distributed_sampling = any(mode is not None for mode in dist_modes)
         assert not has_distributed_sampling or (
             grammar_output is None
-            and not needs_logprobs
+            and max_num_logprobs in (None, 0)
+            and logprob_plan.width == 0
             and not min_toks
             and not rep_pen
         ), (
-            "distributed_sampling chosen with grammar, logprobs, a request below "
-            "min_tokens, or repetition_penalty"
+            "distributed_sampling chosen with grammar, logprobs beyond the sampled "
+            "token, a request below min_tokens, or repetition_penalty"
         )
 
         # Per-chunk bucketed (padded) tensors plus their real (unpadded)
@@ -6690,7 +6734,7 @@ class TPUModelRunner(GPUModelRunner):
                 # read offsets so the next step resumes from the group base.
                 self._update_mamba_slot_read_offsets(mamba_indices, None, num_reqs)
                 selected_token_ids, logprob_logits = self._sample_plain_chunk(
-                    logits,
+                    cast(torch.Tensor, logits),
                     cur_start_idx=cur_start_idx,
                     cur_end_idx=cur_end_idx,
                     top_tokens=state.top_tokens,
@@ -6715,17 +6759,25 @@ class TPUModelRunner(GPUModelRunner):
                 # due to recompilations outside torch.compiled code, so just make
                 # sure `sample_from_logits` does not modify the logits in-place.
                 if needs_logprobs:
+                    # A distributed chunk's `logprob_logits` are its hidden
+                    # states.
+                    chunk_logprobs = (
+                        self.gather_distributed_sampled_logprobs(
+                            logprob_logits, selected_token_ids
+                        )
+                        if dist_mode is not None
+                        else token_id_logprobs.gather_chunk_logprobs(
+                            self,
+                            logprob_logits,
+                            selected_token_ids,
+                            cur_start_idx=cur_start_idx,
+                            num_reqs=num_reqs,
+                            plan=logprob_plan,
+                        )
+                    )
                     logprobs_chunks.append(
                         LogprobsChunk(
-                            tensors=token_id_logprobs.gather_chunk_logprobs(
-                                self,
-                                logprob_logits,
-                                selected_token_ids,
-                                cur_start_idx=cur_start_idx,
-                                num_reqs=num_reqs,
-                                plan=logprob_plan,
-                            ),
-                            row_starts=np.arange(num_reqs),
+                            tensors=chunk_logprobs, row_starts=np.arange(num_reqs)
                         )
                     )
 
@@ -7209,13 +7261,16 @@ class TPUModelRunner(GPUModelRunner):
                     )
                 )
             if vp_sampling is distributed_sampling.VocabParallelSamplingConfig.ALL:
-                self._distributed_sampling_owner = (
-                    distributed_sampling.resolve_head_owner(
-                        self.model,
-                        self._dp_lockstep_enabled(),
-                        speculative=self.speculative_config is not None,
+                if self.speculative_config is not None:
+                    # Speculative decoding samples non-greedy tokens in verify
+                    # chunks, from per-shard candidates.
+                    self._candidate_head = candidate_sampling.resolve(self)
+                else:
+                    self._distributed_sampling_owner = (
+                        distributed_sampling.resolve_head_owner(
+                            self.model, self._dp_lockstep_enabled()
+                        )
                     )
-                )
 
         # If using eagle3/mtp or dflash speculative decoding, load the draft model and
         # share the target's embeddings / LM head (if the draft requires it).
@@ -7280,6 +7335,15 @@ class TPUModelRunner(GPUModelRunner):
         # After the drafter: every placed MoE layer, the drafter's too, must
         # have had its router renumbered with its experts.
         expert_placement.check_routers_permuted()
+        # After the drafter: each MoE layer, the drafter's too, has one EP
+        # exchange owner.
+        from vllm_torchtpu.layers.adapter.custom_ops.moe_runner import (
+            check_one_ep_exchange_owner,
+        )
+
+        check_one_ep_exchange_owner(
+            self.model, getattr(getattr(self, "drafter", None), "draft_model", None)
+        )
 
         # After the drafter, so its MTP layer is armed too.
         if envs.FUSED_MOE_DECODE_KERNEL:
@@ -7296,6 +7360,12 @@ class TPUModelRunner(GPUModelRunner):
             from vllm_torchtpu.models.gemma4.patch import arm_gemma4_rmsnorm_fp8
 
             arm_gemma4_rmsnorm_fp8(self.model, self.vllm_config)
+        if additional_config_flags.additional_config_bool(
+            self.vllm_config, additional_config_flags.FUSED_GATED_MLP_FP8_KEY
+        ):
+            from vllm_torchtpu.models.gemma4.patch import arm_gemma4_gated_mlp_fp8
+
+            arm_gemma4_gated_mlp_fp8(self.model, self.vllm_config)
 
         # After the drafter: an MTP draft re-reads the target checkpoint.
         from vllm_torchtpu.model_loader_patches import evict_loaded_weights_page_cache
@@ -7319,9 +7389,23 @@ class TPUModelRunner(GPUModelRunner):
             )
             for module in self.model.modules()
         )
-        # Routing counts leave padded rows out by the same mask.
+        # Routing counts leave padded rows out by the same mask, and so does a
+        # model directory's MoE exchange whose armed layers, the drafter's too,
+        # leave them unrouted by its own setting (`padding_mask_needed`).
         counts_dir = moe_routing_counts_dir(self.vllm_config)
-        if envs.TPU_MOE_SKIP_PADDED_TOKENS or uses_mxfp4_moe or counts_dir:
+        exchange_name = model_features.current().moe_exchange_module
+        if (
+            envs.TPU_MOE_SKIP_PADDED_TOKENS
+            or uses_mxfp4_moe
+            or counts_dir
+            or (
+                bool(exchange_name)
+                and importlib.import_module(exchange_name).padding_mask_needed(
+                    self.model,
+                    getattr(getattr(self, "drafter", None), "draft_model", None),
+                )
+            )
+        ):
             max_padded_tokens = self.max_num_tokens
             if isinstance(self.drafter, DFlashProposer):
                 # A DFlash draft forward can outgrow the largest target
@@ -7369,12 +7453,17 @@ class TPUModelRunner(GPUModelRunner):
         model_hooks(self).on_load(self)
 
     def _install_model_all_reduce(self) -> None:
-        """Off unless the model supplies its own all-reduce
-        (`tpu_communicator.SupportsModelAllReduce`). Its setup may run
-        collectives, so after the load."""
+        """Off unless the model's hooks give an all-reduce
+        (`ModelHooks.get_model_all_reduce`). Its setup may run collectives,
+        so after the load."""
         from vllm_torchtpu.distributed.tpu_communicator import install_model_all_reduce
 
-        install_model_all_reduce(self.model, self.vllm_config, self.device)
+        install_model_all_reduce(
+            self.model,
+            self.vllm_config,
+            self.device,
+            model_hooks(self).get_model_all_reduce(self),
+        )
 
     def _arm_hier_reduce_scatter(self) -> None:
         """Arms TPU_MOE_EP_HIER_RS once, outside Dynamo: it runs collectives."""
@@ -7423,7 +7512,8 @@ class TPUModelRunner(GPUModelRunner):
         with KV blocks.
         """
         return utils.HbmReserves(
-            kv_connector=utils.estimate_kv_connector_hbm_reserve(self.vllm_config),
+            kv_connector=utils.estimate_kv_connector_hbm_reserve(self.vllm_config)
+            + self._raiden_staging_hbm_reserve_bytes(),
             lora_slot_write=self.lora_slot_write_hbm_bytes(),
             pp_handoff=self.pp_handoff_hbm_reserve_bytes(),
             routed_experts=routed_experts.hbm_reserve_bytes(
@@ -7469,6 +7559,29 @@ class TPUModelRunner(GPUModelRunner):
         if self._megakernel is None:
             return 0
         return self._megakernel.hbm_reserve_bytes(self)
+
+    def _raiden_staging_hbm_reserve_bytes(self) -> int:
+        """The Raiden offload staging rows (`offload.raiden_staging`), which
+        its connector allocates in register_kv_caches, after the profile."""
+        from vllm_torchtpu.offload.raiden_staging import (
+            parse_staging_blocks,
+            runner_staging_hbm_reserve_bytes,
+            staging_extra_config,
+        )
+
+        extra = staging_extra_config(self.vllm_config)
+        if extra is None or not parse_staging_blocks(extra):
+            return 0
+        # The engine reads the specs before it sizes the KV cache. A layout
+        # whose spec pass reads this budget (hybrid Mamba) gets here first.
+        if self._kv_cache_spec is None:
+            raise RuntimeError(
+                "TPURaidenOffloadingConnector: staging_blocks sizes its HBM "
+                "rows from the per-layer KV cache specs, but the KV cache "
+                "budget was read before get_kv_cache_spec() returned; staging "
+                "does not support this layout"
+            )
+        return runner_staging_hbm_reserve_bytes(self.vllm_config, self._kv_cache_spec)
 
     def _initialize_pallas_kernels(self):
         self._initialize_attention_kernels()
@@ -8340,22 +8453,12 @@ class TPUModelRunner(GPUModelRunner):
         ).to(self.device)
 
     def _precompile_compute_selected_logits(self) -> None:
-        hsize = self.model_config.get_hidden_size()
-        with self._precompile_timed("compute_selected_logits"):
-            for num_tokens in self.num_tokens_paddings:
-                dummy_hidden = torch.zeros(
-                    (num_tokens, hsize),
-                    dtype=self._hidden_states_dtype,
-                ).to(self.device)
-                for num_reqs in self.num_reqs_paddings:
-                    indices = torch.zeros(num_reqs, dtype=torch.int32).to(self.device)
-                    out = self.compute_selected_logits(dummy_hidden, indices)
-                    synchronize_tensors(out)
-                    logger.info(
-                        "  -- num_tokens: %d, num_seqs: %d", num_tokens, num_reqs
-                    )
-                    if num_reqs >= min(num_tokens, self.max_num_reqs):
-                        break
+        _precompile_row_indexed_logits(
+            self,
+            "compute_selected_logits",
+            self.compute_selected_logits,
+            log_shapes=True,
+        )
 
     def _precompile_compute_logits_from_hidden_states(self) -> None:
         hsize = self.model_config.get_hidden_size()
@@ -8372,24 +8475,17 @@ class TPUModelRunner(GPUModelRunner):
     def _precompile_compute_top_tokens(self) -> None:
         if self._greedy_head_owner is None:
             return
-        hsize = self.model_config.get_hidden_size()
-        with self._precompile_timed("compute_selected_top_tokens"):
-            for num_tokens in self.num_tokens_paddings:
-                dummy_hidden = torch.zeros(
-                    (num_tokens, hsize),
-                    dtype=self._hidden_states_dtype,
-                ).to(self.device)
-                for num_reqs in self.num_reqs_paddings:
-                    indices = torch.zeros(num_reqs, dtype=torch.int32).to(self.device)
-                    out = self.compute_selected_top_tokens(dummy_hidden, indices)
-                    synchronize_tensors(out)
-                    if num_reqs >= min(num_tokens, self.max_num_reqs):
-                        break
+        _precompile_row_indexed_logits(
+            self,
+            "compute_selected_top_tokens",
+            self.compute_selected_top_tokens,
+        )
         if not (
             self.pcp_manager is not None
             and self.pcp_manager.uses_selected_logits_hidden_states
         ):
             return
+        hsize = self.model_config.get_hidden_size()
         with self._precompile_timed("compute_top_tokens_from_hidden_states"):
             for num_reqs in self.num_reqs_paddings:
                 dummy_hidden = torch.zeros(
@@ -8495,6 +8591,11 @@ class TPUModelRunner(GPUModelRunner):
                         search_u,
                     )
                     synchronize_tensors(out_search)
+                if self.model_config.logprobs_mode == "raw_logprobs":
+                    out_logprobs = self.gather_distributed_sampled_logprobs(
+                        dummy_hidden, out_topk
+                    )
+                    synchronize_tensors(out_logprobs.logprobs)
                 logger.info("  -- num_seqs: %d", num_reqs)
 
     def _precompile_structured_decoding(self) -> None:
@@ -8659,6 +8760,9 @@ class TPUModelRunner(GPUModelRunner):
                 )
                 out = self.gather_logprobs(dummy_logits, dummy_tokens)
                 synchronize_tensors(out.logprobs)
+                if self.model_config.max_logprobs > 0:
+                    out = self.gather_sampled_token_logprobs(dummy_logits, dummy_tokens)
+                    synchronize_tensors(out.logprobs)
                 token_id_logprobs.precompile_for_rows(
                     self,
                     dummy_logits,
@@ -8860,9 +8964,9 @@ class TPUModelRunner(GPUModelRunner):
 
         A verify step with logprobs runs `spec_logprob_row_tokens` at every
         (padded_logits_length, padded_num_reqs) bucket the rejection sampler
-        sees, then `gather_logprobs` (and the `logprob_token_ids` variants) over
-        padded_logits_length rows, which `_precompile_gather_logprobs`
-        (num_reqs buckets) does not cover.
+        sees, then `gather_logprobs`, `gather_sampled_token_logprobs` or a
+        `logprob_token_ids` variant over padded_logits_length rows, which
+        `_precompile_gather_logprobs` (num_reqs buckets) does not cover.
         """
         assert self.speculative_config is not None
         k = self.speculative_config.num_speculative_tokens
@@ -8893,6 +8997,9 @@ class TPUModelRunner(GPUModelRunner):
                 dummy_logits = self._dummy_logits(num_tokens)
                 out = self.gather_logprobs(dummy_logits, row_tokens)
                 synchronize_tensors(out.logprobs)
+                if self.model_config.max_logprobs > 0:
+                    out = self.gather_sampled_token_logprobs(dummy_logits, row_tokens)
+                    synchronize_tensors(out.logprobs)
                 token_id_logprobs.precompile_for_rows(
                     self,
                     dummy_logits,
@@ -8959,14 +9066,19 @@ class TPUModelRunner(GPUModelRunner):
         produce so the real call is a cache hit. Shared sync + async.
 
         Both verify sub-branches are distinct ``dynamic=False`` graphs, so warm
-        each: greedy (``do_sampling=False`` ->
-        ``_greedy_rejection_sample_with_segment``, prelude
-        ``spec_bonus_and_target_logits``) and non-greedy (``do_sampling=True``
-        -> ``_random_rejection_sample_with_segment``, prelude
-        ``spec_gather_bonus_and_target_logits``). Which one runs is decided per
-        step by ``input_batch.all_greedy`` and ``grammar_output``, so both are
-        reachable and must be pre-compiled here; the greedy + structured-output
-        combination reuses graphs warmed by these two passes.
+        each: greedy (``do_sampling=False`` -> prelude
+        ``spec_verify_argmax.spec_bonus_and_target_argmax`` plus
+        ``_greedy_rejection_sample_from_argmax`` — the latter is skipped here
+        when ``self._greedy_head_owner is not None`` because
+        ``_precompile_top_token_verify_sweep`` warms it via
+        ``spec_verify_argmax.warmup_greedy_verify_from_argmax`` — plus the dense
+        greedy fallback ``_greedy_rejection_sample_with_segment`` used when
+        grammar or chunk processors require dense logits) and non-greedy
+        (``do_sampling=True`` -> ``_random_rejection_sample_with_segment``,
+        prelude ``spec_gather_bonus_and_target_logits``). Which one runs is
+        decided per step by ``input_batch.all_greedy``, ``grammar_output``, and
+        chunk ``processors``, so all reachable combinations must be pre-compiled
+        here.
         """
         if not (self._is_async_drafter):
             return
@@ -9012,25 +9124,38 @@ class TPUModelRunner(GPUModelRunner):
                     self.device
                 )
                 # --- greedy verify path (do_sampling=False) ---
-                bonus_token_ids, target_logits_warm = self.spec_bonus_and_target_logits(
-                    dummy_logits, bonus_logits_indices, target_logits_indices
+                bonus_token_ids, out = spec_verify_argmax.warmup_greedy_verify_argmax(
+                    self,
+                    dummy_logits,
+                    draft_token_ids,
+                    draft_lengths,
+                    bonus_logits_indices,
+                    target_logits_indices,
+                    segment_ids,
+                    group_indices,
+                    k,
+                    warm_accept_u,
                 )
-                out = self.rejection_sampler(
-                    draft_token_ids=draft_token_ids,
-                    num_draft_tokens=draft_lengths,
-                    target_logits=target_logits_warm,
-                    bonus_token_ids=bonus_token_ids,
-                    segment_ids=segment_ids,
-                    group_indices=group_indices,
-                    max_draft_tokens=k,
-                    accept_u=(
-                        warm_accept_u if self.rejection_sampler.synthetic_mode else None
-                    ),
-                )
-                synchronize_tensors(out)
-                # --- non-greedy verify path (do_sampling=True) ---
+                synchronize_tensors(out if out is not None else bonus_token_ids)
+                # --- non-greedy & dense greedy fallback prelude ---
                 _, target_logits_ng = self.spec_gather_bonus_and_target_logits(
                     dummy_logits, bonus_logits_indices, target_logits_indices
+                )
+                # Also warm the greedy fallback (target_logits without
+                # argmax-first) used when grammar or processors require dense
+                # logits.
+                synchronize_tensors(
+                    spec_verify_argmax.warmup_greedy_verify_dense_fallback(
+                        self,
+                        draft_token_ids,
+                        draft_lengths,
+                        target_logits_ng,
+                        bonus_token_ids,
+                        segment_ids,
+                        group_indices,
+                        k,
+                        warm_accept_u,
+                    )
                 )
                 warm_temps = torch.zeros(
                     (num_tokens, 1),
@@ -9106,12 +9231,15 @@ class TPUModelRunner(GPUModelRunner):
     def _precompile_verify(self) -> None:
         """The verify warm-up: the stock rejection-sampler sweep unless the
         model's `ModelHooks.skip_verify_precompile` skips it (the model then
-        warms its verify programs in `ModelHooks.precompile`), and the
-        top-tokens verify sweep whenever `_greedy_head_owner` is set."""
+        warms its verify programs in `ModelHooks.precompile`), the top-tokens
+        verify sweep whenever `_greedy_head_owner` is set, and the candidate
+        verify sweep whenever `_candidate_head` is set."""
         if not model_hooks(self).skip_verify_precompile(self):
             self._precompile_rejection_sampler()
         if self._greedy_head_owner is not None:
             self._precompile_top_token_verify_sweep()
+        if self._candidate_head is not None:
+            candidate_sampling.precompile_verify(self)
 
     def _precompile_top_token_verify_sweep(self) -> None:
         """The greedy verify path on greedy tokens (TPU_GREEDY_TOP_TOKENS) at
@@ -9160,16 +9288,16 @@ class TPUModelRunner(GPUModelRunner):
         bonus_token_ids, target_argmax = self.spec_bonus_and_target_tokens(
             tokens, bonus_logits_indices, target_logits_indices
         )
-        out = self.rejection_sampler(
+        out = spec_verify_argmax.warmup_greedy_verify_from_argmax(
+            self,
             draft_token_ids=draft_token_ids,
-            num_draft_tokens=draft_lengths,
-            target_logits=None,
+            draft_lengths=draft_lengths,
             bonus_token_ids=bonus_token_ids,
+            target_argmax=target_argmax,
             segment_ids=segment_ids,
             group_indices=group_indices,
             max_draft_tokens=self.speculative_config.num_speculative_tokens,
-            accept_u=warm_accept_u if self.rejection_sampler.synthetic_mode else None,
-            target_argmax=target_argmax,
+            warm_accept_u=warm_accept_u,
         )
         synchronize_tensors(out)
 
@@ -9190,6 +9318,8 @@ class TPUModelRunner(GPUModelRunner):
         ):
             self._precompile_compute_logits_from_hidden_states()
         self._precompile_compute_top_tokens()
+        if self._candidate_head is not None:
+            candidate_sampling.precompile_local_logits(self)
         self._precompile_distributed_sampling()
         self._precompile_structured_decoding()
         self._precompile_min_tokens_mask()
@@ -9398,7 +9528,11 @@ class TPUModelRunner(GPUModelRunner):
                 # through the real two-phase spec-decode path.
                 self._warmup_spec_decode()
                 if self._adaptive_verification is not None:
-                    self._init_adaptive_verification()
+                    spec_warmup.init_adaptive_verification(self)
+            elif self._candidate_head is not None:
+                # A drafter outside the async path (ngram) verifies non-greedy
+                # steps on the candidate programs as well.
+                candidate_sampling.precompile_verify(self)
             if not model_precompiled:
                 with self._precompile_timed("model hooks"):
                     model_hooks(self).precompile(self)
@@ -9511,7 +9645,9 @@ class TPUModelRunner(GPUModelRunner):
                 f"synthetic request: num_blocks={top}, required>{max_nblk + 1}"
             )
         # The top of the pool, one disjoint range per group.
-        block_ids_per_group = _spec_warmup_block_ids(group_nblks, top - max_nblk)
+        block_ids_per_group = spec_warmup.spec_warmup_block_ids(
+            group_nblks, top - max_nblk
+        )
 
         attempt_succeeded = True
         try:
@@ -9840,370 +9976,20 @@ class TPUModelRunner(GPUModelRunner):
                 synchronize_tensors(raws)
 
     def _warmup_spec_decode(self) -> None:
-        """Warm the real spec-decode dispatch so the first request doesn't recompile.
-
-        The isolated AOT precompile (``drafter.precompile`` /
-        ``_precompile_rejection_sampler``) emits *standalone* fused programs, but
-        torch-tpu's DEFER_AND_FUSE fuses the per-step propose + verify + sampling
-        ops into *combined* programs that depend on the live dispatch sequence —
-        which an isolated precompile cannot reproduce. The only way to emit those
-        exact fused programs is to run the real two-phase execute path once. We
-        do that here on synthetic requests -- both greedy and non-greedy
-        (do_sampling=True), since the two verify+sample paths fuse into distinct
-        programs -- then fully tear each request down so serving starts from a
-        clean batch. execute_model / sample_tokens
-        branch internally on async_scheduling, so this same body warms whichever
-        mode the process is configured for: in async it auto-routes through the
-        real async dispatch (the unified device-seeded propose and
-        _assemble_async_spec_substitution), which an isolated precompile
-        likewise can't reproduce. The cross-step subtract/extract are compiled
-        programs keyed on shapes alone, so `_precompile_async_spec_glue` warms
-        them at every step shape, reading sources parked at one fixed length
-        (`_async_spec_source_rows()`, `_park_async_spec_source`). The
-        contiguous prefill + >=2 decode steps form the async cross-step chain
-        (step N reads the AsyncPreResults parked by step N-1).
-
-        Bounded + value-insensitive: only shapes matter, so token/position VALUES
-        are irrelevant. Wrapped so a failure degrades to "no warmup" (the first
-        request just pays the bounded recompiles, as before) rather than breaking
-        serving, unless the model's `ModelHooks.warmup_failure_is_fatal` says
-        that failure is fatal: then it is re-raised after the synthetic
-        requests are torn down.
-        """
-        if not envs.SPEC_WARMUP:
-            return  # escape hatch / A-B toggle
-        if self.enforce_eager:
-            return
-        if not (self._is_async_drafter):
-            return
-        if self.input_batch.num_reqs != 0:
-            logger.warning("skip spec-decode warmup: input_batch not empty")
-            return
-
-        n0 = self.num_xla_graphs
-        # These SchedulerOutputs are built locally and therefore have no
-        # scheduler-generated kv_connector_metadata. They must not start real
-        # PD transfers or bind synthetic requests into the connector.
-        with (
-            _suspend_kv_transfer_group(),
-            self._precompile_timed("spec-decode real warmup"),
-        ):
-            # (1) First-pass / first-decode shapes depend on the prompt length:
-            # sweep one synthetic request per prompt-token bucket at nr=1. Each
-            # runs the REAL two-phase propose+verify+sampling dispatch, so
-            # torch-tpu emits the same fused programs serving will hit.
-            for i, P in enumerate(self.num_tokens_paddings):
-                # A single request's prompt can't exceed max_model_len; skip
-                # token buckets above it (they only arise as batched totals,
-                # covered by the num_reqs sweep below). Without this, a P >
-                # max_model_len synthetic prompt overflows token_ids_cpu
-                # (shape [.., max_model_len]) when max_num_batched_tokens >
-                # max_model_len, e.g. small max_model_len configs.
-                if int(P) > self.max_model_len:
-                    continue
-                # Greedy and non-greedy (do_sampling=True) verify+sample are
-                # DISTINCT fused programs, so sweep both at every prompt bucket.
-                for greedy in (True, False):
-                    if not self._warmup_one_spec_request(
-                        int(P), idx=i, quiet=True, greedy=greedy
-                    ):
-                        # First attempt cold-compiles the draft forward; a
-                        # SymInt from that cold compile can leak into the
-                        # dynamic=False gather wrapper on the first bucket. Retry
-                        # once now that the forward is compiled and returns
-                        # concrete-shaped tensors (this attempt logs loudly if it
-                        # also fails).
-                        self._warmup_one_spec_request(int(P), idx=i, greedy=greedy)
-            # (2) Batched spec steps. A bucketed-draft proposer depends on no
-            # exact request count, so one count per program-bucket combination
-            # (`_spec_warmup_bucket_grid`), each with a short decode run and a
-            # mixed verify+prefill step, covers every count serving visits.
-            # Other drafters keep the full count sweep below.
-            if self.scheduler_config.max_num_seqs > 1 and getattr(
-                getattr(self, "drafter", None), "bucketed_drafts", False
-            ):
-                P_small = int(self.num_tokens_paddings[0])
-                sweep = self._spec_warmup_bucket_grid(mixed=True)
-                logger.info(
-                    "spec-decode warmup: bucket grid of %d request counts %s",
-                    len(sweep),
-                    sweep,
-                )
-                for R in sweep:
-                    self._warmup_spec_batch(
-                        int(R), P_small, greedy=True, short=True, mixed=True
-                    )
-                    self._warmup_spec_batch(
-                        int(R), P_small, greedy=False, short=True, mixed=True
-                    )
-            elif self.scheduler_config.max_num_seqs > 1:
-                max_reqs = int(self.scheduler_config.max_num_seqs)
-                prompt_buckets = [
-                    int(P)
-                    for P in self.num_tokens_paddings
-                    if int(P) <= self.max_model_len
-                ]
-                paddings = [
-                    int(R) for R in self.num_reqs_paddings if 1 < int(R) <= max_reqs
-                ]
-                counts = (
-                    range(2, max_reqs + 1)
-                    if self.scheduler_config.async_scheduling
-                    else paddings
-                )
-                for R in counts:
-                    self._warmup_spec_batch(R, prompt_buckets[0], greedy=True)
-                    self._warmup_spec_batch(R, prompt_buckets[0], greedy=False)
-                if prompt_buckets[-1] != prompt_buckets[0]:
-                    for R in paddings:
-                        self._warmup_spec_batch(R, prompt_buckets[-1], greedy=True)
-                        self._warmup_spec_batch(R, prompt_buckets[-1], greedy=False)
-        logger.info("spec-decode warmup compiled %d graphs", self.num_xla_graphs - n0)
+        spec_warmup.warmup_spec_decode(self)
 
     def _spec_warmup_bucket_grid(self, mixed: bool) -> list[int]:
-        """Request counts to warm: the first count at which any program bucket
-        of a verify step changes (request pad, token bucket, logits-row bucket,
-        draft-row bucket), for decode-only steps and, with `mixed`,
-        verify+prefill steps. With bucketed drafts the programs are keyed on
-        these buckets only, so one count per combination covers every count."""
-        assert self.speculative_config is not None
-        K = self.speculative_config.num_speculative_tokens
-        drafter = self.drafter
-        block = int(getattr(drafter, "block_size", K + 1))
-        # A step holds at most max_num_seqs requests, and the input batch may
-        # hold no more. self.max_num_reqs is raised to MIN_NUM_SEQS for request
-        # padding, so it caps the pad, as in serving, but not the count.
-        max_seqs = int(self.scheduler_config.max_num_seqs)
-        max_reqs = int(self.max_num_reqs)
-        budget = int(self.max_num_tokens)
-        pads = list(self.num_tokens_paddings)
-
-        def tok_bucket(n: int) -> int:
-            return _get_padded_token_len(pads, n) if n <= pads[-1] else pads[-1]
-
-        seen: set[tuple] = set()
-        grid: list[int] = []
-        for R in range(1, max_seqs + 1):
-            keys = []
-            if budget >= R * (1 + K):
-                keys.append(
-                    (
-                        "decode",
-                        _get_padded_num_reqs_with_upper_limit(R, max_reqs),
-                        tok_bucket(R * (1 + K)),
-                        tok_bucket(R * block),
-                    )
-                )
-            if mixed and max_seqs >= R + 1 and budget >= R * (1 + K) + 1:
-                keys.append(
-                    (
-                        "mixed",
-                        _get_padded_num_reqs_with_upper_limit(R + 1, max_reqs),
-                        tok_bucket(R * (1 + K) + 1),
-                        tok_bucket((R + 1) * block),
-                    )
-                )
-            new = [k for k in keys if k not in seen]
-            if new:
-                seen.update(new)
-                grid.append(R)
-        return grid
-
-    def _init_adaptive_verification(self) -> None:
-        """Profile the step costs adaptive verification budgets against, then
-        warm the trimmed verify steps it can schedule."""
-        manager = self._adaptive_verification
-        assert manager is not None
-        warmup_plan, max_num_reqs = self._adaptive_verification_warmup_plan()
-        manager.max_num_reqs = max_num_reqs
-        manager.cost_table = self._profile_adaptive_verification_costs(max_num_reqs)
-        self._warmup_adaptive_verification(warmup_plan)
-        manager.reset()
-
-    def _profile_adaptive_verification_costs(self, max_num_reqs: int) -> StepCostTable:
-        """Time the decode-shaped verify steps of
-        `_adaptive_verification_profile_plan` and the draft forward at every
-        draft bucket.
-
-        Every TP rank must choose the same budget, so the ranks agree on the
-        slowest timing of each point."""
-        import vllm.envs as vllm_envs
-        from vllm.distributed.parallel_state import get_tp_group
-
-        assert self.speculative_config is not None
-        drafter = self.drafter
-        assert isinstance(drafter, DSparkProposer)
-        K = self.speculative_config.num_speculative_tokens
-        pads = list(self.num_tokens_paddings)
-        # Every request sits behind the profiled context, as far as the
-        # model length leaves room for a full window.
-        context_len = vllm_envs.VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN
-        prefix = max(0, min(context_len, self.max_model_len - (1 + K)))
-        plan = self._adaptive_verification_profile_plan(max_num_reqs)
-        draft_buckets = drafter.draft_forward_buckets()
-        timings: list[float] = []
-        with self._precompile_timed("adaptive verification cost profile"):
-            for _, num_tokens, query_lens in plan:
-                runs = []
-                # The first run may still compile; keep the fastest.
-                for _ in range(3):
-                    elapsed_ms = self._dummy_run(
-                        _get_padded_token_len(pads, num_tokens),
-                        # The attention metadata's request rows, as in a
-                        # serving step and the backbone warmup; the query
-                        # lengths say how many are live.
-                        self.num_reqs_max_model_len,
-                        self.max_num_blocks_per_req,
-                        use_max_model_len=True,
-                        profile_prefix=prefix,
-                        profile_decode_query_lens=query_lens,
-                    )
-                    assert elapsed_ms is not None
-                    runs.append(elapsed_ms)
-                timings.append(min(runs))
-            timings.extend(drafter.profile_draft_ms(b) for b in draft_buckets)
-        synced = torch.tensor(timings, dtype=torch.float64)
-        tp_group = get_tp_group()
-        if tp_group.world_size > 1:
-            torch.distributed.all_reduce(
-                synced, op=torch.distributed.ReduceOp.MAX, group=tp_group.cpu_group
-            )
-        verify = [
-            (num_reqs, num_tokens, ms)
-            for (num_reqs, num_tokens, _), ms in zip(plan, synced[: len(plan)].tolist())
-        ]
-        draft = list(zip(draft_buckets, synced[len(plan) :].tolist()))
-        by_reqs: dict[int, list[str]] = {}
-        for num_reqs, num_tokens, ms in verify:
-            by_reqs.setdefault(num_reqs, []).append(f"{num_tokens}: {ms:.2f}")
-        logger.info(
-            "Adaptive verification step costs (ms by tokens): verify %s; draft %s",
-            "; ".join(f"{n} reqs {', '.join(v)}" for n, v in by_reqs.items()),
-            ", ".join(f"{b}: {ms:.2f}" for b, ms in draft),
-        )
-        return StepCostTable.from_samples(pads, verify, draft)
+        return spec_warmup.spec_warmup_bucket_grid(self, mixed)
 
     def _adaptive_verification_profile_plan(
         self, max_num_reqs: int
     ) -> list[tuple[int, int, list[int]]]:
-        """(request count, real tokens, query lengths) of each decode-shaped
-        verify step the cost profile times, for steps of up to `max_num_reqs`
-        requests.
-
-        Request counts run in powers of two up to the most a trimmed step
-        holds, so neighbors differ by at most 2 <= 1 + K and their token spans
-        overlap (see `StepCostTable.verify_cost`). For each, the token counts
-        run from one token per request to a full window each, at both ends of
-        every token bucket on the way. A step's drafts are spread evenly over
-        its requests."""
-        assert self.speculative_config is not None
-        K = self.speculative_config.num_speculative_tokens
-        pads = list(self.num_tokens_paddings)
-        max_window_tokens = min(pads[-1], int(self.max_num_tokens))
-        max_reqs = min(max_num_reqs, int(self.num_reqs_max_model_len))
-        grid = sorted({1 << i for i in range(max_reqs.bit_length())} | {max_reqs})
-        plan: list[tuple[int, int, list[int]]] = []
-        for num_reqs in grid:
-            lo, hi = num_reqs, min(num_reqs * (1 + K), max_window_tokens)
-            points = {lo, hi}
-            for bucket in pads:
-                if lo <= bucket < hi:
-                    points.update((bucket, bucket + 1))
-            for num_tokens in sorted(points):
-                drafts, extra = divmod(num_tokens - num_reqs, num_reqs)
-                query_lens = [2 + drafts] * extra + [1 + drafts] * (num_reqs - extra)
-                # The step layout's order: single tokens, full verify
-                # windows, then partial ones.
-                query_lens.sort(key=lambda q: (q != 1, q != self._static_verify_q_len))
-                plan.append((num_reqs, num_tokens, query_lens))
-        return plan
+        return spec_warmup.adaptive_verification_profile_plan(self, max_num_reqs)
 
     def _adaptive_verification_warmup_plan(
         self,
     ) -> tuple[list[tuple[int, int]], int]:
-        """(request count, draft budget) pairs covering the program buckets of
-        every trimmed decode step that the full-window warmup leaves cold, and
-        the most requests a step may hold to be trimmed.
-
-        A trimmed step keeps its request pad and draft-row bucket but drops to
-        a lower token (and logits-row) bucket, or verifies no draft at all and
-        takes the non-spec sampling path. The pairs run through full windows,
-        so they reach only request counts whose full windows fit the largest
-        token bucket. A step with more requests, whose windows the token
-        budget cut short, is trimmed only while every shape trimming can give
-        it is already warmed."""
-        assert self.speculative_config is not None
-        K = self.speculative_config.num_speculative_tokens
-        drafter = self.drafter
-        assert isinstance(drafter, DSparkProposer)
-        pads = list(self.num_tokens_paddings)
-        max_reqs = int(self.max_num_reqs)
-
-        # The same program-bucket key as `_spec_warmup_bucket_grid`'s decode
-        # steps, plus whether any draft is verified.
-        def key(num_reqs: int, budget: int) -> tuple:
-            return (
-                budget > 0,
-                _get_padded_num_reqs_with_upper_limit(num_reqs, max_reqs),
-                _get_padded_token_len(pads, num_reqs + budget),
-                _get_padded_token_len(pads, num_reqs * drafter.block_size),
-            )
-
-        max_window_tokens = min(pads[-1], int(self.max_num_tokens))
-        max_seqs = int(self.scheduler_config.max_num_seqs)
-        counts = [
-            num_reqs
-            for num_reqs in range(1, max_seqs + 1)
-            if num_reqs * (1 + K) <= max_window_tokens
-        ]
-        warmed = {key(num_reqs, num_reqs * K) for num_reqs in counts}
-        plan: list[tuple[int, int]] = []
-        for num_reqs in counts:
-            for budget in range(num_reqs * K):
-                if (k := key(num_reqs, budget)) not in warmed:
-                    warmed.add(k)
-                    plan.append((num_reqs, budget))
-        max_num_reqs = len(counts)
-        for num_reqs in range(max_num_reqs + 1, min(max_seqs, max_window_tokens) + 1):
-            # Such a step schedules at most the drafts that fit beside its
-            # tokens, and a trimmed one verifies fewer.
-            if num_reqs * drafter.block_size > pads[-1] or any(
-                key(num_reqs, budget) not in warmed
-                for budget in range(max_window_tokens - num_reqs)
-            ):
-                break
-            max_num_reqs = num_reqs
-        return plan, max_num_reqs
-
-    def _warmup_adaptive_verification(self, plan: list[tuple[int, int]]) -> None:
-        """Run `_adaptive_verification_warmup_plan`'s pairs through the real
-        spec-decode path, the manager forced to each pair's budget."""
-        manager = self._adaptive_verification
-        assert manager is not None
-        if not envs.SPEC_WARMUP:
-            return
-        logger.info(
-            "adaptive verification warmup: %d (requests, drafts) steps %s",
-            len(plan),
-            plan,
-        )
-        P = int(self.num_tokens_paddings[0])
-        n0 = self.num_xla_graphs
-        with (
-            _suspend_kv_transfer_group(),
-            self._precompile_timed("adaptive verification warmup"),
-        ):
-            for R, budget in plan:
-                manager.forced_budget = budget
-                try:
-                    for greedy in (True, False):
-                        self._warmup_spec_batch(R, P, greedy=greedy, short=True)
-                finally:
-                    manager.forced_budget = None
-        logger.info(
-            "adaptive verification warmup compiled %d graphs",
-            self.num_xla_graphs - n0,
-        )
+        return spec_warmup.adaptive_verification_warmup_plan(self)
 
     def _warmup_spec_batch(
         self,
@@ -10213,375 +9999,26 @@ class TPUModelRunner(GPUModelRunner):
         *,
         short: bool = False,
         mixed: bool = False,
+        top_k: int = 0,
     ) -> None:
-        """Warm an nr=R decode batch: prefill R synthetic requests then decode
-        them together so the multi-request fused programs are compiled.
-
-        greedy=False routes the non-greedy (do_sampling=True) verify+sample
-        fusion, which is a distinct set of programs from the greedy path."""
-        from vllm.sampling_params import SamplingParams
-        from vllm.v1.core.sched.output import (
-            CachedRequestData,
-            NewRequestData,
-            SchedulerOutput,
+        spec_warmup.warmup_spec_batch(
+            self, R, P, greedy=greedy, short=short, mixed=mixed, top_k=top_k
         )
-
-        assert self.speculative_config is not None
-        assert self.kv_cache_config is not None
-        K = self.speculative_config.num_speculative_tokens
-        # The most requests one step may hold (see _spec_warmup_bucket_grid).
-        max_seqs = int(self.scheduler_config.max_num_seqs)
-        room = self.max_model_len - P
-        n_decode = min(3 if short else max(5, K + 2), max(0, room // (1 + K) - 1))
-        max_pos = min(self.max_model_len, P + n_decode * (1 + K))
-        # Per-group block counts in the group's own block-table units (see
-        # _warmup_one_spec_request); a request's groups take back-to-back
-        # ranges (_spec_warmup_block_ids), so ids stay disjoint across groups
-        # and requests.
-        group_nblks = [
-            group_max_num_blocks_per_req(group, self.vllm_config, max_pos)
-            for group in self.kv_cache_config.kv_cache_groups
-        ]
-        nblk = sum(group_nblks)
-        top = int(self.kv_cache_config.num_blocks)
-        if top <= R * nblk + 1:
-            logger.warning("skip spec-decode warmup R=%d: not enough kv blocks", R)
-            return
-        rids = [f"__spec_warmup_b{R}_{j}__" for j in range(R)]
-        mix_rid = f"__spec_warmup_b{R}_mix"
-        mix_ids: list[str] = []
-        sp = SamplingParams(temperature=0.0 if greedy else 1.0)
-        logger.info("spec-decode warmup batch: R=%d P=%d greedy=%s", R, P, greedy)
-        try:
-            # Match the low-block working set that vLLM's LIFO reuse of freed
-            # blocks keeps in service. High physical block ids can trigger the v7x SC2
-            # indexed-KV halt even though they are inside the allocated pool.
-            # Warmup runs before serving, with no live scheduler requests;
-            # reserve block 0 and keep each synthetic request's range disjoint.
-            new_reqs = []
-            for j, rid in enumerate(rids):
-                lo = 1 + j * nblk
-                new_reqs.append(
-                    NewRequestData(
-                        req_id=rid,
-                        prompt_token_ids=[0] * P,
-                        mm_features=[],
-                        sampling_params=sp,
-                        pooling_params=None,
-                        block_ids=_spec_warmup_block_ids(group_nblks, lo),
-                        num_computed_tokens=0,
-                        lora_request=None,
-                        prefill_token_ids=[0] * P,
-                    )
-                )
-            # Prefill in chunks that respect the pre-allocated host token buffers.
-            # A single R*P prefill overflows positions_np ([max_num_tokens]) when
-            # Decode below schedules R*(1+K) <= max_num_tokens, so only
-            # the prefill needs chunking; the nr=R decode shape is unchanged.
-            reqs_per_chunk = max(1, self.max_num_tokens // P)
-            for c0 in range(0, R, reqs_per_chunk):
-                chunk = new_reqs[c0 : c0 + reqs_per_chunk]
-                so = SchedulerOutput.make_empty()
-                so.scheduled_new_reqs = chunk
-                so.num_scheduled_tokens = {r.req_id: P for r in chunk}
-                so.total_num_scheduled_tokens = len(chunk) * P
-                assert self.execute_model(so) is None
-                self.sample_tokens(None)
-                self.take_draft_token_ids()
-            # ---- decode all R together: real nr=R propose + verify + sample ---
-            nct = [P] * R
-            for t in range(n_decode):
-                creq = CachedRequestData(
-                    req_ids=list(rids),
-                    new_token_ids=[],
-                    new_block_ids=[None] * R,
-                    num_computed_tokens=list(nct),
-                    num_output_tokens=_spec_warmup_num_output_tokens(
-                        self.requests, rids
-                    ),
-                )
-                so = SchedulerOutput.make_empty()
-                so.scheduled_cached_reqs = creq
-                so.num_scheduled_tokens = {rid: 1 + K for rid in rids}
-                so.total_num_scheduled_tokens = R * (1 + K)
-                so.scheduled_spec_decode_tokens = {rid: [0] * K for rid in rids}
-                assert self.execute_model(so) is None
-                self.sample_tokens(None)
-                self.take_draft_token_ids()
-                nct = [x + 1 for x in nct]
-            if (
-                mixed
-                and max_seqs >= R + 1
-                and int(self.max_num_tokens) - R * (1 + K) >= P
-            ):
-                # Mixed verify+prefill steps at the full step budget: R verify
-                # windows plus one prefill chunk filling the budget, then two
-                # prefill requests sharing the step while the first finishes.
-                # Saturated serving runs both shapes; the decode-only steps
-                # above never compile them.
-                P_mix = int(self.max_num_tokens) - R * (1 + K)
-                P_mix = max(P, min(P_mix, self.max_model_len - (1 + K) - 1))
-                mix_pos = min(P_mix + 1 + K, self.max_model_len)
-                mix_nblks = [
-                    group_max_num_blocks_per_req(g, self.vllm_config, mix_pos)
-                    for g in self.kv_cache_config.kv_cache_groups
-                ]
-                mix_nblk = sum(mix_nblks)
-                variants = [[P_mix]]
-                if max_seqs >= R + 2 and P_mix >= 2 * P:
-                    variants.append([P_mix // 2, P_mix - P_mix // 2])
-                prev_ids: list[str] = []
-                base_lo = 1 + R * nblk
-                for vi, plist in enumerate(variants):
-                    if top <= base_lo + (vi + 1) * len(plist) * mix_nblk + 1:
-                        break
-                    extras = []
-                    for k_, Pk in enumerate(plist):
-                        lo = base_lo + (vi * 2 + k_) * mix_nblk
-                        extras.append(
-                            NewRequestData(
-                                req_id=f"{mix_rid}{vi}_{k_}",
-                                prompt_token_ids=[0] * Pk,
-                                mm_features=[],
-                                sampling_params=sp,
-                                pooling_params=None,
-                                block_ids=_spec_warmup_block_ids(mix_nblks, lo),
-                                num_computed_tokens=0,
-                                lora_request=None,
-                                prefill_token_ids=[0] * Pk,
-                            )
-                        )
-                    mix_ids.extend(e.req_id for e in extras)
-                    creq = CachedRequestData(
-                        req_ids=list(rids),
-                        new_token_ids=[],
-                        new_block_ids=[None] * R,
-                        num_computed_tokens=list(nct),
-                        num_output_tokens=_spec_warmup_num_output_tokens(
-                            self.requests, rids
-                        ),
-                    )
-                    so = SchedulerOutput.make_empty()
-                    so.scheduled_new_reqs = extras
-                    so.scheduled_cached_reqs = creq
-                    so.num_scheduled_tokens = {rid: 1 + K for rid in rids}
-                    for e, Pk in zip(extras, plist):
-                        so.num_scheduled_tokens[e.req_id] = Pk
-                    so.total_num_scheduled_tokens = R * (1 + K) + sum(plist)
-                    so.scheduled_spec_decode_tokens = {rid: [0] * K for rid in rids}
-                    # The previous variant's prefill requests finish in this
-                    # step, as a prompt's last chunk does in serving.
-                    so.finished_req_ids = set(prev_ids)
-                    assert self.execute_model(so) is None
-                    self.sample_tokens(None)
-                    self.take_draft_token_ids()
-                    nct = [x + 1 for x in nct]
-                    prev_ids = [e.req_id for e in extras]
-        except Exception as exc:
-            if model_hooks(self).warmup_failure_is_fatal(self, exc):
-                raise
-            logger.exception("spec-decode warmup R=%d failed; continuing", R)
-        finally:
-            self._warmup_spec_decode_cleanup(rids + mix_ids)
 
     def _warmup_one_spec_request(
-        self, P: int, idx: int, quiet: bool = False, greedy: bool = True
+        self,
+        P: int,
+        idx: int,
+        quiet: bool = False,
+        greedy: bool = True,
+        top_k: int = 0,
     ) -> bool:
-        """Run one synthetic spec-decode request (prefill P + decodes).
-
-        Returns True on success, False if the warmup raised (and was caught).
-        The caller retries a failed bucket once: the first attempt cold-compiles
-        the draft forward, and a SymInt from that cold compile can leak into the
-        dynamic=False gather wrapper on the very first bucket; the retry runs with
-        the forward already compiled (returning concrete-shaped tensors).
-        """
-        from vllm.sampling_params import SamplingParams
-        from vllm.v1.core.sched.output import (
-            CachedRequestData,
-            NewRequestData,
-            SchedulerOutput,
+        return spec_warmup.warmup_one_spec_request(
+            self, P, idx, quiet=quiet, greedy=greedy, top_k=top_k
         )
 
-        rid = f"__spec_warmup_{idx}__"
-        assert self.speculative_config is not None
-        assert self.kv_cache_config is not None
-        K = self.speculative_config.num_speculative_tokens
-        # The contexts (num_computed_tokens) to run decode steps at: a short walk
-        # near the prefill.
-        room = self.max_model_len - P
-        n_dec = min(max(5, K + 2), max(0, room // (1 + K) - 1))
-        decode_ncts = [P + t for t in range(n_dec)]
-        # Reuse low physical block ids, as in _warmup_spec_batch and vLLM's
-        # LIFO reuse of freed blocks, rather than exercising the SC2-sensitive end
-        # of the pool. Warmup runs before serving and tears down each request;
-        # real requests overwrite their valid KV positions on first prefill.
-        # Cover the highest context this request reaches, reserving block 0.
-        # Count blocks per kv-cache group the way vLLM sizes that group's
-        # block-table row: groups differ on hybrid models (mamba vs
-        # attention), an attention block spans block_size x DCP tokens of
-        # context, and the runner-level self.block_size predates the
-        # executor's post-load block-size finalization.
-        # Groups get disjoint ranges (_spec_warmup_block_ids).
-        max_pos = min(self.max_model_len, max([P] + decode_ncts) + (1 + K))
-        top = int(self.kv_cache_config.num_blocks)
-        group_nblks = [
-            group_max_num_blocks_per_req(group, self.vllm_config, max_pos)
-            for group in self.kv_cache_config.kv_cache_groups
-        ]
-        if top <= sum(group_nblks) + 1:
-            logger.warning("skip spec-decode warmup P=%d: not enough kv blocks", P)
-            return False
-        block_ids = _spec_warmup_block_ids(group_nblks, 1)
-        sp = SamplingParams(temperature=0.0 if greedy else 1.0)
-        try:
-            # ---- prefill ----
-            new_req = NewRequestData(
-                req_id=rid,
-                prompt_token_ids=[0] * P,
-                mm_features=[],
-                sampling_params=sp,
-                pooling_params=None,
-                block_ids=block_ids,
-                num_computed_tokens=0,
-                lora_request=None,
-                prefill_token_ids=[0] * P,
-            )
-            # The drafts each step proposes are verified by the next one, so
-            # every step asks for K of them (a dynamic speculative decoding
-            # schedule trims host drafts to num_spec_tokens_to_schedule).
-            so = SchedulerOutput.make_empty()
-            so.scheduled_new_reqs = [new_req]
-            so.num_scheduled_tokens = {rid: P}
-            so.total_num_scheduled_tokens = P
-            so.num_spec_tokens_to_schedule = K
-            assert self.execute_model(so) is None
-            self.sample_tokens(None)
-            d = self.take_draft_token_ids()
-            cur = d.draft_token_ids[0] if d and d.draft_token_ids else [0] * K
-            # ---- decode steps (real propose + verify + sampling) ----
-            for t, nct in enumerate(decode_ncts):
-                creq = CachedRequestData(
-                    req_ids=[rid],
-                    new_token_ids=[],
-                    new_block_ids=[None],
-                    num_computed_tokens=[nct],
-                    num_output_tokens=_spec_warmup_num_output_tokens(
-                        self.requests, [rid]
-                    ),
-                )
-                so = SchedulerOutput.make_empty()
-                so.scheduled_cached_reqs = creq
-                so.num_scheduled_tokens = {rid: 1 + K}
-                so.total_num_scheduled_tokens = 1 + K
-                so.num_spec_tokens_to_schedule = K
-                so.scheduled_spec_decode_tokens = {rid: [int(x) for x in list(cur)[:K]]}
-                assert self.execute_model(so) is None
-                self.sample_tokens(None)
-                d = self.take_draft_token_ids()
-                if d and d.draft_token_ids:
-                    cur = d.draft_token_ids[0]
-        except Exception as exc:
-            if model_hooks(self).warmup_failure_is_fatal(self, exc, will_retry=quiet):
-                raise
-            if quiet:
-                # First attempt: a SymInt from the draft forward's cold compile
-                # can leak into the dynamic=False gather wrapper. The caller
-                # retries once (forward now compiled -> concrete shapes), so log
-                # quietly and let the retry surface a genuine failure.
-                # WARNING, not DEBUG: this except catches a *rank-local*
-                # exception raised inside a *collective* region. The raising
-                # rank unwinds and retries while its peers stay blocked in
-                # the collective, so a swallowed failure here surfaces as a
-                # cluster-wide hang with no log line to explain it. Keep it
-                # visible even on the quiet first attempt.
-                logger.warning(
-                    "spec-decode warmup P=%d first attempt failed; retrying. "
-                    "Under DP/EP this can desynchronize ranks — if startup "
-                    "hangs after this line, that is the cause.",
-                    P,
-                    exc_info=True,
-                )
-            else:
-                logger.exception("spec-decode warmup P=%d failed; continuing", P)
-            return False
-        finally:
-            self._warmup_spec_decode_cleanup(rid)
-        return True
-
     def _warmup_spec_decode_cleanup(self, rids) -> bool:
-        """Tear down the synthetic warmup request(s) so serving starts clean."""
-        from vllm.v1.core.sched.output import SchedulerOutput
-
-        cleanup_succeeded = True
-        if isinstance(rids, str):
-            rids = [rids]
-        # Reset the two-phase guard: a half-finished step would otherwise make
-        # the first real execute_model raise the "State error".
-        self.execute_model_state = None
-        # The last async warmup step parks an AsyncPreResults (in-flight D2H copy
-        # + optimistic 1+K placeholders) with no follower step to drain it. This
-        # function drops it on every path, so wait on its copy first: dropped
-        # unsynchronized, it could free a host buffer the copy is still writing.
-        # No-op in sync (always None).
-        if self._pre_async_results is not None:
-            try:
-                self._pre_async_results.wait_for_copy()
-            except Exception:
-                cleanup_succeeded = False
-                logger.exception("spec-decode warmup async copy wait failed")
-            self._pre_async_results = None
-        try:
-            idx_map = self.input_batch.req_id_to_index
-            present = {r for r in rids if r in self.requests or r in idx_map}
-            if present:
-                so = SchedulerOutput.make_empty()
-                so.finished_req_ids = set(present)
-                # total==0 -> _update_states removes + condenses, then early
-                # return (no forward / sample_tokens needed).
-                self.execute_model(so)
-                self.execute_model_state = None
-        except Exception:
-            cleanup_succeeded = False
-            logger.exception("spec-decode warmup drain failed")
-        # Belt-and-suspenders: drop any synthetic state defensively.
-        for r in rids:
-            try:
-                self.requests.pop(r, None)
-            except Exception:
-                cleanup_succeeded = False
-                logger.exception("spec-decode warmup request cleanup failed")
-        for attr in ("_draft_token_ids",):
-            try:
-                if hasattr(self.spec_decode_manager, attr):
-                    setattr(self.spec_decode_manager, attr, None)
-            except Exception:
-                cleanup_succeeded = False
-                logger.exception("spec-decode warmup draft cleanup failed")
-        try:
-            if isinstance(self.drafter, (DFlashProposer, Eagle3Proposer)):
-                self.drafter.draft_chunks = None
-        except Exception:
-            cleanup_succeeded = False
-            logger.exception("spec-decode warmup chunk cleanup failed")
-        self._pre_async_results = None
-        self.mm_embed_inputs = None
-        if self.input_batch.num_reqs != 0:
-            cleanup_succeeded = False
-            logger.warning(
-                "spec-decode warmup left batch non-empty (%d)",
-                self.input_batch.num_reqs,
-            )
-        remaining = {
-            r
-            for r in rids
-            if r in self.requests or r in self.input_batch.req_id_to_index
-        }
-        if remaining:
-            cleanup_succeeded = False
-            logger.warning(
-                "spec-decode warmup state still contains %s", sorted(remaining)
-            )
-        return cleanup_succeeded
+        return spec_warmup.warmup_spec_decode_cleanup(self, rids)
 
     @contextmanager
     def _profile_isolated_cache(self) -> Iterator[None]:
@@ -11037,16 +10474,19 @@ class TPUModelRunner(GPUModelRunner):
         *,
         temp_dtype: torch.dtype | None = None,
         padded_num_reqs: int | None = None,
+        pad_temperature: float = 1.0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         # Stage [padded_num_reqs] on CPU with neutral padding, then use one
         # fixed-shape H2D copy per tensor to keep decode shape-stable.
         # `logits` gives the dtype and device, and the row count unless
         # `padded_num_reqs` is given (spec_verify_inputs.verify_inputs passes
-        # a chunk's full logits).
+        # a chunk's full logits). Padding rows take temperature `pad_temperature`.
         if padded_num_reqs is None:
             padded_num_reqs = logits.shape[0]
         num_active_reqs = cur_end_idx - cur_start_idx
-        temps_cpu = torch.ones(padded_num_reqs, dtype=temp_dtype or logits.dtype)
+        temps_cpu = torch.full(
+            (padded_num_reqs,), pad_temperature, dtype=temp_dtype or logits.dtype
+        )
         top_k_cpu = torch.zeros(padded_num_reqs, dtype=torch.int32)
         top_p_cpu = torch.ones(padded_num_reqs, dtype=torch.float32)
 
@@ -11157,19 +10597,12 @@ class TPUModelRunner(GPUModelRunner):
     def _distributed_sampling_step_eligible(self) -> bool:
         return (
             self._distributed_sampling_owner is not None
-            and distributed_sampling.step_eligible(self.input_batch, self.requests)
-            and not _step_has_min_tokens_or_rep_pen(self)
-            and not (
-                self._thinking_budget
-                and any(
-                    req_id in self._thinking_budget.requests
-                    for req_id in self.input_batch.req_id_to_index
-                )
+            and distributed_sampling.step_eligible(
+                self.input_batch,
+                self.requests,
+                logprobs_mode=self.model_config.logprobs_mode,
             )
-            and not (
-                self._trace_replay is not None
-                and self._trace_replay.active_in(self.input_batch.req_id_to_index)
-            )
+            and not _step_reads_full_logits(self)
         )
 
     @tpu_compile
@@ -11237,6 +10670,24 @@ class TPUModelRunner(GPUModelRunner):
             u,
         )
 
+    @helper_compile("gather_distributed_sampled_logprobs")
+    def gather_distributed_sampled_logprobs(
+        self, hidden_states: torch.Tensor, sampled_tokens: torch.Tensor
+    ) -> LogprobsTensors:
+        """Width-1 logprobs (the sampled token alone) from the LM head shards."""
+        if self._distributed_sampling_owner is None:
+            raise RuntimeError(
+                "distributed sampling path requires a resolved head owner"
+            )
+        logprobs, ranks = distributed_sampling_ops.sampled_token_logprobs(
+            self._distributed_sampling_owner, hidden_states, sampled_tokens
+        )
+        return LogprobsTensors(
+            logprob_token_ids=sampled_tokens.to(torch.int32),
+            logprobs=logprobs,
+            selected_token_ranks=ranks,
+        )
+
     def _sample_distributed(
         self,
         sample_hidden_states: torch.Tensor,
@@ -11289,6 +10740,32 @@ class TPUModelRunner(GPUModelRunner):
             _draw_u(mode),
         )
 
+    def _candidate_sampling_step_width(self) -> int | None:
+        # The step's candidate width (candidate_sampling.step_width), or None
+        # for the full logits. A gathered-logits head's chunks keep the full
+        # path's logits, which its verify masks for min_tokens
+        # (candidate_sampling.sample_verify_chunk).
+        head = self._candidate_head
+        if head is None:
+            return None
+        width = candidate_sampling.step_width(self.input_batch, self.requests)
+        if width is None or _step_reads_full_logits(
+            self, masks_min_tokens=head.gathered_logits
+        ):
+            return None
+        return width
+
+    @helper_compile("compute_selected_shard_logits")
+    def compute_selected_shard_logits(
+        self, hidden_states: torch.Tensor, indices_do_sample: torch.Tensor
+    ) -> torch.Tensor:
+        # Callers gate on _candidate_head, so this only narrows the type; a
+        # missing candidate head is object state, hence RuntimeError.
+        if self._candidate_head is None:
+            raise RuntimeError("candidate verify sampling requires a candidate head")
+        selected = torch.index_select(hidden_states, 0, indices_do_sample)
+        return candidate_sampling.local_logits(self._candidate_head, selected)
+
     def _greedy_top_tokens_this_step(self) -> bool:
         # A request below min_tokens or with repetition_penalty needs the full
         # logits before picking a token.
@@ -11319,26 +10796,6 @@ class TPUModelRunner(GPUModelRunner):
             raise RuntimeError("greedy top-token path requires a greedy head owner")
         return greedy_top_tokens.top_tokens(self._greedy_head_owner, hidden_states)
 
-    @helper_compile("spec_bonus_and_target_logits")
-    def spec_bonus_and_target_logits(
-        self,
-        logits: torch.Tensor,
-        bonus_logits_indices: torch.Tensor,
-        target_logits_indices: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        # Spec-decode verify prelude: gather the bonus-token logits + argmax, and
-        # gather the target_logits rows for the rejection sampler, in ONE compiled
-        # region keyed on [num_tokens, num_reqs] shapes. Run raw (the
-        # logits[indices] gathers + argmax at the verify site), these are eager
-        # ops torch-tpu's DEFER_AND_FUSE fuses with the live per-step dispatch
-        # into per-context programs (the cold target-side recompiles). index_select
-        # is value-identical to logits[indices]. Same pattern as the draft wraps.
-        bonus_token_ids = torch.argmax(
-            torch.index_select(logits, 0, bonus_logits_indices), dim=-1
-        )
-        target_logits = torch.index_select(logits, 0, target_logits_indices)
-        return bonus_token_ids, target_logits
-
     @helper_compile("spec_bonus_and_target_tokens")
     def spec_bonus_and_target_tokens(
         self,
@@ -11346,8 +10803,8 @@ class TPUModelRunner(GPUModelRunner):
         bonus_logits_indices: torch.Tensor,
         target_logits_indices: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        # spec_bonus_and_target_logits on the greedy tokens ([rows, 1]) of
-        # TPU_GREEDY_TOP_TOKENS: the same rows, already argmaxed.
+        # spec_verify_argmax.spec_bonus_and_target_argmax equivalent on the
+        # greedy tokens ([rows, 1]) of TPU_GREEDY_TOP_TOKENS: already argmaxed.
         bonus_token_ids = torch.index_select(tokens, 0, bonus_logits_indices)
         target_argmax = torch.index_select(tokens, 0, target_logits_indices)
         return bonus_token_ids.view(-1), target_argmax.view(-1)
@@ -11359,14 +10816,14 @@ class TPUModelRunner(GPUModelRunner):
         bonus_logits_indices: torch.Tensor,
         target_logits_indices: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        # Non-greedy verify prelude: gather the bonus-token logits and the
+        # Dense verify prelude: gather the bonus-token logits and the
         # target_logits rows in ONE compiled region keyed on [num_reqs,
-        # num_tokens] shapes. Unlike the greedy spec_bonus_and_target_logits,
-        # the bonus row is kept as FULL logits (not argmax'd) because the
-        # non-greedy path samples the bonus token from them. Run raw, the
-        # logits[indices] gathers are eager ops torch-tpu's DEFER_AND_FUSE fuses
-        # with the live per-step dispatch into per-context programs (cold
-        # recompiles).index_select is value-identical to logits[indices].
+        # num_tokens] shapes. Unlike spec_verify_argmax.spec_bonus_and_target_argmax,
+        # both bonus and target rows are kept as FULL logits so grammar masks,
+        # chunk processors, and non-greedy bonus sampling can inspect them. Run
+        # raw, the logits[indices] gathers are eager ops torch-tpu's DEFER_AND_FUSE
+        # fuses with the live per-step dispatch into per-context programs (cold
+        # recompiles). index_select is value-identical to logits[indices].
         bonus_logits = torch.index_select(logits, 0, bonus_logits_indices)
         target_logits = torch.index_select(logits, 0, target_logits_indices)
         return bonus_logits, target_logits
@@ -11435,6 +10892,17 @@ class TPUModelRunner(GPUModelRunner):
             sampled_tokens,
             max_logprobs=self.model_config.max_logprobs,
             include_topk=True,
+        )
+
+    @helper_compile("gather_sampled_token_logprobs")
+    def gather_sampled_token_logprobs(
+        self, logits: torch.Tensor, sampled_tokens: torch.Tensor
+    ) -> LogprobsTensors:
+        """Logprob and rank of the sampled token alone (width 1), for a step
+        whose requests ask for no top logprobs (`logprobs=0`). It skips the
+        full-vocabulary top-k that `gather_logprobs` runs."""
+        return token_id_logprobs.gather_logprobs(
+            logits, sampled_tokens, include_topk=False
         )
 
     @helper_compile("gather_logprobs_for_token_ids")
@@ -11506,6 +10974,62 @@ def _get_padded_token_len(paddings: list[int], x: int) -> int:
             f"bucket {paddings[-1]} (available paddings: {paddings})"
         )
     return paddings[index]
+
+
+def _selected_logits_rows_for_tokens(
+    num_tokens: int,
+    num_reqs_paddings: list[int],
+    verify_paddings: list[int],
+    max_num_reqs: int,
+) -> list[int]:
+    """Row bucket sizes to warm for one ``num_tokens`` bucket.
+
+    Includes the non-spec request buckets up to the first
+    ``r >= min(num_tokens, max_num_reqs)`` (used by non-verify chunks, idle DP
+    dummy runs, and prompt logprobs), unioned with speculative verify buckets
+    ``t <= num_tokens``.
+    """
+    req_rows: list[int] = []
+    req_limit = min(num_tokens, max_num_reqs)
+    for num_reqs in num_reqs_paddings:
+        req_rows.append(num_reqs)
+        if num_reqs >= req_limit:
+            break
+    if not verify_paddings:
+        return req_rows
+    return sorted(set(req_rows) | {t for t in verify_paddings if t <= num_tokens})
+
+
+def _precompile_row_indexed_logits(
+    runner: Any,
+    name: str,
+    fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+    *,
+    log_shapes: bool = False,
+) -> None:
+    """Warm a row-indexed logits or top-tokens subgraph over token and row buckets."""
+    hsize = runner.model_config.get_hidden_size()
+    # A verify chunk has at least one draft plus its bonus (>= 2 rows); skip
+    # bucket 1 if compile_sizes holds it (matching _async_spec_glue_shapes).
+    verify_paddings = [t for t in runner._verify_logits_paddings() if t >= 2]
+    with runner._precompile_timed(name):
+        for num_tokens in runner.num_tokens_paddings:
+            dummy_hidden = torch.zeros(
+                (num_tokens, hsize),
+                dtype=runner._hidden_states_dtype,
+            ).to(runner.device)
+            for num_rows in _selected_logits_rows_for_tokens(
+                num_tokens,
+                runner.num_reqs_paddings,
+                verify_paddings,
+                runner.max_num_reqs,
+            ):
+                indices = torch.zeros(num_rows, dtype=torch.int32).to(runner.device)
+                out = fn(dummy_hidden, indices)
+                synchronize_tensors(out)
+                del out
+                if log_shapes:
+                    logger.info("  -- num_tokens: %d, rows: %d", num_tokens, num_rows)
 
 
 def _non_pcp_padded_num_tokens(runner: Any, total_tokens: int) -> int:
