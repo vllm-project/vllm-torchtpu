@@ -327,6 +327,14 @@ def test_shared_loader_keeps_each_tp_ranks_checkpoint_bytes(dist_ctx):
     )
 
 
+@pytest.mark.parametrize("packed", [False, True], ids=["bf16", "nvfp4"])
+def test_experts_opt_out_of_the_fused_ep_kernel(dist_ctx, packed):
+    """MuseMoE.forward runs the grouped matmul itself, so an armed fused EP op
+    would be built and logged but never run."""
+    experts = _make_experts(2, 32, 64, packed=packed)
+    assert experts.quant_method.allow_fused_ep is False
+
+
 def test_router_bias_affects_selection_but_not_contribution():
     from vllm_torchtpu.models.muse_spark.model import MuseMoE
 

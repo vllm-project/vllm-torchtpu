@@ -1286,6 +1286,7 @@ class TpuPlatform(Platform):
             additional_config_flags.SEQUENCE_PARALLEL_VISION_KEY,
             additional_config_flags.MOE_REMOTE_SCATTER_KEY,
             additional_config_flags.MOE_PACKED_DISPATCH_KEY,
+            additional_config_flags.MOE_FUSED_EP_BF16_KEY,
             additional_config_flags.ATTN_BATCHED_RPA_KEY,
             additional_config_flags.EMIT_PLACEMENT_KEY,
             additional_config_flags.STAGE3_PARK_SEND_REGISTRATION_KEY,
@@ -1537,6 +1538,7 @@ class TpuPlatform(Platform):
         _validate_sequence_parallel_vision(vllm_config)
         _validate_moe_remote_scatter(vllm_config)
         _validate_attn_batched_rpa(vllm_config)
+        _validate_moe_fused_ep_bf16(vllm_config)
         # After the sequence-parallel filter, which can drop the largest size.
         _validate_token_budget_fits_compile_sizes(vllm_config)
 
@@ -2460,6 +2462,16 @@ def _validate_attn_batched_rpa(vllm_config: VllmConfig) -> None:
             "(only Qwen4Exp is supported).",
             model_type,
         )
+
+
+def _validate_moe_fused_ep_bf16(vllm_config: VllmConfig) -> None:
+    """Warns when `tpu_moe_fused_ep_bf16` is set without the fused EP kernel."""
+    key = additional_config_flags.MOE_FUSED_EP_BF16_KEY
+    if (
+        additional_config_flags.additional_config_bool(vllm_config, key)
+        and not envs.USE_MOE_FUSED_EP_KERNEL
+    ):
+        logger.warning_once("%s has no effect without USE_MOE_FUSED_EP_KERNEL=1.", key)
 
 
 def _validate_token_budget_fits_compile_sizes(vllm_config: VllmConfig) -> None:

@@ -206,6 +206,10 @@ Under `TPU_USE_ROUTING_MOE=1`, the routing MoE layers of any model read the sett
 
 The option has no effect when the MoE method handles dispatch itself: chunk pipelining (`TPU_MOE_COLLECTION_CHUNK_SIZE > 0`), `TPU_MOE_FP8_ALL_GATHER` on FP8 MoE layers (`VllmFp8MoEMethodTPU`), and active fused EP or routing MoE kernels.
 
+### Fused EP MoE for BF16 experts
+
+`--additional-config '{"tpu_moe_fused_ep_bf16": true}'` (default `false`), with `USE_MOE_FUSED_EP_KERNEL=1`, serves unquantized (bfloat16) expert weights through the fused EP MoE v2 kernel, as the FP8 method does. Layers the kernel refuses (expert biases, non-bfloat16 weights, experts too large for VMEM, the other `USE_MOE_FUSED_EP_KERNEL` refusals) keep the grouped-matmul path, and the refusal is logged. `MOE_FUSED_EP_KERNEL_IMPL=adaptive` has no BF16 form, so there every BF16 layer keeps the grouped-matmul path. Muse Spark's experts always run the grouped matmul. A non-bool value fails at startup; without `USE_MOE_FUSED_EP_KERNEL=1` the setting logs a warning and does nothing.
+
 ### Routing MoE GMM VMEM fraction
 
 `--additional-config '{"tpu_routing_moe_gmm_vmem_fraction": 0.8}'` sets the fraction of the VMEM limit, in (0, 1], that the routing_gmm tile plan of `TPU_USE_ROUTING_MOE=1` layers may use. Unset keeps tokamax's default (0.9). Lower it (0.8, say) when routing_gmm fails to compile with a VMEM out-of-memory error. A value that isn't a number in (0, 1] fails at startup. Startup warns when the setting has no effect: on Qwen4Exp, whose routing MoE layers build their own plan, or without `TPU_USE_ROUTING_MOE=1`.
