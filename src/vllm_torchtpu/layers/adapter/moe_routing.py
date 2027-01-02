@@ -17,8 +17,12 @@ import torch
 import vllm.envs as vllm_envs
 
 import vllm_torchtpu.envs as envs
+from vllm_torchtpu.kernels.router_topk import biased_supported
 from vllm_torchtpu.layers.adapter import token_padding
-from vllm_torchtpu.layers.adapter.router_topk import rowmax_select
+from vllm_torchtpu.layers.adapter.router_topk import (
+    rowmax_select,
+    rowmax_select_biased,
+)
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -376,7 +380,15 @@ def select_experts(
         layer.e_score_correction_bias if layer is not None else None
     )
 
-    if e_score_correction_bias is not None:
+    if (
+        e_score_correction_bias is not None
+        and _ROUTER_TOPK == "rowmax"
+        and biased_supported(scores.shape[-1], topk)
+    ):
+        topk_weights, topk_ids = rowmax_select_biased(
+            scores, e_score_correction_bias, topk
+        )
+    elif e_score_correction_bias is not None:
         bias_shape = [1] * (scores.dim() - 1) + [-1]
         bias = e_score_correction_bias.float().view(bias_shape)
         scores_for_choice = scores + bias

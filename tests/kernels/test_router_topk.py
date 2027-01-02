@@ -24,7 +24,12 @@ import pytest
 import torch
 from jax import lax
 
-from vllm_torchtpu.kernels.router_topk import MAX_BLOCK_ROWS, select
+from vllm_torchtpu.kernels.router_topk import (
+    MAX_BLOCK_ROWS,
+    biased_supported,
+    select,
+    select_biased,
+)
 from vllm_torchtpu.layers.core.rowmax_topk import rowmax_topk
 
 EXPERTS = 512
@@ -164,3 +169,100 @@ def test_kernel_ties_and_nan_match_the_reference():
 def test_grid_rounds_up_over_the_tuned_block(rows, grid):
     block = min(MAX_BLOCK_ROWS, rows)
     assert -(-rows // block) == grid
+
+
+# select_biased: the noaux_tc router's selection (top-k of scores + bias,
+# weights gathered from scores), tokens on lanes. 64 experts keep the
+# interpreter fast and still span 8 vregs of 8 experts.
+BIASED_EXPERTS = 64
+BIASED_TOPK = 8
+
+
+def _biased_reference(scores_np, bias_np, topk=BIASED_TOPK):
+    _, ri = rowmax_topk(torch.from_numpy(scores_np + bias_np), topk)
+    ri = ri.numpy()
+    return np.take_along_axis(scores_np, ri, axis=1), ri
+
+
+def _biased_both(scores_np, bias_np, topk=BIASED_TOPK):
+    kw, ki = select_biased(
+        jnp.asarray(scores_np), jnp.asarray(bias_np), topk, interpret=True
+    )
+    return (np.asarray(kw), np.asarray(ki)), _biased_reference(scores_np, bias_np, topk)
+
+
+@pytest.mark.parametrize("rows", [8, 100, 128, 300, 1024, 1100])
+def test_biased_matches_reference(rows):
+    """Whole and partial blocks and slabs, and fewer rows than a slab."""
+    rng = np.random.default_rng(rows)
+    scores = rng.random((rows, BIASED_EXPERTS), dtype=np.float32)
+    bias = rng.uniform(-0.1, 0.1, BIASED_EXPERTS).astype(np.float32)
+    (kw, ki), (rw, ri) = _biased_both(scores, bias)
+    assert kw.shape == ki.shape == (rows, BIASED_TOPK)
+    np.testing.assert_array_equal(ki, ri)
+    np.testing.assert_array_equal(kw, rw)
+
+
+@pytest.mark.parametrize("topk", [1, 3, 8])
+def test_biased_topk_below_a_vreg(topk):
+    rng = np.random.default_rng(topk)
+    scores = rng.random((256, BIASED_EXPERTS), dtype=np.float32)
+    bias = rng.uniform(-0.1, 0.1, BIASED_EXPERTS).astype(np.float32)
+    (kw, ki), (rw, ri) = _biased_both(scores, bias, topk)
+    np.testing.assert_array_equal(ki, ri)
+    np.testing.assert_array_equal(kw, rw)
+
+
+def test_biased_ties_go_to_the_lowest_expert():
+    """Ties inside one vreg's sublanes, across vregs, and a fully tied row."""
+    scores = np.full((128, BIASED_EXPERTS), 0.25, dtype=np.float32)
+    bias = np.zeros(BIASED_EXPERTS, dtype=np.float32)
+    scores[1, [3, 5, 11, 19, 40, 63]] = 0.9  # tied across sublanes and vregs
+    scores[2, [62, 7, 15]] = 0.8
+    scores[3, 7] = 0.9
+    scores[3, 8] = 0.9  # tied across a vreg boundary
+    bias[[11, 19]] = 0.0
+    (kw, ki), (rw, ri) = _biased_both(scores, bias)
+    np.testing.assert_array_equal(ki, ri)
+    np.testing.assert_array_equal(kw, rw)
+    assert ki[0].tolist() == list(range(BIASED_TOPK))
+    assert ki[1, :6].tolist() == [3, 5, 11, 19, 40, 63]
+
+
+def test_biased_bias_decides_the_pick_and_not_the_weight():
+    scores = np.full((128, BIASED_EXPERTS), 0.5, dtype=np.float32)
+    bias = np.zeros(BIASED_EXPERTS, dtype=np.float32)
+    bias[[9, 30, 50]] = [0.3, 0.2, 0.1]
+    (kw, ki), _ = _biased_both(scores, bias)
+    assert ki[0, :3].tolist() == [9, 30, 50]
+    assert (kw == 0.5).all()
+
+
+def test_biased_nan_rows_select_k_distinct_experts():
+    """Poisoned scores clamp as select's do: a fully NaN row still names
+    k distinct experts (and keeps NaN weights), a partial one skips them."""
+    rng = np.random.default_rng(3)
+    scores = rng.random((128, BIASED_EXPERTS), dtype=np.float32)
+    bias = rng.uniform(-0.1, 0.1, BIASED_EXPERTS).astype(np.float32)
+    scores[0] = np.nan
+    scores[1, :12] = np.nan
+    scores[2] = -np.inf
+    (kw, ki), (rw, ri) = _biased_both(scores, bias)
+    np.testing.assert_array_equal(ki, ri)
+    for row in (0, 2):
+        assert sorted(ki[row].tolist()) == list(range(BIASED_TOPK))
+    assert np.isnan(kw[0]).all()
+    assert min(ki[1].tolist()) >= 12
+    np.testing.assert_array_equal(kw[1:], rw[1:])
+
+
+@pytest.mark.parametrize("experts,topk", [(60, 8), (64, 9)])
+def test_biased_rejects_unsupported_router_shapes(experts, topk):
+    assert not biased_supported(experts, topk)
+    with pytest.raises(ValueError, match="multiple of 8 experts"):
+        select_biased(
+            jnp.zeros((16, experts), jnp.float32),
+            jnp.zeros((experts,), jnp.float32),
+            topk,
+            interpret=True,
+        )
