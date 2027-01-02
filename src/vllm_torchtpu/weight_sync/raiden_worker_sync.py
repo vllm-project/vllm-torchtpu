@@ -43,6 +43,7 @@ from vllm.utils.network_utils import get_ip
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.weight_sync.manifest_generator import (
     ALLOWED_SYNC_DTYPES,
+    _mtp_key,
     generate_manifest_dict,
 )
 from vllm_torchtpu.weight_sync.weight_conversion import (
@@ -217,6 +218,23 @@ class BoundVariable:
         )
 
 
+def _collect_params_by_name(
+    model: torch.nn.Module,
+    draft_model: torch.nn.Module | None = None,
+) -> dict[str, torch.nn.Parameter]:
+    params: dict[str, torch.nn.Parameter] = {}
+    seen_ids: set[int] = set()
+    for name, param in model.named_parameters(remove_duplicate=False):
+        params[name] = param
+        seen_ids.add(id(param))
+    if draft_model is not None:
+        for raw_name, param in draft_model.named_parameters(remove_duplicate=False):
+            if id(param) in seen_ids:
+                continue
+            params[_mtp_key(raw_name)] = param
+    return params
+
+
 def collect_variables_from_manifest(
     model: torch.nn.Module,
     manifest: Mapping[str, Any] | str | None = None,
@@ -225,6 +243,7 @@ def collect_variables_from_manifest(
     parallel_config: Any = None,
     model_config: Any = None,
     vllm_config: Any = None,
+    draft_model: torch.nn.Module | None = None,
     tp_size: int | None = None,
     dp_size: int | None = None,
     ep_size: int | None = None,
@@ -252,6 +271,7 @@ def collect_variables_from_manifest(
             parallel_config=parallel_config,
             model_config=model_config,
             vllm_config=vllm_config,
+            draft_model=draft_model,
             tp_size=eff_tp,
             dp_size=eff_dp,
             ep_size=eff_ep,
@@ -267,7 +287,7 @@ def collect_variables_from_manifest(
         pair[1] for pair in (manifest_dict.get("tied_keys") or []) if len(pair) >= 2
     }
 
-    params_by_name = dict(model.named_parameters(remove_duplicate=False))
+    params_by_name = _collect_params_by_name(model, draft_model)
     stripes = manifest_dict["stripes"]
     tp_stripe = int(stripes.get("tp_size", 1))
     ep_stripe = int(stripes.get("ep_size", 1))
@@ -280,6 +300,12 @@ def collect_variables_from_manifest(
         for _, p in model.named_parameters(remove_duplicate=True)
         if p.data.device.type == "tpu"
     ]
+    if draft_model is not None:
+        tpu_tensors.extend(
+            p.data
+            for _, p in draft_model.named_parameters(remove_duplicate=True)
+            if p.data.device.type == "tpu"
+        )
     if tpu_tensors:
         from vllm_torchtpu.utils import synchronize_tensors
 
@@ -615,6 +641,7 @@ def weight_mesh_shapes(
     parallel_config: Any = None,
     model_config: Any = None,
     vllm_config: Any = None,
+    draft_model: torch.nn.Module | None = None,
 ) -> dict[str, list[int]]:
     """Return {parameter_name: mesh_shape} for all bindable weights.
 
@@ -627,6 +654,7 @@ def weight_mesh_shapes(
         parallel_config=parallel_config,
         model_config=model_config,
         vllm_config=vllm_config,
+        draft_model=draft_model,
     )
     return {v.name: _variable_mesh_shape(v) for v in variables}
 
@@ -691,6 +719,7 @@ class RaidenWorkerSync:
         self._auto_h2d = bool(auto_h2d)
         self.variables: list[BoundVariable] = []
         self._bound_model: torch.nn.Module | None = None
+        self._bound_draft_model: torch.nn.Module | None = None
         self._bound_ptrs: list[int] = []
         self._bound_specs: list[tuple[tuple[int, ...], torch.dtype]] = []
         self._sync: Any = None
@@ -828,6 +857,7 @@ class RaidenWorkerSync:
         parallel_config: Any = None,
         model_config: Any = None,
         vllm_config: Any = None,
+        draft_model: torch.nn.Module | None = None,
     ) -> None:
         """Bind model parameters on this TPU worker to a 1-chip synchronizer."""
         ws_lib = _get_ws_lib()
@@ -839,6 +869,7 @@ class RaidenWorkerSync:
             parallel_config=parallel_config,
             model_config=model_config,
             vllm_config=vllm_config,
+            draft_model=draft_model,
         )
         ep_size_phys = self.dp_size * self.tp_size
         for v in variables:
@@ -928,6 +959,7 @@ class RaidenWorkerSync:
             self._sync.bind_weights([[t] for t in tensors])
         self.variables = variables
         self._bound_model = model
+        self._bound_draft_model = draft_model
         self._bound_ptrs = ptrs
         self._bound_specs = specs
 
@@ -936,6 +968,7 @@ class RaidenWorkerSync:
         self._sync = None
         self.variables = []
         self._bound_model = None
+        self._bound_draft_model = None
         self._bound_ptrs = []
         self._bound_specs = []
         if sync is not None:
@@ -949,7 +982,7 @@ class RaidenWorkerSync:
     def check_bound_ptrs_unchanged(self) -> None:
         self._require("check_bound_ptrs_unchanged()")
         params_by_name = (
-            dict(self._bound_model.named_parameters(remove_duplicate=False))
+            _collect_params_by_name(self._bound_model, self._bound_draft_model)
             if self._bound_model is not None
             else {}
         )
@@ -1236,6 +1269,7 @@ class RaidenWeightTransferEngine(
         super().__init__(config, vllm_config, device, model)
         self._sync: RaidenWorkerSync | None = None
         self._coords: ShardingCoords | None = None
+        self._draft_model: torch.nn.Module | None = None
         self._verify_weights: bool = False
         self._weight_update_active: bool = False
         self._h2d_completed_in_session: bool = False
@@ -1246,6 +1280,10 @@ class RaidenWeightTransferEngine(
     def set_sharding_coords(self, coords: ShardingCoords) -> None:
         """Record worker-resolved sharding coordinates prior to binding."""
         self._coords = coords
+
+    def set_draft_model(self, draft_model: torch.nn.Module | None) -> None:
+        """Attach the optional MTP draft model whose `mtp.*` weights sync with target."""
+        self._draft_model = draft_model
 
     @property
     def weight_update_active(self) -> bool:
@@ -1361,6 +1399,7 @@ class RaidenWeightTransferEngine(
                 parallel_config=self.parallel_config,
                 model_config=self.model_config,
                 vllm_config=self.vllm_config,
+                draft_model=self._draft_model,
             )
             sync.metadata_dict()
         except Exception:
