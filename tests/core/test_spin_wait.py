@@ -294,3 +294,55 @@ class TestSpinWait:
             assert idle_calls == [eng]
         finally:
             spin_wait.unregister_wait_hooks(on_idle=on_idle)
+
+    def test_idle_hooks_suppress_wait_hooks(self, monkeypatch):
+        cond_cls = shm_broadcast.SpinCondition
+        queue_cls = shm_broadcast.MessageQueue
+        monkeypatch.setattr(spin_wait, "_WAIT_HOOKS", [])
+        monkeypatch.setattr(spin_wait, "_IDLE_HOOKS", [])
+        monkeypatch.setattr(spin_wait, "_idle_hook_depth", 0)
+        monkeypatch.setattr(
+            queue_cls,
+            "spin_until_readable",
+            inspect.unwrap(queue_cls.spin_until_readable),
+        )
+        monkeypatch.setattr(cond_cls, "wait", lambda self, timeout_ms=None: None)
+        monkeypatch.setattr(cond_cls, "record_read", lambda self: None)
+        monkeypatch.setattr(spin_wait, "spinloop_ext_enabled", lambda: False)
+
+        wait_calls: list[object] = []
+        cond = object.__new__(cond_cls)
+        should_raise = False
+
+        def on_wait(c):
+            wait_calls.append(c)
+
+        def on_idle(_eng):
+            cond_cls.wait(cond, timeout_ms=1)
+            if should_raise:
+                raise RuntimeError("idle drain boom")
+
+        spin_wait.register_wait_hooks(on_wait=on_wait, on_idle=on_idle)
+        assert spin_wait.ensure_spin_wait_installed() is True
+
+        # Outside idle hook, SpinCondition.wait dispatches _WAIT_HOOKS.
+        cond_cls.wait(cond, timeout_ms=1)
+        assert wait_calls == [cond]
+
+        # Inside wrap_input_queue's idle hook, _WAIT_HOOKS are suppressed.
+        q: queue.Queue = queue.Queue()
+        eng = SimpleNamespace(input_queue=q)
+        spin_wait.wrap_input_queue(eng)
+        with pytest.raises(queue.Empty):
+            q.get(block=True, timeout=0.001)
+        assert wait_calls == [cond]
+        assert spin_wait._idle_hook_depth == 0
+
+        # If an idle hook raises, try/finally restores _idle_hook_depth so
+        # subsequent waits still dispatch _WAIT_HOOKS.
+        should_raise = True
+        with pytest.raises(RuntimeError, match="idle drain boom"):
+            q.get(block=True, timeout=0.001)
+        assert spin_wait._idle_hook_depth == 0
+        cond_cls.wait(cond, timeout_ms=1)
+        assert wait_calls == [cond, cond]

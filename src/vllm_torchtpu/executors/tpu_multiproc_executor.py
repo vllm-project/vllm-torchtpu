@@ -20,22 +20,77 @@ instead of all 14 shapes sharing a single window and timing out.
 
 from typing import Any
 
+from vllm.v1.engine.core import EngineCoreProc
 from vllm.v1.executor.multiproc_executor import MultiprocExecutor
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 
+from vllm_torchtpu.core import fanin_late, spin_wait
 from vllm_torchtpu.executors.kv_block_override import (
     adopt_worker_num_gpu_blocks_override,
 )
+from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.worker import cpu_pinning
+
+logger = init_logger(__name__)
 
 
 class TpuMultiprocExecutor(MultiprocExecutor):
+    _fanin_late_active: bool = False
+
     def _init_executor(self) -> None:
         # EngineCore does not run platform patch setup before spawning workers.
         from vllm_torchtpu import _patch_multiproc_worker_global_rank_env
 
         _patch_multiproc_worker_global_rank_env()
         super()._init_executor()
+        self._fanin_late_active = False
+        if fanin_late.enabled(self.vllm_config):
+            if not getattr(EngineCoreProc.__init__, spin_wait._PATCH_FLAG, False):
+                logger.warning(
+                    "tpu_fanin_late not engaged: requires an engine-core process "
+                    "(VLLM_ENABLE_V1_MULTIPROCESSING=1); replies are read as before"
+                )
+            else:
+                # Aggregators are created after _init_executor() in Executor.__init__
+                # and populated in EngineCore.__init__, so defer engagement until
+                # EngineCoreProc.__init__ finishes (before _IDLE_HOOKS is checked).
+                spin_wait.register_wait_hooks(
+                    on_engine_init=fanin_late.engage_on_engine_init
+                )
+
+    def collective_rpc(  # type: ignore[override]
+        self,
+        method: Any,
+        timeout: float | None = None,
+        args: tuple[Any, ...] = (),
+        kwargs: dict[str, Any] | None = None,
+        non_block: bool = False,
+        unique_reply_rank: int | None = None,
+        kv_output_aggregator: Any = None,
+        ec_output_aggregator: Any = None,
+    ) -> Any:
+        if self._fanin_late_active:
+            return fanin_late.collective_rpc_late(
+                self,
+                method,
+                timeout=timeout,
+                args=args,
+                kwargs=kwargs,
+                non_block=non_block,
+                unique_reply_rank=unique_reply_rank,
+                kv_output_aggregator=kv_output_aggregator,
+                ec_output_aggregator=ec_output_aggregator,
+            )
+        return super().collective_rpc(
+            method,
+            timeout=timeout,
+            args=args,
+            kwargs=kwargs,
+            non_block=non_block,
+            unique_reply_rank=unique_reply_rank,
+            kv_output_aggregator=kv_output_aggregator,
+            ec_output_aggregator=ec_output_aggregator,
+        )
 
     def get_kv_cache_specs(self) -> list[dict[str, KVCacheSpec]]:
         specs = super().get_kv_cache_specs()
