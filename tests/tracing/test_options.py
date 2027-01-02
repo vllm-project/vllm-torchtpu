@@ -14,6 +14,7 @@
 import pytest
 
 from vllm_torchtpu.tracing.options import (
+    extract_torch_profiler_kwargs,
     parse_profile_options,
     resolve_profile_dir_and_opts,
 )
@@ -120,3 +121,64 @@ def test_resolve_with_env_vars(monkeypatch):
     assert standard["host_tracer_level"] == 1
     assert standard["device_tracer_level"] == 2
     assert advanced["tpu_trace_mode"] == "TRACE_COMPUTE_AND_SYNC"
+
+
+def test_resolve_with_nested_experimental_options():
+    profile_dir, standard, advanced = resolve_profile_dir_and_opts(
+        "/tmp/base",
+        "nested_run",
+        profiler_kwargs={
+            "host_tracer_level": 3,
+            "experimental_options": {
+                "tpu_trace_mode": "TRACE_COMPUTE_AND_SYNC",
+                "tpu_num_sparse_cores_to_trace": 2,
+                "e2e_enable_fw_throttle_event": True,
+            },
+        },
+    )
+    assert profile_dir == "/tmp/base/nested_run"
+    assert standard["host_tracer_level"] == 3
+    assert advanced == {
+        "tpu_trace_mode": "TRACE_COMPUTE_AND_SYNC",
+        "tpu_num_sparse_cores_to_trace": 2,
+        "tpu_num_sparse_core_tiles_to_trace": 1,
+        "e2e_enable_fw_throttle_event": True,
+    }
+
+
+def test_flat_options_override_nested_without_mutating_the_request():
+    nested = {"tpu_num_sparse_cores_to_trace": 1}
+    options = {"tpu_num_sparse_cores_to_trace": 2, "experimental_options": nested}
+    _, _, advanced = resolve_profile_dir_and_opts("/tmp/base", profiler_kwargs=options)
+    assert advanced["tpu_num_sparse_cores_to_trace"] == 2
+    assert nested == {"tpu_num_sparse_cores_to_trace": 1}
+
+
+@pytest.mark.parametrize(
+    "invalid", [42, {"record_shapes": True}, {"host_tracer_level": 2}]
+)
+def test_invalid_experimental_options(invalid):
+    with pytest.raises(ValueError, match="experimental_options"):
+        resolve_profile_dir_and_opts(
+            "/tmp/base", profiler_kwargs={"experimental_options": invalid}
+        )
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["record_shapes", "profile_memory", "with_stack", "with_flops", "with_modules"],
+)
+def test_torch_flags_are_not_tpu_options(key):
+    options = {key: False, "host_tracer_level": 3}
+    _, _, advanced = resolve_profile_dir_and_opts("/tmp/base", profiler_kwargs=options)
+    assert key not in advanced
+    assert extract_torch_profiler_kwargs(options) == {key: False}
+    with pytest.raises(ValueError, match=key):
+        extract_torch_profiler_kwargs({key: "false"})
+
+
+def test_nested_directory_prefix_uses_upstream_validation():
+    with pytest.raises(ValueError, match="profile_prefix"):
+        resolve_profile_dir_and_opts(
+            "/tmp/base", profiler_kwargs={"profile_prefix": "bad name"}
+        )

@@ -290,7 +290,10 @@ from vllm_torchtpu.spec_decode.utils import (
 from vllm_torchtpu.structured_decoding import StructuredDecodingManager
 from vllm_torchtpu.tpu_info import get_libtpu_version, get_tpu_library_path
 from vllm_torchtpu.tracing.annotation import TraceAnnotation
-from vllm_torchtpu.tracing.options import resolve_profile_dir_and_opts
+from vllm_torchtpu.tracing.options import (
+    extract_torch_profiler_kwargs,
+    resolve_profile_dir_and_opts,
+)
 from vllm_torchtpu.tracing.utils import (
     extract_kv_lens_for_tracing,
     extract_request_ids_for_tracing,
@@ -1553,6 +1556,7 @@ class TPUModelRunner(GPUModelRunner):
         profile_dir, standard_opts, advanced_opts = resolve_profile_dir_and_opts(
             self.phased_profiling_dir, profile_prefix, profiler_kwargs=profiler_kwargs
         )
+        torch_profiler_kwargs = extract_torch_profiler_kwargs(profiler_kwargs)
 
         # Deliberately not read from parallel_config: its rank is TPxPP-scoped,
         # so every DP replica would call itself rank 0 and their traces would
@@ -1574,6 +1578,7 @@ class TPUModelRunner(GPUModelRunner):
             prefill_kv_len_threshold=prefill_kv_len_threshold,
             standard_opts=standard_opts,
             advanced_opts=advanced_opts,
+            torch_profiler_kwargs=torch_profiler_kwargs,
         )
 
     def stop_phased_profiling(self) -> None:

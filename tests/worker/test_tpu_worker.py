@@ -754,6 +754,40 @@ class TestProfileCaptureAndMerge:
 
         assert not list(tmp_path.iterdir())
 
+    def test_profiler_kwargs_forwards_torch_profiler_flags_and_experimental_options(
+        self, tmp_path
+    ):
+        worker = self._make_worker(tmp_path, rank=0, world_size=1)
+
+        with (
+            patch("vllm_torchtpu.worker.tpu_worker.torch.profiler") as mock_profiler,
+            patch(
+                "vllm_torchtpu.worker.tpu_worker.TpuProfilerConfig"
+            ) as mock_config_cls,
+        ):
+            worker.profile(
+                True,
+                "decode",
+                {
+                    "host_tracer_level": 3,
+                    "record_shapes": True,
+                    "with_stack": True,
+                    "experimental_options": {
+                        "tpu_trace_mode": "TRACE_COMPUTE_AND_SYNC",
+                        "e2e_enable_fw_throttle_event": True,
+                    },
+                },
+            )
+
+        assert mock_config_cls.call_args.kwargs["host_tracer_level"] == 3
+        exp_opts = mock_config_cls.call_args.kwargs["experimental_options"]
+        assert exp_opts["tpu_trace_mode"] == "TRACE_COMPUTE_AND_SYNC"
+        assert exp_opts["e2e_enable_fw_throttle_event"] is True
+        assert "record_shapes" not in exp_opts
+        assert "with_stack" not in exp_opts
+        assert mock_profiler.profile.call_args.kwargs["record_shapes"] is True
+        assert mock_profiler.profile.call_args.kwargs["with_stack"] is True
+
     def test_stop_frees_capture_results_left_in_cycles(self, tmp_path):
         """Stopping collects, so a capture's cyclic garbage does not wait for
         the next full collection."""

@@ -1828,6 +1828,7 @@ class TestStartStopPhasedProfiling:
                 "tpu_num_sparse_cores_to_trace": 1,
                 "tpu_num_sparse_core_tiles_to_trace": 1,
             },
+            torch_profiler_kwargs={},
         )
         assert runner.phase_based_profiler is mock_profiler_cls.return_value
 
@@ -1850,9 +1851,10 @@ class TestStartStopPhasedProfiling:
             TPUModelRunner.start_phased_profiling(
                 runner,
                 "decode",
-                profiler_kwargs={
+                {
                     "host_tracer_level": 3,
                     "e2e_enable_fw_throttle_event": True,
+                    "record_shapes": True,
                 },
             )
 
@@ -1867,6 +1869,9 @@ class TestStartStopPhasedProfiling:
             ]
             is True
         )
+        assert mock_profiler_cls.call_args.kwargs["torch_profiler_kwargs"] == {
+            "record_shapes": True
+        }
 
     def test_start_twice_is_a_noop(self, monkeypatch):
         """Already armed; a second /start_profile must not replace it and
