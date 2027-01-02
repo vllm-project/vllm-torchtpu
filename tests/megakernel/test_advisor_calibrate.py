@@ -1396,7 +1396,11 @@ def test_calibrated_trace_round_trip_conservation_across_models_and_phases(
         spec_tokens=(
             (decode_layout.spec_tokens or 3) if phase in ("verify", "mixed") else 0
         ),
-        pcp=2 if phase in ("prefill", "mixed") else 1,
+        pcp=(
+            1
+            if decode_layout.effective_execution == "ced"
+            else (2 if phase in ("prefill", "mixed") else 1)
+        ),
         layer_groups=(num_layers,),
     )
     report = advisor.advise(profile, workload, "tpu7x", measurements=calibrated)
