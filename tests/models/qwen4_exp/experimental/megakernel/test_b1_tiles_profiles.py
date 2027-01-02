@@ -418,6 +418,12 @@ def test_exact_kv_scatter_vec_ns_non_paged():
                 for x in (out_hid, out_st["kc"], out_st["vc"])
             ]
         )
+        del step, out_hid, out_st, pos_mk, hid_mk, w_mk, st_mk
+        from tests.cpu_memory import (
+            _reclaim_cpu_jax_memory,
+        )
+
+        _reclaim_cpu_jax_memory()
     _assert_same(outs[1], outs[0])
 
 

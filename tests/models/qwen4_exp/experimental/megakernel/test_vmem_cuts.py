@@ -82,7 +82,14 @@ def _plain(B: int, tiles):
     )
     step, _ = kernel.make_step(mesh, spec, ex)
     hid, outs = step(pos_mk, hid_mk, w_mk, st_mk, *wi.extras(d, mesh, R))
-    return _leaves(hid) + _leaves(outs)
+    result = _leaves(hid) + _leaves(outs)
+    from tests.cpu_memory import (
+        _reclaim_cpu_jax_memory,
+    )
+
+    del step, hid, outs, pos_mk, hid_mk, w_mk, st_mk, states
+    _reclaim_cpu_jax_memory()
+    return result
 
 
 def _served(tiles, full: bool):
@@ -123,7 +130,13 @@ def _child(case: str) -> None:
 @pytest.mark.nightly
 @pytest.mark.parametrize("case", CASES)
 def test_vmem_cuts_bitwise(case):
+    from tests.models.qwen4_exp.experimental.megakernel.cpu_malloc import (
+        _CPU_MALLOC_ENV,
+    )
+
     env = dict(os.environ)
+    for k, v in _CPU_MALLOC_ENV.items():
+        env.setdefault(k, v)
     env["XLA_FLAGS"] = (
         env.get("XLA_FLAGS", "")
         + " --xla_allow_excess_precision=false --xla_cpu_max_isa=AVX"

@@ -386,6 +386,8 @@ def test_paged_gqa_make_step_cpu_interpret(T: int, B: int):
     )
     mk_unp_step, _ = qwen35.make_step(mesh, g, ex_unp, donate_states=False)
     out_unp, st_unp = mk_unp_step(pos, hid_unp, w_unp, st_mk_unp)
+    del mk_unp_step
+    _reclaim_cpu_jax_memory()
     assert jnp.allclose(
         out_hid.astype(jnp.float32), out_unp.astype(jnp.float32), atol=5e-2, rtol=5e-2
     )
@@ -696,11 +698,28 @@ def test_pallas_writer_pooled_step_cpu_interpret(T: int, B: int):
 
     mk_paged_step, _ = qwen35.make_step(mesh, g, ex, donate_states=False)
     _, mk_st = mk_paged_step(pos, hid_mk, w_mk, st_mk_paged)
+    del mk_paged_step
+    _reclaim_cpu_jax_memory()
 
     spec = qwen35.qwen35_spec(g)
     pooled_step, info = mk.PallasWriter().make_step(mesh, spec, ex, donate=False)
     out_hid, raw_out = pooled_step(pos, hid_mk, w_mk, raw_pools, pt, ckpt, roff)
     out_b = mk.unfold(out_hid, ex.R)[0, :B]
+    # Also verify PallasWriter (states_dict path) while `pooled_step` is compiled,
+    # then drop its XLA:CPU executable before compiling `direct_step` / `flat_step`.
+    out_pw, st_dict_out = pooled_step(
+        pos,
+        hid_mk,
+        w_mk,
+        {
+            "raw": raw_pools,
+            "page_table": pt,
+            "ckpt_indices": ckpt,
+            "read_offsets": roff,
+        },
+    )
+    del pooled_step
+    _reclaim_cpu_jax_memory()
 
     ex_direct = _tiny_exec(R=2, B=B, T=T, ctx=256, paged_kv=False)
     st_quant = dict(
@@ -718,6 +737,8 @@ def test_pallas_writer_pooled_step_cpu_interpret(T: int, B: int):
     )
     direct_step, _ = mk.DirectHBM().make_step(mesh, spec, ex_direct, donate=False)
     dir_hid, _ = direct_step(pos, hid_mk, w_mk, st_mk_q)
+    del direct_step
+    _reclaim_cpu_jax_memory()
     assert jnp.allclose(
         out_hid.astype(jnp.float32), dir_hid.astype(jnp.float32), atol=2e-2, rtol=2e-2
     )
@@ -792,17 +813,6 @@ def test_pallas_writer_pooled_step_cpu_interpret(T: int, B: int):
             )
 
     # Verify PallasWriter (states_dict path) and make_flat_pooled_step match bit-exact
-    out_pw, st_dict_out = pooled_step(
-        pos,
-        hid_mk,
-        w_mk,
-        {
-            "raw": raw_pools,
-            "page_table": pt,
-            "ckpt_indices": ckpt,
-            "read_offsets": roff,
-        },
-    )
     np.testing.assert_array_equal(np.asarray(out_pw), np.asarray(out_hid))
     for r_a, r_b in zip(st_dict_out["raw"], raw_out):
         np.testing.assert_array_equal(
@@ -1197,11 +1207,16 @@ def test_unstacked_expert_weights_equivalence(T: int, B: int):
 
     spec = qwen35.qwen35_spec(g)
     step_stacked, _ = mk.PallasWriter().make_step(mesh, spec, ex_stacked, donate=False)
+    out_s, raw_s = step_stacked(pos, hid_mk, w_stacked, raw_pools, pt, ckpt, roff)
+    del step_stacked
+    _reclaim_cpu_jax_memory()
+
     step_unstacked, info_u = mk.PallasWriter().make_step(
         mesh, spec, ex_unstacked, donate=False
     )
-    out_s, raw_s = step_stacked(pos, hid_mk, w_stacked, raw_pools, pt, ckpt, roff)
     out_u, raw_u = step_unstacked(pos, hid_mk, w_unstacked, raw_pools, pt, ckpt, roff)
+    del step_unstacked
+    _reclaim_cpu_jax_memory()
 
     np.testing.assert_array_equal(np.asarray(out_u), np.asarray(out_s))
     for r_u, r_s in zip(raw_u, raw_s):
@@ -1413,6 +1428,7 @@ def test_eplb_ecopy_stack_e_and_split_hf_weights(T: int, B: int):
     assert jnp.allclose(
         ref_ep.astype(jnp.float32), ref_r1.astype(jnp.float32), atol=1e-2, rtol=1e-2
     )
+    _reclaim_cpu_jax_memory()
 
     def run_cfg(g_cfg, ex_cfg, w_logical):
         p_in, h_mk, w_mk, s_mk = qwen35.pack_inputs(
@@ -1420,7 +1436,11 @@ def test_eplb_ecopy_stack_e_and_split_hf_weights(T: int, B: int):
         )
         step, _ = qwen35.make_step(mesh, g_cfg, ex_cfg)
         out_h, _ = step(p_in, h_mk, w_mk, s_mk)
-        return mk.unfold(out_h, ex_cfg.R)[0, :B]
+        out = np.asarray(mk.unfold(out_h, ex_cfg.R)[0, :B])
+        # Free the single-use compiled step executable before the next step compiles.
+        del step, out_h, p_in, h_mk, w_mk, s_mk
+        _reclaim_cpu_jax_memory()
+        return jnp.asarray(out)
 
     out_ep = run_cfg(g_ep, ex_base, w_ep_l)
     out_eplb_opt0 = run_cfg(g_eplb, ex_opt0, w_eplb_l)
@@ -2468,11 +2488,15 @@ def test_candidate30_fused_profile_vs_split(B: int, seed: int):
     step_s, _ = mk.PallasWriter(fused_pool_io=False).make_step(
         mesh, spec, ex, donate=False
     )
+    out_s, raw_s = step_s(pos, hid_mk, w_mk, _fresh_pools(), pt, ckpt, roff)
+    del step_s
+    _reclaim_cpu_jax_memory()
     step_f, _ = mk.PallasWriter(fused_pool_io=True).make_step(
         mesh, spec, ex, donate=True
     )
-    out_s, raw_s = step_s(pos, hid_mk, w_mk, _fresh_pools(), pt, ckpt, roff)
     out_f, raw_f = step_f(pos, hid_mk, w_mk, _fresh_pools(), pt, ckpt, roff)
+    del step_f
+    _reclaim_cpu_jax_memory()
     kinds = _pool_page_kinds(pt, ckpt, g_per_att=g.att_every - 1)
     _xfail_on_cpu_fused_artifact(
         out_f,
@@ -2574,16 +2598,6 @@ def test_pool_gather_verify_wide_cpu_interpret():
     assert "scatter_pool_states" in jaxpr_gpr
 
     out_gpr, raw_gpr = step_gpr(pos, hid_mk, w_mk, _fresh_pools(), pt, ckpt, roff)
-    out_split, raw_split = step_split(pos, hid_mk, w_mk, _fresh_pools(), pt, ckpt, roff)
-    np.testing.assert_array_equal(
-        np.asarray(out_gpr).view(np.uint8),
-        np.asarray(out_split).view(np.uint8),
-    )
-    for r_g, r_s in zip(raw_gpr, raw_split):
-        np.testing.assert_array_equal(
-            np.asarray(r_g).view(np.uint8),
-            np.asarray(r_s).view(np.uint8),
-        )
 
     # Verify GPR cold-start (read_offsets = -1 on sequence 0 with 0x7F NaN-corrupted
     # initial pool pages for sequence 0) matches split 3-stage bit-for-bit.
@@ -2618,9 +2632,26 @@ def test_pool_gather_verify_wide_cpu_interpret():
     out_gpr_cold, raw_gpr_cold = step_gpr(
         pos, hid_mk, w_mk, tuple(pools_cold_gpr), pt, ckpt, roff_cold
     )
+    # Free GPR executables before compiling/running the split executable.
+    del step_gpr
+    step_gpr_tpu = None
+    _reclaim_cpu_jax_memory()
+
+    out_split, raw_split = step_split(pos, hid_mk, w_mk, _fresh_pools(), pt, ckpt, roff)
+    np.testing.assert_array_equal(
+        np.asarray(out_gpr).view(np.uint8),
+        np.asarray(out_split).view(np.uint8),
+    )
+    for r_g, r_s in zip(raw_gpr, raw_split):
+        np.testing.assert_array_equal(
+            np.asarray(r_g).view(np.uint8),
+            np.asarray(r_s).view(np.uint8),
+        )
     out_split_cold, raw_split_cold = step_split(
         pos, hid_mk, w_mk, tuple(pools_cold_split), pt, ckpt, roff_cold
     )
+    del step_split
+    _reclaim_cpu_jax_memory()
     assert jnp.all(jnp.isfinite(out_gpr_cold))
     np.testing.assert_array_equal(
         np.asarray(out_gpr_cold).view(np.uint8),
@@ -2631,6 +2662,25 @@ def test_pool_gather_verify_wide_cpu_interpret():
             np.asarray(r_g).view(np.uint8),
             np.asarray(r_s).view(np.uint8),
         )
+    # Free Phase 1 (B=24) pools and outputs before Phase 2 (R=4) compiles.
+    del (
+        pools,
+        pools_cold_gpr,
+        pools_cold_split,
+        out_gpr,
+        raw_gpr,
+        out_gpr_cold,
+        raw_gpr_cold,
+        out_split,
+        raw_split,
+        out_split_cold,
+        raw_split_cold,
+        hid_mk,
+        w_mk,
+        w_l,
+        hid_l,
+    )
+    _reclaim_cpu_jax_memory()
 
     # Verify KVE (kv_ering=True vs False) and GQ (gq_pack=True vs False) on
     # R=4, NKV=2, NH=16, T=4, B=8: G=2, nh=4 -> G*nh == QR == 8 and
@@ -2669,16 +2719,6 @@ def test_pool_gather_verify_wide_cpu_interpret():
         tiles=ex_gq_off.resolved_tiles.with_blocks({"gqa": {"kv_ering": True}}),
     )
     spec_gq = qwen35.qwen35_spec(g_gq)
-    steps, infos = {}, {}
-    for name, ex_v in (("on", ex_gq_on), ("off", ex_gq_off), ("kve", ex_kve)):
-        steps[name], infos[name] = mk.PallasWriter(fused_pool_io=False).make_step(
-            mesh4, spec_gq, ex_v, donate=False
-        )
-    ap = {k: v["plan"].block_params["gqa"] for k, v in infos.items()}
-    assert (ap["on"].GQ, ap["on"].KVE) == (True, True)
-    assert (ap["off"].GQ, ap["off"].KVE) == (False, False)
-    assert (ap["kve"].GQ, ap["kve"].KVE) == (False, True)
-
     pos4, hid_l4, w_l4, st_l4 = qwen35.random_logical_inputs(
         jax.random.key(844), g_gq, ex_gq_on
     )
@@ -2694,10 +2734,21 @@ def test_pool_gather_verify_wide_cpu_interpret():
             for r in mk.states_to_pool(g_gq, ex_gq_on, st_l4, pt4, ckpt4, roff4)
         )
 
-    outs = {
-        k: step(pos4, hid_mk4, w_mk4, _pools4(), pt4, ckpt4, roff4)
-        for k, step in steps.items()
-    }
+    # Compile, execute, and reclaim each R=4 variant one at a time so XLA:CPU
+    # holds only one compiled executable in memory instead of all three.
+    infos, outs = {}, {}
+    for name, ex_v in (("on", ex_gq_on), ("off", ex_gq_off), ("kve", ex_kve)):
+        step_v, infos[name] = mk.PallasWriter(fused_pool_io=False).make_step(
+            mesh4, spec_gq, ex_v, donate=False
+        )
+        out_v, raw_v = step_v(pos4, hid_mk4, w_mk4, _pools4(), pt4, ckpt4, roff4)
+        outs[name] = (np.asarray(out_v), tuple(np.asarray(r) for r in raw_v))
+        del step_v, out_v, raw_v
+        _reclaim_cpu_jax_memory()
+    ap = {k: v["plan"].block_params["gqa"] for k, v in infos.items()}
+    assert (ap["on"].GQ, ap["on"].KVE) == (True, True)
+    assert (ap["off"].GQ, ap["off"].KVE) == (False, False)
+    assert (ap["kve"].GQ, ap["kve"].KVE) == (False, True)
     # KVE only changes where KV blocks are staged: numerics class `exact`.
     np.testing.assert_array_equal(
         np.asarray(outs["kve"][0]).view(np.uint8),
