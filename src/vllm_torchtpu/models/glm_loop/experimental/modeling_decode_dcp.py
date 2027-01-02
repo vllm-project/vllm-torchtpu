@@ -35,12 +35,17 @@ from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
 import vllm_torchtpu.envs as envs  # experimental-env-read: GKV sharing toggle
-from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import VllmTPUMLAAttention
+from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import (
+    VllmTPUMLAAttention,
+    VllmTPUMultiHeadLatentAttentionWrapper,
+)
 from vllm_torchtpu.models.glm_loop.experimental.adapter.decode_dcp_mla import (
     DecodeDCPCycle0MLAAttention,
     DecodeDCPCycle1MLAAttention,
+    DecodeDCPStandardMLAAttention,
     forward_decode_cycle0_mla_wrapper,
     forward_decode_cycle1_mla_wrapper,
+    forward_decode_standard_mla_wrapper,
 )
 from vllm_torchtpu.models.glm_loop.experimental.adapter.mla_common import EphemeralGkv
 from vllm_torchtpu.models.glm_loop.experimental.plan import (
@@ -56,10 +61,37 @@ from vllm_torchtpu.models.glm_loop.layers import (
 from vllm_torchtpu.models.glm_loop.layout import expand_glm_loop_config
 
 
-def _mla_core_of(layer: nn.Module) -> Any:
+def _mla_wrapper_of(layer: nn.Module) -> Any:
     self_attn = getattr(layer, "self_attn", None)
-    wrapper = getattr(self_attn, "mla_attn", None)
+    return getattr(self_attn, "mla_attn", None)
+
+
+def _mla_core_of(layer: nn.Module) -> Any:
+    wrapper = _mla_wrapper_of(layer)
     return getattr(wrapper, "mla_attn", None)
+
+
+def _forward_decode_standard_layer(
+    layer: nn.Module,
+    positions: torch.Tensor,
+    hidden_states: torch.Tensor,
+    residual: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run a Prelude, Coda, or non-exporting Cycle-0 Decode slot."""
+    core = _mla_core_of(layer)
+    if not isinstance(core, DecodeDCPStandardMLAAttention):
+        return layer(positions, hidden_states, residual)
+    if residual is None:
+        residual = hidden_states
+        hidden_states = layer.input_layernorm(hidden_states)
+    else:
+        hidden_states, residual = layer.input_layernorm(hidden_states, residual)
+    hidden_states = forward_decode_standard_mla_wrapper(
+        layer.self_attn.mla_attn, positions, hidden_states
+    )
+    hidden_states, residual = layer.post_attention_layernorm(hidden_states, residual)
+    hidden_states = layer.mlp(hidden_states)
+    return hidden_states, residual
 
 
 def _forward_decode_cycle0_layer(
@@ -192,10 +224,38 @@ class GlmLoopDecodeDCPModel(DeepseekV2Model):
         def _build_decode_slot(prefix: str) -> nn.Module:
             slot = int(prefix.rsplit(".", 1)[-1])
             layer = slot_builder.build(prefix)
-            if layout.is_cycle0_slot(slot):
-                core = _mla_core_of(layer)
-                if isinstance(core, VllmTPUMLAAttention):
-                    DecodeDCPCycle0MLAAttention.bind(core)
+            wrapper = _mla_wrapper_of(layer)
+            core = _mla_core_of(layer)
+            if isinstance(core, VllmTPUMLAAttention) and not isinstance(
+                core, DecodeDCPCycle1MLAAttention
+            ):
+                if isinstance(wrapper, VllmTPUMultiHeadLatentAttentionWrapper):
+                    is_shared_indexer = bool(
+                        wrapper.is_sparse
+                        and (wrapper.indexer is None or wrapper.skip_topk)
+                        and not wrapper.gate_is_fused
+                        and wrapper.kimi_preprocess is None
+                    )
+                    fused_qkv_a_proj = wrapper.fused_qkv_a_proj
+                    q_lora_rank = wrapper.q_lora_rank
+                else:
+                    is_shared_indexer = False
+                    fused_qkv_a_proj = None
+                    q_lora_rank = None
+                if layout.is_cycle0_slot(slot):
+                    DecodeDCPCycle0MLAAttention.bind(
+                        core,
+                        fused_qkv_a_proj=fused_qkv_a_proj,
+                        q_lora_rank=q_lora_rank,
+                        is_shared_indexer=is_shared_indexer,
+                    )
+                else:
+                    DecodeDCPStandardMLAAttention.bind(
+                        core,
+                        fused_qkv_a_proj=fused_qkv_a_proj,
+                        q_lora_rank=q_lora_rank,
+                        is_shared_indexer=is_shared_indexer,
+                    )
             return layer
 
         self.start_layer, self.end_layer, self.layers = make_layers(
@@ -287,7 +347,9 @@ class GlmLoopDecodeDCPModel(DeepseekV2Model):
                     prefix_gkv=cycle0_gkv.get(src_slot),
                 )
             else:
-                hidden_states, residual = layer(positions_1d, hidden_states, residual)
+                hidden_states, residual = _forward_decode_standard_layer(
+                    layer, positions_1d, hidden_states, residual
+                )
 
         if layout.coda_layers == 0 and state.cycle_input is not None:
             hidden_states, residual = self._enter_region(

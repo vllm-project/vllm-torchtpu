@@ -50,6 +50,8 @@ from vllm_torchtpu.models.glm_loop.experimental.adapter import (
 from vllm_torchtpu.models.glm_loop.experimental.adapter.decode_dcp_mla import (
     DecodeDCPCycle0MLAAttention,
     DecodeDCPCycle1MLAAttention,
+    DecodeDCPStandardMLAAttention,
+    _SplitFp8QkvAProj,
 )
 from vllm_torchtpu.models.glm_loop.experimental.adapter.mla_common import EphemeralGkv
 from vllm_torchtpu.models.glm_loop.experimental.parallel import (
@@ -158,6 +160,14 @@ def _make_decode_v2_builder(monkeypatch: pytest.MonkeyPatch):
         ssa_trace.append(("consume", wrapper.slot, prefix_gkv))
         return out
 
+    def fake_standard_wrapper(wrapper, positions, hidden_states):
+        out = wrapper(positions, hidden_states)
+        ssa_trace.append(("standard", wrapper.slot, None))
+        return out
+
+    monkeypatch.setattr(
+        decode_mod, "forward_decode_standard_mla_wrapper", fake_standard_wrapper
+    )
     monkeypatch.setattr(
         decode_mod, "forward_decode_cycle0_mla_wrapper", fake_cycle0_wrapper
     )
@@ -289,7 +299,11 @@ def test_decode_dcp_ssa_ephemeral_gkv_and_zero_dict_mutations(
     generic_lm = build(profile="baseline", max_tokens=tokens)
     assert isinstance(decode_lm.model, decode_mod.GlmLoopDecodeDCPModel)
 
-    # Verify Cycle-0 and Cycle-1 layers bound cleanly to Decode V2 adapters.
+    # Verify Prelude/Coda, Cycle-0, and Cycle-1 slots bind to Decode V2 adapters.
+    for slot in (*range(0, 4), 16, 17):
+        core_std = decode_mod._mla_core_of(decode_lm.model.layers[slot])
+        assert isinstance(core_std, DecodeDCPStandardMLAAttention)
+        assert not isinstance(core_std, DecodeDCPCycle0MLAAttention)
     for slot in range(4, 10):
         core0 = decode_mod._mla_core_of(decode_lm.model.layers[slot])
         assert isinstance(core0, DecodeDCPCycle0MLAAttention)
@@ -1075,3 +1089,874 @@ def test_legacy_vllm_glm_loop_deleted_and_shared_files_clean() -> None:
         additional_config={},
     )
     assert resolve_glm_loop_backbone_cls(decode_cfg) is decode_mod.GlmLoopDecodeDCPModel
+
+
+def test_split_fp8_qkv_a_proj_build_frees_fused_and_preserves_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_SplitFp8QkvAProj slices canonical per-channel FP8 fused_qkv_a_proj into
+    w_q_a / w_kv_a, frees the original fused buffers (zero duplicate HBM), and
+    _prepare_decode_qkv_and_topk emits kv_a_proj + k_pe RoPE before q_a_proj
+    + q_pe RoPE with a single shared activation quantization call."""
+    from vllm_torchtpu.layers.adapter.custom_ops import fp8_linear_op
+    from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
+    from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
+
+    q_lora, kv_dim, k_dim = 16, 12, 8
+    fake_qm = VllmFp8LinearMethodTPU.__new__(VllmFp8LinearMethodTPU)
+    fake_qm.validate_prequantized_config = lambda _layer: None
+
+    w_fused = torch.randn(k_dim, q_lora + kv_dim, dtype=torch.float32).to(
+        torch.float8_e4m3fn
+    )
+    s_fused = torch.arange(1, q_lora + kv_dim + 1, dtype=torch.float32)
+    w_q_ref = w_fused[:, :q_lora].clone()
+    w_kv_ref = w_fused[:, q_lora:].clone()
+    s_q_ref = s_fused[:q_lora].clone()
+    s_kv_ref = s_fused[q_lora:].clone()
+
+    fused_linear = nn.Module()
+    fused_linear.quant_method = fake_qm
+    fused_linear.weight = nn.Parameter(w_fused, requires_grad=False)
+    fused_linear.weight_scale = nn.Parameter(s_fused, requires_grad=False)
+
+    # Unflipped weight is safely declined without touching tensors.
+    assert (
+        _SplitFp8QkvAProj.try_build_from_fused(fused_linear, q_lora, require_tpu=False)
+        is None
+    )
+    assert fused_linear.weight.numel() == k_dim * (q_lora + kv_dim)
+
+    setattr(fused_linear, WEIGHT_FLIPPED_ATTR, True)
+    monkeypatch.setattr(fp8_linear_op, "register_fp8_linear_ops", lambda: None)
+    split_mod = _SplitFp8QkvAProj.try_build_from_fused(
+        fused_linear, q_lora, require_tpu=False
+    )
+    assert split_mod is not None
+    assert torch.equal(split_mod.w_q_a.view(torch.uint8), w_q_ref.view(torch.uint8))
+    assert torch.equal(split_mod.w_kv_a.view(torch.uint8), w_kv_ref.view(torch.uint8))
+    torch.testing.assert_close(split_mod.s_q_a, s_q_ref)
+    torch.testing.assert_close(split_mod.s_kv_a, s_kv_ref)
+    # Original fused weight & scale buffers are freed (0 duplicate HBM).
+    assert fused_linear.weight.numel() == 0
+    assert fused_linear.weight_scale.numel() == 0
+
+    # Verify execution order inside _prepare_decode_qkv_and_topk:
+    # quantize -> project_kv -> kv_norm -> k_pe RoPE -> project_q -> q_b -> q_pe RoPE.
+    events: list[str] = []
+
+    def fake_quant(x: torch.Tensor):
+        events.append("quantize")
+        return x.to(torch.uint8), torch.ones((x.shape[0], 1), dtype=torch.float32)
+
+    def fake_matmul(x_q, _x_s, w, _s):
+        tag = "kv_a" if w is split_mod.w_kv_a else "q_a"
+        events.append(tag)
+        return torch.ones((x_q.shape[0], w.shape[1]), dtype=torch.bfloat16)
+
+    monkeypatch.setattr(fp8_linear_op, "quantize_fp8_activations", fake_quant)
+    monkeypatch.setattr(fp8_linear_op, "prequantized_fp8_matmul", fake_matmul)
+
+    tokens, h_loc, qk_nope, qk_rope, kv_lora = 4, 2, 4, 4, 8
+    topk_buf = torch.zeros((tokens, 8), dtype=torch.int32)
+
+    class _FakeSharedWrapper:
+        num_heads = h_loc
+        dcp_group_size = 1
+        qk_nope_head_dim = qk_nope
+        qk_rope_head_dim = qk_rope
+        kv_lora_rank = kv_lora
+        qk_head_dim = qk_nope + qk_rope
+        v_head_dim = 4
+        is_sparse = True
+        indexer = None
+        skip_topk = True
+        dcp_q_replicate = False
+        topk_indices_buffer = topk_buf
+        indexer_rope_emb = None
+        g_proj = None
+
+        @staticmethod
+        def _split_kv_lora(kv):
+            events.append("kv_norm")
+            return kv[:, :kv_lora], kv[:, kv_lora:]
+
+        @staticmethod
+        def q_a_layernorm(qc):
+            events.append("q_norm")
+            return qc
+
+        @staticmethod
+        def q_b_proj(qc):
+            events.append("q_b")
+            return (
+                torch.ones(
+                    (qc.shape[0], h_loc * (qk_nope + qk_rope)), dtype=torch.bfloat16
+                ),
+                None,
+            )
+
+        @staticmethod
+        def rotary_emb(_pos, q, k=None):
+            assert k is not None
+            events.append("k_rope" if q.shape[1] == 1 else "q_rope")
+            return q, k
+
+    def fake_rotator(_rope, _pos, _ref):
+        events.append("rope_cos_sin")
+
+        def _apply(x: torch.Tensor) -> torch.Tensor:
+            events.append("k_rope" if x.shape[1] == 1 else "q_rope")
+            return x
+
+        return _apply
+
+    monkeypatch.setattr(decode_mla_mod, "_make_single_tensor_rotator", fake_rotator)
+
+    hs = torch.ones((tokens, k_dim), dtype=torch.bfloat16)
+    pos = torch.arange(tokens, dtype=torch.int32)
+    prep = decode_mla_mod._prepare_decode_qkv_and_topk(
+        _FakeSharedWrapper(), pos, hs, split_qkv_a=split_mod
+    )
+    assert events == [
+        "quantize",
+        "kv_a",
+        "kv_norm",
+        "rope_cos_sin",
+        "k_rope",
+        "q_a",
+        "q_norm",
+        "q_b",
+        "q_rope",
+    ]
+    assert prep.num_tokens == tokens
+    assert prep.output_gate is None
+
+    # When hoist_kv=False (Cycle-1 Dual-Bank twin), rotary_emb runs once jointly.
+    events.clear()
+    prep_c1 = decode_mla_mod._prepare_decode_qkv_and_topk(
+        _FakeSharedWrapper(), pos, hs, split_qkv_a=split_mod, hoist_kv=False
+    )
+    assert events == [
+        "quantize",
+        "kv_a",
+        "kv_norm",
+        "q_a",
+        "q_norm",
+        "q_b",
+        "q_rope",
+    ]
+    assert prep_c1.num_tokens == tokens
+
+
+def test_decode_dcp2_bucket_matcher_covers_t32_and_t48(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_matches_decode_dcp2_bucket admits T=32 (256K C64) and T=48 (90K C128)
+    while excluding T=16, T=64, and T=1024."""
+    import jax.numpy as jnp
+
+    from vllm_torchtpu.kernels.mla.sparse import native_sc_gather
+    from vllm_torchtpu.models.glm_loop.experimental.ops import (
+        dual_bank_decode as db_ops,
+    )
+
+    monkeypatch.setattr(
+        native_sc_gather, "supports_quarter_batches", lambda n: (4 * n) % 32 == 0
+    )
+    for t, want in ((16, False), (32, True), (48, True), (64, False), (1024, False)):
+        qn = jnp.zeros((t, 64, 512), dtype=jnp.bfloat16)
+        qp = jnp.zeros((t, 64, 64), dtype=jnp.bfloat16)
+        tk = jnp.zeros((t, 2048), dtype=jnp.int32)
+        assert db_ops._matches_decode_dcp2_bucket(qn, qp, tk) is want
+
+    # Hardware guard: non-gen7 hardware rejecting quarter batches must disable tuning.
+    monkeypatch.setattr(native_sc_gather, "supports_quarter_batches", lambda _n: False)
+    for t in (32, 48):
+        qn = jnp.zeros((t, 64, 512), dtype=jnp.bfloat16)
+        qp = jnp.zeros((t, 64, 64), dtype=jnp.bfloat16)
+        tk = jnp.zeros((t, 2048), dtype=jnp.int32)
+        assert db_ops._matches_decode_dcp2_bucket(qn, qp, tk) is False
+
+
+def test_split_fp8_qkv_a_proj_skips_online_fp8_and_logs_rejection_warning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """online_fp8 layers must keep fused_qkv_a_proj intact for startup
+    validation, and declined shared-indexer layers log a warning_once."""
+    from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
+    from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
+
+    q_lora, kv_dim, k_dim = 16, 12, 32
+    quant_method = VllmFp8LinearMethodTPU.__new__(VllmFp8LinearMethodTPU)
+    quant_method.online_fp8 = True
+    quant_method.validate_prequantized_config = lambda _layer: None  # type: ignore[method-assign]
+
+    w_raw = torch.ones((k_dim, q_lora + kv_dim), dtype=torch.float8_e4m3fn)
+    s_raw = torch.ones((q_lora + kv_dim,), dtype=torch.float32)
+    fused_linear = SimpleNamespace(
+        quant_method=quant_method,
+        weight=nn.Parameter(w_raw.clone(), requires_grad=False),
+        weight_scale=nn.Parameter(s_raw.clone(), requires_grad=False),
+    )
+    setattr(fused_linear, WEIGHT_FLIPPED_ATTR, True)
+
+    core = VllmTPUMLAAttention.__new__(VllmTPUMLAAttention)
+    nn.Module.__init__(core)
+    core.layer_name = "model.layers.3.self_attn.attn"
+    DecodeDCPStandardMLAAttention.bind(
+        core,
+        fused_qkv_a_proj=fused_linear,
+        q_lora_rank=q_lora,
+        is_shared_indexer=True,
+    )
+    warn_mock = MagicMock()
+    monkeypatch.setattr(decode_mla_mod.logger, "warning_once", warn_mock)
+
+    core._init_split_qkv_a_proj()
+    assert core._split_qkv_a_proj is None
+    # Fused weight & scale must remain untouched so validate_online_fp8 succeeds.
+    assert fused_linear.weight.shape == (k_dim, q_lora + kv_dim)
+    assert fused_linear.weight_scale.shape == (q_lora + kv_dim,)
+    warn_mock.assert_called_once()
+    assert "online_fp8" in str(warn_mock.call_args.args)
+
+
+def test_split_qkv_a_cycle0_and_bound_cycle1_wrappers_never_call_fused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Once Cycle 0 splits and frees fused_qkv_a_proj, Cycle 0 (standard and
+    export) and its bound Cycle 1 twin (prefix_gkv=None and non-None) all run
+    project_kv/project_q and never touch _project_qkv_a."""
+    from vllm_torchtpu.layers.adapter.custom_ops import fp8_linear_op
+    from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
+    from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
+    from vllm_torchtpu.models.glm_loop.experimental.adapter.decode_dcp_mla import (
+        _SplitFp8QkvAProj,
+    )
+
+    tokens, k_dim, q_lora, kv_lora, qk_rope, qk_nope, h_loc, v_dim = (
+        4,
+        32,
+        16,
+        8,
+        4,
+        4,
+        2,
+        4,
+    )
+    kv_dim = kv_lora + qk_rope
+    quant_method = VllmFp8LinearMethodTPU.__new__(VllmFp8LinearMethodTPU)
+    quant_method.online_fp8 = False
+    quant_method.validate_prequantized_config = lambda _layer: None  # type: ignore[method-assign]
+    fused_linear = SimpleNamespace(
+        quant_method=quant_method,
+        weight=nn.Parameter(
+            torch.ones((k_dim, q_lora + kv_dim), dtype=torch.float8_e4m3fn),
+            requires_grad=False,
+        ),
+        weight_scale=nn.Parameter(
+            torch.ones((q_lora + kv_dim,), dtype=torch.float32), requires_grad=False
+        ),
+    )
+    setattr(fused_linear, WEIGHT_FLIPPED_ATTR, True)
+    monkeypatch.setattr(fp8_linear_op, "register_fp8_linear_ops", lambda: None)
+
+    split_mod = _SplitFp8QkvAProj.try_build_from_fused(
+        fused_linear, q_lora, require_tpu=False
+    )
+    assert split_mod is not None
+    assert fused_linear.weight.numel() == 0
+
+    calls: list[str] = []
+    monkeypatch.setattr(
+        fp8_linear_op,
+        "quantize_fp8_activations",
+        lambda x: (x.to(torch.uint8), torch.ones((x.shape[0], 1), dtype=torch.float32)),
+    )
+    monkeypatch.setattr(
+        fp8_linear_op,
+        "prequantized_fp8_matmul",
+        lambda x_q, _s, w, _ws: (
+            calls.append("kv" if w is split_mod.w_kv_a else "q")
+            or torch.ones((x_q.shape[0], w.shape[1]), dtype=torch.bfloat16)
+        ),
+    )
+
+    core0 = VllmTPUMLAAttention.__new__(VllmTPUMLAAttention)
+    nn.Module.__init__(core0)
+    core0.layer_name = "model.layers.5.self_attn.attn"
+    DecodeDCPCycle0MLAAttention.bind(core0)
+    core0._split_qkv_a_proj = split_mod
+    core0.forward = lambda *_a, **_kw: torch.ones(
+        (tokens, h_loc * v_dim), dtype=torch.bfloat16
+    )
+    core0.forward_export_gkv = lambda *_a, **_kw: (
+        torch.ones((tokens, h_loc * v_dim), dtype=torch.bfloat16),
+        gkv,
+    )
+
+    core1 = VllmTPUMLAAttention.__new__(VllmTPUMLAAttention)
+    nn.Module.__init__(core1)
+    core1.layer_name = "model.layers.11.self_attn.attn"
+    DecodeDCPCycle1MLAAttention.bind(
+        core1,
+        source_mla=core0,
+        window_size=128,
+        swa_kv_cache=True,
+        dcp_sharded=False,
+    )
+    core1.forward = lambda *_a, **_kw: torch.ones(
+        (tokens, h_loc * v_dim), dtype=torch.bfloat16
+    )
+
+    def _make_wrapper(core):
+        def _forbid_fused(_x):
+            raise AssertionError("_project_qkv_a must never run after split")
+
+        return SimpleNamespace(
+            mla_attn=core,
+            num_heads=h_loc,
+            dcp_group_size=1,
+            qk_nope_head_dim=qk_nope,
+            qk_rope_head_dim=qk_rope,
+            kv_lora_rank=kv_lora,
+            qk_head_dim=qk_nope + qk_rope,
+            v_head_dim=v_dim,
+            is_sparse=True,
+            indexer=None,
+            skip_topk=True,
+            dcp_q_replicate=False,
+            topk_indices_buffer=torch.zeros((tokens, 8), dtype=torch.int32),
+            indexer_rope_emb=None,
+            g_proj=None,
+            rotary_emb=lambda _p, q, k: (q, k),
+            _project_qkv_a=_forbid_fused,
+            _split_kv_lora=lambda kv: (kv[:, :kv_lora], kv[:, kv_lora:]),
+            q_a_layernorm=lambda qc: qc,
+            q_b_proj=lambda qc: (
+                torch.ones(
+                    (qc.shape[0], h_loc * (qk_nope + qk_rope)), dtype=torch.bfloat16
+                ),
+                None,
+            ),
+            o_proj=lambda x: (x, None),
+        )
+
+    hs = torch.ones((tokens, k_dim), dtype=torch.bfloat16)
+    pos = torch.arange(tokens, dtype=torch.int32)
+    gkv = EphemeralGkv(
+        nope=torch.zeros((tokens, 8, 128), dtype=torch.int32),
+        rope=torch.zeros((tokens, 2, 128), dtype=torch.int32),
+        kv_lens=torch.full((tokens,), 8, dtype=torch.int32),
+    )
+
+    decode_mla_mod.forward_decode_standard_mla_wrapper(_make_wrapper(core0), pos, hs)
+    assert calls == ["kv", "q"]
+
+    calls.clear()
+    _out_c0, got_gkv = decode_mla_mod.forward_decode_cycle0_mla_wrapper(
+        _make_wrapper(core0), pos, hs
+    )
+    assert got_gkv is gkv
+    assert calls == ["kv", "q"]
+
+    calls.clear()
+    decode_mla_mod.forward_decode_cycle1_mla_wrapper(
+        _make_wrapper(core1), pos, hs, prefix_gkv=None
+    )
+    assert calls == ["kv", "q"]
+
+    calls.clear()
+    decode_mla_mod.forward_decode_cycle1_mla_wrapper(
+        _make_wrapper(core1), pos, hs, prefix_gkv=gkv
+    )
+    assert calls == ["kv", "q"]
+
+
+@pytest.mark.parametrize("is_neox_style", [False, True])
+def test_single_tensor_rotator_matches_real_rope_modules_bit_exact(
+    is_neox_style: bool,
+) -> None:
+    """_make_single_tensor_rotator matches real TpuRotaryEmbedding (table and
+    in-graph spec) and VllmDeepseekScalingRotaryEmbedding bit-for-bit."""
+    from vllm.config import VllmConfig, set_current_vllm_config
+
+    from vllm_torchtpu import rope_in_graph
+    from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import (
+        VllmDeepseekScalingRotaryEmbedding,
+    )
+    from vllm_torchtpu.layers.adapter.rotary_embedding import TpuRotaryEmbedding
+
+    torch.manual_seed(7)
+    tokens, num_heads, head_size = 16, 8, 64
+    positions = torch.tensor([0, 1, 5, 17, 63, 128, 255, 511] * 2, dtype=torch.int64)
+    q_pe = torch.randn((tokens, num_heads, head_size), dtype=torch.bfloat16)
+    k_pe = torch.randn((tokens, 1, head_size), dtype=torch.bfloat16)
+
+    with set_current_vllm_config(VllmConfig()):
+        # 1. TpuRotaryEmbedding (table cache)
+        tpu_rope = TpuRotaryEmbedding(
+            head_size=head_size,
+            rotary_dim=head_size,
+            max_position_embeddings=1024,
+            base=10000.0,
+            is_neox_style=is_neox_style,
+            dtype=torch.bfloat16,
+        )
+        ref_q, ref_k = tpu_rope(positions, q_pe, k_pe)
+        rotator = decode_mla_mod._make_single_tensor_rotator(tpu_rope, positions, k_pe)
+        assert rotator is not None
+        assert ref_k is not None
+        assert torch.equal(rotator(q_pe), ref_q)
+        assert torch.equal(rotator(k_pe), ref_k)
+
+        # 2. TpuRotaryEmbedding (Tier-1 in-graph spec)
+        tpu_rope_ig = TpuRotaryEmbedding(
+            head_size=head_size,
+            rotary_dim=head_size,
+            max_position_embeddings=1024,
+            base=10000.0,
+            is_neox_style=is_neox_style,
+            dtype=torch.bfloat16,
+        )
+        spec = rope_in_graph.spec_from_module(tpu_rope_ig)
+        assert spec is not None
+        tpu_rope_ig._in_graph_spec = spec
+        ref_q_ig, ref_k_ig = tpu_rope_ig(positions, q_pe, k_pe)
+        rotator_ig = decode_mla_mod._make_single_tensor_rotator(
+            tpu_rope_ig, positions, k_pe
+        )
+        assert rotator_ig is not None
+        assert ref_k_ig is not None
+        assert torch.equal(rotator_ig(q_pe), ref_q_ig)
+        assert torch.equal(rotator_ig(k_pe), ref_k_ig)
+
+        # 3. VllmDeepseekScalingRotaryEmbedding
+        ds_rope = VllmDeepseekScalingRotaryEmbedding(
+            head_size=head_size,
+            rotary_dim=head_size,
+            max_position_embeddings=1024,
+            base=10000,
+            is_neox_style=is_neox_style,
+            scaling_factor=4.0,
+            dtype=torch.bfloat16,
+            beta_fast=32,
+            beta_slow=1,
+            mscale=1.0,
+            mscale_all_dim=0.0,
+        )
+        ref_q_ds, ref_k_ds = ds_rope.forward_native(positions, q_pe, k_pe)
+        rotator_ds = decode_mla_mod._make_single_tensor_rotator(
+            ds_rope, positions, k_pe
+        )
+        assert rotator_ds is not None
+        assert ref_k_ds is not None
+        assert torch.equal(rotator_ds(q_pe), ref_q_ds)
+        assert torch.equal(rotator_ds(k_pe), ref_k_ds)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("m", [4, 8, 16, 48, 128])
+def test_split_fp8_qkv_a_proj_matches_fused_on_tpu(m: int) -> None:
+    """On live TPU, _SplitFp8QkvAProj produces bit-exact outputs compared to
+    VllmFp8LinearMethodTPU.apply across decode buckets and fallback sizes."""
+    import jax
+
+    if jax.devices()[0].platform != "tpu":
+        pytest.skip("requires a TPU device")
+
+    from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+
+    from vllm_torchtpu.layers.adapter.custom_ops import fp8_linear_op
+    from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
+    from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
+    from vllm_torchtpu.models.glm_loop.experimental.adapter.decode_dcp_mla import (
+        _SplitFp8QkvAProj,
+    )
+
+    device = torch.device("tpu")
+    torch.manual_seed(11 + m)
+    k_dim, q_lora, kv_dim = 6144, 2048, 576
+    n_total = q_lora + kv_dim
+    x = (torch.randn((m, k_dim), dtype=torch.bfloat16) * 0.25).to(device)
+    w_tpu = (
+        (torch.randn((k_dim, n_total), dtype=torch.float32) * 0.1)
+        .to(torch.float8_e4m3fn)
+        .to(device)
+    )
+    s_tpu = (torch.rand((n_total,), dtype=torch.float32) * 0.5 + 0.5).to(device)
+
+    method = VllmFp8LinearMethodTPU(Fp8Config(is_checkpoint_fp8_serialized=True))
+    fused_layer = nn.Module()
+    fused_layer.prefix = "model.layers.3.self_attn.fused_qkv_a_proj"
+    fused_layer.quant_method = method
+    fused_layer.weight = nn.Parameter(w_tpu, requires_grad=False)
+    fused_layer.weight_scale = nn.Parameter(s_tpu, requires_grad=False)
+    fused_layer.bias = None
+    fused_layer.input_scale = None
+    setattr(fused_layer, WEIGHT_FLIPPED_ATTR, True)
+
+    fp8_linear_op.register_fp8_linear_ops()
+    w_cpu_bytes = w_tpu.cpu().view(torch.uint8)
+    ref_out = method.apply(fused_layer, x).cpu()
+    x_q, x_scale = fp8_linear_op.quantize_fp8_activations(x)
+    ref_preq = method.apply_prequantized(fused_layer, x_q, x_scale).cpu()
+
+    split_mod = _SplitFp8QkvAProj.try_build_from_fused(fused_layer, q_lora)
+    assert split_mod is not None
+    assert fused_layer.weight.numel() == 0
+    assert torch.equal(split_mod.w_q_a.cpu().view(torch.uint8), w_cpu_bytes[:, :q_lora])
+    assert torch.equal(
+        split_mod.w_kv_a.cpu().view(torch.uint8), w_cpu_bytes[:, q_lora:]
+    )
+
+    got_q = split_mod.project_q(x_q, x_scale)
+    got_kv = split_mod.project_kv(x_q, x_scale)
+    assert torch.equal(got_q.cpu(), ref_preq[:, :q_lora])
+    got_out = torch.cat([got_q, got_kv], dim=-1).cpu()
+    assert torch.equal(got_out, ref_preq)
+    assert torch.equal(got_out, ref_out)
+
+    # Verify _project_q_b_hbm_or_default (HBM-streaming Pallas DMA ring) matches
+    # VllmFp8LinearMethodTPU.apply bit-for-bit across decode buckets and fallback
+    # sizes, and lowers to tpu_custom_call iff tuned TPU7x and aligned M <= 128.
+    import jax.numpy as jnp
+
+    from vllm_torchtpu.models.glm_loop.experimental.ops.dual_bank_decode import (
+        _on_hbm_fp8_tuned_generation,
+        prequantized_fp8_matmul_hbm,
+    )
+
+    qb_n = 8192
+    w_qb_tpu = (
+        (torch.randn((q_lora, qb_n), dtype=torch.float32) * 0.1)
+        .to(torch.float8_e4m3fn)
+        .to(device)
+    )
+    s_qb_tpu = (torch.rand((qb_n,), dtype=torch.float32) * 0.5 + 0.5).to(device)
+    qb_layer = nn.Module()
+    qb_layer.prefix = "model.layers.3.self_attn.q_b_proj"
+    qb_layer.quant_method = method
+    qb_layer.weight = nn.Parameter(w_qb_tpu, requires_grad=False)
+    qb_layer.weight_scale = nn.Parameter(s_qb_tpu, requires_grad=False)
+    qb_layer.bias = None
+    qb_layer.input_scale = None
+    qb_layer.gather_output = False
+    qb_layer.forward = lambda inp: (method.apply(qb_layer, inp), None)
+    setattr(qb_layer, WEIGHT_FLIPPED_ATTR, True)
+
+    ref_qb = method.apply(qb_layer, got_q).cpu()
+    got_qb = decode_mla_mod._project_q_b_hbm_or_default(qb_layer, got_q).cpu()
+    assert torch.equal(got_qb, ref_qb)
+
+    w_j = jax.ShapeDtypeStruct((q_lora, qb_n), jnp.float8_e4m3fn)
+    ws_j = jax.ShapeDtypeStruct((qb_n,), jnp.float32)
+    ir_m = str(
+        jax.jit(prequantized_fp8_matmul_hbm)
+        .lower(
+            jax.ShapeDtypeStruct((m, q_lora), jnp.uint8),
+            jax.ShapeDtypeStruct((m, 1), jnp.float32),
+            w_j,
+            ws_j,
+        )
+        .compiler_ir()
+    )
+    expect_pallas = _on_hbm_fp8_tuned_generation() and m % 8 == 0
+    assert ("tpu_custom_call" in ir_m) == expect_pallas
+    if m == 48:
+        ir_1024 = str(
+            jax.jit(prequantized_fp8_matmul_hbm)
+            .lower(
+                jax.ShapeDtypeStruct((1024, q_lora), jnp.uint8),
+                jax.ShapeDtypeStruct((1024, 1), jnp.float32),
+                w_j,
+                ws_j,
+            )
+            .compiler_ir()
+        )
+        assert "tpu_custom_call" not in ir_1024
+
+
+@pytest.mark.multichip
+@pytest.mark.parametrize("num_tokens", [32, 48])
+def test_dcp2_standard_and_export_t32_t48_parity_on_tpu(num_tokens: int) -> None:
+    """DCP=2 sparse_mla_dcp_standard_unified (T in {32, 48}) and
+    sparse_mla_dcp_export_gathered_unified + sparse_mla_dcp_from_gathered_kv
+    (T=32) match untuned sparse_mla_attention_dcp_unified on live TPU."""
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+
+    if jax.devices()[0].platform != "tpu" or len(jax.local_devices()) < 2:
+        pytest.skip("requires at least 2 TPU devices")
+
+    from vllm_torchtpu.distributed.dcp import DCP_AXIS_NAME
+    from vllm_torchtpu.kernels.mla.kv_cache_utils import (
+        KVCacheLayout,
+        KVCacheType,
+        SparseMLAKVCacheSpec,
+    )
+    from vllm_torchtpu.layers.core import attention_interface
+    from vllm_torchtpu.models.glm_loop.experimental.ops import (
+        dual_bank_decode as db_ops,
+    )
+
+    dcp_size, interleave_size = 2, 4
+    topk, num_heads, lkv_dim, rope_dim = 2048, 64, 512, 64
+    page_size, num_pages = 1024, 8
+    sm_scale, k_scale = 0.08, 0.5
+    spec = SparseMLAKVCacheSpec.create(
+        KVCacheType.UNIFIED,
+        KVCacheLayout.SPARSECORE,
+        num_pages,
+        page_size,
+        lkv_dim + rope_dim,
+        4,
+        rope_dim=rope_dim,
+    )
+    mesh = jax.sharding.Mesh(np.array(jax.local_devices()[:dcp_size]), (DCP_AXIS_NAME,))
+    sharded = jax.sharding.NamedSharding(
+        mesh, jax.sharding.PartitionSpec(DCP_AXIS_NAME)
+    )
+    sharded_2d = jax.sharding.NamedSharding(
+        mesh, jax.sharding.PartitionSpec(DCP_AXIS_NAME, None)
+    )
+    rep = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+
+    rng = np.random.default_rng(20270102 + num_tokens)
+    raw_cache = rng.integers(
+        0, 100, size=(dcp_size * spec.shape[0], *spec.shape[1:]), dtype=np.uint32
+    )
+    kv_cache = jax.device_put(raw_cache, sharded)
+    ql_nope = jax.device_put(
+        jnp.asarray(
+            rng.standard_normal((num_tokens, num_heads, lkv_dim)).astype(np.float32),
+            dtype=jnp.bfloat16,
+        ),
+        rep,
+    )
+    q_pe = jax.device_put(
+        jnp.asarray(
+            rng.standard_normal((num_tokens, num_heads, rope_dim)).astype(np.float32),
+            dtype=jnp.bfloat16,
+        ),
+        rep,
+    )
+    kv_c = jax.device_put(
+        jnp.asarray(
+            rng.standard_normal((num_tokens, lkv_dim)).astype(np.float32) * 0.25,
+            dtype=jnp.float8_e4m3fn,
+        ),
+        rep,
+    )
+    k_pe = jax.device_put(
+        jnp.asarray(
+            rng.standard_normal((num_tokens, rope_dim)).astype(np.float32) * 0.25,
+            dtype=jnp.float8_e4m3fn,
+        ),
+        rep,
+    )
+    seq_lens = jax.device_put(jnp.array([4096], dtype=jnp.int32), rep)
+    block_tables = jax.device_put(jnp.arange(num_pages, dtype=jnp.int32), rep)
+    q_loc = jax.device_put(jnp.array([0, num_tokens], dtype=jnp.int32), rep)
+    r_dist = jax.device_put(jnp.array([0, 1, 1], dtype=jnp.int32), rep)
+
+    local_topk_np = np.full((dcp_size * num_tokens, topk), -1, dtype=np.int32)
+    for r in range(dcp_size):
+        for t in range(num_tokens):
+            row = r * num_tokens + t
+            if r == 1 and t == num_tokens - 1:
+                continue  # 0-owned-topk row -> -inf LSE
+            cnt = 960 + (t % 7) * 16
+            local_topk_np[row, :cnt] = rng.choice(2048, size=cnt, replace=False)
+    local_topk = jax.device_put(local_topk_np, sharded_2d)
+
+    ref_cache, ref_out, ref_lse = attention_interface.sparse_mla_attention_dcp_unified(
+        ql_nope,
+        q_pe,
+        kv_c,
+        k_pe,
+        kv_cache,
+        local_topk,
+        seq_lens,
+        block_tables,
+        q_loc,
+        r_dist,
+        mesh,
+        spec,
+        sm_scale=sm_scale,
+        k_scale=k_scale,
+        dcp_size=dcp_size,
+        interleave_size=interleave_size,
+        tune_glm52=False,
+    )
+    std_cache, std_out, std_lse = db_ops.sparse_mla_dcp_standard_unified(
+        ql_nope,
+        q_pe,
+        kv_c,
+        k_pe,
+        kv_cache,
+        local_topk,
+        seq_lens,
+        block_tables,
+        q_loc,
+        r_dist,
+        mesh,
+        spec,
+        sm_scale=sm_scale,
+        k_scale=k_scale,
+        dcp_size=dcp_size,
+        interleave_size=interleave_size,
+        tune_glm52=True,
+    )
+    np.testing.assert_array_equal(np.asarray(std_cache), np.asarray(ref_cache))
+    owned = np.isfinite(np.asarray(ref_lse))
+    np.testing.assert_allclose(
+        np.asarray(std_out, dtype=np.float32)[owned],
+        np.asarray(ref_out, dtype=np.float32)[owned],
+        atol=2e-2,
+        rtol=2e-2,
+    )
+    np.testing.assert_allclose(
+        np.asarray(std_lse)[owned], np.asarray(ref_lse)[owned], atol=2e-2, rtol=2e-2
+    )
+    assert np.all(np.isneginf(np.asarray(std_lse)[~owned]))
+
+    # Also verify Cycle-0 export + Cycle-1 gathered-KV consumer parity at T=32.
+    if num_tokens == 32:
+        exp_cache, exp_out, exp_lse, g_nope, g_rope, g_lens = (
+            db_ops.sparse_mla_dcp_export_gathered_unified(
+                ql_nope,
+                q_pe,
+                kv_c,
+                k_pe,
+                kv_cache,
+                local_topk,
+                seq_lens,
+                block_tables,
+                q_loc,
+                r_dist,
+                mesh,
+                spec,
+                sm_scale=sm_scale,
+                k_scale=k_scale,
+                dcp_size=dcp_size,
+                interleave_size=interleave_size,
+                tune_glm52=True,
+            )
+        )
+        np.testing.assert_array_equal(np.asarray(exp_cache), np.asarray(ref_cache))
+        np.testing.assert_allclose(
+            np.asarray(exp_out, dtype=np.float32)[owned],
+            np.asarray(ref_out, dtype=np.float32)[owned],
+            atol=2e-2,
+            rtol=2e-2,
+        )
+        np.testing.assert_allclose(
+            np.asarray(exp_lse)[owned], np.asarray(ref_lse)[owned], atol=2e-2, rtol=2e-2
+        )
+        assert np.all(np.isneginf(np.asarray(exp_lse)[~owned]))
+        c1_out, c1_lse = db_ops.sparse_mla_dcp_from_gathered_kv(
+            ql_nope,
+            q_pe,
+            g_nope,
+            g_rope,
+            g_lens,
+            q_loc,
+            r_dist,
+            mesh,
+            sm_scale=sm_scale,
+            k_scale=k_scale,
+            dcp_size=dcp_size,
+            interleave_size=interleave_size,
+            tune_glm52=True,
+        )
+        np.testing.assert_allclose(
+            np.asarray(c1_out, dtype=np.float32)[owned],
+            np.asarray(ref_out, dtype=np.float32)[owned],
+            atol=2e-2,
+            rtol=2e-2,
+        )
+        np.testing.assert_allclose(
+            np.asarray(c1_lse)[owned], np.asarray(ref_lse)[owned], atol=2e-2, rtol=2e-2
+        )
+        assert np.all(np.isneginf(np.asarray(c1_lse)[~owned]))
+
+
+def test_decode_standard_mla_dcp2_dispatch_and_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DecodeDCPStandardMLAAttention routes DCP>1 unified caches through
+    _decode_dcp_attn_op and falls back to super().forward on DCP=1."""
+    tokens, h_loc, qk_nope, qk_rope, kv_lora, v_dim = 32, 8, 128, 64, 512, 128
+    dcp_size = 2
+    impl = SimpleNamespace(
+        dcp_size=dcp_size,
+        dcp_interleave_size=4,
+        pcp_kv_gather=False,
+        _quantized_kv_latents=lambda _layer, kc, kr: (kc, kr),
+    )
+
+    mla = VllmTPUMLAAttention.__new__(VllmTPUMLAAttention)
+    nn.Module.__init__(mla)
+    mla.layer_name = "model.layers.3.self_attn.attn"
+    mla.num_heads = h_loc
+    mla.kv_lora_rank = kv_lora
+    mla.qk_rope_head_dim = qk_rope
+    mla.v_head_dim = v_dim
+    mla.impl = impl
+    mla.W_UK_T = torch.randn(h_loc, qk_nope, kv_lora) * 0.02
+    mla.W_UV = torch.randn(h_loc, kv_lora, v_dim) * 0.02
+    DecodeDCPStandardMLAAttention.bind(mla)
+
+    unified_cache = (torch.zeros((2, 288, 128), dtype=torch.int32),)
+    meta = SimpleNamespace(
+        seq_lens=torch.zeros((8,), dtype=torch.int32),
+        block_tables=torch.zeros((8,), dtype=torch.int32),
+        query_start_loc=torch.tensor([0, tokens], dtype=torch.int32),
+        request_distribution=torch.tensor([0, 1, 1], dtype=torch.int32),
+    )
+    monkeypatch.setattr(
+        decode_mla_mod,
+        "get_attention_context",
+        lambda _name: (meta, None, unified_cache, None),
+    )
+    attn_mock = MagicMock(
+        return_value=(
+            torch.randn(tokens, h_loc * dcp_size, kv_lora),
+            torch.zeros((tokens, h_loc * dcp_size), dtype=torch.float32),
+        )
+    )
+    mla._decode_dcp_attn_op = attn_mock
+    monkeypatch.setattr(
+        decode_mla_mod,
+        "gather_dcp_queries",
+        lambda qn, qp, *_a, **_kw: (
+            qn.repeat(1, dcp_size, 1),
+            qp.repeat(1, dcp_size, 1),
+        ),
+    )
+    monkeypatch.setattr(
+        decode_mla_mod,
+        "merge_dcp_decode_outputs",
+        lambda *_a, **_kw: torch.randn(tokens, h_loc, kv_lora),
+    )
+    fallback_mock = MagicMock(return_value=torch.zeros((tokens, h_loc * v_dim)))
+    monkeypatch.setattr(VllmTPUMLAAttention, "forward", fallback_mock)
+
+    q_nope = torch.randn(tokens, h_loc, qk_nope)
+    q_pe = torch.randn(tokens, h_loc, qk_rope)
+    kv_c = torch.randn(tokens, kv_lora)
+    k_pe = torch.randn(tokens, qk_rope)
+    topk = torch.zeros((tokens, 2048), dtype=torch.int32)
+
+    out = mla((q_nope, q_pe), kv_c, k_pe, topk_indices=topk)
+    assert out.shape == (tokens, h_loc * v_dim)
+    attn_mock.assert_called_once()
+    fallback_mock.assert_not_called()
+
+    # DCP=1 falls back to super().forward.
+    impl.dcp_size = 1
+    mla((q_nope, q_pe), kv_c, k_pe, topk_indices=topk)
+    fallback_mock.assert_called_once()
