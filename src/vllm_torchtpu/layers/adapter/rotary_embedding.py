@@ -150,39 +150,6 @@ def _maybe_compact_neox_rope_cache(self: RotaryEmbedding) -> None:
     )
 
 
-def _apply_compact_neox_rope_fp32(
-    x_3d: torch.Tensor,
-    rotary_dim: int,
-    cos_f32: torch.Tensor,
-    sin_f32: torch.Tensor,
-) -> torch.Tensor:
-    """Rotate active leading pairs of each NeoX rotary half-block in FP32.
-
-    Args:
-        x_3d: Input of shape ``[num_tokens, num_heads, head_size]`` with
-            ``rotary_dim <= head_size``.
-        rotary_dim: Width of the NeoX rotary prefix within ``head_size``.
-        cos_f32: FP32 cosines of shape ``[num_tokens, 1, rot_angles]``.
-        sin_f32: FP32 sines of shape ``[num_tokens, 1, rot_angles]``.
-
-    Returns:
-        Tensor matching ``x_3d`` shape and dtype with ``[..., :rot_angles]``
-        and ``[..., half : half + rot_angles]`` (``half = rotary_dim // 2``)
-        rotated in FP32 and ``[..., rot_angles:half]`` /
-        ``[..., half + rot_angles:]`` passed through unchanged.
-    """
-    orig_dtype = x_3d.dtype
-    half = rotary_dim // 2
-    rot_angles = cos_f32.shape[-1]
-    x1_rot = x_3d[..., :rot_angles].to(torch.float32)
-    x1_pass = x_3d[..., rot_angles:half]
-    x2_rot = x_3d[..., half : half + rot_angles].to(torch.float32)
-    x2_pass = x_3d[..., half + rot_angles :]
-    o1_rot = (x1_rot * cos_f32 - x2_rot * sin_f32).to(orig_dtype)
-    o2_rot = (x2_rot * cos_f32 + x1_rot * sin_f32).to(orig_dtype)
-    return torch.cat((o1_rot, x1_pass, o2_rot, x2_pass), dim=-1)
-
-
 def _rotary_forward_fp32(
     self: RotaryEmbedding,
     positions: torch.Tensor,
@@ -200,26 +167,6 @@ def _rotary_forward_fp32(
     num_tokens = positions.shape[0]
     cos_sin = cos_sin_cache.index_select(0, positions)
     cos, sin = cos_sin.chunk(2, dim=-1)
-
-    # `_maybe_compact_neox_rope_cache` narrows `cos_sin_cache` below `rotary_dim`
-    # when trailing NeoX angle pairs are exact `(cos=1, sin=0)`.
-    if self.is_neox_style and cos.shape[-1] < self.rotary_dim // 2:
-        cos_f32 = cos.unsqueeze(1).to(torch.float32)
-        sin_f32 = sin.unsqueeze(1).to(torch.float32)
-        query = _apply_compact_neox_rope_fp32(
-            query.view(num_tokens, -1, self.head_size),
-            self.rotary_dim,
-            cos_f32,
-            sin_f32,
-        ).reshape(query.shape)
-        if key is not None:
-            key = _apply_compact_neox_rope_fp32(
-                key.view(num_tokens, -1, self.head_size),
-                self.rotary_dim,
-                cos_f32,
-                sin_f32,
-            ).reshape(key.shape)
-        return query, key
 
     query = rope_in_graph.rotate_fp32(
         query,

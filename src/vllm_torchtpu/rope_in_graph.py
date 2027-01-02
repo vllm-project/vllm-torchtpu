@@ -72,6 +72,17 @@ class RopeInGraphSpec:
     is_mrope: bool = False
     dim_modalities: tuple[int, ...] | None = None
 
+    @property
+    def active_angles(self) -> int | None:
+        """Leading non-zero `inv_freq` pairs when trailing pairs are identity."""
+        if (
+            self.dim_modalities is not None
+            or len(self.segments) != 1
+            or self.segments[0].mscale != 1.0
+        ):
+            return None
+        return active_rope_angles(self.segments[0].inv_freq)
+
 
 @dataclasses.dataclass(frozen=True)
 class RopeClassEntry:
@@ -195,6 +206,20 @@ def compute_mrope_dim_modalities(module: nn.Module) -> tuple[int, ...] | None:
     if interleaved and len(mrope_section) < 2:
         return None
     return _section_to_modalities(mrope_section, half, interleaved=interleaved)
+
+
+def active_rope_angles(inv_freq: tuple[float, ...]) -> int | None:
+    """Leading angle pairs with non-zero frequency, or None when all rotate.
+
+    Exact trailing zero `inv_freq` entries produce `(cos=1, sin=0)` at every
+    position, so rotating those pairs is a no-op in fp32 when `mscale == 1.0`.
+    """
+    rot = len(inv_freq)
+    while rot > 0 and inv_freq[rot - 1] == 0.0:
+        rot -= 1
+    if rot == 0 or rot == len(inv_freq):
+        return None
+    return rot
 
 
 def _one_segment_spec(
@@ -513,6 +538,7 @@ def eval_spec_cos_sin(
     target_dtype: torch.dtype,
     *,
     half: Literal["cos", "sin"] | None = None,
+    active_angles: int | None = None,
 ) -> torch.Tensor:
     """Evaluates `[cos | sin]` (or one `half`) rows for 1-D or 2-D positions."""
     dev = pos_for_freq.device
@@ -520,7 +546,10 @@ def eval_spec_cos_sin(
     out: torch.Tensor | None = None
     for seg in spec.segments:
         rel = pos_2d - seg.start if seg.start else pos_2d
-        inv = _build_device_vector_f32(seg.inv_freq, dev)
+        inv_vals = (
+            seg.inv_freq[:active_angles] if active_angles is not None else seg.inv_freq
+        )
+        inv = _build_device_vector_f32(inv_vals, dev)
         freqs = rel.to(torch.float32) * inv
         seg_rows = _trig_rows(freqs, half)
         if seg.mscale != 1.0:
@@ -555,15 +584,35 @@ def rotate_fp32(
 ) -> torch.Tensor:
     """Rotates `x[..., :rotary_dim]` in FP32 and preserves trailing channels.
 
-    FP32 like vLLM's CUDA kernel; `cos`/`sin` arrive already rounded to the
-    cache dtype.
+    `cos`/`sin` arrive already rounded to the cache dtype; callers may pass
+    narrower `cos`/`sin` only when the dropped trailing pairs are exact identity.
     """
     shape = x.shape
     x = x.view(num_tokens, -1, head_size)
-    x_rot = ApplyRotaryEmb.forward_static(
-        x[..., :rotary_dim], cos, sin, is_neox_style, enable_fp32_compute=True
+    active = cos.shape[-1]
+    half = rotary_dim // 2
+    if not is_neox_style or active == half:
+        # GPT-J pairs are interleaved, so active channels are a contiguous prefix.
+        width = rotary_dim if is_neox_style else 2 * active
+        x_rot = x if width == head_size else x[..., :width]
+        out = ApplyRotaryEmb.forward_static(
+            x_rot, cos, sin, is_neox_style, enable_fp32_compute=True
+        )
+        if width < head_size:
+            out = torch.cat((out, x[..., width:]), dim=-1)
+        return out.reshape(shape)
+
+    c = cos.unsqueeze(-2).float()
+    s = sin.unsqueeze(-2).float()
+    x1 = x[..., :active].float()
+    x2 = x[..., half : half + active].float()
+    o1 = (x1 * c - x2 * s).to(x.dtype)
+    o2 = (x2 * c + x1 * s).to(x.dtype)
+    out = torch.cat(
+        (o1, x[..., active:half], o2, x[..., half + active :]),
+        dim=-1,
     )
-    return torch.cat((x_rot, x[..., rotary_dim:]), dim=-1).reshape(shape)
+    return out.reshape(shape)
 
 
 def _prepare_in_graph_positions(
@@ -609,7 +658,9 @@ def in_graph_spec_forward(
     )
 
     target_dtype = query.dtype if spec.match_query_dtype else spec.cache_dtype
-    cos_sin = eval_spec_cos_sin(spec, pos_for_freq, target_dtype)
+    cos_sin = eval_spec_cos_sin(
+        spec, pos_for_freq, target_dtype, active_angles=spec.active_angles
+    )
     cos, sin = cos_sin.chunk(2, dim=-1)
     query = rotate_fp32(
         query,

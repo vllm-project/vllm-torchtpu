@@ -564,3 +564,66 @@ def test_eager_get_cos_sin_matches_cpu_table_and_compiled_on_tpu(
     ref_cos_33, ref_sin_33 = ref.get_cos_sin(33)
     torch.testing.assert_close(compiled_cos.cpu(), ref_cos_33, rtol=1e-2, atol=1e-2)
     torch.testing.assert_close(compiled_sin.cpu(), ref_sin_33, rtol=1e-2, atol=1e-2)
+
+
+def test_proportional_compact_matches_full_width_on_tpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Compact proportional RoPE forward is `torch.equal` to full-width on TPU."""
+    import torch_tpu  # noqa: F401
+
+    num_tokens = 256
+    head_size = 256
+    max_pos = 262144
+    num_q_heads = 32
+    num_kv_heads = 8
+
+    monkeypatch.setattr(rope_lib, "_ROPE_DICT", {})
+    config = VllmConfig(
+        device_config=DeviceConfig(device="cpu"),
+        additional_config={rope_in_graph_flag.KEY: True},
+    )
+    dev = torch.device("tpu")
+
+    with set_current_vllm_config(config), dev:
+        rope = rope_lib.get_rope(
+            head_size,
+            max_position=max_pos,
+            is_neox_style=True,
+            rope_parameters={
+                "rope_type": "proportional",
+                "rope_theta": 1000000.0,
+                "partial_rotary_factor": 0.25,
+            },
+            dtype=torch.bfloat16,
+        )
+
+    spec = getattr(rope, "_in_graph_spec", None)
+    assert isinstance(spec, rope_in_graph.RopeInGraphSpec)
+    assert spec.active_angles == 32
+
+    gen = torch.Generator().manual_seed(num_tokens)
+    pos = torch.randint(0, max_pos, (num_tokens,), dtype=torch.int32, generator=gen).to(
+        dev
+    )
+    q = torch.randn(
+        num_tokens, num_q_heads * head_size, dtype=torch.bfloat16, generator=gen
+    ).to(dev)
+    k = torch.randn(
+        num_tokens, num_kv_heads * head_size, dtype=torch.bfloat16, generator=gen
+    ).to(dev)
+
+    torch._dynamo.reset()
+    cq, ck = torch.compile(rope, backend="tpu", fullgraph=True, dynamic=False)(
+        pos, q, k
+    )
+
+    monkeypatch.setattr(rope_in_graph, "active_rope_angles", lambda _: None)
+    assert spec.active_angles is None
+    torch._dynamo.reset()
+    fq, fk = torch.compile(rope, backend="tpu", fullgraph=True, dynamic=False)(
+        pos, q, k
+    )
+    assert ck is not None and fk is not None
+    assert torch.equal(cq.cpu(), fq.cpu())
+    assert torch.equal(ck.cpu(), fk.cpu())

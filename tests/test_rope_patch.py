@@ -166,17 +166,19 @@ class _SyntheticProportionalRotaryEmbedding(_SyntheticRotaryEmbedding):
     def __init__(
         self,
         head_size: int = _HEAD_SIZE,
-        rope_angles: int = _HEAD_SIZE // 4,
+        rotary_dim: int | None = None,
+        rope_angles: int | None = None,
         max_position: int = 512,
         base: float = 1000000.0,
         is_neox_style: bool = True,
         dtype: torch.dtype = torch.float32,
     ) -> None:
-        self.rope_angles = rope_angles
-        self.nope_angles = (head_size // 2) - rope_angles
+        rdim = head_size if rotary_dim is None else rotary_dim
+        self.rope_angles = rdim // 4 if rope_angles is None else rope_angles
+        self.nope_angles = (rdim // 2) - self.rope_angles
         super().__init__(
             head_size=head_size,
-            rotary_dim=head_size,
+            rotary_dim=rdim,
             max_position=max_position,
             base=base,
             is_neox_style=is_neox_style,
@@ -655,7 +657,20 @@ def test_tpu_oot_custom_inv_freq_ropes_match_and_support_get_cos_sin(
     )
     _assert_cache_buffers_gone(tier2_rope)
 
+    is_proportional = rope_params.get("rope_type") == "proportional"
+    if is_proportional:
+        cache = tier1_rope.cos_sin_cache
+        assert isinstance(cache, rope_in_graph.InGraphCosSinCache)
+        assert cache.shape == (1024, tier1_rope.head_size)
+        assert cache[positions].shape == (positions.numel(), tier1_rope.head_size)
+
     for candidate in (tier1_rope, tier2_rope):
+        spec = candidate._in_graph_spec
+        assert isinstance(spec, rope_in_graph.RopeInGraphSpec)
+        if is_proportional:
+            assert spec.active_angles == 16
+        else:
+            assert spec.active_angles is None
         for method in (
             candidate,
             candidate.forward_native,
@@ -1564,3 +1579,116 @@ def test_in_graph_spec_get_cos_sin_device_routing_and_compile(
     )()
     assert torch.equal(c_cos, ref_cos)
     assert torch.equal(c_sin, ref_sin)
+
+
+def test_active_rope_angles_rules() -> None:
+    assert rope_in_graph.active_rope_angles(()) is None
+    assert rope_in_graph.active_rope_angles((0.0, 0.0, 0.0, 0.0)) is None
+    assert rope_in_graph.active_rope_angles((1.0, 0.5, 0.25, 0.125)) is None
+    assert rope_in_graph.active_rope_angles((1.0, 0.0, 0.25, 0.125)) is None
+    assert rope_in_graph.active_rope_angles((1.0, 0.5, 1e-38)) is None
+
+    padded_128 = (*([1.0] * 32), *([0.0] * 96))
+    assert rope_in_graph.active_rope_angles(padded_128) == 32
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("neox", [True, False])
+@pytest.mark.parametrize("rotary_dim", [_HEAD_SIZE, _HEAD_SIZE // 2])
+def test_proportional_rope_rotates_only_active_angles(
+    monkeypatch: pytest.MonkeyPatch,
+    dtype: torch.dtype,
+    neox: bool,
+    rotary_dim: int,
+) -> None:
+    """Compact proportional RoPE matches unpatched forward (`-0.0 == +0.0`)."""
+    prev_threads = torch.get_num_threads()
+    try:
+        # Pin single-threaded CPU trig so bf16 table builds match single-batch eval.
+        torch.set_num_threads(1)
+        rope = _SyntheticProportionalRotaryEmbedding(
+            rotary_dim=rotary_dim, is_neox_style=neox, dtype=dtype
+        )
+        ref_rope = copy.deepcopy(rope)
+        rot = rope.rope_angles
+
+        positions = torch.tensor([0, 1, 13, 127, 511], dtype=torch.int32)
+        q, k = _qk(positions.numel(), dtype=dtype)
+        ref_q, ref_k = ref_rope(positions, q.clone(), k.clone())
+        assert ref_k is not None
+
+        assert (
+            rope_patch.patch_in_graph_rotary_embedding(rope, allow_table_recovery=True)
+            == 1
+        )
+        spec = getattr(rope, "_in_graph_spec", None)
+        assert isinstance(spec, rope_in_graph.RopeInGraphSpec)
+        assert spec.active_angles == rot
+
+        seen_widths: list[int] = []
+        orig_eval = rope_in_graph.eval_spec_cos_sin
+
+        def spy_eval(*args: Any, **kwargs: Any) -> torch.Tensor:
+            out = orig_eval(*args, **kwargs)
+            seen_widths.append(out.shape[-1])
+            return out
+
+        monkeypatch.setattr(rope_in_graph, "eval_spec_cos_sin", spy_eval)
+        out_q, out_k = rope(positions, q.clone(), k.clone())
+        monkeypatch.setattr(rope_in_graph, "eval_spec_cos_sin", orig_eval)
+        assert seen_widths == [2 * rot]
+        assert out_k is not None
+        assert torch.equal(out_q, ref_q)
+        assert torch.equal(out_k, ref_k)
+
+        torch._dynamo.reset()
+        compiled_q, compiled_k = torch.compile(
+            rope, backend="aot_eager", fullgraph=True
+        )(positions, q.clone(), k.clone())
+        assert compiled_k is not None
+        assert torch.equal(compiled_q, ref_q)
+        assert torch.equal(compiled_k, ref_k)
+    finally:
+        torch.set_num_threads(prev_threads)
+
+
+def test_compaction_disabled_for_non_unit_mscale_and_mrope() -> None:
+    """Trailing zeros still scale by `mscale != 1.0`, and M-RoPE skips compaction."""
+    rope = _SyntheticProportionalRotaryEmbedding(
+        is_neox_style=True, dtype=torch.float32
+    )
+    inv_freq = rope._compute_inv_freq(rope.base)
+    mscale = 1.25
+    spec = rope_in_graph._one_segment_spec(
+        rope, inv_freq, 1024, mscale=mscale, cache_dtype=torch.float32
+    )
+    assert spec.active_angles is None
+
+    positions = torch.tensor([0, 1, 7], dtype=torch.int32)
+    cos_sin = rope_in_graph.eval_spec_cos_sin(spec, positions, torch.float32)
+    cos, sin = cos_sin.chunk(2, dim=-1)
+    rot = rope.rope_angles
+    assert torch.allclose(cos[:, rot:], torch.full_like(cos[:, rot:], mscale))
+    assert torch.all(sin[:, rot:] == 0)
+
+    mrope_spec = rope_in_graph._one_segment_spec(
+        rope,
+        inv_freq,
+        1024,
+        cache_dtype=torch.float32,
+        is_mrope=True,
+        dim_modalities=(0,) * (rope.rotary_dim // 2),
+    )
+    assert mrope_spec.active_angles is None
+
+    inv_tuple = rope_in_graph.to_f32_tuple(inv_freq)
+    multi_spec = rope_in_graph.RopeInGraphSpec(
+        segments=(
+            rope_in_graph.CosSinSegment(0, 512, inv_tuple, 1.0),
+            rope_in_graph.CosSinSegment(512, 512, inv_tuple, 1.25),
+        ),
+        num_rows=1024,
+        rotary_dim=rope.rotary_dim,
+        cache_dtype=torch.float32,
+    )
+    assert multi_spec.active_angles is None
