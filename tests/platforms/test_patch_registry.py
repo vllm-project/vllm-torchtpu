@@ -247,6 +247,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "_patch_vllm_hybrid_kv_load_failure_recovery",
         "_patch_vllm_abort_on_preemption",
         "_patch_vllm_raiden_pd_completion",
+        "patch_nixl_host_buffer_save",
         "_patch_vllm_same_step_prefix_hits",
         "patch_scheduler",
         "patch_newreq_blkarr",
@@ -285,6 +286,10 @@ def test_manifest_preserves_lifecycle_dependencies():
         p for p in reg.PATCHES if p.target.endswith(":patch_newreq_blkarr")
     )
     assert newreq_entry.vllm_config is True
+    nixl_save_entry = next(
+        p for p in reg.PATCHES if p.target.endswith(":patch_nixl_host_buffer_save")
+    )
+    assert nixl_save_entry.vllm_config is True
     gemma4_dp_encoder_entry = next(
         p for p in reg.PATCHES if p.target.endswith(":maybe_patch_gemma4_mm_dp_encoder")
     )
