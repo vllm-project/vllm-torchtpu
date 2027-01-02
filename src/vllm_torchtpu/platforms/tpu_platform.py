@@ -566,6 +566,48 @@ def _validate_executable_reload_config(vllm_config: "VllmConfig") -> None:
         )
 
 
+def _resolve_compressed_tensors_kv_cache_dtype(vllm_config: "VllmConfig") -> None:
+    """Resolve ``cache_dtype="auto"`` to ``"fp8"`` for compressed-tensors
+    checkpoints with a static FP8 ``kv_cache_scheme``.
+
+    Upstream ``resolve_kv_cache_dtype_string`` handles only ``modelopt*`` and
+    leaves ``compressed-tensors`` to a defensive write in ``Attention.__init__``
+    during ``load_model()``, after ``TPUModelRunner`` has already captured
+    ``kv_cache_dtype``. Skips MLA models (upstream ``MLAAttention`` ignores
+    ``kv_cache_scheme``) and rejects unsupported schemes via
+    ``CompressedTensorsKVCacheMethod.validate_kv_cache_scheme`` (plus
+    ``dynamic=True``) before assigning ``"fp8"``.
+    """
+    cache_config = vllm_config.cache_config
+    if cache_config.cache_dtype != "auto":
+        return
+    model_config = vllm_config.model_config
+    if model_config is not None and model_config.use_mla:
+        return
+    quant_config = vllm_config.quant_config
+    if quant_config is None:
+        return
+    # Avoid importing vllm.model_executor at platform-module import time.
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
+        CompressedTensorsConfig,
+        CompressedTensorsKVCacheMethod,
+    )
+
+    if (
+        isinstance(quant_config, CompressedTensorsConfig)
+        and quant_config.kv_cache_scheme is not None
+    ):
+        CompressedTensorsKVCacheMethod.validate_kv_cache_scheme(
+            quant_config.kv_cache_scheme
+        )
+        if quant_config.kv_cache_scheme.get("dynamic"):
+            raise NotImplementedError(
+                "Dynamic compressed-tensors KV-cache quantization "
+                "is not supported on TPU."
+            )
+        cache_config.cache_dtype = "fp8"
+
+
 def _validate_model_kv_cache_dtype(platform, vllm_config: "VllmConfig") -> None:
     """A --kv-cache-dtype a model directory registered serves only the
     architectures it was registered for (`vllm_torchtpu.kv_cache_dtypes`)."""
@@ -1239,6 +1281,7 @@ class TpuPlatform(Platform):
         )
         from vllm_torchtpu.compilation import helper_cache
 
+        _resolve_compressed_tensors_kv_cache_dtype(vllm_config)
         _validate_model_kv_cache_dtype(cls, vllm_config)
         _validate_phased_profiling_config(vllm_config)
         _validate_peer_replay_config(vllm_config)

@@ -37,6 +37,10 @@ from vllm.config import (
 from vllm.config.aux_output import AuxOutputConfig
 from vllm.config.compilation import DynamicShapesType
 from vllm.model_executor.layers.attention import Attention
+from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
+    CompressedTensorsConfig,
+)
+from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine.core import EngineCoreProc
 from vllm.v1.engine.input_processor import InputProcessor
@@ -303,6 +307,24 @@ def set_mock_attn_to_vllm_config(vllm_config, page_size, min_page_size):
     mock_attn.get_attn_backend.return_value = mock_impl
     new_vllm_config.compilation_config.static_forward_context = {"layer": mock_attn}
     return new_vllm_config, mock_impl
+
+
+_FP8_KV_SCHEME = {
+    "type": "float",
+    "num_bits": 8,
+    "strategy": "tensor",
+    "symmetric": True,
+    "dynamic": False,
+}
+
+
+def _ct_quant_config(kv_cache_scheme=None):
+    return CompressedTensorsConfig(
+        target_scheme_map={},
+        ignore=[],
+        quant_format="compressed-tensors",
+        kv_cache_scheme=kv_cache_scheme,
+    )
 
 
 class TestTpuPlatform:
@@ -1737,6 +1759,30 @@ class TestTpuPlatform:
         assert 2048 in vllm_config.compilation_config.compile_sizes
 
     @pytest.mark.parametrize(
+        ("use_mla", "expected_dtype"),
+        [(False, "fp8"), (True, "auto")],
+    )
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_check_and_update_config_skips_compressed_tensors_kv_cache_dtype_for_mla(
+        self,
+        _mock_prepare_env,
+        _mock_apply_patches,
+        vllm_config,
+        use_mla,
+        expected_dtype,
+    ):
+        vllm_config.cache_config.block_size = 16
+        vllm_config.model_config.use_mla = use_mla
+        vllm_config.quant_config = _ct_quant_config(_FP8_KV_SCHEME)
+
+        TpuPlatform.check_and_update_config(vllm_config)
+
+        assert vllm_config.cache_config.cache_dtype == expected_dtype
+
+    @pytest.mark.parametrize(
         ("initial_cls", "expected_cls"),
         [
             ("auto", "vllm_torchtpu.worker.tpu_worker.TPUWorker"),
@@ -2322,6 +2368,73 @@ def test_check_and_update_config_accepts_a_config_without_a_model(
     assert vllm_config.parallel_config.is_moe_model is None
     # The hook reached its end rather than short-circuiting.
     assert vllm_config.compilation_config.splitting_ops == []
+
+
+class _OtherQuantConfig(Fp8Config):
+    kv_cache_scheme = _FP8_KV_SCHEME
+
+
+@pytest.mark.parametrize(
+    ("initial_dtype", "quant_factory", "expected_dtype"),
+    [
+        pytest.param(
+            "auto",
+            lambda: _ct_quant_config(_FP8_KV_SCHEME),
+            "fp8",
+            id="ct-fp8-kv",
+        ),
+        pytest.param("auto", _ct_quant_config, "auto", id="ct-weight-only"),
+        pytest.param(
+            "bfloat16",
+            lambda: _ct_quant_config(_FP8_KV_SCHEME),
+            "bfloat16",
+            id="explicit-dtype",
+        ),
+        pytest.param("auto", _OtherQuantConfig, "auto", id="non-ct-quant"),
+        pytest.param("auto", lambda: None, "auto", id="no-quant"),
+    ],
+)
+@patch("vllm_torchtpu.patch_registry.apply")
+@patch("vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env")
+def test_check_and_update_config_resolves_compressed_tensors_kv_cache_dtype(
+    _mock_prepare_env,
+    _mock_apply_patches,
+    initial_dtype,
+    quant_factory,
+    expected_dtype,
+):
+    with _device_left_unset():
+        vllm_config = VllmConfig(
+            cache_config=CacheConfig(cache_dtype=initial_dtype),
+            quant_config=quant_factory(),
+        )
+
+    assert vllm_config.cache_config.cache_dtype == expected_dtype
+
+
+@pytest.mark.parametrize(
+    "kv_cache_scheme",
+    [
+        pytest.param({**_FP8_KV_SCHEME, "type": "int"}, id="int8"),
+        pytest.param({**_FP8_KV_SCHEME, "num_bits": 4}, id="fp4"),
+        pytest.param({**_FP8_KV_SCHEME, "strategy": "channel"}, id="channel"),
+        pytest.param({**_FP8_KV_SCHEME, "symmetric": False}, id="asymmetric"),
+        pytest.param({**_FP8_KV_SCHEME, "dynamic": True}, id="dynamic"),
+        pytest.param({}, id="empty"),
+    ],
+)
+@patch("vllm_torchtpu.patch_registry.apply")
+@patch("vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env")
+def test_check_and_update_config_rejects_unsupported_compressed_tensors_kv_cache_scheme(
+    _mock_prepare_env,
+    _mock_apply_patches,
+    kv_cache_scheme,
+):
+    with _device_left_unset(), pytest.raises(NotImplementedError):
+        VllmConfig(
+            cache_config=CacheConfig(cache_dtype="auto"),
+            quant_config=_ct_quant_config(kv_cache_scheme),
+        )
 
 
 @patch("vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env")
