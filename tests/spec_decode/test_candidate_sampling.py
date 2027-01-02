@@ -1095,8 +1095,7 @@ def test_candidate_logits_take_the_candidate_verify(monkeypatch):
     from vllm_torchtpu.layers.adapter.sample.candidate_sampling import (
         CandidateLogits,
     )
-    from vllm_torchtpu.runner import candidate_sampling
-    from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+    from vllm_torchtpu.runner import candidate_sampling, chunk_sampling
 
     calls = []
     monkeypatch.setattr(
@@ -1107,19 +1106,16 @@ def test_candidate_logits_take_the_candidate_verify(monkeypatch):
     runner, md, gen = object(), object(), object()
     chunk = CandidateLogits(torch.zeros(2, 3), NARROW_CANDIDATES)
     min_toks = {1: (4, 0, (2,), False)}
-    out = TPUModelRunner._sample_spec_verify_chunk(
-        runner,
-        chunk,
-        md,
-        None,
-        None,
-        1,
-        3,
-        False,
-        gen,
-        False,
-        min_toks,
+    step = chunk_sampling.StepContext(
+        top_tokens=False,
+        all_greedy=False,
+        sampling_generator=gen,
+        grammar_output=None,
+        scheduler_output=None,
+        min_toks=min_toks,
+        rep_pen=False,
     )
+    out = chunk_sampling.sample_spec_verify_chunk(runner, step, chunk, md, 1, 3)
     assert out == "tokens"
     assert calls == [(runner, chunk, md, 1, 3, gen, min_toks)]
 
@@ -1197,8 +1193,9 @@ def test_step_takes_candidate_logits_for_verify_chunks_only(monkeypatch, width):
         _logits_at_dp_vocab_rows=record("full", full),
         _greedy_sample=record("greedy", torch.full((1,), 7)),
     )
-    for name in ("_candidate_sampling_step_width", "_sample_spec_verify_chunk"):
-        setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
+    runner._candidate_sampling_step_width = (
+        TPUModelRunner._candidate_sampling_step_width.__get__(runner)
+    )
     stock_prepare = runner._prepare_inputs
 
     def prepare_inputs(so, start_index, *args):
@@ -1263,8 +1260,7 @@ def test_gathered_verify_masks_min_tokens_as_the_full_path(monkeypatch):
     from vllm_torchtpu.layers.adapter.sample.candidate_sampling import (
         CandidateLogits,
     )
-    from vllm_torchtpu.runner import candidate_sampling
-    from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+    from vllm_torchtpu.runner import candidate_sampling, chunk_sampling
 
     class Taken(Exception):
         pass
@@ -1314,23 +1310,21 @@ def test_gathered_verify_masks_min_tokens_as_the_full_path(monkeypatch):
         spec_gather_bonus_and_target_logits=take("full"),
         **_staging_state(),
     )
-    runner._mask_min_tokens = functools.partial(TPUModelRunner._mask_min_tokens, runner)
     logits = torch.randn((rows, 32), generator=torch.Generator().manual_seed(0))
     logits = logits.to(torch.bfloat16)
+    step = chunk_sampling.StepContext(
+        top_tokens=False,
+        all_greedy=False,
+        sampling_generator=None,
+        grammar_output=None,
+        scheduler_output=types.SimpleNamespace(),
+        min_toks=min_toks,
+        rep_pen=False,
+    )
     for chunk_logits in (logits, CandidateLogits(logits, NARROW_CANDIDATES)):
         with torch.compiler.set_stance("force_eager"), pytest.raises(Taken):
-            TPUModelRunner._sample_spec_verify_chunk(
-                runner,
-                chunk_logits,
-                md,
-                None,
-                types.SimpleNamespace(),
-                start,
-                start + 3,
-                False,
-                None,
-                False,
-                min_toks,
+            chunk_sampling.sample_spec_verify_chunk(
+                runner, step, chunk_logits, md, start, start + 3
             )
     assert torch.equal(seen["candidate"], seen["full"])
     assert torch.isneginf(seen["candidate"]).nonzero().tolist() == [
@@ -1548,9 +1542,6 @@ def test_sample_verify_chunk_runs_the_program_on_the_rank_shard(
         for r, n in ((0, k + 1), (2, 1)):
             maxima = top_ids[r * (k + 1) : (r + 1) * (k + 1)].tolist()
             min_toks[r] = (n, 0, tuple(sorted(set(maxima))), False)
-        runner._mask_min_tokens = functools.partial(
-            TPUModelRunner._mask_min_tokens, runner
-        )
         verify_rows = min_tokens.verify_logits_rows(min_toks, 0, [k] * num_reqs)
         table = min_tokens.build_stop_table(min_toks, verify_rows, rows)
         assert table is not None

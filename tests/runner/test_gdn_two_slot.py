@@ -25,7 +25,7 @@ import torch
 from model_features_test_utils import turn_on
 from runner_output_test_utils import plain_step_runner, run_sample_tokens
 
-from vllm_torchtpu.runner import gdn_two_slot, tpu_runner
+from vllm_torchtpu.runner import chunk_sampling, gdn_two_slot, tpu_runner
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.tpu_runner_async_output import INVALID_TOKEN_ID
 from vllm_torchtpu.runner.vllm_v1.worker.gpu_model_runner import GPUModelRunner
@@ -211,7 +211,11 @@ def test_sample_tokens_hands_each_verify_chunk_its_drafts_and_boundaries(
     runner.speculative_config = SimpleNamespace(
         method="ngram", num_speculative_tokens=1
     )
-    runner._sample_spec_verify_chunk = lambda *_args: torch.tensor([[7, -1]])
+    monkeypatch.setattr(
+        chunk_sampling,
+        "sample_spec_verify_chunk",
+        lambda *_args: torch.tensor([[7, -1]]),
+    )
     runner._two_slot_ckpts = two_slot
     updates, codes = [], []
     runner._update_mamba_slot_read_offsets = lambda *args: updates.append(args)
@@ -239,7 +243,9 @@ def test_sample_tokens_hands_each_verify_chunk_its_drafts_and_boundaries(
 
 
 @pytest.mark.parametrize("two_slot", [False, True])
-def test_hook_read_offsets_are_refused_under_two_slot_checkpoints(two_slot):
+def test_hook_read_offsets_are_refused_under_two_slot_checkpoints(
+    monkeypatch, two_slot
+):
     """A sample_verify_chunk hook that also wrote the read offsets replaces the
     runner's update, except under two-slot checkpoints: the buffer then holds
     read codes, which the hook's checkpoint positions would corrupt."""
@@ -254,7 +260,11 @@ def test_hook_read_offsets_are_refused_under_two_slot_checkpoints(two_slot):
         method="ngram", num_speculative_tokens=1
     )
     owned = torch.tensor([0], dtype=torch.int32)
-    runner._sample_spec_verify_chunk = lambda *_args: (torch.tensor([[7, -1]]), owned)
+    monkeypatch.setattr(
+        chunk_sampling,
+        "sample_spec_verify_chunk",
+        lambda *_args: (torch.tensor([[7, -1]]), owned),
+    )
     runner._two_slot_ckpts = two_slot
     updates = []
     runner._update_mamba_slot_read_offsets = lambda *args: updates.append(args)

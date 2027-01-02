@@ -18,7 +18,7 @@ steps sampled from per-vocab-shard top-k candidates, selected by
 `resolve` arms the path at load, `step_width` picks the step's candidate width
 (or the full logits) from host metadata, `chunk_logits` is what execute_model
 keeps for a verify chunk in place of the full path's logits (`CandidateLogits`),
-and `sample_verify_chunk` stands in for `TPUModelRunner._sample_spec_verify_chunk`
+and `sample_verify_chunk` stands in for `chunk_sampling.sample_spec_verify_chunk`
 on such a chunk. The device program is `layers/core/candidate_sampling.py`.
 """
 
@@ -316,7 +316,8 @@ def sample_verify_chunk(
     sampling_generator: torch.Generator | None,
     min_toks: min_tokens.MinTokensState | None,
 ) -> torch.Tensor:
-    """`_sample_spec_verify_chunk` for a non-greedy chunk from `chunk_logits`:
+    """`chunk_sampling.sample_spec_verify_chunk` for a non-greedy chunk from
+    `chunk_logits`:
     the same distributions, drawn over the chunk's ``width`` largest logits
     of every vocab shard, merged to as many (layers.core.candidate_sampling);
     a chunk the program sampled over the full vocabulary adds one to
@@ -333,7 +334,8 @@ def sample_verify_chunk(
         # The full path's mask of a verify chunk without grammar, before its
         # bonus and target gathers: the chunk logits are that path's.
         assert candidate_head.gathered_logits, "min_tokens on a rank's vocab shard"
-        logits = runner._mask_min_tokens(
+        logits = min_tokens.mask_min_tokens(
+            runner,
             logits,
             min_tokens.verify_logits_rows(
                 min_toks,
@@ -360,8 +362,8 @@ def sample_verify_chunk(
     slot_temps = temps[segment_ids].masked_fill(
         (md.segment_ids >= num_bonus)[:, None], 0.0
     )
-    # Draw order and dtypes follow _sample_spec_verify_chunk: bonus, accept
-    # and recovery uniforms, float32, one per merged candidate.
+    # Draw order and dtypes follow chunk_sampling.sample_spec_verify_chunk:
+    # bonus, accept and recovery uniforms, float32, one per merged candidate.
     bonus_u = torch.rand(
         (num_bonus, width),
         dtype=torch.float32,

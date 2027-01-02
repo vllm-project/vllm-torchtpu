@@ -1281,7 +1281,6 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         "_candidate_sampling_step_width",
         "_finalize_hidden_states",
         "_maybe_select_logits_hidden_states",
-        "_sample_plain_chunk",
         "_plain_chunk_processors",
         "maybe_wait_for_kv_save",
         "get_finished_kv_transfers",
