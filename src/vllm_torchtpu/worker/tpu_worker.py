@@ -57,6 +57,38 @@ def _get_kv_connector_handshake_metadata_key(metadata=None) -> tuple[int, int]:
     return get_pp_group().rank_in_group, rank
 
 
+def _read_cpu_list(path: str) -> set[int]:
+    cpus = set()
+    for part in Path(path).read_text().split(","):
+        first, _, last = part.strip().partition("-")
+        cpus.update(range(int(first), int(last or first) + 1))
+    return cpus
+
+
+def _network_interrupt_cpus() -> set[int]:
+    """The cores that serve the network cards' queue interrupts.
+
+    Each queue interrupts one fixed CPU. A decode worker whose host loop ran
+    there while prompts' KV arrived took 2.8x as long for its step, and every
+    DP rank waited for it: 15.86 ms per step instead of 15.09.
+    """
+    cpus = set()
+    for irq in glob.glob("/sys/bus/pci/devices/*/msi_irqs/*"):
+        device_class = Path(irq).parents[1] / "class"
+        if device_class.read_text().startswith("0x02"):  # Network controller.
+            with contextlib.suppress(OSError):  # /proc/irq is hidden here.
+                queue = _read_cpu_list(
+                    f"/proc/irq/{os.path.basename(irq)}/smp_affinity_list"
+                )
+                # An interrupt free to move (the card's management) has many.
+                cpus |= queue if len(queue) == 1 else set()
+    for cpu in tuple(cpus):
+        cpus |= _read_cpu_list(
+            f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
+        )
+    return cpus
+
+
 def _pin_to_tpu_numa_node() -> None:
     """Run this worker's threads on the CPUs of its TPU device's NUMA node.
 
@@ -67,7 +99,8 @@ def _pin_to_tpu_numa_node() -> None:
     either socket, so its doorbells and small H2D copies cross the socket link
     on some ranks and not others, and the slowest rank paces the DP step.
     Threads started later inherit the affinity; pages first touched later
-    land on the node too.
+    land on the node too. The node's CPUs that take the network card's
+    interrupts are left out.
     """
     index = os.environ.get("TPU_VISIBLE_CHIPS", os.environ.get("LOCAL_RANK", ""))
     nodes = glob.glob("/sys/devices/system/node/node[0-9]*")
@@ -87,12 +120,9 @@ def _pin_to_tpu_numa_node() -> None:
     node = int(Path(devices[int(index)], "numa_node").read_text())
     if node < 0:
         return
-    cpus = set()
-    cpulist = Path(f"/sys/devices/system/node/node{node}/cpulist").read_text()
-    for part in cpulist.split(","):
-        first, _, last = part.strip().partition("-")
-        cpus.update(range(int(first), int(last or first) + 1))
+    cpus = _read_cpu_list(f"/sys/devices/system/node/node{node}/cpulist")
     cpus &= os.sched_getaffinity(0)
+    cpus = cpus - _network_interrupt_cpus() or cpus
     if not cpus:
         return
     for tid in os.listdir("/proc/self/task"):
