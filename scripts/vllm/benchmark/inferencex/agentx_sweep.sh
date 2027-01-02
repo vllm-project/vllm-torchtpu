@@ -78,8 +78,9 @@ while [[ $# -gt 0 ]]; do
 done
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck disable=SC2034  # Read by sweep_lib.sh's log().
 IX_SWEEP_TAG="agentx-sweep"
-# shellcheck source=scripts/vllm/benchmark/inferencex/sweep_lib.sh
+# shellcheck source=scripts/vllm/benchmark/inferencex/sweep_lib.sh disable=SC1091
 source "$SCRIPT_DIR/sweep_lib.sh"
 CONFIG_FILE="$IX_BENCHMARKING_DIR/configs/${CONFIG_NAME}.sh"
 [ -f "$CONFIG_FILE" ] || { log "FATAL: no such config: $CONFIG_FILE"; exit 2; }
@@ -102,15 +103,25 @@ AGENTX_REFERENCE_ROW=$(
 _cfg_values=$(
     # shellcheck source=/dev/null
     source "$CONFIG_FILE" >/dev/null || exit 3
-    echo "${MAX_NUM_SEQS:-0} ${AGENTX_SPEC_METHOD:-none} ${AGENTX_MODEL_PREFIX:-} ${AGENTX_PRECISION:-} ${TENSOR_PARALLELISM:-1} ${DATA_PARALLELISM:-1} ${ENABLE_EP:-false} ${AGENTX_CONC_LIST:-}"
+    printf '%s\n%s\n' \
+        "${MAX_NUM_SEQS:-0} ${AGENTX_SPEC_METHOD:-none} ${AGENTX_MODEL_PREFIX:-} ${AGENTX_PRECISION:-} ${TENSOR_PARALLELISM:-1} ${DATA_PARALLELISM:-1} ${ENABLE_EP:-false} ${AGENTX_CONC_LIST:-}" \
+        "${AGENTX_PREFILL_DCP_SIZE:-1}"
 ) || { log "FATAL: $CONFIG_NAME failed to load; the boot would fail the same way"; exit 2; }
-read -r CONFIG_MAX_NUM_SEQS SPEC_METHOD MODEL_PREFIX PRECISION CONFIG_TP CONFIG_DP CONFIG_ENABLE_EP CONFIG_CONC_LIST <<< "$_cfg_values"
+{
+    IFS= read -r _cfg_main
+    IFS= read -r CONFIG_PREFILL_DCP_SIZE
+} <<< "$_cfg_values"
+read -r CONFIG_MAX_NUM_SEQS SPEC_METHOD MODEL_PREFIX PRECISION CONFIG_TP CONFIG_DP CONFIG_ENABLE_EP CONFIG_CONC_LIST <<< "$_cfg_main"
 for _req in MODEL_PREFIX PRECISION; do
     if [ -z "${!_req}" ]; then
         log "FATAL: $CONFIG_NAME declares no AGENTX_${_req}; it is what InferenceX files the row under"
         exit 2
     fi
 done
+if ! [[ "$CONFIG_PREFILL_DCP_SIZE" =~ ^[1-9][0-9]*$ ]]; then
+    log "FATAL: $CONFIG_NAME sets bad AGENTX_PREFILL_DCP_SIZE='$CONFIG_PREFILL_DCP_SIZE'; expected a positive integer"
+    exit 2
+fi
 
 CONC_LIST=$(printf '%s' "${CONFIG_CONC_LIST:-}" | tr ' ' ',')
 if [ -z "$CONC_LIST" ]; then
@@ -209,6 +220,8 @@ fi
 # it (run_benchmarks.sh --enable-expert-parallel).
 EP=1; [ "$CONFIG_ENABLE_EP" != true ] || EP=$(( CONFIG_TP * CONFIG_DP ))
 ix_export_topology "$CONFIG_TP" "$CONFIG_DP" "$EP" 0
+# Carry the config's DCP size into InferenceX metadata (aggregate uses prefill role).
+export PREFILL_DCP_SIZE="$CONFIG_PREFILL_DCP_SIZE"
 
 # The config name is the label: it is the one file that defines this server, so
 # it identifies the row better than a string of knobs reassembled here.
