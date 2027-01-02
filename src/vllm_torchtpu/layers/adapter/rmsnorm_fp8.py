@@ -187,6 +187,11 @@ def arm_norm_and_proj(
     quant_err = quant_method.post_load_fp8_matmul_rejection_reason(proj)
     if quant_err is not None:
         return _reject(quant_err)
+    if quant_method.act_quant_scale_dtype != "float32":
+        return _reject(
+            f"act_quant_scale_dtype={quant_method.act_quant_scale_dtype!r} "
+            "(fused kernel quantizes in float32)"
+        )
 
     weight = proj.weight
     assert isinstance(weight, torch.Tensor)

@@ -232,7 +232,7 @@ def test_apply_fences_only_a_tagged_layer(monkeypatch, cpu_vllm_config, tagged):
     monkeypatch.setattr(
         fp8,
         "quantized_matmul",
-        lambda x, w, _s, w8a16_max_rows: (
+        lambda x, w, _s, w8a16_max_rows=0, **_kwargs: (
             calls.append("matmul"),
             torch.empty((x.shape[0], w.shape[-1]), dtype=x.dtype, device="meta"),
         )[1],

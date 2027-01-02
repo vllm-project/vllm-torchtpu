@@ -104,6 +104,15 @@ def _check_eligible(
             "path is kept"
         )
         return False
+    scale_dtype = additional_config_flags.act_quant_scale_dtype(vllm_config)
+    if scale_dtype != "float32":
+        logger.warning_once(
+            "tpu_fused_rmsnorm_fp8 is ignored because "
+            "tpu_act_quant_scale_dtype=%r: the fused kernel quantizes "
+            "activations in float32, so the unfused path is kept",
+            scale_dtype,
+        )
+        return False
     if vllm_config.lora_config is not None:
         logger.warning_once(
             "tpu_fused_rmsnorm_fp8 is ignored because LoRA is enabled: LoRA "

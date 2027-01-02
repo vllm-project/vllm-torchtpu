@@ -1295,6 +1295,7 @@ class TpuPlatform(Platform):
         # Likewise for a non-bool CPU pinning or deferred KV connector value.
         cpu_pinning.enabled(vllm_config)
         additional_config_flags.defer_kv_connector_init_enabled(vllm_config)
+        additional_config_flags.act_quant_scale_dtype(vllm_config)
         # And a routing counts directory that is not a local path.
         additional_config_flags.moe_routing_counts_dir(vllm_config)
         # Validate RL Raiden additional_config keys before any worker starts

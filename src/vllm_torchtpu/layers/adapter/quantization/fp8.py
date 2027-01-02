@@ -1528,6 +1528,7 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
     TPU FP8 linear method that keeps weights in FP8 at runtime and quantizes
     activations dynamically inside a Pallas matmul bridge, unless
     TPU_FP8_LINEAR_W8A16_MAX_ROWS is opted in for small token buckets.
+    Per-channel scale dtype is set by additional_config["tpu_act_quant_scale_dtype"].
 
     Reuses vLLM's Fp8LinearMethod.create_weights() for correct FP8 weight and
     scale parameter allocation (needed by the weight loader). After loading,
@@ -1568,12 +1569,11 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
         self.input_dtype = torch.get_default_dtype()
         self.out_dtype = torch.get_default_dtype()
 
+        if linear_config is None:
+            linear_config = VllmQuantLinearConfig()
         self.linear_config = linear_config
-        self.w8a16_max_rows = (
-            linear_config.w8a16_max_rows
-            if linear_config is not None
-            else envs.TPU_FP8_LINEAR_W8A16_MAX_ROWS
-        )
+        self.w8a16_max_rows = linear_config.w8a16_max_rows
+        self.act_quant_scale_dtype = linear_config.act_quant_scale_dtype
 
         if quant_config.is_checkpoint_fp8_serialized:
             self._linear_quant_config = _get_linear_quant_config(self.linear_config)
@@ -1891,6 +1891,7 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
                     weight,
                     layer.weight_scale,
                     w8a16_max_rows=self.w8a16_max_rows,
+                    act_quant_scale_dtype=self.act_quant_scale_dtype,
                 )
         if bias is not None:
             out = out + bias
@@ -2120,7 +2121,9 @@ def resolve_online_fp8(
         activation_scheme="dynamic",
         weight_block_size=None,
     )
-    method = VllmFp8LinearMethodTPU(online_config, prefix=prefix)
+    method = VllmFp8LinearMethodTPU(
+        online_config, config.get_linear_config(layer), prefix=prefix
+    )
     method.online_fp8 = True
     method.online_fp8_policy = policy
     policy.selected[prefix] = aliases

@@ -51,6 +51,8 @@ For checkpoints whose native block granularity or weight dtype is not optimal fo
 | `MOE_REQUANTIZE_WEIGHT_DTYPE` | `"float8_e4m3fn"` | Target weight dtype for MoE expert weights on `VllmFp8MoEMethodTPU` and `VllmCompressedTensorsW4A16MoEMethod` (NVFP4 and MXFP4 do not read this variable; their W4A8 fused EP path is gated by `USE_MOE_FUSED_EP_KERNEL` and `MOE_FUSED_EP_ENABLE_W4A8`). On FP8 checkpoints and `QUANTIZE_ON_LOAD_PREFIXES`-selected BF16 experts, setting `fp4` runs W4A16 GMM MoE (per-channel scales, or `MOE_REQUANTIZE_BLOCK_SIZE` K-blocks), and the fused EP kernel (`USE_MOE_FUSED_EP_KERNEL` / `MOE_FUSED_EP_KERNEL_IMPL`) fails at load. |
 | `MOE_REQUANTIZE_BLOCK_SIZE` | `None` | Target block size (e.g., `512`) for load-time MoE weight requantization. |
 
+To keep dynamic per-row FP8 activation quantization division in `bfloat16` instead of promoting `[M, K]` activations to `float32` on the per-channel dense-linear path (`VllmFp8LinearMethodTPU`, including `tpu_dense_sequence_parallel`), pass `--additional-config '{"tpu_act_quant_scale_dtype": "bfloat16"}'` (default `"float32"`; see [Environment Variables](../reference/env_vars.md#fp8-activation-quantization-scale-dtype) for details and unaffected paths).
+
 ### Example: Requantizing MoE Experts to W4A8 at Load Time
 
 ```bash

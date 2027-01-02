@@ -24,7 +24,7 @@ from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.linear import LinearBase
 
-from vllm_torchtpu import envs
+from vllm_torchtpu import additional_config_flags, envs
 from vllm_torchtpu.logger import init_logger
 
 if TYPE_CHECKING:
@@ -91,16 +91,19 @@ class VllmQuantLinearConfig:
 
     def __init__(
         self,
-        vllm_config: VllmConfig | None,
-        layer: LinearBase,
+        vllm_config: VllmConfig | None = None,
+        layer: LinearBase | None = None,
     ):
-        assert isinstance(layer, LinearBase)
+        assert layer is None or isinstance(layer, LinearBase)
         self.vllm_config = vllm_config
-        self.output_sizes = [layer.output_size]
+        self.output_sizes = [layer.output_size] if layer is not None else []
         self.enable_quantized_matmul_kernel = envs.ENABLE_QUANTIZED_MATMUL_KERNEL
         self.requant_block_size = envs.REQUANTIZE_BLOCK_SIZE
         self.requant_weight_dtype = envs.REQUANTIZE_WEIGHT_DTYPE
         self.w8a16_max_rows = envs.TPU_FP8_LINEAR_W8A16_MAX_ROWS
+        self.act_quant_scale_dtype = additional_config_flags.act_quant_scale_dtype(
+            vllm_config
+        )
 
         # TODO: Implement proper sharding configuration for TPU
         # This should determine weight/bias sharding based on layer type

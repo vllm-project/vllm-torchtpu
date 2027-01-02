@@ -131,6 +131,7 @@ def _fp8_linear(
     nn.Module.__init__(lin)
     quant_method = VllmFp8LinearMethodTPU.__new__(VllmFp8LinearMethodTPU)
     quant_method.w8a16_max_rows = 0
+    quant_method.act_quant_scale_dtype = "float32"
     quant_method.online_fp8 = online_fp8
     quant_method.online_fp8_policy = online_fp8_policy
     quant_method._linear_quant_config = linear_quant_config
@@ -217,9 +218,9 @@ def _toy_layer(k: int, n_qkv: int, n_gate_up: int, device: str = "cpu") -> _ToyL
     return _ToyLayer(k, n_qkv, n_gate_up, device)
 
 
-def _dequant_mm(x, w, ws, w8a16_max_rows=0):
+def _dequant_mm(x, w, ws, w8a16_max_rows=0, act_quant_scale_dtype=None):
     """CPU stand-in for `quantized_matmul`."""
-    del w8a16_max_rows
+    del w8a16_max_rows, act_quant_scale_dtype
     return (x.float() @ (w.float() * ws.unsqueeze(0))).to(x.dtype)
 
 
@@ -275,6 +276,7 @@ def _vllm_cfg(
     *,
     enabled: bool = True,
     dense_sp: bool = False,
+    act_quant_scale_dtype: str | None = None,
     lora: bool = False,
     model_type: str = "gemma4_text",
 ) -> Any:
@@ -283,6 +285,8 @@ def _vllm_cfg(
         extra[additional_config_flags.FUSED_RMSNORM_FP8_KEY] = True
     if dense_sp:
         extra[additional_config_flags.DENSE_SEQUENCE_PARALLEL_KEY] = True
+    if act_quant_scale_dtype is not None:
+        extra[additional_config_flags.ACT_QUANT_SCALE_DTYPE_KEY] = act_quant_scale_dtype
     return SimpleNamespace(
         additional_config=extra,
         lora_config=LoRAConfig() if lora else None,
@@ -360,6 +364,15 @@ def v7x_env(monkeypatch) -> None:
             False,
             "tpu_dense_sequence_parallel",
             id="dense-sp",
+        ),
+        pytest.param(
+            _model_config(),
+            _vllm_cfg(act_quant_scale_dtype="bfloat16"),
+            False,
+            "TPU_7X",
+            False,
+            "tpu_act_quant_scale_dtype",
+            id="bf16-act-quant-scale",
         ),
         pytest.param(
             _model_config(),
@@ -691,6 +704,16 @@ def _pair_mutated(mutate):
             TPU_IR_PROVIDER,
             "norm weight",
             id="f64-gamma",
+        ),
+        pytest.param(
+            lambda: _pair_mutated(
+                lambda _n, p: setattr(
+                    p.quant_method, "act_quant_scale_dtype", "bfloat16"
+                )
+            ),
+            TPU_IR_PROVIDER,
+            "act_quant_scale_dtype='bfloat16'",
+            id="bf16-act-quant-scale",
         ),
         pytest.param(
             lambda: _pair(k=100),
