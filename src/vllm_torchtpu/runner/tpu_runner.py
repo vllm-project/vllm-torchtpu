@@ -202,6 +202,7 @@ from vllm_torchtpu.runner import (
     distributed_sampling,
     gdn_two_slot,
     greedy_top_tokens,
+    mamba_read_offsets,
     mm_encoder_rows,
     prefill_only_padding,
     prompt_logprobs,
@@ -1120,6 +1121,11 @@ class TPUModelRunner(GPUModelRunner):
         self._read_offset_scratch: dict[
             tuple[int, str],
             tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        ] = {}
+        # Cached 0-D device scalars holding `num_reqs` for
+        # `mamba_read_offsets.update`; pre-populated during warmup.
+        self._read_offset_num_reqs: dict[
+            tuple[int, str, torch.dtype], torch.Tensor
         ] = {}
         # DecodeBench fills local state instead of transferring manager blocks,
         # so it can retain the compact request-indexed Mamba layout.
@@ -5807,29 +5813,7 @@ class TPUModelRunner(GPUModelRunner):
         its state block (the checkpoint of its last accepted token). Returns
         the offsets, one per batch position.
         """
-        if self.mamba_slot_read_offsets is None or not indices_per_group:
-            return None
-        offsets = torch.zeros(
-            indices_per_group[0].shape[0],
-            dtype=torch.int32,
-            device=indices_per_group[0].device,
-        )
-        if next_tokens is not None:
-            # num_valid = accepted drafts + 1 (bonus); the checkpoint of the
-            # last accepted token is at offset num_valid - 1.
-            num_valid = (
-                (next_tokens[:num_reqs] != INVALID_TOKEN_ID).sum(dim=1).to(torch.int32)
-            )
-            offsets[:num_reqs] = (num_valid - 1).clamp(min=0)
-        if len(indices_per_group) == 1:
-            self.mamba_slot_read_offsets.index_put_(
-                (indices_per_group[0].long(),), offsets
-            )
-        else:
-            all_indices = torch.cat(indices_per_group, dim=0).long()
-            all_offsets = offsets.repeat(len(indices_per_group))
-            self.mamba_slot_read_offsets.index_put_((all_indices,), all_offsets)
-        return offsets
+        return mamba_read_offsets.update(self, indices_per_group, next_tokens, num_reqs)
 
     def _mamba_state_index_groups(self) -> list[torch.Tensor] | None:
         """This chunk's mamba state slot/block ids, one tensor per group.
@@ -9455,6 +9439,7 @@ class TPUModelRunner(GPUModelRunner):
             self._precompile_sampling_subgraphs()
             self._precompile_pooler_subgraphs()
             self._precompile_mamba_rollback_helpers()
+            self._precompile_mamba_read_offset_updates()
             self._precompile_spec_boundary_copies()
             if self.model_adapter is not None:
                 with self._precompile_timed("fused model-adapter inputs"):
@@ -9947,6 +9932,9 @@ class TPUModelRunner(GPUModelRunner):
                         # The destinations' read codes, as the step writes them.
                         gdn_two_slot.precompile_seed_codes(offsets, seeded[2])
                     out_len *= 4
+
+    def _precompile_mamba_read_offset_updates(self) -> None:
+        mamba_read_offsets.precompile_updates(self)
 
     def _precompile_spec_boundary_copies(self) -> None:
         """Run the boundary copies at every entries shape

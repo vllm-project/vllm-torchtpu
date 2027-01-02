@@ -404,6 +404,8 @@ DISPATCHED_DIRECTLY = [
     ),
     ("layers.adapter.sample.rejection_sampler", "candidate_rejection_output"),
     ("layers.core.attention_metadata", "_staged_walk_products_compiled"),
+    ("runner.mamba_read_offsets", "_clear_read_offsets_compiled"),
+    ("runner.mamba_read_offsets", "_update_read_offsets_verify_compiled"),
     ("runner.min_tokens", "mask_stop_tokens"),
     ("runner.min_tokens", "restore_all_masked_rows"),
     ("runner.spec_boundary_state", "_spec_boundary_pairs_compiled"),

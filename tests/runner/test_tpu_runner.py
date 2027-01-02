@@ -3233,6 +3233,7 @@ class TestMambaSlotReadOffsets:
     def _make_runner(self, num_blocks=8):
         runner = MagicMock(spec=TPUModelRunner)
         runner.mamba_slot_read_offsets = torch.zeros(num_blocks, dtype=torch.int32)
+        runner._read_offset_num_reqs = {}
         runner._update_mamba_slot_read_offsets = (
             TPUModelRunner._update_mamba_slot_read_offsets.__get__(runner)
         )
