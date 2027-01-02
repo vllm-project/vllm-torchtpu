@@ -75,6 +75,7 @@ def text_vllm_config(config, parallel=None, **model):
         parallel_config=SimpleNamespace(**parallel_config),
         load_config=SimpleNamespace(load_format="safetensors"),
         compilation_config=SimpleNamespace(mode=CompilationMode.NONE),
+        additional_config={},
         cache_config=None,
         quant_config=None,
     )

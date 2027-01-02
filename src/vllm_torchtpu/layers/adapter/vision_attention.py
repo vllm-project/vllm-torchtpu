@@ -13,44 +13,99 @@
 # limitations under the License.
 """TPU flash-attention for vision encoders (ViT) as an out-of-tree CustomOp.
 
-vLLM's ``MMEncoderAttention`` is a ``CustomOp``. vllm-torchtpu registers its TPU
-platform as an out-of-tree plugin, so ``CustomOp.dispatch_forward`` routes to
-``forward_oot`` (vllm/model_executor/custom_op.py). Following the vLLM
-device-extension design (docs/design/custom_op.md), we register an out-of-tree
-subclass via ``CustomOp.register_oot`` whose ``forward_oot`` routes packed
-variable-length vision attention to the Pallas ``flash_attention`` kernel
-with ``segment_ids`` derived from ``cu_seqlens`` -- instead of the default SDPA
-(``forward_native``), which torch_tpu lowers to the slow SHLO/MATH path. This
-replaces MMEncoderAttention everywhere vLLM instantiates it (e.g. inside
-Qwen2_5_VisionAttention), with no monkeypatching of vLLM internals.
+Registers ``TpuMMEncoderAttention`` via ``CustomOp.register_oot`` so packed
+variable-length vision attention runs on Pallas instead of SDPA.
+- **v2**: TPU v7x BF16 varlen ``flash_attention/v2`` (MHA & GQA, ``head_dim <= 256``,
+  ``bsz == 1`` with ``cu_seqlens``; ``"auto"`` needs ``>= 8`` heads, skips small
+  many-slot MHA).
+- **v1 / native**: MHA falls back to dense ``flash_attention``; cross-attention and
+  GQA outside v2 (non-v7x, ``< 8`` heads, ``head_dim > 256``, non-BF16, ``bsz != 1``
+  with ``cu_seqlens``, or ``"v1"``) fall back to ``forward_native``."""
 
-GQA / head-count-mismatch encoders (e.g. Whisper/ASR) that the flash kernel
-cannot serve fall back to ``forward_native``.
-
-The path is safe under ``torch.compile`` (so the ViT can be compiled via the
-native ``@support_torch_compile(is_encoder=True)`` path, see
-``vit_native_compile.py``): the jax op is built eagerly in ``__init__`` (never
-inside a compiled region), ``sm_scale`` is folded into ``q`` so one static op
-serves every layer, and ``segment_ids`` are built with tensor ops only --
-``seg[t] = #{cu_seqlens[i] <= t}`` via a broadcast compare, so each image (and
-the flash padding) gets a distinct, equality-masked segment.
-"""
+import math
+from typing import Any, cast
 
 import jax
+import jax.numpy as jnp
 import torch
 import torch.nn.functional as F
+from jax.experimental.pallas import tpu as pltpu
 from torch.tpu import pallas
+from vllm.config import VllmConfig, get_current_vllm_config_or_none
 from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.layers.attention.mm_encoder_attention import MMEncoderAttention
 
 from vllm_torchtpu.kernels.flash_attention.kernel import SegmentIds, flash_attention
+from vllm_torchtpu.kernels.flash_attention.v2 import (
+    TuningConfig,
+    is_supported_by_flash_attention_v2,
+)
+from vllm_torchtpu.kernels.flash_attention.v2 import (
+    flash_attention as flash_attention_v2,
+)
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.tpu_info import get_chip_version
 
 logger = init_logger(__name__)
 
-# Flash kernel q-block size; the packed sequence is padded up to a multiple.
+# Flash v1 kernel q-block size; the packed sequence is padded up to a multiple.
 _BLOCK_SIZE = 128
 _VMEM_LIMIT_BYTES = 64 * 1024 * 1024
+
+# Native IO computes query heads in groups of 16. In the v7x D64/D128/D256
+# sweep, 4 heads lost on single images. At 8 heads v2 won for both one 4K
+# image and four packed 4K images.
+_MIN_V2_AUTO_HEADS = 8
+
+# Native IO runs one kernel pass per non-empty cu_seqlens segment, so dense v1
+# beats v2 on Qwen2.5-VL window streams <= 4096 tokens (1.2-1.6x). Keyed only
+# on static (q_len, cu_seqlens) shapes, this gate routes small MHA streams with
+# >= 4 slots and <= 64 tokens/slot to v1 (which also catches compiled full-attn
+# buckets padded to that slot density, e.g. default max_batch_size=64 at <= 4K).
+_MAX_V1_MANY_SLOT_TOKENS = 4096
+_MAX_MANY_SLOT_TOKENS_PER_SLOT = 64
+_MIN_MANY_SLOT_COUNT = 4
+
+
+def _is_small_many_slot_stream(q_len: int, cu_seqlens: torch.Tensor | None) -> bool:
+    """Return whether static (q_len, cu_seqlens) shapes hit the many-slot v1 gate."""
+    if cu_seqlens is None or q_len > _MAX_V1_MANY_SLOT_TOKENS:
+        return False
+    slots = cu_seqlens.numel() - 1
+    return (
+        slots >= _MIN_MANY_SLOT_COUNT
+        and q_len <= slots * _MAX_MANY_SLOT_TOKENS_PER_SLOT
+    )
+
+
+# `additional_config` key ("auto" | "v1" | "v2", default "auto"); read once in __init__.
+# Remove the "v1" fallback once flash_attention/v2 has shipped a release with validated
+# accuracy and latency across all supported v7x encoders (including low-head TP ranks).
+VISION_ATTN_BACKEND_KEY = "tpu_vision_attn_backend"
+_VALID_VISION_ATTN_BACKENDS = ("auto", "v1", "v2")
+
+
+def vision_attn_backend(vllm_config: VllmConfig | None) -> str:
+    """Return `tpu_vision_attn_backend` from additional_config; invalid raises."""
+    if vllm_config is None:
+        return "auto"
+    extra = vllm_config.additional_config
+    # Treat None or non-dict test stubs (e.g. MagicMock) as unset.
+    if not isinstance(extra, dict):
+        return "auto"
+    additional_config = cast("dict[str, Any]", extra)
+    value = additional_config.get(VISION_ATTN_BACKEND_KEY, "auto")
+    if not isinstance(value, str) or value.lower() not in _VALID_VISION_ATTN_BACKENDS:
+        raise ValueError(
+            f"additional_config[{VISION_ATTN_BACKEND_KEY!r}] must be one of "
+            f"{_VALID_VISION_ATTN_BACKENDS}, got {value!r}"
+        )
+    mode = value.lower()
+    if mode != "auto":
+        logger.info_once(
+            "Vision attention override: %s=%s", VISION_ATTN_BACKEND_KEY, mode
+        )
+    return mode
 
 
 def _vision_flash_core(
@@ -69,20 +124,136 @@ def _vision_flash_core(
     )
 
 
+def _vision_flash_v2_core(
+    q: jax.Array, k: jax.Array, v: jax.Array, cu_seqlens: jax.Array
+) -> jax.Array:
+    # MMEncoderManager zero-pads trailing cu_seqlens slots ([0, L1, ..., 0]).
+    # cummax repeats valid_end so native-IO v2 stops before bucket padding.
+    tokens = q.shape[0]
+    cu = jnp.clip(jax.lax.cummax(cu_seqlens.astype(jnp.int32), axis=0), 0, tokens)
+    out = flash_attention_v2(
+        q,
+        k,
+        v,
+        cu,
+        cu,
+        causal=False,
+        sm_scale=None,
+        # Explicitly select native IO so head_dim == 256 does not fall into
+        # blocked IO, which packs 512-row blocks per trailing padded cu slot.
+        tuning=TuningConfig(io_layout="native"),
+    )
+    valid = jnp.arange(tokens, dtype=jnp.int32) < cu[-1]
+    return jnp.where(valid[:, None, None], out, 0)
+
+
 @CustomOp.register_oot(name="MMEncoderAttention")
 class TpuMMEncoderAttention(MMEncoderAttention):
     """MMEncoderAttention whose TPU path uses the Pallas flash kernel."""
 
-    # One shared jax op (sm_scale folded into q -> scale-agnostic), built once,
-    # eagerly -- never inside a compiled region.
+    # Shared jax ops built once, eagerly -- never inside a compiled region.
     _vision_op = None
+    _vision_op_v2 = None
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
+    # Defaults for tests that instantiate via __new__ without __init__.
+    _is_tpu_v7x: bool = False
+    _vision_attn_backend: str = "auto"
+    _v2_geometry_supported: bool = False
+
+    def __init__(
+        self,
+        num_heads: int,
+        head_size: int,
+        scale: float | None = None,
+        num_kv_heads: int | None = None,
+        prefix: str = "",
+    ):
+        mode = vision_attn_backend(get_current_vllm_config_or_none())
+        chip = get_chip_version()
+        # The JAX geometry check is static. Dynamo cannot trace torch_tpu's
+        # frozendict dtype lookup inside a fullgraph encoder.
+        kv_heads = num_heads if num_kv_heads is None else num_kv_heads
+        supported = is_supported_by_flash_attention_v2(
+            num_heads=num_heads,
+            num_kv_heads=kv_heads,
+            head_dim=head_size,
+            q_dtype=jnp.bfloat16,
+        )
+        if mode == "v2":
+            if chip != pltpu.ChipVersion.TPU_7X:
+                raise ValueError(
+                    f"{VISION_ATTN_BACKEND_KEY}='v2' requires TPU v7x, got {chip}"
+                )
+            if not supported:
+                raise ValueError(
+                    f"{VISION_ATTN_BACKEND_KEY}='v2' does not support "
+                    f"{num_heads=}, num_kv_heads={kv_heads}, {head_size=}"
+                )
+        super().__init__(num_heads, head_size, scale, num_kv_heads, prefix)
+        self._is_tpu_v7x = chip == pltpu.ChipVersion.TPU_7X
+        self._vision_attn_backend = mode
+        self._v2_geometry_supported = supported
         if TpuMMEncoderAttention._vision_op is None:
             op = pallas.jax_op("pallas::vision_flash_attention", _vision_flash_core)
             op.register_fake(lambda q, k, v, q_seg, kv_seg: torch.empty_like(q))
             TpuMMEncoderAttention._vision_op = op
+        if TpuMMEncoderAttention._vision_op_v2 is None:
+            op_v2 = pallas.jax_op(
+                "pallas::vision_flash_attention_v2", _vision_flash_v2_core
+            )
+            op_v2.register_fake(lambda q, k, v, cu_seqlens: torch.empty_like(q))
+            TpuMMEncoderAttention._vision_op_v2 = op_v2
+
+    def _can_use_flash_attention_v2(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        bsz: int,
+        cu_seqlens: torch.Tensor | None,
+    ) -> bool:
+        mode = self._vision_attn_backend
+        if mode == "v1":
+            return False
+
+        reason: str | None = None
+        if TpuMMEncoderAttention._vision_op_v2 is None:
+            # Guard for tests that instantiate via __new__ without __init__.
+            reason = "vision_flash_attention_v2 op is not initialized"
+        elif not self._is_tpu_v7x:
+            reason = "flash_attention/v2 requires TPU v7x"
+        # Keep the traceable dtype guard in sync with v2.api._unsupported_reason.
+        elif (
+            not self._v2_geometry_supported
+            or query.dtype != torch.bfloat16
+            or key.dtype != torch.bfloat16
+            or value.dtype != torch.bfloat16
+        ):
+            reason = (
+                "input violates flash_attention/v2 envelope "
+                f"(dtypes=({query.dtype}, {key.dtype}, {value.dtype}), "
+                f"num_heads={self.num_heads}, num_kv_heads={self.num_kv_heads}, "
+                f"head_size={self.head_size})"
+            )
+        elif cu_seqlens is not None and bsz != 1:
+            # flash_attention/v2 expects 1D cu_seqlens indexing one packed stream.
+            reason = f"cu_seqlens requires batch size 1 (got bsz={bsz})"
+
+        if reason is not None:
+            if mode == "v2":
+                raise ValueError(
+                    f"additional_config[{VISION_ATTN_BACKEND_KEY!r}]='v2' is "
+                    f"unsupported: {reason}"
+                )
+            return False
+        if mode == "v2":
+            return True
+        if self.num_heads < _MIN_V2_AUTO_HEADS:
+            return False
+        return not (
+            self.num_heads == self.num_kv_heads
+            and _is_small_many_slot_stream(query.size(1), cu_seqlens)
+        )
 
     def forward_oot(
         self,
@@ -93,24 +264,61 @@ class TpuMMEncoderAttention(MMEncoderAttention):
         max_seqlen: torch.Tensor | None = None,
         sequence_lengths: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        # The flash kernel requires equal q/kv head counts; GQA encoders fall
-        # back to the default SDPA path.
-        if self.num_heads != self.num_kv_heads:
-            return self.forward_native(
-                query, key, value, cu_seqlens, max_seqlen, sequence_lengths
-            )
         bsz, q_len = query.size()[:2]
         kv_len = key.size(1)
         if q_len != kv_len:
+            if self._vision_attn_backend == "v2":
+                raise ValueError(
+                    f"additional_config[{VISION_ATTN_BACKEND_KEY!r}]='v2' is "
+                    f"unsupported for cross-attention (q_len={q_len}, kv_len={kv_len})"
+                )
+            return self.forward_native(
+                query, key, value, cu_seqlens, max_seqlen, sequence_lengths
+            )
+        use_v2 = self._can_use_flash_attention_v2(query, key, value, bsz, cu_seqlens)
+        if not use_v2 and self.num_heads != self.num_kv_heads:
+            # The v1 flash kernel requires equal q/kv head counts; GQA encoders
+            # fall back to the default SDPA path when v2 is unavailable.
             return self.forward_native(
                 query, key, value, cu_seqlens, max_seqlen, sequence_lengths
             )
         is_reshaped = query.dim() != 4
         query, key, value = self.view_qkv_to_4d(query, key, value, bsz, q_len, kv_len)
-        output = self._flash_attention(query, key, value, cu_seqlens)
+        if use_v2:
+            output = self._flash_attention_v2(query, key, value, cu_seqlens)
+        else:
+            output = self._flash_attention(query, key, value, cu_seqlens)
         if is_reshaped:
             output = output.reshape(bsz, q_len, -1)
         return output
+
+    def _flash_attention_v2(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        cu_seqlens: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Token-major varlen v2 path: ``q`` has shape ``[B, S, H, D]``."""
+        bsz, seq_len, num_heads, head_dim = q.shape
+        num_kv_heads = k.shape[2]
+        if cu_seqlens is not None:
+            cu = cu_seqlens.to(device=q.device, dtype=torch.int32).reshape(-1)
+        else:
+            cu = torch.arange(bsz + 1, dtype=torch.int32, device=q.device) * seq_len
+
+        default_scale = head_dim**-0.5
+        if not math.isclose(self.scale, default_scale, rel_tol=1e-6):
+            q = q * (self.scale / default_scale)
+
+        q_flat = q.reshape(bsz * seq_len, num_heads, head_dim).contiguous()
+        k_flat = k.reshape(bsz * seq_len, num_kv_heads, head_dim).contiguous()
+        v_flat = v.reshape(bsz * seq_len, num_kv_heads, head_dim).contiguous()
+
+        op = TpuMMEncoderAttention._vision_op_v2
+        assert op is not None
+        out = op(q_flat, k_flat, v_flat, cu)
+        return out.reshape(bsz, seq_len, num_heads, head_dim)
 
     def _flash_attention(
         self,
