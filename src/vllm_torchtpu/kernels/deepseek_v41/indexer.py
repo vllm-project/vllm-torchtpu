@@ -92,14 +92,15 @@ def pipeline_score_topk(
 
 
 def pipeline_consume(
-    tiles: Sequence[tuple[int, int]],
-    score: Callable[[jax.Array, int], Any],
-    select: Callable[[int, int, Any], Any],
-    consume: Callable[[int, Any, Any, Any], tuple[Any, Any]],
+    tiles: Sequence[tuple],
+    score: Callable[..., Any],
+    select: Callable[..., Any],
+    consume: Callable[[Any, Any, Any, Any], tuple[Any, Any]],
     state: Any,
 ) -> Any:
-    """The bounded pipeline over ``tiles``, (first row, rows) in row order, with
-    each selection handed to a consumer; returns its final state.
+    """The bounded pipeline over ``tiles``, each (first row, rows, ...) as passed on
+    to ``score`` and, with the scores behind it, to ``select``, with each selection
+    handed to a consumer; returns its final state.
 
     ``consume(start, selected, state, following) -> (state, following)`` takes
     each tile's selection. ``following`` is the input of the pipeline's next
@@ -117,16 +118,16 @@ def pipeline_consume(
     if not 0 < len(tiles) <= _MAX_UNROLLED_TILES + 1:
         raise ValueError("A tile consumer needs the unrolled pipeline")
     with jax.named_scope("DSV41ScoreTopKBoundedPipeline"):
-        current = score(jnp.int32(tiles[0][0]), tiles[0][1])
+        current = score(jnp.int32(tiles[0][0]), *tiles[0][1:])
         previous = None
-        for tile, (start, rows) in enumerate(tiles[1:]):
+        for tile, (start, *what) in enumerate(tiles[1:]):
             prepared = jnp.int32(start)
             if previous is not None:
                 previous, current, prepared = lax.optimization_barrier(
                     (previous, current, prepared)
                 )
                 state, prepared = consume(tiles[tile - 1][0], previous, state, prepared)
-            following = score(prepared, rows)
+            following = score(prepared, *what)
             previous = select(*tiles[tile], current)
             current = following
         if previous is not None:

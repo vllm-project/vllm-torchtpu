@@ -29,6 +29,7 @@ from vllm_torchtpu.kernels.deepseek_v41.index_selection.selection import (
     TileBlocks,
     select_topk_indices,
 )
+from vllm_torchtpu.kernels.deepseek_v41.index_selection.shared import Plan
 
 from .indexer_select import (
     _compact_selected,
@@ -232,6 +233,7 @@ def select_dense_and_consume(
     block_size: int,
     score_width: int,
     consume: Callable,
+    plan: Plan | None = None,
 ) -> tuple[jax.Array, Any]:
     """Unordered dense selection whose IDs ``consume`` takes as they are selected.
 
@@ -255,6 +257,7 @@ def select_dense_and_consume(
         True,
         score_width,
         consume=consume,
+        plan=plan,
     )
 
 
@@ -276,6 +279,7 @@ def _select(
     unordered: bool,
     score_width: int,
     consume: Callable | None = None,
+    plan: Plan | None = None,
 ) -> tuple[jax.Array, Any]:
     """`select_indices_and_blocks`; with ``consume`` (dense selection only), the
     second result is the consumer's final state instead of the candidates."""
@@ -323,6 +327,7 @@ def _select(
             blocks=blocks,
             narrow_prefill=not candidate_write and not filter_candidates,
             consume=consume,
+            plan=plan,
         )
         return result if blocks or consume else (result, candidates)
 

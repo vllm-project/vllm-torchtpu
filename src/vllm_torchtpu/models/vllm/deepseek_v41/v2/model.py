@@ -20,6 +20,7 @@ from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphConfig
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.distributed import dp_step
+from vllm_torchtpu.kernels.deepseek_v41.index_selection import shared
 from vllm_torchtpu.kernels.experimental import decode_preparation
 from vllm_torchtpu.kernels.logits_head import (
     is_supported_shape as is_supported_logits_head_shape,
@@ -1253,10 +1254,11 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
             # one: no host allocation and no H2D copy per step. With
             # TPU_MOE_SKIP_PADDED_TOKENS=0 the consumers see no mask either.
             is_padding=None,
+            # The plan of shared index scoring is for the encoder's rows.
             additional_kwargs={
                 key: value
                 for key, value in context.additional_kwargs.items()
-                if key != "token_padding_mask"
+                if key not in ("token_padding_mask", shared.PLAN)
             }
             | {"deepseek_v41_replay_starts": replay_starts},
         )

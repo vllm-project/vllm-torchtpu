@@ -10,6 +10,7 @@ import jax.numpy as jnp
 import torch
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.distributed.ep_mesh import EP_AXIS_NAME
 from vllm_torchtpu.kernels.deepseek_v4.o_projection import wo_a_projection
 from vllm_torchtpu.kernels.deepseek_v41 import output_projection
 from vllm_torchtpu.kernels.deepseek_v41.csa2.cache import (
@@ -27,6 +28,7 @@ from vllm_torchtpu.kernels.deepseek_v41.csa2.pipeline import (
 from vllm_torchtpu.kernels.deepseek_v41.csa2.swa_metadata import (
     prepare_swa_metadata_tables,
 )
+from vllm_torchtpu.kernels.deepseek_v41.index_selection import shared
 from vllm_torchtpu.kernels.mla.paged_swa import (
     SwaPublishPlan,
     swa_plan_slots,
@@ -43,6 +45,8 @@ if TYPE_CHECKING:
     from .cache import PagedCacheRows
 
 _ops: dict[str, Any] = {}
+_SHARED_SELECTION = "shared_select_gather_attend"
+_shared_masks: tuple[int, ...] = ()  # set with that op (`build_shared_selection`)
 
 
 def _publish_main(
@@ -314,6 +318,7 @@ def _select_gather_attend(
     rope_rows: jax.Array,
     metadata: jax.Array,
     bounds: jax.Array,
+    plan: jax.Array | None,
     layout_args: tuple[int, ...],
     topk: int,
     block_size: int,
@@ -324,6 +329,7 @@ def _select_gather_attend(
     scale: float,
     non_causal: bool,
     bq: int,
+    plan_masks: tuple[int, ...],
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     """Index selection, KV gather and attention of a source layer in one program.
 
@@ -333,7 +339,8 @@ def _select_gather_attend(
     other batches gather and attend the whole selection at once, as
     `_gather_attend` does. Returns the attention output, the selected logical
     IDs [T,512] for stage reuse, and the gathered words, scales and valid
-    counts.
+    counts. With ``plan`` (the words of `shared.Plan`, masks in ``plan_masks``)
+    it runs over the EP mesh, whose ranks may score each other's rows.
     """
     from .index_candidates import select_dense_and_consume
 
@@ -468,6 +475,10 @@ def _select_gather_attend(
         block_size,
         score_width,
         consume,
+        # A graph is traced once for all token buckets; this runs for each.
+        shared.Plan(plan, EP_AXIS_NAME, plan_masks)
+        if plan is not None and tokens == shared.ROWS
+        else None,
     )
     return output, mask(0, selected), words, gathered_scales, counts
 
@@ -656,8 +667,8 @@ def _project_out_pairs(
     return _project_out(output, wa, sa, wb, sb)
 
 
-def _manual_bridge(function, mesh, tensor_args, out_specs):
-    from jax.sharding import PartitionSpec as P
+def _manual_bridge(function, mesh, in_specs, out_specs):
+    tensor_args = len(in_specs)
 
     @functools.wraps(function)
     def call(*args):
@@ -666,7 +677,7 @@ def _manual_bridge(function, mesh, tensor_args, out_specs):
         return jax.shard_map(
             lambda *arrays: function(*arrays, *args[tensor_args:]),
             mesh=mesh,
-            in_specs=(P(),) * tensor_args,
+            in_specs=in_specs,
             out_specs=out_specs,
             check_vma=False,
         )(*args[:tensor_args])
@@ -764,7 +775,7 @@ def initialize_csa2_ops() -> None:
         (
             "select_gather_attend",
             _select_gather_attend,
-            (P(),) * 25 + (None,) * 10,
+            (P(),) * 26 + (None,) * 11,
             _fake_select_gather_attend,
         ),
         (
@@ -807,7 +818,7 @@ def initialize_csa2_ops() -> None:
         count = output_counts.get(name, 1)
         out_specs = P() if count == 1 else (P(),) * count
         bridge = _manual_bridge(
-            function, mesh, sum(spec is not None for spec in specs), out_specs
+            function, mesh, tuple(s for s in specs if s is not None), out_specs
         )
         op = pallas.jax_op(
             "pallas::dsv41v2_csa2_" + name,
@@ -1027,6 +1038,7 @@ def select_attention(
     ratio: int,
     scale: float,
     non_causal: bool,
+    plan: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """A source layer's index selection and attention (`_select_gather_attend`).
 
@@ -1038,7 +1050,10 @@ def select_attention(
     from . import attention_kernels
 
     assert main.scale is not None
-    output, records, words, scales, counts = _ops["select_gather_attend"](
+    if plan is not None and ratio != shared.KEY_TOKENS:
+        raise ValueError(f"Shared index scoring plans 2 tokens a key, not {ratio}")
+    name = "select_gather_attend" if plan is None else _SHARED_SELECTION
+    output, records, words, scales, counts = _ops[name](
         index_q,
         index_cache.banks,
         index_table.int(),
@@ -1064,6 +1079,7 @@ def select_attention(
         rope_rows,
         metadata.int(),
         bounds.int(),
+        plan,
         index_cache._layout_args(),
         topk,
         block_size,
@@ -1074,6 +1090,7 @@ def select_attention(
         scale,
         non_causal,
         6 if q.shape[0] <= 384 else 16,
+        () if plan is None else _shared_masks,
     )
     cache = attention_kernels._active_gathered_kv
     if cache is not None:
@@ -1123,6 +1140,39 @@ def chip_pair_ids() -> tuple[int, int]:
     from vllm_torchtpu.distributed.ep_mesh import ep_mesh_index
 
     return chip_pair_table()[ep_mesh_index()]
+
+
+def build_shared_selection() -> tuple[int, int, int]:
+    """Build ``select_gather_attend`` over the EP mesh, where ranks may score each
+    other's rows (TPU_DEEPSEEK_V41_SHARED_INDEX_SCORING); returns the xor masks of its
+    lanes. Every EP rank calls it once, before the first trace: a trace cannot build
+    the EP mesh."""
+    from jax.sharding import PartitionSpec as P
+    from torch_tpu._internal.pallas import jax_op
+
+    from vllm_torchtpu.compilation.moe_preprocessing import gather_topology
+    from vllm_torchtpu.compilation.moe_schedule import moe_schedule_suffix
+
+    from ..common.engram_columns import ep_mesh_and_chip_groups
+
+    global _shared_masks
+    mesh, _ = ep_mesh_and_chip_groups()
+    topology = gather_topology(mesh)
+    if topology is None:
+        raise RuntimeError("Shared index scoring needs the 8 ranks of a 2x2x1 v7x host")
+    x_mask, y_mask, die_mask = topology
+    rows = (P(EP_AXIS_NAME),)
+    op = jax_op(
+        f"pallas::dsv41v2_csa2_{_SHARED_SELECTION}{moe_schedule_suffix()}",
+        _manual_bridge(_select_gather_attend, mesh, rows * 26, rows * 5),
+        mesh=mesh,
+        input_partition_specs=cast(Any, rows * 26 + (None,) * 11),
+        output_partition_specs=cast(Any, rows * 5),
+    )
+    op.register_fake(_fake_select_gather_attend)
+    _ops[_SHARED_SELECTION] = op
+    _shared_masks = masks = die_mask, x_mask, y_mask
+    return masks
 
 
 # One op for every layer and token bucket; never evicted, or a rebuilt op

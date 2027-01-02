@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     TPU_DEEPSEEK_V41_ENGRAM_COLUMN_PARALLEL: bool = False
     TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT: bool = False
     TPU_DEEPSEEK_V41_QB_CHIP_SPLIT: bool = False
+    TPU_DEEPSEEK_V41_SHARED_INDEX_SCORING: bool = False
     TPU_DEEPSEEK_V41_DECODE_FUSION: str = "auto"
     TPU_DEEPSEEK_V41_INDEXER_ISSUE_DEPTH: int | None = None
     TPU_DEEPSEEK_V41_INDEXER_ISSUE_DEPTH: int | None = 8
@@ -643,6 +644,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # extra HBM. Every rank must run the same token bucket.
     "TPU_DEEPSEEK_V41_QB_CHIP_SPLIT": env_bool(
         "TPU_DEEPSEEK_V41_QB_CHIP_SPLIT", default=False
+    ),
+    # Prefill server of 8 lockstep ranks on one v7x host: in 2,048-row steps up to
+    # three ranks score 256-row chunks of the longest request of a busier one
+    # (index_selection/shared.py). Same ids. Every rank must set it.
+    "TPU_DEEPSEEK_V41_SHARED_INDEX_SCORING": env_bool(
+        "TPU_DEEPSEEK_V41_SHARED_INDEX_SCORING", default=False
     ),
     # DSv4.1 decode preparation region fusions (decode_preparation.admit).
     # "auto" (default): fuse measured decode buckets and log one warning per

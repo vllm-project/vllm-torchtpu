@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Order split-SC MoE submissions and independent scale layout copies, and
-start a chunked prefill kernel when its last activation gather lands.
+"""Order split-SC MoE submissions and independent scale layout copies, start a
+chunked prefill kernel when its last activation gather lands, and run index scoring
+under the exchanges of shared index scoring.
 
 Graph-only protobuf fields follow openxla/xla's xla/service/hlo.proto.
 Unknown fields (including layouts and backend configs) round-trip unchanged.
@@ -385,6 +386,40 @@ def _start_at_last_gather(
     return changed
 
 
+def _score_under_exchanges(by_id: dict[int, Any]) -> bool:
+    """Run index scoring inside the exchanges of shared index scoring.
+
+    Priced at nothing, the keys' exchange was submitted behind the score that is to
+    hide it. Every score that neither feeds an exchange nor reads it runs between
+    its submission and its completion: the first two own chunks under the keys, one
+    under the ids (index_selection/shared.py).
+    """
+    exchanges = [
+        node
+        for node in by_id.values()
+        if node.opcode == "async-start"
+        and any(name in node.metadata.op_name for name in ("shared_rows", "shared_ids"))
+    ]
+    for start in exchanges:
+        # Anew for each: an edge of one exchange orders a score against the next.
+        inputs = {
+            n: [*node.operand_ids, *node.control_predecessor_ids]
+            for n, node in by_id.items()
+        }
+        users: dict[int, list[int]] = {n: [] for n in by_id}
+        for n, deps in inputs.items():
+            for d in deps:
+                users[d].append(n)
+        done = next(n for n in users[start.id] if by_id[n].opcode == "async-done")
+        ordered = _reach([start.id], inputs) | _reach([done], users)
+        for n in by_id.keys() - ordered:
+            node = by_id[n]
+            if "logits_dense" in node.metadata.op_name and node.opcode == "custom-call":
+                node.control_predecessor_ids.append(start.id)
+                by_id[done].control_predecessor_ids.append(n)
+    return bool(exchanges)
+
+
 def rewrite_moe_schedule(blob: bytes) -> bytes | None:
     """Match by kernel operands, never frontend argument names or module order.
 
@@ -510,6 +545,8 @@ def rewrite_moe_schedule(blob: bytes) -> bytes | None:
         if _fill_metadata_waits(by_id, layers, kernels, positions):
             comp_changed = changed = True
         if _start_at_last_gather(by_id, kernels, multicore_done):
+            comp_changed = changed = True
+        if _score_under_exchanges(by_id):
             comp_changed = changed = True
         if comp_changed:
             _sort(comp, sequence, priorities)

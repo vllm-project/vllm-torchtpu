@@ -176,6 +176,7 @@ def _lockstep_runner(**kwargs):
             "_expert_relayout": None,
             "_dp_step_index": 0,
             "_dp_step_open": False,
+            "_shared_scoring": None,
             "max_num_reqs": 12,
             "_warmup_dp_reqs_floor": 0,
             **kwargs,
@@ -264,6 +265,7 @@ def test_dp_step_agrees_two_steps_on_after_its_launches():
     runner = _lockstep_runner(
         _expert_relayout=Controller(),
         _dp_step_index=41,
+        _shared_scoring=None,
         max_num_tokens=2048,
         most_model_len=None,
         num_reqs_max_model_len=12,

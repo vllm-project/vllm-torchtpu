@@ -209,8 +209,10 @@ def _run(rank: int) -> None:
         for request in output.new:
             admitted[request.request_id] = step
         local = runner.step(output)
-        agreed = agreement.begin(local)
+        agreed = agreement.begin(local, [rank, -rank])
         relayout = agreement.relayout
+        # Only a step that agrees its own shape reduces this step's extra words.
+        assert agreement.extra == ([RANKS - 1, 0] if agreement.synchronous else [])
         # (b) This rank's work fits the step every rank runs.
         assert local.fits(agreed), (step, local, agreed)
         log.append((agreement.synchronous, tuple(agreed.encode()), relayout))
@@ -270,8 +272,9 @@ def test_blocking_reduce_agrees_every_step_before_its_launch():
     agreement = dp_step.StepAgreement(None, blocking_reduce)
     for step in range(3):
         local = dp_step.StepShape.local(10 + step, 1, 2, proposals=True)
-        agreed = agreement.begin(local)
+        agreed = agreement.begin(local, [7, step])
         assert agreement.synchronous and local.fits(agreed)
+        assert agreement.extra == [7, step]
         assert agreed.tokens == local.tokens + 8
         assert agreement.relayout == ((0, 0, 0) if step == 0 else (step, 0, -step))
         agreement.end(None, (step + 1, 0, -step - 1))

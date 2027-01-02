@@ -149,6 +149,7 @@ def _make_runner(
     )
     runner._vocab_parallel_rows = lambda: None
     runner._dp_step_agreed_ahead = False
+    runner._shared_scoring = None
     runner._dp_bound_next_step = types.MethodType(
         TPUModelRunner._dp_bound_next_step, runner
     )

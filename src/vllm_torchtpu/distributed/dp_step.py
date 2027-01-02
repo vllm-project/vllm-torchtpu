@@ -206,9 +206,16 @@ class StepAgreement:
         self.synchronous = True
         # The expert re-layout fields of the reduction the last `begin` read.
         self.relayout: tuple[int, ...] = (0, 0, 0)
+        # The reduced `extra` of the last `begin`; empty if agreed ahead.
+        self.extra: list[int] = []
 
-    def begin(self, local: StepShape) -> StepShape:
+    def begin(self, local: StepShape, extra: Sequence[int] = ()) -> StepShape:
         """This step's DP-wide shape.
+
+        Args:
+            local: this rank's shape.
+            extra: words every rank passes, as many on every step, reduced with
+                the shape (MAX) whenever this step agrees its own.
 
         Raises:
             RuntimeError: this rank's step exceeds the shape agreed AHEAD
@@ -216,11 +223,12 @@ class StepAgreement:
         """
         if self._blocking_reduce is not None:
             operand = torch.tensor(
-                [*local.encode(), *self._relayout_out], dtype=torch.int64
+                [*local.encode(), *self._relayout_out, *extra], dtype=torch.int64
             )
             self._blocking_reduce(operand)
             values = operand.tolist()
-            self.relayout = tuple(values[_WIDTH:])
+            self.relayout = tuple(values[_WIDTH : _WIDTH + 3])
+            self.extra = values[_WIDTH + 3 :]
             self.synchronous = True
             return StepShape.decode(values[:_WIDTH])
         agreed = None
@@ -230,8 +238,11 @@ class StepAgreement:
             if not values[0]:
                 agreed = StepShape.decode(values[1 : 1 + _WIDTH])
         self.synchronous = agreed is None
+        self.extra = []
         if agreed is None:
-            return StepShape.decode(self._all_reduce(local.encode()).wait())
+            values = self._all_reduce([*local.encode(), *extra]).wait()
+            self.extra = values[_WIDTH:]
+            return StepShape.decode(values[:_WIDTH])
         if not local.fits(agreed):
             raise RuntimeError(
                 f"DP step {local} exceeds the shape agreed {AHEAD} steps "

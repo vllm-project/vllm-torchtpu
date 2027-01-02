@@ -25,6 +25,7 @@ from vllm.v1.attention.backends.mla.sparse_swa import DeepseekV4SWACache
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.deepseek_v41 import output_projection
+from vllm_torchtpu.kernels.deepseek_v41.index_selection import shared
 from vllm_torchtpu.kernels.experimental import decode_preparation
 from vllm_torchtpu.kernels.mla import paged_swa
 from vllm_torchtpu.layers.adapter.linear_common import (
@@ -1803,6 +1804,11 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                                     ratio=self.compress_ratio,
                                     scale=self.scale,
                                     non_causal=non_causal,
+                                    plan=get_forward_context().additional_kwargs[
+                                        shared.PLAN
+                                    ]
+                                    if envs.TPU_DEEPSEEK_V41_SHARED_INDEX_SCORING
+                                    else None,
                                 )
                         selected = self._select_paged_indices(
                             qr,

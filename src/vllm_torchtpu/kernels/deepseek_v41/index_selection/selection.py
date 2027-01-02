@@ -17,7 +17,7 @@ from vllm_torchtpu.kernels.deepseek_v41.indexer import (
     pipeline_score_topk,
 )
 
-from . import block_topk, streaming_topk
+from . import block_topk, shared, streaming_topk
 from .fp8.cache import PackedFP8Layout
 from .fp8.dense_logits_v2 import fp8_paged_mqa_logits
 from .fp8.tuned import (
@@ -104,12 +104,15 @@ def select_topk_indices(
     blocks: TileBlocks | None = None,
     narrow_prefill: bool = True,
     consume: Callable | None = None,
+    plan: shared.Plan | None = None,
 ):
     """Select token IDs and optional block IDs. Requests ascend; padding trails.
 
     ``consume`` (see `pipeline_consume`) takes the selected token IDs:
     tile by tile in a pipelined prefill chunk, at once otherwise. The result
     is then the token IDs and the consumer's final state.
+
+    ``plan``: ranks may score chunks of one another's rows (`shared`).
     """
     tokens = q.shape[0]
     if consume is not None and (blocks is not None or not tokens):
@@ -140,7 +143,7 @@ def select_topk_indices(
         published = jnp.where(valid[:, None], published, -1)
         return token_ids, published
 
-    def select_width(width, prefill_chunk_rows=None, split_last=False):
+    def select_width(width, prefill_chunk_rows=None, split_last=False, plan=None):
         inputs = (q, weights, lengths)
         key_tile = paged_mqa_key_tile(
             width, layout.page_size, PACKED_FP8_MQA_CONFIG.key_tile
@@ -190,6 +193,7 @@ def select_topk_indices(
                 for x in inputs
             )
         tile_lengths = inputs[2]
+        own = inputs, banks, pages, query_offsets, layout
         tile_rows = chunk_rows if use_pipeline else rows
         maxima_block = blocks.block_size if blocks else _BLOCK_TOPK_BLOCK
         selection_block = None
@@ -232,10 +236,11 @@ def select_topk_indices(
             not publish or (topk + publish_block - 1) // publish_block <= publish
         )
 
-        def score(start, rows, group=None):
-            """Score `rows` queries from `start`; pipelined tiles share the inputs
-            (the scorer reads its rows from `query_start`), so no tile copies
-            its queries, weights and lengths out first."""
+        def score(start, rows, source, group=None):
+            """Score `rows` queries of `source` from `start`; pipelined tiles share
+            the inputs (the scorer reads its rows from `query_start`), so no tile
+            copies its queries, weights and lengths out first."""
+            inputs, banks, pages, query_offsets, layout = source
             queries, row_weights, row_lengths = inputs
             if not use_pipeline:
                 queries, row_weights, row_lengths = (
@@ -336,15 +341,15 @@ def select_topk_indices(
                 indices == 0, longest, jnp.where(indices == longest, 0, indices)
             )
 
-        def select_rows(start, rows, scores, group=None):
-            row_lengths = jax.lax.dynamic_slice_in_dim(tile_lengths, start, rows)
+        def select_rows(start, rows, source, scores, group=None):
+            row_lengths = jax.lax.dynamic_slice_in_dim(source[0][2], start, rows)
             if stream_select:
                 return select(scores, row_lengths, group)
             indices, published = from_scores(scores, row_lengths, start=start)
             return (indices, published) if blocks else indices
 
         def select_tile(tile, scores, group):
-            return select_rows(tile * tile_rows, tile_rows, scores, group)
+            return select_rows(tile * tile_rows, tile_rows, own, scores, group)
 
         output = jnp.full((padded, min(topk, width)), -1, jnp.int32)
         if blocks is not None:
@@ -379,18 +384,22 @@ def select_topk_indices(
                 inner, following = consume(start, selected, inner, following)
                 return (rows, inner), following
 
-            tiles = [(start, tile_rows) for start in range(0, padded, tile_rows)]
+            if plan is not None:
+                return shared.select_and_consume(
+                    plan, own, score, select_rows, consume_tile, (output, None)
+                )
+            tiles = [(start, tile_rows, own) for start in range(0, padded, tile_rows)]
             half = tile_rows // 2
             if split_last and half % query_tile == 0:
-                start, _ = tiles.pop()
-                tiles += [(start, half), (start + half, half)]
+                start, *_ = tiles.pop()
+                tiles += [(start, half, own), (start + half, half, own)]
             return pipeline_consume(
                 tiles, score, select_rows, consume_tile, (output, None)
             )
         selected = pipeline_score_topk(
             num_tiles,
             tile_rows,
-            lambda start, group: score(start, tile_rows, group),
+            lambda start, group: score(start, tile_rows, own, group),
             select_tile,
             output,
             bounded=bounded,
@@ -444,6 +453,13 @@ def select_topk_indices(
         branch = jnp.where(
             jnp.minimum(batch_max.max(), score_width) <= topk, 0, branch + 1
         )
+    if plan is not None:
+        shape = tokens, chunk, layout.page_size, len(banks)
+        if shape != (shared.ROWS, shared.CHUNK, shared.LANDING.page_size, 1):
+            raise ValueError(f"Rows, chunk, key page, banks {shape}: no shared scoring")
+        # Unlike the others, this branch trades with other ranks: all take it or none.
+        branch = jnp.where(plan.words[shared.MOVES] > 0, len(branches), branch)
+        branches.append(lambda: select_width(score_width, chunk, plan=plan))
     if len(branches) == 1:
         return branches[0]()
     return jax.lax.switch(branch, branches)

@@ -142,7 +142,7 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
 )
 from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
 from vllm_torchtpu.platforms.tpu_block_size_utils import unified_kv_layout_enabled
-from vllm_torchtpu.runner import dsv41_indexer_schedule
+from vllm_torchtpu.runner import dsv41_indexer_schedule, dsv41_shared_scoring
 from vllm_torchtpu.runner import min_tokens as min_tokens_mask
 from vllm_torchtpu.runner import utils as runner_utils
 from vllm_torchtpu.runner.kv_cache_manager import KVCacheManager
@@ -729,6 +729,8 @@ class TPUModelRunner(GPUModelRunner):
     # The language model whose vocab-parallel heads compute the target's
     # logits, set after load (`_init_vocab_parallel_logits`).
     _vocab_parallel_model: torch.nn.Module | None = None
+    # Shared index scoring of a DeepSeek V4.1 prefill server.
+    _shared_scoring: dsv41_shared_scoring.SharedScoring | None = None
     # The target's LM head split over the chip pair, a program of its own, set
     # after load (`_init_logits_head_pair`).
     _paired_logits: DirectCompiled | None = None
@@ -1704,10 +1706,19 @@ class TPUModelRunner(GPUModelRunner):
     def _may_reorder_batch(self, scheduler_output: "SchedulerOutput") -> None:
         super()._may_reorder_batch(scheduler_output)
         # vLLM refreshes sampling metadata immediately after this hook.
-        if self._indexer_schedule is None:
-            return
         batch = self.input_batch
         num_reqs = batch.num_reqs
+        sharing = self._shared_scoring
+        if sharing is not None and sharing.masks is not None:
+            # A rank gives the last chunks of this request: they are consumed last,
+            # when their ids are back.
+            heaviest = dsv41_shared_scoring.heaviest(
+                self._computed_and_scheduled(scheduler_output)
+            )
+            if heaviest not in (None, num_reqs - 1):
+                batch.swap_states(heaviest, num_reqs - 1)
+        if self._indexer_schedule is None:
+            return
         drafts = scheduler_output.scheduled_spec_decode_tokens
         if num_reqs < 2 or len(drafts) < num_reqs:
             return
@@ -1725,6 +1736,18 @@ class TPUModelRunner(GPUModelRunner):
         lengths = [int(n) + width for n in batch.num_computed_tokens_cpu[:num_reqs]]
         for dst, src in self._indexer_schedule(lengths):
             batch.swap_states(dst, src)
+
+    def _computed_and_scheduled(
+        self, scheduler_output: "SchedulerOutput"
+    ) -> list[tuple[int, int]]:
+        """Every request's computed and scheduled tokens, in batch order."""
+        batch = self.input_batch
+        return [
+            (int(computed), scheduler_output.num_scheduled_tokens[req_id])
+            for req_id, computed in zip(
+                batch.req_ids[: batch.num_reqs], batch.num_computed_tokens_cpu
+            )
+        ]
 
     def _reorder_batch_for_rpa(
         self, scheduler_output: "SchedulerOutput"
@@ -4035,10 +4058,13 @@ class TPUModelRunner(GPUModelRunner):
         # True for an idle rank (execute_dummy_batch): it must not veto. An
         # all-idle step reduces to True but runs no target chunk (0 chunks).
         shard_samples: bool = True,
+        requests: Sequence[tuple[int, int]] = (),
     ) -> "tuple[int | None, int]":
         """Return the DP-wide padded token bucket and forward chunk count.
 
         Opens the step that `_dp_end_step` closes after its last launch.
+        ``requests``: (computed, scheduled) tokens of the batch, for
+        `dsv41_shared_scoring`.
         """
         self._draft_proposals_needed = needs_draft_proposals
         self._draft_context_needed = needs_draft_context
@@ -4049,6 +4075,7 @@ class TPUModelRunner(GPUModelRunner):
         # num_tokens_across_dp, so set_forward_context does not run a second
         # DP synchronization.
         agreement = self._dp_step_agreement()
+        sharing = self._shared_scoring
         agreed = agreement.begin(
             dp_step.StepShape.local(
                 int(local_num_tokens),
@@ -4058,8 +4085,11 @@ class TPUModelRunner(GPUModelRunner):
                 proposals=needs_draft_proposals,
                 context=needs_draft_context,
                 shard=shard_samples,
-            )
+            ),
+            sharing.extra(requests, local_num_chunks) if sharing is not None else (),
         )
+        if sharing is not None and agreement.extra:
+            sharing.agree(agreement.extra)
         if not agreement.synchronous:
             logger.info_once(
                 "DP lockstep: steps are agreed %d steps ahead, by an all-reduce "
@@ -4103,6 +4133,8 @@ class TPUModelRunner(GPUModelRunner):
             return
         self._dp_step_open = False
         self._dp_step_agreed_ahead = False
+        if self._shared_scoring is not None:
+            self._shared_scoring.reset()
         # Every rank reaches this point once per step, so a step-cadenced
         # collection lands on all of them at the same step index (at most
         # dp_step.AHEAD steps apart in time) instead of 32 independent pauses,
@@ -4121,6 +4153,8 @@ class TPUModelRunner(GPUModelRunner):
         each of this forward's stages at `num_tokens` rows."""
         if self._dp_step_agreed_ahead:
             get_forward_context().additional_kwargs[dp_step.AGREED_ROWS] = num_tokens
+        if self._shared_scoring is not None:
+            self._shared_scoring.publish(self.device)
 
     def _dp_step_agreement(self) -> dp_step.StepAgreement:
         if self._dp_agreement is None:
@@ -4308,6 +4342,7 @@ class TPUModelRunner(GPUModelRunner):
             shard_samples=self._shard_samples_eligible(
                 scheduler_output, local_num_chunks
             ),
+            requests=self._computed_and_scheduled(scheduler_output),
         )
         self._dp_step_num_chunks = target_num_chunks
 
@@ -5917,6 +5952,7 @@ class TPUModelRunner(GPUModelRunner):
         self._init_engram_column_parallel()
         self._init_output_projection_pairs()
         self._init_q_projection_pairs()
+        self._init_shared_scoring()
         self._init_logits_head_pair()
         if self._is_deepseek_v41:
             depth = getattr(model, "token_lookback_depth", 0)
@@ -8884,6 +8920,31 @@ class TPUModelRunner(GPUModelRunner):
             self._lockstep_deepseek_v41(
                 "TPU_DEEPSEEK_V41_QB_CHIP_SPLIT"
             ).pair_q_projections()
+
+    def _init_shared_scoring(self) -> None:
+        enabled = envs.TPU_DEEPSEEK_V41_SHARED_INDEX_SCORING
+        transfer = self.vllm_config.kv_transfer_config
+        if not (
+            self._is_deepseek_v41
+            and self._dp_lockstep_enabled()
+            and utils.get_dp_size(self.parallel_config) == dsv41_shared_scoring.RANKS
+            and transfer is not None
+            and transfer.is_kv_producer
+            and not transfer.is_kv_consumer
+        ):
+            if enabled:
+                raise ValueError(
+                    "TPU_DEEPSEEK_V41_SHARED_INDEX_SCORING=1 is for a DeepSeek-V4.1 "
+                    "prefill server of 8 lockstep ranks"
+                )
+            return
+        from vllm_torchtpu.distributed.ep_mesh import ep_mesh_index
+        from vllm_torchtpu.models.vllm.deepseek_v41.v2 import csa2_adapter
+
+        masks = csa2_adapter.build_shared_selection() if enabled else None
+        # With the flag off too: every rank's agreement is as long as its peers'.
+        rank = cast(int, ep_mesh_index())
+        self._shared_scoring = dsv41_shared_scoring.SharedScoring(rank, masks)
 
     def _init_draft_projection_pairs(self, draft_model) -> None:
         """TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT and TPU_DEEPSEEK_V41_QB_CHIP_SPLIT
