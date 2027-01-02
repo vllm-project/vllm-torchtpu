@@ -446,7 +446,7 @@ class NativeScGatherTest(absltest.TestCase):
         unified_cache = jnp.asarray(unified_np)
         flat_tokens = unified_np.reshape(cache_tokens, 144)
         flat_nope = flat_tokens[:, :128]
-        flat_rope = flat_tokens[:, 128:]
+        flat_rope_u8 = np.pad(flat_tokens[:, 128:].view(np.uint8), ((0, 0), (0, 64)))
         edges = [0, 1, 63, 64, 65, 511, 512, 513, 1024, 1025, 1536, 2048]
         for rows in (16, 32, 48, 64):
             lengths = np.resize(np.array(edges, np.int32), rows)
@@ -520,7 +520,7 @@ class NativeScGatherTest(absltest.TestCase):
                         selected = idx.reshape(rows, -1, 4)[groups].ravel()
                         expected_rope = (
                             native_sc_cache_layout.pack_selected_rope_for_tc(
-                                flat_rope[selected]
+                                flat_rope_u8[selected]
                             )
                         )
                         np.testing.assert_array_equal(
