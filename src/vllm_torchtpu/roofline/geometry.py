@@ -530,6 +530,11 @@ def resolve_model_identity(
     scopes = (text_cfg, config) if text_cfg is not config else (text_cfg,)
     is_causal = _first_non_none(scopes, "is_causal")
     model_type = str(_first_non_none(scopes, "model_type") or "").strip().lower()
+    top_model_type = (
+        str(config.get("model_type") or "").strip().lower()
+        if text_cfg is not config
+        else ""
+    )
     architectures = _resolve_architectures(config, text_cfg)
     hf_repo = _normalize_hf_repo_ref(model_ref)
     repo_canonical = (
@@ -551,6 +556,13 @@ def resolve_model_identity(
         msg = (
             f"Unrecognized or unsupported model_type {model_type!r}; fails closed. "
             f"Supported models: {_supported_repos_summary()}"
+        )
+        raise UnsupportedArchitectureError(msg)
+    if top_model_type and top_model_type not in spec.model_types:
+        msg = (
+            f"Unrecognized or mismatched top-level model_type {top_model_type!r} "
+            f"for canonical model {spec.canonical_id!r}; expected one of "
+            f"{list(spec.model_types)!r}"
         )
         raise UnsupportedArchitectureError(msg)
 

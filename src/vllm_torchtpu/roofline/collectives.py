@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 
 Kind = Literal["ar", "ag", "rs", "push", "a2a", "p2p"]
 Algo = Literal["one_shot", "two_shot", "ring"]
+VALID_AR_ALGOS: frozenset[str] = frozenset({"one_shot", "two_shot", "ring"})
 
 _MIN_BISECT_EXTENT: int = 2
 _BISECT_DIVISOR: int = 2
@@ -42,6 +43,15 @@ class CollectiveConfig:
 
     algo: Algo = "one_shot"
     ranks_per_chip: int | None = None
+
+    def __post_init__(self) -> None:
+        """Validate collective algorithm name."""
+        if self.algo not in VALID_AR_ALGOS:
+            msg = (
+                f"CollectiveConfig.algo must be one of {sorted(VALID_AR_ALGOS)}, "
+                f"got {self.algo!r}"
+            )
+            raise ValueError(msg)
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,6 +135,31 @@ def _pack_group_within_bounds(
     return (packed[0], packed[1], packed[2], packed[3])
 
 
+def _topology_submesh_bounds(
+    group: int,
+    topology: SliceTopology,
+    ranks_per_chip: int | None,
+    mesh_axes: tuple[int, int, int, int] | None = None,
+) -> tuple[int, int, int, int]:
+    """Return the 4-axis bounds that `group` ranks may occupy on `topology`.
+
+    `mesh_axes` is used when its capacity is a multiple of `group` and its
+    intra-chip extent fits the per-chip rank cap. Otherwise the bounds are the
+    whole slice with the intra-chip axis capped at `ranks_per_chip` (`None`
+    keeps all `topology.cores_per_chip` cores).
+    """
+    max_intra = (
+        topology.cores_per_chip
+        if ranks_per_chip is None
+        else min(topology.cores_per_chip, max(1, ranks_per_chip))
+    )
+    if mesh_axes is not None:
+        capacity = mesh_axes[0] * mesh_axes[1] * mesh_axes[2] * mesh_axes[3]
+        if mesh_axes[0] <= max_intra and group <= capacity and capacity % group == 0:
+            return mesh_axes
+    return (max_intra, *topology.chip_axes)
+
+
 def submesh_for_group(
     group: int,
     topology: SliceTopology | None,
@@ -141,17 +176,17 @@ def submesh_for_group(
             f"({topology.num_cores} cores)"
         )
         raise ValueError(msg)
-    if mesh_axes is not None:
+    if topology is not None:
+        bounds = _topology_submesh_bounds(group, topology, ranks_per_chip, mesh_axes)
+    elif mesh_axes is not None:
         capacity = mesh_axes[0] * mesh_axes[1] * mesh_axes[2] * mesh_axes[3]
-        if group <= capacity and capacity % group == 0:
-            bounds = mesh_axes
-        elif topology is not None:
-            bounds = (topology.cores_per_chip, *topology.chip_axes)
-        else:
+        if group > capacity or capacity % group != 0:
             msg = f"Collective group {group} exceeds submesh bounds {mesh_axes}"
             raise ValueError(msg)
-    elif topology is not None:
-        bounds = (topology.cores_per_chip, *topology.chip_axes)
+        if mesh_axes[0] > max(1, eff_ranks):
+            intra_chip_degree = math.gcd(group, eff_ranks)
+            return (intra_chip_degree, group // intra_chip_degree, 1, 1)
+        bounds = mesh_axes
     else:
         intra_chip_degree = math.gcd(group, eff_ranks)
         return (intra_chip_degree, group // intra_chip_degree, 1, 1)
@@ -171,7 +206,7 @@ def outer_submesh_for_group(
         return (1, 1, 1, 1)
     eff_inner = max(1, inner_group)
     if topology is not None:
-        bounds = (topology.cores_per_chip, *topology.chip_axes)
+        bounds = _topology_submesh_bounds(group, topology, ranks_per_chip)
     else:
         intra_chip_degree = math.gcd(eff_inner * group, eff_ranks)
         bounds = (
@@ -248,14 +283,16 @@ def torus_collective_s(
     submesh_axes: tuple[int, int, int, int],
     chip: ChipSpec,
     topology: SliceTopology | None = None,
+    concurrent_groups_per_chip: int = 1,
 ) -> float:
     """Analytical torus floor across `(intra_chip_cores, chip_x, chip_y, chip_z)`.
 
-    Models one isolated collective group: when `intra_chip < chip.cores_per_chip`,
-    `cap_bw` scales to full chip ICI ingress (`chip.ici_bw * cores_per_chip`)
-    assuming sibling cores on the chip are idle rather than running a
-    concurrent collective. For `a2a`, enforces `lat_1p + collective_cut_bound_s`
-    so torus latency never falls below the physical bisection cut bound.
+    Models ``concurrent_groups_per_chip`` simultaneous off-chip collective groups
+    sharing one chip's ICI links (default ``1`` for an isolated group). When
+    ``intra_chip * concurrent_groups_per_chip < chip.cores_per_chip``, ``cap_bw``
+    scales to full chip ICI ingress divided by contention. For ``a2a`` and
+    ``push``, enforces ``lat_1p + conc * collective_cut_bound_s`` so torus
+    latency never falls below the physical bisection cut bound.
     """
     intra_chip, axis_x, axis_y, axis_z = submesh_axes
     group = intra_chip * axis_x * axis_y * axis_z
@@ -294,12 +331,9 @@ def torus_collective_s(
             ici_hops += extent - 1
             lanes_sum += 1
 
-    contention = float(max(1, intra_chip))
-    cap_bw = (
-        chip.ici_bw
-        if intra_chip >= chip.cores_per_chip
-        else chip.ici_bw * float(chip.cores_per_chip) / contention
-    )
+    conc = max(1, concurrent_groups_per_chip)
+    contention = float(max(1, intra_chip * conc))
+    cap_bw = chip.ici_bw * float(chip.cores_per_chip) / contention
     raw_bw = lanes_sum * chip.ici_link_bw / contention
     eff_bw = min(raw_bw, cap_bw) if math.isfinite(cap_bw) and cap_bw > 0.0 else raw_bw
 
@@ -319,7 +353,8 @@ def torus_collective_s(
         return max(
             phase_s,
             lat_1p
-            + collective_cut_bound_s(kind, payload_bytes, submesh_axes, chip, topology),
+            + float(conc)
+            * collective_cut_bound_s(kind, payload_bytes, submesh_axes, chip, topology),
         )
     return float(AR_PHASES) * phase_s if kind == "ar" else phase_s
 
@@ -672,27 +707,30 @@ def min_collective_cut_bound_s(
     eff_ranks = (
         opts.ranks_per_chip if opts.ranks_per_chip is not None else chip.cores_per_chip
     )
-    if opts.mesh_axes is not None:
-        capacity = (
-            opts.mesh_axes[0]
-            * opts.mesh_axes[1]
-            * opts.mesh_axes[2]
-            * opts.mesh_axes[3]
-        )
-        if group <= capacity and capacity % group == 0:
-            bounds = opts.mesh_axes
-        elif opts.topology is not None:
-            bounds = (opts.topology.cores_per_chip, *opts.topology.chip_axes)
-        else:
-            bounds = opts.mesh_axes
-    elif opts.topology is not None:
-        bounds = (opts.topology.cores_per_chip, *opts.topology.chip_axes)
+    mesh_axes = opts.mesh_axes
+    if opts.topology is not None:
+        bounds = _topology_submesh_bounds(group, opts.topology, eff_ranks, mesh_axes)
     else:
-        submesh = submesh_for_group(group, None, eff_ranks, None)
-        return (_scaled_cut_bound_s(kind, payload_bytes, submesh, chip, opts), submesh)
+        capacity = (
+            mesh_axes[0] * mesh_axes[1] * mesh_axes[2] * mesh_axes[3]
+            if mesh_axes is not None
+            else 0
+        )
+        if (
+            mesh_axes is None
+            or mesh_axes[0] > max(1, eff_ranks)
+            or group > capacity
+            or capacity % group != 0
+        ):
+            submesh = submesh_for_group(group, None, eff_ranks, mesh_axes)
+            return (
+                _scaled_cut_bound_s(kind, payload_bytes, submesh, chip, opts),
+                submesh,
+            )
+        bounds = mesh_axes
     candidates = _valid_submesh_factorizations(group, bounds)
     if not candidates:
-        submesh = submesh_for_group(group, opts.topology, eff_ranks, opts.mesh_axes)
+        submesh = submesh_for_group(group, opts.topology, eff_ranks, mesh_axes)
         return (_scaled_cut_bound_s(kind, payload_bytes, submesh, chip, opts), submesh)
     best_s = math.inf
     best_submesh = candidates[0]
