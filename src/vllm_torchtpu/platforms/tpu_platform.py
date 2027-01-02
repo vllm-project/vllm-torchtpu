@@ -49,6 +49,9 @@ from vllm_torchtpu.distributed.kv_transfer.connector_names import (
 from vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation import (
     validate_raiden_pd_config,
 )
+from vllm_torchtpu.dtype_utils import (
+    is_turboquant_kv_cache_dtype as _is_turboquant_cache_dtype,
+)
 from vllm_torchtpu.gqa_head_padding import pads_query_heads
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.model_loader_patches import (
@@ -1278,6 +1281,7 @@ class TpuPlatform(Platform):
         for key in (
             additional_config_flags.DENSE_SEQUENCE_PARALLEL_KEY,
             additional_config_flags.FUSED_RMSNORM_FP8_KEY,
+            additional_config_flags.FUSED_GATED_MLP_FP8_KEY,
             additional_config_flags.SEQUENCE_PARALLEL_PREFILL_KEY,
             additional_config_flags.SEQUENCE_PARALLEL_VISION_KEY,
             additional_config_flags.MOE_REMOTE_SCATTER_KEY,
@@ -1323,6 +1327,16 @@ class TpuPlatform(Platform):
                 "Pathways is not supported by vllm-torchtpu. "
                 "Unset VLLM_TPU_USING_PATHWAYS."
             )
+        cache_dtype = vllm_config.cache_config.cache_dtype
+        if isinstance(cache_dtype, str) and cache_dtype.lower().strip().startswith(
+            "turboquant_"
+        ):
+            from vllm_torchtpu.layers.adapter.turboquant_config import (
+                check_turboquant_config,
+            )
+
+            check_turboquant_config(vllm_config)
+
         parallel_config = vllm_config.parallel_config
         scheduler_config = vllm_config.scheduler_config
         # TPU's page geometry and block-size selection depend on layout while
@@ -1361,7 +1375,13 @@ class TpuPlatform(Platform):
         else:
             backend = PallasAttentionBackend
         supported = [layout.name for layout in backend.supported_kv_cache_layouts()]
-        if vllm_config.model_config is not None and any(
+        if (
+            _is_turboquant_cache_dtype(cache_dtype)
+            and vllm_config.model_config is not None
+            and not vllm_config.model_config.use_mla
+        ):
+            supported = [layout for layout in supported if layout in ("LBHNC", "BLHNC")]
+        elif vllm_config.model_config is not None and any(
             arch in vllm_config.model_config.architectures
             for arch in ("DeepseekV4ForCausalLM", "DeepseekV41ForCausalLM")
         ):
@@ -2003,13 +2023,28 @@ class TpuPlatform(Platform):
 
     @classmethod
     def register_custom_kv_cache_specs(cls, vllm_config: VllmConfig) -> None:
-        # Unconditional: the manager is only used for the specs the runner
-        # emits where it owns the GDN/KDA state slots (core/runner_slot_mamba.py).
+        # Unconditional: the managers are only used for the specs the runner
+        # emits where it owns the GDN/KDA state slots (core/runner_slot_mamba.py)
+        # or retains Mamba checkpoints (core/mamba_checkpoint_retention.py).
+        from vllm_torchtpu.core.mamba_checkpoint_retention import (
+            register_retained_checkpoint_mamba_spec,
+        )
         from vllm_torchtpu.core.runner_slot_mamba import (
             register_runner_slot_mamba_spec,
         )
 
         register_runner_slot_mamba_spec()
+        register_retained_checkpoint_mamba_spec()
+
+    @classmethod
+    def get_kv_cache_config_builder_cls(cls, vllm_config: VllmConfig) -> str:
+        # TODO(https://github.com/vllm-project/vllm/issues/54106): Remove once
+        # upstream vLLM supports configurable GCD uniform-page group sizing.
+        from vllm_torchtpu import model_features
+
+        if model_features.current().kv_cache_group_size_rule == "gcd":
+            return "vllm_torchtpu.runner.kv_group_size.TpuKVCacheConfigBuilder"
+        return super().get_kv_cache_config_builder_cls(vllm_config)
 
 
 def _get_exponential_token_paddings(

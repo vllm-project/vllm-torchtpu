@@ -23,7 +23,9 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 # Sequence parallelism for dense tensor-parallel decoder layers (wired for
-# dense per-channel or per-tensor FP8 Gemma 4). Off by default.
+# dense per-channel/per-tensor FP8 or unquantized bf16 Gemma 4; unquantized
+# linears gather bf16 rows without FP8 quantization or the single-shot decode
+# kernel). Off by default.
 DENSE_SEQUENCE_PARALLEL_KEY = "tpu_dense_sequence_parallel"
 # Hierarchical reduce-scatter + residual epilogue mode ("off"|"bf16"|"fp8")
 # when `tpu_dense_sequence_parallel` is enabled. Off by default.
@@ -87,6 +89,14 @@ MOE_FUSED_EP_BF16_KEY = "tpu_moe_fused_ep_bf16"
 
 # Opt-in tokamax Batched RPA for dense Qwen4Exp attention layers. Off by default.
 ATTN_BATCHED_RPA_KEY = "tpu_attn_batched_rpa"
+
+# Opt-in fused Pallas gated-MLP activation + dynamic FP8 quantization ahead of
+# per-channel or per-tensor FP8 down_proj on TPU v7x (Gemma 4). Off by default:
+# the fused kernel is not bit-identical to the unfused path.
+# TODO(#5221): flip the default on TPU v7x once throughput, HBM, and eval
+# parity are validated across supported Gemma 4 TP configs and nightly CI is
+# clean, or remove this key once FP8 MLP fusion paths are consolidated.
+FUSED_GATED_MLP_FP8_KEY = "tpu_fused_gated_mlp_fp8"
 
 # PrefixAwareScheduler also counts the prompt tokens an `ExternalPrefixProbe`
 # KV connector (host offload) could load as warm. Off by default because host

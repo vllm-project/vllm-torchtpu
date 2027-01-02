@@ -19,9 +19,11 @@ it still refuses. None of this needs a TPU: the refusals are decided before any
 op is built, and the one path that does build stops at `_build_op`.
 """
 
+import contextlib
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import jax.experimental.pallas.tpu as pltpu
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -82,6 +84,7 @@ def _prebuild(
     smem_bytes=1024 * 1024,
     ep_order=None,
     replica_groups=((0,), (1,)),
+    tpu_info=None,
     build_op=None,
     **kwargs,
 ):
@@ -94,6 +97,11 @@ def _prebuild(
     """
     mesh = SimpleNamespace(shape={bridge.EP_AXIS_NAME: _STUB_EP}) if has_mesh else None
     build_op = build_op or (lambda *_args, **_kwargs: "op")
+    tpu_info_patch = (
+        patch.object(bridge, "tpu_info_or_none", return_value=tpu_info)
+        if tpu_info is not None
+        else contextlib.nullcontext()
+    )
     with (
         patch.object(bridge, "build_ep_mesh", return_value=mesh),
         patch.object(bridge, "ep_mesh_index", return_value=0),
@@ -101,11 +109,18 @@ def _prebuild(
         patch.object(bridge, "ep_token_replica_groups", return_value=replica_groups),
         patch.object(bridge, "_max_node_tokens", return_value=node_tokens),
         patch.object(bridge, "_smem_capacity_bytes", return_value=smem_bytes),
+        tpu_info_patch,
         patch.object(bridge, "_build_op", side_effect=build_op),
     ):
         defaults = dict(topk=2, renormalize=True, activation="silu")
         defaults.update(kwargs)
         return bridge.prebuild_fused_moe_ep(layer, **defaults)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_tpu_info(monkeypatch):
+    """Keep host chip queries out of CPU admission tests across the module."""
+    monkeypatch.setattr(bridge, "tpu_info_or_none", lambda: None)
 
 
 @pytest.fixture(autouse=True)
@@ -131,6 +146,54 @@ def _armed():
 
 def test_arms_on_a_supported_layer():
     assert _prebuild(_layer()) == "op"
+
+
+def test_refuses_chip_with_non_matching_sublanes():
+    fp8_layer = _layer()
+    fp4_layer = _fp4_layer()
+    matching_info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    mismatch_info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_8T, 1)
+    assert matching_info.get_sublane_tiling(jnp.uint32) == bridge.U32_SUBLANE_TILE
+    assert mismatch_info.get_sublane_tiling(jnp.uint32) == 16
+
+    assert (
+        _prebuild(fp4_layer, weight_format="fp4", rhs_qb=512, tpu_info=matching_info)
+        == "op"
+    )
+    assert (
+        _prebuild(fp4_layer, weight_format="fp4", rhs_qb=512, tpu_info=mismatch_info)
+        is None
+    )
+    assert _prebuild(fp8_layer, tpu_info=mismatch_info) == "op"
+
+    with patch.object(bridge, "tpu_info_or_none", return_value=mismatch_info):
+        reason = bridge.fused_moe_ep_unsupported_reason(
+            fp4_layer,
+            (
+                fp4_layer.w13_weight,
+                fp4_layer.w2_weight,
+                fp4_layer.w13_weight_scale,
+                fp4_layer.w2_weight_scale,
+            ),
+            "silu",
+            weight_format="fp4",
+            rhs_qb=512,
+        )
+        assert (
+            bridge.fused_moe_ep_unsupported_reason(
+                fp8_layer,
+                (
+                    fp8_layer.w13_weight,
+                    fp8_layer.w2_weight,
+                    fp8_layer.w13_weight_scale_inv,
+                    fp8_layer.w2_weight_scale_inv,
+                ),
+                "silu",
+            )
+            is None
+        )
+    assert reason is not None
+    assert "tiles them to 16" in reason
 
 
 def test_native_replica_groups_reach_prebuilt_op():

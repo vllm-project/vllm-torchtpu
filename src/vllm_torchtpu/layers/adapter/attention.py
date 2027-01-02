@@ -63,6 +63,7 @@ from vllm_torchtpu.distributed.dcp import get_dcp_group as _get_dcp_group
 from vllm_torchtpu.dtype_utils import (
     TPU_STR_DTYPE_TO_TORCH_DTYPE as TPU_STR_DTYPE_TO_TORCH_DTYPE,
 )
+from vllm_torchtpu.dtype_utils import is_turboquant_kv_cache_dtype
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
     DCP_AXIS_NAME,
     indexer_kv_layout,
@@ -102,6 +103,7 @@ from vllm_torchtpu.layers.adapter.cp_mla_attention import (
 )
 from vllm_torchtpu.layers.adapter.draft_dcp_attention import DraftDcpAttention
 from vllm_torchtpu.layers.adapter.pcp_kv_gather import is_pcp_kv_gather_metadata
+from vllm_torchtpu.layers.core import turboquant
 from vllm_torchtpu.layers.core.attention_interface import (
     attention,
     attention_bundled,
@@ -284,6 +286,27 @@ def _reshape_packed_kv_cache(kv_cache: jax.Array, shape: tuple[int, ...]) -> jax
     return packed.reshape(packed_shape).transpose(1, 2, 3, 0, 4)
 
 
+def _per_token_fp4_kv_cache_shape(
+    num_blocks: int,
+    block_size: int,
+    num_kv_heads: int,
+    head_size: int,
+    scale_dtype: jax.typing.DTypeLike = jax.numpy.bfloat16,
+) -> tuple[int, ...]:
+    """Packed `SEQ_ALONG_LANE` per-token FP4 (`uint8` + scale) page shape."""
+    return rpa_batched_wrapper.get_kv_cache_shape(
+        total_num_pages=num_blocks,
+        page_size=block_size,
+        actual_num_kv_heads=num_kv_heads,
+        actual_head_dim=head_size // 2,
+        kv_dtype=jax.numpy.uint8,
+        kv_layout=batched_rpa_configs.KVLayout.SEQ_ALONG_LANE,
+        chip_version=get_chip_version(),
+        use_per_token_scale=True,
+        scale_dtype=jax.numpy.dtype(scale_dtype),
+    )
+
+
 def _pallas_rpa_kernel_impl(
     kv_cache: jax.Array,
     query: jax.Array,
@@ -312,6 +335,7 @@ def _pallas_rpa_kernel_impl(
     subpage_split: int = 1,
     chunk_prefill_size: int | None = None,
     kv_update_only: bool = False,
+    turboquant_preset: str | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     pool_shape = kv_cache.shape
     # Fold the block-major pool's `(num_blocks, rows_per_block, *page)` layout so
@@ -321,7 +345,11 @@ def _pallas_rpa_kernel_impl(
         kv_cache = kernel_view(kv_cache)
     packed_pool_shape = None
     if kv_cache.ndim == 4:
-        if uses_seq_along_lane_kv_page(kv_layout, query.shape[2]):
+        if turboquant_preset is not None:
+            native_shape = _per_token_fp4_kv_cache_shape(
+                1, pool_shape[3], key.shape[1], query.shape[2]
+            )
+        elif uses_seq_along_lane_kv_page(kv_layout, query.shape[2]):
             native_shape = rpa_batched_wrapper.get_kv_cache_shape(
                 total_num_pages=1,
                 page_size=pool_shape[3],
@@ -388,6 +416,7 @@ def _pallas_rpa_kernel_impl(
         kv_layout=kv_layout,
         chunk_prefill_size=chunk_prefill_size,
         kv_update_only=kv_update_only,
+        turboquant_preset=turboquant_preset,
     )
     if len(pool_shape) == 4:
         # A 4-D pool is never block-major, so the ndim == 4 branch set this.
@@ -610,6 +639,7 @@ def _pallas_rpa_kernel_batched(
     kernel_options: tuple[str, ...] = (),
     kv_run_pages: int | None = None,
     rpa_kernel_module: str = SHARED_BATCHED_RPA_PACKAGE,
+    turboquant_preset: str | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Batched-RPA Pallas kernel entry — used by
     `PallasBatchedRPAAttentionBackendImpl`. The batched RPA kernel module the
@@ -663,6 +693,7 @@ def _pallas_rpa_kernel_batched(
         kv_layout=kv_layout,
         block_major=block_major,
         subpage_split=subpage_split,
+        turboquant_preset=turboquant_preset,
     )
 
 
@@ -891,6 +922,11 @@ class PallasBatchedRPAAttentionBackend(PallasAttentionBackend):
     for every multiple of 128 listed below.
     """
 
+    supported_kv_cache_dtypes = [
+        *PallasAttentionBackend.supported_kv_cache_dtypes,
+        *turboquant.GQA_TURBOQUANT_PRESETS,
+    ]
+
     @staticmethod
     def get_name() -> str:
         return "CUSTOM"
@@ -954,6 +990,15 @@ class PallasBatchedRPAAttentionBackend(PallasAttentionBackend):
             return PallasAttentionBackend.get_kv_cache_shape(
                 num_blocks, block_size, num_kv_heads, head_size, cache_dtype_str
             )
+        vllm_cfg = get_current_vllm_config_or_none()
+        if is_turboquant_kv_cache_dtype(cache_dtype_str) or (
+            cache_dtype_str is torch.uint8
+            and vllm_cfg is not None
+            and is_turboquant_kv_cache_dtype(vllm_cfg.cache_config.cache_dtype)
+        ):
+            return _per_token_fp4_kv_cache_shape(
+                num_blocks, block_size, num_kv_heads, head_size
+            )
         kv_layout = KV_LAYOUT_BY_VLLM_LAYOUT[
             get_current_vllm_config().cache_config.get_resolved_kv_cache_layout()
         ]
@@ -1014,6 +1059,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
     # from one read, so the kernel never reads the feature while tracing.
     _batched_rpa_module: str = SHARED_BATCHED_RPA_PACKAGE
     _batched_rpa_options: tuple[str, ...] = ()
+    _turboquant_preset: str | None = None
     # Kernel pages per manager block that decode steps copy with one DMA;
     # set by `set_kv_run_pages()` (shared feature batched_rpa_kv_page_runs).
     kv_run_pages: int | None = None
@@ -1075,12 +1121,26 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 "PallasAttentionBackendImpl"
             )
 
+        if is_turboquant_kv_cache_dtype(kv_cache_dtype) and not isinstance(
+            self, PallasBatchedRPAAttentionBackendImpl
+        ):
+            raise NotImplementedError(
+                f"TurboQuant KV cache ({kv_cache_dtype!r}) is not supported by "
+                f"{type(self).__name__}."
+            )
+
         self.kv_cache_quantized_dtype = None
         # Only set kv_cache_quantized_dtype for fp8 KV cache
         if _is_fp8_kv_cache_dtype(kv_cache_dtype):
             self.kv_cache_quantized_dtype = TPU_STR_DTYPE_TO_TORCH_DTYPE[
                 kv_cache_dtype.lower().strip()
             ]
+        self._turboquant_preset: str | None = (
+            kv_cache_dtype.lower().strip()
+            if isinstance(kv_cache_dtype, str)
+            and is_turboquant_kv_cache_dtype(kv_cache_dtype)
+            else None
+        )
 
         # Store sinks for attention sink optimization
         self.sinks = sinks
@@ -1259,6 +1319,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             self._batched_rpa_module,
             self._batched_rpa_options,
             self.kv_run_pages,
+            self._turboquant_preset,
         )
         existing = self._kernel_config_cache.get(config_key)
         if existing is not None:
@@ -1311,6 +1372,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             self._batched_rpa_module,
             self._batched_rpa_options,
             self.kv_run_pages,
+            self._turboquant_preset,
         )
         existing = self._kernel_registry.get(registry_key)
         if existing is not None:
@@ -1372,6 +1434,13 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 entry_kwargs["rpa_kernel_module"] = self._batched_rpa_module
             if chunk_prefill_size is not None:
                 entry_kwargs["chunk_prefill_size"] = chunk_prefill_size
+            if self._turboquant_preset is not None:
+                if "turboquant_preset" not in entry_params:
+                    raise NotImplementedError(
+                        f"TurboQuant KV cache ({self._turboquant_preset!r}) is not "
+                        f"supported by kernel {self._kernel_entry.__name__}."
+                    )
+                entry_kwargs["turboquant_preset"] = self._turboquant_preset
             if kv_update_only:
                 entry_kwargs["kv_update_only"] = True
             if block_major:
@@ -1998,12 +2067,15 @@ class PallasAttentionBackendImpl(AttentionImpl):
         # A layer writing its own native page is never padded, even when the
         # page is wider than head_size (the head_dim=64 page packs K and V along
         # its last axis). Only a page defined by another spec is padded.
-        native_page = PallasAttentionBackend.get_kv_cache_shape(
-            1, 1, self.num_kv_heads, self.head_size, kv_cache.dtype
-        )[2:]
-        pad_size = kv_page_head_padding(
-            tuple(kv_cache.shape[-3:]), native_page, pool_head_dim, self.head_size
-        )
+        if self._turboquant_preset is not None:
+            pad_size = 0
+        else:
+            native_page = PallasAttentionBackend.get_kv_cache_shape(
+                1, 1, self.num_kv_heads, self.head_size, kv_cache.dtype
+            )[2:]
+            pad_size = kv_page_head_padding(
+                tuple(kv_cache.shape[-3:]), native_page, pool_head_dim, self.head_size
+            )
         if pad_size:
             query = torch.nn.functional.pad(query, (0, pad_size))
             key = torch.nn.functional.pad(key, (0, pad_size))
@@ -2177,6 +2249,7 @@ class PallasMLAttentionBackend(AttentionBackend):
         "fp8_e4m3",
         "fp8_e5m2",
         "fp8_ds_mla",
+        *turboquant.TURBOQUANT_KV_CACHE_DTYPES,
     ]
 
     # DeepSeek-V4 MLA packed-cache constants (64-dim RoPE tail, 64-wide UE8M0 blocks).
@@ -2266,6 +2339,22 @@ class PallasMLAttentionBackend(AttentionBackend):
         )
 
     @staticmethod
+    def _sparse_mla_turboquant_preset(
+        cache_dtype_str: str | torch.dtype,
+        head_size: int | None = None,
+    ) -> str | None:
+        if head_size is not None and head_size != (
+            turboquant.MLA_TQ_LATENT_DIM
+            + PallasMLAttentionBackend._DS_MLA_ROPE_HEAD_DIM
+        ):
+            return None
+        from vllm_torchtpu.layers.adapter.turboquant_config import (
+            active_mla_turboquant_preset,
+        )
+
+        return active_mla_turboquant_preset(cache_dtype_str)
+
+    @staticmethod
     def get_sparse_kv_cache_specs(
         num_blocks: int,
         block_size: int,
@@ -2275,21 +2364,38 @@ class PallasMLAttentionBackend(AttentionBackend):
         """The (nope, rope) specs for one sparse-MLA layer."""
         rope_dim = PallasMLAttentionBackend._DS_MLA_ROPE_HEAD_DIM
         kv_packing = get_dtype_packing(_resolve_kv_cache_dtype(cache_dtype_str))
+        nope_layout = KVCacheLayout(envs.TPU_SPARSE_MLA_NOPE_LAYOUT)
+        rope_layout = KVCacheLayout(envs.TPU_SPARSE_MLA_ROPE_LAYOUT)
+        is_tq = PallasMLAttentionBackend._sparse_mla_turboquant_preset(
+            cache_dtype_str, head_size
+        )
+        if is_tq and (
+            nope_layout is not KVCacheLayout.SPARSECORE
+            or rope_layout is not KVCacheLayout.SPARSECORE
+        ):
+            raise NotImplementedError(
+                "TurboQuant sparse MLA requires TPU_SPARSE_MLA_NOPE_LAYOUT=sparsecore "
+                "and TPU_SPARSE_MLA_ROPE_LAYOUT=sparsecore, got "
+                f"{nope_layout.value} and {rope_layout.value}."
+            )
+        # 4-bit codes: 256 B NoPE + 2 B bf16 norm in the 128 B-aligned RoPE row.
+        nope_bytes = turboquant.MLA_TQ_NOPE_BYTES if is_tq else head_size - rope_dim
+        rope_bytes = rope_dim + 2 if is_tq else rope_dim
         return (
             SparseMLAKVCacheSpec.create(
                 KVCacheType.NOPE,
-                KVCacheLayout(envs.TPU_SPARSE_MLA_NOPE_LAYOUT),
+                nope_layout,
                 num_blocks,
                 block_size,
-                head_size - rope_dim,
+                nope_bytes,
                 kv_packing,
             ),
             SparseMLAKVCacheSpec.create(
                 KVCacheType.ROPE,
-                KVCacheLayout(envs.TPU_SPARSE_MLA_ROPE_LAYOUT),
+                rope_layout,
                 num_blocks,
                 block_size,
-                rope_dim,
+                rope_bytes,
                 kv_packing,
             ),
         )
@@ -2313,6 +2419,12 @@ class PallasMLAttentionBackend(AttentionBackend):
         head_size: int,
         cache_dtype_str: str | torch.dtype = "auto",
     ) -> int:
+        if PallasMLAttentionBackend._sparse_mla_turboquant_preset(
+            cache_dtype_str, head_size
+        ):
+            return PallasMLAttentionBackend.get_sparse_kv_cache_page_size_bytes(
+                block_size, head_size, cache_dtype_str
+            )
         dtype = _resolve_kv_cache_dtype(cache_dtype_str)
         shape = PallasMLAttentionBackend.get_kv_cache_shape(
             1,
@@ -2528,6 +2640,10 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                 )
             self._dcp_mesh = get_or_create_dcp_mesh()
 
+    @staticmethod
+    def _is_turboquant(layer: Any) -> bool:
+        return is_turboquant_kv_cache_dtype(getattr(layer, "kv_cache_dtype", None))
+
     def _get_kv_scales(
         self, layer: Any
     ) -> tuple[float | None, float | None, float | None]:
@@ -2651,6 +2767,20 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
 
         return mla_impl
 
+    def _sparse_mla_tq_params(
+        self, layer: Any
+    ) -> tuple[float | None, turboquant.TQTables | None]:
+        """Return `(k_scale, tq_tables)` shared by unsharded and DCP sparse MLA ops."""
+        k_scale = None
+        if layer.kv_cache_quantized_dtype is not None or self._is_turboquant(layer):
+            _, k_scale, _ = self._get_kv_scales(layer)
+            if k_scale is not None:
+                k_scale = float(k_scale)
+        tq_tables = (
+            turboquant.make_mla_latent_tables() if self._is_turboquant(layer) else None
+        )
+        return k_scale, tq_tables
+
     def _build_sparse_mla_op(self, layer: Any):
         from vllm_torchtpu.layers.core.attention_interface import sparse_mla_attention
 
@@ -2658,12 +2788,7 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
         gather_ring = sparse_mla_sc_gather_ring(
             cast("VllmConfig | None", vllm_context.vllm_config)
         )
-
-        # Per-tensor fp8 dequant scale for the packed nope cache -- the
-        # same checkpoint k_scale the dense path uses.
-        k_scale = None
-        if layer.kv_cache_quantized_dtype is not None:
-            _, k_scale, _ = self._get_kv_scales(layer)
+        k_scale, tq_tables = self._sparse_mla_tq_params(layer)
 
         def sparse_mla_attention_core_tpu(
             kv_cache_nope: jax.Array,
@@ -2681,6 +2806,7 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
             nope_spec, rope_spec = layer.mla_kv_spec
             # Recorded when the KV cache is allocated, which precedes tracing.
             allow_masked_dense = getattr(layer, "allow_masked_dense", False) is True
+            tq_prerotated = getattr(layer, "_tq_weights_rotated", False) is True
             return sparse_mla_attention(
                 ql_nope,
                 q_pe,
@@ -2700,6 +2826,8 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                 k_scale=k_scale,
                 allow_masked_dense=allow_masked_dense,
                 sparsecore_gather_ring=gather_ring,
+                tq_tables=tq_tables,
+                tq_prerotated=tq_prerotated,
             )
 
         op_name = f"pallas::sparse_mla_attention_{layer.layer_name.replace('.', '_')}"
@@ -2784,9 +2912,7 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
             cast("VllmConfig | None", get_vllm_model_wrapper_context().vllm_config)
         )
 
-        k_scale = None
-        if layer.kv_cache_quantized_dtype is not None:
-            _, k_scale, _ = self._get_kv_scales(layer)
+        k_scale, tq_tables = self._sparse_mla_tq_params(layer)
 
         def sparse_mla_attention_core_tpu_dcp(
             kv_cache_nope: jax.Array,
@@ -2802,6 +2928,7 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
             request_distribution: jax.Array,
         ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
             nope_spec, rope_spec = layer.mla_kv_spec
+            tq_prerotated = getattr(layer, "_tq_weights_rotated", False) is True
             return sparse_mla_attention_dcp(
                 ql_nope,
                 q_pe,
@@ -2822,6 +2949,8 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                 dcp_size=dcp_size,
                 interleave_size=interleave_size,
                 sparsecore_gather_ring=gather_ring,
+                tq_tables=tq_tables,
+                tq_prerotated=tq_prerotated,
             )
 
         op_name = (
@@ -3135,9 +3264,21 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
         input dtype), flattened to `[num_tokens, kv_lora_rank]` and
         `[num_tokens, qk_rope_head_dim]`.
 
+        Under TurboQuant only `k_pe` is quantized here (`kv_c_normed` stays in
+        its input dtype); packing the latent into 4-bit codes happens in
+        `_tq_pack_sparse_mla_latent` inside `sparse_mla_attention`.
+
         A writer that must store the same bytes as `forward` should call this too.
         """
-        if layer.kv_cache_quantized_dtype is not None:
+        if self._is_turboquant(layer):
+            # The latent is quantized to 4-bit codes inside the sparse op;
+            # only the RoPE key keeps the fp8 cache format.
+            _, k_scale, _ = self._get_kv_scales(layer)
+            assert k_scale is not None
+            k_pe, _ = quantize_kv(
+                torch.float8_e4m3fn, k_pe, value=None, k_scale=k_scale
+            )
+        elif layer.kv_cache_quantized_dtype is not None:
             _, k_scale, _ = self._get_kv_scales(layer)
             assert k_scale is not None
             kv_c_normed, _ = quantize_kv(

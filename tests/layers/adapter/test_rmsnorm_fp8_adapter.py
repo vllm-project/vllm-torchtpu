@@ -1055,8 +1055,18 @@ def test_armed_gemma4_layer_compiles_one_fullgraph_on_tpu(monkeypatch, tmp_path)
     assert [_fused_op_node_count(gm) for gm in traced_graphs] == [1]
 
 
+@pytest.mark.parametrize(
+    ("flag_key", "arm_fn_name"),
+    [
+        (additional_config_flags.FUSED_RMSNORM_FP8_KEY, "arm_gemma4_rmsnorm_fp8"),
+        (additional_config_flags.FUSED_GATED_MLP_FP8_KEY, "arm_gemma4_gated_mlp_fp8"),
+    ],
+    ids=["rmsnorm-fp8", "gated-mlp-fp8"],
+)
 @pytest.mark.parametrize("enabled", [True, False], ids=["flag-on", "flag-off"])
-def test_tpu_runner_load_model_arms_target_model_only(monkeypatch, enabled):
+def test_tpu_runner_load_model_arms_target_model_only(
+    monkeypatch, flag_key, arm_fn_name, enabled
+):
     """TPUModelRunner.load_model arms only self.model when opted in, never a drafter."""
     import contextlib
 
@@ -1076,7 +1086,7 @@ def test_tpu_runner_load_model_arms_target_model_only(monkeypatch, enabled):
 
     monkeypatch.setattr(
         gemma4_rmsnorm_patch,
-        "arm_gemma4_rmsnorm_fp8",
+        arm_fn_name,
         lambda m, cfg: armed_calls.append((m, cfg)) or 0,
     )
 
@@ -1119,9 +1129,7 @@ def test_tpu_runner_load_model_arms_target_model_only(monkeypatch, enabled):
     ):
         monkeypatch.setattr(tpu_runner.envs, flag, False)
 
-    additional_cfg = (
-        {additional_config_flags.FUSED_RMSNORM_FP8_KEY: True} if enabled else {}
-    )
+    additional_cfg = {flag_key: True} if enabled else {}
     vllm_cfg = SimpleNamespace(additional_config=additional_cfg)
     drafter = SimpleNamespace(draft_model=drafter_model)
     runner = SimpleNamespace(
