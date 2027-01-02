@@ -269,8 +269,49 @@ def calculate_block_sizes(
     else:
         aligned_kv_head_dim_val = utils.align_to(model_cfgs.head_dim, num_lanes)
 
-    def calculate_vmem_usage(batch_size: int, bq_sz: int, bkv_sz: int) -> int:
+    # Widths the compute estimate counts: (Q heads, loaded K/V width per token,
+    # m/l scratch lanes, acc scratch head dim). main's widths, which every
+    # generation's first search uses: unaligned Q heads, K only, and the
+    # scratch without its lane and head-dim widths.
+    previous_widths = (
+        model_cfgs.num_q_heads,
+        model_cfgs.num_kv_heads * aligned_head_dim,
+        1,
+        1,
+    )
+    # TPU v7x, the only generation these are timed on, counts Q heads, the
+    # loaded K/V slots and the m/l/acc scratch at the widths the kernel
+    # allocates; the K/V term is floored at the lane-aligned K-only count.
+    if serve_cfgs.kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
+        # Slots one KV head's K and V take in the layout, without bank padding.
+        kv_slots = aligned_num_kv_heads_x2
+        # Must match RpaConfigs.compute_kv_head_dim.
+        acc_scratch_head_dim = utils.align_to(
+            model_cfgs.head_dim, num_sublanes * packing_kv
+        )
+    else:
+        kv_slots = model_cfgs.num_kv_heads * 2
+        acc_scratch_head_dim = aligned_head_dim
+    allocated_widths = (
+        aligned_num_q_heads,
+        max(
+            kv_slots * aligned_kv_head_dim_val,
+            model_cfgs.num_kv_heads * aligned_head_dim,
+        ),
+        num_lanes,
+        acc_scratch_head_dim,
+    )
+    max_seq_len = serve_cfgs.pages_per_seq * serve_cfgs.page_size
+
+    def calculate_vmem_usage(
+        batch_size: int,
+        bq_sz: int,
+        bkv_sz: int,
+        widths: tuple[int, int, int, int],
+    ) -> int:
         """Given tile size, calculate VMEM usage of the kernel."""
+
+        estimate_num_q_heads, loaded_kv_width, lm_scratch_lanes, acc_head_dim = widths
 
         # Step 1: Calculate buffer sizes.
 
@@ -307,12 +348,14 @@ def calculate_block_sizes(
 
         # Step 2: Calculate worst case memory usage during computation.
 
-        # Calculate the size of loaded bq and bkv size.
-        loaded_bq_size = bq_sz * model_cfgs.num_q_heads * aligned_head_dim
-        loaded_bkv_size = bkv_sz * model_cfgs.num_kv_heads * aligned_head_dim
+        # Calculate the size of loaded bq and bkv.
+        loaded_bq_size = bq_sz * estimate_num_q_heads * aligned_head_dim
+        loaded_bkv_size = bkv_sz * loaded_kv_width
 
         # Calculate peak memory requirement of otuput - which is attention weight.
-        qk_size = bq_sz * bkv_sz * model_cfgs.num_q_heads
+        # Priced over the whole bq_sz at out_bytes, which also covers the fp32
+        # qk of one bq_c_sz chunk whenever bq_c_sz <= bq_sz / 2.
+        qk_size = bq_sz * bkv_sz * estimate_num_q_heads
 
         # Convert to bytes.
         loaded_bq_bytes = loaded_bq_size * q_bytes
@@ -344,12 +387,19 @@ def calculate_block_sizes(
         # Account for batch size.
         total_bytes *= batch_size
 
-        # Online-softmax scratch (m, l, and the output accumulator)
+        # Online-softmax scratch (m, l, and the output accumulator), allocated
+        # once for the kernel, so it stays outside the batch_size product.
         lm_array_size = (
-            model_cfgs.num_kv_heads * bq_sz * aligned_num_q_heads_per_kv_head
+            model_cfgs.num_kv_heads
+            * bq_sz
+            * aligned_num_q_heads_per_kv_head
+            * lm_scratch_lanes
         )
         acc_array_size = (
-            model_cfgs.num_kv_heads * bq_sz * aligned_num_q_heads_per_kv_head
+            model_cfgs.num_kv_heads
+            * bq_sz
+            * aligned_num_q_heads_per_kv_head
+            * acc_head_dim
         )
         # m and l scratches share the same shape.
         scratch_bytes = (2 * lm_array_size + acc_array_size) * out_bytes
@@ -371,6 +421,7 @@ def calculate_block_sizes(
 
     def find_best_block_sizes(
         max_batch_size: int,
+        widths: tuple[int, int, int, int],
         fixed_bq_sz: int | None = None,
         max_bkv_sz: int | None = None,
     ) -> configs.BlockSizes:
@@ -398,7 +449,7 @@ def calculate_block_sizes(
         # fits within VMEM limit.
         while (
             batch_size > 1
-            and calculate_vmem_usage(batch_size, bq_sz, bkv_sz)
+            and calculate_vmem_usage(batch_size, bq_sz, bkv_sz, widths)
             > capped_vmem_limit_bytes
         ):
             batch_size -= 1
@@ -410,9 +461,9 @@ def calculate_block_sizes(
             raise ValueError("Cannot find batch size that fits within VMEM limit.")
 
         # Step 2: Increase block sizes until the kernel is unable to fit into VMEM.
-        max_seq_len = serve_cfgs.pages_per_seq * serve_cfgs.page_size
         while (
-            calculate_vmem_usage(batch_size, bq_sz, bkv_sz) < capped_vmem_limit_bytes
+            calculate_vmem_usage(batch_size, bq_sz, bkv_sz, widths)
+            < capped_vmem_limit_bytes
             and bkv_sz <= max_seq_len
             and bkv_sz <= 4096  # TEMP PATCH
         ):
@@ -491,21 +542,82 @@ def calculate_block_sizes(
             max(bkv_stride, model_cfgs.sliding_window // 2),
             bkv_stride,
         )
-        # TODO(https://github.com/vllm-project/vllm-torchtpu/issues/5195):
-        # calculate_vmem_usage undercounts actual VMEM (~45.3 MiB estimated vs
-        # 67.87 MiB compiled for the Gemma 4 E4B (1792, 1792) prefill tile), so
-        # this cap only avoids that tile for sliding_window == 512.
         if model_cfgs.sliding_window == 512:
             prefill_max_bkv_sz = utils.align_to(model_cfgs.sliding_window, bkv_stride)
 
     decode_block_sizes = find_best_block_sizes(
-        decode_batch_size, decode_query_size, max_bkv_sz=decode_max_bkv_sz
+        decode_batch_size,
+        previous_widths,
+        decode_query_size,
+        max_bkv_sz=decode_max_bkv_sz,
     )
     prefill_block_sizes = find_best_block_sizes(
-        prefill_batch_size, max_bkv_sz=prefill_max_bkv_sz
+        prefill_batch_size, previous_widths, max_bkv_sz=prefill_max_bkv_sz
     )
+    if tpu_info.generation != 7:
+        return decode_block_sizes, prefill_block_sizes
 
-    return decode_block_sizes, prefill_block_sizes
+    def fits_mixed_schedule(block: configs.BlockSizes) -> bool:
+        """Whether the MIXED schedule holds the (query block, KV block) pairs
+        of one `total_q_tokens` sequence ending at `max_seq_len`, with the KV
+        blocks each query block reads as the schedule's q_loop bounds them."""
+        cfgs = configs.RpaConfigs(
+            block=block,
+            model=model_cfgs,
+            serve=serve_cfgs,
+            mode=configs.RpaCase.MIXED,
+            vmem_limit_bytes=vmem_limit_bytes,
+        )
+        capacity = (
+            cfgs.max_steps_ub * cfgs.max_schedule_size_multiplier * block.batch_size
+        )
+        q_len = min(serve_cfgs.total_q_tokens, max_seq_len)
+        prefix = max_seq_len - q_len
+        # CACHE_ONLY reads the cached prefix alone.
+        k_len = prefix
+        if serve_cfgs.attention_scope != configs.AttentionScope.CACHE_ONLY:
+            k_len = max_seq_len
+        num_k = pl.cdiv(k_len, block.bkv_sz)
+        pairs = 0
+        for start in range(0, q_len, block.bq_sz):
+            end_k = num_k
+            if model_cfgs.causal:
+                end_k = min(
+                    num_k,
+                    pl.cdiv(prefix + min(start + block.bq_sz, q_len), block.bkv_sz),
+                )
+            start_k = 0
+            if model_cfgs.sliding_window is not None:
+                start_k = (
+                    max(0, prefix + start - model_cfgs.sliding_window + 1)
+                    // block.bkv_sz
+                )
+            if serve_cfgs.attention_scope == configs.AttentionScope.NEW_TOKENS_ONLY:
+                start_k = max(start_k, prefix // block.bkv_sz)
+            pairs += max(0, end_k - start_k)
+        return pairs <= capacity
+
+    # The allocated widths only shrink tiles: a lower batch_size must not let
+    # bkv_sz grow past the previous estimate's. Keep the previous prefill tile
+    # when only the shrunk one overruns the schedule, since the runner does not
+    # refuse such a step.
+    v7x_decode_block_sizes = find_best_block_sizes(
+        decode_batch_size,
+        allocated_widths,
+        decode_query_size,
+        max_bkv_sz=decode_block_sizes.bkv_sz,
+    )
+    v7x_prefill_block_sizes = find_best_block_sizes(
+        prefill_batch_size,
+        allocated_widths,
+        max_bkv_sz=prefill_block_sizes.bkv_sz,
+    )
+    if fits_mixed_schedule(v7x_prefill_block_sizes) or not fits_mixed_schedule(
+        prefill_block_sizes
+    ):
+        prefill_block_sizes = v7x_prefill_block_sizes
+
+    return v7x_decode_block_sizes, prefill_block_sizes
 
 
 @jax.jit(

@@ -33,6 +33,7 @@ def _create_mock_tpu_info(
     num_sublanes: int = 8,
     mxu_column_size: int = 128,
     vmem_capacity_bytes: int = 64 * 1024 * 1024,
+    smem_capacity_bytes: int = 1024 * 1024,
     fp8_ops_per_second: int = 2,
     bf16_ops_per_second: int = 1,
 ):
@@ -43,6 +44,7 @@ def _create_mock_tpu_info(
     mock.num_sublanes = num_sublanes
     mock.mxu_column_size = mxu_column_size
     mock.vmem_capacity_bytes = vmem_capacity_bytes
+    mock.smem_capacity_bytes = smem_capacity_bytes
     mock.fp8_ops_per_second = fp8_ops_per_second
     mock.bf16_ops_per_second = bf16_ops_per_second
     return mock
@@ -202,11 +204,12 @@ def test_swa_512_caps_decode_and_prefill_on_v7x_only():
             full_cfg, serve_cfg, vmem_limit, decode_query_size=9
         )
         # When page_size exceeds the 512 cap, align_to rounds the cap up to bkv_stride.
-        # Use num_q_heads=2 so uncapped prefill also exceeds 1024 and the cap fires.
+        # Use 2 Q heads of head_dim 64 so uncapped prefill also exceeds 1024 and
+        # the cap fires.
         large_page_size = 1024
         large_page_cfg = dataclasses.replace(serve_cfg, page_size=large_page_size)
-        large_swa_cfg = dataclasses.replace(swa_cfg, num_q_heads=2)
-        large_full_cfg = dataclasses.replace(full_cfg, num_q_heads=2)
+        large_swa_cfg = dataclasses.replace(swa_cfg, num_q_heads=2, head_dim=64)
+        large_full_cfg = dataclasses.replace(full_cfg, num_q_heads=2, head_dim=64)
         swa_dec_large, swa_pre_large = wrapper.calculate_block_sizes(
             large_swa_cfg, large_page_cfg, vmem_limit, decode_query_size=9
         )
@@ -239,6 +242,200 @@ def test_swa_512_caps_decode_and_prefill_on_v7x_only():
         ) == wrapper.calculate_block_sizes(
             full_cfg, serve_cfg, vmem_limit, decode_query_size=9
         )
+
+
+@pytest.mark.parametrize(
+    "num_q_heads,num_kv_heads,head_dim,sliding_window,dtype_kv,kv_layout,"
+    "decode_bkv_sz,prefill_tile",
+    [
+        # #5195: Gemma 4 E4B picked a 1792x1792 prefill tile that OOMs on v7x.
+        (1, 1, 256, None, jnp.bfloat16, "SEQ_ALONG_LANE", 1280, 1280),
+        (1, 1, 256, 1024, jnp.bfloat16, "SEQ_ALONG_LANE", 512, 1280),
+        # Four Q heads: qk is priced over aligned Q heads.
+        (4, 1, 256, None, jnp.bfloat16, "SEQ_ALONG_LANE", 1280, 768),
+        (1, 1, 256, None, jnp.bfloat16, "HEAD_ALONG_SUBLANE", 1536, 1536),
+        # The acc scratch uses compute_kv_head_dim (48 here); the lane-aligned
+        # 128 would shrink prefill to 256.
+        (8, 8, 48, None, jnp.float8_e4m3fn, "SEQ_ALONG_LANE", 1280, 512),
+        # K+V at head_dim 32 is below the lane-aligned K-only count, which
+        # floors it; decode stays at the tile chosen before instead of 2816.
+        (16, 4, 32, None, jnp.bfloat16, "SEQ_ALONG_LANE", 2304, 512),
+    ],
+)
+def test_vmem_accounting_picks_tiles_the_kernel_fits(
+    num_q_heads,
+    num_kv_heads,
+    head_dim,
+    sliding_window,
+    dtype_kv,
+    kv_layout,
+    decode_bkv_sz,
+    prefill_tile,
+):
+    """On v7x, the estimate counts K and V, and the m/l/acc scratch, at the
+    widths the kernel allocates (#5195), and no tile grows past main's."""
+    model_cfg = configs.ModelConfigs(
+        num_q_heads=num_q_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        mask_value=-1e9,
+        sliding_window=sliding_window,
+    )
+    serve_cfg = configs.ServingConfigs(
+        num_seqs=8,
+        page_size=256,
+        total_q_tokens=2048,
+        num_page_indices=512,
+        dtype_q=jnp.bfloat16,
+        dtype_kv=dtype_kv,
+        dtype_out=jnp.bfloat16,
+        kv_layout=getattr(configs.KVLayout, kv_layout),
+    )
+    vmem_limit = 64 * 1024 * 1024
+    with patch(
+        "jax.experimental.pallas.tpu.get_tpu_info",
+        return_value=_create_mock_tpu_info(7, chip_version="v7x", mxu_column_size=256),
+    ):
+        decode_blocks, prefill_blocks = wrapper.calculate_block_sizes(
+            model_cfg, serve_cfg, vmem_limit
+        )
+    assert (decode_blocks.bkv_sz, decode_blocks.batch_size) == (decode_bkv_sz, 8)
+    assert (prefill_blocks.bq_sz, prefill_blocks.bkv_sz) == (prefill_tile, prefill_tile)
+    assert prefill_blocks.batch_size == 2
+
+
+@pytest.mark.parametrize(
+    "num_q_heads,num_kv_heads,total_q_tokens,max_seq_len,causal,sliding_window,"
+    "attention_scope,prefill_tile,prefill_batch_size",
+    [
+        # At 32,768 tokens ending a 131,072-token prompt, 256x256 needs 57,408
+        # (query block, KV block) pairs against a 40,960-pair schedule; main's
+        # 512x512 needs 14,368 of 24,576.
+        (16, 2, 32768, 131072, True, None, "FULL", 512, 2),
+        # Short contexts fit the schedule at the smaller tile.
+        (16, 2, 2048, 8192, True, None, "FULL", 256, 2),
+        # Without causal masking every query block reads all KV blocks: 98,304
+        # pairs against 81,920 at 256x256, where the causal count (79,968)
+        # would fit.
+        (16, 2, 49152, 131072, False, None, "FULL", 512, 2),
+        # A 4096-token window reads about 17 KV blocks per query block, 2,176
+        # pairs, so the shrunk tile fits.
+        (16, 2, 32768, 131072, True, 4096, "FULL", 256, 2),
+        # Attending only the new tokens skips the cached KV blocks: 8,256 pairs.
+        (16, 2, 32768, 131072, True, None, "NEW_TOKENS_ONLY", 256, 2),
+        # Attending only the 76,800 cached tokens needs 38,400 pairs against
+        # 40,960, where counting the new tokens too (46,656) would overrun.
+        (16, 2, 32768, 109568, True, None, "CACHE_ONLY", 256, 2),
+        # main's 256x256 b=2 overruns too (57,408 pairs against 40,960), so the
+        # v7x 256x256 b=1 is kept rather than a batch over the VMEM cap.
+        (32, 8, 32768, 131072, True, None, "FULL", 256, 1),
+    ],
+)
+def test_vmem_accounting_keeps_main_tile_when_the_shrunk_one_overruns_schedule(
+    num_q_heads,
+    num_kv_heads,
+    total_q_tokens,
+    max_seq_len,
+    causal,
+    sliding_window,
+    attention_scope,
+    prefill_tile,
+    prefill_batch_size,
+):
+    """On v7x, a prefill tile the allocated widths shrink is kept at main's
+    when only the shrunk tile overruns the MIXED schedule, whose overrun the
+    runner does not refuse."""
+    model_cfg = configs.ModelConfigs(
+        num_q_heads=num_q_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=128,
+        mask_value=-1e9,
+        causal=causal,
+        sliding_window=sliding_window,
+    )
+    serve_cfg = configs.ServingConfigs(
+        num_seqs=1,
+        page_size=128,
+        total_q_tokens=total_q_tokens,
+        num_page_indices=max_seq_len // 128,
+        dtype_q=jnp.bfloat16,
+        dtype_kv=jnp.bfloat16,
+        dtype_out=jnp.bfloat16,
+        kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+        attention_scope=getattr(configs.AttentionScope, attention_scope),
+    )
+    vmem_limit = 64 * 1024 * 1024
+    with patch(
+        "jax.experimental.pallas.tpu.get_tpu_info",
+        return_value=_create_mock_tpu_info(7, chip_version="v7x", mxu_column_size=256),
+    ):
+        _, prefill_blocks = wrapper.calculate_block_sizes(
+            model_cfg, serve_cfg, vmem_limit
+        )
+    assert (prefill_blocks.bq_sz, prefill_blocks.bkv_sz) == (prefill_tile, prefill_tile)
+    assert prefill_blocks.batch_size == prefill_batch_size
+
+
+def test_vmem_accounting_does_not_grow_bkv_when_batch_size_drops():
+    """On v7x, the allocated widths lower speculative decode's batch_size from
+    2 to 1 for 24 Q / 24 KV heads at head_dim 192; the freed VMEM must not grow
+    bkv_sz past main's 256 (it reached 512)."""
+    model_cfg = configs.ModelConfigs(
+        num_q_heads=24, num_kv_heads=24, head_dim=192, mask_value=-1e9
+    )
+    serve_cfg = configs.ServingConfigs(
+        num_seqs=8,
+        page_size=256,
+        total_q_tokens=2048,
+        num_page_indices=512,
+        dtype_q=jnp.bfloat16,
+        dtype_kv=jnp.bfloat16,
+        dtype_out=jnp.bfloat16,
+        kv_layout=configs.KVLayout.HEAD_ALONG_SUBLANE,
+    )
+    vmem_limit = 64 * 1024 * 1024
+    with patch(
+        "jax.experimental.pallas.tpu.get_tpu_info",
+        return_value=_create_mock_tpu_info(7, chip_version="v7x", mxu_column_size=256),
+    ):
+        decode_blocks, _ = wrapper.calculate_block_sizes(
+            model_cfg, serve_cfg, vmem_limit, decode_query_size=5
+        )
+    assert (decode_blocks.bkv_sz, decode_blocks.batch_size) == (256, 1)
+
+
+@pytest.mark.parametrize("generation,chip_version", [(6, "v6e"), (8, "v8i")])
+def test_vmem_accounting_keeps_the_previous_estimate_off_v7x(generation, chip_version):
+    """The allocated-width accounting is gated to v7x: elsewhere, tiles stay
+    where the previous estimate puts them (4 Q / 4 KV heads would shrink)."""
+    model_cfg = configs.ModelConfigs(
+        num_q_heads=4, num_kv_heads=4, head_dim=128, mask_value=-1e9
+    )
+    serve_cfg = configs.ServingConfigs(
+        num_seqs=8,
+        page_size=256,
+        total_q_tokens=2048,
+        num_page_indices=512,
+        dtype_q=jnp.bfloat16,
+        dtype_kv=jnp.bfloat16,
+        dtype_out=jnp.bfloat16,
+        kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+    )
+    vmem_limit = 128 * 1024 * 1024
+    with patch(
+        "jax.experimental.pallas.tpu.get_tpu_info",
+        return_value=_create_mock_tpu_info(
+            generation,
+            chip_version=chip_version,
+            mxu_column_size=256,
+            vmem_capacity_bytes=vmem_limit,
+        ),
+    ):
+        decode_blocks, prefill_blocks = wrapper.calculate_block_sizes(
+            model_cfg, serve_cfg, vmem_limit
+        )
+    assert (decode_blocks.bkv_sz, decode_blocks.batch_size) == (1536, 8)
+    assert (prefill_blocks.bq_sz, prefill_blocks.bkv_sz) == (1536, 1536)
 
 
 def test_head_along_sublane_large_page_size_aligns_bkv_default():

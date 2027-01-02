@@ -18,7 +18,8 @@
 #   117ee5bab77204df2526aaa56447ad0a4b958b79).
 #   Owned by models/qwen4_exp from this copy on.
 #   Ported from main: #2454 (mask_invalid_v) and #3000's page-aligned
-#   default bkv_sz.
+#   default bkv_sz. Not ported: #5347 (the VMEM estimate counting K and V,
+#   aligned Q heads and the m/l/acc scratch at their allocated widths).
 """Wrapper for RPA kernel to match expected interface."""
 
 import dataclasses
