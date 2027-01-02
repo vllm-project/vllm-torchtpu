@@ -156,7 +156,10 @@ def _device_bytes(tensor) -> bytes:
 
 def _small_unified_materialization(device):
     """Unified-pool hybrid config: one attention-shaped raw pool per layer,
-    allocated on device the way the runner does it (torch.empty for fp8).
+    allocated on device with torch.empty. The runner zero-fills its pools
+    (DeviceKVCacheAllocator.allocate), but the checks below are built to
+    hold whatever bytes a pool starts with (two H2D passes), so the fill
+    does not matter here.
     GDN layers expose their pool as ``[pool]`` and derive conv/ssm views
     from the pooled kernel geometry; the FA layer's cache is its pool."""
     import torch
@@ -259,7 +262,7 @@ def _run_pool_bytes_live_in_both_directions():
     fa_entry = next(e for e in manifest.pools if class_tag(e.tag) == rpm.TAG_FA)
     assert fa_entry.live_bytes_per_block == page_bytes
     rpm.verify_storage_binding(manifest, named, raw_tensors=raw_tensors)
-    # fp8 caches are torch.empty-backed: force device-buffer materialization
+    # These pools are torch.empty-backed: force device-buffer materialization
     # (wrapping an unmaterialized tensor hangs the manager constructor).
     rpm.materialize_storages(manifest)
 

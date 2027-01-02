@@ -30,6 +30,7 @@ from vllm.v1.kv_cache_interface import CircularBufferSpec, MambaSpec
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_torchtpu.kv_cache_materializer import (
+    DeviceKVCacheAllocator,
     LayerKVCache,
     materialize_kv_cache_tensors,
 )
@@ -241,7 +242,7 @@ class Qwen4ExpPooledCache:
             kv_cache_config=config,
             attn_groups=self.attn_groups,
             kernel_block_sizes=self.kernel_block_sizes,
-            device=runner.device,
+            allocator=DeviceKVCacheAllocator(runner.device),
             cache_dtype=runner.kv_cache_dtype,
         )
         caches = self.materialized.kv_caches

@@ -32,7 +32,10 @@ from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
 from vllm_torchtpu.kernels.experimental.batched_rpa import (
     configs as batched_rpa_configs,
 )
-from vllm_torchtpu.kv_cache_materializer import materialize_shared_attention_cache
+from vllm_torchtpu.kv_cache_materializer import (
+    DeviceKVCacheAllocator,
+    materialize_shared_attention_cache,
+)
 from vllm_torchtpu.layers.adapter.attention import (
     KV_LAYOUT_BY_VLLM_LAYOUT,
     PallasAttentionBackend,
@@ -736,7 +739,7 @@ def _build_mixed_shared_pool(
         num_blocks=num_blocks,
         kernel_block_size=block_size,
         attn_backend=BATCHED,
-        device=torch.device("cpu"),
+        allocator=DeviceKVCacheAllocator(torch.device("cpu")),
     )
     return pool, swa_native, glob_native, swa_split, glob_split, pool_b
 
