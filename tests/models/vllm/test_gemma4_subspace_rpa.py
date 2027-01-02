@@ -206,7 +206,7 @@ def _quant_dequant_fp8(x: torch.Tensor, scale: float = 1.0) -> torch.Tensor:
 def _build_gemma4_global_attn_pair(
     dtype: torch.dtype,
     quantize_kv_fp8: bool = False,
-    oproj_block_size: int | None = None,
+    fp8_block_size: int | None = None,
     use_tpu_compacted_rope: bool = True,
 ):
     torch.manual_seed(42)
@@ -222,7 +222,7 @@ def _build_gemma4_global_attn_pair(
 
         lin_dtype = torch.float8_e4m3fn if dtype == torch.bfloat16 else torch.float32
         qkv = _FlippedLinear(
-            hidden, q_size + 2 * kv_size, lin_dtype, block_size=oproj_block_size
+            hidden, q_size + 2 * kv_size, lin_dtype, block_size=fp8_block_size
         )
         with torch.no_grad():
             qkv.weight.data[:, q_size + kv_size :] = qkv.weight.data[
@@ -233,7 +233,7 @@ def _build_gemma4_global_attn_pair(
                     ..., q_size : q_size + kv_size
                 ]
 
-        o_proj = _FlippedLinear(q_size, hidden, lin_dtype, block_size=oproj_block_size)
+        o_proj = _FlippedLinear(q_size, hidden, lin_dtype, block_size=fp8_block_size)
         q_norm = _TestRMSNorm(head_dim, has_weight=True, dtype=dtype)
         k_norm = _TestRMSNorm(head_dim, has_weight=True, dtype=dtype)
         v_norm = _TestRMSNorm(head_dim, has_weight=False, dtype=dtype)
@@ -419,10 +419,10 @@ def test_subspace_rpa_algebraic_equivalence_bf16(
     assert sqnr16 > 40.0, f"Expected >40 dB BF16 equivalence, got {sqnr16:.2f} dB"
 
 
-def test_subspace_rpa_blockwise_fp8_oproj_rewrite(python_attention) -> None:
+def test_subspace_rpa_blockwise_fp8_weight_scale_rewrite(python_attention) -> None:
     """Blockwise 4D FP8 qkv_proj and o_proj weight_scales are rewritten cleanly."""
     ref16, sub16 = _build_gemma4_global_attn_pair(
-        torch.bfloat16, quantize_kv_fp8=False, oproj_block_size=128
+        torch.bfloat16, quantize_kv_fp8=False, fp8_block_size=128
     )
     assert sub16.qkv_proj.weight_scale.shape == (1, 2, 1, 2560)
     assert sub16.o_proj.weight_scale.shape == (1, 16, 1, 256)

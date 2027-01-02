@@ -474,17 +474,36 @@ def test_subspace_rpa_default_block_sizes_parity(kv_layout: configs.KVLayout) ->
     )
 
 
-def test_subspace_rpa_head_along_sublane_mask_invalid_v_nan_guard() -> None:
-    """Verify HEAD_ALONG_SUBLANE mask_invalid_v=True zeros NaN (0x7f) V slots."""
+@pytest.mark.parametrize(
+    ("kv_layout", "mask_invalid_v"),
+    [
+        (configs.KVLayout.SEQ_ALONG_LANE, None),
+        (configs.KVLayout.HEAD_ALONG_SUBLANE, True),
+    ],
+)
+def test_subspace_rpa_nan_cached_kv_does_not_poison_partial_tiles(
+    kv_layout: configs.KVLayout,
+    mask_invalid_v: bool | None,
+) -> None:
+    """Verify Subspace-RPA mask_invalid_v guards zero NaN V rows on partial tiles.
+
+    Sequences 0 and 1 have full-tile (bkv_sz=256) NaN-filled caches so every
+    double-buffered VMEM slot holds FP8 NaN (0x7f) across all 256 rows;
+    sequence 2 decodes into a partial tile (kv_len=135 < 256) whose unused HBM
+    tail is also 0x7f. Without mask_invalid_v, 0.0 * NaN poisons sequence 2.
+    """
     rng = np.random.default_rng(91)
-    kv_layout = configs.KVLayout.HEAD_ALONG_SUBLANE
     num_q_heads = 4
     num_kv_heads = 1
     sm_scale = _HEAD_DIM**-0.5
-    pages_per_seq = 2
-    num_seqs = 2
+    # batch_size=1 forces sequences 0, 1, 2 to reuse the same VMEM slot
+    # across double-buffered pipeline iterations.
+    decode_blocks = configs.BlockSizes(bq_sz=1, bq_c_sz=1, bkv_sz=256, batch_size=1)
+    pages_per_seq = 2  # 2 * 128 = 256 == bkv_sz
+    num_seqs = 3
     total_pages = num_seqs * pages_per_seq
-    page_indices = jnp.asarray([2, 0, 3, 1], dtype=jnp.int32)
+    page_table = [4, 1, 5, 2, 0, 3]
+    page_indices = jnp.asarray(page_table, dtype=jnp.int32)
 
     max_len = pages_per_seq * _PAGE_SIZE
     full_k_rot = [
@@ -508,42 +527,104 @@ def test_subspace_rpa_head_along_sublane_mask_invalid_v_nan_guard() -> None:
         kv_layout=kv_layout,
         subspace_k_rot_dim=_ROT_DIM,
     )
-    # 0x7f is NaN in fp8_e4m3fn; without mask_invalid_v, 0.0 * NaN poisons PV.
+    # Start with finite bytes, prefill sequence 2's 134 cached tokens, then
+    # poison sequences 0 and 1's pages (and sequence 2's unused tail slots on
+    # SEQ_ALONG_LANE) with FP8 NaN (0x7f).
     cache = jax.lax.bitcast_convert_type(
-        jnp.full(cache_shape, 0x7F, dtype=jnp.uint8), jnp.float8_e4m3fn
+        jnp.full(cache_shape, 0x38, dtype=jnp.uint8), jnp.float8_e4m3fn
     )
-
-    prefill_lens = (160, 140)
-    q_pre = (
-        rng.standard_normal((sum(prefill_lens), num_q_heads, _HEAD_DIM)) * 0.5
+    seq2_cached_len = 134
+    q_seed = (
+        rng.standard_normal((seq2_cached_len, num_q_heads, _HEAD_DIM)) * 0.5
     ).astype(np.float32)
-    k_pre = np.concatenate(
-        [full_k_rot[i][: prefill_lens[i]] for i in range(num_seqs)], axis=0
+    q_j, k_j, v_j = _prepare_step_inputs(
+        q_seed,
+        full_k_rot[2][:seq2_cached_len],
+        full_v[2][:seq2_cached_len],
+        kv_layout,
     )
-    v_pre = np.concatenate(
-        [full_v[i][: prefill_lens[i]] for i in range(num_seqs)], axis=0
-    )
-    q_j, k_j, v_j = _prepare_step_inputs(q_pre, k_pre, v_pre, kv_layout)
-    out_pre, _ = wrapper.ragged_paged_attention(
+    _, cache = wrapper.ragged_paged_attention(
         q_j,
         k_j,
         v_j,
         cache,
-        jnp.asarray(prefill_lens, jnp.int32),
-        page_indices,
-        jnp.array([0, prefill_lens[0], sum(prefill_lens)], jnp.int32),
-        jnp.array([0, 0, num_seqs], jnp.int32),
+        jnp.asarray([seq2_cached_len], jnp.int32),
+        jnp.asarray(page_table[4:6], dtype=jnp.int32),
+        jnp.array([0, seq2_cached_len], jnp.int32),
+        jnp.array([0, 0, 1], jnp.int32),
         sm_scale=sm_scale,
         k_scale=_K_SCALE,
         v_scale=_V_SCALE,
         decode_block_sizes=_DECODE_BLOCKS,
         prefill_block_sizes=_PREFILL_BLOCKS,
         kv_layout=kv_layout,
-        mask_invalid_v=True,
+        mask_invalid_v=mask_invalid_v,
     )
-    out_np = np.asarray(out_pre.astype(jnp.float32))
-    assert np.all(np.isfinite(out_np))
-    ref_pre = _reference_subspace_attention(
-        q_pre, full_k_rot, full_v, prefill_lens, prefill_lens, kv_layout, sm_scale
+
+    cache_u8 = np.asarray(jax.lax.bitcast_convert_type(cache, jnp.uint8)).copy()
+    # Poison every page of sequences 0 and 1 with 0x7f (FP8 NaN).
+    for pid in page_table[:4]:
+        cache_u8[pid] = 0x7F
+    # Also poison sequence 2's unused tail [seq2_cached_len, 256) in page 3
+    # (page_table[5]), where local token indices [6, 128) are unwritten.
+    seq2_tail_page = page_table[5]
+    tail_start = seq2_cached_len - _PAGE_SIZE
+    if kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
+        cache_u8[seq2_tail_page, :, :, :, tail_start:] = 0x7F
+    else:
+        cache_u8[seq2_tail_page, tail_start:, :, :, :] = 0x7F
+    cache = jax.lax.bitcast_convert_type(jnp.asarray(cache_u8), jnp.float8_e4m3fn)
+
+    # Decode step: seqs 0 & 1 have kv_len=256 (full tile of NaNs), seq 2 has
+    # kv_len=135 (134 cached + 1 new) < bkv_sz=256.
+    decode_kv_lens = (max_len, max_len, seq2_cached_len + 1)
+    q_dec = (rng.standard_normal((num_seqs, num_q_heads, _HEAD_DIM)) * 0.5).astype(
+        np.float32
     )
-    np.testing.assert_allclose(out_np, ref_pre, atol=2.5e-2, rtol=2e-2)
+    k_dec = np.stack(
+        [
+            full_k_rot[0][max_len - 1],
+            full_k_rot[1][max_len - 1],
+            full_k_rot[2][seq2_cached_len],
+        ],
+        axis=0,
+    )
+    v_dec = np.stack(
+        [
+            full_v[0][max_len - 1],
+            full_v[1][max_len - 1],
+            full_v[2][seq2_cached_len],
+        ],
+        axis=0,
+    )
+    q_j, k_j, v_j = _prepare_step_inputs(q_dec, k_dec, v_dec, kv_layout)
+    out_dec, _ = wrapper.ragged_paged_attention(
+        q_j,
+        k_j,
+        v_j,
+        cache,
+        jnp.asarray(decode_kv_lens, jnp.int32),
+        page_indices,
+        jnp.array([0, 1, 2, 3], jnp.int32),
+        jnp.array([num_seqs, num_seqs, num_seqs], jnp.int32),
+        sm_scale=sm_scale,
+        k_scale=_K_SCALE,
+        v_scale=_V_SCALE,
+        decode_block_sizes=decode_blocks,
+        prefill_block_sizes=_PREFILL_BLOCKS,
+        kv_layout=kv_layout,
+        mask_invalid_v=mask_invalid_v,
+    )
+    out_np = np.asarray(out_dec.astype(jnp.float32))
+    assert np.all(np.isnan(out_np[:2]))
+    assert np.all(np.isfinite(out_np[2]))
+    ref_seq2 = _reference_subspace_attention(
+        q_dec[2:3],
+        [full_k_rot[2]],
+        [full_v[2]],
+        (1,),
+        (seq2_cached_len + 1,),
+        kv_layout,
+        sm_scale,
+    )
+    np.testing.assert_allclose(out_np[2:3], ref_seq2, atol=2.5e-2, rtol=2e-2)
