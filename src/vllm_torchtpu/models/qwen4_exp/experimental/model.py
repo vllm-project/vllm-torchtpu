@@ -51,6 +51,7 @@ from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
 from vllm.model_executor.parameter import BasevLLMParameter
 from vllm.v1.kv_cache_interface import MambaSpec
 
+from vllm_torchtpu.additional_config_sections import QWEN4_EXP_KEY
 from vllm_torchtpu.compilation import bucket_filter
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.logger import init_logger
@@ -462,7 +463,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 return_bias=False,
                 disable_tp=True,
             )
-        qwen_cfg = cfg.additional_config.get("qwen4_exp", {})
+        qwen_cfg = cfg.additional_config.get(QWEN4_EXP_KEY, {})
         hc_up_tile = int(qwen_cfg.get("hc_prefill_up_tile", 0))
         hc_norm_tile = int(qwen_cfg.get("hc_prefill_norm_tile", 0))
         # Backbone layers use the hardware-aware auto policy by default; the
@@ -862,7 +863,7 @@ class Qwen4ExpBackbone(nn.Module):
         ]
         for attention in attentions[1:]:
             attention.rope_cache = attentions[0].rope_cache
-        qwen_cfg = cfg.additional_config.get("qwen4_exp", {})
+        qwen_cfg = cfg.additional_config.get(QWEN4_EXP_KEY, {})
         hc_up_tile = int(qwen_cfg.get("hc_prefill_up_tile", 0))
         hc_norm_tile = int(qwen_cfg.get("hc_prefill_norm_tile", 0))
         hc_full_tile = _hc_prefill_mode_arg(qwen_cfg, "hc_prefill_full_tile", None)

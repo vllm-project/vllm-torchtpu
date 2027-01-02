@@ -548,7 +548,7 @@ class TestTpuCompilerCache:
     def test_tpu_hash_covers_routing_counts_but_not_their_dir(self):
         """Counting routes adds buffers and ops to the forward; where the
         counts are written changes no program."""
-        from vllm_torchtpu.additional_config_flags import MOE_ROUTING_COUNTS_DIR_KEY
+        from vllm_torchtpu.additional_config_sections import MOE_ROUTING_COUNTS_DIR_KEY
         from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
 
         def counted(value):

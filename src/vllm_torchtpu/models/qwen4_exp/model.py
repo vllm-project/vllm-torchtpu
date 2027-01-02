@@ -76,10 +76,8 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
 )
 
-from vllm_torchtpu.additional_config_flags import (
-    ATTN_BATCHED_RPA_KEY,
-    additional_config_bool,
-)
+from vllm_torchtpu.additional_config_flags import additional_config_bool
+from vllm_torchtpu.additional_config_sections import ATTN_BATCHED_RPA_KEY
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.qwen4_exp.distributed.sequence_parallel import (
     sp_all_gather,

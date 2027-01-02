@@ -24,6 +24,7 @@ import torch
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
+from vllm_torchtpu.additional_config_sections import TPU_ONLINE_FP8_KEY
 from vllm_torchtpu.layers.adapter.linear_common import KEEP_VLLM_LAYOUT_ATTR
 from vllm_torchtpu.layers.adapter.quantization.configs import VllmQuantConfig
 from vllm_torchtpu.layers.core.quantization import _safe_inverse_scale, quantize_tensor
@@ -140,7 +141,7 @@ def attach_online_fp8[QuantConfigT: QuantizationConfig | None](
 ) -> QuantConfigT:
     """Keep the checkpoint config intact; attach independent per-model state."""
     policy = OnlineFp8Policy.from_dict(
-        cast("dict[str, Any]", vllm_config.additional_config).get("tpu_online_fp8")
+        cast("dict[str, Any]", vllm_config.additional_config).get(TPU_ONLINE_FP8_KEY)
     )
     if policy is not None:
         if not isinstance(config, VllmQuantConfig) or config.get_name() not in (

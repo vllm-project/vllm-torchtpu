@@ -16,7 +16,7 @@
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from vllm_torchtpu import additional_config_flags
+from vllm_torchtpu import additional_config_flags, additional_config_sections
 from vllm_torchtpu.runner.model_adapters import ModelHooks
 
 
@@ -32,7 +32,7 @@ class Qwen3VLHooks(ModelHooks):
         # The sequence-parallel side needs more HBM than the TP side a compile
         # outside a warmup takes: Cosmos3-Super ran out of it in warmup.
         return additional_config_flags.additional_config_bool(
-            runner.vllm_config, additional_config_flags.SEQUENCE_PARALLEL_PREFILL_KEY
+            runner.vllm_config, additional_config_sections.SEQUENCE_PARALLEL_PREFILL_KEY
         )
 
 
@@ -48,11 +48,11 @@ def make(runner: Any) -> ModelHooks | None:
         module.install
         for key, module in (
             (
-                additional_config_flags.SEQUENCE_PARALLEL_PREFILL_KEY,
+                additional_config_sections.SEQUENCE_PARALLEL_PREFILL_KEY,
                 sequence_parallel_prefill,
             ),
             (
-                additional_config_flags.SEQUENCE_PARALLEL_VISION_KEY,
+                additional_config_sections.SEQUENCE_PARALLEL_VISION_KEY,
                 sequence_parallel_vision,
             ),
         )

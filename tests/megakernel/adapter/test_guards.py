@@ -24,7 +24,7 @@ import pytest
 import torch
 
 import vllm_torchtpu.megakernel.adapter.guards as guards_mod
-from vllm_torchtpu.additional_config_flags import MOE_ROUTING_COUNTS_DIR_KEY
+from vllm_torchtpu.additional_config_sections import MOE_ROUTING_COUNTS_DIR_KEY
 from vllm_torchtpu.distributed.kv_transfer import connector_names
 from vllm_torchtpu.megakernel.adapter import testing
 from vllm_torchtpu.megakernel.adapter.backbone import find_backbone

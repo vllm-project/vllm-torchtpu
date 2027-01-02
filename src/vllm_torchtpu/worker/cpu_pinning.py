@@ -33,6 +33,7 @@ import time
 from typing import TYPE_CHECKING, Any, Literal
 
 from vllm_torchtpu import config_section
+from vllm_torchtpu.additional_config_sections import TPU_CPU_PINNING_KEY as KEY
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.tpu_vfio import (
     TPU_PCI_VENDOR_ID,
@@ -45,10 +46,10 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-# `--additional-config` key: pin each worker near its chip after warmup.
-# Pinning does not change any compiled graph, so the key is left out of the
-# compile cache key (`HASH_IGNORED_ADDITIONAL_CONFIG_KEYS`).
-KEY = "tpu_cpu_pinning"
+# `KEY`, imported from the registry, is the `--additional-config` key: pin each
+# worker near its chip after warmup. Pinning does not change any compiled graph,
+# so the key is left out of the compile cache key
+# (`HASH_IGNORED_ADDITIONAL_CONFIG_KEYS`).
 _VALID_MODES = ("off", "numa", "slice", "core")
 
 _INITIAL_CPUS: set[int] | None = None

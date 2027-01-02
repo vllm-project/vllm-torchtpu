@@ -24,7 +24,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from vllm_torchtpu import additional_config_flags
+from vllm_torchtpu import additional_config_flags, additional_config_sections
 from vllm_torchtpu.logger import init_logger
 
 if TYPE_CHECKING:
@@ -81,7 +81,7 @@ def _check_eligible(
     if vllm_config is None:
         return False
     if not additional_config_flags.additional_config_bool(
-        vllm_config, additional_config_flags.FUSED_RMSNORM_FP8_KEY
+        vllm_config, additional_config_sections.FUSED_RMSNORM_FP8_KEY
     ):
         return False
     if model_config is None:
@@ -95,7 +95,7 @@ def _check_eligible(
         )
         return False
     if additional_config_flags.additional_config_bool(
-        vllm_config, additional_config_flags.DENSE_SEQUENCE_PARALLEL_KEY
+        vllm_config, additional_config_sections.DENSE_SEQUENCE_PARALLEL_KEY
     ):
         logger.warning_once(
             "tpu_fused_rmsnorm_fp8 is ignored because "
@@ -219,7 +219,7 @@ def _check_gated_mlp_eligible(
     if vllm_config is None:
         return False
     if not additional_config_flags.additional_config_bool(
-        vllm_config, additional_config_flags.FUSED_GATED_MLP_FP8_KEY
+        vllm_config, additional_config_sections.FUSED_GATED_MLP_FP8_KEY
     ):
         return False
     if model_config is None:

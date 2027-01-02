@@ -25,8 +25,9 @@ import dataclasses
 from typing import Any
 
 from vllm_torchtpu import config_section, envs
+from vllm_torchtpu.additional_config_sections import TPU_RAY_RENDEZVOUS_KEY
 
-SECTION = "tpu_ray_rendezvous"
+SECTION = TPU_RAY_RENDEZVOUS_KEY
 
 
 @dataclasses.dataclass(frozen=True)

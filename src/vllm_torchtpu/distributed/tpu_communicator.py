@@ -31,10 +31,8 @@ from vllm.distributed.device_communicators.base_device_communicator import (
 )
 from vllm.distributed.parallel_state import get_dp_group, get_ep_group
 
-from vllm_torchtpu.additional_config_flags import (
-    MOE_PACKED_DISPATCH_KEY,
-    additional_config_bool,
-)
+from vllm_torchtpu.additional_config_flags import additional_config_bool
+from vllm_torchtpu.additional_config_sections import MOE_PACKED_DISPATCH_KEY
 from vllm_torchtpu.distributed.hier_reduce_scatter import (
     agreed_refusal_reason,
     moe_combine_reduce_scatter,

@@ -48,7 +48,7 @@ from vllm.model_executor.models.gemma4 import (
     Gemma4MLP,
 )
 
-from vllm_torchtpu import additional_config_flags, tpu_info
+from vllm_torchtpu import additional_config_sections, tpu_info
 from vllm_torchtpu.layers.adapter import rmsnorm_fp8 as adapter
 from vllm_torchtpu.layers.adapter.ir_ops import TPU_IR_PROVIDER
 from vllm_torchtpu.layers.adapter.linear_common import (
@@ -280,9 +280,9 @@ def _vllm_cfg(
 ) -> Any:
     extra: dict[str, object] = {}
     if enabled:
-        extra[additional_config_flags.FUSED_RMSNORM_FP8_KEY] = True
+        extra[additional_config_sections.FUSED_RMSNORM_FP8_KEY] = True
     if dense_sp:
-        extra[additional_config_flags.DENSE_SEQUENCE_PARALLEL_KEY] = True
+        extra[additional_config_sections.DENSE_SEQUENCE_PARALLEL_KEY] = True
     return SimpleNamespace(
         additional_config=extra,
         lora_config=LoRAConfig() if lora else None,
@@ -1058,8 +1058,11 @@ def test_armed_gemma4_layer_compiles_one_fullgraph_on_tpu(monkeypatch, tmp_path)
 @pytest.mark.parametrize(
     ("flag_key", "arm_fn_name"),
     [
-        (additional_config_flags.FUSED_RMSNORM_FP8_KEY, "arm_gemma4_rmsnorm_fp8"),
-        (additional_config_flags.FUSED_GATED_MLP_FP8_KEY, "arm_gemma4_gated_mlp_fp8"),
+        (additional_config_sections.FUSED_RMSNORM_FP8_KEY, "arm_gemma4_rmsnorm_fp8"),
+        (
+            additional_config_sections.FUSED_GATED_MLP_FP8_KEY,
+            "arm_gemma4_gated_mlp_fp8",
+        ),
     ],
     ids=["rmsnorm-fp8", "gated-mlp-fp8"],
 )

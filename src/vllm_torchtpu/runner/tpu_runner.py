@@ -7351,16 +7351,16 @@ class TPUModelRunner(GPUModelRunner):
             arm_runner_models(self)
 
         # Target model only (speculative drafters stay on the unfused path).
-        from vllm_torchtpu import additional_config_flags
+        from vllm_torchtpu import additional_config_flags, additional_config_sections
 
         if additional_config_flags.additional_config_bool(
-            self.vllm_config, additional_config_flags.FUSED_RMSNORM_FP8_KEY
+            self.vllm_config, additional_config_sections.FUSED_RMSNORM_FP8_KEY
         ):
             from vllm_torchtpu.models.gemma4.patch import arm_gemma4_rmsnorm_fp8
 
             arm_gemma4_rmsnorm_fp8(self.model, self.vllm_config)
         if additional_config_flags.additional_config_bool(
-            self.vllm_config, additional_config_flags.FUSED_GATED_MLP_FP8_KEY
+            self.vllm_config, additional_config_sections.FUSED_GATED_MLP_FP8_KEY
         ):
             from vllm_torchtpu.models.gemma4.patch import arm_gemma4_gated_mlp_fp8
 

@@ -22,20 +22,22 @@ make its rounding the default.
 import dataclasses
 from typing import TYPE_CHECKING, Any, cast
 
+from vllm_torchtpu.additional_config_sections import (
+    SILU_BF16_KEY,
+    TOPK_WEIGHTS_FLOAT32_KEY,
+)
+
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-
-# Round the gmm_v2-fused SwiGLU gate, up and silu(gate) to bfloat16, as
-# upstream SiluAndMul does ("silu" layers only).
-SILU_BF16_KEY = "tpu_moe_silu_bf16"
-# Keep the top-k routing weights and the expert combine in float32 instead of
-# the activation dtype.
-TOPK_WEIGHTS_FLOAT32_KEY = "tpu_moe_topk_weights_float32"
 
 
 @dataclasses.dataclass(frozen=True)
 class MoEReferenceParity:
+    # Round the gmm_v2-fused SwiGLU gate, up and silu(gate) to bfloat16, as
+    # upstream SiluAndMul does ("silu" layers only).
     silu_bf16: bool = False
+    # Keep the top-k routing weights and the expert combine in float32 instead
+    # of the activation dtype.
     topk_weights_float32: bool = False
 
 

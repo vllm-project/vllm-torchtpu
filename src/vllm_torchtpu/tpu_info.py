@@ -27,6 +27,7 @@ from jax.experimental.pallas import tpu as pltpu
 from jax.typing import DTypeLike
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.additional_config_sections import TPU_NUM_CHIPS_KEY
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.tpu_vfio import (
     count_vfio_tpu_chips,
@@ -265,7 +266,6 @@ def _accel_device_files() -> list[str]:
 # the same-host rank check and `device_id_to_physical_device_id()` wrap needs
 # the host-local rank count, which `pp_slices.py` already takes from
 # `parallel_config.local_world_size`).
-TPU_NUM_CHIPS_KEY = "tpu_num_chips"
 _num_chips_override: int | None = None
 
 

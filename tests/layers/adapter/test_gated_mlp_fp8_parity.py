@@ -29,7 +29,7 @@ import numpy as np
 import pytest
 import torch
 
-from vllm_torchtpu import additional_config_flags, tpu_info
+from vllm_torchtpu import additional_config_sections, tpu_info
 from vllm_torchtpu.kernels import gated_mlp_fp8 as kernel
 from vllm_torchtpu.kernels.quantized_matmul.util import (
     quantize_tensor,
@@ -76,7 +76,7 @@ def _vllm_cfg(
 ):
     extra: dict[str, object] = {}
     if enabled:
-        extra[additional_config_flags.FUSED_GATED_MLP_FP8_KEY] = True
+        extra[additional_config_sections.FUSED_GATED_MLP_FP8_KEY] = True
     model_cfg = SimpleNamespace(
         hf_text_config=SimpleNamespace(model_type=model_type),
     )

@@ -21,10 +21,8 @@ from collections.abc import Mapping
 from typing import Any
 
 from vllm_torchtpu import _OFFLOADING_CONNECTORS
-from vllm_torchtpu.additional_config_flags import (
-    MOE_ROUTING_COUNTS_DIR_KEY,
-    moe_routing_counts_dir,
-)
+from vllm_torchtpu.additional_config_flags import moe_routing_counts_dir
+from vllm_torchtpu.additional_config_sections import MOE_ROUTING_COUNTS_DIR_KEY
 from vllm_torchtpu.distributed.kv_transfer.connector_names import (
     kv_connector_names as _connector_names,
 )

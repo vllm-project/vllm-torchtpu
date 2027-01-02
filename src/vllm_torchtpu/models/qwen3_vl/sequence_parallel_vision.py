@@ -32,7 +32,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from vllm_torchtpu import additional_config_flags
+from vllm_torchtpu import additional_config_flags, additional_config_sections
 from vllm_torchtpu.distributed.sequence_parallel import (
     SequenceParallelLinear,
     replace_linears,
@@ -64,7 +64,7 @@ def maybe_patch_qwen3_vl_sequence_parallel_vision(
     global _UPSTREAM_FORWARD
     if (
         not additional_config_flags.additional_config_bool(
-            vllm_config, additional_config_flags.SEQUENCE_PARALLEL_VISION_KEY
+            vllm_config, additional_config_sections.SEQUENCE_PARALLEL_VISION_KEY
         )
         or model_config is None
         or model_config.architecture
@@ -102,7 +102,7 @@ def install(model: nn.Module) -> None:
     if len(towers) != 1:
         # E.g. --limit-mm-per-prompt with every modality at 0 skips the tower.
         raise ValueError(
-            f"{additional_config_flags.SEQUENCE_PARALLEL_VISION_KEY} needs the "
+            f"{additional_config_sections.SEQUENCE_PARALLEL_VISION_KEY} needs the "
             f"model's one vision tower; it has {len(towers)}."
         )
     (tower,) = towers

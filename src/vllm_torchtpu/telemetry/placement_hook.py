@@ -18,10 +18,8 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from vllm_torchtpu.additional_config_flags import (
-    EMIT_PLACEMENT_KEY,
-    additional_config_bool,
-)
+from vllm_torchtpu.additional_config_flags import additional_config_bool
+from vllm_torchtpu.additional_config_sections import EMIT_PLACEMENT_KEY
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.platforms.build_app_patch import (
     prepend_lifespan_startup,

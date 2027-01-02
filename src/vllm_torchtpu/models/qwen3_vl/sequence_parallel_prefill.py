@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING, Optional
 import torch
 from torch import nn
 
-from vllm_torchtpu import additional_config_flags
+from vllm_torchtpu import additional_config_flags, additional_config_sections
 from vllm_torchtpu.distributed.sequence_parallel import (
     SequenceParallelLinear,
     replace_linears,
@@ -62,7 +62,7 @@ def maybe_patch_qwen3_vl_sequence_parallel_prefill(
     global _UPSTREAM_FORWARD
     if (
         not additional_config_flags.additional_config_bool(
-            vllm_config, additional_config_flags.SEQUENCE_PARALLEL_PREFILL_KEY
+            vllm_config, additional_config_sections.SEQUENCE_PARALLEL_PREFILL_KEY
         )
         or model_config is None
         or model_config.architecture

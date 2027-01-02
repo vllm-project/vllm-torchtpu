@@ -30,7 +30,7 @@ from fastapi.testclient import TestClient
 from tests.launcher_test_utils import pinned_launcher_modules, run_launcher, stub_engine
 from tests.log_capture import captured_records
 from vllm_torchtpu import patch_registry
-from vllm_torchtpu.additional_config_flags import EMIT_PLACEMENT_KEY
+from vllm_torchtpu.additional_config_sections import EMIT_PLACEMENT_KEY
 from vllm_torchtpu.platforms import build_app_patch
 from vllm_torchtpu.telemetry import placement_emitter as emitter
 from vllm_torchtpu.telemetry import placement_hook as hook

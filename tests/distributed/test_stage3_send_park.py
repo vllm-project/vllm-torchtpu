@@ -21,7 +21,7 @@ from unittest.mock import patch
 
 import pytest
 
-from vllm_torchtpu.additional_config_flags import STAGE3_PARK_SEND_REGISTRATION_KEY
+from vllm_torchtpu.additional_config_sections import STAGE3_PARK_SEND_REGISTRATION_KEY
 from vllm_torchtpu.distributed.kv_transfer import tpu_connector
 from vllm_torchtpu.distributed.kv_transfer.connector_metadata import (
     SendMeta,

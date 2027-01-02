@@ -46,6 +46,7 @@ from vllm.config.utils import CompileFactors, Range, hash_config
 
 from vllm_torchtpu import envs, model_features, rope_in_graph_flag, utils
 from vllm_torchtpu.additional_config_flags import moe_routing_counts_dir
+from vllm_torchtpu.additional_config_sections import TPU_ARTIFACT_STORE_KEY
 from vllm_torchtpu.compilation import executable_reload, peer_artifacts, shape_variants
 from vllm_torchtpu.compilation.graph_fingerprint import (
     _graph_fingerprint,
@@ -680,8 +681,6 @@ def artifact_store_enabled(vllm_config: VllmConfig) -> bool:
     turning it on by default needs). Read from vllm_config, not an env var, so
     it reaches every engine process, including Ray DP engine actors.
     """
-    from vllm_torchtpu.runner.utils import TPU_ARTIFACT_STORE_KEY
-
     config = getattr(vllm_config, "additional_config", None)
     if not isinstance(config, dict) or TPU_ARTIFACT_STORE_KEY not in config:
         return False

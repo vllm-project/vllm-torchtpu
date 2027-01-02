@@ -588,7 +588,7 @@ def test_load_model_ends_with_on_load(monkeypatch, tmp_path, counting):
     the model is loaded and every later step of `load_model` has run. With a
     routing counts directory, the MoE layers get their counts once the padding
     mask exists and the MoE kernels are armed."""
-    from vllm_torchtpu.additional_config_flags import MOE_ROUTING_COUNTS_DIR_KEY
+    from vllm_torchtpu.additional_config_sections import MOE_ROUTING_COUNTS_DIR_KEY
     from vllm_torchtpu.layers.adapter import (
         moe_routing_counts,
         moe_tp_decode,

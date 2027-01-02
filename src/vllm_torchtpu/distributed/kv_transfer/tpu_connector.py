@@ -74,10 +74,8 @@ if TYPE_CHECKING:
 import vllm_torchtpu.distributed.utils as dist_utils
 from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu import rope_in_graph_flag
-from vllm_torchtpu.additional_config_flags import (
-    STAGE3_PARK_SEND_REGISTRATION_KEY,
-    additional_config_bool,
-)
+from vllm_torchtpu.additional_config_flags import additional_config_bool
+from vllm_torchtpu.additional_config_sections import STAGE3_PARK_SEND_REGISTRATION_KEY
 from vllm_torchtpu.core.kv_cache_compat import (
     KVCacheGroupEntry,
     get_mamba_num_speculative_blocks,

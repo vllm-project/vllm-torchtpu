@@ -29,10 +29,8 @@ from vllm.model_executor.layers.fused_moe import RoutedExperts
 
 from tests.distributed.tpu_test_utils import run_in_isolated_process
 from tests.layers.adapter.test_expert_placement import ORDER, _Experts, _table
-from vllm_torchtpu.additional_config_flags import (
-    MOE_ROUTING_COUNTS_DIR_KEY,
-    moe_routing_counts_dir,
-)
+from vllm_torchtpu.additional_config_flags import moe_routing_counts_dir
+from vllm_torchtpu.additional_config_sections import MOE_ROUTING_COUNTS_DIR_KEY
 from vllm_torchtpu.layers.adapter import (
     expert_placement,
     moe_routing,

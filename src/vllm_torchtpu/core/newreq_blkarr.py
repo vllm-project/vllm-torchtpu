@@ -28,10 +28,8 @@ import hashlib
 import inspect
 from typing import TYPE_CHECKING, Any
 
-from vllm_torchtpu.additional_config_flags import (
-    NEWREQ_BLKARR_KEY,
-    additional_config_bool,
-)
+from vllm_torchtpu.additional_config_flags import additional_config_bool
+from vllm_torchtpu.additional_config_sections import NEWREQ_BLKARR_KEY
 from vllm_torchtpu.logger import init_logger
 
 if TYPE_CHECKING:

@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING
 
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 
-from vllm_torchtpu import additional_config_flags, envs
+from vllm_torchtpu import additional_config_flags, additional_config_sections, envs
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -34,11 +34,12 @@ class TPUQwen3VLConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_config(vllm_config: VllmConfig) -> None:
         flags = additional_config_flags
+        sections = additional_config_sections
         prefill = flags.additional_config_bool(
-            vllm_config, flags.SEQUENCE_PARALLEL_PREFILL_KEY
+            vllm_config, sections.SEQUENCE_PARALLEL_PREFILL_KEY
         )
         vision = flags.additional_config_bool(
-            vllm_config, flags.SEQUENCE_PARALLEL_VISION_KEY
+            vllm_config, sections.SEQUENCE_PARALLEL_VISION_KEY
         )
         if prefill:
             from vllm_torchtpu.platforms.tpu_platform import (
@@ -46,14 +47,14 @@ class TPUQwen3VLConfig(VerifyAndUpdateConfig):
             )
 
             validate_tensor_sequence_parallel(
-                vllm_config, flags.SEQUENCE_PARALLEL_PREFILL_KEY
+                vllm_config, sections.SEQUENCE_PARALLEL_PREFILL_KEY
             )
             quantization = vllm_config.model_config.quantization
             on_load = envs.QUANTIZE_ON_LOAD_PREFIXES
             if quantization is not None or on_load:
                 # `SequenceParallelLinear` raises too, but after the weights loaded.
                 raise NotImplementedError(
-                    f"{flags.SEQUENCE_PARALLEL_PREFILL_KEY} supports unquantized "
+                    f"{sections.SEQUENCE_PARALLEL_PREFILL_KEY} supports unquantized "
                     f"checkpoints served unquantized, got quantization="
                     f"{quantization!r}, QUANTIZE_ON_LOAD_PREFIXES={on_load!r}."
                 )
@@ -67,7 +68,7 @@ class TPUQwen3VLConfig(VerifyAndUpdateConfig):
                 or (mm_config is not None and mm_config.mm_encoder_tp_mode == "data")
             ):
                 raise NotImplementedError(
-                    f"{flags.SEQUENCE_PARALLEL_VISION_KEY} needs a TP-sharded "
+                    f"{sections.SEQUENCE_PARALLEL_VISION_KEY} needs a TP-sharded "
                     "vision tower: tensor_parallel_size > 1, no pipeline "
                     "parallelism, no LoRA and --mm-encoder-tp-mode weights."
                 )
@@ -77,7 +78,7 @@ class TPUQwen3VLConfig(VerifyAndUpdateConfig):
                 mm_config.get_limit_per_prompt(m) == 0 for m in ("image", "video")
             ):
                 raise ValueError(
-                    f"{flags.SEQUENCE_PARALLEL_VISION_KEY} needs the vision tower, "
+                    f"{sections.SEQUENCE_PARALLEL_VISION_KEY} needs the vision tower, "
                     "which --language-model-only or --limit-mm-per-prompt 0 for "
                     "both image and video leaves unbuilt."
                 )

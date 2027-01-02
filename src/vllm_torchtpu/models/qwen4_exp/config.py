@@ -28,9 +28,10 @@ from vllm.model_executor.models.config import Qwen4ExpForCausalLMConfig
 from vllm.transformers_utils.config import _CONFIG_REGISTRY
 
 from vllm_torchtpu import tpu_info
-from vllm_torchtpu.additional_config_flags import (
-    ATTN_BATCHED_RPA_KEY,
-    additional_config_bool,
+from vllm_torchtpu.additional_config_flags import additional_config_bool
+from vllm_torchtpu.additional_config_sections import ATTN_BATCHED_RPA_KEY
+from vllm_torchtpu.additional_config_sections import (
+    TPU_ONLINE_FP8_KEY as ONLINE_FP8_KEY,
 )
 from vllm_torchtpu.block_major_pool import unified_block_major_enabled
 from vllm_torchtpu.gdn_pool_layout import unified_kv_layout_enabled_for_architecture
@@ -139,7 +140,6 @@ def register_qwen4_moe_hf_config() -> None:
 
 logger = init_logger(__name__)
 
-ONLINE_FP8_KEY = "tpu_online_fp8"
 # The FP8 checkpoint keeps the QSA projections in BF16
 # (`modules_to_not_convert`). On chips whose MXU multiplies FP8 natively,
 # `qkv_proj` and `o_proj` are quantized to FP8 at load instead; the indexer's

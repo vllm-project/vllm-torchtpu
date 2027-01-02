@@ -44,7 +44,7 @@ from vllm.v1.engine.input_processor import InputProcessor
 import vllm_torchtpu as plugin
 import vllm_torchtpu.platforms.tpu_platform as tpu_platform
 from vllm_torchtpu import patch_registry
-from vllm_torchtpu.additional_config_flags import MOE_ROUTING_COUNTS_DIR_KEY
+from vllm_torchtpu.additional_config_sections import MOE_ROUTING_COUNTS_DIR_KEY
 from vllm_torchtpu.distributed.pp_slices import PipelineSlices
 from vllm_torchtpu.executors import ray_rendezvous
 from vllm_torchtpu.gqa_head_padding import update_gqa_head_padding_config
@@ -2301,7 +2301,10 @@ def test_check_and_update_config_rejects_invalid_raiden_sync_config():
 
     vllm_config = MagicMock()
     vllm_config.additional_config = {RAIDEN_RL_PARALLELISM_KEY: 0}
-    with pytest.raises(ValueError, match=RAIDEN_RL_PARALLELISM_KEY):
+    # The reader's error, which a section the platform refuses never reaches.
+    with pytest.raises(
+        ValueError, match=rf"\[{RAIDEN_RL_PARALLELISM_KEY!r}\] must be an int >= 1"
+    ):
         TpuPlatform.check_and_update_config(vllm_config)
 
 

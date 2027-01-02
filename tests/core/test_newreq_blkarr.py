@@ -24,7 +24,7 @@ import pytest
 import torch
 from vllm.v1.core.sched.output import NewRequestData
 
-from vllm_torchtpu.additional_config_flags import NEWREQ_BLKARR_KEY
+from vllm_torchtpu.additional_config_sections import NEWREQ_BLKARR_KEY
 from vllm_torchtpu.core import newreq_blkarr
 from vllm_torchtpu.runner.kernel_block_table import KernelBlockTable
 from vllm_torchtpu.runner.utils import HASH_IGNORED_ADDITIONAL_CONFIG_KEYS

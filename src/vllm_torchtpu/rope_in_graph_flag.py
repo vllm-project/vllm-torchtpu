@@ -20,9 +20,11 @@ startup without importing vLLM's rotary layers.
 from typing import TYPE_CHECKING
 
 from vllm_torchtpu.additional_config_flags import additional_config_bool
+from vllm_torchtpu.additional_config_sections import TPU_ROPE_IN_GRAPH_KEY as KEY
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+
 
 # Compute rotary cos/sin in-graph from positions instead of indexing a
 # precomputed [max_position, rotary_dim] HBM table. Off by default; set to
@@ -31,9 +33,6 @@ if TYPE_CHECKING:
 # table (for example with cos/sin computed once per forward instead of in
 # every rotary call); remove this key together with TPU_ROPE_CACHE_TRUNCATE
 # and TPU_ROPE_CACHE_ROW_MAJOR one release after that.
-KEY = "tpu_rope_in_graph"
-
-
 def in_graph_enabled(vllm_config: "VllmConfig | None") -> bool:
     """Returns whether in-graph RoPE is enabled (off unless set, and without a
     VllmConfig); a non-bool raises."""

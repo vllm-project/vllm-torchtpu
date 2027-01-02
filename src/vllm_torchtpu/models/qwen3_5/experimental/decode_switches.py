@@ -48,18 +48,21 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING
 
 from vllm_torchtpu import config_section
+from vllm_torchtpu.additional_config_sections import (
+    TPU_DECODE_FAST_PATHS_KEY as SECTION,
+)
+from vllm_torchtpu.additional_config_sections import (
+    TPU_MOE_EXCHANGE_KEY as EXCHANGE,
+)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
-# The --additional-config section.
-SECTION = "tpu_decode_fast_paths"
+# SECTION is the --additional-config section, and EXCHANGE the section of the
+# ragged all-to-all exchange (`MoeExchange`), the parent switch of its paths:
+# they are on while it is given. Both keys are defined in the registry.
 # The parent switch of the paths that have no switch of their own.
 FAST_PATHS = f"{SECTION}.enabled"
-# The --additional-config section of the ragged all-to-all exchange
-# (`MoeExchange`), the parent switch of its paths: they are on while it is
-# given.
-EXCHANGE = "tpu_moe_exchange"
 
 # Attributes of a routed-experts layer: a callable returning its runner's
 # owner-combine facts, and the owner-combine decision made from them.

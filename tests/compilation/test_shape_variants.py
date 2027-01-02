@@ -889,7 +889,7 @@ def test_profile_run_is_in_a_warmup_only_for_sequence_parallel_prefill(
     compile stays outside a warmup."""
     from vllm.compilation import wrapper
 
-    from vllm_torchtpu import additional_config_flags
+    from vllm_torchtpu import additional_config_sections
     from vllm_torchtpu.layers.adapter import linear_common
     from vllm_torchtpu.models.qwen3_vl import hooks
     from vllm_torchtpu.runner import tpu_runner
@@ -904,7 +904,7 @@ def test_profile_run_is_in_a_warmup_only_for_sequence_parallel_prefill(
             cache_dir="", local_cache_dir="", compile_sizes=[16, 32]
         ),
         additional_config={
-            additional_config_flags.SEQUENCE_PARALLEL_PREFILL_KEY: enabled
+            additional_config_sections.SEQUENCE_PARALLEL_PREFILL_KEY: enabled
         },
     )
     runner.model_hooks = hooks.make(runner)

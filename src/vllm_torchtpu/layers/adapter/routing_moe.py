@@ -49,10 +49,10 @@ from vllm.config import get_current_vllm_config_or_none
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.additional_config_flags import (
-    MOE_REMOTE_SCATTER_KEY,
     additional_config_bool,
     routing_moe_gmm_vmem_fraction,
 )
+from vllm_torchtpu.additional_config_sections import MOE_REMOTE_SCATTER_KEY
 from vllm_torchtpu.distributed.ep_mesh import (
     EP_AXIS_NAME,
     build_ep_mesh,

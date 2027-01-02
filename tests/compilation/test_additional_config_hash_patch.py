@@ -32,11 +32,13 @@ from vllm_torchtpu import (
 )
 from vllm_torchtpu.additional_config_flags import (
     DEFER_KV_CONNECTOR_INIT_KEY,
+    PAW_CONNECTOR_WARMTH_KEY,
+)
+from vllm_torchtpu.additional_config_sections import (
     EMIT_PLACEMENT_KEY,
     MOE_PACKED_DISPATCH_KEY,
     MOE_ROUTING_COUNTS_DIR_KEY,
     NEWREQ_BLKARR_KEY,
-    PAW_CONNECTOR_WARMTH_KEY,
     STAGE3_PARK_SEND_REGISTRATION_KEY,
 )
 from vllm_torchtpu.compilation import compile_options
