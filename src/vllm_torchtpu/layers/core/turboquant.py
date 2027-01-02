@@ -63,6 +63,11 @@ from vllm_torchtpu.kernels.mla.sparse.turboquant import (
     MLA_TQ_LATENT_DIM,
     MLA_TQ_NOPE_BYTES,
     MLA_TQ_NORM_BYTE_OFFSET,  # noqa: F401
+    MLA_TQ_ROPE4_BYTES,
+    MLA_TQ_ROPE4_NORM_BYTE_OFFSET,  # noqa: F401
+    MLA_TQ_ROPE4_ROW_BYTES,  # noqa: F401
+    MLA_TQ_ROPE4_SCALE_BYTE_OFFSET,  # noqa: F401
+    MLA_TQ_ROPE_DIM,
     unpack_mla_fp8_nibbles_u32,
 )
 from vllm_torchtpu.kernels.mla.sparse.turboquant import (
@@ -849,12 +854,15 @@ def tq_ragged_paged_attention(
 # norm-corrected bf16 L2 norm rides in the RoPE tail (MLA_TQ_NORM_BYTE_OFFSET).
 
 # Exact float8_e4m3fn levels for SWAR unpack `(sign << 7) | (3 * mag + 2)`;
-# `MLA_TQ_FP8_SCALE` minimizes E[(x - s * q(x / s))^2] for x ~ N(0, 1/512)
-# (exact scalar quadrature fit documented in docs/user_guide/quantization.md).
+# `MLA_TQ_FP8_SCALE` minimizes E[(x - s * q(x / s))^2] for x ~ N(0, 1/512), and
+# `MLA_TQ_ROPE4_FP8_SCALE` minimizes the same objective under the exact S^63
+# unit-sphere coordinate marginal f(x) proportional to (1 - x^2)^((64 - 3) / 2)
+# (exact scalar quadrature fits documented in docs/user_guide/quantization.md).
 _MLA_FP8_POS_LEVELS = np.array(
     [2, 5, 8, 11, 14, 18, 24, 30], dtype=np.float32
 ) / np.float32(512.0)
 MLA_TQ_FP8_SCALE = 2.008599
+MLA_TQ_ROPE4_FP8_SCALE = 5.543036
 
 
 @functools.cache
@@ -865,6 +873,19 @@ def make_mla_latent_tables() -> TQTables:
     assert sorted_c.shape == (1 << MLA_TQ_BITS,), sorted_c.shape
     return TQTables(
         hadamard=hadamard_matrix(MLA_TQ_LATENT_DIM),
+        centroids=sorted_c,
+        midpoints=((sorted_c[:-1] + sorted_c[1:]) / 2).astype(np.float32),
+    )
+
+
+@functools.cache
+def make_mla_rope_tables() -> TQTables:
+    """Builds `H_64` Hadamard and SWAR `float8_e4m3fn` tables for 64-dim `k_pe`."""
+    levels = np.concatenate([-_MLA_FP8_POS_LEVELS[::-1], _MLA_FP8_POS_LEVELS])
+    sorted_c = np.sort((levels * np.float32(MLA_TQ_ROPE4_FP8_SCALE)).astype(np.float32))
+    assert sorted_c.shape == (1 << MLA_TQ_BITS,), sorted_c.shape
+    return TQTables(
+        hadamard=hadamard_matrix(MLA_TQ_ROPE_DIM),
         centroids=sorted_c,
         midpoints=((sorted_c[:-1] + sorted_c[1:]) / 2).astype(np.float32),
     )
@@ -889,6 +910,55 @@ def quantize_mla_latent(
     half = MLA_TQ_LATENT_DIM // 2
     packed = codes[:, :half] | (codes[:, half:] << jnp.uint8(4))
     return packed, jnp.concatenate([kn_lo, kn_hi], axis=-1)
+
+
+def quantize_mla_rope(
+    k_pe: jax.Array,  # [T, 64]
+    tables: TQTables | None = None,
+) -> tuple[jax.Array, jax.Array]:
+    """`k_pe` -> (`u8[T, 32]` packed 4-bit codes, `u8[T, 2]` bf16 scale bytes).
+
+    Rotates `k_pe` by `H_64` and applies norm-corrected 4-bit MSE quantization,
+    packing codes `0..31` in low nibbles and `32..63` in high nibbles.
+    """
+    half = MLA_TQ_ROPE_DIM // 2
+    rope_tables = tables if tables is not None else make_mla_rope_tables()
+    codes, rs_lo, rs_hi = _quantize_rotated_mse(
+        k_pe,
+        rope_tables,
+        key_bits=MLA_TQ_BITS,
+        pos_dequant_levels=_MLA_FP8_POS_LEVELS,
+        norm_correction=True,
+    )
+    packed = codes[:, :half] | (codes[:, half:] << jnp.uint8(4))
+    return packed, jnp.concatenate([rs_lo, rs_hi], axis=-1)
+
+
+def dequant_mla_rope_ref(
+    packed: jax.Array,
+    scale_bytes: jax.Array,
+    tables: TQTables | None = None,
+) -> jax.Array:
+    """Pure-jnp reference: original-basis `f32[T, 64]` `k_pe` reconstruction."""
+    num_tokens = packed.shape[0]
+    half = MLA_TQ_ROPE4_BYTES
+    codes_u32 = jax.lax.bitcast_convert_type(
+        packed.reshape(num_tokens, half // 4, 4), jnp.uint32
+    )
+    fp8_lo, fp8_hi = unpack_mla_fp8_nibbles_u32(codes_u32)
+    vals_lo = jax.lax.bitcast_convert_type(fp8_lo, jnp.float8_e4m3fn).reshape(
+        num_tokens, half
+    )
+    vals_hi = jax.lax.bitcast_convert_type(fp8_hi, jnp.float8_e4m3fn).reshape(
+        num_tokens, half
+    )
+    vals = jnp.concatenate([vals_lo, vals_hi], axis=-1).astype(jnp.float32)
+    scale = _bf16_u16_to_f32_vreg(
+        scale_bytes[:, :1].astype(jnp.uint32),
+        scale_bytes[:, 1:2].astype(jnp.uint32),
+    )
+    rope_tables = tables if tables is not None else make_mla_rope_tables()
+    return rotate(vals * scale, jnp.asarray(rope_tables.hadamard))
 
 
 def dequant_mla_latent_ref(

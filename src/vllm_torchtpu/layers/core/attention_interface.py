@@ -1072,14 +1072,25 @@ def _tq_rotate(x: jax.Array, tables: tq.TQTables) -> jax.Array:
 
 
 def _tq_pack_sparse_mla_latent(
-    kv_c_normed: jax.Array, k_pe: jax.Array, tables: tq.TQTables
+    kv_c_normed: jax.Array,
+    k_pe: jax.Array,
+    tables: tq.TQTables,
+    *,
+    rope_tables: tq.TQTables | None = None,
+    rope_4bit: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
-    """(`kv_c_normed`, fp8 `k_pe`) -> (`u8[T, 256]` codes, `u8[T, 66]` RoPE row).
+    """Packs `(kv_c_normed, k_pe)` into 4-bit NoPE codes and a RoPE row.
 
-    The codes' 64-byte blocks 1 and 2 are swapped: `pack_tokens` bands a
+    The NoPE codes' 64-byte blocks 1 and 2 are swapped: `pack_tokens` bands a
     256 B token into words as `[b, b+64, b+128, b+192]`, and the native gather's
     16-bit delta swap plus the TensorCore uint8 bitcast read them back as
     blocks `[0, 2, 1, 3]` -- so storing them pre-swapped yields natural order.
+
+    For fp8 RoPE (`rope_4bit=False`), returns `(u8[T, 256], u8[T, 66])`
+    (128 B aligned SparseCore row, 384 B/token total). For TurboQuant 4-bit RoPE
+    (`rope_4bit=True`), returns `(u8[T, 256], u8[T, 36])` holding 32 B packed
+    4-bit `H_64`-rotated `k_pe` codes + 2 B NoPE norm + 2 B RoPE scale (64 B
+    aligned SparseCore row, 320 B/token total).
     """
     codes, norm_bytes = tq.quantize_mla_latent(kv_c_normed, tables)
     block = tq.MLA_TQ_NOPE_BYTES // 4
@@ -1092,11 +1103,15 @@ def _tq_pack_sparse_mla_latent(
         ],
         axis=-1,
     )
-    assert k_pe.dtype == jnp.float8_e4m3fn, k_pe.dtype
     assert k_pe.shape[-1] == tq.MLA_TQ_NORM_BYTE_OFFSET, k_pe.shape
-    rope_row = jnp.concatenate(
-        [jax.lax.bitcast_convert_type(k_pe, jnp.uint8), norm_bytes], axis=-1
-    )
+    if rope_4bit:
+        rope_codes, rope_scale_bytes = tq.quantize_mla_rope(k_pe, rope_tables)
+        rope_row = jnp.concatenate([rope_codes, norm_bytes, rope_scale_bytes], axis=-1)
+    else:
+        assert k_pe.dtype == jnp.float8_e4m3fn, k_pe.dtype
+        rope_row = jnp.concatenate(
+            [jax.lax.bitcast_convert_type(k_pe, jnp.uint8), norm_bytes], axis=-1
+        )
     return codes, rope_row
 
 
@@ -1152,8 +1167,11 @@ def sparse_mla_attention(
         ring; false serves it with the nested `emit_pipeline` gather.
       tq_tables: TurboQuant latent tables (`tq.make_mla_latent_tables`). When
         set, `kv_c_normed` arrives unquantized and is stored as 4-bit codes
-        (`nope_spec` 256 B/token, norm in the RoPE row's padding); `k_pe` is
-        still fp8. Masked-dense routing is not used.
+        (`nope_spec` 256 B/token, norm in the RoPE row's padding). When
+        `rope_spec.tokens_per_row == 8` (64 B/token RoPE row), `k_pe` also
+        arrives unquantized and is compressed to 4-bit `H_64`-rotated codes
+        (320 B/token total) with `q_pe` rotated by `H_64`; otherwise `k_pe` is
+        fp8 (384 B/token total). Masked-dense routing is not used.
       tq_prerotated: Whether `ql_nope` has already been rotated by `W_UK_T @ H`
         and the caller's `H @ W_UV` absorbs the output unrotation.
 
@@ -1192,6 +1210,8 @@ def sparse_mla_attention(
         f"{rope_dim}"
     )
     use_tq = tq_tables is not None
+    use_tq_rope4 = use_tq and rope_spec.tokens_per_row == 8
+    tq_rope_tables = tq.make_mla_rope_tables() if use_tq_rope4 else None
     if use_tq:
         allow_masked_dense = False
 
@@ -1215,7 +1235,9 @@ def sparse_mla_attention(
         cache_spec,  # updated rope cache
     )
 
-    dequant_scale = float(k_scale) if k_scale is not None else 1.0
+    dequant_scale = (
+        1.0 if use_tq_rope4 else (float(k_scale) if k_scale is not None else 1.0)
+    )
     if nope_spec.layout is not rope_spec.layout:
         raise ValueError(
             "sparse MLA attention requires matching NoPE and RoPE layouts; "
@@ -1242,9 +1264,17 @@ def sparse_mla_attention(
         request_distribution_,
     ):
         if tq_tables is not None:
-            kv_c_normed, k_pe = _tq_pack_sparse_mla_latent(kv_c_normed, k_pe, tq_tables)
+            kv_c_normed, k_pe = _tq_pack_sparse_mla_latent(
+                kv_c_normed,
+                k_pe,
+                tq_tables,
+                rope_tables=tq_rope_tables,
+                rope_4bit=use_tq_rope4,
+            )
             if not tq_prerotated:
                 ql_nope = _tq_rotate(ql_nope, tq_tables)
+            if tq_rope_tables is not None:
+                q_pe = _tq_rotate(q_pe, tq_rope_tables)
         kv_cache_nope, kv_cache_rope = sparse_mla_write_kv_shard(
             kv_cache_nope,
             kv_cache_rope,

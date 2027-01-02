@@ -41,7 +41,9 @@ NUM_CORES = 2
 NUM_SUBCORES = 16
 NUM_LANES = 16
 ROPE_PACKING = 4
+ROPE_PACKING_8 = 8
 QUADS_PER_ATOM = 16
+OCTETS_PER_ATOM = QUADS_PER_ATOM // 2
 OCCURRENCES_PER_ATOM = QUADS_PER_ATOM * ROPE_PACKING
 ROPE_WORDS = 32  # max words per rope token (128B padded view)
 
@@ -115,6 +117,34 @@ def _rope_transpose_atom(
                 )
 
 
+def _rope_transpose_atom_packed8(
+    load_row: Callable[[int], Any], rope_dst: Any, rope_words: int
+):
+    """Writes one atom's 64 gathered 16-word ROPE rows into an (8, 128) tile.
+
+    Each row packs two 4-token quads side by side: lanes `0..63` hold tokens
+    `0..31` (row `r` = tokens `4r..4r+3`), and lanes `64..127` hold tokens
+    `32..63` (row `r` = tokens `32 + 4r..32 + 4r+3`). Grouping by 32-token
+    atom halves keeps every 8-row block VREG-aligned on the TensorCore reader.
+    """
+    half_atom = OCCURRENCES_PER_ATOM // 2
+    for row in range(OCTETS_PER_ATOM):
+        data_a = transpose_quad(
+            [load_row(row * ROPE_PACKING + slot) for slot in range(ROPE_PACKING)]
+        )
+        data_b = transpose_quad(
+            [
+                load_row(half_atom + row * ROPE_PACKING + slot)
+                for slot in range(ROPE_PACKING)
+            ]
+        )
+        for band in range(ROPE_PACKING):
+            rope_dst[pl.ds(row, 1), pl.ds(band * rope_words, rope_words)] = data_a[band]
+            rope_dst[pl.ds(row, 1), pl.ds(64 + band * rope_words, rope_words)] = data_b[
+                band
+            ]
+
+
 def _kernel(
     nope_hbm_ref: Any,
     rope_hbm_ref: Any,
@@ -136,6 +166,7 @@ def _kernel(
     guard_tail: bool = False,
     rope_words: int = ROPE_WORDS,
     nope_words: int = 128,
+    pack_rope_out: bool = False,
 ):
     # Standard FP8 NoPE is 512 B (128 uint32 words) per token = 1 full output row.
     # For 256 B NoPE (`nope_words == 64`, e.g. 4-bit TurboQuant), 2 tokens pack
@@ -201,7 +232,10 @@ def _kernel(
                     pl.ds(rank % NUM_LANES, 1), pl.ds(0, rope_words)
                 ]
 
-            _rope_transpose_atom(load_row, rope_output, rope_words, zero_tail=True)
+            if pack_rope_out:
+                _rope_transpose_atom_packed8(load_row, rope_output, rope_words)
+            else:
+                _rope_transpose_atom(load_row, rope_output, rope_words, zero_tail=True)
 
             if wait_mode == "overlap_rope":
                 for copy in nope_copies:
@@ -221,8 +255,9 @@ def _kernel(
             )
             for stream in range(ROPE_PACKING)
         )
+        rope_atom_rows = OCTETS_PER_ATOM if pack_rope_out else QUADS_PER_ATOM
         rope_out_spec = pl.BlockSpec(
-            (QUADS_PER_ATOM, 128),
+            (rope_atom_rows, 128),
             lambda atom: (logical_batch * atoms_per_batch + atom, 0),
         )
         out_specs: tuple[pl.BlockSpec, ...] = (rope_out_spec,)
@@ -469,6 +504,7 @@ def _ring_kernel(
         "live_multiple",
         "ring_slots",
         "nope_words",
+        "pack_rope_out",
     ),
 )
 def dsa_gather_native_sc(
@@ -484,6 +520,7 @@ def dsa_gather_native_sc(
     live_multiple: int = 1,
     ring_slots: int = 0,
     nope_words: int = 128,
+    pack_rope_out: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Gather explicit native-SC ``uint32`` NOPE and ROPE cache rows.
 
@@ -493,8 +530,10 @@ def dsa_gather_native_sc(
     ``128 // rope_words`` tokens into each 128-word row (e.g. eight 16-word
     64B tokens or four 32-word 128B tokens), with ``rope_words`` derived from
     the cache shapes. The returned ROPE is register-transposed into the grouped
-    TensorCore format expected by the shared attention consumer, with any lanes
-    past ``4 * rope_words`` zeroed.
+    TensorCore format expected by the shared attention consumer: 4 tokens/row
+    with any lanes past ``4 * rope_words`` zeroed when ``pack_rope_out=False``,
+    or 8 tokens/row (``uint32[out_size // 8, 128]``, two 4-token quads side by
+    side per row) when ``pack_rope_out=True`` (requires ``rope_words == 16``).
 
     ``num_live_indices`` (traced i32 scalar, optional) gathers only the logical
     batches covering the first ``num_live_indices`` rows; later rows are left
@@ -547,6 +586,11 @@ def dsa_gather_native_sc(
             f"{NUM_LANES} dividing 128 with {ROPE_PACKING} * rope_words <= 128"
         )
     rope_rows_view = rope_cache.reshape(-1, rope_words)
+    if pack_rope_out and rope_words != 16:
+        raise ValueError(
+            f"pack_rope_out=True requires 64B (16-word) ROPE tokens, got {rope_words}"
+        )
+    rope_out_packing = ROPE_PACKING_8 if pack_rope_out else ROPE_PACKING
 
     tpu_info = pltpu.get_tpu_info()
     sc_info = tpu_info.sparse_core if tpu_info is not None else None
@@ -587,7 +631,12 @@ def dsa_gather_native_sc(
         int(sc_info.vmem_capacity_bytes * 0.8) if sc_info is not None else None
     )
     use_ring = False
-    if nope_words == 128 and ring_slots >= 2 and atoms_per_batch > ring_slots:
+    if (
+        nope_words == 128
+        and not pack_rope_out
+        and ring_slots >= 2
+        and atoms_per_batch > ring_slots
+    ):
         if atoms_per_batch & (atoms_per_batch - 1) != 0:
             logger.warning_once(
                 "dsa_gather_native_sc falling back to emit_pipeline: "
@@ -711,6 +760,7 @@ def dsa_gather_native_sc(
             guard_tail=guard_tail,
             rope_words=rope_words,
             nope_words=nope_words,
+            pack_rope_out=pack_rope_out,
         )
     if live:
         inner = body
@@ -727,7 +777,7 @@ def dsa_gather_native_sc(
         body,
         out_type=(
             jax.ShapeDtypeStruct((out_size * nope_words // 128, 128), jnp.uint32),
-            jax.ShapeDtypeStruct((out_size // ROPE_PACKING, 128), jnp.uint32),
+            jax.ShapeDtypeStruct((out_size // rope_out_packing, 128), jnp.uint32),
         ),
         compiler_params=pltpu.CompilerParams(
             use_tc_tiling_on_sc=False,
@@ -739,6 +789,7 @@ def dsa_gather_native_sc(
         name=(
             f"sc_native_sc_gather_a{atoms_per_batch}_rw{rope_words}_{mode_tag}"
             f"{'' if nope_words == 128 else f'_nw{nope_words}'}"
+            f"{'_pr8' if pack_rope_out else ''}"
             f"{'_live' if live else ''}"
         ),
     )(*operands)

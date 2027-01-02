@@ -159,6 +159,7 @@ if TYPE_CHECKING:
     RUNAI_STREAMER_MEMORY_LIMIT: int | None = None
     TPU_SPARSE_MLA_NOPE_LAYOUT: str = "sparsecore"
     TPU_SPARSE_MLA_ROPE_LAYOUT: str = "sparsecore"
+    TPU_TURBOQUANT_MLA_ROPE4: bool = False
     TPU_KV_TRANSFER_PORT: str = "9100"
     TPU_P2P_WAIT_PULL_TIMEOUT: int = 120
     TPU_RAIDEN_STAGE3_STATUS_PROBE_S: float = 1.0
@@ -547,6 +548,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_SPARSE_MLA_ROPE_LAYOUT": env_with_choices(
         "TPU_SPARSE_MLA_ROPE_LAYOUT", "sparsecore", ["sparsecore", "tensorcore"]
     ),
+    # Opt-in: compress sparse MLA k_pe to 4-bit Hadamard-rotated codes (64 B
+    # RoPE row, 320 B/tok total) under --kv-cache-dtype turboquant_4bit_nc.
+    # Default 0 keeps fp8 k_pe (128 B RoPE row, 384 B/tok total).
+    "TPU_TURBOQUANT_MLA_ROPE4": env_bool("TPU_TURBOQUANT_MLA_ROPE4", default=False),
     # JAX platform selection (e.g., "tpu", "cpu", "proxy")
     "JAX_PLATFORMS": lambda: os.getenv("JAX_PLATFORMS", "").lower(),
     # TPU accelerator type (e.g., "v5litepod-16", "v4-8")
