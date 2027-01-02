@@ -216,7 +216,7 @@ def _build(
     if device is None:
         device = torch.device("cpu")
         monkeypatch.setattr(pp_buffered, "_flush", lambda tensors: None)
-        monkeypatch.setattr(pp_buffered, "_fence", _Fence)
+        monkeypatch.setattr(pp_buffered, "record_fence_event", _Fence)
     read = pp_buffered._first_and_last
 
     def first_and_last(x):
@@ -634,7 +634,7 @@ def _hold_fences(monkeypatch):
         fences.append(_HeldFence())
         return fences[-1]
 
-    monkeypatch.setattr(pp_buffered, "_fence", record_fence)
+    monkeypatch.setattr(pp_buffered, "record_fence_event", record_fence)
     return fences
 
 
@@ -913,7 +913,7 @@ def test_send_hands_on_what_stage_returned_after_the_fence(monkeypatch):
             synchronize=lambda: events.append(("wait", threading.current_thread(), ()))
         )
 
-    monkeypatch.setattr(pp_buffered, "_fence", record_fence)
+    monkeypatch.setattr(pp_buffered, "record_fence_event", record_fence)
     steps = [([8], True), ([16], False)]
     results = _run(handoffs, transport, steps)
     _check(results, steps, last=1)
@@ -1157,7 +1157,7 @@ def _fences_of_this_thread(monkeypatch, make):
     def fence():
         return make() if threading.current_thread() is thread else _Fence()
 
-    monkeypatch.setattr(pp_buffered, "_fence", fence)
+    monkeypatch.setattr(pp_buffered, "record_fence_event", fence)
 
 
 def _in_thread(target, *args):
