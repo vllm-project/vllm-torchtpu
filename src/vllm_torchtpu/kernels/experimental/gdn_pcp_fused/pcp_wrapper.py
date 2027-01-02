@@ -49,9 +49,11 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.experimental.gdn_pcp_fused import (
+    TPU_TILE_COLUMNS,
     TPU_TILE_ROWS,
     config,
     fused_qkvz_pcp_dma_row_alignment,
+    fused_qkvz_z_tile_rows,
     kernel,
     memory_ref,
     pcp_metadata,
@@ -74,7 +76,7 @@ class _ProjectionConfig:
 
 
 _TPU_TILE_ROWS = TPU_TILE_ROWS
-_TPU_TILE_COLUMNS = 128
+_TPU_TILE_COLUMNS = TPU_TILE_COLUMNS
 
 
 def _qkv_receive_group_stride(
@@ -1508,6 +1510,11 @@ def fused_qkvz_projection_pcp_gdn(
     sequence with 0 < offset < query_len and index >= 0, the state after its
     first offset global logical query tokens is written, encoded like the
     final state, to block index of this rank's pool shard.
+
+    PCP-local key and value shards must be multiples of 128 channels. Value
+    shards wider than 1024 channels project one comm_chunk_size block at a time
+    and stay bounded by VMEM for the full local_dim weight tile; widths up to
+    2048 channels (two Z tiles) are covered by tests.
     """
     if pcp_size <= 1:
         raise ValueError("The PCP fused GDN kernel requires pcp_size > 1.")
@@ -1847,9 +1854,7 @@ def fused_qkvz_projection_pcp_gdn(
     # The value shard may span several physical tiles (e.g. 2048 channels
     # with PCP8). Keep the same layout and round the sublane extent up to a
     # whole tile instead of requiring the entire shard to fit one tile.
-    z_tile_rows = (
-        pl.cdiv(shard_value_dim, _TPU_TILE_ROWS * _TPU_TILE_COLUMNS) * _TPU_TILE_ROWS
-    )
+    z_tile_rows = fused_qkvz_z_tile_rows(shard_value_dim)
     z_shape = jax.ShapeDtypeStruct(
         (
             local_num_tokens,
