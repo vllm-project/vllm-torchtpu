@@ -152,10 +152,16 @@ def all_reduce_rows_then(
     consumer: Callable[..., tuple[tuple[jax.Array, ...], Any]],
     *rows: jax.Array,
     carry: Any = None,
+    parts_first: bool = False,
 ) -> tuple[tuple[jax.Array, ...], Any]:
     """A row-wise `consumer` of `psum(partial, axis_name)`, with `partial`
     reduced in :func:`row_chunks` chunks and each chunk's consumer beside the
     next chunk's reduction. Inside a shard_map over `axis_name`.
+
+    With `parts_first`, every later chunk of `partial` is final before the
+    next chunk's reduction starts, so producing them (a projection per chunk,
+    say) fills the wait on the first chunk's reduction instead of running
+    after its consumer.
 
     `consumer(chunk, chunks, reduced, *rows, carry)` takes chunk `chunk` of
     `chunks` (the reduced rows and the same rows of each of `rows`) and
@@ -183,6 +189,8 @@ def all_reduce_rows_then(
     for k in range(n):
         if k + 1 < n:
             after = (reduced, *(outs[-1] if outs else ()), carry)
+            if parts_first:
+                after += tuple(parts[k + 2 :])
             operand, _ = jax.lax.optimization_barrier((parts[k + 1], after))
             next_reduced = jax.lax.psum(operand, axis_name)
         out, carry = consumer(k, n, reduced, *chunk_rows[k], carry)

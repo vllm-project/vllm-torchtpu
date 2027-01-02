@@ -97,7 +97,7 @@ def _consumer(x, residual, scale):
     return out, (x[:, :8] * scale[:, :1].astype(x.dtype)).astype(jnp.bfloat16)
 
 
-def _run(chunked: bool, x, residual, scale):
+def _run(chunked: bool, x, residual, scale, parts_first: bool = False):
     """The consumer's outputs, and with `chunked` the carry (a running sum of
     the first output over the chunks) and that sum computed whole."""
     mesh = Mesh(np.array(jax.devices()[:1]), ("tp",))
@@ -111,7 +111,13 @@ def _run(chunked: bool, x, residual, scale):
             return outs, total + outs[0].sum()
 
         outs, total = rc.all_reduce_rows_then(
-            x, "tp", consumer, residual, scale, carry=jnp.float32(0)
+            x,
+            "tp",
+            consumer,
+            residual,
+            scale,
+            carry=jnp.float32(0),
+            parts_first=parts_first,
         )
         whole = _consumer(jax.lax.psum(x, "tp"), residual, scale)[0].sum()
         return (*outs, total[None], whole[None])
@@ -126,17 +132,18 @@ def _run(chunked: bool, x, residual, scale):
     return jax.jit(body)(x, residual, scale)
 
 
+@pytest.mark.parametrize("parts_first", [False, True])
 @pytest.mark.parametrize(
     "threshold", [None, ROWS * ROW_BYTES // 2, ROWS * ROW_BYTES // 4]
 )
-def test_all_reduce_rows_then_matches_whole(monkeypatch, threshold):
+def test_all_reduce_rows_then_matches_whole(monkeypatch, threshold, parts_first):
     _set_threshold(monkeypatch, threshold)
     rng = np.random.default_rng(0)
     x = jnp.asarray(rng.standard_normal((ROWS, HIDDEN)), jnp.bfloat16)
     residual = jnp.asarray(rng.standard_normal((ROWS, HIDDEN)), jnp.float32)
     scale = jnp.asarray(rng.standard_normal((ROWS, HIDDEN)), jnp.float32)
     whole = _run(False, x, residual, scale)
-    *chunked, total, total_whole = _run(True, x, residual, scale)
+    *chunked, total, total_whole = _run(True, x, residual, scale, parts_first)
     for a, b in zip(whole, chunked, strict=True):
         np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
     # The carry visits every chunk once (summed in another order).

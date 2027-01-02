@@ -750,6 +750,7 @@ class Glm5NextHyperConnection(nn.Module):
         rms_norm_eps: float,
         precedes_mla: bool = False,
         precedes_kda: bool = False,
+        follows_mla: bool = False,
     ) -> None:
         super().__init__()
         self.hidden_size = hidden_size
@@ -765,6 +766,11 @@ class Glm5NextHyperConnection(nn.Module):
         # concatenated, not written into one buffer, so each chunk's
         # projection runs beside the later chunks' reductions.
         self.precedes_kda = precedes_kda
+        # Set after the MLA (DSA) attention, whose output projection runs per
+        # row chunk: the chunks' projections all run before the second
+        # chunk's reduction, inside the wait on the first chunk's
+        # (`parts_first`), instead of one per later chunk after its seam.
+        self.follows_mla = follows_mla
         self.hc_sinkhorn_iters = hc_sinkhorn_iters
         self.hc_eps = hc_eps
         self.rms_norm_eps = rms_norm_eps
@@ -839,6 +845,7 @@ class Glm5NextHyperConnection(nn.Module):
                 reduce_fused=ep_group_is_tp_group(),
                 streams_in_hbm=self.precedes_mla,
                 layer_in_chunks=self.precedes_kda or self.precedes_mla,
+                reduce_parts_first=self.follows_mla,
             )
             object.__setattr__(self, "_mhc_ops_instance", ops)
         return ops
@@ -944,7 +951,9 @@ class Glm5NextDecoderLayer(nn.Module):
             precedes_mla=not is_kda_layer(config, layer_idx),
             precedes_kda=is_kda_layer(config, layer_idx),
         )
-        self.ffn_hc = Glm5NextHyperConnection(**hc_kwargs)
+        self.ffn_hc = Glm5NextHyperConnection(
+            **hc_kwargs, follows_mla=not is_kda_layer(config, layer_idx)
+        )
 
         if is_kda_layer(config, layer_idx):
             self.self_attn: (

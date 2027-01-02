@@ -663,7 +663,9 @@ def _mhc_reduce_post_mean_op():
     return op
 
 
-def _mhc_reduce_fused_gated_op(*consts: Any, layer_in_chunks: bool = False):
+def _mhc_reduce_fused_gated_op(
+    *consts: Any, layer_in_chunks: bool = False, parts_first: bool = False
+):
     """``fused`` on the TP all-reduce of `x`, reduced inside the op in row
     chunks, each chunk's seam beside the next chunk's reduction
     (`distributed/row_chunked_all_reduce.py`). Runs over the EP mesh, so the
@@ -674,11 +676,14 @@ def _mhc_reduce_fused_gated_op(*consts: Any, layer_in_chunks: bool = False):
     The chunks write the layer input into one buffer in place; with
     `layer_in_chunks` it is their outputs concatenated instead, so a consumer
     that takes it in the same row chunks (`project_in_row_chunks`) reads each
-    chunk as soon as its seam ends, beside the later chunks' reductions."""
+    chunk as soon as its seam ends, beside the later chunks' reductions.
+    `parts_first` is `all_reduce_rows_then`'s."""
     mesh = _ep_mesh_for_tp_collectives()
     op_name = "pallas::deepseek_v4_mhc_reduce_fused_gated_v2" + _gated_suffix(*consts)
     if layer_in_chunks:
         op_name += "_chunks"
+    if parts_first:
+        op_name += "_parts_first"
     op = _mhc_op_cache.get(op_name)
     if op is not None:
         return op
@@ -707,7 +712,13 @@ def _mhc_reduce_fused_gated_op(*consts: Any, layer_in_chunks: bool = False):
             return tuple(streams), layer
 
         outs, layer = all_reduce_rows_then(
-            x, EP_AXIS_NAME, seam_chunk, residual, post_layer_mix, comb_res_mix
+            x,
+            EP_AXIS_NAME,
+            seam_chunk,
+            residual,
+            post_layer_mix,
+            comb_res_mix,
+            parts_first=parts_first,
         )
         if layer_in_chunks:
             return outs
@@ -796,13 +807,15 @@ def get_mhc_gated_ops(
     operands_in_hbm: bool = False,
     streams_in_hbm: bool = False,
     layer_in_chunks: bool = False,
+    reduce_parts_first: bool = False,
 ) -> MHCGatedOps:
     """Build (or fetch) the gated mHC ops; same outside-the-trace
     requirement as ``get_mhc_ops``, and with `reduce_fused` every rank must
     build them (its mesh comes from a collective). ``operands_in_hbm`` and
     ``streams_in_hbm`` are the fused seam's flags of those names
     (``fused_post_pre_kernel.fused_post_pre_gated``), ``layer_in_chunks``
-    the reduce seam's (``_mhc_reduce_fused_gated_op``)."""
+    and ``reduce_parts_first`` the reduce seam's (``layer_in_chunks`` and
+    ``parts_first`` of ``_mhc_reduce_fused_gated_op``)."""
     consts = (
         rms_eps,
         hc_pre_eps,
@@ -820,7 +833,11 @@ def get_mhc_gated_ops(
         ),
         post=get_mhc_post_op(),
         reduce_fused=(
-            _mhc_reduce_fused_gated_op(*consts, layer_in_chunks=layer_in_chunks)
+            _mhc_reduce_fused_gated_op(
+                *consts,
+                layer_in_chunks=layer_in_chunks,
+                parts_first=reduce_parts_first,
+            )
             if reduce_fused
             else None
         ),

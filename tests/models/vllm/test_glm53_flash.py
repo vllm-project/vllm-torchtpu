@@ -387,22 +387,32 @@ def test_hyper_connection_keeps_the_checkpoint_parameters():
 
 
 @pytest.mark.parametrize(
-    "precedes_mla, precedes_kda", [(False, True), (True, False), (False, False)]
+    "precedes_mla, precedes_kda, follows_mla",
+    [
+        (False, True, False),
+        (True, False, False),
+        (False, False, False),
+        (False, False, True),
+    ],
 )
 def test_hyper_connection_runs_gated_dsv4_ops_with_glm_constants(
-    monkeypatch, precedes_mla, precedes_kda
+    monkeypatch, precedes_mla, precedes_kda, follows_mla
 ):
     """The gated DeepSeek-V4 ops are built once per site with GLM's constants
     (one eps for the pre gates and Sinkhorn, post multiplier 2, the sublayer
     RMSNorm eps) and take the weights prepared at load plus the sublayer
     norm weight; their layer input is already normalized. A site right before
     the MLA attention writes its streams to HBM; one right before the KDA or
-    the MLA attention asks for the reduce seam's layer input per row chunk."""
+    the MLA attention asks for the reduce seam's layer input per row chunk;
+    one right after the MLA attention asks its reduce seam for every chunk of
+    the attention output before the second chunk's reduction."""
     from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4 import (
         deepseek_v4_mhc_op,
     )
 
-    hc = _hc_site(precedes_mla=precedes_mla, precedes_kda=precedes_kda)
+    hc = _hc_site(
+        precedes_mla=precedes_mla, precedes_kda=precedes_kda, follows_mla=follows_mla
+    )
     hc.process_weights_after_loading()
     built, calls = [], []
 
@@ -436,6 +446,7 @@ def test_hyper_connection_runs_gated_dsv4_ops_with_glm_constants(
                 "reduce_fused": False,
                 "streams_in_hbm": precedes_mla,
                 "layer_in_chunks": precedes_kda or precedes_mla,
+                "reduce_parts_first": follows_mla,
             },
         )
     ]
