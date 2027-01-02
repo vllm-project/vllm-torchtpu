@@ -43,6 +43,17 @@ export TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT="/path/to/persistent_cache"
     - Clearing Tier-1 evicts all earlier eager (`DEFER_AND_FUSE`) programs in the process. Each evicted eager program reloads from Tier-2 or Tier-3 on its next use — **which can occur on a live serving step** — or recompiles from scratch if both Tier-2 and Tier-3 are disabled.
     - Measured on 8-chip `tpu7x` serving `Qwen/Qwen3.5-397B-A17B-FP8`: steady-state host `Pss_Anon` drops from `224.8 GiB` to `210.8 GiB` (`-14.0 GiB`, `531 s` to `540 s` `KV-ready -> /health`) on `PCP=8` Prefill and from `276.6 GiB` to `262.9 GiB` (`-13.8 GiB`, `421 s` to `425 s`) on `DP=8` Decode with Tier-2 disabled (`-27.8 GiB` combined across 1P1D), and from `55.2 GiB` to `53.2 GiB` (`-2.0 GiB` host, `-1.2 GiB` max worker, `627 s` to `638 s`) at `TP=2, DP=4, EP=8, MTP=3` (`41.5 GiB` to `39.8 GiB`, `-1.7 GiB` host, `-1.6 GiB` max worker without MTP) with Tier-2 enabled.
 
+### Native Compile Environment Variables in the Cache Key
+
+`compute_tpu_compilation_hash()` includes four native C++/XLA environment variables in the cache key used by `VLLM_CACHE_ROOT` artifacts (`torch_compile_cache`, `tpu_helper_cache`, and `tpu_artifact_store`):
+
+- `TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS` and `TORCH_TPU_INTERNAL_XLA_OPTIONS`: hashed verbatim as raw strings (unset and `""` remain distinct).
+- `LIBTPU_INIT_ARGS`: hashed verbatim because libtpu's flag parser is not available to this cache-key normalizer. Reordering flags, changing whitespace, or changing an override therefore produces a distinct key.
+- `XLA_FLAGS`:
+    - Unset, empty, and whitespace-only values hash identically.
+    - When every token is separated by a space, tab, carriage return, or line feed and has the canonical `--<name>[=<value>]` form (`name` starts with a letter or underscore and continues with letters, digits, or underscores, with no quotes or backslashes and no `--flagfile`/`--fromenv`/`--tryfromenv`), repeated non-empty values of `--xla_disable_hlo_passes` and `--xla_enable_hlo_passes_only` are deduplicated in place. All other flags stay in their relative input order.
+    - Strings containing quotes, backslashes, indirect-expansion flags, non-canonical tokens, or whitespace characters outside those parser separators keep their complete sequence after applying only those parser whitespace rules and skip HLO deduplication. Other flags are kept in input order because their parser semantics are not enumerated here.
+
 ## Device Placement (Multi-host EP, TP Pallas, and Single-rank Pallas)
 
 Programs built over an expert-parallel (EP) mesh, tensor-parallel (TP) Pallas mesh (`build_tp_mesh`, used by `tpu_dense_sp_hier_rs`), or single-rank Pallas mesh—such as the fused EP MoE kernel, hierarchical dense SP reduce-scatter, and `fused_moe_decode`—have the TPU device placement compiled in (the mesh's `DeviceAssignment`, plus expert relabelling / token replica groups for multi-rank EP and `tp_rank_order` for TP Pallas). The compile cache key (`ep_device_placement_key`) records both EP and TP placements, so a program compiled for one placement is never reused under another one:
