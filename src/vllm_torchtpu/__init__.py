@@ -581,7 +581,7 @@ def _patch_vllm_compile_all_ranges() -> None:
             compile_rotated(pairs, local_rank)
             return
 
-        from vllm_torchtpu.compilation.tpu_compiler import wait_for_peer_artifact
+        from vllm_torchtpu.compilation.peer_artifacts import wait_for_peer_artifact
         from vllm_torchtpu.runner.utils import (
             get_peer_replay_run_id,
             peer_replay_scheduler,

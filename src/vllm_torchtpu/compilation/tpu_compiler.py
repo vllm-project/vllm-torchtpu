@@ -89,20 +89,7 @@ class TpuCompilationHandle:
 
 
 _tpu_backend = TpuBackend()
-
-_PEER_POLL_S = peer_artifacts.DEFAULT_PEER_POLL_S
-# `_FP_SUFFIX` is read in this module; `wait_for_peer_artifact` is used by
-# `__init__.py` and `peer_replay.py`; `_peer_wait` and `_PEER_POLL_S` are
-# kept for existing test monkeypatches; `_PROCESS_START` is read (not
-# patched) by `test_tpu_compiler.py` — patch `peer_artifacts.PROCESS_START`
-# instead since it is an immutable float.
-_FP_SUFFIX = peer_artifacts.FP_SUFFIX
-_PROCESS_START = peer_artifacts.PROCESS_START
-
-_peer_wait = peer_artifacts._peer_wait
 _KEYED_RUNNABLES: dict[tuple[str | None, str], Callable[..., Any]] = {}
-
-wait_for_peer_artifact = peer_artifacts.wait_for_peer_artifact
 
 
 def _deserialize_entry(entry: Any) -> Callable[..., Any]:
@@ -1157,29 +1144,38 @@ class TpuCompilerAdaptor(CompilerInterface):
                 was_wrapped=was_wrapped,
                 fingerprint=fingerprint,
             )
-            if fingerprint is not None:
-                fp_tmp = f"{path}{_FP_SUFFIX}.{os.getpid()}.tmp"
-                try:
-                    with open(fp_tmp, "w") as f:
-                        f.write(fingerprint)
-                    os.replace(fp_tmp, path + _FP_SUFFIX)
-                except OSError:
-                    with contextlib.suppress(OSError):
-                        os.remove(fp_tmp)
-            else:
-                with contextlib.suppress(OSError):
-                    os.remove(path + _FP_SUFFIX)
             # Write-then-rename: a crash or a full disk partway through
             # pickling a 400 MB entry would otherwise leave a truncated file
             # that the next run reads back as a corrupt artifact.
-            # Write the .fp sidecar before moving `path` into place so any
-            # peer discovering `path` already sees its sidecar.
-            # The temp name is unique per attempt, like _link_artifact's: two
+            # Write and rename the artifact before updating its `.fp` sidecar
+            # so a writer overwriting a colliding key never exposes the new
+            # fingerprint paired with the old artifact while peers poll.
+            # The temp name is unique per attempt, like link_artifact's: two
             # writers of the same path (e.g. pods sharing a cache root, which
             # can share a PID) must not interleave into one temp file.
             with open(tmp_path, "wb") as f:
                 pickle.dump(payload, f)
             os.replace(tmp_path, path)
+            if fingerprint is not None:
+                fp_tmp = f"{path}{peer_artifacts.FP_SUFFIX}.{uuid.uuid4().hex}.tmp"
+                try:
+                    with open(fp_tmp, "w") as f:
+                        f.write(fingerprint)
+                    os.replace(fp_tmp, path + peer_artifacts.FP_SUFFIX)
+                except OSError as e:
+                    logger.warning(
+                        "[TpuCompilerAdaptor] Failed to write fingerprint "
+                        "sidecar %s: %s",
+                        path + peer_artifacts.FP_SUFFIX,
+                        e,
+                    )
+                    with contextlib.suppress(OSError):
+                        os.remove(fp_tmp)
+                    with contextlib.suppress(OSError):
+                        os.remove(path + peer_artifacts.FP_SUFFIX)
+            else:
+                with contextlib.suppress(OSError):
+                    os.remove(path + peer_artifacts.FP_SUFFIX)
             logger.info("[TpuCompilerAdaptor] Saved compiled artifact to %s", path)
             return True
         except Exception as e:
@@ -1253,36 +1249,6 @@ class TpuCompilerAdaptor(CompilerInterface):
                 e,
             )
             return None
-
-    # Compatibility shims kept for peer_replay.py, existing test
-    # monkeypatches, and stacked peer-replay follow-ups (covers the 5 methods
-    # below).
-    @staticmethod
-    def parse_cache_dir(cache_dir: str | None) -> tuple[str, str, str] | None:
-        """Return `(cache_hash_dir, rank_dir, prefix)` for a `rank_<r>_<dp>` dir."""
-        return peer_artifacts.parse_cache_dir(cache_dir)
-
-    def _peer_paths(self, key: str, allowed_dirs: set[str] | None = None) -> list[str]:
-        return peer_artifacts.peer_paths(self.cache_dir, key, allowed_dirs=allowed_dirs)
-
-    def _claim(self, key: str, fingerprint: str, run_id: str | None) -> str:
-        assert self.cache_dir is not None
-        return peer_artifacts.claim(self.cache_dir, key, fingerprint, run_id)
-
-    def _replay_from_peer(
-        self,
-        key: str,
-        graph: fx.GraphModule,
-        was_wrapped: bool,
-        fingerprint: str,
-    ) -> tuple[Callable[..., Any], str] | None:
-        return peer_artifacts.replay_from_peer(
-            self, key, graph, was_wrapped, fingerprint, poll_s=_PEER_POLL_S
-        )
-
-    @staticmethod
-    def _link_artifact(src: str, dst: str) -> bool:
-        return peer_artifacts.link_artifact(src, dst)
 
     def compile(
         self,
@@ -1410,6 +1376,15 @@ class TpuCompilerAdaptor(CompilerInterface):
             if compiled_fn is None and save_path is not None and key is not None
             else None
         )
+        peer_fp_path = (
+            peer_artifacts.peer_fp_path(self.cache_dir, key, fingerprint)
+            if peer_replay
+            and not rank_dependent
+            and fingerprint is not None
+            and save_path is not None
+            and key is not None
+            else None
+        )
         if compiled_fn is None and save_path is not None:
             assert key is not None
             peer = None
@@ -1427,7 +1402,14 @@ class TpuCompilerAdaptor(CompilerInterface):
                 and not rank_dependent
                 and fingerprint is not None
             ):
-                peer = self._replay_from_peer(key, graph, was_wrapped, fingerprint)
+                peer = peer_artifacts.replay_from_peer(
+                    self.cache_dir,
+                    key,
+                    fingerprint,
+                    replay=lambda path: self._replay(
+                        path, graph, was_wrapped, fingerprint
+                    ),
+                )
             if peer is not None:
                 compiled_fn, peer_path = peer
                 logger.info(
@@ -1437,11 +1419,22 @@ class TpuCompilerAdaptor(CompilerInterface):
                 )
                 handle = (
                     (key, save_path, was_wrapped)
-                    if self._link_artifact(peer_path, save_path)
+                    if peer_artifacts.link_artifact(peer_path, save_path)
                     else None
                 )
                 if store_path is not None and peer_path != store_path:
-                    self._link_artifact(peer_path, store_path)
+                    peer_artifacts.link_artifact(peer_path, store_path)
+                if (
+                    handle is not None
+                    and peer_fp_path is not None
+                    and peer_path != peer_fp_path
+                    and fingerprint is not None
+                    and save_path is not None
+                    and peer_artifacts.peer_fingerprint_matches(
+                        save_path, fingerprint, warn=False
+                    )
+                ):
+                    peer_artifacts.link_peer_fp(save_path, peer_fp_path)
 
         if compiled_fn is None:
             # Persist torch's bundled AOTAutograd entry -- the aot_autograd wrapper
@@ -1474,7 +1467,18 @@ class TpuCompilerAdaptor(CompilerInterface):
             )
             if saved and store_path is not None:
                 assert save_path is not None
-                self._link_artifact(save_path, store_path)
+                peer_artifacts.link_artifact(save_path, store_path)
+            fp_ready = (
+                saved
+                and save_path is not None
+                and fingerprint is not None
+                and peer_artifacts.peer_fingerprint_matches(
+                    save_path, fingerprint, warn=False
+                )
+            )
+            if peer_fp_path is not None and fp_ready:
+                assert save_path is not None
+                peer_artifacts.link_peer_fp(save_path, peer_fp_path)
 
             # Under peer replay, other ranks of the host may be waiting for this
             # artifact: say so when it will not come, so they compile it now.
@@ -1482,10 +1486,10 @@ class TpuCompilerAdaptor(CompilerInterface):
             if peer_replay and not rank_dependent and fingerprint is not None:
                 assert key is not None
                 assert self.cache_dir is not None
-                if handle is None:
+                if handle is None or not fp_ready:
                     peer_artifacts.mark_failed(self.cache_dir, key, fingerprint)
                 else:
-                    peer_artifacts.clear_failed(self.cache_dir, key)
+                    peer_artifacts.clear_failed(self.cache_dir, key, fingerprint)
 
         if was_wrapped:
             # Undo _ensure_tuple_output on the result side, so callers see the
@@ -1574,7 +1578,7 @@ class TpuCompilerAdaptor(CompilerInterface):
             # artifact on the next miss: point it at the new file.
             store_path = self._store_path(key, example_inputs, was_wrapped, fingerprint)
             if saved and store_path is not None:
-                self._link_artifact(path, store_path)
+                peer_artifacts.link_artifact(path, store_path)
 
         if was_wrapped:
             compiled_fn = self._unwrap_compiled_fn(compiled_fn)

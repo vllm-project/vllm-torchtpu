@@ -550,10 +550,19 @@ class TestReloadCompiledExecutable:
             ),
         )
         cache_dir = tmp_path / "rank_0_0" / "cache"
-        if use_cache:
-            cache_dir.mkdir(parents=True)
-            (cache_dir / "bucket.failed").write_text("stale")
         orig_graph = torch.fx.symbolic_trace(lambda x: x)
+        if use_cache:
+            import copy
+
+            from vllm_torchtpu.compilation import peer_artifacts, tpu_compiler
+
+            wrapped, _ = tpu_compiler._ensure_tuple_output(copy.deepcopy(orig_graph))
+            fp = tpu_compiler._graph_fingerprint(wrapped)
+            assert fp is not None
+            cache_dir.mkdir(parents=True)
+            marker = peer_artifacts.failed_marker_path(str(cache_dir), "bucket", fp)
+            with open(marker, "w") as f:
+                f.write("stale")
 
         fn, handle = _compile(
             _adaptor(cache_dir if use_cache else None),
@@ -572,12 +581,12 @@ class TestReloadCompiledExecutable:
         if fail_stage == "deserialize_entry" and use_cache:
             assert handle is not None
             assert os.path.exists(handle[1])
-            assert not (cache_dir / "bucket.failed").exists()
+            assert not os.path.exists(marker)
         else:
             assert handle is None
             if use_cache:
                 assert not (cache_dir / "bucket").exists()
-                assert (cache_dir / "bucket.failed").exists()
+                assert os.path.exists(marker)
 
     def test_load_self_heal_saves_once_and_reloads(
         self, tmp_path, monkeypatch, reload_state
