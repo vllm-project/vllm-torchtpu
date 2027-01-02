@@ -60,18 +60,39 @@ def _route_local(
     renormalize: bool,
     weight_scale: float,
     truncate_logits_bf16: bool,
+    gate_weight_transposed: bool = True,
 ) -> tuple[jax.Array, jax.Array]:
     """Compute rank-local top-8 expert weights and ids matching GateLinear+route.
 
-    ``gate_weight`` uses the TPU-flipped ``[hidden, num_experts]`` layout.
+    Supports three ``gate_weight`` layouts:
+    - ``[3, E, H]`` bf16 split from ``TpuGateLinear`` (bf16x3 fp32-accurate GEMM)
+    - ``[H, E]`` when ``gate_weight_transposed=True`` (TPU-flipped unquantized)
+    - ``[E, H]`` when ``gate_weight_transposed=False`` (stock vLLM layout)
     """
-    x_in = x.astype(gate_weight.dtype) if x.dtype != gate_weight.dtype else x
-    logits = lax.dot_general(
-        x_in,
-        gate_weight,
-        dimension_numbers=(((1,), (0,)), ((), ())),
-        preferred_element_type=jnp.float32,
-    )
+    if gate_weight.ndim == 3:
+        num_experts = gate_weight.shape[1]
+        stacked = lax.dot_general(
+            x.astype(jnp.float32),
+            gate_weight.reshape(3 * num_experts, gate_weight.shape[2]).astype(
+                jnp.float32
+            ),
+            dimension_numbers=(((1,), (1,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        )
+        logits = (
+            stacked[:, :num_experts]
+            + stacked[:, num_experts : 2 * num_experts]
+            + stacked[:, 2 * num_experts :]
+        )
+    else:
+        x_in = x.astype(gate_weight.dtype) if x.dtype != gate_weight.dtype else x
+        rhs_contract = 0 if gate_weight_transposed else 1
+        logits = lax.dot_general(
+            x_in,
+            gate_weight,
+            dimension_numbers=(((1,), (rhs_contract,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        )
     # Preserve the exact standalone GateLinear -> all_gather boundary so XLA
     # cannot cancel `.astype(bf16).astype(f32)` or fuse dot_general into
     # sigmoid/softmax differently and perturb near-tied top-k scores.
@@ -291,6 +312,7 @@ def paired_ep_moe_routed(
     renormalize: bool = True,
     weight_scale: float = 1.0,
     truncate_logits_bf16: bool = True,
+    gate_weight_transposed: bool = True,
 ) -> jax.Array:
     """Monolithic EP4 MoE overlapping activation ``all_gather`` with routing.
 
@@ -311,6 +333,7 @@ def paired_ep_moe_routed(
         renormalize=renormalize,
         weight_scale=weight_scale,
         truncate_logits_bf16=truncate_logits_bf16,
+        gate_weight_transposed=gate_weight_transposed,
     )
     weights, ids = _gather_routing(local_weights, local_ids, axis_name=axis_name)
     return _run_paired_moe_core(

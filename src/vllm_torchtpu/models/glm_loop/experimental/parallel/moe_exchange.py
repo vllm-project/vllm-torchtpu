@@ -252,7 +252,7 @@ def _extract_shared_fp8_weights(
 
 def _extract_gate_router(
     runner: Any, layer: Any
-) -> tuple[torch.Tensor, torch.Tensor | None, str, bool, float, bool] | None:
+) -> tuple[torch.Tensor, torch.Tensor | None, str, bool, float, bool, bool] | None:
     """Return folded router config for ``runner.gate`` if bit-exact eligible."""
     from vllm.model_executor.layers.fused_moe.router.routing_simulator_router import (
         RoutingSimulatorRouter,
@@ -260,6 +260,7 @@ def _extract_gate_router(
     from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 
     from vllm_torchtpu.layers.adapter import moe_routing
+    from vllm_torchtpu.layers.adapter.gate_linear import BF16X3_WEIGHT_BUFFER
     from vllm_torchtpu.layers.adapter.linear_common import (
         KEEP_VLLM_LAYOUT_ATTR,
         WEIGHT_FLIPPED_ATTR,
@@ -274,8 +275,8 @@ def _extract_gate_router(
         return None
     if getattr(gate, "bias", None) is not None:
         return None
-    if not getattr(gate, WEIGHT_FLIPPED_ATTR, False) or getattr(
-        gate, KEEP_VLLM_LAYOUT_ATTR, False
+    if getattr(
+        getattr(layer, "quant_method", None), "_tpu_topk_weights_float32", False
     ):
         return None
     gate_qm = getattr(gate, "quant_method", None)
@@ -286,19 +287,60 @@ def _extract_gate_router(
         or getattr(gate, "weight_scale_inv", None) is not None
     ):
         return None
-    gate_w: Any = getattr(gate, "weight", None)
     global_experts = getattr(layer, "global_num_experts", None)
-    if gate_w is None or not isinstance(gate_w, torch.Tensor) or global_experts is None:
-        return None
-    if (
-        gate_w.ndim != 2
-        or gate_w.shape[1] != global_experts
-        or gate_w.dtype not in (torch.bfloat16, torch.float32)
-    ):
+    if global_experts is None:
         return None
     out_dtype = getattr(gate, "out_dtype", None)
     if out_dtype not in (None, torch.bfloat16, torch.float32):
         return None
+
+    w13: Any = getattr(layer, "w13_weight", None)
+    hidden_size = (
+        w13.shape[1] if isinstance(w13, torch.Tensor) and w13.ndim >= 2 else None
+    )
+
+    if getattr(gate, "allow_tpu_bf16x3_router_gemm", False):
+        split_w: Any = getattr(gate, BF16X3_WEIGHT_BUFFER, None)
+        if (
+            not isinstance(split_w, torch.Tensor)
+            or split_w.ndim != 3
+            or split_w.shape[0] != 3
+            or split_w.shape[1] != global_experts
+            or (hidden_size is not None and split_w.shape[2] != hidden_size)
+            or split_w.dtype != torch.bfloat16
+        ):
+            return None
+        gate_tensor = split_w.detach()
+        gate_weight_transposed = False
+        truncate_logits_bf16 = out_dtype == torch.bfloat16
+    else:
+        weight_flipped = bool(getattr(gate, WEIGHT_FLIPPED_ATTR, False))
+        keep_vllm_layout = bool(getattr(gate, KEEP_VLLM_LAYOUT_ATTR, False))
+        if weight_flipped and keep_vllm_layout:
+            return None
+        gate_w: Any = getattr(gate, "weight", None)
+        if (
+            not isinstance(gate_w, torch.Tensor)
+            or gate_w.ndim != 2
+            or gate_w.dtype not in (torch.bfloat16, torch.float32)
+        ):
+            return None
+        if hidden_size is not None:
+            expected_shape = (
+                (hidden_size, global_experts)
+                if weight_flipped
+                else (global_experts, hidden_size)
+            )
+            if tuple(gate_w.shape) != expected_shape:
+                return None
+        elif gate_w.shape[1 if weight_flipped else 0] != global_experts:
+            return None
+        gate_tensor = gate_w.detach()
+        gate_weight_transposed = weight_flipped
+        truncate_logits_bf16 = (
+            gate_w.dtype == torch.bfloat16 or out_dtype == torch.bfloat16
+        )
+
     scoring_fn = getattr(layer, "scoring_func", "softmax")
     if scoring_fn not in ("sigmoid", "softmax"):
         return None
@@ -322,14 +364,14 @@ def _extract_gate_router(
         or score_bias.shape[0] != global_experts
     ):
         return None
-    truncate_logits_bf16 = gate_w.dtype == torch.bfloat16 or out_dtype == torch.bfloat16
     return (
-        gate_w.data,
+        gate_tensor,
         score_bias.data if score_bias is not None else None,
         scoring_fn,
         bool(getattr(layer, "renormalize", False)),
         float(getattr(layer, "routed_scaling_factor", 1.0)),
         truncate_logits_bf16,
+        gate_weight_transposed,
     )
 
 
@@ -370,6 +412,7 @@ def arm_shared_experts(model: torch.nn.Module) -> int:
                 renormalize,
                 weight_scale,
                 truncate_logits_bf16,
+                gate_weight_transposed,
             ) = router_cfg
             layer.register_buffer(GATE_WEIGHT_BUFFER, gate_weight, persistent=False)
             has_score_bias = score_bias is not None
@@ -385,6 +428,7 @@ def arm_shared_experts(model: torch.nn.Module) -> int:
                 weight_scale,
                 truncate_logits_bf16,
                 has_score_bias,
+                gate_weight_transposed,
             )
             setattr(
                 qm,

@@ -167,6 +167,7 @@ def build_routed_shared_paired_moe_op(
     weight_scale: float,
     truncate_logits_bf16: bool,
     has_score_bias: bool,
+    gate_weight_transposed: bool = True,
 ):
     from torch.tpu.pallas import jax_op
 
@@ -181,11 +182,12 @@ def build_routed_shared_paired_moe_op(
         renormalize=renormalize,
         weight_scale=weight_scale,
         truncate_logits_bf16=truncate_logits_bf16,
+        gate_weight_transposed=gate_weight_transposed,
     )
     mode = "paired" if use_paired_rs else "packed"
     suffix = (
         f"_{scoring_fn}_r{int(renormalize)}_t{int(truncate_logits_bf16)}"
-        f"_b{int(has_score_bias)}"
+        f"_b{int(has_score_bias)}_g{int(gate_weight_transposed)}"
         f"{_scale_tag('s', routed_scale)}"
         f"{_scale_tag('w', weight_scale)}"
     )

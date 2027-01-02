@@ -312,18 +312,20 @@ def test_reduce_scatter_f32_masked_matches_bf16_tree(v7x):
 @pytest.mark.tpu_test
 @pytest.mark.multichip
 @pytest.mark.parametrize(
-    "gw_dtype,scoring_fn,use_bias,renormalize,weight_scale,truncate_bf16",
+    "gate_mode,scoring_fn,use_bias,renormalize,weight_scale,truncate_bf16",
     [
-        (jnp.bfloat16, "sigmoid", True, True, 2.5, True),
-        (jnp.float32, "sigmoid", True, True, 2.5, False),
-        (jnp.bfloat16, "softmax", False, False, 1.0, True),
+        ("flipped_bf16", "sigmoid", True, True, 2.5, True),
+        ("flipped_fp32", "sigmoid", True, True, 2.5, False),
+        ("unflipped_fp32", "sigmoid", True, True, 2.5, False),
+        ("bf16x3", "sigmoid", True, True, 2.5, False),
+        ("flipped_bf16", "softmax", False, False, 1.0, True),
     ],
 )
 def test_paired_ep_moe_local_routing_matches_global(
-    v7x, gw_dtype, scoring_fn, use_bias, renormalize, weight_scale, truncate_bf16
+    v7x, gate_mode, scoring_fn, use_bias, renormalize, weight_scale, truncate_bf16
 ):
     """Rank-local _route_local + packed _gather_routing matches global
-    all_gather(logits) + route bit-for-bit across bf16/fp32 and sigmoid/softmax."""
+    all_gather(logits) + route bit-for-bit across 2D and bf16x3 gates."""
     from vllm_torchtpu.kernels.router_topk import select as router_topk_select
     from vllm_torchtpu.models.glm_loop.experimental.ops.paired_moe import (
         _gather_routing,
@@ -348,19 +350,51 @@ def test_paired_ep_moe_local_routing_matches_global(
         ),
         sharding,
     )
-    gw_np = rng.standard_normal((6144, 256)).astype(np.float32) * 0.05
-    gw_sh = jax.device_put(jnp.asarray(np.tile(gw_np, (4, 1)), gw_dtype), sharding)
+    gw_base = rng.standard_normal((256, 6144)).astype(np.float32) * 0.05
+    if gate_mode == "flipped_bf16":
+        gw_sh = jax.device_put(
+            jnp.asarray(np.tile(gw_base.T, (4, 1)), jnp.bfloat16), sharding
+        )
+        gate_transposed = True
+    elif gate_mode == "flipped_fp32":
+        gw_sh = jax.device_put(
+            jnp.asarray(np.tile(gw_base.T, (4, 1)), jnp.float32), sharding
+        )
+        gate_transposed = True
+    elif gate_mode == "unflipped_fp32":
+        gw_sh = jax.device_put(
+            jnp.asarray(np.tile(gw_base, (4, 1)), jnp.float32), sharding
+        )
+        gate_transposed = False
+    else:
+        hi = jnp.asarray(gw_base, jnp.bfloat16)
+        r1 = gw_base - np.asarray(hi, dtype=np.float32)
+        mid = jnp.asarray(r1, jnp.bfloat16)
+        lo = jnp.asarray(r1 - np.asarray(mid, dtype=np.float32), jnp.bfloat16)
+        split = jnp.stack([hi, mid, lo], axis=0)
+        gw_sh = jax.device_put(jnp.tile(split, (4, 1, 1)), sharding)
+        gate_transposed = False
     sb_np = rng.standard_normal((256,)).astype(np.float32) * 0.01
     sb_sh = jax.device_put(jnp.asarray(np.tile(sb_np, (4,)), jnp.float32), sharding)
 
     def ref_route(x, gw, sb):
-        x_in = x.astype(gw.dtype) if x.dtype != gw.dtype else x
-        logits = jax.lax.dot_general(
-            x_in,
-            gw,
-            dimension_numbers=(((1,), (0,)), ((), ())),
-            preferred_element_type=jnp.float32,
-        )
+        if gw.ndim == 3:
+            stacked = jax.lax.dot_general(
+                x.astype(jnp.float32),
+                gw.reshape(3 * 256, 6144).astype(jnp.float32),
+                dimension_numbers=(((1,), (1,)), ((), ())),
+                preferred_element_type=jnp.float32,
+            )
+            logits = stacked[:, :256] + stacked[:, 256:512] + stacked[:, 512:]
+        else:
+            x_in = x.astype(gw.dtype) if x.dtype != gw.dtype else x
+            rhs_contract = 0 if gate_transposed else 1
+            logits = jax.lax.dot_general(
+                x_in,
+                gw,
+                dimension_numbers=(((1,), (rhs_contract,)), ((), ())),
+                preferred_element_type=jnp.float32,
+            )
         if truncate_bf16:
             logits = logits.astype(jnp.bfloat16)
         all_logits = jax.lax.all_gather(logits, "ep", axis=0, tiled=True)
@@ -388,6 +422,7 @@ def test_paired_ep_moe_local_routing_matches_global(
             renormalize=renormalize,
             weight_scale=weight_scale,
             truncate_logits_bf16=truncate_bf16,
+            gate_weight_transposed=gate_transposed,
         )
         return _gather_routing(lw, li, axis_name="ep")
 
