@@ -84,7 +84,7 @@ def _route_local(
     elif scoring_fn == "softmax":
         scores = jax.nn.softmax(logits_f32, axis=-1)
     else:
-        raise ValueError(f"Unsupported paired_ep_moe scoring_fn: {scoring_fn!r}")
+        raise ValueError(f"Unsupported _route_local scoring_fn: {scoring_fn!r}")
 
     if score_bias is not None:
         scores_for_choice = scores + score_bias.astype(jnp.float32)[None, :]
@@ -295,9 +295,9 @@ def paired_ep_moe_routed(
     """Monolithic EP4 MoE overlapping activation ``all_gather`` with routing.
 
     Issues the packed-hidden ``all_gather`` alongside rank-local ``gate(x)``,
-    top-8 selection, and a single packed 48 KB ``(ids, weights)`` ``all_gather``
-    on the canonical EP4 stage mesh, avoiding a separate logits ``all_gather``
-    and serial host-graph routing before dispatch.
+    top-8 selection, and a single packed ``T * 12 * 4``-byte ``(ids, weights)``
+    ``all_gather`` on the canonical EP4 stage mesh, avoiding a separate logits
+    ``all_gather`` and serial host-graph routing before dispatch.
     """
     packed = x.shape == (1024, packed_lhs.HIDDEN) and x.dtype == jnp.bfloat16
     gathered = lax.all_gather(

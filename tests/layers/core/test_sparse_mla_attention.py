@@ -814,6 +814,9 @@ class SparseMlaAttentionTest(parameterized.TestCase):
             for _ in range(num_slot_chunks)
         )
         slot_lens = jnp.zeros((num_layers, max_tokens), dtype=jnp.int32)
+        c0_slot_nope = tuple(jnp.zeros_like(buf) for buf in slot_nope)
+        c0_slot_rope = tuple(jnp.zeros_like(buf) for buf in slot_rope)
+        c0_slot_lens = jnp.zeros_like(slot_lens)
 
         active_tokens = num_tokens - 2
         seq_lens = jnp.array([total_tokens - page_size], dtype=jnp.int32)
@@ -943,6 +946,66 @@ class SparseMlaAttentionTest(parameterized.TestCase):
                 rtol=1e-3,
                 atol=1e-3,
             )
+            (
+                c0_cache,
+                c0_nope0,
+                c0_rope0,
+                c0_slot_lens,
+                c0_kv_lens,
+                c0_phys_idx,
+            ) = slot_ops.sparse_mla_prepare_chunk0_into_slot(
+                kv_c_fp8,
+                k_pe_fp8,
+                kv_cache,
+                topk_idx,
+                seq_lens,
+                block_tables,
+                query_start_loc,
+                distribution,
+                c0_slot_nope[0],
+                c0_slot_rope[0],
+                c0_slot_lens,
+                num_heads=num_heads,
+                lkv_dim=LKV_DIM,
+                rope_dim=ROPE_DIM,
+                num_slot_chunks=num_slot_chunks,
+                layer_idx=layer_idx,
+                chunk_cap=chunk_cap,
+                mesh=mesh,
+                spec=unified_spec,
+                tune_glm52=True,
+            )
+            c0_out0, c0_slot_nope, c0_slot_rope = (
+                slot_ops.sparse_mla_attend_from_chunk0_into_slot(
+                    ql_nope_0,
+                    q_pe_0,
+                    c0_cache,
+                    c0_kv_lens,
+                    c0_phys_idx,
+                    query_start_loc,
+                    distribution,
+                    (c0_nope0, *c0_slot_nope[1:]),
+                    (c0_rope0, *c0_slot_rope[1:]),
+                    layer_idx,
+                    chunk_cap,
+                    mesh,
+                    sm_scale=self.sm_scale,
+                    k_scale=self.k_scale,
+                    tune_glm52=True,
+                )
+            )
+            np.testing.assert_array_equal(np.asarray(c0_cache), np.asarray(got_cache))
+            np.testing.assert_array_equal(np.asarray(c0_out0), np.asarray(got_out0))
+            np.testing.assert_array_equal(
+                np.asarray(c0_slot_lens), np.asarray(slot_lens)
+            )
+            for idx in range(num_slot_chunks):
+                np.testing.assert_array_equal(
+                    np.asarray(c0_slot_nope[idx]), np.asarray(slot_nope[idx])
+                )
+                np.testing.assert_array_equal(
+                    np.asarray(c0_slot_rope[idx]), np.asarray(slot_rope[idx])
+                )
             refs.append((ref_out1, ref_lse1))
             layer_q1.append((ql_nope_1, q_pe_1))
 
@@ -982,6 +1045,24 @@ class SparseMlaAttentionTest(parameterized.TestCase):
                 rtol=1e-5,
                 atol=1e-5,
             )
+            c0_out1, c0_lse1 = slot_ops.sparse_mla_from_gathered_kv_slot(
+                ql_nope_1,
+                q_pe_1,
+                c0_slot_nope,
+                c0_slot_rope,
+                c0_slot_lens,
+                query_start_loc,
+                distribution,
+                layer_idx,
+                chunk_cap,
+                mesh,
+                sm_scale=self.sm_scale,
+                k_scale=self.k_scale,
+                tune_glm52=True,
+                preserve_q=True,
+            )
+            np.testing.assert_array_equal(np.asarray(c0_out1), np.asarray(got_out1))
+            np.testing.assert_array_equal(np.asarray(c0_lse1), np.asarray(got_lse1))
             self.assertTrue(
                 np.all(np.isneginf(np.asarray(got_lse1)[active_tokens - 1]))
             )

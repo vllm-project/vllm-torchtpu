@@ -259,11 +259,14 @@ def _extract_gate_router(
     )
     from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 
+    from vllm_torchtpu.layers.adapter import moe_routing
     from vllm_torchtpu.layers.adapter.linear_common import (
         KEEP_VLLM_LAYOUT_ATTR,
         WEIGHT_FLIPPED_ATTR,
     )
 
+    if moe_routing._ROUTER_TOPK != "rowmax":
+        return None
     gate = getattr(runner, "gate", None)
     if gate is None or getattr(runner, "_fse_fuse_gate", False):
         return None

@@ -2599,7 +2599,7 @@ def prepare_chunk0_gathered_kv(
     small_chunk_batch_size: int | None = 1,
     small_chunk_live_gather: bool = True,
     small_chunk_gather_atoms: int = 1,
-    live_gather_all_chunks: bool = False,
+    live_gather_all_chunks: bool = True,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Prepare gather indices and asynchronously gather Chunk 0 into a slot.
 
@@ -2716,7 +2716,7 @@ def sparse_ragged_paged_attention_from_chunk0(
     small_chunk_batch_size: int | None = 1,
     small_chunk_live_gather: bool = True,
     small_chunk_gather_atoms: int = 1,
-    live_gather_all_chunks: bool = False,
+    live_gather_all_chunks: bool = True,
     q_pe: jax.Array | None = None,
 ) -> tuple[jax.Array, tuple[jax.Array, ...], tuple[jax.Array, ...]]:
     """Attend to pre-gathered Chunk 0 and gather+attend remaining chunks."""

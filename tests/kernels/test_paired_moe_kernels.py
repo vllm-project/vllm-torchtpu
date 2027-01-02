@@ -292,17 +292,21 @@ def test_reduce_scatter_f32_masked_matches_bf16_tree(v7x):
             fused_fn, mesh=mesh, in_specs=(spec, spec), out_specs=spec, check_vma=False
         )
     )
-    # Queue multiple rounds back-to-back to exercise ping-pong semaphore reuse
-    # and early remote ICI launch without stale remote reads.
+    # Queue all rounds back-to-back before reading any result so ping-pong
+    # semaphore reuse and early remote ICI reads overlap across calls.
+    inputs = []
     for step in range(4):
         raw_step = raw.copy()
         raw_step[:, :4096:1024, 0] = np.where(
             mask_np[:, ::1024], float(4 * step + 1), np.nan
         )
-        xs = jax.device_put(jnp.asarray(raw_step.reshape(4 * 4097, 6144)), sharding)
-        np.testing.assert_array_equal(
-            np.asarray(j_fus(xs, m_sh)), np.asarray(j_ref(xs, m_sh))
+        inputs.append(
+            jax.device_put(jnp.asarray(raw_step.reshape(4 * 4097, 6144)), sharding)
         )
+    fused_outs = [j_fus(xs, m_sh) for xs in inputs]
+    ref_outs = [j_ref(xs, m_sh) for xs in inputs]
+    for got, exp in zip(fused_outs, ref_outs, strict=True):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(exp))
 
 
 @pytest.mark.tpu_test
@@ -436,24 +440,22 @@ def test_paired_ep_moe_routed_matches_unfolded(v7x):
 
     x_sh = jax.device_put(
         jnp.asarray(
-            rng.standard_normal((4096, 6144)).astype(np.float32) * 0.1, jnp.bfloat16
+            rng.standard_normal((4096, 6144), dtype=np.float32) * 0.1, jnp.bfloat16
         ),
         sharding,
     )
-    w1_sh = jax.device_put(
-        jnp.asarray(
-            rng.standard_normal((256, 6144, 4096)).astype(np.float32) * 0.02,
-            jnp.float8_e4m3fn,
-        ),
-        sharding,
+    # Build one 64-expert shard in float32 (~6 GB fp32 -> 1.5 GB fp8) and tile
+    # across the 4 ranks in fp8 to avoid allocating ~51 GB of float64 on host.
+    w1_local = jnp.asarray(
+        rng.standard_normal((64, 6144, 4096), dtype=np.float32) * 0.02,
+        jnp.float8_e4m3fn,
     )
-    w2_sh = jax.device_put(
-        jnp.asarray(
-            rng.standard_normal((256, 2048, 6144)).astype(np.float32) * 0.02,
-            jnp.float8_e4m3fn,
-        ),
-        sharding,
+    w2_local = jnp.asarray(
+        rng.standard_normal((64, 2048, 6144), dtype=np.float32) * 0.02,
+        jnp.float8_e4m3fn,
     )
+    w1_sh = jax.device_put(jnp.tile(w1_local, (4, 1, 1)), sharding)
+    w2_sh = jax.device_put(jnp.tile(w2_local, (4, 1, 1)), sharding)
     s1_sh = jax.device_put(jnp.ones((256, 1, 1, 4096), jnp.float32) * 0.05, sharding)
     s2_sh = jax.device_put(jnp.ones((256, 1, 1, 6144), jnp.float32) * 0.05, sharding)
     es_sh = jax.device_put(jnp.array([0, 64, 128, 192], jnp.int32), sharding)

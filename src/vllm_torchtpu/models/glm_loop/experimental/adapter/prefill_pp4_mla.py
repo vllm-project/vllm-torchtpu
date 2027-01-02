@@ -1387,6 +1387,35 @@ class PrefillPP4Cycle1MLAAttention(VllmTPUMLAAttention):
         return project_out(self, outputs, input_dtype, output)
 
 
+def _project_and_split_q(
+    wrapper: Any,
+    q_c: torch.Tensor | None,
+    hidden_states: torch.Tensor,
+) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]:
+    """Run q_a_layernorm + q_b_proj (or q_proj) and split into (q_nope, q_pe)."""
+    if q_c is not None:
+        q_c = wrapper.q_a_layernorm(q_c)
+        q = wrapper.q_b_proj(q_c)[0]
+    else:
+        q = wrapper.q_proj(hidden_states)[0]
+    q = q.view(-1, wrapper.num_heads * wrapper.dcp_group_size, wrapper.qk_head_dim)
+    q_nope, q_pe = q.split([wrapper.qk_nope_head_dim, wrapper.qk_rope_head_dim], dim=-1)
+    return q_c, q_nope, q_pe
+
+
+def _finalize_mla_output(
+    wrapper: Any,
+    attn_out: torch.Tensor,
+    hidden_states: torch.Tensor,
+    output_gate: torch.Tensor | None,
+) -> torch.Tensor:
+    if output_gate is not None:
+        attn_out *= output_gate.sigmoid()
+    elif wrapper.g_proj is not None:
+        attn_out *= wrapper.g_proj(hidden_states)[0].sigmoid()
+    return wrapper.o_proj(attn_out)[0]
+
+
 def forward_pp4_mla_wrapper(
     wrapper: Any,
     positions: torch.Tensor,
@@ -1409,6 +1438,7 @@ def forward_pp4_mla_wrapper(
         and wrapper.is_sparse
         and (wrapper.indexer is None or wrapper.skip_topk)
         and q_c is not None
+        and kv_lora.dtype == torch.bfloat16
     ):
         attn_metadata, _, kv_cache, _ = get_attention_context(mla_attn.layer_name)
         is_unified_kv = (
@@ -1449,14 +1479,7 @@ def forward_pp4_mla_wrapper(
                 attn_metadata,
                 gkv_slot,
             )
-            q_c = wrapper.q_a_layernorm(q_c)
-            q = wrapper.q_b_proj(q_c)[0]
-            q = q.view(
-                -1, wrapper.num_heads * wrapper.dcp_group_size, wrapper.qk_head_dim
-            )
-            q_nope, q_pe = q.split(
-                [wrapper.qk_nope_head_dim, wrapper.qk_rope_head_dim], dim=-1
-            )
+            _, q_nope, q_pe = _project_and_split_q(wrapper, q_c, hidden_states)
             if rotary_params is not None and rotary_emb is not None:
                 cos, sin, is_neox = rotary_params
                 q_pe_dtype = q_pe.dtype
@@ -1484,21 +1507,10 @@ def forward_pp4_mla_wrapper(
                 attn_metadata,
                 gkv_slot,
             )
-            if output_gate is not None:
-                attn_out *= output_gate.sigmoid()
-            elif wrapper.g_proj is not None:
-                attn_out *= wrapper.g_proj(hidden_states)[0].sigmoid()
-            return wrapper.o_proj(attn_out)[0]
+            return _finalize_mla_output(wrapper, attn_out, hidden_states, output_gate)
 
-    if q_c is not None:
-        q_c = wrapper.q_a_layernorm(q_c)
-        q = wrapper.q_b_proj(q_c)[0]
-    else:
-        q = wrapper.q_proj(hidden_states)[0]
+    q_c, q_nope, q_pe = _project_and_split_q(wrapper, q_c, hidden_states)
     kv_c_normed, k_pe = wrapper._split_kv_lora(kv_lora)
-
-    q = q.view(-1, wrapper.num_heads * wrapper.dcp_group_size, wrapper.qk_head_dim)
-    q_nope, q_pe = q.split([wrapper.qk_nope_head_dim, wrapper.qk_rope_head_dim], dim=-1)
     k_pe = k_pe.unsqueeze(1)
 
     if wrapper.rotary_emb is not None:
@@ -1523,13 +1535,9 @@ def forward_pp4_mla_wrapper(
         (q_nope, q_pe),
         kv_c_normed,
         k_pe,
-        output_shape=(q.shape[0], wrapper.num_heads * wrapper.v_head_dim),
+        output_shape=(q_nope.shape[0], wrapper.num_heads * wrapper.v_head_dim),
         topk_indices=topk_indices,
         q_dcp_replicated=None,
         gkv_slot=gkv_slot,
     )
-    if output_gate is not None:
-        attn_out *= output_gate.sigmoid()
-    elif wrapper.g_proj is not None:
-        attn_out *= wrapper.g_proj(hidden_states)[0].sigmoid()
-    return wrapper.o_proj(attn_out)[0]
+    return _finalize_mla_output(wrapper, attn_out, hidden_states, output_gate)

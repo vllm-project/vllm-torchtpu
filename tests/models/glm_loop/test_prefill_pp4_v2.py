@@ -1045,18 +1045,25 @@ def test_forward_pp4_mla_wrapper_early_chunk0_ordering(
     c0_rope = torch.zeros(8, 1, 2)
     kv_lens = torch.zeros(T, dtype=torch.int32)
     phys_idx = torch.zeros(T, 4, dtype=torch.int32)
+    bar_qn = torch.full((T, H, qk_nope_dim), 11.0, dtype=torch.bfloat16)
+    bar_qp = torch.full((T, H, rope_dim), 12.0, dtype=torch.bfloat16)
+    bar_cn = torch.full_like(c0_nope, 13.0)
+    bar_cr = torch.full_like(c0_rope, 14.0)
+    seen_barrier: list[tuple[torch.Tensor, ...]] = []
+    seen_attend: list[tuple[torch.Tensor, ...]] = []
 
     def _prepare_chunk0(*_a, **_kw):
         events.append("prepare_chunk0")
         return c0_nope, c0_rope, kv_lens, phys_idx
 
-    def _attend_from_chunk0(*_a, **_kw):
+    def _attend_from_chunk0(_cache, q, cn, cr, *_a, **_kw):
         events.append("attend_from_chunk0")
-        return torch.zeros(T, H * v_dim)
+        seen_attend.append((q[0], q[1], cn, cr))
+        return torch.zeros(T, H * v_dim, dtype=torch.bfloat16)
 
     def _std_forward(*_a, **_kw):
         events.append("std_forward")
-        return torch.zeros(T, H * v_dim)
+        return torch.zeros(T, H * v_dim, dtype=torch.bfloat16)
 
     c0.prepare_chunk0 = _prepare_chunk0  # type: ignore[method-assign]
     c0.attend_from_chunk0 = _attend_from_chunk0  # type: ignore[method-assign]
@@ -1067,11 +1074,13 @@ def test_forward_pp4_mla_wrapper_early_chunk0_ordering(
         "get_attention_context",
         lambda _n: (SimpleNamespace(), None, (torch.zeros(2, 4),), None),
     )
-    monkeypatch.setattr(
-        mla_mod,
-        "_C0_BARRIER_OP",
-        lambda qn, qp, cn, cr: (events.append("c0_barrier"), (qn, qp, cn, cr))[1],
-    )
+
+    def _fake_barrier(qn, qp, cn, cr):
+        events.append("c0_barrier")
+        seen_barrier.append((qn, qp, cn, cr))
+        return bar_qn, bar_qp, bar_cn, bar_cr
+
+    monkeypatch.setattr(mla_mod, "_C0_BARRIER_OP", _fake_barrier)
 
     wrapper = SimpleNamespace(
         mla_attn=c0,
@@ -1091,15 +1100,15 @@ def test_forward_pp4_mla_wrapper_early_chunk0_ordering(
         rotary_emb=None,
         g_proj=None,
         _project_qkv_a=lambda x: (
-            torch.zeros(T, 8),
-            torch.zeros(T, lkv_dim + rope_dim),
+            torch.zeros(T, 8, dtype=torch.bfloat16),
+            torch.zeros(T, lkv_dim + rope_dim, dtype=torch.bfloat16),
             None,
         ),
         _split_kv_lora=lambda kv: (kv[:, :lkv_dim], kv[:, lkv_dim:]),
         q_a_layernorm=lambda q_c: (events.append("q_a_layernorm"), q_c)[1],
         q_b_proj=lambda q_c: (
             events.append("q_b_proj"),
-            (torch.zeros(T, H * (qk_nope_dim + rope_dim)), None),
+            (torch.zeros(T, H * (qk_nope_dim + rope_dim), dtype=torch.bfloat16), None),
         )[1],
         o_proj=lambda out: (events.append("o_proj"), (out, None))[1],
     )
@@ -1113,7 +1122,7 @@ def test_forward_pp4_mla_wrapper_early_chunk0_ordering(
     out = mla_mod.forward_pp4_mla_wrapper(
         wrapper,
         torch.arange(T, dtype=torch.int32),
-        torch.zeros(T, 16),
+        torch.zeros(T, 16, dtype=torch.bfloat16),
         gkv_slot=slot,
     )
     assert out.shape == (T, H * v_dim)
@@ -1126,8 +1135,169 @@ def test_forward_pp4_mla_wrapper_early_chunk0_ordering(
             "attend_from_chunk0",
             "o_proj",
         ]
+        assert seen_barrier[0][2] is c0_nope
+        assert seen_barrier[0][3] is c0_rope
+        assert seen_attend[0] == (bar_qn, bar_qp, bar_cn, bar_cr)
     else:
         assert events == ["q_a_layernorm", "q_b_proj", "std_forward", "o_proj"]
+
+
+@pytest.mark.parametrize("is_neox", [False, True])
+@torch.no_grad()
+def test_forward_pp4_mla_wrapper_early_chunk0_rope_and_fallback(
+    monkeypatch: pytest.MonkeyPatch, is_neox: bool
+) -> None:
+    """Split-RoPE early Chunk-0 path rotates k_pe and q_pe identically to
+    wrapper.rotary_emb(positions, q_pe, k_pe), and falls back cleanly when
+    extract_rotary_cos_sin returns None (e.g., 2-D positions)."""
+    from vllm_torchtpu.kernels.mla.kv_cache_utils import KVCacheType
+    from vllm_torchtpu.models.glm_loop.experimental.adapter import (
+        prefill_pp4_mla as mla_mod,
+    )
+    from vllm_torchtpu.rope_in_graph import rotate_fp32
+
+    torch.manual_seed(7)
+    T, H, qk_nope_dim, rope_dim, lkv_dim, v_dim = 8, 2, 4, 8, 6, 5
+    cos_sin_cache = torch.randn(32, rope_dim, dtype=torch.float32)
+
+    class _StubRotary:
+        def __init__(self) -> None:
+            self.head_size = rope_dim
+            self.rotary_dim = rope_dim
+            self.is_neox_style = is_neox
+            self.cos_sin_cache = cos_sin_cache
+
+        def __call__(
+            self, pos: torch.Tensor, q: torch.Tensor, k: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            cos, sin = self.cos_sin_cache.index_select(0, pos.flatten()).chunk(
+                2, dim=-1
+            )
+            return (
+                rotate_fp32(
+                    q,
+                    cos,
+                    sin,
+                    num_tokens=q.shape[0],
+                    head_size=self.head_size,
+                    rotary_dim=self.rotary_dim,
+                    is_neox_style=self.is_neox_style,
+                ),
+                rotate_fp32(
+                    k,
+                    cos,
+                    sin,
+                    num_tokens=k.shape[0],
+                    head_size=self.head_size,
+                    rotary_dim=self.rotary_dim,
+                    is_neox_style=self.is_neox_style,
+                ),
+            )
+
+    rotary = _StubRotary()
+    raw_kv = torch.randn(T, lkv_dim + rope_dim, dtype=torch.bfloat16)
+    raw_q = torch.randn(T, H * (qk_nope_dim + rope_dim), dtype=torch.bfloat16)
+    positions = torch.arange(T, dtype=torch.int32)
+
+    core = object.__new__(VllmTPUMLAAttention)
+    nn.Module.__init__(core)
+    core.layer_name = "layers.27.mla"
+    core.num_heads = H
+    core.kv_lora_rank = lkv_dim
+    core.qk_rope_head_dim = rope_dim
+    core.v_head_dim = v_dim
+    core.mla_kv_spec = (SimpleNamespace(cache_type=KVCacheType.UNIFIED),)
+    c0 = PrefillPP4Cycle0MLAAttention.bind(core, slot_layer_idx=1)
+
+    got_k_pe: list[torch.Tensor] = []
+    got_q_pe: list[torch.Tensor] = []
+    std_called: list[bool] = []
+
+    def _prepare_chunk0(_cache, _kv_c, k_pe, *_a, **_kw):
+        got_k_pe.append(k_pe.clone())
+        return (
+            torch.zeros(8, 2, 2),
+            torch.zeros(8, 1, 2),
+            torch.zeros(T, dtype=torch.int32),
+            torch.zeros(T, 4, dtype=torch.int32),
+        )
+
+    def _attend_from_chunk0(*_a, **_kw):
+        return torch.zeros(T, H * v_dim, dtype=torch.bfloat16)
+
+    def _std_forward(*_a, **_kw):
+        std_called.append(True)
+        return torch.zeros(T, H * v_dim, dtype=torch.bfloat16)
+
+    c0.prepare_chunk0 = _prepare_chunk0  # type: ignore[method-assign]
+    c0.attend_from_chunk0 = _attend_from_chunk0  # type: ignore[method-assign]
+    c0.forward = _std_forward  # type: ignore[method-assign]
+
+    monkeypatch.setattr(
+        mla_mod,
+        "get_attention_context",
+        lambda _n: (SimpleNamespace(), None, (torch.zeros(2, 4),), None),
+    )
+
+    def _capture_barrier(qn, qp, cn, cr):
+        got_q_pe.append(qp.clone())
+        return qn, qp, cn, cr
+
+    monkeypatch.setattr(mla_mod, "_C0_BARRIER_OP", _capture_barrier)
+
+    wrapper = SimpleNamespace(
+        mla_attn=c0,
+        is_sparse=True,
+        indexer=None,
+        indexer_rope_emb=None,
+        skip_topk=True,
+        topk_indices_buffer=torch.zeros(T, 4, dtype=torch.int32),
+        num_heads=H,
+        dcp_group_size=1,
+        qk_head_dim=qk_nope_dim + rope_dim,
+        qk_nope_head_dim=qk_nope_dim,
+        qk_rope_head_dim=rope_dim,
+        v_head_dim=v_dim,
+        rotary_emb=rotary,
+        g_proj=None,
+        _project_qkv_a=lambda _x: (
+            torch.zeros(T, 8, dtype=torch.bfloat16),
+            raw_kv,
+            None,
+        ),
+        _split_kv_lora=lambda kv: (kv[:, :lkv_dim], kv[:, lkv_dim:]),
+        q_a_layernorm=lambda q_c: q_c,
+        q_b_proj=lambda _q_c: (raw_q, None),
+        o_proj=lambda out: (out, None),
+    )
+    slot = GkvSlotHandle(
+        nope_chunks=(torch.zeros(8, 2, 2),),
+        rope_chunks=(torch.zeros(8, 1, 2),),
+        kv_lens=torch.zeros(2, T, dtype=torch.int32),
+        chunk_cap=8,
+    )
+
+    # 1. Early Chunk-0 split-RoPE path matches rotary_emb(positions, q_pe, k_pe).
+    mla_mod.forward_pp4_mla_wrapper(
+        wrapper, positions, torch.zeros(T, 16, dtype=torch.bfloat16), gkv_slot=slot
+    )
+    assert not std_called
+    exp_q_pe_in = raw_q.view(T, H, qk_nope_dim + rope_dim).split(
+        [qk_nope_dim, rope_dim], dim=-1
+    )[1]
+    exp_k_pe_in = raw_kv[:, lkv_dim:].unsqueeze(1)
+    exp_q_pe, exp_k_pe = rotary(positions, exp_q_pe_in, exp_k_pe_in)
+    assert torch.equal(got_k_pe[0], exp_k_pe.to(torch.bfloat16))
+    assert torch.equal(got_q_pe[0], exp_q_pe.to(torch.bfloat16))
+
+    # 2. Unsupported 2-D positions cause extract_rotary_cos_sin -> None fallback.
+    mla_mod.forward_pp4_mla_wrapper(
+        wrapper,
+        positions.unsqueeze(0),
+        torch.zeros(T, 16, dtype=torch.bfloat16),
+        gkv_slot=slot,
+    )
+    assert std_called == [True]
 
 
 @pytest.mark.tpu_test
@@ -1136,7 +1306,8 @@ def test_forward_pp4_mla_wrapper_early_chunk0_ordering(
     [
         (1024, [0, 1024], [0, 1, 1], 8, 128, 2),
         (1024, [0, 300, 750, 1024], [0, 3, 3], 8, 128, 1),
-        (64, [0, 40, 64], [0, 2, 2], 1, 64, 0),
+        (1024, [0, 500], [0, 1, 1], 8, 128, 1),
+        (64, [0, 40, 64], [0, 2, 2], 1, 64, 1),
     ],
 )
 def test_prepare_chunk0_and_attend_bit_exact_tpu(
@@ -1149,7 +1320,8 @@ def test_prepare_chunk0_and_attend_bit_exact_tpu(
 ) -> None:
     """Split prepare_chunk0_gathered_kv + sparse_ragged_paged_attention_from_chunk0
     matches monolithic sparse_ragged_paged_attention bit-for-bit across full,
-    packed multi-request, and single-chunk batches with non-zero slot offsets."""
+    packed multi-request, padded live-gather, and single-chunk batches with
+    non-zero slot offsets."""
     import jax
     import jax.numpy as jnp
     import numpy as np

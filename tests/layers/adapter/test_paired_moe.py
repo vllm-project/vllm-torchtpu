@@ -813,5 +813,161 @@ def test_arm_shared_experts_folds_router_and_dispatches_monolithic(
         assert routed_op.call_args.args[11].data_ptr() == score_bias.data_ptr()
 
 
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "routing_simulator",
+        "gate_bias",
+        "unflipped_gate",
+        "quantized_gate",
+        "capture_fn",
+        "routing_counts",
+        "grouped_topk",
+        "bad_bias_shape",
+        "router_topk_sort",
+    ],
+)
+def test_arm_shared_experts_declines_ineligible_gate_router(monkeypatch, reason):
+    """Any gate/routing condition unsupported by paired_ep_moe_routed keeps
+    runner.gate intact and falls back to the non-monolithic shared-only op."""
+    from vllm.model_executor.layers.activation import SiluAndMul
+    from vllm.model_executor.layers.fused_moe.router.routing_simulator_router import (
+        RoutingSimulatorRouter,
+    )
+    from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+
+    from vllm_torchtpu.layers.adapter import moe_routing
+    from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
+    from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
+
+    sw13 = torch.zeros((6144, 4096), dtype=torch.float8_e4m3fn)
+    ss13 = torch.ones((4096,), dtype=torch.float32)
+    sw2 = torch.zeros((2048, 6144), dtype=torch.float8_e4m3fn)
+    ss2 = torch.ones((6144,), dtype=torch.float32)
+
+    def _make_fp8_linear(w, s):
+        lin = torch.nn.Module()
+        lin.quant_method = object.__new__(VllmFp8LinearMethodTPU)
+        setattr(lin, WEIGHT_FLIPPED_ATTR, True)
+        lin.bias = None
+        lin.reduce_results = False
+        lin.weight = torch.nn.Parameter(w, requires_grad=False)
+        lin.weight_scale = torch.nn.Parameter(s, requires_grad=False)
+        return lin
+
+    mlp = torch.nn.Module()
+    mlp.act_fn = object.__new__(SiluAndMul)
+    mlp.gate_up_proj = _make_fp8_linear(sw13, ss13)
+    mlp.down_proj = _make_fp8_linear(sw2, ss2)
+
+    gate = torch.nn.Module()
+    gate.quant_method = object.__new__(UnquantizedLinearMethod)
+    setattr(gate, WEIGHT_FLIPPED_ATTR, True)
+    gate.bias = None
+    gate.out_dtype = torch.bfloat16
+    gate.weight = torch.nn.Parameter(
+        torch.zeros((6144, 256), dtype=torch.bfloat16), requires_grad=False
+    )
+
+    fake_mesh = _stage_mesh((EP_AXIS_NAME,), (4,), None, (4, 5, 2, 3))
+    shared_op = Mock()
+    monkeypatch.setattr(bridge, "_build_shared_op", Mock(return_value=shared_op))
+    monkeypatch.setattr(
+        bridge,
+        "_build_routed_shared_op",
+        Mock(side_effect=AssertionError("must not fold ineligible router")),
+    )
+    monkeypatch.setattr(
+        moe_routing,
+        "_ROUTER_TOPK",
+        "sort" if reason == "router_topk_sort" else "rowmax",
+    )
+
+    qm = object.__new__(VllmFp8MoEMethodTPU)
+    qm._use_adaptive_fused_moe = False
+    qm._tpu_activation_str = "silu"
+    qm._tpu_topk_weights_float32 = False
+    qm._moe_exchange_module = bridge
+    setattr(
+        qm,
+        bridge._OPS_ATTR,
+        bridge.PairedMoeOps(
+            logits_all_gather=Mock(),
+            moe=Mock(),
+            mesh=fake_mesh,
+            threshold=511,
+            use_paired_rs=True,
+        ),
+    )
+
+    routed_experts = torch.nn.Module()
+    routed_experts.quant_method = qm
+    routed_experts.global_num_experts = 256
+    routed_experts.scoring_func = "sigmoid"
+    routed_experts.renormalize = True
+    routed_experts.routed_scaling_factor = 1.0
+    routed_experts.e_score_correction_bias = torch.zeros((256,), dtype=torch.float32)
+    routed_experts.custom_routing_function = None
+    routed_experts.hash_indices_table = None
+    routed_experts.use_grouped_topk = False
+    routed_experts.num_expert_group = 1
+    routed_experts.topk_group = 1
+    routed_experts.capture_fn = None
+    routed_experts._tpu_routing_counts = None
+
+    router: object = object()
+    if reason == "routing_simulator":
+        router = object.__new__(RoutingSimulatorRouter)
+    elif reason == "gate_bias":
+        gate.bias = torch.zeros((256,), dtype=torch.bfloat16)
+    elif reason == "unflipped_gate":
+        setattr(gate, WEIGHT_FLIPPED_ATTR, False)
+    elif reason == "quantized_gate":
+        gate.quant_method = object.__new__(VllmFp8LinearMethodTPU)
+    elif reason == "capture_fn":
+        routed_experts.capture_fn = lambda _ids: None
+    elif reason == "routing_counts":
+        routed_experts._tpu_routing_counts = torch.zeros((256,), dtype=torch.int32)
+    elif reason == "grouped_topk":
+        routed_experts.use_grouped_topk = True
+        routed_experts.num_expert_group = 8
+        routed_experts.topk_group = 4
+    elif reason == "bad_bias_shape":
+        routed_experts.e_score_correction_bias = torch.zeros(
+            (128,), dtype=torch.float32
+        )
+
+    class _FakeRunner(MoERunner):
+        def __init__(self):
+            torch.nn.Module.__init__(self)
+            self.routed_experts = routed_experts
+            self._shared_experts = NS(_layer=mlp)
+            self.gate = gate
+            self.router = router
+            self._fse_fuse_gate = False
+            self.shared_expert_gate = None
+            self.routed_input_transform = None
+            self.routed_output_transform = None
+            self.routed_scaling_factor = 1.0
+            self._forward_entry = "old"
+
+        def _select_forward(self):
+            return "no_shared_entry"
+
+    runner = _FakeRunner()
+    model = torch.nn.Module()
+    model.moe = runner
+
+    assert bridge.arm_shared_experts(model) == 1
+    assert runner.gate is gate
+    assert runner._shared_experts is None
+    ops = getattr(qm, bridge._OPS_ATTR)
+    assert ops.has_shared_experts is True
+    assert ops.has_folded_router is False
+    assert ops.moe is shared_op
+    assert bridge.is_monolithic_exchange(qm) is False
+
+
 if __name__ == "__main__":
     _run_logits_ag_on_reordered_mesh()

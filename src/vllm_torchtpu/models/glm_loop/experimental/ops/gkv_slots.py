@@ -19,6 +19,7 @@ Provenance: extracted from ``src/vllm_torchtpu/layers/core/attention_interface.p
 
 from __future__ import annotations
 
+import inspect
 from typing import Any, cast
 
 import jax
@@ -292,6 +293,46 @@ def sparse_mla_attention_unified_into_slot(
     return new_kv_cache, out, new_nope, new_rope, new_lens
 
 
+_PREPARE_CHUNK0_PARAM_NAMES = frozenset(
+    inspect.signature(sparse_mla_kernel.prepare_chunk0_gathered_kv).parameters
+)
+
+
+def _assert_unified_dims(lkv_dim: int, rope_dim: int) -> None:
+    word_bytes = kv_cache_utils.WORD_BYTES
+    lane_bytes = kv_cache_utils.TILE_LANE_BYTES
+    assert lkv_dim == word_bytes * lane_bytes and rope_dim * 2 == lane_bytes, (
+        "unified sparse MLA requires fp8 nope=512 and rope=64, "
+        f"got {lkv_dim}+{rope_dim}"
+    )
+
+
+def _resolve_chunk0_slot_kwargs(
+    num_tokens: int,
+    num_heads: int,
+    lkv_dim: int,
+    rope_dim: int,
+    topk: int,
+    *,
+    num_slot_chunks: int,
+    chunk_cap: int,
+    sparsecore_gather_ring: bool,
+    tune_glm52: bool,
+) -> tuple[dict[str, Any], int, bool]:
+    """Single source of truth for Chunk-0 prepare/attend chunking geometry."""
+    q_nope_spec = jax.ShapeDtypeStruct((num_tokens, num_heads, lkv_dim), jnp.bfloat16)
+    q_pe_spec = jax.ShapeDtypeStruct((num_tokens, num_heads, rope_dim), jnp.bfloat16)
+    return resolve_sparse_mla_slot_chunk_kwargs(
+        q_nope_spec,
+        q_pe_spec,
+        topk,
+        num_slot_chunks=num_slot_chunks,
+        chunk_cap=chunk_cap,
+        sparsecore_gather_ring=sparsecore_gather_ring,
+        tune_glm52=tune_glm52,
+    )
+
+
 def sparse_mla_prepare_chunk0_into_slot(
     kv_c_normed: jax.Array,
     k_pe: jax.Array,
@@ -321,39 +362,22 @@ def sparse_mla_prepare_chunk0_into_slot(
         raise ValueError(
             "sparse_mla_prepare_chunk0_into_slot requires KVCacheType.UNIFIED"
         )
+    _assert_unified_dims(lkv_dim, rope_dim)
     num_tokens = int(kv_c_normed.shape[0])
     topk = int(topk_indices.shape[-1])
-    q_nope_spec = jax.ShapeDtypeStruct((num_tokens, num_heads, lkv_dim), jnp.bfloat16)
-    q_pe_spec = jax.ShapeDtypeStruct((num_tokens, num_heads, rope_dim), jnp.bfloat16)
-    chunk_kwargs, _, _ = resolve_sparse_mla_slot_chunk_kwargs(
-        q_nope_spec,
-        q_pe_spec,
+    chunk_kwargs, _, _ = _resolve_chunk0_slot_kwargs(
+        num_tokens,
+        num_heads,
+        lkv_dim,
+        rope_dim,
         topk,
         num_slot_chunks=num_slot_chunks,
         chunk_cap=chunk_cap,
         sparsecore_gather_ring=sparsecore_gather_ring,
         tune_glm52=tune_glm52,
     )
-    # Prepare-chunk0 accepts only gather/chunking kwargs (not attention-only kwargs).
     prep_kwargs = {
-        k: v
-        for k, v in chunk_kwargs.items()
-        if k
-        in {
-            "gather_and_attention_chunk_size",
-            "attention_kernel_batch_size",
-            "sparsecore_atoms_per_batch",
-            "sparsecore_gather_wait_mode",
-            "sparsecore_gather_pipelined",
-            "sparsecore_gather_ring_slots",
-            "sparsecore_pack_rope_p64",
-            "sparsecore_gather_step_rows",
-            "small_chunk_tokens",
-            "small_chunk_batch_size",
-            "small_chunk_live_gather",
-            "small_chunk_gather_atoms",
-            "live_gather_all_chunks",
-        }
+        k: v for k, v in chunk_kwargs.items() if k in _PREPARE_CHUNK0_PARAM_NAMES
     }
     cache_layout = sparse_mla_kernel.SPARSECORE_UNIFIED_CACHE_LAYOUT
     cache_spec = P(None, None) if kv_cache.ndim == 2 else P(None, None, None)
@@ -469,12 +493,12 @@ def sparse_mla_attend_from_chunk0_into_slot(
 ) -> tuple[jax.Array, tuple[jax.Array, ...], tuple[jax.Array, ...]]:
     """Attend to pre-gathered Chunk 0 and complete remaining chunks in a slot."""
     lkv_dim, rope_dim = ql_nope.shape[-1], q_pe.shape[-1]
-    word_bytes = kv_cache_utils.WORD_BYTES
-    lane_bytes = kv_cache_utils.TILE_LANE_BYTES
-    assert lkv_dim == word_bytes * lane_bytes and rope_dim * 2 == lane_bytes, (
-        "unified sparse MLA requires fp8 nope=512 and rope=64, "
-        f"got {lkv_dim}+{rope_dim}"
-    )
+    _assert_unified_dims(lkv_dim, rope_dim)
+    if ql_nope.dtype != jnp.bfloat16 or q_pe.dtype != jnp.bfloat16:
+        raise ValueError(
+            "sparse_mla_attend_from_chunk0_into_slot requires bfloat16 queries "
+            f"to match prepare_chunk0 geometry, got {ql_nope.dtype}/{q_pe.dtype}"
+        )
     num_slot_chunks = len(slot_nope_bufs)
     if len(slot_rope_bufs) != num_slot_chunks:
         raise ValueError("slot_nope_bufs and slot_rope_bufs length mismatch")
@@ -488,6 +512,22 @@ def sparse_mla_attend_from_chunk0_into_slot(
         sparsecore_gather_ring=sparsecore_gather_ring,
         tune_glm52=tune_glm52,
     )
+    prep_chunk_kwargs, _, _ = _resolve_chunk0_slot_kwargs(
+        int(ql_nope.shape[0]),
+        int(ql_nope.shape[1]),
+        lkv_dim,
+        rope_dim,
+        topk,
+        num_slot_chunks=num_slot_chunks,
+        chunk_cap=chunk_cap,
+        sparsecore_gather_ring=sparsecore_gather_ring,
+        tune_glm52=tune_glm52,
+    )
+    if chunk_kwargs != prep_chunk_kwargs:
+        raise ValueError(
+            f"Chunk-0 prepare/attend kwargs mismatch: {prep_chunk_kwargs} vs "
+            f"{chunk_kwargs}"
+        )
     dequant_scale = float(k_scale) if k_scale is not None else 1.0
     cache_layout = sparse_mla_kernel.SPARSECORE_UNIFIED_CACHE_LAYOUT
     effective_sm_scale = sm_scale or 1.0
