@@ -100,16 +100,28 @@ def _joined(mm_kwargs: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _to_device(
-    mm_kwargs: Mapping[str, Any], device: torch.device, keep_on_cpu: Collection[str]
+    mm_kwargs: Mapping[str, Any],
+    device: torch.device,
+    keep_on_cpu: Collection[str],
+    upload: Callable[[torch.Tensor], torch.Tensor] | None = None,
 ) -> dict[str, Any]:
     """A host batch as vLLM uploads it: `_joined`, and every tensor on
-    `device` except the fields vLLM keeps on the CPU."""
+    `device` except the fields vLLM keeps on the CPU.
+
+    Routes CPU tensors through `upload` (runner `stage_h2d_upload`) when given
+    so `torch_tpu >= 0.2.1` does not drain the TPU stream while keeping host
+    buffers alive until the staging fence; otherwise blocks safely.
+    """
+
+    def _move(x: Any) -> Any:
+        if not isinstance(x, torch.Tensor) or x.device == device:
+            return x
+        if upload is not None and x.is_cpu:
+            return upload(x.contiguous())
+        return x.to(device)
+
     return {
-        key: value
-        if key in keep_on_cpu
-        else json_map_leaves(
-            lambda x: x.to(device) if isinstance(x, torch.Tensor) else x, value
-        )
+        key: value if key in keep_on_cpu else json_map_leaves(_move, value)
         for key, value in _joined(mm_kwargs).items()
     }
 
@@ -454,25 +466,49 @@ class MMEncoderManager(EncoderCudaGraphManager):
                 continue
 
             if not hasattr(src, "shape") or src.ndim == 0:
-                # Only scalar values, copy directly to template
-                tmpl.copy_(src.to(device=tmpl.device))
+                # Only scalar values; upload through staged non-blocking H2D when
+                # wired so torch_tpu >= 0.2.1/0.3.0 does not drain the TPU stream.
+                if isinstance(src, torch.Tensor):
+                    src = self._move_to_template_device(src, tmpl.device, upload)
+                tmpl.copy_(src)
                 padded[key] = tmpl
                 continue
 
             if src.shape == tmpl.shape:
                 # Already perfectly bucket-sized. Detach if needed so the
                 # input matches the template's requires_grad=False guard.
-                src = src.to(device=tmpl.device)
+                src = self._move_to_template_device(src, tmpl.device, upload)
                 padded[key] = src.detach() if src.requires_grad else src
                 continue
 
-            padding_logic = self.config.padding_logics.get(
-                key, self._copy_padded_buffer
-            )
-            padding_logic(tmpl, src)
+            padding_logic = self.config.padding_logics.get(key)
+            if padding_logic is None:
+                self._copy_padded_buffer(
+                    tmpl, self._move_to_template_device(src, tmpl.device, upload)
+                )
+            else:
+                padding_logic(tmpl, src)
             padded[key] = tmpl
 
         return padded
+
+    def _move_to_template_device(
+        self,
+        src: torch.Tensor,
+        tmpl_device: torch.device,
+        upload: Callable[[torch.Tensor], torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        """Move `src` to `tmpl_device` via `upload` (default `self.upload`)
+        for CPU-to-`self.device` copies so runner-staged uploads stay
+        non-blocking while keeping host buffers alive until the fence.
+        Unstaged CPU copies to another device stay blocking."""
+        if src.device == tmpl_device:
+            return src
+        if src.is_cpu:
+            if tmpl_device == self.device:
+                return (upload or self.upload)(src.contiguous())
+            return src.to(device=tmpl_device)
+        return src.to(device=tmpl_device, non_blocking=True)
 
     def _upload_blocking(self, host: torch.Tensor) -> torch.Tensor:
         return host.to(self.device)
@@ -588,7 +624,7 @@ class MMEncoderManager(EncoderCudaGraphManager):
         vLLM uploads it."""
         if not self.host_batches:
             return mm_kwargs
-        return _to_device(mm_kwargs, self.device, self.keep_on_cpu)
+        return _to_device(mm_kwargs, self.device, self.keep_on_cpu, upload=self.upload)
 
     def enable_host_batches(self) -> str | None:
         """Take batches on the host (`host_encoder_batches`); None if enabled,
