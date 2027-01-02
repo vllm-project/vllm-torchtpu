@@ -11,18 +11,19 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Prefix-aware admission scheduler for prefix-caching workloads.
+"""Prefix-aware admission scheduler.
 
-Standard vLLM admits ready requests in FCFS order, which is oblivious to
-whether a request's prompt prefix is already cached in HBM. In multi-turn
-agentic workloads, admitting a long uncached prompt at queue[0] blocks ready
-follow-up requests whose prefixes are already cached, and under high HBM
-utilization can evict those cached prefixes before they are reused.
-
-PrefixAwareScheduler inspects the ready queue within a lookahead window and
-prioritizes requests with the fewest uncached prompt tokens. It modifies only
-the admission ordering; memory management, eviction, and preemption policies
-remain untouched.
+Promotes the waiting request with the fewest uncached prompt tokens within a
+lookahead window. On a decode leg (``kv_role`` ``kv_consumer``) it also runs
+decoders ahead of partial prefills and promotes in each waiting queue; see
+docs/user_guide/disaggregated_serving.md. Enable with
+``--scheduler-cls vllm_torchtpu.core.prefix_aware_scheduler.PrefixAwareScheduler``;
+not on a pipeline-parallel (PP > 1) leg, where it turns pipeline chunk sizing
+off. The promotion takes the place of vLLM's cache-aware reorder and reads
+that reorder's options the same way: ``--cache-aware-admission-window`` is how
+many waiting requests it scores and ``--cache-aware-admission-threshold`` the
+KV cache usage below which it does not run. With the window unset it scores
+``WINDOW`` requests on every step.
 
 Cached means resident in HBM or, with ``--additional-config
 '{"paw_connector_warmth": true}'`` and a KV connector that implements
@@ -39,9 +40,6 @@ and requests then rank by HBM warmth only.
 TODO(https://github.com/vllm-project/vllm/issues/72040): with the probe as a
 `KVConnectorBase_V1` method, a multi-connector can answer for its children, so
 this limit goes away together with `ExternalPrefixProbe`.
-
-Enable with:
-    --scheduler-cls vllm_torchtpu.core.prefix_aware_scheduler.PrefixAwareScheduler
 """
 
 from itertools import islice
@@ -79,12 +77,15 @@ _EXTERNAL_PROBE_REFRESH_STEPS = 8
 class PrefixAwareScheduler(AsyncScheduler):
     """Admit ready requests prioritizing fewest uncached prompt tokens."""
 
-    #: Lookahead window of ready requests to evaluate for cached prefix length.
+    #: Lookahead window of waiting requests to evaluate for cached prefix
+    #: length when --cache-aware-admission-window is unset; __init__ sets the
+    #: instance's window.
     WINDOW = 64
 
     # Class-level defaults so partially constructed instances (tests) work.
     _paw_probe: ExternalPrefixProbe | None = None
     _paw_external_cache: dict[str, tuple[int, int, int, int]] | None = None
+    _paw_threshold = 0.0
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -92,6 +93,14 @@ class PrefixAwareScheduler(AsyncScheduler):
         self._paw_cold_tokens = 0
         self._paw_prompt_tokens = 0
         self._paw_scoring_broken = False
+        kv_transfer_config = self.vllm_config.kv_transfer_config
+        # The decode-leg levers run only on a KV consumer; kv_both is also a
+        # producer and keeps the admission alone.
+        self._is_kv_consumer = (
+            kv_transfer_config is not None
+            and kv_transfer_config.is_kv_consumer
+            and not kv_transfer_config.is_kv_producer
+        )
         connector_warmth = additional_config_bool(
             self.vllm_config, PAW_CONNECTOR_WARMTH_KEY
         )
@@ -102,12 +111,56 @@ class PrefixAwareScheduler(AsyncScheduler):
             else None
         )
         self._paw_external_cache = {}
+        # vLLM set cache_aware_window from --cache-aware-admission-window (0
+        # unless it is set with the FCFS policy and prefix caching) and
+        # cache_aware_threshold from --cache-aware-admission-threshold. As in
+        # vLLM's reorder, the window sizes the promotion and the threshold
+        # gates it; unset, the promotion scores WINDOW requests every step.
+        if self.cache_aware_window:
+            self.WINDOW = self.cache_aware_window
+            self._paw_threshold = self.cache_aware_threshold
+        # vLLM calls _reorder_waiting_by_cached_prefix, which runs the
+        # promotion here, only while cache_aware_window is set.
+        self.cache_aware_window = self.WINDOW
 
         logger.info(
-            "PrefixAwareScheduler ACTIVE (window=%d, connector warmth=%s)",
+            "PrefixAwareScheduler ACTIVE (window=%d, decode-leg levers=%s, "
+            "connector warmth=%s)",
             self.WINDOW,
+            self._is_kv_consumer,
             self._paw_probe is not None,
         )
+
+    def schedule(self, throttle_prefills: bool = False):
+        if self._is_kv_consumer:
+            # Decoders first (stable): a prefill ahead of a decoder can take
+            # the step's token budget, and FCFS preemption then takes a
+            # prefill first. A decoder is what vLLM counts as one: not in a
+            # prefill chunk.
+            decoding = [r for r in self.running if not r.is_prefill_chunk]
+            prefilling = [r for r in self.running if r.is_prefill_chunk]
+            if prefilling and decoding:
+                self.running[:] = decoding + prefilling
+        # The promotion runs inside vLLM's schedule(), from
+        # _reorder_waiting_by_cached_prefix.
+        return super().schedule(throttle_prefills)
+
+    def _reorder_waiting_by_cached_prefix(self) -> None:
+        """Runs the warmest-first promotion in place of vLLM's cache-aware
+        reorder. vLLM's schedule() calls this once per step, after
+        ``kv_cache_manager.new_step_starts()`` and the running requests and
+        before its waiting scan, so the promotion reads the prefix cache as
+        the scan's own lookups do: blocks hashed in the previous step count
+        as cached. vLLM does not call it on a step that preempted a request
+        or while all requests are paused (no waiting request is admitted on
+        either), nor on a step that defers prefills (DP prefill balancing or
+        ``prefill_schedule_interval`` > 1).
+        """
+        if not self._is_kv_consumer:
+            # Off a decode leg: the warmest-first admission alone.
+            self._promote_warmest(self.kv_holding_waiting or self.waiting)
+            return
+        self._select_waiting_queue_for_scheduling()
 
     def _prefix_warmth(self, request: Request) -> int:
         """Prompt tokens of ``request`` resident in the KV cache."""
@@ -177,24 +230,24 @@ class PrefixAwareScheduler(AsyncScheduler):
         return (tier, cold_tokens, request.arrival_time), warmth
 
     def _select_waiting_queue_for_scheduling(self) -> RequestQueue | None:
-        queue = getattr(self, "kv_holding_waiting", None) or getattr(
-            self, "waiting", None
-        )
-        if queue is not None:
-            self._promote_warmest(queue)
-        return queue
-
-    def schedule(self, throttle_prefills: bool = False):
-        queue = getattr(self, "kv_holding_waiting", None) or getattr(
-            self, "waiting", None
-        )
-        if queue is not None:
-            self._promote_warmest(queue)
-        return super().schedule(throttle_prefills)
+        """Promotes the warmest request of ``kv_holding_waiting``, of
+        ``waiting`` and of ``async_kv_waiting`` (vLLM's
+        ``--max-num-inflight-kv-loads``, which vLLM also reads while no
+        running slot is free); returns ``kv_holding_waiting`` if it holds a
+        request, else ``waiting``.
+        """
+        for queue in (self.kv_holding_waiting, self.waiting, self.async_kv_waiting):
+            if queue:
+                self._promote_warmest(queue)
+        return self.kv_holding_waiting or self.waiting
 
     def _promote_warmest(self, queue: RequestQueue) -> None:
-        """Promote the request with the fewest uncached tokens within WINDOW."""
-        if self.policy != SchedulingPolicy.FCFS or len(queue) < 2:
+        """Promote the request with the fewest uncached tokens within WINDOW,
+        unless KV cache usage is below --cache-aware-admission-threshold
+        (applied only with --cache-aware-admission-window set)."""
+        if len(queue) < 2 or self.policy != SchedulingPolicy.FCFS:
+            return
+        if self._paw_threshold and self.kv_cache_manager.usage < self._paw_threshold:
             return
 
         window = list(islice(queue, self.WINDOW))
