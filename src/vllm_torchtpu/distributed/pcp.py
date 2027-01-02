@@ -12,11 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# Keep module-level imports free of torch/jax/vllm/numpy so model directories
+# can call `register_whole_step_pcp_architectures` from `register()` at plugin
+# load under `tests/models/test_model_directories.py`'s import-free contract.
 from __future__ import annotations
 
-from typing import Any
-
-import torch
+from typing import TYPE_CHECKING, Any
 
 from vllm_torchtpu.distributed.mesh_utils import (
     CpGroupLayout,
@@ -26,6 +27,10 @@ from vllm_torchtpu.distributed.mesh_utils import (
 )
 from vllm_torchtpu.logger import init_logger
 
+if TYPE_CHECKING:
+    import torch
+    from vllm.config import VllmConfig
+
 logger = init_logger(__name__)
 
 PcpGroupLayout = CpGroupLayout
@@ -34,6 +39,45 @@ PcpGroupLayout = CpGroupLayout
 # factorization of the world, so each keeps its own dict rather than sharing
 # one that would hand a caller whichever axis ran first.
 _MESH_CACHE: dict[tuple, Any] = {}
+_WHOLE_STEP_PCP_ARCHS: set[str] = set()
+
+
+def register_whole_step_pcp_architectures(*architectures: str) -> None:
+    """Register architectures that keep whole steps under PCP.
+
+    Raises:
+        TypeError: An architecture entry is not a string.
+        ValueError: No architecture is provided or an entry is empty.
+    """
+    if not architectures:
+        raise ValueError(
+            "register_whole_step_pcp_architectures() requires at least one architecture"
+        )
+    for arch in architectures:
+        if not isinstance(arch, str):
+            raise TypeError(
+                f"architecture {arch!r} is not a string; pass architectures as "
+                "separate arguments"
+            )
+        if not arch:
+            raise ValueError("architecture names must not be empty")
+    _WHOLE_STEP_PCP_ARCHS.update(architectures)
+
+
+def pcp_splits_tokens(vllm_config: VllmConfig) -> bool:
+    """Whether PCP, when enabled, shards this model's step tokens.
+
+    Returns True for unregistered architectures (and when ``model_config`` is
+    unset) regardless of ``prefill_context_parallel_size``; callers must still
+    check that PCP is active. Models registered via
+    ``register_whole_step_pcp_architectures`` run every step's tokens on every
+    rank of a PCP group and split only selected KV caches inside the model;
+    for them the runner keeps the whole-step layout and block strides, as
+    without PCP.
+    """
+    if vllm_config.model_config is None:
+        return True
+    return vllm_config.model_config.architecture not in _WHOLE_STEP_PCP_ARCHS
 
 
 def get_pcp_group() -> Any | None:
@@ -58,6 +102,9 @@ def get_pcp_world_size() -> int:
 
 def all_gather_equal_tokens(tensor: torch.Tensor, dim: int = 0) -> torch.Tensor:
     """Gather equal-shaped tensors across the native PCP group."""
+    # Deferred to keep this module import-free for model directory register().
+    import torch
+
     group = get_pcp_group()
     if group is None or int(group.world_size) == 1:
         return tensor
