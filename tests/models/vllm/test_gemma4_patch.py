@@ -1406,7 +1406,9 @@ def test_mixed_quantization_refused(
     quant_calls_lock = threading.Lock()
     quant_calls = 0
 
-    def _quant(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _quant(
+        x: torch.Tensor, *_args: object, **_kwargs: object
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         nonlocal quant_calls
         with quant_calls_lock:
             quant_calls += 1
