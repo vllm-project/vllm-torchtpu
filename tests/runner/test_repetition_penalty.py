@@ -81,6 +81,15 @@ def _tracker(vocab_size: int, max_num_reqs: int = 8):
     )
 
 
+def _staging_runner(device="cpu"):
+    """The runner state that `stage_h2d_upload` uses."""
+    return SimpleNamespace(
+        device=torch.device(device),
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
+    )
+
+
 class TestSeenTokenBitmask:
     def test_incremental_update_rollback_and_out_of_range_ids(self):
         seen = rep_pen.SeenTokenBitmask(vocab_size=64)
@@ -178,8 +187,9 @@ class TestTracker:
         requests = {r: SimpleNamespace(prompt_token_ids=[1]) for r in order}
         logits = torch.full((2, 8), 4.0)
 
-        first = tracker.apply(logits, batch, requests, 0, 2)
-        second = tracker.apply(logits, batch, requests, 2, 4)
+        runner = _staging_runner()
+        first = tracker.apply(runner, logits, batch, requests, 0, 2)
+        second = tracker.apply(runner, logits, batch, requests, 2, 4)
         assert torch.equal(first, logits)
         assert torch.equal(second[0], logits[0])
         assert second[1].tolist() == [4.0, 2.0, 4.0, 4.0, 4.0, 2.0, 4.0, 4.0]
@@ -209,6 +219,41 @@ class TestTracker:
         assert tracker.has_placeholder_in_prev_async_step(batch, {"a": 0})
         assert not tracker.has_placeholder_in_prev_async_step(batch, {"b": 1})
         assert not tracker.has_placeholder_in_prev_async_step(batch, {})
+
+    def test_tables_reach_device_without_blocking(self, h2d_copies):
+        """The bitmask and penalty tables of a serving step and of the
+        precompile warmup reach the device without blocking, so the host does
+        not wait for the device's queued work."""
+        tracker = _tracker(vocab_size=64, max_num_reqs=4)
+        batch = _batch({"a": (1.5, [3])}, ["a"])
+        requests = {"a": SimpleNamespace(prompt_token_ids=[1])}
+        runner = _staging_runner()
+        copies = h2d_copies("vllm_torchtpu/runner/repetition_penalty.py")
+        tracker.apply(runner, torch.zeros(4, 64), batch, requests, 0, 1)
+        tracker.warmup(runner, torch.zeros(2, 64))
+        assert copies.blocking == []
+        assert copies.non_blocking == []
+        assert copies.staged == [(4, 2), (4, 1), (2, 2), (2, 1)]
+
+    def test_staged_tables_survive_the_next_step_rewriting_the_buffers(self):
+        """An upload may still read its host table when the next step refills
+        the tracker's reusable buffers, so each step stages tables that only
+        the upload owns."""
+        tracker = _tracker(vocab_size=64, max_num_reqs=2)
+        requests = {r: SimpleNamespace(prompt_token_ids=[1]) for r in "ab"}
+        runner = _staging_runner()
+        logits = torch.zeros(2, 64)
+        tracker.apply(runner, logits, _batch({"a": (1.5, [3])}, ["a"]), requests, 0, 1)
+        staged = [host for host, _ in runner._unfenced_h2d_sources]
+        first = [host.clone() for host in staged]
+        assert not any(
+            np.shares_memory(host.numpy(), buf)
+            for host in staged
+            for buf in (tracker._bitmask_buf, tracker._penalties_buf)
+        )
+        tracker.begin_step(_batch({"b": (2.0, [40])}, ["b"]))
+        tracker.apply(runner, logits, _batch({"b": (2.0, [40])}, ["b"]), requests, 0, 1)
+        assert all(torch.equal(host, ref) for host, ref in zip(staged, first))
 
 
 @pytest.mark.usefixtures("eager")
@@ -241,7 +286,9 @@ class TestScalingMath:
 
         seen_bitmask_np = _pack_bool_mask((prompt_mask | output_mask).numpy())
         pen_np = penalties_1d.view(-1, 1).numpy()
-        got = rep_pen.apply_penalties_table(logits, seen_bitmask_np, pen_np)
+        got = rep_pen.apply_penalties_table(
+            _staging_runner(), logits, seen_bitmask_np, pen_np
+        )
 
         # Both sides scale in float32 and round once, so they match bit for bit.
         assert got.dtype == dtype
@@ -259,7 +306,9 @@ class TestScalingMath:
         seen[0, [3, 63]] = True
         penalties = np.array([[2.0], [1.0]], dtype=np.float32)
 
-        got = rep_pen.apply_penalties_table(logits, _pack_bool_mask(seen), penalties)
+        got = rep_pen.apply_penalties_table(
+            _staging_runner(), logits, _pack_bool_mask(seen), penalties
+        )
 
         expected = logits.clone()
         expected[0, [3, 63]] = 1.0
@@ -450,12 +499,17 @@ class TestRunnerIntegration:
             max_num_reqs=4,
             speculative_decoding=False,
         )
+        runner.device = torch.device("cpu")
+        runner._unfenced_h2d_sources = []
+        runner._registered_h2d_sources = set()
 
         assert batch.repetition_penalties_reqs == {"a"}
         assert not runner._greedy_top_tokens_this_step()
         assert runner._repetition_penalty.begin_step(batch)
         logits = torch.full((4, 16), 2.0)
-        out = runner._repetition_penalty.apply(logits, batch, runner.requests, 0, 2)
+        out = runner._repetition_penalty.apply(
+            runner, logits, batch, runner.requests, 0, 2
+        )
         # Row 0 ("b") untouched; row 1 ("a") scaled at tokens 3 and 5.
         assert torch.equal(out[0], logits[0])
         assert out[1, 3].item() == pytest.approx(1.0)
@@ -580,6 +634,8 @@ class TestRunnerIntegration:
             speculative_decoding=spec is not None,
         )
         runner.device = torch.device("cpu")
+        runner._unfenced_h2d_sources = []
+        runner._registered_h2d_sources = set()
         runner._dummy_logits = lambda n: torch.zeros(n, 12, dtype=torch.bfloat16)
         runner._precompile_timed = MagicMock()
         apply_calls: list[tuple[int, int, torch.dtype, tuple[int, int]]] = []
@@ -616,6 +672,8 @@ def test_precompile_covers_the_calls_serving_makes():
     runner.num_reqs_paddings = buckets
     runner._repetition_penalty = _tracker(vocab_size=40, max_num_reqs=16)
     runner.device = torch.device("cpu")
+    runner._unfenced_h2d_sources = []
+    runner._registered_h2d_sources = set()
     runner._dummy_logits = lambda n: torch.zeros(n, 40, dtype=torch.bfloat16)
     runner._precompile_timed = MagicMock()
     calls = set()
@@ -640,6 +698,7 @@ def test_precompile_covers_the_calls_serving_makes():
         rows = {"r0": (1.3, [7])}
         for num_rows in buckets:
             runner._repetition_penalty.apply(
+                runner,
                 runner._dummy_logits(num_rows),
                 _batch(rows, ["r0"]),
                 {"r0": SimpleNamespace(prompt_token_ids=[33])},
@@ -669,10 +728,12 @@ def test_compiled_repetition_penalty_on_tpu(vocab_size):
     penalties_np[2, 0] = 1.5
 
     with torch.compiler.set_stance("force_eager"):
-        ref = rep_pen.apply_penalties_table(logits_cpu, seen_bitmask_np, penalties_np)
+        ref = rep_pen.apply_penalties_table(
+            _staging_runner(), logits_cpu, seen_bitmask_np, penalties_np
+        )
 
     got = rep_pen.apply_penalties_table(
-        logits_cpu.to(device), seen_bitmask_np, penalties_np
+        _staging_runner(device), logits_cpu.to(device), seen_bitmask_np, penalties_np
     ).cpu()
 
     assert got.dtype == torch.bfloat16

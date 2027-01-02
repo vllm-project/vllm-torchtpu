@@ -43,6 +43,11 @@ placeholder. If a request with a penalty has a placeholder, the runner calls
 ``TPUModelRunner._modify_prev_results`` before the step samples. This call
 replaces the placeholder with the real token. If no request with a penalty
 has a placeholder, the runner does not make this call early.
+
+The per-step tables reach the device through ``stage_h2d_upload``, without a
+blocking copy (one from the host waits for every program queued on the TPU).
+Each upload reads a per-call copy of the reusable host buffers, which the next
+step may rewrite while the transfer is still in flight.
 """
 
 from __future__ import annotations
@@ -55,6 +60,7 @@ import torch
 from vllm.utils.math_utils import cdiv
 
 from vllm_torchtpu.layers.adapter.sample import repetition_penalty as penalty_op
+from vllm_torchtpu.layers.core.attention_metadata import stage_h2d_upload
 from vllm_torchtpu.logger import init_logger
 
 if TYPE_CHECKING:
@@ -169,6 +175,7 @@ class RepetitionPenaltyTracker:
 
     def apply(
         self,
+        runner: Any,
         logits: torch.Tensor,
         input_batch: InputBatch,
         requests: Mapping[str, Any],
@@ -181,15 +188,18 @@ class RepetitionPenaltyTracker:
         )
         if inputs is None:
             return logits
-        return apply_penalties_table(logits, *inputs)
+        return apply_penalties_table(runner, logits, *inputs)
 
-    def warmup(self, logits: torch.Tensor) -> torch.Tensor:
+    def warmup(self, runner: Any, logits: torch.Tensor) -> torch.Tensor:
         """Run the kernel on ``logits`` with the staging buffers, as ``apply``
         does for a chunk of ``logits.shape[0]`` rows. The runner's precompile
         calls this, so warmup and serving stage their inputs in one way."""
         num_rows = logits.shape[0]
         return apply_penalties_table(
-            logits, self._bitmask_buf[:num_rows], self._penalties_buf[:num_rows]
+            runner,
+            logits,
+            self._bitmask_buf[:num_rows],
+            self._penalties_buf[:num_rows],
         )
 
     def _prune(self, req_ids: Collection[str]) -> None:
@@ -241,13 +251,13 @@ class RepetitionPenaltyTracker:
 
 
 def apply_penalties_table(
+    runner: Any,
     logits: torch.Tensor,
     seen_bitmask_np: np.ndarray,
     penalties_np: np.ndarray,
 ) -> torch.Tensor:
-    """Stage host packed bitmask and penalty tables to ``logits.device`` and apply
-    scaling."""
-    device = logits.device
-    seen_bitmask = torch.from_numpy(seen_bitmask_np).to(device)
-    penalties = torch.from_numpy(penalties_np).to(device)
+    """Stage copies of the host packed bitmask and penalty tables to
+    ``runner``'s device through ``stage_h2d_upload`` and apply scaling."""
+    seen_bitmask = stage_h2d_upload(runner, torch.from_numpy(seen_bitmask_np.copy()))
+    penalties = stage_h2d_upload(runner, torch.from_numpy(penalties_np.copy()))
     return penalty_op.apply_repetition_penalty(logits, seen_bitmask, penalties)
