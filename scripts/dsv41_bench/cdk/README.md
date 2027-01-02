@@ -17,10 +17,11 @@ K_P=3 K_D=2 CLIENT_POD=1 D_TOPO=dp16 PHASES='smoke 2' SYS_USERS=1536 SYS_SLOTS=2
 The last line says whether to use the score:
 
 ```text
-PASS pd-best: 2,027 M tok/$ at x 226.1
+PASS pd-best: 2,047 M tok/$ at x 225.6
 ```
 
-Expect 2,027 and x 226.1, both within 1%. `FAIL` names the check that failed; do not use that score, run again.
+Expect 2,047 and x 225.6, both within 1% (da110d94cc, one hour on half of the machines). `FAIL` names the check that
+failed; do not use that score, run again.
 `pd_run.sh` takes a new name each time, creates its own machines and gives them back at the end.
 
 | Message | What to do |
@@ -38,8 +39,12 @@ Accuracy through the same servers (GSM8K, ten passes, real draft rejection; 12 c
 K_P=1 K_D=1 D_TOPO=dp16 PHASES='smoke gsm8k' SYS_SLOTS=4 bash scripts/dsv41_bench/cdk/pd_run.sh acc
 ```
 
-Expect a mean of 90.0% to 90.6% strict (90.61% on b28dcfbb9b, 90.21% on 50aa892d8d). Four slots keep the
-D ranks full, so 95% of the requests take the early KV pull; with 21 slots none does.
+Expect a mean of 90.0% to 90.6% strict (90.06% on da110d94cc, 90.61% on b28dcfbb9b, 90.21% on 50aa892d8d). Four slots
+keep the D ranks full, so 95% of the requests take the early KV pull; with 21 slots none does.
+
+Ten passes over the test split tell two trees apart only from about 0.6 points on. To compare two trees, run each with
+`GSM_SPLIT=train` (7,468 questions, ten passes in about 7 min) and pair the questions: that resolves 0.25 points.
+da110d94cc reads 90.45% there and b28dcfbb9b 90.39%, +0.06 +- 0.12 over twelve passes each.
 
 ## Measured results
 
@@ -48,6 +53,7 @@ chips (`d0/`, `d1/`). 3600 s each:
 
 | Tree | Users | M tok/$, 28 chips | x | `d0` | `d1` | errors |
 |---|---|---|---|---|---|---|
+| da110d94cc | 1,536 and 1,600 | 2,052 | 224.8 | 2,047 at 225.6 | 2,058 at 223.9 | 0.00% |
 | b28dcfbb9b | 1,536 and 1,600 | 2,029 | 225.8 | 2,038 at 226.0 | 2,021 at 225.6 | 0.00% |
 | 72c6ed8d59 | 1,536 | 2,026 | 226.0 | 2,024 at 226.1 | 2,027 at 225.9 | 0.00% |
 | 72c6ed8d59, repeat | 1,536 | 2,029 | 226.1 | 2,032 at 226.2 | 2,026 at 226.0 | 0.00% |
@@ -63,6 +69,10 @@ chips (`d0/`, `d1/`). 3600 s each:
 | e9a9dc1c1e, repeat | 1,280 | 1,678 | 204.1 | 1,679 at 204.7 | 1,677 at 203.8 | 0.00% |
 | 8b2e0d4306 | 1,280 | 1,474 | 173.6 | 1,467 at 173.0 | 1,482 at 174.3 | 0.00% |
 | 0d80ae8260 | 1,280 | 1,482 | 177.2 | 1,484 at 177.5 | 1,481 at 177.0 | 0.27%, 0.30% |
+
+da110d94cc shortens a prefill forward from 60.1 to 58.2 ms: the mHC kernel makes the rows the experts send, one gather
+brings them from all eight ranks, and the shared expert runs while they travel. The prefill ranks now wait for
+requests 5 to 7% of the time, so 1,600 users score as much as 1,536.
 
 b28dcfbb9b starts the prefill experts when the last activation gather lands, 27 to 31 us a layer earlier. Its half at
 1,536 users scores 2,038, against 2,024 and 2,032 before; 1,600 users (`d1`) are not better.
@@ -106,21 +116,14 @@ which a P pod with a 512 GiB cache does not have); its chips are not scored.
 
 ## Other layouts
 
-One v7x-16 D and two P hosts (16 scored chips, 1,280 users):
+One v7x-16 D and two P hosts (16 scored chips), the best score near x 169: 2,101 M tok/$ at x 169.0 in one hour on
+b28dcfbb9b, 0.00% errors. That is 1.21x the vLLM curve and 1.08x the SGLang curve.
 
 ```bash
-K_P=2 CLIENT_POD=1 D_TOPO=dp16 PHASES='smoke 2' SYS_USERS=1280 SYS_SLOTS=21 bash scripts/dsv41_bench/cdk/pd_run.sh sys
+K_P=2 CLIENT_POD=1 D_TOPO=dp16 PHASES='smoke 2' SYS_USERS=1984 SYS_SLOTS=32 bash scripts/dsv41_bench/cdk/pd_run.sh sys
 ```
 
-Expected before the merged kernels (21 slots measured on 723467de87, 20 on badf128542, 24 on 5e8098a4b6):
-
-| `SYS_SLOTS` | M tok/$ | x | TPOT p90 | errors |
-|---|---|---|---|---|
-| 21 | 1,302 | 160.9 | 6.22 ms | 0.04% |
-| 20 | 1,175 | 149.9 | 6.67 ms | 0.09% |
-| 24 | 1,240 | 133.6 | 7.48 ms | 0.14% |
-
-Use 21: its 126 rows fill the 128-row step. 22 slots need the 192-row step, 1.9 ms slower.
+32 slots fill the 192-row decode step (six rows a request). 40 slots score less.
 
 `pd_run.sh base` with no settings runs P and D on two v7x-8 at 800 users; `../probes/README.md` (Baseline) has its
 numbers. The header of `pd_run.sh` lists every setting.
