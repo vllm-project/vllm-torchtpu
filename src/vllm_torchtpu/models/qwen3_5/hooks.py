@@ -33,6 +33,12 @@ it, and fills only a value the user left unset.
   validation entries' legs and off on every other engine and on any engine
   with LoRA.
 
+The kernel settings measured for Qwen3.5-397B-A17B on TPU7x (the quantize
+helpers' reciprocal scale, the FP8 MoE grouped matmul's schedule and the
+few-token MoE kernel's row cap) are set by rule on that checkpoint and
+device, before the model's kernels are traced
+(:func:`apply_kernel_numerics`); every other engine keeps main's.
+
 The patches the Qwen3.5 kernels need are registered in ``patch_registry``
 from here as well (:func:`maybe_install_fused_qk_norm_rope`,
 :func:`maybe_install_fused_gdn_norm_quant`), and so is the fused kernels'
@@ -60,6 +66,9 @@ logger = init_logger(__name__)
 # (Qwen3.5-397B-A17B's text config) on TPU7x devices.
 _CALIBRATED_SHAPE = {"num_experts": 512, "hidden_size": 4096, "num_hidden_layers": 60}
 _CALIBRATED_CHIP = pltpu.ChipVersion.TPU_7X
+# The few-token MoE kernel's row cap, in rows per MoE call across the node,
+# per expert-parallel size it was measured at: EP8, the decode legs' size.
+_MOE_LOWTOK_MAX_TOKENS_BY_EP = {8: 448}
 
 
 def _is_calibrated(model_config) -> bool:
@@ -280,6 +289,40 @@ def maybe_install_fused_gdn_norm_quant(model_config) -> bool | None:
     register_compile_cache_key("qwen3_5", env_factors=fused_kernel_cache_factors)
     bridge.install_after_loading()
     return None
+
+
+def is_measured_target(model_config) -> bool:
+    """Whether this engine is a Qwen3.5 architecture with Qwen3.5-397B-A17B's
+    checkpoint shape on TPU7x (``_is_calibrated``), where the kernel settings
+    below were measured; any other checkpoint or device keeps main's."""
+    if not settings.is_qwen3_5(model_config):
+        return False
+    if _is_calibrated(model_config):
+        return True
+    logger.info_once(
+        "Qwen3.5 kernel levers (reciprocal-scale quantize, tuned and streamed "
+        "FP8 MoE grouped matmul, few-token MoE kernel) left at main's "
+        "arithmetic: they were measured for Qwen3.5-397B-A17B on TPU7x only."
+    )
+    return False
+
+
+def apply_kernel_numerics(model_config) -> bool:
+    """Turns on the measured kernel settings (docs/user_guide/parallelism.md)
+    where they were measured (``is_measured_target``), before the model's
+    kernels are traced and its MoE ops built. Returns False, leaving the patch
+    pending, without a model config or for another model: the patch registry
+    marks a patch done by its target, so a later load of the measured target
+    in the process still takes them."""
+    if not is_measured_target(model_config):
+        return False
+    from vllm_torchtpu.kernels.quantized_matmul import util
+    from vllm_torchtpu.layers.core import fused_moe_gmm
+
+    util.set_reciprocal_scale(True)
+    fused_moe_gmm.set_gmm_fp8_moe_schedule(rhs_stream=True, tuned_fp8_moe=True)
+    fused_moe_gmm.set_lowtok_row_caps(_MOE_LOWTOK_MAX_TOKENS_BY_EP)
+    return True
 
 
 class TPUQwen35MoeConfig(Qwen3_5ForConditionalGenerationConfig):

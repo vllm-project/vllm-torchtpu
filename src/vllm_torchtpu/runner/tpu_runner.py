@@ -156,7 +156,10 @@ from vllm_torchtpu.layers.adapter.multimodal_utils import padded_embeddings
 from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
     enable_pipelined_collective_and_compute,
 )
-from vllm_torchtpu.layers.adapter.quantization import get_tpu_quantization_config
+from vllm_torchtpu.layers.adapter.quantization import (
+    get_tpu_quantization_config,
+    moe_lowtok_scores,
+)
 from vllm_torchtpu.layers.adapter.quantization.online_fp8 import validate_online_fp8
 from vllm_torchtpu.layers.adapter.quantization.unquantized import VllmUnquantizedConfig
 from vllm_torchtpu.layers.adapter.sample import (
@@ -675,6 +678,33 @@ def _step_reads_full_logits(runner: Any, *, masks_min_tokens: bool = False) -> b
             runner._trace_replay is not None
             and runner._trace_replay.active_in(runner.input_batch.req_id_to_index)
         )
+    )
+
+
+def _make_token_padding_state(
+    runner: Any, max_padded_tokens: int
+) -> token_padding.TokenPaddingState:
+    """The runner's padding state for steps of up to ``max_padded_tokens``
+    rows, made after the weights load. Its valid-row count is opt-in: only
+    fused EP v3, armed with padded-row skipping, reads it
+    (``fused_moe_ep_v3.reads_valid_count``)."""
+    from vllm_torchtpu.layers.adapter import fused_moe_ep_v3
+
+    sequence_parallel = {}
+    if runner.vllm_config.parallel_config.use_sequence_parallel_moe:
+        from vllm.distributed.parallel_state import get_tp_group
+
+        tp_group = get_tp_group()
+        sequence_parallel = dict(
+            sequence_parallel_rank=int(tp_group.rank_in_group),
+            sequence_parallel_size=int(tp_group.world_size),
+        )
+    return token_padding.TokenPaddingState.create(
+        max_padded_tokens,
+        runner.device,
+        track_valid_tokens=fused_moe_ep_v3.reads_valid_count(),
+        retain_host=lambda host: retain_h2d_source(runner, host),
+        **sequence_parallel,
     )
 
 
@@ -7312,6 +7342,8 @@ class TPUModelRunner(GPUModelRunner):
                         device=self.device,
                     )
 
+        moe_lowtok_scores.log_summary()
+
         # After the drafter: under speculative decoding, an embedding sharded
         # over DP needs every engine to run each draft forward, which holds
         # only for the drafts idle engines replay (`_dp_lockstep_sharded`).
@@ -7418,22 +7450,8 @@ class TPUModelRunner(GPUModelRunner):
                 max_padded_tokens = max(
                     max_padded_tokens, self.max_num_reqs * self.drafter.block_size
                 )
-            sequence_parallel = {}
-            if self.vllm_config.parallel_config.use_sequence_parallel_moe:
-                from vllm.distributed.parallel_state import get_tp_group
-
-                tp_group = get_tp_group()
-                sequence_parallel = dict(
-                    sequence_parallel_rank=int(tp_group.rank_in_group),
-                    sequence_parallel_size=int(tp_group.world_size),
-                )
-            self._token_padding_state = token_padding.TokenPaddingState.create(
-                max_padded_tokens,
-                self.device,
-                # The valid-row count is opt-in; nothing armed here reads it.
-                track_valid_tokens=False,
-                retain_host=lambda host: retain_h2d_source(self, host),
-                **sequence_parallel,
+            self._token_padding_state = _make_token_padding_state(
+                self, max_padded_tokens
             )
             token_padding.set_padding_state(self._token_padding_state)
 

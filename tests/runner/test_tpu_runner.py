@@ -6294,6 +6294,100 @@ def test_spec_warmup_failure_is_not_fatal_by_default():
     assert ModelHooks().warmup_failure_is_fatal(object(), RuntimeError()) is False
 
 
+@pytest.mark.parametrize(
+    "error",
+    ["direct", "raised_from", "in_except", "from_none", "two_deep", "other"],
+)
+@pytest.mark.parametrize("warmup", ["one_request", "batch"])
+def test_a_bucket_the_warmup_cannot_compile_stops_the_engine(warmup, error):
+    """With the default hooks, a ShapeSpecializationError in a synthetic
+    spec-decode warmup (a module traced once cannot compile some token
+    bucket), or an error raised from one, is re-raised at startup, on a
+    first attempt too: a retry cannot pass, and serving would fail at the
+    first step that reaches the bucket. Any other failure is still logged
+    and skipped. The synthetic requests are torn down either way.
+
+    "Raised from one" covers each way a wrapper can carry the error:
+    `raise ... from` sets `__cause__` (raised_from); a wrapper raised
+    inside `except`, without `from` (in_except) or with `from None`
+    (from_none), has only `__context__`; and two_deep wraps a wrapper."""
+    from vllm_torchtpu.compilation import shape_variants
+
+    message = "Token bucket 320 cannot be served by the FX graph"
+    spec = FullAttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+    )
+    cleaned = []
+
+    def execute_model(so):
+        if error == "other":
+            raise RuntimeError("warmup step failed")
+        cause = shape_variants.ShapeSpecializationError(message)
+        if error == "raised_from":
+            raise RuntimeError("the draft's compile failed") from cause
+        if error == "in_except":
+            try:
+                raise cause
+            except shape_variants.ShapeSpecializationError:
+                raise RuntimeError("the draft's compile failed")  # noqa: B904
+        if error == "from_none":
+            try:
+                raise cause
+            except shape_variants.ShapeSpecializationError:
+                raise RuntimeError("the draft's compile failed") from None
+        if error == "two_deep":
+            try:
+                raise RuntimeError("the draft's compile failed") from cause
+            except RuntimeError:
+                raise RuntimeError("the warmup step failed")  # noqa: B904
+        raise cause
+
+    runner = SimpleNamespace(
+        max_model_len=256 if warmup == "batch" else 40960,
+        max_num_tokens=256,
+        max_num_reqs=tpu_runner.MIN_NUM_SEQS,
+        scheduler_config=SimpleNamespace(max_num_seqs=4),
+        speculative_config=SimpleNamespace(
+            num_speculative_tokens=7 if warmup == "batch" else 3
+        ),
+        kv_cache_config=SimpleNamespace(
+            num_blocks=4096, kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]
+        ),
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(decode_context_parallel_size=1)
+        ),
+        execute_model=execute_model,
+        sample_tokens=lambda _: None,
+        take_draft_token_ids=lambda: None,
+        _warmup_spec_decode_cleanup=lambda rids: cleaned.append(rids) or True,
+        model_hooks=ModelHooks(),
+        requests=_warmup_requests(),
+    )
+
+    def run():
+        if warmup == "one_request":
+            return TPUModelRunner._warmup_one_spec_request(
+                runner, 256, idx=0, quiet=True
+            )
+        TPUModelRunner._warmup_spec_batch(runner, 2, 16, short=True, mixed=True)
+        return False
+
+    if error == "other":
+        assert not run()
+    else:
+        with pytest.raises(RuntimeError) as raised:
+            run()
+        chain, exc = [], raised.value
+        while exc is not None:
+            chain.append(exc)
+            exc = exc.__cause__ or exc.__context__
+        assert message in " ".join(map(str, chain))
+        if error in ("in_except", "from_none", "two_deep"):
+            assert raised.value.__cause__ is None
+            assert raised.value.__context__ is not None
+    assert len(cleaned) == 1
+
+
 @pytest.mark.parametrize("fatal_on", ["never", "last", "always"])
 def test_spec_warmup_failure_hook_sees_the_retry(monkeypatch, fatal_on):
     """`_warmup_spec_decode` retries a failed one-request warmup once: the

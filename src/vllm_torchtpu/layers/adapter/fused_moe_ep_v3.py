@@ -81,7 +81,6 @@ from vllm_torchtpu.layers.adapter.fused_moe_ep import (
     _pcp_size,
     _squeeze_channel_scale,
     _squeeze_channel_scale_checked,
-    _unsupported_routing_reason,
 )
 from vllm_torchtpu.logger import init_logger
 
@@ -382,13 +381,27 @@ def fused_moe_ep(
     return _OP(*args, _RANK_BUFFER)
 
 
+def reads_valid_count() -> bool:
+    """Whether the built op takes each rank's valid-row count: it was armed
+    with padded-row skipping (`TPU_MOE_SKIP_PADDED_TOKENS` on when its first
+    layer was armed). The runner's padding state then tracks the count
+    (`track_valid_tokens`), which the op's calls and
+    `retain_fused_ep_graph_inputs` read."""
+    return _OP is not None and _SKIP_PADDED_TOKENS
+
+
 def retain_fused_ep_graph_inputs(output: torch.Tensor) -> torch.Tensor:
     """Keep fused-EP buffers stable across shape-specific graphs."""
     graph_inputs = [_RANK_BUFFER, _EXPERT_ORDER]
     if _SKIP_PADDED_TOKENS:
         from vllm_torchtpu.layers.adapter import token_padding
 
-        valid_tokens = token_padding.get_local_valid_tokens()
+        # As fused_moe_ep reads it: under tensor parallelism, this rank's
+        # share of the step's count, which reads the rank's row offset too,
+        # so both sides of the step gate keep the same graph inputs.
+        valid_tokens = token_padding.valid_tokens_for(
+            output.shape[0], tensor_parallel_size() > 1
+        )
         if valid_tokens is None:
             raise RuntimeError(_NO_VALID_COUNT)
         graph_inputs.append(valid_tokens)
@@ -441,41 +454,66 @@ def _expert_block_permutation(ep: int, device) -> torch.Tensor | None:
     return torch.tensor(order, dtype=torch.int32, device=device)
 
 
-def check_kernel_threshold(ep: int, tp: int, lowtok_cap: int = 0) -> None:
-    """Refuse thresholds that leave a gap between the few-token kernel and the
-    fused EP kernel. Without tensor parallelism the two meet at one row
-    count, so no step falls to the grouped-matmul path between them. Under
-    tensor parallelism the fused kernel takes only the sequence-parallel
-    steps, and a step between the few-token cap and the sequence-parallel
-    threshold takes the routed grouped-matmul path (the rule logged below
-    names that range); what must meet is the first sequence-parallel step's
-    share per rank and the fused kernel's gate. Row counts are per MoE call
-    across the node: the few-token cap is in those units already (a step's
-    rows replicated under tensor parallelism, an engine's rows gathered from
-    every engine under data parallelism). ``lowtok_cap`` is the few-token
-    kernel's row cap, 0 when that kernel is not armed; then the
-    grouped-matmul path is the kernel below the fused one by choice."""
-    if lowtok_cap <= 0:
-        return
-    cap = int(lowtok_cap)
+def sequence_parallel_rows_per_rank(tp: int, parallel_config: Any = None) -> int:
+    """The fewest rows per rank a sequence-parallel step has under tensor
+    parallelism: a step is sliced from the layout's row threshold
+    (``sequence_parallel.min_rows``) up, over ``tp`` ranks. The layout is
+    ``parallel_config``'s, or this process's model-parallel groups' when it
+    is None. The FP8 method's step gate, the load-time warning below and
+    ``check_kernel_threshold`` all read it, so they agree on whether every
+    sequence-parallel step reaches the fused kernel's per-rank gate."""
+    from vllm_torchtpu.layers.adapter import sequence_parallel as _sp
+
+    return _sp.min_rows(parallel_config) // tp
+
+
+def step_gate_reads_rows(tp: int, parallel_config: Any = None) -> bool:
+    """Whether the FP8 method's step gate (``fp8._fused_kernel_takes``)
+    compares a step's traced row count with this kernel's per-rank gate at
+    the layout of ``parallel_config``: always without tensor parallelism, and
+    under it while the sequence-parallel row threshold leaves a sliced step
+    fewer rows per rank than the gate. Dynamo turns that comparison into a
+    guard on the token count, so a graph traced once serves only the buckets
+    on the side of the gate it was traced at."""
+    if tp <= 1:
+        return True
+    return sequence_parallel_rows_per_rank(tp, parallel_config) < step_min_tokens(
+        parallel_config
+    )
+
+
+def _traced_per_bucket_group() -> bool:
+    """Whether the module being loaded is the backbone, the one module the
+    runner re-traces once per bucket group (``_precompile_backbone``), so each
+    side of a token-count branch gets its own graph.
+
+    Read off vLLM's compile model tag. A speculative drafter's load runs
+    under its own tag (``set_model_tag("eagle_head")`` in the Eagle3/MTP
+    proposer, ``"dflash_head"`` in DFlash), around both the model's
+    construction and its weight load, and the same tag keys the drafter's
+    compile cache. The drafter is then compiled once for every bucket. The
+    DCP attention merge reads this tag for the same reason."""
+    from vllm.compilation import backends as vllm_compilation_backends
+
+    return vllm_compilation_backends.model_tag == "backbone"
+
+
+def _kernel_threshold_rule(ep: int, tp: int, cap: int) -> tuple[bool, str]:
+    """Whether the few-token kernel at ``cap`` rows meets this kernel's step
+    gate, and the rule that names both ranges. Row counts are per MoE call
+    across the node, the few-token cap's units."""
     # The layout `tp` was read from (see `_current_parallel_config`).
     parallel_config = _current_parallel_config()
     gate = step_min_tokens(parallel_config)
     if tp > 1:
         from vllm_torchtpu.layers.adapter import sequence_parallel as _sp
 
+        # Under tensor parallelism this kernel takes only the sequence-parallel
+        # steps (at least `start` rows, split over `tp` ranks); a smaller step
+        # stays replicated and takes the few-token kernel up to `cap` rows and
+        # the routed grouped-matmul path above it.
         start = _sp.min_rows(parallel_config)
-        # Under tensor parallelism the fused kernel takes only the
-        # sequence-parallel steps. A step below `start` rows keeps its rows
-        # replicated and is served by the few-token kernel up to `cap` rows and
-        # by the routed grouped-matmul path between `cap` and `start`. The
-        # first sliced step is the first token bucket of at least `start` rows
-        # (buckets double, so the next power of two), split over `tp` ranks;
-        # the kernels meet when that share reaches the fused kernel's per-rank
-        # gate. With `start` at 0 every step is sliced, the first bucket is one
-        # row, and no few-token cap meets the gate.
-        first_sp_bucket = 1 << (max(start, 1) - 1).bit_length()
-        meets = gate <= -(-first_sp_bucket // tp)
+        meets = gate <= sequence_parallel_rows_per_rank(tp, parallel_config)
         if cap * 2 >= start:
             rule = (
                 f"the few-token kernel up to {cap} rows, sequence parallelism "
@@ -487,14 +525,24 @@ def check_kernel_threshold(ep: int, tp: int, lowtok_cap: int = 0) -> None:
                 f"in ({cap}, {start}), and sequence parallelism + fused EP "
                 f"from {start} rows ({gate} per rank)"
             )
-    else:
-        # an engine's rows below the gate are gathered from all ep engines
-        meets = cap >= ep * max(gate - 1, 0)
-        rule = (
-            f"the few-token kernel up to {cap} rows across the node, the "
-            f"fused EP kernel from {gate} rows per engine "
-            f"({ep * gate} across the node)"
-        )
+        return meets, rule
+    # An engine's rows below the gate are gathered from all ep engines.
+    meets = cap >= ep * max(gate - 1, 0)
+    rule = (
+        f"the few-token kernel up to {cap} rows across the node, the "
+        f"fused EP kernel from {gate} rows per engine "
+        f"({ep * gate} across the node)"
+    )
+    return meets, rule
+
+
+def check_kernel_threshold(ep: int, tp: int, lowtok_cap: int = 0) -> None:
+    """Refuse a few-token cap that leaves steps between the few-token kernel
+    and this one. ``lowtok_cap`` is 0 when the few-token kernel is not armed;
+    then the grouped-matmul path is the kernel below this one by choice."""
+    if lowtok_cap <= 0:
+        return
+    meets, rule = _kernel_threshold_rule(ep, tp, int(lowtok_cap))
     if not meets:
         raise ValueError(
             "The MoE kernel thresholds leave steps between the two kernels ("
@@ -503,6 +551,31 @@ def check_kernel_threshold(ep: int, tp: int, lowtok_cap: int = 0) -> None:
             "must meet."
         )
     logger.info_once("MoE kernels: %s.", rule)
+
+
+def lowtok_cap_gap(layer, cap: int) -> str | None:
+    """The rule ``check_kernel_threshold`` would refuse for the few-token kernel
+    at ``cap`` rows and this kernel on ``layer``, or None: when they meet, or
+    when this kernel would not take the layer's steps by the layout checks
+    ``prebuild_fused_moe_ep`` makes first (v3 requested, no prefill context
+    parallelism, sequence parallelism under tensor parallelism). Its later
+    checks (a module compiled once, expert parallelism, the EP mesh, which is
+    a collective, the layer's weights and routing, the op's contract) are not
+    repeated here: a layer they refuse can still get a rule, which only keeps
+    the few-token kernel off that layer. Without expert parallelism the
+    expert-parallel size is 1, where the Qwen3.5 rule sets no cap, so this is
+    not asked."""
+    if not (envs.USE_MOE_FUSED_EP_KERNEL and envs.MOE_FUSED_EP_KERNEL_IMPL == "v3"):
+        return None
+    if _pcp_size(layer) > 1:
+        return None
+    tp = _tensor_parallel_size()
+    from vllm_torchtpu.layers.adapter import sequence_parallel as _sp
+
+    if tp > 1 and not (_sp.enabled() and layer.moe_config.is_sequence_parallel):
+        return None
+    meets, rule = _kernel_threshold_rule(int(layer.moe_config.ep_size), tp, cap)
+    return None if meets else rule
 
 
 def prebuild_fused_moe_ep(layer, topk: int, renormalize: bool, activation: str) -> None:
@@ -562,13 +635,62 @@ def prebuild_fused_moe_ep(layer, topk: int, renormalize: bool, activation: str) 
         return
     if tp > 1:
         # With sequence parallelism each rank passes its own rows to the kernel.
+        gate = step_min_tokens(parallel_config)
         logger.info_once(
             "Fused EP MoE under tensor parallelism (tp_size=%d) with sequence "
             "parallelism: each rank's own rows, steps of at least %d rows "
             "per rank.",
             tp,
+            gate,
+        )
+        from vllm_torchtpu.layers.adapter import sequence_parallel as _sp
+
+        rows_per_rank = sequence_parallel_rows_per_rank(tp, parallel_config)
+        if rows_per_rank < gate:
+            logger.warning_once(
+                "Fused EP MoE: the sequence-parallel row threshold of %d rows "
+                "guarantees %d rows per rank on a sequence-parallel step, "
+                "below this layout's step gate of %d (STEP_MIN_TOKENS_BY_LAYOUT), "
+                "so a traced row-count guard decides which sequence-parallel "
+                "steps take the kernel, and a compile size of exactly %d tokens "
+                "may fail to trace. Give this layout a row threshold of at least "
+                "%d rows in sequence_parallel's row table.",
+                _sp.min_rows(parallel_config),
+                rows_per_rank,
+                gate,
+                gate * tp,
+                gate * tp,
+            )
+
+    # A module compiled once for every token bucket, such as a speculative
+    # drafter, cannot branch on the token count: the backbone is the only
+    # module re-traced per bucket group, and the first bucket on the other
+    # side of such a branch fails to compile (ShapeSpecializationError). So
+    # while the step gate reads the traced row count, the drafter's layers
+    # keep vLLM's dispatch and combine at every size and the backbone keeps
+    # this kernel. Once the sequence-parallel threshold gives every sliced
+    # step the gate's rows per rank (with a drafter, once its proposer
+    # records each draft's form: sequence_parallel.DRAFT_RECORDS_STEP_FORM),
+    # the gate no longer reads the row count and the drafter arms too.
+    if not _traced_per_bucket_group() and step_gate_reads_rows(tp, parallel_config):
+        from vllm.compilation import backends as vllm_compilation_backends
+
+        from vllm_torchtpu.layers.adapter import sequence_parallel as _sp
+
+        logger.warning_once(
+            "Fused EP MoE not engaged on layer %s of the %r module: that "
+            "module is compiled once for every token bucket, and at this "
+            "layout (tp_size=%d, a sequence-parallel row threshold of %d rows) "
+            "the step gate of %d rows per rank compares the traced row count, "
+            "which would tie its graph to one side of the gate. The layer "
+            "takes vLLM's dispatch and combine at every size.",
+            getattr(layer, "layer_name", "<unnamed>"),
+            vllm_compilation_backends.model_tag,
+            tp,
+            _sp.min_rows(parallel_config),
             step_min_tokens(parallel_config),
         )
+        return
 
     # The experts have to be expert-parallel, and this is checked before the
     # mesh: vLLM builds an EP group for every MoE model whether or not expert
@@ -592,9 +714,10 @@ def prebuild_fused_moe_ep(layer, topk: int, renormalize: bool, activation: str) 
     w1, w2 = layer.w13_weight, layer.w2_weight
     w1_scale = layer.w13_weight_scale_inv
     w2_scale = layer.w2_weight_scale_inv
-    # under a copies placement the rank's tensors carry copy slots after its
-    # primaries; the prompt path routes to primaries only and streams them alone
-    # (the forward passes the same views)
+    # Under a copies placement the rank's tensors carry copy slots after its
+    # primaries. The op is built for the primaries alone (experts_per_shard),
+    # and routing selects primaries only; the FP8 method's forward passes the
+    # layer's full tensors, the copy slots included.
     from vllm_torchtpu.layers.adapter import expert_placement as _placement
 
     n_prim = getattr(layer, _placement.PRIMARY_EXPERTS_ATTR, None)
@@ -622,9 +745,11 @@ def prebuild_fused_moe_ep(layer, topk: int, renormalize: bool, activation: str) 
         )
         return
 
+    from vllm_torchtpu.layers.adapter import moe_routing
+
     reason = (
         _unsupported_layer_reason(layer, local_experts, ep)
-        or _unsupported_v3_routing_reason(layer, renormalize)
+        or moe_routing.plain_softmax_topk_unsupported(layer, renormalize=renormalize)
         or _unsupported_reason(
             w1, w2, w1_scale, w2_scale, local_experts, hidden, inter, activation
         )
@@ -668,8 +793,11 @@ def prebuild_fused_moe_ep(layer, topk: int, renormalize: bool, activation: str) 
         )
         return
     # Only for a layer the kernel takes: a refused layer keeps the
-    # grouped-matmul path, whatever the few-token kernel's cap.
-    check_kernel_threshold(ep, tp)
+    # grouped-matmul path, whatever the few-token kernel's cap. The FP8
+    # method arms the few-token kernel before this, so its cap is known.
+    from vllm_torchtpu.layers.adapter.quantization import moe_lowtok_scores
+
+    check_kernel_threshold(ep, tp, lowtok_cap=moe_lowtok_scores.armed_max_tokens())
     if _OP is None:  # built once, from the first eligible layer
         _build_op(
             mesh,
@@ -721,50 +849,6 @@ def _unsupported_layer_reason(layer, local_experts: int, ep: int) -> str | None:
         or getattr(layer, "w2_bias", None) is not None
     ):
         return "the bridge passes no expert biases"
-    return None
-
-
-def _unsupported_v3_routing_reason(layer, renormalize: bool) -> str | None:
-    """Why the v3 kernel's router cannot reproduce this layer's routing, or
-    None.
-
-    The shared check (`fused_moe_ep._unsupported_routing_reason`) refuses a
-    custom routing function, grouped top-k and hash routing. It admits the
-    sigmoid and sqrtsoftplus scores, an expert-score correction bias, a
-    routed scaling factor and uniform_random routing simulation, because
-    the v2 kernel takes them as operands. The v3 select kernel scores with
-    a plain softmax and takes no bias, no scale and no simulated routing,
-    and this bridge passes none, so a layer that uses any of them is refused
-    here rather than routed to different experts with different weights.
-    The kernel also refuses the raw top-k weights (`renormalize=False`) until
-    a TPU case covers them, so such a layer is refused here too and keeps the
-    grouped-matmul path instead of failing in its first traced forward.
-    """
-    from vllm_torchtpu.layers.adapter import moe_routing
-
-    reason = _unsupported_routing_reason(layer)
-    if reason is not None:
-        return reason
-    if not renormalize:
-        return (
-            "renormalize=False; the v3 kernel takes renormalized top-k weights "
-            "only (check_tested_routing)"
-        )
-    if layer.scoring_func != "softmax":
-        return (
-            f"scoring_func {layer.scoring_func!r}; the v3 router scores with "
-            "a plain softmax"
-        )
-    if layer.e_score_correction_bias is not None:
-        return "an e_score_correction_bias; the v3 router takes no expert bias"
-    scale = float(layer.routed_scaling_factor)
-    if scale != 1.0:
-        return f"routed_scaling_factor {scale}; the v3 kernel does not scale its output"
-    if moe_routing._SIMULATION_STRATEGY is not None:
-        return (
-            "VLLM_MOE_ROUTING_SIMULATION_STRATEGY is set and the v3 kernel "
-            "routes by itself, so the simulation would not be in effect"
-        )
     return None
 
 

@@ -43,6 +43,9 @@ from vllm_torchtpu.layers.adapter.fused_moe_decode import (
     fused_moe_decode_runner_forward,
 )
 from vllm_torchtpu.layers.adapter.fused_moe_ep import fused_moe_ep_supported
+from vllm_torchtpu.layers.adapter.fused_moe_ep_v3 import (
+    fused_moe_ep_supported as fused_moe_ep_v3_supported,
+)
 from vllm_torchtpu.layers.adapter.moe_tp_decode import moe_tp_decode_supported
 from vllm_torchtpu.layers.adapter.routing_moe import routing_moe_supported
 
@@ -244,10 +247,12 @@ class VllmMoERunner(MoERunner):
         # Asked of this layer's quant method, because arming is per layer: a
         # model whose layers do not all qualify must not have one armed layer
         # answer for the rest. routing_moe, too, returns this rank's tokens
-        # combined over all experts.
+        # combined over all experts. The v3 kernel (MOE_FUSED_EP_KERNEL_IMPL=v3)
+        # arms through its own prebuild and also returns combined rows.
         owner = self._quant_method
         return (
             fused_moe_ep_supported(owner)
+            or fused_moe_ep_v3_supported(owner)
             or adaptive_fused_moe_supported(owner)
             or routing_moe_supported(owner)
             or _upstream_fused_output_is_reduced(self)
@@ -256,14 +261,20 @@ class VllmMoERunner(MoERunner):
     @property
     def picks_experts_in_route(self) -> bool:
         """Whether `route()` picks this layer's experts, so routed-experts
-        capture sees them. A layer armed with the fused EP, adaptive or
-        TP-decode kernel picks them inside the kernel instead. Arming is per
+        capture and routing counts see them. A layer armed with fused EP v2,
+        fused EP v3 (at or above its row gate), the adaptive or the TP-decode
+        kernel picks them inside the kernel instead, and so does the
+        few-token kernel's scores entry, inside its op. The entry's prebuild
+        declines it while capture or counts are on, so a layer reads as
+        holding one here only if that check did not run. Arming is per
         layer, so this is asked of each layer."""
         quant_method = self._quant_method
         return not (
             fused_moe_ep_supported(quant_method)
+            or fused_moe_ep_v3_supported(quant_method)
             or adaptive_fused_moe_supported(quant_method)
             or moe_tp_decode_supported(quant_method)
+            or getattr(quant_method, "_moe_lowtok_scores_op", None) is not None
         )
 
     def forward(self, *args: Any, **kwargs: Any) -> torch.Tensor:
@@ -299,6 +310,8 @@ class VllmMoERunner(MoERunner):
         # _patch_moe_explicit_pcp_collectives.
         if self.moe_config.pcp_size <= 1:
             return False
+        # Fused EP v3 never arms with pcp_size > 1 (its prebuild returns
+        # first), so only v2 and the adaptive kernel can own the PCP pair.
         owner = self._quant_method
         return fused_moe_ep_supported(owner) or adaptive_fused_moe_supported(owner)
 

@@ -17,8 +17,10 @@ A model directory registers an adapter factory for its architectures; the
 runner asks for one in `load_model`. With no registration (the default) the
 selection returns None and the ordinary runner and cache paths are unchanged.
 
-`ModelHooks` holds the runner's generic hook points, each a no-op by default
-and named for where it runs, never for a model: `on_load`,
+`ModelHooks` holds the runner's generic hook points, each named for where it
+runs, never for a model, and each a no-op by default except
+`warmup_failure_is_fatal`, whose default stops the engine on a
+ShapeSpecializationError (see its docstring): `on_load`,
 `profile_in_warmup`, `before_capture`,
 `after_warmup`, `try_forward`, `on_kv_cache_config`,
 `warmup_failure_is_fatal`, `sample_verify_chunk`, `verify_logits`,
@@ -184,8 +186,13 @@ class ModelHooks:
     ) -> bool:
         """Whether a synthetic spec-decode warmup failure (one request, or a
         batched decode/mixed step) is re-raised, after its synthetic
-        requests are torn down, instead of logged and skipped. False: every
-        failure is skipped, as before.
+        requests are torn down, instead of logged and skipped. The default
+        re-raises a ShapeSpecializationError, the failure itself or one it
+        was raised from, on any attempt: a module traced once (such as the
+        drafter) branches on the token count, so a token bucket past the
+        branch can never be compiled (`shape_variants.runnable_for`), a
+        retry cannot pass, and serving would fail at the first step that
+        reaches the bucket. Every other failure is skipped, as before.
 
         ``will_retry`` is True on a one-request warmup's first attempt,
         which `_warmup_spec_decode` retries once (the retry absorbs a
@@ -194,6 +201,19 @@ class ModelHooks:
         `enforce_eager`, no async drafter or a non-empty batch, nor for a
         request size the KV cache has too few blocks for (skipped, not
         failed)."""
+        # Lazy, so that importing this module does not import the compilation
+        # package.
+        from vllm_torchtpu.compilation.shape_variants import (
+            ShapeSpecializationError,
+        )
+
+        seen: set[int] = set()
+        cause: BaseException | None = exc
+        while cause is not None and id(cause) not in seen:
+            if isinstance(cause, ShapeSpecializationError):
+                return True
+            seen.add(id(cause))
+            cause = cause.__cause__ or cause.__context__
         return False
 
     def precompile(self, runner: Any) -> None:

@@ -833,6 +833,30 @@ def test_supports_internal_mk_tracks_both_owners():
         assert prop.fget(SimpleNamespace()) is True
 
 
+@pytest.mark.parametrize("requested", [False, True], ids=["off", "requested"])
+@pytest.mark.parametrize("eligible", [False, True], ids=["refused", "eligible"])
+@pytest.mark.parametrize("built", [False, True], ids=["no_op", "op"])
+def test_supports_internal_mk_follows_the_armed_v3_layer(
+    monkeypatch, built, eligible, requested
+):
+    """Under fused EP v3 the method holds the layer's eligibility mark, and
+    claims vLLM's dispatch and combine only when v3's op exists, the mark says
+    eligible and the kernel is requested; otherwise vLLM keeps its collectives
+    around the layer's grouped path."""
+    from vllm_torchtpu.layers.adapter import fused_moe_ep_v3
+    from vllm_torchtpu.layers.adapter.quantization import fp8
+    from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8MoEMethodTPU
+
+    monkeypatch.setattr(fused_moe_ep_v3, "_OP", object() if built else None)
+    # In the module's dict, so the environment is read again afterwards.
+    monkeypatch.setitem(vars(envs), "USE_MOE_FUSED_EP_KERNEL", requested)
+    monkeypatch.setitem(vars(envs), "TPU_MOE_FP8_ALL_GATHER", False)
+    monkeypatch.setattr(fp8, "enable_pipelined_collective_and_compute", lambda: False)
+    method = SimpleNamespace(_tpu_fused_ep_eligible=eligible)
+    prop = VllmFp8MoEMethodTPU.supports_internal_mk
+    assert bool(prop.fget(method)) is (built and eligible and requested)
+
+
 def test_env_flag_alone_does_not_claim_the_collectives():
     """The refusals only hold if the request does not claim ownership."""
     from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8MoEMethodTPU

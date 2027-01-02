@@ -57,7 +57,11 @@ Each leg (`prefill`, `decode`) lists:
   tree the platform installs that scheduler only when no class is named.
 - `env`: the environment the leg set, limited to variables this package
   declares in `envs.py`. `$EXPERT_PLACEMENT_TABLE` is the path of the
-  decode leg's expert placement table, which `not_yet_supported` describes.
+  decode leg's expert placement table in this directory:
+  `expert_placement_dp8_ep8.json` for the DP4 x TP2 point, a permutation of
+  the 512 experts over its 8 expert-parallel ranks (64 per rank, no copies),
+  and `expert_placement_tp8_ep8_agentx_corr_c32.json` for the TP8 points,
+  68 slots per rank (64 experts and 4 copies).
   Per-pod wiring (ports, hosts, engine ids, cache directories) is
   deployment-specific and not recorded.
 - `additional_config`: the `--additional-config` JSON for the leg. The
@@ -75,14 +79,12 @@ rules or `additional_config` options change by change, and each change that
 turns one that the points use into a setting or section updates the entries.
 A value that this tree cannot run yet is kept as the record run used it and
 listed under `not_yet_supported`, per leg, with what it needs: a capability
-this tree lacks, or a file it does not ship (p01's permutation table); the
-change that adds the capability removes it from that list. The entry tests
+this tree lacks, or a file it does not ship; the change that adds the
+capability removes it from that list. The entry tests
 check that this tree's `envs.py` accepts every other environment value, and
 that the Raiden pool manifest each leg builds at startup accepts them: it
-refuses `TPU_GDN_CONV_QK_PAIR_LAYOUT`, so both legs list that variable. A leg
-run here without the listed values uses fused EP MoE v2 and main's
-permutation placement, so the `record` numbers are not expected to
-reproduce on this tree. The record run's TP8 + DCP4 decode legs passed no
+refuses `TPU_GDN_CONV_QK_PAIR_LAYOUT`, so both legs list that variable.
+The record run's TP8 + DCP4 decode legs passed no
 `--kv-cache-memory-bytes`: they took their KV cache size from a budget the
 record tree's config hook calibrated with fused EP MoE v3, 42,509,364,992 B
 on every TP8 decode leg, as their engine logs show. Their `serve_args` pass that size,

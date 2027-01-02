@@ -188,6 +188,31 @@ def test_fused_output_is_reduced_under_torch_compile(
         torch.testing.assert_close(compiled(x), x if expected else x * 2)
 
 
+@pytest.mark.parametrize("eligible", [True, False], ids=["v3_armed", "v3_refused"])
+def test_a_v3_armed_layer_reads_as_reduced_under_torch_compile(monkeypatch, eligible):
+    """Fused EP v3 returns this rank's rows combined over every expert and TP
+    rank (below its gate, through the EP combine), so an armed layer must read
+    as reduced; a layer v3 refused keeps upstream's answer and its all-reduce.
+    Traced as the fullgraph forward is."""
+    from vllm_torchtpu.layers.adapter import fused_moe_ep_v3
+
+    monkeypatch.setattr(fused_moe_ep_v3, "_OP", object())
+    quant_method = SimpleNamespace(moe_kernel=None, _tpu_fused_ep_eligible=eligible)
+    runner = VllmMoERunner.__new__(VllmMoERunner)
+    torch.nn.Module.__init__(runner)
+    runner.routed_experts = SimpleNamespace(quant_method=quant_method)
+    runner.moe_config = SimpleNamespace(skip_final_all_reduce=False)
+
+    def reduce_unless_reduced(x):
+        return x if runner._fused_output_is_reduced else x * 2
+
+    x = torch.ones(2)
+    with patch.object(envs, "USE_MOE_FUSED_EP_KERNEL", True):
+        torch._dynamo.reset()
+        compiled = torch.compile(reduce_unless_reduced, backend="eager", fullgraph=True)
+        torch.testing.assert_close(compiled(x), x if eligible else x * 2)
+
+
 @pytest.mark.parametrize(
     ("armed_attr", "expected"),
     [
@@ -195,11 +220,21 @@ def test_fused_output_is_reduced_under_torch_compile(
         (FUSED_MOE_EP_OP_ATTR, False),
         (adaptive_moe.FUSED_MOE_EP_OP_ATTR, False),
         (moe_tp_decode._OP_ATTR, False),
+        # Fused EP v3 picks the experts of the steps at or above its gate.
+        ("_tpu_fused_ep_eligible", False),
+        # The few-token kernel's scores entry routes inside its op.
+        ("_moe_lowtok_scores_op", False),
         # Routing MoE takes the shared router's top-k.
         (ROUTING_MOE_OP_ATTR, True),
     ],
 )
-def test_picks_experts_in_route_unless_a_fused_kernel_is_armed(armed_attr, expected):
+def test_picks_experts_in_route_unless_a_fused_kernel_is_armed(
+    monkeypatch, armed_attr, expected
+):
+    from vllm_torchtpu.layers.adapter import fused_moe_ep_v3
+
+    # The v3 op exists in the process; a layer is armed only if marked.
+    monkeypatch.setattr(fused_moe_ep_v3, "_OP", object())
     quant_method = SimpleNamespace()
     if armed_attr is not None:
         setattr(quant_method, armed_attr, "op")

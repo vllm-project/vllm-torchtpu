@@ -276,6 +276,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "maybe_patch_gemma4_gated_mlp_fp8",
         "maybe_install_fused_qk_norm_rope",
         "maybe_install_fused_gdn_norm_quant",
+        "apply_kernel_numerics",
     ]
     gemma4_patch_entry = next(
         p
