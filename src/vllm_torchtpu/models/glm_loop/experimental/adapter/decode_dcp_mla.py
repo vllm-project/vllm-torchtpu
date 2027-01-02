@@ -23,9 +23,9 @@ Changes from source:
 * Drops unused ``local_head_swa`` and PP4 slot-GKV branches.
 * Separates ``_prepare_decode_qkv_and_topk`` from attention dispatch so a
   follow-up PR can hoist ``sc_native_sc_gather`` on shared-indexer layers.
+* Kept without ``from __future__ import annotations`` so ``torch_tpu``'s
+  ``jax_op`` signature verifier sees real ``jax.Array`` annotations.
 """
-
-from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, cast
@@ -467,7 +467,7 @@ def _build_dcp_export_op(
 
 
 def _build_dual_bank_decode_op(
-    layer: DecodeDCPCycle1MLAAttention,
+    layer: "DecodeDCPCycle1MLAAttention",
     *,
     window_size: int,
     dcp_size: int,
@@ -575,7 +575,7 @@ def _build_dual_bank_decode_op(
 
 
 def _build_dual_bank_decode_slots_op(
-    layer: DecodeDCPCycle1MLAAttention, *, window_size: int
+    layer: "DecodeDCPCycle1MLAAttention", *, window_size: int
 ):
     """Build Cycle-1 single-softmax fused dual-bank op (8-slot GKV, DCP == 1)."""
     vllm_context = get_vllm_model_wrapper_context()
@@ -668,7 +668,7 @@ def _build_dual_bank_decode_slots_op(
 
 
 def _build_gathered_prefix_lse_op(
-    layer: DecodeDCPCycle1MLAAttention, *, dcp_size: int, interleave_size: int
+    layer: "DecodeDCPCycle1MLAAttention", *, dcp_size: int, interleave_size: int
 ):
     """Build Cycle-1 Bank A op reading ephemeral gathered KV (fallback for T > 64)."""
     vllm_context = get_vllm_model_wrapper_context()
@@ -787,7 +787,7 @@ def _build_gathered_prefix_lse_op(
 
 
 def _build_prefix_read_lse_op(
-    layer: DecodeDCPCycle1MLAAttention, *, dcp_size: int, interleave_size: int
+    layer: "DecodeDCPCycle1MLAAttention", *, dcp_size: int, interleave_size: int
 ):
     """Build Cycle-1 read-only Bank A op over Cycle-0's KV cache (T > 160 fallback)."""
     vllm_context = get_vllm_model_wrapper_context()
@@ -1065,7 +1065,7 @@ def _build_prefix_read_lse_op(
 
 
 def _build_window_lse_op(
-    layer: DecodeDCPCycle1MLAAttention, *, window_size: int, dcp_size: int
+    layer: "DecodeDCPCycle1MLAAttention", *, window_size: int, dcp_size: int
 ):
     """Build Cycle-1 Bank B causal sliding-window op (unified + split fallback)."""
     vllm_context = get_vllm_model_wrapper_context()
@@ -1308,9 +1308,9 @@ class DecodeDCPCycle0MLAAttention(VllmTPUMLAAttention):
     _decode_dcp_export_op: Any
 
     @classmethod
-    def bind(cls, mla_attn: VllmTPUMLAAttention) -> DecodeDCPCycle0MLAAttention:
+    def bind(cls, mla_attn: VllmTPUMLAAttention) -> "DecodeDCPCycle0MLAAttention":
         mla_attn.__class__ = cls
-        bound = cast(DecodeDCPCycle0MLAAttention, mla_attn)
+        bound = cast("DecodeDCPCycle0MLAAttention", mla_attn)
         bound._decode_export_op = None
         bound._decode_dcp_export_op = None
         return bound
@@ -1460,9 +1460,9 @@ class DecodeDCPCycle1MLAAttention(VllmTPUMLAAttention):
         dcp_sharded: bool,
         fused_dual_bank: bool = True,
         dcp_window_split: bool = True,
-    ) -> DecodeDCPCycle1MLAAttention:
+    ) -> "DecodeDCPCycle1MLAAttention":
         mla_attn.__class__ = cls
-        bound = cast(DecodeDCPCycle1MLAAttention, mla_attn)
+        bound = cast("DecodeDCPCycle1MLAAttention", mla_attn)
         bound.loop_source_layer_name = source_mla.layer_name
         bound._source_mla_ref = _SourceMlaRef(source_mla)
         bound.loop_swa_window = window_size

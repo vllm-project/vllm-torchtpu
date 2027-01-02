@@ -14,10 +14,10 @@
 """``jax_op`` wrapper for GLM-Loop Decode EP32 MoE exchange.
 
 Kept under ``adapter/`` so ``tpu_compiler`` automatically hashes this
-custom-op boundary into the compile cache key alongside ``paired_moe_ops.py``.
+custom-op boundary into the compile cache key alongside ``paired_moe_ops.py``,
+and kept without ``from __future__ import annotations`` so ``jax_op`` sees
+real ``jax.Array`` annotations.
 """
-
-from __future__ import annotations
 
 from typing import Any
 
