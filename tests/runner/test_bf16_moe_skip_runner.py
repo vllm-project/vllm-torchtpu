@@ -13,10 +13,13 @@
 # limitations under the License.
 """Runner-side tests for BF16 MoE padded-token skipping."""
 
+import sys
+import types
 from types import SimpleNamespace
 
 import pytest
 import torch
+from model_features_test_utils import turn_on
 
 from vllm_torchtpu.layers.adapter import moe_skip_policy as msp
 from vllm_torchtpu.layers.adapter import token_padding
@@ -86,13 +89,17 @@ def test_every_step_updates_padding_state_including_full_buckets():
     assert len(runner._unfenced_h2d_sources) == 5
 
 
-def test_load_model_wires_token_padding_host_retention(monkeypatch):
-    """load_model wires retain_h2d_source into TokenPaddingState for all callers."""
+def _load_model_runner(monkeypatch, *, skip_padded_tokens: bool):
+    """A runner whose `TPUModelRunner.load_model` runs on CPU, with
+    TPU_MOE_SKIP_PADDED_TOKENS as ``skip_padded_tokens``."""
     from tests.runner.test_model_hooks import patch_load_model_deps
 
     events: list[str] = []
     patch_load_model_deps(
-        monkeypatch, torch.nn.Linear(1, 1), events, skip_padded_tokens=True
+        monkeypatch,
+        torch.nn.Linear(1, 1),
+        events,
+        skip_padded_tokens=skip_padded_tokens,
     )
     runner = _runner()
     runner.model_config = SimpleNamespace(
@@ -115,6 +122,7 @@ def test_load_model_wires_token_padding_host_retention(monkeypatch):
     runner.is_pooling_model = True
     runner._pp_is_last = True
     runner.speculative_config = None
+    runner._two_slot_ckpts = False
     runner._resolve_bf16_moe_skip_policy = lambda: None
     runner._prompt_logprobs_unsupported_reason = lambda: None
     runner._resolve_static_pooler = lambda: None
@@ -122,7 +130,56 @@ def test_load_model_wires_token_padding_host_retention(monkeypatch):
     runner._install_model_all_reduce = lambda: None
     runner._arm_hier_reduce_scatter = lambda: None
     runner._update_num_xla_graphs = lambda case: None
+    return runner
 
+
+@pytest.mark.parametrize(
+    "skip_padded_tokens, exchange, kept",
+    [
+        (False, None, False),
+        (True, None, True),
+        (False, False, False),
+        (False, True, True),
+        # Armed on the draft model's layers only.
+        (False, "draft", True),
+    ],
+)
+def test_load_model_keeps_the_padding_mask_the_moe_exchange_asks_for(
+    monkeypatch, skip_padded_tokens, exchange, kept
+):
+    """A model directory's MoE exchange (`moe_exchange_module`) whose armed
+    layers leave padded tokens unrouted by its own setting
+    (`padding_mask_needed`, asked with the loaded target and draft models)
+    keeps the padding mask as TPU_MOE_SKIP_PADDED_TOKENS does."""
+    asked = []
+    # A module, as check_one_ep_exchange_owner walks the draft model too.
+    draft = torch.nn.Linear(1, 1) if exchange == "draft" else None
+    if exchange is not None:
+        module = types.ModuleType("_moe_exchange_padding_mask_stub")
+
+        def padding_mask_needed(*models):
+            asked.append(models)
+            if exchange == "draft":
+                return any(model is draft for model in models)
+            return exchange
+
+        module.padding_mask_needed = padding_mask_needed
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+        turn_on(monkeypatch, moe_exchange_module=module.__name__)
+    runner = _load_model_runner(monkeypatch, skip_padded_tokens=skip_padded_tokens)
+    if draft is not None:
+        runner.drafter = SimpleNamespace(draft_model=draft)
+    try:
+        TPUModelRunner.load_model(runner)
+        assert (runner._token_padding_state is not None) is kept
+    finally:
+        token_padding.set_padding_state(None)
+    assert asked == ([] if exchange is None else [(runner.model, draft)])
+
+
+def test_load_model_wires_token_padding_host_retention(monkeypatch):
+    """load_model wires retain_h2d_source into TokenPaddingState for all callers."""
+    runner = _load_model_runner(monkeypatch, skip_padded_tokens=True)
     try:
         TPUModelRunner.load_model(runner)
         assert runner._token_padding_state is not None
