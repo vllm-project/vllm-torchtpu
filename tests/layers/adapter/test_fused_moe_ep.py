@@ -1452,7 +1452,8 @@ def test_glm52_sgl_decode_dispatch_shapes(
     assert not sgl_decode.called
     assert native.called
 
-    # 2. GLM-Loop moe_exchange routes T=16/32/48 to glm52_moe.decode, else native.
+    # 2. GLM-Loop moe_exchange routes T=16/32/48 to glm52_moe.decode, else native,
+    # and prebuild_decode_ep32_moe refuses when TPU_GLM52_SGL_MOE_DECODE=False.
     native.reset_mock()
     sgl_decode.reset_mock()
     if flag:
@@ -1468,6 +1469,9 @@ def test_glm52_sgl_decode_dispatch_shapes(
         assert exchange_closures[0](x, w1, None, None, None, gating, None, bias) is x
         assert sgl_decode.called is expects_decode
         assert native.called is (not expects_decode)
+    else:
+        monkeypatch.setattr(envs, "USE_MOE_FUSED_EP_KERNEL", True)
+        assert moe_exchange.prebuild_decode_ep32_moe(SimpleNamespace(), "silu") is None
 
 
 @pytest.mark.parametrize(

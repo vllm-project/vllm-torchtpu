@@ -71,7 +71,6 @@ def launch_env(mode: str | None, *, multihost: bool = False) -> dict[str, str]:
             TPU_GLM_DENSE_INDEXER_DECODE_SELECTOR="fused",
             TPU_DCP_WEIGHT_IN_OUT_DTYPE="1",
             TPU_DCP_LSE_MERGE_A2A="1",
-            TPU_GLM_LOOP_LOCAL_HEAD_SWA="0",
         )
     for key, default in env.items():
         env[key] = os.environ.get(key) or default

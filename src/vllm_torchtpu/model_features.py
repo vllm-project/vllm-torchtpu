@@ -101,7 +101,7 @@ class SharedFeatures:
     # `is_monolithic_exchange(method) -> bool`,
     # `supports_shared_partial(method) -> bool`, and
     # `forward_monolithic(method, layer, hidden_states, router_logits, *,
-    # is_sequence_parallel, shared_partial)`.
+    # is_sequence_parallel=False, shared_partial=None)`.
     # Off by default: each exchange is validated only on its model's DP + EP
     # topology. TODO(CarmenDong): remove once a same-rig A/B on a second DP + EP
     # MoE model validates promoting the exchange into shared layers/.

@@ -29,7 +29,6 @@ if TYPE_CHECKING:
     TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS: int = 64
     TPU_DCP_RS_OUT_PRECISION: bool = True
     TPU_DCP_WEIGHT_IN_OUT_DTYPE: bool = False
-    TPU_GLM_LOOP_LOCAL_HEAD_SWA: bool = False
     TPU_GLM_LOOP_FUSED_DECODE_DUAL_BANK: bool = True
     TPU_GLM_LOOP_DCP_WINDOW_SPLIT: bool = True
     TPU_MLA_SPARSE_SPLIT_Q: bool | None = None
@@ -511,13 +510,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # intermediate f32 [T, H*dcp, D] buffer prior to bf16 reduce-scatter.
     "TPU_DCP_WEIGHT_IN_OUT_DTYPE": env_bool(
         "TPU_DCP_WEIGHT_IN_OUT_DTYPE", default=False
-    ),
-    # Opt-in: on GLM Loop DCP=2 Dual-Bank Cycle-1 layers, run the replicated
-    # SWA-128 window bank on each rank's local H/2 heads and merge after the
-    # Bank-A DCP head-scatter instead of running 64-head SWA + rank-0 masking
-    # before scatter.
-    "TPU_GLM_LOOP_LOCAL_HEAD_SWA": env_bool(
-        "TPU_GLM_LOOP_LOCAL_HEAD_SWA", default=False
     ),
     # GLM Loop Decode: fuse Cycle-1 Bank A (gathered prefix) and Bank B (causal
     # SWA-128 window) into a single Pallas kernel with one unified softmax.

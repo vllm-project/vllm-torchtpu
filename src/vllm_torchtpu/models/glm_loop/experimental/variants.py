@@ -55,6 +55,11 @@ DEFAULTS: dict[str, Any] = {
     "compact_swa128": False,
     "fused_decode_dual_bank": False,
     "dcp_window_split": False,
+    # At 100K average KV, 16-chip DP16/DCP2 fits about 23 sequences per DP rank.
+    # With MTP=5, 23 * 6 = 138 tokens round up to T=160. Across 28 loop layers,
+    # 160 * 2048 * 640 B (including RoPE padding) * 28 is 5.47 GiB/core, within
+    # the 9.47 GiB headroom at 90% utilization. Re-gather at larger PP=1 buckets
+    # (e.g. 512/1024). Folded PP=4 stages have a separate HBM budget.
     "decode_gkv_max_tokens": 160,
     "moe_exchange": "off",
     "moe_exchange_target": "",
@@ -88,7 +93,6 @@ VARIANTS: dict[str, dict[str, Variant]] = {
                 ),
                 "fused_decode_dual_bank": True,
                 "dcp_window_split": True,
-                "decode_gkv_max_tokens": 160,
             },
             eligible=_is_pp1,
         ),

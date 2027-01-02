@@ -18,7 +18,7 @@ PipelinePhaseDriver, and FP8 SharedFeatures.moe_exchange_module."""
 from __future__ import annotations
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
@@ -648,6 +648,93 @@ def test_fp8_moe_exchange_module_seam_dispatch() -> None:
         torch.zeros((4, 4), dtype=torch.float32),
     )
     assert out is expected
+
+    # Monolithic exchange path (Decode EP32): preempts FUSED_MOE_EP_OP_ATTR and
+    # never invokes prepare_router_logits or paired forward.
+    from vllm_torchtpu.layers.adapter import fused_moe_ep, routing_moe
+
+    monolithic_sentinel = torch.ones((4, 8), dtype=torch.bfloat16)
+    mono_calls: list[bool] = []
+
+    class _FakeMonolithicExchange:
+        @staticmethod
+        def offer_fp8(layer, method, *, activation):
+            return True
+
+        @staticmethod
+        def prebuild(layer, method, *, activation, scaled=True):
+            return None
+
+        @staticmethod
+        def is_monolithic_exchange(_method) -> bool:
+            return True
+
+        @staticmethod
+        def prepare_router_logits(*_a, **_kw):
+            raise AssertionError("prepare_router_logits must not run for monolithic")
+
+        @staticmethod
+        def forward(*_a, **_kw):
+            raise AssertionError("paired forward must not run for monolithic")
+
+        @staticmethod
+        def forward_monolithic(
+            _method,
+            _layer,
+            _x,
+            _logits,
+            *,
+            is_sequence_parallel: bool = False,
+            shared_partial=None,
+        ):
+            mono_calls.append(is_sequence_parallel)
+            return monolithic_sentinel
+
+    mono_method = object.__new__(VllmFp8MoEMethodTPU)
+    mono_method._use_adaptive_fused_moe = False
+    mono_method._tpu_activation_str = "silu"
+    mono_method._tpu_topk_weights_float32 = False
+    mono_method._moe_exchange_module = _FakeMonolithicExchange
+    setattr(mono_method, fused_moe_ep.FUSED_MOE_EP_OP_ATTR, object())
+    layer.moe_config.is_sequence_parallel = False
+
+    out_mono = VllmFp8MoEMethodTPU.apply_monolithic(
+        mono_method,
+        layer,
+        torch.zeros((4, 8), dtype=torch.bfloat16),
+        torch.zeros((4, 4), dtype=torch.float32),
+    )
+    assert out_mono is monolithic_sentinel
+    assert mono_calls == [False]
+
+    # Tail of process_weights_after_loading must skip generic fused-EP and
+    # routing-MoE prebuilds and leave both attrs None once a monolithic
+    # exchange is armed.
+    load_method = object.__new__(VllmFp8MoEMethodTPU)
+    load_method._tpu_topk_weights_float32 = False
+    load_method._moe_exchange_module = None
+    with (
+        patch.object(
+            load_method,
+            "_offer_moe_exchange",
+            side_effect=lambda *_a, **_kw: setattr(
+                load_method, "_moe_exchange_module", _FakeMonolithicExchange
+            ),
+        ),
+        patch.object(
+            fused_moe_ep,
+            "prebuild_fused_moe_ep",
+            side_effect=AssertionError("prebuild_fused_moe_ep must not run"),
+        ),
+        patch.object(
+            routing_moe,
+            "prebuild_routing_moe",
+            side_effect=AssertionError("prebuild_routing_moe must not run"),
+        ),
+    ):
+        load_method._prebuild_ep_and_exchange_ops(layer, "silu")
+    assert getattr(load_method, fused_moe_ep.FUSED_MOE_EP_OP_ATTR) is None
+    assert getattr(load_method, routing_moe.ROUTING_MOE_OP_ATTR) is None
     assert calls == ["prepare_logits", "forward:silu"]
 
 

@@ -1198,6 +1198,10 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         # Offer to a model directory's MoE exchange first so monolithic
         # exchanges (which route and exchange inside one program) skip
         # building redundant generic fused-EP / routing-MoE ops.
+        self._prebuild_ep_and_exchange_ops(layer, activation_str)
+
+    def _prebuild_ep_and_exchange_ops(self, layer: Any, activation_str: str) -> None:
+        """Arm either a model-owned MoE exchange or generic fused-EP/routing ops."""
         self._offer_moe_exchange(layer, activation_str)
         exchange = getattr(self, "_moe_exchange_module", None)
         is_monolithic_exchange = (
@@ -1299,17 +1303,6 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
                 router_logits,
             )
 
-        # `score_bias_operand` is not optional, and omitting it is silent on
-        # every model that does not have one. `prebuild_fused_moe_ep` builds
-        # the op with an eighth operand exactly when the layer carries an
-        # `e_score_correction_bias`, so a layer that has one and a call site
-        # that does not pass it disagree on the op's arity and Dynamo refuses
-        # the trace with `pallas::fused_moe_ep() is missing value for argument
-        # 'score_bias'`. A biasless router -- plain softmax or sigmoid top-k --
-        # takes the seven-argument call and matches, which is why the omission
-        # survived here for as long as this path served only such models; a
-        # `noaux_tc` router carries the bias and does not. The nvfp4 and mxfp4
-        # methods already pass it.
         exchange = getattr(self, "_moe_exchange_module", None)
         if (
             exchange is not None
@@ -1324,6 +1317,17 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
                 is_sequence_parallel=layer.moe_config.is_sequence_parallel,
             )
 
+        # `score_bias_operand` is not optional, and omitting it is silent on
+        # every model that does not have one. `prebuild_fused_moe_ep` builds
+        # the op with an eighth operand exactly when the layer carries an
+        # `e_score_correction_bias`, so a layer that has one and a call site
+        # that does not pass it disagree on the op's arity and Dynamo refuses
+        # the trace with `pallas::fused_moe_ep() is missing value for argument
+        # 'score_bias'`. A biasless router -- plain softmax or sigmoid top-k --
+        # takes the seven-argument call and matches, which is why the omission
+        # survived here for as long as this path served only such models; a
+        # `noaux_tc` router carries the bias and does not. The nvfp4 and mxfp4
+        # methods already pass it.
         from vllm_torchtpu.layers.adapter.fused_moe_ep import (
             fused_moe_ep,
             fused_moe_ep_supported,

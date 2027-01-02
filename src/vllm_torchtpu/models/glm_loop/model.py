@@ -136,7 +136,6 @@ class GlmLoopForCausalLM(DeepseekV2ForCausalLM, SupportsKVCacheGrouping, Support
             ["hidden_states", "residual"], config.hidden_size
         )
         self._loaded_weights = None
-        self._is_pp1_decode = getattr(get_pp_group(), "world_size", 1) == 1
         self.set_moe_parameters()
 
     def forward(
@@ -194,14 +193,9 @@ class GlmLoopForCausalLM(DeepseekV2ForCausalLM, SupportsKVCacheGrouping, Support
             validate_glm_loop_loaded_weights(layout, loaded)
         # Keep PP4 prefill bf16 norm fusion untouched; PP1 decode precasts
         # RMSNorm weights to fp32 and prebuilds DCP MLA ops.
-        try:
-            is_pp1 = getattr(get_pp_group(), "world_size", 1) == 1
-        except AssertionError:
-            is_pp1 = True
-        if is_pp1:
+        if get_pp_group().world_size == 1:
             precast_rms_norm_weights_to_fp32(self)
-        cfg = getattr(self, "config", None)
-        kv_lora_rank = getattr(cfg, "kv_lora_rank", None) if cfg is not None else None
+        kv_lora_rank = getattr(self.config, "kv_lora_rank", None)
         if kv_lora_rank is not None:
             prebuild_dcp_mla_ops(int(kv_lora_rank))
 

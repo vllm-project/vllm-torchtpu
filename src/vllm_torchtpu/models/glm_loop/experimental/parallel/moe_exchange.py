@@ -14,15 +14,16 @@
 """GLM-Loop MoE exchanges via ``SharedFeatures.moe_exchange_module``.
 
 Owns both model-specific FP8 MoE exchanges behind one standard seam:
-1. **Prefill Paired EP4** (migrated from ``layers/adapter/paired_moe.py``):
-   canonical chip-descending EP4 stage mesh, packed FP8 LHS + SparseCore
-   combine + ``paired_reduce_scatter_f32_masked``, and folded FP8 shared
-   experts.
-2. **Decode EP32** (migrated from ``layers/adapter/fused_moe_ep.py``):
-   routes ``T in (16, 32, 48)`` through ``glm52_moe.decode`` (preserving
-   in-kernel TP2 shared-expert peer DMA, epilogue ``routed_output_scale``,
-   and ``tp2_gather_output=True``) and larger buckets (e.g. ``T=1024``)
-   through ``fused_ep_moe_v2`` inside one shape-agnostic JAX op.
+1. **Prefill Paired EP4** (migrated from ``layers/adapter/paired_moe.py``,
+   commit ``b9816568b5``): canonical chip-descending EP4 stage mesh, packed
+   FP8 LHS + SparseCore combine + ``paired_reduce_scatter_f32_masked``, and
+   folded FP8 shared experts.
+2. **Decode EP32** (migrated from ``src/vllm_torchtpu/layers/adapter/fused_moe_ep.py``,
+   commit ``98c1cb1732``): routes ``T in (16, 32, 48)`` through
+   ``glm52_moe.decode`` (preserving in-kernel TP2 shared-expert peer DMA,
+   epilogue ``routed_output_scale``, and ``tp2_gather_output=True``) and larger
+   buckets (e.g. ``T=1024``) through ``fused_ep_moe_v2`` inside one
+   shape-agnostic JAX op.
 """
 
 from __future__ import annotations
@@ -104,7 +105,16 @@ def _paired(ids: tuple[int, ...]) -> bool:
 
 
 def _canonical_paired_mesh_ids(ids: tuple[int, ...]) -> tuple[int, ...]:
-    """Order a 2-chip x 2-core stage with the higher-ID chip first."""
+    """Order a 2-chip x 2-core stage with the higher-ID chip first.
+
+    On TPU v7x 2x2x2 paired stages, ascending and chip-descending device
+    assignments over the same chip pair compile to different XLA all-gather
+    schedules; putting the higher-ID chip first avoids the slower path on
+    ascending-host slices.
+
+    TODO: Remove once XLA selects the faster all-gather schedule regardless
+    of whether the 2-chip stage assignment is ascending or chip-descending.
+    """
     if ids[0] < ids[2]:
         return (ids[2], ids[3], ids[0], ids[1])
     return ids
@@ -294,26 +304,32 @@ def arm_shared_experts(model: torch.nn.Module) -> int:
 # ---------------------------------------------------------------------------
 
 
-def prebuild_decode_ep32_moe(layer: Any, activation: str) -> Any | None:
-    """Resolve and build the GLM-Loop Decode EP32 MoE op if ``layer`` qualifies."""
+def _prebuild_decode_ep32_moe_with_reason(
+    layer: Any, activation: str
+) -> tuple[Any | None, str | None]:
+    """Resolve and build the GLM-Loop Decode EP32 MoE op, or return a refusal reason."""
     if not envs.USE_MOE_FUSED_EP_KERNEL:  # experimental-env-read: fused EP toggle
-        return None
+        return None, "USE_MOE_FUSED_EP_KERNEL=False"
     if not envs.TPU_GLM52_SGL_MOE_DECODE:  # experimental-env-read: SGL decode toggle
-        return None
+        return None, "TPU_GLM52_SGL_MOE_DECODE=False"
     if envs.MOE_FUSED_EP_SORTED_GATHER:  # experimental-env-read: sorted gather conflict
-        return None
+        return None, "MOE_FUSED_EP_SORTED_GATHER=True"
 
     parallel = layer.moe_config.moe_parallel_config
     if not parallel.use_ep:
-        return None
+        return None, "use_ep=False"
     if activation != "silu" or layer.moe_config.experts_per_token != 8:
-        return None
+        return (
+            None,
+            f"activation={activation!r} topk={layer.moe_config.experts_per_token}",
+        )
     if getattr(layer, "hash_indices_table", None) is not None:
-        return None
+        return None, "hash_indices_table is set"
 
     mesh = build_ep_mesh()
     if mesh is None or mesh.size != 32:
-        return None
+        size = None if mesh is None else mesh.size
+        return None, f"mesh.size={size} != 32"
     ep = mesh.shape[EP_AXIS_NAME]
 
     weights = (
@@ -331,32 +347,42 @@ def prebuild_decode_ep32_moe(layer: Any, activation: str) -> Any | None:
         or tuple(w1.shape) != (8, 6144, 4096)
         or tuple(w2.shape) != (8, 2048, 6144)
     ):
-        return None
+        return (
+            None,
+            f"shape mismatch global_experts={layer.global_num_experts} "
+            f"w1={tuple(w1.shape)} w2={tuple(w2.shape)}",
+        )
 
     pcp = _fused_moe_ep_mod._pcp_size(layer)
+    if pcp != 1:
+        return None, f"pcp_size={pcp} != 1"
     prefill_tile = prefill_tile_rows(local_experts, hidden, inter, "fp8", None)
     needed_smem = _fused_moe_ep_mod._SMEM_OVERHEAD_BYTES + token_gather_smem_bytes(
         prefill_tile
     )
-    if needed_smem > _fused_moe_ep_mod._smem_capacity_bytes():
-        return None
+    smem_cap = _fused_moe_ep_mod._smem_capacity_bytes()
+    if needed_smem > smem_cap:
+        return None, f"smem {needed_smem} > {smem_cap}"
 
     max_node_tokens = _fused_moe_ep_mod._max_node_tokens(ep, pcp)
-    if (
-        max_node_tokens
-        < envs.MOE_FUSED_EP_KERNEL_MIN_TOKENS  # experimental-env-read: min tokens
-    ):
-        return None
+    min_tokens = (
+        envs.MOE_FUSED_EP_KERNEL_MIN_TOKENS  # experimental-env-read: min tokens
+    )
+    if max_node_tokens < min_tokens:
+        return None, f"max_node_tokens={max_node_tokens} < {min_tokens}"
 
     reason = _fused_moe_ep_mod.fused_moe_ep_unsupported_reason(
         layer, weights, activation, weight_format="fp8"
     )
     if reason is not None:
-        return None
+        return None, reason
 
     scoring_fn, has_score_bias, routed_scale = _fused_moe_ep_mod._routing_config(layer)
     if scoring_fn != "sigmoid" or not has_score_bias:
-        return None
+        return (
+            None,
+            f"routing scoring_fn={scoring_fn!r} has_score_bias={has_score_bias}",
+        )
 
     token_replica_groups = ep_token_replica_groups(
         is_sequence_parallel=parallel.is_sequence_parallel
@@ -364,7 +390,7 @@ def prebuild_decode_ep32_moe(layer: Any, activation: str) -> Any | None:
     if not token_replica_groups or not all(
         len(group) == 2 for group in token_replica_groups
     ):
-        return None
+        return None, f"token_replica_groups={token_replica_groups!r} not width-2"
 
     global _DECODE_EP32_RANK_BUFFER
     _DECODE_EP32_RANK_BUFFER = torch.tensor(
@@ -418,6 +444,12 @@ def prebuild_decode_ep32_moe(layer: Any, activation: str) -> Any | None:
         runner_routed_scale,
         token_replica_groups,
     )
+    return op, None
+
+
+def prebuild_decode_ep32_moe(layer: Any, activation: str) -> Any | None:
+    """Resolve and build the GLM-Loop Decode EP32 MoE op if ``layer`` qualifies."""
+    op, _ = _prebuild_decode_ep32_moe_with_reason(layer, activation)
     return op
 
 
@@ -431,10 +463,16 @@ def offer_fp8(layer: Any, method: Any, *, activation: str) -> bool:
     bound = glm_plan.bound_plan()
     mode = glm_plan.value("moe_exchange") if bound is not None else None
     if mode == "decode_ep32" or mode is None:
-        decode_op = prebuild_decode_ep32_moe(layer, activation)
+        decode_op, reason = _prebuild_decode_ep32_moe_with_reason(layer, activation)
         if decode_op is not None:
             setattr(method, _DECODE_EP32_ATTR, decode_op)
             return True
+        if mode == "decode_ep32" and reason is not None:
+            logger.warning_once(
+                "glm_loop decode_ep32 MoE exchange declined (%s); "
+                "falling back to generic fused_moe_ep",
+                reason,
+            )
     if mode == "paired_ep4" or mode is None:
         ops = prebuild_paired_moe(layer, activation)
         if ops is not None:

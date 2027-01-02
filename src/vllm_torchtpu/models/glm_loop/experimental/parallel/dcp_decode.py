@@ -11,29 +11,21 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""DCP2 / EP-sharded parallelism helpers for GLM-Loop Decode.
+"""DCP2 parallelism helpers for GLM-Loop Decode.
 
 Encapsulates DCP2 query all-gather (routing through ``cp_mla_attention``'s
 Pallas ICI ``pallas_dcp_q_gather_w2``), non-persistent 0-d bool ``_dcp_is_rank0``
 device buffers (guaranteeing byte-identical TP0/TP1 MLIR for peer-replayed
-precompile), out-dtype / all-to-all LSE combine, and EP-sharded vocab sampling
-configuration.
+precompile), and out-dtype / all-to-all LSE combine.
 """
 
 from __future__ import annotations
-
-from typing import TYPE_CHECKING, Any
 
 import torch
 
 import vllm_torchtpu.envs as envs  # experimental-env-read: DCP Q gather toggle
 from vllm_torchtpu.distributed.dcp import get_dcp_group
 from vllm_torchtpu.layers.adapter import cp_mla_attention
-from vllm_torchtpu.layers.adapter.dp_vocab_parallel import configure_glm_loop_top_tokens
-
-if TYPE_CHECKING:
-    from vllm.config import VllmConfig
-    from vllm.model_executor.layers.logits_processor import LogitsProcessor
 
 
 def make_dcp_is_rank0_buffer(device: torch.device) -> torch.Tensor:
@@ -89,18 +81,3 @@ def merge_dcp_decode_outputs(
         is_backbone=is_backbone,
         spans_pcp=spans_pcp,
     )
-
-
-def prebuild_decode_dcp_ops(kv_lora_rank: int) -> None:
-    """Prebuild DCP Q-gather (``pallas_dcp_q_gather_w2``) and A2A merge ops."""
-    cp_mla_attention.prebuild_dcp_mla_ops(kv_lora_rank)
-
-
-def configure_decode_logits_processor(
-    processor: LogitsProcessor | Any | None,
-    vllm_config: VllmConfig,
-    *,
-    draft: bool,
-) -> None:
-    """Configure EP-sharded top-token logits processing for GLM-Loop Decode."""
-    configure_glm_loop_top_tokens(processor, vllm_config, draft=draft)

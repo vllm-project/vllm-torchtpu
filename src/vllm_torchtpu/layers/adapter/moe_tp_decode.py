@@ -201,9 +201,9 @@ def _admit(runner, n_ranks: int) -> _Admitted | str:
     if (
         qm._use_adaptive_fused_moe
         or fused_moe_ep_supported(qm)
-        or getattr(qm, "_moe_exchange_module", None) is not None
+        or qm._moe_exchange_module is not None
     ):
-        return "a fused EP MoE kernel serves this layer"
+        return "a fused EP or MoE exchange kernel serves this layer"
     if envs.FUSED_MOE_DECODE_KERNEL:
         return "FUSED_MOE_DECODE_KERNEL is set; moe_tp_decode stands down"
     # Same test as apply_monolithic's owns_collectives: those paths run their own

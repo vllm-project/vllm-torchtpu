@@ -13,9 +13,10 @@
 # limitations under the License.
 """Dedicated TP2/DCP2 x DP16/EP32 (and PP1) Decode backbone for GLM-Loop.
 
-Zero PP4 branches, zero persistent slot allocators, zero ``jax.lax.cond``, and
-zero ``layer.__dict__`` side-channel mutations: Cycle-0 layers return explicit
-SSA ``EphemeralGkv`` tensors passed directly into their Cycle-1 twins.
+Runs prelude, looped Cycle-0/Cycle-1, and coda decoder layers for PP1 Decode.
+Cycle-0 layers export ephemeral gathered-KV tensors (``EphemeralGkv``) directly
+into a local SSA map consumed by their Cycle-1 twins when the compiled token
+bucket satisfies ``T <= plan.decode_gkv_max_tokens``.
 """
 
 from __future__ import annotations

@@ -253,6 +253,7 @@ def _build_single_export_op(layer: VllmTPUMLAAttention):
     gather_ring = sparse_mla_sc_gather_ring(config)
     tune_glm52 = _use_glm52_sparse_mla(config)
     chunk_override = envs.TPU_SPARSE_MLA_CHUNK_TOKENS  # experimental-env-read: chunk
+    split_q_override = envs.TPU_MLA_SPARSE_SPLIT_Q  # experimental-env-read: split q
     impl = cast(PallasMLAttentionBackendImpl, layer.impl)
     k_scale = None
     if layer.kv_cache_quantized_dtype is not None:
@@ -290,6 +291,7 @@ def _build_single_export_op(layer: VllmTPUMLAAttention):
                 sparsecore_gather_ring=gather_ring,
                 tune_glm52=tune_glm52,
                 chunk_tokens_override=chunk_override,
+                split_q=split_q_override,
             )
         )
         return new_kv, out, *nope_slots, *rope_slots, kv_lens
@@ -369,6 +371,7 @@ def _build_dcp_export_op(
     tune_glm52 = _use_glm52_sparse_mla(config)
     has_topk_cap = bool(envs.TPU_DCP_MLA_TOPK_CAP)  # experimental-env-read: topk cap
     chunk_override = envs.TPU_SPARSE_MLA_CHUNK_TOKENS  # experimental-env-read: chunk
+    split_q_override = envs.TPU_MLA_SPARSE_SPLIT_Q  # experimental-env-read: split q
     k_scale = None
     if layer.kv_cache_quantized_dtype is not None:
         _, k_scale, _ = impl._get_kv_scales(layer)
@@ -407,6 +410,7 @@ def _build_dcp_export_op(
             tune_glm52=tune_glm52,
             has_topk_cap=has_topk_cap,
             chunk_tokens_override=chunk_override,
+            split_q=split_q_override,
         )
 
     layer_id = layer.layer_name.replace(".", "_")
@@ -677,6 +681,7 @@ def _build_gathered_prefix_lse_op(
     tune_glm52 = _use_glm52_sparse_mla(config)
     has_topk_cap = bool(envs.TPU_DCP_MLA_TOPK_CAP)  # experimental-env-read: topk cap
     chunk_override = envs.TPU_SPARSE_MLA_CHUNK_TOKENS  # experimental-env-read: chunk
+    split_q_override = envs.TPU_MLA_SPARSE_SPLIT_Q  # experimental-env-read: split q
     impl = cast(PallasMLAttentionBackendImpl, layer.impl)
     source_layer = layer.source_mla
     k_scale = None
@@ -714,6 +719,7 @@ def _build_gathered_prefix_lse_op(
                 tune_glm52=tune_glm52,
                 has_topk_cap=has_topk_cap,
                 chunk_tokens_override=chunk_override,
+                split_q=split_q_override,
             )
 
         op = pcp_streaming_jax_op(
@@ -770,6 +776,7 @@ def _build_gathered_prefix_lse_op(
             tune_glm52=tune_glm52,
             preserve_q=True,
             chunk_tokens_override=chunk_override,
+            split_q=split_q_override,
         )
 
     op = pallas.jax_op(
@@ -1075,7 +1082,20 @@ def _build_window_lse_op(
     k_scale = None
     if layer.kv_cache_quantized_dtype is not None:
         _, k_scale, _ = impl._get_kv_scales(layer)
-    use_compact = bool(dcp_size == 1 and window_size == 128 and gather_ring)
+    parallel = getattr(config, "parallel_config", None)
+    model = getattr(config, "model_config", None)
+    text = getattr(model, "hf_text_config", None)
+    use_compact = bool(
+        dcp_size == 1
+        and getattr(parallel, "decode_context_parallel_size", 1) == 1
+        and getattr(parallel, "prefill_context_parallel_size", 1) == 1
+        and getattr(text, "model_type", None) in ("glm_loop", "glm_loop_text")
+        and getattr(text, "loop_cycles", None) == 2
+        and window_size == 128
+        and gather_ring
+        and envs.TPU_MLA_SPARSE_SPLIT_Q is not False  # experimental-env-read: compact
+        and envs.TPU_SPARSE_MLA_CHUNK_TOKENS is None  # experimental-env-read: compact
+    )
     layer_id = layer.layer_name.replace(".", "_")
 
     def core_u(

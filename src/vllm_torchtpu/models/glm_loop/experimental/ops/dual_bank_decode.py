@@ -38,13 +38,30 @@ from vllm_torchtpu.kernels.mla.sparse.kernel import (
 )
 from vllm_torchtpu.layers.core.attention_interface import (
     _matches_glm52_mla_bucket,
-    _resolve_sparse_mla_split_q,
     _sparse_mla_gather_kwargs,
     sparse_mla_cache_partition_spec,
-    sparse_mla_chunk_kwargs,
     sparse_mla_write_unified_kv_shard,
 )
 from vllm_torchtpu.models.glm_loop.experimental.ops.gkv_slots import GATHERED_KV_SLOTS
+
+
+def _chunk_kwargs_from_override(chunk_tokens_override: int | None) -> dict[str, int]:
+    """Build sparse MLA chunk-size kwargs strictly from the caller override."""
+    if chunk_tokens_override is None:
+        return {}
+    chunk = int(chunk_tokens_override)
+    batch = sparse_mla_kernel.DEFAULT_ATTENTION_KERNEL_BATCH_SIZE
+    if chunk % batch:
+        raise ValueError(
+            f"chunk_tokens_override={chunk} must be a multiple of the "
+            f"sparse MLA attention kernel batch size ({batch})."
+        )
+    return {"gather_and_attention_chunk_size": chunk}
+
+
+def _resolve_split_q(ql_nope: jax.Array, q_pe: jax.Array, split_q: bool | None) -> bool:
+    """Resolve split-Q strictly from caller flag and tensor alignment."""
+    return bool(split_q) and sparse_mla_kernel.supports_split_q(ql_nope, q_pe)
 
 
 def pack_gathered_kv_slots(
@@ -165,6 +182,7 @@ def sparse_mla_export_gathered_unified(
     sparsecore_gather_ring: bool = True,
     tune_glm52: bool = False,
     chunk_tokens_override: int | None = None,
+    split_q: bool | None = None,
 ) -> tuple[
     jax.Array,
     jax.Array,
@@ -205,10 +223,10 @@ def sparse_mla_export_gathered_unified(
     dequant_scale = float(k_scale) if k_scale is not None else 1.0
     cache_layout = sparse_mla_kernel.SPARSECORE_UNIFIED_CACHE_LAYOUT
     chunk_kwargs: dict[str, Any] = {
-        **sparse_mla_chunk_kwargs(),
+        **_chunk_kwargs_from_override(chunk_tokens_override),
         **_sparse_mla_gather_kwargs(sparsecore_gather_ring),
     }
-    split_q = _resolve_sparse_mla_split_q(ql_nope, q_pe)
+    use_split_q = _resolve_split_q(ql_nope, q_pe, split_q)
     if (
         tune_glm52
         and sparsecore_gather_ring
@@ -220,7 +238,7 @@ def sparse_mla_export_gathered_unified(
         )
         if blocks:
             chunk_kwargs.update(blocks)
-            split_q = True
+            use_split_q = True
     effective_sm_scale = sm_scale or 1.0
 
     def _local(q_n, q_r, k_c, k_r, c, topk_idx, s_len, b_tab, q_loc, r_dist):
@@ -228,7 +246,7 @@ def sparse_mla_export_gathered_unified(
             c, k_c, k_r, s_len, b_tab, q_loc, spec=spec
         )
         raw_kv_lens = jnp.sum(topk_idx >= 0, axis=-1).astype(jnp.int32)
-        if split_q:
+        if use_split_q:
             q, split_kwargs = q_n, {"q_pe": q_r}
         else:
             q, split_kwargs = jnp.concatenate([q_n, q_r], axis=-1), {}
@@ -309,6 +327,7 @@ def sparse_mla_dcp_export_gathered_unified(
     tune_glm52: bool = False,
     has_topk_cap: bool = False,
     chunk_tokens_override: int | None = None,
+    split_q: bool | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     """Cycle-0 DCP>1 unified sparse MLA exporting rank-local gathered KV."""
     assert spec.cache_type is KVCacheType.UNIFIED
@@ -353,9 +372,9 @@ def sparse_mla_dcp_export_gathered_unified(
     )
     dequant_scale = float(k_scale) if k_scale is not None else 1.0
     cache_layout = sparse_mla_kernel.SPARSECORE_UNIFIED_CACHE_LAYOUT
-    split_q = _resolve_sparse_mla_split_q(ql_nope, q_pe)
+    use_split_q = _resolve_split_q(ql_nope, q_pe, split_q)
     gather_kwargs = _sparse_mla_gather_kwargs(sparsecore_gather_ring)
-    default_chunk_kwargs = sparse_mla_chunk_kwargs()
+    default_chunk_kwargs = _chunk_kwargs_from_override(chunk_tokens_override)
     effective_sm_scale = sm_scale or 1.0
 
     def _local(
@@ -394,7 +413,7 @@ def sparse_mla_dcp_export_gathered_unified(
             and interleave_size == 4
             and _matches_glm52_mla_bucket(q_n, q_r, topk_idx, tokens=48)
         )
-        if split_q or tune_decode:
+        if use_split_q or tune_decode:
             q, split_kwargs = q_n, {"q_pe": q_r, "lse_lane_dense": True}
         else:
             q, split_kwargs = jnp.concatenate([q_n, q_r], axis=-1), {}
@@ -483,6 +502,7 @@ def sparse_mla_from_gathered_kv(
     tune_glm52: bool = False,
     preserve_q: bool = False,
     chunk_tokens_override: int | None = None,
+    split_q: bool | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Cycle-1 DCP=1 Bank A sparse MLA consuming Cycle-0's ephemeral gathered KV."""
     lkv_dim, rope_dim = ql_nope.shape[-1], q_pe.shape[-1]
@@ -527,10 +547,10 @@ def sparse_mla_from_gathered_kv(
     dequant_scale = float(k_scale) if k_scale is not None else 1.0
     cache_layout = sparse_mla_kernel.SPARSECORE_UNIFIED_CACHE_LAYOUT
     chunk_kwargs: dict[str, Any] = {
-        **sparse_mla_chunk_kwargs(),
+        **_chunk_kwargs_from_override(chunk_tokens_override),
         **_sparse_mla_gather_kwargs(sparsecore_gather_ring),
     }
-    split_q = _resolve_sparse_mla_split_q(ql_nope, q_pe)
+    use_split_q = _resolve_split_q(ql_nope, q_pe, split_q)
     if (
         tune_glm52
         and sparsecore_gather_ring
@@ -542,7 +562,7 @@ def sparse_mla_from_gathered_kv(
         )
         if blocks:
             chunk_kwargs.update(blocks)
-            split_q = True
+            use_split_q = True
     chunk_size = int(
         chunk_kwargs.get(
             "gather_and_attention_chunk_size",
@@ -554,7 +574,7 @@ def sparse_mla_from_gathered_kv(
     def _local(q_n, q_r, kv_lens_raw, q_loc, r_dist, *g_bufs):
         owns = kv_lens_raw > 0
         safe_kv_lens = jnp.where(owns, kv_lens_raw, jnp.int32(1))
-        if split_q:
+        if use_split_q:
             q, split_kwargs = q_n, {"q_pe": q_r, "lse_lane_dense": True}
         else:
             q, split_kwargs = jnp.concatenate([q_n, q_r], axis=-1), {}
@@ -620,6 +640,7 @@ def sparse_mla_dcp_from_gathered_kv(
     tune_glm52: bool = False,
     has_topk_cap: bool = False,
     chunk_tokens_override: int | None = None,
+    split_q: bool | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """DCP Cycle-1 Bank A sparse MLA consuming Cycle-0's ephemeral gathered KV."""
     if dcp_size <= 1:
@@ -653,9 +674,9 @@ def sparse_mla_dcp_from_gathered_kv(
     )
     dequant_scale = float(k_scale) if k_scale is not None else 1.0
     cache_layout = sparse_mla_kernel.SPARSECORE_UNIFIED_CACHE_LAYOUT
-    split_q = _resolve_sparse_mla_split_q(ql_nope, q_pe)
+    use_split_q = _resolve_split_q(ql_nope, q_pe, split_q)
     gather_kwargs = _sparse_mla_gather_kwargs(sparsecore_gather_ring)
-    default_chunk_kwargs = sparse_mla_chunk_kwargs()
+    default_chunk_kwargs = _chunk_kwargs_from_override(chunk_tokens_override)
     effective_sm_scale = sm_scale or 1.0
 
     def _local(q_n, q_r, g_nope, g_rope, kv_lens_raw, q_loc, r_dist):
@@ -674,7 +695,7 @@ def sparse_mla_dcp_from_gathered_kv(
             and q_n.dtype == q_r.dtype == jnp.bfloat16
             and sparse_mla_kernel.supports_split_q(q_n, q_r)
         )
-        if split_q or tune_decode:
+        if use_split_q or tune_decode:
             q, split_kwargs = q_n, {"q_pe": q_r, "lse_lane_dense": True}
         else:
             q, split_kwargs = jnp.concatenate([q_n, q_r], axis=-1), {}
