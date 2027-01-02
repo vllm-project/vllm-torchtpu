@@ -4725,6 +4725,9 @@ class TPURaidenConnectorWorker:
         drain_timeout_s = float(dist_utils.get_p2p_wait_pull_timeout())
         for req_id, outcome in pending_outcomes.items():
             registration = self._stage3_registered_sends.get(req_id)
+            if registration is not None and registration.finish_pending:
+                self._stage3_send_outcomes[req_id] = outcome
+                continue
             if registration is not None and outcome in ("cancelled", "failed"):
                 settled = (
                     self._cancel_stage3_transfer(
