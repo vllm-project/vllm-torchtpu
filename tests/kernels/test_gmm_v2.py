@@ -61,6 +61,48 @@ def _assert_allclose(actual, expected, atol=1e-5, rtol=1e-5) -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "size_m, size_n, tile_m",
+    [
+        # GDN in_proj_qkvz with in_proj_ba appended (n=1408, k=8192): grown to
+        # tile_m=512, these tiles exceed the 0.9 VMEM limit at compile time.
+        (512, 1408, 384),
+        (2048, 1408, 384),
+        # in_proj_qkvz alone keeps its grown tile.
+        (2048, 1280, 512),
+    ],
+)
+def test_calculate_tiling_grows_tile_m_with_vmem_headroom(
+    monkeypatch, size_m, size_n, tile_m
+):
+    """The FP8 block-scale tile estimate leaves headroom for VMEM it does not
+    model before growing tile_m by another bucket (tpu7x: 64 MiB VMEM)."""
+    import vllm_torchtpu.kernels.megablox.gmm_v2 as gmm_v2_mod
+
+    info = SimpleNamespace(mxu_column_size=256, num_lanes=128)
+    monkeypatch.setattr(gmm_v2_mod.pltpu, "get_tpu_info", lambda: info)
+    dims = Dimensions(
+        size_m=size_m,
+        size_k=8192,
+        size_n=size_n,
+        size_group=1,
+        size_lhs_group=1,
+        size_lhs_sublane=16,
+    )
+    lhs = InputConfigs(
+        quant_dtype=jnp.float8_e4m3fn, quant_block_size=512, dtype=jnp.bfloat16
+    )
+    rhs = InputConfigs(
+        quant_dtype=jnp.float8_e4m3fn,
+        quant_block_size=512,
+        dtype=jnp.float8_e4m3fn,
+        has_scale=True,
+    )
+    tiles = calculate_tiling(dims, lhs, rhs, int(64 * 1024 * 1024 * 0.9))
+    assert (tiles.tile_m, tiles.tile_k, tiles.tile_n) == (tile_m, 8192, size_n)
+    assert tiles.bucket_base == 128
+
+
 @pytest.mark.parametrize("linear_beta", [None, 25.0])
 def test_situ_and_mul(linear_beta):
     gate = jnp.asarray([-3.0, 0.5, 7.0])

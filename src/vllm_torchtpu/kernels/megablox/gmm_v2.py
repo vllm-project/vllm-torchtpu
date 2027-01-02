@@ -994,6 +994,13 @@ def kernel_main(
         zero_out_end(out_ref, cast(jax.Array, semaphore_ref), zero_size, dims=cfgs.dims)
 
 
+# VMEM the tile estimate leaves free when tile_m grows past one bucket: it
+# does not count the zero-initialization buffer or the compiler's own scratch.
+# Without it, [k=8192, n=1408] FP8 block-scale tiles grown to tile_m=512
+# exceed the 0.9 VMEM limit at compile time by 1.0-1.4 MiB (m=512, m=2048).
+_TILE_M_GROWTH_HEADROOM_BYTES = 2 * 1024 * 1024
+
+
 def calculate_tiling(
     dims: Dimensions,
     lhs_cfgs: InputConfigs,
@@ -1145,7 +1152,10 @@ def calculate_tiling(
         new_tile_m = tile_m + bucket_base
         if new_tile_m > dims.size_m:
             break
-        if _gmm_vmem_estimate(new_tile_m, tile_n, tile_k) > vmem_limit_bytes:
+        if (
+            _gmm_vmem_estimate(new_tile_m, tile_n, tile_k)
+            > vmem_limit_bytes - _TILE_M_GROWTH_HEADROOM_BYTES
+        ):
             break
         tile_m = new_tile_m
 
