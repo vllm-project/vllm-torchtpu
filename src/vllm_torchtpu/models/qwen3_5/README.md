@@ -237,6 +237,78 @@ The Raiden layout fingerprint of disaggregated serving records
 so a prefill peer must leave `tpu_rope_in_graph` off as well, or admission
 refuses the pair.
 
+### Decode baseline
+
+Measured on this branch (`src/` at 35fa2fb85) with libtpu 0.0.56.dev20261229.
+
+| Checkpoint | Chips, layout | Requests | Step (ms) | tok/s/chip, 1 token/step | TPOT (ms) | tok/s/chip | cdk job |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| NVFP4, dummy weights | 16, DP8xTP4 | 208 | 56.82 | 228.79 | | | `j-9428bb4d-2c61-42d3-bcab` |
+| NVFP4, dummy weights | 32, DP16xTP4 | 416 | 54.54 | 238.35 | | | `j-178b083a-3af1-431e-8d3c` |
+| FP8, dummy weights | 32, DP16xTP4 | 416 | 57.13 | 227.55 | | | `j-178b083a-3af1-431e-8d3c` |
+| FP8, real weights | 32, DP16xTP4 | 416 | 61.93 | 209.91 | 18.91 | 687.37 | `j-178b083a-3af1-431e-8d3c` |
+
+- Setup: TP4 engines, 26 requests per engine, MTP with 3 draft tokens,
+  sampling at temperature 0.7, top-p 0.8, top-k 20.
+- Dummy weights: 131,072-token contexts, 1,024 output tokens; drafts are not
+  accepted, so only the step applies.
+- Real weights (Qwen3.8-2.4T-A95B-FP8): 129,025-token MMLU prompts with a
+  cached prefix, 4,096 output tokens, the EP64 expert placement in
+  `docs/native-vllm-decode-20261030/placements/`; 3.27 tokens per step, mean
+  of two runs.
+- Step: time between a request's successive outputs. tok/s/chip, 1
+  token/step: requests / step / chips. TPOT: step / tokens per step.
+
+To reproduce (the harness without cdk: `docs/native-vllm-decode-20261030/README.md`):
+
+```text
+docs/native-vllm-decode-20261030/cdk-recipes/make_mapdir.sh HEAD <dir>
+(<cdk-recipes>: a cloud-devkit-recipes checkout from 2026-12-17 or later; copy docs/native-vllm-decode-20261030/cdk-recipes/q38-decode* into <cdk-recipes>/recipes/experimental/torchtpu-vllm/q38-decode/ and append docs/native-vllm-decode-20261030/cdk-recipes/recipes-entries.yml to its recipes.yml)
+cd <cdk-recipes>; CDK_ROOT_DIR=$PWD cdk job create --cluster cdk-tpu-exos --pending-timeout-seconds 3600 --map-dir <dir>:server:/root/inputs q38-decode-nvfp4
+cd <cdk-recipes>; CDK_ROOT_DIR=$PWD cdk job create --cluster cdk-tpu-exos --pending-timeout-seconds 3600 --map-dir <dir>:server:/root/inputs q38-decode-nvfp4 CHIPS=32
+cd <cdk-recipes>; CDK_ROOT_DIR=$PWD cdk job create --cluster cdk-tpu-exos --pending-timeout-seconds 3600 --map-dir <dir>:server:/root/inputs q38-decode-fp8
+```
+
+`q38-decode-nvfp4` runs the 16-chip NVFP4 row (`CHIPS=32`: the 32-chip row);
+`q38-decode-fp8` runs both FP8 rows. Or rerun a row's job as it ran: `cdk job
+retry <cdk job>`.
+
+### Prefill baseline
+
+Measured on this branch (`src/` at 430ba8770) with torch_tpu
+0.3.0.dev20261231200816 and libtpu 0.0.56.dev20261231, dummy weights.
+
+| Checkpoint | Chips, layout | Workload | tok/s/chip @ mean TTFT, frontier | cdk job |
+| --- | --- | --- | --- | --- |
+| NVFP4 | 16, PP4xPCP8 | W1 | 6,876 @ 0.90 s to 7,342 @ 2.24 s | `j-32dc54e8-c071-4aff-9548` |
+| NVFP4 | 16, PP4xPCP8 | W2 | 3,197 @ 0.80 s to 3,504 @ 2.94 s | `j-32dc54e8-c071-4aff-9548` |
+| FP8 | 32, PP8xPCP8 | W1 | 6,675 @ 0.77 s to 7,070 @ 1.75 s | `j-7b8dcfb8-2865-43bf-863e` |
+| FP8 | 32, PP8xPCP8 | W2 | 3,166 @ 0.81 s to 3,455 @ 3.57 s | `j-7b8dcfb8-2865-43bf-863e` |
+
+- Prefill only, one output token, closed loop at concurrency c. W1: unique
+  8,192-token prompts. W2: a cached 122,880-token prefix plus 8,192 new tokens.
+- tok/s/chip: new (uncached) prompt tokens per second per chip over the steady
+  window; TTFT: the mean over the same window. A row runs from its best point
+  under 1 s of TTFT to its last point that adds more than 1% throughput.
+- Every point runs `TPU_PP_STEP_FLOOR=1`, `TPU_PP_LAST_STAGE_ASYNC_OUTPUT=1`,
+  `TPU_GDN_VECTOR_METADATA=1`, `TPU_GDN_NORM_QUANT_FUSED=kernel`,
+  `TPU_GDN_PCP_PROJECTION_TOKENS=256`, `TPU_PCP_ATTN_CAUSAL_FAST_BLOCKS=1`,
+  `TPU_PCP_ATTN_CAUSAL_KV_GROUPS=2`, `TPU_PCP_ATTN_DENSE_STATE=1` and
+  `TPU_GDN_PCP_PROJECTION_WEIGHT_SLOTS=3`, with the `additional_config` key
+  `tpu_pcp_attn_kv_pages: 4`; FP8 adds `MOE_FUSED_EP_V2_FP8_STREAM=4` and
+  `VLLM_MOE_ROUTING_SIMULATION_STRATEGY=uniform_random`.
+
+To reproduce (every cell and the local checks: `docs/qwen38-prefill-baseline/README.md`):
+
+```text
+docs/qwen38-prefill-baseline/make_mapdir.sh <dir>
+(copy docs/qwen38-prefill-baseline/cdk-recipes/recipes/experimental/torchtpu-vllm/q38pb into <cdk-recipes>/recipes/experimental/torchtpu-vllm/ and append docs/qwen38-prefill-baseline/cdk-recipes/recipes.yml to its recipes.yml, with owner set to your cdk user)
+cd <cdk-recipes>; CDK_ROOT_DIR=$PWD cdk job create --cluster cdk-tpu-exos --pending-timeout-seconds 21600 --map-dir <dir>:server:/root/inputs q38-prefill-nvfp4
+cd <cdk-recipes>; CDK_ROOT_DIR=$PWD cdk job create --cluster cdk-tpu-exos --pending-timeout-seconds 21600 --map-dir <dir>:server:/root/inputs q38-prefill-fp8
+```
+
+Or rerun a row's job as it ran: `cdk job retry <cdk job>`.
+
 ## Production Configs
 
 | Config | Layout | Current entry |
