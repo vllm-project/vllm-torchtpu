@@ -15,10 +15,9 @@
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass, replace
 from math import ceil, gcd, log2
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 from ..core import errors
 from .constants import (
@@ -42,7 +41,6 @@ from .constants import (
     STRUCTURAL_LAYER_TAGS,
     SUBLAYER_BOUNDARIES_PER_LAYER,
     SUPPORTED_ONCHIP_FAMILIES,
-    VALID_DMA_BUFFERS,
     WORD_ALIGN_BYTES,
 )
 from .models import has_dsa_profile
@@ -53,14 +51,128 @@ from .specs import (
     SupportStatus,
     WorkloadSpec,
     default_double_buffer_ring_plan,
+    effective_dcp,
+    effective_pcp,
+    effective_tp,
     format_parallel_layout_label,
 )
 
 if TYPE_CHECKING:
-    from ..advisor.models import ModelProfile
     from ..core.exec_spec import Tiles
     from .chips import ChipSpec
-    from .roofline import _ScopeContext
+    from .models import ModelProfile
+
+
+class VmemScopeInputs(Protocol):
+    """Structural interface decoupling `vmem` from concrete `roofline.ScopeContext`."""
+
+    @property
+    def eff_tp(self) -> int:
+        """Effective TP."""
+
+    @property
+    def ep_dp(self) -> int:
+        """EP DP group size."""
+
+    @property
+    def max_ici_cores(self) -> int:
+        """Max ICI cores."""
+
+    @property
+    def per_token_fused_bytes_grouped(self) -> int:
+        """Grouped VMEM bytes/tok."""
+
+    @property
+    def per_token_fused_bytes_masked(self) -> int:
+        """Masked VMEM bytes/tok."""
+
+    @property
+    def per_token_fused_bytes(self) -> int:
+        """Active VMEM bytes/tok."""
+
+    @property
+    def active_tokens(self) -> int:
+        """Active tokens."""
+
+    @property
+    def vmem_budget(self) -> int:
+        """VMEM budget bytes."""
+
+    @property
+    def local_moe_layers(self) -> int:
+        """Local MoE layers."""
+
+    @property
+    def local_attn_layers(self) -> int:
+        """Local attn layers."""
+
+    @property
+    def local_linear_layers(self) -> int:
+        """Local linear layers."""
+
+    @property
+    def single_layer_dense_staging_bytes(self) -> int:
+        """Dense staging bytes."""
+
+    @property
+    def single_layer_expert_staging_bytes(self) -> int:
+        """Expert staging bytes."""
+
+    @property
+    def num_layer_groups(self) -> int:
+        """Layer group count."""
+
+    @property
+    def num_segments(self) -> int:
+        """Segment count."""
+
+    @property
+    def gqa_scratch(self) -> int:
+        """Attn scratch bytes."""
+
+    @property
+    def gdn_scratch(self) -> int:
+        """Linear scratch bytes."""
+
+    @property
+    def ffn_scratch(self) -> int:
+        """FFN scratch bytes."""
+
+    @property
+    def layers_local(self) -> int:
+        """Local layer count."""
+
+    @property
+    def token_residual_bytes(self) -> float:
+        """Residual bytes."""
+
+    @property
+    def single_call_rows(self) -> int:
+        """Max rows per call."""
+
+    @property
+    def plan_error(self) -> str:
+        """Planner error."""
+
+    @property
+    def no_whole_step(self) -> bool:
+        """No whole-step flag."""
+
+
+@dataclass(frozen=True, slots=True)
+class _ValidationIssue:
+    """Single structured validation issue carrying code, message, and severity."""
+
+    code: str
+    message: str
+    hard: bool = True
+
+
+def _invalid_issue(code: str, *, hard: bool = True) -> _ValidationIssue:
+    """Build a uniform `_ValidationIssue` for parallelism, layer, or dtype errors."""
+    return _ValidationIssue(
+        code, f"Invalid parallelism, layers, or dtype ({code})", hard=hard
+    )
 
 
 @dataclass(frozen=True)
@@ -84,7 +196,7 @@ class _AdaptiveRingChoice:
 
 
 @dataclass(frozen=True)
-class _ScopeVmemBudget:
+class ScopeVmemBudget:
     """Per-scope static VMEM bytes, activation traffic, op count, and row tiling."""
 
     static_vmem_bytes: int
@@ -108,40 +220,6 @@ class CoreLegalityContext:
     eff_tp: int
     ep_dp: int
     plan_error: str = ""
-
-
-def effective_tp(workload: WorkloadSpec) -> int:
-    """Return effective TP, promoting active DCP when `tp == 1` and active PCP is 1."""
-    if workload.tp == 1 and effective_pcp(workload) == 1:
-        return effective_dcp(workload)
-    return max(1, workload.tp)
-
-
-def effective_pcp(workload: WorkloadSpec) -> int:
-    """Return active PCP ranks (`workload.pcp` in prefill/mixed, else 1)."""
-    return max(1, workload.pcp) if workload.phase in ("prefill", "mixed") else 1
-
-
-def effective_dcp(workload: WorkloadSpec) -> int:
-    """Return active DCP ranks (`1` in prefill, else `workload.dcp`)."""
-    return 1 if workload.phase == "prefill" else max(1, workload.dcp)
-
-
-def default_ep_degree(
-    profile: ModelProfile,
-    tp_degree: int,
-    dp_degree: int,
-    pcp_degree: int,
-) -> int:
-    """Return default expert-parallel degree from mesh ranks and model experts."""
-    return (
-        gcd(
-            max(1, tp_degree) * max(1, dp_degree) * max(1, pcp_degree),
-            profile.num_experts,
-        )
-        if profile.num_experts > 0
-        else 1
-    )
 
 
 def format_effective_layout_label(workload: WorkloadSpec) -> str:
@@ -197,7 +275,6 @@ class EffectiveMesh:
     eff_dcp: int
     eff_kv_split: int
     ep: int
-    ep_tp: int
     ep_dp: int
     max_ici_cores: int
 
@@ -221,22 +298,20 @@ def resolve_effective_mesh(
         effective_dcp(workload),
     )
     ep = max(1, workload.ep)
-    ep_tp = gcd(ep, eff_tp)
     return EffectiveMesh(
         eff_tp=eff_tp,
         eff_pcp=eff_pcp,
         eff_dcp=eff_dcp,
         eff_kv_split=max(1, workload.kv_split, eff_dcp),
         ep=ep,
-        ep_tp=ep_tp,
-        ep_dp=ep // ep_tp,
+        ep_dp=ep // gcd(ep, eff_tp),
         max_ici_cores=max_ici_slice_cores(chip_spec),
     )
 
 
 def scope_per_token_vmem_bytes(
     scope: FusionScope,
-    scope_context: _ScopeContext,
+    scope_context: VmemScopeInputs,
     workload: WorkloadSpec,
 ) -> int:
     """Return scope-legal per-token scratchpad bytes matching active MoE dispatch."""
@@ -247,15 +322,16 @@ def scope_per_token_vmem_bytes(
         scope_context.ep_dp,
         scope_context.max_ici_cores,
     )
-    if active_mode in GROUPED_MOE_MODES:
-        return (
-            scope_context.per_token_fused_bytes_grouped
-            or scope_context.per_token_fused_bytes
-        )
     return (
-        scope_context.per_token_fused_bytes_masked
-        or scope_context.per_token_fused_bytes
+        scope_context.per_token_fused_bytes_grouped
+        if active_mode in GROUPED_MOE_MODES
+        else scope_context.per_token_fused_bytes_masked
     )
+
+
+def effective_residual_streams(profile: ModelProfile) -> int:
+    """Return active residual stream count from `profile`."""
+    return max(1, profile.residual_streams)
 
 
 def fit_vmem_budget_bytes(
@@ -266,18 +342,7 @@ def fit_vmem_budget_bytes(
     vmem_budget_mib: float | None = None,
     apply_ring_reserve: bool = True,
 ) -> int:
-    """Compute effective per-core VMEM budget in bytes after core headroom.
-
-    Args:
-        tiles: Optional core `Tiles` definition providing `vmem_mib`.
-        ring_plan: Optional `RingPlan` carrying `compiler_spill_reserve_bytes`.
-        chip_spec: Optional chip hardware specification.
-        vmem_budget_mib: Explicit MiB override taking precedence over chip defaults.
-        apply_ring_reserve: Whether to subtract `compiler_spill_reserve_bytes`.
-
-    Returns:
-        Usable VMEM byte budget available to ring buffers and token scratch.
-    """
+    """Compute effective per-core VMEM budget in bytes after core headroom."""
     selected_ring = ring_plan or default_double_buffer_ring_plan()
     if vmem_budget_mib is not None:
         fit_base = int(vmem_budget_mib * (1 << 20))
@@ -286,19 +351,17 @@ def fit_vmem_budget_bytes(
             if tiles.vmem_mib <= 0:
                 return 0
             limit_bytes = tiles.vmem_mib << 20
+            headroom_bytes = CORE_LIMITS.fit_vmem_headroom_mib << 20
         elif chip_spec is not None:
-            limit_bytes = chip_spec.vmem_usable_bytes
-        else:
-            limit_bytes = DEFAULT_USABLE_VMEM_MIB << 20
-        headroom_bytes = (
-            CORE_LIMITS.fit_vmem_headroom_mib << 20
-            if tiles is not None
-            else (
-                chip_spec.vmem_fit_headroom_bytes
-                if chip_spec is not None
-                else CORE_LIMITS.fit_vmem_headroom_mib << 20
+            limit_bytes, headroom_bytes = (
+                chip_spec.vmem_usable_bytes,
+                chip_spec.vmem_fit_headroom_bytes,
             )
-        )
+        else:
+            limit_bytes, headroom_bytes = (
+                DEFAULT_USABLE_VMEM_MIB << 20,
+                CORE_LIMITS.fit_vmem_headroom_mib << 20,
+            )
         fit_base = max(0, limit_bytes - headroom_bytes)
     reserve = selected_ring.compiler_spill_reserve_bytes if apply_ring_reserve else 0
     vmem_raw = max(0, fit_base - reserve)
@@ -313,34 +376,21 @@ def compute_all_reduce_transfer_cost(
     chip_spec: ChipSpec,
     collective_latency_s: float | None = None,
 ) -> _AllReduceTransferCost:
-    """Compute transfer time, latency, hop count, and volume for All-Reduce.
-
-    Models single-slice optical ICI ring/torus reduce-scatter + all-gather
-    across `effective_tp_ranks` ranks (`effective_tp_ranks > 1`). Each step
-    moves one link's share over `ici_link_bw_bytes_per_s`.
-
-    Returns:
-        `_AllReduceTransferCost` with transfer duration, latency, hops, and bytes.
-    """
+    """Compute transfer time, latency, hop count, and volume for All-Reduce."""
     if effective_tp_ranks <= 1 or message_bytes <= 0.0:
         return _AllReduceTransferCost(0.0, 0.0, 0, 0.0)
-
-    nominal_volume_bytes = (
-        2.0 * (effective_tp_ranks - 1) / effective_tp_ranks * message_bytes
-    )
-    hop_count = round(log2(effective_tp_ranks))
+    nominal = 2.0 * (effective_tp_ranks - 1) / effective_tp_ranks * message_bytes
+    hops = round(log2(effective_tp_ranks))
     coll_lat = (
         chip_spec.collective_latency_s
         if collective_latency_s is None
         else collective_latency_s
     )
-    transfer_time_s = nominal_volume_bytes / chip_spec.ici_link_bw_bytes_per_s
-    base_latency_s = hop_count * coll_lat
     return _AllReduceTransferCost(
-        transfer_time_s=transfer_time_s,
-        base_latency_s=base_latency_s,
-        hop_count=hop_count,
-        nominal_volume_bytes=nominal_volume_bytes,
+        transfer_time_s=nominal / chip_spec.ici_link_bw_bytes_per_s,
+        base_latency_s=hops * coll_lat,
+        hop_count=hops,
+        nominal_volume_bytes=nominal,
     )
 
 
@@ -377,7 +427,7 @@ def _attention_vmem_bytes(
             2 * local_attn_heads + 2 * local_kv_heads
         ) * profile.head_dim + (4 * local_attn_heads * profile.head_dim)
     if has_dsa:
-        query_gather_dim = dsa_query_gather_dim(profile)
+        q_dim = dsa_query_gather_dim(profile)
         attn_bytes += (
             BF16_BYTES
             * (
@@ -386,11 +436,7 @@ def _attention_vmem_bytes(
                 + profile.index_n_heads
             )
             + (0 if shared_spine else indexer_indices_bytes)
-            + (
-                BF16_BYTES * (dcp - 1) * local_attn_heads * query_gather_dim
-                if dcp > 1
-                else 0
-            )
+            + (BF16_BYTES * (dcp - 1) * local_attn_heads * q_dim if dcp > 1 else 0)
         )
     return attn_bytes, shared_spine
 
@@ -421,6 +467,7 @@ def _moe_or_dense_vmem_bytes(
     router_bytes = 4 * profile.num_experts + 8 * profile.top_k
     active_moe_mode = moe_mode_override or workload.moe_mode
     if active_moe_mode in GROUPED_MOE_MODES:
+        # Only ep > 1 stages experts through EP All-to-All buffers; ep == 1 uses 1 slot.
         eff_top_k = min(profile.top_k, DOUBLE_BUFFER_SLOTS * ep) if ep > 1 else 1
         tile_bytes = (
             8 * expert_hidden
@@ -446,24 +493,20 @@ def compute_per_token_vmem_bytes(
         Mapping of VMEM lifetime component byte counts per active token.
     """
     mesh = resolve_effective_mesh(workload)
-    tp_ranks = mesh.eff_tp
-    ep = mesh.ep
-    dcp = mesh.eff_dcp
-    kv_split = mesh.eff_kv_split
+    tp_ranks, ep, dcp, kv_split = mesh.eff_tp, mesh.ep, mesh.eff_dcp, mesh.eff_kv_split
     attn_bytes, shared_spine = _attention_vmem_bytes(profile, tp_ranks, dcp, kv_split)
-    streams = max(1, profile.residual_streams)
+    streams = effective_residual_streams(profile)
     residual_bytes = (
         (4 * streams + 2) * profile.hidden_size
         + (6 * profile.hidden_size if tp_ranks > 1 else 0)
         + shared_spine
     )
     if profile.num_linear_layers > 0 and profile.linear_value_heads > 0:
-        local_key_heads = max(1, ceil(profile.linear_key_heads / tp_ranks))
-        local_val_heads = max(1, ceil(profile.linear_value_heads / tp_ranks))
+        lkh = max(1, ceil(profile.linear_key_heads / tp_ranks))
+        lvh = max(1, ceil(profile.linear_value_heads / tp_ranks))
         linear_bytes = 2 * (
-            2 * local_key_heads * profile.linear_key_dim
-            + 2 * local_val_heads * profile.linear_value_dim
-        ) + 4 * (local_val_heads * profile.linear_value_dim)
+            2 * lkh * profile.linear_key_dim + 2 * lvh * profile.linear_value_dim
+        ) + 4 * (lvh * profile.linear_value_dim)
     else:
         linear_bytes = 0
     moe_bytes = _moe_or_dense_vmem_bytes(
@@ -474,13 +517,12 @@ def compute_per_token_vmem_bytes(
         if workload.vmem_alias
         else (attn_bytes + linear_bytes + moe_bytes)
     )
-    total_bytes = residual_bytes + per_op_bytes
     return {
         "residual_buffer_bytes": residual_bytes,
         "attn_scratch_bytes": attn_bytes,
         "linear_attn_scratch_bytes": linear_bytes,
         "moe_scratch_bytes": moe_bytes,
-        "total_per_token_bytes": total_bytes,
+        "total_per_token_bytes": residual_bytes + per_op_bytes,
     }
 
 
@@ -504,151 +546,129 @@ def is_slice_topology_supported(slice_cores: int, chip_spec: ChipSpec) -> bool:
 
 
 def _scalar_range_issues(
-    profile: ModelProfile,
-    workload: WorkloadSpec,
-    chip_spec: ChipSpec | None,
-) -> list[tuple[str, str]]:
-    """Collect scalar range, buffer count, and VMEM budget violations."""
-    issues: list[tuple[str, str]] = []
-    pos_fields = (
-        profile.num_layers,
-        profile.hidden_size,
-        profile.num_attention_heads,
-        profile.head_dim,
-        workload.batch,
-        workload.tp,
-        workload.pp,
-        workload.dp,
-        workload.ep,
-        workload.kv_split,
-        workload.dcp,
-        workload.pcp,
-        workload.isl,
+    profile: ModelProfile, workload: WorkloadSpec, chip_spec: ChipSpec | None
+) -> list[_ValidationIssue]:
+    """Collect scalar range and VMEM budget violations."""
+    pos_ok = (
+        min(
+            profile.num_layers,
+            profile.hidden_size,
+            profile.num_attention_heads,
+            profile.head_dim,
+            workload.batch,
+            workload.tp,
+            workload.pp,
+            workload.dp,
+            workload.ep,
+            workload.kv_split,
+            workload.dcp,
+            workload.pcp,
+            workload.isl,
+        )
+        >= 1
     )
-    nonneg_fields = (
-        profile.num_attention_layers,
-        profile.num_linear_layers,
-        profile.num_moe_layers,
-        workload.osl,
-        workload.context,
-        workload.spec_tokens,
-        workload.chunk_size,
-        profile.kv_lora_rank,
-        workload.microbatches,
-        workload.segment_layers,
-        profile.q_lora_rank,
-        profile.qk_rope_head_dim,
-        profile.qk_nope_head_dim,
-        workload.max_rows_per_call,
-        workload.latent_proj_tp,
+    nonneg_ok = (
+        min(
+            profile.num_attention_layers,
+            profile.num_linear_layers,
+            profile.num_moe_layers,
+            profile.kv_lora_rank,
+            profile.q_lora_rank,
+            profile.qk_rope_head_dim,
+            profile.qk_nope_head_dim,
+            workload.osl,
+            workload.context,
+            workload.spec_tokens,
+            workload.chunk_size,
+            workload.microbatches,
+            workload.segment_layers,
+            workload.max_rows_per_call,
+            workload.latent_proj_tp,
+        )
+        >= 0
     )
-    if min(*pos_fields) < 1 or min(*nonneg_fields) < 0 or workload.op_overhead_us < 0.0:
-        return [("invalid_dimensions", "Dimensions and parallelism must be >= 1")]
-    if workload.dma_buffers not in VALID_DMA_BUFFERS:
-        issues.append(
-            (
-                "invalid_dma_buffers",
-                f"dma_buffers must be 2 or 3, got {workload.dma_buffers!r}",
+    if not pos_ok or not nonneg_ok or workload.op_overhead_us < 0.0:
+        return [
+            _ValidationIssue(
+                "invalid_dimensions", "Dimensions and parallelism must be >= 1"
             )
-        )
-    if not math.isfinite(workload.hbm_utilization_cap) or not (
-        0.0 < workload.hbm_utilization_cap <= 1.0
-    ):
-        issues.append(
-            (
-                "invalid_hbm_utilization_cap",
-                "hbm_utilization_cap must be in (0, 1], "
-                f"got {workload.hbm_utilization_cap!r}",
-            )
-        )
-    if workload.vmem_budget_mib is not None and workload.vmem_budget_mib < MIN_VMEM_MIB:
-        issues.append(
-            ("invalid_vmem_budget", f"vmem_budget_mib must be >= {MIN_VMEM_MIB}")
-        )
+        ]
+    issues: list[_ValidationIssue] = []
     if chip_spec is not None and workload.vmem_budget_mib is not None:
         max_usable_mib = chip_spec.vmem_usable_bytes / (1 << 20)
         if workload.vmem_budget_mib > max_usable_mib:
             phys_mib = chip_spec.vmem_capacity_bytes / (1 << 20)
             issues.append(
-                (
+                _ValidationIssue(
                     "vmem_budget_exceeds_chip",
                     f"vmem_budget_mib ({workload.vmem_budget_mib}) exceeds usable VMEM "
                     f"ceiling ({max_usable_mib:.1f} MiB usable out of "
                     f"{phys_mib:.1f} MiB physical) on chip {chip_spec.name!r}",
                 )
             )
-    if not math.isfinite(workload.prefix_hit_rate) or not (
-        0.0 <= workload.prefix_hit_rate < 1.0
-    ):
-        issues.append(
-            ("invalid_prefix_hit_rate", "Invalid parallelism, layers, or dtype")
-        )
     if workload.tiles is not None and workload.tiles.vmem_mib < MIN_VMEM_MIB:
         issues.append(
-            ("invalid_tiles_vmem_mib", "Invalid parallelism, layers, or dtype")
+            _ValidationIssue(
+                "invalid_tiles_vmem_mib", "Invalid parallelism, layers, or dtype"
+            )
         )
     return issues
 
 
-def _coupling_and_layer_issues(
-    profile: ModelProfile,
-    workload: WorkloadSpec,
-) -> list[tuple[str, str]]:
-    """Collect batch coupling, parallel shorthand, layer group, and dtype errors."""
-    issues: list[tuple[str, str]] = []
-    if workload.batch < workload.dp or workload.batch % workload.dp != 0:
-        issues.append(
-            (
-                "batch_not_divisible_by_dp",
-                f"batch ({workload.batch}) must be >= dp ({workload.dp}) "
-                "and divisible by dp",
-            )
-        )
-    if workload.kv_split > 1 and profile.num_kv_heads == 0:
-        issues.append(
-            (
-                "kv_split_without_kv_heads",
-                "kv_split > 1 is invalid when model has zero KV heads",
-            )
-        )
-    if workload.dcp > 1 and workload.kv_split > 1 and workload.kv_split != workload.dcp:
-        issues.append(
-            (
-                "dcp_kv_split_mismatch",
-                f"kv_split ({workload.kv_split}) must match dcp ({workload.dcp}) "
-                "when both > 1",
-            )
-        )
-    if workload.moe_mode == "dense_mlp" and profile.num_moe_layers > 0:
-        issues.append(
-            (
-                "dense_mlp_on_moe_model",
-                "moe_mode='dense_mlp' is invalid when model has MoE layers",
-            )
-        )
-    if workload.phase == "verify" and workload.spec_tokens < 1:
-        issues.append(
-            (
-                "verify_without_spec_tokens",
-                f"phase='verify' requires spec_tokens >= 1, got {workload.spec_tokens}",
-            )
-        )
-    verify_tokens = max(1, workload.spec_tokens) + 1
-    if workload.phase == "verify" and 0 < workload.max_rows_per_call < verify_tokens:
-        issues.append(
-            (
-                "row_limit_below_request",
-                f"max_rows_per_call ({workload.max_rows_per_call}) is below one verify "
-                f"request ({verify_tokens} rows)",
-            )
-        )
-    if workload.tp == 1 and workload.dcp > 1 and effective_pcp(workload) > 1:
-        issues.append(
-            (
-                "dcp_with_pcp_requires_explicit_tp",
-                "tp=1 shorthand with dcp > 1 is invalid when pcp > 1",
-            )
-        )
+def _workload_coupling_issues(
+    profile: ModelProfile, workload: WorkloadSpec
+) -> list[_ValidationIssue]:
+    """Collect batch, kv_split, verify row-limit, and shorthand coupling errors."""
+    vtok = max(1, workload.spec_tokens) + 1
+    checks = (
+        (
+            workload.batch < workload.dp or workload.batch % workload.dp != 0,
+            "batch_not_divisible_by_dp",
+            f"batch ({workload.batch}) must be >= dp ({workload.dp}) "
+            "and divisible by dp",
+        ),
+        (
+            workload.kv_split > 1 and profile.num_kv_heads == 0,
+            "kv_split_without_kv_heads",
+            "kv_split > 1 is invalid when model has zero KV heads",
+        ),
+        (
+            workload.dcp > 1
+            and workload.kv_split > 1
+            and workload.kv_split != workload.dcp,
+            "dcp_kv_split_mismatch",
+            f"kv_split ({workload.kv_split}) must match dcp ({workload.dcp}) "
+            "when both > 1",
+        ),
+        (
+            workload.moe_mode == "dense_mlp" and profile.num_moe_layers > 0,
+            "dense_mlp_on_moe_model",
+            "moe_mode='dense_mlp' is invalid when model has MoE layers",
+        ),
+        (
+            workload.phase == "verify" and workload.spec_tokens < 1,
+            "verify_without_spec_tokens",
+            f"phase='verify' requires spec_tokens >= 1, got {workload.spec_tokens}",
+        ),
+        (
+            workload.phase == "verify" and 0 < workload.max_rows_per_call < vtok,
+            "row_limit_below_request",
+            f"max_rows_per_call ({workload.max_rows_per_call}) is below one verify "
+            f"request ({vtok} rows)",
+        ),
+        (
+            workload.tp == 1 and workload.dcp > 1 and effective_pcp(workload) > 1,
+            "dcp_with_pcp_requires_explicit_tp",
+            "tp=1 shorthand with dcp > 1 is invalid when pcp > 1",
+        ),
+    )
+    return [_ValidationIssue(code, msg) for cond, code, msg in checks if cond]
+
+
+def _layer_and_dtype_issues(
+    profile: ModelProfile, workload: WorkloadSpec
+) -> list[_ValidationIssue]:
+    """Collect layer-partition and dtype validation issues."""
     all_dtypes = (
         profile.kv_dtype.lower(),
         profile.weight_dtype.lower(),
@@ -667,114 +687,122 @@ def _coupling_and_layer_issues(
             )
         )
     )
-    if any(dt not in DTYPE_BYTES for dt in all_dtypes) or layers_bad:
-        issues.append(
-            ("invalid_layers_or_dtype", "Invalid parallelism, layers, or dtype")
-        )
-    return issues
+    checks = (
+        (
+            any(dt not in DTYPE_BYTES for dt in all_dtypes) or layers_bad,
+            "invalid_layers_or_dtype",
+            "Invalid parallelism, layers, or dtype",
+        ),
+    )
+    return [_ValidationIssue(code, msg) for cond, code, msg in checks if cond]
 
 
 def _scalar_and_coupling_issues(
-    profile: ModelProfile,
-    workload: WorkloadSpec,
-    chip_spec: ChipSpec | None,
-) -> list[tuple[str, str]]:
+    profile: ModelProfile, workload: WorkloadSpec, chip_spec: ChipSpec | None
+) -> list[_ValidationIssue]:
     """Collect hard scalar, budget, coupling, layer, and dtype validation issues."""
     issues = _scalar_range_issues(profile, workload, chip_spec)
-    if issues and issues[0][0] == "invalid_dimensions":
+    if issues and issues[0].code == "invalid_dimensions":
         return issues
-    issues.extend(_coupling_and_layer_issues(profile, workload))
-    return issues
+    return [
+        *issues,
+        *_workload_coupling_issues(profile, workload),
+        *_layer_and_dtype_issues(profile, workload),
+    ]
 
 
-def _topology_issue_pairs(
-    tp_ranks: int,
-    workload: WorkloadSpec,
-    chip_spec: ChipSpec | None,
-) -> list[tuple[str, bool]]:
-    """Collect `(reason_tag, is_hard_error)` pairs for rank powers and slice shape."""
-    pairs: list[tuple[str, bool]] = []
-    if tp_ranks < 1 or (tp_ranks & (tp_ranks - 1)) != 0:
-        pairs.append(("tp_not_power_of_two", True))
-    if workload.dp < 1 or (workload.dp & (workload.dp - 1)) != 0:
-        pairs.append(("dp_not_power_of_two", True))
-    if workload.pcp < 1 or (workload.pcp & (workload.pcp - 1)) != 0:
-        pairs.append(("pcp_not_power_of_two", True))
-    if chip_spec is not None and not is_slice_topology_supported(
-        tp_ranks * workload.dp * workload.pp * effective_pcp(workload), chip_spec
-    ):
-        pairs.append(("slice_topology_unsupported", False))
-    return pairs
-
-
-def _head_issue_pairs(
-    profile: ModelProfile, workload: WorkloadSpec, tp_ranks: int
-) -> list[tuple[str, bool]]:
-    """Collect `(reason_tag, is_hard_error)` pairs for attention/linear head splits."""
-    pairs: list[tuple[str, bool]] = []
-    if tp_ranks > 0 and profile.num_attention_heads % tp_ranks != 0:
-        pairs.append(("attn_heads_not_divisible_by_tp", False))
+def _mesh_issues(
+    profile: ModelProfile, workload: WorkloadSpec, chip_spec: ChipSpec | None
+) -> list[_ValidationIssue]:
+    """Collect `_ValidationIssue` records for sharding divisibility and topology."""
     mesh = resolve_effective_mesh(workload)
-    kv_split = mesh.eff_kv_split
-    kv_tp = max(1, tp_ranks // kv_split)
-    if (workload.kv_split > 1 and tp_ranks % workload.kv_split != 0) or (
-        tp_ranks * mesh.eff_pcp
-    ) % kv_split != 0:
-        pairs.append(("kv_heads_not_divisible_by_tp", True))
-    elif (profile.num_kv_heads == 0 and workload.kv_split > 1) or (
-        profile.num_kv_heads > 0
-        and profile.num_kv_heads % kv_tp != 0
-        and kv_tp % profile.num_kv_heads != 0
-    ):
-        pairs.append(("kv_heads_not_divisible_by_tp", False))
-    if profile.num_linear_layers > 0:
-        if (
-            profile.linear_value_heads > 0
-            and profile.linear_value_heads % tp_ranks != 0
-        ):
-            pairs.append(("linear_v_heads_not_divisible_by_tp", False))
-        if (
-            profile.linear_key_heads > 0
-            and profile.linear_key_heads % tp_ranks != 0
-            and tp_ranks % profile.linear_key_heads != 0
-        ):
-            pairs.append(("linear_k_heads_not_divisible_by_tp", False))
-    return pairs
+    tp, pcp = mesh.eff_tp, mesh.eff_pcp
+    kv_split, kv_tp = mesh.eff_kv_split, max(1, tp // mesh.eff_kv_split)
+    slice_ranks = tp * workload.dp * pcp
+    topo_bad = chip_spec is not None and not is_slice_topology_supported(
+        slice_ranks * workload.pp, chip_spec
+    )
+    kv_split_pcp_bad = (workload.kv_split > 1 and tp % workload.kv_split != 0) or (
+        tp * pcp
+    ) % kv_split != 0
+    kvh = profile.num_kv_heads
+    kv_head_bad = not kv_split_pcp_bad and (
+        (kvh == 0 and workload.kv_split > 1)
+        or (kvh > 0 and kvh % kv_tp != 0 and kv_tp % kvh != 0)
+    )
+    lin, lvh, lkh = (
+        profile.num_linear_layers > 0,
+        profile.linear_value_heads,
+        profile.linear_key_heads,
+    )
+    exp, ep, top_k = profile.num_experts, max(1, workload.ep), profile.top_k
+    checks: tuple[tuple[bool, str, bool], ...] = (
+        (tp < 1 or (tp & (tp - 1)) != 0, "tp_not_power_of_two", True),
+        (
+            workload.dp < 1 or (workload.dp & (workload.dp - 1)) != 0,
+            "dp_not_power_of_two",
+            True,
+        ),
+        (
+            workload.pcp < 1 or (workload.pcp & (workload.pcp - 1)) != 0,
+            "pcp_not_power_of_two",
+            True,
+        ),
+        (topo_bad, "slice_topology_unsupported", False),
+        (
+            tp > 0 and profile.num_attention_heads % tp != 0,
+            "attn_heads_not_divisible_by_tp",
+            False,
+        ),
+        (kv_split_pcp_bad, "kv_heads_not_divisible_by_tp", True),
+        (kv_head_bad, "kv_heads_not_divisible_by_tp", False),
+        (
+            lin and lvh > 0 and lvh % tp != 0,
+            "linear_v_heads_not_divisible_by_tp",
+            False,
+        ),
+        (
+            lin and lkh > 0 and lkh % tp != 0 and tp % lkh != 0,
+            "linear_k_heads_not_divisible_by_tp",
+            False,
+        ),
+        ((tp * pcp) % max(1, workload.dcp) != 0, "dcp_not_dividing_tp", True),
+        (
+            (exp > 0 and (exp % ep != 0 or not (1 <= top_k <= exp)))
+            or (exp == 0 and top_k != 0),
+            "experts_not_divisible_by_ep",
+            True,
+        ),
+        (slice_ranks % ep != 0, "ep_exceeds_slice_ranks", True),
+        (workload.pp > profile.num_layers, "pp_exceeds_layers", True),
+    )
+    return [_invalid_issue(code, hard=hard) for cond, code, hard in checks if cond]
 
 
-def _mesh_issue_pairs(
-    profile: ModelProfile,
-    workload: WorkloadSpec,
-    chip_spec: ChipSpec | None,
-) -> list[tuple[str, bool]]:
-    """Collect `(reason_tag, is_hard_error)` pairs for sharding and topology."""
-    tp_ranks = effective_tp(workload)
-    pcp_ranks = effective_pcp(workload)
-    pairs = _topology_issue_pairs(tp_ranks, workload, chip_spec)
-    pairs.extend(_head_issue_pairs(profile, workload, tp_ranks))
-    if (tp_ranks * pcp_ranks) % max(1, workload.dcp) != 0:
-        pairs.append(("dcp_not_dividing_tp", True))
-    if profile.num_experts > 0 and (
-        profile.num_experts % max(1, workload.ep) != 0
-        or not (1 <= profile.top_k <= profile.num_experts)
-    ):
-        pairs.append(("experts_not_divisible_by_ep", True))
-    if profile.num_experts == 0 and profile.top_k != 0:
-        pairs.append(("experts_not_divisible_by_ep", True))
-    if (tp_ranks * workload.dp * pcp_ranks) % max(1, workload.ep) != 0:
-        pairs.append(("ep_exceeds_slice_ranks", True))
-    if workload.pp > profile.num_layers:
-        pairs.append(("pp_exceeds_layers", True))
-    return pairs
-
-
-def _mesh_divisibility_reasons(
+def mesh_divisibility_reasons(
     profile: ModelProfile,
     workload: WorkloadSpec,
     chip_spec: ChipSpec | None = None,
 ) -> list[str]:
     """Return non-raising sharding divisibility and topology violation codes."""
-    return [tag for tag, _ in _mesh_issue_pairs(profile, workload, chip_spec)]
+    return [issue.code for issue in _mesh_issues(profile, workload, chip_spec)]
+
+
+def _collect_validation_issues(
+    profile: ModelProfile,
+    workload: WorkloadSpec,
+    chip_spec: ChipSpec | None = None,
+) -> list[_ValidationIssue]:
+    """Collect deduplicated ordered `_ValidationIssue` items in one pass."""
+    issues = _scalar_and_coupling_issues(profile, workload, chip_spec)
+    if issues and issues[0].code == "invalid_dimensions":
+        return issues
+    seen_codes = {issue.code for issue in issues}
+    for issue in _mesh_issues(profile, workload, chip_spec):
+        if issue.code not in seen_codes:
+            seen_codes.add(issue.code)
+            issues.append(issue)
+    return issues
 
 
 def collect_validation_reasons(
@@ -783,16 +811,8 @@ def collect_validation_reasons(
     chip_spec: ChipSpec | None = None,
 ) -> tuple[list[str], bool]:
     """Collect unified validation reason tags and whether any hard error failed."""
-    scalar_issues = _scalar_and_coupling_issues(profile, workload, chip_spec)
-    reasons = [tag for tag, _ in scalar_issues]
-    has_hard = bool(scalar_issues)
-    if "invalid_dimensions" in reasons:
-        return reasons, True
-    for tag, hard in _mesh_issue_pairs(profile, workload, chip_spec):
-        if tag not in reasons:
-            reasons.append(tag)
-        has_hard = has_hard or hard
-    return reasons, has_hard
+    issues = _collect_validation_issues(profile, workload, chip_spec)
+    return [issue.code for issue in issues], any(issue.hard for issue in issues)
 
 
 def validate_advise_inputs(
@@ -800,26 +820,14 @@ def validate_advise_inputs(
     workload: WorkloadSpec,
     chip_spec: ChipSpec | None = None,
 ) -> None:
-    """Validate ModelProfile and WorkloadSpec field ranges and physical constraints.
-
-    Raises:
-        MegakernelConfigError: If any scalar bound, coupling, layer, or dtype fails.
-    """
-    scalar_issues = _scalar_and_coupling_issues(profile, workload, chip_spec)
-    if scalar_issues:
-        raise errors.MegakernelConfigError(scalar_issues[0][1])
-    for tag, hard in _mesh_issue_pairs(profile, workload, chip_spec):
-        if hard:
-            msg = f"Invalid parallelism, layers, or dtype ({tag})"
-            raise errors.MegakernelConfigError(msg)
+    """Validate ModelProfile and WorkloadSpec field ranges and physical constraints."""
+    for issue in _collect_validation_issues(profile, workload, chip_spec):
+        if issue.hard:
+            raise errors.MegakernelConfigError(issue.message)
 
 
 def exceeds_default_buckets(workload: WorkloadSpec, rows_per_call: int) -> bool:
-    """Return whether one call is larger than the core's default row buckets.
-
-    Returns:
-        True when `rows_per_call` exceeds the phase's default compiled bucket top.
-    """
+    """Return whether one call is larger than the core's default row buckets."""
     tops = {
         "decode": CORE_LIMITS.default_decode_bucket_top,
         "verify": CORE_LIMITS.default_verify_bucket_top,
@@ -834,11 +842,7 @@ def evaluate_core_legality(
     chip_spec: ChipSpec,
     legality_ctx: CoreLegalityContext,
 ) -> tuple[SupportStatus, tuple[str, ...]]:
-    """Evaluate hardware and core-limit legality without runtime declarations.
-
-    Returns:
-        `(support_status, blockers)` classification across the 3 support states.
-    """
+    """Evaluate hardware and core-limit legality without runtime declarations."""
     if scope == "per_op" or workload.batch <= 0:
         return ("baseline", ())
     families = [
@@ -857,7 +861,7 @@ def evaluate_core_legality(
             profile.expert_dtype or profile.weight_dtype,
         )
     )
-    cache_dtype_gap = (
+    cache_gap = (
         profile.num_attention_layers > 0
         and profile.kv_dtype.strip().lower() not in CORE_SUPPORTED_KV_DTYPES
     ) or (
@@ -869,16 +873,11 @@ def evaluate_core_legality(
         or not profile.is_periodic
         or profile.ar_slots_per_layer > CORE_LIMITS.max_ar_slots_per_layer
     )
+    rows, eff_tp = legality_ctx.active_tokens, legality_ctx.eff_tp
     checks = (
         (scope in ("single_layer", "layer_group"), "scope_without_core_counterpart"),
-        (
-            legality_ctx.active_tokens > CORE_LIMITS.max_batch_rows,
-            "rows_exceed_core_max_batch_rows",
-        ),
-        (
-            legality_ctx.eff_tp not in CORE_LIMITS.verified_ranks,
-            "rank_count_outside_core_grid",
-        ),
+        (rows > CORE_LIMITS.max_batch_rows, "rows_exceed_core_max_batch_rows"),
+        (eff_tp not in CORE_LIMITS.verified_ranks, "rank_count_outside_core_grid"),
         (
             CHIP_KIND_MAP.get(chip_spec.name.lower()) not in CORE_LIMITS.chip_kinds,
             "chip_without_core_budget",
@@ -889,23 +888,48 @@ def evaluate_core_legality(
         (legality_ctx.ep_dp > 1, "all_to_all_not_in_core"),
         (family_gap, "family_not_in_core"),
         (dtype_gap, "dtype_not_in_core"),
-        (cache_dtype_gap, "kv_or_state_dtype_not_in_core"),
+        (cache_gap, "kv_or_state_dtype_not_in_core"),
         (planner_bad, "planner_rejected"),
         (
             scope == "whole_step"
             and workload.max_rows_per_call == 0
-            and exceeds_default_buckets(workload, legality_ctx.active_tokens),
+            and exceeds_default_buckets(workload, rows),
             "row_limit_not_stated",
         ),
     )
     blockers = tuple(tag for cond, tag in checks if cond)
-    if blockers:
-        return ("outside_core_limits", blockers)
-    return ("within_core_limits", ())
+    return ("outside_core_limits", blockers) if blockers else ("within_core_limits", ())
 
 
-def _select_adaptive_ring(
-    scope_context: _ScopeContext,
+def _explicit_ring_choice(
+    workload: WorkloadSpec, *, has_moe: bool
+) -> _AdaptiveRingChoice | None:
+    """Return fixed DMA ring choice from explicit `tiles` or `ring_plan`, if any."""
+    if workload.tiles is not None:
+        cfg = (
+            workload.tiles.nbd,
+            workload.tiles.nbe,
+            workload.tiles.bank,
+            workload.tiles.ebank,
+        )
+    elif workload.ring_plan is not None:
+        plan = workload.ring_plan
+        cfg = (
+            plan.dense_slots,
+            plan.expert_slots,
+            plan.dense_slot_bytes,
+            plan.expert_slot_bytes,
+        )
+    else:
+        return None
+    dense_slots, raw_exp_slots, dense_bank, expert_bank = cfg
+    expert_slots = raw_exp_slots if has_moe else 0
+    ring_bytes = dense_slots * dense_bank + expert_slots * expert_bank
+    return _AdaptiveRingChoice(dense_slots, expert_slots, ring_bytes, ring_bytes)
+
+
+def select_adaptive_ring(
+    scope_context: VmemScopeInputs,
     workload: WorkloadSpec,
     fixed_non_ring_bytes: int,
     *,
@@ -913,33 +937,14 @@ def _select_adaptive_ring(
 ) -> _AdaptiveRingChoice:
     """Select widest `(dense_slots, expert_slots)` fitting `active_tokens` in VMEM."""
     has_moe = scope_context.local_moe_layers > 0
-    if workload.tiles is not None:
-        ring_cfg: tuple[int, int, int, int] | None = (
-            workload.tiles.nbd,
-            workload.tiles.nbe,
-            workload.tiles.bank,
-            workload.tiles.ebank,
-        )
-    elif workload.ring_plan is not None:
-        ring_plan = workload.ring_plan
-        ring_cfg = (
-            ring_plan.dense_slots,
-            ring_plan.expert_slots,
-            ring_plan.dense_slot_bytes,
-            ring_plan.expert_slot_bytes,
-        )
-    else:
-        ring_cfg = None
-    if ring_cfg is not None:
-        dense_slots, raw_expert_slots, dense_bank, expert_bank = ring_cfg
-        expert_slots = raw_expert_slots if has_moe else 0
-        ring_bytes = dense_slots * dense_bank + expert_slots * expert_bank
-        return _AdaptiveRingChoice(dense_slots, expert_slots, ring_bytes, ring_bytes)
+    if (explicit := _explicit_ring_choice(workload, has_moe=has_moe)) is not None:
+        return explicit
     min_dense_slots = workload.dma_buffers
     extra = min_dense_slots - DOUBLE_BUFFER_SLOTS
     max_dense_slots = CORE_LIMITS.dense_ring_slots + extra
-    min_expert_slots = min_dense_slots if has_moe else 0
-    max_expert_slots = (CORE_LIMITS.expert_ring_slots + extra) if has_moe else 0
+    min_expert_slots, max_expert_slots = (
+        (min_dense_slots, CORE_LIMITS.expert_ring_slots + extra) if has_moe else (0, 0)
+    )
     min_ring_bytes = (
         min_dense_slots * CORE_LIMITS.dense_slot_bytes
         + min_expert_slots * CORE_LIMITS.expert_slot_bytes
@@ -956,7 +961,10 @@ def _select_adaptive_ring(
     )
     if avail < min_ring_bytes:
         return _AdaptiveRingChoice(
-            min_dense_slots, min_expert_slots, min_ring_bytes, min_ring_bytes
+            min_dense_slots,
+            min_expert_slots,
+            min_ring_bytes,
+            min_ring_bytes,
         )
     best_key = (-1, -1, -1)
     best_choice = _AdaptiveRingChoice(
@@ -986,44 +994,69 @@ def _select_adaptive_ring(
     return best_choice
 
 
-def _scope_vmem_and_ops(
-    scope: FusionScope,
-    scope_context: _ScopeContext,
+def _per_op_vmem_budget(
+    scope_context: VmemScopeInputs,
     profile: ModelProfile,
-    workload: WorkloadSpec,
-) -> _ScopeVmemBudget:
-    """Compute static VMEM, activation HBM bytes, ops, splits, and ring slots."""
-    if scope == "per_op":
-        static_vmem_bytes = max(1 << 20, scope_context.single_layer_dense_staging_bytes)
-        alpha = FP32_BYTES * profile.hidden_size
-        per_op_ok = static_vmem_bytes + alpha <= scope_context.vmem_budget
-        max_vmem_tokens = (
-            (scope_context.vmem_budget - static_vmem_bytes) // alpha if per_op_ok else 0
-        )
-        pass_tokens = (
-            min(scope_context.active_tokens, max_vmem_tokens) if per_op_ok else 0
-        )
-        return _ScopeVmemBudget(
-            static_vmem_bytes=static_vmem_bytes,
-            min_static_vmem_bytes=static_vmem_bytes,
-            act_bytes=(
-                4.0
-                * max(1, profile.residual_streams)
-                * scope_context.layers_local
-                * scope_context.token_residual_bytes
-            ),
-            ops_per_step=SUBLAYER_BOUNDARIES_PER_LAYER * scope_context.layers_local,
-            max_vmem_tokens=max_vmem_tokens,
-            num_vmem_splits=1,
-            feasible=per_op_ok,
-            reason="ok" if per_op_ok else "per_op_vmem_overflow",
-            selected_dense_slots=0,
-            selected_expert_slots=0,
-            dynamic_vmem_bytes=alpha * pass_tokens,
-        )
+) -> ScopeVmemBudget:
+    """Compute static VMEM, activation bytes, and ops for `per_op` scope."""
+    static_vmem_bytes = max(1 << 20, scope_context.single_layer_dense_staging_bytes)
+    alpha = FP32_BYTES * profile.hidden_size
+    per_op_ok = static_vmem_bytes + alpha <= scope_context.vmem_budget
+    max_vmem_tokens = (
+        (scope_context.vmem_budget - static_vmem_bytes) // alpha if per_op_ok else 0
+    )
+    pass_tokens = min(scope_context.active_tokens, max_vmem_tokens) if per_op_ok else 0
+    return ScopeVmemBudget(
+        static_vmem_bytes=static_vmem_bytes,
+        min_static_vmem_bytes=static_vmem_bytes,
+        act_bytes=(
+            4.0
+            * effective_residual_streams(profile)
+            * scope_context.layers_local
+            * scope_context.token_residual_bytes
+        ),
+        ops_per_step=SUBLAYER_BOUNDARIES_PER_LAYER * scope_context.layers_local,
+        max_vmem_tokens=max_vmem_tokens,
+        num_vmem_splits=1,
+        feasible=per_op_ok,
+        reason="ok" if per_op_ok else "per_op_vmem_overflow",
+        selected_dense_slots=0,
+        selected_expert_slots=0,
+        dynamic_vmem_bytes=alpha * pass_tokens,
+    )
 
+
+def _compute_pass_token_counts(
+    scope: FusionScope,
+    scope_context: VmemScopeInputs,
+    min_static_bytes: int,
+    per_token_bytes: int,
+) -> tuple[int, int, int]:
+    """Return `(max_vmem_tokens, num_vmem_splits, pass_tokens)` from min static."""
+    max_vmem_tokens = (
+        0
+        if min_static_bytes + per_token_bytes > scope_context.vmem_budget
+        else max(1, (scope_context.vmem_budget - min_static_bytes) // per_token_bytes)
+    )
+    if scope in MULTI_LAYER_FUSED_SCOPES and scope_context.single_call_rows:
+        max_vmem_tokens = min(max_vmem_tokens, scope_context.single_call_rows)
+    num_vmem_splits = (
+        scope_context.active_tokens
+        if max_vmem_tokens == 0
+        else ceil(scope_context.active_tokens / max_vmem_tokens)
+    )
+    tile_tokens = ceil(scope_context.active_tokens / max(1, num_vmem_splits))
+    pass_tokens = 0 if max_vmem_tokens <= 0 else min(tile_tokens, max_vmem_tokens)
+    return max_vmem_tokens, num_vmem_splits, pass_tokens
+
+
+def _scope_feasibility_check(
+    scope: FusionScope,
+    scope_context: VmemScopeInputs,
+    workload: WorkloadSpec,
+) -> tuple[bool, str]:
+    """Return initial `(feasible, reason)` structural checks for a fused scope."""
     feasible, reason = True, "ok"
-    preset_groups = scope_context.num_layer_groups
     if (
         workload.moe_mode_explicit
         and workload.moe_mode == "grouped_in_hbm"
@@ -1034,7 +1067,7 @@ def _scope_vmem_and_ops(
         reason = "moe_call_boundary"
     elif (
         scope == "layer_group"
-        and preset_groups == 0
+        and scope_context.num_layer_groups == 0
         and workload.pp == 1
         and scope_context.num_segments == 1
     ):
@@ -1046,7 +1079,19 @@ def _scope_vmem_and_ops(
             scope_context.plan_error
             or "Bounded by layer groups, single layers, or unmodeled layer family"
         )
+    return feasible, reason
 
+
+def scope_vmem_and_ops(
+    scope: FusionScope,
+    scope_context: VmemScopeInputs,
+    profile: ModelProfile,
+    workload: WorkloadSpec,
+) -> ScopeVmemBudget:
+    """Compute static VMEM, activation HBM bytes, ops, splits, and ring slots."""
+    if scope == "per_op":
+        return _per_op_vmem_budget(scope_context, profile)
+    feasible, reason = _scope_feasibility_check(scope, scope_context, workload)
     scratch_op_bytes = (
         max(
             scope_context.gqa_scratch,
@@ -1061,34 +1106,38 @@ def _scope_vmem_and_ops(
         )
     )
     per_token_bytes = scope_per_token_vmem_bytes(scope, scope_context, workload)
-    is_single_layer = scope == "single_layer"
-    if is_single_layer or (scope == "layer_group" and bool(preset_groups)):
-        dense_slots = workload.dma_buffers
-        expert_slots = workload.dma_buffers if scope_context.local_moe_layers > 0 else 0
+    is_single_layer, preset_groups = (
+        scope == "single_layer",
+        scope_context.num_layer_groups,
+    )
+    fixed_ring = is_single_layer or (scope == "layer_group" and bool(preset_groups))
+    has_moe = scope_context.local_moe_layers > 0
+    arena_reserve = ARENA_ALIGN_RESERVE_BYTES if workload.vmem_fit_headroom else 0
+    if fixed_ring:
         expert_staging = (
-            scope_context.single_layer_expert_staging_bytes
-            if scope_context.local_moe_layers > 0
-            else 0
+            scope_context.single_layer_expert_staging_bytes if has_moe else 0
         )
-        static_vmem_bytes = (
+        min_static_bytes = (
             scope_context.single_layer_dense_staging_bytes
             + expert_staging
             + scratch_op_bytes
         )
-        min_static_bytes = static_vmem_bytes
+        dense_slots = workload.dma_buffers
+        expert_slots = workload.dma_buffers if has_moe else 0
+        static_vmem_bytes = min_static_bytes
     else:
-        arena_reserve = ARENA_ALIGN_RESERVE_BYTES if workload.vmem_fit_headroom else 0
-        ring_choice = _select_adaptive_ring(
+        ring = select_adaptive_ring(
             scope_context,
             workload,
             scratch_op_bytes + arena_reserve,
             per_token_bytes=per_token_bytes,
         )
-        dense_slots = ring_choice.dense_slots
-        expert_slots = ring_choice.expert_slots
-        static_vmem_bytes = ring_choice.ring_bytes + scratch_op_bytes + arena_reserve
-        min_static_bytes = ring_choice.min_ring_bytes + scratch_op_bytes + arena_reserve
-
+        dense_slots, expert_slots = ring.dense_slots, ring.expert_slots
+        static_vmem_bytes = ring.ring_bytes + scratch_op_bytes + arena_reserve
+        min_static_bytes = ring.min_ring_bytes + scratch_op_bytes + arena_reserve
+    max_vmem_tokens, num_vmem_splits, pass_tokens = _compute_pass_token_counts(
+        scope, scope_context, min_static_bytes, per_token_bytes
+    )
     group_count = (
         (preset_groups or scope_context.num_segments) if scope == "layer_group" else 1
     )
@@ -1101,29 +1150,15 @@ def _scope_vmem_and_ops(
         ops_per_step = group_count
     else:
         ops_per_step = group_count * (3 if has_collectives else 1)
-    max_vmem_tokens = (
-        0
-        if min_static_bytes + per_token_bytes > scope_context.vmem_budget
-        else max(1, (scope_context.vmem_budget - min_static_bytes) // per_token_bytes)
-    )
-    if scope in MULTI_LAYER_FUSED_SCOPES and scope_context.single_call_rows:
-        max_vmem_tokens = min(max_vmem_tokens, scope_context.single_call_rows)
-    num_vmem_splits = (
-        scope_context.active_tokens
-        if max_vmem_tokens == 0
-        else ceil(scope_context.active_tokens / max_vmem_tokens)
-    )
     if max_vmem_tokens <= 0:
         feasible, reason = False, "Weight buffers exceed VMEM"
-    tile_tokens = ceil(scope_context.active_tokens / max(1, num_vmem_splits))
-    pass_tokens = 0 if max_vmem_tokens <= 0 else min(tile_tokens, max_vmem_tokens)
     act_bytes = (
         2.0
         * (scope_context.layers_local if is_single_layer else group_count)
         * scope_context.token_residual_bytes
-        * max(1, profile.residual_streams)
+        * effective_residual_streams(profile)
     )
-    return _ScopeVmemBudget(
+    return ScopeVmemBudget(
         static_vmem_bytes=static_vmem_bytes,
         min_static_vmem_bytes=min_static_bytes,
         act_bytes=act_bytes,

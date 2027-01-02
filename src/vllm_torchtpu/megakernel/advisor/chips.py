@@ -16,13 +16,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, NotRequired, TypedDict
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, cast
 
 import jax.numpy as jnp
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu import tpu_info
 from vllm_torchtpu.megakernel.core import errors
+from vllm_torchtpu.megakernel.core.decls import FrozenDict
 
 from .constants import (
     CHIP_ALIASES,
@@ -99,6 +101,17 @@ class ChipSpec:
     vector_loads_per_cycle: int = 0
     clock_hz: float = 0.0
 
+    def __post_init__(self) -> None:
+        """Freeze mapping fields so `ChipSpec` stays deeply immutable."""
+        for attr_name in ("matmul_row_tile_by_dtype", "topologies", "sources"):
+            raw_val = getattr(self, attr_name)
+            if raw_val is not None and not isinstance(raw_val, FrozenDict):
+                object.__setattr__(
+                    self,
+                    attr_name,
+                    FrozenDict(cast("Mapping[str, Any]", raw_val)),
+                )
+
     @property
     def vector_load_cap_bytes_per_s(self) -> float:
         """Derived maximum vector register load bandwidth in bytes per second."""
@@ -147,8 +160,24 @@ class ChipSpec:
         raise UnsupportedChipError(msg)
 
 
-class _BuiltinExtras(TypedDict):
-    """Static non-JAX hardware parameters passed straight into `ChipSpec`."""
+JAX_ROW_TILE_DTYPES: Mapping[str, jnp.dtype] = MappingProxyType(
+    {
+        "bf16": jnp.dtype(jnp.bfloat16),
+        "fp16": jnp.dtype(jnp.float16),
+        "fp8": jnp.dtype(jnp.float8_e4m3fn),
+        "fp8_e4m3": jnp.dtype(jnp.float8_e4m3fn),
+        "fp8_e4m3fn": jnp.dtype(jnp.float8_e4m3fn),
+        "fp8_e5m2": jnp.dtype(jnp.float8_e5m2),
+        "int8": jnp.dtype(jnp.int8),
+        "fp32": jnp.dtype(jnp.float32),
+    }
+)
+ASSUMED_FP4_DTYPES: tuple[str, ...] = ("int4", "mxfp4", "nvfp4", "fp4")
+
+
+@dataclass(frozen=True, slots=True)
+class _BuiltinChipParams:
+    """Immutable JAX-free static hardware descriptors for built-in TPU chips."""
 
     ici_egress_bw_bytes_per_s: float
     ici_link_bw_bytes_per_s: float
@@ -158,60 +187,50 @@ class _BuiltinExtras(TypedDict):
     dcn_bw_gbps_bracket: tuple[float, float]
     min_slice_cores: int
     topologies: Mapping[int, str]
-    vmem_fit_headroom_bytes: NotRequired[int]
-    vector_register_bytes: NotRequired[int]
-    vector_loads_per_cycle: NotRequired[int]
-    clock_hz: NotRequired[float]
+    vmem_fit_headroom_bytes: int = 0
+    vector_register_bytes: int = 0
+    vector_loads_per_cycle: int = 0
+    clock_hz: float = 0.0
 
-
-JAX_ROW_TILE_DTYPES: Mapping[str, jnp.dtype] = {
-    "bf16": jnp.dtype(jnp.bfloat16),
-    "fp16": jnp.dtype(jnp.float16),
-    "fp8": jnp.dtype(jnp.float8_e4m3fn),
-    "fp8_e4m3": jnp.dtype(jnp.float8_e4m3fn),
-    "fp8_e4m3fn": jnp.dtype(jnp.float8_e4m3fn),
-    "fp8_e5m2": jnp.dtype(jnp.float8_e5m2),
-    "int8": jnp.dtype(jnp.int8),
-    "fp32": jnp.dtype(jnp.float32),
-}
-ASSUMED_FP4_DTYPES: tuple[str, ...] = ("int4", "mxfp4", "nvfp4", "fp4")
 
 BUILTIN_CHIP_PARAMS: Mapping[
-    str, tuple[pltpu.ChipVersion, Mapping[str, str], _BuiltinExtras]
-] = {
-    "tpu7x": (
-        pltpu.ChipVersion.TPU_7X,
-        DEFAULT_SOURCES_7X,
-        {
-            "ici_egress_bw_bytes_per_s": 300.0e9,
-            "ici_link_bw_bytes_per_s": 100.0e9,
-            "collective_latency_s": 1.0e-6,
-            "collective_latency_us_bracket": DEFAULT_COLLECTIVE_LATENCY_US_BRACKET,
-            "dcn_bw_gbps": 100.0,
-            "dcn_bw_gbps_bracket": (50.0, 200.0),
-            "min_slice_cores": 8,
-            "topologies": TPU7X_TOPOLOGIES,
-            "vmem_fit_headroom_bytes": CORE_LIMITS.fit_vmem_headroom_mib << 20,
-            "vector_register_bytes": 4096,
-            "vector_loads_per_cycle": 3,
-            "clock_hz": 2.2e9,
-        },
-    ),
-    "v6e": (
-        pltpu.ChipVersion.TPU_V6E,
-        DEFAULT_SOURCES_PUBLIC,
-        {
-            "ici_egress_bw_bytes_per_s": 400.0e9,
-            "ici_link_bw_bytes_per_s": 100.0e9,
-            "collective_latency_s": 1.0e-6,
-            "collective_latency_us_bracket": DEFAULT_COLLECTIVE_LATENCY_US_BRACKET,
-            "dcn_bw_gbps": 100.0,
-            "dcn_bw_gbps_bracket": (50.0, 200.0),
-            "min_slice_cores": 1,
-            "topologies": TPU6E_TOPOLOGIES,
-        },
-    ),
-}
+    str, tuple[pltpu.ChipVersion, Mapping[str, str], _BuiltinChipParams]
+] = MappingProxyType(
+    {
+        "tpu7x": (
+            pltpu.ChipVersion.TPU_7X,
+            DEFAULT_SOURCES_7X,
+            _BuiltinChipParams(
+                ici_egress_bw_bytes_per_s=300.0e9,
+                ici_link_bw_bytes_per_s=100.0e9,
+                collective_latency_s=1.0e-6,
+                collective_latency_us_bracket=DEFAULT_COLLECTIVE_LATENCY_US_BRACKET,
+                dcn_bw_gbps=100.0,
+                dcn_bw_gbps_bracket=(50.0, 200.0),
+                min_slice_cores=8,
+                topologies=TPU7X_TOPOLOGIES,
+                vmem_fit_headroom_bytes=CORE_LIMITS.fit_vmem_headroom_mib << 20,
+                vector_register_bytes=4096,
+                vector_loads_per_cycle=3,
+                clock_hz=2.2e9,
+            ),
+        ),
+        "v6e": (
+            pltpu.ChipVersion.TPU_V6E,
+            DEFAULT_SOURCES_PUBLIC,
+            _BuiltinChipParams(
+                ici_egress_bw_bytes_per_s=400.0e9,
+                ici_link_bw_bytes_per_s=100.0e9,
+                collective_latency_s=1.0e-6,
+                collective_latency_us_bracket=DEFAULT_COLLECTIVE_LATENCY_US_BRACKET,
+                dcn_bw_gbps=100.0,
+                dcn_bw_gbps_bracket=(50.0, 200.0),
+                min_slice_cores=1,
+                topologies=TPU6E_TOPOLOGIES,
+            ),
+        ),
+    }
+)
 
 
 def _build_row_tiles(info: pltpu.TpuInfo, *, native_ocp_fp8: bool) -> dict[str, int]:
@@ -228,38 +247,35 @@ def _build_jax_sources(
     *, fp8_raw: float, int8_raw: float, num_lanes: int
 ) -> dict[str, str]:
     """Build provenance source strings for all JAX-sourced and JAX-derived fields."""
-    pallas_module = "jax.experimental.pallas.tpu"
-    sources = {
-        f: f"FACT: {pallas_module} {a}"
-        for f, a in (
-            ("cores_per_device", "tpu_info.num_cores"),
-            ("devices_per_chip", "ChipVersion.num_physical_tensor_cores_per_chip"),
-            ("supports_megacore", "ChipVersion.supports_megacore"),
-            ("vmem_capacity_bytes", "tpu_info.vmem_capacity_bytes"),
-            ("hbm_capacity_bytes", "tpu_info.hbm_capacity_bytes"),
-            ("hbm_bw_bytes_per_s", "tpu_info.mem_bw_bytes_per_second"),
-            ("bf16_flops_per_s", "tpu_info.bf16_ops_per_second"),
-        )
-    }
+    pallas_mod = "jax.experimental.pallas.tpu"
+    attrs = (
+        ("cores_per_device", "tpu_info.num_cores"),
+        ("devices_per_chip", "ChipVersion.num_physical_tensor_cores_per_chip"),
+        ("supports_megacore", "ChipVersion.supports_megacore"),
+        ("vmem_capacity_bytes", "tpu_info.vmem_capacity_bytes"),
+        ("hbm_capacity_bytes", "tpu_info.hbm_capacity_bytes"),
+        ("hbm_bw_bytes_per_s", "tpu_info.mem_bw_bytes_per_second"),
+        ("bf16_flops_per_s", "tpu_info.bf16_ops_per_second"),
+    )
+    sources = {f: f"FACT: {pallas_mod} {a}" for f, a in attrs}
     for key, raw_val, attr in (
         ("fp8_flops_per_s", fp8_raw, "fp8_ops_per_second"),
         ("int8_flops_per_s", int8_raw, "int8_ops_per_second"),
     ):
         sources[key] = (
-            f"FACT: {pallas_module} tpu_info.{attr}"
+            f"FACT: {pallas_mod} tpu_info.{attr}"
             if raw_val > 0.0
-            else f"DERIVED: {pallas_module} tpu_info.{attr}=0; falls back to bf16 rate"
+            else f"DERIVED: {pallas_mod} tpu_info.{attr}=0; falls back to bf16 rate"
         )
     sources["native_ocp_fp8"] = (
-        f"DERIVED: {pallas_module} tpu_info (fp8_ops_per_second > bf16_ops_per_second)"
+        f"DERIVED: {pallas_mod} tpu_info (fp8_ops_per_second > bf16_ops_per_second)"
     )
     sources["matmul_row_tile_by_dtype"] = (
-        f"FACT: {pallas_module} tpu_info.get_sublane_tiling (bf16/fp16/fp8/int8/fp32); "
+        f"FACT: {pallas_mod} tpu_info.get_sublane_tiling (bf16/fp16/fp8/int8/fp32); "
         "ASSUMED: int4/mxfp4/nvfp4/fp4 use fp8 tile when native_ocp_fp8 else bf16 tile"
     )
     sources["vector_f32_ops_per_s"] = (
-        f"DERIVED: {pallas_module} tpu_info "
-        f"(bf16_ops_per_second / num_lanes={num_lanes})"
+        f"DERIVED: {pallas_mod} tpu_info (bf16_ops_per_second / num_lanes={num_lanes})"
     )
     return sources
 
@@ -302,13 +318,24 @@ def build_builtin_chip_spec(name: str) -> ChipSpec:
                 fp8_raw=fp8_raw, int8_raw=int8_raw, num_lanes=num_lanes
             ),
         },
-        **extras,
+        ici_egress_bw_bytes_per_s=extras.ici_egress_bw_bytes_per_s,
+        ici_link_bw_bytes_per_s=extras.ici_link_bw_bytes_per_s,
+        collective_latency_s=extras.collective_latency_s,
+        collective_latency_us_bracket=extras.collective_latency_us_bracket,
+        dcn_bw_gbps=extras.dcn_bw_gbps,
+        dcn_bw_gbps_bracket=extras.dcn_bw_gbps_bracket,
+        min_slice_cores=extras.min_slice_cores,
+        topologies=extras.topologies,
+        vmem_fit_headroom_bytes=extras.vmem_fit_headroom_bytes,
+        vector_register_bytes=extras.vector_register_bytes,
+        vector_loads_per_cycle=extras.vector_loads_per_cycle,
+        clock_hz=extras.clock_hz,
     )
 
 
-BUILTIN_CHIP_SPECS: Mapping[str, ChipSpec] = {
-    chip_name: build_builtin_chip_spec(chip_name) for chip_name in BUILTIN_CHIP_PARAMS
-}
+BUILTIN_CHIP_SPECS: Mapping[str, ChipSpec] = MappingProxyType(
+    {chip_name: build_builtin_chip_spec(chip_name) for chip_name in BUILTIN_CHIP_PARAMS}
+)
 
 
 def _scale_megacore(base: ChipSpec, num_cores: int) -> ChipSpec:

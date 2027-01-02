@@ -18,11 +18,14 @@ from __future__ import annotations
 import ast
 import copy
 import dataclasses
+import importlib
 import itertools
 import json
+import pkgutil
 import re
 from pathlib import Path
-from typing import TYPE_CHECKING, get_args
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, cast, get_args
 
 import jax.numpy as jnp
 import pytest
@@ -34,11 +37,14 @@ from vllm_torchtpu.megakernel.advisor import (
     chips,
     constants,
     models,
+    regimes,
     specs,
+    verdict,
 )
 from vllm_torchtpu.megakernel.advisor.models import _resolve_linear_schedule
 from vllm_torchtpu.megakernel.core import errors
 from vllm_torchtpu.megakernel.core import exec_spec as core_exec_spec
+from vllm_torchtpu.megakernel.core.decls import FrozenDict
 from vllm_torchtpu.megakernel.core.dma import vmem as core_vmem
 from vllm_torchtpu.megakernel.core.profiles import default as core_default_profiles
 from vllm_torchtpu.megakernel.core.runtime import constants as core_rt_constants
@@ -393,6 +399,22 @@ def test_load_measurements_accepts_matching_chip_aliases_and_records_source_chip
         chip_name="v6e",
     )
     assert omitted_loaded.source_chip == ""
+
+
+def test_load_measurements_resolves_preset_hf_repo_without_canonicalizer() -> None:
+    """Verify default fallback resolves preset HF repo IDs from models.json."""
+    loaded = specs.load_measurements(
+        {
+            "schema": constants.MEASUREMENTS_SCHEMA,
+            "source": {
+                "kind": "perfetto",
+                "file": "qwen_hf.json",
+                "model": "Qwen/Qwen3.5-397B-A17B-FP8",
+            },
+        },
+        model_name="qwen3.5-397b",
+    )
+    assert loaded.source_model == "Qwen/Qwen3.5-397B-A17B-FP8"
 
 
 def test_hf_config_geometry_validation_fails_closed() -> None:
@@ -909,7 +931,7 @@ def test_builtin_chip_facts_follow_jax_tpu_info(
         built.bf16_flops_per_s / float(baseline_info.num_lanes)
     )
     assert "tpu_info" not in {f.name for f in dataclasses.fields(chips.ChipSpec)}
-    assert json.dumps(dataclasses.asdict(built))
+    assert json.dumps(specs.to_plain_dict(dataclasses.asdict(built)))
     with pytest.raises(chips.UnsupportedChipError, match="matmul_row_tile_by_dtype"):
         built.matmul_row_tile("unknown_dtype")
 
@@ -1281,9 +1303,16 @@ def test_parallel_layout_submodule_label_and_bounds() -> None:
         {"tp": 4, "ep": 1, "pcp": 0},
         {"tp": 4, "ep": 1, "spec_tokens": -1},
         {"tp": 4, "ep": 1, "layer_groups": (0,)},
+        {"tp": None, "ep": 8},
+        {"tp": 8, "ep": 8, "dcp": None},
+        {"tp": 8, "ep": 8, "spec_tokens": None},
     ):
         with pytest.raises(errors.MegakernelConfigError):
             models.parse_parallel_layout(bad_layout)
+    parsed_null_groups = models.parse_parallel_layout(
+        {"tp": 4, "ep": 1, "layer_groups": None}
+    )
+    assert parsed_null_groups.layer_groups == ()
 
 
 def two_run_periodic(flags: list[bool]) -> bool:
@@ -1682,3 +1711,292 @@ def test_measurements_for_workload_three_tier_scoping_and_evaluate_scopes() -> N
         advisor.evaluate_scopes("kimi-k3", decode_b16_tp8, "tpu7x", cal_data)
     with pytest.raises(errors.MegakernelConfigError, match=r"source\.phase"):
         advisor.evaluate_scopes("qwen3.5-397b", prefill_wl, "tpu7x", cal_data)
+
+
+ADVISOR_MOD_LAYOUT: MappingProxyType[str, tuple[int, int]] = MappingProxyType(
+    {
+        "constants": (0, 0),
+        "specs": (0, 1),
+        "chips": (0, 2),
+        "models": (0, 3),
+        "vmem": (1, 0),
+        "spec_bridge": (1, 1),
+        "roofline": (1, 2),
+        "calibrate": (2, 0),
+        "verdict": (2, 1),
+        "regimes": (2, 2),
+        "assets": (3, 0),
+        "text_format": (3, 1),
+        "report": (3, 2),
+        "workbench": (3, 3),
+        "serve": (3, 4),
+        "cli": (3, 5),
+        "__main__": (3, 6),
+        "__init__": (3, 7),
+    }
+)
+PENDING_L3_DECOUPLING_ALLOWLIST: frozenset[tuple[str, str, str]] = frozenset(
+    {
+        ("report", "roofline", "evaluate_scopes"),
+        ("report", "vmem", "compute_per_token_vmem_bytes"),
+        ("report", "vmem", "effective_moe_mode_for_scope"),
+        ("report", "vmem", "resolve_effective_mesh"),
+        ("workbench", "vmem", "effective_pcp"),
+        ("serve", "workbench", "_build_regime_evals"),
+        ("serve", "workbench", "_calibrated_source_label"),
+    }
+)
+PENDING_L3_MUTABLE_DICTS: frozenset[str] = frozenset(
+    {
+        "report.MOE_MODE_MAP",
+        "report.SCOPE_LABELS_HTML",
+        "report.DISPLAY_SCOPE_HINTS",
+        "workbench.WORKBENCH_PHASE_DEFAULTS",
+    }
+)
+
+
+def _resolve_advisor_targets(node: ast.ImportFrom) -> list[tuple[str, tuple[str, ...]]]:
+    """Return `(dst_module, imported_names)` pairs internal to `advisor`."""
+    mod, pkg_level = node.module or "", 2
+    if (
+        (node.level == 1 and not mod)
+        or (node.level == pkg_level and mod == "advisor")
+        or (node.level == 0 and mod == "vllm_torchtpu.megakernel.advisor")
+    ):
+        return [
+            (al.name, (al.name,)) for al in node.names if al.name in ADVISOR_MOD_LAYOUT
+        ]
+    dst = ""
+    if node.level == 1:
+        dst = mod.split(".")[0]
+    elif node.level == pkg_level and mod.startswith("advisor."):
+        dst = mod.split(".")[1]
+    elif node.level == 0 and mod.startswith("vllm_torchtpu.megakernel.advisor."):
+        dst = mod.split(".")[3]
+    if dst not in ADVISOR_MOD_LAYOUT:
+        return []
+    return [(dst, tuple(al.name for al in node.names))]
+
+
+def _is_tc_expr(expr: ast.expr) -> bool:
+    """Return whether `expr` refers to `TYPE_CHECKING`."""
+    return getattr(expr, "id", getattr(expr, "attr", None)) == "TYPE_CHECKING"
+
+
+def _resolve_import_targets(node: ast.Import) -> list[tuple[str, tuple[str, ...]]]:
+    """Return `(dst_module, imported_names)` pairs for `import ...advisor.x`."""
+    prefix = "vllm_torchtpu.megakernel.advisor."
+    targets: list[tuple[str, tuple[str, ...]]] = []
+    for al in node.names:
+        if al.name.startswith(prefix):
+            dst = al.name.removeprefix(prefix).split(".")[0]
+            if dst in ADVISOR_MOD_LAYOUT:
+                targets.append((dst, (dst,)))
+    return targets
+
+
+def _scan_stmt(
+    stmt: ast.stmt, src_mod: str, *, in_tc: bool
+) -> tuple[list[tuple[str, str, str, int, bool]], bool]:
+    """Collect advisor import edges and `import_module` calls inside `stmt`."""
+    edges: list[tuple[str, str, str, int, bool]] = []
+    has_dynamic = False
+    for node in ast.walk(stmt):
+        if isinstance(node, ast.Call):
+            fn = node.func
+            if getattr(fn, "id", getattr(fn, "attr", None)) == "import_module":
+                has_dynamic = True
+        elif isinstance(node, ast.ImportFrom):
+            for dst, names in _resolve_advisor_targets(node):
+                edges.extend((src_mod, dst, sym, node.lineno, in_tc) for sym in names)
+        elif isinstance(node, ast.Import):
+            for dst, names in _resolve_import_targets(node):
+                edges.extend((src_mod, dst, sym, node.lineno, in_tc) for sym in names)
+    return edges, has_dynamic
+
+
+def _scan_module_edges(
+    py_path: Path, src_mod: str
+) -> tuple[list[tuple[str, str, str, int, bool]], bool]:
+    """Scan top-level statements of `py_path` separating `TYPE_CHECKING` blocks."""
+    tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+    edges: list[tuple[str, str, str, int, bool]] = []
+    has_dynamic = False
+    for stmt in tree.body:
+        subs = (
+            [(s, True) for s in stmt.body] + [(s, False) for s in stmt.orelse]
+            if isinstance(stmt, ast.If) and _is_tc_expr(stmt.test)
+            else [(stmt, False)]
+        )
+        for sub, in_tc in subs:
+            sub_edges, sub_dyn = _scan_stmt(sub, src_mod, in_tc=in_tc)
+            edges.extend(sub_edges)
+            has_dynamic = has_dynamic or sub_dyn
+    return edges, has_dynamic
+
+
+def _edge_violations(
+    src_mod: str, dst_mod: str, sym: str, lineno: int, *, in_tc: bool
+) -> list[str]:
+    """Validate one advisor import edge against DAG and privacy invariants."""
+    errs: list[str] = []
+    s_tier, s_rank = ADVISOR_MOD_LAYOUT[src_mod]
+    d_tier, d_rank = ADVISOR_MOD_LAYOUT[dst_mod]
+    if d_tier > s_tier:
+        errs.append(f"{src_mod}:{lineno} upward L{d_tier} import from .{dst_mod}")
+    if src_mod == "vmem" and dst_mod == "roofline":
+        errs.append(f"{src_mod}:{lineno} forbidden vmem -> roofline edge")
+    if not in_tc and src_mod != "__init__" and d_tier == s_tier and d_rank >= s_rank:
+        errs.append(f"{src_mod}:{lineno} intra-tier order error .{dst_mod}")
+    allowed = (src_mod, dst_mod, sym) in PENDING_L3_DECOUPLING_ALLOWLIST
+    if sym.startswith("_") and not allowed:
+        errs.append(f"{src_mod}:{lineno} private cross-import .{dst_mod}.{sym}")
+    if src_mod in {"report", "workbench"} and d_tier == 1 and not allowed:
+        errs.append(f"{src_mod}:{lineno} unlisted L3->L1 edge .{dst_mod}.{sym}")
+    return errs
+
+
+def test_advisor_layer_dag_and_zero_private_cross_imports() -> None:
+    """Enforce L3->L2->L1->L0 DAG, 0 specs importlib, and 0 private cross-imports."""
+    advisor_dir = Path(models.__file__).resolve().parent
+    violations: list[str] = []
+    for py_path in sorted(advisor_dir.rglob("*.py")):
+        src_mod = (
+            "assets"
+            if py_path.parent.name == "assets" and py_path.stem == "__init__"
+            else py_path.stem
+        )
+        assert src_mod in ADVISOR_MOD_LAYOUT, f"Unclassified module: {py_path}"
+        edges, has_dyn = _scan_module_edges(py_path, src_mod)
+        if src_mod == "specs" and has_dyn:
+            violations.append("specs.py still uses importlib.import_module")
+        for s_m, d_m, sym, ln, in_tc in edges:
+            violations.extend(_edge_violations(s_m, d_m, sym, ln, in_tc=in_tc))
+    assert violations == [], f"Layering/import violations: {violations}"
+
+
+def test_module_level_registries_are_immutable() -> None:
+    """Ensure L0-L2/cli dicts and ChipSpec nested dicts use immutable wrappers."""
+    mutable: list[str] = []
+    for info in sorted(pkgutil.walk_packages(advisor.__path__, advisor.__name__ + ".")):
+        mod = importlib.import_module(info.name)
+        short = info.name.rsplit(".", maxsplit=1)[-1]
+        for attr, val in vars(mod).items():
+            if not attr.startswith("__") and isinstance(val, dict):
+                qual = f"{short}.{attr}"
+                if qual not in PENDING_L3_MUTABLE_DICTS:
+                    mutable.append(qual)
+    for key, raw_p in chips.BUILTIN_CHIP_PARAMS.items():
+        _, static_sources, extras = raw_p
+        if isinstance(static_sources, dict):
+            mutable.append(f"chips.BUILTIN_CHIP_PARAMS[{key}].sources")
+        if isinstance(extras, dict):
+            mutable.append(f"chips.BUILTIN_CHIP_PARAMS[{key}].extras")
+        if isinstance(extras.topologies, dict):
+            mutable.append(f"chips.BUILTIN_CHIP_PARAMS[{key}].extras.topologies")
+    mutable.extend(
+        f"chips.BUILTIN_CHIP_SPECS[{key}].{fld}"
+        for key, cs in chips.BUILTIN_CHIP_SPECS.items()
+        for fld in ("sources", "topologies", "matmul_row_tile_by_dtype")
+        if not isinstance(getattr(cs, fld), FrozenDict)
+    )
+    assert mutable == [], f"Mutable registries found: {mutable}"
+    with pytest.raises(TypeError):
+        cast("dict[str, object]", models.MODEL_PRESETS)["__mutated__"] = object()
+
+
+def test_chipspec_to_dict_json_round_trip() -> None:
+    """Verify FrozenDict/MappingProxyType serialize via asdict, to_dict, and JSON."""
+    cs = chips.resolve_chip_spec("tpu7x")
+    assert isinstance(cs.sources, FrozenDict)
+    assert isinstance(cs.topologies, FrozenDict)
+    assert isinstance(cs.matmul_row_tile_by_dtype, FrozenDict)
+    plain_asdict = specs.to_plain_dict(dataclasses.asdict(cs))
+    parsed = json.loads(json.dumps(plain_asdict, allow_nan=False))
+    assert parsed["name"] == cs.name
+    assert parsed["topologies"]["8"] == cs.topologies[8]
+    assert json.loads(json.dumps(plain_asdict, allow_nan=False)) == parsed
+    assert specs.to_plain_dict(MappingProxyType({"k": FrozenDict({1: "a"})})) == {
+        "k": {1: "a"}
+    }
+    rep_d = verdict.advise("qwen3.5-397b", specs.WorkloadSpec(), cs).to_dict()
+    sw_d = regimes.advise_regimes("qwen3.5-397b", cs).to_dict()
+    assert json.dumps(rep_d, allow_nan=False)
+    assert json.dumps(sw_d, allow_nan=False)
+
+
+@pytest.mark.parametrize(
+    ("bad_kwargs", "match_pat"),
+    [
+        ({"default_launch_gap_val_us": -0.5}, "default_launch_gap_val_us"),
+        ({"default_launch_gap_val_us": float("nan")}, "default_launch_gap_val_us"),
+        ({"default_launch_gap_upper_us": -1.0}, "default_launch_gap_upper_us"),
+        ({"default_launch_gap_upper_us": 1.0}, "default_launch_gap_upper_us"),
+        ({"compiled_xla_gap_p50_us": -0.1}, "compiled_xla_gap_p50_us"),
+        ({"compiled_xla_gap_p90_us": 0.5}, "compiled_xla_gap_p90_us"),
+        ({"unfused_eager_gap_us": float("inf")}, "unfused_eager_gap_us"),
+        ({"unfused_eager_gap_us": -2.0}, "unfused_eager_gap_us"),
+        (
+            {"collective_latency_us_bracket": (-0.1, 2.0)},
+            r"collective_latency_us_bracket\[0\]",
+        ),
+        (
+            {"collective_latency_us_bracket": (3.0, 2.0)},
+            r"collective_latency_us_bracket\[1\]",
+        ),
+        (
+            {"collective_latency_us_bracket": (0.0, float("nan"))},
+            r"collective_latency_us_bracket\[1\]",
+        ),
+    ],
+)
+def test_cost_model_priors_post_init_validation_errors(
+    bad_kwargs: dict[str, object], match_pat: str
+) -> None:
+    """Verify CostModelPriors rejects negative, non-finite, and unordered brackets."""
+    with pytest.raises(errors.MegakernelConfigError, match=match_pat):
+        specs.CostModelPriors(**cast("dict[str, Any]", bad_kwargs))
+
+
+@pytest.mark.parametrize(
+    ("bad_kwargs", "match_pat"),
+    [
+        ({"tp_candidates": ()}, "tp_candidates"),
+        ({"tp_candidates": (0,)}, "tp_candidates"),
+        ({"tp_candidates": (True,)}, "tp_candidates"),
+        ({"equal_split_group_counts": ()}, "equal_split_group_counts"),
+        ({"equal_split_group_counts": (0,)}, "equal_split_group_counts"),
+        ({"max_dcp_power_bits": 0}, "max_dcp_power_bits"),
+        ({"recommend_high_batch": 0}, "recommend_high_batch"),
+        ({"recommend_high_ctx": 0}, "recommend_high_ctx"),
+        ({"saturation_base_batch": 0}, "saturation_base_batch"),
+        ({"saturation_batch_cap": 0}, "saturation_batch_cap"),
+    ],
+)
+def test_search_policy_post_init_validation_errors(
+    bad_kwargs: dict[str, object], match_pat: str
+) -> None:
+    """Verify SearchPolicy rejects empty grids and non-positive limits."""
+    with pytest.raises(errors.MegakernelConfigError, match=match_pat):
+        specs.SearchPolicy(**cast("dict[str, Any]", bad_kwargs))
+
+
+@pytest.mark.parametrize("field_name", ["num_layers", "num_experts", "weight_dtype"])
+def test_preset_to_model_profile_rejects_explicit_null_fields(field_name: str) -> None:
+    """Verify explicit null preset values raise MegakernelConfigError."""
+    payload = json.loads((constants.PRESETS_DIR / "models.json").read_text("utf-8"))
+    slug, raw_entry = next(iter(payload["presets"].items()))
+    bad_entry = {**raw_entry, field_name: None}
+    with pytest.raises(errors.MegakernelConfigError, match=field_name):
+        models._preset_to_model_profile(slug, bad_entry)
+
+
+def test_efficiency_from_mapping_accepts_explicit_none_defaults() -> None:
+    """Verify explicit null efficiency keys fall back to EfficiencySpec defaults."""
+    default_eff = specs.EfficiencySpec()
+    assert specs.workload_spec_from_mapping({"eta_hbm": None}).efficiency == default_eff
+    assert (
+        specs.workload_spec_from_mapping({"efficiency": {"eta_ici": None}}).efficiency
+        == default_eff
+    )

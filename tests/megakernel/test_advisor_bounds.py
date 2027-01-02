@@ -3962,3 +3962,56 @@ def test_explicit_grouped_in_hbm_marks_fused_scopes_infeasible() -> None:
     assert whole_step.reason == "moe_call_boundary"
     assert layer_group.feasible is False
     assert layer_group.reason == "moe_call_boundary"
+
+
+def test_cost_model_priors_collective_bracket_moves_roofline_and_metric() -> None:
+    """Verify collective_latency_us_bracket overrides chip bracket in both layers."""
+    q35 = advisor.resolve_model_profile("qwen3.5-397b")
+    chip = advisor.resolve_chip_spec("tpu7x")
+    wl = advisor.WorkloadSpec(
+        phase="verify", batch=16, spec_tokens=3, context=4096, tp=8, dcp=4, ep=8
+    )
+    base_rep = advisor.advise(q35, wl, chip)
+    wide_hi = chip.collective_latency_us_bracket[1] + 5.0
+    wide_priors = specs.CostModelPriors(
+        collective_latency_us_bracket=(chip.collective_latency_us_bracket[0], wide_hi)
+    )
+    wide_rep = advisor.advise(q35, wl, chip, priors=wide_priors)
+    assert wide_rep.metrics["collective_latency_us"]["band"][1] == pytest.approx(
+        wide_hi
+    )
+    base_ws = _scope_by_name(base_rep.scopes, "whole_step")
+    wide_ws = _scope_by_name(wide_rep.scopes, "whole_step")
+    assert wide_ws.step_upper_us > base_ws.step_upper_us
+
+    custom_chip = dataclasses.replace(chip, collective_latency_us_bracket=(2.0, 8.0))
+    explicit_default_priors = specs.CostModelPriors(
+        collective_latency_us_bracket=(1.0, 5.0)
+    )
+    explicit_rep = advisor.advise(q35, wl, custom_chip, priors=explicit_default_priors)
+    assert explicit_rep.metrics["collective_latency_us"]["band"][1] == pytest.approx(
+        5.0
+    )
+
+
+@pytest.mark.parametrize("bracket", [(0.1, 0.9), (0.1, 0.5)])
+def test_lat_coll_upper_clamped_to_nominal(bracket: tuple[float, float]) -> None:
+    """Verify roofline clamps lat_coll_upper to chip nominal collective latency."""
+    glm = advisor.resolve_model_profile("glm-5.2")
+    chip = advisor.resolve_chip_spec("tpu7x")
+    wl = advisor.WorkloadSpec(
+        phase="decode", batch=16, context=32768, tp=16, dcp=8, ep=16
+    )
+    nom_us = chip.collective_latency_s * 1e6
+    ref_priors = specs.CostModelPriors(collective_latency_us_bracket=(0.1, nom_us))
+    sub_priors = specs.CostModelPriors(collective_latency_us_bracket=bracket)
+    ref_sl = _scope_by_name(
+        advisor.advise(glm, wl, chip, priors=ref_priors).scopes, "single_layer"
+    )
+    sub_sl = _scope_by_name(
+        advisor.advise(glm, wl, chip, priors=sub_priors).scopes, "single_layer"
+    )
+    assert sub_sl.step_achievable_upper_us == pytest.approx(
+        ref_sl.step_achievable_upper_us
+    )
+    assert sub_sl.step_upper_us == pytest.approx(ref_sl.step_upper_us)
