@@ -278,7 +278,8 @@ def _sp_dummy_layer(attn_calls, mlp_kwargs):
     return DummyLayer()
 
 
-def _fake_tp_collectives(monkeypatch, tp, all_reduced=None):
+def _fake_tp_collectives(monkeypatch, tp, all_reduced=None, rank=0):
+    """TP rank `rank`'s view: the reduce-scatter leaves that rank's rows."""
     monkeypatch.setattr(
         patch_mod,
         "tensor_model_parallel_all_gather",
@@ -287,7 +288,9 @@ def _fake_tp_collectives(monkeypatch, tp, all_reduced=None):
     monkeypatch.setattr(
         patch_mod,
         "tensor_model_parallel_reduce_scatter",
-        lambda x, dim=0: x.narrow(dim, 0, x.shape[dim] // tp) * tp,
+        lambda x, dim=0: (
+            x.narrow(dim, rank * (x.shape[dim] // tp), x.shape[dim] // tp) * tp
+        ),
     )
 
     def all_reduce(x):
@@ -297,7 +300,7 @@ def _fake_tp_collectives(monkeypatch, tp, all_reduced=None):
 
     monkeypatch.setattr(patch_mod, "tensor_model_parallel_all_reduce", all_reduce)
     monkeypatch.setattr(patch_mod, "get_tensor_model_parallel_world_size", lambda: tp)
-    monkeypatch.setattr(patch_mod, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(patch_mod, "get_tensor_model_parallel_rank", lambda: rank)
 
 
 def test_patched_decoder_layer_forward_sequence_parallel(monkeypatch):
@@ -443,44 +446,48 @@ def _record_all_gathers(monkeypatch) -> list[int]:
     return rows
 
 
-def test_patched_decoder_layer_forward_first_layer_replicated(monkeypatch):
+@pytest.mark.parametrize("rank", [0, 1])
+def test_patched_decoder_layer_forward_first_layer_replicated(monkeypatch, rank):
     """The first layer (residual None) runs attention on the replicated rows
     without an all-gather, then the reduce-scatter and the residual both leave
-    this rank's slice for the MoE."""
+    this rank's slice for the MoE, on every TP rank."""
 
     tp = 2
-    _fake_tp_collectives(monkeypatch, tp)
+    _fake_tp_collectives(monkeypatch, tp, rank=rank)
     gathered = _record_all_gathers(monkeypatch)
     _sequence_parallel(monkeypatch, min_rows=0, fp8_gather=True)
 
     attn_calls: list[dict[str, object]] = []
     mlp_kwargs: list[dict[str, object]] = []
     layer = _sp_dummy_layer(attn_calls, mlp_kwargs)
-    layer._tpu_sp_rank = torch.tensor([0], dtype=torch.int32)
+    layer._tpu_sp_rank = torch.tensor([rank], dtype=torch.int32)
     num_tokens = 8
     chunk = num_tokens // tp
     hidden = torch.randn(num_tokens, 64)
+    mine = hidden[rank * chunk : (rank + 1) * chunk]
 
     patched_h, patched_r = patched_decoder_layer_forward(
         layer, hidden, None, torch.arange(num_tokens)
     )
 
-    attn_shard = (hidden[:chunk] * 1.05 + 1.0) * tp
+    attn_shard = (mine * 1.05 + 1.0) * tp
     torch.testing.assert_close(patched_h, attn_shard * 1.1 * 2.0)
-    torch.testing.assert_close(patched_r, hidden[:chunk] + attn_shard * 0.1)
+    torch.testing.assert_close(patched_r, mine + attn_shard * 0.1)
     assert gathered == []
     # Replicated rows reach attention unquantized, even with fp8 gather on.
     assert attn_calls == [{}]
     assert mlp_kwargs == [{"already_sequence_parallel": True}]
 
 
-def test_patched_model_forward_sequence_parallel(monkeypatch):
+@pytest.mark.parametrize("rank", [0, 1])
+def test_patched_model_forward_sequence_parallel(monkeypatch, rank):
     """The model does not chunk at entry: the first layer gets every row and
     slices them, later layers get the slice, and the final norm's output (with
-    the aux hidden states) is all-gathered back to every row."""
+    the aux hidden states) is all-gathered back to every row. Each TP rank's
+    embedding aux row is its own slice."""
 
     tp = 2
-    _fake_tp_collectives(monkeypatch, tp)
+    _fake_tp_collectives(monkeypatch, tp, rank=rank)
     gathered = _record_all_gathers(monkeypatch)
     _sequence_parallel(monkeypatch, min_rows=0)
     monkeypatch.setattr(
@@ -493,7 +500,7 @@ def test_patched_model_forward_sequence_parallel(monkeypatch):
     class Layer:
         def __init__(self):
             self.inner = _sp_dummy_layer([], [])
-            self._tpu_sp_rank = torch.tensor([0], dtype=torch.int32)
+            self._tpu_sp_rank = torch.tensor([rank], dtype=torch.int32)
             self.inner._tpu_sp_rank = self._tpu_sp_rank
 
         def __call__(self, positions, hidden_states, residual):
@@ -529,7 +536,10 @@ def test_patched_model_forward_sequence_parallel(monkeypatch):
     assert gathered == [chunk, chunk]
     assert hidden.shape == (num_tokens, 64)
     assert [a.shape for a in aux] == [(num_tokens, 64), (num_tokens, 64)]
-    torch.testing.assert_close(aux[0][:chunk], embeds[:chunk])
+    # The fake all-gather repeats this rank's slice.
+    torch.testing.assert_close(
+        aux[0][:chunk], embeds[rank * chunk : (rank + 1) * chunk]
+    )
 
 
 def _dummy_mtp(layer_rows: list[int], out_rows_divisor: int):
@@ -964,11 +974,19 @@ def test_maybe_flip_gdn_in_proj_qkvz_weight():
     assert getattr(gdn_non_pcp.in_proj_qkvz, WEIGHT_FLIPPED_ATTR, False) is True
 
 
-def test_cat768_fp8_fusion_and_weight_deletion():
+def test_cat768_fp8_fusion_and_weight_deletion(monkeypatch):
     """Verify Cat_FP8_256 fuses [gate; gate_up_proj] into 256-column-aligned FP8
     ([4096, 768] at TP=8 I=128 and [4096, 2560] at TP=1 I=1024), folds sigmoid(se_gate)
     into down_proj per-token scale, deletes original weights, and achieves cos > 0.9988.
+    A TP-sharded shared expert is not replicated: the experts skip their final
+    all-reduce and the MoE all-reduces once, with the shared expert's output.
     """
+    all_reduced: list[torch.Tensor] = []
+    monkeypatch.setattr(
+        patch_mod,
+        "tensor_model_parallel_all_reduce",
+        lambda t: all_reduced.append(t) or t,
+    )
     torch.manual_seed(0)
     hidden_dim = 4096
     n_gate = 512
@@ -1035,6 +1053,7 @@ def test_cat768_fp8_fusion_and_weight_deletion():
         down_mod.bias = None
         setattr(down_mod, WEIGHT_FLIPPED_ATTR, True)
         down_mod.quant_method = _fp8_method()
+        down_mod.tp_size = tp_size
 
         se_gate_mod = nn.Module()
         se_gate_mod.register_parameter(
@@ -1072,6 +1091,8 @@ def test_cat768_fp8_fusion_and_weight_deletion():
 
         assert maybe_setup_fused_gate_se(moe) is True
         assert getattr(moe, "_fused_gate_se_is_fp8", False) is True
+        assert moe._fused_se_is_replicated is rep_se
+        assert moe.experts.moe_config.skip_final_all_reduce is (not rep_se)
         assert moe._fused_gate_gu_fp8_weight.shape == (hidden_dim, n_gate + n_se_gu)
         assert (n_gate + n_se_gu) % 256 == 0
         assert moe._fused_gate_gu_fp8_weight.dtype == torch.float8_e4m3fn
@@ -1093,7 +1114,9 @@ def test_cat768_fp8_fusion_and_weight_deletion():
         assert cos_logits > 0.999, f"cos_logits={cos_logits}"
         assert cos_shared > 0.9988, f"cos_shared={cos_shared}"
 
+        all_reduced.clear()
         got_moe_out = patched_sparse_moe_forward(moe, x)
+        assert len(all_reduced) == (0 if rep_se else 1)
         cos_moe = F.cosine_similarity(
             got_moe_out.float().flatten(),
             (x * 0.5 + ref_shared_out).float().flatten(),
