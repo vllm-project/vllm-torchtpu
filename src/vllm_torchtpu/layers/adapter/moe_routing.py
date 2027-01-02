@@ -36,17 +36,22 @@ logger = init_logger(__name__)
 _ROUTER_TOPK = envs.TPU_MOE_ROUTER_TOPK
 
 
+# The chips where the router kernel reads the weights faster than a gather.
+_FUSED_BIAS_WEIGHTS_CHIPS = (pltpu.ChipVersion.TPU_7X, pltpu.ChipVersion.TPU_V6E)
+
+
 @torch.compiler.assume_constant_result
-def _is_tpu_7x() -> bool:
-    """True on TPU v7x; folded into each trace by assume_constant_result."""
-    return pltpu.get_tpu_info().chip_version == pltpu.ChipVersion.TPU_7X
+def _fused_bias_weights_chip() -> bool:
+    """True on TPU v7x and v6e; folded into each trace by
+    assume_constant_result."""
+    return pltpu.get_tpu_info().chip_version in _FUSED_BIAS_WEIGHTS_CHIPS
 
 
 def _use_fused_bias_weights(scores: torch.Tensor) -> bool:
-    """Use the in-kernel weight read on TPU v7x (and CPU)."""
+    """Use the in-kernel weight read on TPU v7x and v6e (and CPU)."""
     if _ROUTER_TOPK != "rowmax":
         return False
-    return scores.device.type != "tpu" or _is_tpu_7x()
+    return scores.device.type != "tpu" or _fused_bias_weights_chip()
 
 
 # The `softmax_select` of the module a model directory names

@@ -1278,6 +1278,7 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         "_readmit_trimmed_drafts",
         "_greedy_top_tokens_this_step",
         "_distributed_sampling_step_eligible",
+        "vocab_shard_sampling_eligible",
         "_candidate_sampling_step_width",
         "_finalize_hidden_states",
         "_maybe_select_logits_hidden_states",

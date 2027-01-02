@@ -38,8 +38,39 @@ class _Activation(Enum):
 
 
 @pytest.mark.parametrize("activation", ["silu", _Activation.SILU])
-def test_get_fused_moe_activation_preserves_standard_activations(activation):
-    assert get_fused_moe_activation(activation, object()) == "silu"
+@pytest.mark.parametrize("swiglu_limit", [None, 0.0])
+def test_get_fused_moe_activation_preserves_standard_activations(
+    activation, swiglu_limit
+):
+    moe_config = SimpleNamespace(swiglu_limit=swiglu_limit)
+    assert get_fused_moe_activation(activation, moe_config) == "silu"
+
+
+@pytest.mark.parametrize(
+    "swiglu_limit,expected",
+    [
+        # DeepSeek-V4 and Hy4-preview: the name the fused EP kernel matches.
+        (10.0, "silu_and_mul_with_clamp"),
+        (4.0, "silu_and_mul_with_clamp:4.0"),
+    ],
+)
+def test_get_fused_moe_activation_encodes_swiglu_limit(swiglu_limit, expected):
+    moe_config = SimpleNamespace(swiglu_limit=swiglu_limit)
+
+    assert get_fused_moe_activation("silu", moe_config) == expected
+    assert get_fused_moe_activation(_Activation.SILU, moe_config) == expected
+
+
+def test_swiglu_limit_reaches_the_quant_method_activation():
+    """The fp8 / unquantized / nvfp4 methods resolve through this mixin."""
+    layer = SimpleNamespace(
+        activation="silu", moe_config=SimpleNamespace(swiglu_limit=10.0)
+    )
+
+    assert (
+        TpuMoEActivationMixin()._resolve_tpu_activation(layer)
+        == "silu_and_mul_with_clamp"
+    )
 
 
 def _vllm_config(**additional_config):
@@ -74,7 +105,9 @@ def test_set_tpu_activation_reads_additional_config(monkeypatch, enabled, thresh
         fused_moe.logger, "warning_once", lambda msg, *a: warnings.append(msg % a)
     )
     method = _Method()
-    layer = SimpleNamespace(activation=_Activation.SILU, moe_config=None)
+    layer = SimpleNamespace(
+        activation=_Activation.SILU, moe_config=SimpleNamespace(swiglu_limit=None)
+    )
 
     expected = "silu_bf16" if enabled else "silu"
     assert method._set_tpu_activation(layer) == expected
@@ -95,7 +128,9 @@ def test_set_tpu_activation_configures_topk_weights_float32(monkeypatch, enabled
         "get_current_vllm_config_or_none",
         lambda: _vllm_config(tpu_moe_topk_weights_float32=enabled),
     )
-    layer = SimpleNamespace(activation=_Activation.SILU, moe_config=None)
+    layer = SimpleNamespace(
+        activation=_Activation.SILU, moe_config=SimpleNamespace(swiglu_limit=None)
+    )
     method, other = _Method(), _Method()
 
     # Only the silu_bf16 setting changes the activation.
@@ -112,7 +147,9 @@ def test_mxfp4_methods_resolve_silu_bf16(monkeypatch, enabled):
         "get_current_vllm_config_or_none",
         lambda: _vllm_config(tpu_moe_silu_bf16=enabled),
     )
-    layer = SimpleNamespace(activation=_Activation.SILU, moe_config=None)
+    layer = SimpleNamespace(
+        activation=_Activation.SILU, moe_config=SimpleNamespace(swiglu_limit=None)
+    )
 
     plain = VllmMxfp4MoEMethod.__new__(VllmMxfp4MoEMethod)
     assert plain._set_tpu_activation(layer) == ("silu_bf16" if enabled else "silu")
@@ -164,11 +201,14 @@ def test_get_fused_moe_activation_requires_situ_beta():
         get_fused_moe_activation("situ", moe_config)
 
 
+_NO_CLAMP = SimpleNamespace(swiglu_limit=None)
+
+
 @pytest.mark.tpu_test
 def test_get_fused_moe_activation_compiles():
     @torch.compile(fullgraph=True)
     def compiled_fn(x, activation):
-        act_str = get_fused_moe_activation(activation, None)
+        act_str = get_fused_moe_activation(activation, _NO_CLAMP)
         if act_str == "silu":
             return x * 2
         return x

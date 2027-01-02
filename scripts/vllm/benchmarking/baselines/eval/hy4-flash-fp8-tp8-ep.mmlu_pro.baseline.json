@@ -1,0 +1,6 @@
+{
+  "mmlu_pro": {
+    "exact_match,custom-extract": 0.8164285714285714,
+    "exact_match_stderr,custom-extract": 0.010226007159608547
+  }
+}

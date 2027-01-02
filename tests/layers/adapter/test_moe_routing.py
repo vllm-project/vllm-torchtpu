@@ -229,26 +229,30 @@ def test_router_topk_op_is_registered_at_import():
     assert fake_w.device == choice.device and fake_i.device == choice.device
 
 
-def test_is_tpu_7x_checks_chip_version_propagates_errors_and_compiles(monkeypatch):
-    """Real _is_tpu_7x() checks ChipVersion, propagates errors, and traces."""
+def test_fused_bias_weights_chip_checks_chip_version_propagates_errors_and_compiles(
+    monkeypatch,
+):
+    """Real _fused_bias_weights_chip() checks ChipVersion, propagates errors,
+    and traces."""
     torch = pytest.importorskip("torch")
     from jax.experimental.pallas import tpu as pltpu
 
     for chip, expected in (
         (pltpu.ChipVersion.TPU_7X, True),
-        (pltpu.ChipVersion.TPU_V6E, False),
+        (pltpu.ChipVersion.TPU_V6E, True),
+        (pltpu.ChipVersion.TPU_V5E, False),
     ):
         monkeypatch.setattr(
             pltpu, "get_tpu_info", lambda c=chip: pltpu.get_tpu_info_for_chip(c, 1)
         )
-        assert moe_routing._is_tpu_7x() is expected
+        assert moe_routing._fused_bias_weights_chip() is expected
 
     def boom():
         raise RuntimeError("tpu info unavailable")
 
     monkeypatch.setattr(pltpu, "get_tpu_info", boom)
     with pytest.raises(RuntimeError, match="tpu info unavailable"):
-        moe_routing._is_tpu_7x()
+        moe_routing._fused_bias_weights_chip()
 
     torch._dynamo.reset()
     monkeypatch.setattr(
@@ -258,7 +262,7 @@ def test_is_tpu_7x_checks_chip_version_propagates_errors_and_compiles(monkeypatc
     )
 
     def fn(x):
-        return x + 1.0 if moe_routing._is_tpu_7x() else x - 1.0
+        return x + 1.0 if moe_routing._fused_bias_weights_chip() else x - 1.0
 
     compiled = torch.compile(fn, fullgraph=True, backend="eager", dynamic=False)
     x = torch.zeros(4)
@@ -319,11 +323,12 @@ def test_rowmax_select_with_weights_on_tpu_and_compile(monkeypatch):
             layer=layer,
         )
 
-    # Trace with _is_tpu_7x unpatched so assume_constant_result is exercised.
+    # Trace with _fused_bias_weights_chip unpatched, so the trace runs
+    # assume_constant_result.
     compiled = torch.compile(run, fullgraph=True, backend="eager", dynamic=False)
     cw, ci = compiled(hidden, logits)
 
-    monkeypatch.setattr(moe_routing, "_is_tpu_7x", lambda: True)
+    monkeypatch.setattr(moe_routing, "_fused_bias_weights_chip", lambda: True)
     assert moe_routing._use_fused_bias_weights(logits)
 
     calls = []
@@ -339,7 +344,7 @@ def test_rowmax_select_with_weights_on_tpu_and_compile(monkeypatch):
     assert torch.equal(cw.cpu(), rw.cpu()) and torch.equal(ci.cpu(), ri.cpu())
 
     calls.clear()
-    monkeypatch.setattr(moe_routing, "_is_tpu_7x", lambda: False)
+    monkeypatch.setattr(moe_routing, "_fused_bias_weights_chip", lambda: False)
     assert not moe_routing._use_fused_bias_weights(logits)
     off_w, off_i = run(hidden, logits)
     assert calls == []
@@ -412,8 +417,11 @@ def test_select_experts_takes_the_router_topk_module_where_it_selects(
 
 @pytest.mark.tpu_test
 @pytest.mark.parametrize("impl", ["sort", "rowmax"])
-def test_routing_path_compiles_fullgraph(monkeypatch, impl):
-    """No graph break, no Dynamo error, on the path vLLM compiles.
+@pytest.mark.parametrize("bias", [False, True])
+def test_routing_path_compiles_fullgraph(monkeypatch, impl, bias):
+    """No graph break, no Dynamo error, on the path vLLM compiles. With a
+    score-correction bias, the weights are the unbiased sigmoid scores at the
+    ids the biased scores choose.
 
     The tensors have to be on device: torch_tpu owns the default compile
     backend, so CPU inputs abort the compile before the router is reached.
@@ -421,9 +429,16 @@ def test_routing_path_compiles_fullgraph(monkeypatch, impl):
     torch = pytest.importorskip("torch")
     torch._dynamo.reset()
     monkeypatch.setattr(moe_routing, "_ROUTER_TOPK", impl)
-    layer = _routing_layer()
+    gen = torch.Generator().manual_seed(0)
+    correction = torch.randn(512, generator=gen) / 4 if bias else None
+    scoring = "sigmoid" if bias else "softmax"
+    layer = _routing_layer(
+        scoring_func=scoring,
+        e_score_correction_bias=None if correction is None else correction.to("tpu"),
+    )
     hidden = torch.randn(16, 8, dtype=torch.bfloat16).to("tpu")
-    logits = torch.randn(16, 512).to("tpu")
+    logits_cpu = torch.randn(16, 512, generator=gen)
+    logits = logits_cpu.to("tpu")
 
     def run(h, r):
         return moe_routing.select_experts(
@@ -431,7 +446,7 @@ def test_routing_path_compiles_fullgraph(monkeypatch, impl):
             router_logits=r,
             topk=10,
             renormalize=True,
-            scoring_fn="softmax",
+            scoring_fn=scoring,
             layer=layer,
         )
 
@@ -444,6 +459,16 @@ def test_routing_path_compiles_fullgraph(monkeypatch, impl):
     got_w, got_i = compiled(hidden, logits)
     ref_w, ref_i = run(hidden, logits)
     assert torch.equal(got_w, ref_w) and torch.equal(got_i, ref_i)
+    if correction is not None:
+        scores = logits_cpu.sigmoid()
+        _, want_i = torch.topk(scores + correction, 10, dim=-1)
+        ids = got_i.cpu().long()
+        assert torch.equal(ids, want_i)
+        want_w = scores.gather(1, ids)
+        want_w = want_w / want_w.sum(-1, keepdim=True)
+        # Within one step of the weights' dtype (bf16 on a TPU).
+        eps = torch.finfo(got_w.dtype).eps
+        torch.testing.assert_close(got_w.cpu().float(), want_w, rtol=eps, atol=1e-6)
 
 
 @pytest.mark.parametrize(

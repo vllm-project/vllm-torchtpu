@@ -20,9 +20,10 @@ selection returns None and the ordinary runner and cache paths are unchanged.
 `ModelHooks` holds the runner's generic hook points, each a no-op by default
 and named for where it runs, never for a model: `on_load`,
 `profile_in_warmup`, `before_capture`,
-`after_warmup`, `try_forward`, `on_kv_cache_config`,
-`warmup_failure_is_fatal`, `sample_verify_chunk`, `verify_logits`,
-`skip_verify_precompile`, `precompile` and `get_model_all_reduce`. A factory may
+`after_warmup`, `try_forward`, `on_kv_cache_config`, `kv_cache_budget`,
+`connector_kv_caches`, `warmup_failure_is_fatal`, `sample_verify_chunk`,
+`verify_logits`, `skip_verify_precompile`, `precompile` and
+`get_model_all_reduce`. A factory may
 return a bare `ModelHooks` (the runner keeps its own inputs and cache; only
 the hooks apply) or a `ModelAdapter`, which subclasses it. `runner.model_hooks` is
 always set (`ModelHooks()` with no registration), so call sites do not branch.
@@ -36,6 +37,10 @@ receives explicit kwargs rather than consulting runner state. The optional
 hooks (`bind_draft`, `precompile_fused_inputs`, `kv_cache_memory_budget`,
 `build_attention_metadata`) are declared here with no-op defaults, so the
 runner calls them directly.
+
+`SparseMLAKVLayout` is a layer-side declaration: a model's sparse MLA layer
+class lists it as a base to tell the KV cache manager how its cache is laid
+out.
 
 The module imports no framework at load time (torch and vLLM only for type
 checking), so a model directory's import-free `register()` can call
@@ -108,6 +113,28 @@ class VerifyChunk:
     draft_chunk: Any = None
 
 
+class SparseMLAKVLayout:
+    """A sparse MLA layer that declares how its KV cache differs from pages
+    of whole blocks over the whole context.
+
+    The layer class lists this as a base and sets the attributes; the KV cache
+    manager reads them from layers of this type
+    (`kv_cache_manager.sparse_page_tokens`, `sparse_block_tokens`). A sparse
+    MLA layer of any other type keeps both defaults.
+    """
+
+    # The TP ranks that split the layer's cache by token: a rank's page holds
+    # 1/n of a block. 0: every rank keeps pages of whole blocks.
+    kv_token_shards: int = 0
+    # With `kv_token_shards`, the tokens a rank's page must hold (the layer's
+    # kernels keep the keys of a unit, such as one word of a selection mask,
+    # on one rank), so a block holds `kv_token_shards` such pages.
+    kv_shard_page_tokens: int = 0
+    # The tokens the layer's KV group keeps (vLLM gives it a sliding-window
+    # group), or None for a cache over the whole context.
+    kv_sliding_window: int | None = None
+
+
 class ModelHooks:
     """Generic runner hook points; every default leaves the runner's own
     path unchanged. Subclass and override the ones a model needs."""
@@ -138,6 +165,29 @@ class ModelHooks:
     def on_kv_cache_config(self, runner: Any, kv_cache_config: Any) -> None:
         """`initialize_kv_cache`, after the runner set its prefill checkpoint
         units and before the cache is allocated."""
+
+    def kv_cache_budget(self, runner: Any, available: int) -> int:
+        """The part of the measured KV budget (`available` bytes) the KV
+        cache may take.
+
+        A model that keeps per-block state outside its KV cache spec (side
+        buffers addressed by the block table) returns less, so the blocks
+        vLLM sizes from the budget leave room for that state.
+        """
+        del runner
+        return available
+
+    def connector_kv_caches(self, runner: Any) -> dict[str, torch.Tensor]:
+        """Per-block side buffers (first dimension: the KV block count) that
+        the host KV offload saves and loads with each block, keyed by a name
+        no KV cache layer uses; the runner registers them with the KV caches.
+
+        Only `TPURaidenOffloadingConnector` moves them: with any other KV
+        connector (P/D included) a non-empty result raises. Its host store
+        allocates them for each host block on top of `cpu_bytes_to_use`.
+        """
+        del runner
+        return {}
 
     def sample_verify_chunk(self, runner: Any, chunk: VerifyChunk) -> Any | None:
         """Top of `_sample_spec_verify_chunk`: the chunk's
