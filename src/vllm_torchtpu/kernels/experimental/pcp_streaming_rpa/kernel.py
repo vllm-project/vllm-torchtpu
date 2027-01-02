@@ -431,6 +431,9 @@ def _consume_scheduled_kv_page_multi_head(
     lean_masks=False,
     kv_valid_tokens=None,
     unroll_q_steps=True,
+    causal_sub_blocks=1,
+    causal_unmasked=False,
+    causal_full_block=False,
 ):
     """Fold one scheduled KV block into the online softmax state of all heads.
 
@@ -443,8 +446,47 @@ def _consume_scheduled_kv_page_multi_head(
     unroll_q_steps: True unrolls every Q compute step; an int unrolls that
         many steps per loop iteration. Steps unrolled together keep their own
         score temporaries in VMEM and overlap; loop iterations do not.
+    causal_sub_blocks: causal pass only; the block holds this many scheduled
+        groups side by side along the token axis (SEQ_ALONG_LANE), each with
+        its own schedule row (schedule lane = sub-block) and masks.
+    causal_unmasked: causal pass only; the caller checked that every Q row of
+        the tile sees every token of the block, so no mask is needed. The
+        arithmetic is the masked path's, so results are bit-identical.
+    causal_full_block: causal pass only; the caller checked that the Q tile
+        is full and every token slot of the block holds valid KV, so only the
+        causal position mask remains (bit-identical to the full masks).
     """
-    if causal:
+    masked_causal = causal and not causal_unmasked
+    # The causal position mask alone: validity masks select everything.
+    position_mask_only = masked_causal and causal_full_block
+    if causal_sub_blocks > 1 and masked_causal:
+        # One schedule row per sub-block; consumer fields are shared.
+        q_global_start = sched_vmem_ref[
+            consumer_rank, 0, RuntimeScheduleField.Q_GLOBAL_START
+        ]
+        q_hbm_offset = sched_vmem_ref[
+            consumer_rank, 0, RuntimeScheduleField.Q_HBM_OFFSET
+        ]
+        q_tile_size = sched_vmem_ref[consumer_rank, 0, RuntimeScheduleField.Q_TILE_SIZE]
+        sub_kv_global_starts = [
+            sched_vmem_ref[consumer_rank, sub, RuntimeScheduleField.KV_GLOBAL_START]
+            for sub in range(causal_sub_blocks)
+        ]
+        sub_entry_valid = [
+            sched_vmem_ref[consumer_rank, sub, RuntimeScheduleField.REQ_ID] != -1
+            for sub in range(causal_sub_blocks)
+        ]
+        # Valid token count of each group, 0 for an empty group (scalars, so
+        # the vector masks below select integers, never booleans).
+        sub_kv_valid_lens = [
+            jnp.where(
+                sub_entry_valid[sub],
+                sched_vmem_ref[consumer_rank, sub, RuntimeScheduleField.KV_VALID_LEN],
+                0,
+            )
+            for sub in range(causal_sub_blocks)
+        ]
+    elif masked_causal:
         q_global_start = sched_vmem_ref[
             consumer_rank, lane, RuntimeScheduleField.Q_GLOBAL_START
         ]
@@ -469,6 +511,17 @@ def _consume_scheduled_kv_page_multi_head(
         kv_block_tokens = kv_vmem_ref.shape[1] * page_size
     num_q_compute_blocks = q_vmem_ref.shape[0] // q_compute_size
     compute_dtype = q_vmem_ref.dtype
+    sub_block_tokens = kv_block_tokens // causal_sub_blocks
+
+    def _in_later_sub_block(kv_pos_in_block):
+        return kv_pos_in_block >= sub_block_tokens
+
+    def _sub_block_token_valid(kv_pos_in_block):
+        """Token slots of a multi-group block that hold their group's KV."""
+        later = _in_later_sub_block(kv_pos_in_block)
+        offset = jnp.where(later, kv_pos_in_block - sub_block_tokens, kv_pos_in_block)
+        valid_len = jnp.where(later, sub_kv_valid_lens[1], sub_kv_valid_lens[0])
+        return offset < valid_len
 
     def _consume_kv_head(k, v, kv_head_idx):
         if k_scale is not None and not fp8_k:
@@ -478,10 +531,13 @@ def _consume_scheduled_kv_page_multi_head(
         if not causal and not q_prescaled:
             k = k * sm_scale
         v_masked = None
-        if causal and lean_masks:
+        if masked_causal and lean_masks and not position_mask_only:
             kv_sequence_axis = 1 if kv_layout == KVLayout.SEQ_ALONG_LANE else 0
             kv_input_pos = lax.broadcasted_iota(jnp.int32, v.shape, kv_sequence_axis)
-            v_masked = jnp.where(kv_input_pos < kv_valid_len, v, 0.0)
+            if causal_sub_blocks > 1:
+                v_masked = jnp.where(_sub_block_token_valid(kv_input_pos), v, 0.0)
+            else:
+                v_masked = jnp.where(kv_input_pos < kv_valid_len, v, 0.0)
 
         def _q_compute_loop(q_compute_idx, carry):
             del carry
@@ -513,7 +569,11 @@ def _consume_scheduled_kv_page_multi_head(
                 :,
             ][...]
 
-            if causal:
+            if position_mask_only:
+                q_row = q_start + lax.broadcasted_iota(
+                    jnp.int32, (q_compute_size, q_per_kv, 1), 0
+                )
+            elif masked_causal:
                 q_row = q_start + lax.broadcasted_iota(
                     jnp.int32, (q_compute_size, q_per_kv, 1), 0
                 )
@@ -521,7 +581,10 @@ def _consume_scheduled_kv_page_multi_head(
                     jnp.int32, (1, 1, kv_block_tokens), 2
                 )
                 q_valid = q_row < q_tile_size
-                kv_valid = kv_local_pos < kv_valid_len
+                if causal_sub_blocks > 1:
+                    kv_valid = _sub_block_token_valid(kv_local_pos)
+                else:
+                    kv_valid = kv_local_pos < kv_valid_len
                 if lean_masks:
                     v_compute = v_masked
                 else:
@@ -548,7 +611,7 @@ def _consume_scheduled_kv_page_multi_head(
                 kv_token = lax.broadcasted_iota(jnp.int32, (1, 1, kv_block_tokens), 2)
                 scores = jnp.where(kv_token < kv_valid_tokens, scores, -jnp.inf)
 
-            if causal:
+            if masked_causal:
                 if not q_prescaled:
                     scores = scores * sm_scale
                 q_interleave = interleave_size
@@ -559,30 +622,63 @@ def _consume_scheduled_kv_page_multi_head(
                     pcp_size=pcp_size,
                     interleave_size=q_interleave,
                 )
-                kv_chunk_idx = lax.div(kv_local_pos, q_interleave)
-                kv_chunk_offset = lax.rem(kv_local_pos, q_interleave)
-                kv_pos = (
-                    kv_global_start
-                    + kv_chunk_idx * pcp_size * q_interleave
-                    + kv_chunk_offset
-                )
-                entry_valid = req_id != -1
-                row_active = jnp.logical_and(entry_valid, q_valid)
-                mask = jnp.logical_and(
-                    jnp.logical_and(q_pos >= kv_pos, kv_valid), q_valid
-                )
-                scores = jnp.where(mask, scores, -jnp.inf)
-                scores = jnp.where(row_active, scores, 0.0)
+                if causal_sub_blocks > 1:
+                    kv_block_pos = lax.broadcasted_iota(
+                        jnp.int32, (1, 1, kv_block_tokens), 2
+                    )
+                    later = _in_later_sub_block(kv_block_pos)
+                    kv_offset = jnp.where(
+                        later, kv_block_pos - sub_block_tokens, kv_block_pos
+                    )
+                    kv_pos = (
+                        jnp.where(
+                            later, sub_kv_global_starts[1], sub_kv_global_starts[0]
+                        )
+                        + lax.div(kv_offset, q_interleave) * pcp_size * q_interleave
+                        + lax.rem(kv_offset, q_interleave)
+                    )
+                    entry_valid = jnp.logical_or(sub_entry_valid[0], sub_entry_valid[1])
+                elif position_mask_only:
+                    kv_block_pos = lax.broadcasted_iota(
+                        jnp.int32, (1, 1, kv_block_tokens), 2
+                    )
+                    kv_pos = (
+                        kv_global_start
+                        + lax.div(kv_block_pos, q_interleave) * pcp_size * q_interleave
+                        + lax.rem(kv_block_pos, q_interleave)
+                    )
+                else:
+                    kv_chunk_idx = lax.div(kv_local_pos, q_interleave)
+                    kv_chunk_offset = lax.rem(kv_local_pos, q_interleave)
+                    kv_pos = (
+                        kv_global_start
+                        + kv_chunk_idx * pcp_size * q_interleave
+                        + kv_chunk_offset
+                    )
+                    entry_valid = req_id != -1
+                if position_mask_only:
+                    scores = jnp.where(q_pos >= kv_pos, scores, -jnp.inf)
+                else:
+                    # Every branch above that reaches here sets entry_valid.
+                    # pyrefly: ignore[unbound-name]
+                    row_active = jnp.logical_and(entry_valid, q_valid)
+                    mask = jnp.logical_and(
+                        jnp.logical_and(q_pos >= kv_pos, kv_valid), q_valid
+                    )
+                    scores = jnp.where(mask, scores, -jnp.inf)
+                    scores = jnp.where(row_active, scores, 0.0)
+            elif causal and not q_prescaled:
+                scores = scores * sm_scale
 
             m_curr = jnp.max(scores, axis=2, keepdims=True)
-            if causal:
+            if masked_causal and not position_mask_only:
                 m_next = jnp.where(row_active, jnp.maximum(m_head, m_curr), m_head)
             else:
                 m_next = jnp.maximum(m_head, m_curr)
             m_next_broadcast = broadcast_minor(m_next, scores.shape)
             p = jnp.exp(scores - m_next_broadcast)
             alpha = jnp.exp(m_head - m_next)
-            if causal:
+            if masked_causal and not position_mask_only:
                 p = jnp.where(row_active, p, 0.0)
                 alpha = jnp.where(row_active, alpha, 1.0)
             l_next = alpha * l_head + jnp.sum(p, axis=2, keepdims=True)
@@ -1361,6 +1457,101 @@ def _load_local_current_or_boundary_kv_all_heads_packed(
         load.wait()
 
 
+def _load_local_causal_sub_block_seq_along_lane(
+    current_kv_ref,
+    kv_cache_ref,
+    kv_vmem_ref,
+    sem,
+    sched_vmem_ref,
+    sub_block,
+    *,
+    page_size,
+):
+    """Load one group of a multi-group causal block into ring slot 0.
+
+    The group's schedule row is schedule lane `sub_block`; its tokens land at
+    [sub_block * page_size, +page_size) of the slot's token (lane) axis.
+    Same sources as _load_local_current_or_boundary_kv_all_heads_packed: the
+    old paged cache for a history-boundary group, else the fresh KV rows.
+    """
+    kv_hbm_offset = sched_vmem_ref[0, sub_block, RuntimeScheduleField.KV_HBM_OFFSET]
+    kv_valid_len = sched_vmem_ref[0, sub_block, RuntimeScheduleField.KV_VALID_LEN]
+    load_history_boundary = kv_hbm_offset < 0
+    local_page_idx = sched_vmem_ref[0, sub_block, RuntimeScheduleField.KV_PAGE_IDX]
+    token_offset = sub_block * page_size
+
+    @pl.when(load_history_boundary)
+    def _load_history_boundary_page():
+        load = pltpu.make_async_copy(
+            src_ref=kv_cache_ref.at[0, local_page_idx, :, :, :, :],
+            dst_ref=kv_vmem_ref.at[0, 0, :, :, :, pl.ds(token_offset, page_size)],
+            sem=sem,
+        )
+        load.start()
+        load.wait()
+
+    @pl.when(jnp.logical_and(~load_history_boundary, kv_valid_len > 0))
+    def _load_current_kv():
+        _copy_hnd_token_slice(
+            current_kv_ref,
+            kv_vmem_ref.at[0, 0],
+            kv_hbm_offset,
+            token_offset,
+            kv_valid_len,
+            sem,
+            source_hbm=True,
+            destination_hbm=False,
+        )
+
+
+def _causal_block_mask_state(
+    sched_vmem_ref,
+    consumer_rank,
+    *,
+    sub_blocks,
+    q_block_size,
+    page_size,
+    pcp_size,
+    interleave_size,
+):
+    """(full, visible) scalars for the causal block of this round.
+
+    full: the Q tile is full and every group of the block holds a full page
+    of valid tokens, so the row and token validity masks select everything
+    and only the causal position mask is left. visible: also the block's last
+    token precedes the tile's first Q position (Q positions grow with the
+    row), so every mask selects everything. Either way the reduced update
+    gives the same bits as the fully masked one.
+    """
+    q_global_start = sched_vmem_ref[
+        consumer_rank, 0, RuntimeScheduleField.Q_GLOBAL_START
+    ]
+    q_tile_size = sched_vmem_ref[consumer_rank, 0, RuntimeScheduleField.Q_TILE_SIZE]
+    last = page_size - 1
+    last_token_offset = (
+        last // interleave_size
+    ) * pcp_size * interleave_size + last % interleave_size
+    full = q_tile_size == q_block_size
+    visible = full
+    for sub in range(sub_blocks):
+        req_id = sched_vmem_ref[consumer_rank, sub, RuntimeScheduleField.REQ_ID]
+        kv_global_start = sched_vmem_ref[
+            consumer_rank, sub, RuntimeScheduleField.KV_GLOBAL_START
+        ]
+        kv_valid_len = sched_vmem_ref[
+            consumer_rank, sub, RuntimeScheduleField.KV_VALID_LEN
+        ]
+        group_full = jnp.logical_and(req_id != -1, kv_valid_len == page_size)
+        full = jnp.logical_and(full, group_full)
+        visible = jnp.logical_and(
+            visible,
+            jnp.logical_and(
+                group_full, kv_global_start + last_token_offset <= q_global_start
+            ),
+        )
+    return full, visible
+
+
 def _load_local_history_kv_block_packed(
     kv_cache_ref,
     kv_vmem_ref,
@@ -1459,6 +1650,8 @@ def _run_pcp_page_groups_multi_head(
     fp8_k=False,
     fp8_v=False,
     lean=False,
+    causal_kv_groups=1,
+    causal_fast_blocks=False,
 ):
     """Run every active page group of one pass.
 
@@ -1469,6 +1662,13 @@ def _run_pcp_page_groups_multi_head(
     q_prescale multiplies each loaded Q tile by this power of two (sm_scale).
     lean skips the history pass's unused per-round schedule staging and uses
     the reduced causal masks.
+    causal_kv_groups (causal pass, 1 or 2): consecutive groups of a tile's
+    causal schedule that one ring round carries side by side and one
+    online-softmax update consumes (SEQ_ALONG_LANE with lean only). The page
+    group loop then runs over blocks of that many groups.
+    causal_fast_blocks (causal pass): update blocks that every Q row of the
+    tile fully sees without masks, and blocks of a full Q tile whose token
+    slots are all valid with the causal position mask only (bit-identical).
     """
     if state_mode not in ("current", "history"):
         raise ValueError(f"Unsupported PCP state mode: {state_mode}")
@@ -1477,6 +1677,20 @@ def _run_pcp_page_groups_multi_head(
         raise NotImplementedError(
             "The causal PCP pass consumes one page per ring round."
         )
+    if causal_kv_groups not in (1, 2):
+        raise NotImplementedError(
+            f"causal_kv_groups must be 1 or 2, got {causal_kv_groups}."
+        )
+    if causal_kv_groups > 1 and not (
+        causal and lean and kv_layout == KVLayout.SEQ_ALONG_LANE and lane == 0
+    ):
+        raise NotImplementedError(
+            "Multi-group causal blocks need the causal pass, lean masks, a "
+            "SEQ_ALONG_LANE cache and one schedule lane."
+        )
+    if causal_fast_blocks and not causal:
+        raise ValueError("causal_fast_blocks applies to the causal pass only.")
+    causal_groups = causal_kv_groups if causal else 1
     history_blocks = state_mode == "history" and (kv_pages_per_block > 1 or lean)
     q_steps = q_vmem_ref.shape[0] // q_compute_size
     unroll_q_steps = True if q_unroll is None or q_unroll >= q_steps else q_unroll
@@ -1522,18 +1736,38 @@ def _run_pcp_page_groups_multi_head(
         plan_values = plan_vmem_ref[...]
         block_table_values = block_table_vmem_ref[...]
 
-        _stage_schedule_step_from_tile_plan(
-            plan_values,
-            block_table_values,
-            sched_vmem_ref,
-            group_in_tile,
-            jnp.array(0, dtype=jnp.int32),
-            state_mode=state_mode,
-            pcp_size=pcp_size,
-            page_size=page_size,
-            interleave_size=interleave_size,
-            lane=lane,
-        )
+        def _stage_causal_groups(source_rank):
+            # Group (block index * groups + sub-block) goes to schedule lane
+            # sub-block. Consumer fields do not depend on the source rank.
+            for sub in range(causal_groups):
+                _stage_schedule_step_from_tile_plan(
+                    plan_values,
+                    block_table_values,
+                    sched_vmem_ref,
+                    group_in_tile * causal_groups + sub,
+                    source_rank,
+                    state_mode=state_mode,
+                    pcp_size=pcp_size,
+                    page_size=page_size,
+                    interleave_size=interleave_size,
+                    lane=sub,
+                )
+
+        if causal_groups > 1:
+            _stage_causal_groups(my_id)
+        else:
+            _stage_schedule_step_from_tile_plan(
+                plan_values,
+                block_table_values,
+                sched_vmem_ref,
+                group_in_tile,
+                jnp.array(0, dtype=jnp.int32),
+                state_mode=state_mode,
+                pcp_size=pcp_size,
+                page_size=page_size,
+                interleave_size=interleave_size,
+                lane=lane,
+            )
         q_hbm_offset = sched_vmem_ref[my_id, lane, RuntimeScheduleField.Q_HBM_OFFSET]
         group_o_hbm_offset = q_hbm_offset
         group_q_tile_size = sched_vmem_ref[
@@ -1614,6 +1848,18 @@ def _run_pcp_page_groups_multi_head(
                 page_size=page_size,
                 kv_layout=kv_layout,
             )
+        elif causal_groups > 1:
+            # The groups were staged with this rank as the source above.
+            for sub in range(causal_groups):
+                _load_local_causal_sub_block_seq_along_lane(
+                    current_kv_ref,
+                    kv_cache_ref,
+                    kv_group_ref,
+                    local_dma_sem,
+                    sched_vmem_ref,
+                    sub,
+                    page_size=page_size,
+                )
         else:
             _stage_schedule_step_from_tile_plan(
                 plan_values,
@@ -1658,7 +1904,13 @@ def _run_pcp_page_groups_multi_head(
             curr_slot = lax.rem(round_idx, KV_RING_SLOTS)
             src_rank = lax.rem(my_id + pcp_size - round_idx, pcp_size)
 
-            if not history_blocks:
+            if causal_groups > 1:
+
+                @pl.when(round_idx > 0)
+                def _load_round_causal_schedules():
+                    _stage_causal_groups(src_rank)
+
+            elif not history_blocks:
 
                 @pl.when(round_idx > 0)
                 def _load_round_schedule():
@@ -1698,7 +1950,45 @@ def _run_pcp_page_groups_multi_head(
             def _start_remote_copy():
                 remote_op.start()
 
-            if state_mode == "current":
+            if causal_groups > 1:
+                # Each group captures its own rows from its token range of
+                # the slot (SEQ_ALONG_LANE only).
+                for sub in range(causal_groups):
+                    sub_capture_len = sched_vmem_ref[
+                        my_id, sub, RuntimeScheduleField.CAPTURE_LEN
+                    ]
+                    sub_capture_src_offset = jnp.maximum(
+                        sched_vmem_ref[
+                            my_id, sub, RuntimeScheduleField.CAPTURE_SRC_OFFSET
+                        ],
+                        0,
+                    )
+                    sub_capture_dst_offset = jnp.maximum(
+                        sched_vmem_ref[
+                            my_id, sub, RuntimeScheduleField.CAPTURE_DST_OFFSET
+                        ],
+                        0,
+                    )
+
+                    @pl.when(sub_capture_len > 0)
+                    def _capture_group_hnd(
+                        sub=sub,
+                        sub_capture_len=sub_capture_len,
+                        sub_capture_src_offset=sub_capture_src_offset,
+                        sub_capture_dst_offset=sub_capture_dst_offset,
+                    ):
+                        _copy_hnd_token_slice(
+                            kv_group_ref.at[curr_slot, 0],
+                            captured_kv_ref,
+                            sub_capture_src_offset + sub * page_size,
+                            sub_capture_dst_offset,
+                            sub_capture_len,
+                            capture_dma_sem,
+                            source_hbm=False,
+                            destination_hbm=True,
+                        )
+
+            elif state_mode == "current":
                 capture_src_offset = sched_vmem_ref[
                     my_id, lane, RuntimeScheduleField.CAPTURE_SRC_OFFSET
                 ]
@@ -1773,7 +2063,32 @@ def _run_pcp_page_groups_multi_head(
                 lean_masks=lean and causal,
                 unroll_q_steps=unroll_q_steps,
             )
-            if history_blocks and kv_pages_per_block > 1:
+            if causal_groups > 1:
+                consume = functools.partial(consume, causal_sub_blocks=causal_groups)
+            if causal_fast_blocks:
+                full_block, visible_block = _causal_block_mask_state(
+                    sched_vmem_ref,
+                    my_id,
+                    sub_blocks=causal_groups,
+                    q_block_size=q_vmem_ref.shape[0],
+                    page_size=page_size,
+                    pcp_size=pcp_size,
+                    interleave_size=interleave_size,
+                )
+
+                @pl.when(visible_block)
+                def _consume_visible_block():
+                    consume(causal_unmasked=True)
+
+                @pl.when(jnp.logical_and(full_block, jnp.logical_not(visible_block)))
+                def _consume_full_block():
+                    consume(causal_full_block=True)
+
+                @pl.when(jnp.logical_not(full_block))
+                def _consume_masked_block():
+                    consume()
+
+            elif history_blocks and kv_pages_per_block > 1:
                 full_block = history_valid_pages == kv_pages_per_block
 
                 @pl.when(full_block)
@@ -1832,6 +2147,9 @@ def _run_pcp_page_groups_multi_head(
         else:
             num_groups_field = TilePlanField.HISTORY_NUM_GROUPS
         tile_num_groups = _tile_plan_value_static(plan_values, 0, num_groups_field)
+        if causal_groups > 1:
+            # The loop runs over blocks of causal_groups groups.
+            tile_num_groups = (tile_num_groups + causal_groups - 1) // causal_groups
         store_q_tile_size = jnp.where(
             group_in_tile == tile_num_groups - 1,
             group_q_tile_size,
@@ -1926,6 +2244,8 @@ def _pcp_streaming_attention_current_state_page_groups_multi_head_kernel(
     pcp_axis_name,
     q_prescale=None,
     lean=False,
+    causal_kv_groups=1,
+    causal_fast_blocks=False,
 ):
     """Current-chunk causal PCP body that only materializes online state."""
     for lane in range(num_lanes):
@@ -1978,6 +2298,8 @@ def _pcp_streaming_attention_current_state_page_groups_multi_head_kernel(
             state_mode="current",
             q_prescale=q_prescale,
             lean=lean,
+            causal_kv_groups=causal_kv_groups,
+            causal_fast_blocks=causal_fast_blocks,
         )
 
 
@@ -2230,6 +2552,8 @@ def _pcp_streaming_attention_current_state_page_groups_multi_head_pallas_call(
     pcp_axis_name: str = AXIS,
     q_prescale: float | None = None,
     lean: bool = False,
+    causal_kv_groups: int = 1,
+    causal_fast_blocks: bool = False,
 ):
     local_tokens = q_multi_head.shape[0]
     kv_heads = q_multi_head.shape[1]
@@ -2239,6 +2563,14 @@ def _pcp_streaming_attention_current_state_page_groups_multi_head_pallas_call(
         packed_kv_groups = current_kv_local.shape[0]
         page_size = kv_cache_local.shape[-1]
         kv_vmem_shape = (KV_RING_SLOTS, 1, *kv_cache_local.shape[2:])
+        if causal_kv_groups > 1:
+            # One ring slot holds the block's groups side by side.
+            kv_vmem_shape = (
+                KV_RING_SLOTS,
+                1,
+                *kv_cache_local.shape[2:-1],
+                causal_kv_groups * page_size,
+            )
         captured_kv_hbm_shape = (
             *current_kv_local.shape[:-1],
             local_tokens * pcp_size,
@@ -2300,6 +2632,8 @@ def _pcp_streaming_attention_current_state_page_groups_multi_head_pallas_call(
             pcp_axis_name=pcp_axis_name,
             q_prescale=q_prescale,
             lean=lean,
+            causal_kv_groups=causal_kv_groups,
+            causal_fast_blocks=causal_fast_blocks,
         ),
         out_shape=(
             jax.ShapeDtypeStruct(state_lm_hbm_shape, jnp.float32),
@@ -2337,7 +2671,11 @@ def _pcp_streaming_attention_current_state_page_groups_multi_head_pallas_call(
                 pltpu.VMEM(tile_ids.shape, tile_ids.dtype),
                 pltpu.VMEM(group_starts.shape, group_starts.dtype),
                 pltpu.VMEM(
-                    (pcp_size, num_lanes, RuntimeScheduleField.PACKED_NUM_FIELDS),
+                    (
+                        pcp_size,
+                        max(num_lanes, causal_kv_groups),
+                        RuntimeScheduleField.PACKED_NUM_FIELDS,
+                    ),
                     tile_plan.dtype,
                 ),
                 pltpu.VMEM(
@@ -2353,8 +2691,7 @@ def _pcp_streaming_attention_current_state_page_groups_multi_head_pallas_call(
         compiler_params=pltpu.CompilerParams(
             vmem_limit_bytes=pltpu.get_tpu_info().vmem_capacity_bytes
         ),
-        name="pcp_streaming_attention_current_state_page_groups_multi_head"
-        + ("_lean" if lean else ""),
+        name=current_kernel_name(causal_kv_groups, causal_fast_blocks, lean),
     )(
         pass_meta,
         q_multi_head,
@@ -2364,6 +2701,18 @@ def _pcp_streaming_attention_current_state_page_groups_multi_head_pallas_call(
         block_tables,
         tile_ids,
         group_starts,
+    )
+
+
+def current_kernel_name(causal_kv_groups: int, fast_blocks: bool, lean: bool) -> str:
+    """Name of the causal pass's Pallas kernel: groups per causal block,
+    unmasked fully visible blocks and lean show as the suffixes ``_g{N}``
+    (N > 1), ``_fb`` and ``_lean``."""
+    return (
+        "pcp_streaming_attention_current_state_page_groups_multi_head"
+        + (f"_g{causal_kv_groups}" if causal_kv_groups > 1 else "")
+        + ("_fb" if fast_blocks else "")
+        + ("_lean" if lean else "")
     )
 
 
@@ -2782,6 +3131,8 @@ def pcp_streaming_attention_page_groups_packed_local_from_metadata(
     history_q_compute_size: int | None = None,
     history_q_unroll: int | None = None,
     lean: bool = False,
+    causal_kv_groups: int = 1,
+    causal_fast_blocks: bool = False,
 ):
     """Generate the narrow metadata schedule and run split PCP RPA.
 
@@ -2842,6 +3193,16 @@ def pcp_streaming_attention_page_groups_packed_local_from_metadata(
             SEQ_ALONG_LANE cache with unit scales to the history matmuls
             without dequantizing; skip the history pass's unused per-round
             schedule staging; and in the current pass mask only scores and V.
+        causal_kv_groups: consecutive groups of each tile's causal schedule
+            (one page-sized block of each source rank's fresh or boundary KV)
+            folded into one online-softmax update of the current pass, 1 or
+            2. Two need lean and a SEQ_ALONG_LANE cache (else one is used);
+            they halve the ring rounds and state updates, and change rounding
+            like a two-page history block.
+        causal_fast_blocks: in the current pass, update blocks that every Q
+            row of the tile fully sees without causal masks, and fully valid
+            blocks of a full Q tile with the position mask only.
+            Bit-identical.
 
     Returns:
         A pair of local attention output and updated local KV cache.
@@ -2907,6 +3268,25 @@ def pcp_streaming_attention_page_groups_packed_local_from_metadata(
     fp8_operands = lean and fp8_cache and kv_layout == KVLayout.SEQ_ALONG_LANE
     fp8_k = fp8_operands and q_prescale is not None and k_scale in (None, 1.0)
     fp8_v = fp8_operands and v_scale in (None, 1.0)
+    causal_kv_groups = int(causal_kv_groups)
+    if causal_kv_groups not in (1, 2):
+        raise ValueError(
+            f"PCP causal KV groups per update must be 1 or 2, got {causal_kv_groups}."
+        )
+    causal_block_request = causal_kv_groups
+    if causal_kv_groups > 1 and not (lean and kv_layout == KVLayout.SEQ_ALONG_LANE):
+        causal_kv_groups = 1
+    causal_fast_blocks = bool(causal_fast_blocks)
+    if causal_block_request != 1 or causal_fast_blocks:
+        logger.info_once(
+            "PCP streaming attention causal block: %d groups of %d tokens per "
+            "update (requested %d), fully visible blocks unmasked %s, kernel %s",
+            causal_kv_groups,
+            page_size,
+            causal_block_request,
+            "on" if causal_fast_blocks else "off",
+            current_kernel_name(causal_kv_groups, causal_fast_blocks, lean),
+        )
     # Once per block this process traces: what the history pass runs with.
     logger.info_once(
         "PCP streaming attention history block: %d KV pages of %d tokens "
@@ -2946,6 +3326,7 @@ def pcp_streaming_attention_page_groups_packed_local_from_metadata(
         q_block_size=q_block_size,
         num_lanes=num_lanes,
         history_pages_per_group=history_kv_pages,
+        current_groups_per_block=causal_kv_groups,
     )
 
     m_state, l_state, acc_state, captured_kv_local = (
@@ -2970,6 +3351,8 @@ def pcp_streaming_attention_page_groups_packed_local_from_metadata(
             pcp_axis_name=pcp_axis_name,
             q_prescale=q_prescale,
             lean=lean,
+            causal_kv_groups=causal_kv_groups,
+            causal_fast_blocks=causal_fast_blocks,
         )
     )
     kv_cache_local = write_captured_kv_to_local_cache(

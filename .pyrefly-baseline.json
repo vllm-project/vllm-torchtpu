@@ -138,11 +138,6 @@
     {
       "path": "src/vllm_torchtpu/kernels/experimental/pcp_streaming_rpa/kernel.py",
       "name": "unbound-name",
-      "concise_description": "`q_valid` may be uninitialized"
-    },
-    {
-      "path": "src/vllm_torchtpu/kernels/experimental/pcp_streaming_rpa/kernel.py",
-      "name": "unbound-name",
       "concise_description": "`kv_valid` may be uninitialized"
     },
     {

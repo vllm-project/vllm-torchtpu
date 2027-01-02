@@ -738,12 +738,15 @@ def sharded_pcp_ragged_paged_attention(
     history_q_compute_size: int | None = None,
     history_q_unroll: int | None = None,
     lean: bool = False,
+    causal_kv_groups: int = 1,
+    causal_fast_blocks: bool = False,
 ):
     """Runs streaming PCP RPA over local Q/K/V shards.
 
     history_kv_pages / history_q_compute_size / history_q_unroll / lean select
-    the history-pass KV block and the reduced per-page vector work (see
-    pcp_streaming_attention_page_groups_packed_local_from_metadata).
+    the history-pass KV block and the reduced per-page vector work;
+    causal_kv_groups / causal_fast_blocks the current (causal) pass's block
+    (see pcp_streaming_attention_page_groups_packed_local_from_metadata).
     """
     if attention_sink is not None:
         raise NotImplementedError("PCP RPA does not support attention sinks.")
@@ -929,6 +932,8 @@ def sharded_pcp_ragged_paged_attention(
                 history_q_compute_size=history_q_compute_size,
                 history_q_unroll=history_q_unroll,
                 lean=lean,
+                causal_kv_groups=causal_kv_groups,
+                causal_fast_blocks=causal_fast_blocks,
             )
         )
         output = output[:, :, :q_per_kv, :]

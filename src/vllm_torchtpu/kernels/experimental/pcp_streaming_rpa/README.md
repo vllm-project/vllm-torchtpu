@@ -115,7 +115,12 @@ The production path is intentionally narrow:
   divisible by `cp_kv_cache_interleave_size`.
 - `q_block_size` must be a multiple of the interleave size.
 - The metadata schedule path supports `num_lanes == 1`. The current pass
-  streams one KV page per ring round; the history pass streams
+  streams one KV page per ring round (`TPU_PCP_ATTN_CAUSAL_KV_GROUPS=2`: two
+  consecutive groups of the tile's causal schedule side by side, one
+  online-softmax update per round; `TPU_PCP_ATTN_CAUSAL_FAST_BLOCKS=1`: blocks
+  every Q row of the tile fully sees skip the causal masks and fully valid
+  blocks of a full tile keep only the position mask, bit-identical;
+  kernel suffixes `_g2`, `_fb`); the history pass streams
   `history_kv_pages` local pages per round and updates the online-softmax
   state once per such block. vLLM serving sets it from
   `additional_config["tpu_pcp_attn_kv_pages"]` (default `auto`: two pages on

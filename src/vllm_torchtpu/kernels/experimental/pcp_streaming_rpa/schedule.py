@@ -123,6 +123,7 @@ def build_pcp_streaming_schedule_inputs_from_metadata_jax(
     q_block_size: int,
     num_lanes: int = 1,
     history_pages_per_group: int = 1,
+    current_groups_per_block: int = 1,
 ):
     """Build the single production current/history tile plan with JAX ops.
 
@@ -131,7 +132,9 @@ def build_pcp_streaming_schedule_inputs_from_metadata_jax(
     remain request-absolute. The result is always the compact tile plan consumed
     by the production Pallas kernels; there is no dense schedule fallback.
     Each history group covers ``history_pages_per_group`` full virtual pages
-    (the tile's last group may cover fewer).
+    (the tile's last group may cover fewer). The current pass's page group
+    indices count blocks of ``current_groups_per_block`` causal groups (the
+    tile plan keeps each tile's group count).
     """
     import jax.numpy as jnp
 
@@ -143,9 +146,12 @@ def build_pcp_streaming_schedule_inputs_from_metadata_jax(
     q_block_size = int(q_block_size)
     num_lanes = int(num_lanes)
     history_pages_per_group = int(history_pages_per_group)
+    current_groups_per_block = int(current_groups_per_block)
 
     if history_pages_per_group < 1:
         raise ValueError("history_pages_per_group must be positive.")
+    if current_groups_per_block < 1:
+        raise ValueError("current_groups_per_block must be positive.")
     if num_lanes != 1:
         raise NotImplementedError(
             "PCP streaming JAX metadata schedule only supports num_lanes == 1."
@@ -419,7 +425,13 @@ def build_pcp_streaming_schedule_inputs_from_metadata_jax(
         meta = jnp.stack((active_count, jnp.sum(num_groups, dtype=jnp.int32)))
         return padded_ids, padded_starts, meta
 
-    current_ids, current_starts, current_meta = _compact_pass(current_num_groups)
+    if current_groups_per_block > 1:
+        current_ids, current_starts, current_meta = _compact_pass(
+            (current_num_groups + current_groups_per_block - 1)
+            // current_groups_per_block
+        )
+    else:
+        current_ids, current_starts, current_meta = _compact_pass(current_num_groups)
     history_ids, history_starts, history_meta = _compact_pass(history_num_groups)
     return (
         tile_plan,

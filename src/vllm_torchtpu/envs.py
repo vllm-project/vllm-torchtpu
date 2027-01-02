@@ -110,6 +110,8 @@ if TYPE_CHECKING:
     TPU_GDN_PREFILL_CHECKPOINT: bool = True
     TPU_GDN_VECTOR_METADATA: bool = False
     TPU_GDN_PCP_PROJECTION_TOKENS: int = 0
+    TPU_PCP_ATTN_CAUSAL_KV_GROUPS: str = "1"
+    TPU_PCP_ATTN_CAUSAL_FAST_BLOCKS: bool = False
     TPU_MOE_SKIP_PADDED_TOKENS: bool = False
     TPU_MOE_HIERARCHICAL_EP: bool = False
     TPU_MOE_ROUTER_TOPK: str = "rowmax"
@@ -575,6 +577,23 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # output element is the same K reduction.
     "TPU_GDN_PCP_PROJECTION_TOKENS": env_nonnegative_int(
         "TPU_GDN_PCP_PROJECTION_TOKENS", 0
+    ),
+    # PCP streaming prefill attention (pcp_streaming_rpa), causal pass over
+    # the step's fresh tokens: how many consecutive 128-token groups of each
+    # source rank's KV one ring round carries and one online-softmax update
+    # folds in. "1" (the default) is one group per update. "2" halves the ring
+    # rounds and the per-update softmax state work (needs the lean kernel and
+    # an HND (SEQ_ALONG_LANE) cache, else one group is used); the update order
+    # changes rounding like a two-page history block.
+    "TPU_PCP_ATTN_CAUSAL_KV_GROUPS": env_with_choices(
+        "TPU_PCP_ATTN_CAUSAL_KV_GROUPS", "1", ["1", "2"]
+    ),
+    # Same pass: fold KV blocks that every query row of the tile fully sees
+    # (all earlier tokens) without the causal masks, and blocks of a full Q
+    # tile whose token slots all hold valid KV with the causal position mask
+    # only (no validity masks). Bit-identical outputs.
+    "TPU_PCP_ATTN_CAUSAL_FAST_BLOCKS": env_bool(
+        "TPU_PCP_ATTN_CAUSAL_FAST_BLOCKS", default=False
     ),
     # Register the DeepSeek-V4 / V4.1 tokenizers that honor continue_final_message.
     # Off by default so tokenizer behavior matches stock vLLM; set it to 1 for

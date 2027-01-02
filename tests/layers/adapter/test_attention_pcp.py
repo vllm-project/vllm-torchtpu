@@ -24,6 +24,7 @@ from vllm.config.attention import AttentionConfig
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 
 import vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.vllm_adapter as pcp_adapter
+from vllm_torchtpu import envs
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout, flat_kernel_ids
 from vllm_torchtpu.distributed import pallas_shapes
 from vllm_torchtpu.kernels.experimental.batched_rpa.configs import KVLayout
@@ -650,6 +651,69 @@ def test_pcp_history_switches_reach_the_streaming_kernel(
 def test_pcp_history_zero_kv_pages_is_refused(monkeypatch, vllm_config_context):
     with pytest.raises(ValueError, match="tpu_pcp_attn_kv_pages"):
         _build_pcp_streaming_with_config(monkeypatch, {"tpu_pcp_attn_kv_pages": 0})
+
+
+_PCP_CAUSAL_ENVS = ("TPU_PCP_ATTN_CAUSAL_KV_GROUPS", "TPU_PCP_ATTN_CAUSAL_FAST_BLOCKS")
+
+
+@pytest.mark.parametrize(
+    ("env", "expected"),
+    [
+        pytest.param({}, {}, id="unset"),
+        pytest.param(
+            {"TPU_PCP_ATTN_CAUSAL_FAST_BLOCKS": "1"},
+            {"causal_kv_groups": 1, "causal_fast_blocks": True},
+            id="fast_blocks",
+        ),
+        pytest.param(
+            {"TPU_PCP_ATTN_CAUSAL_KV_GROUPS": "2"},
+            {"causal_kv_groups": 2, "causal_fast_blocks": False},
+            id="two_groups",
+        ),
+        pytest.param(
+            {
+                "TPU_PCP_ATTN_CAUSAL_KV_GROUPS": "2",
+                "TPU_PCP_ATTN_CAUSAL_FAST_BLOCKS": "1",
+            },
+            {"causal_kv_groups": 2, "causal_fast_blocks": True},
+            id="both",
+        ),
+        # Set to the defaults: the build is the unset one.
+        pytest.param(
+            {
+                "TPU_PCP_ATTN_CAUSAL_KV_GROUPS": "1",
+                "TPU_PCP_ATTN_CAUSAL_FAST_BLOCKS": "0",
+            },
+            {},
+            id="defaults",
+        ),
+    ],
+)
+def test_pcp_causal_switches_reach_the_streaming_kernel(
+    monkeypatch, cpu_vllm_config_context, env, expected
+):
+    """The causal-pass switches reach the kernel build only when they change
+    it, so a default build gets exactly today's arguments."""
+    for name in _PCP_CAUSAL_ENVS:
+        monkeypatch.delenv(name, raising=False)
+    assert envs.environment_variables["TPU_PCP_ATTN_CAUSAL_KV_GROUPS"]() == "1"
+    assert envs.environment_variables["TPU_PCP_ATTN_CAUSAL_FAST_BLOCKS"]() is False
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    captured = _build_pcp_streaming_with_config(monkeypatch, {})
+    causal = {
+        key: captured[key]
+        for key in ("causal_kv_groups", "causal_fast_blocks")
+        if key in captured
+    }
+    assert causal == expected
+    assert (captured["history_kv_pages"], captured["lean"]) == ("auto", True)
+
+
+def test_pcp_causal_kv_groups_refuses_other_counts(monkeypatch):
+    monkeypatch.setenv("TPU_PCP_ATTN_CAUSAL_KV_GROUPS", "4")
+    with pytest.raises(ValueError, match="TPU_PCP_ATTN_CAUSAL_KV_GROUPS"):
+        envs.environment_variables["TPU_PCP_ATTN_CAUSAL_KV_GROUPS"]()
 
 
 @pytest.mark.tpu_test

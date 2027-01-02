@@ -1328,6 +1328,16 @@ class PallasAttentionBackendImpl(AttentionImpl):
             if use_pcp_streaming
             else None
         )
+        # The PCP streaming causal pass's block: groups per update and
+        # unmasked fully visible blocks (default (1, False)).
+        pcp_causal = (
+            (
+                int(envs.TPU_PCP_ATTN_CAUSAL_KV_GROUPS),
+                envs.TPU_PCP_ATTN_CAUSAL_FAST_BLOCKS,
+            )
+            if use_pcp_streaming
+            else None
+        )
         registry_key = (
             self._kernel_op_prefix,
             self.sliding_window,
@@ -1340,6 +1350,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             skip_kv_update,
             use_pcp_streaming,
             pcp_history,
+            pcp_causal,
             cp_kv_cache_interleave_size,
             max_model_len,
             self.use_causal_mask,
@@ -1387,6 +1398,15 @@ class PallasAttentionBackendImpl(AttentionImpl):
                     "PCP streaming attention: history KV pages %s, lean %s",
                     history_kv_pages,
                     "on" if lean else "off",
+                )
+            assert pcp_causal is not None
+            causal_kv_groups, causal_fast_blocks = pcp_causal
+            if causal_kv_groups != 1 or causal_fast_blocks:
+                # The kernel logs the block it runs ("PCP streaming attention
+                # causal block: ...").
+                pcp_make_kwargs.update(
+                    causal_kv_groups=causal_kv_groups,
+                    causal_fast_blocks=causal_fast_blocks,
                 )
             wrapped_fn = make_pcp_streaming_rpa_kernel(**pcp_make_kwargs)
         else:
