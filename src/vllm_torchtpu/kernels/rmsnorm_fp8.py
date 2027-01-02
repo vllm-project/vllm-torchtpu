@@ -120,18 +120,30 @@ def _rmsnorm_fp8_kernel(
     )
 
 
-def _tile_vmem_bytes(m: int, bm: int, k: int) -> int:
-    bytes_per_elem = (
-        _MULTI_TILE_BYTES_PER_ELEM if m > bm else _SINGLE_TILE_BYTES_PER_ELEM
-    )
+def _tile_vmem_bytes(
+    m: int,
+    bm: int,
+    k: int,
+    *,
+    multi_tile_bpe: int = _MULTI_TILE_BYTES_PER_ELEM,
+    single_tile_bpe: int = _SINGLE_TILE_BYTES_PER_ELEM,
+    gamma_bytes: int | None = None,
+) -> int:
+    bytes_per_elem = multi_tile_bpe if m > bm else single_tile_bpe
     scale_buffers = 2 if m > bm else 1
-    return bm * (bytes_per_elem * k + scale_buffers * FP8_SCALE_LANES * 4) + 4 * k
+    extra_bytes = 4 * k if gamma_bytes is None else gamma_bytes
+    return bm * (bytes_per_elem * k + scale_buffers * FP8_SCALE_LANES * 4) + extra_bytes
 
 
 def select_block_m(
     m: int,
     k: int,
     vmem_capacity_bytes: int,
+    *,
+    multi_tile_bpe: int = _MULTI_TILE_BYTES_PER_ELEM,
+    single_tile_bpe: int = _SINGLE_TILE_BYTES_PER_ELEM,
+    max_bm: int | None = None,
+    gamma_bytes: int | None = None,
 ) -> int | None:
     """Pick the largest valid ``block_m`` fitting the scoped VMEM budget.
 
@@ -140,12 +152,22 @@ def select_block_m(
     """
     if m <= 0 or k < _LANE_ALIGN or k % _LANE_ALIGN != 0 or vmem_capacity_bytes <= 0:
         return None
+    cap = m if max_bm is None else max_bm
     limit = fp8_vmem_limit_bytes(vmem_capacity_bytes)
     for candidate in (512, 256, 128, 64, 32):
         if (
-            m >= candidate
+            candidate <= cap
+            and m >= candidate
             and m % candidate == 0
-            and _tile_vmem_bytes(m, candidate, k) <= limit
+            and _tile_vmem_bytes(
+                m,
+                candidate,
+                k,
+                multi_tile_bpe=multi_tile_bpe,
+                single_tile_bpe=single_tile_bpe,
+                gamma_bytes=gamma_bytes,
+            )
+            <= limit
         ):
             return candidate
     return None
