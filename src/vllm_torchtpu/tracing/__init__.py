@@ -17,6 +17,7 @@ from vllm_torchtpu.tracing.annotation import (
     TraceAnnotation,
     is_trace_annotation_enabled,
 )
+from vllm_torchtpu.tracing.otel import is_otel_sampled
 from vllm_torchtpu.tracing.utils import (
     extract_kv_lens_for_tracing,
     extract_request_ids_for_tracing,
@@ -25,6 +26,7 @@ from vllm_torchtpu.tracing.utils import (
 
 __all__ = [
     "TraceAnnotation",
+    "is_otel_sampled",
     "is_trace_annotation_enabled",
     "extract_kv_lens_for_tracing",
     "extract_request_ids_for_tracing",
