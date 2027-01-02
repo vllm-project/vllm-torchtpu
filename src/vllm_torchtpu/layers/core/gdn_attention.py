@@ -1152,6 +1152,7 @@ def run_jax_gdn_attention_pooled_pcp_prefill_projection(
     local_n_v = geometry.local_num_v_heads
     local_conv_dim = geometry.local_conv_dim(d_k, d_v)
     vectorized_metadata = tpu_envs.TPU_GDN_VECTOR_METADATA
+    projection_token_rows = tpu_envs.TPU_GDN_PCP_PROJECTION_TOKENS
 
     tp_axis = _gdn_tp_axis_name(mesh)
     pcp_tp_state_axis = _gdn_pcp_tp_state_axis(pcp_axis, tp_axis)
@@ -1297,6 +1298,7 @@ def run_jax_gdn_attention_pooled_pcp_prefill_projection(
             prefill_ckpt_indices=prefill_ckpt_indices_,
             vectorized_metadata=vectorized_metadata,
             token_major_output=token_major_output,
+            projection_token_rows=projection_token_rows,
         )
         return pool.reshape(pool_shape), output, z
 

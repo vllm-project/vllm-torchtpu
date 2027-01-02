@@ -14,11 +14,13 @@
 
 import dataclasses
 import functools
+import re
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
@@ -30,6 +32,7 @@ from tests.kernels.gdn.v3.gdn_pool_state_utils import (
     recurrent_granules,
     write_states,
 )
+from vllm_torchtpu.kernels.experimental.gdn_pcp_fused import pcp_wrapper
 from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.pcp_layout import (
     build_pcp_rank_major_token_order as _build_pcp_rank_major_token_order,
 )
@@ -544,15 +547,27 @@ def test_pooled_pcp_prefill_projection_rejects_unvalidated_tpu_chip(monkeypatch,
         )
 
 
+@pytest.mark.parametrize(
+    ("projection_tokens", "step"),
+    # 256 rows per rank in 16-row communication chunks: a set step is its
+    # largest common divisor with the rank's rows (48 -> 16).
+    [(None, None), ("32", 32), ("48", 16)],
+)
 @pytest.mark.parametrize("token_major_output", [False, True])
 def test_pooled_pcp_prefill_projection_lowers_the_output_layout(
-    monkeypatch, token_major_output
+    monkeypatch, token_major_output, projection_tokens, step
 ):
     """On CPU, trace and lower the Qwen3.8 PCP8 fused op for a TPU 7x mesh.
 
     The output and z come back [tokens, n_v, d_v], or [tokens, n_v * d_v] with
     token_major_output, whose kernel (name suffix `_ztm`) writes z token-major.
+    With TPU_GDN_PCP_PROJECTION_TOKENS set, the kernel (suffix `_pb<rows>`)
+    projects that many rank rows per step, staging them one chunk at a time.
     """
+    if projection_tokens is None:
+        monkeypatch.delenv("TPU_GDN_PCP_PROJECTION_TOKENS", raising=False)
+    else:
+        monkeypatch.setenv("TPU_GDN_PCP_PROJECTION_TOKENS", projection_tokens)
     monkeypatch.setattr(
         "vllm_torchtpu.layers.core.gdn_attention.pltpu.get_tpu_info",
         lambda: pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1),
@@ -610,8 +625,8 @@ def test_pooled_pcp_prefill_projection_lowers_the_output_layout(
     assert output.shape == z.shape == expected
     assert output.dtype == z.dtype == jnp.bfloat16
     kernel = "fused_pcp_qkvz_projection_gdn_per_seq_compact_qkv_c16_p8_pooled"
-    assert kernel in text
-    assert (f"{kernel}_ztm" in text) == token_major_output
+    suffix = ("_ztm" if token_major_output else "") + (f"_pb{step}" if step else "")
+    assert set(re.findall(kernel + r"\w*", text)) == {kernel + suffix}
 
 
 def _require_tpu_devices(min_count, reason):
@@ -1887,3 +1902,243 @@ def test_pooled_pcp_prefill_fused_projection_writes_prefill_checkpoint(
         np.testing.assert_array_equal(
             np.asarray(vector).view(np.uint8), np.asarray(loop).view(np.uint8)
         )
+
+
+@pytest.mark.parametrize("token_major_output", [False, True])
+@pytest.mark.parametrize(
+    "projection_dtype",
+    [
+        pytest.param(jnp.float8_e4m3fn, id="fp8-channel"),
+        pytest.param(jnp.bfloat16, id="bf16"),
+    ],
+)
+@pytest.mark.multichip
+def test_pooled_pcp_prefill_projection_step_keeps_the_default_bytes(
+    projection_dtype, token_major_output, monkeypatch
+):
+    """TPU_GDN_PCP_PROJECTION_TOKENS=256 gives the default step's bytes.
+
+    Qwen3.8's GDN heads at PCP8 (16 KQ and 128 V heads of 128): each rank
+    holds a 2048-wide Z shard, two VMEM tiles, so the default step projects
+    one 128-row communication chunk. 512 rows per rank are the fewest that
+    give the 256-row step more than one step. One request continues an earlier
+    chunk (its state comes from the pool) and two write prefill checkpoints.
+    The output, z and every pool byte must equal the default step's.
+    """
+    pcp_size = 8
+    n_kq = 16
+    n_v = 128
+    d_k = 128
+    d_v = 128
+    kernel_size = 4
+    hidden_size = 2048
+    interleave_size = 128
+    local_num_tokens = 512
+    recurrent_state_dtype = jnp.bfloat16
+    _require_tpu_devices(
+        pcp_size,
+        f"GDN PCP numerical test requires {pcp_size} TPU devices.",
+    )
+    monkeypatch.setattr(gdn_attention_module, "_is_seq_along_lane_pool", lambda: True)
+    monkeypatch.setenv("TPU_GDN_VECTOR_METADATA", "1")
+
+    lengths = np.asarray((1500, 1900, 300), dtype=np.int32)
+    request_absolute_starts = np.asarray((0, 3072, 0), dtype=np.int32)
+    ckpt_offsets = np.asarray((1024, 0, 256), dtype=np.int32)
+    num_seqs = len(lengths)
+    num_tokens = int(lengths.sum())
+    state_indices = jnp.arange(1, num_seqs + 1, dtype=jnp.int32)
+    ckpt_indices = jnp.arange(num_seqs + 1, 2 * num_seqs + 1, dtype=jnp.int32)
+    # Null block 0 and two spare blocks after the checkpoint blocks.
+    num_blocks = 2 * num_seqs + 3
+    qkv_dim = 2 * n_kq * d_k + n_v * d_v
+    qkvz_dim = qkv_dim + n_v * d_v
+    geometry = derive_gdn_head_geometry(n_kq, n_v, pcp_size)
+    assert geometry.local_num_v_heads * d_v == 2048
+    local_conv_dim = geometry.local_conv_dim(d_k, d_v)
+
+    keys = jax.random.split(jax.random.key(0), 10)
+    hidden = jax.random.normal(keys[0], (num_tokens, hidden_size), dtype=jnp.bfloat16)
+    weight_f32 = 0.02 * jax.random.normal(
+        keys[1], (qkvz_dim, hidden_size), dtype=jnp.float32
+    )
+    if projection_dtype == jnp.bfloat16:
+        qkvz_weight = weight_f32.astype(jnp.bfloat16)
+        qkvz_weight_scale = None
+    else:
+        qkvz_weight, qkvz_weight_scale = quantized_matmul_util.quantize_tensor(
+            weight_f32, projection_dtype
+        )
+        qkvz_weight_scale = qkvz_weight_scale[:, 0]
+    b = jax.random.normal(keys[2], (num_tokens, n_v), dtype=jnp.bfloat16)
+    a = jax.random.normal(keys[3], (num_tokens, n_v), dtype=jnp.bfloat16)
+    conv_weight = jax.random.normal(
+        keys[4], (qkv_dim, 1, kernel_size), dtype=jnp.bfloat16
+    )
+    conv_bias = jax.random.normal(keys[5], (qkv_dim,), dtype=jnp.bfloat16)
+    A_log = jax.random.normal(keys[6], (n_v,), dtype=jnp.float32) - 4.0
+    dt_bias = jax.random.normal(keys[7], (n_v,), dtype=jnp.float32)
+    query_start_loc = _query_start_loc_from_lengths(lengths)
+    distribution = jnp.asarray((0, num_seqs, num_seqs), dtype=jnp.int32)
+    seq_lens = jnp.asarray(request_absolute_starts + lengths, dtype=jnp.int32)
+
+    token_owner_starts = np.asarray(query_start_loc)[:-1]
+    local_required_tokens = _pcp_local_token_counts(
+        lengths,
+        pcp_size,
+        interleave_size,
+        token_owner_start_offsets_per_req=token_owner_starts,
+    ).max()
+    assert 256 < local_required_tokens <= local_num_tokens
+    padded_num_tokens = local_num_tokens * pcp_size
+    token_order, _ = _build_pcp_rank_major_token_order(
+        lengths,
+        pcp_size,
+        interleave_size,
+        padded_num_tokens,
+        token_owner_start_offsets_per_req=token_owner_starts,
+    )
+    valid = token_order >= 0
+    valid_rows = np.where(valid)[0]
+    source_rows = token_order[valid]
+
+    def pack_tokens(tensor):
+        padded = jnp.pad(tensor, ((0, padded_num_tokens - num_tokens), (0, 0)))
+        return jnp.zeros_like(padded).at[valid_rows].set(padded[source_rows])
+
+    mesh = Mesh(np.asarray(jax.devices()[:pcp_size]), ("pcp",))
+
+    def shard_tokens(tensor):
+        return jax.device_put(tensor, NamedSharding(mesh, P("pcp", None)))
+
+    def replicate(tensor):
+        return jax.device_put(tensor, NamedSharding(mesh, P()))
+
+    # HND pages as in the Qwen3.5 attention pool: two KV heads of head_dim
+    # 256 in fp8, 256 tokens on lanes, 256 granules per page. A rank's bf16
+    # state takes 1024 + 60 granules, so a state block is five pages.
+    pool_split = 5
+    pool_block_tokens = 256 * pool_split
+    local_pool_shape = (num_blocks * pool_split, 2, 64, 4, 256)
+    global_pool_shape = (pcp_size * local_pool_shape[0], *local_pool_shape[1:])
+    initial_pool_bytes = np.random.default_rng(0).integers(
+        0, 256, size=global_pool_shape, dtype=np.uint8
+    )
+    # Valid incoming states in every state block of every rank; only the
+    # continued request reads its block.
+    seed_recurrent = 0.1 * jax.random.normal(
+        keys[8],
+        (pcp_size, num_seqs, geometry.local_num_v_heads, d_k, d_v),
+        dtype=jnp.float32,
+    )
+    seed_conv = 0.5 * jax.random.normal(
+        keys[9], (pcp_size, num_seqs, kernel_size - 1, local_conv_dim), jnp.float32
+    )
+    for rank, rank_pool in enumerate(
+        initial_pool_bytes.reshape(pcp_size, *local_pool_shape)
+    ):
+        rank_pool[...] = np.asarray(
+            write_states(
+                rank_pool,
+                seed_recurrent[rank],
+                seed_conv[rank],
+                state_indices,
+                split=pool_split,
+                recurrent_dtype=recurrent_state_dtype,
+            )
+        )
+
+    names = []
+    configs = []
+    pallas_call = pl.pallas_call
+    projection_config = pcp_wrapper._ProjectionConfig
+
+    def recording_pallas_call(*args, **kwargs):
+        names.append(kwargs.get("name", ""))
+        return pallas_call(*args, **kwargs)
+
+    def recording_projection_config(*args, **kwargs):
+        configs.append(projection_config(*args, **kwargs))
+        return configs[-1]
+
+    monkeypatch.setattr(pl, "pallas_call", recording_pallas_call)
+    monkeypatch.setattr(pcp_wrapper, "_ProjectionConfig", recording_projection_config)
+
+    def run_pcp(projection_tokens):
+        """The fused PCP op on a fresh copy of the initial pool."""
+        if projection_tokens is None:
+            monkeypatch.delenv("TPU_GDN_PCP_PROJECTION_TOKENS", raising=False)
+        else:
+            monkeypatch.setenv("TPU_GDN_PCP_PROJECTION_TOKENS", projection_tokens)
+        names.clear()
+        configs.clear()
+        pool = jax.device_put(
+            jax.lax.bitcast_convert_type(
+                jnp.asarray(initial_pool_bytes), jnp.float8_e4m3fn
+            ),
+            NamedSharding(mesh, P("pcp")),
+        )
+        outputs = run_jax_gdn_attention_pooled_pcp_prefill_projection(
+            shard_tokens(pack_tokens(hidden)),
+            replicate(qkvz_weight),
+            replicate(qkvz_weight_scale) if qkvz_weight_scale is not None else None,
+            shard_tokens(pack_tokens(b)),
+            shard_tokens(pack_tokens(a)),
+            pool,
+            replicate(conv_weight),
+            replicate(conv_bias),
+            replicate(A_log),
+            replicate(dt_bias),
+            replicate(state_indices),
+            replicate(query_start_loc),
+            replicate(distribution),
+            replicate(seq_lens),
+            n_kq=n_kq,
+            n_v=n_v,
+            d_k=d_k,
+            d_v=d_v,
+            kernel_size=kernel_size,
+            pool_block_tokens=pool_block_tokens,
+            pcp_size=pcp_size,
+            interleave_size=interleave_size,
+            mesh=mesh,
+            recurrent_state_dtype=recurrent_state_dtype,
+            prefill_ckpt_offsets=replicate(jnp.asarray(ckpt_offsets)),
+            prefill_ckpt_indices=replicate(ckpt_indices),
+            token_major_output=token_major_output,
+        )
+        steps = [(c.token_block_size, c.x_stage_rows) for c in configs]
+        kernels = [n for n in names if n.startswith("fused_pcp_qkvz_projection")]
+        return [np.asarray(x).view(np.uint8) for x in outputs], steps, kernels
+
+    kernel = "fused_pcp_qkvz_projection_gdn_per_seq_compact_qkv_c128_p8_pooled" + (
+        "_ztm" if token_major_output else ""
+    )
+    default, default_steps, default_kernels = run_pcp(None)
+    # Each run traced its own kernel: one chunk per step by default, 256 rows
+    # staged one chunk at a time with the switch.
+    assert default_steps == [(128, 0)] and default_kernels == [kernel]
+    wide, wide_steps, wide_kernels = run_pcp("256")
+    assert wide_steps == [(256, 128)] and wide_kernels == [kernel + "_pb256"]
+
+    new_pool_bytes, output_bytes, z_bytes = default
+    # Not a comparison of two empty results: the bf16 outputs are finite and
+    # nonzero, and the final-state and checkpoint blocks were written.
+    for tensor in (output_bytes, z_bytes):
+        rows = tensor.view(np.uint16).reshape(padded_num_tokens, -1)[valid]
+        assert np.all((rows & 0x7F80) != 0x7F80) and np.count_nonzero(rows & 0x7FFF)
+    written = np.concatenate(
+        (np.asarray(state_indices), np.asarray(ckpt_indices)[ckpt_offsets > 0])
+    )
+    for new_rank_pool, initial_rank_pool in zip(
+        new_pool_bytes.reshape(pcp_size, *local_pool_shape),
+        initial_pool_bytes.reshape(pcp_size, *local_pool_shape),
+        strict=True,
+    ):
+        new_words = _pool_block_words(new_rank_pool, num_blocks)
+        initial_words = _pool_block_words(initial_rank_pool, num_blocks)
+        for block in written:
+            assert not np.array_equal(new_words[block], initial_words[block])
+    for got, want in zip(wide, default, strict=True):
+        assert (got.dtype, got.shape) == (want.dtype, want.shape)
+        np.testing.assert_array_equal(got, want)

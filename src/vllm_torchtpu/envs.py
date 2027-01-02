@@ -109,6 +109,7 @@ if TYPE_CHECKING:
     TPU_ENABLE_GDN_DYNAMIC_TILING: bool = False
     TPU_GDN_PREFILL_CHECKPOINT: bool = True
     TPU_GDN_VECTOR_METADATA: bool = False
+    TPU_GDN_PCP_PROJECTION_TOKENS: int = 0
     TPU_MOE_SKIP_PADDED_TOKENS: bool = False
     TPU_MOE_HIERARCHICAL_EP: bool = False
     TPU_MOE_ROUTER_TOPK: str = "rowmax"
@@ -557,6 +558,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # metadata; the loop builder runs its scalar loops once per stage, rank
     # slot and tile. Same arrays.
     "TPU_GDN_VECTOR_METADATA": env_bool("TPU_GDN_VECTOR_METADATA", default=False),
+    # Pooled PCP GDN prefill (gdn_pcp_fused): rows of the rank-local token
+    # shard that each in-kernel QKVZ projection step covers. 0 (the default)
+    # keeps one PCP communication chunk (two when the PCP-local Z shard fits
+    # one VMEM tile). Each step streams every FP8 weight block from HBM, so a
+    # larger step reads the weights once per that many rows (256 with
+    # Qwen3.8's 128-token chunks at PCP8; 512 does not fit VMEM there). A set
+    # value also stages the hidden rows one chunk at a time and gives the
+    # kernel 95% of VMEM instead of 90%. Must be a multiple of the
+    # communication chunk; the kernel uses its largest common divisor with
+    # the rank's rows. Same values: the FP8 quantize is row-wise and each
+    # output element is the same K reduction.
+    "TPU_GDN_PCP_PROJECTION_TOKENS": env_nonnegative_int(
+        "TPU_GDN_PCP_PROJECTION_TOKENS", 0
+    ),
     # Register the DeepSeek-V4 / V4.1 tokenizers that honor continue_final_message.
     # Off by default so tokenizer behavior matches stock vLLM; set it to 1 for
     # evals that use prefilled assistant turns (e.g. the DSv4 benchmark configs).

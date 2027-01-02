@@ -71,6 +71,14 @@ class _ProjectionConfig:
     qkv_dim: int
     full_key_dim: int
     kq_replication_factor: int
+    # Hidden rows staged in VMEM per DMA for the projection input. The FP8
+    # quantize is row-wise, so staging a step in pieces gives the same values
+    # in less VMEM.
+    x_stage_rows: int = 0
+
+    @property
+    def x_stage_rows_or_block(self) -> int:
+        return self.x_stage_rows or self.token_block_size
 
 
 _TPU_TILE_ROWS = TPU_TILE_ROWS
@@ -490,6 +498,49 @@ def _pcp_qkvz_projection_gdn_outer_kernel(
         ).wait()
 
     projection_token_block_size = projection_cfg.token_block_size
+    x_stage_rows = projection_cfg.x_stage_rows_or_block
+    num_x_stages = projection_token_block_size // x_stage_rows
+
+    def _prepare_projection_x_in_stages(token_block) -> None:
+        """Quantize one projection step's hidden rows, x_stage_rows at a time.
+
+        Only the first piece's DMA overlaps the GDN tile; each later piece is
+        copied once the previous piece is quantized, into the same staging
+        buffer. Row-wise scales make the values those of one whole-step pass.
+        """
+        token_row = token_block * projection_token_block_size
+        for piece in range(num_x_stages):
+            pltpu.make_async_copy(
+                src_ref=projection_x_ref,
+                dst_ref=projection_x_ref,
+                sem=projection_x_sem,
+            ).wait()
+            x = projection_x_ref[...]
+            rows = pl.ds(piece * x_stage_rows, x_stage_rows)
+            if is_fp8_projection:
+                dtype_info = jnp.finfo(projection_weight_ref.dtype)
+                x_abs_max = jnp.max(jnp.abs(x), axis=1)
+                x_scale = x_abs_max.astype(jnp.float32) / float(dtype_info.max)
+                x_scale = jnp.where(x_scale == 0, 1.0, x_scale)
+                projection_x_prepared_ref[rows, :] = jnp.clip(
+                    x.astype(jnp.float32) / x_scale[:, None],
+                    float(dtype_info.min),
+                    float(dtype_info.max),
+                ).astype(projection_weight_ref.dtype)
+                assert projection_x_scale_ref is not None
+                projection_x_scale_ref[rows] = x_scale
+            else:
+                projection_x_prepared_ref[rows, :] = x
+            if piece + 1 < num_x_stages:
+                pltpu.make_async_copy(
+                    src_ref=hidden_ref.at[
+                        pl.ds(token_row + (piece + 1) * x_stage_rows, x_stage_rows),
+                        :,
+                    ],
+                    dst_ref=projection_x_ref,
+                    sem=projection_x_sem,
+                ).start()
+
     qkv_width = 2 * shard_key_dim + shard_value_dim
     receive_group_stride = _qkv_receive_group_stride(
         comm_chunk_size,
@@ -638,7 +689,7 @@ def _pcp_qkvz_projection_gdn_outer_kernel(
         def _start_projection_x() -> None:
             pltpu.make_async_copy(
                 src_ref=hidden_ref.at[
-                    pl.ds(token_row, projection_token_block_size),
+                    pl.ds(token_row, x_stage_rows),
                     :,
                 ],
                 dst_ref=projection_x_ref,
@@ -729,6 +780,9 @@ def _pcp_qkvz_projection_gdn_outer_kernel(
 
         @pl.when(out_block == 0)
         def _prepare_projection_x() -> None:
+            if num_x_stages > 1:
+                _prepare_projection_x_in_stages(token_block)
+                return
             pltpu.make_async_copy(
                 src_ref=projection_x_ref,
                 dst_ref=projection_x_ref,
@@ -868,9 +922,9 @@ def _pcp_qkvz_projection_gdn_outer_kernel(
             if token_major_z:
                 # Each block covers whole tiles of z, whether XLA tiles it
                 # (8, 128) or (16, 128): token_row is a multiple of the
-                # projection token block (one or two communication chunks,
-                # and fused_qkvz_projection_pcp_gdn requires the chunk to be
-                # a multiple of the 16-row BF16 DMA row tile), and the
+                # projection token block (a multiple of the communication
+                # chunk, and fused_qkvz_projection_pcp_gdn requires the chunk
+                # to be a multiple of the 16-row BF16 DMA row tile), and the
                 # column range starts on a multiple of 128 lanes.
                 z_dst = z_ref.at[
                     pl.ds(
@@ -1439,13 +1493,33 @@ def _pcp_qkvz_projection_gdn_outer_kernel(
     )
 
 
-def _projection_token_block_size(shard_value_dim: int, comm_chunk_size: int) -> int:
+def _projection_token_block_size(
+    shard_value_dim: int,
+    comm_chunk_size: int,
+    requested_rows: int = 0,
+    local_num_tokens: int | None = None,
+) -> int:
     """Token rows each projection step covers for a PCP-local Z shard width.
 
     Z shards that fit one physical tile project two communication chunks per
     step. Wider shards grow the live projection output and GDN state, so they
     project one chunk per step.
+
+    A nonzero ``requested_rows`` (a multiple of the communication chunk)
+    overrides that rule. Every step streams each FP8 weight block from HBM,
+    so larger steps read the weights once per that many rows. The step is
+    the largest common divisor of the request and the rank's rows, so every
+    compile size keeps whole steps.
     """
+    if requested_rows:
+        if requested_rows < 0 or requested_rows % comm_chunk_size != 0:
+            raise ValueError(
+                "The QKVZ projection step must be a positive multiple of the "
+                f"PCP communication chunk: {requested_rows=} {comm_chunk_size=}."
+            )
+        if local_num_tokens is None:
+            return requested_rows
+        return math.gcd(requested_rows, local_num_tokens)
     if shard_value_dim > _TPU_TILE_ROWS * _TPU_TILE_COLUMNS:
         return comm_chunk_size
     return 2 * comm_chunk_size
@@ -1497,6 +1571,7 @@ def _scatter_state_updates(
         "recurrent_state_dtype",
         "vectorized_metadata",
         "token_major_output",
+        "projection_token_rows",
     ),
 )
 def fused_qkvz_projection_pcp_gdn(
@@ -1531,6 +1606,7 @@ def fused_qkvz_projection_pcp_gdn(
     prefill_ckpt_indices: jax.Array | None = None,
     vectorized_metadata: bool = False,
     token_major_output: bool = False,
+    projection_token_rows: int = 0,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Run ragged PCP prefill with fused QKVZ projection and communication.
 
@@ -1559,6 +1635,10 @@ def fused_qkvz_projection_pcp_gdn(
     token_major_output, as [local tokens, n_v * d_v]: token-major like
     attention's o_proj input, which the gated norm and the FP8 quantize after
     this op read without a transpose.
+
+    projection_token_rows, when nonzero, sets the rank-local rows each
+    in-kernel QKVZ projection step covers (``_projection_token_block_size``);
+    0 keeps one or two communication chunks. The values are the same.
     """
     if pcp_size <= 1:
         raise ValueError("The PCP fused GDN kernel requires pcp_size > 1.")
@@ -1632,7 +1712,10 @@ def fused_qkvz_projection_pcp_gdn(
     local_dim = 2 * shard_key_dim + shard_value_dim
     expected_local_qkv_dim = 2 * full_key_dim + full_value_dim
     projection_token_block_size = _projection_token_block_size(
-        shard_value_dim, comm_chunk_size
+        shard_value_dim,
+        comm_chunk_size,
+        projection_token_rows,
+        local_num_tokens,
     )
     projection_out_block_size = local_dim
     expected_qkvz_dim = expected_local_qkv_dim + full_value_dim
@@ -1703,6 +1786,9 @@ def fused_qkvz_projection_pcp_gdn(
         qkv_dim=expected_local_qkv_dim,
         full_key_dim=full_key_dim,
         kq_replication_factor=geometry.kq_replication_factor,
+        # A requested step stages its hidden rows one communication chunk at
+        # a time, so the larger step adds only its FP8 copy to VMEM.
+        x_stage_rows=comm_chunk_size if projection_token_rows else 0,
     )
 
     if b.shape[1] != local_n_v:
@@ -1918,7 +2004,7 @@ def fused_qkvz_projection_pcp_gdn(
         pltpu.SemaphoreType.DMA if is_fp8_projection else None,
         pltpu.SemaphoreType.DMA,
         pltpu.VMEM(
-            (projection_cfg.token_block_size, hidden_states.shape[1]),
+            (projection_cfg.x_stage_rows_or_block, hidden_states.shape[1]),
             hidden_states.dtype,
         ),
         pltpu.VMEM(
@@ -2015,10 +2101,16 @@ def fused_qkvz_projection_pcp_gdn(
         "fused_pcp_qkvz_projection_gdn_per_seq_compact_qkv"
         f"_c{comm_chunk_size}_p{pcp_size}_pooled"
         f"{'_ztm' if token_major_output else ''}"
+        f"{f'_pb{projection_token_block_size}' if projection_token_rows else ''}"
     )
     # The compiler may retain more transient tiles as this limit rises. Use
     # the same 90% hardware budget as the production GMM kernels.
     vmem_limit_bytes = int(0.90 * pltpu.get_tpu_info().vmem_capacity_bytes)
+    if projection_token_rows:
+        # A larger projection step keeps more FP8 hidden rows and output
+        # tiles in VMEM: 256 rows with Qwen3.8's 2560-wide QKV block scope
+        # 58.0 MiB, past the 90% budget (57.6 MiB); 512 rows scope 62.3 MiB.
+        vmem_limit_bytes = int(0.95 * pltpu.get_tpu_info().vmem_capacity_bytes)
 
     (
         gdn_out,

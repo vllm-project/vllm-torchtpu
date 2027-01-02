@@ -173,6 +173,41 @@ def test_projection_token_block_is_one_chunk_past_one_z_tile(shard_value_dim, ch
     # One physical Z tile holds 8 x 128 = 1024 value channels.
     block = pcp_wrapper._projection_token_block_size(shard_value_dim, 128)
     assert block == chunks * 128
+    # TPU_GDN_PCP_PROJECTION_TOKENS unset: the rank's rows do not matter.
+    assert pcp_wrapper._projection_token_block_size(shard_value_dim, 128, 0, 384) == (
+        block
+    )
+
+
+@pytest.mark.parametrize(
+    ("requested", "local_tokens", "expected"),
+    [
+        # Qwen3.8 at PCP8: 1024 / 3072 rows per rank at 8K / 24K tokens.
+        (256, 1024, 256),
+        (256, 3072, 256),
+        (512, 1024, 512),
+        # Other compile sizes keep whole steps: the largest common divisor.
+        (256, 384, 128),
+        (512, 768, 256),
+        (384, 1024, 128),
+        (256, None, 256),
+    ],
+)
+def test_requested_projection_step_divides_the_rank_rows(
+    requested, local_tokens, expected
+):
+    """TPU_GDN_PCP_PROJECTION_TOKENS overrides the Z-width rule, narrow or wide."""
+    for shard_value_dim in (1024, 2048):
+        block = pcp_wrapper._projection_token_block_size(
+            shard_value_dim, 128, requested, local_tokens
+        )
+        assert block == expected
+
+
+@pytest.mark.parametrize("requested", [64, 192, -128])
+def test_requested_projection_step_is_whole_chunks(requested):
+    with pytest.raises(ValueError, match="multiple of the PCP communication chunk"):
+        pcp_wrapper._projection_token_block_size(2048, 128, requested, 1024)
 
 
 def test_dual_coordinates_separate_token_ownership_from_absolute_state():
