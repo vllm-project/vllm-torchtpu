@@ -191,7 +191,10 @@ def test_dspark_forward_and_sample_matches_the_tpu_runner(
         max_model_len=64,
     )
     proposer = SimpleNamespace(
-        draft_model=draft, sample_from_anchor=from_anchor, use_confidence_head=False
+        draft_model=draft,
+        sample_from_anchor=from_anchor,
+        use_confidence_head=False,
+        _draft_markov_argmax=False,
     )
     runner_fn = inspect.unwrap(DSparkProposer._dflash_forward_and_sample)
     expected, _ = runner_fn(proposer, ids, positions, block)
