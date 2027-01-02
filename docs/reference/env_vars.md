@@ -57,6 +57,10 @@ At startup, `vllm-torchtpu` reports set environment variables that neither vLLM 
 
 `--additional-config '{"tpu_num_chips": <N>}'` (a positive `int`, unset by default; an explicit `null` also counts as unset; normal deployments use `/dev/accel*` and `/dev/vfio*` auto-detection) overrides the host-local TPU chip count used when device node visibility does not match the allocated slice. It sets `TpuPlatform.device_count()` (used by vLLM's same-host rank check and `device_id_to_physical_device_id()` device-index wrapping) and the local usable-device count checked by `RayDistributedExecutorV2` at driver startup. Non-integer, boolean, or non-positive values fail at startup in `TpuPlatform.check_and_update_config()`; the key does not change any compiled graph and is excluded from the compile cache key.
 
+### Wait-overlapped remote-KV admission (`additional_config`)
+
+- `tpu_admit_in_wait` (`bool`, default `False`, excluded from compile cache via `HASH_IGNORED_ADDITIONAL_CONFIG_KEYS`): Runs disaggregated decode async remote-KV admissions during engine-core step-output waits (`spin_until_readable`, up to 8 per schedule). Refused (falls back to stock `schedule()` with a warning) when `VLLM_USE_SPINLOOP_EXT` is on, `model_executor` is not a non-Ray `MultiprocExecutor` (e.g. `UniProcExecutor` or `RayExecutorV2`), `Scheduler` fingerprints mismatch or `Scheduler` methods are overridden on a subclass/instance, `connector` is or contains `OffloadingConnector` (e.g. `TPURaidenOffloadingConnector` / `TPUMultiConnector`), `cache_aware_window` is non-zero, or outside `kv_consumer` + `FCFS` + `DP=1` without `defer_async_loads`/`prefix_replay_tokens`/encoder-decoder/EC/aux connectors. Becomes default once disaggregated decode benchmarks show lower inter-step latency with zero regressions.
+
 ---
 
 ## 2. Parallelism, Mesh & Scheduling
