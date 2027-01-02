@@ -40,6 +40,7 @@ from vllm_torchtpu.additional_config_flags import (
     STAGE3_PARK_SEND_REGISTRATION_KEY,
 )
 from vllm_torchtpu.compilation import compile_options
+from vllm_torchtpu.core.scheduler_options import SECTION as SCHEDULER_OPTIONS_SECTION
 from vllm_torchtpu.distributed import tpu_multiport_dp
 from vllm_torchtpu.executors import ray_rendezvous
 from vllm_torchtpu.runner.utils import (
@@ -254,6 +255,7 @@ def test_ignored_keys_match_the_keys_the_runner_reads(patched_compile_factors):
         RAIDEN_RL_PARALLELISM_KEY,
         RAIDEN_RL_BIND_IP_KEY,
         RAIDEN_RL_VERIFY_WEIGHTS_KEY,
+        SCHEDULER_OPTIONS_SECTION,
         rope_in_graph_flag.KEY,
         tpu_multiport_dp.SECTION,
         ray_rendezvous.SECTION,
@@ -309,6 +311,17 @@ def test_paw_connector_warmth_setting_reuses_compile_cache(patched_compile_facto
 def test_vocab_parallel_sampling_setting_reuses_compile_cache(patched_compile_factors):
     baseline = patched_compile_factors(_StubVllmConfig())
     assert patched_compile_factors(_StubVllmConfig({SAMPLING_KEY: "all"})) == baseline
+
+
+def test_scheduler_section_does_not_change_the_hash(patched_compile_factors):
+    """The scheduler options only decide admission order, so changing them must
+    not force a recompile."""
+    baseline = patched_compile_factors(_StubVllmConfig({"some_plugin_knob": 1}))
+    section = {SCHEDULER_OPTIONS_SECTION: {"promote_warmest": False}}
+    assert (
+        patched_compile_factors(_StubVllmConfig({"some_plugin_knob": 1, **section}))
+        == baseline
+    )
 
 
 def test_ray_rendezvous_setting_reuses_compile_cache(patched_compile_factors):

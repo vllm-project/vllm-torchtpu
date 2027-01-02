@@ -23,6 +23,7 @@ from vllm.config import KVTransferConfig
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
+from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.request import RequestStatus
 
 from tests.platforms.same_step_prefix_hits_test_utils import apply_patch
@@ -89,6 +90,7 @@ def _make_scheduler(
     s.policy = SchedulingPolicy.FCFS
     s.WINDOW = window
     s._is_kv_consumer = False
+    s._promote_warmest_switch = True
     s.current_step = 0
     s._paw_n = 0
     s._paw_cold_tokens = 0
@@ -481,6 +483,14 @@ def _make_step_scheduler(running, monkeypatch, budget=8192):
     s.kv_holding_waiting = FCFSRequestQueue()
     s.async_kv_waiting = FCFSRequestQueue()
     s.max_num_scheduled_tokens = budget
+    # Read by the admission telemetry's inflight_reserved field.
+    s._inflight_prefills = set()
+    s._parked_reservations = {}
+    s._parked_reserved_blocks = 0
+    s._decode_throttle_switch = False
+    s._kv_prefetch_n = 0
+    s._kv_prefetch_cap = None
+    s._promote_warmest_switch = True
     s.kv_cache_manager = _kv_manager_with_free_blocks(4321)
     return s, seen
 
@@ -640,6 +650,11 @@ def test_waiting_loop_stop_reason_and_admission_telemetry():
     s.num_waiting_for_streaming_input = 0
     s.deferred_waiting = set()
     s.block_size = 640
+    s._inflight_prefills = set()
+    s._parked_reservations = {}
+    s._parked_reserved_blocks = 0
+    s._decode_throttle_switch = False
+    s._kv_prefetch_cap = None
     s.kv_cache_manager = _kv_manager_with_free_blocks(250)
     out = _step_output(total_num_scheduled_tokens=640)
 
@@ -665,6 +680,11 @@ def test_waiting_loop_stop_reason_and_admission_telemetry():
     s.deferred_waiting = set()
     s.running = [object()] * 32
     assert s._waiting_loop_stop_reason(out, 1) == "max_running"
+    # On a KV prefetch step the cap is lifted (here by 8) until the step
+    # ends; a full running set still stops the loop at the cap.
+    s._kv_prefetch_cap, s.max_num_active_reqs = 32, 40
+    assert s._waiting_loop_stop_reason(out, 1) == "max_running"
+    s._kv_prefetch_cap, s.max_num_active_reqs = None, 32
     s.running = []
     s.waiting = []
     assert s._waiting_loop_stop_reason(out, 0) == "idle"
@@ -686,12 +706,40 @@ def test_waiting_loop_stop_reason_and_admission_telemetry():
     s._record_step_telemetry(out, 2, "drained")
     text = s._admission_telemetry("align0")
     assert "stop=align0" in text
+    assert "inflight_reserved=0" in text
     assert "pool_free=" not in text
     assert "min_steps=4 min_small_steps_waiting=2" in text
     assert "min_stops=align0:2,drained:1" in text
     # The per-minute counters restart after each telemetry line.
     text = s._admission_telemetry("idle")
     assert "min_steps=0" in text and "min_stops=-" in text
+
+
+def test_admission_telemetry_reads_the_throttle_not_the_prefetch_hook(monkeypatch):
+    """With KV prefetch at the cap and its held slots full, the prefetch-aware
+    hook refuses loads and counts the refusal; the telemetry must report the
+    throttle's reservation and count nothing. With one parked load, nothing
+    running and vLLM's own reservation at 0, the throttle reserves its
+    minimum of 128 blocks, so neither 0 nor vLLM's value passes."""
+    monkeypatch.setattr(Scheduler, "_inflight_prefill_reserved_blocks", lambda self: 0)
+    s = PrefixAwareScheduler.__new__(PrefixAwareScheduler)
+    s.running = []
+    s.num_waiting_for_streaming_input = 0
+    s._decode_throttle_switch = True
+    # One held load, parked as vLLM 0.34 parks it.
+    s._parked_reservations = {MagicMock(status=RequestStatus.WAITING_FOR_REMOTE_KVS): 4}
+    s._inflight_prefills = set()
+    s._kv_prefetch_in_waiting = True
+    s._kv_prefetch_cap = 0
+    s._kv_prefetch_n = 1
+    s._kv_prefetch_full_refusals = 0
+    s.kv_cache_manager = _kv_manager_with_free_blocks(0)
+    assert s._inflight_prefill_reserved_blocks() == 1 << 30
+    assert s._kv_prefetch_full_refusals == 1
+
+    assert s._decode_inflight_reserved_blocks() == 128
+    assert "inflight_reserved=128 " in s._admission_telemetry("budget")
+    assert s._kv_prefetch_full_refusals == 1
 
 
 @pytest.mark.parametrize("chunk", [0, 640])
@@ -727,15 +775,22 @@ def test_a_zero_lookahead_chunk_is_not_a_waiting_stop(monkeypatch):
     s = PrefixAwareScheduler.__new__(PrefixAwareScheduler)
     s._is_kv_consumer = True
     s._step_wait_event = None
+    s._kv_prefetch_in_waiting = False
     request = SimpleNamespace(status=RequestStatus.WAITING)
     assert s._reserve_prefill_lookahead(request, 2048, 1000) == 0
     assert s._step_wait_event is None
 
 
-def _init_with(monkeypatch, kv_transfer_config, calls=None, cache_aware_window=0):
+def _init_with(
+    monkeypatch,
+    kv_transfer_config,
+    calls=None,
+    additional_config=None,
+    cache_aware_window=0,
+):
     def fake_init(self, *args, **kwargs):
         self.vllm_config = SimpleNamespace(
-            kv_transfer_config=kv_transfer_config, additional_config=None
+            kv_transfer_config=kv_transfer_config, additional_config=additional_config
         )
         self.connector = None if kv_transfer_config is None else object()
         self.kv_cache_manager = MagicMock()
@@ -758,19 +813,24 @@ def _kv_transfer_config(role):
     return KVTransferConfig(kv_connector="TPURaidenConnector", kv_role=role)
 
 
+@pytest.mark.parametrize("promote", [True, False])
 @pytest.mark.parametrize(
     ("role", "consumer"),
     [(None, False), ("kv_producer", False), ("kv_both", False), ("kv_consumer", True)],
 )
-def test_decode_leg_levers_only_on_a_kv_consumer(monkeypatch, role, consumer):
+def test_decode_leg_levers_only_on_a_kv_consumer(monkeypatch, role, consumer, promote):
+    """The lookup memo only serves the promotion: promote_warmest=false
+    leaves it off on a KV consumer too."""
+
     def fail():
         raise AssertionError("the scheduler must not install patches")
 
     monkeypatch.setattr(prefix_change_log, "install", fail)
     calls = []
-    s = _init_with(monkeypatch, _kv_transfer_config(role), calls)
+    section = {"tpu_scheduler": {"promote_warmest": promote}}
+    s = _init_with(monkeypatch, _kv_transfer_config(role), calls, section)
     assert s._is_kv_consumer is consumer
-    assert calls == (["memo"] if consumer else [])
+    assert calls == (["memo"] if consumer and promote else [])
 
 
 @pytest.mark.parametrize("role", [None, "kv_producer", "kv_both", "kv_consumer"])

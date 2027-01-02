@@ -36,6 +36,7 @@ from vllm_torchtpu.additional_config_flags import (
     PAW_CONNECTOR_WARMTH_KEY,
     STAGE3_PARK_SEND_REGISTRATION_KEY,
 )
+from vllm_torchtpu.core.scheduler_options import SECTION as SCHEDULER_OPTIONS_SECTION
 from vllm_torchtpu.distributed import tpu_multiport_dp
 from vllm_torchtpu.executors import ray_rendezvous
 from vllm_torchtpu.logger import init_logger
@@ -111,6 +112,7 @@ HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
         RAIDEN_RL_PARALLELISM_KEY,
         RAIDEN_RL_BIND_IP_KEY,
         RAIDEN_RL_VERIFY_WEIGHTS_KEY,
+        SCHEDULER_OPTIONS_SECTION,
         rope_in_graph_flag.KEY,  # Hashed as a resolved bool in tpu_compiler.
         tpu_multiport_dp.SECTION,
         ray_rendezvous.SECTION,
