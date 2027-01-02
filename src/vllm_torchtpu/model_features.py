@@ -174,6 +174,16 @@ class SharedFeatures:
     # (https://github.com/vllm-project/vllm/issues/54106).
     kv_cache_group_size_rule: str = "min"
 
+    # Runner: memoize the padded sampling parameters and the top-k candidate
+    # choice on the requests' host sampling values, so steady decode skips
+    # their CPU staging (_padded_sampling_params, _sampler_topk_candidates).
+    # Off by default: it keeps up to 17 entries of device tensors per chunk
+    # slot alive, timed only on the models that ask for it.
+    # TODO(DRZDONG): make this the default and remove this field once a
+    # same-rig TPU step-time run of a second model that does not ask for it
+    # shows no regression.
+    sampling_params_memo: bool = False
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]

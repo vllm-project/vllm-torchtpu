@@ -294,6 +294,16 @@ call these functions of it:
   runner then keeps its mask of padded token rows
   (`layers/adapter/token_padding`).
 
+### Runner sampling, spec-decode and warm-up features
+
+These `SharedFeatures` fields change host-side steps of `TPUModelRunner` and
+its `InputBatch`. Each is off by default; with a field off the runner takes the
+path it takes without the field.
+
+| Field | What it does | Limits |
+|---|---|---|
+| `sampling_params_memo` | `_padded_sampling_params` hands back the previous step's three device tensors while the requests' host temperature, top_k and top_p bytes repeat; `_sampler_topk_candidates` keeps its last result on the bytes of the requests' top_k. | Keeps up to 17 entries of device tensors. Not with a grammar mask (top-k memo). |
+
 ## Two-slot GDN checkpoints
 
 With the shared feature `gdn_two_slot_ckpts` and at least two draft tokens, a

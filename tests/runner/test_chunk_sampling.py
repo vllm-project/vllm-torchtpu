@@ -660,6 +660,12 @@ def test_padded_sampling_params_uploads_are_staged() -> None:
         _unfenced_h2d_sources=[],
         _registered_h2d_sources=set(),
     )
+    runner._padded_sampling_params = TPUModelRunner._padded_sampling_params.__get__(
+        runner
+    )
+    runner._padded_sampling_params_uncached = (
+        TPUModelRunner._padded_sampling_params_uncached.__get__(runner)
+    )
 
     params = TPUModelRunner._build_padded_sampling_params(
         runner, 1, 3, torch.zeros((4, 100))
