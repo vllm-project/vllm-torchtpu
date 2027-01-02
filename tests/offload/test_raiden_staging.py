@@ -1282,17 +1282,16 @@ class TestStagedNamespaceAndSpec(unittest.TestCase):
             self.assertEqual(spec.offload_logical_blocks_capacity, 10)
 
     def test_staged_host_capacity_pp_with_skip_draft_kv(self):
-        # PP=2 with uneven payloads where only stage 1 holds a drafter
-        # FullAttentionSpec leaf: skip_draft_kv subtracts per-rank draft bytes
+        # PP=2 with uneven payloads where only stage 1 holds a promoted drafter
+        # sliding-window leaf: skip_draft_kv subtracts per-rank draft bytes
         # before padding each rank's row.
-        from vllm.v1.kv_cache_interface import (
-            FullAttentionSpec,
-            UniformTypeKVCacheSpecs,
-        )
+        from vllm.v1.core.kv_cache_planning import unify_hybrid_kv_cache_specs
+        from vllm.v1.kv_cache_interface import KVCacheGroup
 
+        from vllm_torchtpu.core.kv_cache_compat import make_sliding_window_entry
         from vllm_torchtpu.offload import raiden_store as store
 
-        draft_leaf = FullAttentionSpec(
+        draft_leaf = make_sliding_window_entry(
             block_size=64,
             num_kv_heads=1,
             head_size=64,
@@ -1300,25 +1299,22 @@ class TestStagedNamespaceAndSpec(unittest.TestCase):
             sliding_window=128,
             is_draft=True,
         )
-        d1 = draft_leaf.page_size_bytes  # 8192 bytes
+        d1 = draft_leaf.spec.page_size_bytes  # 8192 bytes
         p0, p1 = 4097, 12287 + d1
         target_leaf_0 = _mla(p0)
         target_leaf_1 = _mla(12287)
 
         def _cfg(total_bytes, leaves):
-            return SimpleNamespace(
+            promoted = dict(leaves)
+            unify_hybrid_kv_cache_specs(promoted)
+            cfg = SimpleNamespace(
                 num_blocks=1,
                 hisparse_host_num_blocks=None,
                 kv_cache_tensors=[SimpleNamespace(size=total_bytes)],
-                kv_cache_groups=[
-                    SimpleNamespace(
-                        kv_cache_spec=UniformTypeKVCacheSpecs(
-                            block_size=64, kv_cache_specs=leaves
-                        ),
-                        layer_names=list(leaves),
-                    )
-                ],
+                kv_cache_groups=[KVCacheGroup.from_layers(promoted)],
             )
+            store.attach_draft_kv_layer_names(cfg, leaves)
+            return cfg
 
         worker_cfgs = [
             _cfg(p0, {"layers.0.attn": target_leaf_0}),
@@ -1330,6 +1326,7 @@ class TestStagedNamespaceAndSpec(unittest.TestCase):
             patch.object(store, "_all_ranks_kv_bytes_per_block", None),
             patch.object(store, "_per_rank_kv_bytes_per_block", None),
             patch.object(store, "_all_ranks_leaf_kv_cache_specs", None),
+            patch.object(store, "_all_ranks_draft_kv_bytes_per_block", None),
             patch.object(store, "_per_rank_draft_kv_bytes_per_block", None),
             patch.object(
                 store,
@@ -1366,17 +1363,17 @@ if __name__ == "__main__":
 
 
 def _mla(page_width: int, dtype=torch.uint8):
-    from vllm.v1.kv_cache_interface import MLAAttentionSpec
+    from vllm_torchtpu.core.kv_cache_compat import make_mla_entry
 
-    return MLAAttentionSpec(
+    return make_mla_entry(
         block_size=64, num_kv_heads=1, head_size=page_width, dtype=dtype
     )
 
 
 def _draft():
-    from vllm.v1.kv_cache_interface import SlidingWindowSpec
+    from vllm_torchtpu.core.kv_cache_compat import make_sliding_window_entry
 
-    return SlidingWindowSpec(
+    return make_sliding_window_entry(
         block_size=64,
         num_kv_heads=1,
         head_size=128,
@@ -1395,6 +1392,15 @@ _SPECS = {
 }
 
 
+def _spec_groups(specs):
+    from vllm.v1.core.kv_cache_planning import unify_hybrid_kv_cache_specs
+    from vllm.v1.kv_cache_interface import KVCacheGroup
+
+    promoted = dict(specs)
+    unify_hybrid_kv_cache_specs(promoted)
+    return [KVCacheGroup.from_layers(promoted)]
+
+
 def _offload_config(extra, connector="TPURaidenOffloadingConnector"):
     return SimpleNamespace(
         kv_transfer_config=SimpleNamespace(
@@ -1405,7 +1411,7 @@ def _offload_config(extra, connector="TPURaidenOffloadingConnector"):
 
 class TestStagingHbmReserve(unittest.TestCase):
     def test_exact_bytes(self):
-        payload = sum(s.page_size_bytes for s in _SPECS.values())
+        payload = sum(s.spec.page_size_bytes for s in _SPECS.values())
         row = ks.padded_row_bytes(payload)
         self.assertGreaterEqual(row, payload)
         self.assertEqual(row % (32 * 128), 0)
@@ -1413,7 +1419,9 @@ class TestStagingHbmReserve(unittest.TestCase):
         self.assertEqual(rs.staging_hbm_reserve_bytes(cfg, _SPECS), 128 * row)
 
     def test_skip_draft_kv_leaves_drafter_out(self):
-        payload = sum(s.page_size_bytes for n, s in _SPECS.items() if n != "draft.attn")
+        payload = sum(
+            s.spec.page_size_bytes for n, s in _SPECS.items() if n != "draft.attn"
+        )
         cfg = _offload_config({"staging_blocks": 8, "skip_draft_kv": True})
         self.assertEqual(
             rs.staging_hbm_reserve_bytes(cfg, _SPECS), 8 * ks.padded_row_bytes(payload)
@@ -1421,31 +1429,48 @@ class TestStagingHbmReserve(unittest.TestCase):
 
     def test_runner_reserve_equals_the_worker_rows_with_skip_draft_kv(self):
         # The runner's map holds the drafter window layer as a
-        # SlidingWindowSpec; the KV cache config holds what vLLM turns it into
-        # with the hybrid manager off, a FullAttentionSpec with the window.
+        # SlidingWindowManager config; the KV cache config promotes it to
+        # FullAttentionManager and records its name via
+        # attach_draft_kv_layer_names.
         from vllm.v1.core.kv_cache_planning import unify_hybrid_kv_cache_specs
+        from vllm.v1.kv_cache_interface import KVCacheGroup
+
+        from vllm_torchtpu.offload.raiden_store import (
+            attach_draft_kv_layer_names,
+            draft_kv_layer_names,
+        )
 
         config_leaves = dict(_SPECS)
         unify_hybrid_kv_cache_specs(config_leaves)
-        self.assertNotEqual(type(config_leaves["draft.attn"]), type(_draft()))
+        self.assertNotEqual(
+            config_leaves["draft.attn"].manager_cls, _draft().manager_cls
+        )
+        kv_cache_config = SimpleNamespace(
+            kv_cache_groups=[KVCacheGroup.from_layers(config_leaves)]
+        )
+        attach_draft_kv_layer_names(kv_cache_config, _SPECS)
         cfg = _offload_config({"staging_blocks": 8, "skip_draft_kv": True})
-        payload = sum(s.page_size_bytes for n, s in _SPECS.items() if n != "draft.attn")
+        payload = sum(
+            s.spec.page_size_bytes for n, s in _SPECS.items() if n != "draft.attn"
+        )
+        worker_reserved = rs.staging_hbm_reserve_bytes(
+            cfg,
+            rs.kv_cache_config_leaves(kv_cache_config),
+            draft_layer_names=draft_kv_layer_names(kv_cache_config),
+        )
         self.assertEqual(
             rs.runner_staging_hbm_reserve_bytes(cfg, _SPECS),
-            rs.staging_hbm_reserve_bytes(cfg, config_leaves),
+            worker_reserved,
         )
-        self.assertEqual(
-            rs.staging_hbm_reserve_bytes(cfg, config_leaves),
-            8 * ks.padded_row_bytes(payload),
-        )
+        self.assertEqual(worker_reserved, 8 * ks.padded_row_bytes(payload))
 
     def test_skip_draft_kv_keeps_an_mla_window_drafter(self):
-        # is_draft_kv_leaf keeps MLA drafter layers on host, so the rows hold
-        # them and the reserve must too.
-        from vllm.v1.kv_cache_interface import SlidingWindowMLASpec
+        # is_draft_kv_layer_config keeps MLA drafter layers on host, so the
+        # rows hold them and the reserve must too.
+        from vllm_torchtpu.core.kv_cache_compat import make_sliding_window_mla_entry
 
         specs = dict(_SPECS)
-        specs["draft.attn"] = SlidingWindowMLASpec(
+        specs["draft.attn"] = make_sliding_window_mla_entry(
             block_size=64,
             num_kv_heads=1,
             head_size=128,
@@ -1454,7 +1479,7 @@ class TestStagingHbmReserve(unittest.TestCase):
             is_draft=True,
         )
         cfg = _offload_config({"staging_blocks": 8, "skip_draft_kv": True})
-        payload = sum(s.page_size_bytes for s in specs.values())
+        payload = sum(s.spec.page_size_bytes for s in specs.values())
         self.assertEqual(
             rs.runner_staging_hbm_reserve_bytes(cfg, specs),
             8 * ks.padded_row_bytes(payload),
@@ -1473,7 +1498,7 @@ class TestStagingHbmReserve(unittest.TestCase):
             },
             connector="TPUMultiConnector",
         )
-        payload = sum(s.page_size_bytes for s in _SPECS.values())
+        payload = sum(s.spec.page_size_bytes for s in _SPECS.values())
         self.assertEqual(
             rs.staging_hbm_reserve_bytes(cfg, _SPECS), 4 * ks.padded_row_bytes(payload)
         )
@@ -1492,7 +1517,7 @@ class TestStagingHbmReserve(unittest.TestCase):
         of these specs' pages."""
         num_blocks = 6
         pools = [
-            torch.zeros((num_blocks, s.page_size_bytes), dtype=torch.int8)
+            torch.zeros((num_blocks, s.spec.page_size_bytes), dtype=torch.int8)
             for s in _SPECS.values()
         ]
         layout = rs.layout_from_tensors(pools, num_blocks, 32)
@@ -1542,7 +1567,7 @@ def _reserves(extra):
 def test_runner_reserves_staging_bytes_exactly():
     staged = _reserves({"staging_blocks": 128})
     plain = _reserves({})
-    payload = sum(s.page_size_bytes for s in _SPECS.values())
+    payload = sum(s.spec.page_size_bytes for s in _SPECS.values())
     assert staged.kv_connector - plain.kv_connector == 128 * ks.padded_row_bytes(
         payload
     )
@@ -1588,7 +1613,7 @@ def test_runner_reserve_reads_the_specs_get_kv_cache_spec_returned():
         return_value=contextlib.nullcontext(),
     ):
         assert TPUModelRunner.get_kv_cache_spec(runner) == _SPECS
-    payload = sum(s.page_size_bytes for s in _SPECS.values())
+    payload = sum(s.spec.page_size_bytes for s in _SPECS.values())
     assert runner._raiden_staging_hbm_reserve_bytes() == 128 * ks.padded_row_bytes(
         payload
     )
@@ -1616,7 +1641,7 @@ def test_kv_pool_shrinks_by_exactly_the_staging_bytes(monkeypatch):
         ):
             return worker.determine_available_memory()
 
-    payload = sum(s.page_size_bytes for s in _SPECS.values())
+    payload = sum(s.spec.page_size_bytes for s in _SPECS.values())
     staging_bytes = 128 * ks.padded_row_bytes(payload)
     unset = available({})
     assert unset == 40 * utils.GBYTES
@@ -1626,24 +1651,18 @@ def test_kv_pool_shrinks_by_exactly_the_staging_bytes(monkeypatch):
 
 
 def test_worker_refuses_rows_the_budget_did_not_reserve():
-    from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
-
     from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingConnector
 
     num_blocks = 6
     specs = dict(_SPECS)
     pools = [
-        torch.zeros((num_blocks, s.page_size_bytes), dtype=torch.int8)
+        torch.zeros((num_blocks, s.spec.page_size_bytes), dtype=torch.int8)
         for s in specs.values()
     ]
     conn = object.__new__(TPURaidenOffloadingConnector)
     conn._staging_blocks = 16
-    group = SimpleNamespace(
-        kv_cache_spec=UniformTypeKVCacheSpecs(block_size=64, kv_cache_specs=specs),
-        layer_names=list(specs),
-    )
     conn.connector_worker = SimpleNamespace(
-        kv_cache_config=SimpleNamespace(kv_cache_groups=[group])
+        kv_cache_config=SimpleNamespace(kv_cache_groups=_spec_groups(specs))
     )
     # Reserved for fewer rows than the worker is about to allocate.
     conn._vllm_config = _offload_config({"staging_blocks": 8})
@@ -1658,24 +1677,18 @@ def test_worker_refuses_rows_the_budget_did_not_reserve():
 def test_staging_rows_are_materialized_before_the_precompile():
     """PJRT does not donate a buffer with a pending write: the rows' zero
     fill must land before the first pack donates them."""
-    from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
-
     from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingConnector
 
     num_blocks = 6
     specs = dict(_SPECS)
     pools = [
-        torch.zeros((num_blocks, s.page_size_bytes), dtype=torch.int8)
+        torch.zeros((num_blocks, s.spec.page_size_bytes), dtype=torch.int8)
         for s in specs.values()
     ]
     conn = object.__new__(TPURaidenOffloadingConnector)
     conn._staging_blocks = 16
-    group = SimpleNamespace(
-        kv_cache_spec=UniformTypeKVCacheSpecs(block_size=64, kv_cache_specs=specs),
-        layer_names=list(specs),
-    )
     conn.connector_worker = SimpleNamespace(
-        kv_cache_config=SimpleNamespace(kv_cache_groups=[group])
+        kv_cache_config=SimpleNamespace(kv_cache_groups=_spec_groups(specs))
     )
     conn._vllm_config = _offload_config({"staging_blocks": 16})
     order = []
@@ -1706,24 +1719,18 @@ def test_staging_rows_are_materialized_before_the_precompile():
 
 
 def test_init_log_reports_rows_bytes_reserve_and_arrays():
-    from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
-
     from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingConnector
 
     num_blocks = 6
     specs = dict(_SPECS)
     pools = [
-        torch.zeros((num_blocks, s.page_size_bytes), dtype=torch.int8)
+        torch.zeros((num_blocks, s.spec.page_size_bytes), dtype=torch.int8)
         for s in specs.values()
     ]
     conn = object.__new__(TPURaidenOffloadingConnector)
     conn._staging_blocks = 16
-    group = SimpleNamespace(
-        kv_cache_spec=UniformTypeKVCacheSpecs(block_size=64, kv_cache_specs=specs),
-        layer_names=list(specs),
-    )
     conn.connector_worker = SimpleNamespace(
-        kv_cache_config=SimpleNamespace(kv_cache_groups=[group])
+        kv_cache_config=SimpleNamespace(kv_cache_groups=_spec_groups(specs))
     )
     conn._vllm_config = _offload_config({"staging_blocks": 16})
     real = rs.StagingBuffer
@@ -1737,7 +1744,7 @@ def test_init_log_reports_rows_bytes_reserve_and_arrays():
         patch("vllm_torchtpu.offload.raiden_connector.logger") as log,
     ):
         canonical = conn._init_staging(pools, num_blocks)
-    payload = sum(s.page_size_bytes for s in specs.values())
+    payload = sum(s.spec.page_size_bytes for s in specs.values())
     row = ks.padded_row_bytes(payload)
     assert canonical.page_size_bytes == row
     (call,) = [c for c in log.info.call_args_list if "staged offload on" in c.args[0]]
@@ -1746,6 +1753,57 @@ def test_init_log_reports_rows_bytes_reserve_and_arrays():
     ]
     assert (rows, row_bytes, payload_bytes, arrays) == (16, row, payload, len(pools))
     assert alloc_mib == reserved_mib == 16 * row / (1 << 20)
+
+
+def test_init_staging_skip_draft_kv_checks_worker_reserve():
+    """`_init_staging` threads `draft_kv_layer_names(kv_cache_config)` into the
+    reserve check so worker and runner reserves agree under `skip_draft_kv`."""
+    from vllm_torchtpu.offload import raiden_store as store
+    from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingConnector
+
+    num_blocks = 6
+    specs = dict(_SPECS)
+    kv_cache_config = SimpleNamespace(kv_cache_groups=_spec_groups(specs))
+    store.attach_draft_kv_layer_names(kv_cache_config, specs)
+    vllm_config = _offload_config({"staging_blocks": 16, "skip_draft_kv": True})
+
+    # Including the drafter array exceeds the reserve computed without it.
+    all_pools = [
+        torch.zeros((num_blocks, s.spec.page_size_bytes), dtype=torch.int8)
+        for s in specs.values()
+    ]
+    conn = object.__new__(TPURaidenOffloadingConnector)
+    conn._staging_blocks = 16
+    conn.connector_worker = SimpleNamespace(kv_cache_config=kv_cache_config)
+    conn._vllm_config = vllm_config
+    with (
+        patch("vllm_torchtpu.offload.raiden_connector.StagingBuffer") as buf,
+        pytest.raises(RuntimeError, match="uncounted"),
+    ):
+        conn._init_staging(all_pools, num_blocks)
+    buf.assert_not_called()
+
+    # Target-only pools fit and log the exact runner reserve.
+    target_pools = [
+        torch.zeros((num_blocks, s.spec.page_size_bytes), dtype=torch.int8)
+        for name, s in specs.items()
+        if name != "draft.attn"
+    ]
+    real = rs.StagingBuffer
+
+    def cpu_buffer(*args, **kwargs):
+        return real(*args, programs=_torch_programs, **kwargs)
+
+    with (
+        patch("vllm_torchtpu.offload.raiden_connector.StagingBuffer", cpu_buffer),
+        patch("vllm_torchtpu.utils.synchronize_tensors"),
+        patch("vllm_torchtpu.offload.raiden_connector.logger") as log,
+    ):
+        conn._init_staging(target_pools, num_blocks)
+    (call,) = [c for c in log.info.call_args_list if "staged offload on" in c.args[0]]
+    reserved_mib = call.args[5]
+    expected_bytes = rs.runner_staging_hbm_reserve_bytes(vllm_config, specs)
+    assert reserved_mib == expected_bytes / (1 << 20)
 
 
 def test_periodic_stats_log():

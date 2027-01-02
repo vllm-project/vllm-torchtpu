@@ -150,19 +150,19 @@ so a model directory can hold code before it registers anything.
 ## Optional behaviour
 
 `register()` cannot see the served config, so do not switch it with a new
-environment variable. Register unconditionally, and put optional behaviour in
-the config hook it registers: `verify_and_update_config(vllm_config)` runs for
-the selected architecture with the full `vllm_config` (see `_TPUQwen2Config` in
-`models/vllm/__init__.py`).
+environment variable. Register unconditionally, and put config-dependent
+behaviour in the config hook it registers: `verify_and_update_config(vllm_config)`
+runs for the selected architecture with the full `vllm_config` (for example,
+`TPUBeamConfig` in `models/beam/config.py`).
 
 vLLM calls the hook once, in the process that builds `VllmConfig`
 (`try_verify_and_update_config` returns once `model_config.config_updated` is
 set). The engine core and the workers, started with `spawn` by default, get a
 copy of the config and do not call it again. So the hook must write its result
-into `vllm_config`, as `_TPUQwen2Config` does, and the model code reads it from
-`vllm_config`. A hook that changes process state instead, for example a second
-`ModelRegistry.register_model`, has no effect in the process that loads the
-model.
+into `vllm_config`, as `TPUBeamConfig` does, and the model code reads it
+from `vllm_config`. A hook that changes process state instead, for example a
+second `ModelRegistry.register_model`, has no effect in the process that loads
+the model.
 
 To turn on a shared `--additional-config` setting by default for the model,
 use `setdefault` in the hook, so an explicit user value still wins. For

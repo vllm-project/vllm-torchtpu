@@ -91,3 +91,28 @@ def _cfg(dcp=1, pcp=1):
 def test_fold_blocked_by_context_parallel(cfg, main_kv_dcp, allow_dcp, want):
     with plan.override(VLLM_TPU_MAMBA_TAIL_FOLD_DCP=allow_dcp):
         assert mtf.fold_blocked_by_context_parallel(cfg, main_kv_dcp) == want
+
+
+@pytest.mark.parametrize("unit, expected_alignment", [(0, 1024), (256, 256)])
+def test_with_prefill_checkpoint_updates_manager_config(unit, expected_alignment):
+    from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+    from vllm.v1.kv_cache_interface import MambaSpec
+
+    base = MambaManager.layer_config(
+        MambaSpec(
+            block_size=1024,
+            shapes=((4, 128), (8, 64, 32)),
+            dtypes=(torch.bfloat16, torch.float32),
+        ),
+        enable_prefix_caching=True,
+        num_speculative_blocks=1,
+    )
+    with plan.override(VLLM_TPU_MAMBA_TAIL_FOLD_UNIT=unit, TPU_GDN_CHUNK_PAIR=False):
+        updated = mtf.with_prefill_checkpoint(base)
+    assert updated.spec == base.spec
+    assert updated.manager_config.manager_cls is MambaManager
+    params = updated.manager_config.params
+    assert params.enable_prefix_caching is True
+    assert params.num_speculative_blocks == 1
+    assert params.num_prefill_checkpoint_blocks == 1
+    assert params.prefill_checkpoint_alignment == expected_alignment

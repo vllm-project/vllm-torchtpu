@@ -24,12 +24,16 @@ from vllm.utils.hashing import sha256
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    MambaManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
+    KVCacheGroup,
     MambaSpec,
-    SlidingWindowSpec,
 )
 from vllm.v1.request import Request
 
@@ -40,29 +44,37 @@ B = 16
 
 def _manager(num_attn_groups: int = 2, num_state_groups: int = 1) -> KVCacheManager:
     init_none_hash(sha256)
-    # Give every group its own distinct spec so HybridKVCacheCoordinator
+    # Give every group its own distinct lookup key so HybridKVCacheCoordinator
     # looks up each group's prefix-cache hit independently.
     state_groups = [
-        KVCacheGroupSpec(
-            [f"state_{i}" if i else "state"],
-            MambaSpec(
-                block_size=B,
-                shapes=((1, 64 * (i + 1)),),
-                dtypes=(torch.float32,),
-                mamba_cache_mode="align",
-            ),
+        KVCacheGroup.from_layers(
+            {
+                f"state_{i}" if i else "state": MambaManager.layer_config(
+                    MambaSpec(
+                        block_size=B,
+                        shapes=((1, 64 * (i + 1)),),
+                        dtypes=(torch.float32,),
+                    ),
+                    enable_prefix_caching=True,
+                    num_speculative_blocks=i,
+                )
+            }
         )
         for i in range(num_state_groups)
     ]
     attn_groups = [
-        KVCacheGroupSpec(
-            [f"attn_{i}"],
-            FullAttentionSpec(
-                block_size=B,
-                num_kv_heads=1,
-                head_size=64 * (i + 1),
-                dtype=torch.float32,
-            ),
+        KVCacheGroup.from_layers(
+            {
+                f"attn_{i}": FullAttentionManager.layer_config(
+                    AttentionSpec(
+                        block_size=B,
+                        num_kv_heads=1,
+                        head_size=64 * (i + 1),
+                        dtype=torch.float32,
+                        dcp_sharded=bool(i % 2),
+                    )
+                )
+            }
         )
         for i in range(num_attn_groups)
     ]
@@ -200,34 +212,37 @@ def test_single_token_group_hybrid_delegates_to_upstream(patched, monkeypatch):
 def test_sliding_window_group_delegates_to_upstream(patched, monkeypatch):
     """A sliding-window hit is not downward-closed; upstream reconciles it."""
     init_none_hash(sha256)
-    attn = FullAttentionSpec(
+    attn_spec = AttentionSpec(
         block_size=B, num_kv_heads=1, head_size=64, dtype=torch.float32
     )
-    other = FullAttentionSpec(
-        block_size=B, num_kv_heads=1, head_size=32, dtype=torch.float32
+    attn = FullAttentionManager.layer_config(attn_spec)
+    other = FullAttentionManager.layer_config(
+        AttentionSpec(
+            block_size=B,
+            num_kv_heads=1,
+            head_size=32,
+            dtype=torch.float32,
+            dcp_sharded=True,
+        )
     )
-    window = SlidingWindowSpec(
-        block_size=B,
-        num_kv_heads=1,
-        head_size=64,
-        dtype=torch.float32,
-        sliding_window=2 * B,
-    )
-    state = MambaSpec(
-        block_size=B,
-        shapes=((1, 64),),
-        dtypes=(torch.float32,),
-        mamba_cache_mode="align",
-        page_size_padded=attn.page_size_bytes,
+    window = SlidingWindowManager.layer_config(attn_spec, sliding_window=2 * B)
+    state = MambaManager.layer_config(
+        MambaSpec(
+            block_size=B,
+            shapes=((1, 64),),
+            dtypes=(torch.float32,),
+            page_size_padded=attn_spec.page_size_bytes,
+        ),
+        enable_prefix_caching=True,
     )
     config = KVCacheConfig(
         num_blocks=64,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(["state"], state),
-            KVCacheGroupSpec(["attn_0"], attn),
-            KVCacheGroupSpec(["attn_1"], other),
-            KVCacheGroupSpec(["window"], window),
+            KVCacheGroup.from_layers({"state": state}),
+            KVCacheGroup.from_layers({"attn_0": attn}),
+            KVCacheGroup.from_layers({"attn_1": other}),
+            KVCacheGroup.from_layers({"window": window}),
         ],
         prefix_cache_retention_interval=0,
     )
@@ -352,34 +367,46 @@ def test_zero_max_length_or_disabled_lookup_returns_empty(
 
 
 def test_non_prefix_cacheable_group_returns_empty_blocks(patched):
-    class _UncacheableAttentionSpec(FullAttentionSpec):
-        @property
-        def prefix_cacheable(self) -> bool:
+    class _UncacheableAttentionManager(FullAttentionManager):
+        @classmethod
+        def prefix_cacheable(cls, config) -> bool:
             return False
 
     init_none_hash(sha256)
-    attn = FullAttentionSpec(
+    attn_spec = AttentionSpec(
         block_size=B, num_kv_heads=1, head_size=64, dtype=torch.float32
     )
-    state = MambaSpec(
-        block_size=B,
-        shapes=((1, 64),),
-        dtypes=(torch.float32,),
-        mamba_cache_mode="align",
-        page_size_padded=attn.page_size_bytes,
+    attn_0 = FullAttentionManager.layer_config(attn_spec)
+    attn_1 = FullAttentionManager.layer_config(
+        AttentionSpec(
+            block_size=B,
+            num_kv_heads=1,
+            head_size=64,
+            dtype=torch.float32,
+            dcp_sharded=True,
+        )
     )
-    uncacheable = _UncacheableAttentionSpec(
-        block_size=B, num_kv_heads=1, head_size=64, dtype=torch.float32
+    state = MambaManager.layer_config(
+        MambaSpec(
+            block_size=B,
+            shapes=((1, 64),),
+            dtypes=(torch.float32,),
+            page_size_padded=attn_spec.page_size_bytes,
+        ),
+        enable_prefix_caching=True,
     )
-    assert not uncacheable.prefix_cacheable
+    uncacheable_group = KVCacheGroup.from_layers(
+        {"uncacheable": _UncacheableAttentionManager.layer_config(attn_spec)}
+    )
+    assert not uncacheable_group.prefix_cacheable
     config = KVCacheConfig(
         num_blocks=64,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(["state"], state),
-            KVCacheGroupSpec(["attn_0"], attn),
-            KVCacheGroupSpec(["attn_1"], attn),
-            KVCacheGroupSpec(["uncacheable"], uncacheable),
+            KVCacheGroup.from_layers({"state": state}),
+            KVCacheGroup.from_layers({"attn_0": attn_0}),
+            KVCacheGroup.from_layers({"attn_1": attn_1}),
+            uncacheable_group,
         ],
         prefix_cache_retention_interval=0,
     )

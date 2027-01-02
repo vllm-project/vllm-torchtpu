@@ -39,7 +39,11 @@ from vllm.model_executor.layers.pooler.seqwise.methods import (
 )
 from vllm.model_executor.layers.pooler.seqwise.poolers import SequencePooler
 from vllm.pooling_params import PoolingParams
-from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    SlidingWindowManager,
+)
+from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.pool.metadata import PoolingMetadata, PoolingStates
 
 from vllm_torchtpu import envs
@@ -690,10 +694,14 @@ def test_compute_pooling_kv_cache_cap_tokens():
         _cap_tokens(block_size=0)
 
 
-def _full_spec(block_size=16, heads=8):
-    return FullAttentionSpec(
+def _attention_spec(block_size=16, heads=8):
+    return AttentionSpec(
         block_size=block_size, num_kv_heads=heads, head_size=128, dtype=torch.bfloat16
     )
+
+
+def _full_spec(block_size=16, heads=8):
+    return FullAttentionManager.layer_config(_attention_spec(block_size, heads))
 
 
 def test_compute_pooling_kv_cache_cap_bytes():
@@ -704,7 +712,7 @@ def test_compute_pooling_kv_cache_cap_bytes():
         max_num_seqs=16,
         async_scheduling=False,
     )
-    page = specs["layers.0.attn"].page_size_bytes
+    page = specs["layers.0.attn"].spec.page_size_bytes
     tokens = compute_pooling_kv_cache_cap_tokens(block_size=16, **kw)
     assert (
         compute_pooling_kv_cache_cap_bytes(specs, **kw) == (tokens // 16 + 1) * page * 4
@@ -716,13 +724,7 @@ def test_compute_pooling_kv_cache_cap_bytes():
     assert compute_pooling_kv_cache_cap_bytes(mixed_pages, **kw) is None
     swa = dict(
         specs,
-        swa=SlidingWindowSpec(
-            block_size=16,
-            num_kv_heads=8,
-            head_size=128,
-            dtype=torch.bfloat16,
-            sliding_window=128,
-        ),
+        swa=SlidingWindowManager.layer_config(_attention_spec(), sliding_window=128),
     )
     assert compute_pooling_kv_cache_cap_bytes(swa, **kw) is None
 

@@ -52,7 +52,6 @@ def fake_runner(
     enable_expert_parallel: bool = False,
     kv_cache_dtype: str = "auto",
     mamba_ssm_cache_dtype: Any = "auto",
-    mamba_cache_mode: str = "none",
     supports_mm_inputs: bool = False,
     multimodal_config: Any = None,
     lora_config: Any = None,
@@ -103,7 +102,6 @@ def fake_runner(
         enable_prefix_caching=bool(enable_prefix_caching),
         cache_dtype=kv_cache_dtype,
         mamba_ssm_cache_dtype=mamba_ssm_cache_dtype,
-        mamba_cache_mode=mamba_cache_mode,
     )
     add_cfg = {} if megakernel is None else {"megakernel": megakernel}
     vllm_cfg = SimpleNamespace(

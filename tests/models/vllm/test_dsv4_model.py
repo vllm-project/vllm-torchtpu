@@ -31,6 +31,8 @@ from vllm.config import (
 )
 from vllm.model_executor.models import ModelRegistry
 from vllm.model_executor.models.utils import WeightsMapper
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import KVCacheLayerConfig, MLAAttentionSpec
 
 import vllm_torchtpu.models.vllm.deepseek_v4.attention as dsv4_attention_mod
 import vllm_torchtpu.models.vllm.deepseek_v4.model as model_mod
@@ -226,10 +228,25 @@ def test_attention_constructs_tpu_swa_cache(monkeypatch, request, compress_ratio
     assert (
         config.compilation_config.static_forward_context[f"{prefix}.swa_cache"] is cache
     )
-    spec = cache.get_kv_cache_spec(config)
-    assert spec.block_size == 128
-    assert spec.sliding_window == 128
-    assert spec.dtype == torch.uint8
+    layer_config = cache.get_kv_cache_config(config)
+    assert layer_config.spec.block_size == 128
+    assert layer_config.manager_config.params.sliding_window == 128
+    assert layer_config.manager_config.params.bounded_replay is cache.bounded_replay
+    assert layer_config.spec.dtype == torch.uint8
+
+    monkeypatch.setattr(cache, "bounded_replay", True)
+    replayed_config = cache.get_kv_cache_config(config)
+    assert replayed_config.manager_config.params.bounded_replay is True
+
+    attn_config = attention.get_kv_cache_config(config)
+    if compress_ratio == 0:
+        assert attn_config is None
+    else:
+        assert isinstance(attn_config, KVCacheLayerConfig)
+        assert attn_config.manager_config.manager_cls is FullAttentionManager
+        assert isinstance(attn_config.spec, MLAAttentionSpec)
+        assert attn_config.spec.dtype == torch.uint8
+        assert attn_config.spec.tokens_per_state == compress_ratio
 
 
 def test_attention_converts_rope_caches_when_in_graph_enabled(monkeypatch, request):

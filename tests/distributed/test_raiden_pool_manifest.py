@@ -34,26 +34,29 @@ from .raiden_test_utils import (
 
 
 def _fa_group(layer_names, *, block_size, num_kv_heads, head_size):
+    names = tuple(layer_names)
+    spec = types.SimpleNamespace(
+        block_size=block_size, num_kv_heads=num_kv_heads, head_size=head_size
+    )
     return types.SimpleNamespace(
-        layer_names=tuple(layer_names),
-        kv_cache_spec=types.SimpleNamespace(
-            block_size=block_size, num_kv_heads=num_kv_heads, head_size=head_size
-        ),
+        layer_names=names, kv_cache_specs=dict.fromkeys(names, spec)
     )
 
 
 def _gdn_group(layer_names):
+    names = tuple(layer_names)
     return types.SimpleNamespace(
-        layer_names=tuple(layer_names), kv_cache_spec=types.SimpleNamespace()
+        layer_names=names, kv_cache_specs=dict.fromkeys(names, types.SimpleNamespace())
     )
 
 
 def _pooled_gdn_group(layer_names, *, shapes, dtypes, page_size_bytes):
+    names = tuple(layer_names)
+    spec = types.SimpleNamespace(
+        shapes=tuple(shapes), dtypes=tuple(dtypes), page_size_bytes=page_size_bytes
+    )
     return types.SimpleNamespace(
-        layer_names=tuple(layer_names),
-        kv_cache_spec=types.SimpleNamespace(
-            shapes=tuple(shapes), dtypes=tuple(dtypes), page_size_bytes=page_size_bytes
-        ),
+        layer_names=names, kv_cache_specs=dict.fromkeys(names, spec)
     )
 
 
@@ -1385,3 +1388,25 @@ def test_kimi_manifest_rejects_a_pool_it_cannot_describe(shape, itemsize, dtype,
     pool = FakeTensor(shape, itemsize, dtype=dtype)
     with pytest.raises(rpm.ManifestError, match=match):
         kimi_pool_manifest(3, pool=pool)
+
+
+def test_group_spec_for_layer_raises_when_missing_from_kv_cache_specs():
+    import torch
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
+
+    class _MismatchedGroup(KVCacheGroup):
+        @property
+        def layer_names(self) -> list[str]:
+            return ["model.layers.0.attn", "model.layers.1.attn"]
+
+    spec = AttentionSpec(
+        block_size=16, num_kv_heads=2, head_size=128, dtype=torch.bfloat16
+    )
+    group = _MismatchedGroup(
+        kv_cache_specs={"model.layers.0.attn": spec},
+        manager_config=FullAttentionManager.layer_config(spec).manager_config,
+        block_size=16,
+    )
+    with pytest.raises(rpm.ManifestError, match="missing from its cache group"):
+        rpm._group_spec_for_layer([group], "model.layers.1.attn")

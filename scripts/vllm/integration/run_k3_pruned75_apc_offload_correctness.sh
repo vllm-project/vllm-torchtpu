@@ -264,7 +264,7 @@ PY
 )" || fail "failed to build --kv-transfer-config"
 
 # The serve line is kimi-k3-tp32-ep-agentx.sh's with prefix caching on
-# (--block-size 256, --mamba-cache-mode align, unified pool), narrowed to TP8.
+# (--block-size 256, unified pool), narrowed to TP8.
 # max_num_seqs=1 and synchronous scheduling give every pass the same
 # single-request batch geometry, so a cold/warm difference is the cache and
 # nothing else.
@@ -289,7 +289,6 @@ serve() {
     --gpu-memory-utilization "${GPU_MEM_UTIL}" \
     --block-size "${BLOCK_SIZE}" \
     --enable-prefix-caching \
-    --mamba-cache-mode align \
     --enable-prompt-tokens-details \
     --compilation-config "{\"compile_sizes\":[${COMPILE_SIZES}]}" \
     --port "${PORT}" \

@@ -48,10 +48,11 @@ from __future__ import annotations
 
 import time
 from collections import Counter, deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from vllm_torchtpu.core.kv_cache_compat import unwrap_layer_spec
 from vllm_torchtpu.kernels.raiden_staging import (
     PoolGeometry,
     StagingLayout,
@@ -120,45 +121,45 @@ def staging_extra_config(vllm_config: Any) -> Mapping[str, Any] | None:
 
 
 def staged_layer_page_bytes(
-    kv_cache_specs: Mapping[str, Any], skip_draft_kv: bool
+    kv_cache_specs: Mapping[str, Any],
+    skip_draft_kv: bool,
+    *,
+    draft_layer_names: Collection[str] = (),
 ) -> dict[str, int]:
     """Per offloaded layer, its page bytes: what one staging row holds.
 
-    `kv_cache_specs` maps layer names to leaf specs. With `skip_draft_kv`,
-    the drafter's window layers (`_is_draft_window_leaf`) are left out.
+    `kv_cache_specs` maps layer names to leaf entries. With `skip_draft_kv`,
+    the drafter's window layers (`draft_layer_names` or `_is_draft_window_leaf`)
+    are left out.
     """
     return {
-        name: int(spec.page_size_bytes)
+        name: int(unwrap_layer_spec(spec).page_size_bytes)
         for name, spec in kv_cache_specs.items()
-        if not (skip_draft_kv and _is_draft_window_leaf(spec))
+        if not (
+            skip_draft_kv and (name in draft_layer_names or _is_draft_window_leaf(spec))
+        )
     }
 
 
 def _is_draft_window_leaf(spec: Any) -> bool:
-    """A drafter window leaf in the KV cache config (`is_draft_kv_leaf`) or
-    in the runner's spec map, where it is still a non-MLA `SlidingWindowSpec`."""
-    from vllm.v1.kv_cache_interface import SlidingWindowMLASpec, SlidingWindowSpec
+    """A drafter window leaf in the runner's layer-config map."""
+    from vllm_torchtpu.offload.raiden_store import is_draft_kv_layer_config
 
-    from vllm_torchtpu.offload.raiden_store import is_draft_kv_leaf
-
-    if is_draft_kv_leaf(spec):
-        return True
-    return (
-        isinstance(spec, SlidingWindowSpec)
-        and not isinstance(spec, SlidingWindowMLASpec)
-        and spec.is_draft
-    )
+    return is_draft_kv_layer_config(spec)
 
 
 def kv_cache_config_leaves(kv_cache_config: Any) -> dict[str, Any]:
-    """Layer name -> leaf spec over every KV cache group."""
+    """Layer name -> leaf entry over every KV cache group."""
     from vllm_torchtpu.offload.raiden_store import iter_kv_cache_config_leaves
 
     return dict(iter_kv_cache_config_leaves(kv_cache_config))
 
 
 def staging_hbm_reserve_bytes(
-    vllm_config: Any, kv_cache_specs: Mapping[str, Any]
+    vllm_config: Any,
+    kv_cache_specs: Mapping[str, Any],
+    *,
+    draft_layer_names: Collection[str] = (),
 ) -> int:
     """HBM the staging rows take on this worker: 0 when staging is off.
 
@@ -175,7 +176,11 @@ def staging_hbm_reserve_bytes(
         return 0
     from vllm_torchtpu.offload.raiden_store import parse_skip_draft_kv
 
-    pages = staged_layer_page_bytes(kv_cache_specs, parse_skip_draft_kv(extra))
+    pages = staged_layer_page_bytes(
+        kv_cache_specs,
+        parse_skip_draft_kv(extra),
+        draft_layer_names=draft_layer_names,
+    )
     return rows * padded_row_bytes(sum(pages.values()))
 
 

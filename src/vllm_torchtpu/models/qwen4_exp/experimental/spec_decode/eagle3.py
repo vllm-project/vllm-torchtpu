@@ -1665,13 +1665,14 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         self, draft_attn_layer_names: set[str]
     ) -> None:
         """Validate draft KV-cache capabilities known only after model load."""
-        kv_cache_specs = self.runner.get_kv_cache_spec()
+        layer_configs = self.runner.get_kv_cache_layer_configs()
         for layer_name in sorted(draft_attn_layer_names):
-            spec = kv_cache_specs.get(layer_name)
-            if spec is None or not is_full_attention_entry(spec):
+            config = layer_configs.get(layer_name)
+            if config is None or not is_full_attention_entry(config):
+                got = "None" if config is None else config.manager_cls.__name__
                 raise NotImplementedError(
-                    "A prefill-only MTP draft requires FullAttentionSpec for layer "
-                    f"{layer_name}, got {type(spec).__name__}"
+                    "A prefill-only MTP draft requires full attention for layer "
+                    f"{layer_name}, got {got}"
                 )
 
     @staticmethod
@@ -1766,9 +1767,9 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                 f"tensor_parallel_size ({target_tp})."
             )
 
-        kv_cache_specs = self.runner.get_kv_cache_spec()
+        layer_configs = self.runner.get_kv_cache_layer_configs()
         unregistered = [
-            name for name in (*mla_names, *indexer_names) if name not in kv_cache_specs
+            name for name in (*mla_names, *indexer_names) if name not in layer_configs
         ]
         if unregistered:
             missing_types = sorted(

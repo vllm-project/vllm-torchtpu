@@ -18,6 +18,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 from vllm.model_executor.layers.linear import DCPGroupColumnParallelLinear
 from vllm.model_executor.layers.mla import MLAModules
 
@@ -436,6 +437,75 @@ def test_pallas_mla_backend_impl():
         attn_metadata=MagicMock(),
     )
     assert out.shape == (4, 16 * 128)
+
+
+@pytest.mark.parametrize(
+    ("extra_kwargs", "expected_is_sparse"),
+    [
+        ({}, False),
+        ({"use_sparse": False, "non_causal_multi_token_decode": True}, False),
+        ({"topk_indices_buffer": None}, False),
+        ({"indexer": None}, False),
+        ({"use_sparse": True}, True),
+        ({"topk_indices_buffer": torch.empty(0, dtype=torch.int32)}, True),
+        ({"indexer": object()}, True),
+    ],
+)
+def test_pallas_mla_backend_impl_is_sparse(extra_kwargs, expected_is_sparse):
+    impl = PallasMLAttentionBackendImpl(
+        num_heads=16,
+        head_size=576,
+        scale=0.125,
+        num_kv_heads=1,
+        alibi_slopes=None,
+        sliding_window=None,
+        kv_cache_dtype="auto",
+        logits_soft_cap=None,
+        attn_type="DECODER",
+        kv_sharing_target_layer_name=None,
+        q_lora_rank=1536,
+        kv_lora_rank=512,
+        qk_nope_head_dim=128,
+        qk_rope_head_dim=64,
+        qk_head_dim=192,
+        v_head_dim=128,
+        **extra_kwargs,
+    )
+    assert impl.is_sparse is expected_is_sparse
+
+
+def test_tpu_mla_attention_forwards_topk_indices_buffer_to_super():
+    """VllmTPUMLAAttention forwards topk_indices_buffer to MLAAttention so
+    v0.35 records topk_buffer_width and passes the buffer to impl_cls."""
+    buf = torch.full((4, 2048), -1, dtype=torch.int32)
+    indexer = object()
+    captured: dict[str, object] = {}
+
+    def fake_super_init(self, **kwargs):
+        captured.update(kwargs)
+        self.kv_cache_dtype = "auto"
+
+    with patch.object(
+        MLAAttention, "__init__", autospec=True, side_effect=fake_super_init
+    ):
+        layer = VllmMLAAttention(
+            num_heads=16,
+            scale=0.125,
+            qk_nope_head_dim=128,
+            qk_rope_head_dim=64,
+            v_head_dim=128,
+            q_lora_rank=1536,
+            kv_lora_rank=512,
+            kv_b_proj=MagicMock(),
+            prefix="model.layers.0.self_attn.attn",
+            use_sparse=True,
+            indexer=indexer,
+            topk_indices_buffer=buf,
+        )
+    assert captured["use_sparse"] is True
+    assert captured["indexer"] is indexer
+    assert captured["topk_indices_buffer"] is buf
+    assert layer.topk_indices_buffer is buf
 
 
 def _make_impl_and_layer(k_scale=2.0, num_tokens=4):

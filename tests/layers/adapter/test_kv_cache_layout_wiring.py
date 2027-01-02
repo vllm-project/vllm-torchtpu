@@ -27,7 +27,7 @@ import math
 import pytest
 import torch
 from vllm.config import get_current_vllm_config
-from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 from vllm_torchtpu.kernels.experimental.batched_rpa import (
     configs as batched_rpa_configs,
@@ -347,11 +347,9 @@ def test_page_size_bytes_is_not_overridden():
 
 
 def _normalized_page_bytes(backend, num_kv_heads, head_size, dtype):
-    from vllm.v1.kv_cache_interface import FullAttentionSpec
-
     from vllm_torchtpu.kv_cache_spec_normalizer import normalize_kv_cache_specs_for_tpu
 
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=128,
         num_kv_heads=num_kv_heads,
         head_size=head_size,
@@ -528,9 +526,7 @@ def test_raiden_attention_page_follows_the_config_handed_in(
     halves the page)."""
     import types
 
-    spec = FullAttentionSpec(
-        block_size=128, num_kv_heads=1, head_size=128, dtype=FP8, sliding_window=64
-    )
+    spec = AttentionSpec(block_size=128, num_kv_heads=1, head_size=128, dtype=FP8)
     # A config resolved for `helper_layout`, and the page it gives.
     with _layout_env(monkeypatch, None if helper_layout == "NHD" else "HND"):
         config = get_current_vllm_config()
@@ -696,7 +692,6 @@ def _build_mixed_shared_pool(
     glob_heads: int,
     glob_hd: int,
     dtype: torch.dtype,
-    sliding_window: int,
 ) -> tuple[torch.Tensor, tuple[int, ...], tuple[int, ...], int, int, int]:
     swa_b = page_bytes(BATCHED, swa_heads, swa_hd, dtype, block_size=block_size)
     glob_b = page_bytes(BATCHED, glob_heads, glob_hd, dtype, block_size=block_size)
@@ -712,18 +707,17 @@ def _build_mixed_shared_pool(
         layer_specs=[
             (
                 "swa",
-                SlidingWindowSpec(
+                AttentionSpec(
                     block_size=block_size,
                     num_kv_heads=swa_heads,
                     head_size=swa_hd,
                     dtype=dtype,
-                    sliding_window=sliding_window,
                     page_size_padded=pool_b,
                 ),
             ),
             (
                 "glob",
-                FullAttentionSpec(
+                AttentionSpec(
                     block_size=block_size,
                     num_kv_heads=glob_heads,
                     head_size=glob_hd,
@@ -770,7 +764,6 @@ def test_shared_pool_seq_along_lane_traces_kernel_without_transpose(
                 glob_heads=glob_heads,
                 glob_hd=glob_hd,
                 dtype=FP8,
-                sliding_window=1024,
             )
         )
         kv_layout = KV_LAYOUT_BY_VLLM_LAYOUT[
@@ -879,7 +872,6 @@ def test_shared_pool_seq_along_lane_matches_separate_caches_on_tpu(
         glob_heads=glob_heads,
         glob_hd=glob_hd,
         dtype=BF16,
-        sliding_window=192,
     )
     shared = jnp.zeros(tuple(pool_t.shape), dtype=jnp.bfloat16)
     sep_swa = jnp.zeros(swa_native, dtype=jnp.bfloat16)

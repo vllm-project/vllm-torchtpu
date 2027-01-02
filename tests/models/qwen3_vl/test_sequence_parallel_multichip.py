@@ -68,8 +68,11 @@ def _build_layer(rank: int, layer_idx: int):
     import torch.nn as nn
     from vllm.model_executor.layers.layernorm import RMSNorm
     from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
-    from vllm.model_executor.models.qwen2 import Qwen2MLP
-    from vllm.model_executor.models.qwen3 import Qwen3Attention, Qwen3DecoderLayer
+    from vllm.model_executor.models.qwen3 import (
+        Qwen3Attention,
+        Qwen3DecoderLayer,
+        Qwen3MLP,
+    )
 
     from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
     from vllm_torchtpu.layers.adapter.quantization.unquantized import (
@@ -87,6 +90,7 @@ def _build_layer(rank: int, layer_idx: int):
         HIDDEN, HEAD_DIM, HEADS, KV_HEADS, bias=False, **tpu
     )
     attn.o_proj = RowParallelLinear(HEADS * HEAD_DIM, HIDDEN, bias=False, **tpu)
+    attn.qk_norm = True
     attn.q_norm, attn.k_norm = RMSNorm(HEAD_DIM), RMSNorm(HEAD_DIM)
     # M-RoPE positions are [3, tokens]; any position-dependent map will do.
     attn.rotary_emb = lambda positions, q, k: (
@@ -97,7 +101,7 @@ def _build_layer(rank: int, layer_idx: int):
     layer = Qwen3DecoderLayer.__new__(Qwen3DecoderLayer)
     nn.Module.__init__(layer)
     layer.self_attn = attn
-    layer.mlp = mlp = Qwen2MLP(HIDDEN, INTERMEDIATE, "silu", **tpu)
+    layer.mlp = mlp = Qwen3MLP(HIDDEN, INTERMEDIATE, "silu", **tpu)
     layer.input_layernorm, layer.post_attention_layernorm = (
         RMSNorm(HIDDEN),
         RMSNorm(HIDDEN),

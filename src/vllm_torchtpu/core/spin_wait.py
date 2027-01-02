@@ -40,7 +40,7 @@ logger = init_logger(__name__)
 _PATCH_FLAG = "_tpu_spin_wait_patch"
 _MAIN = threading.main_thread()
 
-# sha256 of vLLM v0.34.0's normalized MessageQueue.spin_until_readable source.
+# sha256 of vLLM v0.35.0's normalized MessageQueue.spin_until_readable source.
 SOURCE_SHA256 = "ddf8a7eb1c50d07f1edfd5a2c519b3f68dda4606e8e1459af5dc1987d4504c0b"
 
 # Socket wait per iteration once idle; matches vLLM's REMOTE_POLL_WAIT_MS.

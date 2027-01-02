@@ -23,6 +23,9 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
+import torch
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
 
 from tests.models.qwen4_exp.experimental.qwen38_test_utils import set_features
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.errors import (
@@ -72,14 +75,26 @@ def test_mk_program_wraps_compile_failures(fallback):
 def _runner(exc):
     r = TPUModelRunner.__new__(TPUModelRunner)
     r.model_hooks = RunnerSteps()
-    group = SimpleNamespace(
-        kv_cache_spec=SimpleNamespace(max_num_blocks_per_req=lambda cfg, pos: 2)
+    group = KVCacheGroup.from_layers(
+        {
+            "layer": FullAttentionManager.layer_config(
+                AttentionSpec(
+                    block_size=128,
+                    num_kv_heads=1,
+                    head_size=64,
+                    dtype=torch.bfloat16,
+                )
+            )
+        }
     )
     r.__dict__.update(
         speculative_config=SimpleNamespace(num_speculative_tokens=1),
         kv_cache_config=SimpleNamespace(num_blocks=64, kv_cache_groups=[group]),
         max_model_len=256,
-        vllm_config=None,
+        vllm_config=SimpleNamespace(
+            model_config=SimpleNamespace(max_model_len=256),
+            parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        ),
         cleaned=[],
     )
     r.execute_model = _boom(exc)

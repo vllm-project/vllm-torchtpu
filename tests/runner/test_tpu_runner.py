@@ -50,12 +50,15 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
 )
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    MambaManager,
+)
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheConfig,
-    KVCacheGroupSpec,
+    AttentionSpec,
+    KVCacheGroup,
+    KVCacheSpec,
     MambaSpec,
-    UniformTypeKVCacheSpecs,
 )
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import RequestStatus
@@ -66,6 +69,7 @@ from tests.scheduler_test_utils import (
     _local_model_config,
     _make_real_request,
 )
+from vllm_torchtpu.core.kv_cache_compat import group_spec_for_builder
 from vllm_torchtpu.distributed.kv_transfer.tpu_connector_stats import (
     TpuKVConnectorStats,
 )
@@ -117,6 +121,15 @@ def _warmup_requests():
     return defaultdict(lambda: SimpleNamespace(output_token_ids=[]))
 
 
+def _kv_group(spec: KVCacheSpec, layer_names=("attn.0",)) -> KVCacheGroup:
+    """A KV cache group of `layer_names`, all with `spec`, under the manager
+    vLLM gives that kind of cache."""
+    manager = MambaManager if isinstance(spec, MambaSpec) else FullAttentionManager
+    return KVCacheGroup.from_layers(
+        dict.fromkeys(layer_names, manager.layer_config(spec))
+    )
+
+
 @pytest.mark.parametrize("pp_is_last", [True, False])
 def test_idle_dp_rank_encodes_before_decoder_pairing(pp_is_last):
     """Encoder, target forwards, the prompt-logprob logits calls (on the last
@@ -127,7 +140,7 @@ def test_idle_dp_rank_encodes_before_decoder_pairing(pp_is_last):
         _is_dspark_pd_producer=False,
         _execute_dp_mm_encoder=lambda: order.append("encoder"),
         _run_dp_dummy_chunk=lambda bucket: order.append(("decoder", bucket)),
-        speculative_config=SimpleNamespace(use_eagle=lambda: True),
+        speculative_config=SimpleNamespace(method="mtp"),
         _is_async_drafter=True,
         _async_drafter=SimpleNamespace(
             run_dp_dummy_draft=lambda chunks: order.append(("draft", chunks))
@@ -146,7 +159,7 @@ def test_idle_dp_rank_encodes_before_decoder_pairing(pp_is_last):
 def test_spec_warmup_request_counts_blocks_in_block_table_units(
     dcp_size, expected_blocks
 ):
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
     )
     config = SimpleNamespace(
@@ -157,7 +170,7 @@ def test_spec_warmup_request_counts_blocks_in_block_table_units(
         max_model_len=40960,
         speculative_config=SimpleNamespace(num_speculative_tokens=3),
         kv_cache_config=SimpleNamespace(
-            num_blocks=4096, kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]
+            num_blocks=4096, kv_cache_groups=[_kv_group(spec)]
         ),
         vllm_config=config,
         execute_model=lambda so: captured.append(so),
@@ -174,13 +187,13 @@ def test_spec_warmup_request_counts_blocks_in_block_table_units(
     # request reaches position 8200; a row of the DCP8 block table covers
     # 40960 tokens in 40 entries of 1024, and the ids must fit that row.
     assert block_ids == list(range(1, 1 + expected_blocks))
-    assert len(block_ids) <= spec.max_num_blocks_per_req(config, 40960)
+    assert len(block_ids) <= _kv_group(spec).max_num_blocks_per_req(config, 40960)
 
 
 def test_spec_warmup_request_verifies_k_drafts_under_dynamic_schedule():
     """Each warmup decode step verifies the K drafts the step before proposed,
     also when a dynamic speculative decoding schedule cuts host drafts."""
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
     )
     drafter = MagicMock(spec=Eagle3Proposer)
@@ -194,7 +207,7 @@ def test_spec_warmup_request_verifies_k_drafts_under_dynamic_schedule():
             uses_dynamic_speculative_decoding=lambda: True,
         ),
         kv_cache_config=SimpleNamespace(
-            num_blocks=64, kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]
+            num_blocks=64, kv_cache_groups=[_kv_group(spec)]
         ),
         vllm_config=SimpleNamespace(
             parallel_config=SimpleNamespace(decode_context_parallel_size=1)
@@ -234,10 +247,10 @@ def test_spec_warmup_request_gives_groups_disjoint_blocks():
     """In a unified pool a block id is one pool page for every kv-cache group;
     the warmup request's groups (block sizes 1024, 512, 1024) must not share
     pages, as serving's block pool never does."""
-    main = FullAttentionSpec(
+    main = AttentionSpec(
         block_size=1024, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
     )
-    other = FullAttentionSpec(
+    other = AttentionSpec(
         block_size=512, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
     )
     config = SimpleNamespace(
@@ -249,9 +262,7 @@ def test_spec_warmup_request_gives_groups_disjoint_blocks():
         speculative_config=SimpleNamespace(num_speculative_tokens=3),
         kv_cache_config=SimpleNamespace(
             num_blocks=122418,
-            kv_cache_groups=[
-                SimpleNamespace(kv_cache_spec=spec) for spec in (main, other, main)
-            ],
+            kv_cache_groups=[_kv_group(spec) for spec in (main, other, main)],
         ),
         vllm_config=config,
         execute_model=lambda so: captured.append(so),
@@ -282,7 +293,7 @@ def test_spec_warmup_block_ids_lay_groups_back_to_back():
 
 
 def _smem_runner(dcp_size=8, kernel_page_size=384, most_model_len=65536):
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=384, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
     )
     config = SimpleNamespace(
@@ -292,7 +303,7 @@ def _smem_runner(dcp_size=8, kernel_page_size=384, most_model_len=65536):
         ),
     )
     split = 384 // kernel_page_size
-    pages = spec.max_num_blocks_per_req(config, 1048576) * split
+    pages = _kv_group(spec).max_num_blocks_per_req(config, 1048576) * split
     table = SimpleNamespace(
         block_size=384,
         max_num_blocks_per_req=pages,
@@ -308,11 +319,7 @@ def _smem_runner(dcp_size=8, kernel_page_size=384, most_model_len=65536):
         max_num_blocks_per_req=pages,
         most_model_len=most_model_len,
         input_batch=SimpleNamespace(block_table=_BlockTables([table])),
-        kv_cache_config=SimpleNamespace(
-            kv_cache_groups=[
-                SimpleNamespace(kv_cache_spec=spec, layer_names=["attn.0"])
-            ]
-        ),
+        kv_cache_config=SimpleNamespace(kv_cache_groups=[_kv_group(spec)]),
         vllm_config=config,
         _attention_capacity={"stale": object()},
         _decode_device_cache_key=("stale",),
@@ -329,25 +336,16 @@ def _smem_runner(dcp_size=8, kernel_page_size=384, most_model_len=65536):
     "dcp_size,kernel_page_size,expected_cap,expected_pages,most_pages",
     [(1, 384, 47, 2731, 171), (8, 384, 64, 342, 22), (8, 16, 15, 8208, 528)],
 )
-@pytest.mark.parametrize(
-    "uniform_group,kernel_sized_builder",
-    [(False, False), (False, True), (True, False)],
-)
+@pytest.mark.parametrize("kernel_sized_builder", [False, True])
 def test_smem_caps_match_metadata_and_schedule_geometry(
     dcp_size,
     kernel_page_size,
     expected_cap,
     expected_pages,
     most_pages,
-    uniform_group,
     kernel_sized_builder,
 ):
     runner = _smem_runner(dcp_size, kernel_page_size)
-    if uniform_group:
-        group = runner.kv_cache_config.kv_cache_groups[0]
-        group.kv_cache_spec = UniformTypeKVCacheSpecs(
-            block_size=384, kv_cache_specs={"attn.0": group.kv_cache_spec}
-        )
     runner._refresh_smem_request_caps()
     assert runner.num_reqs_max_model_len == expected_cap
     assert runner.num_reqs_most_model_len == 64
@@ -355,7 +353,7 @@ def test_smem_caps_match_metadata_and_schedule_geometry(
     assert runner._attention_capacity == {}
     assert runner._decode_device_cache_key is None
 
-    builder_spec = runner.kv_cache_config.kv_cache_groups[0].kv_cache_spec
+    builder_spec = group_spec_for_builder(runner.kv_cache_config.kv_cache_groups[0])
     if kernel_sized_builder:
         builder_spec = builder_spec.copy_with_new_block_size(kernel_page_size)
     builder = AttentionMetadataBuilder(
@@ -385,18 +383,10 @@ def test_smem_caps_follow_widest_attention_group():
             SimpleNamespace(max_num_blocks_per_req=100000),
         ]
     )
+    attn_spec = group_spec_for_builder(runner.kv_cache_config.kv_cache_groups[0])
+    mamba_spec = MambaSpec(block_size=384, shapes=((1, 128),), dtypes=(torch.float32,))
     runner.kv_cache_config.kv_cache_groups.extend(
-        [
-            SimpleNamespace(
-                kv_cache_spec=runner.kv_cache_config.kv_cache_groups[0].kv_cache_spec,
-                layer_names=["attn.0"],
-            ),
-            SimpleNamespace(
-                kv_cache_spec=MambaSpec(
-                    block_size=384, shapes=((1, 128),), dtypes=(torch.float32,)
-                )
-            ),
-        ]
+        [_kv_group(attn_spec), _kv_group(mamba_spec, ["mamba.0"])]
     )
     runner._refresh_smem_request_caps()
     assert runner.num_reqs_max_model_len == 32
@@ -423,7 +413,6 @@ def test_smem_caps_skip_groups_whose_backend_opts_out(monkeypatch):
     # whereas the fallback cdiv(65536, 384) is 171, so both all_opted_out
     # and target_groups are exercised.
     runner = _smem_runner(dcp_size=1, kernel_page_size=16, most_model_len=65536)
-    runner.kv_cache_config.kv_cache_groups[0].layer_names = ["attn.0"]
     runner.vllm_config.compilation_config = SimpleNamespace(
         static_forward_context={"attn.0": attention_layer_mock(_NoRpaSmemBackend)}
     )
@@ -453,13 +442,12 @@ def test_smem_caps_skip_groups_whose_backend_opts_out(monkeypatch):
             blocks_per_kv_block=1,
         )
     )
-    draft_spec = FullAttentionSpec(
+    draft_spec = AttentionSpec(
         block_size=384, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
     )
-    runner_mixed.kv_cache_config.kv_cache_groups[0].layer_names = ["target.0"]
-    runner_mixed.kv_cache_config.kv_cache_groups.append(
-        SimpleNamespace(kv_cache_spec=draft_spec, layer_names=["draft.0"])
-    )
+    mixed_groups = runner_mixed.kv_cache_config.kv_cache_groups
+    mixed_groups[0] = _kv_group(group_spec_for_builder(mixed_groups[0]), ["target.0"])
+    mixed_groups.append(_kv_group(draft_spec, ["draft.0"]))
     runner_mixed.vllm_config.compilation_config = SimpleNamespace(
         static_forward_context={
             "target.0": attention_layer_mock(_NoRpaSmemBackend),
@@ -476,10 +464,10 @@ def test_smem_caps_skip_groups_whose_backend_opts_out(monkeypatch):
 
     # 3. Single group mixing opt-out and RPA layers stays conservatively capped.
     runner_partial = _smem_runner(dcp_size=1, kernel_page_size=384, most_model_len=None)
-    runner_partial.kv_cache_config.kv_cache_groups[0].layer_names = [
-        "attn.0",
-        "attn.1",
-    ]
+    partial_groups = runner_partial.kv_cache_config.kv_cache_groups
+    partial_groups[0] = _kv_group(
+        group_spec_for_builder(partial_groups[0]), ["attn.0", "attn.1"]
+    )
     runner_partial.vllm_config.compilation_config = SimpleNamespace(
         static_forward_context={
             "attn.0": attention_layer_mock(_NoRpaSmemBackend),
@@ -945,7 +933,7 @@ def test_spec_batch_warmup_holds_at_most_max_num_seqs_requests(R):
     # The input batch holds max_num_seqs requests, below the runner's padded
     # max_num_reqs here. The mixed steps add one, then two, prefill requests
     # beside the R decoders; a step past max_num_seqs fails add_request.
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
     )
     live: set[str] = set()
@@ -963,7 +951,7 @@ def test_spec_batch_warmup_holds_at_most_max_num_seqs_requests(R):
         scheduler_config=SimpleNamespace(max_num_seqs=4),
         speculative_config=SimpleNamespace(num_speculative_tokens=7),
         kv_cache_config=SimpleNamespace(
-            num_blocks=4096, kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]
+            num_blocks=4096, kv_cache_groups=[_kv_group(spec)]
         ),
         vllm_config=SimpleNamespace(
             parallel_config=SimpleNamespace(decode_context_parallel_size=1)
@@ -990,7 +978,7 @@ def test_spec_warmup_requests_sample_with_their_arm(greedy, top_k):
     """Every synthetic request of the one-request and batch warmups carries
     its arm's temperature and top_k, so the arms with top_k <= NARROW_MAX_TOPK
     and top_k <= MAX_DISTRIBUTED_TOPK reach both candidate widths."""
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
     )
     new_reqs: list = []
@@ -1005,7 +993,7 @@ def test_spec_warmup_requests_sample_with_their_arm(greedy, top_k):
         scheduler_config=SimpleNamespace(max_num_seqs=4),
         speculative_config=SimpleNamespace(num_speculative_tokens=3),
         kv_cache_config=SimpleNamespace(
-            num_blocks=4096, kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]
+            num_blocks=4096, kv_cache_groups=[_kv_group(spec)]
         ),
         vllm_config=SimpleNamespace(
             parallel_config=SimpleNamespace(decode_context_parallel_size=1)
@@ -1037,10 +1025,10 @@ def test_spec_batch_warmup_gives_groups_and_requests_disjoint_blocks(R):
     of the batch warmup (decoders and the mixed prefill extras) takes its own
     block ids for each group: no id repeats across groups or requests, and
     every id is inside the pool."""
-    main = FullAttentionSpec(
+    main = AttentionSpec(
         block_size=32, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
     )
-    other = FullAttentionSpec(
+    other = AttentionSpec(
         block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
     )
     new_reqs: list = []
@@ -1056,9 +1044,7 @@ def test_spec_batch_warmup_gives_groups_and_requests_disjoint_blocks(R):
         speculative_config=SimpleNamespace(num_speculative_tokens=7),
         kv_cache_config=SimpleNamespace(
             num_blocks=4096,
-            kv_cache_groups=[
-                SimpleNamespace(kv_cache_spec=spec) for spec in (main, other, main)
-            ],
+            kv_cache_groups=[_kv_group(spec) for spec in (main, other, main)],
         ),
         vllm_config=SimpleNamespace(
             parallel_config=SimpleNamespace(decode_context_parallel_size=1)
@@ -1082,7 +1068,15 @@ def test_spec_batch_warmup_gives_groups_and_requests_disjoint_blocks(R):
 def test_spec_warmup_keeps_optimistic_output_placeholders():
     captured = []
     requests = _warmup_requests()
-    spec = SimpleNamespace(max_num_blocks_per_req=lambda _config, _max_pos: 1)
+    group = _kv_group(
+        AttentionSpec(
+            block_size=256,
+            num_kv_heads=1,
+            head_size=64,
+            dtype=torch.bfloat16,
+        ),
+        layer_names=("layer",),
+    )
 
     def execute_model(so):
         if so.scheduled_cached_reqs.req_ids:
@@ -1093,10 +1087,11 @@ def test_spec_warmup_keeps_optimistic_output_placeholders():
     runner = SimpleNamespace(
         max_model_len=256,
         speculative_config=SimpleNamespace(num_speculative_tokens=7),
-        kv_cache_config=SimpleNamespace(
-            num_blocks=4096, kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]
+        kv_cache_config=SimpleNamespace(num_blocks=4096, kv_cache_groups=[group]),
+        vllm_config=SimpleNamespace(
+            model_config=SimpleNamespace(max_model_len=256),
+            parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         ),
-        vllm_config=SimpleNamespace(),
         execute_model=execute_model,
         sample_tokens=lambda _: None,
         take_draft_token_ids=lambda: None,
@@ -1138,8 +1133,8 @@ def test_mtp_prefill_warmup_retries_each_bucket_without_a_pipeline():
     ]
 
 
-def _spec(method="mtp", eagle=True):
-    return SimpleNamespace(method=method, use_eagle=lambda: eagle)
+def _spec(method="mtp"):
+    return SimpleNamespace(method=method)
 
 
 def test_only_the_last_pipeline_stage_hosts_a_drafter():
@@ -1306,7 +1301,7 @@ def test_dp_idle_pairing_replays_the_draft_only_where_a_drafter_lives():
 
 
 def _attn_spec(block_size):
-    return FullAttentionSpec(
+    return AttentionSpec(
         block_size=block_size, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
     )
 
@@ -1316,10 +1311,7 @@ def _mtp_prefill_runner(num_blocks):
         max_model_len=64,
         kv_cache_config=SimpleNamespace(
             num_blocks=num_blocks,
-            kv_cache_groups=[
-                SimpleNamespace(kv_cache_spec=_attn_spec(16)),
-                SimpleNamespace(kv_cache_spec=_attn_spec(8)),
-            ],
+            kv_cache_groups=[_kv_group(_attn_spec(16)), _kv_group(_attn_spec(8))],
         ),
         vllm_config=SimpleNamespace(
             parallel_config=SimpleNamespace(decode_context_parallel_size=1)
@@ -1377,9 +1369,7 @@ def _spec_warmup_runner(num_blocks, *, max_model_len, block_sizes, k):
         speculative_config=SimpleNamespace(num_speculative_tokens=k),
         kv_cache_config=SimpleNamespace(
             num_blocks=num_blocks,
-            kv_cache_groups=[
-                SimpleNamespace(kv_cache_spec=_attn_spec(bs)) for bs in block_sizes
-            ],
+            kv_cache_groups=[_kv_group(_attn_spec(bs)) for bs in block_sizes],
         ),
         vllm_config=SimpleNamespace(
             parallel_config=SimpleNamespace(decode_context_parallel_size=1)
@@ -2191,37 +2181,26 @@ class TestAttentionMetadataBuilder:
             )
             block_tables.append(bt)
         runner.input_batch.block_table = block_tables
-        default_spec = FullAttentionSpec(
-            block_size=16,
-            num_kv_heads=2,
-            head_size=128,
-            dtype=torch.bfloat16,
-            page_size_padded=16384,
-        )
-        runner.kv_cache_config = KVCacheConfig(
-            num_blocks=max_num_blocks_per_req,
-            kv_cache_tensors=[],
-            kv_cache_groups=[
-                KVCacheGroupSpec(
-                    layer_names=[f"attn.{gid}"], kv_cache_spec=default_spec
-                )
-                for gid in range(num_groups)
-            ],
-        )
         return runner
 
     def _make_builder(self, runner, kv_cache_group_id=0, spec=None):
         if spec is None:
-            spec = FullAttentionSpec(
+            spec = AttentionSpec(
                 block_size=16,
                 num_kv_heads=2,
                 head_size=128,
                 dtype=torch.bfloat16,
                 page_size_padded=16384,
             )
-        runner.kv_cache_config.kv_cache_groups[kv_cache_group_id] = KVCacheGroupSpec(
-            layer_names=["attn.0"], kv_cache_spec=spec
+        groups = getattr(
+            getattr(runner, "kv_cache_config", None), "kv_cache_groups", None
         )
+        if not isinstance(groups, list):
+            groups = []
+            runner.kv_cache_config = SimpleNamespace(kv_cache_groups=groups)
+        while len(groups) <= kv_cache_group_id:
+            groups.append(None)
+        groups[kv_cache_group_id] = _kv_group(spec)
         config = MagicMock()
         config.parallel_config.decode_context_parallel_size = 1
         return AttentionMetadataBuilder(
@@ -3824,18 +3803,14 @@ def _dummy_run_stand_in(monkeypatch, forward_model):
     bt.max_num_blocks_per_req = 4
     bt.get_cpu_tensor.return_value = torch.zeros((4, 4), dtype=torch.int32)
     runner.input_batch = SimpleNamespace(block_table=[bt])
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=16,
         num_kv_heads=2,
         head_size=128,
         dtype=torch.bfloat16,
         page_size_padded=16384,
     )
-    runner.kv_cache_config = KVCacheConfig(
-        num_blocks=4,
-        kv_cache_tensors=[],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=["attn.0"], kv_cache_spec=spec)],
-    )
+    runner.kv_cache_config = SimpleNamespace(kv_cache_groups=[_kv_group(spec)])
     builder = AttentionMetadataBuilder(
         kv_cache_spec=spec,
         layer_names=["attn.0"],
@@ -6137,7 +6112,7 @@ def test_row_handle_warmup_merges_fit_each_token_bucket(monkeypatch, row_handles
 
 @pytest.mark.parametrize("fatal", [False, True])
 def test_spec_warmup_failure_hook_decides_whether_to_raise(fatal):
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
     )
     cleaned = []
@@ -6155,7 +6130,7 @@ def test_spec_warmup_failure_hook_decides_whether_to_raise(fatal):
         max_model_len=40960,
         speculative_config=SimpleNamespace(num_speculative_tokens=3),
         kv_cache_config=SimpleNamespace(
-            num_blocks=4096, kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]
+            num_blocks=4096, kv_cache_groups=[_kv_group(spec)]
         ),
         vllm_config=SimpleNamespace(
             parallel_config=SimpleNamespace(decode_context_parallel_size=1)
@@ -6178,7 +6153,7 @@ def test_spec_warmup_failure_hook_decides_whether_to_raise(fatal):
 
 @pytest.mark.parametrize("fatal", [False, True])
 def test_spec_batch_warmup_failure_hook_decides_whether_to_raise(fatal):
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
     )
     cleaned = []
@@ -6199,7 +6174,7 @@ def test_spec_batch_warmup_failure_hook_decides_whether_to_raise(fatal):
         scheduler_config=SimpleNamespace(max_num_seqs=4),
         speculative_config=SimpleNamespace(num_speculative_tokens=7),
         kv_cache_config=SimpleNamespace(
-            num_blocks=4096, kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]
+            num_blocks=4096, kv_cache_groups=[_kv_group(spec)]
         ),
         vllm_config=SimpleNamespace(
             parallel_config=SimpleNamespace(decode_context_parallel_size=1)
@@ -6231,7 +6206,7 @@ def test_spec_warmup_failure_hook_sees_the_retry(monkeypatch, fatal_on):
     so a model that is fatal only on the last attempt keeps the retry."""
     import contextlib
 
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
     )
     seen = []
@@ -6256,7 +6231,7 @@ def test_spec_warmup_failure_hook_sees_the_retry(monkeypatch, fatal_on):
         max_model_len=40960,
         speculative_config=SimpleNamespace(num_speculative_tokens=3),
         kv_cache_config=SimpleNamespace(
-            num_blocks=4096, kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]
+            num_blocks=4096, kv_cache_groups=[_kv_group(spec)]
         ),
         vllm_config=SimpleNamespace(
             parallel_config=SimpleNamespace(decode_context_parallel_size=1)
@@ -6869,7 +6844,6 @@ def test_strip_prefill_only_padding_real_scheduler_rollback(
             num_speculative_tokens=num_spec_tokens,
             target_model_config=_scheduler_model_config,
             target_parallel_config=ParallelConfig(),
-            disable_eagle_block_drop=True,
         ),
     )
     shared = list(range(500, 548))

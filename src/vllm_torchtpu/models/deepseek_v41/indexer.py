@@ -26,7 +26,7 @@ from transformers import DeepseekV2Config, DeepseekV3Config
 from vllm.config import CacheConfig, VllmConfig
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.models.deepseek_v41 import attention as upstream
-from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
+from vllm.v1.kv_cache_interface import KVCacheLayerConfig, MLAAttentionSpec
 
 from vllm_torchtpu.models.deepseek_v41.ops import indexer_op
 
@@ -71,9 +71,18 @@ class IndexerCache(DsV41CacheMixin, upstream.DeepseekV4IndexerCache):
             compress_ratio=compress_ratio,
         )
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
-        spec = cast(MLAAttentionSpec, super().get_kv_cache_spec(vllm_config))
-        return replace(spec, alignment=ROW_BYTES, page_size_padded=None)
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
+        cfg = super().get_kv_cache_config(vllm_config)
+        spec = cast(MLAAttentionSpec, cfg.spec)
+        return replace(
+            cfg,
+            spec=replace(
+                spec,
+                alignment=ROW_BYTES,
+                block_stride_alignment=None,
+                page_size_padded=None,
+            ),
+        )
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         return AttentionBackend

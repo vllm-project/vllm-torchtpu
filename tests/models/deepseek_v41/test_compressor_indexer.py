@@ -39,15 +39,15 @@ from vllm.v1.attention.backend import (
 )
 from vllm.v1.attention.backend import CommonAttentionMetadata, MultipleOf
 from vllm.v1.core import kv_cache_planning as kcu
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
-    CircularBufferSpec,
+    KVCacheLayerConfig,
     KVCacheLayout,
     KVCacheSpec,
     MLAAttentionSpec,
 )
 
 from tests.models.deepseek_v41.dsv41_test_utils import (
-    GIB_BYTES,
     HIDDEN_SIZE,
     MAIN_HEAD_DIM,
     Q_LORA_RANK,
@@ -78,6 +78,10 @@ from tests.models.deepseek_v41.dsv41_test_utils import (
     ref_paged_indexer_topk_with_candidates as _ref_paged_indexer_topk_with_candidates,
 )
 from vllm_torchtpu import rope_in_graph_flag
+from vllm_torchtpu.core.kv_cache_compat import (
+    group_spec_for_builder,
+    is_circular_buffer_entry,
+)
 from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
 from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadataBuilder,
@@ -157,9 +161,11 @@ class _DummyMlaCacheLayer(DsV41CacheMixin, AttentionLayerBase):
     def get_attn_backend(self) -> type[Any]:
         return AttentionBackend
 
-    def get_kv_cache_spec(self, vllm_config: Any) -> KVCacheSpec | None:
+    def get_kv_cache_config(self, vllm_config: Any) -> KVCacheLayerConfig | None:
         del vllm_config
-        return self.spec
+        if self.spec is None:
+            return None
+        return FullAttentionManager.layer_config(self.spec)
 
 
 class _PlainDenseCacheLayer(nn.Module):
@@ -885,8 +891,8 @@ def test_should_match_zeroed_ring_bit_exact_across_chunks_on_unzeroed_nan_paged_
 ) -> None:
     """Verify save_compress_norm never reads unwritten ring slots across chunks.
 
-    Even when a newly claimed CircularBufferSpec ring block is filled with FP32
-    NaN bit patterns (0x7FC07FC0) and never zeroed, chunk 0 (pos=[0, 1, 2])
+    Even when a newly claimed CircularBufferManager ring block is filled with
+    FP32 NaN bit patterns (0x7FC07FC0) and never zeroed, chunk 0 (pos=[0, 1, 2])
     followed by chunk 1 (pos=[3]) produces finite outputs bit-exact with a
     zero-initialized ring block on both eager and torch.compile paths.
     """
@@ -1044,9 +1050,12 @@ def test_should_select_dsv41_allocator_and_skip_dsv4_when_real_caches_registered
         vcfg.compilation_config.static_forward_context["model.layers.20.attn"] = mla_l20
 
     assert idx_l2.get_attn_backend() is AttentionBackend
-    raw_idx_spec = idx_l2.get_kv_cache_spec(vcfg)
+    raw_idx_cfg = idx_l2.get_kv_cache_config(vcfg)
+    assert isinstance(raw_idx_cfg, KVCacheLayerConfig)
+    raw_idx_spec = raw_idx_cfg.spec
     assert isinstance(raw_idx_spec, MLAAttentionSpec)
     assert raw_idx_spec.alignment == ROW_BYTES
+    assert raw_idx_spec.block_stride_alignment is None
     assert raw_idx_spec.page_size_padded is None
 
     dsv4_spy = MagicMock(
@@ -1067,12 +1076,7 @@ def test_should_select_dsv41_allocator_and_skip_dsv4_when_real_caches_registered
         "model.layers.20.attn",
     }
     groups = kcu.get_kv_cache_groups(vcfg, specs.copy())
-    bpb = (
-        kcu.get_kv_cache_config_from_groups(vcfg, groups, GIB_BYTES)
-        .kv_cache_tensors[0]
-        .block_stride
-    )
-    kv_cfg = kcu.get_kv_cache_config_from_groups(vcfg, groups, bpb * 4)
+    kv_cfg = kcu.get_kv_cache_config_from_groups(vcfg, groups, 4)
     mgr.initialize_kv_cache(kv_cfg)
 
     dsv4_spy.assert_not_called()
@@ -1099,9 +1103,12 @@ def test_should_preserve_3d_pool_identity_and_dyadic_subpages_and_candidates_in_
             vcfg_fp8.cache_config,
             compress_ratio=2,
         )
-    spec_fp8 = idx_fp8.get_kv_cache_spec(vcfg_fp8)
+    cfg_fp8 = idx_fp8.get_kv_cache_config(vcfg_fp8)
+    assert isinstance(cfg_fp8, KVCacheLayerConfig)
+    spec_fp8 = cfg_fp8.spec
     assert isinstance(spec_fp8, MLAAttentionSpec)
     assert spec_fp8.alignment == ROW_BYTES
+    assert spec_fp8.block_stride_alignment is None
     assert spec_fp8.page_size_padded is None
 
     vcfg = _make_dsv41_vllm_config(block_size=16, index_n_heads=4, index_topk=4)
@@ -1896,12 +1903,7 @@ def test_should_compose_allocator_compressor_and_indexer_with_stubbed_ops(
     mgr = KVCacheManager(runner)
     specs = mgr.get_kv_cache_spec()
     groups = kcu.get_kv_cache_groups(vcfg, specs.copy())
-    bpb = (
-        kcu.get_kv_cache_config_from_groups(vcfg, groups, GIB_BYTES)
-        .kv_cache_tensors[0]
-        .block_stride
-    )
-    kv_cfg = kcu.get_kv_cache_config_from_groups(vcfg, groups, bpb * 4)
+    kv_cfg = kcu.get_kv_cache_config_from_groups(vcfg, groups, 4)
     mgr.initialize_kv_cache(kv_cfg)
 
     assert idx_l2.paged_cache_rows is not None
@@ -2088,19 +2090,14 @@ def test_should_keep_null_block_zero_when_builder_clamps_ring_and_runner_zeroes(
         )
 
     assert comp.state_cache is not None
-    state_spec = comp.state_cache.get_kv_cache_spec(vcfg)
-    assert isinstance(state_spec, CircularBufferSpec)
+    state_cfg = comp.state_cache.get_kv_cache_config(vcfg)
+    assert is_circular_buffer_entry(state_cfg)
 
     runner = _RunnerTestHarness(vcfg, torch.device("cpu"), max_num_reqs=4)
     mgr = KVCacheManager(runner)
     specs = mgr.get_kv_cache_spec()
     groups = kcu.get_kv_cache_groups(vcfg, specs.copy())
-    bpb = (
-        kcu.get_kv_cache_config_from_groups(vcfg, groups, GIB_BYTES)
-        .kv_cache_tensors[0]
-        .block_stride
-    )
-    kv_cfg = kcu.get_kv_cache_config_from_groups(vcfg, groups, bpb * 5)
+    kv_cfg = kcu.get_kv_cache_config_from_groups(vcfg, groups, 5)
     mgr.initialize_kv_cache(kv_cfg)
 
     state_gid = next(
@@ -2117,7 +2114,7 @@ def test_should_keep_null_block_zero_when_builder_clamps_ring_and_runner_zeroes(
     seq_lens = torch.tensor([2, 1, 0, 0], dtype=torch.int32)
     query_start_loc = torch.tensor([0, 2, 3, 3, 3], dtype=torch.int32)
     builder = AttentionMetadataBuilder(
-        kv_cache_spec=kv_cfg.kv_cache_groups[state_gid].kv_cache_spec,
+        kv_cache_spec=group_spec_for_builder(kv_cfg.kv_cache_groups[state_gid]),
         layer_names=kv_cfg.kv_cache_groups[state_gid].layer_names,
         vllm_config=vcfg,
         device=torch.device("cpu"),
@@ -2449,12 +2446,7 @@ def test_tpu_should_compile_and_run_compressor_indexer_on_tpu7x(
     mgr = KVCacheManager(runner)
     specs = mgr.get_kv_cache_spec()
     groups = kcu.get_kv_cache_groups(vcfg, specs.copy())
-    bpb = (
-        kcu.get_kv_cache_config_from_groups(vcfg, groups, GIB_BYTES)
-        .kv_cache_tensors[0]
-        .block_stride
-    )
-    kv_cfg = kcu.get_kv_cache_config_from_groups(vcfg, groups, bpb * 4)
+    kv_cfg = kcu.get_kv_cache_config_from_groups(vcfg, groups, 4)
     mgr.initialize_kv_cache(kv_cfg)
 
     assert idx_l2.paged_cache_rows is not None and idx_l8.paged_cache_rows is not None
@@ -2482,7 +2474,7 @@ def test_tpu_should_compile_and_run_compressor_indexer_on_tpu7x(
     cu_q_cpu = torch.tensor([0, 12, 14, 14, 14], dtype=torch.int32)
     cu_q_tpu = cu_q_cpu.to(dev)
     builder = AttentionMetadataBuilder(
-        kv_cache_spec=kv_cfg.kv_cache_groups[state_gid].kv_cache_spec,
+        kv_cache_spec=group_spec_for_builder(kv_cfg.kv_cache_groups[state_gid]),
         layer_names=kv_cfg.kv_cache_groups[state_gid].layer_names,
         vllm_config=vcfg,
         device=dev,

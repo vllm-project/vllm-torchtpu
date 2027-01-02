@@ -28,6 +28,7 @@ from vllm.config import (
     set_current_vllm_config,
 )
 from vllm.model_executor.layers.activation import SiluAndMul, SiluAndMulWithClamp
+from vllm.model_executor.layers.fused_moe import RoutedScaleMode
 from vllm.platforms import current_platform
 from vllm.transformers_utils.configs.deepseek_v41 import DeepseekV41Config
 
@@ -506,6 +507,7 @@ def test_should_build_self_contained_v41_moe_and_delegate_gate_to_runner(
     )
     assert m_draft.experts.routed_experts.scoring_func == "sqrtsoftplus"
     assert m_draft.experts.routed_scaling_factor == 2.5
+    assert m_draft.experts.routed_scale_mode is RoutedScaleMode.OUTPUT
     assert m_draft.experts.routed_experts.routed_scaling_factor == 1.0
     assert m_draft.shared_experts is not None
     assert m_draft.shared_experts.down_proj.reduce_results is False

@@ -207,10 +207,13 @@ def test_alternative_config_drives_checkpoint_cache_and_custom_op(
         assert selected.shape == (7, 135)
         assert model.rope_cache.shape == (256, 128)
         specs = model.get_auxiliary_cache_specs()
-        assert specs["compressed_k"].tokens_per_state == 8
-        assert specs["compressed_k"].head_size == 32
-        assert specs["raw_ring"].block_size == 8
-        main = model.get_kv_cache_spec(None)
+        assert specs["compressed_k"].spec.tokens_per_state == 8
+        assert specs["compressed_k"].spec.head_size == 32
+        assert specs["raw_ring"].spec.block_size == 8
+        assert specs["raw_ring"].manager_config.manager_cls.__name__ == (
+            "CircularBufferManager"
+        )
+        main = model.get_kv_cache_config(None).spec
         assert main.head_size == 64 and main.num_kv_heads == 4
         if cache_dtype != "auto":
             from vllm.v1.kv_cache_interface import KVQuantMode
@@ -419,6 +422,9 @@ def test_checkpoint_head_packing_and_kv_replication(tp, rank, monkeypatch):
         )
         assert module.get_attn_backend().get_min_page_size(None) == 128
         assert module.get_attn_backend().is_sparse()
-        assert module.get_auxiliary_cache_specs()["compressed_k"].tokens_per_state == 4
+        assert (
+            module.get_auxiliary_cache_specs()["compressed_k"].spec.tokens_per_state
+            == 4
+        )
         with pytest.raises(ValueError, match="Missing"):
             module.finalize_weights()

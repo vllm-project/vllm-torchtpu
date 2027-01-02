@@ -11,26 +11,28 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from collections.abc import Mapping
+import pickle
 from types import SimpleNamespace
 
+import pytest
 import torch
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.core import single_type_kv_cache_manager as _managers
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
-    EncoderOnlyAttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
-    KVCacheSpec,
     KVCacheSpecKind,
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
-    SlidingWindowMLASpec,
-    UniformTypeKVCacheSpecs,
 )
 
 from vllm_torchtpu.core import kv_cache_compat as kcc
+from vllm_torchtpu.core.runner_slot_mamba import (
+    RunnerSlotMambaManager,
+    check_runner_slot_groups,
+    maybe_runner_slot_mamba_spec,
+)
 from vllm_torchtpu.kv_cache_spec_normalizer import normalize_kv_cache_specs_for_tpu
 from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
 from vllm_torchtpu.offload import raiden_store
@@ -40,25 +42,22 @@ from vllm_torchtpu.runner.tpu_pooling import compute_pooling_kv_cache_cap_bytes
 
 def _make_kv_cache_group(
     layer_names: list[str],
-    spec_or_specs: KVCacheSpec | Mapping[str, KVCacheSpec],
-) -> KVCacheGroupSpec:
-    if isinstance(spec_or_specs, Mapping):
-        specs_dict = dict(spec_or_specs)
-        first_spec = next(iter(specs_dict.values()))
-        wrapped = UniformTypeKVCacheSpecs(
-            block_size=first_spec.block_size, kv_cache_specs=specs_dict
-        )
-        return KVCacheGroupSpec(
-            layer_names=list(specs_dict.keys()), kv_cache_spec=wrapped
-        )
-    return KVCacheGroupSpec(layer_names=layer_names, kv_cache_spec=spec_or_specs)
+    entry: kcc.KVCacheLayerConfig,
+) -> kcc.KVCacheGroupEntry:
+    return kcc.KVCacheGroup.from_layers(dict.fromkeys(layer_names, entry))
 
 
 def test_layer_entry_construction_and_predicates():
     fa = kcc.make_full_attention_entry(
         block_size=16, num_kv_heads=4, head_size=128, dtype=torch.bfloat16
     )
-    fa_draft = kcc.mark_entry_as_draft(fa)
+    fa_draft = kcc.make_full_attention_entry(
+        block_size=16,
+        num_kv_heads=4,
+        head_size=128,
+        dtype=torch.bfloat16,
+        is_draft=True,
+    )
     swa = kcc.make_sliding_window_entry(
         block_size=16,
         num_kv_heads=4,
@@ -69,12 +68,22 @@ def test_layer_entry_construction_and_predicates():
     mla = kcc.make_mla_entry(
         block_size=16, num_kv_heads=1, head_size=576, dtype=torch.bfloat16
     )
-    swa_mla = SlidingWindowMLASpec(
+    swa_mla = kcc.make_sliding_window_mla_entry(
         block_size=16,
         num_kv_heads=1,
         head_size=1024,
         dtype=torch.uint8,
         sliding_window=128,
+        rebuilt_by_replay=True,
+    )
+    ring = _managers.CircularBufferManager.layer_config(
+        AttentionSpec(
+            block_size=8,
+            num_kv_heads=1,
+            head_size=512,
+            head_size_v=0,
+            dtype=torch.float32,
+        )
     )
 
     assert kcc.is_full_attention_entry(fa)
@@ -93,16 +102,42 @@ def test_layer_entry_construction_and_predicates():
 
     assert kcc.is_sliding_window_entry(swa_mla)
     assert kcc.get_sliding_window(swa_mla) == 128
+    assert kcc.is_layer_config(swa_mla)
+    assert swa_mla.manager_config.params.rebuilt_by_replay is True
+    assert swa_mla.manager_config.params.bounded_replay is False
 
-    enc = EncoderOnlyAttentionSpec(
-        block_size=16, num_kv_heads=4, head_size=128, dtype=torch.bfloat16
+    assert kcc.is_circular_buffer_entry(ring)
+    assert not kcc.is_full_attention_entry(ring)
+
+    chunked = _managers.ChunkedLocalAttentionManager.layer_config(
+        AttentionSpec(
+            block_size=16,
+            num_kv_heads=4,
+            head_size=128,
+            dtype=torch.bfloat16,
+        ),
+        attention_chunk_size=64,
     )
-    assert kcc.is_encoder_only_spec(enc)
-    assert not kcc.is_encoder_only_spec(fa)
+    assert not kcc.is_exact_full_attention_entry(chunked)
 
-    assert kcc.can_layers_share_block_table({"l0": fa, "l1": fa}) is True
-    assert kcc.can_layers_share_block_table({"l0": fa, "l1": swa}) is False
-    assert kcc.can_layers_share_block_table({}) is False
+
+def test_group_max_num_blocks_per_req_dispatches_layer_config():
+    ring = _managers.CircularBufferManager.layer_config(
+        AttentionSpec(
+            block_size=16,
+            num_kv_heads=1,
+            head_size=128,
+            head_size_v=0,
+            dtype=torch.float32,
+        )
+    )
+    dummy_vcfg = SimpleNamespace(
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        model_config=SimpleNamespace(max_model_len=1024),
+    )
+    # Full attention would require 1024 // 16 = 64 blocks; circular buffer
+    # dispatches to CircularBufferManager.max_num_blocks_per_req (-> 1).
+    assert kcc.group_max_num_blocks_per_req(ring, dummy_vcfg, 1024) == 1
 
 
 def test_normalizer_and_pooling_cap_preserve_policy():
@@ -145,28 +180,8 @@ def test_group_page_sizes_and_raiden_helpers(monkeypatch):
     grp_fa = _make_kv_cache_group(["l0", "l1"], fa)
     assert kcc.group_block_size(grp_fa) == 16
     assert kcc.group_layer_page_size_bytes(grp_fa) == per_layer
+    assert kcc.group_total_page_size_bytes(grp_fa) == 2 * per_layer
     assert kcc.group_spec_kind(grp_fa) is KVCacheSpecKind.FULL_ATTENTION
-
-    fa_wide = kcc.make_full_attention_entry(
-        block_size=16, num_kv_heads=8, head_size=128, dtype=torch.bfloat16
-    )
-    wide_per_layer = kcc.unwrap_layer_spec(fa_wide).page_size_bytes
-    grp_uniform = _make_kv_cache_group(
-        ["u0", "u1"],
-        {
-            "u0": kcc.make_full_attention_entry(
-                block_size=16,
-                num_kv_heads=4,
-                head_size=128,
-                dtype=torch.bfloat16,
-                page_size_padded=wide_per_layer,
-            ),
-            "u1": fa_wide,
-        },
-    )
-    assert len(kcc.group_leaf_specs(grp_uniform)) == 2
-    assert kcc.group_layer_page_size_bytes(grp_uniform) == wide_per_layer
-    assert set(kcc.group_named_specs(grp_uniform)) == {"u0", "u1"}
 
     mla = kcc.make_mla_entry(
         block_size=16, num_kv_heads=1, head_size=576, dtype=torch.bfloat16
@@ -188,13 +203,17 @@ def test_group_page_sizes_and_raiden_helpers(monkeypatch):
     assert mla_kv_page_size(cfg_mla) == 16
     assert raiden_store._worker_kv_bytes_per_block(cfg_mla) == mla_pg
 
-    swa_mla = SlidingWindowMLASpec(
+    swa_mla = kcc.make_sliding_window_mla_entry(
         block_size=16,
         num_kv_heads=1,
         head_size=1024,
         dtype=torch.uint8,
         sliding_window=128,
+        bounded_replay=True,
     )
+    assert kcc.is_layer_config(swa_mla)
+    assert swa_mla.manager_config.params.bounded_replay is True
+    assert swa_mla.manager_config.params.rebuilt_by_replay is False
     grp_swa_mla = _make_kv_cache_group(["s0"], swa_mla)
     cfg_multi = KVCacheConfig(
         num_blocks=8,
@@ -206,25 +225,131 @@ def test_group_page_sizes_and_raiden_helpers(monkeypatch):
     assert len(leaves) == 2
     assert raiden_store.has_multi_shapes_kv_caches() is True
 
+
+def test_runner_slot_mamba_layer_config():
+    fa_entry = kcc.make_full_attention_entry(
+        block_size=16, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
+    )
+    assert kcc.get_manager_cls(fa_entry) is _managers.FullAttentionManager
     mamba_spec = MambaSpec(
         shapes=((4, 16), (4, 16, 16)),
         dtypes=(torch.float32, torch.float32),
         block_size=16,
         mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
-        num_speculative_blocks=2,
-        num_prefill_checkpoint_blocks=3,
-        prefill_checkpoint_alignment=64,
     )
-    grp_mamba = _make_kv_cache_group(["g0"], mamba_spec)
-    mamba_entry = kcc.group_representative_entry(grp_mamba)
-    assert kcc.is_mamba_entry(mamba_entry)
-    assert kcc.get_mamba_num_speculative_blocks(mamba_entry) == 2
-    assert kcc.get_mamba_num_prefill_checkpoint_blocks(mamba_entry) == 3
-    assert kcc.get_mamba_prefill_checkpoint_alignment(mamba_entry) == 64
-
+    entry = _managers.MambaManager.layer_config(mamba_spec)
     dummy_vcfg = SimpleNamespace(
+        cache_config=SimpleNamespace(enable_prefix_caching=False),
+        speculative_config=None,
+        kv_transfer_config=None,
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         model_config=SimpleNamespace(max_model_len=128),
     )
-    assert kcc.group_max_num_blocks_per_req(grp_fa, dummy_vcfg, 128) == 8
+    grp_fa = _make_kv_cache_group(["l0"], fa_entry)
+    assert kcc.group_max_num_blocks_per_req(fa_entry, dummy_vcfg) == 8
     assert kcc.group_max_num_blocks_per_req(grp_fa, dummy_vcfg) == 8
+    rs_entry = maybe_runner_slot_mamba_spec(entry, dummy_vcfg, runner_owns_slots=True)
+    assert kcc.get_manager_cls(rs_entry) is RunnerSlotMambaManager
+    grp_rs = _make_kv_cache_group(["g0"], rs_entry)
+    assert kcc.group_max_num_blocks_per_req(rs_entry, dummy_vcfg, 128) == 1
+    assert kcc.group_max_num_blocks_per_req(grp_rs, dummy_vcfg, 128) == 1
+    cfg_rs = KVCacheConfig(num_blocks=8, kv_cache_tensors=[], kv_cache_groups=[grp_rs])
+    check_runner_slot_groups(cfg_rs, runner_owns_slots=True)
+    with pytest.raises(RuntimeError):
+        check_runner_slot_groups(cfg_rs, runner_owns_slots=False)
+
+    grp_plain = _make_kv_cache_group(["g0"], entry)
+    cfg_plain = KVCacheConfig(
+        num_blocks=8, kv_cache_tensors=[], kv_cache_groups=[grp_plain]
+    )
+    check_runner_slot_groups(cfg_plain, runner_owns_slots=False)
+
+
+def test_can_layers_share_block_table_wraps_mamba_and_mixed_entries():
+    fa = kcc.make_full_attention_entry(
+        block_size=16, num_kv_heads=4, head_size=128, dtype=torch.bfloat16
+    )
+    swa = kcc.make_sliding_window_entry(
+        block_size=16,
+        num_kv_heads=4,
+        head_size=128,
+        dtype=torch.bfloat16,
+        sliding_window=128,
+    )
+    bare_fa = AttentionSpec(
+        block_size=16, num_kv_heads=4, head_size=128, dtype=torch.bfloat16
+    )
+    assert kcc.can_layers_share_block_table({}) is False
+    assert kcc.can_layers_share_block_table({"l0": fa, "l1": fa}) is True
+    assert kcc.can_layers_share_block_table({"l0": fa, "l1": swa}) is False
+    assert kcc.can_layers_share_block_table({"l0": fa, "l1": bare_fa}) is True
+    assert kcc.can_layers_share_block_table({"l0": bare_fa, "l1": bare_fa}) is True
+
+    mamba_a = MambaSpec(
+        shapes=((4, 16), (4, 16, 16)),
+        dtypes=(torch.float32, torch.float32),
+        block_size=16,
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    mamba_b = MambaSpec(
+        shapes=((4, 32), (4, 16, 16)),
+        dtypes=(torch.float32, torch.float32),
+        block_size=16,
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    assert kcc.can_layers_share_block_table({"m0": mamba_a, "m1": mamba_a}) is True
+    assert kcc.can_layers_share_block_table({"m0": mamba_a, "m1": mamba_b}) is False
+    wrapped_a = _managers.MambaManager.layer_config(mamba_a)
+    assert kcc.can_layers_share_block_table({"m0": wrapped_a, "m1": mamba_a}) is True
+    offload_cfg = kcc._GroupOffloadConfig(
+        group_idx=0,
+        tokens_per_block=16,
+        tokens_per_chunk=16,
+        hashes_per_chunk=1,
+        kv_event_group_spec=None,
+        sliding_window_size_in_chunks=None,
+        block_size=16,
+        manager_config=_managers.FullAttentionManager.config(),
+    )
+    assert kcc.is_exact_full_attention_entry(offload_cfg) is False
+    with pytest.raises(TypeError, match="GroupOffloadConfig"):
+        kcc._representative_leaf_spec(offload_cfg)
+
+
+def test_make_full_attention_entry_preserves_kernel_sliding_window():
+    plain = kcc.make_full_attention_entry(
+        block_size=16, num_kv_heads=4, head_size=128, dtype=torch.bfloat16
+    )
+    windowed = kcc.make_full_attention_entry(
+        block_size=16,
+        num_kv_heads=4,
+        head_size=128,
+        dtype=torch.bfloat16,
+        sliding_window=128,
+    )
+    assert kcc.is_full_attention_entry(windowed)
+    assert kcc.is_exact_full_attention_entry(windowed)
+    assert not kcc.is_sliding_window_entry(windowed)
+    assert kcc.get_sliding_window(windowed) is None
+    assert kcc.get_kernel_sliding_window(plain) is None
+    assert kcc.get_kernel_sliding_window(windowed) == 128
+    assert windowed == plain
+    assert plain == windowed
+    assert hash(windowed) == hash(plain)
+    other = kcc.make_full_attention_entry(
+        block_size=16, num_kv_heads=2, head_size=128, dtype=torch.bfloat16
+    )
+    assert windowed != other
+    assert other != windowed
+
+    draft = kcc.mark_entry_as_draft(windowed)
+    replaced = kcc.replace_layer_spec(
+        draft,
+        AttentionSpec(
+            block_size=16, num_kv_heads=2, head_size=128, dtype=torch.bfloat16
+        ),
+    )
+    unpickled = pickle.loads(pickle.dumps(replaced))
+    assert kcc.get_kernel_sliding_window(unpickled) == 128
+    assert raiden_store.is_draft_kv_layer_config(unpickled) is True
+    assert not raiden_store.is_draft_kv_layer_config(kcc.mark_entry_as_draft(plain))

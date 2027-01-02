@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Unit tests for GQA query-head padding and TPUTPPaddedQwen2Attention registration."""
+"""Unit tests for the GQA query-head padding helpers."""
 
 from types import SimpleNamespace
 
@@ -96,99 +96,3 @@ def test_pad_helpers_reject_unsupported_shapes():
             pad_qkv_weight(param, tensor, shard_id, spec)
     with pytest.raises(ValueError, match="Unsupported"):
         pad_o_proj_weight(o_param, torch.randn(hidden_size, 13 * head_dim), spec)
-
-
-def test_register_models_and_tpu_qwen2_attention(monkeypatch):
-    import vllm.distributed.parallel_state as parallel_state
-    import vllm.model_executor.models.config as models_config_mod
-    import vllm.model_executor.models.qwen2 as qwen2_mod
-
-    from vllm_torchtpu.models.vllm import register_models
-    from vllm_torchtpu.models.vllm.qwen2 import TPUTPPaddedQwen2Attention
-    from vllm_torchtpu.models.vllm.qwen2_patch import maybe_patch_qwen2
-
-    # register_models() and maybe_patch_qwen2() mutate module-level vLLM state;
-    # swap in copies via monkeypatch so the originals are restored on teardown.
-    monkeypatch.setattr(qwen2_mod, "Qwen2Attention", qwen2_mod.Qwen2Attention)
-    monkeypatch.setattr(
-        models_config_mod,
-        "MODELS_CONFIG_MAP",
-        dict(models_config_mod.MODELS_CONFIG_MAP),
-    )
-
-    register_models()
-    assert "Qwen2ForCausalLM" in models_config_mod.MODELS_CONFIG_MAP
-
-    # Patch is scoped to Qwen2ForCausalLM and retries for other/missing configs.
-    upstream_attn = qwen2_mod.Qwen2Attention
-    assert maybe_patch_qwen2(None) is False
-    llama_cfg = SimpleNamespace(architectures=["LlamaForCausalLM"])
-    assert maybe_patch_qwen2(llama_cfg) is False
-    assert qwen2_mod.Qwen2Attention is upstream_attn
-    qwen2_cfg = SimpleNamespace(architectures=["Qwen2ForCausalLM"])
-    assert maybe_patch_qwen2(qwen2_cfg) is None
-    assert qwen2_mod.Qwen2Attention is TPUTPPaddedQwen2Attention
-
-    monkeypatch.setattr(
-        parallel_state,
-        "_TP",
-        SimpleNamespace(world_size=8, rank_in_group=1),
-    )
-    monkeypatch.setattr(qwen2_mod, "Attention", lambda *a, **kw: torch.nn.Identity())
-    monkeypatch.setattr(qwen2_mod, "get_rope", lambda *a, **kw: torch.nn.Identity())
-
-    attn = qwen2_mod.Qwen2Attention(
-        hidden_size=3584,
-        num_heads=28,
-        num_kv_heads=4,
-        rope_parameters={},
-    )
-    assert attn.orig_total_num_heads == 28
-    assert attn.total_num_heads == 32
-    assert attn.num_heads == 4
-    assert attn.qkv_proj.total_num_heads == 32
-    assert attn.o_proj.input_size == 4096
-
-    # Exercise real QKVParallelLinear and RowParallelLinear weight loaders.
-    # Rank 1 (KV group 0, Q heads 4..7): Q heads 4..6 are 1, Q head 7 is 0.
-    q_w = torch.ones(28 * 128, 3584, dtype=attn.qkv_proj.weight.dtype)
-    attn.qkv_proj.weight.weight_loader(attn.qkv_proj.weight, q_w, "q")
-    assert torch.all(attn.qkv_proj.weight.data[: 3 * 128] == 1)
-    assert torch.all(attn.qkv_proj.weight.data[3 * 128 : 4 * 128] == 0)
-
-    # Qwen2 Q bias is padded the same way.
-    q_b = torch.ones(28 * 128, dtype=attn.qkv_proj.bias.dtype)
-    attn.qkv_proj.bias.weight_loader(attn.qkv_proj.bias, q_b, "q")
-    assert torch.all(attn.qkv_proj.bias.data[: 3 * 128] == 1)
-    assert torch.all(attn.qkv_proj.bias.data[3 * 128 : 4 * 128] == 0)
-
-    # Fused QKV via weight_loader_v2 (exercises re-entrant "q" shard loading).
-    fused_qkv_w = torch.full(
-        ((28 + 2 * 4) * 128, 3584),
-        2.0,
-        dtype=attn.qkv_proj.weight.dtype,
-    )
-    attn.qkv_proj.weight_loader_v2(attn.qkv_proj.weight, fused_qkv_w)
-    assert torch.all(attn.qkv_proj.weight.data[: 3 * 128] == 2)
-    assert torch.all(attn.qkv_proj.weight.data[3 * 128 : 4 * 128] == 0)
-    assert torch.all(attn.qkv_proj.weight.data[4 * 128 : 6 * 128] == 2)
-
-    o_w = torch.ones(3584, 28 * 128, dtype=attn.o_proj.weight.dtype)
-    attn.o_proj.weight.weight_loader(attn.o_proj.weight, o_w)
-    assert torch.all(attn.o_proj.weight.data[:, : 3 * 128] == 1)
-    assert torch.all(attn.o_proj.weight.data[:, 3 * 128 : 4 * 128] == 0)
-
-    # No padding needed (TP=4): arguments forwarded unchanged to upstream.
-    monkeypatch.setattr(
-        parallel_state,
-        "_TP",
-        SimpleNamespace(world_size=4, rank_in_group=0),
-    )
-    attn_tp4 = qwen2_mod.Qwen2Attention(
-        hidden_size=3584,
-        num_heads=28,
-        num_kv_heads=4,
-        rope_parameters={},
-    )
-    assert attn_tp4.total_num_heads == 28
-    assert attn_tp4.o_proj.input_size == 3584

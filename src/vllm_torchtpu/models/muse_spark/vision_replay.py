@@ -164,8 +164,8 @@ class MuseVisionReplayMixin(SupportsEncoderCudaGraph):
             )
         )
 
-    def encoder_cudagraph_forward(self, inputs, path="default"):
-        return self._project_vision(self.model.vision_tower.encode_buffers(inputs))
+    def encoder_cudagraph_forward(self, values, path="default"):
+        return self._project_vision(self.model.vision_tower.encode_buffers(values))
 
     def encoder_eager_forward(self, mm_kwargs, path="default"):
         return torch.cat(self._encode_vision(self._image_items(mm_kwargs)))

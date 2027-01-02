@@ -24,7 +24,7 @@ STARTUP_TIMEOUT_S="${STARTUP_TIMEOUT_S:-2700}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # max_num_seqs=1 removes batching nondeterminism, so a cold/warm difference is
-# the cache and nothing else. mamba_cache_mode resolves to align on its own.
+# the cache and nothing else. Prefix caching aligns Mamba blocks automatically.
 #
 # Two token buckets instead of the default ten (16 to 8192, ~45s of compile
 # each). With one sequence a decode step is 1 token and pads to 16; the smokes'

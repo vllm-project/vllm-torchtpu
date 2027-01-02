@@ -20,7 +20,7 @@ import torch.nn as nn
 from vllm.config import VllmConfig
 from vllm.config.kernel import MEGA_MOE_BACKENDS
 from vllm.model_executor.layers.activation import SiluAndMul, SiluAndMulWithClamp
-from vllm.model_executor.layers.fused_moe import FusedMoEFactory
+from vllm.model_executor.layers.fused_moe import FusedMoEFactory, RoutedScaleMode
 from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
@@ -177,7 +177,7 @@ class DeepseekV41MoE(nn.Module):
             swiglu_limit=self.swiglu_limit,
             reduce_results=reduce_results,
             router_logits_dtype=torch.float32,
-            apply_routed_scale_to_output=True,
+            routed_scale_mode=RoutedScaleMode.OUTPUT,
         )
 
     def forward(

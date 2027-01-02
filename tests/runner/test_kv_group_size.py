@@ -14,6 +14,7 @@
 """KV cache group size rule (vllm_torchtpu.runner.kv_group_size)."""
 
 import logging
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -21,11 +22,15 @@ import torch
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.v1.attention.backend import AttentionType
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    MambaManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     HiddenStateCacheSpec,
     MambaSpec,
-    SlidingWindowSpec,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
@@ -110,15 +115,17 @@ def test_tpu_builder_builds_gcd_strided_groups_and_warns_on_padding(
     builder = kv_group_size.TpuKVCacheConfigBuilder()
     vllm_config = _make_builder_vllm_config()
 
-    attn = FullAttentionSpec(
-        block_size=16, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
+    attn = FullAttentionManager.layer_config(
+        AttentionSpec(block_size=16, num_kv_heads=2, head_size=64, dtype=torch.bfloat16)
     )
-    mamba = MambaSpec(
-        block_size=16,
-        shapes=((4, 64),),
-        dtypes=(torch.bfloat16,),
-        mamba_cache_mode="align",
-        page_size_padded=attn.page_size_bytes,
+    mamba = MambaManager.layer_config(
+        MambaSpec(
+            block_size=16,
+            shapes=((4, 64),),
+            dtypes=(torch.bfloat16,),
+            page_size_padded=attn.spec.page_size_bytes,
+        ),
+        enable_prefix_caching=True,
     )
     attn_names = [f"attn.{i}" for i in range(8)]
     mamba_names = [f"mamba.{i}" for i in range(12)]
@@ -136,12 +143,15 @@ def test_tpu_builder_builds_gcd_strided_groups_and_warns_on_padding(
     ]
 
     # Adding a 1-layer bucket with gcd=4 pads it by 3 layers and logs a warning.
-    lone = MambaSpec(
-        block_size=16,
-        shapes=((2, 64),),
-        dtypes=(torch.bfloat16,),
-        mamba_cache_mode="align",
-        page_size_padded=attn.page_size_bytes,
+    lone = MambaManager.layer_config(
+        MambaSpec(
+            block_size=16,
+            shapes=((2, 64),),
+            dtypes=(torch.bfloat16,),
+            page_size_padded=attn.spec.page_size_bytes,
+            tp_replicated=True,
+        ),
+        enable_prefix_caching=True,
     )
     with caplog.at_level(logging.WARNING, logger=kv_group_size.__name__):
         padded_groups = builder.get_kv_cache_groups(vllm_config, {**spec, "lone": lone})
@@ -149,28 +159,81 @@ def test_tpu_builder_builds_gcd_strided_groups_and_warns_on_padding(
     assert any("padding layers" in rec.message for rec in caplog.records)
 
 
+def test_tpu_builder_excludes_windowed_draft_bucket_from_gcd_group_size(monkeypatch):
+    """Windowed draft buckets do not shrink the GCD group size, matching vLLM."""
+    _set_rule(monkeypatch, "gcd")
+    builder = kv_group_size.TpuKVCacheConfigBuilder()
+    vllm_config = _make_builder_vllm_config()
+    attn = FullAttentionManager.layer_config(
+        AttentionSpec(block_size=16, num_kv_heads=2, head_size=64, dtype=torch.bfloat16)
+    )
+    mamba = MambaManager.layer_config(
+        MambaSpec(
+            block_size=16,
+            shapes=((4, 64),),
+            dtypes=(torch.bfloat16,),
+            page_size_padded=attn.spec.page_size_bytes,
+        ),
+        enable_prefix_caching=True,
+    )
+    sw_non_draft = SlidingWindowManager.layer_config(attn.spec, sliding_window=64)
+    sw_draft = replace(sw_non_draft, is_draft=True)
+    base = {
+        **{f"attn.{i}": attn for i in range(4)},
+        **{f"mamba.{i}": mamba for i in range(4)},
+    }
+
+    # Draft sliding-window bucket is excluded from sizing: group_size=4 -> 3 groups.
+    draft_groups = builder.get_kv_cache_groups(
+        vllm_config, {**base, "draft.0": sw_draft, "draft.1": sw_draft}
+    )
+    assert sorted(len(g.layer_names) for g in draft_groups) == [2, 4, 4]
+
+    # Non-draft sliding-window bucket participates: gcd(4, 4, 2) = 2 -> 5 groups.
+    target_groups = builder.get_kv_cache_groups(
+        vllm_config, {**base, "sw.0": sw_non_draft, "sw.1": sw_non_draft}
+    )
+    assert sorted(len(g.layer_names) for g in target_groups) == [2, 2, 2, 2, 2]
+
+    # Full-attention draft bucket stays in sizing: gcd(4, 2) = 2 -> 3 groups.
+    full_draft = replace(attn, is_draft=True)
+    full_draft_groups = builder.get_kv_cache_groups(
+        vllm_config,
+        {
+            **{f"mamba.{i}": mamba for i in range(4)},
+            "draft.0": full_draft,
+            "draft.1": full_draft,
+        },
+    )
+    assert sorted(len(g.layer_names) for g in full_draft_groups) == [2, 2, 2]
+
+
 def test_tpu_builder_aligns_hidden_state_spec_alongside_gcd_groups(monkeypatch):
     """HiddenStateCacheSpec layers stay in their own page-aligned group."""
     _set_rule(monkeypatch, "gcd")
     builder = kv_group_size.TpuKVCacheConfigBuilder()
     vllm_config = _make_builder_vllm_config()
-    attn = FullAttentionSpec(
-        block_size=16, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
+    attn = FullAttentionManager.layer_config(
+        AttentionSpec(block_size=16, num_kv_heads=2, head_size=64, dtype=torch.bfloat16)
     )
-    mamba = MambaSpec(
-        block_size=16,
-        shapes=((4, 64),),
-        dtypes=(torch.bfloat16,),
-        mamba_cache_mode="align",
-        page_size_padded=attn.page_size_bytes,
+    mamba = MambaManager.layer_config(
+        MambaSpec(
+            block_size=16,
+            shapes=((4, 64),),
+            dtypes=(torch.bfloat16,),
+            page_size_padded=attn.spec.page_size_bytes,
+        ),
+        enable_prefix_caching=True,
     )
     # 1 * 384 * 2B = 768 B/token -> max 10 tokens in 8192 B -> gcd divisor 8.
-    hidden = HiddenStateCacheSpec(
-        block_size=16,
-        num_kv_heads=1,
-        head_size=384,
-        dtype=torch.bfloat16,
-        page_size_padded=4096,
+    hidden = FullAttentionManager.layer_config(
+        HiddenStateCacheSpec(
+            block_size=16,
+            num_kv_heads=1,
+            head_size=384,
+            dtype=torch.bfloat16,
+            page_size_padded=4096,
+        )
     )
     spec = {
         **{f"attn.{i}": attn for i in range(4)},
@@ -186,8 +249,11 @@ def test_tpu_builder_aligns_hidden_state_spec_alongside_gcd_groups(monkeypatch):
         ["mamba.2", "mamba.5"],
     ]
     assert groups[-1].layer_names == ["hidden_state"]
-    assert groups[-1].kv_cache_spec.block_size == 8
-    assert groups[-1].kv_cache_spec.page_size_padded == attn.page_size_bytes
+    assert groups[-1].block_size == 8
+    assert (
+        groups[-1].kv_cache_specs["hidden_state"].page_size_padded
+        == attn.spec.page_size_bytes
+    )
 
 
 class _FakeAttn(Attention):
@@ -197,12 +263,14 @@ class _FakeAttn(Attention):
         *,
         attn_type=AttentionType.DECODER,
         kv_sharing_target_layer_name=None,
+        is_draft_layer: bool = False,
     ):
         self._spec = spec
         self.attn_type = attn_type
         self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
+        self.is_draft_layer = is_draft_layer
 
-    def get_kv_cache_spec(self, vllm_config):
+    def get_kv_cache_config(self, vllm_config):
         return self._spec
 
 
@@ -210,14 +278,14 @@ class _FakeMamba(MambaBase):
     def __init__(self, spec):
         self._spec = spec
 
-    def get_kv_cache_spec(self, vllm_config):
+    def get_kv_cache_config(self, vllm_config):
         return self._spec
 
     def get_state_dtype(self):
-        return self._spec.dtypes
+        return self._spec.spec.dtypes
 
     def get_state_shape(self):
-        return self._spec.shapes
+        return self._spec.spec.shapes
 
     @property
     def mamba_type(self):
@@ -277,14 +345,12 @@ def test_update_mamba_page_size_padded_matches_planner_groups_on_cpu(
 ):
     _set_rule(monkeypatch, rule)
 
-    attn_spec = FullAttentionSpec(
-        block_size=16, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
+    attn_spec = FullAttentionManager.layer_config(
+        AttentionSpec(block_size=16, num_kv_heads=2, head_size=64, dtype=torch.bfloat16)
     )
-    mamba_spec = MambaSpec(
-        block_size=16,
-        shapes=((4, 64),),
-        dtypes=(torch.bfloat16,),
-        mamba_cache_mode="align",
+    mamba_spec = MambaManager.layer_config(
+        MambaSpec(block_size=16, shapes=((4, 64),), dtypes=(torch.bfloat16,)),
+        enable_prefix_caching=True,
     )
     layers = {
         "attn_0": _FakeAttn(attn_spec),
@@ -293,31 +359,33 @@ def test_update_mamba_page_size_padded_matches_planner_groups_on_cpu(
         "mamba_2": _FakeMamba(mamba_spec),
     }
 
-    mgr, runner, recorded = _make_manager(monkeypatch, attn_spec.page_size_bytes)
+    mgr, runner, recorded = _make_manager(monkeypatch, attn_spec.spec.page_size_bytes)
     mgr._update_mamba_page_size_padded(layers)
 
     expected_uniform = (
-        expected_attn_groups * attn_spec.page_size_bytes
-        + expected_mamba_groups * mamba_spec.real_page_size_bytes
+        expected_attn_groups * attn_spec.spec.page_size_bytes
+        + expected_mamba_groups * mamba_spec.spec.real_page_size_bytes
     )
     assert runner._hybrid_uniform_page_size_bytes == expected_uniform
     assert recorded == {
         "num_attn_groups": expected_attn_groups,
         "num_mamba_groups": expected_mamba_groups,
         "group_size": expected_group_size,
-        "mamba_slot_bytes": 3 * mamba_spec.real_page_size_bytes,
+        "mamba_slot_bytes": 3 * mamba_spec.spec.real_page_size_bytes,
         "num_attn_layers": 1,
     }
 
     planner_specs = {
         "attn_0": attn_spec,
         **{
-            f"mamba_{i}": MambaSpec(
-                block_size=16,
-                shapes=((4, 64),),
-                dtypes=(torch.bfloat16,),
-                mamba_cache_mode="align",
-                page_size_padded=expected_uniform,
+            f"mamba_{i}": MambaManager.layer_config(
+                MambaSpec(
+                    block_size=16,
+                    shapes=((4, 64),),
+                    dtypes=(torch.bfloat16,),
+                    page_size_padded=expected_uniform,
+                ),
+                enable_prefix_caching=True,
             )
             for i in range(3)
         },
@@ -332,22 +400,15 @@ def test_update_mamba_page_size_padded_two_attn_buckets_matches_planner(monkeypa
     """Two distinct attention buckets (full + sliding window) match planner groups."""
     _set_rule(monkeypatch, "gcd")
 
-    full_spec = FullAttentionSpec(
+    base_attn = AttentionSpec(
         block_size=16, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
     )
-    sw_spec = SlidingWindowSpec(
-        block_size=16,
-        num_kv_heads=2,
-        head_size=64,
-        dtype=torch.bfloat16,
-        sliding_window=64,
-    )
-    assert full_spec.page_size_bytes == sw_spec.page_size_bytes
-    mamba_spec = MambaSpec(
-        block_size=16,
-        shapes=((4, 64),),
-        dtypes=(torch.bfloat16,),
-        mamba_cache_mode="align",
+    full_spec = FullAttentionManager.layer_config(base_attn)
+    sw_spec = SlidingWindowManager.layer_config(base_attn, sliding_window=64)
+    assert full_spec.spec.page_size_bytes == sw_spec.spec.page_size_bytes
+    mamba_spec = MambaManager.layer_config(
+        MambaSpec(block_size=16, shapes=((4, 64),), dtypes=(torch.bfloat16,)),
+        enable_prefix_caching=True,
     )
     # 1 full + 1 sliding + 4 mamba -> buckets [1, 1, 4], gcd=4 ->
     # per-bucket attn groups = cdiv(1, 4) + cdiv(1, 4) = 2, whereas the
@@ -357,7 +418,7 @@ def test_update_mamba_page_size_padded_two_attn_buckets_matches_planner(monkeypa
         "sw_0": _FakeAttn(sw_spec),
         **{f"mamba_{i}": _FakeMamba(mamba_spec) for i in range(4)},
     }
-    mgr, runner, recorded = _make_manager(monkeypatch, full_spec.page_size_bytes)
+    mgr, runner, recorded = _make_manager(monkeypatch, full_spec.spec.page_size_bytes)
     mgr._update_mamba_page_size_padded(layers)
 
     assert recorded["group_size"] == 4
@@ -365,12 +426,14 @@ def test_update_mamba_page_size_padded_two_attn_buckets_matches_planner(monkeypa
     assert recorded["num_mamba_groups"] == 1
     assert recorded["num_attn_layers"] == 2
 
-    padded_mamba = MambaSpec(
-        block_size=16,
-        shapes=((4, 64),),
-        dtypes=(torch.bfloat16,),
-        mamba_cache_mode="align",
-        page_size_padded=runner._hybrid_uniform_page_size_bytes,
+    padded_mamba = MambaManager.layer_config(
+        MambaSpec(
+            block_size=16,
+            shapes=((4, 64),),
+            dtypes=(torch.bfloat16,),
+            page_size_padded=runner._hybrid_uniform_page_size_bytes,
+        ),
+        enable_prefix_caching=True,
     )
     planner_specs = {
         "full_0": full_spec,
@@ -389,20 +452,21 @@ def test_update_mamba_page_size_padded_charges_each_mamba_bucket_real_page(monke
     """Multi-bucket Mamba layers with distinct page sizes use per-bucket bytes."""
     _set_rule(monkeypatch, "gcd")
 
-    attn_spec = FullAttentionSpec(
-        block_size=16, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
+    attn_spec = FullAttentionManager.layer_config(
+        AttentionSpec(block_size=16, num_kv_heads=2, head_size=64, dtype=torch.bfloat16)
     )
-    small_mamba = MambaSpec(
-        block_size=16,
-        shapes=((4, 64),),
-        dtypes=(torch.bfloat16,),
-        mamba_cache_mode="align",
+    small_mamba = MambaManager.layer_config(
+        MambaSpec(block_size=16, shapes=((4, 64),), dtypes=(torch.bfloat16,)),
+        enable_prefix_caching=True,
     )
-    large_mamba = MambaSpec(
-        block_size=16,
-        shapes=((16, 64),),
-        dtypes=(torch.bfloat16,),
-        mamba_cache_mode="align",
+    large_mamba = MambaManager.layer_config(
+        MambaSpec(
+            block_size=16,
+            shapes=((16, 64),),
+            dtypes=(torch.bfloat16,),
+            tp_replicated=True,
+        ),
+        enable_prefix_caching=True,
     )
     layers = {
         "attn_0": _FakeAttn(attn_spec),
@@ -412,19 +476,20 @@ def test_update_mamba_page_size_padded_charges_each_mamba_bucket_real_page(monke
         "large_0": _FakeMamba(large_mamba),
         "large_1": _FakeMamba(large_mamba),
     }
-    mgr, runner, recorded = _make_manager(monkeypatch, attn_spec.page_size_bytes)
+    mgr, runner, recorded = _make_manager(monkeypatch, attn_spec.spec.page_size_bytes)
     mgr._update_mamba_page_size_padded(layers)
 
     assert recorded["group_size"] == 2
     assert recorded["num_attn_groups"] == 1
     assert recorded["num_mamba_groups"] == 2
     assert runner._hybrid_uniform_page_size_bytes == (
-        attn_spec.page_size_bytes
-        + small_mamba.real_page_size_bytes
-        + large_mamba.real_page_size_bytes
+        attn_spec.spec.page_size_bytes
+        + small_mamba.spec.real_page_size_bytes
+        + large_mamba.spec.real_page_size_bytes
     )
     assert recorded["mamba_slot_bytes"] == (
-        2 * small_mamba.real_page_size_bytes + 2 * large_mamba.real_page_size_bytes
+        2 * small_mamba.spec.real_page_size_bytes
+        + 2 * large_mamba.spec.real_page_size_bytes
     )
 
 
@@ -432,14 +497,12 @@ def test_update_mamba_page_size_padded_skips_shared_kv_and_encoder_layers(monkey
     """Shared-KV and non-decoder attention layers are excluded from bucketing."""
     _set_rule(monkeypatch, "gcd")
 
-    attn_spec = FullAttentionSpec(
-        block_size=16, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
+    attn_spec = FullAttentionManager.layer_config(
+        AttentionSpec(block_size=16, num_kv_heads=2, head_size=64, dtype=torch.bfloat16)
     )
-    mamba_spec = MambaSpec(
-        block_size=16,
-        shapes=((4, 64),),
-        dtypes=(torch.bfloat16,),
-        mamba_cache_mode="align",
+    mamba_spec = MambaManager.layer_config(
+        MambaSpec(block_size=16, shapes=((4, 64),), dtypes=(torch.bfloat16,)),
+        enable_prefix_caching=True,
     )
     layers = {
         "attn_0": _FakeAttn(attn_spec),
@@ -451,7 +514,7 @@ def test_update_mamba_page_size_padded_skips_shared_kv_and_encoder_layers(monkey
         "mamba_2": _FakeMamba(mamba_spec),
         "mamba_3": _FakeMamba(mamba_spec),
     }
-    mgr, _, recorded = _make_manager(monkeypatch, attn_spec.page_size_bytes)
+    mgr, _, recorded = _make_manager(monkeypatch, attn_spec.spec.page_size_bytes)
     mgr._update_mamba_page_size_padded(layers)
 
     # Only the 2 decoder non-shared attention layers + 4 mamba layers count.
@@ -542,17 +605,18 @@ def test_select_attention_free_compact_mamba_layout_uses_gcd_builder(monkeypatch
     builder so "gcd" yields 5 groups (not 3) for 8 small + 12 large Mamba layers."""
     _set_rule(monkeypatch, "gcd")
 
-    small_mamba = MambaSpec(
-        block_size=16,
-        shapes=((4, 64),),
-        dtypes=(torch.bfloat16,),
-        mamba_cache_mode="align",
+    small_mamba = MambaManager.layer_config(
+        MambaSpec(block_size=16, shapes=((4, 64),), dtypes=(torch.bfloat16,)),
+        enable_prefix_caching=True,
     )
-    large_mamba = MambaSpec(
-        block_size=16,
-        shapes=((16, 64),),
-        dtypes=(torch.bfloat16,),
-        mamba_cache_mode="align",
+    large_mamba = MambaManager.layer_config(
+        MambaSpec(
+            block_size=16,
+            shapes=((16, 64),),
+            dtypes=(torch.bfloat16,),
+            tp_replicated=True,
+        ),
+        enable_prefix_caching=True,
     )
     layers = {
         **{f"small_{i}": _FakeMamba(small_mamba) for i in range(8)},
@@ -574,5 +638,80 @@ def test_select_attention_free_compact_mamba_layout_uses_gcd_builder(monkeypatch
     assert recorded["num_mamba_groups"] == 5
     assert recorded["group_size"] == 20
     assert recorded["mamba_slot_bytes"] == (
-        8 * small_mamba.real_page_size_bytes + 12 * large_mamba.real_page_size_bytes
+        8 * small_mamba.spec.real_page_size_bytes
+        + 12 * large_mamba.spec.real_page_size_bytes
+    )
+
+
+@pytest.mark.parametrize("rule", ["min", "gcd"])
+@pytest.mark.parametrize(
+    "is_draft_layer,expected_group_size,expected_attn_groups,expected_mamba_groups",
+    [
+        (True, 4, 2, 1),
+        (False, 2, 3, 2),
+    ],
+)
+def test_update_mamba_page_size_padded_windowed_draft_vs_target_bucket(
+    monkeypatch,
+    rule,
+    is_draft_layer,
+    expected_group_size,
+    expected_attn_groups,
+    expected_mamba_groups,
+):
+    """Only draft-only windowed buckets are excluded from uniform-page sizing."""
+    _set_rule(monkeypatch, rule)
+
+    base_attn = AttentionSpec(
+        block_size=16, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
+    )
+    full_spec = FullAttentionManager.layer_config(base_attn)
+    sw_spec = SlidingWindowManager.layer_config(base_attn, sliding_window=64)
+    planner_sw_spec = replace(sw_spec, is_draft=True) if is_draft_layer else sw_spec
+    mamba_spec = MambaManager.layer_config(
+        MambaSpec(block_size=16, shapes=((4, 64),), dtypes=(torch.bfloat16,)),
+        enable_prefix_caching=True,
+    )
+    # 4 full + 2 sliding-window + 4 mamba: a draft-only windowed bucket is
+    # excluded from sizing (group_size=4 -> 2 attn + 1 mamba), whereas a
+    # target windowed bucket participates (group_size=2 -> 3 attn + 2 mamba).
+    layers = {
+        **{f"full_{i}": _FakeAttn(full_spec) for i in range(4)},
+        **{
+            f"sw_{i}": _FakeAttn(sw_spec, is_draft_layer=is_draft_layer)
+            for i in range(2)
+        },
+        **{f"mamba_{i}": _FakeMamba(mamba_spec) for i in range(4)},
+    }
+    mgr, runner, recorded = _make_manager(monkeypatch, full_spec.spec.page_size_bytes)
+    mgr._update_mamba_page_size_padded(layers)
+
+    expected_uniform = (
+        expected_attn_groups * full_spec.spec.page_size_bytes
+        + expected_mamba_groups * mamba_spec.spec.real_page_size_bytes
+    )
+    assert recorded["group_size"] == expected_group_size
+    assert recorded["num_attn_groups"] == expected_attn_groups
+    assert recorded["num_mamba_groups"] == expected_mamba_groups
+    assert runner._hybrid_uniform_page_size_bytes == expected_uniform
+
+    padded_mamba = MambaManager.layer_config(
+        MambaSpec(
+            block_size=16,
+            shapes=((4, 64),),
+            dtypes=(torch.bfloat16,),
+            page_size_padded=expected_uniform,
+        ),
+        enable_prefix_caching=True,
+    )
+    planner_specs = {
+        **{f"full_{i}": full_spec for i in range(4)},
+        **{f"sw_{i}": planner_sw_spec for i in range(2)},
+        **{f"mamba_{i}": padded_mamba for i in range(4)},
+    }
+    planner_groups = kv_group_size.get_kv_cache_groups_uniform_page_size(
+        planner_specs, rule
+    )
+    assert len(planner_groups) == (
+        recorded["num_attn_groups"] + recorded["num_mamba_groups"]
     )

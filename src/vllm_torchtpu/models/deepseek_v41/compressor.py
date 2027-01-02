@@ -80,8 +80,8 @@ def save_compress_norm(
         if isinstance(state_cache, PagedCacheRows) and state_cache.null_block
         else 0
     )
-    # Avoid treating block-0-clamped CircularBufferSpec slots or negative padding
-    # positions (where -1 % 2 == 1) as active ring state slots.
+    # Avoid treating block-0-clamped CircularBufferManager slots or negative
+    # padding positions (where -1 % 2 == 1) as active ring state slots.
     valid_slots = (slot_mapping >= min_slot) & (pos_i64 >= 0)
     num_tokens = positions.shape[0]
     token_rows = torch.arange(num_tokens, device=positions.device)

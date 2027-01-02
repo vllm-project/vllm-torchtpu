@@ -67,7 +67,6 @@ At startup, `vllm-torchtpu` reports set environment variables that neither vLLM 
 | `VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS` | `8` | Consecutive `schedule()` steps a running prefill chunk may go without getting at least one KV block of tokens in `SrptPrefillScheduler` (held back or crowded out by shorter prefills) before it moves ahead of the other prefill chunks and is no longer held until it gets a block (`0` disables hold-back). |
 | `VLLM_TPU_SRPT_ATTN_WORK_CAP` | `0` | In `SrptPrefillScheduler`, cap on a step's attention work (`sum(n * (c + n / 2))` over scheduled chunks with `n` new tokens after `c` computed ones); while this rank decodes, or another DP rank decodes under EP lockstep (`DP > 1` with expert parallel), prefill chunks are shrunk to stay under it (`0` disables). |
 | `VLLM_TPU_SRPT_ATTN_TILE_TOKENS` | `32` | In `SrptPrefillScheduler`, a chunk shrunk by `VLLM_TPU_SRPT_ATTN_WORK_CAP` ends on a multiple of this many tokens, rounded down (the attention kernel's query tile). |
-| `VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP` | `False` | Sets `SpeculativeConfig.disable_eagle_block_drop`. With EAGLE or MTP, keeps the trailing prefix-cache block vLLM otherwise drops from each hit and skips the matching one-block Mamba split back-off. This also turns off vLLM's lookahead block hashes, which otherwise keep the block themselves, so hashes stop covering the token after each block. Changes speculative acceptance, not target KV. |
 | `TPU_PP_LONE_PROMPT_CHUNKS` | `True` | In Pipeline Parallelism (`--pipeline-parallel-size`), while the pending prefill work cannot fill every stage with a full step (for example, a lone prompt), spreads it over the stages in smaller steps. |
 | `TPU_PP_EQUAL_COST_CHUNKS` | `True` | In Pipeline Parallelism, sizes prefill chunks so every step takes about the same time, using step costs each stage times at startup, instead of filling the token budget. |
 | `TPU_PP_CHUNK_SLACK` | `0.1` | With `TPU_PP_EQUAL_COST_CHUNKS`, the fraction above the time of a full prefix-free step that a step may take before its chunks are shortened. |
@@ -92,6 +91,10 @@ Removed pipeline variables. Startup with pipeline parallelism fails while any of
 Removed context-parallel variables. Startup fails while any of them is set:
 
 - `USE_TPU_PCP_MANAGER`: `PcpManager` is now always used when `--prefill-context-parallel-size > 1`; unset it. See [Context Parallelism](../user_guide/parallelism.md#5-context-parallelism-pcp-and-dcp).
+
+Removed speculative-decoding variables. Startup fails while any of them is set:
+
+- `VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP`: full-block EAGLE trailing-block dropping was replaced by lookahead block hashing in vLLM v0.35; unset it.
 
 ---
 
@@ -247,7 +250,7 @@ Both are off by default; set both (`--additional-config '{"tpu_moe_topk_weights_
 
 `--additional-config '{"tpu_rope_in_graph": true}'` (default `false`) computes rotary `cos`/`sin` in-graph from positions instead of indexing a precomputed `[max_position, rotary_dim]` HBM table. A non-bool value fails at startup.
 
-With it on, `Phi3LongRoPEScaledRotaryEmbedding` builds a table at load time before the post-load Tier-2 sweep. Non-power-of-two `LinearScalingRotaryEmbedding`, unmapped `mrope_section` M-RoPE configs, and out-of-scope rotary classes (`FourierRotaryEmbedding`, `Llama4VisionRotaryEmbedding`, `DualChunkRotaryEmbedding`) fall back to the precomputed table.
+With it on, `Phi3LongRoPEScaledRotaryEmbedding` builds a table at load time before the post-load Tier-2 sweep. Non-power-of-two `LinearScalingRotaryEmbedding`, unmapped `mrope_section` M-RoPE configs, and out-of-scope rotary classes (`FourierRotaryEmbedding`, `Llama4VisionRotaryEmbedding`) fall back to the precomputed table.
 
 TPU compile cache keys hash the resolved boolean (`rope_in_graph`) in `compute_tpu_compilation_hash`, so an omitted key and an explicit `false` share one cache.
 

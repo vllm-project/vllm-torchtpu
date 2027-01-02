@@ -13,21 +13,22 @@
 # limitations under the License.
 """A last prompt token after a prefix hit on prefill-only MTP engines.
 
-Real vLLM schedulers on CPU, through ``schedule()``: a 48-token prompt is
-cached, then a 49-token request extending it waits with one prompt token
-left. vLLM's waiting loop pads that token to ``1 + num_spec_tokens`` rows;
-on an engine that runs MTP over prompts only the cut ends the chunk at the
-prompt, so the request is scheduled as one token with no draft rows.
+Real vLLM schedulers on CPU, through ``schedule()``: a 49-token prompt is
+cached, then a 49-token request with the same tokens waits with a 48-token
+prefix hit and one prompt token left. vLLM's waiting loop pads that token to
+``1 + num_spec_tokens`` rows; on an engine that runs MTP over prompts only
+the cut ends the chunk at the prompt, so the request is scheduled as one
+token with no draft rows.
 
 Every scheduler is built from vLLM's MTP ``SpeculativeConfig`` with one
 draft token. vLLM builds the draft config from the target's ``config.json``,
 so a two-layer GLM-4-MoE config with one MTP layer serves, with no
-checkpoint. The trailing prefix-cache block drop is off
-(``disable_eagle_block_drop``, which ``VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP=1``
-sets), and each request hashes its blocks as vLLM's engine core does, with
-the config's ``num_hash_lookahead_tokens``. With the drop on, the hit stops
-one block short and nothing is padded
-(``test_only_an_engine_without_the_block_drop_is_left_one_prompt_token``).
+checkpoint. Each request hashes its blocks as vLLM's engine core does, with
+the config's ``num_hash_lookahead_tokens`` (1 for MTP). When the 49th token
+matches the cached prompt, all 48 tokens hit and one prompt token remains;
+when the cached prompt is shorter or the 49th lookahead token differs, the
+hit stops one block short and nothing is padded
+(``test_only_a_matching_lookahead_hit_is_left_one_prompt_token``).
 """
 
 import ast
@@ -53,11 +54,11 @@ from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
+    KVCacheGroup,
 )
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
@@ -102,8 +103,6 @@ def _config(
     pcp: int = 1,
     async_scheduling: bool = False,
     chunked_prefill: bool = True,
-    disable_eagle_block_drop: bool = True,
-    disable_lookahead_block_hashes: bool = False,
 ) -> VllmConfig:
     """The engine's config with vLLM's one-token MTP draft."""
     model_config = ModelConfig(
@@ -121,8 +120,6 @@ def _config(
             num_speculative_tokens=1,
             target_model_config=model_config,
             target_parallel_config=parallel_config,
-            disable_eagle_block_drop=disable_eagle_block_drop,
-            disable_lookahead_block_hashes=disable_lookahead_block_hashes,
         ),
         scheduler_config=SchedulerConfig(
             max_num_seqs=4,
@@ -144,7 +141,6 @@ def _config(
         device_config=DeviceConfig(device="cpu"),
     )
     vllm_config.cache_config.num_gpu_blocks = 64
-    register_all_kvcache_specs(vllm_config)
     if pp == 1 and pcp == 1:
         return vllm_config
     # A pipeline or context-parallel world cannot be built on one CPU
@@ -158,20 +154,18 @@ def _config(
 
 
 def _scheduler(cls, vllm_config: VllmConfig) -> Scheduler:
+    layer = FullAttentionManager.layer_config(
+        AttentionSpec(
+            block_size=BLOCK_SIZE,
+            num_kv_heads=1,
+            head_size=64,
+            dtype=torch.float16,
+        )
+    )
     kv_cache_config = KVCacheConfig(
         num_blocks=64,
         kv_cache_tensors=[],
-        kv_cache_groups=[
-            KVCacheGroupSpec(
-                ["layer0"],
-                FullAttentionSpec(
-                    block_size=BLOCK_SIZE,
-                    num_kv_heads=1,
-                    head_size=64,
-                    dtype=torch.float16,
-                ),
-            )
-        ],
+        kv_cache_groups=[KVCacheGroup.from_layers({"layer0": layer})],
     )
     scheduler = cls(
         vllm_config=vllm_config,
@@ -213,9 +207,13 @@ def _cache_prompt(scheduler: Scheduler, prompt: list[int]) -> list[int]:
 
 def _last_prompt_token_step(scheduler: Scheduler):
     shared = list(range(10, 58))
-    # One step: the cut leaves a whole prefill chunk alone.
-    assert _cache_prompt(scheduler, shared) == [48]
-    last = _request(scheduler, "last", [*shared, 99])
+    prompt = [*shared, 99]
+    # One step: the cut leaves a whole prefill chunk alone. With MTP's 1-token
+    # lookahead block hashing, caching 49 tokens hashes all 3 full blocks
+    # (48 tokens) with lookahead token 99, so a matching 49-token request hits
+    # 48 tokens and has one prompt token left.
+    assert _cache_prompt(scheduler, prompt) == [49]
+    last = _request(scheduler, "last", prompt)
     scheduler.add_request(last)
     out = scheduler.schedule()
     # The 48-token prefix hit keeps its last block and leaves one prompt token.
@@ -326,38 +324,36 @@ def test_an_engine_that_verifies_keeps_vllms_padding(tiny_model):
 
 
 @pytest.mark.parametrize(
-    "disable_drop,disable_lookahead,lookahead,drops,hit,scheduled",
+    "seed_tail,last_tail,hit,scheduled,padded",
     [
-        (True, False, 0, False, 48, 2),
-        (False, False, 1, False, 32, 17),
-        (False, True, 0, True, 32, 17),
+        ([99], [99], 48, 2, True),
+        ([99], [88], 32, 17, False),
+        ([], [99], 32, 17, False),
     ],
-    ids=["drop-off", "drop-on-lookahead-hashes", "drop-on-trailing-block"],
+    ids=[
+        "matching-lookahead-token",
+        "different-lookahead-token",
+        "no-lookahead-token-cached",
+    ],
 )
-def test_only_an_engine_without_the_block_drop_is_left_one_prompt_token(
-    tiny_model, disable_drop, disable_lookahead, lookahead, drops, hit, scheduled
+def test_only_a_matching_lookahead_hit_is_left_one_prompt_token(
+    tiny_model, seed_tail, last_tail, hit, scheduled, padded
 ):
-    # vLLM's own behaviour (one stage, so no cut). With the drop on, vLLM
-    # hashes each block with the token after it when it can (here: no KV
-    # connector), or else drops the trailing block from each hit, as with the
-    # TPU connector. Either way a request that extends a cached prompt by one
-    # token hits one block short, so nothing is padded.
-    config = _config(
-        tiny_model,
-        disable_eagle_block_drop=disable_drop,
-        disable_lookahead_block_hashes=disable_lookahead,
-    )
+    # vLLM's own behaviour (one stage, so no cut). With MTP, vLLM hashes each
+    # block with 1 lookahead token: only a prompt whose cached prefix already
+    # included the matching 49th token hits all 48 tokens and gets padded.
+    config = _config(tiny_model)
     scheduler = _scheduler(Scheduler, config)
-    assert config.num_hash_lookahead_tokens == lookahead
-    assert scheduler.use_eagle_block_drop is drops
+    assert config.num_hash_lookahead_tokens == 1
     shared = list(range(10, 58))
-    assert _cache_prompt(scheduler, shared) == [48]
-    last = _request(scheduler, "last", [*shared, 99])
+    seed_prompt = [*shared, *seed_tail]
+    assert _cache_prompt(scheduler, seed_prompt) == [len(seed_prompt)]
+    last = _request(scheduler, "last", [*shared, *last_tail])
     scheduler.add_request(last)
     out = scheduler.schedule()
     assert last.num_computed_tokens - out.num_scheduled_tokens["last"] == hit
     assert out.num_scheduled_tokens == {"last": scheduled}
-    assert ("last" in out.scheduled_spec_decode_tokens) is disable_drop
+    assert ("last" in out.scheduled_spec_decode_tokens) is padded
 
 
 def _resolve(monkeypatch, config, *, chunk_policies: bool):
@@ -420,20 +416,22 @@ def test_a_scheduler_with_its_own_split_keeps_it(tiny_model):
     scheduled, spec = _last_prompt_token_step(scheduler)
     # Its split ran on every chunk, the padded row included. The class owns
     # its split, so it also owns the padding.
-    assert scheduler.split_calls == [("seed", 48), ("last", 2)]
+    assert scheduler.split_calls == [("seed", 49), ("last", 2)]
     assert scheduled == {"last": 2}
     assert spec == {"last": [-1]}
 
 
 def test_the_cut_still_runs_vllms_mamba_split(tiny_model):
     # A hybrid model's scheduler aligns prefill chunks with vLLM's split
-    # ("align" Mamba cache); the cut must keep calling it.
+    # (block-aligned Mamba state under prefix caching); the cut must keep
+    # calling it.
     scheduler = _scheduler(Scheduler, _config(tiny_model))
     scheduler.need_mamba_block_aligned_split = True
     cut.install_prompt_end_cut(scheduler)
-    # vLLM's split stops the first chunk at the last cacheable block.
-    assert _cache_prompt(scheduler, list(range(10, 58))) == [32, 16]
-    last = _request(scheduler, "last", [*range(10, 58), 99])
+    # vLLM's split stops the first chunk at the last cacheable block (48).
+    prompt = [*range(10, 58), 99]
+    assert _cache_prompt(scheduler, prompt) == [48, 1]
+    last = _request(scheduler, "last", prompt)
     scheduler.add_request(last)
     out = scheduler.schedule()
     assert out.num_scheduled_tokens == {"last": 1}

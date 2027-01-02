@@ -36,6 +36,10 @@ import torch
 
 from tests.layers.adapter.indexer_test_utils import build_indexer, make_rope
 from vllm_torchtpu.layers.adapter.custom_ops import mla_attention_op
+from vllm_torchtpu.layers.adapter.quantization.unquantized import (
+    KEEP_VLLM_LAYOUT_ATTR,
+    VllmUnquantizedLinearMethod,
+)
 
 # Small stand-in for the DeepSeek-V3.2 indexer config. `head_dim` is kept at
 # the real 128 because the streamindex_topk kernel requires
@@ -229,11 +233,14 @@ def test_fused_gemm_shard_order_matches_forward_split():
     wk_ckpt = torch.randn(HEAD_DIM, HIDDEN_SIZE) * 0.1
     w_proj_ckpt = torch.randn(N_HEAD, HIDDEN_SIZE) * 0.1
 
-    param = layer.wk_weights_proj.weight
-    param.weight_loader(param, wk_ckpt, 0)
-    param.weight_loader(param, w_proj_ckpt, 1)
-    torch.testing.assert_close(param.data[:HEAD_DIM], wk_ckpt, rtol=0, atol=0)
-    torch.testing.assert_close(param.data[HEAD_DIM:], w_proj_ckpt, rtol=0, atol=0)
+    wk_param = layer.wk.weight
+    wk_param.weight_loader(wk_param, wk_ckpt)
+    w_proj_param = layer.weights_proj.weight
+    w_proj_param.weight_loader(w_proj_param, w_proj_ckpt)
+    layer.process_weights_after_loading()
+    fused = layer.wk_weights_proj.weight
+    torch.testing.assert_close(fused[:HEAD_DIM], wk_ckpt, rtol=0, atol=0)
+    torch.testing.assert_close(fused[HEAD_DIM:], w_proj_ckpt, rtol=0, atol=0)
 
     with torch.no_grad():  # not _randomize: it would clobber the loaded shards
         layer.wq_b.weight.normal_(0.0, 0.1)
@@ -449,6 +456,23 @@ def test_no_nans_when_a_query_head_is_all_zero():
     assert not torch.isnan(weights.float()).any()
     assert (q_fp8.float()[1] == 0).all()
     assert (weights[1] == 0).all()
+
+
+def test_rebind_marks_indexer_projections_to_keep_vllm_layout():
+    """`VllmTPUIndexer.rebind` must set `KEEP_VLLM_LAYOUT_ATTR` on `wk`,
+    `weights_proj`, and `wk_weights_proj` so TPU unquantized linear methods do
+    not transpose them out of vLLM's `[n_out, n_in]` layout."""
+    layer = _randomize(_build_indexer())
+    for proj_name in ("wk", "weights_proj", "wk_weights_proj"):
+        proj = getattr(layer, proj_name)
+        assert getattr(proj, KEEP_VLLM_LAYOUT_ATTR, False) is True
+
+    # Running VllmUnquantizedLinearMethod.process_weights_after_loading must
+    # keep the fused weight in `[n_out, n_in]` order rather than transposing it.
+    expected_shape = tuple(layer.wk_weights_proj.weight.shape)
+    method = VllmUnquantizedLinearMethod()
+    method.process_weights_after_loading(layer.wk_weights_proj)
+    assert tuple(layer.wk_weights_proj.weight.shape) == expected_shape
 
 
 def main(argv):

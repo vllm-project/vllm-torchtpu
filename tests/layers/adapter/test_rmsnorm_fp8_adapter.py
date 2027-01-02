@@ -1147,7 +1147,7 @@ def test_tpu_runner_load_model_arms_target_model_only(
         _pp_is_last=True,
         _two_slot_ckpts=False,
         _is_async_drafter=True,
-        speculative_config=SimpleNamespace(use_eagle=lambda: False),
+        speculative_config=SimpleNamespace(method="ngram"),
         drafter=None,
         _async_drafter=None,
         _resolve_bf16_moe_skip_policy=lambda: None,

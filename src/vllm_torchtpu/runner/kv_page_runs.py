@@ -30,13 +30,13 @@ import numpy as np
 import torch
 from vllm.config import get_layers_from_vllm_config
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
-from vllm.v1.kv_cache_interface import (
-    AttentionSpec,
-    EncoderOnlyAttentionSpec,
-    KVCacheConfig,
-)
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout, flat_kernel_ids
+from vllm_torchtpu.core.kv_cache_compat import (
+    group_block_size,
+    group_representative_spec,
+)
 from vllm_torchtpu.kv_cache_materializer import MaterializedKVCache
 from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackendImpl
 from vllm_torchtpu.logger import init_logger
@@ -161,11 +161,10 @@ def bind_kv_page_runs(
     layers = get_layers_from_vllm_config(runner.vllm_config, AttentionLayerBase)
     bound = 0
     for gid, group in enumerate(kv_cache_config.kv_cache_groups):
-        spec = group.kv_cache_spec
-        # Encoder-only layers keep no KV cache: no pool, no kernel pages.
-        if not isinstance(spec, AttentionSpec) or isinstance(
-            spec, EncoderOnlyAttentionSpec
-        ):
+        if not group.layer_names:
+            continue
+        spec = group_representative_spec(group)
+        if not isinstance(spec, AttentionSpec):
             continue
         first = group.layer_names[0]
         pool = materialized.kv_caches[first]
@@ -177,7 +176,7 @@ def bind_kv_page_runs(
         pool_pages = pool.shape[0] * (pool.shape[1] if layout else 1)
         runs = kv_page_runs(
             runner.input_batch.block_table[gid],
-            spec.block_size,
+            group_block_size(group),
             kernel_block_size_by_gid[gid],
             kv_cache_config.num_blocks,
             pool_pages,

@@ -3,7 +3,7 @@
 A prefix-cache hit on a hybrid model (attention plus Mamba-style recurrent
 layers such as GDN or short conv) needs two things at the same token
 boundary: the attention KV of the prefix and the recurrent state block saved
-exactly at that boundary (Mamba cache mode `"align"`). Two engine-core
+exactly at that boundary (Mamba prefix caching). Two engine-core
 patches in `vllm_torchtpu/core/` keep the two halves consistent. Both are
 host-only scheduler bookkeeping and change no compiled program.
 
@@ -35,8 +35,8 @@ The pinned vLLM release has two problems here
 
 With the feature on:
 
-- The worker emits align-mode `MambaSpec`s as `RetainedCheckpointMambaSpec`,
-  which vLLM's `KVCacheSpecRegistry` maps to `RetainedCheckpointMambaManager`.
+- For Mamba layer configs with `enable_prefix_caching=True`, the worker
+  replaces `ManagerConfig.manager_cls` with `RetainedCheckpointMambaManager`.
   The manager pins checkpoints until the request is freed instead of
   releasing them when the state column moves on. It pins only under
   `prefix_cache_retention_interval=0`, where a request publishes only its

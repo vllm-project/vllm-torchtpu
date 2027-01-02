@@ -21,7 +21,7 @@ instead of all 14 shapes sharing a single window and timing out.
 from typing import Any
 
 from vllm.v1.executor.multiproc_executor import MultiprocExecutor
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
 
 from vllm_torchtpu.executors.kv_block_override import (
     adopt_worker_num_gpu_blocks_override,
@@ -37,10 +37,10 @@ class TpuMultiprocExecutor(MultiprocExecutor):
         _patch_multiproc_worker_global_rank_env()
         super()._init_executor()
 
-    def get_kv_cache_specs(self) -> list[dict[str, KVCacheSpec]]:
-        specs = super().get_kv_cache_specs()
+    def get_kv_cache_layer_configs(self) -> list[dict[str, KVCacheLayerConfig]]:
+        configs = super().get_kv_cache_layer_configs()
         adopt_worker_num_gpu_blocks_override(self)
-        return specs
+        return configs
 
     def determine_available_memory(self) -> list[int]:
         available = super().determine_available_memory()

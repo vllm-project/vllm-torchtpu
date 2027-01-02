@@ -350,9 +350,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 group.group_idx: group.tokens_per_chunk for group in group_configs
             },
             mamba_group_ids={
-                group.group_idx
-                for group in group_configs
-                if is_mamba_entry(group.kv_cache_spec)
+                group.group_idx for group in group_configs if is_mamba_entry(group)
             },
         )
         return split_external_hit(tokens_by_source, num_external_tokens)
@@ -475,11 +473,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             return 0
         block_hashes = request.block_hashes
         limit = max(request.num_tokens - 1, 0)
-        group_configs = [
-            group_config
-            for group_config in self.config.kv_group_configs
-            if not group_config.is_eagle_group
-        ]
+        group_configs = self.config.kv_group_configs
         if any(g.sliding_window_size_in_chunks is not None for g in group_configs):
             return 0
         hit_end: int | None = None
@@ -895,8 +889,13 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         # reserve would be uncounted HBM, so refuse them before allocating.
         layout = layout_from_tensors(pools, num_blocks, self._staging_blocks)
         assert self.connector_worker is not None
-        leaves = kv_cache_config_leaves(self.connector_worker.kv_cache_config)
-        reserved = staging_hbm_reserve_bytes(self._vllm_config, leaves)
+        kv_cache_config = self.connector_worker.kv_cache_config
+        leaves = kv_cache_config_leaves(kv_cache_config)
+        reserved = staging_hbm_reserve_bytes(
+            self._vllm_config,
+            leaves,
+            draft_layer_names=draft_kv_layer_names(kv_cache_config),
+        )
         allocated = layout.rows * layout.row_bytes
         if allocated > reserved:
             raise RuntimeError(

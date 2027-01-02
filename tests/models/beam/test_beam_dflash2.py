@@ -13,6 +13,7 @@
 # limitations under the License.
 """Tests of the TPU Beam DFlash2 drafter decoder layer and model."""
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -748,7 +749,11 @@ def test_compute_candidates_rejects_extra_head_rows(build_drafter, monkeypatch, 
         monkeypatch.setattr(
             model.lm_head,
             "shard_indices",
-            SimpleNamespace(**{**si.__dict__, "num_added_elements": 4}),
+            replace(
+                si,
+                added_vocab_end_index=si.added_vocab_start_index + 4,
+                padded_added_vocab_end_index=si.padded_added_vocab_start_index + 4,
+            ),
         )
         match = "added vocabulary"
     else:

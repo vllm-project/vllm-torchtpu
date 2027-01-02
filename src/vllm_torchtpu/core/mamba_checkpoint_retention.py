@@ -15,20 +15,23 @@
 and frees them after the request's attention KV (engine core). Rationale:
 ``docs/developers_guide/hybrid_prefix_caching.md``."""
 
-import dataclasses
 from collections.abc import Sequence
 from functools import wraps
-from typing import Any
+from typing import Any, cast
 
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.single_type_kv_cache_manager import (
     MambaManager,
     SingleTypeKVCacheManager,
 )
-from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
-from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
+from vllm.v1.kv_cache_interface import KVCacheGroup, MambaSpec
 
 from vllm_torchtpu import model_features
+from vllm_torchtpu.core.kv_cache_compat import (
+    KVCacheLayerEntry,
+    is_layer_config,
+    replace_layer_manager_cls,
+)
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -55,11 +58,6 @@ def mode() -> str:
     return value
 
 
-@dataclasses.dataclass(frozen=True)
-class RetainedCheckpointMambaSpec(MambaSpec):
-    """An align-mode MambaSpec managed by RetainedCheckpointMambaManager."""
-
-
 class RetainedCheckpointMambaManager(MambaManager):
     """A MambaManager that holds a request's checkpoints until it is freed.
 
@@ -67,9 +65,9 @@ class RetainedCheckpointMambaManager(MambaManager):
     which bounds them to the request's replay boundaries.
     """
 
-    def __init__(self, kv_cache_spec: MambaSpec, block_pool, **kwargs) -> None:
-        super().__init__(kv_cache_spec, block_pool, **kwargs)
-        assert self.mamba_cache_mode == "align", self.mamba_cache_mode
+    def __init__(self, kv_cache_group: KVCacheGroup, block_pool, **kwargs) -> None:
+        super().__init__(kv_cache_group, block_pool, **kwargs)
+        assert self.prefix_caching
         self._retention_mode = mode()
         self._pin_hit = self._retention_mode == OWN_AND_HIT
         # Set from the coordinator's retention interval on the first cache.
@@ -149,7 +147,7 @@ class RetainedCheckpointMambaManager(MambaManager):
     def _remove_blocks_in_range(
         self, request_id: str, first_block: int, last_block: int
     ) -> None:
-        # Mirrors MambaManager._remove_blocks_in_range (vLLM v0.34.0), freeing
+        # Mirrors MambaManager._remove_blocks_in_range (vLLM v0.35.0), freeing
         # through _release.
         blocks = self.req_to_blocks.get(request_id, [])
         first_block = max(first_block, self._num_retired_blocks.get(request_id, 0))
@@ -172,8 +170,14 @@ class RetainedCheckpointMambaManager(MambaManager):
         processed_computed_tokens: int,
         num_prompt_tokens: int | None = None,
     ) -> None:
-        # Mirrors MambaManager.remove_skipped_blocks (vLLM v0.34.0), freeing
+        # Mirrors MambaManager.remove_skipped_blocks (vLLM v0.35.0), freeing
         # through _release.
+        if self.keep_decode_resume_state and num_prompt_tokens is not None:
+            resume_idx = self._decode_resume_block_idx(
+                request_id, processed_computed_tokens, num_prompt_tokens
+            )
+            if resume_idx is not None:
+                processed_computed_tokens = resume_idx * self.block_size + 1
         SingleTypeKVCacheManager.remove_skipped_blocks(
             self, request_id, processed_computed_tokens, num_prompt_tokens
         )
@@ -215,10 +219,12 @@ def _tail_first(tables: Sequence[list[tuple[int, Any]]]) -> list:
     return [block for _, _, block in keyed]
 
 
-def _eviction_order(coordinator, request_id: str) -> list:
+def _eviction_order(coordinator, request) -> list:
     """Pops the request's blocks in eviction order (first = evicted first)."""
+    request_id = request.request_id
     attention, state, pinned = [], [], []
     for manager in coordinator.single_type_managers:
+        manager.cache_blocks_on_free(request)
         if isinstance(manager, RetainedCheckpointMambaManager):
             pinned.append(manager.take_pinned(request_id))
         if isinstance(manager, MambaManager):
@@ -239,24 +245,20 @@ def _retains(coordinator) -> bool:
     )
 
 
-def maybe_retained_checkpoint_mamba_spec(spec: KVCacheSpec) -> KVCacheSpec:
-    """Returns an align-mode MambaSpec as a RetainedCheckpointMambaSpec when
-    the served model turns the feature on, otherwise `spec` unchanged."""
-    if type(spec) is not MambaSpec or spec.mamba_cache_mode != "align" or mode() == OFF:
+def maybe_retained_checkpoint_mamba_spec[T: KVCacheLayerEntry](spec: T) -> T:
+    """Returns a prefix-caching Mamba layer config with
+    RetainedCheckpointMambaManager when the served model turns the feature on,
+    otherwise `spec` unchanged."""
+    if mode() == OFF or not is_layer_config(spec):
         return spec
-    return RetainedCheckpointMambaSpec(
-        **{f.name: getattr(spec, f.name) for f in dataclasses.fields(spec) if f.init}
-    )
-
-
-def register_retained_checkpoint_mamba_spec() -> None:
-    """Maps RetainedCheckpointMambaSpec to its manager in vLLM's registry
-    (TpuPlatform.register_custom_kv_cache_specs)."""
-    KVCacheSpecRegistry.register(
-        RetainedCheckpointMambaSpec,
-        RetainedCheckpointMambaManager,
-        uniform_type_base_spec=MambaSpec,
-    )
+    if (
+        type(spec.spec) is not MambaSpec
+        or spec.manager_cls is not MambaManager
+        or not isinstance(spec.manager_config.params, MambaManager.Params)
+        or not spec.manager_config.params.enable_prefix_caching
+    ):
+        return cast(T, spec)
+    return cast(T, replace_layer_manager_cls(spec, RetainedCheckpointMambaManager))
 
 
 def patch_mamba_checkpoint_free_order() -> None:
@@ -273,17 +275,17 @@ def patch_mamba_checkpoint_free_order() -> None:
     original_pop = KVCacheCoordinator.pop_blocks_for_free
 
     @wraps(original_free)
-    def free(self, request_id: str) -> None:
+    def free(self, request) -> None:
         if not _retains(self):
-            return original_free(self, request_id)
-        self.block_pool.free_blocks(_eviction_order(self, request_id))
+            return original_free(self, request)
+        self.block_pool.free_blocks(_eviction_order(self, request))
 
     @wraps(original_pop)
-    def pop_blocks_for_free(self, request_id: str):
+    def pop_blocks_for_free(self, request):
         if not _retains(self):
-            return original_pop(self, request_id)
+            return original_pop(self, request)
         # Callers free the returned list reversed.
-        return _eviction_order(self, request_id)[::-1]
+        return _eviction_order(self, request)[::-1]
 
     for fn in (free, pop_blocks_for_free):
         setattr(fn, _PATCH_FLAG, True)

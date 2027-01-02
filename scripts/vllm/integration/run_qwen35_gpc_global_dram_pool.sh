@@ -314,7 +314,6 @@ KV_TRANSFER_CONFIG='{"kv_connector":"TPURaidenOffloadingConnector","kv_connector
     --max-num-seqs 1 \
     --no-disable-hybrid-kv-cache-manager \
     --attention-backend CUSTOM \
-    --mamba-cache-mode align \
     --enable-prompt-tokens-details \
     --no-enable-log-requests \
     --compilation-config "${COMPILATION_CONFIG}" \

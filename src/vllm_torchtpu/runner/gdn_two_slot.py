@@ -20,10 +20,14 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import torch
-from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig
 
 from vllm_torchtpu import model_features
 from vllm_torchtpu.compilation.decorators import tpu_compile
+from vllm_torchtpu.core.kv_cache_compat import (
+    get_mamba_num_speculative_blocks,
+    is_mamba_entry,
+)
 from vllm_torchtpu.gdn_pool_layout import gdn_two_slot_ckpts
 from vllm_torchtpu.layers.core.attention_metadata import stage_h2d_upload
 from vllm_torchtpu.logger import init_logger
@@ -65,15 +69,17 @@ def check_supported(vllm_config: VllmConfig) -> None:
 
 def check_mamba_specs(kv_cache_config: KVCacheConfig) -> None:
     """Refuse two-slot GDN checkpoints when a mamba group declares other than
-    one speculative block (`VllmGatedDeltaNetAttention.get_kv_cache_spec`):
+    one speculative block (`VllmGatedDeltaNetAttention.get_kv_cache_config`):
     its layers do not run them."""
     for group in kv_cache_config.kv_cache_groups:
-        spec = group.kv_cache_spec
-        if isinstance(spec, MambaSpec) and spec.num_speculative_blocks != 1:
+        if not is_mamba_entry(group):
+            continue
+        num_spec_blocks = get_mamba_num_speculative_blocks(group)
+        if num_spec_blocks != 1:
             raise ValueError(
                 "Two-slot GDN checkpoints need every mamba group to keep two "
                 f"state blocks per request; the group of {group.layer_names[0]} "
-                f"declares {spec.num_speculative_blocks} speculative blocks."
+                f"declares {num_spec_blocks} speculative blocks."
             )
 
 

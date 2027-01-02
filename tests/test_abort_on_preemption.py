@@ -31,12 +31,12 @@ from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
-from vllm.v1.engine import FinishReason
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.engine import EngineCoreEventType, FinishReason
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
+    KVCacheGroup,
 )
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
@@ -88,6 +88,7 @@ def _create_scheduler(
     num_blocks: int = 11,
     enable_prefix_caching: bool = False,
     hash_additional_config: bool = False,
+    collect_stats: bool = True,
 ) -> Scheduler:
     _patch_vllm_abort_on_preemption()
     model_config = ModelConfig(
@@ -130,23 +131,24 @@ def _create_scheduler(
     )
     if hash_additional_config:
         vllm_config.additional_config = _HashAdditionalConfig()
-    register_all_kvcache_specs(vllm_config)
-    kv_spec = FullAttentionSpec(
-        block_size=BLOCK_SIZE,
-        num_kv_heads=1,
-        head_size=1,
-        dtype=torch.float32,
+    kv_layer = FullAttentionManager.layer_config(
+        AttentionSpec(
+            block_size=BLOCK_SIZE,
+            num_kv_heads=1,
+            head_size=1,
+            dtype=torch.float32,
+        )
     )
     kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[],
-        kv_cache_groups=[KVCacheGroupSpec(["layer"], kv_spec)],
+        kv_cache_groups=[KVCacheGroup.from_layers({"layer": kv_layer})],
     )
     scheduler = Scheduler(
         vllm_config=vllm_config,
         kv_cache_config=kv_cache_config,
         block_size=BLOCK_SIZE,
-        log_stats=True,
+        collect_stats=collect_stats,
         structured_output_manager=StructuredOutputManager(vllm_config),
     )
     # Connector transport is outside this file's contract. Detach the in-process
@@ -272,6 +274,9 @@ def test_last_request_finishes_from_zero_token_preemption_step(
     assert terminal.request_id == request.request_id
     assert terminal.new_token_ids == []
     assert terminal.finish_reason == FinishReason.ERROR
+    assert request.num_preemptions == 1
+    assert terminal.events is not None
+    assert any(event.type == EngineCoreEventType.PREEMPTED for event in terminal.events)
     assert terminal.kv_transfer_params is not None
     assert terminal.kv_transfer_params["kv_transfer_error"]["status_name"] == (
         "model.KVCachePreempt"
@@ -280,6 +285,25 @@ def test_last_request_finishes_from_zero_token_preemption_step(
     empty_step = scheduler.schedule()
     repeated = scheduler.update_from_output(empty_step, _runner_output([]))
     assert all(not batch.outputs for batch in repeated.values())
+
+
+def test_capacity_preemption_skips_preempted_event_when_collect_stats_false(
+    tiny_model: str,
+) -> None:
+    scheduler = _create_scheduler(tiny_model, num_blocks=6, collect_stats=False)
+    request = _request("no-stats", 80, client_index=2)
+    scheduler.add_request(request)
+
+    first = scheduler.schedule()
+    scheduler.update_from_output(first, _runner_output([request.request_id]))
+    terminal_step = scheduler.schedule()
+    outputs = scheduler.update_from_output(terminal_step, _runner_output([]))
+    terminal = outputs[2].outputs[0]
+    assert terminal.finish_reason == FinishReason.ERROR
+    assert request.num_preemptions == 1
+    assert not any(
+        event.type == EngineCoreEventType.PREEMPTED for event in (terminal.events or ())
+    )
 
 
 def test_decode_load_failure_and_capacity_terminal_compose_once(

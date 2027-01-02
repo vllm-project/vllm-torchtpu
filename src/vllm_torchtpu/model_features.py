@@ -79,8 +79,10 @@ class SharedFeatures:
     )
 
     # With internal_dcp_fine_prefix: at free, also register the hash boundaries
-    # inside the request's last block. Needs a Mamba checkpoint at each of them
-    # (prefix_cache_retention_interval) to raise the hit; at 0 it is metadata only.
+    # inside the request's last block. On vLLM v0.35+, MambaManager retains the
+    # latest decode-crossed boundary on free even at prefix_cache_retention_interval=0,
+    # so sequence-tail registration can raise the hit there; earlier intermediate
+    # decode boundaries still need a non-zero prefix_cache_retention_interval.
     # Off by default: same layout as internal_dcp_fine_prefix.
     # TODO(https://github.com/vllm-project/vllm/issues/71725): removed with it.
     # Graph-neutral, like internal_dcp_fine_prefix.

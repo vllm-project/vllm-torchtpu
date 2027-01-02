@@ -17,12 +17,8 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheGroupSpec,
-    MLAAttentionSpec,
-    UniformTypeKVCacheSpecs,
-)
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, MLAAttentionSpec
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.layers.core.pcp_workspace import pcp_chunk_pages
@@ -53,13 +49,22 @@ def _mla(block_size):
     )
 
 
-def _config(*specs):
-    return SimpleNamespace(
-        kv_cache_groups=[
-            KVCacheGroupSpec(layer_names=[f"l{i}"], kv_cache_spec=s)
-            for i, s in enumerate(specs)
-        ]
-    )
+def _config(*groups):
+    """One KV cache group per argument: a spec for a one-layer group, or a
+    `{layer_name: spec}` dict for a group of several layers."""
+    kv_cache_groups = []
+    for i, specs in enumerate(groups):
+        if not isinstance(specs, dict):
+            specs = {f"l{i}": specs}
+        kv_cache_groups.append(
+            KVCacheGroup.from_layers(
+                {
+                    name: FullAttentionManager.layer_config(spec)
+                    for name, spec in specs.items()
+                }
+            )
+        )
+    return SimpleNamespace(kv_cache_groups=kv_cache_groups)
 
 
 @pytest.mark.parametrize(
@@ -90,14 +95,11 @@ def test_page_size_16_vs_1024_is_64x_workspace():
     assert m.num_ws_pages == 32
 
 
-def test_mla_kv_page_size_plain_and_uniform_groups():
+def test_mla_kv_page_size_single_and_multi_layer_groups():
     assert mla_kv_page_size(_config(_mla(1024))) == 1024
-    uniform = UniformTypeKVCacheSpecs(
-        block_size=1024, kv_cache_specs={"a": _mla(1024), "b": _mla(1024)}
-    )
-    assert mla_kv_page_size(_config(uniform)) == 1024
+    assert mla_kv_page_size(_config({"a": _mla(1024), "b": _mla(1024)})) == 1024
     # Non-MLA groups are ignored.
-    full = FullAttentionSpec(
+    full = AttentionSpec(
         block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
     )
     assert mla_kv_page_size(_config(_mla(1024), full)) == 1024

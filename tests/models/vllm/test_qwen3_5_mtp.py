@@ -43,21 +43,14 @@ def test_qwen35_mtp_drafts_are_registered_over_upstream():
         assert ModelRegistry.models[arch].load_model_cls() is cls
 
 
-def test_predictor_forward_embeds_on_a_non_first_pipeline_rank(monkeypatch):
-    """The embedding branch runs whenever no intermediate tensors are given,
-    on a stage whose PP group says it is not the first rank."""
+def test_predictor_forward_embeds_unconditionally():
+    """Upstream vLLM v0.35's predictor forward embeds unconditionally without
+    checking PP rank."""
     from types import SimpleNamespace
 
     import torch
     from vllm.model_executor.models import qwen3_5_mtp as upstream
 
-    import vllm_torchtpu.models.vllm.qwen3_5_mtp as ours
-
-    monkeypatch.setattr(
-        ours,
-        "get_pp_group",
-        lambda: SimpleNamespace(is_first_rank=False, is_last_rank=True),
-    )
     calls = []
 
     class Layer:

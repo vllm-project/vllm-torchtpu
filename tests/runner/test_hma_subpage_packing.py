@@ -43,14 +43,17 @@ from vllm.v1.core.kv_cache_planning import (
     get_kv_cache_groups,
 )
 from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
-    FullAttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
+    KVCacheGroup,
+    KVCacheLayerConfig,
     KVCacheSpec,
     KVCacheTensor,
-    SlidingWindowSpec,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 
@@ -92,6 +95,21 @@ def _page_bytes(block_size: int, layer: dict[str, int], dtype=torch.bfloat16) ->
     return BACKEND.get_kv_cache_page_size_bytes(
         block_size, layer["num_kv_heads"], layer["head_size"], dtype
     )
+
+
+def _attention_spec(layer: dict[str, int], **kwargs: Any) -> AttentionSpec:
+    """A bf16 attention spec with `layer`'s KV geometry. A sliding window is
+    the KV cache manager's policy, not part of the spec."""
+    return AttentionSpec(
+        num_kv_heads=layer["num_kv_heads"],
+        head_size=layer["head_size"],
+        dtype=torch.bfloat16,
+        **kwargs,
+    )
+
+
+def _group_spec(group: KVCacheGroup) -> KVCacheSpec:
+    return next(iter(group.kv_cache_specs.values()))
 
 
 # The shared `vllm_config_context` fixture builds a default `VllmConfig`; these
@@ -235,7 +253,7 @@ def _kv_cache_spec(
     mgr: KVCacheManager,
     layers: dict[str, MagicMock],
     backend: type[PallasAttentionBackend] = BACKEND,
-) -> dict[str, KVCacheSpec]:
+) -> dict[str, KVCacheLayerConfig]:
     with (
         patch.object(TpuPlatform, "_find_non_ssm_backend", return_value=backend),
         patch(
@@ -246,23 +264,30 @@ def _kv_cache_spec(
         return mgr.get_kv_cache_spec()
 
 
-def _planned_block_sizes(mgr: KVCacheManager, specs: dict[str, KVCacheSpec]):
-    """`{spec type: block_size}` and the common page after vLLM's grouping."""
-    groups = get_kv_cache_groups(mgr.runner.vllm_config, dict(specs))
-    block_sizes = {
-        type(g.kv_cache_spec).__name__: g.kv_cache_spec.block_size for g in groups
-    }
-    pages = {g.kv_cache_spec.page_size_bytes for g in groups}
+def _planned_block_sizes(
+    mgr: KVCacheManager, layer_configs: dict[str, KVCacheLayerConfig]
+):
+    """`{manager: block_size}` and the common page after vLLM's grouping."""
+    groups = get_kv_cache_groups(mgr.runner.vllm_config, dict(layer_configs))
+    block_sizes = {g.manager_cls.__name__: g.block_size for g in groups}
+    pages = {s.page_size_bytes for g in groups for s in g.kv_cache_specs.values()}
     assert len(pages) == 1
     return groups, block_sizes, pages.pop()
 
 
-def _is_padded_baseline(specs: dict[str, KVCacheSpec], block_size: int = 256) -> bool:
+def _attention_specs(
+    layer_configs: dict[str, KVCacheLayerConfig],
+) -> list[AttentionSpec]:
+    return [cast(AttentionSpec, c.spec) for c in layer_configs.values()]
+
+
+def _is_padded_baseline(
+    layer_configs: dict[str, KVCacheLayerConfig], block_size: int = 256
+) -> bool:
     """Every spec keeps `block_size` and a pinned page, as without packing."""
     return all(
-        cast(AttentionSpec, s).block_size == block_size
-        and cast(AttentionSpec, s).page_size_padded is not None
-        for s in specs.values()
+        s.block_size == block_size and s.page_size_padded is not None
+        for s in _attention_specs(layer_configs)
     )
 
 
@@ -270,19 +295,19 @@ def test_auto_block_size_shrinks_swa_kernel_page():
     """Auto 256 (2048 < max_model_len <= 8192): SWA 128 / global 256, pages unpinned."""
     mgr = _make_manager(max_model_len=4096)
     specs = _kv_cache_spec(mgr, _layers())
-    assert all(cast(AttentionSpec, s).block_size == 128 for s in specs.values())
-    assert all(cast(AttentionSpec, s).page_size_padded is None for s in specs.values())
+    assert all(s.block_size == 128 for s in _attention_specs(specs))
+    assert all(s.page_size_padded is None for s in _attention_specs(specs))
     assert mgr.runner._hybrid_uniform_page_size_bytes is None
 
     groups, block_sizes, page = _planned_block_sizes(mgr, specs)
-    assert block_sizes == {"SlidingWindowSpec": 128, "FullAttentionSpec": 256}
+    assert block_sizes == {"SlidingWindowManager": 128, "FullAttentionManager": 256}
     assert page == _page_bytes(256, GLOBAL)
-    assert can_share_attention_cache([g.kv_cache_spec for g in groups], BACKEND)
+    assert can_share_attention_cache([_group_spec(g) for g in groups], BACKEND)
 
     # The shrunk groups stay compatible with prefix-cache hashing.
     vllm_cfg = mgr.runner.vllm_config
     vllm_cfg.cache_config.enable_prefix_caching = True
-    config = get_kv_cache_config_from_groups(vllm_cfg, groups, 8 * page * 2)
+    config = get_kv_cache_config_from_groups(vllm_cfg, groups, num_blocks=8)
     assert resolve_kv_cache_block_sizes(config, vllm_cfg) == (256, 128)
 
 
@@ -291,7 +316,7 @@ def test_user_specified_block_size_scales_up_from_that_block():
     mgr = _make_manager(user_specified_block_size=True)
     specs = _kv_cache_spec(mgr, _layers())
     _, block_sizes, page = _planned_block_sizes(mgr, specs)
-    assert block_sizes == {"SlidingWindowSpec": 256, "FullAttentionSpec": 512}
+    assert block_sizes == {"SlidingWindowManager": 256, "FullAttentionManager": 512}
     assert page == _page_bytes(256, SWA)
 
 
@@ -303,7 +328,7 @@ def test_tp8_fp8_scales_up_swa_when_global_page_is_larger():
     mgr = _make_manager(kv_cache_dtype=torch.uint8)
     specs = _kv_cache_spec(mgr, _layers(swa, full))
     _, block_sizes, _ = _planned_block_sizes(mgr, specs)
-    assert block_sizes == {"SlidingWindowSpec": 512, "FullAttentionSpec": 256}
+    assert block_sizes == {"SlidingWindowManager": 512, "FullAttentionManager": 256}
 
 
 def test_smem_min_page_size_guard_keeps_the_larger_kernel_page():
@@ -311,14 +336,14 @@ def test_smem_min_page_size_guard_keeps_the_larger_kernel_page():
     mgr = _make_manager(max_model_len=100608, max_num_reqs=256)
     specs = _kv_cache_spec(mgr, _layers())
     _, block_sizes, _ = _planned_block_sizes(mgr, specs)
-    assert block_sizes == {"SlidingWindowSpec": 256, "FullAttentionSpec": 512}
+    assert block_sizes == {"SlidingWindowManager": 256, "FullAttentionManager": 512}
 
 
 def test_sliding_window_not_a_multiple_of_the_kernel_page_still_shrinks():
     mgr = _make_manager()
     specs = _kv_cache_spec(mgr, _layers({**SWA, "sliding_window": 320}))
     _, block_sizes, _ = _planned_block_sizes(mgr, specs)
-    assert block_sizes == {"SlidingWindowSpec": 128, "FullAttentionSpec": 256}
+    assert block_sizes == {"SlidingWindowManager": 128, "FullAttentionManager": 256}
 
 
 def test_get_kv_cache_spec_is_idempotent():
@@ -409,13 +434,9 @@ def test_guards_keep_specs_pinned(case: str, monkeypatch: pytest.MonkeyPatch):
     if case != "mla_layer":
         specs = _kv_cache_spec(mgr, layers, backend=backend)
         assert mgr.runner._subpage_kernel_block_size is None
-        assert all(
-            cast(AttentionSpec, s).block_size == 256
-            and cast(AttentionSpec, s).page_size_padded is not None
-            for s in specs.values()
-        )
+        assert _is_padded_baseline(specs)
         groups = get_kv_cache_groups(mgr.runner.vllm_config, specs)
-        assert all(g.kv_cache_spec.block_size == 256 for g in groups)
+        assert all(g.block_size == 256 for g in groups)
 
 
 def test_resolve_runs_backend_helpers_under_the_given_config(
@@ -446,21 +467,20 @@ def test_resolve_runs_backend_helpers_under_the_given_config(
 def test_unified_kv_layout_skips_packing():
     mgr = _make_manager(unified_kv_layout=True)
     specs = _kv_cache_spec(mgr, _layers())
-    assert all(cast(AttentionSpec, s).block_size == 256 for s in specs.values())
+    assert all(s.block_size == 256 for s in _attention_specs(specs))
 
 
 def test_shared_cache_materializer_rejects_non_multiple_block_sizes():
     page_bytes = BACKEND.get_kv_cache_page_size_bytes(384, 2, 512, torch.bfloat16)
     bad_specs: list[AttentionSpec] = [
-        SlidingWindowSpec(
+        AttentionSpec(
             block_size=256,
             num_kv_heads=6,
             head_size=256,
             dtype=torch.bfloat16,
-            sliding_window=1024,
             page_size_padded=page_bytes,
         ),
-        FullAttentionSpec(
+        AttentionSpec(
             block_size=384,
             num_kv_heads=2,
             head_size=512,
@@ -484,10 +504,8 @@ def test_shared_pool_uses_the_kernel_block_size_not_the_region_minimum():
     """A region with no smallest-block layer still gets kernel-block-size pages."""
     page_bytes = _page_bytes(512, GLOBAL)
     region_specs = [
-        FullAttentionSpec(
-            block_size=512, dtype=torch.bfloat16, page_size_padded=page_bytes, **GLOBAL
-        ),
-        FullAttentionSpec(
+        _attention_spec(GLOBAL, block_size=512, page_size_padded=page_bytes),
+        AttentionSpec(
             block_size=512,
             num_kv_heads=4,
             head_size=256,
@@ -590,21 +608,11 @@ def test_each_subpage_writes_its_own_half_of_the_pool_block(
         layer_specs=[
             (
                 "swa",
-                SlidingWindowSpec(
-                    block_size=256,
-                    dtype=torch.bfloat16,
-                    page_size_padded=page_bytes,
-                    **SWA,
-                ),
+                _attention_spec(SWA, block_size=256, page_size_padded=page_bytes),
             ),
             (
                 "full",
-                FullAttentionSpec(
-                    block_size=512,
-                    dtype=torch.bfloat16,
-                    page_size_padded=page_bytes,
-                    **GLOBAL,
-                ),
+                _attention_spec(GLOBAL, block_size=512, page_size_padded=page_bytes),
             ),
         ],
         tensor_size=4 * page_bytes,
@@ -736,9 +744,7 @@ def _initialize_kv_cache(
         max_num_batched_tokens=512,
         pin_memory=False,
         device=torch.device("cpu"),
-        block_sizes=[
-            g.kv_cache_spec.block_size for g in kv_cache_config.kv_cache_groups
-        ],
+        block_sizes=[g.block_size for g in kv_cache_config.kv_cache_groups],
         max_num_blocks=max_num_blocks,
     )
     kernel_block_sizes: list[list[int]] = []
@@ -795,19 +801,18 @@ def test_initialize_kv_cache_from_vllm_planned_config(
     vllm_cfg = mgr.runner.vllm_config
     groups, _, page = _planned_block_sizes(mgr, specs)
     num_blocks = 4
-    config = get_kv_cache_config_from_groups(vllm_cfg, groups, num_blocks * 2 * page)
-    assert config.num_blocks == num_blocks
+    config = get_kv_cache_config_from_groups(vllm_cfg, groups, num_blocks)
 
     env = _initialize_kv_cache(
         mgr,
         config,
         layers,
         monkeypatch,
-        max_num_blocks=[4096 // g.kv_cache_spec.block_size for g in groups],
+        max_num_blocks=[4096 // g.block_size for g in groups],
     )
     assert env.kernel_block_sizes == [[kernel_block_size] * len(groups)]
     for group, table in zip(groups, env.multi_bt.block_tables):
-        is_full = isinstance(group.kv_cache_spec, FullAttentionSpec)
+        is_full = group.manager_cls is FullAttentionManager
         assert isinstance(table, KernelBlockTable) is is_full
         if is_full:
             assert table.blocks_per_kv_block == 2
@@ -844,6 +849,13 @@ def test_initialize_kv_cache_unpaired_layer_and_kv_sharing_alias(
     }
     _kv_cache_spec(mgr, layers)
     assert mgr.runner._subpage_kernel_block_size == 256
+    swa_config = SlidingWindowManager.layer_config(
+        _attention_spec(SWA, block_size=256, page_size_padded=swa_bytes),
+        sliding_window=SWA["sliding_window"],
+    )
+    full_config = FullAttentionManager.layer_config(
+        _attention_spec(GLOBAL, block_size=512, page_size_padded=swa_bytes)
+    )
     num_blocks = 6
     kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
@@ -864,24 +876,8 @@ def test_initialize_kv_cache_unpaired_layer_and_kv_sharing_alias(
             ),
         ],
         kv_cache_groups=[
-            KVCacheGroupSpec(
-                layer_names=["layer.0"],
-                kv_cache_spec=SlidingWindowSpec(
-                    block_size=256,
-                    dtype=torch.bfloat16,
-                    page_size_padded=swa_bytes,
-                    **SWA,
-                ),
-            ),
-            KVCacheGroupSpec(
-                layer_names=["layer.1", "layer.2"],
-                kv_cache_spec=FullAttentionSpec(
-                    block_size=512,
-                    dtype=torch.bfloat16,
-                    page_size_padded=swa_bytes,
-                    **GLOBAL,
-                ),
-            ),
+            KVCacheGroup.from_layers({"layer.0": swa_config}),
+            KVCacheGroup.from_layers({"layer.1": full_config, "layer.2": full_config}),
         ],
     )
     env = _initialize_kv_cache(
@@ -958,20 +954,14 @@ def test_batched_rpa_on_shared_packed_pool_matches_separate_caches_and_ref(
         layer_specs=[
             (
                 "swa",
-                SlidingWindowSpec(
-                    block_size=kernel_block_size,
-                    dtype=torch.bfloat16,
-                    page_size_padded=page_bytes,
-                    **swa_cfg,
+                _attention_spec(
+                    swa_cfg, block_size=kernel_block_size, page_size_padded=page_bytes
                 ),
             ),
             (
                 "full",
-                FullAttentionSpec(
-                    block_size=scaled_block_size,
-                    dtype=torch.bfloat16,
-                    page_size_padded=page_bytes,
-                    **GLOBAL,
+                _attention_spec(
+                    GLOBAL, block_size=scaled_block_size, page_size_padded=page_bytes
                 ),
             ),
         ],

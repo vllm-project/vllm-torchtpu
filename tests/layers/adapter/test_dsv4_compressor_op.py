@@ -27,23 +27,25 @@ from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheManager
-from vllm.v1.core.kv_cache_planning import is_kv_cache_spec_uniform
+from vllm.v1.core.kv_cache_planning import can_share_block_table
 from vllm.v1.core.kv_cache_utils import (
     get_group_id,
     get_request_block_hasher,
     init_none_hash,
 )
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
-    KVCacheGroupSpec,
+    KVCacheGroup,
     MLAAttentionSpec,
-    SlidingWindowMLASpec,
 )
 from vllm.v1.request import Request
 
 from vllm_torchtpu import rope_in_graph
 from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_compressor import (
-    RunLocalStateSpec,
     VllmCompressorStateCache,
     VllmDeepseekCompressor,
 )
@@ -130,9 +132,10 @@ def test_state_cache_spec_is_raw_uint8_at_the_host_page_size():
     """
     cache = _state_cache(4)
     assert cache.block_size == 0, "fixture starts unset"
-    spec = cache.get_kv_cache_spec(
+    config = cache.get_kv_cache_config(
         SimpleNamespace(cache_config=SimpleNamespace(block_size=1024))
     )
+    spec = config.spec
 
     assert spec.dtype == torch.uint8
     assert spec.block_size == 16
@@ -141,38 +144,43 @@ def test_state_cache_spec_is_raw_uint8_at_the_host_page_size():
     # 2048 f32 words = 8192 B, already a multiple of 128.
     assert spec.head_size == 8192
     assert spec.num_kv_heads == 1
-    assert spec.sliding_window == 8
-    # vLLM's DSv4 grouping is isinstance-based, so the base type is load-bearing.
-    assert isinstance(spec, SlidingWindowMLASpec)
+    assert config.manager_config.params.sliding_window == 8
+    # vLLM's DSv4 grouping keys on the MLA spec type, so it is load-bearing.
+    assert isinstance(spec, MLAAttentionSpec)
+    assert config.manager_cls is SlidingWindowManager
 
 
 @pytest.mark.parametrize(
-    "compress_ratio, expected",
+    "compress_ratio, prefix_cacheable",
     [
-        (128, RunLocalStateSpec),
+        (128, False),
         # The 4-ratio window overlaps the previous run, so a hit still reads it.
-        (4, SlidingWindowMLASpec),
+        (4, True),
     ],
 )
-def test_only_the_128_ratio_state_leaves_prefix_caching(compress_ratio, expected):
-    spec = _state_cache(compress_ratio).get_kv_cache_spec(
+def test_only_the_128_ratio_state_leaves_prefix_caching(
+    compress_ratio, prefix_cacheable
+):
+    config = _state_cache(compress_ratio).get_kv_cache_config(
         SimpleNamespace(cache_config=SimpleNamespace(block_size=1024))
     )
-    assert type(spec) is expected
-    assert spec.prefix_cacheable == (expected is SlidingWindowMLASpec)
+    assert config.manager_config.params.rebuilt_by_replay is not prefix_cacheable
+    assert (
+        SlidingWindowManager.prefix_cacheable(config.manager_config) is prefix_cacheable
+    )
 
 
 def test_run_local_state_refuses_a_block_size_off_the_run_grid():
     # 1088 = 8.5 runs: a hit at a block boundary would land mid-run.
     with pytest.raises(ValueError, match="not a multiple of the compress ratio"):
-        _state_cache(128).get_kv_cache_spec(
+        _state_cache(128).get_kv_cache_config(
             SimpleNamespace(cache_config=SimpleNamespace(block_size=1088))
         )
 
 
 def test_run_local_state_refuses_an_overlapping_kernel():
     # An overlapping window also reads the previous run, which a prefix hit
-    # leaves as uncached null blocks under RunLocalStateSpec.
+    # leaves as uncached null blocks under a run-local state.
     compressor = VllmDeepseekCompressor.__new__(VllmDeepseekCompressor)
     torch.nn.Module.__init__(compressor)
     compressor.prefix = "model.layers.0.self_attn.compressor"
@@ -182,7 +190,7 @@ def test_run_local_state_refuses_an_overlapping_kernel():
         compressor._build_compressor_op()
 
 
-# RunLocalStateSpec on vLLM's KVCacheManager with DeepSeek-V4-shaped groups at
+# Run-local state on vLLM's KVCacheManager with DeepSeek-V4-shaped groups at
 # --block-size 1024: hits are unchanged, the HCA state group caches nothing and
 # is left out of the KV offload groups.
 BLOCK = 1024
@@ -196,27 +204,26 @@ TURN1 = list(range(1, 40_334))
 TURN2 = TURN1[:-2] + list(range(50_000_000, 50_003_000))
 
 
-def _swa(block_size, window, head_size, cls=SlidingWindowMLASpec):
-    return cls(
-        block_size=block_size,
-        num_kv_heads=1,
-        head_size=head_size,
-        dtype=torch.uint8,
-        sliding_window=window,
+def _swa(block_size, window, head_size, run_local=False):
+    spec = MLAAttentionSpec(
+        block_size=block_size, num_kv_heads=1, head_size=head_size, dtype=torch.uint8
+    )
+    return SlidingWindowManager.layer_config(
+        spec, sliding_window=window, rebuilt_by_replay=run_local
     )
 
 
+def _group(layer_names, layer_config):
+    return KVCacheGroup.from_layers(dict.fromkeys(layer_names, layer_config))
+
+
 def test_run_local_state_does_not_group_with_a_cacheable_window():
-    run_local = _swa(SWA_BLOCK, 128, 1024, cls=RunLocalStateSpec)
+    run_local = _swa(SWA_BLOCK, 128, 1024, run_local=True)
     cacheable = _swa(SWA_BLOCK, 128, 1024)
-    with pytest.raises(AssertionError, match="cannot share a KV cache group"):
-        RunLocalStateSpec.merge([run_local, cacheable])
-    # vLLM's uniformity probe catches only AssertionError from `merge`.
-    assert not is_kv_cache_spec_uniform({"a": run_local, "b": cacheable})
-    assert not run_local.is_uniform_with_collection({"a": run_local, "b": cacheable})
-    merged = RunLocalStateSpec.merge([run_local, run_local])
-    assert type(merged) is RunLocalStateSpec and not merged.prefix_cacheable
-    assert run_local.is_uniform_with_collection({"a": run_local, "b": run_local})
+    assert not can_share_block_table({"a": run_local, "b": cacheable})
+    assert can_share_block_table({"a": run_local, "b": run_local})
+    assert not SlidingWindowManager.prefix_cacheable(run_local.manager_config)
+    assert SlidingWindowManager.prefix_cacheable(cacheable.manager_config)
 
 
 @pytest.fixture
@@ -236,30 +243,31 @@ def _manager(num_blocks, run_local=True):
     init_none_hash(sha256)
     csa_state = _state_cache(4)._derive_block_size(BLOCK)
     hca_state = _state_cache(128)._derive_block_size(BLOCK)
-    hca_cls = RunLocalStateSpec if run_local else SlidingWindowMLASpec
     groups = [
-        KVCacheGroupSpec(["model.layers.0.attn.swa_cache"], _swa(SWA_BLOCK, 128, 512)),
-        KVCacheGroupSpec(["mtp.0.attn.swa_cache"], _swa(SWA_BLOCK, 128, 512)),
-        KVCacheGroupSpec(
+        _group(["model.layers.0.attn.swa_cache"], _swa(SWA_BLOCK, 128, 512)),
+        _group(["mtp.0.attn.swa_cache"], _swa(SWA_BLOCK, 128, 512)),
+        _group(
             ["model.layers.0.attn", "model.layers.2.attn"],
-            MLAAttentionSpec(
-                block_size=BLOCK,
-                num_kv_heads=1,
-                head_size=64,
-                dtype=torch.uint8,
-                tokens_per_state=128,
+            FullAttentionManager.layer_config(
+                MLAAttentionSpec(
+                    block_size=BLOCK,
+                    num_kv_heads=1,
+                    head_size=64,
+                    dtype=torch.uint8,
+                    tokens_per_state=128,
+                )
             ),
         ),
-        KVCacheGroupSpec(
+        _group(
             [
                 "model.layers.2.attn.compressor.state_cache",
                 "model.layers.2.attn.indexer.compressor.state_cache",
             ],
             _swa(csa_state, 8, 4096),
         ),
-        KVCacheGroupSpec(
+        _group(
             ["model.layers.0.attn.compressor.state_cache"],
-            _swa(hca_state, 128, 2048, hca_cls),
+            _swa(hca_state, 128, 2048, run_local=run_local),
         ),
     ]
     config = KVCacheConfig(
@@ -274,7 +282,6 @@ def _manager(num_blocks, run_local=True):
         scheduler_block_size=BLOCK,
         hash_block_size=csa_state,
         enable_caching=True,
-        use_eagle=False,
     )
     mgr._test_hasher = get_request_block_hasher(csa_state, sha256)
     mgr._test_hca_state_block = hca_state
@@ -384,7 +391,7 @@ def test_run_local_state_caches_and_offloads_nothing(upstream_block_pool):
 def test_compressor_op_is_built_lazily_and_cached():
     """Building in `__init__` bakes the pre-KV-init `state_block_size`.
 
-    That constant is the base class's CUDA value until `get_kv_cache_spec`
+    That constant is the base class's CUDA value until `get_kv_cache_config`
     replaces it, so an eagerly built op traces against the wrong page geometry.
     """
     assert isinstance(VllmDeepseekCompressor.__dict__["compressor_op"], property), (

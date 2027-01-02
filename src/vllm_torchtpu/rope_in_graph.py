@@ -406,11 +406,6 @@ def _build_registry(mrope_cls: type) -> Mapping[type, RopeClassEntry]:
         entries[alias] = mrope_entry
     entries.update(
         {
-            upstream.MRotaryEmbeddingInterleaved: RopeClassEntry(
-                build_spec=functools.partial(_mrope_spec, match_query_dtype=False),
-                tier1="mrope",
-                dim_modalities=_mrope_dim_modalities,
-            ),
             Ernie4_5_VLRotaryEmbedding: RopeClassEntry(
                 build_spec=functools.partial(
                     _mrope_spec, match_query_dtype=False, sectionless_ok=True
@@ -425,7 +420,6 @@ def _build_registry(mrope_cls: type) -> Mapping[type, RopeClassEntry]:
             ),
             upstream.FourierRotaryEmbedding: RopeClassEntry(),
             upstream.Llama4VisionRotaryEmbedding: RopeClassEntry(),
-            upstream.DualChunkRotaryEmbedding: RopeClassEntry(),
         }
     )
     return types.MappingProxyType(entries)

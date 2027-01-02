@@ -160,23 +160,20 @@ def test_context_capacity_follows_model_position_limit():
 
 
 @pytest.mark.parametrize(
-    "pooled,prefix,mode,error",
+    "pooled,prefix,error",
     [
-        (False, False, "none", None),
-        (False, True, "align", "APC only with unified pool"),
-        (True, True, "align", None),
-        (True, False, "none", None),
-        (True, False, "align", None),
-        (True, True, "none", "mamba_cache_mode='align'"),
+        (False, False, None),
+        (False, True, "APC only with unified pool"),
+        (True, True, None),
+        (True, False, None),
     ],
 )
 def test_prefix_reuse_requires_scheduler_owned_aligned_state(
-    monkeypatch, pooled, prefix, mode, error
+    monkeypatch, pooled, prefix, error
 ):
     monkeypatch.setenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", str(int(pooled)))
     cfg = config()
     cfg.cache_config.enable_prefix_caching = prefix
-    cfg.cache_config.mamba_cache_mode = mode
     if error is None:
         validate_config(cfg)
     else:
@@ -188,10 +185,7 @@ def test_prefix_reuse_requires_scheduler_owned_aligned_state(
 def test_pool_page_override_respects_upstream_prefix_validation(monkeypatch, prefix):
     from vllm.config import CacheConfig, VllmConfig
 
-    from vllm_torchtpu.models.qwen4_exp.experimental.config import (
-        Qwen4ExpForCausalLMConfig,
-        TPUQwen4ExpConfig,
-    )
+    from vllm_torchtpu.models.qwen4_exp.experimental import config as model_config
     from vllm_torchtpu.models.qwen4_exp.experimental.pool_layout import (
         pooled_cache_specs,
     )
@@ -199,25 +193,22 @@ def test_pool_page_override_respects_upstream_prefix_validation(monkeypatch, pre
     monkeypatch.setenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", "1")
     # The fixture already contains normalized text-only HF fields. Exercise
     # our page override and the actual upstream validator, without a loader.
-    monkeypatch.setattr(
-        Qwen4ExpForCausalLMConfig,
-        "verify_and_update_config",
-        staticmethod(lambda cfg: None),
-    )
+    monkeypatch.setattr(model_config, "verify_and_update_text_config", lambda cfg: None)
     cfg = config()
     cfg.cache_config = CacheConfig(
         block_size=128,
         cache_dtype="fp8_e4m3",
         enable_prefix_caching=prefix,
-        mamba_cache_mode="align",
         mamba_ssm_cache_dtype="bfloat16",
     )
-    TPUQwen4ExpConfig.verify_and_update_config(cfg)
+    model_config.TPUQwen4ExpConfig.verify_and_update_config(cfg)
     VllmConfig.validate_mamba_block_size(cfg)
     layout, specs = pooled_cache_specs(cfg)
     assert cfg.cache_config.block_size == layout.block_size
     assert cfg.cache_config.mamba_block_size == (layout.block_size if prefix else None)
-    assert {spec.page_size_bytes for spec in specs.values()} == {layout.page_bytes}
+    assert {entry.spec.page_size_bytes for entry in specs.values()} == {
+        layout.page_bytes
+    }
 
 
 @pytest.mark.parametrize(
