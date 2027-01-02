@@ -483,3 +483,219 @@ class TestSliceTimestamps:
         per_item = [torch.arange(3), torch.arange(4)]
         assert torch.equal(select_fn(per_item, 1), per_item[1])
         assert select_fn(None, 1) is None
+
+
+class TestChunkedVideoEncoderRows:
+    """Chunked videos stay `EncoderRows`/`EncoderEmbeds` end-to-end without
+    `torch.cat`, preserving `synchronize_tensors(source, wait=False)` and
+    bit-exact merges against eager `torch.cat`."""
+
+    @pytest.mark.parametrize(
+        ("name", "t", "h", "w", "merge", "max_budget", "want_chunks", "slice_window"),
+        [
+            # 128f 360p: 46,080 patches -> 11,520 tokens -> 3 chunks (3960, 3960, 3600)
+            ("128f_360p", 64, 24, 30, 2, 4096, [3960, 3960, 3600], slice(0, 7841)),
+            # 32f 720p: 46,080 patches -> 11,520 tokens -> 4 chunks (3600*3 + 720)
+            (
+                "32f_720p",
+                16,
+                40,
+                72,
+                2,
+                4096,
+                [3600, 3600, 3600, 720],
+                slice(3500, 11520),
+            ),
+            # 64f 360p: 32*22*40=28,160 patches -> 7,040 tokens -> 2 chunks (3960, 3080)
+            ("64f_360p", 32, 22, 40, 2, 4096, [3960, 3080], slice(1000, 7040)),
+        ],
+    )
+    def test_video_geometries_return_encoder_embeds_and_merge_bit_exact(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        name: str,
+        t: int,
+        h: int,
+        w: int,
+        merge: int,
+        max_budget: int,
+        want_chunks: list[int],
+        slice_window: slice,
+    ) -> None:
+        from vllm_torchtpu.layers.adapter.multimodal_utils import (
+            merge_multimodal_embeddings,
+            padded_embeddings,
+        )
+        from vllm_torchtpu.runner.mm_encoder_rows import (
+            EncoderEmbeds,
+            EncoderRows,
+            concat_embeds,
+        )
+
+        hidden = 8
+        budgets = [512, 1024, 2048, 4096]
+        total_patches = t * h * w
+        merge_sq = merge * merge
+        total_tokens = total_patches // merge_sq
+        max_patches = max_budget * total_patches // total_tokens
+
+        pixels = torch.arange(total_patches * 2, dtype=torch.float32).reshape(
+            total_patches, 2
+        )
+        kwargs = {
+            "pixel_values_videos": pixels,
+            "video_grid_thw": torch.tensor([[t, h, w]], dtype=torch.int64),
+        }
+
+        synced_args: list[tuple[object, bool]] = []
+        monkeypatch.setattr(
+            mvc,
+            "synchronize_tensors",
+            lambda arg, wait=True: synced_args.append((arg, wait)),
+        )
+
+        def encode_eager(**chunk: object) -> list[torch.Tensor]:
+            px = chunk["pixel_values_videos"]
+            assert isinstance(px, torch.Tensor)
+            n_tok = px.shape[0] // merge_sq
+            pooled = px.reshape(n_tok, merge_sq * 2)
+            return [pooled.to(torch.bfloat16)]
+
+        def encode_rows(**chunk: object) -> list[EncoderRows]:
+            raw = encode_eager(**chunk)[0]
+            n_tok = raw.shape[0]
+            budget = next(b for b in budgets if b >= n_tok)
+            buf = torch.zeros((budget, hidden), dtype=torch.bfloat16)
+            buf[:n_tok].copy_(raw)
+            return [EncoderRows(buf, np.arange(n_tok, dtype=np.int64))]
+
+        eager_out = mvc.embed_multimodal_chunked(encode_eager, kwargs, max_patches)[0]
+        synced_args.clear()
+        rows_out = mvc.embed_multimodal_chunked(encode_rows, kwargs, max_patches)
+
+        # vLLM sanity_check_mm_encoder_outputs contract:
+        assert isinstance(rows_out, list) and len(rows_out) == 1
+        video_embeds = rows_out[0]
+        assert isinstance(video_embeds, EncoderEmbeds), name
+        assert video_embeds.ndim == 2
+        assert video_embeds.shape == (total_tokens, hidden)
+        assert [len(p) for p in video_embeds.parts] == want_chunks
+        # Every inter-chunk sync receives the backing Tensor (never EncoderRows)
+        # with wait=False.
+        assert len(synced_args) == len(want_chunks)
+        assert all(
+            isinstance(arg, torch.Tensor) and wait is False for arg, wait in synced_args
+        )
+
+        # Slice across chunk boundary, concat with an unchunked image EncoderRows,
+        # gather at bucket=8192, and verify bit-exact merge vs eager torch.cat.
+        img_buf = torch.randn((512, hidden), dtype=torch.bfloat16)
+        img_rows = EncoderRows(img_buf, np.arange(64, dtype=np.int64))
+        sliced_video = video_embeds[slice_window]
+        step_embeds = concat_embeds([sliced_video, img_rows], torch.clone)
+        assert isinstance(step_embeds, EncoderEmbeds)
+
+        n_mm = len(step_embeds)
+        bucket = 8192
+        assert n_mm <= bucket
+        gathered = step_embeds.gather(bucket, max_rows=bucket, upload=torch.clone)
+        assert gathered.shape == (bucket, hidden)
+
+        text = torch.randn((bucket, hidden), dtype=torch.bfloat16)
+        mask = torch.zeros(bucket, dtype=torch.bool)
+        mask[10 : 10 + n_mm] = True
+        with padded_embeddings(n_mm):
+            got_merged = merge_multimodal_embeddings(text, [gathered], mask)
+
+        eager_step = torch.cat([eager_out[slice_window], img_buf[:64]], dim=0)
+        want_merged = merge_multimodal_embeddings(text, [eager_step], mask)
+        assert torch.equal(got_merged, want_merged), name
+
+    def test_mixed_encoder_rows_and_eager_chunk_falls_back_to_tensor(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from vllm_torchtpu.runner.mm_encoder_rows import EncoderRows
+
+        monkeypatch.setattr(mvc, "synchronize_tensors", lambda *a, **kw: None)
+        kwargs, _, _ = _make_video_kwargs(
+            4, 2, 2, feat=4
+        )  # 16 patches -> 2 chunks of 8
+        call_idx = 0
+
+        def mixed_encode(**chunk):
+            nonlocal call_idx
+            px = chunk["pixel_values_videos"]
+            call_idx += 1
+            if call_idx == 1:
+                buf = torch.zeros((16, 4), dtype=px.dtype)
+                buf[: px.shape[0]].copy_(px)
+                return [EncoderRows(buf, np.arange(px.shape[0], dtype=np.int64))]
+            return [px]
+
+        out = mvc.embed_multimodal_chunked(
+            mixed_encode, kwargs, max_patches=8, upload=torch.clone
+        )
+        assert isinstance(out[0], torch.Tensor)
+        assert torch.equal(out[0], kwargs["pixel_values_videos"])
+
+    def test_mm_encoder_manager_execute_group_routes_chunks_through_execute_rows(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """MMEncoderManager._execute_group dispatches chunked videos through
+        `_execute_rows` when `row_handles=True` and preserves HostRowSlices
+        on host batches."""
+        from vllm.v1.worker.encoder_cudagraph_defs import EncoderItemSpec
+
+        from vllm_torchtpu.runner import mm_encoder_manager as mm
+        from vllm_torchtpu.runner.mm_encoder_rows import EncoderEmbeds, EncoderRows
+
+        monkeypatch.setattr(mvc, "synchronize_tensors", lambda *a, **kw: None)
+        mgr = object.__new__(mm.MMEncoderManager)
+        mgr.vllm_config = SimpleNamespace(
+            model_config=SimpleNamespace(multimodal_config=None)
+        )
+        mgr.token_budgets = [4, 8]
+        mgr.row_handles = True
+        mgr.host_batches = True
+        mgr.device = torch.device("cpu")
+        mgr.keep_on_cpu = ("video_grid_thw",)
+        mgr.upload = torch.clone
+
+        def get_specs(kwargs):
+            grid = kwargs["video_grid_thw"]
+            rows = grid.tolist() if hasattr(grid, "tolist") else list(grid)
+            return [
+                EncoderItemSpec(
+                    input_size=int(t) * int(h) * int(w),
+                    output_tokens=int(t) * int(h) * int(w),
+                )
+                for t, h, w in rows
+            ]
+
+        mgr._get_item_specs = get_specs
+        seen_chunks: list[dict] = []
+
+        def fake_execute_rows(chunk):
+            seen_chunks.append(chunk)
+            px = chunk["pixel_values_videos"]
+            buf = torch.zeros((8, px.shape[1]), dtype=px.dtype)
+            buf[: px.shape[0]].copy_(px)
+            return [EncoderRows(buf, np.arange(px.shape[0], dtype=np.int64))]
+
+        mgr._execute_rows = fake_execute_rows
+
+        pixels = torch.arange(16 * 3, dtype=torch.float32).reshape(16, 3)
+        mm_kwargs = {
+            "pixel_values_videos": mm.HostRowSlices((pixels,)),
+            "video_grid_thw": torch.tensor([[4, 2, 2]], dtype=torch.int64),
+        }
+        specs = get_specs(mm_kwargs)
+        result = mgr._execute_group(mm_kwargs, specs)
+
+        assert len(seen_chunks) == 2
+        assert len(result) == 1
+        assert isinstance(result[0], EncoderEmbeds)
+        assert result[0].shape == (16, 3)
+        assert torch.equal(result[0].tensor(torch.clone), pixels)
+        # Single-part HostRowSlices.joined() returns zero-copy view of parts[0].
+        assert mm_kwargs["pixel_values_videos"].joined() is pixels
