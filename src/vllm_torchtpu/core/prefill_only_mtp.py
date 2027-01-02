@@ -132,10 +132,10 @@ def patch_prompt_end_cut() -> None:
             )
 
     # TODO(https://github.com/vllm-project/vllm/pull/72572):
-    # remove this wrapper, install_prompt_end_cut and the registry entry once
-    # the vLLM pin exposes SchedulerConfig.spec_decode_padding: the platform's
-    # config check then turns it off for prefill_only_mtp engines, whatever the
-    # scheduler class. Remove them as well once #3583 is in main, whose runner
-    # strip drops these padded rows whichever scheduler built the step.
+    # remove this wrapper, install_prompt_end_cut and the registry entry in a
+    # follow-up PR now that `runner/prefill_only_padding.py`
+    # (`strip_prefill_only_padding`) drops these padded rows on the runner side
+    # (or once the vLLM pin exposes SchedulerConfig.spec_decode_padding and the
+    # platform turns it off for prefill_only_mtp engines).
     Scheduler.__init__ = init
     Scheduler._tpu_prompt_end_cut_patch = True

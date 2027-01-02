@@ -24,7 +24,7 @@ ShapeSpecializationError (see its docstring): `on_load`,
 `profile_in_warmup`, `before_capture`,
 `after_warmup`, `try_forward`, `on_kv_cache_config`,
 `warmup_failure_is_fatal`, `sample_verify_chunk`, `verify_logits`,
-`skip_verify_precompile` and `precompile`. A factory may
+`skip_verify_precompile`, `precompile` and `get_model_all_reduce`. A factory may
 return a bare `ModelHooks` (the runner keeps its own inputs and cache; only
 the hooks apply) or a `ModelAdapter`, which subclasses it. `runner.model_hooks` is
 always set (`ModelHooks()` with no registration), so call sites do not branch.
@@ -56,6 +56,7 @@ from vllm_torchtpu.logger import init_logger
 if TYPE_CHECKING:
     import torch
 
+    from vllm_torchtpu.distributed.tpu_communicator import ModelAllReduce
     from vllm_torchtpu.kv_cache_materializer import LayerKVCache
 
 logger = init_logger(__name__)
@@ -219,6 +220,14 @@ class ModelHooks:
         """`capture_model`, after the stock spec-decode precompiles: warm the
         model's own programs. Runs inside `_precompile_timed` (under
         `torch.no_grad()`, as serving does)."""
+
+    def get_model_all_reduce(self, runner: Any) -> ModelAllReduce | None:
+        """`load_model`, once the model and its drafter are loaded: the TP
+        all-reduce to install (`tpu_communicator.install_model_all_reduce`),
+        or None (the default) for vLLM's all-reduce. Must give the same
+        answer on every rank: a rank that gets None skips the install's
+        agreement all-gather, which the other ranks then wait in."""
+        return None
 
 
 class ModelAdapter(ModelHooks, abc.ABC):
@@ -408,3 +417,13 @@ def model_hooks(runner: Any) -> ModelHooks:
     `__init__` (tests)."""
     hooks = getattr(runner, "__dict__", {}).get("model_hooks")
     return hooks if isinstance(hooks, ModelHooks) else NO_HOOKS
+
+
+def hooks_own_verify(hooks: ModelHooks) -> bool:
+    """Whether `hooks` override `verify_logits` or `sample_verify_chunk`, so
+    the model may compute or sample its spec-verify chunks itself."""
+    cls = type(hooks)
+    return (
+        cls.verify_logits is not ModelHooks.verify_logits
+        or cls.sample_verify_chunk is not ModelHooks.sample_verify_chunk
+    )

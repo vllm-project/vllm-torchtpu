@@ -27,8 +27,8 @@ MESH = pl.DeviceIdType.MESH
 # collectives that can run in one decode program; each needs its own. The fused
 # EP MoE kernels use 0 and 3 (kernels/fused_moe/v3/layout.py); all_reduce.py
 # lists the ids held elsewhere in the package.
-ALL_REDUCE_COLLECTIVE_ID = 6
-REDUCE_SCATTER_COLLECTIVE_ID = 7
+ALL_REDUCE_COLLECTIVE_ID = 10
+REDUCE_SCATTER_COLLECTIVE_ID = 12
 MOE_LOWTOK_FUSED_COLLECTIVE_ID = 9
 
 
