@@ -184,6 +184,13 @@ PATCHES = (
         "vllm_torchtpu.model_loader_patches:patch_runai_file_streamer_memory_limit",
         _ACTIVE,
     ),
+    # TODO(upstream): Remove once vLLM's ObjectStorageModel.pull_files is safe
+    # across concurrent processes on one host (currently downloads in place
+    # without a file lock or atomic rename).
+    Patch(
+        "vllm_torchtpu.model_loader_patches:patch_runai_object_storage_pull_lock",
+        ("plugin_load", *_ACTIVE),
+    ),
     Patch(
         "vllm_torchtpu.model_loader_patches:patch_default_model_loader_page_cache",
         _ACTIVE,
