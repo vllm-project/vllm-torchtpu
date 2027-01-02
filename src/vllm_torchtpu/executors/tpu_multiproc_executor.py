@@ -20,6 +20,7 @@ instead of all 14 shapes sharing a single window and timing out.
 
 from typing import Any
 
+from vllm.v1.executor.abstract import Executor
 from vllm.v1.executor.multiproc_executor import MultiprocExecutor
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 
@@ -31,7 +32,7 @@ from vllm_torchtpu.tracing.options import validate_phased_profile_overrides
 from vllm_torchtpu.worker import cpu_pinning
 
 
-class TpuProfilingExecutor(MultiprocExecutor):
+class TpuProfilingExecutor(Executor):
     """Validate profiling requests shared by the multiprocess and Ray executors."""
 
     def profile(
@@ -55,7 +56,7 @@ class TpuProfilingExecutor(MultiprocExecutor):
         )
 
 
-class TpuMultiprocExecutor(TpuProfilingExecutor):
+class TpuMultiprocExecutor(TpuProfilingExecutor, MultiprocExecutor):
     def _init_executor(self) -> None:
         # EngineCore does not run platform patch setup before spawning workers.
         from vllm_torchtpu import _patch_multiproc_worker_global_rank_env
