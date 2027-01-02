@@ -2612,11 +2612,19 @@ class TPURaidenConnectorWorker:
             )
         raw_tensors = tuple(runner.kv_cache_raw_tensors or ())
 
+        from vllm_torchtpu.dtype_utils import is_turboquant_kv_cache_dtype
+
+        expected_nope_tokens_per_row = (
+            2
+            if is_turboquant_kv_cache_dtype(self.vllm_config.cache_config.cache_dtype)
+            else 1
+        )
         manifest = rpm.build_glm_mla_pool_manifest(
             named_kv_caches=named_kv_caches,
             raw_tensors=raw_tensors,
             block_size_tokens=int(self.vllm_config.cache_config.block_size),
             per_layer_tags=_use_per_layer_pool_tags(),
+            expected_nope_tokens_per_row=expected_nope_tokens_per_row,
         )
         rpm.verify_storage_binding(
             manifest=manifest,

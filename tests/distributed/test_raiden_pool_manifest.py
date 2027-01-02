@@ -1158,6 +1158,31 @@ def test_glm_manifest_sparsecore_packed_rope_halves_rope_rows():
     )
 
 
+def test_glm_manifest_sparsecore_turboquant_halves_nope_rows():
+    manifest = rpm.build_glm_mla_pool_manifest(
+        named_kv_caches=_glm_sparsecore_caches(
+            nope_shape=(16, _GLM_BLOCK_SIZE // 2, 128)
+        ),
+        raw_tensors=(),
+        block_size_tokens=_GLM_BLOCK_SIZE,
+        expected_nope_tokens_per_row=2,
+    )
+    geo = manifest.geometry_by_tag()
+    assert geo["mla.nope"]["live_bytes_per_block"] == (_GLM_BLOCK_SIZE // 2) * 512
+    nope_pools = [p for p in manifest.pools if p.tag.startswith("mla.nope")]
+    assert nope_pools and all(
+        p.regions[0].num_units == _GLM_BLOCK_SIZE // 2 for p in nope_pools
+    )
+    for bad_rows in (_GLM_BLOCK_SIZE, _GLM_BLOCK_SIZE // 4):
+        with pytest.raises(rpm.ManifestError, match=f"nope rows {bad_rows}"):
+            rpm.build_glm_mla_pool_manifest(
+                named_kv_caches=_glm_sparsecore_caches(nope_shape=(16, bad_rows, 128)),
+                raw_tensors=(),
+                block_size_tokens=_GLM_BLOCK_SIZE,
+                expected_nope_tokens_per_row=2,
+            )
+
+
 @pytest.mark.parametrize(
     ("overrides", "message"),
     [
