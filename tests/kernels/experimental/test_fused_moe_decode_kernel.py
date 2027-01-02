@@ -406,8 +406,9 @@ def test_scatter_rows_is_own_slice_of_all_reduce(setup, m, ep, i_block):
     """scatter_rows=True (DP attention: all-to-all + local sum, no all-gather)
     returns on rank r exactly rows [r*m/N, (r+1)*m/N) of the all-reduce mode's
     output. The BF16 wire (m/N % 16 == 0) is bit-identical; the FP32 wire used
-    for small row counts differs only by the all-reduce's BF16 rounding.
-    i_block: the same in blocked mode."""
+    for small row counts differs only by the all-reduce's BF16 rounding, and so
+    does the chip-paired all-reduce (from _PAIRED_AR_MIN_TOKENS rows), which
+    rounds its pair sums. i_block: the same in blocked mode."""
     if i_block and m != 128:
         pytest.skip("one blocked case per mode")
     mesh, sh, rank, weights, shared_gate_weight = setup
@@ -455,7 +456,7 @@ def test_scatter_rows_is_own_slice_of_all_reduce(setup, m, ep, i_block):
     own = run(True)
     assert own.shape == (m, H)
     assert np.isfinite(own).all()
-    if (m // N) % 16 == 0:
+    if (m // N) % 16 == 0 and m < kernel_module._PAIRED_AR_MIN_TOKENS:
         np.testing.assert_array_equal(own, full)
     else:
         rel = np.linalg.norm(own - full, axis=1) / np.maximum(
@@ -709,6 +710,29 @@ def test_compact_rows_match_dense_bitwise(setup, monkeypatch, m, hot, mode):
         )
     )
     assert _max_rel(got[0], broken[0]) > 0.08
+
+
+@pytest.mark.parametrize("m", [128, 256])
+@pytest.mark.parametrize("ep", [False, True])
+def test_chip_paired_all_reduce_matches_two_hops(setup, monkeypatch, m, ep):
+    """From _PAIRED_AR_MIN_TOKENS rows on, the TP all-reduce sums chip pairs
+    first: every rank returns the same output, within one bf16 rounding of the
+    pair sums of the two hops' output (a bit-identical result would mean the
+    paired path never ran); it matches the decomposed layer, and a reference
+    missing one routed expert does not (must-fail control)."""
+    run, ids = _inputs(setup, m, ep=ep, padded=True, seed=900 + m)
+    fn = functools.partial(_fused, ep=ep)
+    paired = run(fn)
+    monkeypatch.setattr(kernel_module, "_PAIRED_AR_MIN_TOKENS", 1 << 30)
+    two_hops = run(fn)
+    assert all(np.array_equal(paired[0], paired[r]) for r in range(N)), "ranks disagree"
+    assert np.isfinite(paired).all()
+    assert not np.array_equal(paired, two_hops)
+    assert _max_rel(paired[0], two_hops[0]) < 1e-2
+    ref = run(functools.partial(_reference, ep=ep))
+    assert _max_rel(paired[0], ref[0]) < 0.08
+    broken = run(functools.partial(_reference, skip_expert=int(ids[0, 0]) % E, ep=ep))
+    assert _max_rel(paired[0], broken[0]) > 0.08
 
 
 def _routed_from_routes(rank, x, w1, w2, w1_scale, w2_scale, *rest, ids, i_block):

@@ -87,6 +87,12 @@ _Q_BLOCK = 512
 # dense epilogue stops hiding (one GLM-5.3-Flash rank: 334 -> 327 us).
 _COMPACT_MIN_TOKENS = 128
 _COMPACT_ROWS = 32
+# Padded tokens from which the TP all-reduce runs chip-paired (see _kernel's
+# chip_paired): GLM-5.3-Flash's EP8 call on a 2x2x1 slice (8-device chained
+# clock, the all-reduce alone) took 58.7 -> 44.9 us at 256 rows and 26.0 ->
+# 20.5 us at 128, where the two hops are bound by the bytes that cross
+# between chips.
+_PAIRED_AR_MIN_TOKENS = 128
 
 
 # The expert loop, plus the layer's shared expert (its TP slice, gated by
@@ -887,6 +893,7 @@ def _kernel(
     a2a_recv,
     ag_send,
     ag_recv,
+    pair_recv,
     *compact_scratch,
     m,
     h,
@@ -941,7 +948,8 @@ def _kernel(
         column block, repeated over lanes.
       acc_ref [m, h] f32: this rank's partial sum ([h / 128, m, 128] in
         compact mode, see compact below).
-      acc_bf16 [m, h] bf16: the same, as the all-reduce source.
+      acc_bf16 [n, m, c] bf16: the same, as the all-reduce source, index d
+        holding rank d's column chunk (with `rows` set, see below).
       recv [n, m, c] bf16: all-to-all receive slots, one per sending rank.
       red [m, c] bf16: this rank's reduced column chunk.
       With `rows` set, acc_bf16 and recv are [n, r_pad, h] (index d holds
@@ -974,6 +982,7 @@ def _kernel(
     lane-wide last dim lets a scalar token index address one row).
       a2a_send DMA [n], a2a_recv DMA: all-to-all.
       ag_send DMA [n], ag_recv DMA: all-gather.
+      pair_recv DMA [2]: the chip-paired all-reduce's second and fourth steps.
 
     swiglu_limit (static): None applies SiLU(gate) * up; a float L applies
     SiLU(min(gate, L)) * clip(up, -L, L) (clamped SwiGLU) in the shared and
@@ -1008,6 +1017,11 @@ def _kernel(
     loop read), x_ready makes shared_gate_ref valid.
     """
     nblk = 1 if ib is None else i // ib
+    if rows is None and (h // n_ranks) % 128:
+        raise ValueError(f"hidden size {h} must split into {n_ranks} chunks of lanes")
+    paired = (
+        rows is None and m >= _PAIRED_AR_MIN_TOKENS and n_ranks % 2 == 0 and n_ranks > 2
+    )
     if blocks and (ib is None or compact is not None):
         raise ValueError("block balance needs blocked, dense mode")
     if compact is not None:
@@ -1381,13 +1395,122 @@ def _kernel(
     # TP attention, all-reduce: all-to-all + local sum over column chunks (rank
     # d keeps columns [d * chunk, (d + 1) * chunk) of every token), then an
     # all-gather of the reduced chunks.
+    def partial_to_bf16():
+        """acc_bf16 [n, m, chunk]: each rank's column chunk one contiguous
+        leading index."""
+        lanes_per = chunk // 128
+        for d in range(n_ranks):
+            if compact is None:
+                acc_bf16[d] = acc_ref[:, d * chunk : (d + 1) * chunk].astype(
+                    acc_bf16.dtype
+                )
+            else:
+                for c in range(lanes_per):
+                    acc_bf16[d, :, c * 128 : (c + 1) * 128] = acc_ref[
+                        d * lanes_per + c
+                    ].astype(acc_bf16.dtype)
+
+    def columns(d):
+        return pl.ds(pl.multiple_of(d * chunk, chunk), chunk)
+
+    def remote(src, dst, send_sem, recv_sem, device):
+        return pltpu.make_async_remote_copy(
+            src,
+            dst,
+            send_sem,
+            recv_sem,
+            device_id=(device,),
+            device_id_type=pl.DeviceIdType.MESH,
+        )
+
+    def chip_paired():
+        """The all-reduce for steps whose partial is large enough to be bound
+        by the bytes that cross between chips (_PAIRED_AR_MIN_TOKENS). Ranks
+        2 c and 2 c + 1 (the two cores of a chip, the EP mesh holding devices
+        in ascending id order) first sum their partials of the chunks their
+        parity reduces (chunk d is reduced on rank d, as in the two hops);
+        the four same-parity ranks then reduce-scatter those pair sums and
+        all-gather the results, and each rank hands its parity's chunks to
+        its partner. Each core sends 3 chunks each way across chips instead
+        of 6 (its partner's share crosses the die, not the ICI links). The
+        pair sums round to bf16 before they travel: one rounding more than
+        the two hops."""
+        q = me % 2
+        partner = me + 1 - 2 * q
+        chip = me // 2
+        mine = [2 * k + q for k in range(n_ranks // 2)]  # chunks this parity reduces
+        theirs = [2 * k + 1 - q for k in range(n_ranks // 2)]
+        pl.semaphore_wait(barrier, n_ranks)
+        # 1. This rank's partial of the partner's chunks -> partner's recv[d].
+        to_partner = [
+            remote(acc_bf16.at[d], recv.at[d], a2a_send.at[partner], a2a_recv, partner)
+            for d in theirs
+        ]
+        for copy in to_partner:
+            copy.start()
+        for d in mine:
+            pltpu.make_async_copy(recv.at[d], recv.at[d], a2a_recv).wait()
+        for d in mine:
+            acc_bf16[d] = (
+                acc_bf16[d].astype(jnp.float32) + recv[d].astype(jnp.float32)
+            ).astype(acc_bf16.dtype)
+        # 2. The pair sum of chunk d -> rank d, into the recv slot of this
+        # chip's other-parity index (step 1 fills only the reducer's own
+        # parity's slots).
+        to_reducer = [
+            remote(
+                acc_bf16.at[d],
+                recv.at[2 * chip + 1 - q],
+                a2a_send.at[d],
+                pair_recv.at[0],
+                d,
+            )
+            for d in mine
+        ]
+        for d, copy in zip(mine, to_reducer):
+            pl.when(d != me)(copy.start)
+        for _ in range(n_ranks // 2 - 1):
+            pltpu.make_async_copy(recv.at[0], recv.at[0], pair_recv.at[0]).wait()
+        total = None
+        for k, slot in enumerate(theirs):  # chip order
+            pair = jnp.where(k == chip, acc_bf16[me], recv[slot]).astype(jnp.float32)
+            total = pair if total is None else total + pair
+        red[...] = total.astype(red.dtype)
+        # 3. All-gather the reduced chunks among the same-parity ranks.
+        gather = [
+            remote(red, out_ref.at[:, columns(me)], ag_send.at[d], ag_recv, d)
+            for d in mine
+        ]
+        for copy in gather:
+            copy.start()
+        for _ in mine:
+            pltpu.make_async_copy(red, red, ag_recv).wait()
+        # 4. This parity's chunks -> the partner's out_ref.
+        handoff = [
+            remote(
+                out_ref.at[:, columns(d)],
+                out_ref.at[:, columns(d)],
+                ag_send.at[partner],
+                pair_recv.at[1],
+                partner,
+            )
+            for d in mine
+        ]
+        for copy in handoff:
+            copy.start()
+        for _ in mine:
+            pltpu.make_async_copy(red, red, pair_recv.at[1]).wait()
+        for copy in to_partner + gather + handoff:
+            copy.wait_send()
+        for d, copy in zip(mine, to_reducer):
+            pl.when(d != me)(copy.wait_send)
+
     def two_hop():
-        if compact is None:
-            acc_bf16[...] = acc_ref[...].astype(acc_bf16.dtype)
-        else:
-            for c in range(h // 128):
-                acc_bf16[:, c * 128 : (c + 1) * 128] = acc_ref[c].astype(acc_bf16.dtype)
-        all_to_all_sum(lambda d: acc_bf16.at[:, pl.ds(d * chunk, chunk)], red)
+        partial_to_bf16()
+        if paired:
+            chip_paired()
+            return
+        all_to_all_sum(lambda d: acc_bf16.at[d], red)
         col = pl.multiple_of(me * chunk, chunk)
         gather = [
             pltpu.make_async_remote_copy(
@@ -1948,7 +2071,8 @@ def _launch(
     entries = slots_total + (slots_total + 1) * (i // ib) if blocks else slots_total
     if rows is None:
         out_rows, wire = m, hidden_dtype
-        acc_bf16_shape, recv_shape, red_shape = (m, h), (n_ranks, m, chunk), (m, chunk)
+        acc_bf16_shape = recv_shape = (n_ranks, m, chunk)
+        red_shape = (m, chunk)
     else:
         # BF16 packs 16 rows per tile; smaller send slices go over the wire in
         # FP32.
@@ -2018,6 +2142,7 @@ def _launch(
         pltpu.SemaphoreType.DMA(()),
         pltpu.SemaphoreType.DMA((n_ranks,)),
         pltpu.SemaphoreType.DMA(()),
+        pltpu.SemaphoreType.DMA((2,)),
         *compact_scratch,
         *replica_scratch,
         *extra_scratch,
