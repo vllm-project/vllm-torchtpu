@@ -26,6 +26,7 @@ if TYPE_CHECKING:  # eager imports for type checkers and IDEs
         layout_facts,
         policy,
         stats,
+        step_meta,
     )
     from .constants import (
         DEFAULT_BUCKETS,
@@ -78,13 +79,15 @@ if TYPE_CHECKING:  # eager imports for type checkers and IDEs
         check_query_start_loc_uniform,
         inspect_batch_shape,
     )
+    from .step_meta import (
+        JaxStepMetaOps,
+        StepMeta,
+        StepMetaOps,
+        pack_step_meta,
+    )
 
 # Public names resolve on first access (PEP 562): importing a submodule
-# (e.g. `runtime.contract`) doesn't import jax through this package. The
-# framework-free part is `constants`, `contract`, and `policy` (stdlib) and
-# `stats` (numpy); `eligibility` imports jax through the chip table and
-# `layout_facts` imports jax (dtype names) and the pool layout, so both load on
-# first access, and the rest is policy- / kernel-bound.
+# (e.g. `runtime.contract`) doesn't import jax through this package.
 _SUBMODULES = frozenset(
     {
         "constants",
@@ -93,6 +96,7 @@ _SUBMODULES = frozenset(
         "layout_facts",
         "policy",
         "stats",
+        "step_meta",
     }
 )
 _LAZY: dict[str, str] = {
@@ -135,6 +139,10 @@ _LAZY: dict[str, str] = {
     "parse_mk_buckets": ".policy",
     "parse_mk_verify_buckets": ".policy",
     "select_bucket": ".policy",
+    "JaxStepMetaOps": ".step_meta",
+    "StepMeta": ".step_meta",
+    "StepMetaOps": ".step_meta",
+    "pack_step_meta": ".step_meta",
 }
 
 __all__ = [
@@ -147,6 +155,7 @@ __all__ = [
     "Decline",
     "EligibilityResult",
     "FALSE_STRS",
+    "JaxStepMetaOps",
     "LayoutDecline",
     "MAX_BUCKET_ROWS",
     "MIN_VERIFY_TOKENS",
@@ -161,6 +170,8 @@ __all__ = [
     "RunnerShape",
     "STARTUP_FLAG_RULES",
     "StepDecision",
+    "StepMeta",
+    "StepMetaOps",
     "StepMixTracker",
     "TpuMonoSpec",
     "UNSUPPORTED_TPU_CHIP",
@@ -178,11 +189,13 @@ __all__ = [
     "facts_from_pool_layout",
     "inspect_batch_shape",
     "layout_facts",
+    "pack_step_meta",
     "parse_mk_buckets",
     "parse_mk_verify_buckets",
     "policy",
     "select_bucket",
     "stats",
+    "step_meta",
 ]
 
 

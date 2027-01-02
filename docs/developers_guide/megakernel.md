@@ -113,6 +113,51 @@ At bind:
 | `bucket_set_mismatch` | The ranks compiled different bucket sets. |
 | `peer_declined:<code>` | Another TP rank declined with `<code>`. |
 
+## Step metadata
+
+`megakernel.core.runtime.pack_step_meta` packs a runner step's inputs into the
+fixed-shape `int32` arrays a compiled bucket `(T = tokens_per_seq, B = bucket_t)`
+expects, with `nseq_bkt = B // T` sequences (`B > 0`, `T > 0`, `B % T == 0`).
+It runs over either `JaxStepMetaOps` (JAX/NumPy) or `TorchStepMetaOps` (PyTorch,
+Dynamo `fullgraph=True` safe).
+
+### Inputs
+
+| Argument | Shape | Meaning |
+| --- | --- | --- |
+| `input_ids` | `(N_tok,)` | Token IDs for the step, sliced or zero-padded to `(B,)`. |
+| `positions` | `(N_tok,)` or `(3, N_tok)` | Token positions; 2-D M-RoPE inputs use row `0`. |
+| `block_tables` | `(num_reqs, blocks_per_req)` | 2-D KV page table; callers with flat runner buffers reshape using their request count first. Sliced or zero-padded to `(nseq_bkt, max_pages_per_seq)`. |
+| `recurrent_groups` | `G` triples `(s_raw, c_raw, r_raw)` | Per recurrent pool group (`G = 0` for attention-only models): `s_raw` is `(num_reqs,)` or `(num_reqs, k)` (column `0` holds each sequence's base state slot); `c_raw` is an optional 2-D `(num_reqs, K)` checkpoint-slot window (or 1-D / `None` at `T = 1`); `r_raw` is an optional 1-D per-slot read-offset table indexed by `s_raw` (`None` disables read offsets for that group). |
+
+### Packing rules and output shapes (`StepMeta`)
+
+- **Decode (`T = 1`):** each recurrent group produces 2 columns
+  `[read_slot, write_slot]`. `write_slot` is the base state slot `s_b`. When
+  `r_raw is not None` and `c_raw` is 2-D with `K > 1`, `read_slot` is gathered
+  from `c_raw[seq, clip(roff_g, 0, K - 1)]`; otherwise `read_slot` equals `s_b`.
+  Non-negative read offsets are zeroed in `roff_b` once absorbed into
+  `read_slot`, leaving only negative cold-start / reset markers.
+- **Verify (`T > 1`):** `c_raw` must be 2-D with `K >= T` columns; each group
+  slices or zero-pads the `T` per-token write slots into `(nseq_bkt, T)` and
+  keeps `roff_b`.
+- **Inactive and padded rows:** rows with `s_b <= 0` or `ckpt_g[:, 0] <= 0` are
+  masked to `0` in `ckpt_b` and `roff_b`. When `G > 0`, `ids_b` and `pos_b` are
+  also zeroed for any sequence whose group-0 `ckpt_b[0, :, 0] <= 0`.
+
+| Field | Shape |
+| --- | --- |
+| `ids_b` | `(B,)` |
+| `pos_b` | `(B,)` |
+| `pt_b` | `(nseq_bkt, max_pages_per_seq)` |
+| `ckpt_b` | `(G, nseq_bkt, 2 if T == 1 else T)` |
+| `roff_b` | `(G, nseq_bkt)` |
+
+To validate page/slot bounds, KV-vs-checkpoint disjointness, and `T > 1`
+distinct positive write slots on the packed arrays (eagerly or under `jax.jit`
+with `force_under_jit=True`), pass them to
+`megakernel.core.pool.check_step_pool_metadata`.
+
 ## Tests
 
 - CPU: `tests/megakernel/adapter/` runs the config parsing, the startup
