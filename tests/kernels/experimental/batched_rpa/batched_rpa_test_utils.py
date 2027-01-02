@@ -27,6 +27,11 @@ from vllm_torchtpu.kernels.experimental.batched_rpa import configs, wrapper
 
 _TPU_7X_INFO = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
 
+# (q_len, kv_len) of a MIXED call with q blocks of 512 rows (q-tail rungs 128,
+# 256 and 512) over 256-token KV blocks, two lanes per step: a 512-row q block
+# of 7 KV blocks, a 50-row one of 3, then a 400-row one of 2.
+TWO_LANE_RUNG_SEQ_LENS = ((512, 1792), (50, 700), (400, 512))
+
 
 def make_dummy_inputs(
     k_dtype=jnp.bfloat16,

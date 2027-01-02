@@ -167,8 +167,8 @@ def _run_case(scope, kv_dtype, prefill_bq_sz, fill_value, mask_invalid_v):
     ],
 )
 @pytest.mark.parametrize("kv_dtype", [jnp.float8_e4m3fn, jnp.bfloat16])
-# 128 keeps the MIXED kernel on the in-register decode stitch; 256 takes the
-# full-roll prefill stitch.
+# Both take the full-roll prefill stitch, as every MIXED block does: 128 fits
+# in one lane register, 256 does not.
 @pytest.mark.parametrize("prefill_bq_sz", [128, 256])
 @pytest.mark.parametrize("mask_invalid_v", [False, True])
 def test_unattended_kv_tail_does_not_leak(

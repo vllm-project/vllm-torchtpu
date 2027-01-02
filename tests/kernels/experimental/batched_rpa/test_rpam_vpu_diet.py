@@ -228,10 +228,10 @@ _TOL = dict(atol=1.5e-2, rtol=2e-2)
 
 
 def test_bq1024_matches_bq128_bkv128():
-    # bq_sz capped at num_lanes takes the O(1) per-vreg stitch. That stitch
-    # covers at most two lane columns of new tokens, so bkv_sz must be capped
-    # too for a MIXED block to be correct: bq_sz=128 with bkv_sz > 128 can
-    # misplace new KV that does not start on a lane boundary.
+    # A MIXED block takes the full-roll prefill stitch whatever its bq_sz
+    # (only DECODE blocks take the per-vreg stitch), so small prefill blocks
+    # (bq_sz=128, bkv_sz=128) must give the output and the cache writeback of
+    # the wrapper's default blocks.
     inputs, logical, page_table = _setup(jnp.float8_e4m3fn, _SHORT)
     total = int(inputs["cu_q_lens"][-1])
     blocks = configs.BlockSizes(bq_sz=128, bq_c_sz=64, bkv_sz=128, batch_size=2)

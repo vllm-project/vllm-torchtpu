@@ -82,7 +82,10 @@ def _expected_mask(cfgs, bq_start, rows, causal, sliding_window=None):
         q_pos = q_base + bq_start + np.arange(rows)[:, None] // heads
         k_pos = k_id + np.arange(BKV_SZ)[None, :]
         # Both masks stop keys at the sequence's KV end; the causal one also
-        # stops them at each query's position.
+        # stops them at each query's position, and a window bounds both. On
+        # these FULL-scope DECODE configs the causal mask without a window is
+        # the causal test alone (generate_mask's causal_only), also on rows
+        # past the sequence's last query.
         m = k_pos < total
         if causal:
             m = m & (q_pos >= k_pos)
@@ -90,6 +93,8 @@ def _expected_mask(cfgs, bq_start, rows, causal, sliding_window=None):
             m = m & (q_pos - k_pos < sliding_window)
             if not causal:
                 m = m & (k_pos - q_pos < sliding_window)
+        elif causal:
+            m = q_pos >= k_pos
         out.append(np.broadcast_to(m, (NUM_KV_HEADS, rows, BKV_SZ)))
     return out
 

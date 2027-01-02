@@ -177,20 +177,34 @@ class Fp8Operand(enum.StrEnum):
 
     - OFF: the matmul runs on dequantized K / V, as without native fp8.
     - ROW: one dynamic scale per row of the operand.
+    - STATIC: a fixed scale: q is cast as is (after q_norm and RoPE it sits
+      well inside the e4m3 range), the softmax weights are cast times
+      `flash_attention.P_SCALE`, which the division by l removes.
+
+    An e5m2 KV cache takes only the DECODE kernel's ROW operands.
     """
 
     OFF = enum.auto()
     ROW = enum.auto()
+    STATIC = enum.auto()
+
+
+_FP8_OPERAND_SUFFIX = {
+    Fp8Operand.ROW: "",
+    Fp8Operand.STATIC: "s",
+}
 
 
 @dataclasses.dataclass(frozen=True)
 class NativeFp8:
-    """Which DECODE matmuls run natively in the fp8 KV dtype.
+    """Which matmuls of a kernel run natively in the fp8 KV dtype.
 
-    `qk` quantizes q per (token, head) row; `pv` quantizes the softmax weights
-    per row. Every operand OFF (the default) is the dequantizing kernel. Each
-    operand is converted to an `Fp8Operand`, so a string names its member
-    ("off", "row") and anything else raises.
+    `qk` casts q and `pv` the softmax weights to the KV dtype, each as its
+    `Fp8Operand` says: with one scale per row (q per (token, head) row, the
+    weights per row) for ROW, or with a fixed scale for STATIC. Every operand
+    OFF (the default) is the dequantizing kernel. Each operand is converted
+    to an `Fp8Operand`, so a string names its member ("off", "row",
+    "static") and anything else raises.
     """
 
     qk: Fp8Operand = Fp8Operand.OFF
@@ -205,8 +219,19 @@ class NativeFp8:
     def any(self) -> bool:
         return self.qk is not Fp8Operand.OFF or self.pv is not Fp8Operand.OFF
 
+    def __str__(self) -> str:
+        """Short form for logs: "qk" / "pv", with "s" for STATIC (e.g. "pvs",
+        "qkpv"), "off" when no operand is on."""
+        parts = [
+            name + _FP8_OPERAND_SUFFIX[op]
+            for name, op in (("qk", self.qk), ("pv", self.pv))
+            if op is not Fp8Operand.OFF
+        ]
+        return "".join(parts) or "off"
+
 
 NATIVE_FP8_OFF = NativeFp8()
+
 
 # Inputs need three slots. The fetch for a tile is issued throughout the
 # preceding tile rather than all at once at its start, so it cannot be waited
@@ -248,7 +273,14 @@ class ServingConfigs:
     return_lse: bool = False
     skip_kv_update: bool = False
     mask_invalid_v: bool | None = None
+    # Native fp8 matmuls of the DECODE kernel, and of the PREFILL and MIXED
+    # kernels.
     native_fp8: NativeFp8 = NATIVE_FP8_OFF
+    native_fp8_prefill: NativeFp8 = NATIVE_FP8_OFF
+    # Run the DECODE softmax in base 2, log2(e) in the score scale; where that
+    # scale folds into q it is rounded to q's dtype. Never with return_lse or
+    # soft_cap (`flash_attention.decode_exp2`).
+    decode_exp2: bool = False
 
     def __post_init__(self):
         if self.mask_invalid_v is None:
@@ -257,33 +289,47 @@ class ServingConfigs:
                 "mask_invalid_v",
                 self.kv_layout == KVLayout.SEQ_ALONG_LANE,
             )
-        if self.native_fp8.any() and jnp.dtype(self.dtype_kv) not in (
+        for name in ("native_fp8", "native_fp8_prefill"):
+            self._check_native_fp8(name, getattr(self, name))
+
+    def _check_native_fp8(self, name: str, modes: NativeFp8) -> None:
+        if not modes.any():
+            return
+        if jnp.dtype(self.dtype_kv) not in (
             jnp.dtype(jnp.float8_e4m3fn),
             jnp.dtype(jnp.float8_e5m2),
         ):
             raise ValueError(
-                f"native_fp8={self.native_fp8} runs matmuls in the fp8 KV dtype, "
-                f"but the KV cache is {jnp.dtype(self.dtype_kv)}; use an fp8 KV "
-                "cache or leave native_fp8 off."
+                f"{name}={modes} runs matmuls in the fp8 KV dtype, but the KV "
+                f"cache is {jnp.dtype(self.dtype_kv)}; use an fp8 KV cache or "
+                f"leave {name} off."
             )
-        if self.native_fp8.qk is not Fp8Operand.OFF and self.scale_q is not None:
+        if jnp.dtype(self.dtype_kv) == jnp.dtype(jnp.float8_e5m2) and (
+            name == "native_fp8_prefill" or Fp8Operand.STATIC in (modes.qk, modes.pv)
+        ):
             raise ValueError(
-                "native_fp8.qk with a static q scale: the q-scale path already "
+                f"{name}={modes} with an fp8_e5m2 KV cache: only the DECODE "
+                "kernel's ROW operands are tested on e5m2; use an fp8_e4m3 KV "
+                "cache."
+            )
+        if modes.qk is not Fp8Operand.OFF and self.scale_q is not None:
+            raise ValueError(
+                f"{name}.qk with a static q scale: the q-scale path already "
                 "casts q to the KV dtype; pass one or the other."
             )
         # No TPU test runs a native matmul on the HEAD_ALONG_SUBLANE layout's
-        # dots or with per-token KV scales.
-        if self.native_fp8.any() and self.kv_layout != KVLayout.SEQ_ALONG_LANE:
+        # dots or with per-token KV scales (whose V scales would also multiply
+        # a STATIC PV's weights before the cast).
+        if self.kv_layout != KVLayout.SEQ_ALONG_LANE:
             raise NotImplementedError(
-                f"native_fp8={self.native_fp8} with a {self.kv_layout.name} KV "
-                "cache: native fp8 is tested on TPU with a SEQ_ALONG_LANE cache "
-                "only; use that layout or leave native_fp8 off."
+                f"{name}={modes} with a {self.kv_layout.name} KV cache: native "
+                "fp8 is tested on TPU with a SEQ_ALONG_LANE cache only; use that "
+                f"layout or leave {name} off."
             )
-        if self.native_fp8.any() and self.per_token_scale:
+        if self.per_token_scale:
             raise NotImplementedError(
-                f"native_fp8={self.native_fp8} with per-token KV scales: native "
-                "fp8 is tested on TPU with static scales only; leave native_fp8 "
-                "off."
+                f"{name}={modes} with per-token KV scales: native fp8 is tested "
+                f"on TPU with static scales only; leave {name} off."
             )
 
     @property
