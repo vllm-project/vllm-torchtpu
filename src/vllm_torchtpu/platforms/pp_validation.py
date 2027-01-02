@@ -118,6 +118,11 @@ def _refuse_what_slices_do_not_run(vllm_config: Any) -> None:
             "backend only. Unset TPU_MULTIHOST_BACKEND and launch every host "
             "with --nnodes and --node-rank."
         )
+    if parallel_config.distributed_executor_backend == "external_launcher":
+        raise NotImplementedError(
+            "A pipeline over several TPU slices (pp_slices) does not support "
+            "distributed_executor_backend='external_launcher'."
+        )
     if (
         vllm_config.kv_transfer_config is not None
         or vllm_config.cache_config.kv_offloading_size is not None
@@ -161,6 +166,11 @@ def validate_pipeline_parallel_config(vllm_config: Any) -> None:
     resolve_pipeline_slices(vllm_config)
     if parallel_config.pipeline_parallel_size <= 1:
         return
+    if parallel_config.distributed_executor_backend == "external_launcher":
+        raise NotImplementedError(
+            "Pipeline parallelism on TPU does not support "
+            "distributed_executor_backend='external_launcher'."
+        )
     for name, remedy in _REMOVED_PIPELINE_ENVS.items():
         if name in os.environ:
             raise ValueError(f"{name} has been removed; {remedy}")

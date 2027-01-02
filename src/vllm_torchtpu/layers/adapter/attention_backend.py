@@ -79,7 +79,8 @@ def check_attention_backend_config(vllm_config: "VllmConfig") -> None:
     parallel_config = vllm_config.parallel_config
     starts_processes = (
         vllm_envs.VLLM_ENABLE_V1_MULTIPROCESSING
-        or parallel_config.distributed_executor_backend != "uni"
+        or parallel_config.distributed_executor_backend
+        not in ("uni", "external_launcher")
     )
     reasons = []
     if envs.TPU_MULTIHOST_BACKEND == "ray":

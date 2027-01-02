@@ -136,6 +136,12 @@ def validate(vllm_config) -> None:
             "TPU_MULTIHOST_BACKEND=ray: multi-port DP on TPU runs each DP rank "
             "as its own multiprocess server on one host."
         )
+    if parallel_config.distributed_executor_backend == "external_launcher":
+        raise NotImplementedError(
+            f"additional_config[{SECTION!r}] does not support "
+            "distributed_executor_backend='external_launcher': the external "
+            "launcher owns the worker cohort and slice bootstrap."
+        )
 
 
 def prepare_multiport_dp_env(vllm_config) -> bool:
