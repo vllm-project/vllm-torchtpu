@@ -35,7 +35,10 @@ from vllm_torchtpu.weight_sync.weight_conversion import (
 )
 
 __all__ = [
+    "EXPERT_ORDER_ATTR",
+    "PlacedParamSpec",
     "ShardingCoords",
+    "collect_placed_param_specs",
     "extract_sharding_map",
     "install_converted_weights",
     "resolve_sharding_coords",
@@ -43,6 +46,110 @@ __all__ = [
     "stage_converted_weights",
     "validate_stripes",
 ]
+
+# Mirrored from layers/adapter/expert_placement.py and linear_common.py to keep
+# weight_sync free of top-level JAX / torch_tpu imports.
+EXPERT_ORDER_ATTR = "_tpu_expert_order"
+_WEIGHT_FLIPPED_ATTR = "_tpu_weight_flipped"
+
+
+@dataclass(frozen=True)
+class PlacedParamSpec:
+    """Expert-placement metadata for a parameter on a placed MoE layer.
+
+    Attributes:
+        kind: ``"router"`` for replicated router tensors (``gate.weight``,
+            ``gate.bias``, ``e_score_correction_bias``) or ``"expert"`` for
+            parameters owned by a placed ``RoutedExperts`` module.
+        order: Physical slot order (entry ``s`` is the logical checkpoint
+            expert id that sits in physical slot ``s``).
+        expert_dim: Axis indexed by expert id (0 for standard tensors, 1 for
+            PWAL-flipped ``gate.weight``).
+    """
+
+    kind: str
+    order: tuple[int, ...]
+    expert_dim: int = 0
+
+
+def collect_placed_param_specs(
+    model: torch.nn.Module,
+) -> dict[str, PlacedParamSpec]:
+    """Discover parameters belonging to MoE layers placed by ``TPU_EXPERT_PLACEMENT``.
+
+    Returns ``{param_name: PlacedParamSpec}`` for every router tensor
+    (``gate.weight``, ``gate.bias``, ``e_score_correction_bias``) and every
+    direct parameter of a placed ``RoutedExperts`` module (``w13_weight``,
+    ``w2_weight``, and any quantized expert scale parameters).
+    """
+    names_by_param_id: dict[int, list[str]] = {}
+    for pname, param in model.named_parameters(remove_duplicate=False):
+        names_by_param_id.setdefault(id(param), []).append(pname)
+
+    specs: dict[str, PlacedParamSpec] = {}
+    seen_routed_ids: set[int] = set()
+
+    def _register_routed(routed: torch.nn.Module, gate: torch.nn.Module | None) -> None:
+        raw_order = getattr(routed, EXPERT_ORDER_ATTR, None)
+        if raw_order is None or id(routed) in seen_routed_ids:
+            return
+        seen_routed_ids.add(id(routed))
+        order = tuple(int(e) for e in raw_order)
+        num_experts = len(order)
+
+        router_ids: set[int] = set()
+        if gate is not None:
+            gate_w = getattr(gate, "weight", None)
+            if isinstance(gate_w, torch.nn.Parameter):
+                dim = 1 if bool(getattr(gate, _WEIGHT_FLIPPED_ATTR, False)) else 0
+                if gate_w.ndim <= dim or gate_w.shape[dim] != num_experts:
+                    raise ValueError(
+                        f"Placed router gate.weight shape {tuple(gate_w.shape)} "
+                        f"does not match {num_experts} experts on axis {dim}."
+                    )
+                router_ids.add(id(gate_w))
+                for pname in names_by_param_id.get(id(gate_w), ()):
+                    specs[pname] = PlacedParamSpec("router", order, dim)
+            gate_b = getattr(gate, "bias", None)
+            if isinstance(gate_b, torch.nn.Parameter):
+                if gate_b.ndim < 1 or gate_b.shape[0] != num_experts:
+                    raise ValueError(
+                        f"Placed router gate.bias shape {tuple(gate_b.shape)} "
+                        f"does not match {num_experts} experts."
+                    )
+                router_ids.add(id(gate_b))
+                for pname in names_by_param_id.get(id(gate_b), ()):
+                    specs[pname] = PlacedParamSpec("router", order, 0)
+
+        e_bias = getattr(routed, "e_score_correction_bias", None)
+        if isinstance(e_bias, torch.nn.Parameter) and id(e_bias) not in router_ids:
+            if e_bias.ndim < 1 or e_bias.shape[0] != num_experts:
+                raise ValueError(
+                    "Placed router e_score_correction_bias shape "
+                    f"{tuple(e_bias.shape)} does not match {num_experts} experts."
+                )
+            router_ids.add(id(e_bias))
+            for pname in names_by_param_id.get(id(e_bias), ()):
+                specs[pname] = PlacedParamSpec("router", order, 0)
+
+        for _, param in routed.named_parameters(recurse=False):
+            if id(param) in router_ids:
+                continue
+            for pname in names_by_param_id.get(id(param), ()):
+                specs[pname] = PlacedParamSpec("expert", order, 0)
+
+    # First pass: MoE runners holding both `routed_experts` and `gate`.
+    for module in model.modules():
+        routed = getattr(module, "routed_experts", None)
+        if isinstance(routed, torch.nn.Module):
+            _register_routed(routed, getattr(module, "gate", None))
+
+    # Second pass: standalone placed RoutedExperts modules (e.g. unit tests).
+    for module in model.modules():
+        if getattr(module, EXPERT_ORDER_ATTR, None) is not None:
+            _register_routed(module, None)
+
+    return specs
 
 
 @dataclass(frozen=True)
@@ -249,14 +356,50 @@ def stage_converted_weights(
             + ", ".join(details)
         )
 
+    placed_specs = collect_placed_param_specs(model)
+    axis_map = coords.as_axis_map() if isinstance(coords, ShardingCoords) else coords
+
     def _slice_and_validate(key: str, param: torch.nn.Parameter) -> torch.Tensor:
         if key not in sharding_by_key:
             raise ValueError(
                 f"Parameter {key!r} is missing a rule/sharding entry in manifest"
             )
         tensor = converted_weights[key]
-        shard = slice_tensor_for_shard(key, tensor, sharding_by_key[key], coords)
-        _validate_shard_matches_param(key, param, shard, tensor, sharding_by_key[key])
+        sharding = sharding_by_key[key]
+        placed = placed_specs.get(key)
+        if placed is None:
+            shard = slice_tensor_for_shard(key, tensor, sharding, coords)
+        elif placed.kind == "router":
+            shard = slice_tensor_for_shard(key, tensor, sharding, coords)
+            idx = torch.tensor(placed.order, dtype=torch.long, device=shard.device)
+            shard = shard.index_select(placed.expert_dim, idx)
+        else:
+            eff_sharding = [None] * tensor.ndim if sharding is None else list(sharding)
+            if eff_sharding and eff_sharding[0] == "ep":
+                ep_rank, ep_size = axis_map["ep"]
+                if ep_size < 1 or not (0 <= ep_rank < ep_size):
+                    raise ValueError(
+                        f"Invalid ep sharding coordinates for parameter {key!r}: "
+                        f"rank={ep_rank}, world_size={ep_size}"
+                    )
+                if tensor.shape[0] % ep_size != 0:
+                    raise ValueError(
+                        f"Parameter {key!r} dim 0 size {tensor.shape[0]} is not "
+                        f"divisible by ep world_size={ep_size}"
+                    )
+                local_e = tensor.shape[0] // ep_size
+                held = placed.order[ep_rank * local_e : (ep_rank + 1) * local_e]
+                idx = torch.tensor(held, dtype=torch.long, device=tensor.device)
+                eff_sharding[0] = None
+                shard = slice_tensor_for_shard(
+                    key, tensor.index_select(0, idx), eff_sharding, coords
+                )
+            else:
+                idx = torch.tensor(placed.order, dtype=torch.long, device=tensor.device)
+                shard = slice_tensor_for_shard(
+                    key, tensor.index_select(0, idx), sharding, coords
+                )
+        _validate_shard_matches_param(key, param, shard, tensor, sharding)
         return shard
 
     staged: list[tuple[torch.nn.Parameter, torch.Tensor]] = []

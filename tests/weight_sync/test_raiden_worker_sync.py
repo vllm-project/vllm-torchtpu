@@ -1334,3 +1334,384 @@ def test_raiden_collect_variables_and_mesh_shapes_with_dcp() -> None:
         model, coords=coords, parallel_config=pc_dcp4
     )
     assert shapes_dcp4 == shapes_dcp1
+
+
+# ---------------------------------------------------------------------------
+# TPU_EXPERT_PLACEMENT (static EPLB) Raiden weight sync & installer tests
+# ---------------------------------------------------------------------------
+
+
+class _SimulatedEpAllToAll:
+    """In-process exact multi-rank uneven ``all_to_all_single`` for CPU tests."""
+
+    def __init__(self, world_size: int) -> None:
+        import threading
+
+        self.world_size = world_size
+        self._barrier = threading.Barrier(world_size)
+        self._sends: list[tuple[torch.Tensor, list[int]] | None] = [None] * world_size
+
+    def make_rank_fn(self, rank: int):
+        def _all_to_all(
+            recv_buf: torch.Tensor,
+            send_buf: torch.Tensor,
+            recv_splits: list[int],
+            send_splits: list[int],
+        ) -> None:
+            assert sum(send_splits) == send_buf.shape[0]
+            assert sum(recv_splits) == recv_buf.shape[0]
+            self._sends[rank] = (send_buf.clone(), list(send_splits))
+            self._barrier.wait()
+            chunks: list[torch.Tensor] = []
+            for src in range(self.world_size):
+                src_entry = self._sends[src]
+                assert src_entry is not None
+                src_buf, src_splits = src_entry
+                offset = sum(src_splits[:rank])
+                count = src_splits[rank]
+                assert count == recv_splits[src]
+                if count > 0:
+                    chunks.append(src_buf[offset : offset + count])
+            if chunks:
+                recv_buf.copy_(torch.cat(chunks, dim=0))
+            self._barrier.wait()
+
+        return _all_to_all
+
+
+def _make_placed_moe_model(
+    *,
+    num_experts: int,
+    ep_size: int,
+    order: tuple[int, ...],
+    gate_flipped: bool = False,
+    with_gate_bias: bool = False,
+    with_score_bias: bool = False,
+) -> Qwen3_5MoeForCausalLM:
+    from vllm_torchtpu.weight_sync.weight_installer import EXPERT_ORDER_ATTR
+
+    model = Qwen3_5MoeForCausalLM(
+        num_experts=num_experts,
+        tp_size=min(ep_size, 2),
+        ep_size=ep_size,
+        moe_tp_size=1,
+        moe_intermediate_size=64,
+    )
+    mlp = model.model.layers[0].mlp
+    runner = mlp.experts
+    routed = runner.routed_experts
+    gate = mlp.gate
+    # Attach gate onto the MoE runner (as VllmMoERunner holds runner.gate).
+    runner.gate = gate
+    currently_flipped = bool(getattr(gate, "_tpu_weight_flipped", False))
+    if currently_flipped != gate_flipped:
+        gate.weight = nn.Parameter(gate.weight.data.t().contiguous())
+        gate._tpu_weight_flipped = gate_flipped
+    if with_gate_bias:
+        gate.bias = nn.Parameter(torch.zeros(num_experts, dtype=torch.bfloat16))
+    if with_score_bias:
+        routed.e_score_correction_bias = nn.Parameter(
+            torch.zeros(num_experts, dtype=torch.float32)
+        )
+    setattr(routed, EXPERT_ORDER_ATTR, order)
+    return model
+
+
+@pytest.mark.parametrize("gate_flipped", [False, True])
+def test_raiden_expert_placement_multi_rank_bf16_and_router_variants(
+    monkeypatch: pytest.MonkeyPatch, gate_flipped: bool
+) -> None:
+    """Multi-rank (ep=4, dp=2, tp=2) Raiden sync with non-trivial TPU_EXPERT_PLACEMENT
+    permutes BF16 experts across EP ranks and routers locally in place across
+    multiple rounds while keeping all bound storage pointers unchanged."""
+    import concurrent.futures
+
+    monkeypatch.setenv("TPU_EXPERT_PLACEMENT", "/tmp/eplb.json")
+    num_experts, ep_size = 8, 4
+    local_e = num_experts // ep_size
+    # Non-trivial uneven permutation: e.g. rank 0 gets experts from ranks 3 and 1;
+    # rank 2 gets both experts from rank 0, etc.
+    order = (7, 2, 5, 3, 0, 1, 6, 4)
+
+    models = [
+        _make_placed_moe_model(
+            num_experts=num_experts,
+            ep_size=ep_size,
+            order=order,
+            gate_flipped=gate_flipped,
+            with_gate_bias=True,
+        )
+        for _ in range(ep_size)
+    ]
+
+    sim = _SimulatedEpAllToAll(ep_size)
+    syncs: list[raiden_worker_sync.RaidenWorkerSync] = []
+    with (
+        _patched_ws(),
+        patch("vllm_torchtpu.utils.synchronize_device"),
+    ):
+        for r in range(ep_size):
+            coords = ShardingCoords(
+                tp_rank=r % 2,
+                tp_size=2,
+                dp_rank=r // 2,
+                dp_size=2,
+                ep_rank=r,
+                ep_size=ep_size,
+                moe_tp_rank=0,
+                moe_tp_size=1,
+            )
+            sync = raiden_worker_sync.RaidenWorkerSync(
+                "rollout",
+                worker_index=0,
+                coords=coords,
+                ep_group=sim.make_rank_fn(r),
+            )
+            sync.bind(models[r])
+            syncs.append(sync)
+
+        # Record bound pointers before any sync round.
+        orig_ptrs = [
+            {v.name: v.tensor.data_ptr() for v in sync.variables} for sync in syncs
+        ]
+
+        # Run 2 consecutive sync rounds to confirm in-place updates preserve
+        # bound pointers and produce exact permuted weights every round.
+        for round_idx in (1, 2):
+            gen = torch.Generator().manual_seed(100 + round_idx)
+            w13_shape = (
+                models[0].model.layers[0].mlp.experts.routed_experts.w13_weight.shape
+            )
+            w2_shape = (
+                models[0].model.layers[0].mlp.experts.routed_experts.w2_weight.shape
+            )
+            gate_w_shape = models[0].model.layers[0].mlp.gate.weight.shape
+
+            global_w13 = torch.randn(
+                (num_experts, *w13_shape[1:]), generator=gen, dtype=torch.bfloat16
+            )
+            global_w2 = torch.randn(
+                (num_experts, *w2_shape[1:]), generator=gen, dtype=torch.bfloat16
+            )
+            global_gate_w = torch.randn(
+                gate_w_shape, generator=gen, dtype=torch.bfloat16
+            )
+            global_gate_b = torch.randn(
+                (num_experts,), generator=gen, dtype=torch.bfloat16
+            )
+
+            # Simulate Raiden H2D writing contiguous logical slices into each rank.
+            for r in range(ep_size):
+                mlp = models[r].model.layers[0].mlp
+                routed = mlp.experts.routed_experts
+                with torch.no_grad():
+                    routed.w13_weight.data.copy_(
+                        global_w13[r * local_e : (r + 1) * local_e]
+                    )
+                    routed.w2_weight.data.copy_(
+                        global_w2[r * local_e : (r + 1) * local_e]
+                    )
+                    mlp.gate.weight.data.copy_(global_gate_w)
+                    mlp.gate.bias.data.copy_(global_gate_b)
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=ep_size) as pool:
+                futs = [
+                    pool.submit(syncs[r].h2d, uuid=round_idx) for r in range(ep_size)
+                ]
+                for fut in futs:
+                    fut.result()
+
+            order_idx = torch.tensor(order, dtype=torch.long)
+            gate_dim = 1 if gate_flipped else 0
+            expected_gate_w = global_gate_w.index_select(gate_dim, order_idx)
+            expected_gate_b = global_gate_b.index_select(0, order_idx)
+
+            for r in range(ep_size):
+                syncs[r].check_bound_ptrs_unchanged()
+                for v in syncs[r].variables:
+                    assert v.tensor.data_ptr() == orig_ptrs[r][v.name]
+                held = list(order[r * local_e : (r + 1) * local_e])
+                mlp = models[r].model.layers[0].mlp
+                routed = mlp.experts.routed_experts
+                assert torch.equal(routed.w13_weight.data, global_w13[held])
+                assert torch.equal(routed.w2_weight.data, global_w2[held])
+                assert torch.equal(mlp.gate.weight.data, expected_gate_w)
+                assert torch.equal(mlp.gate.bias.data, expected_gate_b)
+
+
+def test_raiden_expert_placement_fp4_w4a8_and_fp8_with_scales() -> None:
+    """Post-H2D EP permutation handles packed FP4 (float4_e2m1fn_x2), FP8
+    (float8_e4m3fn), and float32 block scales bit-exactly and preserves data_ptr()."""
+    import concurrent.futures
+
+    num_experts, ep_size = 8, 4
+    local_e = num_experts // ep_size
+    order = (6, 0, 5, 7, 2, 4, 1, 3)
+
+    plans = [
+        raiden_worker_sync._build_ep_permute_plan(order, ep_size, r)
+        for r in range(ep_size)
+    ]
+
+    fp4_dtype = getattr(torch, "float4_e2m1fn_x2", None)
+    test_cases: list[tuple[str, torch.Tensor]] = [
+        (
+            "fp8_weight",
+            torch.randn((num_experts, 16, 32), dtype=torch.float32).to(
+                torch.float8_e4m3fn
+            ),
+        ),
+        (
+            "fp32_scale_inv",
+            torch.randn((num_experts, 4, 1, 32), dtype=torch.float32),
+        ),
+    ]
+    if fp4_dtype is not None:
+        raw_fp4 = torch.randint(0, 256, (num_experts, 16, 16), dtype=torch.uint8).view(
+            fp4_dtype
+        )
+        test_cases.append(("fp4_w4a8_weight", raw_fp4))
+
+    for label, global_t in test_cases:
+        sim = _SimulatedEpAllToAll(ep_size)
+        shards = [
+            global_t[r * local_e : (r + 1) * local_e].clone() for r in range(ep_size)
+        ]
+        ptrs = [s.data_ptr() for s in shards]
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=ep_size) as pool:
+            futs = [
+                pool.submit(
+                    raiden_worker_sync._permute_tensor_ep_inplace,
+                    shards[r],
+                    plans[r],
+                    sim.make_rank_fn(r),
+                )
+                for r in range(ep_size)
+            ]
+            for fut in futs:
+                fut.result()
+
+        for r in range(ep_size):
+            assert shards[r].data_ptr() == ptrs[r], f"{label} rank {r} ptr drifted"
+            held = list(order[r * local_e : (r + 1) * local_e])
+            if fp4_dtype is not None and global_t.dtype == fp4_dtype:
+                assert torch.equal(
+                    shards[r].view(torch.uint8), global_t.view(torch.uint8)[held]
+                )
+            else:
+                assert torch.equal(shards[r], global_t[held])
+
+
+def test_raiden_expert_placement_ep1_local_and_rejects_delta_layers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ep_size=1 permutes locally without invoking any EP collective, and
+    delta_layers on a placed MoE parameter fails closed."""
+    monkeypatch.setenv("TPU_EXPERT_PLACEMENT", "/tmp/eplb.json")
+    num_experts = 4
+    order = (2, 0, 3, 1)
+    model = _make_placed_moe_model(
+        num_experts=num_experts,
+        ep_size=1,
+        order=order,
+    )
+    coords = ShardingCoords(tp_rank=0, tp_size=1, ep_rank=0, ep_size=1)
+    w13_key = "model.layers.0.mlp.experts.routed_experts.w13_weight"
+
+    # Delta sync on placed parameter must fail closed.
+    with _patched_ws():
+        sync_delta = raiden_worker_sync.RaidenWorkerSync(
+            "rollout",
+            coords=coords,
+            delta_layers={w13_key: {"capacity": 16, "trainer_shards": [1, 1, 1]}},
+        )
+        with pytest.raises(
+            NotImplementedError, match="delta_layers.*TPU_EXPERT_PLACEMENT"
+        ):
+            sync_delta.bind(model)
+
+    # Normal ep=1 sync permutes locally with no collective call.
+    def _must_not_call(*_args, **_kwargs):
+        raise AssertionError("EP collective must not run when ep_size == 1")
+
+    with (
+        _patched_ws(),
+        patch("vllm_torchtpu.utils.synchronize_device"),
+    ):
+        sync = raiden_worker_sync.RaidenWorkerSync(
+            "rollout", coords=coords, ep_group=_must_not_call
+        )
+        sync.bind(model)
+        routed = model.model.layers[0].mlp.experts.routed_experts
+        gate = model.model.layers[0].mlp.gate
+        orig_w13 = torch.randn_like(routed.w13_weight.data)
+        orig_gate = torch.randn_like(gate.weight.data)
+        ptr_w13 = routed.w13_weight.data.data_ptr()
+        ptr_gate = gate.weight.data.data_ptr()
+        with torch.no_grad():
+            routed.w13_weight.data.copy_(orig_w13)
+            gate.weight.data.copy_(orig_gate)
+
+        sync.h2d(uuid=1)
+        sync.check_bound_ptrs_unchanged()
+        assert routed.w13_weight.data.data_ptr() == ptr_w13
+        assert gate.weight.data.data_ptr() == ptr_gate
+        idx = torch.tensor(order, dtype=torch.long)
+        assert torch.equal(routed.w13_weight.data, orig_w13.index_select(0, idx))
+        assert torch.equal(gate.weight.data, orig_gate.index_select(0, idx))
+
+
+def test_weight_installer_respects_expert_placement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """stage_converted_weights permutes placed routers and selects placed EP
+    expert slices matching TPU_EXPERT_PLACEMENT."""
+    from vllm_torchtpu.weight_sync.manifest_generator import (
+        generate_manifest,
+        generate_manifest_dict,
+    )
+    from vllm_torchtpu.weight_sync.weight_installer import (
+        extract_sharding_map,
+        install_converted_weights,
+    )
+
+    monkeypatch.setenv("TPU_EXPERT_PLACEMENT", "/tmp/eplb.json")
+    num_experts, ep_size = 4, 2
+    order = (3, 1, 0, 2)
+    model = _make_placed_moe_model(
+        num_experts=num_experts,
+        ep_size=ep_size,
+        order=order,
+        gate_flipped=False,
+    )
+    manifest_dict = generate_manifest_dict(model, tp_size=2, dp_size=1, ep_size=2)
+    manifest_json = generate_manifest(model, tp_size=2, dp_size=1, ep_size=2)
+    sharding_map = extract_sharding_map(manifest_dict)
+    stripes = manifest_dict["stripes"]
+
+    converted: dict[str, torch.Tensor] = {}
+    for name, param in model.named_parameters(remove_duplicate=True):
+        sharding = sharding_map[name] or [None] * param.ndim
+        global_shape = list(param.shape)
+        for dim, axis in enumerate(sharding):
+            if axis is not None:
+                global_shape[dim] *= int(stripes[f"{axis}_size"])
+        converted[name] = torch.randn(global_shape, dtype=param.dtype)
+
+    coords = ShardingCoords(
+        tp_rank=1, tp_size=2, dp_rank=0, dp_size=1, ep_rank=1, ep_size=2, moe_tp_size=1
+    )
+    install_converted_weights(model, converted, manifest_json, coords)
+
+    routed = model.model.layers[0].mlp.experts.routed_experts
+    gate = model.model.layers[0].mlp.gate
+    w13_key = "model.layers.0.mlp.experts.routed_experts.w13_weight"
+    w2_key = "model.layers.0.mlp.experts.routed_experts.w2_weight"
+    gate_key = "model.layers.0.mlp.gate.weight"
+    # EP rank 1 holds slots 2, 3 -> logical experts [0, 2].
+    assert torch.equal(routed.w13_weight.data, converted[w13_key][[0, 2]])
+    assert torch.equal(routed.w2_weight.data, converted[w2_key][[0, 2]])
+    assert torch.equal(
+        gate.weight.data, converted[gate_key].index_select(0, torch.tensor(order))
+    )
