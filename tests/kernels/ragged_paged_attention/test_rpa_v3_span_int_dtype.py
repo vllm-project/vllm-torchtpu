@@ -199,4 +199,6 @@ def test_rpa_v3_bkv_csz_last_tile_near_32k_matches_reference() -> None:
 
     got = np.asarray(out[0], np.float32)
     rel_err = float(np.linalg.norm(got - want) / np.linalg.norm(want))
-    assert rel_err < 2e-2, f"rel_err={rel_err:.4e} (bkv_csz last-tile int16 wraparound?)"
+    assert rel_err < 2e-2, (
+        f"rel_err={rel_err:.4e} (bkv_csz last-tile int16 wraparound?)"
+    )
