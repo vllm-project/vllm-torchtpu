@@ -519,17 +519,19 @@ def _admit(runner, n_ranks: int) -> tuple[tuple, bool, float] | None:
     if qm._tpu_topk_weights_float32:
         # The kernel rounds the top-k weights to bfloat16.
         return None
-    # Stand down when a fused EP or routing MoE kernel serves this layer so
-    # runner-level decode dispatch does not run decode ahead of
-    # apply_monolithic's kernel path.
+    # Stand down when a fused EP or routing MoE kernel, or a model directory's
+    # MoE exchange, serves this layer so runner-level decode dispatch does not
+    # run decode ahead of apply_monolithic's kernel path.
     if (
         qm._use_adaptive_fused_moe
         or fused_moe_ep_supported(qm)
         or routing_moe_supported(qm)
+        or qm._moe_exchange_forward is not None
     ):
         logger.info_once(
-            "FUSED_MOE_DECODE_KERNEL: a fused EP or routing MoE kernel serves "
-            "this layer; the fused MoE decode kernel stands down on it."
+            "FUSED_MOE_DECODE_KERNEL: a fused EP or routing MoE kernel, or a "
+            "model directory's MoE exchange, serves this layer; the fused MoE "
+            "decode kernel stands down on it."
         )
         return None
     # Stand down when the MoE takes vLLM's collectives

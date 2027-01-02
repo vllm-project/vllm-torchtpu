@@ -13,7 +13,8 @@
 # limitations under the License.
 """The exchange's entry points for the shared MoE call sites (`ops/exchange.py`,
 the module of `SharedFeatures.moe_exchange_module`): the NVFP4 method's
-admission and arming, the forward's padded routes and op arguments."""
+admission and arming, the FP8 method's decline, the forward's padded routes
+and op arguments."""
 
 from unittest.mock import MagicMock, patch
 
@@ -25,6 +26,8 @@ from vllm.model_executor.layers.fused_moe import RoutedExperts
 import vllm_torchtpu.envs as envs
 from tests.models.qwen3_5.experimental.ops.ragged_a2a_test_utils import exchange_config
 from vllm_torchtpu.layers.adapter import token_padding
+from vllm_torchtpu.layers.adapter.quantization import fp8 as fp8_mod
+from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8Config
 from vllm_torchtpu.layers.adapter.quantization.nvfp4 import VllmNvfp4MoEMethod
 from vllm_torchtpu.layers.adapter.token_padding import TokenPaddingState
 from vllm_torchtpu.models.qwen3_5.experimental import decode_switches
@@ -169,6 +172,45 @@ def test_process_weights_ragged_a2a_wiring(monkeypatch, refusal):
     assert layer.w13_weight is not checkpoint_w13
     assert method._moe_exchange_forward is exchange.forward
     assert method.supports_internal_mk
+
+
+def test_exchange_declines_fp8_layers(make_fp8_experts, monkeypatch):
+    """With the exchange module named, the FP8 MoE method offers each layer
+    and the exchange declines it (logged once), so the layer keeps its main
+    path (here vLLM's all-gather and reduce-scatter)."""
+    turn_on(monkeypatch, moe_exchange_module=exchange.__name__)
+    monkeypatch.setattr(
+        exchange, "admit_ragged_a2a", lambda *a: pytest.fail("FP8 layer admitted")
+    )
+    logged = []
+    monkeypatch.setattr(
+        exchange.logger, "info_once", lambda msg, *args: logged.append(msg % args)
+    )
+    monkeypatch.setattr(
+        fp8_mod.moe_routing, "register_experts_start_buffer", lambda *a, **k: None
+    )
+    monkeypatch.setattr(fp8_mod, "prebuild_fused_moe_kernel", lambda **kw: None)
+    layer = make_fp8_experts(
+        VllmFp8Config(is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128]),
+        256,
+        tp_size=1,
+        tp_rank=0,
+    )
+    for name in ("w13_weight", "w2_weight"):
+        param = getattr(layer, name)
+        param.data = torch.ones(param.shape).to(param.dtype)
+    for name in ("w13_weight_scale_inv", "w2_weight_scale_inv"):
+        getattr(layer, name).data.fill_(1.0)
+    method = layer.quant_method
+    checkpoint_w13 = layer.w13_weight
+
+    method.process_weights_after_loading(layer)
+    assert layer.w13_weight is not checkpoint_w13
+    assert logged == [
+        "Ragged A2A MoE: declines FP8 MoE layers; they keep their current MoE path"
+    ]
+    assert method._moe_exchange_forward is None
+    assert not method.supports_internal_mk
 
 
 @pytest.mark.parametrize("owner_combine", [False, True])
