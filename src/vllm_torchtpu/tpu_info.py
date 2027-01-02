@@ -77,8 +77,8 @@ def parse_chip_version(accelerator_type: str) -> pltpu.ChipVersion:
     # ChipVersion's values are bare chip names ("7x", "v6e"); accelerator types
     # add a chip-count suffix and sometimes a "tpu" prefix ("tpu7x", "v6e-8").
     name = accelerator_type.strip().lower().split("-")[0].removeprefix("tpu")
-    # v5litepod and v7x are the only two that still differ after stripping.
-    name = {"v5litepod": "v5e", "v7x": "7x"}.get(name, name)
+    # v5litepod, v7x, and v8i differ from bare ChipVersion values after stripping.
+    name = {"v5litepod": "v5e", "v7x": "7x", "v8i": "8i"}.get(name, name)
     try:
         return pltpu.ChipVersion(name)
     except ValueError:
@@ -106,6 +106,41 @@ def get_chip_version(accelerator_type: str | None = None) -> pltpu.ChipVersion:
             accelerator_type,
         )
         return pltpu.ChipVersion.TPU_7X
+
+
+# On TPU 8i, compile-time VMEM sweeps show XLA reserves 16 KiB just below the
+# top of VMEM for the all-bank store/load barrier sequence in addition to the
+# 2 MiB SparseCore VMEM carve-out.
+_TPU_8I_XLA_BARRIER_RESERVED_BYTES = 16 * 1024
+
+
+def get_vmem_reserved_bytes(info: pltpu.TpuInfo | None = None) -> int:
+    """Returns top-of-VMEM bytes reserved by XLA before scoped kernel allocation.
+
+    Mirrors Tokamax's ExtendedTpuInfo pattern for XLA VMEM reservations:
+    - TPU 8i: SparseCore VMEM carve-out reserved in TensorCore VMEM (2 MiB),
+      plus 16 KiB XLA barrier scratch measured via compile-time VMEM sweeps on
+      TPU 8i (total 2,113,536 B, leaving 199,213,056 B = 189.984 MiB usable).
+    - Other chips (including v5e, v5p, v6e, and 7x, as well as TPU 8t until
+      measured with a compile-time sweep): 16 * (num_sublanes, num_lanes) f32
+      chunks (64 KiB on v5e, v5p, v6e, and 7x).
+    """
+    info = info or pltpu.get_tpu_info()
+    if info.chip_version == pltpu.ChipVersion.TPU_8I:
+        sc = info.sparse_core
+        sc_bytes = (
+            sc.num_cores * sc.num_subcores * sc.vmem_capacity_bytes
+            if sc is not None
+            else 0
+        )
+        return sc_bytes + _TPU_8I_XLA_BARRIER_RESERVED_BYTES
+    return 16 * info.num_sublanes * info.num_lanes * 4
+
+
+def get_vmem_budget_bytes(info: pltpu.TpuInfo | None = None) -> int:
+    """Returns TensorCore VMEM bytes allocatable to a kernel after XLA reserves."""
+    info = info or pltpu.get_tpu_info()
+    return info.vmem_capacity_bytes - get_vmem_reserved_bytes(info)
 
 
 def is_matmul_supported(

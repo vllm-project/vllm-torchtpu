@@ -35,6 +35,8 @@ def _uncached_chip_version():
 @pytest.mark.parametrize(
     ("accelerator_type", "chip"),
     [
+        ("tpu8i-4", pltpu.ChipVersion.TPU_8I),
+        ("v8i-16", pltpu.ChipVersion.TPU_8I),
         ("tpu7x", pltpu.ChipVersion.TPU_7X),
         ("tpu7x-8", pltpu.ChipVersion.TPU_7X),
         ("v7x-16", pltpu.ChipVersion.TPU_7X),
@@ -151,3 +153,25 @@ def test_is_matmul_supported_never_opens_the_tpu(monkeypatch):
         pltpu.ChipVersion.TPU_8I,
         pltpu.ChipVersion.TPU_8T,
     }
+
+
+@pytest.mark.parametrize(
+    ("chip", "expected_reserved", "expected_budget"),
+    [
+        (pltpu.ChipVersion.TPU_V5E, 65_536, 134_152_192),
+        (pltpu.ChipVersion.TPU_V5P, 65_536, 67_043_328),
+        (pltpu.ChipVersion.TPU_V6E, 65_536, 134_152_192),
+        (pltpu.ChipVersion.TPU_7X, 65_536, 67_043_328),
+        # TPU 8i: 2 MiB SparseCore carve-out + 16 KiB XLA barrier scratch.
+        (pltpu.ChipVersion.TPU_8I, 2_113_536, 199_213_056),
+        # TPU 8t is not given TPU 8i's SparseCore carve-out without a sweep.
+        (pltpu.ChipVersion.TPU_8T, 131_072, 134_086_656),
+    ],
+)
+def test_vmem_reserved_and_budget_bytes(chip, expected_reserved, expected_budget):
+    info = pltpu.get_tpu_info_for_chip(chip, 1)
+    reserved = tpu_info.get_vmem_reserved_bytes(info)
+    budget = tpu_info.get_vmem_budget_bytes(info)
+    assert reserved == expected_reserved
+    assert budget == expected_budget
+    assert reserved + budget == info.vmem_capacity_bytes
