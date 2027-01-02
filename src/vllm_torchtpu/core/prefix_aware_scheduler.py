@@ -45,7 +45,7 @@ Enable with:
 """
 
 from itertools import islice
-from typing import cast
+from typing import Any, cast
 
 from vllm.logger import init_logger
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
@@ -76,6 +76,58 @@ _TIER_NORMAL = 2
 _EXTERNAL_PROBE_REFRESH_STEPS = 8
 
 
+def local_prefix_warmth(kv_cache_manager: Any, request: Any) -> int:
+    """Prompt tokens of ``request`` resident in the local KV cache."""
+    # Bounded by the request's prefix cache hit limit (0 when it skips
+    # prefix cache reads) and by the last token, which is always recomputed.
+    max_hit = request.get_max_cache_hit_length()
+    if not kv_cache_manager.enable_caching or max_hit <= 0:
+        return 0
+    if request.num_computed_tokens > 0:
+        return request.num_computed_tokens
+    result = kv_cache_manager.coordinator.find_longest_cache_hit(
+        request.block_hashes, max_hit
+    )
+    return int(result[1])
+
+
+def find_external_prefix_probe(connector: Any) -> ExternalPrefixProbe | None:
+    """Return the connector or sub-connector implementing ExternalPrefixProbe."""
+    if connector is None:
+        return None
+    members = getattr(connector, "sub_connectors", None)
+    for member in [connector] if members is None else members:
+        if isinstance(member, ExternalPrefixProbe):
+            return member
+    return None
+
+
+def probe_external_prefix_warmth(
+    probe: ExternalPrefixProbe | None,
+    request: Any,
+    local: int,
+    *,
+    log_prefix: str,
+) -> tuple[int, bool]:
+    """Probe external prefix tokens past ``local``, clamped to the hit limit.
+
+    Returns ``(tokens, ok)``; ``ok`` is False when the probe raised so callers
+    can disable further probing.
+    """
+    if probe is None or request.skip_reading_external_kv:
+        return 0, True
+    try:
+        external = int(probe.peek_external_prefix_tokens(request, local))
+    except Exception:
+        logger.exception(
+            "%s: connector warmth probe failed; ranking by local warmth only.",
+            log_prefix,
+        )
+        return 0, False
+    clamped = max(0, min(external, request.get_max_cache_hit_length() - local))
+    return clamped, True
+
+
 class PrefixAwareScheduler(AsyncScheduler):
     """Admit ready requests prioritizing fewest uncached prompt tokens."""
 
@@ -95,11 +147,8 @@ class PrefixAwareScheduler(AsyncScheduler):
         connector_warmth = additional_config_bool(
             self.vllm_config, PAW_CONNECTOR_WARMTH_KEY
         )
-        connector = self.connector
         self._paw_probe = (
-            connector
-            if connector_warmth and isinstance(connector, ExternalPrefixProbe)
-            else None
+            find_external_prefix_probe(self.connector) if connector_warmth else None
         )
         self._paw_external_cache = {}
 
@@ -112,18 +161,12 @@ class PrefixAwareScheduler(AsyncScheduler):
     def _prefix_warmth(self, request: Request) -> int:
         """Prompt tokens of ``request`` resident in the KV cache."""
         kvm = self.kv_cache_manager
-        # Bounded by the request's prefix cache hit limit (0 when it skips
-        # prefix cache reads) and by the last token, which is always recomputed.
-        max_hit = request.get_max_cache_hit_length()
-        if not kvm.enable_caching or max_hit <= 0:
+        if not kvm.enable_caching or request.get_max_cache_hit_length() <= 0:
             return 0
         if request.num_computed_tokens > 0:
             return request.num_computed_tokens
         try:
-            result = kvm.coordinator.find_longest_cache_hit(
-                request.block_hashes, max_hit
-            )
-            local = int(result[1])
+            local = local_prefix_warmth(kvm, request)
         except Exception:
             if not self._paw_scoring_broken:
                 self._paw_scoring_broken = True
@@ -154,16 +197,12 @@ class PrefixAwareScheduler(AsyncScheduler):
             and self.current_step - cached[3] < _EXTERNAL_PROBE_REFRESH_STEPS
         ):
             return cached[2]
-        try:
-            external = int(probe.peek_external_prefix_tokens(request, local))
-        except Exception:
-            logger.exception(
-                "PrefixAwareScheduler: connector warmth probe failed; "
-                "ranking by local warmth only."
-            )
+        external, ok = probe_external_prefix_warmth(
+            probe, request, local, log_prefix="PrefixAwareScheduler"
+        )
+        if not ok:
             self._paw_probe = None
             return 0
-        external = max(0, min(external, request.get_max_cache_hit_length() - local))
         cache[request.request_id] = (local, num_hashes, external, self.current_step)
         return external
 
