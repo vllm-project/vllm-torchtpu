@@ -48,7 +48,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 
 import vllm_torchtpu.kernels.experimental.batched_rpa.wrapper as rpa_batched_wrapper
-from vllm_torchtpu import envs, model_features
+from vllm_torchtpu import additional_config_flags, envs, model_features
 from vllm_torchtpu.block_major_pool import (
     BlockMajorPoolLayout,
     flat_kernel_ids,
@@ -634,6 +634,8 @@ def _pallas_rpa_kernel_batched(
     use_causal_mask: bool = True,
     kv_layout: batched_rpa_configs.KVLayout,
     decode_query_size: int = 1,
+    tuned_tiles: bool = False,
+    skip_empty_mixed: bool = False,
     block_major: bool = False,
     subpage_split: int = 1,
     kernel_options: tuple[str, ...] = (),
@@ -648,9 +650,29 @@ def _pallas_rpa_kernel_batched(
     kernel call from `decode_query_size`, the flags named in `kernel_options`
     (the layer's `_batched_rpa_options`) and `kv_run_pages`, the number of
     kernel pages per manager block that decode steps copy with one DMA
-    (`set_kv_run_pages`). Without one, both must be unset."""
+    (`set_kv_run_pages`). Without one, both must be unset. With one, any
+    other argument of the shared package's kernel, such as `tuned_tiles`,
+    is refused, because the module's call would drop it; a layer refuses
+    the tuned tiles and the skip when it is built
+    (`_check_batched_rpa_module_options`), so this is a backstop."""
+    kernel_kwargs: dict[str, Any] = {}
+    if tuned_tiles:
+        kernel_kwargs["tile_options"] = batched_rpa_configs.TileOptions(
+            tuned_tiles=True
+        )
+    if decode_query_size > 1:
+        kernel_kwargs["decode_query_size"] = decode_query_size
+    if skip_empty_mixed:
+        kernel_kwargs["skip_empty_mixed"] = True
     rpa_module = batched_rpa_kernel_module(rpa_kernel_module)
     if rpa_module is not None:
+        dropped = sorted(kernel_kwargs.keys() - {"decode_query_size"})
+        if dropped:
+            raise NotImplementedError(
+                f"Batched RPA kernel arguments {dropped} need the shared "
+                f"batched RPA kernel package, but this layer runs "
+                f"{rpa_kernel_module} (shared feature batched_rpa_kernel_module)"
+            )
         rpa_func = rpa_module.build_rpa_func(
             decode_query_size,
             kv_run_pages=kv_run_pages,
@@ -664,10 +686,8 @@ def _pallas_rpa_kernel_batched(
         )
     else:
         rpa_func = (
-            functools.partial(
-                ragged_paged_attention_batched, decode_query_size=decode_query_size
-            )
-            if decode_query_size > 1
+            functools.partial(ragged_paged_attention_batched, **kernel_kwargs)
+            if kernel_kwargs
             else ragged_paged_attention_batched
         )
     return _pallas_rpa_kernel_impl(
@@ -1053,6 +1073,13 @@ class PallasAttentionBackendImpl(AttentionImpl):
     )
     _kernel_op_prefix: ClassVar[str] = "pallas::rpa_kernel"
     decode_query_size: int = 1
+    # The batched RPA kernel's tuned tiles and decode lanes
+    # (wrapper.calculate_block_sizes) and its skip of an empty MIXED call
+    # (the wrapper's skip_empty_mixed), for this layer's batched and DCP
+    # kernels. __init__ reads both from --additional-config
+    # (additional_config_flags); off by default.
+    tuned_tiles: bool = False
+    skip_empty_mixed: bool = False
     # The batched RPA kernel module this layer's kernel is built with (shared
     # feature `batched_rpa_kernel_module`) and the flags of the batched RPA
     # entry that module turns on (its `kernel_options`); both set in __init__
@@ -1155,6 +1182,15 @@ class PallasAttentionBackendImpl(AttentionImpl):
         self.kv_layout = KV_LAYOUT_BY_VLLM_LAYOUT[
             vllm_config.cache_config.get_resolved_kv_cache_layout()
         ]
+        # A model's config hook may turn the tuned tiles on with setdefault;
+        # only an explicit value turns the skip on.
+        self.tuned_tiles = additional_config_flags.additional_config_bool(
+            vllm_config, additional_config_flags.BATCHED_RPA_TUNED_TILES_KEY
+        )
+        self.skip_empty_mixed = additional_config_flags.additional_config_bool(
+            vllm_config, additional_config_flags.BATCHED_RPA_SKIP_EMPTY_MIXED_KEY
+        )
+        self._check_tuned_tiles_cache(vllm_config, kv_cache_dtype)
         # Whether kernels consume the merged block-major unified pool via
         # `kernel_view` and block tables remapped by `flat_kernel_ids`.
         self._bm_kernel = unified_block_major_enabled(vllm_config)
@@ -1170,6 +1206,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
         self._batched_rpa_options = (
             rpa_module.kernel_options(vllm_config) if rpa_module is not None else ()
         )
+        self._check_batched_rpa_module_options(vllm_config)
         self.rpa_kernel = None
         # Populated by initialize_kernel() before torch.compile traces the
         # model. Forward can then reuse the custom op without resolving a PCP
@@ -1207,6 +1244,86 @@ class PallasAttentionBackendImpl(AttentionImpl):
         self._bm_region: tuple[int, BlockMajorPoolLayout] | None = None
         # Kernel pages per manager block for this layer in a shared 4D pool.
         self._subpage_split = 1
+
+    def _check_tuned_tiles_cache(
+        self, vllm_config: VllmConfig, kv_cache_dtype: str
+    ) -> None:
+        """Refuse the tuned tiles on a layer whose batched RPA or DCP kernels
+        would get a KV cache they do not take, here where the cache is first
+        known rather than when the kernel is traced, after the weights load.
+        calculate_block_sizes takes them on an fp8 SEQ_ALONG_LANE (HND) cache
+        only. A layer that runs neither kernel ignores the setting: under
+        prefill context parallelism (the streaming kernel), with head size 64
+        (the hd64 kernel), or on another backend without DCP."""
+        if not self.tuned_tiles:
+            return
+        parallel_config = vllm_config.parallel_config
+        dcp = parallel_config.decode_context_parallel_size > 1
+        pcp = parallel_config.prefill_context_parallel_size > 1
+        batched = (
+            self._kernel_entry is _pallas_rpa_kernel_batched and self.head_size != 64
+        )
+        if pcp or not (dcp or batched):
+            return
+        if (
+            self.kv_cache_quantized_dtype is not None
+            and self.kv_layout is batched_rpa_configs.KVLayout.SEQ_ALONG_LANE
+        ):
+            return
+        key = additional_config_flags.BATCHED_RPA_TUNED_TILES_KEY
+        kernels = "DCP" if dcp else "batched RPA"
+        raise ValueError(
+            f"--additional-config {key}=true needs an fp8 KV cache "
+            "(--kv-cache-dtype fp8) in the HND layout (VLLM_KV_CACHE_LAYOUT=HND), "
+            f"the only cache the tuned tiles take, but this layer's {kernels} "
+            f"kernels would get a {kv_cache_dtype!r} cache in the "
+            f"{self.kv_layout.name} layout. Use that cache, or set {key} to false."
+        )
+
+    def _check_batched_rpa_module_options(self, vllm_config: VllmConfig) -> None:
+        """Refuse the tuned tiles and the skip of an empty MIXED call on a
+        layer whose batched RPA kernel a model directory's module builds
+        (`batched_rpa_kernel_module`): that module builds the kernel call from
+        the decode query size and its own flags only, so it would drop them.
+        Refused here, when the layer is built, rather than when the kernel
+        entry is first traced, after the weights load; the entry keeps the
+        same refusal as a backstop. A layer that does not run the batched
+        kernel ignores both settings: under prefill context parallelism (the
+        streaming kernel), under decode context parallelism (the DCP kernels,
+        which take them from the shared package; a layer that the runner
+        later keeps whole over DCP is refused by the entry), with head size
+        64 (the hd64 kernel), or on another kernel entry."""
+        if self._batched_rpa_module == SHARED_BATCHED_RPA_PACKAGE:
+            return
+        keys = [
+            key
+            for key, on in (
+                (additional_config_flags.BATCHED_RPA_TUNED_TILES_KEY, self.tuned_tiles),
+                (
+                    additional_config_flags.BATCHED_RPA_SKIP_EMPTY_MIXED_KEY,
+                    self.skip_empty_mixed,
+                ),
+            )
+            if on
+        ]
+        parallel_config = vllm_config.parallel_config
+        if (
+            not keys
+            or parallel_config.prefill_context_parallel_size > 1
+            or parallel_config.decode_context_parallel_size > 1
+            or self._kernel_entry is not _pallas_rpa_kernel_batched
+            or self.head_size == 64
+        ):
+            return
+        settings = ", ".join(f"{key}=true" for key in keys)
+        raise NotImplementedError(
+            f"--additional-config {settings}: this layer's batched RPA kernel is "
+            f"built by {self._batched_rpa_module} (shared feature "
+            "batched_rpa_kernel_module), whose kernel call takes neither the "
+            "tuned tiles nor the skip of an empty MIXED call and would drop "
+            "them. Set them to false, or run the shared batched RPA kernel "
+            "package."
+        )
 
     def set_subpage_split(self, subpage_split: int) -> None:
         """Set how many kernel pages one of this layer's manager blocks spans."""
@@ -1309,6 +1426,8 @@ class PallasAttentionBackendImpl(AttentionImpl):
             max_model_len,
             pcp_kv_layout,
             self.decode_query_size,
+            self.tuned_tiles,
+            self.skip_empty_mixed,
             block_major,
             self._subpage_split,
             # The requested size: the size the kernel gets follows from it, the
@@ -1335,6 +1454,11 @@ class PallasAttentionBackendImpl(AttentionImpl):
         # `skip_kv_update` is part of the key so KV-sharing (read-only) layers
         # get their own kernel variant and never share an op with KV-owning
         # layers of an otherwise-identical config.
+        # A head-size-64 layer runs the hd64 kernel, which takes neither
+        # option, so neither is bound for it. The registry is shared by
+        # layers of every head size, so it is keyed on the bound values.
+        tuned_tiles = self.tuned_tiles and self.head_size != 64
+        skip_empty_mixed = self.skip_empty_mixed and self.head_size != 64
         mesh, op_mesh, input_partition_specs = self._select_kernel_mesh(
             ctx.mesh, use_pcp_streaming
         )
@@ -1365,6 +1489,8 @@ class PallasAttentionBackendImpl(AttentionImpl):
             self.use_causal_mask,
             pcp_kv_layout,
             self.decode_query_size,
+            tuned_tiles,
+            skip_empty_mixed,
             block_major,
             self._subpage_split,
             chunk_prefill_size,
@@ -1412,6 +1538,10 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 )
             if "decode_query_size" in entry_params:
                 entry_kwargs["decode_query_size"] = self.decode_query_size
+            if "tuned_tiles" in entry_params and self.head_size != 64:
+                entry_kwargs["tuned_tiles"] = tuned_tiles
+            if "skip_empty_mixed" in entry_params and self.head_size != 64:
+                entry_kwargs["skip_empty_mixed"] = skip_empty_mixed
             if self.kv_run_pages is not None:
                 if "kv_run_pages" not in entry_params:
                     raise NotImplementedError(
@@ -1620,19 +1750,14 @@ class PallasAttentionBackendImpl(AttentionImpl):
     ) -> torch.Tensor:
         return _forward_with_dcp(
             layer=layer,
+            cache_kernel=self.rpa_dcp_cache_kernel,
+            new_kernel=self.rpa_dcp_new_kernel,
             query=query,
             key=key,
             value=value,
             kv_cache=kv_cache,
             attn_metadata=attn_metadata,
-            sliding_window=self.sliding_window,
-            sm_scale=self.scale,
-            logits_soft_cap=self.logits_soft_cap,
             kv_cache_quantized_dtype=self.kv_cache_quantized_dtype,
-            dcp_world_size=self.dcp_world_size,
-            dcp_rank=self.dcp_rank,
-            kv_layout=self.kv_layout,
-            decode_query_size=self.decode_query_size,
         )
 
     def _validate_pcp_streaming_support(self, skip_kv_update: bool) -> None:
@@ -1885,6 +2010,8 @@ class PallasAttentionBackendImpl(AttentionImpl):
                     cp_rank=self.dcp_rank,
                     kv_layout=self.kv_layout,
                     decode_query_size=self.decode_query_size,
+                    tuned_tiles=self.tuned_tiles,
+                    skip_empty_mixed=self.skip_empty_mixed,
                 )
             return
 

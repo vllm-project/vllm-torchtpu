@@ -1275,8 +1275,8 @@ class TpuPlatform(Platform):
         _validate_routing_moe_gmm_vmem_fraction(vllm_config)
         # Rejects non-bool MoE reference-parity values before any worker starts.
         get_moe_reference_parity(vllm_config)
-        # Likewise for non-bool in-graph RoPE, dense SP, SP prefill or MoE scatter
-        # values.
+        # Likewise for non-bool in-graph RoPE, dense SP, SP prefill, MoE scatter or
+        # batched RPA tile option values.
         rope_in_graph_flag.in_graph_enabled(vllm_config)
         for key in (
             additional_config_flags.DENSE_SEQUENCE_PARALLEL_KEY,
@@ -1285,6 +1285,8 @@ class TpuPlatform(Platform):
             additional_config_flags.SEQUENCE_PARALLEL_PREFILL_KEY,
             additional_config_flags.SEQUENCE_PARALLEL_VISION_KEY,
             additional_config_flags.MOE_REMOTE_SCATTER_KEY,
+            additional_config_flags.BATCHED_RPA_TUNED_TILES_KEY,
+            additional_config_flags.BATCHED_RPA_SKIP_EMPTY_MIXED_KEY,
             additional_config_flags.MOE_PACKED_DISPATCH_KEY,
             additional_config_flags.ATTN_BATCHED_RPA_KEY,
             additional_config_flags.EMIT_PLACEMENT_KEY,
