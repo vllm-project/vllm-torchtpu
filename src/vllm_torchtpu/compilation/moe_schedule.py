@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Order split-SC MoE submissions and independent scale layout copies, and
-run chunked prefill dispatch's last join inside the slab scatters' wait.
+start a chunked prefill kernel when its last activation gather lands.
 
 Graph-only protobuf fields follow openxla/xla's xla/service/hlo.proto.
 Unknown fields (including layouts and backend configs) round-trip unchanged.
@@ -264,94 +264,6 @@ def _fill_metadata_waits(
     return changed
 
 
-def _submission(start: Any, by_id: dict[int, Any], users: dict[int, list[int]]):
-    """(last submission step, completion) of an async op: the start or the
-    update that hands over its operands, and the async-done after it."""
-    node = start
-    while True:
-        nxt = [
-            by_id[u]
-            for u in users[node.id]
-            if by_id[u].opcode in ("async-update", "async-done")
-            and by_id[u].operand_ids[:1] == [node.id]
-        ]
-        if len(nxt) != 1:
-            return None
-        if nxt[0].opcode == "async-done":
-            return node, nxt[0]
-        node = nxt[0]
-
-
-def _fill_slab_scatter_waits(by_id: dict[int, Any], kernels: list[Any]) -> bool:
-    """Run the last dispatch chunk's join inside the slab scatters' wait.
-
-    With chunked prefill dispatch the slab scatters (the token-gather index and
-    the row-scale slab, SparseCore offloads) are the last thing the kernel waits
-    for, and the TensorCore idles in their completion: the scheduler prices them
-    at nothing. The copy of the last chunk's gather into the kernel's
-    activation buffer reads neither, so it goes between their submission and
-    completion. A layer whose pattern does not match is left as it is.
-    """
-    inputs = {
-        n: [*node.operand_ids, *node.control_predecessor_ids]
-        for n, node in by_id.items()
-    }
-    users: dict[int, list[int]] = {n: [] for n in by_id}
-    for n, deps in inputs.items():
-        for d in deps:
-            users[d].append(n)
-    changed = False
-    for kernel in kernels:
-        joins = []
-        for operand in kernel.operand_ids:
-            node = by_id[operand]
-            while node.opcode in ("bitcast", "copy") and len(node.operand_ids) == 1:
-                node = by_id[node.operand_ids[0]]
-            if (
-                node.opcode in ("fusion", "dynamic-update-slice")
-                and "dynamic_update_slice" in node.metadata.op_name
-            ):
-                joins.append(node)
-        if len(joins) != 1:
-            continue
-        (join,) = joins
-        needed = _reach([kernel.id], inputs)
-        # Everything an earlier layer's kernel needs, so its scatters stay put.
-        earlier = _reach(
-            [k.id for k in kernels if k.id != kernel.id and k.id in needed], inputs
-        )
-        before_join = _reach([join.id], inputs)
-        pairs = []
-        for n in needed - earlier - before_join:
-            start = by_id[n]
-            if start.opcode != "async-start" or "scatter" not in start.metadata.op_name:
-                continue
-            pair = _submission(start, by_id, users)
-            if (
-                pair is not None
-                and pair[1].id in needed
-                and pair[1].id not in before_join
-            ):
-                pairs.append(pair)
-        submitted = _reach([s.id for s, _ in pairs], inputs)
-        # The join must not feed a submission, nor a completion feed another
-        # submission (join -> done -> submission -> join would close a cycle).
-        if (
-            not pairs
-            or join.id in submitted
-            or any(done.id in submitted for _, done in pairs)
-        ):
-            continue
-        for submit, done in pairs:
-            for before, after in ((submit, join), (join, done)):
-                if before.id not in after.control_predecessor_ids:
-                    after.control_predecessor_ids.append(before.id)
-                    inputs[after.id].append(before.id)
-                    users[before.id].append(after.id)
-                    changed = True
-    return changed
-
-
 def _pin_sparse_core(node: Any, core_id: int) -> bool:
     """Pin an existing SC offload before scheduling, preserving other settings."""
     if not node.backend_config:
@@ -371,26 +283,72 @@ def _pin_sparse_core(node: Any, core_id: int) -> bool:
     return True
 
 
-def _pin_chunk_joins(comp: Any, by_id: dict[int, Any]) -> bool:
-    """Run each dispatch chunk join on the SparseCore its gathers do not use.
+def _start_at_last_gather(
+    by_id: dict[int, Any], kernels: list[Any], positions: dict[int, int]
+) -> bool:
+    """Leave a chunked prefill kernel nothing to wait for after its last gather.
 
-    A SparseCore runs its offloads in order, and libtpu puts about half the
-    joins on the core of the activation gathers: such a join starts only after
-    the last chunk's gather, and the kernel waits its whole 71 us for it.
+    The slab scatters go to the SparseCore the activation gathers leave free: a
+    SparseCore runs its offloads in order, and libtpu puts them behind the
+    gathers. The scheduler prices the scatters at nothing, so control edges put
+    everything else the kernel reads ahead of the last gather's completion. It
+    then sees slack in the gathers and would queue them all behind the routing
+    exchange, so edges keep the earlier ones ahead of it. Work the kernel does
+    not read (the shared expert's) goes into the scatters' wait: left free, it
+    moves behind the kernel, where the next layer's gathers wait for it.
     """
+    inputs = {
+        n: [*node.operand_ids, *node.control_predecessor_ids]
+        for n, node in by_id.items()
+    }
     changed = False
-    for node in comp.instructions:
-        if (
-            node.opcode != "async-start"
-            or "moe_chunk_join" not in node.metadata.op_name
+    waits = []
+
+    def edge(before: Any, after: Any) -> None:
+        nonlocal changed
+        if before.id not in inputs[after.id] and after.id not in _reach(
+            [before.id], inputs
         ):
+            after.control_predecessor_ids.append(before.id)
+            inputs[after.id].append(before.id)
+            changed = True
+
+    for kernel in kernels:
+        reads = {}
+        for operand in kernel.operand_ids:
+            node = by_id[operand]
+            while node.opcode in ("bitcast", "get-tuple-element"):
+                node = by_id[node.operand_ids[0]]
+            reads[node.id] = node
+        gathers = [
+            reads.pop(n)
+            for n, node in list(reads.items())
+            if node.opcode == "async-done" and "all_gather" in node.metadata.op_name
+        ]
+        if len(gathers) < 2:
             continue
-        gather = _nearest(node, by_id, "all_gather", "async-start")
-        config = json.loads(gather.backend_config or "{}") if gather else {}
+        start = _nearest(gathers[-1], by_id, "all_gather", "async-start")
+        config = json.loads(start.backend_config or "{}") if start else {}
         cores = config.get("sparse_core_config", {}).get("core_ids", [])
-        if cores in (["0"], ["1"]):
-            changed |= _pin_sparse_core(node, 1 - int(cores[0]))
-    return changed
+        for node in reads.values():
+            scattered = _nearest(
+                node, by_id, "scatter-add", "async-done", stop_at_other_starts=True
+            )
+            if scattered is not None and cores in (["0"], ["1"]):
+                scatter = by_id[scattered.operand_ids[0]]
+                changed |= _pin_sparse_core(scatter, 1 - int(cores[0]))
+                waits.append((kernel, by_id[gathers[-1].operand_ids[0]], scattered))
+                exchange = _nearest(
+                    node, by_id, ("all_gather", "moe_direct_route_ag"), "async-done"
+                )
+                if exchange is not None:
+                    for gather in gathers[:-1]:
+                        edge(
+                            by_id[gather.operand_ids[0]],
+                            by_id[exchange.operand_ids[0]],
+                        )
+            edge(node, gathers[-1])
+    return _fill_metadata_waits(by_id, waits, kernels, positions) or changed
 
 
 def rewrite_moe_schedule(blob: bytes) -> bytes | None:
@@ -430,7 +388,6 @@ def rewrite_moe_schedule(blob: bytes) -> bytes | None:
                 multicore_done.append(node)
         priorities: dict[int, int] = {}
         comp_changed = False
-        changed |= _pin_chunk_joins(comp, by_id)
         kernels: list[Any] = []
         layers: list[tuple[Any, Any, Any]] = []
 
@@ -516,7 +473,7 @@ def rewrite_moe_schedule(blob: bytes) -> bytes | None:
                     )
         if _fill_metadata_waits(by_id, layers, kernels, positions):
             comp_changed = changed = True
-        if _fill_slab_scatter_waits(by_id, kernels):
+        if _start_at_last_gather(by_id, kernels, positions):
             comp_changed = changed = True
         if comp_changed:
             _sort(comp, sequence, priorities)

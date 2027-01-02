@@ -845,6 +845,7 @@ def _build_fused_ep_moe_kernel(
     packed_tables=False,
     ffn_tiles=None,
     tail_barrier=True,
+    act_buffers=1,
 ):
     """Build the pallas_call and the function that invokes it.
 
@@ -855,6 +856,7 @@ def _build_fused_ep_moe_kernel(
     takes the tuned choice (ffn_tiles_for). More than one needs the
     interleaved input stream, the compute-layout buffer, the contribution
     slab and a single tile height, and keeps every transport per tile.
+    act_buffers: equal buffers the token rows arrive in, numbered end to end.
 
     tail_barrier=False drops the all-pairs barrier after the transport
     drain. Every write a peer makes into this shard during the call is
@@ -1347,9 +1349,9 @@ def _build_fused_ep_moe_kernel(
         # The full token-gather table stays in HBM. Two fixed SMEM windows
         # below stream only the rows the current expert tiles consume.
         token_gather_hbm = next(it)
-        # lhs_hbm is the ungathered token buffer [tokens, lane blocks, 128].
+        # lhs_hbm is the ungathered token buffers [tokens, lane blocks, 128].
         # The wire never ships the topk weight, so it is not an operand.
-        lhs_hbm = next(it)
+        lhs_hbm = [next(it) for _ in range(act_buffers)]
         # The activation row scale exists only where the rows were quantized.
         ls_hbm = next(it) if has_act_scale else None
         w1_hbm, w2_hbm = (next(it) for _ in range(2))
@@ -1414,7 +1416,7 @@ def _build_fused_ep_moe_kernel(
         # (_vmem_buffer), and a token row moves as its words.
         if layout_rows is not None:
             row_words = host.staged_row_words(hidden)
-            lhs_rows_hbm = lhs_hbm.bitcast(jnp.uint32)
+            lhs_rows_hbm = [ref.bitcast(jnp.uint32) for ref in lhs_hbm]
 
             def lhs_row(slot, row):
                 return lhs_vm.at[slot, pl.ds(row * row_words, row_words)]
@@ -1430,6 +1432,17 @@ def _build_fused_ep_moe_kernel(
 
             def lhs_rows(slot, rows):
                 return lhs_vm.at[slot, pl.ds(0, rows)]
+
+        def token_row(token):
+            """The HBM row of `token`, in the buffer that holds it."""
+            if act_buffers == 1:
+                return lhs_rows_hbm[0].at[token]
+            rows = lhs_hbm[0].shape[0]
+            buffer = sum(jnp.int32(token >= k * rows) for k in range(1, act_buffers))
+            # An offset per buffer folds into its address: 3 bundles a row over
+            # one buffer, where a shared token - buffer * rows takes 4.6.
+            row_refs = [ref.at[token - k * rows] for k, ref in enumerate(lhs_rows_hbm)]
+            return pl.select_ref(buffer, *row_refs)
 
         if wire_words:
             out_words = host.staged_row_words(hidden)
@@ -1779,7 +1792,7 @@ def _build_fused_ep_moe_kernel(
                             )
                         token = gather_smem[gather_offset + source_row]
                         pltpu.make_async_copy(
-                            lhs_rows_hbm.at[token],
+                            token_row(token),
                             lhs_row(slot, i * ROWBLK + r),
                             lhs_sems.at[slot],
                         ).start()
@@ -1846,7 +1859,7 @@ def _build_fused_ep_moe_kernel(
                 dst_row = group * _ISSUE_ROWS + r
                 src_row = jnp.minimum(jnp.int32(dst_row), n_rows - 1)
                 pltpu.make_async_copy(
-                    lhs_rows_hbm.at[token_gather_sm[index_at + src_row]],
+                    token_row(token_gather_sm[index_at + src_row]),
                     lhs_row(input_slot, dst_row),
                     lhs_sems.at[input_slot],
                 ).start()
@@ -2270,7 +2283,7 @@ def _build_fused_ep_moe_kernel(
                                 copy_slot * gather_window_rows + copy_offset + src_row
                             ]
                             pltpu.make_async_copy(
-                                lhs_rows_hbm.at[token],
+                                token_row(token),
                                 lhs_row(copy_input_slot, dst_row),
                                 lhs_sems.at[copy_input_slot],
                             ).start()
@@ -3078,6 +3091,8 @@ def _build_fused_ep_moe_kernel(
     # tables are there only where the build has them.
     n_inputs = (
         N_STAGING_INPUTS
+        + act_buffers
+        - 1
         + N_WEIGHT_SLABS
         + int(has_act_scale)
         + N_SCALE_TABLES * int(has_scales)
@@ -3239,7 +3254,10 @@ def _build_fused_ep_moe_kernel(
             counts.astype(jnp.int32),
             rank.astype(jnp.int32),
             token_gather.astype(jnp.int32),
-            act_q_gathered.reshape(-1, lane_blocks, HIDDEN_LANE_BLOCK),
+            *(
+                q.reshape(-1, lane_blocks, HIDDEN_LANE_BLOCK)
+                for q in jax.tree.leaves(act_q_gathered)
+            ),
             *act_scale_arg,
             w1,
             w2,

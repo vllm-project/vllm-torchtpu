@@ -333,7 +333,7 @@ def _build_op(
 
     preprocess_topology = prepare_moe_preprocessing(mesh)
     if envs.MOE_FUSED_EP_V2_DISPATCH_CHUNKS > 1:
-        # Places the last dispatch chunk's join inside the slab scatters' wait.
+        # Runs the slab scatters under the last dispatch chunk's gather.
         install_moe_schedule()
 
     key = (

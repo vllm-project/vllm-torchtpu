@@ -199,36 +199,57 @@ def test_metadata_independent_work_fills_the_metadata_wait():
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
-    "gather_cores, pinned",
-    [(("0",), ["1"]), (("1",), ["0"]), (("0", "1"), None)],
+    "gather_core, chunks, pinned", [("0", 2, "1"), ("1", 2, "0"), ("0", 1, None)]
 )
-def test_chunk_join_leaves_the_sparse_core_of_its_gather(gather_cores, pinned):
+def test_chunked_kernel_waits_last_for_its_last_gather(gather_core, chunks, pinned):
     module = Module(entry_computation_id=1)
     comp = module.computations.add(id=1)
 
-    def node(id, opcode, operands, marker, cores=()):
+    def node(id, opcode, operands, marker="", core=None):
         instruction = comp.instructions.add(id=id, name=str(id), opcode=opcode)
         instruction.operand_ids.extend(operands)
         instruction.metadata.op_name = marker
-        if cores:
+        if core:
             instruction.backend_config = json.dumps(
-                {"sparse_core_config": {"core_ids": list(cores)}}
+                {"sparse_core_config": {"core_ids": [core]}}
             ).encode()
 
-    node(1, "parameter", [], "")
-    node(2, "async-start", [1], "shard_map/all_gather", gather_cores)
+    node(20, "parameter", [])
+    node(21, "custom-call", [20] * 17, "fused_ep_moe_v2_fp4w_previous")
+    node(1, "fusion", [21], "hidden")
+    node(4, "async-start", [1], "shard_map/all_gather", gather_core)
+    node(5, "async-done", [4], "shard_map/all_gather")
+    node(2, "async-start", [1], "shard_map/all_gather", gather_core)
     node(3, "async-done", [2], "shard_map/all_gather")
-    node(4, "async-start", [3, 1], "shard_map/moe_chunk_join/mpmd_map", ("0",))
-    node(5, "async-done", [4], "")
-    comp.root_id = 5
+    node(6, "async-start", [1], "shard_map/all_gather", gather_core)
+    node(7, "async-done", [6], "shard_map/all_gather")
+    node(8, "async-start", [5], "shard_map/scatter-add", gather_core)
+    node(9, "async-done", [8], "shard_map/scatter-add")
+    node(10, "fusion", [5], "table")
+    node(11, "bitcast", [7])
+    gathers = [3, 11][:chunks]
+    node(
+        12,
+        "custom-call",
+        [10] * 10 + [9, *gathers, 9] + [1] * 4,
+        "fused_ep_moe_v2_fp4w_",
+    )
+    # The shared expert, which the kernel never reads.
+    node(13, "fusion", [1], "shared_quant")
+    node(14, "fusion", [12, 13], "shared_down")
+    comp.root_id = 14
 
     rewritten = rewrite_moe_schedule(module.SerializeToString())
     if pinned is None:
         assert rewritten is None
         return
-    by_id = {n.id: n for n in Module.FromString(rewritten).computations[0].instructions}
-    assert json.loads(by_id[4].backend_config)["sparse_core_config"] == {
-        "core_ids": pinned,
+    instructions = Module.FromString(rewritten).computations[0].instructions
+    by_id = {n.id: n for n in instructions}
+    assert json.loads(by_id[8].backend_config)["sparse_core_config"] == {
+        "core_ids": [pinned],
         "core_id_mutability": False,
     }
-    assert by_id[2].backend_config == comp.instructions[1].backend_config
+    positions = {n.id: i for i, n in enumerate(instructions)}
+    assert positions[2] < positions[4]
+    assert max(positions[9], positions[10]) < positions[7] < positions[12]
+    assert positions[6] < positions[13] < positions[9]

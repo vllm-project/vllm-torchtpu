@@ -23,10 +23,7 @@ from typing import cast
 import jax
 import jax.numpy as jnp
 from jax import lax
-from jax.experimental import pallas as pl
-from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu.kernels.fused_moe.v2.chunk_join import write_rows
 from vllm_torchtpu.kernels.fused_moe.v2.direct_all_gather import (
     direct_all_gather,
     supports_direct_all_gather,
@@ -88,23 +85,6 @@ from vllm_torchtpu.kernels.quantized_matmul.shared_expert import fp8_swiglu_mlp
 # The scoring functions the router can apply to the gate logits. These
 # mirror `layers/adapter/moe_routing._apply_scoring_fn` exactly.
 SCORING_FNS = ("softmax", "sigmoid", "sqrtsoftplus")
-
-
-def _unwritten(shape, dtype, owner):
-    """A device buffer no op writes, for a caller that writes every element.
-
-    `owner` (any array of the caller's, never read) makes each call distinct:
-    identical operand-less calls are merged into one buffer across layers,
-    and every layer's in-place writes into it after the first then cost a copy
-    of the whole buffer.
-    """
-    return pl.pallas_call(
-        lambda owner_ref, out: None,
-        out_shape=jax.ShapeDtypeStruct(shape, dtype),
-        in_specs=[pl.BlockSpec(memory_space=pl.ANY)],
-        out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
-        name="unwritten",
-    )(owner)
 
 
 def _apply_scoring_fn(logits, scoring_fn, *, specialize_softplus=False):
@@ -623,8 +603,9 @@ def fused_ep_moe_v2(
     many all-gathers of consecutive local row ranges, each fed by the row
     quantization of its own range only. A producer that computes the layer
     input range by range then has each range's gather in flight while it
-    computes the next. The chunks' gathers land end to end in one buffer and
-    only the token-gather index follows them; values are unchanged.
+    computes the next. Each gather keeps its own buffer: the token-gather
+    index counts their rows end to end and the kernel reads each row from the
+    buffer that holds it; values are unchanged.
 
     shared_expert (w13, s13, w2, s2), replicated, is the layer's per-channel
     FP8 shared expert (kernels/quantized_matmul/shared_expert.fp8_swiglu_mlp)
@@ -892,6 +873,7 @@ def fused_ep_moe_v2(
         logical_intermediate_size=logical_intermediate_size,
         **({"packed_tables": True} if use_plan_kernel else {}),
         **({} if tail_barrier else {"tail_barrier": False}),
+        act_buffers=dispatch_chunks,
     )
 
     wire_width = _exchange_layout(t_wire, topk, e_total, form.quantized_activations)[-1]
@@ -986,12 +968,6 @@ def fused_ep_moe_v2(
             q, row_scale = rows_bf16, None
         q = q.reshape(-1, hidden // HIDDEN_LANE_BLOCK, HIDDEN_LANE_BLOCK)
         return q, row_scale
-
-    def join_tail(q_g, q_tail):
-        """q_g with the last dispatch chunk's gathered rows written in."""
-        return lax.dynamic_update_slice_in_dim(
-            q_g, q_tail, (dispatch_chunks - 1) * ep * chunk_rows, 0
-        )
 
     def chunk_major_rows(rows):
         """Token numbers (shard-major) as rows of the dispatch chunks'
@@ -1234,19 +1210,15 @@ def fused_ep_moe_v2(
         bias_it,
         out_dtype,
         expert_load_l=None,
-        q_tail=None,
         shared_out=None,
     ):
         """Plan, kernel and combine over the gathered rows and payload.
 
-        q_tail, with chunked dispatch, is the last chunk's gather, not yet
-        written into q_g. shared_out is the shared expert's output for the
-        combine to fold in.
+        q_g, with chunked dispatch, is the list of the chunks' gathers.
+        shared_out is the shared expert's output for the combine to fold in.
         """
         updated_load = step_load(exchange, expert_load_l)
         if use_plan_kernel:
-            if q_tail is not None:
-                q_g = join_tail(q_g, q_tail)
             plan = routing_plan(exchange, rank_l, plan_shape)
             token_gather = plan.token_gather
             if dispatch_chunks > 1:
@@ -1324,21 +1296,14 @@ def fused_ep_moe_v2(
         # trade measures +2.80% at 2048 local tokens and negative at every
         # smaller shape, so it is taken only where the routing plan in front
         # of the collective is longer than the scatters behind it. Same bits
-        # either way; only the queue moves.
-        #
-        # With chunked dispatch the barrier holds back the last chunk's gather
-        # rather than its join into q_g: the scatters still queue behind the
-        # last gather (the earlier ones are issued under the ranges after
-        # them), and the join, a TensorCore copy reading nothing they write,
-        # is left free to run inside their wait (compilation/moe_schedule.py
-        # places it there).
-        if not use_split_sc and t_local >= AGQ_MIN_LOCAL_TOKENS:
-            if q_tail is None:
-                slab_row, q_g = lax.optimization_barrier((slab_row, q_g))
-            else:
-                slab_row, q_tail = lax.optimization_barrier((slab_row, q_tail))
-        if q_tail is not None:
-            q_g = join_tail(q_g, q_tail)
+        # either way; only the queue moves. With chunked dispatch the scatters
+        # run on the other SparseCore (compilation/moe_schedule.py).
+        if (
+            not use_split_sc
+            and dispatch_chunks == 1
+            and t_local >= AGQ_MIN_LOCAL_TOKENS
+        ):
+            slab_row, q_g = lax.optimization_barrier((slab_row, q_g))
         merged_scale_bits = None
         if use_split_sc:
             from vllm_torchtpu.kernels.fused_moe.v2.scatter import scatter_pair
@@ -1482,7 +1447,6 @@ def fused_ep_moe_v2(
         if shared_l is not None:
             with jax.named_scope("moe_shared_expert"):
                 shared_out = fp8_swiglu_mlp(x_l, *shared_l, limit=shared_limit)
-        q_tail = None
         if use_split_sc:
             from jax.experimental.compute_on import compute_on
 
@@ -1507,25 +1471,7 @@ def fused_ep_moe_v2(
                     compiler_options={"sparse_core_config": {"core_ids": [0]}},
                 )(packed).reshape(ep, layout[-1])
         else:
-            if dispatch_chunks > 1:
-                # Each chunk's gather is copied into its rows of one buffer as
-                # it lands, on the SparseCore; the last one's, which the
-                # kernel waits for, in compute_local. The buffer is never
-                # initialized (every row is written), and a concatenate
-                # instead would be one more copy of all of them after the last
-                # gather.
-                q_g = _unwritten(
-                    (ep * t_local,) + q_l[0].shape[1:], q_l[0].dtype, q_l[0]
-                )
-                for c, q in enumerate(q_l[:-1]):
-                    q_g = write_rows(
-                        q_g,
-                        lax.all_gather(q, ax, axis=0, tiled=True),
-                        c * ep * chunk_rows,
-                    )
-                q_tail = lax.all_gather(q_l[-1], ax, axis=0, tiled=True)
-            else:
-                q_g = lax.all_gather(q_l, ax, axis=0, tiled=True)
+            q_g = lax.all_gather(q_l, ax, axis=0, tiled=True)
             topk_weights, packed, local_blocks, block_hist, row_routes = select_local(
                 gate_l, hash_l, score_bias_l, row_scale_l, expert_slot_l, rank_l
             )
@@ -1545,7 +1491,6 @@ def fused_ep_moe_v2(
             bias_it,
             x_l.dtype,
             expert_load_l,
-            q_tail,
             shared_out,
         )
 
