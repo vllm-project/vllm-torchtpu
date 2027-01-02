@@ -274,6 +274,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "maybe_patch_bailing_moe_v3",
         "maybe_patch_gemma4_rmsnorm_fp8",
         "maybe_patch_gemma4_gated_mlp_fp8",
+        "maybe_install_fused_qk_norm_rope",
     ]
     gemma4_patch_entry = next(
         p
