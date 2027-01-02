@@ -64,6 +64,7 @@ from vllm_torchtpu.kernels.fused_moe.v2.host import (
     PACK4,
     TILE_M,
     U32_SUBLANE_TILE,
+    check_u32_sublane_tile,
     prefill_tile_rows,
     token_gather_smem_bytes,
     tpu_info_or_none,
@@ -1107,6 +1108,11 @@ def fused_moe_ep_unsupported_reason(
         if not isinstance(rhs_qb, int) or rhs_qb <= 0:
             return "NVFP4 fused EP requires a positive integer block size"
         # Match the packed-row geometry used by the kernel's FP4 readers.
+        if (info := tpu_info_or_none()) is not None:
+            try:
+                check_u32_sublane_tile(info)
+            except ValueError as exc:
+                return str(exc)
         packed_row_tile = U32_SUBLANE_TILE * PACK4
         if rhs_qb % packed_row_tile:
             return (

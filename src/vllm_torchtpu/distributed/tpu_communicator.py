@@ -25,17 +25,20 @@ takes the replicated branches below.
 """
 
 from collections.abc import Sequence
-from typing import Protocol, runtime_checkable
+from typing import Protocol
 
 import torch
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, get_current_vllm_config_or_none
 from vllm.distributed.device_communicators.base_device_communicator import (
     All2AllManagerBase,
     DeviceCommunicatorBase,
 )
 from vllm.distributed.parallel_state import get_dp_group, get_ep_group, get_tp_group
 
-import vllm_torchtpu.envs as envs
+from vllm_torchtpu.additional_config_flags import (
+    MOE_PACKED_DISPATCH_KEY,
+    additional_config_bool,
+)
 from vllm_torchtpu.distributed.hier_reduce_scatter import (
     agreed_refusal_reason,
     moe_combine_reduce_scatter,
@@ -61,9 +64,9 @@ def moe_collective_group(is_sequence_parallel: bool):
 class ModelAllReduce(Protocol):
     """A model's own all-reduce for the tensors of one process group.
 
-    Off by default: a model opts in through `SupportsModelAllReduce`. Every
-    other all-reduce, and every model that does not opt in, keeps vLLM's
-    all-reduce.
+    Off by default: a model's hooks give one
+    (`ModelHooks.get_model_all_reduce`). Every other all-reduce, and every
+    model whose hooks give none, keeps vLLM's all-reduce.
     """
 
     def setup(
@@ -93,16 +96,6 @@ class ModelAllReduce(Protocol):
         ...
 
 
-@runtime_checkable
-class SupportsModelAllReduce(Protocol):
-    """Capability of a top-level model class that supplies its own
-    all-reduce."""
-
-    def get_model_all_reduce(self) -> ModelAllReduce | None:
-        """The model's `ModelAllReduce`, or None for vLLM's all-reduce."""
-        ...
-
-
 class _Installed:
     def __init__(self, impl: ModelAllReduce, ranks: Sequence[int]) -> None:
         self.impl = impl
@@ -113,19 +106,17 @@ _model_all_reduce: _Installed | None = None
 
 
 def install_model_all_reduce(
-    model: torch.nn.Module, vllm_config: VllmConfig, device: torch.device
+    model: torch.nn.Module,
+    vllm_config: VllmConfig,
+    device: torch.device,
+    impl: ModelAllReduce | None,
 ) -> bool:
-    """Install the loaded model's `ModelAllReduce`, if it supplies one;
-    returns whether one is in use. Every rank loads the same model; the
-    ranks then agree, so every rank installs or none does."""
+    """Install `impl`, the `ModelAllReduce` the loaded model's hooks give
+    (`ModelHooks.get_model_all_reduce`), unless it is None; returns whether
+    one is in use. Every rank gives the same one; the ranks then agree, so
+    every rank installs or none does."""
     global _model_all_reduce
     _model_all_reduce = None
-    # nn.Module.__getattr__ makes the overlap check fire; the protocol
-    # only tests for get_model_all_reduce on the model class.
-    # pyrefly: ignore[unsafe-overlap]
-    if not isinstance(model, SupportsModelAllReduce):
-        return False
-    impl = model.get_model_all_reduce()
     if impl is None:
         return False
     ranks = impl.setup(model, vllm_config, device)
@@ -140,6 +131,18 @@ def install_model_all_reduce(
     assert ranks is not None
     _model_all_reduce = _Installed(impl, ranks)
     return True
+
+
+def installed_model_all_reduce() -> str | None:
+    """The class (module and qualified name) of the installed
+    `ModelAllReduce`, or None while vLLM's all-reduce serves every group. The
+    TPU compile cache key includes it: the compiled programs call it in place
+    of vLLM's all-reduce."""
+    installed = _model_all_reduce
+    if installed is None:
+        return None
+    cls = type(installed.impl)
+    return f"{cls.__module__}.{cls.__qualname__}"
 
 
 def _packed_dispatch_reason(
@@ -163,7 +166,8 @@ def _packed_dispatch_reason(
 def _log_unpacked_dispatch(reason: str) -> None:
     """Trace-time log; takes no symbolic values."""
     logger.info_once(
-        "TPU_MOE_PACKED_DISPATCH: the MoE dispatch keeps two all-gathers: %s.",
+        "%s: the MoE dispatch keeps two all-gathers: %s.",
+        MOE_PACKED_DISPATCH_KEY,
         reason,
     )
 
@@ -175,6 +179,10 @@ class TpuNullAll2AllManager(All2AllManagerBase):
 class TpuDeviceCommunicator(DeviceCommunicatorBase):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        # Ray DP actors share the config, not necessarily the driver's environment.
+        self._packed_dispatch = additional_config_bool(
+            get_current_vllm_config_or_none(), MOE_PACKED_DISPATCH_KEY
+        )
         # TPU performs EP dispatch/combine directly (see dispatch/combine
         # below), not through an all2all manager. The stub only satisfies
         # vLLM's DP>1 + MoE fault-tolerance probe
@@ -239,7 +247,7 @@ class TpuDeviceCommunicator(DeviceCommunicatorBase):
         group = moe_collective_group(is_sequence_parallel)
         if group is None:
             return hidden_states, router_logits
-        if envs.TPU_MOE_PACKED_DISPATCH:
+        if self._packed_dispatch:
             reason = _packed_dispatch_reason(hidden_states, router_logits)
             if reason is None:
                 # Both gathers as one: per token, the hidden state and its
