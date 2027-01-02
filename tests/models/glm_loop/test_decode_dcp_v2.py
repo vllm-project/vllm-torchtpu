@@ -1200,6 +1200,17 @@ def test_split_fp8_qkv_a_proj_build_frees_fused_and_preserves_order(
             events.append("k_rope" if q.shape[1] == 1 else "q_rope")
             return q, k
 
+    def fake_rotator(_rope, _pos, _ref):
+        events.append("rope_cos_sin")
+
+        def _apply(x: torch.Tensor) -> torch.Tensor:
+            events.append("k_rope" if x.shape[1] == 1 else "q_rope")
+            return x
+
+        return _apply
+
+    monkeypatch.setattr(decode_mla_mod, "_make_single_tensor_rotator", fake_rotator)
+
     hs = torch.ones((tokens, k_dim), dtype=torch.bfloat16)
     pos = torch.arange(tokens, dtype=torch.int32)
     prep = decode_mla_mod._prepare_decode_qkv_and_topk(
@@ -1209,6 +1220,7 @@ def test_split_fp8_qkv_a_proj_build_frees_fused_and_preserves_order(
         "quantize",
         "kv_a",
         "kv_norm",
+        "rope_cos_sin",
         "k_rope",
         "q_a",
         "q_norm",
@@ -1217,6 +1229,22 @@ def test_split_fp8_qkv_a_proj_build_frees_fused_and_preserves_order(
     ]
     assert prep.num_tokens == tokens
     assert prep.output_gate is None
+
+    # When hoist_kv=False (Cycle-1 Dual-Bank twin), rotary_emb runs once jointly.
+    events.clear()
+    prep_c1 = decode_mla_mod._prepare_decode_qkv_and_topk(
+        _FakeSharedWrapper(), pos, hs, split_qkv_a=split_mod, hoist_kv=False
+    )
+    assert events == [
+        "quantize",
+        "kv_a",
+        "kv_norm",
+        "q_a",
+        "q_norm",
+        "q_b",
+        "q_rope",
+    ]
+    assert prep_c1.num_tokens == tokens
 
 
 def test_decode_dcp2_bucket_matcher_covers_t32_and_t48(

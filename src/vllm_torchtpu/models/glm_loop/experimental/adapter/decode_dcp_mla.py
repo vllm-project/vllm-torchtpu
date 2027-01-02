@@ -38,8 +38,16 @@ from torch.tpu import pallas
 from vllm.compilation import backends as vllm_compilation_backends
 from vllm.model_executor.layers.attention.attention import get_attention_context
 from vllm.model_executor.layers.linear import DCPGroupColumnParallelLinear
+from vllm.model_executor.layers.rotary_embedding.common import (
+    rotate_gptj,
+    rotate_neox,
+)
+from vllm.model_executor.layers.rotary_embedding.deepseek_scaling_rope import (
+    DeepseekScalingRotaryEmbedding,
+)
 
 import vllm_torchtpu.envs as envs  # experimental-env-read: decode op toggles
+from vllm_torchtpu import rope_in_graph
 from vllm_torchtpu.distributed.dcp import DCP_AXIS_NAME
 from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.vllm_adapter import (
     pcp_streaming_jax_op,
@@ -54,9 +62,16 @@ from vllm_torchtpu.layers.adapter.cp_mla_attention import (
     merge_rank0_window_lse,
 )
 from vllm_torchtpu.layers.adapter.custom_ops import fp8_linear_op
-from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import VllmTPUMLAAttention
+from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import (
+    VllmDeepseekScalingRotaryEmbedding,
+    VllmTPUMLAAttention,
+)
 from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
 from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
+from vllm_torchtpu.layers.adapter.rotary_embedding import (
+    TPU_ROPE_CLASSES,
+    _apply_compact_neox_rope_fp32,
+)
 from vllm_torchtpu.layers.core.attention_interface import (
     sparse_mla_attention_dcp_unified,
     sparse_mla_attention_unified,
@@ -277,32 +292,145 @@ class _PreparedDecodeInputs:
     num_tokens: int
 
 
+def _make_single_tensor_rotator(
+    rotary_emb: Any,
+    positions: torch.Tensor,
+    ref_tensor: torch.Tensor,
+):
+    """Build a single-tensor RoPE callable sharing one ``(cos, sin)`` lookup.
+
+    Computes ``cos``/``sin`` once for ``positions`` so Shared-Indexer Decode
+    layers can rotate ``k_pe`` before ``q_a_proj`` and ``q_pe`` after
+    ``q_b_proj`` without duplicating ``cos_sin_cache.index_select`` or launching
+    extra ``pallas::rope_gptj_fp32_bitcast`` kernels. Returns ``None`` for
+    unrecognized RoPE modules so callers fall back to ``rotary_emb`` cleanly.
+    """
+    if isinstance(
+        rotary_emb, (VllmDeepseekScalingRotaryEmbedding, DeepseekScalingRotaryEmbedding)
+    ):
+        spec = getattr(rotary_emb, "_in_graph_spec", None)
+        if spec is not None:
+            cos_sin = rope_in_graph.eval_spec_cos_sin(
+                spec, positions, rotary_emb.cos_sin_cache.dtype
+            )
+        else:
+            cos_sin = rotary_emb.cos_sin_cache.index_select(0, positions)
+        cos, sin = cos_sin.chunk(2, dim=-1)
+        if rotary_emb.is_neox_style:
+            cos = torch.cat((cos, cos), dim=-1).unsqueeze(-2)
+            sin = torch.cat((sin, sin), dim=-1).unsqueeze(-2)
+            rotate_fn = rotate_neox
+        else:
+            cos = cos.repeat_interleave(2, dim=-1).unsqueeze(-2)
+            sin = sin.repeat_interleave(2, dim=-1).unsqueeze(-2)
+            rotate_fn = rotate_gptj
+        rotary_dim = rotary_emb.rotary_dim
+        head_size = rotary_emb.head_size
+
+        def _rotate_ds(x: torch.Tensor) -> torch.Tensor:
+            x_rot = x[..., :rotary_dim]
+            x_rot = x_rot * cos + rotate_fn(x_rot) * sin
+            if rotary_dim < head_size:
+                return torch.cat((x_rot, x[..., rotary_dim:]), dim=-1)
+            return x_rot
+
+        return _rotate_ds
+
+    if isinstance(rotary_emb, tuple(TPU_ROPE_CLASSES.values())):
+        spec = getattr(rotary_emb, "_in_graph_spec", None)
+        if spec is not None:
+            pos_for_freq, num_tokens = rope_in_graph._prepare_in_graph_positions(
+                positions, spec.dim_modalities, is_mrope=spec.is_mrope
+            )
+            target_dtype = (
+                ref_tensor.dtype if spec.match_query_dtype else spec.cache_dtype
+            )
+            cos_sin = rope_in_graph.eval_spec_cos_sin(spec, pos_for_freq, target_dtype)
+            cos, sin = cos_sin.chunk(2, dim=-1)
+            head_size = rotary_emb.head_size
+            rotary_dim = spec.rotary_dim
+            is_neox_style = spec.is_neox_style
+
+            def _rotate_spec(x: torch.Tensor) -> torch.Tensor:
+                return rope_in_graph.rotate_fp32(
+                    x,
+                    cos,
+                    sin,
+                    num_tokens=num_tokens,
+                    head_size=head_size,
+                    rotary_dim=rotary_dim,
+                    is_neox_style=is_neox_style,
+                )
+
+            return _rotate_spec
+
+        cos_sin_cache = rotary_emb._match_cos_sin_cache_dtype(ref_tensor)
+        pos_flat = positions.flatten()
+        num_tokens = pos_flat.shape[0]
+        cos_sin = cos_sin_cache.index_select(0, pos_flat)
+        cos, sin = cos_sin.chunk(2, dim=-1)
+        head_size = rotary_emb.head_size
+        rotary_dim = rotary_emb.rotary_dim
+        is_neox_style = rotary_emb.is_neox_style
+        if is_neox_style and cos.shape[-1] < rotary_dim // 2:
+            cos_f32 = cos.unsqueeze(1).to(torch.float32)
+            sin_f32 = sin.unsqueeze(1).to(torch.float32)
+
+            def _rotate_compact(x: torch.Tensor) -> torch.Tensor:
+                return _apply_compact_neox_rope_fp32(
+                    x.view(num_tokens, -1, head_size),
+                    rotary_dim,
+                    cos_f32,
+                    sin_f32,
+                ).reshape(x.shape)
+
+            return _rotate_compact
+
+        def _rotate_fp32(x: torch.Tensor) -> torch.Tensor:
+            return rope_in_graph.rotate_fp32(
+                x,
+                cos,
+                sin,
+                num_tokens=num_tokens,
+                head_size=head_size,
+                rotary_dim=rotary_dim,
+                is_neox_style=is_neox_style,
+            )
+
+        return _rotate_fp32
+
+    return None
+
+
 def _prepare_decode_qkv_and_topk(
     wrapper: Any,
     positions: torch.Tensor,
     hidden_states: torch.Tensor,
     *,
     split_qkv_a: _SplitFp8QkvAProj | None = None,
+    hoist_kv: bool = True,
 ) -> _PreparedDecodeInputs:
     """Compute Q/KV projections, RoPE, Top-K indices, and rank-invariant qrep views.
 
-    When ``split_qkv_a`` is present (Shared-Indexer Decode layers and their
-    weight-sharing Cycle-1 twins), ``kv_a_proj`` and ``k_pe`` RoPE are emitted
-    before ``q_a_proj`` so XLA schedules ``kv_cache_scatter`` and
-    ``sc_native_sc_gather`` ahead of ``q_a_proj`` while keeping numerics
-    bit-exact via shared ``quantize_fp8_activations``.
+    When ``split_qkv_a`` is present and ``hoist_kv`` is True (Shared-Indexer
+    Prelude, Cycle-0, and Coda Decode layers), ``kv_a_proj`` and ``k_pe`` RoPE
+    are emitted before ``q_a_proj`` using a single shared ``(cos, sin)`` lookup
+    so XLA schedules ``kv_cache_scatter`` and ``sc_native_sc_gather`` ahead of
+    ``q_a_proj`` with zero extra RoPE gathers or bitcast kernels.
     """
     if split_qkv_a is not None:
         x_q, x_scale = fp8_linear_op.quantize_fp8_activations(hidden_states)
         kv_lora = split_qkv_a.project_kv(x_q, x_scale)
         kv_c_normed, k_pe = wrapper._split_kv_lora(kv_lora)
         k_pe = k_pe.unsqueeze(1)
-        if wrapper.rotary_emb is not None:
+        rotator = (
+            _make_single_tensor_rotator(wrapper.rotary_emb, positions, k_pe)
+            if hoist_kv and wrapper.rotary_emb is not None
+            else None
+        )
+        if rotator is not None:
             k_pe_dtype = k_pe.dtype
-            # Pass non-None key for VllmDeepseekScalingRotaryEmbedding; XLA DCEs
-            # the unused first return value.
-            _, k_pe = wrapper.rotary_emb(positions, k_pe, k_pe)
-            k_pe = k_pe.to(dtype=k_pe_dtype)
+            k_pe = rotator(k_pe).to(dtype=k_pe_dtype)
 
         q_c = split_qkv_a.project_q(x_q, x_scale)
         q_c = wrapper.q_a_layernorm(q_c)
@@ -314,9 +442,15 @@ def _prepare_decode_qkv_and_topk(
             [wrapper.qk_nope_head_dim, wrapper.qk_rope_head_dim], dim=-1
         )
         if wrapper.rotary_emb is not None:
-            q_pe_dtype = q_pe.dtype
-            q_pe, _ = wrapper.rotary_emb(positions, q_pe, q_pe[:, :1, :])
-            q_pe = q_pe.to(dtype=q_pe_dtype)
+            if rotator is not None:
+                q_pe_dtype = q_pe.dtype
+                q_pe = rotator(q_pe).to(dtype=q_pe_dtype)
+            else:
+                q_pe_dtype = q_pe.dtype
+                k_pe_dtype = k_pe.dtype
+                q_pe, k_pe = wrapper.rotary_emb(positions, q_pe, k_pe)
+                q_pe = q_pe.to(dtype=q_pe_dtype)
+                k_pe = k_pe.to(dtype=k_pe_dtype)
     else:
         q_c, kv_lora, output_gate = wrapper._project_qkv_a(hidden_states)
         if q_c is not None:
@@ -1617,8 +1751,7 @@ class DecodeDCPStandardMLAAttention(VllmTPUMLAAttention):
         if self._split_qkv_a_proj is not None:
             logger.info_once(
                 "Pre-split FP8 fused_qkv_a_proj for Shared-Indexer Decode SC "
-                "gather hoisting (first layer=%s, q_lora=%d).",
-                self.layer_name,
+                "gather hoisting (q_lora=%d).",
                 ref.q_lora_rank,
             )
 
@@ -2365,7 +2498,11 @@ def forward_decode_cycle1_mla_wrapper(
     source_mla = getattr(wrapper.mla_attn, "source_mla", None)
     split_qkv_a = getattr(source_mla, "_split_qkv_a_proj", None)
     prep = _prepare_decode_qkv_and_topk(
-        wrapper, positions, hidden_states, split_qkv_a=split_qkv_a
+        wrapper,
+        positions,
+        hidden_states,
+        split_qkv_a=split_qkv_a,
+        hoist_kv=prefix_gkv is None,
     )
     attn_out = wrapper.mla_attn(
         (prep.q_nope, prep.q_pe),

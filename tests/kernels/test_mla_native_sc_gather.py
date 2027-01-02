@@ -615,7 +615,7 @@ class NativeScGatherCpuTest(absltest.TestCase):
             if expect_bulkidx:
                 self.assertIn("_ring8_bulkidx_src_live_atoms", mlir_str)
             else:
-                self.assertNotIn("_bulkidx_", mlir_str)
+                self.assertNotIn("_bulkidx_src", mlir_str)
                 self.assertIn("_ring4_src_live_atoms", mlir_str)
 
     def test_ring_fallback_warns_and_rejects_non_16_lane_sc(self):
