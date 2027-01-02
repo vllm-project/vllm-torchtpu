@@ -491,29 +491,30 @@ def test_subspace_rpa_nan_cached_kv_does_not_poison_partial_tiles(
     """Verify Subspace-RPA mask_invalid_v guards zero NaN V rows on partial tiles.
 
     The input pipeline rotates across ``configs.NUM_INPUT_SLOTS`` (3) VMEM
-    slots. With ``batch_size=1``, sequences 0..2 (``kv_len=256 == bkv_sz``)
-    populate slots 0..2 with FP8 NaN (``0x7f``) across rows ``0..254``.
+    slots. With ``batch_size=1``, sequences 0..2 (``kv_len=512 == bkv_sz``)
+    populate slots 0..2 with FP8 NaN (``0x7f``) across rows ``0..510``.
     Sequence 3 wraps back onto slot 0 and decodes into a single-page partial
-    tile (``kv_len=7 < _PAGE_SIZE=128 < bkv_sz=256``), leaving tokens
-    ``128..254`` untouched by both ``dma_kv_cache`` and ``_stitch_decode_lane``
-    on ``SEQ_ALONG_LANE`` and rows ``7..254`` untouched on
-    ``HEAD_ALONG_SUBLANE``. The ``mask_invalid_v=False`` control cases assert
-    NaNs reach sequence 3's PV without the guard, while the masked cases assert
-    sequence 3 stays finite and matches the reference.
+    tile (``kv_len=7 < _PAGE_SIZE=128`` with ``bkv_sz=512``): on
+    ``SEQ_ALONG_LANE``, ``dma_kv_cache`` covers lanes ``0..127`` and the
+    128-aligned ``dma_kv_new`` covers lanes ``128..255``, leaving lanes
+    ``256..510`` untouched with ``0x7f``; on ``HEAD_ALONG_SUBLANE``, rows
+    ``7..510`` remain ``0x7f``. The ``mask_invalid_v=False`` control cases
+    assert NaNs reach sequence 3's PV without the guard, while the masked cases
+    assert sequence 3 stays finite and matches the reference.
     """
     rng = np.random.default_rng(91)
     num_q_heads = 4
     num_kv_heads = 1
     sm_scale = _HEAD_DIM**-0.5
     # batch_size=1 with NUM_INPUT_SLOTS + 1 sequences forces sequence 3 to wrap
-    # onto slot 0 after sequence 0 fills rows 0..254 with 0x7f.
-    decode_blocks = configs.BlockSizes(bq_sz=1, bq_c_sz=1, bkv_sz=256, batch_size=1)
-    pages_per_seq = 2  # 2 * 128 = 256 == bkv_sz
+    # onto slot 0 after sequence 0 fills rows 0..510 with 0x7f.
+    decode_blocks = configs.BlockSizes(bq_sz=1, bq_c_sz=1, bkv_sz=512, batch_size=1)
+    pages_per_seq = 4  # 4 * 128 = 512 == bkv_sz
     num_poison_seqs = configs.NUM_INPUT_SLOTS  # 3
     clean_idx = num_poison_seqs
     num_seqs = num_poison_seqs + 1
     total_pages = num_seqs * pages_per_seq
-    page_table = [6, 1, 7, 2, 4, 0, 5, 3]
+    page_table = [12, 3, 14, 5, 13, 1, 15, 7, 8, 2, 10, 4, 9, 0, 11, 6]
     page_indices = jnp.asarray(page_table, dtype=jnp.int32)
 
     max_len = pages_per_seq * _PAGE_SIZE
@@ -579,8 +580,9 @@ def test_subspace_rpa_nan_cached_kv_does_not_poison_partial_tiles(
         cache_u8[pid] = 0x7F
     cache = jax.lax.bitcast_convert_type(jnp.asarray(cache_u8), jnp.float8_e4m3fn)
 
-    # Decode step: seqs 0..2 have kv_len=256 (full tile of NaNs), seq 3 has
-    # kv_len=7 (6 cached + 1 new) < _PAGE_SIZE=128 < bkv_sz=256.
+    # Decode step: seqs 0..2 have kv_len=512 (full tile of NaNs), seq 3 has
+    # kv_len=7 (6 cached + 1 new), leaving lanes 256..510 untouched on
+    # SEQ_ALONG_LANE and rows 7..510 untouched on HEAD_ALONG_SUBLANE.
     decode_kv_lens = (*([max_len] * num_poison_seqs), clean_cached_len + 1)
     q_dec = (rng.standard_normal((num_seqs, num_q_heads, _HEAD_DIM)) * 0.5).astype(
         np.float32
