@@ -1,21 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Resolve the opt-in split-SparseCore MoE backend before tracing."""
+"""Resolve the MoE activation gather's topology and the opt-in split-SparseCore
+backend before tracing."""
 
 import shlex
 from functools import cache
 
 from vllm_torchtpu import envs
-from vllm_torchtpu.kernels.fused_moe.v2.preprocessing import (
-    PreprocessTopology,
-    topology_for_coordinates,
-)
+from vllm_torchtpu.kernels.fused_moe.v2.preprocessing import topology_for_coordinates
 
 
 @cache
-def prepare_moe_preprocessing(mesh) -> PreprocessTopology | None:
-    """Retain native preprocessing on unsupported hardware or rank order."""
-    if envs.MOE_FUSED_EP_PREPROCESS_BACKEND == "native":
-        return None
+def gather_topology(mesh) -> tuple[int, int, int] | None:
+    """topology_for_coordinates of a mesh of eight TPU7x ranks, else None."""
     devices = list(mesh.devices.flat)
     if len(devices) != 8 or any(d.device_kind != "TPU7x" for d in devices):
         return None
@@ -27,7 +23,15 @@ def prepare_moe_preprocessing(mesh) -> PreprocessTopology | None:
         physical = {d.id: d for d in tpu_distributed.global_device_attributes()}
         devices = [physical[d.id] for d in devices]
     coordinates = tuple((*tuple(d.coords), int(d.core_on_chip)) for d in devices)
-    topology = topology_for_coordinates(coordinates)
+    return topology_for_coordinates(coordinates)
+
+
+@cache
+def prepare_moe_preprocessing(mesh) -> tuple[int, int, int] | None:
+    """Retain native preprocessing on unsupported hardware or rank order."""
+    if envs.MOE_FUSED_EP_PREPROCESS_BACKEND == "native":
+        return None
+    topology = gather_topology(mesh)
     if topology is None:
         return None
     flags = dict(
@@ -35,14 +39,11 @@ def prepare_moe_preprocessing(mesh) -> PreprocessTopology | None:
         for token in shlex.split(envs.LIBTPU_INIT_ARGS)
         if token.startswith("--") and "=" in token
     )
-    required = {
-        "--xla_tpu_sparse_core_all_gather_offload_min_size_in_bytes": "0",
-        "--xla_mosaic_unsafe_allow_multicore_remote_dma": "true",
-    }
-    if any(flags.get(key) != value for key, value in required.items()):
+    flag = "--xla_tpu_sparse_core_all_gather_offload_min_size_in_bytes"
+    if flags.get(flag) != "0":
         raise ValueError(
             "MOE_FUSED_EP_PREPROCESS_BACKEND=topology requires startup "
-            "LIBTPU_INIT_ARGS: " + " ".join(f"{k}={v}" for k, v in required.items())
+            f"LIBTPU_INIT_ARGS: {flag}=0"
         )
     from vllm_torchtpu.compilation.moe_schedule import install_moe_schedule
 

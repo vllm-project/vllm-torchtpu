@@ -1,9 +1,35 @@
-# Split-SparseCore MoE preprocessing
+# MoE activation gather and split-SparseCore preprocessing
+
+`kernels/fused_moe/v2/activation_all_gather.py` gathers the experts' input rows
+over the eight ranks of a 2x2x1 TPU7x host. Each rank writes its rows straight
+into both neighbour chips' HBM; half of them go on to the diagonal chip, and
+every block that lands is copied to the chip's other die. Both links carry 1.5
+ranks' rows a die, the least a 2x2 ring allows. On one v7x-8 (chained calls, us):
+
+| Rows a rank | XLA | This kernel |
+| ---: | ---: | ---: |
+| 32 | 22.7 | 20.5 |
+| 128 | 38.9 | 34.2 |
+| 256 | 61.5 | 55.5 |
+| 1,024 | 212.9 | 201.9 |
+
+Two layers use it. Both need the schedule pass below.
+
+- **Chunked prefill dispatch** (`MOE_FUSED_EP_V2_DISPATCH_CHUNKS`) of FP4 experts,
+  wherever the mesh is such a host. Elsewhere XLA's gather runs, in XLA's order, and
+  a warning says so. The pass sends the gathers one after
+  the other on SC1, then the routing exchange on SC0. The shared expert runs
+  while the exchange waits for the links, and the expert kernel starts when the
+  last gather lands. XLA's gather keeps its own order: behind it the exchange
+  takes 74 to 117 us, behind this kernel about 31.
+- **Split-SparseCore preprocessing**, the rest of this page.
+
+## Split-SparseCore preprocessing
 
 The fused EP FP4 MoE adapter supports an opt-in `topology` preprocessing
 backend for TPU7x, eight EP ranks, and an affine rank mapping over a 2x2x1
-chip topology with both dies. Unsupported topology, shape, or scratch-memory
-requirements retain native preprocessing. Other weight formats retain the
+chip topology with both dies. An unsupported topology or shape retains native
+preprocessing. Other weight formats retain the
 native path.
 
 ## Enablement
@@ -12,7 +38,7 @@ Set these before initializing the TPU runtime, preserving any other libtpu flags
 
 ```bash
 export MOE_FUSED_EP_PREPROCESS_BACKEND=topology
-export LIBTPU_INIT_ARGS="$LIBTPU_INIT_ARGS --xla_tpu_sparse_core_all_gather_offload_min_size_in_bytes=0 --xla_mosaic_unsafe_allow_multicore_remote_dma=true"
+export LIBTPU_INIT_ARGS="$LIBTPU_INIT_ARGS --xla_tpu_sparse_core_all_gather_offload_min_size_in_bytes=0"
 ```
 
 The default backend is `native`. The DSV4.1 CI serving recipe selects `topology`
@@ -22,8 +48,7 @@ The SparseCore queue-assignment compiler pass remains enabled.
 
 ## Execution and compilation
 
-A complete three-phase activation all-gather keeps its SPMEM scratch within one
-Pallas kernel. Metadata uses the native all-gather. A second Pallas kernel
+Activations use the gather above, metadata the native one. A second Pallas kernel
 scatters token indices and activation-scale bits together, with disjoint output
 ownership across vector subcores and integer add/drop semantics.
 
@@ -52,6 +77,7 @@ There is no JAX lowering monkeypatch or scheduling-group dependency.
 ## Validation and limits
 
 Validation used JAX/jaxlib 0.11.2, libtpu 0.0.50 and TorchTPU 0.2.0rc1, with
+an earlier activation gather (89.5 us at 288 rows; this one takes 61.2),
 FP4 weights, FP8 activations, EP8, 288 local tokens, hidden size 5120, 384 experts,
 top-k 6, logical intermediate size 2304 padded to 2560, and one shared expert.
 Six interleaved ABBAAB blocks each measured 30 calls. Profile counters verified

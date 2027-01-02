@@ -24,6 +24,10 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 
+from vllm_torchtpu.kernels.fused_moe.v2.activation_all_gather import (
+    activation_all_gather,
+    supports_activation_all_gather,
+)
 from vllm_torchtpu.kernels.fused_moe.v2.direct_all_gather import (
     direct_all_gather,
     supports_direct_all_gather,
@@ -69,7 +73,6 @@ from vllm_torchtpu.kernels.fused_moe.v2.plan_kernel import (
     plan_kernel_fits,
     routing_plan,
 )
-from vllm_torchtpu.kernels.fused_moe.v2.preprocessing import PreprocessTopology
 from vllm_torchtpu.kernels.fused_moe.v2.router_ops import (
     finalize_normalized_router,
     normalized_router_block_rows,
@@ -490,12 +493,13 @@ def fused_ep_moe_v2(
     stage="fused",
     routed=None,
     gather_positions=None,
-    preprocess_topology: PreprocessTopology | None = None,
+    preprocess_topology: tuple[int, int, int] | None = None,
     plan_kernel: bool = False,
     dispatch_chunks: int = 1,
     shared_expert=None,
     shared_limit=None,
     shared_output_scale=None,
+    wire_rows=None,
 ):
     """Run one MoE layer through the fused expert-parallel kernel.
 
@@ -612,6 +616,11 @@ def fused_ep_moe_v2(
     with swiglu limit shared_limit: the layer computes it on its own rows and
     returns it plus shared_output_scale times the routed output, folded into
     the combine (fused stage, unsplit token rows).
+
+    wire_rows (q [tokens, hidden // 128, 128], row scale [tokens, 1]), sharded
+    like x, is rowquant_fp8 of x from a producer that had x's rows at hand; the
+    dispatch then sends these and does not read x back to quantize it (fused
+    stage, fp8 activations, unsplit token rows).
     """
     form = weight_form(weight_format)
     rhs_qb = QB4 if rhs_qb is None else int(rhs_qb)
@@ -791,16 +800,15 @@ def fused_ep_moe_v2(
                 "hash_topk_ids are expert ids and must be an integer dtype; "
                 f"got {jnp.dtype(hash_topk_ids.dtype).name}"
             )
-    from vllm_torchtpu.kernels.fused_moe.v2.preprocessing import (
-        supports_activation_gather,
-    )
     from vllm_torchtpu.kernels.fused_moe.v2.scatter import can_scatter_pair
 
+    dispatch_chunks = int(dispatch_chunks)
     use_split_sc = (
         preprocess_topology is not None
+        and dispatch_chunks == 1
         and stage == "fused"
         and weight_format == WeightFormat.FP4
-        and supports_activation_gather(t_local * hidden)
+        and supports_activation_all_gather(t_local * hidden)
         and can_scatter_pair(
             T * topk,
             ragged_stride,
@@ -808,16 +816,13 @@ def fused_ep_moe_v2(
         )
     )
 
-    dispatch_chunks = int(dispatch_chunks)
     if dispatch_chunks > 1 and (
-        stage != "fused"
-        or use_split_sc
-        or t_local % (dispatch_chunks * U32_SUBLANE_TILE)
+        stage != "fused" or t_local % (dispatch_chunks * U32_SUBLANE_TILE)
     ):
         raise ValueError(
-            f"dispatch_chunks={dispatch_chunks} needs the fused stage without "
-            f"the split-SparseCore gather and {t_local} local rows divisible "
-            f"into chunks of whole {U32_SUBLANE_TILE}-row tiles"
+            f"dispatch_chunks={dispatch_chunks} needs the fused stage and "
+            f"{t_local} local rows divisible into chunks of whole "
+            f"{U32_SUBLANE_TILE}-row tiles"
         )
     chunk_rows = t_local // dispatch_chunks
 
@@ -832,6 +837,17 @@ def fused_ep_moe_v2(
         raise ValueError(
             "shared_expert is (w13, s13, w2, s2) with a shared_limit and a "
             "shared_output_scale, on the fused stage without token replicas"
+        )
+
+    wire_args = tuple(wire_rows or ())
+    if wire_args and (
+        stage != "fused"
+        or not form.quantized_activations
+        or len(token_layout.groups[0]) != 1
+    ):
+        raise ValueError(
+            "wire_rows are x's fp8 rows and row scales, on the fused stage "
+            "without token replicas"
         )
 
     layout = _exchange_layout(t_local, topk, e_total, form.quantized_activations)
@@ -880,7 +896,7 @@ def fused_ep_moe_v2(
 
     def unpack_operands(scales_gating_biases):
         """(w1 scale, w2 scale, gate, hash ids, score bias, expert slot,
-        expert load, shared expert, bias iterator)."""
+        expert load, shared expert, wire rows, bias iterator)."""
         # The scales come before the gating logits and the biases after
         # them, which is the operand order the scaled formats have always
         # had: a format that supplies no scales drops them out of the middle
@@ -904,6 +920,7 @@ def fused_ep_moe_v2(
         expert_slot_l = next(operands) if has_expert_slot else None
         expert_load_l = next(operands) if has_expert_load else None
         shared_l = tuple(next(operands) for _ in range(4)) if has_shared else None
+        wire_l = tuple(next(operands) for _ in wire_args)
         return (
             w1s_l,
             w2s_l,
@@ -913,10 +930,11 @@ def fused_ep_moe_v2(
             expert_slot_l,
             expert_load_l,
             shared_l,
+            wire_l,
             operands,
         )
 
-    def quantize_local(x_l, rank_l, gate_l, hash_l):
+    def quantize_local(x_l, rank_l, gate_l, hash_l, wire_l=()):
         """Split this shard's rows out of a replica group and quantize them.
 
         Returns the split gate and hash ids, the wire rows [t_local, lane
@@ -935,7 +953,11 @@ def fused_ep_moe_v2(
             # Keep this boundary only for quantized replicated inputs.
             x_l = lax.optimization_barrier(x_l)
         rows_bf16 = x_l.astype(jnp.bfloat16)
-        if dispatch_chunks > 1:
+        if wire_l:
+            q_l, row_scale_l = wire_l
+            if dispatch_chunks > 1:
+                q_l = jnp.split(q_l, dispatch_chunks)
+        elif dispatch_chunks > 1:
             # One quantization per chunk, so a chunk's gather waits on its
             # own rows only. Each chunk is quantized from a buffer of its own
             # (the barrier): a slice fused into the row quantization rounds
@@ -1296,8 +1318,8 @@ def fused_ep_moe_v2(
         # trade measures +2.80% at 2048 local tokens and negative at every
         # smaller shape, so it is taken only where the routing plan in front
         # of the collective is longer than the scatters behind it. Same bits
-        # either way; only the queue moves. With chunked dispatch the scatters
-        # run on the other SparseCore (compilation/moe_schedule.py).
+        # either way; only the queue moves. With chunked dispatch and the gather
+        # kernel the scatters run on the other SparseCore (moe_schedule.py).
         if (
             not use_split_sc
             and dispatch_chunks == 1
@@ -1440,9 +1462,12 @@ def fused_ep_moe_v2(
             expert_slot_l,
             expert_load_l,
             shared_l,
+            wire_l,
             bias_it,
         ) = unpack_operands(scales_gating_biases)
-        gate_l, hash_l, q_l, row_scale_l = quantize_local(x_l, rank_l, gate_l, hash_l)
+        gate_l, hash_l, q_l, row_scale_l = quantize_local(
+            x_l, rank_l, gate_l, hash_l, wire_l
+        )
         shared_out = None
         if shared_l is not None:
             with jax.named_scope("moe_shared_expert"):
@@ -1450,13 +1475,7 @@ def fused_ep_moe_v2(
         if use_split_sc:
             from jax.experimental.compute_on import compute_on
 
-            from vllm_torchtpu.kernels.fused_moe.v2.topology_all_gather import (
-                all_gather,
-            )
-
-            q_g = all_gather(
-                q_l, ax, (preprocess_topology.masks, preprocess_topology.wire_map)
-            )
+            q_g = activation_all_gather(q_l, ax, preprocess_topology)
             with jax.named_scope("moe_early_ag_route"):
                 topk_weights, packed, local_blocks, block_hist, row_routes = (
                     select_local(
@@ -1471,7 +1490,7 @@ def fused_ep_moe_v2(
                     compiler_options={"sparse_core_config": {"core_ids": [0]}},
                 )(packed).reshape(ep, layout[-1])
         else:
-            q_g = lax.all_gather(q_l, ax, axis=0, tiled=True)
+            q_g = gather_rows(q_l)
             topk_weights, packed, local_blocks, block_hist, row_routes = select_local(
                 gate_l, hash_l, score_bias_l, row_scale_l, expert_slot_l, rank_l
             )
@@ -1494,6 +1513,16 @@ def fused_ep_moe_v2(
             shared_out,
         )
 
+    def gather_rows(q_l):
+        """Every shard's wire rows, or the list of the dispatch chunks' gathers."""
+        if (
+            dispatch_chunks > 1
+            and preprocess_topology is not None
+            and supports_activation_all_gather(q_l[0].size * q_l[0].dtype.itemsize)
+        ):
+            return [activation_all_gather(q, ax, preprocess_topology) for q in q_l]
+        return lax.all_gather(q_l, ax, axis=0, tiled=True)
+
     def gather_exchange(packed):
         """The routing exchange [ep, width]: every shard's packed routing row.
 
@@ -1513,7 +1542,7 @@ def fused_ep_moe_v2(
     def route_fn(x_l, rank_l, w1_l, w2_l, *scales_gating_biases):
         """stage="route": the wire rows, router weights and payload."""
         del w1_l, w2_l
-        _, _, gate_l, hash_l, score_bias_l, expert_slot_l, _, _, _ = unpack_operands(
+        _, _, gate_l, hash_l, score_bias_l, expert_slot_l, *_ = unpack_operands(
             scales_gating_biases
         )
         gate_l, hash_l, q_l, row_scale_l = quantize_local(x_l, rank_l, gate_l, hash_l)
@@ -1529,7 +1558,7 @@ def fused_ep_moe_v2(
     def compute_fn(x_l, rank_l, w1_l, w2_l, *scales_gating_biases_routed):
         """stage="compute": the layer from route's outputs, rows gathered."""
         *scales_gating_biases, q_g, topk_weights, packed = scales_gating_biases_routed
-        w1s_l, w2s_l, _, _, _, _, _, _, bias_it = unpack_operands(scales_gating_biases)
+        w1s_l, w2s_l, *_, bias_it = unpack_operands(scales_gating_biases)
         # Every block of q_g carries route's padding rows; drop them so token
         # t sits at row t of the mesh-order layout the kernel indexes.
         q_g = q_g.reshape(ep, t_wire, *q_g.shape[1:])[:, :t_local].reshape(
@@ -1594,7 +1623,7 @@ def fused_ep_moe_v2(
         (P(ax),) * (5 + len(scale_args) + len(hash_args))
         + (P(ax) if row_bias else P(),) * len(score_bias_args)
         + (P(),) * (len(expert_slot_args) + len(expert_load_args) + len(shared_args))
-        + (P(ax),) * len(bias_args)
+        + (P(ax),) * (len(wire_args) + len(bias_args))
     )
     args = (
         (x, rank, w1, w2)
@@ -1605,6 +1634,7 @@ def fused_ep_moe_v2(
         + expert_slot_args
         + expert_load_args
         + shared_args
+        + wire_args
         + bias_args
     )
     if routed is not None:
@@ -1650,6 +1680,7 @@ def fused_ep_moe_v2(
         stage,
         gather_positions,
         logical_intermediate_size,
+        preprocess_topology,
         dispatch_chunks,
         bool(tail_barrier),
         has_shared
@@ -1658,6 +1689,7 @@ def fused_ep_moe_v2(
             float(shared_limit),
             float(shared_output_scale),
         ),
+        bool(wire_args),
     )
     body, out_specs = {
         "fused": (local_fn, (P(ax), P()) if has_expert_load else P(ax)),

@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 
 from vllm_torchtpu.kernels.deepseek_v41.mhc import shifted_post_pre_rms as mhc
+from vllm_torchtpu.kernels.fused_moe.v2.kernel import rowquant_fp8
 
 M, D = 4, 5120
 
@@ -194,11 +195,16 @@ def test_one_gate_block_matches_the_wide_form_bitwise():
 
 
 @pytest.mark.skipif("jax.default_backend() != 'tpu'", reason="TPU7x mHC kernel")
-@pytest.mark.parametrize("tokens", [256, 384])
-def test_multi_tile_rows_match_single_tiles(tokens):
+@pytest.mark.parametrize("tokens, ranges", [(256, 1), (384, 1), (2048, 2)])
+def test_multi_tile_rows_match_single_tiles(tokens, ranges):
     # Rows are independent: each 128-token tile of a multi-tile call (even
-    # and odd tile counts) must equal that 128-row block run as its own call.
+    # and odd tile counts), or of a batch run in row ranges, must equal that
+    # 128-row block run as its own call. The ranges' wire rows and scales must
+    # be XLA's rowquant_fp8 of the value, in zero, nonfinite and tiny rows too.
     x, flat, post, comb, pre, weight, scale, base, norm = _inputs(tokens)
+    for i, fill in enumerate((0.0, jnp.nan, 1e-37)):
+        row = i * (tokens // 3)
+        x, flat = x.at[row].set(fill), flat.at[row].set(fill)
     layout = {
         "unpadded_gates": True,
         "gate_input_mode": mhc.GateInputMode.HBM,
@@ -206,21 +212,44 @@ def test_multi_tile_rows_match_single_tiles(tokens):
         "fused_gates": True,
     }
 
-    def seam(x, flat, post, comb, pre):
+    def seam(x, flat, post, comb, pre, **kw):
+        kw |= layout
         return mhc.shifted_post_pre_rms(
-            x, flat, post, comb, weight, scale, base, pre, norm_weight=norm, **layout
+            x, flat, post, comb, weight, scale, base, pre, norm_weight=norm, **kw
+        )
+
+    def ranged(x, flat, post, comb, pre):
+        outs, batch_out = [], ()
+        for start in range(0, tokens, tokens // ranges):
+            r = slice(start, start + tokens // ranges)
+            args = x[r], flat, post[r], comb[r], pre[r]
+            out = seam(*args, row_start=start, batch_out=batch_out)
+            batch_out = out[0], out[3]
+            outs.append(out[1:3] + out[4:])
+        post, comb, *rest = (jnp.concatenate(parts) for parts in zip(*outs))
+        return batch_out[0], post, comb, batch_out[1], *rest
+
+    def assert_same_bits(a, b):
+        a, b = (jnp.where(jnp.isnan(v), jnp.nan, v) for v in (a, b))
+        np.testing.assert_array_equal(
+            np.ascontiguousarray(a).view(np.uint8),
+            np.ascontiguousarray(b).view(np.uint8),
         )
 
     run = jax.jit(seam)
-    full = run(x, flat, post, comb, pre)
+    full = (run if ranges == 1 else jax.jit(ranged))(x, flat, post, comb, pre)
     for start in range(0, tokens, 128):
         rows = slice(start, start + 128)
         block = run(x[rows], flat[rows], post[rows], comb[rows], pre[rows])
-        for f, b in zip(full, block, strict=True):
-            np.testing.assert_array_equal(
-                np.ascontiguousarray(f[rows]).view(np.uint8),
-                np.ascontiguousarray(b).view(np.uint8),
-            )
+        for f, b in zip(full[:5], block, strict=True):
+            assert_same_bits(f[rows], b)
+    if ranges > 1:
+        # bf16 roundings kept between ops, as torch_tpu compiles the dispatch.
+        options = {"xla_allow_excess_precision": False}
+        quantize = jax.jit(rowquant_fp8, compiler_options=options)
+        rows_fp8, row_scales = quantize(full[3])
+        assert_same_bits(full[5], rows_fp8.reshape(tokens, -1, 128))
+        assert_same_bits(full[6], row_scales[:, 0])
 
 
 @pytest.mark.skipif("jax.default_backend() != 'tpu'", reason="TPU7x mHC kernel")

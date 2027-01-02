@@ -13,6 +13,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.deepseek_v41.cost_estimates import latency_cost_estimate
+from vllm_torchtpu.kernels.fused_moe.v2.kernel import FP8, rowquant_fp8
 
 # Measured call time of the seam: fixed part and per-row part (us).
 _US_FIXED = 3.5
@@ -93,8 +94,8 @@ def shifted_post_pre_rms(
     early_prep: bool = False,
     fused_gates: bool = False,
     row_start: int | None = None,
-    residual_out: jax.Array | None = None,
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    batch_out: tuple[jax.Array, ...] = (),
+) -> tuple[jax.Array, ...]:
     """Update residuals and collapse with incoming pre; predict gates separately.
 
     TPU7x: M=4, D=5120, positive local T divisible by 16 (by 32 uses 32-token
@@ -122,17 +123,20 @@ def shifted_post_pre_rms(
 
     ``row_start`` (static) runs the rows [row_start, row_start + T) of a
     longer batch: ``x`` and the gates are those rows, ``flat`` is the whole
-    batch's residual, read in place, and the new residual is written into
-    the same rows of a whole-batch buffer -- ``residual_out`` (donated), or
-    a fresh one whose other rows are left unwritten. The other results are
-    the T rows'. Rows are independent, so each row's bits are the whole
-    call's.
+    batch's residual, read in place, and the new residual and value are
+    written into the same rows of whole-batch buffers -- ``batch_out``
+    (donated), or fresh ones whose other rows are left unwritten. The other
+    results are the T rows'. Rows are independent, so each row's bits are the
+    whole call's. Such a call also returns its value rows as the expert
+    dispatch sends them, rowquant_fp8's FP8 rows [T, D/128, 128] and scales
+    [T], so the dispatch does not wait for passes that read the value back.
     """
     t, d = x.shape
     total = t if row_start is None else flat.shape[0]
     row0 = 0 if row_start is None else row_start
-    if row_start is None and residual_out is not None:
-        raise ValueError("residual_out is written only by a row_start call")
+    wire = row_start is not None
+    if batch_out and not wire:
+        raise ValueError("batch_out is written only by a row_start call")
     if not 0 <= row0 <= total - t:
         raise ValueError(f"rows [{row0}, +{t}) outside a {total}-token residual")
     token_tile = _token_tile(t)
@@ -165,9 +169,8 @@ def shifted_post_pre_rms(
         tuning.collapse_columns,
     )
     assert flat.shape == (total, width) and pre.shape == (t, m)
-    assert residual_out is None or (
-        residual_out.shape == flat.shape and residual_out.dtype == flat.dtype
-    )
+    for out, size in zip(batch_out, (width, d)):
+        assert out.shape == (total, size) and out.dtype == flat.dtype
     assert post.shape in ((t, m), (t, m, 1)) and comb.shape == (t, m, m)
     assert x.dtype == flat.dtype == jnp.bfloat16
     assert post.dtype == comb.dtype == pre.dtype == jnp.float32
@@ -200,11 +203,13 @@ def shifted_post_pre_rms(
         gate_param_refs,
         yh,
         vh,
+        wire_outputs,
         mh,
         sh,
         gate_outputs,
         output_y,
         output_v,
+        output_wire,
         output_sems,
         input_x,
         input_residual,
@@ -338,8 +343,8 @@ def shifted_post_pre_rms(
             store_vector(finish_projection(projected), mh, tile_index * tile)
 
         if tile % 128 != 0:
-            mh[...] = jnp.zeros((mixes, gate_tokens), jnp.float32)
-            sh[...] = jnp.zeros((1, gate_tokens), jnp.float32)
+            for ref in (mh, sh, *wire_outputs[1:]):
+                ref[...] = jnp.zeros(ref.shape, ref.dtype)
         projection_buf[...] = jnp.zeros((tile, 128), dtype=jnp.float32)
 
         def input_copies(tile_index):
@@ -358,15 +363,15 @@ def shifted_post_pre_rms(
 
         def output_copy(tile_index, component):
             slot = tile_index % output_buffers
-            rows = pl.ds((row0, 0)[component] + tile_index * tile, tile)
-            source = (output_y, output_v)[component]
-            target = (yh, vh)[component]
+            rows = pl.ds((row0, row0, 0)[component] + tile_index * tile, tile)
+            source = (output_y, output_v, *output_wire[:1])[component]
+            target = (yh, vh, *wire_outputs[:1])[component]
             return pltpu.make_async_copy(
                 source.at[slot], target.at[rows, :], output_sems.at[slot, component]
             )
 
         def output_copies(tile_index):
-            return tuple(output_copy(tile_index, component) for component in range(2))
+            return tuple(output_copy(tile_index, component) for component in streams)
 
         def run_tile(tile_index, xr, rr, yr, vr):
             previous_projected = projection_buf[...]
@@ -426,6 +431,11 @@ def shifted_post_pre_rms(
                         columns=columns,
                         eps=norm_eps,
                     )
+                if wire:
+                    rows_fp8, output_wire[1][r, :] = rowquant_fp8(vr[r, :])
+                    output_wire[0][tile_index % output_buffers, r] = rows_fp8.reshape(
+                        group, d // 128, 128
+                    )
             if num_tiles > 1:
                 # Unconditional on the last tile too: a branch here would stop
                 # the scheduler overlapping it with the tile's MXU work.
@@ -435,6 +445,8 @@ def shifted_post_pre_rms(
                 )
 
             store_vector(sbuf[...].T, sh, tile_index * tile)
+            if wire:
+                store_vector(output_wire[1][...].T, wire_outputs[1], tile_index * tile)
             if weight_chunks == 1:
 
                 @pl.when(tile_index == 0)
@@ -445,8 +457,8 @@ def shifted_post_pre_rms(
                 # Unchunked, behind the weight read: started earlier, these
                 # writes share the DMA queue with it and delay the projection.
                 # Chunked, here (before the first chunk wait) measured best.
-                output_copy(tile_index, 0).start()
-                output_copy(tile_index, 1).start()
+                for copy in output_copies(tile_index):
+                    copy.start()
             projection_buf[...] = project(yr)
             if num_tiles > 1:  # a single tile has no previous projection
                 store_projection(previous_projected, jnp.maximum(tile_index - 1, 0))
@@ -608,6 +620,7 @@ def shifted_post_pre_rms(
         jax.lax.while_loop(lambda state: state[1], run, (jnp.int32(0), jnp.bool_(True)))
         drain()
 
+    streams = range(3 if wire else 2)  # output DMAs of a tile
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     seam = pl.BlockSpec(memory_space=pl.ANY) if unpinned_seam_inputs else hbm
@@ -652,24 +665,28 @@ def shifted_post_pre_rms(
         gate_out_specs, gate_out_shapes = [], []
         gate_extra_scratch = [(), (), ()]
 
-    alias_args = () if residual_out is None else (residual_out,)
-
     def wrapped(*refs):
         # Logits leave as outputs for the separate gate kernel, else stay in scratch.
-        # A donated residual_out is the residual output's own buffer.
-        inputs, rest = refs[:8], refs[8 + len(alias_args) :]
+        # A donated batch_out is the residual and value outputs' own buffers.
+        inputs, rest = refs[:8], refs[8 + len(batch_out) :]
         if fused_gates:
-            yh, vh, *gate_outputs = rest[:5]
-            *scratch, mh, sh = rest[5:]
+            yh, vh, wire_outputs, *gate_outputs = rest[:6]
+            *scratch, mh, sh = rest[6:]
         else:
-            yh, vh, mh, sh, *scratch = rest
+            yh, vh, wire_outputs, mh, sh, *scratch = rest
             gate_outputs = ()
-        kernel(*inputs, yh, vh, mh, sh, tuple(gate_outputs), *scratch)
+        kernel(*inputs, yh, vh, wire_outputs, mh, sh, tuple(gate_outputs), *scratch)
 
     scratch_shapes = [
         pltpu.VMEM((output_buffers, tile, width), jnp.bfloat16),
         pltpu.VMEM((output_buffers, tile, d), jnp.bfloat16),
-        pltpu.SemaphoreType.DMA((output_buffers, 2)),
+        (
+            pltpu.VMEM((output_buffers, tile, d // 128, 128), FP8),
+            pltpu.VMEM((tile, 1), jnp.float32),
+        )
+        if wire
+        else (),
+        pltpu.SemaphoreType.DMA((output_buffers, len(streams))),
         pltpu.VMEM((input_buffers, tile, d), jnp.bfloat16),
         pltpu.VMEM((input_buffers, tile, width), jnp.bfloat16),
         pltpu.SemaphoreType.DMA((input_buffers, 2)),
@@ -698,15 +715,23 @@ def shifted_post_pre_rms(
         in_specs=[seam, hbm, gate_spec, gate_spec, gate_spec, hbm]
         + [tuple(pl.BlockSpec(memory_space=pltpu.HBM) for _ in norm_args)]
         + [tuple(hbm for _ in param_args)]
-        + [hbm] * len(alias_args),
-        out_specs=[hbm, hbm] + [vmem] * len(logit_outputs) + gate_out_specs,
+        + [hbm] * len(batch_out),
+        out_specs=[hbm, hbm, (hbm, vmem) if wire else ()]
+        + [vmem] * len(logit_outputs)
+        + gate_out_specs,
         out_shape=[
             # Pinned at decode sizes: the next seam reads it from HBM, and the
             # smaller scoped VMEM otherwise lets XLA stage it through VMEM.
             pltpu.HBM((total, width), flat.dtype)
             if unpinned_seam_inputs
             else jax.ShapeDtypeStruct((total, width), flat.dtype),
-            jax.ShapeDtypeStruct((t, d), flat.dtype),
+            jax.ShapeDtypeStruct((total, d), flat.dtype),
+            (
+                jax.ShapeDtypeStruct((t, d // 128, 128), FP8),
+                jax.ShapeDtypeStruct((1, gate_tokens), jnp.float32),
+            )
+            if wire
+            else (),
         ]
         + logit_outputs
         + gate_out_shapes,
@@ -718,11 +743,11 @@ def shifted_post_pre_rms(
             allow_input_fusion=(False, False, False, False, False, False)
             + (False,) * len(norm_args)
             + (False,) * len(param_args)
-            + (False,) * len(alias_args),
+            + (False,) * len(batch_out),
         ),
-        input_output_aliases=(
-            {6 + len(norm_args) + len(param_args): 0} if alias_args else {}
-        ),
+        input_output_aliases={
+            6 + len(norm_args) + len(param_args) + i: i for i in range(len(batch_out))
+        },
     )(
         pltpu.with_memory_space_constraint(x, pltpu.HBM)
         if constrain_activations_to_hbm and not unpinned_seam_inputs
@@ -734,16 +759,15 @@ def shifted_post_pre_rms(
         pltpu.with_memory_space_constraint(weight, pltpu.HBM),
         tuple(pltpu.with_memory_space_constraint(arg, pltpu.HBM) for arg in norm_args),
         param_args,
-        *(pltpu.with_memory_space_constraint(arg, pltpu.HBM) for arg in alias_args),
+        *(pltpu.with_memory_space_constraint(arg, pltpu.HBM) for arg in batch_out),
     )
-    residual, value = outputs[:2]
+    residual, value, wire_outputs, *outputs = outputs
     if fused_gates:
         new_pre, new_post, new_comb = (
-            gate.T if gate.ndim == 2 else gate.transpose(2, 0, 1)
-            for gate in outputs[2:]
+            gate.T if gate.ndim == 2 else gate.transpose(2, 0, 1) for gate in outputs
         )
     else:
-        mix_values, square = outputs[2:]
+        mix_values, square = outputs
         new_pre, new_post, new_comb = _pre_gates(
             mix_values,
             square,
@@ -757,7 +781,11 @@ def shifted_post_pre_rms(
             sinkhorn_repeat=sinkhorn_repeat,
             tokens=t if gate_width == t else None,
         )
-    return (residual, new_post[:t, :, None], new_comb[:t], value, new_pre[:t])
+    results = (residual, new_post[:t, :, None], new_comb[:t], value, new_pre[:t])
+    if wire:
+        rows_fp8, row_scales = wire_outputs
+        results += (rows_fp8, row_scales[0, :t])
+    return results
 
 
 # Mosaic's internal scratch on top of the declared scratch at decode sizes.

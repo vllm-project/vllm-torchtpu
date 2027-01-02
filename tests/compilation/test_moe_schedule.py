@@ -104,7 +104,7 @@ def test_independent_multicore_gather_finishes_before_split_moe(gather_first):
     node(1, "parameter")
     if gather_first:
         gather()
-    node(2, "async-start", [1], "topology_three_phase_ag", ("1",))
+    node(2, "async-start", [1], "activation_all_gather", ("1",))
     node(3, "async-done", [2])
     node(4, "custom-call", [1], "moe_early_ag_route")
     node(5, "async-start", [4], "all_gather", ("0",))
@@ -156,7 +156,7 @@ def test_metadata_independent_work_fills_the_metadata_wait():
     node(1, "parameter")
     node(20, "custom-call", [1] * 17, "fused_ep_moe_v2_fp4w_previous")
     node(21, "fusion", [20], "hidden")
-    node(2, "async-start", [21], "topology_three_phase_ag", ("1",))
+    node(2, "async-start", [21], "activation_all_gather", ("1",))
     node(3, "async-done", [2])
     node(4, "custom-call", [21], "moe_early_ag_route")
     node(5, "async-start", [4], "all_gather", ("0",))
@@ -199,57 +199,59 @@ def test_metadata_independent_work_fills_the_metadata_wait():
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
-    "gather_core, chunks, pinned", [("0", 2, "1"), ("1", 2, "0"), ("0", 1, None)]
+    "gather, reordered", [("activation_all_gather", True), ("all_gather", False)]
 )
-def test_chunked_kernel_waits_last_for_its_last_gather(gather_core, chunks, pinned):
+def test_chunked_gathers_leave_before_the_routing_exchange(gather, reordered):
     module = Module(entry_computation_id=1)
     comp = module.computations.add(id=1)
 
-    def node(id, opcode, operands, marker="", core=None):
+    def node(id, opcode, operands, marker="", cores=("0",)):
         instruction = comp.instructions.add(id=id, name=str(id), opcode=opcode)
         instruction.operand_ids.extend(operands)
         instruction.metadata.op_name = marker
-        if core:
+        if opcode == "async-start":
             instruction.backend_config = json.dumps(
-                {"sparse_core_config": {"core_ids": [core]}}
+                {"sparse_core_config": {"core_ids": list(cores)}}
             ).encode()
 
     node(20, "parameter", [])
     node(21, "custom-call", [20] * 17, "fused_ep_moe_v2_fp4w_previous")
-    node(1, "fusion", [21], "hidden")
-    node(4, "async-start", [1], "shard_map/all_gather", gather_core)
+    node(1, "fusion", [21], "wire_rows")
+    # The routing exchange, its table and its slab scatter.
+    node(4, "async-start", [1], "shard_map/all_gather")
     node(5, "async-done", [4], "shard_map/all_gather")
-    node(2, "async-start", [1], "shard_map/all_gather", gather_core)
-    node(3, "async-done", [2], "shard_map/all_gather")
-    node(6, "async-start", [1], "shard_map/all_gather", gather_core)
-    node(7, "async-done", [6], "shard_map/all_gather")
-    node(8, "async-start", [5], "shard_map/scatter-add", gather_core)
+    node(8, "async-start", [5], "shard_map/scatter-add")
     node(9, "async-done", [8], "shard_map/scatter-add")
     node(10, "fusion", [5], "table")
+    # The activation gathers.
+    node(2, "async-start", [1], f"shard_map/{gather}/compute_on")
+    node(3, "async-done", [2])
+    node(6, "async-start", [1], f"shard_map/{gather}/compute_on")
+    node(7, "async-done", [6])
     node(11, "bitcast", [7])
-    gathers = [3, 11][:chunks]
-    node(
-        12,
-        "custom-call",
-        [10] * 10 + [9, *gathers, 9] + [1] * 4,
-        "fused_ep_moe_v2_fp4w_",
-    )
+    operands = [10] * 10 + [9, 3, 11, 9] + [1] * 4
+    node(12, "custom-call", operands, "fused_ep_moe_v2_fp4w_")
     # The shared expert, which the kernel never reads.
-    node(13, "fusion", [1], "shared_quant")
-    node(14, "fusion", [12, 13], "shared_down")
+    node(13, "fusion", [1], "shared_expert")
+    # An unrelated offload on both SparseCores.
+    node(15, "async-start", [21], "read_cache_values/gather", ["0", "1"])
+    node(16, "async-done", [15])
+    node(14, "fusion", [12, 13, 16], "shared_add")
     comp.root_id = 14
 
     rewritten = rewrite_moe_schedule(module.SerializeToString())
-    if pinned is None:
+    if not reordered:
         assert rewritten is None
         return
     instructions = Module.FromString(rewritten).computations[0].instructions
     by_id = {n.id: n for n in instructions}
-    assert json.loads(by_id[8].backend_config)["sparse_core_config"] == {
-        "core_ids": [pinned],
-        "core_id_mutability": False,
-    }
-    positions = {n.id: i for i, n in enumerate(instructions)}
-    assert positions[2] < positions[4]
-    assert max(positions[9], positions[10]) < positions[7] < positions[12]
-    assert positions[6] < positions[13] < positions[9]
+    cores = {2: "1", 6: "1", 4: "0", 8: "0"}
+    for start, core in cores.items():
+        assert json.loads(by_id[start].backend_config)["sparse_core_config"] == {
+            "core_ids": [core],
+            "core_id_mutability": False,
+        }
+    at = {n.id: i for i, n in enumerate(instructions)}
+    assert at[16] < at[2] < at[6] < at[4] < at[5]
+    assert at[13] < at[5]
+    assert max(at[9], at[10]) < at[7] < at[12]

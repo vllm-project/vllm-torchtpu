@@ -980,6 +980,15 @@ class DeferredOutputProjection(NamedTuple):
     sb: torch.Tensor
 
 
+class WireRowsInput(NamedTuple):
+    """An FFN input [T, D] and the same rows as the expert dispatch sends them
+    (rowquant_fp8): FP8 [T, D/128, 128] with f32 row scales [T, 1]."""
+
+    value: torch.Tensor
+    rows: torch.Tensor
+    row_scales: torch.Tensor
+
+
 def shifted_post_pre_ranges(
     x,
     residual,
@@ -1003,7 +1012,8 @@ def shifted_post_pre_ranges(
 ):
     """``shifted_post_pre`` with fused RMS; an x the attention left unprojected
     (DeferredOutputProjection) is projected and mixed range by range in one op,
-    so each range's FFN input is ready before the next range is projected."""
+    so each range's FFN input is ready before the next range is projected. The
+    FFN input is then a WireRowsInput."""
     if not isinstance(x, DeferredOutputProjection):
         return shifted_post_pre(
             x,
@@ -1028,7 +1038,7 @@ def shifted_post_pre_ranges(
         )
     if stream is not None or reduce_results or norm_weight is None or pre_mix is None:
         raise ValueError("ranged FFN entry needs TP1, the FFN norm and a pre-mix")
-    flat_new, post_mix, comb_mix, value, next_pre = get_ffn_entry_op()(
+    flat_new, post_mix, comb_mix, value, next_pre, *wire = get_ffn_entry_op()(
         x.output,
         x.wa,
         x.sa,
@@ -1054,4 +1064,4 @@ def shifted_post_pre_ranges(
         aux = _residual_mean(residual)
     else:
         aux = value.new_empty(0, value.shape[-1])
-    return residual, post_mix, comb_mix, value, next_pre, aux
+    return residual, post_mix, comb_mix, WireRowsInput(value, *wire), next_pre, aux

@@ -1,19 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Eligibility and physical rank mapping for split-SparseCore preprocessing."""
-
-from dataclasses import dataclass
-
-
-@dataclass(frozen=True)
-class PreprocessTopology:
-    masks: tuple[int, int, int]
-    wire_map: tuple[int, int, int, int]
+"""Physical rank mapping for the activation gather and the split-SparseCore plan."""
 
 
 def topology_for_coordinates(
     coordinates: tuple[tuple[int, int, int, int], ...],
-) -> PreprocessTopology | None:
-    """Require an affine rank map over two adjacent X/Y chips and both dies."""
+) -> tuple[int, int, int] | None:
+    """What a rank is xor-ed with to reach its X neighbour, its Y neighbour and
+    the chip's other die; None unless eight ranks fill a 2 x 2 x 1 host so."""
     if len(coordinates) != 8 or len(set(coordinates)) != 8:
         return None
     minima = tuple(min(c[a] for c in coordinates) for a in range(3))
@@ -34,25 +27,4 @@ def topology_for_coordinates(
         if len(peers) != 1:
             return None
         masks.append(peers.pop())
-    wire = tuple(d + 2 * x + 4 * y for x, y, _, d in keys)
-    origin = wire[0]
-    deltas = tuple(wire[i] ^ origin for i in (1, 2, 4))
-    if any(
-        value
-        != origin
-        ^ ((i & 1) * deltas[0])
-        ^ (((i >> 1) & 1) * deltas[1])
-        ^ (((i >> 2) & 1) * deltas[2])
-        for i, value in enumerate(wire)
-    ):
-        return None
-    return PreprocessTopology(
-        (masks[0], masks[1], masks[2]), (origin, deltas[0], deltas[1], deltas[2])
-    )
-
-
-def supports_activation_gather(local_bytes: int) -> bool:
-    # Four colors hold all eight ranks, with half the local input per batch.
-    # Bound explicit SPMEM to the 32 MiB scoped allocation on TPU7x. Each
-    # chunk must also satisfy the packed 1D HBM layout's 1024-byte tiling.
-    return 0 < 4 * local_bytes <= 32 * 1024 * 1024 and local_bytes % (8 * 1024) == 0
+    return masks[0], masks[1], masks[2]

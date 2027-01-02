@@ -8,11 +8,13 @@ from vllm.model_executor.models.utils import extract_layer_index
 from vllm.models.deepseek_v4.nvidia import model as v4_upstream
 from vllm.models.deepseek_v41.nvidia.model import DeepseekV4MoE
 
+from vllm_torchtpu.layers.adapter.fused_moe_ep import FUSED_MOE_EP_WIRE_ROWS_ATTR
 from vllm_torchtpu.layers.adapter.quantization.deepseek_v4_fp8 import (
     VllmDeepseekV4Fp8Config,
 )
 from vllm_torchtpu.layers.adapter.upstream_bindings import device_hooks
 from vllm_torchtpu.models.vllm.deepseek_v4.layers import DeepseekV4MLP
+from vllm_torchtpu.models.vllm.deepseek_v41.common.mhc import WireRowsInput
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
@@ -103,4 +105,12 @@ class DeepseekV41MoE(DeepseekV4MoE):
             # the runner gathers those over the EP group (TpuDeviceCommunicator)
             # but passes input_ids through as this rank's shard.
             input_ids = get_ep_group().all_gather(input_ids, dim=0)
-        return super().forward(hidden_states, input_ids, mega_gate_metadata)
+        if not isinstance(hidden_states, WireRowsInput):
+            return super().forward(hidden_states, input_ids, mega_gate_metadata)
+        # The MoE runner between here and the op passes on one input tensor.
+        value, *wire_rows = hidden_states
+        experts = self.experts.routed_experts
+        setattr(experts, FUSED_MOE_EP_WIRE_ROWS_ATTR, tuple(wire_rows))
+        out = super().forward(value, input_ids, mega_gate_metadata)
+        setattr(experts, FUSED_MOE_EP_WIRE_ROWS_ATTR, None)
+        return out

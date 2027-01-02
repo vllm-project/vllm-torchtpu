@@ -10,6 +10,7 @@ import torch
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.deepseek_v41.mhc import shifted_post_pre_rms
+from vllm_torchtpu.kernels.fused_moe.v2.kernel import rowquant_fp8
 
 _post_pre_rms_op = None
 _ffn_entry_op = None
@@ -189,16 +190,21 @@ def _ffn_entry_jax(
     post_multiplier: float,
     repeats: int,
     norm_eps: float,
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     """wo_b(wo_a(o)) then the FFN's shifted mHC with fused RMS, in the row
     ranges ffn_entry_ranges gives this token count (a static shape here, so
     the torch graph never branches on it).
 
     Each range's output projection and mHC are their own calls, so the
     range's FFN input exists, and its expert dispatch can start, before the
-    next range is projected. The residual of every range is written in place
-    into one buffer; the per-row results are the whole batch's, bit for bit.
-    One range is the attention's own projection and the mHC op, unchanged.
+    next range is projected. The residual and value of every range are written
+    in place into one buffer each; the per-row results are the whole batch's,
+    bit for bit. One range is the attention's own projection and the mHC op,
+    unchanged.
+
+    After the mHC op's five results come the value's rows as the expert
+    dispatch sends them (rowquant_fp8): FP8 rows [T, D/128, 128] and f32 row
+    scales [T, 1].
     """
     from vllm_torchtpu.kernels.deepseek_v41 import output_projection
 
@@ -209,7 +215,7 @@ def _ffn_entry_jax(
             _project_out,
         )
 
-        return _post_pre_rms_jax(
+        out = _post_pre_rms_jax(
             _project_out(o, wa, sa, wb, sb),
             flat,
             post,
@@ -226,15 +232,17 @@ def _ffn_entry_jax(
             repeats,
             norm_eps,
         )
+        rows_fp8, row_scales = rowquant_fp8(out[3])
+        return *out, rows_fp8.reshape(tokens, -1, 128), row_scales
     rows = tokens // ranges
-    residual = None
+    batch_out: tuple[jax.Array, ...] = ()
     outs = []
     for r in range(ranges):
         start = r * rows
         x = output_projection.fused_output_projection(
             o, wa, sa.reshape(-1), wb, sb, row_start=start, rows=rows
         )
-        residual, *rest = shifted_post_pre_rms.shifted_post_pre_rms(
+        out = shifted_post_pre_rms.shifted_post_pre_rms(
             x,
             flat,
             post[start : start + rows],
@@ -251,14 +259,16 @@ def _ffn_entry_jax(
             norm_weight=norm_weight,
             norm_eps=norm_eps,
             row_start=start,
-            residual_out=residual,
+            batch_out=batch_out,
             **_gate_layout(),
         )
-        outs.append(rest)
-    post_mix, comb_mix, value, next_pre = (
+        batch_out = (out[0], out[3])
+        outs.append(out[1:3] + out[4:])
+    residual, value = batch_out
+    post_mix, comb_mix, next_pre, rows_fp8, row_scales = (
         jnp.concatenate(parts) for parts in zip(*outs, strict=True)
     )
-    return residual, post_mix, comb_mix, value, next_pre
+    return residual, post_mix, comb_mix, value, next_pre, rows_fp8, row_scales[:, None]
 
 
 def ffn_entry_ranges(tokens: int) -> int:
@@ -302,12 +312,15 @@ def initialize_ffn_entry() -> None:
 
     def fake(o, wa, sa, wb, sb, flat, post, comb, weight, scale, base, pre, *args):
         tokens, mult = pre.shape
+        dim = flat.shape[1] // mult
         return (
             torch.empty_like(flat),
             scale.new_empty((tokens, mult, 1)),
             scale.new_empty((tokens, mult, mult)),
-            flat.new_empty((tokens, flat.shape[1] // mult)),
+            flat.new_empty((tokens, dim)),
             scale.new_empty((tokens, mult)),
+            flat.new_empty((tokens, dim // 128, 128), dtype=torch.float8_e4m3fn),
+            scale.new_empty((tokens, 1)),
         )
 
     _ffn_entry_op.register_fake(fake)

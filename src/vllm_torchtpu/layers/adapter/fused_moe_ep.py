@@ -153,10 +153,7 @@ SPLIT_EXCHANGE_MOE_ATTR = "_split_exchange_moe"
 def prefill_dispatch_chunks(tokens: int) -> int:
     """All-gathers fused EP v2 splits its activation dispatch into at this many
     tokens per device (1 = one): MOE_FUSED_EP_V2_DISPATCH_CHUNKS from
-    MOE_FUSED_EP_V2_DISPATCH_CHUNK_MIN_TOKENS up, in whole 128-row ranges.
-    The split-SparseCore activation gather (a topology preprocessing backend
-    for a few hundred rows per device) takes no chunks; a token floor low
-    enough to reach it is refused by fused_ep_moe_v2."""
+    MOE_FUSED_EP_V2_DISPATCH_CHUNK_MIN_TOKENS up, in whole 128-row ranges."""
     chunks = envs.MOE_FUSED_EP_V2_DISPATCH_CHUNKS
     if (
         chunks <= 1
@@ -270,8 +267,16 @@ def _build_op(
     and the op returns (routed, shared) (push only); with
     `shared_output_scale` as well it returns the one output shared + routed *
     shared_output_scale, the MoE runner's combine of the two.
+
+    Where prefill dispatch is chunked the op also takes, as two optional
+    trailing operands, the input's wire rows and row scales (fused_ep_moe_v2's
+    `wire_rows`) from an mHC that made them. Only a chunked dispatch reads
+    them, so every other program stays as it was.
     """
-    from vllm_torchtpu.compilation.moe_preprocessing import prepare_moe_preprocessing
+    from vllm_torchtpu.compilation.moe_preprocessing import (
+        gather_topology,
+        prepare_moe_preprocessing,
+    )
     from vllm_torchtpu.kernels.fused_moe.v2 import WeightFormat, fused_ep_moe_v2
 
     moe_layer = fused_ep_moe_v2
@@ -333,7 +338,7 @@ def _build_op(
 
     preprocess_topology = prepare_moe_preprocessing(mesh)
     if envs.MOE_FUSED_EP_V2_DISPATCH_CHUNKS > 1:
-        # Runs the slab scatters under the last dispatch chunk's gather.
+        # Sends the last dispatch chunk ahead of the routing exchange.
         install_moe_schedule()
 
     key = (
@@ -391,19 +396,32 @@ def _build_op(
     returns_shared = shared_limit is not None and shared_output_scale is None
 
     def dispatch_kw(x):
-        """fused_ep_moe_v2's dispatch_chunks for this call, where chunked."""
+        """fused_ep_moe_v2's arguments for this call, where chunked."""
         if envs.MOE_FUSED_EP_V2_DISPATCH_CHUNKS <= 1:
             return {}
         chunks = prefill_dispatch_chunks(x.shape[0] // mesh.size)
-        return {"dispatch_chunks": chunks} if chunks > 1 else {}
+        if chunks == 1:
+            return {}
+        topology = gather_topology(mesh)
+        if topology is None:
+            logger.warning_once(
+                "Chunked MoE dispatch runs XLA's activation gather, unscheduled: "
+                "its ranks are not an affine order of one 2x2x1 TPU7x host"
+            )
+        return {"dispatch_chunks": chunks, "preprocess_topology": topology}
 
     def call(x, w1, w2, w1_scale, w2_scale, gating, rank, **bias_kw):
         run, run_kw = moe_layer, impl_kw
         if v2_min_tokens and x.shape[0] >= v2_min_tokens * mesh.size:
             # Prefill-sized: v2's all-gather beats the push there.
             run, run_kw = fused_ep_moe_v2, v2_kw
+        wire_rows = tuple(bias_kw.pop(n, None) for n in _WIRE_OPERANDS)
         if run is fused_ep_moe_v2:
-            bias_kw.update(dispatch_kw(x))
+            chunked = dispatch_kw(x)
+            bias_kw.update(chunked)
+            if chunked and wire_rows[0] is not None:
+                bias_kw["wire_rows"] = wire_rows
+        bias_kw.setdefault("preprocess_topology", preprocess_topology)
         if shared_limit is not None:
             bias_kw["shared_expert"] = tuple(bias_kw.pop(n) for n in _SHARED_OPERANDS)
             bias_kw["shared_limit"] = shared_limit
@@ -423,7 +441,6 @@ def _build_op(
             topk=topk,
             renormalize=renormalize,
             mesh=mesh,
-            preprocess_topology=preprocess_topology,
             capacity=_TILE_M,
             block=None,
             ragged_stride=None,
@@ -643,6 +660,7 @@ def _build_op(
     # so a heterogeneous tuple is what it wants; the bias is NOT closed over
     # as a constant because it differs per layer and `_OPS` would then key one
     # exported program per MoE layer.
+    wire_operands = _WIRE_OPERANDS if envs.MOE_FUSED_EP_V2_DISPATCH_CHUNKS > 1 else ()
     input_specs = (
         (spec,) * 7
         + (((spec if row_score_bias else PartitionSpec()),) if has_score_bias else ())
@@ -655,6 +673,7 @@ def _build_op(
         # Every rank holds the whole shared expert.
         + (PartitionSpec(),)
         * (len(_SHARED_OPERANDS) if shared_limit is not None else 0)
+        + (spec,) * len(wire_operands)
     )
     load_argnum = 7 + has_score_bias + has_hash_ids + has_expert_slot
     # Stock jax_op. It used to size its outputs from the export's avals, where
@@ -663,14 +682,15 @@ def _build_op(
     # JaxCallable with that one line replaced, was the way around it. Torchtpu
     # takes output_partition_specs itself now, which is the same information
     # without a copy of anyone's source.
-    if has_expert_slot or shared_limit is not None:
+    if has_expert_slot or shared_limit is not None or wire_operands:
         fn = _operand_fn(
             call,
             ("score_bias",) * has_score_bias
             + ("hash_ids",) * has_hash_ids
             + ("expert_slot",) * has_expert_slot
             + ("expert_load",) * has_expert_load
-            + (_SHARED_OPERANDS if shared_limit is not None else ()),
+            + (_SHARED_OPERANDS if shared_limit is not None else ())
+            + wire_operands,
             outputs=1 + has_expert_load + returns_shared,
         )
     elif has_score_bias:
@@ -722,15 +742,18 @@ _OPERAND_DTYPES = {
     "expert_slot": None,
     "expert_load": jnp.int32,
     **dict.fromkeys(("shared_w13", "shared_s13", "shared_w2", "shared_s2")),
+    **dict.fromkeys(("wire_q", "wire_scale")),
 }
 # Operands whose keyword in the kernel call differs from their operand name.
 _KERNEL_KWARGS = {"hash_ids": "hash_topk_ids"}
 _SHARED_OPERANDS = ("shared_w13", "shared_s13", "shared_w2", "shared_s2")
+_WIRE_OPERANDS = ("wire_q", "wire_scale")
 
 
 def _operand_fn(call, names, outputs=1):
     """`call` behind the signature (x, w1, w2, w1_scale, w2_scale, gating,
-    rank, *names), every operand annotated jax.Array as torch_tpu requires.
+    rank, *names), every operand annotated jax.Array as torch_tpu requires. The
+    wire operands may be left out and are then None.
 
     The three fixed-arity functions in _build_op cover the unplaced layers and
     keep their programs as they were; every combination with a slot table goes
@@ -755,11 +778,16 @@ def _operand_fn(call, names, outputs=1):
     ret = (
         jax.Array if outputs == 1 else types.GenericAlias(tuple, (jax.Array,) * outputs)
     )
+    params = [
+        inspect.Parameter(n, param, annotation=jax.Array | None, default=None)
+        if n in _WIRE_OPERANDS
+        else inspect.Parameter(n, param, annotation=jax.Array)
+        for n in fixed + names
+    ]
     fn.__signature__ = inspect.Signature(  # type: ignore[attr-defined]
-        [inspect.Parameter(n, param, annotation=jax.Array) for n in fixed + names],
-        return_annotation=ret,
+        params, return_annotation=ret
     )
-    fn.__annotations__ = {n: jax.Array for n in fixed + names} | {"return": ret}
+    fn.__annotations__ = {p.name: p.annotation for p in params} | {"return": ret}
     fn.__name__ = "moe_with_" + "_".join(names)
     return fn
 
@@ -787,6 +815,7 @@ def fused_moe_ep(
     expert_slot: torch.Tensor | None = None,
     expert_load: torch.Tensor | None = None,
     shared_expert: tuple[torch.Tensor, ...] | None = None,
+    wire_rows: tuple[torch.Tensor, ...] | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Run one MoE layer through the fused EP kernel.
 
@@ -808,6 +837,8 @@ def fused_moe_ep(
     first call, not a wrong answer. `shared_expert` (w13, s13, w2, s2) goes
     with an op built with a shared limit, which then returns (routed, shared),
     or their combine alone when it was built with a shared output scale.
+    `wire_rows` are `hidden_states`' wire rows and row scales where its
+    producer made them (`wire_rows_operand`), else None.
     """
     op = getattr(owner, FUSED_MOE_EP_OP_ATTR)
     router_logits = _route_padded_rows_nowhere(router_logits)
@@ -824,7 +855,7 @@ def fused_moe_ep(
     extra = tuple(
         t for t in (score_bias, hash_ids, expert_slot, expert_load) if t is not None
     )
-    extra += tuple(shared_expert or ())
+    extra += tuple(shared_expert or ()) + tuple(wire_rows or ())
     result = op(hidden_states, w1, w2, *scales, router_logits, _RANK_BUFFER, *extra)
     if expert_load is None:
         return result
@@ -859,6 +890,16 @@ def register_score_bias_buffer(layer) -> torch.Tensor | None:
 def score_bias_operand(layer) -> torch.Tensor | None:
     """The staged bias for this layer, or None. Safe inside a traced forward."""
     return getattr(layer, FUSED_MOE_EP_SCORE_BIAS_ATTR, None)
+
+
+# The attribute a model's MoE block leaves the wire rows of the layer's input
+# under, for the duration of its forward.
+FUSED_MOE_EP_WIRE_ROWS_ATTR = "_tpu_fused_wire_rows"
+
+
+def wire_rows_operand(layer) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """The wire rows and row scales of this forward's input, or None."""
+    return getattr(layer, FUSED_MOE_EP_WIRE_ROWS_ATTR, None)
 
 
 def hash_topk_ids_operand(layer, input_ids: torch.Tensor | None) -> torch.Tensor | None:

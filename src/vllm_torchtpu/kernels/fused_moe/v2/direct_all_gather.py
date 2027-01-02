@@ -28,9 +28,7 @@ from jax.experimental.compute_on import compute_on
 from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
 
-# The scoped SPMEM allocation on TPU7x, the bound
-# preprocessing.supports_activation_gather also uses. Every shard's payload
-# must fit it at once.
+# The scoped SPMEM allocation on TPU7x. Every shard's payload must fit it at once.
 SHARED_MEMORY_BYTES = 32 * 1024 * 1024
 # The measured exchanges: 8 shards on one 2x2 TPU7x host, routing rows of
 # DeepSeek-V4.1-Flash from decode (640 int32) up to a 2,048-token step

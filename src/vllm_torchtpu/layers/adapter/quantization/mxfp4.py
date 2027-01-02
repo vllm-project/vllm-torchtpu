@@ -1054,6 +1054,7 @@ class VllmDeepseekV4Mxfp4MoEMethod(VllmMxfp4MoEMethod):
             fused_moe_ep_supported,
             hash_topk_ids_operand,
             score_bias_operand,
+            wire_rows_operand,
         )
 
         layer = cast("TpuRoutedExperts", layer)
@@ -1079,6 +1080,7 @@ class VllmDeepseekV4Mxfp4MoEMethod(VllmMxfp4MoEMethod):
                 hash_topk_ids_operand(layer, input_ids),
                 expert_placement.expert_slot_table(layer),
                 expert_load.operand(layer),
+                wire_rows=wire_rows_operand(layer),
             )
         return super()._forward_monolithic_tpu(
             layer,
@@ -1125,6 +1127,7 @@ class VllmDeepseekV4Mxfp4MoEMethod(VllmMxfp4MoEMethod):
             fused_moe_ep,
             hash_topk_ids_operand,
             score_bias_operand,
+            wire_rows_operand,
         )
 
         layer = cast("TpuRoutedExperts", layer)
@@ -1142,6 +1145,7 @@ class VllmDeepseekV4Mxfp4MoEMethod(VllmMxfp4MoEMethod):
             expert_placement.expert_slot_table(layer),
             expert_load.operand(layer),
             shared_expert=shared_expert,
+            wire_rows=wire_rows_operand(layer),
         )
 
 
