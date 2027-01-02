@@ -121,7 +121,7 @@ steps:
         key: "unit_tests_spec_decode_pr"
         <<: *tpu_step
         if: 'build.env("NIGHTLY") != "1"'
-        parallelism: 4
+        parallelism: 6
         env:
           SHAPE: *shape_single
           # bktec splits over a plain `pytest --collect-only`, which does not
@@ -142,7 +142,7 @@ steps:
         key: "unit_tests_spec_decode_multichip_pr"
         <<: *tpu_step
         if: 'build.env("NIGHTLY") != "1"'
-        parallelism: 2
+        parallelism: 3
         env:
           SHAPE: *shape_multi
           PYTEST_ADDOPTS: "-m 'not nightly and multichip'"
