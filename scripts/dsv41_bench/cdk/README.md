@@ -10,17 +10,17 @@ git clone -b dsv41-integration-final https://github.com/vllm-project/vllm-torcht
 bash scripts/dsv41_bench/cdk/register_recipes.sh ~/cloud-devkit "$USER"   # once: your cloud-devkit checkout, your name
 export RECIPE="$USER-dsv41-workbench"
 
-K_P=3 K_D=2 CLIENT_POD=1 D_TOPO=dp16 PHASES='smoke 2' SYS_USERS=1536 SYS_SLOTS=21 \
+K_P=3 K_D=2 CLIENT_POD=1 D_TOPO=dp16 PHASES='smoke 2' SYS_USERS=1600 SYS_SLOTS=21 \
   bash scripts/dsv41_bench/cdk/pd_run.sh best
 ```
 
 The last line says whether to use the score:
 
 ```text
-PASS pd-best: 2,047 M tok/$ at x 225.6
+PASS pd-best: 2,085 M tok/$ at x 223.8
 ```
 
-Expect 2,047 and x 225.6, both within 1% (da110d94cc, one hour on half of the machines). `FAIL` names the check that
+Expect 2,085 and x 223.8, both within 1% (175e1f9399, one hour on half of the machines). `FAIL` names the check that
 failed; do not use that score, run again.
 `pd_run.sh` takes a new name each time, creates its own machines and gives them back at the end.
 
@@ -44,7 +44,7 @@ keep the D ranks full, so 95% of the requests take the early KV pull; with 21 sl
 
 Ten passes over the test split tell two trees apart only from about 0.6 points on. To compare two trees, run each with
 `GSM_SPLIT=train` (7,468 questions, ten passes in about 7 min) and pair the questions: that resolves 0.25 points.
-da110d94cc reads 90.45% there and b28dcfbb9b 90.39%, +0.06 +- 0.12 over twelve passes each.
+175e1f9399 reads 90.33% there, da110d94cc 90.45% and b28dcfbb9b 90.39%; ten passes of one tree spread by 0.14 points.
 
 ## Measured results
 
@@ -53,6 +53,7 @@ chips (`d0/`, `d1/`). 3600 s each:
 
 | Tree | Users | M tok/$, 28 chips | x | `d0` | `d1` | errors |
 |---|---|---|---|---|---|---|
+| 175e1f9399 | 1,600 and 1,664 | 2,043 | 224.6 | 2,085 at 223.8 | 2,000 at 225.3 | 0.00% |
 | da110d94cc | 1,536 and 1,600 | 2,052 | 224.8 | 2,047 at 225.6 | 2,058 at 223.9 | 0.00% |
 | b28dcfbb9b | 1,536 and 1,600 | 2,029 | 225.8 | 2,038 at 226.0 | 2,021 at 225.6 | 0.00% |
 | 72c6ed8d59 | 1,536 | 2,026 | 226.0 | 2,024 at 226.1 | 2,027 at 225.9 | 0.00% |
@@ -69,6 +70,10 @@ chips (`d0/`, `d1/`). 3600 s each:
 | e9a9dc1c1e, repeat | 1,280 | 1,678 | 204.1 | 1,679 at 204.7 | 1,677 at 203.8 | 0.00% |
 | 8b2e0d4306 | 1,280 | 1,474 | 173.6 | 1,467 at 173.0 | 1,482 at 174.3 | 0.00% |
 | 0d80ae8260 | 1,280 | 1,482 | 177.2 | 1,484 at 177.5 | 1,481 at 177.0 | 0.27%, 0.30% |
+
+175e1f9399 shortens a prefill forward from 58.4 to 55.8 ms: the output projection reads its weights once per 1,024 rows,
+and up to three ranks score chunks of the longest context. At 1,600 users that is 2,085 against 2,058: 1.41x the vLLM
+curve and 1.21x the SGLang curve at x 223.8. 1,664 users still score less: fewer prompts stay in the chips' cache.
 
 da110d94cc shortens a prefill forward from 60.1 to 58.2 ms: the mHC kernel makes the rows the experts send, one gather
 brings them from all eight ranks, and the shared expert runs while they travel. The prefill ranks now wait for
