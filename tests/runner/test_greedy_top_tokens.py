@@ -673,7 +673,9 @@ def _make_gemma4_model(
     return model
 
 
-def test_find_passthrough_defaults_closed_and_admits_gemma4_on_opt_in():
+def test_find_passthrough_defaults_closed_and_admits_gemma4_on_opt_in(monkeypatch):
+    from vllm.model_executor.models.gemma4_mm import Gemma4ForConditionalGeneration
+
     owner = _PassthroughOwner(_shards(torch.zeros(64, 4), 2)[0], vocab_size=64)
     model = _make_gemma4_model(owner, [0, 31, 32, 31, 63])
 
@@ -696,18 +698,78 @@ def test_find_passthrough_defaults_closed_and_admits_gemma4_on_opt_in():
     assert resolved_default is None and reason_default is not None
     assert not hasattr(fresh_owner, distributed_sampling_ops.SUPPRESS_TOKEN_IDS_ATTR)
 
-    # Empty suppress_token_ids with non-passthrough language_model must be refused.
-    class _MutatingLM(_Owner):
-        def compute_logits(self, hidden_states):
-            return self.logits_processor(self.lm_head, hidden_states) + 1.0
+    # Empty or None _suppress_token_ids with a passthrough language_model but a
+    # mutating wrapper compute_logits must be refused (not admitted with empty mask).
+    monkeypatch.setattr(
+        Gemma4ForConditionalGeneration,
+        "compute_logits",
+        lambda self, h: self.language_model.compute_logits(h) + 1.0,
+    )
+    for empty_ids in (None, []):
+        bad_owner = _PassthroughOwner(_shards(torch.zeros(64, 4), 2)[0], vocab_size=64)
+        bad_model = _make_gemma4_model(bad_owner, empty_ids)
+        res_empty, reason_empty = greedy_top_tokens.find_passthrough_head_owner(
+            bad_model, allow_suppress_tokens=True
+        )
+        assert res_empty is None and reason_empty is not None
 
-    bad_empty = _make_gemma4_model(
-        _MutatingLM(_shards(torch.zeros(64, 4), 2)[0], vocab_size=64), []
+
+def test_load_model_passes_allow_suppress_tokens_for_tpu_greedy_top_tokens(monkeypatch):
+    import vllm_torchtpu.envs as envs
+    from tests.runner.test_model_hooks import patch_load_model_deps
+    from vllm_torchtpu.runner import distributed_sampling
+    from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+
+    class _StopAtDraft(Exception):
+        pass
+
+    events: list[object] = []
+    model = torch.nn.Linear(1, 1)
+    patch_load_model_deps(monkeypatch, model, events)
+    monkeypatch.setattr(envs, "TPU_GREEDY_TOP_TOKENS", True)
+    monkeypatch.setattr(
+        distributed_sampling,
+        "get_vocab_parallel_sampling_config",
+        lambda _c: distributed_sampling.VocabParallelSamplingConfig.OFF,
     )
-    res_empty, reason_empty = greedy_top_tokens.find_passthrough_head_owner(
-        bad_empty, allow_suppress_tokens=True
+    seen: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        greedy_top_tokens,
+        "resolve_head_owner",
+        lambda m, dp, **kw: seen.append(kw) or m,
     )
-    assert res_empty is None and reason_empty is not None
+    runner = SimpleNamespace(
+        model_config=SimpleNamespace(
+            architecture="Gemma4ForConditionalGeneration", quantization=None
+        ),
+        kv_cache_manager=SimpleNamespace(),
+        device_config=SimpleNamespace(),
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(use_sequence_parallel_moe=False),
+            additional_config={},
+        ),
+        speculative_config=None,
+        pcp_manager=None,
+        load_config=None,
+        mesh=None,
+        lora_config=None,
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+        is_pooling_model=False,
+        _pp_is_last=True,
+        _get_sampling_generator=lambda: None,
+        _resolve_bf16_moe_skip_policy=lambda: None,
+        _prompt_logprobs_unsupported_reason=lambda: None,
+        _init_token_lookback=lambda: None,
+        _dp_lockstep_enabled=lambda: False,
+        _greedy_head_owner=None,
+        _distributed_sampling_owner=None,
+        _candidate_head=None,
+        _is_async_drafter=True,
+        _load_async_drafter=lambda: (_ for _ in ()).throw(_StopAtDraft()),
+    )
+    with pytest.raises(_StopAtDraft):
+        TPUModelRunner.load_model(runner)
+    assert seen == [{"allow_suppress_tokens": True}]
 
 
 def test_production_callers_opt_in_for_gemma4_suppress_tokens():

@@ -344,9 +344,13 @@ def get_gemma4_suppress_token_ids(
     """Extracts Gemma 4's static ``_suppress_token_ids`` when ``model`` is
     ``Gemma4ForConditionalGeneration`` using its standard ``compute_logits``.
 
-    Returns ``(False, None)`` for non-Gemma 4 models or overridden
-    ``compute_logits``, ``(True, None)`` when ``_suppress_token_ids`` is
-    invalid/out-of-range, and ``(True, ids)`` when valid.
+    Returns:
+        ``(False, None)`` for non-Gemma 4 models, overridden ``compute_logits``,
+        or when ``_suppress_token_ids`` is absent, ``None``, or empty (so the
+        caller falls back to the plain passthrough check).
+        ``(True, None)`` when ``_suppress_token_ids`` is malformed or contains
+        out-of-range token IDs.
+        ``(True, ids)`` with a non-empty deduplicated tuple of valid token IDs.
     """
     from vllm.model_executor.models.gemma4_mm import Gemma4ForConditionalGeneration
 
