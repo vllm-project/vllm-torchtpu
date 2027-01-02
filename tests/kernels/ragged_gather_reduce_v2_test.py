@@ -31,6 +31,9 @@ from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce import (
 from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v2 import (
     config as rgr_v2_config,
 )
+from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v2 import (
+    memory_ref as rgr_v2_memory_ref,
+)
 from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v2.wrapper import (
     ragged_gather_reduce_v2,
 )
@@ -232,6 +235,305 @@ class ScatterTest(jtu.JaxTestCase):
                 x, indices, topk_weights, valid_rows_mask, rgs
             )
             np.testing.assert_allclose(actual, desired, atol=1e-2, rtol=1e-2)
+
+    @parameterized.product(
+        tokens=[1024, 4096],
+        hidden=[4096, 8192],
+        rgs=[8, 5],
+        mask_kind=["all", "none", "sparse_ep16", "even_only", "odd_only"],
+    )
+    def test_sc_ragged_gather_reduce_v2_direct_bf16(
+        self, tokens, hidden, rgs, mask_kind
+    ):
+        """Matches FP32 v2 across all, empty, sparse, and half-pair masks."""
+        info = pltpu.get_tpu_info()
+        if get_sparse_core_info(info) is None:
+            self.skipTest("no SparseCore on this TPU")
+        input_size = tokens * rgs
+        source_rows = max(input_size, 4096)
+        cfg = rgr_v2_config.Config(
+            input_size=input_size,
+            hidden_size=hidden,
+            source_rows=source_rows,
+            reduce_group_size=rgs,
+            in_dtype=jnp.bfloat16,
+            core_axis_name="core",
+            subcore_axis_name="subcore",
+            tpu_info=info,
+        )
+        if cfg.should_fallback:
+            self.skipTest("shape falls back to TensorCore")
+        key = jax.random.key(tokens + hidden + rgs)
+        k1, k2, k3, k4 = jax.random.split(key, 4)
+        x = jax.random.normal(k1, (source_rows, hidden), jnp.bfloat16)
+        indices = jax.random.randint(k2, (input_size,), 0, source_rows, jnp.int32)
+        topk_weights = jax.random.normal(k3, (input_size,), jnp.bfloat16)
+        tok_ids = jnp.arange(input_size) // rgs
+        if mask_kind == "all":
+            valid = jnp.ones((input_size,), jnp.bool_)
+        elif mask_kind == "none":
+            valid = jnp.zeros((input_size,), jnp.bool_)
+        elif mask_kind == "sparse_ep16":
+            valid = jax.random.uniform(k4, (input_size,)) < (1.0 / 16.0)
+        elif mask_kind == "even_only":
+            valid = (tok_ids % 2) == 0
+        else:
+            valid = (tok_ids % 2) == 1
+
+        hlo = ragged_gather_reduce_v2.lower(
+            x, indices, topk_weights, valid, rgs, direct_bf16=True
+        ).as_text()
+        self.assertIn("sc_ragged_gather_reduce_v2_bf16", hlo)
+
+        expected = ragged_gather_reduce_v2(
+            x, indices, topk_weights, valid, rgs, direct_bf16=False
+        )
+        actual = ragged_gather_reduce_v2(
+            x, indices, topk_weights, valid, rgs, direct_bf16=True
+        )
+        self.assertEqual(actual.dtype, jnp.bfloat16)
+        self.assertEqual(actual.shape, (tokens, hidden))
+        np.testing.assert_array_equal(np.asarray(actual), np.asarray(expected))
+
+    def test_sc_ragged_gather_reduce_v2_direct_bf16_multiwindow_and_validation(self):
+        """Checks multi-window carry, unaligned padding, and FP32 fallback."""
+        info = pltpu.get_tpu_info()
+        if get_sparse_core_info(info) is None:
+            self.skipTest("no SparseCore on this TPU")
+        out_size, hidden, rgs = 1_835_008, 1024, 8
+        key = jax.random.key(7)
+        x = jax.random.normal(key, (out_size, hidden), jnp.bfloat16)
+        indices = jax.random.permutation(key, out_size)
+        topk_weights = jax.random.normal(key, (out_size,), jnp.bfloat16)
+        valid = indices < int(out_size * 0.9375)
+        hlo = ragged_gather_reduce_v2.lower(
+            x, indices, topk_weights, valid, rgs, direct_bf16=True
+        ).as_text()
+        self.assertIn("sc_ragged_gather_reduce_v2_bf16", hlo)
+        expected = ragged_gather_reduce_v2(
+            x, indices, topk_weights, valid, rgs, direct_bf16=False
+        )
+        actual = ragged_gather_reduce_v2(
+            x, indices, topk_weights, valid, rgs, direct_bf16=True
+        )
+        np.testing.assert_array_equal(np.asarray(actual), np.asarray(expected))
+
+        # Unaligned counts pad to 16-row tiles and stay on direct_bf16.
+        for unaligned_tokens in (1025, 1026, 3000):
+            u_n = unaligned_tokens * 8
+            cfg_u = rgr_v2_config.Config(
+                input_size=u_n,
+                hidden_size=4096,
+                source_rows=u_n,
+                reduce_group_size=8,
+                in_dtype=jnp.bfloat16,
+                core_axis_name="core",
+                subcore_axis_name="subcore",
+                tpu_info=info,
+                direct_bf16=True,
+            )
+            self.assertEqual(cfg_u.padded_out_rows % (16 * cfg_u.num_row_partitions), 0)
+            x_s = jax.random.normal(key, (u_n, 4096), jnp.bfloat16)
+            idx_s = jnp.arange(u_n, dtype=jnp.int32)
+            w_s = jax.random.normal(
+                jax.random.key(unaligned_tokens), (u_n,), jnp.bfloat16
+            )
+            v_s = (
+                jax.random.uniform(jax.random.key(unaligned_tokens + 1), (u_n,)) < 0.25
+            )
+            hlo_u = ragged_gather_reduce_v2.lower(
+                x_s, idx_s, w_s, v_s, 8, direct_bf16=True
+            ).as_text()
+            self.assertIn("sc_ragged_gather_reduce_v2_bf16", hlo_u)
+            exp_u = ragged_gather_reduce_v2(x_s, idx_s, w_s, v_s, 8, direct_bf16=False)
+            act_u = ragged_gather_reduce_v2(x_s, idx_s, w_s, v_s, 8, direct_bf16=True)
+            self.assertEqual(act_u.shape, (unaligned_tokens, 4096))
+            np.testing.assert_array_equal(np.asarray(act_u), np.asarray(exp_u))
+
+        # float32 falls back to the FP32-output kernel without raising.
+        x_f32 = jnp.ones((4096 * 2, 4096), jnp.float32)
+        idx_f32 = jnp.arange(4096 * 2, dtype=jnp.int32)
+        w_f32 = jnp.ones((4096 * 2,), jnp.bfloat16)
+        v_f32 = jnp.ones((4096 * 2,), jnp.bool_)
+        hlo_f32 = ragged_gather_reduce_v2.lower(
+            x_f32, idx_f32, w_f32, v_f32, 8, direct_bf16=True
+        ).as_text()
+        self.assertNotIn("sc_ragged_gather_reduce_v2_bf16", hlo_f32)
+        self.assertIn("sc_ragged_gather_reduce_v2", hlo_f32)
+        act_f32 = ragged_gather_reduce_v2(
+            x_f32, idx_f32, w_f32, v_f32, 8, direct_bf16=True
+        )
+        exp_f32 = ragged_gather_reduce_v2(
+            x_f32, idx_f32, w_f32, v_f32, 8, direct_bf16=False
+        )
+        np.testing.assert_array_equal(np.asarray(act_f32), np.asarray(exp_f32))
+
+        # Net direct_bf16 scratch shrinks max_window; dma_src_row_vmem is omitted.
+        cfg_fp32 = rgr_v2_config.Config(
+            input_size=out_size,
+            hidden_size=hidden,
+            source_rows=out_size,
+            reduce_group_size=rgs,
+            in_dtype=jnp.bfloat16,
+            core_axis_name="core",
+            subcore_axis_name="subcore",
+            tpu_info=info,
+            direct_bf16=False,
+        )
+        cfg_bf16 = rgr_v2_config.Config(
+            input_size=out_size,
+            hidden_size=hidden,
+            source_rows=out_size,
+            reduce_group_size=rgs,
+            in_dtype=jnp.bfloat16,
+            core_axis_name="core",
+            subcore_axis_name="subcore",
+            tpu_info=info,
+            direct_bf16=True,
+        )
+        self.assertLess(cfg_bf16.max_window, cfg_fp32.max_window)
+        self.assertIsNotNone(
+            rgr_v2_memory_ref.ScratchRef.create_scratch_types(cfg_fp32).dma_src_row_vmem
+        )
+        self.assertIsNone(
+            rgr_v2_memory_ref.ScratchRef.create_scratch_types(cfg_bf16).dma_src_row_vmem
+        )
+
+    def test_sc_ragged_gather_reduce_v2_direct_bf16_boundaries(self):
+        """Checks odd/dense padding, repeated runs, step halving, and NaN masking."""
+        info = pltpu.get_tpu_info()
+        sc_info = get_sparse_core_info(info)
+        if sc_info is None:
+            self.skipTest("no SparseCore on this TPU")
+        hidden, rgs = 4096, 8
+
+        def _make_cfg(tokens: int) -> rgr_v2_config.Config:
+            n = tokens * rgs
+            return rgr_v2_config.Config(
+                input_size=n,
+                hidden_size=hidden,
+                source_rows=n,
+                reduce_group_size=rgs,
+                in_dtype=jnp.bfloat16,
+                core_axis_name="core",
+                subcore_axis_name="subcore",
+                tpu_info=info,
+                direct_bf16=True,
+            )
+
+        def _check_case(
+            tokens: int,
+            seed: int,
+            *,
+            nan_masked: bool = False,
+            all_valid: bool = False,
+        ):
+            n = tokens * rgs
+            k1, k2, k3, k4, k5 = jax.random.split(jax.random.key(seed), 5)
+            x = jax.random.normal(k1, (n, hidden), jnp.bfloat16)
+            valid = (
+                jnp.ones((n,), jnp.bool_)
+                if all_valid
+                else jax.random.uniform(k4, (n,)) < 0.25
+            )
+            if nan_masked:
+                # Point invalid slots exclusively at NaN rows, as in uncomputed
+                # gmm2_res tail rows under EP.
+                half = n // 2
+                x = x.at[half:].set(jnp.nan)
+                valid_idx = jax.random.randint(k2, (n,), 0, half, jnp.int32)
+                invalid_idx = jax.random.randint(k5, (n,), half, n, jnp.int32)
+                indices = jnp.where(valid, valid_idx, invalid_idx)
+            else:
+                indices = jax.random.randint(k2, (n,), 0, n, jnp.int32)
+            w = jax.random.normal(k3, (n,), jnp.bfloat16)
+            hlo = ragged_gather_reduce_v2.lower(
+                x, indices, w, valid, rgs, direct_bf16=True
+            ).as_text()
+            self.assertIn("sc_ragged_gather_reduce_v2_bf16", hlo)
+            expected = ragged_gather_reduce_v2(
+                x, indices, w, valid, rgs, direct_bf16=False
+            )
+            actual = ragged_gather_reduce_v2(
+                x, indices, w, valid, rgs, direct_bf16=True
+            )
+            self.assertEqual(actual.shape, (tokens, hidden))
+            np.testing.assert_array_equal(np.asarray(actual), np.asarray(expected))
+            if nan_masked:
+                self.assertFalse(np.isnan(np.asarray(actual, np.float32)).any())
+
+        base_cfg = _make_cfg(1024)
+        if base_cfg.should_fallback:
+            self.skipTest("shape falls back to TensorCore")
+
+        # Odd 1023 (sparse + all-valid) tests slicing and dense trailing padding.
+        if base_cfg.num_row_partitions >= 2:
+            cfg_odd = _make_cfg(1023)
+            self.assertEqual(
+                cfg_odd.padded_out_rows % (16 * cfg_odd.num_row_partitions), 0
+            )
+            _check_case(1023, seed=11)
+            _check_case(1023, seed=12, all_valid=True)
+
+        # Repeated dense runs confirm zero-fill completes before active scatters.
+        for rep in range(16):
+            _check_case(1024, seed=100 + rep, all_valid=True)
+
+        # Pick pairs_per_part = 8 (mod 16) so step halves when num_lanes > 8.
+        half_tokens = 1024 + 16 * base_cfg.num_row_partitions
+        cfg_half = _make_cfg(half_tokens)
+        if cfg_half.num_row_partitions != base_cfg.num_row_partitions:
+            half_tokens = 1024 + 16 * cfg_half.num_row_partitions
+            cfg_half = _make_cfg(half_tokens)
+        if sc_info.num_lanes > 8:
+            pairs_per_part = cfg_half.padded_out_rows // (
+                2 * cfg_half.num_row_partitions
+            )
+            self.assertNotEqual(pairs_per_part % sc_info.num_lanes, 0)
+        _check_case(half_tokens, seed=13)
+
+        # NaNs in masked-out source rows must not leak into the output.
+        _check_case(1024, seed=17, nan_masked=True)
+
+        # Small shapes hit should_fallback and run via the TensorCore fallback.
+        cfg_small = _make_cfg(3)
+        self.assertTrue(cfg_small.should_fallback)
+        self.assertIsNone(cfg_small.direct_bf16_unsupported_reason())
+        small_n = 3 * rgs
+        k1, k2, k3, k4 = jax.random.split(jax.random.key(19), 4)
+        x_sm = jax.random.normal(k1, (small_n, hidden), jnp.bfloat16)
+        idx_sm = jax.random.randint(k2, (small_n,), 0, small_n, jnp.int32)
+        w_sm = jax.random.normal(k3, (small_n,), jnp.bfloat16)
+        v_sm = jax.random.uniform(k4, (small_n,)) < 0.5
+        exp_sm = ragged_gather_reduce_v2(x_sm, idx_sm, w_sm, v_sm, rgs)
+        act_sm = ragged_gather_reduce_v2(
+            x_sm, idx_sm, w_sm, v_sm, rgs, direct_bf16=True
+        )
+        np.testing.assert_array_equal(np.asarray(act_sm), np.asarray(exp_sm))
+
+        # Empty input with large source bypasses should_fallback -> FP32 fallback.
+        cfg_empty = rgr_v2_config.Config(
+            input_size=0,
+            hidden_size=hidden,
+            source_rows=1024 * rgs,
+            reduce_group_size=rgs,
+            in_dtype=jnp.bfloat16,
+            core_axis_name="core",
+            subcore_axis_name="subcore",
+            tpu_info=info,
+            direct_bf16=True,
+        )
+        self.assertFalse(cfg_empty.should_fallback)
+        self.assertIsNotNone(cfg_empty.direct_bf16_unsupported_reason())
+        hlo_empty = ragged_gather_reduce_v2.lower(
+            jnp.zeros((1024 * rgs, hidden), jnp.bfloat16),
+            jnp.zeros((0,), jnp.int32),
+            jnp.zeros((0,), jnp.bfloat16),
+            jnp.zeros((0,), jnp.bool_),
+            rgs,
+            direct_bf16=True,
+        ).as_text()
+        self.assertNotIn("sc_ragged_gather_reduce_v2_bf16", hlo_empty)
 
     def test_sc_ragged_gather_reduce_v2_fallback_keys_on_the_source(self):
         """The TensorCore fallback is chosen by the size of the gather source,

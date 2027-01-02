@@ -21,22 +21,23 @@
 # down after PR #561 put K3 on the unified KV pool, whose pooled KDA path is
 # expected to be slower until it is optimized (see the _source note in
 # baselines/perf/v7x/kimi-k3-tp32-ep.baseline.json and issue #991).
-# Serve flags select the tuned MLA path for this model on this topology. The v2
-# MLA tuning table carries an entry for K3 at TP32 keyed on (max_num_tokens,
-# q_heads, kv_dtype, page_size_per_kv_packing, max_num_seqs, pages_per_seq), and
-# the settings below are what set those fields:
+# Serve flags select the tuned MLA tiles for this model on this topology. The v2
+# MLA tile table keys K3 at TP32 on the attention operand shapes, and the
+# settings below are what set those fields:
 #
-#   max_num_tokens           <- MAX_NUM_BATCHED_TOKENS 8192 + compile size 8192
 #   actual_num_q_heads       <- 96 / TP32 = 3
 #   kv_dtype                 <- KV_CACHE_DTYPE fp8
-#   page_size_per_kv_packing <- block size 256 / kv_packing 4 = 64
+#   page_size_per_kv_packing <- 340-token unified-pool page / kv_packing 4 = 85;
+#                               the pool raises --block-size 256 to fit one
+#                               slot's KDA state
 #   max_num_seqs             <- MAX_NUM_SEQS 8
-#   pages_per_seq            <- ceil(MAX_MODEL_LEN 10240 / block size 256) = 40
+#   pages_per_seq            <- block-table width for MAX_MODEL_LEN 10240 = 32
+#   max_num_tokens           <- compile size 8192 (prefill tiles only; decode
+#                               tiles match every token count)
 #
-# Changing max-model-len, block-size, kv-cache-dtype or max-num-seqs drops the
-# lookup to the untuned fallback with no warning, so treat those four as one
-# setting rather than four. The table has no K3 TP32 entry above max_num_seqs 8,
-# which is why this config stays a single-request latency probe.
+# Changing max-model-len, kv-cache-dtype, max-num-seqs or the KDA state size
+# drops the lookup to the untuned fallback, which logs the key it missed, so
+# treat those four as one setting rather than four.
 #
 # compile_sizes[0] = 1: a decode step is padded up to the next compiled size, so
 # without a 1 in the list a single-sequence step runs a 16-token shape.
@@ -69,8 +70,8 @@ NUM_PROMPTS=64
 RANDOM_RANGE_RATIO="0.0"
 
 # Server configuration:
-# 10240 gives pages_per_seq 40 at block size 256, the value the tuned MLA entry
-# is keyed on. Still the exact nominal length for 8192 in + 1024 out.
+# 10240 gives the pages_per_seq the tuned MLA entries are keyed on. Still the
+# exact nominal length for 8192 in + 1024 out.
 MAX_MODEL_LEN=10240
 MAX_NUM_BATCHED_TOKENS=8192
 MAX_NUM_SEQS=8

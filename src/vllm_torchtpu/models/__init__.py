@@ -20,16 +20,18 @@ import importlib
 
 # Model directories whose `register()` runs at plugin load, in this order. A
 # directory is listed here when it takes over its model's registration (until
-# then `models/vllm.register_models()` registers the model), or when it
-# defines `shared_features()` (`vllm_torchtpu.model_features`) before that,
-# with a `register()` that does nothing yet (`qwen3_5`). Later entries win
-# when two register the same architecture.
+# then `models/vllm.register_models()` registers the model), registers runner
+# hooks for it, or defines `shared_features()` (`vllm_torchtpu.model_features`)
+# before that, with a `register()` that registers no model (`qwen3_5`: only a
+# runner setup and model hooks). Later entries win when two register the same
+# architecture.
 MODEL_DIRECTORIES: tuple[str, ...] = (
     "beam",
     "bailing_moe_v3",
     "mamba",
     "muse_spark",
     "qwen3_5",
+    "qwen3_vl",
 )
 
 

@@ -17,9 +17,15 @@
 # stand-in config instead of a VllmConfig for facebook/opt-125m: in this repo
 # that would run the TPU platform's config checks and fetch the model config,
 # and NgramProposer reads only the fields set here.
+# test_propose_keeps_torch_num_threads and its helper are not from upstream.
+import os
+import subprocess
+import sys
 from types import SimpleNamespace
 
+import numba
 import numpy as np
+import torch
 
 from vllm_torchtpu.runner.vllm_v1.spec_decode.ngram_proposer import (
     NgramProposer,
@@ -76,23 +82,24 @@ def test_find_longest_matched_ngram_and_propose_tokens():
     )
 
 
-def test_ngram_proposer():
-    def get_ngram_proposer(min_n: int, max_n: int, k: int) -> NgramProposer:
-        # Upstream's values: opt-125m's max_model_len and SchedulerConfig's
-        # default max_num_seqs.
-        vllm_config = SimpleNamespace(
-            model_config=SimpleNamespace(max_model_len=2048),
-            speculative_config=SimpleNamespace(
-                prompt_lookup_min=min_n,
-                prompt_lookup_max=max_n,
-                num_speculative_tokens=k,
-                method="ngram",
-            ),
-            scheduler_config=SimpleNamespace(max_num_seqs=128),
-            parallel_config=SimpleNamespace(tensor_parallel_size=1),
-        )
-        return NgramProposer(vllm_config=vllm_config)  # type: ignore[arg-type]
+def get_ngram_proposer(min_n: int, max_n: int, k: int) -> NgramProposer:
+    # Upstream's values: opt-125m's max_model_len and SchedulerConfig's
+    # default max_num_seqs.
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=2048),
+        speculative_config=SimpleNamespace(
+            prompt_lookup_min=min_n,
+            prompt_lookup_max=max_n,
+            num_speculative_tokens=k,
+            method="ngram",
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=128),
+        parallel_config=SimpleNamespace(tensor_parallel_size=1),
+    )
+    return NgramProposer(vllm_config=vllm_config)  # type: ignore[arg-type]
 
+
+def test_ngram_proposer():
     # No match.
     token_ids_cpu = np.array([[1, 2, 3, 4, 5]])
     result = get_ngram_proposer(min_n=2, max_n=2, k=2).propose(
@@ -227,3 +234,44 @@ def test_ngram_proposer():
     assert len(result[0]) == 2
     assert np.array_equal(result[0], np.array([middle_integer + 2, middle_integer + 3]))
     assert np.array_equal(result[1], np.array([]))
+
+
+def _propose_and_check_torch_num_threads() -> None:
+    # Differs from numba's default, the count its pool gives OpenMP.
+    expected = numba.config.NUMBA_NUM_THREADS + 1
+    torch.set_num_threads(expected)
+    # torch hands a set count to OpenMP again on its first read in a
+    # thread. Read it now, as a server has long done before it drafts,
+    # so a change numba makes later stays visible.
+    assert torch.get_num_threads() == expected
+    token_ids_cpu = np.array([[1, 2, 3, 4, 1, 2, 3]])
+    result = get_ngram_proposer(min_n=2, max_n=2, k=2).propose(
+        num_speculative_tokens=2,
+        sampled_token_ids=[[0]],
+        num_tokens_no_spec=np.array([len(c) for c in token_ids_cpu]),
+        token_ids_cpu=token_ids_cpu,
+    )
+    assert np.array_equal(result, np.array([[4, 1]]))
+    assert torch.get_num_threads() == expected, torch.get_num_threads()
+
+
+def test_propose_keeps_torch_num_threads():
+    # numba's OpenMP threading layer shares its thread count with torch,
+    # and starting numba's thread pool moves torch.get_num_threads().
+    # propose must hand torch back the count it found, or every
+    # torch.compile graph fails its guards and recompiles. The pool starts
+    # once per process, so the check runs in a fresh one. numba prefers tbb
+    # to omp when both load, so ask for omp, the layer that moves torch's
+    # count.
+    result = subprocess.run(
+        [sys.executable, __file__],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        env={**os.environ, "NUMBA_THREADING_LAYER": "omp"},
+    )
+    assert result.returncode == 0, result.stderr
+
+
+if __name__ == "__main__":
+    _propose_and_check_torch_num_threads()

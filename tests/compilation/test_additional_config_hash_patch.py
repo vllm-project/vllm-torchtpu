@@ -25,10 +25,15 @@ from types import SimpleNamespace
 import pytest
 from vllm.config import VllmConfig
 
-from vllm_torchtpu import _patch_vllm_config_hash_ignore_diagnostics, tpu_info
+from vllm_torchtpu import (
+    _patch_vllm_config_hash_ignore_diagnostics,
+    rope_in_graph_flag,
+    tpu_info,
+)
 from vllm_torchtpu.additional_config_flags import (
     DEFER_KV_CONNECTOR_INIT_KEY,
     EMIT_PLACEMENT_KEY,
+    MOE_PACKED_DISPATCH_KEY,
     MOE_ROUTING_COUNTS_DIR_KEY,
     NEWREQ_BLKARR_KEY,
     PAW_CONNECTOR_WARMTH_KEY,
@@ -168,6 +173,12 @@ def test_diagnostic_key_is_dropped_next_to_live_keys(patched_compile_factors):
     ) == patched_compile_factors(_StubVllmConfig({"some_plugin_knob": 1}))
 
 
+def test_packed_dispatch_changes_the_compile_key(patched_compile_factors):
+    # A cached graph must not substitute two collectives for one.
+    packed = _StubVllmConfig({MOE_PACKED_DISPATCH_KEY: True})
+    assert patched_compile_factors(packed) != patched_compile_factors(_StubVllmConfig())
+
+
 def test_tpu_compile_section_changes_the_factors(patched_compile_factors):
     """``tpu_compile`` is not one of the diagnostics-only keys the patch
     carves out, so turning one of its options on changes the compile-cache
@@ -245,6 +256,7 @@ def test_ignored_keys_match_the_keys_the_runner_reads(patched_compile_factors):
         RAIDEN_RL_PARALLELISM_KEY,
         RAIDEN_RL_BIND_IP_KEY,
         RAIDEN_RL_VERIFY_WEIGHTS_KEY,
+        rope_in_graph_flag.KEY,
         tpu_multiport_dp.SECTION,
         ray_rendezvous.SECTION,
         FRONTEND_OPTIONS_SECTION,
@@ -339,3 +351,13 @@ def test_tpu_num_chips_setting_reuses_compile_cache(patched_compile_factors):
         patched_compile_factors(_StubVllmConfig({tpu_info.TPU_NUM_CHIPS_KEY: 4}))
         == baseline
     )
+
+
+def test_rope_in_graph_key_reuses_compile_cache(patched_compile_factors):
+    """The raw key never enters the factors; the TPU hash covers the outcome."""
+    baseline = patched_compile_factors(_StubVllmConfig({}))
+    for val in (True, False):
+        assert (
+            patched_compile_factors(_StubVllmConfig({rope_in_graph_flag.KEY: val}))
+            == baseline
+        )

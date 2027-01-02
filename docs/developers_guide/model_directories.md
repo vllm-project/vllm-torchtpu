@@ -188,7 +188,8 @@ optional function next to `register()` in the package `__init__.py`. It keys off
 the architectures the directory registers itself, or, for a directory listed
 only for its `shared_features()` before it takes over its model's registration,
 the architectures `models/vllm.register_models()` registers for that model
-(`models/qwen3_5`, whose `register()` does nothing yet):
+(`models/qwen3_5`, whose `register()` registers only a runner setup and model
+hooks):
 
 ```python
 _ARCHITECTURES = frozenset({"MyModelForCausalLM"})
@@ -261,6 +262,79 @@ Two tests guard the marker. A test turns the real field on and checks that
 `tests/compilation/test_tpu_compiler.py` fails when a file whose bytes are in
 the key (`_iter_runtime_cache_key_files()`: kernels, ops, custom-op
 boundaries) reads a graph-neutral field, since that file builds a program.
+
+### MoE exchange module
+
+`SharedFeatures.moe_exchange_module` names a module that owns the EP token
+exchange of the MoE layers it takes. The shared MoE code and the model runner
+call these functions of it:
+
+- `offer_nvfp4(layer, method)` and `offer_unquantized(layer, method)`: whether
+  it takes the layer of the NVFP4 or the unquantized MoE method, asked before
+  the method installs the layer's weights. The NVFP4 method raises if it also
+  prebuilt a fused EP op for a layer the module takes.
+- `offers_unquantized(method)`: whether the unquantized method will offer its
+  layer, asked when the method is built. Such a layer leaves its padded tokens
+  unrouted in the module, so the method does not warn that
+  `TPU_MOE_SKIP_PADDED_TOKENS` falls back to the stock path.
+- `prebuild(layer, method, *, activation, scaled=True)`: arms a layer it took,
+  at weight load (`scaled=False`: unscaled experts).
+- `forward(layer, x, topk_weights, topk_ids, *, activation, w1_scale,
+  w2_scale)`: the MoE output of an armed layer (`None` scales for unscaled
+  experts).
+- `bind_runner(runner)`: called when a MoE runner is built.
+- `owner_combine_armed(routed_experts)`: whether the layer's op returns its
+  tokens summed over TP, shared expert included, so the runner skips its TP
+  all-reduce.
+- `apply_owner_combine(runner, *args, **kwargs)`: runs such a layer in place
+  of `MoERunner._apply_quant_method`, with that method's arguments.
+- `padding_mask_needed(*models)`: whether a layer it armed in the loaded
+  models (target and draft, `None` skipped) leaves padded tokens unrouted by
+  its own setting rather than by `TPU_MOE_SKIP_PADDED_TOKENS`; the model
+  runner then keeps its mask of padded token rows
+  (`layers/adapter/token_padding`).
+
+## Two-slot GDN checkpoints
+
+With the shared feature `gdn_two_slot_ckpts` and at least two draft tokens, a
+pooled GDN layer keeps two state blocks per request instead of one per
+verify-window position: the window's start state and the state after its last
+token. A model directory's GDN kernel (`gdn_kernel_module`) runs them: it
+defines `two_slot_ckpts_fit(n_kq, n_v, d_k, d_v)`, which each layer asks about
+its heads at startup, and its `fused_conv1d_gdn` takes `two_slot_ckpts=True`,
+which the pooled op passes. The runner, the metadata builders and that kernel
+share this contract:
+
+- **Checkpoint rows.** `ckpt_indices` has four columns per request: the pair's
+  two blocks, the block that a mamba block boundary strictly inside the window
+  completes (0 if none), and the window position whose state the window's
+  boundary needs (-1 if the window completes no block). A window completes at
+  most one mamba block, so mamba blocks are at least one window long.
+- **Read codes.** `mamba_slot_read_offsets` holds a read code
+  `start + 2 * pending` per request instead of a checkpoint position. `start`
+  (0 or 1) names the block of the pair that holds the next window's start
+  state, `pending` how many leading tokens of the last window were accepted but
+  are not in that state. The kernel recomputes them from the window's tokens,
+  which each state block keeps after its conv state
+  (`gdn_pool_layout.pooled_gdn_two_slot_conv_bytes`).
+- **After a verify window.** The window read its start state from block
+  `start`, wrote its last state to the other block and kept the start one. With
+  every draft accepted, the other block starts the next window and nothing is
+  pending; otherwise the start block does, with the `accepted + 1` committed
+  tokens pending. A window whose last token completes a mamba block wrote its
+  last state to block 0, which that block boundary reuses, and its start state
+  to block 1. One-token windows and prefill chunks write their final state to
+  block 0 and leave nothing pending (`runner/gdn_two_slot.read_codes`).
+- **Crossings.** When a request's state column moves to a new block, the seed
+  copy moves the start block into block 0 of the new pair, and the new code
+  keeps the pending count; a new owner starts at 0 (`gdn_two_slot.seeded_codes`).
+- **Boundary states.** A window that completes a mamba block writes that
+  block's state itself, so prefix caching and KV connectors need no copy after
+  sampling (`runner/spec_boundary_state.py`).
+
+Startup refuses two-slot checkpoints without the unified KV pool, with the
+megakernel, with mamba blocks shorter than one verify window, and with a GDN
+kernel that has no `two_slot_ckpts_fit` or does not fit the layer's heads.
 
 ## Order and overrides
 

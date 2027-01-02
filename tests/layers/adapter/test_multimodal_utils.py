@@ -13,6 +13,8 @@
 # limitations under the License.
 """The static multimodal embedding merge shared by TPU multimodal models."""
 
+from typing import Any
+
 import pytest
 import torch
 
@@ -77,6 +79,121 @@ def test_padded_embeddings_merge_their_valid_rows_and_check_that_count():
         merge_multimodal_embeddings(text, padded, mask)
     with pytest.raises(ValueError, match="5 multimodal tokens to 3"):
         merge_multimodal_embeddings(text, padded, mask)
+
+
+def test_padded_embeddings_upload_stages_indices_and_host_mask_and_resets(h2d_copies):
+    """Inside `padded_embeddings(..., upload=...)`, the gather indices and a
+    host mask reach the device through `upload` as contiguous tensors (even for
+    non-contiguous or non-bool masks and repeated merges). On exit or error,
+    the hook resets and standalone merges stay blocking."""
+    text, media, mask = _inputs()
+    expected = _reference(text, media, mask)
+    staged: list[torch.Tensor] = []
+
+    def record_cpu(host: torch.Tensor) -> torch.Tensor:
+        assert host.is_cpu and host.is_contiguous()
+        staged.append(host)
+        return host
+
+    # Non-contiguous int32 and bool host masks, and repeated merges in one block.
+    strided_buf = torch.zeros(mask.numel() * 2, dtype=torch.int32)
+    strided_buf[::2] = mask.to(torch.int32)
+    strided_mask = strided_buf[::2]
+    assert not strided_mask.is_contiguous()
+
+    strided_bool_buf = torch.zeros((mask.numel(), 2), dtype=torch.bool)
+    strided_bool_buf[:, 0] = mask
+    strided_bool_mask = strided_bool_buf[:, ::2]
+    assert strided_bool_mask.dtype == torch.bool
+    assert not strided_bool_mask.is_contiguous()
+
+    with padded_embeddings(None, upload=record_cpu):
+        got1 = merge_multimodal_embeddings(text, media, mask)
+        got2 = merge_multimodal_embeddings(text, media, strided_mask)
+        got3 = merge_multimodal_embeddings(text, media, strided_bool_mask)
+        assert (
+            merge_multimodal_embeddings(
+                text, [torch.empty(0, 4)], torch.zeros_like(mask)
+            )
+            is text
+        )
+    torch.testing.assert_close(got1, expected)
+    torch.testing.assert_close(got2, expected)
+    torch.testing.assert_close(got3, expected)
+    assert len(staged) == 6
+    for idx_t, mask_t in (staged[0:2], staged[2:4], staged[4:6]):
+        assert idx_t.dtype == torch.int64
+        assert idx_t.tolist() == [0, 0, 1, 1, 1, 2, 2]
+        assert mask_t.dtype == torch.bool and mask_t.shape == (7, 1)
+        assert torch.equal(mask_t.reshape(-1), mask)
+
+    # An exception resets the hook; a standalone merge afterward stages nothing.
+    staged.clear()
+    with (
+        pytest.raises(ValueError, match="2 multimodal tokens to 3"),
+        padded_embeddings(2, upload=record_cpu),
+    ):
+        merge_multimodal_embeddings(text, media, mask)
+    torch.testing.assert_close(merge_multimodal_embeddings(text, media, mask), expected)
+    assert staged == []
+
+    copies = h2d_copies("vllm_torchtpu/layers/adapter/multimodal_utils.py")
+    meta_text = torch.empty_like(text, device="meta")
+    meta_media = [torch.empty_like(m, device="meta") for m in media]
+
+    with padded_embeddings(
+        None, upload=lambda host: host.to(torch.device("meta"), non_blocking=True)
+    ):
+        merged_meta = merge_multimodal_embeddings(meta_text, meta_media, mask)
+    assert merged_meta.device.type == "meta" and merged_meta.shape == text.shape
+    assert copies.blocking == []
+    assert copies.non_blocking == []
+
+    merge_multimodal_embeddings(meta_text, meta_media, mask)
+    assert copies.blocking == [("to", (7,)), ("to", (7, 1))]
+    assert copies.non_blocking == []
+
+
+def test_padded_embeddings_upload_skips_mask_already_on_device():
+    """When `is_multimodal` is already on the target device, only the
+    host-built gather indices go through `upload`; the mask is not
+    re-uploaded from the host."""
+    text, media, mask = _inputs()
+    meta_text = torch.empty_like(text, device="meta")
+    meta_media = [torch.empty_like(m, device="meta") for m in media]
+    meta_mask = torch.empty(mask.numel(), 1, dtype=torch.bool, device="meta")
+    device_mask_to_calls: list[dict[str, Any]] = []
+
+    class _FakeDeviceMask:
+        is_cpu = False
+
+        def detach(self):
+            return self
+
+        def reshape(self, *shape):
+            return self
+
+        def to(self, **kwargs):
+            device_mask_to_calls.append(dict(kwargs))
+            if kwargs.get("device") == "cpu":
+                return mask
+            return meta_mask
+
+    staged_shapes: list[tuple[int, ...]] = []
+
+    def upload_meta(host: torch.Tensor) -> torch.Tensor:
+        staged_shapes.append(tuple(host.shape))
+        return host.to(torch.device("meta"), non_blocking=True)
+
+    fake_mask: Any = _FakeDeviceMask()
+    with padded_embeddings(None, upload=upload_meta):
+        out = merge_multimodal_embeddings(meta_text, meta_media, fake_mask)
+    assert out.device.type == "meta" and out.shape == text.shape
+    assert staged_shapes == [(7,)]
+    assert device_mask_to_calls == [
+        {"device": "cpu", "dtype": torch.bool},
+        {"device": torch.device("meta"), "dtype": torch.bool},
+    ]
 
 
 def test_merge_rejects_unflattened_embeddings_and_mask_length_mismatch():
