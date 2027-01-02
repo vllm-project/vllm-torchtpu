@@ -19,6 +19,7 @@ import types
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -30,6 +31,7 @@ from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 from vllm.v1.kv_cache_interface import MambaSpec
 
+from vllm_torchtpu.additional_config_flags import GDN_PCP_TOKEN_MAJOR_OUTPUT_KEY
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout, flat_manager_ids
 from vllm_torchtpu.layers.adapter.custom_ops import gdn_attention_op
 from vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op import (
@@ -81,6 +83,7 @@ def _vllm_config(
         ),
         speculative_config=None,
         num_speculative_tokens=0,
+        additional_config={},
     )
 
 
@@ -2473,3 +2476,383 @@ def test_extract_mamba_step_metadata_contracts(
     slots_fc, _, dist_fc, _ = mamba_op_utils.extract_mamba_step_metadata("layers.0")
     assert torch.equal(slots_fc, torch.tensor([7, 4], dtype=torch.int32))
     assert torch.equal(dist_fc, dist_t)
+
+
+@pytest.mark.parametrize(
+    ("additional_config", "token_major"),
+    [
+        (None, False),
+        ({}, False),
+        ({GDN_PCP_TOKEN_MAJOR_OUTPUT_KEY: False}, False),
+        ({GDN_PCP_TOKEN_MAJOR_OUTPUT_KEY: True}, True),
+    ],
+    ids=["none", "unset", "false", "true"],
+)
+@patch(
+    "vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op.get_pcp_world_size",
+    return_value=8,
+)
+@patch(
+    "vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op.get_or_create_pcp_mesh"
+)
+def test_pooled_pcp_op_output_layout_follows_the_token_major_key(
+    mock_get_pcp_mesh,
+    _mock_get_pcp_world_size,
+    additional_config,
+    token_major,
+    cpu_vllm_config_context,
+):
+    attn = _qwen35_397b_gdn_attn("layout_test_layer")
+    # Value heads wider than the 128-wide key heads and a non-default eps, so
+    # the norm op's arguments can only come from head_v_dim and the norm.
+    attn.head_v_dim = 256
+    attn.norm = _qwen38_gated_norm(head_v_dim=256, eps=3e-6)
+    pcp_mesh = SimpleNamespace(shape={"pcp": 8, "tp": 1})
+    mock_get_pcp_mesh.return_value = pcp_mesh
+    vllm_config = _vllm_config(pcp_size=8)
+    vllm_config.additional_config = additional_config
+    fake_jax_op = MagicMock()
+    with (
+        set_vllm_model_wrapper_context(mesh=_mesh(), vllm_config=vllm_config),
+        patch(
+            "vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op.pallas.jax_op",
+            return_value=fake_jax_op,
+        ) as mock_pcp_jax_op,
+        patch(
+            "vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op."
+            "run_jax_gdn_attention_pooled_pcp_prefill_projection",
+        ) as mock_run,
+    ):
+        mock_run.return_value = (MagicMock(), MagicMock(), MagicMock())
+        attn._build_pooled_pcp_gdn_op()
+        ops = {c.args[0]: c for c in mock_pcp_jax_op.call_args_list}
+        gdn_op = ops.pop(
+            "pallas::gdn_attention_pooled_pcp_fused_layout_test_layer"
+            f"{'_tm' if token_major else ''}"
+        )
+        gdn_op.args[1](*([MagicMock()] * 14))
+
+    assert attn._pcp_token_major_output is token_major
+    assert mock_run.call_args.kwargs["token_major_output"] is token_major
+    # The token-major output comes with its norm op.
+    norm_name = "pallas::gdn_token_major_gated_norm_layout_test_layer"
+    assert list(ops) == ([norm_name] if token_major else [])
+    token_spec = PartitionSpec("pcp", "tp")
+    _, output_spec, z_spec = gdn_op.kwargs["output_partition_specs"]
+    expected_spec = token_spec if token_major else PartitionSpec("pcp", "tp", None)
+    assert output_spec == z_spec == expected_spec
+    hidden_states = torch.zeros((16, 64))
+    pool = torch.zeros((4, 8))
+    # The norm op, when built, registers its fake before the GDN op.
+    fakes = [c.args[0] for c in fake_jax_op.register_fake.call_args_list]
+    assert len(fakes) == (2 if token_major else 1)
+    _, fake_output, fake_z = fakes[-1](hidden_states, None, None, None, pool)
+    expected_shape = (16, 64 * 256) if token_major else (16, 64, 256)
+    assert fake_output.shape == fake_z.shape == expected_shape
+    if not token_major:
+        return
+    norm_op = ops[norm_name]
+    norm_fn = norm_op.args[1]
+    assert norm_fn.func is gdn_attention_op.run_jax_gated_rms_norm_token_major
+    assert norm_fn.keywords == {"head_dim": 256, "eps": 3e-6, "mesh": pcp_mesh}
+    assert norm_fn.keywords["mesh"] is pcp_mesh
+    assert norm_op.kwargs == {
+        "mesh": pcp_mesh,
+        "input_partition_specs": (token_spec, token_spec, PartitionSpec()),
+        "output_partition_specs": token_spec,
+    }
+    assert fakes[0](fake_output, fake_z, attn.norm.weight).shape == expected_shape
+
+
+def _qwen38_gated_norm(head_v_dim: int = 128, eps: float = 1e-6):
+    """The RMSNormGated settings of Qwen3.8's GDN layers (per head, gate after
+    the norm, SiLU), as a stand-in a layer built without __init__ can hold."""
+    return SimpleNamespace(
+        eps=eps,
+        group_size=None,
+        norm_before_gate=True,
+        activation="silu",
+        weight=(1 + 0.1 * torch.randn(head_v_dim)).to(torch.bfloat16),
+    )
+
+
+def _to_jax(t: torch.Tensor) -> jnp.ndarray:
+    return jnp.asarray(t.float().numpy()).astype(jnp.bfloat16)
+
+
+def _to_torch(a: jnp.ndarray) -> torch.Tensor:
+    return torch.from_numpy(np.asarray(a.astype(jnp.float32))).to(torch.bfloat16)
+
+
+def _per_head_gated_norm_jax(x3, z3, weight, eps):
+    """Today's path in JAX: the [tokens, heads, head_dim] view with the ops XLA
+    compiles torch_tpu's RMSNormGated.forward_native into (x * x for pow 2,
+    the sum times 1 / head_dim for the mean, z / (1 + exp(-z)) for SiLU)."""
+    x32 = x3.astype(jnp.float32)
+    variance = jnp.sum(x32 * x32, axis=-1, keepdims=True) * (1.0 / x3.shape[-1])
+    out = (x32 * jax.lax.rsqrt(variance + eps)) * weight.astype(jnp.float32)
+    z32 = z3.astype(jnp.float32)
+    out = out * (z32 / (1.0 + jnp.exp(-z32)))
+    return out.astype(x3.dtype).reshape(x3.shape[0], -1)
+
+
+def test_token_major_gated_norm_matches_the_per_head_views():
+    """gated_rms_norm_token_major computes today's per-head gated norm.
+
+    Against the same ops on the [tokens, heads, head_dim] views (both on XLA
+    CPU) the result is bit-identical: max absolute and relative difference 0,
+    since each head's variance sums the same contiguous head_dim run. Against
+    torch's RMSNormGated (ATen CPU exp and divide) it is within one BF16 ulp.
+    """
+    from vllm_torchtpu.layers.core.gdn_attention import gated_rms_norm_token_major
+
+    torch.manual_seed(0)
+    num_tokens, heads, head_dim = 40, 16, 128
+    norm = _qwen38_gated_norm(head_dim)
+    x = (4 * torch.randn(num_tokens, heads, head_dim)).to(torch.bfloat16)
+    z = (4 * torch.randn(num_tokens, heads, head_dim)).to(torch.bfloat16)
+
+    got = gated_rms_norm_token_major(
+        _to_jax(x).reshape(num_tokens, -1),
+        _to_jax(z).reshape(num_tokens, -1),
+        _to_jax(norm.weight),
+        head_dim=head_dim,
+        eps=norm.eps,
+    )
+    per_head = _per_head_gated_norm_jax(
+        _to_jax(x), _to_jax(z), _to_jax(norm.weight), norm.eps
+    )
+    assert got.shape == (num_tokens, heads * head_dim)
+    assert got.dtype == jnp.bfloat16
+    got32 = np.asarray(got.astype(jnp.float32))
+    per_head32 = np.asarray(per_head.astype(jnp.float32))
+    abs_diff = np.abs(got32 - per_head32)
+    rel_diff = abs_diff / np.maximum(np.abs(per_head32), 1e-30)
+    assert abs_diff.max() == 0.0 and rel_diff.max() == 0.0
+    np.testing.assert_array_equal(
+        np.asarray(got).view(np.uint16), np.asarray(per_head).view(np.uint16)
+    )
+    # Each head landed in its own 128-column group.
+    assert per_head32.std(axis=1).min() > 0
+
+    from vllm.model_executor.layers.layernorm import RMSNormGated
+
+    torch_norm = RMSNormGated.forward_static(
+        x, z, norm.weight, norm.eps, x.dtype, norm_before_gate=True, activation="silu"
+    ).reshape(num_tokens, -1)
+    torch.testing.assert_close(_to_torch(got), torch_norm, rtol=2**-7, atol=0)
+
+
+def _token_major_norm_layer(num_v_heads: int, head_v_dim: int, hidden: int):
+    """A layer whose token-major norm op is the JAX function and whose
+    out_proj records its input."""
+    from vllm_torchtpu.layers.core.gdn_attention import gated_rms_norm_token_major
+
+    attn = _gdn_layer()
+    attn.num_v_heads = num_v_heads
+    attn.tp_size = 1
+    attn.head_v_dim = head_v_dim
+    attn.norm = _qwen38_gated_norm(head_v_dim)
+    attn.gdn_token_major_norm_op = lambda x, z, weight: _to_torch(
+        gated_rms_norm_token_major(
+            _to_jax(x), _to_jax(z), _to_jax(weight), head_dim=head_v_dim, eps=1e-6
+        )
+    )
+    out_weight = torch.randn(num_v_heads * head_v_dim, hidden)
+    seen = []
+
+    def out_proj(x):
+        seen.append(x)
+        return x.float() @ out_weight, None
+
+    attn.out_proj = out_proj
+    return attn, seen
+
+
+def test_token_major_output_projection_feeds_out_proj_the_normed_rows():
+    torch.manual_seed(0)
+    num_tokens, heads, head_dim = 24, 4, 128
+    attn, seen = _token_major_norm_layer(heads, head_dim, hidden=8)
+    x = torch.randn(num_tokens, heads * head_dim).to(torch.bfloat16)
+    z = torch.randn(num_tokens, heads * head_dim).to(torch.bfloat16)
+
+    output = attn._apply_token_major_output_projection(x, z)
+
+    (normed,) = seen
+    expected = attn.gdn_token_major_norm_op(x, z, attn.norm.weight)
+    assert torch.equal(normed, expected)
+    assert output.shape == (num_tokens, 8)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"group_size": 64},
+        {"norm_before_gate": False},
+        {"activation": "sigmoid"},
+        # One weight per channel of all heads instead of one per head channel.
+        {"weight": torch.ones(2 * 128, dtype=torch.bfloat16)},
+    ],
+)
+def test_token_major_norm_op_refuses_other_gated_norms(change):
+    attn = _qwen35_397b_gdn_attn("layout_test_layer")
+    attn.norm = _qwen38_gated_norm()
+    vars(attn.norm).update(change)
+    with pytest.raises(NotImplementedError, match=GDN_PCP_TOKEN_MAJOR_OUTPUT_KEY):
+        attn._build_token_major_norm_op(MagicMock())
+
+
+def test_token_major_norm_op_needs_whole_128_channel_heads():
+    # The per-head norm otherwise fits: one head_v_dim-wide weight.
+    attn = _qwen35_397b_gdn_attn("layout_test_layer")
+    attn.head_v_dim = 64
+    attn.norm = _qwen38_gated_norm(head_v_dim=64)
+    with pytest.raises(NotImplementedError, match="multiples of 128, got 64"):
+        attn._build_token_major_norm_op(MagicMock())
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "width", "error"),
+    [
+        (32, 2 * 128, None),
+        # 24 tokens are whole 8-token tiles, but each of the 2 PCP shards
+        # holds 12.
+        (24, 2 * 128, "multiple of 8 tokens"),
+        (32, 2 * 128 + 64, "head_dim=128 channels"),
+    ],
+)
+def test_token_major_gated_norm_needs_whole_tiles_per_pcp_shard(
+    num_tokens, width, error
+):
+    from vllm_torchtpu.layers.core.gdn_attention import (
+        run_jax_gated_rms_norm_token_major,
+    )
+
+    mesh = jax.sharding.AbstractMesh(
+        (2, 1), ("pcp", "tp"), (jax.sharding.AxisType.Auto,) * 2
+    )
+    x = jax.ShapeDtypeStruct((num_tokens, width), jnp.bfloat16)
+    weight = jax.ShapeDtypeStruct((128,), jnp.bfloat16)
+    norm = functools.partial(
+        run_jax_gated_rms_norm_token_major, head_dim=128, eps=1e-6, mesh=mesh
+    )
+    with jax.sharding.use_abstract_mesh(mesh):
+        if error is None:
+            assert jax.eval_shape(norm, x, x, weight).shape == (num_tokens, width)
+            return
+        with pytest.raises(ValueError, match=error):
+            jax.eval_shape(norm, x, x, weight)
+
+
+def test_token_major_out_proj_output_matches_todays_path(cpu_vllm_config_context):
+    """Both GDN output projections agree after the FP8 out_proj: relative L2
+    of the outputs <= 1e-3.
+
+    Today's path runs vLLM's RMSNormGated module on the [tokens, heads,
+    head_dim] views; the token-major one runs run_jax_gated_rms_norm_token_major
+    on [tokens, heads * head_dim]. Both feed the same out_proj, the per-channel
+    FP8 dense path the served jax_op runs (`_quantized_matmul_jax`: per-token
+    FP8 quantize of the normed rows, FP8 matmul, both scales), where a norm
+    difference can move a token's scale or an FP8 rounding. ATen's CPU exp and
+    divide differ from XLA's in the last bit for a few elements; the layout
+    itself changes no value (see the per-head test above).
+    """
+    from vllm.model_executor.layers.layernorm import RMSNormGated
+
+    from vllm_torchtpu.layers.adapter.linear_common import _quantized_matmul_jax
+    from vllm_torchtpu.layers.core.gdn_attention import (
+        run_jax_gated_rms_norm_token_major,
+    )
+    from vllm_torchtpu.layers.core.quantization import quantize_tensor
+
+    torch.manual_seed(0)
+    num_tokens, heads, head_dim, hidden = 256, 16, 128, 512
+    attn = _gdn_layer()
+    # Module state for the real norm submodule; the layer skips __init__.
+    torch.nn.Module.__init__(attn)
+    attn.num_v_heads = heads
+    attn.tp_size = 1
+    attn.head_v_dim = head_dim
+    attn.norm = RMSNormGated(
+        head_dim,
+        eps=1e-6,
+        group_size=None,
+        norm_before_gate=True,
+        activation="silu",
+        dtype=torch.bfloat16,
+    )
+    with torch.no_grad():
+        attn.norm.weight.copy_(1 + 0.1 * torch.randn(head_dim))
+    attn.norm.weight.requires_grad_(False)
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:1]).reshape(1, 1), ("pcp", "tp"))
+    norm = functools.partial(
+        run_jax_gated_rms_norm_token_major,
+        head_dim=head_dim,
+        eps=attn.norm.eps,
+        mesh=mesh,
+    )
+    attn.gdn_token_major_norm_op = lambda x, z, weight: _to_torch(
+        norm(_to_jax(x), _to_jax(z), _to_jax(weight))
+    )
+    # Online per-channel FP8 weight in the runtime (k, n) layout.
+    w_q, w_scale = quantize_tensor(
+        0.02 * torch.randn(hidden, heads * head_dim), torch.float8_e4m3fn
+    )
+    w_q = jnp.asarray(w_q.float().numpy().T).astype(jnp.float8_e4m3fn)
+    w_scale = jnp.asarray(w_scale.reshape(hidden).numpy())
+    attn.out_proj = lambda x: (
+        _to_torch(_quantized_matmul_jax(_to_jax(x), w_q, w_scale)),
+        None,
+    )
+    x = torch.randn(num_tokens, heads, head_dim).to(torch.bfloat16)
+    z = (2 * torch.randn(num_tokens, heads, head_dim)).to(torch.bfloat16)
+
+    today = attn._apply_output_projection(x, z, num_tokens).float()
+    token_major = attn._apply_token_major_output_projection(
+        x.reshape(num_tokens, -1), z.reshape(num_tokens, -1)
+    ).float()
+
+    assert token_major.shape == today.shape == (num_tokens, hidden)
+    assert today.norm() > 0
+    rel_l2 = ((token_major - today).norm() / today.norm()).item()
+    assert rel_l2 <= 1e-3, f"relative L2 {rel_l2:.3e}"
+
+
+@pytest.mark.parametrize("token_major", [False, True])
+def test_fused_pooled_pcp_forward_picks_the_output_projection_for_the_layout(
+    token_major,
+):
+    attn = _qwen35_397b_gdn_attn("language_model.model.layers.0.linear_attn")
+    attn.conv1d = SimpleNamespace(weight=torch.zeros(64, 1, 4), bias=None)
+    attn.A_log = torch.zeros(64)
+    attn.dt_bias = torch.zeros(64)
+    attn.in_proj_ba = lambda hidden: (torch.zeros(hidden.shape[0], 4), None)
+    attn._require_pcp_projection_parameters = lambda: (torch.zeros(1, 1), None)
+    attn._pcp_token_major_output = token_major
+    calls = []
+    attn._apply_output_projection = lambda out, _z, n: calls.append(("heads", n))
+    attn._apply_token_major_output_projection = lambda out, _z: calls.append(
+        ("token_major", out.shape[0])
+    )
+
+    def fake_pooled_pcp_op(hidden, *_args):
+        shape = (
+            (hidden.shape[0], 64 * 128) if token_major else (hidden.shape[0], 64, 128)
+        )
+        out = torch.zeros(shape)
+        return out, out
+
+    attn.gdn_pooled_pcp_op = fake_pooled_pcp_op
+    metadata = SimpleNamespace(
+        mamba_state_indices=torch.tensor([0], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 8], dtype=torch.int32),
+        request_distribution=torch.tensor([1, 0, 0], dtype=torch.int32),
+        seq_lens=torch.full((1,), 8, dtype=torch.int32),
+        mamba_prefill_ckpt_offsets=None,
+        mamba_prefill_ckpt_indices=None,
+        use_pcp_streaming=True,
+    )
+
+    attn._forward_fused_pooled_pcp(torch.zeros(8, 8), torch.zeros(4, 12, 2), metadata)
+
+    assert calls == [("token_major" if token_major else "heads", 8)]

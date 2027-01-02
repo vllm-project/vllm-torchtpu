@@ -351,6 +351,7 @@ def _pcp_qkvz_projection_gdn_outer_kernel(
     mesh_axis_names: tuple[str, ...],
     pcp_axis_name: str,
     state_pad_start: int,
+    token_major_z: bool = False,
 ) -> None:
     """Schedule QKVZ projection, QKV remote DMA, and per-sequence GDN.
 
@@ -365,6 +366,10 @@ def _pcp_qkvz_projection_gdn_outer_kernel(
     at sequence ``s``'s checkpoint row in the same compact layout, padded from
     pool block ``ckpt_pad_src_ref[s]``, and the carry backups are HBM scratch
     for the shadow tiles (see ``pcp_metadata.PREFILL_CKPT_SHADOW``).
+
+    With ``token_major_z``, ``z_ref`` is [local tokens, pcp * shard value
+    dim] and each projected Z block lands in its own column range as the
+    matmul produced it, instead of as [tokens, pcp, heads, head_dim] tiles.
     """
     del packed_out_hbm_ref
     is_fp8_projection = projection_weight_ref.dtype == jnp.float8_e4m3fn
@@ -824,6 +829,9 @@ def _pcp_qkvz_projection_gdn_outer_kernel(
 
         @pl.when(jnp.logical_not(is_qkv))
         def _finish_z() -> None:
+            if token_major_z:
+                projection_z_out_ref[...] = _finish_matmul(shard_value_dim)
+                return
             lanes = shard_value_dim // _TPU_TILE_COLUMNS
             values = _finish_matmul(shard_value_dim).reshape(
                 projection_token_block_size,
@@ -859,14 +867,33 @@ def _pcp_qkvz_projection_gdn_outer_kernel(
 
         @pl.when(out_block >= num_qkv_out_blocks)
         def _write_z_projection() -> None:
-            pltpu.make_async_copy(
-                src_ref=projection_z_out_ref,
-                dst_ref=z_ref.at[
+            if token_major_z:
+                # Each block covers whole tiles of z, whether XLA tiles it
+                # (8, 128) or (16, 128): token_row is a multiple of the
+                # projection token block (one or two communication chunks,
+                # and fused_qkvz_projection_pcp_gdn requires the chunk to be
+                # a multiple of the 16-row BF16 DMA row tile), and the
+                # column range starts on a multiple of 128 lanes.
+                z_dst = z_ref.at[
+                    pl.ds(
+                        pl.multiple_of(token_row, _TPU_TILE_ROWS),
+                        projection_token_block_size,
+                    ),
+                    pl.ds(
+                        pl.multiple_of(z_group * shard_value_dim, _TPU_TILE_COLUMNS),
+                        shard_value_dim,
+                    ),
+                ]
+            else:
+                z_dst = z_ref.at[
                     pl.ds(token_row, projection_token_block_size),
                     z_group,
                     :,
                     :,
-                ],
+                ]
+            pltpu.make_async_copy(
+                src_ref=projection_z_out_ref,
+                dst_ref=z_dst,
                 sem=projection_out_sem,
             ).start()
 
@@ -1458,6 +1485,7 @@ def _scatter_state_updates(
         "mesh_axis_names",
         "pcp_axis_name",
         "recurrent_state_dtype",
+        "token_major_output",
     ),
 )
 def fused_qkvz_projection_pcp_gdn(
@@ -1490,6 +1518,7 @@ def fused_qkvz_projection_pcp_gdn(
     compute_precision: jnp.dtype = jnp.float32.dtype,
     prefill_ckpt_offsets: jax.Array | None = None,
     prefill_ckpt_indices: jax.Array | None = None,
+    token_major_output: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Run ragged PCP prefill with fused QKVZ projection and communication.
 
@@ -1515,6 +1544,11 @@ def fused_qkvz_projection_pcp_gdn(
     shards wider than 1024 channels project one comm_chunk_size block at a time
     and stay bounded by VMEM for the full local_dim weight tile; widths up to
     2048 channels (two Z tiles) are covered by tests.
+
+    The GDN output and z come back as [local tokens, n_v, d_v], or, with
+    token_major_output, as [local tokens, n_v * d_v]: token-major like
+    attention's o_proj input, which the gated norm and the FP8 quantize after
+    this op read without a transpose.
     """
     if pcp_size <= 1:
         raise ValueError("The PCP fused GDN kernel requires pcp_size > 1.")
@@ -1857,10 +1891,14 @@ def fused_qkvz_projection_pcp_gdn(
     z_tile_rows = fused_qkvz_z_tile_rows(shard_value_dim)
     z_shape = jax.ShapeDtypeStruct(
         (
-            local_num_tokens,
-            num_z_out_blocks,
-            z_tile_rows,
-            _TPU_TILE_COLUMNS,
+            (local_num_tokens, num_z_out_blocks * shard_value_dim)
+            if token_major_output
+            else (
+                local_num_tokens,
+                num_z_out_blocks,
+                z_tile_rows,
+                _TPU_TILE_COLUMNS,
+            )
         ),
         act_out_dtype,
     )
@@ -1908,9 +1946,13 @@ def fused_qkvz_projection_pcp_gdn(
         ),
         pltpu.VMEM(
             (
-                projection_cfg.token_block_size,
-                z_tile_rows,
-                _TPU_TILE_COLUMNS,
+                (projection_cfg.token_block_size, shard_value_dim)
+                if token_major_output
+                else (
+                    projection_cfg.token_block_size,
+                    z_tile_rows,
+                    _TPU_TILE_COLUMNS,
+                )
             ),
             act_out_dtype,
         ),
@@ -1962,6 +2004,7 @@ def fused_qkvz_projection_pcp_gdn(
     kernel_name = (
         "fused_pcp_qkvz_projection_gdn_per_seq_compact_qkv"
         f"_c{comm_chunk_size}_p{pcp_size}_pooled"
+        f"{'_ztm' if token_major_output else ''}"
     )
     # The compiler may retain more transient tiles as this limit rises. Use
     # the same 90% hardware budget as the production GMM kernels.
@@ -1987,6 +2030,7 @@ def fused_qkvz_projection_pcp_gdn(
             mesh_axis_names=mesh_axis_names,
             pcp_axis_name=pcp_axis_name,
             state_pad_start=state_granules,
+            token_major_z=token_major_output,
         ),
         out_shape=(
             zero_gdn_out,
@@ -2090,6 +2134,20 @@ def fused_qkvz_projection_pcp_gdn(
         num_written_seqs,
     )
 
+    if token_major_output:
+        # As in the per-token layout below, z's rows past the live projection
+        # blocks are unwritten; zero them.
+        live_row = jnp.arange(local_num_tokens, dtype=jnp.int32) < active_rows[0]
+        # The output exchange writes each stage's rows at ragged offsets, so
+        # the kernel keeps one [pcp, heads, head_dim] tile per token for it.
+        # Relayout that once here; the barrier keeps the relayout a standalone
+        # copy (which XLA may run on SparseCore) rather than a transpose
+        # fused into each consumer of the output.
+        packed_out = lax.optimization_barrier(
+            packed_out.reshape(local_num_tokens, n_v * d_v)
+        )
+        z = jnp.where(live_row[:, None], z, jnp.zeros((), dtype=z.dtype))
+        return state_source, packed_out, z
     packed_out = packed_out.reshape(local_num_tokens, n_v, d_v)
     value_tile_rows = shard_value_dim // _TPU_TILE_COLUMNS
     z = z[:, :, :value_tile_rows, :].reshape(local_num_tokens, n_v, d_v)

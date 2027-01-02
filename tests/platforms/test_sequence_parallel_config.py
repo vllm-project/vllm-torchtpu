@@ -691,6 +691,81 @@ def test_attn_batched_rpa_validation_skips_model_less_config(
     )
 
 
+@pytest.fixture(scope="module")
+def validate_gdn_pcp_token_major_output(configure_sp_moe):
+    """Yields `_validate_gdn_pcp_token_major_output` with platform stubs active."""
+    del configure_sp_moe
+    from vllm_torchtpu.platforms.tpu_platform import (
+        _validate_gdn_pcp_token_major_output,
+    )
+
+    return _validate_gdn_pcp_token_major_output
+
+
+@pytest.mark.parametrize(
+    ("enabled", "architecture", "pcp_size", "pool_env", "warned_unified_pool"),
+    [
+        (True, "Qwen3_5MoeForCausalLM", 8, None, None),
+        (True, "Qwen3_5MoeForCausalLM", 1, None, True),
+        (True, "Qwen3_5MoeForCausalLM", 8, "0", False),
+        # Pooled, but its recurrent layers are KDA, not GDN.
+        (True, "KimiLinearForCausalLM", 8, None, True),
+        (True, "LlamaForCausalLM", 8, "1", True),
+        (False, "Qwen3_5MoeForCausalLM", 1, None, None),
+    ],
+    ids=["pooled-gdn-pcp", "no-pcp", "pool-off", "pooled-kda", "dense", "unset"],
+)
+def test_gdn_pcp_token_major_output_warns_once_where_nothing_reads_it(
+    monkeypatch: pytest.MonkeyPatch,
+    validate_gdn_pcp_token_major_output,
+    enabled: bool,
+    architecture: str,
+    pcp_size: int,
+    pool_env: str | None,
+    warned_unified_pool: bool | None,
+) -> None:
+    """Only the pooled GDN PCP op reads the key: Qwen GDN models with PCP on the
+    unified KV pool. `warned_unified_pool` is the pool state the warning names,
+    None for no warning."""
+    from vllm_torchtpu.platforms import tpu_platform
+
+    if pool_env is None:
+        monkeypatch.delenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", raising=False)
+    else:
+        monkeypatch.setenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", pool_env)
+    warn = MagicMock()
+    monkeypatch.setattr(tpu_platform.logger, "warning_once", warn)
+    key = "tpu_gdn_pcp_token_major_output"
+    validate_gdn_pcp_token_major_output(
+        SimpleNamespace(
+            additional_config={key: True} if enabled else {},
+            model_config=SimpleNamespace(architecture=architecture),
+            parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size),
+        )
+    )
+    if warned_unified_pool is None:
+        assert not warn.called
+    else:
+        warn.assert_called_once()
+        assert warn.call_args.args[1:] == (
+            key,
+            architecture,
+            pcp_size,
+            warned_unified_pool,
+        )
+
+
+def test_gdn_pcp_token_major_output_validation_skips_model_less_config(
+    validate_gdn_pcp_token_major_output,
+) -> None:
+    validate_gdn_pcp_token_major_output(
+        SimpleNamespace(
+            additional_config={"tpu_gdn_pcp_token_major_output": True},
+            model_config=None,
+        )
+    )
+
+
 def test_hier_rs_platform_validation(validate_dense_sp) -> None:
     for mode in ("bf16", "fp8"):
         cfg = _gemma4_vllm_config(enabled=False)

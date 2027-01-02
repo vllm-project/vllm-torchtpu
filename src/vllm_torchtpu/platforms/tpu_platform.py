@@ -52,6 +52,7 @@ from vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation import (
 from vllm_torchtpu.dtype_utils import (
     is_turboquant_kv_cache_dtype as _is_turboquant_cache_dtype,
 )
+from vllm_torchtpu.gdn_pool_layout import QWEN_GDN_ARCHITECTURES
 from vllm_torchtpu.gqa_head_padding import pads_query_heads
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.model_loader_patches import (
@@ -1282,6 +1283,7 @@ class TpuPlatform(Platform):
             additional_config_flags.DENSE_SEQUENCE_PARALLEL_KEY,
             additional_config_flags.FUSED_RMSNORM_FP8_KEY,
             additional_config_flags.FUSED_GATED_MLP_FP8_KEY,
+            additional_config_flags.GDN_PCP_TOKEN_MAJOR_OUTPUT_KEY,
             additional_config_flags.SEQUENCE_PARALLEL_PREFILL_KEY,
             additional_config_flags.SEQUENCE_PARALLEL_VISION_KEY,
             additional_config_flags.MOE_REMOTE_SCATTER_KEY,
@@ -1537,6 +1539,7 @@ class TpuPlatform(Platform):
         _validate_sequence_parallel_vision(vllm_config)
         _validate_moe_remote_scatter(vllm_config)
         _validate_attn_batched_rpa(vllm_config)
+        _validate_gdn_pcp_token_major_output(vllm_config)
         # After the sequence-parallel filter, which can drop the largest size.
         _validate_token_budget_fits_compile_sizes(vllm_config)
 
@@ -2460,6 +2463,31 @@ def _validate_attn_batched_rpa(vllm_config: VllmConfig) -> None:
             "(only Qwen4Exp is supported).",
             model_type,
         )
+
+
+def _validate_gdn_pcp_token_major_output(vllm_config: VllmConfig) -> None:
+    """Warns when `tpu_gdn_pcp_token_major_output` is set where nothing reads it:
+    only the pooled GDN PCP prefill op does, which serves the Qwen GDN models on
+    the unified KV pool under prefill context parallelism."""
+    key = additional_config_flags.GDN_PCP_TOKEN_MAJOR_OUTPUT_KEY
+    if not additional_config_flags.additional_config_bool(vllm_config, key):
+        return
+    if vllm_config.model_config is None:
+        return
+    architecture = vllm_config.model_config.architecture
+    pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
+    unified_pool = unified_kv_layout_enabled(vllm_config)
+    if pcp_size > 1 and architecture in QWEN_GDN_ARCHITECTURES and unified_pool:
+        return
+    logger.warning_once(
+        "%s has no effect for architecture=%s with "
+        "prefill_context_parallel_size=%d (unified KV pool: %s): only the pooled "
+        "GDN PCP prefill op of Qwen GDN models on the unified KV pool reads it.",
+        key,
+        architecture,
+        pcp_size,
+        unified_pool,
+    )
 
 
 def _validate_token_budget_fits_compile_sizes(vllm_config: VllmConfig) -> None:

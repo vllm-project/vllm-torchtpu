@@ -82,6 +82,25 @@ def test_startup_accepts_the_knob_unset(
     TpuPlatform.check_and_update_config(vllm_config)
 
 
+@patch("vllm_torchtpu.patch_registry.apply")
+@patch("vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env")
+def test_startup_warns_that_gdn_pcp_token_major_output_needs_pcp(
+    mock_prepare_env, mock_apply_patches, monkeypatch, vllm_config
+):
+    """The fixture has no prefill context parallelism, so nothing reads the key."""
+    warn = MagicMock()
+    monkeypatch.setattr(tpu_platform.logger, "warning_once", warn)
+    vllm_config.additional_config = {"tpu_gdn_pcp_token_major_output": True}
+
+    TpuPlatform.check_and_update_config(vllm_config)
+
+    assert [
+        c.args[2:4]
+        for c in warn.call_args_list
+        if c.args[1:2] == ("tpu_gdn_pcp_token_major_output",)
+    ] == [(vllm_config.model_config.architecture, 1)]
+
+
 @pytest.mark.parametrize("value", ["1", "0", ""])
 @pytest.mark.parametrize(
     "name", ["TPU_MOE_TOPK_WEIGHTS_FLOAT32", "TPU_MOE_PACKED_DISPATCH"]
@@ -116,6 +135,7 @@ def test_startup_rejects_use_tpu_pcp_manager_env(monkeypatch, vllm_config, value
         "tpu_fused_rmsnorm_fp8",
         "tpu_defer_kv_connector_init",
         "tpu_fused_gated_mlp_fp8",
+        "tpu_gdn_pcp_token_major_output",
         "tpu_moe_remote_scatter",
         "tpu_attn_batched_rpa",
         "tpu_emit_placement",
