@@ -1689,7 +1689,10 @@ def test_cutoff_search_samples_greedy_small_top_k_and_pure_temp_chunk(
 
 
 @pytest.mark.parametrize("tp_size", [2, 8])
-def test_spmd_compile_graph_symmetry_across_tp_ranks(monkeypatch, tp_size):
+@pytest.mark.parametrize("with_suppress", [False, True])
+def test_spmd_compile_graph_symmetry_across_tp_ranks(
+    monkeypatch, tp_size, with_suppress
+):
     """Compiled graphs must be rank-symmetric across TP=2 and TP=8 (no rank ints)."""
     monkeypatch.setattr(
         distributed_sampling_ops,
@@ -1713,9 +1716,16 @@ def test_spmd_compile_graph_symmetry_across_tp_ranks(monkeypatch, tp_size):
         )
         for r in range(tp_size)
     ]
+    suppress_ids = (0, 127, 128, vocab - 1) if with_suppress else ()
 
     for r in range(tp_size):
         assert owners[r] is not None
+        if suppress_ids:
+            setattr(
+                owners[r],
+                distributed_sampling_ops.SUPPRESS_TOKEN_IDS_ATTR,
+                suppress_ids,
+            )
         assert isinstance(owners[r].lm_head.org_vocab_start_index, torch.Tensor)
         assert isinstance(owners[r].lm_head.num_org_vocab_padding, torch.Tensor)
         assert not hasattr(owners[r].lm_head, "_tpu_tp_rank")
@@ -1924,6 +1934,41 @@ def test_greedy_tokens_on_tpu_keep_the_bf16_logits(monkeypatch, device, tp_size)
         )
         out = tpu_compile(distributed_sampling_ops.greedy_tokens)(owners[rank], h)
         assert out.cpu().view(-1).tolist() == [3] * rows, rank
+
+
+@pytest.mark.tpu_test
+def test_greedy_tokens_on_tpu_respects_suppress_token_ids(monkeypatch, device):
+    """Compiled on TPU, static suppress_token_ids mask out the top tokens
+    across TP shards and pick the highest unsuppressed token."""
+    torch._dynamo.reset()
+    vocab, hidden, rows, tp_size = 1001, 16, 8, 2
+    h = torch.ones(rows, hidden, dtype=torch.bfloat16)
+    weight = torch.zeros((vocab, hidden), dtype=torch.bfloat16)
+    rank1_tok = vocab // 2 + 1  # rank 0 holds [0, 501), rank 1 holds [501, 1001)
+    weight[3] = 5.0  # suppressed on rank 0
+    weight[rank1_tok] = 4.0  # suppressed on rank 1 (non-zero vocab_start)
+    weight[vocab - 1] = 2.0  # highest unsuppressed token
+    suppress_ids = (3, rank1_tok)
+    owners = []
+    for shard in _shards(weight, tp_size, min_shard_rows=1):
+        shard.weight = shard.weight.to(device)
+        owner = _Owner(shard, vocab, soft_cap=30.0).to(device)
+        setattr(owner, distributed_sampling_ops.SUPPRESS_TOKEN_IDS_ATTR, suppress_ids)
+        owners.append(owner)
+    h = h.to(device)
+    pairs = [tpu_compile(_shard_pair)(owner, h) for owner in owners]
+    for rank in range(tp_size):
+
+        def gather(t, dim=-1, rank=rank):
+            return torch.cat(
+                [t if r == rank else pairs[r] for r in range(tp_size)], dim=dim
+            )
+
+        monkeypatch.setattr(
+            distributed_sampling_ops, "tensor_model_parallel_all_gather", gather
+        )
+        out = tpu_compile(distributed_sampling_ops.greedy_tokens)(owners[rank], h)
+        assert out.cpu().view(-1).tolist() == [vocab - 1] * rows, rank
 
 
 def test_cutoff_search_nonfinite_scaled_max_falls_back_to_argmax(monkeypatch):
@@ -2609,3 +2654,87 @@ def test_spec_verify_compiled_matches_cpu(monkeypatch, device, mode, dtype):
     tpu_args = [a.to(device) if isinstance(a, torch.Tensor) else a for a in args]
     got = tpu_compile(run)(owner.to(device), *tpu_args)
     assert torch.equal(got.cpu(), expected)
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        Mode.TOPK_TOPP,
+        Mode.PURE_TEMP,
+        Mode.SEARCH_TOPP,
+        Mode.SEARCH_TOPK_TOPP,
+    ],
+)
+def test_distributed_sampling_respects_suppress_tokens_and_soft_cap(monkeypatch, mode):
+    """All distributed sampling modes and logprobs=0 mask static suppressed
+    token IDs across TP shards and apply soft_cap identically to full logits."""
+    vocab, hidden, tp_size, rows = 320, 8, 4, 4
+    gen = torch.Generator().manual_seed(42)
+    weight = torch.randn(vocab, hidden, generator=gen, dtype=torch.bfloat16) * 0.5
+    hidden_states = torch.randn(rows, hidden, generator=gen, dtype=torch.bfloat16)
+    # Give suppressed tokens huge positive logits so any missing mask picks them.
+    suppress_ids = (0, 79, 80, 160, 319)
+    weight[list(suppress_ids)] = 0.0
+    weight[list(suppress_ids), 0] = 50.0
+    hidden_states[:, 0] = 1.0
+
+    shards = _shards(weight, tp_size, min_shard_rows=80)
+    owners = [_Owner(s, vocab, soft_cap=30.0) for s in shards]
+    for o in owners:
+        setattr(o, distributed_sampling_ops.SUPPRESS_TOKEN_IDS_ATTR, suppress_ids)
+
+    temps = torch.full((rows, 1), 0.7, dtype=torch.float32)
+    top_k = torch.full((rows, 1), 16, dtype=torch.int32)
+    top_p = torch.full((rows, 1), 0.9, dtype=torch.float32)
+    u = torch.rand(
+        rows,
+        distributed_sampling_ops.rng_width(mode, tp_size, 80),
+        generator=gen,
+        dtype=torch.float32,
+    ).clamp(1e-5, 1.0 - 1e-5)
+
+    def _run_sharded(fn):
+        return _run_across_ranks(lambda r: fn(owners[r]), tp_size, monkeypatch)[0]
+
+    if mode is Mode.TOPK_TOPP:
+        tokens = _run_sharded(
+            lambda o: distributed_sampling_ops.sample_topk_topp(
+                o, hidden_states, temps, top_k, top_p, u
+            )
+        )
+    elif mode is Mode.PURE_TEMP:
+        tokens = _run_sharded(
+            lambda o: distributed_sampling_ops.sample_pure_temp(
+                o, hidden_states, temps, u
+            )
+        )
+    elif mode is Mode.SEARCH_TOPP:
+        tokens = _run_sharded(
+            lambda o: distributed_sampling_ops.sample_by_cutoff_search(
+                o, hidden_states, temps, None, top_p, u
+            )
+        )
+    else:
+        tokens = _run_sharded(
+            lambda o: distributed_sampling_ops.sample_by_cutoff_search(
+                o, hidden_states, temps, top_k, top_p, u
+            )
+        )
+
+    assert all(int(tok) not in suppress_ids for tok in tokens.view(-1).tolist())
+
+    # Verify sampled_token_logprobs matches full-logits with suppress_ids masked.
+    got_lp, got_ranks = _run_sharded(
+        lambda o: distributed_sampling_ops.sampled_token_logprobs(
+            o, hidden_states, tokens
+        )
+    )
+    full = torch.tanh((hidden_states @ weight.T) / 30.0) * 30.0
+    full[:, list(suppress_ids)] = float("-inf")
+    full_f32 = full.to(torch.float32)
+    ref_lp = full_f32.gather(1, tokens) - torch.logsumexp(
+        full_f32, dim=-1, keepdim=True
+    )
+    ref_ranks = (full_f32 >= full_f32.gather(1, tokens)).sum(dim=-1).to(torch.int32)
+    torch.testing.assert_close(got_lp, ref_lp, rtol=1e-4, atol=1e-4)
+    assert torch.equal(got_ranks, ref_ranks)

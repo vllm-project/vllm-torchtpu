@@ -34,6 +34,9 @@ from vllm.model_executor.layers import logits_processor as lp_module
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.sampling_params import StructuredOutputsParams
 
+from vllm_torchtpu.layers.adapter.sample import (
+    distributed_sampling as distributed_sampling_ops,
+)
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import RejectionSampler
 from vllm_torchtpu.lora.torch_punica_tpu import PunicaWrapperTPU
 from vllm_torchtpu.runner import greedy_top_tokens, min_tokens
@@ -49,7 +52,15 @@ class _HeadShard(torch.nn.Module):
         self.bias = bias
         self.tp_size = tp_size
         self.shard_indices = SimpleNamespace(
-            org_vocab_start_index=start, num_org_vocab_padding=num_pad
+            org_vocab_start_index=start,
+            num_org_vocab_padding=num_pad,
+            num_added_elements=0,
+        )
+        self.register_buffer(
+            "org_vocab_start_index", torch.tensor(start, dtype=torch.int32)
+        )
+        self.register_buffer(
+            "num_org_vocab_padding", torch.tensor(num_pad, dtype=torch.int32)
         )
         self.quant_method = SimpleNamespace(
             apply=lambda layer, x, bias=None: (
@@ -204,6 +215,18 @@ def test_top_tokens_include_the_lm_head_lora_delta(monkeypatch):
 
     assert tokens.dtype == torch.int64
     assert tokens.tolist() == [[7], [42]]
+
+
+def test_top_tokens_lora_respects_suppress_token_ids(monkeypatch):
+    """Suppressing LoRA's winning token 7 on row 0 falls back to token 42."""
+    owner = _lora_owner(monkeypatch)
+    setattr(owner, distributed_sampling_ops.SUPPRESS_TOKEN_IDS_ATTR, (7,))
+    hidden_states = torch.tensor([[1.0, 0, 0, 0]] * 2)
+
+    tokens = greedy_top_tokens.top_tokens(owner, hidden_states)
+
+    assert tokens.dtype == torch.int64
+    assert tokens.tolist() == [[42], [42]]
 
 
 def test_top_tokens_include_lm_head_lora_delta_and_bias(monkeypatch):
@@ -625,3 +648,406 @@ def test_log_step_path_logs_each_path_once():
         "TPU_GREEDY_TOP_TOKENS: a speculative verify step took the top tokens",
         "TPU_GREEDY_TOP_TOKENS: a non-speculative step took the top tokens",
     ]
+
+
+class _PassthroughOwner(_Owner):
+    """Language-model owner with a real passthrough ``compute_logits``."""
+
+    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        return self.logits_processor(
+            self.lm_head, hidden_states, getattr(self.lm_head, "bias", None)
+        )
+
+
+def _make_gemma4_model(
+    language_model: torch.nn.Module,
+    suppress_token_ids: object,
+) -> torch.nn.Module:
+    """Build a real ``Gemma4ForConditionalGeneration`` without allocating weights."""
+    from vllm.model_executor.models.gemma4_mm import Gemma4ForConditionalGeneration
+
+    model = Gemma4ForConditionalGeneration.__new__(Gemma4ForConditionalGeneration)
+    torch.nn.Module.__init__(model)
+    model.language_model = language_model
+    model._suppress_token_ids = suppress_token_ids  # type: ignore[assignment]
+    return model
+
+
+def test_find_passthrough_defaults_closed_and_admits_gemma4_on_opt_in(monkeypatch):
+    from vllm.model_executor.models.gemma4_mm import Gemma4ForConditionalGeneration
+
+    owner = _PassthroughOwner(_shards(torch.zeros(64, 4), 2)[0], vocab_size=64)
+    model = _make_gemma4_model(owner, [0, 31, 32, 31, 63])
+
+    # Opt-in: admits Gemma 4 without creating or mutating _suppress_token_ids_cache,
+    # and exercises the real language_model.compute_logits passthrough check.
+    resolved, reason = greedy_top_tokens.find_passthrough_head_owner(
+        model, allow_suppress_tokens=True
+    )
+    assert resolved is owner and reason is None
+    assert distributed_sampling_ops.get_suppress_token_ids(owner) == (0, 31, 32, 63)
+    assert not hasattr(model, "_suppress_token_ids_cache")
+
+    # Default-closed: callers without allow_suppress_tokens=True refuse and do
+    # not attach SUPPRESS_TOKEN_IDS_ATTR.
+    fresh_owner = _PassthroughOwner(_shards(torch.zeros(64, 4), 2)[0], vocab_size=64)
+    fresh_model = _make_gemma4_model(fresh_owner, [0, 31, 32, 31, 63])
+    resolved_default, reason_default = greedy_top_tokens.find_passthrough_head_owner(
+        fresh_model
+    )
+    assert resolved_default is None and reason_default is not None
+    assert not hasattr(fresh_owner, distributed_sampling_ops.SUPPRESS_TOKEN_IDS_ATTR)
+
+    # Empty or None _suppress_token_ids with a passthrough language_model but a
+    # mutating wrapper compute_logits must be refused (not admitted with empty mask).
+    monkeypatch.setattr(
+        Gemma4ForConditionalGeneration,
+        "compute_logits",
+        lambda self, h: self.language_model.compute_logits(h) + 1.0,
+    )
+    for empty_ids in (None, []):
+        bad_owner = _PassthroughOwner(_shards(torch.zeros(64, 4), 2)[0], vocab_size=64)
+        bad_model = _make_gemma4_model(bad_owner, empty_ids)
+        res_empty, reason_empty = greedy_top_tokens.find_passthrough_head_owner(
+            bad_model, allow_suppress_tokens=True
+        )
+        assert res_empty is None and reason_empty is not None
+
+
+def test_load_model_passes_allow_suppress_tokens_for_tpu_greedy_top_tokens(monkeypatch):
+    import vllm_torchtpu.envs as envs
+    from tests.runner.test_model_hooks import patch_load_model_deps
+    from vllm_torchtpu.runner import distributed_sampling
+    from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+
+    class _StopAtDraft(Exception):
+        pass
+
+    events: list[object] = []
+    model = torch.nn.Linear(1, 1)
+    patch_load_model_deps(monkeypatch, model, events)
+    monkeypatch.setattr(envs, "TPU_GREEDY_TOP_TOKENS", True)
+    monkeypatch.setattr(
+        distributed_sampling,
+        "get_vocab_parallel_sampling_config",
+        lambda _c: distributed_sampling.VocabParallelSamplingConfig.OFF,
+    )
+    seen: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        greedy_top_tokens,
+        "resolve_head_owner",
+        lambda m, dp, **kw: seen.append(kw) or m,
+    )
+    runner = SimpleNamespace(
+        model_config=SimpleNamespace(
+            architecture="Gemma4ForConditionalGeneration", quantization=None
+        ),
+        kv_cache_manager=SimpleNamespace(),
+        device_config=SimpleNamespace(),
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(use_sequence_parallel_moe=False),
+            additional_config={},
+        ),
+        speculative_config=None,
+        pcp_manager=None,
+        load_config=None,
+        mesh=None,
+        lora_config=None,
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+        is_pooling_model=False,
+        _pp_is_last=True,
+        _get_sampling_generator=lambda: None,
+        _resolve_bf16_moe_skip_policy=lambda: None,
+        _prompt_logprobs_unsupported_reason=lambda: None,
+        _init_token_lookback=lambda: None,
+        _dp_lockstep_enabled=lambda: False,
+        _greedy_head_owner=None,
+        _distributed_sampling_owner=None,
+        _candidate_head=None,
+        _is_async_drafter=True,
+        _load_async_drafter=lambda: (_ for _ in ()).throw(_StopAtDraft()),
+    )
+    with pytest.raises(_StopAtDraft):
+        TPUModelRunner.load_model(runner)
+    assert seen == [{"allow_suppress_tokens": True}]
+
+
+def test_production_callers_opt_in_for_gemma4_suppress_tokens():
+    from vllm_torchtpu.runner import distributed_sampling
+
+    head = _shards(torch.zeros(64, 4, dtype=torch.bfloat16), 2)[0]
+    head.num_embeddings = 64
+    head.org_vocab_size = 64
+    owner = _PassthroughOwner(head, vocab_size=64)
+    model = _make_gemma4_model(owner, [0, 5])
+
+    assert distributed_sampling.resolve_head_owner(model, dp_lockstep=False) is owner
+    assert distributed_sampling_ops.get_suppress_token_ids(owner) == (0, 5)
+    assert (
+        distributed_sampling.resolve_greedy_head_owner(
+            model,
+            dp_lockstep=False,
+            config=distributed_sampling.VocabParallelSamplingConfig.GREEDY,
+        )
+        is owner
+    )
+    with pytest.raises(NotImplementedError):
+        greedy_top_tokens.resolve_head_owner(model, dp_lockstep=False)
+    assert (
+        greedy_top_tokens.resolve_head_owner(
+            model, dp_lockstep=False, allow_suppress_tokens=True
+        )
+        is owner
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_suppress",
+    [
+        [-1],
+        [64],
+        [True],
+        ["5"],
+        torch.tensor([1, 2]),
+    ],
+)
+def test_find_passthrough_rejects_invalid_suppress_token_ids(bad_suppress):
+    owner = _Owner(_shards(torch.zeros(64, 4), 2)[0], vocab_size=64)
+    model = _make_gemma4_model(owner, bad_suppress)
+
+    resolved, reason = greedy_top_tokens.find_passthrough_head_owner(
+        model, allow_suppress_tokens=True
+    )
+
+    assert resolved is None and reason is not None
+    assert "invalid or out-of-range" in reason
+
+
+def test_find_passthrough_rejects_gemma4_with_overridden_or_non_passthrough_lm():
+    from vllm.model_executor.models.gemma4_mm import Gemma4ForConditionalGeneration
+
+    # Subclass overriding compute_logits -> refused even with opt-in.
+    class _CustomGemma4(Gemma4ForConditionalGeneration):
+        def compute_logits(self, hidden_states):
+            return super().compute_logits(hidden_states)
+
+    owner = _Owner(_shards(torch.zeros(64, 4), 2)[0], vocab_size=64)
+    sub = _CustomGemma4.__new__(_CustomGemma4)
+    torch.nn.Module.__init__(sub)
+    sub.language_model = owner
+    sub._suppress_token_ids = [0, 5]  # type: ignore[assignment]
+    resolved, reason = greedy_top_tokens.find_passthrough_head_owner(
+        sub, allow_suppress_tokens=True
+    )
+    assert resolved is None and reason is not None
+
+    # Non-passthrough language_model.compute_logits -> refused even with opt-in.
+    class _MutatingLM(_Owner):
+        def compute_logits(self, hidden_states):
+            return self.logits_processor(self.lm_head, hidden_states) + 1.0
+
+    bad_owner = _MutatingLM(_shards(torch.zeros(64, 4), 2)[0], vocab_size=64)
+    bad_model = _make_gemma4_model(bad_owner, [0, 5])
+    resolved2, reason2 = greedy_top_tokens.find_passthrough_head_owner(
+        bad_model, allow_suppress_tokens=True
+    )
+    assert resolved2 is None and reason2 is not None
+
+
+@pytest.mark.parametrize(
+    ("setup_kind", "expected_substr"),
+    [
+        ("logits_as_input", "logits_as_input=True with suppress_tokens"),
+        ("added_vocab", "added vocabulary elements and suppress_tokens"),
+        ("parallel_group", "custom parallel_group and suppress_tokens"),
+        ("missing_buffer", "not registered as buffers"),
+    ],
+)
+def test_find_passthrough_rejects_incompatible_head_with_suppress_tokens(
+    setup_kind, expected_substr
+):
+    head = _shards(torch.zeros(64, 4), 2)[0]
+    owner = _Owner(head, vocab_size=64)
+    if setup_kind == "logits_as_input":
+        owner.logits_processor.logits_as_input = True
+    elif setup_kind == "added_vocab":
+        head.shard_indices.num_added_elements = 1
+    elif setup_kind == "parallel_group":
+        head.parallel_group = object()
+    elif setup_kind == "missing_buffer":
+        del head._buffers["org_vocab_start_index"]
+    model = _make_gemma4_model(owner, [0, 5])
+
+    resolved, reason = greedy_top_tokens.find_passthrough_head_owner(
+        model, allow_suppress_tokens=True
+    )
+
+    assert resolved is None and reason is not None
+    assert expected_substr in reason
+
+
+def test_find_passthrough_admits_lora_head_with_suppress_tokens_without_buffers(
+    monkeypatch,
+):
+    owner = _lora_owner(monkeypatch)
+    del owner.lm_head._buffers["org_vocab_start_index"]
+    model = _make_gemma4_model(owner, [0, 5])
+
+    resolved, reason = greedy_top_tokens.find_passthrough_head_owner(
+        model, allow_suppress_tokens=True
+    )
+
+    assert resolved is owner and reason is None
+    assert distributed_sampling_ops.get_suppress_token_ids(owner) == (0, 5)
+
+
+def test_top_tokens_with_suppress_tokens_masks_tail_past_org_vocab_size():
+    """Cut-tail columns >= processor.org_vocab_size must be masked out."""
+    vocab, cut_vocab = 32, 28
+    weight = torch.zeros(vocab, 2, dtype=torch.float32)
+    weight[5, 0] = 10.0  # best valid token in [0, cut_vocab)
+    weight[vocab - 1, 0] = 100.0  # huge logit in cut tail [cut_vocab, vocab)
+    head = _shards(weight, tp_size=1)[0]
+    owner = _Owner(head, vocab_size=cut_vocab)
+    setattr(owner, distributed_sampling_ops.SUPPRESS_TOKEN_IDS_ATTR, (0,))
+
+    hidden_states = torch.tensor([[1.0, 0.0]], dtype=torch.float32)
+    got = greedy_top_tokens.top_tokens(owner, hidden_states)
+    assert got.tolist() == [[5]]
+
+
+def test_candidate_sampling_resolve_refuses_suppress_tokens(monkeypatch):
+    """candidate_sampling.resolve refuses models with static suppress_tokens."""
+    from vllm_torchtpu.runner import candidate_sampling
+
+    head = _shards(torch.zeros(64, 4, dtype=torch.bfloat16), 2)[0]
+    head.num_embeddings = 64
+    head.org_vocab_size = 64
+    head.num_embeddings_per_partition = 32
+    head.register_buffer("org_vocab_end_index", torch.tensor(32, dtype=torch.int32))
+    owner = _Owner(head, vocab_size=64)
+    model = _make_gemma4_model(owner, [0, 5])
+    runner = SimpleNamespace(
+        model=model,
+        drafter=None,
+        parallel_config=SimpleNamespace(
+            world_size=2,
+            tensor_parallel_size=2,
+            decode_context_parallel_size=1,
+            data_parallel_size=1,
+        ),
+        model_config=SimpleNamespace(dtype=torch.bfloat16),
+    )
+    warnings: list[str] = []
+    monkeypatch.setattr(candidate_sampling, "sampling_drafter", lambda _d: None)
+    monkeypatch.setattr(candidate_sampling, "model_hooks", lambda _r: None)
+    monkeypatch.setattr(candidate_sampling, "hooks_own_verify", lambda _h: False)
+    monkeypatch.setattr(
+        candidate_sampling.logger,
+        "warning_once",
+        lambda msg, *args: warnings.append(msg % args),
+    )
+
+    assert candidate_sampling.resolve(runner) is None
+    assert any("compute_logits performs custom" in w for w in warnings), warnings
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("tp_size", [1, 2, 4])
+def test_top_tokens_with_suppress_tokens_and_soft_cap_matches_full_logits(
+    monkeypatch, dtype, tp_size
+):
+    vocab, hidden, rows = 65, 8, 6
+    gen = torch.Generator().manual_seed(100 + tp_size)
+    weight = torch.randn(vocab, hidden, generator=gen).to(dtype)
+    hidden_states = torch.randn(rows, hidden, generator=gen).to(dtype)
+    # Suppress token 0, shard boundary tokens, and the highest-scoring token
+    # of row 0 so the mask changes the argmax across shards.
+    full_raw = hidden_states @ weight.T
+    soft_cap = 30.0
+    full_capped = torch.tanh(full_raw / soft_cap) * soft_cap
+    row0_best = int(torch.argmax(full_capped[0]).item())
+    suppress_ids = sorted({0, row0_best, 16, 17, vocab - 1})
+    expected_logits = full_capped.clone()
+    expected_logits[:, suppress_ids] = float("-inf")
+    expected = torch.argmax(expected_logits, dim=-1, keepdim=True)
+
+    shards = _shards(weight, tp_size)
+    owners = []
+    for shard in shards:
+        o = _Owner(shard, vocab)
+        o.logits_processor.soft_cap = soft_cap
+        setattr(
+            o, distributed_sampling_ops.SUPPRESS_TOKEN_IDS_ATTR, tuple(suppress_ids)
+        )
+        owners.append(o)
+
+    if tp_size == 1:
+        got = greedy_top_tokens.top_tokens(owners[0], hidden_states)
+    else:
+        pairs = []
+
+        def record(pair, dim=-1):
+            pairs.append(pair)
+            return pair.repeat(1, tp_size)
+
+        monkeypatch.setattr(
+            distributed_sampling_ops, "tensor_model_parallel_all_gather", record
+        )
+        for o in owners:
+            greedy_top_tokens.top_tokens(o, hidden_states)
+        monkeypatch.setattr(
+            distributed_sampling_ops,
+            "tensor_model_parallel_all_gather",
+            lambda pair, dim=-1: torch.cat(pairs, dim=-1),
+        )
+        got = greedy_top_tokens.top_tokens(owners[0], hidden_states)
+
+    assert got.dtype == torch.int64 and got.shape == (rows, 1)
+    assert torch.equal(got, expected)
+    assert int(got[0].item()) not in suppress_ids
+
+
+def test_top_tokens_bf16_soft_cap_saturation_tie_breaks_to_lowest_unsuppressed_id(
+    monkeypatch,
+):
+    """In bf16, large distinct logits saturate to ``soft_cap`` after tanh;
+    tie-breaking must match full-logits argmax (lowest unsuppressed token id)."""
+    vocab, hidden, tp_size = 32, 2, 4
+    weight = torch.zeros(vocab, hidden, dtype=torch.bfloat16)
+    # Token 2 (rank 0) is suppressed; token 10 (rank 1) has raw logit 120,
+    # token 25 (rank 3) has raw logit 200 — both saturate to 30.0 in bf16.
+    weight[2, 0] = 300.0
+    weight[10, 0] = 120.0
+    weight[25, 0] = 200.0
+    hidden_states = torch.tensor([[1.0, 0.0]], dtype=torch.bfloat16)
+    suppress_ids = (2, 28)
+
+    shards = _shards(weight, tp_size)
+    owners = []
+    for shard in shards:
+        o = _Owner(shard, vocab)
+        o.logits_processor.soft_cap = 30.0
+        setattr(o, distributed_sampling_ops.SUPPRESS_TOKEN_IDS_ATTR, suppress_ids)
+        owners.append(o)
+
+    pairs = []
+    monkeypatch.setattr(
+        distributed_sampling_ops,
+        "tensor_model_parallel_all_gather",
+        lambda pair, dim=-1: (pairs.append(pair), pair.repeat(1, tp_size))[1],
+    )
+    for o in owners:
+        greedy_top_tokens.top_tokens(o, hidden_states)
+    monkeypatch.setattr(
+        distributed_sampling_ops,
+        "tensor_model_parallel_all_gather",
+        lambda pair, dim=-1: torch.cat(pairs, dim=-1),
+    )
+    got = greedy_top_tokens.top_tokens(owners[0], hidden_states)
+
+    full = torch.tanh((hidden_states @ weight.T) / 30.0) * 30.0
+    full[:, list(suppress_ids)] = float("-inf")
+    expected = torch.argmax(full, dim=-1, keepdim=True)
+    assert got.item() == 10
+    assert torch.equal(got, expected)

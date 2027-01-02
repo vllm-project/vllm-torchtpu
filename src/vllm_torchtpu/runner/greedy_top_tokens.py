@@ -15,11 +15,12 @@
 
 With ``TPU_GREEDY_TOP_TOKENS``, a step whose requests are all greedy, ask for
 no logprobs and carry no grammar takes vLLM's
-``LogitsProcessor.get_top_tokens``: each rank argmaxes its slice of the LM
-head and only the (value, index) pairs are exchanged, so the full logits are
-never gathered. Ties resolve to the lowest token id, the same as
-``torch.argmax`` over the full logits: the local max keeps the first index of
-its slice and the cross-rank argmax keeps the first rank, which owns the
+``LogitsProcessor.get_top_tokens`` (or ``distributed_sampling.greedy_tokens``
+when the model masks static ``_suppress_token_ids``): each rank argmaxes its
+slice of the LM head and only the (value, index) pairs are exchanged, so the
+full logits are never gathered. Ties resolve to the lowest token id, the same
+as ``torch.argmax`` over the full logits: the local max keeps the first index
+of its slice and the cross-rank argmax keeps the first rank, which owns the
 lower ids.
 """
 
@@ -31,6 +32,9 @@ from typing import TYPE_CHECKING, cast
 import torch
 from vllm.lora.layers import LogitsProcessorWithLoRA
 
+from vllm_torchtpu.layers.adapter.sample import (
+    distributed_sampling as distributed_sampling_ops,
+)
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner import token_id_logprobs
 
@@ -75,19 +79,21 @@ class _LogitsProbe(torch.nn.Module):
         return self.sentinel_out
 
 
-def _verify_passthrough_compute_logits(
-    model: torch.nn.Module, owner: torch.nn.Module
+def _is_passthrough_compute_logits(
+    module: torch.nn.Module,
+    owner: torch.nn.Module,
 ) -> bool:
-    """True when ``model.compute_logits`` is absent or passes straight through
-    ``owner.logits_processor(owner.lm_head, hidden_states, lm_head.bias)``."""
-    compute_logits = getattr(model, "compute_logits", None)
+    """Checks whether ``module.compute_logits`` is absent or passes straight
+    through ``owner.logits_processor(owner.lm_head, hidden_states, lm_head.bias)``.
+    """
+    compute_logits = getattr(module, "compute_logits", None)
     if not callable(compute_logits):
         return True
     probe = _LogitsProbe(cast(torch.nn.Module, owner.lm_head))
     orig_processor = owner.logits_processor
     owner.logits_processor = probe
     try:
-        out = compute_logits(probe.sentinel_in)
+        out = cast(object, compute_logits(probe.sentinel_in))
     except Exception:
         # Non-passthrough compute_logits inspect tensor attrs/ops on the
         # object() sentinels and raise; fail closed to NotImplementedError.
@@ -99,16 +105,19 @@ def _verify_passthrough_compute_logits(
 
 def find_passthrough_head_owner(
     model: torch.nn.Module,
+    *,
+    allow_suppress_tokens: bool = False,
 ) -> tuple[torch.nn.Module | None, str | None]:
     """``(owner, None)`` for the module holding ``lm_head`` and its
     ``logits_processor``, or ``(None, reason)`` when the model cannot be
     served by the vocabulary-parallel argmax.
 
-    Qwen3.5's wrapper keeps both on ``language_model``. A model is refused
-    when ``compute_logits`` performs pre- or post-processing beyond
-    ``logits_processor(lm_head, hidden_states, lm_head.bias)``. Also called
-    from ``runner/distributed_sampling.py``, so ``TPU_GREEDY_TOP_TOKENS`` and
-    ``tpu_vocab_parallel_sampling`` admit the same models.
+    Qwen3.5's wrapper keeps both on ``language_model``. By default
+    (``allow_suppress_tokens=False``), a model is admitted only when
+    ``compute_logits`` returns ``logits_processor(lm_head, hidden_states,
+    lm_head.bias)`` unchanged. Callers that apply ``get_suppress_token_ids``
+    may opt in with ``allow_suppress_tokens=True`` to also admit
+    ``Gemma4ForConditionalGeneration`` with static ``_suppress_token_ids``.
     """
     for module in model.modules():
         processor = getattr(module, "logits_processor", None)
@@ -131,22 +140,79 @@ def find_passthrough_head_owner(
     assert processor is not None and head is not None
     if processor.scale <= 0.0:
         return None, f"non-positive logit scale {processor.scale}"
-    if not _verify_passthrough_compute_logits(model, module):
+    # LogitsProcessorWithLoRA forwards attributes dynamically via __getattr__.
+    soft_cap = getattr(processor, "soft_cap", None)
+    if isinstance(soft_cap, int | float) and soft_cap <= 0.0:
+        return None, f"non-positive soft_cap={soft_cap}"
+
+    verified_suppress: tuple[int, ...] = ()
+    if allow_suppress_tokens:
+        from vllm_torchtpu.models.gemma4.patch import get_gemma4_suppress_token_ids
+
+        raw_vocab = getattr(processor, "org_vocab_size", 0)
+        org_vocab_size = raw_vocab if isinstance(raw_vocab, int) else 0
+        matched, suppress_ids = get_gemma4_suppress_token_ids(
+            model, module, org_vocab_size
+        )
+        if matched and suppress_ids is None:
+            return None, (
+                f"{type(model).__name__}._suppress_token_ids contains invalid or "
+                f"out-of-range token ids for vocab size {org_vocab_size}"
+            )
+        if matched and suppress_ids:
+            if not _is_passthrough_compute_logits(module, module):
+                return None, (
+                    f"{type(model).__name__}.compute_logits performs custom pre- or "
+                    "post-processing beyond "
+                    "logits_processor(lm_head, hidden_states, lm_head.bias)"
+                )
+            verified_suppress = suppress_ids
+    if not verified_suppress and not _is_passthrough_compute_logits(model, module):
         return None, (
             f"{type(model).__name__}.compute_logits performs custom pre- or "
             "post-processing beyond "
             "logits_processor(lm_head, hidden_states, lm_head.bias)"
         )
+
+    if verified_suppress and not isinstance(processor, LogitsProcessorWithLoRA):
+        if processor.logits_as_input:
+            return (
+                None,
+                "logits_as_input=True with suppress_tokens requires full logits",
+            )
+        if getattr(head.shard_indices, "num_added_elements", 0) > 0:
+            return None, "lm_head with added vocabulary elements and suppress_tokens"
+        if getattr(head, "parallel_group", None) is not None:
+            return None, "lm_head with custom parallel_group and suppress_tokens"
+        if not isinstance(
+            getattr(head, "org_vocab_start_index", None), torch.Tensor
+        ) or not isinstance(getattr(head, "num_org_vocab_padding", None), torch.Tensor):
+            return None, "lm_head shard bounds are not registered as buffers"
+    if verified_suppress:
+        setattr(
+            module,
+            distributed_sampling_ops.SUPPRESS_TOKEN_IDS_ATTR,
+            verified_suppress,
+        )
+    elif hasattr(module, distributed_sampling_ops.SUPPRESS_TOKEN_IDS_ATTR):
+        delattr(module, distributed_sampling_ops.SUPPRESS_TOKEN_IDS_ATTR)
     return module, None
 
 
-def resolve_head_owner(model: torch.nn.Module, dp_lockstep: bool) -> torch.nn.Module:
+def resolve_head_owner(
+    model: torch.nn.Module,
+    dp_lockstep: bool,
+    *,
+    allow_suppress_tokens: bool = False,
+) -> torch.nn.Module:
     """The module holding ``lm_head`` and its ``logits_processor``.
 
     Raises when ``find_passthrough_head_owner`` refuses the model, or under
     expert-parallel data parallelism with a tensor-parallel LM head.
     """
-    owner, reason = find_passthrough_head_owner(model)
+    owner, reason = find_passthrough_head_owner(
+        model, allow_suppress_tokens=allow_suppress_tokens
+    )
     if owner is None:
         raise NotImplementedError(
             f"TPU_GREEDY_TOP_TOKENS: {reason}; unset TPU_GREEDY_TOP_TOKENS "
@@ -172,11 +238,18 @@ def top_tokens(owner: torch.nn.Module, hidden_states: torch.Tensor) -> torch.Ten
     )
     head = cast("VocabParallelEmbedding", owner.lm_head)
     bias = getattr(head, "bias", None)
+    suppress_ids = distributed_sampling_ops.get_suppress_token_ids(owner)
     if isinstance(processor, LogitsProcessorWithLoRA):
         # The LoRA wrapper has no get_top_tokens, so the call would reach the
         # base layer and drop the lm_head LoRA delta. Take the argmax of the
         # wrapper's logits, which include the delta.
-        return torch.argmax(processor(head, hidden_states, bias), dim=-1, keepdim=True)
+        logits = processor(head, hidden_states, bias)
+        if suppress_ids:
+            idx = torch.tensor(suppress_ids, dtype=torch.long, device=logits.device)
+            logits = logits.index_fill(-1, idx, float("-inf"))
+        return torch.argmax(logits, dim=-1, keepdim=True)
+    if suppress_ids:
+        return distributed_sampling_ops.greedy_tokens(owner, hidden_states)
     tokens = processor.get_top_tokens(head, hidden_states, bias)
     return tokens.to(torch.int64).view(-1, 1)
 

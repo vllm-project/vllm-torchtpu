@@ -11,7 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Gemma 4 TPU patches: DP vision encoder collectives and pre-MLP RMSNorm+FP8.
+"""Gemma 4 TPU patches: DP vision encoder collectives, pre-MLP RMSNorm+FP8,
+and static suppress-token lookup for vocabulary-parallel sampling.
 
 Gemma 4 is the only model wired for pre-MLP fused RMSNorm + FP8 quantization
 because it is the only one this has been measured on (see tracking issue
@@ -333,3 +334,47 @@ def arm_gemma4_gated_mlp_fp8(
             armed,
         )
     return armed
+
+
+def get_gemma4_suppress_token_ids(
+    model: nn.Module,
+    owner: nn.Module,
+    org_vocab_size: int,
+) -> tuple[bool, tuple[int, ...] | None]:
+    """Extracts Gemma 4's static ``_suppress_token_ids`` when ``model`` is
+    ``Gemma4ForConditionalGeneration`` using its standard ``compute_logits``.
+
+    Returns:
+        ``(False, None)`` for non-Gemma 4 models, overridden ``compute_logits``,
+        or when ``_suppress_token_ids`` is absent, ``None``, or empty (so the
+        caller falls back to the plain passthrough check).
+        ``(True, None)`` when ``_suppress_token_ids`` is malformed or contains
+        out-of-range token IDs.
+        ``(True, ids)`` with a non-empty deduplicated tuple of valid token IDs.
+    """
+    from vllm.model_executor.models.gemma4_mm import Gemma4ForConditionalGeneration
+
+    if (
+        not isinstance(model, Gemma4ForConditionalGeneration)
+        or (
+            type(model).compute_logits
+            is not Gemma4ForConditionalGeneration.compute_logits
+        )
+        or getattr(model, "language_model", None) is not owner
+    ):
+        return False, None
+    raw = getattr(model, "_suppress_token_ids", None)
+    if raw is None:
+        return False, None
+    if not isinstance(raw, list | tuple):
+        return True, None
+    if not raw:
+        return False, None
+    cleaned: list[int] = []
+    for tid in raw:
+        if isinstance(tid, bool) or not isinstance(tid, int):
+            return True, None
+        if tid < 0 or tid >= org_vocab_size:
+            return True, None
+        cleaned.append(tid)
+    return True, tuple(dict.fromkeys(cleaned))

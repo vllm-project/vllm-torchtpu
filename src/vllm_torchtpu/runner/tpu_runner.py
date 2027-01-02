@@ -7248,7 +7248,9 @@ class TPUModelRunner(GPUModelRunner):
         if self._pp_is_last and not self.is_pooling_model:
             if envs.TPU_GREEDY_TOP_TOKENS:
                 self._greedy_head_owner = greedy_top_tokens.resolve_head_owner(
-                    self.model, self._dp_lockstep_enabled()
+                    self.model,
+                    self._dp_lockstep_enabled(),
+                    allow_suppress_tokens=True,
                 )
             elif vp_sampling in (
                 distributed_sampling.VocabParallelSamplingConfig.GREEDY,
