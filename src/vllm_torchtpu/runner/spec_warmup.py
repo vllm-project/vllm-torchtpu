@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -168,11 +169,25 @@ def warmup_spec_decode(runner: TPUModelRunner) -> None:
                 len(sweep),
                 sweep,
             )
+            plan = spec_warmup_mixed_plan(runner, sweep, P_small)
+            logger.info(
+                "spec-decode warmup: %d extra steps, %d of them of prompts alone",
+                sum(len(steps) for steps in plan.values()),
+                len(plan[0]),
+            )
             for R in sweep:
                 for sampling in spec_warmup_sampling(runner):
                     runner._warmup_spec_batch(
-                        int(R), P_small, short=True, mixed=True, **sampling
+                        int(R),
+                        P_small,
+                        short=True,
+                        mixed=True,
+                        extra=plan[R],
+                        **sampling,
                     )
+            if plan[0]:
+                for sampling in spec_warmup_sampling(runner):
+                    warmup_spec_prompt_steps(runner, plan[0], **sampling)
         elif runner.scheduler_config.max_num_seqs > 1:
             max_reqs = int(runner.scheduler_config.max_num_seqs)
             prompt_buckets = [
@@ -249,6 +264,121 @@ def spec_warmup_bucket_grid(runner: TPUModelRunner, mixed: bool) -> list[int]:
             seen.update(new)
             grid.append(R)
     return grid
+
+
+def spec_warmup_full_budget_prefills(
+    runner: TPUModelRunner, R: int, P: int
+) -> list[list[int]]:
+    """Prompt lengths of the mixed steps that `warmup_spec_batch` runs at the
+    full step budget beside R decoders: one prompt that fills the budget,
+    then two that share it, each at least P tokens."""
+    assert runner.speculative_config is not None
+    K = runner.speculative_config.num_speculative_tokens
+    max_seqs = int(runner.scheduler_config.max_num_seqs)
+    P_mix = int(runner.max_num_tokens) - R * (1 + K)
+    if max_seqs < R + 1 or P_mix < P:
+        return []
+    P_mix = max(P, min(P_mix, runner.max_model_len - (1 + K) - 1))
+    prefills = [[P_mix]]
+    if max_seqs >= R + 2 and P_mix >= 2 * P:
+        prefills.append([P_mix // 2, P_mix - P_mix // 2])
+    return prefills
+
+
+def spec_warmup_mixed_plan(
+    runner: TPUModelRunner, grid: list[int], P: int
+) -> dict[int, list[list[int]]]:
+    """The extra steps of the batch warm-up, as prompt lengths per step: for
+    each request count R of `grid`, the mixed steps that run beside its R
+    decoders, and under 0 the steps of prompts alone.
+
+    A bucketed drafter builds its draft inputs in one program per token
+    bucket, request pad and draft-row bucket of the step
+    (`DFlashProposer._tpu_build_dflash_inputs_next_tokens`, its rows padded
+    to `DFlashProposer.draft_forward_buckets`), and only a real step
+    compiles it. A served step of n requests holds n to max_num_tokens
+    tokens, so it can land in any token bucket from the one that holds n.
+    The plan adds one step for each such key that the decode steps and the
+    full-budget mixed steps (`P`-token prompts) don't reach. The step holds
+    R decoders' verify windows plus n - R prompts of at most
+    max_model_len - 1 - K tokens, and takes the most tokens that fit the
+    bucket and max_num_tokens. The plan picks a verify step first, then the
+    fewest prompts. A step without a verify window builds the seed-path
+    program (`_tpu_build_dflash_inputs_seed`) instead, so the single-request
+    sweep and each batch's first prefill don't count. A key that no verify
+    window fits gets a step of prompts alone, unless those steps reach it.
+    """
+    # Avoids a top-level import cycle with tpu_runner.py.
+    from vllm_torchtpu.runner import tpu_runner
+
+    assert runner.speculative_config is not None
+    K = runner.speculative_config.num_speculative_tokens
+    drafter = runner.drafter
+    assert isinstance(drafter, DFlashProposer)
+    block = drafter.block_size
+    max_seqs = int(runner.scheduler_config.max_num_seqs)
+    max_reqs = int(runner.max_num_reqs)
+    budget = int(runner.max_num_tokens)
+    max_len = int(runner.max_model_len)
+    pads = [int(p) for p in runner.num_tokens_paddings]
+    draft_pads = drafter.draft_forward_buckets()
+    # A prompt drafts after its prefill, writing positions up to its length
+    # plus K.
+    longest = max_len - 1 - K
+
+    def bucket(paddings: list[int], n: int) -> int:
+        if n > paddings[-1]:
+            return paddings[-1]
+        return tpu_runner._get_padded_token_len(paddings, n)
+
+    def tok_bucket(n: int) -> int:
+        return bucket(pads, n)
+
+    def key(n: int, tokens: int) -> tuple[int, int, int]:
+        return (
+            tok_bucket(tokens),
+            tpu_runner._get_padded_num_reqs_with_upper_limit(n, max_reqs),
+            bucket(draft_pads, n * block),
+        )
+
+    prompt_only = {key(1, p) for p in pads if p <= max_len}
+    covered = {key(1, 1 + K)}
+    per_chunk = max(1, budget // P)
+    for R in grid:
+        for c0 in range(0, R, per_chunk):
+            c = min(per_chunk, R - c0)
+            prompt_only.add(key(c, c * P))
+        covered.add(key(R, R * (1 + K)))
+        for prefills in spec_warmup_full_budget_prefills(runner, R, P):
+            covered.add(key(R + len(prefills), R * (1 + K) + sum(prefills)))
+    counts: dict[tuple[int, int, int], list[int]] = {}
+    for n in range(2, max_seqs + 1):
+        for b in pads:
+            if tok_bucket(n) <= b <= tok_bucket(budget):
+                counts.setdefault(key(n, b), []).append(n)
+    plan: dict[int, list[list[int]]] = {R: [] for R in (0, *grid)}
+    for k in sorted(counts.keys() - covered):
+        below = max((p for p in pads if p < k[0]), default=0)
+        best: tuple[bool, int, int, int] | None = None
+        for n in counts[k]:
+            for R in (0, *grid):
+                if n <= R:
+                    break
+                m, windows = n - R, R * (1 + K)
+                # The step's tokens land in the bucket: past the bucket
+                # below, up to the bucket's size or the budget, and at most
+                # m prompts of `longest` tokens. It takes the most that fit.
+                lo = max(below + 1, windows + m)
+                hi = min(k[0], budget, windows + m * longest)
+                # A verify step first, then the fewest prompts.
+                if lo <= hi and (best is None or (R == 0, m) < best[:2]):
+                    best = (R == 0, m, R, hi - windows)
+        if best is None or (best[0] and k in prompt_only):
+            continue
+        _, m, R, room = best
+        q, r = divmod(room, m)
+        plan[R].append([q + (j < r) for j in range(m)])
+    return plan
 
 
 def init_adaptive_verification(runner: TPUModelRunner) -> None:
@@ -474,13 +604,16 @@ def warmup_spec_batch(
     short: bool = False,
     mixed: bool = False,
     top_k: int = 0,
+    extra: Sequence[Sequence[int]] = (),
 ) -> None:
     """Warm an nr=R decode batch: prefill R synthetic requests then decode
     them together so the multi-request fused programs are compiled.
 
     greedy=False routes the non-greedy (do_sampling=True) verify+sample
     fusion, which is a distinct set of programs from the greedy path;
-    ``top_k`` is the non-greedy requests' top_k (0: none)."""
+    ``top_k`` is the non-greedy requests' top_k (0: none).
+    `extra`: with `mixed`, the prompt lengths of more mixed steps, run after
+    the full-budget ones (`spec_warmup_mixed_plan`)."""
     from vllm.sampling_params import SamplingParams
     from vllm.v1.core.sched.output import (
         CachedRequestData,
@@ -491,11 +624,32 @@ def warmup_spec_batch(
     assert runner.speculative_config is not None
     assert runner.kv_cache_config is not None
     K = runner.speculative_config.num_speculative_tokens
-    # The most requests one step may hold (see _spec_warmup_bucket_grid).
-    max_seqs = int(runner.scheduler_config.max_num_seqs)
     room = runner.max_model_len - P
     n_decode = min(3 if short else max(5, K + 2), max(0, room // (1 + K) - 1))
-    max_pos = min(runner.max_model_len, P + n_decode * (1 + K))
+    variants: list[list[int]] = []
+    if mixed:
+        variants = spec_warmup_full_budget_prefills(runner, R, P)
+        variants += [list(prefills) for prefills in extra]
+        # Each mixed step is one more verify step of the R decoders. It
+        # commits up to 1 + K tokens to their token ids, past the P prompt
+        # tokens and the first sampled one. That bound also keeps each verify
+        # window (positions nct..nct+K) below max_model_len.
+        fits = max(0, (runner.max_model_len - P - 1) // (1 + K) - n_decode)
+        if len(variants) > fits:
+            logger.warning(
+                "spec-decode warmup R=%d: %d of %d mixed steps skipped: "
+                "past max_model_len",
+                R,
+                len(variants) - fits,
+                len(variants),
+            )
+            variants = variants[:fits]
+    # The decoders' blocks cover every step they verify in: the decode
+    # steps, then one per mixed step. nct moves on by one a step, so the last
+    # step needs K positions past its own; the decode steps' n_decode *
+    # (1 + K) holds them, and mixed steps alone need them added.
+    last_k = K if variants and n_decode == 0 else 0
+    max_pos = min(runner.max_model_len, P + n_decode * (1 + K) + len(variants) + last_k)
     # Per-group block counts in the group's own block-table units (see
     # _warmup_one_spec_request); a request's groups take back-to-back
     # ranges (_spec_warmup_block_ids), so ids stay disjoint across groups
@@ -575,35 +729,25 @@ def warmup_spec_batch(
             runner.sample_tokens(None)
             runner.take_draft_token_ids()
             nct = [x + 1 for x in nct]
-        if (
-            mixed
-            and max_seqs >= R + 1
-            and int(runner.max_num_tokens) - R * (1 + K) >= P
-        ):
-            # Mixed verify+prefill steps at the full step budget: R verify
-            # windows plus one prefill chunk filling the budget, then two
-            # prefill requests sharing the step while the first finishes.
-            # Saturated serving runs both shapes; the decode-only steps
-            # above never compile them.
-            P_mix = int(runner.max_num_tokens) - R * (1 + K)
-            P_mix = max(P, min(P_mix, runner.max_model_len - (1 + K) - 1))
-            mix_pos = min(P_mix + 1 + K, runner.max_model_len)
-            mix_nblks = [
-                group_max_num_blocks_per_req(g, runner.vllm_config, mix_pos)
-                for g in runner.kv_cache_config.kv_cache_groups
-            ]
-            mix_nblk = sum(mix_nblks)
-            variants = [[P_mix]]
-            if max_seqs >= R + 2 and P_mix >= 2 * P:
-                variants.append([P_mix // 2, P_mix - P_mix // 2])
+        if variants:
+            # Mixed verify+prefill steps: R verify windows plus one prefill
+            # chunk filling the budget, then two prefill requests sharing the
+            # step while the first finishes, then the planned extra steps.
+            # Serving runs these shapes; the decode-only steps above never
+            # compile them.
             prev_ids: list[str] = []
-            base_lo = 1 + R * nblk
+            # Each prompt takes the blocks of its own length, after the
+            # decoders' and the earlier prompts'.
+            lo = 1 + R * nblk
             for vi, plist in enumerate(variants):
-                if top <= base_lo + (vi + 1) * len(plist) * mix_nblk + 1:
-                    break
                 extras = []
                 for k_, Pk in enumerate(plist):
-                    lo = base_lo + (vi * 2 + k_) * mix_nblk
+                    mix_nblks = [
+                        group_max_num_blocks_per_req(
+                            g, runner.vllm_config, min(Pk + 1 + K, runner.max_model_len)
+                        )
+                        for g in runner.kv_cache_config.kv_cache_groups
+                    ]
                     extras.append(
                         NewRequestData(
                             req_id=f"{mix_rid}{vi}_{k_}",
@@ -617,6 +761,16 @@ def warmup_spec_batch(
                             prefill_token_ids=[0] * Pk,
                         )
                     )
+                    lo += sum(mix_nblks)
+                if top <= lo + 1:
+                    logger.warning(
+                        "spec-decode warmup R=%d: %d of %d mixed steps "
+                        "skipped: not enough kv blocks",
+                        R,
+                        len(variants) - vi,
+                        len(variants),
+                    )
+                    break
                 mix_ids.extend(e.req_id for e in extras)
                 creq = CachedRequestData(
                     req_ids=list(rids),
@@ -649,6 +803,77 @@ def warmup_spec_batch(
         logger.exception("spec-decode warmup R=%d failed; continuing", R)
     finally:
         runner._warmup_spec_decode_cleanup(rids + mix_ids)
+
+
+def warmup_spec_prompt_steps(
+    runner: TPUModelRunner,
+    steps: Sequence[Sequence[int]],
+    greedy: bool = True,
+    top_k: int = 0,
+) -> None:
+    """Run steps of prompts alone, one step per entry of `steps` (its prompt
+    lengths): each prompt prefills whole, then drafts. A step's prompts
+    finish in the next step, as in `warmup_spec_batch`; `greedy` and
+    `top_k` as there."""
+    from vllm.sampling_params import SamplingParams
+    from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
+
+    assert runner.speculative_config is not None
+    assert runner.kv_cache_config is not None
+    K = runner.speculative_config.num_speculative_tokens
+    top = int(runner.kv_cache_config.num_blocks)
+    sp = SamplingParams(temperature=0.0 if greedy else 1.0, top_k=top_k)
+    rids: list[str] = []
+    try:
+        prev_ids: list[str] = []
+        lo = 1
+        for si, plist in enumerate(steps):
+            reqs = []
+            for k_, Pk in enumerate(plist):
+                nblks = [
+                    group_max_num_blocks_per_req(
+                        g, runner.vllm_config, min(Pk + 1 + K, runner.max_model_len)
+                    )
+                    for g in runner.kv_cache_config.kv_cache_groups
+                ]
+                reqs.append(
+                    NewRequestData(
+                        req_id=f"__spec_warmup_p{si}_{k_}__",
+                        prompt_token_ids=[0] * Pk,
+                        mm_features=[],
+                        sampling_params=sp,
+                        pooling_params=None,
+                        block_ids=spec_warmup_block_ids(nblks, lo),
+                        num_computed_tokens=0,
+                        lora_request=None,
+                        prefill_token_ids=[0] * Pk,
+                    )
+                )
+                lo += sum(nblks)
+            if top <= lo + 1:
+                logger.warning(
+                    "spec-decode warmup: %d of %d prompt steps skipped: not "
+                    "enough kv blocks",
+                    len(steps) - si,
+                    len(steps),
+                )
+                break
+            rids.extend(r.req_id for r in reqs)
+            so = SchedulerOutput.make_empty()
+            so.scheduled_new_reqs = reqs
+            so.num_scheduled_tokens = {r.req_id: Pk for r, Pk in zip(reqs, plist)}
+            so.total_num_scheduled_tokens = sum(plist)
+            so.finished_req_ids = set(prev_ids)
+            assert runner.execute_model(so) is None
+            runner.sample_tokens(None)
+            runner.take_draft_token_ids()
+            prev_ids = [r.req_id for r in reqs]
+    except Exception as exc:
+        if model_hooks(runner).warmup_failure_is_fatal(runner, exc):
+            raise
+        logger.exception("spec-decode warmup prompt steps failed; continuing")
+    finally:
+        runner._warmup_spec_decode_cleanup(rids)
 
 
 def warmup_one_spec_request(
