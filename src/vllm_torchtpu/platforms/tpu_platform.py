@@ -874,6 +874,9 @@ class TpuPlatform(Platform):
         "TPU_PCP_KV_WORKSPACE_TOKENS",
         "TPU_PCP_KV_CHUNK_TOKENS",
         "TPU_RAIDEN_DATA_NICS",
+        "TPU_ATTN_MOE_OVERLAP",
+        "TPU_ATTN_MOE_OVERLAP_FP8_ALL_GATHER",
+        "TPU_MTP_SHARDED_COLLECTIVES",
     ]
 
     @classmethod

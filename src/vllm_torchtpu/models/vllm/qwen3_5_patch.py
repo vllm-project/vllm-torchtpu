@@ -123,6 +123,30 @@ def _patched_init(
     layer_any.fp8_overlap_min_tokens = None
 
 
+def configure_sharded_residual_layers(
+    layers: list[Any],
+    vllm_config: VllmConfig,
+    *,
+    hidden_size: int,
+) -> int | None:
+    """Mark ``layers`` for the sharded-residual FP8 overlap path."""
+    if not layers:
+        return None
+    model_dtype = vllm_config.model_config.dtype
+    if not isinstance(model_dtype, torch.dtype):
+        msg = (
+            "TPU_ATTN_MOE_OVERLAP_FP8_ALL_GATHER expects resolved torch.dtype "
+            f"in vllm_config.model_config.dtype, got {model_dtype!r}"
+        )
+        raise TypeError(msg)
+    tp_size: int = layers[0].mlp.tp_size
+    min_tokens = _overlap_min_tokens(hidden_size, tp_size, model_dtype.itemsize)
+    for layer in layers:
+        layer.uses_sharded_residual = True
+        layer.fp8_overlap_min_tokens = min_tokens
+    return min_tokens
+
+
 def _patched_model_init(
     self: Qwen3_5Model,
     *,
@@ -135,18 +159,11 @@ def _patched_model_init(
     layers: list[Any] = list(islice(self.layers, self.start_layer, self.end_layer))
     if layers:
         model_dtype = vllm_config.model_config.dtype
-        if not isinstance(model_dtype, torch.dtype):
-            msg = (
-                "TPU_ATTN_MOE_OVERLAP_FP8_ALL_GATHER expects resolved torch.dtype "
-                f"in vllm_config.model_config.dtype, got {model_dtype!r}"
-            )
-            raise TypeError(msg)
+        min_tokens = configure_sharded_residual_layers(
+            layers, vllm_config, hidden_size=self.config.hidden_size
+        )
+        assert min_tokens is not None and isinstance(model_dtype, torch.dtype)
         tp_size: int = layers[0].mlp.tp_size
-        hidden_size: int = self.config.hidden_size
-        min_tokens = _overlap_min_tokens(hidden_size, tp_size, model_dtype.itemsize)
-        for layer in layers:
-            layer.uses_sharded_residual = True
-            layer.fp8_overlap_min_tokens = min_tokens
         logger.info(
             "Qwen3.5 FP8 overlap all-gather is on for token buckets of at least "
             "%d MiB per TP rank (%d tokens at %s, TP%d).",
@@ -169,7 +186,8 @@ def _overlap_forward(
     tp_size: int = mlp.tp_size
     layer_any: Any = self
     fp8_overlap = _is_sharded_residual_active(self, num_tokens)
-    is_first_layer = residual is None
+    sharded_input = fp8_overlap and bool(kwargs.get("_tpu_sharded_input", False))
+    is_first_layer = residual is None and not sharded_input
 
     if is_first_layer:
         if fp8_overlap:
@@ -184,6 +202,12 @@ def _overlap_forward(
             )
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
+    elif sharded_input:
+        residual = hidden_states
+        hidden_states = self.input_layernorm(hidden_states)
+        hidden_states = quantized_all_gather(hidden_states, get_tp_group()).narrow(
+            0, 0, num_tokens
+        )
     else:
         hidden_states, residual = self.input_layernorm(hidden_states, residual)
         if fp8_overlap:

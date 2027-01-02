@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     TPU_ATTN_MOE_OVERLAP: bool = False
     TPU_ATTN_MOE_OVERLAP_FP8_ALL_GATHER: bool = False
+    TPU_MTP_SHARDED_COLLECTIVES: bool = False
     TPU_K3_SP_PREFILL: bool = False
     TPU_DCP_MLA_TOPK_CAP: int = 0
     TPU_DCP_MLA_TOPK_CAP_CHUNK: int = 256
@@ -32,6 +33,7 @@ if TYPE_CHECKING:
     TPU_PCP_KV_WORKSPACE_TOKENS: int = 1048576
     TPU_PCP_KV_CHUNK_TOKENS: int = 65536
     JAX_PLATFORMS: str = ""
+    LIBTPU_INIT_ARGS: str = ""
     TPU_ACCELERATOR_TYPE: str | None = None
     TPU_NAME: str | None = None
     TPU_LIBRARY_PATH: str | None = None
@@ -468,6 +470,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # checkpoints and long-context evaluations.
     "TPU_ATTN_MOE_OVERLAP_FP8_ALL_GATHER": env_bool(
         "TPU_ATTN_MOE_OVERLAP_FP8_ALL_GATHER", default=False
+    ),
+    # Libtpu startup flags; inspected when checking for SparseCore offload.
+    "LIBTPU_INIT_ARGS": lambda: os.environ.get("LIBTPU_INIT_ARGS", ""),
+    # Opt-in sharded-residual collectives across Qwen3.5 MoE MTP
+    # (Qwen3_5MoeMTP) step-0 prefill (requires TPU_ATTN_MOE_OVERLAP=1 and
+    # TPU_ATTN_MOE_OVERLAP_FP8_ALL_GATHER=1). Only Qwen3_5MoeMTP with patched
+    # _overlap_forward is supported; dense Qwen3_5MTP and any other mtp draft
+    # fail at startup when enabled.
+    # Note: when SparseCore collective offload is active in LIBTPU_INIT_ARGS
+    # (such as --xla_tpu_enable_sparse_core_collective_offload_all_gather=true),
+    # draft acceptance degrades on large overlap buckets (T >= 2048); keep
+    # this flag off in that configuration unless validated.
+    "TPU_MTP_SHARDED_COLLECTIVES": env_bool(
+        "TPU_MTP_SHARDED_COLLECTIVES", default=False
     ),
     # Opt in to K3 TP32/EP32 sequence-parallel prefill.
     "TPU_K3_SP_PREFILL": env_bool("TPU_K3_SP_PREFILL", default=False),

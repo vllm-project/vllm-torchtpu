@@ -2174,13 +2174,31 @@ def _patch_vllm_vocab_parallel_embedding() -> None:
             )
         else:
             masked_input = input_
-        output_parallel = self.quant_method.embedding(self, masked_input.long())
+        from vllm_torchtpu.layers.adapter.custom_ops import dense_vocab_embed_op
+
+        dense_embed_op = dense_vocab_embed_op.get_cached_dense_vocab_embed_op()
+        if (
+            self.tp_size > 1
+            and not self.reduce_results
+            and dense_embed_op is not None
+            and isinstance(self.quant_method, vpe.UnquantizedEmbeddingMethod)
+            and self.weight.device.type == "tpu"
+            and self.weight.ndim == 2
+            and self.weight.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        ):
+            flat_ids = masked_input.reshape(-1).to(torch.int32)
+            output_parallel = dense_embed_op(self.weight, flat_ids).view(
+                *masked_input.shape, self.weight.shape[1]
+            )
+        else:
+            output_parallel = self.quant_method.embedding(self, masked_input.long())
         if self.tp_size > 1:
             assert input_mask is not None
             output_parallel.masked_fill_(input_mask.unsqueeze(-1), 0)
-            from vllm.distributed import tensor_model_parallel_all_reduce
+            if self.reduce_results:
+                from vllm.distributed import tensor_model_parallel_all_reduce
 
-            return tensor_model_parallel_all_reduce(output_parallel)
+                return tensor_model_parallel_all_reduce(output_parallel)
         return output_parallel
 
     def patched_get_masked_input_and_mask(

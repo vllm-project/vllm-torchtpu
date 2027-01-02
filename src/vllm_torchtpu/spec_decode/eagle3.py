@@ -222,6 +222,8 @@ class Eagle3Proposer:
       sharded across the TP group.
     """
 
+    _draft_sv_session: Any = None
+
     def __init__(
         self,
         runner: TPUModelRunner,
@@ -262,6 +264,7 @@ class Eagle3Proposer:
         )
         self.draft_model = None
         self.draft_vllm_config: VllmConfig
+        self._draft_sv_session: Any = None
         # Attention-layer names belonging to the draft model. Populated in
         # load_model by diffing the global attention-layer registry before
         # vs after the draft model loads.
@@ -340,6 +343,17 @@ class Eagle3Proposer:
         self._validate_dsa_draft(all_attn_layers, draft_attn_layer_names)
 
         assert self.draft_model is not None
+        if envs.TPU_MTP_SHARDED_COLLECTIVES and self.speculative_config.method == "mtp":
+            from vllm_torchtpu.compilation import shape_variants
+            from vllm_torchtpu.models.vllm.qwen3_5_mtp import Qwen3_5MoeMTP
+
+            if getattr(self.draft_model, "_mtp_sharded_collectives_enabled", False):
+                self._draft_sv_session = shape_variants.BucketExecutables()
+            elif not isinstance(self.draft_model, Qwen3_5MoeMTP):
+                raise ValueError(
+                    "TPU_MTP_SHARDED_COLLECTIVES=1 is only supported with "
+                    f"Qwen3_5MoeMTP, got {type(self.draft_model).__name__}."
+                )
         maybe_share_embeddings(
             self.draft_model, target_model, self._draft_tp_matches_target
         )
@@ -2234,7 +2248,25 @@ class Eagle3Proposer:
                 # only reads the top-k table.
                 model(**kwargs)
                 self._mtp_loop_model_warm = True
-            out = model(**kwargs)
+            draft_model = self.draft_model
+            if (
+                self._draft_sv_session is not None
+                and draft_model is not None
+                and model is draft_model
+            ):
+                from vllm_torchtpu.compilation import shape_variants
+
+                if not shape_variants.in_warmup():
+                    with shape_variants.use_session(self._draft_sv_session):
+                        if self._draft_sv_session.needs_retrace(num_tokens):
+                            shape_variants.retrace(
+                                model, self.draft_vllm_config, num_tokens
+                            )
+                        out = draft_model(**kwargs)
+                else:
+                    out = draft_model(**kwargs)
+            else:
+                out = model(**kwargs)
 
         return self._unwrap_model_out(out)
 
