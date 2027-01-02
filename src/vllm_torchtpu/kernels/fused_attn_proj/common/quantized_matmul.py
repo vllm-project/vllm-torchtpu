@@ -32,26 +32,6 @@ F8 = jnp.float8_e4m3fn
 F8_MAX = float(jnp.finfo(F8).max)
 
 
-def quantize_fp8_per_token(
-    x: jax.Array,  # (..., K)
-) -> tuple[jax.Array, jax.Array]:  # (..., K) fp8, (..., 1) f32
-    """Dynamic per-row fp8 quant, x ≈ x_q * scale.
-
-    vllm_torchtpu quantized_matmul/util.py: quantize_block(x, axis=-1).
-
-    Args:
-      x: (..., K).
-
-    Returns:
-      (x_q, scale): (..., K) fp8 and (..., 1) f32.
-    """
-    scale = jnp.max(jnp.abs(x), axis=-1, keepdims=True).astype(jnp.float32)
-    scale = scale / F8_MAX
-    scale = jnp.where(scale == 0, 1.0, scale)
-    x_q = (x.astype(jnp.float32) / scale).clip(-F8_MAX, F8_MAX).astype(F8)
-    return x_q, scale
-
-
 def quantize_fp8_per_tensor(
     x: jax.Array,
     scale: float,  # (*dims)

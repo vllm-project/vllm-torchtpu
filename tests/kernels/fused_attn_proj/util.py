@@ -63,10 +63,46 @@ def opcode(line: str) -> str:
     return match[1]
 
 
-def is_same_layout_copy(line: str) -> bool:
-    """Whether an HLO copy is a prefetch: only its memory space changes."""
+def nodes_between(
+    lines: dict[str, str],
+    users: dict[str, list[str]],
+    src: str,
+    dst: str,
+) -> set[str]:
+    """Nodes strictly after src on any directed path to dst (including dst)."""
+    reachable: set[str] = set()
+    frontier = list(users[src])
+    while frontier:
+        n = frontier.pop()
+        if n not in reachable:
+            reachable.add(n)
+            frontier.extend(users[n])
+    between: set[str] = set()
+    back = [dst]
+    while back:
+        n = back.pop()
+        if n in reachable and n not in between:
+            between.add(n)
+            back.extend(re.findall(r"%([\w.\-]+)", _rhs(lines[n])))
+    return between
+
+
+def is_same_layout_copy(line: str, lines: dict[str, str] | None = None) -> bool:
+    """Whether an HLO copy keeps the same layout (ignoring memory space)."""
     shapes = re.findall(r"\w+\[[\d,]*\]\{[^}]*\}", _rhs(line))[:2]
-    return len({re.sub(r"S\(\d\)", "", s) for s in shapes}) == 1
+    if (
+        len(shapes) == 1
+        and lines is not None
+        and (m := re.search(r" copy\(%([\w.\-]+)\)", line))
+    ):
+        src = lines.get(m[1])
+        if (
+            src is not None
+            and not _rhs(src).lstrip().startswith("(")
+            and (src_shape := re.search(r"\w+\[[\d,]*\]\{[^}]*\}", _rhs(src)))
+        ):
+            shapes.append(src_shape[0])
+    return len(shapes) == 2 and len({re.sub(r"S\(\d\)", "", s) for s in shapes}) == 1
 
 
 def _rhs(line: str) -> str:

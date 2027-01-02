@@ -149,6 +149,9 @@ class FusedQkvConfig:
         assert not m.gate or m.head_dim % num_lanes == 0
         assert m.kv_col % self.col_block == 0
         if m.fp8:
+            assert m.input_norm != model_config.Norm.RMS_NOSCALE, (
+                "rms_noscale input_norm is not supported with fp8 weights"
+            )
             assert self.hidden_size % m.act_quant_block == 0
             assert self.col_block % num_lanes == 0
         if self.two_heads_per_vreg:  # compute.kv_head_pairs applies no norms.

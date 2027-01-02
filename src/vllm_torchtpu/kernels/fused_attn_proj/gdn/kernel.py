@@ -85,7 +85,8 @@ def fused_gdn(
       num_k_heads: heads of q and k on this chip (after TP).
       num_v_heads: value heads on this chip (after TP).
       head_dim: D, shared by key and value heads.
-      input_norm: the decoder input norm, a model_config.Norm value.
+      input_norm: the decoder input norm, a model_config.Norm value ("none",
+        "rms", or "rms_one_plus_w"; "rms_noscale" is not supported).
       eps: norm epsilon.
       norm_dtype: precision of the input norm's x * w (vLLM: f32).
       act_quant_block: columns per fp8 activation quant block.

@@ -196,6 +196,50 @@ class FusedQkvTest(parameterized.TestCase):
             strict_reference(model.config, *args, kv_layout=kv_layout),
         )
 
+    @parameterized.named_parameters(
+        *(
+            (f"_{name}_{layout.symbol}", name, layout)
+            for name, layout in itertools.product(
+                ("qwen3_5_tp8", "gpt_oss_tp4"), KV_LAYOUTS
+            )
+        )
+    )
+    def test_kernel_matches_reference_kv_scales(
+        self, name: str, kv_layout: rpa_configs.KVLayout
+    ) -> None:
+        """Distinct non-unit k_scale and v_scale match reference in both layouts."""
+        model = models.BY_NAME[name]
+        model = dataclasses.replace(
+            model,
+            config=dataclasses.replace(model.config, k_scale=0.5, v_scale=2.0),
+        )
+        args = models.make_exact_inputs(model, 128)
+        self.assert_exact(
+            f"{model.name} k_scale=0.5 v_scale=2.0 {kv_layout}",
+            run_kernel(model, *args, kv_layout=kv_layout),
+            strict_reference(model.config, *args, kv_layout=kv_layout),
+        )
+
+    def test_kernel_matches_reference_bf16_rms_noscale(self) -> None:
+        """bf16 fused_qkv supports input_norm=rms_noscale with input_norm_w=None."""
+        model = dataclasses.replace(
+            models.GPT_OSS_TP4,
+            config=dataclasses.replace(
+                models.GPT_OSS_TP4.config,
+                input_norm=model_config.Norm.RMS_NOSCALE,
+            ),
+        )
+        x, residual, weights, cos, sin = models.make_exact_inputs(model, 128)
+        assert residual is not None
+        # Scale x + residual from +-1 to +-2 so 1/rms is ~0.5 (not ~1) while
+        # keeping the sum of squares exact; skipping the norm then fails.
+        args = (x * 2, residual * 2, weights._replace(input_norm_w=None), cos, sin)
+        self.assert_exact(
+            f"{model.name} rms_noscale",
+            run_kernel(model, *args),
+            strict_reference(model.config, *args),
+        )
+
     @parameterized.named_parameters(*((f"_{m.name}", m.name) for m in models.MODELS))
     def test_kernel_matches_reference_bf16_rope(self, name: str) -> None:
         """With rope_precision=bf16, the kernel still computes Numerics.KERNEL."""
@@ -404,10 +448,10 @@ class FusedQkvTest(parameterized.TestCase):
             .as_text()
         )
         assert hlo is not None
-        lines, _ = util.hlo_graph(hlo)
+        lines, users = util.hlo_graph(hlo)
         stream = re.escape(f"bf16[{t},{x.shape[1]}]") + r"\{1,0:(T\(\d+,128\))"
         # (residual in, residual out) tiling of each fused_qkv, in program order.
-        tiles = []
+        tiles, fused_qkvs, residual_ins = [], [], []
         for n, line in lines.items():
             if not n.startswith("fused_qkv"):
                 continue
@@ -418,15 +462,19 @@ class FusedQkvTest(parameterized.TestCase):
             tiling_out = re.findall(stream, result)
             assert tiling_in is not None and tiling_out, line
             tiles.append((tiling_in[1], tiling_out[-1]))
+            fused_qkvs.append(n)
+            residual_ins.append(residual_in)
         self.assertLen(tiles, 2)
         # Layer 1's residual reaches layer 2 (through the norm) in one tiling.
         self.assertEqual(tiles[0][1], tiles[1][0], "residual tiling across layers")
+        on_residual = util.nodes_between(lines, users, fused_qkvs[0], residual_ins[1])
+        self.assertNotEmpty(on_residual, "residual path between layers")
         copies = [
-            line.strip()[:300]
-            for line in lines.values()
-            if re.search(r" copy(-start)?\(%", line)
-            and re.search(stream, line)
-            and not util.is_same_layout_copy(line)
+            lines[n].strip()[:300]
+            for n in on_residual
+            if re.search(r" copy(-start)?\(%", lines[n])
+            and re.search(stream, lines[n])
+            and not util.is_same_layout_copy(lines[n], lines)
         ]
         self.assertEmpty(copies, "relayouts of the residual stream")
 

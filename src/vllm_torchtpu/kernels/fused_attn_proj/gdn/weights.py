@@ -59,6 +59,9 @@ def prepare_weights(
     kind = model_config.Norm(input_norm)
     if kind == model_config.Norm.NONE:
         return ba_w, None
+    assert kind != model_config.Norm.RMS_NOSCALE, (
+        "rms_noscale input_norm is not supported with fp8 weights"
+    )
     assert input_norm_w is not None
     if jnp.dtype(norm_dtype) == jnp.float32:
         layout = norm.f32_weight

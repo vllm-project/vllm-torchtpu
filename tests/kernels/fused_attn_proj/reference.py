@@ -48,6 +48,7 @@ from vllm_torchtpu.kernels.fused_attn_proj.common import (
 from vllm_torchtpu.kernels.fused_attn_proj.gdn import memory_ref as gdn_memory_ref
 from vllm_torchtpu.kernels.fused_attn_proj.gqa import memory_ref as gqa_memory_ref
 from vllm_torchtpu.kernels.fused_attn_proj.out_proj import config as out_proj_config
+from vllm_torchtpu.kernels.quantized_matmul import util as qm_util
 
 # The input-side fields (input_norm, residual, fp8, act_quant_block, eps) are
 # shared by both model_config.
@@ -136,7 +137,7 @@ def matmul_input(
          variance = x_var.pow(2).mean(dim=-1, keepdim=True)
          x = x * torch.rsqrt(variance + epsilon)
          x = x.to(weight.dtype) * weight
-    2. quantized_matmul.quantize_fp8_per_token is qkv_proj's activation quant.
+    2. quantized_matmul/util.py quantize_block is qkv_proj's activation quant.
        Paths are in src/vllm_torchtpu/. layers/adapter/quantization/fp8.py
        VllmFp8LinearMethodTPU.apply:
          out = quantized_matmul(x, weight, layer.weight_scale)
@@ -165,7 +166,7 @@ def matmul_input(
     )
     x_scale = None
     if config.fp8:
-        x, x_scale = quantized_matmul.quantize_fp8_per_token(x)
+        x, x_scale = qm_util.quantize_block(x, -1, jnp.float8_e4m3fn)
     return x, x_scale, residual
 
 
@@ -476,7 +477,7 @@ def gdn_projection(
     x, residual = norm.add_norm(
         config.input_norm, x, residual, weights.input_norm_w, config.eps
     )
-    x_q, x_scale = quantized_matmul.quantize_fp8_per_token(x)
+    x_q, x_scale = qm_util.quantize_block(x, -1, jnp.float8_e4m3fn)
     qkvz = project(x_q, weights.w, x_scale, weights.w_scale)
     assert weights.side_w is not None
     ba = project(x, weights.side_w)
@@ -601,5 +602,5 @@ def out_proj_reference(
         return project(x_f32, w, bias=weights.bias, exact=True)
     x_scale = None
     if config.fp8:
-        x, x_scale = quantized_matmul.quantize_fp8_per_token(x)
+        x, x_scale = qm_util.quantize_block(x, -1, jnp.float8_e4m3fn)
     return project(x, weights.w, x_scale, weights.w_scale, weights.bias)
