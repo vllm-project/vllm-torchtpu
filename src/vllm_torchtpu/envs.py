@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     TPU_DCP_MLA_TOPK_CAP_CHUNK: int = 256
     TPU_DCP_LSE_MERGE_A2A: bool = False
     TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS: int = 64
+    TPU_DCP_GRAY_ORDER: bool = False
     TPU_DCP_RS_OUT_PRECISION: bool = True
     TPU_MLA_SPARSE_SPLIT_Q: bool = False
     TPU_PCP_KV_WORKSPACE_TOKENS: int = 1048576
@@ -487,6 +488,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # faster. Only the backbone uses the all-to-all; the MTP drafter, traced
     # once for every bucket, always takes the reduce-scatter.
     "TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS": env_int("TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS", 64),
+    # Opt-in Gray-code collective ordering for stock GQA attention
+    # (forward_with_dcp) at DCP=4 (2x2) or DCP=8 (2x4) on single-core physical
+    # planes (pp=1). Raises RuntimeError at startup if 3D device.coords are
+    # unavailable; skipped with warning on unsupported DCP sizes, pp > 1,
+    # non-planar shapes, or duplicate chip coords. MLA and drafter DCP paths
+    # keep the rank-ordered group.
+    "TPU_DCP_GRAY_ORDER": env_bool("TPU_DCP_GRAY_ORDER", default=False),
     # Backbone MLA merge: reduce-scatter the weighted outputs in the output's
     # precision (bf16), half f32's bytes. MTP drafter stays f32; 0 = f32.
     "TPU_DCP_RS_OUT_PRECISION": env_bool("TPU_DCP_RS_OUT_PRECISION", default=True),
