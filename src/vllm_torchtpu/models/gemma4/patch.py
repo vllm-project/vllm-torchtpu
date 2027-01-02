@@ -11,7 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Gemma 4 TPU patches: DP vision encoder collectives and pre-MLP RMSNorm+FP8.
+"""Gemma 4 TPU patches: DP vision encoder collectives, pre-MLP RMSNorm+FP8,
+and static suppress-token lookup for vocabulary-parallel sampling.
 
 Gemma 4 is the only model wired for pre-MLP fused RMSNorm + FP8 quantization
 because it is the only one this has been measured on (see tracking issue
@@ -360,9 +361,11 @@ def get_gemma4_suppress_token_ids(
         return False, None
     raw = getattr(model, "_suppress_token_ids", None)
     if raw is None:
-        return True, ()
+        return False, None
     if not isinstance(raw, list | tuple):
         return True, None
+    if not raw:
+        return False, None
     cleaned: list[int] = []
     for tid in raw:
         if isinstance(tid, bool) or not isinstance(tid, int):

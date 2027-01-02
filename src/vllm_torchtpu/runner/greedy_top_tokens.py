@@ -52,19 +52,14 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
-_MISSING = object()
-
-
 class _LogitsProbe(torch.nn.Module):
     """Sentinel logits_processor used to verify passthrough ``compute_logits``."""
 
-    def __init__(
-        self, expected_head: torch.nn.Module, sentinel_out: object = _MISSING
-    ) -> None:
+    def __init__(self, expected_head: torch.nn.Module) -> None:
         super().__init__()
         self.expected_head = expected_head
         self.sentinel_in = object()
-        self.sentinel_out = object() if sentinel_out is _MISSING else sentinel_out
+        self.sentinel_out = object()
         self.calls = 0
         self.matched = False
 
@@ -84,25 +79,6 @@ class _LogitsProbe(torch.nn.Module):
         return self.sentinel_out
 
 
-def _run_logits_probe(
-    compute_logits: object,
-    owner: torch.nn.Module,
-    sentinel_out: object = _MISSING,
-) -> tuple[_LogitsProbe, object]:
-    probe = _LogitsProbe(cast(torch.nn.Module, owner.lm_head), sentinel_out)
-    orig_processor = owner.logits_processor
-    owner.logits_processor = probe
-    try:
-        out = cast(object, compute_logits(probe.sentinel_in))  # type: ignore[operator]
-    except Exception:
-        # Non-passthrough compute_logits inspect tensor attrs/ops on the
-        # object() sentinels and raise; fail closed to NotImplementedError.
-        out = None
-    finally:
-        owner.logits_processor = orig_processor
-    return probe, out
-
-
 def _is_passthrough_compute_logits(
     module: torch.nn.Module,
     owner: torch.nn.Module,
@@ -113,7 +89,17 @@ def _is_passthrough_compute_logits(
     compute_logits = getattr(module, "compute_logits", None)
     if not callable(compute_logits):
         return True
-    probe, out = _run_logits_probe(compute_logits, owner)
+    probe = _LogitsProbe(cast(torch.nn.Module, owner.lm_head))
+    orig_processor = owner.logits_processor
+    owner.logits_processor = probe
+    try:
+        out = cast(object, compute_logits(probe.sentinel_in))
+    except Exception:
+        # Non-passthrough compute_logits inspect tensor attrs/ops on the
+        # object() sentinels and raise; fail closed to NotImplementedError.
+        out = None
+    finally:
+        owner.logits_processor = orig_processor
     return probe.calls == 1 and probe.matched and out is probe.sentinel_out
 
 
@@ -130,9 +116,8 @@ def find_passthrough_head_owner(
     (``allow_suppress_tokens=False``), a model is admitted only when
     ``compute_logits`` returns ``logits_processor(lm_head, hidden_states,
     lm_head.bias)`` unchanged. Callers that apply ``get_suppress_token_ids``
-    may opt in with ``allow_suppress_tokens=True`` to also admit models whose
-    model-specific hook declares static suppress-token masking (such as
-    ``Gemma4ForConditionalGeneration``).
+    may opt in with ``allow_suppress_tokens=True`` to also admit
+    ``Gemma4ForConditionalGeneration`` with static ``_suppress_token_ids``.
     """
     for module in model.modules():
         processor = getattr(module, "logits_processor", None)
@@ -161,13 +146,7 @@ def find_passthrough_head_owner(
         return None, f"non-positive soft_cap={soft_cap}"
 
     verified_suppress: tuple[int, ...] = ()
-    if not _is_passthrough_compute_logits(model, module):
-        if not allow_suppress_tokens:
-            return None, (
-                f"{type(model).__name__}.compute_logits performs custom pre- or "
-                "post-processing beyond "
-                "logits_processor(lm_head, hidden_states, lm_head.bias)"
-            )
+    if allow_suppress_tokens:
         from vllm_torchtpu.models.gemma4.patch import get_gemma4_suppress_token_ids
 
         raw_vocab = getattr(processor, "org_vocab_size", 0)
@@ -180,14 +159,20 @@ def find_passthrough_head_owner(
                 f"{type(model).__name__}._suppress_token_ids contains invalid or "
                 f"out-of-range token ids for vocab size {org_vocab_size}"
             )
-        if not matched or not _is_passthrough_compute_logits(module, module):
-            return None, (
-                f"{type(model).__name__}.compute_logits performs custom pre- or "
-                "post-processing beyond "
-                "logits_processor(lm_head, hidden_states, lm_head.bias)"
-            )
-        assert suppress_ids is not None
-        verified_suppress = suppress_ids
+        if matched and suppress_ids:
+            if not _is_passthrough_compute_logits(module, module):
+                return None, (
+                    f"{type(model).__name__}.compute_logits performs custom pre- or "
+                    "post-processing beyond "
+                    "logits_processor(lm_head, hidden_states, lm_head.bias)"
+                )
+            verified_suppress = suppress_ids
+    if not verified_suppress and not _is_passthrough_compute_logits(model, module):
+        return None, (
+            f"{type(model).__name__}.compute_logits performs custom pre- or "
+            "post-processing beyond "
+            "logits_processor(lm_head, hidden_states, lm_head.bias)"
+        )
 
     if verified_suppress and not isinstance(processor, LogitsProcessorWithLoRA):
         if processor.logits_as_input:

@@ -650,6 +650,15 @@ def test_log_step_path_logs_each_path_once():
     ]
 
 
+class _PassthroughOwner(_Owner):
+    """Language-model owner with a real passthrough ``compute_logits``."""
+
+    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        return self.logits_processor(
+            self.lm_head, hidden_states, getattr(self.lm_head, "bias", None)
+        )
+
+
 def _make_gemma4_model(
     language_model: torch.nn.Module,
     suppress_token_ids: object,
@@ -665,24 +674,69 @@ def _make_gemma4_model(
 
 
 def test_find_passthrough_defaults_closed_and_admits_gemma4_on_opt_in():
-    owner = _Owner(_shards(torch.zeros(64, 4), 2)[0], vocab_size=64)
+    owner = _PassthroughOwner(_shards(torch.zeros(64, 4), 2)[0], vocab_size=64)
     model = _make_gemma4_model(owner, [0, 31, 32, 31, 63])
 
-    # Default-closed: callers without allow_suppress_tokens=True refuse and do
-    # not attach SUPPRESS_TOKEN_IDS_ATTR.
-    resolved_default, reason_default = greedy_top_tokens.find_passthrough_head_owner(
-        model
-    )
-    assert resolved_default is None and reason_default is not None
-    assert not hasattr(owner, distributed_sampling_ops.SUPPRESS_TOKEN_IDS_ATTR)
-
-    # Opt-in: admits Gemma 4 without creating or mutating _suppress_token_ids_cache.
+    # Opt-in: admits Gemma 4 without creating or mutating _suppress_token_ids_cache,
+    # and exercises the real language_model.compute_logits passthrough check.
     resolved, reason = greedy_top_tokens.find_passthrough_head_owner(
         model, allow_suppress_tokens=True
     )
     assert resolved is owner and reason is None
     assert distributed_sampling_ops.get_suppress_token_ids(owner) == (0, 31, 32, 63)
     assert not hasattr(model, "_suppress_token_ids_cache")
+
+    # Default-closed: callers without allow_suppress_tokens=True refuse and do
+    # not attach SUPPRESS_TOKEN_IDS_ATTR.
+    fresh_owner = _PassthroughOwner(_shards(torch.zeros(64, 4), 2)[0], vocab_size=64)
+    fresh_model = _make_gemma4_model(fresh_owner, [0, 31, 32, 31, 63])
+    resolved_default, reason_default = greedy_top_tokens.find_passthrough_head_owner(
+        fresh_model
+    )
+    assert resolved_default is None and reason_default is not None
+    assert not hasattr(fresh_owner, distributed_sampling_ops.SUPPRESS_TOKEN_IDS_ATTR)
+
+    # Empty suppress_token_ids with non-passthrough language_model must be refused.
+    class _MutatingLM(_Owner):
+        def compute_logits(self, hidden_states):
+            return self.logits_processor(self.lm_head, hidden_states) + 1.0
+
+    bad_empty = _make_gemma4_model(
+        _MutatingLM(_shards(torch.zeros(64, 4), 2)[0], vocab_size=64), []
+    )
+    res_empty, reason_empty = greedy_top_tokens.find_passthrough_head_owner(
+        bad_empty, allow_suppress_tokens=True
+    )
+    assert res_empty is None and reason_empty is not None
+
+
+def test_production_callers_opt_in_for_gemma4_suppress_tokens():
+    from vllm_torchtpu.runner import distributed_sampling
+
+    head = _shards(torch.zeros(64, 4, dtype=torch.bfloat16), 2)[0]
+    head.num_embeddings = 64
+    head.org_vocab_size = 64
+    owner = _PassthroughOwner(head, vocab_size=64)
+    model = _make_gemma4_model(owner, [0, 5])
+
+    assert distributed_sampling.resolve_head_owner(model, dp_lockstep=False) is owner
+    assert distributed_sampling_ops.get_suppress_token_ids(owner) == (0, 5)
+    assert (
+        distributed_sampling.resolve_greedy_head_owner(
+            model,
+            dp_lockstep=False,
+            config=distributed_sampling.VocabParallelSamplingConfig.GREEDY,
+        )
+        is owner
+    )
+    with pytest.raises(NotImplementedError):
+        greedy_top_tokens.resolve_head_owner(model, dp_lockstep=False)
+    assert (
+        greedy_top_tokens.resolve_head_owner(
+            model, dp_lockstep=False, allow_suppress_tokens=True
+        )
+        is owner
+    )
 
 
 @pytest.mark.parametrize(
@@ -833,7 +887,7 @@ def test_candidate_sampling_resolve_refuses_suppress_tokens(monkeypatch):
     )
 
     assert candidate_sampling.resolve(runner) is None
-    assert warnings, "expected refusal warning"
+    assert any("compute_logits performs custom" in w for w in warnings), warnings
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
