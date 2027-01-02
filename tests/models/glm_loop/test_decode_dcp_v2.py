@@ -1604,6 +1604,39 @@ def test_split_fp8_qkv_a_proj_matches_fused_on_tpu() -> None:
     assert torch.equal(got_out, ref_preq)
     assert torch.equal(got_out, ref_out)
 
+    # Verify the HBM-streaming Pallas kernel is selected for M <= 128 decode
+    # buckets and falls back cleanly to XLA for M = 1024 prefill.
+    import jax.numpy as jnp
+
+    from vllm_torchtpu.models.glm_loop.experimental.ops.dual_bank_decode import (
+        prequantized_fp8_matmul_hbm,
+    )
+
+    w_j = jax.ShapeDtypeStruct((k_dim, q_lora), jnp.float8_e4m3fn)
+    ws_j = jax.ShapeDtypeStruct((q_lora,), jnp.float32)
+    ir_48 = str(
+        jax.jit(prequantized_fp8_matmul_hbm)
+        .lower(
+            jax.ShapeDtypeStruct((48, k_dim), jnp.uint8),
+            jax.ShapeDtypeStruct((48, 1), jnp.float32),
+            w_j,
+            ws_j,
+        )
+        .compiler_ir()
+    )
+    assert "tpu_custom_call" in ir_48
+    ir_1024 = str(
+        jax.jit(prequantized_fp8_matmul_hbm)
+        .lower(
+            jax.ShapeDtypeStruct((1024, k_dim), jnp.uint8),
+            jax.ShapeDtypeStruct((1024, 1), jnp.float32),
+            w_j,
+            ws_j,
+        )
+        .compiler_ir()
+    )
+    assert "tpu_custom_call" not in ir_1024
+
 
 @pytest.mark.multichip
 @pytest.mark.parametrize("num_tokens", [32, 48])

@@ -23,7 +23,9 @@ from typing import Any, cast
 
 import jax
 import jax.numpy as jnp
+from jax.experimental import pallas as pl
 from jax.experimental import shard_map
+from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import Mesh
 from jax.sharding import PartitionSpec as P
 
@@ -41,6 +43,7 @@ from vllm_torchtpu.kernels.mla.sparse import (
 from vllm_torchtpu.kernels.mla.sparse.kernel import (
     sparse_ragged_paged_attention as sparse_mla_ragged_paged_attention,
 )
+from vllm_torchtpu.kernels.quantized_matmul.util import xla_prequantized_matmul
 from vllm_torchtpu.layers.core.attention_interface import (
     _matches_glm52_mla_bucket,
     _sparse_mla_gather_kwargs,
@@ -1065,3 +1068,89 @@ def sparse_mla_dual_bank_decode_from_gathered_kv(
         include_window,
         *g_args,
     )
+
+
+_HBM_FP8_MAX_TOKENS = 128
+_HBM_FP8_BLOCK_N = 512
+_HBM_FP8_VMEM_LIMIT_BYTES = 4 * 1024 * 1024
+
+
+def prequantized_fp8_matmul_hbm(
+    x_q: jax.Array,
+    x_scale: jax.Array,
+    w_q: jax.Array,
+    w_scale: jax.Array,
+) -> jax.Array:
+    """Bit-exact HBM-streaming FP8 matmul for hoisted Decode ``q_a_proj``.
+
+    Streams ``w_q`` ``[K, N]`` from HBM in small ``[bk, 512]`` VMEM tiles
+    (``< 2 MiB`` total VMEM) instead of letting XLA Memory Space Assignment
+    prefetch the full ``12.6 MiB`` ``w_q_a`` into VMEM right before
+    ``q_b_proj`` (``16.8 MiB``). Keeping ``w_q_a`` off XLA's async-copy DMA
+    stream preserves VMEM ``S(1)`` residency for ``q_b_proj`` while ``q_a_proj``
+    streams in parallel with the hoisted ``sc_native_sc_gather``.
+
+    Falls back to ``xla_prequantized_matmul`` for prefill buckets
+    (``M > 128``) or unaligned shapes.
+    """
+    x_q_fp8 = jax.lax.bitcast_convert_type(x_q, jnp.float8_e4m3fn)
+    m, k_dim = x_q_fp8.shape
+    _, n_dim = w_q.shape
+    bk = 1024 if k_dim % 1024 == 0 else (512 if k_dim % 512 == 0 else 0)
+    bn = _HBM_FP8_BLOCK_N
+    if (
+        w_q.dtype != jnp.float8_e4m3fn
+        or not (0 < m <= _HBM_FP8_MAX_TOKENS and m % 8 == 0)
+        or bk == 0
+        or n_dim % bn != 0
+    ):
+        return xla_prequantized_matmul(
+            x_q_fp8, x_scale, w_q, w_scale, out_dtype=jnp.bfloat16
+        )
+
+    n_out = n_dim // bn
+    n_in = k_dim // bk
+    x_scale_2d = jnp.broadcast_to(x_scale, (m, bn))
+    w_scale_2d = jnp.expand_dims(w_scale, axis=0)
+
+    def _kernel(x_ref, xs_ref, w_ref, ws_ref, out_ref, acc_ref):
+        ki = pl.program_id(1)
+
+        @pl.when(ki == 0)
+        def _init():
+            acc_ref[...] = jnp.zeros((m, bn), dtype=jnp.float32)
+
+        acc_ref[...] += jax.lax.dot_general(
+            x_ref[...],
+            w_ref[...],
+            dimension_numbers=(((1,), (0,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        )
+
+        @pl.when(ki == n_in - 1)
+        def _finish():
+            out_ref[...] = ((acc_ref[...] * xs_ref[...]) * ws_ref[...]).astype(
+                jnp.bfloat16
+            )
+
+    with jax.named_scope("glm_loop_decode_fp8_q_a_proj"):
+        return pl.pallas_call(
+            _kernel,
+            grid_spec=pltpu.PrefetchScalarGridSpec(
+                num_scalar_prefetch=0,
+                in_specs=[
+                    pl.BlockSpec((m, bk), lambda o, i: (0, i)),
+                    pl.BlockSpec((m, bn), lambda o, i: (0, 0)),
+                    pl.BlockSpec((bk, bn), lambda o, i: (i, o)),
+                    pl.BlockSpec((1, bn), lambda o, i: (0, o)),
+                ],
+                out_specs=pl.BlockSpec((m, bn), lambda o, i: (0, o)),
+                scratch_shapes=[pltpu.VMEM((m, bn), jnp.float32)],
+                grid=(n_out, n_in),
+            ),
+            out_shape=jax.ShapeDtypeStruct((m, n_dim), jnp.bfloat16),
+            compiler_params=pltpu.CompilerParams(
+                dimension_semantics=("parallel", "arbitrary"),
+                vmem_limit_bytes=_HBM_FP8_VMEM_LIMIT_BYTES,
+            ),
+        )(x_q_fp8, x_scale_2d, w_q, w_scale_2d)

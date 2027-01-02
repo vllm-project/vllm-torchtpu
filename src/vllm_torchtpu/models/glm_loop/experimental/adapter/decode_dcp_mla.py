@@ -84,6 +84,7 @@ from vllm_torchtpu.models.glm_loop.experimental.adapter.mla_common import (
     project_q_nope,
 )
 from vllm_torchtpu.models.glm_loop.experimental.ops.dual_bank_decode import (
+    prequantized_fp8_matmul_hbm,
     sparse_mla_dcp_export_gathered_unified,
     sparse_mla_dcp_from_gathered_kv,
     sparse_mla_dcp_standard_unified,
@@ -190,6 +191,32 @@ class _FusedQkvARef:
     q_lora_rank: int
 
 
+_decode_fp8_q_a_op: Any = None
+
+
+def _get_decode_fp8_q_a_op() -> Any:
+    """Return cached ``pallas::glm_loop_decode_fp8_q_a_proj`` custom op."""
+    global _decode_fp8_q_a_op
+    if _decode_fp8_q_a_op is not None:
+        return _decode_fp8_q_a_op
+    op = pallas.jax_op(
+        "pallas::glm_loop_decode_fp8_q_a_proj", prequantized_fp8_matmul_hbm
+    )
+
+    def _fake(
+        x_q: torch.Tensor,
+        x_scale: torch.Tensor,
+        w_q: torch.Tensor,
+        w_scale: torch.Tensor,
+    ) -> torch.Tensor:
+        del x_scale, w_scale
+        return x_q.new_empty((x_q.shape[0], w_q.shape[-1]), dtype=torch.bfloat16)
+
+    op.register_fake(_fake)
+    _decode_fp8_q_a_op = op
+    return op
+
+
 class _SplitFp8QkvAProj(nn.Module):
     """Pre-split canonical per-channel FP8 ``q_a_proj`` and ``kv_a_proj``.
 
@@ -263,6 +290,7 @@ class _SplitFp8QkvAProj(nn.Module):
                 "incompatible canonical FP8 weight/scale dtype or shape",
             )
         fp8_linear_op.register_fp8_linear_ops()
+        _get_decode_fp8_q_a_op()
         w_q_a = fresh_buffer(raw_weight[:, :q_lora_rank])
         s_q_a = fresh_buffer(raw_scale[:q_lora_rank])
         w_kv_a = fresh_buffer(raw_weight[:, q_lora_rank:])
@@ -298,6 +326,8 @@ class _SplitFp8QkvAProj(nn.Module):
         )
 
     def project_q(self, x_q: torch.Tensor, x_scale: torch.Tensor) -> torch.Tensor:
+        if x_q.device.type == "tpu":
+            return _get_decode_fp8_q_a_op()(x_q, x_scale, self.w_q_a, self.s_q_a)
         return fp8_linear_op.prequantized_fp8_matmul(
             x_q, x_scale, self.w_q_a, self.s_q_a
         )
