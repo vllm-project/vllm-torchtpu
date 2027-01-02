@@ -20,6 +20,9 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.sparse_core.support import get_sparse_core_info
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
 
 
 # ceil up to the nearest multiple of b.
@@ -116,7 +119,32 @@ class Config:
         vmem_capacity_threshold = self.tpu_info.vmem_capacity_bytes * 0.6
         source_size = self.source_rows * self.hidden_size * self.in_dtype_bytes
         # TODO: Improve fallback calculation logic.
-        return source_size * 2 < vmem_capacity_threshold
+        if source_size * 2 < vmem_capacity_threshold:
+            return True
+        if not self.has_legal_split:
+            logger.warning_once(
+                "ragged_gather_reduce_v2: hidden_size=%d splits into at most "
+                "num_column_partitions=%d, which leaves more row partitions of "
+                "the num_tot_cores=%d SparseCore subcores than the num_lanes=%d "
+                "SIMD lanes; falling back to the TensorCore gather-reduce.",
+                self.hidden_size,
+                self.num_column_partitions,
+                self.num_tot_cores,
+                self.sc_info.num_lanes,
+            )
+            return True
+        return False
+
+    @property
+    def has_legal_split(self) -> bool:
+        """Whether the column split leaves at most one row partition per SIMD lane.
+
+        Hidden 2816 = 128 x 22 splits into only 2 columns, too few for the 32
+        subcores and 8 lanes of a v6e SparseCore.
+        """
+        return (
+            self.num_tot_cores // self.num_column_partitions <= self.sc_info.num_lanes
+        )
 
     @property
     def row_partition_size(self) -> int:
@@ -187,7 +215,7 @@ class Config:
         """Calculates the number of row partitions."""
         num_simd_lanes = self.sc_info.num_lanes
         num_row_partitions = self.num_tot_cores // self.num_column_partitions
-        assert num_row_partitions <= num_simd_lanes, (
+        assert self.has_legal_split, (
             f"{num_row_partitions=} must be <= {num_simd_lanes=}"
         )
         return num_row_partitions

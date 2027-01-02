@@ -16,6 +16,7 @@ import dataclasses
 import functools
 import itertools
 import time
+from unittest import mock
 
 import jax
 import jax.numpy as jnp
@@ -209,6 +210,90 @@ class ScatterTest(jtu.JaxTestCase):
         )
         actual = ragged_gather_reduce_v2(x, indices, topk_weights, valid_rows_mask, rgs)
         np.testing.assert_allclose(actual, desired, atol=1e-2, rtol=1e-2)
+
+    def test_sc_ragged_gather_reduce_v2_falls_back_without_a_legal_split(self):
+        """A hidden size with no column split that fits the row partitions in
+        the SIMD lanes (Gemma 4 26B-A4B, 2816 = 128 x 22) takes the TensorCore
+        fallback instead of asserting in num_row_partitions.
+        """
+        out_size, hidden, rgs = 16384, 2816, 8
+        start, end = 300, 2358
+        key = jax.random.key(0)
+        x = jax.random.normal(key, (out_size, hidden), jnp.float32)
+        x = x.astype(jnp.bfloat16)
+        indices = jax.random.permutation(key, out_size)
+        topk_weights = jax.random.normal(key, (out_size,), jnp.bfloat16)
+        valid_rows_mask = jnp.logical_and(start <= indices, indices < end)
+        cfg = rgr_v2_config.Config(
+            input_size=indices.size,
+            hidden_size=hidden,
+            source_rows=out_size,
+            reduce_group_size=rgs,
+            in_dtype=x.dtype,
+            core_axis_name="core",
+            subcore_axis_name="subcore",
+            tpu_info=pltpu.get_tpu_info(),
+        )
+        if get_sparse_core_info(cfg.tpu_info) is None:
+            self.skipTest("no SparseCore on this TPU")
+        # From the chip geometry, not the config under test: 2816 = 128 x 22
+        # splits into 2 columns at most.
+        if cfg.num_tot_cores // 2 <= cfg.sc_info.num_lanes:
+            self.skipTest("this TPU has a legal split for hidden 2816")
+        self.assertTrue(cfg.should_fallback)
+        desired = reference_ragged_gather_reduce(
+            x, indices, topk_weights, valid_rows_mask, rgs
+        )
+        actual = ragged_gather_reduce_v2(x, indices, topk_weights, valid_rows_mask, rgs)
+        np.testing.assert_allclose(actual, desired, atol=1e-2, rtol=1e-2)
+
+    def test_sc_ragged_gather_reduce_v2_legal_split_gate(self):
+        """The config falls back, and warns, only when a source large enough for
+        the SparseCore has no legal column split. Config only, on lane counts
+        set here, so it runs on every SparseCore chip.
+        """
+        info = pltpu.get_tpu_info()
+        sc_info = get_sparse_core_info(info)
+        if sc_info is None:
+            self.skipTest("no SparseCore on this TPU")
+        num_tot_cores = sc_info.num_cores * sc_info.num_subcores
+
+        def make_cfg(hidden, num_lanes, source_rows=1 << 20):
+            return rgr_v2_config.Config(
+                input_size=16384,
+                hidden_size=hidden,
+                source_rows=source_rows,
+                reduce_group_size=8,
+                in_dtype=jnp.bfloat16,
+                core_axis_name="core",
+                subcore_axis_name="subcore",
+                tpu_info=dataclasses.replace(
+                    info,
+                    sparse_core=dataclasses.replace(sc_info, num_lanes=num_lanes),
+                ),
+            )
+
+        # 2816 = 128 x 22 splits into 2 columns at most and 4096 into 4 or more,
+        # so a quarter of the subcores as lanes is legal for 4096 only.
+        with mock.patch.object(rgr_v2_config, "logger") as logger:
+            illegal = make_cfg(2816, num_tot_cores // 4)
+            self.assertTrue(illegal.should_fallback)
+            logger.warning_once.assert_called_once()
+            with self.assertRaisesRegex(AssertionError, "num_row_partitions"):
+                _ = illegal.num_row_partitions
+
+            logger.reset_mock()
+            for hidden, num_lanes in (
+                (2816, num_tot_cores // 2),
+                (4096, num_tot_cores // 4),
+            ):
+                legal = make_cfg(hidden, num_lanes)
+                self.assertFalse(legal.should_fallback)
+                self.assertLessEqual(legal.num_row_partitions, num_lanes)
+            # A small source takes the TensorCore path by design: no warning.
+            small = make_cfg(2816, num_tot_cores // 4, source_rows=8)
+            self.assertTrue(small.should_fallback)
+            logger.warning_once.assert_not_called()
 
     def test_sc_ragged_gather_reduce_v2_multiwindow(self):
         """v2 is correct when the input spans multiple resident sort-permutation
@@ -581,9 +666,9 @@ class ScatterTest(jtu.JaxTestCase):
             subcore_axis_name="subcore",
             tpu_info=info,
         )
-        self.assertFalse(cfg.should_fallback)
-        if cfg.num_tot_cores // cfg.num_column_partitions > cfg.sc_info.num_lanes:
+        if not cfg.has_legal_split:
             self.skipTest("hidden size unsupported on this TPU")
+        self.assertFalse(cfg.should_fallback)
 
         key = jax.random.key(0)
         x = jax.random.normal(key, (source_rows, hidden), jnp.float32)
