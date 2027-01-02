@@ -1590,6 +1590,7 @@ def get_default_block_sizes(
     pages_per_seq,
     *,
     case: RpaCase = RpaCase.MIXED,
+    sliding_window: int | None = None,
 ):
     """Get (bq, bkv_sz, bq_csz, bkv_csz) by some heuristic formulas.
 
@@ -1638,11 +1639,32 @@ def get_default_block_sizes(
     # The query compute block should never exceed the query fetch block.
     bq_csz = min(bq_csz, bq_sz)
 
+    bkv_sz = align_to(bkv_sz, page_size)
+    bkv_csz = align_to(bkv_csz, page_size)
+
+    # Cap KV block sizes on TPU v7 decode/prefill for sliding-window attention
+    # so the kernel does not fetch 4x-8x more KV pages than the active window,
+    # while preserving page alignment and bkv_sz % bkv_csz == 0.
+    if (
+        tpu_version == 7
+        and sliding_window is not None
+        and sliding_window > 0
+        and case in (RpaCase.DECODE, RpaCase.PREFILL)
+    ):
+        sw_aligned = align_to(sliding_window, page_size)
+        if case == RpaCase.DECODE:
+            bkv_csz = min(bkv_csz, sw_aligned)
+            bkv_sz = min(bkv_sz, align_to(2 * sliding_window, page_size))
+        else:
+            bkv_sz = min(bkv_sz, sw_aligned)
+        bkv_csz = min(bkv_csz, bkv_sz)
+        bkv_sz = max(bkv_csz, (bkv_sz // bkv_csz) * bkv_csz)
+
     return {
         "bq_sz": max(1, bq_sz),
-        "bkv_sz": align_to(bkv_sz, page_size),
+        "bkv_sz": bkv_sz,
         "bq_csz": max(1, bq_csz),
-        "bkv_csz": align_to(bkv_csz, page_size),
+        "bkv_csz": bkv_csz,
     }
 
 
@@ -1991,6 +2013,7 @@ def ragged_paged_attention(
                 max_num_seqs,
                 pages_per_seq,
                 case=case,
+                sliding_window=sliding_window,
             )
         return {
             "bq_sz": block_sizes[0],
