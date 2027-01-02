@@ -618,7 +618,7 @@ def test_glm_loop_compile_prefix_is_set_for_persistent_cache() -> None:
         / "glm_loop"
     )
     for rel, cls_name in (
-        ("modeling_generic.py", "GlmLoopGenericModel"),
+        ("modeling_generic.py", "GlmLoopModel"),
         ("experimental/modeling_prefill_pp4.py", "GlmLoopPrefillPP4Model"),
         ("experimental/modeling_decode_dcp.py", "GlmLoopDecodeDCPModel"),
     ):

@@ -200,7 +200,8 @@ class GlmLoopForCausalLM(DeepseekV2ForCausalLM, SupportsKVCacheGrouping, Support
             is_pp1 = True
         if is_pp1:
             precast_rms_norm_weights_to_fp32(self)
-        kv_lora_rank = getattr(self.config, "kv_lora_rank", 512)
+        cfg = getattr(self, "config", None)
+        kv_lora_rank = getattr(cfg, "kv_lora_rank", None) if cfg is not None else None
         if kv_lora_rank is not None:
             prebuild_dcp_mla_ops(int(kv_lora_rank))
 

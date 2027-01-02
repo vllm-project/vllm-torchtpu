@@ -1401,10 +1401,13 @@ def test_glm52_sgl_decode_dispatch_shapes(
 
     from vllm_torchtpu.kernels.experimental.glm52_moe import decode as glm52_decode
     from vllm_torchtpu.kernels.fused_moe import v2
+    from vllm_torchtpu.models.glm_loop.experimental.adapter import (
+        decode_ep32_moe_ops,
+    )
     from vllm_torchtpu.models.glm_loop.experimental.parallel import moe_exchange
 
     monkeypatch.setattr(bridge, "_OPS", {})
-    monkeypatch.setattr(moe_exchange, "_DECODE_EP32_OPS", {})
+    monkeypatch.setattr(decode_ep32_moe_ops, "_DECODE_EP32_OPS", {})
     monkeypatch.setattr(envs, "TPU_GLM52_SGL_MOE_DECODE", flag)
 
     generic_closures = []
@@ -1415,7 +1418,7 @@ def test_glm52_sgl_decode_dispatch_shapes(
     )
     exchange_closures = []
     monkeypatch.setattr(
-        moe_exchange,
+        decode_ep32_moe_ops,
         "jax_op",
         lambda name, fn, **kwargs: exchange_closures.append(fn) or Mock(),
     )
