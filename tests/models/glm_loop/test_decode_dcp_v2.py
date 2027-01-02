@@ -1509,7 +1509,7 @@ def test_single_tensor_rotator_matches_real_rope_modules_bit_exact(
             is_neox_style=is_neox_style,
             dtype=torch.bfloat16,
         )
-        spec = rope_in_graph.spec_from_rope(tpu_rope_ig)
+        spec = rope_in_graph.spec_from_module(tpu_rope_ig)
         assert spec is not None
         tpu_rope_ig._in_graph_spec = spec
         ref_q_ig, ref_k_ig = tpu_rope_ig(positions, q_pe, k_pe)
