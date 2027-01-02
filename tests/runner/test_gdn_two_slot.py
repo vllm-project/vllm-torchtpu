@@ -14,7 +14,9 @@
 """Two-slot GDN checkpoints on the runner side: when the mode is on, what
 startup refuses, and what each verify chunk's read code update gets."""
 
+import contextlib
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -23,8 +25,114 @@ import torch
 from model_features_test_utils import turn_on
 from runner_output_test_utils import plain_step_runner, run_sample_tokens
 
-from vllm_torchtpu.runner import gdn_two_slot
+from vllm_torchtpu.runner import gdn_two_slot, tpu_runner
+from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.tpu_runner_async_output import INVALID_TOKEN_ID
+from vllm_torchtpu.runner.vllm_v1.worker.gpu_model_runner import GPUModelRunner
+
+
+def _runner_built_by_init(monkeypatch, num_spec: int) -> TPUModelRunner:
+    """A runner built by the real `TPUModelRunner.__init__` on CPU, over
+    stand-in configs on the unified pool with ``num_spec`` draft tokens;
+    vLLM's own `__init__` and the drafter are left out."""
+    parallel_config = SimpleNamespace(
+        pipeline_parallel_size=1,
+        prefill_context_parallel_size=1,
+        decode_context_parallel_size=1,
+        cp_kv_cache_interleave_size=16,
+        is_moe_model=False,
+        enable_expert_parallel=False,
+    )
+    model_config = SimpleNamespace(
+        architecture="LlamaForCausalLM",
+        runner_type="generate",
+        enforce_eager=True,
+        enable_trace_replay=False,
+        quantization=None,
+        get_sliding_window=lambda: None,
+        get_num_layers_by_block_type=lambda _pc, _bt: 1,
+        get_num_kv_heads=lambda _pc: 1,
+        get_head_size=lambda: 64,
+        get_vocab_size=lambda: 128,
+    )
+    config = SimpleNamespace(
+        parallel_config=parallel_config,
+        speculative_config=SimpleNamespace(
+            num_speculative_tokens=num_spec, method="mtp"
+        ),
+        reasoning_config=None,
+        kv_transfer_config=None,
+        quant_config=None,
+        load_config=SimpleNamespace(),
+        profiler_config=SimpleNamespace(torch_profiler_dir=""),
+        device_config=SimpleNamespace(device=torch.device("cpu")),
+        compilation_config=SimpleNamespace(
+            cudagraph_capture_sizes=[],
+            cudagraph_mode=None,
+            compile_sizes=[16],
+            static_forward_context={},
+        ),
+        model_config=model_config,
+        cache_config=SimpleNamespace(cache_dtype="auto", block_size=16),
+        scheduler_config=SimpleNamespace(async_scheduling=False),
+        additional_config={},
+    )
+
+    def gpu_init(self: Any, cfg: SimpleNamespace, device: torch.device) -> None:
+        self.vllm_config = cfg
+        self.model_config = cfg.model_config
+        self.cache_config = cfg.cache_config
+        self.parallel_config = cfg.parallel_config
+        self.scheduler_config = cfg.scheduler_config
+        self.load_config = cfg.load_config
+        self.device = device
+        self.dtype = torch.bfloat16
+        self.max_model_len = 64
+        self.max_num_reqs = 4
+        self.max_num_tokens = 16
+        self.block_size = 16
+        self.vocab_size = 128
+        self.speculative_config = None
+        self.uses_mrope = False
+        self.supports_mm_inputs = False
+        self.sample_from_logits = None
+        self.requests = {}
+        self.mesh = None
+        self.drafter = None
+        self.lookback_token_ids = None
+        self.input_batch = SimpleNamespace(block_table=[], _tpu_spec_room_guard=True)
+
+    monkeypatch.setattr(GPUModelRunner, "__init__", gpu_init)
+    for name in ("_validate_libtpu_version", "RunnerStageTiming"):
+        monkeypatch.setattr(tpu_runner, name, lambda *_a: None)
+    monkeypatch.setattr(
+        tpu_runner, "_torch_tpu_wrapper", lambda *_a, **_kw: contextlib.nullcontext()
+    )
+    for method in (
+        "_update_num_xla_graphs",
+        "_create_mesh_for_parallelism",
+        "_init_speculative_decoding",
+    ):
+        monkeypatch.setattr(TPUModelRunner, method, lambda *_a: None)
+    for module in (tpu_runner, gdn_two_slot):
+        monkeypatch.setattr(module, "unified_kv_layout_enabled", lambda _cfg: True)
+    return TPUModelRunner(
+        config, torch.device("cpu"), profiler_rank=0, profiler_world_size=1
+    )
+
+
+@pytest.mark.parametrize("two_slot", [True, False])
+def test_init_sizes_the_checkpoint_group_by_the_shared_feature(monkeypatch, two_slot):
+    """`TPUModelRunner.__init__` keeps two state blocks per request under the
+    shared feature `gdn_two_slot_ckpts` (3 draft tokens), else one per verify
+    window position: the slot stride and the checkpoint window of the unified
+    pool."""
+    turn_on(monkeypatch, gdn_two_slot_ckpts=two_slot)
+    runner = _runner_built_by_init(monkeypatch, num_spec=3)
+    want = 2 if two_slot else 3 + 1
+    assert runner._two_slot_ckpts is two_slot
+    assert runner._mamba_slot_stride == want
+    assert runner._mamba_ckpt_window == want
 
 
 @pytest.mark.parametrize("unified", [True, False])
