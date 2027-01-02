@@ -323,6 +323,8 @@ def test_serve_api_advise_matches_python_api(model_slug: str) -> None:
         pp=decode_layout.pp,
         dcp=decode_layout.dcp,
         pcp=decode_layout.pcp,
+        layout_execution=decode_layout.execution,
+        layout_host_table_hbm_overrides=decode_layout.host_table_hbm_overrides,
     )
     report = advisor.advise(profile, workload, chip_spec)
     expected_report = json.loads(json.dumps(report.to_dict()))
