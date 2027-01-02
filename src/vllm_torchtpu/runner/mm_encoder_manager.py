@@ -31,6 +31,7 @@ from vllm.v1.worker.encoder_cudagraph import (
 )
 from vllm.v1.worker.encoder_cudagraph_defs import EncoderItemSpec
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.distributed.collectives import isolated_collective
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.multimodal.mm_host_copy_patch import concat_rows
@@ -122,16 +123,58 @@ def _to_device(
 ROW_CHUNKS = 2
 
 
+def _upload_row_chunk(
+    chunk_host: torch.Tensor,
+    upload: Callable[[torch.Tensor], torch.Tensor],
+    tp_group: Any | None,
+) -> torch.Tensor:
+    """Upload one static-shaped host chunk, sharding across TP ranks when
+    `tp_group` is supplied and `chunk_host.shape[0]` is divisible by TP size.
+
+    Every guard depends only on the static budget template shape and the
+    rank-invariant TP group, so all TP ranks execute identical collectives.
+    `uint8` pixel payloads travel as `int8` (zero-copy bit-reinterpretation),
+    which every TPU collective group supports natively.
+    """
+    chunk_rows = chunk_host.shape[0]
+    if tp_group is not None:
+        if chunk_rows % tp_group.world_size == 0:
+            shard_rows = chunk_rows // tp_group.world_size
+            rank = tp_group.rank_in_group
+            local_host = chunk_host[rank * shard_rows : (rank + 1) * shard_rows]
+            if not local_host.is_contiguous():
+                local_host = local_host.contiguous()
+            if local_host.dtype == torch.uint8:
+                local_dev = upload(local_host.view(torch.int8))
+                return tp_group.all_gather(local_dev, dim=0).view(torch.uint8)
+            local_dev = upload(local_host)
+            return tp_group.all_gather(local_dev, dim=0)
+        logger.warning_once(
+            "VLLM_TPU_MM_TP_SHARDED_H2D skipped for chunk_rows=%d not divisible "
+            "by tp_size=%d; falling back to full H2D upload.",
+            chunk_rows,
+            tp_group.world_size,
+        )
+    if not chunk_host.is_contiguous():
+        chunk_host = chunk_host.contiguous()
+    return upload(chunk_host)
+
+
 def rows_to_device(
     slices: HostRowSlices,
     template: torch.Tensor,
     upload: Callable[[torch.Tensor], torch.Tensor],
+    *,
+    tp_group: Any | None = None,
 ) -> torch.Tensor:
     """The rows of `slices`, zero-padded to `template`'s shape and dtype, on its
     device, uploaded by `upload` (see `MMEncoderManager.upload`).
 
     - The host span holding the parts uploads as ROW_CHUNKS views spread
       evenly over it, overlapping when it is shorter than the budget.
+    - When `tp_group` is provided and the chunk row count divides evenly by
+      `tp_group.world_size`, each TP rank uploads only its `1/TP` contiguous
+      row shard and reconstructs the chunk via `tp_group.all_gather(dim=0)`.
     - A gather by a host-built index picks each part's rows in order, and the
       padding rows from a zero row.
     - The device ops so have the budget's shapes only, and fuse with the
@@ -147,7 +190,10 @@ def rows_to_device(
         span = torch.cat([span, span.new_zeros(size - span.shape[0], *rest)])
     last = span.shape[0] - size
     starts = np.linspace(0, last, ROW_CHUNKS).round().astype(np.int64)
-    chunks = [upload(span[start : start + size]) for start in starts]
+    chunks = [
+        _upload_row_chunk(span[start : start + size], upload, tp_group)
+        for start in starts
+    ]
     at = np.concatenate(
         [np.arange(o, o + p.shape[0]) for o, p in zip(offsets, parts, strict=True)]
     )
@@ -431,6 +477,31 @@ class MMEncoderManager(EncoderCudaGraphManager):
         """Keep power-of-2 XLA buckets for fixed-size encoder paths too."""
         return MMEncoderManager._generate_budgets(item_tokens, max_budget)
 
+    def _pixel_h2d_tp_group(self) -> Any | None:
+        """Return the TP group for opt-in TP-sharded pixel H2D (`rows_to_device`),
+        or None when disabled, encoder-DP is active, or TP <= 1.
+
+        Every check is rank-invariant so all TP ranks take the identical branch.
+        """
+        if not envs.VLLM_TPU_MM_TP_SHARDED_H2D:
+            return None
+        if self.use_dp:
+            return None
+        mm_config = self.vllm_config.model_config.multimodal_config
+        if mm_config is not None and mm_config.mm_encoder_tp_mode != "weights":
+            return None
+        from vllm.distributed.parallel_state import (
+            get_tp_group,
+            model_parallel_is_initialized,
+        )
+
+        if not model_parallel_is_initialized():
+            return None
+        tp_group = get_tp_group()
+        if tp_group.world_size <= 1:
+            return None
+        return tp_group
+
     def _pad_to_template(
         self,
         replay_values: Mapping[str, torch.Tensor | HostRowSlices | None],
@@ -450,7 +521,13 @@ class MMEncoderManager(EncoderCudaGraphManager):
                 continue
 
             if isinstance(src, HostRowSlices):
-                padded[key] = rows_to_device(src, tmpl, upload or self.upload)
+                tp_group = self._pixel_h2d_tp_group()
+                if tp_group is not None:
+                    padded[key] = rows_to_device(
+                        src, tmpl, upload or self.upload, tp_group=tp_group
+                    )
+                else:
+                    padded[key] = rows_to_device(src, tmpl, upload or self.upload)
                 continue
 
             if not hasattr(src, "shape") or src.ndim == 0:
