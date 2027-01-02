@@ -51,7 +51,7 @@ from vllm.v1 import utils as vllm_utils
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
-from vllm_torchtpu import envs, profiler_trace, utils
+from vllm_torchtpu import envs, gc_policy, profiler_trace, utils
 from vllm_torchtpu.compilation import compile_options, helper_cache, lean_forward
 from vllm_torchtpu.distributed.pcp_rank_order import pcp_topology_order
 from vllm_torchtpu.layers.adapter.attention import TPU_STR_DTYPE_TO_TORCH_DTYPE
@@ -196,6 +196,11 @@ def _drop_traced_module_refs() -> None:
                 del attrs[name]
                 dropped += 1
     logger.info("Dropped %d traced-module references from compiled forwards.", dropped)
+
+
+def _arm_serving_host_runtime() -> None:
+    """Host-side runtime for serving, set once warmup is done."""
+    gc_policy.arm_after_warmup()
 
 
 class TPUWorker(WorkerBase):
@@ -998,6 +1003,7 @@ class TPUWorker(WorkerBase):
         freeze_gc_heap()
         maybe_attach_gc_debug_callback()
         _release_free_host_heap()
+        _arm_serving_host_runtime()
         return CompilationTimes(language_model=compilation_time, encoder=0.0)
 
     def reload_kernels(self, modules: list[str] | None = None) -> dict:

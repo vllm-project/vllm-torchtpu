@@ -87,7 +87,7 @@ from vllm.v1.outputs import (
     ModelRunnerOutput,
 )
 
-from vllm_torchtpu import envs, rope_in_graph_flag, rope_patch, utils
+from vllm_torchtpu import envs, gc_policy, rope_in_graph_flag, rope_patch, utils
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.compilation.direct_call import direct_compile_method
@@ -4372,6 +4372,10 @@ class TPUModelRunner(GPUModelRunner):
         local_prompt_logprob_rows: int = 0,
     ) -> "tuple[int | None, int]":
         """Return the DP-wide padded token bucket and forward chunk count."""
+        # Every rank reaches this point once per step, dummy steps included,
+        # which is what makes a step-cadenced collection land on all of them
+        # at once instead of one independent pause per rank.
+        gc_policy.on_coordinated_step()
         self._dp_step_other_decode = False
         self._dp_step_prompt_logprob_rows = 0
         if not self._dp_lockstep_enabled():

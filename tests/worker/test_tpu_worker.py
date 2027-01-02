@@ -44,6 +44,14 @@ from vllm_torchtpu.worker.tpu_worker import (
     _reconcile_tpu_visible_device_paths,
 )
 
+
+@pytest.fixture(autouse=True)
+def _keep_test_process_host_runtime(monkeypatch):
+    """compile_or_warm_up_model arms the serving host runtime (gc policy);
+    keep this test process's as it is."""
+    monkeypatch.setenv("TPU_GC_POLICY", "default")
+
+
 # A bare-metal device plugin lists one VFIO path per chip (four on a tpu7x host).
 _POD_DEVICE_PATHS = "/dev/vfio/461,/dev/vfio/463,/dev/vfio/460,/dev/vfio/462"
 
@@ -1079,6 +1087,7 @@ def test_warmup_freezes_heap_and_reports_compilation_time():
         patch(
             "vllm_torchtpu.worker.tpu_worker.maybe_attach_gc_debug_callback"
         ) as gc_debug,
+        patch("vllm_torchtpu.worker.tpu_worker._arm_serving_host_runtime") as arm,
     ):
         result = TPUWorker.compile_or_warm_up_model(worker)
     capture_model.assert_called_once_with()
@@ -1086,8 +1095,20 @@ def test_warmup_freezes_heap_and_reports_compilation_time():
     drop.assert_called_once_with()
     freeze.assert_called_once_with()
     gc_debug.assert_called_once_with()
+    arm.assert_called_once_with()
     assert result.language_model == worker.compilation_config.compilation_time
     assert result.encoder == 0.0
+
+
+def test_serving_host_runtime_arms_the_gc_policy(monkeypatch):
+    from vllm_torchtpu import gc_policy
+
+    calls = []
+    monkeypatch.setattr(gc_policy, "arm_after_warmup", lambda: calls.append("arm"))
+
+    tpu_worker._arm_serving_host_runtime()
+
+    assert calls == ["arm"]
 
 
 @pytest.mark.parametrize("evaluate_guards", [False, True])
