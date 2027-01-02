@@ -21,14 +21,25 @@
 # built from that name.
 #
 # Usage: disagg_benchmark.sh [--prefill-chips=N --decode-chips=N] [--check-args]
+#   [--repo-dir=DIR] [--prefill-host=HOST] [--decode-host=HOST]
+#   [--engine-port=PORT] [--proxy-port=PORT] [--benchmark-results-dir=DIR]
 # The physical chips of each engine, which the manifest states beside the
 # engines it sizes. Each published row divides output throughput by the decode
 # chips, input throughput by the prefill chips, and total throughput by their
 # sum. --check-args stops after the argument checks and prints the
 # parse_gke_results.py command that publishes each cell, which is how
-# tests/scripts/test_disagg_benchmark.py runs them.
+# tests/scripts/test_disagg_benchmark.py runs them. The other flags default to
+# what the manifest's pod has; tests/scripts/test_disagg_benchmark.py points
+# them at local stubs.
 
 set -e
+
+repo_dir=/workspace/vllm-torchtpu
+prefill_host=""
+decode_host=""
+engine_port=8000
+proxy_port=10000
+bench_results_dir=/tmp/benchmark_results
 
 # These checks run when this pod starts, because parse_gke_results.py would
 # reject the same values only after the first cell has run. The manifest's
@@ -40,6 +51,12 @@ for arg in "$@"; do
   case "$arg" in
     --prefill-chips=*) prefill_chips=${arg#*=} ;;
     --decode-chips=*) decode_chips=${arg#*=} ;;
+    --repo-dir=*) repo_dir=${arg#*=} ;;
+    --prefill-host=*) prefill_host=${arg#*=} ;;
+    --decode-host=*) decode_host=${arg#*=} ;;
+    --engine-port=*) engine_port=${arg#*=} ;;
+    --proxy-port=*) proxy_port=${arg#*=} ;;
+    --benchmark-results-dir=*) bench_results_dir=${arg#*=} ;;
     --check-args) check_args=1 ;;
     *) echo "ERROR: unknown argument: $arg"; exit 1 ;;
   esac
@@ -62,7 +79,7 @@ fi
 # id. publish_result runs it and --check-args prints it, so the tests read the
 # command that writes the rows.
 build_parser_cmd() {
-  parser_cmd=(python3 /workspace/vllm-torchtpu/.buildkite/scripts/parse_gke_results.py
+  parser_cmd=(python3 "$repo_dir/.buildkite/scripts/parse_gke_results.py"
     "$1" "$2" "${chip_args[@]}")
 }
 if [ "$check_args" -eq 1 ]; then
@@ -76,29 +93,16 @@ fi
 # detection pick TPU on this CPU-only pod and fail.
 pip uninstall -y libtpu libtpu-nightly >/dev/null 2>&1 || true
 
+# shellcheck disable=SC1091
+source "$(dirname "${BASH_SOURCE[0]}")/disagg_proxy_lib.sh"
+
 # JobSet's per-pod DNS; ${WORKLOAD_NAME} is unique to this
 # run.
-prefill_host=${WORKLOAD_NAME}-prefill-0-0.${WORKLOAD_NAME}
-decode_host=${WORKLOAD_NAME}-decode-0-0.${WORKLOAD_NAME}
+prefill_host=${prefill_host:-${WORKLOAD_NAME}-prefill-0-0.${WORKLOAD_NAME}}
+decode_host=${decode_host:-${WORKLOAD_NAME}-decode-0-0.${WORKLOAD_NAME}}
 
 echo "Starting proxy server..."
-python3 /workspace/vllm-torchtpu/examples/disagg/toy_proxy_server.py \
-  --host 0.0.0.0 \
-  --port 10000 \
-  --prefiller-host "$prefill_host" \
-  --prefiller-port 8000 \
-  --decoder-host "$decode_host" \
-  --decoder-port 8000 &
-proxy_pid=$!
-
-# The proxy is backgrounded, so its death cannot fail the
-# script by itself and surfaces hours later as a benchmark
-# whose requests all failed.
-require_proxy() {
-  kill -0 "$proxy_pid" 2>/dev/null && return 0
-  echo "ERROR: the proxy (pid $proxy_pid) exited; nothing can reach the engines."
-  exit 1
-}
+start_disagg_proxy "$repo_dir" "$prefill_host" "$decode_host" "$engine_port" "$proxy_port"
 
 echo "Waiting for prefill ($prefill_host) and decode ($decode_host) servers..."
 # Bounded wait: a server whose engine dies during startup
@@ -107,7 +111,7 @@ echo "Waiting for prefill ($prefill_host) and decode ($decode_host) servers..."
 # hung connection cannot stretch an iteration past the ten
 # seconds this count assumes.
 health_tries=0
-until curl -fsS -m 10 "http://$prefill_host:8000/health" && curl -fsS -m 10 "http://$decode_host:8000/health"; do
+until curl -fsS -m 10 "http://$prefill_host:$engine_port/health" && curl -fsS -m 10 "http://$decode_host:$engine_port/health"; do
   require_proxy
   health_tries=$((health_tries+1))
   if [ "$health_tries" -gt 1080 ]; then
@@ -120,7 +124,7 @@ done
 
 echo "Both prefill and decode servers are HEALTHY!"
 
-mkdir -p /tmp/benchmark_results
+mkdir -p "$bench_results_dir"
 model="Qwen/Qwen3.5-397B-A17B-FP8"
 
 # One record id for the whole sweep, suffixed per cell, so
@@ -168,7 +172,7 @@ publish_result() {
 # numbers incomparable with those.
 run_cell() {
   local filename=$1 concurrency=$2 input_len=$3 output_len=$4 num_prompts=$5 pmetrics=$6
-  local path="/tmp/benchmark_results/$filename"
+  local path="$bench_results_dir/$filename"
   echo "Starting benchmark cell: $filename (c=$concurrency, i=$input_len, o=$output_len, n=$num_prompts)"
   vllm bench serve \
     --backend=openai \
@@ -187,7 +191,7 @@ run_cell() {
     --percentile-metrics="$pmetrics" \
     --metric-percentiles=50,90,99 \
     --host=localhost \
-    --port=10000 \
+    --port="$proxy_port" \
     --label="${filename%.json}" \
     --append-result \
     --result-file="$path"
@@ -220,7 +224,7 @@ for round in 1 2 3; do
   run_cell "pd_disagg_decode_daily_round${round}_c256_i65536_o1024.json" 256 65536 1024 256 "ttft,tpot,itl,e2el"
 done
 
-echo "Benchmark complete! Results saved in /tmp/benchmark_results."
+echo "Benchmark complete! Results saved in $bench_results_dir."
 
 # A sweep whose numbers are missing from the table looks
 # identical to a sweep that never ran.
