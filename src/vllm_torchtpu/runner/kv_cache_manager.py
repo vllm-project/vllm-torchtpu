@@ -46,10 +46,7 @@ from vllm.models.deepseek_v4.attention import (
 from vllm.models.deepseek_v4.compressor import CompressorStateCache
 from vllm.v1.attention.backend import AttentionLayer, AttentionType
 from vllm.v1.attention.backends.mla.sparse_swa import DeepseekV4SWACache
-from vllm.v1.core.kv_cache_planning import (
-    get_kv_cache_config_builder,
-    get_kv_cache_groups,
-)
+from vllm.v1.core.kv_cache_planning import get_kv_cache_config_builder
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -248,12 +245,39 @@ def is_cache_for_ds_v41(module: object) -> bool:
     return isinstance(module, kv_cache_mod.DsV41CacheLayer)
 
 
+@runtime_checkable
+class DcpShardedAttentionLayer(Protocol):
+    """Attention layer that explicitly declares whether its KV cache is
+    sharded across decode-context-parallel ranks.
+
+    Conforming layers expose ``dcp_sharded: bool``; non-conforming MLA layers
+    default to ``True`` (vLLM's standard MLA behavior).
+    """
+
+    @property
+    def dcp_sharded(self) -> bool: ...
+
+
+def _is_mla_dcp_sharded(attn_module: MLAAttention) -> bool:
+    """Whether an ``MLAAttention`` layer shards its KV cache across DCP ranks."""
+    # nn.Module.__getattr__ makes pyrefly's overlap check fire against
+    # MLAAttention; the protocol only tests for dcp_sharded.
+    return (
+        attn_module.dcp_sharded
+        # pyrefly: ignore[unsafe-overlap]
+        if isinstance(attn_module, DcpShardedAttentionLayer)
+        else True
+    )
+
+
 def _mla_with_full_attention_only(layers: dict[str, AttentionLayerBase]) -> bool:
-    """Whether `layers` are full-attention MLA layers plus full-attention
-    `Attention` layers only (e.g. an MLA target with a plain-attention drafter).
+    """Whether `layers` are full-attention MLA layers (with ``dcp_sharded=True``)
+    plus full-attention `Attention` layers only (e.g. an MLA target with a
+    plain-attention drafter).
 
     vLLM groups their `MLAAttentionSpec` and `FullAttentionSpec` (one block
-    size) as one `UniformTypeKVCacheSpecs`, so the layers need no common page.
+    size, uniform `dcp_sharded=True`) as one `UniformTypeKVCacheSpecs`, so the
+    layers need no common page.
     """
     attention = [m for m in layers.values() if isinstance(m, Attention)]
     mla = [m for m in layers.values() if isinstance(m, MLAAttention)]
@@ -261,7 +285,7 @@ def _mla_with_full_attention_only(layers: dict[str, AttentionLayerBase]) -> bool
         bool(mla)
         and bool(attention)
         and all(m.sliding_window is None for m in attention)
-        and all(m.sliding_window is None for m in mla)
+        and all(m.sliding_window is None and _is_mla_dcp_sharded(m) for m in mla)
         and not any(
             isinstance(m, MambaBase) or is_cache_for_ds_v4(m) or is_cache_for_ds_v41(m)
             for m in layers.values()
@@ -312,6 +336,26 @@ def check_kv_caches_cover_block_ids(
                         "TPU kernels do not bounds-check these "
                         "indices."
                     )
+
+
+def _check_total_kv_cache_budget(
+    kv_caches: Mapping[str, torch.Tensor | tuple[torch.Tensor, ...]],
+    total_budget: int,
+) -> None:
+    """Verify distinct device arrays in ``kv_caches`` fit within ``total_budget``.
+
+    Deduplicates by object identity (``id(buf)``) so arrays shared across HMA
+    groups or KV sharing aliases are counted once.
+    """
+    unique_arrays: dict[int, torch.Tensor] = {}
+    for kv_cache in kv_caches.values():
+        for buf in kv_cache if isinstance(kv_cache, (tuple, list)) else (kv_cache,):
+            unique_arrays[id(buf)] = buf
+    total_allocated_bytes = sum(buf.nbytes for buf in unique_arrays.values())
+    assert total_allocated_bytes <= total_budget, (
+        "Native TPU attention arrays exceed the total KV cache budget: "
+        f"total_allocated={total_allocated_bytes}, total_budget={total_budget}"
+    )
 
 
 def _warn_if_kv_cache_is_padded(
@@ -442,70 +486,6 @@ def _resolve_layer_native_kv_cache_geometry(
         spec.dtype,
     )
     return [(tuple(kv_cache_shape), spec.dtype)], None
-
-
-@runtime_checkable
-class DcpShardedAttentionLayer(Protocol):
-    """Attention layer that explicitly declares whether its KV cache is
-    sharded across decode-context-parallel ranks.
-
-    Conforming layers expose ``dcp_sharded: bool``; non-conforming MLA layers
-    default to ``True`` (vLLM's standard MLA behavior).
-    """
-
-    @property
-    def dcp_sharded(self) -> bool: ...
-
-
-@runtime_checkable
-class LoopSourceAttentionLayer(Protocol):
-    """Attention layer that reads a separate source layer's KV cache while
-    writing its own KV cache in the same step (dual-bank loop attention).
-
-    ``loop_source_layer_name`` names the ``static_forward_context`` key of the
-    source layer whose physical KV region must not alias this layer's region,
-    or ``None`` when the layer has no external loop source.
-    """
-
-    @property
-    def loop_source_layer_name(self) -> str | None: ...
-
-
-def _resolve_attention_regions(
-    kv_cache_tensors: Iterable[KVCacheTensor],
-    static_forward_context: Mapping[str, Any],
-) -> dict[str, tuple[int, int]]:
-    """Map each layer in ``kv_cache_tensors`` to its ``(offset, block_stride)`` region.
-
-    Raises ``ValueError`` if any ``LoopSourceAttentionLayer`` aliases the
-    physical region of its ``loop_source_layer_name``, which would collide the
-    live prefix read with the in-place write in the same step.
-    """
-    layer_regions: dict[str, tuple[int, int]] = {}
-    for tensor in kv_cache_tensors:
-        for index, layer_name in enumerate(tensor.layers):
-            layer_regions[layer_name] = (
-                tensor.offset + index * tensor.layer_stride,
-                tensor.block_stride,
-            )
-
-    for layer_name, region in layer_regions.items():
-        module = static_forward_context.get(layer_name)
-        if not isinstance(module, LoopSourceAttentionLayer):
-            continue
-        source_name = module.loop_source_layer_name
-        if source_name is None or source_name not in layer_regions:
-            continue
-        if region == layer_regions[source_name]:
-            raise ValueError(
-                f"Dual-bank attention layer {layer_name!r} aliases its loop "
-                f"source layer {source_name!r} at physical KV cache region "
-                f"(offset={region[0]}, block_stride={region[1]}). "
-                "Writing to this layer would overwrite live KV entries read "
-                f"from {source_name!r} in the same step."
-            )
-
-    return layer_regions
 
 
 @dataclasses.dataclass(frozen=True)
@@ -910,14 +890,7 @@ class KVCacheManager:
                 if layer_name in kv_cache_spec:
                     continue
                 mla_sliding_window = attn_module.sliding_window
-                # nn.Module.__getattr__ makes pyrefly's overlap check fire
-                # against MLAAttention; the protocol only tests for dcp_sharded.
-                mla_dcp_sharded = (
-                    attn_module.dcp_sharded
-                    # pyrefly: ignore[unsafe-overlap]
-                    if isinstance(attn_module, DcpShardedAttentionLayer)
-                    else True
-                )
+                mla_dcp_sharded = _is_mla_dcp_sharded(attn_module)
                 sparse_page_size = (
                     None
                     if self.runner._hybrid_uniform_page_size_bytes is not None
@@ -1085,26 +1058,42 @@ class KVCacheManager:
             pin_page_size=not subpage_packing,
         )
         # After normalization: vLLM groups layers by their normalized specs.
-        # When HMA is on under layer-outer layouts, MLA + SlidingWindowMLA
-        # coexisting with smaller-page DSA indexer K-caches cannot keep mixed
-        # page sizes in separate groups, so pad non-DSv4 MLA-family specs up
-        # front. When HMA is off, vLLM promotes window specs into one uniform-
-        # type group with per-layer pages, so indexer layers keep their native
-        # page size. Under block-outermost layouts (e.g. BLNHC), mixed MLA +
-        # Indexer pages pack natively without upfront padding.
+        # Under layer-outer layouts, vLLM splits groups whenever HMA is on with
+        # SlidingWindowMLASpec or whenever `dcp_sharded` varies across non-DSv4
+        # attention specs (even with HMA off or without windows, because
+        # `UniformTypeKVCacheSpecs.is_uniform_type` requires uniform
+        # `dcp_sharded`). In those split-group cases, smaller-page DSA indexer
+        # K-caches cannot keep mixed page sizes beside MLA layers, so pad
+        # non-DSv4 MLA-family specs up front. When HMA is off and `dcp_sharded`
+        # is uniform, vLLM promotes window specs into one uniform-type group
+        # with per-layer pages, keeping indexer layers at their native page
+        # size. Under block-outermost layouts (e.g. BLNHC), mixed MLA + Indexer
+        # pages pack natively without upfront padding.
         non_dsv4_specs = {
             name: unwrap_layer_spec(entry)
             for name, entry in kv_cache_spec.items()
             if name not in ds_v4_layers and name not in ds_v41_layers
         }
-        if (
-            hma_enabled
-            and any(
-                isinstance(spec, SlidingWindowMLASpec)
-                for spec in non_dsv4_specs.values()
+        dcp_sharded_varies = (
+            len(
+                {
+                    spec.dcp_sharded
+                    for spec in non_dsv4_specs.values()
+                    if isinstance(spec, AttentionSpec)
+                }
             )
-            and not self._is_block_outermost_kv_layout()
-        ):
+            > 1
+        )
+        if (
+            (
+                hma_enabled
+                and any(
+                    isinstance(spec, SlidingWindowMLASpec)
+                    for spec in non_dsv4_specs.values()
+                )
+            )
+            or dcp_sharded_varies
+        ) and not self._is_block_outermost_kv_layout():
             max_page_bytes = max(
                 spec.page_size_bytes for spec in non_dsv4_specs.values()
             )
@@ -1131,7 +1120,7 @@ class KVCacheManager:
                 kv_cache_spec, block_size
             )
         if (
-            hma_enabled
+            (hma_enabled or dcp_sharded_varies)
             and has_attention
             and not has_mamba
             and not ds_v4_layers
@@ -1227,7 +1216,8 @@ class KVCacheManager:
         # identical geometries can still share an array across
         # groups because each block ID belongs to only one group at a time.
         config = self.runner.vllm_config
-        groups = get_kv_cache_groups(config, kv_cache_specs.copy())
+        builder = get_kv_cache_config_builder(config)
+        groups = builder.get_kv_cache_groups(config, kv_cache_specs.copy())
         if len(groups) <= 1:
             return kv_cache_specs
         static_forward_context = (
@@ -1243,47 +1233,56 @@ class KVCacheManager:
         ):
             # Under block-outermost layouts, MLA-family specs can pack mixed
             # page sizes side-by-side without padding only when every distinct
-            # native (region_offset, geometry) array across groups fits within
-            # the scheduler's per-block row budget (`bytes_per_block`).
+            # native (region, geometry) array across the builder's placement
+            # fits within the builder's per-block row budget.
+            saved_override = config.cache_config.num_gpu_blocks_override
+            config.cache_config.num_gpu_blocks_override = None
+            try:
+                probe = builder.get_kv_cache_config_from_groups(
+                    config, groups, num_blocks=1
+                )
+            finally:
+                config.cache_config.num_gpu_blocks_override = saved_override
+
+            layer_specs = {
+                name: spec
+                for group in groups
+                for name, spec in group_named_specs(group).items()
+            }
             distinct_region_bytes: dict[
-                tuple[int, tuple[tuple[tuple[int, ...], torch.dtype], ...]], int
+                tuple[
+                    tuple[int, int],
+                    tuple[tuple[tuple[int, ...], torch.dtype], ...],
+                ],
+                int,
             ] = {}
-            max_group_bytes = 0
-            block_alignment = 1
-            for group in groups:
-                named = group_named_specs(group)
-                layers_by_spec: dict[KVCacheSpec, list[str]] = {}
-                for layer_name in group.layer_names:
-                    spec = named[layer_name]
-                    layers_by_spec.setdefault(spec, []).append(layer_name)
-                byte_offset = 0
-                for spec, layer_names in layers_by_spec.items():
-                    block_alignment = math.lcm(
-                        block_alignment, spec.get_block_stride_alignment()
+            device_tensors = [t for t in probe.kv_cache_tensors if not t.host_resident]
+            for tensor in device_tensors:
+                for index, layer_name in enumerate(tensor.layers):
+                    spec = layer_specs[layer_name]
+                    geom, _ = _resolve_layer_native_kv_cache_geometry(
+                        layer_name,
+                        spec,
+                        1,
+                        static_forward_context=static_forward_context,
+                        backend_cls=backend_cls,
+                        vllm_config=config,
+                        owned_block_shapes=owned_block_shapes,
                     )
-                    for index, layer_name in enumerate(layer_names):
-                        geom, _ = _resolve_layer_native_kv_cache_geometry(
-                            layer_name,
-                            spec,
-                            1,
-                            static_forward_context=static_forward_context,
-                            backend_cls=backend_cls,
-                            vllm_config=config,
-                            owned_block_shapes=owned_block_shapes,
-                        )
-                        assert geom is not None
-                        distinct_region_bytes[
-                            (byte_offset + index * spec.page_size_bytes, tuple(geom))
-                        ] = sum(
-                            math.prod(shape) * dtype.itemsize for shape, dtype in geom
-                        )
-                    byte_offset += len(layer_names) * spec.page_size_bytes
-                max_group_bytes = max(max_group_bytes, byte_offset)
-            bytes_per_block = (
-                (max_group_bytes + block_alignment - 1) // block_alignment
-            ) * block_alignment
-            if sum(distinct_region_bytes.values()) <= bytes_per_block:
-                return kv_cache_specs
+                    assert geom is not None
+                    region = (
+                        tensor.offset + index * tensor.layer_stride,
+                        tensor.block_stride,
+                    )
+                    distinct_region_bytes[(region, tuple(geom))] = sum(
+                        math.prod(shape) * dtype.itemsize for shape, dtype in geom
+                    )
+            if device_tensors and probe.num_blocks > 0:
+                bytes_per_block = (
+                    max(t.size for t in device_tensors) // probe.num_blocks
+                )
+                if sum(distinct_region_bytes.values()) <= bytes_per_block:
+                    return kv_cache_specs
         native_pages: dict[tuple[tuple[tuple[int, ...], torch.dtype], ...], int] = {}
         for group in groups:
             leaves = group_leaf_specs(group)
@@ -2770,17 +2769,6 @@ class KVCacheManager:
         # Caches allocated on the device below (shared attention regions, then
         # per-layer attention and mamba caches), flushed after the loop.
         device_caches: list[torch.Tensor] = []
-        # Under block-outermost layouts (e.g. BLNHC), regions at different
-        # sub-block offsets share one backing allocation of size `t.size`, so
-        # per-region checks alone cannot catch aggregate overruns (such as
-        # `I + 2*M > I + M`). Under layer-outermost layouts, each region owns a
-        # disjoint `num_blocks * block_stride` slice already checked per region,
-        # and synthetic configs may set `t.size` per tensor rather than globally.
-        total_budget = (
-            max(t.size for t in kv_cache_config.kv_cache_tensors)
-            if kv_cache_config.kv_cache_tensors and self._is_block_outermost_kv_layout()
-            else None
-        )
 
         def allocate_attention_region(
             region: tuple[int, int],
@@ -2806,14 +2794,6 @@ class KVCacheManager:
                     f"budget: region={region}, allocated={allocated_bytes}, "
                     f"required={required_bytes}, budget={budget}"
                 )
-                if total_budget is not None and not use_block_major:
-                    total_allocated_bytes = sum(cache.nbytes for cache in device_caches)
-                    assert total_allocated_bytes + required_bytes <= total_budget, (
-                        "Native TPU attention arrays exceed the total KV cache "
-                        f"budget: region={region}, "
-                        f"total_allocated={total_allocated_bytes}, "
-                        f"required={required_bytes}, total_budget={total_budget}"
-                    )
             # Allocate on the device: a host tensor staged through `.to()` costs
             # about twice the cache size in host RAM per worker.
             caches = tuple(
@@ -2832,14 +2812,13 @@ class KVCacheManager:
             and not _is_ds_v4
             and not _is_ds_v41
         ):
-            layer_regions = _resolve_attention_regions(
-                kv_cache_config.kv_cache_tensors,
-                forward_context,
-            )
             region_specs: dict[tuple[int, int], list[tuple[str, KVCacheSpec]]] = {}
             for tensor in kv_cache_config.kv_cache_tensors:
-                for name in tensor.layers:
-                    region = layer_regions[name]
+                for index, name in enumerate(tensor.layers):
+                    region = (
+                        tensor.offset + index * tensor.layer_stride,
+                        tensor.block_stride,
+                    )
                     region_specs.setdefault(region, []).append(
                         (name, layer_name_to_spec[name])
                     )
@@ -2886,13 +2865,6 @@ class KVCacheManager:
                     device=self.runner.device,
                 )
             device_caches.extend(shared_attention_caches.values())
-            if total_budget is not None:
-                total_shared_bytes = sum(cache.nbytes for cache in device_caches)
-                assert total_shared_bytes <= total_budget, (
-                    "Shared TPU attention arrays exceed the total KV cache "
-                    f"budget: allocated={total_shared_bytes}, "
-                    f"total_budget={total_budget}"
-                )
 
         for kv_cache_tensor in (
             [] if (_is_ds_v4 or _is_ds_v41) else kv_cache_config.kv_cache_tensors
@@ -3002,6 +2974,23 @@ class KVCacheManager:
                         )[0]
                 else:
                     raise NotImplementedError
+
+        # Under block-outermost layouts (e.g. BLNHC), regions at different
+        # sub-block offsets share one backing allocation of size `t.size`, so
+        # per-region checks alone cannot catch aggregate overruns (such as
+        # `I + 2*M > I + M`). Check the deduplicated `kv_caches` arrays before
+        # flushing device zero-fills so the check stays decoupled from the
+        # allocation tracker.
+        if (
+            share_attention_regions
+            and not use_block_major
+            and not _is_ds_v4
+            and not _is_ds_v41
+            and kv_cache_config.kv_cache_tensors
+            and self._is_block_outermost_kv_layout()
+        ):
+            total_budget = max(t.size for t in kv_cache_config.kv_cache_tensors)
+            _check_total_kv_cache_budget(kv_caches, total_budget)
 
         # torch_tpu defers a device zero-fill until first use. Flush these caches
         # so the precompile below sees them in HBM, as the unified path flushes

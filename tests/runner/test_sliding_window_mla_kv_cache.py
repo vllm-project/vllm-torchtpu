@@ -11,9 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Unit tests for SlidingWindowMLASpec and dual-bank HMA KV region validation."""
+"""Unit tests for SlidingWindowMLASpec and BLNHC native KV cache sizing."""
 
-from dataclasses import dataclass
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -21,7 +20,9 @@ import pytest
 import torch
 from vllm.model_executor.layers.attention import Attention, MLAAttention
 from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
+from vllm.model_executor.models.interfaces import SupportsKVCacheGrouping
 from vllm.v1.attention.backend import AttentionType
+from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
@@ -47,19 +48,10 @@ from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 from vllm_torchtpu.runner.kv_cache_manager import (
     DcpShardedAttentionLayer,
     KVCacheManager,
-    LoopSourceAttentionLayer,
+    _check_total_kv_cache_budget,
     _mla_with_full_attention_only,
-    _resolve_attention_regions,
     check_kv_caches_cover_block_ids,
 )
-
-
-@dataclass
-class _DualBankLayer:
-    """Stand-in explicitly conforming to ``LoopSourceAttentionLayer``."""
-
-    loop_source_layer_name: str | None = None
-    use_sparse: bool = False
 
 
 def _make_vllm_config(
@@ -67,7 +59,15 @@ def _make_vllm_config(
     layout: KVCacheLayout = KVCacheLayout.LBNHC,
     disable_hybrid: bool = False,
     num_blocks: int = 4,
+    grouping_model_cls: type[SupportsKVCacheGrouping] | None = None,
 ):
+    registry = (
+        SimpleNamespace(
+            resolve_model_cls=lambda _archs, _cfg: (grouping_model_cls, "TestModel")
+        )
+        if grouping_model_cls is not None
+        else None
+    )
     return SimpleNamespace(
         additional_config={},
         attention_config=SimpleNamespace(hisparse_config=None),
@@ -83,7 +83,12 @@ def _make_vllm_config(
             kv_sharing_fast_prefill=False,
             prefix_cache_retention_interval=None,
         ),
-        model_config=SimpleNamespace(max_model_len=1048576),
+        model_config=SimpleNamespace(
+            max_model_len=1048576,
+            supports_kv_cache_grouping=grouping_model_cls is not None,
+            architectures=["TestModel"] if grouping_model_cls is not None else [],
+            registry=registry,
+        ),
         parallel_config=SimpleNamespace(
             tensor_parallel_size=1,
             decode_context_parallel_size=1,
@@ -350,6 +355,135 @@ def test_pad_native_attention_regions_skips_block_outermost() -> None:
     assert {s.page_size_bytes for s in padded_mixed.values()} == {
         mla_page + drafter_page
     }
+    # The num_blocks=1 builder probe must preserve num_gpu_blocks_override.
+    assert cfg.cache_config.num_gpu_blocks_override == 4
+
+
+def test_pad_native_attention_regions_uses_builder_grouping_for_blnhc() -> None:
+    """_pad_native_attention_regions routes through get_kv_cache_config_builder
+    so SupportsKVCacheGrouping group order/splits determine BLNHC offsets."""
+    idx_spec = VllmTPUDeepseekV32IndexerBackend.customize_spec(
+        MLAAttentionSpec(
+            block_size=1024, num_kv_heads=1, head_size=129, dtype=torch.uint8
+        )
+    )
+    mla_native = PallasMLAttentionBackend.get_kv_cache_page_size_bytes(
+        1024, 1, 576, torch.float8_e4m3fn
+    )
+    idx_native = VllmTPUDeepseekV32IndexerBackend.get_kv_cache_page_size_bytes(
+        1024, 1, 129, torch.uint8
+    )
+    mla_kw = dict(
+        block_size=1024,
+        num_kv_heads=1,
+        head_size=576,
+        dtype=torch.float8_e4m3fn,
+        cache_dtype_str="fp8",
+        page_size_padded=mla_native,
+    )
+    ctx = {
+        "index.0": MagicMock(spec=DeepseekV32IndexerCache),
+        "mla.0": SimpleNamespace(use_sparse=False),
+        "swa.0": SimpleNamespace(use_sparse=False),
+    }
+
+    class _MlaFirstGroupingModel(SupportsKVCacheGrouping):
+        """Orders MLA before indexer in group 0 so SWA overlays MLA at 0."""
+
+        @classmethod
+        def get_kv_cache_groups(cls, vllm_config, kv_cache_spec):
+            del vllm_config
+            return [
+                KVCacheGroupSpec(
+                    layer_names=["mla.0", "index.0"],
+                    kv_cache_spec=UniformTypeKVCacheSpecs(
+                        block_size=1024,
+                        kv_cache_specs={
+                            "mla.0": kv_cache_spec["mla.0"],
+                            "index.0": kv_cache_spec["index.0"],
+                        },
+                    ),
+                ),
+                KVCacheGroupSpec(
+                    layer_names=["swa.0"], kv_cache_spec=kv_cache_spec["swa.0"]
+                ),
+            ]
+
+    class _IndexerFirstGroupingModel(SupportsKVCacheGrouping):
+        """Orders indexer before MLA in group 0 so SWA at 0 misses MLA."""
+
+        @classmethod
+        def get_kv_cache_groups(cls, vllm_config, kv_cache_spec):
+            del vllm_config
+            return [
+                KVCacheGroupSpec(
+                    layer_names=["index.0", "mla.0"],
+                    kv_cache_spec=UniformTypeKVCacheSpecs(
+                        block_size=1024,
+                        kv_cache_specs={
+                            "index.0": kv_cache_spec["index.0"],
+                            "mla.0": kv_cache_spec["mla.0"],
+                        },
+                    ),
+                ),
+                KVCacheGroupSpec(
+                    layer_names=["swa.0"], kv_cache_spec=kv_cache_spec["swa.0"]
+                ),
+            ]
+
+    # Case 1: Indexer registered first in kv_cache_spec, but model grouping
+    # places MLA first -> SWA overlays MLA at offset 0 and keeps native pages
+    # instead of over-padding to mla_native + idx_native.
+    idx_first_specs = {
+        "index.0": idx_spec,
+        "mla.0": MLAAttentionSpec(**mla_kw),
+        "swa.0": SlidingWindowMLASpec(**mla_kw, sliding_window=128),
+    }
+    cfg_mla_first = _make_vllm_config(
+        layout=KVCacheLayout.BLNHC,
+        num_blocks=8,
+        grouping_model_cls=_MlaFirstGroupingModel,
+    )
+    cfg_mla_first.compilation_config = SimpleNamespace(static_forward_context=ctx)
+    mgr_mla_first = KVCacheManager(
+        SimpleNamespace(
+            vllm_config=cfg_mla_first, cache_config=cfg_mla_first.cache_config
+        )
+    )
+    out_mla_first = mgr_mla_first._pad_native_attention_regions(
+        idx_first_specs, PallasMLAttentionBackend
+    )
+    assert out_mla_first == idx_first_specs
+    assert out_mla_first["mla.0"].page_size_bytes == mla_native
+    assert out_mla_first["index.0"].page_size_bytes == idx_native
+    assert cfg_mla_first.cache_config.num_gpu_blocks_override == 8
+
+    # Case 2: MLA registered first in kv_cache_spec, but model grouping places
+    # indexer first -> SWA at offset 0 misses MLA (I + 2*M > I + M), so padding
+    # must run rather than skipping and tripping initialize_kv_cache's budget.
+    mla_first_specs = {
+        "mla.0": MLAAttentionSpec(**mla_kw),
+        "index.0": idx_spec,
+        "swa.0": SlidingWindowMLASpec(**mla_kw, sliding_window=128),
+    }
+    cfg_idx_first = _make_vllm_config(
+        layout=KVCacheLayout.BLNHC,
+        num_blocks=8,
+        grouping_model_cls=_IndexerFirstGroupingModel,
+    )
+    cfg_idx_first.compilation_config = SimpleNamespace(static_forward_context=ctx)
+    mgr_idx_first = KVCacheManager(
+        SimpleNamespace(
+            vllm_config=cfg_idx_first, cache_config=cfg_idx_first.cache_config
+        )
+    )
+    out_idx_first = mgr_idx_first._pad_native_attention_regions(
+        mla_first_specs, PallasMLAttentionBackend
+    )
+    assert {s.page_size_bytes for s in out_idx_first.values()} == {
+        mla_native + idx_native
+    }
+    assert cfg_idx_first.cache_config.num_gpu_blocks_override == 8
 
 
 @pytest.mark.parametrize("layout", ["LBNHC", "BLNHC"])
@@ -420,19 +554,27 @@ def test_get_kv_cache_spec_emits_sliding_window_mla_spec(
     )
     assert idx_native < mla_native
 
-    if layout == "BLNHC" or disable_hma:
+    if layout == "BLNHC":
         assert specs["layers.0.mla"].page_size_bytes == mla_native
         assert specs["layers.1.mla"].page_size_bytes == mla_native
         assert specs["layers.0.indexer"].page_size_bytes == idx_native
     else:
+        # dcp_sharded differs between layers.0.mla/indexer (True) and
+        # layers.1.mla (False), so vLLM splits groups even with HMA off.
         expected_lbnhc = mla_native + idx_native
         for name in ("layers.0.mla", "layers.1.mla", "layers.0.indexer"):
             assert specs[name].page_size_bytes == expected_lbnhc
 
+    groups = get_kv_cache_groups(runner.vllm_config, specs.copy())
+    # BLNHC packs full MLA + indexer into one UniformTypeKVCacheSpecs group
+    # plus the dcp_sharded=False group (2 groups). Under LBNHC, uniform-page
+    # grouping splits distinct (head_size, dtype) MLA specs into 3 groups.
+    assert len(groups) == (2 if layout == "BLNHC" else 3)
+
 
 def test_get_kv_cache_spec_hma_off_preserves_native_indexer_page_size() -> None:
-    """With HMA off under LBNHC, indexer pages stay native instead of padding
-    to MLA's 1024-token page size."""
+    """With HMA off and uniform dcp_sharded under LBNHC, indexer pages stay
+    native instead of padding to MLA's 1024-token page size."""
     from tests.runner.test_kv_cache_manager import _build_mock_cpu_runner
 
     runner = _build_mock_cpu_runner(
@@ -476,6 +618,99 @@ def test_get_kv_cache_spec_hma_off_preserves_native_indexer_page_size() -> None:
     assert specs["layers.1.mla"].page_size_bytes == mla_native
     assert specs["layers.0.indexer"].page_size_bytes == idx_native
 
+    groups = get_kv_cache_groups(runner.vllm_config, specs.copy())
+    assert len(groups) == 1
+
+
+@pytest.mark.parametrize("layout", ["LBNHC", "BLNHC"])
+@pytest.mark.parametrize("disable_hma", [False, True])
+def test_get_kv_cache_spec_mixed_dcp_sharded_without_sliding_window(
+    layout: str, disable_hma: bool
+) -> None:
+    """Mixing dcp_sharded=True MLA/indexer layers with a dcp_sharded=False full
+    MLA layer (no sliding window, HMA on or off) must pad under LBNHC (or
+    colliding BLNHC order) so get_kv_cache_groups and initialize_kv_cache
+    succeed."""
+    from tests.runner.test_kv_cache_manager import _build_mock_cpu_runner
+
+    sharded_mla = MagicMock(spec=MLAAttention)
+    sharded_mla.head_size = 576
+    sharded_mla.use_sparse = False
+    sharded_mla.sliding_window = None
+    sharded_mla.dcp_sharded = True
+
+    unsharded_mla = MagicMock(spec=MLAAttention)
+    unsharded_mla.head_size = 576
+    unsharded_mla.use_sparse = False
+    unsharded_mla.sliding_window = None
+    unsharded_mla.dcp_sharded = False
+
+    indexer = MagicMock(spec=DeepseekV32IndexerCache)
+    indexer.get_kv_cache_spec.return_value = MLAAttentionSpec(
+        block_size=1024, num_kv_heads=1, head_size=129, dtype=torch.uint8
+    )
+
+    mla_native = PallasMLAttentionBackend.get_kv_cache_page_size_bytes(
+        1024, 1, 576, torch.float8_e4m3fn
+    )
+    idx_native = VllmTPUDeepseekV32IndexerBackend.get_kv_cache_page_size_bytes(
+        1024, 1, 129, torch.uint8
+    )
+    assert idx_native < mla_native
+
+    # MLA registered before indexer: BLNHC overlays unsharded MLA onto sharded
+    # MLA at offset 0 (keeps native pages); LBNHC must pad to M + I.
+    runner = _build_mock_cpu_runner(
+        block_size=1024, kv_cache_dtype=torch.float8_e4m3fn, kv_cache_layout=layout
+    )
+    runner.scheduler_config.disable_hybrid_kv_cache_manager = disable_hma
+    runner.vllm_config.compilation_config.static_forward_context = {
+        "layers.0.mla": sharded_mla,
+        "layers.0.indexer": indexer,
+        "layers.1.mla": unsharded_mla,
+    }
+    with patch.object(
+        TpuPlatform, "_find_non_ssm_backend", return_value=PallasAttentionBackend
+    ):
+        specs = runner.get_kv_cache_spec()
+
+    groups = get_kv_cache_groups(runner.vllm_config, specs.copy())
+    assert len(groups) == (2 if layout == "BLNHC" else 3)
+    if layout == "BLNHC":
+        assert specs["layers.0.mla"].page_size_bytes == mla_native
+        assert specs["layers.1.mla"].page_size_bytes == mla_native
+        assert specs["layers.0.indexer"].page_size_bytes == idx_native
+    else:
+        assert {s.page_size_bytes for s in specs.values()} == {mla_native + idx_native}
+
+    # Indexer registered before MLA under BLNHC: _pad_native_attention_regions
+    # must still run (even with HMA off / no windows) to catch I + 2*M > I + M.
+    if layout == "BLNHC":
+        runner_idx_first = _build_mock_cpu_runner(
+            block_size=1024, kv_cache_dtype=torch.float8_e4m3fn, kv_cache_layout=layout
+        )
+        runner_idx_first.scheduler_config.disable_hybrid_kv_cache_manager = disable_hma
+        runner_idx_first.vllm_config.compilation_config.static_forward_context = {
+            "layers.0.indexer": indexer,
+            "layers.0.mla": sharded_mla,
+            "layers.1.mla": unsharded_mla,
+        }
+        with patch.object(
+            TpuPlatform, "_find_non_ssm_backend", return_value=PallasAttentionBackend
+        ):
+            idx_first_specs = runner_idx_first.get_kv_cache_spec()
+        assert {s.page_size_bytes for s in idx_first_specs.values()} == {
+            mla_native + idx_native
+        }
+        assert (
+            len(
+                get_kv_cache_groups(
+                    runner_idx_first.vllm_config, idx_first_specs.copy()
+                )
+            )
+            == 3
+        )
+
 
 def test_check_kv_caches_cover_block_ids_validates_sliding_window_mla() -> None:
     """SlidingWindowMLASpec caches keep num_blocks in dim 0 and stay validated."""
@@ -518,214 +753,10 @@ def test_check_kv_caches_cover_block_ids_validates_sliding_window_mla() -> None:
         )
 
 
-@pytest.mark.parametrize(
-    ("prelude", "loop", "coda"),
-    [
-        (4, 4, 2),
-        (26, 28, 24),
-    ],
-)
-def test_resolve_attention_regions_accepts_non_colliding_blnhc_topology(
-    prelude: int, loop: int, coda: int
-) -> None:
-    """Default BLNHC dual-bank topology (prelude > 0, 2 cycles) places SWA
-    layer k at offset k*M while its loop source sits at (prelude + k)*M, so
-    validation passes and returns the default (offset, block_stride) map."""
-    mla_page = 16 * 576
-    idx_page = 16 * 129
-    full_names = [f"full.{i}" for i in range(prelude + loop + coda)]
-    idx_names = ["idx.0", "idx.1"]
-    swa_names = [f"swa.{i}" for i in range(loop)]
-    block_stride = len(full_names) * mla_page + len(idx_names) * idx_page
-    total_size = 2 * block_stride
-    tensors = [
-        KVCacheTensor(total_size, full_names, mla_page, block_stride, 0),
-        KVCacheTensor(
-            total_size, idx_names, idx_page, block_stride, len(full_names) * mla_page
-        ),
-        KVCacheTensor(total_size, swa_names, mla_page, block_stride, 0),
-    ]
-    ctx: dict[str, object] = (
-        {n: SimpleNamespace(use_sparse=True) for n in full_names}
-        | {n: MagicMock(spec=DeepseekV32IndexerCache) for n in idx_names}
-        | {
-            f"swa.{i}": _DualBankLayer(
-                use_sparse=True, loop_source_layer_name=f"full.{prelude + i}"
-            )
-            for i in range(loop)
-        }
-    )
-    assert not isinstance(ctx["full.0"], LoopSourceAttentionLayer)
-    assert isinstance(ctx["swa.0"], LoopSourceAttentionLayer)
-
-    resolved = _resolve_attention_regions(tensors, ctx)
-    idx_base = len(full_names) * mla_page
-    for i, name in enumerate(full_names):
-        assert resolved[name] == (i * mla_page, block_stride)
-    for i, name in enumerate(idx_names):
-        assert resolved[name] == (idx_base + i * idx_page, block_stride)
-    for i, name in enumerate(swa_names):
-        assert resolved[name] == (i * mla_page, block_stride)
-        assert resolved[name] != resolved[f"full.{prelude + i}"]
-
-    # Layers with loop_source_layer_name=None or an absent source pass cleanly.
-    ctx_none = {
-        "full.0": _DualBankLayer(loop_source_layer_name=None),
-        "swa.0": _DualBankLayer(loop_source_layer_name="missing.layer"),
-    }
-    single = [
-        KVCacheTensor(total_size, ["full.0"], mla_page, block_stride, 0),
-        KVCacheTensor(total_size, ["swa.0"], mla_page, block_stride, 0),
-    ]
-    assert _resolve_attention_regions(single, ctx_none) == {
-        "full.0": (0, block_stride),
-        "swa.0": (0, block_stride),
-    }
-
-
-def test_resolve_attention_regions_rejects_loop_source_alias() -> None:
-    """Any LoopSourceAttentionLayer landing on its source's physical region
-    (including via non-zero tensor.offset) raises ValueError fail-fast with
-    layer, source, and region details, without false positives when offsets
-    differ."""
-    mla_page = 16 * 576
-    idx_page = 16 * 129
-
-    # Case 1: BLNHC with prelude=0 (swa.k at k*M aliases full.k at k*M).
-    full_names = [f"full.{i}" for i in range(4)]
-    swa_names = [f"swa.{i}" for i in range(4)]
-    block_stride = len(full_names) * mla_page + idx_page
-    tensors_no_prelude = [
-        KVCacheTensor(2 * block_stride, full_names, mla_page, block_stride, 0),
-        KVCacheTensor(
-            2 * block_stride, ["idx.0"], idx_page, block_stride, 4 * mla_page
-        ),
-        KVCacheTensor(2 * block_stride, swa_names, mla_page, block_stride, 0),
-    ]
-    ctx_no_prelude: dict[str, object] = (
-        {n: _DualBankLayer(use_sparse=True) for n in full_names}
-        | {"idx.0": MagicMock(spec=DeepseekV32IndexerCache)}
-        | {
-            f"swa.{i}": _DualBankLayer(
-                use_sparse=True, loop_source_layer_name=f"full.{i}"
-            )
-            for i in range(4)
-        }
-    )
-    with pytest.raises(
-        ValueError,
-        match=rf"swa\.0.*full\.0.*offset=0, block_stride={block_stride}",
-    ):
-        _resolve_attention_regions(tensors_no_prelude, ctx_no_prelude)
-
-    # Case 2: BLNHC with prelude=4, loop=4, cycles=3 (c1 overlays prelude 0..3*M
-    # safely, while c2 lands at 4..7*M and aliases cycle-0 sources full.4..7).
-    full_c3 = [f"full.{i}" for i in range(10)]
-    swa_c3 = [f"c1.{i}" for i in range(4)] + [f"c2.{i}" for i in range(4)]
-    stride_c3 = len(full_c3) * mla_page
-    tensors_c3 = [
-        KVCacheTensor(2 * stride_c3, full_c3, mla_page, stride_c3, 0),
-        KVCacheTensor(2 * stride_c3, swa_c3, mla_page, stride_c3, 0),
-    ]
-    ctx_c3: dict[str, object] = (
-        {n: SimpleNamespace(use_sparse=True) for n in full_c3}
-        | {
-            f"c1.{i}": _DualBankLayer(
-                use_sparse=True, loop_source_layer_name=f"full.{4 + i}"
-            )
-            for i in range(4)
-        }
-        | {
-            f"c2.{i}": _DualBankLayer(
-                use_sparse=True, loop_source_layer_name=f"full.{4 + i}"
-            )
-            for i in range(4)
-        }
-    )
-    with pytest.raises(
-        ValueError,
-        match=rf"c2\.0.*full\.4.*offset={4 * mla_page}, block_stride={stride_c3}",
-    ):
-        _resolve_attention_regions(tensors_c3, ctx_c3)
-
-    # Case 3: LBNHC same-offset overlay (full.0 and swa.0 both at offset 0).
-    stride_lbnhc = 2 * mla_page
-    tensors_lbnhc = [
-        KVCacheTensor(stride_lbnhc, ["full.0"], stride_lbnhc, mla_page, 0),
-        KVCacheTensor(stride_lbnhc, ["swa.0"], stride_lbnhc, mla_page, 0),
-    ]
-    ctx_lbnhc = {
-        "full.0": SimpleNamespace(use_sparse=True),
-        "swa.0": _DualBankLayer(use_sparse=True, loop_source_layer_name="full.0"),
-    }
-    with pytest.raises(
-        ValueError,
-        match=rf"swa\.0.*full\.0.*offset=0, block_stride={mla_page}",
-    ):
-        _resolve_attention_regions(tensors_lbnhc, ctx_lbnhc)
-
-    # Case 4: Non-zero tensor.offset with distinct byte offsets (no false
-    # positive): full.0 follows idx.0 at offset=idx_page while swa.0 starts at
-    # offset=0. Both are index 0 in their tensors, so dropping tensor.offset
-    # would falsely flag an alias.
-    stride_non_alias = idx_page + mla_page
-    tensors_non_alias = [
-        KVCacheTensor(2 * stride_non_alias, ["idx.0"], idx_page, stride_non_alias, 0),
-        KVCacheTensor(
-            2 * stride_non_alias, ["full.0"], mla_page, stride_non_alias, idx_page
-        ),
-        KVCacheTensor(2 * stride_non_alias, ["swa.0"], mla_page, stride_non_alias, 0),
-    ]
-    ctx_non_alias: dict[str, object] = {
-        "idx.0": MagicMock(spec=DeepseekV32IndexerCache),
-        "full.0": SimpleNamespace(use_sparse=True),
-        "swa.0": _DualBankLayer(use_sparse=True, loop_source_layer_name="full.0"),
-    }
-    assert _resolve_attention_regions(tensors_non_alias, ctx_non_alias) == {
-        "idx.0": (0, stride_non_alias),
-        "full.0": (idx_page, stride_non_alias),
-        "swa.0": (0, stride_non_alias),
-    }
-
-    # Case 5: Non-zero tensor.offset cross-tensor alias: swa.0 sits at index 0
-    # of a tensor starting at offset=mla_page, colliding with full.1 at index 1
-    # of a tensor starting at offset=0.
-    stride_offset_alias = 2 * mla_page
-    tensors_offset_alias = [
-        KVCacheTensor(
-            2 * stride_offset_alias,
-            ["full.0", "full.1"],
-            mla_page,
-            stride_offset_alias,
-            0,
-        ),
-        KVCacheTensor(
-            2 * stride_offset_alias,
-            ["swa.0"],
-            mla_page,
-            stride_offset_alias,
-            mla_page,
-        ),
-    ]
-    ctx_offset_alias: dict[str, object] = {
-        "full.0": SimpleNamespace(use_sparse=True),
-        "full.1": SimpleNamespace(use_sparse=True),
-        "swa.0": _DualBankLayer(use_sparse=True, loop_source_layer_name="full.1"),
-    }
-    with pytest.raises(
-        ValueError,
-        match=(
-            rf"swa\.0.*full\.1.*"
-            rf"offset={mla_page}, block_stride={stride_offset_alias}"
-        ),
-    ):
-        _resolve_attention_regions(tensors_offset_alias, ctx_offset_alias)
-
-
-def test_initialize_kv_cache_validates_blnhc_dual_bank_regions() -> None:
-    """Real KVCacheManager.initialize_kv_cache under BLNHC binds distinct
-    sparse MLA tensors for non-colliding prelude topologies and fails fast with
-    ValueError when a dual-bank layer aliases its loop source."""
+def test_initialize_kv_cache_binds_blnhc_sliding_window_mla_regions() -> None:
+    """Real KVCacheManager.initialize_kv_cache under BLNHC binds sparse MLA
+    and SWA tensors, sharing identical-geometry buffers across groups within
+    the total KV cache budget."""
     from tests.runner.test_kv_cache_manager import _build_mock_cpu_runner
 
     num_blocks = 2
@@ -761,78 +792,70 @@ def test_initialize_kv_cache_validates_blnhc_dual_bank_regions() -> None:
         state_content_bytes=mla_page // 16,
     )
 
-    def _run_init(prelude: int, loop: int, coda: int):
-        runner = _build_mock_cpu_runner(
-            block_size=16, kv_cache_dtype=torch.float8_e4m3fn, kv_cache_layout="BLNHC"
-        )
-        runner.scheduler_config.disable_hybrid_kv_cache_manager = False
-        runner.vllm_config.cache_config.num_gpu_blocks_override = num_blocks
-        full_names = [f"full.{i}" for i in range(prelude + loop + coda)]
-        idx_names = ["idx.0", "idx.1"]
-        swa_names = [f"swa.{i}" for i in range(loop)]
-        ctx: dict[str, object] = (
-            {n: _DualBankLayer(use_sparse=True) for n in full_names}
-            | {n: MagicMock(spec=DeepseekV32IndexerCache) for n in idx_names}
-            | {
-                f"swa.{i}": _DualBankLayer(
-                    use_sparse=True, loop_source_layer_name=f"full.{prelude + i}"
-                )
-                for i in range(loop)
-            }
-        )
-        block_stride = len(full_names) * mla_page + len(idx_names) * idx_page
-        total_size = num_blocks * block_stride
-        kv_config = KVCacheConfig(
-            num_blocks=num_blocks,
-            kv_cache_tensors=[
-                KVCacheTensor(total_size, full_names, mla_page, block_stride, 0),
-                KVCacheTensor(
-                    total_size,
-                    idx_names,
-                    idx_page,
-                    block_stride,
-                    len(full_names) * mla_page,
-                ),
-                KVCacheTensor(total_size, swa_names, mla_page, block_stride, 0),
-            ],
-            kv_cache_groups=[
-                KVCacheGroupSpec(
-                    layer_names=full_names + idx_names,
-                    kv_cache_spec=UniformTypeKVCacheSpecs(
-                        block_size=16,
-                        kv_cache_specs={n: full_spec for n in full_names}
-                        | {n: idx_spec for n in idx_names},
-                    ),
-                ),
-                KVCacheGroupSpec(layer_names=swa_names, kv_cache_spec=swa_spec),
-            ],
-        )
-        runner.vllm_config.compilation_config.static_forward_context = ctx
-        runner.block_table_cpu = torch.zeros((1, num_blocks), dtype=torch.int32)
-        runner.input_batch = SimpleNamespace(
-            block_table=[
-                MagicMock(**{"get_cpu_tensor.return_value": runner.block_table_cpu})
-                for _ in kv_config.kv_cache_groups
-            ]
-        )
-        with (
-            patch("vllm_torchtpu.utils.tpu_bind_kv_cache") as mock_bind,
-            patch(
-                "vllm_torchtpu.runner.kv_cache_manager.has_kv_transfer_group",
-                return_value=False,
+    runner = _build_mock_cpu_runner(
+        block_size=16, kv_cache_dtype=torch.float8_e4m3fn, kv_cache_layout="BLNHC"
+    )
+    runner.scheduler_config.disable_hybrid_kv_cache_manager = False
+    runner.vllm_config.cache_config.num_gpu_blocks_override = num_blocks
+    prelude, loop, coda = 4, 4, 2
+    full_names = [f"full.{i}" for i in range(prelude + loop + coda)]
+    idx_names = ["idx.0", "idx.1"]
+    swa_names = [f"swa.{i}" for i in range(loop)]
+    ctx: dict[str, object] = (
+        {n: SimpleNamespace(use_sparse=True) for n in full_names}
+        | {n: MagicMock(spec=DeepseekV32IndexerCache) for n in idx_names}
+        | {n: SimpleNamespace(use_sparse=True) for n in swa_names}
+    )
+    block_stride = len(full_names) * mla_page + len(idx_names) * idx_page
+    total_size = num_blocks * block_stride
+    kv_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[
+            KVCacheTensor(total_size, full_names, mla_page, block_stride, 0),
+            KVCacheTensor(
+                total_size,
+                idx_names,
+                idx_page,
+                block_stride,
+                len(full_names) * mla_page,
             ),
-            patch("vllm_torchtpu.runner.kv_cache_manager.mla_dispatch.admit_layer"),
-            patch("vllm_torchtpu.runner.kv_cache_manager.synchronize_tensors"),
-        ):
-            runner.initialize_kv_cache(kv_config)
-        return mock_bind.call_args.args[0], full_names, swa_names, kv_config
+            KVCacheTensor(total_size, swa_names, mla_page, block_stride, 0),
+        ],
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                layer_names=full_names + idx_names,
+                kv_cache_spec=UniformTypeKVCacheSpecs(
+                    block_size=16,
+                    kv_cache_specs={n: full_spec for n in full_names}
+                    | {n: idx_spec for n in idx_names},
+                ),
+            ),
+            KVCacheGroupSpec(layer_names=swa_names, kv_cache_spec=swa_spec),
+        ],
+    )
+    runner.vllm_config.compilation_config.static_forward_context = ctx
+    runner.block_table_cpu = torch.zeros((1, num_blocks), dtype=torch.int32)
+    runner.input_batch = SimpleNamespace(
+        block_table=[
+            MagicMock(**{"get_cpu_tensor.return_value": runner.block_table_cpu})
+            for _ in kv_config.kv_cache_groups
+        ]
+    )
+    with (
+        patch("vllm_torchtpu.utils.tpu_bind_kv_cache") as mock_bind,
+        patch(
+            "vllm_torchtpu.runner.kv_cache_manager.has_kv_transfer_group",
+            return_value=False,
+        ),
+        patch("vllm_torchtpu.runner.kv_cache_manager.mla_dispatch.admit_layer"),
+        patch("vllm_torchtpu.runner.kv_cache_manager.synchronize_tensors"),
+    ):
+        runner.initialize_kv_cache(kv_config)
 
-    # Non-colliding GLM-Loop-style topology (prelude=4, loop=4, coda=2) passes:
-    # SWA layers reuse prelude buffers while remaining distinct from cycle-0 sources.
-    bound, full_names, swa_names, kv_config = _run_init(prelude=4, loop=4, coda=2)
-    for i in range(4):
+    bound = mock_bind.call_args.args[0]
+    for i in range(loop):
         assert bound[f"swa.{i}"][0] is bound[f"full.{i}"][0]
-        assert bound[f"swa.{i}"][0] is not bound[f"full.{4 + i}"][0]
+        assert bound[f"swa.{i}"][0] is not bound[f"full.{prelude + i}"][0]
     for group in kv_config.kv_cache_groups:
         bound_ids = {
             id(bound[n][0]) if isinstance(bound[n], tuple) else id(bound[n])
@@ -840,10 +863,6 @@ def test_initialize_kv_cache_validates_blnhc_dual_bank_regions() -> None:
         }
         assert len(bound_ids) == len(group.layer_names)
     assert len({id(bound[n][0]) for n in full_names + swa_names}) == len(full_names)
-
-    # Colliding topology (prelude=0, loop=4, coda=2) fails fast with ValueError.
-    with pytest.raises(ValueError, match=r"swa\.0.*full\.0"):
-        _run_init(prelude=0, loop=4, coda=2)
 
 
 def test_initialize_kv_cache_enforces_total_budget_under_blnhc() -> None:
@@ -923,10 +942,26 @@ def test_initialize_kv_cache_enforces_total_budget_under_blnhc() -> None:
             "vllm_torchtpu.runner.kv_cache_manager.has_kv_transfer_group",
             return_value=False,
         ),
-        patch("vllm_torchtpu.runner.kv_cache_manager.synchronize_tensors"),
+        patch("vllm_torchtpu.runner.kv_cache_manager.synchronize_tensors") as mock_sync,
         pytest.raises(AssertionError, match="exceed the total KV cache budget"),
     ):
         runner.initialize_kv_cache(kv_config)
+    mock_sync.assert_not_called()
+
+    # _check_total_kv_cache_budget deduplicates aliased arrays and tuples.
+    shared_nope = torch.zeros((2, 16), dtype=torch.uint8)
+    shared_rope = torch.zeros((2, 8), dtype=torch.uint8)
+    idx_buf = torch.zeros((2, 4), dtype=torch.uint8)
+    exact_bytes = shared_nope.nbytes + shared_rope.nbytes + idx_buf.nbytes
+    dedup_caches = {
+        "full.0": (shared_nope, shared_rope),
+        "swa.0": (shared_nope, shared_rope),
+        "idx.0": idx_buf,
+        "idx.alias": idx_buf,
+    }
+    _check_total_kv_cache_budget(dedup_caches, exact_bytes)
+    with pytest.raises(AssertionError, match="exceed the total KV cache budget"):
+        _check_total_kv_cache_budget(dedup_caches, exact_bytes - 1)
 
 
 def test_can_share_attention_cache_rejects_sliding_window_mla_and_pads_regions() -> (
@@ -980,8 +1015,9 @@ def test_can_share_attention_cache_rejects_sliding_window_mla_and_pads_regions()
 
 
 def test_mla_with_sliding_window_and_plain_drafter_pads_uniformly() -> None:
-    """An MLAAttention layer with sliding_window disqualifies
-    _mla_with_full_attention_only so a smaller plain drafter is padded uniformly."""
+    """An MLAAttention layer with sliding_window or dcp_sharded=False
+    disqualifies _mla_with_full_attention_only so a smaller plain drafter is
+    padded uniformly."""
     from tests.runner.test_kv_cache_manager import _build_mock_cpu_runner
 
     full_mla = MagicMock(spec=MLAAttention)
@@ -996,6 +1032,12 @@ def test_mla_with_sliding_window_and_plain_drafter_pads_uniformly() -> None:
     swa_mla.sliding_window = 128
     swa_mla.dcp_sharded = False
 
+    non_sharded_full_mla = MagicMock(spec=MLAAttention)
+    non_sharded_full_mla.head_size = 576
+    non_sharded_full_mla.use_sparse = False
+    non_sharded_full_mla.sliding_window = None
+    non_sharded_full_mla.dcp_sharded = False
+
     drafter = MagicMock(spec=Attention)
     drafter.attn_type = AttentionType.DECODER
     drafter.num_kv_heads = 2
@@ -1009,7 +1051,14 @@ def test_mla_with_sliding_window_and_plain_drafter_pads_uniformly() -> None:
     assert not _mla_with_full_attention_only(
         {"mla": full_mla, "swa": swa_mla, "draft": drafter}
     )
+    assert not _mla_with_full_attention_only(
+        {"mla": non_sharded_full_mla, "draft": drafter}
+    )
+    assert not _mla_with_full_attention_only(
+        {"mla": full_mla, "unsharded": non_sharded_full_mla, "draft": drafter}
+    )
 
+    # Case 1: sliding-window MLA alongside plain drafter.
     runner = _build_mock_cpu_runner(
         block_size=16, kv_cache_dtype=torch.bfloat16, kv_cache_layout="LBNHC"
     )
@@ -1031,6 +1080,38 @@ def test_mla_with_sliding_window_and_plain_drafter_pads_uniformly() -> None:
     assert len({s.page_size_bytes for s in specs.values()}) == 1
     assert isinstance(specs["target.swa"], SlidingWindowMLASpec)
     assert isinstance(specs["draft.attn"], FullAttentionSpec)
+    assert len(get_kv_cache_groups(runner.vllm_config, specs.copy())) >= 2
+    assert specs["draft.attn"].block_size == 16
+
+    # Case 2: full-attention MLA with dcp_sharded=False alongside plain drafter
+    # (dcp_sharded=True) must also pad uniformly rather than letting
+    # unify_kv_cache_spec_page_size rescale drafter.block_size.
+    runner_dcp = _build_mock_cpu_runner(
+        block_size=16, kv_cache_dtype=torch.bfloat16, kv_cache_layout="LBNHC"
+    )
+    runner_dcp.scheduler_config.disable_hybrid_kv_cache_manager = False
+    dcp_layers = {"target.mla": non_sharded_full_mla, "draft.attn": drafter}
+    runner_dcp.vllm_config.compilation_config.static_forward_context = dcp_layers
+    with (
+        patch.object(
+            TpuPlatform, "_find_non_ssm_backend", return_value=PallasAttentionBackend
+        ),
+        patch(
+            "vllm_torchtpu.runner.kv_cache_manager.get_layers_from_vllm_config",
+            return_value=dcp_layers,
+        ),
+    ):
+        dcp_specs = runner_dcp.get_kv_cache_spec()
+
+    assert runner_dcp._hybrid_uniform_page_size_bytes is not None
+    assert len({s.page_size_bytes for s in dcp_specs.values()}) == 1
+    assert dcp_specs["target.mla"].dcp_sharded is False
+    assert dcp_specs["draft.attn"].dcp_sharded is True
+    dcp_groups = get_kv_cache_groups(runner_dcp.vllm_config, dcp_specs.copy())
+    assert len(dcp_groups) == 2
+    for group in dcp_groups:
+        if "draft.attn" in group.layer_names:
+            assert group.kv_cache_spec.block_size == 16
 
 
 def test_dcp_sharded_protocol_contract() -> None:

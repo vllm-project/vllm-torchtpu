@@ -248,6 +248,7 @@ def test_get_kv_cache_spec_sparse_mla(monkeypatch, layout):
     runner.scheduler_config = runner.vllm_config.scheduler_config = SimpleNamespace(
         disable_hybrid_kv_cache_manager=False
     )
+    runner.vllm_config.model_config.supports_kv_cache_grouping = False
     runner.vllm_config.attention_config = None  # no HiSparse
     runner.use_spmd = False
     runner._hybrid_uniform_page_size_bytes = None
@@ -3933,8 +3934,10 @@ def _pad_owned_regions(groups, owned_block_shapes):
             return_value=False,
         ),
         patch(
-            "vllm_torchtpu.runner.kv_cache_manager.get_kv_cache_groups",
-            return_value=kv_groups,
+            "vllm_torchtpu.runner.kv_cache_manager.get_kv_cache_config_builder",
+            return_value=SimpleNamespace(
+                get_kv_cache_groups=lambda _cfg, _specs: kv_groups
+            ),
         ),
     ):
         return manager._pad_native_attention_regions(
@@ -4056,8 +4059,10 @@ def test_pad_native_attention_regions_budgets_every_leaf_in_mixed_group():
             return_value=False,
         ),
         patch(
-            "vllm_torchtpu.runner.kv_cache_manager.get_kv_cache_groups",
-            return_value=kv_groups,
+            "vllm_torchtpu.runner.kv_cache_manager.get_kv_cache_config_builder",
+            return_value=SimpleNamespace(
+                get_kv_cache_groups=lambda _cfg, _specs: kv_groups
+            ),
         ),
     ):
         out = manager._pad_native_attention_regions(specs, PallasAttentionBackend, {})
