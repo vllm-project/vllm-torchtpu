@@ -127,14 +127,52 @@ def test_use_padding_state_binds_and_restores():
 
 
 def test_retain_padding_graph_input_reads_the_mask_and_keeps_the_values():
+    """With a padding state bound, the traced graph takes the state's mask
+    buffer as an input and its output depends on it, so every compiled MoE
+    graph keeps the buffer; the values are the output's, even where the
+    mask is True. Without a state the output is returned as it is."""
     out = torch.arange(6, dtype=torch.float32).reshape(3, 2)
     assert token_padding.retain_padding_graph_input(out) is out
     state = TokenPaddingState.create(4, device="cpu")
-    with token_padding.use_padding_state(state):
-        state.update(1, 4)
-        kept = token_padding.retain_padding_graph_input(out)
-    assert kept is not out
-    assert torch.equal(kept, out)
+    graphs = []
+
+    def capture(gm, example_inputs):
+        graphs.append((gm, list(example_inputs)))
+        return gm.forward
+
+    compiled = torch.compile(
+        token_padding.retain_padding_graph_input,
+        backend=capture,
+        fullgraph=True,
+        dynamic=False,
+    )
+    torch._dynamo.reset()
+    try:
+        with token_padding.use_padding_state(state):
+            # Every row is padding, so the mask's first element is True.
+            state.update(0, 4)
+            assert state.local_padding_mask[0]
+            eager = token_padding.retain_padding_graph_input(out)
+            kept = compiled(out)
+    finally:
+        torch._dynamo.reset()
+    assert eager is not out and kept is not out
+    assert torch.equal(eager, out) and torch.equal(kept, out)
+    ((gm, inputs),) = graphs
+    placeholders = [node for node in gm.graph.nodes if node.op == "placeholder"]
+    (mask,) = [
+        node
+        for node, value in zip(placeholders, inputs)
+        if value is state.local_padding_mask
+    ]
+    (output,) = [node for node in gm.graph.nodes if node.op == "output"]
+    reached, pending = set(), [output]
+    while pending:
+        node = pending.pop()
+        if node not in reached:
+            reached.add(node)
+            pending.extend(node.all_input_nodes)
+    assert mask in reached
 
 
 def test_dummy_batch_is_all_padding():
