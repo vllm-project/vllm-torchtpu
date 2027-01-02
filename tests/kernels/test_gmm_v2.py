@@ -37,6 +37,7 @@ from vllm_torchtpu.kernels.megablox.gmm_v2 import (
     calculate_tiling,
     gmm_v2,
     interleave_lane,
+    parse_situ_act_fn,
     silu_and_mul_bf16,
     situ_and_mul,
 )
@@ -92,6 +93,31 @@ def test_apply_act_fn_dispatches_situ(monkeypatch, linear_beta):
 
     actual = apply_act_fn(interleave_lane(gate, up), f"situ:4.0:{linear_beta}")
     _assert_allclose(actual, expected)
+
+
+@pytest.mark.parametrize(
+    "bad_act",
+    [
+        "situ:4.0",
+        "situ:abc:25.0",
+        "situ:0.0:25.0",
+        "situ:-1.0:25.0",
+        "situ:4.0:0.0",
+        "situ:4.0:-1.0",
+        "situ:nan:25.0",
+        "situ:4.0:inf",
+    ],
+)
+def test_apply_act_fn_rejects_invalid_situ(monkeypatch, bad_act):
+    monkeypatch.setattr(
+        "vllm_torchtpu.kernels.megablox.gmm_v2.pltpu.get_tpu_info",
+        lambda: SimpleNamespace(num_lanes=1),
+    )
+    assert parse_situ_act_fn(bad_act) is None
+    gate = jnp.asarray([-3.0, 0.5, 7.0])
+    up = jnp.asarray([-30.0, 2.0, 40.0])
+    with pytest.raises(NotImplementedError, match="Unsupported activation function"):
+        apply_act_fn(interleave_lane(gate, up), bad_act)
 
 
 @pytest.fixture

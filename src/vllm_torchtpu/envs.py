@@ -633,11 +633,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "MOE_REQUANTIZE_WEIGHT_DTYPE": lambda: os.getenv(
         "MOE_REQUANTIZE_WEIGHT_DTYPE", "float8_e4m3fn"
     ),
-    # Specify requantization block size for MoE weights. When unset, NVFP4
-    # expert-parallel layers admitted with USE_MOE_FUSED_EP_KERNEL and
-    # MOE_FUSED_EP_ENABLE_W4A8 use the kernel's smallest supported block.
-    # Selecting MOE_FUSED_EP_KERNEL_IMPL=adaptive also does this automatically.
-    # Other MoE paths retain their default, including explicit requantization.
+    # Specify requantization block size for MoE weights. When unset, NVFP4 and
+    # compressed-tensors MXFP4 expert-parallel layers admitted with
+    # USE_MOE_FUSED_EP_KERNEL and MOE_FUSED_EP_ENABLE_W4A8 use the kernel's
+    # smallest supported block. For NVFP4 layers only, selecting
+    # MOE_FUSED_EP_KERNEL_IMPL=adaptive also does this automatically. Other
+    # MoE paths retain their default, including explicit requantization.
     "MOE_REQUANTIZE_BLOCK_SIZE": lambda: int(block_size)
     if (block_size := os.getenv("MOE_REQUANTIZE_BLOCK_SIZE")) is not None
     else None,
@@ -920,8 +921,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "MOE_FUSED_EP_KERNEL_IMPL": env_with_choices(
         "MOE_FUSED_EP_KERNEL_IMPL", None, ["v2", "adaptive"]
     ),
-    # Opt in to NVFP4 W4A8 in fused EP MoE v2. Requires the fused EP switch
-    # above; defaults off so enabling fused EP alone preserves NVFP4 W4A16.
+    # Opt in to FP4 W4A8 (NVFP4, DeepSeek-V4 MXFP4, and compressed-tensors
+    # MXFP4) in fused EP MoE v2. Requires USE_MOE_FUSED_EP_KERNEL=1 or
+    # MOE_FUSED_EP_KERNEL_IMPL; defaults off so enabling fused EP alone
+    # preserves the default GMM weight recipes. Layers setting
+    # `_tpu_disable_fused_ep` (e.g., Kimi K3 under TPU_K3_SP_PREFILL=1) opt
+    # out of admission.
     "MOE_FUSED_EP_ENABLE_W4A8": env_bool("MOE_FUSED_EP_ENABLE_W4A8"),
     # Largest node-wide token count, out of the scheduler's cap, at or above
     # which the fused kernel is armed for the whole deployment. Decided once at

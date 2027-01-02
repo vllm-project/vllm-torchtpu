@@ -1680,6 +1680,48 @@ def test_latent_moe_norm_follows_the_config_flag(
         assert norm_args == []
 
 
+@pytest.mark.parametrize("sp_prefill", [False, True])
+def test_kimi_moe_opts_out_of_fused_ep_under_sp_prefill(
+    monkeypatch: pytest.MonkeyPatch, sp_prefill: bool
+) -> None:
+    class Fake(nn.Module):
+        def __init__(self, *args, **kwargs) -> None:
+            super().__init__()
+
+    class FakeRunner(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.routed_experts = nn.Module()
+            self.routed_experts.quant_method = SimpleNamespace(
+                apply_with_routing=lambda *args, **kwargs: None
+            )
+            self.moe_config = SimpleNamespace(
+                intermediate_size_per_partition_unpadded=None
+            )
+
+    monkeypatch.setattr(kimi_moe.envs, "TPU_K3_SP_PREFILL", sp_prefill)
+    monkeypatch.setattr(kimi_moe, "FusedPrefillCollectives", lambda prefix: prefix)
+    monkeypatch.setattr(
+        kimi_moe, "get_intra_chip_group", lambda: SimpleNamespace(world_size=2)
+    )
+    monkeypatch.setattr(latent_moe, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(latent_moe, "GateLinear", Fake)
+    monkeypatch.setattr(latent_moe, "FusedMoEFactory", lambda **kwargs: FakeRunner())
+    config = KimiLinearConfig(
+        hidden_size=16,
+        hidden_act="silu",
+        num_experts=4,
+        num_experts_per_token=2,
+        num_shared_experts=0,
+        moe_intermediate_size=32,
+    )
+    layer = kimi_moe.KimiMoE(config, quant_config=None, prefix="moe")
+
+    routed = layer.experts.routed_experts
+    assert hasattr(routed, "_tpu_disable_fused_ep") is sp_prefill
+    assert getattr(routed, "_tpu_disable_fused_ep", False) is sp_prefill
+
+
 @pytest.mark.parametrize("attn_res_block_size", [None, 4])
 def test_kimi_model_wires_declared_optional_features(
     monkeypatch: pytest.MonkeyPatch, attn_res_block_size: int | None
