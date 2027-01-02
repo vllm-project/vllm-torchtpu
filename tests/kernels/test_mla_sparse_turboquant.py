@@ -367,6 +367,11 @@ def test_check_turboquant_sparse_mla_config_and_specs(monkeypatch) -> None:
         )
 
     check_turboquant_sparse_mla_config(_cfg())
+    check_turboquant_sparse_mla_config(
+        _cfg(
+            dcp=2, kv_transfer_config=SimpleNamespace(kv_connector="TPURaidenConnector")
+        )
+    )
     assert active_mla_turboquant_preset("turboquant_4bit_nc") == "turboquant_4bit_nc"
     assert active_mla_turboquant_preset("fp8") is None
     monkeypatch.setattr(tq_cfg_mod, "get_current_vllm_config_or_none", lambda: _cfg())
@@ -389,9 +394,27 @@ def test_check_turboquant_sparse_mla_config_and_specs(monkeypatch) -> None:
         (dict(index_topk=None), "index_topk"),
         (dict(kv_lora_rank=256), "kv_lora_rank"),
         (dict(pcp=2), "PCP"),
-        (dict(dcp=2), "DCP"),
         (dict(skip_layers=["layers.0", "layers.5"]), "skip_layers"),
-        (dict(kv_transfer_config=object()), "Raiden"),
+        (
+            dict(
+                kv_transfer_config=SimpleNamespace(kv_connector="OffloadingConnector")
+            ),
+            "Raiden P/D",
+        ),
+        (
+            dict(
+                kv_transfer_config=SimpleNamespace(
+                    kv_connector="TPUMultiConnector",
+                    kv_connector_extra_config={
+                        "connectors": [
+                            {"kv_connector": "TPURaidenConnector"},
+                            {"kv_connector": "TPURaidenOffloadingConnector"},
+                        ]
+                    },
+                )
+            ),
+            "Raiden P/D",
+        ),
         (dict(kv_offloading_size=16.0), "kv_offloading_size"),
     ]:
         with pytest.raises(NotImplementedError, match=match):
@@ -514,8 +537,8 @@ def test_check_turboquant_sparse_mla_config_and_specs(monkeypatch) -> None:
         torch.testing.assert_close(mla.W_UK_T.data, w_uk_neg)
         torch.testing.assert_close(mla.W_UV.data, w_uv_neg)
 
-    # Verify sparse_mla_attention_dcp rejects TQ nope_spec (token_bytes != 512).
-    with pytest.raises(NotImplementedError, match="TurboQuant"):
+    # Verify sparse_mla_attention_dcp rejects mismatched TQ nope_spec / tq_tables.
+    with pytest.raises(ValueError, match="TurboQuant"):
         attention_interface.sparse_mla_attention_dcp(
             jnp.zeros((1, 1, 512), jnp.bfloat16),
             jnp.zeros((1, 1, 64), jnp.bfloat16),
@@ -535,9 +558,38 @@ def test_check_turboquant_sparse_mla_config_and_specs(monkeypatch) -> None:
             interleave_size=1,
         )
 
+    # Verify sparse_mla_attention_dcp rejects non-4-tokens/row RoPE under TQ.
+    rope8_spec = SparseMLAKVCacheSpec.create(
+        KVCacheType.ROPE, KVCacheLayout.SPARSECORE, 3, 256, 64
+    )
+    with pytest.raises(NotImplementedError, match="4 tokens/row"):
+        attention_interface.sparse_mla_attention_dcp(
+            jnp.zeros((1, 1, 512), jnp.bfloat16),
+            jnp.zeros((1, 1, 64), jnp.bfloat16),
+            jnp.zeros((1, 512), jnp.bfloat16),
+            jnp.zeros((1, 64), jnp.bfloat16),
+            jnp.zeros(nope_spec.shape, jnp.uint32),
+            jnp.zeros(rope8_spec.shape, jnp.uint32),
+            jnp.zeros((2, 1), jnp.int32),
+            jnp.zeros((1,), jnp.int32),
+            jnp.zeros((1,), jnp.int32),
+            jnp.zeros((2,), jnp.int32),
+            jnp.zeros((3,), jnp.int32),
+            cast(Any, SimpleNamespace(axis_names=("dcp",), shape={"dcp": 2})),
+            nope_spec,
+            rope8_spec,
+            dcp_size=2,
+            interleave_size=1,
+            tq_tables=tq.make_mla_latent_tables(),
+        )
 
-def test_engine_args_create_engine_config_turboquant_sparse_mla(monkeypatch, tmp_path):
-    """Real EngineArgs.create_engine_config strips bare-index boundary skip layers."""
+
+def test_engine_args_create_engine_config_turboquant_sparse_mla(
+    monkeypatch, tmp_path, raiden_pd_env
+):
+    """Real EngineArgs.create_engine_config strips bare-index boundary skip layers
+    and admits DCP + Raiden P/D through TpuPlatform.check_and_update_config."""
+    from vllm.config.kv_transfer import KVTransferConfig
     from vllm.engine.arg_utils import EngineArgs
     from vllm.model_executor.layers.quantization.turboquant.config import (
         TurboQuantConfig,
@@ -610,3 +662,147 @@ def test_engine_args_create_engine_config_turboquant_sparse_mla(monkeypatch, tmp
     )
     with pytest.raises(NotImplementedError, match="skip_layers"):
         bad_args.create_engine_config()
+
+    # The `raiden_pd_env` fixture already enables `TPU_RAIDEN_GLM_ADMISSION=1`.
+    _ = raiden_pd_env
+    dcp_raiden_args = EngineArgs(
+        model=model_dir,
+        dtype="bfloat16",
+        max_model_len=8192,
+        skip_tokenizer_init=True,
+        kv_cache_dtype="turboquant_4bit_nc",
+        tensor_parallel_size=2,
+        decode_context_parallel_size=2,
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="TPURaidenConnector", kv_role="kv_consumer"
+        ),
+    )
+    dcp_cfg = dcp_raiden_args.create_engine_config()
+    assert dcp_cfg.parallel_config.decode_context_parallel_size == 2
+    assert dcp_cfg.kv_transfer_config.kv_connector == "TPURaidenConnector"
+    assert dcp_cfg.cache_config.kv_cache_dtype_skip_layers == []
+
+    bad_offload_args = EngineArgs(
+        model=model_dir,
+        dtype="bfloat16",
+        max_model_len=8192,
+        skip_tokenizer_init=True,
+        kv_cache_dtype="turboquant_4bit_nc",
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="TPURaidenOffloadingConnector", kv_role="kv_both"
+        ),
+    )
+    with pytest.raises(NotImplementedError, match="Raiden P/D"):
+        bad_offload_args.create_engine_config()
+
+
+@pytest.mark.tpu_test
+def test_sparse_mla_turboquant_dcp_matches_unsharded() -> None:
+    """DCP=2 sparse MLA TurboQuant partials + LSE merge match unsharded TQ."""
+    from vllm_torchtpu.layers.adapter.attention import PallasMLAttentionBackend
+
+    devices = jax.devices()
+    if len(devices) < 2:
+        pytest.skip("requires at least 2 TPU devices for DCP=2 test")
+
+    dcp_size, page_size, seq_len, num_heads, topk = 2, 128, 64, 16, 32
+    tables = tq.make_mla_latent_tables()
+    k1, k2, k3, k4 = jax.random.split(jax.random.PRNGKey(7), 4)
+    ql_nope = jax.random.normal(k1, (seq_len, num_heads, 512), jnp.bfloat16) * 0.2
+    q_pe = jax.random.normal(k2, (seq_len, num_heads, 64), jnp.bfloat16) * 0.2
+    kv_c = jax.random.normal(k3, (seq_len, 512), jnp.bfloat16) * 0.5
+    k_pe = (jax.random.normal(k4, (seq_len, 64), jnp.bfloat16) * 0.5).astype(
+        jnp.float8_e4m3fn
+    )
+    global_topk = jnp.broadcast_to(jnp.arange(topk, dtype=jnp.int32), (seq_len, topk))
+    seq_lens = jnp.array([seq_len], jnp.int32)
+    bt = jnp.array([0], jnp.int32)
+    qsl = jnp.array([0, seq_len], jnp.int32)
+    req_dist = jnp.array([0, 0, 1], jnp.int32)
+
+    nope_spec, rope_spec = PallasMLAttentionBackend.get_sparse_kv_cache_specs(
+        1, page_size, 576, "turboquant_4bit_nc"
+    )
+    _, _, ref_out = attention_interface.sparse_mla_attention(
+        ql_nope,
+        q_pe,
+        kv_c,
+        k_pe,
+        jnp.zeros(nope_spec.shape, nope_spec.jax_dtype),
+        jnp.zeros(rope_spec.shape, rope_spec.jax_dtype),
+        global_topk,
+        seq_lens,
+        bt,
+        qsl,
+        req_dist,
+        Mesh(np.array([devices[0]]), ("d",)),
+        nope_spec,
+        rope_spec,
+        sm_scale=1.0 / 24.0,
+        k_scale=1.0,
+        tq_tables=tables,
+    )
+
+    local_topks = [
+        jnp.broadcast_to(
+            jnp.pad(
+                jnp.arange(topk // dcp_size, dtype=jnp.int32),
+                (0, topk - topk // dcp_size),
+                constant_values=-1,
+            ),
+            (seq_len, topk),
+        )
+        for _ in range(dcp_size)
+    ]
+    for tq_prerotated in (False, True):
+        q_in = (
+            attention_interface._tq_rotate(ql_nope, tables)
+            if tq_prerotated
+            else ql_nope
+        )
+        _, _, partial_out, partial_lse = attention_interface.sparse_mla_attention_dcp(
+            q_in,
+            q_pe,
+            kv_c,
+            k_pe,
+            jnp.zeros(
+                (dcp_size * nope_spec.shape[0], *nope_spec.shape[1:]),
+                nope_spec.jax_dtype,
+            ),
+            jnp.zeros(
+                (dcp_size * rope_spec.shape[0], *rope_spec.shape[1:]),
+                rope_spec.jax_dtype,
+            ),
+            jnp.concatenate(local_topks, axis=0),
+            seq_lens,
+            bt,
+            qsl,
+            req_dist,
+            Mesh(np.array(devices[:dcp_size]), ("dcp",)),
+            nope_spec,
+            rope_spec,
+            sm_scale=1.0 / 24.0,
+            k_scale=1.0,
+            dcp_size=dcp_size,
+            interleave_size=4,
+            dcp_axis_name="dcp",
+            tq_tables=tables,
+            tq_prerotated=tq_prerotated,
+        )
+        p_out = np.asarray(partial_out, np.float32).reshape(
+            dcp_size, seq_len, num_heads, 512
+        )
+        p_lse = np.asarray(partial_lse, np.float32).reshape(
+            dcp_size, seq_len, num_heads
+        )
+        w = np.exp(p_lse - np.max(p_lse, axis=0, keepdims=True))
+        merged = np.sum(
+            p_out * (w / np.sum(w, axis=0, keepdims=True))[..., None], axis=0
+        )
+        if tq_prerotated:
+            merged = np.asarray(
+                attention_interface._tq_rotate(jnp.asarray(merged), tables), np.float32
+            )
+        np.testing.assert_allclose(
+            merged, np.asarray(ref_out, np.float32), atol=2e-2, rtol=2e-2
+        )

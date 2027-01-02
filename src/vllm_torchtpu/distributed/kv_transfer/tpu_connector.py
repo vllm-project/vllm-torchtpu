@@ -96,6 +96,7 @@ from vllm_torchtpu.distributed.kv_transfer.raiden_pd_completion import (
     send_completion_enabled,
 )
 from vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation import (
+    destination_dcp_size,
     is_kimi_architecture,
     raiden_dsv4_admission_topology,
     raiden_qwen35_admission_topology,
@@ -659,11 +660,7 @@ def _raiden_dst_shards() -> int:
 
 def _raiden_dst_dcp_size(vllm_config: VllmConfig) -> int:
     """Destination geometry needed before the producer publishes its spans."""
-    degree = int(
-        _get_extra_config(vllm_config).get(
-            "destination_decode_context_parallel_size", 1
-        )
-    )
+    degree = destination_dcp_size(vllm_config)
     if degree <= 0 or _raiden_dst_shards() % degree:
         raise ValueError("destination DCP size must divide destination TP size")
     return degree
@@ -2613,11 +2610,19 @@ class TPURaidenConnectorWorker:
             )
         raw_tensors = tuple(runner.kv_cache_raw_tensors or ())
 
+        from vllm_torchtpu.dtype_utils import is_turboquant_kv_cache_dtype
+
+        expected_nope_tokens_per_row = (
+            2
+            if is_turboquant_kv_cache_dtype(self.vllm_config.cache_config.cache_dtype)
+            else 1
+        )
         manifest = rpm.build_glm_mla_pool_manifest(
             named_kv_caches=named_kv_caches,
             raw_tensors=raw_tensors,
             block_size_tokens=int(self.vllm_config.cache_config.block_size),
             per_layer_tags=_use_per_layer_pool_tags(),
+            expected_nope_tokens_per_row=expected_nope_tokens_per_row,
         )
         rpm.verify_storage_binding(
             manifest=manifest,
@@ -3441,12 +3446,28 @@ class TPURaidenConnectorWorker:
         return f"tp{tp_size}dp{dp_size}_{role}"
 
     def _raiden_qwen35_admission_topology(self) -> str:
-        return raiden_qwen35_admission_topology(
+        seq_on_lane = _raiden_seq_on_lane_layout()
+        topology = raiden_qwen35_admission_topology(
             self.vllm_config,
             is_producer=self.is_producer,
             tp_size_fallback=self.tp_size,
-            seq_on_lane=_raiden_seq_on_lane_layout(),
+            seq_on_lane=seq_on_lane,
         )
+        src_dcp_size = int(
+            self.vllm_config.parallel_config.decode_context_parallel_size or 1
+        )
+        if self.is_producer and seq_on_lane and src_dcp_size > 1:
+            from vllm_torchtpu.distributed.dcp import get_dcp_rank
+
+            src_dcp_rank = get_dcp_rank()
+            if src_dcp_rank != self.tp_rank % src_dcp_size:
+                raise ValueError(
+                    "Stage-3 DCP producer requires contiguous DCP groups "
+                    "(dcp_rank == tp_rank % src_dcp_size): "
+                    f"dcp_rank={src_dcp_rank}, tp_rank={self.tp_rank}, "
+                    f"src_dcp_size={src_dcp_size}"
+                )
+        return topology
 
     def _model_config_int(self, name: str, default: int) -> int:
         model_config = self.vllm_config.model_config
@@ -3741,7 +3762,10 @@ class TPURaidenConnectorWorker:
         interleave_tokens = self._raiden_interleave_tokens(
             page_tokens, lowering_parallelism
         )
-        scheduler_block_tokens = page_tokens * lowering_parallelism
+        src_dcp_size = int(
+            self.vllm_config.parallel_config.decode_context_parallel_size or 1
+        )
+        scheduler_block_tokens = page_tokens * lowering_parallelism * src_dcp_size
         expected_scheduler_blocks = (
             num_tokens + scheduler_block_tokens - 1
         ) // scheduler_block_tokens
@@ -3749,11 +3773,11 @@ class TPURaidenConnectorWorker:
         if len(scheduler_ids) != expected_scheduler_blocks:
             raise ValueError(
                 "Stage-3 producer scheduler block count is inconsistent "
-                f"with PCP geometry: blocks={len(scheduler_ids)}, "
+                f"with PCP/DCP geometry: blocks={len(scheduler_ids)}, "
                 f"expected={expected_scheduler_blocks}, "
                 f"num_tokens={num_tokens}, page_tokens={page_tokens}, "
                 f"interleave_tokens={interleave_tokens}, "
-                f"parallelism={parallelism}"
+                f"parallelism={parallelism}, dcp_size={src_dcp_size}"
             )
         # Lower this rank's owned interleave slices (packed dense rank-major
         # over a prefix of the shared scheduler BlockTable ids) to source-page
@@ -3763,47 +3787,69 @@ class TPURaidenConnectorWorker:
             owned_token_ranges,
         )
 
-        owned_tokens = sum(
-            end - start
-            for start, end in owned_token_ranges(
-                num_tokens=num_tokens,
-                transfer_rank=lowering_rank,
-                parallelism=lowering_parallelism,
-                interleave_tokens=interleave_tokens,
-            )
-        )
-        owned_blocks = (owned_tokens + page_tokens - 1) // page_tokens
-        local_ids = scheduler_ids[:owned_blocks]
         fa_pool_spans: list[PoolSpanRegistration] = []
         dst_shards = _raiden_dst_shards()
         if _raiden_seq_on_lane_layout():
             from vllm_torchtpu.distributed.kv_transfer.raiden.seq_on_lane import (
                 lower_fa_spans_sol,
+                owned_kernel_pages,
                 sol_fa_geometry_from_manifest,
             )
 
             assert self._raiden_manifest is not None
+            fa_geometry = sol_fa_geometry_from_manifest(self._raiden_manifest)
+            src_dcp_rank = self.tp_rank % src_dcp_size if src_dcp_size > 1 else 0
+            kp_tokens = fa_geometry.page_tokens
+            owned_kps = owned_kernel_pages(
+                num_tokens=num_tokens,
+                transfer_rank=lowering_rank,
+                parallelism=lowering_parallelism,
+                interleave_tokens=interleave_tokens,
+                kp_tokens=kp_tokens,
+                src_dcp_size=src_dcp_size,
+                src_dcp_rank=src_dcp_rank,
+            )
+            owned_tokens = sum(
+                min(num_tokens, (kp + 1) * kp_tokens) - kp * kp_tokens
+                for kp in owned_kps
+            )
+            kps_per_block = page_tokens // kp_tokens
+            owned_blocks = (len(owned_kps) + kps_per_block - 1) // kps_per_block
+            local_ids = scheduler_ids[:owned_blocks]
             fa_registration = lower_fa_spans_sol(
                 num_tokens=num_tokens,
                 transfer_rank=lowering_rank,
                 parallelism=lowering_parallelism,
                 interleave_tokens=interleave_tokens,
                 page_tokens=page_tokens,
-                geometry=sol_fa_geometry_from_manifest(self._raiden_manifest),
+                geometry=fa_geometry,
                 dst_shards=dst_shards,
                 block_ids=list(local_ids),
                 producer_tp_size=self.tp_size,
                 producer_tp_rank=self.tp_rank,
                 total_kv_heads=self._model_config_int("num_key_value_heads", 0),
                 dst_dcp_size=_raiden_dst_dcp_size(self.vllm_config),
+                src_dcp_size=src_dcp_size,
+                src_dcp_rank=src_dcp_rank,
             )
         else:
-            if dst_shards != 1 or self.tp_size != 1:
+            if src_dcp_size != 1 or dst_shards != 1 or self.tp_size != 1:
                 raise ValueError(
-                    "TPU_RAIDEN_DST_SHARDS > 1 requires the seq-along-lane "
-                    "FA layout (head shards are not placement-exact on "
-                    "the token-major layout)"
+                    "TPU_RAIDEN_DST_SHARDS > 1 or producer DCP > 1 requires "
+                    "the seq-along-lane FA layout (head shards are not "
+                    "placement-exact on the token-major layout)"
                 )
+            owned_tokens = sum(
+                end - start
+                for start, end in owned_token_ranges(
+                    num_tokens=num_tokens,
+                    transfer_rank=lowering_rank,
+                    parallelism=lowering_parallelism,
+                    interleave_tokens=interleave_tokens,
+                )
+            )
+            owned_blocks = (owned_tokens + page_tokens - 1) // page_tokens
+            local_ids = scheduler_ids[:owned_blocks]
             token_bytes = self._stage3_fa_token_bytes(page_tokens)
             fa_registration = lower_fa_spans(
                 num_tokens=num_tokens,

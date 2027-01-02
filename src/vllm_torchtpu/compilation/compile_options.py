@@ -11,16 +11,15 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Options of compiled-function dispatch, from ``additional_config["tpu_compile"]``.
+"""TPU compilation options, from ``additional_config["tpu_compile"]``.
 
     --additional-config '{"tpu_compile": {"fast_compiled_call": true}}'
 
 Every option defaults to off, which is main's behaviour. The section stays in
 the compile-cache key, as every ``additional_config`` section that is not
-diagnostics-only does. The options act on the functions compiled with
-``decorators.tpu_compile``. The worker applies them with :func:`apply` when
-it is built, before any compiled function runs; until then those functions
-behave as plain ``torch.compile`` ones.
+diagnostics-only does. Dispatch options act on the functions compiled with
+``decorators.tpu_compile`` (armed by :func:`apply` when the worker is built);
+code-layout options are read by ``TpuCompilerAdaptor.compile_factors``.
 """
 
 import dataclasses
@@ -39,6 +38,11 @@ class CompileOptions:
     """Call those functions' compiled code directly when one of their cached
     entries' guards accepts the arguments, instead of going through Dynamo's
     frame evaluation on every call (``fast_dispatch``)."""
+    disable_deduplicated_calls_max_tokens: int = 0
+    """Disable XLA deduplicated call outlining
+    (``xla_tpu_enable_deduplicated_calls=DISABLED``) for static token buckets
+    with ``size <= disable_deduplicated_calls_max_tokens`` (``0`` disables the
+    override)."""
 
 
 def parse(raw: Any) -> CompileOptions:
@@ -69,7 +73,13 @@ def parse(raw: Any) -> CompileOptions:
                 f"additional_config.{SECTION}.{name} must be a "
                 f"{want.__name__}, got {value!r}"
             )
-    return CompileOptions(**raw)
+    options = CompileOptions(**raw)
+    if options.disable_deduplicated_calls_max_tokens < 0:
+        raise ValueError(
+            f"additional_config.{SECTION}.disable_deduplicated_calls_max_tokens "
+            f"must be >= 0, got {options.disable_deduplicated_calls_max_tokens!r}"
+        )
+    return options
 
 
 def get(vllm_config: "VllmConfig | None") -> CompileOptions:
@@ -79,7 +89,10 @@ def get(vllm_config: "VllmConfig | None") -> CompileOptions:
     defaults."""
     if vllm_config is None:
         return CompileOptions()
-    return parse(cast("dict[str, Any]", vllm_config.additional_config).get(SECTION))
+    additional = getattr(vllm_config, "additional_config", None)
+    if not isinstance(additional, dict):
+        return CompileOptions()
+    return parse(cast("dict[str, Any]", additional).get(SECTION))
 
 
 def apply(vllm_config: "VllmConfig | None") -> CompileOptions:

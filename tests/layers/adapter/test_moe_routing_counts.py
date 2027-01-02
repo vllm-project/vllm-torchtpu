@@ -640,6 +640,7 @@ def test_a_step_with_tokens_writes_before_its_forward(monkeypatch):
     runner = SimpleNamespace(
         execute_model_state=None,
         _adaptive_verification=None,
+        _mtp_prefill_only=False,
         _update_states=lambda scheduler_output: None,
         _routed_experts=None,
         scheduler_config=SimpleNamespace(async_scheduling=False),

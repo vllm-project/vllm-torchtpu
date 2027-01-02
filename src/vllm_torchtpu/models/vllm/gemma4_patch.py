@@ -14,12 +14,13 @@
 """Gemma 4: sequence parallelism for dense tensor-parallel decoder layers.
 
 Replaces sublayer all-reduces with token-axis reduce-scatter, sharded RMSNorms /
-residual adds / FP8 activation quantization, and FP8 all-gather into the next
-linear. When `additional_config['tpu_dense_sp_hier_rs']` is `'bf16'` or `'fp8'`
-on a 4- or 8-TensorCore tpu7x TP group, eligible buckets fuse the reduce-scatter
-and epilogue into one hierarchical Pallas kernel (row-streaming for
-`>= 128 * TP` tokens, and single-shot reduce-scatter + gather on `TP=8` for
-`256 <= tokens < 1024`); see `docs/user_guide/parallelism.md`.
+residual adds / (on FP8 linears) FP8 activation quantization, and FP8 or `bf16`
+all-gather into the next linear. When `additional_config['tpu_dense_sp_hier_rs']`
+is `'bf16'` or `'fp8'` on a 4- or 8-TensorCore tpu7x TP group, eligible buckets
+fuse the reduce-scatter and epilogue into one hierarchical Pallas kernel
+(row-streaming for `>= 128 * TP` tokens, and on FP8 linears single-shot
+reduce-scatter + gather on `TP=8` for `256 <= tokens < 1024`); see
+`docs/user_guide/parallelism.md`.
 """
 
 from __future__ import annotations
@@ -55,12 +56,16 @@ logger = init_logger(__name__)
 _orig_layer_init = Gemma4DecoderLayer.__init__
 _orig_layer_forward = Gemma4DecoderLayer.forward
 _CarriedSublayerTail = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+# Expected next-activation dtype across layers of the model currently being
+# constructed; reset on layer 0 so mixed FP8/bf16 checkpoints fail fast.
+_MODEL_NEXT_ACT_DTYPE: torch.dtype | None = None
 
 
 @dataclass(frozen=True)
 class _DenseSpLayerState:
     streaming_collectives: fused_rs_epilogue_op.FusedSublayerCollectives | None = None
     oneshot_collectives: fused_rs_epilogue_op.FusedSublayerCollectives | None = None
+    unquantized: bool = False
 
 
 def _validate_layer_norms(layer: Gemma4DecoderLayer) -> None:
@@ -110,8 +115,12 @@ def _configure_layer(
                 "tpu_dense_sequence_parallel requires row-parallel o_proj and "
                 "down_proj with input_is_parallel=True and a quant_method"
             )
-    dense_sequence_parallel.validate_fp8_linear_for_sp(layer.self_attn.qkv_proj)
-    dense_sequence_parallel.validate_fp8_linear_for_sp(layer.mlp.gate_up_proj)
+    dense_sequence_parallel.validate_linear_for_sp(layer.self_attn.qkv_proj)
+    dense_sequence_parallel.validate_linear_for_sp(layer.mlp.gate_up_proj)
+    unquant_qkv = dense_sequence_parallel.is_unquantized_linear(
+        layer.self_attn.qkv_proj
+    )
+    unquant_mlp = dense_sequence_parallel.is_unquantized_linear(layer.mlp.gate_up_proj)
     _validate_layer_norms(layer)
     fp8_linear_op.register_fp8_linear_ops()
     if layer.layer_idx == 0:
@@ -129,6 +138,26 @@ def _configure_layer(
     )
     streaming_collectives = oneshot_collectives = None
     if payload != "off":
+        if unquant_qkv != unquant_mlp:
+            raise NotImplementedError(
+                "tpu_dense_sp_hier_rs requires qkv_proj and gate_up_proj to "
+                "use the same quantization"
+            )
+        next_act_dtype = torch.bfloat16 if unquant_qkv else torch.float8_e4m3fn
+        # Fused collectives carry each layer's un-reduced down_proj tail into
+        # the next layer, so every layer in a model must agree on quantization
+        # (and therefore on single-shot decode and streaming VMEM limits).
+        global _MODEL_NEXT_ACT_DTYPE
+        if layer.layer_idx == 0:
+            _MODEL_NEXT_ACT_DTYPE = next_act_dtype
+        elif (
+            _MODEL_NEXT_ACT_DTYPE is not None
+            and next_act_dtype != _MODEL_NEXT_ACT_DTYPE
+        ):
+            raise NotImplementedError(
+                "tpu_dense_sp_hier_rs requires all decoder layers to "
+                "use the same quantization"
+            )
         hidden = layer.input_layernorm.weight.shape[0]
         eps = layer.input_layernorm.variance_epsilon
         if fused_rs_epilogue_op.supports_streaming_sublayer(
@@ -146,23 +175,24 @@ def _configure_layer(
                 payload,
                 hidden,
             )
-        if fused_rs_epilogue_op.supports_oneshot_sublayer(
-            fused_rs_epilogue_op.MIN_ONESHOT_RS_AG_TOKENS, hidden, tp_size
-        ):
-            oneshot_collectives = (
-                fused_rs_epilogue_op.build_oneshot_sublayer_collectives(
-                    eps, wire=payload
+        if not unquant_qkv:
+            if fused_rs_epilogue_op.supports_oneshot_sublayer(
+                fused_rs_epilogue_op.MIN_ONESHOT_RS_AG_TOKENS, hidden, tp_size
+            ):
+                oneshot_collectives = (
+                    fused_rs_epilogue_op.build_oneshot_sublayer_collectives(
+                        eps, wire=payload
+                    )
                 )
-            )
-        elif tp_size in fused_rs_epilogue_op.ONESHOT_SUPPORTED_TP_SIZES:
-            logger.warning_once(
-                "tpu_dense_sp_hier_rs=%r is set, but hidden=%d does not fit "
-                "the single-shot decode kernel; keeping XLA all-reduce below "
-                "%d tokens.",
-                payload,
-                hidden,
-                dense_sequence_parallel.MIN_TOKENS_PER_RANK * tp_size,
-            )
+            elif tp_size in fused_rs_epilogue_op.ONESHOT_SUPPORTED_TP_SIZES:
+                logger.warning_once(
+                    "tpu_dense_sp_hier_rs=%r is set, but hidden=%d does not fit "
+                    "the single-shot decode kernel; keeping XLA all-reduce below "
+                    "%d tokens.",
+                    payload,
+                    hidden,
+                    dense_sequence_parallel.MIN_TOKENS_PER_RANK * tp_size,
+                )
     cast("Any", layer)._tpu_dense_sp_num_layers = (
         num_hidden_layers
         if num_hidden_layers is not None
@@ -171,6 +201,7 @@ def _configure_layer(
     cast("Any", layer)._tpu_dense_sp = _DenseSpLayerState(
         streaming_collectives=streaming_collectives,
         oneshot_collectives=oneshot_collectives,
+        unquantized=unquant_qkv,
     )
 
 
@@ -231,8 +262,18 @@ def _mlp_partial_sum(mlp: Gemma4MLP, gate_up: torch.Tensor) -> torch.Tensor:
 
 
 def _sequence_parallel_forward(
-    layer: Gemma4DecoderLayer, positions: torch.Tensor, hidden_states: torch.Tensor
+    layer: Gemma4DecoderLayer,
+    positions: torch.Tensor,
+    hidden_states: torch.Tensor,
+    collectives: fused_rs_epilogue_op.FusedSublayerCollectives | None = None,
 ) -> torch.Tensor:
+    """Sequence-parallel forward for XLA collectives or bf16 streaming epilogues.
+
+    When `collectives` is provided, each sublayer uses `norm_add_scale`
+    (`next_norm_weight=None`) and leaves the next RMSNorm to XLA on the token
+    shard, keeping the full FP8 VMEM hidden limit (measured within 0.03% of
+    fused bf16 next-norm).
+    """
     num_tokens = positions.shape[0]
     attn = layer.self_attn
     if layer.layer_idx == 0:
@@ -243,27 +284,45 @@ def _sequence_parallel_forward(
             attn.o_proj.tp_size,
         )
     residual = hidden_states
-    qkv = dense_sequence_parallel.quantize_all_gather_linear(
+    qkv = dense_sequence_parallel.all_gather_linear(
         attn.qkv_proj, layer.input_layernorm(residual), num_tokens
     )
-    hidden_states = tensor_model_parallel_reduce_scatter(
-        _attention_partial_sum(attn, positions, qkv), 0
-    )
-    hidden_states = layer.post_attention_layernorm(hidden_states)
-    hidden_states = hidden_states + residual
-    residual = hidden_states
+    attn_partial = _attention_partial_sum(attn, positions, qkv)
+    if collectives is not None:
+        residual = collectives.norm_add_scale(
+            attn_partial,
+            residual,
+            layer.post_attention_layernorm.weight,
+            residual.new_ones((1,)),
+        )
+    else:
+        residual = (
+            layer.post_attention_layernorm(
+                tensor_model_parallel_reduce_scatter(attn_partial, 0)
+            )
+            + residual
+        )
 
-    gate_up = dense_sequence_parallel.quantize_all_gather_linear(
+    gate_up = dense_sequence_parallel.all_gather_linear(
         layer.mlp.gate_up_proj,
-        layer.pre_feedforward_layernorm(hidden_states),
+        layer.pre_feedforward_layernorm(residual),
         num_tokens,
     )
-    hidden_states = tensor_model_parallel_reduce_scatter(
-        _mlp_partial_sum(layer.mlp, gate_up), 0
-    )
-    hidden_states = layer.post_feedforward_layernorm(hidden_states)
-    hidden_states = hidden_states + residual
-    hidden_states = hidden_states * layer.layer_scalar
+    mlp_partial = _mlp_partial_sum(layer.mlp, gate_up)
+    if collectives is not None:
+        hidden_states = collectives.norm_add_scale(
+            mlp_partial,
+            residual,
+            layer.post_feedforward_layernorm.weight,
+            layer.layer_scalar,
+        )
+    else:
+        hidden_states = (
+            layer.post_feedforward_layernorm(
+                tensor_model_parallel_reduce_scatter(mlp_partial, 0)
+            )
+            + residual
+        ) * layer.layer_scalar
     if _is_last_layer(layer):
         hidden_states = dense_sequence_parallel.all_gather_tokens(
             hidden_states, num_tokens
@@ -271,19 +330,20 @@ def _sequence_parallel_forward(
     return hidden_states
 
 
-def _apply_quantized_linear(
+def _run_fused_next_linear(
     linear: LinearBase,
-    x_q: torch.Tensor,
-    x_scale: torch.Tensor,
+    epilogue_outputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
     num_tokens: int | torch.SymInt,
-    *,
-    outputs_gathered: bool,
-) -> torch.Tensor:
-    if not outputs_gathered:
-        return dense_sequence_parallel.all_gather_prequantized_fp8_linear(
+    collectives: fused_rs_epilogue_op.FusedSublayerCollectives,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    residual, x_q, x_scale = epilogue_outputs
+    if not collectives.outputs_gathered:
+        return residual, dense_sequence_parallel.all_gather_prequantized_fp8_linear(
             linear, x_q, x_scale, num_tokens
         )
-    return dense_sequence_parallel.apply_prequantized_fp8_linear(linear, x_q, x_scale)
+    return residual, dense_sequence_parallel.apply_prequantized_fp8_linear(
+        linear, x_q, x_scale
+    )
 
 
 def _fused_sequence_parallel_forward(
@@ -317,38 +377,34 @@ def _fused_sequence_parallel_forward(
                 layer.input_layernorm(hidden_states.narrow(0, 0, num_tokens))
             )
         else:
-            qkv = dense_sequence_parallel.quantize_all_gather_linear(
+            qkv = dense_sequence_parallel.all_gather_linear(
                 attn.qkv_proj, layer.input_layernorm(residual), num_tokens
             )
     else:
         residual, post_norm_weight, scale = carried
-        residual, x_q, x_scale = collectives.norm_add_scale_next_norm(
-            hidden_states,
-            residual,
-            post_norm_weight,
-            scale,
-            layer.input_layernorm.weight,
-        )
-        qkv = _apply_quantized_linear(
+        residual, qkv = _run_fused_next_linear(
             attn.qkv_proj,
-            x_q,
-            x_scale,
+            collectives.norm_add_scale_next_norm(
+                hidden_states,
+                residual,
+                post_norm_weight,
+                scale,
+                layer.input_layernorm.weight,
+            ),
             num_tokens,
-            outputs_gathered=collectives.outputs_gathered,
+            collectives,
         )
 
-    residual, x_q, x_scale = collectives.norm_add_next_norm(
-        _attention_partial_sum(attn, positions, qkv),
-        residual,
-        layer.post_attention_layernorm.weight,
-        layer.pre_feedforward_layernorm.weight,
-    )
-    gate_up = _apply_quantized_linear(
+    residual, gate_up = _run_fused_next_linear(
         layer.mlp.gate_up_proj,
-        x_q,
-        x_scale,
+        collectives.norm_add_next_norm(
+            _attention_partial_sum(attn, positions, qkv),
+            residual,
+            layer.post_attention_layernorm.weight,
+            layer.pre_feedforward_layernorm.weight,
+        ),
         num_tokens,
-        outputs_gathered=collectives.outputs_gathered,
+        collectives,
     )
     mlp_partial = _mlp_partial_sum(layer.mlp, gate_up)
     post_norm_weight = layer.post_feedforward_layernorm.weight
@@ -387,6 +443,14 @@ def _dense_sequence_parallel_forward(
             state.streaming_collectives is not None
             and fused_rs_epilogue_op.supports_streaming_sublayer(num_tokens, hidden)
         ):
+            if state.unquantized:
+                _require_no_carried_tail(residual)
+                return (
+                    _sequence_parallel_forward(
+                        self, positions, hidden_states, state.streaming_collectives
+                    ),
+                    None,
+                )
             return _fused_sequence_parallel_forward(
                 self,
                 positions,

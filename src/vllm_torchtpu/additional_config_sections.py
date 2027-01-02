@@ -52,7 +52,9 @@ ATTN_BATCHED_RPA_KEY = "tpu_attn_batched_rpa"
 # platforms/tpu_platform.py and worker/tpu_worker.py.
 DEFER_KV_CONNECTOR_INIT_KEY = "tpu_defer_kv_connector_init"
 # Sequence parallelism for dense tensor-parallel decoder layers (wired for dense
-# per-channel or per-tensor FP8 Gemma 4), off by default: read with
+# per-channel/per-tensor FP8 or unquantized bf16 Gemma 4; unquantized linears
+# gather bf16 rows without FP8 quantization or the single-shot decode kernel),
+# off by default: read with
 # additional_config_flags.additional_config_bool by platforms/tpu_platform.py and
 # models/vllm/gemma4_patch.py.
 DENSE_SEQUENCE_PARALLEL_KEY = "tpu_dense_sequence_parallel"

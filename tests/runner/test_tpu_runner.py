@@ -14,6 +14,7 @@
 
 import contextlib
 import copy
+import dataclasses
 import inspect
 import weakref
 from collections import defaultdict
@@ -23,7 +24,7 @@ from unittest.mock import MagicMock, Mock, patch
 import numpy as np
 import pytest
 import torch
-from runner_input_test_utils import _FakeTpuEvent, attention_layer_mock
+from runner_input_test_utils import _FakeTpuEvent, _make_runner, attention_layer_mock
 from runner_output_test_utils import (
     _assert_same_logprobs_lists,
     _blocking_logprobs_lists,
@@ -34,6 +35,7 @@ from vllm.config import (
     ModelConfig,
     ParallelConfig,
     SchedulerConfig,
+    SpeculativeConfig,
     VllmConfig,
 )
 from vllm.distributed.kv_transfer import kv_transfer_state
@@ -46,6 +48,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
 )
+from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
@@ -53,7 +57,15 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     UniformTypeKVCacheSpecs,
 )
+from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.request import RequestStatus
 
+from tests.scheduler_test_utils import (
+    _GLM4_MOE_MTP,
+    _build_real_scheduler,
+    _local_model_config,
+    _make_real_request,
+)
 from vllm_torchtpu.distributed.kv_transfer.tpu_connector_stats import (
     TpuKVConnectorStats,
 )
@@ -83,6 +95,7 @@ from vllm_torchtpu.runner import spec_warmup, tpu_runner
 from vllm_torchtpu.runner import utils as runner_utils_module
 from vllm_torchtpu.runner.candidate_sampling import NARROW_MAX_TOPK
 from vllm_torchtpu.runner.model_adapters import ModelHooks
+from vllm_torchtpu.runner.prefill_only_padding import strip_prefill_only_padding
 from vllm_torchtpu.runner.speculative_decoding_manager import (
     SpeculativeDecodingManager,
 )
@@ -4692,6 +4705,7 @@ def test_zero_token_step_settles_async_results(has_kv_transfer):
     runner = SimpleNamespace(
         execute_model_state=None,
         _adaptive_verification=None,
+        _mtp_prefill_only=False,
         _update_states=lambda _so: None,
         _routed_experts=None,
         scheduler_config=SimpleNamespace(async_scheduling=True),
@@ -5427,6 +5441,137 @@ def test_precompile_timed_and_sample_tokens_share_dynamo_trace():
         assert torch.is_grad_enabled()
     assert grad_states == [False]
     assert counter.frame_count == 1
+
+
+@pytest.mark.parametrize(
+    ("method_name", "use_greedy_owner"),
+    [
+        ("_precompile_compute_selected_logits", False),
+        ("_precompile_compute_top_tokens", True),
+    ],
+)
+def test_precompile_selected_logits_includes_spec_verify_rows(
+    monkeypatch, method_name: str, use_greedy_owner: bool
+):
+    """Selected-logits precompile warms verify token buckets alongside req buckets."""
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda _out: None)
+
+    def _run(
+        *,
+        num_spec_tokens: int,
+        max_num_reqs: int,
+        num_reqs_paddings: list[int],
+        num_tokens_paddings: list[int],
+        mtp_prefill_only: bool = False,
+    ) -> list[tuple[int, int]]:
+        seen: list[tuple[int, int]] = []
+
+        def _capture(h: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
+            seen.append((h.shape[0], idx.shape[0]))
+            return torch.zeros((idx.shape[0], 4), dtype=h.dtype)
+
+        runner = SimpleNamespace(
+            model_config=SimpleNamespace(get_hidden_size=lambda: 16),
+            speculative_config=(
+                SimpleNamespace(num_speculative_tokens=num_spec_tokens)
+                if num_spec_tokens > 0
+                else None
+            ),
+            _mtp_prefill_only=mtp_prefill_only,
+            max_num_reqs=max_num_reqs,
+            num_reqs_paddings=num_reqs_paddings,
+            num_tokens_paddings=num_tokens_paddings,
+            _hidden_states_dtype=torch.bfloat16,
+            device=torch.device("cpu"),
+            _precompile_timed=lambda _name: contextlib.nullcontext(),
+            _greedy_head_owner=SimpleNamespace() if use_greedy_owner else None,
+            pcp_manager=None,
+            compute_selected_logits=_capture,
+            compute_selected_top_tokens=_capture,
+        )
+        if num_spec_tokens > 0 and not mtp_prefill_only:
+            max_target_rows = tpu_runner._get_padded_token_len(
+                num_tokens_paddings,
+                min(max_num_reqs * (num_spec_tokens + 1), num_tokens_paddings[-1]),
+            )
+            runner.structured_decoding_manager = SimpleNamespace(
+                target_grammar_bitmask_cpu=torch.zeros((max_target_rows, 1))
+            )
+        runner._verify_logits_paddings = TPUModelRunner._verify_logits_paddings.__get__(
+            runner
+        )
+        getattr(TPUModelRunner, method_name)(runner)
+        return seen
+
+    seen_nospec = _run(
+        num_spec_tokens=0,
+        max_num_reqs=128,
+        num_reqs_paddings=[8, 16, 32, 64, 128],
+        num_tokens_paddings=[128, 512],
+    )
+    assert max(r for _, r in seen_nospec) == 128
+    assert (512, 256) not in seen_nospec
+    assert (512, 512) not in seen_nospec
+
+    seen_prefill_only = _run(
+        num_spec_tokens=2,
+        max_num_reqs=128,
+        num_reqs_paddings=[8, 16, 32, 64, 128],
+        num_tokens_paddings=[128, 512],
+        mtp_prefill_only=True,
+    )
+    assert max(r for _, r in seen_prefill_only) == 128
+    assert (512, 512) not in seen_prefill_only
+
+    # K=2 with 128 max_num_reqs caps verify logits at 384 -> padded to 512.
+    seen_k2 = _run(
+        num_spec_tokens=2,
+        max_num_reqs=128,
+        num_reqs_paddings=[8, 16, 32, 64, 128],
+        num_tokens_paddings=[128, 512],
+    )
+    assert (128, 128) in seen_k2
+    assert max(r for t, r in seen_k2 if t == 128) == 128
+    assert (512, 512) in seen_k2
+    assert (512, 256) not in seen_k2
+
+    # Non-power-of-2 max_num_reqs and token bucket (100, 384): K=2 -> 300 -> 384.
+    seen_non_pow2 = _run(
+        num_spec_tokens=2,
+        max_num_reqs=100,
+        num_reqs_paddings=[8, 16, 32, 64, 100],
+        num_tokens_paddings=[128, 384, 512],
+    )
+    assert (128, 100) in seen_non_pow2
+    assert (128, 128) in seen_non_pow2
+    assert max(r for t, r in seen_non_pow2 if t == 128) == 128
+    assert (384, 384) in seen_non_pow2
+    assert (512, 384) in seen_non_pow2
+    assert (512, 512) not in seen_non_pow2
+
+    # Non-power-of-two token bucket below max_num_reqs absent from req paddings
+    # must warm both verify rows (384) and the covering req bucket (512).
+    seen_below_max_reqs = _run(
+        num_spec_tokens=2,
+        max_num_reqs=512,
+        num_reqs_paddings=[8, 16, 32, 64, 128, 256, 512],
+        num_tokens_paddings=[128, 384, 512],
+    )
+    assert (384, 384) in seen_below_max_reqs
+    assert (384, 512) in seen_below_max_reqs
+
+    # Token bucket below MIN_NUM_SEQS (< 8) must warm both verify rows (4)
+    # and the smallest request bucket (8). Bucket 1 is never a verify logits
+    # length (needs at least one draft plus its bonus), so (t, 1) is skipped.
+    seen_below_min_seqs = _run(
+        num_spec_tokens=2,
+        max_num_reqs=128,
+        num_reqs_paddings=[8, 16, 32, 64, 128],
+        num_tokens_paddings=[1, 4, 128, 512],
+    )
+    assert (4, 4) in seen_below_min_seqs
+    assert (4, 8) in seen_below_min_seqs
+    assert all(r != 1 for _, r in seen_below_min_seqs)
 
 
 def test_precompile_substitute_placeholder_token_matches_2d_sampled_tokens(monkeypatch):
@@ -6278,6 +6423,78 @@ def test_async_spec_glue_precompile_covers_every_step(monkeypatch):
             ) in warmed_subtract, (num_verify, total)
 
 
+@pytest.mark.parametrize(
+    ("method_name", "use_greedy_owner"),
+    [
+        ("_precompile_compute_selected_logits", False),
+        ("_precompile_compute_top_tokens", True),
+    ],
+)
+def test_selected_logits_precompile_covers_every_spec_step(
+    monkeypatch, method_name: str, use_greedy_owner: bool
+):
+    """Every step a served spec-decode batch can take hands selected-logits
+    and top-tokens a (num_tokens, final_logits_indices.shape[0]) pair that
+    precompile warmed, verified against real `get_spec_decode_metadata`."""
+    from runner_input_test_utils import _fresh_metadata_manager
+
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda _out: None)
+
+    runner = _glue_runner()
+    K = runner.speculative_config.num_speculative_tokens
+    pads = runner.num_tokens_paddings
+    warmed: set[tuple[int, int]] = set()
+
+    def _capture(h: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
+        warmed.add((h.shape[0], idx.shape[0]))
+        return torch.zeros((idx.shape[0], 4), dtype=h.dtype)
+
+    runner.model_config = SimpleNamespace(get_hidden_size=lambda: 16)
+    runner.num_reqs_paddings = tpu_runner._get_req_paddings(
+        tpu_runner.MIN_NUM_SEQS, runner.max_num_reqs
+    )
+    runner._hidden_states_dtype = torch.bfloat16
+    runner._greedy_head_owner = SimpleNamespace() if use_greedy_owner else None
+    runner.pcp_manager = None
+    runner.compute_selected_logits = _capture
+    runner.compute_selected_top_tokens = _capture
+
+    getattr(TPUModelRunner, method_name)(runner)
+
+    manager = _fresh_metadata_manager(
+        torch.device("cpu"), torch.zeros(pads[-1], dtype=torch.int32), pads
+    )
+    counts = [11, 15, *range(20, 32), 34, 35, *range(38, 49), 1, 8, 33]
+    for num_verify in counts:
+        verify_tokens = num_verify * (1 + K)
+        totals = [verify_tokens] + [t for t in pads if t > verify_tokens]
+        for total in totals:
+            num_tokens = tpu_runner._get_padded_token_len(pads, total)
+            num_reqs = num_verify + (total > verify_tokens)
+            if num_reqs > runner.scheduler_config.max_num_seqs:
+                continue
+            drafts = [K] * num_verify
+            scheduled = [1 + K] * num_verify
+            if total > verify_tokens:
+                drafts.append(0)
+                scheduled.append(total - verify_tokens)
+            md = manager.get_spec_decode_metadata(
+                num_draft_tokens=np.array(drafts, dtype=np.int32),
+                cu_num_scheduled_tokens=np.cumsum(np.array(scheduled, dtype=np.int32)),
+                padded_num_reqs=tpu_runner._get_padded_num_reqs_with_upper_limit(
+                    num_reqs, runner.max_num_reqs
+                ),
+            )
+            num_rows = md.final_logits_indices.shape[0]
+            assert (num_tokens, num_rows) in warmed, (
+                method_name,
+                num_verify,
+                total,
+                num_tokens,
+                num_rows,
+            )
+
+
 def test_async_spec_glue_precompile_skips_single_logits_row(monkeypatch):
     """A token bucket of 1 (`compile_sizes` can hold 1) is never a verify
     logits length: a verify step has at least two logits rows, and the extract
@@ -6429,3 +6646,264 @@ def test_load_model_checks_the_draft_replays_dp_embedding_lookups(
         TPUModelRunner.load_model(runner)
         assert events == [*loaded, "load_model"]
         assert runner._dp_vocab_logits is (over_dp and not speculative)
+
+
+def test_strip_prefill_only_padding_returns_shallow_copy_without_mutating():
+    """`strip_prefill_only_padding` trims all-`-1` placeholder rows crossing a
+    prompt boundary for `scheduled_new_reqs` (including `prompt_embeds` with
+    `prompt_token_ids=None`), leaving cached requests, non-`-1` drafts,
+    decode/verify steps, intermediate/exact-end prefill chunks, and the
+    original SchedulerOutput untouched."""
+
+    @dataclasses.dataclass
+    class _FakeSchedulerOutput:
+        scheduled_new_reqs: list
+        scheduled_cached_reqs: object
+        num_scheduled_tokens: dict[str, int]
+        total_num_scheduled_tokens: int
+        scheduled_spec_decode_tokens: dict[str, list[int]]
+
+    new_reqs = [
+        SimpleNamespace(
+            req_id="r_new",
+            num_computed_tokens=0,
+            prompt_len=4,
+            prompt_token_ids=[1, 2, 3, 4],
+        ),
+        SimpleNamespace(
+            req_id="r_embeds",
+            num_computed_tokens=7,
+            prompt_len=8,
+            prompt_token_ids=None,
+        ),
+        SimpleNamespace(
+            req_id="r_resumed",
+            num_computed_tokens=9,
+            prompt_len=10,
+            prompt_token_ids=list(range(10)),
+        ),
+        SimpleNamespace(
+            req_id="r_skip",
+            num_computed_tokens=10,
+            prompt_len=10,
+            prompt_token_ids=list(range(10)),
+        ),
+        SimpleNamespace(
+            req_id="r_real_draft",
+            num_computed_tokens=9,
+            prompt_len=10,
+            prompt_token_ids=list(range(10)),
+        ),
+        SimpleNamespace(
+            req_id="r_decode",
+            num_computed_tokens=10,
+            prompt_len=10,
+            prompt_token_ids=list(range(10)),
+        ),
+        SimpleNamespace(
+            req_id="r_mid_prefill",
+            num_computed_tokens=0,
+            prompt_len=10,
+            prompt_token_ids=list(range(10)),
+        ),
+        SimpleNamespace(
+            req_id="r_exact_end",
+            num_computed_tokens=6,
+            prompt_len=10,
+            prompt_token_ids=list(range(10)),
+        ),
+    ]
+    cached = SimpleNamespace(
+        req_ids=["r_cached"],
+        num_computed_tokens=[9],
+    )
+    orig_num = {
+        "r_new": 6,
+        "r_embeds": 3,
+        "r_resumed": 4,
+        "r_skip": 3,
+        "r_real_draft": 4,
+        "r_decode": 4,
+        "r_mid_prefill": 4,
+        "r_exact_end": 4,
+        "r_cached": 4,
+    }
+    orig_spec = {
+        "r_new": [-1, -1],
+        "r_embeds": [-1, -1],
+        "r_resumed": [-1, -1, -1],
+        "r_skip": [-1, -1, -1],
+        "r_real_draft": [42, -1, -1],
+        "r_decode": [-1, -1, -1],
+        "r_mid_prefill": [-1],
+        "r_exact_end": [-1],
+        "r_cached": [-1, -1, -1],
+    }
+    sched = _FakeSchedulerOutput(
+        scheduled_new_reqs=new_reqs,
+        scheduled_cached_reqs=cached,
+        num_scheduled_tokens=dict(orig_num),
+        total_num_scheduled_tokens=36,
+        scheduled_spec_decode_tokens=dict(orig_spec),
+    )
+
+    out = strip_prefill_only_padding(sched)
+    assert out is not sched
+    # Original SchedulerOutput is untouched.
+    assert sched.num_scheduled_tokens == orig_num
+    assert sched.total_num_scheduled_tokens == 36
+    assert sched.scheduled_spec_decode_tokens == orig_spec
+    # Trimmed: r_new (0+6>4, 0+6-2<=4), r_embeds (7+3>8, 7+3-2<=8 with
+    # prompt_token_ids=None), and r_resumed (9+4>10, 9+4-3<=10).
+    # Kept: r_skip (n == len(drafts)), r_real_draft (non--1 draft),
+    # r_decode (10+4-3=11 > 10), r_mid_prefill (0+4=4 <= 10),
+    # r_exact_end (6+4==10), and r_cached (not in scheduled_new_reqs).
+    assert out.num_scheduled_tokens == {
+        "r_new": 4,
+        "r_embeds": 1,
+        "r_resumed": 1,
+        "r_skip": 3,
+        "r_real_draft": 4,
+        "r_decode": 4,
+        "r_mid_prefill": 4,
+        "r_exact_end": 4,
+        "r_cached": 4,
+    }
+    assert out.total_num_scheduled_tokens == 29
+    assert set(out.scheduled_spec_decode_tokens) == {
+        "r_skip",
+        "r_real_draft",
+        "r_decode",
+        "r_mid_prefill",
+        "r_exact_end",
+        "r_cached",
+    }
+    assert out.scheduled_spec_decode_tokens["r_skip"] == [-1, -1, -1]
+    assert out.scheduled_spec_decode_tokens["r_real_draft"] == [42, -1, -1]
+    assert out.scheduled_spec_decode_tokens["r_decode"] == [-1, -1, -1]
+    assert out.scheduled_spec_decode_tokens["r_mid_prefill"] == [-1]
+    assert out.scheduled_spec_decode_tokens["r_exact_end"] == [-1]
+    assert out.scheduled_spec_decode_tokens["r_cached"] == [-1, -1, -1]
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_execute_model_pcp_mtp_prefill_only_strips_placeholder_padding(
+    async_scheduling,
+):
+    """`execute_model` strips all-`-1` placeholder rows crossing a prompt
+    boundary before the prefill-only MTP check runs, so the step reaches
+    forward instead of raising RuntimeError."""
+    scheduled_tokens = [4, 2]
+    runner = _make_runner(
+        num_computed_tokens=[0, 7],
+        prompt_tokens=[8, 8],
+        scheduled_tokens=scheduled_tokens,
+        token_paddings=[256],
+        mtp_enabled=True,
+        pcp_size=2,
+    )
+    runner.execute_model_state = None
+    runner.scheduler_config.async_scheduling = async_scheduling
+    runner._update_states = lambda _: None
+    runner._unmap_disjoint_async_results = lambda: None
+
+    class ForwardBoundaryReached(Exception):
+        pass
+
+    seen: list[object] = []
+
+    def stop_before_forward(sched):
+        seen.append(sched)
+        raise ForwardBoundaryReached
+
+    @dataclasses.dataclass
+    class _FakeSchedulerOutput:
+        total_num_scheduled_tokens: int
+        num_scheduled_tokens: dict[str, int]
+        scheduled_new_reqs: list
+        scheduled_cached_reqs: object
+        scheduled_spec_decode_tokens: dict[str, list[int]]
+        scheduled_encoder_inputs: dict
+
+    runner._reorder_batch_for_rpa = stop_before_forward
+    sched = _FakeSchedulerOutput(
+        total_num_scheduled_tokens=sum(scheduled_tokens),
+        num_scheduled_tokens={"req0": 4, "req1": 2},
+        scheduled_new_reqs=[
+            SimpleNamespace(req_id="req1", num_computed_tokens=7, prompt_len=8)
+        ],
+        scheduled_cached_reqs=SimpleNamespace(
+            req_ids=["req0"], num_computed_tokens=[0]
+        ),
+        scheduled_spec_decode_tokens={"req1": [-1]},
+        scheduled_encoder_inputs={},
+    )
+    with pytest.raises(ForwardBoundaryReached):
+        TPUModelRunner.execute_model(runner, sched)
+    assert seen[0].num_scheduled_tokens["req1"] == 1
+    assert seen[0].scheduled_spec_decode_tokens == {}
+
+
+@pytest.fixture(scope="module")
+def _scheduler_model_config(tmp_path_factory):
+    return _local_model_config(tmp_path_factory, config_dict=_GLM4_MOE_MTP)
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_strip_prefill_only_padding_real_scheduler_rollback(
+    _scheduler_model_config, async_scheduling
+):
+    """Strip a real padded step emitted by `Scheduler` / `AsyncScheduler` and
+    verify `update_from_output` rolls `num_computed_tokens` back to the prompt
+    length and clears `num_output_placeholders`."""
+    num_spec_tokens = 2
+    scheduler, hasher = _build_real_scheduler(
+        _scheduler_model_config,
+        scheduler_cls=AsyncScheduler if async_scheduling else Scheduler,
+        num_blocks=64,
+        max_num_seqs=4,
+        max_num_batched_tokens=64,
+        async_scheduling=async_scheduling,
+        speculative_config=SpeculativeConfig(
+            method="mtp",
+            num_speculative_tokens=num_spec_tokens,
+            target_model_config=_scheduler_model_config,
+            target_parallel_config=ParallelConfig(),
+            disable_eagle_block_drop=True,
+        ),
+    )
+    shared = list(range(500, 548))
+    seed = _make_real_request("seed", 48, hasher, shared_prefix=shared)
+    scheduler.add_request(seed)
+    scheduler.schedule()
+    assert seed.num_computed_tokens == 48
+    scheduler.finish_requests("seed", RequestStatus.FINISHED_ABORTED)
+
+    req = _make_real_request("req1", 49, hasher, shared_prefix=shared)
+    scheduler.add_request(req)
+    sched_out = scheduler.schedule()
+    assert [nrd.req_id for nrd in sched_out.scheduled_new_reqs] == ["req1"]
+    assert sched_out.scheduled_spec_decode_tokens == {"req1": [-1] * num_spec_tokens}
+    assert sched_out.num_scheduled_tokens["req1"] == 1 + num_spec_tokens
+
+    trimmed = strip_prefill_only_padding(sched_out)
+    assert trimmed is not sched_out
+    assert trimmed.num_scheduled_tokens["req1"] == 1
+    assert trimmed.total_num_scheduled_tokens == 1
+    assert trimmed.scheduled_spec_decode_tokens == {}
+    assert sched_out.num_scheduled_tokens["req1"] == 1 + num_spec_tokens
+    assert sched_out.scheduled_spec_decode_tokens == {"req1": [-1] * num_spec_tokens}
+
+    scheduler.update_from_output(
+        sched_out,
+        ModelRunnerOutput(
+            req_ids=["req1"],
+            sampled_token_ids=[[99]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[None],
+        ),
+    )
+    assert req.num_computed_tokens == 49
+    assert req.num_output_placeholders == 0
+    assert list(req.output_token_ids) == [99]
