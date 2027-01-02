@@ -28,13 +28,13 @@ from tests.offload.test_raiden_store_offload import (
 from vllm_torchtpu.offload.raiden_write_back import WriteBackPolicy, WriteBackScheduler
 
 
-def _pool(free_order, hashed=()):
+def _pool(free_order, hashed=(), num_blocks=16):
     """A block pool whose (real) free queue hands out ``free_order`` first.
     Its `blocks` have no hash except ``hashed`` (prefix-cache committed)."""
     from vllm.v1.core.kv_cache_utils import FreeKVCacheBlockQueue, KVCacheBlock
 
     queue = FreeKVCacheBlockQueue([KVCacheBlock(bid) for bid in free_order])
-    blocks = [KVCacheBlock(bid) for bid in range(16)]
+    blocks = [KVCacheBlock(bid) for bid in range(num_blocks)]
     for bid in hashed:
         blocks[bid].block_hash = f"h{bid}".encode()
     return SimpleNamespace(free_block_queue=queue, blocks=blocks)
@@ -277,10 +277,11 @@ class TestWriteBackScheduling(unittest.TestCase):
         self.assertEqual(sched._write_back.owners, {})
 
 
-def _real_wb(policy):
+def _real_wb(policy, num_blocks=3, staging_blocks=0):
     """The connector scheduler on the real upstream base (not patched), one
-    request of three full blocks (5, 6, 7) computed and finished, over a
-    manager whose prepare_store calls are recorded."""
+    request of `num_blocks` full blocks (5, 6, 7, ...) computed and finished,
+    over a manager whose prepare_store and on_store_job_cancelled calls are
+    recorded; `staging_blocks` staging rows if set."""
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.core.kv_cache_utils import KVCacheBlock
     from vllm.v1.core.sched.output import SchedulerOutput
@@ -289,26 +290,30 @@ def _real_wb(policy):
     from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
 
     block = 16
-    manager = make_manager(FakeKVCacheStore())
+    manager = make_manager(FakeKVCacheStore(), num_blocks=max(8, num_blocks))
     manager.prepare_store = MagicMock(wraps=manager.prepare_store)
+    manager.on_store_job_cancelled = MagicMock(wraps=manager.on_store_job_cancelled)
     spec, vllm_config, kv_cache_config = base._make_scheduler_args(
         manager, block_size=block
     )
     spec.extra_config = {"store_policy": {"mode": "write_back", **policy}}
+    spec.staging_blocks = staging_blocks
+    spec.world_size = 2
     sched = TPURaidenOffloadingScheduler(spec, vllm_config, kv_cache_config)
-    req = base._make_hashed_request("a", 3 * block + 1, block)
+    req = base._make_hashed_request("a", num_blocks * block + 1, block)
     sched.on_new_request(req)
     sched.get_num_new_matched_tokens(req, 0)
-    blocks = [KVCacheBlock(b) for b in (5, 6, 7, 8)]
+    block_ids = list(range(5, 5 + num_blocks + 1))
+    blocks = [KVCacheBlock(b) for b in block_ids]
     sched.update_state_after_alloc(req, KVCacheBlocks(blocks=(blocks,)), 0)
     out = SchedulerOutput.make_empty()
-    out.scheduled_new_reqs = [SimpleNamespace(req_id="a", block_ids=([5, 6, 7, 8],))]
-    out.num_scheduled_tokens = {"a": 3 * block + 1}
+    out.scheduled_new_reqs = [SimpleNamespace(req_id="a", block_ids=(block_ids,))]
+    out.num_scheduled_tokens = {"a": num_blocks * block + 1}
     sched.build_connector_meta(out)
-    req.num_computed_tokens = 3 * block + 1
+    req.num_computed_tokens = num_blocks * block + 1
     req.status = RequestStatus.FINISHED_STOPPED
     sched.request_finished(req)
-    keys = [base.make_offload_key(req.block_hashes[i], 0) for i in range(3)]
+    keys = [base.make_offload_key(req.block_hashes[i], 0) for i in range(num_blocks)]
     return sched, manager, keys
 
 
@@ -562,6 +567,45 @@ class TestWriteBackOnTheRealBase(unittest.TestCase):
         self._check_uncommitted_tail_is_not_held(
             aborted=True, **self._BLOCK_LATE_HOLD_ALL
         )
+
+    def test_late_store_under_staging_keeps_the_holders_window_blocks(self):
+        # Served policy with 64 staging rows. Holder "a" has 101 keyed blocks
+        # (5..105); in one step block 5 is reallocated (a late store) and the
+        # other 100 are in the window. The urgent job must carry block 5
+        # only: with the window chunks it needs 101 rows, does not fit the 64
+        # free ones and is cancelled whole, dropping 100 chunks nothing reused.
+        from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+        from vllm.v1.core.kv_cache_utils import KVCacheBlock
+
+        n = 101
+        policy = {**self._BLOCK_LATE_HOLD_ALL, "window_blocks": n - 1}
+        sched, manager, keys = _real_wb(policy, num_blocks=n, staging_blocks=64)
+        held = list(range(5, 5 + n))
+        elsewhere = list(range(120, 120 + n))
+        sched.bind_gpu_block_pool(_pool(elsewhere + held, hashed=held, num_blocks=256))
+        sched.build_connector_meta(_finished_step({"a"}))
+        self.assertEqual(sched._write_back.blocks["a"], set(held))
+        # Block 5 goes to another request (its hash is reset); 6..105 lead
+        # the free queue.
+        other = base._make_hashed_request("b", 16 + 1, 16, first_token=50_000)
+        sched.update_state_after_alloc(
+            other, KVCacheBlocks(blocks=([KVCacheBlock(5), KVCacheBlock(110)],)), 0
+        )
+        sched.bind_gpu_block_pool(
+            _pool(held[1:] + elsewhere, hashed=held[1:], num_blocks=256)
+        )
+        meta = sched.build_connector_meta(_finished_step())
+        ((urgent_blocks, rows),) = meta.staging_urgent_packs.values()
+        self.assertEqual((urgent_blocks, len(rows)), ([5], 1))
+        manager.on_store_job_cancelled.assert_not_called()
+        self.assertEqual(sched._write_back.blocks["a"], set(held[1:]))
+        # The next step stores the window chunks through the fenced path.
+        sched.build_connector_meta(_finished_step())
+        manager.on_store_job_cancelled.assert_not_called()
+        self.assertNotIn("a", sched._write_back.blocks)
+        # The urgent part and the queued window parts hold every chunk.
+        staged = [k for p in sched._staged._parts.values() for k in p.keys]
+        self.assertEqual(sorted(staged), sorted(keys))
 
     def test_block_taken_by_a_request_waiting_for_its_load_drops_the_holder(self):
         # A request parked in WAITING_FOR_REMOTE_KVS is not in the scheduler

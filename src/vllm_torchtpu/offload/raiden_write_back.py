@@ -471,7 +471,7 @@ class WriteBackScheduler:
         c["blocks_left_queue"] += len(reused)
         bpc = self._blocks_per_chunk
         picked = self._window_blocks()
-        urgent: set[str] = set()
+        late_picked: dict[str, set[int]] = {}
         if self.policy.late_store and reused:
             # Reallocated this step before the window reached them: store now.
             # Holders registered this step are skipped (their last forward may
@@ -484,9 +484,14 @@ class WriteBackScheduler:
                 for req_id in self.owners.get(bid, ()):
                     if req_id in new_holders:
                         continue
-                    picked.setdefault(req_id, set()).add(bid)
-                    urgent.add(req_id)
-            c["late_store_requests"] += len(urgent)
+                    late_picked.setdefault(req_id, set()).add(bid)
+            c["late_store_requests"] += len(late_picked)
+        # A late holder stores only its late blocks this step and keeps its
+        # window blocks held for a later step: its store job is urgent, and
+        # under staging an urgent job that does not fit the free rows is
+        # cancelled whole, which would drop window blocks nothing reused.
+        picked.update(late_picked)
+        urgent = set(late_picked)
         release = self._forget_blocks(reused - set().union(*picked.values()))
         allowed: dict[str, set] = {}
         for req_id, bids in picked.items():
