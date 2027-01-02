@@ -243,3 +243,24 @@ def test_fp8_round_trip_tol_reciprocal_ulps(dtype: torch.dtype) -> None:
 
     with pytest.raises(ValueError, match="non-negative"):
         fp8_round_trip_tol(x, reciprocal_ulps=-0.1)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_quantized_all_gather_packed_bit_exact(dtype: torch.dtype) -> None:
+    """Packed FP8 all-gather uses a single int8 collective and is bit-exact."""
+    torch.manual_seed(42)
+    rows_per_rank = 16
+    hidden = 512
+    world_size = 4
+    x = torch.randn(rows_per_rank, hidden, dtype=dtype)
+    x[3].zero_()
+
+    unpacked_group = _RecordingGroup(world_size=world_size)
+    packed_group = _RecordingGroup(world_size=world_size)
+    out_unpacked = quantized_all_gather(x, unpacked_group, packed=False)
+    out_packed = quantized_all_gather(x, packed_group, packed=True)
+
+    assert len(packed_group.calls) == 1
+    assert packed_group.calls == [((rows_per_rank, hidden + 128), torch.int8, 0)]
+    assert out_packed.dtype == dtype
+    assert torch.equal(out_packed, out_unpacked)

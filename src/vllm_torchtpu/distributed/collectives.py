@@ -38,18 +38,32 @@ def all_to_all(x: torch.Tensor, group: "GroupCoordinator") -> torch.Tensor:
     return out
 
 
-def quantized_all_gather(x: torch.Tensor, group: "GroupCoordinator") -> torch.Tensor:
+_PACKED_SCALE_TAIL_BYTES = 128
+
+
+def quantized_all_gather(
+    x: torch.Tensor,
+    group: "GroupCoordinator",
+    *,
+    packed: bool | None = None,
+) -> torch.Tensor:
     """All-gather `x` along its leading axis as per-row FP8 with float32 scales.
+
+    When ``packed`` (or ``TPU_QUANTIZED_ALL_GATHER_PACKED``) is enabled for 2-D
+    inputs, the float32 per-row scales are packed into a 128-byte-aligned tail
+    of the int8 payload so rows and scales travel in a single ``all_gather``.
 
     Args:
         x: Activations this rank holds, rows on the leading axis.
         group: Group whose `all_gather` joins the ranks' rows.
+        packed: Override ``envs.TPU_QUANTIZED_ALL_GATHER_PACKED`` when set.
 
     Returns:
         The gathered rows, restored to `x.dtype`.
     """
     # Lazy import: importing layers.core.quantization runs layers/__init__.py,
     # which loads cp_mla_attention -> distributed.collectives (import cycle).
+    from vllm_torchtpu import envs  # noqa: PLC0415
     from vllm_torchtpu.layers.core.quantization import (  # noqa: PLC0415
         dequantize_tensor,
         quantize_tensor,
@@ -59,6 +73,28 @@ def quantized_all_gather(x: torch.Tensor, group: "GroupCoordinator") -> torch.Te
     # not overflow 1.0 / scale to inf (turning zeros into NaN) or underflow.
     work_x = x.to(torch.float32) if x.dtype == torch.float16 else x
     quantized, scale = quantize_tensor(work_x, quant_dtype=torch.float8_e4m3fn, axis=-1)
+    use_packed = envs.TPU_QUANTIZED_ALL_GATHER_PACKED if packed is None else packed
+    if use_packed and x.ndim == 2:
+        hidden = quantized.shape[-1]
+        scale_bytes = scale.contiguous().view(torch.int8)
+        pad_tail = torch.zeros(
+            (quantized.shape[0], _PACKED_SCALE_TAIL_BYTES - scale_bytes.shape[-1]),
+            dtype=torch.int8,
+            device=quantized.device,
+        )
+        payload = torch.cat(
+            [quantized.view(torch.int8), scale_bytes, pad_tail], dim=-1
+        )
+        gathered = group.all_gather(payload, dim=0)
+        rows = gathered.narrow(-1, 0, hidden)
+        scales = (
+            gathered.narrow(-1, hidden, scale_bytes.shape[-1])
+            .contiguous()
+            .view(torch.float32)
+        )
+        return dequantize_tensor(
+            rows.view(torch.float8_e4m3fn), scales, axis=-1, out_dtype=x.dtype
+        )
     # The FP8 payload travels as int8, which every collective group carries.
     rows = group.all_gather(quantized.view(torch.int8), dim=0)
     scales = group.all_gather(scale, dim=0)
