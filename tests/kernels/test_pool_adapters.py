@@ -14,6 +14,7 @@
 """TPU roundtrip tests for the unified-pool region adapters."""
 
 import contextlib
+import re
 
 import jax
 import jax.numpy as jnp
@@ -21,6 +22,7 @@ import numpy as np
 import pytest
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
+from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
 
 from vllm_torchtpu.kernels import pool_adapters
 
@@ -28,6 +30,8 @@ from vllm_torchtpu.kernels import pool_adapters
 # kv_packing, padded_head) with packing 2.
 NB, BS, KH, PACK, LANES = 4, 64, 2, 2, 128
 TOK_BYTES = KH * PACK * LANES * 2  # bf16 pool
+# The TPU `pltpu.get_tpu_info()` describes on a host without one.
+_TPU7X = AbstractMesh((), (), (), abstract_device=AbstractDevice("TPU7x", 1, "tpu"))
 
 
 def _pool():
@@ -35,6 +39,26 @@ def _pool():
     return jnp.asarray(
         rng.standard_normal((NB, BS, KH, PACK, LANES)), dtype=jnp.bfloat16
     )
+
+
+def _indices(pairs):
+    return (
+        jnp.asarray([s for s, _ in pairs], dtype=jnp.int32),
+        jnp.asarray([d for _, d in pairs], dtype=jnp.int32),
+    )
+
+
+@contextlib.contextmanager
+def _interpret_on_host(**interpret_params):
+    """Pallas's TPU interpret mode, pinned to the CPU device, which it needs
+    even where the default device is a TPU, with the kernels sized for
+    tpu7x. With `detect_races=True` a DMA race raises."""
+    with (
+        jax.default_device(jax.devices("cpu")[0]),
+        use_abstract_mesh(_TPU7X),
+        pltpu.force_tpu_interpret_mode(pltpu.InterpretParams(**interpret_params)),
+    ):
+        yield
 
 
 @pytest.mark.tpu_test
@@ -107,27 +131,14 @@ def test_copy_blocks(debug_checks):
 def test_copy_blocks_replaces_a_pair_outside_the_pool_by_the_null_pair(mode):
     """The real copy kernel, on TPU or in Pallas's TPU interpret mode on the
     host (which raises on a block index outside the pool): each pair that
-    joins a live block to an index outside the pool copies nothing. The
-    interpret run is pinned to the CPU device, which it needs even where the
-    default device is a TPU."""
-    interpret = mode == "interpret"
-    with (
-        jax.default_device(jax.devices("cpu")[0])
-        if interpret
-        else contextlib.nullcontext()
-    ):
+    joins a live block to an index outside the pool copies nothing."""
+    with _interpret_on_host() if mode == "interpret" else contextlib.nullcontext():
         pool = _pool()
         before = np.asarray(pool)
         # Each bad index is joined to a live block, as src and as dst.
         src = jnp.asarray([2, NB, -1, 1, 2**31 - 1, 1], dtype=jnp.int32)
         dst = jnp.asarray([3, 1, 1, NB, 1, -1], dtype=jnp.int32)
-        with (
-            pltpu.force_tpu_interpret_mode(pltpu.InterpretParams())
-            if interpret
-            else contextlib.nullcontext()
-        ):
-            pool = pool_adapters.copy_blocks(pool, src, dst)
-        after = np.asarray(pool)
+        after = np.asarray(pool_adapters.copy_blocks(pool, src, dst))
 
     np.testing.assert_array_equal(after[3], before[2])
     for block in (0, 1, 2):
@@ -160,6 +171,176 @@ def test_copy_blocks_debug_check_raises_on_the_host():
         ):
             copy(pool, jnp.asarray([2, NB], jnp.int32), jnp.asarray([3, 1], jnp.int32))
             jax.effects_barrier()
+
+
+@pytest.mark.parametrize(
+    "pairs, reported",
+    [
+        ([(1, 3), (2, 3)], [(1, 3), (2, 3)]),
+        ([(1, 2), (2, 3)], [(1, 2)]),
+        ([(1, 2), (2, 2)], [(1, 2)]),
+    ],
+    ids=["two-writes-of-a-block", "a-written-block-read", "a-noop-on-a-written-block"],
+)
+def test_copy_blocks_debug_check_raises_on_dependent_pairs(pairs, reported):
+    """With `pl.enable_debug_checks`, on the host: a pair that writes a block
+    another pair of the call reads or writes raises, naming the writing pairs.
+    The repeated `(0, 0)` padding pairs are no such pairs."""
+    with (
+        _interpret_on_host(),
+        pl.enable_debug_checks(True),
+        pytest.raises(
+            (RuntimeError, jax.errors.JaxRuntimeError),
+            match=re.escape(
+                f"{pool_adapters._DEPENDENT_PAIR_MESSAGE}: {len(reported)} pair(s), "
+                f"first ones: {reported}"
+            ),
+        ),
+    ):
+        pool_adapters.copy_blocks_multi([_pool()], *_indices(pairs + [(0, 0), (0, 0)]))
+        jax.effects_barrier()
+
+
+def test_copy_staging_is_an_eighth_of_vmem():
+    """8 MiB on tpu7x, the staging the copy was measured with."""
+    with use_abstract_mesh(_TPU7X):
+        assert pool_adapters._copy_staging_bytes() == 8 << 20
+
+
+@pytest.mark.parametrize(
+    "mode", [pytest.param("tpu", marks=pytest.mark.tpu_test), "interpret"]
+)
+def test_copy_blocks_multi_skips_noop_pairs_and_chunks(mode):
+    # Three pools, 150 live pairs (more than one chunk of staging slots),
+    # interleaved with (j, j) and (0, 0) no-op pads as the callers emit them.
+    with _interpret_on_host() if mode == "interpret" else contextlib.nullcontext():
+        rng = np.random.default_rng(3)
+        nb = 320
+        pools = [
+            jnp.asarray(
+                rng.standard_normal((nb, BS, KH, PACK, LANES)), dtype=jnp.bfloat16
+            )
+            for _ in range(3)
+        ]
+        before = [np.asarray(p) for p in pools]
+        live_src = rng.permutation(np.arange(10, 160))
+        live_dst = rng.permutation(np.arange(160, 310))
+        src, dst = [], []
+        for i, (s, d) in enumerate(zip(live_src, live_dst)):
+            src += [int(s), i % 5]
+            dst += [int(d), i % 5]
+        src += [0] * 12
+        dst += [0] * 12
+
+        out = pool_adapters.copy_blocks_multi(
+            pools, jnp.asarray(src, dtype=jnp.int32), jnp.asarray(dst, dtype=jnp.int32)
+        )
+        out = [np.asarray(got) for got in out]
+
+    for got, want in zip(out, before):
+        want = want.copy()
+        want[live_dst] = want[live_src]
+        np.testing.assert_array_equal(got, want)
+
+
+def _pools(*block_counts):
+    rng = np.random.default_rng(len(block_counts))
+    return [
+        jnp.asarray(rng.standard_normal((nb, BS, KH, PACK, LANES)), dtype=jnp.bfloat16)
+        for nb in block_counts
+    ]
+
+
+def _copied(pools, pairs):
+    """Each pool after the pairs inside its own blocks are copied."""
+    out = []
+    for pool in pools:
+        before = np.asarray(pool)
+        after = before.copy()
+        for s, d in pairs:
+            if 0 <= s < len(before) and 0 <= d < len(before):
+                after[d] = before[s]
+        out.append(after)
+    return out
+
+
+def _stage_slots(monkeypatch, slots):
+    """Sizes `copy_blocks_multi`'s staging to `slots` blocks of `_pools`' per
+    slot buffer; returns the list that records each use of the size."""
+    uses = []
+
+    def staging_bytes():
+        uses.append(slots)
+        return 2 * slots * BS * TOK_BYTES
+
+    monkeypatch.setattr(pool_adapters, "_copy_staging_bytes", staging_bytes)
+    return uses
+
+
+# 7 live pairs among (j, j) and (0, 0) no-ops: in chunks of 3 slots, two full
+# chunks and one of a single pair, so each pool reuses a slot buffer.
+_CHUNKED_PAIRS = [(1, 13), (0, 0), (2, 9), (3, 15), (8, 8), (4, 10), (5, 14)] + [
+    (6, 11),
+    (7, 12),
+    (0, 0),
+]
+_MULTI_CASES = {
+    # Each index outside the pools is joined to a live block, as src and as
+    # dst, around two valid pairs and two no-ops.
+    "out-of-range-pairs": (
+        (8, 8),
+        [(2, 5), (8, 3), (-1, 4), (1, 8), (6, -1)]
+        + [(2**31 - 1, 6), (3, -(2**31)), (7, 1), (4, 4), (0, 0)],
+    ),
+    "no-live-pairs": ((8, 8, 8), [(0, 0), (3, 3), (5, 5), (0, 0)]),
+    "chunk-remainder": ((16, 16, 16), _CHUNKED_PAIRS),
+    # One kernel per pool, each replacing pairs against its own block count:
+    # (7, 2) and (3, 9) copy only in the 10-block pool.
+    "mixed-block-counts": ((6, 10, 6), [(1, 4), (7, 2), (3, 9), (5, 5), (0, 0)]),
+}
+
+
+@pytest.mark.parametrize("case", list(_MULTI_CASES))
+def test_copy_blocks_multi_in_interpret_mode(monkeypatch, case):
+    """The real kernel in Pallas's TPU interpret mode on the host, which
+    raises on a block index outside a pool and, here, on a DMA race: each
+    pool gets exactly the pairs inside its blocks; no-op and replaced pairs
+    copy nothing."""
+    block_counts, pairs = _MULTI_CASES[case]
+    uses = _stage_slots(monkeypatch, 3)
+    with _interpret_on_host(detect_races=True):
+        pools = _pools(*block_counts)
+        want = _copied(pools, pairs)
+        got = pool_adapters.copy_blocks_multi(pools, *_indices(pairs))
+        got = [np.asarray(pool) for pool in got]
+    assert uses
+    assert len(got) == len(want)
+    for g, w in zip(got, want):
+        np.testing.assert_array_equal(g, w)
+
+
+@pytest.mark.parametrize(
+    "block_counts", [(16, 16, 16), (12, 16, 12)], ids=["same-counts", "mixed-counts"]
+)
+def test_copy_blocks_multi_copies_the_same_with_debug_checks(monkeypatch, block_counts):
+    """With `pl.enable_debug_checks` each pool takes the checked per-pair
+    kernel instead of the live-block kernel; both give the same pools. The
+    pairs are valid in every pool and independent: two share a src, and the
+    `(0, 0)` padding pair repeats."""
+    pairs = [(1, 9), (1, 10), (2, 11), (3, 3), (4, 8), (0, 0), (0, 0), (5, 7)]
+    _stage_slots(monkeypatch, 3)
+    with _interpret_on_host(detect_races=True):
+        pools = _pools(*block_counts)
+        want = _copied(pools, pairs)
+        got = {}
+        for debug_checks in (False, True):
+            with pl.enable_debug_checks(debug_checks):
+                out = pool_adapters.copy_blocks_multi(pools, *_indices(pairs))
+                got[debug_checks] = [np.asarray(pool) for pool in out]
+                jax.effects_barrier()
+    for debug_checks, out in got.items():
+        for g, w in zip(out, want):
+            np.testing.assert_array_equal(g, w, err_msg=f"{debug_checks=}")
 
 
 @pytest.mark.tpu_test

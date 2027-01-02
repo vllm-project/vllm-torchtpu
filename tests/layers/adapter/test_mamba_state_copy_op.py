@@ -13,10 +13,11 @@
 # limitations under the License.
 """A host-provided Mamba copy pair with an index outside the pool becomes the
 `(0, 0)` padding pair before the copy kernel, which does no bounds checks, uses
-it: in `pool_adapters.copy_blocks`, which both copy programs call, and in the
-row copy before a manager row expands into kernel blocks. The programs run on
-the host with the Pallas kernel replaced by a NumPy copy, and the tests check
-the pool's bytes: each valid pair copies its row and every other row keeps its
+it: in `pool_adapters.copy_blocks_multi`, which the block copy calls, in
+`pool_adapters.copy_blocks`, which the row copy calls, and in the row copy
+before a manager row expands into kernel blocks. The programs run on the host
+with the Pallas kernels replaced by NumPy copies, and the tests check the
+pool's bytes: each valid pair copies its row and every other row keeps its
 bytes.
 """
 
@@ -30,11 +31,12 @@ import numpy as np
 import pytest
 import torch
 from jax.experimental import pallas as pl
+from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
 
 from tests.distributed.tpu_test_utils import run_in_isolated_process
 from tests.layers.adapter.mamba_state_copy_test_utils import (
-    numpy_copy_blocks,
     numpy_copy_kernel,
+    numpy_copy_live_blocks,
     row_copy_program,
 )
 from vllm_torchtpu.kernels import pool_adapters
@@ -74,6 +76,12 @@ def _rows_pool():
     return jnp.arange(POOL_ROWS * 4 * 3, dtype=jnp.int32).reshape(POOL_ROWS, 4, 3)
 
 
+def _block_copy(pool, src, dst):
+    """The block copy's program on the one pool `pool`."""
+    (new_pool,) = mamba_state_copy_op._copy_fn([pool], src, dst)
+    return new_pool
+
+
 def _after_valid_copies(pool):
     out = np.array(pool)
     for s, d in VALID:
@@ -92,10 +100,13 @@ def test_a_pair_with_an_index_outside_the_pool_becomes_the_null_pair():
 
 
 def test_the_block_copy_moves_its_valid_pairs_and_no_other_row():
-    pool = _rows_pool()
+    """On each of the pools it is given."""
+    pools = [_rows_pool(), -_rows_pool()]
     with numpy_copy_kernel():
-        new_pool, _ = mamba_state_copy_op._copy_fn(pool, *_indices(PAIRS))
-    np.testing.assert_array_equal(np.asarray(new_pool), _after_valid_copies(pool))
+        new_pools = mamba_state_copy_op._copy_fn(pools, *_indices(PAIRS))
+    assert len(new_pools) == len(pools)
+    for pool, new_pool in zip(pools, new_pools):
+        np.testing.assert_array_equal(np.asarray(new_pool), _after_valid_copies(pool))
 
 
 @pytest.mark.parametrize("step_rows", [1, 2, 4], ids=["steps=4", "steps=2", "steps=1"])
@@ -116,13 +127,13 @@ def test_valid_pairs_reach_the_copy_kernel_unchanged():
     programs copy exactly what they copied without it."""
     seen = []
 
-    def kernel(pool, src, dst, in_pool=None):
+    def kernel(pools, src, dst):
         seen.append((src, dst))
-        return numpy_copy_blocks(pool, src, dst)
+        return numpy_copy_live_blocks(pools, src, dst)
 
     src, dst = _indices(VALID + [(0, 0), (9, 9)])
-    with patch.object(pool_adapters, "_copy_blocks_unchecked", kernel):
-        mamba_state_copy_op._copy_fn(_rows_pool(), src, dst)
+    with patch.object(pool_adapters, "_copy_live_blocks", kernel):
+        _block_copy(_rows_pool(), src, dst)
         row_copy_program(num_pools=2, split=2, step_rows=2)(_rows_pool(), src, dst)
     (block_src, block_dst), (row_src, row_dst) = seen
     assert block_src.dtype == block_dst.dtype == jnp.int32
@@ -141,7 +152,7 @@ def test_the_debug_check_reports_a_replaced_pair(program):
     `copy_blocks` on the expanded pool of `POOL_ROWS * steps` kernel-block
     steps, as the marked steps (-1 * steps + offset)."""
     if program == "block":
-        run, num_blocks = mamba_state_copy_op._copy_fn, POOL_ROWS
+        run, num_blocks = _block_copy, POOL_ROWS
         count, first = 6, r"\(10, 3\)"  # the first pair outside, as passed in
     else:
         run = row_copy_program(num_pools=2, split=2, step_rows=2)
@@ -166,10 +177,13 @@ def test_the_debug_check_reports_a_replaced_pair(program):
 
 
 def _tpu_kernels(program, pool):
-    """Lower `program` for TPU from this host; return the text and each
+    """Lower `program` for TPU (tpu7x) from this host; return the text and each
     Pallas kernel's name and serialized body."""
     idx = jax.ShapeDtypeStruct((8,), jnp.int32)
-    lowered = jax.jit(program).trace(pool, idx, idx).lower(lowering_platforms=("tpu",))
+    tpu7x = AbstractDevice("TPU7x", 1, "tpu")
+    with use_abstract_mesh(AbstractMesh((), (), (), abstract_device=tpu7x)):
+        traced = jax.jit(program).trace(pool, idx, idx)
+        lowered = traced.lower(lowering_platforms=("tpu",))
     text = lowered.as_text()
     kernels = []
     for config, name in re.findall(
@@ -184,21 +198,25 @@ def _tpu_kernels(program, pool):
 def test_on_tpu_the_debug_check_is_in_the_copy_kernel(program):
     """A host callback made the copy programs fail to compile on TPU. Lowered
     for TPU, the programs hold only the copy kernel and no callback; with the
-    flag the copy kernel holds the debug check's message, without it not."""
+    flag the copy kernel holds the debug checks' messages, without it not."""
     if program == "block":
-        run, num_blocks = mamba_state_copy_op._copy_fn, POOL_ROWS
+        run, num_blocks = _block_copy, POOL_ROWS
         pool = jax.ShapeDtypeStruct((POOL_ROWS, 16, 2, 2, 128), jnp.bfloat16)
     else:
         run = row_copy_program(num_pools=2, split=2, step_rows=2)
         num_blocks = POOL_ROWS * 2  # the copy runs on the expanded pool
         pool = jax.ShapeDtypeStruct((POOL_ROWS, 4, 16, 2, 2, 128), jnp.bfloat16)
-    message = pool_adapters._replaced_pair_message(num_blocks).encode()
+    messages = [
+        pool_adapters._replaced_pair_message(num_blocks).encode(),
+        pool_adapters._DEPENDENT_PAIR_MESSAGE.encode(),
+    ]
     for flag in (False, True):
         with pl.enable_debug_checks(flag):
             text, kernels = _tpu_kernels(run, pool)
         assert "callback" not in text
         assert [name for name, _ in kernels] == ["_copy_kernel"]
-        assert (message in kernels[0][1]) == flag
+        for message in messages:
+            assert (message in kernels[0][1]) == flag
 
 
 def _copies_with_debug_checks_on_tpu():
