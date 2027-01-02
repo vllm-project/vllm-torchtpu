@@ -239,9 +239,13 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_RELOAD_COMPILED_EXECUTABLE",
     # Only changes LIBTPU_INIT_ARGS, which is hashed on its own.
     "SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES",
-    # A static expert placement permutes expert weights and router tables at
-    # load (layers/adapter/expert_placement.py); shared programs are the unplaced
-    # model's (a model directory with others adds its own compile key factor).
+    # A static permutation placement permutes expert weights and router tables
+    # at load (layers/adapter/expert_placement.py) without changing tensor
+    # shapes or adding ops, so permutation paths keep the raw path env
+    # ignored (a model directory with others adds its own compile key factor).
+    # Replica tables (extra_per_rank > 0) add slot-table operands and expand
+    # local expert shapes, so their layout is hashed separately via
+    # expert_placement.compile_key_factor() below.
     "TPU_EXPERT_PLACEMENT",
     # Pooling: the static pooler is a separate backend="tpu" helper outside the
     # backbone graph, and the KV cap reaches the hash through num_gpu_blocks.
@@ -286,6 +290,9 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # And the routing MoE op (`pallas::routing_moe`), whose body this module
     # builds with `jax_op` around tokamax's kernel.
     "vllm_torchtpu/layers/adapter/routing_moe.py",
+    # And the EPLB LUT op (`pallas::eplb_to_slots`), whose body this module
+    # registers with `jax_op`.
+    "vllm_torchtpu/layers/adapter/expert_placement.py",
     # And the candidate verify ops (`pallas::candidate_verify_*`), whose
     # bodies and the exchange's mesh this module builds with `jax_op`.
     "vllm_torchtpu/layers/adapter/sample/candidate_sampling.py",
@@ -540,6 +547,7 @@ def compute_tpu_compilation_hash(
     global _COMPILE_HASH_COMPUTED
     _COMPILE_HASH_COMPUTED = True
     # Deferred: tpu_info imports Pallas, which this module otherwise avoids.
+    from vllm_torchtpu.layers.adapter import expert_placement
     from vllm_torchtpu.tpu_info import get_libtpu_cache_key
 
     cache_config = vllm_config.cache_config
@@ -600,6 +608,9 @@ def compute_tpu_compilation_hash(
     # not. Without counting the key is unchanged.
     if moe_routing_counts_dir(vllm_config):
         factors["moe_routing_counts"] = True
+    replica_placement = expert_placement.compile_key_factor()
+    if replica_placement is not None:
+        factors["expert_placement_replicas"] = replica_placement
     # A model all-reduce installed at load (tpu_communicator) replaces vLLM's
     # in the compiled programs; without one the key is unchanged.
     model_all_reduce = installed_model_all_reduce()

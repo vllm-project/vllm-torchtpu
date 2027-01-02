@@ -175,3 +175,57 @@ def test_cli_takes_the_table_path_only_as_an_option(tmp_path, capsys):
         builder.main([*map(str, files), "--ep-size", "8"])
     assert "-o/--output" in capsys.readouterr().err
     assert [file.read_bytes() for file in files] == before
+
+
+def test_balance_with_replicas_and_cli_extra_per_rank(tmp_path, capsys):
+    counts = np.stack([_skewed_counts(3), _skewed_counts(4)])
+    counts[:, 0] *= 20  # extreme hotspot on expert 0
+    extra = 2
+    placed = builder.balance_with_replicas(counts, EP, extra_per_rank=extra)
+    local = E // EP + extra
+    per_rank = E // EP
+    for row, ranks in zip(counts, placed, strict=True):
+        assert len(ranks) == EP
+        assert all(len(held) == local and len(set(held)) == local for held in ranks)
+        seen = {e for held in ranks for e in held}
+        assert seen == set(range(E))
+        reps = np.bincount([e for held in ranks for e in held], minlength=E)
+        assert reps[0] == int(reps.max()) and reps[0] > 1
+        linear = row.reshape(EP, per_rank).sum(1)
+        balanced = np.array([sum(row[e] / reps[e] for e in held) for held in ranks])
+        assert balanced.max() / balanced.mean() < linear.max() / linear.mean()
+
+    files = tmp_path / "counts"
+    files.mkdir()
+    _write_counts(files / "routing-counts-dp0-pp0.npz", [0, 1], counts.astype(np.int64))
+    out = tmp_path / "replicas.json"
+    builder.main(
+        [
+            str(files),
+            "-o",
+            str(out),
+            "--ep-size",
+            str(EP),
+            "--extra-per-rank",
+            str(extra),
+        ]
+    )
+    data = json.loads(out.read_text())
+    assert data["extra_per_rank"] == extra
+    placement = expert_placement.parse(data, str(out))
+    assert placement.extra_per_rank == extra
+    assert placement.num_slots() == EP * local
+    assert placement.has_replicas(0) and placement.has_replicas(1)
+    lines = capsys.readouterr().out.splitlines()
+    assert sum("slots=" in line for line in lines) >= 2
+
+
+def test_balance_with_replicas_two_hot_experts_ep2():
+    counts = np.array([[100, 100, 1, 1]], dtype=np.int64)
+    (ranks,) = builder.balance_with_replicas(counts, ep_size=2, extra_per_rank=1)
+    assert all(len(held) == 3 and len(set(held)) == 3 for held in ranks)
+    reps = np.bincount([e for held in ranks for e in held], minlength=4)
+    assert reps.tolist() == [2, 2, 1, 1]
+    linear = counts[0].reshape(2, 2).sum(1)
+    balanced = np.array([sum(counts[0][e] / reps[e] for e in held) for held in ranks])
+    assert balanced.max() / balanced.mean() < linear.max() / linear.mean()

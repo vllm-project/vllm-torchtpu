@@ -174,6 +174,255 @@ def test_grid_rounds_up_over_the_tuned_block(rows, grid):
     assert -(-rows // block) == grid
 
 
+V2_MODES = [
+    pytest.param("rowmax_chunk128", id="chunk128"),
+    pytest.param("rowmax_argmax", id="argmax"),
+    pytest.param("rowmax_argmax_rt32", id="argmax_rt32"),
+]
+
+
+@pytest.mark.parametrize("mode", V2_MODES)
+@pytest.mark.parametrize("rows", [17, 33, 250, 512, 1000, 1040])
+def test_v2_matches_torch_reference_and_partial_blocks(mode, rows):
+    rng = np.random.default_rng(rows)
+    scores = rng.random((rows, EXPERTS), dtype=np.float32)
+    kw, ki = select(
+        jnp.asarray(scores),
+        TOPK,
+        interpret=True,
+        mode=mode,
+    )
+    rw, ri = rowmax_topk(torch.from_numpy(scores), TOPK)
+    np.testing.assert_array_equal(np.asarray(kw), rw.numpy())
+    np.testing.assert_array_equal(np.asarray(ki), ri.numpy())
+
+
+@pytest.mark.parametrize("mode", V2_MODES)
+def test_v2_real_routing_distribution(mode):
+    rng = np.random.default_rng(99)
+    logits = torch.from_numpy(
+        rng.standard_normal((512, EXPERTS), dtype=np.float32) * 2.0
+    ).to(torch.bfloat16)
+    scores = logits.float().softmax(dim=-1)
+    kw, ki = select(
+        jnp.asarray(scores.numpy()),
+        TOPK,
+        interpret=True,
+        mode=mode,
+    )
+    rw, ri = rowmax_topk(scores, TOPK)
+    np.testing.assert_array_equal(np.asarray(kw), rw.numpy())
+    np.testing.assert_array_equal(np.asarray(ki), ri.numpy())
+
+
+@pytest.mark.parametrize("mode", V2_MODES)
+@pytest.mark.parametrize(
+    "bad",
+    [
+        pytest.param(np.nan, id="nan"),
+        pytest.param(-np.inf, id="neg_inf"),
+        pytest.param(np.finfo(np.float32).min, id="neg_flt_max"),
+        pytest.param(-3.0e38, id="exact_neg"),
+    ],
+)
+def test_v2_poisoned_rows_match_reference(mode, bad):
+    scores = np.full((3, EXPERTS), bad, dtype=np.float32)
+    kw, ki = select(
+        jnp.asarray(scores),
+        TOPK,
+        interpret=True,
+        mode=mode,
+    )
+    tw, ti = rowmax_topk(torch.from_numpy(scores), TOPK)
+    assert np.isnan(np.asarray(kw)).all()
+    assert np.isnan(tw.numpy()).all()
+    np.testing.assert_array_equal(np.asarray(ki), ti.numpy())
+    for row in np.asarray(ki):
+        assert sorted(row.tolist()) == list(range(TOPK))
+
+
+@pytest.mark.parametrize("mode", V2_MODES)
+def test_v2_cross_chunk_ties_signed_zero_and_partial_nan(mode):
+    scores = np.zeros((6, EXPERTS), dtype=np.float32)
+    scores[0] = 1.0 / EXPERTS  # all tied
+    # Cross-chunk ties (> TOPK tied experts spanning all 4 chunks)
+    for col in (125, 127, 128, 255, 256, 383, 384, 511, 12, 13, 140, 260, 390):
+        scores[1, col] = 4.0
+    # More than TOPK ties within chunk 0 interleaved with chunk 1/2/3 ties
+    scores[2, [10, 20, 127, 128, 129, 255, 256, 383, 384, 400, 410, 420]] = 2.5
+    scores[2, [100, 200, 300]] = 3.0
+    # Signed zero ties
+    scores[3, :] = -1.0
+    scores[3, [500, 384, 256, 128, 127, 5]] = -0.0
+    scores[3, [400, 300, 200, 100, 10, 2]] = 0.0
+    # Partial NaN with fewer than TOPK finite entries
+    scores[4, :] = np.nan
+    scores[4, [5, 130, 390]] = [0.2, 0.5, 0.5]
+    # All-negative finite entries above NEG
+    scores[5, :] = -10.0
+    scores[5, [50, 150, 250, 350, 450]] = -1.0
+    kw, ki = select(
+        jnp.asarray(scores),
+        TOPK,
+        interpret=True,
+        mode=mode,
+    )
+    rw, ri = rowmax_topk(torch.from_numpy(scores), TOPK)
+    np.testing.assert_array_equal(np.asarray(kw), rw.numpy())
+    np.testing.assert_array_equal(np.asarray(ki), ri.numpy())
+
+
+@pytest.mark.parametrize(
+    "mode", ["rowmax_chunk128", "rowmax_argmax", "rowmax_argmax_rt32"]
+)
+@pytest.mark.parametrize("n,topk", [(128, 10), (300, 10), (512, 1), (2048, 10)])
+def test_v2_fallbacks_and_topk1(monkeypatch, mode, n, topk):
+    from jax.experimental import pallas as pl
+
+    from vllm_torchtpu.kernels.router_topk import (
+        _select_kernel_argmax,
+        _select_kernel_chunk128,
+    )
+
+    captured_fns = []
+    orig_pallas_call = pl.pallas_call
+
+    def spy_pallas_call(*args, **kwargs):
+        captured_fns.append((args[0].func, dict(args[0].keywords)))
+        return orig_pallas_call(*args, **kwargs)
+
+    monkeypatch.setattr(pl, "pallas_call", spy_pallas_call)
+    rng = np.random.default_rng((n, topk))
+    scores = rng.random((32, n), dtype=np.float32)
+    kw, ki = select(
+        jnp.asarray(scores),
+        topk,
+        interpret=True,
+        mode=mode,
+    )
+    rw, ri = rowmax_topk(torch.from_numpy(scores), topk)
+    np.testing.assert_array_equal(np.asarray(kw), rw.numpy())
+    np.testing.assert_array_equal(np.asarray(ki), ri.numpy())
+
+    assert len(captured_fns) == 1
+    fn, fn_kw = captured_fns[0]
+    if mode == "rowmax_chunk128" and (n, topk) == (512, 1):
+        assert fn is _select_kernel_chunk128
+    elif mode == "rowmax_argmax_rt32":
+        assert fn is _select_kernel_argmax and fn_kw["row_tile"] == 32
+    else:
+        assert fn is _select_kernel_argmax and fn_kw["row_tile"] == 0
+
+
+def test_v2_env_wiring_and_platform_cache_keys(monkeypatch):
+    from jax.experimental import pallas as pl
+
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.kernels.router_topk import (
+        _select_kernel,
+        _select_kernel_argmax,
+        _select_kernel_chunk128,
+    )
+    from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+
+    assert envs.TPU_MOE_ROUTER_TOPK == "rowmax"
+    with pytest.raises(ValueError, match="Unsupported router_topk mode"):
+        select(
+            jnp.zeros((8, EXPERTS), dtype=jnp.float32),
+            TOPK,
+            interpret=True,
+            mode="bogus",
+        )
+
+    captured = []
+    orig_pallas_call = pl.pallas_call
+
+    def spy_pallas_call(*args, **kwargs):
+        captured.append(
+            (args[0].func, dict(args[0].keywords), kwargs["in_specs"][0].block_shape)
+        )
+        return orig_pallas_call(*args, **kwargs)
+
+    monkeypatch.setattr(pl, "pallas_call", spy_pallas_call)
+    scores = np.random.default_rng(7).random((512, EXPERTS), dtype=np.float32)
+    rw, ri = rowmax_topk(torch.from_numpy(scores), TOPK)
+
+    for mode, expected_fn, expected_rt in (
+        ("rowmax", _select_kernel, None),
+        ("rowmax_chunk128", _select_kernel_chunk128, None),
+        ("rowmax_argmax", _select_kernel_argmax, 0),
+        ("rowmax_argmax_rt32", _select_kernel_argmax, 32),
+    ):
+        captured.clear()
+        kw, ki = select(jnp.asarray(scores), TOPK, interpret=True, mode=mode)
+        assert len(captured) == 1
+        fn, fn_kw, block_shape = captured[0]
+        assert fn is expected_fn
+        assert block_shape == (MAX_BLOCK_ROWS, EXPERTS)
+        if expected_rt is not None:
+            assert fn_kw["row_tile"] == expected_rt
+        np.testing.assert_array_equal(np.asarray(kw), rw.numpy())
+        np.testing.assert_array_equal(np.asarray(ki), ri.numpy())
+
+    assert "TPU_MOE_ROUTER_TOPK" in TpuPlatform.additional_env_vars
+    for removed in (
+        "TPU_ROUTER_TOPK_FAST",
+        "TPU_ROUTER_TOPK_BLOCK_ROWS",
+        "TPU_ROUTER_TOPK_V2",
+        "TPU_ROUTER_TOPK_V2_MODE",
+    ):
+        assert not hasattr(envs, removed)
+        assert removed not in TpuPlatform.additional_env_vars
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize(
+    ("n", "topk"),
+    [(128, 8), (160, 8), (256, 8), (384, 8), (512, 10)],
+)
+@pytest.mark.parametrize(
+    "mode", ["rowmax_chunk128", "rowmax_argmax", "rowmax_argmax_rt32"]
+)
+def test_v2_tpu_matches_rowmax_topk(n, topk, mode):
+    """Run router_topk v2 on TPU (interpret=False) with ties, poisoned rows,
+    and a partial last block against CPU rowmax_topk across expert counts."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("requires TPU backend")
+    rng = np.random.default_rng(123)
+    rows = 550  # block=512 -> 1 full block + 38-row partial tail
+    scores = rng.random((rows, n), dtype=np.float32)
+    scores[0] = 1.0 / n  # all tied
+    for col in (125, 127, 128, 255, 256, 383, 384, 511, 12, 13, 140, 260, 390):
+        if col < n:
+            scores[1, col] = 4.0  # cross-chunk ties
+    scores[2] = np.nan
+    scores[3] = -np.inf
+    scores[4] = np.finfo(np.float32).min
+    scores[5, :3] = np.nan
+    tie_start = min(300, n - 10)
+    scores[5, tie_start : tie_start + 10] = np.linspace(1.0, 0.1, 10)
+    # Also place tied + poisoned rows in the partial tail (>= 512).
+    scores[520] = 0.5
+    scores[521] = np.nan
+
+    fn = jax.jit(
+        lambda s: select(
+            s,
+            topk,
+            interpret=False,
+            mode=mode,
+        )
+    )
+    kw, ki = fn(jnp.asarray(scores))
+    kw_np, ki_np = np.asarray(kw), np.asarray(ki)
+    rw, ri = rowmax_topk(torch.from_numpy(scores), topk)
+    np.testing.assert_array_equal(ki_np, ri.numpy())
+    poisoned = [2, 3, 4, 521]
+    assert np.isnan(kw_np[poisoned]).all() and np.isnan(rw.numpy()[poisoned]).all()
+    clean = [i for i in range(rows) if i not in poisoned]
+    np.testing.assert_array_equal(kw_np[clean], rw.numpy()[clean])
+
+
 def _biased(rows, experts, seed):
     """Sigmoid-like weights and the bias-shifted scores that rank them."""
     rng = np.random.default_rng(seed)

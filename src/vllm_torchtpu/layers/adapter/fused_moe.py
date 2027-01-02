@@ -258,7 +258,7 @@ def fill_dummy_fp4_experts(layer, weights: Sequence[torch.Tensor], seed: int) ->
     # The checkpoint expert in each local slot.
     start = moe_routing.get_experts_start(layer) or 0
     slots = range(start, start + weights[0].shape[0])
-    order = expert_placement.expert_order(layer)
+    order = expert_placement.slot_experts(layer)
     experts = slots if order is None else [order[s] for s in slots]
     generators = [
         torch.Generator(device="cpu").manual_seed(seed + e * 104729) for e in experts

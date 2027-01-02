@@ -887,9 +887,25 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # imbalanced. See K3_HIERARCHICAL_EP_PLAN.md.
     "TPU_MOE_HIERARCHICAL_EP": env_bool("TPU_MOE_HIERARCHICAL_EP"),
     # MoE router top-k implementation: "rowmax" (default) is the sort-free
-    # k-pass selection, "sort" is torch.topk, kept as an escape hatch.
+    # k-pass Pallas selection, "sort" is torch.topk (kept as an escape hatch),
+    # and "rowmax_chunk128", "rowmax_argmax", "rowmax_argmax_rt32" are opt-in
+    # VPU-vectorized Pallas v2 kernels (single VMEM load, stacked stores, native
+    # Mosaic arg_max; chunk128 uses 2-stage [B, C, 128] -> C*k -> k;
+    # argmax_rt32 adds an inner row_tile=32 fori_loop). Off by default until
+    # end-to-end prefill/decode A/B benchmarks on TPU v7x/v6e confirm a
+    # repeatable latency win with zero accuracy regression; once measured, one
+    # v2 mode becomes the "rowmax" default and the remaining v2 choices are
+    # retired.
     "TPU_MOE_ROUTER_TOPK": env_with_choices(
-        "TPU_MOE_ROUTER_TOPK", "rowmax", ["sort", "rowmax"]
+        "TPU_MOE_ROUTER_TOPK",
+        "rowmax",
+        [
+            "sort",
+            "rowmax",
+            "rowmax_chunk128",
+            "rowmax_argmax",
+            "rowmax_argmax_rt32",
+        ],
     ),
     # Runs the EP MoE combine's reduce-scatter on the hierrs_tc TensorCore
     # kernels instead of the group's, with this wire dtype between chips
@@ -941,10 +957,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "MOE_FUSED_EP_SORTED_GATHER": env_bool("MOE_FUSED_EP_SORTED_GATHER"),
     # A static expert placement for expert parallelism: a JSON table naming,
     # per MoE layer, which global experts each EP rank holds and in what slot
-    # order -- a permutation, experts / ranks to a rank
-    # (layers/adapter/expert_placement.py). Applied at weight load, to the
-    # experts and the router alike, so every MoE kernel serves it unchanged. A
-    # local path or a gs:// URI. Empty: the checkpoint's contiguous blocks.
+    # order (layers/adapter/expert_placement.py). Permutation tables move
+    # experts between ranks with no extra memory, renumber routers at load,
+    # and run on every MoE kernel. Replica tables (--extra-per-rank > 0 in
+    # vllm_torchtpu.tools.build_expert_placement) add extra_per_rank hot-expert
+    # slots per EP rank (increasing expert weight memory proportionally) and
+    # remap routed ids at runtime via pallas::eplb_to_slots; replicas run only
+    # on NVFP4 MoE layers' grouped-matmul path (fused_moe_ep stands down,
+    # adaptive_fused_moe raises, and other quant methods or gateless runners
+    # fail at load). A local path or a gs:// URI. Empty: contiguous blocks.
     "TPU_EXPERT_PLACEMENT": env_str("TPU_EXPERT_PLACEMENT", ""),
     # How many copies of the FFN body fused EP MoE v2 emits, standing in for
     # kernel.HEIGHT_RUNGS. A tile runs the shortest of them that covers its

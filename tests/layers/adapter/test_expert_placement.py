@@ -605,3 +605,333 @@ def test_a_stalled_gs_read_times_out(monkeypatch):
     with pytest.raises(RuntimeError, match="gs://bucket/placement.json.*timed out"):
         expert_placement._read("gs://bucket/placement.json")
     assert 0 < calls[0]["timeout"] < float("inf")
+
+
+def test_replica_placement_override_apply_and_to_slots(tmp_path, monkeypatch):
+    # 8 experts, 2 shards, extra_per_rank=1 -> 5 slots per rank (10 total).
+    # Expert 7 replicated on both ranks; expert 0 replicated on both ranks.
+    table = {
+        "experts": 8,
+        "shards": 2,
+        "extra_per_rank": 1,
+        "layers": {"3": [[0, 1, 2, 3, 7], [0, 4, 5, 6, 7]]},
+    }
+    path = tmp_path / "replicas.json"
+    path.write_text(json.dumps(table))
+    monkeypatch.setenv("TPU_EXPERT_PLACEMENT", str(path))
+
+    runner = _Runner("model.layers.3.ffn.experts", rank=1)
+    layer = runner.routed_experts
+    layer.moe_config.moe_parallel_config.use_ep = True
+    layer.moe_config.moe_parallel_config.ep_size = 2
+    assert expert_placement.local_num_experts_override(layer, 4) == 5
+    # Non-listed layer keeps default local count.
+    other = _Runner("model.layers.4.ffn.experts", rank=1).routed_experts
+    other.moe_config.moe_parallel_config.use_ep = True
+    other.moe_config.moe_parallel_config.ep_size = 2
+    assert expert_placement.local_num_experts_override(other, 4) == 4
+
+    # Simulate allocated weight with 5 local slots before apply().
+    layer.w13_weight = torch.nn.Parameter(torch.empty(5, 3, 6), requires_grad=False)
+    gate_w = runner.gate.weight.detach().clone()
+    assert expert_placement.apply(runner)
+    # Rank 1 holds [0, 4, 5, 6, 7] in local slots 0..4.
+    assert layer._expert_map.tolist() == [0, -1, -1, -1, 1, 2, 3, 4]
+    assert expert_placement.num_slots(layer) == 10
+    assert expert_placement.expert_order(layer) is None
+    assert expert_placement.fetch_filter_ids("layers.3.ffn.experts.0.w1") == frozenset(
+        {0, 4, 5, 6, 7}
+    )
+
+    # Replica layers skip router permutation and still satisfy check_routers_permuted.
+    expert_placement.permute_routers(_model(runner))
+    torch.testing.assert_close(runner.gate.weight.detach(), gate_w)
+    expert_placement.check_routers_permuted()
+
+    expert_placement.register_slots_buffer(layer, device=torch.device("cpu"))
+    assert layer._expert_slot_table.shape == (8, 2)
+    assert layer._expert_rep_counts.tolist() == [2, 1, 1, 1, 1, 1, 1, 2]
+
+    # Expert 0 has slots [0, 5], expert 7 has slots [4, 9], negative passes
+    # through, and out-of-range non-negative ids map to -1.
+    topk_ids = torch.tensor([[0, 0, -1], [0, 7, 8]], dtype=torch.int32)
+    mapped = expert_placement.to_slots(layer, topk_ids)
+    assert mapped.tolist() == [[0, 5, -1], [5, 4, -1]]
+
+    # On TPU device, 2-D topk_ids routes through _eplb_to_slots_op.
+    fake_tpu_ids = SimpleNamespace(device=SimpleNamespace(type="tpu"), ndim=2)
+    dispatched = []
+
+    def _stub_lut(ids, tbl, rc):
+        dispatched.append((ids, tbl.shape, rc.shape))
+        return torch.zeros((2, 3), dtype=torch.int32)
+
+    monkeypatch.setattr(expert_placement, "_eplb_to_slots_op", _stub_lut)
+
+    # Use a small wrapper to test the TPU dispatch guard in to_slots.
+    class _FakeTpuTensor:
+        dtype = torch.int32
+        ndim = 2
+        device = fake_tpu_ids.device
+
+        def to(self, dtype):
+            return self
+
+    out = expert_placement.to_slots(layer, _FakeTpuTensor())  # type: ignore[arg-type]
+    assert len(dispatched) == 1 and dispatched[0][1:] == ((8, 2), (8,))
+    assert out.shape == (2, 3)
+
+
+@pytest.mark.parametrize(
+    "bad_layers,match",
+    [
+        ({"3": [[0, 1, 2, 3, 0], [4, 5, 6, 7, 1]]}, "duplicate experts"),
+        ({"3": [[0, 1, 2, 3, 8], [4, 5, 6, 7, 0]]}, "out-of-range"),
+        ({"3": [[0, 1, 2, 3, 4], [0, 1, 2, 3, 5]]}, "omits experts"),
+    ],
+)
+def test_replica_parse_rejects_malformed_tables(bad_layers, match):
+    table = {"experts": 8, "shards": 2, "extra_per_rank": 1, "layers": bad_layers}
+    with pytest.raises(ValueError, match=match):
+        expert_placement.parse(table)
+
+
+@pytest.mark.parametrize(
+    "use_ep,ep_size",
+    [
+        (False, 2),
+        (True, 4),
+    ],
+)
+def test_replica_local_num_experts_override_rejects_ep_mismatch(
+    tmp_path, monkeypatch, use_ep, ep_size
+):
+    table = {
+        "experts": 8,
+        "shards": 2,
+        "extra_per_rank": 1,
+        "layers": {"3": [[0, 1, 2, 3, 7], [0, 4, 5, 6, 7]]},
+    }
+    path = tmp_path / "replicas.json"
+    path.write_text(json.dumps(table))
+    monkeypatch.setenv("TPU_EXPERT_PLACEMENT", str(path))
+
+    layer = _Runner("model.layers.3.ffn.experts", rank=0).routed_experts
+    layer.moe_config.moe_parallel_config.use_ep = use_ep
+    layer.moe_config.moe_parallel_config.ep_size = ep_size
+    with pytest.raises(ValueError, match="replica placement is for EP 2"):
+        expert_placement.local_num_experts_override(layer, 4)
+
+
+@pytest.mark.parametrize("with_undersized_weight", [False, True])
+def test_replica_apply_rejects_undersized_or_missing_w13_weight(
+    tmp_path, monkeypatch, with_undersized_weight
+):
+    table = {
+        "experts": 8,
+        "shards": 2,
+        "extra_per_rank": 1,
+        "layers": {"3": [[0, 1, 2, 3, 7], [0, 4, 5, 6, 7]]},
+    }
+    path = tmp_path / "replicas.json"
+    path.write_text(json.dumps(table))
+    monkeypatch.setenv("TPU_EXPERT_PLACEMENT", str(path))
+
+    runner = _Runner("model.layers.3.ffn.experts", rank=0)
+    layer = runner.routed_experts
+    if with_undersized_weight:
+        layer.w13_weight = torch.nn.Parameter(torch.empty(4, 3, 6), requires_grad=False)
+    with pytest.raises(
+        ValueError,
+        match="allocated 4 local experts on rank 0, replica placement needs 5",
+    ):
+        expert_placement.apply(runner)
+
+
+def test_replica_placement_rank1_route_and_gmm_matches_unplaced(tmp_path, monkeypatch):
+    """Rank 1 of a replica table gets experts_start = ep_rank * per_rank (5),
+    so route() + local GMM matches the unplaced MoE reference."""
+    import torch.nn.functional as F
+
+    from vllm_torchtpu.layers.adapter import moe_routing
+
+    monkeypatch.setattr(moe_routing, "_ROUTER_TOPK", "sort")
+    table = {
+        "experts": 8,
+        "shards": 2,
+        "extra_per_rank": 1,
+        "layers": {"3": [[0, 1, 2, 3, 7], [0, 4, 5, 6, 7]]},
+    }
+    path = tmp_path / "replicas.json"
+    path.write_text(json.dumps(table))
+    monkeypatch.setenv("TPU_EXPERT_PLACEMENT", str(path))
+
+    torch.manual_seed(0)
+    num_tokens, hidden, inter, topk = 6, 8, 4, 2
+    x = torch.randn(num_tokens, hidden, dtype=torch.float32)
+    w1_global = torch.randn(8, hidden, 2 * inter, dtype=torch.float32) * 0.2
+    w2_global = torch.randn(8, inter, hidden, dtype=torch.float32) * 0.2
+
+    def _build_ep_runner(rank: int):
+        r = _Runner("model.layers.3.ffn.experts", rank=rank, hidden=hidden)
+        layer = r.routed_experts
+        layer.moe_config.moe_parallel_config.use_ep = True
+        layer.moe_config.moe_parallel_config.ep_size = 2
+        layer.moe_config.ep_size = 2
+        layer.moe_config.ep_rank = rank
+        layer.moe_config.experts_per_token = topk
+        layer.global_num_experts = 8
+        layer.renormalize = True
+        layer.scoring_func = "softmax"
+        layer.e_score_correction_bias = None
+        layer.capture_fn = None
+        layer._tpu_routing_counts = None
+        layer.w13_weight = torch.nn.Parameter(
+            torch.empty(5, hidden, 2 * inter), requires_grad=False
+        )
+        assert expert_placement.apply(r)
+        expert_placement.register_slots_buffer(layer, device=torch.device("cpu"))
+        moe_routing.register_experts_start_buffer(layer, device=torch.device("cpu"))
+        return r
+
+    r0 = _build_ep_runner(0)
+    r1 = _build_ep_runner(1)
+    assert int(r0.routed_experts._experts_start.item()) == 0
+    assert int(r1.routed_experts._experts_start.item()) == 5
+
+    logits = torch.randn(num_tokens, 8, dtype=torch.float32)
+
+    def _gmm_cpu_ref(x_in, w1, w2, topk_weights, topk_ids, experts_start):
+        out = torch.zeros_like(x_in)
+        local_ids = topk_ids - experts_start
+        for t in range(x_in.shape[0]):
+            for k_i in range(topk_ids.shape[1]):
+                lid = int(local_ids[t, k_i].item())
+                if 0 <= lid < w1.shape[0]:
+                    h = x_in[t] @ w1[lid]
+                    act = F.silu(h[:inter]) * h[inter:]
+                    out[t] += topk_weights[t, k_i] * (act @ w2[lid])
+        return out
+
+    # Rank 1 routes to physical slots via to_slots and runs local GMM with start=5.
+    w1_r0 = w1_global[[0, 1, 2, 3, 7]]
+    w2_r0 = w2_global[[0, 1, 2, 3, 7]]
+    w1_r1 = w1_global[[0, 4, 5, 6, 7]]
+    w2_r1 = w2_global[[0, 4, 5, 6, 7]]
+
+    tw0, tids0 = moe_routing.route(r0.routed_experts, x, logits)
+    tw1, tids1 = moe_routing.route(r1.routed_experts, x, logits)
+    assert torch.equal(tw0, tw1) and torch.equal(tids0, tids1)
+    # Specifically ensure slot 9 (rank 1's replica of expert 7) or slots 5..9 are hit.
+    assert ((tids1 >= 5) & (tids1 <= 9)).any()
+
+    out0 = _gmm_cpu_ref(
+        x, w1_r0, w2_r0, tw0, tids0, int(r0.routed_experts._experts_start)
+    )
+    out1 = _gmm_cpu_ref(
+        x, w1_r1, w2_r1, tw1, tids1, int(r1.routed_experts._experts_start)
+    )
+
+    # Compare against unplaced model (all 8 experts starting at 0, without placement).
+    monkeypatch.delenv("TPU_EXPERT_PLACEMENT")
+    unplaced = _Runner(
+        "model.layers.3.ffn.experts", rank=0, hidden=hidden
+    ).routed_experts
+    unplaced.moe_config.moe_parallel_config.use_ep = False
+    unplaced.moe_config.experts_per_token = topk
+    unplaced.renormalize = True
+    unplaced.scoring_func = "softmax"
+    unplaced.e_score_correction_bias = None
+    unplaced.capture_fn = None
+    unplaced._tpu_routing_counts = None
+    tw_ref, tids_ref = moe_routing.route(unplaced, x, logits)
+    ref_out = _gmm_cpu_ref(x, w1_global, w2_global, tw_ref, tids_ref, 0)
+
+    torch.testing.assert_close(out0 + out1, ref_out, rtol=1e-5, atol=1e-5)
+
+
+def test_replica_placement_refuses_gateless_but_allows_route_variants(
+    tmp_path, monkeypatch
+):
+    """Replica layers still refuse gateless runners (which may bypass route()),
+    while permitting grouped top-k and custom routing that run through route()."""
+    table = {
+        "experts": 8,
+        "shards": 2,
+        "extra_per_rank": 1,
+        "layers": {"3": [[0, 1, 2, 3, 7], [0, 4, 5, 6, 7]]},
+    }
+    path = tmp_path / "replicas.json"
+    path.write_text(json.dumps(table))
+    monkeypatch.setenv("TPU_EXPERT_PLACEMENT", str(path))
+
+    gateless = _Runner("model.layers.3.ffn.experts", rank=0)
+    gateless.gate = None
+    gateless.routed_experts.w13_weight = torch.nn.Parameter(
+        torch.empty(5, 3, 6), requires_grad=False
+    )
+    with pytest.raises(ValueError, match="outside the MoE layer"):
+        expert_placement.apply(gateless)
+
+    grouped = _Runner("model.layers.3.ffn.experts", rank=0)
+    grouped.routed_experts.use_grouped_topk = True
+    grouped.routed_experts.num_expert_group = 4
+    grouped.routed_experts.w13_weight = torch.nn.Parameter(
+        torch.empty(5, 3, 6), requires_grad=False
+    )
+    assert expert_placement.apply(grouped)
+
+    expert_placement.reset_model_state()
+    custom = _Runner("model.layers.3.ffn.experts", rank=1)
+    custom.routed_experts.custom_routing_function = lambda **kw: None
+    custom.routed_experts.w13_weight = torch.nn.Parameter(
+        torch.empty(5, 3, 6), requires_grad=False
+    )
+    assert expert_placement.apply(custom)
+
+
+def test_replica_fill_dummy_fp4_experts_matches_across_ranks(tmp_path, monkeypatch):
+    """Replica layers expose slot_experts() so dummy FP4 initialization seeds
+    every replica of the same checkpoint expert identically across ranks."""
+    from vllm_torchtpu.layers.adapter.fused_moe import fill_dummy_fp4_experts
+
+    table = {
+        "experts": 8,
+        "shards": 2,
+        "extra_per_rank": 1,
+        "layers": {"3": [[0, 1, 2, 3, 7], [0, 4, 5, 6, 7]]},
+    }
+    path = tmp_path / "replicas.json"
+    path.write_text(json.dumps(table))
+    monkeypatch.setenv("TPU_EXPERT_PLACEMENT", str(path))
+
+    def _init_rank(rank: int):
+        r = _Runner("model.layers.3.ffn.experts", rank=rank)
+        layer = r.routed_experts
+        layer.moe_config.moe_parallel_config.use_ep = True
+        layer.moe_config.moe_parallel_config.ep_size = 2
+        layer.moe_config.ep_size = 2
+        layer.moe_config.ep_rank = rank
+        layer.w13_weight = torch.nn.Parameter(
+            torch.zeros(5, 16, 8, dtype=torch.uint8), requires_grad=False
+        )
+        layer.w2_weight = torch.nn.Parameter(
+            torch.zeros(5, 8, 8, dtype=torch.uint8), requires_grad=False
+        )
+        assert expert_placement.apply(r)
+        assert expert_placement.expert_order(layer) is None
+        assert expert_placement.slot_experts(layer) == (0, 1, 2, 3, 7, 0, 4, 5, 6, 7)
+        fill_dummy_fp4_experts(layer, [layer.w13_weight.data, layer.w2_weight.data], 42)
+        return layer
+
+    l0 = _init_rank(0)
+    expert_placement.reset_model_state()
+    l1 = _init_rank(1)
+
+    # Expert 0 is in slot 0 on both ranks; expert 7 is in slot 4 on both ranks.
+    assert torch.equal(l0.w13_weight[0], l1.w13_weight[0])
+    assert torch.equal(l0.w2_weight[0], l1.w2_weight[0])
+    assert torch.equal(l0.w13_weight[4], l1.w13_weight[4])
+    assert torch.equal(l0.w2_weight[4], l1.w2_weight[4])
+    # Distinct experts on the same rank differ.
+    assert not torch.equal(l0.w13_weight[0], l0.w13_weight[4])

@@ -530,20 +530,106 @@ class TestTpuCompilerCache:
 
         assert dp1 != dp4
 
-    def test_tpu_hash_ignores_the_expert_placement(self):
-        """A placement permutes weights and router tables at load and leaves
-        every program as it was, so a placed server reuses the cache."""
+    def test_tpu_hash_ignores_the_expert_placement(self, tmp_path):
+        """Permutation placements reuse the unplaced cache; replica tables
+        hash their extra_per_rank and slot_table shapes."""
+        import json
+
         from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
+        from vllm_torchtpu.layers.adapter import expert_placement
+
+        perm_path = tmp_path / "perm.json"
+        perm_path.write_text(
+            json.dumps(
+                {
+                    "experts": 8,
+                    "shards": 2,
+                    "layers": {"3": [[7, 0, 5, 2], [1, 6, 3, 4]]},
+                }
+            )
+        )
+        rep1_path = tmp_path / "rep1.json"
+        rep1_path.write_text(
+            json.dumps(
+                {
+                    "experts": 8,
+                    "shards": 2,
+                    "extra_per_rank": 1,
+                    "layers": {"3": [[0, 1, 2, 3, 7], [0, 4, 5, 6, 7]]},
+                }
+            )
+        )
+        rep2_path = tmp_path / "rep2.json"
+        rep2_path.write_text(
+            json.dumps(
+                {
+                    "experts": 8,
+                    "shards": 2,
+                    "extra_per_rank": 2,
+                    "layers": {"3": [[0, 1, 2, 3, 6, 7], [0, 1, 4, 5, 6, 7]]},
+                }
+            )
+        )
+        # Same extra_per_rank as rep1, different placed layer.
+        rep3_path = tmp_path / "rep3.json"
+        rep3_path.write_text(
+            json.dumps(
+                {
+                    "experts": 8,
+                    "shards": 2,
+                    "extra_per_rank": 1,
+                    "layers": {"4": [[0, 1, 2, 3, 7], [0, 4, 5, 6, 7]]},
+                }
+            )
+        )
+        # Same extra_per_rank and placed layer, different max_reps (2 vs 4).
+        rep_m2_path = tmp_path / "rep_m2.json"
+        rep_m2_path.write_text(
+            json.dumps(
+                {
+                    "experts": 8,
+                    "shards": 4,
+                    "extra_per_rank": 1,
+                    "layers": {"3": [[0, 1, 7], [2, 3, 6], [4, 5, 0], [6, 7, 1]]},
+                }
+            )
+        )
+        rep_m4_path = tmp_path / "rep_m4.json"
+        rep_m4_path.write_text(
+            json.dumps(
+                {
+                    "experts": 8,
+                    "shards": 4,
+                    "extra_per_rank": 1,
+                    "layers": {"3": [[0, 1, 7], [2, 3, 7], [4, 5, 7], [0, 6, 7]]},
+                }
+            )
+        )
 
         def placed(value):
+            expert_placement.clear_cache()
             with patch.dict(os.environ, {"TPU_EXPERT_PLACEMENT": value}):
                 return compute_tpu_compilation_hash(self._config())
 
-        with patch(
-            "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
-            return_value=[],
-        ):
-            assert placed("") == placed("/tmp/placement.json")
+        try:
+            with patch(
+                "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
+                return_value=[],
+            ):
+                unplaced = placed("")
+                assert unplaced == placed(str(perm_path))
+                rep1 = placed(str(rep1_path))
+                rep2 = placed(str(rep2_path))
+                rep3 = placed(str(rep3_path))
+                rep_m2 = placed(str(rep_m2_path))
+                rep_m4 = placed(str(rep_m4_path))
+                assert rep1 != unplaced
+                assert rep2 != unplaced
+                assert rep1 != rep2
+                assert rep3 != rep1
+                assert rep_m2 != rep_m4
+        finally:
+            expert_placement.clear_cache()
 
     def test_tpu_hash_covers_routing_counts_but_not_their_dir(self):
         """Counting routes adds buffers and ops to the forward; where the

@@ -78,13 +78,38 @@ def _select_kernel(*refs, topk: int, n: int):
 
 
 def _call(
-    inputs: tuple[jax.Array, ...], topk: int, interpret: bool
+    inputs: tuple[jax.Array, ...],
+    topk: int,
+    interpret: bool,
+    *,
+    mode: str = "rowmax",
 ) -> tuple[jax.Array, jax.Array]:
     rows, n = inputs[0].shape
+    if len(inputs) > 1:
+        if mode != "rowmax":
+            raise ValueError(
+                f"select_with_weights only supports mode='rowmax', got {mode!r}"
+            )
+        kernel = functools.partial(_select_kernel, topk=topk, n=n)
+    elif mode == "rowmax":
+        kernel = functools.partial(_select_kernel, topk=topk, n=n)
+    elif mode == "rowmax_chunk128":
+        if _can_use_chunk128(n, topk):
+            kernel = functools.partial(_select_kernel_chunk128, topk=topk, n=n)
+        else:
+            kernel = functools.partial(
+                _select_kernel_argmax, topk=topk, n=n, row_tile=0
+            )
+    elif mode == "rowmax_argmax":
+        kernel = functools.partial(_select_kernel_argmax, topk=topk, n=n, row_tile=0)
+    elif mode == "rowmax_argmax_rt32":
+        kernel = functools.partial(_select_kernel_argmax, topk=topk, n=n, row_tile=32)
+    else:
+        raise ValueError(f"Unsupported router_topk mode: {mode!r}")
     block = min(MAX_BLOCK_ROWS, rows)
     in_spec = pl.BlockSpec((block, n), lambda i: (i, 0))
     return pl.pallas_call(
-        functools.partial(_select_kernel, topk=topk, n=n),
+        kernel,
         grid=(pl.cdiv(rows, block),),
         in_specs=[in_spec] * len(inputs),
         out_specs=[
@@ -99,8 +124,112 @@ def _call(
     )(*inputs)
 
 
+def _select_argmax_tile(raw: jax.Array, topk: int) -> tuple[jax.Array, jax.Array]:
+    """Single-load, stacked-store top-k using native Mosaic ``arg_max``."""
+    x = jnp.where(raw > NEG, raw, NEG)
+    masked = jnp.finfo(x.dtype).min
+    iota = jax.lax.broadcasted_iota(jnp.int32, x.shape, 1)
+    ws = []
+    is_ = []
+    for j in range(topk):
+        # XLA/Mosaic argmax lowers to tpu.reduce_index<arg_max> and breaks ties
+        # toward the lowest index. Avoid take_along_axis, which fails Mosaic
+        # lowering with "Multiple source vregs along gather dimension" for n > 128.
+        m = jnp.max(x, axis=1, keepdims=True)
+        idx = jnp.argmax(x, axis=1).astype(jnp.int32)
+        ws.append(m)
+        is_.append(idx[:, None])
+        if j < topk - 1:
+            x = jnp.where(iota == idx[:, None], masked, x)
+    w = jnp.concatenate(ws, axis=1)
+    i = jnp.concatenate(is_, axis=1)
+    w = jnp.where(w[:, :1] <= NEG, jnp.nan, w)
+    return w, i
+
+
+def _select_kernel_argmax(x_ref, w_ref, i_ref, *, topk: int, n: int, row_tile: int = 0):
+    """Opt-in v2 argmax kernel with optional inner ``fori_loop`` row tiling."""
+    del n
+    block = x_ref.shape[0]
+    if row_tile > 0 and block >= row_tile and block % row_tile == 0:
+
+        def _body(t, _):
+            r0 = t * row_tile
+            ow, oi = _select_argmax_tile(x_ref[pl.ds(r0, row_tile), :], topk)
+            w_ref[pl.ds(r0, row_tile), :] = ow
+            i_ref[pl.ds(r0, row_tile), :] = oi
+            return None
+
+        jax.lax.fori_loop(0, block // row_tile, _body, None)
+        return
+    ow, oi = _select_argmax_tile(x_ref[...], topk)
+    w_ref[...] = ow
+    i_ref[...] = oi
+
+
+def _select_kernel_chunk128(x_ref, w_ref, i_ref, *, topk: int, n: int):
+    """Opt-in v2 2-stage chunked-128 top-k kernel (``[B, C, 128] -> C*k -> k``).
+
+    Stage 1 runs ``topk`` passes per 128-wide (single-VREG-width) chunk with
+    local lowest-column tie-break, placing chunk ``c`` pass ``j`` at slot
+    ``c * topk + j``. Because every global id in chunk ``c0`` is strictly less
+    than every id in chunk ``c1 > c0``, and ties within a chunk are emitted in
+    ascending column order, Stage 2 slot order is strictly order-isomorphic to
+    global expert id among unmasked ties -- so ``argmax`` on ``cand_w`` preserves
+    exact lowest-global-id tie-break parity with ``_select_kernel``.
+    """
+    tb = x_ref.shape[0]
+    num_chunks = n // 128
+    masked = jnp.finfo(jnp.float32).min
+    iota_c = jax.lax.broadcasted_iota(jnp.int32, (tb, 128), 1)
+    c_ws = []
+    c_is = []
+    for c in range(num_chunks):
+        raw_c = x_ref[:, c * 128 : (c + 1) * 128]
+        xc = jnp.where(raw_c > NEG, raw_c, NEG)
+        offset = c * 128
+        ws = []
+        is_ = []
+        for j in range(topk):
+            m = jnp.max(xc, axis=1, keepdims=True)
+            idx = jnp.argmax(xc, axis=1).astype(jnp.int32)
+            ws.append(m)
+            is_.append((idx + offset)[:, None])
+            if j < topk - 1:
+                xc = jnp.where(iota_c == idx[:, None], masked, xc)
+        c_ws.append(jnp.concatenate(ws, axis=1))
+        c_is.append(jnp.concatenate(is_, axis=1))
+    cand_w = jnp.concatenate(c_ws, axis=1)
+    cand_i = jnp.concatenate(c_is, axis=1)
+    cand_n = num_chunks * topk
+    iota_s = jax.lax.broadcasted_iota(jnp.int32, (tb, cand_n), 1)
+    out_ws = []
+    out_is = []
+    for j in range(topk):
+        m = jnp.max(cand_w, axis=1, keepdims=True)
+        pos = jnp.argmax(cand_w, axis=1).astype(jnp.int32)
+        mask = iota_s == pos[:, None]
+        gid = jnp.sum(jnp.where(mask, cand_i, 0), axis=1, keepdims=True)
+        out_ws.append(m)
+        out_is.append(gid)
+        if j < topk - 1:
+            cand_w = jnp.where(mask, masked, cand_w)
+    ow = jnp.concatenate(out_ws, axis=1)
+    oi = jnp.concatenate(out_is, axis=1)
+    w_ref[...] = jnp.where(ow[:, :1] <= NEG, jnp.nan, ow)
+    i_ref[...] = oi
+
+
+def _can_use_chunk128(n: int, topk: int) -> bool:
+    return n >= 256 and n % 128 == 0 and 1 <= topk <= 128 and (n // 128) * topk <= 128
+
+
 def select(
-    scores: jax.Array, topk: int, interpret: bool = False
+    scores: jax.Array,
+    topk: int,
+    interpret: bool = False,
+    *,
+    mode: str = "rowmax",
 ) -> tuple[jax.Array, jax.Array]:
     """Top-k over ``[rows, experts]`` f32 scores, values descending.
 
@@ -113,7 +242,7 @@ def select(
     reduction is along the expert axis, so surplus rows cannot perturb a real
     one.
     """
-    return _call((scores,), topk, interpret)
+    return _call((scores,), topk, interpret, mode=mode)
 
 
 def select_with_weights(
@@ -126,9 +255,14 @@ def select_with_weights(
     return _call((choice, weights), topk, interpret)
 
 
-def router_topk(scores: jax.Array, topk: int) -> tuple[jax.Array, jax.Array]:
+def router_topk(
+    scores: jax.Array,
+    topk: int,
+    *,
+    mode: str = "rowmax",
+) -> tuple[jax.Array, jax.Array]:
     """``select`` with a jax_op-compatible signature (arrays, then statics)."""
-    return select(scores, topk)
+    return select(scores, topk, mode=mode)
 
 
 def router_topk_with_weights(

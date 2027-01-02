@@ -22,7 +22,7 @@ from jax.experimental.pallas import tpu as pltpu
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu import model_features
-from vllm_torchtpu.layers.adapter import moe_routing_counts
+from vllm_torchtpu.layers.adapter import expert_placement, moe_routing_counts
 from vllm_torchtpu.layers.adapter.router_topk import (
     rowmax_select,
     rowmax_select_with_weights,
@@ -75,7 +75,7 @@ def _get_topk_weights_dtype(
 
 def _topk(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
     """Top-k over the expert axis, by the configured implementation."""
-    if _ROUTER_TOPK == "rowmax":
+    if _ROUTER_TOPK != "sort":
         return rowmax_select(scores, k)
     return torch.topk(scores, k=k, dim=-1)
 
@@ -225,7 +225,7 @@ def route(
         layer.capture_fn(topk_ids)
     # Routing counts: a no-op for a layer that is not counted.
     moe_routing_counts.count(layer, topk_ids)
-    return topk_weights, topk_ids
+    return topk_weights, expert_placement.to_slots(layer, topk_ids)
 
 
 def _select_routing(
@@ -446,13 +446,14 @@ def get_experts_start(layer) -> int | None:
     """Return the first global expert id owned by this shard, or None for non-EP.
 
     Mirrors the formula vLLM's ``determine_expert_map`` uses for linear
-    placement (``vllm/model_executor/layers/fused_moe/layer.py``), so this is
-    a pure function of ``ep_rank``, ``ep_size``, and ``global_num_experts`` --
-    known at layer construction time. ``validate_linear_ep_placement`` enforces
-    that the placement is linear before this value is used.
+    placement (``vllm/model_executor/layers/fused_moe/layer.py``), or derives
+    the slot offset from ``num_slots`` for replica-placed layers.
     """
     if not layer.moe_config.moe_parallel_config.use_ep:
         return None
+    slots = expert_placement.num_slots(layer)
+    if slots is not None:
+        return layer.moe_config.ep_rank * (slots // layer.moe_config.ep_size)
     base = layer.global_num_experts // layer.moe_config.ep_size
     remainder = layer.global_num_experts % layer.moe_config.ep_size
     return layer.moe_config.ep_rank * base + min(layer.moe_config.ep_rank, remainder)
@@ -484,6 +485,7 @@ def register_experts_start_buffer(layer, *, device: torch.device) -> None:
         else None
     )
     layer.register_buffer("_experts_start", buffer, persistent=False)
+    expert_placement.register_slots_buffer(layer, device=device)
 
 
 def validate_linear_ep_placement(layer) -> None:

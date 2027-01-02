@@ -79,7 +79,7 @@ from vllm_torchtpu import model_features
 from vllm_torchtpu.kernels.experimental.adaptive_fused_moe import (
     vllm_adapter as adaptive_moe,
 )
-from vllm_torchtpu.layers.adapter import moe_routing
+from vllm_torchtpu.layers.adapter import expert_placement, moe_routing
 from vllm_torchtpu.layers.adapter.fused_moe import (
     TpuMoEActivationMixin,
     fill_dummy_fp4_experts,
@@ -395,10 +395,13 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         **extra_weight_attrs,
     ):
         layer.params_dtype = params_dtype
+        alloc_num_experts = expert_placement.local_num_experts_override(
+            layer, num_experts
+        )
         ModelOptNvFp4FusedMoE.create_weights(
             self,
             layer,
-            num_experts,
+            alloc_num_experts,
             hidden_size,
             intermediate_size_per_partition,
             params_dtype,

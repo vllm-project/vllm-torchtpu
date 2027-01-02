@@ -28,7 +28,7 @@ import torch
 from vllm.model_executor.layers.fused_moe.runner import moe_runner as moe_runner_mod
 
 import vllm_torchtpu.envs as envs
-from vllm_torchtpu.layers.adapter import moe_tp_decode, token_padding
+from vllm_torchtpu.layers.adapter import moe_routing, moe_tp_decode, token_padding
 from vllm_torchtpu.layers.adapter.custom_ops.moe_runner import VllmMoERunner
 from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
 from vllm_torchtpu.layers.adapter.quantization import fp8 as fp8_mod
@@ -408,3 +408,46 @@ def test_failed_selftest_raises_and_arms_nothing(harness):
         moe_tp_decode.arm(model)
     runner = model.layers[0]
     assert not _armed(runner) and runner.shared_experts is not None
+
+
+def test_admit_forwards_rowmax_mode_and_refuses_sort(harness, monkeypatch):
+    monkeypatch.setattr(moe_routing, "_ROUTER_TOPK", "rowmax_chunk128")
+    runner = harness.model({}).layers[0]
+    adm = moe_tp_decode._admit(runner, 16)
+    assert not isinstance(adm, str)
+    assert adm.statics.router_topk_mode == "rowmax_chunk128"
+
+    monkeypatch.setattr(moe_routing, "_ROUTER_TOPK", "sort")
+    refused = moe_tp_decode._admit(runner, 16)
+    assert refused == "TPU_MOE_ROUTER_TOPK=sort (needs rowmax)"
+
+
+def test_tp_chain_forwards_router_topk_mode(monkeypatch):
+    """_tp_chain must forward st.router_topk_mode to router_select."""
+    import jax.numpy as jnp
+
+    seen = []
+
+    class _Stop(RuntimeError):
+        pass
+
+    def spy(scores, topk, *, mode):
+        seen.append(mode)
+        raise _Stop
+
+    monkeypatch.setattr(moe_tp_decode, "router_select", spy)
+    st = moe_tp_decode._OpStatics(
+        topk=TOPK,
+        routed_scale=1.0,
+        activation="silu",
+        use_sparse_core=False,
+        onehot_threshold=0,
+        router_topk_mode="rowmax_argmax",
+    )
+    scores = jnp.zeros((16, E), dtype=jnp.float32)
+    bias = jnp.zeros((E,), dtype=jnp.float32)
+    with pytest.raises(_Stop):
+        moe_tp_decode._tp_chain(
+            None, scores, bias, None, None, None, None, None, None, None, None, None, st
+        )
+    assert seen == ["rowmax_argmax"]
