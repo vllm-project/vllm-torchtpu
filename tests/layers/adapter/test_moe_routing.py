@@ -698,3 +698,116 @@ def test_route_with_a_capture_fn_traces_fullgraph(monkeypatch):
 
     assert torch.equal(table[:4], topk_ids.to(torch.int32))
     assert torch.equal(table[4:], torch.full((4, 2), -1, dtype=torch.int32))
+
+
+def test_route_rejects_weights_dtype_override_with_custom_routing_function():
+    torch = pytest.importorskip("torch")
+    layer = _routing_layer(topk=2)
+    called = []
+    layer.custom_routing_function = lambda **kw: (
+        called.append(kw)
+        or (
+            torch.ones((2, 2), dtype=torch.bfloat16),
+            torch.zeros((2, 2), dtype=torch.int32),
+        )
+    )
+    logits = torch.randn(2, 4)
+    x_q = torch.zeros((2, 8), dtype=torch.uint8)
+    with pytest.raises(NotImplementedError, match="custom_routing_function"):
+        moe_routing.route(layer, x_q, logits, weights_dtype=torch.bfloat16)
+    assert called == []
+
+    x_bf16 = torch.zeros((2, 8), dtype=torch.bfloat16)
+    w, ids = moe_routing.route(layer, x_bf16, logits)
+    assert len(called) == 1
+    assert w.dtype == torch.bfloat16 and ids.dtype == torch.int32
+
+
+@pytest.mark.parametrize("topk_weights_float32", [False, True], ids=["bf16", "fp32"])
+@pytest.mark.parametrize(
+    "branch",
+    ["default", "hash", "grouped_topk", "uniform_random", "simulated"],
+)
+def test_route_accepts_weights_dtype_override_for_prequantized_inputs(
+    monkeypatch, branch, topk_weights_float32
+):
+    torch = pytest.importorskip("torch")
+    monkeypatch.setattr(moe_routing, "_ROUTER_TOPK", "sort")
+    torch.manual_seed(0)
+    num_tokens, num_experts, topk = 4, 8, 2
+    logits = torch.randn(num_tokens, num_experts)
+    input_ids = None
+    if branch == "default":
+        layer = _routing_layer(topk=topk)
+    elif branch == "hash":
+        layer = _routing_layer(topk=topk, renormalize=False)
+        layer.hash_indices_table = torch.tensor([[0, 1], [2, 3], [4, 5], [6, 7]])
+        input_ids = torch.tensor([0, 1, 2, 3])
+    elif branch == "grouped_topk":
+        from vllm.model_executor.layers.fused_moe.router import grouped_topk_router
+
+        grouped_topk = grouped_topk_router.grouped_topk
+        monkeypatch.setattr(
+            grouped_topk_router,
+            "grouped_topk",
+            getattr(grouped_topk, "__wrapped__", grouped_topk),
+        )
+        layer = _routing_layer(
+            topk=topk,
+            renormalize=True,
+            use_grouped_topk=True,
+            num_expert_group=2,
+            topk_group=1,
+            scoring_func="sigmoid",
+            e_score_correction_bias=torch.randn(num_experts) * 0.25,
+        )
+    elif branch == "uniform_random":
+        layer = _routing_layer(topk=topk)
+        monkeypatch.setattr(moe_routing, "_SIMULATION_STRATEGY", object())
+        monkeypatch.setattr(moe_routing, "_strategy_name", "uniform_random")
+    else:
+        assert branch == "simulated"
+        layer = _routing_layer(topk=topk)
+
+        class _FakeStrategy:
+            def route_tokens(
+                self, *, hidden_states, router_logits, top_k, indices_type
+            ):
+                n = router_logits.shape[0]
+                return (
+                    torch.full((n, top_k), 0.375, dtype=torch.float32),
+                    torch.arange(top_k, dtype=indices_type).expand(n, -1).contiguous(),
+                )
+
+        monkeypatch.setattr(moe_routing, "_SIMULATION_STRATEGY", _FakeStrategy())
+        monkeypatch.setattr(moe_routing, "_strategy_name", "fake_strategy")
+
+    x_bf16 = torch.zeros((num_tokens, 8), dtype=torch.bfloat16)
+    x_q = torch.zeros((num_tokens, 8), dtype=torch.uint8)
+
+    if branch == "uniform_random":
+        torch.manual_seed(42)
+    ref_w, ref_ids = moe_routing.route(
+        layer,
+        x_bf16,
+        logits,
+        input_ids=input_ids,
+        topk_weights_float32=topk_weights_float32,
+    )
+    if branch == "uniform_random":
+        torch.manual_seed(42)
+    got_w, got_ids = moe_routing.route(
+        layer,
+        x_q,
+        logits,
+        input_ids=input_ids,
+        topk_weights_float32=topk_weights_float32,
+        weights_dtype=torch.bfloat16,
+    )
+
+    expected_dtype = torch.float32 if topk_weights_float32 else torch.bfloat16
+    assert got_w.dtype == expected_dtype
+    assert got_ids.dtype == torch.int32
+    assert got_w.abs().sum() > 0
+    assert torch.equal(got_w, ref_w)
+    assert torch.equal(got_ids, ref_ids)

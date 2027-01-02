@@ -114,6 +114,9 @@ if TYPE_CHECKING:
     TPU_MOE_EP_HIER_RS_FP8_STATIC_SCALE: float | None = None
     USE_MOE_FUSED_EP_KERNEL: bool = False
     TPU_USE_ROUTING_MOE: bool = False
+    TPU_MOE_FAST_METADATA: bool = False
+    TPU_MOE_DEQUANT_TO_COMPACT: bool = False
+    TPU_MOE_OUTPUT_REDUCE_SPARSE: bool = False
     MOE_FUSED_EP_KERNEL_IMPL: str | None = None
     MOE_FUSED_EP_ENABLE_W4A8: bool = False
     MOE_FUSED_EP_KERNEL_MIN_TOKENS: int = 1024
@@ -914,6 +917,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Run expert-parallel MoE layers with tokamax's routing_moe kernel
     # (layers/adapter/routing_moe.py). Exclusive with USE_MOE_FUSED_EP_KERNEL.
     "TPU_USE_ROUTING_MOE": env_bool("TPU_USE_ROUTING_MOE"),
+    # Opt-in: use unstable sort inside tokamax routing_moe metadata prep.
+    "TPU_MOE_FAST_METADATA": env_bool("TPU_MOE_FAST_METADATA", default=False),
+    # Opt-in: fuse FP8 dequant into tokamax routing_moe input_pack compact relayout.
+    "TPU_MOE_DEQUANT_TO_COMPACT": env_bool("TPU_MOE_DEQUANT_TO_COMPACT", default=False),
+    # Opt-in: sparse tokamax combine/output_reduce kernel skipping span==0 DMAs
+    # and zero-weight picks.
+    "TPU_MOE_OUTPUT_REDUCE_SPARSE": env_bool(
+        "TPU_MOE_OUTPUT_REDUCE_SPARSE", default=False
+    ),
     # Explicit implementation selection also enables fused EP. When unset,
     # preserve the legacy enable flag and v2 behavior. Adaptive owns its
     # admission, automatically supports FP4 and never falls back to GMM.

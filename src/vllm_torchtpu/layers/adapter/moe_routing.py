@@ -139,6 +139,7 @@ def _uniform_random_routing(
     router_logits: torch.Tensor,
     topk: int,
     topk_weights_float32: bool = False,
+    weights_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Uniform-random expert selection that stays anchored to the real input.
 
@@ -161,8 +162,11 @@ def _uniform_random_routing(
     topk_weights = torch.ones(
         (router_logits.shape[0], topk), dtype=torch.float32, device=router_logits.device
     )
-    weights_dtype = _get_topk_weights_dtype(hidden_states.dtype, topk_weights_float32)
-    return topk_weights.to(weights_dtype), topk_ids.to(torch.int32)
+    out_weights_dtype = _get_topk_weights_dtype(
+        hidden_states.dtype if weights_dtype is None else weights_dtype,
+        topk_weights_float32,
+    )
+    return topk_weights.to(out_weights_dtype), topk_ids.to(torch.int32)
 
 
 def maybe_simulate_routing(
@@ -170,6 +174,7 @@ def maybe_simulate_routing(
     router_logits: torch.Tensor,
     topk: int,
     topk_weights_float32: bool = False,
+    weights_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Optionally replace routing with a simulated strategy, for profiling.
 
@@ -186,8 +191,16 @@ def maybe_simulate_routing(
     if _SIMULATION_STRATEGY is None:
         return None
     if is_uniform_random_simulation():
+        if weights_dtype is None:
+            return _uniform_random_routing(
+                hidden_states, router_logits, topk, topk_weights_float32
+            )
         return _uniform_random_routing(
-            hidden_states, router_logits, topk, topk_weights_float32
+            hidden_states,
+            router_logits,
+            topk,
+            topk_weights_float32,
+            weights_dtype=weights_dtype,
         )
     topk_weights, topk_ids = _SIMULATION_STRATEGY.route_tokens(
         hidden_states=hidden_states,
@@ -195,8 +208,11 @@ def maybe_simulate_routing(
         top_k=topk,
         indices_type=torch.int32,
     )
-    weights_dtype = _get_topk_weights_dtype(hidden_states.dtype, topk_weights_float32)
-    return topk_weights.to(weights_dtype), topk_ids.to(torch.int32)
+    out_dtype = _get_topk_weights_dtype(
+        hidden_states.dtype if weights_dtype is None else weights_dtype,
+        topk_weights_float32,
+    )
+    return topk_weights.to(out_dtype), topk_ids.to(torch.int32)
 
 
 def route(
@@ -206,6 +222,7 @@ def route(
     input_ids: torch.Tensor | None = None,
     *,
     topk_weights_float32: bool = False,
+    weights_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantization-independent routing entry point for the TPU MoE methods.
 
@@ -218,9 +235,20 @@ def route(
     hook -- and any future routing-path change -- lives in exactly one place.
     """
     topk = layer.moe_config.experts_per_token
-    topk_weights, topk_ids = _select_routing(
-        layer, hidden_states, router_logits, topk, input_ids, topk_weights_float32
-    )
+    if weights_dtype is None:
+        topk_weights, topk_ids = _select_routing(
+            layer, hidden_states, router_logits, topk, input_ids, topk_weights_float32
+        )
+    else:
+        topk_weights, topk_ids = _select_routing(
+            layer,
+            hidden_states,
+            router_logits,
+            topk,
+            input_ids,
+            topk_weights_float32,
+            weights_dtype=weights_dtype,
+        )
     if layer.capture_fn is not None:
         layer.capture_fn(topk_ids)
     # Routing counts: a no-op for a layer that is not counted.
@@ -235,19 +263,46 @@ def _select_routing(
     topk: int,
     input_ids: torch.Tensor | None,
     topk_weights_float32: bool,
+    *,
+    weights_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    simulated = maybe_simulate_routing(
-        hidden_states, router_logits, topk, topk_weights_float32
-    )
+    if weights_dtype is None:
+        simulated = maybe_simulate_routing(
+            hidden_states, router_logits, topk, topk_weights_float32
+        )
+    else:
+        simulated = maybe_simulate_routing(
+            hidden_states,
+            router_logits,
+            topk,
+            topk_weights_float32,
+            weights_dtype=weights_dtype,
+        )
     if simulated is not None:
         return simulated
     custom_routing_fn = layer.custom_routing_function
     if custom_routing_fn is not None:
+        if weights_dtype is not None:
+            raise NotImplementedError(
+                "moe_routing.route does not support weights_dtype override "
+                "with layer.custom_routing_function."
+            )
         return custom_routing_fn(
             hidden_states=hidden_states,
             gating_output=router_logits,
             topk=topk,
             renormalize=layer.renormalize,
+        )
+    if weights_dtype is None:
+        return select_experts(
+            hidden_states=hidden_states,
+            router_logits=router_logits,
+            topk=topk,
+            renormalize=layer.renormalize,
+            scoring_fn=layer.scoring_func,
+            layer=layer,
+            input_ids=input_ids,
+            topk_weights_float32=topk_weights_float32,
         )
     return select_experts(
         hidden_states=hidden_states,
@@ -258,6 +313,7 @@ def _select_routing(
         layer=layer,
         input_ids=input_ids,
         topk_weights_float32=topk_weights_float32,
+        weights_dtype=weights_dtype,
     )
 
 
@@ -343,6 +399,7 @@ def select_experts(
     layer=None,
     input_ids: torch.Tensor | None = None,
     topk_weights_float32: bool = False,
+    weights_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute local routed expert IDs and weights for non-EP execution.
 
@@ -363,10 +420,16 @@ def select_experts(
     # Profiling-only override; a no-op unless a routing-simulation strategy is
     # set. Replaces the whole routing output, so return early.
     simulated = maybe_simulate_routing(
-        hidden_states, router_logits, topk, topk_weights_float32
+        hidden_states,
+        router_logits,
+        topk,
+        topk_weights_float32,
+        weights_dtype=weights_dtype,
     )
     if simulated is not None:
         return simulated
+
+    base_weights_dtype = hidden_states.dtype if weights_dtype is None else weights_dtype
 
     hash_indices_table = (
         getattr(layer, "hash_indices_table", None) if layer is not None else None
@@ -384,7 +447,7 @@ def select_experts(
             routed_scaling_factor,
         )
         return topk_weights.to(
-            _get_topk_weights_dtype(hidden_states.dtype, topk_weights_float32)
+            _get_topk_weights_dtype(base_weights_dtype, topk_weights_float32)
         ), topk_ids.to(torch.int32)
 
     use_grouped = (
@@ -411,7 +474,7 @@ def select_experts(
             e_score_correction_bias=layer.e_score_correction_bias,
         )
         return topk_weights.to(
-            _get_topk_weights_dtype(hidden_states.dtype, topk_weights_float32)
+            _get_topk_weights_dtype(base_weights_dtype, topk_weights_float32)
         ), topk_ids.to(torch.int32)
 
     e_score_correction_bias = (
@@ -438,8 +501,10 @@ def select_experts(
     if routed_scaling_factor != 1.0:
         topk_weights = topk_weights * routed_scaling_factor
 
-    weights_dtype = _get_topk_weights_dtype(hidden_states.dtype, topk_weights_float32)
-    return topk_weights.to(weights_dtype), topk_ids.to(torch.int32)
+    out_weights_dtype = _get_topk_weights_dtype(
+        base_weights_dtype, topk_weights_float32
+    )
+    return topk_weights.to(out_weights_dtype), topk_ids.to(torch.int32)
 
 
 def get_experts_start(layer) -> int | None:
