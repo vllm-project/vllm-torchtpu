@@ -94,6 +94,8 @@ class StepCounts:
     candidates: dict[int, int] = field(
         default_factory=lambda: {width: 0 for width, _ in CANDIDATE_WIDTHS}
     )
+    # Steps whose verify chunks ran on distributed spec verify.
+    sharded_verify: int = 0
     # Steps whose verify chunks sampled the full logits (`step_width` or the
     # runner refused them).
     full_logits: int = 0
@@ -124,21 +126,32 @@ class CandidateHead:
         return cast("VocabParallelEmbedding", self.owner.lm_head)
 
 
+def verify_ineligible_reason(runner: TPUModelRunner) -> str | None:
+    """Reason speculative verify on ``runner`` must stay on full logits, or None."""
+    if sampling_drafter(runner.drafter) is not None:
+        return "draft_sample_method=probabilistic"
+    hooks = model_hooks(runner)
+    if hooks_own_verify(hooks):
+        return (
+            f"the model's hooks ({type(hooks).__name__}) compute or sample "
+            "its verify chunks"
+        )
+    return None
+
+
 def resolve(runner: TPUModelRunner) -> CandidateHead | None:
     """The head when non-greedy verify steps can sample from its shards
     (`gathered_logits` under EP-lockstep data parallelism), else None with one
     ``warning_once`` naming the reason. Every TP rank decides the same way."""
     parallel = runner.parallel_config
     owner = None
-    reason = None
-    if sampling_drafter(runner.drafter) is not None:
-        # The candidate verify takes each draft as one-hot. Read before the
-        # drafter loads: a sampling drafter whose load falls back to greedy
-        # drafting stays refused.
-        reason = "draft_sample_method=probabilistic"
-    elif hooks_own_verify(model_hooks(runner)):
-        reason = "the model's hooks compute or sample its verify chunks"
-    elif (
+    # Candidate verify treats each draft as one-hot. `resolve` runs before
+    # `_load_async_drafter`, so a sampling drafter whose load falls back to
+    # greedy drafting stays refused; `distributed_spec_verify.chunk_eligible`
+    # reads the same helper at serve time after load.
+    ineligible_reason = verify_ineligible_reason(runner)
+    reason = ineligible_reason
+    if reason is None and (
         parallel.world_size != parallel.tensor_parallel_size
         or parallel.decode_context_parallel_size > 1
     ):
@@ -147,7 +160,7 @@ def resolve(runner: TPUModelRunner) -> CandidateHead | None:
         # parallelism may compute the logits from selected rows, past
         # `chunk_logits`, and decode context parallelism is untested.
         reason = "pipeline or context parallelism"
-    else:
+    elif reason is None:
         # No EP lockstep refusal: the mesh arms only without DP, and gathered
         # logits keep the full path's collectives.
         owner, reason = distributed_sampling.vocab_shard_head_owner(
@@ -177,12 +190,19 @@ def resolve(runner: TPUModelRunner) -> CandidateHead | None:
             # The candidate keys order bfloat16 values.
             reason = "logits are not bfloat16"
     if reason is not None:
+        if runner._distributed_sampling_owner is not None and ineligible_reason is None:
+            suffix = (
+                f" (candidate path): {reason}. 1 <= top_k <= "
+                f"{MAX_DISTRIBUTED_TOPK} verify chunks sample the full logits; "
+                "other non-greedy verify modes use sharded spec verify."
+            )
+        else:
+            suffix = f": {reason}. Verify steps sample the full logits."
         logger.warning_once(
-            "Ignoring %s=%s for speculative verify: %s. Verify steps sample "
-            "the full logits.",
+            "Ignoring %s=%s for speculative verify%s",
             VOCAB_PARALLEL_SAMPLING_KEY,
             distributed_sampling.VocabParallelSamplingConfig.ALL.value,
-            reason,
+            suffix,
         )
         return None
     assert owner is not None
@@ -208,19 +228,22 @@ def resolve(runner: TPUModelRunner) -> CandidateHead | None:
 
 
 def step_width(
-    input_batch: InputBatch, requests: Mapping[str, CachedRequestState]
+    input_batch: InputBatch,
+    requests: Mapping[str, CachedRequestState],
+    *,
+    has_distributed_verify: bool = False,
 ) -> int | None:
     """The candidates per shard the step's non-greedy verify chunks sample
     from: the narrowest of CANDIDATE_WIDTHS whose top_k cap holds every
     sampled (non-zero temperature) request's top_k, or None for the full
-    logits. None also for a step with logprobs, ``logprobs=0`` included (a
-    verify chunk's logprobs read its full logits), and for what
-    `distributed_sampling.step_eligible` refuses (all greedy or grammar). The
-    runner also keeps steps with penalties, a thinking budget or trace replay
-    on the full logits, and steps with min_tokens unless the head is
-    `gathered_logits`. Every TP rank holds the same batch and picks alike, as
-    the mesh program's exchange needs; each DP engine picks for its own
-    batch, which the gathered program, with no collective, allows."""
+    logits (or distributed spec verify when armed). None also for a step with
+    logprobs, ``logprobs=0`` included (a verify chunk's logprobs read its full
+    logits), and for what `distributed_sampling.step_eligible` refuses (all
+    greedy or grammar). The runner also keeps steps with penalties, a thinking
+    budget or trace replay on the full logits, and steps with min_tokens unless
+    the head is `gathered_logits`. Every TP rank holds the same batch and picks
+    alike, as the mesh program's exchange needs; each DP engine picks for its
+    own batch, which the gathered program, with no collective, allows."""
     if input_batch.max_num_logprobs is not None or not (
         distributed_sampling.step_eligible(input_batch, requests)
     ):
@@ -233,34 +256,51 @@ def step_width(
         for kc, cap in CANDIDATE_WIDTHS:
             if max_top_k <= cap:
                 return kc
+    fallback = (
+        "skip candidate verify (served by sharded spec verify)"
+        if has_distributed_verify
+        else "sample the full vocabulary"
+    )
     logger.info_once(
-        "%s: verify steps with a sampled request without top_k or with "
-        "top_k > %d sample the full vocabulary",
+        "%s: verify steps with a sampled request without top_k or with top_k > %d %s",
         VOCAB_PARALLEL_SAMPLING_KEY,
         MAX_DISTRIBUTED_TOPK,
+        fallback,
     )
     return None
 
 
-def count_step(runner: TPUModelRunner, width: int | None) -> None:
+def count_step(
+    runner: TPUModelRunner,
+    width: int | None,
+    *,
+    sharded_verify: bool = False,
+) -> None:
     """Counts a step with verify chunks once `_candidate_head` is set: under
-    its candidate ``width`` when they sample from candidates, else full
-    logits unless the step is all greedy. Every COUNT_LOG_STEPS counted steps
-    logs the counts, and at DEBUG the chunks that fell back (a device read)."""
+    its candidate ``width`` when they sample from candidates, ``sharded_verify``
+    when distributed spec verify served them, else full logits unless the step
+    is all greedy. Every COUNT_LOG_STEPS counted steps logs the counts, and at
+    DEBUG the chunks that fell back (a device read)."""
     candidate_head = runner._candidate_head
     assert candidate_head is not None
     counts = candidate_head.counts
     if width is not None:
         counts.candidates[width] += 1
+    elif sharded_verify:
+        counts.sharded_verify += 1
     elif not runner.input_batch.all_greedy:
         counts.full_logits += 1
     else:
         return
-    if (sum(counts.candidates.values()) + counts.full_logits) % COUNT_LOG_STEPS:
+    total = sum(counts.candidates.values()) + counts.sharded_verify + counts.full_logits
+    if total % COUNT_LOG_STEPS:
         return
     line = " ".join(
         [f"candidates_k{kc}={n}" for kc, n in counts.candidates.items()]
-        + [f"full_logits={counts.full_logits}"]
+        + [
+            f"sharded_verify={counts.sharded_verify}",
+            f"full_logits={counts.full_logits}",
+        ]
     )
     if logger.isEnabledFor(logging.DEBUG):
         fallbacks = counts.fallbacks

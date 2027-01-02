@@ -839,9 +839,9 @@ def test_greedy_rows_take_the_lowest_id_of_tied_maxima(kc, gathered):
 def test_load_model_arms_candidate_verify_under_all_with_spec_decode(
     monkeypatch, mode, speculative
 ):
-    """tpu_vocab_parallel_sampling="all" arms the candidate verify under
-    speculative decoding and distributed sampling without it; "greedy" arms
-    the greedy head alone, and "off" nothing."""
+    """tpu_vocab_parallel_sampling="all" arms distributed sampling and, under
+    speculative decoding, candidate verify; "greedy" arms the greedy head
+    alone, and "off" nothing."""
     from tests.runner.test_model_hooks import patch_load_model_deps
     from vllm_torchtpu.runner import candidate_sampling, distributed_sampling
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
@@ -867,7 +867,9 @@ def test_load_model_arms_candidate_verify_under_all_with_spec_decode(
     monkeypatch.setattr(
         distributed_sampling,
         "resolve_head_owner",
-        lambda _model, _lockstep: events.append("distributed") or "distributed",
+        lambda _model, _lockstep, *, has_spec_decode=False: (
+            events.append(("distributed", has_spec_decode)) or "distributed"
+        ),
     )
     monkeypatch.setattr(
         candidate_sampling,
@@ -910,12 +912,12 @@ def test_load_model_arms_candidate_verify_under_all_with_spec_decode(
         TPUModelRunner.load_model(runner)
     greedy = mode != "off"
     candidates = mode == "all" and speculative
-    distributed = mode == "all" and not speculative
+    distributed = mode == "all"
     assert events == [
         "load",
         *([("greedy", config)] if greedy else []),
+        *([("distributed", speculative)] if distributed else []),
         *(["candidates"] if candidates else []),
-        *(["distributed"] if distributed else []),
     ]
     assert runner._greedy_head_owner == ("greedy" if greedy else None)
     assert runner._candidate_head == ("candidates" if candidates else None)
@@ -1005,6 +1007,18 @@ def test_step_width_is_the_narrowest_that_holds_every_top_k(change, expected):
         if change in ("no_top_k", "top_k_0", "top_k_101")
         else []
     )
+    if change in ("no_top_k", "top_k_0", "top_k_101"):
+        vllm_logger._print_info_once.cache_clear()
+        with captured_records(candidate_sampling.logger) as dist_records:
+            assert (
+                candidate_sampling.step_width(
+                    input_batch, requests, has_distributed_verify=True
+                )
+                is None
+            )
+        dist_msgs = [r.getMessage() for r in dist_records]
+        assert any("sharded spec verify" in m for m in dist_msgs)
+        assert not any("full vocabulary" in m for m in dist_msgs)
 
 
 def test_spec_warmups_run_every_candidate_width():
@@ -1060,13 +1074,14 @@ def test_runner_keeps_full_logits_for_steps_that_read_them(
     from vllm_torchtpu.runner import candidate_sampling
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
-    monkeypatch.setattr(candidate_sampling, "step_width", lambda *_args: 128)
+    monkeypatch.setattr(candidate_sampling, "step_width", lambda *_args, **_kw: 128)
     runner = types.SimpleNamespace(
         _candidate_head=None
         if case == "unarmed"
         else candidate_sampling.CandidateHead(
             owner=object(), bounds=torch.zeros(2), gathered_logits=gathered_logits
         ),
+        _distributed_sampling_owner=None,
         input_batch=types.SimpleNamespace(req_id_to_index={"r0": 0}),
         requests={},
         _min_tokens=types.SimpleNamespace(
@@ -1165,7 +1180,7 @@ def test_step_takes_candidate_logits_for_verify_chunks_only(monkeypatch, width):
 
     shard, full = torch.zeros(3, 4), torch.zeros(1, 8)
     verify_tokens = torch.tensor([[11, 12, rs.PLACEHOLDER_TOKEN_ID]])
-    monkeypatch.setattr(candidate_sampling, "step_width", lambda *_args: width)
+    monkeypatch.setattr(candidate_sampling, "step_width", lambda *_args, **_kw: width)
     monkeypatch.setattr(
         candidate_sampling,
         "sample_verify_chunk",
@@ -1999,6 +2014,7 @@ def test_resolve_arms_only_heads_the_program_supports(monkeypatch, change):
     runner = types.SimpleNamespace(
         speculative_config=object(),
         drafter=drafter,
+        _distributed_sampling_owner=None,
         parallel_config=types.SimpleNamespace(
             data_parallel_size=8 if change == "dp" else 1,
             # TP x PP x PCP: a stage of a pipeline (or context) of two.
@@ -2041,6 +2057,13 @@ def test_resolve_arms_only_heads_the_program_supports(monkeypatch, change):
         assert "tpu_vocab_parallel_sampling=all for speculative verify" in warnings[0]
         if change in ("fp32", "fp16_model"):
             assert "logits are not bfloat16" in warnings[0]
+            # With distributed spec verify armed, refusal notes that other
+            # non-greedy modes still use sharded spec verify.
+            warnings.clear()
+            runner._distributed_sampling_owner = object()
+            assert candidate_sampling.resolve(runner) is None
+            assert len(warnings) == 1
+            assert "sharded spec verify" in warnings[0]
 
 
 @pytest.mark.parametrize("tail", [0, 100])
@@ -2082,6 +2105,7 @@ def test_resolve_refuses_an_empty_last_shard_on_every_rank(monkeypatch, tail):
         runner = types.SimpleNamespace(
             speculative_config=object(),
             drafter=None,
+            _distributed_sampling_owner=None,
             parallel_config=types.SimpleNamespace(
                 data_parallel_size=1,
                 world_size=tp,
@@ -2182,6 +2206,7 @@ def test_resolve_refuses_heads_the_shard_admission_refuses(monkeypatch, case, re
     )
     runner = types.SimpleNamespace(
         drafter=None,
+        _distributed_sampling_owner=None,
         parallel_config=types.SimpleNamespace(
             data_parallel_size=1,
             world_size=2,
@@ -2247,7 +2272,7 @@ def test_step_counts_are_logged_every_interval(monkeypatch, level):
     chunks that fell back are read from the device only at DEBUG."""
     from vllm_torchtpu.runner import candidate_sampling
 
-    monkeypatch.setattr(candidate_sampling, "COUNT_LOG_STEPS", 3)
+    monkeypatch.setattr(candidate_sampling, "COUNT_LOG_STEPS", 4)
     reads = []
     head = candidate_sampling.CandidateHead(owner=object(), bounds=torch.zeros(2))
     head.counts.fallbacks = types.SimpleNamespace(item=lambda: reads.append(1) or 1)
@@ -2256,19 +2281,21 @@ def test_step_counts_are_logged_every_interval(monkeypatch, level):
         input_batch=types.SimpleNamespace(all_greedy=False),
     )
     with _records_at(candidate_sampling.logger, level) as records:
-        for width, all_greedy in (
-            (64, False),
-            (None, True),  # all greedy: not counted
-            (None, False),
-            (128, False),
-            (64, False),
+        for width, all_greedy, sharded_verify in (
+            (64, False, False),
+            (None, True, False),  # all greedy: not counted
+            (None, False, True),  # distributed spec verify: not full_logits
+            (None, False, False),
+            (128, False, False),
+            (64, False, False),
         ):
             runner.input_batch.all_greedy = all_greedy
-            candidate_sampling.count_step(runner, width)
+            candidate_sampling.count_step(runner, width, sharded_verify=sharded_verify)
     assert head.counts.candidates == {64: 2, 128: 1}
+    assert head.counts.sharded_verify == 1
     assert head.counts.full_logits == 1
     lines = [r.getMessage() for r in records if "spec steps" in r.getMessage()]
-    counts = "candidates_k64=1 candidates_k128=1 full_logits=1"
+    counts = "candidates_k64=1 candidates_k128=1 sharded_verify=1 full_logits=1"
     if level == logging.DEBUG:
         assert lines == [
             f"Candidate sampling | non-greedy spec steps: {counts}, verify chunks "
