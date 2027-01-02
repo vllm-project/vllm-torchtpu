@@ -28,6 +28,7 @@ import json
 import os
 import pickle
 import re
+import time
 import uuid
 from collections.abc import Callable
 from importlib import metadata as importlib_metadata
@@ -898,6 +899,8 @@ class TpuCompilerAdaptor(CompilerInterface):
         graph: fx.GraphModule,
         example_inputs: list[Any],
         size: int | None = None,
+        *,
+        key: str | None = None,
     ) -> tuple[Callable[..., Any], Any | None]:
         """Compile `graph` with TpuBackend, and grab its serializable entry.
 
@@ -937,11 +940,13 @@ class TpuCompilerAdaptor(CompilerInterface):
         from vllm_torchtpu.kernels import scheduling_groups
 
         scheduling_groups.reset_scheduling_group_ids()
+        started = time.monotonic()
         with (
             torch._guards.tracing(tracing_ctx),
             code_layout_options(size, self._disable_deduplicated_calls_max_tokens),
         ):
             compiled_fn = _tpu_backend(graph, example_inputs)
+        backend_finished = time.monotonic()
 
         # Read `serialize` off the object TpuBackend returned, before any
         # wrapping: the unwrap below replaces it with a plain closure that does
@@ -957,6 +962,14 @@ class TpuCompilerAdaptor(CompilerInterface):
                     "not be cached: %s",
                     e,
                 )
+        logger.info(
+            "[TpuCompilerAdaptor] Backend call finished for %s: backend=%.3fs "
+            "bundle=%.3fs serializable=%s",
+            key,
+            backend_finished - started,
+            time.monotonic() - backend_finished,
+            entry is not None,
+        )
         return compiled_fn, entry
 
     def _reload_compiled(
@@ -1033,7 +1046,9 @@ class TpuCompilerAdaptor(CompilerInterface):
         graph, copied again only if a fallback recompile is needed.
         """
         with executable_reload.track_compilation() as compile_tracker:
-            compiled_fn, entry = self._run_backend(graph, example_inputs, size=size)
+            compiled_fn, entry = self._run_backend(
+                graph, example_inputs, size=size, key=key
+            )
 
         def save(target_entry: Any | None, target_graph: fx.GraphModule) -> bool:
             assert key is not None and save_path is not None
@@ -1115,7 +1130,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         # compiles, so `graph` is no longer a pristine input.
         fallback_graph, _ = _ensure_tuple_output(copy.deepcopy(orig_graph))
         compiled_fn, entry = self._run_backend(
-            fallback_graph, example_inputs, size=size
+            fallback_graph, example_inputs, size=size, key=key
         )
         if saved:
             assert save_path is not None
@@ -1177,10 +1192,15 @@ class TpuCompilerAdaptor(CompilerInterface):
             # The temp name is unique per attempt, like _link_artifact's: two
             # writers of the same path (e.g. pods sharing a cache root, which
             # can share a PID) must not interleave into one temp file.
+            started = time.monotonic()
             with open(tmp_path, "wb") as f:
                 pickle.dump(payload, f)
             os.replace(tmp_path, path)
-            logger.info("[TpuCompilerAdaptor] Saved compiled artifact to %s", path)
+            logger.info(
+                "[TpuCompilerAdaptor] Saved compiled artifact to %s in %.3fs",
+                path,
+                time.monotonic() - started,
+            )
             return True
         except Exception as e:
             # Non-fatal by design: a failed save costs a recompile next run,
@@ -1205,12 +1225,14 @@ class TpuCompilerAdaptor(CompilerInterface):
         With `fingerprint` (another rank's artifact), it must also have been
         built from exactly this graph.
         """
+        started = time.monotonic()
         try:
             with open(path, "rb") as f:
                 payload = pickle.load(f)
         except Exception as e:
             logger.warning("[TpuCompilerAdaptor] Unreadable artifact %s: %s", path, e)
             return None
+        read_finished = time.monotonic()
 
         reason = None
         if not isinstance(payload, TpuCompilationHandle):
@@ -1244,8 +1266,9 @@ class TpuCompilerAdaptor(CompilerInterface):
             )
             return None
 
+        rebuild_started = time.monotonic()
         try:
-            return _deserialize_entry(payload.entry)
+            compiled_fn = _deserialize_entry(payload.entry)
         except Exception as e:
             logger.warning(
                 "[TpuCompilerAdaptor] Could not replay artifact %s, recompiling: %s",
@@ -1253,6 +1276,14 @@ class TpuCompilerAdaptor(CompilerInterface):
                 e,
             )
             return None
+        logger.info(
+            "[TpuCompilerAdaptor] Loaded compiled artifact %s: "
+            "read_and_unpickle=%.3fs rebuild=%.3fs",
+            path,
+            read_finished - started,
+            time.monotonic() - rebuild_started,
+        )
+        return compiled_fn
 
     # Compatibility shims kept for peer_replay.py, existing test
     # monkeypatches, and stacked peer-replay follow-ups (covers the 5 methods
