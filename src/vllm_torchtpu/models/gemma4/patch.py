@@ -126,10 +126,11 @@ def _check_eligible(
     from vllm_torchtpu import tpu_info
 
     chip_version = tpu_info.get_chip_version()
-    if chip_version != pltpu.ChipVersion.TPU_7X:
+    if chip_version not in (pltpu.ChipVersion.TPU_V6E, pltpu.ChipVersion.TPU_7X):
         logger.warning_once(
             "tpu_fused_rmsnorm_fp8 is ignored on chip %s: the fused "
-            "RMSNorm+FP8 kernel only supports TPU v7x, so the unfused path is kept",
+            "RMSNorm+FP8 kernel only supports TPU v6e and v7x, so the unfused "
+            "path is kept",
             chip_version,
         )
         return None
@@ -141,7 +142,7 @@ def maybe_patch_gemma4_rmsnorm_fp8(
     model_config: ModelConfig | None = None,
     vllm_config: VllmConfig | None = None,
 ) -> bool | None:
-    """Registers the OOT `RMSNorm` subclass and fused op when opted in on v7x."""
+    """Registers the OOT `RMSNorm` subclass and fused op when opted in on v6e/v7x."""
     if vllm_config is None:
         from vllm.config import get_current_vllm_config_or_none
 
@@ -184,8 +185,11 @@ def arm_gemma4_rmsnorm_fp8(
 
     # Query static chip VMEM once outside Dynamo tracing so the compiled forward
     # path sees a plain integer constant rather than calling into tpu_info.
+    from vllm_torchtpu import tpu_info
+
+    chip_version = tpu_info.get_chip_version()
     vmem_capacity_bytes = int(
-        pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1).vmem_capacity_bytes
+        pltpu.get_tpu_info_for_chip(chip_version, 1).vmem_capacity_bytes
     )
 
     armed = 0
