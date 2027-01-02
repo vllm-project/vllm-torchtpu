@@ -11,24 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Undefined bytes past a sequence's valid tokens must not reach the output.
-
-Under SEQ_ALONG_LANE the kernel DMAs whole 128-token columns, so the tail of
-the last cache page lands in VMEM, and the new tokens' aligned fetch brings in
-the rows next to them, which can be rows that pad the bucket. Those bytes are
-undefined: with the unified hybrid block pool a page tail can be recycled
-Mamba state, which often decodes as an fp8 NaN. Score masking alone cannot
-neutralize them because 0 * NaN = NaN in the P @ V matmul. With
-`mask_invalid_v` on, V is zeroed past the valid tokens on load; with it off,
-the stitch (zeros past the valid tokens) and the score mask must keep them out.
-
-The CACHE_ONLY pass used by decode context parallelism fetches no new tokens.
-With a prefill block larger than one lane register (bq_sz > 128) the MIXED
-kernel takes the `_stitch_prefill_lane` path.
-
-Each case fills every non-cached token slot, and the new-token rows that pad
-the bucket, with NaN and with 0, with `mask_invalid_v` off and on, and checks
-that both runs are finite, identical, and match a float32 reference.
+"""Bytes past a sequence's valid tokens must not change the output: with every
+non-cached slot and every bucket-pad row of the new K/V set to NaN, then to
+zeros, both runs are finite, identical and close to a float32 reference.
 """
 
 import jax.numpy as jnp
