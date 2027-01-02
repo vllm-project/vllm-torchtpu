@@ -133,16 +133,34 @@ def test_reference_matches_the_token_major_norm_and_quantize_tensor():
     )
 
 
+# Mosaic and XLA can round the last bit of the kernel's exp, rsqrt and division
+# differently; a value on an FP8 rounding boundary then lands one FP8 step (the
+# neighbouring float8_e4m3fn value) away. That moved up to 6 in 10^7 values on
+# v7 with jax 0.12.0 and libtpu 0.0.50. A wrong eps, gate, weight, mask or
+# scale moves far more.
+_MAX_ONE_STEP_FRACTION = 1e-5
+
+
+def _fp8_steps(q: jax.Array) -> np.ndarray:
+    """Each float8_e4m3fn value's place on the format's number line (+0 and -0
+    both at 0), so that neighbouring values are one apart."""
+    codes = np.asarray(jax.lax.bitcast_convert_type(q, jnp.uint8)).astype(np.int32)
+    return np.where(codes < 128, codes, 128 - codes)
+
+
 @pytest.mark.tpu_test
 @pytest.mark.parametrize("dead_rows", [0, 77])
 @pytest.mark.parametrize("num_tokens", [1024, 3072])
-def test_kernel_matches_the_xla_path_bit_for_bit(num_tokens, dead_rows):
-    """Same FP8 bytes and scales as the layout path's XLA ops (measured on
-    v7 / libtpu 0.0.50; Mosaic's exp, rsqrt and division could differ by an
-    ulp on another libtpu, then one FP8 step on a few values)."""
+def test_kernel_matches_the_xla_path_within_one_fp8_step(num_tokens, dead_rows):
+    """The layout path's XLA ops' scales bit for bit, and their FP8 values to
+    one FP8 step on at most _MAX_ONE_STEP_FRACTION of them."""
     if jax.default_backend() != "tpu":
         pytest.skip("requires TPU")
-    x, z, weight, w_q, w_s = _inputs(num_tokens, _WIDTH, seed=1)
+    x, z, weight, _, _ = _inputs(num_tokens, _WIDTH, seed=1)
+    # eps changes a head's output only where the head's mean square is near it:
+    # two heads of every 8th row at ~4e-6 (the others at ~4) make a wrong eps
+    # move thousands of values.
+    x = x.at[::8, : 2 * 128].multiply(1e-3)
     live = jnp.array([num_tokens - dead_rows], jnp.int32)
     # Rows at or past live_rows hold garbage in the fused kernel's z.
     z = z.at[num_tokens - dead_rows :].set(jnp.inf)
@@ -152,12 +170,9 @@ def test_kernel_matches_the_xla_path_bit_for_bit(num_tokens, dead_rows):
     r_q, r_s = jax.jit(
         functools.partial(norm_quant.gated_norm_fp8_quantize_reference, eps=_EPS)
     )(x, z, weight, live)
-    np.testing.assert_array_equal(
-        np.asarray(jax.lax.bitcast_convert_type(x_q, jnp.uint8)),
-        np.asarray(jax.lax.bitcast_convert_type(r_q, jnp.uint8)),
-    )
+    assert not np.isnan(np.asarray(x_q.astype(jnp.float32))).any()
+    steps = _fp8_steps(x_q) - _fp8_steps(r_q)
+    assert np.abs(steps).max() <= 1
+    assert np.count_nonzero(steps) <= _MAX_ONE_STEP_FRACTION * steps.size
+    # Both scale a row by its largest BF16 |y| times float32(1 / 448).
     np.testing.assert_array_equal(np.asarray(x_s), np.asarray(r_s))
-    np.testing.assert_array_equal(
-        np.asarray(xla_prequantized_matmul(x_q, x_s, w_q, w_s, jnp.bfloat16)),
-        np.asarray(xla_prequantized_matmul(r_q, r_s, w_q, w_s, jnp.bfloat16)),
-    )
