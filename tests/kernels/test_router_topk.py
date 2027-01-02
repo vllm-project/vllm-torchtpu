@@ -18,16 +18,21 @@ clamp and the tie rule are gated without a TPU. It does not gate Mosaic
 lowering, so the tie test also runs the compiled kernel on TPU (``tpu_test``).
 """
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 import torch
 from jax import lax
+from jax.sharding import AbstractDevice, AbstractMesh, AxisType, use_abstract_mesh
 
 from vllm_torchtpu.kernels.router_topk import (
     MAX_BLOCK_ROWS,
+    NEG,
     round_topk_weights,
+    router_topk_with_weights,
     select,
+    select_with_weights,
 )
 from vllm_torchtpu.layers.core.rowmax_topk import rowmax_topk
 
@@ -241,3 +246,83 @@ def test_round_topk_weights_rounds_only_bf16_weights():
     assert not np.array_equal(rounded, np.asarray(w))
     with pytest.raises(ValueError, match="bfloat16 or float32, not float16"):
         round_topk_weights(w, jnp.float16)
+
+
+def _biased(rows, experts, seed):
+    """Sigmoid-like weights and the bias-shifted scores that rank them."""
+    rng = np.random.default_rng(seed)
+    weights = rng.random((rows, experts), dtype=np.float32)
+    bias = rng.standard_normal((1, experts), dtype=np.float32) * 0.5
+    return weights + bias, weights
+
+
+def _edge_rows(choice, weights):
+    """Ties, NaN/-inf rows, and -0.0/subnormal weights a float op would alter."""
+    choice[0] = 0.25
+    choice[1, 10:25] = 5.0
+    weights[2], choice[2] = np.nan, np.nan
+    weights[3, :4], choice[3, :4] = np.nan, np.nan
+    choice[4] = -np.inf
+    choice[5, :3] = 9.0
+    weights[5, :3] = [-np.inf, -0.0, np.float32(1e-40)]
+    return choice, weights
+
+
+def _reference(choice, weights, topk):
+    """Independent CPU reference: clamp <= NEG, stable argsort, gather weights."""
+    clamped = np.where(choice > NEG, choice, NEG)
+    ids = np.argsort(-clamped, axis=-1, kind="stable")[:, :topk].astype(np.int32)
+    return np.take_along_axis(weights, ids, axis=-1), ids
+
+
+def _assert_bits_equal(got, want):
+    np.testing.assert_array_equal(
+        np.asarray(got).view(np.uint32), np.asarray(want).view(np.uint32)
+    )
+
+
+@pytest.mark.parametrize(
+    ("rows", "experts", "topk"),
+    [(8, 64, 6), (108, 256, 8), (512, 512, 10), (1040, 512, 10)],
+)
+def test_select_with_weights_matches_select_then_gather(rows, experts, topk):
+    """Ids rank by the biased scores; weights come bit-for-bit from the other."""
+    choice, weights = _edge_rows(*_biased(rows, experts, rows + experts))
+    got_w, got_i = select_with_weights(
+        jnp.asarray(choice), jnp.asarray(weights), topk, interpret=True
+    )
+    want_w, want_i = _reference(choice, weights, topk)
+    np.testing.assert_array_equal(np.asarray(got_i), want_i)
+    _assert_bits_equal(got_w, want_w)
+
+
+def test_select_with_weights_lowers_to_one_kernel_without_gather_or_sort():
+    mesh = AbstractMesh(
+        (1,),
+        ("x",),
+        axis_types=(AxisType.Auto,),
+        abstract_device=AbstractDevice("TPU7x", num_cores=1, platform="tpu"),
+    )
+    spec = jax.ShapeDtypeStruct((108, 256), jnp.float32)
+    with use_abstract_mesh(mesh):
+        hlo = (
+            jax.jit(lambda c, w: router_topk_with_weights(c, w, 8))
+            .trace(spec, spec)
+            .lower(lowering_platforms=("tpu",))
+            .as_text()
+        )
+    assert hlo.count("tpu_custom_call") == 1
+    assert "stablehlo.gather" not in hlo and "stablehlo.sort" not in hlo
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize(("rows", "experts", "topk"), [(512, 512, 10), (1040, 256, 8)])
+def test_select_with_weights_on_tpu_matches_select_then_gather(rows, experts, topk):
+    """Mosaic compile, full and partial blocks, and -0.0 / NaN on the VPU."""
+    choice, weights = _edge_rows(*_biased(rows, experts, 7))
+    got_w, got_i = jax.jit(select_with_weights, static_argnums=2)(
+        jnp.asarray(choice), jnp.asarray(weights), topk
+    )
+    want_w, want_i = _reference(choice, weights, topk)
+    np.testing.assert_array_equal(np.asarray(got_i), want_i)
+    _assert_bits_equal(got_w, want_w)

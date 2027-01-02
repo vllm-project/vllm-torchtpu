@@ -32,7 +32,7 @@ from vllm_torchtpu.kernels.experimental.small_collectives.common import (
 )
 
 # A barrier group distinct from the all-reduce kernel's.
-COLLECTIVE_ID = 7
+COLLECTIVE_ID = 12
 # Each block's rows are padded to this multiple: Mosaic refuses a row slice
 # of the input that is not aligned to the sublane tile.
 SUBLANES = 8
