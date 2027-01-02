@@ -132,7 +132,11 @@ def _compile(
         },
         vllm_backend=SimpleNamespace(
             compiler_manager=SimpleNamespace(
-                compile=compile, disable_cache=disable_cache
+                cache_file_path="/tmp/fake_cm/vllm_compile_cache.py",
+                cache={},
+                is_cache_updated=False,
+                compile=compile,
+                disable_cache=disable_cache,
             ),
             inductor_config={},
             is_encoder=False,
@@ -387,7 +391,11 @@ def _compile_deferred(
                     _tpu_serves=None if routed is None else routed[trace_idx][0],
                     vllm_backend=SimpleNamespace(
                         compiler_manager=SimpleNamespace(
-                            compile=compile, disable_cache=disable_cache
+                            cache_file_path="/tmp/fake_cm/vllm_compile_cache.py",
+                            cache={},
+                            is_cache_updated=False,
+                            compile=compile,
+                            disable_cache=disable_cache,
                         ),
                         inductor_config={},
                         is_encoder=False,
@@ -552,6 +560,9 @@ def test_peer_replay_claims_list_schedules_and_respects_claim_wait(
             },
             vllm_backend=SimpleNamespace(
                 compiler_manager=SimpleNamespace(
+                    cache_file_path="/tmp/fake_cm/vllm_compile_cache.py",
+                    cache={},
+                    is_cache_updated=False,
                     compile=compile,
                     disable_cache=False,
                     compiler=SimpleNamespace(cache_dir=cache_dir),
@@ -618,6 +629,9 @@ def test_peer_replay_claims_falls_back_to_rotated_without_fingerprint(
         },
         vllm_backend=SimpleNamespace(
             compiler_manager=SimpleNamespace(
+                cache_file_path="/tmp/fake_cm/vllm_compile_cache.py",
+                cache={},
+                is_cache_updated=False,
                 compile=lambda g, a, *r, compile_range, **kw: (
                     calls.append(
                         (
@@ -674,6 +688,9 @@ def test_peer_replay_claims_falls_back_on_oserror(
         },
         vllm_backend=SimpleNamespace(
             compiler_manager=SimpleNamespace(
+                cache_file_path="/tmp/fake_cm/vllm_compile_cache.py",
+                cache={},
+                is_cache_updated=False,
                 compile=lambda g, a, *r, compile_range, **kw: (
                     calls.append(
                         (
@@ -754,6 +771,9 @@ def test_peer_replay_claims_real_compilers_two_ranks_and_deferred_subgraphs(
             },
             vllm_backend=SimpleNamespace(
                 compiler_manager=SimpleNamespace(
+                    cache_file_path="/tmp/fake_cm/vllm_compile_cache.py",
+                    cache={},
+                    is_cache_updated=False,
                     compile=cm_compile,
                     disable_cache=False,
                     compiler=adaptor,
@@ -920,6 +940,9 @@ def test_peer_replay_prunes_each_cache_root_once_per_process(
             },
             vllm_backend=SimpleNamespace(
                 compiler_manager=SimpleNamespace(
+                    cache_file_path="/tmp/fake_cm/vllm_compile_cache.py",
+                    cache={},
+                    is_cache_updated=False,
                     compile=lambda *a, **k: (lambda *x: x),
                     disable_cache=False,
                     compiler=SimpleNamespace(
@@ -982,6 +1005,9 @@ def test_claims_profile_cache_compiles_without_peer_claims(
         },
         vllm_backend=SimpleNamespace(
             compiler_manager=SimpleNamespace(
+                cache_file_path="/tmp/fake_cm/vllm_compile_cache.py",
+                cache={},
+                is_cache_updated=False,
                 compile=lambda *a, **k: (compiled_ranges.append(a) or (lambda *x: x)),
                 disable_cache=False,
                 compiler=SimpleNamespace(
@@ -1165,3 +1191,129 @@ def test_agree_all_ranks_returns_the_min_over_the_ranks(monkeypatch, peer_vote):
     assert tpu_compiler.agree_all_ranks(True) is bool(peer_vote)
     assert tpu_compiler.agree_all_ranks(False) is False
     assert ops == [dist.ReduceOp.MIN, dist.ReduceOp.MIN]
+
+
+def test_deferred_saves_each_unique_compiler_manager_once(
+    compile_all_ranges, monkeypatch
+):
+    """compile_deferred() persists vllm_compile_cache.py after deferred compiles:
+    once per unique compiler_manager, merged across managers that share
+    ``cache_file_path`` when at least one updated, and skipping clean groups."""
+    _host(monkeypatch, ranks_per_host=None)
+    monkeypatch.setenv("LOCAL_RANK", "0")
+
+    def _make_backend(cm, trace_idx, sub_idx, size):
+        compile_range = Range(size, size)
+        entry = piecewise_backend.RangeEntry(compile_range=compile_range)
+        return SimpleNamespace(
+            graph=_GRAPH,
+            vllm_config=None,
+            range_entries={compile_range: entry},
+            _tpu_deferred={compile_range: "compile"},
+            _tpu_trace=trace_idx,
+            _tpu_serves=None,
+            vllm_backend=SimpleNamespace(
+                compiler_manager=cm,
+                inductor_config={},
+                is_encoder=False,
+            ),
+            compilation_config=None,
+            piecewise_compile_index=sub_idx,
+            total_piecewise_compiles=2,
+            _log_compile_start=lambda compile_range: None,
+        )
+
+    def _make_cm(name, cache_file_path, *, preloaded=None, updates_cache=True):
+        cm = SimpleNamespace(
+            cache_file_path=cache_file_path,
+            cache=dict(preloaded or {}),
+            is_cache_updated=False,
+            disable_cache=False,
+        )
+
+        def _compile(graph, args, *rest, compile_range, **kwargs):
+            if updates_cache:
+                cm.cache[(compile_range, 0, "tpu")] = name
+                cm.is_cache_updated = True
+            return lambda *x: x
+
+        cm.compile = _compile
+        return cm
+
+    # Case 1: Distinct updated cache_file_path groups each save only their own
+    # keys once, while an untouched clean group does not save.
+    saves_a = []
+    cm_a = _make_cm("shared_a", "/tmp/path_a/vllm_compile_cache.py")
+    cm_a.save_to_file = lambda: saves_a.append(dict(cm_a.cache))
+
+    saves_b = []
+    cm_b = _make_cm("shared_b", "/tmp/path_b/vllm_compile_cache.py")
+    cm_b.save_to_file = lambda: saves_b.append(dict(cm_b.cache))
+
+    saves_clean = []
+    cm_clean = _make_cm(
+        "clean", "/tmp/path_clean/vllm_compile_cache.py", updates_cache=False
+    )
+    cm_clean.save_to_file = lambda: saves_clean.append(dict(cm_clean.cache))
+
+    assert shape_variants._deferred_compiler is not None
+    backends_case1 = [
+        _make_backend(cm_a, 0, 0, 16),
+        _make_backend(cm_a, 0, 1, 32),
+        _make_backend(cm_b, 1, 0, 48),
+        _make_backend(cm_clean, 2, 0, 64),
+    ]
+    pre_case1 = shape_variants.snapshot_compiler_managers(backends_case1)
+    for b in backends_case1:
+        for e in b.range_entries.values():
+            b.vllm_backend.compiler_manager.compile(
+                b.graph, [], {}, e.compile_range, compile_range=e.compile_range
+            )
+    shape_variants.persist_compiler_managers(
+        backends_case1, pre_compile_caches=pre_case1
+    )
+    assert saves_a == [
+        {
+            (Range(16, 16), 0, "tpu"): "shared_a",
+            (Range(32, 32), 0, "tpu"): "shared_a",
+        }
+    ]
+    assert saves_b == [{(Range(48, 48), 0, "tpu"): "shared_b"}]
+    assert saves_clean == []
+
+    # Case 2: Multiple managers sharing cache_file_path, including:
+    # (a) an un-updated later manager holding a stale colliding entry + kept key
+    # (b) two updated managers that both preloaded stale entries from disk
+    # -> newly compiled keys win over stale preloads and kept entries survive.
+    saved_payloads = []
+    shared_key = (Range(16, 16), 0, "tpu")
+    second_key = (Range(32, 32), 0, "tpu")
+    kept_key = (Range(64, 64), 0, "tpu")
+    preloaded = {
+        shared_key: "stale",
+        second_key: "stale",
+    }
+    cm0 = _make_cm("trace0", "/tmp/shared/vllm_compile_cache.py", preloaded=preloaded)
+    cm1 = _make_cm("trace1", "/tmp/shared/vllm_compile_cache.py", preloaded=preloaded)
+    cm_stale_tail = _make_cm(
+        "tail",
+        "/tmp/shared/vllm_compile_cache.py",
+        preloaded={**preloaded, kept_key: "kept"},
+        updates_cache=False,
+    )
+    for tag, cm in (("trace0", cm0), ("trace1", cm1), ("tail", cm_stale_tail)):
+        cm.save_to_file = lambda t=tag, m=cm: saved_payloads.append((t, dict(m.cache)))
+
+    backends_case2 = [
+        _make_backend(cm0, 0, 0, 16),
+        _make_backend(cm1, 1, 0, 32),
+        _make_backend(cm_stale_tail, 2, 0, 64),
+    ]
+    shape_variants._deferred_compiler(backends_case2)
+    assert len(saved_payloads) == 1
+    assert saved_payloads[0][0] == "trace1"
+    assert saved_payloads[0][1] == {
+        shared_key: "trace0",
+        second_key: "trace1",
+        kept_key: "kept",
+    }

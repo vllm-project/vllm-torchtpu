@@ -48,7 +48,7 @@ import contextlib
 import operator
 import time
 from collections import Counter
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 import sympy
@@ -916,3 +916,59 @@ def _placeholder_runnable(
         return run
 
     return for_size
+
+
+def snapshot_compiler_managers(
+    backends: Iterable[Any],
+) -> dict[int, dict[Any, Any]]:
+    """Capture each unique compiler manager's cache before deferred compiles."""
+    snapshots: dict[int, dict[Any, Any]] = {}
+    for backend in backends:
+        cm = backend.vllm_backend.compiler_manager
+        cm_id = id(cm)
+        if cm_id not in snapshots:
+            snapshots[cm_id] = dict(cm.cache)
+    return snapshots
+
+
+def persist_compiler_managers(
+    backends: Iterable[Any],
+    pre_compile_caches: Mapping[int, Mapping[Any, Any]],
+) -> None:
+    """Persist ``vllm_compile_cache.py`` after deferred precompiles.
+
+    Under ``TPU_PRECOMPILE_TRACE_FIRST``, ``VllmBackend.__call__`` saves each
+    manager while entries are still deferred placeholders, so
+    ``vllm_compile_cache.py`` is never written. Deduplicates managers and saves
+    once per updated ``cache_file_path``. Applies only entries added or updated
+    during deferred compile on top of the pre-compile ``pre_compile_caches``
+    baseline so multiple updated trace managers never overwrite each other's
+    new keys with stale preloaded values.
+    """
+    unique_managers: list[Any] = []
+    seen_managers: set[int] = set()
+    for backend in backends:
+        cm = backend.vllm_backend.compiler_manager
+        if id(cm) not in seen_managers:
+            seen_managers.add(id(cm))
+            unique_managers.append(cm)
+
+    by_cache_file: dict[str, list[Any]] = {}
+    for cm in unique_managers:
+        by_cache_file.setdefault(cm.cache_file_path, []).append(cm)
+
+    for cms in by_cache_file.values():
+        updated = [cm for cm in cms if cm.is_cache_updated]
+        if not updated:
+            continue
+        merged: dict[Any, Any] = {}
+        for cm in cms:
+            merged.update(pre_compile_caches[id(cm)])
+        for cm in updated:
+            before = pre_compile_caches[id(cm)]
+            for k, v in cm.cache.items():
+                if k not in before or before[k] != v:
+                    merged[k] = v
+        target = updated[-1]
+        target.cache = merged
+        target.save_to_file()
