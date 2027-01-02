@@ -54,6 +54,7 @@ from typing import TYPE_CHECKING, Any
 import sympy
 import torch
 import torch.fx as fx
+from torch._dynamo.source import is_constant_source
 
 from vllm_torchtpu.compilation import bucket_filter
 from vllm_torchtpu.logger import init_logger
@@ -179,6 +180,13 @@ def _signature(graph: fx.GraphModule) -> tuple:
     return tuple(_input_signature(value) for value in _placeholder_values(graph))
 
 
+def _real_sources(shape_env: Any, root: Any) -> list[Any]:
+    """Non-constant Dynamo sources bound to ``root`` in ``shape_env``."""
+    return [
+        s for s in shape_env.var_to_sources.get(root, ()) if not is_constant_source(s)
+    ]
+
+
 def _inputs(graph: fx.GraphModule) -> tuple:
     """Every placeholder as (identity or None, signature).
 
@@ -206,7 +214,7 @@ def _inputs(graph: fx.GraphModule) -> tuple:
             expr = shape_env.replace(value.node.expr)
             if len(expr.free_symbols) == 1:
                 (root,) = expr.free_symbols
-                sources = shape_env.var_to_sources.get(root, ())
+                sources = _real_sources(shape_env, root)
                 if sources:
                     names = frozenset(s.name for s in sources)
                     identity = ("size", names, str(expr.subs(root, root_name)))
@@ -221,7 +229,10 @@ def _pick_inputs(handed: tuple, live: tuple) -> tuple[int, ...] | None:
 
     A size matches a live size of the same expression in a root bound to any
     of the same sources: the handed trace's guards made those sources equal,
-    so any of them holds its value.
+    so any of them holds its value. On a same-length handover where any lifted
+    tensor (``"tensor"``) changed position, two positional (non-``tensor_dict``)
+    intermediates sharing the same ``(dtype, shape)`` cannot be told apart and
+    the handover is refused (``None``) rather than guessed.
     """
     tensors = {key: i for i, (key, _) in enumerate(live) if key and key[0] == "tensor"}
     sizes = [
@@ -242,7 +253,19 @@ def _pick_inputs(handed: tuple, live: tuple) -> tuple[int, ...] | None:
         if index is None or live[index][1] != signature:
             return None
         picks.append(index)
-    return tuple(picks) if next(positional, None) is None else None
+    if next(positional, None) is not None:
+        return None
+    if len(handed) == len(live):
+        named_moved = [k for k, s in handed if s != "SymInt"] != [
+            k for k, s in live if s != "SymInt"
+        ]
+        if named_moved:
+            intermediate_sigs = Counter(
+                sig for key, sig in handed if key is None and sig != "SymInt"
+            )
+            if any(count > 1 for count in intermediate_sigs.values()):
+                return None
+    return tuple(picks)
 
 
 def _symint_sources(graph: fx.GraphModule) -> tuple:
@@ -261,7 +284,7 @@ def _symint_sources(graph: fx.GraphModule) -> tuple:
         if len(free) != 1:
             return None
         (root,) = free
-        sources = env.var_to_sources.get(root)
+        sources = _real_sources(env, root)
         if not sources:
             return None
         return (sources[0].name, str(expr.subs(root, root_name)))
@@ -318,7 +341,7 @@ def _symint_exprs(graph: fx.GraphModule) -> tuple:
         if len(free) != 1:
             return None
         (root,) = free
-        if not env.var_to_sources.get(root):
+        if not _real_sources(env, root):
             return None
         return (root, expr)
 
@@ -419,9 +442,21 @@ class BucketExecutables:
         runnable, signature, sources, exprs, inputs = found
         new_signature = _signature(graph)
         new_sources = _symint_sources(graph)
-        if signature == new_signature and sources == new_sources:
+        new_inputs = _inputs(graph)
+        non_symint_keys_match = [k for k, s in inputs if s != "SymInt"] == [
+            k for k, s in new_inputs if s != "SymInt"
+        ]
+        if (
+            non_symint_keys_match
+            and signature == new_signature
+            and sources == new_sources
+        ):
             return runnable
-        perm = symint_permutation((signature, sources), (new_signature, new_sources))
+        perm = (
+            symint_permutation((signature, sources), (new_signature, new_sources))
+            if non_symint_keys_match
+            else None
+        )
         if perm is not None:
             moved = [
                 (o, n, sources[o]) if sources[o] is not None else (o, n)
@@ -442,7 +477,7 @@ class BucketExecutables:
                 return runnable(*[args[n] for n in resolved_perm], **kwargs)
 
             return adopted
-        if size is not None:
+        if non_symint_keys_match and size is not None:
             plan = _symint_bucket_plan(
                 (signature, sources),
                 (new_signature, new_sources),
@@ -470,11 +505,14 @@ class BucketExecutables:
 
                 return adapted
         # A variant that uses more of the model (a sequence-parallel bucket's
-        # weight replicas) lifts more inputs: pick the handed graph's by name.
-        # Lists of one length that the checks above refused differ for real.
+        # weight replicas) lifts more inputs, and two traces of the same length
+        # can lift the same static parameter tensors in a different order: pick
+        # the handed graph's inputs by name. _pick_inputs refuses genuine
+        # mismatches and same-length handovers where lifted tensors moved
+        # alongside equal-shape positional intermediates.
         picks = (
-            _pick_inputs(inputs, _inputs(graph))
-            if len(new_signature) > len(signature)
+            _pick_inputs(inputs, new_inputs)
+            if len(new_signature) >= len(signature)
             else None
         )
         if picks is not None:
@@ -483,11 +521,20 @@ class BucketExecutables:
                 return lambda *args: runnable(args[index])
             pick = operator.itemgetter(*picks)
             return lambda *args: runnable(*pick(args))
-        diff = (
-            f"{signature} vs {new_signature}, sources {sources} vs {new_sources}"
-            if signature == new_signature
-            else f"{signature} vs {new_signature}"
-        )
+        if signature == new_signature:
+            if sources != new_sources:
+                diff = (
+                    f"{signature} vs {new_signature}, sources {sources} vs "
+                    f"{new_sources}"
+                )
+            else:
+                old_keys = [k for k, s in inputs if s != "SymInt"]
+                new_keys = [k for k, s in new_inputs if s != "SymInt"]
+                diff = (
+                    f"{signature} vs {new_signature}, inputs {old_keys} vs {new_keys}"
+                )
+        else:
+            diff = f"{signature} vs {new_signature}"
         raise ShapeSpecializationError(
             f"{key} was compiled by another trace of this model whose "
             f"inputs differ ({diff}). The live graph may take more inputs "

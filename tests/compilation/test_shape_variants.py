@@ -148,6 +148,21 @@ class ReplicaModel(nn.Module):
         return WAVE(x * self.weight + y)
 
 
+@support_torch_compile(dynamic_arg_dims={"x": 0})
+class ReorderedWeightsModel(nn.Module):
+    """Two traces of the same length lift equal-shape weights in opposite order."""
+
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        super().__init__()
+        self.w1 = nn.Parameter(torch.full((HIDDEN,), 1.0), requires_grad=False)
+        self.w2 = nn.Parameter(torch.full((HIDDEN,), 2.0), requires_grad=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.shape[0] >= 2048:
+            return WAVE(x * self.w2 + self.w1)
+        return WAVE(x * self.w1 + self.w2)
+
+
 @dataclasses.dataclass
 class FakeExecutable:
     """Picklable stand-in for torch_tpu's compiled executable.
@@ -923,3 +938,339 @@ def test_profile_run_is_in_a_warmup_only_for_sequence_parallel_prefill(
 
     assert seen == [(32, tag)]
     assert not shape_variants.in_warmup()
+
+
+def test_same_length_reordered_lifted_tensors_hand_over_via_pick_inputs(monkeypatch):
+    """Two traces with the same input count and SymInt sources hand over via
+    _pick_inputs when lifted static tensors appear in a different order, while
+    genuine same-length mismatches still raise ShapeSpecializationError."""
+    w_bf16 = (("tensor", "l_self_w_bf16_"), ("torch.bfloat16", (1, 8192)))
+    w_fp8 = (("tensor", "l_self_w_fp8_"), ("torch.float8_e4m3fn", (256, 8192)))
+    w_bad = (("tensor", "l_self_w_fp8_"), ("torch.float8_e4m3fn", (128, 8192)))
+    graphs = {
+        "handed": (_X, _SIZE, w_bf16, w_fp8),
+        "reordered": (_X, _SIZE, w_fp8, w_bf16),
+        "mismatch": (_X, _SIZE, w_bad, w_bf16),
+    }
+    monkeypatch.setattr(shape_variants, "_inputs", graphs.__getitem__)
+    signatures = {g: tuple(sig for _, sig in v) for g, v in graphs.items()}
+    sources = {g: (_SIZE[0][1],) for g in graphs}
+    nones = {g: (None,) * len(v) for g, v in graphs.items()}
+    monkeypatch.setattr(shape_variants, "_signature", signatures.__getitem__)
+    monkeypatch.setattr(shape_variants, "_symint_sources", sources.__getitem__)
+    monkeypatch.setattr(shape_variants, "_symint_exprs", nones.__getitem__)
+
+    session = shape_variants.BucketExecutables()
+    session.put(None, "key", "handed", lambda *args: args)
+
+    x = torch.zeros((4, 8))
+    bf16_t = torch.ones((1, 8192), dtype=torch.bfloat16)
+    fp8_t = torch.zeros((256, 8192), dtype=torch.uint8)
+    got = session.get(None, "key", "reordered")(x, 4, fp8_t, bf16_t)
+    assert got == (x, 4, bf16_t, fp8_t)
+
+    with pytest.raises(shape_variants.ShapeSpecializationError, match="inputs differ"):
+        session.get(None, "key", "mismatch")
+
+
+def test_same_length_pick_inputs_refuses_ambiguous_intermediates_when_weights_move(
+    monkeypatch,
+):
+    """On a same-length handover where lifted tensors move, duplicate
+    (dtype, shape) positional intermediates cannot be disambiguated and must
+    be refused; distinct/single intermediates and wider live graphs still work."""
+    inter = (None, ("torch.bfloat16", ("?", 8)))
+    inter_i64 = (None, ("torch.int64", ("?",)))
+    w1 = (("tensor", "l_self_w1_"), ("torch.bfloat16", (4, 8)))
+    w2 = (("tensor", "l_self_w2_"), ("torch.bfloat16", (4, 8)))
+    w_extra = (("tensor", "l_self_w_extra_"), ("torch.bfloat16", (4, 8)))
+    s0 = (("size", frozenset({"input_ids.size()[0]"}), "root"), "SymInt")
+
+    # 1. Refused: same-length, swapped weights + 2 equal-shape intermediates.
+    handed = (inter, inter, w1, w2)
+    live = (inter, inter, w2, w1)
+    assert shape_variants._pick_inputs(handed, live) is None
+
+    graphs = {"handed": handed, "live": live}
+    monkeypatch.setattr(shape_variants, "_inputs", graphs.__getitem__)
+    signatures = {g: tuple(sig for _, sig in v) for g, v in graphs.items()}
+    nones = {g: (None,) * len(v) for g, v in graphs.items()}
+    monkeypatch.setattr(shape_variants, "_signature", signatures.__getitem__)
+    monkeypatch.setattr(shape_variants, "_symint_sources", nones.__getitem__)
+    monkeypatch.setattr(shape_variants, "_symint_exprs", nones.__getitem__)
+
+    session = shape_variants.BucketExecutables()
+    session.put(None, "key", "handed", lambda *args: args)
+    with pytest.raises(shape_variants.ShapeSpecializationError, match="inputs differ"):
+        session.get(None, "key", "live")
+
+    # 2. Refused: same-length, lifted weight moved past 2 equal-shape intermediates.
+    assert shape_variants._pick_inputs((inter, inter, w1), (w1, inter, inter)) is None
+
+    # 2b. Refused: same-length, shifted SymInt keeps w1 at absolute index 1
+    # while w1 moves relative to an equal-shape positional intermediate.
+    assert (
+        shape_variants._pick_inputs((inter, w1, inter, s0), (s0, w1, inter, inter))
+        is None
+    )
+
+    # 3. Allowed: same-length, swapped weights + 2 distinct-signature intermediates.
+    assert shape_variants._pick_inputs(
+        (inter, inter_i64, w1, w2), (inter, inter_i64, w2, w1)
+    ) == (0, 1, 3, 2)
+
+    # 4. Allowed: same-length, swapped weights + 1 intermediate.
+    assert shape_variants._pick_inputs((inter, w1, w2), (inter, w2, w1)) == (0, 2, 1)
+
+    # 5. Allowed: wider live graph with 2 equal-shape intermediates + extra weight.
+    assert shape_variants._pick_inputs(
+        (inter, inter, w1), (w_extra, inter, inter, w1)
+    ) == (1, 2, 3)
+
+
+def test_same_length_real_fx_graphs_pick_inputs_and_ignore_constant_sources():
+    """Real FX graphs with FakeTensorMode-populated ShapeEnvs hand over when
+    lifted static tensors are reordered, and still refuse SymInt source or
+    lifted-tensor shape mismatches without colliding on ConstantSource."""
+    from torch import fx
+    from torch._dynamo.source import (
+        LocalSource,
+        TensorProperty,
+        TensorPropertySource,
+        is_constant_source,
+    )
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+    def make_graph(
+        lifted_specs: list[tuple[str, torch.Size | tuple[int, ...], torch.dtype]],
+        *,
+        symint_source: str = "input_ids",
+    ) -> fx.GraphModule:
+        env = ShapeEnv()
+        mode = FakeTensorMode(shape_env=env)
+        size_src = TensorPropertySource(
+            LocalSource(symint_source), TensorProperty.SIZE, 0
+        )
+        root = env.create_symbol(4, size_src)
+        n_sym = env.create_symintnode(root, hint=4)
+        # Trigger FakeTensorMode unknown-tensor ConstantSource aliasing.
+        x_fake = mode.from_tensor(torch.zeros(4, 8))
+        _ = mode.from_tensor(torch.zeros(4, 8))
+
+        assert any(is_constant_source(s) for s in env.var_to_sources.get(root, ()))
+
+        g = fx.Graph()
+        x_node = g.placeholder("l_x_")
+        x_node.meta["example_value"] = x_fake
+        x_node.meta["tensor_dict"] = {}
+        n_node = g.placeholder("s0")
+        n_node.meta["example_value"] = n_sym
+        for name, shape, dtype in lifted_specs:
+            p = g.placeholder(name)
+            p.meta["example_value"] = mode.from_tensor(
+                torch.zeros(shape, dtype=dtype), static_shapes=True
+            )
+            p.meta["tensor_dict"] = {}
+        g.output(x_node)
+        return fx.GraphModule(torch.nn.Module(), g)
+
+    w_bf16 = ("l_self_w_bf16_", (1, 16), torch.bfloat16)
+    w_f32 = ("l_self_w_f32_", (4, 16), torch.float32)
+    w_f32_bad = ("l_self_w_f32_", (8, 16), torch.float32)
+
+    handed = make_graph([w_bf16, w_f32], symint_source="input_ids")
+    reordered = make_graph([w_f32, w_bf16], symint_source="input_ids")
+    other_symint = make_graph([w_f32, w_bf16], symint_source="positions")
+    bad_shape = make_graph([w_f32_bad, w_bf16], symint_source="input_ids")
+
+    session = shape_variants.BucketExecutables()
+    session.put(None, "key", handed, lambda *args: args)
+
+    x = torch.zeros((4, 8))
+    bf16_t = torch.ones((1, 16), dtype=torch.bfloat16)
+    f32_t = torch.full((4, 16), 2.0, dtype=torch.float32)
+    adopted = session.get(None, "key", reordered, size=4)
+    assert adopted is not None
+    assert adopted(x, 4, f32_t, bf16_t) == (x, 4, bf16_t, f32_t)
+
+    with pytest.raises(shape_variants.ShapeSpecializationError, match="inputs differ"):
+        session.get(None, "key", other_symint, size=4)
+
+    with pytest.raises(shape_variants.ShapeSpecializationError, match="inputs differ"):
+        session.get(None, "key", bad_shape, size=4)
+
+
+def test_equal_shape_swapped_lifted_tensors_do_not_bypass_pick_inputs():
+    """Same-length traces that swap or replace equal-shape lifted tensors must
+    not short-circuit through exact-match, symint_permutation, or
+    _symint_bucket_plan."""
+    from torch._dynamo.source import (
+        ConstantSource,
+        LocalSource,
+        TensorProperty,
+        TensorPropertySource,
+    )
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+    def make_graph(
+        lifted_names: list[str],
+        *,
+        symint_pos: str = "before",
+        drop_symint: bool = False,
+        const_source_first: bool = False,
+    ) -> fx.GraphModule:
+        env = ShapeEnv()
+        mode = FakeTensorMode(shape_env=env)
+        size_src = TensorPropertySource(
+            LocalSource("input_ids"), TensorProperty.SIZE, 0
+        )
+        root = env.create_symbol(4, size_src)
+        if const_source_first:
+            const_src = TensorPropertySource(
+                ConstantSource("__meta_utils_unknown_tensor0"),
+                TensorProperty.SIZE,
+                0,
+            )
+            env.var_to_sources[root].insert(0, const_src)
+        n_sym = env.create_symintnode(root, hint=4)
+
+        g = fx.Graph()
+        x_node = g.placeholder("l_x_")
+        x_node.meta["example_value"] = mode.from_tensor(torch.zeros(4, 8))
+        x_node.meta["tensor_dict"] = {}
+
+        def add_symint() -> None:
+            n_node = g.placeholder("s0")
+            n_node.meta["example_value"] = n_sym
+
+        if not drop_symint and symint_pos == "before":
+            add_symint()
+        for name in lifted_names:
+            p = g.placeholder(name)
+            p.meta["example_value"] = mode.from_tensor(
+                torch.zeros((4, 16), dtype=torch.bfloat16), static_shapes=True
+            )
+            p.meta["tensor_dict"] = {}
+        if not drop_symint and symint_pos == "after":
+            add_symint()
+        g.output(x_node)
+        return fx.GraphModule(torch.nn.Module(), g)
+
+    handed = make_graph(["l_self_w1_", "l_self_w2_"])
+    swapped = make_graph(["l_self_w2_", "l_self_w1_"], const_source_first=True)
+    swapped_and_permuted = make_graph(["l_self_w2_", "l_self_w1_"], symint_pos="after")
+    swapped_and_dropped = make_graph(["l_self_w2_", "l_self_w1_"], drop_symint=True)
+    replaced = make_graph(["l_self_w1_", "l_self_w3_"])
+
+    # ConstantSource first in var_to_sources must not leak into _symint_sources.
+    assert shape_variants._symint_sources(swapped) == shape_variants._symint_sources(
+        handed
+    )
+    assert shape_variants._symint_exprs(swapped)[1] is not None
+
+    session = shape_variants.BucketExecutables()
+    session.put(None, "key", handed, lambda *args: args)
+
+    x = torch.zeros((4, 8))
+    w1 = torch.full((4, 16), 1.0, dtype=torch.bfloat16)
+    w2 = torch.full((4, 16), 2.0, dtype=torch.bfloat16)
+
+    # Exact-match fast path must not bypass _pick_inputs.
+    adopted = session.get(None, "key", swapped, size=4)
+    assert adopted is not None
+    assert adopted(x, 4, w2, w1) == (x, 4, w1, w2)
+
+    # symint_permutation fast path must not bypass _pick_inputs.
+    adopted_perm = session.get(None, "key", swapped_and_permuted, size=4)
+    assert adopted_perm is not None
+    assert adopted_perm(x, w2, w1, 4) == (x, 4, w1, w2)
+
+    # _symint_bucket_plan fast path must not accept swapped equal-shape weights.
+    with pytest.raises(shape_variants.ShapeSpecializationError, match="inputs differ"):
+        session.get(None, "key", swapped_and_dropped, size=4)
+
+    # Replaced equal-shape weight must refuse rather than matching positionally.
+    with pytest.raises(shape_variants.ShapeSpecializationError, match="inputs differ"):
+        session.get(None, "key", replaced, size=4)
+
+
+def test_real_sources_filters_constant_only_symint():
+    """_symint_sources and _symint_exprs ignore ConstantSource-only symbols."""
+    from torch._dynamo.source import (
+        ConstantSource,
+        LocalSource,
+        TensorProperty,
+        TensorPropertySource,
+    )
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+    def make_graph(base_source):
+        env = ShapeEnv()
+        mode = FakeTensorMode(shape_env=env)
+        size_src = TensorPropertySource(base_source, TensorProperty.SIZE, 0)
+        root = env.create_symbol(4, size_src)
+        n_sym = env.create_symintnode(root, hint=4)
+        # Include a fake tensor placeholder so trace_shape_env(gm) returns env.
+        x_fake = mode.from_tensor(torch.zeros((4, 8)), static_shapes=True)
+
+        g = fx.Graph()
+        x_node = g.placeholder("x")
+        x_node.meta["example_value"] = x_fake
+        n_node = g.placeholder("s0")
+        n_node.meta["example_value"] = n_sym
+        g.output(n_node)
+        return fx.GraphModule(torch.nn.Module(), g), env
+
+    gm_const, env_const = make_graph(ConstantSource("__meta_utils_unknown_tensor0"))
+    assert shape_variants.trace_shape_env(gm_const) is env_const
+    assert shape_variants._symint_sources(gm_const) == (None, None)
+    assert shape_variants._symint_exprs(gm_const) == (None, None)
+
+    gm_local, env_local = make_graph(LocalSource("input_ids"))
+    assert shape_variants.trace_shape_env(gm_local) is env_local
+    assert shape_variants._symint_sources(gm_local)[1] is not None
+    assert shape_variants._symint_exprs(gm_local)[1] is not None
+
+
+def _same_length_reordered_weights_through_warmup(cache_root, start):
+    if start == "trace_first":
+        os.environ.update(
+            TPU_PARALLEL_PRECOMPILE="1", TPU_PRECOMPILE_PEER_REPLAY="0", LOCAL_RANK="0"
+        )
+    config, backend = prepare(cache_root)
+    if start == "trace_first":
+        vllm_torchtpu._patch_vllm_compile_all_ranges()
+    starts = count_starts()
+    model = build(ReorderedWeightsModel, config)
+    assert warm(model, config, trace_first=start == "trace_first") == 1
+    assert sorted(backend.compiled) == [(16, 1), (2048, 1), (4096, 1)]
+    if start == "warm":
+        torch._dynamo.reset()
+        model = build(ReorderedWeightsModel, config)
+        starts.traced = starts.loaded = 0
+        assert warm(model, config) == 1
+        assert (starts.traced, starts.loaded) == (0, 2)
+
+    # Trace 0 (bucket 16) lifted (x, n, w1, w2); trace 1 (buckets 2048, 4096)
+    # lifted (x, n, w2, w1). The handed-over bucket 16 must still receive w1
+    # (1.0) before w2 (2.0) rather than taking the exact-match fast path swapped.
+    ARGS.clear()
+    for num_tokens in BUCKETS:
+        assert run(model, config, num_tokens).shape[0] == num_tokens
+    w1, w2 = ((HIDDEN,), 1.0), ((HIDDEN,), 2.0)
+    x = [((n, HIDDEN), 0.0) for n in BUCKETS]
+    assert [
+        [x[0], 16, w1, w2],
+        [x[1], 2048, w2, w1],
+        [x[2], 4096, w2, w1],
+    ] == ARGS, ARGS
+
+
+@pytest.mark.parametrize("start", ["cold", "warm", "trace_first"])
+def test_same_length_reordered_weights_serve_handed_buckets(tmp_path, start):
+    in_child(
+        partial(_same_length_reordered_weights_through_warmup, str(tmp_path), start)
+    )
